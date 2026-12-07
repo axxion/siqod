@@ -240,6 +240,351 @@ fn main() {
     assert_eq!(out.trim(), "3 0 7 1");
 }
 
+// ------------------------------------------------------------------------------------------------ 6.5b: match, `?`, break, `/` and `%`
+
+const JUMPS: &str = "fn m1(x: Int) -> Int
+    requires x >= 0
+    requires x < 3
+    ensures |r| r >= 5 and r <= 20
+{
+    match x {
+        0 => 10,
+        1 => 20,
+        _ => 5,
+    }
+}
+fn m2(x: Int) -> Int
+    ensures |r| r >= 0
+{
+    match x {
+        n if n < 0 => 0 - n,
+        n => n,
+    }
+}
+fn m3(x: Int) -> Int
+    requires x >= 0 and x <= 9
+    ensures |r| r >= 0 and r <= 2
+{
+    let k = match x {
+        0..=3 => 0,
+        4..=6 => 1,
+        _ => 2,
+    }
+    k
+}
+fn m4(x: Int) -> Int
+    ensures |r| r >= 0
+{
+    match x {
+        0 => 10,
+        1 => 20,
+        _ => x,
+    }
+}
+fn at_most(k: Int) -> Int
+    requires k >= 0 and k <= 5
+{
+    k
+}
+fn b1(n: Int) -> Int
+    requires n >= 0
+    ensures |r| r == n
+{
+    for i in 0..n {
+        if i > 5 {
+            break
+        }
+        let _x = at_most(i)
+    }
+    n
+}
+fn w1(n: Int) -> Int
+    requires n >= 0
+    ensures |r| r >= 10
+{
+    var k = n
+    while k < 10 {
+        if k == 3 {
+            break
+        }
+        k += 1
+    }
+    k
+}
+fn w2(n: Int) -> Int
+    requires n >= 0
+    ensures |r| r >= 10
+{
+    var k = n
+    while k < 10 {
+        k += 1
+    }
+    k
+}
+fn r1(n: Int) -> Int
+    requires n >= 0
+    ensures |r| r >= -1 and r <= 3
+{
+    for i in 0..n {
+        if i == 3 {
+            return i
+        }
+    }
+    -1
+}
+fn r2(n: Int) -> Int
+    requires n >= 0
+    ensures |r| r <= 3
+{
+    for i in 0..n {
+        return i + 10
+    }
+    0
+}
+fn k1(x: Int) -> Int
+    ensures |r| r > 5
+{
+    let _y = if x > 0 {
+        return 1
+    } else {
+        10
+    }
+    10
+}
+fn main() {
+    print(\"{m1(1)} {m2(0 - 4)} {m3(5)} {m4(7)} {b1(8)} {w1(0)} {w2(0)} {r1(9)} {r2(0)}\")
+}
+";
+
+#[test]
+fn match_break_and_return_in_a_loop_are_followed() {
+    let (vs, errs) = verdicts(JUMPS);
+    for (f, kind, i, want) in [
+        ("m1", "ensures", 1, "proved"),
+        ("m2", "ensures", 1, "proved"),
+        ("m3", "ensures", 1, "proved"),
+        // The last arm takes every other value, negative ones too.
+        ("m4", "ensures", 1, "disproved"),
+        // The calls in a loop with a `break` prove what `at_most` asks (the loop variable is in range, and `i > 5` ended the run).
+        ("at_most", "requires", 1, "proved"),
+        ("b1", "ensures", 1, "proved"),
+        // A `break` leaves the loop where the condition may still hold: no fact about `k` is known after it.
+        ("w1", "ensures", 1, "runtime"),
+        ("w2", "ensures", 1, "proved"),
+        ("r1", "ensures", 1, "proved"),
+        ("r2", "ensures", 1, "runtime"),
+        // `return 1` ends the function there: the `ensures` is checked on that path, not on the `10` after it.
+        ("k1", "ensures", 1, "disproved"),
+    ] {
+        assert_eq!(status(&vs, f, kind, i), want, "{kind} {i} of {f}: {vs:?}");
+    }
+    let m4 = vs.iter().find(|v| v.f == "m4").unwrap();
+    assert!(m4.why.contains("x = -1"), "{}", m4.why);
+    assert_eq!(errs.iter().filter(|e| e.starts_with("E0518")).count(), 2, "{errs:?}");
+}
+
+#[test]
+fn a_proved_contract_through_match_and_loops_is_dropped_from_the_code_and_an_unproved_one_stays() {
+    let src = JUMPS.replace("fn k1(x: Int) -> Int\n    ensures |r| r > 5\n", "fn k1(x: Int) -> Int\n    ensures |r| r > 0\n").replace("fn m4(x: Int) -> Int\n    ensures |r| r >= 0\n", "fn m4(x: Int) -> Int\n    ensures |r| r >= -100\n");
+    let src = src.replace("    requires x >= 0 and x <= 9\n    ensures |r| r >= 0 and r <= 2\n", "    requires x >= 0 and x <= 9\n    ensures |r| r >= 0 and r <= 2\n").replace("        _ => x,\n", "        _ => 7,\n");
+    let dir = common::program("t.sq", &src);
+    let plain = common::siq_in(&dir, &["sir", "t.sq", "--opt=none"]);
+    let kept = common::siq_in(&dir, &["sir", "t.sq", "--opt=keep_contracts"]);
+    let run = common::siq_in(&dir, &["run", "t.sq"]);
+    let run_kept = common::siq_in(&dir, &["run", "t.sq", "--opt=fold,params,branch,cfg,dce,sroa,loop,pure,memo,keep_contracts"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    for gone in ["ensures #1 of `m1`", "ensures #1 of `m2`", "ensures #1 of `m3`", "requires #1 of `at_most`", "ensures #1 of `r1`", "ensures #1 of `b1`", "ensures #1 of `w2`", "ensures #1 of `m4`", "ensures #1 of `k1`"] {
+        assert!(!plain.stdout.contains(gone), "{gone} is still in the code:\n{}", plain.stderr);
+        assert!(kept.stdout.contains(gone), "{gone} is not in the code written with every test kept");
+    }
+    for stays in ["ensures #1 of `w1`", "ensures #1 of `r2`"] {
+        assert!(plain.stdout.contains(stays), "{stays} was taken out without a proof");
+    }
+    assert_eq!(run.status, run_kept.status, "{}{}", run.stderr, run_kept.stderr);
+    assert_eq!(run.stdout, run_kept.stdout);
+}
+
+#[test]
+fn question_mark_bodies_are_followed_and_prove_the_requires_of_their_calls() {
+    let src = "fn needs(n: Int) -> Int
+    requires n > 0
+{
+    n
+}
+fn loose(n: Int) -> Int
+    requires n > 0
+{
+    n
+}
+fn parse(a: Int) -> Res[Int, Str] {
+    if a > 100 {
+        return err(\"big\")
+    }
+    ok(a)
+}
+fn t1(a: Int) -> Res[Int, Str]
+    requires a > 0
+{
+    let v = parse(a)?
+    ok(needs(a) + v)
+}
+fn t2(a: Int) -> Res[Int, Str] {
+    let v = parse(a)?
+    ok(loose(a) + v)
+}
+fn t3(a: Int) -> Res[Int, Str]
+    ensures |r| a > 0
+{
+    let v = parse(a)?
+    ok(v)
+}
+fn main() {
+    let _a = t1(3)
+    let _b = t2(4)
+    let _c = t3(5)
+}
+";
+    let (vs, errs) = verdicts(src);
+    assert!(errs.is_empty(), "{errs:?}");
+    assert_eq!(status(&vs, "needs", "requires", 1), "proved", "{vs:?}");
+    // `a` may be anything in `t2`.
+    assert_eq!(status(&vs, "loose", "requires", 1), "runtime", "{vs:?}");
+    assert_eq!(status(&vs, "t1", "requires", 1), "proved", "{vs:?}");
+    // The error path of `?` ends the function where `a > 0` was not shown: the `ensures` is not proved, and no counterexample is named.
+    assert_eq!(status(&vs, "t3", "ensures", 1), "runtime", "{vs:?}");
+    let dir = common::program("t.sq", src);
+    let plain = common::siq_in(&dir, &["sir", "t.sq", "--opt=none"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!plain.stdout.contains("requires #1 of `needs`"), "the proved requires is still in the code");
+    assert!(plain.stdout.contains("requires #1 of `loose`"), "an unproved requires was taken out");
+}
+
+#[test]
+fn division_and_remainder_by_a_constant() {
+    let src = "fn d1(x: Int) -> Int
+    requires x >= 0
+    ensures |r| r >= 0 and r <= x
+{
+    x / 2
+}
+fn d2(x: Int) -> Int
+    ensures |r| r >= 0 and r < 5
+{
+    (x % 5 + 5) % 5
+}
+fn d3(x: Int) -> Int
+    ensures |r| r * 2 + x % 2 == x
+{
+    x / 2
+}
+fn d4(x: Int) -> Int
+    ensures |r| r * 2 == x
+{
+    x / 2
+}
+fn d5(x: Int) -> Int
+    ensures |r| r >= 0
+{
+    x / 2
+}
+fn d6(x: Int) -> Int
+    ensures |r| r == x
+{
+    x / 2 * 2
+}
+fn d7(x: Int, y: Int) -> Int
+    ensures |r| r >= 0
+{
+    x / y
+}
+fn d8(x: Int) -> Int
+    requires x >= 0
+    ensures |r| r >= 1
+{
+    x % 10 + 1
+}
+fn d9(x: Int) -> Int
+    ensures |r| r <= 4 and r >= -4
+{
+    x % 5
+}
+fn d10(x: Int) -> Int
+    ensures |r| r >= 0
+{
+    x % 5
+}
+fn main() {
+    print(\"{d1(9)} {d2(0 - 7)} {d3(0 - 9)} {d4(4)} {d5(4)} {d6(4)} {d7(9, 2)} {d8(3)} {d9(0 - 8)} {d10(3)}\")
+}
+";
+    let (vs, errs) = verdicts(src);
+    assert!(errs.is_empty(), "{errs:?}");
+    for (f, want) in [
+        ("d1", "proved"),
+        ("d2", "proved"),
+        ("d3", "proved"),
+        // False for odd `x`, for negative `x`, and `x / 2 * 2` is `x` only for even `x`: never proved.
+        ("d4", "runtime"),
+        ("d5", "runtime"),
+        ("d6", "runtime"),
+        ("d7", "runtime"),
+        ("d8", "proved"),
+        ("d9", "proved"),
+        // `-3 % 5` is `-3`.
+        ("d10", "runtime"),
+    ] {
+        assert_eq!(status(&vs, f, "ensures", 1), want, "ensures of {f}: {vs:?}");
+    }
+    let (out, _) = common::interp_full(src, &[]).unwrap();
+    assert_eq!(out.trim(), "4 3 -4 2 2 4 4 4 -3 3");
+}
+
+#[test]
+fn what_the_prover_leaves_out_is_never_a_reason_to_disprove() {
+    // The right side of `and` runs only where the left one is true: its call proves nothing about `a` for the other values.
+    let src = "fn f(x: Int) -> Int
+    requires x > 0
+{
+    x
+}
+fn h(a: Int) -> Int
+    ensures |r| a > 0
+{
+    let b = a > 5 and f(a) > 0
+    if b {
+        return 1
+    }
+    0
+}
+fn g(a: Int) -> Int
+    ensures |r| a > 0
+{
+    let b = a <= 5 or f(a) > 0
+    if b {
+        return 1
+    }
+    0
+}
+fn u(x: Int) -> Int
+    requires x.abs() > 0
+    ensures |r| r != 0
+{
+    x
+}
+fn main() {
+    print(\"{h(7)} {g(7)} {u(3)}\")
+}
+";
+    let (vs, errs) = verdicts(src);
+    // `h(0)` returns 0 with `a == 0`: the contract is false, and it is not proved.
+    assert_eq!(status(&vs, "h", "ensures", 1), "disproved", "{vs:?}");
+    assert_eq!(status(&vs, "g", "ensures", 1), "disproved", "{vs:?}");
+    // A `requires` the prover cannot write down (a method call) may exclude the integers it would name: no error for `u`.
+    assert_ne!(status(&vs, "u", "ensures", 1), "proved", "{vs:?}");
+    assert_ne!(status(&vs, "u", "ensures", 1), "disproved", "{vs:?}");
+    assert_eq!(errs.iter().filter(|e| e.starts_with("E0518")).count(), 2, "{errs:?}");
+}
+
 // ------------------------------------------------------------------------------------------------ the differential test
 
 struct Rng(u64);
@@ -304,7 +649,44 @@ struct Gen {
     wreqs: Vec<String>,
 }
 
+/// A function around `/` or `%` by a constant, with contracts that are true, off by one, or false for negative numbers.
+fn div_gen(r: &mut Rng) -> Gen {
+    let k = *r.pick(&[1, 2, 3, 5, 7, 10]);
+    let (reqs, body, pool): (Vec<String>, String, Vec<String>) = match r.below(4) {
+        0 => (
+            vec!["a >= 0".to_string()],
+            format!("    a / {k}
+"),
+            vec!["r >= 0".to_string(), "r <= a".to_string(), format!("r * {k} <= a"), format!("r * {k} > a - {k}"), format!("r * {k} == a"), "r < a".to_string()],
+        ),
+        1 => (
+            vec![],
+            format!("    a % {k}
+"),
+            vec![format!("r > 0 - {k}"), format!("r < {k}"), "r >= 0".to_string(), format!("r <= {}", k - 1), format!("r >= 1 - {k}"), "r == a".to_string()],
+        ),
+        2 => (vec![], format!("    a / {k} * {k} + a % {k}
+"), vec!["r == a".to_string(), "r >= a".to_string(), "r <= a".to_string(), "r != a".to_string()]),
+        _ => (
+            vec![],
+            format!("    let q = a / {k}
+    let m = a % {k}
+    if m < 0 {{
+        return q - 1
+    }}
+    q
+"),
+            vec![format!("r * {k} <= a"), format!("r * {k} > a - {k}"), "r <= a".to_string(), "r >= 0".to_string()],
+        ),
+    };
+    let ens = (0..1 + r.below(2)).map(|_| r.pick(&pool).clone()).collect();
+    Gen { params: vec!["a".to_string()], wreqs: reqs.clone(), reqs, ens, body }
+}
+
 fn generate(r: &mut Rng) -> Gen {
+    if r.below(5) == 0 {
+        return div_gen(r);
+    }
     let names = ["a", "b", "c"];
     let n = 1 + r.below(3);
     let params: Vec<String> = names[..n].iter().map(|s| s.to_string()).collect();
@@ -315,7 +697,7 @@ fn generate(r: &mut Rng) -> Gen {
     let mut inl: Vec<(String, String)> = params.iter().map(|p| (p.clone(), p.clone())).collect();
     let mut simple = true;
     for _ in 0..r.below(4) {
-        match r.below(10) {
+        match r.below(15) {
             0 | 1 | 2 | 3 | 4 => {
                 let v = format!("t{tmp}");
                 tmp += 1;
@@ -345,6 +727,63 @@ fn generate(r: &mut Rng) -> Gen {
             8 if r.below(3) == 0 => {
                 simple = false;
                 body.push_str(&format!("    assert {}\n", cond(r, &vars)))
+            }
+            // `/` and `%` by a constant.
+            10 => {
+                simple = false;
+                let v = format!("t{tmp}");
+                tmp += 1;
+                let op = if r.below(2) == 0 { "/" } else { "%" };
+                body.push_str(&format!("    let {v} = ({}) {op} {}\n", expr(r, &vars), *r.pick(&[1, 2, 3, 5, 7, 10])));
+                vars.push(v);
+            }
+            // `match` as a value, with literals, a range, a guard and a name.
+            11 => {
+                simple = false;
+                let v = format!("t{tmp}");
+                tmp += 1;
+                let k = *r.pick(&[0, 1, 2, 5]);
+                body.push_str(&format!(
+                    "    let {v} = match {} {{\n        {k} => {},\n        1..=3 => {},\n        n if n < {} => {},\n        n => {},\n    }}\n",
+                    expr(r, &vars),
+                    expr(r, &vars),
+                    expr(r, &vars),
+                    r.below(5),
+                    expr(r, &vars),
+                    expr(r, &vars)
+                ));
+                vars.push(v);
+            }
+            // `match` as a statement with a `return` in an arm.
+            12 => {
+                simple = false;
+                body.push_str(&format!(
+                    "    match {} {{\n        0 => {{\n            return {}\n        }}\n        n if n > 3 => {{\n            assert {}\n        }}\n        _ => {{}}\n    }}\n",
+                    expr(r, &vars),
+                    expr(r, &vars),
+                    cond(r, &vars)
+                ));
+            }
+            // A loop with `break` and a `return` in it; what it assigns is unknown after it.
+            13 => {
+                simple = false;
+                let v = format!("t{tmp}");
+                tmp += 1;
+                let (head, step) = if r.below(2) == 0 { ("for i in 0..3".to_string(), String::new()) } else { (format!("var j{v} = 0\n    while j{v} < 3"), format!("        j{v} += 1\n")) };
+                body.push_str(&format!(
+                    "    var {v} = {}\n    {head} {{\n{step}        if {} {{\n            break\n        }}\n        if {} {{\n            return {}\n        }}\n        {v} = {}\n    }}\n",
+                    expr(r, &vars),
+                    cond(r, &vars),
+                    cond(r, &vars),
+                    expr(r, &vars),
+                    expr(r, &vars)
+                ));
+                vars.push(v);
+            }
+            // A call on the right of `and`: what it shows holds only where the left side was true.
+            14 => {
+                simple = false;
+                body.push_str(&format!("    if {} and (id({}) > {}) {{\n        assert {}\n    }}\n", cmp(r, &vars), expr(r, &vars), expr(r, &vars), cond(r, &vars)));
             }
             _ => {
                 simple = false;
@@ -511,6 +950,18 @@ fn proved_contracts_never_fail_and_kept_tests_change_nothing() {
         let kept = run_tests(&src, &KEEP_ALL);
         assert_eq!(plain.len(), kept.len());
         let proved = vs.iter().filter(|v| v.status == "proved").count();
+        // How many proved contracts are of functions that use each new form.
+        let mut forms = [0usize; 4];
+        for v in vs.iter().filter(|v| v.status == "proved" && v.kind == "ensures") {
+            if let Some(k) = v.f.strip_prefix('f').and_then(|n| n.parse::<usize>().ok()) {
+                let b = &gens[k].body;
+                for (i, pat) in ["match ", " / ", "break", " % "].iter().enumerate() {
+                    if b.contains(pat) {
+                        forms[i] += 1;
+                    }
+                }
+            }
+        }
         let mut failed_with_check = 0;
         for ((name, p), (name2, k)) in plain.iter().zip(kept.iter()) {
             assert_eq!(name, name2);
@@ -548,7 +999,7 @@ fn proved_contracts_never_fail_and_kept_tests_change_nothing() {
                 cex_checked += 1;
             }
         }
-        (proved, vs.len(), failed_with_check, bad.len(), cex_checked, plain.len(), plain.iter().filter(|(_, p)| p.ok).count())
+        (proved, vs.len(), failed_with_check, bad.len(), cex_checked, plain.len(), plain.iter().filter(|(_, p)| p.ok).count(), forms)
     });
     let proved: usize = results.iter().map(|r| r.0).sum();
     let total: usize = results.iter().map(|r| r.1).sum();
@@ -557,6 +1008,9 @@ fn proved_contracts_never_fail_and_kept_tests_change_nothing() {
     let cex: usize = results.iter().map(|r| r.4).sum();
     let runs: usize = results.iter().map(|r| r.5).sum();
     let passing: usize = results.iter().map(|r| r.6).sum();
+    let forms: Vec<usize> = (0..4).map(|i| results.iter().map(|r| r.7[i]).sum()).collect();
+    eprintln!("proved `ensures` of functions with match, `/`, break, `%`: {forms:?}");
+    assert!(forms.iter().all(|&n| n > 0), "a form the prover follows is never proved in the sample: {forms:?}");
     eprintln!("contracts differential: {total} contracts, {proved} proved, {disproved} functions disproved ({cex} counterexamples run), {runs} test runs, {passing} pass, {failing} end in a failed check");
     assert!(proved > 20, "too few proofs to say anything: {proved} of {total}");
     assert!(total - proved > 20, "no near misses: {proved} of {total} proved");

@@ -383,7 +383,7 @@ struct Range { lo: Int, hi: Int, invariant lo <= hi }
 - Otherwise contracts are checked at run time in debug and test builds.
 - Release builds keep `requires` checks by default (`--contracts=off` disables them); `ensures` and `invariant` are off.
 - Static verification (6.5a, `siq topic contracts`): the compiler proves what it can with its own small prover (linear integer arithmetic, conditions of `if`, `assert`, `for` ranges, the callee's `ensures` at a call; no external solver). A proved contract has no test in the code, a disproved `ensures` is the error E0518 with integers that break it, the rest stay run-time tests, so the program's behaviour never changes. `--opt=LIST,keep_contracts` keeps every test (the differential test of `compiler/tests/contracts.rs` uses it).
-- **[open]** Contracts over fields, lists that change, `match`, `/` and `%`, struct `invariant`s and `!nopanic` (6.5b to 6.5d).
+- **[open]** Contracts over fields, lists that change, struct `invariant`s and `!nopanic` (6.5c, 6.5d); `/` and `%` by a variable, `abs`/`min`/`max`, loop invariants (6.5b2).
 
 ---
 

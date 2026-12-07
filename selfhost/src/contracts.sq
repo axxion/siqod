@@ -7,10 +7,12 @@
 // prover can name, is `disproved` and comes with those integers. Anything else stays what it is today, a test at run time.
 //
 // Why it is sound: every step either states what the code does exactly or says less (a call, a field or a product the prover cannot
-// follow is a fresh unknown of its type); a body with a loop, a closure, a `match`, `?`, `defer` or anything else that leaves or repeats
-// the straight line is not analysed at all. Integer overflow stops the program, so a fact about a value holds only where the value was
-// made; the contract's own `+ - *` must be shown not to overflow too, else removing its test would turn a panic into a result. The
-// prover's own arithmetic is checked: an overflow in it is "cannot tell". Every size is capped (variables, constraints, cases, paths).
+// follow is a fresh unknown of its type); a body with a closure, `loop`, `defer` or anything else the prover does not read (the jumps it
+// reads: `if`, `match`, `?`, `return`, and `break`/`continue` in a `for` or `while`, each a path of its own) is not analysed at all.
+// What it could not write down (a `requires` it does not read, a variant it cannot tell, a `?`) makes the verdict `runtime` at most:
+// with fewer facts than the program has, the integers it finds may never reach the contract. Integer overflow stops the program, so a
+// fact about a value holds only where the value was made; the contract's own `+ - *` must be shown not to overflow too, else removing
+// its test would turn a panic into a result. The prover's own arithmetic is checked: an overflow in it is "cannot tell". Every size is capped (variables, constraints, cases, paths).
 use pkg.ast
 use pkg.diag
 use pkg.resolver
@@ -363,6 +365,8 @@ hyps:List[F]
 todo:List[ast.Stmt]
 // A loop body run once: the end of its statements is not the end of the function.
 sub:Bool
+// `a / c` already written down in this state: the quotient's unknown (the remainder is the next one), by the text of `a` and `c`.
+divs:Map[Str,Int]
 }
 fn int_range(k:types.IntTy)->Opt[(Int,Int)]{
 match k{
@@ -391,11 +395,24 @@ some(r)=>fand(mk_le(lsub(l,lconst(r.1))),mk_le(lsub(lconst(r.0),l)))
 none=>F.FUnk
 }
 }
+fn diverges(x:ast.Expr)->Bool{
+match x.kind{
+Return(_)=>true
+Break(_)=>true
+Continue=>true
+_=>false
+}
+}
+fn has_break(x:ast.Expr)->Bool{
+match x.kind{
+Break(_)=>true
+_=>false
+}
+}
 // What stops the analysis of a whole function: a node that leaves the straight line, repeats it, or hides a way out.
 fn bad_kind(e:ast.Expr)->Bool{
 match e.kind{
 Return(_)=>true
-Try(_)=>true
 Closure{..}=>true
 Match{..}=>true
 For{..}=>true
@@ -420,7 +437,7 @@ none=>true
 }
 }
 // The `if` of a statement or of a `let`: the condition is plain and the branches are blocks the prover follows. `lp` is true inside a
-// loop body, where no `return` is followed (the loop is run once, from an unknown state, and the paths that leave it are not).
+// loop body (run once, from an unknown state: a `break` or `continue` there just ends that run, a `return` ends the function).
 fn if_ok(e:ast.Expr,lp:Bool)->Bool{
 match e.kind{
 If{cond,then,else_}=>{
@@ -474,21 +491,83 @@ While{cond,body}=>clean(cond)and block_ok(body,true)
 _=>false
 }
 }
+fn is_match(e:ast.Expr)->Bool{
+match e.kind{
+Match{..}=>true
+_=>false
+}
+}
+// The value of a `let` or `var`: a plain expression, or an `if` or `match` whose branches the prover follows.
+fn init_ok(init:ast.Expr,lp:Bool)->Bool{
+if is_if(init){
+return if_ok(init,lp)
+}
+if is_match(init){
+return match_ok(init,lp)
+}
+clean(init)
+}
+// A `match` whose arms the prover follows: a plain scrutinee, guards without calls, arms that are blocks or single expressions.
+fn match_ok(e:ast.Expr,lp:Bool)->Bool{
+match e.kind{
+Match{scrutinee,arms}=>{
+if arms.len()>32 or not clean(scrutinee){
+return false
+}
+for a in arms{
+match a.guard{
+some(g)=>{
+if not clean(g)or ast.walk(g,[]).any(|x|is_call(x)){
+return false
+}
+}
+none=>{}
+}
+if not arm_ok(a.body,lp){
+return false
+}
+}
+true
+}
+_=>false
+}
+}
+fn is_call(e:ast.Expr)->Bool{
+match e.kind{
+Call{..}=>true
+_=>false
+}
+}
+// The body of an arm: a block, a `return` (or `break`, `continue` in a loop), or an expression.
+fn arm_ok(e:ast.Expr,lp:Bool)->Bool{
+match e.kind{
+BlockExpr(b)=>block_ok(b,lp)
+If{..}=>if_ok(e,lp)
+Match{..}=>match_ok(e,lp)
+Return(v)=>opt_clean(v)
+Break(v)=>lp and v.is_none()
+Continue=>lp
+_=>clean(e)
+}
+}
 fn block_ok(b:ast.Block,lp:Bool)->Bool{
 if b.stmts.len()>200 or not b.bounds.is_empty(){
 return false
 }
 for s in b.stmts{
 let good=match s.kind{
-Let{init,..}=>if is_if(init){if_ok(init,lp)}else{clean(init)}
-Var{init,..}=>if is_if(init){if_ok(init,lp)}else{clean(init)}
+Let{init,..}=>init_ok(init,lp)
+Var{init,..}=>init_ok(init,lp)
 Assign{place,value,..}=>clean(place)and clean(value)
 Assert{cond,msg}=>clean(cond)and opt_clean(msg)
 Defer(_)=>false
 ExprStmt(x)=>{
 match x.kind{
-Return(v)=>not lp and opt_clean(v)
+Return(v)=>opt_clean(v)
+Break(v)=>lp and v.is_none()
+Continue=>lp
 If{..}=>if_ok(x,lp)
+Match{..}=>match_ok(x,lp)
 For{..}=>loop_ok(x)
 While{..}=>loop_ok(x)
 _=>clean(x)
@@ -539,13 +618,32 @@ none=>{}
 }
 For{body,..}=>assigned_stmts(ck,body,mut out)
 While{body,..}=>assigned_stmts(ck,body,mut out)
+Match{arms,..}=>{
+for a in arms{
+match a.body.kind{
+BlockExpr(b)=>assigned_stmts(ck,b,mut out)
+_=>assigned_expr(ck,a.body,mut out)
+}
+}
+}
 _=>{}
 }
 }
 fn assigned_in(ck:typeck.Ck,b:ast.Block)->List[Int]{
 var out:List[Int]=[]
 assigned_stmts(ck,b,mut out)
-for x in ast.walk_block(b,[]){
+for id in calls_changing(ck,ast.walk_block(b,[])){
+out.push(id)
+}
+out
+}
+// The locals the calls of an expression may change.
+fn call_locals(ck:typeck.Ck,e:ast.Expr)->List[Int]{
+calls_changing(ck,ast.walk(e,[]))
+}
+fn calls_changing(ck:typeck.Ck,xs:List[ast.Expr])->List[Int]{
+var out:List[Int]=[]
+for x in xs{
 match x.kind{
 Call{callee,args}=>{
 for a in args{
@@ -613,6 +711,13 @@ sites:List[(Int,Int,List[Bool])]
 // Above 0 while the calls inside an expression the prover does not follow are looked at (they may not run: nothing they show is certain).
 quiet:Int
 steps:Int
+// Above 0 while an expression is looked at only for the calls in it: a `?` there is not an exit of the function.
+scratch:Int
+// The states in which a `?` ended the function, to be finished after the statement that holds it.
+exits:List[St]
+// True once a fact of the program (a `requires` of the function or of a callee, an `ensures` assumed) was left out because the prover cannot
+// write it down: the facts are then fewer than the program's, so no integers can be named as breaking a contract.
+weak:Bool
 }
 // What the analysis of one function leaves: the verdicts of its own contracts, and what its calls showed about the contracts of others.
 struct FnOut{
@@ -675,9 +780,9 @@ match self.callee_item(callee){
 some(i)=>{
 if self.elig.contains(i){
 var scratch=st
-self.quiet+=1
+self.scratch+=1
 let _r=self.eval(sub,mut scratch)
-self.quiet-=1
+self.scratch-=1
 }
 }
 none=>{}
@@ -688,7 +793,10 @@ _=>{}
 }
 }
 }
-let t=self.ty_of(e)
+self.fresh_val(self.ty_of(e))
+}
+// An unknown of the type `t`: an integer in its range, a truth value, or nothing for any other type.
+fn fresh_val(mut self,t:Opt[types.Ty])->(Val,F){
 match self.int_kind(t){
 some(k)=>{
 let v=self.fresh("?",2,false)
@@ -804,6 +912,19 @@ _=>{}
 Binary{op,lhs,rhs}=>{
 return self.binary(e,op,lhs,rhs,mut st)
 }
+Try(inner)=>{
+if not self.goal{
+// The value is unknown; where the operand is an error (or none) the function ends here, which is a path of its own (`step`).
+let r=self.eval(inner,mut st)
+if self.scratch==0{
+self.exits.push(st)
+// Whether the operand fails depends on what the prover does not know: no integers can be named for that path.
+self.weak=true
+}
+let v=self.fresh_val(self.ty_of(e))
+return(v.0,fand(r.1,v.1))
+}
+}
 Call{callee,args}=>{
 if not self.goal{
 match self.callee_item(callee){
@@ -904,7 +1025,7 @@ var oks:List[Bool]=[]
 for k in 0..f.reqs.len(){
 self.goal=true
 self.unsup=false
-var c2=St{env:cenv,hyps:[],todo:[],sub:false}
+var c2=St{env:cenv,hyps:[],todo:[],sub:false,divs:Map.new()}
 let r=self.eval(f.reqs[k],mut c2)
 self.goal=false
 var ok=false
@@ -913,6 +1034,9 @@ VB(g)=>{
 if not self.unsup{
 let conj=fand(r.1,g)
 var fs=st.hyps
+for h in c2.hyps{
+fs.push(h)
+}
 fs.push(fneg(conj))
 let sv=self.solve(fs)
 if sv==0{
@@ -920,10 +1044,19 @@ ok=true
 }
 if not has_unk(conj){
 st.hyps.push(conj)
+for h in c2.hyps{
+st.hyps.push(h)
+}
+}else{
+self.weak=true
+}
+}else{
+self.weak=true
 }
 }
+_=>{
+self.weak=true
 }
-_=>{}
 }
 oks.push(ok)
 }
@@ -955,7 +1088,7 @@ st.hyps.push(fand(mk_le(lsub(lvar(v),lconst(1))),mk_le(lsub(lconst(0),lvar(v))))
 }
 if not anymut{
 for en in f.ens{
-var c3=St{env:cenv,hyps:[],todo:[],sub:false}
+var c3=St{env:cenv,hyps:[],todo:[],sub:false,divs:Map.new()}
 match en.binding{
 some(b)=>{
 let l=self.local_at_lo(b.span.lo)
@@ -971,9 +1104,16 @@ VB(g)=>{
 let conj=fand(r.1,g)
 if not has_unk(conj){
 st.hyps.push(conj)
+for h in c3.hyps{
+st.hyps.push(h)
+}
+}else{
+self.weak=true
 }
 }
-_=>{}
+_=>{
+self.weak=true
+}
 }
 }
 }
@@ -981,7 +1121,12 @@ some((res,F.FTrue))
 }
 fn binary(mut self,e:ast.Expr,op:ast.BinOp,lhs:ast.Expr,rhs:ast.Expr,mut st:St)->(Val,F){
 let a=self.eval(lhs,mut st)
-let b=self.eval(rhs,mut st)
+var b=(Val.VO,F.FTrue)
+match op{
+And=>b=self.eval_rhs(a.0,true,rhs,mut st)
+Or=>b=self.eval_rhs(a.0,false,rhs,mut st)
+_=>b=self.eval(rhs,mut st)
+}
 let d=fand(a.1,b.1)
 match op{
 And=>{
@@ -1097,6 +1242,80 @@ return self.arith(e,a,b,-1,mut st)
 }
 Mul=>{
 return self.arith(e,a,b,0,mut st)
+}
+Div=>{
+return self.divrem(e,a,b,true,mut st)
+}
+Rem=>{
+return self.divrem(e,a,b,false,mut st)
+}
+_=>{}
+}
+self.opaque(e,mut st)
+}
+// The right side of `and` (`isand`) or `or` runs only where the left side is true (false): what it shows (the `requires` and `ensures` of its
+// calls, the quotients it makes) is a fact only there, and what its calls may change is unknown afterwards.
+fn eval_rhs(mut self,lv:Val,isand:Bool,rhs:ast.Expr,mut st:St)->(Val,F){
+var sr=st
+var guard=F.FTrue
+match lv{
+VB(x)=>{
+guard=if isand{x}else{fneg(x)}
+}
+_=>{}
+}
+sr.hyps.push(guard)
+let base=sr.hyps.len()
+let r=self.eval(rhs,mut sr)
+var shown=F.FTrue
+for k in base..sr.hyps.len(){
+shown=fand(shown,sr.hyps[k])
+}
+match lv{
+VB(_)=>st.hyps.push(forr(fneg(guard),shown))
+_=>{}
+}
+for id in call_locals(self.ck,rhs){
+self.havoc(id,mut st)
+}
+r
+}
+// `a / c` and `a % c` for a constant `c >= 1` (truncating): the quotient and the remainder are unknowns with `a == c * q + r`, `0 <= r < c`
+// where `a >= 0` and `-c < r <= 0` where `a < 0`. A divisor that is not a constant leaves the result unknown, and must not be zero.
+fn divrem(mut self,e:ast.Expr,a:(Val,F),b:(Val,F),isdiv:Bool,mut st:St)->(Val,F){
+let k=match self.int_kind(self.ty_of(e)){
+some(x)=>x
+none=>return self.opaque(e,mut st)
+}
+match a.0{
+VI(x)=>{
+match b.0{
+VI(y)=>{
+if y.vs.is_empty()and y.c>=1 and y.c<=1000000000{
+let c=y.c
+let key="{lkey(x)}/{c}"
+var q=-1
+match st.divs.get(key){
+some(v)=>q=v
+none=>{
+q=self.fresh("?",2,false)
+let rv=self.fresh("?",2,false)
+let _p=st.divs.insert(key,q)
+let eq=mk_eq(lsub(x,ladd(lscale(lvar(q),c),lvar(rv))))
+let pos=fand(fand(mk_le(lscale(x,-1)),mk_le(lscale(lvar(rv),-1))),mk_le(lsub(lvar(rv),lconst(c-1))))
+let neg=fand(fand(mk_le(ladd(x,lconst(1))),mk_le(lsub(lconst(1-c),lvar(rv)))),mk_le(lvar(rv)))
+st.hyps.push(fand(eq,forr(pos,neg)))
+st.hyps.push(range_f(lvar(q),k))
+}
+}
+let v=if isdiv{q}else{q+1}
+return(Val.VI(lvar(v)),fand(a.1,b.1))
+}
+let o=self.opaque(e,mut st)
+return(o.0,fand(fand(o.1,fand(a.1,b.1)),fneg(mk_eq(y))))
+}
+_=>{}
+}
 }
 _=>{}
 }
@@ -1483,6 +1702,9 @@ open.push(c)
 if open.is_empty(){
 return 0
 }
+if self.weak{
+return 2
+}
 for c in open{
 if self.find_model(c){
 return 1
@@ -1503,6 +1725,11 @@ out.push(b.stmts[i])
 let last=b.stmts[b.stmts.len()-1]
 match last.kind{
 ExprStmt(x)=>{
+if diverges(x){
+// A `return`, `break` or `continue` has no value to bind: it ends the path.
+out.push(last)
+return some(out)
+}
 match var_name{
 some(n)=>out.push(ast.Stmt{kind:ast.StmtKind.Var{name:n,ty:ty,init:x},span:s.span})
 none=>out.push(ast.Stmt{kind:ast.StmtKind.Let{pat:pat,ty:ty,init:x},span:s.span})
@@ -1549,6 +1776,221 @@ i-=1
 b.todo.push(else_[i])
 }
 [a,b]
+}
+// A local bound by a pattern below the top: an unknown of its type.
+fn bind_fresh(mut self,id:Int,mut st:St){
+if id<0 or id>=self.ck.local_types.len(){
+return
+}
+let r=self.fresh_val(some(self.ck.local_types[id]))
+match r.0{
+VO=>{}
+_=>{
+let _p=st.env.insert(id,r.0)
+st.hyps.push(r.1)
+}
+}
+}
+// The names a pattern binds: a name at the top of the pattern is the scrutinee itself, the others are unknown.
+fn bind_pat(mut self,p:ast.Pat,v:Val,top:Bool,mut st:St){
+match p.kind{
+Bind(n)=>{
+let id=self.local_at_lo(n.span.lo)
+if id<0{
+return
+}
+if top{
+match v{
+VO=>{}
+_=>{
+let _p=st.env.insert(id,v)
+return
+}
+}
+}
+self.bind_fresh(id,mut st)
+}
+Tuple(ps)=>{
+for q in ps{
+self.bind_pat(q,Val.VO,false,mut st)
+}
+}
+Variant{args,..}=>{
+for q in args{
+self.bind_pat(q,Val.VO,false,mut st)
+}
+}
+Struct{fields,..}=>{
+for f in fields{
+match f.1{
+some(q)=>self.bind_pat(q,Val.VO,false,mut st)
+none=>self.bind_fresh(self.local_at_lo(f.0.span.lo),mut st)
+}
+}
+}
+Or(alts)=>{
+for q in alts{
+self.bind_pat(q,v,top,mut st)
+}
+}
+_=>{}
+}
+}
+// What the scrutinee `v` being matched by `p` says, and whether that is exactly it (a weaker condition, `true`, is a fact but its denial is not).
+fn pat_cond(mut self,p:ast.Pat,v:Val,st:St)->(F,Bool){
+match p.kind{
+Wild=>(F.FTrue,true)
+Bind(_)=>(F.FTrue,true)
+Lit(e)=>{
+var sc=st
+match v{
+VI(x)=>{
+let r=self.eval(e,mut sc)
+match r.0{
+VI(l)=>{
+if l.vs.is_empty(){
+return(mk_eq(lsub(x,l)),true)
+}
+}
+_=>{}
+}
+}
+VB(x)=>{
+let r=self.eval(e,mut sc)
+match r.0{
+VB(y)=>return(forr(fand(x,y),fand(fneg(x),fneg(y))),true)
+_=>{}
+}
+}
+_=>{}
+}
+(F.FTrue,false)
+}
+Range{lo,hi,inclusive}=>{
+var sc=st
+match v{
+VI(x)=>{
+let a=self.eval(lo,mut sc)
+let b=self.eval(hi,mut sc)
+match a.0{
+VI(la)=>{
+match b.0{
+VI(lb)=>{
+if la.vs.is_empty()and lb.vs.is_empty(){
+let top=if inclusive{lb}else{lsub(lb,lconst(1))}
+return(fand(mk_le(lsub(la,x)),mk_le(lsub(x,top))),true)
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+(F.FTrue,false)
+}
+Or(alts)=>{
+var f=F.FFalse
+var ex=true
+for q in alts{
+let c=self.pat_cond(q,v,st)
+f=forr(f,c.0)
+if not c.1{
+ex=false
+}
+}
+(f,ex)
+}
+_=>(F.FTrue,false)
+}
+}
+// The statements an arm runs: its block, or its expression (bound to the `let` or `var` when the `match` is a value).
+fn arm_stmts(self,body:ast.Expr,value:Bool,pat:ast.Pat,ty:Opt[ast.Type],s:ast.Stmt,name:Opt[ast.Ident])->Opt[List[ast.Stmt]]{
+match body.kind{
+BlockExpr(b)=>{
+if not value{
+return some(b.stmts)
+}
+return self.value_branch(b,pat,ty,s,name)
+}
+_=>{}
+}
+if not value or diverges(body){
+return some([ast.stmt(ast.StmtKind.ExprStmt(body),body.span.lo,body.span.hi)])
+}
+match name{
+some(n)=>some([ast.Stmt{kind:ast.StmtKind.Var{name:n,ty:ty,init:body},span:s.span}])
+none=>some([ast.Stmt{kind:ast.StmtKind.Let{pat:pat,ty:ty,init:body},span:s.span}])
+}
+}
+// One state for each arm of a `match`: the pattern (and the arms before it not having matched) as facts, its names bound, its statements
+// to run before the rest. `value` says the `match` is the value of the `let` (`pat`) or `var` (`name`) `s`.
+fn fork_match(mut self,st:St,scrut:ast.Expr,arms:List[ast.Arm],value:Bool,pat:ast.Pat,ty:Opt[ast.Type],s:ast.Stmt,name:Opt[ast.Ident])->List[St]{
+var base=st
+let r=self.eval(scrut,mut base)
+base.hyps.push(r.1)
+var out:List[St]=[]
+var prior:List[F]=[]
+for ai in 0..arms.len(){
+let arm=arms[ai]
+var a=base
+for f in prior{
+a.hyps.push(f)
+}
+let pc=self.pat_cond(arm.pat,r.0,a)
+if has_unk(pc.0){
+self.weak=true
+}else{
+a.hyps.push(pc.0)
+}
+self.bind_pat(arm.pat,r.0,true,mut a)
+var gf=F.FTrue
+var gexact=true
+match arm.guard{
+some(g)=>{
+let gr=self.eval(g,mut a)
+a.hyps.push(gr.1)
+match gr.0{
+VB(f)=>{
+gf=f
+a.hyps.push(f)
+}
+_=>{
+gexact=false
+}
+}
+}
+none=>{}
+}
+match self.arm_stmts(arm.body,value,pat,ty,s,name){
+some(stmts)=>{
+var i=stmts.len()
+while i>0{
+i-=1
+a.todo.push(stmts[i])
+}
+}
+none=>{
+self.bail="a `match` arm without a value"
+return []
+}
+}
+out.push(a)
+// The arms after this one are reached only where it did not match.
+if pc.1 and gexact{
+let denial=fneg(fand(pc.0,gf))
+if has_unk(denial){
+self.weak=true
+}else{
+prior.push(denial)
+}
+}else{
+self.weak=true
+}
+}
+out
 }
 fn define(mut self,id:Int,init:ast.Expr,mut st:St){
 let r=self.eval(init,mut st)
@@ -1644,6 +2086,8 @@ self.run_sub(inner,body.stmts)
 }
 // `while cond`: what the body changes is unknown, the body runs where `cond` holds, and the loop ends where it does not.
 fn run_while(mut self,cond:ast.Expr,body:ast.Block,mut st:St){
+// A `break` ends the loop where the condition may be true, and without testing it again.
+let brk=ast.walk_block(body,[]).any(|x|has_break(x))
 for id in assigned_in(self.ck,body){
 self.havoc(id,mut st)
 }
@@ -1655,6 +2099,9 @@ VB(f)=>inner.hyps.push(f)
 _=>{}
 }
 self.run_sub(inner,body.stmts)
+if brk{
+return
+}
 let r2=self.eval(cond,mut st)
 st.hyps.push(r2.1)
 match r2.0{
@@ -1662,7 +2109,19 @@ VB(f)=>st.hyps.push(fneg(f))
 _=>{}
 }
 }
+// A statement, then the paths that ended in it at a `?`.
 fn step(mut self,st0:St)->List[St]{
+let out=self.step_one(st0)
+let ex=self.exits
+self.exits=[]
+for x in ex{
+if self.bail==""{
+self.finish(x,Val.VO)
+}
+}
+out
+}
+fn step_one(mut self,st0:St)->List[St]{
 var st=st0
 self.steps+=1
 if self.steps>4000{
@@ -1731,6 +2190,9 @@ return []
 }
 }
 }
+Match{scrutinee,arms}=>{
+return self.fork_match(st,scrutinee,arms,true,pat,ty,s,none)
+}
 _=>{}
 }
 self.define(id,init,mut st)
@@ -1771,6 +2233,9 @@ return []
 }
 }
 }
+Match{scrutinee,arms}=>{
+return self.fork_match(st,scrutinee,arms,true,ast.pat(ast.PatKind.Wild,0,0),ty,s,some(name))
+}
 _=>{}
 }
 self.define(id,init,mut st)
@@ -1791,6 +2256,8 @@ match op{
 Add=>r=self.arith(place,a,b,1,mut st)
 Sub=>r=self.arith(place,a,b,-1,mut st)
 Mul=>r=self.arith(place,a,b,0,mut st)
+Div=>r=self.divrem(place,a,b,true,mut st)
+Rem=>r=self.divrem(place,a,b,false,mut st)
 _=>r=self.opaque(place,mut st)
 }
 st.hyps.push(r.1)
@@ -1831,6 +2298,22 @@ return []
 }
 If{cond,then,else_}=>{
 return self.fork(st,cond,then.stmts,self.else_stmts(else_))
+}
+Match{scrutinee,arms}=>{
+return self.fork_match(st,scrutinee,arms,false,ast.pat(ast.PatKind.Wild,0,0),none,s,none)
+}
+Break(_)=>{
+// The end of a run of a loop body (`block_ok` lets one be only there).
+if not st.sub{
+self.bail="`break`"
+}
+return []
+}
+Continue=>{
+if not st.sub{
+self.bail="`continue`"
+}
+return []
 }
 _=>{
 if last{
@@ -1882,9 +2365,13 @@ match r.0{
 VB(f)=>{
 if self.unsup{
 why="it uses a value the prover does not follow"
+self.weak=true
 }
 if not self.unsup{
 let conj=fand(r.1,f)
+for k in st.hyps.len()..s2.hyps.len(){
+hyps.push(s2.hyps[k])
+}
 var fs=hyps
 fs.push(fneg(conj))
 // What a failed check on this path means is a test that stops the program, so the later checks may assume this one.
@@ -1897,11 +2384,14 @@ why=self.model
 }
 if not has_unk(conj){
 hyps.push(conj)
+}else{
+self.weak=true
 }
 }
 }
 _=>{
 why="it is not a condition the prover follows"
+self.weak=true
 }
 }
 if status>self.est[i]{
@@ -1921,12 +2411,12 @@ some(b)=>b
 none=>return FnOut{vs:out,sites:[]}
 }
 let name=d.name.name
-var p=P{ck:ck,local_at:local_at,vname:[],vkind:[],vbool:[],atoms:Map.new(),lenvars:Map.new(),base:[],ens:d.ens,goal:false,unsup:false,bail:"",paths:0,nodes:0,model:"",est:d.ens.map(|_x|0),ewhy:d.ens.map(|_x|""),elig:elig,sites:[],quiet:0,steps:0}
+var p=P{ck:ck,local_at:local_at,vname:[],vkind:[],vbool:[],atoms:Map.new(),lenvars:Map.new(),base:[],ens:d.ens,goal:false,unsup:false,bail:"",paths:0,nodes:0,model:"",est:d.ens.map(|_x|0),ewhy:d.ens.map(|_x|""),elig:elig,sites:[],quiet:0,steps:0,scratch:0,exits:[],weak:false}
 var reason=""
 if not d.generics.is_empty(){
 reason="a generic function"
 }else if not block_ok(body,false){
-reason="a body with a loop, `match`, closure, `?` or `defer`"
+reason="a body with a closure, `loop` or `defer`, or a jump or `match` the prover does not follow"
 }
 var rst:List[Int]=d.reqs.map(|_x|1)
 if reason==""{
@@ -1972,7 +2462,7 @@ p.base.push(mk_le(lsub(lconst(0),lvar(v))))
 _=>{}
 }
 }
-var st=St{env:env,hyps:hyps,todo:[],sub:false}
+var st=St{env:env,hyps:hyps,todo:[],sub:false,divs:Map.new()}
 // The `requires`, in order: each is a fact for the next, and for the body.
 for i in 0..d.reqs.len(){
 p.goal=true
@@ -1986,16 +2476,29 @@ if not p.unsup{
 let conj=fand(r.1,f)
 // A `requires` that holds for every input is a test nobody needs.
 var fs=st.hyps
+for k in st.hyps.len()..s0.hyps.len(){
+fs.push(s0.hyps[k])
+}
 fs.push(fneg(conj))
 if p.solve(fs)==0{
 rst[i]=0
 }
 if not has_unk(conj){
+let n0=st.hyps.len()
+for k in n0..s0.hyps.len(){
+st.hyps.push(s0.hyps[k])
+}
 st.hyps.push(conj)
+}else{
+p.weak=true
+}
+}else{
+p.weak=true
 }
 }
+_=>{
+p.weak=true
 }
-_=>{}
 }
 }
 var k=body.stmts.len()

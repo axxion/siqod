@@ -32,7 +32,7 @@ siq check --json                 each file has "contracts": [{kind, index, fn, s
 siq run|build|test --opt=LIST,keep_contracts    keep every test (the proved ones too)
 ```
 
-`status` is `proved`, `disproved` or `runtime`; `runtime` has a `reason` (`a body with a loop, match, closure, ? or defer`, `it uses a value the prover does not follow`, `the facts do not decide it`, `the function is named where the prover cannot see the call`). A line of the listing:
+`status` is `proved`, `disproved` or `runtime`; `runtime` has a `reason` (`a body with a closure, loop or defer, or a jump or match the prover does not follow`, `it uses a value the prover does not follow`, `the facts do not decide it`, `the function is named where the prover cannot see the call`). A line of the listing:
 
 ```text
 src/main.sq:14:11: disproved `ensures` 1 of `bad` for a = 1, b = 0
@@ -46,18 +46,20 @@ A disproved `ensures` is the error E0518. A call that may break a `requires` is 
 The prover follows a function body as straight lines of integer arithmetic and boolean tests, with no solver outside the compiler:
 
 - `Int` and the sized integer types (not `U64`): `+ - *` (a product of two unknowns is one unknown, the same for the same two), `< <= > >= == !=`, `and or not`, `Bool` values, `xs.len()` and `s.len()` of a parameter that is never changed.
-- `let`, `var`, assignment and `+= -= *=`, `if`/`else` as statement, as the tail and as the value of a `let` (the paths are followed one by one, at most 48), `return`, `assert` (a fact from there on).
+- `let`, `var`, assignment and `+= -= *= /= %=`, `if`/`else` and `match` as statement, as the tail and as the value of a `let` (the paths are followed one by one, at most 48), `return`, `assert` (a fact from there on), `?` (the path where the operand fails ends the function, and no integers are named for it).
+- `match` on an integer or `Bool`: a literal, a range, `a | b`, a name and a guard without calls say exactly when an arm runs, and the arms before it did not; any other pattern (a variant, a tuple) runs for all the prover knows, its names are unknowns.
+- `x / c` and `x % c` for a constant `c >= 1`: truncating, with `x == c * q + r`, `0 <= r < c` for `x >= 0` and `-c < r <= 0` below. The same `x / c` and `x % c` share `q` and `r`. A divisor that is not a constant leaves an unknown (and a divisor of 0 stops the program).
 - The conditions of the `if`s on the way, the `requires` (each one is a fact for the next) and an earlier `ensures` are facts.
-- `for i in a..b` (and `a..=b`): the body runs once from an unknown state in which `i` is in the range and what the body assigns is unknown; the loop leaves the rest as it was. `while cond`: the same, and `not cond` after it. A `return` inside a loop is not followed (the function is `runtime`).
+- `for i in a..b` (and `a..=b`): the body runs once from an unknown state in which `i` is in the range and what the body assigns is unknown; the loop leaves the rest as it was. `while cond`: the same, and `not cond` after it unless the body has a `break`. A `break` or `continue` ends that run of the body, a `return` in it ends the function with the facts of the run.
 - A call of a function with contracts: its `requires` must hold there (a goal) and its `ensures` are facts about the result. When **every** place that names a function with `requires` is a call that proves it, its `requires` test goes (a use as a value, in a `test`, in a loop that is not followed, in another contract, or an attribute such as `@export` keeps it).
 
 A contract is proved when the facts together with its negation have no solution in the integers (Fourier-Motzkin elimination with integer tightening, capped at 300 constraints, 64 cases, 48 paths). **Overflow stops the program**, so a value is known where it was made; the contract's own `+ - *` must be shown not to overflow as well, else removing its test would turn a panic into a result: `ensures |r| r * 2 - x == x` stays a test.
 
-Everything the prover does not know is an unknown of its type: a call without contracts, a field, `/`, `%`, a shift, a `Float`. A function with `match`, a closure, `?`, `defer`, `break`, a nested `return` in a loop, or generic parameters is not followed at all.
+Everything the prover does not know is an unknown of its type: a call without contracts, a field, `/` and `%` by a variable, a shift, a `Float`. A function with a closure, `loop`, `defer`, a `match` in the middle of an expression, a `break` outside a `for` or `while`, or generic parameters is not followed at all. The right side of `and` and `or` runs only where the left one lets it: what its calls show is a fact only there.
 
 ## Counterexamples
 
-A contract is disproved only with integers that make the facts true and the contract false, found over the inputs of the function (and lengths); an unknown (a call, a loop variable, a product) in the way makes it `runtime`. The values are those of the function's parameters: `fn bad(a, b)` with `requires a > 0` and `ensures |r| r > a` on `a - b` fails for `a = 1, b = 0`. The error means the contract is wrong for inputs its `requires` allows, whether or not a caller passes them: add what is missing to the `requires`, or fix the code.
+A contract is disproved only with integers that make the facts true and the contract false, found over the inputs of the function (and lengths); an unknown (a call, a loop variable, a product, a quotient), a `?`, a `match` on a variant, or a `requires` the prover cannot write down in the way makes it `runtime`. The values are those of the function's parameters: `fn bad(a, b)` with `requires a > 0` and `ensures |r| r > a` on `a - b` fails for `a = 1, b = 0`. The error means the contract is wrong for inputs its `requires` allows, whether or not a caller passes them: add what is missing to the `requires`, or fix the code.
 
 ## Making it provable
 
