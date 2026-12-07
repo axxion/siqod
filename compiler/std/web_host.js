@@ -421,6 +421,246 @@ function siqWorkerSource() {
         const PAD_BIT = [0, 1, 2, 3, 4, 5, -1, -1, 6, 7, 9, 10, 11, 12, 13, 14, 8];
         const thousandths = (v) => Math.round(Math.max(-1, Math.min(1, v || 0)) * 1000);
         const e = (n) => els[n];
+        // ---- requests, observers, sockets, forms and files (`web_x`). Each answer to the program is an event of its own (`reply`, `message`, `intersect`, `progress`, `file`) that the
+        // handler reads with `event_int`, `event_str` and `event_bytes`.
+        const fire = (id, ev) => {
+            event = ev;
+            const ok = call(id);
+            event = null;
+            return ok;
+        };
+        const requests = new Map();
+        let nextRequest = 1;
+        let stash = [];
+        const sockets = [null];
+        const sources = [null];
+        const observers = [null];
+        const forms = [null];
+        const files = [null];
+        const fileIds = new Map();
+        const fileId = (f) => {
+            if (!fileIds.has(f)) {
+                fileIds.set(f, files.length);
+                files.push(f);
+            }
+            return fileIds.get(f);
+        };
+        const headerText = (pairs) => pairs.map((p) => p[0].toLowerCase() + ": " + p[1]).join("\n");
+        const reply = (status, body, headers, reason) => ({ type: "reply", status, ok: status >= 200 && status < 300 ? 1 : 0, body, headers, reason });
+        // meta: method, credentials, cache, redirect, url, then the headers one to a line.
+        const parseMeta = (m) => {
+            const lines = str(m).split("\n");
+            const hs = [];
+            for (const h of lines.slice(5)) {
+                const k = h.indexOf(":");
+                if (k > 0) hs.push([h.slice(0, k).trim(), h.slice(k + 1).trim()]);
+            }
+            return { method: lines[0], creds: lines[1], cache: lines[2], redirect: lines[3], url: lines[4], headers: hs };
+        };
+        const collect = (root) => {
+            const f = new FormData();
+            for (const c of root.querySelectorAll("input,textarea,select")) {
+                if (!c.name || c.disabled) continue;
+                if (c.type === "file") {
+                    for (const x of c.files || []) f.append(c.name, x);
+                } else if ((c.type === "checkbox" || c.type === "radio") && !c.checked) {
+                } else f.append(c.name, c.value);
+            }
+            return f;
+        };
+        const ext = (op, a, b, c, d, s, t) => {
+            try {
+                switch (op) {
+                    case 1: {
+                        const m = parseMeta(s);
+                        const rid = nextRequest++;
+                        const ctl = new AbortController();
+                        const st = { reason: "", timer: null, abort: () => ((st.reason = st.reason || "aborted"), ctl.abort()) };
+                        requests.set(rid, st);
+                        const init = { method: m.method, signal: ctl.signal };
+                        if (m.creds) init.credentials = m.creds;
+                        if (m.cache) init.cache = m.cache;
+                        if (m.redirect) init.redirect = m.redirect;
+                        if (m.headers.length) init.headers = m.headers;
+                        if (d > 0) init.body = forms[d];
+                        else if (m.method !== "GET" && m.method !== "HEAD") init.body = str(t);
+                        if (b > 0) st.timer = setTimeout(() => ((st.reason = "timeout"), ctl.abort()), b);
+                        fetch(m.url, init)
+                            .then(async (r) => {
+                                const hs = [];
+                                r.headers.forEach((v, k) => hs.push([k, v]));
+                                return reply(r.status, await r.text(), headerText(hs), "");
+                            })
+                            .catch((x) => reply(0, st.reason || String(x), "", st.reason || "network"))
+                            .then((r) => {
+                                clearTimeout(st.timer);
+                                requests.delete(rid);
+                                fire(a, r);
+                            });
+                        return rid;
+                    }
+                    case 2: {
+                        const st = requests.get(a);
+                        if (st) st.abort();
+                        return 0;
+                    }
+                    case 3:
+                        stash = Array.from((a ? e(a) : document).querySelectorAll(str(s)));
+                        return stash.length;
+                    case 34:
+                        return handle((a ? e(a) : document).querySelector(str(s)));
+                    case 4:
+                        return handle(stash[a]);
+                    case 5:
+                        return handle(e(a).closest(str(s)));
+                    case 6:
+                        return handle(e(a).parentElement);
+                    case 7:
+                        stash = Array.from(e(a).children);
+                        return stash.length;
+                    case 8:
+                        return e(a).matches(str(s)) ? 1 : 0;
+                    case 9:
+                        return e(a).contains(e(b)) ? 1 : 0;
+                    case 10:
+                        return event && event.target && event.target.nodeType === 1 ? handle(event.target) : 0;
+                    case 11: {
+                        const el = e(a);
+                        const at = observers.length;
+                        const io = new IntersectionObserver(
+                            (entries) => {
+                                for (const en of entries) if (!fire(b, { type: "intersect", visible: en.isIntersecting ? 1 : 0, ratio: en.intersectionRatio, target: en.target })) break;
+                            },
+                            { rootMargin: str(s) || "0px", threshold: Number(str(t)) || 0 },
+                        );
+                        observers.push(io);
+                        io.observe(el);
+                        return at;
+                    }
+                    case 12:
+                        if (observers[a]) observers[a].disconnect();
+                        observers[a] = null;
+                        return 0;
+                    case 13: {
+                        const at = sockets.length;
+                        let w = null;
+                        try {
+                            w = new WebSocket(str(s));
+                            w.binaryType = "arraybuffer";
+                        } catch (x) {
+                            sockets.push(null);
+                            setTimeout(() => fire(a, { type: "close", code: 1006, reason: String(x), clean: 0 }), 0);
+                            return at;
+                        }
+                        sockets.push(w);
+                        w.onopen = () => fire(a, { type: "open" });
+                        w.onmessage = (m) => fire(a, typeof m.data === "string" ? { type: "message", data: m.data, binary: 0 } : { type: "message", data: "", binary: 1, bytes: new Uint8Array(m.data) });
+                        w.onclose = (m) => fire(a, { type: "close", code: m.code, reason: m.reason, clean: m.wasClean ? 1 : 0 });
+                        return at;
+                    }
+                    case 14: {
+                        const w = sockets[a];
+                        if (!w || w.readyState !== 1) return 0;
+                        w.send(str(s));
+                        return 1;
+                    }
+                    case 15:
+                        if (sockets[a]) sockets[a].close(b, str(s) || undefined);
+                        return 0;
+                    case 35:
+                        return sockets[a] ? sockets[a].readyState : 3;
+                    case 16: {
+                        const es = new EventSource(str(s), { withCredentials: b !== 0 });
+                        const at = sources.length;
+                        sources.push(es);
+                        const send = (name) => (m) => fire(a, { type: name, data: m.data === undefined ? "" : m.data, lastEventId: m.lastEventId || "" });
+                        es.onopen = () => fire(a, { type: "open", data: "" });
+                        es.onerror = () => fire(a, { type: "error", data: "" });
+                        es.onmessage = send("message");
+                        for (const n of str(t).split("\n")) if (n) es.addEventListener(n, send(n));
+                        return at;
+                    }
+                    case 17:
+                        if (sources[a]) {
+                            sources[a].onopen = sources[a].onerror = sources[a].onmessage = null;
+                            sources[a].close();
+                            sources[a] = null;
+                        }
+                        return 0;
+                    case 18:
+                        forms.push(new FormData());
+                        return forms.length - 1;
+                    case 19: {
+                        const el = e(a);
+                        forms.push(el instanceof HTMLFormElement ? new FormData(el) : collect(el));
+                        return forms.length - 1;
+                    }
+                    case 20:
+                        if (b) forms[a].append(str(s), str(t));
+                        else forms[a].set(str(s), str(t));
+                        return 0;
+                    case 21:
+                        forms[a].append(str(s), files[b]);
+                        return 0;
+                    case 22: {
+                        const v = forms[a].get(str(s));
+                        return v === null ? -1 : text(v instanceof File ? v.name : String(v));
+                    }
+                    case 23:
+                        return Array.from(forms[a].keys()).length;
+                    case 24:
+                        stash = Array.from(e(a).files || []);
+                        return stash.length;
+                    case 25:
+                        return fileId(stash[a]);
+                    case 26:
+                        return files[a].size;
+                    case 27:
+                        return text(files[a].name);
+                    case 28:
+                        return text(files[a].type || "");
+                    case 29:
+                        files[a]
+                            .arrayBuffer()
+                            .then((buf) => new Uint8Array(buf), () => new Uint8Array(0))
+                            .then((bytes) => fire(b, { type: "file", bytes }));
+                        return 0;
+                    case 31:
+                        result = event && event.bytes ? event.bytes : new Uint8Array(0);
+                        return result.length;
+                    case 36: {
+                        const m = parseMeta(s);
+                        const rid = nextRequest++;
+                        const x = new XMLHttpRequest();
+                        const st = { abort: () => x.abort() };
+                        requests.set(rid, st);
+                        x.open(m.method, m.url);
+                        for (const h of m.headers) x.setRequestHeader(h[0], h[1]);
+                        x.withCredentials = m.creds === "include";
+                        if (c > 0) x.timeout = c;
+                        x.upload.onprogress = (p) => fire(a, { type: "progress", loaded: p.loaded, total: p.lengthComputable ? p.total : 0 });
+                        const end = (reason) => {
+                            requests.delete(rid);
+                            const hs = x
+                                .getAllResponseHeaders()
+                                .split(/\r?\n/)
+                                .filter((l) => l)
+                                .join("\n");
+                            fire(b, reply(reason ? 0 : x.status, reason || x.responseText, reason ? "" : hs, reason));
+                        };
+                        x.onload = () => end("");
+                        x.onerror = () => end("network");
+                        x.ontimeout = () => end("timeout");
+                        x.onabort = () => end("aborted");
+                        x.send(forms[d]);
+                        return rid;
+                    }
+                }
+            } catch (x) {
+                console.error("std.web: " + x);
+            }
+            return 0;
+        };
         return {
             // Starts listening for the first gesture; 1 when the page has WebAudio, else 0.
             audio_attach: (id) => {
@@ -729,6 +969,19 @@ function siqWorkerSource() {
             web_push_state: (u) => void history.pushState(null, "", str(u)),
             web_replace_state: (u) => void history.replaceState(null, "", str(u)),
             web_set_title: (t) => void (document.title = str(t)),
+            // The rest of the page (`std.web`'s requests with headers, the DOM in more detail, observers, sockets, forms and uploads): one function, by number.
+            web_x: (op, a, b, c, d, s, t) => ext(op, a, b, c, d, s, t),
+            // Bytes: op 14 sends `data` as a binary message of socket `a`, op 32 copies the bytes the last `event_bytes` measured into `data`.
+            web_xb: (op, a, data) => {
+                if (op === 14) {
+                    const w = sockets[a];
+                    if (!w || w.readyState !== 1) return 0;
+                    w.send(new Uint8Array(memory().buffer, data + 16, len(data)).slice());
+                    return 1;
+                }
+                new Uint8Array(memory().buffer, data + 16, Math.min(len(data), result.length)).set(result.subarray(0, len(data)));
+                return result.length;
+            },
             web_canvas_new: (w, h) => {
                 const c = document.createElement("canvas");
                 c.width = w;

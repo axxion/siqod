@@ -659,3 +659,25 @@ pub fn x_server() -> Option<XServer> {
     }
     None
 }
+
+/// The lines that `tests/web/net.sq` shows on its page, which the test in a browser (`tests/web.rs`) and the one on the fake page (`tests/web_fake.rs`) both expect (one line per
+/// element, `id=text`).
+pub const NET_PAGE_LINES: &[&str] = &[
+    "dom=3 3 true true false item 3 true true true true true",
+    "echo=200 true yes POST|tok123|application/json|{\"a\":1}",
+    "missing=404 false true 0",
+    "timeout=0 false timeout timeout",
+    "slow=0 aborted",
+    "delegate=item 2 via SPAN like true in item true kids 2",
+    "delegate=item 3 via EM like false in item true kids 2",
+    "seen=loads 0 false",
+    "seen=loads 1 true",
+    "seen=loads 1 false",
+    "seen=loads 2 true",
+    "ws=open|echo:hello|bin 3 3",
+    "wsclose=1000 true",
+    "sse=|open::|message:one:|like:two:7",
+    "fileread=a.txt 5 text/plain hello 5",
+    "upload=200 true fields:title,photo,box,extra;file:a.txt full true fields 4 hello a.txt",
+    "upabort=0 aborted",
+];

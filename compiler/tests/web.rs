@@ -94,7 +94,7 @@ fn visit(browser: &Path, url: &str, budget: u32) -> String {
     visit_with(browser, url, budget, &[])
 }
 
-/// `visit` with more switches for the browser.
+/// `visit` with more switches for the browser (a `budget` of 0: real time, the page ends the visit itself by holding its `load` event until it is done).
 fn visit_with(browser: &Path, url: &str, budget: u32, extra: &[&str]) -> String {
     // One browser at a time in this process, however many tests run at once: several headless browsers starting together on a loaded
     // machine lose their pages (a browser that never answers). The lock is held for the run of the browser only (the pages are built
@@ -113,7 +113,7 @@ fn visit_with(browser: &Path, url: &str, budget: u32, extra: &[&str]) -> String 
             .args(["--use-mock-keychain", "--password-store=basic"])
             .args(extra)
             .arg(format!("--user-data-dir={}", profile.display()))
-            .arg(format!("--virtual-time-budget={budget}"))
+            .args(if budget > 0 { vec![format!("--virtual-time-budget={budget}")] } else { vec![] })
             .arg("--dump-dom")
             .arg(url);
         out = common::run_limited(cmd, 180);
@@ -1073,6 +1073,282 @@ fn tasks_wait_for_frames_and_answers_of_the_page() {
     let next: i64 = log.split("next ").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|s| s.parse().ok()).unwrap_or(99);
     assert!((0..=3).contains(&next), "the next handler is number {next}\n{log}");
     assert!(log.contains("true exited") || log.trim_end().ends_with("exited"), "{log}");
+    let _ = std::fs::remove_dir_all(&site);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- The server of the net page (5.5f): the files of a directory and, besides them, the paths the page's requests go to.
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5A827999),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let t = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = t;
+        }
+        h = [h[0].wrapping_add(a), h[1].wrapping_add(b), h[2].wrapping_add(c), h[3].wrapping_add(d), h[4].wrapping_add(e)];
+    }
+    let mut out = [0u8; 20];
+    for (i, v) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// A frame of a WebSocket from the server (never masked).
+fn ws_frame(op: u8, payload: &[u8]) -> Vec<u8> {
+    let mut f = vec![0x80 | op, payload.len() as u8];
+    f.extend_from_slice(payload);
+    f
+}
+
+fn serve_net(dir: PathBuf) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let dir = dir.clone();
+            let finished = finished.clone();
+            std::thread::spawn(move || net_request(stream, &dir, &finished));
+        }
+    });
+    port
+}
+
+fn net_reply(stream: &mut TcpStream, status: &str, extra: &str, body: &[u8]) {
+    let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n", body.len());
+    let _ = stream.write_all(body);
+}
+
+fn net_request(mut stream: TcpStream, dir: &Path, finished: &std::sync::atomic::AtomicBool) {
+    let mut head = vec![];
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") && head.len() < 16384 {
+        match stream.read(&mut byte) {
+            Ok(1) => head.push(byte[0]),
+            _ => return,
+        }
+    }
+    let text = String::from_utf8_lossy(&head).to_string();
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or("");
+    let method = first.split(' ').next().unwrap_or("").to_string();
+    let target = first.split(' ').nth(1).unwrap_or("/");
+    let path = target.split(['?', '#']).next().unwrap_or("/").trim_start_matches('/').to_string();
+    let headers: Vec<(String, String)> = lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string())).collect();
+    let header = |name: &str| headers.iter().find(|h| h.0 == name).map(|h| h.1.clone()).unwrap_or_default();
+    let mut body = vec![0u8; header("content-length").parse().unwrap_or(0)];
+    if !body.is_empty() && stream.read_exact(&mut body).is_err() {
+        return;
+    }
+    match path.as_str() {
+        // What the request carried, back: method, CSRF header, content type and body; the answer has a header of its own.
+        "echo" => {
+            let said = format!("{method}|{}|{}|{}", header("x-csrf-token"), header("content-type"), String::from_utf8_lossy(&body));
+            net_reply(&mut stream, "200 OK", "X-Seen: yes\r\n", said.as_bytes());
+        }
+        "slow" => {
+            std::thread::sleep(std::time::Duration::from_millis(2500));
+            net_reply(&mut stream, "200 OK", "", b"late");
+        }
+        "slowup" => {
+            std::thread::sleep(std::time::Duration::from_millis(3000));
+            net_reply(&mut stream, "200 OK", "", b"late");
+        }
+        // The names of the fields of a multipart body, in order, and the name of the file.
+        "up" => {
+            let all = String::from_utf8_lossy(&body).to_string();
+            let mut names = vec![];
+            let mut file = String::new();
+            for part in all.split("form-data; name=\"").skip(1) {
+                names.push(part.split('"').next().unwrap_or("").to_string());
+                if let Some(f) = part.split("filename=\"").nth(1) {
+                    file = f.split('"').next().unwrap_or("").to_string();
+                }
+            }
+            net_reply(&mut stream, "200 OK", "", format!("fields:{};file:{file}", names.join(",")).as_bytes());
+        }
+        // The page's own script ends by asking for `finish`: until then `hold.js` is a script that does not arrive, and a document is not dumped before it has loaded. The browser
+        // runs in real time, as a timeout and a socket need (`--virtual-time-budget` stops the page's timers while a request is open).
+        "hold.js" => {
+            for _ in 0..12000 {
+                if finished.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            net_reply(&mut stream, "200 OK", "", b"");
+        }
+        "finish" => {
+            finished.store(true, std::sync::atomic::Ordering::SeqCst);
+            net_reply(&mut stream, "200 OK", "", b"done");
+        }
+        // An echo: a text comes back with `echo:` before it, bytes come back reversed, a close frame is answered with the same code.
+        "ws" => {
+            let accept = base64(&sha1(format!("{}258EAFA5-E914-47DA-95CA-C5AB0DC85B11", header("sec-websocket-key")).as_bytes()));
+            let _ = write!(stream, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+            loop {
+                let mut h = [0u8; 2];
+                if stream.read_exact(&mut h).is_err() {
+                    return;
+                }
+                let op = h[0] & 15;
+                let mut n = (h[1] & 127) as usize;
+                if n == 126 {
+                    let mut x = [0u8; 2];
+                    let _ = stream.read_exact(&mut x);
+                    n = u16::from_be_bytes(x) as usize;
+                }
+                let mut mask = [0u8; 4];
+                if h[1] & 128 != 0 {
+                    let _ = stream.read_exact(&mut mask);
+                }
+                let mut p = vec![0u8; n];
+                if stream.read_exact(&mut p).is_err() {
+                    return;
+                }
+                for (i, b) in p.iter_mut().enumerate() {
+                    *b ^= mask[i % 4];
+                }
+                let sent = match op {
+                    1 => stream.write_all(&ws_frame(1, format!("echo:{}", String::from_utf8_lossy(&p)).as_bytes())),
+                    2 => {
+                        p.reverse();
+                        stream.write_all(&ws_frame(2, &p))
+                    }
+                    8 => {
+                        let _ = stream.write_all(&ws_frame(8, &[3, 232]));
+                        return;
+                    }
+                    9 => stream.write_all(&ws_frame(10, &p)),
+                    _ => Ok(()),
+                };
+                if sent.is_err() {
+                    return;
+                }
+            }
+        }
+        // A stream with two events, then silence (a comment now and then) until the page closes it.
+        "events" => {
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\ndata: one\n\nevent: like\nid: 7\ndata: two\n\n");
+            while stream.write_all(b": keep\n\n").is_ok() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        _ => {
+            let file = dir.join(&path);
+            let data = if path.contains("..") { None } else { std::fs::read(&file).ok() };
+            let kind = match file.extension().and_then(|e| e.to_str()) {
+                Some("html") => "text/html; charset=utf-8",
+                Some("js") => "text/javascript",
+                Some("wasm") => "application/wasm",
+                _ => "application/octet-stream",
+            };
+            match data {
+                Some(b) => {
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len());
+                    let _ = stream.write_all(&b);
+                }
+                None => net_reply(&mut stream, "404 Not Found", "", b"no"),
+            }
+        }
+    }
+}
+
+/// A page of requests, a list, a watch, sockets, a form and uploads (5.5f, `tests/web/net.sq`; CF-06 to CF-09) in a real browser against a real server: the request carries its CSRF header and
+/// JSON type and the answer's header is read, a timeout and an abort end their requests with their reasons, one handler serves the clicks on a list, the watch on the sentinel sees
+/// the page scrolled, the WebSocket echoes and closes with 1000, the event stream brings two events and is closed, a chosen file is read, and the multipart upload reports its
+/// progress and its answer and can be aborted. The lines are the ones the page for tests (`tests/web_fake.rs`) gives.
+#[test]
+fn the_net_page_works_in_a_browser() {
+    let Some(browser) = browser() else {
+        eprintln!("skipped: no Chromium-family browser (SIQOD_BROWSER=path)");
+        return;
+    };
+    let site = common::scratch("web-net");
+    let dir = common::program("net.sq", &example("net.sq"));
+    let built = build_page(&dir, "net.sq", &site, "net", &[]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    let script = "const until = async (f) => { for (let i = 0; i < 1500; i++) { if (f()) return true; await sleep(20); } return false; };
+        const text = (id) => $(id).textContent;
+        const out = [];
+        const rec = (id) => { out.push(id + '=' + text(id)); $('result').textContent = out.join('\\n'); };
+        const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const bottom = async () => { window.scrollTo(0, document.body.scrollHeight); await frames(); };
+        const top = async () => { window.scrollTo(0, 0); await frames(); };
+        await until(() => $('b-echo'));
+        out.push('dom=' + text('dom'));
+        $('b-echo').click(); await until(() => text('echo') !== ''); rec('echo');
+        $('b-missing').click(); await until(() => text('missing') !== ''); rec('missing');
+        $('b-timeout').click(); await until(() => text('timeout') !== ''); rec('timeout');
+        $('b-slow').click(); await sleep(100); $('b-abort').click(); await until(() => text('slow') !== ''); rec('slow');
+        document.querySelector('#item2 .like').click(); rec('delegate');
+        document.querySelector('#item3 em').click(); rec('delegate');
+        $('timeline').click(); rec('delegate');
+        await until(() => text('seen') !== ''); rec('seen');
+        await bottom(); await until(() => text('seen') === 'loads 1 true'); rec('seen');
+        await top(); await until(() => text('seen') === 'loads 1 false'); rec('seen');
+        await bottom(); await until(() => text('seen') === 'loads 2 true'); rec('seen');
+        $('b-stop').click(); await top(); await sleep(400); rec('seen');
+        $('b-ws').click(); await until(() => text('ws').includes('echo:hello'));
+        $('b-ws-bin').click(); await until(() => text('ws').includes('bin 3 3')); rec('ws');
+        $('b-ws-close').click(); await until(() => text('wsclose') !== ''); rec('wsclose');
+        $('b-sse').click(); await until(() => text('sse').includes('like:two:7')); $('b-sse-close').click(); rec('sse');
+        const dt = new DataTransfer(); dt.items.add(new File(['hello'], 'a.txt', { type: 'text/plain' })); $('file').files = dt.files;
+        $('b-read').click(); await until(() => text('fileread') !== ''); rec('fileread');
+        $('b-upload').click(); await until(() => text('upload') !== ''); rec('upload');
+        $('b-upslow').click(); await sleep(100); $('b-upabort').click(); await until(() => text('upabort') !== ''); rec('upabort');
+        $('result').textContent = out.join('\\n') + '\\nstatus=' + siq.status;
+        await fetch('finish');";
+    // The visit ends when the page has finished: `hold.js` is a script that arrives when the page asks for `finish`.
+    let page = drive_raw("net", "", script).replace("<script src=\"net.js\"", "<script async src=\"hold.js\"></script>
+<script src=\"net.js\"");
+    std::fs::write(site.join("drive.html"), page).unwrap();
+    let port = serve_net(site.clone());
+    let dom = visit(&browser, &format!("http://127.0.0.1:{port}/drive.html"), 0);
+    let result = text_of(&dom, "pre", "result").unwrap_or_default();
+    for line in common::NET_PAGE_LINES {
+        assert!(result.lines().any(|l| l == *line), "missing {line:?} in\n{result}\n{dom}");
+    }
+    assert!(result.lines().any(|l| l == "status=exited"), "{result}");
     let _ = std::fs::remove_dir_all(&site);
     let _ = std::fs::remove_dir_all(&dir);
 }

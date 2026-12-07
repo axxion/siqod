@@ -168,6 +168,37 @@ fn the_counter_and_services_pages_give_the_values_of_their_browser_tests() {
 }
 
 #[test]
+fn requests_with_headers_delegation_watches_sockets_streams_and_uploads_on_the_page_for_tests() {
+    // `tests/web/net.sq` (CF-06 to CF-09) with the lines `the_net_page_works_in_a_browser` expects of the browser, and what only the fake can see: the requests as the program made
+    // them, the messages it sent, the watches and streams it left open.
+    let got = drive("net", Some(("net.sq", "!web")));
+    assert_lines(&got, common::NET_PAGE_LINES);
+    assert_lines(
+        &got,
+        &[
+            "ws=open sent [\"hello\"] open true",
+            "sent bytes [1, 2, 3]",
+            "socket open false sockets 1 ws://localhost/ws",
+            "watches 0",
+            "source closed true http://localhost/events",
+            "sent POST echo creds include timeout 0 upload false aborted false auth - kind - form 0",
+            "sent GET missing creds  timeout 0 upload false aborted false auth Bearer u kind - form 0",
+            "sent GET slow creds  timeout 200 upload false aborted false auth - kind - form 0",
+            "sent GET slow creds  timeout 0 upload false aborted true auth - kind - form 0",
+            "sent POST up creds  timeout 0 upload true aborted false auth - kind - form 4",
+            "sent PUT slowup creds  timeout 0 upload true aborted true auth - kind avatar form 3",
+        ],
+    );
+}
+
+#[test]
+fn each_function_of_requests_the_dom_watches_sockets_streams_forms_and_uploads_works_on_the_page_for_tests() {
+    // `tests/web_fake/net_api.sq`: every function of 5.5f one line a check, the interpreter and the executable alike (`drive` compares them); the handler slots are back at where they were.
+    let got = drive("net_api", None);
+    assert_eq!(got, read("compiler/tests/web_fake/net_api.expected"), "net_api output");
+}
+
+#[test]
 fn pointers_wheel_keys_composition_and_clipboard_carry_their_fields_on_the_page_for_tests() {
     let got = drive("pointer", Some(("pointer.sq", "!web")));
     // The lines `pointers_wheel_keys_composition_and_clipboard_events_carry_their_fields` expects of the browser.

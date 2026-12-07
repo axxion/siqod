@@ -8,7 +8,7 @@ canvas    web.canvas(w, h)   el.put_pixels(cv.pixels(), w, h, x, y)   (a gfx.Can
 events    el.on("click", || ...)  web.window_on("keydown", ..)  web.document_on("keyup", ..)   web.prevent_default()
 timers    web.set_timeout(ms, f) set_interval(ms, f) request_frame(f) -> Int   web.clear_timer(n)   web.now()
 loops     web.frame_loop(|dt| ..) -> Int (dt seconds, at most 0.25)   web.fixed_step(hz, |step| .., |alpha| ..)   web.frame_time() (ms)
-network   web.fetch(url, |r| ..)  web.send(method, url, body, |r| ..)   r.status (0: not made, body is the reason) r.body
+network   web.fetch(url, |r| ..)  web.send(method, url, body, |r| ..)   r.status (0: not made, body is the reason) r.body   headers, abort, delegation, sockets, uploads: `siq topic web2`
 storage   web.storage_get(k) -> Opt[Str] storage_set(k, v) storage_remove(k)   location() push_state(url) replace_state(url) set_title(s) log(s) error(s)
 ```
 
