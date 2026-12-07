@@ -156,9 +156,14 @@ fn path(p: &Path) -> String {
 
 /// Our client against node's server: what the client printed (and what node printed, which is nothing).
 fn client_run(node: &str, dir: &Path, how: &How, tls: bool) -> String {
+    client_run_of(node, dir, how, tls, "node_server.mjs", "cli", "")
+}
+
+/// `client_run` for any pair of a node server (`script`, which prints what is in `rest_want` when it ends) and a client program of `src`.
+fn client_run_of(node: &str, dir: &Path, how: &How, tls: bool, script: &str, prog: &str, rest_want: &str) -> String {
     let certs = dir.join("certs");
     let mut cmd = Command::new(node);
-    cmd.arg(dir.join("tools/node_server.mjs"));
+    cmd.arg(dir.join("tools").join(script));
     if tls {
         cmd.args([path(&certs.join("chain.pem")), path(&certs.join("key.pem"))]);
     }
@@ -167,14 +172,19 @@ fn client_run(node: &str, dir: &Path, how: &How, tls: bool) -> String {
     if tls {
         cargs.push(path(&certs.join("root.pem")));
     }
-    let out = run_program(how.command(dir, "cli", &cargs), "the client");
-    let rest = peer.finish("node_server.mjs");
-    assert_eq!(rest, "", "node's server printed something");
+    let out = run_program(how.command(dir, prog, &cargs), "the client");
+    let rest = peer.finish(script);
+    assert_eq!(lf(&rest), rest_want, "node's server printed something else at the end");
     out
 }
 
 /// Our server against node's client: what the client printed (and what the server printed).
 fn server_run(node: &str, dir: &Path, how: &How, tls: bool) -> String {
+    server_run_of(node, dir, how, tls, "srv", "node_client.mjs")
+}
+
+/// `server_run` for any pair of a server program of `src` and a node client (`script`).
+fn server_run_of(node: &str, dir: &Path, how: &How, tls: bool, prog: &str, script: &str) -> String {
     let certs = dir.join("certs");
     let portfile = dir.join("port.txt");
     let _ = std::fs::remove_file(&portfile);
@@ -182,7 +192,7 @@ fn server_run(node: &str, dir: &Path, how: &How, tls: bool) -> String {
     if tls {
         sargs.extend([path(&certs.join("chain.pem")), path(&certs.join("key.pem"))]);
     }
-    let mut server = how.command(dir, "srv", &sargs).spawn().unwrap();
+    let mut server = how.command(dir, prog, &sargs).spawn().unwrap();
     let end = Instant::now() + Duration::from_secs(60);
     let port = loop {
         if let Ok(t) = std::fs::read_to_string(&portfile) {
@@ -199,7 +209,7 @@ fn server_run(node: &str, dir: &Path, how: &How, tls: bool) -> String {
         std::thread::sleep(Duration::from_millis(50));
     };
     let mut cmd = Command::new(node);
-    cmd.arg(dir.join("tools/node_client.mjs")).arg(&port);
+    cmd.arg(dir.join("tools").join(script)).arg(&port);
     if tls {
         cmd.arg(path(&certs.join("root.pem")));
     }
@@ -216,9 +226,14 @@ fn server_run(node: &str, dir: &Path, how: &How, tls: bool) -> String {
 
 /// Our server against the raw peer of `tools/peer.py` (frames written by hand: the windows to the byte, the connection errors, a flood of resets).
 fn raw_run(py: &str, dir: &Path, how: &How) -> String {
+    raw_run_of(py, dir, how, "srv", "peer.py")
+}
+
+/// `raw_run` for any server program of `src` and raw peer of `tools`.
+fn raw_run_of(py: &str, dir: &Path, how: &How, prog: &str, script: &str) -> String {
     let portfile = dir.join("port.txt");
     let _ = std::fs::remove_file(&portfile);
-    let mut server = how.command(dir, "srv", &[path(&portfile)]).spawn().unwrap();
+    let mut server = how.command(dir, prog, &[path(&portfile)]).spawn().unwrap();
     let end = Instant::now() + Duration::from_secs(60);
     let port = loop {
         if let Ok(t) = std::fs::read_to_string(&portfile) {
@@ -232,10 +247,10 @@ fn raw_run(py: &str, dir: &Path, how: &How) -> String {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    let o = common::output_within(Command::new(py).arg(dir.join("tools/peer.py")).arg(&port)).unwrap();
+    let o = common::output_within(Command::new(py).arg(dir.join("tools").join(script)).arg(&port)).unwrap();
     if !o.status.success() {
         let _ = server.kill();
-        panic!("peer.py: {}{}", String::from_utf8_lossy(&o.stderr), common::text(&o.stdout));
+        panic!("{script}: {}{}", String::from_utf8_lossy(&o.stderr), common::text(&o.stdout));
     }
     let mut out = String::new();
     server.stdout.take().unwrap().read_to_string(&mut out).unwrap();
@@ -302,6 +317,122 @@ fn our_server_answers_a_raw_peer_and_refuses_what_the_rfc_forbids() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A node whose `http2` has the setting of extended CONNECT (RFC 8441): a feature probe, not a version.
+fn node_connect() -> Option<&'static str> {
+    node().filter(|c| Command::new(c).args(["-e", "const h=require('http2'); process.exit('enableConnectProtocol' in h.getDefaultSettings()?0:1)"]).output().is_ok_and(|o| o.status.success()))
+}
+
+/// WebSocket over HTTP/2 (6.6e2): our client against node's server and node's client against our server print the same 13 lines (ordinary requests,
+/// WebSocket streams, a refusal, all on one connection), in both directions, over h2c and TLS.
+fn check_ws(node: &str, dir: &Path, how: &dyn Fn(&str) -> How, label: &str, tls_too: bool) {
+    let want = expected("ws.txt");
+    for tls in [false, true] {
+        if tls && !tls_too {
+            continue;
+        }
+        let kind = if tls { "TLS" } else { "h2c" };
+        assert_text(&client_run_of(node, dir, &how("wscli"), tls, "node_ws_server.mjs", "wscli", "sessions 1\n"), &want, &format!("{label}: our client against node ({kind})"));
+        assert_text(&server_run_of(node, dir, &how("wssrv"), tls, "wssrv", "node_ws_client.mjs"), &want, &format!("{label}: node against our server ({kind})"));
+    }
+}
+
+#[test]
+fn websocket_over_http2_agrees_with_node_on_the_interpreter() {
+    let Some(node) = node_connect() else {
+        eprintln!("skipped: no node with http2 and extended CONNECT");
+        return;
+    };
+    let dir = package("h2ws-peers-interp");
+    check_ws(node, &dir, &|_| How::Interpreter, "interpreter", true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn websocket_over_http2_agrees_with_node_natively_for_every_number_of_threads() {
+    let Some(node) = node_connect() else {
+        eprintln!("skipped: no node with http2 and extended CONNECT");
+        return;
+    };
+    let dir = package("h2ws-peers-native");
+    let exes: Vec<(&str, PathBuf)> = ["wscli", "wssrv"].iter().map(|n| (*n, build(&dir, n, None))).collect();
+    for threads in ["1", "2", "8"] {
+        let how = |n: &str| How::Exe(exes.iter().find(|(m, _)| *m == n).unwrap().1.clone(), threads);
+        check_ws(node, &dir, &how, &format!("native, {threads} threads"), threads == "1");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn our_server_speaks_websocket_over_http2_to_a_raw_peer() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3");
+        return;
+    };
+    let dir = package("h2ws-raw-interp");
+    assert_text(&raw_run_of(py, &dir, &How::Interpreter, "wssrv", "wspeer.py"), &expected("wspeer.txt"), "interpreter");
+    let _ = std::fs::remove_dir_all(&dir);
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let dir = package("h2ws-raw-native");
+        let exe = build(&dir, "wssrv", None);
+        for threads in ["1", "2", "8"] {
+            assert_text(&raw_run_of(py, &dir, &How::Exe(exe.clone(), threads), "wssrv", "wspeer.py"), &expected("wspeer.txt"), &format!("native, {threads} threads"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The retry of requests the server did not process (after GOAWAY): our client against the raw server of `tools/goaway_server.py`.
+fn goaway_run(py: &str, dir: &Path, how: &How) -> (String, String) {
+    let mut cmd = Command::new(py);
+    cmd.arg(dir.join("tools/goaway_server.py"));
+    let peer = start_peer(cmd, "goaway_server.py");
+    let out = run_program(how.command(dir, "goaway", &[peer.port.clone()]), "the client");
+    let rest = peer.finish("goaway_server.py");
+    (out, rest)
+}
+
+#[test]
+fn requests_the_server_did_not_process_go_again_on_a_new_connection() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3");
+        return;
+    };
+    let dir = package("h2-goaway");
+    let (out, rest) = goaway_run(py, &dir, &How::Interpreter);
+    assert_text(&out, &expected("goaway.txt"), "the client on the interpreter");
+    assert_text(&rest, &expected("goaway_srv.txt"), "the server's log, the interpreter");
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let exe = build(&dir, "goaway", None);
+        for threads in ["1", "2", "8"] {
+            let (out, rest) = goaway_run(py, &dir, &How::Exe(exe.clone(), threads));
+            assert_text(&out, &expected("goaway.txt"), &format!("the client natively, {threads} threads"));
+            assert_text(&rest, &expected("goaway_srv.txt"), &format!("the server's log, {threads} threads"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `src/wsloop.sq`: servers and clients in one program (the options of `ws.connect_with`, a WebSocket that shares a client's connection), no peer: the same
+/// lines on the interpreter and natively with 1, 2 and 8 threads.
+#[test]
+fn websocket_over_http2_in_one_program_prints_the_same_lines_everywhere() {
+    let dir = package("h2ws-loop");
+    let certs = dir.join("certs");
+    let args: Vec<String> = ["chain.pem", "key.pem", "root.pem"].iter().map(|f| path(&certs.join(f))).collect();
+    assert_text(&run_program(How::Interpreter.command(&dir, "wsloop", &args), "the interpreter"), &expected("wsloop.txt"), "interpreter");
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let exe = build(&dir, "wsloop", None);
+        for threads in ["1", "2", "8"] {
+            assert_text(&run_program(How::Exe(exe.clone(), threads).command(&dir, "wsloop", &args), "native"), &expected("wsloop.txt"), &format!("native, {threads} threads"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

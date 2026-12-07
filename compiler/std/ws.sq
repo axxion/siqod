@@ -61,10 +61,12 @@ pub max_size:Int
 pub fragment:Int
 /// How a `wss` server is checked.
 pub tls:tls.Options
+/// WebSocket over HTTP/2 (RFC 8441) for a client: `Off` (at first) is HTTP/1.1's upgrade; `Auto` asks `wss` for `h2` by ALPN and, when the server chooses it and allows extended CONNECT, speaks WebSocket on a stream of that connection (anything else goes on with HTTP/1.1 on a new connection); `Only` fails when it cannot (`ws` is h2c with prior knowledge). A server needs no option: `serve_http` takes both.
+pub h2:http.H2Mode
 }
 /// The defaults.
 pub fn options()->ws.Options{
-ws.Options{protocols:[],headers:[],origin:"",origins:[],timeout:0,handshake_ms:10000,max_size:16777216,fragment:0,tls:tls.options()}
+ws.Options{protocols:[],headers:[],origin:"",origins:[],timeout:0,handshake_ms:10000,max_size:16777216,fragment:0,tls:tls.options(),h2:http.H2Mode.Off}
 }
 // No frame is longer than this (2^56 bytes), whatever `max_size` says: sums of lengths cannot overflow.
 const LIMIT:Int=72057594037927936
@@ -460,6 +462,10 @@ priv dead:Bool
 priv sub:Str
 priv target:Str
 priv headers:List[(Str,Str)]
+// A connection over a stream of an HTTP/2 connection (RFC 8441): the bytes go through it and not through `c` and `t`.
+priv h:Opt[http.H2Tunnel]
+// A server: what answers the other requests of the HTTP/2 connection while this one is read (`serving`).
+priv svc:Opt[|http.Request|->http.Response!net]
 }
 // A TLS failure of the socket is the socket's failure, as without TLS.
 fn from_tls(e:tls.Err)->ws.Err{
@@ -477,8 +483,16 @@ http.Err.Url(u)=>ws.Err.Url(u)
 http.Err.Bad(why)=>ws.Err.Handshake(why)
 }
 }
+// What a failed read or write on a tunnel is: the socket's or TLS's failure as it is, any other failure of the stream the connection's end.
+fn from_stream(e:http.Err)->ws.Err{
+match e{
+http.Err.Net(n)=>ws.Err.Net(n)
+http.Err.Tls(t)=>ws.from_tls(t)
+_=>ws.Err.Net(net.Err.Reset)
+}
+}
 fn new_conn(c:net.Conn,t:Opt[tls.Conn],server:Bool,o:ws.Options)->ws.Conn{
-ws.Conn{c:c,t:t,buf:Bytes.of([]),pos:0,server:server,asm:ws.assembler(o.max_size),max:o.max_size,fragment:o.fragment,limit:o.timeout,sent_close:false,dead:false,sub:"",target:"",headers:[]}
+ws.Conn{c:c,t:t,buf:Bytes.of([]),pos:0,server:server,asm:ws.assembler(o.max_size),max:o.max_size,fragment:o.fragment,limit:o.timeout,sent_close:false,dead:false,sub:"",target:"",headers:[],h:none,svc:none}
 }
 impl ws.Conn{
 /// The subprotocol that was agreed (`""`: none).
@@ -495,6 +509,30 @@ self.headers
 /// A header of the request (any case of the name), the first one.
 pub fn request_header(self,name:Str)->Opt[Str]{
 http.find_header(self.headers,name)
+}
+/// A server's connection that answers the other requests of its HTTP/2 connection with `routes` while it waits in `recv` or `send_*` (`serve_http` does it: without, they wait until the handler returns). `routes` is kept by the connection, so it may not change the variables of the function around it (keep the state in a `Shared`); on an HTTP/1.1 connection it does nothing.
+pub fn serving[e](self,routes:|http.Request|->http.Response!e)->ws.Conn{
+var w=self
+w.svc=some(routes)
+w
+}
+/// Whether the connection is a stream of an HTTP/2 connection (RFC 8441).
+pub fn over_h2(self)->Bool{
+self.h.is_some()
+}
+/// Ordinary requests on the HTTP/2 connection this WebSocket is a stream of, as `http.Client.send_all` does: they are answered while the WebSocket stays open (what it receives meanwhile is kept for `recv`). Every call fails when the connection is not HTTP/2.
+pub fn send_all(self,calls:List[http.Call])->List[Res[http.Response,http.Err]]!net{
+match self.h{
+some(h)=>h.send_all(calls)
+none=>calls.map(|_c|err(http.Err.Bad(http.NO_H2)))
+}
+}
+/// After the WebSocket has ended (`close`, `abort`, a failed `recv`): gives the HTTP/2 connection back to `client` for later requests, when it came from `connect_on` and is still good. Does nothing on another connection.
+pub fn release(self,mut client:http.Client)!net{
+match self.h{
+some(h)=>h.release(mut client)
+none=>{}
+}
 }
 /// Whether the connection is closed (the close handshake ended or `recv` failed).
 pub fn is_closed(self)->Bool{
@@ -522,6 +560,13 @@ w
 }
 fn set_limit(mut self,ms:Int){
 self.limit=ms
+match self.h{
+some(h)=>{
+h.set_timeout(ms)
+return
+}
+none=>{}
+}
 self.c=self.c.with_timeout(ms)
 match self.t{
 some(t)=>{
@@ -532,6 +577,19 @@ none=>{}
 }
 // ---- raw bytes
 fn read_raw(mut self)->Res[Bytes,ws.Err]!net{
+match self.h{
+some(h)=>{
+let got=match self.svc{
+some(f)=>h.read_with(f)
+none=>h.read()
+}
+return match got{
+ok(b)=>ok(b)
+err(e)=>err(ws.from_stream(e))
+}
+}
+none=>{}
+}
 match self.t{
 some(t)=>{
 var x=t
@@ -546,6 +604,19 @@ none=>ok(self.c.read_bytes()?)
 }
 }
 fn write_raw(mut self,data:Bytes)->Res[(),ws.Err]!net{
+match self.h{
+some(h)=>{
+let done=match self.svc{
+some(f)=>h.write_with(data,f)
+none=>h.write(data)
+}
+return match done{
+ok(_)=>ok(())
+err(e)=>err(ws.from_stream(e))
+}
+}
+none=>{}
+}
 match self.t{
 some(t)=>{
 var x=t
@@ -697,6 +768,14 @@ if self.dead{
 return
 }
 self.dead=true
+match self.h{
+some(h)=>{
+// A stream: it is ended (END_STREAM) and the connection goes on.
+h.finish()
+return
+}
+none=>{}
+}
 match self.t{
 some(t)=>{
 // TLS cannot close one direction and go on reading: read what is still coming until the line is quiet, then close.
@@ -841,7 +920,15 @@ ok(())
 }
 /// Closes the socket at once, with no close handshake.
 pub fn abort(mut self)!net{
-self.finish()
+match self.h{
+some(h)=>{
+if not self.dead{
+self.dead=true
+h.cancel()
+}
+}
+none=>self.finish()
+}
 }
 }
 // ------------------------------------------------------------------ client
@@ -851,6 +938,49 @@ ws.connect_with(target,ws.options())
 }
 /// `connect` with options (subprotocols, headers, origin, limits, how `wss` is checked).
 pub fn connect_with(target:Str,o:ws.Options)->Res[ws.Conn,ws.Err]!net{
+let u=ws.check_target(target,o)?
+let secure=u.scheme=="wss"
+if o.h2!=http.H2Mode.Off{
+// HTTP/2 on a connection of its own, which the WebSocket owns.
+var client=http.client()
+client.h2=o.h2
+client.tls_options=o.tls
+client.timeout=o.timeout
+match ws.over_h2(mut client,u,o,true){
+ok(w)=>return ok(w)
+err(ws.Err.Handshake(why))=>{
+let fallback=o.h2==http.H2Mode.Auto and(why==http.NO_H2 or why==http.NO_CONNECT)
+client.close()
+if not fallback{
+return err(ws.Err.Handshake(why))
+}
+}
+err(e)=>{
+client.close()
+return err(e)
+}
+}
+}
+let host=if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"}
+var to=o.tls
+var up=match http.open(u.host,u.port,secure,o.timeout,mut to,["http/1.1"]){
+ok(x)=>x
+err(e)=>return err(ws.from_http(e))
+}
+let sub=match ws.client_handshake(mut up,host,u.target(),o){
+ok(x)=>x
+err(e)=>{
+up.close()
+return err(e)
+}
+}
+var w=ws.new_conn(up.conn(),up.tls(),false,o)
+w.buf=up.pending()
+w.sub=sub
+ok(w)
+}
+// The URL of a WebSocket and the options, checked.
+fn check_target(target:Str,o:ws.Options)->Res[url.Url,ws.Err]{
 let u=match url.parse(target){
 ok(u)=>u
 err(why)=>return err(ws.Err.Url(why))
@@ -875,22 +1005,42 @@ return err(ws.Err.Url("the origin cannot be sent"))
 if u.host==""or not ws.clean(u.host)or not ws.clean(u.target()){
 return err(ws.Err.Url("no host, or a target with a line end"))
 }
+ok(u)
+}
+/// A WebSocket over HTTP/2 (RFC 8441) on the connection `client` keeps to the server of `target` (`ws` or `wss`), or on a new one it then keeps for later requests: a stream with its own request (`CONNECT`, `:protocol` websocket), so that ordinary requests and WebSockets share the connection (`Conn.send_all`, and `Client.send_all` once `release` has given it back). `client.h2` says whether `Auto` or `Only`. `Err(Handshake(http.NO_H2))` when the server does not speak HTTP/2, `Err(Handshake(http.NO_CONNECT))` when it does not allow extended CONNECT.
+pub fn connect_on(mut client:http.Client,target:Str,o:ws.Options)->Res[ws.Conn,ws.Err]!net{
+let u=ws.check_target(target,o)?
+ws.over_h2(mut client,u,o,false)
+}
+// The WebSocket handshake as an extended CONNECT on an HTTP/2 connection of `client`; `solo`: the WebSocket owns the connection.
+fn over_h2(mut client:http.Client,u:url.Url,o:ws.Options,solo:Bool)->Res[ws.Conn,ws.Err]!net{
+let secure=u.scheme=="wss"
 let host=if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"}
-var to=o.tls
-var up=match http.open(u.host,u.port,secure,o.timeout,mut to,["http/1.1"]){
-ok(x)=>x
+var hs=[("sec-websocket-version","13")]
+if not o.protocols.is_empty(){
+hs.push(("sec-websocket-protocol",o.protocols.join(", ")))
+}
+if o.origin!=""{
+hs.push(("origin",o.origin))
+}
+for(k,v)in o.headers{
+hs.push((k,v))
+}
+let t=match client.tunnel("{if secure{"https"}else{"http"}}://{host}{u.target()}","websocket",hs){
+ok(t)=>t
 err(e)=>return err(ws.from_http(e))
 }
-let sub=match ws.client_handshake(mut up,host,u.target(),o){
-ok(x)=>x
-err(e)=>{
-up.close()
-return err(e)
+let heads=t.headers()
+let sub=http.find_header(heads,"Sec-WebSocket-Protocol").unwrap_or("")
+if ws.count_header(heads,"Sec-WebSocket-Extensions")>0 or(sub!=""and not o.protocols.contains(sub)){
+t.cancel()
+return err(ws.Err.Handshake(if sub==""{"the server chose an extension that was not offered"}else{"the server chose the subprotocol `{sub}`, which was not offered"}))
 }
-}
-var w=ws.new_conn(up.conn(),up.tls(),false,o)
-w.buf=up.pending()
+let tunnel=if solo{t.owning()}else{t}
+var w=ws.new_conn(tunnel.conn(),none,false,o)
+w.h=some(tunnel)
 w.sub=sub
+w.set_limit(o.timeout)
 ok(w)
 }
 // The request that asks for a WebSocket, sent and answered through std.http's connection; the subprotocol that was agreed.
@@ -983,6 +1133,10 @@ why:Str
 extra:List[(Str,Str)]
 }
 fn granted(g:ws.Grant)->http.Response{
+if g.key==""{
+// HTTP/2: no key, no Upgrade, the stream is the connection.
+return http.switching(if g.pick==""{[]}else{[("Sec-WebSocket-Protocol",g.pick)]})
+}
 http.switching([("Upgrade","websocket"),("Connection","Upgrade"),("Sec-WebSocket-Accept",ws.accept_key(g.key))]+(if g.pick==""{[]}else{[("Sec-WebSocket-Protocol",g.pick)]}))
 }
 fn refusal(r:ws.Refusal)->http.Response{
@@ -1031,13 +1185,37 @@ none=>{}
 }
 ok(ws.Grant{key:key,pick:ws.pick(req,o)})
 }
-/// Whether `req` asks to switch to a WebSocket (it names `Upgrade: websocket`); `answer` then says yes or why not.
+// Whether `req` is a request of extended CONNECT for a WebSocket (HTTP/2, RFC 8441).
+fn is_h2(req:http.Request)->Bool{
+ws.items(req.headers,":protocol",true).contains("websocket")
+}
+// A request for a WebSocket on an HTTP/2 stream: CONNECT with `:protocol websocket`, version 13, and the origin checks; no key, no `Upgrade`.
+fn judge_h2(req:http.Request,o:ws.Options)->Res[ws.Grant,ws.Refusal]{
+let headers=req.headers
+if req.method!="CONNECT"{
+return err(ws.Refusal{status:405,why:"WebSocket over HTTP/2 needs CONNECT",extra:[("Allow","CONNECT")]})
+}
+if ws.count_header(headers,"Sec-WebSocket-Version")!=1 or http.find_header(headers,"Sec-WebSocket-Version").unwrap_or("")!="13"{
+return err(ws.Refusal{status:426,why:"only WebSocket version 13 is spoken",extra:[("Sec-WebSocket-Version","13")]})
+}
+match http.find_header(headers,"Origin"){
+some(origin)=>{
+if not o.origins.is_empty()and not o.origins.contains(origin){
+return err(ws.Refusal{status:403,why:"the origin `{origin}` is not accepted",extra:[]})
+}
+}
+none=>{}
+}
+ok(ws.Grant{key:"",pick:ws.pick(req,o)})
+}
+/// Whether `req` asks to switch to a WebSocket (it names `Upgrade: websocket`, or it is a request of extended CONNECT with `:protocol websocket` on an HTTP/2 stream); `answer` then says yes or why not.
 pub fn is_upgrade(req:http.Request)->Bool{
-ws.items(req.headers,"Upgrade",true).contains("websocket")
+ws.items(req.headers,"Upgrade",true).contains("websocket")or ws.is_h2(req)
 }
 /// The response to a request for a WebSocket, to return from a handler of `http.Server.serve_upgrade`: 101 when the request is a good one (the server then sends it and hands the connection over: `take`), else the error status (400, 405, 426, or 403 for an origin that `o.origins` does not name), with the connection closed after it.
 pub fn answer(req:http.Request,o:ws.Options)->http.Response{
-match ws.judge(req,"HTTP/1.1","",o){
+let verdict=if ws.is_h2(req){ws.judge_h2(req,o)}else{ws.judge(req,"HTTP/1.1","",o)}
+match verdict{
 ok(g)=>ws.granted(g)
 err(r)=>ws.refusal(r)
 }
@@ -1045,6 +1223,8 @@ err(r)=>ws.refusal(r)
 /// The connection of a request that `answer` said yes to, once the 101 is sent (`http.Server.serve_upgrade` hands over `req` and the connection).
 pub fn take(req:http.Request,up:http.Upgraded,o:ws.Options)->ws.Conn{
 var w=ws.new_conn(up.conn(),up.tls(),true,o)
+// A stream of an HTTP/2 connection: its bytes are the stream's.
+w.h=up.tunnel()
 w.buf=up.pending()
 w.sub=ws.pick(req,o)
 w.target=if req.query==""{req.path}else{"{req.path}?{req.query}"}
@@ -1061,7 +1241,7 @@ ws.answer(req,o)
 routes(req)
 }
 },|req,up|{
-on_conn(ws.take(req,up,o))
+on_conn(ws.take(req,up,o).serving(routes))
 })
 }
 /// A listening WebSocket server.

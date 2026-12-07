@@ -337,6 +337,146 @@ assert reset_of(open2.plus(h2.encode_frame(0,1,1,body(5))).plus(h2.encode_frame(
 let open3=headers_frame(1,[(":method","POST"),(":scheme","http"),(":path","/")],4)
 assert reset_of(open3.plus(h2.encode_frame(0,1,1,body(5))).plus(h2.encode_frame(0,0,1,body(1))))==5
 }
+fn ws_fields(path:Str)->List[(Str,Str)]{
+[(":method","CONNECT"),(":protocol","websocket"),(":scheme","https"),(":path",path),(":authority","a.test"),("sec-websocket-version","13")]
+}
+fn enabled()->h2.Options{
+var o=h2.options()
+o.connect_protocol=true
+o
+}
+// The (id, value) pairs of the SETTINGS frame in `out`.
+fn settings_of(out:Bytes)->List[(Int,Int)]{
+var pairs:List[(Int,Int)]=[]
+for f in frames(out){
+if f.kind==4 and f.flags==0{
+var i=0
+while i+6<=f.payload.len(){
+pairs.push(((f.payload.byte_at(i)<<8)|f.payload.byte_at(i+1),(f.payload.byte_at(i+2)<<24)|(f.payload.byte_at(i+3)<<16)|(f.payload.byte_at(i+4)<<8)|f.payload.byte_at(i+5)))
+i+=6
+}
+}
+}
+pairs
+}
+test"extended CONNECT (RFC 8441): a server announces the setting, a client uses it only when it was announced"{
+// Only a server that is asked to sends SETTINGS_ENABLE_CONNECT_PROTOCOL; a client never does.
+var s=h2.server(enabled())
+assert settings_of(s.take()).contains((8,1))
+var s2=h2.server(h2.options())
+assert not settings_of(s2.take()).any(|p|p.0==8)
+var c=h2.client(enabled())
+assert not settings_of(c.take()).any(|p|p.0==8)
+// A client opens a stream with `:protocol` once the server has said yes; before that, and with a server that did not, it may not.
+var c1=h2.client(h2.options())
+assert c1.open(ws_fields("/chat"),false).is_err()
+let(c2,s3)=pair(h2.options(),enabled())
+var cc=c2
+var ss=s3
+assert cc.peer_connect()
+let id=cc.open(ws_fields("/chat"),false).unwrap()
+let(_ce,se)=talk(mut cc,mut ss)
+assert se.len()==1
+match se[0]{
+h2.Event.Headers(sid,fs,end)=>{
+assert sid==id and not end
+assert fs.contains((":protocol","websocket"))
+}
+_=>panic("a request was expected")
+}
+let(c3,s4)=pair(h2.options(),h2.options())
+var cd=c3
+let _sd=s4
+assert not cd.peer_connect()
+assert cd.open(ws_fields("/chat"),false).is_err()
+// A peer that sends the request anyway gets a stream error PROTOCOL_ERROR from a server that did not announce it.
+let reset_of=|o:h2.Options,bytes:Bytes|->Int{
+var s=ready(o)
+let _e=s.feed(bytes)
+let fs=frames(s.take()).filter(_.kind==3)
+if fs.is_empty(){-1}else{fs[0].payload.byte_at(3)}
+}
+assert reset_of(h2.options(),headers_frame(1,ws_fields("/x"),4))==1
+assert reset_of(enabled(),headers_frame(1,ws_fields("/x"),4))==-1
+// `:protocol` is for CONNECT, with :scheme, :path and :authority, and it is not empty.
+assert reset_of(enabled(),headers_frame(1,[(":method","GET"),(":protocol","websocket"),(":scheme","https"),(":path","/"),(":authority","a")],4))==1
+assert reset_of(enabled(),headers_frame(1,[(":method","CONNECT"),(":protocol","websocket"),(":scheme","https"),(":authority","a")],4))==1
+assert reset_of(enabled(),headers_frame(1,[(":method","CONNECT"),(":protocol","websocket"),(":path","/"),(":authority","a")],4))==1
+assert reset_of(enabled(),headers_frame(1,[(":method","CONNECT"),(":protocol","websocket"),(":scheme","https"),(":path","/")],4))==1
+assert reset_of(enabled(),headers_frame(1,[(":method","CONNECT"),(":protocol",""),(":scheme","https"),(":path","/"),(":authority","a")],4))==1
+assert reset_of(enabled(),headers_frame(1,[(":method","CONNECT"),(":protocol","websocket"),(":protocol","x"),(":scheme","https"),(":path","/"),(":authority","a")],4))==1
+// The setting itself: 0 or 1 only, and a server does not take it back.
+let r=ready(h2.options())
+assert code_of(r,h2.encode_frame(4,0,0,Bytes.of([0,8,0,0,0,2])))==1
+assert code_of(r,h2.encode_frame(4,0,0,Bytes.of([0,8,0,0,0,1])))==-1
+assert code_of(r,h2.encode_frame(4,0,0,Bytes.of([0,8,0,0,0,1])).plus(h2.encode_frame(4,0,0,Bytes.of([0,8,0,0,0,0]))))==1
+}
+test"a tunnel (a CONNECT stream) is a byte stream: both ways, no length, no limit of the body, ended by either side"{
+var so=enabled()
+so.max_body=100
+let(c0,s0)=pair(h2.options(),so)
+var c=c0
+var s=s0
+let id=c.open(ws_fields("/chat"),false).unwrap()
+let _t=talk(mut c,mut s)
+assert s.headers(id,[(":status","200")],false).is_ok()
+let(ce,_se)=talk(mut c,mut s)
+assert ce.len()==1
+// 300 bytes past the limit of 100: a tunnel is not a body.
+assert c.data(id,body(300),false).is_ok()
+let(_ce2,se2)=talk(mut c,mut s)
+assert data_len(se2,id)==300 and not ended(se2,id) and resets(se2).is_empty()
+assert s.data(id,body(70000),false).is_ok()
+let(ce3,_se3)=talk(mut c,mut s)
+assert data_len(ce3,id)==70000 and resets(ce3).is_empty()
+// One side ends, the other goes on and ends.
+assert c.data(id,Bytes.of([]),true).is_ok()
+let(_ce4,se4)=talk(mut c,mut s)
+assert ended(se4,id)
+assert s.data(id,"last".to_bytes(),true).is_ok()
+let(ce5,_se5)=talk(mut c,mut s)
+assert data_len(ce5,id)==4 and ended(ce5,id)
+assert c.open_streams()==0 and s.open_streams()==0
+// An ordinary request on the same connection meanwhile: its body is limited.
+let id2=c.open(ws_fields("/two"),false).unwrap()
+let other=c.open(post("/x",150),false).unwrap()
+let _x=c.data(other,body(150),true)
+let(_ce6,se6)=talk(mut c,mut s)
+assert resets(se6).contains((other,8))
+assert s.is_open(id2)
+}
+test"trailers are sent after the data the windows hold back, and end the message"{
+var o=h2.options()
+o.window=100
+let(c0,s0)=pair(o,h2.options())
+var c=c0
+var s=s0
+let a=c.open(req("/a"),true).unwrap()
+let _t=talk(mut c,mut s)
+assert s.headers(a,[(":status","200")],false).is_ok()
+assert s.data(a,body(450),false).is_ok()
+assert s.trailers(a,[("x-sum","42")]).is_ok()
+// More data or a second set of trailers after them is refused.
+assert s.data(a,"more".to_bytes(),true).is_err()
+assert s.trailers(a,[("x-late","1")]).is_err()
+assert s.has_pending()
+let(ce,_se)=talk(mut c,mut s)
+assert data_len(ce,a)==450
+// The last event is the trailers, with the end of the message.
+assert ce[ce.len()-1]==h2.Event.Headers(a,[("x-sum","42")],true)
+assert ended(ce,a)
+assert not s.has_pending()
+assert c.open_streams()==0 and s.open_streams()==0
+// Trailers with a pseudo-header are not trailers.
+let b=c.open(req("/b"),true).unwrap()
+let _t2=talk(mut c,mut s)
+assert s.headers(b,[(":status","200")],false).is_ok()
+assert s.trailers(b,[(":status","200")]).is_err()
+// Trailers and nothing before them: headers, then the trailers with the end.
+assert s.trailers(b,[("x-only","1")]).is_ok()
+let(ce2,_se2)=talk(mut c,mut s)
+assert ce2.contains(h2.Event.Headers(b,[("x-only","1")],true))
+}
 test"a stream that was ended does not come back: late frames are counted and dropped"{
 var s=ready(h2.options())
 let r=headers_frame(1,req("/"),5)

@@ -108,12 +108,14 @@ pub max_frame:Int
 pub max_list:Int
 /// The HPACK table the peer's encoder may use (SETTINGS_HEADER_TABLE_SIZE).
 pub table:Int
-/// The largest body of a message, in bytes; a stream with a bigger one is reset.
+/// The largest body of a message, in bytes; a stream with a bigger one is reset (a CONNECT stream is a tunnel and has no such limit).
 pub max_body:Int
+/// Whether a server allows extended CONNECT (RFC 8441: SETTINGS_ENABLE_CONNECT_PROTOCOL, the `:protocol` pseudo-header, which is what WebSocket over HTTP/2 uses). A client never sends the setting.
+pub connect_protocol:Bool
 }
 /// The defaults: 100 streams, 65535-byte windows, frames of 16384, a header list of 64 KiB, a table of 4096, bodies of 64 MiB.
 pub fn options()->h2.Options{
-h2.Options{max_streams:100,window:65535,conn_window:65535,max_frame:16384,max_list:65536,table:4096,max_body:67108864}
+h2.Options{max_streams:100,window:65535,conn_window:65535,max_frame:16384,max_list:65536,table:4096,max_body:67108864,connect_protocol:false}
 }
 struct Set{
 table:Int
@@ -122,6 +124,8 @@ streams:Int
 window:Int
 frame:Int
 list:Int
+// SETTINGS_ENABLE_CONNECT_PROTOCOL (0 or 1).
+connect:Int
 }
 struct Stream{
 id:Int
@@ -140,6 +144,10 @@ declared:Int
 got:Int
 // No body is expected (the answer to HEAD, 204, 304).
 bodiless:Bool
+// A CONNECT stream: its DATA is a byte stream with no length and no limit of the body.
+tunnel:Bool
+// Trailers to send after the data that is queued (they end the message).
+trail:Opt[List[(Str,Str)]]
 }
 const MAXWIN:Int=2147483647
 /// One side of an HTTP/2 connection: build with `client` or `server`.
@@ -175,8 +183,8 @@ priv events:List[h2.Event]
 priv cheap:Int
 }
 fn new_core(server:Bool,o:h2.Options)->h2.Core{
-let local=h2.Set{table:o.table,push:0,streams:o.max_streams,window:o.window,frame:o.max_frame,list:o.max_list}
-let peer=h2.Set{table:4096,push:1,streams:2147483647,window:65535,frame:16384,list:2147483647}
+let local=h2.Set{table:o.table,push:0,streams:o.max_streams,window:o.window,frame:o.max_frame,list:o.max_list,connect:if o.connect_protocol{1}else{0}}
+let peer=h2.Set{table:4096,push:1,streams:2147483647,window:65535,frame:16384,list:2147483647,connect:0}
 var c=h2.Core{server:server,buf:Bytes.of([]),pos:0,out:[],need_preface:server,got_settings:false,local:local,peer:peer,opts:o,enc:hpack.encoder(4096),dec:hpack.decoder(o.table,o.max_list),streams:Map.new(),send_win:65535,recv_win:65535,conn_unacked:0,acked:false,next_id:if server{2}else{1},last_in:0,hdr_sid:0,hdr_end:false,hdr_parts:[],hdr_size:0,hdr_frames:0,sent_goaway:false,gone:false,dead:false,fatal:h2.Err{code:0,why:""},events:[],cheap:0}
 if not server{
 c.out.push(h2.preface())
@@ -202,6 +210,10 @@ s.push(o.max_frame)
 }
 s.push(6)
 s.push(o.max_list)
+if server and o.connect_protocol{
+s.push(8)
+s.push(1)
+}
 var p:List[Int]=[]
 var i=0
 while i<s.len(){
@@ -235,8 +247,8 @@ pub fn server(o:h2.Options)->h2.Core{
 h2.new_core(true,o)
 }
 const HEAD_LIMIT:Int=1000
-// What is wrong with the fields of a message: `kind` 0 a request, 1 a response, 2 trailers. The content length when there is one (-1: none).
-fn check(fields:List[(Str,Str)],kind:Int)->Res[Int,Str]{
+// What is wrong with the fields of a message: `kind` 0 a request, 1 a response, 2 trailers; `extended` when a request may have `:protocol` (extended CONNECT, RFC 8441). The content length when there is one (-1: none).
+fn check(fields:List[(Str,Str)],kind:Int,extended:Bool)->Res[Int,Str]{
 var pseudo=true
 var method=""
 var seen:List[Str]=[]
@@ -262,7 +274,7 @@ if seen.contains(name){
 return err("the pseudo-header `{name}` twice")
 }
 seen.push(name)
-let known=if kind==0{name==":method"or name==":scheme"or name==":path"or name==":authority"}else{name==":status"}
+let known=if kind==0{name==":method"or name==":scheme"or name==":path"or name==":authority"or(name==":protocol"and extended)}else{name==":status"}
 if not known{
 return err("the pseudo-header `{name}` is not for {if kind==0{"a request"}else{"a response"}}")
 }
@@ -302,6 +314,17 @@ return err("a request with no :scheme or :path")
 for(name,value)in fields{
 if name==":path"and value==""{
 return err("an empty :path")
+}
+if name==":protocol"and value==""{
+return err("an empty :protocol")
+}
+}
+if seen.contains(":protocol"){
+if method!="CONNECT"{
+return err("a :protocol on a request that is not CONNECT")
+}
+if not seen.contains(":scheme")or not seen.contains(":path")or not seen.contains(":authority"){
+return err("an extended CONNECT with no :scheme, :path or :authority")
 }
 }
 }
@@ -387,11 +410,22 @@ self.peer.frame
 pub fn has_peer_settings(self)->Bool{
 self.got_settings
 }
+/// Whether the peer allows extended CONNECT (it sent SETTINGS_ENABLE_CONNECT_PROTOCOL 1): a client may then `open` a request with `:protocol`.
+pub fn peer_connect(self)->Bool{
+self.peer.connect==1
+}
+/// Whether data is queued on this stream that the windows do not let go yet.
+pub fn pending_on(self,sid:Int)->Bool{
+match self.streams.get(sid){
+some(s)=>s.pend.len()>0 or((s.fin or s.trail.is_some())and not s.local_end)
+none=>false
+}
+}
 /// Whether data is queued that the windows do not let go yet.
 pub fn has_pending(self)->Bool{
 for id in self.streams.keys(){
 let s=self.streams[id]
-if s.pend.len()>0 or(s.fin and not s.local_end){
+if s.pend.len()>0 or((s.fin or s.trail.is_some())and not s.local_end){
 return true
 }
 }
@@ -443,7 +477,7 @@ return err(h2.Err{code:h2.REFUSED_STREAM,why:"the connection is closing"})
 if not self.can_open(){
 return err(h2.Err{code:h2.REFUSED_STREAM,why:"the peer allows {self.peer.streams} streams at once"})
 }
-match h2.check(fields,0){
+match h2.check(fields,0,self.peer.connect==1){
 ok(_)=>{}
 err(why)=>return err(h2.Err{code:h2.PROTOCOL_ERROR,why:why})
 }
@@ -455,7 +489,7 @@ if n==":method"{
 method=v
 }
 }
-self.streams.insert(sid,h2.Stream{id:sid,local_end:end,remote_end:false,send_win:self.peer.window,recv_win:self.recv0(),pend:Bytes.of([]),fin:false,headed:false,trailed:false,declared:-1,got:0,bodiless:method=="HEAD"})
+self.streams.insert(sid,h2.Stream{id:sid,local_end:end,remote_end:false,send_win:self.peer.window,recv_win:self.recv0(),pend:Bytes.of([]),fin:false,headed:false,trailed:false,declared:-1,got:0,bodiless:method=="HEAD",tunnel:method=="CONNECT",trail:none})
 self.write_block(sid,fields,end)?
 ok(sid)
 }
@@ -511,12 +545,35 @@ ok(())
 pub fn data(mut self,sid:Int,body:Bytes,end:Bool)->Res[(),h2.Err]{
 match self.streams.get(sid){
 some(s)=>{
-if s.local_end or s.fin{
+if s.local_end or s.fin or s.trail.is_some(){
 return err(h2.Err{code:h2.STREAM_CLOSED,why:"the stream {sid} has been ended on this side"})
 }
 var t=s
 t.pend=if t.pend.is_empty(){body}else{t.pend.plus(body)}
 t.fin=end
+self.streams.insert(sid,t)
+}
+none=>return err(h2.Err{code:h2.STREAM_CLOSED,why:"no open stream {sid}"})
+}
+self.pump()
+ok(())
+}
+/// Ends the message of a stream with trailers (no pseudo-header among them): they go out after the data that is queued, as the windows allow, and carry END_STREAM.
+pub fn trailers(mut self,sid:Int,fields:List[(Str,Str)])->Res[(),h2.Err]{
+match self.streams.get(sid){
+some(s)=>{
+if s.local_end or s.fin or s.trail.is_some(){
+return err(h2.Err{code:h2.STREAM_CLOSED,why:"the stream {sid} has been ended on this side"})
+}
+match h2.check(fields,2,false){
+ok(_)=>{}
+err(why)=>return err(h2.Err{code:h2.PROTOCOL_ERROR,why:why})
+}
+if h2.list_size(fields)>self.peer.list{
+return err(h2.Err{code:h2.ENHANCE_YOUR_CALM,why:"the trailers are larger than the {self.peer.list} bytes the peer takes"})
+}
+var t=s
+t.trail=some(fields)
 self.streams.insert(sid,t)
 }
 none=>return err(h2.Err{code:h2.STREAM_CLOSED,why:"no open stream {sid}"})
@@ -552,13 +609,21 @@ loop{
 var moved=false
 for sid in self.streams.keys(){
 let s=self.streams[sid]
-if s.local_end or(s.pend.len()==0 and not s.fin){
+if s.local_end or(s.pend.len()==0 and not s.fin and s.trail.is_none()){
 continue
 }
 var t=s
 if s.pend.len()==0{
-// Only the end of the message is left.
+// Only the end of the message is left: the trailers when there are some, else an empty DATA frame.
+match s.trail{
+some(fields)=>{
+let _w=self.write_block(sid,fields,true)
+t.trail=none
+}
+none=>{
 self.out.push(h2.encode_frame(0,1,sid,Bytes.of([])))
+}
+}
 t.local_end=true
 t.fin=false
 self.streams.insert(sid,t)
@@ -864,6 +929,15 @@ self.peer.frame=v
 6=>{
 self.peer.list=v
 }
+8=>{
+if v>1{
+return err(self.fail(h2.PROTOCOL_ERROR,"ENABLE_CONNECT_PROTOCOL of {v}"))
+}
+if v==0 and self.peer.connect==1{
+return err(self.fail(h2.PROTOCOL_ERROR,"ENABLE_CONNECT_PROTOCOL taken back"))
+}
+self.peer.connect=v
+}
 _=>{}
 }
 }
@@ -956,7 +1030,7 @@ if t.trailed or t.remote_end or not end{
 self.refuse(sid,if t.remote_end{h2.STREAM_CLOSED}else{h2.PROTOCOL_ERROR})
 return ok(())
 }
-match h2.check(fields,2){
+match h2.check(fields,2,false){
 ok(_)=>{}
 err(_)=>{
 self.refuse(sid,h2.PROTOCOL_ERROR)
@@ -975,7 +1049,7 @@ self.refuse(sid,h2.STREAM_CLOSED)
 return ok(())
 }
 if not t.headed{
-match h2.check(fields,1){
+match h2.check(fields,1,false){
 ok(len)=>{
 let status=h2.status_of(fields)
 if status>=100 and status<200{
@@ -987,7 +1061,7 @@ self.events.push(h2.Event.Headers(sid,fields,false))
 return ok(())
 }
 t.headed=true
-t.declared=len
+t.declared=if t.tunnel{-1}else{len}
 if status==204 or status==304{
 t.bodiless=true
 }
@@ -1002,7 +1076,7 @@ if t.trailed or not end{
 self.refuse(sid,h2.PROTOCOL_ERROR)
 return ok(())
 }
-match h2.check(fields,2){
+match h2.check(fields,2,false){
 ok(_)=>{}
 err(_)=>{
 self.refuse(sid,h2.PROTOCOL_ERROR)
@@ -1041,7 +1115,7 @@ if self.count(false)>=self.local.streams{
 self.out.push(h2.encode_frame(3,0,sid,h2.u32(h2.REFUSED_STREAM)))
 return ok(())
 }
-let len=match h2.check(fields,0){
+let checked=match h2.check(fields,0,self.local.connect==1){
 ok(len)=>len
 err(_)=>{
 self.out.push(h2.encode_frame(3,0,sid,h2.u32(h2.PROTOCOL_ERROR)))
@@ -1054,7 +1128,9 @@ if n==":method"{
 method=v
 }
 }
-let st=h2.Stream{id:sid,local_end:false,remote_end:end,send_win:self.peer.window,recv_win:self.recv0(),pend:Bytes.of([]),fin:false,headed:true,trailed:false,declared:len,got:0,bodiless:method=="HEAD"}
+// A tunnel has no length: its content-length (if any) means nothing.
+let len=if method=="CONNECT"{-1}else{checked}
+let st=h2.Stream{id:sid,local_end:false,remote_end:end,send_win:self.peer.window,recv_win:self.recv0(),pend:Bytes.of([]),fin:false,headed:true,trailed:false,declared:len,got:0,bodiless:method=="HEAD",tunnel:method=="CONNECT",trail:none}
 if end and len>0{
 self.out.push(h2.encode_frame(3,0,sid,h2.u32(h2.PROTOCOL_ERROR)))
 return ok(())
@@ -1105,9 +1181,10 @@ return ok(())
 t.recv_win-=n
 t.got+=b-a
 let end=(f.flags&1)!=0
-if t.got>self.opts.max_body or(t.bodiless and b>a)or(t.declared>=0 and t.got>t.declared){
+let over=t.got>self.opts.max_body and not t.tunnel
+if over or(t.bodiless and b>a)or(t.declared>=0 and t.got>t.declared){
 self.credit_conn(n)
-self.refuse(f.stream,if t.got>self.opts.max_body{h2.CANCEL}else{h2.PROTOCOL_ERROR})
+self.refuse(f.stream,if over{h2.CANCEL}else{h2.PROTOCOL_ERROR})
 return ok(())
 }
 if end{
