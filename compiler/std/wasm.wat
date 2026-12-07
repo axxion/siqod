@@ -512,6 +512,90 @@
   local.get $s
 )
 
+;; `concat` of the parts that consumes the first (`s += x`, 7.28a). When the first part is unique and its block has room (a
+;; block is 16 << class bytes with its 16-byte header, or the size kept in the header of a large one) the other parts are
+;; copied after it and the length grows; otherwise a new string is made (twice the length of a unique first part when
+;; that is what ran out) and the first part is released after the copies.
+(func $str_append (param $parts i32) (param $n i64) (result i64)
+  (local $k i32) (local $total i32) (local $first i32) (local $len0 i32) (local $size i32) (local $c i32)
+  (local $s i64) (local $to i32) (local $part i32) (local $len i32) (local $req i32) (local $unique i32)
+  local.get $parts i32.load local.tee $first i32.load offset=8 local.tee $len0 local.set $total
+  i32.const 1 local.set $k
+  block $summed
+    loop $sum
+      local.get $k i64.extend_i32_u local.get $n i64.ge_u br_if $summed
+      local.get $total
+      local.get $parts local.get $k i32.const 3 i32.shl i32.add i32.load
+      i32.load offset=8 i32.add local.set $total
+      local.get $k i32.const 1 i32.add local.set $k
+      br $sum
+    end
+  end
+  local.get $first i64.load i64.const 1 i64.eq local.set $unique
+  local.get $unique
+  if
+    local.get $first i32.const 16 i32.sub i32.load local.tee $c
+    i32.const 99 i32.eq
+    if (result i32)
+      local.get $first i32.const 8 i32.sub i32.load
+    else
+      i32.const 16 local.get $c i32.shl
+    end
+    local.set $size
+    local.get $total i32.const 32 i32.add local.get $size i32.le_u
+    if
+      local.get $first local.get $len0 i32.add i32.const 16 i32.add local.set $to
+      i32.const 1 local.set $k
+      block $done
+        loop $copy
+          local.get $k i64.extend_i32_u local.get $n i64.ge_u br_if $done
+          local.get $parts local.get $k i32.const 3 i32.shl i32.add i32.load local.tee $part
+          i32.load offset=8 local.set $len
+          local.get $to local.get $part i32.const 16 i32.add local.get $len call $copy
+          local.get $to local.get $len i32.add local.set $to
+          local.get $k i32.const 1 i32.add local.set $k
+          br $copy
+        end
+      end
+      local.get $first local.get $total i64.extend_i32_u i64.store offset=8
+      local.get $first i64.extend_i32_u
+      return
+    end
+  end
+  local.get $total local.set $req
+  local.get $unique
+  if
+    local.get $len0 i32.const 1 i32.shl local.get $total
+    local.get $len0 i32.const 1 i32.shl local.get $total i32.gt_u
+    select local.set $req
+  end
+  local.get $req i64.extend_i32_u i64.const 16 i64.add call $alloc_obj local.tee $s
+  i32.wrap_i64 local.get $total i64.extend_i32_u i64.store offset=8
+  local.get $s i32.wrap_i64 i32.const 16 i32.add local.set $to
+  i32.const 0 local.set $k
+  block $copied
+    loop $again
+      local.get $k i64.extend_i32_u local.get $n i64.ge_u br_if $copied
+      local.get $parts local.get $k i32.const 3 i32.shl i32.add i32.load local.tee $part
+      i32.load offset=8 local.set $len
+      local.get $to local.get $part i32.const 16 i32.add local.get $len call $copy
+      local.get $to local.get $len i32.add local.set $to
+      local.get $k i32.const 1 i32.add local.set $k
+      br $again
+    end
+  end
+  local.get $unique
+  if
+    local.get $first i64.extend_i32_u call $free
+  else
+    local.get $first i64.load i64.const 0 i64.gt_s
+    if
+      local.get $first local.get $first i64.load i64.const 1 i64.sub i64.store
+    end
+  end
+  local.get $s
+)
+
 ;; Code points: every byte that is not a UTF-8 continuation byte.
 (func $str_len (param $s i64) (result i64)
   (local $a i32) (local $end i32) (local $n i64)

@@ -179,6 +179,8 @@ pub show_int:Int
 pub show_char:Int
 pub str_eq:Int
 pub concat:Int
+// (rdi: parts, rsi: n) as `concat`, but the first part is consumed: appended in place when it is unique and its block has room
+pub str_append:Int
 pub list_push:Int
 pub unique:Int
 pub insert:Int
@@ -226,7 +228,7 @@ pub fn trap_text(mut a:x64.Asm,mut st:Strings)->TrapText{
 TrapText{index:str_label(mut a,mut st,"index %1 out of bounds for length %2"),slice:str_label(mut a,mut st,"slice %1..%2 out of bounds for length %3"),bytes:str_label(mut a,mut st,"byte range %1..%2 is not within a text of %3 bytes at character boundaries")}
 }
 pub fn new_helpers(mut a:x64.Asm)->Helpers{
-Helpers{show_int:a.new_label(),show_char:a.new_label(),str_eq:a.new_label(),concat:a.new_label(),list_push:a.new_label(),unique:a.new_label(),insert:a.new_label(),remove:a.new_label(),set:a.new_label(),str_cmp:a.new_label(),zalloc:a.new_label(),to_c:a.new_label(),from_c:a.new_label(),byte_slice:a.new_label(),str_slice:a.new_label(),list_slice:a.new_label(),list_eq:a.new_label(),bytes_slice:a.new_label(),bytes_of:a.new_label(),buf_new:a.new_label(),buf_unique:a.new_label(),buf_set:a.new_label(),buf_set_f32:a.new_label(),buf_set_f64:a.new_label(),buf_copy:a.new_label(),trap_fmt:a.new_label()}
+Helpers{show_int:a.new_label(),show_char:a.new_label(),str_eq:a.new_label(),concat:a.new_label(),str_append:a.new_label(),list_push:a.new_label(),unique:a.new_label(),insert:a.new_label(),remove:a.new_label(),set:a.new_label(),str_cmp:a.new_label(),zalloc:a.new_label(),to_c:a.new_label(),from_c:a.new_label(),byte_slice:a.new_label(),str_slice:a.new_label(),list_slice:a.new_label(),list_eq:a.new_label(),bytes_slice:a.new_label(),bytes_of:a.new_label(),buf_new:a.new_label(),buf_unique:a.new_label(),buf_set:a.new_label(),buf_set_f32:a.new_label(),buf_set_f64:a.new_label(),buf_copy:a.new_label(),trap_fmt:a.new_label()}
 }
 // Static string objects, laid out like heap strings: `[rc = -1 | len | bytes]`.
 pub struct Strings{
@@ -546,6 +548,7 @@ emit_show_int(mut a,rt,h.show_int)
 emit_show_char(mut a,rt,h.show_char)
 emit_str_eq(mut a,h.str_eq)
 emit_concat(mut a,rt,h.concat)
+emit_str_append(mut a,rt,h.str_append)
 emit_list_push(mut a,rt,h.list_push,remap)
 emit_list_helpers(mut a,rt,h,tt)
 emit_c_helpers(mut a,rt,h)
@@ -1305,6 +1308,132 @@ a.jmp(part)
 a.bind(done)
 a.mov_rr(B64,RAX,R8)
 a.alu_ri(x64.ALU_ADD,B64,RSP,24)
+a.ret()
+}
+// `concat` of `n` parts that consumes the first (`s += x`): when the first is unique (count 1) and the block it lives
+// in has room for the rest (the allocator's header says its size: 16 << class, or the size of a large block), the other
+// parts are copied after it and the length grows, with no allocation. Otherwise a new string is made (with room to
+// grow, twice the length of a unique first part, when that is what ran out) and the first part is released after
+// everything is copied (so `s += s` is safe: the count of a first part that is also another part is 2).
+fn emit_str_append(mut a:x64.Asm,rt:Runtime,at:Int){
+a.align(16,0xCC)
+a.bind(at)
+// Frame: [rsp] parts, [rsp+8] n, [rsp+16] total length, [rsp+24] length of the first, [rsp+32] size to ask for / the result, [rsp+40] zero.
+a.alu_ri(x64.ALU_SUB,B64,RSP,56)
+a.store(B64,x64.mem_base(RSP,0),RDI)
+a.store(B64,x64.mem_base(RSP,8),RSI)
+a.store_imm(B64,x64.mem_base(RSP,40),0)
+a.load(B64,R8,x64.mem_base(RDI,0))
+a.load(B64,RAX,x64.mem_base(R8,8))
+a.store(B64,x64.mem_base(RSP,24),RAX)
+a.mov_ri(RCX,1)
+let sum=a.new_label()
+let summed=a.new_label()
+a.bind(sum)
+a.alu_rr(x64.ALU_CMP,B64,RCX,RSI)
+a.jcc(x64.CC_AE,summed)
+a.load(B64,RDX,x64.mem_indexed(RDI,RCX,8,0))
+a.alu_rm(x64.ALU_ADD,B64,RAX,x64.mem_base(RDX,8))
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.jmp(sum)
+a.bind(summed)
+a.store(B64,x64.mem_base(RSP,16),RAX)
+let shared=a.new_label()
+let small=a.new_label()
+let have=a.new_label()
+let grow=a.new_label()
+let alloc=a.new_label()
+a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(R8,0),1)
+a.jcc(x64.CC_NE,shared)
+a.load(B64,RCX,x64.mem_base(R8,-16))
+a.alu_ri(x64.ALU_CMP,B64,RCX,LARGE)
+a.jcc(x64.CC_NE,small)
+a.load(B64,RDX,x64.mem_base(R8,-8))
+a.jmp(have)
+a.bind(small)
+a.mov_ri(RDX,16)
+a.shift_cl(x64.SH_SHL,B64,RDX)
+a.bind(have)
+// The block is `rdx` bytes with its 16-byte header; the string needs 16 more and the bytes.
+a.load(B64,RAX,x64.mem_base(RSP,16))
+a.alu_ri(x64.ALU_ADD,B64,RAX,32)
+a.alu_rr(x64.ALU_CMP,B64,RAX,RDX)
+a.jcc(x64.CC_A,grow)
+// In place: copy the other parts after the first.
+a.load(B64,RAX,x64.mem_base(RSP,24))
+a.lea(R9,x64.mem_indexed(R8,RAX,1,16))
+a.lea(RDI,x64.mem_base(RDI,8))
+a.load(B64,R10,x64.mem_base(RSP,8))
+a.alu_ri(x64.ALU_SUB,B64,R10,1)
+let part=a.new_label()
+let done=a.new_label()
+a.bind(part)
+a.test_rr(B64,R10,R10)
+a.jcc(x64.CC_E,done)
+a.load(B64,RDX,x64.mem_base(RDI,0))
+a.load(B64,RCX,x64.mem_base(RDX,8))
+a.lea(RSI,x64.mem_base(RDX,16))
+copy_bytes(mut a,R9,RSI,RCX)
+a.alu_ri(x64.ALU_ADD,B64,RDI,8)
+a.alu_ri(x64.ALU_SUB,B64,R10,1)
+a.jmp(part)
+a.bind(done)
+a.load(B64,RAX,x64.mem_base(RSP,16))
+a.store(B64,x64.mem_base(R8,8),RAX)
+a.mov_rr(B64,RAX,R8)
+a.alu_ri(x64.ALU_ADD,B64,RSP,56)
+a.ret()
+// A unique first part that is full: twice its length (at least the total).
+a.bind(grow)
+a.load(B64,RDX,x64.mem_base(RSP,16))
+a.load(B64,RAX,x64.mem_base(RSP,24))
+a.alu_rr(x64.ALU_ADD,B64,RAX,RAX)
+a.alu_rr(x64.ALU_CMP,B64,RDX,RAX)
+a.cmov(x64.CC_B,B64,RDX,RAX)
+a.store(B64,x64.mem_base(RSP,32),RDX)
+a.jmp(alloc)
+a.bind(shared)
+a.load(B64,RDX,x64.mem_base(RSP,16))
+a.store(B64,x64.mem_base(RSP,32),RDX)
+a.bind(alloc)
+a.load(B64,RDI,x64.mem_base(RSP,32))
+a.alu_ri(x64.ALU_ADD,B64,RDI,16)
+a.call(rt.alloc)
+a.store_imm(B64,x64.mem_base(RAX,0),1)
+a.load(B64,RCX,x64.mem_base(RSP,16))
+a.store(B64,x64.mem_base(RAX,8),RCX)
+a.store(B64,x64.mem_base(RSP,32),RAX)
+a.lea(R9,x64.mem_base(RAX,16))
+a.load(B64,RDI,x64.mem_base(RSP,0))
+a.load(B64,R10,x64.mem_base(RSP,8))
+let copy=a.new_label()
+let copied=a.new_label()
+a.bind(copy)
+a.test_rr(B64,R10,R10)
+a.jcc(x64.CC_E,copied)
+a.load(B64,RDX,x64.mem_base(RDI,0))
+a.load(B64,RCX,x64.mem_base(RDX,8))
+a.lea(RSI,x64.mem_base(RDX,16))
+copy_bytes(mut a,R9,RSI,RCX)
+a.alu_ri(x64.ALU_ADD,B64,RDI,8)
+a.alu_ri(x64.ALU_SUB,B64,R10,1)
+a.jmp(copy)
+a.bind(copied)
+// The first part was consumed: freed when it was the only reference, one reference less otherwise.
+a.load(B64,RDI,x64.mem_base(RSP,0))
+a.load(B64,RSI,x64.mem_base(RDI,0))
+let release=a.new_label()
+let finish=a.new_label()
+a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RSI,0),1)
+a.jcc(x64.CC_NE,release)
+a.mov_rr(B64,RDI,RSI)
+a.call(rt.free)
+a.jmp(finish)
+a.bind(release)
+release_copied(mut a,rt,RSI,x64.mem_base(RSP,40))
+a.bind(finish)
+a.load(B64,RAX,x64.mem_base(RSP,32))
+a.alu_ri(x64.ALU_ADD,B64,RSP,56)
 a.ret()
 }
 // Append in place when the list is unique and has spare capacity; otherwise
