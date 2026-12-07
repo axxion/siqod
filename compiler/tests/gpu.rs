@@ -565,7 +565,7 @@ fn the_validator_refuses_damaged_blocks() {
 }
 
 /// 5.9g2d2: the checker and the adapter the compiler writes accept exactly the same types in a block: for each `T` below the stage `k` over a `mut gpu.Storage[T]` and a `gpu.Uniform[T]`
-/// is a right entry point and `k_soft` exists (a program that names it checks), and for the types a block cannot hold the checker refuses the stage (`E0498`) and no adapter is written.
+/// is a right entry point and `k_soft` exists (a program that names it checks) and its module is valid (`spirv-val` where installed), and for the types a block cannot hold the checker refuses the stage (`E0498`) and no adapter is written.
 #[test]
 fn the_checker_and_the_adapter_accept_the_same_types_in_a_block() {
     let dir = package("gpu-adapter-types");
@@ -603,6 +603,12 @@ struct Pair { a: gpu.Vec2, b: Int }
     ] {
         let (s, t) = check(tag, decls, ty);
         assert_eq!((s, t.trim()), (0, "ok"), "{tag}: {t}");
+        // The module of the stage is valid for the structural validator (`siq shader` says `invalid:` otherwise) and for Khronos' `spirv-val` where it is installed.
+        let spv = dir.join("spv").join(tag);
+        std::fs::create_dir_all(&spv).unwrap();
+        let o = common::siq_in(&dir, &["shader", &format!("src/{tag}.sq"), "-o", &spv.to_string_lossy()]);
+        assert!(o.status == 0 && !o.stdout.contains("invalid") && !o.stderr.contains("invalid"), "{tag}: {}{}", o.stdout, o.stderr);
+        common::spirv_val_dir(&spv);
     }
     // 256 scalars are the most (`Array[F32, 257]`), a list or a string is no block member, an empty struct is none.
     for (tag, decls, ty) in [("t_big", "", "Array[F32, 257]"), ("t_list", "struct L { xs: List[F32] }\n", "L"), ("t_empty", "struct E {}\n", "E"), ("t_float", "", "Float")] {
