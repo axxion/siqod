@@ -963,11 +963,54 @@ fn a_proc_grant_lets_a_dependency_start_the_named_program_only() {
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
 }
 
+/// 8.5: a grant covers `proc.command("name")` and `proc.output("name", args)` too: the output of the program is read, and the
+/// methods of the command are not checked (the program is the literal).
+#[test]
+fn a_proc_grant_covers_command_and_output() {
+    let helper = helper_dir("proc-helper-cmd");
+    let lib = "use std.proc\n\npub fn go() -> Res[Int, Str] !proc {\n    match proc.command(\"siqhelper\").args([\"a b\", \"c\"]).env(\"K\", \"V\").timeout(20000).output() {\n        ok(o) => {\n            let again = proc.output(\"siqhelper\", [\"x\"])\n            ok(o.status * 1000 + o.stdout.text().unwrap_or(\"\").lines().len() * 10 + again.unwrap().stdout.text().unwrap_or(\"\").lines().len())\n        }\n        err(e) => err(e.message())\n    }\n}\n";
+    let pkg = with_dep("proc-cmd", "greet = { path = \"../libs/greet\", caps = [{ proc = [\"siqhelper\"] }] }", PROC_APP, lib, "");
+    let out = siq(&pkg, &["build"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let exe = pkg.join("target").join(if cfg!(windows) { "app.exe" } else { "app" });
+    let out = run_with_path(&exe, &helper);
+    // Status 5, two lines from the first run and one from the second.
+    let want = "status 5021\n";
+    assert_eq!(text(&out.stdout), want, "{}", text(&out.stderr));
+    let _ = std::fs::remove_dir_all(&helper);
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
+/// 8.5: `std.proc` has types of its own now (`proc.Output`, `proc.Err`), and a program with a module named `proc` (the compiler
+/// itself has one) still builds: the library names its own module first.
+#[test]
+fn a_module_named_proc_does_not_hide_the_library() {
+    let dir = scratch("proc-named");
+    assert!(siq(&dir, &["new", "app"]).status.success());
+    let pkg = dir.join("app");
+    std::fs::write(pkg.join("src/proc.sq"), "pub fn hello() -> Int {\n    7\n}\n").unwrap();
+    std::fs::write(pkg.join("src/main.sq"), "use pkg.proc\n\nfn main() -> Int {\n    print(\"{proc.hello()}\")\n    0\n}\n").unwrap();
+    let out = siq(&pkg, &["build"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let exe = pkg.join("target").join(if cfg!(windows) { "app.exe" } else { "app" });
+    let out = Command::new(&exe).output().unwrap();
+    assert_eq!(text(&out.stdout), "7\n", "{}", text(&out.stderr));
+    // The same through the interpreter.
+    assert_eq!(text(&siq(&pkg, &["run"]).stdout), "7\n");
+}
+
 #[test]
 fn a_dependency_cannot_start_another_program_or_a_shell() {
     let granted = "[{ proc = [\"siqhelper\"] }]";
     // (what the dependency does, the code it gets, the grant)
-    let cases: [(&str, &str, &str); 14] = [
+    let cases: [(&str, &str, &str); 21] = [
+        ("var c = proc.command(\"siqhelper\")\n    c.program = \"sh\"\n    ok(0)", "E0216", granted),
+        ("let c = proc.Command { program: \"sh\", args: [], vars: [], clear: false, dir: \"\", input: none, millis: 0, limit: 1, merge: false }\n    ok(0)", "E0216", granted),
+        ("match proc.command(\"other\").output() {\n        ok(o) => ok(o.status)\n        err(e) => err(e.message())\n    }", "E0219", granted),
+        ("match proc.output(\"sh\", [\"-c\", \"siqhelper\"]) {\n        ok(o) => ok(o.status)\n        err(e) => err(e.message())\n    }", "E0219", granted),
+        ("let first = proc.command(\"siqhelper\").status()\n    let other = proc.command(\"zzz\").status()\n    ok(0)", "E0219", granted),
+        ("let name = \"siqhelper\"\n    match proc.command(name).status() {\n        ok(n) => ok(n)\n        err(e) => err(e.message())\n    }", "E0220", granted),
+        ("let f = proc.command\n    ok(f(\"siqhelper\").args([]).timeout(5).output().is_ok().to[Int]())", "E0220", granted),
         ("proc.run(\"other\", [])", "E0219", granted),
         ("proc.run(\"sh\", [\"-c\", \"siqhelper\"])", "E0219", granted),
         ("proc.run(\"cmd\", [\"/c\", \"siqhelper\"])", "E0219", granted),

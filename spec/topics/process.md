@@ -1,0 +1,45 @@
+# Topic: process (std.proc: run external tools and read what they print)
+
+```siqod
+// `verilator --version` prints `Verilator 5.020 2024-01-01 rev v5.020`: the version is the second word.
+fn verilator_version()->Res[Str,Str]!proc{
+    match proc.command("verilator").arg("--version").timeout(10000).output(){
+        ok(o)=>{
+            if o.status!=0{
+                return err("verilator ended with status {o.status}: {o.stderr.text().unwrap_or("")}")
+            }
+            let words=o.stdout.text().unwrap_or("").trim().split(" ")
+            if words.len()<2 or words[0]!="Verilator"{
+                return err("unexpected answer")
+            }
+            ok(words[1])
+        }
+        err(e)=>err(e.message())
+    }
+}
+```
+
+```siqod
+// Lint a file in a directory with a time limit, merging the two streams; keep what arrived when the tool hangs.
+fn lint(dir:Str,file:Str)->Str!proc{
+    let c=proc.command("verilator").args(["--lint-only","-Wall",file]).cwd(dir).env("LC_ALL","C").merge_stderr().timeout(60000)
+    match c.output(){
+        ok(o)=>o.stdout.text().unwrap_or("<not text>")
+        err(proc.Err.Timeout(o))=>"timed out; so far: {o.stdout.text().unwrap_or("")}"
+        err(e)=>e.message()
+    }
+}
+```
+
+- `proc.command(program)` makes a `proc.Command`; the methods return the changed command, nothing runs until `.output()` or `.status()`. `proc.output(program, args)` is `proc.command(program).args(args).output()`.
+- Methods: `arg(a)`, `args(list)`, `env(name, value)` (a later call for a name replaces the earlier), `env_clear()` (only the variables set with `env`), `cwd(dir)`, `stdin(bytes)`, `timeout(ms)`, `max_output(bytes)`, `merge_stderr()`.
+- `output() -> Res[proc.Output, proc.Err] !proc`. `proc.Output { status, signal, stdout: Bytes, stderr: Bytes, truncated }`: `status` is the exit status (a program killed by a signal: 128 plus the signal, which `signal` also holds; Windows: always 0 there). Output is bytes: `stdout.text()` is `none` when it is not UTF-8; a Windows tool prints `\r\n`.
+- Standard output and standard error are read at the same time, so a tool that writes 100 MB to each does not stall. Each stream keeps at most `max_output` bytes (64 MiB at first); the rest is read and dropped and `truncated` is set. `merge_stderr()` sends both to the same pipe, in the order written (`stderr` is then empty).
+- `stdin(bytes)` is written while the output is read, so a tool that answers before it has read everything does not stall either side; without `stdin` the tool reads an empty file (never this program's input). A tool that ends without reading its input is not an error.
+- `timeout(ms)`: when the tool has not ended, it and everything it started are killed (a job on Windows, a process group on Unix) and the answer is `err(proc.Err.Timeout(output))` with what arrived. 0 is no limit.
+- `proc.Err`: `NotFound(why)`, `Refused(why)` (a `.bat`, `.cmd` or `.com` file, a NUL in a name, a variable name that is empty or holds `=`), `Failed(why)` (the system could not start it, or the directory is missing), `Timeout(output)`, `Unsupported(why)`. `e.message()` is one line.
+- The call ends when the tool itself ends: a grandchild that keeps the pipes open (a daemon the tool started) does not hold the answer back; what the tool wrote before it ended is returned.
+- No shell is involved: each argument reaches the program as it is, whatever it holds. A name with no `/` or `\` is looked up in the `PATH` of this program (a `PATH` set with `env` reaches the tool, not the search; on Windows `.exe` is added, the working directory is never searched). The program is found before the directory changes: `command("./tool").cwd(dir)` runs the `tool` of this program's directory.
+- `.status()` runs the tool as `proc.run` does (it shares this program's output and error; `Res[Int, proc.Err]`), with the arguments, environment, directory, input and time limit of the command. `proc.run(program, args)` stays: `Res[Int, Str]`.
+- Native builds for Windows, Linux and macOS. The interpreter (`siq run`) and `wasm` answer `err(proc.Err.Unsupported(..))`: build the program (`siq build`) to run tools. The call waits for the tool: other tasks of `std.task` do not run meanwhile.
+- A dependency needs `caps = [{ proc = ["verilator"] }]`; `proc.command("verilator")` and `proc.output("verilator", ..)` must name the program as a string literal (`E0219`, `E0220`) as `proc.run` does; the fields of a command are private, so the literal is the program that runs.

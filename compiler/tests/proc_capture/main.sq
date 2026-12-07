@@ -1,0 +1,198 @@
+use std.proc
+use std.env
+use std.fs
+use std.time
+
+// The tests of `proc.command`: this program runs `h.py` (given as `args[1]` the directory, `args[0]` the interpreter).
+fn t(name: Str, cond: Bool) -> Int {
+    if cond {
+        print("ok {name}")
+        0
+    } else {
+        print("FAIL {name}")
+        1
+    }
+}
+
+fn py(interp: Str, dir: Str, args: List[Str]) -> proc.Command {
+    proc.command(interp).args(["{dir}/h.py"] + args)
+}
+
+fn text_of(b: Bytes) -> Str {
+    b.text().unwrap_or("<not utf-8>")
+}
+
+fn must(r: Res[proc.Output, proc.Err]) -> proc.Output {
+    match r {
+        ok(o) => o
+        err(e) => {
+            print("unexpected: {e.message()}")
+            proc.Output { status: -99, signal: 0, stdout: Bytes.of([]), stderr: Bytes.of([]), truncated: false }
+        }
+    }
+}
+
+fn main() -> Int !proc !fs !time !env {
+    let a = env.args()
+    let interp = a[0]
+    let dir = a[1]
+    var bad = 0
+    let windows = env.get("OS").unwrap_or("") == "Windows_NT"
+
+    // Exit statuses.
+    let o0 = must(py(interp, dir, ["exit", "0"]).output())
+    bad += t("status 0", o0.status == 0 and o0.stdout.len() == 0 and o0.stderr.len() == 0)
+    let o3 = must(py(interp, dir, ["exit", "3"]).output())
+    bad += t("status 3", o3.status == 3)
+    if not windows {
+        let os = must(py(interp, dir, ["signal"]).output())
+        bad += t("killed by a signal", os.status == 137 and os.signal == 9)
+    }
+
+    // Separation and merging.
+    let ob = must(py(interp, dir, ["both"]).output())
+    bad += t("stdout and stderr apart", text_of(ob.stdout) == "out-text\n" or text_of(ob.stdout) == "out-text\r\n")
+    bad += t("stderr apart", text_of(ob.stderr).trim() == "err-text" and text_of(ob.stdout).trim() == "out-text")
+    let om = must(py(interp, dir, ["order"]).merge_stderr().output())
+    bad += t("merged in order", text_of(om.stdout).replace("\r", "") == "o0\ne0\no1\ne1\no2\ne2\no3\ne3\no4\ne4\n" and om.stderr.len() == 0)
+
+    // Large output on both streams at once.
+    let ol = must(py(interp, dir, ["big", "10485760"]).output())
+    bad += t("10 MB on each stream", ol.status == 0 and ol.stdout.len() == 10485760 and ol.stderr.len() == 10485760 and not ol.truncated)
+    bad += t("large output intact", ol.stdout.byte_at(0) == 120 and ol.stdout.byte_at(10485759) == 120 and ol.stderr.byte_at(5000000) == 120)
+
+    // Standard input: 3 MB in, the same out, while the program first writes 5 MB to standard error.
+    var parts: List[Bytes] = []
+    for _i in 0..3 {
+        parts.push(("abcdefgh".repeat(131072)).to_bytes())
+    }
+    let input = Bytes.join_all(parts)
+    let oi = must(py(interp, dir, ["stdin", "5242880"]).stdin(input).output())
+    bad += t("input is passed and output read at once", oi.status == 0 and oi.stdout.len() == 3145728 and oi.stderr.len() == 5242880 and oi.stdout == input)
+    // Without input the program reads an empty file, not this program's input.
+    let oe = must(py(interp, dir, ["eof"]).output())
+    bad += t("no input is end of file", text_of(oe.stdout) == "stdin=0")
+    // A program that ends without reading its input: no trap, no stall.
+    let oq = must(py(interp, dir, ["stdin_ignored"]).stdin(input).output())
+    bad += t("input a program does not read", oq.status == 0)
+
+    // Environment and directory.
+    let ov = must(py(interp, dir, ["env", "SIQ_PROC_T"]).env("SIQ_PROC_T", "v1").env("SIQ_PROC_T", "v2").output())
+    bad += t("variable set", text_of(ov.stdout) == "v2")
+    let ou = must(py(interp, dir, ["env", "SIQ_PROC_T"]).output())
+    bad += t("variable not set", text_of(ou.stdout) == "<unset>")
+    let oc = must(py(interp, dir, ["envkeys"]).env_clear().env("SIQ_PROC_T", "1").output())
+    let keys = text_of(oc.stdout)
+    bad += t("environment cleared", keys.contains("SIQ_PROC_T") and not keys.contains("HOME") and not keys.contains("USERPROFILE") and not keys.contains("PATH"))
+    let od = must(py(interp, dir, ["cwd"]).cwd("{dir}/sub").output())
+    bad += t("working directory", text_of(od.stdout) == "marker=True")
+    let on = must(py(interp, dir, ["cwd"]).output())
+    bad += t("own working directory", text_of(on.stdout) == "marker=False")
+    match py(interp, dir, ["cwd"]).cwd("{dir}/no-such-dir").output() {
+        ok(_) => bad += t("missing working directory", false)
+        err(e) => bad += t("missing working directory", e == proc.Err.Failed("cannot start `{interp}`: cannot change to `{dir}/no-such-dir`") or e.message().contains("no-such-dir") or e.message().contains("cannot start"))
+    }
+
+    // Arguments arrive as they are.
+    let oa = must(py(interp, dir, ["argv", "a b", "c\"d", "e\\", "--x=1", "f;g", "$HOME", "%PATH%"]).output())
+    bad += t("arguments as they are", text_of(oa.stdout) == "a b|c\"d|e\\|--x=1|f;g|$HOME|%PATH%")
+
+    // A `PATH` set for the tool reaches the tool and not the search for the program.
+    let op = must(py(interp, dir, ["env", "PATH"]).env("PATH", "/no-such-dir").output())
+    bad += t("PATH given to the tool", text_of(op.stdout) == "/no-such-dir")
+    // A relative program is found from this program's directory, before the tool's directory is entered (Unix only: the test
+    // makes `sub/hello.sh` there, and this program runs in `dir`).
+    if fs.exists("{dir}/sub/hello.sh") {
+        let oh = must(proc.command("./sub/hello.sh").cwd("{dir}/sub").output())
+        bad += t("relative program with a directory", oh.status == 0 and text_of(oh.stdout).trim() == "hello")
+    }
+
+    // Bytes that are not text.
+    let orr = must(py(interp, dir, ["raw"]).output())
+    bad += t("bytes kept", orr.stdout == Bytes.of([255, 254, 0, 65]) and orr.stdout.text().is_none())
+
+    // The size limit.
+    let ot = must(py(interp, dir, ["flood", "5000"]).max_output(1000).output())
+    bad += t("truncated", ot.status == 0 and ot.stdout.len() == 1000 and ot.truncated)
+    let ot2 = must(py(interp, dir, ["flood", "5000"]).max_output(5000).output())
+    bad += t("exactly at the limit is not cut", ot2.stdout.len() == 5000 and not ot2.truncated)
+
+    // Errors before a start.
+    match proc.command("siq-no-such-program-x").output() {
+        ok(_) => bad += t("missing program", false)
+        err(e) => bad += t("missing program", match e {
+            NotFound(_) => true
+            _ => false
+        })
+    }
+    match proc.output("tool.bat", []) {
+        ok(_) => bad += t("batch file refused", false)
+        err(e) => bad += t("batch file refused", match e {
+            Refused(_) => true
+            _ => false
+        })
+    }
+    match proc.command(interp).arg("a\0b").output() {
+        ok(_) => bad += t("NUL refused", false)
+        err(e) => bad += t("NUL refused", match e {
+            Refused(_) => true
+            _ => false
+        })
+    }
+    match proc.command(interp).env("A=B", "x").output() {
+        ok(_) => bad += t("bad variable name refused", false)
+        err(e) => bad += t("bad variable name refused", match e {
+            Refused(_) => true
+            _ => false
+        })
+    }
+
+    // `status` and the shortcut.
+    match py(interp, dir, ["exit", "5"]).status() {
+        ok(n) => bad += t("status()", n == 5)
+        err(_) => bad += t("status()", false)
+    }
+    let os2 = must(proc.output(interp, ["{dir}/h.py", "exit", "2"]))
+    bad += t("proc.output", os2.status == 2)
+
+    // Time limit: the program, with what it started, is killed and what arrived is returned.
+    let t0 = time.now()
+    match py(interp, dir, ["hang"]).timeout(4000).output() {
+        ok(_) => bad += t("timeout", false)
+        err(e) => bad += t("timeout", match e {
+            Timeout(o) => text_of(o.stdout) == "partial" and text_of(o.stderr) == "partial-err"
+            _ => false
+        })
+    }
+    bad += t("timeout is prompt", time.elapsed(t0).millis() < 15000)
+    let beat = "{dir}/beat.txt"
+    let _w = fs.write_text(beat, "")
+    match py(interp, dir, ["tree", beat]).timeout(6000).output() {
+        ok(_) => bad += t("timeout kills the tree", false)
+        err(e) => bad += t("timeout with a grandchild", match e {
+            Timeout(o) => text_of(o.stdout) == "started"
+            _ => false
+        })
+    }
+    time.sleep(time.Duration.from_millis(400))
+    let n1 = fs.read_text(beat).unwrap_or("").len()
+    time.sleep(time.Duration.from_millis(600))
+    let n2 = fs.read_text(beat).unwrap_or("").len()
+    bad += t("grandchild was killed", n1 > 0 and n1 == n2)
+    match py(interp, dir, ["hang"]).timeout(2000).status() {
+        ok(_) => bad += t("status timeout", false)
+        err(e) => bad += t("status timeout", match e {
+            Timeout(_) => true
+            _ => false
+        })
+    }
+
+    // A grandchild that keeps the pipes open does not hold the answer back.
+    let t1 = time.now()
+    let od2 = must(py(interp, dir, ["daemon"]).output())
+    bad += t("a daemon does not block", text_of(od2.stdout) == "parent-done" and time.elapsed(t1).millis() < 6000)
+    if bad > 0 {
+        proc.exit(1)
+    }
+    bad
+}

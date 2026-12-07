@@ -266,3 +266,1371 @@ argv.free()
 result
 }
 }
+// ---- Capturing programs: `proc.command` ----
+/// What a finished program left: its exit status (a program killed by a signal answers 128 plus the signal, as `run` does),
+/// the signal that killed it (0 when none; always 0 on Windows), what it wrote to standard output and to standard error (bytes,
+/// not text: `stdout.text()` is `none` when they are not UTF-8) and whether either stream was cut at the size limit.
+@derive(Eq,Show)
+pub struct Output{
+pub status:Int
+pub signal:Int
+pub stdout:Bytes
+pub stderr:Bytes
+pub truncated:Bool
+}
+/// Why a program did not run to its end. `Timeout` holds what arrived before the program (with everything it started) was killed.
+@derive(Eq,Show)
+pub enum Err{
+/// No such program (the name looked up in `PATH`, or the path given).
+NotFound(Str)
+/// The call is refused before anything starts: a batch file, a NUL in a name, a bad variable name.
+Refused(Str)
+/// The system could not start it: the reason.
+Failed(Str)
+Timeout(proc.Output)
+/// Interpreter and `wasm`: starting a program needs a native build.
+Unsupported(Str)
+}
+impl proc.Err{
+/// One line saying what went wrong.
+pub fn message(self)->Str{
+match self{
+NotFound(w)=>w
+Refused(w)=>w
+Failed(w)=>w
+Timeout(o)=>"the program did not end in time (output so far: {o.stdout.len()} bytes on standard output, {o.stderr.len()} on standard error)"
+Unsupported(w)=>w
+}
+}
+}
+/// A program to run and how: build it with `proc.command("verilator")` and the methods below, then `output()` or `status()`.
+/// Nothing runs until then. The program gets no shell (each argument arrives as it is) and is looked up as in `run`.
+@derive(Eq,Show)
+pub struct Command{
+priv program:Str
+priv args:List[Str]
+priv vars:List[(Str,Str)]
+priv clear:Bool
+priv dir:Str
+priv input:Opt[Bytes]
+priv millis:Int
+priv limit:Int
+priv merge:Bool
+}
+/// A command for `program` with no arguments, this program's environment and working directory, no input (the program reads
+/// nothing: an empty file on Windows and `/dev/null` on Unix), no time limit and a limit of 64 MiB on each captured stream.
+pub fn command(program:Str)->proc.Command{
+proc.Command{program:program,args:[],vars:[],clear:false,dir:"",input:none,millis:0,limit:67108864,merge:false}
+}
+/// Runs `program` with `args` and captures its output: `proc.command(program).args(args).output()`.
+pub fn output(program:Str,args:List[Str])->Res[proc.Output,proc.Err]!proc{
+proc.command(program).args(args).output()
+}
+impl proc.Command{
+/// The same command with `more` after the arguments it has.
+pub fn args(self,more:List[Str])->proc.Command{
+var c=self
+for a in more{
+c.args.push(a)
+}
+c
+}
+/// The same command with one more argument.
+pub fn arg(self,a:Str)->proc.Command{
+var c=self
+c.args.push(a)
+c
+}
+/// Sets the variable `name` for the program (replacing an earlier setting). The program gets this program's environment
+/// with the changes, or only the variables set here after `env_clear`. The program itself is looked up in the `PATH` of this program.
+pub fn env(self,name:Str,value:Str)->proc.Command{
+var c=self
+var vars:List[(Str,Str)]=[]
+for v in c.vars{
+if v.0!=name{
+vars.push(v)
+}
+}
+vars.push((name,value))
+c.vars=vars
+c
+}
+/// The program gets none of this program's variables, only those set with `env`.
+pub fn env_clear(self)->proc.Command{
+var c=self
+c.clear=true
+c
+}
+/// The directory the program starts in (this program's own, when not set).
+pub fn cwd(self,dir:Str)->proc.Command{
+var c=self
+c.dir=dir
+c
+}
+/// What the program reads from its standard input; the end of the input is its end of file. Written while the output is read,
+/// so a program that answers before it has read everything does not stop either side.
+pub fn stdin(self,data:Bytes)->proc.Command{
+var c=self
+c.input=some(data)
+c
+}
+/// Kills the program, and with it what it started (a job on Windows, a process group on Unix), when it has not ended after
+/// `ms` milliseconds: the answer is `Timeout` with the output that arrived. 0 is no limit.
+pub fn timeout(self,ms:Int)->proc.Command{
+var c=self
+c.millis=ms
+c
+}
+/// At most `bytes` of each of standard output and standard error are kept (64 MiB at first); the rest is read and dropped, so the
+/// program is not stopped, and `truncated` of the answer is set.
+pub fn max_output(self,bytes:Int)->proc.Command{
+var c=self
+c.limit=bytes
+c
+}
+/// Standard error goes where standard output goes, in the order the program wrote them: `stderr` of the answer is empty.
+pub fn merge_stderr(self)->proc.Command{
+var c=self
+c.merge=true
+c
+}
+/// Runs the program, reads everything it writes to standard output and standard error (both at once: neither can fill its pipe
+/// and stop the program) and answers when it has ended. A grandchild that keeps a pipe open does not delay the answer: what the
+/// program itself wrote before it ended is what is returned. Native builds only (`Unsupported` on the interpreter and `wasm`).
+pub fn output(self)->Res[proc.Output,proc.Err]!proc{
+proc.exec(self,true)
+}
+/// Runs the program as `run` does, sharing this program's standard output and error, with this command's arguments, environment,
+/// directory, input and time limit; answers the exit status.
+pub fn status(self)->Res[Int,proc.Err]!proc{
+match proc.exec(self,false){
+ok(o)=>ok(o.status)
+err(e)=>err(e)
+}
+}
+}
+// What one run collects of one stream.
+struct Sink{
+chunks:List[Bytes]
+total:Int
+cut:Bool
+}
+fn new_sink()->proc.Sink{
+proc.Sink{chunks:[],total:0,cut:false}
+}
+fn copy_in(p:Ptr[U8],n:Int)->Bytes{
+unsafe{
+var b:Buf[U8]=Buf.new(n)
+for i in 0..n{
+b.put(i,p.offset(i).read())
+}
+b.to_bytes()
+}
+}
+fn sink_add(mut s:proc.Sink,p:Ptr[U8],n:Int,limit:Int){
+let room=limit-s.total
+let take=if n<room{n}else{room}
+if take<n{
+s.cut=true
+}
+if take>0{
+s.chunks.push(proc.copy_in(p,take))
+s.total+=take
+}
+}
+fn bytes_of(s:proc.Sink)->Bytes{
+Bytes.join_all(s.chunks)
+}
+// Why `c` cannot be run at all, or "".
+fn check(c:proc.Command)->Str{
+let why=proc.refused(c.program)
+if why!=""{
+return why
+}
+if c.args.any(|a|a.contains("\0")){
+return"an argument holds a NUL"
+}
+if c.dir.contains("\0"){
+return"the directory holds a NUL"
+}
+for v in c.vars{
+if v.0==""or v.0.contains("=")or v.0.contains("\0")or v.1.contains("\0"){
+return"`{v.0}` is not a variable that can be set"
+}
+}
+if c.limit<0 or c.millis<0{
+return"a limit is below 0"
+}
+""
+}
+fn exec(c:proc.Command,capture:Bool)->Res[proc.Output,proc.Err]!proc{
+let why=proc.check(c)
+if why!=""{
+return err(proc.Err.Refused(why))
+}
+if Int.os_windows(){
+return proc.win_exec(c,capture)
+}
+if Int.os_linux(){
+return proc.posix_exec(c,capture)
+}
+if Int.os_macos(){
+return proc.posix_exec(c,capture)
+}
+err(proc.Err.Unsupported("starting a program needs a native build (`siq build`) for Windows, Linux or macOS"))
+}
+fn finished(status:Int,signal:Int,so:proc.Sink,se:proc.Sink)->proc.Output{
+proc.Output{status:status,signal:signal,stdout:proc.bytes_of(so),stderr:proc.bytes_of(se),truncated:so.cut or se.cut}
+}
+// ---- Unix: fork, pipes, poll ----
+@link("c")
+extern"c"{
+@symbol("dup2")
+fn prq_dup2(a:I32,b:I32)->I32
+@symbol("chdir")
+fn prq_chdir(path:Ptr[U8])->I32
+@symbol("setpgid")
+fn prq_setpgid(pid:I32,pgid:I32)->I32
+@symbol("kill")
+fn prq_kill(pid:I32,sig:I32)->I32
+@symbol("execv")
+fn prq_execv(file:Ptr[U8],argv:Ptr[Ptr[U8]])->I32
+@symbol("execve")
+fn prq_execve(file:Ptr[U8],argv:Ptr[Ptr[U8]],envp:Ptr[Ptr[U8]])->I32
+@symbol("access")
+fn prq_access(path:Ptr[U8],mode:I32)->I32
+@symbol("setenv")
+fn prq_setenv(name:Ptr[U8],value:Ptr[U8],over:I32)->I32
+@symbol("getcwd")
+fn prq_getcwd(buf:Ptr[U8],size:U64)->Ptr[U8]
+@symbol("getenv")
+fn prq_getenv(name:Ptr[U8])->Ptr[U8]
+@symbol("signal")
+fn prq_signal(sig:I32,handler:Ptr[U8])->Ptr[U8]
+@symbol("poll")
+fn prq_poll(fds:Ptr[I32],n:U64,ms:I32)->I32
+@symbol("open")
+fn prq_open(path:Ptr[U8],flags:I32,...)->I32
+}
+// The first `dir/program` of `path` that can be run, or "" (empty directories are skipped: no search of the working directory).
+fn posix_find(program:Str,path:Str)->Str{
+if program.contains("/"){
+return if proc.can_exec(program){program}else{""}
+}
+for dir in path.split(":"){
+if dir==""{
+continue
+}
+let cand="{dir}/{program}"
+if proc.can_exec(cand){
+return cand
+}
+}
+""
+}
+fn can_exec(path:Str)->Bool{
+unsafe{
+let c=path.to_c()
+let r=prq_access(c,1.to[I32]())
+c.free()
+r==0
+}
+}
+// One entry of a `poll` array: the descriptor and what to wait for.
+fn poll_set(fds:Ptr[I32],k:Int,fd:Int,events:Int){
+unsafe{
+fds.offset(k*2).write(fd.to[I32]())
+fds.offset(k*2+1).write(events.to[I32]())
+}
+}
+// What `poll` found for entry `k`.
+fn poll_got(fds:Ptr[I32],k:Int)->Int{
+unsafe{
+(fds.offset(k*2+1).read().to[Int]()>>16)&65535
+}
+}
+// Reads what is there on `fd` and adds it to `sink`: whether the stream goes on (false at its end or on an error).
+fn posix_pump(fd:Int,buf:Ptr[U8],mut sink:proc.Sink,limit:Int)->Bool{
+unsafe{
+let n=prp_read(fd.to[I32](),buf,65536.to[U64]()).to[Int]()
+if n>0{
+proc.sink_add(mut sink,buf,n,limit)
+return true
+}
+n<0
+}
+}
+// The data already in a stream, up to its end: `wait_ms` is how long to wait for more.
+fn posix_drain(fd:Int,buf:Ptr[U8],mut sink:proc.Sink,limit:Int,wait_ms:Int){
+unsafe{
+let fds:Ptr[I32]=Ptr.alloc(2)
+var more=true
+while more{
+proc.poll_set(fds,0,fd,1)
+let r=prq_poll(fds,1.to[U64](),wait_ms.to[I32]()).to[Int]()
+if r<=0{
+more=false
+}else{
+more=proc.posix_pump(fd,buf,mut sink,limit)
+}
+}
+fds.free()
+}
+}
+fn close_fd(fd:Int){
+if fd>=0{
+unsafe{
+let _c=prp_close(fd.to[I32]())
+}
+}
+}
+fn reap(pid:Int,status:Ptr[I32])->Int{
+unsafe{
+var w=prp_waitpid(pid.to[I32](),status,0.to[I32]()).to[Int]()
+while w<0{
+w=prp_waitpid(pid.to[I32](),status,0.to[I32]()).to[Int]()
+}
+status.read().to[Int]()
+}
+}
+fn posix_exec(c:proc.Command,capture:Bool)->Res[proc.Output,proc.Err]!proc{
+unsafe{
+// Where the program is: in the `PATH` of this program (a `PATH` set for the child is not used: the grant of a dependency names
+// the program, and what it finds must not depend on what the dependency sets). A relative path is made absolute now, for the
+// child changes its directory before it starts the program.
+var path=""
+let pn="PATH".to_c()
+let p=prq_getenv(pn)
+pn.free()
+if not p.is_null(){
+path=Str.from_c(p)
+}
+var found=proc.posix_find(c.program,path)
+if found!="" and not found.starts_with("/"){
+let cwd:Ptr[U8]=Ptr.alloc(4096)
+if not prq_getcwd(cwd,4096.to[U64]()).is_null(){
+found="{Str.from_c(cwd)}/{found}"
+}
+cwd.free()
+}
+if found==""{
+return err(proc.Err.NotFound("cannot start `{c.program}`: not found"))
+}
+let exe=found.to_c()
+let argv:Ptr[Ptr[U8]]=Ptr.alloc(c.args.len()+2)
+argv.write(c.program.to_c())
+for i in 0..c.args.len(){
+argv.offset(i+1).write(c.args[i].to_c())
+}
+argv.offset(c.args.len()+1).write(Ptr.from_addr(0))
+// The environment: whole for a program that gets only what is set here, else one `setenv` each in the child.
+let nv=c.vars.len()
+let envp:Ptr[Ptr[U8]]=Ptr.alloc(nv+1)
+let names:Ptr[Ptr[U8]]=Ptr.alloc(nv+1)
+let values:Ptr[Ptr[U8]]=Ptr.alloc(nv+1)
+for i in 0..nv{
+envp.offset(i).write("{c.vars[i].0}={c.vars[i].1}".to_c())
+names.offset(i).write(c.vars[i].0.to_c())
+values.offset(i).write(c.vars[i].1.to_c())
+}
+envp.offset(nv).write(Ptr.from_addr(0))
+let dirp:Ptr[U8]=if c.dir!=""{c.dir.to_c()}else{Ptr.from_addr(0)}
+let devnull="/dev/null".to_c()
+let mark1:Ptr[U8]=Ptr.alloc(1)
+mark1.write(1.to[U8]())
+let mark2:Ptr[U8]=Ptr.alloc(1)
+mark2.write(2.to[U8]())
+let buf:Ptr[U8]=Ptr.alloc(65536)
+// The pipes: [0] reads, [1] writes. Every end closes when the program starts; the child's copies are `dup2`ed over 0, 1 and 2.
+let sp:Ptr[I32]=Ptr.alloc(2)
+let op:Ptr[I32]=Ptr.alloc(2)
+let ep:Ptr[I32]=Ptr.alloc(2)
+let ip:Ptr[I32]=Ptr.alloc(2)
+var ok_pipes=prp_pipe(sp)>=0
+let piped_in=c.input.is_some()
+let want_err=capture and not c.merge
+if capture and ok_pipes{
+ok_pipes=prp_pipe(op)>=0
+}
+if want_err and ok_pipes{
+ok_pipes=prp_pipe(ep)>=0
+}
+if piped_in and ok_pipes{
+ok_pipes=prp_pipe(ip)>=0
+}
+var result:Res[proc.Output,proc.Err]=err(proc.Err.Failed("cannot start `{c.program}`: no pipe"))
+if ok_pipes{
+for k in 0..2{
+let _a=prp_fcntl(sp.offset(k).read(),2.to[I32](),1.to[I32]())
+if capture{
+let _b=prp_fcntl(op.offset(k).read(),2.to[I32](),1.to[I32]())
+}
+if want_err{
+let _c=prp_fcntl(ep.offset(k).read(),2.to[I32](),1.to[I32]())
+}
+if piped_in{
+let _d=prp_fcntl(ip.offset(k).read(),2.to[I32](),1.to[I32]())
+}
+}
+// The descriptors the child uses for 0, 1 and 2 (-1: it keeps its own), and the ends this program reads and writes.
+var child_in=-1
+var child_out=-1
+var child_err=-1
+var out_fd=-1
+var err_fd=-1
+var in_fd=-1
+if capture{
+out_fd=op.read().to[Int]()
+child_out=op.offset(1).read().to[Int]()
+if c.merge{
+child_err=child_out
+}else{
+err_fd=ep.read().to[Int]()
+child_err=ep.offset(1).read().to[Int]()
+}
+if not piped_in{
+child_in=prq_open(devnull,0.to[I32](),0.to[I32]()).to[Int]()
+if child_in>=0{
+let _a=prp_fcntl(child_in.to[I32](),2.to[I32](),1.to[I32]())
+}
+}
+}
+if piped_in{
+child_in=ip.read().to[Int]()
+in_fd=ip.offset(1).read().to[Int]()
+}
+let rd=sp.read().to[Int]()
+let wr=sp.offset(1).read().to[Int]()
+let pgrp=c.millis>0
+let pid=prp_fork().to[Int]()
+if pid==0{
+// Only calls of the system until `exec`.
+if pgrp{
+let _g=prq_setpgid(0.to[I32](),0.to[I32]())
+}
+let _s=prq_signal(13.to[I32](),Ptr.from_addr(0))
+if child_in>=0{
+let _d=prq_dup2(child_in.to[I32](),0.to[I32]())
+}
+if child_out>=0{
+let _d=prq_dup2(child_out.to[I32](),1.to[I32]())
+}
+if child_err>=0{
+let _d=prq_dup2(child_err.to[I32](),2.to[I32]())
+}
+if c.dir!=""{
+if prq_chdir(dirp)<0{
+let _w=prp_write(wr.to[I32](),mark2,1.to[U64]())
+prp_exit(127.to[I32]())
+}
+}
+if c.clear{
+let _x=prq_execve(exe,argv,envp)
+}else{
+for i in 0..nv{
+let _e=prq_setenv(names.offset(i).read(),values.offset(i).read(),1.to[I32]())
+}
+let _x=prq_execv(exe,argv)
+}
+let _w=prp_write(wr.to[I32](),mark1,1.to[U64]())
+prp_exit(127.to[I32]())
+}
+proc.close_fd(wr)
+if capture{
+proc.close_fd(child_out)
+if child_err!=child_out{
+proc.close_fd(child_err)
+}
+}
+if child_in>=0{
+proc.close_fd(child_in)
+}
+if pid<0{
+result=err(proc.Err.Failed("cannot start `{c.program}`: fork failed"))
+proc.close_fd(out_fd)
+proc.close_fd(err_fd)
+proc.close_fd(in_fd)
+}else{
+if pgrp{
+let _g=prq_setpgid(pid.to[I32](),pid.to[I32]())
+}
+let seen:Ptr[U8]=Ptr.alloc(1)
+seen.write(0.to[U8]())
+var n=prp_read(rd.to[I32](),seen,1.to[U64]()).to[Int]()
+while n<0{
+n=prp_read(rd.to[I32](),seen,1.to[U64]()).to[Int]()
+}
+let what=seen.read().to[Int]()
+seen.free()
+let status:Ptr[I32]=Ptr.alloc(1)
+status.write(0.to[I32]())
+if n>0{
+// `exec` (or `chdir`) failed: the child ended.
+let _r=proc.reap(pid,status)
+proc.close_fd(out_fd)
+proc.close_fd(err_fd)
+proc.close_fd(in_fd)
+if what==2{
+result=err(proc.Err.Failed("cannot start `{c.program}`: cannot change to `{c.dir}`"))
+}else{
+result=err(proc.Err.Failed("cannot start `{c.program}`: not executable"))
+}
+}else{
+// A write to a program that has closed its input must fail with an error, not end this program.
+var old_sigpipe:Ptr[U8]=Ptr.from_addr(0)
+if piped_in{
+old_sigpipe=prq_signal(13.to[I32](),Ptr.from_addr(1))
+}
+let data=c.input.unwrap_or(Bytes.of([]))
+var in_off=0
+if piped_in and data.len()==0{
+proc.close_fd(in_fd)
+in_fd=-1
+}
+var so=proc.new_sink()
+var se=proc.new_sink()
+let fds:Ptr[I32]=Ptr.alloc(6)
+let deadline=if c.millis>0{proc.now_ns()+c.millis*1000000}else{0}
+var exited=false
+var timed_out=false
+var raw=0
+while not exited and not timed_out and(out_fd>=0 or err_fd>=0 or in_fd>=0){
+var k=0
+var which:List[Int]=[]
+if out_fd>=0{
+proc.poll_set(fds,k,out_fd,1)
+which.push(0)
+k+=1
+}
+if err_fd>=0{
+proc.poll_set(fds,k,err_fd,1)
+which.push(1)
+k+=1
+}
+if in_fd>=0{
+proc.poll_set(fds,k,in_fd,4)
+which.push(2)
+k+=1
+}
+var wait=50
+if deadline>0{
+let left=(deadline-proc.now_ns()+999999)/1000000
+if left<=0{
+timed_out=true
+break
+}
+if left<wait{
+wait=left
+}
+}
+let r=prq_poll(fds,k.to[U64](),wait.to[I32]()).to[Int]()
+if r>0{
+for j in 0..k{
+let got=proc.poll_got(fds,j)
+if got==0{
+continue
+}
+if which[j]==0{
+if not proc.posix_pump(out_fd,buf,mut so,c.limit){
+proc.close_fd(out_fd)
+out_fd=-1
+}
+}else if which[j]==1{
+if not proc.posix_pump(err_fd,buf,mut se,c.limit){
+proc.close_fd(err_fd)
+err_fd=-1
+}
+}else{
+if got&24!=0{
+proc.close_fd(in_fd)
+in_fd=-1
+}else{
+// A write of at most PIPE_BUF bytes does not wait when `poll` says the pipe can take it.
+let want=if data.len()-in_off<4096{data.len()-in_off}else{4096}
+for i in 0..want{
+buf.offset(i).write(data.byte_at(in_off+i).to[U8]())
+}
+let w=prp_write(in_fd.to[I32](),buf,want.to[U64]()).to[Int]()
+if w>0{
+in_off+=w
+}
+if in_off>=data.len(){
+proc.close_fd(in_fd)
+in_fd=-1
+}
+}
+}
+}
+}
+let st=prp_waitpid(pid.to[I32](),status,1.to[I32]()).to[Int]()
+if st==pid{
+exited=true
+raw=status.read().to[Int]()
+}
+}
+if not exited and not timed_out{
+// Every stream ended and the program has not: wait for it.
+if deadline==0{
+raw=proc.reap(pid,status)
+exited=true
+}else{
+var nap=1
+while not exited and not timed_out{
+let st=prp_waitpid(pid.to[I32](),status,1.to[I32]()).to[Int]()
+if st==pid{
+exited=true
+raw=status.read().to[Int]()
+}else if proc.now_ns()>=deadline{
+timed_out=true
+}else{
+let _p=prq_poll(fds,0.to[U64](),nap.to[I32]())
+if nap<10{
+nap+=1
+}
+}
+}
+}
+}
+if timed_out{
+// The program and everything it started (its process group).
+let _k1=prq_kill((0-pid).to[I32](),9.to[I32]())
+let _k2=prq_kill(pid.to[I32](),9.to[I32]())
+raw=proc.reap(pid,status)
+}
+// What the program wrote before it ended is in the pipes: read it, but do not wait for a grandchild that keeps them open.
+let grace=if timed_out{100}else{0}
+if out_fd>=0{
+proc.posix_drain(out_fd,buf,mut so,c.limit,grace)
+proc.close_fd(out_fd)
+}
+if err_fd>=0{
+proc.posix_drain(err_fd,buf,mut se,c.limit,grace)
+proc.close_fd(err_fd)
+}
+proc.close_fd(in_fd)
+if piped_in{
+let _r=prq_signal(13.to[I32](),old_sigpipe)
+}
+fds.free()
+var code=0
+var sig=0
+if raw&127==0{
+code=(raw>>8)&255
+}else{
+sig=raw&127
+code=128+sig
+}
+let o=proc.finished(code,sig,so,se)
+result=if timed_out{err(proc.Err.Timeout(o))}else{ok(o)}
+}
+status.free()
+}
+proc.close_fd(rd)
+}
+sp.free()
+op.free()
+ep.free()
+ip.free()
+buf.free()
+mark1.free()
+mark2.free()
+if c.dir!=""{
+dirp.free()
+}
+devnull.free()
+exe.free()
+for i in 0..nv{
+envp.offset(i).read().free()
+names.offset(i).read().free()
+values.offset(i).read().free()
+}
+envp.free()
+names.free()
+values.free()
+for i in 0..c.args.len()+1{
+argv.offset(i).read().free()
+}
+argv.free()
+result
+}
+}
+// ---- Windows: overlapped pipes, a job, CreateProcess ----
+@link("kernel32")
+extern"c"{
+@symbol("CreateNamedPipeW")
+fn prv_named_pipe(name:Ptr[U16],open:U32,mode:U32,max:U32,outsz:U32,insz:U32,timeout:U32,sa:Ptr[U8])->Ptr[U8]
+@symbol("CreateFileW")
+fn prv_create_file(name:Ptr[U16],access:U32,share:U32,sa:Ptr[U8],disp:U32,flags:U32,tmpl:Ptr[U8])->Ptr[U8]
+@symbol("CreateEventW")
+fn prv_event(sa:Ptr[U8],manual:I32,initial:I32,name:Ptr[U16])->Ptr[U8]
+@symbol("ReadFile")
+fn prv_read(h:Ptr[U8],buf:Ptr[U8],n:U32,got:Ptr[U32],ov:Ptr[U8])->I32
+@symbol("WriteFile")
+fn prv_write(h:Ptr[U8],buf:Ptr[U8],n:U32,got:Ptr[U32],ov:Ptr[U8])->I32
+@symbol("GetOverlappedResult")
+fn prv_result(h:Ptr[U8],ov:Ptr[U8],got:Ptr[U32],wait:I32)->I32
+@symbol("CancelIoEx")
+fn prv_cancel(h:Ptr[U8],ov:Ptr[U8])->I32
+@symbol("PeekNamedPipe")
+fn prv_peek(h:Ptr[U8],buf:Ptr[U8],n:U32,read:Ptr[U32],avail:Ptr[U32],left:Ptr[U32])->I32
+@symbol("WaitForMultipleObjects")
+fn prv_wait_many(n:U32,hs:Ptr[Ptr[U8]],all:I32,ms:U32)->U32
+@symbol("GetLastError")
+fn prv_last_error()->U32
+@symbol("CreateJobObjectW")
+fn prv_job(sa:Ptr[U8],name:Ptr[U16])->Ptr[U8]
+@symbol("AssignProcessToJobObject")
+fn prv_assign(job:Ptr[U8],p:Ptr[U8])->I32
+@symbol("TerminateJobObject")
+fn prv_kill_job(job:Ptr[U8],code:U32)->I32
+@symbol("TerminateProcess")
+fn prv_kill(p:Ptr[U8],code:U32)->I32
+@symbol("ResumeThread")
+fn prv_resume(h:Ptr[U8])->U32
+@symbol("GetCurrentProcessId")
+fn prv_pid()->U32
+@symbol("QueryPerformanceCounter")
+fn prv_counter(v:Ptr[U64])->I32
+@symbol("GetEnvironmentStringsW")
+fn prv_env_strings()->Ptr[U16]
+@symbol("FreeEnvironmentStringsW")
+fn prv_env_free(p:Ptr[U16])->I32
+}
+// The first `PATH` directory that holds `program` (with `.exe` added), or "". `program` with a directory is looked up as it is.
+fn win_find(program:Str)->Str{
+unsafe{
+let dll=".exe".to_utf16_c()
+let name=program.to_utf16_c()
+let found_buf:Ptr[U16]=Ptr.alloc(32768)
+var found=0
+if program.contains("/")or program.contains("\\")or program.contains(":"){
+found=prw_search(Ptr.from_addr(0),name,dll,32768,found_buf,Ptr.from_addr(0)).to[Int]()
+}else{
+// The directories of `PATH` and no other: the search of the system would try the working directory first.
+let var_name="PATH".to_utf16_c()
+let path:Ptr[U16]=Ptr.alloc(32768)
+let n=prw_getenv(var_name,path,32768).to[Int]()
+var_name.free()
+if n>0 and n<32768{
+found=prw_search(path,name,dll,32768,found_buf,Ptr.from_addr(0)).to[Int]()
+}
+path.free()
+}
+name.free()
+dll.free()
+var full=""
+if found>0 and found<32768{
+full=Str.from_utf16_c(found_buf)
+}
+found_buf.free()
+full
+}
+}
+// The environment block of a program that does not take this program's as it is: `name=value` entries, sorted, each ending in
+// a NUL, then one more NUL. Null when it does.
+fn win_env(c:proc.Command)->Ptr[U16]{
+unsafe{
+if not c.clear and c.vars.is_empty(){
+return Ptr.from_addr(0)
+}
+var entries:List[(Str,Str)]=[]
+if not c.clear{
+let blk=prv_env_strings()
+var at=0
+var more=true
+while more{
+var n=0
+while blk.offset(at+n).read().to[Int]()!=0{
+n+=1
+}
+if n==0{
+more=false
+}else{
+let s=Str.from_utf16_c(blk.offset(at))
+at+=n+1
+// Entries that start with `=` are the working directories the system keeps for each drive.
+if not s.starts_with("="){
+let parts=s.split("=")
+var v=""
+for i in 1..parts.len(){
+if i>1{
+v="{v}="
+}
+v="{v}{parts[i]}"
+}
+entries.push((parts[0],v))
+}
+}
+}
+let _f=prv_env_free(blk)
+}
+for v in c.vars{
+var kept:List[(Str,Str)]=[]
+for e in entries{
+if e.0.upper()!=v.0.upper(){
+kept.push(e)
+}
+}
+kept.push(v)
+entries=kept
+}
+let sorted=entries.sorted_by(|e|e.0.upper())
+var total=1
+for e in sorted{
+let w="{e.0}={e.1}".to_utf16_c()
+var n=0
+while w.offset(n).read().to[Int]()!=0{
+n+=1
+}
+total+=n+1
+w.free()
+}
+let out:Ptr[U16]=Ptr.alloc(total)
+var at=0
+for e in sorted{
+let w="{e.0}={e.1}".to_utf16_c()
+var n=0
+while w.offset(n).read().to[Int]()!=0{
+out.offset(at+n).write(w.offset(n).read())
+n+=1
+}
+out.offset(at+n).write(0.to[U16]())
+at+=n+1
+w.free()
+}
+out.offset(at).write(0.to[U16]())
+out
+}
+}
+// A pipe for one standard stream of the child: the end this program uses (overlapped, not inherited) and the end the child
+// gets (inherited). Both null when it cannot be made.
+fn win_pipe(parent_reads:Bool)->(Ptr[U8],Ptr[U8]){
+unsafe{
+let counter:Ptr[U64]=Ptr.alloc(1)
+let _q=prv_counter(counter)
+let stamp=counter.read().to[Int]()
+counter.free()
+let name="\\\\.\\pipe\\siqproc.{prv_pid().to[Int]()}.{stamp}".to_utf16_c()
+let open=if parent_reads{1074266113}else{1074266114}
+let mine=prv_named_pipe(name,open.to[U32](),8.to[U32](),1.to[U32](),65536.to[U32](),65536.to[U32](),0.to[U32](),Ptr.from_addr(0))
+let none_h:Ptr[U8]=Ptr.from_addr(0)
+if mine.addr()==18446744073709551615 or mine.is_null(){
+name.free()
+return(none_h,none_h)
+}
+let sa:Ptr[U8]=Ptr.alloc(24)
+for i in 0..24{
+sa.offset(i).write(0.to[U8]())
+}
+let len:Ptr[U32]=Ptr.from_addr(sa.addr())
+len.write(24.to[U32]())
+let inherit:Ptr[U32]=Ptr.from_addr(sa.addr()+16.to[U64]())
+inherit.write(1.to[U32]())
+let access=if parent_reads{1073741824}else{2147483648}
+let theirs=prv_create_file(name,access.to[U32](),0.to[U32](),sa,3.to[U32](),0.to[U32](),Ptr.from_addr(0))
+sa.free()
+name.free()
+if theirs.addr()==18446744073709551615 or theirs.is_null(){
+let _c=prw_close(mine)
+return(none_h,none_h)
+}
+(mine,theirs)
+}
+}
+// An inheritable handle that reads nothing (the file `NUL`), or null.
+fn win_nul()->Ptr[U8]{
+unsafe{
+let sa:Ptr[U8]=Ptr.alloc(24)
+for i in 0..24{
+sa.offset(i).write(0.to[U8]())
+}
+let len:Ptr[U32]=Ptr.from_addr(sa.addr())
+len.write(24.to[U32]())
+let inherit:Ptr[U32]=Ptr.from_addr(sa.addr()+16.to[U64]())
+inherit.write(1.to[U32]())
+let name="NUL".to_utf16_c()
+let h=prv_create_file(name,2147483648.to[U32](),3.to[U32](),sa,3.to[U32](),0.to[U32](),Ptr.from_addr(0))
+name.free()
+sa.free()
+if h.addr()==18446744073709551615{
+return Ptr.from_addr(0)
+}
+h
+}
+}
+// One end of a pipe with its overlapped record (32 bytes, the event at 24), a buffer and what is going on.
+struct WStream{
+h:Ptr[U8]
+ov:Ptr[U8]
+ev:Ptr[U8]
+buf:Ptr[U8]
+open:Bool
+pending:Bool
+}
+fn win_stream(h:Ptr[U8])->proc.WStream{
+unsafe{
+let ov:Ptr[U8]=Ptr.alloc(32)
+for i in 0..32{
+ov.offset(i).write(0.to[U8]())
+}
+let ev=prv_event(Ptr.from_addr(0),1.to[I32](),0.to[I32](),Ptr.from_addr(0))
+let slot:Ptr[Ptr[U8]]=Ptr.from_addr(ov.addr()+24.to[U64]())
+slot.write(ev)
+let buf:Ptr[U8]=Ptr.alloc(65536)
+proc.WStream{h:h,ov:ov,ev:ev,buf:buf,open:not h.is_null(),pending:false}
+}
+}
+fn win_stream_free(s:proc.WStream){
+unsafe{
+if not s.h.is_null(){
+let _a=prw_close(s.h)
+}
+let _b=prw_close(s.ev)
+s.ov.free()
+s.buf.free()
+}
+}
+// Starts a read of up to `n` bytes (a write of the first `n` of the buffer): the bytes done at once, -2 when it goes on in the
+// background (wait for `ev`), -1 at the end of the stream or on a failure.
+fn win_issue(s:proc.WStream,write:Bool,n:Int)->Int{
+unsafe{
+for i in 0..24{
+s.ov.offset(i).write(0.to[U8]())
+}
+let got:Ptr[U32]=Ptr.alloc(1)
+got.write(0.to[U32]())
+let r=if write{prv_write(s.h,s.buf,n.to[U32](),got,s.ov)}else{prv_read(s.h,s.buf,n.to[U32](),got,s.ov)}
+var out=-1
+if r!=0{
+if prv_result(s.h,s.ov,got,0.to[I32]())!=0{
+out=got.read().to[Int]()
+}
+}else{
+// 997 is ERROR_IO_PENDING.
+if prv_last_error().to[Int]()==997{
+out=-2
+}
+}
+got.free()
+if out==0{
+out=-1
+}
+out
+}
+}
+// The bytes a started operation ended with, or -1 when it failed (the end of a pipe is a failure).
+fn win_done(s:proc.WStream,wait:Bool)->Int{
+unsafe{
+let got:Ptr[U32]=Ptr.alloc(1)
+got.write(0.to[U32]())
+let ok_=prv_result(s.h,s.ov,got,if wait{1.to[I32]()}else{0.to[I32]()})
+let n=got.read().to[Int]()
+got.free()
+if ok_!=0{n}else{-1}
+}
+}
+// After the program ended: the operation that is going on is cancelled (keeping what it had read) and what is in the pipe is read.
+fn win_drain(mut s:proc.WStream,mut sink:proc.Sink,limit:Int){
+unsafe{
+if not s.open{
+return
+}
+if s.pending{
+let _x=prv_cancel(s.h,s.ov)
+let n=proc.win_done(s,true)
+if n>0{
+proc.sink_add(mut sink,s.buf,n,limit)
+}
+s.pending=false
+}
+let avail:Ptr[U32]=Ptr.alloc(1)
+var more=true
+while more{
+avail.write(0.to[U32]())
+if prv_peek(s.h,Ptr.from_addr(0),0.to[U32](),Ptr.from_addr(0),avail,Ptr.from_addr(0))==0 or avail.read().to[Int]()==0{
+more=false
+}else{
+var n=proc.win_issue(s,false,65536)
+if n==-2{
+n=proc.win_done(s,true)
+}
+if n<=0{
+more=false
+}else{
+proc.sink_add(mut sink,s.buf,n,limit)
+}
+}
+}
+avail.free()
+s.open=false
+}
+}
+fn win_close(h:Ptr[U8]){
+unsafe{
+if not h.is_null(){
+let _c=prw_close(h)
+}
+}
+}
+fn win_exec(c:proc.Command,capture:Bool)->Res[proc.Output,proc.Err]!proc{
+let full=proc.win_find(c.program)
+if full==""{
+return err(proc.Err.NotFound("cannot start `{c.program}`: not found"))
+}
+let why=proc.refused(full)
+if why!=""{
+return err(proc.Err.Refused(why))
+}
+unsafe{
+let cmd=proc.command_line(c.program,c.args).to_utf16_c()
+let app=full.to_utf16_c()
+let dirw:Ptr[U16]=if c.dir!=""{c.dir.to_utf16_c()}else{Ptr.from_addr(0)}
+let envw=proc.win_env(c)
+let envb:Ptr[U8]=Ptr.from_addr(envw.addr())
+// The streams of the child: this program's own, or a pipe.
+var in_child:Ptr[U8]=prw_std_handle(4294967286.to[U32]())
+var out_child:Ptr[U8]=prw_std_handle(4294967285.to[U32]())
+var err_child:Ptr[U8]=prw_std_handle(4294967284.to[U32]())
+var in_mine:Ptr[U8]=Ptr.from_addr(0)
+var out_mine:Ptr[U8]=Ptr.from_addr(0)
+var err_mine:Ptr[U8]=Ptr.from_addr(0)
+let piped_in=c.input.is_some()
+var made=true
+if capture{
+let p=proc.win_pipe(true)
+out_mine=p.0
+out_child=p.1
+made=not out_mine.is_null()
+if c.merge{
+err_child=out_child
+}else if made{
+let q=proc.win_pipe(true)
+err_mine=q.0
+err_child=q.1
+made=not err_mine.is_null()
+}
+if not piped_in{
+in_child=proc.win_nul()
+}
+}
+if piped_in and made{
+let p=proc.win_pipe(false)
+in_mine=p.0
+in_child=p.1
+made=not in_mine.is_null()
+}
+var result:Res[proc.Output,proc.Err]=err(proc.Err.Failed("cannot start `{c.program}`: no pipe"))
+let own_out=capture
+let own_err=capture and not c.merge
+let own_in=capture or piped_in
+if made{
+// STARTUPINFOW (104 bytes): size at 0, flags at 60 (`STARTF_USESTDHANDLES`), the three handles at 80, 88 and 96.
+let si:Ptr[U8]=Ptr.alloc(104)
+let pi:Ptr[U8]=Ptr.alloc(24)
+for i in 0..104{
+si.offset(i).write(0.to[U8]())
+}
+for i in 0..24{
+pi.offset(i).write(0.to[U8]())
+}
+let w32:Ptr[U32]=Ptr.from_addr(si.addr())
+w32.write(104.to[U32]())
+let sflags:Ptr[U32]=Ptr.from_addr(si.addr()+60.to[U64]())
+sflags.write(256.to[U32]())
+let h_in:Ptr[Ptr[U8]]=Ptr.from_addr(si.addr()+80.to[U64]())
+h_in.write(in_child)
+let h_out:Ptr[Ptr[U8]]=Ptr.from_addr(si.addr()+88.to[U64]())
+h_out.write(out_child)
+let h_err:Ptr[Ptr[U8]]=Ptr.from_addr(si.addr()+96.to[U64]())
+h_err.write(err_child)
+// Created suspended into a job when there is a time limit, so that nothing it starts escapes the kill.
+let job=if c.millis>0{prv_job(Ptr.from_addr(0),Ptr.from_addr(0))}else{Ptr.from_addr(0)}
+let suspended=not job.is_null()
+var cflags=1024
+if suspended{
+cflags+=4
+}
+let created=prw_create_process(app,cmd,Ptr.from_addr(0),Ptr.from_addr(0),1,cflags.to[U32](),envb,dirw,si,pi)
+si.free()
+if own_out{
+proc.win_close(out_child)
+}
+if own_err{
+proc.win_close(err_child)
+}
+if own_in{
+proc.win_close(in_child)
+}
+if created==0{
+let code=prv_last_error().to[Int]()
+result=err(proc.Err.Failed("cannot start `{c.program}` (system error {code})"))
+proc.win_close(out_mine)
+proc.win_close(err_mine)
+proc.win_close(in_mine)
+proc.win_close(job)
+}else{
+let hproc:Ptr[Ptr[U8]]=Ptr.from_addr(pi.addr())
+let hthread:Ptr[Ptr[U8]]=Ptr.from_addr(pi.addr()+8.to[U64]())
+let process=hproc.read()
+let thread=hthread.read()
+var in_job=false
+if suspended{
+in_job=prv_assign(job,process)!=0
+let _r=prv_resume(thread)
+}
+var so=proc.new_sink()
+var se=proc.new_sink()
+var sout=proc.win_stream(out_mine)
+var serr=proc.win_stream(err_mine)
+var sin=proc.win_stream(in_mine)
+let data=c.input.unwrap_or(Bytes.of([]))
+var in_off=0
+var pend_in=0
+let hs:Ptr[Ptr[U8]]=Ptr.alloc(4)
+let deadline=if c.millis>0{proc.now_ns()+c.millis*1000000}else{0}
+var exited=false
+var timed_out=false
+var failed=false
+while not exited and not timed_out and not failed{
+// Every stream that is open has an operation going on.
+var again=false
+if sout.open and not sout.pending{
+let n=proc.win_issue(sout,false,65536)
+if n==-1{
+sout.open=false
+}else if n==-2{
+sout.pending=true
+}else{
+proc.sink_add(mut so,sout.buf,n,c.limit)
+again=true
+}
+}
+if serr.open and not serr.pending{
+let n=proc.win_issue(serr,false,65536)
+if n==-1{
+serr.open=false
+}else if n==-2{
+serr.pending=true
+}else{
+proc.sink_add(mut se,serr.buf,n,c.limit)
+again=true
+}
+}
+if sin.open and not sin.pending{
+if in_off>=data.len(){
+proc.win_close(sin.h)
+sin.h=Ptr.from_addr(0)
+sin.open=false
+}else{
+let want=if data.len()-in_off<65536{data.len()-in_off}else{65536}
+for i in 0..want{
+sin.buf.offset(i).write(data.byte_at(in_off+i).to[U8]())
+}
+let n=proc.win_issue(sin,true,want)
+if n==-1{
+proc.win_close(sin.h)
+sin.h=Ptr.from_addr(0)
+sin.open=false
+}else if n==-2{
+sin.pending=true
+pend_in=want
+}else{
+in_off+=n
+again=true
+}
+}
+}
+if again{
+continue
+}
+var count=0
+var which:List[Int]=[]
+if sout.pending{
+hs.offset(count).write(sout.ev)
+which.push(0)
+count+=1
+}
+if serr.pending{
+hs.offset(count).write(serr.ev)
+which.push(1)
+count+=1
+}
+if sin.pending{
+hs.offset(count).write(sin.ev)
+which.push(2)
+count+=1
+}
+hs.offset(count).write(process)
+var ms=4294967295
+if deadline>0{
+let left=(deadline-proc.now_ns()+999999)/1000000
+if left<=0{
+timed_out=true
+break
+}
+ms=left
+}
+let w=prv_wait_many((count+1).to[U32](),hs,0.to[I32](),ms.to[U32]()).to[Int]()
+if w==258{
+timed_out=true
+}else if w==count{
+exited=true
+}else if w<count{
+let k=which[w]
+if k==0{
+sout.pending=false
+let n=proc.win_done(sout,false)
+if n<0{
+sout.open=false
+}else{
+proc.sink_add(mut so,sout.buf,n,c.limit)
+}
+}else if k==1{
+serr.pending=false
+let n=proc.win_done(serr,false)
+if n<0{
+serr.open=false
+}else{
+proc.sink_add(mut se,serr.buf,n,c.limit)
+}
+}else{
+sin.pending=false
+let n=proc.win_done(sin,false)
+if n<0{
+proc.win_close(sin.h)
+sin.h=Ptr.from_addr(0)
+sin.open=false
+}else{
+in_off+=n
+}
+}
+}else{
+failed=true
+}
+}
+if timed_out or failed{
+if in_job{
+let _k=prv_kill_job(job,1.to[U32]())
+}else{
+let _k=prv_kill(process,1.to[U32]())
+}
+let _w=prw_wait(process,10000.to[U32]())
+}
+// What the program wrote before it ended is in the pipes: read it, but do not wait for a grandchild that keeps them open.
+if sin.pending{
+let _x=prv_cancel(sin.h,sin.ov)
+let _y=proc.win_done(sin,true)
+sin.pending=false
+}
+proc.win_drain(mut sout,mut so,c.limit)
+proc.win_drain(mut serr,mut se,c.limit)
+let code:Ptr[U32]=Ptr.alloc(1)
+code.write(1.to[U32]())
+let _g=prw_exit_code(process,code)
+let status=code.read().to[Int]()
+code.free()
+proc.win_stream_free(sout)
+proc.win_stream_free(serr)
+proc.win_stream_free(sin)
+hs.free()
+let _c1=prw_close(thread)
+let _c2=prw_close(process)
+proc.win_close(job)
+let o=proc.finished(status,0,so,se)
+result=if timed_out{err(proc.Err.Timeout(o))}else if failed{err(proc.Err.Failed("waiting for `{c.program}` failed"))}else{ok(o)}
+}
+pi.free()
+}else{
+proc.win_close(out_mine)
+proc.win_close(err_mine)
+proc.win_close(in_mine)
+if own_out{
+proc.win_close(out_child)
+}
+if own_err{
+proc.win_close(err_child)
+}
+if own_in{
+proc.win_close(in_child)
+}
+}
+cmd.free()
+app.free()
+if c.dir!=""{
+dirw.free()
+}
+if not envw.is_null(){
+envw.free()
+}
+result
+}
+}
+// ---- A clock for the time limit: the monotonic clock in nanoseconds (the milliseconds of boot time on Windows) ----
+@link("kernel32")
+extern"c"{
+@symbol("GetTickCount64")
+fn prv_ticks()->U64
+}
+@link("c")
+extern"c"{
+@symbol("clock_gettime")
+fn prq_clock(clock:I32,out:Ptr[I64])->I32
+}
+fn now_ns()->Int{
+unsafe{
+if Int.os_windows(){
+return prv_ticks().to[Int]()*1000000
+}
+let ts:Ptr[I64]=Ptr.alloc(2)
+// CLOCK_MONOTONIC is 6 on macOS and 1 on Linux.
+let _c=prq_clock(if Int.os_macos(){6.to[I32]()}else{1.to[I32]()},ts)
+let ns=ts.read().to[Int]()*1000000000+ts.offset(1).read().to[Int]()
+ts.free()
+ns
+}
+}
+// Tests of the parts that need no program to start (`siq test std.proc`); starting programs is tested by `compiler/tests/proc_capture.rs`.
+test"the builder keeps what it is given"{
+let c=proc.command("tool").args(["a","b"]).arg("c").env("K","1").env("L","2").env("K","3").cwd("d").timeout(50).max_output(9).merge_stderr().stdin(Bytes.of([1,2]))
+assert c.program=="tool"
+assert c.args==["a","b","c"]
+assert c.vars==[("L","2"),("K","3")]
+assert c.dir=="d"
+assert c.millis==50
+assert c.limit==9
+assert c.merge
+assert c.input==some(Bytes.of([1,2]))
+assert not c.clear
+assert proc.command("x").env_clear().clear
+assert proc.command("x").limit==67108864
+}
+test"calls that are refused before anything starts"{
+assert proc.check(proc.command("tool"))==""
+assert proc.check(proc.command(""))!=""
+assert proc.check(proc.command("run.bat"))!=""
+assert proc.check(proc.command("tool").arg("a\0b"))!=""
+assert proc.check(proc.command("tool").cwd("a\0b"))!=""
+assert proc.check(proc.command("tool").env("A=B","x"))!=""
+assert proc.check(proc.command("tool").env("","x"))!=""
+assert proc.check(proc.command("tool").env("A","x\0"))!=""
+assert proc.check(proc.command("tool").timeout(-1))!=""
+assert proc.check(proc.command("tool").env("A","x=y"))==""
+}
+test"a sink keeps at most its limit"{
+var s=proc.new_sink()
+unsafe{
+let p:Ptr[U8]=Ptr.alloc(10)
+for i in 0..10{
+p.offset(i).write((65+i).to[U8]())
+}
+proc.sink_add(mut s,p,4,6)
+assert not s.cut
+proc.sink_add(mut s,p,4,6)
+assert s.cut
+assert s.total==6
+proc.sink_add(mut s,p,4,6)
+assert s.total==6
+assert proc.bytes_of(s)==Bytes.of([65,66,67,68,65,66])
+p.free()
+}
+}
