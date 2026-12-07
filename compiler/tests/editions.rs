@@ -374,3 +374,116 @@ fn explain_and_check_json_say_which_edition_gates_a_diagnostic() {
     assert_eq!(all.lines().filter(|l| l.starts_with("E0221  ")).count(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The second rule: an empty `{}` in a string (`W0013` in 2027, `E0222` in 2028).
+const SHOP: &str = "# the shop\n[package]\nname = \"shop\"\nversion = \"0.1.0\"\nedition = \"2027\"  # the language\n\n[caps]\nallow = [\"io\"]\n";
+
+#[test]
+fn empty_braces_are_a_warning_in_2027_and_an_error_in_2028_and_migrate_rewrites_them() {
+    let dir = scratch("braces");
+    let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap();
+    // Golden "before": an empty JSON object, a `{ }`, a real interpolation, both rules in one string, a CRLF file, a clean file.
+    let main = "use pkg.json_out\nfn   main(){\nlet x=3\nprint(\"{} {x} { } a\\d\")\nprint(json_out.empty())\n}\n";
+    let json_out = "pub fn empty()->Str{\r\n\"obj={}\"\r\n}\r\n";
+    write(&dir, "siq.toml", SHOP);
+    write(&dir, "src/main.sq", main);
+    write(&dir, "src/json_out.sq", json_out);
+    write(&dir, "src/clean.sq", "pub fn one() -> Str {\n    \"\\{}\"\n}\n");
+    // An old-edition program compiles unchanged: warnings only, the same output as before the rule existed.
+    let before = siq(&dir, &["run"]);
+    assert!(before.status.success(), "{}", text(&before.stderr));
+    assert_eq!(text(&before.stdout), "{} 3 { } a\\d\nobj={}\n");
+    assert!(text(&before.stderr).contains("warning[W0013]") && !text(&before.stderr).contains("E0222"), "{}", text(&before.stderr));
+    assert!(siq(&dir, &["build"]).status.success());
+    // `--check` and `--dry-run`: the same report, nothing written.
+    let snap = snapshot(&dir);
+    let check = siq(&dir, &["migrate", "--check"]);
+    assert!(check.status.success(), "{}", text(&check.stderr));
+    assert!(text(&check.stderr).contains("would migrate shop from edition 2027 to 2028: 4 fixes in 2 files"), "{}", text(&check.stderr));
+    assert_eq!(text(&check.stderr), text(&siq(&dir, &["migrate", "--dry-run"]).stderr));
+    assert_eq!(snapshot(&dir), snap);
+    // Edition 2028 refuses the package as it is: `check`, `run`, `build`, `test`.
+    write(&dir, "siq.toml", &SHOP.replace("2027", "2028"));
+    for args in [&["check"][..], &["run"], &["build"], &["test"]] {
+        let out = siq(&dir, args);
+        assert!(!out.status.success() && text(&out.stderr).contains("error[E0222]") && text(&out.stderr).contains("error[E0221]"), "{args:?}: {}", text(&out.stderr));
+    }
+    write(&dir, "siq.toml", SHOP);
+    // Golden "after".
+    let out = siq(&dir, &["migrate"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("migrated shop from edition 2027 to 2028: 4 fixes in 2 files"), "{}", text(&out.stderr));
+    assert_eq!(read("siq.toml"), SHOP.replace("\"2027\"", "\"2028\""));
+    assert_eq!(read("src/main.sq"), "use pkg.json_out\nfn   main(){\nlet x=3\nprint(\"\\{} {x} \\{ } a\\\\d\")\nprint(json_out.empty())\n}\n");
+    assert_eq!(read("src/json_out.sq"), "pub fn empty()->Str{\r\n\"obj=\\{}\"\r\n}\r\n");
+    assert_eq!(read("src/clean.sq"), "pub fn one() -> Str {\n    \"\\{}\"\n}\n");
+    // The migrated package means what it meant: clean in 2028, same output, and nothing is left to migrate.
+    let out = siq(&dir, &["check"]);
+    assert!(out.status.success() && text(&out.stderr).trim() == "ok", "{}", text(&out.stderr));
+    let after = siq(&dir, &["run"]);
+    assert_eq!(text(&after.stdout), text(&before.stdout));
+    assert!(text(&siq(&dir, &["migrate"]).stderr).contains("is on edition 2028"));
+    // The migrated text read as the old edition reads it: the patch means one thing in both (no warning is left either).
+    write(&dir, "siq.toml", SHOP);
+    let old = siq(&dir, &["run"]);
+    assert!(old.status.success(), "{}", text(&old.stderr));
+    assert_eq!(text(&old.stdout), text(&before.stdout));
+    assert!(!text(&old.stderr).contains("W0013") && !text(&old.stderr).contains("W0010"), "{}", text(&old.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_migrate_with_empty_braces_and_an_unrelated_error_writes_nothing() {
+    let dir = scratch("braces-rollback");
+    write(&dir, "siq.toml", SHOP);
+    write(&dir, "src/main.sq", "use pkg.price\nfn main(){\nprint(\"{} {price.cents()}\")\n}\n");
+    write(&dir, "src/price.sq", "pub fn cents()->Int{\nlet x:Int=\"seven\"\nx\n}\n");
+    let before = snapshot(&dir);
+    for args in [&["migrate"][..], &["migrate", "--check"], &["migrate", "--dry-run"]] {
+        let out = siq(&dir, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", text(&out.stderr));
+        let err = text(&out.stderr);
+        assert!(err.contains("src/price.sq:2:11: error[E0400]"), "{args:?}: {err}");
+        assert!(err.contains("stays on edition 2027") || err.contains("would stay on edition 2027"), "{args:?}: {err}");
+        assert!(!err.contains("migrated"), "{args:?}: {err}");
+        assert_eq!(snapshot(&dir), before, "{args:?}");
+    }
+    // Mended, the same command goes through.
+    write(&dir, "src/price.sq", "pub fn cents()->Int{\n7\n}\n");
+    let out = siq(&dir, &["migrate"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(std::fs::read_to_string(dir.join("src/main.sq")).unwrap().contains("\\{} {price.cents()}"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_second_rule_is_explained_and_marked_and_the_lock_records_the_edition() {
+    let dir = scratch("braces-gate");
+    write(&dir, "siq.toml", &manifest("gate", "2027", ""));
+    write(&dir, "src/main.sq", "fn main() {\n    print(\"{}\")\n}\n");
+    let json = text(&siq(&dir, &["check", "--json"]).stdout);
+    assert!(json.contains("\"code\":\"W0013\"") && json.contains("\"edition\":{\"error_from\":\"2028\",\"migrate\":\"siq migrate --to 2028\"}"), "{json}");
+    write(&dir, "siq.toml", &manifest("gate", "2028", ""));
+    let json = text(&siq(&dir, &["check", "--json"]).stdout);
+    assert!(json.contains("\"code\":\"E0222\"") && json.contains("\"error_from\":\"2028\""), "{json}");
+    let e = text(&siq(&dir, &["explain", "E0222"]).stdout);
+    assert!(e.contains("error since edition 2028") && e.contains("`W0013`") && e.contains("`siq migrate --to 2028`"), "{e}");
+    let w = text(&siq(&dir, &["explain", "W0013"]).stdout);
+    assert!(w.contains("`E0222`") && w.contains("Edition 2028 makes it an error"), "{w}");
+    assert_eq!(text(&siq(&dir, &["explain"]).stdout).lines().filter(|l| l.starts_with("E0222  ")).count(), 1);
+    // `siq lock --release` records the edition of the root next to the version; an old lock has none and still reads.
+    write(&dir, "src/main.sq", "pub fn one() -> Int {\n    1\n}\n\nfn main() {\n    print(\"ok\")\n}\n");
+    let out = siq(&dir, &["lock", "--release"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("at version 0.1.0 (edition 2028)"), "{}", text(&out.stdout));
+    let lock = std::fs::read_to_string(dir.join("siq.lock")).unwrap().replace("\r\n", "\n");
+    assert!(lock.starts_with("api 0.1.0\nedition 2028\n"), "{lock}");
+    assert!(siq(&dir, &["semver"]).status.success());
+    std::fs::write(dir.join("siq.lock"), lock.replace("edition 2028\n", "")).unwrap();
+    let out = siq(&dir, &["semver"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    // `siq version` names the editions this compiler knows; the first line is what it was.
+    let v = text(&siq(&dir, &["version"]).stdout);
+    assert_eq!(v, "siq 0.0.1\neditions: 2027, 2028 (siq new: 2027)\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
