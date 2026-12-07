@@ -70,6 +70,8 @@ quiet:Bool
 found:List[diag.Diag]
 // The stage of the entry point being walked ("" for a helper).
 stage:Str
+// The parameters of the function being walked.
+params:List[ast.Param]
 }
 impl Walker{
 fn err(mut self,code:Str,span:ast.Span,msg:Str){
@@ -487,8 +489,12 @@ self.not_shader(e.span,name.name)
 }
 match im.target{
 TAdt(i,_)=>{
-if short(self.ck.cx.adts[i].name)=="Binds"{
+let tn=short(self.ck.cx.adts[i].name)
+if tn=="Binds"{
 self.literal_binds(name.name,args)
+}
+if(tn=="Storage"or tn=="Workgroup")and name.name.starts_with("atomic_"){
+self.atomic_use(base,name.name,tn,e.span)
 }
 }
 _=>{}
@@ -535,6 +541,37 @@ none=>self.static_call(e,callee,name)
 self.expr(base)
 for a in args{
 self.expr(a.expr)
+}
+}
+// `s.atomic_add(i, v)` and the other atomics of `gpu.Storage[Int]` and `gpu.Workgroup[Int]`: the buffer or the memory is a parameter of the entry point named directly, and a storage buffer is a `mut`
+// parameter of a compute stage (an atomic writes it).
+fn atomic_use(mut self,base:ast.Expr,name:Str,tn:Str,span:ast.Span){
+var pname=""
+match base.kind{
+Ident(n)=>pname=n
+_=>{}
+}
+var found=false
+var writes=false
+for p in self.params{
+if p.name.name==pname{
+found=true
+writes=p.mode==ast.ParamMode.Mut
+}
+}
+var why=""
+if not found{
+why="`{name}` works on a parameter of the entry point named directly (`s.{name}(..)`), not on a copy or a field of it"
+}else if tn=="Storage"and self.stage!="compute"{
+why="`{name}` writes the buffer, and only a compute stage writes one (a vertex stage may be run again for a vertex, fragments are shaded in bands whose order is not defined)"
+}else if tn=="Storage"and not writes{
+why="`{pname}` is not `mut`, and `{name}` writes the buffer"
+}
+if why!=""{
+var d=diag.error("E0516",span.lo,span.hi,why)
+d.note("an atomic is for a `mut gpu.Storage[Int]` parameter of a compute stage or a `gpu.Workgroup[Int]` parameter (`siq topic shader`)")
+self.found.push(d)
+self.bad+=1
 }
 }
 // The group, binding, texture and sampler a `Binds` call names are literals: a descriptor is picked by the pipeline's layout, not by a value.
@@ -824,6 +861,7 @@ mw.found=sg.0
 mw.quiet=sg.1
 mw.cur=at
 mw.stage=stage
+mw.params=f.params
 mw.calls=[]
 match f.body{
 some(b)=>mw.block(b)
@@ -834,7 +872,7 @@ none=>{}
 /// The shader diagnostics of a program: for every `@shader` function (`nuser` items) the checks above, and recursion among shader functions.
 pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
 var found:List[diag.Diag]=[]
-let w=Walker{ck:ck,cur:0,bad:0,calls:[],quiet:false,found:[],stage:""}
+let w=Walker{ck:ck,cur:0,bad:0,calls:[],quiet:false,found:[],stage:"",params:[]}
 var calls:List[Edge]=[]
 for i in 0..nuser{
 let item=ck.cx.items[i]

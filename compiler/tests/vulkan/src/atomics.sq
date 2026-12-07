@@ -1,0 +1,255 @@
+// Atomics (5.9g2d2j): `s.atomic_add(i, v)`, `atomic_min`, `atomic_max`, `atomic_exchange` and `atomic_cmpxchg(i, cmp, v)` of a `mut gpu.Storage[Int]` and of a `gpu.Workgroup[Int]`: each reads the word,
+// writes the new value and returns the old one as one step (SPIR-V: `OpAtomicIAdd`, `OpAtomicSMin`, `OpAtomicSMax`, `OpAtomicExchange`, `OpAtomicCompareExchange`, scope Device for a buffer and Workgroup
+// for workgroup memory, relaxed). `gpu.soft` runs the invocations one after the other and the atomics see each other's results, so a stage whose result does not depend on the order (counts, sums, the
+// least and the greatest, a count taken by a compare-exchange loop) ends with the words a device gives.
+//
+// `hist` takes 1000 integers by 16 workgroups of 64 (the last 24 invocations have none): it counts them into 8 bins (`atomic_add`), keeps the least and the greatest (`atomic_min`, `atomic_max`), their
+// sum (`atomic_add`) and counts them again by a compare-exchange loop (`atomic_cmpxchg`: read the word, try to replace `cur` by `cur + 1`, take what it found as `cur` when another invocation was first).
+// `wgat` has each of 2 workgroups of 64 add its lane to a cell of workgroup memory, keep the greatest and the least of other cells, and one lane at a time (barriers between them) compare-exchange and
+// exchange a cell: the old values they get are the same on every run.
+// (This is `compiler/tests/gpu/src/atomics.sq` with `run_hist_vulkan` and `run_wg_vulkan` added: `compare.sq` runs both on the two devices.)
+use std.fs
+use std.vulkan
+struct CIn {
+    @builtin(global_invocation_id) gid: (Int, Int, Int)
+    @builtin(local_invocation_id) lid: (Int, Int, Int)
+    @builtin(workgroup_id) wg: (Int, Int, Int)
+}
+
+@shader(compute, 64, 1, 1)
+fn hist(i: CIn, @group(0) @binding(0) xs: gpu.Storage[Int], @group(0) @binding(1) mut bins: gpu.Storage[Int], @group(0) @binding(2) mut stats: gpu.Storage[Int]) {
+    let g = i.gid.0
+    if g < 1000 {
+        let x = xs.items[g]
+        bins.atomic_add((x + 400) % 8, 1)
+        stats.atomic_min(0, x)
+        stats.atomic_max(1, x)
+        stats.atomic_add(2, x)
+        var cur = stats.atomic_add(3, 0)
+        var done = false
+        var tries = 0
+        while not done and tries < 100000 {
+            let old = stats.atomic_cmpxchg(3, cur, cur + 1)
+            if old == cur {
+                done = true
+            } else {
+                cur = old
+            }
+            tries += 1
+        }
+    }
+}
+
+@shader(compute, 64, 1, 1)
+fn wgat(i: CIn, @group(0) @binding(0) mut out: gpu.Storage[Int], @workgroup(4) t: gpu.Workgroup[Int]) !gpu {
+    let l = i.lid.0
+    if l < 4 {
+        var init = 0
+        if l == 2 {
+            init = 1000
+        }
+        if l == 3 {
+            init = 300
+        }
+        t.set(l, init)
+    }
+    t.barrier()
+    t.atomic_add(0, l)
+    t.atomic_max(1, l * 3 % 17)
+    t.atomic_min(2, 500 - l)
+    t.barrier()
+    // the lane 5 replaces 300 in the cell 3 by 7777 and gets the 300
+    if l == 5 {
+        out.items[i.wg.0 * 8 + 4] = t.atomic_cmpxchg(3, 300, 7777)
+    }
+    t.barrier()
+    // the lane 6 tries the same, finds 7777, and leaves it
+    if l == 6 {
+        out.items[i.wg.0 * 8 + 5] = t.atomic_cmpxchg(3, 300, 8888)
+    }
+    t.barrier()
+    // the lane 7 exchanges the cell for 1 and gets the 7777
+    if l == 7 {
+        out.items[i.wg.0 * 8 + 6] = t.atomic_exchange(3, 1)
+    }
+    t.barrier()
+    if l == 0 {
+        out.items[i.wg.0 * 8] = t.get(0)
+        out.items[i.wg.0 * 8 + 1] = t.get(1)
+        out.items[i.wg.0 * 8 + 2] = t.get(2)
+        out.items[i.wg.0 * 8 + 3] = t.get(3)
+    }
+}
+
+/// The 1000 integers: `(i * i * 31 + i * 7) % 1013 - 400` (from -400 to 612, not sorted, not evenly spread).
+pub fn numbers() -> List[Int] {
+    var xs: List[Int] = []
+    for i in 0..1000 {
+        xs.push((i * i * 31 + i * 7) % 1013 - 400)
+    }
+    xs
+}
+/// What `hist` leaves in its 8 bins on the CPU: how many numbers have `(x + 400) % 8` equal to the bin.
+pub fn cpu_bins() -> List[Int] {
+    var b = [0, 0, 0, 0, 0, 0, 0, 0]
+    for x in numbers() {
+        b[(x + 400) % 8] += 1
+    }
+    b
+}
+/// What `hist` leaves in its 4 words of statistics on the CPU: the least, the greatest, the sum and the count.
+pub fn cpu_stats() -> List[Int] {
+    var lo = 2147483647
+    var hi = -2147483648
+    var sum = 0
+    var n = 0
+    for x in numbers() {
+        if x < lo {
+            lo = x
+        }
+        if x > hi {
+            hi = x
+        }
+        sum += x
+        n += 1
+    }
+    [lo, hi, sum, n]
+}
+/// What `wg` writes for workgroup `w` on the CPU: the four cells after the atomics (the sum of the 64 lanes, the greatest `l * 3 % 17`, the least `500 - l`, 1 after the exchange), then the old
+/// values the lanes 5, 6 and 7 got (300, 7777, 7777), then a word that is not written.
+pub fn cpu_wg() -> List[Int] {
+    var sum = 0
+    var hi = 0
+    var lo = 1000
+    for l in 0..64 {
+        sum += l
+        if l * 3 % 17 > hi {
+            hi = l * 3 % 17
+        }
+        if 500 - l < lo {
+            lo = 500 - l
+        }
+    }
+    [sum, hi, lo, 1, 300, 7777, 7777, 286331153]
+}
+pub fn hist_layout() -> List[gpu.LayoutEntry] {
+    [gpu.LayoutEntry { binding: 0, kind: gpu.BindKind.Storage }, gpu.LayoutEntry { binding: 1, kind: gpu.BindKind.Storage }, gpu.LayoutEntry { binding: 2, kind: gpu.BindKind.Storage }]
+}
+pub fn hist_input() -> Bytes {
+    var w: List[Int] = []
+    for x in numbers() {
+        w.push(gpu.i32_bits(x))
+    }
+    gpu.u32s(w)
+}
+pub fn hist_bins_start() -> Bytes {
+    gpu.u32s([0, 0, 0, 0, 0, 0, 0, 0])
+}
+/// The statistics before the dispatch: the least starts at the greatest 32-bit integer, the greatest at the least, the sum and the count at 0.
+pub fn hist_stats_start() -> Bytes {
+    gpu.u32s([2147483647, 2147483648, 0, 0])
+}
+/// The 8 bins (32 bytes) and the 4 statistics (16 bytes) after one dispatch of 16 workgroups, on `gpu.soft`.
+pub fn run_hist() -> (Bytes, Bytes) !gpu {
+    let dev = gpu.soft().unwrap()
+    let q = dev.queue()
+    let xb = dev.create_buffer_with(gpu.STORAGE | gpu.COPY_DST, hist_input(), "xs").unwrap()
+    let bb = dev.create_buffer_with(gpu.STORAGE | gpu.COPY_SRC | gpu.COPY_DST, hist_bins_start(), "bins").unwrap()
+    let sb = dev.create_buffer_with(gpu.STORAGE | gpu.COPY_SRC | gpu.COPY_DST, hist_stats_start(), "stats").unwrap()
+    let lay = hist_layout()
+    let bg = dev.create_bind_group(lay, [gpu.BindEntry { binding: 0, res: gpu.Resource.Storage(xb) }, gpu.BindEntry { binding: 1, res: gpu.Resource.Storage(bb) }, gpu.BindEntry { binding: 2, res: gpu.Resource.Storage(sb) }]).unwrap()
+    let pl = dev.create_typed_compute_pipeline(gpu.TypedComputeDesc { label: "hist", shader: hist_soft, workgroup: (64, 1, 1), layouts: [lay] }).unwrap()
+    var e = dev.encoder()
+    var c = e.begin_compute_pass()
+    c.set_pipeline(pl)
+    c.set_bind_group(0, bg)
+    c.dispatch(16, 1, 1)
+    e.end_compute_pass(own c)
+    q.submit([e.finish().unwrap()]).unwrap()
+    (q.read_buffer(bb, 0, 32).unwrap(), q.read_buffer(sb, 0, 16).unwrap())
+}
+pub fn wg_layout() -> List[gpu.LayoutEntry] {
+    [gpu.LayoutEntry { binding: 0, kind: gpu.BindKind.Storage }]
+}
+/// The output of `wg` before the dispatch: 2 workgroups of 8 words of 0x11111111 (the eighth is never written).
+pub fn wg_start() -> Bytes {
+    var w: List[Int] = []
+    for _ in 0..16 {
+        w.push(286331153)
+    }
+    gpu.u32s(w)
+}
+/// The 64 bytes `wg` writes for 2 workgroups of 64 invocations, on `gpu.soft`.
+pub fn run_wg() -> Bytes !gpu {
+    let dev = gpu.soft().unwrap()
+    let q = dev.queue()
+    let ob = dev.create_buffer_with(gpu.STORAGE | gpu.COPY_SRC | gpu.COPY_DST, wg_start(), "out").unwrap()
+    let lay = wg_layout()
+    let bg = dev.create_bind_group(lay, [gpu.BindEntry { binding: 0, res: gpu.Resource.Storage(ob) }]).unwrap()
+    let pl = dev.create_workgroup_compute_pipeline(gpu.WorkgroupComputeDesc { label: "wgat", shader: wgat_soft, workgroup: (64, 1, 1), layouts: [lay] }).unwrap()
+    var e = dev.encoder()
+    var c = e.begin_compute_pass()
+    c.set_pipeline(pl)
+    c.set_bind_group(0, bg)
+    c.dispatch(2, 1, 1)
+    e.end_compute_pass(own c)
+    q.submit([e.finish().unwrap()]).unwrap()
+    q.read_buffer(ob, 0, 64).unwrap()
+}
+
+fn finish(d: vulkan.Device, pl: vulkan.ComputePipeline, bg: vulkan.BindGroup, x: Int, bufs: List[vulkan.Buffer]) -> Res[List[Bytes], gpu.Err] !gpu {
+    var out: Res[List[Bytes], gpu.Err] = err(gpu.Err { code: "VK099", msg: "not run" })
+    match d.compute([vulkan.Dispatch { pipeline: pl, groups: [bg], x: x, y: 1, z: 1 }]) {
+        ok(_) => {
+            var rs: List[Bytes] = []
+            var failed: Opt[gpu.Err] = none
+            for b in bufs {
+                match d.read_buffer(b) {
+                    ok(x) => rs.push(x)
+                    err(e) => failed = some(e)
+                }
+            }
+            match failed {
+                some(e) => out = err(e)
+                none => out = ok(rs)
+            }
+        }
+        err(e) => out = err(e)
+    }
+    d.destroy_compute_pipeline(pl)
+    d.destroy_bind_group(bg)
+    out
+}
+/// The 8 bins and the 4 statistics after one dispatch of 16 workgroups on the Vulkan device `d`, with the module `hist` written by `siq shader` in `dir`: `OpAtomicIAdd`, `OpAtomicSMin`,
+/// `OpAtomicSMax` and `OpAtomicCompareExchange` on storage buffers.
+pub fn run_hist_vulkan(d: vulkan.Device, dir: Str) -> Res[(Bytes, Bytes), gpu.Err] !gpu !fs {
+    let spv = fs.read_bytes("{dir}/vulkan_tests.atomics.hist.spv").unwrap()
+    let xb = d.upload(hist_input(), gpu.STORAGE)?
+    let bb = d.upload(hist_bins_start(), gpu.STORAGE | gpu.COPY_SRC)?
+    let sb = d.upload(hist_stats_start(), gpu.STORAGE | gpu.COPY_SRC)?
+    let lay = hist_layout()
+    let bg = d.create_bind_group(lay, [vulkan.Bound.Buf(xb), vulkan.Bound.Buf(bb), vulkan.Bound.Buf(sb)])?
+    let pl = d.create_compute_pipeline(spv, [lay])?
+    let out = finish(d, pl, bg, 16, [bb, sb])
+    d.destroy_buffer(sb)
+    d.destroy_buffer(bb)
+    d.destroy_buffer(xb)
+    match out {
+        ok(rs) => ok((rs[0], rs[1]))
+        err(e) => err(e)
+    }
+}
+/// The 64 bytes `wgat` writes for 2 workgroups of 64 invocations on the Vulkan device (atomics on workgroup memory: scope Workgroup).
+pub fn run_wg_vulkan(d: vulkan.Device, dir: Str) -> Res[Bytes, gpu.Err] !gpu !fs {
+    let spv = fs.read_bytes("{dir}/vulkan_tests.atomics.wgat.spv").unwrap()
+    let ob = d.upload(wg_start(), gpu.STORAGE | gpu.COPY_SRC)?
+    let lay = wg_layout()
+    let bg = d.create_bind_group(lay, [vulkan.Bound.Buf(ob)])?
+    let pl = d.create_compute_pipeline(spv, [lay])?
+    let out = finish(d, pl, bg, 2, [ob])
+    d.destroy_buffer(ob)
+    match out {
+        ok(rs) => ok(rs[0])
+        err(e) => err(e)
+    }
+}

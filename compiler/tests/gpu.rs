@@ -506,6 +506,199 @@ pub fn main() !io !gpu {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 5.9g2d2j: atomics on `gpu.soft`: 1000 invocations that add to the same words (bins, the least, the greatest, a sum, a compare-exchange count) and atomics on workgroup memory end with
+/// the words the CPU computes (`tests/gpu/src/atomics.sq`).
+#[test]
+fn atomics_count_in_the_same_words_as_the_cpu_on_the_soft_device() {
+    run_tests("src/atomics_tests.sq", "gpu-atomics");
+}
+
+/// 5.9g2d2j: the atomics of `gpu.Storage[Int]` and `gpu.Workgroup[Int]` are checked: an atomic on a buffer the stage does not declare `mut`, in a helper or a vertex stage, or on something that is not
+/// a parameter named directly is `E0516`, and an element that is no `Int` has no atomic at all; a right stage checks.
+#[test]
+fn a_misused_atomic_is_refused_by_the_checker() {
+    let dir = package("gpu-atomic-check");
+    let head = "struct CIn {
+    @builtin(global_invocation_id) gid: (Int, Int, Int)
+}
+";
+    let check = |tag: &str, body: &str| -> (i32, String) {
+        let file = format!("src/{tag}.sq");
+        std::fs::write(dir.join(&file), format!("{head}{body}")).unwrap();
+        let o = common::siq_in(&dir, &["check", &file]);
+        (o.status, format!("{}{}", o.stdout, o.stderr))
+    };
+    let (s, t) = check(
+        "at_ok",
+        "@shader(compute, 8, 1, 1)
+fn k(i: CIn, @group(0) @binding(0) mut c: gpu.Storage[Int], @workgroup(8) w: gpu.Workgroup[Int]) !gpu {
+    let a = c.atomic_add(i.gid.0, 1) + c.atomic_min(0, 1) + c.atomic_max(0, 2) + c.atomic_exchange(1, 3) + c.atomic_cmpxchg(2, 0, 4)
+    w.set(0, a)
+    w.barrier()
+    let b = w.atomic_add(0, 1) + w.atomic_min(0, 1) + w.atomic_max(0, 2) + w.atomic_exchange(0, 3) + w.atomic_cmpxchg(0, 0, 4)
+    c.items[0] = b
+}
+",
+    );
+    assert_eq!((s, t.trim()), (0, "ok"), "{t}");
+    for (tag, body, want) in [
+        ("at_const", "@shader(compute, 8, 1, 1)\nfn k(i: CIn, @group(0) @binding(0) c: gpu.Storage[Int]) {\n    c.atomic_add(0, 1)\n}\n", "is not `mut`"),
+        ("at_helper", "@shader\nfn h(c: gpu.Storage[Int]) -> Int {\n    c.atomic_add(0, 1)\n}\n", "only a compute stage writes"),
+        ("at_copy", "@shader(compute, 8, 1, 1)\nfn k(i: CIn, @group(0) @binding(0) mut c: gpu.Storage[Int]) {\n    let d = c\n    d.atomic_add(0, 1)\n}\n", "named directly"),
+        ("at_vertex", "@shader(vertex)\nfn k(v: gpu.VertexIn, @group(0) @binding(0) mut c: gpu.Storage[Int]) -> gpu.VertexOut {\n    c.atomic_add(0, 1)\n    gpu.VertexOut { pos: gpu.v4(0.0, 0.0, 0.0, 1.0), v: [] }\n}\n", "only a compute stage writes"),
+    ] {
+        let (s, t) = check(tag, body);
+        assert!(s != 0 && t.contains("E0516") && t.contains(want), "{tag}: {t}");
+    }
+    // An element that is not an `Int` has no atomics: the checker says there is no such method.
+    for (tag, body) in [
+        ("at_float", "@shader(compute, 8, 1, 1)\nfn k(i: CIn, @group(0) @binding(0) mut c: gpu.Storage[F32]) {\n    c.atomic_add(0, 1)\n}\n"),
+        ("at_wgfloat", "@shader(compute, 8, 1, 1)\nfn k(i: CIn, @group(0) @binding(0) mut c: gpu.Storage[Int], @workgroup(8) w: gpu.Workgroup[F32]) !gpu {\n    w.atomic_add(0, 1)\n}\n"),
+    ] {
+        let (s, t) = check(tag, body);
+        assert!(s != 0 && t.contains("atomic_add"), "{tag}: {t}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 5.9g2d2j: what `gpu.soft` says of an atomic on a word outside the buffer: `GPU102` (on a device the access is undefined); the same on the interpreter and in a native build. A stage that is right
+/// runs and ends with 0, and the words it left are the atomics' (every invocation added 1 to its own word).
+#[test]
+fn an_atomic_outside_its_buffer_is_an_error_on_the_soft_device() {
+    let dir = package("gpu-atomic-range");
+    let prog = r#"use std.io
+struct CIn {
+    @builtin(global_invocation_id) gid: (Int, Int, Int)
+}
+@shader(compute, 4, 1, 1)
+fn bump(i: CIn, @group(0) @binding(0) mut c: gpu.Storage[Int]) {
+    c.atomic_add(i.gid.0, 1)
+}
+fn run(words: Int) -> Bytes !gpu {
+    let dev = gpu.soft().unwrap()
+    let q = dev.queue()
+    var start: List[Int] = []
+    for _ in 0..words {
+        start.push(10)
+    }
+    let ob = dev.create_buffer_with(gpu.STORAGE | gpu.COPY_SRC | gpu.COPY_DST, gpu.u32s(start), "c").unwrap()
+    let lay = [gpu.LayoutEntry { binding: 0, kind: gpu.BindKind.Storage }]
+    let bg = dev.create_bind_group(lay, [gpu.BindEntry { binding: 0, res: gpu.Resource.Storage(ob) }]).unwrap()
+    let pl = dev.create_typed_compute_pipeline(gpu.TypedComputeDesc { label: "bump", shader: bump_soft, workgroup: (4, 1, 1), layouts: [lay] }).unwrap()
+    var e = dev.encoder()
+    var c = e.begin_compute_pass()
+    c.set_pipeline(pl)
+    c.set_bind_group(0, bg)
+    c.dispatch(1, 1, 1)
+    e.end_compute_pass(own c)
+    q.submit([e.finish().unwrap()]).unwrap()
+    q.read_buffer(ob, 0, words * 4).unwrap()
+}
+pub fn main() !io !gpu {
+    let words = arg(0).parse_int().unwrap()
+    let b = run(words)
+    io.print("{b.byte_at(0)} {b.byte_at(4)} {b.byte_at(8)} {b.byte_at(12)}")
+}
+"#;
+    std::fs::write(dir.join("src/atomic_range.sq"), prog).unwrap();
+    let run = |n: &str| common::siq_in(&dir, &["run", "src/atomic_range.sq", "--", n]);
+    let o = run("4");
+    assert_eq!((o.status, o.stdout.trim()), (0, "11 11 11 11"), "{}{}", o.stdout, o.stderr);
+    let exe = dir.join(if cfg!(windows) { "ar.exe" } else { "ar" });
+    let o = common::siq_in(&dir, &["build", "src/atomic_range.sq", "-o", &exe.to_string_lossy()]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let ran = common::run_exe_env(&exe, &["4"], &[]);
+    assert_eq!((ran.status.code(), common::text(&ran.stdout).trim()), (Some(0), "11 11 11 11"));
+    let ran = common::run_exe_env(&exe, &["3"], &[]);
+    assert!(ran.status.code() != Some(0) && String::from_utf8_lossy(&ran.stderr).contains("GPU102"), "{}", String::from_utf8_lossy(&ran.stderr));
+    let o = run("3");
+    let text = format!("{}{}", o.stdout, o.stderr);
+    assert!(o.status != 0 && text.contains("GPU102") && text.contains("word 3"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 5.9g2d2j: the atomics of the modules `hist` (storage buffers: scope Device) and `wgat` (workgroup memory: scope Workgroup) are valid as written, and damaged copies are refused by the validator
+/// and by Khronos' `spirv-val` where it is installed: a result that is no integer, a pointer that is not to the result's type or not in the Workgroup or StorageBuffer class, a scope or memory semantics that is no
+/// constant, semantics with two ordering bits or the sequentially consistent one (Vulkan has none), an operand of another type than the result's, and an atomic on a block that is `NonWritable`.
+#[test]
+fn the_validator_knows_atomics() {
+    let dir = common::scratch("gpu-spirv-atomics");
+    std::fs::create_dir_all(&dir).unwrap();
+    let gold = common::root().join("compiler/tests/gpu/spirv");
+    let tool = std::env::var("SPIRV_VAL").unwrap_or_else(|_| "spirv-val".to_string());
+    let have_tool = Command::new(&tool).arg("--version").output().is_ok_and(|o| o.status.success());
+    let refuse = |name: &str, w: &[u32], want: &str| {
+        let (status, text) = validate(&dir, name, &bytes_of(w));
+        assert!(status != 0 && text.contains(want), "{name}: expected `{want}`, got status {status}: {text}");
+        if have_tool {
+            let o = Command::new(&tool).arg("--target-env").arg("vulkan1.1").arg(dir.join(name)).output().unwrap();
+            assert!(!o.status.success(), "{name}: spirv-val accepts what the validator refuses");
+        }
+    };
+    let h = words_of(&std::fs::read(gold.join("gpu_tests.atomics.hist.spv")).unwrap());
+    let (s, text) = validate(&dir, "ok.spv", &bytes_of(&h));
+    assert_eq!(s, 0, "{text}");
+    let hi = instructions(&h);
+    let adds: Vec<_> = hi.iter().filter(|i| i.1 == 234).collect();
+    let cmpx: Vec<_> = hi.iter().filter(|i| i.1 == 230).collect();
+    assert!(adds.len() >= 3 && !cmpx.is_empty() && hi.iter().any(|i| i.1 == 236) && hi.iter().any(|i| i.1 == 238), "the module has the five atomics");
+    let float_t = hi.iter().find(|i| i.1 == 22).map(|i| h[i.0 + 1]).unwrap();
+    let a = adds[0].0;
+    // The result is a float.
+    let mut m = h.clone();
+    m[a + 1] = float_t;
+    refuse("float_result.spv", &m, "does not give an integer");
+    // The scope is the pointer's own id, not a constant; so is the memory semantics.
+    let mut m = h.clone();
+    m[a + 4] = h[a + 3];
+    refuse("scope.spv", &m, "scope that is not a constant");
+    let mut m = h.clone();
+    m[a + 5] = h[a + 3];
+    refuse("semantics.spv", &m, "semantics that are not a constant");
+    // The pointer is the one of the first read: a block the stage does not write (`NonWritable`).
+    let first_chain = hi.iter().find(|i| i.1 == 65).map(|i| h[i.0 + 2]).unwrap();
+    let mut m = h.clone();
+    m[a + 3] = first_chain;
+    refuse("nonwritable.spv", &m, "NonWritable");
+    // The pointer is the Input variable of the invocation id (a pointer to a vector, in the Input class).
+    let input = hi.iter().find(|i| i.1 == 59 && h[i.0 + 3] == 1).map(|i| h[i.0 + 2]).unwrap();
+    let mut m = h.clone();
+    m[a + 3] = input;
+    refuse("input_pointer.spv", &m, "pointer to a type other than its result's");
+    // The value is a float constant.
+    let float_c = hi.iter().find(|i| i.1 == 43 && h[i.0 + 1] == float_t).map(|i| h[i.0 + 2]);
+    if let Some(fc) = float_c {
+        let mut m = h.clone();
+        m[a + 6] = fc;
+        refuse("value_type.spv", &m, "not of its result's type");
+        let c = cmpx[0].0;
+        let mut m = h.clone();
+        m[c + 8] = fc;
+        refuse("compared_type.spv", &m, "not of its result's type");
+    }
+    let c = cmpx[0].0;
+    let mut m = h.clone();
+    m[c + 6] = h[c + 3];
+    refuse("unequal_semantics.spv", &m, "semantics that are not a constant");
+    // The workgroup module: the barrier's semantics constant (AcquireRelease | WorkgroupMemory = 264) made two ordering bits (Release | AcquireRelease = 268) and the sequentially consistent
+    // one (16 | 256 = 272), and an atomic told to use it.
+    let w = words_of(&std::fs::read(gold.join("gpu_tests.atomics.wgat.spv")).unwrap());
+    let (s, text) = validate(&dir, "ok_wg.spv", &bytes_of(&w));
+    assert_eq!(s, 0, "{text}");
+    let wi = instructions(&w);
+    let sem = wi.iter().find(|i| i.1 == 43 && w[i.0 + 3] == 264).expect("the barrier's semantics constant");
+    let barrier = wi.iter().find(|i| i.1 == 224).unwrap();
+    assert_eq!(w[barrier.0 + 3], w[sem.0 + 2]);
+    let atom = wi.iter().find(|i| i.1 == 234).unwrap();
+    for (name, value) in [("two_bits.spv", 268), ("seq_cst.spv", 272)] {
+        let mut m = w.clone();
+        m[sem.0 + 3] = value;
+        m[atom.0 + 5] = w[sem.0 + 2];
+        refuse(name, &m, "memory semantics that Vulkan does not allow");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 5.9g2d2: the blocks of `gpu.Uniform[T]` and `gpu.Storage[T]` (std140 and std430 layouts, access chains into structs) are checked by the validator: damaged copies of
 /// the typed vertex module (a uniform block of five members and a storage block of structs) are refused, each for its reason, and the intact module passes.
 #[test]

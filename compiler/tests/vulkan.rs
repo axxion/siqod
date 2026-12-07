@@ -78,6 +78,9 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
         // that hold a struct are read after the barrier from the neighbour.
         assert!(out.lines().any(|l| l.starts_with("reduce 1000 numbers by 16 workgroups: 0 of 64 bytes differ from gpu.soft; the sum is 199500, the CPU's 199500")), "reduce missing: {out}");
         assert!(out.lines().any(|l| l.starts_with("rot 2 workgroups of 8 cells: 0 of 256 bytes differ from gpu.soft")), "rot missing: {out}");
+        // 5.9g2d2j: atomics: 1000 invocations count into bins and keep the least, the greatest, the sum and a compare-exchange count (words equal to `gpu.soft`'s and to the CPU's), and atomics on workgroup memory.
+        assert!(out.lines().any(|l| l.starts_with("atomics hist 1000 numbers: 0 of 48 bytes differ from gpu.soft; 0 of 12 words differ from the CPU")), "atomics hist missing: {out}");
+        assert!(out.lines().any(|l| l.starts_with("atomics wgat 2 workgroups of 64: 0 of 64 bytes differ from gpu.soft")), "atomics wgat missing: {out}");
         // The scenes with textures, shadows and mip levels (`scenes2.sq`) ran too, each with its figures.
         for name in ["sampling:", "float_nearest:", "formats:", "shadow:", "mip_chain:", "mip_explicit:", "mip_trilinear:", "mip_affine:", "deriv:", "mip_formats:"] {
             assert!(out.lines().any(|l| l.starts_with(name)), "{name} missing: {out}");

@@ -886,6 +886,55 @@ pub value:T
 /// `Int`, a `Bool`, a `Vec2`, `Vec3` or `Vec4`, an `Array[T, N]` or a struct of those, nested (std430). The pipeline layout names the binding `gpu.BindKind.Storage`.
 pub struct Storage[T]{
 pub items:List[T]
+/// Where the buffer is on `gpu.Binds`, for the atomics (`NAME_soft`, the adapter, fills it; `none` in a value made by hand, whose atomics are `GPU102`).
+pub at:Opt[gpu.StoreRef]
+}
+/// The buffer at `group` and `binding` of a `gpu.Binds`: what the atomics of a `gpu.Storage[Int]` work on.
+pub struct StoreRef{
+pub binds:gpu.Binds
+pub group:Int
+pub binding:Int
+}
+/// The reference the adapter gives a `gpu.Storage[T]` it builds from `b`.
+pub fn store_ref(b:gpu.Binds,group:Int,binding:Int)->Opt[gpu.StoreRef]{
+some(gpu.StoreRef{binds:b,group:group,binding:binding})
+}
+/// An `Int` as the 32 bits of a device give it (the atomics wrap as `OpAtomicIAdd` does).
+fn wrap32(x:Int)->Int{
+((x&4294967295)^2147483648)-2147483648
+}
+/// Atomic operations on the words of a `mut gpu.Storage[Int]` parameter of a compute stage (`OpAtomic*` in SPIR-V, scope Device, relaxed): each reads word `i`, writes the new value and returns the value
+/// it read, as one step no other invocation interleaves: `atomic_add`, `atomic_min` and `atomic_max` (signed), `atomic_exchange` (writes `v`) and `atomic_cmpxchg(i, cmp, v)` (writes `v` only if the word was
+/// `cmp`). The buffer must be `mut`, an index outside it is `GPU102` on `gpu.soft` (undefined on a device). On `gpu.soft` the invocations run one after the other in the order of their ids and the atomics
+/// see each other's results; `s.items[i]` still reads the buffer as it was before the dispatch, so work on a word through atomics only (`atomic_add(i, 0)` reads it) while the dispatch runs: a plain write and an atomic on
+/// one word are a race on a device. The words the atomics changed are written when the dispatch ends, after the plain writes.
+impl gpu.Storage[Int]{
+fn rmw(self,i:Int,f:|Int|->Int)->Int{
+match self.at{
+some(r)=>r.binds.atomic(r.group,r.binding,i,f)
+none=>panic("GPU102: an atomic on a gpu.Storage that was not made by the adapter of a stage (no buffer behind it)")
+}
+}
+pub fn atomic_add(self,i:Int,v:Int)->Int{
+self.rmw(i,|a|gpu.wrap32(a+v))
+}
+pub fn atomic_min(self,i:Int,v:Int)->Int{
+let w=gpu.wrap32(v)
+self.rmw(i,|a|if w<a{w}else{a})
+}
+pub fn atomic_max(self,i:Int,v:Int)->Int{
+let w=gpu.wrap32(v)
+self.rmw(i,|a|if w>a{w}else{a})
+}
+pub fn atomic_exchange(self,i:Int,v:Int)->Int{
+let w=gpu.wrap32(v)
+self.rmw(i,|_a|w)
+}
+pub fn atomic_cmpxchg(self,i:Int,cmp:Int,v:Int)->Int{
+let w=gpu.wrap32(v)
+let c=gpu.wrap32(cmp)
+self.rmw(i,|a|if a==c{w}else{a})
+}
 }
 /// One write of a compute stage: the four words `index * 4` to `index * 4 + 3` of the storage buffer at `group` and `binding` become `value`.
 pub struct Store{
@@ -989,6 +1038,36 @@ panic("GPU100: a barrier that not every invocation of the workgroup reaches ({a}
 task.yield_now()
 }
 }
+}
+}
+/// The same atomic operations on the cells of a `gpu.Workgroup[Int]` (scope Workgroup): `tile.atomic_add(i, v)`, `atomic_min`, `atomic_max`, `atomic_exchange`, `atomic_cmpxchg(i, cmp, v)`, each
+/// returns the value the cell held. Device memory starts undefined, so a cell is written (`tile.set`) before the first atomic, with a barrier between that and the atomics of other invocations; on `gpu.soft` an atomic
+/// on a cell nothing wrote is `GPU101`. A cell that atomics work on is not written plainly while they run.
+impl gpu.Workgroup[Int]{
+fn rmw(self,i:Int,f:|Int|->Int)->Int{
+let old=self.get(i)
+self.set(i,f(old))
+old
+}
+pub fn atomic_add(self,i:Int,v:Int)->Int{
+self.rmw(i,|a|gpu.wrap32(a+v))
+}
+pub fn atomic_min(self,i:Int,v:Int)->Int{
+let w=gpu.wrap32(v)
+self.rmw(i,|a|if w<a{w}else{a})
+}
+pub fn atomic_max(self,i:Int,v:Int)->Int{
+let w=gpu.wrap32(v)
+self.rmw(i,|a|if w>a{w}else{a})
+}
+pub fn atomic_exchange(self,i:Int,v:Int)->Int{
+let w=gpu.wrap32(v)
+self.rmw(i,|_a|w)
+}
+pub fn atomic_cmpxchg(self,i:Int,cmp:Int,v:Int)->Int{
+let w=gpu.wrap32(v)
+let c=gpu.wrap32(cmp)
+self.rmw(i,|a|if a==c{w}else{a})
 }
 }
 /// Runs the invocations of one workgroup of `size` as tasks that run in a fixed order and take turns at each barrier (lockstep phases between barriers: deterministic), and gives the writes of each in
@@ -1220,6 +1299,8 @@ priv offs:List[Int]
 priv lens:List[Int]
 priv allw:Buf[F32]
 priv allr:Buf[U8]
+// The words an atomic of this dispatch changed (`gpu.Binds.atomic`), by group, binding and word: shared by every copy of the table, so that the invocations of a dispatch see each other's atomics.
+priv atoms:Shared[Map[Int,Int]]
 }
 // ---- creation ----
 fn size_of_format(f:gpu.Format)->Int{
@@ -2499,6 +2580,36 @@ gpu.sample_one(lv[k-1],gpu.level_size(w,k),gpu.level_size(h,k),nch,s,uv,linear)
 }
 }
 impl gpu.Binds{
+/// One atomic step on word `i` of the buffer at `group` and `binding` (what `gpu.Storage[Int].atomic_*` call): `f` maps the word's current value to its new one, the old value is returned. The current value is
+/// what an earlier atomic of this dispatch wrote, else the word as it was before the dispatch. An index outside the buffer is `GPU102`.
+pub fn atomic(self,group:Int,binding:Int,i:Int,f:|Int|->Int)->Int{
+let n=self.words(group,binding)
+if i<0 or i>=n{
+panic("GPU102: an atomic on word {i} of the buffer at group {group} binding {binding}, which has {n} words")
+}
+let key=(group*256+binding)*4294967296+i
+let was=self.i32(group,binding,i)
+self.atoms.modify(|m|{
+var u=m
+let cur=match u.get(key){
+some(x)=>x
+none=>was
+}
+let _o=u.insert(key,f(cur))
+(u,cur)
+})
+}
+/// The writes the atomics of this dispatch left, in the order of group, binding and word.
+pub fn atomic_pokes(self)->List[gpu.Poke]{
+let m=self.atoms.get()
+var out:List[gpu.Poke]=[]
+for k in m.keys().sorted(){
+let word=k%4294967296
+let gb=k/4294967296
+out.push(gpu.Poke{group:gb/256,binding:gb%256,word:word,bits:gpu.i32_bits(m[k])})
+}
+out
+}
 fn find(self,g:Int,b:Int)->gpu.Bound{
 if g<0 or g>=self.groups.len()or b<0 or b>=self.groups[g].len(){
 return gpu.Bound.Unbound
@@ -2590,7 +2701,7 @@ Unbound=>es.push(gpu.Bound.Unbound)
 }
 gs.push(es)
 }
-gpu.Binds{groups:gs,ngroups:self.ngroups,stride:self.stride,offs:self.offs,lens:self.lens,allw:self.allw,allr:self.allr}
+gpu.Binds{groups:gs,ngroups:self.ngroups,stride:self.stride,offs:self.offs,lens:self.lens,allw:self.allw,allr:self.allr,atoms:self.atoms}
 }
 /// The size of the texture at `group` and `binding`.
 pub fn dimensions(self,group:Int,binding:Int)->(Int,Int){
@@ -2831,7 +2942,7 @@ allw[o+i]=gpu.word(raw,i*4)
 }
 allr.copy_from(o*4,raw,0,n*4)
 }
-gpu.Binds{groups:out,ngroups:top+1,stride:stride,offs:offs,lens:lens,allw:allw,allr:allr}
+gpu.Binds{groups:out,ngroups:top+1,stride:stride,offs:offs,lens:lens,allw:allw,allr:allr,atoms:Shared.new(Map.new())}
 }
 // ---- gpu.soft: vertex fetch, shading, clipping, setup ----
 // A vertex attribute at byte `at` of `raw` as a Vec4 (missing components 0, 0, 0, 1; reads beyond the buffer give 0).
@@ -4671,6 +4782,10 @@ stores.push(s)
 }
 }
 }
+}
+// What the atomics of the dispatch changed is written last.
+for q in binds.atomic_pokes(){
+pokes.push(q)
 }
 var work:Map[Int,Buf[U8]]=Map.new()
 var handles:Map[Int,gpu.Buffer]=Map.new()

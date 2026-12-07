@@ -49,6 +49,7 @@ fn fs(f: gpu.FragIn, b: gpu.Binds) -> gpu.FragOut {
 | E0498 | the signature of an entry point is not its stage's | the signature above |
 | E0500 | the group, binding, texture or sampler of a `Binds` call is a value | write the call once for each binding |
 | E0501 | `color_depth` or `colors_depth` in a vertex or compute stage | give the depth in a fragment stage; a vertex stage sets `pos.z` |
+| E0516 | an atomic (`atomic_add` ...) on a buffer that is no `mut` parameter of a compute stage, or on anything but a parameter named directly | declare it `mut`; call the method on it (`siq topic compute`) |
 
 `siq explain E0491` says more. The corpus (`compiler/tests/gpu/`, 39 golden scenes) is marked `@shader` throughout and passes `siq check`.
 
@@ -67,7 +68,7 @@ All five are in the subset and lowered; `gpu.soft` runs the same source as plain
 - **Fragment depth** (`frag_depth`): `gpu.color_depth(c, d)` and `gpu.colors_depth(cs, d)` give the depth `d` of the fragment; the pipeline needs `frag_depth: true` and a depth state (`GPU044`). SPIR-V: a `BuiltIn FragDepth` output and `DepthReplacing`. Every path that does not discard gives a depth, or none does (a mix is `E0499`). `d` replaces the interpolated depth for the test and the write, which run after the stage (clamping, bias and order: `siq topic gpu`). The pipeline's `frag_depth` must match the stage: with `false` `gpu.soft` ignores a depth that the module's `DepthReplacing` makes a GPU use. It loses early depth rejection.
 - **Uniformity** (not checked): an implicit-level `sample` or `dpdx`/`dpdy` after a per-pixel early `return` or `discard`, or in a divergent `if` or loop, is undefined on a GPU: use `sample_level` or `sample_grad` (`docs/gpu-design.md`, G2).
 
-Left as `E0499`, no module: an index by a value into the varyings or attributes, a `Store` whose group or binding is a value, a loop that changes the length of a list, lists of different lengths on the two sides of an `if` (a `discard` against a colour is fine), the bit operators (`& | ^ ~ << >>`). The group, binding, texture and sampler of a `Binds` call are integer literals (E0500).
+Left as `E0499`, no module: an index by a value into the varyings or attributes, a `Store` whose group or binding is a value, a loop that changes the length of a list, lists of different lengths on the two sides of an `if` (a `discard` against a colour is fine), the bit operators (`& | ^ ~ << >>`).
 
 ## Typed interface
 
