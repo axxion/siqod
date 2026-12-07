@@ -1,7 +1,8 @@
 // The PE32+ (Windows x64) executable writer, as `bootstrap/rust/src/pe.rs`: headers, `.text` (code and
 // read-only data), `.idata` (import directory, lookup and address tables), `.data` (zero-initialized
-// runtime state) and `.reloc` (an empty base-relocation block, which tells the loader the image can be
-// moved). Timestamps are zero so identical input yields identical output. With a program database
+// runtime state), `.reloc` (an empty base-relocation block, which tells the loader the image can be
+// moved) and `.rsrc` (the application manifest). Timestamps are zero so identical input yields identical
+// output. With a program database
 // (`build -g`), the debug directory and its CodeView `RSDS` record (the PDB's GUID, age and file name)
 // follow the code in `.text`, then the functions' unwind information (`unwind`), so that debuggers walk
 // the stack.
@@ -58,8 +59,38 @@ bytes.put16(mut xdata,c)
 }
 (pdata,xdata)
 }
-// Offset of the section headers in an image `link` writes.
+// Offset of the section headers in an image `link` writes, and how many there are.
 pub const SECTIONS_AT=64+4+20+240
+pub const SECTIONS=5
+// The application manifest of every image: the program runs as the user who starts it (`asInvoker`), so
+// Windows has no reason to guess, from a name such as `setup` or `update`, that it is an installer and to
+// ask for elevation. Fixed text: the same bytes in every build.
+pub fn manifest()->Str{
+"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"+"<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"+"<trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\"><security><requestedPrivileges><requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\"/></requestedPrivileges></security></trustInfo>\n"+"<compatibility xmlns=\"urn:schemas-microsoft-com:compatibility.v1\"><application><supportedOS Id=\"\{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}\"/></application></compatibility>\n"+"</assembly>\n"
+}
+// The `.rsrc` section: a resource tree of one entry (type 24, name 1, language 1033) over the manifest.
+fn resources(rva:Int)->List[Int]{
+var r:List[Int]=[]
+let m=manifest()
+// Three directories of one ID entry each; every entry but the last points at the next directory.
+for lvl in 0..3{
+bytes.put32(mut r,0)
+bytes.put32(mut r,0)
+bytes.put16(mut r,0)
+bytes.put16(mut r,0)
+bytes.put16(mut r,0)
+bytes.put16(mut r,1)
+bytes.put32(mut r,if lvl==0{24}else if lvl==1{1}else{1033})
+bytes.put32(mut r,if lvl==2{72}else{2147483648+24*(lvl+1)})
+}
+// The data entry: RVA and size of the manifest, code page, reserved.
+bytes.put32(mut r,rva+88)
+bytes.put32(mut r,m.byte_len())
+bytes.put32(mut r,0)
+bytes.put32(mut r,0)
+bytes.put_str(mut r,m)
+r
+}
 // The GUID of the program database of `code`: the start of its SHA-256.
 pub fn guid(code:List[Int])->List[Int]{
 let h=sha256.hash(code)
@@ -104,7 +135,7 @@ bytes.put32(mut o,flags)
 // relocation symbol `i` refers to the `i`-th function across all DLLs, in order. `pdb` is the file name
 // of the program database (or empty) and `dbg` the functions it describes.
 pub fn link(code:List[Int],relocs:List[x64.Reloc],entry:Int,imports:List[(Str,List[Str])],data_bytes:Int,pdb:Str,dbg:dwarf.Debug)->Res[List[Int],Str]{
-let headers_size=align(64+4+20+240+4*40,FILE_ALIGN)
+let headers_size=align(64+4+20+240+SECTIONS*40,FILE_ALIGN)
 let text_rva=SECTION_ALIGN
 // The CodeView record: `RSDS`, GUID, age 1, the PDB's name.
 let debug_at=bytes.next_multiple(code.len(),8)
@@ -193,7 +224,9 @@ let reloc_rva=align(data_rva+data_size,SECTION_ALIGN)
 var reloc_data:List[Int]=[]
 bytes.put32(mut reloc_data,text_rva)
 bytes.put32(mut reloc_data,8)
-let image_size=align(reloc_rva+reloc_data.len(),SECTION_ALIGN)
+let rsrc_rva=align(reloc_rva+reloc_data.len(),SECTION_ALIGN)
+let rsrc=resources(rsrc_rva)
+let image_size=align(rsrc_rva+rsrc.len(),SECTION_ALIGN)
 // Apply code relocations.
 var image=code
 for r in relocs{
@@ -225,10 +258,12 @@ let idata_raw=align(idata_size,FILE_ALIGN)
 // Zero-initialized: the loader fills the section, the file holds no bytes for it.
 let data_raw=0
 let reloc_raw=align(reloc_data.len(),FILE_ALIGN)
+let rsrc_raw=align(rsrc.len(),FILE_ALIGN)
 let text_ptr=headers_size
 let idata_ptr=text_ptr+text_raw
 let data_ptr=idata_ptr+idata_raw
 let reloc_ptr=data_ptr+data_raw
+let rsrc_ptr=reloc_ptr+reloc_raw
 var o:List[Int]=[]
 // DOS header: only `MZ` and the offset of the PE header matter.
 o.push(77)
@@ -242,7 +277,7 @@ o.push(69)
 o.push(0)
 o.push(0)
 bytes.put16(mut o,34404)
-bytes.put16(mut o,4)
+bytes.put16(mut o,SECTIONS)
 bytes.put32(mut o,0)
 bytes.put32(mut o,0)
 bytes.put32(mut o,0)
@@ -253,7 +288,7 @@ bytes.put16(mut o,523)
 o.push(0)
 o.push(1)
 bytes.put32(mut o,text_raw)
-bytes.put32(mut o,idata_raw+data_raw+reloc_raw)
+bytes.put32(mut o,idata_raw+data_raw+reloc_raw+rsrc_raw)
 bytes.put32(mut o,align(data_size,FILE_ALIGN))
 bytes.put32(mut o,text_rva+entry)
 bytes.put32(mut o,text_rva)
@@ -286,6 +321,8 @@ dir_size.push(0)
 }
 dir_rva.set(1,idata_rva)
 dir_size.set(1,idt_size)
+dir_rva.set(2,rsrc_rva)
+dir_size.set(2,rsrc.len())
 dir_rva.set(5,reloc_rva)
 dir_size.set(5,reloc_data.len())
 if pdb!=""{
@@ -306,6 +343,7 @@ section(mut o,".text",text_size,text_rva,text_raw,text_ptr,0x60000020)
 section(mut o,".idata",idata_size,idata_rva,idata_raw,idata_ptr,0xC0000040)
 section(mut o,".data",data_size,data_rva,data_raw,0,0xC0000080)
 section(mut o,".reloc",reloc_data.len(),reloc_rva,reloc_raw,reloc_ptr,0x42000040)
+section(mut o,".rsrc",rsrc.len(),rsrc_rva,rsrc_raw,rsrc_ptr,0x40000040)
 bytes.resize(mut o,text_ptr)
 bytes.put_all(mut o,image)
 if pdb!=""{
@@ -325,6 +363,8 @@ bytes.resize(mut o,data_ptr)
 bytes.resize(mut o,reloc_ptr)
 bytes.put_all(mut o,reloc_data)
 bytes.resize(mut o,reloc_ptr+reloc_raw)
+bytes.put_all(mut o,rsrc)
+bytes.resize(mut o,rsrc_ptr+rsrc_raw)
 ok(o)
 }
 // The DLL providing a library: `c` is the C runtime.
