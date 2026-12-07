@@ -120,3 +120,38 @@ fn the_saves_are_the_same_on_wasm() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// JSON has no infinity and no NaN: `save_json` of a value that holds one is `Bad(path: why)` and writes no file, and a
+/// JSON migration that returns one is refused, instead of keeping a `null` where the number was.
+#[test]
+fn save_json_refuses_a_non_finite_number() {
+    let dir = common::scratch("save-nonfinite");
+    let src = r#"use std.io
+use std.save
+
+@derive(Eq, Show, Json)
+struct H {
+    hp: Float
+    tags: List[Float]
+}
+
+pub fn main() !io !fs {
+    let s = save.Store.at("saves", 2).with_json_migration(1, |v: json.Value| ok(json.Value.Fields([("hp", json.Value.Number(math.inf())), ("tags", json.Value.Items([]))])))
+    io.print(s.save_json("a", H { hp: 1.5, tags: [math.nan()] }).show())
+    io.print("{fs.exists("saves/a.sav")}")
+    io.print(s.save_json("a", H { hp: 1.5, tags: [0.5] }).show())
+    io.print(s.load_json[H]("a").show())
+    save.Store.at("saves", 1).save("b", "\{\}".to_bytes()).unwrap()
+    io.print(s.load_json[H]("b").show())
+}
+"#;
+    std::fs::write(dir.join("main.sq"), src).unwrap();
+    let o = common::siq_in(&dir, &["run", "main.sq"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let lines: Vec<&str> = o.stdout.lines().collect();
+    assert_eq!(lines[0], "err(Bad(\"$.tags[0]: a finite number (JSON has no infinity and no NaN)\"))");
+    assert_eq!(lines[1], "false");
+    assert_eq!(lines[2], "ok(())");
+    assert_eq!(lines[3], "ok(H { hp: 1.5, tags: [0.5] })");
+    assert!(lines[4].starts_with("err(Migration(1, ") && lines[4].contains("a finite number"), "{}", lines[4]);
+}

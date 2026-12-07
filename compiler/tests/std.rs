@@ -386,6 +386,83 @@ fn parse_float_rounds_correctly() {
     assert_eq!(out, want);
 }
 
+/// JSON has no infinity and no NaN: `parse` refuses a number that overflows a double, `print` and `encode` write `null`
+/// for a `Number` that is not finite, `try_print` and `try_encode` give `Shape(path, ..)`; the finite extremes and
+/// `-0.0` survive a round trip.
+#[test]
+fn json_refuses_to_lose_a_non_finite_number() {
+    let out = interp(r##"use std.io
+use std.json
+
+@derive(Eq, Show, Json)
+struct P {
+    hp: Float
+    tags: List[Float]
+}
+
+fn show(text: Str) !io {
+    match json.parse(text) {
+        ok(v) => {
+            let out = json.print(v)
+            let same = match json.parse(out) {
+                ok(w) => w == v
+                err(_) => false
+            }
+            io.print("{text} -> {out} {same}")
+        }
+        err(e) => io.print("{text} -> error {e}")
+    }
+}
+
+pub fn main() !io {
+    for t in ["1e308", "5e-324", "-0.0", "-0", "1e400", "-1e400", "1.7976931348623157e308", "1.7976931348623159e308", "0.1", "[1, 2e999]"] {
+        show(t)
+    }
+    let big = json.Value.Number(1.0 / 0.0)
+    io.print(json.print(big))
+    io.print(json.try_print(big).show())
+    let v = json.Value.Items([json.Value.Integer(1), json.Value.Fields([("a", json.Value.Number(0.0 - 1.0 / 0.0))])])
+    io.print(json.print(v))
+    io.print(json.try_print(v).show())
+    let nan = json.Value.Fields([("x", json.Value.Items([json.Value.Number(0.0), json.Value.Number(math.nan())]))])
+    io.print(json.try_print(nan).show())
+    io.print(json.try_print(json.Value.Number(1e308)).show())
+    io.print(json.encode(P { hp: math.nan(), tags: [1.5] }))
+    let z = 0.0 * -1.0
+    let text = json.encode(P { hp: 2.5, tags: [1.5, z] })
+    io.print(text)
+    match json.decode[P](text) {
+        ok(p) => io.print("{p.tags[1].bits()}")
+        err(e) => io.print("{e}")
+    }
+    io.print(json.try_encode(P { hp: 2.5, tags: [1.5, 5e-324] }).show())
+    io.print(json.try_encode(P { hp: 2.5, tags: [1.5, math.inf()] }).show())
+}
+"##).unwrap();
+    assert_eq!(out, r##"1e308 -> 1e308 true
+5e-324 -> 5e-324 true
+-0.0 -> -0.0 true
+-0 -> 0 true
+1e400 -> error Syntax(0, "a number below 1.8e308 in size (JSON has no infinity)")
+-1e400 -> error Syntax(0, "a number below 1.8e308 in size (JSON has no infinity)")
+1.7976931348623157e308 -> 1.7976931348623157e308 true
+1.7976931348623159e308 -> error Syntax(0, "a number below 1.8e308 in size (JSON has no infinity)")
+0.1 -> 0.1 true
+[1, 2e999] -> error Syntax(4, "a number below 1.8e308 in size (JSON has no infinity)")
+null
+err(Shape("$", "a finite number (JSON has no infinity and no NaN)"))
+[1,{"a":null}]
+err(Shape("$[1].a", "a finite number (JSON has no infinity and no NaN)"))
+err(Shape("$.x[1]", "a finite number (JSON has no infinity and no NaN)"))
+ok("1e308")
+{"hp":null,"tags":[1.5]}
+{"hp":2.5,"tags":[1.5,-0.0]}
+-9223372036854775808
+ok("{\"hp\":2.5,\"tags\":[1.5,5e-324]}")
+err(Shape("$.tags[1]", "a finite number (JSON has no infinity and no NaN)"))
+"##);
+}
+
 /// `@derive(Json)`: structs and enums round-trip; missing optional fields are
 /// `none`; shape errors give the path.
 #[test]
