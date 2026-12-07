@@ -1,4 +1,4 @@
-//! Places (7.27): a value of a list, map, struct or option nested one to four levels deep is changed in place through
+//! Places (7.29): a value of a list, map, struct or option nested one to four levels deep is changed in place through
 //! `push`, `insert`, `set`, `+=` and `=` at its leaf (an integer, a list or a map), by a `mut` parameter, by a `mut`
 //! closure parameter, by an `own` parameter, by an `own` closure parameter and in a loop. Every shape of one to three
 //! levels is made once (`all_cases`), shapes of four levels are drawn from the seed. The generated program checks that a
@@ -300,7 +300,7 @@ fn all_backends(name: &str, src: &str, want: &str) {
     }
 }
 
-/// `a | b` patterns (7.27): the name bound in a later alternative is the name of the body, in every alternative, also
+/// `a | b` patterns (7.29): the name bound in a later alternative is the name of the body, in every alternative, also
 /// when the body changes a list declared before the match (the later alternative's binding used to be no local: the
 /// value of the first alternative's slot was whatever was there, `push on a non-list`). Struct shorthand, nested
 /// alternatives and three of them are covered.
