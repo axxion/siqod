@@ -1527,6 +1527,13 @@ fn http_client_and_server_over_the_loopback_interface() {
     assert_eq!(out, include_str!("lib/http_loopback.out").replace("\r\n", "\n"));
 }
 
+/// `net.Conn.peer_addr`: the client's address as the accepting side sees it, IPv4 and IPv6; none on a network for tests.
+#[test]
+fn a_connection_knows_its_peer() {
+    let out = same("net-peer", include_str!("lib/net_peer.sq"));
+    assert_eq!(out, include_str!("lib/net_peer.out").replace("\r\n", "\n"));
+}
+
 /// The pure library modules: base64, hash, csv, date, regex and cli.
 #[test]
 fn text_format_libraries() {

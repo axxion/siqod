@@ -34,6 +34,10 @@ impl http.Request{
 pub fn header(self,name:Str)->Opt[Str]{
 http.find_header(self.headers,name)
 }
+/// The address the request came from, `"1.2.3.4:5678"` or `"[::1]:5678"`: the server sets it on every request it reads (HTTP/1.1, HTTP/2, the request a WebSocket starts from) from the socket, so it is the peer of the connection (a proxy's, behind one), not what a header says. `""` for a request nobody read from a connection (one made by hand, or over a network for tests). It is kept as the pseudo header `:remote-addr` of `headers` (no peer can send one), which a client never sends on.
+pub fn remote_addr(self)->Str{
+http.find_header(self.headers,":remote-addr").unwrap_or("")
+}
 /// The body as text (U+FFFD for bytes that are not UTF-8).
 pub fn text(self)->Str{
 http.text_of(self.body)
@@ -625,6 +629,7 @@ return err(e)
 }
 }
 var r=http.reader(st)
+let peer=http.peer_text(c)
 if self.h2on{
 let chose=match st.t{
 some(t)=>t.protocol()=="h2"
@@ -637,14 +642,14 @@ if chose{
 http.h2_serve(r.c,r.buf[r.pos..r.buf.len()],self.h2o,handler,|_r,u|{
 var x=u
 x.close()
-},1)
+},1,peer)
 return ok(())
 }
 }
 let res=http.answer(mut r,handler,|_r,u|{
 var x=u
 x.close()
-},false)
+},false,peer)
 match res{
 ok(2)=>{}
 _=>r.c.finish()
@@ -723,7 +728,7 @@ r.maxh=100
 if head_ms>0{
 r.by=task.sys_now()+head_ms*1000000
 }
-match http.request(mut r){
+match http.request(mut r,http.peer_text(c)){
 ok((req,version,line))=>ok((req,http.Upgraded{st:r.c,rest:r.buf[r.pos..r.buf.len()],version:version,line:line,tun:none}))
 err(e)=>{
 match e{
@@ -797,6 +802,7 @@ return
 }
 }
 var r=http.reader(st)
+let peer=http.peer_text(c)
 if h2on{
 let chose=match st.t{
 some(t)=>t.protocol()=="h2"
@@ -806,7 +812,7 @@ err(_)=>false
 }
 }
 if chose{
-http.h2_serve(r.c,r.buf[r.pos..r.buf.len()],h2o,handler,takeover,0)
+http.h2_serve(r.c,r.buf[r.pos..r.buf.len()],h2o,handler,takeover,0,peer)
 return
 }
 }
@@ -815,13 +821,20 @@ match r.more(){
 ok(true)=>{}
 _=>break
 }
-match http.answer(mut r,handler,takeover,true){
+match http.answer(mut r,handler,takeover,true,peer){
 ok(1)=>{}
 ok(2)=>return
 _=>break
 }
 }
 r.c.finish()
+}
+// The address of the peer of a connection as text (`Request.remote_addr`), `""` when the system does not say.
+fn peer_text(c:net.Conn)->Str!net{
+match c.peer_addr(){
+some(a)=>a.text()
+none=>""
+}
 }
 // The stream of an accepted connection: TLS with `id` when there is one.
 fn stream_in(c:net.Conn,id:Opt[tls.Identity])->Res[http.Stream,http.Err]!net{
@@ -916,8 +929,8 @@ self.c.close()
 }
 // Reads a request and answers it: whether the connection stays open (only when `keep`).
 // 0: the connection ends, 1: it stays open for the next request, 2: the handler took it over.
-fn answer[e](mut r:http.Reader,handler:|http.Request|->http.Response!e,takeover:|http.Request,http.Upgraded|->()!e,keep:Bool)->Res[Int,http.Err]!net!e{
-let(req,version,line)=match http.request(mut r){
+fn answer[e](mut r:http.Reader,handler:|http.Request|->http.Response!e,takeover:|http.Request,http.Upgraded|->()!e,keep:Bool,peer:Str)->Res[Int,http.Err]!net!e{
+let(req,version,line)=match http.request(mut r,peer){
 ok(got)=>got
 err(e)=>{
 let _=r.c.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -944,13 +957,13 @@ r.c.write_bytes(http.encode(head,resp.headers,resp.body,not bodiless,req.method=
 ok(if open{1}else{0})
 }
 // The next request, its HTTP version and its request line.
-fn request(mut r:http.Reader)->Res[(http.Request,Str,Str),http.Err]!net{
+fn request(mut r:http.Reader,peer:Str)->Res[(http.Request,Str,Str),http.Err]!net{
 let line=r.line()?
 let words=line.split(" ")
 if words.len()!=3 or not words[2].starts_with("HTTP/1."){
 return err(http.Err.Bad("request line `{line}`"))
 }
-let headers=r.headers()?
+var headers=r.headers()?
 if http.find_header(headers,"Expect").unwrap_or("").lower()=="100-continue"{
 r.c.write("HTTP/1.1 100 Continue\r\n\r\n")?
 }
@@ -959,6 +972,9 @@ let target=words[1]
 let(path,query)=match target.find("?"){
 some(i)=>(target[0..i],target[i+1..target.len()])
 none=>(target,"")
+}
+if peer!=""{
+headers.push((":remote-addr",peer))
 }
 ok((http.Request{method:words[0],path:path,query:query,headers:headers,body:body},words[2],line))
 }
@@ -1277,6 +1293,8 @@ got
 }
 // An HTTP/2 connection, of a client or of a server: the socket, the state machine, and what the tunnels (extended CONNECT streams) on it have received.
 struct H2Conn{
+// A server: the address of the client (`Request.remote_addr`).
+peer:Str
 st:http.Stream
 core:h2.Core
 server:Bool
@@ -1308,7 +1326,7 @@ fn new_tunbuf()->http.TunBuf{
 http.TunBuf{chunks:[],total:0,end:false,reset:false,headed:false,status:0,fields:[]}
 }
 fn h2_client_conn(st:http.Stream,o:h2.Options)->http.H2Conn{
-http.H2Conn{st:st,core:h2.client(o),server:false,tuns:Map.new(),open:Map.new(),ready:[]}
+http.H2Conn{peer:"",st:st,core:h2.client(o),server:false,tuns:Map.new(),open:Map.new(),ready:[]}
 }
 // The most a tunnel may hold that its reader has not taken: past it the stream is reset (the peer's flow control windows are given back as data arrives).
 const TUN_LIMIT:Int=33554432
@@ -1408,10 +1426,10 @@ if not self.core.is_open(id){
 return
 }
 if end{
-self.ready.push(http.H2Ready{id:id,req:http.h2_request(fs,Bytes.of([])),tunnel:false})
+self.ready.push(http.H2Ready{id:id,req:http.h2_request(fs,Bytes.of([]),self.peer),tunnel:false})
 }else if http.h2_is_tunnel(fs){
 self.tuns.insert(id,http.new_tunbuf())
-self.ready.push(http.H2Ready{id:id,req:http.h2_request(fs,Bytes.of([])),tunnel:true})
+self.ready.push(http.H2Ready{id:id,req:http.h2_request(fs,Bytes.of([]),self.peer),tunnel:true})
 }else{
 self.open.insert(id,http.H2Req{fields:fs,parts:[]})
 }
@@ -1427,7 +1445,7 @@ var q=r
 q.parts.push(d)
 if end{
 self.open.remove(id)
-self.ready.push(http.H2Ready{id:id,req:http.h2_request(q.fields,Bytes.join_all(q.parts)),tunnel:false})
+self.ready.push(http.H2Ready{id:id,req:http.h2_request(q.fields,Bytes.join_all(q.parts),self.peer),tunnel:false})
 }else{
 self.open.insert(id,q)
 }
@@ -1737,7 +1755,7 @@ var seen_agent=false
 var sized=false
 for(k,v)in headers{
 let l=k.lower()
-if http.h1_only(l){
+if http.h1_only(l)or l.starts_with(":"){
 continue
 }
 if l=="user-agent"{
@@ -1936,7 +1954,7 @@ fields:List[(Str,Str)]
 parts:List[Bytes]
 }
 // The request made of the fields and body of a stream.
-fn h2_request(fields:List[(Str,Str)],body:Bytes)->http.Request{
+fn h2_request(fields:List[(Str,Str)],body:Bytes,peer:Str)->http.Request{
 var method=""
 var target="/"
 var headers:List[(Str,Str)]=[]
@@ -1956,6 +1974,9 @@ headers.push((k,v))
 let(path,query)=match target.find("?"){
 some(i)=>(target[0..i],target[i+1..target.len()])
 none=>(target,"")
+}
+if peer!=""{
+headers.push((":remote-addr",peer))
 }
 http.Request{method:method,path:path,query:query,headers:headers,body:body}
 }
@@ -2025,8 +2046,8 @@ http.h2_reply(mut hc.core,r.id,resp,r.req.method=="HEAD")
 hc.ready=keep
 }
 // Serves HTTP/2 on a connection until the client is done: the requests come in as the streams complete, each is answered by `handler` at once (a slow handler holds up the other streams of this connection, not other connections). A request for a tunnel (extended CONNECT, `:protocol`) that `handler` answers with 101 is granted and `takeover` runs with its stream (`Upgraded.tunnel`): the other requests of the connection wait while it reads the stream with `read` and are answered with the closure of its `read_with`; a second tunnel waits until `takeover` returns. `first` is what was read already; `limit` ends the connection after that many answers (0: none).
-fn h2_serve[e](stream:http.Stream,first:Bytes,o:h2.Options,handler:|http.Request|->http.Response!e,takeover:|http.Request,http.Upgraded|->()!e,limit:Int)!net!e{
-var hc=http.H2Conn{st:stream,core:h2.server(o),server:true,tuns:Map.new(),open:Map.new(),ready:[]}
+fn h2_serve[e](stream:http.Stream,first:Bytes,o:h2.Options,handler:|http.Request|->http.Response!e,takeover:|http.Request,http.Upgraded|->()!e,limit:Int,peer:Str)!net!e{
+var hc=http.H2Conn{peer:peer,st:stream,core:h2.server(o),server:true,tuns:Map.new(),open:Map.new(),ready:[]}
 var served=0
 var input=first
 var live=true
