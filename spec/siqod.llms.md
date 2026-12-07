@@ -43,8 +43,8 @@ Shadowing: a new `let x` hides the old one in its block. Unused bindings warn; p
 - No implicit conversions: `x.to[Float]()` (floats truncate; a value that does not fit panics). Integer literals never become floats (`2.0`, not `2`). Overflow, division by zero and out-of-bounds indexing panic; `a.wrap_add(b)`, `wrap_sub`, `wrap_mul` wrap instead.
 - `a + b` joins two `Str` or two lists, `s * n` and `n * xs` repeat, `a ** n` is the power (`Int ** Int`, `Float ** Int` or `Float`; `-2 ** 2` is `-4`; an `Int` exponent below 0 panics).
 - Strings interpolate: `"total: {a + b}"`; `\{` is a literal brace (`"a\{2,5}"`). Strings inside braces need no escaping: `"{xs.join(", ")}"`. Escapes `\n \r \t \0 \\ \" \'`; `"\\n"` is a backslash and an `n`.
-- `let` binds; `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`). A `let` its function changes becomes a `var`.
-- Tuple assignment changes several places at once, right side first: `(a, b) = (b, a + b)`, `(xs[i], xs[j]) = (xs[j], xs[i])`.
+- `let` binds; `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`; indexes run once, then the right side). A changed `let` is a `var`.
+- Tuple assignment changes several places at once: `(a, b) = (b, a + b)`, `(xs[i], xs[j]) = (xs[j], xs[i])`.
 - `var xs = []`, `Map.new()`, `Set.new()` take their types from later use.
 
 ## Control flow

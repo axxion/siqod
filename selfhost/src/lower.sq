@@ -93,6 +93,8 @@ pub reflect_index:Map[Int,Int]
 pub pcache:Map[Int,Int]
 // The deep places (7.19) taken out of their containers and not yet put back, by the span of the place.
 pub ptake:Map[Int,TakeChain]
+// The value of each index of the place of the assignment being lowered, by the span of the index: evaluated once, before the right-hand side.
+pub icache:Map[Int,Int]
 // The `noalloc { .. }` blocks (7.9a) written in this function, by the span of their braces; the function gets a mark for each.
 pub nablocks:List[(Int,Int)]
 }
@@ -312,7 +314,7 @@ out
 fn new_fs(f:sir.Func,subst:Map[Str,types.Ty],ret_ty:types.Ty)->Fs{
 var sealed:Map[Int,Bool]=Map.new()
 let _p=sealed.insert(0,true)
-Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),var_ty:Map.new(),sealed:sealed,incomplete:Map.new(),preds:[[]],loops:[],defers:[],mut_vars:[],cells:[],pcells:[],ens:[],temps:0,reflect_index:Map.new(),pcache:Map.new(),ptake:Map.new(),nablocks:[]}
+Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),var_ty:Map.new(),sealed:sealed,incomplete:Map.new(),preds:[[]],loops:[],defers:[],mut_vars:[],cells:[],pcells:[],ens:[],temps:0,reflect_index:Map.new(),pcache:Map.new(),ptake:Map.new(),icache:Map.new(),nablocks:[]}
 }
 pub fn new_lw(ck:typeck.Ck)->Lw{
 let unit=types.Ty.TUnit
@@ -823,6 +825,64 @@ none=>{}
 none
 }
 Assign{op,place,value}=>{
+// The indexes of the place come first, left to right, each once; then the right-hand side; then the store (or the read and the store).
+let keys=self.pre_index(place)
+self.assign_stmt(op,place,value)
+for k in keys{
+let _r=self.fs.icache.remove(k)
+}
+none
+}
+Defer(e)=>{
+let d=self.fs.defers.len()-1
+self.fs.defers[d].push(e)
+none
+}
+Assert{cond,msg}=>{
+self.assert_stmt(cond,msg,s.span.lo)
+none
+}
+ExprStmt(e)=>some(self.expr(e))
+}
+}
+// Evaluates the indexes of a place once, in the order they are written, and remembers them for `expr` (see `icache`).
+fn pre_index(mut self,place:ast.Expr)->List[Int]{
+var keys:List[Int]=[]
+match place.kind{
+Index{base,args}=>{
+keys=self.pre_index(base)
+for a in args{
+var lit=false
+match a.kind{
+IntLit(_)=>lit=true
+StrLit(_)=>lit=true
+CharLit(_)=>lit=true
+BoolLit(_)=>lit=true
+_=>{}
+}
+let k=span_key(a)
+if not lit and not self.fs.icache.contains(k){
+let v=self.expr(a)
+let _p=self.fs.icache.insert(k,v)
+keys.push(k)
+}
+}
+}
+Field{base,..}=>keys=self.pre_index(base)
+TupleField{base,..}=>keys=self.pre_index(base)
+TupleLit(es)=>{
+for e in es{
+for k in self.pre_index(e){
+keys.push(k)
+}
+}
+}
+_=>{}
+}
+keys
+}
+fn assign_stmt(mut self,op:ast.AssignOp,place:ast.Expr,value:ast.Expr){
+{
 let rhs=self.expr(value)
 var plain=false
 match op{
@@ -845,7 +905,7 @@ let cur=self.call_inherent(bt,"slot_get",[bv2,slot],vt)
 let new=self.arith(self.arith_op(op),cur,rhs,vt)
 let bv3=self.expr(base)
 let _u=self.call_inherent_mut(base,bt,"slot_set",[bv3,slot,new],types.Ty.TUnit)
-return none
+return
 }
 none=>{}
 }
@@ -863,18 +923,6 @@ new=self.arith(self.arith_op(op),cur,rhs,t)
 }
 }
 self.assign(place,new)
-none
-}
-Defer(e)=>{
-let d=self.fs.defers.len()-1
-self.fs.defers[d].push(e)
-none
-}
-Assert{cond,msg}=>{
-self.assert_stmt(cond,msg,s.span.lo)
-none
-}
-ExprStmt(e)=>some(self.expr(e))
 }
 }
 fn field_index(self,adt_ty:types.Ty,name:Str)->Int{
@@ -1596,6 +1644,12 @@ x
 }
 // Lower `e`; the values it makes carry its position (`ValueData.at`).
 fn expr(mut self,e:ast.Expr)->Int{
+if not self.fs.icache.is_empty(){
+match self.fs.icache.get(span_key(e)){
+some(c)=>return c
+none=>{}
+}
+}
 let saved=self.fs.f.pos
 self.fs.f.pos=e.span.lo+1
 let v=self.expr_kind(e)
