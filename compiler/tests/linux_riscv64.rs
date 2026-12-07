@@ -238,6 +238,28 @@ fn programs_run_on_linux_riscv64_like_on_the_interpreter() {
     assert!(compared >= 100, "{compared} programs compared");
 }
 
+/// `F32.from_bits` on RISC-V: a single moved from an integer register must be NaN-boxed (`fmv.w.x`) or `fcvt.d.s` reads
+/// it as a NaN. Every pattern, the arithmetic on the result and the narrowing back print what the interpreter prints.
+#[test]
+fn f32_from_bits_runs_on_linux_riscv64_like_on_the_interpreter() {
+    let Some(runner) = runner() else {
+        eprintln!("skipped: no RISC-V Linux host and no qemu-riscv64");
+        return;
+    };
+    let text = include_str!("lib/f32_bits.sq").replace("\r\n", "\n");
+    let (want, trap) = common::interp_full(&text, &[]).expect("the interpreter runs it");
+    assert!(trap.is_none());
+    let dir = common::tmp_base().join(format!("siqod-riscv64-f32-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let image = executable(&text, "f32_bits.sq", "linux-riscv64", true, false).unwrap().unwrap();
+    let exe = dir.join("f32_bits");
+    write_exe(&exe, &image);
+    let out = run_program(&runner, &exe, &dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+    assert_eq!(out.status.code(), Some(0));
+}
+
 /// The crash handler (`sigaltstack` and `rt_sigaction` with the RISC-V machine context): a stack overflow and a wild
 /// pointer stop with a message, the trace and exit code 101, and so does a program that asks for more memory than there
 /// is.
