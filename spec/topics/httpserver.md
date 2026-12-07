@@ -1,0 +1,51 @@
+# Topic: httpserver (limits, a graceful stop, streamed bodies in std.http)
+
+For a server that faces strangers. `http.listen(..).serve(handler)` has safe defaults; this sheet is what to change and what is behind them. `!net`.
+
+- **Who sent it**: `req.remote_addr()` is the peer of the socket, `"1.2.3.4:5"` or `"[::1]:5"` (`""` for a request made by hand); `conn.peer_addr()` of `std.net` is the same for any connection. Behind a proxy it is the proxy's: read `X-Forwarded-For` only from a proxy you trust. It is kept as the pseudo header `:remote-addr` of `req.headers`, which no client can send.
+- **Limits**: `var l=http.limits()`, change fields, `server.with_limits(l)`; 0 is no limit. `max_head` 65536 bytes of request line and headers (431; 414 when the request line is the long part), `max_headers` 100 (431), `max_body` 8388608 bytes (413: at once when `Content-Length` says so, else when the sum of chunks passes it), `head_ms` 10000 for a whole head from its first byte and for the TLS handshake (408, the connection closes: slow-loris), `idle_ms` 30000 between requests (closed without a word) and for a body that stops arriving (408), `max_requests` 1000 a connection (the last answer says `Connection: close`; HTTP/2: GOAWAY), `max_conns` 0 (one more is answered 503 with `Retry-After`, a TLS one is closed). Over HTTP/2 `max_head` and `max_body` become the header list and body limits of `h2.Options`, a stream past them is reset.
+- **Framing that is refused** (400 and the connection closes, so that a proxy and this server cannot see different requests): `Transfer-Encoding` with `Content-Length`, two `Content-Length` that differ, a `Transfer-Encoding` that is not `chunked`, one twice, a header line continued on the next (obs-fold), a bare LF or CR in the head, a space before the colon, a request line that is not `METHOD SP target SP HTTP/1.0|1.1`, a `Content-Length` that is not digits. HTTP/2: a body that is not as long as its `content-length`, and the fields of one HTTP/1 connection, reset the stream.
+- **Stopping**: `server.shutdown(grace_ms)` from another task than `serve`'s: it stops accepting, closes the connections that wait for a request (HTTP/2: GOAWAY, the open streams finish), answers the request in progress with `Connection: close`, waits until none is left or the grace is over, then ends what waits for bytes (a handler that is running is not interrupted). `serve` returns when the last connection has ended. `server.connections()` counts them.
+- **Clients**: `http.Client.timeout` is 30000 ms at first (connect, and each read or write; 0: no limit) and `http.get_within(url, ms)`, `post_within`, `send_within` set it for the one-shot calls, which use `http.TIMEOUT`.
+- **Streams**: `server.serve_stream(|req, x| ...)` is `serve` for handlers that read a body as it arrives and write one as they make it; `req.body` is empty and nothing is buffered. `x.read()` is the next piece (up to 64 KiB, empty at the end; `Err` past the limit, `x.limit(n)` sets one for this handler, `x.read_all(max)`), and the first call sends `100 Continue` to a client that waits for it. The answer is `x.send(http.reply(..))`, or `x.start(status, headers)` giving a `Writer`: `w.write(bytes)`, `write_text`, `end()`, `end_with(trailers)`, `w.cancelled()` (the peer is gone; a failed write says it too); `x.stream(status, headers, |w| ..)` ends it for you. A `Content-Length` header makes the body that long, otherwise it is chunked (HTTP/1.0: up to the end of the connection) or DATA frames. A handler that returns without answering gets 413, 408 or 400 when reading failed so, else 500; a body it did not read is read and dropped (1 MiB at most, else the connection closes). Memory is a piece at a time: 200 MiB in and out use under 12 MiB. The one handler that waits holds up the other streams of its HTTP/2 connection.
+
+```siqod
+use std.http
+fn serve(port:Int)->http.Err!net!async{
+match http.listen("127.0.0.1",port){
+ok(s)=>{
+var l=http.limits()
+l.max_body=0
+l.max_conns=500
+s.with_limits(l).h2().serve_stream(|req,x|{
+if req.path=="/upload"{
+// Counts the bytes of the body as they come; none is kept.
+var n=0
+loop{
+match x.read(){
+ok(b)=>{
+if b.is_empty(){
+break
+}
+n+=b.len()
+}
+err(_)=>return
+}
+}
+let _=x.send(http.reply(200,"got {n}"))
+}else{
+let _=x.stream(200,[("content-type","text/event-stream")],|w|{
+for i in 0..3{
+let _=w.write_text("data: {i}\n\n")
+}
+})
+}
+})
+}
+err(e)=>e
+}
+}
+```
+
+- Tests: raw HTTP/1.1 and HTTP/2 peers in Python, node's `http2` client, TLS, fuzz blocks, a body of 200 MiB with the server's memory measured (`compiler/tests/http_server.rs`).
+- Not done: a request body trailer is read and dropped; the HTTP/2 window credit is given back as data arrives (a stream nobody reads yet holds up to 32 MiB); a header block that never ends is held by the HTTP/2 idle time only; waiting in a queue instead of the 503; `Response.stream`: a `Response` has no place for a closure, so the streamed form is `Exchange.start`.

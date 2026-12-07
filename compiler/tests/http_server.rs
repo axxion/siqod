@@ -16,6 +16,7 @@ fn package(tag: &str) -> PathBuf {
     for f in ["golden_codec.py"] {
         std::fs::copy(common::root().join("compiler/tests/h2/tools").join(f), dir.join("tools").join(f)).unwrap();
     }
+    copy(&common::root().join("compiler/tests/h2/certs"), &dir.join("certs"));
     dir
 }
 
@@ -113,9 +114,77 @@ fn path(p: &Path) -> String {
 /// The server program `prog` against the raw peer `script` (with these extra arguments after the port): what the peer printed. The server must end with status 0,
 /// nothing on either stream.
 fn raw_run(py: &str, dir: &Path, how: &How, prog: &str, script: &str, extra: &[&str]) -> String {
+    raw_run_peak(py, dir, how, prog, script, extra).0
+}
+
+/// The most memory the process `pid` has used, in KiB (0 when the system does not say): the peak working set on Windows, `VmHWM` on Linux, the resident size on macOS.
+fn memory_kb(pid: u32) -> u64 {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        #[repr(C)]
+        struct Pmc {
+            cb: u32,
+            page_faults: u32,
+            peak_working_set: usize,
+            working_set: usize,
+            rest: [usize; 6],
+        }
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn K32GetProcessMemoryInfo(h: *mut c_void, p: *mut Pmc, cb: u32) -> i32;
+            fn CloseHandle(h: *mut c_void) -> i32;
+        }
+        unsafe {
+            let h = OpenProcess(0x1000 | 0x0010, 0, pid);
+            if h.is_null() {
+                return 0;
+            }
+            let mut m = Pmc { cb: std::mem::size_of::<Pmc>() as u32, page_faults: 0, peak_working_set: 0, working_set: 0, rest: [0; 6] };
+            let ok = K32GetProcessMemoryInfo(h, &mut m, m.cb);
+            CloseHandle(h);
+            if ok != 0 { (m.peak_working_set / 1024) as u64 } else { 0 }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let t = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        t.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|n| n.parse().ok()).unwrap_or(0)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let o = Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output();
+        o.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok()).unwrap_or(0)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        0
+    }
+}
+
+/// `raw_run`, and the most memory the server used while the peer ran, in KiB.
+fn raw_run_peak(py: &str, dir: &Path, how: &How, prog: &str, script: &str, extra: &[&str]) -> (String, u64) {
     let portfile = dir.join("port.txt");
     let _ = std::fs::remove_file(&portfile);
-    let mut server = how.command(dir, prog, &[path(&portfile)]).spawn().unwrap();
+    // The peers of `raw_tls.py` talk TLS: the server is given the certificate and key of `tests/h2/certs`.
+    let mut sargs = vec![path(&portfile)];
+    if script == "raw_tls.py" {
+        sargs.extend([path(&dir.join("certs").join("chain.pem")), path(&dir.join("certs").join("key.pem"))]);
+    }
+    let mut server = how.command(dir, prog, &sargs).spawn().unwrap();
+    let pid = server.id();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let peak = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let sampler = {
+        let (stop, peak) = (stop.clone(), peak.clone());
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                peak.fetch_max(memory_kb(pid), std::sync::atomic::Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+    };
     let end = Instant::now() + Duration::from_secs(120);
     let port = loop {
         if let Ok(t) = std::fs::read_to_string(&portfile) {
@@ -144,13 +213,21 @@ fn raw_run(py: &str, dir: &Path, how: &How, prog: &str, script: &str, extra: &[&
     server.stderr.take().unwrap().read_to_string(&mut err).unwrap();
     let status = wait_for(&mut server, 120, "the server");
     assert_eq!((status.code(), err.as_str(), common::text(out.as_bytes())), (Some(0), "", String::new()), "the server");
-    common::text(&o.stdout)
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = sampler.join();
+    (common::text(&o.stdout), peak.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// A node whose `http2` has a client (a feature probe, not a version).
+fn node() -> Option<&'static str> {
+    ["node"].into_iter().find(|c| Command::new(c).args(["-e", "const h=require('http2'); process.exit(typeof h.connect==='function'?0:1)"]).output().is_ok_and(|o| o.status.success()))
 }
 
 /// One server program and one peer, on the interpreter and natively with 1, 2 and 8 threads: the peer prints the lines of `expected/NAME`.
 fn check(prog: &str, script: &str, extra: &[&str], want: &str) {
-    let Some(py) = python() else {
-        eprintln!("skipped: no Python 3");
+    let tool = if script.ends_with(".mjs") { node() } else { python() };
+    let Some(py) = tool else {
+        eprintln!("skipped: no {}", if script.ends_with(".mjs") { "node with http2" } else { "Python 3" });
         return;
     };
     let want = expected(want);
@@ -170,4 +247,118 @@ fn check(prog: &str, script: &str, extra: &[&str], want: &str) {
 #[test]
 fn a_request_knows_the_address_it_came_from() {
     check("srv", "raw_who.py", &[], "who.txt");
+}
+
+/// F-04, HTTP/1.1: the limits of a head, a body and a connection, the time for a head and the idle time (slow-loris), the requests a connection carries, pipelining and the edges of chunked bodies.
+#[test]
+fn the_limits_of_the_server_hold() {
+    check("limits", "raw_limits.py", &[], "limits.txt");
+}
+
+/// F-04, HTTP/2: the requests a connection carries (GOAWAY), a body and a header list past the limits, the idle time, the limit of connections.
+#[test]
+fn the_limits_of_the_server_hold_over_http2() {
+    check("limits", "raw_h2limits.py", &[], "h2limits.txt");
+}
+
+/// F-05: streaming bodies in both directions, over HTTP/1.1 (content-length, chunked, trailers, `100 Continue`, HEAD, HTTP/1.0, pipelining) and HTTP/2 (windows, trailers, resets).
+#[test]
+fn bodies_stream_in_both_directions() {
+    check("stream", "raw_stream.py", &[], "stream.txt");
+}
+
+/// F-05: node's HTTP/2 client against the streaming server (its own framing and flow control): bodies in and out, trailers, an answer that starts early, a reset.
+#[test]
+fn node_streams_bodies_over_http2() {
+    check("stream", "node_stream.mjs", &[], "node_stream.txt");
+}
+
+/// F-05 over TLS: bodies in and out of an `https` server, a kept connection that waits (the reads of the server go in slices) and goes on.
+#[test]
+fn bodies_stream_over_tls() {
+    check("stream", "raw_tls.py", &[], "tls.txt");
+}
+
+/// S1: a request whose framing is ambiguous or malformed (Transfer-Encoding with Content-Length, two lengths, an unknown coding, obs-fold, a bare LF or CR, a space before the colon,
+/// a bad request line or version) gets one 400 and the connection ends, and the server goes on; the HTTP/2 equivalents are refused.
+#[test]
+fn a_request_with_ambiguous_framing_is_refused() {
+    check("limits", "raw_smuggle.py", &[], "smuggle.txt");
+}
+
+/// S2: a body of 100 MB, with a length and chunked, is answered 413 by a server with the default limits, and its memory stays small.
+#[test]
+fn a_body_past_the_default_limit_is_refused_without_buffering() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3");
+        return;
+    };
+    let dir = package("httpsrv-bodylimit");
+    let want = expected("bodylimit.txt");
+    let (out, _) = raw_run_peak(py, &dir, &How::Interpreter, "srv", "raw_bodylimit.py", &["20"]);
+    assert_text(&out, &want, "interpreter");
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let exe = build(&dir, "srv");
+        for threads in ["1", "8"] {
+            let (out, peak) = raw_run_peak(py, &dir, &How::Exe(exe.clone(), threads), "srv", "raw_bodylimit.py", &["100"]);
+            assert_text(&out, &want, &format!("native, {threads} threads"));
+            assert!(peak == 0 || peak < 32 * 1024, "native, {threads} threads: the server used {peak} KiB for a body of 100 MB");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// F-04: `Server.shutdown`: idle connections end at once, requests in flight are answered with `Connection: close` or finish before GOAWAY, a stalled one is cut after the grace, nothing new is accepted.
+#[test]
+fn a_draining_server_finishes_what_it_started() {
+    check("limits", "raw_drain.py", &[], "drain.txt");
+}
+
+/// The fuzz blocks find nothing (a few seconds each; `siq fuzz` for longer), on the interpreter and natively: what a client may send a server with limits.
+#[test]
+fn the_server_survives_fuzzing() {
+    let dir = package("httpsrv-fuzz");
+    for native in [false, true] {
+        let mut args = vec!["fuzz", "src/fuzz.sq", "--time", "3", "--no-save"];
+        if native {
+            args.push("--native");
+        }
+        let o = common::siq_in(&dir, &args);
+        assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        assert!(o.stdout.contains("no crash") && !o.stdout.contains("crash saved"), "{}", o.stdout);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The lines `raw_big.py` prints for `mb` MiB.
+fn big_expected(mb: u64) -> String {
+    let n = mb << 20;
+    let last = ((n - 1) * 7) % 251;
+    let sink = format!("n={n} first=0 last={last} chunks>1=true biggest<=65536=true expect100=false");
+    format!("upload with a length: {sink}\nupload chunked: {sink}\ndownload sized: {n} of {n} bytes, 0 pieces started wrong\ndownload chunked: {n} of {n} bytes, 0 chunks started wrong\nh2 upload: {sink}\nh2 download: {n} of {n} bytes, start right True\nseconds few\n")
+}
+
+/// F-05: bodies far bigger than the memory the server may use pass through a handler: 200 MiB in and 200 MiB out over HTTP/1.1 (sized and chunked) and HTTP/2, and the peak
+/// memory of the server stays under 48 MiB (a handler that kept the body would need 200). The interpreter runs 8 MiB (its own memory is not the server's to measure).
+#[test]
+fn a_body_of_200_mb_passes_through_a_small_server() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3");
+        return;
+    };
+    let dir = package("httpsrv-big");
+    let (out, _) = raw_run_peak(py, &dir, &How::Interpreter, "stream", "raw_big.py", &["8"]);
+    assert_text(&out, &big_expected(8), "interpreter");
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let exe = build(&dir, "stream");
+        for threads in ["1", "8"] {
+            let (out, peak) = raw_run_peak(py, &dir, &How::Exe(exe.clone(), threads), "stream", "raw_big.py", &["200"]);
+            assert_text(&out, &big_expected(200), &format!("native, {threads} threads"));
+            eprintln!("native, {threads} threads: peak memory {peak} KiB");
+            assert!(peak == 0 || peak < 48 * 1024, "native, {threads} threads: the server used {peak} KiB for bodies of 200 MiB");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

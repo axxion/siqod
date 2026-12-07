@@ -1534,6 +1534,13 @@ fn a_connection_knows_its_peer() {
     assert_eq!(out, include_str!("lib/net_peer.out").replace("\r\n", "\n"));
 }
 
+/// S3: a server that never answers does not hold a client for ever: `http.get_within`, `Client.timeout`, and the default of 30 s.
+#[test]
+fn a_silent_server_does_not_hold_a_client_for_ever() {
+    let out = same("http-timeout", include_str!("lib/http_timeout.sq"));
+    assert_eq!(out, include_str!("lib/http_timeout.out").replace("\r\n", "\n"));
+}
+
 /// The pure library modules: base64, hash, csv, date, regex and cli.
 #[test]
 fn text_format_libraries() {

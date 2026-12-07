@@ -32,6 +32,8 @@ class Conn:
 
     def send(self, data):
         try:
+            # A reader that polls (`read_frame(0.0)`) leaves the socket non-blocking, and a send on it can stop half way.
+            self.s.settimeout(30)
             self.s.sendall(data)
         except OSError:
             self.closed = True

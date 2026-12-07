@@ -1,0 +1,165 @@
+// std.http with streaming bodies, for tools/raw_stream.py and tools/raw_big.py: `siq run src/stream.sq PORTFILE` writes its port to PORTFILE and serves HTTP/1.1 and h2c with
+// `serve_stream` until a request for `/quit`. The bodies it reads and makes are `(i*7)%251` at offset `i`.
+use std.env
+use std.fs
+use std.h2
+use std.http
+use std.task
+use std.tls
+use std.url
+fn pattern(from:Int,n:Int)->Bytes{
+Bytes.of((0..n).map(|i|((from+i)*7)%251))
+}
+fn param(q:Str,name:Str)->Int{
+url.query(q).filter(_.0==name).map(_.1.int_or(0)).first().unwrap_or(0)
+}
+fn main()!io!net!env!fs!async{
+let a=env.args()
+var l=http.limits()
+l.max_body=0
+l.idle_ms=3000
+var o=h2.options()
+o.max_body=1<<40
+// An `https` server when a certificate and a key are given (`tools/raw_tls.py`).
+var base=if a.len()>2{
+let id=tls.identity(fs.read_text(a[1]).unwrap(),fs.read_text(a[2]).unwrap()).unwrap()
+http.listen_tls("127.0.0.1",0,id).unwrap()
+}else{
+http.listen("127.0.0.1",0).unwrap()
+}
+let srv=base.h2().with_limits(l).with_h2_options(o).with_timeout(120000)
+fs.write_text(a[0],"{srv.port()}").unwrap()
+let cancels=Atomic.new(0)
+let _r=srv.serve_stream(|req,x|{
+if req.path=="/sink"{
+// The request body: counts it, remembers its first and last byte; nothing is kept.
+var n=0
+var first=-1
+var last=-1
+var chunks=0
+var biggest=0
+loop{
+match x.read(){
+ok(b)=>{
+if b.is_empty(){
+break
+}
+if first<0{
+first=b[0]
+}
+last=b[b.len()-1]
+n+=b.len()
+chunks+=1
+if b.len()>biggest{
+biggest=b.len()
+}
+}
+err(_)=>{
+let _=x.send(http.reply(400,"read failed after {n}"))
+return
+}
+}
+}
+let _=x.send(http.reply(200,"n={n} first={first} last={last} chunks>1={chunks>1} biggest<=65536={biggest<=65536} expect100={req.header("expect").is_some()}"))
+}else if req.path=="/echo"{
+// The response starts before the request has ended: each piece read is written back.
+match x.start(200,[("content-type","application/octet-stream")]){
+ok(w)=>{
+loop{
+match x.read(){
+ok(b)=>{
+if b.is_empty(){
+break
+}
+if w.write(b).is_err(){
+return
+}
+}
+err(_)=>return
+}
+}
+let _=w.end_with([("x-bytes","{x.body_bytes()}")])
+}
+err(_)=>{}
+}
+}else if req.path=="/gen"{
+let n=param(req.query,"n")
+let sized=param(req.query,"sized")==1
+let hs=if sized{[("content-length","{n}")]}else{[]}
+match x.start(200,hs){
+ok(w)=>{
+var at=0
+while at<n{
+let k=if n-at>65536{65536}else{n-at}
+if w.write(pattern(at,k)).is_err(){
+return
+}
+at+=k
+}
+let _=w.end_with([("x-sent","{n}")])
+}
+err(_)=>{}
+}
+}else if req.path=="/sse"{
+match x.start(200,[("content-type","text/event-stream"),("cache-control","no-store")]){
+ok(w)=>{
+for i in 0..5{
+if w.write_text("data: tick {i}\n\n").is_err(){
+return
+}
+task.sleep(30)
+}
+let _=w.end()
+}
+err(_)=>{}
+}
+}else if req.path=="/forever"{
+// An event every 20 ms until the peer is gone: the handler learns from `cancelled` or from a failed write.
+match x.start(200,[("content-type","text/event-stream")]){
+ok(w)=>{
+loop{
+if w.cancelled()or w.write_text("data: x\n\n").is_err(){
+cancels.add(1)
+return
+}
+task.sleep(20)
+}
+}
+err(_)=>{}
+}
+}else if req.path=="/cancels"{
+let _=x.send(http.reply(200,"{cancels.load()}"))
+}else if req.path=="/limit"{
+// Takes 100 bytes of a body at most; when it gets more it returns without an answer and the server answers 413.
+x.limit(100)
+match x.read_all(0){
+ok(b)=>{
+let _=x.send(http.reply(200,"got {b.len()}"))
+}
+err(_)=>{}
+}
+}else if req.path=="/unread"{
+// Answers without reading the body.
+let _=x.send(http.reply(200,"did not read"))
+}else if req.path=="/silent"{
+// Returns without answering.
+}else if req.path=="/stream"{
+let r=x.stream(201,[("x-a","b")],|w|{
+let _=w.write_text("one,")
+let _=w.write_text("two,")
+let _=w.write(Bytes.of([]))
+let _=w.write_text("three")
+})
+if r.is_err(){
+return
+}
+}else if req.path=="/whole"{
+let _=x.send(http.reply(200,"whole {req.method} {req.remote_addr().starts_with("127.0.0.1:")}"))
+}else if req.path=="/quit"{
+srv.close()
+let _=x.send(http.reply(200,"bye"))
+}else{
+let _=x.send(http.reply(404,"no"))
+}
+})
+}
