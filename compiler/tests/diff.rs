@@ -36,6 +36,14 @@ fn wasm_runtime() -> Option<Vec<String>> {
     None
 }
 
+/// The qemu that runs programs of `arch` (`aarch64`, `riscv64`) on a Linux host, the static build first.
+fn qemu_for(arch: &str) -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    [format!("qemu-{arch}-static"), format!("qemu-{arch}")].into_iter().find(|q| Command::new(q).arg("--version").output().is_ok_and(|o| o.status.success()))
+}
+
 fn qemu_aarch64() -> bool {
     cfg!(target_os = "linux") && Command::new("qemu-aarch64").arg("--version").output().is_ok_and(|o| o.status.success())
 }
@@ -106,7 +114,7 @@ fn run_all(dir: &Path, wasm: &Option<Vec<String>>, arm: bool) -> Vec<(&'static s
         if b.status != 0 {
             results.push(("linux-arm64", Err(format!("build failed:\n{}{}", b.stdout, b.stderr))));
         } else {
-            let mut cmd = Command::new("qemu-aarch64");
+            let mut cmd = Command::new(qemu_for("aarch64").unwrap_or_else(|| "qemu-aarch64".into()));
             cmd.arg(dir.join("p.arm")).current_dir(dir);
             results.push(("linux-arm64 (qemu)", Ok(outcome(&run_limited(cmd, 240)))));
         }
@@ -344,6 +352,129 @@ fn a_text_index_is_a_character_on_every_backend() {
             Err(e) => panic!("{name}: {e}"),
         }
     }
+}
+
+/// The outcome of `src` on every backend that runs here, the interpreter's first; every other one must be the same
+/// (output, status and the words of a trap).
+fn everywhere(tag: &str, src: &str, wasm: &Option<Vec<String>>, arm: bool) -> Outcome {
+    let dir = common::scratch(tag);
+    std::fs::write(dir.join("p.sq"), src).unwrap();
+    let mut all = run_all(&dir, wasm, arm);
+    // RISC-V under qemu too, where there is one: its code is the x86-64 instructions translated, so the edges of the
+    // arithmetic are worth a run of their own.
+    if let Some(q) = qemu_for("riscv64").filter(|_| arm) {
+        let b = siq_in(&dir, &["build", "p.sq", "--target", "linux-riscv64", "-o", "p.rv"]);
+        if b.status != 0 {
+            all.push(("linux-riscv64", Err(format!("build failed:
+{}{}", b.stdout, b.stderr))));
+        } else {
+            let mut cmd = Command::new(q);
+            cmd.arg(dir.join("p.rv")).current_dir(&dir);
+            all.push(("linux-riscv64 (qemu)", Ok(outcome(&run_limited(cmd, 240)))));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(all.len() >= 4, "{tag}: {all:?}");
+    let reference = match &all[0].1 {
+        Ok(o) => Outcome { stdout: o.stdout.replace("\r\n", "\n"), ..o.clone() },
+        Err(e) => panic!("{tag}: the interpreter: {e}"),
+    };
+    for (name, r) in &all[1..] {
+        match r {
+            Err(e) => panic!("{tag}: {name}: {e}"),
+            Ok(o) => assert_eq!(Outcome { stdout: o.stdout.replace("\r\n", "\n"), ..o.clone() }, reference, "{tag}: {name} differs from the interpreter"),
+        }
+    }
+    reference
+}
+
+/// `Int.min % -1` is 0 on every backend (the remainder is not the quotient's overflow), where `Int.min / -1` traps
+/// (7.22, red-team F1: the interpreter said 0 and native code and wasm trapped). Constants (folded) and values
+/// made at run time (a loop the optimizer leaves alone), 64-bit and narrow types.
+#[test]
+fn the_least_int_remainder_minus_one_is_zero_on_every_backend() {
+    let wasm = wasm_runtime();
+    let arm = qemu_for("aarch64").is_some();
+    let dbl = "fn dbl(n:Int)->Int{\nvar m=-1\nvar i=0\nwhile i<n{\nm=m*2\ni+=1\n}\nm\n}\n";
+    let src = format!(
+        "{dbl}fn main(){{\nlet c=-9223372036854775807-1\nlet m=dbl(63)\nlet d=dbl(0)\nprint(c%-1)\nprint(m%-1)\nprint(m%d)\nprint((m+1)%d)\nprint(c%1)\nprint(m%2)\nprint(7%d)\nprint((0-7)%-1)\nlet k:I32=-2147483647-1\nprint(k%-1)\nlet e:I32=d.to[I32]()\nprint(k%e)\nlet u:U64=9223372036854775808\nprint(u%3)\nprint(c%dbl(1))\n}}\n"
+    );
+    let o = everywhere("min-rem", &src, &wasm, arm);
+    assert_eq!((o.status, o.stdout.as_str()), (0, "0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n2\n0\n"));
+    for (tag, body) in [
+        ("min-div-const", "let c=-9223372036854775807-1\nprint(c/-1)"),
+        ("min-div-run", "let m=dbl(63)\nprint(m/dbl(0))"),
+        ("min-div-run-const", "let m=dbl(63)\nprint(m/-1)"),
+    ] {
+        let src = format!("{dbl}fn main(){{\nprint(\"before\")\n{body}\n}}\n");
+        let o = everywhere(tag, &src, &wasm, arm);
+        assert_eq!((o.status, o.stdout.as_str(), o.trap.as_str()), (101, "before\n", "integer overflow: does not fit in Int"), "{tag}");
+    }
+}
+
+/// A float converts to an integer type when its truncation fits, on every backend (7.22, red-team F2: 2^63 was
+/// `9223372036854775808` on the interpreter and a trap natively and on wasm): at, just inside and just outside the
+/// bounds of the 64-bit, 32-bit and 8-bit types, for `Float` and `F32`, written as constants and made at run time.
+#[test]
+fn a_float_at_the_bound_of_an_integer_type_converts_or_traps_alike_on_every_backend() {
+    let wasm = wasm_runtime();
+    let arm = qemu_for("aarch64").is_some();
+    let prelude = "fn p2(n:Int)->Float{\nvar x=1.0\nvar i=0\nwhile i<n{\nx=x*2.0\ni+=1\n}\nx\n}\n";
+    // (expression, what it prints or the trap)
+    let cases: [(&str, Result<&str, &str>); 26] = [
+        ("(9223372036854775808.0).to[Int]()", Err("a float does not fit in Int")),
+        ("(9223372036854775807.0).to[Int]()", Err("a float does not fit in Int")),
+        ("p2(63).to[Int]()", Err("a float does not fit in Int")),
+        ("(9223372036854775808.0).to[F32]().to[Int]()", Err("a float does not fit in Int")),
+        ("p2(63).to[F32]().to[Int]()", Err("a float does not fit in Int")),
+        ("(-9223372036854775808.0).to[Int]()", Ok("-9223372036854775808")),
+        ("(-p2(63)).to[Int]()", Ok("-9223372036854775808")),
+        ("(-9223372036854777856.0).to[Int]()", Err("a float does not fit in Int")),
+        ("(9223372036854774784.0).to[Int]()", Ok("9223372036854774784")),
+        ("(p2(63)-1024.0).to[Int]()", Ok("9223372036854774784")),
+        ("(9223371487098961920.0).to[F32]().to[Int]()", Ok("9223371487098961920")),
+        ("(9223372036854775808.0).to[U64]()", Ok("9223372036854775808")),
+        ("(p2(64)-2048.0).to[U64]()", Ok("18446744073709549568")),
+        ("(18446744073709551616.0).to[U64]()", Err("a float does not fit in U64")),
+        ("p2(64).to[U64]()", Err("a float does not fit in U64")),
+        ("(-1.0).to[U64]()", Err("a float does not fit in U64")),
+        ("(2147483647.0).to[I32]()", Ok("2147483647")),
+        ("(2147483648.0).to[I32]()", Err("a float does not fit in I32")),
+        ("(-2147483648.0).to[I32]()", Ok("-2147483648")),
+        ("(-2147483649.0).to[I32]()", Err("a float does not fit in I32")),
+        ("p2(31).to[I32]()", Err("a float does not fit in I32")),
+        ("(4294967295.0).to[U32]()", Ok("4294967295")),
+        ("(4294967296.0).to[U32]()", Err("a float does not fit in U32")),
+        ("(255.75).to[U8]()", Ok("255")),
+        ("(256.0).to[U8]()", Err("a float does not fit in U8")),
+        ("(-0.5).to[U8]()", Ok("0")),
+    ];
+    for (i, (expr, want)) in cases.iter().enumerate() {
+        let src = format!("{prelude}fn main(){{\nprint(\"before\")\nprint({expr})\n}}\n");
+        let o = everywhere(&format!("float-bound-{i}"), &src, &wasm, arm);
+        match want {
+            Ok(v) => assert_eq!((o.status, o.stdout.as_str()), (0, format!("before\n{v}\n").as_str()), "{expr}"),
+            Err(t) => assert_eq!((o.status, o.stdout.as_str(), o.trap.as_str()), (101, "before\n", *t), "{expr}"),
+        }
+    }
+}
+
+/// A recursion 10,000 deep that is not a tail call runs on the interpreter, natively and on wasm, and a runaway one
+/// ends in the same trap on all of them (7.22, red-team F4: the interpreter's budget was 10,000 calls, so a program
+/// 10,000 deep trapped there and ran elsewhere). The interpreter counts calls (12,000), the others run out of stack.
+#[test]
+fn a_recursion_ten_thousand_deep_runs_on_every_backend_and_a_runaway_one_traps_alike() {
+    let wasm = wasm_runtime();
+    let arm = qemu_for("aarch64").is_some();
+    let deep = "fn f(n:Int)->Int{\nif n==0{\n0\n}else{\n1+f(n-1)\n}\n}\nfn main(){\nprint(f(10000))\nprint(f(11000))\n}\n";
+    let o = everywhere("deep-10000", deep, &wasm, arm);
+    assert_eq!((o.status, o.stdout.as_str()), (0, "10000\n11000\n"));
+    // Node ends a wasm module itself with these words (`wasmtime` has its own words and status), so only that host
+    // takes part.
+    let node = wasm.filter(|rt| rt[0] == "node");
+    let runaway = "fn f(n:Int)->Int{\nif n==0{\nreturn 0\n}\n1+f(n+1)\n}\nfn main(){\nprint(\"before\")\nprint(f(1))\n}\n";
+    let o = everywhere("runaway", runaway, &node, false);
+    assert_eq!((o.status, o.stdout.as_str(), o.trap.as_str()), (101, "before\n", "stack overflow: recursion too deep"));
 }
 
 /// A runaway recursion on wasm ends as native code ends it (6.3b2a): the words of the runtime's trap and status 101,
