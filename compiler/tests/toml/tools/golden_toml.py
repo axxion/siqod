@@ -6,7 +6,7 @@ a leaf) with the next line `W <text>` (what `toml.write` wrote for it, which `to
 `ERR <line> <col> <message>`. `tomllib` must accept exactly the documents `std.toml` accepts and read the same values;
 the only differences allowed are the ones `std.toml` documents (and counts), each named below:
 
-  big-int      an integer outside 64 bits (`tomllib` has big integers; TOML 1.0 says 64 bits)
+  big-int      an integer of 2^14284 or more, or of more than 4300 digits (`std.toml` reads any integer below that as a `Big`, as `tomllib` does)
   leap-second  a second 60 (accepted, read as 59; `datetime` refuses it)
   year-0       the year 0000 (`datetime` has none)
   depth        nesting deeper than 200 (`tomllib` stops at Python's recursion limit instead)
@@ -60,7 +60,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def ms_text(d):
-    return "%04d-%02d-%02dT%02d:%02d:%02d.%03d" % (d.year, d.month, d.day, d.hour, d.minute, d.second, d.microsecond // 1000)
+    """The date-time with the fraction to the microsecond (`tomllib` cuts what is finer; `std.toml` keeps nine digits, compared to six)."""
+    return "%04d-%02d-%02dT%02d:%02d:%02d.%06d" % (d.year, d.month, d.day, d.hour, d.minute, d.second, d.microsecond)
 
 
 def tagged(v):
@@ -112,6 +113,8 @@ def same(mine, py, path="$", ordered=True):
             return None if (x == b and math.copysign(1, x) == math.copysign(1, b)) else "%s: %s against %r" % (path, a, b)
         if py["type"] == "time-local":
             a = a[:15]
+        if py["type"] in ("datetime", "datetime-local"):
+            a = re.sub(r"(\.[0-9]{6})[0-9]{3}", r"\1", a)
         return None if a == b else "%s: %r against %r" % (path, a, b)
     if isinstance(py, dict):
         if not isinstance(mine, dict) or (list(mine.keys()) if ordered else sorted(mine.keys())) != (list(py.keys()) if ordered else sorted(py.keys())):
@@ -145,7 +148,7 @@ def explain_ok_mine(case, e):
 
 
 def explain_err_mine(case, msg):
-    if "64 bits" in msg:
+    if "larger than 2^14284" in msg:
         return "big-int"
     if "nesting deeper" in msg:
         return "depth"

@@ -8,18 +8,23 @@ pub minute:Int
 pub second:Int
 pub nano:Int
 }
-/// A TOML value. An integer is exact to 64 bits; a float keeps `inf`, `nan` and `-0.0`. Date-times are read to the
-/// millisecond (finer digits are dropped): an offset date-time is a `tz.Stamp` (`Z` and `+00:00` read the same), a local
-/// date-time and a local date are a `date.Date` (a local date has the time 00:00:00), a local time a `toml.Time`.
+/// A TOML value. An integer that fits 64 bits is an `Integer`, a bigger one (below 2^14284) a `Big`, never the other
+/// way; a float keeps `inf`, `nan` and `-0.0`. An offset date-time is a `tz.Stamp` (`Z` and `+00:00` read the same), a local
+/// date-time and a local date are a `date.Date` (a local date has the time 00:00:00), a local time a `toml.Time`. `date.Date` and
+/// `tz.Stamp` hold milliseconds: a date-time whose fraction has digits below the millisecond is a `StampNs` or a `DateTimeNs`, the
+/// same value and the nanoseconds below the millisecond (1 to 999999, never 0: then it is a `Stamp` or a `DateTime`).
 /// A table keeps its keys in the order written.
 @derive(Eq)
 pub enum Value{
 Text(Str)
 Integer(Int)
+Big(bigint.Big)
 Number(Float)
 Boolean(Bool)
 Stamp(tz.Stamp)
 DateTime(date.Date)
+StampNs(tz.Stamp,Int)
+DateTimeNs(date.Date,Int)
 Day(date.Date)
 Clock(toml.Time)
 Items(List[toml.Value])
@@ -57,6 +62,25 @@ _=>none
 pub fn at(self,index:Int)->Opt[toml.Value]{
 match self{
 Items(xs)=>xs.get(index)
+_=>none
+}
+}
+/// An integer of any size (an `Integer` too).
+pub fn as_big(self)->Opt[bigint.Big]{
+match self{
+Integer(n)=>some(bigint.of(n))
+Big(b)=>some(b)
+_=>none
+}
+}
+/// The fraction of the second of a date-time or a time, in nanoseconds (0 to 999999999).
+pub fn nanos(self)->Opt[Int]{
+match self{
+Stamp(s)=>some(s.local().milli*1000000)
+DateTime(d)=>some(d.milli*1000000)
+StampNs(s,sub)=>some(s.local().milli*1000000+sub)
+DateTimeNs(d,sub)=>some(d.milli*1000000+sub)
+Clock(t)=>some(t.nano)
 _=>none
 }
 }
@@ -104,10 +128,13 @@ pub fn kind(self)->Str{
 match self{
 Text(_)=>"string"
 Integer(_)=>"integer"
+Big(_)=>"integer"
 Number(_)=>"float"
 Boolean(_)=>"boolean"
 Stamp(_)=>"offset date-time"
+StampNs(_,_)=>"offset date-time"
 DateTime(_)=>"local date-time"
+DateTimeNs(_,_)=>"local date-time"
 Day(_)=>"local date"
 Clock(_)=>"local time"
 Items(_)=>"array"
@@ -120,10 +147,13 @@ fn show(self)->Str{
 match self{
 Text(s)=>"Text({toml.quote(s)})"
 Integer(n)=>"Integer({n})"
+Big(b)=>"Big({b})"
 Number(x)=>"Number({x})"
 Boolean(b)=>"Boolean({b})"
 Stamp(s)=>"Stamp({s.iso()})"
+StampNs(s,sub)=>"Stamp({toml.stamp_text(s,sub)})"
 DateTime(d)=>"DateTime({d.iso()})"
+DateTimeNs(d,sub)=>"DateTime({toml.local_text(d,sub)})"
 Day(d)=>"Day({d.iso()})"
 Clock(t)=>"Clock({toml.clock_text(t.hour,t.minute,t.second,t.nano)})"
 Items(xs)=>"Items([{xs.map(|x|x.show()).join(", ")}])"
@@ -134,6 +164,10 @@ Table(m)=>"Table(\{{m.map(|(k,x)|"{toml.quote(k)}: {x.show()}").join(", ")}\})"
 /// Arrays and inline tables nested deeper than this (a table reached by a long header or dotted key counts too) are
 /// refused rather than exhausting the stack.
 const MAX_DEPTH:Int=200
+/// An integer beyond 64 bits is refused when it is not below 2^MAX_BITS, which is about 10^4300 (Python's `int` stops at 4300
+/// decimal digits): what `write` makes of it (decimal) always reads back. It is refused unread when it has more digits than
+/// bits (parsing is quadratic: a guard of cost).
+const MAX_BITS:Int=14284
 // What the parser builds: tables and arrays in two lists, and a reference to one of them or to a leaf is a number,
 // `index*4+tag` (tag 0 a leaf in `leaves`, 1 a table, 2 an array).
 struct Tab{
@@ -875,10 +909,12 @@ return ok(self.leaf(toml.Value.Day(date.of(y,mo,d))))
 let(h,m,s,nano,end)=self.clock_at(start+11)?
 self.pos=end
 let local=date.Date{year:y,month:mo,day:d,hour:h,minute:m,second:s.min(59),milli:nano/1000000}
+let sub=nano%1000000
 let z=self.peek()
 if z==90 or z==122{
 self.pos+=1
-return ok(self.leaf(toml.Value.Stamp(tz.Stamp{millis:local.millis(),offset:0})))
+let st=tz.Stamp{millis:local.millis(),offset:0}
+return ok(self.leaf(if sub>0{toml.Value.StampNs(st,sub)}else{toml.Value.Stamp(st)}))
 }
 if z==43 or z==45{
 let oh=self.digits_at(self.pos+1,2)
@@ -888,9 +924,10 @@ return err(self.fail("not an offset `+hh:mm`"))
 }
 let off=(oh*3600+om*60)*(if z==43{1}else{-1})
 self.pos+=6
-return ok(self.leaf(toml.Value.Stamp(tz.Stamp{millis:local.millis()-off*1000,offset:off})))
+let st=tz.Stamp{millis:local.millis()-off*1000,offset:off}
+return ok(self.leaf(if sub>0{toml.Value.StampNs(st,sub)}else{toml.Value.Stamp(st)}))
 }
-ok(self.leaf(toml.Value.DateTime(local)))
+ok(self.leaf(if sub>0{toml.Value.DateTimeNs(local,sub)}else{toml.Value.DateTime(local)}))
 }
 // An integer or a float, or `inf` and `nan`.
 fn number(mut self)->Res[Int,toml.Fail]{
@@ -902,6 +939,7 @@ let radix=if self.peek_at(1)==120{16}else if self.peek_at(1)==111{8}else{2}
 p+=2
 var acc=0
 var count=0
+var over=false
 loop{
 let c=if p<self.n{self.text.byte_at(p)}else{-1}
 var d=toml.hex_digit(c)
@@ -909,10 +947,13 @@ if d>=radix{
 d=-1
 }
 if d>=0{
+if not over{
 if acc>(9223372036854775807-d)/radix{
-return err(self.fail_at(start,"the integer does not fit 64 bits"))
-}
+over=true
+}else{
 acc=acc*radix+d
+}
+}
 count+=1
 p+=1
 }else if c==95 and count>0{
@@ -933,6 +974,9 @@ if count==0{
 return err(self.fail_at(start,"expected digits after the prefix"))
 }
 self.pos=p
+if over{
+return self.big_leaf(start,self.text.byte_slice(start+2,p).replace("_",""),radix)
+}
 return ok(self.leaf(toml.Value.Integer(acc)))
 }
 var neg=false
@@ -983,7 +1027,23 @@ none=>err(self.fail_at(start,"not a number"))
 }
 match raw.parse_int(){
 some(n)=>ok(self.leaf(toml.Value.Integer(n)))
-none=>err(self.fail_at(start,"the integer does not fit 64 bits"))
+none=>self.big_leaf(start,raw,10)
+}
+}
+// An integer beyond 64 bits: a `Big`, as long as it has no more digits than a document is trusted with (parsing is quadratic).
+fn big_leaf(mut self,start:Int,digits:Str,radix:Int)->Res[Int,toml.Fail]{
+let sign=digits.starts_with("-")or digits.starts_with("+")
+if digits.byte_len()-(if sign{1}else{0})>toml.MAX_BITS{
+return err(self.fail_at(start,"the integer is larger than 2^14284"))
+}
+match bigint.parse_radix(digits,radix){
+some(b)=>{
+if b.bits()>toml.MAX_BITS{
+return err(self.fail_at(start,"the integer is larger than 2^14284"))
+}
+ok(self.leaf(toml.Value.Big(b)))
+}
+none=>err(self.fail_at(start,"not a number"))
 }
 }
 fn has_word(self,at:Int,w:Str)->Bool{
@@ -1189,6 +1249,14 @@ t="{t}.{f}"
 }
 t
 }
+// A date-time with the nanoseconds below its millisecond: the fraction without trailing zeros.
+fn local_text(d:date.Date,sub:Int)->Str{
+"{toml.pad(d.year,4)}-{toml.pad(d.month,2)}-{toml.pad(d.day,2)}T{toml.clock_text(d.hour,d.minute,d.second,d.milli*1000000+sub)}"
+}
+fn stamp_text(s:tz.Stamp,sub:Int)->Str{
+let body=toml.local_text(s.local(),sub)
+if s.offset==0{"{body}Z"}else{"{body}{tz.offset_text(s.offset)}"}
+}
 fn date_ok(d:date.Date)->Bool{
 d.year>=0 and d.year<=9999 and d.month>=1 and d.month<=12 and d.day>=1 and d.day<=date.days_in(d.year,d.month)and d.hour>=0 and d.hour<=23 and d.minute>=0 and d.minute<=59 and d.second>=0 and d.second<=59 and d.milli>=0 and d.milli<=999
 }
@@ -1196,6 +1264,7 @@ fn inline_text(v:toml.Value)->Res[Str,Str]{
 match v{
 Text(s)=>ok(toml.quote(s))
 Integer(n)=>ok("{n}")
+Big(b)=>ok(b.radix(10))
 Number(x)=>{
 if x!=x{
 ok("nan")
@@ -1215,12 +1284,24 @@ return err("the offset date-time is out of range")
 }
 ok(s.iso())
 }
+StampNs(s,sub)=>{
+if s.offset<=-86400 or s.offset>=86400 or not toml.date_ok(s.local())or sub<0 or sub>999999{
+return err("the offset date-time is out of range")
+}
+ok(toml.stamp_text(s,sub))
+}
 DateTime(d)=>{
 if not toml.date_ok(d){
 return err("the local date-time is out of range")
 }
 let s=d.iso()
 ok(s[0..s.len()-1])
+}
+DateTimeNs(d,sub)=>{
+if not toml.date_ok(d)or sub<0 or sub>999999{
+return err("the local date-time is out of range")
+}
+ok(toml.local_text(d,sub))
 }
 Day(d)=>{
 if not toml.date_ok(d){

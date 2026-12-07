@@ -57,19 +57,20 @@ In a Siqod string a `{` starts an interpolation: TOML text with an inline table 
 ## Values
 
 ```
-toml.Value:  Text(Str)  Integer(Int)  Number(Float)  Boolean(Bool)
-             Stamp(tz.Stamp)  DateTime(date.Date)  Day(date.Date)  Clock(toml.Time)
+toml.Value:  Text(Str)  Integer(Int)  Big(bigint.Big)  Number(Float)  Boolean(Bool)
+             Stamp(tz.Stamp)  DateTime(date.Date)  StampNs(tz.Stamp, Int)  DateTimeNs(date.Date, Int)  Day(date.Date)  Clock(toml.Time)
              Items(List[Value])  Table(List[(Str, Value)])         (Eq; Show prints Table({"a": Integer(1)}))
 toml.Time{hour, minute, second, nano}
-v.get(key) -> Opt[Value]   v.at(i) -> Opt[Value]   v.as_text() as_int() as_float() (an Integer too) as_bool() as_items() as_table()
+v.get(key) -> Opt[Value]   v.at(i) -> Opt[Value]   v.as_text() as_int() as_float() (an Integer too) as_big() (an Integer too) as_bool() as_items() as_table()
+v.nanos() -> Opt[Int]   the fraction of the second of a date-time or time, 0 to 999999999
 v.kind() -> Str    "string" "integer" "float" "boolean" "offset date-time" "local date-time" "local date" "local time" "array" "table"
 toml.parse(text) -> Res[Value, toml.Err]       toml.parse_with(text, toml.Edition.V10 | V11)       toml.Err{line, col, message}   e.text() "line 3, column 1: message"
 toml.write(v) -> Res[Str, Str]                  v must be a Table
 ```
 
 - A table keeps its keys in the order written (dotted keys and headers in the order they first appear). A table of a header that is only a step on the way (`[a.b.c]` makes `a` and `a.b`) is placed where it first appears.
-- Integers are exact to 64 bits (a bigger one is an `Err`, `0x`, `0o`, `0b` too); floats keep `inf`, `nan` (`NaN` when shown) and `-0.0`; `1e400` is `inf`.
-- Dates map onto the library: an offset date-time is a `tz.Stamp` (the instant and its offset, `s.iso()`, `s.utc()`; `Z`, `z` and `+00:00` read the same), a local date-time a `date.Date`, a local date a `date.Date` at 00:00:00, a local time a `toml.Time`. `date.Date` and `tz.Stamp` hold milliseconds: a fraction is cut to three digits in a date-time (`toml.Time` keeps nine). A leap second `:60` is read as `:59` (a `toml.Time` keeps 60). The year is 0000 to 9999.
+- An integer that fits 64 bits is an `Integer`, a bigger one (`0x`, `0o`, `0b` too) a `Big`, up to 2^14284 (about 4300 digits, as Python's `int`), beyond it an `Err`; `write` makes a `Big` decimal text, which reads back as the same `Big`; floats keep `inf`, `nan` (`NaN` when shown) and `-0.0`; `1e400` is `inf`.
+- Dates map onto the library: an offset date-time is a `tz.Stamp` (the instant and its offset, `s.iso()`, `s.utc()`; `Z`, `z` and `+00:00` read the same), a local date-time a `date.Date`, a local date a `date.Date` at 00:00:00, a local time a `toml.Time`. `date.Date` and `tz.Stamp` hold milliseconds: digits below the millisecond make a `StampNs(stamp, sub)` or `DateTimeNs(date, sub)`, `sub` 1 to 999999 nanoseconds, never 0 (a fraction to the millisecond is a `Stamp` or `DateTime`; `nanos()` gives the whole fraction, `toml.Time` keeps nine digits); digits beyond the ninth are dropped. A leap second `:60` is read as `:59` (a `toml.Time` keeps 60). The year is 0000 to 9999.
 - CRLF line ends are read as LF (also inside multi-line strings); a lone CR is an `Err`. A byte order mark is an `Err` (as in Python's `tomllib`).
 
 ## What is accepted, what is refused
@@ -91,4 +92,4 @@ TOML 1.0 as written: bare and quoted keys, dotted keys with spaces around the do
 
 ## Checked
 
-`compiler/tests/toml`: 2,954 documents (the examples of the specification, one document per rule and per kind of mistake, 700 random valid documents, 2,200 mutations of them, hostile shapes) read by `std.toml` and by Python's `tomllib` agree on which are valid and on every value; what `toml.write` makes is read back by `tomllib` as the same value. Differences from `tomllib`, all on purpose: integers beyond 64 bits are refused (`tomllib` has big integers), a leap second is read (`tomllib` refuses it), the year 0000 is read, nesting beyond 200 is refused. With `V11`, `cases.json` and 424 documents of 1.1 (`cases11.json`) agree with a `tomllib` of Python 3.15 or later (it reads 1.1; on an older one that part is skipped). Not done: integers beyond 64 bits, nanoseconds in date-times. The fuzz block `toml` of `examples/fuzz/parsers.sq` (`siq fuzz`) found no crash.
+`compiler/tests/toml`: 2,954 documents (the examples of the specification, one document per rule and per kind of mistake, 700 random valid documents, 2,200 mutations of them, hostile shapes) read by `std.toml` and by Python's `tomllib` agree on which are valid and on every value; what `toml.write` makes is read back by `tomllib` as the same value. Differences from `tomllib`, all on purpose: an integer beyond 2^14284 is refused, a fraction is kept to nine digits (`tomllib` to six), a leap second is read (`tomllib` refuses it), the year 0000 is read, nesting beyond 200 is refused. With `V11`, `cases.json` and 424 documents of 1.1 (`cases11.json`) agree with a `tomllib` of Python 3.15 or later (it reads 1.1; on an older one that part is skipped). The fuzz block `toml` of `examples/fuzz/parsers.sq` (`siq fuzz`) found no crash.
