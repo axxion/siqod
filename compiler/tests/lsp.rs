@@ -144,6 +144,25 @@ fn names_that_are_no_type_are_reported_in_the_editor() {
     finish(c);
 }
 
+/// A document of 100,000 levels of parentheses (7.23): one diagnostic, short, and the server goes on.
+#[test]
+fn a_document_nested_without_end_has_one_diagnostic() {
+    let mut c = Client::start();
+    c.request("initialize", "{\"capabilities\":{}}");
+    c.notify("initialized", "{}");
+    let uri = "file:///deep.sq";
+    let text = format!("fn main(){{\nprint({}1{})\n}}\n", "(".repeat(100_000), ")".repeat(100_000));
+    let published = c.open(uri, &text);
+    let ds = diagnostics(&published);
+    assert_eq!(ds.len(), 1, "{} diagnostics", ds.len());
+    assert_eq!(ds[0].get("code").and_then(Value::as_str), Some("E0114"));
+    assert!(ds[0].get("message").and_then(Value::as_str).unwrap().len() < 500);
+    // The server still answers.
+    let reply = c.request("textDocument/documentSymbol", &format!("{{\"textDocument\":{{\"uri\":{}}}}}", json::str(uri)));
+    assert!(reply.get("id").is_some());
+    finish(c);
+}
+
 #[test]
 fn syntax_errors_and_non_ascii_positions() {
     let mut c = Client::start();

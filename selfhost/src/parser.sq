@@ -23,13 +23,18 @@ embeds:List[(Int,Str)]
 // How deep the parts being parsed are inside each other, a chain (`a+b+c`, `x.f().g()`) counting each link: past `max_depth()` the
 // later passes would run out of stack (6.3c1), so it is an error (E0114).
 depth:Int
+// Set at the first level that is too deep: the parser stops there (it reads on as at the end of the file) and says nothing more.
 deep_said:Bool
+// How many diagnostics there were when it was said (the ones after it are dropped).
+deep_keep:Int
 }
 // The deepest nesting a program may have, in steps of the parser (about three for a parenthesis or a block, one for a term of a
 // long sum or a link of a method chain). Real code stays under 100.
 pub fn max_depth()->Int{
 1500
 }
+// What a loop adds to the depth beyond what its block adds: about 100 loops inside each other are the limit.
+const LOOP_STEPS=12
 fn is_upper(s:Str)->Bool{
 s.byte_len()>0 and s.byte_at(0)>=65 and s.byte_at(0)<=90
 }
@@ -99,7 +104,13 @@ kept.float_or(0.0)
 impl Parser{
 // One level deeper; false (and the error, once) when that is too deep, and then the caller gives up on this part.
 fn deeper(mut self)->Bool{
-self.depth+=1
+self.deeper_by(1)
+}
+// `deeper` for a part that weighs `n` steps: a loop weighs `LOOP_STEPS` more than a block, because the code that is made for a loop
+// holds every value that is alive around it, so a loop in a loop in a loop costs the square of its depth in the code generator
+// (150 nested `for` took 20 seconds to build, 500 ran out of memory). The caller takes `n` off `depth` again, whatever the answer.
+fn deeper_by(mut self,n:Int)->Bool{
+self.depth+=n
 if self.depth<=max_depth(){
 return true
 }
@@ -107,9 +118,12 @@ if not self.deep_said{
 self.deep_said=true
 let lo=self.lo()
 let hi=self.hi()
-var d=diag.error("E0114",lo,hi,"this is nested too deeply: the limit is about {max_depth()/3} levels of parentheses, blocks or calls, or a chain of {max_depth()} terms")
+var d=diag.error("E0114",lo,hi,"this is nested too deeply: the limit is about {max_depth()/3} levels of parentheses, blocks or calls, {max_depth()/(3+LOOP_STEPS)} loops in each other, or a chain of {max_depth()} terms")
 d.note("split the expression into `let` bindings or functions; a chain longer than that is written as a loop or a list")
 self.diags.push(d)
+self.deep_keep=self.diags.len()
+// Reading on would only make a mistake for each level that is still open: stop here, as at the end of the file.
+self.pos=self.toks.len()-1
 }
 false
 }
@@ -153,6 +167,9 @@ lexer.describe(self.toks[self.pos])
 }
 // One error per token position: a second one at the same place is a cascade.
 fn error(mut self,code:Str,lo:Int,hi:Int,msg:Str){
+if self.deep_said{
+return
+}
 if not self.diags.is_empty(){
 let last=self.diags[self.diags.len()-1]
 if last.lo==lo and last.hi==hi and last.code.starts_with("E01"){
@@ -1687,25 +1704,43 @@ return self.match_expr()
 }
 if k=="For"{
 let _kw=self.bump()
-return match self.for_rest(){
+if not self.deeper_by(LOOP_STEPS){
+self.depth-=LOOP_STEPS
+return self.err_expr()
+}
+let made=match self.for_rest(){
 ok(parts)=>self.mk(ast.ExprKind.For{pat:parts.0,iter:parts.1,body:parts.2},lo)
 err(_)=>self.err_expr()
 }
+self.depth-=LOOP_STEPS
+return made
 }
 if k=="While"{
 let _kw=self.bump()
+if not self.deeper_by(LOOP_STEPS){
+self.depth-=LOOP_STEPS
+return self.err_expr()
+}
 let cond=self.expr_s(false)
-return match self.block(){
+let made=match self.block(){
 ok(body)=>self.mk(ast.ExprKind.While{cond:cond,body:body},lo)
 err(_)=>self.err_expr()
 }
+self.depth-=LOOP_STEPS
+return made
 }
 if k=="Loop"{
 let _kw=self.bump()
-return match self.block(){
+if not self.deeper_by(LOOP_STEPS){
+self.depth-=LOOP_STEPS
+return self.err_expr()
+}
+let made=match self.block(){
 ok(b)=>self.mk(ast.ExprKind.Loop(b),lo)
 err(_)=>self.err_expr()
 }
+self.depth-=LOOP_STEPS
+return made
 }
 if k=="Return"or k=="Break"{
 let _kw=self.bump()
@@ -1849,7 +1884,11 @@ if self.at_after_nl("Else"){
 self.skip_nl()
 let _kw=self.bump()
 if self.at("If"){
+// A long `else if` chain is as deep as the same number of nested `if`s.
+if self.deeper(){
 else_=some(self.if_expr())
+}
+self.depth-=1
 }else{
 let elo=self.lo()
 match self.block(){
@@ -2162,9 +2201,17 @@ var diags=prior
 for d in lexed.diags{
 diags.push(d)
 }
-var p=Parser{toks:lexed.toks,pos:0,no_struct:false,src:src,diags:diags,holes:[],hole_live:[],bare:[],embeds:embeds,depth:0,deep_said:false}
+var p=Parser{toks:lexed.toks,pos:0,no_struct:false,src:src,diags:diags,holes:[],hole_live:[],bare:[],embeds:embeds,depth:0,deep_said:false,deep_keep:0}
 let m=p.module()
 var all=p.diags
+if p.deep_said{
+// Nothing after the first level that is too deep: the rest is the parser reading on from where it gave up.
+var kept:List[diag.Diag]=[]
+for k in 0..p.deep_keep{
+kept.push(all[k])
+}
+return (m,kept)
+}
 if all.len()>prior.len()and hi-lo<=REPAIR_MAX{
 let found=find_patches(src,lo,hi,lexed.toks,all,prior.len())
 if not found.patches.is_empty(){
@@ -2215,7 +2262,7 @@ var found:List[(Int,Str)]=[]
 for e in embed_paths(src,lo,hi){
 found.push((e.0,""))
 }
-var p=Parser{toks:lexed.toks,pos:0,no_struct:false,src:src,diags:[],holes:[],hole_live:[],bare:[],embeds:found,depth:0,deep_said:false}
+var p=Parser{toks:lexed.toks,pos:0,no_struct:false,src:src,diags:[],holes:[],hole_live:[],bare:[],embeds:found,depth:0,deep_said:false,deep_keep:0}
 let _m=p.module()
 for d in p.diags{
 if not d.warning{

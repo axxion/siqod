@@ -33,10 +33,10 @@ pub holes:List[Hole]
 pub gate:Str
 }
 pub fn error(code:Str,lo:Int,hi:Int,msg:Str)->Diag{
-Diag{code:code,warning:false,msg:msg,lo:lo,hi:hi,fixes:[],notes:[],guess:false,holes:[],gate:""}
+Diag{code:code,warning:false,msg:clip_to(msg,MSG_MAX),lo:lo,hi:hi,fixes:[],notes:[],guess:false,holes:[],gate:""}
 }
 pub fn warning(code:Str,lo:Int,hi:Int,msg:Str)->Diag{
-Diag{code:code,warning:true,msg:msg,lo:lo,hi:hi,fixes:[],notes:[],guess:false,holes:[],gate:""}
+Diag{code:code,warning:true,msg:clip_to(msg,MSG_MAX),lo:lo,hi:hi,fixes:[],notes:[],guess:false,holes:[],gate:""}
 }
 impl Diag{
 pub fn fix(mut self,lo:Int,hi:Int,text:Str){
@@ -262,6 +262,68 @@ end-=1
 }
 self.text.byte_slice(start,end)
 }
+/// The code points in the bytes from `a` to `b` of the text.
+fn points_between(self,a:Int,b:Int)->Int{
+if self.points.is_empty(){
+return b-a
+}
+self.points[b]-self.points[a]
+}
+/// The line of `lo` as it is shown under a diagnostic, with where the marker starts (code points from the start of the shown
+/// text) and how wide it is: the whole line when it is short, else a window of `LINE_SHOW` bytes that holds the start of the
+/// span, with `...` for what is left out (a one-line file of 10 MB prints a few hundred bytes for each finding).
+pub fn excerpt(self,lo:Int,hi:Int)->(Str,Int,Int){
+let line=self.line_of(lo)
+let start=self.starts[line]
+var end=if line+1<self.starts.len(){self.starts[line+1]}else{self.text.byte_len()}
+while end>start and(self.text.byte_at(end-1)==10 or self.text.byte_at(end-1)==13){
+end-=1
+}
+let n=self.text.byte_len()
+let at=if lo<n{lo}else{n}
+// Where the span ends on this line: at its end, at a line break or at the end of the text.
+var stop=if hi<n{hi}else{n}
+var k=at
+while k<stop{
+if self.text.byte_at(k)==10{
+stop=k
+break
+}
+k+=1
+}
+var a=start
+var b=end
+var lead=0
+var tail=""
+if end-start>LINE_SHOW{
+let p=if at<start{start}else if at>end{end}else{at}
+a=if p-start>LINE_BEFORE{p-LINE_BEFORE}else{start}
+b=if a+LINE_SHOW<end{a+LINE_SHOW}else{end}
+// On the boundaries of code points.
+while a<p and self.text.byte_at(a)>=128 and self.text.byte_at(a)<192{
+a+=1
+}
+while b<end and self.text.byte_at(b)>=128 and self.text.byte_at(b)<192{
+b+=1
+}
+if a>start{
+lead=3
+}
+if b<end{
+tail="..."
+}
+if stop>b{
+stop=b
+}
+}
+let shown="{if lead>0{"..."}else{""}}{self.text.byte_slice(a,b)}{tail}"
+let col=lead+self.points_between(a,if at>a{at}else{a})
+var width=if stop>at{self.points_between(at,stop)}else{1}
+if width<1{
+width=1
+}
+(shown,col,width)
+}
 pub fn slice(self,lo:Int,hi:Int)->Str{
 let n=self.text.byte_len()
 let a=if lo<n{lo}else{n}
@@ -270,6 +332,26 @@ self.text.byte_slice(a,if b<a{a}else{b})
 }
 }
 // ------------------------------------------------------------------ rendering
+/// The most bytes of a source line that are shown under a diagnostic, and how many of them come before the start of the span.
+const LINE_SHOW=200
+const LINE_BEFORE=60
+/// `text` for a message to a person: at most `LINE_SHOW` bytes, then `...`.
+fn clip(text:Str)->Str{
+clip_to(text,LINE_SHOW)
+}
+/// The most bytes of a message: a name or a type that is a megabyte long is not quoted whole.
+const MSG_MAX=2000
+/// `text` cut to at most `n` bytes (on a code point), then `...`.
+fn clip_to(text:Str,n:Int)->Str{
+if text.byte_len()<=n{
+return text
+}
+var cut=n
+while cut>0 and text.byte_at(cut)>=128 and text.byte_at(cut)<192{
+cut-=1
+}
+"{text.byte_slice(0,cut)}..."
+}
 /// The diagnostics as `siq check` prints them.
 pub fn render_human(diags:List[Diag],src:Source)->Str{
 var s=src
@@ -278,26 +360,15 @@ for d in diags{
 let at=s.locate(d.lo)
 let sev=if d.warning{"warning"}else{"error"}
 out.push("{sev}[{d.code}]: {d.msg}\n  --> {at.0}:{at.1}:{at.2}\n")
-let text=s.line_text_at(d.lo)
-let cut=s.slice(d.lo,d.hi)
-var width=0
-for ch in cut.chars(){
-if ch=='\n'{
-break
-}
-width+=1
-}
-if width<1{
-width=1
-}
-out.push("   | {text}\n   | {" ".repeat(at.2-1)}{"^".repeat(width)}\n")
+let ex=s.excerpt(d.lo,d.hi)
+out.push("   | {ex.0}\n   | {" ".repeat(ex.1)}{"^".repeat(ex.2)}\n")
 for f in d.fixes{
 let fl=s.locate(f.lo)
 let place=if fl.0!=at.0{"{fl.0}:"}else{""}
 if f.hi==f.lo{
-out.push("   = fix: insert `{f.text}` at {place}{fl.1}:{fl.2}\n")
+out.push("   = fix: insert `{clip(f.text)}` at {place}{fl.1}:{fl.2}\n")
 }else{
-out.push("   = fix: replace `{s.slice(f.lo, f.hi).replace("\n", "\\n")}` at {place}{fl.1}:{fl.2} with `{f.text}`\n")
+out.push("   = fix: replace `{clip(s.slice(f.lo, f.hi).replace("\n", "\\n"))}` at {place}{fl.1}:{fl.2} with `{clip(f.text)}`\n")
 }
 }
 if not d.holes.is_empty(){
@@ -348,9 +419,9 @@ for f in d.fixes{
 let fl=s.locate(f.lo)
 let place=if fl.0!=at.0{"{fl.0}@{fl.1}:{fl.2} "}else if fl.1==at.1 and fl.2==at.2{""}else{"@{fl.1}:{fl.2} "}
 if f.hi==f.lo{
-edits.push("{place}+{f.text}")
+edits.push("{place}+{clip(f.text)}")
 }else{
-edits.push("{place}{s.slice(f.lo, f.hi).replace("\n", "\\n")}=>{f.text}")
+edits.push("{place}{clip(s.slice(f.lo, f.hi).replace("\n", "\\n"))}=>{clip(f.text)}")
 }
 }
 line="{line}{edits.join(" ; ")}"

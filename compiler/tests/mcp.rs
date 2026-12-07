@@ -318,6 +318,20 @@ fn tools_work_on_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file of 100,000 levels of parentheses (7.23): the `check` tool answers with one short error, not the megabytes that the cascade made.
+#[test]
+fn a_file_nested_without_end_gets_one_short_answer() {
+    let dir = common::scratch("mcp-deep");
+    let file = dir.join("deep.sq");
+    std::fs::write(&file, format!("fn main(){{\nprint({}1{})\n}}\n", "(".repeat(100_000), ")".repeat(100_000))).unwrap();
+    let p = file.to_string_lossy().replace('\\', "/");
+    let mut c = Client::start(None);
+    let (text, _) = c.tool("check", &format!("{{\"path\":{}}}", json::str(&p)));
+    assert_eq!(text.matches("E0114").count(), 1, "{}", text.chars().take(600).collect::<String>());
+    assert!(text.len() < 3000, "{} bytes", text.len());
+    c.finish();
+}
+
 /// Servers that start at the same moment (the tests of this file do) keep their files apart: each runs its own
 /// programs and gets its own answers, call after call.
 #[test]

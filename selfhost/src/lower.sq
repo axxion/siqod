@@ -147,6 +147,8 @@ pub tests:List[TestInfo]
 pub fs:Fs
 // Set when something the port does not handle yet was met.
 pub unsupported:Bool
+// Where the first instance was asked for whose type is more than `MAX_TYPE_LEVELS` deep (a generic function that calls itself with a larger type), else -1.
+pub too_deep_at:Int
 // `--target wasm`: no SIMD vectors (`Int.simd_ok()` is false, the library's loop of bytes is compiled instead).
 pub no_simd:Bool
 // The contracts the prover has shown (6.5), by the place of their condition: the code for them has no test.
@@ -228,6 +230,29 @@ FTraitDefault(t,n)=>"T{t}.{n}"
 fn inst_key_text(k:InstKey)->Str{
 "{fn_ref_key(k.f)}|{k.subst.map(|p| "{p.0}={ty_key(p.1)}").join(";")}"
 }
+/// How deep a type or a key of an instance is written: the most `[` and `(` open at one place.
+fn type_levels(text:Str)->Int{
+var open=0
+var most=0
+for k in 0..text.byte_len(){
+let b=text.byte_at(k)
+if b==91 or b==40{
+open+=1
+if open>most{
+most=open
+}
+}else if b==93 or b==41{
+open-=1
+}
+}
+most
+}
+/// The deepest type a generic function may be instantiated with: written types stop far below it, a recursion that grows the type does not stop.
+const MAX_TYPE_LEVELS=160
+/// The refusal of a program whose instances do not end (E0114), at the place that asked for the first one that is too deep.
+fn too_deep_error(at:Int)->diag.Diag{
+diag.error("E0114",at,at+1,"this generic function is instantiated with ever larger types (more than {MAX_TYPE_LEVELS} levels deep): a call that gives a function a larger type than it has itself, as `f[List[T]]` inside `f[T]`, makes an endless chain of instances")
+}
 fn sort_subst(m:Map[Str,types.Ty])->List[(Str,types.Ty)]{
 var names=m.keys().sorted()
 var out:List[(Str,types.Ty)]=[]
@@ -291,7 +316,7 @@ Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),va
 }
 pub fn new_lw(ck:typeck.Ck)->Lw{
 let unit=types.Ty.TUnit
-Lw{ck:ck,contracts:true,funcs:[],main:none,exports:[],marks:[],instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],tests:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false,no_simd:false,proved:Map.new(),os_windows:false,os_macos:false,os_linux:false,cover_all:false,prove_all:false,noalloc_closures:[],src:"",parts:[],cap_at:-1,cap:[],dyn_types:Map.new(),dyn_adt:Map.new(),dyn_fns:[],dyn_fn_at:Map.new()}
+Lw{ck:ck,contracts:true,funcs:[],main:none,exports:[],marks:[],instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],tests:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false,too_deep_at:-1,no_simd:false,proved:Map.new(),os_windows:false,os_macos:false,os_linux:false,cover_all:false,prove_all:false,noalloc_closures:[],src:"",parts:[],cap_at:-1,cap:[],dyn_types:Map.new(),dyn_adt:Map.new(),dyn_fns:[],dyn_fn_at:Map.new()}
 }
 // Expressions nested in `e`, pre-order (`ast.walk`).
 fn walk(e:ast.Expr,acc:List[ast.Expr])->List[ast.Expr]{
@@ -599,6 +624,14 @@ none=>{}
 let id=self.reserve("")
 let _p=self.instances.insert(text,id)
 let _q=self.inst_keys.insert(id,key)
+if type_levels(text)>MAX_TYPE_LEVELS{
+// `f[List[T]]` inside `f[T]` asks for an instance of a larger type for each one it makes: stop at the first that is too deep, as a call
+// to an empty function, and the program is refused when the queue is empty (E0114).
+if self.too_deep_at<0{
+self.too_deep_at=self.fs.f.pos
+}
+return id
+}
 self.queue.push((id,key))
 id
 }
@@ -6416,6 +6449,9 @@ lw.src=src
 lw.noalloc_closures=bounded
 lw.prove_all=true
 lw.lower_program()
+if lw.too_deep_at>=0{
+return []
+}
 var funcs=lw.funcs
 if not funcs.any(|f|f.marks.any(|m|m.0=="noalloc"or m.0.starts_with("noalloc_block:"))){
 return []
@@ -6574,6 +6610,10 @@ if passes&opt.KEEPC==0{
 lw.proved=contracts.proved_set(c.contracts)
 }
 lw.lower_program()
+if lw.too_deep_at>=0{
+mine.push(too_deep_error(lw.too_deep_at))
+return err(diag.sorted(mine))
+}
 var funcs=lw.funcs
 let verifying=passes&opt.VERIFY!=0
 var found:List[Str]=[]
