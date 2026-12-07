@@ -32,6 +32,13 @@ pub offset:Int
 pub abbrev:Str
 pub dst:Bool
 }
+/// A leap second a TZif file lists: from the instant `at` (Unix seconds, the UTC midnight after the inserted second) the
+/// file's own count of seconds is `total` ahead of Unix time (the count of leap seconds so far).
+@derive(Eq,Show)
+pub struct Leap{
+pub at:Int
+pub total:Int
+}
 /// An instant (`millis` since 1970-01-01T00:00:00Z) with the offset it is shown at: an RFC 3339 timestamp.
 @derive(Eq,Show)
 pub struct Stamp{
@@ -476,6 +483,7 @@ dsts:List[Bool]
 abbrs:List[Str]
 before:Int
 rule:Opt[tz.Posix]
+leaps:List[tz.Leap]
 }
 // The integer of `size` (4 or 8) big-endian bytes at `at`, signed.
 fn be(data:Bytes,at:Int,size:Int)->Int{
@@ -581,6 +589,40 @@ none=>return err("an abbreviation of the TZif file is not text")
 offs.push(off)
 dsts.push(dst==1)
 }
+// The leap seconds: the file's time of each, the count so far, in order, the count changing by one at a time.
+let lp=ch+charcnt
+var leaps:List[tz.Leap]=[]
+var occurs:List[Int]=[]
+var totals:List[Int]=[]
+var prev=0
+for i in 0..c[2]{
+let occur=tz.be(data,lp+i*(size+4),size)
+let total=tz.be(data,lp+i*(size+4)+size,4)
+if i>0 and occur<=occurs[i-1]{
+return err("the leap seconds of the TZif file are not in order")
+}
+if total<-1000 or total>1000 or(i>0 and(total-prev>1 or total-prev<-1)){
+return err("a leap second correction of the TZif file is out of range")
+}
+if i==0 or total!=prev{
+leaps.push(tz.Leap{at:occur-prev,total:total})
+}
+occurs.push(occur)
+totals.push(total)
+prev=total
+}
+if occurs.len()>0{
+// A file with leap seconds counts them in its times: change them to Unix time.
+var j=0
+var corr=0
+for i in 0..timecnt{
+while j<occurs.len()and occurs[j]<=times[i]{
+corr=totals[j]
+j+=1
+}
+times.set(i,times[i]-corr)
+}
+}
 var before=0
 for j in 0..typecnt{
 if not dsts[j]{
@@ -603,7 +645,7 @@ none=>return err("the footer of the TZif file is not text")
 }
 }
 }
-ok(tz.Zone{name:name,since:-62135596800,eras:[],rules:[],ends:[],file:some(tz.Tzif{times:times,kinds:kinds,offs:offs,dsts:dsts,abbrs:abbrs,before:before,rule:rule})})
+ok(tz.Zone{name:name,since:-62135596800,eras:[],rules:[],ends:[],file:some(tz.Tzif{times:times,kinds:kinds,offs:offs,dsts:dsts,abbrs:abbrs,before:before,rule:rule,leaps:leaps})})
 }
 fn pz_num(s:Str,mut pos:Int,digits:Int)->Res[Int,Str]{
 var v=0
@@ -879,6 +921,92 @@ return tz.load(name,path)
 }
 err("no zone `{name}` in {dirs.join(", ")}")
 }
+/// The names of the zones the databases in `dirs` hold (`tz.system_dirs()` for the machine's), sorted, each once: the files that begin
+/// with `TZif`, in the directories of `dirs` and below them, but not `posix/` and `right/` (the same zones again), `localtime`,
+/// `posixrules` and names with a dot (`zone.tab`, `tzdata.zi`, `leap-seconds.list`). A directory that is not there holds none.
+pub fn zones_in(dirs:List[Str])->List[Str]!fs{
+var out:List[Str]=[]
+for dir in dirs{
+for name in tz.zone_files(dir,"",0){
+if not out.contains(name){
+out.push(name)
+}
+}
+}
+out.sorted()
+}
+fn zone_files(dir:Str,prefix:Str,depth:Int)->List[Str]!fs{
+var out:List[Str]=[]
+if depth>5{
+return out
+}
+let names=match fs.list_dir(if prefix==""{dir}else{"{dir}/{prefix}"}){
+ok(v)=>v
+err(_)=>return out
+}
+for n in names{
+if n.contains(".")or n.starts_with("+")or(depth==0 and(n=="posix"or n=="right"or n=="localtime"or n=="posixrules")){
+continue
+}
+let rel=if prefix==""{n}else{"{prefix}/{n}"}
+let path="{dir}/{rel}"
+match fs.list_dir(path){
+ok(_)=>{
+for sub in tz.zone_files(dir,rel,depth+1){
+out.push(sub)
+}
+}
+err(_)=>match fs.read_bytes(path){
+ok(b)=>{
+if b.len()>=44 and b[0]==84 and b[1]==90 and b[2]==105 and b[3]==102{
+out.push(rel)
+}
+}
+err(_)=>{}
+}
+}
+}
+out
+}
+/// The version of the database in the first of `dirs` that says (`2026f`): the first line of its `tzdata.zi` (`# version 2026f`), or
+/// its file `+VERSION` or `version`. `none` for a directory with none of them or a first line that is not a version (a year and letters).
+pub fn db_version(dirs:List[Str])->Opt[Str]!fs{
+for dir in dirs{
+for file in["tzdata.zi","+VERSION","version"]{
+match fs.read_text("{dir}/{file}"){
+ok(text)=>{
+var line=text.split("\n")[0].trim()
+if line.starts_with("# version "){
+line=line.byte_slice(10,line.byte_len()).trim()
+}
+if tz.is_version(line){
+return some(line)
+}
+}
+err(_)=>{}
+}
+}
+}
+none
+}
+// A year and one or more lower-case letters: `2026f`, `1996a`.
+fn is_version(s:Str)->Bool{
+let n=s.byte_len()
+if n<5{
+return false
+}
+for i in 0..4{
+if s.byte_at(i)<48 or s.byte_at(i)>57{
+return false
+}
+}
+for i in 4..n{
+if s.byte_at(i)<97 or s.byte_at(i)>122{
+return false
+}
+}
+true
+}
 /// The names of the zones in the table, sorted.
 pub fn names()->List[Str]{
 var out:List[Str]=[]
@@ -1071,7 +1199,7 @@ tz.windows_table().map(|l|l.split("|")[0])
 /// every year, with no history before or after.
 pub fn from_posix(name:Str,rule:Str)->Res[tz.Zone,Str]{
 let p=tz.parse_posix(rule)?
-ok(tz.Zone{name:name,since:-62135596800,eras:[],rules:[],ends:[],file:some(tz.Tzif{times:[],kinds:[],offs:[p.std_off],dsts:[false],abbrs:[p.std_abbr],before:0,rule:some(p)})})
+ok(tz.Zone{name:name,since:-62135596800,eras:[],rules:[],ends:[],file:some(tz.Tzif{times:[],kinds:[],offs:[p.std_off],dsts:[false],abbrs:[p.std_abbr],before:0,rule:some(p),leaps:[]})})
 }
 /// The name of a zone from a path into a zone database (the target of the link `/etc/localtime`):
 /// `/usr/share/zoneinfo/Europe/Paris` and `/var/db/timezone/zoneinfo/Europe/Paris` are `Europe/Paris`; a `posix/` or
@@ -1324,6 +1452,15 @@ self.name
 /// before it the first era's rules are used as they are and the answers can be wrong.
 pub fn exact_since(self)->Int{
 self.since
+}
+/// The leap seconds the zone's TZif file lists (a "right" file such as `right/Europe/Paris`), oldest first; empty for a file without a
+/// table and for every zone that is not read from a file. The times of such a file count the leap seconds; they are read as Unix time
+/// (the count taken out), so the answers are those of the same zone without the table.
+pub fn leaps(self)->List[tz.Leap]{
+match self.file{
+some(f)=>f.leaps
+none=>[]
+}
 }
 /// Whether the zone has one offset for ever.
 pub fn is_fixed(self)->Bool{

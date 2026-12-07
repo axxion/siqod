@@ -9,7 +9,9 @@ from those: `v1` (a version 1 file: 32-bit times, no footer), `nofooter` (a vers
 import os
 import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 
 SLIM = [
     "America/New_York", "America/St_Johns", "America/Sao_Paulo", "America/Santiago", "America/Nuuk", "Europe/London", "Europe/Dublin",
@@ -47,6 +49,20 @@ def put(rel, data):
         f.write(data)
 
 
+RIGHT = ["UTC", "Europe/Paris", "America/New_York", "Asia/Kolkata"]
+
+
+def zic_files(src):
+    """`plain/` and `right/`: the same zones written by one `zic` run (`-b fat`) without and with the leap seconds (`-L leapseconds`), so that
+    the test can compare the two (the right file's times count the leap seconds, the plain file's do not)."""
+    for kind, extra in (("plain", []), ("right", ["-L", os.path.join(src, "leapseconds")])):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["zic", "-b", "fat"] + extra + ["-d", tmp, os.path.join(src, "tzdata.zi")], check=True)
+            for name in RIGHT:
+                with open(os.path.join(tmp, *name.split("/")), "rb") as f:
+                    put(kind + "/" + name, f.read())
+
+
 def main():
     fat = "/usr/share/zoneinfo"
     if "--fat" in sys.argv:
@@ -66,6 +82,11 @@ def main():
             put("synthetic/nofooter", empty_footer(f.read()))
     else:
         sys.stderr.write("no system zoneinfo at %s: fat files and v1 left out\n" % fat)
+    if shutil.which("zic") and os.path.exists(os.path.join(fat, "leapseconds")) and os.path.exists(os.path.join(fat, "tzdata.zi")):
+        zic_files(fat)
+    else:
+        sys.stderr.write("no zic, leapseconds or tzdata.zi in %s: plain/ and right/ left out
+" % fat)
     print("wrote", sum(len(fs) for _, _, fs in os.walk(OUT)), "files")
 
 
