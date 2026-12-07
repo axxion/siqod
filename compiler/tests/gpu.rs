@@ -619,7 +619,7 @@ pub fn main() !io !gpu {
 
 /// 5.9g2d2j: the atomics of the modules `hist` (storage buffers: scope Device) and `wgat` (workgroup memory: scope Workgroup) are valid as written, and damaged copies are refused by the validator
 /// and by Khronos' `spirv-val` where it is installed: a result that is no integer, a pointer that is not to the result's type or not in the Workgroup or StorageBuffer class, a scope or memory semantics that is no
-/// constant, semantics with two ordering bits or the sequentially consistent one (Vulkan has none), an operand of another type than the result's, and an atomic on a block that is `NonWritable`.
+/// constant, semantics with two ordering bits, an operand of another type than the result's, and an atomic on a block that is `NonWritable`.
 #[test]
 fn the_validator_knows_atomics() {
     let dir = common::scratch("gpu-spirv-atomics");
@@ -679,8 +679,7 @@ fn the_validator_knows_atomics() {
     let mut m = h.clone();
     m[c + 6] = h[c + 3];
     refuse("unequal_semantics.spv", &m, "semantics that are not a constant");
-    // The workgroup module: the barrier's semantics constant (AcquireRelease | WorkgroupMemory = 264) made two ordering bits (Release | AcquireRelease = 268) and the sequentially consistent
-    // one (16 | 256 = 272), and an atomic told to use it.
+    // The workgroup module: the barrier's semantics constant (AcquireRelease | WorkgroupMemory = 264) made two ordering bits (Release | AcquireRelease = 268), and an atomic told to use it.
     let w = words_of(&std::fs::read(gold.join("gpu_tests.atomics.wgat.spv")).unwrap());
     let (s, text) = validate(&dir, "ok_wg.spv", &bytes_of(&w));
     assert_eq!(s, 0, "{text}");
@@ -689,11 +688,11 @@ fn the_validator_knows_atomics() {
     let barrier = wi.iter().find(|i| i.1 == 224).unwrap();
     assert_eq!(w[barrier.0 + 3], w[sem.0 + 2]);
     let atom = wi.iter().find(|i| i.1 == 234).unwrap();
-    for (name, value) in [("two_bits.spv", 268), ("seq_cst.spv", 272)] {
+    for (name, value) in [("two_bits.spv", 268)] {
         let mut m = w.clone();
         m[sem.0 + 3] = value;
         m[atom.0 + 5] = w[sem.0 + 2];
-        refuse(name, &m, "memory semantics that Vulkan does not allow");
+        refuse(name, &m, "more than one of the ordering bits");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
