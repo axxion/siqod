@@ -319,6 +319,9 @@ group:Int
 pat_depth:Int
 gen_names:List[Str]
 gen_starts:List[Int]
+// The strings of the program that are one piece of text shaped like a name (`"n"`): where each stands and its text. An unused
+// binding of that name was probably meant to be interpolated (W0001).
+name_lits:List[(Int,Int,Str)]
 in_self_method:Bool
 in_impl:Bool
 loop_depth:Int
@@ -573,6 +576,25 @@ self.pop_generics()
 }
 Impl(i)=>{
 self.push_generics(i.generics)
+// `impl Queue[T]` without `impl[T]`: one error that says so, and the names count as parameters for the rest of the impl.
+let undeclared=self.undeclared_params(i)
+if not undeclared.is_empty(){
+self.gen_starts.push(self.gen_names.len())
+var names=""
+for u in undeclared{
+names="{names}{if names.is_empty(){""}else{", "}}{u.name}"
+self.gen_names.push(u.name)
+}
+let first=undeclared[0]
+var d=diag.error("E0202",first.span.lo,first.span.hi,"unknown type `{first.name}`: an impl of a generic type declares its parameters, write `impl[{names}]` before the type")
+d.note("`impl[T] Queue[T] \{ ... \}`: the parameters are repeated after `impl` (with their bounds: `impl[K: Ord, V] Lru[K, V]`)")
+if undeclared.len()==1 and first.name.byte_len()<=2{
+d.fix(item.span.lo+4,item.span.lo+4,"[{names}]")
+}else{
+d.guess_fix(item.span.lo+4,item.span.lo+4,"[{names}]")
+}
+self.findings.push(d)
+}
 match i.trait_{
 some(t)=>self.ty(t)
 none=>{}
@@ -584,6 +606,9 @@ for it in i.items{
 self.member(it)
 }
 self.in_impl=saved
+if not undeclared.is_empty(){
+self.pop_generics()
+}
 self.pop_generics()
 }
 Const(c)=>{
@@ -772,6 +797,50 @@ self.findings.push(d)
 }
 }
 // -------------------------------------------------------- types
+// The names in the type arguments of an impl target (and of its trait) that nothing declares, when the impl has no parameters of its own:
+// each once, in the order they stand.
+fn undeclared_params(self,i:ast.ImplDecl)->List[ast.Ident]{
+var out:List[ast.Ident]=[]
+if not i.generics.is_empty()or self.in_std{
+return out
+}
+var tys:List[ast.Type]=[i.target]
+match i.trait_{
+some(t)=>tys.push(t)
+none=>{}
+}
+for t in tys{
+match t.kind{
+Path{args,..}=>{
+for a in args{
+match a{
+TypeArgType(x)=>{
+match x.kind{
+Path{path,args}=>{
+if path.len()==1 and args.is_empty()and is_upper_byte(path[0].name.byte_at(0))and not self.is_generic(path[0].name)and not builtin_types().contains(path[0].name)and self.items.get(path[0].name).is_none()and path[0].name!="Unit"{
+var seen=false
+for o in out{
+if o.name==path[0].name{
+seen=true
+}
+}
+if not seen{
+out.push(path[0])
+}
+}
+}
+_=>{}
+}
+}
+TypeArgConst(_)=>{}
+}
+}
+}
+_=>{}
+}
+}
+out
+}
 fn lookup_type_name(mut self,name:Str,span:ast.Span){
 if self.is_generic(name)or builtin_types().contains(name){
 return
@@ -1020,8 +1089,24 @@ for k in start..self.names.len(){
 let l=self.locals[self.names[k].1]
 if not l.used{
 var d=diag.warning("W0001",l.lo,l.lo+l.name.byte_len(),"unused binding `{l.name}`")
+// A string after a bound pattern name that is just the name (`Num(n) => "n"`): the value was meant, `"{n}"`. (A plain `let` is left alone:
+// a text of that name may be anything.)
+var lit=-1
+for j in 0..self.name_lits.len(){
+if self.name_lits[j].0>l.lo and self.name_lits[j].2==l.name{
+lit=j
+break
+}
+}
+if lit>=0 and l.kw<0 and not l.name.starts_with("_"){
+let at=self.name_lits[lit]
+d.guess_fix(at.0,at.1,"\"\{{l.name}\}\"")
+d.note("the text `\"{l.name}\"` at this place is the name itself: write `\"\{{l.name}\}\"` to print the value of `{l.name}`")
+d.note("or, if the binding is meant to stay unused, prefix it with `_` or remove it")
+}else{
 d.fix(l.lo,l.lo+l.name.byte_len(),"_{l.name}")
 d.note("prefix with `_` to mark it intentionally unused, or remove it")
+}
 self.findings.push(d)
 }
 }
@@ -1319,6 +1404,16 @@ BoolLit(_)=>{}
 Unit=>{}
 Error=>{}
 StrLit(parts)=>{
+if parts.len()==1 and not self.in_std{
+match parts[0]{
+PartText(t)=>{
+if t.byte_len()>0 and t.byte_len()<=40 and(is_lower_byte(t.byte_at(0))or t.byte_at(0)==95){
+self.name_lits.push((e.span.lo,e.span.hi,t))
+}
+}
+PartExpr(_)=>{}
+}
+}
 for p in parts{
 match p{
 PartExpr(x)=>self.expr(x)
@@ -1629,6 +1724,7 @@ group:no_group(),
 pat_depth:0,
 gen_names:[],
 gen_starts:[],
+name_lits:[],
 in_self_method:false,
 in_impl:false,
 loop_depth:0,

@@ -24,7 +24,7 @@ SNAKE CASE
 ```
 
 ```
-Str:  len() is_empty() contains(s) upper() lower() trim() split(sep)->List[Str] lines()->List[Str] chars()->List[Char] rev() swapcase() int() parse_int()->Opt
+Str:  len() (characters; `byte_len()` is the bytes: `"h\u{e9}llo".len()` is 5, its `byte_len()` 6; `s.chars().len()` also counts characters, `find`, `s[a..b]` and `chars()` too; the offsets of `std.regex` are bytes) is_empty() contains(s) upper() lower() trim() split(sep)->List[Str] lines()->List[Str] chars()->List[Char] rev() swapcase() int() parse_int()->Opt
       int_or(d) parse_float()->Opt float_or(d) starts_with(s) ends_with(s) replace(from,to) repeat(n) find(s)->Opt[Int] s[a..b] to_bytes()
 Char: is_digit() is_alpha() is_space() is_upper() is_lower() upper() lower() swapcase() digit()->Int code()->Int Char.from_code(n)->Char Char.try_from_code(n)->Opt[Char]
 ```

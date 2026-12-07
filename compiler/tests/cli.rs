@@ -485,6 +485,136 @@ fn api_ctx_and_query_answer_what_was_recorded() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `siq api std.MODULE` prints the methods of the public types of the module (its `impl` blocks) as it prints its functions, and
+/// those a module adds to a type of the language.
+#[test]
+fn api_of_a_library_module_prints_the_methods_of_its_types() {
+    let dir = scratch("api_methods");
+    for (module, wanted) in [
+        ("regex", vec!["impl regex.Regex {", "pub fn find(self,text:Str)->Opt[regex.Match]", "pub fn find_all(self,text:Str)->List[regex.Match]", "pub fn replace(self,text:Str,with_text:Str)->Str"]),
+        ("net", vec!["impl net.Conn {", "pub fn read_line(", "impl net.Listener {", "pub fn accept(", "pub fn port("]),
+        ("http", vec!["impl http.Server {", "pub fn next[e](", "pub fn serve[e](", "impl http.Response {", "pub fn text("]),
+        ("task", vec!["impl task.Scope {", "pub fn spawn[T:Send,e](", "impl[T]task.Channel[T] {", "pub fn send(", "impl[T:Send]List[T] {"]),
+        ("deque", vec!["impl[T]deque.Deque[T] {", "pub fn push_back("]),
+    ] {
+        let o = siq(&dir, &["api", &format!("std.{module}")]);
+        assert_eq!(o.status, 0, "{module}: {}", o.stderr);
+        for w in wanted {
+            assert!(o.stdout.contains(w), "`siq api std.{module}` lacks `{w}`:
+{}", o.stdout);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `siq fix` applies the patches of E0110 (angle brackets, also nested, and in a declaration), E0202 (`impl[T]`), E0428 (`@derive`
+/// above a type inside a `Res`) and the interpolation of W0001, and the file checks afterwards.
+#[test]
+fn fix_applies_the_first_contact_patches() {
+    let dir = scratch("first_contact_fix");
+    let cases: [(&str, &str); 4] = [
+        ("angle.sq", "fn parse(t: Str) -> Res<Int, Str> {
+    ok(1)
+}
+fn pick(x: Opt<List<Int>>) -> Int {
+    1
+}
+fn show<T>(x: T) -> Str {
+    \"x\"
+}
+fn main() {
+    print(\"{parse(\"a\").unwrap()}\")
+}
+"),
+        ("generic_impl.sq", "struct Pair[K, V] {
+    k: K
+    v: V
+}
+impl Pair[K, V] {
+    fn key(self) -> K {
+        self.k
+    }
+}
+fn main() {
+    print(\"{Pair { k: 1, v: 2 }.key()}\")
+}
+"),
+        ("derive.sq", "enum Color {
+    Red
+    Green
+}
+fn main() {
+    let r: Res[Color, Str] = ok(Color.Red)
+    print(\"{r == ok(Color.Green)}\")
+}
+"),
+        ("interp.sq", "enum Shape {
+    Num(Int)
+    Nothing
+}
+fn describe(s: Shape) -> Str {
+    match s {
+        Num(k) => \"k\"
+        Nothing => \"none\"
+    }
+}
+fn main() {
+    print(describe(Num(2)))
+}
+"),
+    ];
+    for (name, body) in cases {
+        std::fs::write(dir.join(name), body).unwrap();
+        let o = siq(&dir, &["fix", "--all", name]);
+        assert_eq!(o.status, 0, "{name}: {}{}", o.stdout, o.stderr);
+        let c = siq(&dir, &["check", name]);
+        assert_eq!(c.status, 0, "{name} after fix: {}{}", c.stdout, c.stderr);
+        assert!(!c.stderr.contains("warning") && !c.stdout.contains("warning"), "{name} after fix: {}{}", c.stdout, c.stderr);
+    }
+    let angle = std::fs::read_to_string(dir.join("angle.sq")).unwrap();
+    assert!(angle.contains("Res[Int,Str]") && angle.contains("Opt[List[Int]]") && angle.contains("show[T]"), "{angle}");
+    let generic = std::fs::read_to_string(dir.join("generic_impl.sq")).unwrap();
+    assert!(generic.contains("impl[K,V]"), "{generic}");
+    let derive = std::fs::read_to_string(dir.join("derive.sq")).unwrap();
+    assert!(derive.contains("@derive(Eq)"), "{derive}");
+    let interp = std::fs::read_to_string(dir.join("interp.sq")).unwrap();
+    assert!(interp.contains("\"{k}\""), "{interp}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file with only warnings (`check` says ok) is formatted by `fmt`, and the warning text stays as it is written.
+#[test]
+fn fmt_formats_a_file_that_check_accepts_with_warnings() {
+    let dir = scratch("fmt_warnings");
+    let body = "fn  main( ){
+print(\"{\"+\"x\")
+print(\"a\\d\")
+print(\"{}\")
+}
+";
+    std::fs::write(dir.join("w.sq"), body).unwrap();
+    let c = siq(&dir, &["check", "w.sq"]);
+    assert_eq!(c.status, 0, "{}{}", c.stdout, c.stderr);
+    assert!(c.stderr.contains("W0012") && c.stderr.contains("W0010") && c.stderr.contains("W0013"), "{}{}", c.stdout, c.stderr);
+    let f = siq(&dir, &["fmt", "w.sq"]);
+    assert_eq!(f.status, 0, "{}{}", f.stdout, f.stderr);
+    let after = std::fs::read_to_string(dir.join("w.sq")).unwrap();
+    assert_eq!(after, "fn main(){
+print(\"{\"+\"x\")
+print(\"a\\d\")
+print(\"{}\")
+}
+");
+    let again = siq(&dir, &["fmt", "--check", "w.sq"]);
+    assert_eq!(again.status, 0, "{}{}", again.stdout, again.stderr);
+    // A file with an error is still refused.
+    std::fs::write(dir.join("e.sq"), "fn main( {
+").unwrap();
+    let e = siq(&dir, &["fmt", "e.sq"]);
+    assert_eq!(e.status, 1, "{}{}", e.stdout, e.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------- packages
 
 const GREET_TOML: &str = "[package]\nname = \"greet\"\nversion = \"1.4.2\"\nedition = \"2027\"\n";
