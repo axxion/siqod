@@ -1291,6 +1291,17 @@ fn closing_a_listener_wakes_a_waiting_accept() {
     assert_eq!(out, "accept after close failed: true\naccept before close failed: false\n");
 }
 
+/// 7.8c: `net.listen` under `net.fake` is a loopback inside the process: tasks accept, connect, read and write, with limits, ends and
+/// closed listeners, the same on the interpreter and natively.
+#[test]
+fn a_fake_network_has_listeners_and_connections_between_tasks() {
+    let out = same("net-fake-loopback", include_str!("lib/net_fake_loopback.sq"));
+    assert_eq!(
+        out,
+        "port in range true\nin use: true\necho x,echo again,true\necho y,echo again,true\nquiet read: true\nquiet accept: true\nserved 3\nclosed listener: true\nafter close: tail [] true\n"
+    );
+}
+
 /// `read_bytes` and `write_bytes`: bytes that are not UTF-8 cross a connection unchanged.
 #[test]
 fn bytes_over_the_loopback_interface() {

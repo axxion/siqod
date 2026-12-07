@@ -28,6 +28,7 @@ Outside `--sim` the program is not simulated: `sim.active()` is false, `sim.pick
 - **Randomness.** `net.sys_random` (the bytes behind keys, salts and `netplay`'s tokens) comes from the seed.
 - **The file system.** In `with fs = fs.memory() { }`: one write in eight fails and writes nothing (`fs.Err.Other(path, "simulated disk error")`, `append_text` too), one in sixteen is torn (a prefix of the data is stored and the write fails with `"simulated torn write"`), one read in sixteen is short (the first bytes of the file, no error).
 - **The network.** In `with net = net.fake(routes) { }`: one `connect` in sixteen is `Timeout`, one in sixteen `Refused`; a reply is lost (nothing to read), cut short or delivered twice, one in twelve each.
+- **Tasks over a socket.** `net.listen` under `net.fake` is a loopback inside the process: another task `connect`s to the listener (`"localhost"`, `"127.0.0.1"`, or the host it listens on) and `accept`, `read_line`, `write` and `close` work between them, in the order the seed gives the tasks. The same faults of `connect` apply; a `write` is lost with its link (a partition: that write and every later one of either end vanish, and the readers wait for their `with_timeout`, or deadlock if they set none) one in twenty-four, arrives twice one in twelve, or arrives ahead of the bytes the reader has not taken yet one in twelve. A closed end gives the other one its end after what was sent; a partitioned link gives none.
 - **Your own faults.** `sim.chance(n)` (true about once in `n`) and `sim.pick(n)` (a number below `n`) draw from the same stream, so a handler of your own, a fake of a service, fails and varies by seed too.
 
 The real file system, real sockets and the real `env` are not simulated: put them behind `fs.memory()` and `net.fake` in the test, as without `--sim`.
@@ -58,8 +59,8 @@ The example `examples/sim/race.sq`: two workers claim a job (look, wait for the 
 ## Rules
 
 - Only `test` blocks are simulated. `prop` and `fuzz` blocks run once as before (they have their own seeds).
-- `--sim` runs on the interpreter, on one thread (`--jobs` is ignored), and does not go with `--changed` or `--coverage`. Programs built natively or for wasm are never simulated: `sim.active()` is false there.
+- `--sim` runs on the interpreter, on one thread (`--jobs` and `SIQ_THREADS` change nothing; `par_map`, `par_filter`, `par_reduce` and `task.pool` run their parts on it in the seed's order), and does not go with `--changed` or `--coverage`. Programs built natively or for wasm are never simulated: `sim.active()` is false there.
 - A test must not depend on what the seed leaves open: an assertion of the exact order of tasks that nothing orders is a bug the simulation will find, as is a retry loop that gives up after one try.
-- Not simulated yet: tasks on threads (`SIQ_THREADS`, `task.pool`), `std.http` over real sockets, `proc`, `env`, TCP listeners between tasks (`net.fake` has none), partitions and clock skew between nodes; `siq test --sim` natively.
+- Not simulated yet: real threads of a built program (`SIQ_THREADS`), `std.http` over real sockets, `proc`, `env`, UDP between tasks, clock skew between nodes; `siq test --sim` natively.
 
 See also: `siq topic testing` (`test`, `prop`, `with fs = ...`), `siq topic tasks` (tasks, channels, `select`), `siq topic net`.

@@ -61,10 +61,31 @@ found=ri
 }
 }
 if found<0{
+// A listener of the network for tests (`net.listen` under `net.fake`): the connection and the one `accept` gives are two ends of a pair.
+for li in 0..f.lis.len(){
+let l=f.lis[li]
+if l.open and l.port==port and net.same_host(l.host,host){
+var client=net.pipe(-1)
+var server=net.pipe(-1)
+client.peer=f.conns.len()+1
+server.peer=f.conns.len()
+f.conns.push(client)
+f.conns.push(server)
+var l2=l
+l2.backlog.push(f.conns.len()-1)
+let waiters=l2.waiters
+l2.waiters=[]
+f.lis[li]=l2
+let made=-1000-(f.conns.len()-2)
+net.put(f)
+net.wake(waiters)
+return ok(net.Conn{fd:made,limit:0,rest:Shared.new(Bytes.of([]))})
+}
+}
 net.put(f)
 return err(net.Err.NotFound(host))
 }
-f.conns.push(net.Pipe{route:found,sent:Bytes.of([]),ready:Bytes.of([])})
+f.conns.push(net.pipe(found))
 let made=-1000-(f.conns.len()-1)
 net.put(f)
 return ok(net.Conn{fd:made,limit:0,rest:Shared.new(Bytes.of([]))})
@@ -100,8 +121,24 @@ err(last)
 /// free port).
 pub fn listen(host:Str,port:Int)->Res[net.Listener,net.Err]!net{
 if net.sys_fake()!=0{
-// A network for tests has no listeners: its routes answer.
-return err(net.Err.Unreachable)
+// A network for tests has listeners too: tasks of the program reach them (`connect` here), and nothing leaves the process.
+var f=net.taken()
+var at=port
+if at==0{
+at=f.next_port
+while net.in_use(f,at){
+at+=1
+}
+f.next_port=at+1
+}
+if net.in_use(f,at){
+net.put(f)
+return err(net.Err.InUse)
+}
+f.lis.push(net.Lis{host:host,port:at,open:true,backlog:[],waiters:[]})
+let made=-1000-(f.lis.len()-1)
+net.put(f)
+return ok(net.Listener{fd:made,limit:0})
 }
 let ip=if host==""{"0.0.0.0"}else{net.resolve(host)?[0]}
 let fd=net.sys_listen(net.sockaddr(ip,port))
@@ -135,6 +172,9 @@ ok(raw.map(net.ip_text(_)))
 impl net.Listener{
 /// The local port, useful after listening on port 0.
 pub fn port(self)->Int!net{
+if self.fd<=-1000{
+return net.fake_port(self.fd)
+}
 let w=net.sys_port(self.fd)
 ((w>>16)&255)*256+((w>>24)&255)
 }
@@ -145,6 +185,9 @@ net.Listener{fd:self.fd,limit:ms}
 /// Waits for the next connection.
 pub fn accept(self)->Res[net.Conn,net.Err]!net{
 let until=net.deadline(self.limit)
+if self.fd<=-1000{
+return net.fake_accept(self.fd,until)
+}
 loop{
 let fd=net.sys_accept(self.fd)
 if fd>=0{
@@ -158,6 +201,10 @@ net.wait(self.fd,false,until)?
 }
 /// Closes the listener; a task waiting in `accept` on it (another task of the program) wakes and gets an error.
 pub fn close(self)!net{
+if self.fd<=-1000{
+net.fake_close_listener(self.fd)
+return
+}
 net.sys_close(self.fd)
 task.sys_wake_socket(self.fd)
 }
@@ -187,8 +234,7 @@ parts.push(part)
 /// Sends all of `data`.
 pub fn write(self,data:Str)->Res[(),net.Err]!net{
 if self.fd<=-1000{
-net.fake_write(self.fd,data.to_bytes())
-return ok(())
+return net.fake_write(self.fd,data.to_bytes())
 }
 let until=net.deadline(self.limit)
 var from=0
@@ -207,7 +253,7 @@ ok(())
 /// The bytes that arrived next, as they are (`read` gives text); empty once the peer has closed its side.
 pub fn read_bytes(self)->Res[Bytes,net.Err]!net{
 if self.fd<=-1000{
-return ok(net.fake_read(self.fd))
+return net.fake_read(self.fd,net.deadline(self.limit))
 }
 let until=net.deadline(self.limit)
 loop{
@@ -263,8 +309,7 @@ self.write("{text}\n")
 /// Sends all of `data`.
 pub fn write_bytes(self,data:Bytes)->Res[(),net.Err]!net{
 if self.fd<=-1000{
-net.fake_write(self.fd,data)
-return ok(())
+return net.fake_write(self.fd,data)
 }
 let until=net.deadline(self.limit)
 var from=0
@@ -284,11 +329,15 @@ ok(())
 pub fn shutdown(self)!net{
 if self.fd>-1000{
 net.sys_shutdown(self.fd)
+}else{
+net.fake_end(self.fd,false)
 }
 }
 pub fn close(self)!net{
 if self.fd>-1000{
 net.sys_close(self.fd)
+}else{
+net.fake_end(self.fd,true)
 }
 }
 /// Whether this is a connection of a network for tests (`net.fake`): no socket, and no TLS over it.
@@ -300,10 +349,13 @@ self.fd<=-1000
 /// the block calls: `std.http` too) reach the routes and nothing else; no socket is opened. A route is
 /// `("host:port", answer)`: `answer` gets what a connection to that host and port wrote since it last read,
 /// and returns what the connection reads next (then the end, until it writes again). Other hosts are not
-/// found, and nothing can listen. `https` URLs of `std.http` go over such connections as plain text.
+/// found unless a task of the program listens there: `net.listen` is a loopback inside the process (`accept`, `connect`, reads and writes
+/// between tasks, under `siq test --sim` with faults of the seed). `https` URLs of `std.http` go over such connections as plain text.
 pub struct Fake{
 priv routes:List[net.Route]
 priv conns:List[net.Pipe]
+priv lis:List[net.Lis]
+priv next_port:Int
 }
 struct Route{
 at:Str
@@ -339,10 +391,31 @@ return(status,"")
 (status,net.text_of(raw.to_bytes()))
 }
 // A connection of a network for tests: its route, what was written since the last read, what is left to read.
+// `route` is -1 for a connection between two tasks of the program (`peer` is the other end, `inbox` what it wrote and was not read, `eof`
+// that it closed or shut down its side, `closed` that this end was closed, `cut` that the link is partitioned: what is written is lost);
+// the tasks that wait for the inbox or the end are in `waiters`.
 struct Pipe{
 route:Int
 sent:Bytes
 ready:Bytes
+peer:Int
+inbox:Bytes
+eof:Bool
+closed:Bool
+shut:Bool
+cut:Bool
+waiters:List[Int]
+}
+// A listener of the network for tests: the ends `accept` has not taken yet, and the tasks waiting in `accept`.
+struct Lis{
+host:Str
+port:Int
+open:Bool
+backlog:List[Int]
+waiters:List[Int]
+}
+fn pipe(route:Int)->net.Pipe{
+net.Pipe{route:route,sent:Bytes.of([]),ready:Bytes.of([]),peer:-1,inbox:Bytes.of([]),eof:false,closed:false,shut:false,cut:false,waiters:[]}
 }
 /// A network of the hosts the routes name (see `net.Fake`).
 pub fn fake(routes:List[(Str,|Str|->Str)])->net.Fake{
@@ -350,7 +423,7 @@ var rs:List[net.Route]=[]
 for r in routes{
 rs.push(net.Route{at:r.0,answer:r.1})
 }
-net.Fake{routes:rs,conns:[]}
+net.Fake{routes:rs,conns:[],lis:[],next_port:49152}
 }
 /// What `with net = network { }` holds while its block runs: what was in the place of the network before.
 pub struct Installed{
@@ -381,31 +454,139 @@ net.sys_unbox(w)
 fn put(f:net.Fake){
 net.sys_set_fake(net.sys_box(f))
 }
-fn fake_write(fd:Int,data:Bytes){
+// Bytes written to a connection of the network for tests. A route's connection keeps them for the answer; the end of a pair
+// puts them in the other end's inbox and wakes the tasks that wait there.
+fn fake_write(fd:Int,data:Bytes)->Res[(),net.Err]!net{
 if net.sys_fake()==0{
-return
-}
-var f=net.taken()
-let k=-1000-fd
-if k<f.conns.len(){
-var p=f.conns[k]
-p.sent=p.sent.plus(data)
-f.conns[k]=p
-}
-net.put(f)
-}
-// What the connection reads next: the route's answer to what was written, once; then the end.
-fn fake_read(fd:Int)->Bytes{
-if net.sys_fake()==0{
-return Bytes.of([])
+return ok(())
 }
 var f=net.taken()
 let k=-1000-fd
 if k>=f.conns.len(){
 net.put(f)
-return Bytes.of([])
+return ok(())
 }
 var p=f.conns[k]
+if p.route>=0{
+p.sent=p.sent.plus(data)
+f.conns[k]=p
+net.put(f)
+return ok(())
+}
+let q=p.peer
+if p.closed or p.shut or f.conns[q].closed{
+net.put(f)
+return err(net.Err.Reset)
+}
+if p.cut{
+net.put(f)
+return ok(())
+}
+// Under `siq test --sim` a write may find the link partitioned (one in twenty-four: this and every later write of either end is lost and
+// the readers wait), arrive twice (one in twelve) or arrive ahead of the bytes the reader has not taken yet (one in twelve).
+if sim.chance(24){
+p.cut=true
+var far=f.conns[q]
+far.cut=true
+f.conns[k]=p
+f.conns[q]=far
+net.put(f)
+return ok(())
+}
+var other=f.conns[q]
+if sim.chance(12)and not other.inbox.is_empty(){
+other.inbox=data.plus(other.inbox)
+}else{
+other.inbox=other.inbox.plus(data)
+}
+if sim.chance(12){
+other.inbox=other.inbox.plus(data)
+}
+let waiters=other.waiters
+other.waiters=[]
+f.conns[q]=other
+net.put(f)
+net.wake(waiters)
+ok(())
+}
+// The end of a pair is closed (`close`) or its side shut (`shutdown`): the other end reads the end once its inbox is empty.
+fn fake_end(fd:Int,close:Bool)!net{
+if net.sys_fake()==0{
+return
+}
+var f=net.taken()
+let k=-1000-fd
+if k>=f.conns.len()or f.conns[k].route>=0{
+net.put(f)
+return
+}
+var p=f.conns[k]
+if close{
+p.closed=true
+}else{
+p.shut=true
+}
+let q=p.peer
+var other=f.conns[q]
+var waiters:List[Int]=[]
+// A partitioned link carries no end either: the other end keeps waiting.
+if not p.cut{
+other.eof=true
+waiters=other.waiters
+other.waiters=[]
+}
+if close{
+waiters=waiters+p.waiters
+p.waiters=[]
+}
+f.conns[k]=p
+f.conns[q]=other
+net.put(f)
+net.wake(waiters)
+}
+// What the connection reads next. A route's: the answer to what was written, once; then the end. The end of a pair: what the other
+// end wrote (up to 16000 bytes), waiting for some until `until` (`Timeout`; 0: no limit); the end once the other end closed its side.
+fn fake_read(fd:Int,until:Int)->Res[Bytes,net.Err]!net{
+if net.sys_fake()==0{
+return ok(Bytes.of([]))
+}
+loop{
+var f=net.taken()
+let k=-1000-fd
+if k>=f.conns.len(){
+net.put(f)
+return ok(Bytes.of([]))
+}
+var p=f.conns[k]
+if p.route<0{
+if p.closed{
+net.put(f)
+return err(net.Err.Reset)
+}
+if not p.inbox.is_empty(){
+let n=if p.inbox.len()>16000{16000}else{p.inbox.len()}
+let out=p.inbox[0..n]
+p.inbox=p.inbox[n..p.inbox.len()]
+f.conns[k]=p
+net.put(f)
+return ok(out)
+}
+if p.eof{
+net.put(f)
+return ok(Bytes.of([]))
+}
+if until>0 and task.sys_now()>=until{
+net.put(f)
+return err(net.Err.Timeout)
+}
+let me=task.sys_task_id()
+p.waiters.push(me)
+f.conns[k]=p
+net.put(f)
+net.park(until)
+net.forget_reader(k,me)
+continue
+}
 if p.ready.is_empty()and not p.sent.is_empty(){
 let ask=f.routes[p.route].answer
 let said=p.sent.text().unwrap_or("")
@@ -428,7 +609,125 @@ let out=p.ready
 p.ready=Bytes.of([])
 f.conns[k]=p
 net.put(f)
-out
+return ok(out)
+}
+}
+// Tasks that wait on something of the network for tests are made ready (one that is not parked is left alone).
+fn wake(waiters:List[Int]){
+for t in waiters{
+task.sys_unpark(t)
+}
+}
+// The running task waits until another task wakes it (`wake`) or the time `until` (0: none) comes.
+fn park(until:Int)!net{
+task.sys_park(until)
+net.sys_yield()
+task.sys_parked_dead()
+}
+// A task that came back from a wait takes itself off the waiters of the connection (a timer may have woken it).
+fn forget_reader(k:Int,me:Int){
+var f=net.taken()
+if k<f.conns.len(){
+var p=f.conns[k]
+p.waiters=p.waiters.filter(|t|t!=me)
+f.conns[k]=p
+}
+net.put(f)
+}
+fn forget_acceptor(k:Int,me:Int){
+var f=net.taken()
+if k<f.lis.len(){
+var l=f.lis[k]
+l.waiters=l.waiters.filter(|t|t!=me)
+f.lis[k]=l
+}
+net.put(f)
+}
+// The same address: a listener on `""` or an unspecified address takes every host, the loopback names are one host.
+fn same_host(listening:Str,host:Str)->Bool{
+if listening==host or listening==""or listening=="0.0.0.0"or listening=="::"{
+return true
+}
+let loops=["localhost","127.0.0.1","::1"]
+loops.contains(listening)and loops.contains(host)
+}
+fn in_use(f:net.Fake,port:Int)->Bool{
+for l in f.lis{
+if l.open and l.port==port{
+return true
+}
+}
+false
+}
+fn fake_port(fd:Int)->Int{
+var f=net.taken()
+let k=-1000-fd
+let at=if k<f.lis.len(){f.lis[k].port}else{0}
+net.put(f)
+at
+}
+fn fake_accept(fd:Int,until:Int)->Res[net.Conn,net.Err]!net{
+loop{
+var f=net.taken()
+let k=-1000-fd
+if k>=f.lis.len(){
+net.put(f)
+return err(net.Err.Reset)
+}
+var l=f.lis[k]
+if not l.backlog.is_empty(){
+let s=l.backlog[0]
+l.backlog=l.backlog.drop(1)
+f.lis[k]=l
+net.put(f)
+return ok(net.Conn{fd:-1000-s,limit:0,rest:Shared.new(Bytes.of([]))})
+}
+if not l.open{
+net.put(f)
+return err(net.Err.Reset)
+}
+if until>0 and task.sys_now()>=until{
+net.put(f)
+return err(net.Err.Timeout)
+}
+let me=task.sys_task_id()
+l.waiters.push(me)
+f.lis[k]=l
+net.put(f)
+net.park(until)
+net.forget_acceptor(k,me)
+}
+}
+fn fake_close_listener(fd:Int)!net{
+if net.sys_fake()==0{
+return
+}
+var f=net.taken()
+let k=-1000-fd
+if k>=f.lis.len(){
+net.put(f)
+return
+}
+var l=f.lis[k]
+l.open=false
+var waiters=l.waiters
+l.waiters=[]
+// The ends nobody accepted are closed: their other ends read the end.
+for s in l.backlog{
+var server=f.conns[s]
+server.closed=true
+let ci=server.peer
+var client=f.conns[ci]
+client.eof=true
+waiters=waiters+client.waiters
+client.waiters=[]
+f.conns[s]=server
+f.conns[ci]=client
+}
+l.backlog=[]
+f.lis[k]=l
+net.put(f)
+net.wake(waiters)
 }
 // Waits until `fd` can be read (or written), or has failed, or the time `until` (0: none) has
 // come: other tasks run meanwhile. `Timeout` once that time has passed.
