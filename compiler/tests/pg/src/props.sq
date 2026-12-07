@@ -1,0 +1,693 @@
+// What `std.pg` promises, on the protocol core alone (`siq test src/props.sq`): messages made by hand, the ways a server can break
+// the protocol, the decoders of every type, the dates, URLs and the error kinds. The conversations with a real server are in `core_replay.sq`.
+use std.pg
+fn b16(n:Int)->List[Int]{
+[(n>>8)&255,n&255]
+}
+fn b32(n:Int)->List[Int]{
+[(n>>24)&255,(n>>16)&255,(n>>8)&255,n&255]
+}
+fn cs(s:Str)->List[Int]{
+s.to_bytes().to_list()+[0]
+}
+// A message of the server.
+fn m(tag:Int,body:List[Int])->Bytes{
+Bytes.of([tag]+b32(body.len()+4)+body)
+}
+fn auth(code:Int,extra:List[Int])->Bytes{
+m(82,b32(code)+extra)
+}
+fn ready()->Bytes{
+m(90,[73])
+}
+fn rowdesc(cols:List[(Str,Int,Int)])->Bytes{
+var body=b16(cols.len())
+for(name,oid,fmt)in cols{
+body=body+cs(name)+b32(0)+b16(0)+b32(oid)+b16(-1&65535)+b32(-1&4294967295)+b16(fmt)
+}
+m(84,body)
+}
+fn datarow(fields:List[Opt[Bytes]])->Bytes{
+var body=b16(fields.len())
+for f in fields{
+match f{
+some(b)=>{
+body=body+b32(b.len())+b.to_list()
+}
+none=>{
+body=body+b32(-1&4294967295)
+}
+}
+}
+m(68,body)
+}
+fn done(tag:Str)->Bytes{
+m(67,cs(tag))
+}
+fn error(code:Str,text:Str)->Bytes{
+m(69,[83]+cs("ERROR")+[67]+cs(code)+[77]+cs(text)+[0])
+}
+fn opts()->pg.Options{
+var o=pg.options()
+o.user="u"
+o.password="secret"
+o.nonce=Bytes.of([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18])
+o
+}
+// A core that has started and been let in without a password.
+fn idle()->pg.Core{
+var c=pg.core(opts(),opts().nonce)
+c.start()
+let _first=c.take()
+c.feed(Bytes.join_all([auth(0,[]),m(83,cs("server_version")+cs("16.1")),m(75,b32(77)+b32(99)),ready()]))
+match c.finish(){
+some(ok(sets))=>{
+assert sets.is_empty()
+}
+_=>panic("the startup did not end")
+}
+c
+}
+fn ended(c:pg.Core)->Str{
+var core=c
+match core.finish(){
+some(ok(sets))=>"ok {sets.len()}"
+some(err(pg.Err.Auth(s)))=>"auth {s}"
+some(err(pg.Err.Proto(s)))=>"proto {s}"
+some(err(pg.Err.Param(s)))=>"param {s}"
+some(err(pg.Err.Server(d)))=>"server {d.code}"
+some(err(pg.Err.Closed))=>"closed"
+some(err(_))=>"other"
+none=>"waiting"
+}
+}
+fn started(allow:Bool)->pg.Core{
+var o=opts()
+o.allow_cleartext=allow
+var c=pg.core(o,o.nonce)
+c.start()
+let _first=c.take()
+c
+}
+// The result of the first statement of a simple query that the server answers with `reply`.
+fn answer(reply:List[Bytes])->(Str,List[pg.Rows]){
+var c=idle()
+match c.query("select"){
+ok(_)=>{}
+err(_)=>panic("query refused")
+}
+let _q=c.take()
+c.feed(Bytes.join_all(reply))
+match c.finish(){
+some(ok(sets))=>("ok",sets)
+some(err(pg.Err.Proto(s)))=>("proto {s}",[])
+some(err(pg.Err.Server(d)))=>("server {d.code}",[])
+some(err(_))=>("other",[])
+none=>("waiting",[])
+}
+}
+fn one_value(oid:Int,fmt:Int,raw:Bytes)->Str{
+let(what,sets)=answer([rowdesc([("c",oid,fmt)]),datarow([some(raw)]),done("SELECT 1"),ready()])
+if what!="ok"{
+return what
+}
+sets[0].rows[0][0].show()
+}
+fn numeric(weight:Int,sign:Int,dscale:Int,digits:List[Int])->Bytes{
+var v=b16(digits.len())+b16(weight&65535)+b16(sign)+b16(dscale)
+for d in digits{
+v=v+b16(d)
+}
+Bytes.of(v)
+}
+fn be64(n:Int)->Bytes{
+Bytes.of([(n>>56)&255,(n>>48)&255,(n>>40)&255,(n>>32)&255,(n>>24)&255,(n>>16)&255,(n>>8)&255,n&255])
+}
+test"the startup message and the SSL and cancel requests are the bytes of the protocol"{
+var c=pg.core(opts(),opts().nonce)
+c.start()
+let b=c.take()
+assert b.len()==pg.hex(b).len()/2
+// length, protocol 3.0, user, client_encoding, DateStyle, the final 0
+assert pg.hex(b[4..8])=="00030000"
+assert pg.hex(pg.ssl_request())=="0000000804d2162f"
+assert pg.hex(pg.cancel_request(77,Bytes.of([0,0,0,99])))=="0000001004d2162e0000004d00000063"
+assert c.take().len()==0
+}
+test"a server that lets us in without a password makes the core idle with its parameters and key"{
+let c=idle()
+assert c.is_idle()
+assert c.param("server_version")==some("16.1")
+let(pid,key)=c.backend_key()
+assert pid==77
+assert pg.hex(key)=="00000063"
+assert c.tx_status()==73
+}
+test"md5 is refused, a cleartext password only when allowed"{
+var c=started(false)
+c.feed(auth(5,[1,2,3,4]))
+assert ended(c).starts_with("auth md5")
+var d=started(false)
+d.feed(auth(3,[]))
+assert ended(d).starts_with("auth the server asks for the password in clear")
+var e=started(true)
+e.feed(auth(3,[]))
+assert pg.hex(e.take())=="70"+"0000000b"+pg.hex("secret".to_bytes())+"00"
+e.feed(Bytes.join_all([auth(0,[]),ready()]))
+assert ended(e)=="ok 0"
+var f=started(false)
+f.feed(auth(7,[]))
+assert ended(f).starts_with("auth authentication method 7")
+}
+test"SCRAM: only SCRAM-SHA-256 is spoken, and the server must prove it knows the password"{
+var c=started(false)
+c.feed(auth(10,cs("SCRAM-SHA-256-PLUS")+[0]))
+assert ended(c).starts_with("auth the server offers no SASL method")
+var d=started(false)
+d.feed(auth(10,cs("SCRAM-SHA-256")+[0]))
+let first=d.take()
+// 'p', length, the mechanism, the length of the message, `n,,n=,r=` and the nonce in base 64
+assert first.byte_at(0)==112
+assert first.text().is_some()
+let text=first.text().unwrap()
+assert text.contains("SCRAM-SHA-256")and text.contains("n,,n=,r=AQIDBAUGBwgJCgsMDQ4PEBES")
+// a nonce that does not extend ours
+d.feed(auth(11,"r=other,s=c2FsdA==,i=4096".to_bytes().to_list()))
+assert ended(d).starts_with("auth the server's SCRAM nonce does not extend ours")
+var e=started(false)
+e.feed(auth(10,cs("SCRAM-SHA-256")+[0]))
+let _p=e.take()
+e.feed(auth(11,"r=AQIDBAUGBwgJCgsMDQ4PEBESserver,s=c2FsdA==,i=2".to_bytes().to_list()))
+let final=e.take()
+assert final.byte_at(0)==112
+assert final.text().unwrap().contains("c=biws,r=AQIDBAUGBwgJCgsMDQ4PEBESserver,p=")
+e.feed(auth(12,"v=AAAA".to_bytes().to_list()))
+assert ended(e).starts_with("auth the server's SCRAM signature is wrong")
+var f=started(false)
+f.feed(auth(10,cs("SCRAM-SHA-256")+[0]))
+f.feed(auth(0,[]))
+assert ended(f).starts_with("auth the server said yes before SCRAM was finished")
+var g=started(false)
+g.feed(auth(10,cs("SCRAM-SHA-256")+[0]))
+let _q=g.take()
+g.feed(auth(11,"r=AQIDBAUGBwgJCgsMDQ4PEBESx,s=c2FsdA==,i=0".to_bytes().to_list()))
+assert ended(g).starts_with("auth the SCRAM salt or iteration count is out of range")
+var h=started(false)
+h.feed(auth(10,cs("SCRAM-SHA-256")+[0]))
+let _r=h.take()
+h.feed(auth(11,"r=AQIDBAUGBwgJCgsMDQ4PEBESx,s=c2FsdA==,i=99999999".to_bytes().to_list()))
+assert ended(h).starts_with("auth the SCRAM salt or iteration count is out of range")
+}
+test"SCRAM needs a password and a nonce"{
+var o=opts()
+o.password=""
+var c=pg.core(o,o.nonce)
+c.start()
+let _a=c.take()
+c.feed(auth(10,cs("SCRAM-SHA-256")+[0]))
+assert ended(c).starts_with("auth the server asks for a password and there is none")
+var p=opts()
+p.nonce=Bytes.of([1,2])
+var d=pg.core(p,p.nonce)
+d.start()
+let _b=d.take()
+d.feed(auth(10,cs("SCRAM-SHA-256")+[0]))
+assert ended(d).starts_with("auth no random nonce")
+}
+test"an error before the server lets us in is the answer, and a message before it is a break of the protocol"{
+var c=started(false)
+c.feed(error("28P01","password authentication failed"))
+assert ended(c)=="server 28P01"
+var d=started(false)
+d.feed(ready())
+assert ended(d).starts_with("proto message 90 before the server accepted us")
+var e=started(false)
+e.feed(auth(0,[]))
+e.feed(auth(0,[]))
+assert ended(e).starts_with("proto an authentication message after")
+}
+test"a message whose length is wrong or whose tag is unknown ends the connection"{
+var c=idle()
+c.feed(Bytes.of([90,0,0,0,3,73]))
+assert ended(c).starts_with("proto a message of length 3")
+var d=idle()
+d.feed(Bytes.of([90,255,255,255,255,73]))
+assert ended(d).starts_with("proto a message of length -1")
+var o=opts()
+o.max_message=100
+var e=pg.core(o,o.nonce)
+e.start()
+e.feed(Bytes.of([82,0,1,0,0,0]))
+assert ended(e).starts_with("proto a message of length 65536")
+var f=idle()
+f.feed(Bytes.of([33,0,0,0,4]))
+assert ended(f).starts_with("proto a message with the unknown tag 33")
+var g=idle()
+g.feed(m(90,[]))
+assert ended(g).starts_with("proto a message with tag 90 that is cut short")
+var h=idle()
+h.feed(m(90,[88]))
+assert ended(h).starts_with("proto a message with tag 90 that is cut short")
+}
+test"a dead core says why, and a new operation is refused"{
+var c=idle()
+c.feed(Bytes.of([33,0,0,0,4]))
+assert c.is_dead()
+assert ended(c).starts_with("proto")
+assert ended(c).starts_with("proto")
+match c.query("select 1"){
+err(pg.Err.Proto(_))=>{}
+_=>panic("a dead core took a query")
+}
+var d=idle()
+d.hangup()
+assert ended(d)=="closed"
+}
+test"an operation cannot start while another runs, nor with a NUL in the text"{
+var c=idle()
+assert c.query("select 1").is_ok()
+assert c.query("select 2").is_err()
+var d=idle()
+match d.query("select \0"){
+err(pg.Err.Param(_))=>{}
+_=>panic("NUL accepted")
+}
+assert d.is_idle()
+match d.prepare("","select 1"){
+err(pg.Err.Param(_))=>{}
+_=>panic("unnamed statement accepted")
+}
+match d.run("nosuch",[]){
+err(pg.Err.Param(_))=>{}
+_=>panic("unknown statement accepted")
+}
+}
+test"rows of a simple query: columns, nulls, several statements, a tag, an empty query"{
+let(what,sets)=answer([rowdesc([("a",23,0),("b",25,0)]),datarow([some("7".to_bytes()),none]),done("SELECT 1"),done("INSERT 0 5"),m(73,[]),ready()])
+assert what=="ok"
+assert sets.len()==3
+assert sets[0].cols.map(|c|c.name)==["a","b"]
+assert sets[0].rows==[[pg.Value.Int(7),pg.Value.Null]]
+assert sets[0].tag=="SELECT 1"and sets[0].affected==1
+assert sets[1].affected==5 and sets[1].rows.is_empty()
+assert sets[2].tag==""
+assert sets[0].col_index("b")==some(1)
+assert sets[0].get(0,"a")==some(pg.Value.Int(7))
+assert sets[0].get(1,"a").is_none()
+}
+test"an error answer keeps the connection and the next query works"{
+var c=idle()
+assert c.query("select 1/0").is_ok()
+let _q=c.take()
+c.feed(Bytes.join_all([error("22012","division by zero"),ready()]))
+assert ended(c)=="server 22012"
+assert c.is_idle()
+assert c.query("select 1").is_ok()
+}
+test"a row that does not match its description breaks the protocol"{
+let(a,_s)=answer([rowdesc([("a",23,0)]),datarow([some("1".to_bytes()),some("2".to_bytes())])])
+assert a.starts_with("proto a row of 2 columns for 1")
+let(b,_t)=answer([datarow([some("1".to_bytes())])])
+assert b.starts_with("proto a row of 1 columns for 0")
+let(c,_u)=answer([rowdesc([("a",23,0)]),m(68,b16(1)+b32(10)+[49])])
+assert c.starts_with("proto a message with tag 68 that is cut short")
+let(d,_v)=answer([rowdesc([("a",23,0)]),datarow([some("x".to_bytes())])])
+assert d.starts_with("proto a integer value that is not well formed")
+let(e,_w)=answer([rowdesc([("a",23,7)])])
+assert e.starts_with("proto a message with tag 84")
+let(f,_x)=answer([m(110,[])])
+assert f.starts_with("proto NoData in a simple query")
+}
+test"integers in binary form, with the sign taken from the first byte"{
+assert one_value(21,1,Bytes.of([255,254]))=="Int(-2)"
+assert one_value(21,1,Bytes.of([128,0]))=="Int(-32768)"
+assert one_value(23,1,Bytes.of([128,0,0,0]))=="Int(-2147483648)"
+assert one_value(23,1,Bytes.of([127,255,255,255]))=="Int(2147483647)"
+assert one_value(20,1,be64(-1))=="Int(-1)"
+assert one_value(20,1,be64(-9223372036854775807-1))=="Int(-9223372036854775808)"
+assert one_value(20,1,be64(9223372036854775807))=="Int(9223372036854775807)"
+assert one_value(26,1,Bytes.of([255,255,255,255]))=="Int(4294967295)"
+assert one_value(23,1,Bytes.of([1,2,3])).starts_with("proto")
+assert one_value(21,1,Bytes.of([])).starts_with("proto")
+assert one_value(16,1,Bytes.of([1]))=="Bool(true)"
+assert one_value(16,1,Bytes.of([0]))=="Bool(false)"
+assert one_value(16,1,Bytes.of([0,0])).starts_with("proto")
+assert one_value(16,0,"t".to_bytes())=="Bool(true)"
+assert one_value(16,0,"x".to_bytes()).starts_with("proto")
+}
+test"floats in binary and text form"{
+assert one_value(701,1,be64(4609434218613702656))=="Float(1.5)"
+assert one_value(701,1,be64(-4503599627370496))=="Float(-inf)"
+assert one_value(700,1,Bytes.of([63,192,0,0]))=="Float(1.5)"
+assert one_value(700,1,Bytes.of([192,0,0,0]))=="Float(-2.0)"
+assert one_value(700,1,Bytes.of([127,192,0,0]))=="Float(NaN)"
+assert one_value(701,0,"1.5e-05".to_bytes())=="Float(1.5e-5)"
+assert one_value(701,0,"-Infinity".to_bytes())=="Float(-inf)"
+assert one_value(701,0,"NaN".to_bytes())=="Float(NaN)"
+assert one_value(701,0,"1,5".to_bytes()).starts_with("proto")
+}
+test"numeric in binary form agrees with the server's text"{
+assert one_value(1700,1,numeric(1,0,4,[1,2345,6789]))=="Dec(12345.6789)"
+assert one_value(1700,1,numeric(-1,16384,4,[1]))=="Dec(-0.0001)"
+assert one_value(1700,1,numeric(2,0,1,[1,0,0,5000]))=="Dec(100000000.5)"
+assert one_value(1700,1,numeric(1,0,0,[1]))=="Dec(10000)"
+assert one_value(1700,1,numeric(0,0,2,[]))=="Dec(0.00)"
+assert one_value(1700,1,numeric(0,0,0,[]))=="Dec(0)"
+assert one_value(1700,1,numeric(-3,0,12,[1]))=="Dec(0.000000000001)"
+assert one_value(1700,1,numeric(0,49152,0,[]))=="Text(\"NaN\")"
+assert one_value(1700,1,numeric(0,53248,0,[]))=="Text(\"Infinity\")"
+assert one_value(1700,1,numeric(0,61440,0,[]))=="Text(\"-Infinity\")"
+assert one_value(1700,1,numeric(0,7,0,[])).starts_with("proto")
+assert one_value(1700,1,numeric(0,0,0,[10000])).starts_with("proto")
+assert one_value(1700,1,numeric(0,0,20000,[])).starts_with("proto")
+assert one_value(1700,1,Bytes.of([0,5,0,0,0,0,0,0])).starts_with("proto")
+assert one_value(1700,1,Bytes.of([0,0,0])).starts_with("proto")
+assert one_value(1700,0,"12.50".to_bytes())=="Dec(12.50)"
+assert one_value(1700,0,"NaN".to_bytes())=="Text(\"NaN\")"
+}
+test"dates and timestamps in binary and text form"{
+assert one_value(1082,1,Bytes.of([0,0,0,0]))=="Date(10957)"
+assert one_value(1082,1,Bytes.of([255,255,255,255]))=="Date(10956)"
+assert one_value(1082,1,Bytes.of([127,255,255,255]))=="Date(9223372036854775807)"
+assert one_value(1082,1,Bytes.of([128,0,0,0]))=="Date(-9223372036854775808)"
+assert one_value(1082,1,Bytes.of([0,0,0])).starts_with("proto")
+assert one_value(1114,1,be64(0))=="Timestamp(946684800000000)"
+assert one_value(1184,1,be64(-946684800000001))=="Timestamp(-1)"
+assert one_value(1114,1,be64(9223372036854775807))=="Timestamp(9223372036854775807)"
+assert one_value(1114,1,be64(-9223372036854775807-1))=="Timestamp(-9223372036854775808)"
+assert one_value(1114,1,Bytes.of([1])).starts_with("proto")
+assert one_value(1082,0,"2024-03-01".to_bytes())=="Date(19783)"
+assert one_value(1082,0,"0044-03-15 BC".to_bytes())=="Text(\"0044-03-15 BC\")"
+assert one_value(1082,0,"2024-13-01".to_bytes())=="Text(\"2024-13-01\")"
+assert one_value(1114,0,"2024-03-01 12:30:00.5".to_bytes())=="Timestamp(1709296200500000)"
+assert one_value(1114,0,"2024-03-01 24:00:00".to_bytes())=="Timestamp(1709337600000000)"
+assert one_value(1184,0,"2024-03-01 12:30:00+02".to_bytes())=="Timestamp(1709289000000000)"
+assert one_value(1184,0,"2024-03-01 12:30:00.123456-05:30".to_bytes())=="Timestamp(1709316000123456)"
+assert one_value(1184,0,"2024-03-01 12:30:00+05:30:15".to_bytes())=="Timestamp(1709276385000000)"
+assert one_value(1184,0,"2024-03-01 12:30:00".to_bytes())=="Text(\"2024-03-01 12:30:00\")"
+assert one_value(1114,0,"infinity".to_bytes())=="Timestamp(9223372036854775807)"
+assert one_value(1114,0,"294276-12-31 23:59:59.999999".to_bytes())=="Text(\"294276-12-31 23:59:59.999999\")"
+assert one_value(1114,0,"2024-03-01 12:30".to_bytes())=="Text(\"2024-03-01 12:30\")"
+assert one_value(1114,0,"2024-03-01 12:30:00.1234567".to_bytes())=="Timestamp(1709296200123456)"
+}
+test"text types, bytea and the types without a decoder"{
+assert one_value(25,1,"héllo".to_bytes())=="Text(\"héllo\")"
+assert one_value(25,1,Bytes.of([255,254])).starts_with("proto")
+assert one_value(17,1,Bytes.of([0,255]))=="Raw([0, 255])"
+assert one_value(17,0,"\\xdeadBEEF".to_bytes())=="Raw([222, 173, 190, 239])"
+assert one_value(17,0,"\\xzz".to_bytes()).starts_with("proto")
+assert one_value(17,0,"\\xabc".to_bytes()).starts_with("proto")
+assert one_value(2950,0,"550e8400-e29b-41d4-a716-446655440000".to_bytes())=="Text(\"550e8400-e29b-41d4-a716-446655440000\")"
+assert one_value(1007,0,"\{1,2}".to_bytes())=="Text(\"\{1,2}\")"
+}
+test"dates are the calendar of the server"{
+let pairs=[(-719162,"0001-01-01"),(-1,"1969-12-31"),(0,"1970-01-01"),(1,"1970-01-02"),(59,"1970-03-01"),(365,"1971-01-01"),(10956,"1999-12-31"),(10957,"2000-01-01"),(11016,"2000-02-29"),(19783,"2024-03-01"),(19782,"2024-02-29"),(36524,"2069-12-31"),(47482,"2100-01-01"),(73048,"2169-12-31"),(157113,"2400-02-29"),(2932896,"9999-12-31"),(100000,"2243-10-17"),(-100000,"1696-03-17"),(-300000,"1148-08-18"),(-693594,"0071-01-02"),(40000,"2079-07-08"),(18262,"2020-01-01"),(18321,"2020-02-29")]
+for(d,t)in pairs{
+assert pg.date_text(d)==t
+assert one_value(1082,0,t.to_bytes())=="Date({d})"
+}
+assert pg.date_text(-719163)=="0001-12-31 BC"
+assert pg.date_text(9223372036854775807)=="infinity"
+assert pg.timestamp_text(0)=="1970-01-01 00:00:00"
+assert pg.timestamp_text(-1)=="1969-12-31 23:59:59.999999"
+assert pg.timestamp_text(1709296200500000)=="2024-03-01 12:30:00.5"
+assert pg.timestamp_text(1709296200123456)=="2024-03-01 12:30:00.123456"
+assert pg.timestamp_text(-9223372036854775807-1)=="-infinity"
+}
+prop"a timestamp is written and read back"(us:Int){
+if us>-4000000000000000000 and us<4000000000000000000{
+let t=pg.timestamp_text(us)
+let(what,sets)=answer([rowdesc([("c",1114,0)]),datarow([some(t.to_bytes())]),done("SELECT 1"),ready()])
+assert what=="ok"
+assert sets[0].rows[0][0]==pg.Value.Timestamp(us)
+}
+}
+prop"a date is written and read back"(d:Int){
+if d>-719162 and d<2000000{
+let t=pg.date_text(d)
+let(what,sets)=answer([rowdesc([("c",1082,0)]),datarow([some(t.to_bytes())]),done("SELECT 1"),ready()])
+assert what=="ok"
+assert sets[0].rows[0][0]==pg.Value.Date(d)
+}
+}
+test"notices, notifications, parameter changes and the ends of a COPY arrive in any state"{
+var c=idle()
+c.feed(Bytes.join_all([m(78,[83]+cs("NOTICE")+[67]+cs("00000")+[77]+cs("hello")+[0]),m(65,b32(5)+cs("chan")+cs("data")),m(83,cs("TimeZone")+cs("UTC"))]))
+assert c.is_idle()
+assert c.take_notices().map(|n|n.message)==["hello"]
+assert c.take_notifications()==[pg.Notification{pid:5,channel:"chan",payload:"data"}]
+assert c.take_notifications().is_empty()
+assert c.param("TimeZone")==some("UTC")
+}
+test"COPY: data from the server is gathered, a COPY IN with no data is failed so that the server does not wait"{
+var c=idle()
+assert c.query("copy t to stdout").is_ok()
+let _q=c.take()
+c.feed(Bytes.join_all([m(72,[0]+b16(0)),m(100,"1\tone\n".to_bytes().to_list()),m(100,"2\ttwo\n".to_bytes().to_list()),m(99,[]),done("COPY 2"),ready()]))
+match c.finish(){
+some(ok(sets))=>{
+assert sets[0].data=="1\tone\n2\ttwo\n".to_bytes()
+assert sets[0].affected==2
+}
+_=>panic("no answer")
+}
+var d=idle()
+assert d.query("copy t from stdin").is_ok()
+let _r=d.take()
+d.feed(m(71,[0]+b16(0)))
+let failed=d.take()
+assert failed.byte_at(0)==102
+d.feed(Bytes.join_all([error("57014","COPY from stdin failed"),ready()]))
+assert ended(d)=="server 57014"
+var e=idle()
+assert e.copy_from("copy t from stdin","a\n".to_bytes()).is_ok()
+let _s=e.take()
+e.feed(m(71,[0]+b16(0)))
+let sent=e.take()
+assert sent.byte_at(0)==100
+assert sent[sent.len()-5..sent.len()]==Bytes.of([99,0,0,0,4])
+e.feed(Bytes.join_all([done("COPY 1"),ready()]))
+assert ended(e)=="ok 1"
+var f=idle()
+f.feed(m(100,[]))
+assert ended(f).starts_with("proto COPY data nobody asked for")
+}
+test"the extended query: the parameters are described, then bound with the types the server named"{
+var c=idle()
+assert c.exec("select $1::int4, $2::text",[pg.Value.Int(7),pg.Value.Text("x")]).is_ok()
+let first=c.take()
+// Parse, Describe, Flush
+assert first.byte_at(0)==80
+assert first[first.len()-5..first.len()]==Bytes.of([72,0,0,0,4])
+c.feed(Bytes.join_all([m(49,[]),m(116,b16(2)+b32(23)+b32(25)),rowdesc([("a",23,0),("b",25,0)])]))
+let bound=c.take()
+assert bound.byte_at(0)==66
+assert bound[bound.len()-5..bound.len()]==Bytes.of([83,0,0,0,4])
+c.feed(Bytes.join_all([m(50,[]),datarow([some(Bytes.of([0,0,0,7])),some("x".to_bytes())]),done("SELECT 1"),ready()]))
+match c.finish(){
+some(ok(sets))=>{
+assert sets[0].rows==[[pg.Value.Int(7),pg.Value.Text("x")]]
+assert sets[0].cols.map(|k|k.fmt)==[1,1]
+}
+_=>panic("no answer")
+}
+}
+test"the extended query: an error in Parse is followed by a Sync, a value that does not fit by a Sync, a wrong count too"{
+var c=idle()
+assert c.exec("selec",[]).is_ok()
+let _p=c.take()
+c.feed(error("42601","syntax error"))
+let sync=c.take()
+assert sync==Bytes.of([83,0,0,0,4])
+c.feed(ready())
+assert ended(c)=="server 42601"
+assert c.is_idle()
+var d=idle()
+assert d.exec("select $1::int2",[pg.Value.Int(40000)]).is_ok()
+let _q=d.take()
+d.feed(Bytes.join_all([m(49,[]),m(116,b16(1)+b32(21)),rowdesc([("a",21,0)])]))
+assert d.take()==Bytes.of([83,0,0,0,4])
+d.feed(ready())
+assert ended(d).starts_with("param parameter 1, 40000, does not fit int2")
+var e=idle()
+assert e.exec("select $1::int2",[]).is_ok()
+let _r=e.take()
+e.feed(Bytes.join_all([m(49,[]),m(116,b16(1)+b32(21)),rowdesc([("a",21,0)])]))
+assert e.take()==Bytes.of([83,0,0,0,4])
+e.feed(ready())
+assert ended(e).starts_with("param the statement has 1 parameters and 0 values were given")
+var f=idle()
+assert f.exec("select $1::bytea",[pg.Value.Int(1)]).is_ok()
+let _s=f.take()
+f.feed(Bytes.join_all([m(49,[]),m(116,b16(1)+b32(17)),rowdesc([("a",17,0)])]))
+let bind=f.take()
+// the integer goes as the text `1`, in the text format, for the server to read
+assert bind.byte_at(0)==66
+f.feed(Bytes.join_all([m(50,[]),datarow([some("1".to_bytes())]),done("SELECT 1"),ready()]))
+assert ended(f)=="ok 1"
+}
+test"parameters are encoded for the type the server named"{
+var c=idle()
+let vals=[pg.Value.Int(-2),pg.Value.Int(-2),pg.Value.Int(-2),pg.Value.Float(1.5),pg.Value.Float(1.5),pg.Value.Bool(true),pg.Value.Raw(Bytes.of([9])),pg.Value.Date(19783),pg.Value.Timestamp(0),pg.Value.Null,pg.Value.Text("t")]
+assert c.exec("x",vals).is_ok()
+let _a=c.take()
+c.feed(Bytes.join_all([m(49,[]),m(116,b16(11)+b32(21)+b32(23)+b32(20)+b32(700)+b32(701)+b32(16)+b32(17)+b32(1082)+b32(1114)+b32(25)+b32(25)),m(110,[])]))
+let bind=c.take()
+let hex=pg.hex(bind)
+// formats: int2 int4 int8 float4 float8 bool bytea date timestamp are binary, NULL and text are text
+assert hex.contains("000b"+"000100010001000100010001000100010001"+"00000000"+"000b")
+// -2 as int2, int4, int8; 1.5 as float4 and float8; true; one byte; 2024-03-01 as days since 2000-01-01 (8826); the epoch of 1970 as microseconds since 2000
+assert hex.contains("00000002fffe"+"00000004fffffffe"+"00000008fffffffffffffffe"+"000000043fc00000"+"000000083ff8000000000000"+"0000000101"+"0000000109"+"000000040000227a"+"00000008fffca2fec4c82000")
+assert hex.contains("ffffffff"+"00000001"+"74")
+}
+test"prepared statements are kept with their types, and a failed Parse keeps nothing"{
+var c=idle()
+assert c.prepare("s1","select $1::int4").is_ok()
+let first=c.take()
+assert first.byte_at(0)==80
+assert first[first.len()-5..first.len()]==Bytes.of([83,0,0,0,4])
+c.feed(Bytes.join_all([m(49,[]),m(116,b16(1)+b32(23)),rowdesc([("n",23,0)]),ready()]))
+assert ended(c)=="ok 0"
+let st=c.statement("s1").unwrap()
+assert st.params==[23]
+assert st.cols==[pg.Col{name:"n",oid:23,fmt:1}]
+assert c.run("s1",[pg.Value.Int(5)]).is_ok()
+let run=c.take()
+assert run.byte_at(0)==66
+assert run[run.len()-5..run.len()]==Bytes.of([83,0,0,0,4])
+c.feed(Bytes.join_all([m(50,[]),datarow([some(Bytes.of([0,0,0,6]))]),done("SELECT 1"),ready()]))
+match c.finish(){
+some(ok(sets))=>{
+assert sets[0].rows==[[pg.Value.Int(6)]]
+}
+_=>panic("no answer")
+}
+assert c.close_statement("s1").is_ok()
+let close=c.take()
+assert close.byte_at(0)==67
+c.feed(Bytes.join_all([m(51,[]),ready()]))
+assert ended(c)=="ok 0"
+assert c.statement("s1").is_none()
+var d=idle()
+assert d.prepare("bad","selec").is_ok()
+let _x=d.take()
+d.feed(Bytes.join_all([error("42601","syntax"),ready()]))
+assert ended(d)=="server 42601"
+assert d.statement("bad").is_none()
+}
+test"a core takes a message in any pieces and many in one"{
+let all=Bytes.join_all([auth(0,[]),m(83,cs("a")+cs("b")),m(75,b32(1)+b32(2)),ready()])
+for step in[1,2,3,5,7,100]{
+var c=pg.core(opts(),opts().nonce)
+c.start()
+let _s=c.take()
+var at=0
+while at<all.len(){
+let to=if at+step<all.len(){at+step}else{all.len()}
+c.feed(all[at..to])
+at=to
+}
+assert ended(c)=="ok 0"
+assert c.param("a")==some("b")
+}
+}
+test"the kinds of the usual SQLSTATEs"{
+let e=|code:Str|pg.DbError{severity:"ERROR",code:code,message:"",detail:"",hint:"",position:0,context:"",schema:"",table:"",column:"",datatype:"",constraint:""}
+assert e("23505").kind()==pg.Kind.UniqueViolation
+assert e("23503").kind()==pg.Kind.ForeignKeyViolation
+assert e("23502").kind()==pg.Kind.NotNullViolation
+assert e("23514").kind()==pg.Kind.CheckViolation
+assert e("23000").kind()==pg.Kind.IntegrityViolation
+assert e("42601").kind()==pg.Kind.SyntaxError
+assert e("42P01").kind()==pg.Kind.UndefinedTable
+assert e("42703").kind()==pg.Kind.UndefinedColumn
+assert e("40001").kind()==pg.Kind.SerializationFailure
+assert e("40P01").kind()==pg.Kind.DeadlockDetected
+assert e("40002").kind()==pg.Kind.TransactionRollback
+assert e("28P01").kind()==pg.Kind.AuthFailed
+assert e("22012").kind()==pg.Kind.DataException
+assert e("57014").kind()==pg.Kind.QueryCanceled
+assert e("57P01").kind()==pg.Kind.Shutdown
+assert e("53300").kind()==pg.Kind.Resources
+assert e("08006").kind()==pg.Kind.ConnectionException
+assert e("XX000").kind()==pg.Kind.Other
+}
+test"an error carries its fields"{
+var c=idle()
+assert c.query("x").is_ok()
+let _q=c.take()
+c.feed(Bytes.join_all([m(69,[83]+cs("ERROR")+[86]+cs("ERROR")+[67]+cs("23505")+[77]+cs("duplicate key")+[68]+cs("Key (id)=(1) exists.")+[72]+cs("h")+[80]+cs("12")+[87]+cs("ctx")+[115]+cs("public")+[116]+cs("t")+[99]+cs("id")+[100]+cs("int4")+[110]+cs("t_pkey")+[0]),ready()]))
+match c.finish(){
+some(err(pg.Err.Server(d)))=>{
+assert d.code=="23505"and d.message=="duplicate key"and d.detail=="Key (id)=(1) exists."and d.hint=="h"
+assert d.position==12 and d.context=="ctx"and d.schema=="public"and d.table=="t"and d.column=="id"and d.datatype=="int4"and d.constraint=="t_pkey"
+assert d.kind()==pg.Kind.UniqueViolation
+}
+_=>panic("no error")
+}
+}
+test"connection URLs"{
+let o=pg.options_from_url("postgres://me:p%40ss@db.example.com:6543/shop?sslmode=require&application_name=app").unwrap()
+assert o.user=="me"and o.password=="p@ss"and o.host=="db.example.com"and o.port==6543 and o.database=="shop"
+assert o.ssl==pg.Ssl.Require
+assert o.params==[("application_name","app")]
+let p=pg.options_from_url("postgresql://localhost").unwrap()
+assert p.host=="localhost"and p.port==5432 and p.user=="postgres"and p.database==""
+let q=pg.options_from_url("postgres://u@[::1]:80/d").unwrap()
+assert q.host=="::1"and q.port==80 and q.user=="u"and q.password==""
+assert pg.options_from_url("mysql://x").is_err()
+assert pg.options_from_url("postgres://u:p@h/d?sslmode=maybe").is_err()
+assert pg.options_from_url("postgres://a@b@c/d").is_err()
+assert pg.options_from_url("postgres://h:x/d").is_err()
+}
+prop"a core never traps on what a server sends"(xs:List[Int]){
+let data=Bytes.of(xs.map(|x|x&255))
+var c=idle()
+assert c.query("select 1").is_ok()
+let _q=c.take()
+c.feed(data)
+let _f=c.finish()
+let _t=c.take()
+}
+test"a NUL in a startup field is refused, so that a URL cannot add fields of its own"{
+let o=pg.options_from_url("postgres://u@h/db%00options%00x").unwrap()
+var c=pg.core(o,opts().nonce)
+c.start()
+assert c.take().len()==0
+assert ended(c).starts_with("param a user name, database, password or startup parameter has a NUL character")
+var p=opts()
+p.params=[("application_name","a b")]
+var d=pg.core(p,p.nonce)
+d.start()
+assert d.take().len()==0
+assert ended(d).starts_with("param")
+var q=opts()
+q.password="a b"
+var e=pg.core(q,q.nonce)
+e.start()
+assert e.take().len()==0
+}
+test"a long message that comes in many pieces is joined once and read whole"{
+for step in[1,7,999,4096,16000]{
+let text="0123456789".repeat(if step<10{30}else{6000})
+let all=Bytes.join_all([auth(0,[]),ready(),rowdesc([("c",25,0)]),datarow([some(text.to_bytes())]),done("SELECT 1"),ready()])
+var c=idle()
+assert c.query("select").is_ok()
+let _q=c.take()
+var at=0
+// The first message is the AuthenticationOk and ReadyForQuery that `idle` already took: start after them.
+let skip=auth(0,[]).len()+ready().len()
+at=skip
+while at<all.len(){
+let to=if at+step<all.len(){at+step}else{all.len()}
+c.feed(all[at..to])
+at=to
+}
+match c.finish(){
+some(ok(sets))=>{
+assert sets[0].rows[0][0]==pg.Value.Text(text)
+}
+_=>panic("no answer at step {step}")
+}
+}
+}

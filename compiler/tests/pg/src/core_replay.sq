@@ -1,0 +1,166 @@
+// Runs a script (src/script.sq) on the protocol core alone, without a socket: the server's side of a recorded conversation
+// (tools/pgtool.py record) is fed to `pg.Core` in pieces of the size given (0: each recorded piece whole), and what the core wants to send is
+// compared byte for byte with the client's side of the recording. `siq run src/core_replay.sq -- RECORDING SCRIPT [PIECE]`.
+use pkg.script
+use std.pg
+struct Seg{
+client:Bool
+data:Bytes
+}
+fn digit(c:Int)->Int{
+if c>=97{c-87}else{c-48}
+}
+fn load(path:Str)->Res[List[Seg],Str]!fs{
+let text=fs.read_text(path).map_err(|e|"{e}")?
+var out:List[Seg]=[]
+for line in text.lines(){
+if line.trim()==""or line.starts_with("#"){
+continue
+}
+let at=line.find(" ").unwrap_or(0)
+let hex=line[at+1..line.len()]
+var v:List[Int]=[]
+var i=0
+while i+1<hex.len(){
+v.push(digit(hex.byte_at(i))*16+digit(hex.byte_at(i+1)))
+i+=2
+}
+out.push(Seg{client:line.starts_with("C"),data:Bytes.of(v)})
+}
+ok(out)
+}
+fn mismatch(why:Str)->pg.Err{
+pg.Err.Proto("replay: {why}")
+}
+// Sends what the core wants, checks it against the recording, feeds the server's next piece, until the operation ends.
+fn pump(mut core:pg.Core,segs:List[Seg],mut at:Int,piece:Int)->Res[List[pg.Rows],pg.Err]{
+loop{
+let out=core.take()
+if out.len()>0{
+if at>=segs.len()or not segs[at].client or segs[at].data!=out{
+return err(mismatch("the client's bytes differ from the recording at piece {at}: {pg.hex(out)}"))
+}
+at+=1
+}
+match core.finish(){
+some(r)=>return r
+none=>{}
+}
+if at>=segs.len()or segs[at].client{
+return err(mismatch("the core waits and the recording has nothing more from the server at piece {at}"))
+}
+let data=segs[at].data
+at+=1
+if piece<=0{
+core.feed(data)
+}else{
+var from=0
+while from<data.len(){
+let to=if from+piece<data.len(){from+piece}else{data.len()}
+core.feed(data[from..to])
+from=to
+}
+}
+}
+}
+fn main()->Res[(),Str]!io{
+let segs=load(arg(0))?
+let text=fs.read_text(arg(1)).map_err(|e|"{e}")?
+let piece=arg(2).int_or(0)
+let o=pg.options()
+var opts=o
+opts.user="siq"
+opts.password="siqtestpw"
+opts.database="postgres"
+opts.params=[("TimeZone","UTC"),("application_name","siq")]
+var core=pg.core(opts,Bytes.of([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18]))
+var at=0
+core.start()
+match pump(mut core,segs,mut at,piece){
+ok(_)=>{}
+err(e)=>return err("startup: {script.show_err(e)}")
+}
+let printed=script.play(text,|op|{
+match op{
+script.Op.Query(s)=>{
+core.query(s)?
+ok(script.Out.Sets(pump(mut core,segs,mut at,piece)?))
+}
+script.Op.Exec(s,vs)=>{
+core.exec(s,vs)?
+let sets=pump(mut core,segs,mut at,piece)?
+if sets.len()!=1{
+return err(mismatch("{sets.len()} answers"))
+}
+ok(script.Out.One(sets[0]))
+}
+script.Op.Prepare(n,s)=>{
+core.prepare(n,s)?
+pump(mut core,segs,mut at,piece)?
+match core.statement(n){
+some(st)=>ok(script.Out.Stm(st))
+none=>err(mismatch("statement not kept"))
+}
+}
+script.Op.Run(n,vs)=>{
+core.run(n,vs)?
+let sets=pump(mut core,segs,mut at,piece)?
+if sets.len()!=1{
+return err(mismatch("{sets.len()} answers"))
+}
+ok(script.Out.One(sets[0]))
+}
+script.Op.CloseStmt(n)=>{
+core.close_statement(n)?
+pump(mut core,segs,mut at,piece)?
+ok(script.Out.Done)
+}
+script.Op.CopyIn(s,d)=>{
+core.copy_from(s,d)?
+let sets=pump(mut core,segs,mut at,piece)?
+if sets.len()!=1{
+return err(mismatch("{sets.len()} answers"))
+}
+ok(script.Out.One(sets[0]))
+}
+script.Op.Notices=>ok(script.Out.Text("notices {core.take_notices().map(|n|"{n.severity}/{n.code}").join(",")}"))
+script.Op.Notifications=>ok(script.Out.Text("notifications {core.take_notifications().map(|n|"{n.channel}:{n.payload}").join(",")}"))
+script.Op.Status=>ok(script.Out.Text("status in_transaction={core.tx_status()!=73} failed={core.tx_status()==69}"))
+script.Op.Wait=>{
+loop{
+let got=core.take_notifications()
+if got.len()>0{
+return ok(script.Out.Text("notification {got[0].channel}:{got[0].payload}"))
+}
+if at>=segs.len()or segs[at].client{
+return err(mismatch("waiting for a notification the recording does not have"))
+}
+core.feed(segs[at].data)
+at+=1
+}
+}
+script.Op.Close=>{
+core.terminate()
+let out=core.take()
+if at>=segs.len()or not segs[at].client or segs[at].data!=out{
+return err(mismatch("the Terminate differs"))
+}
+at+=1
+ok(script.Out.Done)
+}
+}
+})
+io.write(printed)
+if at<segs.len(){
+// The Terminate that ends a session which did not say `close`.
+core.terminate()
+let out=core.take()
+if segs[at].client and segs[at].data==out{
+at+=1
+}
+}
+if at!=segs.len(){
+return err("the recording has {segs.len()-at} pieces left")
+}
+ok(())
+}

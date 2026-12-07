@@ -1,0 +1,2324 @@
+// A client of PostgreSQL's frontend/backend protocol, version 3.0, in pure Siqod over std.net and std.tls (an SSLRequest
+// first, then TLS 1.3 as std.tls speaks it). The protocol is a `Core`: it takes in the bytes the server sent (`feed`),
+// says what to send (`take`), answers the server's authentication itself (SCRAM-SHA-256, RFC 5802 and 7677; a cleartext
+// password only when `Options.allow_cleartext` is set; md5 is refused) and runs one operation at a time (the simple query,
+// the extended query with Parse, Describe, Bind, Execute and Sync, prepared statements, COPY), so it is tested with recorded
+// byte streams and without a socket. `Conn` runs a `Core` over a socket. Nothing the server sends makes `Core` trap: a
+// message that breaks the protocol ends the connection with `Err.Proto(why)`. The client's random nonce is an argument
+// of `core`, as the random bytes of `tls.start_client` are.
+/// Why an operation failed.
+@derive(Eq,Show)
+pub enum Err{
+Net(net.Err)
+Tls(tls.Err)
+/// The connection text cannot be used: why.
+Url(Str)
+/// The server asked for a way of proving who we are that is not supported or not allowed, or what it answered to ours was wrong: why.
+Auth(Str)
+/// The server broke the protocol: what was wrong. The connection is closed.
+Proto(Str)
+/// A parameter or a statement cannot be used: why. The connection is still good.
+Param(Str)
+/// The server answered with an error: the connection is still good.
+Server(pg.DbError)
+/// The connection is closed (`close`, or the server ended it).
+Closed
+}
+/// An ErrorResponse (or NoticeResponse) of the server, field by field. `code` is the SQLSTATE (five characters, `23505` for a unique violation); `kind` sorts the usual ones.
+@derive(Eq,Show)
+pub struct DbError{
+/// `ERROR`, `FATAL`, `PANIC`, `WARNING`, `NOTICE`, ... (the server's language is not used: field `V`).
+pub severity:Str
+pub code:Str
+pub message:Str
+pub detail:Str
+pub hint:Str
+/// The character of the statement the error is at, 1 for the first (0: none).
+pub position:Int
+pub context:Str
+pub schema:Str
+pub table:Str
+pub column:Str
+pub datatype:Str
+pub constraint:Str
+}
+/// The usual SQLSTATEs by name; `Other` is any other, read it in `DbError.code`.
+@derive(Eq,Show)
+pub enum Kind{
+/// 23505
+UniqueViolation
+/// 23503
+ForeignKeyViolation
+/// 23502
+NotNullViolation
+/// 23514
+CheckViolation
+/// Any other 23xxx.
+IntegrityViolation
+/// 42601
+SyntaxError
+/// 42P01
+UndefinedTable
+/// 42703
+UndefinedColumn
+/// 42883
+UndefinedFunction
+/// 42P07
+DuplicateTable
+/// 42501
+InsufficientPrivilege
+/// 40001
+SerializationFailure
+/// 40P01
+DeadlockDetected
+/// Any other 40xxx (the transaction was rolled back).
+TransactionRollback
+/// 28P01 and 28000
+AuthFailed
+/// 22xxx: a value that cannot be used (division by zero, out of range, bad text for the type).
+DataException
+/// 57014
+QueryCanceled
+/// 57P01, 57P02, 57P03
+Shutdown
+/// 53xxx: out of memory, disk, connections.
+Resources
+/// 08xxx
+ConnectionException
+Other
+}
+impl pg.DbError{
+/// The error by its SQLSTATE.
+pub fn kind(self)->pg.Kind{
+let c=self.code
+if c=="23505"{
+return pg.Kind.UniqueViolation
+}
+if c=="23503"{
+return pg.Kind.ForeignKeyViolation
+}
+if c=="23502"{
+return pg.Kind.NotNullViolation
+}
+if c=="23514"{
+return pg.Kind.CheckViolation
+}
+if c=="42601"{
+return pg.Kind.SyntaxError
+}
+if c=="42P01"{
+return pg.Kind.UndefinedTable
+}
+if c=="42703"{
+return pg.Kind.UndefinedColumn
+}
+if c=="42883"{
+return pg.Kind.UndefinedFunction
+}
+if c=="42P07"{
+return pg.Kind.DuplicateTable
+}
+if c=="42501"{
+return pg.Kind.InsufficientPrivilege
+}
+if c=="40001"{
+return pg.Kind.SerializationFailure
+}
+if c=="40P01"{
+return pg.Kind.DeadlockDetected
+}
+if c=="28P01"or c=="28000"{
+return pg.Kind.AuthFailed
+}
+if c=="57014"{
+return pg.Kind.QueryCanceled
+}
+if c=="57P01"or c=="57P02"or c=="57P03"{
+return pg.Kind.Shutdown
+}
+if c.starts_with("23"){
+return pg.Kind.IntegrityViolation
+}
+if c.starts_with("40"){
+return pg.Kind.TransactionRollback
+}
+if c.starts_with("22"){
+return pg.Kind.DataException
+}
+if c.starts_with("53"){
+return pg.Kind.Resources
+}
+if c.starts_with("08"){
+return pg.Kind.ConnectionException
+}
+pg.Kind.Other
+}
+}
+/// A value of a column or a parameter. A result has `Null`, `Bool`, `Int` (int2, int4, int8, oid), `Float` (float4, float8), `Text` (text, varchar, bpchar, name, and every type that has no case here, in the server's text form: uuid, json, jsonb, arrays, intervals, ...), `Raw` (bytea), `Dec` (numeric; NaN and the infinities are `Text`), `Date` (days since 1970-01-01) and `Timestamp` (microseconds since 1970-01-01 00:00:00, UTC for timestamptz; the largest and smallest `Int` are `infinity` and `-infinity`). A date or timestamp before the year 1 or too late for 64 bits of microseconds is `Text` (`0044-03-15 BC`; a timestamptz in UTC).
+@derive(Eq,Show)
+pub enum Value{
+Null
+Bool(Bool)
+Int(Int)
+Float(Float)
+Text(Str)
+Raw(Bytes)
+Dec(decimal.Dec)
+Date(Int)
+Timestamp(Int)
+}
+/// A column of a result: its name and the type's OID (16 bool, 17 bytea, 20 int8, 21 int2, 23 int4, 25 text, 700 float4, 701 float8, 1700 numeric, 1114 timestamp, 1184 timestamptz, 1082 date, ...).
+@derive(Eq,Show)
+pub struct Col{
+pub name:Str
+pub oid:Int
+/// The format the values come in: 0 text, 1 binary (what `Core` asks for the types it decodes in binary).
+pub fmt:Int
+}
+/// The answer to one statement: the columns and rows (empty for a statement that returns none), the command tag (`INSERT 0 3`, `SELECT 5`, `COPY 2`), the rows it changed (the number at the end of the tag, else 0), and what a COPY TO STDOUT sent.
+@derive(Eq,Show)
+pub struct Rows{
+pub cols:List[pg.Col]
+pub rows:List[List[pg.Value]]
+pub tag:Str
+pub affected:Int
+pub data:Bytes
+}
+/// A prepared statement: the types of its parameters (OIDs, 0 for one the server did not fix) and its columns.
+@derive(Eq,Show)
+pub struct Stmt{
+pub name:Str
+pub params:List[Int]
+pub cols:List[pg.Col]
+}
+/// A NOTIFY that arrived (`LISTEN channel`).
+@derive(Eq,Show)
+pub struct Notification{
+pub pid:Int
+pub channel:Str
+pub payload:Str
+}
+impl pg.Value{
+pub fn is_null(self)->Bool{
+match self{
+Null=>true
+_=>false
+}
+}
+pub fn as_int(self)->Opt[Int]{
+match self{
+Int(n)=>some(n)
+_=>none
+}
+}
+pub fn as_bool(self)->Opt[Bool]{
+match self{
+Bool(b)=>some(b)
+_=>none
+}
+}
+pub fn as_float(self)->Opt[Float]{
+match self{
+Float(x)=>some(x)
+_=>none
+}
+}
+pub fn as_text(self)->Opt[Str]{
+match self{
+Text(s)=>some(s)
+_=>none
+}
+}
+pub fn as_bytes(self)->Opt[Bytes]{
+match self{
+Raw(b)=>some(b)
+_=>none
+}
+}
+pub fn as_dec(self)->Opt[decimal.Dec]{
+match self{
+Dec(d)=>some(d)
+_=>none
+}
+}
+/// The value as text (`NULL` for `Null`, `\x..` for bytes, `2024-03-01 12:30:00` for a timestamp).
+pub fn show_text(self)->Str{
+match self{
+Null=>"NULL"
+Bool(b)=>if b{"true"}else{"false"}
+Int(n)=>"{n}"
+Float(x)=>pg.float_text(x)
+Text(s)=>s
+Raw(b)=>"\\x{pg.hex(b)}"
+Dec(d)=>d.show()
+Date(d)=>pg.date_text(d)
+Timestamp(t)=>pg.timestamp_text(t)
+}
+}
+}
+impl pg.Rows{
+/// The index of the column called `name`.
+pub fn col_index(self,name:Str)->Opt[Int]{
+for i in 0..self.cols.len(){
+if self.cols[i].name==name{
+return some(i)
+}
+}
+none
+}
+/// The value of row `row` in the column called `name`.
+pub fn get(self,row:Int,name:Str)->Opt[pg.Value]{
+if row<0 or row>=self.rows.len(){
+return none
+}
+match self.col_index(name){
+some(i)=>self.rows[row].get(i)
+none=>none
+}
+}
+}
+/// Whether and how TLS is used.
+@derive(Eq,Show)
+pub enum Ssl{
+/// No SSLRequest is sent.
+Disable
+/// An SSLRequest is sent; TLS is used if the server says yes (the certificate is then checked as `Options.tls` says), else the connection stays plain.
+Prefer
+/// TLS or no connection.
+Require
+}
+/// What a connection needs.
+pub struct Options{
+pub host:Str
+pub port:Int
+pub user:Str
+pub password:Str
+/// The database (`""`: the user's name).
+pub database:Str
+pub ssl:pg.Ssl
+/// What TLS checks (`tls.options()`: the system's roots and the host name; `verify:false` for a self-signed server).
+pub tls:tls.Options
+/// Milliseconds connecting, or waiting for each read or write, may take (0: no limit).
+pub timeout:Int
+/// More startup parameters (`application_name`, `search_path`, `TimeZone`, ...); `client_encoding` is always UTF8 and `DateStyle` ISO.
+pub params:List[(Str,Str)]
+/// Whether a server may ask for the password in clear (never over a connection without TLS you did not mean to use).
+pub allow_cleartext:Bool
+/// The largest message taken in, in bytes; a bigger one is a protocol error.
+pub max_message:Int
+/// The client nonce of SCRAM (at least 12 bytes) for tests that replay a recording; empty: random bytes.
+pub nonce:Bytes
+}
+/// The defaults: `127.0.0.1:5432`, user `postgres`, no password, no TLS, no time limit.
+pub fn options()->pg.Options{
+pg.Options{host:"127.0.0.1",port:5432,user:"postgres",password:"",database:"",ssl:pg.Ssl.Disable,tls:tls.options(),timeout:0,params:[],allow_cleartext:false,max_message:268435456,nonce:Bytes.of([])}
+}
+/// Options from `postgres://user:password@host:port/database?sslmode=disable|prefer|require&application_name=x` (`postgresql://` too; user and password percent-decoded; other query keys become startup parameters).
+pub fn options_from_url(text:Str)->Res[pg.Options,pg.Err]{
+var rest=text
+if rest.starts_with("postgres://"){
+rest=rest[11..rest.len()]
+}else if rest.starts_with("postgresql://"){
+rest=rest[13..rest.len()]
+}else{
+return err(pg.Err.Url("not a postgres:// URL"))
+}
+var query=""
+match rest.find("?"){
+some(i)=>{
+query=rest[i+1..rest.len()]
+rest=rest[0..i]
+}
+none=>{}
+}
+var path=""
+match rest.find("/"){
+some(i)=>{
+path=rest[i+1..rest.len()]
+rest=rest[0..i]
+}
+none=>{}
+}
+var o=pg.options()
+let at=rest.split("@")
+if at.len()>2{
+return err(pg.Err.Url("more than one @ in the address"))
+}
+if at.len()==2{
+let info=at[0]
+match info.find(":"){
+some(i)=>{
+o.user=url.decode(info[0..i])
+o.password=url.decode(info[i+1..info.len()])
+}
+none=>{
+o.user=url.decode(info)
+}
+}
+}
+let hostpart=at[at.len()-1]
+let u=match url.parse("http://{hostpart}/"){
+ok(u)=>u
+err(why)=>return err(pg.Err.Url(why))
+}
+o.host=u.host
+o.port=if u.port==80 and not hostpart.ends_with(":80"){5432}else{u.port}
+if path!=""{
+o.database=url.decode(path)
+}
+for(k,v)in url.query(query){
+if k=="sslmode"{
+if v=="disable"{
+o.ssl=pg.Ssl.Disable
+}else if v=="prefer"{
+o.ssl=pg.Ssl.Prefer
+}else if v=="require"{
+o.ssl=pg.Ssl.Require
+}else{
+return err(pg.Err.Url("sslmode `{v}` is not disable, prefer or require"))
+}
+}else{
+o.params.push((k,v))
+}
+}
+ok(o)
+}
+// ------------------------------------------------------------------ bytes
+const PROTOCOL:Int=196608
+const SSL_CODE:Int=80877103
+const CANCEL_CODE:Int=80877102
+const MAX_ITER:Int=1000000
+// The type OIDs the library decodes in binary.
+const T_BOOL:Int=16
+const T_BYTEA:Int=17
+const T_NAME:Int=19
+const T_INT8:Int=20
+const T_INT2:Int=21
+const T_INT4:Int=23
+const T_TEXT:Int=25
+const T_OID:Int=26
+const T_FLOAT4:Int=700
+const T_FLOAT8:Int=701
+const T_BPCHAR:Int=1042
+const T_VARCHAR:Int=1043
+const T_DATE:Int=1082
+const T_TIMESTAMP:Int=1114
+const T_TIMESTAMPTZ:Int=1184
+const T_NUMERIC:Int=1700
+// Microseconds and days from 1970-01-01 to 2000-01-01, where the server counts from.
+const EPOCH_US:Int=946684800000000
+const EPOCH_DAYS:Int=10957
+const INT_MAX:Int=9223372036854775807
+const INT_MIN:Int=-9223372036854775807-1
+fn be16(n:Int)->Bytes{
+Bytes.of([(n>>8)&255,n&255])
+}
+fn be32(n:Int)->Bytes{
+Bytes.of([(n>>24)&255,(n>>16)&255,(n>>8)&255,n&255])
+}
+fn be64(n:Int)->Bytes{
+Bytes.of([(n>>56)&255,(n>>48)&255,(n>>40)&255,(n>>32)&255,(n>>24)&255,(n>>16)&255,(n>>8)&255,n&255])
+}
+fn cstr(s:Str)->Bytes{
+s.to_bytes().plus(Bytes.of([0]))
+}
+// A message: its tag, its length (counting itself) and its body.
+fn msg(tag:Int,body:Bytes)->Bytes{
+Bytes.of([tag]).plus(pg.be32(body.len()+4)).plus(body)
+}
+const HEXD:Str="0123456789abcdef"
+/// The bytes as lower-case hexadecimal.
+pub fn hex(b:Bytes)->Str{
+var parts:List[Str]=[]
+for i in 0..b.len(){
+let x=b.byte_at(i)
+parts.push(pg.HEXD.byte_slice(x>>4,(x>>4)+1))
+parts.push(pg.HEXD.byte_slice(x&15,(x&15)+1))
+}
+Str.join_all(parts)
+}
+fn unhex(s:Str)->Opt[Bytes]{
+let n=s.byte_len()
+if n%2!=0{
+return none
+}
+var out:List[Int]=List.with_capacity(n/2)
+var i=0
+while i<n{
+let a=pg.nibble(s.byte_at(i))
+let b=pg.nibble(s.byte_at(i+1))
+if a<0 or b<0{
+return none
+}
+out.push(a*16+b)
+i+=2
+}
+some(Bytes.of(out))
+}
+fn nibble(c:Int)->Int{
+if c>=48 and c<=57{
+c-48
+}else if c>=97 and c<=102{
+c-87
+}else if c>=65 and c<=70{
+c-55
+}else{
+-1
+}
+}
+// A reader of one message's body: a read past the end sets `bad` and gives 0, an empty text or no bytes.
+struct Rd{
+b:Bytes
+pos:Int
+bad:Bool
+}
+impl pg.Rd{
+fn u8(mut self)->Int{
+if self.pos>=self.b.len(){
+self.bad=true
+return 0
+}
+let v=self.b.byte_at(self.pos)
+self.pos+=1
+v
+}
+fn i16(mut self)->Int{
+let a=self.u8()
+let b=self.u8()
+let v=a*256+b
+if v>=32768{v-65536}else{v}
+}
+fn i32(mut self)->Int{
+var v=self.u8()
+if v>=128{
+v-=256
+}
+for _i in 0..3{
+v=v*256+self.u8()
+}
+v
+}
+fn take(mut self,n:Int)->Bytes{
+if n<0 or n>self.b.len()-self.pos{
+self.bad=true
+return Bytes.of([])
+}
+let r=self.b[self.pos..self.pos+n]
+self.pos+=n
+r
+}
+fn rest(mut self)->Bytes{
+let r=self.b[self.pos..self.b.len()]
+self.pos=self.b.len()
+r
+}
+fn left(self)->Int{
+self.b.len()-self.pos
+}
+fn cstr(mut self)->Str{
+var i=self.pos
+while i<self.b.len()and self.b.byte_at(i)!=0{
+i+=1
+}
+if i>=self.b.len(){
+self.bad=true
+self.pos=self.b.len()
+return""
+}
+let raw=self.b[self.pos..i]
+self.pos=i+1
+match raw.text(){
+some(s)=>s
+none=>{
+self.bad=true
+""
+}
+}
+}
+}
+// A big-endian two's complement number of 1 to 8 bytes (the sign taken from the first).
+fn int_be(b:Bytes)->Int{
+if b.len()==0{
+return 0
+}
+var v=b.byte_at(0)
+if v>=128{
+v-=256
+}
+for i in 1..b.len(){
+v=v*256+b.byte_at(i)
+}
+v
+}
+fn uint_be(b:Bytes)->Int{
+var v=0
+for i in 0..b.len(){
+v=v*256+b.byte_at(i)
+}
+v
+}
+// ------------------------------------------------------------------ dates
+// Days from 1970-01-01 of a day of the proleptic Gregorian calendar (after Howard Hinnant).
+fn days_from_civil(y0:Int,m:Int,d:Int)->Int{
+let y=if m<=2{y0-1}else{y0}
+let era=(if y>=0{y}else{y-399})/400
+let yoe=y-era*400
+let doy=(153*(if m>2{m-3}else{m+9})+2)/5+d-1
+let doe=yoe*365+yoe/4-yoe/100+doy
+era*146097+doe-719468
+}
+fn civil_from_days(z0:Int)->(Int,Int,Int){
+let z=z0+719468
+let era=(if z>=0{z}else{z-146096})/146097
+let doe=z-era*146097
+let yoe=(doe-doe/1460+doe/36524-doe/146096)/365
+let doy=doe-(365*yoe+yoe/4-yoe/100)
+let mp=(5*doy+2)/153
+let d=doy-(153*mp+2)/5+1
+let m=if mp<10{mp+3}else{mp-9}
+let y=yoe+era*400+(if m<=2{1}else{0})
+(y,m,d)
+}
+fn floor_div(a:Int,b:Int)->Int{
+let q=a/b
+if a%b!=0 and((a<0)!=(b<0)){q-1}else{q}
+}
+// The largest day count the library takes (year 294000), so that no calendar arithmetic overflows.
+const DAY_LIMIT:Int=106000000
+/// A day as `2024-03-01` (`infinity` and `-infinity` for the largest and smallest `Int`; a year before 1 is written as the server does, `0044-03-15 BC`).
+pub fn date_text(days:Int)->Str{
+if days==pg.INT_MAX{
+return"infinity"
+}
+if days==pg.INT_MIN{
+return"-infinity"
+}
+let(y,m,d)=pg.civil_from_days(days)
+if y<1{
+return"{pg.pad(1-y,4)}-{pg.pad(m,2)}-{pg.pad(d,2)} BC"
+}
+"{pg.pad(y,4)}-{pg.pad(m,2)}-{pg.pad(d,2)}"
+}
+// A day and the microseconds into it as a timestamp's text.
+fn parts_text(days:Int,rest:Int)->Str{
+let secs=rest/1000000
+let frac=rest%1000000
+var clock="{pg.pad(secs/3600,2)}:{pg.pad((secs/60)%60,2)}:{pg.pad(secs%60,2)}"
+if frac!=0{
+var f=pg.pad(frac,6)
+while f.ends_with("0"){
+f=f[0..f.len()-1]
+}
+clock="{clock}.{f}"
+}
+let d=pg.date_text(days)
+if d.ends_with(" BC"){
+"{d[0..d.len()-3]} {clock} BC"
+}else{
+"{d} {clock}"
+}
+}
+/// A timestamp as `2024-03-01 12:30:00` or with up to six decimals (`2024-03-01 12:30:00.25`), `infinity` and `-infinity` for the largest and smallest `Int`.
+pub fn timestamp_text(us:Int)->Str{
+if us==pg.INT_MAX{
+return"infinity"
+}
+if us==pg.INT_MIN{
+return"-infinity"
+}
+let days=pg.floor_div(us,86400000000)
+pg.parts_text(days,us-days*86400000000)
+}
+fn pad(n:Int,w:Int)->Str{
+let s="{n}"
+if s.len()>=w{s}else{"0".repeat(w-s.len())+s}
+}
+// `2024-03-01` as days since 1970, `none` for anything else.
+fn parse_date(s:Str)->Opt[Int]{
+if s=="infinity"{
+return some(pg.INT_MAX)
+}
+if s=="-infinity"{
+return some(pg.INT_MIN)
+}
+let p=s.split("-")
+if p.len()!=3 or p[0].len()<4 or p[0].len()>6 or p[1].len()!=2 or p[2].len()!=2{
+return none
+}
+let y=p[0].parse_int()?
+let m=p[1].parse_int()?
+let d=p[2].parse_int()?
+if m<1 or m>12 or d<1 or d>31 or y<1{
+return none
+}
+some(pg.days_from_civil(y,m,d))
+}
+// The digits after a decimal point as microseconds (at most six are kept).
+fn frac_us(f:Str)->Opt[Int]{
+if f.len()==0 or not f.chars().all(_.is_digit()){
+return none
+}
+let six=if f.len()>6{f[0..6]}else{f+"0".repeat(6-f.len())}
+six.parse_int()
+}
+// `12:30:00`, `12:30:00.25` as microseconds of the day.
+fn parse_clock(s:Str)->Opt[Int]{
+let p=s.split(":")
+if p.len()!=3 or p[0].len()!=2 or p[1].len()!=2{
+return none
+}
+let h=p[0].parse_int()?
+let m=p[1].parse_int()?
+var sec=0
+var us=0
+match p[2].find("."){
+some(i)=>{
+if i!=2{
+return none
+}
+sec=p[2][0..i].parse_int()?
+us=pg.frac_us(p[2][i+1..p[2].len()])?
+}
+none=>{
+if p[2].len()!=2{
+return none
+}
+sec=p[2].parse_int()?
+}
+}
+if h>24 or m>59 or sec>60{
+return none
+}
+some(((h*60+m)*60+sec)*1000000+us)
+}
+// An offset `+02`, `-05:30`, `+05:30:15` in seconds.
+fn parse_offset(s:Str)->Opt[Int]{
+if s.len()<3{
+return none
+}
+let sign=if s[0..1]=="-"{-1}else{1}
+let p=s[1..s.len()].split(":")
+if p.len()>3 or p[0].len()!=2{
+return none
+}
+var total=p[0].parse_int()?*3600
+if p.len()>1{
+total+=p[1].parse_int()?*60
+}
+if p.len()>2{
+total+=p[2].parse_int()?
+}
+some(sign*total)
+}
+// A timestamp or timestamptz as the server writes it (ISO): microseconds since 1970 in UTC, `none` when it is not that form (BC dates, years over 294000).
+fn parse_timestamp(s:Str,zoned:Bool)->Opt[Int]{
+if s=="infinity"{
+return some(pg.INT_MAX)
+}
+if s=="-infinity"{
+return some(pg.INT_MIN)
+}
+let sp=s.find(" ")?
+let days=pg.parse_date(s[0..sp])?
+var clock=s[sp+1..s.len()]
+var off=0
+if zoned{
+var cut=-1
+for i in 0..clock.len(){
+let c=clock[i..i+1]
+if c=="+"or c=="-"{
+cut=i
+}
+}
+if cut<0{
+return none
+}
+off=pg.parse_offset(clock[cut..clock.len()])?
+clock=clock[0..cut]
+}
+let us=pg.parse_clock(clock)?
+if days>pg.DAY_LIMIT or days<-pg.DAY_LIMIT{
+return none
+}
+some(days*86400000000+us-off*1000000)
+}
+// ------------------------------------------------------------------ values
+/// A float as the server's text form reads it (`NaN`, `Infinity`, `-Infinity`).
+pub fn float_text(x:Float)->Str{
+if x!=x{
+"NaN"
+}else if x==1.0/0.0{
+"Infinity"
+}else if x==-1.0/0.0{
+"-Infinity"
+}else{
+"{x}"
+}
+}
+fn parse_float_text(s:Str)->Opt[Float]{
+if s=="NaN"{
+return some(0.0/0.0)
+}
+if s=="Infinity"{
+return some(1.0/0.0)
+}
+if s=="-Infinity"{
+return some(-1.0/0.0)
+}
+s.parse_float()
+}
+fn text_ok(oid:Int)->Bool{
+oid==pg.T_TEXT or oid==pg.T_VARCHAR or oid==pg.T_BPCHAR or oid==pg.T_NAME
+}
+// The types asked for in binary.
+fn binary_ok(oid:Int)->Bool{
+oid==pg.T_BOOL or oid==pg.T_BYTEA or oid==pg.T_INT8 or oid==pg.T_INT2 or oid==pg.T_INT4 or oid==pg.T_OID or oid==pg.T_FLOAT4 or oid==pg.T_FLOAT8 or oid==pg.T_DATE or oid==pg.T_TIMESTAMP or oid==pg.T_TIMESTAMPTZ or oid==pg.T_NUMERIC or pg.text_ok(oid)
+}
+fn bad_value(what:Str)->pg.Err{
+pg.Err.Proto("a {what} value that is not well formed")
+}
+// A value as text (format 0).
+fn decode_text(oid:Int,b:Bytes)->Res[pg.Value,pg.Err]{
+let s=match b.text(){
+some(s)=>s
+none=>return err(pg.bad_value("text"))
+}
+if oid==pg.T_BOOL{
+if s=="t"{
+return ok(pg.Value.Bool(true))
+}
+if s=="f"{
+return ok(pg.Value.Bool(false))
+}
+return err(pg.bad_value("bool"))
+}
+if oid==pg.T_INT8 or oid==pg.T_INT2 or oid==pg.T_INT4 or oid==pg.T_OID{
+return match s.parse_int(){
+some(n)=>ok(pg.Value.Int(n))
+none=>err(pg.bad_value("integer"))
+}
+}
+if oid==pg.T_FLOAT4 or oid==pg.T_FLOAT8{
+return match pg.parse_float_text(s){
+some(x)=>ok(pg.Value.Float(if oid==pg.T_FLOAT4{x.to[F32]().to[Float]()}else{x}))
+none=>err(pg.bad_value("float"))
+}
+}
+if oid==pg.T_NUMERIC{
+return match decimal.parse(s){
+some(d)=>ok(pg.Value.Dec(d))
+none=>ok(pg.Value.Text(s))
+}
+}
+if oid==pg.T_BYTEA{
+if s.starts_with("\\x"){
+return match pg.unhex(s[2..s.len()]){
+some(x)=>ok(pg.Value.Raw(x))
+none=>err(pg.bad_value("bytea"))
+}
+}
+return ok(pg.Value.Raw(b))
+}
+if oid==pg.T_DATE{
+return match pg.parse_date(s){
+some(d)=>ok(pg.Value.Date(d))
+none=>ok(pg.Value.Text(s))
+}
+}
+if oid==pg.T_TIMESTAMP or oid==pg.T_TIMESTAMPTZ{
+return match pg.parse_timestamp(s,oid==pg.T_TIMESTAMPTZ){
+some(t)=>ok(pg.Value.Timestamp(t))
+none=>ok(pg.Value.Text(s))
+}
+}
+ok(pg.Value.Text(s))
+}
+// A numeric in binary: ndigits, weight, sign, dscale, then ndigits base-10000 digits.
+fn decode_numeric(b:Bytes)->Res[pg.Value,pg.Err]{
+var r=pg.Rd{b:b,pos:0,bad:false}
+let nd=r.i16()
+let weight=r.i16()
+let sign=r.i16()&65535
+let dscale=r.i16()&65535
+if r.bad or nd<0 or r.left()!=nd*2 or dscale>16383 or weight>32767 or weight<-32768{
+return err(pg.bad_value("numeric"))
+}
+if sign==49152{
+return ok(pg.Value.Text("NaN"))
+}
+if sign==53248{
+return ok(pg.Value.Text("Infinity"))
+}
+if sign==61440{
+return ok(pg.Value.Text("-Infinity"))
+}
+if sign!=0 and sign!=16384{
+return err(pg.bad_value("numeric"))
+}
+var digits:List[Int]=[]
+for _i in 0..nd{
+let d=r.i16()
+if d<0 or d>9999{
+return err(pg.bad_value("numeric"))
+}
+digits.push(d)
+}
+var ip:List[Str]=[]
+var i=0
+while i<=weight{
+let d=if i<nd{digits[i]}else{0}
+ip.push(if i==0{"{d}"}else{pg.pad(d,4)})
+i+=1
+}
+let whole=if ip.len()==0{"0"}else{Str.join_all(ip)}
+var fp:List[Str]=[]
+var j=weight+1
+var have=0
+while have<dscale{
+let d=if j>=0 and j<nd{digits[j]}else{0}
+fp.push(pg.pad(d,4))
+have+=4
+j+=1
+}
+var frac=Str.join_all(fp)
+if frac.len()>dscale{
+frac=frac[0..dscale]
+}
+let text="{if sign==16384{"-"}else{""}}{whole}{if dscale>0{"."+frac}else{""}}"
+match decimal.parse(text){
+some(d)=>ok(pg.Value.Dec(d))
+none=>err(pg.bad_value("numeric"))
+}
+}
+// A value as the server sent it (`fmt` 0 text, 1 binary).
+fn decode(oid:Int,fmt:Int,b:Bytes)->Res[pg.Value,pg.Err]{
+if fmt==0{
+return pg.decode_text(oid,b)
+}
+let n=b.len()
+if oid==pg.T_BOOL{
+if n!=1{
+return err(pg.bad_value("bool"))
+}
+return ok(pg.Value.Bool(b.byte_at(0)!=0))
+}
+if oid==pg.T_INT2{
+if n!=2{
+return err(pg.bad_value("int2"))
+}
+return ok(pg.Value.Int(pg.int_be(b)))
+}
+if oid==pg.T_INT4{
+if n!=4{
+return err(pg.bad_value("int4"))
+}
+return ok(pg.Value.Int(pg.int_be(b)))
+}
+if oid==pg.T_OID{
+if n!=4{
+return err(pg.bad_value("oid"))
+}
+return ok(pg.Value.Int(pg.uint_be(b)))
+}
+if oid==pg.T_INT8{
+if n!=8{
+return err(pg.bad_value("int8"))
+}
+return ok(pg.Value.Int(pg.int_be(b)))
+}
+if oid==pg.T_FLOAT4{
+if n!=4{
+return err(pg.bad_value("float4"))
+}
+return ok(pg.Value.Float(F32.from_bits(pg.uint_be(b)).to[Float]()))
+}
+if oid==pg.T_FLOAT8{
+if n!=8{
+return err(pg.bad_value("float8"))
+}
+return ok(pg.Value.Float(Float.from_bits(pg.int_be(b))))
+}
+if oid==pg.T_BYTEA{
+return ok(pg.Value.Raw(b))
+}
+if pg.text_ok(oid){
+return match b.text(){
+some(s)=>ok(pg.Value.Text(s))
+none=>err(pg.bad_value("text"))
+}
+}
+if oid==pg.T_NUMERIC{
+return pg.decode_numeric(b)
+}
+if oid==pg.T_DATE{
+if n!=4{
+return err(pg.bad_value("date"))
+}
+let d=pg.int_be(b)
+if d==2147483647{
+return ok(pg.Value.Date(pg.INT_MAX))
+}
+if d==-2147483648{
+return ok(pg.Value.Date(pg.INT_MIN))
+}
+if d+pg.EPOCH_DAYS<-719162{
+return ok(pg.Value.Text(pg.date_text(d+pg.EPOCH_DAYS)))
+}
+return ok(pg.Value.Date(d+pg.EPOCH_DAYS))
+}
+if oid==pg.T_TIMESTAMP or oid==pg.T_TIMESTAMPTZ{
+if n!=8{
+return err(pg.bad_value("timestamp"))
+}
+let t=pg.int_be(b)
+if t==pg.INT_MAX or t==pg.INT_MIN{
+return ok(pg.Value.Timestamp(t))
+}
+let days=pg.floor_div(t,86400000000)
+if t>pg.INT_MAX-pg.EPOCH_US or days+pg.EPOCH_DAYS<-719162{
+return ok(pg.Value.Text(pg.parts_text(days+pg.EPOCH_DAYS,t-days*86400000000)))
+}
+return ok(pg.Value.Timestamp(t+pg.EPOCH_US))
+}
+ok(pg.Value.Raw(b))
+}
+// A parameter as it goes in Bind: its format (0 text, 1 binary) and its bytes (`none` for NULL), for a parameter of type `oid`.
+fn encode_param(v:pg.Value,oid:Int,at:Int)->Res[(Int,Opt[Bytes]),pg.Err]{
+let what="parameter {at+1}"
+match v{
+Null=>ok((0,none))
+Text(s)=>{
+if s.contains("\0"){
+return err(pg.Err.Param("{what} is text with a NUL character"))
+}
+ok((0,some(s.to_bytes())))
+}
+Bool(b)=>{
+if oid==pg.T_BOOL{
+return ok((1,some(Bytes.of([if b{1}else{0}]))))
+}
+ok((0,some((if b{"true"}else{"false"}).to_bytes())))
+}
+Int(n)=>{
+if oid==pg.T_INT2{
+if n<-32768 or n>32767{
+return err(pg.Err.Param("{what}, {n}, does not fit int2"))
+}
+return ok((1,some(pg.be16(n))))
+}
+if oid==pg.T_INT4{
+if n<-2147483648 or n>2147483647{
+return err(pg.Err.Param("{what}, {n}, does not fit int4"))
+}
+return ok((1,some(pg.be32(n))))
+}
+if oid==pg.T_OID{
+if n<0 or n>4294967295{
+return err(pg.Err.Param("{what}, {n}, does not fit oid"))
+}
+return ok((1,some(pg.be32(n))))
+}
+if oid==pg.T_INT8{
+return ok((1,some(pg.be64(n))))
+}
+ok((0,some("{n}".to_bytes())))
+}
+Float(x)=>{
+if oid==pg.T_FLOAT8{
+return ok((1,some(pg.be64(x.bits()))))
+}
+if oid==pg.T_FLOAT4{
+return ok((1,some(pg.be32(x.to[F32]().bits()))))
+}
+ok((0,some(pg.float_text(x).to_bytes())))
+}
+Raw(b)=>{
+if oid==pg.T_BYTEA{
+return ok((1,some(b)))
+}
+err(pg.Err.Param("{what} is bytes and the statement wants type {oid}, not bytea"))
+}
+Dec(d)=>ok((0,some(d.show().to_bytes())))
+Date(d)=>{
+if oid!=pg.T_DATE{
+return ok((0,some(pg.date_text(d).to_bytes())))
+}
+if d==pg.INT_MAX{
+return ok((1,some(pg.be32(2147483647))))
+}
+if d==pg.INT_MIN{
+return ok((1,some(pg.be32(-2147483648))))
+}
+if d-pg.EPOCH_DAYS<-2147483647 or d-pg.EPOCH_DAYS>2147483646{
+return err(pg.Err.Param("{what} is a date out of range"))
+}
+ok((1,some(pg.be32(d-pg.EPOCH_DAYS))))
+}
+Timestamp(t)=>{
+if oid!=pg.T_TIMESTAMP and oid!=pg.T_TIMESTAMPTZ{
+return ok((0,some(pg.timestamp_text(t).to_bytes())))
+}
+if t==pg.INT_MAX or t==pg.INT_MIN{
+return ok((1,some(pg.be64(t))))
+}
+if t<pg.INT_MIN+pg.EPOCH_US{
+return err(pg.Err.Param("{what} is a timestamp out of range"))
+}
+ok((1,some(pg.be64(t-pg.EPOCH_US))))
+}
+}
+}
+// ------------------------------------------------------------------ authentication
+// PBKDF2 with HMAC-SHA-256 for one block (a 32-byte key), RFC 8018.
+fn pbkdf2(pw:Bytes,salt:Bytes,iter:Int)->Bytes{
+var u=crypto.hmac(crypto.Hash.Sha256,pw,salt.plus(pg.be32(1)))
+var t=u.to_list()
+for _i in 1..iter{
+u=crypto.hmac(crypto.Hash.Sha256,pw,u)
+let ul=u.to_list()
+for k in 0..32{
+t[k]=t[k]^ul[k]
+}
+}
+Bytes.of(t)
+}
+fn xor_bytes(a:Bytes,b:Bytes)->Bytes{
+var out:List[Int]=[]
+for i in 0..a.len(){
+out.push(a.byte_at(i)^b.byte_at(i))
+}
+Bytes.of(out)
+}
+// ------------------------------------------------------------------ the protocol core
+// What an ErrorResponse or NoticeResponse says: a list of (field byte, text) up to the 0 byte.
+fn read_error(body:Bytes)->pg.DbError{
+var e=pg.DbError{severity:"",code:"",message:"",detail:"",hint:"",position:0,context:"",schema:"",table:"",column:"",datatype:"",constraint:""}
+var r=pg.Rd{b:body,pos:0,bad:false}
+var vsev=""
+loop{
+let f=r.u8()
+if f==0 or r.bad{
+break
+}
+let v=r.cstr()
+if r.bad{
+break
+}
+if f==83{
+e.severity=v
+}else if f==86{
+vsev=v
+}else if f==67{
+e.code=v
+}else if f==77{
+e.message=v
+}else if f==68{
+e.detail=v
+}else if f==72{
+e.hint=v
+}else if f==80{
+e.position=v.parse_int().unwrap_or(0)
+}else if f==87{
+e.context=v
+}else if f==115{
+e.schema=v
+}else if f==116{
+e.table=v
+}else if f==99{
+e.column=v
+}else if f==100{
+e.datatype=v
+}else if f==110{
+e.constraint=v
+}
+}
+if vsev!=""{
+e.severity=vsev
+}
+e
+}
+/// The protocol, one side of it. Make one with `core`, call `start`, then `feed` what arrives, `take` what to send, and `finish` to learn that the operation ended.
+pub struct Core{
+priv o:pg.Options
+priv nonce:Bytes
+priv buf:Bytes
+priv pos:Int
+// Pieces that came while a long message was incomplete, and the length of that message (0: not known): they are joined once, when it is all there.
+priv parts:List[Bytes]
+priv queued:Int
+priv need:Int
+priv out:List[Bytes]
+// 0 new, 1 starting up, 2 idle, 3 busy, 4 dead.
+priv phase:Int
+priv fatal:Opt[pg.Err]
+priv authed:Bool
+// SCRAM: 0 not started, 1 first message sent, 2 final sent, 3 server verified.
+priv sc:Int
+priv cnonce:Str
+priv first_bare:Str
+priv want_sig:Bytes
+priv params:Map[Str,Str]
+priv pid:Int
+priv secret:Bytes
+priv tx:Int
+priv stmts:Map[Str,pg.Stmt]
+// The operation: 0 none, 1 startup, 2 simple query, 3 one-shot extended query, 4 prepare, 5 run a prepared statement, 6 close a statement.
+priv kind:Int
+// For 3: 1 waiting for the description, 2 bound, 3 failed (waiting for the Sync).
+priv stage:Int
+priv op_name:Str
+priv op_params:List[pg.Value]
+priv desc_params:List[Int]
+priv desc_cols:List[pg.Col]
+priv cols:List[pg.Col]
+priv rows:List[List[pg.Value]]
+priv sets:List[pg.Rows]
+priv fail:Opt[pg.Err]
+priv copy_in:Opt[Bytes]
+priv copy_out:List[Bytes]
+priv res:Opt[Res[List[pg.Rows],pg.Err]]
+priv notices:List[pg.DbError]
+priv notes:List[pg.Notification]
+}
+/// A core for the options and the nonce (at least 12 random bytes; SCRAM sends them in base 64). Call `start` next.
+pub fn core(o:pg.Options,nonce:Bytes)->pg.Core{
+pg.Core{o:o,nonce:nonce,buf:Bytes.of([]),pos:0,parts:[],queued:0,need:0,out:[],phase:0,fatal:none,authed:false,sc:0,cnonce:"",first_bare:"",want_sig:Bytes.of([]),params:Map.new(),pid:0,secret:Bytes.of([]),tx:73,stmts:Map.new(),kind:0,stage:0,op_name:"",op_params:[],desc_params:[],desc_cols:[],cols:[],rows:[],sets:[],fail:none,copy_in:none,copy_out:[],res:none,notices:[],notes:[]}
+}
+/// The bytes that ask whether the server speaks TLS (the answer is one byte, `S` or `N`).
+pub fn ssl_request()->Bytes{
+pg.be32(8).plus(pg.be32(pg.SSL_CODE))
+}
+/// The bytes that ask the server to cancel what the backend `pid` with this `key` is running, on a new connection.
+pub fn cancel_request(pid:Int,key:Bytes)->Bytes{
+pg.be32(12+key.len()).plus(pg.be32(pg.CANCEL_CODE)).plus(pg.be32(pid)).plus(key)
+}
+fn clean(s:Str)->Bool{
+not s.contains("\0")
+}
+impl pg.Core{
+fn die(mut self,e:pg.Err){
+if self.phase!=4{
+self.phase=4
+self.fatal=some(e)
+}
+self.buf=Bytes.of([])
+self.pos=0
+self.parts=[]
+self.queued=0
+self.need=0
+}
+fn bad_msg(mut self,tag:Int){
+self.die(pg.Err.Proto("a message with tag {tag} that is cut short"))
+}
+// Sets an operation going.
+fn begin(mut self,kind:Int){
+self.kind=kind
+self.stage=0
+self.op_name=""
+self.op_params=[]
+self.desc_params=[]
+self.desc_cols=[]
+self.cols=[]
+self.rows=[]
+self.sets=[]
+self.fail=none
+self.copy_in=none
+self.copy_out=[]
+self.res=none
+self.phase=3
+}
+// A new operation may start: not dead, not busy.
+fn idle(self)->Res[(),pg.Err]{
+if self.phase==4{
+return err(self.fatal.unwrap_or(pg.Err.Closed))
+}
+if self.phase!=2{
+return err(pg.Err.Param("the connection is busy or not started"))
+}
+ok(())
+}
+/// Queues the startup message. The authentication follows by itself; `finish` gives `ok([])` when the server is ready.
+pub fn start(mut self){
+if self.phase!=0{
+return
+}
+var nul=not pg.clean(self.o.user)or not pg.clean(self.o.database)or not pg.clean(self.o.password)
+for(k,v)in self.o.params{
+if not pg.clean(k)or not pg.clean(v){
+nul=true
+}
+}
+if nul{
+self.die(pg.Err.Param("a user name, database, password or startup parameter has a NUL character"))
+return
+}
+var parts=[pg.be32(pg.PROTOCOL),pg.cstr("user"),pg.cstr(self.o.user)]
+if self.o.database!=""{
+parts.push(pg.cstr("database"))
+parts.push(pg.cstr(self.o.database))
+}
+parts.push(pg.cstr("client_encoding"))
+parts.push(pg.cstr("UTF8"))
+parts.push(pg.cstr("DateStyle"))
+parts.push(pg.cstr("ISO, MDY"))
+for(k,v)in self.o.params{
+if k!="user"and k!="database"and k!="client_encoding"and k!="DateStyle"and k!="replication"and k!=""{
+parts.push(pg.cstr(k))
+parts.push(pg.cstr(v))
+}
+}
+parts.push(Bytes.of([0]))
+let body=Bytes.join_all(parts)
+self.out.push(pg.be32(body.len()+4).plus(body))
+self.begin(1)
+self.phase=1
+}
+/// What the core has to send now (empty: nothing); each call empties it.
+pub fn take(mut self)->Bytes{
+if self.out.is_empty(){
+return Bytes.of([])
+}
+let all=Bytes.join_all(self.out)
+self.out.clear()
+all
+}
+/// Takes in bytes of the server, as many as arrived, and acts on every whole message.
+pub fn feed(mut self,data:Bytes){
+if self.phase==4{
+return
+}
+if self.need>0 and self.buf.len()-self.pos+self.queued+data.len()<self.need{
+self.parts.push(data)
+self.queued+=data.len()
+return
+}
+var all:List[Bytes]=[]
+if self.pos<self.buf.len(){
+all.push(self.buf[self.pos..self.buf.len()])
+}
+for p in self.parts{
+all.push(p)
+}
+all.push(data)
+self.buf=Bytes.join_all(all)
+self.parts=[]
+self.queued=0
+self.pos=0
+self.process()
+}
+/// The server's end of the stream came: the core is dead (an operation under way fails with `Closed`).
+pub fn hangup(mut self){
+self.die(pg.Err.Closed)
+}
+/// A failure of the transport: the core is dead.
+pub fn broke(mut self,e:pg.Err){
+self.die(e)
+}
+fn process(mut self){
+self.need=0
+loop{
+if self.phase==4{
+return
+}
+let avail=self.buf.len()-self.pos
+if avail<5{
+return
+}
+let tag=self.buf.byte_at(self.pos)
+let len=pg.int_be(self.buf[self.pos+1..self.pos+5])
+if len<4 or len-4>self.o.max_message{
+self.die(pg.Err.Proto("a message of length {len}"))
+return
+}
+if avail<1+len{
+self.need=1+len
+return
+}
+let body=self.buf[self.pos+5..self.pos+1+len]
+self.pos+=1+len
+self.handle(tag,body)
+}
+}
+// What the messages do.
+fn handle(mut self,tag:Int,body:Bytes){
+if not self.authed and tag!=82 and tag!=69 and tag!=78 and tag!=118{
+self.die(pg.Err.Proto("message {tag} before the server accepted us"))
+return
+}
+var r=pg.Rd{b:body,pos:0,bad:false}
+if tag==82{
+self.on_auth(body)
+}else if tag==83{
+let k=r.cstr()
+let v=r.cstr()
+if r.bad{
+self.bad_msg(tag)
+return
+}
+self.params.insert(k,v)
+}else if tag==75{
+self.pid=r.i32()
+self.secret=r.rest()
+if r.bad or self.secret.len()<4{
+self.bad_msg(tag)
+}
+}else if tag==90{
+let st=r.u8()
+if r.bad or(st!=73 and st!=84 and st!=69){
+self.bad_msg(tag)
+return
+}
+self.tx=st
+self.ready()
+}else if tag==69{
+let e=pg.read_error(body)
+if self.phase==1{
+self.die(pg.Err.Server(e))
+}else{
+self.on_error(pg.Err.Server(e))
+}
+}else if tag==78{
+if self.notices.len()<64{
+self.notices.push(pg.read_error(body))
+}
+}else if tag==65{
+let pid=r.i32()
+let ch=r.cstr()
+let pl=r.cstr()
+if r.bad{
+self.bad_msg(tag)
+return
+}
+if self.notes.len()<1024{
+self.notes.push(pg.Notification{pid:pid,channel:ch,payload:pl})
+}
+}else if tag==84{
+self.on_row_description(body)
+}else if tag==68{
+self.on_data_row(body)
+}else if tag==67{
+let t=r.cstr()
+if r.bad{
+self.bad_msg(tag)
+return
+}
+self.on_complete(t)
+}else if tag==73{
+self.on_complete("")
+}else if tag==110{
+let ps=self.desc_params
+self.on_described(ps,[])
+}else if tag==116{
+let n=r.i16()
+var ps:List[Int]=[]
+for _i in 0..n{
+ps.push(r.i32()&4294967295)
+}
+if r.bad or n<0 or r.left()!=0{
+self.bad_msg(tag)
+return
+}
+self.desc_params=ps
+}else if tag==49 or tag==50 or tag==51 or tag==118{
+// ParseComplete, BindComplete, CloseComplete, NegotiateProtocolVersion: nothing to do.
+}else if tag==71{
+self.on_copy_in()
+}else if tag==72{
+if self.kind!=2{
+self.die(pg.Err.Proto("COPY data nobody asked for"))
+}
+}else if tag==100{
+if self.kind!=2{
+self.die(pg.Err.Proto("COPY data nobody asked for"))
+return
+}
+self.copy_out.push(body)
+}else if tag==99{
+if self.kind!=2{
+self.die(pg.Err.Proto("COPY data nobody asked for"))
+}
+}else{
+self.die(pg.Err.Proto("a message with the unknown tag {tag}"))
+}
+}
+fn on_auth(mut self,body:Bytes){
+var r=pg.Rd{b:body,pos:0,bad:false}
+let code=r.i32()
+if r.bad{
+self.bad_msg(82)
+return
+}
+if self.authed{
+self.die(pg.Err.Proto("an authentication message after the server accepted us"))
+return
+}
+if code==0{
+if self.sc==1 or self.sc==2{
+self.die(pg.Err.Auth("the server said yes before SCRAM was finished"))
+return
+}
+self.authed=true
+}else if code==3{
+if self.sc!=0{
+self.die(pg.Err.Proto("a password request in the middle of SCRAM"))
+return
+}
+if not self.o.allow_cleartext{
+self.die(pg.Err.Auth("the server asks for the password in clear: set allow_cleartext to send it"))
+return
+}
+if self.o.password==""{
+self.die(pg.Err.Auth("the server asks for a password and there is none"))
+return
+}
+self.out.push(pg.msg(112,pg.cstr(self.o.password)))
+}else if code==5{
+self.die(pg.Err.Auth("md5 password authentication is not supported (use scram-sha-256)"))
+}else if code==10{
+self.sasl_start(r)
+}else if code==11{
+self.sasl_continue(r.rest())
+}else if code==12{
+self.sasl_final(r.rest())
+}else{
+self.die(pg.Err.Auth("authentication method {code} is not supported"))
+}
+}
+fn sasl_start(mut self,rd:pg.Rd){
+var r=rd
+if self.sc!=0{
+self.die(pg.Err.Proto("SASL offered twice"))
+return
+}
+var found=false
+loop{
+let m=r.cstr()
+if r.bad{
+self.bad_msg(82)
+return
+}
+if m==""{
+break
+}
+if m=="SCRAM-SHA-256"{
+found=true
+}
+}
+if not found{
+self.die(pg.Err.Auth("the server offers no SASL method we speak (only SCRAM-SHA-256 is)"))
+return
+}
+if self.o.password==""{
+self.die(pg.Err.Auth("the server asks for a password and there is none"))
+return
+}
+if self.nonce.len()<12{
+self.die(pg.Err.Auth("no random nonce for SCRAM"))
+return
+}
+self.cnonce=base64.encode_bytes(self.nonce,false)
+self.first_bare="n=,r={self.cnonce}"
+let data="n,,{self.first_bare}".to_bytes()
+self.out.push(pg.msg(112,pg.cstr("SCRAM-SHA-256").plus(pg.be32(data.len())).plus(data)))
+self.sc=1
+}
+fn sasl_continue(mut self,data:Bytes){
+if self.sc!=1{
+self.die(pg.Err.Proto("SASL data out of turn"))
+return
+}
+let text=match data.text(){
+some(t)=>t
+none=>{
+self.die(pg.Err.Auth("the SCRAM message of the server is not text"))
+return
+}
+}
+var rn=""
+var salt=""
+var iter=0
+for f in text.split(","){
+if f.starts_with("r="){
+rn=f[2..f.len()]
+}else if f.starts_with("s="){
+salt=f[2..f.len()]
+}else if f.starts_with("i="){
+iter=f[2..f.len()].parse_int().unwrap_or(0)
+}
+}
+if not rn.starts_with(self.cnonce)or rn.len()<=self.cnonce.len(){
+self.die(pg.Err.Auth("the server's SCRAM nonce does not extend ours"))
+return
+}
+let saltb=match base64.decode_bytes(salt){
+ok(b)=>b
+err(_)=>{
+self.die(pg.Err.Auth("the SCRAM salt is not base 64"))
+return
+}
+}
+if saltb.len()==0 or iter<1 or iter>pg.MAX_ITER{
+self.die(pg.Err.Auth("the SCRAM salt or iteration count is out of range ({iter})"))
+return
+}
+let salted=pg.pbkdf2(self.o.password.to_bytes(),saltb,iter)
+let ck=crypto.hmac(crypto.Hash.Sha256,salted,"Client Key".to_bytes())
+let stored=crypto.sha256(ck)
+let cfwp="c=biws,r={rn}"
+let auth="{self.first_bare},{text},{cfwp}".to_bytes()
+let sig=crypto.hmac(crypto.Hash.Sha256,stored,auth)
+let proof=pg.xor_bytes(ck,sig)
+let fin="{cfwp},p={base64.encode_bytes(proof,false)}"
+self.out.push(pg.msg(112,fin.to_bytes()))
+let sk=crypto.hmac(crypto.Hash.Sha256,salted,"Server Key".to_bytes())
+self.want_sig=crypto.hmac(crypto.Hash.Sha256,sk,auth)
+self.sc=2
+}
+fn sasl_final(mut self,data:Bytes){
+if self.sc!=2{
+self.die(pg.Err.Proto("SASL final data out of turn"))
+return
+}
+let text=match data.text(){
+some(t)=>t
+none=>{
+self.die(pg.Err.Auth("the SCRAM message of the server is not text"))
+return
+}
+}
+if text.starts_with("e="){
+self.die(pg.Err.Auth("the server's SCRAM error: {text[2..text.len()]}"))
+return
+}
+if not text.starts_with("v="){
+self.die(pg.Err.Auth("the final SCRAM message has no signature"))
+return
+}
+match base64.decode_bytes(text[2..text.len()]){
+ok(sig)=>{
+if sig!=self.want_sig{
+self.die(pg.Err.Auth("the server's SCRAM signature is wrong: it does not know the password"))
+return
+}
+}
+err(_)=>{
+self.die(pg.Err.Auth("the server's SCRAM signature is not base 64"))
+return
+}
+}
+self.sc=3
+}
+// An ErrorResponse of the operation: kept, and the server is waited for to say it is ready.
+fn on_error(mut self,e:pg.Err){
+if self.fail.is_none(){
+self.fail=some(e)
+}
+self.cols=[]
+self.rows=[]
+if self.kind==3 and self.stage==1{
+// Only a Flush was sent: the Sync that ends the failed exchange.
+self.out.push(pg.msg(83,Bytes.of([])))
+self.stage=3
+}
+}
+fn on_row_description(mut self,body:Bytes){
+var r=pg.Rd{b:body,pos:0,bad:false}
+let n=r.i16()
+var cols:List[pg.Col]=[]
+for _i in 0..n{
+let name=r.cstr()
+let _table=r.i32()
+let _attr=r.i16()
+let oid=r.i32()&4294967295
+let _size=r.i16()
+let _mod=r.i32()
+let fmt=r.i16()
+if r.bad{
+break
+}
+cols.push(pg.Col{name:name,oid:oid,fmt:fmt})
+}
+if r.bad or n<0 or r.left()!=0 or(pg.fmt_bad(cols)){
+self.bad_msg(84)
+return
+}
+if self.kind==2{
+self.cols=cols
+self.rows=[]
+}else if(self.kind==3 and self.stage==1)or self.kind==4{
+let ps=self.desc_params
+self.on_described(ps,cols)
+}else{
+self.die(pg.Err.Proto("a row description nobody asked for"))
+}
+}
+// The description of a statement (Describe S gave its parameters, then its columns or NoData).
+fn on_described(mut self,ps:List[Int],cols:List[pg.Col]){
+if self.kind==2{
+// NoData has no meaning for a simple query.
+self.die(pg.Err.Proto("NoData in a simple query"))
+return
+}
+if not((self.kind==3 and self.stage==1)or self.kind==4){
+self.die(pg.Err.Proto("a description nobody asked for"))
+return
+}
+var cs:List[pg.Col]=[]
+for c in cols{
+cs.push(pg.Col{name:c.name,oid:c.oid,fmt:if pg.binary_ok(c.oid){1}else{0}})
+}
+self.desc_cols=cs
+if self.kind==4{
+return
+}
+// One-shot extended query: bind and run with what the server said the parameters are.
+let vals=self.op_params
+self.bind_and_run("",ps,cs,vals)
+}
+// Queues Bind, Execute and Sync of the statement `name` with the values; a value that does not fit ends the exchange with Sync.
+fn bind_and_run(mut self,name:Str,ps:List[Int],cs:List[pg.Col],vals:List[pg.Value]){
+if ps.len()!=vals.len(){
+self.fail=some(pg.Err.Param("the statement has {ps.len()} parameters and {vals.len()} values were given"))
+self.out.push(pg.msg(83,Bytes.of([])))
+self.stage=3
+return
+}
+var fmts:List[Bytes]=[]
+var vs:List[Bytes]=[]
+for i in 0..vals.len(){
+match pg.encode_param(vals[i],ps[i],i){
+ok((f,data))=>{
+fmts.push(pg.be16(f))
+match data{
+some(d)=>vs.push(pg.be32(d.len()).plus(d))
+none=>vs.push(pg.be32(-1))
+}
+}
+err(e)=>{
+self.fail=some(e)
+self.out.push(pg.msg(83,Bytes.of([])))
+self.stage=3
+return
+}
+}
+}
+var rf:List[Bytes]=[]
+for c in cs{
+rf.push(pg.be16(c.fmt))
+}
+let bind=pg.cstr("").plus(pg.cstr(name)).plus(pg.be16(vals.len())).plus(Bytes.join_all(fmts)).plus(pg.be16(vals.len())).plus(Bytes.join_all(vs)).plus(pg.be16(cs.len())).plus(Bytes.join_all(rf))
+self.out.push(pg.msg(66,bind))
+self.out.push(pg.msg(69,pg.cstr("").plus(pg.be32(0))))
+self.out.push(pg.msg(83,Bytes.of([])))
+self.cols=cs
+self.rows=[]
+self.stage=2
+}
+fn on_data_row(mut self,body:Bytes){
+if self.kind==0 or self.kind==1 or self.kind==4 or self.kind==6 or(self.kind==3 and self.stage!=2){
+self.die(pg.Err.Proto("a row nobody asked for"))
+return
+}
+if self.fail.is_some(){
+return
+}
+var r=pg.Rd{b:body,pos:0,bad:false}
+let n=r.i16()
+if r.bad or n!=self.cols.len(){
+self.die(pg.Err.Proto("a row of {n} columns for {self.cols.len()}"))
+return
+}
+var row:List[pg.Value]=List.with_capacity(n)
+for i in 0..n{
+let len=r.i32()
+if r.bad or len<-1{
+self.bad_msg(68)
+return
+}
+if len==-1{
+row.push(pg.Value.Null)
+continue
+}
+let raw=r.take(len)
+if r.bad{
+self.bad_msg(68)
+return
+}
+match pg.decode(self.cols[i].oid,self.cols[i].fmt,raw){
+ok(v)=>row.push(v)
+err(e)=>{
+self.die(e)
+return
+}
+}
+}
+if r.left()!=0{
+self.bad_msg(68)
+return
+}
+self.rows.push(row)
+}
+fn on_complete(mut self,tag:Str){
+if self.kind==0 or self.kind==1 or self.kind==4 or self.kind==6 or(self.kind==3 and self.stage!=2){
+self.die(pg.Err.Proto("a command tag nobody asked for"))
+return
+}
+if self.fail.is_some(){
+return
+}
+var affected=0
+let words=tag.split(" ")
+if words.len()>0{
+affected=words[words.len()-1].parse_int().unwrap_or(0)
+}
+let data=Bytes.join_all(self.copy_out)
+self.copy_out=[]
+self.sets.push(pg.Rows{cols:self.cols,rows:self.rows,tag:tag,affected:affected,data:data})
+if self.kind==2{
+self.cols=[]
+}
+self.rows=[]
+}
+fn on_copy_in(mut self){
+if self.kind!=2{
+self.die(pg.Err.Proto("COPY data nobody asked for"))
+return
+}
+match self.copy_in{
+some(data)=>{
+var at=0
+while at<data.len(){
+let end=if data.len()-at>65536{at+65536}else{data.len()}
+self.out.push(pg.msg(100,data[at..end]))
+at=end
+}
+self.out.push(pg.msg(99,Bytes.of([])))
+self.copy_in=none
+}
+none=>{
+self.out.push(pg.msg(102,pg.cstr("no data to copy in")))
+}
+}
+}
+// ReadyForQuery: the operation is over.
+fn ready(mut self){
+if self.kind==0{
+if self.phase==1{
+self.phase=2
+}
+return
+}
+let kind=self.kind
+if self.fail.is_none(){
+if self.sc==1 or self.sc==2{
+self.die(pg.Err.Auth("the server was ready before SCRAM was finished"))
+return
+}
+if kind==3 and self.stage!=2{
+self.die(pg.Err.Proto("ready before the statement was described"))
+return
+}
+}
+if kind==4 and self.fail.is_none(){
+self.stmts.insert(self.op_name,pg.Stmt{name:self.op_name,params:self.desc_params,cols:self.desc_cols})
+}
+if kind==6 and self.fail.is_none(){
+self.stmts.remove(self.op_name)
+}
+let result=match self.fail{
+some(e)=>err(e)
+none=>ok(self.sets)
+}
+self.res=some(result)
+self.kind=0
+self.stage=0
+self.phase=2
+self.cols=[]
+self.rows=[]
+self.sets=[]
+self.fail=none
+self.copy_out=[]
+}
+/// `some(result)` once the operation has ended (the startup, a query, ...), `none` while it has not; a dead core gives its error. The result of a successful operation is the list of its answers, one per statement (`[]` for the startup).
+pub fn finish(mut self)->Opt[Res[List[pg.Rows],pg.Err]]{
+if self.res.is_some(){
+let r=self.res
+self.res=none
+return r
+}
+if self.phase==4{
+return some(err(self.fatal.unwrap_or(pg.Err.Closed)))
+}
+none
+}
+/// Whether the core can start an operation.
+pub fn is_idle(self)->Bool{
+self.phase==2
+}
+/// Whether the core is dead: `finish` gives the reason.
+pub fn is_dead(self)->Bool{
+self.phase==4
+}
+/// The transaction state the server reported with its last ReadyForQuery: `I` (73) idle, `T` (84) in a transaction, `E` (69) in a failed one.
+pub fn tx_status(self)->Int{
+self.tx
+}
+/// A server parameter (`server_version`, `client_encoding`, `TimeZone`, ...), as the server reported it.
+pub fn param(self,name:Str)->Opt[Str]{
+self.params.get(name)
+}
+/// The process id of the backend and the secret key `cancel_request` needs.
+pub fn backend_key(self)->(Int,Bytes){
+(self.pid,self.secret)
+}
+/// The notices that arrived since the last call (warnings of the server; at most 64 are kept).
+pub fn take_notices(mut self)->List[pg.DbError]{
+let n=self.notices
+self.notices=[]
+n
+}
+/// The NOTIFYs that arrived since the last call.
+pub fn take_notifications(mut self)->List[pg.Notification]{
+let n=self.notes
+self.notes=[]
+n
+}
+fn requeue(mut self,rest:List[pg.Notification]){
+self.notes=rest+self.notes
+}
+/// The prepared statement `name`, if it was prepared.
+pub fn statement(self,name:Str)->Opt[pg.Stmt]{
+self.stmts.get(name)
+}
+/// Starts a simple query: `sql` may hold several statements and gives one `Rows` for each; the values come as text.
+pub fn query(mut self,sql:Str)->Res[(),pg.Err]{
+self.idle()?
+if not pg.clean(sql){
+return err(pg.Err.Param("the statement has a NUL character"))
+}
+self.out.push(pg.msg(81,pg.cstr(sql)))
+self.begin(2)
+ok(())
+}
+/// Starts a statement with parameters (`$1`, `$2`, ...): Parse, Describe, then Bind and Execute with the types the server found for the parameters. One statement, one `Rows`.
+pub fn exec(mut self,sql:Str,vals:List[pg.Value])->Res[(),pg.Err]{
+self.idle()?
+if not pg.clean(sql){
+return err(pg.Err.Param("the statement has a NUL character"))
+}
+self.out.push(pg.msg(80,pg.cstr("").plus(pg.cstr(sql)).plus(pg.be16(0))))
+self.out.push(pg.msg(68,Bytes.of([83]).plus(pg.cstr(""))))
+self.out.push(pg.msg(72,Bytes.of([])))
+self.begin(3)
+self.stage=1
+self.op_params=vals
+ok(())
+}
+/// Starts the preparation of the statement `name` (not empty): Parse, Describe, Sync. Afterwards `statement(name)` says what it takes and gives.
+pub fn prepare(mut self,name:Str,sql:Str)->Res[(),pg.Err]{
+self.idle()?
+if name==""or not pg.clean(name)or not pg.clean(sql){
+return err(pg.Err.Param("a statement needs a name without a NUL character, and text without one"))
+}
+self.out.push(pg.msg(80,pg.cstr(name).plus(pg.cstr(sql)).plus(pg.be16(0))))
+self.out.push(pg.msg(68,Bytes.of([83]).plus(pg.cstr(name))))
+self.out.push(pg.msg(83,Bytes.of([])))
+self.begin(4)
+self.op_name=name
+ok(())
+}
+/// Starts a run of the prepared statement `name` with the values.
+pub fn run(mut self,name:Str,vals:List[pg.Value])->Res[(),pg.Err]{
+self.idle()?
+let st=match self.stmts.get(name){
+some(s)=>s
+none=>return err(pg.Err.Param("no statement called `{name}` was prepared"))
+}
+if st.params.len()!=vals.len(){
+return err(pg.Err.Param("the statement `{name}` has {st.params.len()} parameters and {vals.len()} values were given"))
+}
+for i in 0..vals.len(){
+pg.encode_param(vals[i],st.params[i],i)?
+}
+self.begin(5)
+self.op_name=name
+self.bind_and_run(name,st.params,st.cols,vals)
+ok(())
+}
+/// Starts closing the prepared statement `name`.
+pub fn close_statement(mut self,name:Str)->Res[(),pg.Err]{
+self.idle()?
+if name==""or not pg.clean(name){
+return err(pg.Err.Param("a statement needs a name"))
+}
+self.out.push(pg.msg(67,Bytes.of([83]).plus(pg.cstr(name))))
+self.out.push(pg.msg(83,Bytes.of([])))
+self.begin(6)
+self.op_name=name
+ok(())
+}
+/// Starts a COPY ... FROM STDIN statement and sends `data` (the text or CSV or binary form the statement names) when the server is ready for it.
+pub fn copy_from(mut self,sql:Str,data:Bytes)->Res[(),pg.Err]{
+self.query(sql)?
+self.copy_in=some(data)
+ok(())
+}
+/// Queues the message that ends the session; the core is closed afterwards.
+pub fn terminate(mut self){
+if self.phase!=4{
+self.out.push(pg.msg(88,Bytes.of([])))
+self.phase=4
+self.fatal=some(pg.Err.Closed)
+}
+}
+}
+fn fmt_bad(cols:List[pg.Col])->Bool{
+cols.any(|c|c.fmt!=0 and c.fmt!=1)
+}
+// ------------------------------------------------------------------ the connection
+/// A connection to a server. Its methods change it, so keep it in a `var`. For one task at a time. Any failure of the socket (also a time limit) ends the connection: it cannot be told how far the server got.
+pub struct Conn{
+priv c:net.Conn
+priv t:Opt[tls.Conn]
+priv core:pg.Core
+priv host:Str
+priv port:Int
+priv live:Bool
+}
+// A TLS failure of the socket is the socket's failure, as without TLS.
+fn from_tls(e:tls.Err)->pg.Err{
+match e{
+tls.Err.Net(n)=>pg.Err.Net(n)
+_=>pg.Err.Tls(e)
+}
+}
+/// Connects, speaks TLS as `Options.ssl` says, and logs in. Errors of the server are `Err.Server` (`28P01` for a wrong password, `3D000` for a missing database).
+pub fn connect(o:pg.Options)->Res[pg.Conn,pg.Err]!net{
+if o.user==""{
+return err(pg.Err.Param("no user name"))
+}
+let sock=match net.connect_within(o.host,o.port,o.timeout){
+ok(c)=>c.with_timeout(o.timeout)
+err(e)=>return err(pg.Err.Net(e))
+}
+var t:Opt[tls.Conn]=none
+if o.ssl!=pg.Ssl.Disable{
+match sock.write_bytes(pg.ssl_request()){
+ok(_)=>{}
+err(e)=>{
+sock.close()
+return err(pg.Err.Net(e))
+}
+}
+let answer=match sock.read_bytes(){
+ok(a)=>a
+err(e)=>{
+sock.close()
+return err(pg.Err.Net(e))
+}
+}
+if answer.len()!=1{
+sock.close()
+return err(if answer.len()==0{pg.Err.Closed}else{pg.Err.Proto("more than one byte answers the SSLRequest")})
+}
+let a=answer.byte_at(0)
+if a==83{
+match tls.client(sock,o.host,o.tls){
+ok(x)=>{
+t=some(x)
+}
+err(e)=>{
+sock.close()
+return err(pg.from_tls(e))
+}
+}
+}else if a==78{
+if o.ssl==pg.Ssl.Require{
+sock.close()
+return err(pg.Err.Tls(tls.Err.Bad("the server does not speak TLS")))
+}
+}else{
+sock.close()
+return err(pg.Err.Proto("the answer to the SSLRequest is neither S nor N"))
+}
+}
+let nonce=if o.nonce.len()>0{o.nonce}else{net.sys_random(18)}
+var c=pg.Conn{c:sock,t:t,core:pg.core(o,nonce),host:o.host,port:o.port,live:true}
+c.core.start()
+match c.drive(){
+ok(_)=>ok(c)
+err(e)=>{
+c.shut()
+err(e)
+}
+}
+}
+/// `connect` with the options of a `postgres://` URL (`options_from_url`).
+pub fn connect_url(text:Str)->Res[pg.Conn,pg.Err]!net{
+pg.connect(pg.options_from_url(text)?)
+}
+impl pg.Conn{
+fn read_raw(mut self)->Res[Bytes,pg.Err]!net{
+match self.t{
+some(t)=>{
+var x=t
+let got=x.read_bytes()
+self.t=some(x)
+match got{
+ok(b)=>ok(b)
+err(e)=>err(pg.from_tls(e))
+}
+}
+none=>match self.c.read_bytes(){
+ok(b)=>ok(b)
+err(e)=>err(pg.Err.Net(e))
+}
+}
+}
+fn write_raw(mut self,data:Bytes)->Res[(),pg.Err]!net{
+match self.t{
+some(t)=>{
+var x=t
+let done=x.write_bytes(data)
+self.t=some(x)
+match done{
+ok(_)=>ok(())
+err(e)=>err(pg.from_tls(e))
+}
+}
+none=>match self.c.write_bytes(data){
+ok(_)=>ok(())
+err(e)=>err(pg.Err.Net(e))
+}
+}
+}
+// Closes the socket (and the TLS session) without a word to the server.
+fn shut(mut self){
+if self.live{
+self.live=false
+match self.t{
+some(t)=>{
+var x=t
+x.close()
+}
+none=>{}
+}
+self.c.close()
+}
+}
+// Sends what the core has to send and reads until the operation ends.
+fn drive(mut self)->Res[List[pg.Rows],pg.Err]!net{
+loop{
+let out=self.core.take()
+if out.len()>0{
+match self.write_raw(out){
+ok(_)=>{}
+err(e)=>{
+self.core.broke(e)
+self.shut()
+return err(e)
+}
+}
+}
+match self.core.finish(){
+some(r)=>{
+if self.core.is_dead(){
+self.shut()
+}
+return r
+}
+none=>{}
+}
+match self.read_raw(){
+ok(data)=>{
+if data.len()==0{
+self.core.hangup()
+}else{
+self.core.feed(data)
+}
+}
+err(e)=>{
+self.core.broke(e)
+self.shut()
+return err(e)
+}
+}
+}
+}
+fn one(mut self,r:Res[List[pg.Rows],pg.Err])->Res[pg.Rows,pg.Err]{
+let sets=r?
+if sets.len()!=1{
+return err(pg.Err.Proto("{sets.len()} answers to one statement"))
+}
+ok(sets[0])
+}
+/// Whether the connection is open.
+pub fn is_open(self)->Bool{
+self.live and not self.core.is_dead()
+}
+/// A statement or several, as text (the simple query protocol: no parameters; the values come in text form decoded by type); one `Rows` for each statement.
+pub fn query(mut self,sql:Str)->Res[List[pg.Rows],pg.Err]!net{
+if not self.live{
+return err(pg.Err.Closed)
+}
+self.core.query(sql)?
+self.drive()
+}
+/// One statement with parameters `$1`, `$2`, ...; `Int`, `Float`, `Bool`, `Raw`, `Dec`, `Date` and `Timestamp` are sent in binary where the server's type for the parameter allows and as text otherwise, `Text` is sent as text for any type (the server reads it), `Null` is NULL.
+pub fn exec(mut self,sql:Str,params:List[pg.Value])->Res[pg.Rows,pg.Err]!net{
+if not self.live{
+return err(pg.Err.Closed)
+}
+self.core.exec(sql,params)?
+let r=self.drive()
+self.one(r)
+}
+/// Prepares the statement `name` (kept for the connection) and says what it takes and gives.
+pub fn prepare(mut self,name:Str,sql:Str)->Res[pg.Stmt,pg.Err]!net{
+if not self.live{
+return err(pg.Err.Closed)
+}
+self.core.prepare(name,sql)?
+self.drive()?
+match self.core.statement(name){
+some(s)=>ok(s)
+none=>err(pg.Err.Proto("the statement was not kept"))
+}
+}
+/// Runs a prepared statement with the values.
+pub fn run(mut self,name:Str,params:List[pg.Value])->Res[pg.Rows,pg.Err]!net{
+if not self.live{
+return err(pg.Err.Closed)
+}
+self.core.run(name,params)?
+let r=self.drive()
+self.one(r)
+}
+/// Forgets a prepared statement.
+pub fn close_statement(mut self,name:Str)->Res[(),pg.Err]!net{
+if not self.live{
+return err(pg.Err.Closed)
+}
+self.core.close_statement(name)?
+self.drive()?
+ok(())
+}
+/// The statement `name` as prepared on this connection.
+pub fn statement(self,name:Str)->Opt[pg.Stmt]{
+self.core.statement(name)
+}
+/// `BEGIN`.
+pub fn begin(mut self)->Res[(),pg.Err]!net{
+self.query("BEGIN")?
+ok(())
+}
+/// `COMMIT`.
+pub fn commit(mut self)->Res[(),pg.Err]!net{
+self.query("COMMIT")?
+ok(())
+}
+/// `ROLLBACK`.
+pub fn rollback(mut self)->Res[(),pg.Err]!net{
+self.query("ROLLBACK")?
+ok(())
+}
+/// Whether a transaction is open (also a failed one, which only `rollback` leaves).
+pub fn in_transaction(self)->Bool{
+self.core.tx_status()!=73
+}
+/// Whether the open transaction has failed (every statement is refused until `rollback`).
+pub fn transaction_failed(self)->Bool{
+self.core.tx_status()==69
+}
+/// Sends `data` to a `COPY table FROM STDIN` statement; the answer says how many rows it took (`affected`).
+pub fn copy_in(mut self,sql:Str,data:Bytes)->Res[pg.Rows,pg.Err]!net{
+if not self.live{
+return err(pg.Err.Closed)
+}
+self.core.copy_from(sql,data)?
+let r=self.drive()
+self.one(r)
+}
+/// What a `COPY ... TO STDOUT` statement sends, in one piece.
+pub fn copy_out(mut self,sql:Str)->Res[Bytes,pg.Err]!net{
+let r=self.query(sql)?
+if r.len()!=1{
+return err(pg.Err.Proto("{r.len()} answers to one statement"))
+}
+ok(r[0].data)
+}
+/// A server parameter (`server_version`, `TimeZone`, ...).
+pub fn param(self,name:Str)->Opt[Str]{
+self.core.param(name)
+}
+/// The backend's process id.
+pub fn backend_pid(self)->Int{
+self.core.backend_key().0
+}
+/// The warnings the server sent since the last call.
+pub fn take_notices(mut self)->List[pg.DbError]{
+self.core.take_notices()
+}
+/// The notifications (`LISTEN`) that arrived since the last call; they are read with the answers of the next statements, or by `wait_notification`.
+pub fn take_notifications(mut self)->List[pg.Notification]{
+self.core.take_notifications()
+}
+/// Waits for a notification (after `LISTEN channel`): the first one that arrived or arrives. With a time limit (`Options.timeout`) it fails with `Net(Timeout)` and the connection stays open.
+pub fn wait_notification(mut self)->Res[pg.Notification,pg.Err]!net{
+loop{
+let got=self.core.take_notifications()
+if got.len()>0{
+// The others stay for the next call.
+self.core.requeue(got.drop(1))
+return ok(got[0])
+}
+if not self.live or self.core.is_dead(){
+return err(pg.Err.Closed)
+}
+match self.read_raw(){
+ok(data)=>{
+if data.len()==0{
+self.core.hangup()
+self.shut()
+return err(pg.Err.Closed)
+}
+self.core.feed(data)
+}
+err(e)=>{
+// A wait that timed out lost nothing: the connection stays open.
+if e==pg.Err.Net(net.Err.Timeout){
+return err(e)
+}
+self.core.broke(e)
+self.shut()
+return err(e)
+}
+}
+}
+}
+/// Asks the server (on a new connection, as the protocol has it) to cancel the statement this connection is running; call it from another task. The server does not answer; the running statement fails with `57014`.
+pub fn cancel(self)->Res[(),pg.Err]!net{
+let(pid,key)=self.core.backend_key()
+let sock=match net.connect_within(self.host,self.port,5000){
+ok(c)=>c.with_timeout(5000)
+err(e)=>return err(pg.Err.Net(e))
+}
+let sent=sock.write_bytes(pg.cancel_request(pid,key))
+sock.close()
+match sent{
+ok(_)=>ok(())
+err(e)=>err(pg.Err.Net(e))
+}
+}
+/// Says goodbye (Terminate) and closes the socket.
+pub fn close(mut self)!net{
+if self.live{
+if not self.core.is_dead(){
+self.core.terminate()
+let bye=self.core.take()
+let _sent=self.write_raw(bye)
+}
+self.shut()
+}
+}
+}
