@@ -190,4 +190,5 @@ fn the_standard_library_readers_replay_their_saved_inputs() {
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     assert!(o.stdout.contains("\"tz\" (2 cases"), "{}", o.stdout);
     assert!(o.stdout.contains("\"png\" (5 cases"), "{}", o.stdout);
+    assert!(o.stdout.contains("\"jpeg\" (6 cases"), "{}", o.stdout);
 }

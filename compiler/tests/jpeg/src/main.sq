@@ -1,0 +1,163 @@
+// Checks `std.jpeg` (6.6) and prints one line for each check; the lines are `expected.txt`, the same on the interpreter, natively (any number
+// of threads) and on wasm. For each fixture: the size and the CRC-32 of the RGBA pixels (the lines `tools/make_fixtures.py` got from
+// Pillow, that is libjpeg-turbo: the pixels are the same, byte for byte); then what `info` says, the refused kinds, damaged data.
+use std.io
+use std.jpeg
+use std.hash
+use pkg.files
+fn outcome(r:Res[png.Image,jpeg.Err])->Str{
+match r{
+ok(_)=>"ok"
+err(jpeg.Err.Bad(_))=>"bad"
+err(jpeg.Err.Truncated)=>"truncated"
+err(jpeg.Err.Unsupported(_))=>"unsupported"
+}
+}
+fn hex8(n:Int)->Str{
+n.hex().zfill(8)
+}
+fn pixels()!io{
+for name in files.names(){
+match jpeg.decode(files.jpeg_file(name)){
+ok(img)=>{
+assert img.rgba.len()==img.width*img.height*4
+io.print("{name} {img.width}x{img.height} {hex8(hash.crc32_bytes(img.rgba.to_bytes()))}")
+}
+err(e)=>io.print("{name} {e}")
+}
+}
+}
+fn infos()!io{
+for name in files.names(){
+let data=files.jpeg_file(name)
+match jpeg.info(data){
+ok(i)=>{
+let kind=if i.progressive{"progressive"}else{"sequential"}
+io.print("info {name}: {i.width}x{i.height}, {i.components} components, {kind}, {i.subsampling}; size {jpeg.size(data).show()}")
+}
+err(e)=>io.print("info {name}: {e}")
+}
+}
+}
+fn refusals()!io{
+for name in files.refused(){
+let data=files.jpeg_file(name)
+io.print("{name}: decode {jpeg.decode(data).map(|i| i.width).show()}, info {jpeg.info(data).map(|i| i.components).show()}")
+}
+io.print("not a JPEG: {jpeg.decode("this is not a jpeg file".to_bytes()).map(|i| i.width).show()}")
+io.print("a PNG: {jpeg.decode(Bytes.of([137, 80, 78, 71, 13, 10, 26, 10])).map(|i| i.width).show()}")
+io.print("empty: {jpeg.decode(Bytes.of([])).map(|i| i.width).show()}, one byte: {jpeg.decode(Bytes.of([255])).map(|i| i.width).show()}")
+io.print("only SOI and EOI: {jpeg.decode(Bytes.of([255, 216, 255, 217])).map(|i| i.width).show()}, info {jpeg.info(Bytes.of([255, 216, 255, 217])).map(|i| i.width).show()}")
+}
+// The data with the `k`-th byte (of a list of them) changed.
+fn patched(data:Bytes,changes:List[(Int,Int)])->Bytes{
+var l=data.to_list()
+for(at,v)in changes{
+l[at]=v
+}
+Bytes.of(l)
+}
+fn at_marker(data:Bytes,m:Int)->Int{
+var i=2
+while i+1<data.len(){
+if data[i]==255 and data[i+1]==m{
+return i
+}
+i+=1
+}
+-1
+}
+// Sizes that the data cannot fill: refused before anything is made for them.
+fn bombs()!io{
+let base=files.jpeg_file("c420_17x9")
+let sof=at_marker(base,192)
+let big=patched(base,[(sof+5,255),(sof+6,255),(sof+7,255),(sof+8,255)])
+io.print("65535 by 65535: {outcome(jpeg.decode(big))}, info {jpeg.info(big).map(|i| i.width * i.height).show()}")
+let wide=patched(base,[(sof+5,31),(sof+6,64),(sof+7,31),(sof+8,64)])
+io.print("8000 by 8000 in {base.len()} bytes: {outcome(jpeg.decode(wide))}")
+let flat=patched(base,[(sof+5,0),(sof+6,0),(sof+7,0),(sof+8,0)])
+io.print("0 by 0: {outcome(jpeg.decode(flat))}")
+let one=patched(base,[(sof+9,2)])
+io.print("two components: {jpeg.decode(one).map(|i| i.width).show()}")
+let progressive=files.jpeg_file("prog_c420")
+let p=at_marker(progressive,194)
+io.print("progressive, SOF2 as 12 bits: {outcome(jpeg.decode(patched(progressive, [(p + 4, 12)])))}")
+}
+fn next(seed:Int)->Int{
+(seed*1103515245+12345)&2147483647
+}
+// Every file cut short at 20 places, and changed in 1 to 3 bytes 30 times: it is an image or an error, never a trap.
+fn damage()!io{
+var seed=1
+var counts:Map[Str,Int]=Map.new()
+var cuts:Map[Str,Int]=Map.new()
+for name in files.names(){
+let data=files.jpeg_file(name)
+for k in 0..20{
+cuts[outcome(jpeg.decode(data[0..k*data.len()/20]))]+=1
+}
+for _ in 0..30{
+var l=data.to_list()
+seed=next(seed)
+let count=1+seed%3
+for _ in 0..count{
+seed=next(seed)
+let at=seed%l.len()
+seed=next(seed)
+l[at]=(seed>>8)&255
+}
+let r=jpeg.decode(Bytes.of(l))
+counts[outcome(r)]+=1
+match r{
+ok(img)=>{
+assert img.rgba.len()==img.width*img.height*4
+}
+err(_)=>{}
+}
+}
+}
+io.print("cuts: {cuts}")
+io.print("changed bytes: {counts}")
+}
+// Cut a progressive file and a file with restarts at every length: no length gives a trap (only the whole file is an image).
+fn every_cut()!io{
+for name in["prog_c420_1x1","c420_3x3","gray_1x1"]{
+let data=files.jpeg_file(name)
+var oks=0
+for k in 0..data.len(){
+if outcome(jpeg.decode(data[0..k]))=="ok"{
+oks+=1
+}
+}
+io.print("{name}: {data.len()} bytes, {oks} shorter prefixes are images, the whole file: {outcome(jpeg.decode(data))}")
+}
+}
+// `decode_all` on the threads of the program gives the answers of `decode`, in the order of the files.
+fn parallel()!io!async{
+var all:List[Bytes]=[]
+for name in files.names(){
+all.push(files.jpeg_file(name))
+}
+let answers=jpeg.decode_all(all)
+var same=0
+for(i,r)in answers.enumerate(){
+match(r,jpeg.decode(all[i])){
+(ok(a),ok(b))=>{
+if a.width==b.width and a.height==b.height and a.rgba==b.rgba{
+same+=1
+}
+}
+_=>{}
+}
+}
+io.print("decode_all: {answers.len()} files, {same} the same as decode")
+}
+pub fn main()!io!async{
+pixels()
+infos()
+refusals()
+bombs()
+damage()
+every_cut()
+parallel()
+}

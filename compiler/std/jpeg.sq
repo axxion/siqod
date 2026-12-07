@@ -1,0 +1,1128 @@
+// JPEG images (ITU-T T.81, ISO/IEC 10918-1, with JFIF). `decode` reads baseline and extended sequential and progressive images of 8-bit
+// samples with Huffman coding: one component (gray) or three (YCbCr, or RGB when the file says so), any sampling factors from 1 to 4 whose
+// ratios are whole numbers (4:4:4, 4:2:2, 4:2:0, 4:4:0, 4:1:1, ...), restart intervals, several scans, 8 and 16-bit quantization tables.
+// The result is 8-bit RGBA, as `png.decode` gives. The arithmetic is integer, in the order of libjpeg's (the "slow" integer IDCT with 13
+// fraction bits, "fancy" triangle upsampling of chroma, fixed-point YCbCr to RGB), so the pixels are the same on every target and the
+// same as libjpeg and libjpeg-turbo give for the same file. Arithmetic coding, 12-bit samples, lossless and hierarchical files, and files of
+// two or four components (CMYK, YCCK) are refused as `Unsupported`; the EXIF orientation and colour profiles are not applied.
+/// Why a JPEG could not be read.
+@derive(Eq,Show)
+pub enum Err{
+/// Not a JPEG, or one that breaks the format: what was wrong.
+Bad(Str)
+/// The data ends early: in the headers, or inside the data of a scan.
+Truncated
+/// A JPEG of a kind this decoder does not read (arithmetic coding, 12-bit samples, lossless or hierarchical frames, two or four
+/// components): what it is.
+Unsupported(Str)
+}
+/// What the headers of a JPEG say, without decoding the pixels.
+@derive(Eq,Show)
+pub struct Info{
+/// Width and height in pixels.
+pub width:Int
+pub height:Int
+/// 1 (gray) or 3 (colour); 2 and 4 are read here and refused by `decode`.
+pub components:Int
+/// Whether the image is progressive (several scans that refine it).
+pub progressive:Bool
+/// `gray`, or by the sampling of the first component over the others: `4:4:4`, `4:2:2` (half the width), `4:2:0` (half both), `4:4:0`
+/// (half the height), `4:1:1` (a quarter of the width), `other`.
+pub subsampling:Str
+}
+const ZIGZAG:List[Int]=[0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63]
+// The most pixels of an image (as in `std.png`) and the most scans of one file (a libjpeg progressive file has 10).
+const MAX_PIXELS:Int=67108864
+const MAX_SCANS:Int=256
+// The reader of a file: the headers, the tables, the bits of the scan being read, and the samples and coefficients so far.
+// Failures are recorded in `kind` (0 bad, 1 truncated, 2 unsupported) and `why`, and a method that fails returns false.
+struct Dec{
+data:Bytes
+n:Int
+pos:Int
+kind:Int
+why:Str
+width:Int
+height:Int
+ncomp:Int
+prog:Bool
+hmax:Int
+vmax:Int
+seen_sof:Bool
+cid:List[Int]
+chs:List[Int]
+cvs:List[Int]
+ctq:List[Int]
+cw:List[Int]
+chh:List[Int]
+bw:List[Int]
+bh:List[Int]
+poff:List[Int]
+coff:List[Int]
+mcux:Int
+mcuy:Int
+qt:Buf[Int]
+qdef:Buf[Int]
+cq:Buf[Int]
+qlat:Buf[Int]
+look:Buf[Int]
+maxc:Buf[Int]
+voff:Buf[Int]
+vals:Buf[Int]
+hdef:Buf[Int]
+ri:Int
+jfif:Bool
+adobe:Int
+pix:Buf[U8]
+coef:Buf[I16]
+acc:Int
+nbits:Int
+fake:Int
+marker:Bool
+over:Bool
+rstn:Int
+pred:Buf[Int]
+eobrun:Int
+blk:Buf[Int]
+ws:Buf[Int]
+zz:Buf[Int]
+scans:Int
+covered:Buf[Int]
+}
+fn dec_new(data:Bytes)->jpeg.Dec{
+jpeg.Dec{data:data,n:data.len(),pos:0,kind:0,why:"",width:0,height:0,ncomp:0,prog:false,hmax:1,vmax:1,seen_sof:false,cid:[],chs:[],cvs:[],ctq:[],cw:[],chh:[],bw:[],bh:[],poff:[],coff:[],mcux:0,mcuy:0,qt:Buf.new(256),qdef:Buf.new(4),cq:Buf.new(256),qlat:Buf.new(4),look:Buf.new(4096),maxc:Buf.new(144),voff:Buf.new(144),vals:Buf.new(2048),hdef:Buf.new(8),ri:0,jfif:false,adobe:-1,pix:Buf.new(0),coef:Buf.new(0),acc:0,nbits:0,fake:0,marker:false,over:false,rstn:0,pred:Buf.new(4),eobrun:0,blk:Buf.new(64),ws:Buf.new(64),zz:Buf.of(jpeg.ZIGZAG),scans:0,covered:Buf.new(4)}
+}
+fn be16(d:Bytes,at:Int)->Int{
+d[at]*256+d[at+1]
+}
+fn clamp16(x:Int)->Int{
+if x>32767{32767}else if x<-32768{-32768}else{x}
+}
+impl jpeg.Dec{
+fn bad(mut self,why:Str)->Bool{
+self.kind=0
+self.why=why
+false
+}
+fn truncated(mut self)->Bool{
+self.kind=1
+self.why="the data ends early"
+false
+}
+fn unsupported(mut self,why:Str)->Bool{
+self.kind=2
+self.why=why
+false
+}
+fn error(self)->jpeg.Err{
+match self.kind{
+0=>jpeg.Err.Bad(self.why)
+1=>jpeg.Err.Truncated
+_=>jpeg.Err.Unsupported(self.why)
+}
+}
+// ---- the bits of a scan: `acc` holds `nbits` bits, the next at the top. After a marker (or the end of the data) the reader makes zeros up and counts
+// them in `fake`; a read that uses one of them sets `over` (the scan was cut short).
+fn fill(mut self){
+while self.nbits<=48{
+var b=0
+if self.marker or self.pos>=self.n{
+self.fake+=8
+}else{
+b=self.data[self.pos]
+if b==255{
+if self.pos+1<self.n and self.data[self.pos+1]==0{
+self.pos+=2
+}else{
+self.marker=true
+b=0
+self.fake+=8
+}
+}else{
+self.pos+=1
+}
+}
+self.acc=(self.acc<<8)|b
+self.nbits+=8
+}
+}
+fn skip(mut self,k:Int){
+self.nbits-=k
+self.acc=self.acc&((1<<self.nbits)-1)
+if self.nbits<self.fake{
+self.over=true
+self.fake=self.nbits
+}
+}
+fn bits(mut self,k:Int)->Int{
+if k==0{
+return 0
+}
+if self.nbits<k{
+self.fill()
+}
+let v=(self.acc>>(self.nbits-k))&((1<<k)-1)
+self.skip(k)
+v
+}
+// The next symbol of Huffman table `t` (0 to 3 DC, 4 to 7 AC), or -1 for a code the table does not have.
+fn huff(mut self,t:Int)->Int{
+if self.nbits<16{
+self.fill()
+}
+let e=self.look[t*512+((self.acc>>(self.nbits-9))&511)]
+if e>0{
+self.skip(e>>8)
+return e&255
+}
+let pk=(self.acc>>(self.nbits-16))&65535
+var l=10
+while l<=16{
+let code=pk>>(16-l)
+if code<=self.maxc[t*18+l]{
+self.skip(l)
+return self.vals[t*256+code+self.voff[t*18+l]]
+}
+l+=1
+}
+-1
+}
+// ---- the headers
+fn dht(mut self,b:Int,len:Int)->Bool{
+var p=b
+let end=b+len
+while p<end{
+if p+17>end{
+return self.bad("a Huffman table is cut short")
+}
+let tc=self.data[p]>>4
+let th=self.data[p]&15
+if tc>1 or th>3{
+return self.bad("a Huffman table with the class {tc} and the number {th}")
+}
+let t=tc*4+th
+var total=0
+for i in 1..=16{
+total+=self.data[p+i]
+}
+if total>256 or p+17+total>end{
+return self.bad("a Huffman table has more symbols than its data")
+}
+for i in 0..512{
+self.look[t*512+i]=0
+}
+var code=0
+var k=0
+for l in 1..=16{
+let cnt=self.data[p+l]
+if cnt==0{
+self.maxc[t*18+l]=-1
+self.voff[t*18+l]=0
+}else{
+self.maxc[t*18+l]=code+cnt-1
+self.voff[t*18+l]=k-code
+}
+for i in 0..cnt{
+let sym=self.data[p+17+k+i]
+if tc==0 and sym>15{
+return self.bad("a DC Huffman table with the symbol {sym}")
+}
+self.vals[t*256+k+i]=sym
+if l<=9{
+if code+i>=(1<<l){
+return self.bad("a Huffman table has more codes than its lengths allow")
+}
+let base=(code+i)<<(9-l)
+for j in 0..(1<<(9-l)){
+self.look[t*512+base+j]=(l<<8)|sym
+}
+}
+}
+code+=cnt
+k+=cnt
+if code>(1<<l){
+return self.bad("a Huffman table has more codes than its lengths allow")
+}
+code=code<<1
+}
+self.hdef[t]=1
+p+=17+total
+}
+true
+}
+fn dqt(mut self,b:Int,len:Int)->Bool{
+var p=b
+let end=b+len
+while p<end{
+let pq=self.data[p]>>4
+let tq=self.data[p]&15
+if pq>1 or tq>3{
+return self.bad("a quantization table with the precision {pq} and the number {tq}")
+}
+let size=if pq==0{64}else{128}
+if p+1+size>end{
+return self.bad("a quantization table is cut short")
+}
+for i in 0..64{
+let v=if pq==0{self.data[p+1+i]}else{jpeg.be16(self.data,p+1+2*i)}
+self.qt[tq*64+self.zz[i]]=v
+}
+self.qdef[tq]=1
+p+=1+size
+}
+true
+}
+fn sof(mut self,m:Int,b:Int,len:Int,full:Bool)->Bool{
+if self.seen_sof{
+return self.bad("a second frame header")
+}
+if len<6{
+return self.bad("a frame header of {len} bytes")
+}
+let p=self.data[b]
+let height=jpeg.be16(self.data,b+1)
+let width=jpeg.be16(self.data,b+3)
+let nf=self.data[b+5]
+if p!=8{
+return self.unsupported("{p}-bit samples (only 8 are read)")
+}
+if nf<1 or nf>4 or len<6+3*nf{
+return self.bad("a frame of {nf} components in {len} bytes")
+}
+if width==0{
+return self.bad("an image of width 0")
+}
+if height==0{
+return self.unsupported("a height that a DNL marker gives")
+}
+if full and width*height>jpeg.MAX_PIXELS{
+return self.bad("an image of {width} by {height} pixels is too large")
+}
+var cid:List[Int]=[]
+var chs:List[Int]=[]
+var cvs:List[Int]=[]
+var ctq:List[Int]=[]
+var hmax=1
+var vmax=1
+for i in 0..nf{
+let id=self.data[b+6+3*i]
+let hv=self.data[b+7+3*i]
+let tq=self.data[b+8+3*i]
+if cid.contains(id){
+return self.bad("two components with the number {id}")
+}
+if(hv>>4)<1 or(hv>>4)>4 or(hv&15)<1 or(hv&15)>4{
+return self.bad("a component with the sampling factors {hv>>4} and {hv&15}")
+}
+if tq>3{
+return self.bad("a component with the quantization table {tq}")
+}
+cid.push(id)
+chs.push(hv>>4)
+cvs.push(hv&15)
+ctq.push(tq)
+if(hv>>4)>hmax{
+hmax=hv>>4
+}
+if(hv&15)>vmax{
+vmax=hv&15
+}
+}
+self.seen_sof=true
+self.prog=m==194
+self.width=width
+self.height=height
+self.ncomp=nf
+self.hmax=hmax
+self.vmax=vmax
+self.cid=cid
+self.chs=chs
+self.cvs=cvs
+self.ctq=ctq
+if not full{
+return true
+}
+if nf!=1 and nf!=3{
+return self.unsupported("{nf} components (only gray and three-component images are read)")
+}
+self.mcux=(width+8*hmax-1)/(8*hmax)
+self.mcuy=(height+8*vmax-1)/(8*vmax)
+var total=0
+var real=0
+for i in 0..nf{
+if hmax%chs[i]!=0 or vmax%cvs[i]!=0{
+return self.unsupported("sampling factors that are not whole ratios of the largest")
+}
+let cw=(width*chs[i]+hmax-1)/hmax
+let ch=(height*cvs[i]+vmax-1)/vmax
+self.cw.push(cw)
+self.chh.push(ch)
+self.bw.push(self.mcux*chs[i])
+self.bh.push(self.mcuy*cvs[i])
+self.poff.push(total)
+self.coff.push(total/64)
+total+=self.mcux*chs[i]*self.mcuy*cvs[i]*64
+real+=((cw+7)/8)*((ch+7)/8)
+}
+// A block takes at least a bit of the data: an image of more blocks than the data has bits is not made (a 30-byte file does not get
+// a gigabyte of buffers).
+if real>8*self.n+8{
+return self.truncated()
+}
+self.pix=Buf.new(total)
+if self.prog{
+self.coef=Buf.new(total)
+}
+true
+}
+// ---- the scans
+// Skips to the next marker (an `FF` followed by a byte that is neither 0 nor `FF`): the position of its `FF`, or the end of the data.
+fn to_marker(mut self){
+while self.pos+1<self.n{
+if self.data[self.pos]==255 and self.data[self.pos+1]!=0 and self.data[self.pos+1]!=255{
+return
+}
+self.pos+=1
+}
+self.pos=self.n
+}
+fn restart(mut self)->Bool{
+self.acc=0
+self.nbits=0
+self.fake=0
+self.to_marker()
+if self.pos>=self.n{
+return self.truncated()
+}
+let mk=self.data[self.pos+1]
+if mk<208 or mk>215{
+return self.bad("a restart marker was expected where the marker is `FF {mk.hex()}`")
+}
+if mk!=208+self.rstn{
+return self.bad("restart markers out of order")
+}
+self.pos+=2
+self.rstn=(self.rstn+1)&7
+self.marker=false
+self.over=false
+for i in 0..4{
+self.pred[i]=0
+}
+self.eobrun=0
+true
+}
+fn scan(mut self,b:Int,len:Int)->Bool{
+let ns=self.data[b]
+if ns<1 or ns>4 or len!=4+2*ns{
+return self.bad("a scan header of {len} bytes for {ns} components")
+}
+var sc:List[Int]=[]
+var tds:List[Int]=[]
+var tas:List[Int]=[]
+for i in 0..ns{
+let cs=self.data[b+1+2*i]
+let tt=self.data[b+2+2*i]
+var ci=-1
+for j in 0..self.ncomp{
+if self.cid[j]==cs{
+ci=j
+}
+}
+if ci<0{
+return self.bad("a scan names the component {cs}, which the frame does not have")
+}
+if sc.contains(ci){
+return self.bad("a scan names a component twice")
+}
+if(tt>>4)>3 or(tt&15)>3{
+return self.bad("a scan with the Huffman tables {tt>>4} and {tt&15}")
+}
+sc.push(ci)
+tds.push(tt>>4)
+tas.push(4+(tt&15))
+}
+let ss=if self.prog{self.data[b+1+2*ns]}else{0}
+let se=if self.prog{self.data[b+2+2*ns]}else{63}
+let ah=if self.prog{self.data[b+3+2*ns]>>4}else{0}
+let al=if self.prog{self.data[b+3+2*ns]&15}else{0}
+if self.prog{
+if ss>se or se>63 or(ss==0 and se!=0)or(ss>0 and ns!=1)or(ah!=0 and ah!=al+1)or al>13{
+return self.bad("a progressive scan with the band {ss} to {se} and the bits {ah} and {al}")
+}
+}
+// A scan that has `Ss=0` reads DC symbols, the others AC; the refinement of DC has no symbols.
+for k in 0..ns{
+let ci=sc[k]
+if self.qlat[ci]==0{
+if self.qdef[self.ctq[ci]]==0{
+return self.bad("a scan uses the quantization table {self.ctq[ci]}, which was not defined")
+}
+for i in 0..64{
+self.cq[ci*64+i]=self.qt[self.ctq[ci]*64+i]
+}
+self.qlat[ci]=1
+}
+let needs_dc=(not self.prog)or(ss==0 and ah==0)
+let needs_ac=(not self.prog)or ss>0
+if needs_dc and self.hdef[tds[k]]==0{
+return self.bad("a scan uses the DC Huffman table {tds[k]}, which was not defined")
+}
+if needs_ac and self.hdef[tas[k]]==0{
+return self.bad("a scan uses the AC Huffman table {tas[k]-4}, which was not defined")
+}
+}
+self.scans+=1
+if self.scans>jpeg.MAX_SCANS{
+return self.bad("more than {jpeg.MAX_SCANS} scans")
+}
+self.pos=b+len
+self.acc=0
+self.nbits=0
+self.fake=0
+self.marker=false
+self.over=false
+self.rstn=0
+self.eobrun=0
+for i in 0..4{
+self.pred[i]=0
+}
+var across=0
+var total=0
+if ns==1{
+let ci=sc[0]
+across=(self.cw[ci]+7)/8
+total=across*((self.chh[ci]+7)/8)
+}else{
+across=self.mcux
+total=self.mcux*self.mcuy
+var blocks=0
+for k in 0..ns{
+blocks+=self.chs[sc[k]]*self.cvs[sc[k]]
+}
+if blocks>10{
+return self.bad("a scan with {blocks} blocks to the MCU")
+}
+}
+var m=0
+while m<total{
+if self.ri>0 and m>0 and m%self.ri==0{
+if not self.restart(){
+return false
+}
+}
+if ns==1{
+let ci=sc[0]
+if not self.block(ci,m%across,m/across,tds[0],tas[0],ss,se,ah,al){
+return false
+}
+}else{
+let mx=m%across
+let my=m/across
+for k in 0..ns{
+let ci=sc[k]
+for dy in 0..self.cvs[ci]{
+for dx in 0..self.chs[ci]{
+if not self.block(ci,mx*self.chs[ci]+dx,my*self.cvs[ci]+dy,tds[k],tas[k],ss,se,ah,al){
+return false
+}
+}
+}
+}
+}
+if self.over{
+return self.truncated()
+}
+m+=1
+}
+if not self.prog{
+for k in 0..ns{
+self.covered[sc[k]]=1
+}
+}
+true
+}
+fn block(mut self,ci:Int,bx:Int,by:Int,dt:Int,at:Int,ss:Int,se:Int,ah:Int,al:Int)->Bool{
+if not self.prog{
+return self.block_seq(ci,bx,by,dt,at)
+}
+let cb=self.coff[ci]*64+(by*self.bw[ci]+bx)*64
+if ss==0{
+if ah==0{
+let s=self.huff(dt)
+if s<0{
+return self.bad("a Huffman code that the table does not have")
+}
+var diff=0
+if s>0{
+let v=self.bits(s)
+diff=if v<(1<<(s-1)){v-(1<<s)+1}else{v}
+}
+self.pred[ci]+=diff
+self.coef[cb]=jpeg.clamp16(self.pred[ci]*(1<<al)).to[I16]()
+}else{
+if self.bits(1)==1{
+self.coef[cb]=jpeg.clamp16(self.coef[cb].to[Int]()|(1<<al)).to[I16]()
+}
+}
+return true
+}
+if ah==0{
+return self.ac_first(cb,at,ss,se,al)
+}
+self.ac_refine(cb,at,ss,se,al)
+}
+fn ac_first(mut self,cb:Int,at:Int,ss:Int,se:Int,al:Int)->Bool{
+if self.eobrun>0{
+self.eobrun-=1
+return true
+}
+var k=ss
+while k<=se{
+let rs=self.huff(at)
+if rs<0{
+return self.bad("a Huffman code that the table does not have")
+}
+let r=rs>>4
+let s=rs&15
+if s!=0{
+k+=r
+if k>se{
+return self.bad("a run of zeros past the end of the band")
+}
+let v=self.bits(s)
+let x=if v<(1<<(s-1)){v-(1<<s)+1}else{v}
+self.coef[cb+self.zz[k]]=jpeg.clamp16(x*(1<<al)).to[I16]()
+k+=1
+}else{
+if r==15{
+k+=16
+}else{
+self.eobrun=(1<<r)-1
+if r>0{
+self.eobrun+=self.bits(r)
+}
+return true
+}
+}
+}
+true
+}
+fn ac_refine(mut self,cb:Int,at:Int,ss:Int,se:Int,al:Int)->Bool{
+let p1=1<<al
+let m1=-(1<<al)
+var k=ss
+if self.eobrun==0{
+while k<=se{
+let rs=self.huff(at)
+if rs<0{
+return self.bad("a Huffman code that the table does not have")
+}
+var r=rs>>4
+var s=rs&15
+if s!=0{
+if s!=1{
+return self.bad("a refinement symbol that is not 1 bit")
+}
+s=if self.bits(1)==1{p1}else{m1}
+}else{
+if r!=15{
+self.eobrun=(1<<r)
+if r>0{
+self.eobrun+=self.bits(r)
+}
+break
+}
+}
+while k<=se{
+let z=cb+self.zz[k]
+let c=self.coef[z].to[Int]()
+if c!=0{
+if self.bits(1)==1{
+if(c&p1)==0{
+self.coef[z]=jpeg.clamp16(if c>=0{c+p1}else{c+m1}).to[I16]()
+}
+}
+}else{
+r-=1
+if r<0{
+break
+}
+}
+k+=1
+}
+if s!=0{
+if k>se{
+return self.bad("a refinement past the end of the band")
+}
+self.coef[cb+self.zz[k]]=s.to[I16]()
+}
+k+=1
+}
+}
+if self.eobrun>0{
+while k<=se{
+let z=cb+self.zz[k]
+let c=self.coef[z].to[Int]()
+if c!=0{
+if self.bits(1)==1{
+if(c&p1)==0{
+self.coef[z]=jpeg.clamp16(if c>=0{c+p1}else{c+m1}).to[I16]()
+}
+}
+}
+k+=1
+}
+self.eobrun-=1
+}
+true
+}
+fn block_seq(mut self,ci:Int,bx:Int,by:Int,dt:Int,at:Int)->Bool{
+for i in 0..64{
+self.blk[i]=0
+}
+let q=ci*64
+let s=self.huff(dt)
+if s<0{
+return self.bad("a Huffman code that the table does not have")
+}
+var diff=0
+if s>0{
+let v=self.bits(s)
+diff=if v<(1<<(s-1)){v-(1<<s)+1}else{v}
+}
+self.pred[ci]+=diff
+self.blk[0]=jpeg.clamp16(self.pred[ci])*self.cq[q]
+var k=1
+while k<64{
+let rs=self.huff(at)
+if rs<0{
+return self.bad("a Huffman code that the table does not have")
+}
+let r=rs>>4
+let s2=rs&15
+if s2==0{
+if r==15{
+k+=16
+continue
+}
+break
+}
+k+=r
+if k>63{
+return self.bad("a run of zeros past the end of the block")
+}
+let v=self.bits(s2)
+let x=if v<(1<<(s2-1)){v-(1<<s2)+1}else{v}
+let z=self.zz[k]
+self.blk[z]=x*self.cq[q+z]
+k+=1
+}
+self.idct(self.poff[ci]+by*8*self.bw[ci]*8+bx*8,self.bw[ci]*8)
+true
+}
+// The inverse DCT of `blk` (dequantized, row by row) into `pix` at `off`, the rows `stride` apart: libjpeg's `jpeg_idct_islow` (13 bits of
+// constants, 2 extra bits between the passes), rounding the same way.
+fn idct(mut self,off:Int,stride:Int){
+for c in 0..8{
+let i0=self.blk[c]
+let i1=self.blk[8+c]
+let i2=self.blk[16+c]
+let i3=self.blk[24+c]
+let i4=self.blk[32+c]
+let i5=self.blk[40+c]
+let i6=self.blk[48+c]
+let i7=self.blk[56+c]
+if(i1|i2|i3|i4|i5|i6|i7)==0{
+let dc=i0*4
+for r in 0..8{
+self.ws[8*r+c]=dc
+}
+continue
+}
+let z1=(i2+i6)*4433
+let t2=z1-i6*15137
+let t3=z1+i2*6270
+let t0=(i0+i4)*8192
+let t1=(i0-i4)*8192
+let t10=t0+t3
+let t13=t0-t3
+let t11=t1+t2
+let t12=t1-t2
+let y1=i7+i1
+let y2=i5+i3
+var y3=i7+i3
+var y4=i5+i1
+let y5=(y3+y4)*9633
+let o0=i7*2446
+let o1=i5*16819
+let o2=i3*25172
+let o3=i1*12299
+y3=y5-y3*16069
+y4=y5-y4*3196
+let a0=o0+y3-y1*7373
+let a1=o1+y4-y2*20995
+let a2=o2+y3-y2*20995
+let a3=o3+y4-y1*7373
+self.ws[c]=(t10+a3+1024)>>11
+self.ws[56+c]=(t10-a3+1024)>>11
+self.ws[8+c]=(t11+a2+1024)>>11
+self.ws[48+c]=(t11-a2+1024)>>11
+self.ws[16+c]=(t12+a1+1024)>>11
+self.ws[40+c]=(t12-a1+1024)>>11
+self.ws[24+c]=(t13+a0+1024)>>11
+self.ws[32+c]=(t13-a0+1024)>>11
+}
+for r in 0..8{
+let b=8*r
+let i0=self.ws[b]
+let i1=self.ws[b+1]
+let i2=self.ws[b+2]
+let i3=self.ws[b+3]
+let i4=self.ws[b+4]
+let i5=self.ws[b+5]
+let i6=self.ws[b+6]
+let i7=self.ws[b+7]
+let o=off+r*stride
+if(i1|i2|i3|i4|i5|i6|i7)==0{
+let v=jpeg.limit(((i0+16)>>5)+128)
+for c in 0..8{
+self.pix[o+c]=v.to[U8]()
+}
+continue
+}
+let z1=(i2+i6)*4433
+let t2=z1-i6*15137
+let t3=z1+i2*6270
+let t0=(i0+i4)*8192
+let t1=(i0-i4)*8192
+let t10=t0+t3
+let t13=t0-t3
+let t11=t1+t2
+let t12=t1-t2
+let y1=i7+i1
+let y2=i5+i3
+var y3=i7+i3
+var y4=i5+i1
+let y5=(y3+y4)*9633
+let p0=i7*2446
+let p1=i5*16819
+let p2=i3*25172
+let p3=i1*12299
+y3=y5-y3*16069
+y4=y5-y4*3196
+let a0=p0+y3-y1*7373
+let a1=p1+y4-y2*20995
+let a2=p2+y3-y2*20995
+let a3=p3+y4-y1*7373
+self.pix[o]=jpeg.limit(((t10+a3+131072)>>18)+128).to[U8]()
+self.pix[o+7]=jpeg.limit(((t10-a3+131072)>>18)+128).to[U8]()
+self.pix[o+1]=jpeg.limit(((t11+a2+131072)>>18)+128).to[U8]()
+self.pix[o+6]=jpeg.limit(((t11-a2+131072)>>18)+128).to[U8]()
+self.pix[o+2]=jpeg.limit(((t12+a1+131072)>>18)+128).to[U8]()
+self.pix[o+5]=jpeg.limit(((t12-a1+131072)>>18)+128).to[U8]()
+self.pix[o+3]=jpeg.limit(((t13+a0+131072)>>18)+128).to[U8]()
+self.pix[o+4]=jpeg.limit(((t13-a0+131072)>>18)+128).to[U8]()
+}
+}
+// After the last scan of a progressive file: the samples of every block.
+fn idct_all(mut self){
+for ci in 0..self.ncomp{
+let stride=self.bw[ci]*8
+for by in 0..self.bh[ci]{
+for bx in 0..self.bw[ci]{
+let cb=self.coff[ci]*64+(by*self.bw[ci]+bx)*64
+for i in 0..64{
+self.blk[i]=self.coef[cb+i].to[Int]()*self.cq[ci*64+i]
+}
+self.idct(self.poff[ci]+by*8*stride+bx*8,stride)
+}
+}
+}
+}
+// The markers of the file up to the end (`full`) or up to the frame header (`info`).
+fn run(mut self,full:Bool)->Bool{
+if self.n<2{
+return self.truncated()
+}
+if self.data[0]!=255 or self.data[1]!=216{
+return self.bad("not a JPEG: the data does not start with `FF D8`")
+}
+self.pos=2
+var eoi=false
+while not eoi{
+while self.pos<self.n and self.data[self.pos]!=255{
+self.pos+=1
+}
+while self.pos<self.n and self.data[self.pos]==255{
+self.pos+=1
+}
+if self.pos>=self.n{
+break
+}
+let m=self.data[self.pos]
+self.pos+=1
+if m==0 or m==216 or m==1 or(m>=208 and m<=215){
+continue
+}
+if m==217{
+eoi=true
+continue
+}
+if self.pos+2>self.n{
+return self.truncated()
+}
+let len=jpeg.be16(self.data,self.pos)
+if len<2{
+return self.bad("a segment of {len} bytes")
+}
+if self.pos+len>self.n{
+return self.truncated()
+}
+let b=self.pos+2
+let blen=len-2
+let end=self.pos+len
+if m==192 or m==193 or m==194{
+if not self.sof(m,b,blen,full){
+return false
+}
+if not full{
+return true
+}
+}else if m==195 or m==197 or m==198 or m==199{
+return self.unsupported("lossless or hierarchical JPEG")
+}else if m==201 or m==202 or m==203 or m==204 or m==205 or m==206 or m==207{
+return self.unsupported("arithmetic coding")
+}else if m==200 or m==222{
+return self.unsupported("a JPEG extension or hierarchical frame")
+}else if m==196{
+if not self.dht(b,blen){
+return false
+}
+}else if m==219{
+if not self.dqt(b,blen){
+return false
+}
+}else if m==221{
+if blen<2{
+return self.bad("a restart interval of {blen} bytes")
+}
+self.ri=jpeg.be16(self.data,b)
+}else if m==224{
+if blen>=5 and self.data[b]==74 and self.data[b+1]==70 and self.data[b+2]==73 and self.data[b+3]==70 and self.data[b+4]==0{
+self.jfif=true
+}
+}else if m==238{
+if blen>=12 and self.data[b]==65 and self.data[b+1]==100 and self.data[b+2]==111 and self.data[b+3]==98 and self.data[b+4]==101{
+self.adobe=self.data[b+11]
+}
+}else if m==218{
+if not self.seen_sof{
+return self.bad("a scan before the frame header")
+}
+if not self.scan(b,blen){
+return false
+}
+continue
+}
+self.pos=end
+}
+if not full{
+return self.bad("no frame header")
+}
+if self.scans==0{
+return if eoi{self.bad("no scan")}else{self.truncated()}
+}
+if not self.prog{
+for i in 0..self.ncomp{
+if self.covered[i]==0{
+return if eoi{self.bad("a component has no scan")}else{self.truncated()}
+}
+}
+}else{
+if not eoi{
+return self.truncated()
+}
+self.idct_all()
+}
+true
+}
+}
+// A sample made into a pixel value: 0 to 255.
+fn limit(x:Int)->Int{
+if x<0{0}else if x>255{255}else{x}
+}
+// The plane of a component (`cw` by `chh` samples, rows `stride` apart from `off` in `pix`) as `height` rows of the size of the image
+// (`hr` times as wide, `vr` times as high), the way libjpeg does it: the triangle filter of "fancy" upsampling for a doubling of the width
+// (when there are more than 2 columns), of the height, or both, whole copies for the other ratios. The rows above and below the plane
+// are its first and last. The width of a row of the answer is `cw*hr`.
+fn upsample(pix:Buf[U8],off:Int,stride:Int,cw:Int,chh:Int,hr:Int,vr:Int,height:Int)->Buf[U8]{
+let ow=cw*hr
+var out:Buf[U8]=Buf.new(ow*height)
+if hr==2 and vr==2 and cw>2{
+var cs:Buf[Int]=Buf.new(cw)
+for y in 0..height{
+let r=y>>1
+let r1=if y%2==0{if r>0{r-1}else{0}}else{if r+1<chh{r+1}else{chh-1}}
+let a=off+r*stride
+let b=off+r1*stride
+for i in 0..cw{
+cs[i]=3*pix[a+i].to[Int]()+pix[b+i].to[Int]()
+}
+let o=y*ow
+out[o]=((cs[0]*4+8)>>4).to[U8]()
+out[o+1]=((cs[0]*3+cs[1]+7)>>4).to[U8]()
+for i in 1..cw-1{
+out[o+2*i]=((cs[i]*3+cs[i-1]+8)>>4).to[U8]()
+out[o+2*i+1]=((cs[i]*3+cs[i+1]+7)>>4).to[U8]()
+}
+out[o+2*cw-2]=((cs[cw-1]*3+cs[cw-2]+8)>>4).to[U8]()
+out[o+2*cw-1]=((cs[cw-1]*4+7)>>4).to[U8]()
+}
+return out
+}
+if hr==2 and vr==1 and cw>2{
+for y in 0..height{
+let a=off+y*stride
+let o=y*ow
+out[o]=pix[a]
+out[o+1]=((pix[a].to[Int]()*3+pix[a+1].to[Int]()+2)>>2).to[U8]()
+for i in 1..cw-1{
+let v=pix[a+i].to[Int]()*3
+out[o+2*i]=((v+pix[a+i-1].to[Int]()+1)>>2).to[U8]()
+out[o+2*i+1]=((v+pix[a+i+1].to[Int]()+2)>>2).to[U8]()
+}
+out[o+2*cw-2]=((pix[a+cw-1].to[Int]()*3+pix[a+cw-2].to[Int]()+1)>>2).to[U8]()
+out[o+2*cw-1]=pix[a+cw-1]
+}
+return out
+}
+if hr==1 and vr==2{
+for y in 0..height{
+let r=y>>1
+let r1=if y%2==0{if r>0{r-1}else{0}}else{if r+1<chh{r+1}else{chh-1}}
+let bias=if y%2==0{1}else{2}
+let a=off+r*stride
+let b=off+r1*stride
+let o=y*ow
+for i in 0..cw{
+out[o+i]=((3*pix[a+i].to[Int]()+pix[b+i].to[Int]()+bias)>>2).to[U8]()
+}
+}
+return out
+}
+for y in 0..height{
+let a=off+(y/vr)*stride
+let o=y*ow
+for i in 0..ow{
+out[o+i]=pix[a+i/hr]
+}
+}
+out
+}
+fn parse(data:Bytes,full:Bool)->Res[jpeg.Dec,jpeg.Err]{
+var d=jpeg.dec_new(data)
+if not d.run(full){
+return err(d.error())
+}
+ok(d)
+}
+/// The size and kind of a JPEG from its headers, without decoding it (up to the frame header: a few hundred bytes are read).
+pub fn info(data:Bytes)->Res[jpeg.Info,jpeg.Err]{
+let d=jpeg.parse(data,false)?
+var sub="other"
+if d.ncomp==1{
+sub="gray"
+}else if d.ncomp==3 and d.chs[1]==1 and d.cvs[1]==1 and d.chs[2]==1 and d.cvs[2]==1{
+let h=d.chs[0]
+let v=d.cvs[0]
+if h==1 and v==1{
+sub="4:4:4"
+}else if h==2 and v==1{
+sub="4:2:2"
+}else if h==2 and v==2{
+sub="4:2:0"
+}else if h==1 and v==2{
+sub="4:4:0"
+}else if h==4 and v==1{
+sub="4:1:1"
+}
+}
+ok(jpeg.Info{width:d.width,height:d.height,components:d.ncomp,progressive:d.prog,subsampling:sub})
+}
+/// The width and height of a JPEG from its headers.
+pub fn size(data:Bytes)->Res[(Int,Int),jpeg.Err]{
+let i=jpeg.info(data)?
+ok((i.width,i.height))
+}
+/// The images of several JPEGs, each decoded as `decode` does, on the threads of the program (`SIQ_THREADS`, `siq topic tasks`): the answers
+/// are in the order of `files`, whatever the thread count.
+pub fn decode_all(files:List[Bytes])->List[Res[png.Image,jpeg.Err]]!async{
+task.par_map(files,|data|jpeg.decode(data))
+}
+/// The image of JPEG data, as 8-bit RGBA (gray becomes equal red, green and blue; alpha is 255), the same as `png.decode` gives so that the
+/// two can be used alike. The pixels are those of libjpeg's default decoding. A file cut short in a scan, or whose progressive scans do not
+/// end with the end-of-image marker, is `Truncated` (no part of it is given).
+pub fn decode(data:Bytes)->Res[png.Image,jpeg.Err]{
+let d=jpeg.parse(data,true)?
+let w=d.width
+let h=d.height
+var planes:List[Buf[U8]]=[]
+var strides:List[Int]=[]
+for ci in 0..d.ncomp{
+let hr=d.hmax/d.chs[ci]
+let vr=d.vmax/d.cvs[ci]
+planes.push(jpeg.upsample(d.pix,d.poff[ci],d.bw[ci]*8,d.cw[ci],d.chh[ci],hr,vr,h))
+strides.push(d.cw[ci]*hr)
+}
+var out:Buf[U8]=Buf.new(w*h*4)
+if d.ncomp==1{
+let p=planes[0]
+let s=strides[0]
+for y in 0..h{
+for x in 0..w{
+let v=p[y*s+x]
+let o=(y*w+x)*4
+out[o]=v
+out[o+1]=v
+out[o+2]=v
+out[o+3]=(255).to[U8]()
+}
+}
+return ok(png.Image{width:w,height:h,rgba:out})
+}
+var rgb=false
+if d.jfif{
+rgb=false
+}else if d.adobe>=0{
+rgb=d.adobe==0
+}else{
+rgb=d.cid[0]==82 and d.cid[1]==71 and d.cid[2]==66
+}
+let p0=planes[0]
+let p1=planes[1]
+let p2=planes[2]
+let s0=strides[0]
+let s1=strides[1]
+let s2=strides[2]
+for y in 0..h{
+for x in 0..w{
+let a=p0[y*s0+x].to[Int]()
+let b=p1[y*s1+x].to[Int]()
+let c=p2[y*s2+x].to[Int]()
+let o=(y*w+x)*4
+if rgb{
+out[o]=a.to[U8]()
+out[o+1]=b.to[U8]()
+out[o+2]=c.to[U8]()
+}else{
+let cb=b-128
+let cr=c-128
+out[o]=jpeg.limit(a+((91881*cr+32768)>>16)).to[U8]()
+out[o+1]=jpeg.limit(a+((-22554*cb-46802*cr+32768)>>16)).to[U8]()
+out[o+2]=jpeg.limit(a+((116130*cb+32768)>>16)).to[U8]()
+}
+out[o+3]=(255).to[U8]()
+}
+}
+ok(png.Image{width:w,height:h,rgba:out})
+}
