@@ -39,6 +39,12 @@ const PROGRAMS: &[(&str, &str, &str)] = &[
     ("dyn_threads", include_str!("lib/dyn_threads.sq"), include_str!("lib/dyn_threads.out")),
     ("dyn_empty", include_str!("lib/dyn_empty.sq"), include_str!("lib/dyn_empty.out")),
     ("dyn_collections", include_str!("lib/dyn_collections.sq"), include_str!("lib/dyn_collections.out")),
+    ("dyn_generic", include_str!("lib/dyn_generic.sq"), include_str!("lib/dyn_generic.out")),
+    ("dyn_generic_more", include_str!("lib/dyn_generic_more.sq"), include_str!("lib/dyn_generic_more.out")),
+    ("dyn_compare", include_str!("lib/dyn_compare.sq"), include_str!("lib/dyn_compare.out")),
+    ("dyn_both", include_str!("lib/dyn_both.sq"), include_str!("lib/dyn_both.out")),
+    ("dyn_compare_impls", include_str!("lib/dyn_compare_impls.sq"), include_str!("lib/dyn_compare_impls.out")),
+    ("dyn_traits_mix", include_str!("lib/dyn_traits_mix.sq"), include_str!("lib/dyn_traits_mix.out")),
 ];
 
 /// Every program prints its recorded output on the interpreter (optimized or not), natively (optimized or not, with the
@@ -136,17 +142,53 @@ fn a_dyn_of_a_trait_of_another_module_works_in_a_package() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `dyn A + B` and `dyn Get[Int]` of traits of another module (and of an argument of another module): the names of the traits
+/// and of their arguments keep their modules, two `P` of two modules are two instances.
+#[test]
+fn dyn_of_two_traits_and_of_a_generic_trait_work_across_modules() {
+    let shapes = "pub trait Area {\n    fn area(self) -> Int\n}\n\npub trait Named {\n    fn name(self) -> Str\n}\n\npub trait Get[A] {\n    fn get(self) -> A\n    fn twice(self) -> Str { \"twice\" }\n}\n\npub struct P {\n    pub x: Int\n}\n\npub struct Sq {\n    pub s: Int\n}\n\nimpl Area for Sq {\n    fn area(self) -> Int {\n        self.s * self.s\n    }\n}\n\nimpl Named for Sq {\n    fn name(self) -> Str {\n        \"sq\"\n    }\n}\n\nimpl Get[P] for Sq {\n    fn get(self) -> P {\n        P { x: self.s }\n    }\n}\n\npub fn make(n: Int) -> dyn Area + Named {\n    Sq { s: n }.to[dyn Area + Named]()\n}\n";
+    let main = "use std.io\nuse pkg.shapes\n\nstruct Tri {\n    b: Int\n}\n\nstruct P {\n    x: Int\n}\n\nstruct Tri2 {\n    b: Int\n}\n\nimpl shapes.Area for Tri {\n    fn area(self) -> Int {\n        self.b * 2\n    }\n}\n\nimpl shapes.Named for Tri {\n    fn name(self) -> Str {\n        \"tri\"\n    }\n}\n\nimpl shapes.Get[P] for Tri {\n    fn get(self) -> P {\n        P { x: 100 }\n    }\n}\n\nimpl shapes.Get[shapes.P] for Tri2 {\n    fn get(self) -> shapes.P {\n        shapes.P { x: 7 }\n    }\n}\n\npub fn main() !io {\n    let xs: List[dyn shapes.Area + shapes.Named] = [shapes.make(3), Tri { b: 4 }.to[dyn shapes.Named + shapes.Area]()]\n    for x in xs {\n        io.print(\"{x.name()} {x.area()}\")\n    }\n    let g = shapes.Sq { s: 5 }.to[dyn shapes.Get[shapes.P]]()\n    io.print(\"{g.get().x} {g.twice()}\")\n    let h = Tri { b: 1 }.to[dyn shapes.Get[P]]()\n    io.print(\"{h.get().x}\")\n    let k = Tri2 { b: 1 }.to[dyn shapes.Get[shapes.P]]()\n    io.print(\"{k.get().x}\")\n    let u = xs[0].to[dyn shapes.Area]()\n    io.print(\"{u.area()}\")\n}\n";
+    let dir = common::scratch("dyn-package-generic");
+    assert!(common::siq_in(&dir, &["new", "app"]).status == 0);
+    let pkg = dir.join("app");
+    std::fs::write(pkg.join("src/main.sq"), main).unwrap();
+    std::fs::write(pkg.join("src/shapes.sq"), shapes).unwrap();
+    let ran = common::siq_in(&pkg, &["run"]);
+    assert_eq!((ran.status, lf(&ran.stdout).as_str()), (0, "sq 9\ntri 8\n5 twice\n100\n7\n9\n"), "{}", ran.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The fix of `E0400` for a `dyn A + B` and a `dyn Get[Int]` writes the conversion with the type as it is written.
+#[test]
+fn siq_fix_makes_a_dyn_of_two_traits_and_of_a_generic_trait() {
+    let src = "trait A {\n    fn a(self) -> Int\n}\n\ntrait B {\n    fn b(self) -> Int\n}\n\ntrait Get[T] {\n    fn get(self) -> T\n}\n\nstruct X { v: Int }\n\nimpl A for X {\n    fn a(self) -> Int { self.v }\n}\n\nimpl B for X {\n    fn b(self) -> Int { self.v * 2 }\n}\n\nimpl Get[Int] for X {\n    fn get(self) -> Int { self.v }\n}\n\nfn f(x: dyn A + B) -> Int {\n    x.a() + x.b()\n}\n\nfn main() {\n    let g: dyn Get[Int] = X { v: 4 }\n    let xs: List[dyn A + B] = [X { v: 1 }, X { v: 2 }]\n    print(\"{g.get()} {xs.len()} {f(X { v: 5 })}\")\n}\n";
+    let dir = common::program("fix_dyn_more.sq", src);
+    let fixed = common::siq_in(&dir, &["fix", "--all", "fix_dyn_more.sq"]);
+    assert_eq!(fixed.status, 0, "{}{}", fixed.stdout, fixed.stderr);
+    let after = std::fs::read_to_string(dir.join("fix_dyn_more.sq")).unwrap();
+    assert!(after.contains(".to[dyn A + B]()") && after.contains(".to[dyn Get[Int]]()"), "{after}");
+    let ran = common::siq_in(&dir, &["run", "fix_dyn_more.sq"]);
+    assert_eq!((ran.status, lf(&ran.stdout).as_str()), (0, "4 2 15\n"), "{}", ran.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The rules of design 3.6 for what a `dyn` can be made of, as error codes (the messages are recorded in `tests/expect`).
 #[test]
 fn a_trait_that_cannot_be_a_dyn_says_why() {
     let cases: &[(&str, &str, &str)] = &[
-        ("E0502", "trait G[A] {\n    fn get(self) -> A\n}\nfn f(x: dyn G[Int]) {}\nfn main() {}\n", "generic trait"),
+        ("E0502", "trait G[A] {\n    fn get(self) -> A\n}\nfn f[T](x: dyn G[T]) {}\nfn main() {}\n", "generic trait with a parameter as argument"),
+        ("E0502", "trait G[A] {\n    fn get(self) -> A\n}\ntrait H: G[Int] {\n    fn n(self) -> Int\n}\nfn f(x: dyn H) {}\nfn main() {}\n", "generic supertrait"),
+        ("E0300", "trait G[A] {\n    fn get(self) -> A\n}\nfn f(x: dyn G) {}\nfn main() {}\n", "generic trait without arguments"),
         ("E0502", "trait G {\n    fn m[U](self, u: U) -> Int\n}\nfn f(x: dyn G) {}\nfn main() {}\n", "generic method"),
         ("E0503", "trait G {\n    fn make() -> Int\n}\nfn f(x: dyn G) {}\nfn main() {}\n", "no self"),
         ("E0504", "trait G {\n    fn cp(self) -> Self\n}\nfn f(x: dyn G) {}\nfn main() {}\n", "Self in the result"),
         ("E0504", "trait G {\n    fn eq2(self, o: Self) -> Bool\n}\nfn f(x: dyn G) {}\nfn main() {}\n", "Self in a parameter"),
-        ("E0505", "trait G: Eq {\n    fn n(self) -> Int\n}\nfn f(x: dyn G) {}\nfn main() {}\n", "Eq as supertrait"),
+        ("E0505", "trait G: Clone {\n    fn n(self) -> Int\n}\nfn f(x: dyn G) {}\nfn main() {}\n", "Clone as supertrait"),
         ("E0506", "trait G {\n    fn n(self) -> Int\n}\nstruct S {}\nfn main() {\n    let _d = S {}.to[dyn G]()\n}\n", "no impl"),
+        ("E0506", "trait G[A] {\n    fn get(self) -> A\n}\nstruct S {}\nimpl G[Str] for S {\n    fn get(self) -> Str { \"s\" }\n}\nfn main() {\n    let _d = S {}.to[dyn G[Int]]()\n}\n", "the trait of another instance"),
+        ("E0507", "trait G[A] {\n    fn get(self) -> A\n}\nfn f(x: dyn G[Int]) -> dyn G[Str] {\n    x.to[dyn G[Str]]()\n}\nfn main() {}\n", "another instance is not a supertrait"),
+        ("E0428", "trait G: Eq {\n    fn n(self) -> Int\n}\ntrait H {\n    fn n(self) -> Int\n}\nfn f(a: dyn H, b: dyn H) -> Bool {\n    a == b\n}\nfn main() {}\n", "== needs Eq in the trait"),
+        ("E0505", "trait G: Json {\n    fn n(self) -> Int\n}\nfn f(x: dyn G) {}\nfn main() {}\n", "Json as supertrait"),
         ("E0507", "trait G {\n    fn n(self) -> Int\n}\ntrait H {\n    fn k(self) -> Int\n}\nfn f(x: dyn G) -> dyn H {\n    x.to[dyn H]()\n}\nfn main() {}\n", "no supertrait"),
         ("E0509", "trait G {\n    fn n(self) -> Int\n}\nfn f[T: G](x: T) -> dyn G {\n    x.to[dyn G]()\n}\nfn main() {}\n", "T is not Send"),
         ("E0400", "trait G {\n    fn n(self) -> Int\n}\nstruct S {}\nimpl G for S {\n    fn n(self) -> Int { 1 }\n}\nfn main() {\n    let _d: dyn G = S {}\n}\n", "not implicit"),

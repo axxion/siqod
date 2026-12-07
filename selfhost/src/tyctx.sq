@@ -89,6 +89,9 @@ pub prelude_findings:List[diag.Diag]
 pub items:List[ast.Item]
 // Every `dyn Trait` written in the program: (start, end, trait), for the checks of `typeck.dyn_unsafe` (6.3b4a).
 pub dyn_refs:List[(Int,Int,Str)]
+// The arguments of the generic traits of a `dyn` (6.3b4a1): for the name of the `dyn` (`Get[Int]`, `A + Get[Int]`) each
+// trait of it that has parameters, as (trait, arguments).
+pub dyn_args:Map[Str,List[(Str,List[types.Ty])]]
 // How many of `impls` the prelude made: their `item` indexes the prelude, whose bodies are gone after `collect`.
 pub prelude_impls:Int
 }
@@ -157,7 +160,7 @@ c_layout:none,
 var by_name:Map[Str,Int]=Map.new()
 by_name.insert("Opt",0)
 by_name.insert("Res",1)
-Cx{adts:[opt,res],adt_by_name:by_name,fns:Map.new(),consts:Map.new(),traits:Map.new(),impls:[],derives:Map.new(),aliases:Map.new(),findings:[],prelude_findings:[],items:[],dyn_refs:[],prelude_impls:0}
+Cx{adts:[opt,res],adt_by_name:by_name,fns:Map.new(),consts:Map.new(),traits:Map.new(),impls:[],derives:Map.new(),aliases:Map.new(),findings:[],prelude_findings:[],items:[],dyn_refs:[],dyn_args:Map.new(),prelude_impls:0}
 }
 // ------------------------------------------------------------------ queries
 pub struct CLayout{
@@ -856,16 +859,87 @@ none=>types.Ty.TParam("Self")
 MutParam(inner)=>types.mut_arg(self.inner(inner,env))
 OwnParam(inner)=>types.own_arg(self.inner(inner,env))
 Dyn(inner)=>{
-match self.trait_ref(inner){
+var parts:List[ast.Type]=[inner]
+match inner.kind{
+Tuple(ts)=>parts=ts
+_=>{}
+}
+var names:List[Str]=[]
+for x in parts{
+match self.dyn_part(x,env){
 some(n)=>{
-self.dyn_refs.push((t.span.lo,t.span.hi,n))
-types.Ty.TDyn(n)
+if not names.contains(n){
+names.push(n)
 }
-none=>types.Ty.TError
 }
+none=>return types.Ty.TError
+}
+}
+let sorted=names.sorted()
+let joined=sorted.join(" + ")
+if sorted.len()>1 and not self.traits.contains(joined){
+// `dyn A + B`: a trait of its own named after both, with no methods, whose supertraits are the traits (sorted, so
+// `dyn B + A` is the same type).
+let _p=self.traits.insert(joined,TraitDef{name:joined,generics:[],supertraits:sorted,item:none,methods:[]})
+var all:List[(Str,List[types.Ty])]=[]
+for n in sorted{
+for e in self.dyn_args.get(n).unwrap_or([]){
+all.push(e)
+}
+}
+let _q=self.dyn_args.insert(joined,all)
+}
+self.dyn_refs.push((t.span.lo,t.span.hi,joined))
+types.Ty.TDyn(joined)
 }
 Path{path,args}=>self.lower_path(t,path,args,env)
 }
+}
+// One trait of a `dyn` (`Shape`, `Get[Int]`, `shapes.Shape`): its name, or for a trait with parameters the name with the
+// arguments (`Get[Int]`), made a trait of its own (no methods, the generic trait as its supertrait) with its arguments
+// kept in `dyn_args`.
+fn dyn_part(mut self,x:ast.Type,env:Env)->Opt[Str]{
+let base=match self.trait_ref(x){
+some(n)=>n
+none=>return none
+}
+var targs:List[ast.TypeArg]=[]
+match x.kind{
+Path{args,..}=>targs=args
+_=>{}
+}
+let want=match self.traits.get(base){
+some(d)=>d.generics.len()
+none=>0
+}
+if targs.len()!=want{
+self.err("E0300",x.span.lo,x.span.hi,"`{resolver.plain_name(base)}` takes {want} generic argument(s) here, found {targs.len()}")
+return none
+}
+if want==0{
+return some(base)
+}
+var args:List[types.Ty]=[]
+for a in targs{
+match a{
+TypeArgType(y)=>args.push(self.lower(y,env))
+TypeArgConst(_)=>args.push(types.Ty.TError)
+}
+}
+for a in args{
+if not concrete_ty(a){
+var d=diag.error("E0502",x.span.lo,x.span.hi,"`dyn {resolver.plain_name(base)}`: the arguments of the trait must be concrete types, not `{self.show(a)}`")
+d.note("a `dyn` is one enum over the types made from it, so its trait has one instance; name the type (`dyn {resolver.plain_name(base)}[Int]`), or use a generic function `[X: {resolver.plain_name(base)}[...]]` for static dispatch")
+self.findings.push(d)
+return none
+}
+}
+let key="{base}[{args.map(|a|self.show(a)).join(",")}]"
+if not self.traits.contains(key){
+let _p=self.traits.insert(key,TraitDef{name:key,generics:[],supertraits:[base],item:none,methods:[]})
+let _q=self.dyn_args.insert(key,[(base,args)])
+}
+some(key)
 }
 fn lower_path(mut self,t:ast.Type,path:List[ast.Ident],args:List[ast.TypeArg],env:Env)->types.Ty{
 // `module.Type`: standard-library items carry their qualified name.
@@ -1448,4 +1522,18 @@ some(d)=>lines.push("  derive {d.join(",")}")
 none=>{}
 }
 lines.join("\n")
+}
+
+// A type with no parameter, inference variable or error in it.
+pub fn concrete_ty(t:types.Ty)->Bool{
+match t{
+TParam(_)=>false
+TVar(_)=>false
+TError=>false
+TTuple(ts)=>ts.all(|x|concrete_ty(x))
+TAdt(_,args)=>args.all(|x|concrete_ty(x))
+TBuiltin(_,args)=>args.all(|x|concrete_ty(x))
+TFn(ps,r,_)=>ps.all(|x|concrete_ty(x))and concrete_ty(r)
+_=>true
+}
 }

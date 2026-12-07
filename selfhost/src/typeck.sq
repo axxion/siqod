@@ -239,9 +239,40 @@ some(t)=>return some(ast.ty(ast.TypeKind.Dyn(t),e.span.lo,e.span.hi))
 none=>return none
 }
 }
-let n=match base.kind{
-Ident(x)=>x
-_=>return none
+// `dyn A + B`: the traits as a tuple of paths, as the parser writes the type.
+if is_dyn_arg(e)and args.len()>1{
+var ts:List[ast.Type]=[]
+for a in args{
+match expr_as_type(a){
+some(t)=>ts.push(t)
+none=>return none
+}
+}
+return some(ast.ty(ast.TypeKind.Dyn(ast.ty(ast.TypeKind.Tuple(ts),e.span.lo+4,e.span.hi)),e.span.lo,e.span.hi))
+}
+// The name of the type, or `module.Type` (`shapes.Get[Int]`).
+var bpath:List[ast.Ident]=[]
+match base.kind{
+Ident(x)=>bpath=[ast.ident(x,base.span.lo,base.span.hi)]
+Field{..}=>{
+match expr_as_type(base){
+some(bt)=>{
+match bt.kind{
+Path{path,args:bargs}=>{
+if bargs.is_empty(){
+bpath=path
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+if bpath.is_empty(){
+return none
 }
 var targs:List[ast.TypeArg]=[]
 for a in args{
@@ -255,7 +286,7 @@ none=>return none
 }
 }
 }
-some(ast.ty(ast.TypeKind.Path{path:[ast.ident(n,base.span.lo,base.span.hi)],args:targs},e.span.lo,e.span.hi))
+some(ast.ty(ast.TypeKind.Path{path:bpath,args:targs},e.span.lo,e.span.hi))
 }
 // `module.Type` (a trait of another module in `dyn module.Trait`).
 Field{base,name}=>{
@@ -3402,21 +3433,39 @@ TDyn(have)=>{
 // The same `dyn` stays as it is; a `dyn` of a sub-trait becomes a `dyn` of its super-trait.
 if not self.trait_implies(have,tr){
 ok=false
-self.err("E0507",e.span.lo,e.span.hi,"`{self.show(t)}` cannot be converted to `{self.show(want)}`: `{resolver.plain_name(have)}` does not have `{resolver.plain_name(tr)}` as a super-trait")
+var lacking=tr
+if is_dyn_synthetic(tr){
+for st in self.cx.traits.get(tr).map(|d|d.supertraits).unwrap_or([]){
+if lacking==tr and not self.trait_implies(have,st){
+lacking=st
+}
+}
+}
+self.err("E0507",e.span.lo,e.span.hi,"`{self.show(t)}` cannot be converted to `{self.show(want)}`: `{resolver.dyn_label(have)}` does not have `{resolver.dyn_label(lacking)}` as a super-trait")
 }
 }
 _=>{
 if self.implements(t,tr)==some(false){
 ok=false
-self.err("E0506",e.span.lo,e.span.hi,"`{self.show(t)}` does not implement `{tr}`, so it cannot be a `dyn {tr}`")
+var lacking=tr
+if is_dyn_synthetic(tr){
+for st in self.cx.traits.get(tr).map(|d|d.supertraits).unwrap_or([]){
+if lacking==tr and self.implements(t,st)==some(false){
+lacking=st
+}
+}
+}
+self.err("E0506",e.span.lo,e.span.hi,"`{self.show(t)}` does not implement `{resolver.dyn_label(lacking)}`, so it cannot be a `dyn {resolver.dyn_label(tr)}`")
+}else if not self.dyn_args_agree(t,tr,e){
+ok=false
 }else if self.implements(t,"Send")==some(false){
 ok=false
 var why="`{self.show(t)}` is not `Send` (it may hold a pointer or a reference), and a `dyn` may be sent to a task"
 match t{
-TParam(_)=>why="{why}: add `Send` to the bounds, `[{self.show(t)}: {resolver.plain_name(tr)} + Send]`"
+TParam(_)=>why="{why}: add `Send` to the bounds, `[{self.show(t)}: {resolver.dyn_label(tr)} + Send]`"
 _=>{}
 }
-self.err("E0509",e.span.lo,e.span.hi,"`{self.show(t)}` cannot be a `dyn {resolver.plain_name(tr)}`: {why}")
+self.err("E0509",e.span.lo,e.span.hi,"`{self.show(t)}` cannot be a `dyn {resolver.dyn_label(tr)}`: {why}")
 }
 }
 }
@@ -3428,6 +3477,25 @@ _=>{}
 }
 self.dyn_used=true
 self.record(e,types.Ty.TFn([],want,[]))
+}
+// A type made a `dyn Get[Int]` implements `Get` with those arguments (a type has one impl of a trait).
+fn dyn_args_agree(mut self,t:types.Ty,tr:Str,e:ast.Expr)->Bool{
+for part in self.cx.dyn_args.get(tr).unwrap_or([]){
+match self.trait_args_of(t,part.0){
+some(have)=>{
+for i in 0..part.1.len(){
+if i<have.len()and not self.unify(have[i],part.1[i]){
+let a=have.map(|h|self.show(h)).join(", ")
+let w=part.1.map(|h|self.show(h)).join(", ")
+self.err("E0506",e.span.lo,e.span.hi,"`{self.show(t)}` implements `{resolver.plain_name(part.0)}[{a}]`, not `{resolver.plain_name(part.0)}[{w}]`, so it cannot be a `dyn {tr}`")
+return false
+}
+}
+}
+none=>{}
+}
+}
+true
 }
 fn index_trait(mut self,bt:types.Ty)->Opt[(types.Ty,types.Ty)]{
 match self.trait_args_of(bt,"Index"){
@@ -4242,6 +4310,17 @@ some(a)=>return a[0]
 none=>{}
 }
 }
+match t{
+TDyn(k)=>{
+// A `dyn Iter[T]` yields `T`.
+for e in self.cx.dyn_args.get(k).unwrap_or([]){
+if e.0=="Iter"and e.1.len()==1{
+return e.1[0]
+}
+}
+}
+_=>{}
+}
 let sh=self.show(t)
 var d=diag.error("E0419",iter.span.lo,iter.span.hi,"`{sh}` cannot be iterated with `for`")
 // `for x in xs.sort()`: `sort()` and `reverse()` change a variable and give `()`; the copies are `sorted()` and `reversed()`.
@@ -4394,9 +4473,11 @@ self.fcx[self.cur()].bounds.get(param).unwrap_or([])
 // takes `self`, has no generic parameter and does not mention `Self` elsewhere; the trait is not generic; its
 // supertraits are such traits or `Show` and `Send`).
 fn dyn_unsafe(self,tr:Str)->Opt[(Str,Str,Str)]{
-self.dyn_unsafe_in(tr,tr,[])
+self.dyn_unsafe_in(tr,tr,[],true)
 }
-fn dyn_unsafe_in(self,tr:Str,root:Str,seen:List[Str])->Opt[(Str,Str,Str)]{
+// `direct`: the trait is written in the `dyn` (`dyn Get[Int]`, a part of `dyn A + B`), not a supertrait of another trait; only
+// those may have parameters.
+fn dyn_unsafe_in(self,tr:Str,root:Str,seen:List[Str],direct:Bool)->Opt[(Str,Str,Str)]{
 if seen.contains(tr){
 return none
 }
@@ -4405,31 +4486,43 @@ some(d)=>d
 none=>return none
 }
 let plain=plain_of(tr)
-if def.item.is_none(){
-if tr=="Show"or tr=="Send"{
+if def.item.is_none()and is_dyn_synthetic(tr){
+// `dyn A + B`, `dyn Get[Int]`: the traits are checked one by one.
+var next=seen
+next.push(tr)
+for st in def.supertraits{
+match self.dyn_unsafe_in(st,root,next,true){
+some(r)=>return some(r)
+none=>{}
+}
+}
 return none
 }
-return some(("E0505","`dyn {plain_of(root)}` needs `{plain}`, a standard trait that cannot be used on a `dyn` yet","only `Show` and `Send` can be supertraits of a trait used as `dyn` (`Eq`, `Ord`, `Hash`, `Clone`, `Default` and `Json` compare, build or copy the type itself, which a `dyn` does not know; give the trait a method that does what you need)"))
+if def.item.is_none(){
+if tr=="Show"or tr=="Send"or tr=="Eq"or tr=="Ord"or tr=="Hash"or(direct and tr=="Iter"){
+return none
 }
-if not def.generics.is_empty(){
-return some(("E0502","`dyn {plain_of(root)}`: the trait `{plain}` has generic parameters","a trait with parameters (`trait T[A]`) cannot be used as `dyn` yet; use a generic function `[X: {plain}[...]]` for static dispatch, or a trait without parameters"))
+return some(("E0505","`dyn {resolver.dyn_label(root)}` needs `{plain}`, a standard trait that cannot be used on a `dyn` yet","only `Show`, `Send`, `Eq`, `Ord` and `Hash` can be supertraits of a trait used as `dyn` (`Clone`, `Default` and `Json` build or copy the type itself, which a `dyn` does not know; give the trait a method that does what you need)"))
+}
+if not def.generics.is_empty()and not direct{
+return some(("E0502","`dyn {resolver.dyn_label(root)}`: the supertrait `{plain}` has generic parameters","a trait with parameters can be a `dyn` (`dyn {plain}[Int]`) but not the supertrait of a trait used as one; write the traits in the `dyn` (`dyn Tr + {plain}[Int]`) or use a generic function for static dispatch"))
 }
 for m in def.methods{
 let sig=m.sig
 if sig.self_mode.is_none(){
-return some(("E0503","`dyn {plain_of(root)}`: `{plain}.{sig.name}` has no `self`","a function without `self` cannot be called on a `dyn` (nothing says which type's it is); take `self`, or move it to another trait"))
+return some(("E0503","`dyn {resolver.dyn_label(root)}`: `{plain}.{sig.name}` has no `self`","a function without `self` cannot be called on a `dyn` (nothing says which type's it is); take `self`, or move it to another trait"))
 }
 if not sig.generics.is_empty()or not sig.effect_params.is_empty(){
-return some(("E0502","`dyn {plain_of(root)}`: `{plain}.{sig.name}` is generic","a generic method (a type or effect parameter) has one body per argument, so it cannot be one entry of a `dyn`; make its parameters concrete, or call it on the concrete type"))
+return some(("E0502","`dyn {resolver.dyn_label(root)}`: `{plain}.{sig.name}` is generic","a generic method (a type or effect parameter) has one body per argument, so it cannot be one entry of a `dyn`; make its parameters concrete, or call it on the concrete type"))
 }
 if mentions_self(sig.ret)or sig.params.any(|p|mentions_self(p.ty)){
-return some(("E0504","`dyn {plain_of(root)}`: `{plain}.{sig.name}` mentions `Self` besides its receiver","`Self` in a parameter or the result (`other: Self`, `-> Self`) is the concrete type, which a `dyn` has hidden; use the trait (`dyn {plain}`) or a plain type there"))
+return some(("E0504","`dyn {resolver.dyn_label(root)}`: `{plain}.{sig.name}` mentions `Self` besides its receiver","`Self` in a parameter or the result (`other: Self`, `-> Self`) is the concrete type, which a `dyn` has hidden; use the trait (`dyn {plain}`) or a plain type there"))
 }
 }
 var next=seen
 next.push(tr)
 for st in def.supertraits{
-match self.dyn_unsafe_in(st,root,next){
+match self.dyn_unsafe_in(st,root,next,false){
 some(r)=>return some(r)
 none=>{}
 }
@@ -4440,6 +4533,15 @@ pub fn trait_implies(self,have:Str,want:Str)->Bool{
 if have==want{
 return true
 }
+if want.contains(" + "){
+// A `dyn A + B` is wanted: what has every one of the traits has it (`dyn A + B + C` becomes `dyn A + B`).
+match self.cx.traits.get(want){
+some(w)=>{
+return w.supertraits.all(|s|self.trait_implies(have,s))
+}
+none=>{}
+}
+}
 match self.cx.traits.get(have){
 some(t)=>t.supertraits.any(|s|self.trait_implies(s,want))
 none=>false
@@ -4448,6 +4550,22 @@ none=>false
 // Does `t` implement trait `tr`? `none` while `t` is still an unresolved variable.
 fn implements(mut self,t0:types.Ty,tr:Str)->Opt[Bool]{
 let t=self.shallow(t0)
+if is_dyn_synthetic(tr){
+// The trait of a `dyn A + B` or `dyn Get[Int]`: all of its traits.
+let def=match self.cx.traits.get(tr){
+some(d)=>d
+none=>return some(false)
+}
+var all:Opt[Bool]=some(true)
+for st in def.supertraits{
+match self.implements(t,st){
+some(true)=>{}
+some(false)=>return some(false)
+none=>all=none
+}
+}
+return all
+}
 match t{
 TVar(v)=>{
 let k=self.kinds[v]
@@ -4662,12 +4780,24 @@ let def=match self.cx.traits.get(tr){
 some(d)=>d
 none=>return none
 }
+// The arguments a `dyn Get[Int]` gave the trait's parameters.
+var bound:List[types.Ty]=[]
+match self_ty{
+TDyn(k)=>{
+for e in self.cx.dyn_args.get(k).unwrap_or([]){
+if e.0==tr{
+bound=e.1
+}
+}
+}
+_=>{}
+}
 for m in def.methods{
 if m.sig.name==name{
 var map:Map[Str,types.Ty]=Map.new()
-for g in def.generics{
-let v=self.fresh()
-let _p=map.insert(g,v)
+for gi in 0..def.generics.len(){
+let v=if gi<bound.len(){bound[gi]}else{self.fresh()}
+let _p=map.insert(def.generics[gi],v)
 }
 let _q=map.insert("Self",self_ty)
 return some(Hit{sig:m.sig,map:map,origin:MethodOrigin.OTrait(tr)})
@@ -6962,4 +7092,9 @@ _=>{}
 _=>{}
 }
 none
+}
+
+// The name of a trait made for a `dyn A + B` or a `dyn Get[Int]` (`tyctx.dyn_part`).
+fn is_dyn_synthetic(tr:Str)->Bool{
+tr.contains(" + ")or tr.contains("[")
 }

@@ -2990,6 +2990,17 @@ _=>{}
 }
 // User iterators: `while let some(x) = it.next()`.
 match it{
+TDyn(dt)=>{
+// A `dyn Iter[T]`: the switch of its `next`.
+match self.dyn_trait_map(dt,"Iter").get("T"){
+some(et)=>{
+let f=self.dyn_dispatch(dt,"Iter","next")
+self.user_iter_fn(f,types.Ty.TAdt(0,[et]),pat,iter,body)
+return
+}
+none=>{}
+}
+}
 TAdt(_,_)=>{
 match self.find_impl(it,"Iter","next"){
 some(fi)=>{
@@ -3094,8 +3105,13 @@ self.seal(exit)
 self.switch_to(exit)
 }
 fn user_iter(mut self,impl_i:Int,map:Map[Str,types.Ty],pat:ast.Pat,iter:ast.Expr,body:ast.Block){
-let int=types.Ty.TInt(types.IntTy.I64)
 let fid=self.request(FnRef.FImpl(impl_i,"next"),map)
+let opt_elem=self.find_iter_elem(fid)
+self.user_iter_fn(fid,opt_elem,pat,iter,body)
+}
+// The loop over the iterator whose `next` is the function `fid`, which gives `opt_elem` and the changed iterator.
+fn user_iter_fn(mut self,fid:Int,opt_elem:types.Ty,pat:ast.Pat,iter:ast.Expr,body:ast.Block){
+let int=types.Ty.TInt(types.IntTy.I64)
 let state=self.temp()
 let iv=self.expr(iter)
 self.write(state,iv)
@@ -3105,7 +3121,6 @@ self.jump(header,[])
 self.switch_to(header)
 let cur=self.read(state)
 let ret_t=self.ty_of(iter)
-let opt_elem=self.find_iter_elem(fid)
 let pair_t=types.Ty.TTuple([opt_elem,ret_t])
 let r=self.emit(sir.Inst.ICall(fid,[cur]),pair_t)
 let o=self.emit(sir.Inst.ITupleGet(r,0),opt_elem)
@@ -4632,9 +4647,14 @@ OTrait(tr)=>{
 var on_dyn=false
 match self_ty{
 TDyn(dt)=>{
-// A method of a `dyn Trait` is the switch over the types it was made of (6.3b4a).
+// A method of a `dyn Trait` is the switch over the types it was made of (6.3b4a); `eq`, `cmp` and `hash` of
+// `Eq`, `Ord` and `Hash` are the structural functions of the `dyn` (below).
+if tr=="Eq"or tr=="Ord"or tr=="Hash"{
+on_dyn=true
+}else{
 fid=some(self.dyn_dispatch(dt,tr,name))
 on_dyn=true
+}
 }
 _=>{}
 }
@@ -4705,6 +4725,12 @@ return vals[0]
 }
 // The comparison, the hash and the default value of a type that has no `impl` of its own are made here, so
 // that the native code has them too.
+if tname=="Eq"and name=="eq"and vals.len()==2{
+match self.vty(vals[0]){
+TDyn(dt)=>return self.eq(vals[0],vals[1],types.Ty.TDyn(dt))
+_=>{}
+}
+}
 if tname=="Ord"and name=="cmp"and vals.len()==2{
 let int=types.Ty.TInt(types.IntTy.I64)
 let at=self.vty(vals[0])
@@ -4890,7 +4916,7 @@ some(i)=>return i
 none=>{}
 }
 let id=self.ck.cx.adts.len()
-self.ck.cx.adts.push(types.AdtDef{name:"dyn {resolver.plain_name(tr)}",generics:[],kind:types.AdtKind.EnumKind([]),item:none,public:true,c_layout:none})
+self.ck.cx.adts.push(types.AdtDef{name:"dyn {resolver.dyn_label(tr)}",generics:[],kind:types.AdtKind.EnumKind([]),item:none,public:true,c_layout:none})
 let _p=self.dyn_adt.insert(tr,id)
 id
 }
@@ -4933,20 +4959,38 @@ match self.dyn_fn_at.get(key){
 some(i)=>return self.dyn_fns[i].fid
 none=>{}
 }
-let fid=self.reserve("dyn {resolver.plain_name(dt)}.{name}")
+let fid=self.reserve("dyn {resolver.dyn_label(dt)}.{name}")
 let _p=self.dyn_fn_at.insert(key,self.dyn_fns.len())
 self.dyn_fns.push(DynFn{fid:fid,dyn_tr:dt,owner:owner,name:name,done:-1})
 fid
 }
 // The function of a type that a method of a trait stands for: its impl's, else the trait's default body.
-fn dyn_arm_fn(mut self,t:types.Ty,owner:Str,name:Str)->Opt[Int]{
+// The arguments of the generic trait `owner` in `dyn dt` (`dyn Get[Int]`), as a map from the names of the trait's parameters.
+fn dyn_trait_map(self,dt:Str,owner:Str)->Map[Str,types.Ty]{
+var map:Map[Str,types.Ty]=Map.new()
+let def=match self.ck.cx.traits.get(owner){
+some(d)=>d
+none=>return map
+}
+for e in self.ck.cx.dyn_args.get(dt).unwrap_or([]){
+if e.0==owner{
+for gi in 0..def.generics.len(){
+if gi<e.1.len(){
+let _p=map.insert(def.generics[gi],e.1[gi])
+}
+}
+}
+}
+map
+}
+fn dyn_arm_fn(mut self,dt:Str,t:types.Ty,owner:Str,name:Str)->Opt[Int]{
 match self.find_impl(t,owner,name){
 some(fi)=>return some(self.request(FnRef.FImpl(fi.0,name),fi.1))
 none=>{}
 }
 match self.default_body(t,owner,name){
 some(o)=>{
-var map:Map[Str,types.Ty]=Map.new()
+var map=self.dyn_trait_map(dt,owner)
 let _p=map.insert("Self",t)
 return some(self.request(FnRef.FTraitDefault(o,name),map))
 }
@@ -4999,6 +5043,7 @@ let sg=match sig{
 some(x)=>x
 none=>return
 }
+let gmap=self.dyn_trait_map(d.dyn_tr,d.owner)
 var params:List[types.Ty]=[dty]
 var muts:List[Int]=[]
 var modes:List[ast.ParamMode]=[]
@@ -5010,11 +5055,11 @@ for p in sg.params{
 if p.mode==ast.ParamMode.Mut{
 muts.push(params.len())
 }
-params.push(p.ty)
+params.push(typeck.subst_map(p.ty,gmap))
 modes.push(p.mode)
 }
-let ret=sg.ret
-let name="dyn {resolver.plain_name(d.dyn_tr)}.{d.name}"
+let ret=typeck.subst_map(sg.ret,gmap)
+let name="dyn {resolver.dyn_label(d.dyn_tr)}.{d.name}"
 var func=sir.new_func(name,params,ret,muts)
 func.borrowed=modes.map(|m|m==ast.ParamMode.Borrow)
 let saved=self.fs
@@ -5038,7 +5083,7 @@ var args:List[Int]=[payload]
 for j in 1..ps.len(){
 args.push(ps[j])
 }
-let target=self.dyn_arm_fn(ct,d.owner,d.name)
+let target=self.dyn_arm_fn(d.dyn_tr,ct,d.owner,d.name)
 var result:Int=0
 match target{
 some(f)=>{
@@ -5095,7 +5140,7 @@ let dty=types.Ty.TDyn(d.dyn_tr)
 let kind=d.name
 let two=kind!="@hash"
 let ret=if kind=="@eq"{bool_t}else{int}
-let name="dyn {resolver.plain_name(d.dyn_tr)}.{kind.byte_slice(1,kind.byte_len())}"
+let name="dyn {resolver.dyn_label(d.dyn_tr)}.{kind.byte_slice(1,kind.byte_len())}"
 var func=sir.new_func(name,if two{[dty,dty]}else{[dty]},ret,[])
 func.borrowed=if two{[true,true]}else{[true]}
 let saved=self.fs
@@ -5156,7 +5201,7 @@ fn dyn_up_body(mut self,d:DynFn,types_of:List[types.Ty],_adt:Int){
 let int=types.Ty.TInt(types.IntTy.I64)
 let from=types.Ty.TDyn(d.dyn_tr)
 let to=types.Ty.TDyn(d.owner)
-let name="dyn {resolver.plain_name(d.dyn_tr)}.to[dyn {resolver.plain_name(d.owner)}]"
+let name="dyn {resolver.dyn_label(d.dyn_tr)}.to[dyn {resolver.dyn_label(d.owner)}]"
 var func=sir.new_func(name,[from],to,[])
 func.borrowed=[true]
 let saved=self.fs

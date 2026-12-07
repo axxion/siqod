@@ -39,6 +39,8 @@ fn main() {
 - `x.to[dyn Shape]()` is the only way: written where the value is made, never implied. `let s: dyn Shape = Circle { r: 1.0 }` and `f(Circle { r: 1.0 })` for a `dyn Shape` parameter are `E0400`; the fix inserts `.to[dyn Shape]()` and `siq fix --all` applies it (also after the `E0301` fix that turns a trait written as a type, `s: Shape`, into `s: dyn Shape`).
 - `x` must implement the trait (`E0506`) and be `Send` (`E0509`: a generic `[T: Shape]` needs `[T: Shape + Send]` to be converted). A `dyn Child` converts to `dyn Base` when `trait Child: Base` (`E0507` otherwise); a `dyn` of the same trait stays as it is.
 - Another module's trait: `x.to[dyn shapes.Shape]()`, `List[dyn shapes.Shape]`.
+- Two traits: `dyn Walk + Swim` has the methods of both (`dyn B + A` is the same type) and becomes a `dyn Walk` or a `dyn Swim`; `x.to[dyn Walk + Swim]()` needs both impls.
+- A trait with parameters, with its arguments written: `dyn Get[Int]`, `dyn Iter[Int]` (also in `for x in it`), `dyn Conv[Int, Str]`. The arguments are concrete types (`dyn Get[T]` with a parameter `T` is `E0502`); `Y` with `impl Get[Str] for Y` is not a `dyn Get[Int]` (`E0506`), and `dyn Get[Int]` does not become `dyn Get[Str]` (`E0507`).
 
 ## What it is
 
@@ -46,7 +48,7 @@ fn main() {
 - It implements the trait and its supertraits: call the methods, pass it to `[T: Shape]` generics, use `{s}` in text when `Shape: Show`. Default methods run, and the type's own override wins. It is `Send` (a task may return it, a channel may carry it, a `Shared` may hold it) and `Clone`.
 - Effects are the trait's: `fn put(self, s: Str) !io` makes `x.put(..)` perform `!io` in the caller. A method that waits (`!async`) waits like any other.
 - `mut self` changes the value it is called on (`shapes[i].scale(2.0)`, a `var`, a field, a `mut` parameter); `own self` takes it.
-- It is not `Eq`, `Ord`, `Hash`, `Json` or `Default`: `a == b`, `a < b` and a derive that needs them are `E0428` (two values of different types have nothing to compare, and nothing says which type to decode). Give the trait a method for it (`fn same_as(self, other: dyn Shape) -> Bool`, `fn id(self) -> Int`, `fn to_json(self) -> Str`). Library collections treat it like a struct without an impl of its own: `Set[dyn Shape]`, `Map[dyn Shape, V]`, `contains` and `sort` compare by the type first (the order the program first made each type a `dyn`; do not rely on it) and then by value.
+- It is `Eq`, `Ord` or `Hash` when the trait says so (`trait Item: Ord + Hash`): `a == b` is true for the same type and equal values, `a < b` and `sort` order by the type first (the order the program first made each type a `dyn`; do not rely on it) and then by value, and `Set[dyn Item]`, `Map[dyn Item, V]`, `contains` work. Without it `a == b`, `a < b` and a derive that needs them are `E0428`. It is never `Json` or `Default` (nothing says which type to decode or build): give the trait a method (`fn id(self) -> Int`, `fn to_json(self) -> Str`).
 
 ## Rules for the trait
 
@@ -54,10 +56,10 @@ The trait of a `dyn` must be one whose methods can be called without knowing the
 
 | Code | A method or the trait ... | Way out |
 |---|---|---|
-| `E0502` | has generic parameters (`trait Get[A]`, `fn map[U](self, f: ...)`, an effect variable) | make them concrete; a generic function `[T: Get[Int]]` for static dispatch |
+| `E0502` | has generic parameters of its own (`fn map[U](self, f: ...)`, an effect variable), is a generic trait given a parameter (`dyn Get[T]`) or is the supertrait of the trait (`trait Sub: Get[Int]`) | make them concrete; write the trait in the `dyn` (`dyn Sub + Get[Int]`); a generic function `[T: Get[Int]]` for static dispatch |
 | `E0503` | has a function without `self` (`fn new() -> Int`) | take `self`, or move it to another trait |
 | `E0504` | mentions `Self` besides the receiver (`other: Self`, `-> Self`) | take `dyn Trait` or a plain type there |
-| `E0505` | has a supertrait other than `Show` and `Send` (`Eq`, `Ord`, `Hash`, `Clone`, `Default`, `Json`, operators, `Iter`, `Index`, `From`) | a method that does the job |
+| `E0505` | has a supertrait other than `Show`, `Send`, `Eq`, `Ord`, `Hash` (`Clone`, `Default`, `Json`, operators, `Index`, `From`; `Iter` only as `dyn Iter[T]`) | a method that does the job |
 
 A trait with a supertrait that is a user trait is fine when that one follows the rules too.
 
@@ -71,4 +73,4 @@ An `impl` of a generic type declares the parameters again, with their bounds: `i
 
 ## Not yet
 
-Generic traits (`dyn Iter[Int]`), two traits in one `dyn` (write `trait Both: A + B`), and `Eq`/`Ord`/`Hash`/`Json` of a `dyn` are errors with a way out, not crashes; `docs/tasks.md` 6.3b4a lists them.
+`Json` of a `dyn`, and a generic trait with a type parameter as argument (`dyn Get[T]`), are errors with a way out, not crashes; `docs/tasks.md` 6.3b4a lists them.
