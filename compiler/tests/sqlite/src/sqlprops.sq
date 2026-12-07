@@ -1,0 +1,274 @@
+// The laws of sqlite.sql and the statements that must be refused: `siq test src/sqlprops.sq`. The answers themselves are checked against
+// Python's sqlite3 (sqlmain.sq, dirsql.sq); these check what needs no oracle: a search through an index finds what a scan finds, text
+// that is not SQL is an Err and never a trap, parameters, generated columns, a damaged file.
+fn bytes_a()->Bytes{
+comptime embed("../sql/a.db")
+}
+fn db_a()->sqlite.Db{
+sqlite.from_bytes(bytes_a()).unwrap()
+}
+fn db_gen()->sqlite.Db{
+sqlite.from_bytes(comptime embed("../sql/gen.db")).unwrap()
+}
+fn int(n:Int)->sqlite.Value{
+sqlite.Value.Int(n)
+}
+fn text(s:Str)->sqlite.Value{
+sqlite.Value.Text(s)
+}
+fn rows_of(db:sqlite.Db,q:Str)->List[List[sqlite.Value]]{
+sqlite.sql(db,q,[]).unwrap().rows
+}
+fn sorted_rows(rows:List[List[sqlite.Value]])->List[List[sqlite.Value]]{
+rows.sort_by(|a,b|{
+for i in 0..a.len(){
+let c=sqlite.compare(a[i],b[i])
+if c!=0{
+return c
+}
+}
+0
+})
+}
+test"a select gives its columns and its rows"{
+let db=db_a()
+let r=sqlite.sql(db,"SELECT 1 AS one, 'x' || 'y', 7 / 2, 7.0 / 2, 5 % 3, NULL IS NULL",[]).unwrap()
+assert r.columns==["one","'x' || 'y'","7 / 2","7.0 / 2","5 % 3","NULL IS NULL"]
+assert r.rows==[[int(1),text("xy"),int(3),sqlite.Value.Real(3.5),int(2),int(1)]]
+let t=sqlite.sql(db,"SELECT id, dept FROM emp WHERE id < 4 ORDER BY id DESC",[]).unwrap()
+assert t.columns==["id","dept"]
+assert t.rows.map(|x|x[0])==[int(3),int(2),int(1)]
+let s=sqlite.sql(db,"select name from sqlite_master where type = 'table' order by name",[]).unwrap()
+assert s.rows.map(|x|x[0])==["dept","emp","empty","kv","mixed","nocase","proj","wide"].map(|n|text(n))
+}
+test"parameters fill ? ?N and :name"{
+let db=db_a()
+assert rows_of(db,"SELECT 1")==[[int(1)]]
+assert sqlite.sql(db,"SELECT ?, ?, ?",[int(1),text("a"),sqlite.Value.Null]).unwrap().rows==[[int(1),text("a"),sqlite.Value.Null]]
+assert sqlite.sql(db,"SELECT ?2, ?1, ?2",[int(1),int(2)]).unwrap().rows==[[int(2),int(1),int(2)]]
+assert sqlite.sql(db,"SELECT :a + :b, :a",[int(10),int(5)]).unwrap().rows==[[int(15),int(10)]]
+assert sqlite.sql(db,"SELECT id FROM emp WHERE id > ? AND id < ? ORDER BY id",[int(2),int(5)]).unwrap().rows==[[int(3)],[int(4)]]
+assert sqlite.sql(db,"SELECT id FROM emp ORDER BY id LIMIT ?",[int(2)]).unwrap().rows.len()==2
+}
+test"a search through an index finds what a scan finds"{
+let db=db_a()
+let ops=["=","<","<=",">",">=","!="]
+let vals=["5","5.5","'5'","'abc'","NULL","-1","'M'"]
+let cols=[("wide","a"),("wide","b"),("emp","dept"),("emp","salary"),("emp","name"),("mixed","a"),("mixed","c"),("emp","id")]
+var n=0
+for(t,c)in cols{
+for op in ops{
+for v in vals{
+let fast=rows_of(db,"SELECT * FROM {t} WHERE {c} {op} {v}")
+let slow=rows_of(db,"SELECT * FROM {t} NOT INDEXED WHERE {c} {op} {v}")
+assert sorted_rows(fast)==sorted_rows(slow)
+n+=1
+}
+}
+}
+assert n==cols.len()*ops.len()*vals.len()
+}
+test"two bounds and a leading equality search the index as well"{
+let db=db_a()
+for w in["a = 5 AND b > 3","a = 5 AND b < 3","a > 3 AND a < 9","a BETWEEN 2 AND 4 AND b = 1","5 = a","a >= 5 AND a <= 5","a = 5 AND b = 3 AND c > 100","a = '5'","a = 5.0","b > 8 OR a = 1"]{
+let fast=rows_of(db,"SELECT * FROM wide WHERE {w}")
+let slow=rows_of(db,"SELECT * FROM wide NOT INDEXED WHERE {w}")
+assert sorted_rows(fast)==sorted_rows(slow)
+}
+}
+test"the plan says which index a statement reads"{
+let db=db_a()
+assert sqlite.sql_indexes(db,"SELECT * FROM wide WHERE a = 5").unwrap()==["wide_ab"]
+assert sqlite.sql_indexes(db,"SELECT * FROM wide WHERE a = 5 AND b > 3").unwrap()==["wide_ab"]
+assert sqlite.sql_indexes(db,"SELECT * FROM emp WHERE id = 7").unwrap()==["rowid"]
+assert sqlite.sql_indexes(db,"SELECT * FROM emp WHERE dept = 'eng' AND salary >= 10").unwrap()==["emp_ds"]
+assert sqlite.sql_indexes(db,"SELECT * FROM emp NOT INDEXED WHERE dept = 'eng'").unwrap()==[]
+assert sqlite.sql_indexes(db,"SELECT * FROM emp WHERE dept = 'eng' OR id = 3").unwrap()==[]
+assert sqlite.sql_indexes(db,"SELECT * FROM nocase WHERE name = 'abc'").unwrap()==[]
+assert sqlite.sql_indexes(db,"SELECT * FROM wide WHERE a + 0 = 5").unwrap()==[]
+assert sqlite.sql_indexes(db,"SELECT * FROM emp WHERE name > 'm'").unwrap()==["emp_name"]
+assert sqlite.sql_indexes(db,"SELECT * FROM wide WHERE a = ?").unwrap()==["wide_ab"]
+}
+test"a virtual generated column is computed by scan and lookup"{
+let db=db_gen()
+let t=db.table("g").unwrap()
+assert t.columns.map(|c|c.hidden)==[0,0,0,2,3,2,2]
+let rows=db.scan_with_rowid("g").unwrap()
+assert rows.len()==30
+for(rid,row)in rows{
+assert row[0]==int(rid)
+match row[1]{
+Int(a)=>{
+assert row[3]==int(a*2+1)
+assert row[5]==sqlite.Value.Real(a.to[Float]()/4.0)
+}
+_=>{
+assert row[3]==sqlite.Value.Null
+assert row[5]==sqlite.Value.Null
+}
+}
+assert db.lookup("g",rid).unwrap()==some(row)
+}
+}
+test"statements that are not a SELECT, and text that is not SQL, are an Err"{
+let db=db_a()
+var bad:List[Str]=[]
+for q in["","  ","SELECT","SELEC 1","SELECT 1 +","SELECT (1","SELECT 1)","SELECT 'abc","SELECT \"abc","SELECT x'0","SELECT x'zz'","SELECT 0x","SELECT 1e","SELECT $","SELECT @","SELECT :","SELECT * FROM","SELECT * FROM nosuch","SELECT nosuch","SELECT * FROM emp WHERE","SELECT * FROM emp ORDER","SELECT * FROM emp GROUP","SELECT 1 LIMIT","SELECT 1 LIMIT 'x'","SELECT 1 OFFSET 1","INSERT INTO emp VALUES(1)","UPDATE emp SET id = 1","DELETE FROM emp","CREATE TABLE t(x)","DROP TABLE emp","PRAGMA page_size","VACUUM","ATTACH 'x' AS y","BEGIN","SELECT count(*) FROM emp WHERE count(*) > 1","SELECT sum(sum(id)) FROM emp","SELECT abs()","SELECT abs(1,2)","SELECT nosuch(1)","SELECT 1 UNION SELECT 1,2","SELECT id FROM emp ORDER BY 99","SELECT id FROM emp GROUP BY 99","SELECT (SELECT 1,2)","SELECT 1 IN (SELECT 1,2)","SELECT x FROM (SELECT 1 AS y)","SELECT * FROM emp a, emp b WHERE id = 1","SELECT * FROM emp RIGHT JOIN dept ON 1","SELECT * FROM emp FULL JOIN dept ON 1","WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM t) SELECT * FROM t","SELECT row_number() OVER () FROM emp","SELECT 1 FROM emp WHERE id = (1, 2)","SELECT ;","SELECT 1; SELECT 2","SELECT 1 1","SELECT * FROM emp JOIN dept USING (nosuch)","SELECT CAST(1 AS)","SELECT CASE END","SELECT CASE WHEN 1 THEN END","SELECT 1 FROM emp GROUP BY","SELECT 'a' COLLATE nosuch","SELECT 1 NOT","SELECT 1 NOT 2","SELECT 1 BETWEEN 1","SELECT 1 IS DISTINCT","SELECT 1 LIKE 'a' ESCAPE 'ab'","SELECT 9223372036854775807 + 1 + 'x' IN","SELECT * FROM sqlite_master x y z"]{
+if sqlite.sql(db,q,[]).is_ok(){
+bad.push(q)
+}
+}
+assert bad==[]
+for q in["SELECT 1;","SELECT 1 ;;","SELECT 1 -- c","SELECT /* c */ 1","SELECT 1 /* open"]{
+let _r=sqlite.sql(db,q,[])
+}
+}
+test"deep nesting is an Err and not a trap"{
+let db=db_a()
+for depth in[10,150,900,1100,2000]{
+let open="(".repeat(depth)
+let close=")".repeat(depth)
+let r=sqlite.sql(db,"SELECT {open}1{close}",[])
+if depth>=1000{
+assert r.is_err()
+}else{
+assert r.unwrap().rows==[[int(1)]]
+}
+let n="SELECT ".repeat(depth)
+assert sqlite.sql(db,n+"1",[]).is_err()
+let m="NOT ".repeat(depth)
+assert sqlite.sql(db,"SELECT {m}1",[]).is_err()or depth<1000
+let s="(SELECT ".repeat(depth)
+let nested=sqlite.sql(db,"SELECT {s}1{close}",[])
+assert nested.is_err()or depth<=150
+}
+}
+test"no text of statements, cut or changed anywhere, traps"{
+let db=db_a()
+let stmts=["SELECT e.id, d.title, count(*), sum(e.salary) FROM emp e LEFT JOIN dept d ON e.dept = d.code WHERE e.salary > 1e4 AND e.name LIKE 'a%' GROUP BY e.id HAVING count(*) > 0 ORDER BY 1 DESC, 2 LIMIT 5 OFFSET 1","WITH t AS (SELECT dept, avg(salary) s FROM emp GROUP BY dept) SELECT * FROM t WHERE s > (SELECT avg(salary) FROM emp) UNION SELECT 'x', CASE WHEN 1 THEN CAST('5' AS INTEGER) ELSE NULL END","SELECT substr('hello', -3, 2), round(2.675, 2), hex(x'ff'), replace('a','a','bb'), length(NULL), 1 << 70, -9223372036854775807 - 2, 0x7fffffffffffffff * 2, abs(-1.5e300 * 1e300)","SELECT id FROM mixed WHERE a IN (1, 'x', NULL) AND b BETWEEN 1 AND 'z' AND c NOT LIKE '%1%' ESCAPE '!' OR d IS NOT NULL OR EXISTS (SELECT 1 FROM proj WHERE owner = mixed.id)"]
+var n=0
+for q in stmts{
+let b=q.to_bytes().to_list()
+for i in 0..b.len(){
+if i%2==1{
+continue
+}
+let cut=Str.from_bytes(b.take(i))
+if cut.is_some(){
+let _r=sqlite.sql(db,cut.unwrap(),[int(1)])
+n+=1
+}
+for v in[0,39,40,44,65,127]{
+var c=b
+c[i]=v
+match Str.from_bytes(c){
+some(t)=>{
+let _r=sqlite.sql(db,t,[int(1),text("a")])
+let _i=sqlite.sql_indexes(db,t)
+n+=1
+}
+none=>{}
+}
+}
+}
+}
+assert n>500
+}
+test"every statement of the corpus gives the same answer with a parameter as with a literal"{
+let db=db_a()
+for(lit,v)in[("5",int(5)),("'x'",text("x")),("NULL",sqlite.Value.Null),("2.5",sqlite.Value.Real(2.5))]{
+for tpl in["SELECT id FROM emp WHERE salary > \{} ORDER BY id","SELECT \{} + 1, \{} || 'a', typeof(\{})","SELECT id FROM mixed WHERE a = \{} OR c < \{} ORDER BY id"]{
+let q1=tpl.replace("\{}",lit)
+let q2=tpl.replace("\{}","?")
+let n=q2.split("?").len()-1
+let p=sqlite.sql(db,q2,(0..n).map(|_|v))
+assert sqlite.sql(db,q1,[]).unwrap().rows==p.unwrap().rows
+}
+}
+}
+test"a damaged database gives an Err or an answer, never a trap"{
+let good=comptime embed("../dbs/tiny.db")
+var xs=good.to_list()
+var n=0
+for i in 0..xs.len(){
+if i%97!=0 and i>120{
+continue
+}
+let old=xs[i]
+xs[i]=(old+97)%256
+match sqlite.from_bytes(Bytes.of(xs)){
+ok(db)=>{
+for q in["SELECT * FROM t WHERE a > 3 ORDER BY s","SELECT count(*) FROM t JOIN w ON t.a = w.a","SELECT * FROM sqlite_master"]{
+let _r=sqlite.sql(db,q,[])
+n+=1
+}
+}
+err(_)=>{}
+}
+xs[i]=old
+}
+assert n>30
+}
+test"a comparison that converts the column is not answered by an index, whatever the constant is"{
+let db=db_a()
+for w in["b = CAST(10 AS INTEGER)","a = CAST(5 AS INTEGER)","b < CAST(10 AS INTEGER)","c = CAST('5' AS TEXT)","b = CAST(10 AS TEXT)","a >= CAST(5 AS INTEGER)","b = (SELECT 10)","c = (SELECT b FROM mixed WHERE id = 3)","a = (SELECT c FROM mixed WHERE id = 4)","e = '5'","e = 5","c = 5.0","c = '5'","b = 5","b = '5'","a = 5","a = '5'"]{
+let fast=rows_of(db,"SELECT * FROM mixed WHERE {w}")
+let slow=rows_of(db,"SELECT * FROM mixed NOT INDEXED WHERE {w}")
+assert sorted_rows(fast)==sorted_rows(slow)
+}
+assert sqlite.sql_indexes(db,"SELECT * FROM mixed WHERE b = CAST(10 AS INTEGER)").unwrap()==[]
+assert sqlite.sql_indexes(db,"SELECT * FROM mixed WHERE a = CAST(5 AS INTEGER)").unwrap()==[]
+assert sqlite.sql_indexes(db,"SELECT * FROM mixed WHERE b = (SELECT 10)").unwrap()==["mixed_b"]
+assert sqlite.sql_indexes(db,"SELECT * FROM mixed WHERE c = CAST('5' AS NUMERIC)").unwrap()==["mixed_c"]
+assert sqlite.sql_indexes(db,"SELECT * FROM mixed WHERE c = (SELECT b FROM mixed WHERE id = 3)").unwrap()==["mixed_c"]
+}
+test"a UTF-16 database is searched as it is scanned"{
+let db=sqlite.from_bytes(comptime embed("../sql/u16b.db")).unwrap()
+assert db.encoding=="UTF-16le"
+for op in["=","<","<=",">",">=","!="]{
+let wide="'{Char.from_code(256)}'"
+let cjk="'{Char.from_code(26085)}'"
+for v in["'a'","'z'",wide,"'b'","'m'","''",cjk,"'A'"]{
+let w="s {op} {v}"
+let fast=rows_of(db,"SELECT * FROM t WHERE {w}")
+let slow=rows_of(db,"SELECT * FROM t NOT INDEXED WHERE {w}")
+assert sorted_rows(fast)==sorted_rows(slow)
+}
+}
+assert sqlite.sql_indexes(db,"SELECT * FROM t WHERE s = 'a'").unwrap()==[]
+assert sqlite.sql_indexes(db,"SELECT * FROM t WHERE id = 3").unwrap()==["rowid"]
+}
+test"a long chain of operators is an Err, a long list is not"{
+let db=sqlite.from_bytes(Bytes.of([])).unwrap()
+assert sqlite.sql(db,"SELECT 1"+"+1".repeat(900),[]).unwrap().rows==[[int(901)]]
+for q in["SELECT 1"+"+1".repeat(1100),"SELECT 1"+" ISNULL".repeat(5000),"SELECT 1"+" OR 0".repeat(5000),"SELECT "+"NOT ".repeat(5000)+"1","SELECT "+"(".repeat(5000)+"1"+")".repeat(5000),"SELECT "+"abs(".repeat(5000)+"1"+")".repeat(5000)]{
+assert sqlite.sql(db,q,[]).is_err()
+}
+assert sqlite.sql(db,"SELECT 7 IN ("+"1,".repeat(20000)+"7)",[]).unwrap().rows==[[int(1)]]
+assert sqlite.sql(db,"SELECT 7 NOT IN ("+"1,".repeat(20000)+"NULL)",[]).unwrap().rows==[[sqlite.Value.Null]]
+}
+test"a statement takes a limited number of steps"{
+let db=db_a()
+assert sqlite.sql_budget(db,"SELECT count(*) FROM emp a, emp b, emp c",[],1000).is_err()
+assert sqlite.sql_budget(db,"SELECT count(*) FROM emp a, emp b, emp c",[],5000000).unwrap().rows==[[int(343000)]]
+assert sqlite.sql_budget(db,"SELECT count(*) FROM emp",[],10).is_err()
+assert sqlite.sql_budget(db,"SELECT 1",[],0).unwrap().rows==[[int(1)]]
+assert sqlite.sql_budget(db,"SELECT id FROM emp WHERE EXISTS (SELECT 1 FROM proj WHERE owner = emp.id)",[],50).is_err()
+}
+test"generated columns may use ones after them, and a view may name its columns"{
+let db=db_gen()
+let rows=rows_of(db,"SELECT id, a, x, y, z FROM h ORDER BY id")
+assert rows.len()==7
+for r in rows{
+match r[1]{
+Int(a)=>{
+assert r[4]==int(a-1)and r[3]==int(2*(a-1))and r[2]==int(2*(a-1)+1)
+}
+_=>{
+assert r[2]==sqlite.Value.Null and r[3]==sqlite.Value.Null and r[4]==sqlite.Value.Null
+}
+}
+}
+let a=db_a()
+assert sqlite.sql(a,"SELECT * FROM rich2 LIMIT 1",[]).unwrap().columns==["x","y"]
+}

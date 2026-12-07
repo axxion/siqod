@@ -1,6 +1,6 @@
 # Topic: sqlite
 
-`std.sqlite`: a read-only reader for SQLite 3 database files (`use std.sqlite`). Pure Siqod, no C and no system library, the same answers on the interpreter, every native target and `wasm`. It reads the file format: header, b-trees of tables and indexes, overflow pages, records with every serial type, `sqlite_schema` and the columns of the CREATE text, UTF-8 and UTF-16 text. It is not a SQL engine: you scan a table, look up a rowid or a key, search an index, or filter with `sqlite.query`. A damaged or hostile file is an `Err`, never a trap or a loop.
+`std.sqlite`: a read-only reader for SQLite 3 database files (`use std.sqlite`). Pure Siqod, no C and no system library, the same answers on the interpreter, every native target and `wasm`. It reads the file format: header, b-trees of tables and indexes, overflow pages, records with every serial type, `sqlite_schema` and the columns of the CREATE text, UTF-8 and UTF-16 text. SQL on top of it is `sqlite.sql` (`siq topic sql`); here: scan a table, look up a rowid or a key, search an index, or filter with `sqlite.query`. A damaged or hostile file is an `Err`, never a trap or a loop.
 
 ```siqod
 use std.sqlite
@@ -55,7 +55,7 @@ db.index_rows(index, lo, hi) -> Res[List[List[Value]], Err]    the table rows of
 sqlite.query(db, table, col, op, value) -> Res[List[List[Value]], Err]   op: = == != <> < <= > >=   col may be "rowid"
 sqlite.compare(a, b) -> Int                                    SQLite's order (BINARY): NULL < numbers < text < blobs
 Value: Null  Int(Int)  Real(Float)  Text(Str)  Blob(Bytes)   (Eq, Show; is_null as_int as_real as_text as_blob kind)
-Err: NotSqlite Truncated Corrupt(Str) Wal Unsupported(Str) NoTable(Str) NoIndex(Str) NoColumn(Str) BadArgument(Str) Io(Str)   e.text()
+Err: NotSqlite Truncated Corrupt(Str) Wal Unsupported(Str) NoTable(Str) NoIndex(Str) NoColumn(Str) BadArgument(Str) Io(Str) Sql(Str)   e.text()
 Table{name root sql columns without_rowid is_virtual rowid_column parsed}   Column{name decl_type affinity pk not_null hidden collation dflt}
 Index{name table root sql columns unique auto plain}   Entry{kind name table root sql}   (the rows of sqlite_schema)
 ```
@@ -69,9 +69,9 @@ Index{name table root sql columns unique auto plain}   Entry{kind name table roo
 ## Limits and what is refused
 
 - Reads only. A WAL-mode database whose `path-wal` file is not empty is `Err(Wal)` from `open` (the committed changes are in the log, and merging it is not done); one whose log was checkpointed reads as it is. `from_bytes` cannot see a `-wal` file. A 0-byte file is an empty database.
-- Not read: virtual tables (`Unsupported` on scan; the shadow tables of FTS and R-tree are tables and read), a virtual generated column (`Unsupported`), collations other than BINARY in `index_range`, DESC keys in a search (`lookup_key` on such a primary key reads the whole table), schema formats above 4.
+- Not read: virtual tables (`Unsupported` on scan; the shadow tables of FTS and R-tree are tables and read), collations other than BINARY in `index_range`, DESC keys in a search (`lookup_key` on such a primary key reads the whole table), schema formats above 4.
 - Never a trap: page numbers, cell offsets, payload sizes, serial types, overflow chains and varints are checked against the file; a walk touches each page at most once (a loop is `Corrupt`), a tree deeper than 20 levels is `Corrupt`, a size larger than the file is `Corrupt`. Page counts come from the header only when it agrees with the file (`Truncated` when the file is shorter).
 
 ## Checked
 
-`compiler/tests/sqlite`: Python's `sqlite3` made the databases (page sizes 512 to 65536, trees of up to 6 levels, overflow chains with the payload at exactly each local-size limit, 1-byte to 9-byte varints, all serial types, UTF-16, WITHOUT ROWID, deleted rows and free pages, auto-vacuum, STRICT, generated columns, ADD COLUMN defaults, partial and expression indexes, collations, a WAL file) and read them back; `std.sqlite`'s dump of every database (header, schema, every row, lookups, every index entry, range probes) is the same as Python's. The same bytes come out on the interpreter, natively at 1, 2 and 8 threads, on wasm, on linux-arm64 and riscv64 under qemu. The fuzz block `sqlite` of `examples/fuzz/parsers.sq` (`siq fuzz`) and a sweep of single-byte changes and cuts of a database found no trap.
+`compiler/tests/sqlite`: Python's `sqlite3` made the databases (page sizes 512 to 65536, trees of up to 6 levels, overflow chains with the payload at exactly each local-size limit, 1-byte to 9-byte varints, all serial types, UTF-16, WITHOUT ROWID, deleted rows and free pages, auto-vacuum, STRICT, generated columns (virtual ones computed), ADD COLUMN defaults, partial and expression indexes, collations, a WAL file) and read them back; `std.sqlite`'s dump of every database (header, schema, every row, lookups, every index entry, range probes) is the same as Python's. The same bytes come out on the interpreter, natively at 1, 2 and 8 threads, on wasm, on linux-arm64 and riscv64 under qemu. The fuzz block `sqlite` of `examples/fuzz/parsers.sq` (`siq fuzz`) and a sweep of single-byte changes and cuts of a database found no trap.

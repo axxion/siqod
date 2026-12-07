@@ -21,6 +21,7 @@ NoIndex(Str)
 NoColumn(Str)
 BadArgument(Str)
 Io(Str)
+Sql(Str)
 }
 impl sqlite.Err{
 /// A sentence for the error.
@@ -36,6 +37,7 @@ NoIndex(s)=>"no index `{s}`"
 NoColumn(s)=>"no column `{s}`"
 BadArgument(s)=>"bad argument: {s}"
 Io(s)=>"cannot read the file: {s}"
+Sql(s)=>"SQL error: {s}"
 }
 }
 }
@@ -1302,22 +1304,23 @@ none=>err(sqlite.Err.NoTable(name))
 }
 }
 // The columns of a stored record in the order of the table, with the rowid in its column, defaults for what is missing and REAL affinity applied.
-fn shape(self,t:sqlite.Table,rowid:Int,rec:List[sqlite.Value])->Res[List[sqlite.Value],sqlite.Err]{
+fn shape(self,t:sqlite.Table,rowid:Int,rec:List[sqlite.Value],gen:List[(Int,sqlite.Ex)])->Res[List[sqlite.Value],sqlite.Err]{
 if not t.parsed{
 return ok(rec)
 }
 let n=t.columns.len()
-for c in t.columns{
-if c.hidden==2{
-return err(sqlite.Err.Unsupported("table `{t.name}` has a virtual generated column"))
+var stored:List[Int]=[]
+for k in 0..n{
+if t.columns[k].hidden!=2{
+stored.push(k)
 }
 }
 var row:List[sqlite.Value]=[]
 for i in 0..n{
 row.push(sqlite.Value.Null)
 }
-for j in 0..n{
-let i=if t.without_rowid and j<t.order.len(){t.order[j]}else{j}
+for j in 0..stored.len(){
+let i=if t.without_rowid and j<t.order.len(){t.order[j]}else{stored[j]}
 var v=sqlite.Value.Null
 if j<rec.len(){
 v=rec[j]
@@ -1341,6 +1344,9 @@ _=>{}
 }
 }
 row[i]=v
+}
+if not gen.is_empty(){
+return self.fill_virtual(t,rowid,row,gen)
 }
 ok(row)
 }
@@ -1377,17 +1383,18 @@ let t=self.lookup_table(name)?
 if t.is_virtual or t.root==0{
 return err(sqlite.Err.Unsupported("`{name}` is a virtual table"))
 }
+let gen=self.gen_exprs(t)?
 var st=sqlite.new_scan(self.page_count+1)
 var out:List[(Int,List[sqlite.Value])]=[]
 if t.without_rowid{
 self.walk_index(t.root,0,[],[],mut st)?
 for rec in st.keys{
-out.push((0,self.shape(t,0,rec)?))
+out.push((0,self.shape(t,0,rec,gen)?))
 }
 }else{
 self.walk_table(t.root,0,mut st)?
 for(rid,rec)in st.rows{
-out.push((rid,self.shape(t,rid,rec)?))
+out.push((rid,self.shape(t,rid,rec,gen)?))
 }
 }
 ok(out)
@@ -1406,9 +1413,10 @@ return err(sqlite.Err.Unsupported("`{name}` is a virtual table"))
 if t.without_rowid{
 return err(sqlite.Err.Unsupported("`{name}` is WITHOUT ROWID: it has no rowid, use lookup_key"))
 }
+let gen=self.gen_exprs(t)?
 var st=sqlite.new_scan(self.page_count+1)
 match self.find_rowid(t.root,rowid,mut st)?{
-some(rec)=>ok(some(self.shape(t,rowid,rec)?))
+some(rec)=>ok(some(self.shape(t,rowid,rec,gen)?))
 none=>ok(none)
 }
 }
@@ -1438,7 +1446,8 @@ st.keys=hits
 if st.keys.is_empty(){
 return ok(none)
 }
-ok(some(self.shape(t,0,st.keys[0])?))
+let gen=self.gen_exprs(t)?
+ok(some(self.shape(t,0,st.keys[0],gen)?))
 }
 /// The entries of an index whose first values are between `lo` and `hi` (both included; `[]` is no bound), in index order. An entry is the record of the index: the key values, then the rowid (for a table WITHOUT ROWID the primary key columns the key does not hold). `[]` and `[]` give all the entries. A search with a bound needs an index of `plain` keys (else `Unsupported`).
 pub fn index_range(self,name:Str,lo:List[sqlite.Value],hi:List[sqlite.Value])->Res[List[List[sqlite.Value]],sqlite.Err]{
@@ -1702,4 +1711,4015 @@ err(_)=>{}
 }
 }
 sqlite.open_bytes(data)
+}
+// ====================================================================================================
+// SQL (6.6f1): `sqlite.sql(db, "SELECT ...", params)`. The values, their conversions and their order first; then the text of a statement
+// (tokens, a tree), the plan that binds names to places in a row, and the evaluation. SQLite's own rules are the model: NULL < numbers
+// < text < blobs, the affinity of a column decides what a comparison converts, `%!.15g` is the text of a real.
+// ====================================================================================================
+const SQL_MAX_DEPTH:Int=1000
+const SQL_MAX_ROWS:Int=4000000
+const SQL_MAX_LEN:Int=100000000
+const SQL_STEPS:Int=100000000
+const INT_MIN:Int=-9223372036854775807-1
+// The number a text starts with: kind 0 (none), 1 (integer), 2 (real); the integer; the real; whether the whole text is that number (blanks around it allowed).
+struct NumPrefix{
+kind:Int
+i:Int
+r:Float
+full:Bool
+}
+fn is_blank_byte(b:Int)->Bool{
+b==32 or(b>=9 and b<=13)
+}
+fn digit_at(s:Str,i:Int)->Bool{
+i<s.byte_len()and s.byte_at(i)>=48 and s.byte_at(i)<=57
+}
+fn num_prefix(s:Str)->sqlite.NumPrefix{
+let n=s.byte_len()
+var i=0
+while i<n and sqlite.is_blank_byte(s.byte_at(i)){
+i+=1
+}
+let start=i
+if i<n and(s.byte_at(i)==43 or s.byte_at(i)==45){
+i+=1
+}
+let d0=i
+while sqlite.digit_at(s,i){
+i+=1
+}
+var ndig=i-d0
+var real=false
+if i<n and s.byte_at(i)==46{
+let j=i+1
+var k=j
+while sqlite.digit_at(s,k){
+k+=1
+}
+if ndig>0 or k>j{
+ndig+=k-j
+real=true
+i=k
+}
+}
+if ndig==0{
+return sqlite.NumPrefix{kind:0,i:0,r:0.0,full:false}
+}
+if i<n and(s.byte_at(i)==101 or s.byte_at(i)==69){
+var k=i+1
+if k<n and(s.byte_at(k)==43 or s.byte_at(k)==45){
+k+=1
+}
+if sqlite.digit_at(s,k){
+while sqlite.digit_at(s,k){
+k+=1
+}
+real=true
+i=k
+}
+}
+var end=i
+while end<n and sqlite.is_blank_byte(s.byte_at(end)){
+end+=1
+}
+let full=end==n
+var body=s.byte_slice(start,i)
+if not real{
+match body.parse_int(){
+some(v)=>{
+return sqlite.NumPrefix{kind:1,i:v,r:v.to[Float](),full:full}
+}
+none=>{}
+}
+}
+if body.starts_with("+"){
+body=body.byte_slice(1,body.byte_len())
+}
+if body.ends_with("."){
+body=body+"0"
+}
+let r=body.parse_float().unwrap_or(0.0)
+sqlite.NumPrefix{kind:2,i:0,r:r,full:full}
+}
+// A real as an integer the way SQLite clamps it: truncated, saturated at the ends of the range, 0 for NaN.
+fn real_to_int(x:Float)->Int{
+if x!=x{
+return 0
+}
+if x>=9223372036854775807.0{
+return 9223372036854775807
+}
+if x<=-9223372036854775808.0{
+return sqlite.INT_MIN
+}
+x.to[Int]()
+}
+// Whether a real is a whole number inside the range of an integer (then NUMERIC affinity stores it as an integer).
+fn real_is_int(x:Float)->Bool{
+x==x.floor()and x>-9223372036854775808.0 and x<9223372036854775808.0
+}
+// The digits of the positive finite real `a` rounded to `n` significant digits (exactly, from the exact decimal expansion): the digit text and the decimal exponent of the first digit.
+fn sig_digits(a:Float,n:Int)->(Str,Int){
+var e0=(a.ln()/2.302585092994046).floor().to[Int]()
+var tries=0
+while tries<4{
+let k=n-1-e0
+var digits=""
+if k>=0{
+let s=a.fixed(k)
+let parts=s.split(".")
+let all=if parts.len()>1{parts[0]+parts[1]}else{parts[0]}
+var z=0
+while z<all.byte_len()-1 and all.byte_at(z)==48{
+z+=1
+}
+digits=all.byte_slice(z,all.byte_len())
+}else{
+let s=a.fixed(0)
+if s.byte_len()>=n{
+digits=s.byte_slice(0,n)
+let rest=s.byte_slice(n,s.byte_len())
+if rest.byte_len()>0 and rest.byte_at(0)>=53{
+var up=digits.bytes()
+var q=n-1
+var carry=true
+while carry and q>=0{
+if up[q]==57{
+up[q]=48
+q-=1
+}else{
+up[q]+=1
+carry=false
+}
+}
+if carry{
+return("1"+"0".repeat(n-1),s.byte_len())
+}
+digits=Str.from_bytes(up).unwrap_or(digits)
+}
+return(digits,s.byte_len()-1)
+}
+}
+if digits.byte_len()==n{
+return(digits,e0)
+}
+if digits.byte_len()<n{
+e0-=1
+}else{
+e0+=1
+}
+tries+=1
+}
+("0".repeat(n),0)
+}
+/// SQLite's text of a real: 15 significant digits, a `.0` when it would read as an integer, `e+NN` for a big or tiny one (`%!.15g`).
+fn real_text(x:Float)->Str{
+sqlite.real_text_n(x,15)
+}
+// `%!.19e` as SQLite writes it for a real that 15 digits do not give back: 19 digits, the zeros at the end dropped.
+fn real_text_exp(x:Float)->Str{
+let(digits0,e)=sqlite.sig_digits(x.abs(),19)
+var digits=digits0
+while digits.byte_len()>1 and digits.ends_with("0"){
+digits=digits.byte_slice(0,digits.byte_len()-1)
+}
+let mant=if digits.byte_len()==1{digits+".0"}else{digits.byte_slice(0,1)+"."+digits.byte_slice(1,digits.byte_len())}
+let ae=if e<0{-e}else{e}
+(if x<0.0{"-"}else{""})+mant+"e"+(if e<0{"-"}else{"+"})+(if ae<10{"0{ae}"}else{"{ae}"})
+}
+fn real_text_n(x:Float,prec:Int)->Str{
+if x!=x{
+return"NaN"
+}
+if x>1.7976931348623157e308{
+return"Inf"
+}
+if x<-1.7976931348623157e308{
+return"-Inf"
+}
+if x==0.0{
+return"0.0"
+}
+let sign=if x<0.0{"-"}else{""}
+let(digits0,e)=sqlite.sig_digits(x.abs(),prec)
+var digits=digits0
+while digits.byte_len()>1 and digits.ends_with("0"){
+digits=digits.byte_slice(0,digits.byte_len()-1)
+}
+if e<-4 or e>=prec{
+let mant=if digits.byte_len()==1{digits+".0"}else{digits.byte_slice(0,1)+"."+digits.byte_slice(1,digits.byte_len())}
+let ae=if e<0{-e}else{e}
+let es=if ae<10{"0{ae}"}else{"{ae}"}
+return sign+mant+"e"+(if e<0{"-"}else{"+"})+es
+}
+if e>=0{
+if digits.byte_len()<=e+1{
+return sign+digits+"0".repeat(e+1-digits.byte_len())+".0"
+}
+return sign+digits.byte_slice(0,e+1)+"."+digits.byte_slice(e+1,digits.byte_len())
+}
+sign+"0."+"0".repeat(-e-1)+digits
+}
+/// The text a value has when it is used as text (`||`, `CAST AS TEXT`, `length`); NULL has none.
+fn as_text_of(v:sqlite.Value)->Opt[Str]{
+match v{
+Null=>none
+Int(n)=>some("{n}")
+Real(x)=>some(sqlite.real_text(x))
+Text(s)=>some(s)
+Blob(b)=>some(sqlite.lossy(b))
+}
+}
+// The number of a value in arithmetic: an integer or a real; text by its numeric prefix (0 when there is none), a blob as its text. NULL stays NULL.
+fn num_of(v:sqlite.Value)->sqlite.Value{
+match v{
+Null=>v
+Int(_)=>v
+Real(_)=>v
+Text(s)=>sqlite.num_text(s)
+Blob(b)=>sqlite.num_text(sqlite.lossy(b))
+}
+}
+fn num_text(s:Str)->sqlite.Value{
+let p=sqlite.num_prefix(s)
+if p.kind==1{
+return sqlite.Value.Int(p.i)
+}
+if p.kind==2{
+return sqlite.Value.Real(p.r)
+}
+sqlite.Value.Int(0)
+}
+// An integer of a value (bitwise operators, LIMIT): reals truncate and saturate, text takes its prefix.
+fn int_of(v:sqlite.Value)->Int{
+match v{
+Int(n)=>n
+Real(x)=>sqlite.real_to_int(x)
+Text(s)=>sqlite.text_to_int(s)
+Blob(b)=>sqlite.text_to_int(sqlite.lossy(b))
+Null=>0
+}
+}
+fn real_of(v:sqlite.Value)->Float{
+match sqlite.num_of(v){
+Int(n)=>n.to[Float]()
+Real(x)=>x
+_=>0.0
+}
+}
+/// A value as a truth value: `none` for NULL, else whether its number is not zero.
+fn truth(v:sqlite.Value)->Opt[Bool]{
+match v{
+Null=>none
+Int(n)=>some(n!=0)
+Real(x)=>some(x!=0.0)
+_=>{
+match sqlite.num_of(v){
+Int(n)=>some(n!=0)
+Real(x)=>some(x!=0.0)
+_=>some(false)
+}
+}
+}
+}
+fn bool_value(b:Bool)->sqlite.Value{
+sqlite.Value.Int(if b{1}else{0})
+}
+fn opt_bool_value(b:Opt[Bool])->sqlite.Value{
+match b{
+some(x)=>sqlite.bool_value(x)
+none=>sqlite.Value.Null
+}
+}
+// A real as a value: NaN is NULL, as in SQLite.
+fn real_value(x:Float)->sqlite.Value{
+if x!=x{
+sqlite.Value.Null
+}else{
+sqlite.Value.Real(x)
+}
+}
+// Applies an affinity to a value (the conversion of a comparison or of CAST): `NUMERIC`/`INTEGER`/`REAL` turn text that is a number into one, `TEXT` turns a number into text, other affinities leave it.
+fn apply_affinity(v:sqlite.Value,aff:Str)->sqlite.Value{
+if aff=="TEXT"{
+match v{
+Int(n)=>return sqlite.Value.Text("{n}")
+Real(x)=>return sqlite.Value.Text(sqlite.real_text(x))
+_=>return v
+}
+}
+if aff!="NUMERIC"and aff!="INTEGER"and aff!="REAL"{
+return v
+}
+match v{
+Text(s)=>{
+let p=sqlite.num_prefix(s)
+if p.kind==0 or not p.full{
+return v
+}
+if p.kind==1{
+return if aff=="REAL"{sqlite.Value.Real(p.i.to[Float]())}else{sqlite.Value.Int(p.i)}
+}
+if sqlite.real_is_int(p.r)and aff!="REAL"{
+return sqlite.Value.Int(p.r.to[Int]())
+}
+sqlite.Value.Real(p.r)
+}
+Real(x)=>if aff!="REAL"and sqlite.real_is_int(x){sqlite.Value.Int(x.to[Int]())}else{v}
+Int(n)=>if aff=="REAL"{sqlite.Value.Real(n.to[Float]())}else{v}
+_=>v
+}
+}
+// The affinity of a declared type name, for CAST: `INTEGER`, `TEXT`, `BLOB`, `REAL` or `NUMERIC`.
+fn cast_affinity(decl:Str)->Str{
+sqlite.affinity_of(decl)
+}
+// CAST(v AS type).
+fn cast_value(v:sqlite.Value,decl:Str)->sqlite.Value{
+if v.is_null(){
+return v
+}
+let aff=sqlite.cast_affinity(decl)
+if aff=="BLOB"{
+return match v{
+Blob(_)=>v
+_=>sqlite.Value.Blob(sqlite.as_text_of(v).unwrap_or("").to_bytes())
+}
+}
+if aff=="TEXT"{
+return sqlite.Value.Text(sqlite.as_text_of(v).unwrap_or(""))
+}
+let t=match v{
+Text(_)=>v
+Blob(b)=>sqlite.Value.Text(sqlite.lossy(b))
+_=>v
+}
+if aff=="INTEGER"{
+return match t{
+Int(_)=>t
+Real(x)=>sqlite.Value.Int(sqlite.real_to_int(x))
+Text(s)=>sqlite.Value.Int(sqlite.text_to_int(s))
+_=>sqlite.Value.Int(0)
+}
+}
+if aff=="REAL"{
+return sqlite.Value.Real(sqlite.real_of(t))
+}
+match t{
+Text(s)=>{
+let p=sqlite.num_prefix(s)
+if p.kind==1{
+sqlite.Value.Int(p.i)
+}else if p.kind==2{
+if sqlite.real_is_int(p.r){
+sqlite.Value.Int(p.r.to[Int]())
+}else{
+sqlite.Value.Real(p.r)
+}
+}else{
+sqlite.Value.Int(0)
+}
+}
+_=>t
+}
+}
+// The integer a text starts with, saturated at the ends of the range; `1e3` is 1 (only an integer prefix counts).
+fn text_to_int(s:Str)->Int{
+let n=s.byte_len()
+var i=0
+while i<n and sqlite.is_blank_byte(s.byte_at(i)){
+i+=1
+}
+var neg=false
+if i<n and(s.byte_at(i)==43 or s.byte_at(i)==45){
+neg=s.byte_at(i)==45
+i+=1
+}
+var v=0
+var over=false
+while sqlite.digit_at(s,i){
+let d=s.byte_at(i)-48
+if not over{
+if v<-922337203685477580 or(v==-922337203685477580 and d>(if neg{8}else{7})){
+over=true
+}else{
+v=v*10-d
+}
+}
+i+=1
+}
+if over{
+return if neg{sqlite.INT_MIN}else{9223372036854775807}
+}
+if neg{v}else{-v}
+}
+// ---------------------------------------------------------------------------------------------------- SQL: comparing and calculating
+// The order of two texts under a collation (`""` and `BINARY`: bytes, `NOCASE`: ASCII letters folded, `RTRIM`: trailing spaces ignored).
+fn sql_cmp_text(a:Str,b:Str,coll:Str)->Int{
+if coll=="NOCASE"{
+return sqlite.cmp_bytes(a.lower().to_bytes(),b.lower().to_bytes())
+}
+if coll=="RTRIM"{
+var x=a
+while x.ends_with(" "){
+x=x.byte_slice(0,x.byte_len()-1)
+}
+var y=b
+while y.ends_with(" "){
+y=y.byte_slice(0,y.byte_len()-1)
+}
+return sqlite.cmp_bytes(x.to_bytes(),y.to_bytes())
+}
+sqlite.cmp_bytes(a.to_bytes(),b.to_bytes())
+}
+/// The order of two values with a collation for text (`compare` is the BINARY one).
+fn sql_cmp(a:sqlite.Value,b:sqlite.Value,coll:Str)->Int{
+if coll!=""and coll!="BINARY"{
+match a{
+Text(x)=>{
+match b{
+Text(y)=>return sqlite.sql_cmp_text(x,y,coll)
+_=>{}
+}
+}
+_=>{}
+}
+}
+sqlite.compare(a,b)
+}
+fn aff_is_numeric(a:Str)->Bool{
+a=="INTEGER"or a=="REAL"or a=="NUMERIC"
+}
+// The conversion a comparison applies to both sides, from the affinities of the two expressions (`""` is none): `NUMERIC`, `TEXT` or `""`.
+fn sql_pair_affinity(a:Str,b:Str)->Str{
+if a!=""and b!=""{
+if sqlite.aff_is_numeric(a)or sqlite.aff_is_numeric(b){
+return"NUMERIC"
+}
+return""
+}
+let one=if a==""{b}else{a}
+if sqlite.aff_is_numeric(one){
+return"NUMERIC"
+}
+if one=="TEXT"{
+return"TEXT"
+}
+""
+}
+// A comparison with the affinities and the collation already chosen: the order of a and b, neither NULL.
+fn sql_cmp_aff(a:sqlite.Value,b:sqlite.Value,aff:Str,coll:Str)->Int{
+if aff==""{
+return sqlite.sql_cmp(a,b,coll)
+}
+sqlite.sql_cmp(sqlite.apply_affinity(a,aff),sqlite.apply_affinity(b,aff),coll)
+}
+fn sql_add_ovf(a:Int,b:Int)->Bool{
+let s=a.wrap_add(b)
+(a>=0)==(b>=0)and(s>=0)!=(a>=0)
+}
+fn sql_sub_ovf(a:Int,b:Int)->Bool{
+let s=a.wrap_sub(b)
+(a>=0)!=(b>=0)and(s>=0)!=(a>=0)
+}
+fn sql_mul_ovf(a:Int,b:Int)->Bool{
+if a==0 or b==0{
+return false
+}
+if a==-1{
+return b==sqlite.INT_MIN
+}
+if b==-1{
+return a==sqlite.INT_MIN
+}
+let p=a.wrap_mul(b)
+p/b!=a
+}
+/// The arithmetic operators `+ - * / %` with SQLite's rules: NULL in, NULL out; text is read as a number; two integers give an integer unless it overflows (then a real); `/` by zero is NULL.
+fn sql_arith(op:Str,x:sqlite.Value,y:sqlite.Value)->sqlite.Value{
+if x.is_null()or y.is_null(){
+return sqlite.Value.Null
+}
+let a=sqlite.num_of(x)
+let b=sqlite.num_of(y)
+match a{
+Int(i)=>{
+match b{
+Int(j)=>{
+if op=="+"{
+return if sqlite.sql_add_ovf(i,j){sqlite.real_value(i.to[Float]()+j.to[Float]())}else{sqlite.Value.Int(i.wrap_add(j))}
+}
+if op=="-"{
+return if sqlite.sql_sub_ovf(i,j){sqlite.real_value(i.to[Float]()-j.to[Float]())}else{sqlite.Value.Int(i.wrap_sub(j))}
+}
+if op=="*"{
+return if sqlite.sql_mul_ovf(i,j){sqlite.real_value(i.to[Float]()*j.to[Float]())}else{sqlite.Value.Int(i.wrap_mul(j))}
+}
+if op=="/"{
+if j==0{
+return sqlite.Value.Null
+}
+if i==sqlite.INT_MIN and j==-1{
+return sqlite.Value.Real(9223372036854775808.0)
+}
+return sqlite.Value.Int(i/j)
+}
+if j==0{
+return sqlite.Value.Null
+}
+if j==-1{
+return sqlite.Value.Int(0)
+}
+return sqlite.Value.Int(i%j)
+}
+_=>{}
+}
+}
+_=>{}
+}
+let p=sqlite.real_of(a)
+let q=sqlite.real_of(b)
+if op=="+"{
+return sqlite.real_value(p+q)
+}
+if op=="-"{
+return sqlite.real_value(p-q)
+}
+if op=="*"{
+return sqlite.real_value(p*q)
+}
+if op=="/"{
+if q==0.0{
+return sqlite.Value.Null
+}
+return sqlite.real_value(p/q)
+}
+let ip=sqlite.int_of(x)
+let iq=sqlite.int_of(y)
+if iq==0{
+return sqlite.Value.Null
+}
+if iq==-1{
+return sqlite.Value.Real(0.0)
+}
+sqlite.Value.Real((ip%iq).to[Float]())
+}
+// `& | << >>` on integers (a negative shift goes the other way, 64 and more shifts everything out).
+fn sql_bits(op:Str,x:sqlite.Value,y:sqlite.Value)->sqlite.Value{
+if x.is_null()or y.is_null(){
+return sqlite.Value.Null
+}
+let a=sqlite.int_of(x)
+let b=sqlite.int_of(y)
+if op=="&"{
+return sqlite.Value.Int(a&b)
+}
+if op=="|"{
+return sqlite.Value.Int(a|b)
+}
+var left=op=="<<"
+var n=b
+if n<0{
+left=not left
+n=if n>-64{-n}else{64}
+}
+if n>=64{
+return sqlite.Value.Int(if left or a>=0{0}else{-1})
+}
+if left{
+var r=a
+var k=0
+while k<n{
+r=r.wrap_mul(2)
+k+=1
+}
+return sqlite.Value.Int(r)
+}
+sqlite.Value.Int(a>>n)
+}
+// ---------------------------------------------------------------------------------------------------- SQL: LIKE and GLOB
+// A piece of a pattern: kind 0 a character, 1 any one character, 2 any run, 3 a set of characters (ranges lo,hi in `set`, `neg` for [^...]).
+struct PatTok{
+kind:Int
+c:Int
+neg:Bool
+set:List[Int]
+}
+fn pat_like(p:List[Int],esc:Int)->List[sqlite.PatTok]{
+var out:List[sqlite.PatTok]=[]
+var i=0
+while i<p.len(){
+let c=p[i]
+if esc>=0 and c==esc and i+1<p.len(){
+out.push(sqlite.PatTok{kind:0,c:p[i+1],neg:false,set:[]})
+i+=2
+continue
+}
+if c==37{
+out.push(sqlite.PatTok{kind:2,c:0,neg:false,set:[]})
+}else if c==95{
+out.push(sqlite.PatTok{kind:1,c:0,neg:false,set:[]})
+}else{
+out.push(sqlite.PatTok{kind:0,c:c,neg:false,set:[]})
+}
+i+=1
+}
+out
+}
+fn pat_glob(p:List[Int])->List[sqlite.PatTok]{
+var out:List[sqlite.PatTok]=[]
+var i=0
+while i<p.len(){
+let c=p[i]
+if c==42{
+out.push(sqlite.PatTok{kind:2,c:0,neg:false,set:[]})
+}else if c==63{
+out.push(sqlite.PatTok{kind:1,c:0,neg:false,set:[]})
+}else if c==91{
+var j=i+1
+var neg=false
+if j<p.len()and p[j]==94{
+neg=true
+j+=1
+}
+var set:List[Int]=[]
+var first=true
+var closed=false
+while j<p.len(){
+if p[j]==93 and not first{
+closed=true
+break
+}
+first=false
+if j+2<p.len()and p[j+1]==45 and p[j+2]!=93{
+set.push(p[j])
+set.push(p[j+2])
+j+=3
+}else{
+set.push(p[j])
+set.push(p[j])
+j+=1
+}
+}
+if closed{
+out.push(sqlite.PatTok{kind:3,c:0,neg:neg,set:set})
+i=j
+}else{
+return[sqlite.PatTok{kind:4,c:0,neg:false,set:[]}]
+}
+}else{
+out.push(sqlite.PatTok{kind:0,c:c,neg:false,set:[]})
+}
+i+=1
+}
+out
+}
+fn fold_code(c:Int,ci:Bool)->Int{
+if ci and c>=65 and c<=90{
+c+32
+}else{
+c
+}
+}
+fn pat_one(t:sqlite.PatTok,c:Int,ci:Bool)->Bool{
+if t.kind==1{
+return true
+}
+if t.kind==0{
+return sqlite.fold_code(t.c,ci)==sqlite.fold_code(c,ci)
+}
+if t.kind==3{
+var k=0
+var hit=false
+while k+1<t.set.len(){
+if c>=t.set[k]and c<=t.set[k+1]{
+hit=true
+}
+k+=2
+}
+return hit!=t.neg
+}
+false
+}
+// Whether the characters match the pattern pieces (a greedy walk that goes back to the last run).
+fn pat_match(p:List[sqlite.PatTok],t:List[Int],ci:Bool)->Bool{
+var i=0
+var j=0
+var star=-1
+var mark=0
+while i<t.len(){
+if j<p.len()and p[j].kind==2{
+star=j
+mark=i
+j+=1
+}else if j<p.len()and p[j].kind!=2 and p[j].kind!=4 and sqlite.pat_one(p[j],t[i],ci){
+i+=1
+j+=1
+}else if star>=0{
+mark+=1
+i=mark
+j=star+1
+}else{
+return false
+}
+}
+while j<p.len()and p[j].kind==2{
+j+=1
+}
+j==p.len()
+}
+fn code_list(s:Str)->List[Int]{
+s.chars().map(|c|c.code())
+}
+/// `x LIKE pattern [ESCAPE e]` (ASCII letters compare without regard to case) or `x GLOB pattern`; NULL when an argument is NULL.
+fn sql_like(glob:Bool,x:sqlite.Value,pat:sqlite.Value,esc:Opt[sqlite.Value])->Res[sqlite.Value,sqlite.Err]{
+if x.is_null()or pat.is_null(){
+return ok(sqlite.Value.Null)
+}
+var e=-1
+match esc{
+some(ev)=>{
+if ev.is_null(){
+return ok(sqlite.Value.Null)
+}
+let cs=sqlite.code_list(sqlite.as_text_of(ev).unwrap_or(""))
+if cs.len()!=1{
+return err(sqlite.Err.Sql("ESCAPE expression must be a single character"))
+}
+e=cs[0]
+}
+none=>{}
+}
+let t=sqlite.code_list(sqlite.as_text_of(x).unwrap_or(""))
+let p=sqlite.code_list(sqlite.as_text_of(pat).unwrap_or(""))
+let toks=if glob{sqlite.pat_glob(p)}else{sqlite.pat_like(p,e)}
+ok(sqlite.bool_value(sqlite.pat_match(toks,t,not glob)))
+}
+// ---------------------------------------------------------------------------------------------------- SQL: scalar functions
+fn sql_arity(name:Str,args:List[sqlite.Value],lo:Int,hi:Int)->Res[(),sqlite.Err]{
+if args.len()<lo or args.len()>hi{
+return err(sqlite.Err.Sql("wrong number of arguments to function {name}()"))
+}
+ok(())
+}
+fn text_arg(v:sqlite.Value)->Str{
+sqlite.as_text_of(v).unwrap_or("")
+}
+// The characters of `s` from char `from` for `n` chars.
+fn chars_slice(s:Str,from:Int,n:Int)->Str{
+let cs=s.chars()
+var out:List[Str]=[]
+var k=from
+while k<cs.len()and k<from+n{
+out.push(cs[k].to_str())
+k+=1
+}
+Str.join_all(out)
+}
+fn sql_substr(args:List[sqlite.Value])->sqlite.Value{
+if args[0].is_null()or args[1].is_null()or(args.len()==3 and args[2].is_null()){
+return sqlite.Value.Null
+}
+var blob=false
+var bytes=Bytes.of([])
+var text=""
+match args[0]{
+Blob(b)=>{
+if b.len()==0{
+return sqlite.Value.Null
+}
+blob=true
+bytes=b
+}
+_=>{
+text=sqlite.text_arg(args[0])
+}
+}
+let len=if blob{bytes.len()}else{text.len()}
+var p1=sqlite.int_of(args[1])
+var p2=1000000000
+var neg2=false
+if args.len()==3{
+p2=sqlite.int_of(args[2])
+if p2<0{
+p2=if p2==sqlite.INT_MIN{9223372036854775807}else{-p2}
+neg2=true
+}
+}
+if p1<0{
+p1+=len
+if p1<0{
+p2+=p1
+if p2<0{
+p2=0
+}
+p1=0
+}
+}else if p1>0{
+p1-=1
+}else if p2>0{
+p2-=1
+}
+if neg2{
+p1-=p2
+if p1<0{
+p2+=p1
+p1=0
+}
+}
+if p1>len{
+p1=len
+}
+if p2>len-p1{
+p2=len-p1
+}
+if blob{
+return sqlite.Value.Blob(bytes.slice(p1,p1+p2))
+}
+sqlite.Value.Text(sqlite.chars_slice(text,p1,p2))
+}
+// ROUND: the digits come from the text of the real (`%!.*f`), as SQLite does.
+fn sql_round(x:sqlite.Value,digits:Int)->sqlite.Value{
+if x.is_null(){
+return x
+}
+let r=sqlite.real_of(x)
+var n=digits
+if n<0{
+n=0
+}
+if n>30{
+n=30
+}
+if r!=r or r>1.7976931348623157e308 or r<-1.7976931348623157e308{
+return sqlite.real_value(r)
+}
+if n==0 and r.abs()<4503599627370496.0{
+let h=if r<0.0{-0.5}else{0.5}
+return sqlite.Value.Real((r+h).trunc())
+}
+if r.abs()>=4503599627370496.0{
+return sqlite.Value.Real(r)
+}
+// the decimal digits of the exact value, halves away from zero (an exact half is pushed up by one step first)
+var x=r.abs()
+let long=x.fixed(n+40)
+let at=long.find(".")
+if at.is_some(){
+let p=at.unwrap()+1+n
+let tail=long.byte_slice(p+1,long.byte_len())
+if long.byte_at(p)==53 and not tail.bytes().any(|c|c!=48){
+x=Float.from_bits(x.bits()+1)
+}
+}
+let t=x.fixed(n).parse_float().unwrap_or(x)
+sqlite.Value.Real(if r<0.0{-t}else{t})
+}
+fn trim_set(s:Str,set:List[Int],left:Bool,right:Bool)->Str{
+let cs=s.chars()
+var a=0
+var b=cs.len()
+while left and a<b and set.contains(cs[a].code()){
+a+=1
+}
+while right and b>a and set.contains(cs[b-1].code()){
+b-=1
+}
+sqlite.chars_slice(s,a,b-a)
+}
+/// A scalar function of SQL. `name` is lower case.
+fn sql_scalar(name:Str,args:List[sqlite.Value])->Res[sqlite.Value,sqlite.Err]{
+if name=="abs"{
+sqlite.sql_arity(name,args,1,1)?
+return match args[0]{
+Null=>ok(args[0])
+Int(n)=>{
+if n==sqlite.INT_MIN{
+err(sqlite.Err.Sql("integer overflow"))
+}else{
+ok(sqlite.Value.Int(n.abs()))
+}
+}
+Real(x)=>ok(sqlite.Value.Real(x.abs()))
+_=>ok(sqlite.Value.Real(sqlite.real_of(args[0]).abs()))
+}
+}
+if name=="length"{
+sqlite.sql_arity(name,args,1,1)?
+return match args[0]{
+Null=>ok(args[0])
+Blob(b)=>ok(sqlite.Value.Int(b.len()))
+_=>{
+let cs=sqlite.code_list(sqlite.text_arg(args[0]))
+var n=0
+while n<cs.len()and cs[n]!=0{
+n+=1
+}
+ok(sqlite.Value.Int(n))
+}
+}
+}
+if name=="lower"or name=="upper"{
+sqlite.sql_arity(name,args,1,1)?
+if args[0].is_null(){
+return ok(args[0])
+}
+let s=sqlite.text_arg(args[0])
+return ok(sqlite.Value.Text(if name=="lower"{s.lower()}else{s.upper()}))
+}
+if name=="substr"or name=="substring"{
+sqlite.sql_arity(name,args,2,3)?
+return ok(sqlite.sql_substr(args))
+}
+if name=="typeof"{
+sqlite.sql_arity(name,args,1,1)?
+return ok(sqlite.Value.Text(args[0].kind()))
+}
+if name=="coalesce"or name=="ifnull"{
+if args.len()<2{
+return err(sqlite.Err.Sql("wrong number of arguments to function {name}()"))
+}
+if name=="ifnull"{
+sqlite.sql_arity(name,args,2,2)?
+}
+for a in args{
+if not a.is_null(){
+return ok(a)
+}
+}
+return ok(sqlite.Value.Null)
+}
+if name=="nullif"{
+sqlite.sql_arity(name,args,2,2)?
+if args[0].is_null()or args[1].is_null(){
+return ok(args[0])
+}
+return ok(if sqlite.compare(args[0],args[1])==0{sqlite.Value.Null}else{args[0]})
+}
+if name=="iif"{
+sqlite.sql_arity(name,args,3,3)?
+return ok(if sqlite.truth(args[0]).unwrap_or(false){args[1]}else{args[2]})
+}
+if name=="min"or name=="max"{
+if args.len()<2{
+return err(sqlite.Err.Sql("wrong number of arguments to function {name}()"))
+}
+var best=args[0]
+for a in args{
+if a.is_null(){
+return ok(a)
+}
+}
+for a in args.drop(1){
+let c=sqlite.compare(a,best)
+if(name=="min"and c<=0)or(name=="max"and c>0){
+best=a
+}
+}
+return ok(best)
+}
+if name=="round"{
+sqlite.sql_arity(name,args,1,2)?
+if args.len()==2 and args[1].is_null(){
+return ok(sqlite.Value.Null)
+}
+return ok(sqlite.sql_round(args[0],if args.len()==2{sqlite.int_of(args[1])}else{0}))
+}
+if name=="hex"{
+sqlite.sql_arity(name,args,1,1)?
+if sqlite.text_arg(args[0]).byte_len()*2>sqlite.SQL_MAX_LEN{
+return err(sqlite.Err.Sql("string or blob too big"))
+}
+return ok(sqlite.Value.Text(match args[0]{
+Null=>""
+Blob(b)=>b.hex().upper()
+_=>sqlite.text_arg(args[0]).to_bytes().hex().upper()
+}))
+}
+if name=="replace"{
+sqlite.sql_arity(name,args,3,3)?
+for a in args{
+if a.is_null(){
+return ok(a)
+}
+}
+let from=sqlite.text_arg(args[1])
+if from.is_empty(){
+return ok(sqlite.Value.Text(sqlite.text_arg(args[0])))
+}
+let grow=sqlite.text_arg(args[2]).byte_len()-from.byte_len()
+if grow>0 and(sqlite.text_arg(args[0]).split(from).len()-1)*grow+sqlite.text_arg(args[0]).byte_len()>sqlite.SQL_MAX_LEN{
+return err(sqlite.Err.Sql("string or blob too big"))
+}
+return ok(sqlite.Value.Text(sqlite.text_arg(args[0]).replace(from,sqlite.text_arg(args[2]))))
+}
+if name=="instr"{
+sqlite.sql_arity(name,args,2,2)?
+if args[0].is_null()or args[1].is_null(){
+return ok(sqlite.Value.Null)
+}
+match args[0]{
+Blob(a)=>{
+match args[1]{
+Blob(b)=>{
+return ok(sqlite.Value.Int(match a.find(b,0){
+some(i)=>i+1
+none=>if b.len()==0{1}else{0}
+}))
+}
+_=>{}
+}
+}
+_=>{}
+}
+let hay=sqlite.text_arg(args[0])
+let needle=sqlite.text_arg(args[1])
+if needle.is_empty(){
+return ok(sqlite.Value.Int(1))
+}
+return ok(sqlite.Value.Int(match hay.find(needle){
+some(i)=>i+1
+none=>0
+}))
+}
+if name=="trim"or name=="ltrim"or name=="rtrim"{
+sqlite.sql_arity(name,args,1,2)?
+for a in args{
+if a.is_null(){
+return ok(a)
+}
+}
+let set=if args.len()==2{sqlite.code_list(sqlite.text_arg(args[1]))}else{[32]}
+return ok(sqlite.Value.Text(sqlite.trim_set(sqlite.text_arg(args[0]),set,name!="rtrim",name!="ltrim")))
+}
+if name=="unicode"{
+sqlite.sql_arity(name,args,1,1)?
+if args[0].is_null(){
+return ok(args[0])
+}
+let cs=sqlite.code_list(sqlite.text_arg(args[0]))
+return ok(if cs.is_empty(){sqlite.Value.Null}else{sqlite.Value.Int(cs[0])})
+}
+if name=="char"{
+var out=""
+for a in args{
+out=out+Char.from_code(sqlite.int_of(a)).to_str()
+}
+return ok(sqlite.Value.Text(out))
+}
+if name=="sign"{
+sqlite.sql_arity(name,args,1,1)?
+return match args[0]{
+Null=>ok(args[0])
+Int(n)=>ok(sqlite.Value.Int(if n>0{1}else if n<0{-1}else{0}))
+Real(x)=>ok(sqlite.Value.Int(if x>0.0{1}else if x<0.0{-1}else{0}))
+Text(s)=>{
+let p=sqlite.num_prefix(s)
+if p.kind==0 or not p.full{
+ok(sqlite.Value.Null)
+}else{
+let x=if p.kind==1{p.i.to[Float]()}else{p.r}
+ok(sqlite.Value.Int(if x>0.0{1}else if x<0.0{-1}else{0}))
+}
+}
+_=>ok(sqlite.Value.Null)
+}
+}
+if name=="likely"or name=="unlikely"{
+sqlite.sql_arity(name,args,1,1)?
+return ok(args[0])
+}
+if name=="likelihood"{
+sqlite.sql_arity(name,args,2,2)?
+return ok(args[0])
+}
+if name=="quote"{
+sqlite.sql_arity(name,args,1,1)?
+return ok(sqlite.Value.Text(match args[0]{
+Null=>"NULL"
+Int(n)=>"{n}"
+Real(x)=>{
+let s=sqlite.real_text(x)
+if s.parse_float().unwrap_or(0.0)==x{s}else{sqlite.real_text_exp(x)}
+}
+Text(s)=>"'"+s.replace("'","''")+"'"
+Blob(b)=>"X'"+b.hex().upper()+"'"
+}))
+}
+if name=="concat"{
+if args.is_empty(){
+return err(sqlite.Err.Sql("wrong number of arguments to function concat()"))
+}
+var out=""
+for a in args{
+out=out+sqlite.text_arg(a)
+if out.byte_len()>sqlite.SQL_MAX_LEN{
+return err(sqlite.Err.Sql("string or blob too big"))
+}
+}
+return ok(sqlite.Value.Text(out))
+}
+if name=="octet_length"{
+sqlite.sql_arity(name,args,1,1)?
+return match args[0]{
+Null=>ok(args[0])
+Blob(b)=>ok(sqlite.Value.Int(b.len()))
+_=>ok(sqlite.Value.Int(sqlite.text_arg(args[0]).byte_len()))
+}
+}
+if name=="like"or name=="glob"{
+sqlite.sql_arity(name,args,2,if name=="like"{3}else{2})?
+return sqlite.sql_like(name=="glob",args[1],args[0],if args.len()==3{some(args[2])}else{none})
+}
+err(sqlite.Err.Sql("no such function: {name}"))
+}
+// ---------------------------------------------------------------------------------------------------- SQL: tokens
+// A token of SQL text: kind 0 word, 1 quoted name, 2 string, 3 number, 4 operator or punctuation, 5 parameter, 6 blob literal (the hex digits), 7 end.
+struct SqlTok{
+kind:Int
+text:Str
+start:Int
+end:Int
+}
+fn sql_word_byte(b:Int)->Bool{
+(b>=48 and b<=57)or(b>=65 and b<=90)or(b>=97 and b<=122)or b==95 or b==36 or b>=128
+}
+fn sql_bad_token(s:Str,at:Int)->sqlite.Err{
+var end=sqlite.imin(at+10,s.byte_len())
+while end<s.byte_len()and(s.byte_at(end)&192)==128{
+end+=1
+}
+var start=at
+while start>0 and start<s.byte_len()and(s.byte_at(start)&192)==128{
+start-=1
+}
+sqlite.Err.Sql("unrecognized token: \"{s.byte_slice(start,end)}\"")
+}
+fn sql_lex(s:Str)->Res[List[sqlite.SqlTok],sqlite.Err]{
+let n=s.byte_len()
+var out:List[sqlite.SqlTok]=[]
+var i=0
+while i<n{
+let b=s.byte_at(i)
+if sqlite.is_blank_byte(b){
+i+=1
+continue
+}
+if b==45 and i+1<n and s.byte_at(i+1)==45{
+while i<n and s.byte_at(i)!=10{
+i+=1
+}
+continue
+}
+if b==47 and i+1<n and s.byte_at(i+1)==42{
+i+=2
+while i<n and not(s.byte_at(i)==42 and i+1<n and s.byte_at(i+1)==47){
+i+=1
+}
+i+=2
+continue
+}
+if b==34 or b==96 or b==39 or b==91{
+let q=if b==91{93}else{b}
+var j=i+1
+var closed=false
+while j<n{
+if s.byte_at(j)==q{
+if q!=93 and j+1<n and s.byte_at(j+1)==q{
+j+=2
+continue
+}
+closed=true
+break
+}
+j+=1
+}
+if not closed{
+return err(sqlite.sql_bad_token(s,i))
+}
+var text=s.byte_slice(i+1,j)
+if q==34{
+text=text.replace("\"\"","\"")
+}else if q==96{
+text=text.replace("``","`")
+}else if q==39{
+text=text.replace("''","'")
+}
+out.push(sqlite.SqlTok{kind:if b==39{2}else{1},text:text,start:i,end:j+1})
+i=j+1
+continue
+}
+if(b==120 or b==88)and i+1<n and s.byte_at(i+1)==39{
+var j=i+2
+while j<n and s.byte_at(j)!=39{
+j+=1
+}
+if j>=n{
+return err(sqlite.sql_bad_token(s,i))
+}
+let hex=s.byte_slice(i+2,j)
+if hex.byte_len()%2!=0 or hex.to_bytes().to_list().any(|c|not((c>=48 and c<=57)or(c>=65 and c<=70)or(c>=97 and c<=102))){
+return err(sqlite.sql_bad_token(s,i))
+}
+out.push(sqlite.SqlTok{kind:6,text:hex,start:i,end:j+1})
+i=j+1
+continue
+}
+let digit=b>=48 and b<=57
+if digit or(b==46 and sqlite.digit_at(s,i+1)){
+var j=i
+if b==48 and i+1<n and(s.byte_at(i+1)==120 or s.byte_at(i+1)==88){
+j=i+2
+while j<n and((s.byte_at(j)>=48 and s.byte_at(j)<=57)or(s.byte_at(j)>=65 and s.byte_at(j)<=70)or(s.byte_at(j)>=97 and s.byte_at(j)<=102)){
+j+=1
+}
+}else{
+while sqlite.digit_at(s,j){
+j+=1
+}
+if j<n and s.byte_at(j)==46{
+j+=1
+while sqlite.digit_at(s,j){
+j+=1
+}
+}
+if j<n and(s.byte_at(j)==101 or s.byte_at(j)==69){
+var k=j+1
+if k<n and(s.byte_at(k)==43 or s.byte_at(k)==45){
+k+=1
+}
+if sqlite.digit_at(s,k){
+while sqlite.digit_at(s,k){
+k+=1
+}
+j=k
+}
+}
+}
+if j<n and sqlite.sql_word_byte(s.byte_at(j)){
+return err(sqlite.sql_bad_token(s,i))
+}
+out.push(sqlite.SqlTok{kind:3,text:s.byte_slice(i,j),start:i,end:j})
+i=j
+continue
+}
+if sqlite.sql_word_byte(b){
+var j=i+1
+while j<n and sqlite.sql_word_byte(s.byte_at(j)){
+j+=1
+}
+out.push(sqlite.SqlTok{kind:0,text:s.byte_slice(i,j),start:i,end:j})
+i=j
+continue
+}
+if b==63{
+var j=i+1
+while sqlite.digit_at(s,j){
+j+=1
+}
+out.push(sqlite.SqlTok{kind:5,text:s.byte_slice(i,j),start:i,end:j})
+i=j
+continue
+}
+if b==58 or b==64 or b==36{
+var j=i+1
+while j<n and sqlite.sql_word_byte(s.byte_at(j)){
+j+=1
+}
+if j==i+1{
+return err(sqlite.sql_bad_token(s,i))
+}
+out.push(sqlite.SqlTok{kind:5,text:s.byte_slice(i,j),start:i,end:j})
+i=j
+continue
+}
+let two=if i+1<n and s.byte_at(i+1)<128{s.byte_slice(i,i+2)}else{""}
+if two=="<="or two==">="or two=="<>"or two=="!="or two=="=="or two=="||"or two=="<<"or two==">>"{
+out.push(sqlite.SqlTok{kind:4,text:two,start:i,end:i+2})
+i+=2
+continue
+}
+if b==43 or b==45 or b==42 or b==47 or b==37 or b==38 or b==124 or b==126 or b==60 or b==62 or b==61 or b==40 or b==41 or b==44 or b==46 or b==59{
+out.push(sqlite.SqlTok{kind:4,text:s.byte_slice(i,i+1),start:i,end:i+1})
+i+=1
+continue
+}
+return err(sqlite.sql_bad_token(s,i))
+}
+out.push(sqlite.SqlTok{kind:7,text:"",start:n,end:n})
+ok(out)
+}
+// ---------------------------------------------------------------------------------------------------- SQL: the tree
+enum Ex{
+Lit(sqlite.Value)
+Param(Int)
+/// A name as written: the table (or ""), the column, and whether it was in double quotes (then it may be a string).
+Col(Str,Str,Bool)
+/// A column placed: how many selects out (0 is this one), and the place in that select's row.
+Slot(Int,Int)
+Un(Str,sqlite.Ex)
+Bin(Str,sqlite.Ex,sqlite.Ex)
+/// A comparison with the conversion chosen (`""`, `NUMERIC`, `TEXT`) and the collation: op `= != < <= > >= is isnot`.
+Cmp(Str,sqlite.Ex,sqlite.Ex,Str,Str)
+In(sqlite.Ex,List[sqlite.Ex],Bool)
+InSel(sqlite.Ex,sqlite.Sel,Bool)
+Between(sqlite.Ex,sqlite.Ex,sqlite.Ex,Bool)
+/// LIKE or GLOB (true), the value, the pattern, the escape, negated.
+Like(Bool,sqlite.Ex,sqlite.Ex,Opt[sqlite.Ex],Bool)
+/// `CASE [base] WHEN .. THEN .. [ELSE ..] END`: base, the WHENs, the THENs, the ELSE.
+Case(Opt[sqlite.Ex],List[sqlite.Ex],List[sqlite.Ex],Opt[sqlite.Ex])
+Cast(sqlite.Ex,Str)
+/// A function call: lower-case name, arguments, DISTINCT, `*`.
+Func(Str,List[sqlite.Ex],Bool,Bool)
+Collate(sqlite.Ex,Str)
+Sub(sqlite.Sel)
+Exists(sqlite.Sel,Bool)
+AggRef(Int)
+SubP(sqlite.Plan)
+InSubP(sqlite.Ex,sqlite.Plan,Bool,Str,Str)
+/// `x IN (subquery)` with the values of the subquery already known.
+InVals(sqlite.Ex,List[sqlite.Value],Bool,Str,Str)
+/// `x IN (a, b, ..)`: the value, the items, negated, the affinity and the collation of the comparison.
+InList(sqlite.Ex,List[sqlite.Ex],Bool,Str,Str)
+/// A subquery with no outer column in it, run at planning: its value, and the affinity and the collation of its column.
+ConstSub(sqlite.Value,Str,Str)
+ExistsP(sqlite.Plan,Bool)
+}
+struct ResCol{
+star:Bool
+table:Str
+ex:sqlite.Ex
+name:Str
+alias:Bool
+span:Str
+}
+struct FromItem{
+table:Str
+sub:Opt[sqlite.Sel]
+alias:Str
+join:Int
+natural:Bool
+on:Opt[sqlite.Ex]
+using:List[Str]
+noindex:Bool
+}
+struct OrderTerm{
+ex:sqlite.Ex
+desc:Bool
+nulls:Int
+}
+struct SelCore{
+distinct:Bool
+cols:List[sqlite.ResCol]
+from:List[sqlite.FromItem]
+where_:Opt[sqlite.Ex]
+group:List[sqlite.Ex]
+having:Opt[sqlite.Ex]
+is_values:Bool
+values:List[List[sqlite.Ex]]
+}
+struct Cte{
+name:Str
+cols:List[Str]
+sel:sqlite.Sel
+}
+struct Sel{
+ctes:List[sqlite.Cte]
+core:sqlite.SelCore
+ops:List[Str]
+rest:List[sqlite.SelCore]
+order:List[sqlite.OrderTerm]
+limit:Opt[sqlite.Ex]
+offset:Opt[sqlite.Ex]
+}
+// ---------------------------------------------------------------------------------------------------- SQL: the parser
+struct SqlP{
+toks:List[sqlite.SqlTok]
+pos:Int
+src:Str
+nparam:Int
+pnames:List[Str]
+pnums:List[Int]
+depth:Int
+}
+fn sql_reserved(w:Str)->Bool{
+["ADD","ALL","AND","AS","ASC","BETWEEN","BY","CASE","CAST","COLLATE","CROSS","DESC","DISTINCT","ELSE","END","ESCAPE","EXCEPT","EXISTS","FROM","FULL","GLOB","GROUP","HAVING","IN","INNER","INTERSECT","IS","ISNULL","JOIN","LEFT","LIKE","LIMIT","NATURAL","NOT","NOTNULL","NULL","OFFSET","ON","OR","ORDER","OUTER","RIGHT","SELECT","THEN","UNION","USING","VALUES","WHEN","WHERE","WITH"].contains(w)
+}
+impl sqlite.SqlP{
+fn cur(self)->sqlite.SqlTok{
+self.toks[self.pos]
+}
+fn word_at(self,k:Int)->Str{
+if self.pos+k<self.toks.len()and self.toks[self.pos+k].kind==0{
+self.toks[self.pos+k].text.upper()
+}else{
+""
+}
+}
+fn word(self)->Str{
+self.word_at(0)
+}
+fn is_op_at(self,k:Int,o:Str)->Bool{
+self.pos+k<self.toks.len()and self.toks[self.pos+k].kind==4 and self.toks[self.pos+k].text==o
+}
+fn is_op(self,o:Str)->Bool{
+self.is_op_at(0,o)
+}
+fn near(self)->sqlite.Err{
+let t=self.toks[self.pos]
+if t.kind==7{
+sqlite.Err.Sql("incomplete input")
+}else{
+sqlite.Err.Sql("near \"{self.src.byte_slice(t.start,t.end)}\": syntax error")
+}
+}
+fn eat_word(mut self,w:Str)->Bool{
+if self.word()==w{
+self.pos+=1
+true
+}else{
+false
+}
+}
+fn eat_op(mut self,o:Str)->Bool{
+if self.is_op(o){
+self.pos+=1
+true
+}else{
+false
+}
+}
+fn need_word(mut self,w:Str)->Res[(),sqlite.Err]{
+if self.eat_word(w){
+ok(())
+}else{
+err(self.near())
+}
+}
+fn need_op(mut self,o:Str)->Res[(),sqlite.Err]{
+if self.eat_op(o){
+ok(())
+}else{
+err(self.near())
+}
+}
+}
+// A name: a quoted one, or a word that is not reserved. The flag says it was in double quotes.
+fn p_ident(mut p:sqlite.SqlP)->Res[(Str,Bool),sqlite.Err]{
+let t=p.cur()
+if t.kind==1{
+p.pos+=1
+return ok((t.text,p.src.byte_at(t.start)==34))
+}
+if t.kind==0 and not sqlite.sql_reserved(t.text.upper()){
+p.pos+=1
+return ok((t.text,false))
+}
+err(p.near())
+}
+// A number literal: an integer, a real (a whole number too big for an integer is a real), or hex.
+fn sql_number(text:Str)->Res[sqlite.Value,sqlite.Err]{
+if text.starts_with("0x")or text.starts_with("0X"){
+let h=text.byte_slice(2,text.byte_len())
+if h.byte_len()>16 or h.is_empty(){
+return err(sqlite.Err.Sql("hex literal too big: {text}"))
+}
+var v=0
+for c in h.to_bytes().to_list(){
+let d=if c<=57{c-48}else if c<=70{c-55}else{c-87}
+v=v.wrap_mul(16).wrap_add(d)
+}
+return ok(sqlite.Value.Int(v))
+}
+if not text.contains(".")and not text.contains("e")and not text.contains("E"){
+match text.parse_int(){
+some(v)=>{
+return ok(sqlite.Value.Int(v))
+}
+none=>{}
+}
+}
+var t=text
+if t.starts_with("."){
+t="0"+t
+}
+t=t.replace(".e",".0e").replace(".E",".0E")
+if t.ends_with("."){
+t=t+"0"
+}
+match t.parse_float(){
+some(x)=>ok(sqlite.Value.Real(x))
+none=>err(sqlite.Err.Sql("bad number: {text}"))
+}
+}
+fn p_type_name(mut p:sqlite.SqlP)->Res[Str,sqlite.Err]{
+var parts:List[Str]=[]
+while p.cur().kind==0 or p.cur().kind==1{
+parts.push(p.cur().text)
+p.pos+=1
+}
+if p.is_op("("){
+var depth=0
+while p.pos<p.toks.len()and p.cur().kind!=7{
+if p.is_op("("){
+depth+=1
+}else if p.is_op(")"){
+depth-=1
+if depth==0{
+p.pos+=1
+break
+}
+}
+p.pos+=1
+}
+}
+if parts.is_empty(){
+return err(p.near())
+}
+ok(parts.join(" "))
+}
+fn p_param(mut p:sqlite.SqlP)->sqlite.Ex{
+let t=p.cur()
+p.pos+=1
+if t.text=="?"{
+p.nparam+=1
+return sqlite.Ex.Param(p.nparam)
+}
+if t.text.starts_with("?"){
+let n=t.text.byte_slice(1,t.text.byte_len()).int()
+if n>p.nparam{
+p.nparam=n
+}
+return sqlite.Ex.Param(n)
+}
+match p.pnames.index_of(t.text){
+some(i)=>sqlite.Ex.Param(p.pnums[i])
+none=>{
+p.nparam+=1
+p.pnames.push(t.text)
+p.pnums.push(p.nparam)
+sqlite.Ex.Param(p.nparam)
+}
+}
+}
+fn p_args(mut p:sqlite.SqlP)->Res[List[sqlite.Ex],sqlite.Err]{
+var out:List[sqlite.Ex]=[]
+if p.is_op(")"){
+return ok(out)
+}
+loop{
+out.push(sqlite.p_expr(mut p,1)?)
+if not p.eat_op(","){
+break
+}
+}
+ok(out)
+}
+fn p_primary(mut p:sqlite.SqlP)->Res[sqlite.Ex,sqlite.Err]{
+let t=p.cur()
+if t.kind==3{
+p.pos+=1
+return ok(sqlite.Ex.Lit(sqlite.sql_number(t.text)?))
+}
+if t.kind==2{
+p.pos+=1
+return ok(sqlite.Ex.Lit(sqlite.Value.Text(t.text)))
+}
+if t.kind==6{
+p.pos+=1
+var bytes:List[Int]=[]
+var k=0
+while k+1<t.text.byte_len(){
+bytes.push(t.text.byte_slice(k,k+2).parse_radix(16).unwrap_or(0))
+k+=2
+}
+return ok(sqlite.Ex.Lit(sqlite.Value.Blob(Bytes.of(bytes))))
+}
+if t.kind==5{
+return ok(sqlite.p_param(mut p))
+}
+if t.kind==4 and t.text=="("{
+p.pos+=1
+if p.word()=="SELECT"or p.word()=="WITH"or p.word()=="VALUES"{
+let s=sqlite.p_select(mut p)?
+p.need_op(")")?
+return ok(sqlite.Ex.Sub(s))
+}
+let e=sqlite.p_expr(mut p,1)?
+if p.is_op(","){
+return err(sqlite.Err.Unsupported("row values"))
+}
+p.need_op(")")?
+return ok(e)
+}
+let w=p.word()
+if t.kind==0{
+if w=="NULL"{
+p.pos+=1
+return ok(sqlite.Ex.Lit(sqlite.Value.Null))
+}
+if w=="TRUE"or w=="FALSE"{
+p.pos+=1
+return ok(sqlite.Ex.Lit(sqlite.Value.Int(if w=="TRUE"{1}else{0})))
+}
+if w=="EXISTS"and p.is_op_at(1,"("){
+p.pos+=2
+let s=sqlite.p_select(mut p)?
+p.need_op(")")?
+return ok(sqlite.Ex.Exists(s,false))
+}
+if w=="CASE"{
+p.pos+=1
+var base:Opt[sqlite.Ex]=none
+if p.word()!="WHEN"{
+base=some(sqlite.p_expr(mut p,1)?)
+}
+var whens:List[sqlite.Ex]=[]
+var thens:List[sqlite.Ex]=[]
+while p.eat_word("WHEN"){
+whens.push(sqlite.p_expr(mut p,1)?)
+p.need_word("THEN")?
+thens.push(sqlite.p_expr(mut p,1)?)
+}
+if whens.is_empty(){
+return err(p.near())
+}
+var other:Opt[sqlite.Ex]=none
+if p.eat_word("ELSE"){
+other=some(sqlite.p_expr(mut p,1)?)
+}
+p.need_word("END")?
+return ok(sqlite.Ex.Case(base,whens,thens,other))
+}
+if w=="CAST"and p.is_op_at(1,"("){
+p.pos+=2
+let e=sqlite.p_expr(mut p,1)?
+p.need_word("AS")?
+let ty=sqlite.p_type_name(mut p)?
+p.need_op(")")?
+return ok(sqlite.Ex.Cast(e,ty))
+}
+}
+if t.kind==1 or(t.kind==0 and not sqlite.sql_reserved(w)){
+let(first,dq)=sqlite.p_ident(mut p)?
+if t.kind==0 and p.is_op("("){
+p.pos+=1
+let name=first.lower()
+if p.is_op("*"){
+p.pos+=1
+p.need_op(")")?
+return ok(sqlite.Ex.Func(name,[],false,true))
+}
+let distinct=p.eat_word("DISTINCT")
+let args=sqlite.p_args(mut p)?
+p.need_op(")")?
+return ok(sqlite.Ex.Func(name,args,distinct,false))
+}
+if p.is_op(".")and p.pos+1<p.toks.len()and p.toks[p.pos+1].kind!=4 and p.toks[p.pos+1].kind!=7{
+p.pos+=1
+let(second,dq2)=sqlite.p_ident(mut p)?
+if p.is_op(".")and p.pos+1<p.toks.len()and p.toks[p.pos+1].kind!=4 and p.toks[p.pos+1].kind!=7{
+p.pos+=1
+let(third,dq3)=sqlite.p_ident(mut p)?
+return ok(sqlite.Ex.Col(second,third,dq3))
+}
+return ok(sqlite.Ex.Col(first,second,dq2))
+}
+return ok(sqlite.Ex.Col("",first,dq))
+}
+err(p.near())
+}
+fn p_prefix(mut p:sqlite.SqlP)->Res[sqlite.Ex,sqlite.Err]{
+let t=p.cur()
+if t.kind==4 and(t.text=="-"or t.text=="+"or t.text=="~"){
+p.pos+=1
+if t.text=="-"and p.cur().kind==3 and p.cur().text=="9223372036854775808"{
+p.pos+=1
+return ok(sqlite.Ex.Lit(sqlite.Value.Int(sqlite.INT_MIN)))
+}
+let e=sqlite.p_expr(mut p,11)?
+return ok(sqlite.Ex.Un(t.text,e))
+}
+if t.kind==0 and t.text.upper()=="NOT"{
+p.pos+=1
+let e=sqlite.p_expr(mut p,4)?
+return ok(sqlite.Ex.Un("not",e))
+}
+sqlite.p_primary(mut p)
+}
+// The binding power of the operator at the cursor (0 when there is none).
+fn p_level(p:sqlite.SqlP)->Int{
+let t=p.cur()
+if t.kind==4{
+let o=t.text
+if o=="||"{
+return 9
+}
+if o=="*"or o=="/"or o=="%"{
+return 8
+}
+if o=="+"or o=="-"{
+return 7
+}
+if o=="&"or o=="|"or o=="<<"or o==">>"{
+return 6
+}
+if o=="<"or o=="<="or o==">"or o==">="{
+return 5
+}
+if o=="="or o=="=="or o=="!="or o=="<>"{
+return 4
+}
+return 0
+}
+if t.kind==0{
+let w=t.text.upper()
+if w=="AND"{
+return 2
+}
+if w=="OR"{
+return 1
+}
+if w=="COLLATE"{
+return 10
+}
+if w=="IS"or w=="IN"or w=="LIKE"or w=="GLOB"or w=="BETWEEN"or w=="ISNULL"or w=="NOTNULL"{
+return 4
+}
+if w=="NOT"{
+let n=p.word_at(1)
+if n=="IN"or n=="LIKE"or n=="GLOB"or n=="BETWEEN"or n=="NULL"{
+return 4
+}
+}
+}
+0
+}
+fn p_expr(mut p:sqlite.SqlP,minp:Int)->Res[sqlite.Ex,sqlite.Err]{
+p.depth+=1
+if p.depth>sqlite.SQL_MAX_DEPTH{
+p.depth-=1
+return err(sqlite.Err.Sql("Expression tree is too large (maximum depth {sqlite.SQL_MAX_DEPTH})"))
+}
+let r=sqlite.p_expr_inner(mut p,minp)
+p.depth-=1
+r
+}
+fn p_expr_inner(mut p:sqlite.SqlP,minp:Int)->Res[sqlite.Ex,sqlite.Err]{
+var left=sqlite.p_prefix(mut p)?
+var grown=0
+loop{
+let lvl=sqlite.p_level(p)
+if lvl==0 or lvl<minp{
+break
+}
+p.depth+=1
+grown+=1
+if p.depth>sqlite.SQL_MAX_DEPTH{
+return err(sqlite.Err.Sql("Expression tree is too large (maximum depth {sqlite.SQL_MAX_DEPTH})"))
+}
+let t=p.cur()
+let w=if t.kind==0{t.text.upper()}else{""}
+if w=="COLLATE"{
+p.pos+=1
+let(name,_q)=sqlite.p_ident(mut p)?
+left=sqlite.Ex.Collate(left,name.upper())
+continue
+}
+if w=="AND"or w=="OR"{
+p.pos+=1
+let r=sqlite.p_expr(mut p,lvl+1)?
+left=sqlite.Ex.Bin(w.lower(),left,r)
+continue
+}
+if w=="ISNULL"{
+p.pos+=1
+left=sqlite.Ex.Cmp("is",left,sqlite.Ex.Lit(sqlite.Value.Null),"","")
+continue
+}
+if w=="NOTNULL"{
+p.pos+=1
+left=sqlite.Ex.Cmp("isnot",left,sqlite.Ex.Lit(sqlite.Value.Null),"","")
+continue
+}
+if w==""{
+p.pos+=1
+let r=sqlite.p_expr(mut p,lvl+1)?
+let op=if t.text=="=="{"="}else if t.text=="<>"{"!="}else{t.text}
+if op=="="or op=="!="or op=="<"or op=="<="or op==">"or op==">="{
+left=sqlite.Ex.Cmp(op,left,r,"","")
+}else{
+left=sqlite.Ex.Bin(op,left,r)
+}
+continue
+}
+if w=="IS"{
+p.pos+=1
+var neg=p.eat_word("NOT")
+if p.eat_word("DISTINCT"){
+p.need_word("FROM")?
+neg=not neg
+}
+let r=sqlite.p_expr(mut p,lvl+1)?
+left=sqlite.Ex.Cmp(if neg{"isnot"}else{"is"},left,r,"","")
+continue
+}
+var neg=false
+if w=="NOT"{
+p.pos+=1
+neg=true
+if p.word()=="NULL"{
+p.pos+=1
+left=sqlite.Ex.Cmp("isnot",left,sqlite.Ex.Lit(sqlite.Value.Null),"","")
+continue
+}
+}
+let w2=p.word()
+p.pos+=1
+if w2=="BETWEEN"{
+let lo=sqlite.p_expr(mut p,5)?
+p.need_word("AND")?
+let hi=sqlite.p_expr(mut p,5)?
+left=sqlite.Ex.Between(left,lo,hi,neg)
+}else if w2=="LIKE"or w2=="GLOB"{
+let pat=sqlite.p_expr(mut p,5)?
+var esc:Opt[sqlite.Ex]=none
+if p.eat_word("ESCAPE"){
+esc=some(sqlite.p_expr(mut p,6)?)
+}
+left=sqlite.Ex.Like(w2=="GLOB",left,pat,esc,neg)
+}else{
+if not p.eat_op("("){
+return err(p.near())
+}
+if p.word()=="SELECT"or p.word()=="WITH"or p.word()=="VALUES"{
+let s=sqlite.p_select(mut p)?
+p.need_op(")")?
+left=sqlite.Ex.InSel(left,s,neg)
+}else{
+let items=sqlite.p_args(mut p)?
+p.need_op(")")?
+left=sqlite.Ex.In(left,items,neg)
+}
+}
+}
+p.depth-=grown
+ok(left)
+}
+fn p_result_cols(mut p:sqlite.SqlP)->Res[List[sqlite.ResCol],sqlite.Err]{
+var cols:List[sqlite.ResCol]=[]
+loop{
+if p.is_op("*"){
+p.pos+=1
+cols.push(sqlite.ResCol{star:true,table:"",ex:sqlite.Ex.Lit(sqlite.Value.Null),name:"",alias:false,span:""})
+}else if p.cur().kind!=4 and p.cur().kind!=7 and p.is_op_at(1,".")and p.is_op_at(2,"*"){
+let t=p.cur()
+p.pos+=3
+cols.push(sqlite.ResCol{star:true,table:t.text,ex:sqlite.Ex.Lit(sqlite.Value.Null),name:"",alias:false,span:""})
+}else{
+let a=p.cur().start
+let e=sqlite.p_expr(mut p,1)?
+let b=p.toks[p.pos-1].end
+let span=p.src.byte_slice(a,b)
+var name=span
+var as_alias=false
+if p.eat_word("AS"){
+let t=p.cur()
+if t.kind==2{
+p.pos+=1
+name=t.text
+}else{
+let(n,_q)=sqlite.p_ident(mut p)?
+name=n
+}
+as_alias=true
+}else if p.cur().kind==1 or(p.cur().kind==0 and not sqlite.sql_reserved(p.word())){
+let(n,_q)=sqlite.p_ident(mut p)?
+name=n
+as_alias=true
+}else if p.cur().kind==2 and false{
+as_alias=true
+}
+cols.push(sqlite.ResCol{star:false,table:"",ex:e,name:name,alias:as_alias,span:span})
+}
+if not p.eat_op(","){
+break
+}
+}
+ok(cols)
+}
+fn p_from(mut p:sqlite.SqlP)->Res[List[sqlite.FromItem],sqlite.Err]{
+var items:List[sqlite.FromItem]=[]
+var join=0
+var natural=false
+var by_join=false
+loop{
+var table=""
+var sub:Opt[sqlite.Sel]=none
+var alias=""
+if p.eat_op("("){
+if p.word()=="SELECT"or p.word()=="WITH"or p.word()=="VALUES"{
+sub=some(sqlite.p_select(mut p)?)
+p.need_op(")")?
+}else{
+return err(sqlite.Err.Unsupported("a parenthesised join"))
+}
+}else{
+let(n,_q)=sqlite.p_ident(mut p)?
+table=n
+if p.is_op(".")and p.pos+1<p.toks.len()and p.toks[p.pos+1].kind!=4 and p.toks[p.pos+1].kind!=7{
+p.pos+=1
+let(n2,_q2)=sqlite.p_ident(mut p)?
+table=n2
+}
+if p.is_op("("){
+return err(sqlite.Err.Unsupported("table-valued functions"))
+}
+}
+if p.eat_word("AS"){
+let(n,_q)=sqlite.p_ident(mut p)?
+alias=n
+}else if p.cur().kind==1 or(p.cur().kind==0 and not sqlite.sql_reserved(p.word())and p.word()!="INDEXED"){
+let(n,_q)=sqlite.p_ident(mut p)?
+alias=n
+}
+var noindex=false
+if p.word()=="INDEXED"and p.word_at(1)=="BY"{
+p.pos+=3
+}else if p.word()=="NOT"and p.word_at(1)=="INDEXED"{
+p.pos+=2
+noindex=true
+}
+var on:Opt[sqlite.Ex]=none
+var using_names:List[Str]=[]
+if by_join{
+if p.eat_word("ON"){
+on=some(sqlite.p_expr(mut p,1)?)
+}else if p.eat_word("USING"){
+p.need_op("(")?
+loop{
+let(n,_q)=sqlite.p_ident(mut p)?
+using_names.push(n)
+if not p.eat_op(","){
+break
+}
+}
+p.need_op(")")?
+}
+}
+items.push(sqlite.FromItem{table:table,sub:sub,alias:alias,join:join,natural:natural,on:on,using:using_names,noindex:noindex})
+if p.eat_op(","){
+join=0
+natural=false
+by_join=false
+continue
+}
+var nat=false
+var kind=0
+var seen=false
+if p.word()=="NATURAL"{
+p.pos+=1
+nat=true
+seen=true
+}
+if p.word()=="LEFT"{
+p.pos+=1
+p.eat_word("OUTER")
+kind=1
+seen=true
+}else if p.word()=="INNER"{
+p.pos+=1
+seen=true
+}else if p.word()=="CROSS"{
+p.pos+=1
+seen=true
+}else if p.word()=="RIGHT"or p.word()=="FULL"{
+return err(sqlite.Err.Unsupported("RIGHT and FULL joins"))
+}
+if p.word()=="JOIN"{
+p.pos+=1
+join=kind
+natural=nat
+by_join=true
+continue
+}
+if seen{
+return err(p.near())
+}
+break
+}
+ok(items)
+}
+fn p_core(mut p:sqlite.SqlP)->Res[sqlite.SelCore,sqlite.Err]{
+var core=sqlite.SelCore{distinct:false,cols:[],from:[],where_:none,group:[],having:none,is_values:false,values:[]}
+if p.eat_word("VALUES"){
+core.is_values=true
+loop{
+p.need_op("(")?
+core.values.push(sqlite.p_args(mut p)?)
+p.need_op(")")?
+if not p.eat_op(","){
+break
+}
+}
+return ok(core)
+}
+p.need_word("SELECT")?
+if p.eat_word("DISTINCT"){
+core.distinct=true
+}else{
+p.eat_word("ALL")
+}
+core.cols=sqlite.p_result_cols(mut p)?
+if p.eat_word("FROM"){
+core.from=sqlite.p_from(mut p)?
+}
+if p.eat_word("WHERE"){
+core.where_=some(sqlite.p_expr(mut p,1)?)
+}
+if p.eat_word("GROUP"){
+p.need_word("BY")?
+loop{
+core.group.push(sqlite.p_expr(mut p,1)?)
+if not p.eat_op(","){
+break
+}
+}
+}
+if p.eat_word("HAVING"){
+core.having=some(sqlite.p_expr(mut p,1)?)
+}
+ok(core)
+}
+fn p_select(mut p:sqlite.SqlP)->Res[sqlite.Sel,sqlite.Err]{
+p.depth+=1
+if p.depth>sqlite.SQL_MAX_DEPTH{
+p.depth-=1
+return err(sqlite.Err.Sql("too many nested selects"))
+}
+let r=sqlite.p_select_inner(mut p)
+p.depth-=1
+r
+}
+fn p_select_inner(mut p:sqlite.SqlP)->Res[sqlite.Sel,sqlite.Err]{
+var ctes:List[sqlite.Cte]=[]
+if p.eat_word("WITH"){
+if p.word()=="RECURSIVE"{
+return err(sqlite.Err.Unsupported("WITH RECURSIVE"))
+}
+loop{
+let(name,_q)=sqlite.p_ident(mut p)?
+var cols:List[Str]=[]
+if p.eat_op("("){
+loop{
+let(c,_q2)=sqlite.p_ident(mut p)?
+cols.push(c)
+if not p.eat_op(","){
+break
+}
+}
+p.need_op(")")?
+}
+p.need_word("AS")?
+p.need_op("(")?
+let s=sqlite.p_select(mut p)?
+p.need_op(")")?
+ctes.push(sqlite.Cte{name:name,cols:cols,sel:s})
+if not p.eat_op(","){
+break
+}
+}
+}
+let core=sqlite.p_core(mut p)?
+var ops:List[Str]=[]
+var rest:List[sqlite.SelCore]=[]
+loop{
+if p.word()=="UNION"{
+p.pos+=1
+ops.push(if p.eat_word("ALL"){"union all"}else{"union"})
+}else if p.word()=="INTERSECT"{
+p.pos+=1
+ops.push("intersect")
+}else if p.word()=="EXCEPT"{
+p.pos+=1
+ops.push("except")
+}else{
+break
+}
+rest.push(sqlite.p_core(mut p)?)
+}
+var order:List[sqlite.OrderTerm]=[]
+if p.eat_word("ORDER"){
+p.need_word("BY")?
+loop{
+let e=sqlite.p_expr(mut p,1)?
+var desc=false
+if p.eat_word("DESC"){
+desc=true
+}else{
+p.eat_word("ASC")
+}
+var nulls=0
+if p.word()=="NULLS"and(p.word_at(1)=="FIRST"or p.word_at(1)=="LAST"){
+nulls=if p.word_at(1)=="FIRST"{1}else{2}
+p.pos+=2
+}
+order.push(sqlite.OrderTerm{ex:e,desc:desc,nulls:nulls})
+if not p.eat_op(","){
+break
+}
+}
+}
+var limit:Opt[sqlite.Ex]=none
+var offset:Opt[sqlite.Ex]=none
+if p.eat_word("LIMIT"){
+let a=sqlite.p_expr(mut p,1)?
+if p.eat_word("OFFSET"){
+limit=some(a)
+offset=some(sqlite.p_expr(mut p,1)?)
+}else if p.eat_op(","){
+offset=some(a)
+limit=some(sqlite.p_expr(mut p,1)?)
+}else{
+limit=some(a)
+}
+}
+ok(sqlite.Sel{ctes:ctes,core:core,ops:ops,rest:rest,order:order,limit:limit,offset:offset})
+}
+// The tree of one statement: a SELECT (or WITH ..., or VALUES), optionally ended by `;`.
+fn sql_parse(text:Str)->Res[(sqlite.Sel,Int),sqlite.Err]{
+let toks=sqlite.sql_lex(text)?
+var p=sqlite.SqlP{toks:toks,pos:0,src:text,nparam:0,pnames:[],pnums:[],depth:0}
+if p.word()!="SELECT"and p.word()!="WITH"and p.word()!="VALUES"{
+if p.cur().kind==7{
+return err(sqlite.Err.Sql("no statement"))
+}
+let w=p.word()
+if w=="INSERT"or w=="UPDATE"or w=="DELETE"or w=="CREATE"or w=="DROP"or w=="ALTER"or w=="REPLACE"or w=="PRAGMA"or w=="BEGIN"or w=="COMMIT"or w=="ATTACH"or w=="VACUUM"{
+return err(sqlite.Err.Unsupported("{w.lower()}: the database is read only, only SELECT is read"))
+}
+return err(p.near())
+}
+let s=sqlite.p_select(mut p)?
+p.eat_op(";")
+if p.cur().kind!=7{
+return err(p.near())
+}
+ok((s,p.nparam))
+}
+// ---------------------------------------------------------------------------------------------------- SQL: the plan
+// One relation of a FROM clause as the rest of the select sees it: its name, its columns with their affinity and collation, and where its values start in the row of the select (after them, the rowid when the relation has one).
+struct Rel{
+name:Str
+cols:List[Str]
+affs:List[Str]
+colls:List[Str]
+star:List[Bool]
+rowid:Bool
+ipk:Int
+base:Int
+}
+struct Scope{
+rels:List[sqlite.Rel]
+width:Int
+}
+struct AggSpec{
+name:Str
+args:List[sqlite.Ex]
+distinct:Bool
+star:Bool
+coll:Str
+}
+struct Src{
+table:Str
+sub:Opt[sqlite.Plan]
+rowid:Bool
+width:Int
+join:Int
+on:Opt[sqlite.Ex]
+ix:Opt[sqlite.IdxPlan]
+}
+// How a table is read through an index: its name (`""` for the rowid), the constants the leading columns equal, and the bounds of the next column (a constant, its affinity, and whether it is `>`/`<` and not `>=`/`<=`).
+struct IdxPlan{
+name:Str
+eqs:List[(sqlite.Ex,Str)]
+lo:Opt[(sqlite.Ex,Str)]
+hi:Opt[(sqlite.Ex,Str)]
+}
+struct PlanOrder{
+ex:sqlite.Ex
+out:Int
+desc:Bool
+nulls:Int
+coll:Str
+}
+struct Plan{
+srcs:List[sqlite.Src]
+where_:Opt[sqlite.Ex]
+cols:List[sqlite.Ex]
+names:List[Str]
+affs:List[Str]
+colls:List[Str]
+group:List[sqlite.Ex]
+gcolls:List[Str]
+grouped:Bool
+max_out:Int
+aggs:List[sqlite.AggSpec]
+having:Opt[sqlite.Ex]
+distinct:Bool
+order:List[sqlite.PlanOrder]
+limit:Opt[sqlite.Ex]
+offset:Opt[sqlite.Ex]
+ops:List[Str]
+rest:List[sqlite.Plan]
+is_values:Bool
+values:List[List[sqlite.Ex]]
+width:Int
+}
+// What binding names needs: the database (tables, views), the scopes (innermost first), the common table expressions in sight, the aggregates found so far.
+// What a statement runs with: the values of its parameters, and how many steps (rows read, joined, grouped, subqueries run) it may still take.
+struct Env{
+params:List[sqlite.Value]
+steps:Shared[Int]
+}
+struct Bind{
+db:sqlite.Db
+env:sqlite.Env
+max_out:Int
+scopes:List[sqlite.Scope]
+ctes:List[sqlite.Cte]
+aggs:List[sqlite.AggSpec]
+agg_ok:Bool
+in_agg:Bool
+aliases:List[(Str,sqlite.Ex)]
+alias_depth:Int
+}
+fn is_agg_name(name:Str,nargs:Int)->Bool{
+if name=="min"or name=="max"{
+return nargs==1
+}
+name=="count"or name=="sum"or name=="avg"or name=="total"or name=="group_concat"
+}
+fn is_scalar_name(name:Str)->Bool{
+["abs","length","lower","upper","substr","substring","typeof","coalesce","ifnull","nullif","iif","min","max","round","hex","replace","instr","trim","ltrim","rtrim","unicode","char","sign","likely","unlikely","likelihood","quote","concat","octet_length","like","glob"].contains(name)
+}
+fn scope_find(sc:sqlite.Scope,table:Str,name:Str)->Res[Opt[Int],sqlite.Err]{
+let t=table.lower()
+let n=name.lower()
+var found=-1
+var count=0
+for rel in sc.rels{
+if t!=""and rel.name.lower()!=t{
+continue
+}
+for i in 0..rel.cols.len(){
+if rel.cols[i].lower()==n and(t!=""or rel.star[i]){
+if found<0{
+found=rel.base+i
+}
+count+=1
+}
+}
+}
+if count==0 and(n=="rowid"or n=="oid"or n=="_rowid_"){
+for rel in sc.rels{
+if(t==""or rel.name.lower()==t)and rel.rowid and count==0{
+found=rel.base+(if rel.ipk>=0{rel.ipk}else{rel.cols.len()})
+count=1
+}
+}
+}
+if count>1{
+return err(sqlite.Err.Sql("ambiguous column name: {if table!=""{table+"."}else{""}}{name}"))
+}
+ok(if count==0{none}else{some(found)})
+}
+fn slot_meta(scopes:List[sqlite.Scope],level:Int,idx:Int)->(Str,Str){
+if level>=scopes.len(){
+return("","")
+}
+for rel in scopes[level].rels{
+if idx>=rel.base and idx<rel.base+rel.cols.len(){
+return(rel.affs[idx-rel.base],rel.colls[idx-rel.base])
+}
+if rel.rowid and idx==rel.base+rel.cols.len(){
+return("INTEGER","")
+}
+}
+("","")
+}
+// The affinity of a bound expression: that of a column, of a CAST, of the one column of a subquery; none for anything else (`+x` has none).
+fn slot_name(scopes:List[sqlite.Scope],level:Int,idx:Int,dflt:Str)->Str{
+if level<scopes.len(){
+for rel in scopes[level].rels{
+if idx>=rel.base and idx<rel.base+rel.cols.len(){
+return rel.cols[idx-rel.base]
+}
+}
+}
+dflt
+}
+fn aff_of(e:sqlite.Ex,scopes:List[sqlite.Scope])->Str{
+match e{
+Slot(l,i)=>sqlite.slot_meta(scopes,l,i).0
+Cast(_,ty)=>sqlite.cast_affinity(ty)
+Collate(x,_)=>sqlite.aff_of(x,scopes)
+SubP(p)=>if p.affs.is_empty(){""}else{p.affs[0]}
+ConstSub(_,a,_)=>a
+_=>""
+}
+}
+fn coll_of(e:sqlite.Ex,scopes:List[sqlite.Scope])->Str{
+match e{
+Collate(_,c)=>c
+Slot(l,i)=>sqlite.slot_meta(scopes,l,i).1
+ConstSub(_,_,c)=>c
+_=>""
+}
+}
+fn explicit_coll(e:sqlite.Ex)->Str{
+match e{
+Collate(_,c)=>c
+_=>""
+}
+}
+// The collation of a comparison: an explicit COLLATE on the left, on the right, then the column on the left, on the right.
+fn pair_coll(a:sqlite.Ex,b:sqlite.Ex,scopes:List[sqlite.Scope])->Str{
+let ea=sqlite.explicit_coll(a)
+if ea!=""{
+return ea
+}
+let eb=sqlite.explicit_coll(b)
+if eb!=""{
+return eb
+}
+let ca=sqlite.coll_of(a,scopes)
+if ca!=""{
+return ca
+}
+sqlite.coll_of(b,scopes)
+}
+fn cmp_node(op:Str,a:sqlite.Ex,b:sqlite.Ex,scopes:List[sqlite.Scope])->sqlite.Ex{
+let aff=sqlite.sql_pair_affinity(sqlite.aff_of(a,scopes),sqlite.aff_of(b,scopes))
+sqlite.Ex.Cmp(op,a,b,aff,sqlite.pair_coll(a,b,scopes))
+}
+fn bind_list(xs:List[sqlite.Ex],mut b:sqlite.Bind)->Res[List[sqlite.Ex],sqlite.Err]{
+var out:List[sqlite.Ex]=[]
+for x in xs{
+out.push(sqlite.bind_ex(x,mut b)?)
+}
+ok(out)
+}
+// The plan of a subquery in an expression; it is run now when it has no part of the outer rows in it (its values then are constants), and the deepest outer level it reaches is noted.
+fn sub_plan(s:sqlite.Sel,mut b:sqlite.Bind)->Res[sqlite.Plan,sqlite.Err]{
+let p=sqlite.plan_select(b.db,s,b.scopes,b.ctes,b.env)?
+if p.max_out-1>b.max_out{
+b.max_out=p.max_out-1
+}
+ok(p)
+}
+fn run_const(p:sqlite.Plan,b:sqlite.Bind)->Res[List[List[sqlite.Value]],sqlite.Err]{
+sqlite.run_plan(p,sqlite.Ctx{db:b.db,params:b.env.params,steps:b.env.steps,row:[],outer:[],aggs:[]})
+}
+fn bind_ex(e:sqlite.Ex,mut b:sqlite.Bind)->Res[sqlite.Ex,sqlite.Err]{
+match e{
+Lit(_)=>ok(e)
+Param(_)=>ok(e)
+Slot(_,_)=>ok(e)
+AggRef(_)=>ok(e)
+SubP(_)=>ok(e)
+InSubP(_,_,_,_,_)=>ok(e)
+InVals(_,_,_,_,_)=>ok(e)
+InList(_,_,_,_,_)=>ok(e)
+ConstSub(_,_,_)=>ok(e)
+ExistsP(_,_)=>ok(e)
+Cmp(op,x,y,_,_)=>{
+let bx=sqlite.bind_ex(x,mut b)?
+let by=sqlite.bind_ex(y,mut b)?
+ok(sqlite.cmp_node(op,bx,by,b.scopes))
+}
+Col(t,name,dq)=>{
+var level=0
+for sc in b.scopes{
+match sqlite.scope_find(sc,t,name)?{
+some(i)=>{
+if level>b.max_out{
+b.max_out=level
+}
+return ok(sqlite.Ex.Slot(level,i))
+}
+none=>{}
+}
+level+=1
+}
+if t==""and b.alias_depth<4{
+for(an,ae)in b.aliases{
+if an.lower()==name.lower(){
+b.alias_depth+=1
+let r=sqlite.bind_ex(ae,mut b)
+b.alias_depth-=1
+return r
+}
+}
+}
+if dq and t==""{
+return ok(sqlite.Ex.Lit(sqlite.Value.Text(name)))
+}
+err(sqlite.Err.Sql("no such column: {if t!=""{t+"."}else{""}}{name}"))
+}
+Un(op,x)=>ok(sqlite.Ex.Un(op,sqlite.bind_ex(x,mut b)?))
+Bin(op,x,y)=>{
+let bx=sqlite.bind_ex(x,mut b)?
+let by=sqlite.bind_ex(y,mut b)?
+ok(sqlite.Ex.Bin(op,bx,by))
+}
+In(x,items,neg)=>{
+if items.is_empty(){
+return ok(sqlite.Ex.Lit(sqlite.Value.Int(if neg{1}else{0})))
+}
+let bx=sqlite.bind_ex(x,mut b)?
+let bi=sqlite.bind_list(items,mut b)?
+let ea=sqlite.explicit_coll(bx)
+ok(sqlite.Ex.InList(bx,bi,neg,sqlite.sql_pair_affinity(sqlite.aff_of(bx,b.scopes),""),if ea!=""{ea}else{sqlite.coll_of(bx,b.scopes)}))
+}
+InSel(x,s,neg)=>{
+let bx=sqlite.bind_ex(x,mut b)?
+let p=sqlite.sub_plan(s,mut b)?
+if p.names.len()!=1{
+return err(sqlite.Err.Sql("sub-select returns {p.names.len()} columns - expected 1"))
+}
+let aff=sqlite.sql_pair_affinity(sqlite.aff_of(bx,b.scopes),p.affs[0])
+let ca=sqlite.explicit_coll(bx)
+let cb=sqlite.coll_of(bx,b.scopes)
+let coll=if ca!=""{ca}else if cb!=""{cb}else{p.colls[0]}
+if p.max_out==0{
+let rows=sqlite.run_const(p,b)?
+return ok(sqlite.Ex.InVals(bx,rows.map(|r|r[0]),neg,aff,coll))
+}
+ok(sqlite.Ex.InSubP(bx,p,neg,aff,coll))
+}
+Between(x,lo,hi,neg)=>{
+let bx=sqlite.bind_ex(x,mut b)?
+let blo=sqlite.bind_ex(lo,mut b)?
+let bhi=sqlite.bind_ex(hi,mut b)?
+let r=sqlite.Ex.Bin("and",sqlite.cmp_node(">=",bx,blo,b.scopes),sqlite.cmp_node("<=",bx,bhi,b.scopes))
+ok(if neg{sqlite.Ex.Un("not",r)}else{r})
+}
+Like(glob,x,pat,esc,neg)=>{
+let bx=sqlite.bind_ex(x,mut b)?
+let bp=sqlite.bind_ex(pat,mut b)?
+var be:Opt[sqlite.Ex]=none
+match esc{
+some(ex)=>{
+be=some(sqlite.bind_ex(ex,mut b)?)
+}
+none=>{}
+}
+ok(sqlite.Ex.Like(glob,bx,bp,be,neg))
+}
+Case(base,whens,thens,other)=>{
+var ws:List[sqlite.Ex]=[]
+var bbase:Opt[sqlite.Ex]=none
+match base{
+some(x)=>{
+bbase=some(sqlite.bind_ex(x,mut b)?)
+}
+none=>{}
+}
+for w in whens{
+let bw=sqlite.bind_ex(w,mut b)?
+match bbase{
+some(x)=>ws.push(sqlite.cmp_node("=",x,bw,b.scopes))
+none=>ws.push(bw)
+}
+}
+let ts=sqlite.bind_list(thens,mut b)?
+var bo:Opt[sqlite.Ex]=none
+match other{
+some(x)=>{
+bo=some(sqlite.bind_ex(x,mut b)?)
+}
+none=>{}
+}
+ok(sqlite.Ex.Case(none,ws,ts,bo))
+}
+Cast(x,ty)=>ok(sqlite.Ex.Cast(sqlite.bind_ex(x,mut b)?,ty))
+Collate(x,c)=>{
+if c!="BINARY"and c!="NOCASE"and c!="RTRIM"{
+return err(sqlite.Err.Sql("no such collation sequence: {c}"))
+}
+ok(sqlite.Ex.Collate(sqlite.bind_ex(x,mut b)?,c))
+}
+Func(name,args,distinct,star)=>{
+if sqlite.is_agg_name(name,args.len())or(star and name=="count"){
+if not b.agg_ok or b.in_agg{
+return err(sqlite.Err.Sql("misuse of aggregate function {name}()"))
+}
+let n=args.len()
+if name=="count"and not star and n!=1 or(name=="sum"or name=="avg"or name=="total")and n!=1 or name=="group_concat"and(n<1 or n>2)or star and name!="count"{
+return err(sqlite.Err.Sql("wrong number of arguments to function {name}()"))
+}
+b.in_agg=true
+let r=sqlite.bind_list(args,mut b)
+b.in_agg=false
+let bargs=r?
+b.aggs.push(sqlite.AggSpec{name:name,args:bargs,distinct:distinct,star:star,coll:if bargs.is_empty(){""}else{sqlite.coll_of(bargs[0],b.scopes)}})
+return ok(sqlite.Ex.AggRef(b.aggs.len()-1))
+}
+if not sqlite.is_scalar_name(name){
+return err(sqlite.Err.Sql("no such function: {name}"))
+}
+ok(sqlite.Ex.Func(name,sqlite.bind_list(args,mut b)?,distinct,star))
+}
+Sub(s)=>{
+let p=sqlite.sub_plan(s,mut b)?
+if p.names.len()!=1{
+return err(sqlite.Err.Sql("sub-select returns {p.names.len()} columns - expected 1"))
+}
+if p.max_out==0{
+let rows=sqlite.run_const(p,b)?
+return ok(sqlite.Ex.ConstSub(if rows.is_empty(){sqlite.Value.Null}else{rows[0][0]},p.affs[0],p.colls[0]))
+}
+ok(sqlite.Ex.SubP(p))
+}
+Exists(s,neg)=>{
+let p=sqlite.sub_plan(s,mut b)?
+if p.max_out==0{
+let rows=sqlite.run_const(p,b)?
+return ok(sqlite.Ex.Lit(sqlite.bool_value((not rows.is_empty())!=neg)))
+}
+ok(sqlite.Ex.ExistsP(p,neg))
+}
+}
+}
+fn rel_of_plan(name:Str,p:sqlite.Plan,cols:List[Str])->sqlite.Rel{
+let names=if cols.is_empty(){p.names}else{cols}
+sqlite.Rel{name:name,cols:names,affs:p.affs,colls:p.colls,star:names.map(|_|true),rowid:false,ipk:-1,base:0}
+}
+// The SELECT of a view and the names of its columns (`CREATE VIEW v(x, y) AS ..`), from its CREATE VIEW text.
+fn view_select(sql:Str)->Res[(sqlite.Sel,List[Str]),sqlite.Err]{
+let toks=sqlite.sql_lex(sql)?
+var k=0
+while k<toks.len()and not(toks[k].kind==0 and toks[k].text.upper()=="AS"){
+k+=1
+}
+if k+1>=toks.len(){
+return err(sqlite.corrupt("a view without a SELECT"))
+}
+var cols:List[Str]=[]
+var q=0
+while q<k and not(toks[q].kind==4 and toks[q].text=="("){
+q+=1
+}
+if q<k{
+for i in q+1..k{
+if toks[i].kind==0 or toks[i].kind==1{
+cols.push(toks[i].text)
+}
+}
+}
+let body=sql.byte_slice(toks[k+1].start,sql.byte_len())
+let(s,_n)=sqlite.sql_parse(body)?
+ok((s,cols))
+}
+fn plan_src(db:sqlite.Db,item:sqlite.FromItem,outer:List[sqlite.Scope],ctes:List[sqlite.Cte],env:sqlite.Env)->Res[(sqlite.Src,sqlite.Rel),sqlite.Err]{
+match item.sub{
+some(s)=>{
+let p=sqlite.plan_select(db,s,outer,ctes,env)?
+let rel=sqlite.rel_of_plan(item.alias,p,[])
+return ok((sqlite.Src{table:"",sub:some(p),rowid:false,width:rel.cols.len(),join:item.join,on:none,ix:none},rel))
+}
+none=>{}
+}
+let want=item.table.lower()
+let shown=if item.alias!=""{item.alias}else{item.table}
+var k=ctes.len()-1
+while k>=0{
+if ctes[k].name.lower()==want{
+let p=sqlite.plan_select(db,ctes[k].sel,outer,ctes.take(k),env)?
+if not ctes[k].cols.is_empty()and ctes[k].cols.len()!=p.names.len(){
+return err(sqlite.Err.Sql("table {ctes[k].name} has {p.names.len()} values for {ctes[k].cols.len()} columns"))
+}
+let rel=sqlite.rel_of_plan(shown,p,ctes[k].cols)
+return ok((sqlite.Src{table:"",sub:some(p),rowid:false,width:rel.cols.len(),join:item.join,on:none,ix:none},rel))
+}
+k-=1
+}
+match db.table(item.table){
+some(t)=>{
+if t.is_virtual or t.root==0{
+return err(sqlite.Err.Unsupported("`{t.name}` is a virtual table"))
+}
+if not t.parsed{
+return err(sqlite.Err.Unsupported("the CREATE text of `{t.name}` is not understood"))
+}
+let rel=sqlite.Rel{name:shown,cols:t.columns.map(|c|c.name),affs:t.columns.map(|c|c.affinity),colls:t.columns.map(|c|c.collation),star:t.columns.map(|_|true),rowid:not t.without_rowid,ipk:t.rowid_column,base:0}
+return ok((sqlite.Src{table:t.name,sub:none,rowid:not t.without_rowid,width:rel.cols.len()+(if rel.rowid{1}else{0}),join:item.join,on:none,ix:none},rel))
+}
+none=>{}
+}
+for en in db.schema{
+if en.kind=="view"and en.name.lower()==want{
+let(s,vcols)=sqlite.view_select(en.sql)?
+let p=sqlite.plan_select(db,s,outer,[],env)?
+if not vcols.is_empty()and vcols.len()!=p.names.len(){
+return err(sqlite.Err.Sql("expected {vcols.len()} columns for {en.name} but got {p.names.len()}"))
+}
+let rel=sqlite.rel_of_plan(shown,p,vcols)
+return ok((sqlite.Src{table:"",sub:some(p),rowid:false,width:rel.cols.len(),join:item.join,on:none,ix:none},rel))
+}
+}
+err(sqlite.Err.Sql("no such table: {item.table}"))
+}
+// The place of an output column named `name` (the first, without regard to case), or -1.
+fn out_named(names:List[Str],name:Str)->Int{
+let n=name.lower()
+for i in 0..names.len(){
+if names[i].lower()==n{
+return i
+}
+}
+-1
+}
+// How an ORDER BY term names an output column: an ordinal, or a name that is one of the output names (-1: neither).
+fn order_out(x:sqlite.Ex,names:List[Str])->Res[Int,sqlite.Err]{
+match x{
+Lit(v)=>{
+match v{
+Int(n)=>{
+if n<1 or n>names.len(){
+return err(sqlite.Err.Sql("{n} ORDER BY term out of range - should be between 1 and {names.len()}"))
+}
+return ok(n-1)
+}
+_=>{}
+}
+}
+Col(t,name,_)=>{
+if t==""{
+return ok(sqlite.out_named(names,name))
+}
+}
+_=>{}
+}
+ok(-1)
+}
+fn plan_core(db:sqlite.Db,core:sqlite.SelCore,order:List[sqlite.OrderTerm],outer:List[sqlite.Scope],ctes:List[sqlite.Cte],compound:Bool,env:sqlite.Env)->Res[sqlite.Plan,sqlite.Err]{
+var b=sqlite.Bind{db:db,env:env,max_out:0,scopes:outer,ctes:ctes,aggs:[],agg_ok:false,in_agg:false,aliases:[],alias_depth:0}
+var plan=sqlite.Plan{srcs:[],where_:none,cols:[],names:[],affs:[],colls:[],group:[],gcolls:[],grouped:false,max_out:0,aggs:[],having:none,distinct:core.distinct,order:[],limit:none,offset:none,ops:[],rest:[],is_values:false,values:[],width:0}
+if core.is_values{
+plan.is_values=true
+for r in core.values{
+if not plan.values.is_empty()and r.len()!=plan.values[0].len(){
+return err(sqlite.Err.Sql("all VALUES must have the same number of terms"))
+}
+plan.values.push(sqlite.bind_list(r,mut b)?)
+}
+for i in 0..plan.values[0].len(){
+plan.names.push("column{i+1}")
+plan.affs.push("")
+plan.colls.push("")
+}
+return ok(plan)
+}
+var rels:List[sqlite.Rel]=[]
+var base=0
+for item in core.from{
+let(src,rel0)=sqlite.plan_src(db,item,outer,ctes,env)?
+match src.sub{
+some(sp)=>{
+if sp.max_out>b.max_out{
+b.max_out=sp.max_out
+}
+}
+none=>{}
+}
+var rel=rel0
+rel.base=base
+base+=src.width
+rels.push(rel)
+plan.srcs.push(src)
+}
+var scope=sqlite.Scope{rels:rels,width:base}
+plan.width=base
+// USING and NATURAL become equalities (the right column is then left out of `*`).
+var joins:List[Opt[sqlite.Ex]]=[]
+for k in 0..core.from.len(){
+let item=core.from[k]
+var names=item.using
+if item.natural and k>0{
+for c in scope.rels[k].cols{
+for q in 0..k{
+if scope.rels[q].cols.map(|x|x.lower()).contains(c.lower())and not names.map(|x|x.lower()).contains(c.lower()){
+names.push(c)
+}
+}
+}
+}
+var cond:Opt[sqlite.Ex]=none
+for nm in names{
+var left=-1
+for q in 0..k{
+if left<0{
+let i=sqlite.out_named(scope.rels[q].cols,nm)
+if i>=0{
+left=scope.rels[q].base+i
+}
+}
+}
+let j=sqlite.out_named(scope.rels[k].cols,nm)
+if left<0 or j<0{
+return err(sqlite.Err.Sql("cannot join using column {nm} - column not present in both tables"))
+}
+scope.rels[k].star[j]=false
+let la=sqlite.slot_meta([scope],0,left)
+let ra=sqlite.slot_meta([scope],0,scope.rels[k].base+j)
+let c=sqlite.Ex.Cmp("=",sqlite.Ex.Slot(0,left),sqlite.Ex.Slot(0,scope.rels[k].base+j),sqlite.sql_pair_affinity(la.0,ra.0),if la.1!=""{la.1}else{ra.1})
+cond=match cond{
+some(x)=>some(sqlite.Ex.Bin("and",x,c))
+none=>some(c)
+}
+}
+joins.push(cond)
+}
+b.scopes=[scope]+outer
+for k in 0..core.from.len(){
+var on=joins[k]
+match core.from[k].on{
+some(x)=>{
+let bx=sqlite.bind_ex(x,mut b)?
+on=match on{
+some(y)=>some(sqlite.Ex.Bin("and",y,bx))
+none=>some(bx)
+}
+}
+none=>{}
+}
+plan.srcs[k].on=on
+}
+// the result columns
+b.agg_ok=true
+for rc in core.cols{
+if rc.star{
+if core.from.is_empty(){
+return err(sqlite.Err.Sql("no tables specified"))
+}
+var any=false
+for rel in scope.rels{
+if rc.table!=""and rel.name.lower()!=rc.table.lower(){
+continue
+}
+any=true
+for i in 0..rel.cols.len(){
+if rel.star[i]{
+plan.cols.push(sqlite.Ex.Slot(0,rel.base+i))
+plan.names.push(rel.cols[i])
+plan.affs.push(rel.affs[i])
+plan.colls.push(rel.colls[i])
+}
+}
+}
+if not any{
+return err(sqlite.Err.Sql("no such table: {rc.table}"))
+}
+}else{
+let e=sqlite.bind_ex(rc.ex,mut b)?
+var nm=rc.name
+if not rc.alias{
+match rc.ex{
+Col(_,c,_)=>{
+match e{
+Slot(lv,i)=>{
+nm=sqlite.slot_name(b.scopes,lv,i,c)
+}
+_=>{
+nm=rc.span
+}
+}
+}
+_=>{}
+}
+}
+plan.cols.push(e)
+plan.names.push(nm)
+plan.affs.push(sqlite.aff_of(e,b.scopes))
+plan.colls.push(sqlite.coll_of(e,b.scopes))
+}
+}
+for rc in core.cols{
+if not rc.star{
+b.aliases.push((rc.name,rc.ex))
+}
+}
+// WHERE, GROUP BY
+b.agg_ok=false
+match core.where_{
+some(w)=>{
+plan.where_=some(sqlite.bind_ex(w,mut b)?)
+}
+none=>{}
+}
+for g in core.group{
+var ge=g
+var done=false
+match g{
+Lit(v)=>{
+match v{
+Int(n)=>{
+if n<1 or n>plan.cols.len(){
+return err(sqlite.Err.Sql("{n}th GROUP BY term out of range - should be between 1 and {plan.cols.len()}"))
+}
+plan.group.push(plan.cols[n-1])
+plan.gcolls.push(plan.colls[n-1])
+done=true
+}
+_=>{}
+}
+}
+_=>{}
+}
+if not done{
+let bg=sqlite.bind_ex(ge,mut b)?
+plan.group.push(bg)
+plan.gcolls.push(sqlite.coll_of(bg,b.scopes))
+}
+}
+if core.from.len()==1 and not core.from[0].noindex and plan.srcs[0].sub.is_none()and plan.srcs[0].table!=""{
+match plan.where_{
+some(w)=>{
+match db.table(plan.srcs[0].table){
+some(t)=>{
+plan.srcs[0].ix=sqlite.choose_index(db,t,scope.rels[0],w)
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+b.agg_ok=true
+match core.having{
+some(h)=>{
+plan.having=some(sqlite.bind_ex(h,mut b)?)
+}
+none=>{}
+}
+if not compound{
+for t in order{
+var x=t.ex
+var coll=""
+match x{
+Collate(inner,c)=>{
+x=inner
+coll=c
+}
+_=>{}
+}
+let o=sqlite.order_out(x,plan.names)?
+if o>=0{
+plan.order.push(sqlite.PlanOrder{ex:sqlite.Ex.Lit(sqlite.Value.Null),out:o,desc:t.desc,nulls:t.nulls,coll:if coll!=""{coll}else{plan.colls[o]}})
+}else{
+let bx=sqlite.bind_ex(x,mut b)?
+plan.order.push(sqlite.PlanOrder{ex:bx,out:-1,desc:t.desc,nulls:t.nulls,coll:if coll!=""{coll}else{sqlite.coll_of(bx,b.scopes)}})
+}
+}
+}
+plan.aggs=b.aggs
+plan.max_out=b.max_out
+plan.grouped=not plan.group.is_empty()or not plan.aggs.is_empty()
+if plan.having.is_some()and not plan.grouped{
+return err(sqlite.Err.Sql("a GROUP BY clause is required before HAVING"))
+}
+ok(plan)
+}
+fn plan_select(db:sqlite.Db,sel:sqlite.Sel,outer:List[sqlite.Scope],ctes0:List[sqlite.Cte],env:sqlite.Env)->Res[sqlite.Plan,sqlite.Err]{
+let ctes=ctes0+sel.ctes
+let compound=not sel.ops.is_empty()
+var first=sqlite.plan_core(db,sel.core,sel.order,outer,ctes,compound,env)?
+var rest:List[sqlite.Plan]=[]
+for c in sel.rest{
+let p=sqlite.plan_core(db,c,[],outer,ctes,true,env)?
+if p.max_out>first.max_out{
+first.max_out=p.max_out
+}
+if p.names.len()!=first.names.len(){
+return err(sqlite.Err.Sql("SELECTs to the left and right of {sel.ops[rest.len()].upper()} do not have the same number of result columns"))
+}
+rest.push(p)
+}
+first.ops=sel.ops
+first.rest=rest
+if compound{
+for t in sel.order{
+var x=t.ex
+var coll=""
+match x{
+Collate(inner,c)=>{
+x=inner
+coll=c
+}
+_=>{}
+}
+let o=sqlite.order_out(x,first.names)?
+if o<0{
+return err(sqlite.Err.Sql("ORDER BY term does not match any column in the result set"))
+}
+first.order.push(sqlite.PlanOrder{ex:sqlite.Ex.Lit(sqlite.Value.Null),out:o,desc:t.desc,nulls:t.nulls,coll:if coll!=""{coll}else{first.colls[o]}})
+}
+}
+var b=sqlite.Bind{db:db,env:env,max_out:0,scopes:outer,ctes:ctes,aggs:[],agg_ok:false,in_agg:false,aliases:[],alias_depth:0}
+match sel.limit{
+some(x)=>{
+first.limit=some(sqlite.bind_ex(x,mut b)?)
+}
+none=>{}
+}
+match sel.offset{
+some(x)=>{
+first.offset=some(sqlite.bind_ex(x,mut b)?)
+}
+none=>{}
+}
+if b.max_out>first.max_out{
+first.max_out=b.max_out
+}
+ok(first)
+}
+// ---------------------------------------------------------------------------------------------------- SQL: evaluation
+/// The answer of `sqlite.sql`: the names of the columns and the rows (values as the file stores them: `Null`, `Int`, `Real`, `Text`, `Blob`).
+@derive(Eq,Show)
+pub struct Rows{
+pub columns:List[Str]
+pub rows:List[List[sqlite.Value]]
+}
+struct Ctx{
+db:sqlite.Db
+params:List[sqlite.Value]
+steps:Shared[Int]
+row:List[sqlite.Value]
+outer:List[List[sqlite.Value]]
+aggs:List[sqlite.Value]
+}
+fn ctx_row(c:sqlite.Ctx,row:List[sqlite.Value])->sqlite.Ctx{
+sqlite.Ctx{db:c.db,params:c.params,steps:c.steps,row:row,outer:c.outer,aggs:c.aggs}
+}
+fn ctx_sub(c:sqlite.Ctx)->sqlite.Ctx{
+sqlite.Ctx{db:c.db,params:c.params,steps:c.steps,row:[],outer:[c.row]+c.outer,aggs:[]}
+}
+fn ctx_outer(c:sqlite.Ctx)->sqlite.Ctx{
+sqlite.Ctx{db:c.db,params:c.params,steps:c.steps,row:[],outer:c.outer,aggs:[]}
+}
+// Takes `n` steps of the statement's budget.
+fn spend(c:sqlite.Ctx,n:Int)->Res[(),sqlite.Err]{
+let left=c.steps.get()
+if left<n{
+return err(sqlite.Err.Sql("the statement takes too many steps"))
+}
+c.steps.set(left-n)
+ok(())
+}
+fn ev_list(xs:List[sqlite.Ex],c:sqlite.Ctx)->Res[List[sqlite.Value],sqlite.Err]{
+var out:List[sqlite.Value]=[]
+for x in xs{
+out.push(sqlite.ev(x,c)?)
+}
+ok(out)
+}
+fn cmp_holds(op:Str,r:Int)->Bool{
+if op=="="{
+return r==0
+}
+if op=="!="{
+return r!=0
+}
+if op=="<"{
+return r<0
+}
+if op=="<="{
+return r<=0
+}
+if op==">"{
+return r>0
+}
+r>=0
+}
+fn and_or(op:Str,x:sqlite.Ex,y:sqlite.Ex,c:sqlite.Ctx)->Res[sqlite.Value,sqlite.Err]{
+let a=sqlite.truth(sqlite.ev(x,c)?)
+if op=="and"and a==some(false){
+return ok(sqlite.Value.Int(0))
+}
+if op=="or"and a==some(true){
+return ok(sqlite.Value.Int(1))
+}
+let b=sqlite.truth(sqlite.ev(y,c)?)
+if op=="and"{
+if b==some(false){
+return ok(sqlite.Value.Int(0))
+}
+if a.is_none()or b.is_none(){
+return ok(sqlite.Value.Null)
+}
+return ok(sqlite.Value.Int(1))
+}
+if b==some(true){
+return ok(sqlite.Value.Int(1))
+}
+if a.is_none()or b.is_none(){
+return ok(sqlite.Value.Null)
+}
+ok(sqlite.Value.Int(0))
+}
+fn concat_values(a:sqlite.Value,b:sqlite.Value)->Res[sqlite.Value,sqlite.Err]{
+if a.is_null()or b.is_null(){
+return ok(sqlite.Value.Null)
+}
+let x=sqlite.text_arg(a)
+let y=sqlite.text_arg(b)
+if x.byte_len()+y.byte_len()>sqlite.SQL_MAX_LEN{
+return err(sqlite.Err.Sql("string or blob too big"))
+}
+ok(sqlite.Value.Text(x+y))
+}
+fn in_values(a:sqlite.Value,vals:List[sqlite.Value],neg:Bool,aff:Str,coll:Str)->Res[sqlite.Value,sqlite.Err]{
+var res:Opt[Bool]=some(false)
+if a.is_null(){
+res=if vals.is_empty(){some(false)}else{none}
+}else{
+var saw_null=false
+var found=false
+for v in vals{
+if v.is_null(){
+saw_null=true
+}else if sqlite.sql_cmp_aff(a,v,aff,coll)==0{
+found=true
+break
+}
+}
+res=if found{some(true)}else if saw_null{none}else{some(false)}
+}
+match res{
+some(t)=>ok(sqlite.bool_value(if neg{not t}else{t}))
+none=>ok(sqlite.Value.Null)
+}
+}
+fn ev(e:sqlite.Ex,c:sqlite.Ctx)->Res[sqlite.Value,sqlite.Err]{
+match e{
+Lit(v)=>ok(v)
+Param(n)=>ok(if n>=1 and n<=c.params.len(){c.params[n-1]}else{sqlite.Value.Null})
+Slot(l,i)=>{
+if l==0{
+ok(c.row[i])
+}else{
+ok(c.outer[l-1][i])
+}
+}
+Un(op,x)=>{
+let v=sqlite.ev(x,c)?
+if op=="not"{
+return ok(match sqlite.truth(v){
+some(t)=>sqlite.bool_value(not t)
+none=>sqlite.Value.Null
+})
+}
+if v.is_null(){
+return ok(v)
+}
+if op=="+"{
+return ok(v)
+}
+if op=="~"{
+return ok(sqlite.Value.Int(~sqlite.int_of(v)))
+}
+ok(sqlite.sql_arith("-",sqlite.Value.Int(0),v))
+}
+Bin(op,x,y)=>{
+if op=="and"or op=="or"{
+return sqlite.and_or(op,x,y,c)
+}
+let a=sqlite.ev(x,c)?
+let b=sqlite.ev(y,c)?
+if op=="||"{
+return sqlite.concat_values(a,b)
+}
+if op=="&"or op=="|"or op=="<<"or op==">>"{
+return ok(sqlite.sql_bits(op,a,b))
+}
+ok(sqlite.sql_arith(op,a,b))
+}
+Cmp(op,x,y,aff,coll)=>{
+let a=sqlite.ev(x,c)?
+let b=sqlite.ev(y,c)?
+if op=="is"or op=="isnot"{
+var same=false
+if a.is_null()or b.is_null(){
+same=a.is_null()and b.is_null()
+}else{
+same=sqlite.sql_cmp_aff(a,b,aff,coll)==0
+}
+return ok(sqlite.bool_value(if op=="is"{same}else{not same}))
+}
+if a.is_null()or b.is_null(){
+return ok(sqlite.Value.Null)
+}
+ok(sqlite.bool_value(sqlite.cmp_holds(op,sqlite.sql_cmp_aff(a,b,aff,coll))))
+}
+Like(glob,x,pat,esc,neg)=>{
+let a=sqlite.ev(x,c)?
+let p=sqlite.ev(pat,c)?
+var en:Opt[sqlite.Value]=none
+match esc{
+some(ee)=>{
+en=some(sqlite.ev(ee,c)?)
+}
+none=>{}
+}
+let r=sqlite.sql_like(glob,a,p,en)?
+if neg{
+return ok(match sqlite.truth(r){
+some(t)=>sqlite.bool_value(not t)
+none=>sqlite.Value.Null
+})
+}
+ok(r)
+}
+Case(_,whens,thens,other)=>{
+for i in 0..whens.len(){
+if sqlite.truth(sqlite.ev(whens[i],c)?)==some(true){
+return sqlite.ev(thens[i],c)
+}
+}
+match other{
+some(x)=>sqlite.ev(x,c)
+none=>ok(sqlite.Value.Null)
+}
+}
+Cast(x,ty)=>ok(sqlite.cast_value(sqlite.ev(x,c)?,ty))
+Func(name,args,_,_)=>{
+if name=="coalesce"or name=="ifnull"{
+if args.len()<2{
+return err(sqlite.Err.Sql("wrong number of arguments to function {name}()"))
+}
+if name=="ifnull"and args.len()!=2{
+return err(sqlite.Err.Sql("wrong number of arguments to function {name}()"))
+}
+for a in args{
+let v=sqlite.ev(a,c)?
+if not v.is_null(){
+return ok(v)
+}
+}
+return ok(sqlite.Value.Null)
+}
+sqlite.sql_scalar(name,sqlite.ev_list(args,c)?)
+}
+Collate(x,_)=>sqlite.ev(x,c)
+AggRef(i)=>ok(c.aggs[i])
+SubP(p)=>{
+sqlite.spend(c,1)?
+let rows=sqlite.run_plan(p,sqlite.ctx_sub(c))?
+if rows.is_empty(){
+ok(sqlite.Value.Null)
+}else{
+ok(rows[0][0])
+}
+}
+ConstSub(v,_,_)=>ok(v)
+InList(x,items,neg,aff,coll)=>{
+let a=sqlite.ev(x,c)?
+return sqlite.in_values(a,sqlite.ev_list(items,c)?,neg,aff,coll)
+}
+InVals(x,vals,neg,aff,coll)=>{
+let a=sqlite.ev(x,c)?
+return sqlite.in_values(a,vals,neg,aff,coll)
+}
+InSubP(x,p,neg,aff,coll)=>{
+sqlite.spend(c,1)?
+let a=sqlite.ev(x,c)?
+let rows=sqlite.run_plan(p,sqlite.ctx_sub(c))?
+return sqlite.in_values(a,rows.map(|r|r[0]),neg,aff,coll)
+}
+ExistsP(p,neg)=>{
+sqlite.spend(c,1)?
+let rows=sqlite.run_plan(p,sqlite.ctx_sub(c))?
+ok(sqlite.bool_value((not rows.is_empty())!=neg))
+}
+Col(_,_,_)=>err(sqlite.Err.Sql("internal: an unbound column"))
+In(_,_,_)=>err(sqlite.Err.Sql("internal: an unbound IN"))
+InSel(_,_,_)=>err(sqlite.Err.Sql("internal: an unbound IN"))
+Between(_,_,_,_)=>err(sqlite.Err.Sql("internal: an unbound BETWEEN"))
+Sub(_)=>err(sqlite.Err.Sql("internal: an unbound subquery"))
+Exists(_,_)=>err(sqlite.Err.Sql("internal: an unbound EXISTS"))
+}
+}
+// ---------------------------------------------------------------------------------------------------- SQL: aggregates
+fn kbn_add(sum:Float,e:Float,r:Float)->(Float,Float){
+let t=sum+r
+if sum.abs()>r.abs(){
+(t,e+((sum-t)+r))
+}else{
+(t,e+((r-t)+sum))
+}
+}
+// The rows of a list with equal values counted once (the first of each), as the list of those that stay.
+fn first_of_equal(vals:List[sqlite.Value],coll:Str)->List[Int]{
+let idx=(0..vals.len()).sort_by(|a,b|{
+let c=sqlite.sql_cmp(vals[a],vals[b],coll)
+if c!=0{c}else{a-b}
+})
+var keep:List[Int]=[]
+var k=0
+while k<idx.len(){
+keep.push(idx[k])
+var j=k+1
+while j<idx.len()and sqlite.sql_cmp(vals[idx[j]],vals[idx[k]],coll)==0{
+j+=1
+}
+k=j
+}
+keep.sort()
+keep
+}
+fn kbn_init(i:Int)->(Float,Float){
+if i<=-4503599627370496 or i>=4503599627370496{
+let sm=i%16384
+((i-sm).to[Float](),sm.to[Float]())
+}else{
+(i.to[Float](),0.0)
+}
+}
+fn kbn_add_int(sum:Float,e:Float,x:Int)->(Float,Float){
+if x<=-4503599627370496 or x>=4503599627370496{
+let sm=x%16384
+let(s1,e1)=sqlite.kbn_add(sum,e,(x-sm).to[Float]())
+sqlite.kbn_add(s1,e1,sm.to[Float]())
+}else{
+sqlite.kbn_add(sum,e,x.to[Float]())
+}
+}
+// One aggregate over the rows of a group: its value, and the place of the row that holds a minimum or maximum (for the bare columns of the select).
+fn agg_value(spec:sqlite.AggSpec,rows:List[List[sqlite.Value]],c:sqlite.Ctx)->Res[(sqlite.Value,Int),sqlite.Err]{
+if spec.star{
+return ok((sqlite.Value.Int(rows.len()),-1))
+}
+var vals:List[sqlite.Value]=[]
+var seps:List[sqlite.Value]=[]
+var at:List[Int]=[]
+for i in 0..rows.len(){
+let cr=sqlite.ctx_row(c,rows[i])
+let v=sqlite.ev(spec.args[0],cr)?
+if v.is_null(){
+continue
+}
+vals.push(v)
+at.push(i)
+if spec.args.len()>1{
+seps.push(sqlite.ev(spec.args[1],cr)?)
+}
+}
+if spec.distinct{
+let keep=sqlite.first_of_equal(vals,spec.coll)
+vals=keep.map(|k|vals[k])
+at=keep.map(|k|at[k])
+}
+let name=spec.name
+if name=="count"{
+return ok((sqlite.Value.Int(vals.len()),-1))
+}
+if name=="min"or name=="max"{
+if vals.is_empty(){
+return ok((sqlite.Value.Null,-1))
+}
+var best=0
+for i in 1..vals.len(){
+let r=sqlite.sql_cmp(vals[i],vals[best],spec.coll)
+if(name=="min"and r<0)or(name=="max"and r>0){
+best=i
+}
+}
+return ok((vals[best],at[best]))
+}
+if name=="group_concat"{
+if vals.is_empty(){
+return ok((sqlite.Value.Null,-1))
+}
+var out=""
+for i in 0..vals.len(){
+if i>0{
+let sep=if spec.args.len()>1{sqlite.text_arg(seps[i])}else{","}
+out=out+sep
+}
+out=out+sqlite.text_arg(vals[i])
+}
+return ok((sqlite.Value.Text(out),-1))
+}
+// sum, total, avg: whole numbers add exactly until a real (or an overflow) comes, then Kahan-Babuska-Neumaier summation, as SQLite does
+var isum=0
+var rsum=0.0
+var rerr=0.0
+var approx=false
+var ovrfl=false
+var n=0
+for v in vals{
+n+=1
+var t=v
+match v{
+Text(s)=>{
+let p=sqlite.num_prefix(s)
+if p.kind==1 and p.full{
+t=sqlite.Value.Int(p.i)
+}else if p.kind==2 and p.full{
+t=sqlite.Value.Real(p.r)
+}
+}
+_=>{}
+}
+match t{
+Int(x)=>{
+if not approx{
+if sqlite.sql_add_ovf(isum,x){
+ovrfl=true
+approx=true
+let(s0,e0)=sqlite.kbn_init(isum)
+let(s2,e2)=sqlite.kbn_add_int(s0,e0,x)
+rsum=s2
+rerr=e2
+}else{
+isum=isum+x
+}
+}else{
+let(s2,e2)=sqlite.kbn_add_int(rsum,rerr,x)
+rsum=s2
+rerr=e2
+}
+}
+_=>{
+if not approx{
+let(s0,e0)=sqlite.kbn_init(isum)
+rsum=s0
+rerr=e0
+approx=true
+}else{
+ovrfl=false
+}
+let(s2,e2)=sqlite.kbn_add(rsum,rerr,sqlite.real_of(t))
+rsum=s2
+rerr=e2
+}
+}
+}
+let total=if rerr==rerr and rerr.abs()<1.7976931348623157e308{rsum+rerr}else{rsum}
+if name=="total"{
+return ok((sqlite.Value.Real(if approx{total}else{isum.to[Float]()}),-1))
+}
+if n==0{
+return ok((sqlite.Value.Null,-1))
+}
+if name=="sum"{
+if approx{
+if ovrfl{
+return err(sqlite.Err.Sql("integer overflow"))
+}
+return ok((sqlite.real_value(total),-1))
+}
+return ok((sqlite.Value.Int(isum),-1))
+}
+let r=if approx{total}else{isum.to[Float]()}
+ok((sqlite.real_value(r/n.to[Float]()),-1))
+}
+// ---------------------------------------------------------------------------------------------------- SQL: running a plan
+fn cmp_row(a:List[sqlite.Value],b:List[sqlite.Value])->Int{
+for i in 0..a.len(){
+let c=sqlite.compare(a[i],b[i])
+if c!=0{
+return c
+}
+}
+0
+}
+fn cmp_row_coll(a:List[sqlite.Value],b:List[sqlite.Value],colls:List[Str])->Int{
+for i in 0..a.len(){
+let c=sqlite.sql_cmp(a[i],b[i],colls[i])
+if c!=0{
+return c
+}
+}
+0
+}
+// Which rows of the list are the first of their kind (NULLs equal, as in DISTINCT).
+fn distinct_flags(rows:List[List[sqlite.Value]],colls:List[Str])->List[Bool]{
+let idx=(0..rows.len()).sort_by(|a,b|{
+let c=sqlite.cmp_row_coll(rows[a],rows[b],colls)
+if c!=0{c}else{a-b}
+})
+var keep:List[Bool]=rows.map(|_|false)
+var k=0
+while k<idx.len(){
+keep[idx[k]]=true
+var j=k+1
+while j<idx.len()and sqlite.cmp_row_coll(rows[idx[j]],rows[idx[k]],colls)==0{
+j+=1
+}
+k=j
+}
+keep
+}
+fn dedupe(rows:List[List[sqlite.Value]])->List[List[sqlite.Value]]{
+let keep=sqlite.distinct_flags(rows,rows.map(|_|""))
+var out:List[List[sqlite.Value]]=[]
+for i in 0..rows.len(){
+if keep[i]{
+out.push(rows[i])
+}
+}
+out
+}
+fn limit_of(e:Opt[sqlite.Ex],c:sqlite.Ctx,dflt:Int)->Res[Int,sqlite.Err]{
+match e{
+none=>ok(dflt)
+some(x)=>{
+let v=sqlite.apply_affinity(sqlite.ev(x,c)?,"NUMERIC")
+match v{
+Int(n)=>ok(n)
+Real(r)=>{
+if sqlite.real_is_int(r){
+ok(r.to[Int]())
+}else{
+err(sqlite.Err.Sql("datatype mismatch"))
+}
+}
+_=>err(sqlite.Err.Sql("datatype mismatch"))
+}
+}
+}
+}
+fn nulls_of(n:Int)->List[sqlite.Value]{
+var out:List[sqlite.Value]=[]
+for _i in 0..n{
+out.push(sqlite.Value.Null)
+}
+out
+}
+// The rows of one table or derived table, each with the rowid after its values when it has one.
+fn src_rows(s:sqlite.Src,c:sqlite.Ctx)->Res[List[List[sqlite.Value]],sqlite.Err]{
+match s.sub{
+some(p)=>{
+sqlite.spend(c,1)?
+sqlite.run_plan(p,sqlite.ctx_outer(c))
+}
+none=>{
+match s.ix{
+some(ip)=>{
+return sqlite.index_rows_of(s,ip,c)
+}
+none=>{}
+}
+var out:List[List[sqlite.Value]]=[]
+for(rid,vals)in c.db.scan_with_rowid(s.table)?{
+out.push(if s.rowid{vals+[sqlite.Value.Int(rid)]}else{vals})
+}
+sqlite.spend(c,out.len()+1)?
+ok(out)
+}
+}
+}
+fn from_rows(pl:sqlite.Plan,c:sqlite.Ctx)->Res[List[List[sqlite.Value]],sqlite.Err]{
+if pl.srcs.is_empty(){
+return ok([[]])
+}
+var acc=sqlite.src_rows(pl.srcs[0],c)?
+for k in 1..pl.srcs.len(){
+let s=pl.srcs[k]
+let right=sqlite.src_rows(s,c)?
+var next:List[List[sqlite.Value]]=[]
+for l in acc{
+sqlite.spend(c,right.len()+1)?
+var matched=false
+for r in right{
+let joined=l+r
+var keep=true
+match s.on{
+some(cond)=>{
+keep=sqlite.truth(sqlite.ev(cond,sqlite.ctx_row(c,joined))?)==some(true)
+}
+none=>{}
+}
+if keep{
+matched=true
+next.push(joined)
+if next.len()>sqlite.SQL_MAX_ROWS{
+return err(sqlite.Err.Sql("too many rows"))
+}
+}
+}
+if not matched and s.join==1{
+next.push(l+sqlite.nulls_of(s.width))
+}
+}
+acc=next
+}
+ok(acc)
+}
+// The output rows of one select (before ORDER BY and LIMIT), each with the values of the ORDER BY terms that are not output columns.
+fn run_core(pl:sqlite.Plan,c:sqlite.Ctx)->Res[List[(List[sqlite.Value],List[sqlite.Value])],sqlite.Err]{
+var out:List[(List[sqlite.Value],List[sqlite.Value])]=[]
+if pl.is_values{
+for r in pl.values{
+out.push((sqlite.ev_list(r,c)?,[]))
+}
+return ok(out)
+}
+var rows=sqlite.from_rows(pl,c)?
+if not pl.srcs.is_empty(){
+sqlite.spend(c,rows.len()+1)?
+}
+match pl.where_{
+some(w)=>{
+var kept:List[List[sqlite.Value]]=[]
+for r in rows{
+if sqlite.truth(sqlite.ev(w,sqlite.ctx_row(c,r))?)==some(true){
+kept.push(r)
+}
+}
+rows=kept
+}
+none=>{}
+}
+if not pl.grouped{
+for r in rows{
+let cr=sqlite.ctx_row(c,r)
+let o=sqlite.ev_list(pl.cols,cr)?
+var keys:List[sqlite.Value]=[]
+for t in pl.order{
+keys.push(if t.out>=0{sqlite.Value.Null}else{sqlite.ev(t.ex,cr)?})
+}
+out.push((o,keys))
+}
+}else{
+var groups:List[List[List[sqlite.Value]]]=[]
+if pl.group.is_empty(){
+groups=[rows]
+}else{
+var keyed:List[(List[sqlite.Value],List[sqlite.Value])]=[]
+for r in rows{
+keyed.push((sqlite.ev_list(pl.group,sqlite.ctx_row(c,r))?,r))
+}
+let colls=pl.gcolls
+keyed.sort_by(|a,b|sqlite.cmp_row_coll(a.0,b.0,colls))
+var k=0
+while k<keyed.len(){
+var g:List[List[sqlite.Value]]=[keyed[k].1]
+var j=k+1
+while j<keyed.len()and sqlite.cmp_row_coll(keyed[j].0,keyed[k].0,colls)==0{
+g.push(keyed[j].1)
+j+=1
+}
+groups.push(g)
+k=j
+}
+}
+for g in groups{
+sqlite.spend(c,g.len()+1)?
+var vals:List[sqlite.Value]=[]
+var rep=-1
+for spec in pl.aggs{
+let(v,at)=sqlite.agg_value(spec,g,c)?
+vals.push(v)
+if pl.aggs.len()==1 and at>=0{
+rep=at
+}
+}
+let row=if g.is_empty(){sqlite.nulls_of(pl.width)}else if rep>=0{g[rep]}else{g[0]}
+let cr=sqlite.Ctx{db:c.db,params:c.params,steps:c.steps,row:row,outer:c.outer,aggs:vals}
+match pl.having{
+some(h)=>{
+if sqlite.truth(sqlite.ev(h,cr)?)!=some(true){
+continue
+}
+}
+none=>{}
+}
+let o=sqlite.ev_list(pl.cols,cr)?
+var keys:List[sqlite.Value]=[]
+for t in pl.order{
+keys.push(if t.out>=0{sqlite.Value.Null}else{sqlite.ev(t.ex,cr)?})
+}
+out.push((o,keys))
+}
+}
+if pl.distinct{
+let keep=sqlite.distinct_flags(out.map(|x|x.0),pl.colls)
+var kept:List[(List[sqlite.Value],List[sqlite.Value])]=[]
+for i in 0..out.len(){
+if keep[i]{
+kept.push(out[i])
+}
+}
+out=kept
+}
+ok(out)
+}
+fn order_cmp(order:List[sqlite.PlanOrder],a:(List[sqlite.Value],List[sqlite.Value]),b:(List[sqlite.Value],List[sqlite.Value]))->Int{
+for i in 0..order.len(){
+let o=order[i]
+let x=if o.out>=0{a.0[o.out]}else{a.1[i]}
+let y=if o.out>=0{b.0[o.out]}else{b.1[i]}
+if x.is_null()or y.is_null(){
+if x.is_null()and y.is_null(){
+continue
+}
+let first=if o.nulls==1{true}else if o.nulls==2{false}else{not o.desc}
+if x.is_null(){
+return if first{-1}else{1}
+}
+return if first{1}else{-1}
+}
+let r=sqlite.sql_cmp(x,y,o.coll)
+if r!=0{
+return if o.desc{-r}else{r}
+}
+}
+0
+}
+fn combine(op:Str,a:List[List[sqlite.Value]],b:List[List[sqlite.Value]])->List[List[sqlite.Value]]{
+if op=="union all"{
+return a+b
+}
+if op=="union"{
+return sqlite.dedupe(a+b)
+}
+var out:List[List[sqlite.Value]]=[]
+for r in sqlite.dedupe(a){
+var found=false
+for s in b{
+if sqlite.cmp_row(r,s)==0{
+found=true
+break
+}
+}
+if found==(op=="intersect"){
+out.push(r)
+}
+}
+out
+}
+fn run_plan(pl:sqlite.Plan,c:sqlite.Ctx)->Res[List[List[sqlite.Value]],sqlite.Err]{
+var items=sqlite.run_core(pl,c)?
+if not pl.ops.is_empty(){
+var cur=items.map(|x|x.0)
+for k in 0..pl.ops.len(){
+let nxt=sqlite.run_core(pl.rest[k],c)?.map(|x|x.0)
+cur=sqlite.combine(pl.ops[k],cur,nxt)
+}
+items=cur.map(|r|(r,[]))
+}
+if not pl.order.is_empty(){
+let order=pl.order
+items.sort_by(|a,b|sqlite.order_cmp(order,a,b))
+}
+var lim=sqlite.limit_of(pl.limit,sqlite.ctx_outer(c),-1)?
+var off=sqlite.limit_of(pl.offset,sqlite.ctx_outer(c),0)?
+if off<0{
+off=0
+}
+var rows=items.map(|x|x.0)
+if off>0{
+rows=rows.drop(off)
+}
+if lim>=0{
+rows=rows.take(lim)
+}
+ok(rows)
+}
+/// Runs one SELECT (also `WITH ... SELECT`, `VALUES`, and compounds with UNION, INTERSECT and EXCEPT) on a database and gives its columns and rows. `params` fill `?`, `?N` and `:name` in the order they appear. The values and their order are SQLite's: NULL, then numbers, text, blobs; a column's affinity decides what a comparison converts; the names of the columns are the aliases, the column names, or the text of the expression. A statement that is not a SELECT, or that uses what is not done (RIGHT and FULL joins, window functions, WITH RECURSIVE, row values), is an `Err`.
+pub fn sql(db:sqlite.Db,text:Str,params:List[sqlite.Value])->Res[sqlite.Rows,sqlite.Err]{
+sqlite.sql_budget(db,text,params,sqlite.SQL_STEPS)
+}
+/// `sql` that stops with an `Err` after `steps` steps (rows read from a table, rows joined, grouped or sorted, subqueries run): a limit on the work a statement from outside may ask for. `sql` allows 100,000,000.
+pub fn sql_budget(db:sqlite.Db,text:Str,params:List[sqlite.Value],steps:Int)->Res[sqlite.Rows,sqlite.Err]{
+let(sel,_n)=sqlite.sql_parse(text)?
+let env=sqlite.Env{params:params,steps:Shared.new(steps)}
+let plan=sqlite.plan_select(db,sel,[],[],env)?
+let c=sqlite.Ctx{db:db,params:params,steps:env.steps,row:[],outer:[],aggs:[]}
+let rows=sqlite.run_plan(plan,c)?
+ok(sqlite.Rows{columns:plan.names,rows:rows})
+}
+// ---------------------------------------------------------------------------------------------------- SQL: virtual generated columns
+// The text of the expression of the generated column `name`, from the CREATE TABLE text.
+fn gen_expr_text(sql:Str,name:Str)->Opt[Str]{
+let t=sqlite.tokens(sql)
+var open=0
+while open<t.len()and not sqlite.is_punct(t,open,"("){
+open+=1
+}
+if open>=t.len(){
+return none
+}
+let close=sqlite.group_end(t,open)
+let n=name.lower()
+for(a,b)in sqlite.split_items(t,open,close){
+if(t[a].kind==0 or t[a].kind==1)and t[a].text.lower()==n{
+var q=a+1
+while q<b{
+if sqlite.is_word(t,q,"AS")and sqlite.is_punct(t,q+1,"("){
+let e=sqlite.group_end(t,q+1)
+if e<t.len(){
+return some(sql.byte_slice(t[q+1].end,t[e].start))
+}
+}
+q+=1
+}
+}
+}
+none
+}
+impl sqlite.Db{
+// The virtual generated columns of a table, each as its place in the row and its expression bound to the columns of the table.
+fn gen_exprs(self,t:sqlite.Table)->Res[List[(Int,sqlite.Ex)],sqlite.Err]{
+var out:List[(Int,sqlite.Ex)]=[]
+var any=false
+for c in t.columns{
+if c.hidden==2{
+any=true
+}
+}
+if not any{
+return ok(out)
+}
+if t.without_rowid{
+return err(sqlite.Err.Unsupported("table `{t.name}` is WITHOUT ROWID and has a virtual generated column"))
+}
+let rel=sqlite.Rel{name:t.name,cols:t.columns.map(|c|c.name),affs:t.columns.map(|c|c.affinity),colls:t.columns.map(|c|c.collation),star:t.columns.map(|_|true),rowid:true,ipk:t.rowid_column,base:0}
+var b=sqlite.Bind{db:self,env:sqlite.Env{params:[],steps:Shared.new(sqlite.SQL_STEPS)},max_out:0,scopes:[sqlite.Scope{rels:[rel],width:t.columns.len()+1}],ctes:[],aggs:[],agg_ok:false,in_agg:false,aliases:[],alias_depth:0}
+for i in 0..t.columns.len(){
+if t.columns[i].hidden!=2{
+continue
+}
+match sqlite.gen_expr_text(t.sql,t.columns[i].name){
+some(text)=>{
+let toks=sqlite.sql_lex(text)?
+var p=sqlite.SqlP{toks:toks,pos:0,src:text,nparam:0,pnames:[],pnums:[],depth:0}
+let e=sqlite.p_expr(mut p,1)?
+if p.cur().kind!=7{
+return err(p.near())
+}
+out.push((i,sqlite.bind_ex(e,mut b)?))
+}
+none=>{
+return err(sqlite.Err.Unsupported("the expression of the generated column `{t.columns[i].name}` was not found"))
+}
+}
+}
+ok(out)
+}
+// A row whose virtual generated columns are computed, in the order of the columns (one may use those before it), with the affinity of the column applied.
+fn fill_virtual(self,t:sqlite.Table,rowid:Int,row:List[sqlite.Value],gen:List[(Int,sqlite.Ex)])->Res[List[sqlite.Value],sqlite.Err]{
+var r=row
+for _pass in 0..gen.len(){
+for(i,e)in gen{
+let c=sqlite.Ctx{db:self,params:[],steps:Shared.new(sqlite.SQL_STEPS),row:r+[sqlite.Value.Int(rowid)],outer:[],aggs:[]}
+let v=sqlite.ev(e,c)?
+r[i]=sqlite.apply_affinity(v,t.columns[i].affinity)
+}
+}
+ok(r)
+}
+}
+// ---------------------------------------------------------------------------------------------------- SQL: using an index
+fn conjuncts(e:sqlite.Ex)->List[sqlite.Ex]{
+match e{
+Bin(op,a,b)=>{
+if op=="and"{
+return sqlite.conjuncts(a)+sqlite.conjuncts(b)
+}
+[e]
+}
+_=>[e]
+}
+}
+// Whether an expression has no column and no subquery: its value is known before the first row.
+fn is_const(e:sqlite.Ex)->Bool{
+match e{
+Lit(_)=>true
+Param(_)=>true
+Un(_,x)=>sqlite.is_const(x)
+Bin(_,x,y)=>sqlite.is_const(x)and sqlite.is_const(y)
+Cast(x,_)=>sqlite.is_const(x)
+Func(_,args,_,_)=>args.all(|x|sqlite.is_const(x))
+Collate(x,_)=>sqlite.is_const(x)
+ConstSub(_,_,_)=>true
+_=>false
+}
+}
+// Whether a comparison that converts by `aff` can be answered by searching an index on a column of affinity `col`: the index is in the order of the stored values, so nothing may be converted but the constant.
+fn idx_aff_ok(aff:Str,col:Str)->Bool{
+aff==""or(aff=="NUMERIC"and sqlite.aff_is_numeric(col))or(aff=="TEXT"and col=="TEXT")
+}
+fn flip_op(op:Str)->Str{
+if op=="<"{
+return">"
+}
+if op=="<="{
+return">="
+}
+if op==">"{
+return"<"
+}
+if op==">="{
+return"<="
+}
+op
+}
+// The comparisons of the column at `slot` with a constant among the conjuncts: (operator with the column on the left, the constant, the affinity of the comparison).
+fn col_conds(conj:List[sqlite.Ex],slot:Int)->List[(Str,sqlite.Ex,Str)]{
+var out:List[(Str,sqlite.Ex,Str)]=[]
+for c in conj{
+match c{
+Cmp(op,a,b,aff,coll)=>{
+if(op=="="or op=="<"or op=="<="or op==">"or op==">=")and(coll==""or coll=="BINARY"){
+match a{
+Slot(0,i)=>{
+if i==slot and sqlite.is_const(b){
+out.push((op,b,aff))
+}
+}
+_=>{
+match b{
+Slot(0,i)=>{
+if i==slot and sqlite.is_const(a){
+out.push((sqlite.flip_op(op),a,aff))
+}
+}
+_=>{}
+}
+}
+}
+}
+}
+_=>{}
+}
+}
+out
+}
+// The index (or the rowid) through which the WHERE of a one-table select can be searched, if one helps: the table, its columns, the WHERE.
+fn choose_index(db:sqlite.Db,t:sqlite.Table,rel:sqlite.Rel,w:sqlite.Ex)->Opt[sqlite.IdxPlan]{
+if t.without_rowid or t.is_virtual or not t.parsed{
+return none
+}
+let conj=sqlite.conjuncts(w)
+// the rowid, or the INTEGER PRIMARY KEY, equal to a constant
+var rslots:List[Int]=[rel.base+rel.cols.len()]
+if rel.ipk>=0{
+rslots.push(rel.base+rel.ipk)
+}
+for s in rslots{
+for(op,ex,aff)in sqlite.col_conds(conj,s){
+if op=="="and sqlite.idx_aff_ok(aff,"INTEGER"){
+return some(sqlite.IdxPlan{name:"",eqs:[(ex,aff)],lo:none,hi:none})
+}
+}
+}
+var best:Opt[sqlite.IdxPlan]=none
+var best_score=0
+for ix in db.indexes{
+if db.enc!=1 or ix.table.lower()!=t.name.lower()or not ix.plain or ix.root==0{
+continue
+}
+var eqs:List[(sqlite.Ex,Str)]=[]
+var lo:Opt[(sqlite.Ex,Str)]=none
+var hi:Opt[(sqlite.Ex,Str)]=none
+var k=0
+while k<ix.columns.len(){
+let ci=sqlite.out_named(rel.cols,ix.columns[k])
+if ci<0{
+break
+}
+let conds=sqlite.col_conds(conj,rel.base+ci).filter(|x|sqlite.idx_aff_ok(x.2,rel.affs[ci]))
+var eq:Opt[(sqlite.Ex,Str)]=none
+for(op,ex,aff)in conds{
+if op=="="and eq.is_none(){
+eq=some((ex,aff))
+}
+}
+match eq{
+some(e)=>{
+eqs.push(e)
+k+=1
+continue
+}
+none=>{}
+}
+for(op,ex,aff)in conds{
+if(op==">"or op==">=")and lo.is_none(){
+lo=some((ex,aff))
+}
+if(op=="<"or op=="<=")and hi.is_none(){
+hi=some((ex,aff))
+}
+}
+break
+}
+let score=eqs.len()*2+(if lo.is_some()or hi.is_some(){1}else{0})
+if score>best_score{
+best_score=score
+best=some(sqlite.IdxPlan{name:ix.name,eqs:eqs,lo:lo,hi:hi})
+}
+}
+best
+}
+// The rows (each with its rowid after the values) found through the index plan.
+fn index_rows_of(s:sqlite.Src,p:sqlite.IdxPlan,c:sqlite.Ctx)->Res[List[List[sqlite.Value]],sqlite.Err]{
+let cc=sqlite.ctx_outer(c)
+var lo:List[sqlite.Value]=[]
+for(ex,aff)in p.eqs{
+let v=sqlite.apply_affinity(sqlite.ev(ex,cc)?,aff)
+if v.is_null(){
+return ok([])
+}
+lo.push(v)
+}
+if p.name==""{
+match lo[0]{
+Int(rid)=>{
+return match c.db.lookup(s.table,rid)?{
+some(row)=>ok([row+[sqlite.Value.Int(rid)]])
+none=>ok([])
+}
+}
+Real(x)=>{
+if sqlite.real_is_int(x){
+let rid=x.to[Int]()
+return match c.db.lookup(s.table,rid)?{
+some(row)=>ok([row+[sqlite.Value.Int(rid)]])
+none=>ok([])
+}
+}
+return ok([])
+}
+_=>{
+return ok([])
+}
+}
+}
+var hi=lo
+match p.lo{
+some((ex,aff))=>{
+let v=sqlite.apply_affinity(sqlite.ev(ex,cc)?,aff)
+if v.is_null(){
+return ok([])
+}
+lo=lo+[v]
+}
+none=>{}
+}
+match p.hi{
+some((ex,aff))=>{
+let v=sqlite.apply_affinity(sqlite.ev(ex,cc)?,aff)
+if v.is_null(){
+return ok([])
+}
+hi=hi+[v]
+}
+none=>{}
+}
+var out:List[List[sqlite.Value]]=[]
+for e in c.db.index_range(p.name,lo,hi)?{
+if e.is_empty(){
+return err(sqlite.corrupt("an empty index entry"))
+}
+match e[e.len()-1]{
+Int(rid)=>{
+match c.db.lookup(s.table,rid)?{
+some(row)=>out.push(row+[sqlite.Value.Int(rid)])
+none=>return err(sqlite.corrupt("an index entry names a row that is not in the table"))
+}
+}
+_=>return err(sqlite.corrupt("an index entry has no rowid"))
+}
+}
+ok(out)
+}
+fn plan_indexes(p:sqlite.Plan)->List[Str]{
+var out:List[Str]=[]
+for s in p.srcs{
+match s.ix{
+some(ip)=>out.push(if ip.name==""{"rowid"}else{ip.name})
+none=>{}
+}
+match s.sub{
+some(sp)=>{
+out=out+sqlite.plan_indexes(sp)
+}
+none=>{}
+}
+}
+for r in p.rest{
+out=out+sqlite.plan_indexes(r)
+}
+out
+}
+/// The indexes (`rowid` for a search by rowid) through which `sql` reads its tables: what the plan of a SELECT chooses before it runs. Only a one-table select with constants in its WHERE uses one, on the leading columns of a plain index (BINARY, ascending, no WHERE); the answer is the same as without.
+pub fn sql_indexes(db:sqlite.Db,text:Str)->Res[List[Str],sqlite.Err]{
+let(sel,_n)=sqlite.sql_parse(text)?
+ok(sqlite.plan_indexes(sqlite.plan_select(db,sel,[],[],sqlite.Env{params:[],steps:Shared.new(sqlite.SQL_STEPS)})?))
 }

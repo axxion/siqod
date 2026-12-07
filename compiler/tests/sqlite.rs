@@ -4,6 +4,11 @@
 //! reading of the same files, the same on the interpreter, natively (1, 2 and 8 threads) and on wasm. The big databases (every page size to 65536, a 9000-row table
 //! with long keys, long overflow chains, auto-vacuum, a WAL file that is not empty) are made at test time and compared with Python's reading, on the interpreter and
 //! natively. The laws and the hand-made damaged files (`src/props.sq`) run on the interpreter.
+//!
+//! The SQL engine (`sqlite.sql`, 6.6f1): `tests/sqlite/sql` holds three databases, the statements of `queries.txt` and what Python's `sqlite3` answers
+//! (`expected.txt`, made by `tools/golden_sql.py`); the answers of `sqlite.sql` are the same on the interpreter, natively and on wasm, new random statements
+//! (databases and statements made by Python at test time) are answered as Python answers them, and `src/sqlprops.sq` holds the laws (an index search finds what a
+//! scan finds, text that is not SQL is an Err, no cut or changed statement and no damaged file traps).
 
 mod common;
 
@@ -172,6 +177,105 @@ fn the_answers_are_the_same_on_wasm() {
             let ran = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).output().unwrap();
             assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
             assert_same(&common::text(&ran.stdout), &expected(), "wasm");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn sql_golden() -> PathBuf {
+    common::root().join("compiler/tests/sqlite/tools/golden_sql.py")
+}
+
+/// A Python 3 whose SQLite is one of the versions the committed answers were made with (3.45 to 3.49).
+fn sql_python() -> Option<String> {
+    let py = python()?;
+    let ok = Command::new(&py).arg("-I").arg(sql_golden()).arg("supported").output().is_ok_and(|o| o.status.success());
+    if !ok {
+        eprintln!("skipped: Python's SQLite is not 3.45 to 3.49");
+        return None;
+    }
+    Some(py)
+}
+
+fn sql_expected() -> String {
+    std::fs::read_to_string(common::root().join("compiler/tests/sqlite/sql/expected.txt")).unwrap().replace("\r\n", "\n")
+}
+
+#[test]
+fn the_sql_answers_are_pythons_on_the_interpreter() {
+    let dir = package("sqlite-sql-interp");
+    let o = common::siq_in(&dir, &["run", "src/sqlmain.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    assert_same(&o.stdout, &sql_expected(), "sql, interpreter");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Python runs the committed statements on the committed databases and says what `expected.txt` says.
+#[test]
+fn python_agrees_with_the_expected_sql_answers() {
+    let Some(py) = sql_python() else {
+        return;
+    };
+    let ran = Command::new(&py).arg("-I").arg(sql_golden()).arg("check").output().unwrap();
+    assert!(ran.status.success(), "{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+}
+
+/// New databases and random statements, made now by Python (two fixed seeds), answered by Python and by `sqlite.sql`.
+#[test]
+fn random_statements_are_answered_as_python_answers_them() {
+    let Some(py) = sql_python() else {
+        return;
+    };
+    let data = common::scratch("sqlite-sql-random");
+    for (seed, n) in [("20261207", "400"), ("77", "250")] {
+        let made = Command::new(&py).arg("-I").arg(sql_golden()).arg("write").arg(&data).arg(seed).arg(n).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let want = std::fs::read_to_string(data.join("expected.txt")).unwrap().replace("\r\n", "\n");
+        let dir = package("sqlite-sql-random-run");
+        let o = common::siq_in(&dir, &["run", "src/dirsql.sq", "--", &data.to_string_lossy()]);
+        assert_eq!((o.status, o.stderr.as_str()), (0, ""), "seed {seed}");
+        assert_same(&o.stdout, &want, &format!("sql, random statements of seed {seed}"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn the_sql_laws_and_the_refused_statements_hold() {
+    let dir = package("sqlite-sql-props");
+    let o = common::siq_in(&dir, &["test", "src/sqlprops.sq", "--jobs", "4"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_sql_answers_are_the_same_natively_for_every_number_of_threads() {
+    let dir = package("sqlite-sql-native");
+    let exe = dir.join(if cfg!(windows) { "sqlanswers.exe" } else { "sqlanswers" });
+    let o = common::siq_in(&dir, &["build", "src/sqlmain.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    for threads in ["1", "8"] {
+        let ran = common::output_within(Command::new(&exe).env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        assert_same(&common::text(&ran.stdout), &sql_expected(), &format!("sql, native, {threads} threads"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_sql_answers_are_the_same_on_wasm() {
+    let dir = package("sqlite-sql-wasm");
+    let module = dir.join("sqlanswers.wasm");
+    let o = common::siq_in(&dir, &["build", "src/sqlmain.sq", "--target", "wasm", "-o", &module.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    match runtime() {
+        None => eprintln!("skipped: no WASI runtime (wasmtime or node)"),
+        Some(cmd) => {
+            let ran = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).output().unwrap();
+            assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+            assert_same(&common::text(&ran.stdout), &sql_expected(), "sql, wasm");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

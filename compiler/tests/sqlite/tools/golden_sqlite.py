@@ -100,9 +100,6 @@ def dump(path, name):
         out.append("T %s|%d|%d" % (enc(tname), wr, len(cols)))
         for (_cid, cname, ctype, notnull, _dflt, pk, hidden) in cols:
             out.append("C %s|%s|%d|%d|%d" % (enc(cname), enc(ctype), pk, notnull, hidden))
-        if any(c[6] == 2 for c in cols):
-            out.append("E %s|Unsupported" % enc(tname))
-            continue
         if wr:
             # the b-tree of the primary key is the table: ORDER BY its columns (a covering index could be scanned otherwise)
             pkcols = sorted((c for c in cols if c[5] > 0), key=lambda c: c[5])
