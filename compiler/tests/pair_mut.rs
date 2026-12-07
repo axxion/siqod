@@ -40,3 +40,8 @@ fn two_mut_functions_print_what_the_interpreter_prints() {
 fn two_mut_functions_in_the_parts_of_par_map_on_1_2_and_8_threads() {
     same_everywhere("threads/pair_mut_par.sq", &["1", "2", "8"]);
 }
+
+#[test]
+fn a_last_expression_with_a_value_gives_back_unit_as_the_first_part() {
+    same_everywhere("opt/pair_mut_tail.sq", &["1"]);
+}
