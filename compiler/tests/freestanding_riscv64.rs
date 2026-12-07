@@ -79,7 +79,7 @@ fn task_programs_run_freestanding_on_riscv64() {
         eprintln!("skipped: no qemu-system-riscv64");
         return;
     }
-    for src in [include_str!("cli/run/task_order.sq"), include_str!("cli/run/task_pingpong.sq"), include_str!("lib/task_channels.sq"), include_str!("lib/task_select_par.sq"), include_str!("lib/task_heap_results.sq"), include_str!("lib/task_float_result.sq")] {
+    for src in [include_str!("cli/run/task_order.sq"), include_str!("cli/run/task_pingpong.sq"), include_str!("lib/task_channels.sq"), include_str!("lib/task_select_par.sq"), include_str!("lib/task_heap_results.sq"), include_str!("lib/f32_bits.sq"), include_str!("lib/task_float_result.sq")] {
         let (status, out) = boot(&build(src, true));
         assert_eq!((status, out), (0, interpret(src)));
     }
