@@ -13,6 +13,7 @@ Sources (no file of the Unicode Character Database is read or downloaded):
   * node's `Intl.Segmenter` (ICU 78.3, Unicode 17.0) through probe_gcb.mjs: Grapheme_Cluster_Break, Extended_Pictographic and
     Indic_Conjunct_Break, since Python has none of them (each code point is classified by what the segmenter does with it next to
     an ordinary letter, a Hangul vowel, a virama and an emoji pair; the code points Unicode 15.0 leaves unassigned are included).
+  * 6.6c4: Bidi_Class, the paired brackets and the mirroring glyphs come from Perl's `unicore` too (16.0.0): see gen_bidi.py.
   * 6.6c1: the word, sentence and line break classes, Alphabetic, Script and Numeric_Value come from files that are on the machine
     already (the cargo registry's `unicode-segmentation` 1.13.3, Unicode 17.0.0, and Perl's `unicore`, 16.0.0): see gen_break.py.
 The script stops with status 77 when one of the sources is not the version above or is missing.
@@ -24,6 +25,7 @@ import unicodedata as ud
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gen_break
+import gen_bidi
 
 PY_VERSION = "15.0.0"
 NODE_ICU = "78.3 17.0"
@@ -288,6 +290,8 @@ def build():
     bitems, script_names = gen_break.tables(enc)
     for name, doc, text, count in bitems:
         add(name, doc, text, count)
+    for name, doc, text, count in gen_bidi.tables(enc):
+        add(name, doc, text, count)
 
     out = []
     out.append("// The tables of `std.unicode` (6.6c), written by compiler/tests/unicode/tools/gen_unicode.py: do not edit; run the script.")
@@ -310,6 +314,14 @@ def build():
     out.append('/// The Unicode version of the line break, script and numeric value tables.')
     out.append('pub fn line_version()->Str{')
     out.append('"%s"' % gen_break.PERL_VERSION)
+    out.append('}')
+    out.append('/// The Unicode version of the Bidi_Class, bracket and mirroring tables.')
+    out.append('pub fn bidi_version()->Str{')
+    out.append('"%s"' % gen_break.PERL_VERSION)
+    out.append('}')
+    out.append('/// The names of the bidirectional classes, in the order of the values of `bidi`.')
+    out.append('pub fn bidi_names()->Str{')
+    out.append('"%s"' % " ".join(gen_bidi.BIDI_NAMES))
     out.append('}')
     out.append('/// The names of the line break classes, in the order of the values of `lb`.')
     out.append('pub fn lb_names()->Str{')

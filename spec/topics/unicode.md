@@ -1,6 +1,6 @@
 # Topic: unicode
 
-`std.unicode`: the Unicode database for text (`use std.unicode`): general category and other properties of a code point, the full case mappings (with Turkish and Azeri), case folding, normalization (NFC, NFD, NFKC, NFKD), grapheme clusters and display width (word, sentence and line breaks, `Alphabetic`, `Script` and `Numeric_Value` are in `siq topic unibreak`). `Str` is UTF-8 and `Str.upper`/`lower` act on ASCII only; this module is the explicit, locale-free alternative. Pure Siqod: the tables are text in the library read in place (nothing is built at run time, and a program that does not call a function carries none of its table), so the answers are the same on the interpreter, every native target and `wasm`.
+`std.unicode`: the Unicode database for text (`use std.unicode`): general category and other properties of a code point, the full case mappings (with Turkish and Azeri), case folding, normalization (NFC, NFD, NFKC, NFKD), grapheme clusters and display width (word, sentence and line breaks, `Alphabetic`, `Script` and `Numeric_Value` are in `siq topic unibreak`, bidirectional text in `siq topic bidi`). `Str` is UTF-8 and `Str.upper`/`lower` act on ASCII only; this module is the explicit, locale-free alternative. Pure Siqod: the tables are text in the library read in place (nothing is built at run time, and a program that does not call a function carries none of its table), so the answers are the same on the interpreter, every native target and `wasm`.
 
 ```siqod run
 use std.unicode
