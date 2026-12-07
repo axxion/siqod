@@ -97,3 +97,38 @@ fn a_host_loop_drives_timers_channels_threads_and_cancellation() {
     let joined = "use std.task\npub fn main() !async {\n    task.scope(|s| {\n        let h = s.spawn(|| task.sleep(100000))\n        task.yield_now()\n        h.cancel()\n        h.join()\n    })\n}\n";
     assert_eq!(run(joined).unwrap_err(), "a task that was cancelled was joined");
 }
+
+/// A program in which `n` tasks each send one value on a shared channel and the scope's body receives them all, then joins every task.
+fn round_trips(n: usize) -> String {
+    format!("use std.task\nfn main() -> Unit !async {{\n    let ch = task.channel()\n    let r = task.scope(|s| {{\n        var hs: List[task.Handle[Int]] = []\n        for i in 0..{n} {{\n            hs.push(s.spawn(|| {{\n                ch.send(i)\n                i\n            }}))\n        }}\n        var sum = 0\n        for _ in 0..{n} {{\n            match ch.recv() {{\n                some(x) => sum += x\n                none => {{}}\n            }}\n        }}\n        for h in hs {{\n            sum += h.join()\n        }}\n        sum\n    }})\n    print(r)\n}}\n")
+}
+
+/// The cost of the scheduler grows with the number of tasks, not with its square: 4 times the tasks take about 4 times as long (a
+/// quadratic scheduler takes 16 times, and 100,000 tasks seconds natively). Ratios, not seconds, so a slow machine does not fail it.
+#[test]
+fn many_tasks_scale_linearly_natively() {
+    let small = common::build_exe("rt_small", &round_trips(20_000), &[]).unwrap_or_else(|e| panic!("{e}"));
+    let large = common::build_exe("rt_large", &round_trips(80_000), &[]).unwrap_or_else(|e| panic!("{e}"));
+    let time = |exe: &std::path::Path, want: &str| {
+        let t = std::time::Instant::now();
+        let o = common::output_within(&mut std::process::Command::new(exe)).unwrap();
+        let secs = t.elapsed().as_secs_f64();
+        assert_eq!(common::text(&o.stdout), want);
+        secs
+    };
+    let a = time(&small, "399980000\n");
+    let b = time(&large, "6399920000\n");
+    assert!(b < 2.0 || b < a.max(0.02) * 8.0, "20000 tasks took {a:.3} s, 80000 tasks took {b:.3} s: super-linear");
+}
+
+#[test]
+fn many_tasks_scale_linearly_interpreted() {
+    let time = |n: usize, want: &str| {
+        let t = std::time::Instant::now();
+        assert_eq!(run(Box::leak(round_trips(n).into_boxed_str())).unwrap(), want);
+        t.elapsed().as_secs_f64()
+    };
+    let a = time(1_000, "999000\n");
+    let b = time(4_000, "15996000\n");
+    assert!(b < 4.0 || b < a * 8.0, "1000 tasks took {a:.3} s, 4000 tasks took {b:.3} s: super-linear");
+}
