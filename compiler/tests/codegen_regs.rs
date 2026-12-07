@@ -90,3 +90,18 @@ fn float_constants_are_loaded_not_built() {
     assert!(three.len() > one.len());
     assert_eq!(constants_made_in_code(&three), constants_made_in_code(&one), "a float constant is built with `mov` and `movq`");
 }
+
+/// `Int` to `Float` conversions give the interpreter's answers natively (the backend clears the destination register before `cvtsi2sd`
+/// so that a conversion does not wait for the register's last write; only x86-64 emits it, AArch64 `scvtf` and RISC-V `fcvt.d.l` write the
+/// whole register).
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn int_to_float_conversions_give_the_interpreters_answers() {
+    let src = include_str!("lib/int_float.sq");
+    let want = common::interp(src).unwrap_or_else(|e| panic!("the interpreter trapped: {e}"));
+    let exe = common::build_exe("int-float", src, &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
+    let out = common::run_exe(&exe, &[]);
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), want);
+}

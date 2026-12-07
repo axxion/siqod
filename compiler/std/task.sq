@@ -162,19 +162,27 @@ pub fn par_reduce[T:Send,e](xs:List[T],init:T,f:|T,T|->T!e)->T!e!async{
 let partial=task.sys_par_parts(xs.len(),|lo,hi|xs[lo..hi].fold(init,f))
 partial.fold(init,f)
 }
-/// `run(lo, hi)` for each part `lo..hi` of `n` elements (`sys_parts`), the results in the order of the parts. With threads the parts are not
-/// tasks of their own: one task per thread (at most) takes the next part from a counter until none is left, so that a part costs an atomic add
-/// and not a round of the scheduler (which several threads share one at a time: about 3 microseconds a part with 24 threads).
+/// `run(lo, hi)` for each part `lo..hi` of `n` elements (`sys_parts`), the results in the order of the parts.
 fn sys_par_parts[U:Send,e](n:Int,run:|Int,Int|->U!e)->List[U]!e!async{
 let parts=task.sys_parts(n)
+task.sys_par_chunks(parts.len(),|i|run(parts[i].0,parts[i].1))
+}
+/// `run(c)` for each chunk number `c` of `count`, the results in the order of the numbers. With threads the chunks are not
+/// tasks of their own: one task per thread (at most) takes the next number from a counter until none is left, so that a chunk costs an
+/// atomic add and not a round of the scheduler (which several threads share one at a time: about 3 microseconds a chunk with 24
+/// threads). Without threads they run one after the other in this task.
+fn sys_par_chunks[U:Send,e](count:Int,run:|Int|->U!e)->List[U]!e!async{
 let threads=task.sys_threads()
 task.sys_grow(threads,false)
 task.scope(|s|{
-if threads<2 or parts.len()<2{
-let handles=parts.map(|r|s.spawn_part(||run(r.0,r.1)))
-handles.map(|h|h.join())
+if threads<2 or count<2{
+var out:List[U]=List.with_capacity(count)
+for c in 0..count{
+out.push(run(c))
+}
+out
 }else{
-let workers=if parts.len()<threads{parts.len()}else{threads}
+let workers=if count<threads{count}else{threads}
 let next=Atomic.new(0)
 var handles:List[task.Handle[List[(Int,U)]]]=[]
 for _w in 0..workers{
@@ -182,16 +190,16 @@ handles.push(s.spawn_part(||{
 var mine:List[(Int,U)]=[]
 loop{
 let i=next.add(1)
-if i>=parts.len(){
+if i>=count{
 break
 }
-mine.push((i,run(parts[i].0,parts[i].1)))
+mine.push((i,run(i)))
 }
 mine
 }))
 }
 var slots:List[Opt[U]]=[]
-for _i in 0..parts.len(){
+for _i in 0..count{
 slots.push(none)
 }
 for h in handles{
@@ -209,6 +217,200 @@ none=>{}
 out
 }
 })
+}
+// ---------------------------------------------------------------- loops over index ranges
+// The work `lo..hi` (`hi` not included; nothing when `hi <= lo`) is cut in chunks of `chunk` indexes (the last may be shorter), a fixed
+// cut that does not depend on the threads, so the same chunks make the same partial results with 1 thread or 64. `0..n` written as an
+// argument is a `List` (every index is stored), so the loops take `lo` and `hi`. Without a chunk size the chunk is `n/1024` rounded
+// up (at least 1): at most 1024 chunks, which keeps 64 threads busy and costs about a microsecond a chunk.
+/// The chunk size for `n` indexes when none is given.
+fn par_chunk(n:Int)->Int{
+if n<=1024{
+1
+}else{
+(n+1023)/1024
+}
+}
+/// The number of chunks of `lo..hi` of size `chunk`; stops the program when `chunk` is below 1.
+fn par_count(lo:Int,hi:Int,chunk:Int)->Int{
+if chunk<1{
+panic("task: the chunk size is below 1")
+}
+if hi<=lo{
+return 0
+}
+(hi-lo+chunk-1)/chunk
+}
+/// `f(i)` for every `i` in `lo..hi` on all the threads tasks run on; the order is not fixed, so `f` must not depend on it (it writes
+/// to a `Shared`, an `Atomic` or a channel, or only has effects of its own). There is no allocation for an index.
+pub fn parallel_for[e](lo:Int,hi:Int,f:|Int|->()!e)!e!async{
+task.parallel_for_chunked(lo,hi,task.par_chunk(hi-lo),f)
+}
+/// `parallel_for` with chunks of `chunk` indexes (one task takes a whole chunk, the indexes of a chunk run in order).
+pub fn parallel_for_chunked[e](lo:Int,hi:Int,chunk:Int,f:|Int|->()!e)!e!async{
+let count=task.par_count(lo,hi,chunk)
+if count>0{
+let _done=task.sys_par_chunks(count,|c|{
+let a=lo+c*chunk
+let b=if hi-a>chunk{a+chunk}else{hi}
+var i=a
+while i<b{
+f(i)
+i+=1
+}
+0
+})
+}
+}
+/// `[f(lo), f(lo+1), ..., f(hi-1)]`, computed on all the threads; the list is in the order of the indexes whatever the threads do.
+pub fn parallel_map_range[U:Send,e](lo:Int,hi:Int,f:|Int|->U!e)->List[U]!e!async{
+task.parallel_map_range_chunked(lo,hi,task.par_chunk(hi-lo),f)
+}
+/// `parallel_map_range` with chunks of `chunk` indexes.
+pub fn parallel_map_range_chunked[U:Send,e](lo:Int,hi:Int,chunk:Int,f:|Int|->U!e)->List[U]!e!async{
+let count=task.par_count(lo,hi,chunk)
+var out:List[U]=List.with_capacity(if hi>lo{hi-lo}else{0})
+if count==0{
+return out
+}
+let parts=task.sys_par_chunks(count,|c|{
+let a=lo+c*chunk
+let b=if hi-a>chunk{a+chunk}else{hi}
+var mine:List[U]=List.with_capacity(b-a)
+var i=a
+while i<b{
+mine.push(f(i))
+i+=1
+}
+mine
+})
+for part in parts{
+for y in part{
+out.push(y)
+}
+}
+out
+}
+/// The indexes `lo..hi` combined, deterministically: `f(acc, i)` folds the indexes of each chunk in order, starting from `init`, and
+/// `combine` joins the results of the chunks in a tree whose shape depends only on the number of chunks (first with second, third
+/// with fourth, and so on, then the results of those in the same way). The order of every `+` and `*` is therefore the same with 1
+/// thread or 64: a sum of floats gives the same bits. It is not the order of a plain loop (use `parallel_reduce_range_chunked`
+/// with one chunk for that). `init` must be the identity of `combine` (`0` for `+`, `1` for `*`); an empty range gives `init`.
+pub fn parallel_reduce_range[T:Send,e](lo:Int,hi:Int,init:T,f:|T,Int|->T!e,combine:|T,T|->T!e)->T!e!async{
+task.parallel_reduce_range_chunked(lo,hi,task.par_chunk(hi-lo),init,f,combine)
+}
+/// `parallel_reduce_range` with chunks of `chunk` indexes.
+pub fn parallel_reduce_range_chunked[T:Send,e](lo:Int,hi:Int,chunk:Int,init:T,f:|T,Int|->T!e,combine:|T,T|->T!e)->T!e!async{
+let count=task.par_count(lo,hi,chunk)
+if count==0{
+return init
+}
+var level=task.sys_par_chunks(count,|c|{
+let a=lo+c*chunk
+let b=if hi-a>chunk{a+chunk}else{hi}
+var acc=init
+var i=a
+while i<b{
+acc=f(acc,i)
+i+=1
+}
+acc
+})
+while level.len()>1{
+var next:List[T]=List.with_capacity((level.len()+1)/2)
+var j=0
+while j+1<level.len(){
+next.push(combine(level[j],level[j+1]))
+j+=2
+}
+if j<level.len(){
+next.push(level[j])
+}
+level=next
+}
+level[0]
+}
+/// The smallest `i` in `lo..hi` for which `pred(i)` holds, or `none`. Once a chunk has found one, the chunks after it are not started
+/// and the ones running stop at their next index, so a search for a rare hit ends early; the answer is the same whatever the threads do.
+pub fn parallel_find_first[e](lo:Int,hi:Int,pred:|Int|->Bool!e)->Opt[Int]!e!async{
+task.parallel_find_first_chunked(lo,hi,task.par_chunk(hi-lo),pred)
+}
+/// `parallel_find_first` with chunks of `chunk` indexes.
+pub fn parallel_find_first_chunked[e](lo:Int,hi:Int,chunk:Int,pred:|Int|->Bool!e)->Opt[Int]!e!async{
+let count=task.par_count(lo,hi,chunk)
+if count==0{
+return none
+}
+let best=Atomic.new(count)
+let found=task.sys_par_chunks(count,|c|{
+let a=lo+c*chunk
+let b=if hi-a>chunk{a+chunk}else{hi}
+var i=a
+var hit=-1
+while i<b and hit<0 and c<best.load(){
+if pred(i){
+hit=i
+}
+i+=1
+}
+if hit>=0{
+var again=true
+while again{
+let cur=best.load()
+again=c<cur and not best.compare_exchange(cur,c)
+}
+}
+hit
+})
+for h in found{
+if h>=0{
+return some(h)
+}
+}
+none
+}
+// The points of a grid: the axes in order, the first the slowest (lexicographic order, as `itertools.product`); point `k` has index
+// `k / (product of the lengths after the axis) % length` on each axis.
+fn sweep_total[T](axes:List[List[T]])->Int{
+var total=1
+for a in axes{
+total*=a.len()
+}
+total
+}
+/// `f(point)` for every point of the grid of `axes` (the list of the parameter lists: one value of each, every combination), on all the
+/// threads; the results are in lexicographic order, the first axis changing slowest. An empty axis gives an empty list; no axes give
+/// one call with an empty point. The point is a list that each chunk reuses: no allocation for a point after the first of a chunk.
+pub fn parallel_sweep[T:Send,U:Send,e](axes:List[List[T]],f:|List[T]|->U!e)->List[U]!e!async{
+let total=task.sweep_total(axes)
+if total==0{
+return []
+}
+let first:List[T]=axes.map(|a|a[0])
+task.parallel_map_range_chunked(0,total,task.par_chunk(total),|k|{
+var point=first
+var rest=k
+var j=axes.len()
+while j>0{
+j-=1
+let len=axes[j].len()
+point[j]=axes[j][rest%len]
+rest=rest/len
+}
+f(point)
+})
+}
+/// `f(a, b)` for every pair of the grid `as` times `bs`, the results in lexicographic order (`parallel_sweep` for two axes of different types).
+pub fn parallel_sweep2[A:Send,B:Send,U:Send,e](xs:List[A],ys:List[B],f:|A,B|->U!e)->List[U]!e!async{
+let total=xs.len()*ys.len()
+task.parallel_map_range(0,total,|k|f(xs[k/ys.len()],ys[k%ys.len()]))
+}
+/// `f(a, b, c)` for every triple of the grid, the results in lexicographic order.
+pub fn parallel_sweep3[A:Send,B:Send,C:Send,U:Send,e](xs:List[A],ys:List[B],zs:List[C],f:|A,B,C|->U!e)->List[U]!e!async{
+let total=xs.len()*ys.len()*zs.len()
+let nz=zs.len()
+let nyz=ys.len()*nz
+task.parallel_map_range(0,total,|k|f(xs[k/nyz],ys[k%nyz/nz],zs[k%nz]))
 }
 /// The data-parallel helpers as methods: `xs.par_map(f)` is `task.par_map(xs,f)`, and likewise the other two.
 impl[T:Send]List[T]{
