@@ -239,3 +239,45 @@ fn a_bench_body_is_checked_like_a_test_in_every_kind_of_file() {
     assert!(pkg.join("target/bench/one.json").exists());
     let _ = std::fs::remove_dir_all(&pkg);
 }
+
+/// 7.28: operations on a big text allocate a small multiple of its size. `"a".repeat(n)` once built a list of `n` parts (16 bytes each, 16 times the
+/// text) and `upper` and `replace` a part for every letter or match; the bound counts the bytes the allocator was asked for (the peak is the
+/// system's to measure, and differs per target). Each body builds its own 8 MB text, which is counted too.
+#[test]
+fn operations_on_a_big_text_allocate_a_small_multiple_of_its_size() {
+    let src = r#"fn main() {
+    print("main is not run by siq bench")
+}
+
+bench "repeat" {
+    bench.black_box("a".repeat(bench.black_box(8000000)).len())
+}
+
+bench "repeat then upper" {
+    bench.black_box("ab".repeat(bench.black_box(4000000)).upper().len())
+}
+
+bench "repeat then replace each y" {
+    let line = "x".repeat(999) + "y"
+    bench.black_box(line.repeat(bench.black_box(8000)).replace("y", "zz").len())
+}
+
+bench "repeat then join of two" {
+    let s = "ab".repeat(bench.black_box(4000000))
+    bench.black_box((s + s).len())
+}
+"#;
+    let dir = common::program("bench_bigstr.sq", src);
+    let o = common::siq_in(&dir, &["bench", "bench_bigstr.sq", "--json", "--millis", "100"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let doc = json_of(&o);
+    let size = 8_000_000.0;
+    // Limits in multiples of the 8 MB text (measured 1.2, 3.1, 5.1 and 3.1 times; `repeat` took 17.8 times before, `upper` a part for each letter). A replace with a match every other byte still
+    // allocates a part for each: bounded in memory (chunks), not in allocations.
+    for (name, limit) in [("repeat", 2.0), ("repeat then upper", 4.5), ("repeat then replace each y", 7.0), ("repeat then join of two", 4.5)] {
+        let b = bench_named(&doc, name);
+        let times = num(b, "bytes_per_op") / size;
+        assert!(times <= limit, "{name}: {times:.1} times the text allocated (limit {limit})");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

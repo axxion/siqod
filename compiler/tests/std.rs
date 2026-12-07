@@ -1076,3 +1076,68 @@ fn spawn_output(cmd: &mut std::process::Command) -> std::process::Output {
         }
     }
 }
+
+/// `repeat`, `upper`, `lower`, `swapcase` and `replace` work in blocks (7.28): the counts and the matches that cross a block, and the
+/// characters of more than one byte, give what a loop of single steps gives.
+#[test]
+fn text_operations_in_blocks_agree_with_a_loop_of_single_steps() {
+    let src = r#"fn naive(s: Str, n: Int) -> Str {
+    var parts: List[Str] = []
+    for _i in 0..n {
+        parts.push(s)
+    }
+    parts.join("")
+}
+
+fn shifted(s: Str, mode: Int) -> Str {
+    var parts: List[Str] = []
+    for c in s.chars() {
+        let k = c.code()
+        let up = k >= 97 and k <= 122
+        let low = k >= 65 and k <= 90
+        if mode == 0 and up {
+            parts.push(c.upper().to_str())
+        } else if mode == 1 and low {
+            parts.push(c.lower().to_str())
+        } else if mode == 2 and up {
+            parts.push(c.upper().to_str())
+        } else if mode == 2 and low {
+            parts.push(c.lower().to_str())
+        } else {
+            parts.push(c.to_str())
+        }
+    }
+    parts.join("")
+}
+
+fn main() {
+    var bad = 0
+    for w in ["a", "é", "abc", "日本"] {
+        for k in [0, 1, 2, 3, 21845, 21846, 32767, 32768, 32769, 65535, 65536, 65537] {
+            if w.repeat(k) != naive(w, k) {
+                bad += 1
+                print("repeat {w} {k}")
+            }
+        }
+    }
+    if "".repeat(5) != "" or "ab".repeat(-3) != "" {
+        bad += 1
+    }
+    let t = "héllo wörld ß Éa日本z Q".repeat(5000)
+    if t.upper() != shifted(t, 0) or t.lower() != shifted(t, 1) or t.swapcase() != shifted(t, 2) {
+        bad += 1
+        print("case")
+    }
+    let u = "ab,".repeat(30000)
+    if u.replace(",", "--") != u.split(",").join("--") or u.replace("b,", "") != u.split("b,").join("") or u.replace("zz", "y") != u {
+        bad += 1
+        print("replace")
+    }
+    print("bad {bad}")
+}
+"#;
+    assert_eq!(interp(src).unwrap(), "bad 0\n");
+    let exe = common::build_exe("blocks_native", src, &[]).unwrap_or_else(|e| panic!("{e}"));
+    let o = common::output_within(&mut std::process::Command::new(&exe)).unwrap();
+    assert_eq!(common::text(&o.stdout), "bad 0\n");
+}
