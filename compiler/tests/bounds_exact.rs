@@ -205,6 +205,20 @@ fn table() -> Vec<(&'static str, String, f64, bool)> {
         true,
     );
     add(
+        "sin, cos and tan of a small and of a huge argument (7.9c: no list of the digits of 2/pi, no tuple of three)",
+        "pub fn kernel(x: Float) -> Float /*NA*/ {\n    math.sin(x) + math.cos(x) + math.tan(x) + x.sin() + x.tan() + x.to[F32]().cos().to[Float]()\n}\n",
+        "    let x = bench.black_box(2.5)\n    bench.black_box(kernel(x) + kernel(x * 1.0e12) + kernel(-x * 3.0e20))",
+        0.0,
+        true,
+    );
+    add(
+        "three values given back in a tuple by a function too large to inline (what the reduction of a huge argument was)",
+        "fn three(x: Float) -> (Int, Float, Float) {\n    var a = x\n    var b = x\n    for _i in 0..4 {\n        a = a * 1.5 + b\n        b = b * 0.5 - a\n    }\n    (3, a, b)\n}\npub fn kernel(x: Float) -> Float /*NA*/ {\n    let (n, a, b) = three(x)\n    n.to[Float]() + a + b\n}\n",
+        "    bench.black_box(kernel(bench.black_box(2.5)))",
+        0.0,
+        false,
+    );
+    add(
         "a struct handed down a recursion",
         "struct S { x: Int, y: Int }\nfn go(n: Int, s: S) -> S {\n    if n == 0 {\n        s\n    } else {\n        go(n - 1, S { x: s.x + 1, y: s.y })\n    }\n}\npub fn kernel(n: Int) -> Int /*NA*/ {\n    go(n, S { x: 0, y: 1 }).x\n}\n",
         "    bench.black_box(kernel(bench.black_box(3)))",
