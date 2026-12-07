@@ -1,0 +1,154 @@
+// `std.cheader_cli`: the command line of the C header reader (`siq bind`): it reads the header and the files it includes, writes the
+// declarations and prints the notes. `std.cheader` itself is pure (no files), so that it also runs on `wasm`; this module needs `std.fs`.
+fn usage()->Str{
+"usage: siq bind FILE.h [-o OUT.sq] [--link LIB] [--os linux|macos|windows] [-D NAME[=VALUE]]... [-I DIR]..."
+}
+// The directory of a path (`.` for none).
+fn dir_of(path:Str)->Str{
+let p=path.replace("\\","/")
+var k=p.byte_len()
+while k>0 and p.byte_at(k-1)!=47{
+k-=1
+}
+if k==0{
+"."
+}else{
+p.byte_slice(0,k-1)
+}
+}
+// The files the header and the files it includes ask for, looked for in `dirs`.
+fn gather(text:Str,dirs:List[Str],found:List[(Str,Str)],seen:Set[Str],depth:Int)->(List[(Str,Str)],Set[Str])!fs{
+var files=found
+var done=seen
+if depth>24{
+return(files,done)
+}
+for name in cheader.includes_of(text){
+if done.contains(name){
+continue
+}
+done.insert(name)
+for d in dirs{
+match fs.read_text("{d}/{name}"){
+ok(t)=>{
+files.push((name,t))
+let sub=cheader_cli.gather(t,dirs,files,done,depth+1)
+files=sub.0
+done=sub.1
+break
+}
+err(_)=>{}
+}
+}
+}
+(files,done)
+}
+/// `siq bind` without the compiler: `FILE.h [-o OUT.sq] [--link LIB] [--os linux|macos|windows] [-D NAME[=VALUE]]... [-I DIR]...`. Writes the
+/// declarations to OUT (or the text itself to the standard output), the notes to the standard error; the status is 0, 1 when a file cannot be
+/// read or written and 2 for a wrong command line. `#include "x.h"` and `#include <x.h>` are read when `x.h` is in the header's directory or in a `-I` directory.
+pub fn cli(args:List[Str])->Int!fs!io{
+var file=""
+var out=""
+var o=cheader.options(cheader.host_os())
+var dirs:List[Str]=[]
+var k=0
+while k<args.len(){
+let a=args[k]
+if a=="-o"or a=="--out"{
+if k+1>=args.len(){
+io.eprint("error: {a} needs a file\n{cheader_cli.usage()}")
+return 2
+}
+out=args[k+1]
+k+=2
+}else if a=="--link"{
+if k+1>=args.len(){
+io.eprint("error: --link needs a library name\n{cheader_cli.usage()}")
+return 2
+}
+o.lib=args[k+1]
+k+=2
+}else if a=="--os"{
+if k+1>=args.len()or not["linux","macos","windows"].contains(args[k+1]){
+io.eprint("error: --os is linux, macos or windows\n{cheader_cli.usage()}")
+return 2
+}
+o.os=args[k+1]
+k+=2
+}else if a=="-D"or a.starts_with("-D"){
+var d=if a=="-D"{if k+1<args.len(){args[k+1]}else{""}}else{a.byte_slice(2,a.byte_len())}
+if d.is_empty(){
+io.eprint("error: -D needs NAME or NAME=VALUE\n{cheader_cli.usage()}")
+return 2
+}
+var eq=0
+while eq<d.byte_len()and d.byte_at(eq)!=61{
+eq+=1
+}
+if eq>=d.byte_len(){
+o.defines.push((d,"1"))
+}else{
+o.defines.push((d.byte_slice(0,eq),d.byte_slice(eq+1,d.byte_len())))
+}
+k+=if a=="-D"{2}else{1}
+}else if a=="-I"or a.starts_with("-I"){
+let d=if a=="-I"{if k+1<args.len(){args[k+1]}else{""}}else{a.byte_slice(2,a.byte_len())}
+if d.is_empty(){
+io.eprint("error: -I needs a directory\n{cheader_cli.usage()}")
+return 2
+}
+dirs.push(d.replace("\\","/"))
+k+=if a=="-I"{2}else{1}
+}else if a.starts_with("-"){
+io.eprint("error: unknown option `{a}`\n{cheader_cli.usage()}")
+return 2
+}else if file.is_empty(){
+file=a
+k+=1
+}else{
+io.eprint("error: one header at a time (`{file}` and `{a}`)\n{cheader_cli.usage()}")
+return 2
+}
+}
+if file.is_empty(){
+io.eprint(cheader_cli.usage())
+return 2
+}
+let text=match fs.read_text(file){
+ok(t)=>t
+err(_)=>{
+io.eprint("error: cannot read `{file}`")
+return 1
+}
+}
+var all:List[Str]=[cheader_cli.dir_of(file)]
+for d in dirs{
+all.push(d)
+}
+let seen:Set[Str]=Set.new()
+let g=cheader_cli.gather(text,all,[],seen,0)
+o.includes=g.0
+var shown=file.replace("\\","/")
+var s=shown.byte_len()
+while s>0 and shown.byte_at(s-1)!=47{
+s-=1
+}
+o.name="`{shown.byte_slice(s,shown.byte_len())}`"
+let r=cheader.bindings(text,o)
+if out.is_empty(){
+io.write(r.text)
+}else{
+match fs.write_text(out,r.text){
+ok(_)=>{}
+err(_)=>{
+io.eprint("error: cannot write `{out}`")
+return 1
+}
+}
+}
+for n in r.notes{
+io.eprint("{if n.file.is_empty(){shown}else{n.file}}:{n.line}: {n.text}")
+}
+io.eprint("{shown}: {r.functions} functions, {r.types} types, {r.constants} constants, {r.skipped} declarations skipped{if out.is_empty(){""}else{" (written to {out})"}}")
+0
+}
