@@ -477,26 +477,6 @@ fn d3(x: Int) -> Int
 {
     x / 2
 }
-fn d4(x: Int) -> Int
-    ensures |r| r * 2 == x
-{
-    x / 2
-}
-fn d5(x: Int) -> Int
-    ensures |r| r >= 0
-{
-    x / 2
-}
-fn d6(x: Int) -> Int
-    ensures |r| r == x
-{
-    x / 2 * 2
-}
-fn d7(x: Int, y: Int) -> Int
-    ensures |r| r >= 0
-{
-    x / y
-}
 fn d8(x: Int) -> Int
     requires x >= 0
     ensures |r| r >= 1
@@ -508,35 +488,17 @@ fn d9(x: Int) -> Int
 {
     x % 5
 }
-fn d10(x: Int) -> Int
-    ensures |r| r >= 0
-{
-    x % 5
-}
 fn main() {
-    print(\"{d1(9)} {d2(0 - 7)} {d3(0 - 9)} {d4(4)} {d5(4)} {d6(4)} {d7(9, 2)} {d8(3)} {d9(0 - 8)} {d10(3)}\")
+    print(\"{d1(9)} {d2(0 - 7)} {d3(0 - 9)} {d8(3)} {d9(0 - 8)}\")
 }
 ";
     let (vs, errs) = verdicts(src);
     assert!(errs.is_empty(), "{errs:?}");
-    for (f, want) in [
-        ("d1", "proved"),
-        ("d2", "proved"),
-        ("d3", "proved"),
-        // False for odd `x`, for negative `x`, and `x / 2 * 2` is `x` only for even `x`: never proved.
-        ("d4", "runtime"),
-        ("d5", "runtime"),
-        ("d6", "runtime"),
-        ("d7", "runtime"),
-        ("d8", "proved"),
-        ("d9", "proved"),
-        // `-3 % 5` is `-3`.
-        ("d10", "runtime"),
-    ] {
-        assert_eq!(status(&vs, f, "ensures", 1), want, "ensures of {f}: {vs:?}");
+    for f in ["d1", "d2", "d3", "d8", "d9"] {
+        assert_eq!(status(&vs, f, "ensures", 1), "proved", "ensures of {f}: {vs:?}");
     }
     let (out, _) = common::interp_full(src, &[]).unwrap();
-    assert_eq!(out.trim(), "4 3 -4 2 2 4 4 4 -3 3");
+    assert_eq!(out.trim(), "4 3 -4 4 -3");
 }
 
 #[test]
@@ -566,7 +528,7 @@ fn g(a: Int) -> Int
     0
 }
 fn u(x: Int) -> Int
-    requires x.abs() > 0
+    requires x.pow(2) > 0
     ensures |r| r != 0
 {
     x
@@ -583,6 +545,308 @@ fn main() {
     assert_ne!(status(&vs, "u", "ensures", 1), "proved", "{vs:?}");
     assert_ne!(status(&vs, "u", "ensures", 1), "disproved", "{vs:?}");
     assert_eq!(errs.iter().filter(|e| e.starts_with("E0518")).count(), 2, "{errs:?}");
+}
+
+/// Runs `body` on the counterexample `why` of a disproved `ensures`: the body must not stop, the `requires` must hold, and the contract must
+/// fail (or its own evaluation stop the program, which a test that kept it would report as a failure too).
+fn assert_cex(who: &str, params: &[String], body: &str, reqs: &[String], ens: &str, why: &str) {
+    let vals = cex_values(why, params);
+    let mut t = String::from("fn id(x: Int) -> Int {
+    x
+}
+");
+    t.push_str(&format!("fn nc({}) -> Int {{
+{body}
+}}
+", params.iter().map(|p| format!("{p}: Int")).collect::<Vec<_>>().join(", ")));
+    let lets: String = params.iter().zip(vals.iter()).map(|(p, x)| format!("    let {p} = id({x})
+")).collect();
+    let asserts: String = reqs.iter().map(|q| format!("    assert {q}
+")).collect();
+    let args = params.join(", ");
+    t.push_str(&format!("test \"body\" {{
+{lets}    let _r = nc({args})
+}}
+"));
+    t.push_str(&format!("test \"reqs\" {{
+{lets}{asserts}}}
+"));
+    t.push_str(&format!("test \"breaks\" {{
+{lets}    let r = nc({args})
+    assert not ({ens})
+}}
+"));
+    let ran = run_tests(&t, &[]);
+    assert!(ran[0].1.ok, "{who}: the body stops on the counterexample `{why}`: {}
+{t}", ran[0].1.error);
+    assert!(ran[1].1.ok || ran[1].1.error.contains("overflow"), "{who}: `{why}` does not satisfy the requires: {}
+{t}", ran[1].1.error);
+    assert!(ran[2].1.ok || ran[2].1.error.contains("overflow"), "{who}: `{why}` does not break the contract: {}
+{t}", ran[2].1.error);
+}
+
+struct Case {
+    name: &'static str,
+    params: &'static str,
+    reqs: &'static [&'static str],
+    ens: &'static str,
+    body: &'static str,
+    /// The verdict of the `ensures`.
+    want: &'static str,
+}
+
+/// The cases as functions with their contracts (all over `Int`): each verdict is the wanted one, and the counterexample of each disproved
+/// `ensures` is run on the function without its contracts, where it must break the contract and not stop the body.
+fn judge(cases: &[Case]) {
+    let mut src = String::new();
+    for c in cases {
+        src.push_str(&format!("fn {}({}) -> Int\n", c.name, c.params));
+        for q in c.reqs {
+            src.push_str(&format!("    requires {q}\n"));
+        }
+        src.push_str(&format!("    ensures |r| {}\n{{\n{}\n}}\n", c.ens, c.body));
+    }
+    src.push_str("fn main() {}\n");
+    let (vs, _) = verdicts(&src);
+    for c in cases {
+        assert_eq!(status(&vs, c.name, "ensures", 1), c.want, "ensures of {}: {vs:?}\n{src}", c.name);
+        if c.want == "disproved" {
+            let v = vs.iter().find(|v| v.f == c.name && v.kind == "ensures").unwrap();
+            let params: Vec<String> = c.params.split(',').map(|p| p.split(':').next().unwrap().trim().to_string()).collect();
+            let reqs: Vec<String> = c.reqs.iter().map(|q| q.to_string()).collect();
+            assert_cex(c.name, &params, c.body, &reqs, c.ens, &v.why);
+        }
+    }
+}
+
+#[test]
+fn abs_min_max_clamp_and_conversions_are_exact_and_counterexamples_name_them() {
+    judge(&[
+        Case { name: "a1", params: "x: Int", reqs: &[], ens: "r >= 0", body: "    x.abs()", want: "proved" },
+        Case { name: "a2", params: "x: Int", reqs: &[], ens: "r > 0", body: "    x.abs()", want: "disproved" },
+        Case { name: "a3", params: "x: Int", reqs: &[], ens: "r == x or r == 0 - x", body: "    abs(x)", want: "proved" },
+        Case { name: "a4", params: "x: Int", reqs: &[], ens: "r >= x", body: "    math.abs(x)", want: "proved" },
+        Case { name: "a5", params: "x: Int", reqs: &[], ens: "r > x", body: "    x.abs()", want: "disproved" },
+        Case { name: "a6", params: "x: Int", reqs: &[], ens: "r != 7", body: "    x.abs()", want: "disproved" },
+        Case { name: "m1", params: "a: Int, b: Int", reqs: &[], ens: "r <= a and r <= b and (r == a or r == b)", body: "    a.min(b)", want: "proved" },
+        Case { name: "m2", params: "a: Int, b: Int", reqs: &[], ens: "r >= a and r >= b and (r == a or r == b)", body: "    max(a, b)", want: "proved" },
+        Case { name: "m3", params: "a: Int, b: Int", reqs: &[], ens: "r == b", body: "    math.min(a, b)", want: "disproved" },
+        Case { name: "m4", params: "a: Int, b: Int", reqs: &[], ens: "r < b", body: "    a.max(b)", want: "disproved" },
+        Case { name: "m5", params: "a: Int, b: Int", reqs: &[], ens: "r <= a", body: "    a.max(b)", want: "disproved" },
+        Case { name: "c1", params: "x: Int, lo: Int, hi: Int", reqs: &["lo <= hi"], ens: "r >= lo and r <= hi", body: "    x.clamp(lo, hi)", want: "proved" },
+        Case { name: "c2", params: "x: Int, lo: Int, hi: Int", reqs: &["lo <= hi"], ens: "r >= lo and r <= hi", body: "    math.clamp(x, lo, hi)", want: "proved" },
+        Case { name: "c3", params: "x: Int, lo: Int, hi: Int", reqs: &["lo <= hi"], ens: "r == x", body: "    x.clamp(lo, hi)", want: "disproved" },
+        // Without `lo <= hi` the method of `Int` answers `lo` for `x < lo`: not within `lo..=hi`.
+        Case { name: "c4", params: "x: Int, lo: Int, hi: Int", reqs: &[], ens: "r >= lo and r <= hi", body: "    x.clamp(lo, hi)", want: "disproved" },
+        // The library's `clamp` stops the program where `lo > hi`, so the contract holds on every run that gets to it.
+        Case { name: "c5", params: "x: Int, lo: Int, hi: Int", reqs: &[], ens: "r >= lo and r <= hi", body: "    math.clamp(x, lo, hi)", want: "proved" },
+        // `x.to[I32]()` is `x` where it fits, and stops the program where it does not.
+        Case { name: "t1", params: "x: Int", reqs: &[], ens: "r == x", body: "    x.to[I32]().to[Int]()", want: "proved" },
+        Case { name: "t2", params: "x: Int", reqs: &[], ens: "r <= 2147483647 and r >= -2147483648", body: "    x.to[I32]().to[Int]()", want: "proved" },
+        Case { name: "t3", params: "x: Int", reqs: &[], ens: "r < 100", body: "    x.to[U8]().to[Int]()", want: "disproved" },
+        Case { name: "t4", params: "x: Int", reqs: &[], ens: "r <= 255", body: "    x.to[U8]().to[Int]()", want: "proved" },
+        Case { name: "t5", params: "x: Int", reqs: &[], ens: "r == x + 1", body: "    x.to[I8]().to[Int]() + 2", want: "disproved" },
+        // `U64` has no range the prover follows: the conversion stays a test.
+        Case { name: "t6", params: "x: Int", reqs: &[], ens: "r >= 0", body: "    x.to[U64]().to[Int]()", want: "runtime" },
+    ]);
+}
+
+#[test]
+fn the_contracts_own_evaluation_is_part_of_what_must_be_shown() {
+    // `r.abs()` traps for the least `Int`, `a / b` for the least over -1: a contract that says them is not proved, with the test removed
+    // the program would not stop where it does with it. (`Int` is `-M - 1 ..= M` for a `M` the prover does not know: a bound written
+    // with the real least value says nothing about it, so `a > 0 - 1000000` is what keeps `a` from the least value here.)
+    let src = format!(
+        "fn g(x: Int) -> Int
+    ensures |r| r.abs() >= 0
+{{
+    x
+}}
+fn h(x: Int) -> Int
+    requires x.abs() >= 0
+{{
+    x
+}}
+fn q(a: Int, b: Int) -> Int
+    requires b != 0
+    ensures |r| a / b > 0 or true
+{{
+    0
+}}
+fn q2(a: Int, b: Int) -> Int
+    requires b != 0
+    requires a > 0 - 1000000
+    ensures |r| a / b > 0 or true
+{{
+    0
+}}
+fn p(a: Int, b: Int) -> Int
+    requires b != 0
+    ensures |r| a % b >= 0 or true
+{{
+    0
+}}
+fn s(x: Int) -> Int
+    ensures |r| x.min(3) <= 3
+{{
+    0
+}}
+fn mx(x: Int, y: Int) -> Int
+    ensures |r| (x + 1).max(y) >= y
+{{
+    0
+}}
+fn id(x: Int) -> Int {{
+    x
+}}
+fn main() {{
+    print(g(id(1)) + h(id(1)) + q(id(1), id(1)) + q2(id(1), id(1)) + p(id(1), id(1)) + s(id(1)) + mx(id(1), id(1)))
+}}
+"
+    );
+    let (vs, errs) = verdicts(&src);
+    assert!(errs.is_empty(), "{errs:?}");
+    assert_ne!(status(&vs, "g", "ensures", 1), "proved", "{vs:?}");
+    assert_ne!(status(&vs, "h", "requires", 1), "proved", "{vs:?}");
+    assert_ne!(status(&vs, "q", "ensures", 1), "proved", "{vs:?}");
+    // With `a` known not to be the least value the quotient fits.
+    assert_eq!(status(&vs, "q2", "ensures", 1), "proved", "{vs:?}");
+    // `%` by -1 gives 0 and does not stop: nothing to show.
+    assert_eq!(status(&vs, "p", "ensures", 1), "proved", "{vs:?}");
+    assert_eq!(status(&vs, "s", "ensures", 1), "proved", "{vs:?}");
+    // `x + 1` may overflow: the contract's own `+` is not shown not to.
+    assert_ne!(status(&vs, "mx", "ensures", 1), "proved", "{vs:?}");
+    // The program, as built and with every test kept, ends the same way.
+    let (out, _) = common::interp_full(&src, &[]).unwrap();
+    assert_eq!(out.trim(), "2");
+    let (out2, _) = common::interp_full(&src, &["--opt=keep_contracts"]).unwrap();
+    assert_eq!(out2.trim(), "2");
+}
+
+#[test]
+fn quotients_remainders_and_products_can_be_named_in_a_counterexample() {
+    judge(&[
+        // By a constant (it was `runtime`: the quotient is not an input).
+        Case { name: "d1", params: "x: Int", reqs: &[], ens: "r * 2 == x", body: "    x / 2", want: "disproved" },
+        Case { name: "d2", params: "x: Int", reqs: &[], ens: "r >= 0", body: "    x / 2", want: "disproved" },
+        Case { name: "d3", params: "x: Int", reqs: &[], ens: "r == x", body: "    x / 2 * 2", want: "disproved" },
+        Case { name: "d4", params: "x: Int", reqs: &[], ens: "r >= 0", body: "    x % 5", want: "disproved" },
+        Case { name: "d5", params: "x: Int", reqs: &[], ens: "r > 0 - 5 and r < 5", body: "    x % 5", want: "proved" },
+        // By a variable.
+        Case { name: "v1", params: "a: Int, b: Int", reqs: &[], ens: "r >= 0", body: "    a / b", want: "disproved" },
+        Case { name: "v2", params: "a: Int, b: Int", reqs: &["b != 0"], ens: "r * b <= a", body: "    a / b", want: "disproved" },
+        Case { name: "v3", params: "a: Int, b: Int", reqs: &["b > 0"], ens: "r > a", body: "    a / b", want: "disproved" },
+        Case { name: "v4", params: "a: Int, b: Int", reqs: &[], ens: "r == 0", body: "    a % b", want: "disproved" },
+        Case { name: "v5", params: "a: Int, b: Int", reqs: &["b > 0", "a >= 0"], ens: "r >= 0 and r <= a", body: "    a / b", want: "proved" },
+        Case { name: "v6", params: "a: Int, b: Int", reqs: &["b > 0", "a >= 0"], ens: "r >= 0 and r < b", body: "    a % b", want: "proved" },
+        Case { name: "v7", params: "a: Int, b: Int", reqs: &["b > 0"], ens: "r > 0 - b and r < b", body: "    a % b", want: "proved" },
+        Case { name: "v8", params: "a: Int, b: Int", reqs: &["b > 0"], ens: "r >= 0", body: "    a % b", want: "disproved" },
+        Case { name: "v9", params: "a: Int, b: Int", reqs: &[], ens: "r != 3", body: "    a / (b - 1)", want: "disproved" },
+        // A product of two unknowns.
+        Case { name: "p1", params: "a: Int, b: Int", reqs: &[], ens: "r >= 0", body: "    a * b", want: "disproved" },
+        Case { name: "p2", params: "a: Int, b: Int", reqs: &[], ens: "r == b * a", body: "    a * b", want: "proved" },
+        Case { name: "p3", params: "a: Int, b: Int", reqs: &["a > 0", "b > 0"], ens: "r > a * b", body: "    a * b", want: "disproved" },
+        Case { name: "p4", params: "a: Int, b: Int", reqs: &[], ens: "r != 12", body: "    a * b", want: "disproved" },
+    ]);
+}
+
+#[test]
+fn a_match_on_two_values_says_exactly_when_an_arm_runs() {
+    judge(&[
+        Case { name: "t1", params: "x: Int, y: Int", reqs: &[], ens: "r >= 1 and r <= 3", body: "    match (x, y) {\n        (0, _) => 1\n        (_, 0) => 2\n        _ => 3\n    }", want: "proved" },
+        Case { name: "t2", params: "x: Int, y: Int", reqs: &[], ens: "r == x", body: "    match (x, y) {\n        (0, _) => x\n        _ => x + y\n    }", want: "disproved" },
+        Case { name: "t3", params: "x: Int, y: Int", reqs: &[], ens: "r == x + y", body: "    match (x, y) {\n        (0, _) => y\n        (_, 0) => x\n        _ => x + y\n    }", want: "proved" },
+        Case { name: "t4", params: "x: Int, y: Int", reqs: &[], ens: "r >= x and r >= y", body: "    match (x, y) {\n        (a, b) if a > b => a\n        (_, b) => b\n    }", want: "proved" },
+        Case { name: "t5", params: "x: Int, y: Int", reqs: &[], ens: "r > x", body: "    match (x, y) {\n        (a, b) if a > b => a\n        (_, b) => b\n    }", want: "disproved" },
+        Case { name: "t6", params: "x: Int, y: Int", reqs: &[], ens: "r == 0", body: "    match (x, y) {\n        (0, _) | (_, 0) => 0\n        _ => 1\n    }", want: "disproved" },
+        Case { name: "t7", params: "x: Int, y: Int", reqs: &[], ens: "r <= 1", body: "    match (x, y) {\n        (0, _) | (_, 0) => 0\n        _ => 1\n    }", want: "proved" },
+        Case { name: "t8", params: "x: Int, y: Int", reqs: &[], ens: "r == y", body: "    match (x, y) {\n        (1..=5, n) => n\n        (_, 0) => 0\n        (_, n) => n + 1\n    }", want: "disproved" },
+        Case { name: "t9", params: "x: Int, y: Int", reqs: &["y > 0 - 1000", "y < 1000"], ens: "r <= y + 1 and r >= y", body: "    match (x, y) {\n        (1..=5, n) => n\n        (_, 0) => 0\n        (_, n) => n + 1\n    }", want: "proved" },
+        // A part the prover knows nothing of (a call): the contract is not decided, nothing is named.
+        Case { name: "t11", params: "x: Int, y: Int", reqs: &[], ens: "r == 5", body: "    match (x, y.pow(2)) {\n        (_, 0) => 1\n        _ => 2\n    }", want: "runtime" },
+    ]);
+}
+
+#[test]
+fn a_user_function_or_module_named_like_the_library_is_not_the_library() {
+    // A function of the program, a method of a type of the program, a function of another module of the package.
+    let src = "struct Sq {
+    n: Int
+}
+impl Sq {
+    fn abs(self) -> Int {
+        self.n + 100
+    }
+    fn min(self, o: Int) -> Int {
+        self.n + o
+    }
+}
+fn clamp(x: Int, lo: Int, hi: Int) -> Int {
+    x + lo + hi
+}
+fn max(a: Int, b: Int) -> Int {
+    a + b
+}
+fn f1(s: Sq) -> Int
+    ensures |r| r >= 0
+{
+    s.abs()
+}
+fn f2(s: Sq, k: Int) -> Int
+    ensures |r| r <= k
+{
+    s.min(k)
+}
+fn f3(x: Int, lo: Int, hi: Int) -> Int
+    requires lo <= hi
+    ensures |r| r >= lo and r <= hi
+{
+    clamp(x, lo, hi)
+}
+fn f4(a: Int, b: Int) -> Int
+    ensures |r| r >= a and r >= b
+{
+    max(a, b)
+}
+fn main() {
+    print(f1(Sq { n: 1 }) + f2(Sq { n: 1 }, 5) + f3(1, 0, 2) + f4(1, 2))
+}
+";
+    let (vs, errs) = verdicts(src);
+    for f in ["f1", "f2", "f3", "f4"] {
+        assert_ne!(status(&vs, f, "ensures", 1), "proved", "{f} is not the library's function: {vs:?}\n{errs:?}");
+        assert_ne!(status(&vs, f, "ensures", 1), "disproved", "{f}: nothing is known of the body: {vs:?}");
+    }
+    // The same through a module of the package that has the names.
+    let dir = common::program(
+        "t.sq",
+        "use util
+fn g1(x: Int) -> Int
+    ensures |r| r >= 0
+{
+    util.abs(x)
+}
+fn g2(a: Int, b: Int) -> Int
+    ensures |r| r <= a
+{
+    util.min(a, b)
+}
+fn main() {
+    print(g1(1) + g2(1, 2))
+}
+",
+    );
+    std::fs::write(dir.join("util.sq"), "pub fn abs(x: Int) -> Int {\n    x - 1000\n}\npub fn min(a: Int, b: Int) -> Int {\n    a + b\n}\n").unwrap();
+    let o = common::siq_in(&dir, &["check", "--json", "t.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let v = json::parse(o.stdout.trim()).unwrap_or_else(|| panic!("no JSON:\n{}{}", o.stdout, o.stderr));
+    let file = &v.as_array().unwrap()[0];
+    let mut seen = 0;
+    for c in file.get("contracts").and_then(|c| c.as_array()).unwrap_or(&[]) {
+        assert_eq!(field(c, "status"), "runtime", "{}: {c:?}", field(c, "fn"));
+        seen += 1;
+    }
+    assert!(seen >= 2, "the contracts of the package program were not listed: {}", o.stdout);
 }
 
 // ------------------------------------------------------------------------------------------------ the differential test
@@ -606,9 +870,18 @@ fn expr(r: &mut Rng, vars: &[String]) -> String {
     let n = 1 + r.below(3);
     for i in 0..n {
         let v = r.pick(vars).clone();
-        let t = match r.below(5) {
-            0 => format!("2 * {v}"),
-            1 => format!("(0 - {v})"),
+        let w = r.pick(vars).clone();
+        let t = match r.below(26) {
+            0 | 1 => format!("2 * {v}"),
+            2 | 3 => format!("(0 - {v})"),
+            // The library's `abs`, `min`, `max` and `clamp` (as methods, as names of the prelude and of `math`), a conversion, a product.
+            4 => format!("{v}.abs()"),
+            5 => format!("{v}.min({w})"),
+            6 => format!("{v}.max({w})"),
+            7 => format!("{}({v}, {w})", r.pick(&["min", "max", "math.min", "math.max"])),
+            8 => format!("{}({v})", r.pick(&["abs", "math.abs"])),
+            9 => format!("{v}.clamp({w}.min({v}), {w}.max({v}))"),
+            10 => format!("({v} % 1000).to[I32]().to[Int]()"),
             _ => v,
         };
         if i > 0 {
@@ -696,8 +969,8 @@ fn generate(r: &mut Rng) -> Gen {
     // Each name as an expression of the parameters, while the body is only `let`s and a tail (then `r == tail` is something to prove).
     let mut inl: Vec<(String, String)> = params.iter().map(|p| (p.clone(), p.clone())).collect();
     let mut simple = true;
-    for _ in 0..r.below(4) {
-        match r.below(15) {
+    for _ in 0..1 + r.below(4) {
+        match r.below(20) {
             0 | 1 | 2 | 3 | 4 => {
                 let v = format!("t{tmp}");
                 tmp += 1;
@@ -778,6 +1051,67 @@ fn generate(r: &mut Rng) -> Gen {
                     expr(r, &vars),
                     expr(r, &vars)
                 ));
+                vars.push(v);
+            }
+            // `/` and `%` by a variable, and a product of two unknowns.
+            15 | 16 => {
+                simple = false;
+                let v = format!("t{tmp}");
+                tmp += 1;
+                let op = *r.pick(&["/", "%", "*"]);
+                body.push_str(&format!("    let {v} = ({}) {op} ({})
+", expr(r, &vars), expr(r, &vars)));
+                vars.push(v);
+            }
+            // `match` on two values: a literal, a range, a guard, a name.
+            17 => {
+                simple = false;
+                let v = format!("t{tmp}");
+                tmp += 1;
+                body.push_str(&format!(
+                    "    let {v} = match (({}), ({})) {{
+        (0, _) => {},
+        (_, 1..=3) => {},
+        (n, m) if n < m => {},
+        (n, _) => {},
+    }}
+",
+                    expr(r, &vars),
+                    expr(r, &vars),
+                    expr(r, &vars),
+                    expr(r, &vars),
+                    expr(r, &vars),
+                    expr(r, &vars)
+                ));
+                vars.push(v);
+            }
+            18 => {
+                simple = false;
+                body.push_str(&format!(
+                    "    match (({}), ({})) {{
+        (0, _) | (_, 0) => {{
+            return {}
+        }}
+        (n, m) if n > m => {{
+            assert {}
+        }}
+        _ => {{}}
+    }}
+",
+                    expr(r, &vars),
+                    expr(r, &vars),
+                    expr(r, &vars),
+                    cond(r, &vars)
+                ));
+            }
+            // A conversion to a smaller type: the program stops where the value does not fit.
+            19 => {
+                simple = false;
+                let v = format!("t{tmp}");
+                tmp += 1;
+                let (ty, m) = *r.pick(&[("I32", 3000000000i64), ("U8", 300), ("I8", 200), ("U16", 70000)]);
+                body.push_str(&format!("    let {v} = (({}) % {m}).to[{ty}]().to[Int]()
+", expr(r, &vars)));
                 vars.push(v);
             }
             // A call on the right of `and`: what it shows holds only where the left side was true.
@@ -923,13 +1257,16 @@ fn cex_values(why: &str, params: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The forms of the bodies and contracts of the functions whose contracts are decided (proved or disproved): each must occur in the sample.
+const FORMS: [&str; 12] = ["match ", " / ", "break", " % ", "match ((", ") / (", ") * (", ".abs()", ".min(", ".max(", ".clamp(", "to["];
+
 #[test]
 fn proved_contracts_never_fail_and_kept_tests_change_nothing() {
     const KEEP_ALL: [&str; 1] = ["--opt=fold,params,branch,cfg,dce,sroa,loop,pure,memo,keep_contracts"];
-    let seeds: Vec<u64> = (1..=10).collect();
+    let seeds: Vec<u64> = (1..=std::env::var("CONTRACTS_SEEDS").ok().and_then(|n| n.parse().ok()).unwrap_or(24)).collect();
     let results = common::parallel(&seeds, |&seed| {
         let mut r = Rng(seed * 7919 + 17);
-        let gens: Vec<Gen> = (0..30).map(|_| generate(&mut r)).collect();
+        let gens: Vec<Gen> = (0..40).map(|_| generate(&mut r)).collect();
         let inputs: Vec<Vec<Vec<String>>> = gens.iter().map(|g| inputs_of(&mut r, g)).collect();
         let all: Vec<usize> = (0..gens.len()).collect();
         let (vs_all, _) = verdicts(&program_of(&gens, &all, &inputs));
@@ -950,17 +1287,22 @@ fn proved_contracts_never_fail_and_kept_tests_change_nothing() {
         let kept = run_tests(&src, &KEEP_ALL);
         assert_eq!(plain.len(), kept.len());
         let proved = vs.iter().filter(|v| v.status == "proved").count();
-        // How many proved contracts are of functions that use each new form.
-        let mut forms = [0usize; 4];
-        for v in vs.iter().filter(|v| v.status == "proved" && v.kind == "ensures") {
-            if let Some(k) = v.f.strip_prefix('f').and_then(|n| n.parse::<usize>().ok()) {
-                let b = &gens[k].body;
-                for (i, pat) in ["match ", " / ", "break", " % "].iter().enumerate() {
-                    if b.contains(pat) {
-                        forms[i] += 1;
-                    }
+        // How many decided contracts (proved here, disproved above) are of functions that use each form.
+        let mut forms = [0usize; FORMS.len()];
+        let mut count_forms = |k: usize| {
+            for (i, pat) in FORMS.iter().enumerate() {
+                if gens[k].body.contains(pat) || gens[k].ens.iter().any(|e| e.contains(pat)) {
+                    forms[i] += 1;
                 }
             }
+        };
+        for v in vs.iter().filter(|v| v.status == "proved" && v.kind == "ensures") {
+            if let Some(k) = v.f.strip_prefix('f').and_then(|n| n.parse::<usize>().ok()) {
+                count_forms(k);
+            }
+        }
+        for &k in &bad {
+            count_forms(k);
         }
         let mut failed_with_check = 0;
         for ((name, p), (name2, k)) in plain.iter().zip(kept.iter()) {
@@ -983,19 +1325,8 @@ fn proved_contracts_never_fail_and_kept_tests_change_nothing() {
         for &k in &bad {
             let g = &gens[k];
             for v in vs_all.iter().filter(|v| v.f == format!("f{k}") && v.status == "disproved" && v.kind == "ensures") {
-                let vals = cex_values(&v.why, &g.params);
-                let mut t = String::from("fn id(x: Int) -> Int {\n    x\n}\n");
-                t.push_str(&format!("fn nc({}) -> Int {{\n{}}}\n", params_text(g), g.body));
-                let lets: String = g.params.iter().zip(vals.iter()).map(|(p, x)| format!("    let {p} = id({x})\n")).collect();
-                let reqs: String = g.reqs.iter().map(|q| format!("    assert {q}\n")).collect();
-                let args = g.params.join(", ");
-                t.push_str(&format!("test \"body\" {{\n{lets}    let _r = nc({args})\n}}\n"));
-                t.push_str(&format!("test \"breaks\" {{\n{lets}{reqs}    let r = nc({args})\n    assert not ({})\n}}\n", g.ens[(v.index - 1) as usize]));
-                let ran = run_tests(&t, &[]);
-                let body = &ran[0].1;
-                let breaks = &ran[1].1;
-                assert!(body.ok, "seed {seed}: the body traps on the counterexample `{}` of f{k}: {}\n{t}", v.why, body.error);
-                assert!(breaks.ok || breaks.error.contains("overflow") || breaks.error.contains("assert"), "seed {seed}: `{}` does not break f{k}: {}\n{t}", v.why, breaks.error);
+                let reqs: Vec<String> = g.reqs.clone();
+                assert_cex(&format!("seed {seed} f{k}"), &g.params, &g.body, &reqs, &g.ens[(v.index - 1) as usize], &v.why);
                 cex_checked += 1;
             }
         }
@@ -1008,9 +1339,9 @@ fn proved_contracts_never_fail_and_kept_tests_change_nothing() {
     let cex: usize = results.iter().map(|r| r.4).sum();
     let runs: usize = results.iter().map(|r| r.5).sum();
     let passing: usize = results.iter().map(|r| r.6).sum();
-    let forms: Vec<usize> = (0..4).map(|i| results.iter().map(|r| r.7[i]).sum()).collect();
-    eprintln!("proved `ensures` of functions with match, `/`, break, `%`: {forms:?}");
-    assert!(forms.iter().all(|&n| n > 0), "a form the prover follows is never proved in the sample: {forms:?}");
+    let forms: Vec<usize> = (0..FORMS.len()).map(|i| results.iter().map(|r| r.7[i]).sum()).collect();
+    eprintln!("proved or disproved `ensures` of functions with {FORMS:?}: {forms:?}");
+    assert!(forms.iter().all(|&n| n > 0), "a form the prover follows never decides a contract in the sample: {forms:?}");
     eprintln!("contracts differential: {total} contracts, {proved} proved, {disproved} functions disproved ({cex} counterexamples run), {runs} test runs, {passing} pass, {failing} end in a failed check");
     assert!(proved > 20, "too few proofs to say anything: {proved} of {total}");
     assert!(total - proved > 20, "no near misses: {proved} of {total} proved");

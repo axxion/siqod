@@ -6,8 +6,9 @@
 // reaches it: it is `proved`, and the code the compiler writes has no test for it. A contract the facts allow to fail, for integers the
 // prover can name, is `disproved` and comes with those integers. Anything else stays what it is today, a test at run time.
 //
-// Why it is sound: every step either states what the code does exactly or says less (a call, a field or a product the prover cannot
-// follow is a fresh unknown of its type); a body with a closure, `loop`, `defer` or anything else the prover does not read (the jumps it
+// Why it is sound: every step either states what the code does exactly or says less (a call or a field the prover cannot follow is a
+// fresh unknown of its type; a product, a quotient, `abs`, `min`, `max` and `clamp` are unknowns that are exactly a function of others, so
+// that integers chosen for the inputs fix them, and a counterexample can have them); a body with a closure, `loop`, `defer` or anything else the prover does not read (the jumps it
 // reads: `if`, `match`, `?`, `return`, and `break`/`continue` in a `for` or `while`, each a path of its own) is not analysed at all.
 // What it could not write down (a `requires` it does not read, a variant it cannot tell, a `?`) makes the verdict `runtime` at most:
 // with fewer facts than the program has, the integers it finds may never reach the contract. Integer overflow stops the program, so a
@@ -683,6 +684,15 @@ _=>{}
 out
 }
 // ------------------------------------------------------------------------------------------------ the prover
+// An unknown that is a function of others: once integers are chosen for those, its value is known exactly, so it may be part of the
+// integers named for a counterexample. `op`: 1 `a / b`, 2 `a % b`, 3 `a * b`, 4 `abs a`, 5 `min a b`, 6 `max a b`, 7 `a` limited to `b ..= c`.
+// The facts that say what it is (when they are linear) are among the facts of the path, as for any unknown.
+struct Def{
+op:Int
+a:Lin
+b:Lin
+c:Lin
+}
 struct P{
 ck:typeck.Ck
 local_at:Map[Int,Int]
@@ -718,6 +728,8 @@ exits:List[St]
 // True once a fact of the program (a `requires` of the function or of a callee, an `ensures` assumed) was left out because the prover cannot
 // write it down: the facts are then fewer than the program's, so no integers can be named as breaking a contract.
 weak:Bool
+// The unknowns that are functions of others (see `Def`), by variable.
+defs:Map[Int,Def]
 }
 // What the analysis of one function leaves: the verdicts of its own contracts, and what its calls showed about the contracts of others.
 struct FnOut{
@@ -853,9 +865,17 @@ some(v)=>lvar(v)
 none=>{
 let v=self.fresh("?",2,false)
 let _p=self.atoms.insert(key,v)
+let _d=self.defs.insert(v,Def{op:3,a:a,b:b,c:lconst(0)})
 lvar(v)
 }
 }
+}
+// A new unknown that is `op` of the terms (see `Def`). Its range is not a fact: where the operation does not fit the type the program
+// stops, and that must be shown by the condition under which the expression is defined, not assumed.
+fn derived(mut self,op:Int,a:Lin,b:Lin,c:Lin)->Lin{
+let v=self.fresh("?",2,false)
+let _d=self.defs.insert(v,Def{op:op,a:a,b:b,c:c})
+lvar(v)
 }
 // The value of `e` and the condition under which evaluating it does not stop the program.
 fn eval(mut self,e:ast.Expr,mut st:St)->(Val,F){
@@ -926,6 +946,10 @@ return(v.0,fand(r.1,v.1))
 }
 }
 Call{callee,args}=>{
+match self.builtin(e,callee,args,mut st){
+some(r)=>return r
+none=>{}
+}
 if not self.goal{
 match self.callee_item(callee){
 some(i)=>{
@@ -963,6 +987,147 @@ _=>{}
 _=>{}
 }
 self.opaque(e,mut st)
+}
+// Whether the method named at `f` is one of the library's `impl` blocks of an integer type (`x.abs()`, `a.min(b)`, `x.to[I32]()`).
+fn core_int_method(self,f:ast.Expr)->Bool{
+match self.ck.method_targets.get(typeck.key(f.span.lo,f.span.hi)){
+some(mt)=>{
+match mt.origin{
+OImpl(i)=>{
+let im=self.ck.cx.impls[i]
+match im.target{
+TInt(_)=>{}
+_=>return false
+}
+match self.ck.cx.items[im.item].origin{
+some(o)=>o=="core"
+none=>false
+}
+}
+_=>false
+}
+}
+none=>false
+}
+}
+// `abs`, `min`, `max`, `clamp` and `to` of the library on integers, said exactly: the answer is an unknown that is that function of the
+// operands (so it can be part of a counterexample), with the facts that say which it is; a conversion keeps the term and stops the program
+// where the value does not fit the target. `none` leaves the call to the general rule (the operands are then not looked at twice).
+fn builtin(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg],mut st:St)->Opt[(Val,F)]{
+var name=""
+var method=false
+var xs:List[ast.Expr]=[]
+match callee.kind{
+Field{base,name:n}=>{
+if(n.name=="abs"or n.name=="min"or n.name=="max"or n.name=="clamp")and self.core_int_method(callee){
+name=n.name
+method=true
+xs.push(base)
+}
+}
+Index{base:b2,..}=>{
+match b2.kind{
+Field{base,name:n}=>{
+if n.name=="to"and self.core_int_method(b2){
+name="to"
+xs.push(base)
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+if name==""{
+match self.callee_item(callee){
+some(i)=>{
+let it=self.ck.cx.items[i]
+// The library qualifies the names of the modules other than `core` and `prelude` (`math.abs`).
+let ok=match it.origin{
+some(o)=>o=="prelude"or o=="math"
+none=>false
+}
+match it.kind{
+Fn(f)=>{
+let qualified=f.name.name.starts_with("math.")
+let nm=if qualified{f.name.name[5..f.name.name.len()]}else{f.name.name}
+if ok and(qualified==(it.origin==some("math")))and(nm=="abs"or nm=="min"or nm=="max"or nm=="clamp"){
+name=nm
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+if name==""{
+return none
+}
+for a in args{
+match a.mode{
+Mut=>return none
+_=>{}
+}
+xs.push(a.expr)
+}
+let want=if name=="abs"or name=="to"{1}else if name=="clamp"{3}else{2}
+if xs.len()!=want{
+return none
+}
+let k=match self.int_kind(self.ty_of(e)){
+some(x)=>x
+none=>return none
+}
+if name=="to"{
+if self.int_kind(self.ty_of(xs[0])).is_none(){
+return none
+}
+}
+var s2=st
+var vs:List[Lin]=[]
+var d=F.FTrue
+for x in xs{
+let r=self.eval(x,mut s2)
+d=fand(d,r.1)
+match r.0{
+VI(l)=>vs.push(l)
+_=>return none
+}
+}
+st=s2
+if name=="to"{
+return some((Val.VI(vs[0]),fand(d,range_f(vs[0],k))))
+}
+if name=="abs"{
+let x=vs[0]
+let r=self.derived(4,x,lconst(0),lconst(0))
+// `-x` must fit: the one value that does not is the least `Int`.
+st.hyps.push(forr(fand(mk_le(lscale(x,-1)),mk_eq(lsub(r,x))),fand(mk_le(ladd(x,lconst(1))),mk_eq(ladd(r,x)))))
+return some((Val.VI(r),fand(d,range_f(lscale(x,-1),k))))
+}
+if name=="clamp"{
+let x=vs[0]
+let lo=vs[1]
+let hi=vs[2]
+let r=self.derived(7,x,lo,hi)
+let below=mk_le(ladd(lsub(x,lo),lconst(1)))
+let above=mk_le(ladd(lsub(hi,x),lconst(1)))
+let a1=fand(below,mk_eq(lsub(r,lo)))
+let a2=fand(fneg(below),fand(above,mk_eq(lsub(r,hi))))
+let a3=fand(fneg(below),fand(fneg(above),mk_eq(lsub(r,x))))
+st.hyps.push(forr(a1,forr(a2,a3)))
+// The library's `math.clamp` and the generic one stop the program where `lo > hi`; the method of `Int` does not.
+return some((Val.VI(r),if method{d}else{fand(d,mk_le(lsub(lo,hi)))}))
+}
+let a=vs[0]
+let b=vs[1]
+let ismin=name=="min"
+let r=self.derived(if ismin{5}else{6},a,b,lconst(0))
+// min: `b` where `b < a`, else `a`; max: `b` where `a < b`, else `a`.
+let blt=if ismin{mk_le(ladd(lsub(b,a),lconst(1)))}else{mk_le(ladd(lsub(a,b),lconst(1)))}
+st.hyps.push(forr(fand(blt,mk_eq(lsub(r,b))),fand(fneg(blt),mk_eq(lsub(r,a)))))
+some((Val.VI(r),d))
 }
 // The function a call names, when it is one the program defines (a plain name, or `module.name`).
 fn callee_item(self,callee:ast.Expr)->Opt[Int]{
@@ -1281,7 +1446,7 @@ self.havoc(id,mut st)
 r
 }
 // `a / c` and `a % c` for a constant `c >= 1` (truncating): the quotient and the remainder are unknowns with `a == c * q + r`, `0 <= r < c`
-// where `a >= 0` and `-c < r <= 0` where `a < 0`. A divisor that is not a constant leaves the result unknown, and must not be zero.
+// where `a >= 0` and `-c < r <= 0` where `a < 0`. Another divisor makes the result an unknown that is exactly that quotient (or remainder) once integers are chosen; it must not be zero.
 fn divrem(mut self,e:ast.Expr,a:(Val,F),b:(Val,F),isdiv:Bool,mut st:St)->(Val,F){
 let k=match self.int_kind(self.ty_of(e)){
 some(x)=>x
@@ -1301,6 +1466,8 @@ none=>{
 q=self.fresh("?",2,false)
 let rv=self.fresh("?",2,false)
 let _p=st.divs.insert(key,q)
+let _d1=self.defs.insert(q,Def{op:1,a:x,b:y,c:lconst(0)})
+let _d2=self.defs.insert(rv,Def{op:2,a:x,b:y,c:lconst(0)})
 let eq=mk_eq(lsub(x,ladd(lscale(lvar(q),c),lvar(rv))))
 let pos=fand(fand(mk_le(lscale(x,-1)),mk_le(lscale(lvar(rv),-1))),mk_le(lsub(lvar(rv),lconst(c-1))))
 let neg=fand(fand(mk_le(ladd(x,lconst(1))),mk_le(lsub(lconst(1-c),lvar(rv)))),mk_le(lvar(rv)))
@@ -1311,8 +1478,35 @@ st.hyps.push(range_f(lvar(q),k))
 let v=if isdiv{q}else{q+1}
 return(Val.VI(lvar(v)),fand(a.1,b.1))
 }
-let o=self.opaque(e,mut st)
-return(o.0,fand(fand(o.1,fand(a.1,b.1)),fneg(mk_eq(y))))
+// Another divisor: the result is an unknown that is exactly `x / y` (or `x % y`) once integers are chosen for them; the program stops
+// where `y` is 0 (and where the quotient does not fit).
+let l=self.derived(if isdiv{1}else{2},x,y,lconst(0))
+// For a positive divisor: the quotient is between 0 and the dividend (the other way for a negative one) and the remainder has the sign
+// of the dividend and is less than the divisor. For the others, nothing is said (three cases, to keep the number of cubes down).
+let ge1=mk_le(lsub(lconst(1),y))
+let le0=mk_le(y)
+let xnn=mk_le(lscale(x,-1))
+let xneg=mk_le(ladd(x,lconst(1)))
+let pos=fand(ge1,xnn)
+let neg=fand(ge1,xneg)
+if isdiv{
+let up=fand(pos,fand(mk_le(lscale(l,-1)),mk_le(lsub(l,x))))
+let down=fand(neg,fand(mk_le(lsub(x,l)),mk_le(l)))
+st.hyps.push(forr(le0,forr(up,down)))
+}else{
+let up=fand(pos,fand(fand(mk_le(lscale(l,-1)),mk_le(lsub(l,x))),mk_le(lsub(l,lsub(y,lconst(1))))))
+let down=fand(neg,fand(mk_le(l),mk_le(lsub(lsub(lconst(1),y),l))))
+st.hyps.push(forr(le0,forr(up,down)))
+}
+// Defined where the divisor is not 0, and (for the quotient) where it fits: the one that does not is the least value over -1 (the
+// remainder of those is 0, and does not stop the program).
+var ok=fand(a.1,b.1)
+if isdiv{
+ok=fand(ok,forr(ge1,forr(mk_le(ladd(y,lconst(2))),fand(mk_eq(ladd(y,lconst(1))),range_f(lscale(x,-1),k)))))
+}else{
+ok=fand(ok,fneg(mk_eq(y)))
+}
+return(Val.VI(l),ok)
 }
 _=>{}
 }
@@ -1560,13 +1754,45 @@ vars.push(v)
 }
 }
 }
-if vars.len()>7{
+// What an unknown that is a function of others needs is in the search too, and its value is computed, not tried.
+var j0=0
+while j0<vars.len(){
+match self.defs.get(vars[j0]){
+some(d)=>{
+for l in[d.a,d.b,d.c]{
+for v in l.vs{
+if not vars.contains(v){
+vars.push(v)
+}
+}
+}
+}
+none=>{}
+}
+j0+=1
+}
+var plain:List[Int]=[]
+var derived:List[Int]=[]
+for v in vars{
+if self.defs.contains(v){
+derived.push(v)
+}else{
+plain.push(v)
+}
+}
+if plain.len()>7 or derived.len()>16{
 return false
 }
-for v in vars{
+for v in plain{
 if self.vkind[v]==2{
 return false
 }
+}
+// The ones that are tried first, then the computed ones in the order they were made (each is made from earlier ones).
+let order=derived.sorted()
+vars=plain
+for v in order{
+vars.push(v)
 }
 var base:List[Int]=[0,1,-1,2,-2,3,-3,4,5,-5,7,10,-10,100,-100,1000,-1000]
 var cons:List[Lin]=[]
@@ -1587,7 +1813,7 @@ cs.push(b)
 }
 for l in cons{
 let k=lcoef(l,v)
-if k!=0{
+if k!=0 and k!=-9223372036854775807-1{
 for d in[-1,0,1]{
 let nc=if l.c==-9223372036854775807-1{9223372036854775807}else{-l.c}
 let q=match cadd(fdiv(nc,if k<0{-k}else{k}),d){
@@ -1597,7 +1823,7 @@ none=>0
 if not cs.contains(q){
 cs.push(q)
 }
-if not cs.contains(-q)and q!=-9223372036854775807-1{
+if q!=-9223372036854775807-1 and not cs.contains(-q){
 cs.push(-q)
 }
 }
@@ -1646,6 +1872,59 @@ parts.push("{name} = {vals[j]}")
 self.model=parts.join(", ")
 true
 }
+// The value of a term that must be exact (it has no `M`, and nothing overflowed while it was made).
+fn exact_lin(self,l:Lin,vars:List[Int],vals:List[Int])->Opt[Int]{
+if l.bad or l.vs.contains(0){
+return none
+}
+self.eval_lin(l,vars,vals)
+}
+// The value of the unknown `v` that is a function of others, from the values `vals` of the variables before it; `none` where the program
+// would stop (a zero divisor, an overflow) or the arithmetic of the prover would overflow.
+fn derive(self,v:Int,vars:List[Int],vals:List[Int])->Opt[Int]{
+let d=match self.defs.get(v){
+some(x)=>x
+none=>return none
+}
+let a=match self.exact_lin(d.a,vars,vals){
+some(x)=>x
+none=>return none
+}
+let b=match self.exact_lin(d.b,vars,vals){
+some(x)=>x
+none=>return none
+}
+let c=match self.exact_lin(d.c,vars,vals){
+some(x)=>x
+none=>return none
+}
+let least=-9223372036854775807-1
+match d.op{
+1=>{
+if b==0 or(a==least and b==-1){
+return none
+}
+some(a/b)
+}
+2=>{
+if b==0 or(a==least and b==-1){
+return none
+}
+some(a%b)
+}
+3=>cmul(a,b)
+4=>{
+if a==least{
+return none
+}
+some(if a<0{-a}else{a})
+}
+5=>some(if b<a{b}else{a})
+6=>some(if a<b{b}else{a})
+7=>some(if a<b{b}else if a>c{c}else{a})
+_=>none
+}
+}
 fn dfs(mut self,level:Int,vars:List[Int],cands:List[List[Int]],cons:List[Lin],iseq:List[Bool],at:List[Int],mut vals:List[Int])->Bool{
 // The constraints that have all their variables once `level` variables are set.
 for k in 0..cons.len(){
@@ -1667,7 +1946,14 @@ none=>return false
 if level==vars.len(){
 return true
 }
-for cand in cands[level]{
+var tries=cands[level]
+if self.defs.contains(vars[level]){
+tries=match self.derive(vars[level],vars,vals){
+some(x)=>[x]
+none=>[]
+}
+}
+for cand in tries{
 self.nodes+=1
 if self.nodes>MAXNODE{
 return false
@@ -1906,6 +2192,41 @@ ex=false
 _=>(F.FTrue,false)
 }
 }
+// `pat_cond` for a `match` on a tuple written out: its parts `vs`.
+fn tuple_cond(mut self,p:ast.Pat,vs:List[Val],st:St)->(F,Bool){
+match p.kind{
+Wild=>(F.FTrue,true)
+Bind(_)=>(F.FTrue,true)
+Tuple(ps)=>{
+if ps.len()!=vs.len(){
+return(F.FTrue,false)
+}
+var f=F.FTrue
+var ex=true
+for k in 0..ps.len(){
+let c=self.pat_cond(ps[k],vs[k],st)
+f=fand(f,c.0)
+if not c.1{
+ex=false
+}
+}
+(f,ex)
+}
+Or(alts)=>{
+var f=F.FFalse
+var ex=true
+for q in alts{
+let c=self.tuple_cond(q,vs,st)
+f=forr(f,c.0)
+if not c.1{
+ex=false
+}
+}
+(f,ex)
+}
+_=>(F.FTrue,false)
+}
+}
 // The statements an arm runs: its block, or its expression (bound to the `let` or `var` when the `match` is a value).
 fn arm_stmts(self,body:ast.Expr,value:Bool,pat:ast.Pat,ty:Opt[ast.Type],s:ast.Stmt,name:Opt[ast.Ident])->Opt[List[ast.Stmt]]{
 match body.kind{
@@ -1929,7 +2250,21 @@ none=>some([ast.Stmt{kind:ast.StmtKind.Let{pat:pat,ty:ty,init:body},span:s.span}
 // to run before the rest. `value` says the `match` is the value of the `let` (`pat`) or `var` (`name`) `s`.
 fn fork_match(mut self,st:St,scrut:ast.Expr,arms:List[ast.Arm],value:Bool,pat:ast.Pat,ty:Opt[ast.Type],s:ast.Stmt,name:Opt[ast.Ident])->List[St]{
 var base=st
-let r=self.eval(scrut,mut base)
+// `match (a, b) { .. }`: each part is a value of its own, and a pattern of two or more parts says exactly when an arm runs.
+var comps:List[Val]=[]
+var r=(Val.VO,F.FTrue)
+match scrut.kind{
+TupleLit(es)=>{
+var dd=F.FTrue
+for x in es{
+let c=self.eval(x,mut base)
+dd=fand(dd,c.1)
+comps.push(c.0)
+}
+r=(Val.VO,dd)
+}
+_=>r=self.eval(scrut,mut base)
+}
 base.hyps.push(r.1)
 var out:List[St]=[]
 var prior:List[F]=[]
@@ -1939,13 +2274,29 @@ var a=base
 for f in prior{
 a.hyps.push(f)
 }
-let pc=self.pat_cond(arm.pat,r.0,a)
+let pc=if comps.is_empty(){self.pat_cond(arm.pat,r.0,a)}else{self.tuple_cond(arm.pat,comps,a)}
 if has_unk(pc.0){
 self.weak=true
 }else{
 a.hyps.push(pc.0)
 }
+var parts=false
+if not comps.is_empty(){
+match arm.pat.kind{
+Tuple(ps)=>{
+if ps.len()==comps.len(){
+parts=true
+for k in 0..ps.len(){
+self.bind_pat(ps[k],comps[k],true,mut a)
+}
+}
+}
+_=>{}
+}
+}
+if not parts{
 self.bind_pat(arm.pat,r.0,true,mut a)
+}
 var gf=F.FTrue
 var gexact=true
 match arm.guard{
@@ -2411,7 +2762,7 @@ some(b)=>b
 none=>return FnOut{vs:out,sites:[]}
 }
 let name=d.name.name
-var p=P{ck:ck,local_at:local_at,vname:[],vkind:[],vbool:[],atoms:Map.new(),lenvars:Map.new(),base:[],ens:d.ens,goal:false,unsup:false,bail:"",paths:0,nodes:0,model:"",est:d.ens.map(|_x|0),ewhy:d.ens.map(|_x|""),elig:elig,sites:[],quiet:0,steps:0,scratch:0,exits:[],weak:false}
+var p=P{ck:ck,local_at:local_at,vname:[],vkind:[],vbool:[],atoms:Map.new(),lenvars:Map.new(),base:[],ens:d.ens,goal:false,unsup:false,bail:"",paths:0,nodes:0,model:"",est:d.ens.map(|_x|0),ewhy:d.ens.map(|_x|""),elig:elig,sites:[],quiet:0,steps:0,scratch:0,exits:[],weak:false,defs:Map.new()}
 var reason=""
 if not d.generics.is_empty(){
 reason="a generic function"
