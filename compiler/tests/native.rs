@@ -1284,6 +1284,13 @@ fn line_protocols_over_connections() {
     assert_eq!(out, include_str!("lib/net_lines.out").replace("\r\n", "\n"));
 }
 
+/// A listener closed by one task wakes the task waiting in `accept` on it, with an error.
+#[test]
+fn closing_a_listener_wakes_a_waiting_accept() {
+    let out = same("net-close-accept", include_str!("lib/net_close_accept.sq"));
+    assert_eq!(out, "accept after close failed: true\naccept before close failed: false\n");
+}
+
 /// `read_bytes` and `write_bytes`: bytes that are not UTF-8 cross a connection unchanged.
 #[test]
 fn bytes_over_the_loopback_interface() {
