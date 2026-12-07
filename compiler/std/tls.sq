@@ -38,6 +38,8 @@ tls.Options{roots:[],verify:true,alpn:[],timeout:0}
 pub struct Conn{
 priv c:net.Conn
 priv s:tls.Session
+/// What `read_line` has read past the last line.
+priv rest:Bytes
 }
 /// Connects to `host` on `port` and makes a TLS connection, with `tls.options()`.
 pub fn connect(host:Str,port:Int)->Res[tls.Conn,tls.Err]!net{
@@ -58,7 +60,7 @@ err(e)
 pub fn client(c:net.Conn,host:Str,o:tls.Options)->Res[tls.Conn,tls.Err]!net{
 let roots=if o.verify and o.roots.is_empty(){tls.system_roots()}else{o.roots}
 var s=tls.start_client(host,o.alpn,net.sys_random(64),net.sys_random(32),roots,o.verify,tls.now_text(net.sys_wall()))
-var t=tls.Conn{c:c,s:s}
+var t=tls.Conn{c:c,s:s,rest:Bytes.of([])}
 t.handshake()?
 ok(t)
 }
@@ -87,7 +89,7 @@ none=>err(tls.Err.Cert("the key is not a P-256 key"))
 }
 /// The server side of a TLS connection on the accepted connection `c`.
 pub fn accept(c:net.Conn,id:tls.Identity)->Res[tls.Conn,tls.Err]!net{
-var t=tls.Conn{c:c,s:tls.start_server(id,net.sys_random(64))}
+var t=tls.Conn{c:c,s:tls.start_server(id,net.sys_random(64)),rest:Bytes.of([])}
 t.handshake()?
 ok(t)
 }
@@ -122,8 +124,14 @@ self.c.write_bytes(all)?
 }
 ok(())
 }
-/// The application data that arrived next, waiting for some; empty once the peer has closed.
+/// The application data that arrived next, waiting for some; empty once the peer has closed. What `read_line` read
+/// past its line comes first.
 pub fn read_bytes(mut self)->Res[Bytes,tls.Err]!net{
+if not self.rest.is_empty(){
+let kept=self.rest
+self.rest=Bytes.of([])
+return ok(kept)
+}
 loop{
 if not self.s.app.is_empty(){
 return ok(self.s.app.remove(0))
@@ -151,6 +159,44 @@ some(t)=>ok(t)
 none=>err(tls.Err.Bad("data that is not UTF-8"))
 }
 }
+/// The next line without its newline (and a carriage return before it), waiting for it; the last line may lack the
+/// newline; `none` once the peer has closed and everything was read. What arrives past the line is kept for the next
+/// call (`read_bytes` and `read` give it first), so `read_line` and `write_line` are all a line protocol needs. After
+/// an error (`Net(Timeout)`) the part of the line that came is kept. Bytes that are not UTF-8 are read as Latin-1.
+pub fn read_line(mut self)->Res[Opt[Str],tls.Err]!net{
+var buf=self.rest
+self.rest=Bytes.of([])
+var from=0
+loop{
+var i=from
+while i<buf.len()and buf[i]!=10{
+i+=1
+}
+if i<buf.len(){
+self.rest=buf[i+1..buf.len()]
+return ok(some(tls.line_text(buf[0..i])))
+}
+from=buf.len()
+let more=match self.read_bytes(){
+ok(m)=>m
+err(e)=>{
+self.rest=buf
+return err(e)
+}
+}
+if more.len()==0{
+if buf.len()==0{
+return ok(none)
+}
+return ok(some(tls.line_text(buf)))
+}
+buf=buf.plus(more)
+}
+}
+/// Sends `text` and a newline.
+pub fn write_line(mut self,text:Str)->Res[(),tls.Err]!net{
+self.write("{text}\n")
+}
 /// Sends all of `data` as application data.
 pub fn write_bytes(mut self,data:Bytes)->Res[(),tls.Err]!net{
 self.s.send(tls.APP,data)
@@ -174,13 +220,31 @@ _=>"TLS_CHACHA20_POLY1305_SHA256"
 }
 /// The connection, a read or a write failing with `Net(Timeout)` after `ms` milliseconds.
 pub fn with_timeout(self,ms:Int)->tls.Conn{
-tls.Conn{c:self.c.with_timeout(ms),s:self.s}
+tls.Conn{c:self.c.with_timeout(ms),s:self.s,rest:self.rest}
 }
 /// Sends close_notify and closes the connection.
 pub fn close(mut self)!net{
 self.s.send(tls.ALERT,Bytes.of([1,0]))
 let _=self.flush()
 self.c.close()
+}
+}
+// A line of bytes as text: a carriage return at the end dropped, bytes that are not UTF-8 read as Latin-1.
+fn line_text(b:Bytes)->Str{
+var n=b.len()
+if n>0 and b[n-1]==13{
+n-=1
+}
+let part=b[0..n]
+match part.text(){
+some(t)=>t
+none=>{
+var parts:List[Str]=[]
+for i in 0..part.len(){
+parts.push("{Char.from_code_unchecked(part[i])}")
+}
+Str.join_all(parts)
+}
 }
 }
 // ------------------------------------------------------------------ roots and PEM

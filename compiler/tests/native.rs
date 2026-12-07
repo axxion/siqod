@@ -1242,6 +1242,9 @@ fn effects_are_replaced_in_tests() {
     assert!(out.starts_with("200 Merhaba | 201 400 | 200 Merhaba | failed | 404 not found\n"), "{out}");
     let out = same("effect-fakes-time", include_str!("lib/effect_fakes_time.sq"));
     assert_eq!(out, "2500\n5\n77 3 80\n5\n");
+    // Standard input (6.1g9): `with io = io.input(text) { }`, the interpreter and native code agree.
+    let out = same("effect-fakes-io", include_str!("lib/effect_fakes_io.sq"));
+    assert_eq!(out, include_str!("lib/effect_fakes_io.out").replace("\r\n", "\n"));
 }
 
 /// V.3: sums of lists of `Int`s with SIMD (`List.sum` and the loops the optimizer turns into `List.sum_from`),

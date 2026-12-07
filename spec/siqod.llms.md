@@ -210,7 +210,7 @@ A function lists its effects after its return type: `fn f() -> Int !io !panic`.
 | `!ffi` | calls to `extern` functions |
 
 - `with v{...}` runs the block, then `v.exit()` (trait `Scope`) on any way out.
-- Tests replace effects: `with fs=fs.memory(){...}` (`siq topic testing`).
+- Tests replace effects: `with fs=fs.memory(){...}`, `io.input(s)` (`siq topic testing`).
 - A function with no effects is pure. A `pub` function declares all its effects; private functions and `main` have them inferred (a list there is a minimum).
 - Effect variables (lowercase generics) serve pure and effectful callers: `fn apply[e](f: || -> Int !e) -> Int !e`.
 
