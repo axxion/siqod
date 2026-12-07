@@ -52,7 +52,9 @@ Set: `Set.new()` `len()` `contains(x)` `insert(x)->Bool` `remove(x)->Bool` `to_l
 
 `Shared[T]` and `Atomic[T]` hold one value across tasks (see `siq topic tasks`). To change a map's value in place, with no copy of a list or `Str` in it: `m.edit(k, default, |mut v| v.push(x))` (`Map` and `OrdMap`; the closure may not name `m`, E0510). A closure that takes its argument with `own` (`|own v| ...`, type `|own T| -> R`, called `f(own x)`) owns it: `v.push(x)` changes it in place, with no copy, and the closure gives it back (the last line of its block is `v`), where `|v|` copies a collection it changes: `m.update_owned(k, [], |own v| ...)` (`Map`, `OrdMap`), `s.update_owned(|own v| ...)` (`Shared`), `xs.map_owned(|own r| ...)` (consumes `xs`), `xs.fold_owned(init, |own acc, x| ...)`, `opt.map_owned(f)`. A `_` closure takes the mode of the type it is given to (`s.lock(_.push(x))`).
 
-Reflection: `type_info[T].variants` gives `v.name`, `v.get(x)` and `v.make(fields)`.
+Reflection: `comptime for f in type_info[T].fields { s+="{f.name}={f.get(x)}" }` unrolls per field (`.variants`: `v.name`, `v.get(x)`). `type_info[T].variants` gives `v.name`, `v.get(x)` and `v.make(fields)`.
+
+`comptime e` computes `e` while compiling and puts the value (number, boolean, character or text) into the program: `const FIB_20=comptime fib(20)`. It must be pure and cannot use locals.
 
 ## Deque (`use std.deque`)
 

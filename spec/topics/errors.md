@@ -26,6 +26,7 @@ ok(lines[0])
 - A struct of the program is `Json`, `Eq`, `Hash`, `Show`... only when it says so: `@derive(Json)` (E0428 `does not implement` otherwise; `siq fix` writes the derive). A program may name its own struct, enum or function `Ord`, `Show`, `Order`, `Map`, `asm`; `Int`, `Str`, `List` and the names `some none ok err panic` stay reserved (E0201).
 - An `Opt` or `Res` is not put into text or `print`ed (E0482, safe fix `.unwrap()`): `"{xs.max().unwrap_or(0)}"`, or `"{x.show()}"` to write `some(3)`, `ok(7)`, `err("bad")`. A method or field of the `T` inside (`xs.first().name`) is E0425 with the same fix; if the function returns an `Opt` (a `Res` for a `Res`), `xs.first()?.name` passes the `none` on instead.
 - Overflow, division by zero and bad indexes panic. `a.wrap_add(b)`, `wrap_sub`, `wrap_mul` wrap.
+- `a ** n` is the power (`Int ** Int`, `Float ** Int` or `Float`; `-2 ** 2` is `-4`; an `Int` exponent below 0 panics).
 - The edges are the same on the interpreter, native code and wasm: `Int.min / -1` panics (overflow) and `Int.min % -1` is 0; `x.to[Int]()` of a float truncates and panics when the result does not fit (`2^63` as a float, NaN); a recursion that is not a tail call is limited: 12,000 calls on the interpreter (`siq run`; fewer when each call has a lot to do), about 500,000 natively (8 MiB stack) and on wasm (engine-dependent), and past it the panic is `stack overflow: recursion too deep` everywhere. Deeper work is a loop or a list used as a stack.
 
 ## Effects

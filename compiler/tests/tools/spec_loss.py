@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Loss check for moves out of spec/siqod.llms.md.
+
+Usage: python compiler/tests/tools/spec_loss.py [REF]      (REF defaults to origin/main)
+
+Takes the full reference as it is at REF (git show REF:spec/siqod.llms.md) and checks that nothing of it is lost
+from the layers on disk (spec/siqod.llms.md, spec/core.md, spec/topics/*.md):
+
+  1. every identifier-like token (words, `std.x` names, error codes such as E0483, flags such as --bundle-id,
+     numbers) occurs in some layer;
+  2. every backticked code span occurs verbatim (whitespace normalised) in some layer;
+  3. every fenced code block occurs verbatim in some layer;
+  4. every sentence, table cell and bullet (split at '. ', '; ' and '|', never inside a code span) occurs verbatim
+     in some layer.
+
+A sentence that was shortened on purpose, its content standing in a sheet in other words, is listed in REWORDED
+below (a fragment of the old text, where the content lives); the script prints each of them. Exit status 1 when
+anything is unaccounted for. Run it whenever text moves out of the full reference.
+"""
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+
+# Intentional wording changes: (a fragment of the old text, where the same content is now). A sentence of the old
+# text that contains the fragment is accepted without a verbatim match; its tokens, code spans and code blocks are
+# still checked.
+REWORDED = [
+    ("`Other(path, message)`", "topics/files.md says `Other(path, why)`"),
+    ("`b[i] = x`", "topics/collections.md writes `b[i]=x` (no spaces)"),
+    ("`comptime embed(\"f.png\")`: a file", "topics/collections.md (`Bytes`), packages.md"),
+    ("`Shared.new(x)`: `get()`, `set(x)`, `update(|v| new)`", "topics/tasks.md, same calls in a list of their own"),
+    ("`a ** n` is the power (`Int ** Int`", "topics/errors.md has the sentence; the Values bullet keeps the short form"),
+    ("Effect variables (lowercase generics)", "topics/errors.md (the same sentence, then the example)"),
+    ("`rename`, `write_atomic`, `copy`", "topics/files.md describes each of them"),
+    ("`fs.Err` is `NotFound(path)`", "topics/files.md (the same four variants; `Other(path, why)`)"),
+    ("`json.Value` (`Null`, `Boolean`", "topics/text.md lists the variants of `json.Value`"),
+    ("`write_line(s)`, `l.accept()`", "topics/net.md has every member"),
+    ("A window with a picture, keys, mouse", "topics/window.md (Windows, macOS, Linux; keys, mouse, wheel)"),
+    ("Sound (`!audio`: `siq topic audio`)", "the same pointers, shorter (`siq topic audio`, `siq topic input`)"),
+    ("declares C functions (a trailing `...`: variadic)", "topics/ffi.md, first bullet (with the E0438 rule)"),
+    ("Calls need `unsafe { }`, `!ffi !unsafe`", "kept in the Low level line; topics/ffi.md says it in full"),
+    ("`\"text\".to_c()`, `Str.from_c(p)`", "topics/ffi.md: `\"text\".to_c()` and `Str.from_c(p)` copy text across"),
+    ("`@layout(c)` structs cross by value", "topics/ffi.md, fourth bullet (all the rules)"),
+    ("C interop: `siq topic ffi`", "kept in the Low level line"),
+    ("`asm(\"...\")` in `unsafe` (x86-64), the SIMD types", "kept in the Low level line (topics/simd.md: `asm` is inside `unsafe { }`)"),
+]
+
+PIPE = "\x01"  # stands for an escaped pipe inside a table cell
+
+
+def norm(s):
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def old_text(ref):
+    out = subprocess.run(["git", "show", f"{ref}:spec/siqod.llms.md"], cwd=ROOT, capture_output=True, check=True)
+    return out.stdout.decode("utf-8").replace("\r\n", "\n")
+
+
+def layers():
+    texts = {}
+    files = ["spec/siqod.llms.md", "spec/core.md"]
+    files += sorted(str(p.relative_to(ROOT)).replace("\\", "/") for p in (ROOT / "spec/topics").glob("*.md"))
+    for f in files:
+        texts[f] = (ROOT / f).read_text(encoding="utf-8").replace("\r\n", "\n")
+    return texts
+
+
+TOKEN = re.compile(r"--[a-z][\w-]*|E\d{4}|[A-Za-z_][A-Za-z0-9_]*|\d[\d,.]*")
+
+
+def split_blocks(text):
+    """(prose, blocks): the text outside fences, the fenced blocks."""
+    prose, blocks, cur, inside = [], [], [], False
+    for line in text.split("\n"):
+        if line.startswith("```"):
+            if inside:
+                blocks.append("\n".join(cur))
+                cur = []
+            inside = not inside
+            continue
+        (cur if inside else prose).append(line)
+    return "\n".join(prose), blocks
+
+
+def units(prose):
+    """Sentences, bullets and table cells; a split never falls inside a code span."""
+    out = []
+    for line in prose.split("\n"):
+        line = re.sub(r"^\s*(- |#+ )", "", line).replace("\\|", PIPE)
+        parts, buf, tick = [], "", False
+        for i, c in enumerate(line):
+            if c == "`":
+                tick = not tick
+            if not tick and c == "|":
+                parts.append(buf)
+                buf = ""
+                continue
+            buf += c
+            if not tick and c in ".;" and (i + 1 == len(line) or line[i + 1] == " ") and not buf.endswith("..."):
+                parts.append(buf)
+                buf = ""
+        parts.append(buf)
+        out += [norm(p.replace(PIPE, "|")).rstrip(".;") for p in parts if re.search(r"[A-Za-z]", p)]
+    return out
+
+
+def main():
+    ref = sys.argv[1] if len(sys.argv) > 1 else "origin/main"
+    old = old_text(ref)
+    new = layers()
+    haystack = norm("\n".join(new.values()).replace("\\|", "|"))
+    new_tokens = set(TOKEN.findall("\n".join(new.values())))
+
+    prose, blocks = split_blocks(old)
+    bad = []
+    reworded = []
+
+    tokens = sorted(set(TOKEN.findall(old)))
+    bad += [("token", t) for t in tokens if t not in new_tokens]
+
+    spans = sorted(set(norm(s.replace("\\|", "|")) for s in re.findall(r"`([^`\n]+)`", prose)))
+    for s in spans:
+        if s not in haystack:
+            hit = [w for frag, w in REWORDED if s in frag]
+            if hit:
+                reworded.append((f"`{s}`", hit[0]))
+            else:
+                bad.append(("code span", s))
+
+    for b in blocks:
+        if norm(b) not in haystack:
+            bad.append(("code block", b.split("\n")[0] + " ..."))
+
+    us = units(prose)
+    for u in us:
+        if u in haystack:
+            continue
+        hit = [w for frag, w in REWORDED if frag in u]
+        if hit:
+            reworded.append((u, hit[0]))
+        else:
+            bad.append(("sentence", u))
+
+    print(f"old text: {len(old)} characters ({ref}); new full reference: {len(new['spec/siqod.llms.md'])}, core: {len(new['spec/core.md'])}")
+    print(f"checked {len(tokens)} tokens, {len(spans)} code spans, {len(blocks)} code blocks, {len(us)} sentences and cells")
+    for u, w in reworded:
+        print(f"REWORDED  {u[:110]}{'...' if len(u) > 110 else ''}\n          now: {w}")
+    for kind, what in bad:
+        print(f"UNACCOUNTED {kind}: {what}")
+    print(f"unaccounted: {len(bad)}; intentionally reworded: {len(reworded)}")
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == "__main__":
+    main()

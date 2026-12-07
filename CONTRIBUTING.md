@@ -37,6 +37,15 @@ For a program of your own: `bin/siq check FILE`, `bin/siq run FILE`, `bin/siq te
 - **Docs**: a finished item adds one entry to the Log in `docs/tasks.md` with what was checked and on which systems. Do not claim a target or system as verified unless a test ran there.
 - **Behaviour is deterministic**: the same program gives the same output on the interpreter, native and wasm. A change that makes them differ needs a stated reason.
 
+## Spec budget
+
+The three layers of the specification (`spec/core.md`, `spec/siqod.llms.md`, `spec/topics/*.md`) are read by models, and the first two on every prompt, so their room is shared. The rule, for agents and for humans:
+
+- A new feature is documented in a topic sheet (`spec/topics/NAME.md`, first line `# Topic: NAME`, under 9,000 characters). When no sheet fits, create one and list it in `llms.txt` (`SIQ_BLESS=1 cargo test --release --test corpus` writes it). Every code block in it is compiled by `compiler/tests/spec.rs`.
+- The full reference gets an addition only if a typical program needs it on the first page; then something of equal size moves out to a sheet, leaving a one-line pointer (`siq topic NAME`) when the material is rare. Keep at least 300 characters free in `spec/siqod.llms.md` (limit 16,000) and 100 in `spec/core.md` (limit 4,400). Do not raise the limits.
+- Moving text must not lose information. Run `python compiler/tests/tools/spec_loss.py` (it compares the layers with the full reference at `origin/main`, or at the ref you give it): it must report zero unaccounted tokens, code spans, code blocks and sentences; a sentence reworded on purpose is listed in its `REWORDED` table with where its content lives.
+- After any change in `spec/`, regenerate the copy inside the compiler: `siq topicsrc spec selfhost/src/topicsrc.sq`, then rebuild.
+
 ## Commit messages
 
 English, in the imperative or a short noun phrase, with the task number first when there is one:

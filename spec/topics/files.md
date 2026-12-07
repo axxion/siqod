@@ -7,6 +7,7 @@ fn save(slot:Int,data:Bytes)->Res[(),fs.Err]!fs!env{
 }
 ```
 
+- `read_text` fails on a file that is not valid UTF-8 (`read_bytes` reads any).
 - Paths use `/` on every platform. `read_text`, `read_bytes`, `write_text`, `write_bytes`, `append_text`, `exists`, `remove` (a file or an empty directory), `create_dir` (with parents), `list_dir` (sorted names); errors are `fs.Err` (`NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, why)`).
 - `fs.rename(from, to)` moves a file or directory and replaces a file at `to`: one step of the system on one volume (`rename(2)`, `MoveFileExW` with replace and write-through), so a reader sees the old file or the new, never half.
 - `fs.write_atomic(path, bytes)` (and `write_text_atomic`) writes `path.tmp` beside the target, flushes it to the disk (`fsync`; in the interpreter no flush) and renames it over: a program that stops after the temporary file leaves the old file whole (the stray `path.tmp` is overwritten by the next call). On a target with no rename (some embedded ones) it writes directly.

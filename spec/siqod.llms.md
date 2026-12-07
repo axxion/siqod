@@ -31,17 +31,17 @@ Shadowing: a new `let x` hides the old one in its block. Unused bindings warn; p
 | `Float` (`F64`), `F32` | floating point |
 | `Bool`, `Char` | `true`, `'a'` |
 | `Str` | UTF-8 text, immutable |
-| `Bytes` | raw bytes: `s.to_bytes()`, `Bytes.of([0, 255])`, `b[i]` (an `Int`), `text() -> Opt[Str]`; `comptime embed("f.png")`: a file |
-| `Buf[T]` | packed mutable numbers (`U8`, `F32`): `Buf.new(n)`, `b[i] = x`; `siq topic collections` |
+| `Bytes` | raw bytes: `s.to_bytes()`, `Bytes.of([0, 255])`, `b[i]` (an `Int`), `text() -> Opt[Str]` |
+| `Buf[T]` | packed mutable numbers (`U8`, `F32`): `siq topic collections` |
 | `List[T]` | `[1, 2, 3]` |
 | `Map[K, V]`, `Set[T]` | ordered by key; `K` and `T` need `Ord` |
 | `Opt[T]` | `some(x)` or `none` |
 | `Res[T, E]` | `ok(x)` or `err(e)` |
 | `(A, B)` | tuples; `()` is unit (also `Unit`) |
-| `Shared[T]`, `Atomic[T]` | one value across tasks: `Shared.new(x)`: `get()`, `set(x)`, `update(\|v\| new)`; `siq topic tasks` |
+| `Shared[T]`, `Atomic[T]` | one value across tasks: `siq topic tasks` |
 
 - No implicit conversions: `x.to[Float]()` (floats truncate; a value that does not fit panics). Integer literals never become floats (`2.0`, not `2`). Overflow, division by zero and out-of-bounds indexing panic; `a.wrap_add(b)`, `wrap_sub`, `wrap_mul` wrap instead.
-- `a + b` joins two `Str` or two lists, `s * n` and `n * xs` repeat, `a ** n` is the power (`Int ** Int`, `Float ** Int` or `Float`; `-2 ** 2` is `-4`; an `Int` exponent below 0 panics).
+- `a + b` joins two `Str` or two lists, `s * n` and `n * xs` repeat, `a ** n` is the power (`-2 ** 2` is `-4`; `siq topic errors`).
 - Strings interpolate: `"total: {a + b}"`; `\{` is a literal brace (`"a\{2,5}"`). Strings inside braces need no escaping: `"{xs.join(", ")}"`. Escapes `\n \r \t \0 \\ \" \'`; `"\\n"` is a backslash and an `n`.
 - `let` binds; `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`; indexes run once, then the right side). A changed `let` is a `var`.
 - Tuple assignment changes several places at once: `(a, b) = (b, a + b)`, `(xs[i], xs[j]) = (xs[j], xs[i])`.
@@ -97,7 +97,7 @@ twice(inc,c)+add(1,2)
 - `_` inside a call argument makes the argument a closure: `xs.map(_ * 2)`, `xs.filter(_ > 3)`, `xs.sort_by(_.len())`, `xs.fold(0, _ + _)` (each `_` is the next parameter). Elsewhere `_` is an error (E0113).
 - A closure may take a tuple apart: `pairs.map(|(i, x)| i * x)`, or `|i, x|` for one pair (`m.entries().map(|k, v| ..)`).
 - A method with no parameters and no effects that only reads `self` may be written without `()` (`s.len`, `c.code`), unless a function is expected.
-- A closure given directly as an argument may change an outer `var` while the call runs (`xs.for_each(|x| total += x)`, `task.scope`), unless the var is the receiver or another argument (E0484). A kept closure (stored, returned, `s.spawn`, in a `let`) copies it: E0483 (`Shared`). A `serve` handler may too, unless it waits (E0485).
+- A closure given directly as an argument may change an outer `var` while the call runs (`xs.for_each(|x| total += x)`, `task.scope`); a kept closure (stored, returned, `s.spawn`, in a `let`) copies it: E0483 (`Shared`). The rest (E0484, `serve` handlers, E0485): `siq topic tasks`.
 
 ## Structs, enums, matching
 
@@ -167,9 +167,7 @@ xs.map(|x|x.describe())
 
 ## Compile-time values
 
-`comptime e` computes `e` while compiling and puts the value (number, boolean, character or text) into the program: `const FIB_20=comptime fib(20)`. It must be pure and cannot use locals.
-
-Reflection: `comptime for f in type_info[T].fields { s+="{f.name}={f.get(x)}" }` unrolls per field (`.variants`: `v.name`, `v.get(x)`).
+`comptime e` computes `e` while compiling and puts the value (number, boolean, character or text) into the program: `const FIB_20=comptime fib(20)`. It must be pure and cannot use locals. Reflection (`comptime for` over `type_info[T].fields`): `siq topic collections`.
 
 ## Errors
 
@@ -190,7 +188,7 @@ ok(lines[0])
 ```
 
 - Failure is `Res[T, E]` or `Opt[T]`; there are no exceptions.
-- `?` returns early with the error (in a function returning `Res`) or `none` (returning `Opt`); where the error type is `Str`, any error that can be shown becomes its text. `@derive(Json)` is not needed: a type whose parts have a JSON form has one.
+- `?` returns early with the error (in a function returning `Res`) or `none` (returning `Opt`); where the error type is `Str`, any error that can be shown becomes its text.
 - `x.unwrap()`, `x.expect("why")` panic on failure; `unwrap_or(d)` does not.
 - An `Opt` or `Res` is not put into text or `print`ed (E0482): write `"{x.unwrap_or(0)}"` or `"{x.show()}"` (`some(3)`). A method of the `T` inside needs `.unwrap()` or `?` first.
 - An unused `Res` is an error: handle it, use `?`, or write `let _ = f()`.
@@ -205,14 +203,12 @@ A function lists its effects after its return type: `fn f() -> Int !io !panic`.
 | `!io` | `!stdio` and `!fs !net !env !proc !time !rand` |
 | `!fs` `!env` `!time` | `std.fs`, `std.env`, `std.time` |
 | `!async` | waiting for tasks (`std.task`) |
+| `!unsafe` `!ffi` | `unsafe { }`, raw pointers; calls to `extern` functions |
 | `!panic` | `unwrap`, `expect`, `panic(...)`, `assert` (inferred, never written); `!nopanic`, `!noalloc` forbid it and heap growth: `siq topic bounds` |
-| `!unsafe` | `unsafe { }` blocks, raw pointers |
-| `!ffi` | calls to `extern` functions |
 
-- `with v{...}` runs the block, then `v.exit()` (trait `Scope`) on any way out.
 - Tests replace effects: `with fs=fs.memory(){...}`, `io.input(s)` (`siq topic testing`).
 - A function with no effects is pure. A `pub` function declares all its effects; private functions and `main` have them inferred (a list there is a minimum).
-- Effect variables (lowercase generics) serve pure and effectful callers: `fn apply[e](f: || -> Int !e) -> Int !e`.
+- `with v{...}` (trait `Scope`), effect variables (`fn apply[e](f: || -> Int !e) -> Int !e`), `[caps]`: `siq topic errors`.
 
 ## Contracts and tests
 
@@ -282,15 +278,15 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by
 | `std.io` | `print(text)`, `eprint(text)`, `write(text)`, `read_line() -> Opt[Str]`, `read_all()`, `lines()`; `!stdio` |
 | `std.proc` | `exit(code)`; a `main` returning a `Res` ends with status 1 on `err` |
 | `std.env` | `args() -> List[Str]`, `get(name) -> Opt[Str]` |
-| `std.fs` | `read_text`, `write_text`, `append_text`, `read_bytes`, `write_bytes`, `remove`, `create_dir`, `list_dir` (all `Res[_, fs.Err]`), `exists(path) -> Bool`; `rename`, `write_atomic`, `copy`, `metadata`, `remove_dir`, `env.data_dir(app)`: `siq topic files`; `read_text` fails on a file that is not valid UTF-8 (`read_bytes` reads any); `fs.Err` is `NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, message)` |
+| `std.fs` | `read_text`, `write_text`, `append_text`, `read_bytes`, `write_bytes`, `remove`, `create_dir`, `list_dir` (all `Res[_, fs.Err]`), `exists(path) -> Bool`; `rename`, `copy`, `metadata`, `fs.Err`, `env.data_dir(app)`: `siq topic files` |
 | `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (`!time`); `time.Duration.from_secs(n)`, `d.millis()` |
-| `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`; `json.Value` (`Null`, `Boolean`, `Integer`, `Number`, `Text`, `Items`, `Fields`): `siq topic text` |
+| `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`; `json.Value`: `siq topic text` |
 | `std.task` | `task.scope(\|s\| ...)`, `s.spawn(\|\| ...)`, `h.join()`, `task.channel()`, `xs.par_map(f)`; waiting needs `!async`: `siq topic tasks` |
 | `std.math` | `PI`, `E`, `clamp`, `sqrt`; `sin`, `vec`, `noise`: `siq topic math`; `sdf`, `surf`, `art`, `asset`, `sprite`, `light`, `plane` (with `atlas`): `siq topic NAME` |
-| `std.net` | `connect(host, port)`, `listen(host, port)`, `c.read_line()`, `write_line(s)`, `l.accept()`: `siq topic net`/`netplay` |
+| `std.net` | `connect(host, port)`, `listen(host, port)`, `l.accept()`, `c.read_line()`: `siq topic net`/`netplay` |
 | `std.http` | `get(url)`, `post(url, text)` -> `Res[http.Response, _]` (`status`, `text()`); `http.listen(host, port)?.serve(\|req\| http.reply(200, text))` |
 
-A window with a picture, keys, mouse (`!ui`: Windows, macOS, Linux): `std.window`, `std.ui`, `siq topic window`. Sound (`!audio`: `siq topic audio`) and gamepads (`siq topic input`). Also `std.url`, `base64`, `hash`, `csv`, `regex`, `date`, `cli`, `log`, `compress`, `png`, `template`, `crypto`, `tls` (`siq topic text`); `siq api std.x` lists a module.
+A window (`!ui`): `std.window`, `std.ui`, `siq topic window`. Sound (`!audio`): `siq topic audio`; gamepads: `siq topic input`. Also `std.url`, `base64`, `hash`, `csv`, `regex`, `date`, `cli`, `log`, `compress`, `png`, `template`, `crypto`, `tls` (`siq topic text`); `siq api std.x` lists a module.
 
 ## Low level
 
@@ -299,25 +295,14 @@ A window with a picture, keys, mouse (`!ui`: Windows, macOS, Linux): `std.window
 extern"c"{
 fn cbrt(x:Float)->Float
 }
-@layout(c)
-struct Pair{
-a:I32
-b:I32
-}
 fn foreign(x:Float)->Float!ffi!unsafe{
 unsafe{
-let p:Ptr[Pair]=Ptr.alloc(1)
-p.write(Pair{a:1,b:2})
-let sum=p.read().a+p.read().b
-p.free()
-cbrt(x)+sum.to[Float]()
+cbrt(x)
 }
 }
 ```
 
-- `extern "c" { }` declares C functions (a trailing `...`: variadic); `@link("name")` picks the library. Calls need `unsafe { }`, `!ffi !unsafe`.
-- `Ptr[T]`: `Ptr.null()`, `Ptr.alloc(n)`, `p.read()`, `p.write(v)`, `p.offset(n)`, `p.free()`; `"text".to_c()`, `Str.from_c(p)`. `@layout(c)` structs cross by value.
-- `asm("...")` in `unsafe` (x86-64), the SIMD types `U8x16 F32x4 ...`: `siq topic simd`; C interop: `siq topic ffi`.
+- C functions `extern "c" { }` (`@link("name")`), `Ptr[T]`, `@layout(c)`; calls need `unsafe { }`, `!ffi !unsafe`: `siq topic ffi`. `asm("...")` (x86-64), the SIMD types `U8x16 F32x4 ...`: `siq topic simd`.
 
 ## Common mistakes
 
