@@ -655,28 +655,27 @@ fn the_validator_knows_atomics() {
     let mut m = h.clone();
     m[a + 5] = h[a + 3];
     refuse("semantics.spv", &m, "semantics that are not a constant");
-    // The pointer is the one of the first read: a block the stage does not write (`NonWritable`).
+    // The pointer is the one of the first read: a block the stage does not write (`NonWritable`). Only our validator refuses this (`spirv-val` accepts an atomic on a `NonWritable` block, as
+    // it accepts none of the other stores either: `the_validator_refuses_stores_through_read_only_blocks` has no cross-check for the same reason).
     let first_chain = hi.iter().find(|i| i.1 == 65).map(|i| h[i.0 + 2]).unwrap();
     let mut m = h.clone();
     m[a + 3] = first_chain;
-    refuse("nonwritable.spv", &m, "NonWritable");
+    let (status, text) = validate(&dir, "nonwritable.spv", &bytes_of(&m));
+    assert!(status != 0 && text.contains("NonWritable"), "nonwritable.spv: {text}");
     // The pointer is the Input variable of the invocation id (a pointer to a vector, in the Input class).
     let input = hi.iter().find(|i| i.1 == 59 && h[i.0 + 3] == 1).map(|i| h[i.0 + 2]).unwrap();
     let mut m = h.clone();
     m[a + 3] = input;
     refuse("input_pointer.spv", &m, "pointer to a type other than its result's");
-    // The value is a float constant.
-    let float_c = hi.iter().find(|i| i.1 == 43 && h[i.0 + 1] == float_t).map(|i| h[i.0 + 2]);
-    if let Some(fc) = float_c {
-        let mut m = h.clone();
-        m[a + 6] = fc;
-        refuse("value_type.spv", &m, "not of its result's type");
-        let c = cmpx[0].0;
-        let mut m = h.clone();
-        m[c + 8] = fc;
-        refuse("compared_type.spv", &m, "not of its result's type");
-    }
+    // The value, and the one a compare-exchange compares with, is the `Bool` of the comparison `g < 1000` (OpSLessThan, which comes before every atomic).
+    let lt = hi.iter().find(|i| i.1 == 177).map(|i| h[i.0 + 2]).expect("the comparison of the guard");
+    let mut m = h.clone();
+    m[a + 6] = lt;
+    refuse("value_type.spv", &m, "not of its result's type");
     let c = cmpx[0].0;
+    let mut m = h.clone();
+    m[c + 8] = lt;
+    refuse("compared_type.spv", &m, "not of its result's type");
     let mut m = h.clone();
     m[c + 6] = h[c + 3];
     refuse("unequal_semantics.spv", &m, "semantics that are not a constant");
