@@ -1,0 +1,315 @@
+// `siq test --coverage --native`: the program is built with an entry that runs one `test` block (`std/covrt.sq` is its runtime) and with
+// counters in native code: one word for each block of each function of the program's own files and one for each outcome of each
+// branch and switch, in a table every backend has (`memo.table`, `memo.load` and `memo.store`). The interpreter counts the same things
+// (`Interp.tally_start`), so a counter has a place that does not depend on the program's numbering of functions (the driver and the
+// library modules it needs shift them): `layout` puts the functions that have an instruction in the program's files in the order of
+// their names, each with a counter for each of its blocks and then for each outcome. The counters are put in after reference counting
+// and the coroutine transform, so that the functions and blocks are the ones the interpreter runs (`--no-opt`).
+use pkg.ast
+use pkg.diag
+use pkg.parser
+use pkg.sir
+use pkg.types
+/// The table's number (the code generators leave a table of this number alone when threads run: it is shared and counts without a lock).
+pub const TABLE_ID=9000000
+// The most outcomes of one switch that have a counter of their own (the interpreter's key has room for 4,096).
+const MAX_OUTS=4096
+/// The position (as `ValueData.at`) of value `v`, in the callee's own code when the optimizer inlined it.
+pub fn pos_of(f:sir.Func,v:Int)->Int{
+let at=f.values[v].at
+if at>=sir.INLINED{
+f.inlined[at-sir.INLINED].at
+}else{
+at
+}
+}
+/// Whether byte `pos` of the joined text is in one of the program's files.
+pub fn in_parts(parts:List[diag.Part],pos:Int)->Bool{
+for p in parts{
+if p.lo<=pos and pos<p.hi{
+return true
+}
+}
+false
+}
+// The lowest position (as `ValueData.at`) of an instruction of `f` in the program's files, 0 when it has none.
+fn first_own(f:sir.Func,parts:List[diag.Part])->Int{
+var lo=0
+for b in f.blocks{
+for v in b.insts{
+let at=pos_of(f,v)
+if at!=0 and in_parts(parts,at-1)and(lo==0 or at<lo){
+lo=at
+}
+}
+}
+lo
+}
+/// `name` without the numbers the lowering gives closures (`scale.closure2` is `scale.closure`): they count the closures made so far,
+/// and a program that has more code in front of one (the driver of `--native` and the library it needs) numbers it differently.
+pub fn ident(name:Str)->Str{
+let parts=name.split("closure")
+if parts.len()==1{
+return name
+}
+var out=parts[0]
+for k in 1..parts.len(){
+let rest=parts[k]
+var i=0
+while i<rest.byte_len()and rest.byte_at(i)>=48 and rest.byte_at(i)<=57{
+i+=1
+}
+out="{out}closure{rest.byte_slice(i,rest.byte_len())}"
+}
+out
+}
+// What a function is called in a layout: its name (without closure numbers) and where it starts.
+fn key_of(f:sir.Func,lo:Int)->Str{
+"{ident(f.name)}@{lo}"
+}
+/// The number of outcomes of a block that ends in a branch or a switch with a counter each (0: it forks no more than a jump).
+pub fn outcomes(f:sir.Func,b:Int)->Int{
+match f.blocks[b].term{
+some(TBranch(_,_,_,_,_))=>2
+some(TSwitch(_,cases,_))=>{
+let n=cases.len()+1
+if n>MAX_OUTS{MAX_OUTS}else{n}
+}
+_=>0
+}
+}
+/// Where the counters are: for each function (by its number) its first one, then a counter per block and a counter per outcome of each
+/// block that forks (`offs`), and for each counter what it counts.
+pub struct Layout{
+pub slots:Int
+// Per counter: the function, the block, and -1 for the block's own count or else the outcome.
+pub fids:List[Int]
+pub blocks:List[Int]
+pub outs:List[Int]
+pub base:Map[Int,Int]
+pub offs:Map[Int,List[Int]]
+// Two functions with one name and place (the order of their counters would not be the same in two builds).
+pub clash:Bool
+// A number made of the names, the blocks and the outcomes, in the order of the counters: two builds that agree on it agree on what each counter counts.
+pub hash:Int
+}
+/// The layout of `funcs`: the functions with an instruction in the program's files, in the order of their names.
+pub fn layout(funcs:List[sir.Func],parts:List[diag.Part])->Layout{
+var by_name:Map[Str,Int]=Map.new()
+var names:List[Str]=[]
+var clash=false
+for fid in 0..funcs.len(){
+let f=funcs[fid]
+if f.blocks.is_empty(){
+continue
+}
+let lo=first_own(f,parts)
+if lo==0{
+continue
+}
+let key=key_of(f,lo)
+if by_name.contains(key){
+clash=true
+continue
+}
+by_name[key]=fid
+names.push(key)
+}
+var lay=Layout{slots:0,fids:[],blocks:[],outs:[],base:Map.new(),offs:Map.new(),clash:clash,hash:7}
+for name in names.sorted(){
+let fid=by_name.get(name).unwrap_or(0)
+let f=funcs[fid]
+let n=f.blocks.len()
+lay.base[fid]=lay.slots
+for b in 0..n{
+lay.fids.push(fid)
+lay.blocks.push(b)
+lay.outs.push(-1)
+}
+var offs:List[Int]=[]
+var cursor=0
+for b in 0..n{
+let k=outcomes(f,b)
+if k==0{
+offs.push(-1)
+continue
+}
+offs.push(cursor)
+for o in 0..k{
+lay.fids.push(fid)
+lay.blocks.push(b)
+lay.outs.push(o)
+}
+cursor+=k
+}
+lay.offs[fid]=offs
+lay.hash=(lay.hash*1000003+sir.name_hash(name)*31+n*7+cursor)&4294967295
+lay.slots+=n+cursor
+}
+lay
+}
+// ---------------------------------------------------------------- the driver
+/// The items of the program with the driver, the text they index (the program's text and the driver), and the names of the plain
+/// `test` blocks in the order the driver numbers them. A `prop`, `fuzz` or `bench` block is not run natively.
+pub fn apply(user:List[ast.Item],src:Str)->(List[ast.Item],Str,List[Str]){
+var names:List[Str]=[]
+var gen="\nfn __cover_run(__k:Int)\{\n"
+for item in user{
+match item.kind{
+Test(t)=>{
+if not t.is_prop and not t.is_fuzz and not t.is_bench{
+gen="{gen}if __k=={names.len()}\{\ncovrt.sys_run({names.len()})\n}\n"
+names.push(t.name)
+}
+}
+_=>{}
+}
+}
+gen="{gen}}\nfn entry_main()\{\nlet __r=covrt.start()\n__cover_run(__r.test)\n__r.finish()\n}\n"
+let all="{src}{gen}"
+let parsed=parser.parse_with(all,src.byte_len(),all.byte_len(),[])
+var out=user
+for item in parsed.0.items{
+out.push(item)
+}
+(out,all,names)
+}
+// ---------------------------------------------------------------- the pass
+fn int_t()->types.Ty{
+types.Ty.TInt(types.IntTy.I64)
+}
+fn num(mut f:sir.Func,b:Int,n:Int)->Int{
+f.push(b,sir.Inst.IConst(sir.Const.KInt(n)),int_t())
+}
+fn add(mut f:sir.Func,b:Int,x:Int,y:Int)->Int{
+f.push(b,sir.Inst.IBin(sir.SBin.Add,x,y),int_t())
+}
+// One more in counter `slot`, at the end of block `b`.
+fn bump(mut f:sir.Func,b:Int,slot:Int,table:Str){
+let t=f.push(b,sir.Inst.IBuiltin(table,[]),int_t())
+let k=num(mut f,b,slot*8)
+let a=add(mut f,b,t,k)
+let w=f.push(b,sir.Inst.IBuiltin("memo.load",[a]),int_t())
+let one=num(mut f,b,1)
+let w2=add(mut f,b,w,one)
+let _s=f.push(b,sir.Inst.IBuiltin("memo.store",[a,w2]),types.Ty.TUnit)
+}
+// A block that counts `slot` and goes on to `target`, taking the parameters `target` takes.
+fn tramp(mut f:sir.Func,target:Int,slot:Int,table:Str)->Int{
+let p=f.new_block()
+var ps:List[Int]=[]
+for prm in f.blocks[target].params{
+let ty=f.ty(prm)
+ps.push(f.add_param(p,ty))
+}
+bump(mut f,p,slot,table)
+f.blocks[p].term=some(sir.Term.TJump(target,ps))
+p
+}
+fn instrument(f0:sir.Func,base:Int,offs:List[Int],table:Str)->sir.Func{
+var f=f0
+let n=f.blocks.len()
+for b in 0..n{
+let old=f.blocks[b].insts
+f.blocks[b].insts=[]
+bump(mut f,b,base+b,table)
+for v in old{
+f.blocks[b].insts.push(v)
+}
+}
+for b in 0..n{
+let k=outcomes(f,b)
+if k==0{
+continue
+}
+let at=base+n+offs[b]
+match f.blocks[b].term{
+some(TBranch(c,t,ta,e,ea))=>{
+let te=tramp(mut f,e,at,table)
+let tt=tramp(mut f,t,at+1,table)
+f.blocks[b].term=some(sir.Term.TBranch(c,tt,ta,te,ea))
+}
+some(TSwitch(v,cases,d))=>{
+var cs:List[(Int,Int)]=[]
+for ci in 0..cases.len(){
+let o=if ci>=k-1{k-1}else{ci}
+cs.push((cases[ci].0,tramp(mut f,cases[ci].1,at+o,table)))
+}
+let td=tramp(mut f,d,at+k-1,table)
+f.blocks[b].term=some(sir.Term.TSwitch(v,cs,td))
+}
+_=>{}
+}
+}
+// The loads the reference counting leaves without a reference are told per value: the new ones are none.
+if not f.borrowed_loads.is_empty(){
+while f.borrowed_loads.len()<f.values.len(){
+f.borrowed_loads.push(false)
+}
+}
+f
+}
+// `f` with the driver's intrinsics replaced: the table, its words and its size, and the call of test `k` (`fids[k]`).
+fn rewrite(f0:sir.Func,table:Str,slots:Int,hash:Int,fids:List[Int])->Res[sir.Func,Str]{
+var f=f0
+for b in 0..f.blocks.len(){
+for v in f.blocks[b].insts{
+var made:Opt[sir.Inst]=none
+match f.values[v].def{
+DInst(IBuiltin(name,args))=>{
+if name=="covrt.sys_area"{
+made=some(sir.Inst.IBuiltin(table,[]))
+}else if name=="covrt.sys_load"{
+made=some(sir.Inst.IBuiltin("memo.load",args))
+}else if name=="covrt.sys_store"{
+made=some(sir.Inst.IBuiltin("memo.store",args))
+}else if name=="covrt.sys_slots"{
+made=some(sir.Inst.IConst(sir.Const.KInt(slots)))
+}else if name=="covrt.sys_hash"{
+made=some(sir.Inst.IConst(sir.Const.KInt(hash)))
+}else if name=="covrt.sys_run"{
+var k=-1
+match f.values[args[0]].def{
+DInst(IConst(KInt(n)))=>k=n
+_=>{}
+}
+if k<0 or k>=fids.len(){
+return err("the native coverage driver calls test {k} of {fids.len()}")
+}
+made=some(sir.Inst.ICall(fids[k],[]))
+}
+}
+_=>{}
+}
+match made{
+some(inst)=>f.values.set(v,sir.ValueData{ty:f.values[v].ty,def:sir.ValueDef.DInst(inst),at:f.values[v].at})
+none=>{}
+}
+}
+}
+ok(f)
+}
+/// The program with a counter in every block and on every outcome of the functions of the program's files (`layout`) and the driver's
+/// table, its words and its size in place, and its calls of the tests (`fids[k]` is the function of test `k`, in the order `apply`
+/// numbered them). Run on the program as the interpreter runs it (after reference counting and the coroutine transform).
+pub fn transform(funcs:List[sir.Func],parts:List[diag.Part],fids:List[Int])->Res[List[sir.Func],Str]{
+let lay=layout(funcs,parts)
+if lay.clash{
+return err("two functions of the program have one name, so the native counters have no fixed place")
+}
+let table="memo.table.{TABLE_ID}.{(if lay.slots>0{lay.slots}else{1})*8}"
+var out:List[sir.Func]=[]
+for fid in 0..funcs.len(){
+let f=funcs[fid]
+if f.blocks.is_empty(){
+out.push(f)
+continue
+}
+let g=rewrite(f,table,lay.slots,lay.hash,fids)?
+match lay.base.get(fid){
+some(base)=>out.push(instrument(g,base,lay.offs.get(fid).unwrap_or([]),table))
+none=>out.push(g)
+}
+}
+ok(out)
+}

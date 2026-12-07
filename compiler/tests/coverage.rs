@@ -263,3 +263,384 @@ fn a_dependency_is_not_part_of_the_report() {
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     assert_eq!(report(&o), want);
 }
+
+// ---------------------------------------------------------------------------------------------- native, lcov, jobs, merging
+
+/// A program with most of what a branch can be: an `if` chain, a `match` on an enum, on integers and on text, a loop, a `for`, `and`/`or`,
+/// a generic function, a method, a recursion, a closure and a function nothing calls; two plain tests and a property.
+const RICH: &str = "enum Kind {
+    A
+    B
+    C
+    D
+}
+
+fn label(k: Kind) -> Str {
+    match k {
+        A => \"a\"
+        B => \"b\"
+        C => \"c\"
+        D => \"d\"
+    }
+}
+
+fn word(n: Int) -> Str {
+    match n {
+        1 => \"one\"
+        2 => \"two\"
+        _ => \"many\"
+    }
+}
+
+fn fib(n: Int) -> Int {
+    if n < 2 {
+        return n
+    }
+    fib(n - 1) + fib(n - 2)
+}
+
+fn sum_to(n: Int) -> Int {
+    var t = 0
+    var i = 0
+    while i < n {
+        t += i
+        i += 1
+    }
+    t
+}
+
+fn count(s: Str) -> Int {
+    var c = 0
+    for w in s.split(\" \") {
+        if w != \"\" and w != \"-\" {
+            c += 1
+        }
+    }
+    c
+}
+
+fn pick[T](a: T, b: T, first: Bool) -> T {
+    if first {
+        a
+    } else {
+        b
+    }
+}
+
+struct Acc {
+    n: Int
+}
+
+impl Acc {
+    fn add(mut self, k: Int) {
+        if k > 0 or self.n == 0 {
+            self.n += k
+        }
+    }
+
+    fn reset(mut self) {
+        self.n = 0
+    }
+}
+
+fn never(x: Int) -> Int {
+    x * 7
+}
+
+test \"values\" {
+    assert label(Kind.A) == \"a\"
+    assert label(Kind.C) == \"c\"
+    assert word(1) == \"one\"
+    assert word(9) == \"many\"
+    assert fib(10) == 55
+    assert sum_to(5) == 10
+    assert count(\"a  b - c\") == 3
+    assert pick(1, 2, true) == 1
+    assert pick(\"x\", \"y\", false) == \"y\"
+}
+
+test \"acc\" {
+    var a = Acc { n: 0 }
+    a.add(3)
+    a.add(-1)
+    assert a.n == 3
+    let xs = [1, 2, 3].map(|x| x * 2)
+    assert xs[2] == 6
+}
+
+prop \"fib of two\" (n: Int) {
+    assert fib(2) == 1 and n == n
+}
+";
+
+const ANDOR: &str = "fn both(a: Bool, b: Bool) -> Bool {
+    a and b
+}
+
+fn flag(x: Bool) -> Int {
+    let ok = x
+    if ok {
+        return 1
+    }
+    2
+}
+
+fn pick[T](a: T, b: T, first: Bool) -> T {
+    if first {
+        a
+    } else {
+        b
+    }
+}
+
+fn never(a: Bool) -> Bool {
+    not a
+}
+
+test \"t\" {
+    assert both(true, true)
+    assert flag(true) == 1
+    assert pick(1, 2, true) == 1
+    assert pick(\"a\", \"b\", false) == \"b\"
+}
+";
+
+
+/// Tasks, a test that waits, a replaced file system, a branch inside a closure and a `main` that returns a `Res`.
+const TASKS: &str = "use std.task
+use std.fs
+
+fn worker(n: Int) -> Int {
+    if n > 2 {
+        return n * 2
+    }
+    n
+}
+
+fn load(path: Str) -> Int {
+    match fs.read_text(path) {
+        ok(t) => t.len()
+        err(_) => 0 - 1
+    }
+}
+
+fn scale(xs: List[Int], k: Int) -> List[Int] {
+    xs.map(|x| if x > 1 { x * k } else { x })
+}
+
+fn main() -> Res[(), Str] {
+    print(worker(1))
+    ok(())
+}
+
+test \"tasks\" {
+    task.pool(2)
+    let total = task.scope(|s| {
+        let a = s.spawn(|| worker(5))
+        let b = s.spawn(|| worker(1))
+        a.join() + b.join()
+    })
+    assert total == 11
+}
+
+test \"sleeps\" {
+    task.sleep(1)
+    assert worker(3) == 6
+}
+
+test \"memory fs\" {
+    with fs = fs.memory() {
+        let _w = fs.write_text(\"a.txt\", \"hello\")
+        assert load(\"a.txt\") == 5
+        assert load(\"missing\") == -1
+    }
+}
+
+test \"closure branch\" {
+    assert scale([1, 2, 3], 2) == [1, 4, 6]
+}
+";
+
+#[test]
+fn the_native_run_counts_what_the_interpreter_counts() {
+    for (name, src) in [("some", SRC), ("rich", RICH), ("andor", ANDOR), ("tasks", TASKS)] {
+        let dir = project(src);
+        let a = cov(&dir, &["--coverage"]);
+        let b = cov(&dir, &["--coverage", "--native"]);
+        assert_eq!(a.status, 0, "{name}: {}{}", a.stdout, a.stderr);
+        assert_eq!(b.status, 0, "{name}: {}{}", b.stdout, b.stderr);
+        assert_eq!(report(&a), report(&b), "{name}: native and interpreter disagree");
+        // the same in JSON, and in the tracefile line for line (the counts too: both count each time a block runs)
+        let ja = cov(&dir, &["--coverage", "--json"]);
+        let jb = cov(&dir, &["--coverage", "--json", "--native"]);
+        let at = |o: &Out| o.stdout[o.stdout.find("\"coverage\":").unwrap()..].to_string();
+        assert_eq!(at(&ja), at(&jb), "{name}");
+        cov(&dir, &["--lcov", "a.info"]);
+        cov(&dir, &["--lcov", "b.info", "--native"]);
+        let la = std::fs::read_to_string(dir.join("a.info")).unwrap();
+        let lb = std::fs::read_to_string(dir.join("b.info")).unwrap();
+        assert_eq!(la, lb, "{name}: the tracefiles differ");
+        // the native program leaves nothing behind
+        assert!(!dir.join("target/cover").exists(), "{name}: target/cover is still there");
+    }
+}
+
+#[test]
+fn a_test_that_fails_natively_is_run_again_for_its_message() {
+    let src = SRC.replace("assert classify(5) == \"pos\"", "assert classify(5) == \"nope\"");
+    let dir = project(&src);
+    let a = cov(&dir, &["--coverage"]);
+    let b = cov(&dir, &["--coverage", "--native"]);
+    assert_eq!(b.status, 1, "{}{}", b.stdout, b.stderr);
+    assert!(b.stdout.contains("FAIL") && b.stdout.contains("assertion failed"), "{}", b.stdout);
+    assert_eq!(report(&a), report(&b));
+}
+
+#[test]
+fn native_needs_coverage_and_refuses_sim_and_changed() {
+    let dir = project(SRC);
+    let o = cov(&dir, &["--native"]);
+    assert_eq!(o.status, 2, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("--native needs --coverage"), "{}", o.stderr);
+    let o = cov(&dir, &["--coverage", "--native", "--sim"]);
+    assert_eq!(o.status, 2, "{}{}", o.stdout, o.stderr);
+    let o = cov(&dir, &["--lcov"]);
+    assert_eq!(o.status, 2, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("--lcov needs a file name"), "{}", o.stderr);
+}
+
+/// The structure of a tracefile, and its totals: (lines found, lines hit, branches found, branches hit) over all files.
+fn check_lcov(text: &str) -> (usize, usize, usize, usize) {
+    assert!(text.ends_with("end_of_record\n"), "{text}");
+    let mut total = (0, 0, 0, 0);
+    let mut lines = text.lines().peekable();
+    while lines.peek().is_some() {
+        assert_eq!(lines.next().unwrap(), "TN:");
+        let sf = lines.next().unwrap();
+        assert!(sf.starts_with("SF:") && sf.len() > 3, "{sf}");
+        let (mut da, mut hit, mut last) = (0, 0, 0);
+        while lines.peek().unwrap().starts_with("DA:") {
+            let (l, c) = lines.next().unwrap()[3..].split_once(',').expect("DA:line,count");
+            let (l, c): (usize, usize) = (l.parse().unwrap(), c.parse().unwrap());
+            assert!(l > last, "DA lines ascend and are unique: {l} after {last}");
+            last = l;
+            da += 1;
+            hit += (c > 0) as usize;
+        }
+        assert_eq!(lines.next().unwrap(), format!("LF:{da}"));
+        assert_eq!(lines.next().unwrap(), format!("LH:{hit}"));
+        let (mut br, mut taken) = (0, 0);
+        let mut seen = std::collections::HashSet::new();
+        while lines.peek().unwrap().starts_with("BRDA:") {
+            let f: Vec<usize> = lines.next().unwrap()[5..].split(',').map(|x| x.parse().unwrap()).collect();
+            assert_eq!(f.len(), 4);
+            assert!(seen.insert((f[0], f[1], f[2])), "a branch given twice");
+            br += 1;
+            taken += (f[3] > 0) as usize;
+        }
+        assert_eq!(lines.next().unwrap(), format!("BRF:{br}"));
+        assert_eq!(lines.next().unwrap(), format!("BRH:{taken}"));
+        assert_eq!(lines.next().unwrap(), "end_of_record");
+        total = (total.0 + da, total.1 + hit, total.2 + br, total.3 + taken);
+    }
+    total
+}
+
+#[test]
+fn lcov_writes_a_tracefile() {
+    let dir = project(SRC);
+    let o = cov(&dir, &["--lcov", "out.info"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    // `--lcov` asks for the report too
+    assert!(o.stdout.contains("coverage:"), "{}", o.stdout);
+    let text = std::fs::read_to_string(dir.join("out.info")).unwrap();
+    // the same numbers as the report: lines 7/11, branches 6/8
+    assert_eq!(check_lcov(&text), (11, 7, 8, 6), "{text}");
+    assert!(text.starts_with("TN:\nSF:t.sq\nDA:2,"), "{text}");
+    // a line not run, and a side of the `if` at line 5 that was never taken
+    assert!(text.contains("\nDA:6,0\n"), "{text}");
+    assert!(text.contains("\nBRDA:5,0,0,1\nBRDA:5,0,1,0\n"), "{text}");
+    assert!(text.ends_with("BRF:8\nBRH:6\nend_of_record\n"), "{text}");
+    // a package: one record for each file, the paths as the report has them
+    let dir = scratch("coverage-lcov-pkg");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("siq.toml"), "[package]\nname = \"cp\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(dir.join("src/main.sq"), "use pkg.util\n\nfn main() {\n    print(util.twice(2))\n}\n\ntest \"twice\" {\n    assert util.twice(2) == 4\n}\n").unwrap();
+    std::fs::write(dir.join("src/util.sq"), "pub fn twice(n: Int) -> Int {\n    n * 2\n}\n\npub fn never(n: Int) -> Int {\n    n * 3\n}\n").unwrap();
+    let o = siq_in(&dir, &["test", "--lcov=cov.info"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let text = std::fs::read_to_string(dir.join("cov.info")).unwrap();
+    assert_eq!(check_lcov(&text), (3, 1, 0, 0), "{text}");
+    assert!(text.contains("SF:src/main.sq\n") && text.contains("SF:src/util.sq\n"), "{text}");
+    // `lcov` itself, where it is installed, reads it
+    if let Ok(o) = std::process::Command::new("lcov").arg("--summary").arg(dir.join("cov.info")).output() {
+        let said = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success() && said.contains("lines"), "{said}");
+    }
+}
+
+#[test]
+fn jobs_add_up_the_counts() {
+    let dir = project(RICH);
+    let one = cov(&dir, &["--coverage"]);
+    assert_eq!(one.status, 0, "{}{}", one.stdout, one.stderr);
+    for extra in [vec!["--jobs", "3"], vec!["--native", "--jobs", "3"], vec!["--native", "--jobs", "1"]] {
+        let mut args = vec!["--coverage"];
+        args.extend(extra.iter().copied());
+        let o = cov(&dir, &args);
+        assert_eq!(o.status, 0, "{extra:?}: {}{}", o.stdout, o.stderr);
+        assert_eq!(report(&o), report(&one), "{extra:?}");
+    }
+    // the tests' own lines keep the order of the program
+    let o = cov(&dir, &["--coverage", "--native", "--jobs", "2"]);
+    let names: Vec<&str> = o.stdout.lines().filter(|l| l.starts_with("ok")).collect();
+    assert!(names[0].contains("\"values\"") && names[1].contains("\"acc\"") && names[2].contains("fib of two"), "{}", o.stdout);
+}
+
+#[test]
+fn test_files_that_use_one_module_are_merged_by_what_each_outcome_did() {
+    let dir = scratch("coverage-merge");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("siq.toml"), "[package]\nname = \"m1\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(dir.join("src/lib.sq"), "pub fn sign(n: Int) -> Int {\n    if n > 0 {\n        return 1\n    }\n    if n < 0 {\n        return 0 - 1\n    }\n    0\n}\n").unwrap();
+    std::fs::write(dir.join("src/a.sq"), "use pkg.lib\n\ntest \"pos\" {\n    assert lib.sign(5) == 1\n}\n").unwrap();
+    std::fs::write(dir.join("src/b.sq"), "use pkg.lib\n\ntest \"neg\" {\n    assert lib.sign(-5) == -1\n}\n").unwrap();
+    // each file alone takes some of the four sides; together they take three (`n > 0` both ways, `n < 0` true), not the larger of the two
+    for args in [vec!["--coverage"], vec!["--coverage", "--native"]] {
+        let mut a = vec!["test", "src/a.sq"];
+        a.extend(args.iter().copied());
+        let alone = siq_in(&dir, &a);
+        assert!(alone.stdout.contains("lib.sq: lines 2/5 (40.0%), branches 1/4 (25.0%)"), "{}{}", alone.stdout, alone.stderr);
+        let mut both = vec!["test", "src/a.sq", "src/b.sq"];
+        both.extend(args.iter().copied());
+        let o = siq_in(&dir, &both);
+        assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        assert!(o.stdout.contains("src/lib.sq: lines 4/5 (80.0%), branches 3/4 (75.0%)"), "{}", o.stdout);
+        assert!(o.stdout.contains("branches not taken at lines: 5"), "{}", o.stdout);
+    }
+    // the tracefile sums the counts of the lines
+    let o = siq_in(&dir, &["test", "src/a.sq", "src/b.sq", "--lcov", "m.info"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let text = std::fs::read_to_string(dir.join("m.info")).unwrap();
+    assert_eq!(check_lcov(&text), (5, 4, 4, 3), "{text}");
+    assert!(text.contains("\nDA:2,2\n"), "line 2 ran once in each file:\n{text}");
+}
+
+#[test]
+fn coverage_costs_nothing_when_it_is_not_asked_for() {
+    // The counters are a pass that only `--coverage --native` turns on: a program built before and after a native coverage run is the
+    // same bytes, and a plain test run has no report.
+    let dir = project(SRC);
+    let build = |out: &str| {
+        let o = siq_in(&dir, &["build", "t.sq", "-o", out]);
+        assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        std::fs::read(dir.join(out)).unwrap()
+    };
+    let before = build("one.bin");
+    assert_eq!(cov(&dir, &["--coverage", "--native"]).status, 0);
+    let after = build("two.bin");
+    assert!(before == after, "a build changed after a native coverage run");
+    // and a plain build has neither the driver nor the counters: nothing of `std.covrt` is in it
+    assert!(!before.windows(12).any(|w| w == b"cover driver"), "the driver of --native is in a plain build");
+    assert!(!cov(&dir, &[]).stdout.contains("coverage"));
+}

@@ -1,16 +1,27 @@
 // `siq test --coverage`: which lines and which branches of the program's own files the tests ran. The interpreter counts how often
 // each block ran and where each branch and switch went (`Interp.tally_start`); this turns the counts into lines of source: a
 // line is a line of some instruction of the program, and it is covered when a block holding one of them ran.
+use pkg.covermode
 use pkg.diag
 use pkg.interp
 use pkg.lower
 use pkg.sir
-/// What the tests did to one file: line -> how often a block with an instruction on it ran (0: never), and line ->
-/// (outcomes of its branches and switches that count, outcomes taken).
+/// One outcome of a branch or a switch: its line, the branch it belongs to (the function, the column and a number for the branches
+/// that start at one place), which outcome it is (0 and 1 for an `if`: else and then; a `match`: the arms in order, the default last)
+/// and how often it was taken.
+pub struct Br{
+pub line:Int
+pub site:Str
+pub o:Int
+pub hits:Int
+}
+/// What the tests did to one file: line -> how often a block with an instruction on it ran (0: never), and outcome (`site|o`) ->
+/// the outcomes of the branches and switches that count (not the ones that only trap), taken or not. Two runs of the same file are
+/// merged by what each outcome did: a branch one test found true and another found false has both.
 pub struct FileCov{
 pub name:Str
 pub lines:Map[Int,Int]
-pub branches:Map[Int,(Int,Int)]
+pub branches:Map[Str,Br]
 }
 // A block that only traps or cannot be reached (a failed bounds check, an `unreachable` default of a `match`, a `panic`) is not an
 // outcome a test is asked to reach.
@@ -75,21 +86,26 @@ files.len()-1
 /// so are the closures inside them: a test is not what is being covered. Only positions inside the files of `src` count: the text of
 /// the library lies beyond them.
 pub fn collect(it:interp.Interp,tests:List[lower.TestInfo],src:diag.Source)->List[FileCov]{
+collect_counts(it.funcs,tests,src,it.tally_base,it.tally,it.tally_out)
+}
+/// `collect` from the counts themselves: `tally[tally_base[f]+b]` is how often block `b` of function `f` ran and
+/// `outs[(tally_base[f]+b)*4096+o]` how often its branch or switch took outcome `o`.
+pub fn collect_counts(funcs:List[sir.Func],tests:List[lower.TestInfo],src:diag.Source,tally_base:List[Int],tally:List[Int],outs:Map[Int,Int])->List[FileCov]{
 var skip:List[Bool]=[]
 var spans:List[(Int,Int)]=[]
-for _k in 0..it.funcs.len(){
+for _k in 0..funcs.len(){
 skip.push(false)
 }
 for t in tests{
 skip.set(t.fid,true)
-spans.push(span(it.funcs[t.fid]))
+spans.push(span(funcs[t.fid]))
 }
 var files:List[FileCov]=[]
-for fid in 0..it.funcs.len(){
+for fid in 0..funcs.len(){
 if skip[fid]{
 continue
 }
-let f=it.funcs[fid]
+let f=funcs[fid]
 let sp=span(f)
 if sp.0==0{
 continue
@@ -103,9 +119,10 @@ inside=true
 if inside{
 continue
 }
-let base=it.tally_base[fid]
+let base=tally_base[fid]
+var seqs:Map[Str,Int]=Map.new()
 for b in 0..f.blocks.len(){
-let hits=it.tally[base+b]
+let hits=tally[base+b]
 let blk=f.blocks[b]
 for v in blk.insts{
 let at=pos_of(f,v)
@@ -164,43 +181,50 @@ let loc=src.locate(at-1)
 if targets.len()<2{
 continue
 }
-var total=0
-var taken=0
+var live:List[Int]=[]
 for o in 0..targets.len(){
-if dead_end(f,targets[o]){
+if not dead_end(f,targets[o]){
+live.push(o)
+}
+}
+if live.len()<2{
 continue
 }
-total+=1
-if it.tally_out.get((base+b)*4096+(if o>4095{4095}else{o})).unwrap_or(0)>0{
-taken+=1
-}
-}
-if total<2{
-continue
-}
+let at_col="{loc.1}|{loc.2}"
+let seq=seqs.get(at_col).unwrap_or(0)
+seqs[at_col]=seq+1
+let site="{covermode.ident(f.name)}|{loc.1}|{loc.2}|{seq}"
 let fi=file_of(mut files,loc.0)
-let was=files[fi].branches.get(loc.1).unwrap_or((0,0))
-let _o=files[fi].branches.insert(loc.1,(was.0+total,was.1+taken))
+for o in live{
+let taken=outs.get((base+b)*4096+(if o>4095{4095}else{o})).unwrap_or(0)
+let _o=files[fi].branches.insert("{site}|{o}",Br{line:loc.1,site:site,o:o,hits:taken})
+}
 }
 }
 files
 }
-/// `a` and `b` in one list: the lines run by either, the branches taken by either.
+/// `a` and `b` in one list: a line's counts added, an outcome taken by either is taken (two runs of one file: two test files that use
+/// a module, or two packages).
 pub fn merge(a:List[FileCov],b:List[FileCov])->List[FileCov]{
 var out=a
 for f in b{
 let k=file_of(mut out,f.name)
 for l in f.lines.keys(){
 let n=f.lines.get(l).unwrap_or(0)
-let was=out[k].lines.get(l).unwrap_or(0-1)
-if n>was{
-let _o=out[k].lines.insert(l,n)
+let was=out[k].lines.get(l).unwrap_or(0)
+let _o=out[k].lines.insert(l,was+n)
 }
+for key in f.branches.keys(){
+match f.branches.get(key){
+some(br)=>{
+let was=match out[k].branches.get(key){
+some(x)=>x.hits
+none=>0
 }
-for l in f.branches.keys(){
-let n=f.branches.get(l).unwrap_or((0,0))
-let was=out[k].branches.get(l).unwrap_or((0,0))
-let _o=out[k].branches.insert(l,(if n.0>was.0{n.0}else{was.0},if n.1>was.1{n.1}else{was.1}))
+let _o=out[k].branches.insert(key,Br{line:br.line,site:br.site,o:br.o,hits:was+br.hits})
+}
+none=>{}
+}
 }
 }
 out
@@ -217,10 +241,16 @@ run+=1
 }
 var outs=0
 var taken=0
-for l in f.branches.keys(){
-let n=f.branches.get(l).unwrap_or((0,0))
-outs+=n.0
-taken+=n.1
+for key in f.branches.keys(){
+outs+=1
+match f.branches.get(key){
+some(br)=>{
+if br.hits>0{
+taken+=1
+}
+}
+none=>{}
+}
 }
 (lines,run,outs,taken)
 }
@@ -248,10 +278,14 @@ out.sorted()
 // The lines with a branch outcome not taken, ascending.
 fn missed_branches(f:FileCov)->List[Int]{
 var out:List[Int]=[]
-for l in f.branches.keys(){
-let n=f.branches.get(l).unwrap_or((0,0))
-if n.1<n.0{
-out.push(l)
+for key in f.branches.keys(){
+match f.branches.get(key){
+some(br)=>{
+if br.hits==0 and not out.contains(br.line){
+out.push(br.line)
+}
+}
+none=>{}
 }
 }
 out.sorted()
@@ -348,4 +382,87 @@ tt+=c.3
 rows.push("\{\"file\":{diag.json_str(f.name)},\"lines\":\{\"total\":{c.0},\"covered\":{c.1},\"percent\":{pct(tenths(c.1,c.0))},\"missed\":{ints_json(missed_lines(f))}\},\"branches\":\{\"total\":{c.2},\"covered\":{c.3},\"percent\":{pct(tenths(c.3,c.2))},\"missed\":{ints_json(missed_branches(f))}\}\}")
 }
 "\{\"files\":[{rows.join(",")}],\"total\":\{\"lines\":\{\"total\":{tl},\"covered\":{tr},\"percent\":{pct(tenths(tr,tl))}\},\"branches\":\{\"total\":{to},\"covered\":{tt},\"percent\":{pct(tenths(tt,to))}\}\}\}"
+}
+/// The report as an LCOV tracefile (the format `lcov` and `genhtml` read): for each file `TN:`, `SF:` its name, a `DA:line,count` for
+/// each line with code, `LF:` and `LH:`, a `BRDA:line,block,branch,taken` for each outcome of a branch (the branches that start at one
+/// line are numbered from 0 in the order of their names, the outcomes of one as the outcome's number), `BRF:` and `BRH:`, and
+/// `end_of_record`.
+pub fn lcov(files0:List[FileCov])->Str{
+let files=sorted_files(files0)
+var out:List[Str]=[]
+for f in files{
+out.push("TN:")
+out.push("SF:{f.name}")
+var lf=0
+var lh=0
+for l in f.lines.keys().sorted(){
+let n=f.lines.get(l).unwrap_or(0)
+out.push("DA:{l},{n}")
+lf+=1
+if n>0{
+lh+=1
+}
+}
+out.push("LF:{lf}")
+out.push("LH:{lh}")
+var by_line:Map[Int,List[Str]]=Map.new()
+for key in f.branches.keys(){
+match f.branches.get(key){
+some(br)=>{
+var ks=by_line.get(br.line).unwrap_or([])
+ks.push(key)
+by_line[br.line]=ks
+}
+none=>{}
+}
+}
+var brf=0
+var brh=0
+for l in by_line.keys().sorted(){
+var sites:List[Str]=[]
+let ks=by_line.get(l).unwrap_or([])
+for key in ks{
+match f.branches.get(key){
+some(br)=>{
+if not sites.contains(br.site){
+sites.push(br.site)
+}
+}
+none=>{}
+}
+}
+let order=sites.sorted()
+for bi in 0..order.len(){
+var rows:List[Int]=[]
+var hits_of:Map[Int,Int]=Map.new()
+for key in ks{
+match f.branches.get(key){
+some(br)=>{
+if br.site==order[bi]{
+rows.push(br.o)
+hits_of[br.o]=br.hits
+}
+}
+none=>{}
+}
+}
+for o in rows.sorted(){
+let hits=hits_of.get(o).unwrap_or(0)
+out.push("BRDA:{l},{bi},{o},{hits}")
+brf+=1
+if hits>0{
+brh+=1
+}
+}
+}
+}
+out.push("BRF:{brf}")
+out.push("BRH:{brh}")
+out.push("end_of_record")
+}
+if out.is_empty(){
+return ""
+}
+let body=out.join("\n")
+"{body}\n"
 }

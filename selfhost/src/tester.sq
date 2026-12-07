@@ -3,10 +3,12 @@ use std.io
 use std.fs
 use std.time
 use std.task
+use pkg.benchcli
 use pkg.build
 use pkg.changed
 use pkg.codegen
 use pkg.coverage
+use pkg.covermode
 use pkg.diag
 use pkg.fuzzer
 use pkg.front
@@ -210,14 +212,276 @@ fs.exists("{r}/{name}")and not fs.exists("{r}/{seg}/siq.toml")
 none=>true
 }
 }
-// `run_all` on one thread with the interpreter counting blocks and branches: the results, and the coverage of the program's files.
-fn run_covered(p:lower.Lowered,ids:List[Int],dirs:List[Str],main_path:Str,src:diag.Source)->(List[Ran],List[coverage.FileCov])!io!fs!env!time!net!unsafe!ffi{
+// One worker of `--coverage --jobs N`: builds the program, runs the tests it takes from the shared counter, and gives their results with
+// the counts of its interpreter (each worker counts alone and the counts are added up after).
+fn work_cov(j:Job)->(List[(Int,Ran)],List[Int],Map[Int,Int])!io!fs!env!time!net!unsafe!ffi{
+var out:List[(Int,Ran)]=[]
+let built=if j.one_at_a_time{
+j.gate.read(|_n|front.program_diag_in(j.main,build.std_dir(j.stddir),true,true,j.passes,j.whole))
+}else{
+front.program_diag_in(j.main,build.std_dir(j.stddir),true,true,j.passes,j.whole)
+}
+match built{
+ok(checked)=>{
+let p=checked.0
 var it=interp.new_runner(p.0,p.1,host.make([],false))
 it.tally_start()
+loop{
+let k=j.next.add(1)
+if k>=j.ids.len(){
+break
+}
+out.push((k,run_one(mut it,j.file,p.5[j.ids[k]],j.dirs[k])))
+}
+(out,it.tally,it.tally_out)
+}
+err(_)=>(out,[],Map.new())
+}
+}
+// `run_all` with the interpreter counting blocks and branches: the results, and the coverage of the program's files. On one thread it
+// is the one interpreter; on more each worker has its own and the counts are added up (a block's count is how often it ran in all).
+fn run_covered(p:lower.Lowered,ids:List[Int],dirs:List[Str],main_path:Str,src:diag.Source,stddir:Str,passes:Int,whole:Bool,jobs:Int)->(List[Ran],List[coverage.FileCov])!io!fs!env!time!net!unsafe!ffi!async{
+var it=interp.new_runner(p.0,p.1,host.make([],false))
+it.tally_start()
+if jobs<=1 or ids.len()<2{
 var out:List[Ran]=[]
 for id in ids{
 out.push(run_one(mut it,main_path,p.5[id],dirs[out.len()]))
 }
+return(out,coverage.collect(it,p.5,src))
+}
+let job=Job{main:main_path,stddir:stddir,passes:passes,whole:whole,ids:ids,dirs:dirs,file:main_path,next:Atomic.new(0),gate:Shared.new(0),one_at_a_time:build.host_target()==codegen.TARGET_MACOS}
+let n=if jobs<ids.len(){jobs}else{ids.len()}
+task.pool(n)
+let parts=task.scope(|s|{
+var handles:List[task.Handle[(List[(Int,Ran)],List[Int],Map[Int,Int])]]=[]
+for _w in 0..n{
+handles.push(s.spawn(||work_cov(job)))
+}
+handles.map(|h|h.join())
+})
+var by:Map[Int,Ran]=Map.new()
+var tally=it.tally
+var outs:Map[Int,Int]=Map.new()
+for part in parts{
+for r in part.0{
+let _old=by.insert(r.0,r.1)
+}
+if part.1.len()==tally.len(){
+for i in 0..tally.len(){
+tally.set(i,tally[i]+part.1[i])
+}
+}
+for key in part.2.keys(){
+let _o=outs.insert(key,outs.get(key).unwrap_or(0)+part.2.get(key).unwrap_or(0))
+}
+}
+var out:List[Ran]=[]
+for k in 0..ids.len(){
+match by.get(k){
+some(r)=>out.push(r)
+none=>out.push(Ran{file:main_path,name:p.5[ids[k]].name,failure:some("the test did not run: a worker could not build the program"),micros:0,cases:-1,sim:-1,seed:-1})
+}
+}
+(out,coverage.collect_counts(p.0,p.5,src,it.tally_base,tally,outs))
+}
+// ---------------------------------------------------------------- `--coverage --native`
+// What one native run of a test gave: whether it passed (the program wrote its counters), what it said on the error stream, the number
+// of counters it knew, the counters it counted (index, count) and how long it took in microseconds.
+struct NRun{
+ok:Bool
+err:Str
+slots:Int
+hash:Int
+hits:List[(Int,Int)]
+micros:Int
+}
+// The tests the native program runs: the plain `test` blocks (a `prop` and a `fuzz` block need the interpreter's generators).
+fn plain(t:lower.TestInfo)->Bool{
+not t.is_prop and not t.is_fuzz and not t.is_bench
+}
+// What the workers of a native run share: the program, where the files of the children go, the tests (their numbers in the program's
+// driver) and the counter the workers take the next one from.
+struct NJob{
+exe:Str
+work:Str
+windows:Bool
+nums:List[Int]
+next:Atomic[Int]
+}
+fn quoted(s:Str)->Str{
+"\"{s}\""
+}
+fn le32(b:Bytes,at:Int)->Int{
+b.byte_at(at)|(b.byte_at(at+1)<<8)|(b.byte_at(at+2)<<16)|(b.byte_at(at+3)<<24)
+}
+// Runs test `num` in a child process and reads the counters it wrote.
+fn native_one(j:NJob,num:Int)->NRun!fs!unsafe!ffi!time{
+let start=time.now()
+let out="{j.work}/cov-{num}.bin"
+let sout="{j.work}/cov-{num}.out"
+let serr="{j.work}/cov-{num}.err"
+let _gone=fs.remove(out)
+var line="{quoted(j.exe)} --test {num} --out {quoted(out)} < {if j.windows{"NUL"}else{"/dev/null"}} > {quoted(sout)} 2> {quoted(serr)}"
+if j.windows{
+line="\"{line}\""
+}
+let raw=build.shell(line)
+let status=if raw==0{0}else if j.windows{raw}else if raw/256==0{-1}else{raw/256}
+let said=match fs.read_text(serr){
+ok(t)=>t.trim()
+err(_)=>""
+}
+var hits:List[(Int,Int)]=[]
+var slots=0
+var hash=0
+var good=false
+if status==0{
+match fs.read_bytes(out){
+ok(b)=>{
+if b.len()>=9 and b.byte_at(0)==1{
+good=true
+slots=le32(b,1)
+hash=le32(b,5)
+var at=9
+while at+8<=b.len(){
+hits.push((le32(b,at),le32(b,at+4)))
+at+=8
+}
+}
+}
+err(_)=>{}
+}
+}
+let _a=fs.remove(out)
+let _b=fs.remove(sout)
+let _c=fs.remove(serr)
+let why=if said!=""{said}else{"the native program stopped with status {status}"}
+NRun{ok:good,err:why,slots:slots,hash:hash,hits:hits,micros:time.elapsed(start).nanos()/1000}
+}
+fn native_work(j:NJob)->List[(Int,NRun)]!fs!unsafe!ffi!time{
+var out:List[(Int,NRun)]=[]
+loop{
+let k=j.next.add(1)
+if k>=j.nums.len(){
+break
+}
+if j.nums[k]>=0{
+out.push((k,native_one(j,j.nums[k])))
+}
+}
+out
+}
+fn first_line(s:Str)->Str{
+s.split("\n")[0]
+}
+// `run_covered` with the plain tests run by a native program that counts (`covermode.sq`), a child process for each, `jobs` at a time;
+// the tests it cannot run (`prop`, `fuzz`) and the ones that failed there run on the interpreter, which gives the message and counts
+// them too. The counts of both go into one table and one report, so the numbers are the interpreter's whenever the tests agree.
+fn run_native(p:lower.Lowered,ids:List[Int],dirs:List[Str],main_path:Str,src:diag.Source,stddir:Str,passes:Int,whole:Bool,jobs:Int)->(List[Ran],List[coverage.FileCov])!io!fs!env!time!net!unsafe!ffi!async{
+var number:Map[Int,Int]=Map.new()
+var n=0
+for ti in 0..p.5.len(){
+if plain(p.5[ti]){
+number[ti]=n
+n+=1
+}
+}
+let lay=covermode.layout(p.0,src.parts)
+if lay.clash{
+io.eprint("error: two functions of the program have one name, so the native counters have no fixed place")
+proc.quit(2)
+}
+let base=benchcli.base_of(main_path)
+let target=build.host_target()
+var exe=""
+let scratch="{base}/target/cover"
+match build.executable_in(main_path,build.std_dir(stddir),target,false,false,"",passes|opt.COVN,whole){
+ok(built)=>{
+let _a=fs.create_dir("{base}/target")
+let _b=fs.create_dir(scratch)
+exe="{scratch}/siq-cover{build.exe_extension(target)}"
+if not build.write_bytes(exe,built.0)or not build.make_executable(exe){
+io.eprint("error: cannot write `{exe}`")
+proc.quit(2)
+}
+}
+err(errs)=>{
+for e in errs{
+io.eprint(build.error_text(e))
+}
+proc.quit(2)
+}
+}
+var nums:List[Int]=[]
+for id in ids{
+nums.push(number.get(id).unwrap_or(-1))
+}
+let job=NJob{exe:exe,work:scratch,windows:target==codegen.TARGET_WINDOWS,nums:nums,next:Atomic.new(0)}
+var ran_native:Map[Int,NRun]=Map.new()
+var workers=if jobs<ids.len(){jobs}else{ids.len()}
+if workers<1{
+workers=1
+}
+if workers==1{
+for r in native_work(job){
+let _o=ran_native.insert(r.0,r.1)
+}
+}else{
+task.pool(workers)
+let parts=task.scope(|s|{
+var handles:List[task.Handle[List[(Int,NRun)]]]=[]
+for _w in 0..workers{
+handles.push(s.spawn(||native_work(job)))
+}
+handles.map(|h|h.join())
+})
+for part in parts{
+for r in part{
+let _o=ran_native.insert(r.0,r.1)
+}
+}
+}
+var it=interp.new_runner(p.0,p.1,host.make([],false))
+it.tally_start()
+var out:List[Ran]=[]
+for k in 0..ids.len(){
+let t=p.5[ids[k]]
+match ran_native.get(k){
+some(r)=>{
+if r.ok{
+if r.slots!=lay.slots or r.hash!=lay.hash{
+io.eprint("error: the native program and the interpreter's program do not count the same things ({r.slots} and {lay.slots} counters): the two builds differ")
+proc.quit(2)
+}
+for h in r.hits{
+let fid=lay.fids[h.0]
+let at=it.tally_base[fid]+lay.blocks[h.0]
+let o=lay.outs[h.0]
+if o<0{
+it.tally.set(at,it.tally[at]+h.1)
+}else{
+let key=at*4096+(if o>4095{4095}else{o})
+let _o=it.tally_out.insert(key,it.tally_out.get(key).unwrap_or(0)+h.1)
+}
+}
+out.push(Ran{file:main_path,name:t.name,failure:none,micros:r.micros,cases:-1,sim:-1,seed:-1})
+}else{
+// Failed natively: the interpreter says why, and counts what the test ran before it did.
+var again=run_one(mut it,main_path,t,dirs[k])
+if again.failure.is_none(){
+again.failure=some("the native program failed and the interpreter did not: {first_line(r.err)}")
+}
+out.push(again)
+}
+}
+none=>out.push(run_one(mut it,main_path,t,dirs[k]))
+}
+}
+let _gone=fs.remove(exe)
+// The directories go too when nothing else is in them (`remove` takes no directory that has files).
+let _dir=fs.remove(scratch)
+let _target=fs.remove("{base}/target")
 (out,coverage.collect(it,p.5,src))
 }
 // `--sim`: a test block runs once for each seed, the world of `simhost.make` around it; the first seed that fails ends the test, and the
@@ -255,7 +519,8 @@ out.push(run_sim_one(mut it,main_path,p.5[id],dirs[out.len()],base,seeds))
 }
 out
 }
-/// `test [FILE...] [--filter NAME]... [--list] [--json] [--jobs N] [--changed] [--no-opt|--opt=LIST] [--std DIR]`: run the tests
+/// `test [FILE...] [--filter NAME]... [--list] [--json] [--jobs N] [--changed] [--no-opt|--opt=LIST] [--std DIR] [--coverage [--native]
+/// [--coverage-min N] [--lcov FILE]]`: run the tests
 /// of each file (of the package around the working directory when none is named). `--filter` keeps the tests whose name has
 /// the text (or matches the glob with `*` and `?`); several filters keep what any of them keeps. `--list` prints the tests
 /// (kind, name, file, line) and runs none. `--jobs N` runs them on N threads (an interpreter each; the report keeps the order of
@@ -267,6 +532,8 @@ var listing=false
 var only_changed=false
 var jobs=1
 var with_cov=false
+var with_native=false
+var lcov_path=""
 var cov_min=-1
 var with_sim=false
 var sim_seed=-1
@@ -307,6 +574,20 @@ proc.quit(2)
 }
 }
 }else if a=="--coverage"{
+with_cov=true
+}else if a=="--native"{
+with_native=true
+}else if a=="--lcov"or a.starts_with("--lcov="){
+if a.starts_with("--lcov="){
+lcov_path=a.byte_slice(7,a.byte_len())
+}else if k0+1<args0.len(){
+lcov_path=args0[k0+1]
+k0+=1
+}
+if lcov_path==""{
+io.eprint("error: --lcov needs a file name")
+proc.quit(2)
+}
 with_cov=true
 }else if a=="--coverage-min"or a.starts_with("--coverage-min="){
 var text=""
@@ -375,7 +656,13 @@ proc.quit(2)
 }
 // The optimizer moves and drops code: the lines are counted on the program as written, on one thread (one set of counters).
 o.passes=opt.COVER
-jobs=1
+}else if with_native{
+io.eprint("error: --native needs --coverage (it runs the tests in a native program that counts)")
+proc.quit(2)
+}
+if with_native and(with_sim or only_changed){
+io.eprint("error: --native cannot be used with --sim or --changed")
+proc.quit(2)
 }
 if with_sim{
 if only_changed or with_cov{
@@ -525,7 +812,11 @@ files.push(file)
 }
 var ran:List[Ran]=[]
 if with_cov{
-let r=run_covered(p,ids,dirs,main_path,checked.2)
+let r=if with_native{
+run_native(p,ids,dirs,main_path,checked.2,o.stddir,o.passes,whole[mi],jobs)
+}else{
+run_covered(p,ids,dirs,main_path,checked.2,o.stddir,o.passes,whole[mi],jobs)
+}
 ran=r.0
 var mine:List[coverage.FileCov]=[]
 for f in r.1{
@@ -586,6 +877,15 @@ print("\{\"passed\":{passed},\"failed\":{failed}{extra},\"tests\":[{json_out.joi
 print("\n{passed} passed, {failed} failed{note}")
 if with_cov{
 print(coverage.text(covered))
+}
+}
+if lcov_path!=""{
+match fs.write_text(lcov_path,coverage.lcov(covered)){
+ok(_)=>{}
+err(_)=>{
+io.eprint("error: cannot write `{lcov_path}`")
+proc.quit(2)
+}
 }
 }
 var low=false
