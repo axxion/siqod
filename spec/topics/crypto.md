@@ -47,6 +47,20 @@ They panic on numbers out of range (a salt under 8 bytes for Argon2, `memory_kib
 
 ## Cost, and what is constant time
 
-Natively on one core (x86-64): Argon2id 64 MiB, 3 passes about 0.4 s (roughly 480 MiB/s of memory filled); scrypt `log_n: 15, r: 8` 32 MiB about 0.25 s, `log_n: 17` 128 MiB about 1 s; PBKDF2-SHA256 600,000 iterations about 0.7 s; PBKDF2-SHA512 210,000 about 0.4 s. The interpreter is about 200 times slower (Argon2id, 2 MiB, one pass: 0.9 s against 4 ms), so the defaults take over a minute there, and the memory is a list of `Int`s (8 bytes to the word, 64 MiB for 64 MiB).
+Natively on one core (x86-64): Argon2id 64 MiB, 3 passes about 0.4 s (roughly 480 MiB/s of memory filled); scrypt `log_n: 15, r: 8` 32 MiB about 0.25 s, `log_n: 17` 128 MiB about 1 s; PBKDF2-SHA256 600,000 iterations about 0.4 s; PBKDF2-SHA512 210,000 about 0.2 s. The interpreter is about 200 times slower (Argon2id, 2 MiB, one pass: 0.9 s against 4 ms), so the defaults take over a minute there, and the memory is a list of `Int`s (8 bytes to the word, 64 MiB for 64 MiB).
 
 Constant time (no branch or memory index depends on the secret): SHA-2, HMAC, BLAKE2b, PBKDF2, `crypto.equal` and the comparison in `password_verify` (it depends on the lengths only). **Not**, as in every implementation of these algorithms: scrypt and Argon2d, and Argon2id after its first half-pass, read memory at positions the data chooses (a cache-timing channel for an attacker on the same machine); Argon2i and the first half of Argon2id do not. The length of the password and the cost parameters show in the run time. Memory that held a password is freed, not wiped. The code is written here and not audited by anyone else; it is checked against the vectors of RFC 7693, 7914 and 9106 and against OpenSSL (hashlib, `cryptography`) on 347 cases on the interpreter, natively and on wasm.
+
+## Speed
+
+Natively on one core of x86-64 Linux, megabytes a second for a 64 KiB message (`bench/perf/crypto_speed.sq` prints 1 KiB, 64 KiB and 64 MiB; the table of `docs/performance.md` has the macOS figures):
+
+| | portable code before | now | with the CPU's SHA instructions |
+|---|---|---|---|
+| SHA-256, HMAC-SHA256 | 149, 145 | 270, 274 | 2,400, 2,230 |
+| SHA-512 | 147 | 344 | |
+| BLAKE2b | 102 | 429 | |
+| ChaCha20-Poly1305 `seal` | 72 | 84 | |
+| AES-128-GCM `seal` | 22 | 22 | |
+
+`crypto.sha256` of a 500 MiB file in memory took 8 s and takes 0.29 s (1.9 s without the instructions); the memory is the file's, nothing is copied. On x86-64, natively, SHA-256 uses the SHA instructions of the CPU when `cpuid` reports them (recent AMD and Intel CPUs); `crypto.use_hardware(false)` switches them off, `crypto.use_hardware(true)` allows them again, and both say whether they are in use: the digests are the same, the switch is for tests and for measuring the portable code. The interpreter, wasm, AArch64 and RISC-V run the portable code. `x.rotr32(n)` and `x.rotr64(n)` on an `Int` rotate right (the low 32 bits, giving 0 to 4294967295, or all 64; `n` modulo the width), one instruction natively: the rounds of SHA-2, BLAKE2b, ChaCha20 and Argon2 use them. AES-GCM is still the table-free bit-plane code: constant time, about 20 MB/s. MD5 is not in the library, and SHA-1 only inside `std.ws` for the WebSocket handshake.

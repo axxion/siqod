@@ -67,6 +67,7 @@ pub const UN_MUL=4
 pub const UN_IMUL=5
 pub const UN_DIV=6
 pub const UN_IDIV=7
+pub const SH_ROR=1
 pub const SH_SHL=4
 pub const SH_SHR=5
 pub const SH_SAR=7
@@ -1655,6 +1656,39 @@ return
 }
 self.emit(243,false,false,[15,127],src,Rm.RMem(m),false,0)
 }
+// ------------------------------------------------------------ x86-64 only: the instructions of the SHA-256 routine (`runtime.emit_sha_helpers`)
+// The routine is emitted for x86-64 only (never for AArch64 or RISC-V, whose programs do not call it).
+pub fn cpuid(mut self){
+self.byte(15)
+self.byte(162)
+}
+pub fn sha256rnds2(mut self,dst:Int,src:Int){
+self.emit(-1,false,false,[15,56,203],dst,Rm.RReg(src),false,0)
+}
+pub fn sha256msg1(mut self,dst:Int,src:Int){
+self.emit(-1,false,false,[15,56,204],dst,Rm.RReg(src),false,0)
+}
+pub fn sha256msg2(mut self,dst:Int,src:Int){
+self.emit(-1,false,false,[15,56,205],dst,Rm.RReg(src),false,0)
+}
+// `dst` bytes picked by the control bytes of `src`.
+pub fn pshufb(mut self,dst:Int,src:Int){
+self.emit(102,false,false,[15,56,0],dst,Rm.RReg(src),false,0)
+}
+// The 16 bytes of `dst:src` (dst high) shifted right by `n` bytes.
+pub fn palignr(mut self,dst:Int,src:Int,n:Int){
+self.emit(102,false,false,[15,58,15],dst,Rm.RReg(src),false,1)
+self.byte(n)
+}
+// 16-bit lanes of `src` where the bit of `mask` is set, else of `dst`.
+pub fn pblendw(mut self,dst:Int,src:Int,mask:Int){
+self.emit(102,false,false,[15,58,14],dst,Rm.RReg(src),false,1)
+self.byte(mask)
+}
+// Bytes of data in the code (a table).
+pub fn table_bytes(mut self,bs:List[Int]){
+self.bytes(bs)
+}
 // `dst = dst op src` on packed lanes.
 pub fn vop(mut self,op:Vop,p:Pk,dst:Int,src:Int){
 if self.rv{
@@ -1792,7 +1826,7 @@ self.vop(Vop.VEq,Pk.PkB,tmp,src)
 self.vop(Vop.VEq,Pk.PkD,dst,dst)
 self.vop(Vop.VXor,Pk.PkD,dst,tmp)
 }
-fn pshufd(mut self,dst:Int,src:Int,order:Int){
+pub fn pshufd(mut self,dst:Int,src:Int,order:Int){
 self.emit(102,false,false,[15,112],dst,Rm.RReg(src),false,1)
 self.byte(order)
 }
@@ -2737,13 +2771,16 @@ self.arm_fail("narrow shifts are not translated")
 }
 let top=if w{63}else{31}
 if n<0{
-let kind=if op==SH_SHL{0}else if op==SH_SHR{1}else{2}
+let kind=if op==SH_SHL{0}else if op==SH_SHR{1}else if op==SH_ROR{3}else{2}
 let s=self.arm_source(x,a64.gpr(RCX))
 self.word(a64.shiftv(w,kind,x,s,a64.gpr(RCX)))
 return
 }
 let s=self.arm_source(x,-1)
-if op==SH_SHL{
+if op==SH_ROR{
+// `orr x, xzr, s, ror #n`: a rotate of the low 32 bits writes the whole register (zero-extended).
+self.word(a64.logic_rr(w,1,false,x,a64.ZR,s,3,n&top))
+}else if op==SH_SHL{
 self.word(a64.bfm(w,2,x,s,(top+1-n)&top,top-n))
 }else if op==SH_SHR{
 self.word(a64.bfm(w,2,x,s,n,top))
@@ -3588,6 +3625,11 @@ self.rv_zext32(rdx,rdx)
 }
 fn rv_shift_ri(mut self,op:Int,size:Size,r:Int,n:Int){
 let x=rv64.gpr(r)
+if op==SH_ROR{
+self.fk=FK_NONE
+self.rv_rotate(size,x,n,-1)
+return
+}
 if n==0{
 return
 }
@@ -3616,10 +3658,45 @@ self.rv_zext32(x,x)
 self.arm_fail("narrow shifts are not translated")
 }
 }
+// A right rotate of `x` by the constant `n`, or (`c` >= 0) by the register `c`, of the low 32 bits (the result zero-extended) or of all 64.
+fn rv_rotate(mut self,size:Size,x:Int,n:Int,c:Int){
+let t0=rv64.T0
+let t1=rv64.T1
+if size==Size.B64{
+if c<0{
+self.word(rv64.srli(t0,x,n))
+self.word(rv64.slli(x,x,(64-n)&63))
+}else{
+self.word(rv64.rop(0,5,t0,x,c))
+self.word(rv64.rop(32,0,t1,rv64.ZERO,c))
+self.word(rv64.rop(0,1,x,x,t1))
+}
+self.word(rv64.or_(x,x,t0))
+}else if size==Size.B32{
+// The low word twice, `x32 << 32 | x32`, shifted right: its low 32 bits are the rotated word.
+self.word(rv64.slli(t0,x,32))
+self.word(rv64.srli(x,t0,32))
+self.word(rv64.or_(t0,t0,x))
+if c<0{
+self.word(rv64.srli(t0,t0,n&31))
+}else{
+self.word(rv64.andi(t1,c,31))
+self.word(rv64.rop(0,5,t0,t0,t1))
+}
+self.word(rv64.slli(t0,t0,32))
+self.word(rv64.srli(x,t0,32))
+}else{
+self.arm_fail("narrow rotates are not translated")
+}
+}
 fn rv_shift_cl(mut self,op:Int,size:Size,r:Int){
 let x=rv64.gpr(r)
 let c=rv64.gpr(RCX)
 self.fk=FK_NONE
+if op==SH_ROR{
+self.rv_rotate(size,x,0,c)
+return
+}
 if size==Size.B64{
 // srl and friends read six bits of the count, as x86-64 does for 64-bit operands.
 let f3=if op==SH_SHL{1}else{5}

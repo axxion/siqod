@@ -55,7 +55,9 @@ pub const D_WAKE_GEN=200
 pub const D_WAKE_SLEEP=208
 // Windows: where the thread's block sits in the TEB's expansion slots when the TLS index is 64 or more, as a byte offset ((index-64)*8).
 pub const D_TLS_X=216
-pub const DATA_SIZE=224
+// 0 before the first test, 1 when the CPU has the SHA-256 instructions, 2 when it has not, 3 when a program switched them off (`crypto.sys_sha_hw`).
+pub const D_SHA_HW=224
+pub const DATA_SIZE=232
 // The allocator block of a thread: the count of live objects, the free lists and the chunk, laid out as
 // the runtime's data from offset 0 (the block of the main thread); then the thread's closure, its result
 // (integer and float), its handle (Linux: the thread id, cleared by the kernel when the thread is gone) and its
@@ -198,6 +200,9 @@ pub list_eq:Int
 pub bytes_slice:Int
 // (rdi: List[Int]) -> Bytes of the low bytes of the values
 pub bytes_of:Int
+// x86-64: (rdi: 0 ask, 1 switch off, 2 allow again) -> 1 when the SHA-256 instructions are in use; `sha256_ni`: (rdi: the state, a list of 8 words, rsi: data, rdx: the offset of the first block, rcx: the number of blocks) -> the state after them, a new list
+pub sha_hw:Int
+pub sha256_ni:Int
 // `Buf[T]` (`emit_buf_helpers`, only in programs that use one).
 // (rdi: n, rsi: element size) -> a buffer of n zeros; traps when n is negative or past 2^40
 pub buf_new:Int
@@ -228,7 +233,7 @@ pub fn trap_text(mut a:x64.Asm,mut st:Strings)->TrapText{
 TrapText{index:str_label(mut a,mut st,"index %1 out of bounds for length %2"),slice:str_label(mut a,mut st,"slice %1..%2 out of bounds for length %3"),bytes:str_label(mut a,mut st,"byte range %1..%2 is not within a text of %3 bytes at character boundaries")}
 }
 pub fn new_helpers(mut a:x64.Asm)->Helpers{
-Helpers{show_int:a.new_label(),show_char:a.new_label(),str_eq:a.new_label(),concat:a.new_label(),str_append:a.new_label(),list_push:a.new_label(),unique:a.new_label(),insert:a.new_label(),remove:a.new_label(),set:a.new_label(),str_cmp:a.new_label(),zalloc:a.new_label(),to_c:a.new_label(),from_c:a.new_label(),byte_slice:a.new_label(),str_slice:a.new_label(),list_slice:a.new_label(),list_eq:a.new_label(),bytes_slice:a.new_label(),bytes_of:a.new_label(),buf_new:a.new_label(),buf_unique:a.new_label(),buf_set:a.new_label(),buf_set_f32:a.new_label(),buf_set_f64:a.new_label(),buf_copy:a.new_label(),trap_fmt:a.new_label()}
+Helpers{show_int:a.new_label(),show_char:a.new_label(),str_eq:a.new_label(),concat:a.new_label(),str_append:a.new_label(),list_push:a.new_label(),unique:a.new_label(),insert:a.new_label(),remove:a.new_label(),set:a.new_label(),str_cmp:a.new_label(),zalloc:a.new_label(),to_c:a.new_label(),from_c:a.new_label(),byte_slice:a.new_label(),str_slice:a.new_label(),list_slice:a.new_label(),list_eq:a.new_label(),bytes_slice:a.new_label(),bytes_of:a.new_label(),sha_hw:a.new_label(),sha256_ni:a.new_label(),buf_new:a.new_label(),buf_unique:a.new_label(),buf_set:a.new_label(),buf_set_f32:a.new_label(),buf_set_f64:a.new_label(),buf_copy:a.new_label(),trap_fmt:a.new_label()}
 }
 // Static string objects, laid out like heap strings: `[rc = -1 | len | bytes]`.
 pub struct Strings{
@@ -555,6 +560,159 @@ emit_c_helpers(mut a,rt,h)
 emit_slices(mut a,rt,h,tt)
 emit_list_eq(mut a,h)
 emit_cold_dups(mut a)
+}
+// The SHA-256 of x86-64 with the CPU's instructions (SHA-NI: `sha256rnds2`, `sha256msg1`, `sha256msg2`), for `crypto.sys_sha_hw` and `crypto.sys_sha256_ni`; emitted only in a
+// program that calls them, and only for x86-64. `sha_hw` tells whether the CPU has them (`cpuid` leaf 7, bit 29 of ebx, with SSSE3 and SSE4.1 of leaf 1), once, in `D_SHA_HW`.
+pub fn emit_sha_helpers(mut a:x64.Asm,rt:Runtime,h:Helpers){
+a.align(16,0xCC)
+a.bind(h.sha_hw)
+{
+let not_off=a.new_label()
+let ask=a.new_label()
+let detect=a.new_label()
+let no=a.new_label()
+let yes=a.new_label()
+a.alu_ri(x64.ALU_CMP,B64,RDI,1)
+a.jcc(x64.CC_NE,not_off)
+a.store_imm(B64,x64.mem_data(D_SHA_HW),3)
+a.mov_ri(RAX,0)
+a.ret()
+a.bind(not_off)
+a.alu_ri(x64.ALU_CMP,B64,RDI,2)
+a.jcc(x64.CC_NE,ask)
+a.load(B64,RAX,x64.mem_data(D_SHA_HW))
+a.alu_ri(x64.ALU_CMP,B64,RAX,3)
+a.jcc(x64.CC_NE,ask)
+a.store_imm(B64,x64.mem_data(D_SHA_HW),0)
+a.bind(ask)
+a.load(B64,RAX,x64.mem_data(D_SHA_HW))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,detect)
+a.alu_ri(x64.ALU_CMP,B64,RAX,1)
+a.setcc(x64.CC_E,RAX)
+a.movzx_rr(B8,RAX,RAX)
+a.ret()
+a.bind(detect)
+a.push(RBX)
+a.mov_ri(RAX,0)
+a.cpuid()
+a.alu_ri(x64.ALU_CMP,B64,RAX,7)
+a.jcc(x64.CC_B,no)
+a.mov_ri(RAX,1)
+a.cpuid()
+a.mov_rr(B64,RAX,RCX)
+a.alu_ri(x64.ALU_AND,B64,RAX,524800)
+a.alu_ri(x64.ALU_CMP,B64,RAX,524800)
+a.jcc(x64.CC_NE,no)
+a.mov_ri(RAX,7)
+a.mov_ri(RCX,0)
+a.cpuid()
+a.mov_rr(B64,RAX,RBX)
+a.shift_ri(x64.SH_SHR,B64,RAX,29)
+a.alu_ri(x64.ALU_AND,B64,RAX,1)
+a.jcc(x64.CC_E,no)
+a.bind(yes)
+a.pop(RBX)
+a.store_imm(B64,x64.mem_data(D_SHA_HW),1)
+a.mov_ri(RAX,1)
+a.ret()
+a.bind(no)
+a.pop(RBX)
+a.store_imm(B64,x64.mem_data(D_SHA_HW),2)
+a.mov_ri(RAX,0)
+a.ret()
+}
+a.align(16,0xCC)
+a.bind(h.sha256_ni)
+{
+let top=a.new_label()
+let table=a.new_label()
+a.push(RBX)
+a.push(R12)
+a.push(R13)
+a.push(R14)
+a.push(R15)
+a.mov_rr(B64,RBX,RDI)
+a.lea(R12,x64.mem_indexed(RSI,RDX,1,16))
+a.mov_rr(B64,R13,RCX)
+a.mov_ri(RDI,88)
+a.call(rt.alloc)
+a.mov_rr(B64,R14,RAX)
+a.store_imm(B64,x64.mem_base(R14,0),1)
+a.store_imm(B64,x64.mem_base(R14,8),8)
+a.store_imm(B64,x64.mem_base(R14,16),8)
+a.alu_ri(x64.ALU_SUB,B64,RSP,48)
+// The eight words of the state (64-bit elements below 2^32) as 32-bit lanes.
+for i in 0..8{
+a.load(B32,RAX,x64.mem_base(RBX,24+8*i))
+a.store(B32,x64.mem_base(RSP,4*i),RAX)
+}
+// xmm1: the state as ABEF, xmm2: as CDGH, xmm3: scratch, xmm4 to xmm7: the words of the block (as 4 vectors), xmm8 and xmm9: the state saved, xmm10: the byte order of the words.
+a.movdqu_load(3,x64.mem_base(RSP,0))
+a.movdqu_load(2,x64.mem_base(RSP,16))
+a.pshufd(3,3,177)
+a.pshufd(2,2,27)
+a.movaps_rr(1,3)
+a.palignr(1,2,8)
+a.pblendw(2,3,240)
+a.lea(R15,x64.Mem.MLabel(table))
+a.movdqu_load(10,x64.mem_base(R15,256))
+a.bind(top)
+a.movaps_rr(8,1)
+a.movaps_rr(9,2)
+for g in 0..16{
+let cur=4+g%4
+let prev=4+(g+3)%4
+let next=4+(g+1)%4
+if g<4{
+a.movdqu_load(cur,x64.mem_base(R12,16*g))
+a.pshufb(cur,10)
+}
+a.movaps_rr(0,cur)
+// The constants are read unaligned: nothing here depends on where the image puts the table.
+a.movdqu_load(3,x64.mem_base(R15,16*g))
+a.vop(x64.Vop.VAdd,x64.Pk.PkD,0,3)
+a.sha256rnds2(2,1)
+if g>=3 and g<=14{
+a.movaps_rr(3,cur)
+a.palignr(3,prev,4)
+a.vop(x64.Vop.VAdd,x64.Pk.PkD,next,3)
+a.sha256msg2(next,cur)
+}
+a.pshufd(0,0,14)
+a.sha256rnds2(1,2)
+if g>=1 and g<=12{
+a.sha256msg1(prev,cur)
+}
+}
+a.vop(x64.Vop.VAdd,x64.Pk.PkD,1,8)
+a.vop(x64.Vop.VAdd,x64.Pk.PkD,2,9)
+a.alu_ri(x64.ALU_ADD,B64,R12,64)
+a.alu_ri(x64.ALU_SUB,B64,R13,1)
+a.jcc(x64.CC_NE,top)
+a.pshufd(3,1,27)
+a.pshufd(2,2,177)
+a.movaps_rr(1,3)
+a.pblendw(1,2,240)
+a.palignr(2,3,8)
+a.movdqu_store(x64.mem_base(RSP,0),1)
+a.movdqu_store(x64.mem_base(RSP,16),2)
+for i in 0..8{
+a.load(B32,RAX,x64.mem_base(RSP,4*i))
+a.store(B64,x64.mem_base(R14,24+8*i),RAX)
+}
+a.alu_ri(x64.ALU_ADD,B64,RSP,48)
+a.mov_rr(B64,RAX,R14)
+a.pop(R15)
+a.pop(R14)
+a.pop(R13)
+a.pop(R12)
+a.pop(RBX)
+a.ret()
+a.align(16,0xCC)
+a.bind(table)
+a.table_bytes([152, 47, 138, 66, 145, 68, 55, 113, 207, 251, 192, 181, 165, 219, 181, 233, 91, 194, 86, 57, 241, 17, 241, 89, 164, 130, 63, 146, 213, 94, 28, 171, 152, 170, 7, 216, 1, 91, 131, 18, 190, 133, 49, 36, 195, 125, 12, 85, 116, 93, 190, 114, 254, 177, 222, 128, 167, 6, 220, 155, 116, 241, 155, 193, 193, 105, 155, 228, 134, 71, 190, 239, 198, 157, 193, 15, 204, 161, 12, 36, 111, 44, 233, 45, 170, 132, 116, 74, 220, 169, 176, 92, 218, 136, 249, 118, 82, 81, 62, 152, 109, 198, 49, 168, 200, 39, 3, 176, 199, 127, 89, 191, 243, 11, 224, 198, 71, 145, 167, 213, 81, 99, 202, 6, 103, 41, 41, 20, 133, 10, 183, 39, 56, 33, 27, 46, 252, 109, 44, 77, 19, 13, 56, 83, 84, 115, 10, 101, 187, 10, 106, 118, 46, 201, 194, 129, 133, 44, 114, 146, 161, 232, 191, 162, 75, 102, 26, 168, 112, 139, 75, 194, 163, 81, 108, 199, 25, 232, 146, 209, 36, 6, 153, 214, 133, 53, 14, 244, 112, 160, 106, 16, 22, 193, 164, 25, 8, 108, 55, 30, 76, 119, 72, 39, 181, 188, 176, 52, 179, 12, 28, 57, 74, 170, 216, 78, 79, 202, 156, 91, 243, 111, 46, 104, 238, 130, 143, 116, 111, 99, 165, 120, 20, 120, 200, 132, 8, 2, 199, 140, 250, 255, 190, 144, 235, 108, 80, 164, 247, 163, 249, 190, 242, 120, 113, 198, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12])
+}
 }
 // The helpers of `Buf[T]`: `[count | len | elements]`, the elements packed at their size and the memory rounded
 // up to whole words (so copies go a word at a time). `oob` and `neg` are the trap messages.

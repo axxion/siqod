@@ -383,7 +383,7 @@ return buf0
 if name=="Bytes.to_buf"{
 return true
 }
-if name=="Int.trailing_zeros"{
+if name=="Int.trailing_zeros"or name=="Int.rotr32"or name=="Int.rotr64"or name=="crypto.sys_sha_hw"or name=="crypto.sys_sha256_ni"{
 return true
 }
 if(name=="index"or name=="index_set")and types.vector_lane(t0).is_some(){
@@ -693,7 +693,7 @@ fn builtin_kind(cx:tyctx.Cx,f:sir.Func,name:Str,args:List[Int])->Int{
 if cell_op(name)or name=="Buf.store16"{
 return 2
 }
-if vector_op(name).is_some()or name=="Int.trailing_zeros"{
+if vector_op(name).is_some()or name=="Int.trailing_zeros"or name=="Int.rotr32"or name=="Int.rotr64"{
 return 0
 }
 if name=="index_set"and is_vector(f,args[0]){
@@ -886,6 +886,13 @@ reuse[v].push(Hint.HReuse(x))
 IBuiltin(name,args)=>{
 if name=="List.push"or name=="List.set"or name=="Buf.set"or name=="Str.append"{
 reuse[v].push(Hint.HReuse(args[0]))
+}
+// A 64-bit `wrap_add` or `wrap_sub` and the rotates are two-address operations.
+if(name=="Int.rotr32"or name=="Int.rotr64"or name.ends_with(".wrap_add")or name.ends_with(".wrap_sub"))and args.len()>0 and int_class(f.ty(args[0])){
+reuse[v].push(Hint.HReuse(args[0]))
+if name.ends_with(".wrap_add")and args.len()>1 and int_class(f.ty(args[1])){
+reuse[v].push(Hint.HReuse(args[1]))
+}
 }
 }
 ICall(_,args)=>{
@@ -1832,6 +1839,12 @@ DInst(i)=>{
 var operand=false
 match i{
 IBin(_,_,_)=>operand=true
+// The count of a rotate is an immediate when it is a constant.
+IBuiltin(n,_)=>{
+if n=="Int.rotr32"or n=="Int.rotr64"or is_wrap(n){
+operand=true
+}
+}
 _=>{}
 }
 for u in sir.inst_uses(i){
@@ -2172,6 +2185,8 @@ sy:sys.Sys
 uses_sys:Bool
 // Whether a `Buf` operation was met (its helpers are emitted only then).
 uses_buf:Bool
+// The program calls `crypto.sys_sha_hw` or `crypto.sys_sha256_ni` (x86-64: the routines are emitted).
+uses_sha:Bool
 // Whether an effect is replaced (`sys.fake0`, ...): the data area then holds the three words.
 uses_fakes:Bool
 // Whether the word of a page for tests (`sys.fake3` of `web`) is used: the data area then holds the word `web_word` names.
@@ -3769,6 +3784,23 @@ y=a
 let signed=int_signed(t)
 let wide=types.int_bits(t)==64
 let w=self.dest(v)
+// `x & 0xffffffff` is one 32-bit move (it clears the upper half).
+if alu==x64.ALU_AND and wide and self.has_imm[y]and self.imm[y]==4294967295 and not self.has_imm[x]{
+var loaded=false
+match self.loc[x]{
+LocStack(k)=>{
+self.a.load(x64.Size.B32,w,self.mem(k))
+loaded=true
+}
+_=>{}
+}
+if not loaded{
+let s=self.src(x,RCX)
+self.a.mov_rr(x64.Size.B32,w,s)
+}
+self.store(v,w)
+return
+}
 // The result may take the register of the operand that dies here: keep that one in place.
 if commutes and not self.has_imm[y]and self.loc[y]==Loc.LocReg(w)and self.loc[x]!=Loc.LocReg(w){
 let tmp=x
@@ -6061,6 +6093,64 @@ self.a.tzcnt(w,x,SCRATCH)
 self.store(v,w)
 return
 }
+if name=="crypto.sys_sha_hw"{
+// 1 when the SHA-256 instructions of the CPU are in use (x86-64 only; 0 elsewhere): see `crypto.use_hardware`.
+if self.a.arm or self.a.rv{
+self.a.mov_ri(RAX,0)
+}else{
+self.uses_sha=true
+self.call_rt(h.sha_hw,args)
+}
+self.store(v,RAX)
+return
+}
+if name=="crypto.sys_sha256_ni"{
+if self.a.arm or self.a.rv{
+self.trap("the SHA-256 instructions are not available on this target")
+}else{
+self.uses_sha=true
+self.call_rt(h.sha256_ni,args)
+self.store(v,RAX)
+}
+return
+}
+if name=="Int.rotr32"or name=="Int.rotr64"{
+// A rotate right of the low 32 bits (the result is the 32-bit word, zero-extended) or of all 64; the count is taken
+// modulo the width, as the hardware does.
+let wide=name=="Int.rotr64"
+let size=if wide{x64.Size.B64}else{x64.Size.B32}
+if self.has_imm[args[1]]{
+let n=self.imm[args[1]]&(if wide{63}else{31})
+let w=self.dest(v)
+var loaded=false
+if not self.has_imm[args[0]]{
+match self.loc[args[0]]{
+// A value in the frame is read straight into the result register (32 bits for `rotr32`).
+LocStack(k)=>{
+self.a.load(size,w,self.mem(k))
+loaded=true
+}
+_=>{}
+}
+}
+if not loaded{
+let x=self.src(args[0],RCX)
+if w!=x or n==0{
+self.a.mov_rr(size,w,x)
+}
+}
+if n>0{
+self.a.shift_ri(x64.SH_ROR,size,w,n)
+}
+self.store(v,w)
+}else{
+self.into(RAX,args[0])
+self.into(RCX,args[1])
+self.a.shift_cl(x64.SH_ROR,size,RAX)
+self.store(v,RAX)
+}
+return
+}
 match name{
 // The second part of the pair the call before returned, and of the pair this block returns.
 "pair.second"=>self.store(v,RDX)
@@ -6759,8 +6849,23 @@ self.convert(v,args[0])
 }else if is_wrap(name){
 // The 64-bit operation (its low bits are the same signed or not), then the type's width,
 // as the interpreter wraps.
-self.load(RAX,args[0])
-self.load(RCX,args[1])
+var plain=false
+match self.f.ty(v){
+TInt(t)=>{
+if types.int_bits(t)==64 and not name.ends_with("mul"){
+// Two-address code, as `+` without the overflow test.
+let add=name.ends_with("add")
+self.arith(v,if add{x64.ALU_ADD}else{x64.ALU_SUB},false,add,args[0],args[1],t)
+plain=true
+}
+}
+_=>{}
+}
+if plain{
+return
+}
+self.into(RAX,args[0])
+self.into(RCX,args[1])
 if name.ends_with("add"){
 self.a.alu_rr(x64.ALU_ADD,B64,RAX,RCX)
 }else if name.ends_with("sub"){
@@ -8647,7 +8752,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none}
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none}
 return g
 }
 pub const TARGET_LINUX=0
@@ -8955,6 +9060,9 @@ return err(["a `freestanding` program has no C library to call it back: `Ptr.of`
 }
 let tt=runtime.trap_text(mut g.a,mut g.st)
 runtime.emit_helpers(mut g.a,g.rt,g.h,tt,target!=TARGET_WINDOWS and not is_freestanding(target))
+if g.uses_sha and not g.a.arm and not g.a.rv{
+runtime.emit_sha_helpers(mut g.a,g.rt,g.h)
+}
 if g.uses_buf{
 let neg=runtime.str_label(mut g.a,mut g.st,"bad buffer length")
 runtime.emit_buf_helpers(mut g.a,g.rt,g.h,tt,neg)
