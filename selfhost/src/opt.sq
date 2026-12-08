@@ -127,9 +127,9 @@ run_checked(funcs,cx,passes,roots,mut found)
 }
 /// `run`; with `VERIFY` among the passes, what `verify.check` finds after each pass is added to `found`.
 pub fn run_checked(funcs:List[sir.Func],cx:tyctx.Cx,passes0:Int,roots:List[Int],mut found:List[Str])->List[sir.Func]{
-let passes=passes0&(VERIFY-1)
+let passes=passes0&(VERIFY-1|WASM)
 let checking=passes0&VERIFY!=0
-if passes==0{
+if passes&(VERIFY-1)==0{
 return funcs
 }
 // Steps all the compile-time calls of the program may take together.
@@ -636,6 +636,20 @@ changed=true
 }
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"vsplit")
+}
+if passes&WASM==0{
+if elemfld(mut f,cx){
+changed=true
+}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"elemfld")
+}
+if elem_cse(mut f){
+changed=true
+}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"elem_cse")
+}
 }
 }
 if passes&LOOP!=0{
@@ -2207,6 +2221,388 @@ strip[sp.b].push(sp.i)
 strip_params(mut f,strip)
 true
 }
+// ---------------------------------------------------------------------------------- elemfld (P.6e)
+// The elements of a `List[Struct]` read and changed where they lie. `s = xs[i]` followed by reads of its scalar fields
+// becomes one `List.fld.K(xs, i)` per field (a bounds check and a load, no reference taken); the adjacent
+// `e = xs[i]; e2 = set_field e.K = y; xs2 = List.set(xs, i, e2)` of an assignment `xs[i].f = y` becomes
+// `xs2 = List.setfld.K(xs, i, y)`, which the native code does in place when the list and the element are unique
+// (otherwise exactly the old copies). Only for elements whose fields are all scalars (the copy needs no references).
+fn list_elem(t:types.Ty)->Opt[types.Ty]{
+match t{
+TBuiltin(b,a)=>{
+if b==types.BuiltinTy.List and a.len()==1{
+return some(a[0])
+}
+none
+}
+_=>none
+}
+}
+fn flat_scalar(t:types.Ty)->Bool{
+match t{
+TInt(_)=>true
+TFloat(_)=>true
+TBool=>true
+TChar=>true
+_=>false
+}
+}
+// The field types of a struct or tuple, with generic parameters substituted (none for anything else).
+fn agg_fields(cx:tyctx.Cx,t:types.Ty)->List[types.Ty]{
+match t{
+TTuple(ts)=>ts
+TAdt(id,args)=>{
+let def=cx.adts[id]
+match def.kind{
+StructKind(flds)=>flds.map(|fl|types.subst(fl.ty,def.generics,args))
+EnumKind(_)=>[]
+}
+}
+_=>[]
+}
+}
+fn use_counts(f:sir.Func)->List[Int]{
+var n:List[Int]=[]
+for _v in 0..f.values.len(){
+n.push(0)
+}
+for b in 0..f.blocks.len(){
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(i)=>{
+for u in sir.inst_uses(i){
+n.set(u,n[u]+1)
+}
+}
+DParam(_,_)=>{}
+}
+}
+match f.blocks[b].term{
+some(t)=>{
+for u in sir.term_uses(t){
+n.set(u,n[u]+1)
+}
+}
+none=>{}
+}
+}
+n
+}
+fn is_int_val(f:sir.Func,v:Int)->Bool{
+match f.values[v].ty{
+TInt(_)=>true
+_=>false
+}
+}
+fn elemfld(mut f:sir.Func,cx:tyctx.Cx)->Bool{
+let nb=f.blocks.len()
+var changed=false
+let uses=use_counts(f)
+// Stores: `e = index(xs, i)`, `e2 = set_field e.K = y`, `xs2 = List.set(xs, i, e2)`, one after the other.
+for b in 0..nb{
+let insts=f.blocks[b].insts
+if insts.len()<3{
+continue
+}
+var gone:List[Int]=[]
+for k in 0..insts.len()-2{
+let a=insts[k]
+let s=insts[k+1]
+let t=insts[k+2]
+if uses[a]!=1 or uses[s]!=1{
+continue
+}
+match f.values[a].def{
+DInst(IBuiltin(n1,x1))=>{
+if n1!="index"or x1.len()!=2{
+continue
+}
+match f.values[s].def{
+DInst(ISetField(e,fk,y))=>{
+if e!=a{
+continue
+}
+match f.values[t].def{
+DInst(IBuiltin(n3,x3))=>{
+if n3!="List.set"or x3.len()!=3 or x3[0]!=x1[0]or x3[1]!=x1[1]or x3[2]!=s{
+continue
+}
+let et=match list_elem(f.ty(x1[0])){
+some(e1)=>e1
+none=>continue
+}
+if not is_int_val(f,x1[1]){
+continue
+}
+let fts=agg_fields(cx,et)
+if fk>=fts.len()or not flat_scalar(f.ty(y)){
+continue
+}
+if fts.any(|ft|not flat_scalar(ft)){
+continue
+}
+f.values[t].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("List.setfld.{fk}",[x1[0],x1[1],y]))
+f.values[t].at=f.values[a].at
+gone.push(a)
+gone.push(s)
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+if not gone.is_empty(){
+changed=true
+f.blocks[b].insts=insts.filter(|v|not gone.contains(v))
+}
+}
+// Loads: an `index` whose every use is a read of a scalar field.
+var reads:List[List[Int]]=[]
+for _v in 0..f.values.len(){
+reads.push([])
+}
+for b in 0..nb{
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(IField(x,_))=>reads[x].push(v)
+DInst(ITupleGet(x,_))=>reads[x].push(v)
+_=>{}
+}
+}
+}
+var fused:List[Bool]=[]
+var moved:List[Bool]=[]
+for _v in 0..f.values.len(){
+fused.push(false)
+moved.push(false)
+}
+var any=false
+for b in 0..nb{
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(IBuiltin(name,args))=>{
+if name!="index"or args.len()!=2 or reads[v].is_empty()or reads[v].len()!=uses[v]{
+continue
+}
+if list_elem(f.ty(args[0])).is_none()or not is_int_val(f,args[1]){
+continue
+}
+if reads[v].any(|y|not flat_scalar(f.values[y].ty)){
+continue
+}
+fused.set(v,true)
+any=true
+for y in reads[v]{
+var k=0
+match f.values[y].def{
+DInst(IField(_,k0))=>k=k0
+DInst(ITupleGet(_,k0))=>k=k0
+_=>{}
+}
+f.values[y].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("List.fld.{k}",[args[0],args[1]]))
+f.values[y].at=f.values[v].at
+moved.set(y,true)
+}
+}
+_=>{}
+}
+}
+}
+if any{
+changed=true
+for b in 0..nb{
+var out:List[Int]=[]
+for v in f.blocks[b].insts{
+if fused[v]{
+for y in reads[v]{
+out.push(y)
+}
+}else if not moved[v]{
+out.push(v)
+}
+}
+f.blocks[b].insts=out
+}
+}
+changed
+}
+// The operation of a `List.fld.K`, `List.fldu.K` (no bounds check: an earlier one covers it), `List.setfld.K`, `List.setfldu.K` or
+// `List.setfldr.K` (no check at all: an earlier store to the element of this list has made list and element unique and nothing
+// has shared them since): the field and the kind (1 to 5 in that order, 0 for any other builtin).
+fn fld_op(name:Str)->(Int,Int){
+var kind=0
+if name.starts_with("List.fld."){
+kind=1
+}else if name.starts_with("List.fldu."){
+kind=2
+}else if name.starts_with("List.setfld."){
+kind=3
+}else if name.starts_with("List.setfldu."){
+kind=4
+}else if name.starts_with("List.setfldr."){
+kind=5
+}
+if kind==0{
+return(0,0)
+}
+(name.split(".")[2].int(),kind)
+}
+// The list `l0` is made from by `List.setfld` steps that leave field `k` alone (any field with `any`), and the value that a step
+// of field `k` at the index `j` itself stored (-1: none): the step does not change the length either.
+fn fld_resolve(f:sir.Func,rep:List[Int],l0:Int,j:Int,k:Int,any:Bool)->(Int,Int){
+var l=find(rep,l0)
+for _s in 0..64{
+match inst_of(f,l){
+some(IBuiltin(name,a))=>{
+let op=fld_op(name)
+if op.1>=3{
+if any or op.0!=k{
+l=find(rep,a[0])
+continue
+}
+if find(rep,a[1])==j{
+return(l,find(rep,a[2]))
+}
+}
+}
+_=>{}
+}
+break
+}
+(l,-1)
+}
+// Within a block: a field read that an earlier read or store of the same element and field (of a list that only differs by
+// stores of other fields) already gave is that value, and an index that an earlier access of the same list (whatever stores lie
+// between: they keep the length) has checked needs no second check.
+fn elem_cse(mut f:sir.Func)->Bool{
+let nb=f.blocks.len()
+let uses=use_counts(f)
+var seen:List[Int]=[]
+for _v in 0..f.values.len(){
+seen.push(0)
+}
+var rep=identity(f.values.len())
+var changed=false
+for b in 0..nb{
+var avail:List[(Int,Int,Int,Int)]=[]
+var checked:List[(Int,Int)]=[]
+// (list, index): the list is one that a store in this block has made unique, with the element at the index unique too, and
+// nothing that could share them has run since.
+var owned:List[(Int,Int)]=[]
+for v in f.blocks[b].insts{
+let inst=match inst_of(f,v){
+some(i)=>i
+none=>continue
+}
+var quiet=false
+match inst{
+IConst(_)=>quiet=true
+IBin(_,_,_)=>quiet=true
+IUn(_,_)=>quiet=true
+IBuiltin(name,args)=>{
+let op=fld_op(name)
+if op.1==0{
+quiet=name=="math.sqrt"or name=="len"or name=="List.len"
+}else{
+quiet=true
+let k=op.0
+let j=find(rep,args[1])
+let base=fld_resolve(f,rep,args[0],j,k,true).0
+var dead=false
+if op.1<=2{
+let r=fld_resolve(f,rep,args[0],j,k,false)
+if r.1>=0 and f.ty(r.1)==f.ty(v){
+rep.set(v,r.1)
+changed=true
+dead=true
+}else{
+var hit=-1
+for e in avail{
+if e.0==r.0 and e.1==j and e.2==k{
+hit=e.3
+}
+}
+if hit>=0{
+rep.set(v,hit)
+changed=true
+dead=true
+}else{
+avail.push((r.0,j,k,v))
+}
+}
+}
+if not dead{
+var nm=name
+if op.1==1 or op.1==3{
+if checked.contains((base,j)){
+nm=if op.1==1{"List.fldu.{k}"}else{"List.setfldu.{k}"}
+}else{
+checked.push((base,j))
+}
+}
+if op.1>=3{
+let lp=find(rep,args[0])
+let last=seen[lp]+1==uses[lp]
+var raw=false
+var mine:List[(Int,Int)]=[]
+if last{
+for e in owned{
+if e.0==lp{
+mine.push((v,e.1))
+if e.1==j{
+raw=true
+}
+}
+}
+}
+if raw and op.1<=4{
+nm="List.setfldr.{k}"
+}
+if not last{
+// The list is used again after this store: it is shared by then, so its elements are not ours any more.
+owned=owned.filter(|e|e.0!=lp)
+}
+mine.push((v,j))
+for e in mine{
+owned.push(e)
+}
+}
+if nm!=name{
+f.values[v].def=sir.ValueDef.DInst(sir.Inst.IBuiltin(nm,args))
+changed=true
+}
+}
+}
+}
+_=>{}
+}
+if not quiet{
+owned=[]
+}
+for u in sir.inst_uses(inst){
+seen.set(u,seen[u]+1)
+}
+}
+for v in f.blocks[b].insts{
+match inst_of(f,v){
+some(i)=>{
+for u in sir.inst_uses(i){
+seen.set(u,0)
+}
+}
+none=>{}
+}
+}
+}
+if changed{
+apply(mut f,rep)
+}
+changed
+}
 // ---------------------------------------------------------------------------------- vsplit
 // A constant of type `t` to pass where a variant has no such field, if the type has a cheap one.
 fn default_const(t:types.Ty)->Opt[sir.Const]{
@@ -3200,6 +3596,111 @@ DParam(_,_)=>{}
 }
 changed
 }
+// The value whose length the list `v0` always has: through the `List.setfld` steps (which keep the length) and the block
+// parameters whose arguments all have that length (`seen`: the parameters being resolved, whose arguments that come from
+// themselves say nothing new).
+fn len_root(f:sir.Func,v0:Int,seen:List[Int],mut fuel:Int)->Int{
+var v=v0
+for _s in 0..64{
+var next=-1
+match f.values[v].def{
+DInst(IBuiltin(name,a))=>{
+if fld_op(name).1>=3{
+next=a[0]
+}
+}
+_=>{}
+}
+if next<0{
+break
+}
+v=next
+}
+match f.values[v].def{
+DParam(pb,pi)=>{
+fuel-=1
+if pb==0 or seen.contains(v)or fuel<0{
+return v
+}
+var inner=seen
+inner.push(v)
+var root=-1
+for b in 0..f.blocks.len(){
+match f.blocks[b].term{
+some(t)=>{
+for e in edges(t){
+if e.0!=pb{
+continue
+}
+let r=len_root(f,e.1[pi],inner,mut fuel)
+if r==v or inner.contains(r){
+continue
+}
+if root<0{
+root=r
+}else if root!=r{
+return v
+}
+}
+}
+none=>{}
+}
+}
+if root>=0{
+return root
+}
+v
+}
+_=>v
+}
+}
+// Is the integer `v` never below zero: a constant, a length, a sum of such values (an overflow traps), or a parameter whose
+// arguments all are (`seen`: those being resolved, assumed to be: a counter that starts at zero and only grows).
+fn nonneg(f:sir.Func,v:Int,seen:List[Int],mut fuel:Int)->Bool{
+match kint(f,v){
+some(c)=>return c>=0
+none=>{}
+}
+match f.values[v].def{
+DInst(IBin(op,a,b))=>{
+if op==sir.SBin.Add{
+return nonneg(f,a,seen,mut fuel)and nonneg(f,b,seen,mut fuel)
+}
+false
+}
+DInst(IBuiltin(name,_))=>name=="len"or name=="List.len"
+DParam(pb,pi)=>{
+if seen.contains(v){
+return true
+}
+fuel-=1
+if pb==0 or fuel<0{
+return false
+}
+var inner=seen
+inner.push(v)
+var any=false
+for b in 0..f.blocks.len(){
+match f.blocks[b].term{
+some(t)=>{
+for e in edges(t){
+if e.0!=pb{
+continue
+}
+any=true
+if not nonneg(f,e.1[pi],inner,mut fuel){
+return false
+}
+}
+}
+none=>{}
+}
+}
+any
+}
+_=>false
+}
+}
 // `for i in 0..xs.len() { ... xs[i] ... }`: a counter that starts at a constant from zero up, only grows by
 // positive constants, and is below `len(xs)` where the body runs, indexes `xs` within bounds.
 fn unchecked_indexing(mut f:sir.Func,lp:Loop)->Bool{
@@ -3281,13 +3782,9 @@ match f.blocks[lp.pre].term{
 some(TJump(_,args))=>start=args
 _=>return false
 }
-match kint(f,start[k]){
-some(c0)=>{
-if c0<0{
+var fuel=40
+if not nonneg(f,start[k],[],mut fuel){
 return false
-}
-}
-none=>return false
 }
 for b in 0..nb{
 if not lp.body[b]{
@@ -3330,6 +3827,8 @@ none=>{}
 }
 // Blocks where `i < n` holds: those that only the true edge of the test leads to.
 let r=reach_without(f,t)
+var fuel2=40
+let lroot=len_root(f,list,[],mut fuel2)
 var changed=false
 for b in 0..nb{
 if not lp.body[b]or(b!=t and r[b]){
@@ -3338,9 +3837,20 @@ continue
 for v in f.blocks[b].insts{
 match f.values[v].def{
 DInst(IBuiltin(name,args))=>{
-if name=="index"and args[1]==i and args[0]==list{
+if args.len()<2 or args[1]!=i{
+continue
+}
+var fuel3=40
+if name=="index"and len_root(f,args[0],[],mut fuel3)==lroot{
 f.values[v].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("index_unchecked",args))
 changed=true
+}else{
+let op=fld_op(name)
+fuel3=40
+if(op.1==1 or op.1==3)and len_root(f,args[0],[],mut fuel3)==lroot{
+f.values[v].def=sir.ValueDef.DInst(sir.Inst.IBuiltin(if op.1==1{"List.fldu.{op.0}"}else{"List.setfldu.{op.0}"},args))
+changed=true
+}
 }
 }
 _=>{}

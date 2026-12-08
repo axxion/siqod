@@ -109,6 +109,9 @@ CoTrap(Str,Int)
 // per template, line and operands.
 CoTrapV(Str,Int,List[TArg])
 CoCall(Int,List[Int],List[RtArg],Int,Int)
+// `List.setfld.K` that cannot be done in place (the list or the element is shared): the operands (list, index, field), the field, the
+// number of fields, the result, the drop function of the element and the jump back.
+CoSetFld(List[Int],Int,Int,Int,Int,Int)
 // One more reference to an object with a negative count (the register holding it, the jump back): an
 // atomic increment when the object is shared between threads, nothing when it is immortal.
 CoDup(Int,Int)
@@ -388,6 +391,9 @@ return true
 }
 if(name=="index"or name=="index_set")and types.vector_lane(t0).is_some(){
 return true
+}
+if name.starts_with("List.fld")or name.starts_with("List.setfld"){
+return is_list_ty(t0)and not buf0
 }
 match name{
 "io.print"=>return true
@@ -736,6 +742,9 @@ return 2
 _=>{}
 }
 }
+if name.starts_with("List.fld"){
+return 0
+}
 for n in["len","List.len","List.is_empty","Str.len","Array.oob","index","index_unchecked","math.sqrt","Ptr.null","Ptr.from_addr","Ptr.addr","Ptr.is_null","Ptr.read","Ptr.write","Ptr.offset"]{
 if name==n{
 return 0
@@ -884,7 +893,7 @@ reuse[v].push(Hint.HReuse(x))
 }
 // A list updated in place stays where it is.
 IBuiltin(name,args)=>{
-if name=="List.push"or name=="List.set"or name=="Buf.set"or name=="Str.append"{
+if name=="List.push"or name=="List.set"or name=="Buf.set"or name=="Str.append"or name.starts_with("List.setfld"){
 reuse[v].push(Hint.HReuse(args[0]))
 }
 // A 64-bit `wrap_add` or `wrap_sub` and the rotates are two-address operations.
@@ -2953,6 +2962,7 @@ self.store(result,RAX)
 }
 self.a.jmp(back)
 }
+CoSetFld(args,fk,n,result,drop,back)=>self.setfld_slow(args,fk,n,result,drop,back)
 CoDup(r,back)=>{
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(r,0),runtime.IMMORTAL_MIN)
 self.a.jcc(x64.CC_GE,back)
@@ -3232,6 +3242,7 @@ l=k.0
 }
 CoTrapV(_,_,_)=>{}
 CoCall(_,_,_,_,_)=>{}
+CoSetFld(_,_,_,_,_,_)=>{}
 CoDup(_,_)=>{}
 }
 }
@@ -6086,6 +6097,14 @@ return
 none=>{}
 }
 }
+if name.starts_with("List.fld"){
+self.list_fld(v,name,args)
+return
+}
+if name.starts_with("List.setfld"){
+self.list_setfld(v,name,args)
+return
+}
 if name=="Int.trailing_zeros"{
 let x=self.src(args[0],RCX)
 let w=self.dest(v)
@@ -6947,6 +6966,111 @@ self.cell_builtin(v,name,args)
 }
 }
 // `xs[i]`; `index_unchecked` is an `index` the optimizer has shown to be in bounds.
+// `v = xs[i].K` (`opt.elemfld`): the bounds check of `index`, then the field straight from the element, with no reference taken.
+fn list_fld(mut self,v:Int,name:Str,args:List[Int]){
+let k=name.split(".")[2].int()
+let lr=self.src(args[0],RCX)
+let ir=self.src(args[1],RAX)
+if name.starts_with("List.fld."){
+self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))
+self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(ir),TArg.TaMem(lr,8)])
+}
+self.a.load(B64,RDX,x64.mem_indexed(lr,ir,8,24))
+let at=x64.mem_base(RDX,8+8*k)
+if self.is_float(v){
+let r=self.xmm_of(v)
+if r>=0{
+self.a.movsd_load(r,at)
+}else{
+self.a.movsd_load(FSCRATCH,at)
+self.fstore(v,FSCRATCH)
+}
+}else{
+let w=self.dest(v)
+self.a.load(B64,w,at)
+self.store(v,w)
+}
+}
+// `v = xs` with `xs[i].K = y` (`opt.elemfld`), in place when the list and the element have no other owner; else
+// `setfld_slow` (out of line) copies the element and puts it in with the helper of `List.set`.
+fn list_setfld(mut self,v:Int,name:Str,args:List[Int]){
+let k=name.split(".")[2].int()
+let elem=self.elem_ty(args[0])
+let n=field_types(self.cx,elem).len()
+let drop=self.drop_label(elem)
+let lr=self.src(args[0],RAX)
+let ir=self.src(args[1],RCX)
+let slow=self.a.new_label()
+let back=self.a.new_label()
+if not name.starts_with("List.setfldr."){
+self.cold.push((slow,Cold.CoSetFld(args,k,n,v,drop,back)))
+}
+if name.starts_with("List.setfldr."){
+// Made unique by the store before it (`opt.elem_cse`): no check at all.
+self.a.load(B64,RDX,x64.mem_indexed(lr,ir,8,24))
+}else{
+if name.starts_with("List.setfld."){
+self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))
+self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(ir),TArg.TaMem(lr,8)])
+}
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(lr,0),1)
+self.a.jcc(x64.CC_NE,slow)
+self.a.load(B64,RDX,x64.mem_indexed(lr,ir,8,24))
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RDX,0),1)
+self.a.jcc(x64.CC_NE,slow)
+}
+let at=x64.mem_base(RDX,8+8*k)
+if self.is_float(args[2]){
+var r=self.xmm_of(args[2])
+if r<0{
+self.fload(FSCRATCH,args[2])
+r=FSCRATCH
+}
+self.a.movsd_store(at,r)
+}else{
+let yr=self.src(args[2],R10)
+self.a.store(B64,at,yr)
+}
+self.store(v,lr)
+self.a.bind(back)
+}
+// The out-of-line part of `List.setfld.K`: the new element is a copy of the old one with field `fk` replaced (all its fields
+// are scalars), put in by the helper of `List.set` (which copies a shared list and releases the old element); the creation
+// reference of the copy is given up because the list took its own.
+fn setfld_slow(mut self,args:List[Int],fk:Int,n:Int,result:Int,drop:Int,back:Int){
+let h=self.h
+self.into(RCX,args[0])
+self.into(RDX,args[1])
+self.into(R10,args[2])
+self.a.push(RCX)
+self.a.push(RDX)
+self.a.push(R10)
+self.a.load(B64,RAX,x64.mem_indexed(RCX,RDX,8,24))
+self.a.push(RAX)
+self.alloc_obj(8+8*n)
+self.a.load(B64,RCX,x64.mem_base(RSP,0))
+for j in 0..n{
+let off=8+8*j
+if j==fk{
+self.a.load(B64,RDX,x64.mem_base(RSP,8))
+}else{
+self.a.load(B64,RDX,x64.mem_base(RCX,off))
+}
+self.a.store(B64,x64.mem_base(RAX,off),RDX)
+}
+self.a.mov_rr(B64,RDX,RAX)
+self.a.store(B64,x64.mem_base(RSP,8),RDX)
+self.a.load(B64,RDI,x64.mem_base(RSP,24))
+self.a.load(B64,RSI,x64.mem_base(RSP,16))
+self.a.mov_ri(RCX,1)
+self.a.lea(R8,x64.Mem.MLabel(drop))
+self.a.call(h.set)
+self.a.load(B64,RCX,x64.mem_base(RSP,8))
+self.a.alu_mi(x64.ALU_SUB,B64,x64.mem_base(RCX,0),1)
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,32)
+self.store(result,RAX)
+self.a.jmp(back)
+}
 fn index_list(mut self,v:Int,args:List[Int],check:Bool){
 let lr=self.src(args[0],RCX)
 let ir=self.src(args[1],RAX)
