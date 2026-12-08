@@ -92,6 +92,20 @@ none=>none
 fn is_vector(f:sir.Func,v:Int)->Bool{
 types.vector_lane(f.ty(v)).is_some()
 }
+// A vector stored over the elements of a list or buffer (`F32x4.store`, `I32x4.store_buf`): the list is the first operand.
+fn vstore_op(name:Str)->Bool{
+match vector_op(name){
+some(lo)=>lo.1=="store"or lo.1=="store_buf"
+none=>false
+}
+}
+// A vector operation whose list elements are 8-byte words (stores, and loads of 32-bit lanes), done by `vlist`.
+fn vlist_op(name:Str)->Bool{
+match vector_op(name){
+some(lo)=>lo.1=="store"or lo.1=="store_buf"or lo.1=="load"and(lo.0==types.Lane.Word or lo.0==types.Lane.Single)
+none=>false
+}
+}
 @derive(Eq)
 enum Loc{
 LocReg(Int)
@@ -696,7 +710,7 @@ fn cell_op(name:Str)->Bool{
 ["Shared.new","Shared.sys_take","Shared.sys_put","Shared.sys_out","Atomic.new","Atomic.load","Atomic.store","Atomic.swap","Atomic.compare_exchange","Atomic.add"].contains(name)
 }
 fn builtin_kind(cx:tyctx.Cx,f:sir.Func,name:Str,args:List[Int])->Int{
-if cell_op(name)or name=="Buf.store16"{
+if cell_op(name)or name=="Buf.store16"or vstore_op(name){
 return 2
 }
 if vector_op(name).is_some()or name=="Int.trailing_zeros"or name=="Int.rotr32"or name=="Int.rotr64"{
@@ -893,7 +907,7 @@ reuse[v].push(Hint.HReuse(x))
 }
 // A list updated in place stays where it is.
 IBuiltin(name,args)=>{
-if name=="List.push"or name=="List.set"or name=="Buf.set"or name=="Str.append"or name.starts_with("List.setfld"){
+if name=="List.push"or name=="List.set"or name=="Buf.set"or name=="Str.append"or name.starts_with("List.setfld")or vstore_op(name){
 reuse[v].push(Hint.HReuse(args[0]))
 }
 // A 64-bit `wrap_add` or `wrap_sub` and the rotates are two-address operations.
@@ -2673,6 +2687,9 @@ DInst(inst)=>{
 match inst{
 IBuiltin(n,bargs)=>{
 if(n=="index"or n=="index_set")and is_vector(f,bargs[0]){
+lane_slots=2
+}
+if vlist_op(n){
 lane_slots=2
 }
 }
@@ -5721,6 +5738,10 @@ self.store(v,RAX)
 fn vector(mut self,v:Int,lane:types.Lane,op:Str,args:List[Int]){
 let p=pk(lane)
 let fl=types.lane_float(lane)
+if op=="store"or op=="store_buf"or op=="load"and(lane==types.Lane.Word or lane==types.Lane.Single){
+self.vlist(v,lane,op,args)
+return
+}
 if op=="splat"and fl{
 self.fload(1,args[0])
 if lane==types.Lane.Single{
@@ -5858,6 +5879,150 @@ self.a.vnot(0,13)
 }
 }
 self.vstore(v,0)
+}
+// A vector loaded from, or stored over, the elements of a list (8-byte words from offset 24: `F32x4` lanes are floats widened
+// to doubles, `I32x4` lanes sign-extended words) or of a buffer (`_buf`: packed, from offset 16, one 16-byte move). Stores are
+// `(list, at, vector)` and give the updated list; the bounds are those of indexing, for every lane.
+fn vlist(mut self,v:Int,lane:types.Lane,op:Str,args:List[Int]){
+let n=types.lane_count(lane)
+let packed=op=="store_buf"
+let wide=lane==types.Lane.Long or lane==types.Lane.Double
+let store=op=="store"or op=="store_buf"
+let size=if packed{buf_size(self.f.ty(args[0])).unwrap_or(1)}else{8}
+let off=if packed{16}else{24}
+var l=RCX
+if store{
+self.uses_buf=true
+let slow=self.a.new_label()
+let back=self.a.new_label()
+if packed{
+self.cold.push((slow,Cold.CoCall(self.h.buf_unique,slice(args,0,1),[RtArg.RtImm(size)],-1,back)))
+}else{
+self.cold.push((slow,Cold.CoCall(self.h.unique,slice(args,0,1),[RtArg.RtImm(0),RtArg.RtImm(0)],-1,back)))
+}
+self.load(RAX,args[0])
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RAX,0),1)
+self.a.jcc(x64.CC_NE,slow)
+self.a.bind(back)
+self.a.mov_rr(B64,RCX,RAX)
+}else{
+l=self.src(args[0],RCX)
+}
+let ir=self.src(args[1],RAX)
+self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(l,8))
+self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(ir),TArg.TaMem(l,8)])
+self.a.lea(RDX,x64.mem_base(ir,n))
+self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(l,8))
+self.trap_vals_if(x64.CC_A,"index %1 out of bounds for length %2",[TArg.TaRegAdd(RDX,-1),TArg.TaMem(l,8)])
+let at=x64.mem_indexed(l,ir,size,off)
+if packed or wide{
+// One 16-byte move.
+if store{
+self.vload(0,args[2])
+if packed and types.lane_float(lane){
+self.canon_nan(lane)
+}
+self.a.movdqu_store(at,0)
+}else{
+self.a.movdqu_load(0,at)
+}
+}else if not self.a.arm and not self.a.rv{
+self.vlist_x64(lane,store,ir,l,args)
+}else{
+// No vector conversions: through the two slots of the lanes, one lane at a time.
+var base=self.vmem(self.lane_base)
+var b=0
+var disp=0
+match base{
+MBase(r,_,d)=>{
+b=r
+disp=d
+}
+_=>{}
+}
+let single=lane==types.Lane.Single
+if store{
+self.vload(0,args[2])
+self.a.movdqu_store(base,0)
+for k in 0..4{
+if single{
+self.a.movss_load(1,x64.mem_base(b,disp+4*k))
+self.a.cvtss2sd(1,1)
+self.a.movsd_store(x64.mem_indexed(l,ir,8,24+8*k),1)
+}else{
+self.a.load_signed(B32,RDX,x64.mem_base(b,disp+4*k))
+self.a.store(B64,x64.mem_indexed(l,ir,8,24+8*k),RDX)
+}
+}
+}else{
+for k in 0..4{
+if single{
+self.a.movsd_load(1,x64.mem_indexed(l,ir,8,24+8*k))
+self.a.cvtsd2ss(1,1)
+self.a.movss_store(x64.mem_base(b,disp+4*k),1)
+}else{
+self.a.load(B64,RDX,x64.mem_indexed(l,ir,8,24+8*k))
+self.a.store(B32,x64.mem_base(b,disp+4*k),RDX)
+}
+}
+self.a.movdqu_load(0,base)
+}
+}
+if store{
+self.store(v,l)
+}else{
+self.vstore(v,0)
+}
+}
+// The conversions of `vlist` on x86-64: a list of floats holds doubles, a list of 32-bit integers sign-extended words.
+fn vlist_x64(mut self,lane:types.Lane,store:Bool,ir:Int,l:Int,args:List[Int]){
+if lane==types.Lane.Single{
+if store{
+self.vload(0,args[2])
+self.a.cvtps2pd(13,0)
+self.a.movdqu_store(x64.mem_indexed(l,ir,8,24),13)
+self.a.movhlps(14,0)
+self.a.cvtps2pd(14,14)
+self.a.movdqu_store(x64.mem_indexed(l,ir,8,40),14)
+}else{
+// The elements are only 8-byte aligned: plain loads, then the conversions.
+self.a.movdqu_load(0,x64.mem_indexed(l,ir,8,24))
+self.a.cvtpd2ps(0,0)
+self.a.movdqu_load(13,x64.mem_indexed(l,ir,8,40))
+self.a.cvtpd2ps(13,13)
+self.a.movlhps(0,13)
+}
+}else if store{
+self.vload(0,args[2])
+self.a.movaps_rr(13,0)
+self.a.psrad(13,31)
+self.a.movaps_rr(14,0)
+self.a.punpckdq(false,0,13)
+self.a.punpckdq(true,14,13)
+self.a.movdqu_store(x64.mem_indexed(l,ir,8,24),0)
+self.a.movdqu_store(x64.mem_indexed(l,ir,8,40),14)
+}else{
+self.a.movdqu_load(0,x64.mem_indexed(l,ir,8,24))
+self.a.movdqu_load(13,x64.mem_indexed(l,ir,8,40))
+self.a.shufps(0,13,136)
+}
+}
+// The lanes of xmm0 that are NaN become the canonical NaN (a NaN of other bits does not reach a buffer).
+fn canon_nan(mut self,lane:types.Lane){
+let p=pk(lane)
+self.a.movaps_rr(13,0)
+self.a.vcmpf(p,4,13,13)
+if lane==types.Lane.Single{
+self.a.mov_ri(RDX,CANON_NAN32)
+self.a.vsplat(x64.Pk.PkD,14,RDX)
+}else{
+self.a.mov_ri(RDX,CANON_NAN)
+self.a.vsplat(x64.Pk.PkQ,14,RDX)
+}
+self.a.vop(x64.Vop.VAnd,x64.Pk.PkD,14,13)
+self.a.vop(x64.Vop.VAndNot,x64.Pk.PkD,13,0)
+self.a.vop(x64.Vop.VOr,x64.Pk.PkD,13,14)
+self.a.movaps_rr(0,13)
 }
 // `v[i]` of a vector, and `v[i] = x` (a new vector), in memory: the vector's own slots, or the two slots
 // at `lane_base`.

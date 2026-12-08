@@ -100,3 +100,43 @@ fn an_unknown_method_of_a_vector_or_buffer_type_is_a_diagnostic() {
     let src = "fn main() {\n    var a: List[F32] = [0.0, 0.0, 0.0, 0.0]\n    let v = F32x4.of(1.0, 2.0, 3.0, 4.0)\n    v.nosuch(a, 0)\n    print(a)\n}\n";
     assert_eq!(common::codes(src), vec!["E0425"]);
 }
+
+/// A load or store of a vector out of range traps like indexing does: the same message on the interpreter and in native
+/// code, for a list and for a buffer, at the first lane that is out and at a negative index.
+#[test]
+fn vector_loads_and_stores_are_bounds_checked() {
+    let cases: [(&str, &str); 8] = [
+        ("let xs: List[F32] = [1.0, 2.0, 3.0]
+    print(F32x4.load(xs, 0))", "index 3 out of bounds for length 3"),
+        ("var xs: List[F32] = [1.0, 2.0, 3.0, 4.0]
+    F32x4.splat(1.0).store(mut xs, 1)", "index 4 out of bounds for length 4"),
+        ("var xs: List[I32] = [1, 2, 3, 4]
+    I32x4.splat(1).store(mut xs, -1)", "index -1 out of bounds for length 4"),
+        ("let xs: List[I32] = [1, 2, 3, 4]
+    print(I32x4.load(xs, 4))", "index 4 out of bounds for length 4"),
+        ("var xs: List[Float] = [1.0, 2.0]
+    F64x2.splat(1.0).store(mut xs, 1)", "index 2 out of bounds for length 2"),
+        ("let b: Buf[F32] = Buf.new(6)
+    print(F32x4.load_buf(b, 3))", "index 6 out of bounds for length 6"),
+        ("var b: Buf[I32] = Buf.new(6)
+    I32x4.splat(1).store_buf(mut b, 5)", "index 8 out of bounds for length 6"),
+        ("var b: Buf[Int] = Buf.new(3)
+    I64x2.splat(1).store_buf(mut b, 2)", "index 3 out of bounds for length 3"),
+    ];
+    for (k, (body, want)) in cases.iter().enumerate() {
+        let src = format!("fn main() {{
+    {body}
+}}
+");
+        assert_eq!(common::interp(&src), Err(want.to_string()), "interpreter: {body}");
+        #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+        {
+            let path = common::build_exe(&format!("simd-oob{k}"), &src, &[]).unwrap_or_else(|e| panic!("{e}"));
+            let o = common::run_exe(&path, &[]);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            assert_eq!(o.status.code(), Some(101), "native: {body}");
+            assert_eq!(common::trap_message(&String::from_utf8_lossy(&o.stderr)), *want, "native: {body}");
+        }
+        let _ = k;
+    }
+}
