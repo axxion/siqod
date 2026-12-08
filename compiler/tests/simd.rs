@@ -1,0 +1,102 @@
+//! The SIMD vector types as a whole: a method that the checker lists must exist on every backend, and one that no
+//! backend has must be a diagnostic (an unknown method of a vector type used to pass `siq check` and do nothing in
+//! native code). `lib/simd_table.sq` runs every method against a scalar reference; this file requires that each
+//! method of the library's vector types is named there, runs the program on the interpreter and in native code,
+//! and checks the diagnostics for a method that is not there.
+
+mod common;
+
+use std::collections::BTreeSet;
+
+const VECTORS: [&str; 5] = ["U8x16", "I32x4", "I64x2", "F32x4", "F64x2"];
+
+/// The `pub fn` names of every `impl TYPE { ... }` block of the vector types in the library sources.
+fn declared_methods() -> BTreeSet<(String, String)> {
+    let mut out = BTreeSet::new();
+    for file in ["core.sq", "simd.sq"] {
+        let text = std::fs::read_to_string(common::root().join("compiler/std").join(file)).unwrap().replace("\r\n", "\n");
+        let mut current: Option<String> = None;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("impl ") {
+                let name = rest.trim_end_matches('{').trim();
+                current = VECTORS.iter().find(|v| **v == name).map(|v| v.to_string());
+            } else if line.starts_with('}') {
+                current = None;
+            } else if let (Some(t), Some(rest)) = (&current, line.strip_prefix("pub fn ")) {
+                let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                out.insert((t.clone(), name));
+            }
+        }
+    }
+    out
+}
+
+fn table_source() -> String {
+    std::fs::read_to_string(common::root().join("compiler/tests/lib/simd_table.sq")).unwrap().replace("\r\n", "\n")
+}
+
+#[test]
+fn every_method_of_a_vector_type_is_in_the_table_program() {
+    let src = table_source();
+    let methods = declared_methods();
+    assert!(methods.len() > 60, "found {} methods", methods.len());
+    let mut missing = vec![];
+    for (t, name) in &methods {
+        // Used as a call of the type (`F32x4.load(`) or of a value (`a.min(`), in a function of that type's section.
+        let call = format!(".{name}(");
+        let section = src.split("// ------------------------------------------------------------------ ").find(|s| s.starts_with(t.as_str())).unwrap_or("");
+        if !section.contains(&call) {
+            missing.push(format!("{t}.{name}"));
+        }
+    }
+    assert!(missing.is_empty(), "methods of vector types that tests/lib/simd_table.sq does not call: {missing:?}");
+}
+
+#[test]
+fn the_table_program_matches_its_reference_on_the_interpreter() {
+    let out = common::interp(&table_source()).unwrap_or_else(|e| panic!("the interpreter trapped: {e}"));
+    assert_eq!(out, std::fs::read_to_string(common::root().join("compiler/tests/lib/simd_table.out")).unwrap().replace("\r\n", "\n"));
+    assert!(!out.contains("BAD"), "{out}");
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_table_program_matches_its_reference_in_native_code() {
+    let path = common::build_exe("simd-table", &table_source(), &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
+    let o = common::run_exe(&path, &[]);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
+    assert_eq!(out, std::fs::read_to_string(common::root().join("compiler/tests/lib/simd_table.out")).unwrap().replace("\r\n", "\n"));
+}
+
+/// A method no backend implements is an error at the call, with the stable code `E0425` and the span of the name.
+#[test]
+fn an_unknown_method_of_a_vector_or_buffer_type_is_a_diagnostic() {
+    let cases: Vec<(String, String)> = vec![
+        ("F32x4".into(), "let v = F32x4.splat(1.0)\n    v.nosuch(1)".into()),
+        ("I32x4".into(), "let v = I32x4.splat(1)\n    v.nosuch(1)".into()),
+        ("I64x2".into(), "let v = I64x2.splat(1)\n    v.nosuch(1)".into()),
+        ("F64x2".into(), "let v = F64x2.splat(1.0)\n    v.nosuch(1)".into()),
+        ("U8x16".into(), "let v = U8x16.splat(1)\n    v.nosuch(1)".into()),
+        ("Buf[U8]".into(), "let v: Buf[U8] = Buf.new(4)\n    v.nosuch(1)".into()),
+        ("Bytes".into(), "let v = \"abc\".to_bytes()\n    v.nosuch(1)".into()),
+        ("Array[Int, 3]".into(), "let v: Array[Int, 3] = [1, 2, 3]\n    v.nosuch(1)".into()),
+    ];
+    for (ty, body) in cases {
+        let src = format!("fn main() {{\n    {body}\n}}\n");
+        let found = common::check_json(&src);
+        assert_eq!(found.len(), 1, "{ty}: {found:?}");
+        let d = &found[0];
+        assert_eq!(d.get("code").and_then(|c| c.as_str()), Some("E0425"), "{ty}");
+        let at = d.get("at").unwrap();
+        let line = at.get("line").and_then(|x| x.as_i64()).unwrap();
+        let col = at.get("col").and_then(|x| x.as_i64()).unwrap();
+        let len = at.get("len").and_then(|x| x.as_i64()).unwrap();
+        assert_eq!((line, col, len), (src.lines().count() as i64 - 1, 7, 6), "{ty}: the span is the method name");
+        assert!(d.get("msg").and_then(|m| m.as_str()).unwrap().contains("has no method `nosuch`"), "{ty}");
+    }
+    // The case of the report: a store that does not exist.
+    let src = "fn main() {\n    var a: List[F32] = [0.0, 0.0, 0.0, 0.0]\n    let v = F32x4.of(1.0, 2.0, 3.0, 4.0)\n    v.nosuch(a, 0)\n    print(a)\n}\n";
+    assert_eq!(common::codes(src), vec!["E0425"]);
+}
