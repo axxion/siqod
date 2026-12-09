@@ -1405,3 +1405,34 @@ The scalar SHA-256 is 1.8 times what it was (the target was 3 times, 400 MB/s: *
 **Checked.** Every digest, MAC and ciphertext is the same bytes as before and as Python's hashlib, hmac and `cryptography` (OpenSSL): `compiler/tests/hashes` prints 627 lines (every length from 0 to 300 around the blocks of SHA-256, SHA-512 and BLAKE2b, the NIST strings, a million `a`, one MiB of data in one piece and in pieces of 4,093 and 65,537 bytes, HMAC keys of 0 to 200 bytes, PBKDF2, HKDF, ChaCha20 with counters, Poly1305, ChaCha20-Poly1305 and AES-GCM with and without associated data, and the same digests with the SHA instructions on and off) identically on the interpreter (the cheap lines), natively, on wasm (node), on linux-arm64 and linux-riscv64 under qemu, and on macOS arm64; the 1,555 checks of `slow/crypto_edge.sq`, the vectors of `slow/crypto.sq`, the 347 cases of `tests/kdf`, the timing test of `slow/timing/crypto_timing.sq`, and the TLS and HTTPS loopback tests are unchanged and pass. **Constant time:** no branch and no memory index depends on a key or a message anywhere that had none (the rounds are the same instructions in every round; `sha256rnds2` and its kind take the same time for every input); AES is the same bit-plane circuit as before (there is no S-box table to make worse); `crypto.equal` is untouched.
 
 **Left.** AES-NI, PCLMULQDQ and the SHA2 instructions of AArch64 (macOS, Linux) behind the same kind of switch (item 7.31a); loads of 32 and 64 bits from `Bytes` in one instruction (`bswap`) for the SHA input, ChaCha20 and Poly1305 (by the instruction counts a tenth of their time; not measured); a streaming hash of a file (item F-08, `std.fs` has no chunked read); `std.hash.sha256_bytes` is still its own code (it copies the data to a list: use `crypto.sha256`).
+
+### P.7a: AArch64 float loops (2026-12-09)
+
+An independent cross-language benchmark found float loops on macOS (Apple M1) 7x slower than on x86-64 against Rust and C. The AArch64 code is the x86-64 instruction stream translated one instruction at a time, and on x86-64 the code generator had a fast path for float arithmetic in registers that AArch64 did not take: each `a op b` went through two scratch registers (`fmov d0, a; fmov d1, b; fmul d0, d0, d1; fmov dst, d0`), each constant through a general register (`mov x8, #bits; fmov d0, x8; fmov dst, d0`) and each loop test through `fcmp; cset; mov; tst; b.ne`. Now `a op b` in registers is one three-operand instruction, a constant is `fmov d, #imm` (the 256 values it holds: 1.0, 2.0, 4.0, 0.5, ...) or one move from a general register, and a branch on `<`, `<=`, `>`, `>=` is `fcmp` and one conditional branch (the conditions already turn NaN into false). No fused multiply-add is made (`fmul` and `fadd` stay two instructions), so the bits are the same on every target.
+
+Apple M1 (shared, load about 2), same programs as the benchmark (`w05_mandelbrot`, `w04_spectral`, `w03_nbody`), wall time of one run, best of three, a compiler built before and after; the benchmark's Rust and C numbers are from its own run on the same Mac:
+
+| program | before | after | Rust | C |
+|---|---:|---:|---:|---:|
+| mandelbrot 2048 x 2048, 50 iterations | 700 ms | 300 ms | 417 ms | 156 ms |
+| spectral-norm 3000 | 540 ms | 330 ms | 328 ms | 405 ms |
+| n-body | 700 ms | 390 ms | 208 ms | 241 ms |
+
+(The benchmark measured 1,397, 1,124 and 5,382 ms with an older compiler; the n-body part is 7.15 and P.6e.) The inner loop of mandelbrot went from about 70 instructions to about 30. What is left is two moves per iteration for the loop-carried values and the conversions of the loop index.
+
+Checked: `compiler/tests/opt/float_loops.sq` (arithmetic in both operand orders, constants that an `fmov` immediate holds and that it does not, every ordering comparison against NaN, infinities and signed zeros, a fused loop test) prints the bits of its results; the interpreter, x86-64, AArch64 under `qemu-aarch64` (Linux) and the real Mac print the same bytes; the three benchmark programs print the same digests on x86-64 Linux, AArch64 under qemu and the Mac.
+
+### 7.27b: the interpreter's cost of a task (2026-12-09)
+
+`siq run` of 10,000 tasks that each send on a shared channel and wait for an answer on their own (the benchmark's W15 shape), processor time of the process, best of four, startup (0.17 s) included:
+
+| tasks | before | after |
+|---|---:|---:|
+| 10,000 | 1.11 s | 0.81 s |
+| 40,000 | 4.22 s | 2.89 s |
+
+Without startup that is 1.47 and 1.50 times faster (94 to 64 microseconds a task). Where the time went (the interpreter run under `siq profile`, 1,116 samples): 40% in taking the names of library operations apart (`builtin` split each name at every call to find out whether it was a task, `Shared` or vector operation: every operation of the scheduler is one), the rest in the interpreter's own loop. The class of a name is now found once for each call site; the arms of the table of task operations are ordered by use (a name is found by comparing with the arms in turn); and `sys_put` no longer scans the first eight ready tasks to see whether other threads could take them when no thread was ever started (that scan was 3.8 of 16 million interpreted steps for 10,000 tasks). Steps per task are about 1,700 to 1,300; what is left is the scheduler's work itself (15 `sys_state`/`sys_put` pairs a task, each boxing the whole scheduler) and about 50 ns for each step of the interpreter. The order of the tasks is the same (`sim`, `task`, `std` and the recorded outputs are unchanged). The 3x target was not reached.
+
+### 7.27c: 100,000 tasks on Windows (2026-12-09)
+
+The cross-language benchmark measured the W15 program (100,000 tasks, a round trip on channels each) at 27.7 s wall and 21.4 s of processor time on Windows against 0.1 s on Linux and macOS, with a compiler from before 7.27. With the present compiler: 0.107 s wall on a quiet machine, and 0.09 to 0.11 s while 24 busy loops (one a processor) ran. The measurement predates the fix of 7.27 (the walk of the whole ready queue before every step, which made 100,000 tasks seconds natively on every system); it was not shown that the idle path (`SPIN`, `sys_wait`) was reached at all: the waiters are tasks of one thread, and the idle path is for threads. `compiler/tests/task.rs` `answered_tasks_scale_linearly_natively` times this shape at 25,000 and 100,000 tasks (the best of three each) and fails when 4 times the tasks take more than 8 times as long.
