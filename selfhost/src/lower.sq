@@ -151,6 +151,10 @@ pub fs:Fs
 pub unsupported:Bool
 // Where the first instance was asked for whose type is more than `MAX_TYPE_LEVELS` deep (a generic function that calls itself with a larger type), else -1.
 pub too_deep_at:Int
+// Integer parameters (8.7): the function that has too many instances or an integer argument beyond range (`E0522`), else empty, and
+// the instances made of each function that has a number among its arguments.
+pub many_name:Str
+pub inst_counts:Map[Str,Int]
 // `--target wasm`: no SIMD vectors (`Int.simd_ok()` is false, the library's loop of bytes is compiled instead).
 pub no_simd:Bool
 // The contracts the prover has shown (6.5), by the place of their condition: the code for them has no test.
@@ -318,7 +322,7 @@ Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),va
 }
 pub fn new_lw(ck:typeck.Ck)->Lw{
 let unit=types.Ty.TUnit
-Lw{ck:ck,contracts:true,funcs:[],main:none,exports:[],marks:[],instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],tests:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false,too_deep_at:-1,no_simd:false,proved:Map.new(),os_windows:false,os_macos:false,os_linux:false,cover_all:false,prove_all:false,noalloc_closures:[],src:"",parts:[],cap_at:-1,cap:[],dyn_types:Map.new(),dyn_adt:Map.new(),dyn_fns:[],dyn_fn_at:Map.new()}
+Lw{ck:ck,contracts:true,funcs:[],main:none,exports:[],marks:[],instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],tests:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false,too_deep_at:-1,many_name:"",inst_counts:Map.new(),no_simd:false,proved:Map.new(),os_windows:false,os_macos:false,os_linux:false,cover_all:false,prove_all:false,noalloc_closures:[],src:"",parts:[],cap_at:-1,cap:[],dyn_types:Map.new(),dyn_adt:Map.new(),dyn_fns:[],dyn_fn_at:Map.new()}
 }
 // Expressions nested in `e`, pre-order (`ast.walk`).
 fn walk(e:ast.Expr,acc:List[ast.Expr])->List[ast.Expr]{
@@ -626,6 +630,38 @@ none=>{}
 let id=self.reserve("")
 let _p=self.instances.insert(text,id)
 let _q=self.inst_keys.insert(id,key)
+// A function with integer parameters made too often, or with an argument out of range (8.7): `f[N + 1]` in `f[N]`.
+var numbered=false
+var broken=false
+for p in key.subst{
+match p.1{
+TConst(_)=>numbered=true
+TError=>broken=true
+_=>{}
+}
+}
+if numbered or broken{
+let fname=fn_ref_key(f)
+let n=self.inst_counts.get(fname).unwrap_or(0)+1
+let _c=self.inst_counts.insert(fname,n)
+if n>1000 or broken{
+if self.too_deep_at<0{
+self.too_deep_at=self.fs.f.pos
+self.many_name=fname
+match f{
+FItem(i)=>{
+match self.ck.cx.items[i].kind{
+Fn(d)=>self.many_name=d.name.name
+_=>{}
+}
+}
+FImpl(_,n)=>self.many_name=n
+FTraitDefault(_,n)=>self.many_name=n
+}
+}
+return id
+}
+}
 if type_levels(text)>MAX_TYPE_LEVELS{
 // `f[List[T]]` inside `f[T]` asks for an instance of a larger type for each one it makes: stop at the first that is too deep, as a call
 // to an empty function, and the program is refused when the queue is empty (E0114).
@@ -2229,6 +2265,14 @@ _=>{}
 self.emit(sir.Inst.IBuiltin("value:{n}",[]),t)
 }
 }
+some(Generic)=>{
+// An integer parameter (8.7) is the number the instance was made for.
+match self.fs.subst.get(n){
+some(TConst(k))=>return self.int_const(k,t)
+_=>{}
+}
+self.emit(sir.Inst.IBuiltin("value:{n}",[]),t)
+}
 _=>self.emit(sir.Inst.IBuiltin("value:{n}",[]),t)
 }
 }
@@ -2239,7 +2283,7 @@ match self.ck.cx.items[item].kind{
 Fn(d)=>name=d.name.name
 _=>{}
 }
-let sig=self.ck.cx.fns.get(name).unwrap_or(self.ck.cx.fns.get(name).unwrap_or(tyctx.FnSig{name:name,generics:[],effect_params:[],self_mode:none,params:[],ret:types.Ty.TError,effects:[],public:false,is_extern:false,variadic:false,lo:0,hi:0}))
+let sig=self.ck.cx.fns.get(name).unwrap_or(self.ck.cx.fns.get(name).unwrap_or(tyctx.FnSig{name:name,generics:[],effect_params:[],self_mode:none,params:[],ret:types.Ty.TError,effects:[],wheres:[],public:false,is_extern:false,variadic:false,lo:0,hi:0}))
 var map:Map[Str,types.Ty]=Map.new()
 // Explicit generic arguments first: `size[T]()` has no other trace of `T`.
 match at.kind{
@@ -2266,6 +2310,22 @@ map=match_ty(sig.params[i].ty,types.unmut(params[i]),map)
 map=match_ty(sig.ret,ret,map)
 }
 _=>{}
+}
+}
+// The integer arguments the checker settled (8.7).
+var ikeys=[typeck.key(at.span.lo,at.span.hi)]
+match at.kind{
+Index{base,..}=>ikeys.push(typeck.key(base.span.lo,base.span.hi))
+_=>{}
+}
+for k in ikeys{
+match self.ck.call_ints.get(k){
+some(ints)=>{
+for it in ints{
+let _p=map.insert(it.0,self.ty(self.ck.zonk(it.1)))
+}
+}
+none=>{}
 }
 }
 var kept:Map[Str,types.Ty]=Map.new()
@@ -4833,6 +4893,14 @@ _=>{}
 none=>{}
 }
 let _r=map.remove("Self")
+match self.ck.call_ints.get(typeck.key(callee.span.lo,callee.span.hi)){
+some(ints)=>{
+for it in ints{
+let _p=map.insert(it.0,self.ty(self.ck.zonk(it.1)))
+}
+}
+none=>{}
+}
 // `List[Int].sort` runs the radix sort of the library instead of the generic merge sort.
 var special:Opt[(Int,Map[Str,types.Ty])]=none
 if name=="sort"{
@@ -6780,7 +6848,11 @@ lw.proved=contracts.proved_set(c.contracts)
 }
 lw.lower_program()
 if lw.too_deep_at>=0{
+if lw.many_name!=""{
+mine.push(diag.error("E0522",lw.too_deep_at,lw.too_deep_at+1,"`{lw.many_name}` is instantiated too often (more than 1000 instances) or with an integer argument beyond 2^40: a call such as `f[N + 1]` inside `f[N]` makes a new instance for ever"))
+}else{
 mine.push(too_deep_error(lw.too_deep_at))
+}
 return err(diag.sorted(mine))
 }
 var funcs=lw.funcs

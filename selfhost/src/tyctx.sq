@@ -20,6 +20,16 @@ pub struct GenericSig{
 pub name:Str
 // Trait names the parameter must implement.
 pub bounds:List[Str]
+// `const N: Int`: an integer parameter (8.7).
+pub is_const:Bool
+}
+// A `where` comparison of two integer expressions (8.7): `lhs op rhs`, `op` one of `<`, `<=`, `==`, `>=`, `>`.
+pub struct Bound{
+pub lhs:types.Ty
+pub op:Str
+pub rhs:types.Ty
+pub lo:Int
+pub hi:Int
 }
 pub struct FnSig{
 pub name:Str
@@ -30,6 +40,8 @@ pub self_mode:Opt[ast.ParamMode]
 pub params:List[ParamSig]
 pub ret:types.Ty
 pub effects:List[Str]
+// The `where` bounds on integer parameters (8.7).
+pub wheres:List[Bound]
 pub public:Bool
 pub is_extern:Bool
 // A foreign function taking more arguments after `params` (`...`).
@@ -69,6 +81,8 @@ lowering:Bool
 // Lowering environment: generics in scope and the meaning of `Self`.
 pub struct Env{
 pub generics:List[Str]
+// Among them, the integer parameters (`const N: Int`, 8.7).
+pub consts:List[Str]
 pub effect_params:List[Str]
 pub self_ty:Opt[types.Ty]
 }
@@ -81,6 +95,8 @@ pub traits:Map[Str,TraitDef]
 pub impls:List[ImplDef]
 // Traits implemented through `@derive(...)`, by adt index.
 pub derives:Map[Int,List[Str]]
+// The integer parameters (`const N: Int`) of a struct or enum, by adt index and position (8.7); an adt without one is not in it.
+pub adt_consts:Map[Int,List[Bool]]
 aliases:Map[Str,AliasDef]
 pub findings:List[diag.Diag]
 // The errors found in the prelude, with spans into its text (reported as `E0217`).
@@ -108,12 +124,15 @@ fn norm_effects(effects:List[ast.Ident])->List[Str]{
 effects.map(|e|e.name).sorted().unique()
 }
 pub fn env_for(gs:List[ast.GenericParam])->Env{
-var env=Env{generics:[],effect_params:[],self_ty:none}
+var env=Env{generics:[],consts:[],effect_params:[],self_ty:none}
 for g in gs{
 if is_lower_start(g.name.name){
 env.effect_params.push(g.name.name)
 }else{
 env.generics.push(g.name.name)
+if g.is_const{
+env.consts.push(g.name.name)
+}
 }
 }
 env
@@ -163,7 +182,7 @@ c_layout:none,
 var by_name:Map[Str,Int]=Map.new()
 by_name.insert("Opt",0)
 by_name.insert("Res",1)
-Cx{adts:[opt,res],adt_by_name:by_name,fns:Map.new(),consts:Map.new(),traits:Map.new(),impls:[],derives:Map.new(),aliases:Map.new(),findings:[],prelude_findings:[],items:[],dyn_refs:[],dyn_args:Map.new(),prelude_impls:0,cur:none}
+Cx{adts:[opt,res],adt_by_name:by_name,fns:Map.new(),consts:Map.new(),traits:Map.new(),impls:[],derives:Map.new(),adt_consts:Map.new(),aliases:Map.new(),findings:[],prelude_findings:[],items:[],dyn_refs:[],dyn_args:Map.new(),prelude_impls:0,cur:none}
 }
 // ------------------------------------------------------------------ queries
 pub struct CLayout{
@@ -389,10 +408,20 @@ match item.kind{
 Struct(s)=>self.declare_adt(s.name.name,s.generics,types.AdtKind.StructKind([]),i,public)
 Enum(e)=>self.declare_adt(e.name.name,e.generics,types.AdtKind.EnumKind([]),i,public)
 Trait(t)=>{
+for g in t.generics{
+if g.is_const{
+self.err("E0520",g.name.span.lo,g.name.span.hi,"a trait cannot have an integer parameter yet: use a struct or a function")
+}
+}
 let def=TraitDef{name:t.name.name,generics:t.generics.map(|g|g.name.name),supertraits:[],item:some(i),methods:[]}
 let _prev=self.traits.insert(t.name.name,def)
 }
 TypeAlias(a)=>{
+for g in a.generics{
+if g.is_const{
+self.err("E0520",g.name.span.lo,g.name.span.hi,"a type alias cannot have an integer parameter yet: write the arguments where it is used")
+}
+}
 let def=AliasDef{generics:a.generics.map(|g|g.name.name),item:i,ty:none,lowering:false}
 let _prev=self.aliases.insert(a.name.name,def)
 }
@@ -404,6 +433,9 @@ fn declare_adt(mut self,name:Str,generics:List[ast.GenericParam],kind:types.AdtK
 let id=self.adts.len()
 self.adts.push(types.AdtDef{name:name,generics:generics.map(|g|g.name.name),kind:kind,item:some(item),public:public,c_layout:none})
 let _prev=self.adt_by_name.insert(name,id)
+if generics.any(|g|g.is_const){
+let _c=self.adt_consts.insert(id,generics.map(|g|g.is_const))
+}
 }
 // ---------------------------------------------------------- pass 2
 // C layout fields must be numbers, `Bool`, `Char`, `Ptr` or other `@layout(c)` structs.
@@ -528,7 +560,7 @@ TypeAlias(a)=>{
 let _t=self.alias_ty(a.name.name,a.name.span)
 }
 Fn(f)=>{
-let sig=self.fn_sig(f,Env{generics:[],effect_params:[],self_ty:none},public,false)
+let sig=self.fn_sig(f,Env{generics:[],consts:[],effect_params:[],self_ty:none},public,false)
 let _prev=self.fns.insert(f.name.name,sig)
 }
 Extern(ext)=>{
@@ -538,7 +570,7 @@ self.err("E0305",item.span.lo,item.span.hi,"unsupported ABI \"{ext.abi}\"; only 
 for it in ext.items{
 match it.kind{
 Fn(f)=>{
-let sig=self.fn_sig(f,Env{generics:[],effect_params:[],self_ty:none},it.vis!=ast.Vis.Private,true)
+let sig=self.fn_sig(f,Env{generics:[],consts:[],effect_params:[],self_ty:none},it.vis!=ast.Vis.Private,true)
 var effects=sig.effects
 // A host function (the page's JavaScript, `--target wasm`) cannot touch the module's memory beyond what it
 // is given, so it needs no `unsafe`: it performs `web`.
@@ -548,7 +580,7 @@ if not effects.contains(e){
 effects.push(e)
 }
 }
-let _prev=self.fns.insert(f.name.name,FnSig{name:sig.name,generics:sig.generics,effect_params:sig.effect_params,self_mode:sig.self_mode,params:sig.params,ret:sig.ret,effects:effects.sorted(),public:sig.public,is_extern:sig.is_extern,variadic:sig.variadic,lo:sig.lo,hi:sig.hi})
+let _prev=self.fns.insert(f.name.name,FnSig{name:sig.name,generics:sig.generics,effect_params:sig.effect_params,self_mode:sig.self_mode,params:sig.params,ret:sig.ret,effects:effects.sorted(),wheres:sig.wheres,public:sig.public,is_extern:sig.is_extern,variadic:sig.variadic,lo:sig.lo,hi:sig.hi})
 }
 _=>{}
 }
@@ -557,7 +589,7 @@ _=>{}
 Const(c)=>{
 var ty:Opt[types.Ty]=none
 match c.ty{
-some(t)=>ty=some(self.lower(t,Env{generics:[],effect_params:[],self_ty:none}))
+some(t)=>ty=some(self.lower(t,Env{generics:[],consts:[],effect_params:[],self_ty:none}))
 none=>{}
 }
 let _prev=self.consts.insert(c.name.name,ty)
@@ -620,7 +652,7 @@ some(n)=>bounds.push(n)
 none=>{}
 }
 }
-generics.push(GenericSig{name:g.name.name,bounds:bounds})
+generics.push(GenericSig{name:g.name.name,bounds:bounds,is_const:g.is_const})
 }
 var trait_:Opt[Str]=none
 var trait_args:List[types.Ty]=[]
@@ -671,6 +703,9 @@ let mine=env_for(f.generics)
 for g in mine.generics{
 env.generics.push(g)
 }
+for g in mine.consts{
+env.consts.push(g)
+}
 for e in mine.effect_params{
 env.effect_params.push(e)
 }
@@ -689,7 +724,7 @@ some(n)=>bounds.push(n)
 none=>{}
 }
 }
-generics.push(GenericSig{name:g.name.name,bounds:bounds})
+generics.push(GenericSig{name:g.name.name,bounds:bounds,is_const:g.is_const})
 }
 var params:List[ParamSig]=[]
 var self_mode:Opt[ast.ParamMode]=none
@@ -704,6 +739,13 @@ match f.ret{
 some(t)=>ret=self.lower(t,env)
 none=>{}
 }
+var wheres:List[Bound]=[]
+for w in f.wheres{
+match self.bound_of(w,env){
+some(b)=>wheres.push(b)
+none=>{}
+}
+}
 FnSig{
 name:f.name.name,
 generics:generics,
@@ -712,6 +754,7 @@ self_mode:self_mode,
 params:params,
 ret:ret,
 effects:norm_effects(f.effects),
+wheres:wheres,
 public:public,
 is_extern:is_extern,
 variadic:f.variadic,
@@ -768,7 +811,7 @@ return some(types.Ty.TError)
 let _a=self.aliases.insert(name,AliasDef{generics:def.generics,item:def.item,ty:none,lowering:true})
 var ty=types.Ty.TError
 match self.items[def.item].kind{
-TypeAlias(a)=>ty=self.lower(a.ty,Env{generics:def.generics,effect_params:[],self_ty:none})
+TypeAlias(a)=>ty=self.lower(a.ty,Env{generics:def.generics,consts:[],effect_params:[],self_ty:none})
 _=>{}
 }
 let _b=self.aliases.insert(name,AliasDef{generics:def.generics,item:def.item,ty:some(ty),lowering:false})
@@ -778,9 +821,14 @@ fn arity_err(mut self,span:ast.Span,name:Str,want:Int,got:Int){
 self.err("E0300",span.lo,span.hi,"`{name}` takes {want} generic argument{if want==1{""}else{"s"}}, found {got}")
 }
 fn lower_args(mut self,args:List[ast.TypeArg],env:Env,const_at:Opt[Int],name:Str)->List[types.Ty]{
+self.lower_args_k(args,env,const_at,[],name)
+}
+// `consts`: the positions of the integer parameters of a user type (8.7).
+fn lower_args_k(mut self,args:List[ast.TypeArg],env:Env,const_at:Opt[Int],consts:List[Bool],name:Str)->List[types.Ty]{
 var out:List[types.Ty]=[]
 for i in 0..args.len(){
-let want_const=const_at==some(i)
+let user_const=i<consts.len()and consts[i]
+let want_const=const_at==some(i)or user_const
 match args[i]{
 TypeArgType(t)=>{
 if want_const{
@@ -788,7 +836,7 @@ if want_const{
 var generic_len=false
 match t.kind{
 Path{path,..}=>{
-if path.len()==1 and env.generics.contains(path[0].name){
+if path.len()==1 and env.generics.contains(path[0].name)and(not user_const or env.consts.contains(path[0].name)){
 generic_len=true
 out.push(types.Ty.TParam(path[0].name))
 }
@@ -796,7 +844,19 @@ out.push(types.Ty.TParam(path[0].name))
 _=>{}
 }
 if not generic_len{
+if user_const{
+// An unknown name is the resolver's error already.
+var known=true
+match t.kind{
+Path{path,..}=>known=path.len()>1 or env.generics.contains(path[0].name)or self.adt_by_name.contains(path[0].name)or["Int","Str","Bool","Float","Char","Bytes","List","Map","Set","Opt","Res"].contains(path[0].name)
+_=>{}
+}
+if known{
+self.err("E0520",t.span.lo,t.span.hi,"argument {i + 1} of `{name}` must be an integer: a number, an integer parameter or a sum such as `N + 1`")
+}
+}else{
 self.err("E0303",t.span.lo,t.span.hi,"argument {i + 1} of `{name}` must be an integer constant, e.g. `{name}[U8, 16]`")
+}
 out.push(types.Ty.TError)
 }
 }else{
@@ -807,16 +867,24 @@ TypeArgConst(e)=>{
 if want_const{
 match e.kind{
 IntLit(text)=>{
-if text.byte_len()<=19{
+if text.byte_len()<=19 and(not user_const or text.byte_len()<=12){
 out.push(types.Ty.TConst(text.int_or(0)))
 }else{
+if user_const{
+self.err("E0520",e.span.lo,e.span.hi,"an integer argument is at most {types.lin_max()}")
+}else{
 self.err("E0303",e.span.lo,e.span.hi,"const generic arguments must be integer literals")
+}
 out.push(types.Ty.TError)
 }
 }
 _=>{
+if user_const or const_at.is_some(){
+out.push(self.lin_expr(e,env))
+}else{
 self.err("E0303",e.span.lo,e.span.hi,"const generic arguments must be integer literals")
 out.push(types.Ty.TError)
+}
 }
 }
 }else{
@@ -838,6 +906,100 @@ d.note("vectors live in registers: keep them in locals and parameters, and take 
 self.findings.push(d)
 }
 ty
+}
+// An integer argument written as an expression (8.7): a number, an integer parameter of `env`, `a + b`, `a - b`, `k * a`, `a * k`, `-a`.
+pub fn lin_expr(mut self,e:ast.Expr,env:Env)->types.Ty{
+match e.kind{
+IntLit(text)=>{
+if text.byte_len()>12{
+self.err("E0520",e.span.lo,e.span.hi,"an integer argument is at most {types.lin_max()}")
+return types.Ty.TError
+}
+types.Ty.TConst(text.int_or(0))
+}
+Ident(n)=>{
+if env.consts.contains(n){
+return types.Ty.TParam(n)
+}
+if env.generics.contains(n){
+self.err("E0520",e.span.lo,e.span.hi,"`{n}` is a type parameter, not an integer one (declare it as `const {n}: Int`)")
+}else{
+self.err("E0520",e.span.lo,e.span.hi,"`{n}` is not an integer parameter in scope here (declare it as `const {n}: Int`)")
+}
+types.Ty.TError
+}
+Unary{op,expr}=>{
+match op{
+Neg=>return types.lin_scale(self.lin_expr(expr,env),-1)
+_=>{}
+}
+self.err("E0520",e.span.lo,e.span.hi,"an integer argument is a number, an integer parameter or a sum or difference of them, times a number")
+types.Ty.TError
+}
+Binary{op,lhs,rhs}=>{
+let a=self.lin_expr(lhs,env)
+let b=self.lin_expr(rhs,env)
+if a==types.Ty.TError or b==types.Ty.TError{
+return types.Ty.TError
+}
+match op{
+Add=>return self.lin_checked(types.lin_add(a,b,1),e)
+Sub=>return self.lin_checked(types.lin_add(a,b,-1),e)
+Mul=>{
+match types.lin_const(a){
+some(k)=>return self.lin_checked(types.lin_scale(b,k),e)
+none=>{}
+}
+match types.lin_const(b){
+some(k)=>return self.lin_checked(types.lin_scale(a,k),e)
+none=>{}
+}
+self.err("E0520",e.span.lo,e.span.hi,"a product of two integer parameters is not an integer argument: only sums, differences and multiples by a number are (`2 * N`, `N + M`)")
+return types.Ty.TError
+}
+_=>{}
+}
+self.err("E0520",e.span.lo,e.span.hi,"an integer argument uses `+`, `-` and `*` by a number only")
+types.Ty.TError
+}
+_=>{
+self.err("E0520",e.span.lo,e.span.hi,"an integer argument is a number, an integer parameter or a sum or difference of them, times a number")
+types.Ty.TError
+}
+}
+}
+fn lin_checked(mut self,t:types.Ty,e:ast.Expr)->types.Ty{
+if t==types.Ty.TError{
+self.err("E0520",e.span.lo,e.span.hi,"an integer argument is at most {types.lin_max()} in size")
+}
+t
+}
+// A `where` comparison (8.7).
+fn bound_of(mut self,w:ast.Expr,env:Env)->Opt[Bound]{
+match w.kind{
+Binary{op,lhs,rhs}=>{
+var s=""
+match op{
+Lt=>s="<"
+Le=>s="<="
+Eq=>s="=="
+Ge=>s=">="
+Gt=>s=">"
+_=>{}
+}
+if s!=""{
+let a=self.lin_expr(lhs,env)
+let b=self.lin_expr(rhs,env)
+if a==types.Ty.TError or b==types.Ty.TError{
+return none
+}
+return some(Bound{lhs:a,op:s,rhs:b,lo:w.span.lo,hi:w.span.hi})
+}
+}
+_=>{}
+}
+self.err("E0520",w.span.lo,w.span.hi,"a `where` bound compares two integer expressions with `<`, `<=`, `==`, `>=` or `>`, e.g. `where V >= W`")
+none
 }
 pub fn lower(mut self,t:ast.Type,env:Env)->types.Ty{
 match t.kind{
@@ -1041,7 +1203,7 @@ if args.len()!=self.adts[id].generics.len(){
 self.arity_err(span,name,self.adts[id].generics.len(),args.len())
 return types.Ty.TError
 }
-return types.Ty.TAdt(id,self.lower_args(args,env,none,name))
+return types.Ty.TAdt(id,self.lower_args_k(args,env,none,self.adt_consts.get(id).unwrap_or([]),name))
 }
 none=>{}
 }

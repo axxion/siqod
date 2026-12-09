@@ -35,6 +35,9 @@ Buf
 MutArg
 // `own T` as a parameter of a function type, `|own T| -> R`: the parameter is passed with ownership (7.18a).
 OwnArg
+// A linear expression of integer arguments (8.7: `Bits[N + 1]`): `[c, k1, t1, k2, t2, ..]` for `c + k1*t1 + k2*t2`, always in the
+// normal form of `lin_make` (never written by a program; `TConst` or `TParam` when it is a number or a bare parameter).
+Lin
 }
 @derive(Eq)
 pub enum Ty{
@@ -126,6 +129,7 @@ Range=>"Range"
 Buf=>"Buf"
 MutArg=>"mut"
 OwnArg=>"own"
+Lin=>"lin"
 }
 }
 pub fn builtin_arity(b:BuiltinTy)->Int{
@@ -145,6 +149,7 @@ Range=>1
 Buf=>1
 MutArg=>1
 OwnArg=>1
+Lin=>1
 }
 }
 // The index of a constant generic argument, e.g. `Array[T, 16]`.
@@ -450,6 +455,9 @@ return "mut {show(adts, args[0])}"
 if b==BuiltinTy.OwnArg and args.len()==1{
 return "own {show(adts, args[0])}"
 }
+if b==BuiltinTy.Lin{
+return lin_show(adts,args)
+}
 if args.is_empty(){builtin_name(b)}else{"{builtin_name(b)}[{show_list(adts, args)}]"}
 }
 TConst(n)=>"{n}"
@@ -511,8 +519,189 @@ none=>t
 }
 TTuple(ts)=>Ty.TTuple(ts.map(|x|subst(x,names,tys)))
 TAdt(a,args)=>Ty.TAdt(a,args.map(|x|subst(x,names,tys)))
-TBuiltin(b,args)=>Ty.TBuiltin(b,args.map(|x|subst(x,names,tys)))
+TBuiltin(b,args)=>{
+let out=args.map(|x|subst(x,names,tys))
+if b==BuiltinTy.Lin{
+return lin_renorm(out)
+}
+Ty.TBuiltin(b,out)
+}
 TFn(params,ret,effects)=>Ty.TFn(params.map(|x|subst(x,names,tys)),subst(ret,names,tys),effects)
 _=>t
 }
+}
+
+// ------------------------------------------------------------------ integer arguments (8.7)
+/// The largest value of an integer argument: arithmetic that leaves it makes a type of `TError`.
+pub fn lin_max()->Int{
+1099511627776
+}
+fn lin_key(t:Ty)->Str{
+match t{
+TParam(n)=>"p{n}"
+TVar(v)=>"v{v}"
+_=>"z"
+}
+}
+/// The constant and the terms (coefficient, term) of an integer argument; a term is a parameter or an inference variable.
+pub fn lin_parts(t:Ty)->(Int,List[(Int,Ty)]){
+match t{
+TConst(n)=>(n,[])
+TBuiltin(b,a)=>{
+if b==BuiltinTy.Lin and a.len()%2==1{
+var terms:List[(Int,Ty)]=[]
+var i=1
+while i+1<a.len(){
+match a[i]{
+TConst(k)=>terms.push((k,a[i+1]))
+_=>{}
+}
+i+=2
+}
+match a[0]{
+TConst(c)=>(c,terms)
+_=>(0,terms)
+}
+}else{
+(0,[(1,t)])
+}
+}
+_=>(0,[(1,t)])
+}
+}
+/// `c + the terms`, in the normal form: terms merged by their key and sorted, a zero coefficient dropped, a lone constant a
+/// `TConst`, a lone term of coefficient 1 that term itself; a value beyond `lin_max` is `TError`.
+pub fn lin_make(c:Int,terms:List[(Int,Ty)])->Ty{
+var keys:List[Str]=[]
+var coefs:List[Int]=[]
+var tys:List[Ty]=[]
+for tm in terms{
+let k=lin_key(tm.1)
+match keys.index_of(k){
+some(i)=>coefs.set(i,coefs[i]+tm.0)
+none=>{
+keys.push(k)
+coefs.push(tm.0)
+tys.push(tm.1)
+}
+}
+}
+let order=keys.sorted()
+var out:List[Ty]=[Ty.TConst(c)]
+var nterms=0
+var only_k=0
+var only_t=Ty.TError
+for k in order{
+let i=keys.index_of(k).unwrap_or(0)
+if coefs[i]==0{
+continue
+}
+if coefs[i]>lin_max()or coefs[i]<0-lin_max(){
+return Ty.TError
+}
+out.push(Ty.TConst(coefs[i]))
+out.push(tys[i])
+nterms+=1
+only_k=coefs[i]
+only_t=tys[i]
+}
+if c>lin_max()or c<0-lin_max(){
+return Ty.TError
+}
+if nterms==0{
+return Ty.TConst(c)
+}
+if nterms==1 and c==0 and only_k==1{
+return only_t
+}
+Ty.TBuiltin(BuiltinTy.Lin,out)
+}
+/// The normal form of an integer argument of the `Lin` shape whose pieces were just replaced (a parameter by a number, by another
+/// expression): the sum of the pieces.
+pub fn lin_renorm(a:List[Ty])->Ty{
+var c=0
+var terms:List[(Int,Ty)]=[]
+match a[0]{
+TConst(n)=>c=n
+_=>return Ty.TError
+}
+var i=1
+while i+1<a.len(){
+var k=0
+match a[i]{
+TConst(n)=>k=n
+_=>return Ty.TError
+}
+let p=lin_parts(a[i+1])
+if k!=0 and(p.0>lin_max()or p.0<0-lin_max()or k>lin_max()or k<0-lin_max()){
+return Ty.TError
+}
+c=c+k*p.0
+for tm in p.1{
+terms.push((k*tm.0,tm.1))
+}
+i+=2
+}
+lin_make(c,terms)
+}
+/// `a + b`, `a * k` of integer arguments.
+pub fn lin_add(a:Ty,b:Ty,sign:Int)->Ty{
+let x=lin_parts(a)
+let y=lin_parts(b)
+var terms=x.1
+for tm in y.1{
+terms.push((tm.0*sign,tm.1))
+}
+lin_make(x.0+y.0*sign,terms)
+}
+pub fn lin_scale(a:Ty,k:Int)->Ty{
+if k>lin_max()or k<0-lin_max(){
+return Ty.TError
+}
+let x=lin_parts(a)
+var terms:List[(Int,Ty)]=[]
+for tm in x.1{
+terms.push((tm.0*k,tm.1))
+}
+lin_make(x.0*k,terms)
+}
+/// The value of an integer argument that is a number.
+pub fn lin_const(t:Ty)->Opt[Int]{
+match t{
+TConst(n)=>some(n)
+_=>none
+}
+}
+fn lin_show(adts:List[AdtDef],a:List[Ty])->Str{
+var s=""
+var first=true
+match a[0]{
+TConst(c)=>{
+if c!=0{
+s="{c}"
+first=false
+}
+}
+_=>{}
+}
+var i=1
+while i+1<a.len(){
+var k=0
+match a[i]{
+TConst(n)=>k=n
+_=>{}
+}
+let name=show(adts,a[i+1])
+let mag=if k<0{0-k}else{k}
+let body=if mag==1{name}else{"{mag} * {name}"}
+if first{
+s=if k<0{"-{body}"}else{body}
+}else{
+let sg=if k<0{"-"}else{"+"}
+s="{s} {sg} {body}"
+}
+first=false
+i+=2
+}
+s
 }

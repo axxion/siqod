@@ -10,6 +10,7 @@ use pkg.lexer
 use pkg.parser
 use pkg.resolver
 use pkg.stdlink
+use pkg.linarith
 use pkg.tyctx
 use pkg.types
 pub struct FnCtx{
@@ -122,6 +123,21 @@ pub bare_ok:Map[Int,(Int,Int)]
 // The resolver found an error (an unknown name): the open types after it are its consequence (E0489 is not reported).
 pub resolve_errors:Bool
 never_vars:List[Int]
+// Integer arguments (8.7): equations with an open variable (kept until the function is done: the two sides, where), the bounds
+// of the `where` clauses of the calls (lhs, op, rhs, where), the names of the integer parameters in scope, the bounds the
+// function itself assumes, and the span of the expression last looked at.
+pub lin_pending:List[(types.Ty,types.Ty,Int,Int)]
+pub lin_oblig:List[(types.Ty,Str,types.Ty,Int,Int)]
+pub consts_in_scope:List[Str]
+// The integer arguments a call settled, for `lower` (an argument that only a sum such as `HI - LO + 1` mentions has no other trace):
+// by the key of the callee, the arguments of its integer parameters in the order of the signature.
+pub call_ints:Map[Int,List[(Str,types.Ty)]]
+pub assume:List[(types.Ty,Str,types.Ty)]
+pub at_lo:Int
+// The end of the signature of the function being checked, and whether it has a `where` already (for the fix of `E0521`).
+pub sig_end:Int
+pub has_where:Bool
+pub at_hi:Int
 pub call_want:Opt[types.Ty]
 // `text.bytes()` where `Bytes` is expected is `text.to_bytes()`: set for the callee being checked.
 pub call_bytes:Bool
@@ -164,6 +180,21 @@ pub what:Str
 pub fn key(lo:Int,hi:Int)->Int{
 lo*4294967296+hi
 }
+// An integer argument that is an expression (8.7).
+fn is_lin(t:types.Ty)->Bool{
+match t{
+TBuiltin(b,_)=>b==types.BuiltinTy.Lin
+_=>false
+}
+}
+fn is_int_arg(t:types.Ty)->Bool{
+match t{
+TConst(_)=>true
+TParam(_)=>true
+TBuiltin(b,_)=>b==types.BuiltinTy.Lin
+_=>false
+}
+}
 fn t_int()->types.Ty{
 types.Ty.TInt(types.IntTy.I64)
 }
@@ -196,7 +227,13 @@ match t{
 TParam(n)=>m.get(n).unwrap_or(t)
 TTuple(ts)=>types.Ty.TTuple(ts.map(|x|subst_map(x,m)))
 TAdt(a,args)=>types.Ty.TAdt(a,args.map(|x|subst_map(x,m)))
-TBuiltin(b,args)=>types.Ty.TBuiltin(b,args.map(|x|subst_map(x,m)))
+TBuiltin(b,args)=>{
+let out=args.map(|x|subst_map(x,m))
+if b==types.BuiltinTy.Lin{
+return types.lin_renorm(out)
+}
+types.Ty.TBuiltin(b,out)
+}
 TFn(params,ret,effects)=>types.Ty.TFn(params.map(|x|subst_map(x,m)),subst_map(ret,m),effects)
 _=>t
 }
@@ -291,6 +328,19 @@ var targs:List[ast.TypeArg]=[]
 for a in args{
 match a.kind{
 IntLit(_)=>targs.push(ast.TypeArg.TypeArgConst(a))
+// An integer argument that is a sum or a negative number (`Bits[W + 1]`, `Qty[1, -1]`, 8.7) of a type written in upper case.
+Binary{..}=>{
+if not starts_upper(bpath[bpath.len()-1].name){
+return none
+}
+targs.push(ast.TypeArg.TypeArgConst(a))
+}
+Unary{..}=>{
+if not starts_upper(bpath[bpath.len()-1].name){
+return none
+}
+targs.push(ast.TypeArg.TypeArgConst(a))
+}
 _=>{
 match expr_as_type(a){
 some(t)=>targs.push(ast.TypeArg.TypeArgType(t))
@@ -420,7 +470,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),never_vars:[],call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning)}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),never_vars:[],lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning)}
 }
 // Whether a value of the type holds a mutable shared cell (`Shared`, `Atomic`, `Ref`, `Arena`, `Pool`) in it.
 fn holds_cell(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
@@ -453,6 +503,87 @@ _=>false
 }
 }
 impl Ck{
+// ------------------------------------------------------------ integer arguments (8.7)
+// A `where` bound of a callee, with its parameters replaced by what the call gave them: kept until the function is done,
+// when the arguments are known (`solve_lin`).
+fn oblige_where(mut self,sig:tyctx.FnSig,map:Map[Str,types.Ty],span:ast.Span){
+var ints:List[(Str,types.Ty)]=[]
+for g in sig.generics{
+if g.is_const{
+ints.push((g.name,map.get(g.name).unwrap_or(types.Ty.TError)))
+}
+}
+if not ints.is_empty(){
+let _p=self.call_ints.insert(key(span.lo,span.hi),ints)
+}
+for b in sig.wheres{
+self.lin_oblig.push((subst_map(b.lhs,map),b.op,subst_map(b.rhs,map),span.lo,span.hi))
+}
+}
+// Mark the variables of the integer parameters of a callee as integer ones.
+fn mark_ints(mut self,gs:List[tyctx.GenericSig],map:Map[Str,types.Ty]){
+for g in gs{
+if g.is_const{
+match map.get(g.name){
+some(TVar(v))=>self.kinds.set(v,4)
+_=>{}
+}
+}
+}
+}
+// The equations and bounds of integer arguments that waited for the end of the function: what is decided is checked, what is
+// open is `E0523`, a bound that is false or cannot be proved from the function's own `where` is `E0521`.
+fn solve_lin(mut self){
+let eqs=self.lin_pending
+self.lin_pending=[]
+for q in eqs{
+let x=self.zonk(q.0)
+let y=self.zonk(q.1)
+if x==y{
+continue
+}
+if self.lin_open(x)or self.lin_open(y){
+// The other equations may close this one.
+var d=diag.error("E0523",q.2,q.3,"the integer arguments `{self.show(x)}` and `{self.show(y)}` must be equal, but one of them is not determined")
+d.note("an integer argument is solved from a bare parameter, the expected type or an explicit argument (`x.zext[24]()`), not from a sum such as `N + 1`")
+self.cx.findings.push(d)
+continue
+}
+var d=diag.error("E0400",q.2,q.3,"mismatched types: the integer arguments `{self.show(x)}` and `{self.show(y)}` differ")
+d.note("they are equal only when the arguments are the same sum")
+self.cx.findings.push(d)
+}
+let obs=self.lin_oblig
+self.lin_oblig=[]
+for o in obs{
+let l=self.zonk(o.0)
+let r=self.zonk(o.2)
+if self.lin_open(l)or self.lin_open(r){
+self.err("E0523",o.3,o.4,"the bound `{self.show(l)} {o.1} {self.show(r)}` cannot be checked: an integer argument of the call is not determined")
+continue
+}
+match types.lin_const(types.lin_add(l,r,-1)){
+some(k)=>{
+if not linarith.compare(k,o.1,0){
+var d=diag.error("E0521",o.3,o.4,"the bound `{self.show(l)} {o.1} {self.show(r)}` does not hold")
+d.note("the arguments are fixed numbers here, and the comparison is false")
+self.cx.findings.push(d)
+}
+continue
+}
+none=>{}
+}
+if not linarith.proves(self.assume,(l,o.1,r)){
+var d=diag.error("E0521",o.3,o.4,"cannot prove the bound `{self.show(l)} {o.1} {self.show(r)}`")
+d.note("the function must state it: add `where {self.show(l)} {o.1} {self.show(r)}` to its signature")
+if self.sig_end>=0{
+let text=if self.has_where{", {self.show(l)} {o.1} {self.show(r)}"}else{" where {self.show(l)} {o.1} {self.show(r)}"}
+d.guess_fix(self.sig_end,self.sig_end,text)
+}
+self.cx.findings.push(d)
+}
+}
+}
 // ------------------------------------------------------------ inference variables
 fn fresh_kind(mut self,k:Int)->types.Ty{
 let v=self.vars.len()
@@ -485,7 +616,13 @@ let t=self.shallow(t0)
 match t{
 TTuple(ts)=>types.Ty.TTuple(ts.map(|x|self.zonk(x)))
 TAdt(a,args)=>types.Ty.TAdt(a,args.map(|x|self.zonk(x)))
-TBuiltin(b,args)=>types.Ty.TBuiltin(b,args.map(|x|self.zonk(x)))
+TBuiltin(b,args)=>{
+let out=args.map(|x|self.zonk(x))
+if b==types.BuiltinTy.Lin{
+return types.lin_renorm(out)
+}
+types.Ty.TBuiltin(b,out)
+}
 TFn(params,ret,effects)=>types.Ty.TFn(params.map(|x|self.zonk(x)),self.zonk(ret),effects)
 _=>t
 }
@@ -586,6 +723,14 @@ good=match t{
 TFloat(_)=>true
 _=>false
 }
+}else if kind==4{
+// An integer parameter (8.7): a number, a parameter or a sum of them.
+good=match t{
+TConst(_)=>true
+TParam(_)=>true
+TBuiltin(b,_)=>b==types.BuiltinTy.Lin
+_=>false
+}
 }
 if not good or self.occurs(v,t){
 return false
@@ -622,6 +767,44 @@ self.vars.set(v,some(root))
 _=>{}
 }
 }
+// Integer arguments (8.7). Both sides are brought to the normal form; an equation with an open variable on a side is not
+// solved by shape (that would guess `?a := N` from `?a + ?b` against `N + M`): it waits for `solve_lin`.
+fn unify_lin(mut self,a:types.Ty,b:types.Ty)->Bool{
+let x=self.zonk(a)
+let y=self.zonk(b)
+if x==y{
+return true
+}
+if not is_lin(x)and not is_lin(y){
+return self.unify(x,y)
+}
+match x{
+TVar(_)=>return self.unify(x,y)
+_=>{}
+}
+match y{
+TVar(_)=>return self.unify(x,y)
+_=>{}
+}
+if self.lin_open(x)or self.lin_open(y){
+self.lin_pending.push((x,y,self.at_lo,self.at_hi))
+return true
+}
+false
+}
+// Whether an integer argument has an inference variable in it.
+fn lin_open(self,t:types.Ty)->Bool{
+for tm in types.lin_parts(t).1{
+match tm.1{
+TVar(_)=>return true
+_=>{}
+}
+}
+match t{
+TVar(_)=>true
+_=>false
+}
+}
 pub fn unify(mut self,a0:types.Ty,b0:types.Ty)->Bool{
 let a=self.shallow(a0)
 let b=self.shallow(b0)
@@ -656,6 +839,9 @@ _=>{}
 match b{
 TVar(v)=>return self.bind(v,a)
 _=>{}
+}
+if is_lin(a)or is_lin(b){
+return self.unify_lin(a,b)
 }
 match a{
 TTuple(xs)=>{
@@ -789,6 +975,10 @@ if not self.unify(expected,found){
 let es=self.show(expected)
 let fsh=self.show(found)
 var d=diag.error("E0400",e.span.lo,e.span.hi,"mismatched types: expected `{es}`, found `{fsh}`")
+match self.int_arg_diff(self.zonk(expected),self.zonk(found)){
+some(n)=>d.note(n)
+none=>{}
+}
 let exp=self.shallow(expected)
 let exp_float=self.float_like(exp)
 let exp_int=self.int_like(exp)
@@ -973,8 +1163,63 @@ fn mismatch(mut self,span:ast.Span,expected:types.Ty,found:types.Ty){
 if not self.unify(expected,found){
 let es=self.show(expected)
 let fsh=self.show(found)
-self.err("E0400",span.lo,span.hi,"mismatched types: expected `{es}`, found `{fsh}`")
+var d=diag.error("E0400",span.lo,span.hi,"mismatched types: expected `{es}`, found `{fsh}`")
+match self.int_arg_diff(self.zonk(expected),self.zonk(found)){
+some(n)=>d.note(n)
+none=>{}
 }
+self.cx.findings.push(d)
+}
+}
+// Two types that differ only in an integer argument (8.7): the note that names both numbers.
+fn int_arg_diff(self,a:types.Ty,b:types.Ty)->Opt[Str]{
+match a{
+TAdt(i,xs)=>{
+match b{
+TAdt(j,ys)=>{
+if i!=j or xs.len()!=ys.len(){
+return none
+}
+for k in 0..xs.len(){
+if xs[k]!=ys[k]{
+if is_int_arg(xs[k])and is_int_arg(ys[k]){
+let pname=if k<self.cx.adts[i].generics.len(){self.cx.adts[i].generics[k]}else{""}
+return some("the integer argument `{pname}` of `{self.cx.adts[i].name}` differs: {self.show(xs[k])} and {self.show(ys[k])}")
+}
+match self.int_arg_diff(xs[k],ys[k]){
+some(n)=>return some(n)
+none=>{}
+}
+}
+}
+}
+_=>{}
+}
+}
+TBuiltin(i,xs)=>{
+match b{
+TBuiltin(j,ys)=>{
+if i!=j or xs.len()!=ys.len(){
+return none
+}
+for k in 0..xs.len(){
+if xs[k]!=ys[k]{
+if is_int_arg(xs[k])and is_int_arg(ys[k]){
+return some("the integer arguments differ: {self.show(xs[k])} and {self.show(ys[k])}")
+}
+match self.int_arg_diff(xs[k],ys[k]){
+some(n)=>return some(n)
+none=>{}
+}
+}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+none
 }
 fn record(mut self,e:ast.Expr,t:types.Ty)->types.Ty{
 let k=key(e.span.lo,e.span.hi)
@@ -989,7 +1234,7 @@ fn cur_ret(self)->types.Ty{
 if self.fcx.is_empty(){types.Ty.TUnit}else{self.fcx[self.cur()].ret}
 }
 fn cur_env(self)->tyctx.Env{
-if self.fcx.is_empty(){tyctx.Env{generics:[],effect_params:[],self_ty:none}}else{self.fcx[self.cur()].env}
+if self.fcx.is_empty(){tyctx.Env{generics:[],consts:[],effect_params:[],self_ty:none}}else{self.fcx[self.cur()].env}
 }
 fn cur_self(self)->Opt[types.Ty]{
 if self.fcx.is_empty(){none}else{self.fcx[self.cur()].self_ty}
@@ -1061,6 +1306,8 @@ tys.push(sig.ret)
 let inst=self.instantiate(names,tys)
 var params=inst.0
 let map=inst.1
+self.mark_ints(sig.generics,map)
+self.oblige_where(sig,map,span)
 for g in sig.generics{
 for b in g.bounds{
 self.oblige(map.get(g.name).unwrap_or(types.Ty.TError),b,span)
@@ -1081,9 +1328,10 @@ fn fresh_adt(mut self,id:Int)->(types.Ty,Map[Str,types.Ty]){
 let generics=self.cx.adts[id].generics
 var map:Map[Str,types.Ty]=Map.new()
 var args:List[types.Ty]=[]
-for g in generics{
-let v=self.fresh()
-let _p=map.insert(g,v)
+let consts=self.cx.adt_consts.get(id).unwrap_or([])
+for i in 0..generics.len(){
+let v=if i<consts.len()and consts[i]{self.fresh_kind(4)}else{self.fresh()}
+let _p=map.insert(generics[i],v)
 args.push(v)
 }
 (types.Ty.TAdt(id,args),map)
@@ -1857,6 +2105,8 @@ _=>{}
 }
 none=>{}
 }
+self.at_lo=e.span.lo
+self.at_hi=e.span.hi
 let t=self.infer(e,expected)
 match e.kind{
 Call{..}=>{
@@ -2451,6 +2701,13 @@ types.Ty.TFn([types.Ty.TStr],types.Ty.TBytes,[])
 }
 _=>self.fresh()
 }
+}
+// An integer parameter is an `Int` constant in its function (8.7).
+some(Generic)=>{
+if self.consts_in_scope.contains(name){
+return t_int()
+}
+self.fresh()
 }
 // Modules, generic parameters as values, and std items are completed later.
 some(_)=>self.fresh()
@@ -3335,6 +3592,20 @@ self.err("E0300",e.span.lo,e.span.hi,"`{n}` takes {sig.generics.len()} generic a
 var map:Map[Str,types.Ty]=Map.new()
 let n_args=if args.len()<sig.generics.len(){args.len()}else{sig.generics.len()}
 for i in 0..n_args{
+if sig.generics[i].is_const{
+// An integer argument (8.7): a number, a parameter in scope, or a sum of them.
+var env=self.cur_env()
+for c in self.consts_in_scope{
+if not env.generics.contains(c){
+env.generics.push(c)
+}
+if not env.consts.contains(c){
+env.consts.push(c)
+}
+}
+let _p=map.insert(sig.generics[i].name,self.cx.lin_expr(args[i],env))
+continue
+}
 let tys=self.args_as_types([args[i]],e.span)
 // Recorded for lowering: a generic used only in the body (`size[T]()`).
 if expr_as_type(args[i]).is_some(){
@@ -3343,9 +3614,10 @@ let _r=self.record(args[i],tys[0])
 let _p=map.insert(sig.generics[i].name,tys[0])
 }
 for i in args.len()..sig.generics.len(){
-let v=self.fresh()
+let v=if sig.generics[i].is_const{self.fresh_kind(4)}else{self.fresh()}
 let _p=map.insert(sig.generics[i].name,v)
 }
+self.oblige_where(sig,map,base.span)
 let params=sig.params.map(|p|subst_map(p.ty,map))
 let ret=subst_map(sig.ret,map)
 let t=types.Ty.TFn(params,ret,concrete_effects(sig))
@@ -3359,6 +3631,33 @@ none=>{}
 }
 // Explicit generic arguments of a method: `x.to[F64]()`. Naming rules
 // tell types (`UpperCamel`) from index values (`snake_case`, literals).
+match base.kind{
+Field{name:mname,..}=>{
+// Integer arguments of a method (8.7): `x.zext[24]()`, `x.pad[N + 1]()`, where a method of that name takes one.
+if not args.is_empty()and args.all(|a|self.int_arg_like(a))and self.const_method(mname.name){
+var ts:List[types.Ty]=[]
+var env=self.cur_env()
+for c in self.consts_in_scope{
+if not env.generics.contains(c){
+env.generics.push(c)
+}
+if not env.consts.contains(c){
+env.consts.push(c)
+}
+}
+for a in args{
+ts.push(self.cx.lin_expr(a,env))
+}
+let mk=key(base.span.lo,base.span.hi)
+self.method_generics.push((mk,ts))
+self.callee=some(mk)
+let t=self.check_expr(base,none)
+self.method_generics=self.method_generics.filter(|g|g.0!=mk)
+return self.record(e,t)
+}
+}
+_=>{}
+}
 match base.kind{
 Field{..}=>{
 var all_types=not args.is_empty()
@@ -4064,6 +4363,41 @@ _=>none
 _=>none
 }
 }
+// The names of the integer parameters in scope, for `lin_expr` (8.7).
+fn lin_env(self)->tyctx.Env{
+var env=self.cur_env()
+for c in self.consts_in_scope{
+if not env.generics.contains(c){
+env.generics.push(c)
+}
+if not env.consts.contains(c){
+env.consts.push(c)
+}
+}
+env
+}
+// An argument of `x.f[..]` that is written as an integer argument: a number, an integer parameter in scope, or a sum, a
+// difference or a multiple of them (8.7).
+fn int_arg_like(self,e:ast.Expr)->Bool{
+match e.kind{
+IntLit(_)=>true
+Ident(n)=>self.consts_in_scope.contains(n)
+Unary{expr,..}=>self.int_arg_like(expr)
+Binary{lhs,rhs,..}=>self.int_arg_like(lhs)and self.int_arg_like(rhs)
+_=>false
+}
+}
+// Whether some method of an `impl` called `name` has an integer parameter of its own.
+fn const_method(self,name:Str)->Bool{
+for im in self.cx.impls{
+for m in im.methods{
+if m.name==name and m.generics.any(|g|g.is_const){
+return true
+}
+}
+}
+false
+}
 // Whether the argument `e` of `x.f[..]` is written like a type: `Byte`, `List[Int]`, or a type of a library module (`mod.Bit24`)
 // (the module is an import and the name is `UpperCamel`: `Color.Red` and `asset.ALBEDO` are indexes).
 fn type_arg_like(self,e:ast.Expr)->Bool{
@@ -4193,7 +4527,14 @@ let lt=self.lower(at)
 let v=fa.1.get(gens[i]).unwrap_or(types.Ty.TError)
 let _u=self.unify(v,lt)
 }
-none=>{}
+none=>{
+// An integer argument written as a sum (8.7).
+if self.int_arg_like(args[i]){
+let lt=self.cx.lin_expr(args[i],self.lin_env())
+let v=fa.1.get(gens[i]).unwrap_or(types.Ty.TError)
+let _u=self.unify(v,lt)
+}
+}
 }
 }
 }
@@ -4855,6 +5196,7 @@ Shared=>some(["Clone","Send"].contains(tr))
 Atomic=>some(["Clone","Send"].contains(tr))
 Buf=>some(["Eq","Show","Clone","Send"].contains(tr))
 Arena=>some(false)
+Lin=>some(false)
 Pool=>some(false)
 MutArg=>some(false)
 OwnArg=>some(false)
@@ -4976,7 +5318,7 @@ none=>continue
 let im=self.cx.impls[i]
 var map:Map[Str,types.Ty]=Map.new()
 for g in im.generics{
-let v=self.fresh()
+let v=if g.is_const{self.fresh_kind(4)}else{self.fresh()}
 let _p=map.insert(g.name,v)
 }
 let target=subst_map(im.target,map)
@@ -5027,11 +5369,14 @@ for i in 0..hit.sig.generics.len(){
 var v=types.Ty.TError
 if i<explicit.len(){
 v=explicit[i]
+}else if hit.sig.generics[i].is_const{
+v=self.fresh_kind(4)
 }else{
 v=self.fresh()
 }
 let _p=map.insert(hit.sig.generics[i].name,v)
 }
+self.oblige_where(hit.sig,map,e.span)
 for g in hit.sig.generics{
 for b in g.bounds{
 self.oblige(map.get(g.name).unwrap_or(types.Ty.TError),b,e.span)
@@ -6163,7 +6508,7 @@ self.checked.push((span.lo,span.hi))
 self.bail=false
 }
 fn no_env(self)->tyctx.Env{
-tyctx.Env{generics:[],effect_params:[],self_ty:none}
+tyctx.Env{generics:[],consts:[],effect_params:[],self_ty:none}
 }
 fn push_fcx(mut self,ret:types.Ty,self_ty:Opt[types.Ty],self_mutable:Bool,env:tyctx.Env,bounds:Map[Str,List[Str]]){
 self.fcx.push(FnCtx{ret:ret,loops:[],self_ty:self_ty,self_mutable:self_mutable,env:env,bounds:bounds,obligations:[],cap_from:-1,ckey:-1})
@@ -6385,6 +6730,9 @@ let mine=tyctx.env_for(f.generics)
 for g in mine.generics{
 env.generics.push(g)
 }
+for g in mine.consts{
+env.consts.push(g)
+}
 for g in mine.effect_params{
 env.effect_params.push(g)
 }
@@ -6396,6 +6744,22 @@ none=>{}
 var bounds=outer_bounds
 for g in sig.generics{
 let _p=bounds.insert(g.name,g.bounds)
+}
+// Integer parameters (8.7): the function's own, and those of its `impl`, which `check_impl` put in scope.
+let saved_consts=self.consts_in_scope
+let saved_assume=self.assume
+let saved_end=self.sig_end
+let saved_has=self.has_where
+self.sig_end=f.sig_end
+self.has_where=not f.wheres.is_empty()
+for g in sig.generics{
+if g.is_const{
+self.consts_in_scope.push(g.name)
+}
+}
+self.assume=[]
+for b in sig.wheres{
+self.assume.push((b.lhs,b.op,b.rhs))
 }
 self.push_fcx(sig.ret,self_ty,self_mutable,env,bounds)
 var i=0
@@ -6425,6 +6789,11 @@ none=>{}
 let _t=self.check_expr(en.cond,some(types.Ty.TBool))
 }
 let _b=self.check_block(body,some(sig.ret))
+self.solve_lin()
+self.sig_end=saved_end
+self.has_where=saved_has
+self.consts_in_scope=saved_consts
+self.assume=saved_assume
 self.pop_fcx()
 }
 // Check the first `nuser` items of the program: the file itself, not the library.
@@ -6559,6 +6928,12 @@ let _p=impl_bounds.insert(g.name,g.bounds)
 var env=tyctx.env_for(im.generics)
 let self_ty=self.cx.lower(im.target,env)
 env.self_ty=some(self_ty)
+let outer_consts=self.consts_in_scope
+for g in im.generics{
+if g.is_const{
+self.consts_in_scope.push(g.name.name)
+}
+}
 for it in im.items{
 match it.kind{
 Fn(f)=>{
@@ -6575,6 +6950,7 @@ self.commit(snap,it.span)
 _=>{}
 }
 }
+self.consts_in_scope=outer_consts
 }
 }
 // ------------------------------------------------------------ closures that change an outer variable (6.1k)

@@ -1,0 +1,217 @@
+// The prover of the `where` bounds on integer parameters (8.7, `docs/design.md` 3.5a): Fourier-Motzkin elimination on linear
+// constraints `k1*x1 + .. + c >= 0` over the integers (the comparisons of an assumption or a goal, negated). It answers whether the
+// assumptions make a goal true for every value; "no" means unproved, not false.
+use pkg.types
+pub struct Cn{
+pub terms:List[(Str,Int)]
+pub c:Int
+}
+fn key_of(t:types.Ty)->Str{
+match t{
+TParam(n)=>"p{n}"
+TVar(v)=>"v{v}"
+_=>"z"
+}
+}
+/// `l - r + extra >= 0`.
+fn diff(l:types.Ty,r:types.Ty,extra:Int)->Cn{
+let a=types.lin_parts(l)
+let b=types.lin_parts(r)
+var terms:List[(Str,Int)]=[]
+for t in a.1{
+terms.push((key_of(t.1),t.0))
+}
+for t in b.1{
+terms.push((key_of(t.1),0-t.0))
+}
+Cn{terms:merge(terms),c:a.0-b.0+extra}
+}
+fn merge(ts:List[(Str,Int)])->List[(Str,Int)]{
+var keys:List[Str]=[]
+var coefs:List[Int]=[]
+for t in ts{
+match keys.index_of(t.0){
+some(i)=>coefs.set(i,coefs[i]+t.1)
+none=>{
+keys.push(t.0)
+coefs.push(t.1)
+}
+}
+}
+var out:List[(Str,Int)]=[]
+for i in 0..keys.len(){
+if coefs[i]!=0{
+out.push((keys[i],coefs[i]))
+}
+}
+out
+}
+fn coef_of(c:Cn,v:Str)->Int{
+for t in c.terms{
+if t.0==v{
+return t.1
+}
+}
+0
+}
+fn gcd(a:Int,b:Int)->Int{
+var x=if a<0{0-a}else{a}
+var y=if b<0{0-b}else{b}
+while y!=0{
+let t=x%y
+x=y
+y=t
+}
+x
+}
+fn big(n:Int)->Bool{
+n>1073741824 or n<0-1073741824
+}
+/// The constraints that say `l op r` holds, as `>= 0` forms.
+fn holds(l:types.Ty,op:Str,r:types.Ty)->List[Cn]{
+if op==">="{
+return [diff(l,r,0)]
+}
+if op==">"{
+return [diff(l,r,-1)]
+}
+if op=="<="{
+return [diff(r,l,0)]
+}
+if op=="<"{
+return [diff(r,l,-1)]
+}
+[diff(l,r,0),diff(r,l,0)]
+}
+/// The constraints of the negation of `l op r`: one alternative per entry (`==` fails two ways).
+fn fails(l:types.Ty,op:Str,r:types.Ty)->List[List[Cn]]{
+if op==">="{
+return [[diff(r,l,-1)]]
+}
+if op==">"{
+return [[diff(r,l,0)]]
+}
+if op=="<="{
+return [[diff(l,r,-1)]]
+}
+if op=="<"{
+return [[diff(l,r,0)]]
+}
+[[diff(l,r,-1)],[diff(r,l,-1)]]
+}
+fn tighten(c:Cn)->Cn{
+if c.terms.is_empty(){
+return c
+}
+var g=0
+for t in c.terms{
+g=gcd(g,t.1)
+}
+if g<=1{
+return c
+}
+// floor(c / g) for the integer solutions of the tightened constraint.
+var q=c.c/g
+if c.c<0 and q*g!=c.c{
+q=q-1
+}
+Cn{terms:c.terms.map(|t|(t.0,t.1/g)),c:q}
+}
+/// Whether the constraints have no integer solution (a "no" is "do not know").
+fn infeasible(cs:List[Cn])->Bool{
+var cur=cs.map(|c|tighten(c))
+var rounds=0
+while rounds<64{
+rounds+=1
+for c in cur{
+if c.terms.is_empty()and c.c<0{
+return true
+}
+}
+cur=cur.filter(|c|not c.terms.is_empty())
+if cur.is_empty(){
+return false
+}
+let v=cur[0].terms[0].0
+var pos:List[Cn]=[]
+var neg:List[Cn]=[]
+var rest:List[Cn]=[]
+for c in cur{
+let k=coef_of(c,v)
+if k>0{
+pos.push(c)
+}else if k<0{
+neg.push(c)
+}else{
+rest.push(c)
+}
+}
+if pos.len()*neg.len()+rest.len()>400{
+return false
+}
+for p in pos{
+for n in neg{
+let a=coef_of(p,v)
+let b=0-coef_of(n,v)
+if big(a)or big(b)or big(p.c)or big(n.c){
+return false
+}
+var terms:List[(Str,Int)]=[]
+for t in p.terms{
+if t.0!=v{
+terms.push((t.0,t.1*b))
+}
+}
+for t in n.terms{
+if t.0!=v{
+terms.push((t.0,t.1*a))
+}
+}
+let m=merge(terms)
+for t in m{
+if big(t.1){
+return false
+}
+}
+rest.push(tighten(Cn{terms:m,c:p.c*b+n.c*a}))
+}
+}
+cur=rest
+}
+false
+}
+/// Whether `goal` follows from `assume`, each a comparison `(lhs, op, rhs)` of integer arguments.
+pub fn proves(assume:List[(types.Ty,Str,types.Ty)],goal:(types.Ty,Str,types.Ty))->Bool{
+var base:List[Cn]=[]
+for a in assume{
+for c in holds(a.0,a.1,a.2){
+base.push(c)
+}
+}
+for alt in fails(goal.0,goal.1,goal.2){
+var cs=base
+for c in alt{
+cs.push(c)
+}
+if not infeasible(cs){
+return false
+}
+}
+true
+}
+/// The truth of a comparison of two numbers.
+pub fn compare(a:Int,op:Str,b:Int)->Bool{
+if op==">="{
+return a>=b
+}
+if op==">"{
+return a>b
+}
+if op=="<="{
+return a<=b
+}
+if op=="<"{
+return a<b
+}
+a==b
+}
