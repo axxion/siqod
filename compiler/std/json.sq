@@ -24,10 +24,15 @@ impl json.Value{
 pub fn get(self,key:Str)->Opt[json.Value]{
 match self{
 Fields(members)=>{
-for(k,v)in members{
-if k==key{
-return some(v)
+let n=members.len()
+let kn=key.byte_len()
+var i=0
+while i<n{
+let m=members[i]
+if m.0.byte_len()==kn and m.0==key{
+return some(m.1)
 }
+i+=1
 }
 none
 }
@@ -427,6 +432,477 @@ json.payload_from(payload,c.named,c.count,f.index,f.name,f.ty.name,at)?
 }
 json.shape(path,expected)
 }
+/// The value whose JSON form is at `pos` of `text` (`depth` containers deep) and the position after it, read in one pass, with no
+/// `json.Value` for it: the compiler calls the function below for the kind of `T` (`json.struct_read`, ...). Any trouble (a syntax
+/// error, a value of the wrong shape, what the single pass does not read) is an `Err` without a meaning: `decode` reads the text again
+/// through a `json.Value`, which reports it exactly.
+@intrinsic
+fn read_at[T:Json](text:Str,pos:Int,depth:Int)->Res[(T,Int),json.Err]
+fn bad()->json.Err{
+json.Err.Syntax(0,"")
+}
+/// What `read_at` does for a type it does not read itself: the value is parsed and converted.
+fn generic_read[T:Json](text:Str,pos:Int,depth:Int)->Res[(T,Int),json.Err]{
+var p=json.Parser{text:text,pos:pos,depth:depth,keys:[]}
+let v=p.value()?
+let x:T=json.from_value(v)?
+ok((x,p.pos))
+}
+/// The end of a number of the whole grammar of JSON that starts at `i`, or -1.
+fn number_end(text:Str,i:Int,n:Int)->Int{
+var j=i
+if j<n and text.byte_at(j)==45{
+j+=1
+}
+if j>=n{
+return -1
+}
+let first=text.byte_at(j)
+if first<48 or first>57{
+return -1
+}
+j+=1
+if first!=48{
+while j<n and text.byte_at(j)>=48 and text.byte_at(j)<=57{
+j+=1
+}
+}
+if j<n and text.byte_at(j)==46{
+j+=1
+let d=j
+while j<n and text.byte_at(j)>=48 and text.byte_at(j)<=57{
+j+=1
+}
+if j==d{
+return -1
+}
+}
+if j<n and(text.byte_at(j)==101 or text.byte_at(j)==69){
+j+=1
+if j<n and(text.byte_at(j)==43 or text.byte_at(j)==45){
+j+=1
+}
+let d=j
+while j<n and text.byte_at(j)>=48 and text.byte_at(j)<=57{
+j+=1
+}
+if j==d{
+return -1
+}
+}
+j
+}
+/// The end of the string at `i` (a quote) when it has escapes: the parser reads it. -1 when it is not valid.
+fn string_end_slow(text:Str,i:Int)->Int{
+var p=json.Parser{text:text,pos:i,depth:0,keys:[]}
+let r=p.string()
+match r{
+ok(_)=>p.pos
+err(_)=>-1
+}
+}
+/// The end of the value at `i` when it is valid JSON, or -1: what a member that the type does not name is skipped with.
+fn skip_value(text:Str,i:Int,depth:Int)->Int{
+let n=text.byte_len()
+if i>=n{
+return -1
+}
+let b=text.byte_at(i)
+if b==34{
+let e=json.str_end(text,i+1)
+return if e>=0{e+1}else{json.string_end_slow(text,i)}
+}
+if b==45 or(b>=48 and b<=57){
+let e=json.int_end(text,i,n)
+return if e>=0{e}else{json.number_end(text,i,n)}
+}
+if b==116 or b==102 or b==110{
+return json.scalar_end(text,i)
+}
+if(b!=91 and b!=123)or depth>=json.MAX_DEPTH{
+return -1
+}
+var j=json.skip_ws(text,i+1)
+let close=if b==91{93}else{125}
+if j<n and text.byte_at(j)==close{
+return j+1
+}
+loop{
+j=json.skip_ws(text,j)
+if b==123{
+if j>=n or text.byte_at(j)!=34{
+return -1
+}
+let ke=json.str_end(text,j+1)
+j=if ke>=0{ke+1}else{json.string_end_slow(text,j)}
+if j<0{
+return -1
+}
+j=json.skip_ws(text,j)
+if j>=n or text.byte_at(j)!=58{
+return -1
+}
+j=json.skip_ws(text,j+1)
+}
+j=json.skip_value(text,j,depth+1)
+if j<0{
+return -1
+}
+j=json.skip_ws(text,j)
+let c=if j<n{text.byte_at(j)}else{-1}
+if c==44{
+j+=1
+}else if c==close{
+return j+1
+}else{
+return -1
+}
+}
+}
+@inline
+fn int_read[T](text:Str,pos:Int,depth:Int)->Res[(T,Int),json.Err]{
+let n=text.byte_len()
+if pos>=n{
+return err(json.bad())
+}
+let e=json.int_end(text,pos,n)
+if e<0{
+return err(json.bad())
+}
+let v=json.int_val(text,pos,e)
+let(lo,hi)=json.int_bounds(type_info[T].name)
+if v<lo or v>hi{
+return err(json.bad())
+}
+ok((v.to[T](),e))
+}
+@inline
+fn float_read[T](text:Str,pos:Int,depth:Int)->Res[(T,Int),json.Err]{
+let n=text.byte_len()
+if pos>=n{
+return err(json.bad())
+}
+let e=json.int_end(text,pos,n)
+if e>=0{
+return ok((json.int_val(text,pos,e).to[Float]().to[T](),e))
+}
+let e2=json.number_end(text,pos,n)
+if e2<0{
+return err(json.bad())
+}
+match text.byte_slice(pos,e2).parse_float(){
+some(x)=>if json.is_finite(x){ok((x.to[T](),e2))}else{err(json.bad())}
+none=>err(json.bad())
+}
+}
+@inline
+fn bool_read(text:Str,pos:Int,depth:Int)->Res[(Bool,Int),json.Err]{
+let e=json.scalar_end(text,pos)
+if e>=0{
+let b=text.byte_at(pos)
+if b==116{
+return ok((true,e))
+}
+if b==102{
+return ok((false,e))
+}
+}
+err(json.bad())
+}
+@inline
+fn unit_read(text:Str,pos:Int,depth:Int)->Res[((),Int),json.Err]{
+let e=json.scalar_end(text,pos)
+if e>=0 and text.byte_at(pos)==110{
+return ok(((),e))
+}
+err(json.bad())
+}
+@inline
+fn text_read(text:Str,pos:Int,depth:Int)->Res[(Str,Int),json.Err]{
+if pos>=text.byte_len() or text.byte_at(pos)!=34{
+return err(json.bad())
+}
+let e=json.str_end(text,pos+1)
+if e>=0{
+return ok((text.byte_slice(pos+1,e),e+1))
+}
+var p=json.Parser{text:text,pos:pos,depth:0,keys:[]}
+let r=p.string()
+match r{
+ok(s)=>ok((s,p.pos))
+err(_)=>err(json.bad())
+}
+}
+fn opt_read[T:Json](text:Str,pos:Int,depth:Int)->Res[(Opt[T],Int),json.Err]{
+let e=json.scalar_end(text,pos)
+if e>=0 and text.byte_at(pos)==110{
+return ok((none,e))
+}
+let r=json.read_at[T](text,pos,depth)?
+ok((some(r.0),r.1))
+}
+fn list_read[T:Json](text:Str,pos:Int,depth:Int)->Res[(List[T],Int),json.Err]{
+let n=text.byte_len()
+if pos>=n or text.byte_at(pos)!=91 or depth>=json.MAX_DEPTH{
+return err(json.bad())
+}
+var i=json.skip_ws(text,pos+1)
+var out:List[T]=[]
+if i<n and text.byte_at(i)==93{
+return ok((out,i+1))
+}
+loop{
+i=json.skip_ws(text,i)
+let r=json.read_at[T](text,i,depth+1)?
+out.push(r.0)
+i=json.skip_ws(text,r.1)
+let c=if i<n{text.byte_at(i)}else{-1}
+if c==44{
+i+=1
+}else if c==93{
+return ok((out,i+1))
+}else{
+return err(json.bad())
+}
+}
+}
+fn set_read[T:Json+Ord](text:Str,pos:Int,depth:Int)->Res[(Set[T],Int),json.Err]{
+let r=json.read_at[List[T]](text,pos,depth)?
+var out:Set[T]=Set.new()
+for x in r.0{
+let _new=out.insert(x)
+}
+ok((out,r.1))
+}
+/// The key of the member at `i` (a quote) as text, and the position of its value (after the colon and the space), or -1 for it.
+fn key_read(text:Str,i:Int,n:Int)->(Str,Int){
+var key=""
+var j=i
+if j>=n or text.byte_at(j)!=34{
+return("",-1)
+}
+let ke=json.str_end(text,j+1)
+if ke>=0{
+key=text.byte_slice(j+1,ke)
+j=ke+1
+}else{
+var p=json.Parser{text:text,pos:j,depth:0,keys:[]}
+let r=p.string()
+match r{
+ok(k)=>key=k
+err(_)=>return("",-1)
+}
+j=p.pos
+}
+j=json.skip_ws(text,j)
+if j>=n or text.byte_at(j)!=58{
+return("",-1)
+}
+(key,json.skip_ws(text,j+1))
+}
+fn map_read[T:Json](text:Str,pos:Int,depth:Int)->Res[(Map[Str,T],Int),json.Err]{
+let n=text.byte_len()
+if pos>=n or text.byte_at(pos)!=123 or depth>=json.MAX_DEPTH{
+return err(json.bad())
+}
+var i=json.skip_ws(text,pos+1)
+var out:Map[Str,T]=Map.new()
+if i<n and text.byte_at(i)==125{
+return ok((out,i+1))
+}
+loop{
+i=json.skip_ws(text,i)
+let k=json.key_read(text,i,n)
+if k.1<0{
+return err(json.bad())
+}
+let r=json.read_at[T](text,k.1,depth+1)?
+let _old=out.insert(k.0,r.0)
+i=json.skip_ws(text,r.1)
+let c=if i<n{text.byte_at(i)}else{-1}
+if c==44{
+i+=1
+}else if c==125{
+return ok((out,i+1))
+}else{
+return err(json.bad())
+}
+}
+}
+fn ordmap_read[T:Json](text:Str,pos:Int,depth:Int)->Res[(OrdMap[Str,T],Int),json.Err]{
+let n=text.byte_len()
+if pos>=n or text.byte_at(pos)!=123 or depth>=json.MAX_DEPTH{
+return err(json.bad())
+}
+var i=json.skip_ws(text,pos+1)
+var out:OrdMap[Str,T]=OrdMap.new()
+if i<n and text.byte_at(i)==125{
+return ok((out,i+1))
+}
+loop{
+i=json.skip_ws(text,i)
+let k=json.key_read(text,i,n)
+if k.1<0{
+return err(json.bad())
+}
+let r=json.read_at[T](text,k.1,depth+1)?
+let _old=out.insert(k.0,r.0)
+i=json.skip_ws(text,r.1)
+let c=if i<n{text.byte_at(i)}else{-1}
+if c==44{
+i+=1
+}else if c==125{
+return ok((out,i+1))
+}else{
+return err(json.bad())
+}
+}
+}
+/// Where the items of an array of exactly `count` items start, and the position after the array; `none` otherwise.
+fn tuple_offsets(text:Str,pos:Int,depth:Int,count:Int)->Opt[(List[Int],Int)]{
+let n=text.byte_len()
+if pos>=n or text.byte_at(pos)!=91 or depth>=json.MAX_DEPTH{
+return none
+}
+var offs:List[Int]=List.with_capacity(count)
+var i=json.skip_ws(text,pos+1)
+if i<n and text.byte_at(i)==93{
+return if count==0{some((offs,i+1))}else{none}
+}
+loop{
+i=json.skip_ws(text,i)
+offs.push(i)
+let e=json.skip_value(text,i,depth+1)
+if e<0{
+return none
+}
+i=json.skip_ws(text,e)
+let c=if i<n{text.byte_at(i)}else{-1}
+if c==44{
+i+=1
+}else if c==93{
+return if offs.len()==count{some((offs,i+1))}else{none}
+}else{
+return none
+}
+}
+}
+@inline
+fn item_read[F:Json](text:Str,off:Int,depth:Int)->Res[F,json.Err]{
+let r=json.read_at[F](text,off,depth)?
+ok(r.0)
+}
+fn tuple_read[T:Json](text:Str,pos:Int,depth:Int)->Res[(T,Int),json.Err]{
+var count=0
+comptime for _f in type_info[T].fields{
+count+=1
+}
+match json.tuple_offsets(text,pos,depth,count){
+some(found)=>{
+let offs=found.0
+let v:T=comptime for f in type_info[T].fields{
+json.item_read(text,offs[f.index],depth+1)?
+}
+ok((v,found.1))
+}
+none=>err(json.bad())
+}
+}
+/// A member of an object by its place in the type: absent (`off` below 0) is `none` for an `Opt`, and a failure for anything else.
+@inline
+fn member_read[F:Json](text:Str,off:Int,ty:Str,depth:Int)->Res[F,json.Err]{
+if off<0{
+if ty=="Opt"{
+let r=json.read_at[F]("null",0,depth)?
+return ok(r.0)
+}
+return err(json.bad())
+}
+let r=json.read_at[F](text,off,depth)?
+ok(r.0)
+}
+fn struct_read[T:Json](text:Str,pos:Int,depth:Int)->Res[(T,Int),json.Err]{
+let n=text.byte_len()
+if pos>=n or text.byte_at(pos)!=123 or depth>=json.MAX_DEPTH{
+return err(json.bad())
+}
+var count=0
+comptime for _f in type_info[T].fields{
+count+=1
+}
+// Where the value of each field starts (the first member of a name counts), found while every member is skipped.
+var offs:List[Int]=List.with_capacity(count)
+for _k in 0..count{
+offs.push(-1)
+}
+var i=json.skip_ws(text,pos+1)
+var end=-1
+if i<n and text.byte_at(i)==125{
+end=i+1
+}
+while end<0{
+if i<n and text.byte_at(i)<=32{
+i=json.skip_ws_loop(text,i)
+}
+if i>=n or text.byte_at(i)!=34{
+return err(json.bad())
+}
+var which=-1
+let ke=json.str_end(text,i+1)
+if ke>=0{
+comptime for f in type_info[T].fields{
+if which<0 and ke-i-1==f.name.byte_len() and json.same_text(text,i+1,ke,f.name){
+which=f.index
+}
+}
+i=ke+1
+if i<n and text.byte_at(i)<=32{
+i=json.skip_ws_loop(text,i)
+}
+if i>=n or text.byte_at(i)!=58{
+return err(json.bad())
+}
+i+=1
+if i<n and text.byte_at(i)<=32{
+i=json.skip_ws_loop(text,i)
+}
+}else{
+let k=json.key_read(text,i,n)
+if k.1<0{
+return err(json.bad())
+}
+comptime for f in type_info[T].fields{
+if which<0 and k.0==f.name{
+which=f.index
+}
+}
+i=k.1
+}
+if which>=0 and offs[which]<0{
+offs.set(which,i)
+}
+let e=json.skip_value(text,i,depth+1)
+if e<0{
+return err(json.bad())
+}
+i=e
+if i<n and text.byte_at(i)<=32{
+i=json.skip_ws_loop(text,i)
+}
+let c=if i<n{text.byte_at(i)}else{-1}
+if c==44{
+i+=1
+}else if c==125{
+end=i+1
+}else{
+return err(json.bad())
+}
+}
+let v:T=comptime for f in type_info[T].fields{
+json.member_read(text,offs[f.index],f.ty.name,depth+1)?
+}
+ok((v,end))
+}
 /// The JSON text of a value. A `Float` that is not finite becomes `null` (JSON has no infinity and no NaN; `try_encode` refuses it).
 pub fn encode[T:Json](x:T)->Str{
 json.print(json.to_value(x))
@@ -437,12 +913,28 @@ json.try_print(json.to_value(x))
 }
 /// Reads a value from JSON text.
 pub fn decode[T:Json](text:Str)->Res[T,json.Err]{
+// One pass over the text that builds the value itself, for the plain case; anything else (a syntax error, a value of the wrong
+// shape, a number or a text the single pass does not read) is read again through a `json.Value`, which reports it exactly.
+match json.decode_fast[T](text){
+some(x)=>return ok(x)
+none=>{}
+}
 let v=json.parse(text)?
 json.from_value(v)
 }
+fn decode_fast[T:Json](text:Str)->Opt[T]{
+let start=json.skip_ws(text,0)
+match json.read_at[T](text,start,0){
+ok(r)=>if json.skip_ws(text,r.1)==text.byte_len(){some(r.0)}else{none}
+err(_)=>none
+}
+}
 /// Reads a JSON text: one value, with whitespace around it.
 pub fn parse(text:Str)->Res[json.Value,json.Err]{
-var p=json.Parser{text:text,pos:0,depth:0}
+var p=json.Parser{text:text,pos:0,depth:0,keys:List.with_capacity(128)}
+for _i in 0..128{
+p.keys.push("")
+}
 p.skip_space()
 let v=p.value()?
 p.skip_space()
@@ -454,9 +946,9 @@ ok(v)
 /// Compact JSON text. A `Number` that is not finite (a value built by `to_value` or by hand: `parse` never gives one)
 /// becomes `null`, as in `JSON.stringify`, because JSON has no infinity and no NaN; `try_print` refuses it instead.
 pub fn print(v:json.Value)->Str{
-var parts:List[Str]=[]
-json.write(v,mut parts)
-Str.join_all(parts)
+var out=""
+json.write(v,"",mut out)
+out
 }
 /// `print`, or `Shape(path, "a finite number")` with the path of the first `Number` that is infinite or NaN, so that a
 /// value is never written as another one.
@@ -495,47 +987,54 @@ _=>none
 fn is_finite(x:Float)->Bool{
 x==x and x<=1.7976931348623157e308 and x>=-1.7976931348623157e308
 }
-fn write(v:json.Value,mut out:List[Str]){
+/// `v` after `lead` (the comma, bracket or brace that comes before it), added to `out`: each part is added with one append.
+fn write(v:json.Value,lead:Str,mut out:Str){
 match v{
-Null=>out.push("null")
-Boolean(b)=>out.push(if b{"true"}else{"false"})
-Integer(n)=>out.push("{n}")
-Number(x)=>out.push(json.number_text(x))
-Text(s)=>out.push(json.quote(s))
+Null=>out=out+lead+"null"
+Boolean(b)=>{
+if b{
+out=out+lead+"true"
+}else{
+out=out+lead+"false"
+}
+}
+Integer(n)=>out=out+lead+"{n}"
+Number(x)=>out=out+lead+json.number_text(x)
+Text(s)=>json.write_text(lead,s,"",mut out)
 Items(xs)=>{
-out.push("[")
-for(i,x)in json.numbered(xs){
-if i>0{
-out.push(",")
-}
-json.write(x,mut out)
-}
-out.push("]")
-}
-Fields(members)=>{
-out.push("\{")
+if xs.is_empty(){
+out=out+lead+"[]"
+}else{
 var first=true
-for(k,x)in members{
-if not first{
-out.push(",")
+for x in xs{
+if first{
+json.write(x,lead+"[",mut out)
+}else{
+json.write(x,",",mut out)
 }
 first=false
-out.push(json.quote(k))
-out.push(":")
-json.write(x,mut out)
 }
-out.push("\}")
+out+="]"
 }
 }
+Fields(members)=>{
+if members.is_empty(){
+out=out+lead+"\{\}"
+}else{
+var first=true
+for(k,x)in members{
+if first{
+json.write_text(lead+"\{",k,":",mut out)
+}else{
+json.write_text(",",k,":",mut out)
 }
-fn numbered(xs:List[json.Value])->List[(Int,json.Value)]{
-var out:List[(Int,json.Value)]=List.with_capacity(xs.len())
-var i=0
-for x in xs{
-out.push((i,x))
-i+=1
+first=false
+json.write(x,"",mut out)
 }
-out
+out+="\}"
+}
+}
+}
 }
 /// Integers below 2^53 without a fraction (`-0.0` keeps its sign); other numbers in shortest form.
 fn number_text(x:Float)->Str{
@@ -550,24 +1049,32 @@ return"{x.to[Int]()}"
 }
 "{x}"
 }
-/// A JSON string literal: quotes, backslashes and control characters escaped.
-fn quote(s:Str)->Str{
-var parts:List[Str]=["\""]
+/// `lead`, the string literal of `s` (quotes, backslashes and control characters escaped) and `tail`, added to `out`.
+fn write_text(lead:Str,s:Str,tail:Str,mut out:Str){
 let n=s.byte_len()
+if json.str_end(s,0)==-1-n{
+out=out+lead+"\""+s+"\""+tail
+return
+}
+out=out+lead+"\""
 var start=0
 var i=0
 while i<n{
 let b=s.byte_at(i)
 if b==34 or b==92 or b<32{
-parts.push(s.byte_slice(start,i))
-parts.push(json.escape(b))
+out+=s.byte_slice(start,i)
+out+=json.escape(b)
 start=i+1
 }
 i+=1
 }
-parts.push(s.byte_slice(start,n))
-parts.push("\"")
-Str.join_all(parts)
+out=out+s.byte_slice(start,n)+"\""+tail
+}
+/// A JSON string literal: quotes, backslashes and control characters escaped.
+fn quote(s:Str)->Str{
+var out=""
+json.write_text("",s,"",mut out)
+out
 }
 fn escape(b:Int)->Str{
 if b==34{
@@ -589,12 +1096,175 @@ let hex="0123456789abcdef"
 "\\u00{hex[b / 16..b / 16 + 1]}{hex[b % 16..b % 16 + 1]}"
 }
 }
+/// The first position at or after `i` that is not a space, tab, line feed or carriage return.
+fn skip_ws(text:Str,i:Int)->Int{
+if i<text.byte_len() and text.byte_at(i)>32{
+return i
+}
+json.skip_ws_loop(text,i)
+}
+fn skip_ws_loop(text:Str,i:Int)->Int{
+let n=text.byte_len()
+var j=i
+while j<n{
+let b=text.byte_at(j)
+if b>32{
+return j
+}
+if b==32 or b==10 or b==13 or b==9{
+j+=1
+}else{
+return j
+}
+}
+j
+}
+/// The position of the quote that ends the string whose first byte after the opening quote is at `i`; `-1 - p` when the byte at `p`
+/// is a backslash or a control character, or the text ends: the slow path reads it.
+fn str_end(text:Str,i:Int)->Int{
+let n=text.byte_len()
+var j=i
+if Int.simd_ok(){
+let quote=U8x16.splat(34)
+let slash=U8x16.splat(92)
+let space=U8x16.splat(32)
+while j+16<=n{
+let v=U8x16.load_text(text,j)
+let m=v.cmp_eq(quote).mask()|v.cmp_eq(slash).mask()|v.cmp_lt(space).mask()
+if m!=0{
+j+=m.trailing_zeros()
+break
+}
+j+=16
+}
+}
+while j<n{
+let b=text.byte_at(j)
+if b==34{
+return j
+}
+if b<32 or b==92{
+return -1-j
+}
+j+=1
+}
+-1-j
+}
+/// Whether `text` between `lo` and `hi` is the text `s`.
+fn same_text(text:Str,lo:Int,hi:Int,s:Str)->Bool{
+if s.byte_len()!=hi-lo{
+return false
+}
+var k=0
+while lo+k<hi{
+if text.byte_at(lo+k)!=s.byte_at(k){
+return false
+}
+k+=1
+}
+true
+}
+/// The end of an integer of at most 18 digits that starts at `i` and has no fraction or exponent, or -1.
+fn int_end(text:Str,i:Int,n:Int)->Int{
+var j=i
+if text.byte_at(j)==45{
+j+=1
+}
+if j>=n{
+return -1
+}
+let first=text.byte_at(j)
+if first<48 or first>57{
+return -1
+}
+let start=j
+j+=1
+if first!=48{
+while j<n{
+let d=text.byte_at(j)
+if d<48 or d>57{
+break
+}
+j+=1
+}
+}
+if j-start>18{
+return -1
+}
+if j<n{
+let d=text.byte_at(j)
+if d==46 or d==101 or d==69 or(d>=48 and d<=57){
+return -1
+}
+}
+j
+}
+/// The value of the integer `int_end` accepted between `i` and `e`.
+fn int_val(text:Str,i:Int,e:Int)->Int{
+var j=i
+let neg=text.byte_at(j)==45
+if neg{
+j+=1
+}
+var v=0
+while j<e{
+v=v*10+(text.byte_at(j)-48)
+j+=1
+}
+if neg{-v}else{v}
+}
+/// The end of the string without escapes, the integer (`int_end`), `true`, `false` or `null` that starts at `i`, or -1 when
+/// something else (or something wrong) is there: the slow path reads it and reports what is wrong.
+fn scalar_end(text:Str,i:Int)->Int{
+let n=text.byte_len()
+if i>=n{
+return -1
+}
+let b=text.byte_at(i)
+if b==34{
+let e=json.str_end(text,i+1)
+return if e>=0{e+1}else{-1}
+}
+if b==45 or(b>=48 and b<=57){
+return json.int_end(text,i,n)
+}
+if b==116 and i+4<=n and text.byte_at(i+1)==114 and text.byte_at(i+2)==117 and text.byte_at(i+3)==101{
+return i+4
+}
+if b==102 and i+5<=n and text.byte_at(i+1)==97 and text.byte_at(i+2)==108 and text.byte_at(i+3)==115 and text.byte_at(i+4)==101{
+return i+5
+}
+if b==110 and i+4<=n and text.byte_at(i+1)==117 and text.byte_at(i+2)==108 and text.byte_at(i+3)==108{
+return i+4
+}
+-1
+}
+/// The value of what `scalar_end` accepted between `i` and `e`.
+fn scalar_value(text:Str,i:Int,e:Int)->json.Value{
+let b=text.byte_at(i)
+if b==34{
+return json.Value.Text(text.byte_slice(i+1,e-1))
+}
+if b==116{
+return json.Value.Boolean(true)
+}
+if b==102{
+return json.Value.Boolean(false)
+}
+if b==110{
+return json.Value.Null
+}
+json.Value.Integer(json.int_val(text,i,e))
+}
 /// Nesting deeper than this is rejected rather than exhausting the stack.
 const MAX_DEPTH:Int=512
 struct Parser{
 text:Str
 pos:Int
 depth:Int
+// The keys read lately, for the first 16 members of the objects of the first 8 levels: an array of objects that all have the same
+// keys shares one text for each key instead of making one for each object.
+keys:List[Str]
 }
 impl json.Parser{
 fn fail(self,expected:Str)->json.Err{
@@ -651,63 +1321,114 @@ self.pos+=n
 true
 }
 fn array(mut self)->Res[json.Value,json.Err]{
-self.pos+=1
+let text=self.text
+let n=text.byte_len()
+var i=json.skip_ws(text,self.pos+1)
 var items:List[json.Value]=[]
-self.skip_space()
-if self.peek()==93{
-self.pos+=1
+if i<n and text.byte_at(i)==93{
+self.pos=i+1
 return ok(json.Value.Items(items))
 }
 loop{
-self.skip_space()
+i=json.skip_ws(text,i)
+let e=json.scalar_end(text,i)
+if e>=0{
+items.push(json.scalar_value(text,i,e))
+i=e
+}else{
+self.pos=i
 items.push(self.value()?)
-self.skip_space()
-if self.peek()==44{
-self.pos+=1
-}else if self.peek()==93{
-self.pos+=1
+i=self.pos
+}
+i=json.skip_ws(text,i)
+let c=if i<n{text.byte_at(i)}else{-1}
+if c==44{
+i+=1
+}else if c==93{
+self.pos=i+1
 return ok(json.Value.Items(items))
 }else{
+self.pos=i
 return err(self.fail("`,` or `]`"))
 }
 }
 }
 fn object(mut self)->Res[json.Value,json.Err]{
-self.pos+=1
-var members:List[(Str,json.Value)]=[]
-self.skip_space()
-if self.peek()==125{
-self.pos+=1
+let text=self.text
+let n=text.byte_len()
+var i=json.skip_ws(text,self.pos+1)
+var members:List[(Str,json.Value)]=List.with_capacity(4)
+var count=0
+if i<n and text.byte_at(i)==125{
+self.pos=i+1
 return ok(json.Value.Fields(members))
 }
 loop{
-self.skip_space()
-if self.peek()!=34{
+i=json.skip_ws(text,i)
+if i>=n or text.byte_at(i)!=34{
+self.pos=i
 return err(self.fail("a string key"))
 }
-let key=self.string()?
-self.skip_space()
-if self.peek()!=58{
+var key=""
+let ke=json.str_end(text,i+1)
+if ke>=0{
+let at=self.depth*16+count
+let slot=if self.depth<8 and count<16 and at<self.keys.len(){at}else{-1}
+if slot>=0 and json.same_text(text,i+1,ke,self.keys[slot]){
+key=self.keys[slot]
+}else{
+key=text.byte_slice(i+1,ke)
+if slot>=0{
+self.keys.set(slot,key)
+}
+}
+count+=1
+i=ke+1
+}else{
+count+=1
+self.pos=i
+key=self.string()?
+i=self.pos
+}
+i=json.skip_ws(text,i)
+if i>=n or text.byte_at(i)!=58{
+self.pos=i
 return err(self.fail("`:`"))
 }
-self.pos+=1
-self.skip_space()
+i=json.skip_ws(text,i+1)
+let e=json.scalar_end(text,i)
+if e>=0{
+members.push((key,json.scalar_value(text,i,e)))
+i=e
+}else{
+self.pos=i
 members.push((key,self.value()?))
-self.skip_space()
-if self.peek()==44{
-self.pos+=1
-}else if self.peek()==125{
-self.pos+=1
+i=self.pos
+}
+i=json.skip_ws(text,i)
+let c=if i<n{text.byte_at(i)}else{-1}
+if c==44{
+i+=1
+}else if c==125{
+self.pos=i+1
 return ok(json.Value.Fields(members))
 }else{
+self.pos=i
 return err(self.fail("`,` or `\}`"))
 }
 }
 }
 fn string(mut self)->Res[Str,json.Err]{
-self.pos+=1
-var parts:List[Str]=[]
-var start=self.pos
+let text=self.text
+let q=self.pos+1
+let e=json.str_end(text,q)
+if e>=0{
+self.pos=e+1
+return ok(text.byte_slice(q,e))
+}
+self.pos=q
+var out=""
+var start=q
 loop{
 let b=self.peek()
 if b<0{
@@ -717,14 +1438,14 @@ if b<32{
 return err(self.fail("an escaped control character"))
 }
 if b==34{
-parts.push(self.text.byte_slice(start,self.pos))
+out+=text.byte_slice(start,self.pos)
 self.pos+=1
-return ok(Str.join_all(parts))
+return ok(out)
 }
 if b==92{
-parts.push(self.text.byte_slice(start,self.pos))
+out+=text.byte_slice(start,self.pos)
 self.pos+=1
-parts.push(self.escape()?)
+out+=self.escape()?
 start=self.pos
 }else{
 self.pos+=1
