@@ -112,3 +112,21 @@ fn json_costs_are_linear_and_typed_decode_beats_the_tree() {
         assert!(big[4] < big[0] + big[3], "tree {} ms + conversion {} ms, typed decode {} ms", big[0], big[3], big[4]);
     }
 }
+
+// 7.32b: formatting.
+
+/// The digits of every kind of integer, `"{s}"` of a text, and `join` print what the compiler before the change printed.
+#[test]
+fn formatting_prints_what_it_printed_before() {
+    same_everywhere("fmt_text", include_str!("lib/fmt_text.sq"), include_str!("lib/fmt_text.out"));
+}
+
+/// Interpolation, `join` and number formatting cost a time in proportion to the number of lines.
+#[test]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+fn formatting_costs_are_linear() {
+    let exe = common::build_exe("fmt_scale", &lf(include_str!("lib/fmt_scale.sq")), &[]).unwrap_or_else(|e| panic!("{e}"));
+    let (small, big) = (times(&exe, "250000", 3), times(&exe, "1000000", 3));
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    assert_linear(&["lines", "join", "numbers"], &small, &big);
+}
