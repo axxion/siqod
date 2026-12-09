@@ -46,7 +46,7 @@ Map: `Map.new()` `len()` `m[k]` (panics if absent: it is not 0, only `m[k]+=d` s
 Traits of the three collections (5.12b): `Eq` (maps and sets by content whatever the fill order; an `OrdMap` also by order), `Show` (`{"a": 1}`, `{1, 2}`), `Hash`, `Clone` and `Json`, each when the parts have it, so `@derive(Eq, Show, Json, Clone)` works on a struct with such fields; `Json` is an object for `Str` keys and a list of `[key, value]` pairs otherwise, a `Set` an array.
 Set: `Set.new()` `len()` `contains(x)` `insert(x)->Bool` `remove(x)->Bool` `to_list()`.
 
-`Bytes`: `s.to_bytes()`, `Bytes.of([0,255])`, `b[i]` (an `Int`), `b[a..b]`, `len()`, `plus(c)`, `text()->Opt[Str]`, `comptime embed("f.png")`. `Buf[T]` (packed `U8`, `F32`, ...; mutable): `Buf.new(n)`, `b[i]=x`, `b[a..b]`, `fill(x)`, `to_bytes()`.
+`Bytes`: `s.to_bytes()`, `Bytes.of([0,255])`, `b[i]` (an `Int`), `b[a..b]`, `len()`, `plus(c)`, `text()->Opt[Str]`, `comptime embed("f.png")`. `Buf[T]` (packed `U8`, `F32`, ...; mutable): `Buf.new(n)`, `b[i]=x`, `b[a..b]`, `fill(x)`, `to_bytes()` (a `Buf[U8]` shares its bytes; any other element type gives its little-endian byte image in new `Bytes`: `Buf[U32]` of `[258]` is `[2, 1, 0, 0]`, a float as its IEEE 754 bits).
 
 `Array[T, N]`: exactly `N` values, a value that copies (a struct field too; `N` is a literal). `let a: Array[Float, 3] = [1.0, 2.0, 3.0]`, `let z: Array[Float, 16] = Array.fill(0.0)` (the length comes from the type), `a[i]` and `a[i] = x` (a constant index outside `0..N` is `E0487`, a variable one traps), `a.len()` `a.get(i)->Opt` `a.to_list()` `Array.from_list(xs)`, `for x in a`, `==` `<` `Show` `Default` `Hash`. In an `@layout(c)` struct it is the C array `T a[N]`.
 

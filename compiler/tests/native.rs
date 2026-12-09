@@ -1573,6 +1573,16 @@ fn float_remainder_is_fmod() {
     assert_eq!(out, "float: -1.5 1.5 -9223372036854775808 1.0\nf32: 1.5 -1.5 0.09999992 1036831938 NaN\n");
 }
 
+/// `Buf[T].to_bytes()` is the little-endian byte image of the elements for every element type (it once returned the element
+/// count's worth of the first bytes): the same on the interpreter and natively (the `wasm` test runs the same file), and the
+/// bytes of a `Buf[U8]` are shared, so a later change of the buffer does not show in them.
+#[test]
+fn buf_to_bytes_is_the_little_endian_image() {
+    let out = same("buf_bytes", include_str!("lib/buf_bytes.sq"));
+    let want = "[1, 0, 255]\n[255, 127, 128]\n[2, 1, 255, 255]\n[254, 255, 0, 128]\n[2, 1, 0, 0, 0, 40, 107, 238, 4, 3, 2, 1]\n[254, 255, 255, 255, 0, 0, 0, 128]\n[255, 255, 255, 255, 255, 255, 255, 255, 8, 7, 6, 5, 4, 3, 2, 1]\n[254, 255, 255, 255, 255, 255, 255, 255, 1, 0, 0, 0, 0, 0, 0, 0]\n[0, 0, 128, 63, 0, 0, 32, 192, 205, 204, 204, 61]\n[0, 0, 0, 0, 0, 0, 240, 63, 0, 0, 0, 0, 0, 0, 0, 128, 154, 153, 153, 153, 153, 153, 185, 63]\n0 12 24 [2, 1, 255, 255]\n2 7\n1 9 true\n";
+    assert_eq!(out, want);
+}
+
 /// The signs of zero (IEEE 754) in `abs`, `trunc`, `floor`, `ceil`, `round`, `min`, `max`, `signum` and `copysign` of `Float` and
 /// `F32`, the same on the interpreter and natively (`wasm` runs the file).
 #[test]
