@@ -1572,3 +1572,12 @@ fn float_remainder_is_fmod() {
     let out = same("float_rem", include_str!("lib/float_rem.sq"));
     assert_eq!(out, "float: -1.5 1.5 -9223372036854775808 1.0\nf32: 1.5 -1.5 0.09999992 1036831938 NaN\n");
 }
+
+/// The signs of zero (IEEE 754) in `abs`, `trunc`, `floor`, `ceil`, `round`, `min`, `max`, `signum` and `copysign` of `Float` and
+/// `F32`, the same on the interpreter and natively (`wasm` runs the file).
+#[test]
+fn signed_zeros_follow_ieee() {
+    let out = same("signed_zero", include_str!("lib/signed_zero.sq"));
+    let want = "abs 0.0 0.0 1.5\ntrunc -0.0 -0.0 0.0 -2.0\nfloor -0.0 0.0 -1.0 0.0\nceil -0.0 -0.0 1.0 -1.0 0.0\nround -0.0 -0.0 0.0 -1.0 1.0 -1.0\nmin -0.0 -0.0 -0.0 0.0 1.0 NaN\nmax 0.0 0.0 -0.0 0.0 1.0 NaN\nsign -0.0 0.0 NaN -3.0 -0.0 0.0\nf32 0.0 -0.0 -0.0 -0.0 -0.0 -0.0 -1.0 -0.0 -1.0 0.0\nf32 minmax -0.0 -0.0 0.0 0.0\n";
+    assert_eq!(out, want);
+}

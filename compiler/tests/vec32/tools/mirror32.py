@@ -57,12 +57,12 @@ def _trunc(x):
     x = float(x)
     if not (x < 4503599627370496.0 and x > -4503599627370496.0):
         return x
-    return float(int(x))
+    r = float(int(x))
+    return 0.0 * x if r == 0.0 else r
 
 
 def fl(x):
-    # `F32.floor` of `core` goes through a whole number, as the `F32` goldens (`f32/tools/golden_f32.py`) say: it keeps no
-    # sign of zero (`floor(-0.0)` is 0.0), unlike numpy's.
+    # `F32.floor` of `core` goes through a whole number and keeps the sign of a zero result (`floor(-0.0)` is -0.0), as IEEE 754 says.
     t = _trunc(x)
     return F(t - 1.0 if t > float(x) else t)
 

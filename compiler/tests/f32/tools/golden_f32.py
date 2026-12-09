@@ -122,7 +122,9 @@ def d_trunc(x):
     x = float(x)
     if not (x < 4503599627370496.0 and x > -4503599627370496.0):
         return x
-    return float(int(x))
+    r = float(int(x))
+    # a zero result keeps the sign of the argument (IEEE 754: trunc(-0.5) is -0.0)
+    return 0.0 * x if r == 0.0 else r
 
 
 def d_floor(x):

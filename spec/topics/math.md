@@ -147,5 +147,5 @@ vec.Vec3 { x: 0.10000000149011612, y: 0.20000000298023224, z: 0.3000000119209289
 - Conversions: `v.to_f64()` (exact) and `vec32.Vec3.from_f64(d)` (every component rounded once), on every type; fields and `m` are `F32` and `Array[F32, N]`.
 - Scalar code only. `F32x4` would make `Mat4 * Mat4` 1.6 times faster natively with the same bits (measured), but it is `E0218` on `--target wasm` and a library module cannot choose by target; `Vec4` arithmetic, `transform` and `transform_point` are slower on `F32x4` anyway.
 - A float literal on the left of `*` with a vector is a `Float` (`2.0 * v` is `E0401`): write `v * 2.0`, or `let two: F32 = 2.0` and `two * v`.
-- `floor`, `ceil`, `trunc` and `round` of `F32` (so `Vec.floor`, `fract`) go through a whole number: `floor(-0.0)` is `0.0`, not `-0.0`.
+- `floor ceil trunc round` keep a zero's sign (`trunc(-0.5)`: `-0.0`); `abs(-0.0)` is `0.0`; `min(-0.0, 0.0)` is `-0.0`.
 - `std.gpu` keeps its own `gpu.Vec2/3/4` and row-major `gpu.Mat4` (they are part of its shader interface).
