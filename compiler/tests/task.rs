@@ -121,6 +121,31 @@ fn many_tasks_scale_linearly_natively() {
     assert!(b < 2.0 || b < a.max(0.02) * 8.0, "20000 tasks took {a:.3} s, 80000 tasks took {b:.3} s: super-linear");
 }
 
+/// A program in which each of `n` tasks sends its number on a shared channel and waits for the answer on a channel of its own, which the scope's body
+/// sends after it receives the number (a round trip per task, the shape of the cross-language benchmark W15).
+fn answered(n: usize) -> String {
+    format!("use std.task\nconst N = {n}\nfn main() !async {{\n    let in_ch: task.Channel[Int] = task.channel()\n    var outs: List[task.Channel[Int]] = List.with_capacity(N)\n    for _i in 0..N {{\n        outs.push(task.channel())\n    }}\n    let total: Shared[Int] = Shared.new(0)\n    task.scope(|s| {{\n        for i in 0..N {{\n            s.spawn(|| {{\n                in_ch.send(i)\n                let v = outs[i].recv().unwrap()\n                total.update(|x| x + v)\n            }})\n        }}\n        for _j in 0..N {{\n            let i = in_ch.recv().unwrap()\n            outs[i].send(i * 2)\n        }}\n    }})\n    print(total.get())\n}}\n")
+}
+
+/// Waiting tasks cost the idle path of the scheduler nothing: 4 times the round trips take about 4 times as long (a quadratic idle path
+/// takes 16 times; 100,000 tasks took 27 s of processor time on Windows when it spun over the waiters). Ratios, not seconds.
+#[test]
+fn answered_tasks_scale_linearly_natively() {
+    let small = common::build_exe("ans_small", &answered(25_000), &[]).unwrap_or_else(|e| panic!("{e}"));
+    let large = common::build_exe("ans_large", &answered(100_000), &[]).unwrap_or_else(|e| panic!("{e}"));
+    let time = |exe: &std::path::Path, want: &str| {
+        let t = std::time::Instant::now();
+        let o = common::output_within(&mut std::process::Command::new(exe)).unwrap();
+        let secs = t.elapsed().as_secs_f64();
+        assert_eq!(common::text(&o.stdout), want);
+        secs
+    };
+    let best = |exe: &std::path::Path, want: &str| (0..3).map(|_| time(exe, want)).fold(f64::MAX, f64::min);
+    let a = best(&small, "624975000\n");
+    let b = best(&large, "9999900000\n");
+    assert!(b < 2.0 || b < a.max(0.02) * 8.0, "25000 tasks took {a:.3} s, 100000 tasks took {b:.3} s: super-linear");
+}
+
 #[test]
 fn many_tasks_scale_linearly_interpreted() {
     let time = |n: usize, want: &str| {

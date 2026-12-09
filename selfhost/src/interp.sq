@@ -1127,6 +1127,8 @@ blank:List[Rv]
 // after `canonical`, and the types of the arguments. All of it depends on the instruction alone, so it is made once.
 struct BSite{
 plain:Bool
+// What `builtin` does with the name (`builtin_class`).
+class:Int
 name:Str
 tys:List[types.Ty]
 }
@@ -1283,26 +1285,11 @@ let sites=sites_of(f)
 let pl=fast_plan(f,sites)
 Kills{insts:insts,terms:terms,sites:sites,kind:pl.kind,oa:pl.oa,ob:pl.ob,oc:pl.oc,lo:pl.lo,hi:pl.hi,bits:pl.bits,consts:pl.consts,lists:pl.lists,its:pl.its,blank:blank_frame(f.values.len())}
 }
-/// Whether `builtin` goes straight to the table of names for `raw_name`: none of the checks it makes first apply.
-fn plain_name(raw_name:Str)->Bool{
-if raw_name.starts_with("Ptr.of:")or pure_blocked(raw_name.split(".")[0]){
-return false
-}
-if raw_name.starts_with("Shared.")or raw_name.starts_with("Atomic.")or raw_name.starts_with("sys.fake")or raw_name.starts_with("sys.set_fake")or raw_name=="U8x16.load_buf"{
-return false
-}
-let name=canonical(raw_name)
-match types.lane_by_name(name.split(".")[0]){
-some(_)=>return false
-none=>{}
-}
-not name.starts_with("memo.table.")
-}
 /// What `run` keeps of each `IBuiltin` of `f`, by value.
 fn sites_of(f:sir.Func)->List[BSite]{
 var out:List[BSite]=List.with_capacity(f.values.len())
 for v in 0..f.values.len(){
-var site=BSite{plain:false,name:"",tys:[]}
+var site=BSite{plain:false,class:BC_NAMED,name:"",tys:[]}
 match f.values[v].def{
 DInst(inst)=>{
 match inst{
@@ -1311,7 +1298,8 @@ var tys:List[types.Ty]=List.with_capacity(xs.len())
 for x in xs{
 tys.push(f.values[x].ty)
 }
-site=BSite{plain:plain_name(name),name:canonical(name),tys:tys}
+let class=builtin_class(name)
+site=BSite{plain:class==BC_NAMED,class:class,name:canonical(name),tys:tys}
 }
 _=>{}
 }
@@ -2280,7 +2268,7 @@ let site=kl.sites[v]
 if site.plain{
 self.builtin_named(site.name,own av,site.tys,f.values[v].ty)?
 }else{
-self.builtin(name,own av,site.tys,f.values[v].ty)?
+self.builtin(site.class,name,own av,site.tys,f.values[v].ty)?
 }
 }
 ITupleGet(x,i)=>{
@@ -2403,7 +2391,44 @@ TUnreachable=>return err("entered unreachable code")
 /// What the scheduler of `std.task` (Siqod code) needs from the interpreter: its word, values moved
 /// into words and back, a step of a task that keeps its failure for whoever joins it.
 fn task_op(mut self,name:Str,own a:List[Rv])->Res[Rv,Str]{
+// The operations the scheduler makes most often come first: a name is found by comparing with the arms in turn.
 match name{
+"task.sys_take_word"=>{
+let w=self.global
+self.global=0
+ok(Rv.RInt(w))
+}
+"task.sys_put_word"=>{
+self.global=int_arg(a[0])?
+ok(Rv.RUnit)
+}
+"task.sys_box"=>{
+var k=0
+match self.free_boxes.pop(){
+some(free)=>{
+k=free
+self.boxes.set(k,a[0])
+}
+none=>{
+k=self.boxes.len()
+self.boxes.push(a[0])
+}
+}
+ok(Rv.RInt(k+1))
+}
+"task.sys_unbox"=>{
+let k=int_arg(a[0])?
+if k<=0 or k>self.boxes.len(){
+return err("unbox of an empty word")
+}
+let v=self.boxes[k-1]
+self.boxes.set(k-1,Rv.RUnit)
+self.free_boxes.push(k-1)
+ok(v)
+}
+"task.sys_worker"=>ok(Rv.RInt(0))
+"task.sys_idle"=>ok(Rv.RUnit)
+"task.sys_wake_idle"|"task.sys_wait"=>ok(Rv.RUnit)
 "task.sys_global"=>ok(Rv.RInt(self.global))
 "task.sys_cancel_flag"=>ok(Rv.RInt(self.cancel_flag))
 "task.sys_set_cancel_flag"=>{
@@ -2432,45 +2457,9 @@ self.task_op("task.sys_box",own[r])
 "bench.sys_allocs"|"bench.sys_alloc_bytes"=>ok(Rv.RInt(0))
 "task.sys_threads_set"=>ok(Rv.RInt(0))
 "task.sys_hosted"=>ok(Rv.RInt(0))
-"task.sys_worker"=>ok(Rv.RInt(0))
-"task.sys_idle"=>ok(Rv.RUnit)
-"task.sys_wake_idle"|"task.sys_wait"=>ok(Rv.RUnit)
 "task.sys_wake_gen"|"task.sys_can_wait"=>ok(Rv.RInt(0))
-"task.sys_take_word"=>{
-let w=self.global
-self.global=0
-ok(Rv.RInt(w))
-}
-"task.sys_put_word"=>{
-self.global=int_arg(a[0])?
-ok(Rv.RUnit)
-}
 "task.sys_send_box"=>self.task_op("task.sys_box",own a)
 "task.sys_share_all"=>ok(Rv.RUnit)
-"task.sys_box"=>{
-var k=0
-match self.free_boxes.pop(){
-some(free)=>{
-k=free
-self.boxes.set(k,a[0])
-}
-none=>{
-k=self.boxes.len()
-self.boxes.push(a[0])
-}
-}
-ok(Rv.RInt(k+1))
-}
-"task.sys_unbox"=>{
-let k=int_arg(a[0])?
-if k<=0 or k>self.boxes.len(){
-return err("unbox of an empty word")
-}
-let v=self.boxes[k-1]
-self.boxes.set(k-1,Rv.RUnit)
-self.free_boxes.push(k-1)
-ok(v)
-}
 "task.sys_try_step"=>{
 let id=int_arg(a[3])?
 let saved=self.frames
@@ -3123,50 +3112,91 @@ match name{
 _=>name
 }
 }
-impl Interp{
-// ------------------------------------------------------------ library
-fn builtin(mut self,raw_name:Str,own given:List[Rv],tys:List[types.Ty],ret:types.Ty)->Res[Rv,Str]{
+fn builtin_class(raw_name:Str)->Int{
 if raw_name.starts_with("Ptr.of:"){
-return err("`Ptr.of` makes an address for C to call, which the interpreter has none to give: build the program to run it")
+return BC_PTR_OF
 }
 if pure_blocked(raw_name.split(".")[0]){
+return if raw_name.starts_with("task."){BC_TASK}else{BC_HOST}
+}
+if raw_name.starts_with("Shared.")or raw_name.starts_with("Atomic."){
+return BC_CELL
+}
+if raw_name.starts_with("sys.fake"){
+return BC_FAKE
+}
+if raw_name.starts_with("sys.set_fake"){
+return BC_SET_FAKE
+}
+if raw_name=="U8x16.load_buf"{
+return BC_LOAD_BUF
+}
+let name=canonical(raw_name)
+match types.lane_by_name(name.split(".")[0]){
+some(_)=>return BC_VECTOR
+none=>{}
+}
+if name.starts_with("memo.table."){
+return BC_MEMO_TABLE
+}
+BC_NAMED
+}
+const BC_NAMED=0
+const BC_PTR_OF=1
+const BC_TASK=2
+const BC_HOST=3
+const BC_CELL=4
+const BC_FAKE=5
+const BC_SET_FAKE=6
+const BC_LOAD_BUF=7
+const BC_VECTOR=8
+const BC_MEMO_TABLE=9
+impl Interp{
+// ------------------------------------------------------------ library
+fn builtin(mut self,class:Int,raw_name:Str,own given:List[Rv],tys:List[types.Ty],ret:types.Ty)->Res[Rv,Str]{
+if class==BC_PTR_OF{
+return err("`Ptr.of` makes an address for C to call, which the interpreter has none to give: build the program to run it")
+}
+if class==BC_TASK or class==BC_HOST{
 if self.pure{
 return err("`comptime` code must be pure, but it called `{raw_name}`")
 }
-if raw_name.starts_with("task."){
+if class==BC_TASK{
 return self.task_op(raw_name,own given)
 }
 let hook=self.host
 return hook(raw_name,given)
 }
-if raw_name.starts_with("Shared.")or raw_name.starts_with("Atomic."){
+if class==BC_CELL{
 return self.cell_op(raw_name,own given)
 }
 // The words belong to the running program: compile-time evaluation (`pure`) must not read them (the value is whatever the program had when it started) or write them.
-if raw_name.starts_with("sys.fake"){
+if class==BC_FAKE{
 if self.pure{
 return err("`{raw_name}` reads a word of the running program")
 }
 return ok(Rv.RInt(self.fakes[raw_name.byte_at(8)-48]))
 }
-if raw_name.starts_with("sys.set_fake"){
+if class==BC_SET_FAKE{
 if self.pure{
 return err("`{raw_name}` writes a word of the running program")
 }
 self.fakes.set(raw_name.byte_at(12)-48,int_arg(given[0])?)
 return ok(Rv.RUnit)
 }
-if raw_name=="U8x16.load_buf"{
+if class==BC_LOAD_BUF{
 return self.buf_load16(given,tys)
 }
 var a=given
 let name=canonical(raw_name)
+if class==BC_VECTOR{
 match types.lane_by_name(name.split(".")[0]){
 some(l)=>return vector_op(l,name.byte_slice(name.find_byte(".",0)+1,name.byte_len()),a)
 none=>{}
 }
+}
 // The tables `opt` gives pure recursive functions: the address of a table is made from its number.
-if name.starts_with("memo.table."){
+if class==BC_MEMO_TABLE{
 return ok(Rv.RInt((name.split(".")[2].int()+1)*4294967296))
 }
 self.builtin_named(name,own a,tys,ret)
