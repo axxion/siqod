@@ -130,3 +130,25 @@ fn formatting_costs_are_linear() {
     let _ = std::fs::remove_dir_all(exe.parent().unwrap());
     assert_linear(&["lines", "join", "numbers"], &small, &big);
 }
+
+// 7.32c: splitting without the list.
+
+/// `split_iter` and `lines_iter` give the pieces of `split` and `lines` (the program compares them on 162 cases and counts words with them).
+#[test]
+fn split_iter_gives_the_pieces_of_split() {
+    same_everywhere("split_iter", include_str!("lib/split_iter.sq"), "162 cases, 0 different\n2000 37 54 7458 2000\n");
+}
+
+/// Counting words costs a time in proportion to the text with the list of all the words and with the iterator, and the iterator is not
+/// slower than the list.
+#[test]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+fn word_counts_are_linear_and_the_iterator_is_not_slower() {
+    let exe = common::build_exe("wc_scale", &lf(include_str!("lib/wc_scale.sq")), &[]).unwrap_or_else(|e| panic!("{e}"));
+    let (small, big) = (times(&exe, "250000", 3), times(&exe, "1000000", 3));
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    assert_linear(&["split", "split_iter", "lines_iter"], &small, &big);
+    if big[0] >= 200.0 {
+        assert!(big[1] < big[0] * 1.3, "split {} ms, split_iter {} ms", big[0], big[1]);
+    }
+}
