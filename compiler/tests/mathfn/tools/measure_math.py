@@ -23,7 +23,7 @@ from mpmath import mp, mpf
 mp.dps = 60
 
 ONE = ["tanh", "sinh", "cosh", "asinh", "acosh", "atanh", "erf", "erfc", "log2", "log10", "log1p", "exp2", "expm1"]
-TWO = ["hypot", "fmod", "rem"]
+TWO = ["hypot", "fmod", "opmod", "rem"]
 MAXD = sys.float_info.max
 
 
@@ -102,7 +102,7 @@ def check_one(args):
                 return (0.0 if math.isinf(r) and r > 0 else math.inf, x, y)
             ref = mpmath.sqrt(mpf(x) ** 2 + mpf(y) ** 2)
             return (ulp_error(r, ref), x, y)
-        ref = exact_fmod(x, y) if name == "fmod" else exact_rem(x, y)
+        ref = exact_fmod(x, y) if name in ("fmod", "opmod") else exact_rem(x, y)
         # exact: the value and the sign of a zero
         if r != ref or (r == 0.0 and math.copysign(1.0, r) != math.copysign(1.0, x)):
             return (math.inf, x, y)

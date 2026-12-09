@@ -1563,3 +1563,12 @@ fn spawn_output(cmd: &mut std::process::Command) -> std::process::Output {
         }
     }
 }
+
+/// `x % y` of `Float` and `F32` is C's `fmod` (the library's exact one, not `x - trunc(x / y) * y`): the program checks
+/// 30 hard cases against Python's `math.fmod` and prints nothing for a wrong one; interpreter and native agree (the `wasm`
+/// test runs the same file, and `mathfn` compares 10^6 drawn pairs with the oracle on every target).
+#[test]
+fn float_remainder_is_fmod() {
+    let out = same("float_rem", include_str!("lib/float_rem.sq"));
+    assert_eq!(out, "float: -1.5 1.5 -9223372036854775808 1.0\nf32: 1.5 -1.5 0.09999992 1036831938 NaN\n");
+}
