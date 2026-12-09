@@ -1581,3 +1581,12 @@ fn signed_zeros_follow_ieee() {
     let want = "abs 0.0 0.0 1.5\ntrunc -0.0 -0.0 0.0 -2.0\nfloor -0.0 0.0 -1.0 0.0\nceil -0.0 -0.0 1.0 -1.0 0.0\nround -0.0 -0.0 0.0 -1.0 1.0 -1.0\nmin -0.0 -0.0 -0.0 0.0 1.0 NaN\nmax 0.0 0.0 -0.0 0.0 1.0 NaN\nsign -0.0 0.0 NaN -3.0 -0.0 0.0\nf32 0.0 -0.0 -0.0 -0.0 -0.0 -0.0 -1.0 -0.0 -1.0 0.0\nf32 minmax -0.0 -0.0 0.0 0.0\n";
     assert_eq!(out, want);
 }
+
+/// `radix`, `bin` and `hex` of every integer type at its smallest and largest value in every base (the smallest `Int` trapped on
+/// the negation): the hashes of the program are those of Python's own conversions; interpreter and native agree (`wasm` runs the file).
+#[test]
+fn integer_text_in_every_base_reaches_the_smallest_value() {
+    let out = same("int_radix", include_str!("lib/int_radix.sq"));
+    let want = "I8 269943420 -80 7f 9 7\nI16 628114577 -8000 7fff 17 15\nI32 1975918754 -80000000 7fffffff 33 31\nU8 1912265597 0 ff 1 8\nU16 1509375384 0 ffff 1 16\nU32 1646608875 0 ffffffff 1 32\nU64 503648673 0 ffffffffffffffff 1 64\nInt 1015478464 -8000000000000000 7fffffffffffffff 65 63\n-9223372036854775808 -1y2p0ij32e8e8 19 -7fffffffffffffff -1000000000000000000000000000000000000000000000000000000000000000\n";
+    assert_eq!(out, want);
+}
