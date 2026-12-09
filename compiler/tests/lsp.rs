@@ -306,7 +306,7 @@ fn completion_of_names_and_members() {
         labels(&locate(c, "textDocument/completion", uri, at, col))
     };
     // `fs.re` -> the module's members, filtered by the prefix typed so far.
-    assert_eq!(try_at(&mut c, "let _e = fs.exists(\"x\")", "let _e = fs.re", 18), ["read_text", "read_bytes", "remove", "rename", "remove_dir"]);
+    assert_eq!(try_at(&mut c, "let _e = fs.exists(\"x\")", "let _e = fs.re", 18), ["read_text", "read_bytes", "remove", "rename", "remove_dir", "read_range"]);
     // `Shape.` -> variants.
     assert_eq!(try_at(&mut c, "let _s = Shape.Dot", "let _s = Shape.", 19), ["Dot", "Circle"]);
     // A value of a user struct -> fields and methods.
