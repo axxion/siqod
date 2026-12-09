@@ -195,8 +195,52 @@ fs.write_atomic(path,text.to_bytes())
 }
 /// Copies a file (a directory is not copied); `to` is replaced.
 pub fn copy(from:Str,to:Str)->Res[(),fs.Err]!fs{
+if fs.sys_fake()!=0{
 let data=fs.read_bytes(from)?
-fs.write_bytes(to,data)
+return fs.write_bytes(to,data)
+}
+// A file system with handles copies in pieces of 1 MiB: a file of any size takes that much memory.
+if fs.plain(from)==fs.plain(to){
+let _there=fs.metadata(from)?
+return ok(())
+}
+let src=fs.open(from)?
+let dst=match fs.create(to){
+ok(f)=>f
+err(e)=>{
+let _c=src.close()
+return err(e)
+}
+}
+var at=0
+var failure:Opt[fs.Err]=none
+loop{
+match src.read_at(at,fs.CHUNK){
+ok(chunk)=>{
+if chunk.len()==0{
+break
+}
+match dst.write(chunk){
+ok(_)=>{}
+err(e)=>{
+failure=some(e)
+break
+}
+}
+at+=chunk.len()
+}
+err(e)=>{
+failure=some(e)
+break
+}
+}
+}
+let _a=src.close()
+let closed=dst.close()
+match failure{
+some(e)=>err(e)
+none=>closed
+}
 }
 /// What `metadata` says about a file or directory.
 @derive(Eq,Show)
@@ -423,3 +467,624 @@ _=>fs.Err.Other(path,"system error {status - 1000}")
 fn done(status:Int,path:Str)->Res[(),fs.Err]{
 if status==0{ok(())}else{err(fs.failure(status,path))}
 }
+// The size of the pieces `copy` and the chunk functions read.
+const CHUNK=1048576
+// The most a file of `fs.memory()` may hold (a write far past the end fills the gap with zeros).
+const MEMORY_MAX=268435456
+/// How `open_with` opens a file. `read`, `write` and `append` say what the handle may do (at least one); `append` makes every write go to the
+/// end (and `write_at` fail); `create` makes the file when it is not there (needs `write` or `append`); `truncate` empties it (needs `write`, not
+/// `append`); `create_new` makes it and fails with `Exists` when it is there (it implies `create`).
+@derive(Eq,Show)
+pub struct OpenOptions{
+pub read:Bool
+pub write:Bool
+pub append:Bool
+pub create:Bool
+pub truncate:Bool
+pub create_new:Bool
+}
+/// A place in a file for `seek`: bytes from the start, from the current position (negative goes back) or from the end (`End(0)` is the length).
+@derive(Eq,Show)
+pub enum Seek{
+Start(Int)
+Current(Int)
+End(Int)
+}
+/// An open file. Copies are the same open file (one position, one close); the position is for one task at a time: tasks that share a file use `read_at`
+/// and `write_at`, which do not touch it. There is no closing when the last copy goes away: `close()` it, or open it in `with f { }`.
+pub struct File{
+priv fd:Shared[Int]
+priv path:Str
+priv bits:Int
+priv pos:Shared[Int]
+priv mem:Bool
+}
+/// Opens an existing file for reading.
+pub fn open(path:Str)->Res[fs.File,fs.Err]!fs{
+fs.open_with(path,fs.OpenOptions{read:true,write:false,append:false,create:false,truncate:false,create_new:false})
+}
+/// Creates the file (or empties it) and opens it for writing.
+pub fn create(path:Str)->Res[fs.File,fs.Err]!fs{
+fs.open_with(path,fs.OpenOptions{read:false,write:true,append:false,create:true,truncate:true,create_new:false})
+}
+/// Opens a file as `o` says. A directory is `Other(path, "is a directory")`, a missing file `NotFound`, `create_new` on a file that is there `Exists`.
+pub fn open_with(path:Str,o:fs.OpenOptions)->Res[fs.File,fs.Err]!fs{
+let writes=o.write or o.append
+if not(o.read or writes){
+return err(fs.Err.Other(path,"open options: none of read, write and append"))
+}
+if(o.create or o.create_new)and not writes{
+return err(fs.Err.Other(path,"open options: create needs write or append"))
+}
+if o.truncate and(not o.write or o.append){
+return err(fs.Err.Other(path,"open options: truncate needs write and no append"))
+}
+var bits=0
+if o.read{
+bits=bits|1
+}
+if o.write{
+bits=bits|2
+}
+if o.append{
+bits=bits|4
+}
+if o.create or o.create_new{
+bits=bits|8
+}
+if o.truncate{
+bits=bits|16
+}
+if o.create_new{
+bits=bits|32
+}
+if fs.sys_fake()!=0{
+var m=fs.taken()
+let name=fs.plain(path)
+let there=m.files.contains(name)
+let dir=m.has_dir(name)
+var failure:Opt[fs.Err]=none
+if dir and not there{
+failure=some(fs.Err.Other(path,"is a directory"))
+}else if there and o.create_new{
+failure=some(fs.Err.Exists(path))
+}else if not there and not(o.create or o.create_new){
+failure=some(fs.Err.NotFound(path))
+}else if not there and fs.parent_missing(m,name){
+failure=some(fs.Err.NotFound(path))
+}else if not there or o.truncate{
+m.files[name]=Bytes.of([])
+}
+fs.put(m)
+return match failure{
+some(e)=>err(e)
+none=>ok(fs.File{fd:Shared.new(0),path:path,bits:bits,pos:Shared.new(0),mem:true})
+}
+}
+let(status,fd)=fs.sys_fopen(path,bits)
+if status!=0{
+if status==1021{
+return err(fs.Err.Other(path,"is a directory"))
+}
+if status==2{
+// A directory is "denied" on Windows.
+let(listed,_names)=fs.sys_list_dir(path)
+if listed==0{
+return err(fs.Err.Other(path,"is a directory"))
+}
+}
+return err(fs.hfailure(status,path))
+}
+if o.read{
+// Reading a directory fails only when it is read.
+let(probe,_first)=fs.sys_fpread(fd,0,1)
+if probe!=0{
+let _c=fs.sys_fclose(fd)
+return err(if probe==1021{fs.Err.Other(path,"is a directory")}else{fs.hfailure(probe,path)})
+}
+}
+ok(fs.File{fd:Shared.new(fd),path:path,bits:bits,pos:Shared.new(0),mem:false})
+}
+/// `count` bytes of the file `path` from `offset` (fewer at the end of the file), without keeping it open.
+pub fn read_range(path:Str,offset:Int,count:Int)->Res[Bytes,fs.Err]!fs{
+let f=fs.open(path)?
+let r=f.read_at(offset,count)
+let _c=f.close()
+r
+}
+/// Calls `f` with the file `path` in pieces of `size` bytes (the last one may be shorter), the whole file in memory never.
+pub fn for_each_chunk[e](path:Str,size:Int,f:|Bytes|->()!e)->Res[(),fs.Err]!fs!e{
+if size<=0{
+return err(fs.Err.Other(path,"chunk size must be positive"))
+}
+let file=fs.open(path)?
+var at=0
+var failure:Opt[fs.Err]=none
+loop{
+match file.read_at(at,size){
+ok(chunk)=>{
+if chunk.len()==0{
+break
+}
+f(chunk)
+at+=chunk.len()
+}
+err(e)=>{
+failure=some(e)
+break
+}
+}
+}
+let _c=file.close()
+match failure{
+some(e)=>err(e)
+none=>ok(())
+}
+}
+/// Calls `f` with every line of the file `path` (without its `\n` or `\r\n`), reading it in pieces.
+pub fn for_each_line[e](path:Str,f:|Str|->()!e)->Res[(),fs.Err]!fs!e{
+let file=fs.open(path)?
+let r=fs.buf_reader(file)
+var failure:Opt[fs.Err]=none
+loop{
+match r.read_line(){
+ok(line)=>match line{
+some(l)=>f(l)
+none=>break
+}
+err(e)=>{
+failure=some(e)
+break
+}
+}
+}
+let _c=file.close()
+match failure{
+some(e)=>err(e)
+none=>ok(())
+}
+}
+impl fs.File{
+/// The path the file was opened with.
+pub fn path(self)->Str{
+self.path
+}
+/// Whether `close` has not been called on it.
+pub fn is_open(self)->Bool{
+self.fd.get()>=0
+}
+// The handle, or the error of a closed file.
+fn live(self)->Res[Int,fs.Err]{
+let fd=self.fd.get()
+if fd<0{err(fs.Err.Other(self.path,"the file is closed"))}else{ok(fd)}
+}
+fn need(self,bit:Int,why:Str)->Res[Int,fs.Err]{
+let fd=self.live()?
+if(self.bits&bit)==0{
+return err(fs.Err.Other(self.path,why))
+}
+ok(fd)
+}
+// The bytes of a file of a memory file system.
+fn mem_data(self)->Res[Bytes,fs.Err]{
+if fs.sys_fake()==0{
+return err(fs.Err.Other(self.path,"the memory file system is gone"))
+}
+let m=fs.taken()
+let found=m.files.get(fs.plain(self.path))
+fs.put(m)
+match found{
+some(d)=>ok(d)
+none=>err(fs.Err.NotFound(self.path))
+}
+}
+fn mem_put(self,data:Bytes)->Res[(),fs.Err]{
+if fs.sys_fake()==0{
+return err(fs.Err.Other(self.path,"the memory file system is gone"))
+}
+var m=fs.taken()
+m.files[fs.plain(self.path)]=data
+fs.put(m)
+ok(())
+}
+/// The length of the file in bytes.
+pub fn len(self)->Res[Int,fs.Err]!fs{
+let fd=self.live()?
+if self.mem{
+return ok(self.mem_data()?.len())
+}
+let n=fs.sys_fsize(fd)
+if n<0{
+return err(fs.hfailure(-n,self.path))
+}
+ok(n)
+}
+/// Up to `count` bytes from `offset`, fewer only at the end of the file (empty at or past it). The position does not move, and tasks may call it
+/// on one file at the same time (`pread`).
+pub fn read_at(self,offset:Int,count:Int)->Res[Bytes,fs.Err]!fs{
+let fd=self.need(1,"the file is not open for reading")?
+if offset<0 or count<0{
+return err(fs.Err.Other(self.path,"negative offset or count"))
+}
+if self.mem{
+let data=self.mem_data()?
+if offset>=data.len()or count==0{
+return ok(Bytes.of([]))
+}
+let left=data.len()-offset
+return ok(data[offset..offset+(if count<left{count}else{left})])
+}
+var want=count
+if want>fs.CHUNK{
+// A count past the end is cut to the file, so that `read_at(0, 1<<40)` does not ask for that much memory.
+let size=fs.sys_fsize(fd)
+if size<0{
+return err(fs.hfailure(-size,self.path))
+}
+if offset>=size{
+return ok(Bytes.of([]))
+}
+if want>size-offset{
+want=size-offset
+}
+}
+let(status,data)=fs.sys_fpread(fd,offset,want)
+if status!=0{
+return err(fs.hfailure(status,self.path))
+}
+ok(data)
+}
+/// Up to `count` bytes from the position, which moves past them (empty at the end of the file).
+pub fn read(self,count:Int)->Res[Bytes,fs.Err]!fs{
+let at=self.pos.get()
+var want=count
+if self.mem and want>1 and sim.chance(16){
+// Under `siq test --sim` one read in sixteen is shorter than it could be.
+want=1+sim.pick(want-1)
+}
+let data=self.read_at(at,want)?
+self.pos.set(at+data.len())
+ok(data)
+}
+/// Exactly `count` bytes from `offset`, or `Other(path, "unexpected end of file")`.
+pub fn read_exact_at(self,offset:Int,count:Int)->Res[Bytes,fs.Err]!fs{
+let data=self.read_at(offset,count)?
+if data.len()<count{
+return err(fs.Err.Other(self.path,"unexpected end of file"))
+}
+ok(data)
+}
+/// Exactly `count` bytes from the position, which moves past them; at the end of the file nothing moves and the error is `Other(path, "unexpected end of file")`.
+pub fn read_exact(self,count:Int)->Res[Bytes,fs.Err]!fs{
+let at=self.pos.get()
+let data=self.read_exact_at(at,count)?
+self.pos.set(at+count)
+ok(data)
+}
+/// Everything from the position to the end of the file (it takes as much memory as that; use `read` in pieces for big files).
+pub fn read_to_end(self)->Res[Bytes,fs.Err]!fs{
+var parts:List[Bytes]=[]
+loop{
+let part=self.read(fs.CHUNK*16)?
+if part.len()==0{
+return ok(Bytes.join_all(parts))
+}
+parts.push(part)
+}
+}
+/// Moves the position and gives the new one, counted from the start. Past the end is fine (a read finds nothing there, a write fills the gap with zeros); before the start is an error.
+pub fn seek(self,to:fs.Seek)->Res[Int,fs.Err]!fs{
+let _fd=self.live()?
+let at=match to{
+Start(n)=>n
+Current(d)=>self.pos.get()+d
+End(d)=>self.len()?+d
+}
+if at<0{
+return err(fs.Err.Other(self.path,"seek before the start of the file"))
+}
+self.pos.set(at)
+ok(at)
+}
+/// The position, in bytes from the start.
+pub fn position(self)->Int{
+self.pos.get()
+}
+/// Writes all of `data` at `offset` (zeros fill a gap past the end, which grows the file; sparse where the system makes holes). The position does not
+/// move. A file opened with `append` writes only at the end: `write_at` on it is an error.
+pub fn write_at(self,offset:Int,data:Bytes)->Res[(),fs.Err]!fs{
+let fd=self.live()?
+if(self.bits&4)!=0{
+return err(fs.Err.Other(self.path,"write_at on a file opened for appending"))
+}
+if(self.bits&2)==0{
+return err(fs.Err.Other(self.path,"the file is not open for writing"))
+}
+if offset<0{
+return err(fs.Err.Other(self.path,"negative offset"))
+}
+if self.mem{
+return self.mem_write(offset,data)
+}
+fs.done(fs.sys_fpwrite(fd,offset,data),self.path)
+}
+// A write in a file of the memory file system.
+fn mem_write(self,offset:Int,data:Bytes)->Res[(),fs.Err]{
+let old=self.mem_data()?
+if offset>fs.MEMORY_MAX or data.len()>fs.MEMORY_MAX-offset{
+return err(fs.Err.Other(self.path,"a file of the memory file system is limited to 256 MiB"))
+}
+let end=offset+data.len()
+var parts:List[Bytes]=[]
+if offset<=old.len(){
+parts.push(old[0..offset])
+}else{
+parts.push(old)
+let gap:Buf[U8]=Buf.new(offset-old.len())
+parts.push(gap.to_bytes())
+}
+parts.push(data)
+if end<old.len(){
+parts.push(old[end..old.len()])
+}
+self.mem_put(Bytes.join_all(parts))
+}
+/// Writes all of `data` at the position, which moves past it (a file opened with `append` writes at its end).
+pub fn write(self,data:Bytes)->Res[(),fs.Err]!fs{
+let fd=self.need(6,"the file is not open for writing")?
+if(self.bits&4)!=0{
+if self.mem{
+let old=self.mem_data()?
+return self.mem_put(old.plus(data))
+}
+return fs.done(fs.sys_fpwrite(fd,-1,data),self.path)
+}
+let at=self.pos.get()
+self.write_at(at,data)?
+self.pos.set(at+data.len())
+ok(())
+}
+/// `write` of a text as UTF-8.
+pub fn write_text(self,text:Str)->Res[(),fs.Err]!fs{
+self.write(text.to_bytes())
+}
+/// Hands what was written to the system (there is no buffer in a `File`: `BufWriter` has one); the data may be in the system's cache, `sync` puts it on the disk.
+pub fn flush(self)->Res[(),fs.Err]!fs{
+let _fd=self.live()?
+ok(())
+}
+/// Puts the data of the file on the disk (`fsync`, `FlushFileBuffers`); nothing to do for a file opened for reading only.
+pub fn sync(self)->Res[(),fs.Err]!fs{
+let fd=self.live()?
+if self.mem or(self.bits&6)==0{
+return ok(())
+}
+fs.done(fs.sys_ffsync(fd),self.path)
+}
+/// Cuts the file to `size` bytes or grows it with zeros (a hole where the system has them). The position does not move.
+pub fn set_len(self,size:Int)->Res[(),fs.Err]!fs{
+let fd=self.need(2,"the file is not open for writing (not for appending)")?
+if size<0{
+return err(fs.Err.Other(self.path,"negative size"))
+}
+if self.mem{
+let old=self.mem_data()?
+if size>fs.MEMORY_MAX{
+return err(fs.Err.Other(self.path,"a file of the memory file system is limited to 256 MiB"))
+}
+if size<=old.len(){
+return self.mem_put(old[0..size])
+}
+let gap:Buf[U8]=Buf.new(size-old.len())
+return self.mem_put(old.plus(gap.to_bytes()))
+}
+fs.done(fs.sys_fset_len(fd,size),self.path)
+}
+/// Closes the file (for every copy of it); closing it again does nothing. An error is what the system says when it cannot finish writing.
+pub fn close(self)->Res[(),fs.Err]!fs{
+let fd=self.fd.modify(|f|(-1,f))
+if fd<0 or self.mem{
+return ok(())
+}
+fs.done(fs.sys_fclose(fd),self.path)
+}
+}
+impl Scope for fs.File{
+fn exit(mut self)!fs{
+let _r=self.close()
+}
+}
+/// A reader that takes a file in pieces and gives lines or bytes from them.
+pub struct BufReader{
+priv file:fs.File
+priv st:Shared[fs.ReadBuf]
+priv cap:Int
+}
+/// What a `BufReader` has taken from the file and not given yet.
+pub struct ReadBuf{
+priv data:Bytes
+priv at:Int
+priv eof:Bool
+}
+/// A reader over `file` taking 64 KiB at a time, from the file's position.
+pub fn buf_reader(file:fs.File)->fs.BufReader{
+fs.buf_reader_with(file,65536)
+}
+/// A reader taking `size` bytes (at least 1) at a time.
+pub fn buf_reader_with(file:fs.File,size:Int)->fs.BufReader{
+fs.BufReader{file:file,st:Shared.new(fs.ReadBuf{data:Bytes.of([]),at:0,eof:false}),cap:if size<1{1}else{size}}
+}
+impl fs.BufReader{
+// Takes the next piece when none is left; whether there is something to give.
+fn fill(self)->Res[Bool,fs.Err]!fs{
+let s=self.st.get()
+if s.at<s.data.len(){
+return ok(true)
+}
+if s.eof{
+return ok(false)
+}
+let more=self.file.read(self.cap)?
+self.st.set(fs.ReadBuf{data:more,at:0,eof:more.len()==0})
+ok(more.len()>0)
+}
+/// The bytes up to the next `delim` (a byte, 0 to 255; it is dropped) or to the end of the file; `none` when there is nothing left.
+pub fn read_until(self,delim:Int)->Res[Opt[Bytes],fs.Err]!fs{
+var parts:List[Bytes]=[]
+var any=false
+let one=Bytes.of([delim])
+loop{
+if not self.fill()?{
+return ok(if any{some(Bytes.join_all(parts))}else{none})
+}
+any=true
+let s=self.st.get()
+match s.data.find(one,s.at){
+some(i)=>{
+parts.push(s.data[s.at..i])
+self.st.set(fs.ReadBuf{data:s.data,at:i+1,eof:false})
+return ok(some(Bytes.join_all(parts)))
+}
+none=>{
+parts.push(s.data[s.at..s.data.len()])
+self.st.set(fs.ReadBuf{data:s.data,at:s.data.len(),eof:false})
+}
+}
+}
+}
+/// The next line without its `\n` or `\r\n`; `none` at the end (a last line with no `\n` is given; a file ending in `\n` has no empty last line). Bytes that are not UTF-8 are `Other(path, "not valid UTF-8")`.
+pub fn read_line(self)->Res[Opt[Str],fs.Err]!fs{
+match self.read_until(10)?{
+none=>ok(none)
+some(b)=>{
+let n=b.len()
+let cut=if n>0 and b.byte_at(n-1)==13{b[0..n-1]}else{b}
+match cut.text(){
+some(t)=>ok(some(t))
+none=>err(fs.Err.Other(self.file.path(),"not valid UTF-8"))
+}
+}
+}
+}
+/// All the lines that are left, as `read_line` gives them (they take as much memory as the rest of the file; `for_each_line` does not).
+pub fn lines(self)->Res[List[Str],fs.Err]!fs{
+var out:List[Str]=[]
+loop{
+match self.read_line()?{
+some(l)=>out.push(l)
+none=>return ok(out)
+}
+}
+}
+/// Up to `count` bytes (empty at the end of the file), from what is taken or one piece more.
+pub fn read(self,count:Int)->Res[Bytes,fs.Err]!fs{
+if count<=0 or not self.fill()?{
+return ok(Bytes.of([]))
+}
+let s=self.st.get()
+let left=s.data.len()-s.at
+let n=if count<left{count}else{left}
+self.st.set(fs.ReadBuf{data:s.data,at:s.at+n,eof:false})
+ok(s.data[s.at..s.at+n])
+}
+/// Exactly `count` bytes or `Other(path, "unexpected end of file")`.
+pub fn read_exact(self,count:Int)->Res[Bytes,fs.Err]!fs{
+var parts:List[Bytes]=[]
+var have=0
+while have<count{
+let part=self.read(count-have)?
+if part.len()==0{
+return err(fs.Err.Other(self.file.path(),"unexpected end of file"))
+}
+parts.push(part)
+have+=part.len()
+}
+ok(Bytes.join_all(parts))
+}
+}
+/// A writer that collects what is written and gives it to the file in larger pieces. Nothing is lost silently: `flush` and `close` say whether the file took it;
+/// leaving a `with` block flushes and closes but cannot report a failure.
+pub struct BufWriter{
+priv file:fs.File
+priv parts:Shared[List[Bytes]]
+priv held:Shared[Int]
+priv cap:Int
+}
+/// A writer over `file` that holds up to 64 KiB.
+pub fn buf_writer(file:fs.File)->fs.BufWriter{
+fs.buf_writer_with(file,65536)
+}
+/// A writer that holds up to `size` bytes.
+pub fn buf_writer_with(file:fs.File,size:Int)->fs.BufWriter{
+fs.BufWriter{file:file,parts:Shared.new([]),held:Shared.new(0),cap:size}
+}
+impl fs.BufWriter{
+/// Adds `data`; when the writer holds its limit or more, all of it goes to the file.
+pub fn write(self,data:Bytes)->Res[(),fs.Err]!fs{
+self.parts.lock(|mut p|p.push(data))
+let n=self.held.modify(|h|(h+data.len(),h+data.len()))
+if n>=self.cap{
+return self.flush()
+}
+ok(())
+}
+/// `write` of a text as UTF-8.
+pub fn write_text(self,text:Str)->Res[(),fs.Err]!fs{
+self.write(text.to_bytes())
+}
+/// Gives what is held to the file.
+pub fn flush(self)->Res[(),fs.Err]!fs{
+let all=self.parts.modify(|p|([],p))
+self.held.set(0)
+if all.is_empty(){
+return ok(())
+}
+self.file.write(Bytes.join_all(all))
+}
+/// Flushes and closes the file.
+pub fn close(self)->Res[(),fs.Err]!fs{
+let flushed=self.flush()
+let closed=self.file.close()
+match flushed{
+ok(_)=>closed
+err(e)=>err(e)
+}
+}
+}
+impl Scope for fs.BufWriter{
+fn exit(mut self)!fs{
+let _r=self.close()
+}
+}
+// Whether the directory a new file would go in is not there (a directory is there once made or once something lies in it).
+fn parent_missing(m:fs.Memory,name:Str)->Bool{
+let cut=name.split("/")
+if cut.len()<2{
+return false
+}
+let parent=name.byte_slice(0,name.byte_len()-cut[cut.len()-1].byte_len()-1)
+not m.has_dir(parent)
+}
+// A status of a handle call as an error: 1038 is "not supported here" (the interpreter has no open files).
+fn hfailure(status:Int,path:Str)->fs.Err{
+if status==1038{
+fs.Err.Other(path,"open files are not supported here (build the program with `siq build`, or use `fs.memory()`)")
+}else{
+fs.failure(status,path)
+}
+}
+// Open files: the handle of a file (a descriptor, a Windows handle), -1 for none. Every call names its offset. Statuses as above.
+@intrinsic
+fn sys_fopen(path:Str,bits:Int)->(Int,Int)!fs
+@intrinsic
+fn sys_fclose(fd:Int)->Int!fs
+@intrinsic
+fn sys_fsize(fd:Int)->Int!fs
+@intrinsic
+fn sys_fpread(fd:Int,offset:Int,count:Int)->(Int,Bytes)!fs
+@intrinsic
+fn sys_fpwrite(fd:Int,offset:Int,data:Bytes)->Int!fs
+@intrinsic
+fn sys_fset_len(fd:Int,size:Int)->Int!fs
+@intrinsic
+fn sys_ffsync(fd:Int)->Int!fs
