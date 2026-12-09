@@ -1583,6 +1583,27 @@ fn buf_to_bytes_is_the_little_endian_image() {
     assert_eq!(out, want);
 }
 
+/// A program that uses only `std.hash` builds (the linker adds `std.crypto`) and gives the SHA-256 of every message length from 0 to
+/// 300 and of one MiB (the bytes of the messages are those the program makes), the digests of the reference implementation in
+/// `common::sha256`; the same on the interpreter and natively (`wasm` runs `lib/hash_only.sq`).
+#[test]
+fn std_hash_alone_gives_the_sha256_of_the_reference() {
+    let out = same("hash_only", include_str!("lib/hash_only.sq"));
+    let msg = |n: usize| -> Vec<u8> { (0..n).map(|j| ((j * 31 + n * 7 + 3) & 255) as u8).collect() };
+    let mut want = String::new();
+    for n in 0..=300 {
+        want.push_str(&common::sha256::hex(&common::sha256::sha256(&msg(n))));
+        want.push('\n');
+    }
+    want.push_str(&common::sha256::hex(&common::sha256::sha256(b"abc")));
+    want.push('\n');
+    assert_eq!(out, want);
+    let big = "use std.hash\nfn main() {\n    let n = 1048576\n    var b: Buf[U8] = Buf.new(n)\n    for j in 0..n {\n        b[j] = ((j * 31 + n * 7 + 3) & 255).to[U8]()\n    }\n    print(hash.hex(hash.sha256_bytes(b.to_bytes()).to_list()))\n}\n";
+    let (code, out, err) = run("hash_mib", big);
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(out.trim(), common::sha256::hex(&common::sha256::sha256(&msg(1048576))));
+}
+
 /// The signs of zero (IEEE 754) in `abs`, `trunc`, `floor`, `ceil`, `round`, `min`, `max`, `signum` and `copysign` of `Float` and
 /// `F32`, the same on the interpreter and natively (`wasm` runs the file).
 #[test]
