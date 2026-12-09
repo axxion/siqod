@@ -8,6 +8,7 @@ use pkg.editions
 use pkg.fmt
 use pkg.front
 use pkg.interp
+use pkg.lexer
 use pkg.lower
 use pkg.package
 use pkg.parser
@@ -60,6 +61,129 @@ some(t)=>t
 none=>text
 }
 }
+/// Where the identifier `name` stands in `text[lo..hi]`, also inside the interpolations of strings.
+fn ident_spans(text:Str,lo:Int,hi:Int,name:Str,mut out:List[(Int,Int)]){
+for t in lexer.lex_range(text,lo,hi).toks{
+if t.kind=="Ident"and t.text==name{
+out.push((t.lo,t.hi))
+}
+for p in t.pieces{
+if not p.lit{
+ident_spans(text,p.lo,p.hi,name,mut out)
+}
+}
+}
+}
+/// A patch that renames a name where it is declared (E0210, W0009) also renames it where it is used in the file: a rename of the
+/// declaration alone leaves a program that does not compile. What is declared `pub` may be used in other files, which `fix`
+/// does not see: its rename is a guess.
+fn rename_with_uses(text:Str,d:diag.Diag)->diag.Diag{
+if d.fixes.len()!=1 or(d.code!="E0210"and d.code!="W0009"){
+return d
+}
+let f=d.fixes[0]
+if f.lo<0 or f.hi>text.byte_len()or f.hi<=f.lo{
+return d
+}
+let old=text.byte_slice(f.lo,f.hi)
+var spans:List[(Int,Int)]=[]
+ident_spans(text,0,text.byte_len(),old,mut spans)
+var fixes:List[diag.Fix]=[]
+for sp in spans{
+fixes.push(diag.Fix{lo:sp.0,hi:sp.1,text:f.text})
+}
+var out=d
+out.fixes=fixes
+// `pub` before the declared name on its line.
+var at=f.lo
+while at>0 and text.byte_at(at-1)!=10{
+at-=1
+}
+if text.byte_slice(at,f.lo).trim().starts_with("pub "){
+out.guess=true
+out.notes.push("it is public: rename it in the files that use it too")
+}
+out
+}
+fn splice(text:Str,e:diag.Fix)->Str{
+"{text.byte_slice(0, e.lo)}{e.text}{text.byte_slice(e.hi, text.byte_len())}"
+}
+/// The phase of a diagnostic: the hundreds digit of its code (`E0450` is 4); a warning's patch must introduce no error of any phase.
+fn phase(d:diag.Diag)->Int{
+if d.warning or d.code.byte_len()<3{
+return 9
+}
+d.code.byte_at(2)-48
+}
+/// How many errors of the code `code` the diagnostics hold.
+fn errors_of(diags:List[diag.Diag],code:Str)->Int{
+var n=0
+for d in diags{
+if not d.warning and d.code==code{
+n+=1
+}
+}
+n
+}
+/// Whether `after` holds more errors than `before` of some code up to the phase `upto` other than the codes in `kin`: a patch may
+/// bring out more errors of the kind it repairs (an effect declared in one function is now missing in its callers), and the errors
+/// of a later phase that the earlier one hid, but no other error of its own phase or an earlier one.
+fn worse(before:List[diag.Diag],after:List[diag.Diag],upto:Int,kin:List[Str])->Bool{
+for d in after{
+if d.warning or d.code.byte_len()<3 or d.code.byte_at(2)-48>upto or kin.contains(d.code){
+continue
+}
+if errors_of(after,d.code)>errors_of(before,d.code){
+return true
+}
+}
+false
+}
+/// The patches among `chosen` that do not make the program worse, each tried alone (when there are very many, all of them together first).
+/// A guess (`--all`) is a likely patch, not a safe one, and is not held to this.
+fn verify_patches(current:Str,before:List[diag.Diag],chosen:List[diag.Diag],stddir:Str,ed:Str)->List[diag.Diag]!fs{
+if chosen.is_empty(){
+return chosen
+}
+var upto=0
+var kin:List[Str]=[]
+var all:List[diag.Fix]=[]
+for d in chosen{
+if phase(d)>upto{
+upto=phase(d)
+}
+kin.push(d.code)
+for f in d.fixes{
+all.push(f)
+}
+}
+// (many patches at once, as a rename of a name used everywhere makes: tried together first, for time)
+if chosen.len()>24 and not worse(before,check_text(apply_all(current,all),stddir,ed),upto,kin){
+return chosen
+}
+var kept:List[diag.Diag]=[]
+for d in chosen{
+if not d.safe_fix()or not worse(before,check_text(apply_all(current,d.fixes),stddir,ed),phase(d),[d.code]){
+kept.push(d)
+}
+}
+kept
+}
+fn apply_all(text:Str,fixes:List[diag.Fix])->Str{
+var sorted:List[diag.Fix]=[]
+for e in fixes{
+var at=sorted.len()
+while at>0 and(sorted[at-1].lo<e.lo or(sorted[at-1].lo==e.lo and sorted[at-1].hi<e.hi)){
+at-=1
+}
+sorted.insert(at,e)
+}
+var out=text
+for e in sorted{
+out=splice(out,e)
+}
+out
+}
 /// Apply diagnostic patches until none applies: safe ones, or all with `all`. Each round re-checks the file, so
 /// patches never act on stale positions.
 pub fn fix(text:Str,all:Bool,stddir:Str)->Fixed!fs{
@@ -74,8 +198,9 @@ for _round in 0..ROUNDS{
 let diags=check_text(current,stddir,ed)
 var patches:List[diag.Diag]=[]
 for d in diags{
-if not d.fixes.is_empty()and(all or d.safe_fix())and(only.is_empty()or only.contains(d.code)){
-patches.push(d)
+let renamed=rename_with_uses(current,d)
+if not renamed.fixes.is_empty()and(all or renamed.safe_fix())and(only.is_empty()or only.contains(renamed.code)){
+patches.push(renamed)
 }
 }
 // A method that disagrees with its trait is repaired alone: the errors in its body may be this one's consequence.
@@ -97,7 +222,7 @@ order.insert(at,d)
 }
 // Non-overlapping patches only; the rest wait for the next round.
 var taken:List[diag.Fix]=[]
-var edits:List[diag.Fix]=[]
+var chosen:List[diag.Diag]=[]
 for d in order{
 var clash=false
 for f in d.fixes{
@@ -112,6 +237,15 @@ continue
 }
 for f in d.fixes{
 taken.push(f)
+}
+chosen.push(d)
+}
+// A patch never makes the program worse (7.33): it is kept only if the program with it has no more errors of its own
+// phase or an earlier one than before (a repair of a later phase may show errors that the earlier one hid).
+let verified=verify_patches(current,diags,chosen,stddir,ed)
+var edits:List[diag.Fix]=[]
+for d in verified{
+for f in d.fixes{
 edits.push(f)
 }
 applied+=1
@@ -119,18 +253,7 @@ applied+=1
 if edits.is_empty(){
 return Fixed{text:if only.is_empty(){tidy(current,applied)}else{current},applied:applied,remaining:diags}
 }
-// Latest edits first, so earlier positions stay valid.
-var sorted:List[diag.Fix]=[]
-for e in edits{
-var at=sorted.len()
-while at>0 and(sorted[at-1].lo<e.lo or(sorted[at-1].lo==e.lo and sorted[at-1].hi<e.hi)){
-at-=1
-}
-sorted.insert(at,e)
-}
-for e in sorted{
-current="{current.byte_slice(0, e.lo)}{e.text}{current.byte_slice(e.hi, current.byte_len())}"
-}
+current=apply_all(current,edits)
 }
 let done=if only.is_empty(){tidy(current,applied)}else{current}
 Fixed{text:done,applied:applied,remaining:check_text(done,stddir,ed)}
@@ -381,7 +504,8 @@ out
 /// One impl: its head and the signatures of its methods (a trait impl is summarized), or nothing.
 fn impl_text(p:Project,item:ast.Item,im:ast.ImplDecl,only_pub:Bool,method:Opt[Str])->Str{
 let open=if im.items.is_empty(){item.span.hi}else{item_start(p,im.items[0])}
-let head=trim_end(trim_braces(trim_end(p.text.byte_slice(item.span.lo,open).trim())))
+// (the library's sources are written compactly: `impl From[Int]for Rat` reads `impl From[Int] for Rat`)
+let head=trim_end(trim_braces(trim_end(p.text.byte_slice(item.span.lo,open).trim()))).replace("]for ","] for ")
 var methods:List[ast.Item]=[]
 for m in im.items{
 match m.kind{

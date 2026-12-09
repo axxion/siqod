@@ -52,9 +52,13 @@ unsafe_depth:Int
 // Effects discharged by enclosing `with` handlers.
 handled:List[Str]
 found:List[diag.Diag]
+// The effects that the function type returned by the function being walked lists (empty: none, or not a plain list), and where
+// the closures stand that the function returns (their `lo`): such a closure is bounded by the list, not charged to the function.
+ret_effects:List[Str]
+ret_los:List[Int]
 }
 fn new_walker(ck:typeck.Ck,inferred:Map[Str,Bool])->Walker{
-Walker{scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[]}
+Walker{scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[]}
 }
 impl Walker{
 fn err(mut self,code:Str,span:ast.Span,msg:Str){
@@ -404,10 +408,28 @@ self.block(body)
 }
 Loop(b)=>self.block(b)
 BlockExpr(b)=>self.block(b)
-Closure{body,..}=>self.expr(body)
+Closure{body,..}=>{
+if self.ret_los.contains(e.span.lo)and not self.ret_effects.is_empty(){
+// A closure that the function returns: what it performs is the effect of its type (`-> (|A| -> R !io)`), not of the function that makes it.
+let allowed=self.ret_effects
+self.limit_closure(e,allowed)
+}else{
+// A `return` inside a closure leaves the closure, not the function.
+let saved=self.ret_effects
+self.ret_effects=[]
+self.expr(body)
+self.ret_effects=saved
+}
+}
 Return(v)=>{
 match v{
-some(x)=>self.expr(x)
+some(x)=>{
+match x.kind{
+Closure{..}=>self.ret_los.push(x.span.lo)
+_=>{}
+}
+self.expr(x)
+}
 none=>{}
 }
 }
@@ -459,7 +481,7 @@ for a in args{
 match a.expr.kind{
 Closure{body,..}=>{
 if self.scoped.contains(body.span.lo){
-var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[]}
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[]}
 w.expr(a.expr)
 for site in w.body.sites{
 if site.0=="async"or site.0=="net"{
@@ -593,7 +615,7 @@ if locked{
 for a in args{
 match a.expr.kind{
 Closure{..}=>{
-var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[]}
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[]}
 w.expr(a.expr)
 for site in w.body.sites{
 if site.0=="async"{
@@ -636,7 +658,7 @@ self.module_effect(callee,e.span)
 // function is judged when its effects are known. A function type with no list takes any closure; the closure's effects are charged to
 // the function that writes it either way.
 fn limit_closure(mut self,f:ast.Expr,allowed:List[Str]){
-var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:self.unsafe_depth,handled:self.handled,found:[]}
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:self.unsafe_depth,handled:self.handled,found:[],ret_effects:[],ret_los:[]}
 w.expr(f)
 var shown:List[Str]=[]
 for site in w.body.sites{
@@ -745,8 +767,48 @@ w.expr(e)
 (w.body,w.found)
 }
 fn walk_block(ck:typeck.Ck,inferred:Map[Str,Bool],b:ast.Block,found:List[diag.Diag])->(Body,List[diag.Diag]){
+walk_fn_block(ck,inferred,b,found,[])
+}
+/// The closures in tail position of a block (the value it returns), by `lo`: through `if`, `match` and nested blocks.
+fn tail_closures(b:ast.Block,mut out:List[Int]){
+if b.stmts.is_empty(){
+return
+}
+match b.stmts[b.stmts.len()-1].kind{
+ExprStmt(e)=>tail_closures_expr(e,mut out)
+_=>{}
+}
+}
+fn tail_closures_expr(e:ast.Expr,mut out:List[Int]){
+match e.kind{
+Closure{..}=>out.push(e.span.lo)
+If{then,else_,..}=>{
+tail_closures(then,mut out)
+match else_{
+some(x)=>tail_closures_expr(x,mut out)
+none=>{}
+}
+}
+Match{arms,..}=>{
+for a in arms{
+tail_closures_expr(a.body,mut out)
+}
+}
+BlockExpr(b)=>tail_closures(b,mut out)
+_=>{}
+}
+}
+/// A body walked with the function type its function returns: when that type lists effects (`-> (|A| -> R !io)`), the closures
+/// the function returns are held to the list and not charged to the function, whose own effects are what it performs itself.
+fn walk_fn_block(ck:typeck.Ck,inferred:Map[Str,Bool],b:ast.Block,found:List[diag.Diag],ret_effects:List[Str])->(Body,List[diag.Diag]){
 var w=new_walker(ck,inferred)
 w.found=found
+if not ret_effects.is_empty(){
+w.ret_effects=ret_effects
+var los:List[Int]=[]
+tail_closures(b,mut los)
+w.ret_los=los
+}
 w.block(b)
 (w.body,w.found)
 }
@@ -851,7 +913,28 @@ some(s)=>found.push(diag.error("E0442",s.1.lo,s.1.hi,"contracts must be pure, bu
 none=>{}
 }
 }
-var r=walk_block(ck,inferred,b,found)
+// The effects of the function type this function returns, when they are a plain list of known effects.
+var ret_effects:List[Str]=[]
+match decl.ret{
+some(rt)=>{
+match rt.kind{
+Fn{effects,..}=>{
+var plain=true
+for x in effects{
+if not known_effects().contains(x.name)and x.name!="io"and x.name!="noalloc"and x.name!="nopanic"{
+plain=false
+}
+}
+if plain{
+ret_effects=expand(effects.map(|x|x.name))
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+var r=walk_fn_block(ck,inferred,b,found,ret_effects)
 found=r.1
 let owned=owned_effect(item)
 if owned!=""{

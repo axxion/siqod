@@ -377,6 +377,291 @@ fn fix_repairs_what_was_recorded() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The error codes `siq check` reports for the program, with how often each (one `error[CODE]` line each).
+fn error_codes(o: &Out) -> Vec<String> {
+    let mut codes: Vec<String> = o.stdout.lines().chain(o.stderr.lines()).filter_map(|l| l.strip_prefix("error[")).filter_map(|l| l.split(']').next()).map(str::to_string).collect();
+    codes.sort();
+    codes
+}
+
+/// A patch that `siq fix` applies must never make a program worse: on every broken program of `tests/diag`, the program
+/// after `fix` has no error code that the original did not have, and no more errors; and `fix`
+/// reaches a fixpoint (the file does not change any more) within three rounds, so it never oscillates.
+#[test]
+fn fix_never_makes_a_program_worse_and_converges() {
+    let files = programs_in(&["tests/diag", "tests/cli/tools"]);
+    let problems = common::parallel(&files, |f| {
+        let own = scratch("fixlaw");
+        let text = std::fs::read_to_string(f).unwrap().replace("
+", "
+");
+        let mut bad = vec![];
+        std::fs::write(own.join("case.sq"), &text).unwrap();
+        let before = error_codes(&siq(&own, &["check", "case.sq"]));
+        for flags in [vec![], vec!["--all"]] {
+            std::fs::write(own.join("case.sq"), &text).unwrap();
+            let mut args = vec!["fix"];
+            args.extend(flags.iter());
+            args.push("case.sq");
+            let mut last = text.clone();
+            let mut settled = false;
+            for round in 1..=3 {
+                siq(&own, &args);
+                let now = std::fs::read_to_string(own.join("case.sq")).unwrap();
+                let after = error_codes(&siq(&own, &["check", "case.sq"]));
+                // (a guess, which `--all` adds, is a likely patch and may uncover other errors: only its convergence is held to the law)
+                let safe = flags.is_empty();
+                if let Some(new) = after.iter().find(|c| safe && !before.contains(c)) {
+                    bad.push(format!("{} {}: round {round} makes a program with a new error {new}", rel(f), args.join(" ")));
+                }
+                if safe && after.len() > before.len() {
+                    bad.push(format!("{} {}: round {round} leaves {} errors, there were {}", rel(f), args.join(" "), after.len(), before.len()));
+                }
+                if now == last {
+                    settled = true;
+                    break;
+                }
+                last = now;
+            }
+            if !settled {
+                bad.push(format!("{} {}: still changing after three rounds", rel(f), args.join(" ")));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&own);
+        bad
+    });
+    let bad: Vec<String> = problems.into_iter().flatten().collect();
+    assert!(bad.is_empty(), "{}", bad.join("
+"));
+}
+
+/// The first-contact bugs of 7.33, one program each: a name `_1` is snake_case, a function type may take a function type, and a
+/// function that returns a closure is not charged for what the closure performs (its type says it).
+#[test]
+fn first_contact_programs_of_7_33() {
+    let dir = scratch("first33");
+    let check = |name: &str, src: &str| {
+        std::fs::write(dir.join(name), src).unwrap();
+        siq(&dir, &["check", name])
+    };
+    // `_1` and `_2x` are names for values left unused: no warning, no patch.
+    let o = check("a.sq", "fn main() {
+    let _1 = 5
+    let _2x = 6
+}
+");
+    let camel = check("camel.sq", "fn main() {
+    let _otherValue = 7
+}
+");
+    assert!(camel.stderr.contains("`_otherValue` should be snake_case: `_other_value`"), "{}", camel.stderr);
+    assert!(!o.stderr.contains("W0009"), "a name that starts with an underscore and a digit is snake_case, and one with an underscore keeps it: {}", o.stderr);
+    // A function type as a parameter of a function type, as a parameter and as a result.
+    let nested = "fn wrap(mw: |Int, |Int| -> Int| -> Int, next: |Int| -> Int) -> Int {
+    mw(1, next)
+}
+
+fn make() -> |Int, |Int| -> Int| -> Int {
+    |a, n| n(a)
+}
+
+fn twice(f: |Int| -> |Int| -> Int) -> Int {
+    f(1)(2)
+}
+
+fn main() {
+    print(\"{wrap(|a, n| n(a), |x| x + 1)} {make()(1, |x| x)}\")
+    print(\"{twice(|a| |b| a + b)}\")
+}
+";
+    let o = check("nested.sq", nested);
+    assert!(o.status == 0, "{}", o.stderr);
+    let formatted = siq(&dir, &["fmt", "nested.sq"]);
+    assert!(formatted.status == 0, "{}", formatted.stderr);
+    let once = std::fs::read_to_string(dir.join("nested.sq")).unwrap();
+    assert!(once.contains("mw:|Int,|Int|->Int|->Int"), "{once}");
+    siq(&dir, &["fmt", "nested.sq"]);
+    assert_eq!(std::fs::read_to_string(dir.join("nested.sq")).unwrap(), once, "fmt is not idempotent");
+    let o = siq(&dir, &["run", "nested.sq"]);
+    assert!(o.status == 0 && o.stdout.contains("2 1") && o.stdout.contains("3"), "{}{}", o.stdout, o.stderr);
+    // A function that makes a closure does not perform what the closure performs; the closure's type carries it.
+    let maker = "pub fn mk(h: |Int| -> Int !io) -> (|Int| -> Int !io) {
+    |c| h(c)
+}
+
+pub fn mk2(h: |Int| -> Int !io !async) -> (|Int| -> Int !io !async) {
+    if true {
+        |c| h(c)
+    } else {
+        return |c| h(c) + 1
+    }
+}
+
+fn main() !io !async {
+    let f = mk(|x| x)
+    print(\"{f(1)}\")
+    let g = mk2(|x| x)
+    print(\"{g(1)}\")
+}
+";
+    let o = check("maker.sq", maker);
+    assert!(o.status == 0, "{}", o.stderr);
+    // `siq fix` takes a needless effect list off such a function and `check` stays quiet: no round trip.
+    let listed = maker.replace("(|Int| -> Int !io) {", "(|Int| -> Int !io) !io !async {");
+    std::fs::write(dir.join("listed.sq"), &listed).unwrap();
+    let before = siq(&dir, &["check", "listed.sq"]);
+    assert!(before.stderr.contains("W0006"), "{}", before.stderr);
+    siq(&dir, &["fix", "listed.sq"]);
+    let after = siq(&dir, &["check", "listed.sq"]);
+    assert!(after.status == 0 && !after.stderr.contains("E0440"), "{}", after.stderr);
+    // The closure is held to the list of its type.
+    let bad = "pub fn bad(h: |Int| -> Int !io) -> (|Int| -> Int !fs) {
+    |c| h(c)
+}
+
+fn main() {
+}
+";
+    let o = check("bad.sq", bad);
+    assert!(o.status != 0 && o.stderr.contains("E0488"), "{}", o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The packages of 7.33: a module that declares its own `use std.rand` sees it in code, `test`, `fuzz` and `with` (the imports of one
+/// file are not those of `lib.sq`); a package module may have the name of a library module (the two are told apart by `pkg.` and
+/// `std.`, and one file that imports both is told how to name them); the patch and the notes of the first-contact errors.
+#[test]
+fn first_contact_packages_of_7_33() {
+    let dir = scratch("first33pkg");
+    let write = |name: &str, text: &str| {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("siq.toml", "[package]
+name = \"demo\"
+version = \"0.1.0\"
+edition = \"2027\"
+");
+    write("src/lib.sq", "use pkg.limits
+use pkg.compress
+
+pub fn run() -> Int {
+    limits.f() + compress.pack(1)
+}
+
+test \"run\" {
+    assert run() > 0
+}
+");
+    write(
+        "src/limits.sq",
+        "use std.rand
+use std.time
+
+pub fn f() -> Int {
+    1
+}
+
+test \"seeded\" {
+    with rand = rand.seeded(5) {
+        let a = rand.int(0, 10)
+        assert a >= 0
+    }
+}
+
+test \"clock\" {
+    with time = time.fixed(100) {
+        assert 1 == 1
+    }
+}
+
+fuzz \"never_fails\" (n: Int) {
+    with rand = rand.seeded(n) {
+        assert rand.int(0, 10) >= 0
+    }
+}
+",
+    );
+    write("src/compress.sq", "use std.compress
+
+pub fn pack(n: Int) -> Int {
+    n + compress.gzip(Bytes.of([1, 2])).len()
+}
+");
+    let o = siq(&dir, &["check"]);
+    assert!(o.status == 0, "{}", o.stderr);
+    let o = siq(&dir, &["test"]);
+    assert!(o.status == 0 && o.stdout.contains("0 failed"), "{}{}", o.stdout, o.stderr);
+    // One file that imports both modules of one name: the error says how to name them.
+    write("src/lib.sq", "use pkg.compress
+use std.compress
+
+pub fn run() -> Int {
+    compress.pack(1)
+}
+");
+    let o = siq(&dir, &["check"]);
+    assert!(o.status != 0 && o.stderr.contains("E0201") && o.stderr.contains("use std.compress as std_compress"), "{}", o.stderr);
+    // A field read as an argument of a call that changes its owner: the note has the exact patch.
+    write("e.sq", "struct Cpu {
+    pc: Int
+}
+
+impl Cpu {
+    fn fetch(mut self, at: Int) -> Int {
+        self.pc += 1
+        at
+    }
+
+    fn step(mut self) -> Int {
+        self.fetch(self.pc)
+    }
+}
+
+fn main() {
+}
+");
+    let o = siq(&dir, &["check", "e.sq"]);
+    assert!(o.stderr.contains("E0452") && o.stderr.contains("`let pc = self.pc`"), "{}", o.stderr);
+    // `siq api` writes the header of a trait impl of the library as a reader would.
+    let o = siq(&dir, &["api", "std.rational"]);
+    assert!(o.stdout.contains("impl From[Int] for rational.Rat"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `std.template`: a run of `[` ends in the tag, so an array range or a nested list can come right before one.
+#[test]
+fn template_tag_opens_at_the_last_two_brackets() {
+    let dir = scratch("template33");
+    std::fs::write(dir.join("t.sq"), "use std.template
+
+@derive(Json)
+struct D {
+    msb: Int
+    name: Str
+}
+
+fn main() !io {
+    let d = D { msb: 7, name: \"a\" }
+    for t in [\"logic [[[msb]]:0] x;\", \"[[[[msb]]]]\", \"[[name]][[[msb]]]\", \"[['[[']][[name]]\", \"[x [[name]] y]\"] {
+        match template.render(t, d) {
+            ok(s) => print(s)
+            err(e) => print(\"error {e}\")
+        }
+    }
+}
+").unwrap();
+    let o = siq(&dir, &["run", "t.sq"]);
+    assert_eq!(o.stdout, "logic [7:0] x;
+[[7]]
+a[7]
+[[a
+[x a y]
+", "{}{}", o.stdout, o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Names declared by the public API text: `fn`, `struct`, `enum`, `trait` items and `Type.method`.
 fn api_names(api: &str) -> Vec<String> {
     let mut out = vec![];
