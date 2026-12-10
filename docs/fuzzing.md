@@ -60,6 +60,23 @@ Everything is in `DIR/findings`: `findings.jsonl` (one line per mismatch, build 
    (`fuzz_found.rs` runs each on every backend that is available and compares), the generator seed is in the commit message,
    and the fix is made at the root cause in `selfhost/src` or `compiler/std`.
 
+## The always-copy oracle
+
+`siq run --always-copy` is the interpreter with uniqueness switched off. The normal interpreter hands a value over to a call
+or an update when the value is dead afterwards (`Kills` in `selfhost/src/interp.sq`), so a unique list, string or struct is
+changed in place; native code does the same with the counts of `rc.sq` and the moves of `ownership.sq`. With `--always-copy` no
+value is ever handed over: every argument, `let` and `mut` write-back leaves the old value alive in its frame, so every
+update finds its argument shared and works on a copy (the value semantics, with no optimisation under it). The program must
+print the same, with the same trap, as the normal interpreter and as native code: a difference is an update in place of a
+value that was shared (an alias that the count or the ownership analysis missed), or a liveness mistake of the interpreter.
+`Ref`, `Shared` and `Atomic` are not copied (they are shared on purpose).
+
+`run.py` has the backends `interp-copy` (optimizer on) and `interp-copy-noopt`; the oracle stays the normal interpreter, so
+`--backends interp-copy,interp-copy-noopt,native` compares all three. The small batch of `fuzz_diff` and the reduced bugs of
+`fuzz_found` run it too. What it covers: the blocks of `feat*.py` on copy-on-write, `mut` parameters, take and put of fields, and
+write-back order. What it does not: a bug that gives the same wrong answer with and without sharing (that needs an independent reference, 9.27),
+or a sharing bug that only the native runtime has and that no generated program reaches.
+
 ## What is not covered yet
 
 See the Log entry of this item in `docs/tasks.md` for the numbers of the last run and the list of what the generator does not
