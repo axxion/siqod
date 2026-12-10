@@ -123,6 +123,9 @@ CoTrap(Str,Int)
 // per template, line and operands.
 CoTrapV(Str,Int,List[TArg])
 CoCall(Int,List[Int],List[RtArg],Int,Int)
+// A call like `CoCall` (the operands travel as bits) that keeps every register the function allocates: the instruction is not a
+// call for the allocator (`builtin_kind`), so values stay in caller-saved registers across it (`save_live`).
+CoCallKeep(Int,List[Int],List[RtArg],Int,Int)
 // `List.setfld.K` that cannot be done in place (the list or the element is shared): the operands (list, index, field), the field, the
 // number of fields, the result, the drop function of the element and the jump back.
 CoSetFld(List[Int],Int,Int,Int,Int,Int)
@@ -765,6 +768,20 @@ _=>{}
 }
 if name.starts_with("List.fld"){
 return 0
+}
+// Out-of-line paths that keep every register (`save_live`): not calls for the allocator.
+if name.starts_with("List.setfld"){
+return 0
+}
+if name=="List.set"{
+match f.ty(args[0]){
+TBuiltin(_,a)=>{
+if not rc.is_heap(cx,a[0]){
+return 0
+}
+}
+_=>{}
+}
 }
 for n in["len","List.len","List.is_empty","Str.len","Array.oob","index","index_unchecked","math.sqrt","Ptr.null","Ptr.from_addr","Ptr.addr","Ptr.is_null","Ptr.read","Ptr.write","Ptr.offset"]{
 if name==n{
@@ -2267,6 +2284,14 @@ unique:List[Bool]
 lane_base:Int
 // A return before the prologue (`leaf_exit`): the entry block's branch then always takes its other side.
 leaf:Opt[LeafExit]
+// The caller-saved registers the function allocates (general and xmm) and whether a vector lives in an xmm register: what an out-of-line
+// path that is not a call for the allocator saves and restores around its call (`save_live`).
+keep_g:List[Int]
+keep_x:List[Int]
+keep_wide:Bool
+// The (list, index) pairs of the `index` operations of the block so far: the list value has this length for good, so a
+// `List.set` of the same pair needs no bounds check.
+checked:List[(Int,Int)]
 }
 // A path that returns before the prologue, with nothing saved (AArch64: the return address stays in
 // x30): the entry block only compares integers held in argument registers or constants, and one side of
@@ -2661,6 +2686,34 @@ for v in 0..nv{
 loc.push(al.loc[v])
 }
 self.loc=loc
+var keep_g:List[Int]=[]
+var keep_x:List[Int]=[]
+var keep_wide=false
+let caller=caller_saved(self.a.arm)
+for v in 0..al.loc.len(){
+match al.loc[v]{
+LocReg(r)=>{
+if caller.contains(r)and not keep_g.contains(r){
+keep_g.push(r)
+}
+}
+LocXmm(x)=>{
+if x<16 and not keep_x.contains(x){
+keep_x.push(x)
+}
+if v<nv{
+match class_of(f.ty(v)){
+some(ClsVec(_))=>keep_wide=true
+_=>{}
+}
+}
+}
+LocStack(_)=>{}
+}
+}
+self.keep_g=keep_g
+self.keep_x=keep_x
+self.keep_wide=keep_wide
 self.saved=al.saved
 self.saved_f=al.saved_f
 self.blocks=Map.new()
@@ -2986,6 +3039,15 @@ self.store(result,RAX)
 }
 self.a.jmp(back)
 }
+CoCallKeep(target,args,extra,result,back)=>{
+let kept=self.save_live()
+self.call_rt_gen(target,args,extra,true)
+self.restore_live(kept)
+if result>=0{
+self.store(result,RAX)
+}
+self.a.jmp(back)
+}
 CoSetFld(args,fk,n,result,drop,back)=>self.setfld_slow(args,fk,n,result,drop,back)
 CoDup(r,back)=>{
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(r,0),runtime.IMMORTAL_MIN)
@@ -3266,6 +3328,7 @@ l=k.0
 }
 CoTrapV(_,_,_)=>{}
 CoCall(_,_,_,_,_)=>{}
+CoCallKeep(_,_,_,_,_)=>{}
 CoSetFld(_,_,_,_,_,_)=>{}
 CoDup(_,_)=>{}
 }
@@ -3355,6 +3418,7 @@ self.trap_if(x64.CC_NE,overflow_text(t))
 }
 // -------------------------------------------------------- instructions
 fn block(mut self,b:Int,next:Int){
+self.checked=[]
 for v in self.f.blocks[b].insts{
 if self.elided[v]{
 continue
@@ -6607,19 +6671,30 @@ var drop:Opt[Int]=none
 if self.is_heap(elem){
 drop=some(self.drop_label(elem))
 }
-if not drop.is_some()and not self.is_float(args[2]){
-// A scalar element of a unique list, in range: store it in place.
+if not drop.is_some(){
+// A scalar element of a unique list, in range: store it in place (a float from its xmm register).
 let lr=self.src(args[0],RAX)
 let ir=self.src(args[1],RCX)
-let er=self.src(args[2],RDX)
 let slow=self.a.new_label()
 let back=self.a.new_label()
-self.cold.push((slow,Cold.CoCall(h.set,slice(args,0,3),[RtArg.RtImm(0),RtArg.RtFn(none)],v,back)))
+self.cold.push((slow,Cold.CoCallKeep(h.set,slice(args,0,3),[RtArg.RtImm(0),RtArg.RtFn(none)],v,back)))
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(lr,0),1)
 self.a.jcc(x64.CC_NE,slow)
+if not self.checked.contains((args[0],args[1])){
 self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))
 self.a.jcc(x64.CC_AE,slow)
+}
+if self.is_float(args[2]){
+var xr=self.xmm_of(args[2])
+if xr<0{
+self.fload(FSCRATCH,args[2])
+xr=FSCRATCH
+}
+self.a.movsd_store(x64.mem_indexed(lr,ir,8,24),xr)
+}else{
+let er=self.src(args[2],RDX)
 self.a.store(B64,x64.mem_indexed(lr,ir,8,24),er)
+}
 self.store(v,lr)
 self.a.bind(back)
 }else{
@@ -7237,6 +7312,7 @@ self.a.bind(back)
 // reference of the copy is given up because the list took its own.
 fn setfld_slow(mut self,args:List[Int],fk:Int,n:Int,result:Int,drop:Int,back:Int){
 let h=self.h
+let kept=self.save_live()
 self.into(RCX,args[0])
 self.into(RDX,args[1])
 self.into(R10,args[2])
@@ -7266,10 +7342,62 @@ self.a.call(h.set)
 self.a.load(B64,RCX,x64.mem_base(RSP,8))
 self.a.alu_mi(x64.ALU_SUB,B64,x64.mem_base(RCX,0),1)
 self.a.alu_ri(x64.ALU_ADD,B64,RSP,32)
+self.restore_live(kept)
 self.store(result,RAX)
 self.a.jmp(back)
 }
+// Save the caller-saved registers the function allocates below the stack pointer (a multiple of 16 bytes): the first thing an
+// out-of-line path does that calls although its instruction is not a call for the allocator. Returns the bytes taken.
+fn save_live(mut self)->Int{
+let step=if self.keep_wide{16}else{8}
+var bytes=self.keep_g.len()*8+self.keep_x.len()*step
+if bytes%16!=0{
+bytes+=8
+}
+if bytes==0{
+return 0
+}
+self.a.alu_ri(x64.ALU_SUB,B64,RSP,bytes)
+var at=0
+for r in self.keep_g{
+self.a.store(B64,x64.mem_base(RSP,at),r)
+at+=8
+}
+for x in self.keep_x{
+if self.keep_wide{
+self.a.movdqu_store(x64.mem_base(RSP,at),x)
+}else{
+self.a.movsd_store(x64.mem_base(RSP,at),x)
+}
+at+=step
+}
+bytes
+}
+// Put them back (rax, the result, is not one of them).
+fn restore_live(mut self,bytes:Int){
+if bytes==0{
+return
+}
+let step=if self.keep_wide{16}else{8}
+var at=0
+for r in self.keep_g{
+self.a.load(B64,r,x64.mem_base(RSP,at))
+at+=8
+}
+for x in self.keep_x{
+if self.keep_wide{
+self.a.movdqu_load(x,x64.mem_base(RSP,at))
+}else{
+self.a.movsd_load(x,x64.mem_base(RSP,at))
+}
+at+=step
+}
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,bytes)
+}
 fn index_list(mut self,v:Int,args:List[Int],check:Bool){
+if types.buf_elem(self.f.ty(args[0])).is_none()and is_list_ty(self.f.ty(args[0])){
+self.checked.push((args[0],args[1]))
+}
 let lr=self.src(args[0],RCX)
 let ir=self.src(args[1],RAX)
 if check{
@@ -7281,8 +7409,13 @@ match types.buf_elem(self.f.ty(args[0])){
 some(et)=>{
 let at=x64.mem_indexed(lr,ir,types.buf_elem_size(et).unwrap_or(8),16)
 if is_float_ty(et){
+let xr=self.xmm_of(v)
+if xr>=0{
+self.load_scalar(et,at,RAX,xr)
+}else{
 self.load_scalar(et,at,RAX,FSCRATCH)
 self.fstore(v,FSCRATCH)
+}
 }else{
 let w=self.dest(v)
 self.load_scalar(et,at,w,FSCRATCH)
@@ -7291,6 +7424,18 @@ self.store(v,w)
 return
 }
 none=>{}
+}
+if self.is_float(v){
+// A float element goes straight into an xmm register.
+let at=x64.mem_indexed(lr,ir,8,24)
+let xr=self.xmm_of(v)
+if xr>=0{
+self.a.movsd_load(xr,at)
+}else{
+self.a.movsd_load(FSCRATCH,at)
+self.fstore(v,FSCRATCH)
+}
+return
 }
 let w=self.dest(v)
 self.a.load(B64,w,x64.mem_indexed(lr,ir,8,24))
@@ -9074,7 +9219,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none}
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,checked:[]}
 return g
 }
 pub const TARGET_LINUX=0
