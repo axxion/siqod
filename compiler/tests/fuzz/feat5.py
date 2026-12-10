@@ -49,7 +49,8 @@ def _b_own(g):
     g.w("}")
     g.w('print("{m.show()}")')
     g.w("let o: Opt[Int] = if cnt > 3 { some(cnt) } else { none }")
-    g.w('print("{o.map_owned(|own n| n + 1).show()} {o.map(|n| n * 2).show()}")')
+    g.w("let o2 = o.map(|n| n * 2).show()")
+    g.w('print("{o.map_owned(|own n| n + 1).show()} {o2}")')
     g.w("let sh = Shared.new([1, 2])")
     g.w("sh.lock(|mut v| v.push(3))")
     g.w("sh.update_owned(|own v| { v.push(4)\n v })")
@@ -190,7 +191,7 @@ def _b_layout(g):
     def val(t, i):
         return {'U8': f"(({i} * 37) & 255).to[U8]()", 'I16': f"(({i} * 311) % 32000 - 16000).to[I16]()", 'Float': f"{i}.to[Float]() * 0.75 - 2.0",
                 'Bool': f"{i} % 3 == 0", 'U32': f"(({i} * 100003) % 4000000000).to[U32]()", 'F32': f"{i}.to[F32]() / 3.0", 'I8': f"(({i} * 13) % 200 - 100).to[I8]()",
-                'Char': f"Char.from_code(97 + ({i} % 26))", 'Str': f'"s{{{i}}}é"', 'U64': f"(({i} * 1000003) * 4294967297).to[U64]()" if False else f"{i}.to[U64]() * 4611686018427387905", 'I32': f"(({i} * 7919) % 2000000000 - 1000000000).to[I32]()",
+                'Char': f"Char.from_code(97 + ({i} % 26))", 'Str': f'"s{{{i}}}é"', 'U64': f"(({i} * 1000003) * 4294967297).to[U64]()" if False else f"{i}.to[U64]().wrap_mul(4611686018427387905)", 'I32': f"(({i} * 7919) % 2000000000 - 1000000000).to[I32]()",
                 'U16': f"(({i} * 4099) % 65536).to[U16]()"}[t]
     g.defs.append(f"fn {mk}(i: Int) -> {name} {{\n  {name} {{ " + ", ".join(f"{n}: {val(t, 'i')}" for n, t in ft) + " }\n}")
     xs = g.fresh('ly')
