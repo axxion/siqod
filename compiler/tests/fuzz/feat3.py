@@ -358,7 +358,9 @@ def _b_alias(g):
 
 def b_alias(g):
     g.w("if true {")
+    g.push_scope()
     g.ind += 1
     _b_alias(g)
     g.ind -= 1
+    g.pop_scope()
     g.w("}")

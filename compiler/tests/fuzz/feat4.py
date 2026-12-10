@@ -448,3 +448,132 @@ def b_lib(g):
         g.w('    print("{xs.show()} {rand.choice(xs).show()} {rand.bytes(4).show()}")')
         g.w("  }")
         g.w("}")
+
+
+def _b_constgen(g):
+    """Types that take a whole number (`siq topic constgen`): widths in the type, arithmetic on them, conversions between instances."""
+    r = g.r
+    name = uid(g, 'Bt')
+    g.defs.append(
+        f"@derive(Eq, Show, Clone)\nstruct {name}[const W: Int] {{\n  v: Int\n}}\n"
+        f"impl[const W: Int] {name}[W] {{\n"
+        f"  fn of(x: Int) -> {name}[W] where W >= 1, W <= 62 {{\n    {name} {{ v: x & ((1 << W) - 1) }}\n  }}\n"
+        f"  fn width(self) -> Int {{\n    W\n  }}\n"
+        f"  fn add(self, o: {name}[W]) -> {name}[W] {{\n    {name} {{ v: (self.v + o.v) & ((1 << W) - 1) }}\n  }}\n"
+        f"  fn mul(self, o: {name}[W]) -> {name}[W] {{\n    {name} {{ v: (self.v * o.v) & ((1 << W) - 1) }}\n  }}\n"
+        f"  fn neg(self) -> {name}[W] {{\n    {name} {{ v: (0 - self.v) & ((1 << W) - 1) }}\n  }}\n"
+        f"  fn zext[const V: Int](self) -> {name}[V] where V >= W {{\n    {name} {{ v: self.v }}\n  }}\n"
+        f"  fn cat[const M: Int](self, lo: {name}[M]) -> {name}[W + M] {{\n    {name} {{ v: (self.v << M) | lo.v }}\n  }}\n"
+        f"  fn top(self) -> Int {{\n    (self.v >> (W - 1)) & 1\n  }}\n"
+        f"}}\n"
+        f"fn {name.lower()}sum[const N: Int](x: {name}[N], y: {name}[N]) -> Int {{\n  x.add(y).v + N\n}}")
+    w1, w2 = g.pick([1, 3, 4, 8, 12, 16, 24]), g.pick([2, 5, 7, 9, 20])
+    g.w(f"let ba: {name}[{w1}] = {name}.of({g.iexp('Int', 2)})")
+    g.w(f"let bb: {name}[{w1}] = {name}.of({g.iexp('Int', 2)})")
+    g.w(f"let bc: {name}[{w2}] = {name}.of({g.iexp('Int', 2)})")
+    g.w(f'print("{{ba.show()}} {{bb.show()}} {{bc.show()}} {{ba.add(bb).show()}} {{ba.mul(bb).show()}} {{ba.neg().show()}} {{ba.top()}} {{ba.width()}} {{bc.width()}}")')
+    g.w(f"let bd = ba.cat(bc)")
+    g.w(f'print("{{bd.v}} {{bd.width()}} {{ba.zext[{w1 + 5}]().show()}} {{ba.zext[{w1 + 5}]().width()}} {{{name.lower()}sum(ba, bb)}}")')
+    g.w(f'print("{{ba == bb}} {{ba == ba.zext[{w1}]()}}")')
+
+
+def _b_closure2(g):
+    """Closures that keep state, that are stored in structs and lists, returned from functions, and passed down."""
+    r = g.r
+    mk = uid(g, 'mkc')
+    g.defs.append(f"fn {mk}(start: Int, step: Int) -> || -> Int {{\n  let n = Shared.new(start)\n  || n.modify(|v| (v.wrap_add(step), v.wrap_add(step)))\n}}")
+    st = uid(g, 'Cl')
+    g.defs.append(f"struct {st} {{\n  f: |Int| -> Int\n  name: Str\n}}")
+    comp = uid(g, 'comp')
+    g.defs.append(f"fn {comp}(f: |Int| -> Int, g: |Int| -> Int) -> |Int| -> Int {{\n  |x| g(f(x))\n}}")
+    k1, k2 = g.pick([2, 3, 7]), g.pick([1, 5, 11])
+    g.w(f"var cl1 = {mk}({g.int_lit('Int')}, {k1})")
+    g.w('print("{cl1()} {cl1()} {cl1()}")')
+    g.w(f"var cl2 = {mk}(0, {k2})")
+    g.w('print("{cl2()} {cl1()} {cl2()}")')
+    g.w(f"let ks = {g.iexp('Int', 2)}")
+    g.w(f"let fs = [{st} {{ f: |x| x.wrap_add(ks), name: \"add\" }}, {st} {{ f: |x| x.wrap_mul({k1}), name: \"mul\" }}, {st} {{ f: |x| x ^ ks, name: \"xor\" }}]")
+    g.w("var acc = 1")
+    g.w("for c in fs {")
+    g.w("  acc = (c.f)(acc)")
+    g.w('  print("{c.name} {acc}")')
+    g.w("}")
+    g.w(f"let both = {comp}(fs[0].f, fs[1].f)")
+    g.w('print("{both(3)} {both(-3)} {(' + comp + '(both, both))(1)}")')
+    g.w("var total = 0")
+    g.w("[1, 2, 3].for_each(|x| total += x * x)")
+    g.w("let evens = (0..20).filter(|x| x % 2 == 0).map(|x| x * x).fold(0, |a, x| a + x)")
+    g.w('print("{total} {evens}")')
+
+
+def b_closure2(g):
+    g.w("if true {")
+    g.push_scope()
+    g.ind += 1
+    _b_closure2(g)
+    g.ind -= 1
+    g.pop_scope()
+    g.w("}")
+
+
+def _b_floatkeys(g):
+    """Float keys: the total order puts -0.0 before 0.0 and a NaN last and equal to a NaN."""
+    g.w("var fm: Map[Float, Int] = Map.new()")
+    g.w("var fs: Set[Float] = Set.new()")
+    g.w("let nanv = 0.0 / 0.0")
+    g.w("let ks = [1.5, -0.0, 0.0, nanv, 1.0 / 0.0, -1.0 / 0.0, 2.5, -0.0, nanv, 5e-324, -5e-324]")
+    g.w("for i in 0..ks.len() {")
+    g.w("  fm[ks[i]] += i + 1")
+    g.w("  fs.insert(ks[i])")
+    g.w("}")
+    g.w('print("{fm.show()} {fs.show()} {fm.len()} {fs.len()} {fm.get(nanv).show()} {fm.get(0.0).show()} {fm.get(-0.0).show()}")')
+    g.w('print("{ks.sorted().show()} {ks.max().show()} {ks.min().show()} {ks.unique().show()} {ks.counts().show()}")')
+    g.w('print("{ks.sort_by(|x| x).show()} {ks.index_of(nanv).show()} {ks.contains(nanv)} {ks.reversed().sorted() == ks.sorted()}")')
+    g.w("var tl: List[(Float, Int)] = []")
+    g.w("for i in 0..ks.len() {")
+    g.w("  tl.push((ks[i], i))")
+    g.w("}")
+    g.w('print("{tl.sorted().show()} {tl.max().show()}")')
+
+
+PARSE_STRS = ['""', '" "', '"0"', '"-0"', '"+0"', '"007"', '"1_000"', '"0x1f"', '"0b11"', '"1e3"', '"1.5"', '".5"', '"5."', '"-.5e-2"', '"inf"', '"-inf"', '"NaN"', '"nan"',
+              '"1e400"', '"1e-400"', '"9223372036854775807"', '"9223372036854775808"', '"-9223372036854775808"', '"-9223372036854775809"', '"18446744073709551616"', '"12abc"',
+              '" 12"', '"12 "', '"٣"', '"１２"', '"1,5"', '"--1"', '"0.1e1"', '"4.9e-324"', '"1.7976931348623157e308"', '"1.7976931348623159e308"', '"0.30000000000000004"']
+
+
+def _b_parse(g):
+    """Parsing of numbers from tricky texts: the same Some/None and the same values everywhere."""
+    xs = g.r.sample(PARSE_STRS, 12)
+    g.w(f"for s in [{', '.join(xs)}] {{")
+    g.w('  print("{s} {s.parse_int().show()} {s.parse_float().show()} {s.int_or(-1)} {s.float_or(-1.5)}")')
+    g.w("}")
+
+
+def b_constgen(g):
+    g.w("if true {")
+    g.push_scope()
+    g.ind += 1
+    _b_constgen(g)
+    g.ind -= 1
+    g.pop_scope()
+    g.w("}")
+
+
+def b_floatkeys(g):
+    g.w("if true {")
+    g.push_scope()
+    g.ind += 1
+    _b_floatkeys(g)
+    g.ind -= 1
+    g.pop_scope()
+    g.w("}")
+
+
+def b_parse(g):
+    g.w("if true {")
+    g.push_scope()
+    g.ind += 1
+    _b_parse(g)
+    g.ind -= 1
+    g.pop_scope()
+    g.w("}")
