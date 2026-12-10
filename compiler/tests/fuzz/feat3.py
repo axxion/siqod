@@ -202,3 +202,163 @@ def b_loops(g):
             g.w(f"}}")
             g.w(f"{xs}.push({xs}[0])")
     g.w(f'print("{{{xs}.show()}}")')
+
+
+def _opaque_pair(g, n):
+    """Two indices into a list of length n that the compiler cannot know: sometimes equal, sometimes not."""
+    ln = g.fresh('ln')
+    g.w(f"let {ln}: Int = arg(0).len()")
+    i, j = g.fresh('ai'), g.fresh('aj')
+    g.w(f"let {i}: Int = {ln} % {n}")
+    d = g.pick([0, 0, n, 1, 2, n - 1, 2 * n])
+    g.w(f"let {j}: Int = ({ln} + {d}) % {n}")
+    return i, j
+
+
+def _b_alias(g):
+    """Stores through computed places that may or may not be the place that is read next (CSE, store forwarding and bounds proofs must not assume)."""
+    r = g.r
+    n = g.pick([2, 3, 5, 8])
+    t = g.pick(num_types(g))
+    isf = t in G.FLOATS
+    i, j = _opaque_pair(g, n)
+    A, B, C = g.lit_of(t), g.lit_of(t), g.lit_of(t)
+    form = g.pick(['list', 'list', 'struct', 'grid', 'buf', 'array', 'selfop', 'tuple', 'loop', 'bytes', 'cow', 'strself', 'fields'])
+    xs = g.fresh('al')
+    if form == 'list':
+        g.w(f"var {xs}: List[{t}] = [{', '.join(g.lit_of(t) for _ in range(n))}]")
+        g.w(f"{xs}[{i}] = {A}")
+        g.w(f"let a = {xs}[{i}]")
+        g.w(f"{xs}[{j}] = {B}")
+        g.w(f"let b = {xs}[{i}]")
+        g.w(f"let c = {xs}[{j}]")
+        g.w(f"{xs}[{i}] = {xs}[{j}]")
+        g.w(f"{xs}[{j}] = {C}")
+        g.w(f'print("{{a}} {{b}} {{c}} {{{xs}[{i}]}} {{{xs}.show()}}")')
+    elif form == 'struct':
+        st = uid(g, 'Al')
+        g.defs.append(f"@derive(Eq, Show, Clone)\nstruct {st} {{\n  x: {t}\n  y: {t}\n  n: Int\n}}")
+        g.w(f"var {xs}: List[{st}] = []")
+        g.w(f"for q in 0..{n} {{")
+        g.w(f"  {xs}.push({st} {{ x: {A}, y: {B}, n: q }})")
+        g.w("}")
+        g.w(f"{xs}[{i}].x = {C}")
+        g.w(f"let a = {xs}[{i}].x")
+        g.w(f"{xs}[{j}].x = {A}")
+        g.w(f"let b = {xs}[{i}].x")
+        g.w(f"{xs}[{j}].n += 1")
+        g.w(f"let c = {xs}[{i}].n")
+        g.w(f"let keep = {xs}[{i}]")
+        g.w(f"{xs}[{j}].y = {C}")
+        g.w(f'print("{{a}} {{b}} {{c}} {{keep.show()}} {{{xs}[{i}].show()}}")')
+    elif form == 'grid':
+        g.w(f"var {xs}: List[List[{t}]] = []")
+        g.w(f"for q in 0..{n} {{")
+        g.w(f"  {xs}.push([{A}, {B}, {C}])")
+        g.w("}")
+        g.w(f"{xs}[0] = {xs}[{j}]")
+        g.w(f"{xs}[{i}][1] = {B}")
+        g.w(f"let a = {xs}[{j}][1]")
+        g.w(f"{xs}[0][2] = {A}")
+        g.w(f"let b = {xs}[{i}][2]")
+        g.w(f'print("{{a}} {{b}} {{{xs}.show()}}")')
+    elif form == 'buf' and t not in ('Str',):
+        bt = g.pick(['U8', 'I16', 'U32', 'F32', 'Float']) if True else t
+        bl = G.lit  # literals of the buffer's type
+        la, lb = (g.float_lit(bt), g.float_lit(bt)) if bt in G.FLOATS else (g.int_lit(bt), g.int_lit(bt))
+        g.w(f"var {xs}: Buf[{bt}] = Buf.new({n})")
+        g.w(f"{xs}[{i}] = {la}")
+        g.w(f"let a = {xs}[{i}]")
+        g.w(f"{xs}[{j}] = {lb}")
+        g.w(f"let b = {xs}[{i}]")
+        g.w(f'print("{{a}} {{b}} {{{xs}.to_bytes().show()}}")')
+    elif form == 'bytes':
+        g.w(f"var {xs}: Buf[U8] = Buf.new({n})")
+        g.w(f"{xs}[{i}] = 7")
+        g.w(f"let bs = {xs}.to_bytes()")
+        g.w(f"{xs}[{j}] = 9")
+        g.w(f'print("{{bs.show()}} {{{xs}.to_bytes().show()}} {{bs[{i}]}} {{{xs}[{i}]}}")')
+    elif form == 'array':
+        g.w(f"var {xs}: Array[{t}, {n}] = Array.fill({A})")
+        g.w(f"{xs}[{i}] = {B}")
+        g.w(f"let cp = {xs}")
+        g.w(f"{xs}[{j}] = {C}")
+        g.w(f'print("{{{xs}.to_list().show()}} {{cp.to_list().show()}} {{{xs}[{i}]}}")')
+    elif form == 'selfop':
+        g.w(f"var {xs}: List[{t}] = [{', '.join(g.lit_of(t) for _ in range(n))}]")
+        k = g.pick(['+', 'ins', 'push', 'rem', 'cat'])
+        if k == '+':
+            g.w(f"{xs} = {xs} + {xs}")
+        elif k == 'ins':
+            g.w(f"{xs}.insert({i}, {xs}[{j}])")
+        elif k == 'push':
+            g.w(f"{xs}.push({xs}[{xs}.len() - 1])")
+            g.w(f"{xs}.push({xs}[{i}])")
+        elif k == 'rem':
+            g.w(f"let gone = {xs}.remove({i})")
+            g.w(f"{xs}.push(gone)")
+        else:
+            g.w(f"{xs} = {xs}[0..{n // 2 + 1}] + {xs}[{n // 2}..{n}] + {xs}")
+        g.w(f'print("{{{xs}.show()}} {{{xs}.len()}}")')
+    elif form == 'tuple':
+        g.w(f"var {xs}: List[{t}] = [{', '.join(g.lit_of(t) for _ in range(n))}]")
+        g.w(f"({xs}[{i}], {xs}[{j}]) = ({xs}[{j}], {xs}[{i}])")
+        g.w(f'print("{{{xs}.show()}}")')
+        if isf:
+            g.w(f"({xs}[{i}], {xs}[{j}]) = ({xs}[{j}] + 1.0, {xs}[{i}] * 2.0)")
+            g.w(f"{xs}[{i}] += {xs}[{j}]")
+        else:
+            g.w(f"({xs}[{i}], {xs}[{j}]) = ({xs}[{j}].wrap_add(1), {xs}[{i}].wrap_mul(2))")
+            g.w(f"{xs}[{i}] = {xs}[{i}] ^ {xs}[{j}]")
+        g.w(f'print("{{{xs}.show()}}")')
+    elif form == 'loop':
+        g.w(f"var {xs}: List[{t}] = [{', '.join(g.from_i_lit(t, q) if False else g.lit_of(t) for q in range(n))}]")
+        k1, k2 = g.pick([1, 2, 3, 5]), g.pick([0, 1, 2, 4])
+        g.w(f"for q in 0..{n * 2} {{")
+        e = f"{xs}[(q * {k1} + {k2}) % {n}]"
+        w_ = f"{xs}[(q * {k2 + 1}) % {n}]"
+        if isf:
+            g.w(f"  {w_} = {e} * 0.5 + {w_}")
+        else:
+            g.w(f"  {w_} = {e}.wrap_add({w_}.rotate_left(1))")
+        g.w("}")
+        g.w(f'print("{{{xs}.show()}}")')
+    elif form == 'cow':
+        g.w(f"var {xs}: List[{t}] = [{', '.join(g.lit_of(t) for _ in range(n))}]")
+        g.w(f"let first = {xs}")
+        g.w(f"var second = {xs}")
+        g.w(f"{xs}[{i}] = {A}")
+        g.w(f"second[{j}] = {B}")
+        g.w(f"let third = second")
+        g.w(f"second[{i}] = {C}")
+        g.w(f'print("{{first.show()}} {{{xs}.show()}} {{second.show()}} {{third.show()}}")')
+    elif form == 'strself':
+        g.w(f"var {xs}: Str = {g.str_lit()}")
+        g.w(f"let before = {xs}")
+        g.w(f"{xs} += {xs}")
+        g.w(f"{xs} = {xs} + {xs}[0..{xs}.len() / 2]")
+        g.w(f"{xs} += \"{{{xs}.len()}}\"")
+        g.w(f"if {xs}.len() > 50 {{")
+        g.w(f"  {xs} = {xs}[0..50]")
+        g.w("}")
+        g.w(f'print("{{before}} {{{xs}}}")')
+    else:
+        # two fields of one struct changed through a copy and through the original
+        st = uid(g, 'Fl')
+        g.defs.append(f"@derive(Eq, Show, Clone)\nstruct {st} {{\n  a: {t}\n  b: {t}\n  s: Str\n}}")
+        g.w(f"var {xs} = {st} {{ a: {A}, b: {B}, s: \"x\" }}")
+        g.w(f"var other = {xs}")
+        g.w(f"{xs}.a = {xs}.b")
+        g.w(f"other.s += {xs}.s")
+        g.w(f"{xs}.s += \"y\"")
+        g.w(f"let snap = {xs}")
+        g.w(f"{xs}.b = {C}")
+        g.w(f'print("{{{xs}.show()}} {{other.show()}} {{snap.show()}}")')
+
+
+def b_alias(g):
+    g.w("if true {")
+    g.ind += 1
+    _b_alias(g)
+    g.ind -= 1
+    g.w("}")

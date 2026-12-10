@@ -305,3 +305,146 @@ def b_comptime(g):
         else:
             cond = f"{cn} == {nm}({va}, {vb}, {vn}) and {cn} == {f}({va}, {vb})"
         check(g, cond, f"comptime {t}")
+
+
+CODES = [0x41, 0x7A, 0x20, 0x30, 0xE9, 0xC0, 0xDF, 0x3A9, 0x3C9, 0x416, 0x65E5, 0x1F600, 0x10FFFF, 0xD7FF, 0xE000, 0x7F, 0x80, 0xFF, 0x100, 0x130, 0x2028]
+
+
+def b_chars(g):
+    """Characters: the code, the classes, the case, the text and the UTF-8 length of characters across the planes."""
+    r = g.r
+    cs = r.sample(CODES, 6)
+    i = g.fresh('i')
+    g.w(f"for code in [{', '.join(str(c) for c in cs)}] {{")
+    g.w("  let c = Char.from_code(code)")
+    g.w('  print("{code} {c} {c.code()} {c.is_alpha()} {c.is_digit()} {c.is_space()} {c.is_upper()} {c.is_lower()} {c.upper()} {c.lower()} {c.swapcase()}")')
+    g.w('  print("{"{c}".len()} {"{c}".to_bytes().len()} {"{c}".to_bytes().show()} {Char.try_from_code(code).show()}")')
+    g.w('  print("{c < \'a\'} {c == c.upper()} {(c.code() & 255)} {"{c}{c}".rev()}")')
+    g.w("}")
+    g.w('print("{Char.try_from_code(1114112).show()} {Char.try_from_code(55296).show()} {Char.try_from_code(-1).show()}")')
+    g.w('print("{\'7\'.digit()} {\'a\'.is_alpha()}")')
+
+
+def b_builtins(g):
+    """`min`, `max`, `abs`, `gcd`, `pow` and the integer methods that go with them, on values at the edges."""
+    r = g.r
+    a, b = g.fresh('ba'), g.fresh('bb')
+    g.w(f"let {a}: Int = {g.iexp('Int', 2)}")
+    g.w(f"let {b}: Int = {g.iexp('Int', 2)}")
+    g.w(f'print("{{min({a}, {b})}} {{max({a}, {b})}} {{{a}.min({b})}} {{{a}.max({b})}}")')
+    g.w(f"if {a} > -9223372036854775807 {{")
+    g.w(f'  print("{{abs({a})}} {{{a}.abs()}}")')
+    g.w("}")
+    g.w(f"if {a} > -9223372036854775807 and {b} > -9223372036854775807 {{")
+    g.w(f'  print("{{gcd({a}, {b})}} {{{a}.gcd({b})}}")')
+    g.w("}")
+    g.w(f"let sm: Int = {a} % 11")
+    g.w(f'print("{{pow(sm, 5)}} {{sm.pow(3)}} {{sm ** 2}} {{2 ** ({b} & 62)}} {{(-2) ** ({b} & 63 & 1 | 62)}}")')
+    g.w(f'print("{{{a}.digits().len()}} {{{a}.radix(2).len()}} {{{a}.radix(36)}} {{(-{a} / 3).show()}}")') if False else None
+    g.w(f"if {a} > -9223372036854775807 {{")
+    g.w(f'  print("{{{a}.digits().show()}} {{{a}.radix(36)}} {{{a}.hex()}}")')
+    g.w("}")
+    g.w(f'print("{{math.clamp({a}, -100, 100)}} {{math.min({a}, {b})}} {{math.max({a}, {b})}}")')
+    t = g.pick([x for x in g.types if x in G.FLOATS] or ['Float'])
+    if t in g.types:
+        fa, fb = g.fresh('bf'), g.fresh('bg')
+        g.w(f"let {fa}: {t} = {g.fexp(t, 2)}")
+        g.w(f"let {fb}: {t} = {g.fexp(t, 2)}")
+        g.w(f'print("{{math.min({fa}, {fb})}} {{math.max({fa}, {fb})}} {{math.clamp({fa}, -1.0, 1.0)}} {{{fa}.min({fb})}} {{{fa}.max({fb})}}")')
+        if t == 'Float':
+            g.w(f'print("{{{fa}.powf({fb})}} {{math.hypot({fa}, {fb})}} {{{fa}.atan2({fb})}} {{math.copysign({fa}, {fb})}} {{math.fmod({fa}, {fb})}} {{{fa} % {fb}}}")')
+            g.w(f'print("{{math.round_half_even({fa})}} {{math.signum({fa})}} {{math.is_finite({fa})}} {{math.is_inf({fa})}} {{math.fract({fa})}} {{math.trunc({fa})}}")')
+
+
+def _digits(g, n):
+    d = ''.join(str(g.r.randrange(10)) for _ in range(n))
+    d = d.lstrip('0') or '0'
+    return ('-' if g.chance(0.3) and d != '0' else '') + d
+
+
+def b_lib(g):
+    """Library code run as a workload (big numbers, compression, hashes, base64, the seeded generator), with laws that must hold."""
+    r = g.r
+    k = g.pick(['bigint', 'bigint', 'compress', 'hash', 'base64', 'rand', 'bigint2'])
+    if k in ('bigint', 'bigint2'):
+        g.w("if true {")
+        a, b = _digits(g, g.pick([1, 5, 19, 20, 40, 100])), _digits(g, g.pick([1, 5, 19, 20, 40, 100]))
+        g.w(f'  let x = bigint.parse("{a}").unwrap()')
+        g.w(f'  let y = bigint.parse("{b}").unwrap()')
+        g.w('  print("{x} {y} {x + y} {x - y} {x * y}")')
+        for cond, what in [("x * y == y * x", "mul comm"), ("x + y - y == x", "add sub"), ("(x + y) * (x - y) == x * x - y * y", "square diff"),
+                           ("x.pow(3) == x * x * x", "pow"), ("x.shl(13).shr(13) == x", "shl shr"), ("bigint.parse_hex(x.hex()).unwrap() == x or x.is_neg()", "hex"),
+                           ("bigint.parse(x.radix(10)).unwrap() == x", "radix"), ("bigint.parse_radix(x.radix(7), 7).unwrap() == x", "radix7"),
+                           ("x.gcd(y) == y.gcd(x)", "gcd"), ("x.abs().isqrt() * x.abs().isqrt() <= x.abs()", "isqrt"),
+                           ("x.bit_and(y).bit_or(x.bit_xor(y)) == x.bit_or(y)", "bits")]:
+            g.w(f"  if not ({cond}) {{")
+            g.w(f'    print("CHECKFAIL bigint {what}")')
+            g.w("  }")
+        g.w("  if not y.is_zero() {")
+        g.w("    let (q, m) = x.divmod(y)")
+        g.w("    if q * y + m != x {")
+        g.w('      print("CHECKFAIL bigint divmod")')
+        g.w("    }")
+        g.w('    print("{q} {m} {x.divmod_floor(y).0} {x.mod_floor(y)}")')
+        g.w("  }")
+        g.w('  print("{x.bits()} {x.sign()} {x.count_ones()} {x.trailing_zeros()} {x.to_int().show()} {x.hex()} {x.abs().isqrt()} {x.bit_not()}")')
+        if k == 'bigint2':
+            g.w('  let m = bigint.parse("1000000007").unwrap()')
+            g.w('  print("{x.modpow(bigint.of(65537), m)} {x.modinv(m).show()} {x.lcm(y)}")')
+        g.w("}")
+    elif k == 'compress':
+        n = g.pick([0, 1, 7, 100, 1000, 5000])
+        step = g.pick([1, 3, 7, 251])
+        mod = g.pick([2, 5, 17, 256])
+        g.w("if true {")
+        g.w(f"  let raw = Bytes.of((0..{n}).map(|i| (i * {step} / 3 + i % 7) % {mod}))")
+        for fn_, un in [("gzip", "gunzip"), ("deflate", "inflate"), ("zlib", "unzlib")]:
+            g.w(f"  let c_{fn_} = compress.{fn_}(raw)")
+            g.w(f'  print("{fn_} {{c_{fn_}.len()}} {{hash.crc32_bytes(c_{fn_})}} {{hash.xxh64_bytes(c_{fn_}, 7)}}")')
+            g.w(f"  match compress.{un}(c_{fn_}) {{")
+            g.w("    ok(back) => {")
+            g.w("      if back != raw {")
+            g.w(f'        print("CHECKFAIL {fn_} roundtrip")')
+            g.w("      }")
+            g.w("    }")
+            g.w('    err(e) => print("CHECKFAIL decode error")')
+            g.w("  }")
+        g.w('  print("{compress.adler32(raw)} {hash.crc32_bytes(raw)}")')
+        g.w("}")
+    elif k == 'hash':
+        n = g.pick([0, 1, 3, 55, 56, 64, 100, 1000])
+        g.w("if true {")
+        g.w(f"  let raw = Bytes.of((0..{n}).map(|i| (i * 131 + {g.pick([0, 5, 77])}) % 256))")
+        g.w('  print("{hash.hex(hash.sha256_bytes(raw).to_list())} {hash.crc32_bytes(raw)} {hash.xxh64_bytes(raw, 0)} {hash.xxh64_bytes(raw, 12345)}")')
+        g.w('  print("{hash.sha256("abc")} {hash.crc32("héllo")} {hash.fnv("héllo")} {hash.xxh64("héllo")}")')
+        g.w("  var h = hash.Xxh64.new(9)")
+        g.w("  h.update(raw, 0, raw.len() / 2)")
+        g.w("  h.update(raw, raw.len() / 2, raw.len())")
+        g.w("  if h.digest() != hash.xxh64_bytes(raw, 9) {")
+        g.w('    print("CHECKFAIL xxh64 streaming")')
+        g.w("  }")
+        g.w("}")
+    elif k == 'base64':
+        n = g.pick([0, 1, 2, 3, 4, 5, 30, 257])
+        g.w("if true {")
+        g.w(f"  let raw = Bytes.of((0..{n}).map(|i| (i * 53 + 7) % 256))")
+        g.w("  let e = base64.encode_bytes(raw, false)")
+        g.w("  let u = base64.encode_bytes(raw, true)")
+        g.w('  print("{e} {u}")')
+        g.w("  if base64.decode_bytes(e).unwrap() != raw or base64.decode_bytes(u).unwrap() != raw {")
+        g.w('    print("CHECKFAIL base64 roundtrip")')
+        g.w("  }")
+        g.w('  print("{base64.encode("héllo wörld")} {base64.decode("aGk=").show()} {base64.decode("!!").is_err()}")')
+        g.w("}")
+    else:
+        seed = g.int_lit('Int')
+        g.w("if true {")
+        g.w(f"  var s = rand.seeded({seed})")
+        g.w('  print("{s.bytes(8).show()} {s.bytes(3).show()}")')
+        g.w(f"  with rand = rand.seeded({seed}) {{")
+        g.w('    print("{rand.int(0, 1000)} {rand.int(-5, 5)} {rand.below(10)} {rand.float()} {rand.hex(4)} {rand.token(6)}")')
+        g.w("    var xs = [1, 2, 3, 4, 5, 6, 7, 8]")
+        g.w("    rand.shuffle(mut xs)")
+        g.w('    print("{xs.show()} {rand.choice(xs).show()} {rand.bytes(4).show()}")')
+        g.w("  }")
+        g.w("}")

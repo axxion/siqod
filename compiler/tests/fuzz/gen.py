@@ -182,7 +182,7 @@ class Gen:
             return self.leaf(t, recv)
         w = BITS[t]
         k = self.pick(['wadd', 'wsub', 'wmul', 'and', 'or', 'xor', 'not', 'shl', 'shr', 'rot', 'swap', 'rev', 'pc', 'div', 'mod',
-                       'divlit', 'modlit', 'cond', 'conv', 'conv', 'flt', 'len', 'bits', 'neg', 'cmpint', 'rec', 'sat'])
+                       'divlit', 'modlit', 'cond', 'conv', 'conv', 'flt', 'len', 'bits', 'neg', 'cmpint', 'rec', 'sat', 'rawadd', 'rawsub', 'rawmul', 'rawadd', 'rawsub', 'rawmul', 'rawpow'])
         a = lambda: self.iexp(t, d - 1, True)
         b = lambda: self.iexp(t, d - 1)
         if k == 'wadd':
@@ -255,6 +255,36 @@ class Gen:
             return f"{self.lit_of(t)}.wrap_sub({a()})" if False else self.leaf(t, recv)
         if k == 'cmpint':
             return f"(if {a()} < {b()} {{ {b()} }} else {{ {a()} }})"
+        if k in ('rawadd', 'rawsub', 'rawmul', 'rawpow'):
+            # the checked operator itself (`+ - *` trap on overflow), where a test shows that it does not overflow
+            x, y = self.leaf(t, True), self.leaf(t, True)
+            hi, lo = tmax(t), tmin(t)
+            if k == 'rawadd':
+                if signed(t):
+                    g = f"(({y} >= 0 and {x} <= {lit(t, hi)} - {y}) or ({y} < 0 and {x} >= {lit(t, lo)} - {y}))"
+                else:
+                    g = f"{y} <= {lit(t, hi)} - {x}"
+                return f"(if {g} {{ {x} + {y} }} else {{ {x} }})"
+            if k == 'rawsub':
+                if signed(t):
+                    g = f"(({y} >= 0 and {x} >= {lit(t, lo)} + {y}) or ({y} < 0 and {x} <= {lit(t, hi)} + {y}))"
+                else:
+                    g = f"{x} >= {y}"
+                return f"(if {g} {{ {x} - {y} }} else {{ {y} }})"
+            if k == 'rawmul':
+                b = int(hi ** 0.5)
+                while (b + 1) * (b + 1) <= hi:
+                    b += 1
+                while b * b > hi:
+                    b -= 1
+                g = f"{x} <= {lit(t, b)} and {y} <= {lit(t, b)}" + (f" and {x} >= {lit(t, -b)} and {y} >= {lit(t, -b)}" if signed(t) else "")
+                return f"(if {g} {{ {x} * {y} }} else {{ {x} }})"
+            e = self.pick([2, 3, 5])
+            b = int(round(hi ** (1.0 / e)))
+            while b ** e > hi:
+                b -= 1
+            g = f"{x} <= {lit(t, b)}" + (f" and {x} >= {lit(t, -b)}" if signed(t) else "")
+            return f"(if {g} {{ {x} ** {e} }} else {{ {x} }})" if t in ('Int',) else f"(if {g} {{ {x}.pow({e}) }} else {{ {x} }})" if False else self.leaf(t, recv)
         if k == 'rec':
             return self.leaf(t, recv)
         if k == 'sat':

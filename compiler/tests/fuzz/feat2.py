@@ -412,3 +412,172 @@ def b_trap(g):
     g.w('print("before trap")')
     g.pick(TRAPS)(g)
     g.w('print("after trap")')
+
+
+@trap
+def t_transient(g):
+    """Overflows that the optimizer could reassociate away (`a + 1 - 1`), on known constants and on hidden values: the trap must stay."""
+    t = g.pick([x for x in g.types if x in G.INTS])
+    z = _zero(g)
+    hi, lo = G.tmax(t), G.tmin(t)
+    hidden = g.chance(0.5)
+    def val(v):
+        return f"({G.lit(t, v)}.wrap_add({z}.to[{t}]()))" if hidden and False else (f"(({G.lit(t, v)}) + ({z}).to[{t}]())" if hidden and v > lo else G.lit(t, v))
+    kind = g.pick(['addsub', 'subadd', 'muldiv', 'negneg', 'mulneg', 'divneg', 'absmin', 'shifts', 'addaddsub', 'sumloop', 'mulloop'])
+    x = g.fresh('tx')
+    if kind == 'addsub':
+        g.w(f"let {x}: {t} = {val(hi)}")
+        g.w(f'print("{{{x} + 1 - 1}}")')
+    elif kind == 'addaddsub':
+        g.w(f"let {x}: {t} = {val(hi)}")
+        g.w(f'print("{{{x} + 2 - 3}}")')
+    elif kind == 'subadd':
+        g.w(f"let {x}: {t} = {val(lo)}")
+        g.w(f'print("{{{x} - 1 + 1}}")')
+    elif kind == 'muldiv':
+        g.w(f"let {x}: {t} = {val(hi // 2 + 1)}")
+        g.w(f'print("{{{x} * 2 / 2}}")')
+    elif kind == 'negneg' and G.signed(t):
+        g.w(f"let {x}: {t} = {val(lo)}")
+        g.w(f'print("{{-(-{x})}}")')
+    elif kind == 'mulneg' and G.signed(t):
+        g.w(f"let {x}: {t} = {val(lo)}")
+        g.w(f'print("{{{x} * -1}}")')
+    elif kind == 'divneg' and G.signed(t):
+        g.w(f"let {x}: {t} = {val(lo)}")
+        g.w(f'print("{{{x} / -1}}")')
+    elif kind == 'absmin' and t == 'Int':
+        g.w(f"let {x}: Int = {val(lo)}")
+        g.w(f'print("{{abs({x})}}")')
+    elif kind == 'shifts':
+        g.w(f"let {x}: {t} = {G.lit(t, hi)}")
+        g.w(f'print("{{({x} << 1) >> 1}} {{{x} << (({z}) + {G.BITS[t]})}}")')
+    elif kind == 'sumloop':
+        g.w(f"var {x}: {t} = {val(hi - 5)}")
+        g.w(f"for i in 0..10 {{")
+        g.w(f"  {x} += 1")
+        g.w("}")
+        g.w(f'print("{{{x}}}")')
+    elif kind == 'mulloop':
+        g.w(f"var {x}: {t} = 1")
+        g.w(f"for i in 0..{G.BITS[t] + 2} {{")
+        g.w(f"  {x} *= 2")
+        g.w("}")
+        g.w(f'print("{{{x}}}")')
+    else:
+        g.w(f"let {x}: {t} = {val(hi)}")
+        g.w(f'print("{{{x} + 1}}")')
+
+
+@trap
+def t_oob_values(g):
+    """Index and slice traps with extreme values: the message shows the value and the length."""
+    z = _zero(g)
+    big = g.pick(["9223372036854775807", "(-9223372036854775807 - 1)", "-1", "3", "4", "100000", "(-4294967296)"])
+    kind = g.pick(['list', 'str', 'buf', 'bytes', 'array', 'deque', 'slice_list', 'slice_str', 'slice_bytes', 'slice_buf', 'set', 'swap', 'insert', 'remove', 'u8idx', 'listset'])
+    ix = f"({big} + {z})"
+    if kind == 'list':
+        g.w(f'let tl = [1, 2, 3]\nprint("{{tl[{ix}]}}")')
+    elif kind == 'str':
+        g.w(f'let ts = "héé"\nprint("{{ts[{ix}..{ix}]}}")')
+    elif kind == 'buf':
+        g.w(f'var tb: Buf[I16] = Buf.new(3)\ntb[{ix}] = 5\nprint("{{tb[0]}}")')
+    elif kind == 'bytes':
+        g.w(f'let tb = "abc".to_bytes()\nprint("{{tb[{ix}]}}")')
+    elif kind == 'array':
+        g.w(f'var ta: Array[Float, 3] = Array.fill(1.5)\nprint("{{ta[{ix}]}}")')
+    elif kind == 'deque':
+        g.w(f'var d: deque.Deque[Int] = deque.Deque.new()\nd.push_back(1)\nprint("{{d[{ix}]}}")')
+    elif kind == 'slice_list':
+        g.w(f'let tl = [1, 2, 3]\nprint("{{tl[{ix}..{ix} + 1].len()}}")' if g.chance(0.5) else f'let tl = [1, 2, 3]\nprint("{{tl[0..{ix}].len()}}")')
+    elif kind == 'slice_str':
+        g.w(f'let ts = "héé"\nprint("{{ts[{g.pick(["0", "1"])}..{ix}]}}")')
+    elif kind == 'slice_bytes':
+        g.w(f'let tb = "abc".to_bytes()\nprint("{{tb[{g.pick(["0", "2"])}..{ix}].len()}}")')
+    elif kind == 'slice_buf':
+        g.w(f'var tb: Buf[U8] = Buf.new(4)\nprint("{{tb[1..{ix}].len()}}")')
+    elif kind == 'set':
+        g.w(f'var tl = [1, 2, 3]\ntl.set({ix}, 9)\nprint("{{tl.len()}}")')
+    elif kind == 'swap':
+        g.w(f'var tl = [1, 2, 3]\n(tl[{ix}], tl[0]) = (tl[0], tl[1])\nprint("{{tl.len()}}")')
+    elif kind == 'insert':
+        g.w(f'var tl = [1, 2, 3]\ntl.insert({ix}, 9)\nprint("{{tl.len()}}")')
+    elif kind == 'remove':
+        g.w(f'var tl = [1, 2, 3]\nlet gone = tl.remove({ix})\nprint("{{gone}}")')
+    elif kind == 'u8idx':
+        g.w(f'let tl = [1, 2, 3]\nlet k: U8 = ({z} + 200).to[U8]()\nprint("{{tl[k.to[Int]()]}}")')
+    else:
+        g.w(f'var tl = [1, 2, 3]\ntl[{ix}] += 1\nprint("{{tl.len()}}")')
+
+
+@trap
+def t_conv_values(g):
+    """Conversions that do not fit, with values of every width in the message."""
+    z = _zero(g)
+    src = g.pick(['Int', 'I8', 'I16', 'I32', 'U8', 'U16', 'U32', 'U64'])
+    dst = g.pick([t for t in ['I8', 'I16', 'I32', 'U8', 'U16', 'U32', 'U64', 'Int'] if t != src])
+    cands = [v for v in [G.tmin(src), G.tmax(src), G.tmin(src) + 1, G.tmax(src) - 1, -1, 0, 255, 256, 65535, 65536, 2147483647, 2147483648, 4294967295, 4294967296, 9223372036854775807]
+             if G.tmin(src) <= v <= G.tmax(src) and not (G.tmin(dst) <= v <= G.tmax(dst))]
+    if not cands:
+        cands = [G.tmax(src)] if G.tmax(src) > G.tmax(dst) else [G.tmin(src)]
+    v = g.pick(cands)
+    g.w(f"let cv: {src} = {G.lit(src, v)}")
+    g.w(f"let zz: {src} = ({z}).to[{src}]()")
+    g.w(f'print("{{(cv + zz).to[{dst}]()}}")' if v < G.tmax(src) else f'print("{{(cv.wrap_add(zz)).to[{dst}]()}}")')
+
+
+@trap
+def t_floatconv(g):
+    z = _zero(g)
+    dst = g.pick(['Int', 'I8', 'I16', 'I32', 'U8', 'U16', 'U32', 'U64'])
+    f = g.pick(["1e30", "(-1e30)", "9223372036854775808.0", "(-9223372036854777856.0)", "300.5", "(-129.5)", "65536.0", "4294967296.0", "18446744073709551616.0", "(-1.5)", "0.0 / 0.0",
+                "1.0 / 0.0", "(-1.0) / 0.0"])
+    g.w(f"let fv: Float = {f} + {z}.to[Float]()")
+    if f.startswith('0.0 / 0.0') or '/ 0.0' in f:
+        g.w(f"let fv2: Float = {f}")
+        g.w('print("{fv2.to[' + dst + ']()}")')
+    else:
+        g.w('print("{fv.to[' + dst + ']()}")')
+
+
+@trap
+def t_msgs(g):
+    """Traps whose message holds text and values from the program."""
+    z = _zero(g)
+    kind = g.pick(['expect_res', 'expect_opt', 'assert_eq', 'assert_msg', 'panic_fmt', 'unwrap_err', 'map_key', 'strkey', 'chunks0', 'windows0', 'repeatneg', 'radix', 'fixedneg', 'bigdiv', 'fixint', 'simd', 'takeneg'])
+    if kind == 'expect_res':
+        g.w(f'let r: Res[Int, Str] = if {z} == 0 {{ err("bad é {{{z}}}") }} else {{ ok(1) }}\nprint("{{r.expect("the \\{{result\\}} of é")}}")')
+    elif kind == 'expect_opt':
+        g.w(f'let o: Opt[Int] = if {z} == 0 {{ none }} else {{ some(1) }}\nprint("{{o.expect("日本語 {{{z}}}")}}")')
+    elif kind == 'assert_eq':
+        g.w(f'let a = {z} + 3\nassert a == 4')
+    elif kind == 'assert_msg':
+        g.w(f'let a = {z} + 3\nassert a > 10, "a is {{a}} and {{a * 2}} é"')
+    elif kind == 'panic_fmt':
+        g.w(f'panic("x={{{z} + 1}} f={{(1.0 / 3.0)}} s={{"é".len()}} b={{{z} == 0}} l={{[1, 2]}}")')
+    elif kind == 'unwrap_err':
+        g.w(f'let r: Res[Int, Str] = if {z} == 0 {{ ok(5) }} else {{ err("x") }}\nprint("{{r.unwrap_err()}}")')
+    elif kind == 'map_key':
+        g.w(f'var m: Map[Int, Int] = Map.new()\nm[1] = 1\nprint("{{m[{z} - 7]}}")')
+    elif kind == 'strkey':
+        g.w(f'var m: Map[Str, Int] = Map.new()\nm["a"] = 1\nprint("{{m["é{{{z}}}"]}}")')
+    elif kind == 'chunks0':
+        g.w(f'print("{{[1, 2, 3].chunks({z}).len()}}")')
+    elif kind == 'windows0':
+        g.w(f'print("{{[1, 2, 3].windows({z}).len()}}")')
+    elif kind == 'repeatneg':
+        g.w(f'print("{{[1, 2].repeat({z} - 2).len()}}")' if False else f'print("{{"ab".repeat({z} - 2)}}")')
+    elif kind == 'radix':
+        g.w(f'print("{{(255).radix({z} + {g.pick([1, 37, 0, -2])})}}")')
+    elif kind == 'fixedneg':
+        g.w(f'print("{{(1.5).fixed({z} - 1)}}")')
+    elif kind == 'bigdiv':
+        g.w(f'let x = bigint.of(5 + {z})\nprint("{{x.divmod(bigint.of({z}))}}")')
+    elif kind == 'fixint':
+        g.w(f'print("{{fixint.U4.of(16 + {z})}}")')
+        g.uses.add('std.fixint')
+    elif kind == 'simd':
+        g.feats.add('simd')
+        g.w(f'let bs = "abc".to_bytes()\nprint("{{U8x16.load(bs, {z}).to_list().len()}}")')
+    else:
+        g.w(f'print("{{[1, 2, 3].take({z} - 1).len()}}")')

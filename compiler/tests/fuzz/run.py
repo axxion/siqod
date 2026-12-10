@@ -244,6 +244,7 @@ def phase1(ctx, first, count):
                 break
         if stt != 0:
             bump('oracle-traps')
+            record(ctx, s, 'interp', 'oracle-trap', str(trap))
             bump('oracle:' + re.sub(r'-?\d+', 'N', str(trap))[:70])
     text = open(src, encoding='utf-8').read()
     uses_tasks = 'task.' in text
