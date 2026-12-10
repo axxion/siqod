@@ -1,0 +1,70 @@
+//! The differential compiler fuzzer (`compiler/tests/fuzz/`, `docs/fuzzing.md`) on a small fixed batch: the programs of seeds 1 to
+//! 200 (`fuzz/gen.py`) run on the interpreter (the oracle, with and without the optimizer) and as native code (optimizer on
+//! and off); standard output, exit status and the text of a trap must be the same for every program. A long run is
+//! `python compiler/tests/fuzz/run.py --siq PATH --work DIR --seeds FIRST COUNT`; `SIQ_FUZZ_SEEDS=FIRST,COUNT` makes this test run
+//! other seeds. The test is skipped where there is no Python 3.
+
+mod common;
+
+use std::path::Path;
+use std::process::Command;
+
+fn python() -> Option<&'static str> {
+    ["python3", "python", "py"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success()))
+}
+
+fn fuzz_dir() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz")
+}
+
+#[test]
+fn the_generator_is_deterministic() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no python");
+        return;
+    };
+    let gen_text = |seed: &str| {
+        let o = Command::new(py).env("PYTHONUTF8", "1").current_dir(fuzz_dir()).args(["gen.py", seed, "3"]).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        o.stdout
+    };
+    let a = gen_text("11");
+    assert_eq!(a, gen_text("11"));
+    assert_ne!(a, gen_text("12"));
+    assert!(String::from_utf8_lossy(&a).contains("fn p11()"));
+}
+
+#[test]
+fn two_hundred_generated_programs_agree_on_interpreter_and_native() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no python");
+        return;
+    };
+    let (first, count) = match std::env::var("SIQ_FUZZ_SEEDS") {
+        Ok(v) => {
+            let mut it = v.split(',').map(|x| x.parse::<u64>().unwrap());
+            (it.next().unwrap(), it.next().unwrap())
+        }
+        Err(_) => (1, 200),
+    };
+    let work = common::scratch("fuzzdiff");
+    let jobs = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 8));
+    let o = Command::new(py)
+        .env("PYTHONUTF8", "1")
+        .current_dir(fuzz_dir())
+        .arg("run.py")
+        .arg("--siq")
+        .arg(common::siq())
+        .arg("--work")
+        .arg(&work)
+        .args(["--seeds", &first.to_string(), &count.to_string(), "--batch", "20", "--jobs", &jobs.to_string(), "--backends", "interp-noopt,native"])
+        .output()
+        .unwrap();
+    let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    if !o.status.success() {
+        let findings = std::fs::read_to_string(work.join("findings/findings.jsonl")).unwrap_or_default();
+        panic!("generated programs differ between backends or do not compile:\n{out}\n{findings}\n(the programs are in {})", work.join("findings").display());
+    }
+    assert!(out.contains(&format!("\"compared:native\": {count}")), "{out}");
+    let _ = std::fs::remove_dir_all(&work);
+}

@@ -1,0 +1,23 @@
+# Differential compiler fuzzing
+
+Random Siqod programs, run on every backend and compared with the interpreter. The design is in `docs/fuzzing.md`; this is how to use it.
+
+```
+# 1000 programs from seed 1, interpreter against native code (optimizer on and off), 8 jobs
+python run.py --siq PATH/TO/siq --work SCRATCH --seeds 1 1000 --batch 20 --jobs 8 --backends interp-noopt,native,native-noopt
+
+# more backends: wasm (needs node), native with 1 and 8 threads (programs that use tasks), AArch64 and RISC-V under qemu in WSL,
+# macOS over ssh (host name `halled-mac` in your ssh config), EMI variants of every program
+python run.py ... --backends interp-noopt,native,native-noopt,native-threads,wasm,arm64,rv64,mac --emi
+
+python triage.py SCRATCH/findings/findings.jsonl                        # what differs, bucketed
+python reduce.py --siq PATH/TO/siq --work SCRATCH2 --backend native SCRATCH/findings/seed-N.sq -o small.sq
+python gen.py N [COUNT]                                                 # print the program(s) of seed N
+```
+
+- Needs Python 3.10 or later (3.12 is what the seeds were made with: the same seed is the same program with the same minor version). Set `PYTHONUTF8=1` on Windows.
+- A finding is a line of `findings.jsonl` and the program `seed-N.sq`. A line `CHECKFAIL ...` in a program's output is a law the program checks itself (`feat4.py`): a bug even where all backends agree.
+- The run is bounded by programs, not by time: split a long one into chunks of a few thousand seeds. Each batch builds and runs in its own directory under `--work` and removes it.
+- `arm64` and `rv64` run in WSL (distro `Ubuntu`, guarded by `/root/.siq`, serialised with `flock /root/linux-slot.lock`): the executables are cross-built on the host (`--target linux-arm64`, `linux-riscv64`) and run by `qemu-*-static` in one call per wave of `--wave` batches. `mac` copies them to `~/siqod-work/` on the Mac, runs them there in one call and fetches the outputs.
+- To add a feature: write a block in one of `feat*.py` (a function of a `Prog` that writes statements with `g.w` and items into `g.defs`) and add it to `BLOCKS` in `blocks.py`; run a few hundred seeds with `--backends interp-noopt` and fix `compile-error` findings (they are bugs of the generator) before a long run.
+- `cargo test --release --test fuzz_diff` runs seeds 1 to 200 (interpreter against native) and `--test fuzz_found` the reduced bugs of `../fuzzfound/`.
