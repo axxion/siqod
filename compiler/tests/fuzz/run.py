@@ -328,6 +328,7 @@ def emi_check(ctx, first, count, wd):
 
 def remote_wave(ctx, name, pendings):
     """Run the executables of one remote backend for a wave of batches: one call, results in files."""
+    t0 = time.time()
     root = os.path.join(ctx.work, f"wave-{name}")
     shutil.rmtree(root, ignore_errors=True)
     os.makedirs(root)
@@ -389,6 +390,7 @@ def remote_wave(ctx, name, pendings):
             st = int(s.strip() or -1)
             return ('timeout' if st == 124 else st), o, e
         compare(ctx, name, p.first, p.last, run_segments(run_from, p.first, p.last), p.oracle)
+    print(f"... {name}: {len(pendings)} batches in {time.time() - t0:.0f}s", file=sys.stderr, flush=True)
 
 
 def main():
@@ -414,7 +416,7 @@ def main():
     t0 = time.time()
     batches = [(s, min(a.batch, first + count - s)) for s in range(first, first + count, a.batch)]
     remote = [b for b in ctx.backends if b in REMOTE]
-    step = a.wave if remote else len(batches)
+    step = a.wave
     for w in range(0, len(batches), step):
         chunk = batches[w:w + step]
         pend = []
