@@ -1,5 +1,5 @@
 //! The index loops of `std.task` (8.6): `parallel_for`, `parallel_map_range`, `parallel_reduce_range`, `parallel_find_first` and
-//! `parallel_sweep` cut the work in chunks that do not depend on the number of threads, so the package `tests/par` prints the same
+//! `parallel_sweep`, and `par_map`, `par_filter` and `par_reduce` cut the work in chunks that do not depend on the number of threads, so the package `tests/par` prints the same
 //! lines (float sums as bits) on the interpreter, natively with 1, 2 and 8 threads and on wasm. `src/main.sq` also checks each result
 //! against a plain loop or against the reduction tree written out by hand; `src/tests.sq` runs under `--sim`; `src/boom.sq` and
 //! `src/chunk0.sq` stop with a message.
