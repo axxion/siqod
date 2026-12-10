@@ -206,7 +206,7 @@ class Prog(G.Gen):
     def build(self):
         self.setup()
         for _ in range(self.r.randrange(2, 5)):
-            kind = self.pick(BLOCKS)
+            kind = self.pick(chosen_blocks())
             kind(self)
             if self.emi and self.emi_r.random() < 0.6:
                 self.dead_code()
@@ -398,6 +398,17 @@ import feat4
 
 BLOCKS = [b_arith, b_list, b_list, feat.b_struct, feat.b_struct, feat.b_enum, feat.b_optres, feat.b_closure, feat.b_pair, feat.b_recur, feat.b_str, feat.b_str,
           feat.b_coll, feat.b_generic, feat.b_cow, feat.b_float, feat.b_bits, feat2.b_buf, feat2.b_array, feat2.b_simd, feat2.b_fixint, feat2.b_tasks, feat3.b_calls, feat3.b_calls, feat3.b_loops, feat3.b_loops, feat3.b_alias, feat3.b_alias, feat3.b_alias, feat4.b_laws_int, feat4.b_laws_float, feat4.b_laws_str, feat4.b_laws_list, feat4.b_model, feat4.b_comptime, feat4.b_chars, feat4.b_builtins, feat4.b_lib, feat4.b_lib, feat4.b_constgen, feat4.b_closure2, feat4.b_floatkeys, feat4.b_parse]
+
+
+def chosen_blocks():
+    """BLOCKS, or only the blocks named in SIQ_FUZZ_BLOCKS (`b_constgen,b_alias`): for a run aimed at one feature."""
+    import os
+    want = os.environ.get('SIQ_FUZZ_BLOCKS')
+    if not want:
+        return BLOCKS
+    names = set(want.split(','))
+    sel = [b for b in BLOCKS if b.__name__ in names]
+    return sel or BLOCKS
 
 
 def build_program(seed, emi=False):
