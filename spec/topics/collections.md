@@ -42,7 +42,7 @@ List[Str]: ints() concat()
 `xs.sort()` sorts in place, `sorted()` returns a copy. `a..b` and `a..=b` are lists too.
 
 Map: `Map.new()` `len()` `m[k]` (panics if absent: it is not 0, only `m[k]+=d` starts the key; read with `m.get(k).unwrap_or(0)`) `m[k]=v` `m[k]+=d` (starts at 0, `""` or `[]`) `get(k)->Opt[V]` `contains(k)` `insert(k,v)->Opt[V]` `remove(k)->Opt[V]` `keys()` `values()` `entries()->List[(K,V)]`.
-`Map.of([(k, v), ...])` builds a map from pairs (a later pair with the same key wins).
+`Map.of([(k, v), ...])` builds a map from pairs (a later pair with the same key wins). Ordered access without the whole map: `m.range(lo, hi)` (keys `lo <= k < hi`), `m.entries_from(k, limit)` and `m.entries_after(k, limit)` (a page: pass the last key of a page to `entries_after` for the next one), `m.first_at_or_after(k)` and `m.last_at_or_before(k)` -> `Opt[(K,V)]`. All in key order; a map of fewer than 256 entries is searched in log time, a bigger one is walked once and only the answer is kept (memory in the page, time in the size).
 `OrdMap[K,V]`: a `Map` that iterates in insertion order (an overwritten key keeps its place): the same calls and `m[k]`, `m[k]=v`, `m[k]+=d`; `remove` is slower. `m[k]+=[x]` on a `Map[K,List[T]]` starts the key at `[]` for any `T`.
 Traits of the three collections (5.12b): `Eq` (maps and sets by content whatever the fill order; an `OrdMap` also by order), `Show` (`{"a": 1}`, `{1, 2}`), `Hash`, `Clone` and `Json`, each when the parts have it, so `@derive(Eq, Show, Json, Clone)` works on a struct with such fields; `Json` is an object for `Str` keys and a list of `[key, value]` pairs otherwise, a `Set` an array.
 Set: `Set.new()` `len()` `contains(x)` `insert(x)->Bool` `remove(x)->Bool` `to_list()`.
