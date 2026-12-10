@@ -1,0 +1,1040 @@
+// `siq selfcheck-opt`: the optimizer's integer rules against a model of the language's integer arithmetic
+// written separately here (plain `Int` arithmetic with explicit overflow tests), see `docs/verification.md`.
+// Nothing in this file is used by an ordinary compilation.
+//
+// A result is a `Rf`: a tag and a number. Tags: 0 an integer (`v`), 1 a bool (`v` is 0 or 1), 2 overflow,
+// 3 division by zero, 4 shift out of range (`v` is the amount), 5 a `U64` above `Int.max` (not representable here:
+// never compared).
+use pkg.sir
+use pkg.types
+use pkg.opt
+use pkg.interp
+use pkg.codegen
+const MINI=-9223372036854775807-1
+const MAXI=9223372036854775807
+struct Rf{
+tag:Int
+v:Int
+}
+fn rf(tag:Int,v:Int)->Rf{
+Rf{tag:tag,v:v}
+}
+fn rf_text(r:Rf)->Str{
+if r.tag==0{
+"{r.v}"
+}else if r.tag==1{
+if r.v==1{"true"}else{"false"}
+}else if r.tag==2{
+"overflow"
+}else if r.tag==3{
+"division by zero"
+}else if r.tag==4{
+"shift by {r.v}"
+}else{
+"above Int.max"
+}
+}
+fn same(a:Rf,b:Rf)->Bool{
+a.tag==b.tag and a.v==b.v
+}
+fn all_types()->List[types.IntTy]{
+[types.IntTy.I8,types.IntTy.U8,types.IntTy.I16,types.IntTy.U16,types.IntTy.I32,types.IntTy.U32,types.IntTy.I64,types.IntTy.U64]
+}
+fn all_bins()->List[sir.SBin]{
+[sir.SBin.Add,sir.SBin.Sub,sir.SBin.Mul,sir.SBin.Div,sir.SBin.Rem,sir.SBin.And,sir.SBin.Or,sir.SBin.Xor,sir.SBin.Shl,sir.SBin.Shr,sir.SBin.Eq,sir.SBin.Ne,sir.SBin.Lt,sir.SBin.Le,sir.SBin.Gt,sir.SBin.Ge]
+}
+fn all_uns()->List[sir.SUn]{
+[sir.SUn.Neg,sir.SUn.BitNot]
+}
+fn bin_name(op:sir.SBin)->Str{
+match op{
+Add=>"Add"
+Sub=>"Sub"
+Mul=>"Mul"
+Div=>"Div"
+Rem=>"Rem"
+And=>"And"
+Or=>"Or"
+Xor=>"Xor"
+Shl=>"Shl"
+Shr=>"Shr"
+Eq=>"Eq"
+Ne=>"Ne"
+Lt=>"Lt"
+Le=>"Le"
+Gt=>"Gt"
+Ge=>"Ge"
+}
+}
+fn un_name(op:sir.SUn)->Str{
+match op{
+Neg=>"Neg"
+Not=>"Not"
+BitNot=>"BitNot"
+}
+}
+fn signed(t:types.IntTy)->Bool{
+match t{
+I8=>true
+I16=>true
+I32=>true
+I64=>true
+_=>false
+}
+}
+fn ty_name(t:types.IntTy)->Str{
+match t{
+I8=>"I8"
+I16=>"I16"
+I32=>"I32"
+I64=>"I64"
+U8=>"U8"
+U16=>"U16"
+U32=>"U32"
+U64=>"U64"
+}
+}
+// The least value of the type (a `U64` goes up to `Int.max` only).
+fn lo_of(t:types.IntTy)->Int{
+let bits=types.int_bits(t)
+if not signed(t){
+return 0
+}
+if bits==64{
+return MINI
+}
+0-(1<<(bits-1))
+}
+fn hi_of(t:types.IntTy)->Int{
+let bits=types.int_bits(t)
+if signed(t){
+if bits==64{
+return MAXI
+}
+return(1<<(bits-1))-1
+}
+if bits>=63{
+return MAXI
+}
+(1<<bits)-1
+}
+// ------------------------------------------------------------------------------ checked `Int` arithmetic
+fn add_ov(x:Int,y:Int)->Opt[Int]{
+let r=x.wrap_add(y)
+if((x^r)&(y^r))<0{
+none
+}else{
+some(r)
+}
+}
+fn sub_ov(x:Int,y:Int)->Opt[Int]{
+let r=x.wrap_sub(y)
+if((x^y)&(x^r))<0{
+none
+}else{
+some(r)
+}
+}
+fn mul_ov(x:Int,y:Int)->Opt[Int]{
+if x==0 or y==0{
+return some(0)
+}
+if x==-1{
+return if y==MINI{none}else{some(0-y)}
+}
+if y==-1{
+return if x==MINI{none}else{some(0-x)}
+}
+let r=x.wrap_mul(y)
+if r/x!=y{
+none
+}else{
+some(r)
+}
+}
+fn fits(t:types.IntTy,v:Int)->Bool{
+v>=lo_of(t)and v<=hi_of(t)
+}
+// The value `v` of the type `t` or the overflow trap.
+fn fit(t:types.IntTy,v:Int)->Rf{
+if fits(t,v){
+rf(0,v)
+}else{
+rf(2,0)
+}
+}
+fn sext(u:Int,bits:Int)->Int{
+if((u>>(bits-1))&1)==1{
+u-(1<<bits)
+}else{
+u
+}
+}
+fn cmp_result(op:sir.SBin,x:Int,y:Int)->Rf{
+var b=false
+if op==sir.SBin.Eq{
+b=x==y
+}else if op==sir.SBin.Ne{
+b=x!=y
+}else if op==sir.SBin.Lt{
+b=x<y
+}else if op==sir.SBin.Le{
+b=x<=y
+}else if op==sir.SBin.Gt{
+b=x>y
+}else{
+b=x>=y
+}
+rf(1,if b{1}else{0})
+}
+// The reference model: what `x op y` is on the type `t`, for operands that are values of `t`.
+fn ref_bin(op:sir.SBin,t:types.IntTy,x:Int,y:Int)->Rf{
+let bits=types.int_bits(t)
+let u64=t==types.IntTy.U64
+if op==sir.SBin.Eq or op==sir.SBin.Ne or op==sir.SBin.Lt or op==sir.SBin.Le or op==sir.SBin.Gt or op==sir.SBin.Ge{
+return cmp_result(op,x,y)
+}
+if op==sir.SBin.Add{
+match add_ov(x,y){
+some(v)=>return fit(t,v)
+none=>return if u64{rf(5,0)}else{rf(2,0)}
+}
+}
+if op==sir.SBin.Sub{
+match sub_ov(x,y){
+some(v)=>return fit(t,v)
+none=>return rf(2,0)
+}
+}
+if op==sir.SBin.Mul{
+match mul_ov(x,y){
+some(v)=>return fit(t,v)
+none=>{
+if u64{
+// Both are positive here: the product fits 64 unsigned bits when y <= (2^64 - 1) / x.
+let lim:U64=18446744073709551615
+let xu:U64=x.to[U64]()
+let yu:U64=y.to[U64]()
+if lim/xu>=yu{
+return rf(5,0)
+}
+}
+return rf(2,0)
+}
+}
+}
+if op==sir.SBin.Div or op==sir.SBin.Rem{
+if y==0{
+return rf(3,0)
+}
+if y==-1{
+if op==sir.SBin.Rem{
+return rf(0,0)
+}
+if x==MINI{
+return rf(2,0)
+}
+return fit(t,0-x)
+}
+return fit(t,if op==sir.SBin.Div{x/y}else{x%y})
+}
+if op==sir.SBin.And{
+return rf(0,x&y)
+}
+if op==sir.SBin.Or{
+return rf(0,x|y)
+}
+if op==sir.SBin.Xor{
+return rf(0,x^y)
+}
+// Shifts: the amount is a value of the same type and must be in 0..bits.
+if y<0 or y>=bits{
+return rf(4,y)
+}
+if op==sir.SBin.Shl{
+if bits==64{
+let r=x<<y
+if u64 and r<0{
+return rf(5,0)
+}
+return rf(0,r)
+}
+let m=(1<<bits)-1
+let r=((x&m)<<y)&m
+return rf(0,if signed(t){sext(r,bits)}else{r})
+}
+// Shr: arithmetic for a signed type (floor of the quotient by 2^y), logical for an unsigned one.
+if bits==64{
+return rf(0,x>>y)
+}
+let d=1<<y
+var q=x/d
+if x%d<0{
+q-=1
+}
+rf(0,q)
+}
+fn ref_un(op:sir.SUn,t:types.IntTy,x:Int)->Rf{
+let bits=types.int_bits(t)
+if op==sir.SUn.Neg{
+if signed(t){
+if x==lo_of(t){
+return rf(2,0)
+}
+return rf(0,0-x)
+}
+if x==0{
+return rf(0,0)
+}
+return rf(2,0)
+}
+// BitNot
+if signed(t){
+return rf(0,-1-x)
+}
+if bits==64{
+return rf(5,0)
+}
+rf(0,hi_of(t)-x)
+}
+// ------------------------------------------------------------------------------ the values tried
+fn next_state(s:Int)->Int{
+s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+}
+fn small_values()->List[Int]{
+[1,2,3,4,7,8,15,16,31,32,33,63,64,65,127,128,129,255,256,257,32767,32768,32769,65535,65536,2147483647,2147483648,2147483649,4294967295,4294967296]
+}
+// The values at the edges of the type and of the sizes the optimizer treats alone, each once, in a fixed order.
+fn boundary(t:types.IntTy)->List[Int]{
+let lo=lo_of(t)
+let hi=hi_of(t)
+var cand:List[Int]=[lo,lo.wrap_add(1),lo.wrap_add(2)]
+for v in small_values(){
+cand.push(v)
+cand.push(0-v)
+}
+cand.push(0)
+cand.push(hi-2)
+cand.push(hi-1)
+cand.push(hi)
+var out:List[Int]=[]
+for v in cand{
+if v>=lo and v<=hi and not out.contains(v){
+out.push(v)
+}
+}
+out
+}
+// A value of `t` drawn from the state `s` (one in four of them small).
+fn sample(t:types.IntTy,s:Int)->Int{
+let bits=types.int_bits(t)
+var u=s>>16
+if((s>>8)&3)==0{
+u=u&255
+}
+if bits<64{
+u=u&((1<<bits)-1)
+}
+if signed(t){
+if bits==64{
+return u
+}
+return sext(u,bits)
+}
+if bits==64{
+return u&MAXI
+}
+u
+}
+// The operand pairs of a type: all of them for the 8-bit types, else every pair of the boundary values and
+// `samples` pairs from the generator.
+fn pairs(t:types.IntTy,samples:Int)->List[(Int,Int)]{
+var out:List[(Int,Int)]=[]
+if types.int_bits(t)==8{
+for x in lo_of(t)..hi_of(t)+1{
+for y in lo_of(t)..hi_of(t)+1{
+out.push((x,y))
+}
+}
+return out
+}
+let b=boundary(t)
+for x in b{
+for y in b{
+out.push((x,y))
+}
+}
+var s=7
+for _k in 0..samples{
+s=next_state(s)
+let x=sample(t,s)
+s=next_state(s)
+out.push((x,sample(t,s)))
+}
+out
+}
+// The values the identities are tried for (as the unknown operand): all of an 8-bit or 16-bit type, else the
+// boundary values and 256 drawn ones.
+fn domain(t:types.IntTy)->List[Int]{
+let bits=types.int_bits(t)
+if bits<=16{
+var out:List[Int]=[]
+for x in lo_of(t)..hi_of(t)+1{
+out.push(x)
+}
+return out
+}
+var out=boundary(t)
+var s=99
+for _k in 0..256{
+s=next_state(s)
+out.push(sample(t,s))
+}
+out
+}
+// The boundary values and 256 drawn ones (the whole domain for the 8-bit types is `domain`).
+fn reduced(t:types.IntTy)->List[Int]{
+var out=boundary(t)
+var s=99
+for _k in 0..256{
+s=next_state(s)
+out.push(sample(t,s))
+}
+out
+}
+// ------------------------------------------------------------------------------ the check
+fn rv_of(x:Int)->interp.Rv{
+interp.Rv.RInt(x)
+}
+fn rf_of_rv(r:Res[interp.Rv,Str],t:types.IntTy)->Rf{
+match r{
+ok(v)=>{
+match v{
+RInt(x)=>rf(0,x)
+RBool(b)=>rf(1,if b{1}else{0})
+RBig(_)=>rf(5,0)
+_=>rf(9,0)
+}
+}
+err(m)=>{
+if m=="division by zero"{
+rf(3,0)
+}else if m=="integer overflow: does not fit in {types.int_name(t)}"{
+rf(2,0)
+}else if m.starts_with("shift by "){
+rf(4,m.split(" ")[2].parse_int().unwrap_or(0))
+}else{
+rf(8,0)
+}
+}
+}
+}
+// The result of `simplify`, as the model's result when it is a constant.
+fn rf_of_const(c:sir.Const)->Opt[Rf]{
+match c{
+KInt(v)=>some(rf(0,v))
+KBool(b)=>some(rf(1,if b{1}else{0}))
+_=>none
+}
+}
+fn const_val(f:sir.Func,v:Int)->Int{
+match f.values[v].def{
+DInst(i)=>{
+match i{
+IConst(c)=>{
+match c{
+KInt(x)=>x
+_=>0
+}
+}
+_=>0
+}
+}
+DParam(_,_)=>0
+}
+}
+fn set_const(mut f:sir.Func,v:Int,x:Int){
+let ty=f.values[v].ty
+f.values.set(v,sir.ValueData{ty:ty,def:sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KInt(x))),at:0})
+}
+fn set_inst(mut f:sir.Func,v:Int,i:sir.Inst){
+let ty=f.values[v].ty
+f.values.set(v,sir.ValueData{ty:ty,def:sir.ValueDef.DInst(i),at:0})
+}
+fn bin_ty(op:sir.SBin,t:types.IntTy)->types.Ty{
+if op==sir.SBin.Eq or op==sir.SBin.Ne or op==sir.SBin.Lt or op==sir.SBin.Le or op==sir.SBin.Gt or op==sir.SBin.Ge{
+types.Ty.TBool
+}else{
+types.Ty.TInt(t)
+}
+}
+// A function with three values: 0 and 1 the operands, 2 the result.
+fn template(t:types.IntTy,rt:types.Ty,param0:Bool)->sir.Func{
+let it=types.Ty.TInt(t)
+var f=sir.new_func("t",if param0{[it]}else{[]},rt,[])
+if not param0{
+let _a=f.push(0,sir.Inst.IConst(sir.Const.KInt(0)),it)
+}
+let _b=f.push(0,sir.Inst.IConst(sir.Const.KInt(0)),it)
+let _c=f.push(0,sir.Inst.IConst(sir.Const.KInt(0)),rt)
+f
+}
+fn identity_rep(n:Int)->List[Int]{
+var rep:List[Int]=[]
+for i in 0..n{
+rep.push(i)
+}
+rep
+}
+// One binary operation on constants, through `simplify`, the model and the interpreter.
+fn check_const_pair(mut f:sir.Func,rep:List[Int],op:sir.SBin,t:types.IntTy,x:Int,y:Int,mut fails:List[Str],mut count:Int){
+set_const(mut f,0,x)
+set_const(mut f,1,y)
+let inst=sir.Inst.IBin(op,0,1)
+set_inst(mut f,2,inst)
+let r=ref_bin(op,t,x,y)
+count+=1
+let what="{ty_name(t)} {x} {bin_name(op)} {y}"
+// The interpreter (the oracle of the differential tests) agrees with the model.
+let i=rf_of_rv(interp.bin_op(op,rv_of(x),rv_of(y),some(t)),t)
+if r.tag!=5 and not same(i,r){
+fails.push("FAIL interp {what}: {rf_text(i)}, the model says {rf_text(r)}")
+}
+match opt.simplify(f,rep,inst){
+FNo=>{}
+FConst(c)=>{
+match rf_of_const(c){
+some(g)=>{
+if r.tag!=5 and not same(g,r){
+fails.push("FAIL fold {what}: folded to {rf_text(g)}, the model says {rf_text(r)}")
+}
+}
+none=>fails.push("FAIL fold {what}: folded to a constant that is neither an integer nor a bool")
+}
+}
+FCopy(k)=>{
+let v=const_val(f,k)
+if r.tag==0 and r.v!=v or r.tag!=0 and r.tag!=5{
+fails.push("FAIL fold {what}: copy of {v}, the model says {rf_text(r)}")
+}
+}
+FInst(_)=>fails.push("FAIL fold {what}: replaced by another instruction")
+}
+}
+// `a op a` for a constant `a`.
+fn check_self_const(mut f:sir.Func,rep:List[Int],op:sir.SBin,t:types.IntTy,x:Int,mut fails:List[Str],mut count:Int){
+set_const(mut f,0,x)
+let inst=sir.Inst.IBin(op,0,0)
+set_inst(mut f,2,inst)
+let r=ref_bin(op,t,x,x)
+count+=1
+let what="{ty_name(t)} {x} {bin_name(op)} itself"
+match opt.simplify(f,rep,inst){
+FNo=>{}
+FConst(c)=>{
+match rf_of_const(c){
+some(g)=>{
+if r.tag!=5 and not same(g,r){
+fails.push("FAIL fold {what}: folded to {rf_text(g)}, the model says {rf_text(r)}")
+}
+}
+none=>fails.push("FAIL fold {what}: not an integer or bool")
+}
+}
+FCopy(_)=>{
+if r.tag!=0 or r.v!=x{
+fails.push("FAIL fold {what}: copy of the operand, the model says {rf_text(r)}")
+}
+}
+FInst(_)=>fails.push("FAIL fold {what}: replaced by another instruction")
+}
+}
+// An identity: `simplify` of `x op c` (`left`: `c op x`) with an unknown `x` must be right for every `x` of the domain, and
+// must not remove a trap.
+fn check_identity(mut f:sir.Func,rep:List[Int],op:sir.SBin,t:types.IntTy,c:Int,left:Bool,dom:List[Int],mut fails:List[Str],mut count:Int){
+set_const(mut f,1,c)
+let inst=if left{sir.Inst.IBin(op,1,0)}else{sir.Inst.IBin(op,0,1)}
+set_inst(mut f,2,inst)
+count+=1
+match opt.simplify(f,rep,inst){
+FNo=>{}
+FConst(k)=>{
+match rf_of_const(k){
+some(g)=>{
+for x in dom{
+let r=if left{ref_bin(op,t,c,x)}else{ref_bin(op,t,x,c)}
+if r.tag!=5 and not same(g,r){
+fails.push("FAIL identity {ty_name(t)} {if left{"{c} {bin_name(op)} x"}else{"x {bin_name(op)} {c}"}}: folded to {rf_text(g)}, the model says {rf_text(r)} for x = {x}")
+return
+}
+}
+}
+none=>fails.push("FAIL identity {ty_name(t)} {bin_name(op)} {c}: not an integer or bool")
+}
+}
+FCopy(k)=>{
+// The copy is of `x` (value 0) or of the constant (value 1).
+for x in dom{
+let r=if left{ref_bin(op,t,c,x)}else{ref_bin(op,t,x,c)}
+let want=if k==0{x}else{c}
+if r.tag!=5 and(r.tag!=0 or r.v!=want){
+fails.push("FAIL identity {ty_name(t)} {if left{"{c} {bin_name(op)} x"}else{"x {bin_name(op)} {c}"}}: a copy of {if k==0{"x"}else{"{c}"}}, the model says {rf_text(r)} for x = {x}")
+return
+}
+}
+}
+FInst(_)=>fails.push("FAIL identity {ty_name(t)} {bin_name(op)} {c}: replaced by another instruction")
+}
+}
+// `x op x` for an unknown `x`.
+fn check_same(mut f:sir.Func,rep:List[Int],op:sir.SBin,t:types.IntTy,dom:List[Int],mut fails:List[Str],mut count:Int){
+let inst=sir.Inst.IBin(op,0,0)
+set_inst(mut f,2,inst)
+count+=1
+match opt.simplify(f,rep,inst){
+FNo=>{}
+FConst(k)=>{
+match rf_of_const(k){
+some(g)=>{
+for x in dom{
+let r=ref_bin(op,t,x,x)
+if r.tag!=5 and not same(g,r){
+fails.push("FAIL identity {ty_name(t)} x {bin_name(op)} x: folded to {rf_text(g)}, the model says {rf_text(r)} for x = {x}")
+return
+}
+}
+}
+none=>fails.push("FAIL identity {ty_name(t)} x {bin_name(op)} x: not an integer or bool")
+}
+}
+FCopy(_)=>{
+for x in dom{
+let r=ref_bin(op,t,x,x)
+if r.tag!=5 and(r.tag!=0 or r.v!=x){
+fails.push("FAIL identity {ty_name(t)} x {bin_name(op)} x: a copy of x, the model says {rf_text(r)} for x = {x}")
+return
+}
+}
+}
+FInst(_)=>fails.push("FAIL identity {ty_name(t)} x {bin_name(op)} x: replaced by another instruction")
+}
+}
+// An instruction `is_pure` (droppable when unused) must not trap for any value of the unknown operand.
+fn check_pure(mut f:sir.Func,op:sir.SBin,t:types.IntTy,c:Int,dom:List[Int],mut fails:List[Str],mut count:Int){
+set_const(mut f,1,c)
+let inst=sir.Inst.IBin(op,0,1)
+set_inst(mut f,2,inst)
+count+=1
+if opt.is_pure(f,inst){
+for x in dom{
+let r=ref_bin(op,t,x,c)
+if r.tag>=2 and r.tag<=4{
+fails.push("FAIL pure {ty_name(t)} x {bin_name(op)} {c} is dropped when unused but traps ({rf_text(r)}) for x = {x}")
+return
+}
+}
+}
+}
+fn check_un(mut f:sir.Func,rep:List[Int],op:sir.SUn,t:types.IntTy,x:Int,mut fails:List[Str],mut count:Int){
+set_const(mut f,0,x)
+let inst=sir.Inst.IUn(op,0)
+set_inst(mut f,2,inst)
+let r=ref_un(op,t,x)
+count+=1
+let what="{ty_name(t)} {un_name(op)} {x}"
+let i=rf_of_rv(interp.un_op(op,rv_of(x),types.Ty.TInt(t)),t)
+if r.tag!=5 and not same(i,r){
+fails.push("FAIL interp {what}: {rf_text(i)}, the model says {rf_text(r)}")
+}
+match opt.simplify(f,rep,inst){
+FNo=>{}
+FConst(c)=>{
+match rf_of_const(c){
+some(g)=>{
+if r.tag!=5 and not same(g,r){
+fails.push("FAIL fold {what}: folded to {rf_text(g)}, the model says {rf_text(r)}")
+}
+}
+none=>fails.push("FAIL fold {what}: not an integer or bool")
+}
+}
+FCopy(_)=>fails.push("FAIL fold {what}: unexpected copy")
+FInst(_)=>fails.push("FAIL fold {what}: replaced by another instruction")
+}
+}
+// The float values the check uses: no rule of `simplify` may touch them (`x - x`, `x == x` and `x * 0` are not what they
+// seem for NaN, infinities and negative zero).
+fn check_floats(mut fails:List[Str],mut count:Int){
+let nan=0.0/0.0
+let inf=1.0/0.0
+let vals=[0.0,-0.0,1.0,-1.0,nan,inf,-inf,5e-324,9007199254740992.0]
+for ft in[types.FloatTy.F64,types.FloatTy.F32]{
+let tt=types.Ty.TFloat(ft)
+for op in all_bins(){
+let rt=bin_ty(op,types.IntTy.I64)
+var g=sir.new_func("t",[tt],rt,[])
+let _a=g.push(0,sir.Inst.IConst(sir.Const.KFloat(0.0)),tt)
+let _b=g.push(0,sir.Inst.IConst(sir.Const.KFloat(0.0)),tt)
+let _c=g.push(0,sir.Inst.IConst(sir.Const.KFloat(0.0)),rt)
+let rep=identity_rep(g.values.len())
+for c in vals{
+g.values.set(1,sir.ValueData{ty:tt,def:sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KFloat(c))),at:0})
+g.values.set(2,sir.ValueData{ty:tt,def:sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KFloat(c))),at:0})
+for form in 0..4{
+let inst=if form==0{
+sir.Inst.IBin(op,0,1)
+}else if form==1{
+sir.Inst.IBin(op,1,0)
+}else if form==2{
+sir.Inst.IBin(op,0,0)
+}else{
+sir.Inst.IBin(op,1,2)
+}
+count+=1
+match opt.simplify(g,rep,inst){
+FNo=>{}
+_=>fails.push("FAIL float rule: {bin_name(op)} of a float (form {form}, constant {c}) was rewritten")
+}
+}
+}
+}
+}
+}
+// ------------------------------------------------------------------------------ intervals
+// The intervals of `range_add` and `range_mul` (codegen) against the exact sums and products of their corners.
+fn interval_values()->List[Int]{
+let rmax=MAXI
+var out:List[Int]=[]
+for v in[0,1,2,3,4,5,6,-1,-2,-3,-4,-5,-6,10,-10,255,-256,65535,2147483647,-2147483648,2147483648,-2147483649,3037000499,3037000500,-3037000499,-3037000500,4294967296,-4294967296,3037000501,-3037000501,rmax-2,rmax-1,rmax,0-rmax,0-rmax+1,0-rmax+2,4611686018427387904,-4611686018427387904,4611686018427387903,2305843009213693952,-2305843009213693952,rmax/3,-(rmax/3),rmax/2,-(rmax/2),1000000007,-1000000007]{
+if not out.contains(v){
+out.push(v)
+}
+}
+out
+}
+// The exact interval of a sum, `none` when an end leaves +-`Int.max` (the clamp of `range_add` is symmetric).
+fn exact_add(a:(Int,Int),b:(Int,Int))->Opt[(Int,Int)]{
+match add_ov(a.0,b.0){
+some(lo)=>{
+match add_ov(a.1,b.1){
+some(hi)=>{
+if lo>=0-MAXI and hi<=MAXI{
+return some((lo,hi))
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+none
+}
+// The exact interval of a product: the least and greatest of the four corners, `none` when one leaves +-`Int.max`.
+fn exact_mul(a:(Int,Int),b:(Int,Int))->Opt[(Int,Int)]{
+var plo=MAXI
+var phi=0-MAXI
+for p in[a.0,a.1]{
+for q in[b.0,b.1]{
+match mul_ov(p,q){
+some(c)=>{
+if c==MINI{
+return none
+}
+if c<plo{
+plo=c
+}
+if c>phi{
+phi=c
+}
+}
+none=>return none
+}
+}
+}
+some((plo,phi))
+}
+// Every pair of intervals tried: bounds in -6..6 and in the list of `interval_values`.
+fn interval_pairs()->List[((Int,Int),(Int,Int))]{
+var small:List[Int]=[]
+for v in-6..7{
+small.push(v)
+}
+let vs=interval_values()
+var out:List[((Int,Int),(Int,Int))]=[]
+for pass in 0..2{
+let xs=if pass==0{small}else{vs}
+for a0 in xs{
+for a1 in xs{
+if a1>=a0{
+for b0 in xs{
+for b1 in xs{
+if b1>=b0{
+out.push(((a0,a1),(b0,b1)))
+}
+}
+}
+}
+}
+}
+}
+out
+}
+fn range_text(r:Opt[(Int,Int)])->Str{
+match r{
+some(x)=>"[{x.0},{x.1}]"
+none=>"none"
+}
+}
+// A result is a failure when it is unsound: it misses part of the exact interval, or is an interval where the exact one leaves
+// +-`Int.max`. A result wider than exact (`loose`) or `none` where an interval fits (`lost`) is only counted.
+fn judge_range(name:Str,a:(Int,Int),b:(Int,Int),got:Opt[(Int,Int)],want:Opt[(Int,Int)],mut fails:List[Str],mut loose:Int,mut lost:Int){
+match got{
+some(g)=>{
+match want{
+some(w)=>{
+if g.0>w.0 or g.1<w.1{
+fails.push("FAIL {name} [{a.0},{a.1}] and [{b.0},{b.1}]: gave {range_text(got)}, the exact interval {range_text(want)} is not inside it")
+}else if g.0<w.0 or g.1>w.1{
+loose+=1
+}
+}
+none=>fails.push("FAIL {name} [{a.0},{a.1}] and [{b.0},{b.1}]: gave {range_text(got)} but the exact result leaves +-Int.max")
+}
+}
+none=>{
+match want{
+some(_)=>lost+=1
+none=>{}
+}
+}
+}
+}
+fn check_ranges(mut fails:List[Str],mut count:Int){
+var add_loose=0
+var add_lost=0
+var mul_loose=0
+var mul_lost=0
+let all=interval_pairs()
+for p in all{
+count+=1
+judge_range("range_add",p.0,p.1,codegen.range_add(p.0,p.1),exact_add(p.0,p.1),mut fails,mut add_loose,mut add_lost)
+judge_range("range_mul",p.0,p.1,codegen.range_mul(p.0,p.1),exact_mul(p.0,p.1),mut fails,mut mul_loose,mut mul_lost)
+}
+// Every concrete pair of a small window must land inside the interval given.
+for a0 in-3..4{
+for a1 in a0..4{
+for b0 in-3..4{
+for b1 in b0..4{
+let ra=codegen.range_add((a0,a1),(b0,b1))
+let rm=codegen.range_mul((a0,a1),(b0,b1))
+for x in a0..a1+1{
+for y in b0..b1+1{
+count+=1
+match ra{
+some(iv)=>{
+if x+y<iv.0 or x+y>iv.1{
+fails.push("FAIL range_add [{a0},{a1}] and [{b0},{b1}]: {x} + {y} is outside [{iv.0},{iv.1}]")
+}
+}
+none=>add_lost+=1
+}
+match rm{
+some(iv)=>{
+if x*y<iv.0 or x*y>iv.1{
+fails.push("FAIL range_mul [{a0},{a1}] and [{b0},{b1}]: {x} * {y} is outside [{iv.0},{iv.1}]")
+}
+}
+none=>mul_lost+=1
+}
+}
+}
+}
+}
+}
+}
+fails.push("info: {all.len()} interval pairs; range_add: {add_loose} wider than exact, {add_lost} none though it fits; range_mul: {mul_loose} wider than exact, {mul_lost} none though it fits")
+}
+// ------------------------------------------------------------------------------ the whole check
+fn check_type(t:types.IntTy,samples:Int,mut fails:List[Str],mut count:Int){
+let rt=types.Ty.TInt(t)
+let ps=pairs(t,samples)
+let dom=domain(t)
+let bs=boundary(t)
+let sdom=if types.int_bits(t)<=8{dom}else{reduced(t)}
+for op in all_bins(){
+var f=template(t,bin_ty(op,t),false)
+let rep=identity_rep(f.values.len())
+for p in ps{
+check_const_pair(mut f,rep,op,t,p.0,p.1,mut fails,mut count)
+}
+for x in bs{
+check_self_const(mut f,rep,op,t,x,mut fails,mut count)
+}
+// With an unknown operand: the constant is every value for the 8-bit types, else the boundary values.
+var g=template(t,bin_ty(op,t),true)
+let grep=identity_rep(g.values.len())
+let cs=if types.int_bits(t)<=8{dom}else{bs}
+for c in cs{
+check_identity(mut g,grep,op,t,c,false,dom,mut fails,mut count)
+check_identity(mut g,grep,op,t,c,true,dom,mut fails,mut count)
+check_pure(mut g,op,t,c,sdom,mut fails,mut count)
+}
+check_same(mut g,grep,op,t,dom,mut fails,mut count)
+}
+for op in all_uns(){
+var f=template(t,rt,false)
+let rep=identity_rep(f.values.len())
+for x in dom{
+check_un(mut f,rep,op,t,x,mut fails,mut count)
+}
+}
+}
+// The check is in 10 parts: one for each integer type, then the floats, then the intervals. Each ends with the number of cases it tried
+// (`info: N cases`); a failure is a line starting with `FAIL`. `samples` pairs of drawn values per type.
+pub fn parts()->Int{
+10
+}
+pub fn part(k:Int,samples:Int)->List[Str]{
+var fails:List[Str]=[]
+var count=0
+if k<8{
+check_type(all_types()[k],samples,mut fails,mut count)
+}else if k==8{
+check_floats(mut fails,mut count)
+}else{
+check_ranges(mut fails,mut count)
+}
+fails.push("info: {count} cases")
+fails
+}
+pub fn selfcheck()->List[Str]{
+var out:List[Str]=[]
+for k in 0..parts(){
+for line in part(k,4096){
+out.push(line)
+}
+}
+out
+}
+// `selfcheck-opt u64`: what the interpreter answers for `U64` operands over the whole type (the model above stops at `Int.max`): one line
+// `Op x y KIND` per operation and operand pair, `KIND` being `v N` (an integer), `b 0|1`, `overflow`, `zero` (division by zero),
+// `shift N` or `other TEXT`; the Python oracle computes each again with arbitrary-precision integers.
+fn u64_values()->List[Int]{
+var out:List[Int]=[0,1,2,3,7,31,32,33,63,64,65,255,256,65535,65536,2147483647,2147483648,4294967295,4294967296,4294967297,MAXI-1,MAXI,MINI,MINI+1,MINI+2,MINI+4294967296,-4294967296,-4294967295,-3,-2,-1]
+var s=12345
+for _k in 0..12{
+s=next_state(s)
+out.push(s)
+out.push(s>>(s&31))
+}
+var seen:List[Int]=[]
+for v in out{
+if not seen.contains(v){
+seen.push(v)
+}
+}
+seen
+}
+fn u64_kind(r:Res[interp.Rv,Str])->Str{
+match r{
+ok(v)=>{
+match v{
+RBool(b)=>if b{"b 1"}else{"b 0"}
+RInt(_)=>"v {interp.num_text(v)}"
+RBig(_)=>"v {interp.num_text(v)}"
+_=>"other value"
+}
+}
+err(m)=>{
+if m=="division by zero"{
+"zero"
+}else if m=="integer overflow: does not fit in U64"{
+"overflow"
+}else if m.starts_with("shift by "){
+"shift {m.split(" ")[2]}"
+}else{
+"other {m}"
+}
+}
+}
+}
+pub fn u64_lines()->List[Str]{
+let vs=u64_values()
+var out:List[Str]=[]
+for op in all_bins(){
+for x in vs{
+for y in vs{
+let a=interp.mk_unsigned(x)
+let b=interp.mk_unsigned(y)
+out.push("{bin_name(op)} {interp.num_text(a)} {interp.num_text(b)} {u64_kind(interp.bin_op(op,a,b,some(types.IntTy.U64)))}")
+}
+}
+}
+for op in[sir.SUn.Neg,sir.SUn.BitNot]{
+for x in vs{
+let a=interp.mk_unsigned(x)
+out.push("{un_name(op)} {interp.num_text(a)} - {u64_kind(interp.un_op(op,a,types.Ty.TInt(types.IntTy.U64)))}")
+}
+}
+out
+}
+// `rangehash add|mul N DIGEST`: a digest of the exact intervals the check expects over `interval_pairs`, which the oracle computes again.
+pub fn range_hashes()->List[Str]{
+let all=interval_pairs()
+var out:List[Str]=[]
+for k in 0..2{
+var h=-3750763034362895579
+for p in all{
+let r=if k==0{exact_add(p.0,p.1)}else{exact_mul(p.0,p.1)}
+match r{
+some(iv)=>{
+h=mix(mix(mix(h,1),iv.0),iv.1)
+}
+none=>h=mix(h,0)
+}
+}
+out.push("rangehash {if k==0{"add"}else{"mul"}} {all.len()} {h}")
+}
+out
+}
+// ------------------------------------------------------------------------------ the model's digest
+fn mix(h:Int,v:Int)->Int{
+(h^v).wrap_mul(1099511628211)
+}
+// `refhash TYPE OP DIGEST`: a digest of the model's results over the operand pairs of the type, which
+// `compiler/tests/tools/opt_oracle.py` computes again with arbitrary-precision arithmetic.
+pub fn refhashes(samples:Int)->List[Str]{
+var out:List[Str]=[]
+for t in all_types(){
+let ps=pairs(t,samples)
+for op in all_bins(){
+var h=-3750763034362895579
+for p in ps{
+let r=ref_bin(op,t,p.0,p.1)
+h=mix(mix(h,r.tag),r.v)
+}
+out.push("refhash {ty_name(t)} {bin_name(op)} {ps.len()} {h}")
+}
+for op in all_uns(){
+var h=-3750763034362895579
+let dom=domain(t)
+for x in dom{
+let r=ref_un(op,t,x)
+h=mix(mix(h,r.tag),r.v)
+}
+out.push("refhash {ty_name(t)} {un_name(op)} {dom.len()} {h}")
+}
+}
+out
+}
+// `magic D`: the pair `codegen.magic` gives for each divisor of `lo..hi` that is not a power of two.
+pub fn magics(lo:Int,hi:Int)->List[Str]{
+var out:List[Str]=[]
+for d in lo..hi+1{
+if d>=3 and(d&(d-1))!=0{
+let m=codegen.magic(d)
+out.push("magic {d} {m.0} {m.1}")
+}
+}
+out
+}

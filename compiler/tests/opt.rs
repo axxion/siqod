@@ -236,9 +236,7 @@ fn folding_never_removes_a_trap() {
 /// 4,000,000,000 * 4,000,000,000 is above 2^63: the interpreter took the 64-bit pattern of the product for a `U32` (found by `siq selfcheck-opt`).
 #[test]
 fn a_u32_product_above_two_to_the_63_traps() {
-    let src = std::fs::read_to_string(root().join("tests/opt_traps/u32_product_overflow.sq")).unwrap().replace("
-", "
-");
+    let src = std::fs::read_to_string(root().join("tests/opt_traps/u32_product_overflow.sq")).unwrap().replace("\r\n", "\n");
     for passes in [0, opt::ALL] {
         let got = interpret(&src, passes).unwrap();
         assert!(got.1.as_deref().is_some_and(|t| t.contains("integer overflow")), "passes {passes}: {got:?}");
