@@ -1,7 +1,7 @@
 //! The bugs the differential fuzzer found (`compiler/tests/fuzz/`, `docs/fuzzing.md`), each reduced to a small program in
 //! `compiler/tests/fuzzfound/NAME.sq`. `NAME.out` is what it prints and `NAME.trap` (when there is one) the message of the trap that
 //! ends it (then the status is 101, else 0); both were checked against the documentation or independent arithmetic, not only
-//! recorded. Every program must give exactly that on the interpreter (optimized and not), as native code (optimized and not)
+//! recorded. Every program must give exactly that on the interpreter (optimized and not, and the always-copy one), as native code (optimized and not)
 //! and on wasm where a runtime is installed (a program the module cannot hold is refused with `E0218` and skipped there).
 
 mod common;
@@ -49,6 +49,9 @@ fn every_reduced_bug_stays_fixed_on_every_backend() {
         let mut results: Vec<(&str, Out)> = vec![];
         results.push(("interpreter", siq_in(&work, &["run", &format!("{name}.sq")])));
         results.push(("interpreter --no-opt", siq_in(&work, &["run", &format!("{name}.sq"), "--no-opt"])));
+        // the always-copy oracle (9.22): nothing updated in place, so a reduced bug about sharing shows here too
+        results.push(("interpreter --always-copy", siq_in(&work, &["run", &format!("{name}.sq"), "--always-copy"])));
+        results.push(("interpreter --always-copy --no-opt", siq_in(&work, &["run", &format!("{name}.sq"), "--always-copy", "--no-opt"])));
         for (backend, flags) in [("native", vec![]), ("native --no-opt", vec!["--no-opt"])] {
             let exe = work.join(format!("{name}{}.exe", if flags.is_empty() { "" } else { "-noopt" }));
             let mut args = vec!["build".to_string(), format!("{name}.sq"), "-o".into(), exe.to_string_lossy().into_owned()];

@@ -1,5 +1,5 @@
 //! The differential compiler fuzzer (`compiler/tests/fuzz/`, `docs/fuzzing.md`) on a small fixed batch: the programs of seeds 1 to
-//! 200 (`fuzz/gen.py`) run on the interpreter (the oracle, with and without the optimizer) and as native code (optimizer on
+//! 200 (`fuzz/gen.py`) run on the interpreter (the oracle, with and without the optimizer, and the always-copy one that updates nothing in place) and as native code (optimizer on
 //! and off); standard output, exit status and the text of a trap must be the same for every program. A long run is
 //! `python compiler/tests/fuzz/run.py --siq PATH --work DIR --seeds FIRST COUNT`; `SIQ_FUZZ_SEEDS=FIRST,COUNT` makes this test run
 //! other seeds. The test is skipped where there is no Python 3.
@@ -57,7 +57,7 @@ fn two_hundred_generated_programs_agree_on_interpreter_and_native() {
         .arg(common::siq())
         .arg("--work")
         .arg(&work)
-        .args(["--seeds", &first.to_string(), &count.to_string(), "--batch", "20", "--jobs", &jobs.to_string(), "--backends", "interp-noopt,native"])
+        .args(["--seeds", &first.to_string(), &count.to_string(), "--batch", "20", "--jobs", &jobs.to_string(), "--backends", "interp-noopt,interp-copy,native"])
         .output()
         .unwrap();
     let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
@@ -66,5 +66,6 @@ fn two_hundred_generated_programs_agree_on_interpreter_and_native() {
         panic!("generated programs differ between backends or do not compile:\n{out}\n{findings}\n(the programs are in {})", work.join("findings").display());
     }
     assert!(out.contains(&format!("\"compared:native\": {count}")), "{out}");
+    assert!(out.contains(&format!("\"compared:interp-copy\": {count}")), "{out}");
     let _ = std::fs::remove_dir_all(&work);
 }

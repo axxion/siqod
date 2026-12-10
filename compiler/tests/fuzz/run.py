@@ -2,7 +2,7 @@
 """Differential driver: generated programs on every backend, compared with the interpreter (see docs/fuzzing.md).
 
     python run.py --siq PATH --work DIR --seeds FIRST COUNT [--batch 20] [--jobs 8]
-                  [--backends interp-noopt,native,native-noopt,native-threads,wasm,arm64,rv64,mac] [--emi]
+                  [--backends interp-noopt,interp-copy,interp-copy-noopt,native,native-noopt,native-threads,wasm,arm64,rv64,mac] [--emi]
 
 Programs are generated in batches (one file, one `main` that runs them in turn and prints `#seed` before each), built
 once per backend and run once. A trap or a crash ends a run: the driver reads the segment of every program it saw, then
@@ -153,6 +153,9 @@ class Wasm:
 
 LOCAL = {
     'interp-noopt': lambda: Interp('interp-noopt', ['--no-opt']),
+    # the always-copy oracle (9.22): the interpreter that updates nothing in place and shares nothing it can copy
+    'interp-copy': lambda: Interp('interp-copy', ['--always-copy']),
+    'interp-copy-noopt': lambda: Interp('interp-copy-noopt', ['--always-copy', '--no-opt']),
     'native': lambda: Native('native', []),
     'native-noopt': lambda: Native('native-noopt', ['--no-opt']),
     'wasm': lambda: Wasm(),
