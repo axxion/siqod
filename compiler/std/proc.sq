@@ -266,6 +266,266 @@ argv.free()
 result
 }
 }
+// ---- Signals: Ctrl+C, Ctrl+Break, closing the terminal, termination ----
+/// What the system tells the program to do. POSIX numbers first, then the Windows console control events: `Interrupt` is SIGINT
+/// and Ctrl+C, `Break` SIGQUIT and Ctrl+Break, `Hangup` SIGHUP and the console being closed, `Terminate` SIGTERM and the log-off or
+/// shutdown of the machine.
+@derive(Eq,Show)
+pub enum Signal{
+Interrupt
+Break
+Hangup
+Terminate
+}
+/// The signals of one program, and what has not been taken from them yet: see `proc.signals()`. A value, kept in a `var` and lent as `mut`
+/// to the code that polls it (`fn serve(mut stop:proc.Signals)`); `proc.Signals.fake()` is the one for tests.
+pub struct Signals{
+priv real:Bool
+priv queue:List[Int]
+}
+/// Tells the system that this program takes `Interrupt`, `Break`, `Hangup` and `Terminate` itself instead of ending at once: from here
+/// on they are only noted, and `poll` and `wait` hand them out, so the program can finish what it is doing and end by itself (close
+/// its sockets, write its files, return from `main`). Call it at the start of `main`, before tasks that run on other threads
+/// (`SIQ_THREADS`) are started. At most one `Signals` should poll in a program: a signal is given to whoever asks first, and it is
+/// given once. Two of the same kind before a poll are one. `sg.restore()` gives the default back, so that the next Ctrl+C ends the program
+/// at once (the usual way to answer a second one while shutting down).
+///
+/// On Windows the handler is the console's (a program that is not attached to a console is told of the close, log-off and shutdown
+/// events only), and for `Hangup` and `Terminate` the system ends the process a few seconds after the event whatever the program does.
+/// Native builds only: the interpreter (`siq run`) and `wasm` answer `err(proc.Err.Unsupported(..))`; a test uses `proc.Signals.fake()`.
+pub fn signals()->Res[proc.Signals,proc.Err]!proc{
+if Int.os_windows(){
+return proc.win_signals(true)
+}
+if Int.os_linux(){
+return proc.posix_signals(true)
+}
+if Int.os_macos(){
+return proc.posix_signals(true)
+}
+err(proc.Err.Unsupported("signals need a native build (`siq build`) for Windows, Linux or macOS"))
+}
+@link("kernel32")
+extern"c"{
+@symbol("SetConsoleCtrlHandler")
+fn sg_ctrl_handler(handler:Ptr[U8],add:I32)->I32
+@symbol("Sleep")
+fn sg_sleep(ms:U32)
+}
+@link("c")
+extern"c"{
+@symbol("signal")
+fn sg_signal(sig:I32,handler:Ptr[U8])->Ptr[U8]
+@symbol("poll")
+fn sg_poll(fds:Ptr[U8],n:U64,ms:I32)->I32
+}
+// The flags of the stub (`sys_signal_stub`) the system calls, one byte for each number; `sys_signal_take(k)` swaps the word `k` (the numbers 8k to 8k+7) for 0.
+@intrinsic
+fn sys_signal_stub()->Ptr[U8]
+@intrinsic
+fn sys_signal_take(k:Int)->Int
+fn take_word(k:Int)->Int{
+if Int.os_windows(){
+return proc.sys_signal_take(k)
+}
+if Int.os_linux(){
+return proc.sys_signal_take(k)
+}
+if Int.os_macos(){
+return proc.sys_signal_take(k)
+}
+0
+}
+// The numbers the system uses, in the order of `Signal`.
+fn signal_numbers()->List[Int]{
+if Int.os_windows(){
+[0,1,2,6]
+}else{
+[2,3,1,15]
+}
+}
+// The kind of a number of the system (index of `Signal`), or -1 for one that is not taken.
+fn kind_of(n:Int)->Int{
+if Int.os_windows(){
+if n==0{
+return 0
+}
+if n==1{
+return 1
+}
+if n==2{
+return 2
+}
+if n==5 or n==6{
+return 3
+}
+return 0-1
+}
+if n==2{
+return 0
+}
+if n==3{
+return 1
+}
+if n==1{
+return 2
+}
+if n==15{
+return 3
+}
+0-1
+}
+fn signal_of(kind:Int)->proc.Signal{
+if kind==0{
+return proc.Signal.Interrupt
+}
+if kind==1{
+return proc.Signal.Break
+}
+if kind==2{
+return proc.Signal.Hangup
+}
+proc.Signal.Terminate
+}
+fn kind_index(s:proc.Signal)->Int{
+match s{
+Interrupt=>0
+Break=>1
+Hangup=>2
+Terminate=>3
+}
+}
+fn win_signals(on:Bool)->Res[proc.Signals,proc.Err]!proc{
+unsafe{
+if on{
+// A program started with Ctrl+C turned off (by a parent that ignores it) takes it again: it asked for the signals.
+let _n=sg_ctrl_handler(Ptr.from_addr(0),0.to[I32]())
+}
+if sg_ctrl_handler(proc.sys_signal_stub(),if on{1}else{0}).to[Int]()==0{
+return err(proc.Err.Failed("the console control handler could not be installed"))
+}
+}
+ok(proc.Signals{real:true,queue:[]})
+}
+fn posix_signals(on:Bool)->Res[proc.Signals,proc.Err]!proc{
+unsafe{
+let handler:Ptr[U8]=if on{proc.sys_signal_stub()}else{Ptr.from_addr(0)}
+for n in proc.signal_numbers(){
+let old=sg_signal(n.to[I32](),handler)
+if old.addr()==18446744073709551615{
+return err(proc.Err.Failed("signal {n} could not be taken"))
+}
+}
+}
+ok(proc.Signals{real:true,queue:[]})
+}
+impl proc.Signals{
+/// A `Signals` that the system does not feed, for tests: the signals are the ones `raise` queued, in that order.
+pub fn fake()->proc.Signals{
+proc.Signals{real:false,queue:[]}
+}
+/// Makes `s` pending as if the system had sent it (on a fake this is the only way a signal comes).
+pub fn raise(mut self,s:proc.Signal){
+self.queue.push(proc.kind_index(s))
+}
+fn collect(mut self){
+for k in 0..4{
+let w=proc.take_word(k)
+if w!=0{
+for j in 0..8{
+let b=(w>>(8*j))&255
+if b!=0{
+let kind=proc.kind_of(8*k+j)
+if kind>=0{
+self.queue.push(kind)
+}
+}
+}
+}
+}
+}
+/// The next signal that has arrived and was not given yet, or `none`. Does not wait. The order of signals that arrive between two calls is
+/// the order of their numbers, not of their arrival.
+pub fn poll(mut self)->Opt[proc.Signal]!proc{
+if self.real{
+self.collect()
+}
+if self.queue.is_empty(){
+return none
+}
+some(proc.signal_of(self.queue.remove(0)))
+}
+/// Waits at most `ms` milliseconds (a negative number: as long as it takes) for a signal and gives it; `none` when the time is out. Other
+/// tasks of `std.task` do not run meanwhile: a server that has tasks to serve polls between `task.sleep` calls instead. A fake does not wait:
+/// it answers `none` when nothing is queued.
+pub fn wait(mut self,ms:Int)->Opt[proc.Signal]!proc{
+var left=ms
+loop{
+match self.poll(){
+some(s)=>return some(s)
+none=>{}
+}
+if not self.real or(ms>=0 and left<=0){
+return none
+}
+let slice=if ms<0 or left>20{20}else{left}
+proc.nap(slice)
+if ms>=0{
+left-=slice
+}
+}
+}
+/// Gives the default back for what `signals()` took (Ctrl+C ends the program again). What is pending is kept.
+pub fn restore(self)->Res[(),proc.Err]!proc{
+if not self.real{
+return ok(())
+}
+if Int.os_windows(){
+return match proc.win_signals(false){
+ok(_)=>ok(())
+err(e)=>err(e)
+}
+}
+if Int.os_linux(){
+return match proc.posix_signals(false){
+ok(_)=>ok(())
+err(e)=>err(e)
+}
+}
+if Int.os_macos(){
+return match proc.posix_signals(false){
+ok(_)=>ok(())
+err(e)=>err(e)
+}
+}
+ok(())
+}
+}
+// Sleeps `ms` milliseconds, or until a signal arrives where the system wakes a sleep for it.
+fn nap(ms:Int){
+unsafe{
+if Int.os_windows(){
+sg_sleep(ms.to[U32]())
+}
+if Int.os_linux(){
+let _r=sg_poll(Ptr.from_addr(0),0.to[U64](),ms.to[I32]())
+}
+if Int.os_macos(){
+let _r=sg_poll(Ptr.from_addr(0),0.to[U64](),ms.to[I32]())
+}
+}
+}
+test"a fake gives the signals that were raised, in order, and then none"{
+var sg=proc.Signals.fake()
+assert sg.poll()==none
+sg.raise(proc.Signal.Terminate)
+sg.raise(proc.Signal.Interrupt)
+assert sg.poll()==some(proc.Signal.Terminate)
+assert sg.wait(1000)==some(proc.Signal.Interrupt)
+assert sg.wait(1000)==none
+assert sg.wait(-1)==none
+assert sg.restore().is_ok()
+}
 // ---- Capturing programs: `proc.command` ----
 /// What a finished program left: its exit status (a program killed by a signal answers 128 plus the signal, as `run` does),
 /// the signal that killed it (0 when none; always 0 on Windows), what it wrote to standard output and to standard error (bytes,

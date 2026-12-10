@@ -1,4 +1,4 @@
-# Topic: process (std.proc: run external tools and read what they print)
+# Topic: process (std.proc: run external tools and read what they print; take Ctrl+C and SIGTERM)
 
 ```siqod
 // `verilator --version` prints `Verilator 5.020 2024-01-01 rev v5.020`: the version is the second word.
@@ -43,3 +43,40 @@ fn lint(dir:Str,file:Str)->Str!proc{
 - `.status()` runs the tool as `proc.run` does (it shares this program's output and error; `Res[Int, proc.Err]`), with the arguments, environment, directory, input and time limit of the command. `proc.run(program, args)` stays: `Res[Int, Str]`.
 - Native builds for Windows, Linux and macOS. The interpreter (`siq run`) and `wasm` answer `err(proc.Err.Unsupported(..))`: build the program (`siq build`) to run tools. The call waits for the tool: other tasks of `std.task` do not run meanwhile.
 - A dependency needs `caps = [{ proc = ["verilator"] }]`; `proc.command("verilator")` and `proc.output("verilator", ..)` must name the program as a string literal (`E0219`, `E0220`) as `proc.run` does; the fields of a command are private, so the literal is the program that runs.
+
+## Signals: stop cleanly on Ctrl+C or SIGTERM
+
+```siqod
+use std.http
+use std.task
+use std.io
+// Serves until Ctrl+C, SIGTERM, SIGHUP or Ctrl+Break: the requests in hand are answered, then `main` returns.
+pub fn main()!proc!net!io!async!panic{
+    let first=match proc.signals(){
+        ok(s)=>s
+        err(e)=>{
+            io.print("no signals: {e.message()}")
+            return
+        }
+    }
+    let srv=http.listen("127.0.0.1",8080).unwrap()
+    task.scope(|t|{
+        t.spawn(||{
+            var stop=first
+            var got=stop.poll()
+            while got.is_none(){
+                task.sleep(50)
+                got=stop.poll()
+            }
+            io.print("stopping on {got.unwrap()}")
+            srv.shutdown(5000)
+        })
+        srv.serve(|req|http.reply(200,"hello {req.path}"))
+    })
+}
+```
+
+- `proc.signals() -> Res[proc.Signals, proc.Err] !proc` takes `Interrupt` (SIGINT, Ctrl+C), `Break` (SIGQUIT, Ctrl+Break), `Hangup` (SIGHUP, the console closed) and `Terminate` (SIGTERM, log-off and shutdown on Windows): from then on they are only noted. Call it first in `main`, before tasks on other threads (`SIQ_THREADS`); one `Signals` should poll in a program.
+- `sg.poll() -> Opt[proc.Signal]` gives the next one that arrived (once; two of a kind before a poll are one) and never waits. `sg.wait(ms)` waits up to `ms` (negative: until one comes) and stops every task meanwhile: a server polls between `task.sleep` calls as above. `sg.restore()` gives the default back, so that the next Ctrl+C ends the program at once. `Signals` is a value: lend it as `mut` (`fn serve(mut stop:proc.Signals)`).
+- Windows: Hangup and Terminate end the process a few seconds after the event whatever the program does, so shutdown must be quick; a program with no console is told of close, log-off and shutdown only.
+- Tests: `var sg=proc.Signals.fake()`, `sg.raise(proc.Signal.Terminate)` makes one pending (the fake never waits: `wait` answers `none` when nothing is queued). The interpreter and `wasm` answer `err(proc.Err.Unsupported(..))` for the real one, as for `proc.command`.
