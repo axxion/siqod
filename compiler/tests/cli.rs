@@ -275,6 +275,14 @@ fn test_prints_what_was_recorded() {
     std::fs::copy(&b, dir.join("props_pass.sq")).unwrap();
     let o = siq(&dir, &["test", "basic.sq", "props_pass.sq"]);
     rec.check("test basic.sq props_pass.sq", &shown_test(&o, &dir));
+    // 9.5: a failed test shows what it printed (also under `--sim`), a passing one only with `--show-output`.
+    std::fs::copy(manifest().join("tests/cli/test/output.sq"), dir.join("output.sq")).unwrap();
+    for extra in [&["--show-output"][..], &["--sim"], &["--sim", "--show-output", "--sim-runs", "3"], &["--jobs", "2", "--show-output"]] {
+        let mut args = vec!["test", "output.sq"];
+        args.extend_from_slice(extra);
+        let o = siq(&dir, &args);
+        rec.check(&format!("test output.sq {}", extra.join(" ")), &shown_test(&o, &dir));
+    }
     rec.finish();
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1164,3 +1164,138 @@ fn the_root_package_starts_any_program_and_the_interpreter_says_it_cannot() {
     let _ = std::fs::remove_dir_all(&helper);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 7.35g: a library whose root file is `src/lib.sq` is one module however it is imported (`use pkg.lib` and `use app.lib`, by
+/// several modules): its tests run once and its types are the same type on both paths.
+#[test]
+fn the_root_library_file_is_one_module_however_it_is_imported() {
+    let lib = "pub struct P {\n    pub x: Int\n}\n\npub fn mk(x: Int) -> P {\n    P { x: x }\n}\n\ntest \"lib once\" {\n    assert mk(1).x == 1\n}\n";
+    let a = "use pkg.lib\n\npub fn twice(p: lib.P) -> lib.P {\n    lib.mk(p.x * 2)\n}\n\ntest \"a once\" {\n    assert twice(lib.mk(2)).x == 4\n}\n";
+    // `a.twice` takes the type that `use pkg.lib` names: the same type as `l.P` of `use app.lib`.
+    let b = "use app.lib as l\nuse pkg.a\n\npub fn thrice(p: l.P) -> l.P {\n    let q = a.twice(p)\n    l.mk(q.x + p.x)\n}\n\ntest \"b once\" {\n    assert thrice(l.mk(2)).x == 6\n}\n";
+    let pkg = package("rootlib", &[("src/lib.sq", lib), ("src/a.sq", a), ("src/b.sq", b)]);
+    std::fs::remove_file(pkg.join("src/main.sq")).unwrap();
+    let out = siq(&pkg, &["test"]);
+    let shown = text(&out.stdout);
+    assert!(out.status.success(), "{shown}{}", text(&out.stderr));
+    for name in ["lib once", "a once", "b once"] {
+        assert_eq!(shown.matches(&format!("\"{name}\"")).count(), 1, "{shown}");
+    }
+    assert!(shown.contains("3 passed, 0 failed"), "{shown}");
+    let out = siq(&pkg, &["check"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
+/// 9.3: `use pkg.hashes` makes `hashes` the module; calling it is E0416 with the patch `hashes.hashes` (a guess), and a function of the file with
+/// the module's name is one E0201 that says what to do.
+#[test]
+fn a_module_with_the_name_of_a_function_says_so() {
+    let hashes = "pub fn hashes() -> List[Int] {\n    [1, 2]\n}\n";
+    let app = "use pkg.hashes\n\nfn main() {\n    let v = hashes()\n    print(\"{v.len()}\")\n}\n";
+    let pkg = package("modfn", &[("src/main.sq", app), ("src/hashes.sq", hashes)]);
+    let out = siq(&pkg, &["check"]);
+    let err = text(&out.stderr);
+    assert!(!out.status.success());
+    assert_eq!(err.matches("error[").count(), 1, "{err}");
+    assert!(err.contains("error[E0416]: `hashes` is the module here, not a function") && err.contains("fix: replace `hashes` at 4:13 with `hashes.hashes`"), "{err}");
+    // A guess: only `--all` applies it, and then the program runs.
+    siq(&pkg, &["fix"]);
+    assert!(!std::fs::read_to_string(pkg.join("src/main.sq")).unwrap().contains("hashes.hashes"));
+    siq(&pkg, &["fix", "--all"]);
+    let out = siq(&pkg, &["run"]);
+    assert_eq!(text(&out.stdout), "2\n", "{}", text(&out.stderr));
+    // The collision at the definition: one error, and the call of the function is not a second one.
+    let app = "use pkg.hashes\n\nfn hashes() -> Int {\n    3\n}\n\nfn main() {\n    print(\"{hashes()}\")\n}\n";
+    std::fs::write(pkg.join("src/main.sq"), app).unwrap();
+    let out = siq(&pkg, &["check"]);
+    let err = text(&out.stderr);
+    assert_eq!(err.matches("error[").count(), 1, "{err}");
+    assert!(err.contains("error[E0201]: `hashes` is already defined by an import") && err.contains("rename the function"), "{err}");
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
+/// The law of `fix` (it never makes a program worse and converges) for the patches that only the whole package sees (9.3): `fix` and
+/// `fix --all` in a package leave no more errors than there were, no new error code from the safe patches, and are a fixpoint after one run.
+#[test]
+fn fix_in_a_package_never_makes_it_worse_and_converges() {
+    let hashes = "pub fn hashes() -> List[Int] {
+    [1, 2]
+}
+";
+    let nofn = "pub fn other() -> Int {
+    1
+}
+";
+    let cases = [
+        ("a module called", "use pkg.hashes
+
+fn main() {
+    let v = hashes()
+    print(\"{v.len()}\")
+}
+", hashes),
+        ("a module without that function", "use pkg.hashes
+
+fn main() {
+    let v = hashes()
+    print(\"{v}\")
+}
+", nofn),
+        ("a function with the module's name", "use pkg.hashes
+
+fn hashes() -> Int {
+    3
+}
+
+fn main() {
+    print(\"{hashes()}\")
+}
+", hashes),
+    ];
+    let codes = |pkg: &Path| -> Vec<String> {
+        let err = text(&siq(pkg, &["check"]).stderr);
+        err.lines().filter_map(|l| l.strip_prefix("error[").and_then(|r| r.split(']').next()).map(|c| c.to_string())).collect()
+    };
+    for (name, app, module) in cases {
+        for all in [false, true] {
+            let pkg = package("fixlaw", &[("src/main.sq", app), ("src/hashes.sq", module)]);
+            let before = codes(&pkg);
+            let args: Vec<&str> = if all { vec!["fix", "--all"] } else { vec!["fix"] };
+            siq(&pkg, &args);
+            let after = codes(&pkg);
+            if !all {
+                assert!(after.len() <= before.len(), "{name}: {before:?} became {after:?}");
+                assert!(after.iter().all(|c| before.contains(c)), "{name}: new error in {after:?} (was {before:?})");
+            }
+            let once = std::fs::read_to_string(pkg.join("src/main.sq")).unwrap();
+            siq(&pkg, &args);
+            assert_eq!(once, std::fs::read_to_string(pkg.join("src/main.sq")).unwrap(), "{name}: fix is not a fixpoint after one run");
+            let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+        }
+    }
+}
+
+/// 9.6: `siq ctx std.MODULE [SYMBOL]` (also `std.MODULE.SYMBOL`) is the API of a library module or what one of its symbols needs.
+#[test]
+fn ctx_takes_a_library_module_and_a_symbol_of_it() {
+    let dir = scratch("ctx_std");
+    let whole = siq(&dir, &["ctx", "std.http"]);
+    assert!(whole.status.success(), "{}", text(&whole.stderr));
+    assert!(text(&whole.stdout).contains("pub struct Server"), "{}", text(&whole.stdout));
+    for args in [["ctx", "std.http", "Server"], ["ctx", "std.http", "http.Server"], ["ctx", "std.http.Server", ""]] {
+        let a: Vec<&str> = args.iter().copied().filter(|a| !a.is_empty()).collect();
+        let out = siq(&dir, &a);
+        let shown = text(&out.stdout);
+        assert!(out.status.success(), "{a:?}: {}", text(&out.stderr));
+        assert!(shown.contains("pub struct Server") && shown.contains("impl http.Server"), "{a:?}: {shown}");
+        assert!(shown.len() < text(&whole.stdout).len(), "{a:?}: the type's context is smaller than the module's api");
+    }
+    let out = siq(&dir, &["ctx", "std.http", "listen"]);
+    assert!(text(&out.stdout).contains("pub fn listen("), "{}", text(&out.stdout));
+    let out = siq(&dir, &["ctx", "std.nothere", "X"]);
+    assert!(!out.status.success() && text(&out.stderr).contains("no module `std.nothere`"), "{}", text(&out.stderr));
+    let out = siq(&dir, &["ctx", "std.http", "Nothing"]);
+    assert!(!out.status.success() && text(&out.stderr).contains("no item named `Nothing`"), "{}", text(&out.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}

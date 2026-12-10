@@ -1,6 +1,7 @@
 // The command lines of `fix`, `ctx`, `api` and `query` (see `tools.sq`).
 use std.io
 use std.fs
+use pkg.ast
 use pkg.build
 use pkg.cliout
 use pkg.diag
@@ -67,25 +68,31 @@ err(cliout.Out{status:1,out:"",errs:cliout.line(diag.render_human(f.diags,f.sour
 }
 /// `fix [--all] [--dry-run] [FILE...]`: apply the safe patches (`--all`: the guesses too) to each file, or to the
 /// sources of the package around the working directory.
-pub fn fix_run(args:List[Str])->cliout.Out!fs{
+pub fn fix_run(args:List[Str])->cliout.Out!fs!net{
 let all=args.contains("--all")
 let dry=args.contains("--dry-run")
 var paths=positional(args)
+var package_root:Opt[Str]=none
 if paths.is_empty(){
 match runner.find_package(){
-some(root)=>walk("{root}/src",mut paths)
+some(root)=>{
+walk("{root}/src",mut paths)
+package_root=some(root)
+}
 none=>return cliout.failure(2,"no input files, and no `siq.toml` in this directory or above")
 }
 }
 var status=0
 var out=""
 var errs=""
+var done:List[(Str,Str)]=[]
 for path in paths{
 let text=match srcread.text(path){
 ok(t)=>t
 err(_)=>return cliout.Out{status:2,out:out,errs:"{errs}{cliout.line("error: cannot read `{path}`")}"}
 }
 let r=tools.fix(text,all,build.std_dir(std_of(args)))
+done.push((path,r.text))
 if dry{
 out="{out}{cliout.as_it_is(r.text)}"
 }else if r.applied>0{
@@ -110,6 +117,31 @@ errs="{errs}{cliout.line("{path}: {r.applied} fix{if r.applied==1 { "" } else { 
 if errors>0{
 status=1
 }
+}
+// The package seen whole (9.3): what only it can see (`use pkg.m` makes `m` the module), and the verdict on its errors.
+match package_root{
+some(root)=>{
+let pk=tools.fix_package(front.main_file(root),done,all,build.std_dir(std_of(args)))
+if pk.2>=0{
+status=if pk.2>0{1}else{0}
+}
+if pk.1>0{
+for k in 0..done.len(){
+if pk.0[k].1!=done[k].1{
+if dry{
+out="{out}{cliout.as_it_is(pk.0[k].1)}"
+}else{
+match fs.write_text(pk.0[k].0,pk.0[k].1){
+ok(_)=>{}
+err(_)=>return cliout.Out{status:2,out:out,errs:"{errs}{cliout.line("error: cannot write `{pk.0[k].0}`")}"}
+}
+}
+}
+}
+errs="{errs}{cliout.line("package: {pk.1} fix{if pk.1==1 { "" } else { "es" }} applied, {pk.2} error{if pk.2==1 { "" } else { "s" }} left")}"
+}
+}
+none=>{}
 }
 cliout.Out{status:status,out:out,errs:errs}
 }
@@ -140,7 +172,7 @@ none=>break
 out
 }
 /// `fix`, printed.
-pub fn fix_cli(args:List[Str])!fs!io!unsafe!ffi{
+pub fn fix_cli(args:List[Str])!fs!io!net!unsafe!ffi{
 cliout.show(fix_run(args))
 }
 /// `fmt [--check] [FILE...]`: format each file in place (`--check`: only name the files that would change),
@@ -195,11 +227,50 @@ if status!=0{
 proc.quit(status)
 }
 }
-/// `ctx FILE SYMBOL`: the signatures and documentation needed to use SYMBOL.
+// `ctx std.MODULE [SYMBOL]` (also `std.MODULE.SYMBOL`): the module's API, or what is needed to use one of its symbols.
+fn ctx_module(a:List[Str],args:List[Str])->cliout.Out!fs!net{
+let parts=a[0].split(".")
+let m=parts[1]
+if not stdlink.modules_known().contains(m){
+return cliout.failure(1,"no module `std.{m}`; modules: {stdlink.modules_known().join(", ")}")
+}
+var symbol=if a.len()==2{a[1]}else{""}
+if parts.len()>2{
+if a.len()==2 or parts.len()>4{
+return cliout.Out{status:2,out:"",errs:cliout.line("usage: siq ctx std.<module> [<symbol>]")}
+}
+symbol=parts.drop(2).join(".")
+}
+let p=match tools.load_module(m,build.std_dir(std_of(args))){
+ok(x)=>x
+err(f)=>return cliout.failure(1,build.error_text(f.message))
+}
+if symbol==""{
+return cliout.Out{status:0,out:cliout.as_it_is(tools.api(p,some(m))),errs:""}
+}
+// Only the items of the module are looked at: another module may have a type of the same name.
+var mine:List[ast.Item]=[]
+for item in p.items{
+if item.origin==some(m){
+mine.push(item)
+}
+}
+let only=tools.Project{ck:p.ck,items:mine,text:p.text,user_len:p.user_len,source:p.source}
+// The items of a library module are named `module.item`; a method is `module.Type.method`.
+let sym=if symbol.starts_with("{m}."){symbol}else{"{m}.{symbol}"}
+match tools.ctx(only,sym){
+ok(text)=>cliout.Out{status:0,out:cliout.as_it_is(text),errs:""}
+err(e)=>cliout.failure(1,"{e.replace("`{m}.","`")} in `std.{m}`")
+}
+}
+/// `ctx FILE SYMBOL`: the signatures and documentation needed to use SYMBOL. `ctx std.MODULE [SYMBOL]`: the same for a library module.
 pub fn ctx_run(args:List[Str])->cliout.Out!fs!net{
 let a=positional(args)
+if a.len()>=1 and a[0].starts_with("std.")and a.len()<=2 and not fs.exists(a[0]){
+return ctx_module(a,args)
+}
 if a.len()!=2{
-return cliout.Out{status:2,out:"",errs:cliout.line("usage: siq ctx <file.sq> <symbol>")}
+return cliout.Out{status:2,out:"",errs:cliout.line("usage: siq ctx <file.sq> <symbol> | siq ctx std.<module> [<symbol>]")}
 }
 let p=match project(a[0],args){
 ok(x)=>x

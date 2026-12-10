@@ -34,22 +34,44 @@ cases:Int
 // `--sim`: how many seeds the test ran with (-1: not simulated) and the seed it failed with (-1: none).
 sim:Int
 seed:Int
+// What the test printed (`print`, `io.write`, `io.eprint`), in order.
+out:Str
 }
-fn json_line(r:Ran)->Str{
+// The lines of what a test printed, under its result: shown for a failed test, and for the others with `--show-output`.
+fn output_lines(r:Ran)->Str{
+if r.out.trim()==""{
+return ""
+}
+var lines=r.out.split("\n")
+if lines.len()>0 and lines[lines.len()-1]==""{
+lines.pop()
+}
+var shown=lines.map(|l|"    {l}")
+if shown.len()>200{
+let more=shown.len()-200
+shown=shown.take(200)
+shown.push("    ... {more} more lines")
+}
+"\n  output:\n{shown.join("\n")}"
+}
+fn json_line(r:Ran,show:Bool)->Str{
 let error=match r.failure{
 some(m)=>diag.json_str(m)
 none=>"null"
 }
-let cases=if r.cases>=0{",\"cases\":{r.cases}"}else if r.sim>=0{",\"sim\":{r.sim}{if r.seed>=0{",\"seed\":{r.seed}"}else{""}}"}else{""}
+var cases=if r.cases>=0{",\"cases\":{r.cases}"}else if r.sim>=0{",\"sim\":{r.sim}{if r.seed>=0{",\"seed\":{r.seed}"}else{""}}"}else{""}
+if r.out!=""and(show or r.failure.is_some()){
+cases="{cases},\"output\":{diag.json_str(r.out)}"
+}
 "\{\"file\":{diag.json_str(r.file)},\"test\":{diag.json_str(r.name)},\"ok\":{r.failure.is_none()},\"micros\":{r.micros}{cases},\"error\":{error}\}"
 }
-fn text_line(r:Ran)->Str{
+fn text_line(r:Ran,show:Bool)->Str{
 match r.failure{
 none=>{
 let cases=if r.cases>=0{"{r.cases} cases, "}else if r.sim>=0{"{r.sim} seeds, "}else{""}
-"ok    {r.file} \"{r.name}\" ({cases}{r.micros} us)"
+"ok    {r.file} \"{r.name}\" ({cases}{r.micros} us){if show{output_lines(r)}else{""}}"
 }
-some(m)=>"FAIL  {r.file} \"{r.name}\": {m}"
+some(m)=>"FAIL  {r.file} \"{r.name}\": {m}{output_lines(r)}"
 }
 }
 // Whether `name` is one the filters ask for: none given asks for all; a filter with `*` or `?` is a glob over the whole
@@ -97,17 +119,36 @@ j+=1
 }
 j==p.len()
 }
-// Runs one test or property of the program on `it`.
+// What the program printed since the last call (the host of the runner keeps it: `host.capturing`).
+fn take_output(mut it:interp.Interp)->Str{
+let h=it.host
+match h("test.take_output",[]){
+ok(v)=>{
+match v{
+RStr(s)=>s
+_=>""
+}
+}
+err(_)=>""
+}
+}
+// Runs one test or property of the program on `it`, with what it printed.
 fn run_one(mut it:interp.Interp,file:Str,t:lower.TestInfo,dir:Str)->Ran!time!fs{
+let _before=take_output(mut it)
+var r=run_one_raw(mut it,file,t,dir)
+r.out=take_output(mut it)
+r
+}
+fn run_one_raw(mut it:interp.Interp,file:Str,t:lower.TestInfo,dir:Str)->Ran!time!fs{
 let start=time.now()
 if t.is_fuzz{
 // A `fuzz` block runs its saved inputs: the empty one and the files of its directory.
 let r=fuzzer.replay(mut it,t,dir)
-return Ran{file:file,name:t.name,failure:r.failure,micros:time.elapsed(start).nanos()/1000,cases:r.inputs,sim:-1,seed:-1}
+return Ran{file:file,name:t.name,failure:r.failure,micros:time.elapsed(start).nanos()/1000,cases:r.inputs,sim:-1,seed:-1,out:""}
 }
 if t.is_prop{
 let r=props.run(mut it,t.name,t.fid,t.params)
-return Ran{file:file,name:t.name,failure:r.failure,micros:time.elapsed(start).nanos()/1000,cases:r.cases,sim:-1,seed:-1}
+return Ran{file:file,name:t.name,failure:r.failure,micros:time.elapsed(start).nanos()/1000,cases:r.cases,sim:-1,seed:-1,out:""}
 }
 it.reset()
 var failure:Opt[Str]=none
@@ -115,7 +156,7 @@ match it.call(t.fid,own[]){
 ok(_)=>{}
 err(m)=>failure=some(m)
 }
-Ran{file:file,name:t.name,failure:failure,micros:time.elapsed(start).nanos()/1000,cases:-1,sim:-1,seed:-1}
+Ran{file:file,name:t.name,failure:failure,micros:time.elapsed(start).nanos()/1000,cases:-1,sim:-1,seed:-1,out:""}
 }
 // What a worker needs to run its share of the tests: how to build the program (each worker builds its own, so that no two
 // threads count references to the same values: on a program shared between threads every read costs an atomic add, which
@@ -148,7 +189,7 @@ front.program_diag_in(j.main,build.std_dir(j.stddir),true,true,j.passes,j.whole)
 match built{
 ok(checked)=>{
 let p=checked.0
-var it=interp.new_runner(p.0,p.1,host.make([],false))
+var it=interp.new_runner(p.0,p.1,host.capturing(host.make([],false)))
 loop{
 let k=j.next.add(1)
 if k>=j.ids.len(){
@@ -165,7 +206,7 @@ out
 // whatever the order they finished in.
 fn run_all(p:lower.Lowered,ids:List[Int],dirs:List[Str],main_path:Str,stddir:Str,passes:Int,whole:Bool,jobs:Int)->List[Ran]!io!fs!env!time!net!unsafe!ffi!async{
 if jobs<=1 or ids.len()<2{
-var it=interp.new_runner(p.0,p.1,host.make([],false))
+var it=interp.new_runner(p.0,p.1,host.capturing(host.make([],false)))
 var out:List[Ran]=[]
 for id in ids{
 out.push(run_one(mut it,main_path,p.5[id],dirs[out.len()]))
@@ -192,7 +233,7 @@ var out:List[Ran]=[]
 for k in 0..ids.len(){
 match by.get(k){
 some(r)=>out.push(r)
-none=>out.push(Ran{file:main_path,name:p.5[ids[k]].name,failure:some("the test did not run: a worker could not build the program"),micros:0,cases:-1,sim:-1,seed:-1})
+none=>out.push(Ran{file:main_path,name:p.5[ids[k]].name,failure:some("the test did not run: a worker could not build the program"),micros:0,cases:-1,sim:-1,seed:-1,out:""})
 }
 }
 out
@@ -224,7 +265,7 @@ front.program_diag_in(j.main,build.std_dir(j.stddir),true,true,j.passes,j.whole)
 match built{
 ok(checked)=>{
 let p=checked.0
-var it=interp.new_runner(p.0,p.1,host.make([],false))
+var it=interp.new_runner(p.0,p.1,host.capturing(host.make([],false)))
 it.tally_start()
 loop{
 let k=j.next.add(1)
@@ -241,7 +282,7 @@ err(_)=>(out,[],Map.new())
 // `run_all` with the interpreter counting blocks and branches: the results, and the coverage of the program's files. On one thread it
 // is the one interpreter; on more each worker has its own and the counts are added up (a block's count is how often it ran in all).
 fn run_covered(p:lower.Lowered,ids:List[Int],dirs:List[Str],main_path:Str,src:diag.Source,stddir:Str,passes:Int,whole:Bool,jobs:Int)->(List[Ran],List[coverage.FileCov])!io!fs!env!time!net!unsafe!ffi!async{
-var it=interp.new_runner(p.0,p.1,host.make([],false))
+var it=interp.new_runner(p.0,p.1,host.capturing(host.make([],false)))
 it.tally_start()
 if jobs<=1 or ids.len()<2{
 var out:List[Ran]=[]
@@ -280,7 +321,7 @@ var out:List[Ran]=[]
 for k in 0..ids.len(){
 match by.get(k){
 some(r)=>out.push(r)
-none=>out.push(Ran{file:main_path,name:p.5[ids[k]].name,failure:some("the test did not run: a worker could not build the program"),micros:0,cases:-1,sim:-1,seed:-1})
+none=>out.push(Ran{file:main_path,name:p.5[ids[k]].name,failure:some("the test did not run: a worker could not build the program"),micros:0,cases:-1,sim:-1,seed:-1,out:""})
 }
 }
 (out,coverage.collect_counts(p.0,p.5,src,it.tally_base,tally,outs))
@@ -295,6 +336,8 @@ slots:Int
 hash:Int
 hits:List[(Int,Int)]
 micros:Int
+// What the test printed on standard output.
+printed:Str
 }
 // The tests the native program runs: the plain `test` blocks (a `prop` and a `fuzz` block need the interpreter's generators).
 fn plain(t:lower.TestInfo)->Bool{
@@ -332,6 +375,10 @@ let said=match fs.read_text(serr){
 ok(t)=>t.trim()
 err(_)=>""
 }
+let printed=match fs.read_text(sout){
+ok(t)=>t
+err(_)=>""
+}
 var hits:List[(Int,Int)]=[]
 var slots=0
 var hash=0
@@ -357,7 +404,7 @@ let _a=fs.remove(out)
 let _b=fs.remove(sout)
 let _c=fs.remove(serr)
 let why=if said!=""{said}else{"the native program stopped with status {status}"}
-NRun{ok:good,err:why,slots:slots,hash:hash,hits:hits,micros:time.elapsed(start).nanos()/1000}
+NRun{ok:good,err:why,slots:slots,hash:hash,hits:hits,micros:time.elapsed(start).nanos()/1000,printed:printed}
 }
 fn native_work(j:NJob)->List[(Int,NRun)]!fs!unsafe!ffi!time{
 var out:List[(Int,NRun)]=[]
@@ -442,7 +489,7 @@ let _o=ran_native.insert(r.0,r.1)
 }
 }
 }
-var it=interp.new_runner(p.0,p.1,host.make([],false))
+var it=interp.new_runner(p.0,p.1,host.capturing(host.make([],false)))
 it.tally_start()
 var out:List[Ran]=[]
 for k in 0..ids.len(){
@@ -465,7 +512,7 @@ let key=at*4096+(if o>4095{4095}else{o})
 let _o=it.tally_out.insert(key,it.tally_out.get(key).unwrap_or(0)+h.1)
 }
 }
-out.push(Ran{file:main_path,name:t.name,failure:none,micros:r.micros,cases:-1,sim:-1,seed:-1})
+out.push(Ran{file:main_path,name:t.name,failure:none,micros:r.micros,cases:-1,sim:-1,seed:-1,out:r.printed})
 }else{
 // Failed natively: the interpreter says why, and counts what the test ran before it did.
 var again=run_one(mut it,main_path,t,dirs[k])
@@ -493,25 +540,27 @@ return run_one(mut it,file,t,dir)
 }
 var micros=0
 var n=0
+var last=""
 for s in seeds{
 it.host=simhost.make(base,s)
 let r=run_one(mut it,file,t,dir)
+last=r.out
 n+=1
 micros+=r.micros
 match r.failure{
 some(m)=>{
 it.host=base
-return Ran{file:file,name:t.name,failure:some("{m}\n  simulated with seed {s}: run it again with `siq test --sim --seed {s}`"),micros:micros,cases:-1,sim:n,seed:s}
+return Ran{file:file,name:t.name,failure:some("{m}\n  simulated with seed {s}: run it again with `siq test --sim --seed {s}`"),micros:micros,cases:-1,sim:n,seed:s,out:r.out}
 }
 none=>{}
 }
 }
 it.host=base
-Ran{file:file,name:t.name,failure:none,micros:micros,cases:-1,sim:n,seed:-1}
+Ran{file:file,name:t.name,failure:none,micros:micros,cases:-1,sim:n,seed:-1,out:last}
 }
 // `run_all` on one thread under the simulation of `seeds`.
 fn run_simulated(p:lower.Lowered,ids:List[Int],dirs:List[Str],main_path:Str,seeds:List[Int])->List[Ran]!io!fs!env!time!net!unsafe!ffi{
-let base=host.make([],false)
+let base=host.capturing(host.make([],false))
 var it=interp.new_runner(p.0,p.1,base)
 var out:List[Ran]=[]
 for id in ids{
@@ -536,6 +585,7 @@ var with_native=false
 var lcov_path=""
 var cov_min=-1
 var with_sim=false
+var show_output=false
 var with_deps=false
 var sim_seed=-1
 var sim_runs=100
@@ -612,6 +662,8 @@ io.eprint("error: --coverage-min needs a number, found `{text}`")
 proc.quit(2)
 }
 }
+}else if a=="--show-output"{
+show_output=true
 }else if a=="--sim"{
 with_sim=true
 }else if a=="--seed"or a.starts_with("--seed=")or a=="--sim-runs"or a.starts_with("--sim-runs="){
@@ -849,9 +901,9 @@ broken.push(files[k])
 }
 }
 if o.json{
-json_out.push(json_line(r))
+json_out.push(json_line(r,show_output))
 }else{
-print(text_line(r))
+print(text_line(r,show_output))
 }
 }
 if only_changed and filters.is_empty(){

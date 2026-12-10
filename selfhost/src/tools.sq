@@ -258,6 +258,148 @@ current=apply_all(current,edits)
 let done=if only.is_empty(){tidy(current,applied)}else{current}
 Fixed{text:done,applied:applied,remaining:check_text(done,stddir,ed)}
 }
+// The index in `files` of the file the part named `name` is (paths as `siq` names them: with or without a leading `./`).
+fn file_of(files:List[(Str,Str)],name:Str)->Int{
+let want=if name.starts_with("./"){name.byte_slice(2,name.byte_len())}else{name}
+for k in 0..files.len(){
+let have=if files[k].0.starts_with("./"){files[k].0.byte_slice(2,files[k].0.byte_len())}else{files[k].0}
+if have==want or have.ends_with("/{want}"){
+return k
+}
+}
+-1
+}
+/// The patches of the diagnostics of a whole package (9.3): (index of the file, the fix in the file's own offsets, the diagnostic) of
+/// each diagnostic whose edits lie in one file of `files`; a diagnostic that only the package can raise (a module called as a function) has no single-file check.
+fn package_patches(diags:List[diag.Diag],source:diag.Source,files:List[(Str,Str)],all:Bool)->List[(Int,diag.Diag,List[diag.Fix])]{
+var out:List[(Int,diag.Diag,List[diag.Fix])]=[]
+for d in diags{
+if d.fixes.is_empty()or not(all or d.safe_fix()){
+continue
+}
+var at=-1
+var local:List[diag.Fix]=[]
+var single=true
+for f in d.fixes{
+let name=source.locate(f.lo).0
+let k=file_of(files,name)
+if k<0 or(at>=0 and k!=at){
+single=false
+break
+}
+at=k
+let base=source.file_pos(f.lo)
+local.push(diag.Fix{lo:base,hi:base+(f.hi-f.lo),text:f.text})
+}
+if single and at>=0{
+out.push((at,d,local))
+}
+}
+out
+}
+fn with_patches(files:List[(Str,Str)],picks:List[(Int,diag.Diag,List[diag.Fix])])->List[(Str,Str)]{
+var out:List[(Str,Str)]=[]
+for k in 0..files.len(){
+var edits:List[diag.Fix]=[]
+for p in picks{
+if p.0==k{
+for f in p.2{
+edits.push(f)
+}
+}
+}
+out.push((files[k].0,if edits.is_empty(){files[k].1}else{apply_all(files[k].1,edits)}))
+}
+out
+}
+/// The diagnostics of the package as the files `files` (path, text) make it; none when the package cannot be loaded.
+fn package_check(entry:Str,files:List[(Str,Str)],stddir:Str)->Opt[(List[diag.Diag],diag.Source)]!fs!net{
+match front.check_over(entry,stddir,true,files,""){
+ok(c)=>some(c)
+err(_)=>none
+}
+}
+/// `fix` for the files of a package seen together (9.3): the patches of the diagnostics that need the whole package (`use pkg.m` makes `m`
+/// the module, not a function of the file) are applied until none applies. As in a single file, a safe patch is kept only if the package
+/// has no more errors of its own phase or an earlier one afterwards. Returns the files as they are now, the patches applied and the errors the package
+/// has then (`-1`: it cannot be loaded).
+pub fn fix_package(entry:Str,files:List[(Str,Str)],all:Bool,stddir:Str)->(List[(Str,Str)],Int,Int)!fs!net{
+var current=files
+var applied=0
+for _round in 0..ROUNDS{
+let before=match package_check(entry,current,stddir){
+some(c)=>c
+none=>return (current,applied,-1)
+}
+var picks:List[(Int,diag.Diag,List[diag.Fix])]=[]
+for p in package_patches(before.0,before.1,current,all){
+var clash=false
+for q in picks{
+if q.0==p.0{
+for a in q.2{
+for b in p.2{
+if overlaps(a,b){
+clash=true
+}
+}
+}
+}
+}
+if not clash{
+picks.push(p)
+}
+}
+if picks.is_empty(){
+break
+}
+var upto=0
+var kin:List[Str]=[]
+for p in picks{
+if phase(p.1)>upto{
+upto=phase(p.1)
+}
+kin.push(p.1.code)
+}
+var kept=picks
+let together=with_patches(current,picks)
+let safe_all=picks.all(|p|p.1.safe_fix())
+let fine=match package_check(entry,together,stddir){
+some(c)=>not safe_all or not worse(before.0,c.0,upto,kin)
+none=>false
+}
+if not fine{
+kept=[]
+for p in picks{
+let alone=with_patches(current,[p])
+let good=match package_check(entry,alone,stddir){
+some(c)=>not p.1.safe_fix()or not worse(before.0,c.0,phase(p.1),[p.1.code])
+none=>false
+}
+if good{
+kept.push(p)
+}
+}
+}
+if kept.is_empty(){
+break
+}
+current=with_patches(current,kept)
+applied+=kept.len()
+}
+var left=-1
+match package_check(entry,current,stddir){
+some(c)=>{
+left=0
+for d in c.0{
+if not d.warning{
+left+=1
+}
+}
+}
+none=>{}
+}
+(current,applied,left)
+}
 // ------------------------------------------------------------ rendering
 /// A checked program with the standard library linked in.
 pub struct Project{
