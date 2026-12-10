@@ -975,6 +975,44 @@ fn locks_and_versions_work_as_recorded() {
     rec.finish();
 }
 
+/// `siq test` in a package runs the tests of that package only; `--deps` (or `--all`) adds those of its dependencies, and `--list` follows the
+/// same rule. A dependency edited, formatted or added needs no `siq lock`: the line in `siq.lock` is rewritten without a word.
+#[test]
+fn tests_are_the_packages_own_and_a_path_dependency_needs_no_lock_refresh() {
+    let root = two_packages("test-deps");
+    write(&root, "greet/src/lib.sq", &format!("{GREET_LIB}test \"greet says hello\" {{\n    assert hello(\"x\") == \"hello, x\"\n}}\n"));
+    write(&root, "app/src/util.sq", &format!("{APP_UTIL}test \"twice\" {{\n    assert twice(2) == 4\n}}\n"));
+    let app = root.join("app");
+    let count = |args: &[&str]| {
+        let o = siq(&app, args);
+        assert_eq!(o.status, 0, "{args:?}: {}{}", o.stdout, o.stderr);
+        o.stdout.replace("\r\n", "\n")
+    };
+    let own = count(&["test"]);
+    assert!(own.contains("\"twice\"") && !own.contains("greet says hello") && own.contains("1 passed, 0 failed"), "{own}");
+    for flag in ["--deps", "--all"] {
+        let all = count(&["test", flag]);
+        assert!(all.contains("\"twice\"") && all.contains("greet says hello") && all.contains("2 passed, 0 failed"), "{flag}: {all}");
+    }
+    let listed = count(&["test", "--list"]);
+    assert!(listed.contains("\"twice\"") && !listed.contains("greet says hello"), "{listed}");
+    assert!(count(&["test", "--list", "--deps"]).contains("greet says hello"));
+    // The lock follows the dependency without a message.
+    let before = std::fs::read_to_string(app.join("siq.lock")).unwrap();
+    write(&root, "greet/src/lib.sq", &format!("{GREET_LIB}pub fn extra() -> Int {{
+    1
+}}
+"));
+    let o = siq(&app, &["check"]);
+    assert_eq!((o.status, o.stderr.contains("siq.lock")), (0, false), "{}", o.stderr);
+    assert_ne!(std::fs::read_to_string(app.join("siq.lock")).unwrap(), before);
+    let o = siq(&root.join("greet"), &["fmt"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let o = siq(&app, &["run"]);
+    assert_eq!((o.status, o.stderr.contains("siq.lock")), (0, false), "{}", o.stderr);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn package_problems_are_reported_as_recorded() {
     let mut owned = Recording::open("cli/package_problems");

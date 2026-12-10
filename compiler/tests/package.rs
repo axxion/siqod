@@ -524,14 +524,13 @@ fn embedded_files_belong_to_their_package() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     let exe = pkg.join("target").join(if cfg!(windows) { "app.exe" } else { "app" });
     assert_eq!(text(&Command::new(&exe).output().unwrap().stdout), "Hello, Ada [1, 2, 255, 0, 13, 10] 4\n");
-    // Another logo is another dependency: the lock notices, `siq lock` accepts it.
+    // Another logo is another dependency: the lock follows it by itself (a path dependency is local).
+    let locked = std::fs::read_to_string(pkg.join("siq.lock")).unwrap();
     std::fs::write(&asset, [9u8, 9]).unwrap();
     let out = siq(&pkg, &["run"]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(text(&out.stderr).contains("dependency `greet` differs from siq.lock"), "{}", text(&out.stderr));
-    assert!(siq(&pkg, &["lock"]).status.success());
-    let out = siq(&pkg, &["run"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(text(&out.stdout), "Hello, Ada [9, 9] 4\n", "{}", text(&out.stderr));
+    assert_ne!(std::fs::read_to_string(pkg.join("siq.lock")).unwrap(), locked);
     // A file that is not there is reported at the `embed` that names it.
     std::fs::remove_file(pkg.join("src/note.txt")).unwrap();
     let out = siq(&pkg, &["check"]);
@@ -580,12 +579,10 @@ fn embed_stays_inside_its_package() {
     assert!(siq(&pkg, &["lock"]).status.success());
     let out = siq(&pkg, &["run"]);
     assert_eq!(text(&out.stdout), "3\n", "{}", both(&out));
+    let locked = std::fs::read_to_string(pkg.join("siq.lock")).unwrap();
     std::fs::write(libs.join("greet/assets/a.bin"), [1u8, 2, 3, 4]).unwrap();
-    let out = siq(&pkg, &["run"]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(both(&out).contains("dependency `greet` differs from siq.lock"), "{}", both(&out));
-    assert!(siq(&pkg, &["lock"]).status.success());
     assert_eq!(text(&siq(&pkg, &["run"]).stdout), "4\n");
+    assert_ne!(std::fs::read_to_string(pkg.join("siq.lock")).unwrap(), locked, "the lock pins the bytes of the embedded file");
     // The root package is held to the same: its own directory, not the one above.
     std::fs::write(pkg.join("note.txt"), "12345").unwrap();
     std::fs::write(pkg.parent().unwrap().join("outside.txt"), "1").unwrap();
@@ -609,13 +606,12 @@ fn the_lock_pins_dependencies_by_content() {
     assert_eq!(&parts[..3], ["dep", "greet", "1.4.2"]);
     assert_eq!(parts[3].len(), 64);
     assert!(siq(&pkg, &["run"]).status.success(), "an unchanged dependency passes");
-    // Changing the dependency's code is caught, and `siq lock` accepts it.
+    // Changing the dependency's code rewrites its line in the lock, with no message (the dependency is a local path).
     let extra = pkg.parent().unwrap().join("libs/greet/src/extra.sq");
     std::fs::write(&extra, "pub fn mark() -> Str {\n    \"?\"\n}\n").unwrap();
     let out = siq(&pkg, &["run"]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(text(&out.stderr).contains("dependency `greet` differs from siq.lock"), "{}", text(&out.stderr));
-    assert!(siq(&pkg, &["lock"]).status.success());
+    assert!(out.status.success() && !text(&out.stderr).contains("siq.lock"), "{}", text(&out.stderr));
+    assert_ne!(std::fs::read_to_string(pkg.join("siq.lock")).unwrap(), lock);
     let out = siq(&pkg, &["run"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(text(&out.stdout), "Hello, Ada? ?\n");
@@ -1130,11 +1126,12 @@ fn a_package_grants_only_the_programs_it_holds() {
     write("mid/siq.toml", &manifest("mid", "leaf = { path = \"../leaf\", caps = [{ proc = [\"siqhelper\"] }] }"));
     let err = text(&siq(&pkg, &["check"]).stderr);
     assert!(err.contains("`mid` grants `leaf` the capability `proc:siqhelper`"), "{err}");
-    // What the middle package grants is part of the lock: a changed grant fails until `siq lock` accepts it.
+    // What the middle package grants is part of the lock, which follows a changed grant by itself.
     write("app/siq.toml", &manifest("app", "mid = { path = \"../mid\", caps = [{ proc = [\"siqhelper\"] }] }"));
     write("mid/siq.toml", &manifest("mid", "leaf = { path = \"../leaf\", caps = [{ proc = [\"siqhelper\"] }, \"proc\"] }"));
-    let err = text(&siq(&pkg, &["check"]).stderr);
-    assert!(err.contains("differs from siq.lock"), "{err}");
+    let out = siq(&pkg, &["check"]);
+    let err = text(&out.stderr);
+    assert!(out.status.success() && !err.contains("siq.lock"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

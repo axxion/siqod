@@ -48,11 +48,12 @@ fn editions_coexist_in_one_build_each_package_read_by_its_own() {
     let out = siq(&app, &["run"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(text(&out.stdout), "a\\d\n");
-    // The edition of a dependency is part of what `siq.lock` pins: moving it fails the build until `siq lock` accepts it.
+    // The edition of a dependency is part of what `siq.lock` records: moving it rewrites the line of the (path) dependency by itself, quietly.
+    let locked = std::fs::read_to_string(dir.join("app/siq.lock")).unwrap();
     write(&dir, "lib/siq.toml", &manifest("lib", "2028", ""));
     let out = siq(&app, &["check"]);
-    assert!(!out.status.success());
-    assert!(text(&out.stderr).contains("differs from siq.lock"), "{}", text(&out.stderr));
+    assert!(!text(&out.stderr).contains("siq.lock"), "{}", text(&out.stderr));
+    assert_ne!(std::fs::read_to_string(dir.join("app/siq.lock")).unwrap(), locked);
     assert!(siq(&app, &["lock"]).status.success());
     // Now the dependency is 2028: the same text is an error, in the dependency's file, whatever edition the root is on.
     for root_edition in ["2028", "2027"] {
@@ -185,12 +186,13 @@ fn migrate_works_from_a_directory_inside_the_package_and_leaves_dependencies_alo
     let out = siq(&app, &["run"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(text(&out.stdout), text(&first.stdout));
-    // Migrating the dependency changes what the lock pins; the dependent accepts it with `siq lock`.
+    // Migrating the dependency changes what the lock records; the dependent's next command writes it again, with no message.
+    let locked = std::fs::read_to_string(dir.join("app/siq.lock")).unwrap();
     let out = siq(&dir.join("lib"), &["migrate"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     let out = siq(&app, &["check"]);
-    assert!(!out.status.success() && text(&out.stderr).contains("differs from siq.lock"), "{}", text(&out.stderr));
-    assert!(siq(&app, &["lock"]).status.success());
+    assert!(out.status.success() && !text(&out.stderr).contains("siq.lock"), "{}", text(&out.stderr));
+    assert_ne!(std::fs::read_to_string(dir.join("app/siq.lock")).unwrap(), locked);
     let out = siq(&app, &["run"]);
     assert!(out.status.success() && text(&out.stderr).trim().is_empty(), "{}", text(&out.stderr));
     assert_eq!(text(&out.stdout), text(&first.stdout));
