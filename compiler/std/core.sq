@@ -518,8 +518,121 @@ return some(quick)
 }
 self.parse_float_long()
 }
-/// `parse_float` for everything the quick path does not take: the mantissa as long arithmetic.
+/// `parse_float` for everything the quick path does not take: the Eisel-Lemire method (`parse_float_el`), and for the few
+/// texts it does not decide the mantissa as long arithmetic.
 fn parse_float_long(self)->Opt[Float]{
+let el=self.parse_float_el()
+if el!=-1{
+return some(Float.from_bits(el))
+}
+self.parse_float_exact()
+}
+/// The bits of the float nearest to a decimal text of at most 18 digits (more are cut, and the results for the number cut and the number
+/// plus one must agree) and a power of ten from -342 to 308, as Lemire's "Number parsing at a gigabyte per second": the mantissa times a
+/// 126-bit approximation of the power (`float_el`); -1 for text that is not a number (`parse_float_exact` says what it is), and for every
+/// case the product does not decide (the nearest float is a tie or too close to one, a subnormal, an exponent beyond the range).
+fn parse_float_el(self)->Int{
+let n=self.byte_len()
+var i=0
+var negative=false
+if n>0{
+let c=self.byte_at(0)
+if c==45{
+negative=true
+i=1
+}else if c==43{
+i=1
+}
+}
+// The first 18 digits after the zeros in front, the power of ten they are to be scaled by, and whether a digit that is not 0 was cut.
+var w=0
+var nd=0
+var scale=0
+var truncated=false
+let start=i
+while i<n{
+let b=self.byte_at(i)
+if b<48 or b>57{
+break
+}
+if nd<18{
+if nd>0 or b!=48{
+w=w.wrap_mul(10).wrap_add(b&15)
+nd+=1
+}
+}else{
+scale+=1
+if b!=48{
+truncated=true
+}
+}
+i+=1
+}
+var digits=i-start
+if i<n and self.byte_at(i)==46{
+i+=1
+let frac=i
+while i<n{
+let b=self.byte_at(i)
+if b<48 or b>57{
+break
+}
+if nd<18{
+if nd>0 or b!=48{
+w=w.wrap_mul(10).wrap_add(b&15)
+nd+=1
+}
+scale-=1
+}else if b!=48{
+truncated=true
+}
+i+=1
+}
+digits+=i-frac
+}
+if digits==0{
+return-1
+}
+if i<n and(self.byte_at(i)==101 or self.byte_at(i)==69){
+i+=1
+var exp_negative=false
+if i<n{
+let c=self.byte_at(i)
+if c==45{
+exp_negative=true
+i+=1
+}else if c==43{
+i+=1
+}
+}
+if i==n{
+return-1
+}
+var exp=0
+while i<n{
+let b=self.byte_at(i)
+if b<48 or b>57{
+break
+}
+if exp>=1000{
+return-1
+}
+exp=exp*10+(b&15)
+i+=1
+}
+scale+=if exp_negative{-exp}else{exp}
+}
+if i!=n or w==0 or scale<-342 or scale>308{
+return-1
+}
+let bits=float_el(w,scale)
+if bits<0 or(truncated and float_el(w+1,scale)!=bits){
+return-1
+}
+if negative{bits|(-9223372036854775807-1)}else{bits}
+}
+/// `parse_float` for everything the quick path does not take, exactly: the mantissa as long arithmetic.
+fn parse_float_exact(self)->Opt[Float]{
 let n=self.byte_len()
 var i=0
 var negative=false
@@ -1157,10 +1270,8 @@ let c=if b>=lo and b<=hi{b+delta}else if b>=lo2 and b<=hi2{b+delta2}else{b}
 out[i-from]=c.to[U8]()
 i+=1
 }
-match out.to_bytes().text(){
-some(t)=>t
-none=>self.byte_slice(from,to)
-}
+// The mapped bytes are ASCII where the old ones were, so the text is still UTF-8.
+out.to_bytes().text_unchecked()
 }
 }
 impl Char{
@@ -3132,19 +3243,27 @@ requires base>=2 and base<=36
 if self==0{
 return"0"
 }
-let table="0123456789abcdefghijklmnopqrstuvwxyz".chars()
 // The remainders of a negative number are not positive: the smallest `Int` has no negation, so it is never negated.
 var n=self
-var out:List[Char]=[]
+var count=if self<0{1}else{0}
+while n!=0{
+count+=1
+n=n/base
+}
+var out:Buf[U8]=Buf.new(count)
+n=self
+var at=count-1
 while n!=0{
 let d=n%base
-out.push(table[if d<0{-d}else{d}])
+let digit=if d<0{-d}else{d}
+out[at]=((if digit<10{digit+48}else{digit+87})&255).to[U8]()
+at-=1
 n=n/base
 }
 if self<0{
-out.push('-')
+out[0]=45
 }
-out.reversed().join("")
+out.to_bytes().text_unchecked()
 }
 /// The value in binary.
 pub fn bin(self)->Str{
@@ -3853,114 +3972,229 @@ let bits=self.bits()
 float_text((bits>>31)&1==1,(bits>>23)&255,bits&8388607,23,150)
 }
 }
-/// Text of a float from its fields: `mbits` fraction bits, exponent `bias`.
+/// Text of a float from its fields: `mbits` fraction bits, exponent `bias`. The shortest digits that read back as the
+/// same float, and the closest of those to its value, by the method of Raffaello Giulietti's Schubfach (the same
+/// digits as Ryu and the Steele and White algorithm of the earlier versions): the value is f x 2^q, the decimal exponent
+/// k comes from q, and three products with a 126-bit approximation of a power of ten (`float_powers`) give the bounds
+/// of the interval of the floats that read back and the value, scaled by 10^-k, in quarters.
 fn float_text(negative:Bool,exp_field:Int,fraction:Int,mbits:Int,bias:Int)->Str{
-let sign=if negative{"-"}else{""}
 let hidden=1<<mbits
 if exp_field==2*(bias-mbits)+1{
-return if fraction!=0{"NaN"}else{"{sign}inf"}
+return if fraction!=0{"NaN"}else if negative{"-inf"}else{"inf"}
 }
 if exp_field==0 and fraction==0{
-return"{sign}0.0"
+return if negative{"-0.0"}else{"0.0"}
 }
 let min_e=1-bias
-let(f,e)=if exp_field==0{(fraction,min_e)}else{(fraction+hidden,exp_field-bias)}
-let(digits,k)=shortest_digits(f,e,hidden,min_e)
-"{sign}{place_point(digits, k)}"
+let f=if exp_field==0{fraction}else{fraction+hidden}
+let q=if exp_field==0{min_e}else{exp_field-bias}
+// The float below a power of two is closer than the one above: the interval is not symmetric.
+let irregular=f==hidden and q>min_e
+let boundary=f&1
+let cb=f<<2
+let k=if irregular{(q*661971961083-274743187321)>>41}else{(q*661971961083)>>41}
+let h=q+((-k*913124641741)>>38)+2
+let tab=float_powers()
+let at=(k+324)*22
+var g1=0
+var g0=0
+for i in 0..11{
+g1=(g1<<6)|(tab.byte_at(at+i)-48)
+g0=(g0<<6)|(tab.byte_at(at+11+i)-48)
 }
-/// `digits` of the value 0.d1d2... x 10^k, written like Rust's `{:?}`.
-fn place_point(digits:List[Int],k:Int)->Str{
-let text=digits.join("")
-let n=digits.len()
-if k-1<-4 or k-1>=16{
-let mantissa=if n==1{text}else{"{text[0..1]}.{text[1..n]}"}
-return"{mantissa}e{k - 1}"
-}
-if k<=0{
-return"0.{"0".repeat(-k)}{text}"
-}
-if k>=n{
-return"{text}{"0".repeat(k - n)}.0"
-}
-"{text[0..k]}.{text[k..n]}"
-}
-/// The shortest decimal digits of f x 2^e that round to it, closest on ties, and
-/// the decimal exponent k with value = 0.d1d2... x 10^k.
-fn shortest_digits(f:Int,e:Int,hidden:Int,min_e:Int)->(List[Int],Int){
-// Boundaries are included when f is even (round half to even reads them back).
-let round=f%2==0
-let unequal=f==hidden and e>min_e
-var r:List[Int]=[]
-var s:List[Int]=[]
-var high:List[Int]=[]
-var low:List[Int]=[]
-if e>=0{
-let be=big_pow2(big_from(1),e)
-if unequal{
-r=big_pow2(big_from(f*4),e)
-s=big_from(4)
-high=big_mul(be,2)
-low=be
-}else{
-r=big_pow2(big_from(f*2),e)
-s=big_from(2)
-high=be
-low=be
-}
-}else if unequal{
-r=big_from(f*4)
-s=big_pow2(big_from(1),2-e)
-high=big_from(2)
-low=big_from(1)
-}else{
-r=big_from(f*2)
-s=big_pow2(big_from(1),1-e)
-high=big_from(1)
-low=big_from(1)
-}
-// An underestimate of the decimal exponent, then fixed up from below.
-var bitlen=0
-var g=f
-while g>0{
-bitlen+=1
-g=g>>1
-}
-var k=((e+bitlen-1)*78913>>18)-1
-if k>=0{
-s=big_pow10(s,k)
-}else{
-r=big_pow10(r,-k)
-high=big_pow10(high,-k)
-low=big_pow10(low,-k)
-}
-while too_high(big_add(r,high),s,round){
-s=big_mul(s,10)
-k+=1
-}
-var digits:List[Int]=[]
-loop{
-r=big_mul(r,10)
-high=big_mul(high,10)
-low=big_mul(low,10)
+let vb=float_rop(g1,g0,cb<<h)
+let vbl=float_rop(g1,g0,(if irregular{cb-1}else{cb-2})<<h)
+let vbr=float_rop(g1,g0,(cb+2)<<h)
+let s=vb>>2
 var d=0
-while big_cmp(r,s)>=0{
-r=big_sub(r,s)
-d+=1
+var found=false
+// A multiple of 10 in the interval (there is at most one: the interval is narrower than 10 units) is one digit less.
+let sp10=10*(s/10)
+let tp10=sp10+10
+let upin=vbl+boundary<=sp10<<2
+let wpin=(tp10<<2)+boundary<=vbr
+if upin!=wpin{
+d=if upin{sp10}else{tp10}
+found=true
 }
-let at_low=if round{big_cmp(r,low)<=0}else{big_cmp(r,low)<0}
-let at_high=too_high(big_add(r,high),s,round)
-if not at_low and not at_high{
-digits.push(d)
+if not found{
+let t=s+1
+let uin=vbl+boundary<=s<<2
+let win=(t<<2)+boundary<=vbr
+if uin!=win{
+d=if uin{s}else{t}
 }else{
-let up=if at_low and at_high{big_cmp(big_mul(r,2),s)>=0}else{at_high}
-digits.push(if up{d+1}else{d})
-break
+let cmp=vb-((s+t)<<1)
+d=if cmp<0{s}else{t}
 }
 }
-(digits,k)
+var dk=k
+while d%10==0{
+d/=10
+dk+=1
 }
-fn too_high(sum:List[Int],s:List[Int],round:Bool)->Bool{
-if round{big_cmp(sum,s)>=0}else{big_cmp(sum,s)>0}
+var n=0
+var x=d
+while x>0{
+n+=1
+x/=10
+}
+// The value is 0.d1d2... x 10^kexp, written like Rust's `{:?}`.
+let kexp=dk+n
+let a=if negative{1}else{0}
+let e10=kexp-1
+var len=0
+if e10<-4 or e10>=16{
+let ea=if e10<0{-e10}else{e10}
+len=a+n+(if n>1{1}else{0})+1+(if e10<0{1}else{0})+(if ea>=100{3}else if ea>=10{2}else{1})
+}else if kexp<=0{
+len=a+2-kexp+n
+}else if kexp>=n{
+len=a+kexp+2
+}else{
+len=a+n+1
+}
+var b:Buf[U8]=Buf.new(len)
+if negative{
+b[0]=45
+}
+if e10<-4 or e10>=16{
+var i=n-1
+while i>0{
+b[a+1+i]=(d%10+48).to[U8]()
+d/=10
+i-=1
+}
+b[a]=(d+48).to[U8]()
+if n>1{
+b[a+1]=46
+}
+var p=a+n+(if n>1{1}else{0})
+b[p]=101
+p+=1
+var ea=e10
+if e10<0{
+b[p]=45
+p+=1
+ea=-e10
+}
+if ea>=100{
+b[p]=(ea/100+48).to[U8]()
+b[p+1]=(ea/10%10+48).to[U8]()
+b[p+2]=(ea%10+48).to[U8]()
+}else if ea>=10{
+b[p]=(ea/10+48).to[U8]()
+b[p+1]=(ea%10+48).to[U8]()
+}else{
+b[p]=(ea+48).to[U8]()
+}
+}else if kexp<=0{
+b[a]=48
+b[a+1]=46
+for i in 0..-kexp{
+b[a+2+i]=48
+}
+var i=n-1
+while i>=0{
+b[a+2-kexp+i]=(d%10+48).to[U8]()
+d/=10
+i-=1
+}
+}else if kexp>=n{
+var i=n-1
+while i>=0{
+b[a+i]=(d%10+48).to[U8]()
+d/=10
+i-=1
+}
+for j in n..kexp{
+b[a+j]=48
+}
+b[a+kexp]=46
+b[a+kexp+1]=48
+}else{
+var i=n-1
+while i>=0{
+b[a+i+(if i>=kexp{1}else{0})]=(d%10+48).to[U8]()
+d/=10
+i-=1
+}
+b[a+kexp]=46
+}
+b.to_bytes().text_unchecked()
+}
+/// The high 64 bits of the product of two numbers below 2^63.
+@inline
+fn float_mul_hi(a:Int,b:Int)->Int{
+let a0=a&4294967295
+let a1=a>>32
+let b0=b&4294967295
+let b1=b>>32
+let t=a1.wrap_mul(b0).wrap_add((a0.wrap_mul(b0)>>32)&4294967295)
+let u=a0.wrap_mul(b1).wrap_add(t&4294967295)
+a1.wrap_mul(b1).wrap_add(t>>32).wrap_add(u>>32)
+}
+/// The bits of the normal Float nearest to `w` x 10^`q` (0 < `w` < 2^60, q from -342 to 308), or -1 when the 126-bit approximation of 10^q
+/// does not decide the rounding or the float is not normal. With `wn` = `w` x 2^`l` of 62 or 63 bits and `g` the table's approximation
+/// (above 10^q by less than one unit of its last place) the product `wn` x `g` is above the true one by less than `wn`; it is kept in three limbs
+/// of 63 bits, `p2` holding the 53 bits of the mantissa under `s` more, and the rounding is decided unless the half way point lies in between.
+fn float_el(w:Int,q:Int)->Int{
+let l=w.leading_zeros()-1
+let wn=w<<l
+let tab=float_powers()
+let at=(324-q)*22
+var g1=0
+var g0=0
+for i in 0..11{
+g1=(g1<<6)|(tab.byte_at(at+i)-48)
+g0=(g0<<6)|(tab.byte_at(at+11+i)-48)
+}
+let a_lo=wn.wrap_mul(g1)
+let a1=(float_mul_hi(wn,g1)<<1)|((a_lo>>63)&1)
+let b_lo=wn.wrap_mul(g0)
+let b1=(float_mul_hi(wn,g0)<<1)|((b_lo>>63)&1)
+let mid=(a_lo&9223372036854775807).wrap_add(b1)
+let p0=b_lo&9223372036854775807
+let p1=mid&9223372036854775807
+let p2=a1+((mid>>63)&1)
+let s=if p2>=4611686018427387904{10}else{9}
+var m=p2>>s
+let r2=p2&((1<<s)-1)
+let half=1<<(s-1)
+if r2>half{
+m+=1
+}else if r2==half{
+if p1!=0 or p0>wn{
+m+=1
+}else if p0!=0{
+return-1
+}
+}
+var e=s+1+((q*913124641741)>>38)-l
+if m==9007199254740992{
+m=4503599627370496
+e+=1
+}
+let field=e+1075
+if field<1 or field>2046{
+return-1
+}
+(field<<52)|(m&4503599627370495)
+}
+/// `cp` x g / 2^127 rounded down, with the lowest bit set when the rest is not zero; g = `g1` x 2^63 + `g0`.
+@inline
+fn float_rop(g1:Int,g0:Int,cp:Int)->Int{
+let x1=float_mul_hi(g0,cp)
+let y0=g1.wrap_mul(cp)
+let y1=float_mul_hi(g1,cp)
+let z=((y0>>1)&9223372036854775807).wrap_add(x1)
+let vbp=y1+((z>>63)&1)
+if z&9223372036854775807!=0{vbp|1}else{vbp}
+}
+/// 126-bit approximations g(k) of 10^-k for k from -324 to 342, 22 characters each: two words of 63 bits (the upper
+/// first) in base 64 (the character is 48 plus the digit). Written by compiler/tests/tools/gen_float_table.py.
+fn float_powers()->Str{
+"4l<kLUJLHgD5\\1j;2JX=6e7ik5Pkg71HQ16LYh3gIkG^6D_A=S5\\16d0hFk6L\\D_Ob53bWGXg`0hY5PBE[S`@Uoe4325iCiIW6j7VXAF30=AVA6NLlXOeL;Gg7GJ29[=8L:15;SmCVA9_Oi4B^KDRT6`8149?mf50joVD3Kal@KY[cC=6XIRlk>AU`P5OYPJBY65Ak5CQ?:EadN==2bjcQeD4gK94?WHkN>@H:T2?8Y>A3@\\E^6bUK5SSW0@j0H=e:1[WPR`5KZ_A?YBIck1iaM^JlOVeI4F8Ud<Q1k387k1:n_9o[gQ6m0lPD1YNNW7h1gmnYUiHe5T0`IfJjani4\\d\\aUDNDCg4LccQN_8Wo75G3`WZYnYfC77\\O?:ad<ab5H60oMfGLSZ5\\SUbR>@:>>7P4coT[OSYE4SYAKX;I^To1<g3<MEoYDA7BXKi0B?T7n57a[P^lbXPK5eCS7=1bfOn7C1F0USeCV_4ZY?BT1KhIU4?=h0N34?[c7Me;ZP2C0Xl0HF<clh6b\\N5n@lR01eVjF3PA`YSi[eFa4acm>IWg[kN60>=DL^9MhX7YC8G2V<C5T3=9k]Q9eS0o67L6\\24m2N34:QRn0k4L0c4i9[`1ZG>aY1^dKnJEYlce7e2\\IY3an2X2aCiSfl?jiE6@eF^7?daXP2=fDL[lokjZ50Z[a\\<Z>6c3Gh@Fl`c9R840R9JlmDnO25iP=5Sce^1]6JM2AQR7mTg4XcQ_BiElek58G>WWX6GZB6j?WbX]gmNF46\\;\\O\\hBkK78<OeCaOmn[6TCOPb^=AO61cPbk\\Kola55@?V0XTmdHh1LJ?9F_omJN4<o[=CZGf]P19kHj[c<a8H6^I58OMIGRI6YO1MiAje0V5HD46ba7OXD5DHdGjWkg=B4CLfO2=\\ICM2Yj@C8Ol\\:X6h^:H3R]K[k5f@J50c7P@o5PTkP2eGRl_6AcQZJ?BcJI4J3lIXZ\\KmI3K2dQkI2?Qk73C72WMjC8X5NN7?hX3UYM5Y2O>i;8?C]2anOIPP2g]n4Pe<;jRP<?a0Wnb^0IX\\Tb7>8COg@cPI>4<aA9W2WPjf5a]2c5cf0D;4mJWDO>i=RA4W`eL4YNIfR7:^i3UbD:e17I>8\\jX`YGA3Mn>OF3]4QX5jTj:ECc]i11;;HI4f:M>74^g88A32nD07E_PD3h8GH57TU0=>NNFiW6lHc\\iIcb<l63ZI`nan[ji3m72mQ7f>Sm4f8DW;db9RD3:O?:d6Ab3:7`=D;O^3L3]3MU;N6SY@536<mfRbnLFLT2a@lH5?]c@f4mT[XXam5:33d=SP4<TY0[7l7OJWYQ^Y[7]8hcCPjX156FOUk\\Q>;^94T772Y=R6JM55<NF:0nRnQ23BO>jTKAkT449n[DcneU=6L>bUR3RWlM6P?mhQC:l8F0]:gEY\\4<]R5<onCWL8`6[2:RBZjlfSa>4:IU2i9]I[_3E>XREShLWH6Z?Dge2_2\\H5E:W@ROcjUJ5DoMOg>o>m67M^i0KV?kZ^4@ba<\\;oH`h5n;jIlNVF8U6dN1j]6HWWd39iML]T:9d85M;>EGAj66@2QQ:`TLkDY]4GEagOK84h=0Jd8Vf`_MDT6nlLUUNVQIk2ACJTTJbED65USSZgUB17l1d?R3Yke4@54N2f8\\Mdd6F4Ybdf7lZM0479Zm179DP::4?ZjlojZDcC5^8`d5]fcDk4o_8`c8Qg2Y4Tj=LgaO2ZF0boCce]>BK^7DYkjoXaZZ964b6698Fg5l5fk9RICdR876MKA[D6[hgm4[l7XD?fdi\\5:_Jl@5FCiT7OibVioaDY73Mo4]<k`Oe]5ok25QV=fjO4Go@T:F=<Zm4c8dgW[Gh^b6\\bVfQh:S_;7[JjoI5IJaA2^4:mYIgBag698_<D4DEJW3aY_:j^BXWi4jPU`@3M4EB6>7bREH>j6D7g=_VcBDj8N0FV43_0GfS]6BTV5L>ZDin3Nh3?bIiNf:523[A9b8@^H2bC?IKQQ;h841YEd7dicai71eb]lJd9P76L>lP<QLOYL4f9A9PZieVT59bFcFdFbj`3h7JQ=EQN5@47e5LB@B?8V6CB^d:ZdH4=6V88]@J3U0n0NgTPA4PVPE5A\\j:V^LMW;1o63VW@J5=44>:Dk[am:hl1U[?[\\=84:M6`@QOOYQgd]0lAoOPE06ZD5IcWUo^1Ofm5SK<I=405E34DYBgoaWVBG62_F]`fIZZL6jXN<bebSZ<3A;a9>:?Mg75R6a`X[22kF5d9JPnQbaOB4KB>=C_>KlB1Lj^cndXWUe75@F^i;SiPM0^A:iTQ0oF85ZV[bD9?jcT0U0kjfd0b[C4R5F>Y]c8Y@0MW9RB@0XRY7@8ST?Rh=e<78nXffc=d4>5cCY@<KiaM`5]UCh[eaLfU4Y2jVSS7dGc6:gL]FAJ`[[7KAM`hh<PV60AH]k`KgWOM5l=n=P\\m=A[1dCaS0FBi<H4`;;GVmT:W_33LWXcNX]`C7V[NoGl6ZUo05PoJha19=A65Eo<C9[^go1ZcoRCd0jT>4gNHm2QF;iU68YV1f@0^fU7bG1QZK`C2R6WL9YFc=n:Q6>\\1>8F=2KX5B`7]hXnH8K4nld;CNT1lP4?06;6jHCCR7nDPB5T6L]W1nI`AaMJ5BM6H@IdgY[SaB4ak0>=mkA1n56V^@\\QF3120Wl0;GnEd1U45B;J:14eW>3\\`096HALdM6R3O3Ldjl;S7Q<cKG0KjjE5>LHemMRFRf2d:?R\\0FEQg4;SP[:a>[X[3fQbeFIhA>C6\\5WNZe:\\=h6:LN8Sf=>`N5FN5nkgEFT]3E9nPL[GHVa4AnNH_i4B3a147ncS_OPO16fG:=odj3Be06VG\\5o<0aX5N\\8;<ZDeeM4hN\\SAU`0W]4HSCE`Qg4Za2CUFedN<c\\T70hNlJLTjZe25^n9Cm7\\D65W6bF^`MR8Z4gbH7L`iFY\\4OB>[b=:dj83iKP5mJDB7`7;Ymi@E4QM06?5VS8Z6fUo5_^GjVZM=mW0<4Ne]Dh[[<4V;Ok[^`nG\\09Yo4T@]F8m7F[oi5n1Sb\\6Y3;D6dEFWk5hS<][;>32:27?EfO3MhOl4]?Fn8l;?>Q6OI4[UY;6c:7QnnFWihHG?5UKDBRXAaAf61UU5C7iiho64EfXK]1JWh4dN44?C7k7<4f[5CRmWR6C7]SCCUAc4n]6:[EBNEbLmB6:eef4>?@b;08RZXHAKSme4kggh3H<=KE4j28PCJ_YTZ7iIII[cPENl1LfW=BA<?D@6DDDDS2cMo95mNhme0loM053M3M??2aU^1TH]TZJG<G=42`embUXWZn4M6n3^^\\9hn6N1FF490oNG2DnFOTGP?d_5;=hAY]W<HB53n[V3OVV@V48nCJjn5`CK5YUF4eo[[J56WmBANFRc[i12R9^9Ui5Lk5C:X=n[XYFD0e>QH7[7A:E4?ECGnlPQ532@ndCBl5d8A6b8NonD0dkB0K:j5AP9CJ25KCUVH@0ZEd6_EQZWVQ2^K4Ef4N]00Qgg0UgW^iB0eHF6lSCmk<d2oa5_bUn>fJkc_5SY3;8mLeV>1IK[;H[RF?c4LPe_CmmN4n4DF8lC_XAc277>9;\\_klk:3]FWj5oJ2h35\\;D9Fol`_E1GNiQ[<DeP34SEfQ5VG0Ug2\\H^1E`@Zc?7B9G>RSaWF;5j=leF0JZhH5dj\\;XLW\\A_6DnG4AV^kij4ZEFRimBm1I3MU5YdNo9QQ7MEGAL^gk?22E^RYCnH???5mgOJ`UOl<16ZneD?n\\oHo4aOUkcZc9`13_;gLonmUjI7XbS65g[LIX5n\\UQVGl9MK6722NNBlF^67nmA>56FQ:_4hde;U2F[a[7o:WH455=^o7dQE5^MGOY63;Mb<i^QlGo6@JZN;TBbjN5_TX:DU>F\\b50EE;F3KeQn7bfi^Z4;NmL40A494elZdb32BDUDfRbGS6J1]1^9Q4Q@4ffjR7`gZ<4581G>;DJM=c5O5R1\\W689Z46J\\;Ef^`n?5oA>JmBNP7_6SgPB9GTK9o4b1mNE@`cI:5?i=1]i@E^I2>K:agJ=LD84<]`dT]cN;Q0;RR>B^TFY]6]lJjQ9BF\\155ZM:4GCa2^5Gm8^d7KNld44Qm^M5f=XU4C:PULi9;mM1Z1TU:NAaC[6h@d8^>XC8^5fL7E3m?XOM5P=Lj;HP?Cb1N`5g?mbioT4Ia:DlCVUf>4HVNBVGeQV472e3^C\\:Rm:3d:FgFo_?FO5XZLU2lkX`k4Y^[i5V<<Ao4PQm@eSlPW927b9Pg[FSK<7=YR1E\\]WH>6V3L1I5GBAj5aDK=g`TOP;6h2`17A5e1R4WM8nC0M<I_76Kc=\\=[41>7H^WmAW8Ceo6SiAlCR[C>`5j;\\a1BP?go6fD>FY>l?HW4^RmJJXIc6I3h@;NjUSI6i7T4_3gJ?[G230IhaM_B>TW63@UYOQblBK40D]JaI1b3\\4ecZjbdX`>_4cMGR=jK1YG7_\\AN4Q1=:b4O8UYlZAY2:6<SJaZ0d:R>6bPN7mE1D1_4m?R>80Y^do0XInOmg=fJo7kUYm012aDa5cfG<_alSgn6F4QT00eJZ>1L[OFod`L\\b54fdLc=Mk^T7S_Uhc3cS`X43hYmL:aRng1?bgj??f30P6Od?kigXgn;3V4V@HIFNJI5<Yc9QO]OnR64fh=6]hHE84:7e^1<TIU?03h\\m[aPCM]6YblFKPj?E;1\\WQR\\L0O975DX`AlJDoM_2mBdK`FIoD64@PVWm8@baI0a2@F=57oLh6d0mc8=>4Kd7X3Vm88<bDV5Lcn?CGH3S37\\f5T6P:>Z54G3;I2\\C?Xf2mNN3B08;^N6nN[dgPNbW`4_:FNfIcOSl5U;_g60HXOc5HkNbAk2bfF4M_c5[=6iof179;e1RKeN\\79<NR[QaLbm0;KO^L3iETB5]`HK_WdG2G1_Rbn`37N3L4TV]9IC3O>\\1I?2HVL5nLF7D:^XXNO;TC3e;@WG6S:C`5fR;]CU<9@?4ZRVi5[XkLV4[X9GLM`7Ib6kXO7AF79:57OIeH]RcHYA35cnU>lnX@85oQMj:eLC]d2N?ngH`b6VP4bdGkEMm2n@1nVH\\CcdhNc7Zj<[_9Q[:03:SdC\\O^=TO68^S_bQ>8k=0kYM2m<Tn3V4j;YIKWH78m5Rj`eT:3nLN7f\\?2BUIad_44ZdRP@6G796B9bKKZ^>@V03_3XIcAhhk51^>_Rkaac[1YHf6^?K77941H;beS1K2l1DCh5H<E\\5^6KcOZl4eNNC3]C08V]Ei_R59LIES@ZanY1GL06hTAQI?47SQ4L=EK;]5i9VO6fWWPo6U\\1]PEEN\\E7e2SnTT<<1U5AFJn0A4HSN3423;Z3FS>44=hETcJM6en5YX2Rk?NeaY6_c_DO3kG_m7L<gANbG_Y25ILUfbL_Oc;19`\\=o1iID24DFghXFoV?E5^=FTbK7Q3>6j:od=GoFb919k`jg4o>N`5Q_<Ya6I5KD0k9JEO@bU;c4JoFk0hD4Ef3l7QgUce@lY74b;4dVi]F:36UYHlO^d]e5Z>RMMBDTA^5[Zj]SV;fnA4Qb1mme3YdU2lREGYA_had7?YYS9Di2jR1PfkbXLIJf65bjje]g7?8K2ch_eCSQ8[B4X_8ZnBOHil2?j<ZY?WC_K7JadASZHWfC5<YjZXHni;h5kdYdLQj6Af0mD^k]7;jS64_fk3SWkAd[2GMH_`hl^e\\7V;4hhohLQ52;kdI>>DG_O64l3jCoim=Z4l_f]aaf\\Uo4g9YQfIQT:k5Sc5GdWhS[<7aeeYG2L6[57Bh8V7IJON]6>AN7O>`5E[12CC[B]kUnn4nWTi<;cA4R41ef92;9AUU7mbQKPBhKD402lSK@Ae?E^6Ge=lIePEfL6Km?RVWgI4U56@nF^A=4[S6_mbeB6B]Z4450ahU0mZ9?6on?4>NXTQZ6QWYJQWl@>b7om;CSmd7?L5>67R1C9cHX6IT92fGfOI:4;A\\K=e^?PP57Y]X[OhI7E6[Y759Em<0d1bY915V=KHQ5F7BM]gm`0Y6>jPd4NTEj14A\\>aGiTVJ76UR0YYnf[816ein2<XjSfV0l3=efGa5015NDaX:78L[[2FL;4[Od4014H@W\\kBPFlR559_@Rc3@0170JUk5@caPg3E2b0g[B0015V^gl4=LWW57MXX0\\RX0014No6FLmmBhg7TPP0SXP0017;;FmQS8N><5]W<d5d00015_Eha>2PH;F7aBSfN@00014Ugj=aXIi_O1JXL[U000017F<YlL=LY;n5Mcj\\8000015h:7m9a:7FH4GfEFP000014\\kC:QJQ\\Aj0C54B0000017QNh@eMY6f@0NQ]@00000161;icgTPh[I5;Wa00000014d9QL\\M=PR^0lOd00000017]2Kj]Ql0gS37<P00000016:KS8TK9W625\\:000000014kRe]@E^5[>7`8000000017hg_R0R`95;1=0000000016CiI>J2<jM_2T000000001537Pn^KG8Gb5@00000000142OW;alBPC2100000000016MUai?j40NM000000000015:gd]c83=;T0000000000148\\Z;2P2T9@000000000016WQ3NMVM]20000000000015Bd2an5:mX0000000000014?3?1TgETP0000000000016a[Te^;_D00000000000015JlMN;F<@00000000000014ESTH94m000000000000016l5]Idk8000000000000015SAGQMRP000000000000014L=i=n200000000000000176_e9S@0000000000000015[c47Y00000000000000014S2LiD00000000000000017AZDXP00000000000000015dQfj000000000000000014Z1O8000000000000000017LeU0000000000000000015mN40000000000000000014a;@0000000000000000017XB000000000000000000166X00000000000000000014hP00000000000000000017d000000000000000000016@00000000000000000001500000000000000000000140000000000000000000016IVIVIVIVIV3<c<c<c<c<d57[QAjhDN^50mL:?G2Se`Y469=d_6YnnM5TFQb\\234Vk6SKRjaa3;:E7C`f4C@4jT[5?ReR>=Xl8A4?ch3L<g8ME4<KgX;G]SCJ6V?iY9`\\6a46]ObV[b_B5N0m<Y1f16TKD5GV>hS2<>Mn3m`Pd[=[Yl@4Bh;j2KFU;;4aJ0Z8n9D`=6gcOfMNm^[O2eLd@>FXQ=75OeohGUTUEo3gSfVU5CWGC4INIPBgZ4AU7i?hNgA2i5e72G2J4UfPL94XIJGb1[1__5XBKQZ4[V`75CQ8C1W_><V4P>_W^MF5I\\4?WCL1BoH:57=:bUmR9_2]5<;[iXNHVY]5`keATKDUXT49__jin]B7a4W9MdM93Zj34joc8^HT>Od7H?9CkKB[3B4[<NWSd6`bj5ibQ39928ee28m;\\LY[ceR4^>d2PjKCgg3Cm_`FjlYN17STP41MNiIH5C9<J;4]eS?62fc@1:bDDC5e]`Dl3aN2U4eO2VJR>YfY34TVZFLWTeA7_;@mMYmf:X4jPmfmPoDR26<90a:k;4k]2E=T[n0bZ1X4ljJ=_8l3lT1gGZ9TceDdP7k3f_U1P6D66;bYe^68QD06EYNoZJcAfO09K^AH4j13=54Q;o^_2WhH6Q9H=iZDd2T43WFIHUXOij20j\\nDQg3>f6OHSeJRW<YM1WgQS]YH5:m5<CYMkXOFj`7\\\\Jf:j\\gET49f7T_]<BEJ2mF_4kk`\\A@6YFU]oQj3_36EGTk6BdCXJ5DB4Tbd^LUY3Mi@_AeM2ik4@>M@XZ;SZj5nD=I1MmX^F6cSkWJYhi4Z6FikdeS91:95LL_\\ED]Pfk6[k9MN2Pd874F`V9gMGW5S0S8ja;>cfP66n0m2o8Ua_A5[K4KNaBmVS5TcmXbPN><>1El3Rb=eTNe4MLaCe=;H9a5glf2>TZfbA78^268E5If26<^9Ym]ga@K5]H1[CMZ^AX4mH7^GaOd=94TC>92aEH>67:\\iHC1<Y`k7C[SKA>kcSG6Z^?0NKQ2dZ5f9?RWH_f2\\5EH<0HF0eME4[D<K\\Cc4eF7Mi`0CNJA:[7NijB]Bh7^n2F?VJ5Sfe4A5o7kKa2CBo;3NV584L[g@=4bOlF=X?KoE7UAZP3S_i0;7ZIPSRVbC;_7E?MVOBc1V[68DJ2eB>XlV2ZUn5<?2JhR4if^KgKHP`N5EATgFUXEPK7f:`\\UO0dJG3^e^;`l=EW56A_0SZbJ@E57bAH9JFTABN51HcYEKQcM[1KJ\\j^[Yd>b4172jZ_Wen87R^mR;_^@;e6KH4ZZbV9SK0gT_@Bb`IiD596MEEK[DLE5OZ<=2?0D]f47AmgMlRYm44IDlmX<0@T\\6U?lUS7A3872>k7l=6J0j\\5@omA?BW?CB4o8iSGAk=R:4=VGJUeBUee2HjDLBWl:dk6_Fo49E@lRk5K3]PMc6Zk45I5UY]gJFeR7RLTIn?B8_@4D4N7aOQhZe4KSYk;I1]I06i]SI?<314R3hi355K?R>J5QGY7HleW@K4]PeZMl<KHE4J\\Pi7:ABV_5GW4QnFSR]474D1KH@KZTI0Ua]YS`hgQ]5YfJ_P=9E@D0N>:jf=P\\Jm4QN^oVT7McL6aa_8[GVm8a7?:aU`ibF5Q2f2adB<;8>25bR>4W7e4gW3h2>@>SE\\nK4XKH3\\6@g657iX;Ib2ZmU97JB<i6SWa`94Y0B?YZ[8kK5kKG7B2iK075D0>V7^l7994_R\\5deQ8cB7LcHNObFOD77UZ\\lQEX>5A3jhW:I@Snia64R:FdACH4=7kj5^]cYUQK4fdkO3JY6Ln39QZnn?^4J_7aD[nO4>Sk:1eY4aSUljA;6=flao@;YRQ6AD3dLNG8=_4nBG1UcF7XK0=fLYm;OCGc7m@Te_[`<=N3RmQ38BHNo[6GJ3gblVSGU1?:d2P>];o_55k?iKmB2\\M5bR@20;`lbo44_IQ9T>K`G6>e01VS0`Xc6Q;eX?CSi=I1n802T4dJWZ5=_g\\oLL]a73;C<e@3f^iE4:oiG<F`TWB5_L:A035H]g6[<XU6n0jUA1;ifdcA_19H5E`PM[nJEA07FD[g2WbJQ74AJ0G_n^ZW=4Afl\\26>^d66eLcbc:a4;R3YGj\\fSTG\\l5MmLXXkd3F17]iR:B2f\\Sm4GmmC]S3?NK1GjdkK?5FfG6ol^i8h5;mN5IN7h[TkaFn5VFo7CiZS:b17TiPRg9J[o4N[oBYQE?EK2OZDJ2BQ8S<7:\\b4?>kUEN7<@PYZ41d565^mK@<;lMgU49cVjk@1LgB4UTEcFS9nBg4k2h_901:BX7E]F5GAfFgb4[AJadc>Z4<5ga4gOK55Oe2918Wg2UDfS4\\W@\\I8gA<Z4jJPOheA3hL7PndCe1HKQ41MMW<W^diJD60b@?g=ilJL7TG\\:6;g7Qf4ce0<\\;7m8G1@BlkA_hi>B7\\QV]ih<^Vn5=AQNeodXFf6:1B;7i`UBH4:WWUNIMCO54k=dl6DVgKP3EBiA;Q:Y<47hF7i`Pn;hc6k[21he4>\\i6CNOk0JH9PY3lRK>Cg@;`^52aol0E6Q=D3:1l;L\\<lVn42>IS=45=a3481SEmFSmBH6M:?AkCE9>O1c?B9R:OkZ=5:QbWl?M]ao32UdjdkVF8;48K26FUn;1U7>gg8ZF54i_6W4fS`l`AXl5:oad@SDk2a5BMNf=ScJjF7EV>@=?MRKd4>a;h:f?RE54AAacGI:e9M6a>\\VZm<3^R3XLLNo1g^X^5JUFhRGFLU>66`FbHd\\UCb4EA5PKON`Mb1[cO1j@SZYK6kX8chbGW9@2\\O;?fd5gKh5Ri]L]KO\\7I6m<8ohY[5l]4KjmmGRbli77:SCoj7_ASa76AS8UZgk1c0@hOofUne\\K5[Je]AEOl1L0=PIVB4bAF_4R_4T=gVFJ`0:cQAdg1dB<7A;D6_bS`Zc1g\\22jnLPM65d93B<XLVke6BldeRHFcT54Y]Y1`PFh_g6X`ZA>]5LLh7LEdf0caJbo5dJZ1mkEP^<5m4ZAW318Xb7f^k>GlA=H94`fkJheWC]K7hURU6FWGP87WaO4W_HORC1JRM^S`no<o66=o@Ob]<KL18KTU?co<:I4h;<=<XT9lF46_Z4<YU`8D7cN]8D=]36m4moLijXlIc]6?UGCLn:L5T3nI:D^jF^?a4oZ\\?SnQlgY7n]^Z;kNnV=7oMioC:L^<?7mlGM6BGm`E6I;7oL8FnSI4aSOT51iTV[57E\\b`6[nej71?V3@d^3[_45g`XVNlbAR2JV4ecfnLRo6RoWJSnDM?@3gFQF6;:D4b5?<OR3;M:Uc4\\B14h8kLg24<9oX2R`k[26m1W@\\jEmO>6]3<<gA>B[A382U=k3_kn`5G?FSi0nXRW46KZT_?c9UJ4BUhL]W;]>i1[RkZ<<XjgQ6gF=Q8n\\E;17OAOM6]dZo?5ONTJPb9gEW7UdI:Nn@RHo4I;YkW1^BZi4N@D8HacXCo71i35aY:4AL0`J6W1?\\=C<5WjL4W]^M195IkB5WIFT?F4OkS@OaHG=^17l>N5j[Yb[7<\\5=V2=HEm0<]:FS4BYA55`S@n4dmigm4mGE5?@>jWA4VecnMMT^C:7:\\@gI0;k\\>7G_\\`_8j`N[0A6dUK=6B]95iIG0U]R=;_1d5MA8m[K`j4]j\\0N:dm_b4YZa0jG_S0_7S4C=SN7lI@7LA>K3bbNJa62M2TLH6F]c7SJU8f?1n_14e:KYm6N[aL62^gCh<1UHd7^ZBYQ`a62D3A:niIiXkdP6;^XQ>=JNKM10ko7QQClZ04lUCWH:^alG2JFHi>13:807jR5b=4GYPU2@SdXFKAfVI6E>N>T3O^0M6Vf@PAl>B5854;TnfLIH0G6h[J0>FU1ZP43F3o59j\\cO76lDcHB41E=6NliTkLZ^5V1aPQB=@6K^^5;mQ@_S^nN47dJ11a059HU49TJVoYHanM4Yk=Wd047PM6Xj@nI2>3:E5fAl<P06UW85CkJHD1aXkN1NWlm<cB4OD4?lE6YWdP_T7UC:GG2X3Uf6c6kGL<PdHk0k[MHTgI\\9F5L5R\\FSW3P_2F9:]@\\DSDB4FN29hLO?Vo3NPka0SM?M26mS@?cjHHnH5T1OX0h^bDf5TL<ofE6]U67YWV6JCb>ZA4M9`c545GZO1DO[AkLX;^X78?W[Di^oMU0Pb[YO7Ii:U5\\o\\RZDUUn40J>lQ<5k7EA4So`K^Z4NH31kH`JSAROMd7C<JBa3CmI[4[dJ@hL3o9C5e`E2=Y3:^929M8=PFLbQ34[0@dn7?EH73DGCGV[Se=Y7NJ1D`;UEIb26nhUa5\\Ql>5n^JZ<lMgQK3BH]AJN:1SH4b;R8:FaOWR5e6mdE;DdLC7YhfVZ:eUbM7^T_]E5DP]B67jB5Dkg[1n2nfoa44@J:X4iQdgMS68da7;hc0fM0Dk]7eYDURNSJjf1iJh1G80QOQ6AD@N1nekkh1Q8\\dBP0Jbd513InK;gl_i60j:@>c=8XZ40ek;RS6Fok00^QcHXm]C^6Jl[O@h:;<[1WT2hWK98OS58`RbW6Q_Fl1BfKj5l7CV3470KeBNdUh`12Al^NFOLNL6TciE@aD9Jc3@L]mS`bCmO5@YQ4=JY]ke7ImGn30X?n04=DJLmk^;9N2^GOnL0P<aV6^j@^FB`AeS5mHc:C=V^2S5H^Vn[KcK4L4a72QeaB;>f4Cb5UElY8f`3d5XK4WKEbB6i@8k_jX>:c7\\l=NPo5F3Y5Q079IR6Tkf2mSGU=UZ[?]4JI\\7Q>Ng9N5TLBgGZk_IH73eibKSn;Km7Cj4UI4\\HXV5YNDXF3;Ela4?k@MjMF]C[4Q;MCNL94`W4ol=;8GNmf97>[k[mP>Q=b4c6^[J;nF9d5b9Rla<nd;20XhUEkFHA^@4X7X`WG;fRK276gNEhCJnW7IbWWHU6:MN6Tn;mF=BAT;5k265j44kTH5@a_mh:X>3E4_>NNDfMRf]2W1IT\\k\\nLA7U:G:7`_AGR0nKe]k5k:CX648BQ\\VoJ\\K2HFAGl4_E2j4fP>dS[oR9l1ih=iS@Ug?87`cTPi6HfYP330F?B0lU;I6=LM=PhChQ=0eV[I1W:4974mm:TJCL]=`74NlD1BQY]\\7l^ZPZ5Q8F13CnC\\e@eelD6FnkVkA=]4d2YU2mMcggm355URh_JTT3f5DMXa;36C:L44N2Cb^ffL[5faCd8e[L8G6P`3\\Mn:mQ57a>iCJlBCJ:5=IYFaTkn0g7d;jY8`>Y884:^7O1@_nJC1Ll^jPVUD6P6Z`;nKWVG3[3k7TZJT8P:J5EI_n_\\N\\2l38i@QkY]<kQ4A7c;bm;`2F5]Q0K9DT:F16do[O[8Bc@T2_>JAeD6Z9X5MV9<RP?2Vf5Hn^WgLhQ^74G[D:20<25N7Pb;\\\\G6dTi6oNifLcP3ET5WYi7PTn7DW5Uo7hG2c?N3667jOVg;BZ64NHiPBKebaY3A\\^bh\\92857:>?=@\\RgY222]n4WP>M075^ToGJ:2BjK3>nH3\\IamVO4U@b\\Dk>X^_4;n\\f9k1TNc7E>4C^AmdGU56GQFYNL7:h5gH3LU1TYiA2N\\J[]n`5_64\\C?SZJfk7J5;`EF;;cAHh7PNbOMN;4o41i=EF[O[XWc60HXI:a_@bL7jTA5Eo_]C34cPPD8WbW1m4^fWA4boa2L7\\0c]0oZTfE5n:U>QAV1ZC69W2mW<R3hA3;E@nd>4dQe4jheTOFdfCJ5_Mco3H3fd[7gdRPb:jmBA1;lOnO06:j[6C3XJ>RET>W2S9onbI[ER952LPDne4Lni0L7oo1jlA>Q41m=3o43So71liVHd_9d;W6L^^OnP5\\aa7k2SdQ;LPBT5:;aoncAG1K1RKYM=_SVXM489K<b?J\\187XF7T:oYB6a6VX[Q@HZ\\e14=FU]4bXLn15B6lJV]EG411a5AG@XPG;>4>O9k[a4BLd1JMdBVj0BRU6`afB\\KCZDP2@_]@n@0MZQ5J>AeF_LQfc3J<T=U00G^d4DnWgNoSWhY18:3GZIV\\UM6k:V;nHhod>50@5I3ea7EQ5RR4lajCofU2IcA7?gd5gX4KX3mK8?ohM6^?JOIOfNBi75cC8[Ioocl4Fb@b?<SmAL5[2Xj97oofF6[e0X<:3:WS4RK]Q]\\c<[O0S40P9^L8OY7@\\EY97[Q5T7A\\d0?SicoK5c`AD7BlJN37JmLcI?k3<E4YId@5eSQnL5kmmLD<_?F[7Kf6cF8hfG74\\_kj6]nb:[5l[B?NP]N\\60Sc9Q[aUKEE4`RX<HJ:b9[232Q>9JgRZ[7WA0CcfZfY51[@e9eN<4A465d0?fB8[]Z4RW47gTlfW@4gfIc51]F:k5>hfOi@`[\\=7bmLNQY8SNB5;1G<XJdB]86?:`HJjPLH>7EWOFikfXT64oEIikkV`CH5g\\I5QS5CY\\7nkf?iOGVhW4Uj>RL4k\\?O6H_h<]oO[j60NDne9ZF9bc56oi`Tbbl^N3U3o47^[DXY45VDVg2?:;U1@fHfOb93]D6RS]aH3U3OE0JmJmV3KB^i5>f;16LMY<@6_:_:h2_KbD4;h8d59n7FW0U^oEP2<F>Z6\\VW\\kL`;`n49;;_<f]Fa35FhO`_ScF=U1]_F<:B:[d24BCV=I?eh:g2n<A`8>R9Le6fhm8XIF=4U39j2cImYeQE5O7:PPDA`fg47k?2^G^A=g4HhkVcM1JBB6Ol<2;Oad;671K5aBDeM@N0c6\\f[oYCNR5WRN=e3gT=;2?B:B9V7LHL4OXH;4363GE6UdkKDNOSPF7<=Ih6NSB;_5_^BB7:Hhc`5`:^CAnedlV1IH>X5^]PYJ4VR;L>H[3mA5j\\niZnn0Q87G@BCSdA\\^e7gQTY4aS=X<5i0>Y?fW`UN361@Pg1?G\\m4]VUD<[\\VgU0h10JBJUiG;7RT8PDB]aHk301W3Z@lXU4623CVYeGdCl2IW\\2kJFj434def5DZ\\YfF57\\S?98BDfL7^9FR7MjYFm6UjNae0MDSj6;DB1\\Gk]ha3[8HWg=:Z384l@>Jm6F;711E]6iOGEDe]7j0G4^S`AaX298;2HUEDR^6DcO@U?cK1C3D6RKPMgM>n53eoJ4<Y8d?4@5>_VaOT;o434b^LmD73I1c@no[dI@9U6NQA:D^ia[e1B1Tb\\PXIe_5;WJQfo7dS411WZ>m=CQN<49B^d[oC3Xf41BkH`mf1;F6XMn7Onh5dT024[dK9FKNm5CTa\\IUP4Z31X3_f_DAlHa4?Z>9jgVMDe66LVB<@>F]K6bYm34U`^jl3G7Ff]=::_45K^G?@N=H_97OB[hT:Q^o@4F;OI0H:]Hk1<>l]@8Jo<=6m5UK=IgR>A6];7R0=NHCQ5T4Ml:^BdnW6m_BdcGU6Y>4LfaSEH?3ni3n<?3ei@hPn77a?B8Va\\aK7m6a\\S21JK:5\\WI1]B>:=l6GB>:2K=kRR4S\\D1GKH8;:1i1a^KRT_XK7B]C>o5IcNY7df2`\\47Uch5eGL;oA7enk1MNKc`3BgfC4Z\\FS<=\\[;l1:alYIY2C527Mj:N]97N\\]0A?jXY1Z4k@"
 }
 // Natural numbers as little-endian limbs of 32 bits, without leading zero limbs.
 fn big_from(n:Int)->List[Int]{
@@ -4501,14 +4735,16 @@ true
 fn text_unchecked(self)->Str
 /// The bytes in lowercase hexadecimal, two digits each.
 pub fn hex(self)->Str{
-let digits="0123456789abcdef"
-var parts:List[Str]=List.with_capacity(2*self.len())
-for i in 0..self.len(){
+let n=self.len()
+var out:Buf[U8]=Buf.new(2*n)
+for i in 0..n{
 let b=self.byte_at(i)
-parts.push(digits.byte_slice(b>>4,(b>>4)+1))
-parts.push(digits.byte_slice(b&15,(b&15)+1))
+let hi=b>>4
+let lo=b&15
+out[2*i]=((if hi<10{hi+48}else{hi+87})&255).to[U8]()
+out[2*i+1]=((if lo<10{lo+48}else{lo+87})&255).to[U8]()
 }
-Str.join_all(parts)
+out.to_bytes().text_unchecked()
 }
 }
 impl Show for Bytes{

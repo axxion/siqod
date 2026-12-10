@@ -1,6 +1,6 @@
 # Topic: text
 
-`Str` is immutable UTF-8. Slices `s[a..b]` count characters and panic when out of bounds; `s[i]` is the character `i` (a `Char`, `s.chars()[i]`: the text is walked, so a loop over a long text should use `for c in s`). Floats print shortest (`0.1`, `1.0`, `1e16`).
+`Str` is immutable UTF-8. Slices `s[a..b]` count characters and panic when out of bounds; `s[i]` is the character `i` (a `Char`, `s.chars()[i]`: the text is walked, so a loop over a long text should use `for c in s`). Floats print shortest (`0.1`, `1.0`, `1e16`). When two shortest digit strings are equally close to the float, the larger prints (Rust's `{:?}`); Python's `repr` rounds such ties to even, so about 1 in 10,000 floats differs from it in the last digit.
 
 ```siqod run
 let s="Hello, World"
