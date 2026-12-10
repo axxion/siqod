@@ -233,6 +233,18 @@ fn folding_never_removes_a_trap() {
     assert!(text.contains(" add ") && !text.contains(" lt "), "{text}");
 }
 
+/// 4,000,000,000 * 4,000,000,000 is above 2^63: the interpreter took the 64-bit pattern of the product for a `U32` (found by `siq selfcheck-opt`).
+#[test]
+fn a_u32_product_above_two_to_the_63_traps() {
+    let src = std::fs::read_to_string(root().join("tests/opt_traps/u32_product_overflow.sq")).unwrap().replace("
+", "
+");
+    for passes in [0, opt::ALL] {
+        let got = interpret(&src, passes).unwrap();
+        assert!(got.1.as_deref().is_some_and(|t| t.contains("integer overflow")), "passes {passes}: {got:?}");
+    }
+}
+
 #[test]
 fn trivial_block_parameters_are_replaced() {
     // `step` and `n` never change in the loop: they are block parameters that get themselves back.
