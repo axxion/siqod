@@ -635,6 +635,36 @@ fn a_cached_function_is_fast_natively_and_traps_every_time() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// P.13c: the test before the loop costs about as much as the checks of two iterations, so a loop that would lose one check an iteration (the
+/// swap loop of `fannkuch_redux`: `perm[i]` and `perm[k - i]`, three or four iterations) is not versioned, and one that loses two is.
+#[test]
+fn a_loop_that_loses_one_check_is_not_versioned() {
+    let src = "fn swaps(mut perm: List[Int], k: Int, half: Int) {
+    for i in 0..half {
+        let t = perm[i]
+        perm[i] = perm[k - i]
+        perm[k - i] = t
+    }
+}
+fn window(xs: List[Int], off: Int, w: Int) -> Int {
+    var t = 0
+    for j in 0..w {
+        t += xs[off + j]
+    }
+    t
+}
+fn main() {
+    var p = [1, 2, 3, 4, 5, 6]
+    swaps(mut p, 5, 3)
+    print(\"{p} {window(p, 1, 4)}\")
+}
+";
+    let text = sir(src, opt::ALL);
+    assert!(!func(&text, "swaps").contains("index_unchecked"), "{}", func(&text, "swaps"));
+    assert!(func(&text, "window").contains("index_unchecked"), "{}", func(&text, "window"));
+    assert_eq!(interpret(src, opt::ALL), interpret(src, 0));
+}
+
 /// P.13c: a counted loop over `xs[row + j]` is versioned: a test before the loop (`n >= 0`, `n <= len`, `row >= 0`, `row <= len - n`
 /// with the wrapping `Int.wrap_sub`), a copy without the tests (`index_unchecked`, `Int.wrap_add`) and the original loop, which is the
 /// one that traps. Without the loop pass nothing of it exists; a loop with an early exit is left alone; every program of
