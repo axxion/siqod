@@ -555,7 +555,8 @@ fn bounds_checks_go_where_the_index_is_proven() {
         "    var zs = xs\n    for i in 0..xs.len() {\n        t += zs[i]\n        zs = ys\n    }\n",
     ] {
         let t = text(l);
-        assert!(!t.contains("index_unchecked"), "{l}\n{t}");
+        // The checking loop is still there (a bound that is not the length is tested before the loop, P.13c: the copy has no check).
+        assert!(t.contains("builtin index("), "{l}\n{t}");
     }
     // The index in the loop at hand only: after the loop the check stays.
     let t = text("    for i in 0..xs.len() {\n        t += xs[i] * 2\n    }\n    t += xs[n]\n");
@@ -632,4 +633,40 @@ fn a_cached_function_is_fast_natively_and_traps_every_time() {
     assert_eq!(out.status.code(), Some(101));
     assert!(String::from_utf8_lossy(&out.stderr).contains("overflow"), "{}", String::from_utf8_lossy(&out.stderr));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// P.13c: a counted loop over `xs[row + j]` is versioned: a test before the loop (`n >= 0`, `n <= len`, `row >= 0`, `row <= len - n`
+/// with the wrapping `Int.wrap_sub`), a copy without the tests (`index_unchecked`, `Int.wrap_add`) and the original loop, which is the
+/// one that traps. Without the loop pass nothing of it exists; a loop with an early exit is left alone; every program of
+/// `tests/opt_traps/loop_version_*.sq` ends with the same output and message with the passes and without.
+#[test]
+fn counted_loops_over_a_window_are_versioned_and_the_original_traps() {
+    let src = std::fs::read_to_string(root().join("tests/opt/loop_version.sq")).unwrap().replace("\r\n", "\n");
+    let text = sir(&src, opt::ALL);
+    for f in ["matmul", "window", "window_rev", "scale", "copy_from", "after", "stride", "windows"] {
+        let t = func(&text, f);
+        assert!(t.contains("builtin index_unchecked"), "{f} has no copy\n{t}");
+        assert!(t.contains("Int.wrap_sub") && t.contains("builtin List.len"), "{f} has no test before the loop\n{t}");
+    }
+    assert!(func(&text, "matmul").contains("Int.wrap_add"), "{}", func(&text, "matmul"));
+    // The loop that can leave early is not versioned.
+    assert!(!func(&text, "first_over").contains("index_unchecked"), "{}", func(&text, "first_over"));
+    let plain = sir(&src, opt::ALL & !opt::LOOP);
+    assert!(!plain.contains("index_unchecked") && !plain.contains("Int.wrap_sub"), "versioned without the loop pass");
+    assert_eq!(interpret(&src, opt::ALL), interpret(&src, 0));
+    assert_eq!(interpret(&src, opt::ALL & !opt::LOOP), interpret(&src, 0));
+    let wanted = [
+        ("loop_version_row_negative", "index -1 out of bounds for length 10"),
+        ("loop_version_one_past", "index 10 out of bounds for length 10"),
+        ("loop_version_count_past", "index 4 out of bounds for length 4"),
+        ("loop_version_written", "index 6 out of bounds for length 6"),
+        ("loop_version_overflow", "index 9223372036854775806 out of bounds for length 4"),
+        ("loop_version_shared", "index 3 out of bounds for length 3"),
+    ];
+    for (name, message) in wanted {
+        let p = std::fs::read_to_string(root().join(format!("tests/opt_traps/{name}.sq"))).unwrap().replace("\r\n", "\n");
+        let with = interpret(&p, opt::ALL).unwrap_or_else(|| panic!("{name} does not compile"));
+        assert_eq!(with, interpret(&p, 0).unwrap(), "{name}: the passes change what happens");
+        assert!(with.1.as_deref().is_some_and(|m| m.contains(message)), "{name}: {with:?}");
+    }
 }

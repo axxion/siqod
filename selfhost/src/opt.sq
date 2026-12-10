@@ -589,6 +589,10 @@ return
 }
 var broken=false
 var round=0
+var stage=0
+while stage<2{
+stage+=1
+round=0
 while round<ROUNDS{
 round+=1
 var changed=false
@@ -676,6 +680,14 @@ broken=check_pass(mut found,chk,f,cx,"dce")
 }
 if not changed{
 break
+}
+}
+// The second stage runs the passes over what the versioning of the loops made.
+if stage==1 and(passes&LOOP==0 or passes&WASM!=0 or not version_loops(mut f)){
+break
+}
+if stage==1 and not broken{
+broken=check_pass(mut found,chk,f,cx,"version")
 }
 }
 compact(mut f)
@@ -4102,6 +4114,530 @@ var args=start
 args.set(1-ki,s)
 f.blocks[lp.pre].term=some(sir.Term.TJump(h,args))
 f.blocks[h].term=some(sir.Term.TJump(eb,eargs))
+true
+}
+// P.13c. Loop versioning for bounds checks. A counted innermost loop `for j in s..n` (the counter starts at `s >= 0`, only grows by
+// positive constants, the header tests `j < n` with `n` set outside the loop, the header is the loop's only exit) whose body reads
+// `xs[inv + j]` or `xs[j]` with `inv` set outside the loop and the length of `xs` that of a list `R` set outside the loop (`len_root`:
+// the length of a list value never changes, and `List.set` and `List.setfld` keep it) is copied: before the loop the test
+// `n >= 0 and n <= len(R) and inv >= 0 and inv <= len(R) - n` (the subtraction wraps, it cannot trap) chooses the copy in which the
+// `index` of those pairs is `index_unchecked` and the sum `inv + j` is `Int.wrap_add` (it stays below `len(R)`: no overflow), or the
+// original loop, which runs as before: a test that fails, in an iteration or by the sum, fails there with its message. The loop-defined
+// values that the code after the loop uses reach the exit block as new parameters, one more argument on each of the two exit edges.
+fn def_blocks(f:sir.Func)->List[Int]{
+var out:List[Int]=[]
+for _v in 0..f.values.len(){
+out.push(-1)
+}
+for b in 0..f.blocks.len(){
+for p in f.blocks[b].params{
+out.set(p,b)
+}
+for v in f.blocks[b].insts{
+out.set(v,b)
+}
+}
+out
+}
+fn is_i64(f:sir.Func,v:Int)->Bool{
+match int_ty(f,v){
+some(t)=>t==types.IntTy.I64
+none=>false
+}
+}
+// The list of the loop that `l` is a later version of, as the value that reaches the loop: through the steps that keep the length
+// (`List.set`, `List.setfld`), a header parameter whose back edges all bring a later version of it (its argument on entering is the
+// value), or a value set outside the loop. -1: none. The value is used by the test before the loop, where the list is still alive:
+// the list that is carried through the loop is moved into it, so a value from earlier on would be used after its move.
+fn entry_list(f:sir.Func,l:Int,h:Int,start:List[Int],body:List[Bool],defb:List[Int])->Int{
+let v=version_step(f,l,body,defb)
+if defb[v]<0{
+return -1
+}
+if not body[defb[v]]{
+return v
+}
+match f.values[v].def{
+DParam(pb,idx)=>{
+if pb!=h{
+return -1
+}
+for b in 0..f.blocks.len(){
+if not body[b]{
+continue
+}
+match f.blocks[b].term{
+some(term)=>{
+for e in edges(term){
+if e.0==h and version_step(f,e.1[idx],body,defb)!=v{
+return -1
+}
+}
+}
+none=>{}
+}
+}
+start[idx]
+}
+_=>-1
+}
+}
+fn version_step(f:sir.Func,l:Int,body:List[Bool],defb:List[Int])->Int{
+var v=l
+var more=true
+for _s in 0..64{
+if more{
+more=false
+match f.values[v].def{
+DInst(IBuiltin(name,a))=>{
+if(fld_op(name).1>=3 or name=="List.set")and not a.is_empty()and defb[v]>=0 and body[defb[v]]{
+v=a[0]
+more=true
+}
+}
+_=>{}
+}
+}
+}
+v
+}
+fn version_loops(mut f:sir.Func)->Bool{
+// A function that has a test of the versioning (its subtraction is `Int.wrap_sub`) is not versioned again: the original loops stay
+// as they are, and a second run of the passes must change nothing.
+for b in 0..f.blocks.len(){
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(IBuiltin(name,_))=>{
+if name=="Int.wrap_sub"{
+return false
+}
+}
+_=>{}
+}
+}
+}
+let ls=find_loops(f)
+var heads:List[Int]=[]
+for lp in ls{
+heads.push(lp.head)
+}
+var changed=false
+for lp in ls{
+var inner=true
+for h2 in heads{
+if h2!=lp.head and lp.body[h2]{
+inner=false
+}
+}
+if inner and version_loop(mut f,lp){
+changed=true
+}
+}
+changed
+}
+// `e` is `i` (-1) or `inv + i` / `i + inv` with `inv` set outside the body: (the value of `inv`, `e`); (-2, -1): neither.
+fn index_shape(f:sir.Func,e:Int,i:Int,body:List[Bool],defb:List[Int])->(Int,Int){
+if e==i{
+return(-1,-1)
+}
+match f.values[e].def{
+DInst(IBin(op,p,q))=>{
+if op!=sir.SBin.Add or not is_i64(f,e){
+return(-2,-1)
+}
+var inv=-1
+if p==i{
+inv=q
+}else if q==i{
+inv=p
+}
+if inv>=0 and defb[inv]>=0 and not body[defb[inv]]and is_i64(f,inv){
+return(inv,e)
+}
+(-2,-1)
+}
+_=>(-2,-1)
+}
+}
+fn version_loop(mut f:sir.Func,lp:Loop)->Bool{
+let nb=f.blocks.len()
+let h=lp.head
+// Loops found before an earlier versioning added blocks: those are not in the body.
+var body=lp.body
+while body.len()<nb{
+body.push(false)
+}
+var c=0
+var t=0
+var x=0
+var ea:List[Int]=[]
+match f.blocks[h].term{
+some(TBranch(c0,t0,ta0,x0,ea0))=>{
+if not ta0.is_empty(){
+return false
+}
+c=c0
+t=t0
+x=x0
+ea=ea0
+}
+_=>return false
+}
+if not body[t]or body[x]or x==0{
+return false
+}
+let defb=def_blocks(f)
+// The only edge out of the loop is the header's, and the exit block has no other entry.
+for b in 0..nb{
+match f.blocks[b].term{
+some(term)=>{
+for s in sir.term_successors(term){
+if body[b]{
+if not body[s]and not(b==h and s==x){
+return false
+}
+}else if s==x{
+return false
+}
+}
+}
+none=>{}
+}
+}
+var i=0
+var n=0
+match f.values[c].def{
+DInst(IBin(op,a,b))=>{
+if op!=sir.SBin.Lt{
+return false
+}
+i=a
+n=b
+}
+_=>return false
+}
+if defb[c]!=h or not is_i64(f,i)or not is_i64(f,n){
+return false
+}
+var k=0
+match f.values[i].def{
+DParam(pb,k0)=>{
+if pb!=h{
+return false
+}
+k=k0
+}
+_=>return false
+}
+if defb[n]<0 or body[defb[n]]{
+return false
+}
+// The counter starts at a value from zero up and grows by a positive constant on every back edge.
+var start:List[Int]=[]
+match f.blocks[lp.pre].term{
+some(TJump(_,a0))=>start=a0
+_=>return false
+}
+var fuel=40
+if not nonneg(f,start[k],[],mut fuel){
+return false
+}
+for b in 0..nb{
+if not body[b]{
+continue
+}
+match f.blocks[b].term{
+some(term)=>{
+for e in edges(term){
+if e.0!=h{
+continue
+}
+match f.values[e.1[k]].def{
+DInst(IBin(op,a,b2))=>{
+if op!=sir.SBin.Add{
+return false
+}
+var step=-1
+if a==i{
+step=b2
+}else if b2==i{
+step=a
+}else{
+return false
+}
+match kint(f,step){
+some(sv)=>{
+if sv<1{
+return false
+}
+}
+none=>return false
+}
+}
+_=>return false
+}
+}
+}
+none=>{}
+}
+}
+// The accesses: (root list, inv) pairs to test, and the instructions to change.
+var pairs:List[(Int,Int)]=[]
+var idx_ops:List[Int]=[]
+var add_ops:List[Int]=[]
+for b in 0..nb{
+if not body[b]{
+continue
+}
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(IBuiltin(name,args))=>{
+if(name!="index"and name!="List.set")or args.len()<2{
+continue
+}
+if list_elem(f.ty(args[0])).is_none(){
+continue
+}
+let sh=index_shape(f,args[1],i,body,defb)
+if sh.0==-2{
+continue
+}
+let root=entry_list(f,args[0],h,start,body,defb)
+if root<0 or list_elem(f.ty(root)).is_none(){
+continue
+}
+var known=false
+for pr in pairs{
+if pr.0==root and pr.1==sh.0{
+known=true
+}
+}
+if not known{
+pairs.push((root,sh.0))
+}
+if name=="index"{
+idx_ops.push(v)
+}
+if sh.1>=0 and not add_ops.contains(sh.1){
+add_ops.push(sh.1)
+}
+}
+_=>{}
+}
+}
+}
+if idx_ops.is_empty()or pairs.len()>4{
+return false
+}
+// The values the header defines that the code after the loop uses; a value of the body used there is not ours.
+var out_used:List[Bool]=[]
+for _v in 0..f.values.len(){
+out_used.push(false)
+}
+for b in 0..nb{
+if body[b]{
+continue
+}
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+out_used.set(u,true)
+}
+}
+DParam(_,_)=>{}
+}
+}
+match f.blocks[b].term{
+some(term)=>{
+for u in sir.term_uses(term){
+out_used.set(u,true)
+}
+}
+none=>{}
+}
+}
+var loopdef:List[Int]=[]
+for p in f.blocks[h].params{
+loopdef.push(p)
+}
+for v in f.blocks[h].insts{
+loopdef.push(v)
+}
+for v in 0..f.values.len(){
+if out_used[v]and defb[v]>=0 and body[defb[v]]and not loopdef.contains(v){
+return false
+}
+}
+var outside_use:List[Int]=[]
+for u in loopdef{
+if out_used[u]{
+outside_use.push(u)
+}
+}
+let at=f.values[c].at
+let it=f.ty(i)
+// ---- the copy
+var map=identity(f.values.len())
+var bmap:List[Int]=[]
+for b in 0..nb{
+if body[b]{
+bmap.push(f.new_block())
+}else{
+bmap.push(b)
+}
+}
+for b in 0..nb{
+if not body[b]{
+continue
+}
+let nbk=bmap[b]
+let ps=f.blocks[b].params
+for j in 0..ps.len(){
+let nv=f.values.len()
+f.values.push(sir.ValueData{ty:f.values[ps[j]].ty,def:sir.ValueDef.DParam(nbk,j),at:f.values[ps[j]].at})
+f.blocks[nbk].params.push(nv)
+map.set(ps[j],nv)
+}
+for v in f.blocks[b].insts{
+let nv=f.values.len()
+f.values.push(sir.ValueData{ty:f.values[v].ty,def:f.values[v].def,at:f.values[v].at})
+f.blocks[nbk].insts.push(nv)
+map.set(v,nv)
+}
+}
+for b in 0..nb{
+if not body[b]{
+continue
+}
+let nbk=bmap[b]
+for nv in f.blocks[nbk].insts{
+match f.values[nv].def{
+DInst(inst)=>f.values[nv].def=sir.ValueDef.DInst(remap_inst(inst,map))
+DParam(_,_)=>{}
+}
+}
+match f.blocks[b].term{
+some(term)=>{
+let mapped=remap_term(term,map)
+var es:List[(Int,List[Int])]=[]
+for e in edges(mapped){
+es.push((bmap[e.0],e.1))
+}
+f.blocks[nbk].term=some(with_edges(mapped,es))
+}
+none=>{}
+}
+}
+// The exit edge of the copy's header leaves the loop: it goes to the exit block, not to a copy of it.
+match f.blocks[h].term{
+some(TBranch(_,_,_,_,_))=>{
+match f.blocks[bmap[h]].term{
+some(TBranch(c1,t1,ta1,_,ea1))=>f.blocks[bmap[h]].term=some(sir.Term.TBranch(c1,t1,ta1,x,ea1))
+_=>{}
+}
+}
+_=>{}
+}
+// The unchecked forms in the copy.
+for v in idx_ops{
+match f.values[map[v]].def{
+DInst(IBuiltin(_,args))=>f.values[map[v]].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("index_unchecked",args))
+_=>{}
+}
+}
+for v in add_ops{
+match f.values[map[v]].def{
+DInst(IBin(_,p,q))=>f.values[map[v]].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("Int.wrap_add",[p,q]))
+_=>{}
+}
+}
+// ---- the exit block takes the header values as parameters
+var m2=identity(f.values.len())
+var eargs_slow=ea
+var eargs_fast=remap_list(ea,map)
+for u in outside_use{
+let q=f.add_param(x,f.values[u].ty)
+f.values[q].at=f.values[u].at
+m2.set(u,q)
+eargs_slow.push(u)
+eargs_fast.push(map[u])
+}
+if not outside_use.is_empty(){
+for b in 0..nb{
+if body[b]{
+continue
+}
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(inst)=>f.values[v].def=sir.ValueDef.DInst(remap_inst(inst,m2))
+DParam(_,_)=>{}
+}
+}
+match f.blocks[b].term{
+some(term)=>f.blocks[b].term=some(remap_term(term,m2))
+none=>{}
+}
+}
+}
+match f.blocks[h].term{
+some(TBranch(c0,t0,ta0,x0,_))=>f.blocks[h].term=some(sir.Term.TBranch(c0,t0,ta0,x0,eargs_slow))
+_=>{}
+}
+match f.blocks[bmap[h]].term{
+some(TBranch(c0,t0,ta0,x0,_))=>f.blocks[bmap[h]].term=some(sir.Term.TBranch(c0,t0,ta0,x0,eargs_fast))
+_=>{}
+}
+// ---- the test before the loop
+let slow=f.new_block()
+let fast=f.new_block()
+f.blocks[slow].term=some(sir.Term.TJump(h,start))
+f.blocks[fast].term=some(sir.Term.TJump(bmap[h],start))
+let noargs:List[Int]=[]
+var cur=lp.pre
+let zero=f.push(cur,sir.Inst.IConst(sir.Const.KInt(0)),it)
+f.values[zero].at=at
+// The tests, one block each: `n >= 0`; per list `d = len - n >= 0` (the subtraction wraps: it cannot trap, and with `n >= 0` and
+// a length it does not wrap); per offset `inv >= 0` and `inv <= d`.
+var steps:List[(Int,Int,Int)]=[(0,n,zero)]
+var roots:List[Int]=[]
+for pr in pairs{
+if not roots.contains(pr.0){
+roots.push(pr.0)
+steps.push((1,pr.0,zero))
+}
+}
+for pr in pairs{
+if pr.1>=0{
+steps.push((0,pr.1,zero))
+steps.push((2,pr.1,pr.0))
+}
+}
+for k2 in 0..steps.len(){
+let tt=steps[k2]
+var cv=0
+if tt.0==0{
+cv=f.push(cur,sir.Inst.IBin(sir.SBin.Ge,tt.1,tt.2),types.Ty.TBool)
+}else{
+let l=f.push(cur,sir.Inst.IBuiltin("List.len",[if tt.0==1{tt.1}else{tt.2}]),it)
+f.values[l].at=at
+let d=f.push(cur,sir.Inst.IBuiltin("Int.wrap_sub",[l,n]),it)
+f.values[d].at=at
+if tt.0==1{
+cv=f.push(cur,sir.Inst.IBin(sir.SBin.Ge,d,zero),types.Ty.TBool)
+}else{
+cv=f.push(cur,sir.Inst.IBin(sir.SBin.Le,tt.1,d),types.Ty.TBool)
+}
+}
+f.values[cv].at=at
+if k2==steps.len()-1{
+f.blocks[cur].term=some(sir.Term.TBranch(cv,fast,noargs,slow,noargs))
+}else{
+let nx=f.new_block()
+f.blocks[cur].term=some(sir.Term.TBranch(cv,nx,noargs,slow,noargs))
+cur=nx
+}
+}
 true
 }
 fn loop_pass(mut f:sir.Func)->Bool{
