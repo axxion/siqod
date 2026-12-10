@@ -47,5 +47,72 @@ err(e)=>e
 }
 ```
 
+Server-sent events with state that handlers share: a `POST` adds an event to a `Shared` list, a `GET` streams the list as it grows, waiting with `task.sleep` between looks. A handler of `serve_stream` may wait (`task.sleep`, `!async`) and reads its body with `x.read_all(max)` (`req.body` is empty there). A `serve` handler may wait too, but one that changes an outer `var` may not (E0485): keep that state in a `Shared`. `with net=net.fake([])` runs the server and its clients in one test, with no socket.
+
+```siqod run
+use std.http
+use std.task
+fn demo()!net!async{
+let events:Shared[List[Str]]=Shared.new([])
+let srv=http.listen("127.0.0.1",0).unwrap()
+let base="http://127.0.0.1:{srv.port()}"
+task.scope(|t|{
+t.spawn(||{
+let _=srv.serve_stream(|req,x|{
+if req.method=="POST"{
+let text=x.read_all(1000).unwrap().text().unwrap_or("")
+let n=events.modify(|v|(v+[text],v.len()+1))
+let _=x.send(http.reply(202,"event {n}"))
+}else{
+match x.start(200,[("content-type","text/event-stream")]){
+ok(w)=>{
+var seen=0
+var open=true
+while open and not w.cancelled(){
+for e in events.read(|v|v[seen..v.len()]){
+let _=w.write_text("id: {seen}\ndata: {e}\n\n")
+seen+=1
+if e=="bye"{
+open=false
+}
+}
+task.sleep(5)
+}
+let _=w.end()
+}
+err(_)=>{}
+}
+}
+})
+})
+for word in ["one","two","bye"]{
+print(http.post("{base}/",word).unwrap().text())
+}
+print(http.get("{base}/events").unwrap().text())
+srv.shutdown(1000)
+})
+}
+fn main()!net!async{
+with net=net.fake([]){
+demo()
+}
+}
+```
+
+```output
+event 1
+event 2
+event 3
+id: 0
+data: one
+
+id: 1
+data: two
+
+id: 2
+data: bye
+
+```
+
 - Tests: raw HTTP/1.1 and HTTP/2 peers in Python, node's `http2` client, TLS, fuzz blocks, a body of 200 MiB with the server's memory measured (`compiler/tests/http_server.rs`).
 - Not done: a request body trailer is read and dropped; the HTTP/2 window credit is given back as data arrives (a stream nobody reads yet holds up to 32 MiB); a header block that never ends is held by the HTTP/2 idle time only; waiting in a queue instead of the 503; `Response.stream`: a `Response` has no place for a closure, so the streamed form is `Exchange.start`.

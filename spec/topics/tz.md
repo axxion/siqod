@@ -1,6 +1,6 @@
 # Topic: tz
 
-`std.tz`: time zones (`use std.tz`; `std.date` has UTC only). An instant has one offset from UTC in a zone; a wall-clock reading has one instant, two (the clocks went back) or none (they went forward). `tz` keeps the rules in a table in the library (IANA names, daylight saving time as the IANA database writes it), reads no file and no clock, and gives the same answers on the interpreter, every native target and `wasm`. Instants are Unix seconds (`Stamp`: milliseconds), offsets are seconds east of UTC.
+`std.tz`: time zones (`use std.tz`; `std.date` has UTC only). An instant has one offset from UTC in a zone; a wall-clock reading has one instant, two (the clocks went back) or none (they went forward). `tz` keeps the rules in a table in the library (IANA names, daylight saving time as the IANA database writes it), reads no file and no clock, and gives the same answers on the interpreter, every native target and `wasm`. Instants are Unix seconds (`offset_at`, `abbrev_at`, `is_dst_at`, `date_at`: `z.date_at(ms / 1000)`), except `z.at(millis)` and `Stamp.millis`; offsets are seconds east of UTC.
 
 ```siqod run
 use std.tz

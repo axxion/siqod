@@ -1,6 +1,6 @@
 # Topic: sql
 
-`sqlite.sql(db, text, params)` (`use std.sqlite`) runs one `SELECT` on a database the reader opened (`siq topic sqlite`). Pure Siqod, no C and no system library, the same answers on the interpreter, every native target and `wasm`. The values, their order and their conversions are SQLite's own; the answers were compared with Python's `sqlite3` on thousands of statements.
+`sqlite.sql(db, text, params)` (`use std.sqlite`) runs one `SELECT` and nothing else (it is read-only: any other statement is an `Err`, nothing is written) on a database the reader opened (`siq topic sqlite`). Pure Siqod, no C and no system library, the same answers on the interpreter, every native target and `wasm`. The values, their order and their conversions are SQLite's own; the answers were compared with Python's `sqlite3` on thousands of statements.
 
 ```siqod
 use std.sqlite

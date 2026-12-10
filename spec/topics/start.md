@@ -27,6 +27,7 @@ fn main() {
 - Generic arguments and parameters use square brackets, always: `Res[Int, Str]`, `Opt[T]`, `Map[Str, Int]`, `fn f[T](x: T)`. `Res<Int, Str>` is `E0110`; `siq fix` rewrites it.
 - An `impl` of a generic type repeats its parameters, with their bounds, after `impl`: `impl[T] Queue[T] { ... }`, `impl[K: Ord, V] Lru[K, V]`. `impl Queue[T]` is `E0202` (the fix inserts `[T]`).
 - `{` in a text starts an interpolation; a literal brace is `\{` (a `{` that no `}` closes on its line is the character with the warning `W0012`). `"{n}"` is the value of `n`, `"n"` is the letter: an unused binding `n` next to a text `"n"` is `W0001`, whose fix is `"{n}"`. `siq fmt` formats a file that only has warnings.
+- Struct fields, enum variants and match arms: one per line (or separated by `,`); two on one line with no comma is `E0100` "one arm per line", and its patch breaks the line. Standard error is `io.eprint(x)`; a bare `eprint` is `E0200`.
 - A range `0..n` or `0..=n` is a `List[Int]` already: `for`, `map`, `len()` and indexing work on it; there is no `to_list()` on it.
 - `m[k]` on a missing key panics (it is not 0); `m.get(k)` is an `Opt`, `m.get(k).unwrap_or(0)` the safe read, `m[k] += 1` starts the key. A `Map` iterates in key order (`keys()`, `for`), an `OrdMap` in insertion order, so output is the same on every run. No map literal: `Map.new()`, then `m[k] = v`.
 - `s.len()` counts characters, `s.byte_len()` bytes; `s[a..b]`, `find` and `chars()` count characters. `Int` arithmetic traps on overflow, it does not wrap: check before `*`.
