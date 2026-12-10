@@ -1370,52 +1370,48 @@ some(best)
 /// `xs.sort_by(f)` written as a statement (the copy would be thrown away): the list itself is sorted by the key.
 pub fn sort_by_mut[K:Ord,e](mut self,key:|T|->K!e)!e{
 let s=self.sort_by(key)
-for i in 0..s.len(){
-self.set(i,s[i])
-}
+self=s
 }
 /// `xs.sort_by(|a, b| ...)` written as a statement: the list itself is sorted by the comparator.
 pub fn sort_cmp_mut[R:CmpResult,e](mut self,cmp:|T,T|->R!e)!e{
 let s=self.sort_cmp(cmp)
-for i in 0..s.len(){
-self.set(i,s[i])
-}
+self=s
 }
 /// A copy ordered by the comparator `cmp(a, b)` (a stable merge sort); elements that compare equal keep their order.
 pub fn sort_cmp[R:CmpResult,e](self,cmp:|T,T|->R!e)->List[T]!e{
 let n=self.len()
-var order:List[Int]=List.with_capacity(n)
+var order:Buf[Int]=Buf.new(n)
 for i in 0..n{
-order.push(i)
+order[i]=i
 }
+var merged:Buf[Int]=Buf.new(n)
 var width=1
 while width<n{
-var merged:List[Int]=List.with_capacity(n)
 var lo=0
 while lo<n{
 let mid=if lo+width<n{lo+width}else{n}
 let hi=if lo+2*width<n{lo+2*width}else{n}
 var i=lo
 var j=mid
+var p=lo
 while i<mid or j<hi{
 if j>=hi or(i<mid and not(cmp(self[order[j]],self[order[i]]).rank()<0)){
-merged.push(order[i])
+merged[p]=order[i]
 i+=1
 }else{
-merged.push(order[j])
+merged[p]=order[j]
 j+=1
 }
+p+=1
 }
 lo=hi
 }
+let t=order
 order=merged
+merged=t
 width*=2
 }
-var out:List[T]=List.with_capacity(n)
-for i in order{
-out.push(self[i])
-}
-out
+self.gather(order)
 }
 /// `sort_by`, as the name of a copy says it: a copy ordered by the key (or by a comparator of two parameters).
 pub fn sorted_by[K:Ord,e](self,key:|T|->K!e)->List[T]!e{
@@ -1429,41 +1425,151 @@ self.sort_by(key)
 pub fn sorted_by_key[K:Ord,e](self,key:|T|->K!e)->List[T]!e{
 self.sort_by(key)
 }
-/// A copy ordered by `key` ascending; elements with equal keys keep their order.
+/// A copy ordered by `key` ascending; elements with equal keys keep their order. The key of each element is computed once, in order of position;
+/// the positions are then sorted (`order_of_keys`; `int_order` for 1 024 elements or more with `Int` keys) and the elements are gathered in that
+/// order, so the elements themselves are moved once.
 pub fn sort_by[K:Ord,e](self,key:|T|->K!e)->List[T]!e{
 let n=self.len()
+let probe:List[K]=[]
+if n>=1024{
+if Int.int_keys(probe){
+return self.gather(self.int_order(key))
+}
+}
 var keys:List[K]=List.with_capacity(n)
-var order:List[Int]=List.with_capacity(n)
 for i in 0..n{
 keys.push(key(self[i]))
-order.push(i)
 }
-var width=1
-while width<n{
-var merged:List[Int]=List.with_capacity(n)
-var lo=0
-while lo<n{
-let mid=if lo+width<n{lo+width}else{n}
-let hi=if lo+2*width<n{lo+2*width}else{n}
-var i=lo
-var j=mid
-while i<mid or j<hi{
-if j>=hi or(i<mid and not Int.ord_lt(keys[order[j]],keys[order[i]])){
-merged.push(order[i])
+self.gather(order_of_keys(keys))
+}
+/// The positions of the elements ordered by their `Int` keys (only called where `K` is `Int`, see `sort_by`), equal keys in order of position:
+/// a stable LSD radix sort with 11-bit digits of the keys with the sign bit flipped. When the bits that differ between the keys and the bits of a position
+/// fit in 62 bits together, each (key, position) pair is one number (the key above the position) and two buffers carry the passes; otherwise
+/// the keys and the positions travel in four. Digits that are equal in every key are skipped.
+fn int_order[K,e](self,key:|T|->K!e)->Buf[Int]!e{
+let n=self.len()
+let mn=0-9223372036854775807-1
+var a:Buf[Int]=Buf.new(n)
+var any_set=0
+var all_set=0-1
+for i in 0..n{
+let k=Int.key_int(key(self[i]))^mn
+a[i]=k
+any_set=any_set|k
+all_set=all_set&k
+}
+let varying=any_set^all_set
+if varying==0{
+for i in 0..n{
+a[i]=i
+}
+return a
+}
+var top=63
+while((varying>>top)&1)==0{
+top-=1
+}
+var ib=1
+while(1<<ib)<n{
+ib+=1
+}
+var count:Buf[Int]=Buf.new(2048)
+var b:Buf[Int]=Buf.new(n)
+if top+1+ib<=62{
+// one number per pair: the varying part of the key, then the position
+let mask=(1<<(top+1))-1
+let low=(1<<ib)-1
+for i in 0..n{
+a[i]=((a[i]&mask)<<ib)|i
+}
+var shift=0
+while shift<=top{
+if((varying>>shift)&2047)!=0{
+let at=ib+shift
+for d in 0..2048{
+count[d]=0
+}
+for i in 0..n{
+let d=(a[i]>>at)&2047
+count[d]=count[d]+1
+}
+var sum=0
+for d in 0..2048{
+let c=count[d]
+count[d]=sum
+sum+=c
+}
+for i in 0..n{
+let v=a[i]
+let d=(v>>at)&2047
+let p=count[d]
+count[d]=p+1
+b[p]=v
+}
+let t=a
+a=b
+b=t
+}
+shift+=11
+}
+for i in 0..n{
+a[i]=a[i]&low
+}
+return a
+}
+var ci:Buf[Int]=Buf.new(n)
+for i in 0..n{
+ci[i]=i
+}
+var ni:Buf[Int]=Buf.new(n)
+var shift=0
+while shift<64{
+if((varying>>shift)&2047)!=0{
+for d in 0..2048{
+count[d]=0
+}
+for i in 0..n{
+let d=(a[i]>>shift)&2047
+count[d]=count[d]+1
+}
+var sum=0
+for d in 0..2048{
+let c=count[d]
+count[d]=sum
+sum+=c
+}
+for i in 0..n{
+let k=a[i]
+let d=(k>>shift)&2047
+let p=count[d]
+count[d]=p+1
+b[p]=k
+ni[p]=ci[i]
+}
+let tk=a
+a=b
+b=tk
+let ti=ci
+ci=ni
+ni=ti
+}
+shift+=11
+}
+ci
+}
+/// The elements at the positions of `order` (a permutation of `0..len`), in that order; the list itself when the permutation is the identity.
+fn gather(self,order:Buf[Int])->List[T]{
+let n=self.len()
+var i=0
+while i<n and order[i]==i{
 i+=1
-}else{
-merged.push(order[j])
-j+=1
 }
-}
-lo=hi
-}
-order=merged
-width*=2
+if i==n{
+return self
 }
 var out:List[T]=List.with_capacity(n)
-for i in order{
-out.push(self[i])
+for k in 0..n{
+out.push(self[order[k]])
 }
 out
 }
@@ -1537,6 +1643,71 @@ pass+=1
 }
 self=cur
 }
+}
+/// The positions `0..keys.len()` ordered by key; positions with equal keys stay in order (the sort is stable): a merge sort of the positions
+/// (runs of 16 by insertion, then merges that ping-pong between two buffers).
+fn order_of_keys[K:Ord](keys:List[K])->Buf[Int]{
+let n=keys.len()
+var a:Buf[Int]=Buf.new(n)
+for i in 0..n{
+a[i]=i
+}
+var lo=0
+while lo<n{
+let hi=if lo+16<n{lo+16}else{n}
+var i=lo+1
+while i<hi{
+let x=a[i]
+let kx=keys[x]
+var j=i
+while j>lo and Int.ord_lt(kx,keys[a[j-1]]){
+a[j]=a[j-1]
+j-=1
+}
+a[j]=x
+i+=1
+}
+lo=hi
+}
+var b:Buf[Int]=Buf.new(if n>16{n}else{0})
+var width=16
+while width<n{
+var start=0
+while start<n{
+let mid=if start+width<n{start+width}else{n}
+let end=if start+2*width<n{start+2*width}else{n}
+var i=start
+var j=mid
+var p=start
+if mid<end and not Int.ord_lt(keys[a[mid]],keys[a[mid-1]]){
+// the two runs are already in order
+b.copy_from(start,a,start,end)
+}else{
+while i<mid and j<end{
+if Int.ord_lt(keys[a[j]],keys[a[i]]){
+b[p]=a[j]
+j+=1
+}else{
+b[p]=a[i]
+i+=1
+}
+p+=1
+}
+if i<mid{
+b.copy_from(p,a,i,mid)
+}
+if j<end{
+b.copy_from(p,a,j,end)
+}
+}
+start=end
+}
+let t=a
+a=b
+b=t
+width*=2
+}
+a
 }
 /// One counting-sort pass of `sort_ints` on the 11 bits at `shift`; `flip` is xor-ed into the stored values.
 fn radix_pass(src:List[Int],mut dst:List[Int],shift:Int,flip:Int){
@@ -2594,6 +2765,12 @@ pub fn ord_eq[T](a:T,b:T)->Bool
 /// the native code compares directly. `Map` and `Set` keep other keys in a hash table from the start.
 @intrinsic
 pub fn flat_key[T](x:T)->Bool
+// Whether the type of `x` is `List[Int]`, known when the program is lowered and only as the condition of an `if` (the branch that is not taken is
+// not compiled, so it may use `key_int`); `key_int(x)` is `x`, for the branch where its type is `Int`.
+@intrinsic
+fn int_keys[T](x:T)->Bool
+@intrinsic
+fn key_int[T](x:T)->Int
 // Whether this build has the SIMD vectors: not `--target wasm`, which has no vector type yet (6.8d). Known when the program is
 // lowered, so the library writes `if Int.simd_ok(){ vector code }` and then the loop of bytes: only the branch that is taken
 // is compiled, and the result is the same either way. Only as the condition of an `if`.
