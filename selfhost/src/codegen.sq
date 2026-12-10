@@ -128,7 +128,7 @@ CoCall(Int,List[Int],List[RtArg],Int,Int)
 CoCallKeep(Int,List[Int],List[RtArg],Int,Int)
 // `List.setfld.K` that cannot be done in place (the list or the element is shared): the operands (list, index, field), the field, the
 // number of fields, the result, the drop function of the element and the jump back.
-CoSetFld(List[Int],Int,Int,Int,Int,Int)
+CoSetFld(List[Int],Int,Int,Int,Int,Int,List[(Int,Int)])
 // One more reference to an object with a negative count (the register holding it, the jump back): an
 // atomic increment when the object is shared between threads, nothing when it is immortal.
 CoDup(Int,Int)
@@ -1976,7 +1976,56 @@ saved_f:List[Int]
 }
 // Linear scan. Returns the location of every value, the callee-saved registers used and the frame
 // slots; AArch64 also the callee-saved float registers used.
-fn allocate(ivs:List[Interval],nv:Int,arm:Bool)->Alloc{
+// P.13b. The index value of a `List.fld.K` or `List.setfld.K` (an access that reads the element pointer of `xs[i]`).
+fn elem_access(i:sir.Inst)->Opt[Int]{
+match i{
+IBuiltin(n,args)=>{
+if(n.starts_with("List.fld")or n.starts_with("List.setfld"))and args.len()>=2{
+return some(args[1])
+}
+none
+}
+_=>none
+}
+}
+// Whether an instruction leaves the element pointers in R8 and R9 alone: arithmetic, constants, `sqrt` and the accesses
+// themselves. Everything else (a call, a drop, a push, a list that is replaced or freed) forgets them.
+fn keeps_elem_ptrs(i:sir.Inst)->Bool{
+match i{
+IConst(_)=>true
+IBin(_,_,_)=>true
+IUn(_,_)=>true
+IBuiltin(n,_)=>n=="math.sqrt"or n.starts_with("List.fld")or n.starts_with("List.setfld")
+_=>false
+}
+}
+// A block that reads or stores the same index twice through `List.fld`/`List.setfld`: the function keeps R8 and R9 for the
+// element pointers (two of them are cached at a time).
+fn elem_cache_worth(f:sir.Func,order:List[Int],elided:List[Bool])->Bool{
+for b in order{
+var seen:List[Int]=[]
+for v in f.blocks[b].insts{
+if not elided[v]{
+match f.values[v].def{
+DInst(i)=>{
+match elem_access(i){
+some(x)=>{
+if seen.contains(x){
+return true
+}
+seen.push(x)
+}
+none=>{}
+}
+}
+DParam(_,_)=>{}
+}
+}
+}
+}
+false
+}
+fn allocate(ivs:List[Interval],nv:Int,arm:Bool,reserve:List[Int])->Alloc{
 let caller=caller_saved(arm)
 let callee=callee_saved(arm)
 var loc:List[Loc]=[]
@@ -1988,10 +2037,14 @@ var slots=0
 var active:List[(Int,Int,Loc,Bool,Bool)]=[]
 var free_int:List[Int]=[]
 for r in caller{
+if not reserve.contains(r){
 free_int.push(r)
 }
+}
 for r in callee{
+if not reserve.contains(r){
 free_int.push(r)
+}
 }
 var free_f:List[Int]=[2,3,4,5,6,7,8,9,10,11,12]
 // AArch64: floats live across calls take d8-d15, whose low halves callees keep (popped from the end).
@@ -2292,6 +2345,15 @@ keep_wide:Bool
 // The (list, index) pairs of the `index` operations of the block so far: the list value has this length for good, so a
 // `List.set` of the same pair needs no bounds check.
 checked:List[(Int,Int)]
+// P.13b: the element pointers of `xs[i]` that a run of `List.fld` and `List.setfld` of one block share: (list value, index value,
+// register). `ec_on`: the function keeps R8 and R9 for them (`allocate` does not give them out). `last_acc`: the position in the
+// block of the last such access that uses an index value; `pos`: the position of the instruction being emitted.
+ec:List[(Int,Int,Int)]
+// The blocks emitted so far (the targets of back edges are among them).
+done:List[Int]
+ec_on:Bool
+last_acc:Map[Int,Int]
+pos:Int
 }
 // A path that returns before the prologue, with nothing saved (AArch64: the return address stays in
 // x30): the entry block only compares integers held in argument registers or constants, and one side of
@@ -2605,6 +2667,7 @@ runtime.str_label(mut self.a,mut self.st,s)
 // Open a function: allocate registers and emit the prologue.
 fn begin(mut self,f:sir.Func){
 self.f=f
+self.done=[]
 self.order=f.rpo()
 self.unique=unique_updates(f,self.order)
 let facts=analyze(f,self.order,not self.a.rv)
@@ -2659,7 +2722,8 @@ at=j
 }
 ivs.insert(at,Interval{value:nv+k,start:0,stop:stop,is_float:false,wide:false,crosses_call:crosses,hints:[]})
 }
-let al=allocate(ivs,nv+wanted.len(),self.a.arm)
+self.ec_on=elem_cache_worth(f,self.order,self.elided)
+let al=allocate(ivs,nv+wanted.len(),self.a.arm,if self.ec_on{[R8,R9]}else{[]})
 var consts:List[(Int,Int,Int)]=[]
 for k in 0..wanted.len(){
 match al.loc[nv+k]{
@@ -3048,7 +3112,7 @@ self.store(result,RAX)
 }
 self.a.jmp(back)
 }
-CoSetFld(args,fk,n,result,drop,back)=>self.setfld_slow(args,fk,n,result,drop,back)
+CoSetFld(args,fk,n,result,drop,back,ents)=>self.setfld_slow(args,fk,n,result,drop,back,ents)
 CoDup(r,back)=>{
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(r,0),runtime.IMMORTAL_MIN)
 self.a.jcc(x64.CC_GE,back)
@@ -3329,7 +3393,7 @@ l=k.0
 CoTrapV(_,_,_)=>{}
 CoCall(_,_,_,_,_)=>{}
 CoCallKeep(_,_,_,_,_)=>{}
-CoSetFld(_,_,_,_,_,_)=>{}
+CoSetFld(_,_,_,_,_,_,_)=>{}
 CoDup(_,_)=>{}
 }
 }
@@ -3418,14 +3482,41 @@ self.trap_if(x64.CC_NE,overflow_text(t))
 }
 // -------------------------------------------------------- instructions
 fn block(mut self,b:Int,next:Int){
+self.done.push(b)
 self.checked=[]
+self.ec=[]
+self.last_acc=Map.new()
+var at=0
+if self.ec_on{
 for v in self.f.blocks[b].insts{
+if not self.elided[v]{
+match self.f.values[v].def{
+DInst(i)=>{
+match elem_access(i){
+some(x)=>self.last_acc.insert(x,at)
+none=>{}
+}
+}
+DParam(_,_)=>{}
+}
+}
+at+=1
+}
+}
+self.pos=-1
+for v in self.f.blocks[b].insts{
+self.pos+=1
 if self.elided[v]{
 continue
 }
 self.locate(self.f.values[v].at)
 match self.f.values[v].def{
-DInst(i)=>self.inst(v,i)
+DInst(i)=>{
+if not self.ec.is_empty()and not keeps_elem_ptrs(i){
+self.ec=[]
+}
+self.inst(v,i)
+}
 DParam(_,_)=>{}
 }
 }
@@ -3446,6 +3537,40 @@ return
 }
 none=>{}
 }
+let cond=self.branch_cond(c)
+self.branch(cond,t,ta,e,ea,next)
+}
+TSwitch(v,cases,d)=>{
+let r=self.src(v,RAX)
+for c in cases{
+if c.0==0{
+self.a.jz_cmp(r,true,self.blocks.get(c.1).unwrap_or(0))
+}else{
+self.a.alu_ri(x64.ALU_CMP,x64.Size.B64,r,c.0)
+self.a.jcc(x64.CC_E,self.blocks.get(c.1).unwrap_or(0))
+}
+}
+if d!=next{
+self.a.jmp(self.blocks.get(d).unwrap_or(0))
+}
+}
+TReturn(v)=>{
+match self.class(v){
+ClsFloat=>self.fload(0,v)
+ClsVec(_)=>self.vload(0,v)
+ClsInt(_)=>self.load(RAX,v)
+}
+self.epilogue()
+}
+TTrap(m,at)=>{
+self.locate(at)
+self.trap(m)
+}
+TUnreachable=>self.trap("entered unreachable code")
+}
+}
+// The condition code of a branch on `c` (a comparison used only by the branch is made here, on the flags).
+fn branch_cond(mut self,c:Int)->Int{
 var cond=x64.CC_NE
 if self.elided[c]{
 // A comparison used only here: compare and branch on the flags (or, with zero, on the register:
@@ -3489,36 +3614,7 @@ DParam(_,_)=>{}
 let r=self.src(c,RAX)
 self.a.test_rr(x64.Size.B8,r,r)
 }
-self.branch(cond,t,ta,e,ea,next)
-}
-TSwitch(v,cases,d)=>{
-let r=self.src(v,RAX)
-for c in cases{
-if c.0==0{
-self.a.jz_cmp(r,true,self.blocks.get(c.1).unwrap_or(0))
-}else{
-self.a.alu_ri(x64.ALU_CMP,x64.Size.B64,r,c.0)
-self.a.jcc(x64.CC_E,self.blocks.get(c.1).unwrap_or(0))
-}
-}
-if d!=next{
-self.a.jmp(self.blocks.get(d).unwrap_or(0))
-}
-}
-TReturn(v)=>{
-match self.class(v){
-ClsFloat=>self.fload(0,v)
-ClsVec(_)=>self.vload(0,v)
-ClsInt(_)=>self.load(RAX,v)
-}
-self.epilogue()
-}
-TTrap(m,at)=>{
-self.locate(at)
-self.trap(m)
-}
-TUnreachable=>self.trap("entered unreachable code")
-}
+cond
 }
 // Take the edge to `t`: the moves, then a jump unless `t` follows. A block that only returns a
 // parameter is not emitted: its edges load the result and return.
@@ -3534,6 +3630,30 @@ self.epilogue()
 return
 }
 self.edge(t,args)
+// P.13b: the back edge to a loop header that is only a comparison and a branch takes the test along: one taken branch per
+// iteration instead of two (the header's own copy stays for the entry).
+if not self.a.arm and not self.a.rv and self.done.contains(t){
+match self.f.blocks[t].term.unwrap_or(sir.Term.TUnreachable){
+TBranch(c,t2,ta2,e2,ea2)=>{
+var plain=t!=0 and not self.profiling
+match self.leaf{
+some(_)=>plain=false
+none=>{}
+}
+if plain and self.f.blocks[t].insts.len()==1 and self.f.blocks[t].insts[0]==c and self.elided[c]{
+match self.f.values[c].def{
+DInst(IBin(_,_,_))=>{
+let cond=self.branch_cond(c)
+self.branch(cond,t2,ta2,e2,ea2,next)
+return
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
 if t!=next{
 self.a.jmp(self.blocks.get(t).unwrap_or(0))
 }
@@ -7256,8 +7376,8 @@ if name.starts_with("List.fld."){
 self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))
 self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(ir),TArg.TaMem(lr,8)])
 }
-self.a.load(B64,RDX,x64.mem_indexed(lr,ir,8,24))
-let at=x64.mem_base(RDX,8+8*k)
+let pr=self.elem_ptr(args[0],args[1],lr,ir)
+let at=x64.mem_base(pr,8+8*k)
 if self.is_float(v){
 let r=self.xmm_of(v)
 if r>=0{
@@ -7271,6 +7391,57 @@ let w=self.dest(v)
 self.a.load(B64,w,at)
 self.store(v,w)
 }
+self.ec_prune()
+}
+// The register that holds the element pointer of `xs[i]` (list value, index value): a cached one from R8/R9 when an
+// access later in the block uses the index value again (loaded here the first time), else RDX. The caller has checked the index
+// where it must. Invalid as soon as something else than the accesses of `keeps_elem_ptrs` runs, and after a `List.setfld` that
+// took its out-of-line path (which loads every cached pointer again from the list it returns).
+fn elem_ptr(mut self,list:Int,idx:Int,lr:Int,ir:Int)->Int{
+if not self.ec_on{
+self.a.load(B64,RDX,x64.mem_indexed(lr,ir,8,24))
+return RDX
+}
+// One list at a time: the out-of-line path of a store reloads the pointers from the list it gives back.
+for e in self.ec{
+if e.0!=list{
+self.ec=[]
+}
+}
+for e in self.ec{
+if e.0==list and e.1==idx{
+return e.2
+}
+}
+let later=self.last_acc.get(idx).unwrap_or(-1)>self.pos
+if not later{
+self.a.load(B64,RDX,x64.mem_indexed(lr,ir,8,24))
+return RDX
+}
+var r=R8
+for e in self.ec{
+if e.2==R8{
+r=R9
+}
+}
+if self.ec.len()>=2{
+r=self.ec[0].2
+let _gone=self.ec.remove(0)
+}
+self.a.load(B64,r,x64.mem_indexed(lr,ir,8,24))
+self.ec.push((list,idx,r))
+r
+}
+// After an access at the current position: forget the pointers of index values that no later access uses (their registers
+// may be reused).
+fn ec_prune(mut self){
+var kept:List[(Int,Int,Int)]=[]
+for e in self.ec{
+if self.last_acc.get(e.1).unwrap_or(-1)>self.pos{
+kept.push(e)
+}
+}
+self.ec=kept
 }
 // `v = xs` with `xs[i].K = y` (`opt.elemfld`), in place when the list and the element have no other owner; else
 // `setfld_slow` (out of line) copies the element and puts it in with the helper of `List.set`.
@@ -7283,12 +7454,10 @@ let lr=self.src(args[0],RAX)
 let ir=self.src(args[1],RCX)
 let slow=self.a.new_label()
 let back=self.a.new_label()
-if not name.starts_with("List.setfldr."){
-self.cold.push((slow,Cold.CoSetFld(args,k,n,v,drop,back)))
-}
+var pr=RDX
 if name.starts_with("List.setfldr."){
 // Made unique by the store before it (`opt.elem_cse`): no check at all.
-self.a.load(B64,RDX,x64.mem_indexed(lr,ir,8,24))
+pr=self.elem_ptr(args[0],args[1],lr,ir)
 }else{
 if name.starts_with("List.setfld."){
 self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))
@@ -7296,11 +7465,11 @@ self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(i
 }
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(lr,0),1)
 self.a.jcc(x64.CC_NE,slow)
-self.a.load(B64,RDX,x64.mem_indexed(lr,ir,8,24))
-self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RDX,0),1)
+pr=self.elem_ptr(args[0],args[1],lr,ir)
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(pr,0),1)
 self.a.jcc(x64.CC_NE,slow)
 }
-let at=x64.mem_base(RDX,8+8*k)
+let at=x64.mem_base(pr,8+8*k)
 if self.is_float(args[2]){
 var r=self.xmm_of(args[2])
 if r<0{
@@ -7314,11 +7483,29 @@ self.a.store(B64,at,yr)
 }
 self.store(v,lr)
 self.a.bind(back)
+// The list the store gives back is the one it was given (or the out-of-line path's copy, which reloads the pointers).
+var moved:List[(Int,Int,Int)]=[]
+for e in self.ec{
+if e.0==args[0]{
+moved.push((v,e.1,e.2))
+}else{
+moved.push(e)
+}
+}
+self.ec=moved
+self.ec_prune()
+if not name.starts_with("List.setfldr."){
+var ents:List[(Int,Int)]=[]
+for e in self.ec{
+ents.push((e.1,e.2))
+}
+self.cold.push((slow,Cold.CoSetFld(args,k,n,v,drop,back,ents)))
+}
 }
 // The out-of-line part of `List.setfld.K`: the new element is a copy of the old one with field `fk` replaced (all its fields
 // are scalars), put in by the helper of `List.set` (which copies a shared list and releases the old element); the creation
 // reference of the copy is given up because the list took its own.
-fn setfld_slow(mut self,args:List[Int],fk:Int,n:Int,result:Int,drop:Int,back:Int){
+fn setfld_slow(mut self,args:List[Int],fk:Int,n:Int,result:Int,drop:Int,back:Int,ents:List[(Int,Int)]){
 let h=self.h
 let kept=self.save_live()
 self.into(RCX,args[0])
@@ -7351,6 +7538,10 @@ self.a.load(B64,RCX,x64.mem_base(RSP,8))
 self.a.alu_mi(x64.ALU_SUB,B64,x64.mem_base(RCX,0),1)
 self.a.alu_ri(x64.ALU_ADD,B64,RSP,32)
 self.restore_live(kept)
+for e in ents{
+let ir=self.src(e.0,R10)
+self.a.load(B64,e.1,x64.mem_indexed(RAX,ir,8,24))
+}
 self.store(result,RAX)
 self.a.jmp(back)
 }
@@ -9227,7 +9418,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,checked:[]}
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0}
 return g
 }
 pub const TARGET_LINUX=0
