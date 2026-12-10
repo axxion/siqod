@@ -385,7 +385,9 @@ def b_list(g):
     g.w(f'print("{{{xs}.show()}}")')
 
 def b_arith(g):
-    for _ in range(g.r.randrange(6, 14)):
+    # now and then a long one: many values alive at once (registers run out, values are spilled)
+    n = g.r.randrange(6, 14) if g.chance(0.8) else g.r.randrange(30, 60)
+    for _ in range(n):
         g.stmt(2)
 
 

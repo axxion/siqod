@@ -294,7 +294,7 @@ def phase1(ctx, first, count):
                 d = os.path.join(wd, name)
                 os.makedirs(d, exist_ok=True)
                 shutil.move(exe, os.path.join(d, 'prog.bin'))
-                with open(os.path.join(d, 'range'), 'w') as f:
+                with open(os.path.join(d, 'range'), 'w', newline='') as f:
                     f.write(f"{first} {last}\n")
                 p.exes[name] = d
     if not p.exes:
@@ -360,7 +360,7 @@ def remote_wave(ctx, name, pendings):
             st = p.returncode
             err = p.stderr.decode('utf-8', 'replace')
         if st == 0:
-            st, out, err = sh(['ssh', 'halled-mac', f"cd {remote} && tar czf ../fuzz-{os.getpid()}-out.tgz w --exclude=prog.bin"], root, 600)
+            st, out, err = sh(['ssh', 'halled-mac', f"cd {remote} && tar czf ../fuzz-{os.getpid()}-out.tgz --exclude=prog.bin w"], root, 600)
         if st == 0:
             st, out, err = sh(['scp', '-q', f"halled-mac:{remote}-out.tgz", os.path.join(ctx.work, 'out.tgz')], root, 600)
         sh(['ssh', 'halled-mac', f"rm -rf {remote} {remote}.tgz {remote}-out.tgz"], root, 120)

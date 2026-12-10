@@ -5,6 +5,7 @@ ROOT=$1
 for d in "$ROOT"/*/; do
   [ -f "$d/range" ] || continue
   read first last < "$d/range"
+  last=$(echo "$last" | tr -d '\r')
   start=$first
   while [ "$start" -le "$last" ]; do
     "$d/prog.bin" "$start" > "$d/out.$start" 2> "$d/err.$start" &
