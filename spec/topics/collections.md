@@ -42,6 +42,7 @@ List[Str]: ints() concat()
 `xs.sort()` sorts in place, `sorted()` returns a copy. `a..b` and `a..=b` are lists too.
 
 Map: `Map.new()` `len()` `m[k]` (panics if absent: it is not 0, only `m[k]+=d` starts the key; read with `m.get(k).unwrap_or(0)`) `m[k]=v` `m[k]+=d` (starts at 0, `""` or `[]`) `get(k)->Opt[V]` `contains(k)` `insert(k,v)->Opt[V]` `remove(k)->Opt[V]` `keys()` `values()` `entries()->List[(K,V)]`.
+`Map.of([(k, v), ...])` builds a map from pairs (a later pair with the same key wins).
 `OrdMap[K,V]`: a `Map` that iterates in insertion order (an overwritten key keeps its place): the same calls and `m[k]`, `m[k]=v`, `m[k]+=d`; `remove` is slower. `m[k]+=[x]` on a `Map[K,List[T]]` starts the key at `[]` for any `T`.
 Traits of the three collections (5.12b): `Eq` (maps and sets by content whatever the fill order; an `OrdMap` also by order), `Show` (`{"a": 1}`, `{1, 2}`), `Hash`, `Clone` and `Json`, each when the parts have it, so `@derive(Eq, Show, Json, Clone)` works on a struct with such fields; `Json` is an object for `Str` keys and a list of `[key, value]` pairs otherwise, a `Set` an array.
 Set: `Set.new()` `len()` `contains(x)` `insert(x)->Bool` `remove(x)->Bool` `to_list()`.
