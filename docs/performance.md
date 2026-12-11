@@ -2032,3 +2032,75 @@ revcomp goes from 6.98 times Rust to 1.88. The conversion fold did not move the 
 **Rejected or not done.** (1) *`Array.at` always, with no `array_expand`*: a local table of four values built per call went from 0.32 s to 1.30 s (an object allocated for each call where the switch had kept the values in registers); `array_expand` fixes it. (2) *`array_expand` for every array, also one built outside the loop*: revcomp's table of four bases in the generating loop went from 0.14 to 0.28 s (a four-way switch on a random index mispredicts; a load does not); hence the rule that a table built outside the loop that reads it stays an object. (3) *Two SIR checks (`ge`, `lt`) plus an unchecked load*, as the old function had: two branches for what one unsigned compare does. (4) *The check as `trap_vals_if`*: it is left out by the bench switch for list indexes; the array's was never, so the label and `jcc` are used. (5) *`Array.set` for a heap element*: the old element would be released and the new referenced inside the builtin; it stays the call of `aset`. (6) *Hoisting a conversion out of a loop*: a narrowing that can trap must not move above the loop test, so only the constant case is folded; a conversion that cannot trap (`U8.to[Int]`) is one instruction. (7) *Unchecked `Array.at` for `for x in a`*: not measured, 9.353.
 
 **Equivalence.** Goldens `compiler/tests/array_index.rs` (interpreter of the compiler before against the interpreter, native, `--no-opt` and `-g` of this one, 15 failing indexes per program and 17 failing conversions); `compiler/tests/fuzz/arrayops.py` 1,040 seeds. One finding that is not from this change: on Windows a native `--no-opt` build of a very large `main` crashes with an access violation, with the compiler before as well (9.354).
+
+### 9.330 to 9.334: the speed of the self-hosted compiler (self-compile of `selfhost/`, 113,797 lines)
+
+**What was measured.** `siq build --time-passes` (hidden, 9.330) prints the table of the stages of a build on standard error and `bench/compile/ab.py` runs
+`siq build` in one frozen tree (`git archive` of the commit before) with each compiler in turn, interleaved, and reports the minimum, the median and the
+table of the run with the least wall time. All the compilers produce the same bytes from the same tree (sha256 `94fea810...` in every run of every
+compiler below, with the option on and off: it changes nothing in the output). The machine is shared and was loaded unevenly (single runs went from 17 s
+to 188 s while the tests of other work ran), so the minimum of five interleaved runs is the figure and an A/A pair (the same executable under two
+names) shows the noise: 0.5 to 9 percent in these runs. There are no instruction counts on Windows (`siq profile --json` has cycles only); the Linux
+run in 9.65 is open.
+
+| compiler, tree frozen at the commit before | minimum of 5 | A/A copy | minimum of the one before |
+|--|--|--|--|
+| after 9.331 (line tables) | 30.2 s | 33.6 s | 33.4 s (9.330) |
+| after 9.332 (one lowering unless `!noalloc`) | 34.4 s | 37.9 s (loaded) | 37.9 s (9.331) |
+| after 9.333 (intervals on bit sets) | 21.1 s | 23.0 s | 23.8 s (9.332), 27.1 s (before all) |
+| after 9.334 (`pair_gets` index), quieter machine | 16.3 s | 16.9 s | 17.5 s (9.333), 23.6 s (before all) |
+
+Before all four items and after them, in the same interleaved run: **23.6 s and 16.3 s, 31 percent less** (a loaded run: 27.1 s and 21.1 s without 9.334,
+22 percent less). The stages of the last run (milliseconds, minimum run; the rows add to the total by construction: each is the time between two marks):
+
+| stage | 9.333 | 9.334 |
+|--|--|--|
+| load, lex, parse / library text / resolve / typeck | 1130 / 1310 / 305 / 1800 | 1055 / 1141 / 341 / 1940 |
+| effects, bounds, contracts, ownership | 242 / 366 / 51 / 259 | 245 / 341 / 51 / 258 |
+| lower, optimize, reference counts, coroutines | 1234 / 3558 / 658 / 1670 | 1254 / 3505 / 663 / 1407 |
+| codegen: reach and checks / analysis / intervals / allocation / frame / emit / runtime | 934 / 706 / 283 / 141 / 148 / 1541 / 152 | 515 / 259 / 282 / 136 / 151 / 1547 / 165 |
+| link, write, output file | 381, 607 | 380, 452 |
+| total | 17,472 | 16,221 |
+
+What each item did (shares of the folded profile in the item are predictions; these are the measured rows):
+
+- **9.331** `sir.line_of` is two binary searches (the file by `lo`, the line by the starts of its lines) and `Lw.locate_at` counts a line from one table of
+  the line feeds of the text (made at the first `assert`). A/B in a loaded run: 33.4 s to 30.2 s (-9.4 percent; asked: 10; predicted 12 to 14). The scan
+  is kept as `sir.line_of_scan` and `siq selfcheck-lines` (run by `compiler/tests/linetables.rs`) compares them on every position of files of 1, 2 and
+  100,000 lines, one thousand files, empty files, files that touch and gaps. The parts of a program are in the order of the text and do not overlap
+  (`package.sq` joins them), which the file search relies on.
+- **9.332** `check_items` proves `!noalloc` by lowering the whole program a second time. `bounds.check_all` now says whether anything carries the bound (a
+  function or method that declares it, with a trait's bound for an impl method, a `noalloc { }` block or a closure where a `!noalloc` function type is
+  expected) and the proof runs only then; no mark means no finding, so the diagnostics cannot change. `lowerings of the program` in the table: 2 before,
+  1 now for the compiler itself; `compiler/tests/noalloc_gate.rs` checks 1 for the word in a comment and a text and 2 for a function, a block and a
+  closure. A/B (loaded): 37.9 s to 34.4 s (-9.0 percent; predicted 8 to 9); the row of the proof was 2.2 to 3.3 s. Rejected: **reusing the build's
+  lowering for the proof.** The proof's lowering sets `prove_all` (it also lowers the methods nothing calls), leaves `os_*`, `no_simd`, `cover_all`
+  and `proved` unset and always runs the optimizer with every pass and without `--flat-lists`, and it runs inside `check_items`, before the main
+  lowering exists (`siq check` has none): a shared lowering would not be the same program. The proof of `--flat-lists` (`src.contains("noalloc")` in
+  `program_items_counted`) still tests the text; it is off by default.
+- **9.333** `codegen.intervals`: liveness on words of 62 values (flat `List[Int]`, block `b` at `b * words`), gen and kill sets built in one pass, the
+  interval of a value from the set bits of each block, `crosses_call` by a binary search in the sorted call positions, the old per-value `uses` lists
+  replaced by a running maximum. The sweep order of the old code is kept (the solution of the dataflow is unique, so the order does not matter).
+  `intervals_scan` is the old function; with `--verify-regs` (and `SIQ_VERIFY_REGS=1`) both are made and a difference is reported as a register
+  allocation error: `compiler/tests/regcheck.rs` (the corpus of tests and examples on x86-64, AArch64 Linux and macOS and RISC-V, and the compiler
+  itself) is clean. The row went from 2.9 s to 0.28 s; a function of 1,500 `if`s and 1,500 values live to its end took 14.8 s in this step and 0.34 s
+  now (3,000: 0.47 s); `compiler/tests/intervals_scale.rs` keeps the growth under 3 times for twice the size. A/B: 23.8 s to 21.1 s (-11 percent; asked 8).
+  Not done: a worklist (the sweeps are few), and 9.56's bit helpers (plain `Int` words are used; bit 63 is never used, since `Int` arithmetic traps).
+- **9.334** `pair_gets` looked at the whole function for each call of a pair function; `PairIdx` is made once per function. `reach, checks` 934 to 515 ms
+  and `analysis` 706 to 259 ms (those rows hold `pair_returns` and `native_form`'s scan), 17.5 s to 16.3 s (-7 percent; asked 2). `List.contains[Int]` was not looked at in
+  a profile.
+
+**How the clock gets into pure code, and the rejected ways.** The stages are functions without `!time`, and a public function has to declare every effect it
+performs. `timing.sq` makes the clock a closure in the driver (`build.cli`, which has `!time`) and hands it down as a field of a `Timer` value (`mark`,
+a function type with no effects); `lap` and `count` test `on` first. Rejected: threading `!time` through the callers (20 call sites of the front end,
+the code generator and the checker, across files other work is editing; the effect list would then say `!time` for every `siq check`); a
+sampling thread that reads an `Atomic` stage number (the compiler calls C, so on Linux it runs on one thread); and running the build to a stage and
+subtracting (three to five builds for one table). **The closure is a hole to know:** the language does not charge a stored closure's effects to the
+function that calls it through a field, which is why this passes the effect check. If a later change makes a function type carry its effects (9.279
+to 9.285), `timing.start` and `Timer.mark` need an effect parameter or the `!time` path above.
+
+**Open.** Per-pass rows of the optimizer (`optimize` is one row: 9.339 owns them), `--time-passes=json` and `=functions`, the counters of 9.330 for
+passes that change nothing, instructions retired (Linux, 9.65), a table of allocations by site (9.338). `other (output file, gaps)` is mostly the write
+of the 27 MB file (0.4 to 4 s by what the disk and the scanner of the system do). The three rows after the front end (`after lowering`, `after front end`,
+`render warnings`) are 0.1 s together: the release of the checker's state is not what that time was. Left on the list: `optimize` 3.5 s, `typeck` 1.9 s,
+`emit` 1.5 s, `coroutines` 1.4 s (9.335), `lower` 1.3 s, library link 1.1 s (9.336).
