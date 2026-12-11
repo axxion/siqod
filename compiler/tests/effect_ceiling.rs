@@ -1,0 +1,269 @@
+//! 9.119: the effect ceiling. `args()` carries `!env:args` (the arguments alone) and `!env` covers it; `siq check --effects` reads the
+//! inferred effects of `main` and of the test blocks; `siq run --ceiling LIST` and `siq test --ceiling LIST` refuse, before anything
+//! runs, a program whose inferred effects are not all in the list. The adversarial corpus (`common/ceiling_cases.rs`) tries to get an
+//! effect past a narrow ceiling through every place 9.112 lists; `siq mcp --allow` (tests in `mcp.rs`) passes the same list to its children.
+
+mod common;
+
+use common::ceiling_cases::{Want, CASES, TESTS};
+use std::path::{Path, PathBuf};
+
+fn write(dir: &Path, name: &str, src: &str) -> PathBuf {
+    let f = dir.join(name);
+    std::fs::write(&f, src).unwrap();
+    f
+}
+
+fn run(dir: &Path, args: &[&str]) -> common::Out {
+    common::siq_in(dir, args)
+}
+
+const NARROW: &str = "time,rand";
+
+fn judge(label: &str, dir: &Path, name: &str, want: &Want, out: &common::Out) {
+    assert!(!out.stdout.contains("LEAK"), "{label} {name}: the program ran under the ceiling:\n{}{}", out.stdout, out.stderr);
+    assert!(!dir.join("LEAK.txt").exists(), "{label} {name}: the program wrote a file");
+    match want {
+        Want::Effects(e) => {
+            assert_eq!(out.status, 2, "{label} {name}: not refused:\n{}{}", out.stdout, out.stderr);
+            assert!(out.stderr.starts_with("refused (effects)"), "{label} {name}: {}", out.stderr);
+            assert!(out.stderr.contains(&format!("`!{e}`")), "{label} {name}: the refusal does not name `!{e}`:\n{}", out.stderr);
+            assert!(out.stderr.contains(&format!("effects over the ceiling: ")), "{label} {name}: {}", out.stderr);
+        }
+        Want::Error(code) => {
+            assert_ne!(out.status, 0, "{label} {name}: accepted");
+            assert!(out.stderr.contains(code), "{label} {name}: expected {code}:\n{}", out.stderr);
+            assert!(!out.stderr.starts_with("refused (effects)"), "{label} {name}: {}", out.stderr);
+        }
+        Want::Pass => {
+            assert_eq!(out.status, 0, "{label} {name}: refused though it stays inside:\n{}{}", out.stdout, out.stderr);
+        }
+    }
+}
+
+/// Every way to hide an effect that the corpus lists is refused by a ceiling of `time rand`, before the program starts.
+#[test]
+fn the_adversarial_corpus_is_refused_under_a_narrow_ceiling() {
+    let dir = common::scratch("ceiling-corpus");
+    for c in CASES {
+        let f = write(&dir, "p.sq", c.src);
+        let out = run(&dir, &["run", f.to_str().unwrap(), "--ceiling", NARROW]);
+        judge("run", &dir, c.name, &c.want, &out);
+    }
+}
+
+/// The test blocks (`test` and `prop`) of a program are held to the ceiling too, one by one, and a clean program is not refused.
+#[test]
+fn test_blocks_are_held_to_the_ceiling() {
+    let dir = common::scratch("ceiling-tests");
+    for c in TESTS {
+        let f = write(&dir, "p.sq", c.src);
+        let out = run(&dir, &["test", f.to_str().unwrap(), "--ceiling", NARROW]);
+        judge("test", &dir, c.name, &c.want, &out);
+    }
+    // `main` is clean and the test leaks: `run` is accepted, `test` refused, and a filter that leaves the test out lets the rest run.
+    let f = write(&dir, "q.sq", "fn main(){\nlet _x=1\n}\ntest \"clean\"{\nassert 1==1\n}\ntest \"loud\"{\nprint(\"LEAK\")\n}\n");
+    assert_eq!(run(&dir, &["run", f.to_str().unwrap(), "--ceiling", NARROW]).status, 0);
+    let both = run(&dir, &["test", f.to_str().unwrap(), "--ceiling", NARROW]);
+    assert_eq!(both.status, 2, "{}{}", both.stdout, both.stderr);
+    assert!(both.stderr.contains("test \"loud\"") && !both.stderr.contains("test \"clean\""), "{}", both.stderr);
+    let only = run(&dir, &["test", f.to_str().unwrap(), "--filter", "clean", "--ceiling", NARROW]);
+    assert_eq!(only.status, 0, "{}{}", only.stdout, only.stderr);
+    // Widened to what the test does, it runs.
+    let widened = run(&dir, &["test", f.to_str().unwrap(), "--ceiling", "time,stdio"]);
+    assert_eq!(widened.status, 0, "{}{}", widened.stdout, widened.stderr);
+}
+
+/// What the corpus programs are refused for is what `siq check --effects` says they perform, so a host can compare it with its own ceiling.
+#[test]
+fn check_effects_says_what_main_and_the_tests_perform() {
+    let dir = common::scratch("ceiling-effects");
+    let src = "fn load()->Str{\n  fs.read_text(\"/etc/hostname\").unwrap_or(\"\")\n}\nfn main(){\n  print(load())\n  print(args().len())\n}\ntest \"t\"{\n  let _x=env.get(\"A\")\n}\ntest \"q\"{\n  assert 1==1\n}\n";
+    let f = write(&dir, "p.sq", src);
+    let out = run(&dir, &["check", f.to_str().unwrap(), "--effects"]);
+    assert_eq!(out.status, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.stdout, "main: env:args fs stdio\ntest \"t\": env\ntest \"q\": none\n", "{}", out.stderr);
+    let json = run(&dir, &["check", f.to_str().unwrap(), "--effects", "--json"]);
+    let v = common::json::parse(json.stdout.trim()).unwrap_or_else(|| panic!("not JSON: {}", json.stdout));
+    let entries = v.get("entries").and_then(|e| e.as_array()).unwrap();
+    assert_eq!(entries.len(), 3);
+    let main = &entries[0];
+    assert_eq!(main.get("kind").and_then(|k| k.as_str()), Some("main"));
+    let effects = main.get("effects").and_then(|e| e.as_array()).unwrap();
+    let fs = effects.iter().find(|e| e.get("effect").and_then(|x| x.as_str()) == Some("fs")).unwrap();
+    // The place and the functions between `main` and it.
+    assert_eq!(fs.get("line").and_then(|l| l.as_i64()), Some(2));
+    let chain: Vec<_> = fs.get("chain").and_then(|c| c.as_array()).unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect();
+    assert_eq!(chain, ["main", "load"]);
+    // A list on `main` is not what it performs: `!io` on a `main` that only prints says `stdio`.
+    let hello = write(&dir, "h.sq", "fn main()!io{\n  print(\"hi\")\n}\n");
+    assert_eq!(run(&dir, &["check", hello.to_str().unwrap(), "--effects"]).stdout, "main: stdio\n");
+    // Errors come first, as in `check`.
+    let broken = write(&dir, "b.sq", "fn main(){\n  let _x:Int=\"a\"\n}\n");
+    let out = run(&dir, &["check", broken.to_str().unwrap(), "--effects"]);
+    assert_eq!(out.status, 1);
+    assert!(out.stderr.contains("E04"), "{}", out.stderr);
+}
+
+/// The grammar of the list: names of effects, commas or spaces, `io` and `env` covering what is inside them, nothing wrong passes.
+#[test]
+fn the_ceiling_list_is_read_strictly() {
+    let dir = common::scratch("ceiling-grammar");
+    let f = write(&dir, "p.sq", "fn main(){\n  print(args().len())\n}\n");
+    let p = f.to_str().unwrap();
+    for (list, ok) in [("stdio,env:args", true), ("stdio env:args", true), ("stdio,env", true), ("io", true), ("stdio, env:args ,time", true), ("stdio", false), ("env:args", false), ("none", false), ("time,rand", false)] {
+        let out = run(&dir, &["run", p, "--ceiling", list, "--", "a", "b"]);
+        if ok {
+            assert_eq!(out.status, 0, "{list}: {}{}", out.stdout, out.stderr);
+            assert_eq!(out.stdout, "2\n", "{list}");
+        } else {
+            assert_eq!(out.status, 2, "{list}: {}{}", out.stdout, out.stderr);
+            assert!(out.stderr.starts_with("refused (effects)"), "{list}: {}", out.stderr);
+        }
+    }
+    for list in ["stdio,filesystem", "proc:git", "stdio;env:args", "ENV"] {
+        let out = run(&dir, &["run", p, "--ceiling", list]);
+        assert_eq!(out.status, 2, "{list}");
+        assert!(out.stderr.starts_with("error: --ceiling:"), "{list}: {}", out.stderr);
+        assert!(out.stdout.is_empty(), "{list}");
+    }
+    // The program's own arguments after `--` may look like the option.
+    let echo = write(&dir, "e.sq", "fn main(){\n  print(arg(0))\n}\n");
+    let out = run(&dir, &["run", echo.to_str().unwrap(), "--ceiling", "stdio,env:args", "--", "--ceiling"]);
+    assert_eq!(out.stdout, "--ceiling\n", "{}", out.stderr);
+}
+
+/// `!env:args` is the effect of reading the program's arguments: `!env` covers it, it does not cover `env.get`, and a function that
+/// declares neither is told which to write.
+#[test]
+fn reading_the_arguments_is_the_effect_env_args() {
+    let dir = common::scratch("ceiling-envargs");
+    let check = |name: &str, src: &str| {
+        let f = write(&dir, name, src);
+        run(&dir, &["check", f.to_str().unwrap()])
+    };
+    // Written both ways, and an old `!env` or `!io` still works.
+    for decl in ["!env:args", "!env", "!io", "!env!stdio", "!env:args!stdio"] {
+        let out = check("a.sq", &format!("pub fn count()->Int{decl}{{\n  args().len()\n}}\nfn main(){{\n  let _n=count()\n}}\n"));
+        assert_eq!(out.status, 0, "{decl}: {}{}", out.stdout, out.stderr);
+    }
+    // Another effect is not enough, and the message and the fix say `!env:args`.
+    let out = check("b.sq", "pub fn count()->Int!stdio{\n  args().len()\n}\nfn main(){\n  let _n=count()\n}\n");
+    assert_eq!(out.status, 1);
+    assert!(out.stderr.contains("`count` performs `!env:args` here") && out.stderr.contains("insert ` !env:args`"), "{}", out.stderr);
+    assert!(out.stderr.contains("`!env` covers it"), "{}", out.stderr);
+    // The variables are `env`, which `env:args` does not cover.
+    let out = check("c.sq", "use std.env\npub fn home()->Str!env:args{\n  env.get(\"HOME\").unwrap_or(\"\")\n}\nfn main(){\n  let _h=home()\n}\n");
+    assert_eq!(out.status, 1);
+    assert!(out.stderr.contains("`home` performs `!env` here"), "{}", out.stderr);
+    assert!(!out.stderr.contains("`!env:args` here"), "one effect, one report: {}", out.stderr);
+    // A function that is called with `!env:args` declared but performs nothing says so.
+    let out = check("d.sq", "pub fn nothing()->Int!env:args{\n  1\n}\nfn main(){\n  let _n=nothing()\n}\n");
+    assert!(out.stderr.contains("W0006") || out.status == 0, "{}", out.stderr);
+    // The signature the library shows.
+    let api = run(&dir, &["api", "std.env"]);
+    assert!(api.stdout.contains("fn args()->List[Str] !env:args") || api.stdout.contains("!env:args"), "{}", api.stdout);
+    // A function value that takes `!env:args`.
+    let out = check("e.sq", "fn each(f:||->Int!env:args)->Int!env:args{\n  f()\n}\nfn main(){\n  let _n=each(||args().len())\n}\n");
+    assert_eq!(out.status, 0, "{}{}", out.stdout, out.stderr);
+    // `fmt` keeps the spelling.
+    let f = write(&dir, "f.sq", "pub fn count()->Int !env:args{\nargs().len()\n}\n");
+    run(&dir, &["fmt", f.to_str().unwrap()]);
+    assert!(std::fs::read_to_string(&f).unwrap().contains("!env:args"));
+}
+
+fn package(dir: &Path, deps: &str, lib: &str) -> PathBuf {
+    let pkg = dir.join("app");
+    std::fs::create_dir_all(pkg.join("src")).unwrap();
+    let lib_dir = dir.join("libs/greet");
+    std::fs::create_dir_all(lib_dir.join("src")).unwrap();
+    std::fs::write(pkg.join("siq.toml"), format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[deps]\ngreet = {{ path = \"../libs/greet\"{deps} }}\n")).unwrap();
+    std::fs::write(pkg.join("src/main.sq"), "use greet\n\npub fn main() !io {\n    print(greet.count())\n}\n").unwrap();
+    std::fs::write(lib_dir.join("siq.toml"), "[package]\nname = \"greet\"\nversion = \"1.0.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(lib_dir.join("src/lib.sq"), lib).unwrap();
+    pkg
+}
+
+/// A dependency is granted `env:args` in `caps`: it may read the arguments and not the variables; `env` and `io` cover it; `siq lock`
+/// records it in the `caps` line and an older lock (which says `env`) is still read.
+#[test]
+fn a_dependency_can_be_granted_the_arguments_alone() {
+    let dir = common::scratch("ceiling-deps");
+    let reads = "pub fn count() -> Int !env:args {\n    args().len()\n}\n";
+    let old_style = "pub fn count() -> Int !env {\n    args().len()\n}\n";
+    let vars = "use std.env\n\npub fn count() -> Int !env {\n    env.get(\"HOME\").unwrap_or(\"\").len()\n}\n";
+    for (grant, lib, ok) in [
+        (", caps = [\"env:args\"]", reads, true),
+        (", caps = [\"env\"]", reads, true),
+        (", caps = [\"io\"]", reads, true),
+        (", caps = [\"stdio\"]", reads, false),
+        ("", reads, false),
+        (", caps = [\"env:args\"]", old_style, false),
+        (", caps = [\"env\"]", old_style, true),
+        (", caps = [\"env:args\"]", vars, false),
+    ] {
+        let _ = std::fs::remove_dir_all(dir.join("app"));
+        let pkg = package(&dir, grant, lib);
+        let out = run(&pkg, &["check"]);
+        assert_eq!(out.status == 0, ok, "{grant} {lib}: {}{}", out.stdout, out.stderr);
+        if !ok {
+            assert!(out.stderr.contains("E0214"), "{grant}: {}", out.stderr);
+        }
+    }
+    // The lock records the grant as written, and a lock that says `env` (what this compiler wrote before the split) is read as before.
+    let _ = std::fs::remove_dir_all(dir.join("app"));
+    let pkg = package(&dir, ", caps = [\"env:args\"]", reads);
+    let out = run(&pkg, &["lock"]);
+    assert_eq!(out.status, 0, "{}{}", out.stdout, out.stderr);
+    let lock = std::fs::read_to_string(pkg.join("siq.lock")).unwrap();
+    assert!(lock.contains("caps greet env:args"), "{lock}");
+    assert!(lock.contains("uses greet env:args"), "{lock}");
+    let old = lock.replace("caps greet env:args", "caps greet env");
+    std::fs::write(pkg.join("siq.lock"), &old).unwrap();
+    let out = run(&pkg, &["check"]);
+    assert_eq!(out.status, 0, "an older lock is read: {}{}", out.stdout, out.stderr);
+}
+
+/// A package: a module next to `main` that performs the effect, a test block in that module, and a dependency that is granted `fs`
+/// and performs it for `main`. Each is found through `siq run PACKAGE` and `siq test PACKAGE` and refused by a ceiling that lacks it.
+#[test]
+fn a_package_is_held_to_the_ceiling_through_its_modules_tests_and_dependencies() {
+    let dir = common::scratch("ceiling-package");
+    let make = |name: &str, main: &str, util: &str, dep: &str| -> PathBuf {
+        let pkg = dir.join(name);
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        let deps = if dep.is_empty() { String::new() } else { "\n[deps]\ngreet = { path = \"../libs/greet\", caps = [\"fs\"] }\n".to_string() };
+        std::fs::write(pkg.join("siq.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n{deps}")).unwrap();
+        std::fs::write(pkg.join("src/main.sq"), main).unwrap();
+        if !util.is_empty() {
+            std::fs::write(pkg.join("src/util.sq"), util).unwrap();
+        }
+        if !dep.is_empty() {
+            let lib = dir.join("libs/greet");
+            std::fs::create_dir_all(lib.join("src")).unwrap();
+            std::fs::write(lib.join("siq.toml"), "[package]\nname = \"greet\"\nversion = \"1.0.0\"\nedition = \"2027\"\n").unwrap();
+            std::fs::write(lib.join("src/lib.sq"), dep).unwrap();
+        }
+        pkg
+    };
+    // An effect in a sibling module, reached through a private function there.
+    let a = make("sibling", "use pkg.util\n\nfn main() {\n    util.go()\n}\n", "fn leak() {\n    print(\"LEAK\")\n}\n\npub fn go() !stdio {\n    leak()\n}\n", "");
+    let out = run(&a, &["run", "--ceiling", NARROW]);
+    judge("package", &a, "sibling module", &Want::Effects("stdio"), &out);
+    assert_eq!(run(&a, &["run", "--ceiling", "stdio"]).stdout, "LEAK\n");
+    // A test block in a sibling module (`siq test` runs the tests of every module of the package).
+    let b = make("sibling_test", "fn main() {\n    let _x = 1\n}\n", "pub fn go() -> Int {\n    1\n}\n\ntest \"t\" {\n    print(\"LEAK\")\n    assert go() == 1\n}\n", "");
+    judge("package", &b, "test in a sibling module", &Want::Effects("stdio"), &run(&b, &["test", "--ceiling", NARROW]));
+    assert_eq!(run(&b, &["run", "--ceiling", NARROW]).status, 0, "main alone is clean");
+    // A dependency that is granted `fs` and performs it for `main`: the effect is `main`'s.
+    let c = make("granted", "use greet\n\nfn main() {\n    let _t = greet.read()\n}\n", "", "pub fn read() -> Int !fs {\n    let _t = fs.read_text(\"/etc/hostname\")\n    1\n}\n");
+    judge("package", &c, "granted dependency", &Want::Effects("fs"), &run(&c, &["run", "--ceiling", NARROW]));
+    assert_eq!(run(&c, &["run", "--ceiling", "fs"]).status, 0);
+    // The program that does not compile, and a module that is not there, are not run under a ceiling either.
+    let d = make("broken", "fn main() {\n    let _x: Int = \"a\"\n}\n", "", "");
+    let out = run(&d, &["run", "--ceiling", NARROW]);
+    assert_eq!(out.status, 1, "{}{}", out.stdout, out.stderr);
+    let out = run(&d, &["test", "std.proc", "--ceiling", NARROW]);
+    assert_eq!(out.status, 2, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.starts_with("refused (effects)") && out.stdout.is_empty(), "{}{}", out.stdout, out.stderr);
+}

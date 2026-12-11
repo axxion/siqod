@@ -1,0 +1,149 @@
+// The effect ceiling (9.119): a list of effects that a program may perform, checked before anything of the program runs.
+//
+// `siq run --ceiling LIST` and `siq test --ceiling LIST` infer the effects of `main` (of each test block for `test`) as the
+// checker does (`effects.entries`; `siq check --effects` prints the same) and refuse, with status 2 and a message that starts
+// `refused (effects)`, a program whose inferred effects are not all covered by the list. `siq mcp --allow LIST` passes the
+// list to the programs its tools start. It refuses programs whose inferred effects exceed the ceiling: it is as strong as
+// the effect checker (9.112, 9.166), no more.
+//
+// A list is effect names separated by commas or spaces, in the grammar of the grants of a dependency: `fs`, `net`, `env`, `env:args`
+// (the program's arguments), `proc`, `time`, `rand`, `stdio`, `io` (the group), `unsafe`, `ffi`, `ui`, `web`, `audio`, `gpu`.
+// `env` covers `env:args` and `io` covers `env`, as everywhere; `async`, `panic` and `alloc` are not capabilities and need no entry.
+use std.io
+use pkg.diag
+use pkg.effects
+use pkg.front
+use pkg.manifest
+use pkg.proc
+/// The atoms of a ceiling written as a list (`io` and `env` expanded, sorted, each once), or what is wrong with it.
+pub fn parse(text:Str)->Res[List[Str],Str]{
+var words:List[Str]=[]
+for w in text.replace(","," ").split(" "){
+let word=w.trim()
+if word.is_empty(){
+continue
+}
+if word=="none"{
+continue
+}
+if word.starts_with("proc:"){
+return err("`{word}`: a ceiling names `proc` for the whole effect; the programs a program may start are limited only where a dependency is granted (the finer forms of 9.118 are not built)")
+}
+if not manifest.capabilities().contains(word){
+return err("`{word}` is not an effect; the effects are {manifest.capabilities().join(", ")}")
+}
+words.push(word)
+}
+ok(manifest.expand_effects(words))
+}
+/// What both lists allow (the second can only narrow the first).
+pub fn narrow(a:List[Str],b:List[Str])->List[Str]{
+a.filter(|x|b.contains(x))
+}
+/// Whether the ceiling `atoms` lets a program perform `effect`: `panic`, `async` and `alloc` are not capabilities.
+pub fn allows(atoms:List[Str],effect:Str)->Bool{
+effect=="panic"or effect=="async"or effect=="alloc"or manifest.is_bound(effect)or atoms.contains(effect)
+}
+/// The ceiling as a person reads it: the effects it allows, `env:args` not repeated beside `env`, and `nothing` for the empty one.
+pub fn shown(atoms:List[Str])->Str{
+let named=atoms.filter(|x|x!="async"and x!="panic"and not(x=="env:args"and atoms.contains("env")))
+if named.is_empty(){"nothing"}else{named.join(" ")}
+}
+fn place(src:diag.Source,w:effects.Why)->Str{
+let at=src.locate(w.lo)
+"{at.0}:{at.1}:{at.2}"
+}
+/// "" when every selected entry point stays inside `atoms`, else the refusal. `run` selects `main`; a test run selects the test blocks
+/// that `wanted` takes (and those of the dependencies with `deps`).
+pub fn refusal(entries:List[effects.Entry],atoms:List[Str],src:diag.Source,run:Bool,deps:Bool,wanted:|Str|->Bool)->Str{
+var lines:List[Str]=[]
+var overall:List[Str]=[]
+var more=0
+for e in entries{
+let picked=if run{e.kind=="main"}else{(e.kind=="test"or(deps and e.kind=="dep-test"))and wanted(e.name)}
+if not picked{
+continue
+}
+let over=e.effects.filter(|w|not allows(atoms,w.effect))
+if over.is_empty(){
+continue
+}
+for w in over{
+if not overall.contains(w.effect){
+overall.push(w.effect)
+}
+}
+if lines.len()>=5{
+more+=1
+continue
+}
+let what=if e.kind=="main"{"`main`"}else{"test \"{e.name}\""}
+let items=over.map(|w|"`!{w.effect}` at {place(src,w)} (in {w.chain.join(" -> ")})")
+lines.push("{what} performs {items.join(", ")}")
+}
+if lines.is_empty(){
+return ""
+}
+var body=lines.join("; ")
+if more>0{
+body="{body}; and {more} more test blocks"
+}
+"refused (effects): {body}; the ceiling is `{shown(atoms)}`. The program was not run: its inferred effects exceed the ceiling.\neffects over the ceiling: {overall.filter(|x|not(x=="env:args"and overall.contains("env"))).join(" ")}"
+}
+/// The check of `siq run --ceiling LIST` (`run`) and `siq test --ceiling LIST`: when the program at `path` is over the ceiling, the refusal is
+/// printed and the process ends with status 2, before any instruction of the program runs; a program that does not compile ends with its findings and
+/// status 1, and one whose effects cannot be read is refused.
+pub fn enforce(path:Str,stddir:Str,list:Str,run:Bool,all:Bool,deps:Bool,wanted:|Str|->Bool)!fs!net!env!stdio!io!unsafe!ffi{
+let atoms=match parse(list){
+ok(a)=>a
+err(e)=>{
+io.eprint("error: --ceiling: {e}")
+proc.quit(2)
+return
+}
+}
+// Under a ceiling nothing is run that could not be read: a program that does not compile (its findings are printed) and one whose text
+// cannot be read at all (a library module named as `std.NAME`) are stopped here, not left to the command.
+match front.effects_at(path,stddir,all){
+ok(r)=>{
+if diag.has_errors(r.1){
+io.eprint(diag.render_human(r.1,r.2).trim())
+proc.quit(1)
+return
+}
+let text=refusal(r.0,atoms,r.2,run,deps,wanted)
+if not text.is_empty(){
+io.eprint(text)
+proc.quit(2)
+}
+}
+err(e)=>{
+io.eprint("refused (effects): the effects of `{path}` could not be inferred ({e}); nothing is run under a ceiling that cannot be checked")
+proc.quit(2)
+}
+}
+}
+/// The entry points as `siq check --effects` prints them: one line each (`main: stdio fs`, `test "name": stdio`), or with `json` one object.
+pub fn render(entries:List[effects.Entry],src:diag.Source,json:Bool)->Str{
+var lines:List[Str]=[]
+for e in entries{
+let ws=e.effects.sort_by(|w|w.effect)
+if json{
+let items=ws.map(|w|{
+let at=src.locate(w.lo)
+"\{\"effect\":{diag.json_str(w.effect)},\"file\":{diag.json_str(at.0)},\"line\":{at.1},\"col\":{at.2},\"chain\":[{w.chain.map(|c|diag.json_str(c)).join(",")}]\}"
+})
+lines.push("\{\"kind\":{diag.json_str(e.kind)},\"name\":{diag.json_str(e.name)},\"effects\":[{items.join(",")}]\}")
+}else{
+let what=if e.kind=="main"{"main"}else{"{e.kind} \"{e.name}\""}
+lines.push("{what}: {if ws.is_empty(){"none"}else{ws.map(|w|w.effect).join(" ")}}")
+}
+}
+if json{
+"\{\"entries\":[{lines.join(",")}]\}\n"
+}else if lines.is_empty(){
+"no `main` and no test block\n"
+}else{
+"{lines.join("\n")}\n"
+}
+}

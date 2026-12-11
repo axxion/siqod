@@ -25,8 +25,10 @@ use std.json
 use std.net
 use std.io
 use std.time
+use pkg.ceiling
 use pkg.explain
 use pkg.lsp
+use pkg.manifest
 use pkg.proc
 use pkg.reach
 use pkg.sha256
@@ -179,6 +181,9 @@ root:Str
 work:Str
 // The bearer token an HTTP request must carry, or empty.
 token:Str
+// The effect ceiling of `--allow` / `SIQ_EFFECT_CEILING` (9.119) as the list the children get (`none` for no effect at all), or empty
+// when the server has none (the default): `run` and `test` then refuse a program whose inferred effects exceed it.
+ceiling:Str
 }
 /// What a child process did: its exit status and what it wrote to standard output and standard error.
 struct Ran{
@@ -249,7 +254,25 @@ var parts=[quoted(c.exe)]
 for a in args{
 parts.push(quoted(a))
 }
+// Under a ceiling the program a child starts may open only files inside the root (and its own scratch directory): `host.sq` reads these.
+var vars:List[Str]=[]
+if not c.ceiling.is_empty()and(args[0]=="run"or args[0]=="test"){
+let here=if dir.is_empty(){c.root}else if dir.starts_with("/")or(dir.byte_len()>1 and dir.byte_at(1)==58){dir}else{"{c.root}/{dir}"}
+let roots=if here==c.root{c.root}else{"{c.root}|{here}"}
+let bad_dir=hostile(roots)
+if not bad_dir.is_empty()or c.root.contains("|")or here.contains("|"){
+return Ran{status:2,out:"",errs:"refused (argument): a directory under the ceiling has {if bad_dir.is_empty(){"a `|`"}else{bad_dir}}",cut:0}
+}
+if windows(){
+vars=["set \"SIQ_FS_ROOTS={roots}\"","set \"SIQ_FS_CWD={here}\""]
+}else{
+parts=["SIQ_FS_ROOTS={quoted(roots)}","SIQ_FS_CWD={quoted(here)}"]+parts
+}
+}
 var command="{parts.join(" ")} < {if windows() { "NUL" } else { "/dev/null" }} > {quoted(out_file)} 2> {quoted(err_file)}"
+if not vars.is_empty(){
+command="{vars.join(" && ")} && {command}"
+}
 if not dir.is_empty(){
 command="cd {if windows() { "/d " } else { "" }}{quoted(dir)} && {command}"
 }
@@ -397,6 +420,35 @@ if cases.len()>1{
 }else{
 head
 }
+}
+// A child that refused the program because its inferred effects exceed the ceiling (`refused (effects)`, 9.119): the refusal, and
+// how whoever launched the server widens the ceiling. Nothing of the program ran.
+fn refused_effects(c:Cx,r:Ran)->Opt[Answer]{
+if c.ceiling.is_empty()or not r.errs.starts_with("refused (effects)"){
+return none
+}
+var body:List[Str]=[]
+var over:List[Str]=[]
+for l in r.errs.trim().split("\n"){
+if l.starts_with("effects over the ceiling: "){
+over=l.byte_slice(26,l.byte_len()).split(" ")
+}else{
+body.push(l)
+}
+}
+if over.is_empty(){
+// Refused for another reason (the effects could not be read): there is no flag that would let it through.
+return some(bad(body.join("\n")))
+}
+var allowed=ceiling.parse(c.ceiling).unwrap_or([])
+let known=manifest.capabilities()
+for e in over{
+if known.contains(e)and not allowed.contains(e){
+allowed.push(e)
+}
+}
+let listed=allowed.filter(|x|x!="async"and x!="panic"and not(x=="env:args"and allowed.contains("env")))
+some(bad("{body.join("\n")}\nTo run it the person who starts this server widens the ceiling with its launch flag, for example `siq mcp --allow {listed.join(",")}`; a tool argument, the program and the package manifest cannot widen it."))
 }
 fn test_report(r:Ran)->Str{
 let lines=r.out.split("\n").map(|l|without_time(l))
@@ -566,17 +618,39 @@ return bad("refused (argument): an argument of `args` has {why}")
 }
 with_source(c,a,false,|dir,file|{
 var args=["run",file]
+if not c.ceiling.is_empty(){
+args.push("--ceiling")
+args.push(c.ceiling)
+}
 if not extra.is_empty(){
 args.push("--")
 for x in extra{
 args.push(x)
 }
 }
-good(report(launch(c,args,dir,limit(a))))
+let r=launch(c,args,dir,limit(a))
+match refused_effects(c,r){
+some(answer)=>answer
+none=>good(report(r))
+}
 })
 }else if name=="test"{
 let cov=bool_at(a,"coverage").unwrap_or(false)
-with_source(c,a,false,|dir,file|good(test_report(launch(c,if cov{["test",file,"--coverage"]}else{["test",file]},dir,limit(a)))))
+with_source(c,a,false,|dir,file|{
+var args=["test",file]
+if cov{
+args.push("--coverage")
+}
+if not c.ceiling.is_empty(){
+args.push("--ceiling")
+args.push(c.ceiling)
+}
+let r=launch(c,args,dir,limit(a))
+match refused_effects(c,r){
+some(answer)=>answer
+none=>good(test_report(r))
+}
+})
 }else if name=="fmt"{
 let check=bool_at(a,"check").unwrap_or(false)
 let given=str_at(a,"source").is_some()
@@ -1005,7 +1079,7 @@ return no_body(202,[])
 let text_out=if batch{"[{replies.join(",")}]"}else{replies[0]}
 http.reply_bytes(200,"application/json",text_out.to_bytes())
 }
-fn serve_http(exe:Str,corpus:Str,base:Str,root:Str,work:Str,token:Str,host:Str,port:Int)!fs!env!io!net!unsafe!ffi!async{
+fn serve_http(exe:Str,corpus:Str,base:Str,root:Str,work:Str,token:Str,ceil:Str,host:Str,port:Int)!fs!env!io!net!unsafe!ffi!async{
 let server=match http.listen(host,port){
 ok(sv)=>sv
 err(_)=>{
@@ -1021,7 +1095,7 @@ io.eprint("siq mcp: Streamable HTTP at http://{host}:{server.port()}/mcp")
 // thread until the child ends. (A pool of threads would let two calls run together on Windows, but the thread that
 // waits for sockets also takes tasks, so on Linux a call that blocks it still holds up the rest: not worth the unevenness.)
 let calls:Atomic[Int]=Atomic.new(0)
-let _stopped=server.serve(|req|answer_http(Cx{exe:exe,base:base,corpus:corpus,n:calls.add(1)+1,root:root,work:work,token:token},req))
+let _stopped=server.serve(|req|answer_http(Cx{exe:exe,base:base,corpus:corpus,n:calls.add(1)+1,root:root,work:work,token:token,ceiling:ceil},req))
 }
 // One line of input, without its line break; `none` at the end of the input.
 fn read_message()->Opt[Str]!unsafe!ffi{
@@ -1070,10 +1144,13 @@ path="{path}/"
 }
 path
 }
-/// `mcp [--exe PATH] [--corpus DIR] [--root DIR] [--http PORT [--host HOST] [--token TOKEN]]`: serve until the end of
+/// `mcp [--exe PATH] [--corpus DIR] [--root DIR] [--allow LIST] [--http PORT [--host HOST] [--token TOKEN]]`: serve until the end of
 /// the input (standard input and output), or over HTTP. Paths stay below the root (the directory the server runs in, or
 /// `--root`); an HTTP server on an address other than this machine's needs a token of 16 bytes or more (`--token` or
-/// `SIQ_MCP_TOKEN`) and every request must carry it as `Authorization: Bearer TOKEN`.
+/// `SIQ_MCP_TOKEN`) and every request must carry it as `Authorization: Bearer TOKEN`. With `--allow LIST` (effects, `ceiling.sq`) the
+/// programs `run` and `test` start are refused when their inferred effects exceed the list; `SIQ_EFFECT_CEILING` is a list too and
+/// narrows it (both given: what both allow); neither: no ceiling, the default. Only these two set it: no tool argument and no package
+/// manifest does.
 pub fn cli(args:List[Str])!fs!env!io!time!net!unsafe!ffi!async{
 var exe=env.get("SIQ_EXE").unwrap_or("siq")
 var corpus=env.get("SIQ_CORPUS").unwrap_or("")
@@ -1081,7 +1158,26 @@ var http_port=-1
 var host="127.0.0.1"
 var given_root=""
 var token=env.get("SIQ_MCP_TOKEN").unwrap_or("")
+var allow:Opt[List[Str]]=none
 for k in 0..args.len(){
+if args[k]=="--allow"and k+1<args.len(){
+match ceiling.parse(args[k+1]){
+ok(a)=>{
+var all=allow.unwrap_or([])
+for x in a{
+if not all.contains(x){
+all.push(x)
+}
+}
+allow=some(all)
+}
+err(e)=>{
+io.eprint("error: --allow: {e}")
+proc.quit(2)
+return
+}
+}
+}
 if args[k]=="--root"and k+1<args.len(){
 given_root=args[k+1]
 }
@@ -1100,6 +1196,26 @@ exe=args[k+1]
 if args[k]=="--corpus"and k+1<args.len(){
 corpus=args[k+1]
 }
+}
+// The ceiling: the flag, narrowed by the environment variable (which can only narrow, never widen).
+let from_env=env.get("SIQ_EFFECT_CEILING").unwrap_or("").trim()
+if not from_env.is_empty(){
+match ceiling.parse(from_env){
+ok(b)=>allow=some(match allow{
+some(a)=>ceiling.narrow(a,b)
+none=>b
+})
+err(e)=>{
+io.eprint("error: SIQ_EFFECT_CEILING: {e}")
+proc.quit(2)
+return
+}
+}
+}
+var ceil=""
+match allow{
+some(a)=>ceil=if a.is_empty(){"none"}else{a.join(",")}
+none=>{}
 }
 // The corpus of a checkout of the repository, when the server runs at its root.
 if corpus.is_empty()and fs.exists("corpus/INDEX.md"){
@@ -1126,7 +1242,7 @@ return
 }
 let work=if given_root.is_empty(){""}else{root}
 if http_port>=0{
-serve_http(exe,corpus,base,root,work,token,host,http_port)
+serve_http(exe,corpus,base,root,work,token,ceil,host,http_port)
 return
 }
 var n=0
@@ -1143,7 +1259,7 @@ if line.trim().is_empty(){
 continue
 }
 n+=1
-match handle(Cx{exe:exe,base:base,corpus:corpus,n:n,root:root,work:work,token:""},line){
+match handle(Cx{exe:exe,base:base,corpus:corpus,n:n,root:root,work:work,token:"",ceiling:ceil},line){
 some(reply)=>lsp.write_text("{reply}\n")
 none=>{}
 }

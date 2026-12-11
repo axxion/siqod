@@ -6,6 +6,7 @@
 //! `selfhost/target` under a name that changes with the sources and the seed.
 #![allow(dead_code)]
 
+pub mod ceiling_cases;
 pub mod json;
 pub mod lockpkg;
 pub mod record;

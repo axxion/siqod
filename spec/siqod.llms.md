@@ -202,6 +202,7 @@ A function lists its effects after its return type: `fn f() -> Int !io !panic`.
 | `!stdio` | `print`, `io.read_line` |
 | `!io` | `!stdio` and `!fs !net !env !proc !time !rand` |
 | `!fs` `!env` `!time` | `std.fs`, `std.env`, `std.time` |
+| `!env:args` | `args()`, `arg(i)` only (`!env` covers it and the variables) |
 | `!async` | waiting for tasks (`std.task`) |
 | `!unsafe` `!ffi` | `unsafe { }`, raw pointers; calls to `extern` functions |
 | `!panic` | `unwrap`, `expect`, `panic(...)`, `assert` (inferred, never written); `!nopanic`, `!noalloc` forbid it and heap growth: `siq topic bounds` |

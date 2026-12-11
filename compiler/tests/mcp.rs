@@ -50,8 +50,18 @@ impl Client {
         Client::start_with(None, &["--root", &root.to_string_lossy()], None)
     }
 
+    /// A server whose workspace root is `root` and whose ceiling is the list `allow` (`--allow`).
+    fn start_rooted_allowing(root: &Path, allow: &str) -> Client {
+        Client::start_with(None, &["--root", &root.to_string_lossy(), "--allow", allow], None)
+    }
+
     /// `siq mcp --exe EXE ARGS`, `EXE` being the compiler under test unless `exe` says another.
     fn start_with(recording: Option<&str>, extra: &[&str], exe: Option<&str>) -> Client {
+        Client::start_env(recording, extra, exe, &[])
+    }
+
+    /// `start_with`, and with the environment variables `env` set for the server.
+    fn start_env(recording: Option<&str>, extra: &[&str], exe: Option<&str>, env: &[(&str, &str)]) -> Client {
         // Windows' canonical paths (`\?\C:\...`) are not for the command shell the server starts its children with.
         let own = std::path::PathBuf::from(common::siq().to_string_lossy().trim_start_matches("\\\\?\\").to_string());
         let temp = common::scratch("mcp-temp");
@@ -59,7 +69,10 @@ impl Client {
         let cwd = common::scratch("mcp-cwd");
         cmd.current_dir(&cwd);
         cmd.arg("mcp").arg("--exe").arg(exe.map(PathBuf::from).unwrap_or(own.clone())).args(extra);
-        cmd.env("TEMP", &temp).env("TMP", &temp).env("TMPDIR", &temp).env_remove("SIQ_CORPUS");
+        cmd.env("TEMP", &temp).env("TMP", &temp).env("TMPDIR", &temp).env_remove("SIQ_CORPUS").env_remove("SIQ_EFFECT_CEILING");
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
         let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let stdin = child.stdin.take();
         let out = child.stdout.take().unwrap();
@@ -1447,5 +1460,183 @@ fn an_argument_cannot_start_a_second_command() {
         let (text, failed) = c.tool(tool, args);
         assert!(failed && text.starts_with("refused"), "{tool} {args}: {text}");
     }
+    c.finish();
+}
+
+// ---------------------------------------------------------------- 9.119: the effect ceiling
+
+use common::ceiling_cases::{Want, CASES, TESTS};
+
+/// `siq mcp --allow time,rand` refuses every program of the adversarial corpus that performs more, with the text that starts
+/// `refused (effects)`, the effect named, and how whoever launched the server widens the ceiling; what the checker stops stays a
+/// diagnostic, what stays inside runs. Nothing of a refused program ran.
+#[test]
+fn a_ceiling_refuses_the_adversarial_corpus_through_run_and_test() {
+    let mut c = Client::start_with(None, &["--allow", "time,rand"], None);
+    let mut refused_count = 0;
+    for case in CASES {
+        let (text, failed) = c.tool("run", &format!("{{\"source\":{}}}", json::str(case.src)));
+        // (a diagnostic shows the line it is about, which may say LEAK: only the programs the checker did not stop are looked at)
+        assert!(matches!(case.want, Want::Error(_)) || !text.contains("LEAK"), "{}: the program ran:\n{text}", case.name);
+        match &case.want {
+            Want::Effects(e) => {
+                refused_count += 1;
+                assert!(failed && text.starts_with("refused (effects)"), "{}: not refused:\n{text}", case.name);
+                assert!(text.contains(&format!("`!{e}`")), "{}: the effect is not named:\n{text}", case.name);
+                assert!(text.contains("siq mcp --allow ") && text.contains("launch flag"), "{}: how to widen is missing:\n{text}", case.name);
+                assert!(text.contains("a tool argument, the program and the package manifest cannot widen it"), "{text}");
+                // The suggestion is the ceiling plus the effects over it.
+                assert!(text.contains("--allow rand,time") && text.contains(e), "{}: {text}", case.name);
+            }
+            Want::Error(code) => {
+                assert!(!text.starts_with("refused (effects)") && text.contains(code), "{}: expected {code}:\n{text}", case.name);
+            }
+            Want::Pass => {
+                assert!(!failed && !text.contains("refused"), "{}: refused though it stays inside:\n{text}", case.name);
+            }
+        }
+    }
+    assert!(refused_count >= 30);
+    for case in TESTS {
+        let (text, failed) = c.tool("test", &format!("{{\"source\":{}}}", json::str(case.src)));
+        assert!(!text.contains("LEAK"), "{}: a test ran:\n{text}", case.name);
+        match &case.want {
+            Want::Effects(e) => {
+                assert!(failed && text.starts_with("refused (effects)") && text.contains(&format!("`!{e}`")), "{}:\n{text}", case.name);
+            }
+            Want::Pass => assert!(!failed && !text.contains("refused"), "{}:\n{text}", case.name),
+            Want::Error(_) => unreachable!(),
+        }
+    }
+    c.finish();
+}
+
+/// Only the launch sets the ceiling: no tool takes an argument that names one, and one passed anyway changes nothing; the package
+/// manifest of the program is not read for it either.
+#[test]
+fn nothing_but_the_launch_widens_the_ceiling() {
+    let mut c = Client::start_with(None, &["--allow", "stdio"], None);
+    let list = c.request("tools/list", "{}");
+    let tools = tools_array(&list).to_lowercase();
+    for word in ["allow", "ceiling", "effects", "grant", "caps"] {
+        assert!(!tools.contains(&format!("\"{word}")), "a tool schema names `{word}`");
+    }
+    let fs_program = "print(fs.exists(\"/\"))";
+    for extra in ["\"allow\":\"fs\"", "\"ceiling\":\"fs\"", "\"allow\":[\"fs\"]", "\"effects\":\"fs\"", "\"args\":[\"--ceiling\",\"io\"]"] {
+        let (text, failed) = c.tool("run", &format!("{{\"source\":{},{extra}}}", json::str(fs_program)));
+        assert!(failed && text.starts_with("refused (effects)") && text.contains("`!fs`"), "{extra}: {text}");
+    }
+    c.finish();
+    // A package that grants itself everything in its manifest is held to the same ceiling.
+    let dir = common::scratch("mcp-ceiling-manifest");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("siq.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nio = true\nfs = true\n").unwrap();
+    std::fs::write(dir.join("src/main.sq"), format!("fn main(){{\n{fs_program}\n}}\n")).unwrap();
+    let mut c = Client::start_with(None, &["--root", &dir.to_string_lossy(), "--allow", "stdio"], None);
+    let (text, failed) = c.tool("run", &format!("{{\"path\":{}}}", json::str(".")));
+    assert!(failed && text.starts_with("refused (effects)"), "{text}");
+    c.finish();
+}
+
+/// `SIQ_EFFECT_CEILING` is a list too: alone it sets the ceiling, with `--allow` it keeps what both allow (it narrows, never widens), and
+/// with neither the server is open as before.
+#[test]
+fn the_environment_variable_can_only_narrow() {
+    let fs_program = "print(fs.exists(\"main.sq\"))";
+    let io_program = "print(\"hi\")";
+    // (flag, variable, does the fs program run, does the printing one)
+    let cases: &[(Option<&str>, Option<&str>, bool, bool)] = &[
+        (None, None, true, true),
+        (None, Some("stdio"), false, true),
+        (None, Some("none"), false, false),
+        (Some("stdio,fs"), None, true, true),
+        (Some("stdio,fs"), Some("stdio"), false, true),
+        (Some("stdio"), Some("stdio,fs"), false, true),
+        (Some("stdio,fs"), Some("fs"), false, false),
+        (Some("io"), Some("stdio,env:args"), false, true),
+    ];
+    for (flag, var, fs_runs, io_runs) in cases {
+        let mut extra: Vec<&str> = vec![];
+        if let Some(f) = flag {
+            extra.push("--allow");
+            extra.push(f);
+        }
+        let env: Vec<(&str, &str)> = var.iter().map(|v| ("SIQ_EFFECT_CEILING", *v)).collect();
+        let mut c = Client::start_env(None, &extra, None, &env);
+        for (program, runs) in [(fs_program, fs_runs), (io_program, io_runs)] {
+            let (text, failed) = c.tool("run", &format!("{{\"source\":{}}}", json::str(program)));
+            if *runs {
+                assert!(!failed && !text.contains("refused"), "{flag:?} {var:?}: {program}: {text}");
+            } else {
+                assert!(failed && text.starts_with("refused (effects)"), "{flag:?} {var:?}: {program}: {text}");
+            }
+        }
+        c.finish();
+    }
+    // A list that is not one stops the server before it serves.
+    for (flag, var) in [(Some("stdio,files"), None), (Some("proc:git"), None), (None, Some("stdio,files"))] {
+        let own = PathBuf::from(common::siq().to_string_lossy().trim_start_matches("\\\\?\\").to_string());
+        let mut cmd = Command::new(&own);
+        cmd.arg("mcp").stdin(Stdio::null()).env_remove("SIQ_EFFECT_CEILING");
+        if let Some(f) = flag {
+            cmd.arg("--allow").arg(f);
+        }
+        if let Some(v) = var {
+            cmd.env("SIQ_EFFECT_CEILING", v);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{flag:?} {var:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("error:"), "{flag:?} {var:?}");
+        assert!(out.stdout.is_empty());
+    }
+}
+
+/// With `fs` granted a program may open files in the root (and in the directory the server made for it) and nowhere else.
+#[test]
+fn fs_is_confined_to_the_root_when_granted() {
+    let root = common::scratch("mcp-ceiling-root");
+    let outside = common::scratch("mcp-ceiling-outside");
+    std::fs::write(root.join("data.txt"), "inside").unwrap();
+    std::fs::write(outside.join("secret.txt"), "outside").unwrap();
+    let out_path = slash(&outside.join("secret.txt"));
+    let root_path = slash(&root.join("data.txt"));
+    let mut c = Client::start_rooted_allowing(&root, "stdio,fs");
+    // Inside: a file of the root by its full name, and a new file.
+    let inside = format!("print(fs.read_text(\"{root_path}\").unwrap_or(\"?\"))\nlet _w=fs.write_text(\"{0}/made.txt\",\"x\")\nprint(fs.exists(\"{0}/made.txt\"))", slash(&root));
+    let (text, failed) = c.tool("run", &format!("{{\"source\":{}}}", json::str(&inside)));
+    assert!(!failed && text == "inside\ntrue\n", "{text}");
+    // Outside: by full name, by `..`, a write, a listing, a removal, an existence test, a rename out.
+    for body in [
+        format!("print(fs.read_text(\"{out_path}\").unwrap_or(\"?\"))"),
+        "print(fs.read_text(\"../secret.txt\").unwrap_or(\"?\"))".to_string(),
+        format!("let _w=fs.write_text(\"{}/new.txt\",\"x\")", slash(&outside)),
+        format!("print(fs.list_dir(\"{}\").is_ok())", slash(&outside)),
+        format!("let _r=fs.remove(\"{out_path}\")"),
+        format!("print(fs.exists(\"{out_path}\"))"),
+        format!("let _r=fs.rename(\"{root_path}\",\"{}/moved.txt\")", slash(&outside)),
+    ] {
+        let (text, _) = c.tool("run", &format!("{{\"source\":{}}}", json::str(&body)));
+        assert!(text.contains("refused (root)") && !text.contains("outside\n"), "{body}: {text}");
+    }
+    assert_eq!(std::fs::read_to_string(outside.join("secret.txt")).unwrap(), "outside");
+    assert!(!outside.join("new.txt").exists() && !outside.join("moved.txt").exists());
+    assert!(root.join("data.txt").exists());
+    // The tests of a program are confined the same way.
+    let test = format!("test \"t\"{{\nlet s=fs.read_text(\"{out_path}\")\nassert s.is_ok()\n}}");
+    let (text, _) = c.tool("test", &format!("{{\"source\":{}}}", json::str(&test)));
+    assert!(text.contains("refused (root)"), "{text}");
+    c.finish();
+}
+
+/// Without a flag and without the variable the server is open, as it was: a program that reads a file outside the root runs.
+#[test]
+fn the_default_is_still_open() {
+    let root = common::scratch("mcp-open-root");
+    let outside = common::scratch("mcp-open-outside");
+    std::fs::write(outside.join("secret.txt"), "outside").unwrap();
+    let mut c = Client::start_rooted(&root);
+    let body = format!("print(fs.read_text(\"{}\").unwrap_or(\"?\"))\nprint(args().len())", slash(&outside.join("secret.txt")));
+    let (text, failed) = c.tool("run", &format!("{{\"source\":{}}}", json::str(&body)));
+    assert!(!failed && text == "outside\n0\n", "{text}");
     c.finish();
 }

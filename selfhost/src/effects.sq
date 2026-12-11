@@ -56,9 +56,15 @@ found:List[diag.Diag]
 // the closures stand that the function returns (their `lo`): such a closure is bounded by the list, not charged to the function.
 ret_effects:List[Str]
 ret_los:List[Int]
+// How many `with io = ..` blocks (standard input replaced) the walk is inside: they discharge the reading functions of `std.io`, not the writing ones.
+io_input:Int
+}
+// The functions of `std.io` that read standard input (what `with io = io.input(..)` replaces).
+fn input_reader(name:Str)->Bool{
+name=="read_line"or name=="read_all"or name=="read_bytes"or name=="lines"
 }
 fn new_walker(ck:typeck.Ck,inferred:Map[Str,Bool])->Walker{
-Walker{scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[]}
+Walker{scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0}
 }
 impl Walker{
 fn err(mut self,code:Str,span:ast.Span,msg:Str){
@@ -88,11 +94,38 @@ match self.cx.fns.get(name){
 some(sig)=>{
 for e in sig.effects{
 if not sig.effect_params.contains(e){
+if self.io_input>0 and(e=="stdio"or e=="io")and input_reader(name){
+// `with io = io.input(..)`: the reading functions of `std.io` read the replaced input and reach nothing outside the program.
+for x in expand([e]){
+if x!="stdio"and not self.handled.contains(x){
+self.body.sites.push((x,span))
+}
+}
+}else{
 self.perform(e,span)
 }
 }
 }
+}
 none=>{}
+}
+}
+}
+// A call of an `@intrinsic` function declared by the program or a package (the library's own marker for a runtime primitive with no listed effect) performs `!unsafe`, so that a ceiling that lacks it refuses (a dependency's is E0214 too).
+fn own_intrinsic(mut self,e:ast.Expr,span:ast.Span){
+match self.def(e){
+some(Item(i))=>self.intrinsic_item(i,span)
+_=>{}
+}
+}
+fn intrinsic_item(mut self,i:Int,span:ast.Span){
+if self.cx.items[i].attrs.any(|a|a.name.name=="intrinsic"){
+let library=match self.cx.items[i].origin{
+some(o)=>not o.contains(".")
+none=>false
+}
+if not library{
+self.perform("unsafe",span)
 }
 }
 }
@@ -299,11 +332,18 @@ self.unsafe_depth-=1
 With{name,value,body}=>{
 self.expr(value)
 let before=self.handled.len()
-// `with io = ..` replaces standard input only: the other effects of the `io` group stay.
-for h in expand([if name.name=="io"{"stdio"}else{name.name}]){
+// `with io = ..` replaces standard input only: the readers of `std.io` are discharged (`fn_item`), what writes (`print`) and the other effects of the `io` group stay.
+if name.name=="io"{
+self.io_input+=1
+}else{
+for h in expand([name.name]){
 self.handled.push(h)
 }
+}
 self.block(body)
+if name.name=="io"{
+self.io_input-=1
+}
 while self.handled.len()>before{
 let _p=self.handled.pop()
 }
@@ -481,7 +521,7 @@ for a in args{
 match a.expr.kind{
 Closure{body,..}=>{
 if self.scoped.contains(body.span.lo){
-var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[]}
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0}
 w.expr(a.expr)
 for site in w.body.sites{
 if site.0=="async"or site.0=="net"{
@@ -524,6 +564,7 @@ self.perform("ffi",e.span)
 self.perform("unsafe",e.span)
 }else{
 self.fn_item(name,e.span)
+self.own_intrinsic(id,e.span)
 match self.cx.fns.get(name){
 some(sig)=>self.pass_on(sig,args)
 none=>{}
@@ -558,6 +599,7 @@ some(Item(i))=>{
 match self.cx.items[i].kind{
 Fn(f)=>{
 self.fn_item(f.name.name,e.span)
+self.intrinsic_item(i,e.span)
 match self.cx.fns.get(f.name.name){
 some(sig)=>self.pass_on(sig,args)
 none=>{}
@@ -615,7 +657,7 @@ if locked{
 for a in args{
 match a.expr.kind{
 Closure{..}=>{
-var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[]}
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0}
 w.expr(a.expr)
 for site in w.body.sites{
 if site.0=="async"{
@@ -632,6 +674,10 @@ _=>{}
 }
 }
 OTrait(tr)=>{
+// `exit` of a value known only as a `Scope` (a generic parameter, a `dyn`): which impl runs is not known here, so what it performs would not be seen.
+if tr=="Scope"and t.name=="exit"{
+self.err("E0524",e.span,"`exit` is called through the trait `Scope` here (a generic parameter or a `dyn` value), so what the impl's `exit` performs would not be seen: use a value of a type the program names")
+}
 match self.cx.traits.get(tr){
 some(d)=>{
 for m in d.methods{
@@ -658,7 +704,7 @@ self.module_effect(callee,e.span)
 // function is judged when its effects are known. A function type with no list takes any closure; the closure's effects are charged to
 // the function that writes it either way.
 fn limit_closure(mut self,f:ast.Expr,allowed:List[Str]){
-var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:self.unsafe_depth,handled:self.handled,found:[],ret_effects:[],ret_los:[]}
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:self.unsafe_depth,handled:self.handled,found:[],ret_effects:[],ret_los:[],io_input:self.io_input}
 w.expr(f)
 var shown:List[Str]=[]
 for site in w.body.sites{
@@ -731,6 +777,8 @@ body:Body
 performs:List[(Str,ast.Span)]
 // Its key in the inferred effects, or "" for a function whose list is checked as written.
 key:Str
+// Whether it is an item of the program's own root file (`item.origin` none): where `main` and `entry_main` of a run are.
+root:Bool
 }
 fn over_limit(span:ast.Span,what:Str,allowed:List[Str])->diag.Diag{
 let shown=allowed.map(|e|"`!{e}`").join(" ")
@@ -739,7 +787,7 @@ d.note("add the effect to the function type that takes the closure (`||->() !web
 d
 }
 fn known_effects()->List[Str]{
-["fs","net","env","proc","time","rand","stdio","io","alloc","async","panic","unsafe","ffi","ui","web","audio","gpu"]
+["fs","net","env","env:args","proc","time","rand","stdio","io","alloc","async","panic","unsafe","ffi","ui","web","audio","gpu"]
 }
 // The effect a library module of the system's own backends stands for, or "": the window and the gamepads (`ui`: XInput, evdev), Windows sound output (`audio`), `proc` (starting a program). Their code calls the system's libraries.
 fn owned_effect(item:ast.Item)->Str{
@@ -840,7 +888,161 @@ none=>false
 }
 /// The findings of effect checking over the first `nuser` items of the program.
 pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
+analyze(ck,nuser,false,0).found
+}
+/// What `main` and each test block of the program's own files (the text up to `limit`) perform, inferred as the checker infers it (9.119): for a ceiling that a host
+/// holds a program to before it runs anything.
+pub fn entries(ck:typeck.Ck,nuser:Int,limit:Int)->List[Entry]{
+analyze(ck,nuser,true,limit).entries
+}
+/// The findings of effect checking, and with `want` the effects of the entry points.
+pub struct Report{
+pub found:List[diag.Diag]
+pub entries:List[Entry]
+}
+/// One entry point of a run: `main` (`kind` `main`) or a `test`, `prop`, `bench` or `fuzz` block (`kind` `test`; `dep-test` for one of a dependency), and the effects it performs.
+pub struct Entry{
+pub kind:Str
+pub name:Str
+pub lo:Int
+pub effects:List[Why]
+}
+/// An effect an entry point performs, the first place it happens (`lo`, `hi`: in the combined text) and the functions between the
+/// entry point and that place (the first is the function that holds the entry point's body, the last the one that performs it).
+pub struct Why{
+pub effect:Str
+pub lo:Int
+pub hi:Int
+pub chain:List[Str]
+}
+// The functions from the one with the inferred key `key` down to the one whose own body performs `eff`.
+fn chain_of(fns:List[FnInfo],effects:Map[Str,List[Str]],key:Str,eff:Str,depth:Int)->List[Str]{
+for f in fns{
+if f.key==key and key!=""{
+if depth>12 or f.body.sites.any(|x|x.0==eff)or f.performs.any(|x|x.0==eff){
+return [f.decl.name.name]
+}
+for c in f.body.calls{
+if effects.get(c.0).unwrap_or([]).contains(eff){
+return [f.decl.name.name]+chain_of(fns,effects,c.0,eff,depth+1)
+}
+}
+for c in f.body.quiet{
+if eff!="async"and effects.get(c.0).unwrap_or([]).contains(eff){
+return [f.decl.name.name]+chain_of(fns,effects,c.0,eff,depth+1)
+}
+}
+return [f.decl.name.name]
+}
+}
+[]
+}
+// Where the function with the inferred key `key`, or one it calls, performs `eff` itself (the end of the chain).
+fn leaf_span(fns:List[FnInfo],effects:Map[Str,List[Str]],key:Str,eff:Str,depth:Int)->Opt[ast.Span]{
+for f in fns{
+if f.key==key and key!=""{
+if depth>12{
+return none
+}
+for st in f.body.sites{
+if st.0==eff{
+return some(st.1)
+}
+}
+for pe in f.performs{
+if pe.0==eff{
+return some(pe.1)
+}
+}
+for c in f.body.calls{
+if effects.get(c.0).unwrap_or([]).contains(eff){
+return leaf_span(fns,effects,c.0,eff,depth+1)
+}
+}
+for c in f.body.quiet{
+if eff!="async"and effects.get(c.0).unwrap_or([]).contains(eff){
+return leaf_span(fns,effects,c.0,eff,depth+1)
+}
+}
+return none
+}
+}
+none
+}
+// The effects of one body (what it does, not what a list on it says), each once with its first place.
+fn why_of(fns:List[FnInfo],effects:Map[Str,List[Str]],b:Body,performs:List[(Str,ast.Span)],top:Str)->List[Why]{
+var out:List[Why]=[]
+for s in b.sites{
+if not out.any(|w|w.effect==s.0){
+out.push(Why{effect:s.0,lo:s.1.lo,hi:s.1.hi,chain:[top]})
+}
+}
+for pe in performs{
+if not out.any(|w|w.effect==pe.0){
+out.push(Why{effect:pe.0,lo:pe.1.lo,hi:pe.1.hi,chain:[top]})
+}
+}
+for c in b.calls{
+for x in effects.get(c.0).unwrap_or([]){
+if not out.any(|w|w.effect==x){
+let at=leaf_span(fns,effects,c.0,x,0).unwrap_or(c.1)
+out.push(Why{effect:x,lo:at.lo,hi:at.hi,chain:[top]+chain_of(fns,effects,c.0,x,0)})
+}
+}
+}
+for c in b.quiet{
+for x in effects.get(c.0).unwrap_or([]){
+if x!="async"and not out.any(|w|w.effect==x){
+let at=leaf_span(fns,effects,c.0,x,0).unwrap_or(c.1)
+out.push(Why{effect:x,lo:at.lo,hi:at.hi,chain:[top]+chain_of(fns,effects,c.0,x,0)})
+}
+}
+}
+// `env` stands for `env:args` too: one entry says it. A panic is a bug, not a capability.
+let has_env=out.any(|w|w.effect=="env")
+out.filter(|w|w.effect!="panic"and not(has_env and w.effect=="env:args"))
+}
+fn analyze(ck:typeck.Ck,nuser:Int,want:Bool,limit:Int)->Report{
 var found:List[diag.Diag]=[]
+// A method of a trait impl names no effect that the trait's method does not (E0524): a call through the trait is checked against the
+// trait's signature, so the effect would run without a caller seeing it (an operator, string interpolation, `for`, generic code, a `dyn` value).
+for im in ck.cx.impls{
+if im.item>=nuser{
+continue
+}
+// `Scope` is the one exception: `with value { }` is `value.exit()` written out, on a value whose type the program names, so the effects of the impl's `exit`
+// are the ones the call shows (`fs.File` closes a file, a guard that prints says `!stdio`); a call through the trait itself is E0524 where it is made.
+match im.trait_{
+some(tn)=>{
+if tn=="Scope"{
+continue
+}
+match ck.cx.traits.get(tn){
+some(td)=>{
+for m in im.methods{
+if not m.effect_params.is_empty(){
+continue
+}
+for tm in td.methods{
+if tm.sig.name==m.name and tm.sig.effect_params.is_empty(){
+let allowed=expand(tm.sig.effects)
+for e in expand(m.effects){
+if e!="panic"and not allowed.contains(e){
+found.push(diag.error("E0524",m.lo,m.hi,"`{m.name}` of this impl declares `!{e}`, but `{tn}` does not declare it for `{m.name}`: a call through the trait (an operator, string interpolation, `for`, generic code, a `dyn` value) would run it with no caller seeing it"))
+break
+}
+}
+}
+}
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+var tests:List[Entry]=[]
 // Private functions and private inherent methods are inferred: an effect list written on one is a lower bound
 // (what it performs is the union of the list and what the body does). One with an effect parameter keeps its list.
 var inferred:Map[Str,Bool]=Map.new()
@@ -964,7 +1166,7 @@ _=>found.push(diag.error("E0478",arg.span.lo,arg.span.hi,"`@performs` takes effe
 }
 }
 }
-fns.push(FnInfo{decl:decl,public:m.1,is_member:m.2,body:r.0,performs:performs,key:if inferred.contains(m.4){m.4}else{""}})
+fns.push(FnInfo{decl:decl,public:m.1,is_member:m.2,body:r.0,performs:performs,key:if inferred.contains(m.4){m.4}else{""},root:item.origin.is_none()})
 // An `@interrupt` or `@export` function of a dependency runs without a call from its public functions: held to the grant (9.112).
 match grants_of(m.3){
 some(g)=>entries.push((owner_of(item),g,r.0,decl.name.span))
@@ -1088,7 +1290,8 @@ performed.push((x,c.1))
 var missing:List[(Str,ast.Span)]=[]
 for p in performed{
 // `!panic` is inferred and never required in a signature: a panic is a bug, not a capability.
-if not lower_bound and p.0!="panic"and not declared.contains(p.0)and not missing.any(|m|m.0==p.0){
+// (the arguments alone are not asked for beside `env` at the same place: one effect, one report)
+if not lower_bound and p.0!="panic"and not declared.contains(p.0)and not missing.any(|m|m.0==p.0)and not(p.0=="env:args"and missing.any(|m|m.0=="env"and m.1==p.1)){
 missing.push(p)
 }
 }
@@ -1115,6 +1318,9 @@ missing.push(("io",sp))
 for m in missing{
 let what=if f.public{"declare"}else{"declare (or remove the effect list to have it inferred)"}
 var d=diag.fixed("E0440",m.1.lo,m.1.hi,"`{f.decl.name.name}` performs `!{m.0}` here, but its signature does not {what} it",f.decl.sig_end,f.decl.sig_end," !{m.0}")
+if m.0=="env:args"{
+d.note("`!env:args` is reading the program's arguments (`args()`, `arg(n)`); `!env` covers it and the environment variables too")
+}
 if m.0=="panic"{
 d.note("`unwrap`, `expect`, `panic` and `assert` can stop the program, which is the effect `!panic`; to avoid it handle the failure (`match`, `?`, `unwrap_or`)")
 }
@@ -1161,11 +1367,18 @@ _=>{}
 }
 }
 // Tests may perform any effect, but the `unsafe` block rules still apply.
+var tests_bodies:List[Body]=[]
 for i in 0..nuser{
 match ck.cx.items[i].kind{
 Test(t)=>{
 let r=walk_block(ck,inferred,t.body,found)
 found=r.1
+// The program's own blocks (in the text of the files, not the library's) run under `siq test`; those of a dependency under `--deps`.
+let dep_test=grants_of(ck.cx.items[i].attrs).is_some()
+if want and(dep_test or ck.cx.items[i].span.lo<limit){
+tests.push(Entry{kind:if dep_test{"dep-test"}else if t.is_bench{"bench"}else{"test"},name:t.name,lo:ck.cx.items[i].span.lo,effects:[]})
+tests_bodies.push(r.0)
+}
 match grants_of(ck.cx.items[i].attrs){
 some(g)=>entries.push((owner_of(ck.cx.items[i]),g,r.0,ck.cx.items[i].span))
 none=>{}
@@ -1191,7 +1404,7 @@ performed.push((x,c.1))
 var seen:List[Str]=[]
 for p in performed{
 // `panic` is a bug, not a capability; `async` waits for tasks and reaches nothing outside the program.
-if p.0=="panic"or p.0=="async"or manifest.is_bound(p.0)or seen.contains(p.0)or manifest.covers(en.1,p.0){
+if p.0=="panic"or p.0=="async"or manifest.is_bound(p.0)or seen.contains(p.0)or manifest.covers(en.1,p.0)or(p.0=="env:args"and seen.contains("env")){
 continue
 }
 seen.push(p.0)
@@ -1201,7 +1414,34 @@ d.note("grant it where the package is declared: `{en.0} = \{ path = \"..\", caps
 found.push(d)
 }
 }
-found
+var entries:List[Entry]=[]
+if want{
+// `main` (and `entry_main`, which a `main` that returns a `Res` is started through) of the program's own root file: what they do, not
+// what a list on `main` says (`fn main()!io` of a program that only prints performs `stdio`).
+var mains:List[Why]=[]
+var main_lo=-1
+for f in fns{
+if f.root and not f.is_member and(f.decl.name.name=="main"or f.decl.name.name=="entry_main"){
+for w in why_of(fns,effects,f.body,f.performs,f.decl.name.name){
+if not mains.any(|x|x.effect==w.effect){
+mains.push(w)
+}
+}
+if main_lo<0{
+main_lo=f.decl.name.span.lo
+}
+}
+}
+if main_lo>=0{
+entries.push(Entry{kind:"main",name:"main",lo:main_lo,effects:mains})
+}
+for k in 0..tests.len(){
+var t=tests[k]
+t.effects=why_of(fns,effects,tests_bodies[k],[],"test \"{t.name}\"")
+entries.push(t)
+}
+}
+Report{found:found,entries:entries}
 }
 /// The grants stamped on an entry point of a dependency by `package.stamp_grants` (`grant:` marks it, `grant:CAP` one grant), none for any other item.
 fn grants_of(attrs:List[ast.Attr])->Opt[List[Str]]{

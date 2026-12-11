@@ -11,6 +11,12 @@ effect `main` performs, `E0440 `__probe` performs `!EFFECT` here`. A script (sta
 write them) is wrapped in `fn main(){ ... }` first, its declarations kept at the top. Nothing is run.
 
     python ceiling_cost.py --siq PATH-TO-SIQ --work SCRATCH-DIR [--json OUT.json]
+    python ceiling_cost.py --siq PATH-TO-SIQ --work SCRATCH-DIR --ceiling stdio,time,rand,env:args
+
+The second form (9.119) asks the compiler itself: `siq check --effects --json` gives the inferred effects of `main`, and the table says
+how many programs of each set a ceiling given as `siq mcp --allow` would refuse, and for which effect. With the ceiling
+`stdio,time,rand,env:args` every first attempt passes (the split of `args()` from `env` made that so: 9.165 had measured 150 of 150
+refused for `args()` alone).
 
 Sets: `results/*` (the first attempts of the generation benchmark), `eval61_large/*/ref/siqod` (the reference
 programs of the 25 larger tasks) and `examples/` (the programs and packages of the repository).
@@ -150,7 +156,7 @@ def effects_of(siq, workdir, target):
     r = subprocess.run([siq] + args, cwd=cwd, capture_output=True, text=True, timeout=300)
     found, others = set(), []
     for line in (r.stdout + r.stderr).splitlines():
-        m = re.search(r"E0440 `__probe` performs `!(\w+)` here", line)
+        m = re.search(r"E0440 `__probe` performs `!([\w:]+)` here", line)
         if m:
             found.add(m.group(1))
         elif re.search(r"\bE\d{4}\b", line) and "(warning)" not in line:
@@ -222,12 +228,77 @@ def source_of(target):
     return text
 
 
+def expand(words):
+    """The effects a list of capabilities covers: `io` is its group and `env:args`, `env` covers `env:args`."""
+    out = set()
+    for w in words:
+        if w == "io":
+            out |= {"fs", "net", "env", "proc", "time", "rand", "stdio", "env:args"}
+        elif w == "env":
+            out |= {"env", "env:args"}
+        elif w:
+            out.add(w)
+    return out
+
+
+def real_effects(siq, workdir, target):
+    """The effects of `main` as `siq check --effects --json` infers them, from a copy under `workdir`; None when it does not check."""
+    if os.path.exists(workdir):
+        shutil.rmtree(workdir)
+    os.makedirs(workdir)
+    if os.path.isdir(target):
+        shutil.copytree(target, os.path.join(workdir, "p"))
+        cwd, args = os.path.join(workdir, "p"), ["check", "--effects", "--json"]
+    else:
+        shutil.copy(target, os.path.join(workdir, "p.sq"))
+        cwd, args = workdir, ["check", "--effects", "--json", "p.sq"]
+    r = subprocess.run([siq] + args, cwd=cwd, capture_output=True, text=True, timeout=300)
+    try:
+        entries = json.loads(r.stdout)["entries"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    for e in entries:
+        if e["kind"] == "main":
+            return {x["effect"] for x in e["effects"]}
+    return set()
+
+
+def ceiling_table(a):
+    allowed = expand(a.ceiling.replace(",", " ").split()) | {"panic", "async", "alloc"}
+    print(f"ceiling: {' '.join(sorted(allowed - {'panic', 'async', 'alloc'}))}")
+    print("set | programs | left out (no main, or does not check) | refused | by effect")
+    print("--- | --- | --- | --- | ---")
+    refused_first_attempts = 0
+    for name, items in collect().items():
+        if not items:
+            continue
+        ok = refused = 0
+        by = {}
+        for ident, target, task in items:
+            effects = real_effects(a.siq, os.path.join(a.work, "w"), target)
+            if effects is None:
+                continue
+            ok += 1
+            over = sorted(effects - allowed)
+            if over:
+                refused += 1
+                for e in over:
+                    by[e] = by.get(e, 0) + 1
+        if name.startswith("results/"):
+            refused_first_attempts += refused
+        print(f"{name} | {len(items)} | {len(items) - ok} | {refused} | {', '.join(f'{k} {v}' for k, v in sorted(by.items())) or '-'}")
+    return 1 if refused_first_attempts else 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--siq", required=True)
     ap.add_argument("--work", required=True)
     ap.add_argument("--json")
+    ap.add_argument("--ceiling")
     a = ap.parse_args()
+    if a.ceiling:
+        return ceiling_table(a)
     report = {}
     for name, items in collect().items():
         if not items:
