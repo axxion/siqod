@@ -2136,7 +2136,7 @@ Best of 5 to 8 runs in one process; the machine is shared with other work, singl
 
 Packing the scene (head, lamps, tile lists, `to_bytes`) on the CPU, in microseconds for 16, 64 and 256 lights at 48 and 72 px a metre: tiles of 32 px 75, 153, 608 and 90, 305, 1086 (tiles of 16 px: 340, 800, 2000 and 430, 1240, 3900; a `List[F32]` with `gpu.f32s` before: up to 8 ms). Tiles of 64 px were the same on the card as 32. The lights beyond the 16th have no shadow march; the cost of a light is about the pixels its circle covers (a lamp of 4 m covers 12 percent of the frame at 72 px a metre).
 
-### 9.388: background transfers (C44, `d.upload_async`, `d.write_image_async`; 2026-12-12)
+### 9.389: background transfers (C44, `d.upload_async`, `d.write_image_async`; 2026-12-12)
 
 **Question.** A game streams 64 m world chunks; `upload` and `write_image` submit and wait for the fence, so the frame that asks for a chunk stalls. The acceptance: 256 MB in the background while a loop of 60 frames with a small draw runs, no frame more than 2 ms longer than the same loop without the upload, the data right at the end.
 
