@@ -19,6 +19,10 @@ const W_BYTES0=12
 const W_ON=13
 const W_LIMIT=14
 const W_COUNTING=15
+// The hardware counters (`std.perf`): how they are read, the four descriptors plus one, and the four readings at the start plus one (0: none).
+const W_CMODE=16
+const W_CFD=17
+const W_CSTART=21
 // The nanoseconds of a sample interval, and of the time between two looks at the clock.
 const INTERVAL=1000000
 const LOOK=100000
@@ -68,7 +72,7 @@ prof.sys_count()
 prof.put(prof.words(),prof.W_COUNTING,1)
 }
 /// Starts profiling when `SIQ_PROFILE_OUT` names the file to write: the first look at the clock comes after a thousand polls.
-pub fn start()!env!fs!proc!unsafe{
+pub fn start()!env!fs!proc!unsafe!ffi{
 match env.get("SIQ_PROFILE_OUT"){
 some(path)=>{
 let _r=fs.write_text(path,"# siq-profile 1\n")
@@ -81,6 +85,7 @@ prof.put(me,1,1000)
 prof.put(a,prof.W_START,now)
 prof.put(a,prof.W_ALLOCS0,prof.sys_allocs())
 prof.put(a,prof.W_BYTES0,prof.sys_alloc_bytes())
+prof.start_counters(a)
 prof.put(a,prof.W_ON,1)
 // `SIQ_PROFILE_SECONDS`: the program is ended (after writing the profile) when it has run that long.
 match env.get("SIQ_PROFILE_SECONDS"){
@@ -98,13 +103,56 @@ prof.sample(0)
 }
 }
 }
+// Opens the processor's counters (they count the program's threads from here on) and keeps what is needed to read them at the end in the
+// words: the mode, the descriptors and the first readings, each plus one so that 0 says "none".
+fn start_counters(a:Ptr[U64])!unsafe!ffi{
+let ctr=perf.open()
+prof.put(a,prof.W_CMODE,ctr.mode+1)
+let r=ctr.read()
+let first=[r.instructions,r.cycles,r.branch_misses,r.cache_misses]
+for k in 0..4{
+prof.put(a,prof.W_CFD+k,ctr.fds[k]+1)
+prof.put(a,prof.W_CSTART+k,first[k]+1)
+}
+}
+// What the counters counted since `start_counters`, as the words at the end of the profile's last line (` instructions N cycles N
+// branch_misses N cache_misses N`, only those the system has; none at all is no words), and the counters closed.
+fn stop_counters(a:Ptr[U64])->Str!unsafe!ffi{
+let mode=prof.get(a,prof.W_CMODE)-1
+if mode<=0{
+return""
+}
+var fds:List[Int]=[]
+var first:List[Int]=[]
+for k in 0..4{
+fds.push(prof.get(a,prof.W_CFD+k)-1)
+first.push(prof.get(a,prof.W_CSTART+k)-1)
+}
+let ctr=perf.attach(mode,fds)
+let d=perf.between(perf.Reading{instructions:first[0],cycles:first[1],branch_misses:first[2],cache_misses:first[3]},ctr.read())
+ctr.close()
+var out=""
+if d.instructions>=0{
+out="{out} instructions {d.instructions}"
+}
+if d.cycles>=0{
+out="{out} cycles {d.cycles}"
+}
+if d.branch_misses>=0{
+out="{out} branch_misses {d.branch_misses}"
+}
+if d.cache_misses>=0{
+out="{out} cache_misses {d.cache_misses}"
+}
+out
+}
 fn stripe()->Ptr[U64]!unsafe{
 Ptr.from_addr(prof.sys_stripe().to[U64]())
 }
 /// The poll's slow path: the count of the running thread has run out. Each thread keeps its own count and its own time of the last
 /// sample, so every thread is looked at about once a millisecond of its own running; `site` is the offset in the code of the poll
 /// (the stub the polls call passes it), 0 for none.
-pub fn sample(site:Int)!env!fs!proc!unsafe{
+pub fn sample(site:Int)!env!fs!proc!unsafe!ffi{
 // Nothing nested: the functions called from here poll too.
 prof.sys_arm(1<<60)
 let a=prof.words()
@@ -189,7 +237,7 @@ prof.flush(a)
 }
 }
 /// Writes what is waiting, and the end of the profile: the program's allocations (the profiler's own left out) and the time.
-pub fn stop()!env!fs!proc!unsafe{
+pub fn stop()!env!fs!proc!unsafe!ffi{
 let a=prof.words()
 if prof.get(a,prof.W_ON)==0{
 return
@@ -207,7 +255,7 @@ prof.put(a,prof.W_ON,0)
 match env.get("SIQ_PROFILE_OUT"){
 some(path)=>{
 let counts=if prof.get(a,prof.W_COUNTING)!=0{"allocs {allocs} bytes {bytes} "}else{""}
-let _r=fs.append_text(path,"M\t{counts}samples {prof.get(a,prof.W_TOTAL)} ns {ns} interval {prof.INTERVAL}\n")
+let _r=fs.append_text(path,"M\t{counts}samples {prof.get(a,prof.W_TOTAL)} ns {ns} interval {prof.INTERVAL}{prof.stop_counters(a)}\n")
 }
 none=>{}
 }

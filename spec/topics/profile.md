@@ -31,9 +31,13 @@ profile of app.sq: 912 samples in 0.9 s (about 1000 a second), 1 thread(s)
 - Decide from the shape: one function above 50% self is the target; a flat profile (nothing above 10%) means the algorithm or the data layout is the problem, not a function; a library function high up (`List.push`, `Map.insert`, string concatenation) means too many calls or copies at the caller; with `--allocs`, allocations per frame or per item above a few mean building values in a loop that could be built once.
 - The profile is of the optimised program (inlined calls are credited to the function they were inlined into, or by name where the inliner left the name: `--opt=fold,params,branch,cfg,dce,sroa,loop,pure,memo` keeps every function apart). Sample after a change with the same input to see whether it helped; a change under 10% of the total self time of its function is noise.
 
+## Hardware counters
+
+The line `counters: 5.7 G instructions, 1.9 G cycles (IPC 2.86), 31.3 k branch misses (0.005 per 1000 instructions), ...` is what the processor counted for the whole run (threads included), next to the time: IPC under 1 means the program waits for memory or mispredicts, above 3 it is doing instructions, so look at the algorithm. Linux has all four, macOS instructions and cycles, Windows cycles; elsewhere (a virtual machine without a counter unit) the line says `counters: n/a`. The profiled build executes the polls too, so its instruction count is higher than a plain build's: compare counts with `siq bench`, not across the two. See `siq topic bench`.
+
 ## JSON (stable shape)
 
-`samples`, `duration_ms`, `interval_us`, `rate_hz`, `threads` (`[{thread, samples}]`, thread 1 is the first one seen), `allocations` (`{count, bytes}` or `null`), `functions` (`[{name, self, self_pct, total, total_pct, file, line}]` by self), `lines` (`[{function, file, line, self, self_pct}]`, 100 at most), `edges` (`[{caller, callee, count}]`), `frames` (`null` or `{count, p50_ms, p95_ms, p99_ms, max_ms, budget_ms, over_budget}`).
+`samples`, `duration_ms`, `interval_us`, `rate_hz`, `threads` (`[{thread, samples}]`, thread 1 is the first one seen), `allocations` (`{count, bytes}` or `null`), `counters` (`{instructions, cycles, branch_misses, cache_misses, ipc}` with `null` for what the system lacks, or `null`), `functions` (`[{name, self, self_pct, total, total_pct, file, line}]` by self), `lines` (`[{function, file, line, self, self_pct}]`, 100 at most), `edges` (`[{caller, callee, count}]`), `frames` (`null` or `{count, p50_ms, p95_ms, p99_ms, max_ms, budget_ms, over_budget}`).
 
 ## Frames and threads
 

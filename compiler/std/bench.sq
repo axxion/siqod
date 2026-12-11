@@ -16,8 +16,9 @@ fn sys_allocs()->Int
 @intrinsic
 fn sys_alloc_bytes()->Int
 /// What was measured for one benchmark, in picoseconds per iteration (the median, the minimum, the 95th percentile, the
-/// median absolute deviation, the mean), the iterations of a batch and the batches, and the allocations and bytes per
-/// iteration times 1000.
+/// median absolute deviation, the mean), the iterations of a batch and the batches, the allocations and bytes per
+/// iteration times 1000, and the median per iteration times 1000 of the processor's counters: instructions retired, cycles,
+/// branch misses and cache misses (-1 where the system has none: `std.perf`).
 pub struct Stat{
 pub name:Str
 pub median:Int
@@ -29,17 +30,23 @@ pub iters:Int
 pub samples:Int
 pub allocs:Int
 pub bytes:Int
+pub instr:Int
+pub cycles:Int
+pub brmiss:Int
+pub cmiss:Int
 }
-/// What a saved baseline says of one benchmark.
+/// What a saved baseline says of one benchmark (`instr` as in `Stat`: -1 for a baseline made without counters).
 pub struct Base{
 pub name:Str
 pub median:Int
 pub min:Int
 pub mad:Int
+pub instr:Int
 }
 /// The settings from the command line: `--filter NAME` (a part of the name, or a glob with `*` and `?`; repeatable),
 /// `--list`, `--json`, `--save NAME`, `--compare NAME`, `--dir DIR` (where baselines live, `target/bench`), `--millis N`
-/// (the time spent on each benchmark, 400), `--fail` (status 1 when `--compare` finds a regression), and the results so far.
+/// (the time spent on each benchmark, 400), `--fail` (status 1 when `--compare` finds a regression), the counters of the
+/// processor (`ctr`) and whether their note was said (`noted`), and the results so far.
 pub struct Config{
 pub filters:List[Str]
 pub list:Bool
@@ -50,6 +57,8 @@ pub dir:Str
 pub millis:Int
 pub fail:Bool
 pub base:List[bench.Base]
+pub ctr:perf.Counters
+pub noted:Bool
 pub results:List[bench.Stat]
 }
 fn num(s:Str,fallback:Int)->Int{
@@ -65,8 +74,8 @@ return fallback
 t.int()
 }
 /// The settings in the command line arguments, and the baseline named by `--compare`.
-pub fn config()->bench.Config!env!fs{
-var c=bench.Config{filters:[],list:false,json:false,save:"",compare:"",dir:"target/bench",millis:400,fail:false,base:[],results:[]}
+pub fn config()->bench.Config!env!fs!ffi!unsafe{
+var c=bench.Config{filters:[],list:false,json:false,save:"",compare:"",dir:"target/bench",millis:400,fail:false,base:[],ctr:perf.unavailable("not asked for"),noted:false,results:[]}
 let args=env.args()
 var k=0
 while k<args.len(){
@@ -97,6 +106,9 @@ k+=1
 if c.compare!=""{
 c.base=bench.load_base(c.dir,c.compare)
 }
+if not c.list{
+c.ctr=perf.open()
+}
 c
 }
 fn file_of(dir:Str,name:Str)->Str{
@@ -119,7 +131,8 @@ let nm=b.get("name").unwrap_or(json.Value.Null).as_text().unwrap_or("")
 let med=b.get("median_ns").unwrap_or(json.Value.Null).as_float().unwrap_or(0.0)
 let mad=b.get("mad_ns").unwrap_or(json.Value.Null).as_float().unwrap_or(0.0)
 let least=b.get("min_ns").unwrap_or(json.Value.Null).as_float().unwrap_or(med)
-out.push(bench.Base{name:nm,median:(med*1000.0).round().to[Int](),min:(least*1000.0).round().to[Int](),mad:(mad*1000.0).round().to[Int]()})
+let instr=b.get("instructions_per_op").unwrap_or(json.Value.Null).as_float().unwrap_or(-1.0)
+out.push(bench.Base{name:nm,median:(med*1000.0).round().to[Int](),min:(least*1000.0).round().to[Int](),mad:(mad*1000.0).round().to[Int](),instr:if instr<0.0{-1}else{(instr*1000.0).round().to[Int]()}})
 }
 }
 err(_)=>{}
@@ -176,6 +189,36 @@ let t0=time.now()
 f(n)
 time.elapsed(t0).nanos()
 }
+// A batch with the counters read just outside the timed stretch: its time and the counters' change.
+fn batch_counted[e](f:|Int|->()!e,n:Int,ctr:perf.Counters)->(Int,perf.Reading)!e!time!ffi!unsafe{
+let r0=ctr.read()
+let t0=time.now()
+f(n)
+let d=time.elapsed(t0).nanos()
+let r1=ctr.read()
+(d,perf.between(r0,r1))
+}
+// One counter of a batch per iteration times 1000, the cost of the readings taken off (-1: the system has none).
+fn per_op(delta:Int,overhead:Int,n:Int)->Int{
+if delta<0{
+return -1
+}
+((delta-overhead.max(0)).max(0)*1000+n/2)/n
+}
+// The median of the counter over the batches, or -1 when any batch had none.
+fn middle(v:List[Int])->Int{
+if v.is_empty(){
+return -1
+}
+for x in v{
+if x<0{
+return -1
+}
+}
+var s=v
+s.sort_ints()
+bench.median(s)
+}
 fn median(sorted:List[Int])->Int{
 let n=sorted.len()
 if n==0{
@@ -200,7 +243,7 @@ sum+=x
 }
 dev.sort_ints()
 let rank=((s.len()*95+99)/100).max(1)-1
-bench.Stat{name:name,median:med,min:s[0],p95:s[rank.min(s.len()-1)],mad:bench.median(dev),mean:sum/s.len(),iters:n,samples:s.len(),allocs:allocs,bytes:bytes}
+bench.Stat{name:name,median:med,min:s[0],p95:s[rank.min(s.len()-1)],mad:bench.median(dev),mean:sum/s.len(),iters:n,samples:s.len(),allocs:allocs,bytes:bytes,instr:-1,cycles:-1,brmiss:-1,cmiss:-1}
 }
 // The interval a measurement stands for: from the fastest batch (noise on a machine only ever adds time, so the minimum is the
 // best estimate of what the code costs) to the median plus three scaled deviations, at least 2% of it.
@@ -208,10 +251,37 @@ fn interval(least:Int,median:Int,mad:Int)->(Int,Int){
 let w=(mad*4448/1000).max(median/50)
 (least.min(median),median+w)
 }
-/// What `--compare` says of `s` against the baseline `b`: "regression" (the intervals do not overlap and it is slower),
-/// "improvement" (they do not overlap and it is faster) or "same" (they overlap: the change is within the noise). An interval runs from
-/// the fastest batch to the median plus three scaled deviations.
+// The change of retired instructions that counts, in tenths of a percent: the count of a deterministic piece of code moves by a
+// tenth of a percent between runs of one binary (interrupts, the page faults of a first touch), so two percent is a change of the code.
+const INSTR_BAND:Int=20
+/// Whether `s` and `b` both have retired instructions: then the verdict goes by them.
+pub fn by_instructions(s:bench.Stat,b:bench.Base)->Bool{
+s.instr>0 and b.instr>0
+}
+/// What `--compare` says of `s` against the baseline `b`. With instructions retired on both sides (`std.perf`) they decide, because
+/// they do not move when the machine is shared: "regression" when the count grew by more than two percent, "improvement" when it fell
+/// by more than two percent, "same" otherwise, whatever the time did. Without them the time decides (`time_verdict`).
 pub fn verdict(s:bench.Stat,b:bench.Base)->Str{
+if bench.by_instructions(s,b){
+let d=bench.instr_change(s,b)
+if d>bench.INSTR_BAND{
+return"regression"
+}
+if d< -bench.INSTR_BAND{
+return"improvement"
+}
+return"same"
+}
+bench.time_verdict(s,b)
+}
+// The change of the instructions per operation from `b` to `s`, in tenths of a percent.
+fn instr_change(s:bench.Stat,b:bench.Base)->Int{
+(s.instr-b.instr)*1000/b.instr
+}
+/// What the times say: "regression" (the intervals do not overlap and it is slower), "improvement" (they do not overlap and it is
+/// faster) or "same" (they overlap: the change is within the noise). An interval runs from the fastest batch to the median plus three
+/// scaled deviations.
+pub fn time_verdict(s:bench.Stat,b:bench.Base)->Str{
 let cur=bench.interval(s.min,s.median,s.mad)
 let old=bench.interval(b.min,b.median,b.mad)
 if cur.0>old.1{
@@ -248,20 +318,69 @@ return some(b)
 none
 }
 fn json_of(s:bench.Stat,b:Opt[bench.Base])->Str{
-var line="\{\"name\":{json.encode(s.name)},\"median_ns\":{bench.ns(s.median)},\"min_ns\":{bench.ns(s.min)},\"p95_ns\":{bench.ns(s.p95)},\"mad_ns\":{bench.ns(s.mad)},\"mean_ns\":{bench.ns(s.mean)},\"iters\":{s.iters},\"samples\":{s.samples},\"allocs_per_op\":{bench.per(s.allocs)},\"bytes_per_op\":{bench.per(s.bytes)}"
+var line="\{\"name\":{json.encode(s.name)},\"median_ns\":{bench.ns(s.median)},\"min_ns\":{bench.ns(s.min)},\"p95_ns\":{bench.ns(s.p95)},\"mad_ns\":{bench.ns(s.mad)},\"mean_ns\":{bench.ns(s.mean)},\"iters\":{s.iters},\"samples\":{s.samples},\"allocs_per_op\":{bench.per(s.allocs)},\"bytes_per_op\":{bench.per(s.bytes)},\"instructions_per_op\":{bench.opt_per(s.instr)},\"cycles_per_op\":{bench.opt_per(s.cycles)},\"branch_misses_per_op\":{bench.opt_per(s.brmiss)},\"cache_misses_per_op\":{bench.opt_per(s.cmiss)},\"ipc\":{bench.ipc(s,"null")}"
 match b{
 some(x)=>{
-line="{line},\"baseline_ns\":{bench.ns(x.median)},\"change_pct\":{(bench.change(s,x).to[Float]()/10.0).fixed(1)},\"verdict\":\"{bench.verdict(s,x)}\""
+line="{line},\"baseline_ns\":{bench.ns(x.median)},\"change_pct\":{(bench.change(s,x).to[Float]()/10.0).fixed(1)},\"time_verdict\":\"{bench.time_verdict(s,x)}\",\"verdict\":\"{bench.verdict(s,x)}\",\"verdict_by\":\"{if bench.by_instructions(s,x){"instructions"}else{"time"}}\""
+if bench.by_instructions(s,x){
+line="{line},\"baseline_instructions_per_op\":{bench.per(x.instr)},\"instructions_change_pct\":{(bench.instr_change(s,x).to[Float]()/10.0).fixed(1)}"
+}
 }
 none=>{}
 }
 "{line}\}"
 }
+// A counter per operation as a number, or `null`.
+fn opt_per(x:Int)->Str{
+if x<0{
+"null"
+}else{
+bench.per(x)
+}
+}
+// Instructions per cycle as text (`missing` when either is not there).
+fn ipc(s:bench.Stat,missing:Str)->Str{
+if s.instr<0 or s.cycles<=0{
+return missing
+}
+(s.instr.to[Float]()/s.cycles.to[Float]()).fixed(2)
+}
+// The counters of a line of text: "3.2k instr/op, ..." or "counters n/a".
+fn counters_text(s:bench.Stat)->Str{
+if s.instr<0 and s.cycles<0{
+return"counters n/a"
+}
+var parts:List[Str]=[]
+if s.instr>=0{
+parts.push("{bench.count(s.instr)} instr/op")
+}
+if s.cycles>=0{
+parts.push("{bench.count(s.cycles)} cycles/op")
+}
+var line=parts.join(", ")
+if s.instr>=0 and s.cycles>0{
+line="{line} (IPC {bench.ipc(s,"")})"
+}
+if s.brmiss>=0{
+line="{line}, {bench.count(s.brmiss)} branch-miss/op"
+}
+if s.cmiss>=0{
+line="{line}, {bench.count(s.cmiss)} cache-miss/op"
+}
+line
+}
+// A count per operation (times 1000) with two decimals below a hundred and none above.
+fn count(x:Int)->Str{
+(x.to[Float]()/1000.0).fixed(if x<100000{2}else{0})
+}
 fn text_of(s:bench.Stat,b:Opt[bench.Base])->Str{
-var line="{s.name}: {bench.ns(s.median)} ns/op (min {bench.ns(s.min)}, p95 {bench.ns(s.p95)}, mad {bench.ns(s.mad)}; {s.iters} x {s.samples}); {bench.per(s.allocs)} allocs/op, {bench.per(s.bytes)} bytes/op"
+var line="{s.name}: {bench.ns(s.median)} ns/op (min {bench.ns(s.min)}, p95 {bench.ns(s.p95)}, mad {bench.ns(s.mad)}; {s.iters} x {s.samples}); {bench.per(s.allocs)} allocs/op, {bench.per(s.bytes)} bytes/op; {bench.counters_text(s)}"
 match b{
 some(x)=>{
 line="{line}; vs baseline {bench.ns(x.median)} ns/op: {bench.pct(bench.change(s,x))} {bench.verdict(s,x)}"
+if bench.by_instructions(s,x){
+line="{line} (by instructions {bench.pct(bench.instr_change(s,x))})"
+}
 }
 none=>{}
 }
@@ -270,13 +389,19 @@ line
 impl bench.Config{
 /// Measures the iterations of `f` (`f(n)` runs the body `n` times) as the benchmark `name`, unless a filter leaves it out,
 /// and prints the line (or, with `--json`, keeps the result for `finish`).
-pub fn run[e](mut self,name:Str,f:|Int|->()!e)!e!time!stdio{
+pub fn run[e](mut self,name:Str,f:|Int|->()!e)!e!time!stdio!ffi!unsafe{
 if not bench.wanted(self.filters,name){
 return
 }
 if self.list{
 io.print(name)
 return
+}
+if not self.noted{
+self.noted=true
+if self.ctr.note!=""and not self.json{
+io.eprint("note: hardware counters: {self.ctr.note}")
+}
 }
 // The batch size: grown until a batch takes a millisecond, then set for about two.
 var n=1
@@ -298,20 +423,35 @@ let least=if t>100000000{5}else{11}
 var v:List[Int]=[]
 let a0=bench.sys_allocs()
 let b0=bench.sys_alloc_bytes()
+// The counters per batch: what the two readings around a batch cost is taken off.
+let over=self.ctr.overhead()
+var ci:List[Int]=[]
+var cc:List[Int]=[]
+var cb:List[Int]=[]
+var cm:List[Int]=[]
 let start=time.now()
 while v.len()<2000 and(v.len()<least or time.elapsed(start).nanos()<budget){
-let d=bench.batch(f,n)
-v.push(d*1000/n)
+let r=bench.batch_counted(f,n,self.ctr)
+v.push(r.0*1000/n)
+ci.push(bench.per_op(r.1.instructions,over.instructions,n))
+cc.push(bench.per_op(r.1.cycles,over.cycles,n))
+cb.push(bench.per_op(r.1.branch_misses,over.branch_misses,n))
+cm.push(bench.per_op(r.1.cache_misses,over.cache_misses,n))
 }
 let total=(n*v.len()).max(1)
-let s=bench.stat(name,v,n,(bench.sys_allocs()-a0)*1000/total,(bench.sys_alloc_bytes()-b0)*1000/total)
+var s=bench.stat(name,v,n,(bench.sys_allocs()-a0)*1000/total,(bench.sys_alloc_bytes()-b0)*1000/total)
+s.instr=bench.middle(ci)
+s.cycles=bench.middle(cc)
+s.brmiss=bench.middle(cb)
+s.cmiss=bench.middle(cm)
 self.results.push(s)
 if not self.json{
 io.print(bench.text_of(s,bench.base_of(self.base,name)))
 }
 }
 /// Writes the baseline for `--save`, prints the JSON document for `--json`, and ends with status 1 on a regression when `--fail`.
-pub fn finish(self)!stdio!fs!proc{
+pub fn finish(self)!stdio!fs!proc!ffi!unsafe{
+self.ctr.close()
 var items:List[Str]=[]
 var saved:List[Str]=[]
 var regressions=0
@@ -374,16 +514,43 @@ assert s.samples==5
 assert bench.median([1,3])==2
 }
 test"a verdict needs intervals that do not overlap"{
-let base=bench.Base{name:"b",median:1000,min:990,mad:10}
-let same=bench.Stat{name:"b",median:1010,min:995,p95:1100,mad:12,mean:1020,iters:1,samples:1,allocs:0,bytes:0}
-let slow=bench.Stat{name:"b",median:2000,min:1990,p95:2100,mad:15,mean:2020,iters:1,samples:1,allocs:0,bytes:0}
-let fast=bench.Stat{name:"b",median:500,min:490,p95:520,mad:5,mean:505,iters:1,samples:1,allocs:0,bytes:0}
+let base=bench.Base{name:"b",median:1000,min:990,mad:10,instr:-1}
+let same=bench.Stat{name:"b",median:1010,min:995,p95:1100,mad:12,mean:1020,iters:1,samples:1,allocs:0,bytes:0,instr:-1,cycles:-1,brmiss:-1,cmiss:-1}
+let slow=bench.Stat{name:"b",median:2000,min:1990,p95:2100,mad:15,mean:2020,iters:1,samples:1,allocs:0,bytes:0,instr:-1,cycles:-1,brmiss:-1,cmiss:-1}
+let fast=bench.Stat{name:"b",median:500,min:490,p95:520,mad:5,mean:505,iters:1,samples:1,allocs:0,bytes:0,instr:-1,cycles:-1,brmiss:-1,cmiss:-1}
 // A noisy run of the same code only adds time: its minimum is still the baseline's.
-let noisy=bench.Stat{name:"b",median:1500,min:992,p95:3000,mad:200,mean:1600,iters:1,samples:1,allocs:0,bytes:0}
+let noisy=bench.Stat{name:"b",median:1500,min:992,p95:3000,mad:200,mean:1600,iters:1,samples:1,allocs:0,bytes:0,instr:-1,cycles:-1,brmiss:-1,cmiss:-1}
 assert bench.verdict(same,base)=="same"
 assert bench.verdict(slow,base)=="regression"
 assert bench.verdict(fast,base)=="improvement"
 assert bench.verdict(noisy,base)=="same"
+}
+test"instructions retired decide when both sides have them"{
+let base=bench.Base{name:"b",median:1000,min:990,mad:10,instr:5000000}
+// The time doubled (a busy machine), the instructions did not: the code did not change.
+let busy=bench.Stat{name:"b",median:2000,min:1990,p95:2100,mad:15,mean:2020,iters:1,samples:1,allocs:0,bytes:0,instr:5004000,cycles:9000000,brmiss:-1,cmiss:-1}
+// The time did not move, the instructions grew by 3%.
+let more=bench.Stat{name:"b",median:1000,min:990,p95:1100,mad:10,mean:1010,iters:1,samples:1,allocs:0,bytes:0,instr:5150000,cycles:-1,brmiss:-1,cmiss:-1}
+let less=bench.Stat{name:"b",median:1000,min:990,p95:1100,mad:10,mean:1010,iters:1,samples:1,allocs:0,bytes:0,instr:4800000,cycles:-1,brmiss:-1,cmiss:-1}
+let edge=bench.Stat{name:"b",median:1000,min:990,p95:1100,mad:10,mean:1010,iters:1,samples:1,allocs:0,bytes:0,instr:5100000,cycles:-1,brmiss:-1,cmiss:-1}
+assert bench.verdict(busy,base)=="same"
+assert bench.time_verdict(busy,base)=="regression"
+assert bench.verdict(more,base)=="regression"
+assert bench.verdict(less,base)=="improvement"
+assert bench.verdict(edge,base)=="same"
+// A baseline or a run without counters falls back to the times.
+let old=bench.Base{name:"b",median:1000,min:990,mad:10,instr:-1}
+assert bench.verdict(busy,old)=="regression"
+}
+test"the counters of a line"{
+let s=bench.Stat{name:"b",median:1000,min:990,p95:1100,mad:10,mean:1010,iters:1,samples:1,allocs:0,bytes:0,instr:3200000,cycles:1000000,brmiss:20,cmiss:-1}
+assert bench.counters_text(s)=="3200 instr/op, 1000 cycles/op (IPC 3.20), 0.02 branch-miss/op"
+let absent=bench.Stat{name:"b",median:1000,min:990,p95:1100,mad:10,mean:1010,iters:1,samples:1,allocs:0,bytes:0,instr:-1,cycles:-1,brmiss:-1,cmiss:-1}
+assert bench.counters_text(absent)=="counters n/a"
+assert bench.per_op(1000,100,10)==90000
+assert bench.per_op(-1,0,10)==-1
+assert bench.middle([3,1,2])==2
+assert bench.middle([3,-1,2])==-1
 }
 test"filters are parts of names or globs"{
 assert bench.wanted([],"anything")

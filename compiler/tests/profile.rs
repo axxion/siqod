@@ -71,7 +71,7 @@ fn the_hot_function_of_a_known_program_has_most_of_the_time() {
     let cold_pct = function(&doc, "cold").map_or(0.0, |c| num(c, "self_pct"));
     assert!(cold_pct < 5.0, "{doc:?}");
     // The shape a model can rely on.
-    for key in ["program", "samples", "duration_ms", "interval_us", "threads", "allocations", "functions", "lines", "edges", "frames"] {
+    for key in ["program", "samples", "duration_ms", "interval_us", "threads", "allocations", "counters", "functions", "lines", "edges", "frames"] {
         assert!(doc.get(key).is_some(), "{key} missing: {doc:?}");
     }
     for key in ["name", "self", "self_pct", "total", "total_pct", "file", "line"] {
@@ -294,5 +294,33 @@ fn main() -> Res[(), Str] {
     let doc = json_of(&o);
     assert!((function(&doc, "label").is_some() || function(&doc, "main").is_some()) && num(&doc, "duration_ms") >= 900.0 && num(&doc, "duration_ms") < 20000.0, "{doc:?}");
     assert!(num(doc.get("allocations").unwrap(), "count") > 1000.0, "{doc:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 9.65: the counters of the processor over the run are in the report (`counters` in the JSON, a line in the text), `null` and `n/a`
+/// where the system gives none. A loop of 150 million turns retires at least 450 million instructions and the text line gives the
+/// instructions per cycle.
+#[test]
+fn the_report_has_the_counters_of_the_processor_or_says_it_has_none() {
+    let (o, dir) = profile("hot_counters.sq", HOT_COLD, &["--json"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let doc = json_of(&o);
+    let counters = doc.get("counters").unwrap_or_else(|| panic!("no counters in {doc:?}"));
+    let text = common::siq_in(&dir, &["profile", "hot_counters.sq"]);
+    assert_eq!(text.status, 0, "{}{}", text.stdout, text.stderr);
+    let line = text.stdout.lines().find(|l| l.starts_with("counters: ")).unwrap_or_else(|| panic!("no counters line:\n{}", text.stdout)).to_string();
+    match counters {
+        Value::Null => assert!(line.starts_with("counters: n/a"), "{line}"),
+        c => {
+            // Windows has cycles only: the hot loop is at least 150 million cycles; elsewhere instructions come too.
+            if let Some(Value::Num(i)) = c.get("instructions") {
+                assert!(*i >= 450e6, "{c:?}");
+                assert!(matches!(c.get("ipc"), Some(Value::Num(x)) if *x > 0.2 && *x < 10.0), "{c:?}");
+                assert!(line.contains("instructions") && line.contains("IPC"), "{line}");
+            } else {
+                assert!(num(c, "cycles") >= 150e6 && line.contains("cycles"), "{c:?} {line}");
+            }
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

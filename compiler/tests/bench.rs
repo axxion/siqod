@@ -281,3 +281,62 @@ bench "repeat then join of two" {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+/// The `instructions_per_op` of a benchmark of the document, or `None` where the system gives no counter (`null`).
+fn instructions_of(doc: &Value, name: &str) -> Option<f64> {
+    match bench_named(doc, name).get("instructions_per_op") {
+        Some(Value::Num(x)) => Some(*x),
+        Some(Value::Null) => None,
+        other => panic!("instructions_per_op: {other:?}"),
+    }
+}
+
+/// 9.65: the processor's counters. Every benchmark has the five fields, `null` where the system gives none (Windows has cycles only, a
+/// machine without a counter unit none), and the text line says `counters n/a` then. Where retired instructions exist, two runs of one
+/// binary agree within 1 percent while the times of the runs differ, and the count of a loop eight times as long is about eight times
+/// as large; a comparison against a baseline goes by instructions (`verdict_by`), whatever the time did.
+#[test]
+fn counters_are_reported_and_instructions_are_steady_where_the_system_has_them() {
+    let dir = common::program("bench_counters.sq", &loops(1000));
+    let o = common::siq_in(&dir, &["bench", "bench_counters.sq", "--json", "--millis", "150", "--filter", "sum"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let first = json_of(&o);
+    let b = bench_named(&first, "sum 1000");
+    for key in ["instructions_per_op", "cycles_per_op", "branch_misses_per_op", "cache_misses_per_op", "ipc"] {
+        assert!(matches!(b.get(key), Some(Value::Num(_)) | Some(Value::Null)), "{key} in {b:?}");
+    }
+    let text = common::siq_in(&dir, &["bench", "bench_counters.sq", "--millis", "100", "--filter", "sum"]);
+    assert_eq!(text.status, 0, "{}{}", text.stdout, text.stderr);
+    match instructions_of(&first, "sum 1000") {
+        None => {
+            // Windows gives cycles; a virtual machine without a counter unit gives nothing.
+            assert!(text.stdout.contains("counters n/a") || text.stdout.contains("cycles/op"), "{}", text.stdout);
+            eprintln!("no retired-instruction counter on this system: the steadiness of the count is not checked");
+        }
+        Some(a) => {
+            assert!(text.stdout.contains("instr/op") && text.stdout.contains("IPC"), "{}", text.stdout);
+            // `sum_to(1000)` is a loop of 1000 turns of a handful of instructions.
+            assert!(a > 1000.0 && a < 200_000.0, "{a} instructions an iteration");
+            let again = json_of(&common::siq_in(&dir, &["bench", "bench_counters.sq", "--json", "--millis", "150", "--filter", "sum"]));
+            let b2 = instructions_of(&again, "sum 1000").expect("counters came and went");
+            assert!((a - b2).abs() / a < 0.01, "two runs of one binary: {a} and {b2} instructions");
+            // Against a baseline of itself: the verdict is by instructions and the code did not change.
+            let o = common::siq_in(&dir, &["bench", "bench_counters.sq", "--save", "before", "--filter", "sum", "--millis", "100"]);
+            assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+            let o = common::siq_in(&dir, &["bench", "bench_counters.sq", "--compare", "before", "--json", "--filter", "sum", "--millis", "100"]);
+            let doc = json_of(&o);
+            let same = bench_named(&doc, "sum 1000");
+            assert_eq!(same.get("verdict_by").and_then(|v| v.as_str()), Some("instructions"), "{same:?}");
+            assert_eq!(same.get("verdict").and_then(|v| v.as_str()), Some("same"), "{same:?}");
+            assert!(num(same, "instructions_change_pct").abs() < 1.0, "{same:?}");
+            // A loop eight times as long: about eight times the instructions, a regression by them.
+            std::fs::write(dir.join("bench_counters.sq"), loops(8000)).unwrap();
+            let o = common::siq_in(&dir, &["bench", "bench_counters.sq", "--compare", "before", "--json", "--filter", "sum", "--millis", "100"]);
+            let doc = json_of(&o);
+            let slow = bench_named(&doc, "sum 1000");
+            let ratio = instructions_of(&doc, "sum 1000").unwrap() / a;
+            assert!(ratio > 6.0 && ratio < 10.0, "eight times the loop: {ratio} times the instructions");
+            assert_eq!(slow.get("verdict").and_then(|v| v.as_str()), Some("regression"), "{slow:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
