@@ -1,0 +1,188 @@
+// The phase timer of `siq build --time-passes` (hidden, 9.330). A `Timer` is a value that every stage of the compiler can be given: with it off
+// (the default) a mark is one test of a field and nothing else changes. With it on, the closure made by `start` reads a monotonic clock
+// and adds the time since the last mark to the slot of the stage that ends here, so the slots add up to the wall time between `start` and
+// the last mark. The stages are integers (`LOAD`, ...), so that the table has the same rows in the same order in every run.
+//
+// A stage is a function that does not perform `!time`, so the clock is kept in a closure that the driver makes (`start` is the one place
+// that performs it) and a stage calls through the field `mark`; the state is a `Shared` because a closure that is handed on may not change a variable
+// outside itself.
+use std.time
+pub const LOAD=0
+pub const LINK=1
+pub const RESOLVE=2
+pub const TYPECK=3
+pub const EFFECTS=4
+pub const BOUNDS=5
+pub const CONTRACTS=6
+pub const OWNERSHIP=7
+pub const NOALLOC=8
+pub const LOWER=9
+pub const COMPTIME=10
+pub const OPT=11
+pub const RC=12
+pub const FLATPROOF=13
+pub const CORO=14
+pub const CG_SETUP=15
+pub const CG_ANALYZE=16
+pub const CG_INTERVALS=17
+pub const CG_ALLOC=18
+pub const CG_FRAME=19
+pub const CG_EMIT=20
+pub const CG_FINISH=21
+pub const LINKER=22
+pub const OTHER=23
+pub const SLOTS=24
+// Counters (the same slots, counted, not timed): how many times the stage ran.
+pub const C_LOWERINGS=0
+pub const C_FUNCS=1
+pub const C_INSTS=2
+pub const C_VALUES=3
+pub const C_BLOCKS=4
+pub const C_CODE=5
+pub const C_SRC=6
+pub const C_NEEDED=7
+pub const COUNTERS=8
+/// The name of a stage in the table.
+pub fn stage_name(k:Int)->Str{
+match k{
+0=>"load, lex, parse"
+1=>"link library text"
+2=>"resolve"
+3=>"typeck"
+4=>"effects"
+5=>"bounds"
+6=>"contracts"
+7=>"ownership, shaders"
+8=>"noalloc proof (lowering 2)"
+9=>"lower"
+10=>"comptime"
+11=>"optimize"
+12=>"reference counts"
+13=>"flat-lists proof"
+14=>"coroutines"
+15=>"codegen: reach, checks"
+16=>"codegen: analysis"
+17=>"codegen: intervals"
+18=>"codegen: allocation"
+19=>"codegen: frame"
+20=>"codegen: emit"
+21=>"codegen: runtime, traces"
+22=>"link, write"
+_=>"other (driver, gaps)"
+}
+}
+/// The name of a counter.
+pub fn counter_name(k:Int)->Str{
+match k{
+0=>"lowerings of the program"
+1=>"functions"
+2=>"instructions"
+3=>"values"
+4=>"blocks"
+5=>"bytes of code"
+6=>"bytes of source"
+_=>"functions compiled"
+}
+}
+/// The state behind a timer: nanoseconds and number of marks of each stage, the counters, the time of the last mark.
+pub struct Slots{
+pub nanos:List[Int]
+pub marks:List[Int]
+pub counts:List[Int]
+pub last:Int
+}
+/// A timer: `on` is false for the off timer, whose `mark` does nothing. `mark(op, slot, n)`: op 0 ends the stage `slot` here, op 1 adds `n` to the counter `slot`.
+pub struct Timer{
+pub on:Bool
+pub mark:|Int,Int,Int|->Int
+}
+/// The timer that does nothing.
+pub fn off()->Timer{
+Timer{on:false,mark:|_a,_b,_c|0}
+}
+/// A timer that reads the clock, and the state it fills.
+pub fn start()->(Timer,Shared[Slots])!time{
+let t0=time.now()
+var nanos:List[Int]=[]
+var marks:List[Int]=[]
+for _k in 0..SLOTS{
+nanos.push(0)
+marks.push(0)
+}
+var counts:List[Int]=[]
+for _k in 0..COUNTERS{
+counts.push(0)
+}
+let st=Shared.new(Slots{nanos:nanos,marks:marks,counts:counts,last:0})
+let f=|op:Int,slot:Int,n:Int|{
+if op==1{
+st.update(|s0|{
+var s=s0
+s.counts.set(slot,s.counts[slot]+n)
+s
+})
+}else{
+let now=time.now().since(t0).nanos()
+st.update(|s0|{
+var s=s0
+s.nanos.set(slot,s.nanos[slot]+now-s.last)
+s.marks.set(slot,s.marks[slot]+1)
+s.last=now
+s
+})
+}
+0
+}
+(Timer{on:true,mark:f},st)
+}
+impl Timer{
+/// The stage `slot` ends here.
+pub fn lap(self,slot:Int){
+if self.on{
+let _r=(self.mark)(0,slot,0)
+}
+}
+/// Add `n` to the counter `slot`.
+pub fn count(self,slot:Int,n:Int){
+if self.on{
+let _r=(self.mark)(1,slot,n)
+}
+}
+}
+fn ms(nanos:Int)->Str{
+let tenth=(nanos+50000)/100000
+"{tenth/10}.{tenth%10}"
+}
+fn pad(s:Str,w:Int)->Str{
+var out=s
+while out.len()<w{
+out=" {out}"
+}
+out
+}
+/// The table of a finished build: a row for each stage that ran (milliseconds, share of the total, marks), the total (the time of the last mark since
+/// `start`: the rows add up to it, they are the gaps between marks), the counters.
+pub fn table(st:Shared[Slots])->Str{
+let s=st.get()
+let wall=s.last
+var out="time passes (--time-passes):\n"
+for k in 0..SLOTS{
+if s.marks[k]>0{
+let pct=if wall>0{s.nanos[k]*1000/wall}else{0}
+out="{out}  {stage_name(k)}"
+var gap=34-stage_name(k).len()
+while gap>0{
+out="{out} "
+gap-=1
+}
+out="{out}{pad(ms(s.nanos[k]),10)} ms {pad("{pct/10}.{pct%10}",6)} %  {pad("{s.marks[k]}",8)} marks\n"
+}
+}
+out="{out}  total{pad(ms(wall),38)} ms\n"
+for k in 0..COUNTERS{
+if s.counts[k]>0{
+out="{out}  {counter_name(k)}: {s.counts[k]}\n"
+}
+}
+out
+}
