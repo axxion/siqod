@@ -1705,3 +1705,150 @@ fn the_io_group_is_noted_on_the_error_stream_only() {
     let (_, _, stderr) = run("stdio,fs");
     assert!(!stderr.contains("`io`"), "no note without the group: {stderr}");
 }
+
+/// A Siqod string literal for `s`.
+fn lit(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('{', "\\{"))
+}
+
+/// 9.366: one gate for the paths a tool is given and the files a program opens. Every row of the shared table (`common/gate_cases.rs`: outside the root, odd
+/// names, the names of the trust boundary, a link) is refused for the tools and for a program run under `--allow stdio,fs`, with the same rule name; what
+/// the table lets through (reading a trust-boundary name, a plain file) works, and nothing was written where a row was refused.
+#[test]
+fn one_gate_for_the_files_a_program_opens_and_the_paths_a_tool_is_given() {
+    use common::gate_cases::{Op, READABLE, ROWS};
+    let base = common::scratch("mcp-gate");
+    let root = base.join("root");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(root.join("ok.txt"), "inside").unwrap();
+    std::fs::write(root.join("ok.sq"), "print(1)\n").unwrap();
+    std::fs::write(outside.join("secret.txt"), "outside").unwrap();
+    for n in READABLE {
+        let f = root.join(n);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, format!("content of {n}")).unwrap();
+    }
+    let linked = make_dir_link(&root.join("lnk"), &outside);
+    let (root_s, outside_s) = (slash(&root), slash(&outside));
+    let mut c = Client::start_rooted_allowing(&root, "stdio,fs");
+    let mut ran = 0;
+    for row in ROWS {
+        if (row.windows && !cfg!(windows)) || (row.rule == "link" && !linked) {
+            continue;
+        }
+        // The path a program gets is whole (a program runs in a directory of its own); a tool gets it as the row says.
+        let given = match row.path.strip_prefix("ABS:") {
+            Some(p) => p.replace("{outside}", &outside_s).replace("{root}", &root_s),
+            None => row.path.to_string(),
+        };
+        let whole = if row.path.starts_with("ABS:") { given.clone() } else { format!("{root_s}/{}", row.path) };
+        let reads = row.op != Op::Write;
+        let writes = row.op != Op::Read;
+        if reads {
+            refused(&c.tool("check", &format!("{{\"path\":{}}}", json::str(&given))), row.rule, &format!("{} (tool, read)", row.what));
+            let (text, _) = c.tool("run", &format!("{{\"source\":{}}}", json::str(&format!("print(fs.read_text({}).unwrap_or(\"?\"))", lit(&whole)))));
+            assert!(text.contains(&format!("refused ({})", row.rule)) && !text.contains("outside\n"), "{} (program, read): wanted `refused ({})`, got {text:?}", row.what, row.rule);
+        }
+        if writes {
+            refused(&c.tool("fix", &format!("{{\"path\":{}}}", json::str(&given))), row.rule, &format!("{} (tool, write)", row.what));
+            let (text, _) = c.tool("run", &format!("{{\"source\":{}}}", json::str(&format!("let _w=fs.write_text({},\"x\")\nprint(\"wrote\")", lit(&whole)))));
+            assert!(text.contains(&format!("refused ({})", row.rule)) && !text.contains("wrote"), "{} (program, write): wanted `refused ({})`, got {text:?}", row.what, row.rule);
+        }
+        ran += 1;
+    }
+    assert!(ran >= 40, "the table ran: {ran} rows");
+    // Nothing was written where a row was refused, and what was there is as it was.
+    let mut left: Vec<String> = std::fs::read_dir(&outside).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+    left.sort();
+    assert_eq!(left, ["secret.txt"], "nothing was written outside the root");
+    for n in READABLE {
+        assert_eq!(std::fs::read_to_string(root.join(n)).unwrap(), format!("content of {n}"), "{n} is as it was");
+    }
+    for n in [".git/hooks/post-checkout", "siq.lock", ".mcp.json", "AGENTS.md", "sub/CLAUDE.md", ".cursor/x.txt", ".vscode/x.txt"] {
+        assert!(!root.join(n).exists(), "{n} was created");
+    }
+    // Reading the trust-boundary names stays allowed (as for the tools), and a plain program is unchanged.
+    for n in READABLE {
+        let (text, failed) = c.tool("run", &format!("{{\"source\":{}}}", json::str(&format!("print(fs.read_text({}).unwrap_or(\"?\"))", lit(&format!("{root_s}/{n}"))))));
+        assert!(!failed && text == format!("content of {n}\n"), "reading {n}: {text:?}");
+    }
+    let plain = format!("let _w=fs.write_text({0},\"x\")\nprint(fs.read_text({0}).unwrap_or(\"?\"))\nprint(fs.exists({1}))", lit(&format!("{root_s}/made.txt")), lit(&format!("{root_s}/ok.txt")));
+    let (text, failed) = c.tool("run", &format!("{{\"source\":{}}}", json::str(&plain)));
+    assert!(!failed && text == "x\ntrue\n", "{text:?}");
+    c.finish();
+}
+
+/// 9.366 (links): a link inside the root that leads out is refused when a program reads or writes through it, on Windows (a junction) and where the system has symbolic
+/// links; a link that stays inside the root is refused too (a gate that does not follow links does not tell where they lead).
+#[test]
+fn a_program_does_not_follow_a_link_inside_the_root() {
+    let base = common::scratch("mcp-gate-links");
+    let root = base.join("root");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(root.join("real")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), "outside").unwrap();
+    std::fs::write(root.join("real/data.txt"), "inside").unwrap();
+    if !make_dir_link(&root.join("out"), &outside) || !make_dir_link(&root.join("inner"), &root.join("real")) {
+        eprintln!("skipped: no link can be made here");
+        return;
+    }
+    let root_s = slash(&root);
+    let mut c = Client::start_rooted_allowing(&root, "stdio,fs");
+    for p in ["out/secret.txt", "inner/data.txt"] {
+        let (text, _) = c.tool("run", &format!("{{\"source\":{}}}", json::str(&format!("print(fs.read_text({}).unwrap_or(\"?\"))", lit(&format!("{root_s}/{p}"))))));
+        assert!(text.contains("refused (link)") && !text.contains("outside\n") && !text.contains("inside\n"), "read {p}: {text:?}");
+        let (text, _) = c.tool("run", &format!("{{\"source\":{}}}", json::str(&format!("print(fs.exists({}))\nlet _w=fs.write_text({},\"x\")\nprint(\"wrote\")", lit(&format!("{root_s}/{p}")), lit(&format!("{root_s}/{p}x"))))));
+        assert!(text.contains("refused (link)") && !text.contains("wrote"), "write {p}: {text:?}");
+    }
+    assert!(!outside.join("secret.txtx").exists());
+    // The real directory is reached by its own name.
+    let (text, failed) = c.tool("run", &format!("{{\"source\":{}}}", json::str(&format!("print(fs.read_text({}).unwrap_or(\"?\"))", lit(&format!("{root_s}/real/data.txt"))))));
+    assert!(!failed && text == "inside\n", "{text:?}");
+    c.finish();
+}
+
+/// 9.366 (dependencies): a package inside the root whose `siq.toml` names a `path` dependency outside the root (directly, through another dependency, or through a
+/// link inside the root) is refused by the tools that load it, with the rule `dependency`; a dependency inside the root works.
+#[test]
+fn a_path_dependency_outside_the_root_is_refused() {
+    let base = common::scratch("mcp-gate-deps");
+    let root = base.join("root");
+    let outside = base.join("outside");
+    let manifest = |name: &str, deps: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[deps]\n{deps}");
+    let make = |dir: &Path, name: &str, deps: &str, src: &str| {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("siq.toml"), manifest(name, deps)).unwrap();
+        std::fs::write(dir.join("src").join(if src.contains("fn main") { "main.sq" } else { "lib.sq" }), src).unwrap();
+    };
+    make(&outside, "outside", "", "pub fn n() -> Int {\n    42\n}\n");
+    make(&root.join("libs/inner"), "inner", "", "pub fn n() -> Int {\n    7\n}\n");
+    make(&root.join("libs/hop"), "hop", "outside = { path = \"../../../outside\" }\n", "use outside\n\npub fn n() -> Int {\n    outside.n()\n}\n");
+    make(&root.join("good"), "good", "inner = { path = \"../libs/inner\" }\n", "use inner\n\nfn main() {\n    print(inner.n())\n}\n");
+    make(&root.join("direct"), "direct", "outside = { path = \"../../outside\" }\n", "use outside\n\nfn main() {\n    print(outside.n())\n}\n");
+    make(&root.join("indirect"), "indirect", "hop = { path = \"../libs/hop\" }\n", "use hop\n\nfn main() {\n    print(hop.n())\n}\n");
+    let linked = make_dir_link(&root.join("libs/lnk"), &outside);
+    if linked {
+        make(&root.join("through"), "through", "outside = { path = \"../libs/lnk\" }\n", "use outside\n\nfn main() {\n    print(outside.n())\n}\n");
+    }
+    let mut c = Client::start_rooted(&root);
+    for tool in ["check", "run", "test", "build"] {
+        let (text, failed) = c.tool(tool, "{\"path\":\"good\"}");
+        assert!(!text.starts_with("refused") && !(failed && text.contains("refused")), "{tool} good: {text:?}");
+    }
+    let mut cases = vec!["direct", "indirect"];
+    if linked {
+        cases.push("through");
+    }
+    for pkg in cases {
+        for tool in ["check", "run", "test", "build"] {
+            let (text, failed) = c.tool(tool, &format!("{{\"path\":\"{pkg}\"}}"));
+            assert!(failed && text.starts_with("refused (dependency)"), "{tool} {pkg}: wanted `refused (dependency)`, got {text:?}");
+            assert!(!text.contains("42"), "{tool} {pkg}: the dependency ran: {text:?}");
+        }
+    }
+    c.finish();
+}

@@ -379,24 +379,60 @@ perform(name,a,args,echo,start)
 let dirs=roots.split("|")
 let cwd=env.get("SIQ_FS_CWD").unwrap_or("")
 let ci=env.get("OS").unwrap_or("")=="Windows_NT"
+// The directories already listed for links, and the links found in them (`D:dir`, `L:dir/name`), kept for the run.
+let seen:Shared[List[Str]]=Shared.new([])
 |name,a|{
 note(trace,name)
-match outside(name,a,dirs,cwd,ci){
-some(path)=>err("refused (root): `{path}` is outside the directories this program may use ({dirs.join(", ")})")
+match refusal(name,a,dirs,cwd,ci,seen){
+some(why)=>err(why)
 none=>perform(name,a,args,echo,start)
 }
 }
 }
-// The path a file primitive is asked to reach that lies outside `dirs`, if there is one.
-fn outside(name:Str,a:List[interp.Rv],dirs:List[Str],cwd:Str,ci:Bool)->Opt[Str]{
-if not(name.starts_with("fs.")or name=="net.sys_file")or a.is_empty(){
+// The primitives that take a path as their first argument, and the ones of them that change what is on the disk.
+fn takes_path(name:Str)->Bool{
+["fs.exists","fs.sys_exists","fs.sys_read","fs.sys_write","fs.sys_write_bytes","fs.sys_remove","fs.sys_rename","fs.sys_sync","fs.sys_stat","fs.sys_create_dir","fs.sys_list_dir","fs.sys_fopen","net.sys_file"].contains(name)
+}
+fn writes_path(name:Str)->Bool{
+["fs.sys_write","fs.sys_write_bytes","fs.sys_remove","fs.sys_rename","fs.sys_create_dir","fs.sys_fopen"].contains(name)
+}
+// Whether `name` is a link in the directory `dir` (a symbolic link or a junction: not followed, 9.366). A directory is listed once for the whole run.
+fn is_link(seen:Shared[List[Str]],dir:Str,name:Str,ci:Bool)->Bool!fs!env!unsafe!ffi!time{
+let key=if ci{dir.lower()}else{dir}
+var known=seen.modify(|v|(v,v))
+if not known.contains("D:{key}"){
+let tmp="{env.get("TEMP").unwrap_or(env.get("TMPDIR").unwrap_or("/tmp")).replace("\\","/")}/siq-links-{time.unix_millis()}-{known.len()}"
+let names=reach.links_in(dir,tmp)
+let _s=seen.modify(|v|{
+var w=v
+w.push("D:{key}")
+for n in names{
+w.push("L:{key}/{if ci{n.lower()}else{n}}")
+}
+(w,0)
+})
+known=seen.modify(|v|(v,v))
+}
+known.contains("L:{key}/{if ci{name.lower()}else{name}}")
+}
+// The refusal of a file primitive, if there is one, spelled `refused (RULE): ..` with the rule name the tools use (9.366): the path is held to the directories
+// (root), to plain names, for a write to the names that are not the trust boundary's, and no name below a root may be a link.
+fn refusal(name:Str,a:List[interp.Rv],dirs:List[Str],cwd:Str,ci:Bool,seen:Shared[List[Str]])->Opt[Str]!fs!env!unsafe!ffi!time{
+if not takes_path(name)or a.is_empty(){
 return none
 }
+let write=writes_path(name)
 let count=if name=="fs.sys_rename"and a.len()>1{2}else{1}
 for k in 0..count{
 let path=str_of(a[k])
-if not reach.inside(dirs,cwd,path,ci){
-return some(path)
+let why=reach.gate(dirs,cwd,path,ci,write)
+if not why.is_empty(){
+return some(why)
+}
+for step in reach.below(dirs,cwd,path,ci){
+if is_link(seen,step.0,step.1,ci){
+return some("refused (link): `{path}` goes through a link (a symbolic link or a junction), which is not followed")
+}
 }
 }
 none

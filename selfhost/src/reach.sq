@@ -16,10 +16,15 @@
 // The path the child gets is the one asked for, spelled plainly (relative to the root when it was relative, so it never
 // starts with `-`).
 //
+// A program run under `siq mcp --allow ..fs..` meets the same rules through `gate` (9.366): the gate of the tools, applied to each file the program opens
+// (`SIQ_FS_ROOTS`): the root, the odd names, and for a write the trust-boundary names; a link below a root is refused by the host (`below`, `links_in`).
+// A dependency of the package a tool's `path` names that lies outside the root (or is reached through a link) is refused with the rule `dependency`.
+//
 // The text a model reads back (program output, diagnostics) goes through `clean`: bidirectional controls, terminal
 // escapes and other control characters become a visible `\u{..}`.
 use std.env
 use std.fs
+use pkg.manifest
 use pkg.spawn
 struct Place{
 vol:Str
@@ -100,6 +105,109 @@ false
 none=>false
 }
 }
+/// The refusal of the file a program opens, or "": `path` (taken from `cwd` when it is relative) must lie inside one of `roots`, its names below that root must be
+/// plain ones, and for a `write` none may be a name of the trust boundary. The same rules as `place`, over text only (the links below the root are the host's: `below`).
+/// The refusal starts `refused (RULE)` with the rule name `place` uses.
+pub fn gate(roots:List[Str],cwd:Str,path:Str,ci:Bool,write:Bool)->Str{
+let given=path.replace("\\","/")
+if given.is_empty(){
+return "refused (path): the path is empty"
+}
+for b in given.bytes(){
+if b<32 or b==127{
+return "refused (path): a control character in the path"
+}
+}
+let full=if has_drive(given)or given.starts_with("/"){given}else{"{cwd}/{given}"}
+let fp=match split_place(full){
+some(x)=>x
+none=>return "refused (root): `{path}` is outside the directories this program may use ({roots.join(", ")}) (or is a drive-relative or malformed path)"
+}
+for r in roots{
+match split_place(r.replace("\\","/")){
+some(rp)=>{
+if under(rp,fp,ci){
+for i in rp.names.len()..fp.names.len(){
+let name=fp.names[i]
+let why=odd_name(name,ci)
+if not why.is_empty(){
+return "refused (name): `{path}` has {why} in `{name}`"
+}
+if write and trusted(name){
+return "refused (trust boundary): `{name}` is never written by a program run under a ceiling (it decides what runs with your authority: .git, .claude, .cursor, .vscode, .mcp.json, *.code-workspace, AGENTS.md, CLAUDE.md, siq.toml, siq.lock); edit it yourself"
+}
+}
+return ""
+}
+}
+none=>{}
+}
+}
+"refused (root): `{path}` is outside the directories this program may use ({roots.join(", ")})"
+}
+// The directory (spelled with `/`) of the first `n` names of a place.
+fn text_of(p:Place,n:Int)->Str{
+let names=p.names.take(n).join("/")
+if p.vol=="/"{
+"/{names}"
+}else if p.vol=="//"{
+"//{names}"
+}else{
+"{p.vol}/{names}"
+}
+}
+/// For a path inside a root, each name below the root as (the directory it is in, the name), so that the host can ask whether it is a link; none when the path is not
+/// inside a root (`gate` says so).
+pub fn below(roots:List[Str],cwd:Str,path:Str,ci:Bool)->List[(Str,Str)]{
+let given=path.replace("\\","/")
+let full=if has_drive(given)or given.starts_with("/"){given}else{"{cwd}/{given}"}
+var out:List[(Str,Str)]=[]
+match split_place(full){
+some(fp)=>{
+for r in roots{
+match split_place(r.replace("\\","/")){
+some(rp)=>{
+if under(rp,fp,ci){
+for i in rp.names.len()..fp.names.len(){
+out.push((text_of(fp,i),fp.names[i]))
+}
+return out
+}
+}
+none=>{}
+}
+}
+}
+none=>{}
+}
+out
+}
+/// The names of the links (symbolic links and, on Windows, junctions) in the directory `dir`: one listing by the system's own shell, written to `tmp` (removed again).
+/// Empty when `dir` has none or is not there.
+pub fn links_in(dir:Str,tmp:Str)->List[Str]!fs!env!unsafe!ffi{
+let _gone=fs.remove(tmp)
+if windows(){
+let _r=spawn.run(".",0,"dir /AL /B {quoted(dir)} > {quoted(tmp)} 2>nul",0)
+}else{
+let _r=spawn.run(".",0,"find {quoted(dir)} -maxdepth 1 -type l > {quoted(tmp)} 2>/dev/null",0)
+}
+var names:List[Str]=[]
+match fs.read_text(tmp){
+ok(t)=>{
+for line in t.replace("\r","").split("\n"){
+let l=line.trim()
+if l.is_empty(){
+continue
+}
+let cut=l.replace("\\","/").split("/")
+names.push(cut[cut.len()-1])
+}
+}
+err(_)=>{}
+}
+let _gone2=fs.remove(tmp)
+names
+}
 fn trust_names()->List[Str]{
 [".git",".claude",".cursor",".vscode",".mcp.json","agents.md","claude.md","siq.toml","siq.lock"]
 }
@@ -173,8 +281,69 @@ spawn.run(".",0,"find {quoted(dir)} -name .git -prune -o -type l -print 2>/dev/n
 }
 }
 /// The path `p` as a child process gets it (`root` is absolute, with `/` and no trailing `/`),
-/// or the refusal that names the rule. `write` is for a path the tool rewrites or creates.
+/// or the refusal that names the rule. `write` is for a path the tool rewrites or creates. A path in a package whose `siq.toml` names a `path` dependency that is not
+/// inside the root (after the same rules for links and names) is refused with the rule `dependency`: the tools load the dependencies of what they are given.
 pub fn place(root:Str,p:Str,write:Bool)->Res[Str,Str]!fs!env!unsafe!ffi{
+let text=place_inner(root,p,write)?
+let full=if p.replace("\\","/").starts_with("/")or has_drive(p.replace("\\","/")){p.replace("\\","/")}else{join(root,p.replace("\\","/"))}
+let why=dependencies(root,full)
+if not why.is_empty(){
+return err(why)
+}
+ok(text)
+}
+// The refusal for the dependencies of the package that holds `target` (a file or a directory in the root), or "".
+fn dependencies(root:Str,target:Str)->Str!fs!env!unsafe!ffi{
+let fp=match split_place(target){
+some(x)=>x
+none=>return ""
+}
+let start=match fs.metadata(text_of(fp,fp.names.len())){
+ok(m)=>if m.is_dir{text_of(fp,fp.names.len())}else{text_of(fp,fp.names.len()-1)}
+err(_)=>return ""
+}
+let at=match manifest.find(start){
+ok(some(pk))=>pk
+_=>return ""
+}
+var seen:List[Str]=[]
+dependency_walk(root,at,mut seen,0)
+}
+fn dependency_walk(root:Str,pk:manifest.Package,mut seen:List[Str],depth:Int)->Str!fs!env!unsafe!ffi{
+if depth>20{
+return ""
+}
+for dep in pk.manifest.deps{
+let rel=match dep.path{
+some(x)=>x.replace("\\","/")
+none=>continue
+}
+let dir=if rel.starts_with("/")or has_drive(rel){rel}else{join(pk.root.replace("\\","/"),rel)}
+match place_inner(root,dir,false){
+ok(_)=>{}
+err(why)=>return "refused (dependency): `{pk.manifest.name}` depends on `{dep.name}` (`{rel}`), which the workspace root does not hold: {why}"
+}
+let key=match split_place(dir){
+some(x)=>text_of(x,x.names.len()).lower()
+none=>dir
+}
+if seen.contains(key){
+continue
+}
+seen.push(key)
+match manifest.read_package(dir){
+ok(next)=>{
+let inner=dependency_walk(root,next,mut seen,depth+1)
+if not inner.is_empty(){
+return inner
+}
+}
+err(_)=>{}
+}
+}
+""
+}
+fn place_inner(root:Str,p:Str,write:Bool)->Res[Str,Str]!fs!env!unsafe!ffi{
 let given=p.replace("\\","/")
 if given.is_empty(){
 return err("refused (path): the path is empty")

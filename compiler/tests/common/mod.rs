@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 pub mod ceiling_cases;
+pub mod gate_cases;
 pub mod json;
 pub mod lockpkg;
 pub mod record;
