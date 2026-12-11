@@ -2,44 +2,65 @@
 // and the fake network and the randomness draw (`task.sys_sim_draw`), and one virtual clock answers every time call: it moves only
 // when the program sleeps or waits (`time.sleep`, `task.sleep`, a wait for a timer), so a run takes no time and the same seed gives
 // the same run, bit for bit. Everything else goes to the host underneath.
+//
+// 9.356: every decision of the run (a draw with its answer, a clock read, a sleep, a random read, a call that went to the host with its
+// result) is folded into a 64-bit FNV hash, the trace hash: the same seed gives the same hash, and a test that read the real world
+// (an unowned source) gives another hash the second time. The generator and the order of the draws have a version, `GENERATOR`: a
+// stored seed and a golden hash (`compiler/tests/sim/golden_hashes.txt`) mean the same run only under the same version.
 use pkg.host
 use pkg.interp
-const M32=4294967295
+// The version of the generator and of the order of its draws. Bump it in the same commit as any change that moves a draw (a new
+// draw in the scheduler, another generator, another range): the golden hashes then change and are re-blessed on purpose.
+// Version 1: xorshift32 over the low 32 bits of the seed. Version 2: splitmix64 over the whole 63-bit seed, and the trace hash.
+pub const GENERATOR=2
+const MAX63=9223372036854775807
 // The wall clock a simulated run starts at, in nanoseconds since 1970 (2023-11-14).
 const WALL_START=1700000000000000000
-// The state: the generator's word (xorshift32) and the virtual time in nanoseconds.
+const GAMMA=-7046029254386353131
+const MUL1=-4658895280553007687
+const MUL2=-7723592293110705685
+// FNV-1a over 64 bits: the offset and the prime.
+const FNV_BASIS=-3750763034362895579
+const FNV_PRIME=1099511628211
+// The kinds of entry of the log, mixed into the hash before the values.
+const K_DRAW=1
+const K_CLOCK=2
+const K_WALL=3
+const K_SLEEP=4
+const K_RANDOM=5
+const K_HOST=6
+// The state: the generator's word, the virtual time in nanoseconds, the trace hash and the number of entries.
+fn mix(h:Int,v:Int)->Int{
+(h^v).wrap_mul(FNV_PRIME)
+}
+// The finishing steps of splitmix64 (the shifts are logical: the arithmetic shift is masked).
+fn finish(z0:Int)->Int{
+var z=z0
+z=(z^((z>>30)&17179869183)).wrap_mul(MUL1)
+z=(z^((z>>27)&137438953471)).wrap_mul(MUL2)
+z^((z>>31)&8589934591)
+}
 fn start(seed:Int)->List[Int]{
-var x=((seed&M32)^2463534242)
-for _i in 0..2{
-x=(x*1664525+1013904223)&M32
-}
-if x==0{
-x=1
-}
-// A few draws first: seeds that differ by one start far apart.
-for _i in 0..8{
-x=x^((x<<13)&M32)
-x=x^(x>>17)
-x=x^((x<<5)&M32)
-}
-[x,0]
+// The seed is spread first: seeds that differ by one start far apart, and the 63 bits of a seed are all used.
+[finish(seed.wrap_mul(GAMMA)^2463534242),0,mix(FNV_BASIS,GENERATOR),0]
 }
 // The next number below `n` (0 and no draw for an `n` of 1 or less).
 fn draw(s:List[Int],n:Int)->(List[Int],Int){
 if n<=1{
 return(s,0)
 }
-var x=s[0]
-x=x^((x<<13)&M32)
-x=x^(x>>17)
-x=x^((x<<5)&M32)
-(([x,s[1]]),x%n)
+let x=s[0].wrap_add(GAMMA)
+let k=(finish(x)&MAX63)%n
+(([x,s[1],mix(mix(mix(s[2],K_DRAW),n),k),s[3]+1]),k)
+}
+fn note(s:List[Int],kind:Int,v:Int)->List[Int]{
+[s[0],s[1],mix(mix(s[2],kind),v),s[3]+1]
 }
 fn advance(s:List[Int],nanos:Int)->(List[Int],Int){
 if nanos<=0{
-return(s,0)
+return(note(s,K_SLEEP,0),0)
 }
-([s[0],s[1]+nanos],0)
+(note([s[0],s[1]+nanos,s[2],s[3]],K_SLEEP,nanos),0)
 }
 fn int_of(v:interp.Rv)->Int{
 match v{
@@ -47,20 +68,171 @@ RInt(i)=>i
 _=>0
 }
 }
-/// The host of a simulated run with seed `seed`, over `inner` (the real one: files, standard output, sockets).
-pub fn make(inner:host.Host,seed:Int)->host.Host{
+fn str_of(v:interp.Rv)->Str{
+match v{
+RStr(s)=>s
+_=>""
+}
+}
+// The bytes of a text into the hash.
+fn mix_str(h0:Int,s:Str)->Int{
+var h=mix(h0,s.byte_len())
+for k in 0..s.byte_len(){
+h=mix(h,s.byte_at(k))
+}
+h
+}
+// A value into the hash, all of it (a list of bytes read from a file, a text, a number).
+fn mix_rv(h0:Int,v:interp.Rv)->Int{
+match v{
+RInt(i)=>mix(mix(h0,1),i)
+RBig(i)=>mix(mix(h0,2),i)
+RFloat(f)=>mix(mix(h0,3),f.bits())
+RBool(b)=>mix(mix(h0,4),if b{1}else{0})
+RChar(c)=>mix(mix(h0,5),c)
+RStr(s)=>mix_str(mix(h0,6),s)
+RUnit=>mix(h0,7)
+RAgg(xs)=>{
+var h=mix(mix(h0,8),xs.len())
+for x in xs{
+h=mix_rv(h,x)
+}
+h
+}
+RVariant(t,xs)=>{
+var h=mix(mix(mix(h0,9),t),xs.len())
+for x in xs{
+h=mix_rv(h,x)
+}
+h
+}
+RClosure(_,_)=>mix(h0,10)
+RList(xs)=>{
+var h=mix(mix(h0,11),xs.len())
+for x in xs{
+h=mix_rv(h,x)
+}
+h
+}
+RRange(a,b)=>mix(mix(mix(h0,12),a),b)
+}
+}
+// A value as text for the log (a line of `--trace`): short, no contents of a file or a message.
+fn show_rv(v:interp.Rv)->Str{
+match v{
+RInt(i)=>"{i}"
+RBig(i)=>"{i}"
+RFloat(f)=>"{f}"
+RBool(b)=>"{b}"
+RChar(c)=>"char {c}"
+RStr(s)=>"text of {s.byte_len()} bytes"
+RUnit=>"()"
+RAgg(xs)=>"({xs.map(show_rv).join(", ")})"
+RVariant(t,xs)=>"variant {t}({xs.map(show_rv).join(", ")})"
+RClosure(_,_)=>"closure"
+RList(xs)=>if xs.len()>8{"list of {xs.len()}"}else{"[{xs.map(show_rv).join(", ")}]"}
+RRange(a,b)=>"{a}..{b}"
+}
+}
+fn hex8(n:Int)->Str{
+var t=n.hex()
+while t.byte_len()<8{
+t="0{t}"
+}
+t
+}
+/// A trace hash as 16 hexadecimal digits.
+pub fn hex16(h:Int)->Str{
+"{hex8((h>>32)&4294967295)}{hex8(h&4294967295)}"
+}
+/// A simulated world: the host to run the test with, the state (generator, virtual time, trace hash, entries), the log of the entries (three
+/// numbers each, kept only when asked for) and the names of the host calls in it.
+pub struct World{
+pub host:host.Host
+pub st:Shared[List[Int]]
+pub log:Shared[List[Int]]
+pub names:Shared[Map[Int,Str]]
+}
+/// The trace hash so far.
+pub fn trace_hash(w:World)->Int{
+w.st.read(|s|s[2])
+}
+/// The number of entries so far.
+pub fn entries(w:World)->Int{
+w.st.read(|s|s[3])
+}
+fn describe(kind:Int,a:Int,b:Int,names:Map[Int,Str])->Str{
+if kind==K_DRAW{
+"draw {a} -> {b}"
+}else if kind==K_CLOCK{
+"clock read -> {b} ns"
+}else if kind==K_WALL{
+"wall clock read -> {b} ns after the start"
+}else if kind==K_SLEEP{
+"sleep {a} ns"
+}else if kind==K_RANDOM{
+"random bytes {a}"
+}else{
+"host call {names.get(a).unwrap_or("?")} -> {if b==0{"ok"}else{"result {hex16(b)}"}}"
+}
+}
+/// The log of the run, one text per entry (empty when the world was made with `keep` false).
+pub fn trace_log(w:World)->List[Str]{
+let flat=w.log.read(|l|l)
+let names=w.names.read(|m|m)
+var out:List[Str]=[]
+var i=0
+while i+2<flat.len(){
+out.push(describe(flat[i],flat[i+1],flat[i+2],names))
+i+=3
+}
+out
+}
+/// The world of a simulated run with seed `seed`, over `inner` (the real host: files, standard output, sockets). `keep` keeps the log of the
+/// entries (for `--verify` and `--trace`).
+pub fn make(inner:host.Host,seed:Int,keep:Bool)->World{
 let st=Shared.new(start(seed))
-|name,a|{
+let log:Shared[List[Int]]=Shared.new([])
+let names:Shared[Map[Int,Str]]=Shared.new(Map.new())
+let put=|kind:Int,a:Int,b:Int|{
+let _k=log.modify(|v|{
+var w=v
+w.push(kind)
+w.push(a)
+w.push(b)
+(w,0)
+})
+}
+let h:host.Host=|name,a|{
 match name{
 "task.sys_sim_draw"=>{
 let n=int_of(a[0])
-ok(interp.Rv.RInt(st.modify(|s|draw(s,n))))
+let k=st.modify(|s|draw(s,n))
+if keep and n>1{
+put(K_DRAW,n,k)
 }
-"time.sys_monotonic"|"task.sys_now"|"prof.sys_clock"=>ok(interp.Rv.RInt(st.read(|s|s[1])))
-"time.sys_wall"|"net.sys_wall"=>ok(interp.Rv.RInt(WALL_START+st.read(|s|s[1])))
+ok(interp.Rv.RInt(k))
+}
+"time.sys_monotonic"|"task.sys_now"|"prof.sys_clock"=>{
+let t=st.modify(|s|(note(s,K_CLOCK,s[1]),s[1]))
+if keep{
+put(K_CLOCK,0,t)
+}
+ok(interp.Rv.RInt(t))
+}
+"time.sys_wall"|"net.sys_wall"=>{
+let t=st.modify(|s|(note(s,K_WALL,s[1]),s[1]))
+if keep{
+put(K_WALL,0,t)
+}
+ok(interp.Rv.RInt(WALL_START+t))
+}
 "time.sys_sleep"|"task.sys_pause"=>{
 let n=int_of(a[0])
 let _0=st.modify(|s|advance(s,n))
+if keep{
+put(K_SLEEP,n,0)
+}
 ok(interp.Rv.RUnit)
 }
 "net.sys_random"=>{
@@ -69,9 +241,50 @@ var out:List[interp.Rv]=[]
 for _i in 0..n{
 out.push(interp.Rv.RInt(st.modify(|s|draw(s,256))))
 }
+let _0=st.modify(|s|(note(s,K_RANDOM,n),0))
+if keep{
+put(K_RANDOM,n,0)
+}
 ok(interp.Rv.RList(out))
 }
-_=>inner(name,a)
+"test.take_output"=>inner(name,a)
+_=>{
+let r=inner(name,a)
+// What the real world answered is part of the run: a test that reads a file or a socket and sees another answer the second time
+// is caught. A line printed is counted by its length only (the printed output is compared as text).
+let printing=name=="io.print"or name=="io.write"or name=="io.eprint"
+let code=mix_str(0,name)
+let _0=st.modify(|s|{
+var x=mix(mix(s[2],K_HOST),code)
+if printing{
+x=mix(x,str_of(a[0]).byte_len())
+}else{
+match r{
+ok(v)=>x=mix_rv(mix(x,1),v)
+err(m)=>x=mix_str(mix(x,2),m)
 }
 }
+([s[0],s[1],x,s[3]+1],0)
+})
+if keep{
+let digest=if printing{0}else{
+match r{
+ok(v)=>mix_rv(1,v)
+err(_)=>2
+}
+}
+let _1=names.modify(|m|{
+var t=m
+if not t.contains(code){
+t.insert(code,name)
+}
+(t,0)
+})
+put(K_HOST,code,digest)
+}
+r
+}
+}
+}
+World{host:h,st:st,log:log,names:names}
 }

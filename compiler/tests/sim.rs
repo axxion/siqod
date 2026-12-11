@@ -172,3 +172,166 @@ fn a_loopback_wait_nobody_will_end_is_a_deadlock() {
     assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
     assert_eq!(o.stdout.matches("deadlock: every task is waiting").count(), 2, "{}{}", o.stdout, o.stderr);
 }
+
+// ---- 9.356: the trace hash, `--verify`, the generator version and the 63-bit seed ----
+
+/// The `"hash"` of the one test line `siq test --sim --seed S --json` prints, and the whole output.
+fn hash_of(dir: &PathBuf, file: &str, filter: &str, seed: &str, std: Option<&std::path::Path>) -> (String, String) {
+    let mut args = vec!["test", file, "--sim", "--seed", seed, "--filter", filter, "--json"];
+    let std_s;
+    if let Some(s) = std {
+        std_s = s.to_string_lossy().into_owned();
+        args.push("--std");
+        args.push(&std_s);
+    }
+    let o = siq_in(dir, &args);
+    assert!(o.status == 0 || o.status == 1, "{file} {filter} seed {seed}: {}{}", o.stdout, o.stderr);
+    let at = o.stdout.find("\"hash\":\"").unwrap_or_else(|| panic!("no hash for {file} {filter} seed {seed}:\n{}{}", o.stdout, o.stderr)) + 8;
+    (o.stdout[at..at + 16].to_string(), o.stdout.clone())
+}
+
+/// The lines of `golden_hashes.txt` that do not hold: `FILE|FILTER|SEED|HASH` (FILE from the repository root), after a `generator N` line.
+fn golden_failures(std: Option<&std::path::Path>, bless: bool) -> Vec<String> {
+    let path = trace_dir().join("golden_hashes.txt");
+    let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+    let mut out = vec![];
+    let mut fresh = String::new();
+    for line in text.lines() {
+        if line.starts_with('#') || line.starts_with("generator ") || line.trim().is_empty() {
+            fresh.push_str(line);
+            fresh.push('\n');
+            continue;
+        }
+        let f: Vec<&str> = line.split('|').collect();
+        let (file, filter, seed, want) = (f[0], f[1], f[2], f[3]);
+        let full = root().join(file);
+        let (dir, name) = (full.parent().unwrap().to_path_buf(), full.file_name().unwrap().to_string_lossy().into_owned());
+        let (got, _) = hash_of(&dir, &name, filter, seed, std);
+        if got != want {
+            out.push(format!("{file} `{filter}` seed {seed}: hash {got}, golden {want}"));
+        }
+        fresh.push_str(&format!("{file}|{filter}|{seed}|{got}\n"));
+    }
+    if bless {
+        std::fs::write(&path, fresh).unwrap();
+    }
+    out
+}
+
+#[test]
+fn golden_trace_hashes_hold_until_the_generator_version_changes() {
+    let bless = std::env::var("SIQ_BLESS").as_deref() == Ok("1");
+    let text = std::fs::read_to_string(trace_dir().join("golden_hashes.txt")).unwrap();
+    let version = text.lines().find_map(|l| l.strip_prefix("generator ")).expect("no `generator N` line").trim().to_string();
+    // The version the compiler prints on the replay line of a failure is the one the golden file was made with.
+    let o = sim(&trace_dir(), "trace.sq", &["--seed", "1"]);
+    assert!(o.stdout.contains(&format!("(generator {version}, trace ")), "the golden file is for generator {version}, the compiler says:\n{}", o.stdout);
+    let bad = golden_failures(None, bless);
+    assert!(
+        bless ||
+        bad.is_empty(),
+        "a trace hash moved while the generator is still version {version}:\n{}\n\nIf the draw order or the generator changed on purpose, bump GENERATOR in selfhost/src/simhost.sq, set the `generator` line of golden_hashes.txt to the new number and re-bless with SIQ_BLESS=1 in the same commit; otherwise a seed that failed before no longer replays the same run.",
+        bad.join("\n")
+    );
+}
+
+/// A copy of the library in a scratch directory.
+fn std_copy(tag: &str) -> PathBuf {
+    let to = common::scratch(tag);
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let (f, t) = (e.path(), to.join(e.file_name()));
+            if f.is_dir() {
+                copy(&f, &t);
+            } else {
+                std::fs::copy(&f, &t).unwrap();
+            }
+        }
+    }
+    copy(&root().join("compiler/std"), &to);
+    to
+}
+
+#[test]
+fn a_scheduler_that_draws_once_more_moves_the_golden_hashes() {
+    let std = std_copy("sim-mutant-draw");
+    let file = std.join("task.sq");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let anchor = "skip=sim.draw(eligible)\n";
+    assert!(text.contains(anchor), "the mutant's anchor is gone from task.sq");
+    std::fs::write(&file, text.replacen(anchor, "skip=sim.draw(eligible)\nlet _extra=sim.draw(3)\n", 1)).unwrap();
+    let bad = golden_failures(Some(&std), false);
+    assert!(!bad.is_empty(), "a scheduler with one more draw left every golden hash as it was");
+}
+
+#[test]
+fn verify_is_silent_over_a_thousand_seeds_and_the_programs_of_this_suite() {
+    let dir = examples();
+    for name in ["one worker gets the job (one step)", "save keeps trying"] {
+        let o = sim(&dir, "race.sq", &["--filter", name, "--sim-runs", "1000", "--verify"]);
+        assert_eq!(o.status, 0, "{name}:\n{}{}", o.stdout, o.stderr);
+        assert!(o.stdout.contains("(1000 seeds,") && o.stdout.contains(", trace "), "{}", o.stdout);
+    }
+    // These tests fail by design (the message shows the run): a run that is the same twice fails with its assertion, never with a word about
+    // reproducibility.
+    for file in ["trace.sq", "threads.sq", "loopback.sq"] {
+        for seed in ["1", "2", "3", "4"] {
+            let o = sim(&trace_dir(), file, &["--seed", seed, "--verify"]);
+            assert!(!o.stdout.contains("not reproducible"), "{file} seed {seed}:\n{}", o.stdout);
+            assert!(o.stdout.contains("assertion failed") || o.status == 0, "{file} seed {seed}:\n{}{}", o.stdout, o.stderr);
+        }
+    }
+}
+
+/// A program in a scratch directory with a test that reads a file the seed does not own and writes it again (a counter on the real disk).
+fn leaky_dir() -> PathBuf {
+    let dir = common::program(
+        "leak.sq",
+        "use std.fs\ntest \"counter on the real disk\"{\nvar n=0\nmatch fs.read_text(\"counter.txt\"){\nok(t)=>n=t.trim().parse_int().unwrap_or(0)\nerr(_)=>{}\n}\nlet _w=fs.write_text(\"counter.txt\",\"{n+1}\")\nassert true\n}\n\
+         test \"reads a file\"{\nlet t=fs.read_text(\"secret.txt\")\nassert t.is_ok()\n}\n",
+    );
+    std::fs::write(dir.join("secret.txt"), "hunter2-the-contents").unwrap();
+    dir
+}
+
+#[test]
+fn a_test_that_reads_the_real_world_is_caught_by_verify_within_ten_seeds() {
+    let dir = leaky_dir();
+    let o = sim(&dir, "leak.sq", &["--filter", "counter", "--verify", "--sim-runs", "10"]);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("not reproducible") && o.stdout.contains("fs.sys_read"), "{}", o.stdout);
+    let seed: u32 = o.stdout.split("simulated with seed ").nth(1).unwrap().split(':').next().unwrap().parse().unwrap();
+    assert!(seed <= 10, "{}", o.stdout);
+    // Without --verify the second run never happens and the leak goes unseen: that is what the flag is for.
+    let _ = std::fs::remove_file(dir.join("counter.txt"));
+    let o = sim(&dir, "leak.sq", &["--filter", "counter", "--sim-runs", "10"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+}
+
+#[test]
+fn a_seed_is_63_bits_wide_and_the_trace_file_lists_the_decisions() {
+    let dir = trace_dir();
+    // Seeds that were one run when only 32 bits counted are two now.
+    let (a, _) = hash_of(&dir, "trace.sq", "trace", "1", None);
+    let (b, _) = hash_of(&dir, "trace.sq", "trace", &(1u64 + (1 << 32)).to_string(), None);
+    assert_ne!(a, b, "seeds 1 and 1 + 2^32 are one run");
+    let (c, _) = hash_of(&dir, "trace.sq", "trace", "9223372036854775807", None);
+    assert_ne!(a, c);
+    // A seed above 63 bits is refused with the same message as any bad number.
+    let o = sim(&dir, "trace.sq", &["--seed", "9223372036854775808"]);
+    assert_eq!(o.status, 2, "{}{}", o.stdout, o.stderr);
+    // `--trace` writes one entry a line under a header with the generator and the hash, the same on two runs.
+    let scratch = common::scratch("sim-trace");
+    let (t1, t2) = (scratch.join("a.txt"), scratch.join("b.txt"));
+    for t in [&t1, &t2] {
+        let o = sim(&dir, "trace.sq", &["--seed", "3", "--filter", "trace", "--trace", &t.to_string_lossy()]);
+        assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    }
+    let (x, y) = (std::fs::read_to_string(&t1).unwrap(), std::fs::read_to_string(&t2).unwrap());
+    assert_eq!(x, y);
+    let (hash, _) = hash_of(&dir, "trace.sq", "trace", "3", None);
+    assert!(x.starts_with("# test \"trace\" seed 3 generator ") && x.lines().next().unwrap().contains(&format!("trace {hash} entries ")), "{}", x.lines().next().unwrap());
+    assert!(x.lines().any(|l| l.starts_with("draw ")) && x.lines().any(|l| l.starts_with("sleep ")), "{x}");
+}

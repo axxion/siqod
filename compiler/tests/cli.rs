@@ -172,11 +172,17 @@ fn run_runs_a_package_directory() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The times a test run reports differ from run to run: `(12 us)` and `"micros":12` become `T`.
+/// The times a test run reports differ from run to run: `(12 us)` and `"micros":12` become `T` (the trace hash of a `--sim` line stays).
 fn without_times(s: &str) -> String {
     let mut out = String::new();
     for line in s.lines() {
         let mut l = line.to_string();
+        // `--sim` adds the trace hash after the time: `(100 seeds, 12 us, trace 3fa9c1d27be04e55)`; the time is masked, the hash is kept.
+        let mut hash = String::new();
+        if let Some(p) = l.rfind(" us, trace ") {
+            hash = l[p + 3..].to_string();
+            l = format!("{} us)", &l[..p]);
+        }
         if l.ends_with(" us)")
             && let Some(open) = l.rfind('(')
         {
@@ -184,6 +190,9 @@ fn without_times(s: &str) -> String {
             let (cases, _) = inner.rsplit_once(", ").map_or(("", inner), |(c, t)| (c, t));
             let head = if inner.contains(", ") { format!("{cases}, ") } else { String::new() };
             l = format!("{}({head}T us)", &l[..open]);
+        }
+        if !hash.is_empty() {
+            l = format!("{}{hash}", &l[..l.len() - 1]);
         }
         let mut from = 0;
         while let Some(found) = l[from..].find("\"micros\":") {

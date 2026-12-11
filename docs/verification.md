@@ -160,6 +160,22 @@ A finding of the first run: tasks that `task.sleep` for times 1 ms apart wake in
 
 Run it: `SIQ=PATH/siq cargo test --release --test determinism` (about 2 minutes on one Windows machine; the interpreter, native and wasm parts), and `SIQ_DET_LINUX=1` adds the WSL part (about 6 minutes more, because every program is built for Linux and run five times).
 
+## `--sim` run twice and the trace hash (9.356, `compiler/tests/sim.rs`)
+
+`siq test --sim` prints a 64-bit trace hash on every line of a simulated test (the hash of the seed given or failing; for a sweep the chain of all of them; `"hash"` in `--json`) and on the replay line, with the generator version: `run it again with siq test --sim --seed 20 (generator 2, trace 3fa9c1d27be04e55)`. The hash folds in every decision of the run in order: each draw with its bound and answer (`sim.draw`: the scheduler, latency, every fault), each clock read, each virtual sleep, each random read, and each call that went to the host with its answer (a file read from a real disk, when allowed, is in it by content; a line printed by its length only; the captured text is compared as text). `--verify` runs every seed a second time in a second interpreter (made once for the file and reset between runs: a runner costs 2 to 3 ms, and one for each seed cost more than the runs) and compares the hashes, the number of entries, the printed text and the verdict; a difference prints the number of the first entry that differs, both entries and both hashes. `--trace FILE` writes the log, one entry a line. What the audit cannot see: state inside the interpreter that two runs of the same seed make alike (both interpreters ran the same earlier seeds), and anything the test reads that does not pass through a host call (in the interpreter every read of a clock, a random source, a file, a socket or the environment is a host call).
+
+| Check | Result |
+|---|---|
+| `--verify` over 1,000 seeds of `race.sq` "one step" and "save keeps trying", and seeds 1 to 4 of `trace.sq`, `threads.sq`, `loopback.sq` | silent (no difference) |
+| a test that keeps a counter in a real file (`--verify`) | caught on seed 1: `not reproducible: entry 1 is host call fs.sys_read ...` |
+| the same without `--verify` | passes all 10 seeds: the leak is invisible to a single run |
+| a scheduler that draws once more (`skip=sim.draw(eligible)` followed by another `sim.draw`, in a copy of the library) | the golden hashes move (`compiler/tests/sim/golden_hashes.txt` holds 12: 4 seeds of `trace.sq`, one of them 2^62 + 1, 4 of `loopback.sq`, 4 of `race.sq`; the test needs one to move) |
+| the 12 golden hashes on Linux x86-64 (a `siq` built with `--target linux`, run in WSL) | the same 12 hashes as on Windows, and `--verify` silent on `trace.sq` seed 7 |
+| seeds 1 and 1 + 2^32 | two runs (one when the generator kept 32 bits); 2^63 - 1 is a seed; 2^63 is refused |
+| cost of `--verify`, 2,000 seeds of `race.sq` "one step", this machine (the compile of about 0.5 s not counted) | 1.3 to 1.9 times the time of the plain run (three measurements of 2,000 seeds each, on a machine shared with other work: compile 0.5 s, plain 0.8 to 1.3 s, with `--verify` 1.3 to 1.7 s) |
+
+The golden hashes are the contract that a stored seed means the same run: they may change only with `GENERATOR` in `selfhost/src/simhost.sq` bumped in the same commit (the test says so). Version 1 was xorshift32 over the low 32 bits of the seed; version 2 is splitmix64 over all 63 bits, and the hash itself is new.
+
 ## Cross-platform sweep (2026-12-11)
 
 Many changes had been verified on Windows only or on part of the suites, so every test binary of `compiler/tests` (142) was run one at a time (`cargo test --release --no-fail-fast --test NAME`, the compiler named by `SIQ`) on the tree of commit f9575511, on three systems: Windows 11 x86-64, Linux x86-64 (Ubuntu 24.04 in WSL, GNU binutils 2.42, node 18) and macOS 27 on Apple Silicon (shared machine, default `kern.ipc.somaxconn` of 128 and 256 open files per process, node 26). On each system the compiler was built by `bootstrap/bootstrap.sh` (`bootstrap.ps1`) from the pinned seed of 557ed90 (the macOS seed file checked against `bootstrap/seeds.sha256`): stage 2 equals stage 3 everywhere. A suite that failed was run again alone, then the cause was read. The first run on Linux and macOS used the tree unchanged; Windows ran after the fixes below, and the three suites that are red on all systems were also run on Windows before the fixes as the control.

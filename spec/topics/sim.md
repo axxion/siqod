@@ -40,19 +40,23 @@ siq test --sim                 # each test with seeds 1 to 100
 siq test --sim --sim-runs 1000 # seeds 1 to 1000
 siq test --sim --seed 20       # exactly seed 20 (what a failure prints)
 siq test --sim --filter claim  # as usual, only some tests
+siq test --sim --verify        # every seed twice, in a second interpreter: the two must agree
+siq test --sim --seed 20 --trace run.txt   # the decisions of the run, one entry a line, for a diff
 ```
 
-A test passes when it passes with every seed (`ok  f.sq "name" (100 seeds, 27010 us)`); the first seed that fails ends it:
+A test passes when it passes with every seed (`ok  f.sq "name" (100 seeds, 27010 us, trace 3fa9c1d27be04e55)`); the first seed that fails ends it:
 
 ```
 FAIL  race.sq "one worker gets the job (look, then write)": assertion failed: race(claim).len() == 1
   left: 2
   right: 1
   at race.sq:71:1
-  simulated with seed 20: run it again with `siq test --sim --seed 20`
+  simulated with seed 20: run it again with `siq test --sim --seed 20` (generator 2, trace 3fa9c1d27be04e55)
 ```
 
-`--json` adds `"sim": N` (seeds run) and `"seed": S` (the failing one). Put the seed in the test as a regression when the bug is fixed: `siq test --sim --seed 20` in the build script, or the shape of the failure as a plain test. A run under a seed starts from nothing (clock at zero, the generator from the seed, a new scheduler): the same seed gives the same run with any other test, `--filter` or order; it does not depend on the machine.
+`--json` adds `"sim": N` (seeds run), `"seed": S` (the failing one) and `"hash"`. A seed is a number from 0 to 2^63-1 and all its bits count.
+
+**The trace hash.** Every decision of a run (each draw with its bound and answer, each clock read, each virtual sleep, each call that went to the host with its answer) goes into a 64-bit FNV hash, printed on every line of a simulated test (the one of the seed given or failing; for a sweep, of all seeds). The same seed gives the same hash. `--verify` runs each seed a second time in a second interpreter and compares the hashes and the printed text; a difference names the first entry that differs and both of its values, and means something outside the seed (a real clock, a real random source, a file or a socket, a state that outlives the test) decided part of the run. The generator has a version (printed with the hash); a seed names the same run only under the same version, within one build of `siq`. Nothing promises a seed across versions of the compiler: keep a failure as a test of its own. Put the seed in the test as a regression when the bug is fixed: `siq test --sim --seed 20` in the build script, or the shape of the failure as a plain test. A run under a seed starts from nothing (clock at zero, the generator from the seed, a new scheduler): the same seed gives the same run with any other test, `--filter` or order; it does not depend on the machine.
 
 The example `examples/sim/race.sq`: two workers claim a job (look, wait for the store, write); `siq test` passes, `siq test --sim` finds the seed on which both write, and the version that checks and writes in one step passes every seed. A file written and read back without a retry fails on a seed too.
 
@@ -61,6 +65,6 @@ The example `examples/sim/race.sq`: two workers claim a job (look, wait for the 
 - Only `test` blocks are simulated. `prop` and `fuzz` blocks run once as before (they have their own seeds).
 - `--sim` runs on the interpreter, on one thread (`--jobs` and `SIQ_THREADS` change nothing; `par_map`, `par_filter`, `par_reduce` and `task.pool` run their parts on it in the seed's order), and does not go with `--changed` or `--coverage`. Programs built natively or for wasm are never simulated: `sim.active()` is false there.
 - A test must not depend on what the seed leaves open: an assertion of the exact order of tasks that nothing orders is a bug the simulation will find, as is a retry loop that gives up after one try.
-- Not simulated yet: real threads of a built program (`SIQ_THREADS`), `std.http` over real sockets, `proc`, `env`, UDP between tasks, clock skew between nodes; `siq test --sim` natively.
+- Not simulated yet: real threads of a built program (`SIQ_THREADS`), `std.http` over real sockets, `proc`, `env`, UDP between tasks, clock skew between nodes `siq test --sim` natively.
 
 See also: `siq topic testing` (`test`, `prop`, `with fs = ...`), `siq topic tasks` (tasks, channels, `select`), `siq topic net`.

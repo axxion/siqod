@@ -64,18 +64,18 @@ fn first_difference(a: &Obs, b: &Obs) -> String {
     "equal".to_string()
 }
 
-/// The `(N seeds, M us)` timing of a `siq test` line, which moves from run to run, replaced by a fixed text; `prefix` (the directory
-/// of the program) is dropped.
+/// The `(N seeds, M us` timing of a `siq test` line, which moves from run to run, replaced by a fixed text (the trace hash after it stays: it
+/// is the same on every run); `prefix` (the directory of the program) is dropped.
 fn mask(text: &str, prefix: &str) -> String {
     let mut out = String::new();
     for line in text.lines() {
-        let mut l = line.replace(prefix, "").replace(&prefix.replace('\\', "/"), "");
-        if let Some(a) = l.rfind(" us)") {
-            if let Some(b) = l[..a].rfind(" seeds, ") {
-                if let Some(p) = l[..b].rfind('(') {
-                    if l[p + 1..b].chars().all(|c| c.is_ascii_digit()) && l[b + 8..a].chars().all(|c| c.is_ascii_digit()) {
-                        l = format!("{}(N seeds, M us){}", &l[..p], &l[a + 4..]);
-                    }
+        let mut l = line.replace(prefix, "").replace(&prefix.replace(char::from(92u8), "/"), "");
+        if let Some(b) = l.find(" seeds, ") {
+            if let Some(p) = l[..b].rfind('(') {
+                let rest = l[b + 8..].to_string();
+                let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+                if l[p + 1..b].chars().all(|c| c.is_ascii_digit()) && digits > 0 && rest[digits..].starts_with(" us") {
+                    l = format!("{}(N seeds, M us{}", &l[..p], &rest[digits + 3..]);
                 }
             }
         }
