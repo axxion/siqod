@@ -64,4 +64,8 @@ Not here: see [SECURITY.md](SECURITY.md). Please follow the [Code of Conduct](CO
 
 ## License
 
-By contributing you agree that your work is licensed as the project is: (Apache-2.0 WITH LLVM-exception) OR MIT, at the user's option.
+There is no contributor licence agreement (CLA). By contributing you agree that your work is licensed as the project is: (Apache-2.0 WITH LLVM-exception) OR MIT, at the user's option. Contributions to `spec/`, `corpus/` and `examples/` are dedicated to the public domain the same way as the rest of those folders, under CC0-1.0 (see `COPYING.md` in each); everything else is under the repository licence.
+
+Sign your commits off with a `Signed-off-by:` line (`git commit -s`), which certifies the [Developer Certificate of Origin 1.1](https://developercertificate.org/). It is encouraged now and required once there is an outside contributor.
+
+Contributions made with an AI assistant are allowed. The submitter answers for them: for the licence, for the sign-off and for the correctness, and the same tests and review apply.

@@ -61,3 +61,37 @@ fn license_ends_with_the_llvm_exception() {
     assert!(head.ends_with(b"\n\n"), "a blank line must separate the Apache text from the exception");
     assert_eq!(license.windows(copy.len()).filter(|w| *w == &copy[..]).count(), 1, "the exception text is present twice");
 }
+
+const CC0: &str = "CC0-1.0";
+const CC0_URL: &str = "https://creativecommons.org/publicdomain/zero/1.0/";
+const DEDICATED: [&str; 3] = ["spec", "corpus", "examples"];
+
+#[test]
+fn cc0_notice_in_each_dedicated_folder() {
+    for d in DEDICATED {
+        let text = read(&format!("{d}/COPYING.md"));
+        assert!(text.contains(CC0), "{d}/COPYING.md does not name {CC0}");
+        assert!(text.contains(CC0_URL), "{d}/COPYING.md does not give the legal code URL");
+        assert!(text.contains(EXPRESSION), "{d}/COPYING.md does not name the licence of the excluded files");
+        assert!(text.contains("NOTICE"), "{d}/COPYING.md does not point to the excluded files");
+        assert!(text.contains("not dedicated"), "{d}/COPYING.md does not say that the compiler is not dedicated");
+        assert_eq!(text.matches("Apache-2.0").count(), text.matches(EXPRESSION).count(), "{d}/COPYING.md: another form of the Apache-2.0 name");
+    }
+    for rel in ["README.md", "NOTICE", "CONTRIBUTING.md"] {
+        assert!(read(rel).contains(CC0), "{rel} does not mention {CC0}");
+    }
+    let contributing = read("CONTRIBUTING.md");
+    assert!(contributing.contains("Signed-off-by") && contributing.contains("https://developercertificate.org/"));
+}
+
+#[test]
+fn spdx_ids_with_cc0_are_valid() {
+    const ALL: [&str; 4] = ["Apache-2.0", "LLVM-exception", "MIT", "CC0-1.0"];
+    // Every SPDX-looking name in the licence files is one of the identifiers the repository uses.
+    for rel in ["README.md", "NOTICE", "CONTRIBUTING.md", "spec/COPYING.md", "corpus/COPYING.md", "examples/COPYING.md"] {
+        for w in read(rel).split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '.')) {
+            let looks = w.starts_with("CC0-") || w.starts_with("Apache-") || w.starts_with("LLVM-");
+            assert!(!looks || ALL.contains(&w), "{rel}: `{w}` is not an SPDX identifier of this repository");
+        }
+    }
+}
