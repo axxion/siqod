@@ -62,6 +62,11 @@ fn the_light_shader_agrees_on_the_cpu_path_gpu_soft_and_a_vulkan_device() {
         assert!(out.lines().any(|l| l.starts_with(&format!("soft vs cpu {scene}:"))), "{scene} missing: {out}");
     }
     assert!(out.contains("soft ok\n"), "{out}");
+    // C40: 1, 16, 17, 64, 256 and 300 lights, lights on tile borders, radius 0, overlapping: the shader (tiles of 32 by 32 pixels) against the CPU path, which has none
+    for scene in ["lamps 0", "lamps 1", "lamps 16", "lamps 17", "lamps 64", "lamps 256", "lamps 300 (256 lit)", "lamp 17 only", "lamps on tile borders", "lamps odd (radius 0, partly off the frame)", "lamps 30 on one place", "lamps 40 no shadows"] {
+        assert!(out.lines().any(|l| l.starts_with(&format!("soft vs cpu {scene}:"))), "{scene} missing: {out}");
+    }
+    assert!(out.contains("lamps ok\n") && !out.contains("FAILED"), "{out}");
     if out.contains("skip: ") {
         eprintln!("skipped the device half: {}", out.lines().find(|l| l.starts_with("skip: ")).unwrap());
     } else {
@@ -74,6 +79,7 @@ fn the_light_shader_agrees_on_the_cpu_path_gpu_soft_and_a_vulkan_device() {
         assert!(out.lines().any(|l| l == "render_images: a mat image never written reads as zeros: 0 bytes differ"), "blank mat missing: {out}");
         assert!(out.lines().any(|l| l.starts_with("1920x1080 noon shadows: render_images ")), "1080p time missing: {out}");
         assert!(out.contains("images ok\n"), "{out}");
+        assert!(out.contains("lamps device ok\n") && out.lines().any(|l| l.starts_with("vulkan vs soft lamps 256:")) && out.lines().any(|l| l.starts_with("1920x1080 scale 48.0 64 lights:")), "lamps on the device missing: {out}");
         eprintln!("{}", out.lines().filter(|l| l.starts_with("device: ") || l.starts_with("vulkan vs soft") || l.starts_with("1280x720") || l.starts_with("1920x1080") || l.starts_with("render_images")).collect::<Vec<_>>().join("\n"));
     }
     let _ = std::fs::remove_dir_all(&dir);

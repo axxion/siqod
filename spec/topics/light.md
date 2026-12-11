@@ -50,7 +50,7 @@ zoom 2 gives 96 by 64: 6144 pixels
 
 ```
 scene     light.Scene.new(hour) (clear, pixel look, default palette, zoom 1)   .at_hour(h)   .at_time(seconds) (flicker, clouds, rain and sparkle move with it)   .with_sun(s)
-          .with_weather(w)   .add(point) (up to 16)   .clear_points()   .with_look(art.pixel(palette) | art.gouache() | art.flat())   .with_ground([ids])   .with_zoom(n)
+          .with_weather(w)   .add(point) (up to 256; the first 16 cast shadows)   .clear_points()   .with_look(art.pixel(palette) | art.gouache() | art.flat())   .with_ground([ids])   .with_zoom(n)
           .with_shadows(steps, soft, bias)   .with_seed(n)   .with_exposure(k)   .with_checker(on) (opt-in cheaper look, see `docs/performance.md`)
           fields: sun points weather look steps soft bias dist thick point_steps ground zoom seed exposure checker
 sun       light.sun(hour) -> light.Sun { dir (toward the sun, world axes), color (with its strength), sky (the shade's light), horizon (fog), elevation 0..1, moon }

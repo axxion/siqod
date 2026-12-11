@@ -15,8 +15,9 @@ use std.sprite
 // ---- the shader ----
 // The slots (vec4) of the buffer at binding 0, `params` writes them: 0 (w, h, scale, exposure); 1 (target xyz, sun on); 2 (right xyz, lamps); 3 (up xyz, fog); 4 (toward xyz);
 // 5 (sun direction); 6 (sun colour); 7 (ambient); 8 (horizon); 9 (sun shadow steps, soft, bias, thick); 10 (the sun's ray: screen x, y, depth, length); 11 (point shadow steps);
-// 12 (snow, wet, rain, cloud); 13 (wind, time, seed, sparkle); 14 (rain's sky level); 16 + 2 k and 17 + 2 k the lamp k: (place, radius squared) and (colour, falloff);
-// from 48 on 64 slots of 4 flags: which ids are ground. Textures at 1 albedo, 2 normal, 3 depth (two bytes), 4 ao, sky, emissive and id; 5 the lattice of the noise (64 by 64
+// 12 (snow, wet, rain, cloud); 13 (wind, time, seed, sparkle); 14 (rain's sky level, the tiles' first float, tiles in a row, the lists' first float); 112 to 115 the brush and the palette;
+// 116 + 2 k and 117 + 2 k the lamp k (up to 256): (place, radius squared) and (colour, falloff); from 48 on 64 slots of 4 flags: which ids are ground; after the last lamp the tiles (C40),
+// one float pair (first entry, count; -1: every lamp) for each 32 by 32 tile and then the lists of lamp numbers, one float each. Textures at 1 albedo, 2 normal, 3 depth (two bytes), 4 ao, sky, emissive and id; 5 the lattice of the noise (64 by 64
 // floats), 6 the noise planes (half floats: the shadow jitter, the ragged edge of snow, the sparkle of snow in the sun), 7 the rain's table (one row of floats).
 @shader
 fn clampf(x:F32,lo:F32,hi:F32)->F32{
@@ -429,8 +430,24 @@ var pg=0.0
 var pb=0.0
 let nlamps=rt.w.to[Int]()
 let psteps=b.vec4(0,0,11).x.to[Int]()
-for k in 0..nlamps{
-let la=b.vec4(0,0,16+2*k)
+// C40: the lamps that can reach this pixel are the list of its 32 by 32 tile (a tile that holds no list, count -1, tries every lamp)
+let tl=b.vec4(0,0,14)
+var cnt=nlamps
+var lbase=0
+var listed=false
+if tl.y>0.5{
+let ts=b.vec4(0,0,11).y.to[Int]()
+let hb=tl.y.to[Int]()+2*((y/ts)*tl.z.to[Int]()+x/ts)
+let hc=b.f32(0,0,hb+1)
+if hc>=0.0{
+cnt=hc.to[Int]()
+lbase=tl.w.to[Int]()+b.f32(0,0,hb).to[Int]()
+listed=true
+}
+}
+for i in 0..cnt{
+let k=if listed{b.f32(0,0,lbase+i).to[Int]()}else{i}
+let la=b.vec4(0,0,116+2*k)
 let dx=la.x-wx
 let dy=la.y-wy
 let dzz=la.z-wz
@@ -440,10 +457,10 @@ let d=d2.sqrt()
 if d>=0.001{
 let ndl=(nx*dx+ny*dy+nz*dzz)/d
 if ndl>0.0{
-let lb=b.vec4(0,0,17+2*k)
+let lb=b.vec4(0,0,117+2*k)
 let fa=1.0-d2/la.w
 var att=fa*fa/(1.0+lb.w*d2)*ndl
-if psteps>0 and att>0.004{
+if psteps>0 and k<16 and att>0.004{
 let sx=(dx*rt.x+dy*rt.y+dzz*rt.z)*p0.z
 let sy=-(dx*up.x+dy*up.y+dzz*up.z)*p0.z
 let sz=dx*tw.x+dy*tw.y+dzz*tw.z
@@ -670,7 +687,7 @@ gpu.color(gpu.v4(r,g,bl,1.0))
 fn fl(x:Float)->F32{
 x.to[F32]()
 }
-fn put(mut o:List[F32],slot:Int,a:F32,b:F32,c:F32,d:F32){
+fn put(mut o:Buf[F32],slot:Int,a:F32,b:F32,c:F32,d:F32){
 o[slot*4]=a
 o[slot*4+1]=b
 o[slot*4+2]=c
@@ -681,10 +698,15 @@ fn slots()->Int{
 }
 /// The numbers the shader reads for `sc` seen by `cam` (the formulas of `light.prepare`): `lightgpu.slots()` vec4 as floats.
 pub fn params(w:Int,h:Int,cam:art.Camera,sc:light.Scene)->List[F32]{
+let b=lightgpu.params_buf(w,h,cam,sc)
 var o:List[F32]=[]
-for _i in 0..lightgpu.slots()*4{
-o.push(0.0)
+for i in 0..b.len(){
+o.push(b[i])
 }
+o
+}
+/// `params` as a buffer of floats (`to_bytes` of it is what the card is given): the head, the lamps and, from `tile_min()` lamps on, the tiles.
+pub fn params_buf(w:Int,h:Int,cam:art.Camera,sc:light.Scene)->Buf[F32]{
 let s=sc.sun
 let ex=sc.exposure
 let wth=sc.weather
@@ -694,21 +716,57 @@ let dayk=vec.smoothstep(0.0,0.3,s.elevation)
 let dark=(1.0-0.3*wth.cloud)*(1.0+0.9*ovc*dayk)
 let sun_on=s.color.x+s.color.y+s.color.z>0.001
 var nl=0
+let cap=if sc.points.len()<light.max_lamps(){sc.points.len()}else{light.max_lamps()}
+var lamps:Buf[F32]=Buf.new(cap*8)
+var px:Buf[Float]=Buf.new(cap)
+var py:Buf[Float]=Buf.new(cap)
+var pr:Buf[Float]=Buf.new(cap)
 for p in sc.points{
-if nl>=16{
+if nl>=cap{
 break
 }
 let k=p.intensity*p.level(sc.time)*ex
-let b=(16+2*nl)*4
-o[b]=lightgpu.fl(p.x)
-o[b+1]=lightgpu.fl(p.y)
-o[b+2]=lightgpu.fl(p.z)
-o[b+3]=lightgpu.fl(p.radius*p.radius)
-o[b+4]=lightgpu.fl(p.color.x*k)
-o[b+5]=lightgpu.fl(p.color.y*k)
-o[b+6]=lightgpu.fl(p.color.z*k)
-o[b+7]=lightgpu.fl(p.falloff)
+let lo=nl*8
+lamps[lo]=lightgpu.fl(p.x)
+lamps[lo+1]=lightgpu.fl(p.y)
+lamps[lo+2]=lightgpu.fl(p.z)
+lamps[lo+3]=lightgpu.fl(p.radius*p.radius)
+lamps[lo+4]=lightgpu.fl(p.color.x*k)
+lamps[lo+5]=lightgpu.fl(p.color.y*k)
+lamps[lo+6]=lightgpu.fl(p.color.z*k)
+lamps[lo+7]=lightgpu.fl(p.falloff)
+// where the lamp is on the screen (art pixels) and how far it reaches there: orthographic, so a pixel the lamp reaches is within `radius * scale` of it
+let dx=p.x-cam.target.x
+let dy=p.y-cam.target.y
+let dz=p.z-cam.target.z
+px[nl]=w.to[Float]()*0.5+(dx*cam.right.x+dy*cam.right.y+dz*cam.right.z)*cam.scale
+py[nl]=h.to[Float]()*0.5-(dx*cam.up.x+dy*cam.up.y+dz*cam.up.z)*cam.scale
+pr[nl]=if p.radius>0.0{p.radius*cam.scale}else{-1.0}
 nl+=1
+}
+// the tiles' counts, to know how long the buffer is
+let tiled=nl>=lightgpu.tile_min()
+let nt=lightgpu.tile_n(w,h)
+var cnt:Buf[Int]=Buf.new(if tiled{nt}else{0})
+var cur:Buf[Int]=Buf.new(if tiled{nt}else{0})
+var used=0
+if tiled{
+var o0:Buf[F32]=Buf.new(0)
+let room=lightgpu.tile_room(w,h)
+lightgpu.bin(w,h,px,py,pr,mut cnt,mut cur,mut o0,0,false)
+for t in 0..nt{
+if used+cnt[t]<=room{
+cur[t]=used
+used+=cnt[t]
+}else{
+cur[t]=-1
+}
+}
+}
+let head=lightgpu.slots()*4+8*nl
+var o:Buf[F32]=Buf.new(if tiled{head+2*nt+used}else{head})
+for i in 0..nl*8{
+o[lightgpu.slots()*4+i]=lamps[i]
 }
 // the sun's ray on the screen
 let sx=s.dir.x*cam.right.x+s.dir.y*cam.right.y+s.dir.z*cam.right.z
@@ -746,9 +804,104 @@ lightgpu.put(mut o,115,sc.look.palette.rgb.len().to[F32](),0.0,0.0,0.0)
 for id in sc.ground{
 o[(48*4)+(id&255)]=1.0
 }
+if tiled{
+let tw=lightgpu.tile_w(w)
+o[14*4+1]=head.to[F32]()
+o[14*4+2]=tw.to[F32]()
+o[14*4+3]=(head+2*nt).to[F32]()
+o[11*4+1]=lightgpu.tile_size().to[F32]()
+for t in 0..nt{
+o[head+2*t]=if cur[t]>=0{cur[t].to[F32]()}else{0.0}
+o[head+2*t+1]=if cur[t]>=0{cnt[t].to[F32]()}else{-1.0}
+}
+lightgpu.bin(w,h,px,py,pr,mut cnt,mut cur,mut o,head+2*nt,true)
+}
 o
 }
-
+// The tiles: squares of `tile_size()` art pixels (the shader reads the size from the scene buffer), `tile_w(w)` in a row.
+fn tile_size()->Int{
+32
+}
+fn tile_w(w:Int)->Int{
+(w+lightgpu.tile_size()-1)/lightgpu.tile_size()
+}
+fn tile_n(w:Int,h:Int)->Int{
+lightgpu.tile_w(w)*((h+lightgpu.tile_size()-1)/lightgpu.tile_size())
+}
+// The room for the lists: 64 lamps a tile and 4096; what does not fit is a tile of count -1, which tries every lamp.
+fn tile_room(w:Int,h:Int)->Int{
+64*lightgpu.tile_n(w,h)+4096
+}
+/// The bytes of the scene buffer of a frame of `w` by `h`: the head, 256 lamps, a pair of floats for each tile and the room for the lists.
+pub fn buffer_size(w:Int,h:Int)->Int{
+((lightgpu.slots()+2*light.max_lamps())*4+lightgpu.tile_n(w,h)*2+lightgpu.tile_room(w,h))*4
+}
+// From how many lamps a pixel reads the list of its tile (measured: with one or two lamps the loop over all is as fast).
+fn tile_min()->Int{
+3
+}
+// C40: the tiles each lamp touches. A lamp is in the list of the tiles that its circle on the screen, a pixel wider, touches (a lamp of radius 0, `pr` -1, reaches nothing); the lists hold the lamps in the
+// order they were added, so the sum a pixel makes is the one of the loop over all of them. Counted into `cnt` (`fill` false), or written into `o` from `lbase` on, each tile at its cursor `cur`.
+fn bin(w:Int,h:Int,px:Buf[Float],py:Buf[Float],pr:Buf[Float],mut cnt:Buf[Int],mut cur:Buf[Int],mut o:Buf[F32],lbase:Int,fill:Bool){
+let ts=lightgpu.tile_size()
+let tf=ts.to[Float]()
+let tw=lightgpu.tile_w(w)
+let th=(h+ts-1)/ts
+for k in 0..px.len(){
+let r=pr[k]
+if r<0.0{
+continue
+}
+var x0=((px[k]-r-1.0)/tf).floor().to[Int]()
+var x1=((px[k]+r+1.0)/tf).floor().to[Int]()
+var y0=((py[k]-r-1.0)/tf).floor().to[Int]()
+var y1=((py[k]+r+1.0)/tf).floor().to[Int]()
+if x0<0{
+x0=0
+}
+if y0<0{
+y0=0
+}
+if x1>tw-1{
+x1=tw-1
+}
+if y1>th-1{
+y1=th-1
+}
+let r2=r*r
+let kf=k.to[F32]()
+for ty in y0..y1+1{
+let ry=(ty*ts).to[Float]()-1.0
+var dy=0.0
+if py[k]<ry{
+dy=ry-py[k]
+}else if py[k]>ry+tf+2.0{
+dy=py[k]-ry-tf-2.0
+}
+let dy2=dy*dy
+for tx in x0..x1+1{
+// the nearest point of the tile, a pixel wider on each side, to the lamp
+let rx=(tx*ts).to[Float]()-1.0
+var dx=0.0
+if px[k]<rx{
+dx=rx-px[k]
+}else if px[k]>rx+tf+2.0{
+dx=px[k]-rx-tf-2.0
+}
+if dx*dx+dy2>r2{
+continue
+}
+let t=ty*tw+tx
+if not fill{
+cnt[t]+=1
+}else if cur[t]>=0{
+o[lbase+cur[t]]=kf
+cur[t]+=1
+}
+}
+}
+}
+}
 // ---- tables built from the integer hash of `std.light`, so that a pixel gets the numbers the CPU path gives it ----
 // A 31-bit hash of two integers (the same as `light`'s).
 fn ihash(x:Int,y:Int)->Int{
@@ -1027,7 +1180,7 @@ let rai=dev.create_texture(lightgpu.rain_w(w,h),1,gpu.Format.Rgba32F,tex,"rain")
 let tab=dev.create_texture(1026,3,gpu.Format.R32F,tex,"tables")?
 let pal=dev.create_texture(1024,2,gpu.Format.Rgba32F,tex,"palette")?
 let spk=dev.create_texture(lightgpu.ring_width(w),(h+7)/8,gpu.Format.R8,tex,"sparkle")?
-let ub=dev.create_buffer(lightgpu.slots()*16,gpu.STORAGE|gpu.COPY_DST,"scene")?
+let ub=dev.create_buffer(lightgpu.buffer_size(w,h),gpu.STORAGE|gpu.COPY_DST,"scene")?
 let out=dev.create_texture(w,h,gpu.Format.Rgba8,gpu.TARGET|gpu.COPY_SRC|gpu.COPY_DST|gpu.SAMPLE,"lit")?
 let ts=[alb,nrm,dep,mat,lat,noi,rai,tab,pal,spk]
 var es:List[gpu.BindEntry]=[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(ub)}]
@@ -1054,7 +1207,7 @@ let tab=d.create_image(1026,3,gpu.Format.R32F)?
 let pal=d.create_image(1024,2,gpu.Format.Rgba32F)?
 let spk=d.create_image(lightgpu.ring_width(w),(h+7)/8,gpu.Format.R8)?
 let out=d.create_image(w,h,gpu.Format.Rgba8)?
-let ub=d.create_buffer(lightgpu.slots()*16,gpu.STORAGE|gpu.COPY_DST,true)?
+let ub=d.create_buffer(lightgpu.buffer_size(w,h),gpu.STORAGE|gpu.COPY_DST,true)?
 let grp=d.create_bind_group(lightgpu.layout(),[vulkan.Bound.Buf(ub),vulkan.Bound.Tex(alb),vulkan.Bound.Tex(nrm),vulkan.Bound.Tex(dep),vulkan.Bound.Tex(mat),vulkan.Bound.Tex(lat),vulkan.Bound.Tex(noi),vulkan.Bound.Tex(rai),vulkan.Bound.Tex(tab),vulkan.Bound.Tex(pal),vulkan.Bound.Tex(spk)])?
 let pipe=d.create_pipeline(vulkan.PipelineDesc{vertex:vert,fragment:some(frag),buffers:[],topology:gpu.Topology.TriangleList,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:none,layouts:[lightgpu.layout()],frag_depth:false})?
 d.write_image(lat,lightgpu.lattice())?
@@ -1185,7 +1338,7 @@ fn render_core(mut self,cam:art.Camera,sc:light.Scene,ext:Opt[(lightgpu.DepthMap
 self.set_zoom(sc.zoom)?
 self.tables(sc)?
 let rw=lightgpu.ring_width(self.w)
-var ps=lightgpu.params(self.w,self.h,cam,sc)
+var ps=lightgpu.params_buf(self.w,self.h,cam,sc)
 let s0=if self.sstep!=lightgpu.no_step(){((self.sstep%rw)+rw)%rw}else{0}
 ps[13*4+3]=s0.to[F32]()
 match ext{
@@ -1198,7 +1351,7 @@ ps[115*4+3]=e.0.offset
 }
 none=>{}
 }
-let bytes=gpu.f32s(ps)
+let bytes=ps.to_bytes()
 let ow=self.w*self.zoom
 let oh=self.h*self.zoom
 match self.soft{

@@ -1,0 +1,177 @@
+// Many point lights (C40): 1, 16, 17, 64 and 256 lights (and 300, of which 256 are lit), lights on the border of a tile of the shader's 16 by 16 pixels, a light of radius 0, lights on
+// top of one another, lights partly or wholly off the frame. The shader reads, for a pixel, the list of the lights that reach its tile (the lists are built when the parameters are packed); the CPU
+// path has no tiles, so the two agreeing is the proof that the lists lose no light. The first 16 lights cast a shadow (`point_steps`), the rest do not, on both paths. Then the time of a frame of 1920 by 1080.
+use std.io
+use std.time
+use std.gpu
+use std.vulkan
+use std.vec
+use std.art
+use std.light
+use std.sprite
+use std.lightgpu
+use pkg.frames
+
+fn rnd(mut s:Int)->Int{
+s=(s*1103515245+12345)&2147483647
+s>>8
+}
+fn unit(mut s:Int)->Float{
+(rnd(mut s)&65535).to[Float]()/65536.0
+}
+/// `n` lights from a seed over `sx` by `sz` metres of ground, of `radius` metres (the colour and the height vary).
+fn lights(base:light.Scene,n:Int,seed:Int,sx:Float,sz:Float,radius:Float)->light.Scene{
+var s=base
+var st=seed
+for _ in 0..n{
+let x=(unit(mut st)-0.5)*sx
+let z=(unit(mut st)-0.5)*sz
+let y=0.4+unit(mut st)*2.0
+let c=vec.Vec3.new(0.6+unit(mut st)*0.4,0.4+unit(mut st)*0.5,0.2+unit(mut st)*0.5)
+s=s.add(light.Point.new(x,y,z,c,radius*(0.6+unit(mut st)*0.8)).with_intensity(0.5+unit(mut st)))
+}
+s
+}
+/// `n` torches (`Point.torch`: 4 metres) over `sx` by `sz` metres, as a village's hearths and torches.
+fn torches(base:light.Scene,n:Int,seed:Int,sx:Float,sz:Float)->light.Scene{
+var s=base
+var st=seed
+for _ in 0..n{
+let x=(unit(mut st)-0.5)*sx
+let z=(unit(mut st)-0.5)*sz
+s=s.add(light.Point.torch(x,0.5+unit(mut st)*1.5,z))
+}
+s
+}
+/// The scenes of the small frame (160 by 96, 12 pixels a metre: 10 by 6 tiles).
+pub fn scenes(cam:art.Camera)->List[(Str,light.Scene)]{
+let base=light.Scene.new(23.0).with_ground([9]).with_look(art.flat())
+let sx=14.0
+let sz=9.0
+var out:List[(Str,light.Scene)]=[("lamps 0",base),("lamps 1",lights(base,1,3,sx,sz,4.0)),("lamps 16",lights(base,16,5,sx,sz,3.5)),("lamps 17",lights(base,17,7,sx,sz,3.5)),("lamps 64",lights(base,64,9,sx,sz,2.5)),("lamps 256",lights(base,256,11,sx,sz,2.0)),("lamps 300 (256 lit)",lights(base,300,13,sx,sz,2.0))]
+// the 17th light alone is the first without a shadow: 16 far away that reach nothing, then one in the middle
+var far=base
+for i in 0..16{
+far=far.add(light.Point.new(100.0+i.to[Float](),1.0,100.0,vec.Vec3.new(1.0,1.0,1.0),3.0))
+}
+out.push(("lamp 17 only",far.add(light.Point.new(0.0,1.2,0.5,vec.Vec3.new(1.0,0.8,0.5),5.0).with_intensity(2.0))))
+// lights whose circle on the screen has its centre on a corner of a tile and a radius of whole tiles (1.3333 m is 16 pixels), and one just short of a tile that is not touched
+var edge=base
+for (i,p) in [(0.0,0.0),(64.0,48.0),(32.0,16.0),(128.0,80.0),(16.0,16.0)].enumerate(){
+let w=cam.unproject(p.0,p.1,0.0)
+edge=edge.add(light.Point.new(w.x,w.y,w.z,vec.Vec3.new(1.0,0.6+0.1*i.to[Float](),0.4),(16.0+16.0*(i%3).to[Float]())/12.0))
+}
+out.push(("lamps on tile borders",edge))
+// a radius of 0 lights nothing; a radius of 0.01 almost nothing; lights outside the frame and half in it
+var odd=lights(base,20,17,sx,sz,3.0).add(light.Point.new(0.0,1.0,0.0,vec.Vec3.new(1.0,1.0,1.0),0.0))
+odd=odd.add(light.Point.new(0.5,1.0,0.5,vec.Vec3.new(1.0,1.0,1.0),0.01))
+odd=odd.add(light.Point.new(-9.0,1.0,0.0,vec.Vec3.new(1.0,0.5,0.5),5.0))
+odd=odd.add(light.Point.new(9.0,1.0,-6.0,vec.Vec3.new(0.5,1.0,0.5),6.0))
+odd=odd.add(light.Point.new(40.0,1.0,40.0,vec.Vec3.new(1.0,1.0,1.0),3.0))
+out.push(("lamps odd (radius 0, partly off the frame)",odd))
+// overlapping: 30 equal lights in one place, with and without the shadows
+var heap=base
+for _ in 0..30{
+heap=heap.add(light.Point.new(1.0,1.0,1.0,vec.Vec3.new(1.0,0.5,0.3),3.0).with_intensity(0.3))
+}
+out.push(("lamps 30 on one place",heap))
+var plain=lights(base,40,19,sx,sz,3.0)
+plain.point_steps=0
+out.push(("lamps 40 no shadows",plain))
+out
+}
+fn over(cpu:Buf[U32],g:Bytes,tol:Int)->(Int,Int){
+var n=0
+var big=0
+for i in 0..cpu.len(){
+let c=cpu[i].to[Int]()
+for k in 0..3{
+let a=(c>>(8*k))&255
+let b=g[i*4+k].to[Int]()
+let d=if a>b{a-b}else{b-a}
+if d>tol{
+n+=1
+}
+if d>big{
+big=d
+}
+}
+}
+(n,big)
+}
+/// Lights each scene on `gpu.soft` and by the CPU path: no channel more than 3 of 255 apart (the look is flat, the same tolerance as the other scenes). Gives the images of the soft side.
+pub fn soft(fr:sprite.Frame,cam:art.Camera,planes:lightgpu.Planes)->List[Bytes]!io!gpu{
+var lit=lightgpu.on_soft(cam.w,cam.h).unwrap()
+lit.upload(planes).unwrap()
+var outs:List[Bytes]=[]
+for it in scenes(cam){
+let cpu=light.render_serial(fr,cam,it.1)
+lit.render(cam,it.1).unwrap()
+let px=lit.read().unwrap()
+let d=over(cpu,px,3)
+io.print("soft vs cpu {it.0}: {d.0} channels over 3 of {cpu.len()*3}, largest {d.1}")
+if d.0*1000>cpu.len()*3{
+io.print("FAILED: {it.0}")
+}
+outs.push(px)
+}
+outs
+}
+fn differ(a:Bytes,b:Bytes,tol:Int)->Int{
+var n=0
+for i in 0..a.len(){
+let x=a[i].to[Int]()
+let y=b[i].to[Int]()
+if (if x>y{x-y}else{y-x})>tol{
+n+=1
+}
+}
+n
+}
+/// The same scenes on the device: within 2 of `gpu.soft` but for 0.2% of the channels. Then the time of 1920 by 1080 with 0, 16, 64 and 256 lights.
+pub fn device(d:vulkan.Device,vsb:Bytes,fsb:Bytes,cam:art.Camera,planes:lightgpu.Planes,soft_out:List[Bytes])!io!gpu!time{
+var lit=lightgpu.on_vulkan(d,vsb,fsb,cam.w,cam.h).unwrap()
+lit.upload(planes).unwrap()
+for (i,it) in scenes(cam).enumerate(){
+lit.render(cam,it.1).unwrap()
+let px=lit.read().unwrap()
+let n=differ(px,soft_out[i],2)
+io.print("vulkan vs soft {it.0}: {n} channels over 2 of {px.len()}")
+if n*500>px.len(){
+io.print("FAILED: {it.0}")
+}
+}
+lit.destroy()
+let bw=1920
+let bh=1080
+for scale in [48.0,72.0]{
+let bcam=frames.cam(bw,bh,scale)
+var bf=frames.ground(bcam)
+frames.wall(mut bf,bcam,-2.0,2.0,3.0,0.0)
+let bp=lightgpu.planes(bf)
+var big=lightgpu.on_vulkan(d,vsb,fsb,bw,bh).unwrap()
+big.upload(bp).unwrap()
+let base=light.Scene.new(23.0).with_ground([9]).with_look(art.flat())
+let ax=bw.to[Float]()/scale
+let az=bh.to[Float]()/scale*1.5
+for n in [0,1,16,17,64,256]{
+let sc=torches(base,n,21+n,ax,az)
+big.render(bcam,sc).unwrap()
+var best=1000000000
+let reps=if d.kind==4{1}else{5}
+for _r in 0..reps{
+let k=if d.kind==4{1}else{20}
+let t0=time.now()
+for _ in 0..k{
+big.render(bcam,sc).unwrap()
+}
+let us=time.elapsed(t0).nanos()/1000/k
+if us<best{
+best=us
+}
+}
+io.print("1920x1080 scale {scale} {n} lights: {best} us a frame (best of {reps}, render, submit and wait)")
+}
+big.destroy()
+}
+}
