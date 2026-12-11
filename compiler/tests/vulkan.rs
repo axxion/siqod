@@ -92,11 +92,13 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
         assert!(out.lines().any(|l| l.starts_with("atomics wgat 2 workgroups of 64: 0 of 64 bytes differ from gpu.soft")), "atomics wgat missing: {out}");
         // C39: bit operators and float bits in a shader: 32 pairs of edge words through 41 operations, the words of the device equal `gpu.soft`'s and the model's (`tools/golden_bits.py`).
         assert!(out.lines().any(|l| l.starts_with("bitops 32 pairs x 41 words: 0 of 5248 bytes differ from gpu.soft; model: equal")), "bitops missing: {out}");
+        // `log2`, `exp2` and `powf` of an `F32` in a shader: 64 triples, the device within the tolerance of the CPU's values (the line prints the worst errors).
+        assert!(out.lines().any(|l| l.starts_with("mathfn 64 triples: worst error") && l.ends_with("tolerance: kept")), "mathfn missing: {out}");
         // The scenes with textures, shadows and mip levels (`scenes2.sq`) ran too, each with its figures.
         for name in ["sampling:", "float_nearest:", "formats:", "shadow:", "mip_chain:", "mip_explicit:", "mip_trilinear:", "mip_affine:", "deriv:", "mip_formats:"] {
             assert!(out.lines().any(|l| l.starts_with(name)), "{name} missing: {out}");
         }
-        eprintln!("ran on {}\n{}", out.lines().next().unwrap(), out.lines().filter(|l| l.contains("differ") || l.starts_with("transfer 960x540")).collect::<Vec<_>>().join("\n"));
+        eprintln!("ran on {}\n{}", out.lines().next().unwrap(), out.lines().filter(|l| l.contains("differ") || l.starts_with("mathfn") || l.starts_with("transfer 960x540")).collect::<Vec<_>>().join("\n"));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -190,6 +190,7 @@ fn track(dir: &Path, whole_run: bool) {
 pub fn spirv_val_dir(dir: &Path) -> usize {
     let tool = std::env::var("SPIRV_VAL").unwrap_or_else(|_| "spirv-val".to_string());
     if !Command::new(&tool).arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no spirv-val here (apt install spirv-tools, or SPIRV_VAL=path): the modules of {} are not checked by Khronos' validator", dir.display());
         return 0;
     }
     let mut n = 0;

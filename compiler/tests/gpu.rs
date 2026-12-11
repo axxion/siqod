@@ -704,6 +704,13 @@ fn bit_operators_and_float_bits_give_the_words_of_the_model_on_the_cpu_and_the_s
     run_tests("src/bitops_tests.sq", "gpu-bitops");
 }
 
+/// C46: `log2`, `exp2` and `powf` of an `F32` in a shader (GLSL.std.450 Log2, Exp2, Pow): the CPU gives the values of the mathematics and the stage on `gpu.soft` the CPU's bits (the same
+/// source); `tests/vulkan` compares a device within a stated tolerance.
+#[test]
+fn log2_exp2_and_powf_of_a_shader_are_the_cpus_on_the_soft_device() {
+    run_tests("src/mathfn_tests.sq", "gpu-mathfn");
+}
+
 /// C39: the validator knows the new instructions (shifts, bitwise operations, `OpNot`, `OpBitcast`, the unsigned division and comparisons and the unsigned conversions): damaged copies of the
 /// module `bitops` are refused, each for its own reason (and by `spirv-val` too where it is installed).
 #[test]
@@ -762,6 +769,10 @@ fn the_validator_knows_bit_operations_and_conversions() {
     let mut m = h.clone();
     m[ftou + 1] = float_t;
     refuse("ftou_float_result.spv", &m, "is not from a float to an integer");
+    // The rule of the specification that `spirv-val` states and an older emitter broke: the result of `OpConvertFToU` (and of `OpUDiv`, `OpUMod`) is an unsigned integer type.
+    let mut m = h.clone();
+    m[ftou + 1] = int_t;
+    refuse("ftou_signed_result.spv", &m, "has a signed result type");
     // `OpBitcast` of a `Bool`, the result of the first unsigned comparison.
     let ult = h[first(176).0 + 2];
     let cast = first(124).0;
@@ -777,6 +788,9 @@ fn the_validator_knows_bit_operations_and_conversions() {
     let mut m = h.clone();
     m[umod + 4] = a_float;
     refuse("umod_float_operand.spv", &m, "not of its result type");
+    let mut m = h.clone();
+    m[udiv + 1] = int_t;
+    refuse("udiv_signed_result.spv", &m, "has a signed result type");
     // An unsigned comparison of two operands of different types.
     let mut m = h.clone();
     m[first(174).0 + 4] = a_float;

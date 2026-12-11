@@ -31,7 +31,7 @@ fn fs(f: gpu.FragIn, b: gpu.Binds) -> gpu.FragOut {
 
 - **Types**: `F32`, `Int` (`I32`, `U32`), `Bool`, tuples, `Array` and `List` of those, `gpu.Vec2`, `Vec3`, `Vec4`, `Mat4`, the stage types (`VertexIn`, `VertexOut`, `FragIn`, `FragOut`, `ComputeIn`, `Store`, `Binds`), structs of allowed fields without generic parameters, enums without payloads.
 - **Statements**: `let`, `var`, assignment, `if`, `match`, `for i in a..b`, `while`, `break`, `continue`, `return`.
-- **Calls**: other `@shader` functions (no recursion); `gpu.v2 v3 v4 saturate mix color colors color_depth colors_depth discard`; the methods of `gpu.Vec2/3/4`, `gpu.Mat4`, `gpu.Binds`, `gpu.FragIn`; `sqrt abs min max floor ceil trunc to len` of numbers and lists.
+- **Calls**: other `@shader` functions (no recursion); `gpu.v2 v3 v4 saturate mix color colors color_depth colors_depth discard`; the methods of `gpu.Vec2/3/4`, `gpu.Mat4`, `gpu.Binds`, `gpu.FragIn`; `sqrt abs min max floor ceil trunc log2 exp2 powf to len` of numbers and lists (`log2 exp2 powf`: `siq topic spirv`).
 - **Not allowed**: `Str`, `Char`, `Float`, `Opt`, `Res`, `Map`, any growing of a list, closures and function values, recursion, effects, `assert`, `panic`, `?`, `defer`, `with`, `unsafe`, `comptime`, `loop`, `for` over a collection, generic parameters, `mut` and `own` parameters.
 
 ## Diagnostics

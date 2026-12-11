@@ -197,6 +197,12 @@ class Module:
                             r = np.ceil(a)
                         elif k == 3:
                             r = np.trunc(a)
+                        elif k == 26:
+                            r = np.power(a, F(val[w[5]]))
+                        elif k == 29:
+                            r = np.exp2(a)
+                        elif k == 30:
+                            r = np.log2(a)
                         else:
                             raise AssertionError('GLSL.std.450 instruction %d' % k)
                     val[w[1]] = F(r)
