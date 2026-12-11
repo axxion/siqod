@@ -1382,3 +1382,35 @@ fn length_facts_cross_a_call() {
     let (vs, _) = verdicts(&src);
     assert_eq!(status(&vs, "at", "requires", 1), "runtime", "{vs:?}");
 }
+
+/// 9.301: a `requires` that no input can satisfy is the warning W0014 (which clauses contradict), and the proved `ensures` of that function
+/// carry `vacuous` in the JSON; a satisfiable `requires` says nothing.
+#[test]
+fn a_contradictory_requires_is_a_warning() {
+    let src = "fn alone(x: Int) -> Int\n    requires x > 0 and x < 0\n    ensures |r| r == 5\n{\n    x\n}\n\
+fn pair(x: Int) -> Int\n    requires x > 3\n    requires x < 2\n    ensures |r| r >= 0\n{\n    x\n}\n\
+fn types(x: U8) -> U8\n    requires x > 300\n{\n    x\n}\n\
+fn fine(x: Int) -> Int\n    requires x > 0\n    requires x < 10\n    ensures |r| r > 0\n{\n    x\n}\n";
+    let dir = common::program("t.sq", src);
+    let o = common::siq_in(&dir, &["check", "--json", "t.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let v = json::parse(o.stdout.trim()).unwrap_or_else(|| panic!("no JSON:\n{}{}", o.stdout, o.stderr));
+    let file = &v.as_array().unwrap()[0];
+    let warns: Vec<String> = file
+        .get("diagnostics")
+        .and_then(|d| d.as_array())
+        .unwrap_or(&[])
+        .iter()
+        .filter(|d| field(d, "code") == "W0014")
+        .map(|d| field(d, "msg"))
+        .collect();
+    assert_eq!(warns.len(), 3, "{warns:?}");
+    assert!(warns[0].contains("`alone`") && warns[0].contains("clause 1 contradicts itself"), "{warns:?}");
+    assert!(warns[1].contains("`pair`") && warns[1].contains("clauses 1 and 2 contradict each other"), "{warns:?}");
+    assert!(warns[2].contains("`types`"), "{warns:?}");
+    let vac = |f: &str, kind: &str| -> bool {
+        file.get("contracts").and_then(|c| c.as_array()).unwrap().iter().any(|c| field(c, "fn") == f && field(c, "kind") == kind && c.get("vacuous").is_some())
+    };
+    assert!(vac("alone", "ensures") && vac("pair", "ensures") && vac("alone", "requires"));
+    assert!(!vac("fine", "ensures") && !vac("fine", "requires"));
+}

@@ -32,6 +32,9 @@ pub hi:Int
 pub status:Str
 pub why:Str
 pub item:Int
+// A `requires` that no input can satisfy (9.301): what contradicts what, and the clause the warning points at; empty when all is well.
+pub vac:Str
+pub vat:Int
 }
 const MAXCON=300
 const MAXCUBE=64
@@ -1243,9 +1246,6 @@ _=>none
 _=>none
 }
 }
-// A call of a function with contracts: what the callee requires is a goal here (recorded for the callee: its test goes when every call
-// proves it), what it ensures is a fact about the result. `none` leaves the call to the general rule.
-fn call_site(mut self,e:ast.Expr,callee:ast.Expr,i:Int,args:List[ast.Arg],mut st:St)->Opt[(Val,F)]{
 // Whether a value of this type has a length the prover follows: a `Str`, a `List` or a `Buf`.
 fn has_len(self,t:types.Ty)->Bool{
 match t{
@@ -1254,6 +1254,9 @@ TBuiltin(b,_)=>b==types.BuiltinTy.List or b==types.BuiltinTy.Buf
 _=>false
 }
 }
+// A call of a function with contracts: what the callee requires is a goal here (recorded for the callee: its test goes when every call
+// proves it), what it ensures is a fact about the result. `none` leaves the call to the general rule.
+fn call_site(mut self,e:ast.Expr,callee:ast.Expr,i:Int,args:List[ast.Arg],mut st:St)->Opt[(Val,F)]{
 let f=match self.ck.cx.items[i].kind{
 Fn(x)=>x
 _=>return none
@@ -1264,10 +1267,10 @@ return none
 var cenv:Map[Int,Val]=Map.new()
 var anymut=false
 var argd=F.FTrue
+var saved:List[(Int,Opt[Int])]=[]
 for k in 0..args.len(){
 let r=self.eval(args[k].expr,mut st)
 argd=fand(argd,r.1)
-var saved:List[(Int,Opt[Int])]=[]
 match args[k].mode{
 Mut=>anymut=true
 _=>{}
@@ -1275,9 +1278,6 @@ _=>{}
 let id=self.local_at_lo(f.params[k].name.span.lo)
 if id>=0{
 let _p=cenv.insert(id,r.0)
-}
-}
-st.hyps.push(argd)
 // The length of a borrowed `List`, `Buf` or `Str` parameter of the callee is the length of the argument when that is a borrowed
 // local that cannot change (it has a length variable), else an unknown that is not negative (9.300).
 if f.params[k].mode==ast.ParamMode.Borrow and not self.ck.rlocals[id].mutable and self.has_len(self.ck.local_types[id]){
@@ -1296,6 +1296,9 @@ argd=fand(argd,mk_le(lsub(lconst(0),lvar(v))))
 saved.push((id,self.lenvars.get(id)))
 let _q=self.lenvars.insert(id,v)
 }
+}
+}
+st.hyps.push(argd)
 var oks:List[Bool]=[]
 for k in 0..f.reqs.len(){
 self.goal=true
@@ -1393,9 +1396,6 @@ self.weak=true
 }
 }
 }
-some((res,F.FTrue))
-}
-fn binary(mut self,e:ast.Expr,op:ast.BinOp,lhs:ast.Expr,rhs:ast.Expr,mut st:St)->(Val,F){
 // The length variables of the callee's parameters are for this call only (a recursive call names the caller's own parameters).
 for sv in saved{
 match sv.1{
@@ -1407,6 +1407,9 @@ let _q=self.lenvars.remove(sv.0)
 }
 }
 }
+some((res,F.FTrue))
+}
+fn binary(mut self,e:ast.Expr,op:ast.BinOp,lhs:ast.Expr,rhs:ast.Expr,mut st:St)->(Val,F){
 let a=self.eval(lhs,mut st)
 var b=(Val.VO,F.FTrue)
 match op{
@@ -2170,6 +2173,26 @@ return 1
 }
 }
 2
+}
+// Which `requires` contradict (one with the types of the parameters, or two together): the number of the clause to point at and the words.
+fn contradiction(mut self,cf:List[List[F]])->(Int,Str){
+for i in 0..cf.len(){
+if not cf[i].is_empty()and self.solve(cf[i])==0{
+return(i+1,"clause {i+1} contradicts itself or the types of the parameters")
+}
+}
+for i in 0..cf.len(){
+for j in i+1..cf.len(){
+var fs=cf[i]
+for f in cf[j]{
+fs.push(f)
+}
+if not cf[i].is_empty()and not cf[j].is_empty()and self.solve(fs)==0{
+return(i+1,"clauses {i+1} and {j+1} contradict each other")
+}
+}
+}
+(1,"the clauses together contradict")
 }
 // ------------------------------------------------------------------------------------------------ paths
 // The statements of a block for a branch of a `let x = if ..`: the last expression becomes `let x = <it>`.
@@ -2945,6 +2968,8 @@ reason="a generic function"
 reason="a body with a closure, `loop` or `defer`, or a jump or `match` the prover does not follow"
 }
 var rst:List[Int]=d.reqs.map(|_x|1)
+var vac=""
+var vat=0
 if reason==""{
 let mv=p.fresh("M",3,false)
 p.base.push(mk_le(lsub(lconst(4611686018427387904),lvar(mv))))
@@ -2989,6 +3014,7 @@ _=>{}
 }
 }
 var st=St{env:env,hyps:hyps,todo:[],sub:false,divs:Map.new()}
+var cf:List[List[F]]=[]
 // The `requires`, in order: each is a fact for the next, and for the body.
 for i in 0..d.reqs.len(){
 p.goal=true
@@ -3009,23 +3035,35 @@ fs.push(fneg(conj))
 if p.solve(fs)==0{
 rst[i]=0
 }
+var mine:List[F]=[]
 if not has_unk(conj){
 let n0=st.hyps.len()
 for k in n0..s0.hyps.len(){
 st.hyps.push(s0.hyps[k])
+mine.push(s0.hyps[k])
 }
 st.hyps.push(conj)
+mine.push(conj)
 }else{
 p.weak=true
 }
+cf.push(mine)
 }else{
 p.weak=true
+cf.push([])
 }
 }
 _=>{
 p.weak=true
+cf.push([])
 }
 }
+}
+// No input can satisfy the `requires` (9.301): every `ensures` is then true of nothing, and a proof of one says nothing.
+if cf.len()>0 and p.solve(st.hyps)==0{
+let w=p.contradiction(cf)
+vac=w.1
+vat=w.0
 }
 var k=body.stmts.len()
 while k>0{
@@ -3059,7 +3097,7 @@ why=""
 }else if reason==""{
 why="a caller may pass a value that fails it"
 }
-out.push(Verdict{fname:name,kind:"requires",index:i+1,lo:r.span.lo,hi:r.span.hi,status:status,why:why,item:item})
+out.push(Verdict{fname:name,kind:"requires",index:i+1,lo:r.span.lo,hi:r.span.hi,status:status,why:why,item:item,vac:vac,vat:vat})
 }
 for i in 0..d.ens.len(){
 let r=d.ens[i].cond
@@ -3078,7 +3116,7 @@ why=p.ewhy[i]
 why="the facts do not decide it"
 }
 }
-out.push(Verdict{fname:name,kind:"ensures",index:i+1,lo:r.span.lo,hi:r.span.hi,status:status,why:why,item:item})
+out.push(Verdict{fname:name,kind:"ensures",index:i+1,lo:r.span.lo,hi:r.span.hi,status:status,why:why,item:item,vac:vac,vat:vat})
 }
 // What the calls showed counts only for a function that was followed to its end.
 if reason!=""{
@@ -3274,6 +3312,9 @@ s="{s},\"counterexample\":{diag.json_str(v.why)}"
 }else if v.status=="runtime"{
 s="{s},\"reason\":{diag.json_str(v.why)}"
 }
+if v.vac!=""{
+s="{s},\"vacuous\":{diag.json_str(v.vac)}"
+}
 parts.push("{s}}")
 }
 "[{parts.join(",")}]"
@@ -3294,6 +3335,9 @@ n[2]+=1
 }else{
 n[0]+=1
 }
+if v.vac!=""{
+tail="{tail} (vacuous: {v.vac})"
+}
 out="{out}{at.0}:{at.1}:{at.2}: {v.status} `{v.kind}` {v.index} of `{v.fname}`{tail}\n"
 }
 "{out}contracts: {n[0]} proved, {n[1]} disproved, {n[2]} left as run-time checks\n"
@@ -3305,6 +3349,11 @@ for v in vs{
 if v.status=="disproved" and not is_lib(ck,v.item){
 var d=diag.error("E0518",v.lo,v.hi,"`{v.kind}` {v.index} of `{v.fname}` fails for {v.why}")
 d.note("the facts at that point (the `requires`, the conditions on the path) allow these values: the contract is wrong, or something is missing from the `requires`")
+out.push(d)
+}
+if v.kind=="requires" and v.vac!="" and v.index==v.vat and not is_lib(ck,v.item){
+var d=diag.warning("W0014",v.lo,v.hi,"the `requires` of `{v.fname}` can hold for no input: {v.vac}")
+d.note("no call can satisfy it, so every `ensures` of `{v.fname}` is true of nothing and a proof of it says nothing; one of the clauses is wrong")
 out.push(d)
 }
 }
