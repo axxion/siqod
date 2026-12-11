@@ -157,3 +157,40 @@ fn many_tasks_scale_linearly_interpreted() {
     let b = time(4_000, "15996000\n");
     assert!(b < 4.0 || b < a * 8.0, "1000 tasks took {a:.3} s, 4000 tasks took {b:.3} s: super-linear");
 }
+/// Runs `bench/tasks/idle.sq` (`mode`, `n` idle waits, `rounds` round trips of the active pair) natively, with the descriptor limit raised on
+/// Unix, and gives its round trips a second.
+fn idle_rate(exe: &std::path::Path, mode: &str, n: usize, rounds: usize) -> f64 {
+    let (n, rounds) = (n.to_string(), rounds.to_string());
+    let o = if cfg!(unix) {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "ulimit -n 65536 2>/dev/null || ulimit -n $(ulimit -Hn) 2>/dev/null; exec \"$0\" \"$@\""]).arg(exe).args([mode, n.as_str(), rounds.as_str()]);
+        common::output_within(&mut cmd).unwrap()
+    } else {
+        common::output_within(std::process::Command::new(exe).args([mode, n.as_str(), rounds.as_str()])).unwrap()
+    };
+    let text = common::text(&o.stdout);
+    assert!(o.status.success(), "idle {mode} {n}: {text} {}", common::text(&o.stderr));
+    let at = text.find("round trips; ").unwrap_or_else(|| panic!("no rate in: {text}")) + "round trips; ".len();
+    text[at..].split(' ').next().unwrap().parse::<f64>().unwrap_or_else(|_| panic!("no rate in: {text}"))
+}
+
+/// 9.58: a scheduling turn costs the same with 30,000 sleeping tasks as with 300 (the timers are a heap): the round trips of two tasks beside
+/// them take at most four times as long (the timer lists that were rebuilt every turn made it 100 times). Ratios, not seconds.
+#[test]
+fn idle_timers_cost_nothing_per_scheduling_turn_natively() {
+    let exe = common::build_exe("idle_timers", include_str!("../../bench/tasks/idle.sq"), &[]).unwrap_or_else(|e| panic!("{e}"));
+    let best = |n: usize| (0..3).map(|_| idle_rate(&exe, "timers", n, 4000)).fold(0.0, f64::max);
+    let (few, many) = (best(300), best(30_000));
+    assert!(many * 4.0 > few, "300 sleepers: {few:.0} round trips a second, 30000 sleepers: {many:.0}: the cost of a turn grows with the timers");
+}
+
+/// 9.58, x86-64 Linux (epoll; elsewhere the system's `poll` is linear in the sockets): 2,000 idle connections, each with a task waiting with a
+/// time limit, slow the round trips of one busy connection by at most a factor of four against 100 (polling every socket made it 40).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn idle_sockets_cost_nothing_per_scheduling_turn_on_linux() {
+    let exe = common::build_exe("idle_conns", include_str!("../../bench/tasks/idle.sq"), &[]).unwrap_or_else(|e| panic!("{e}"));
+    let best = |n: usize| (0..3).map(|_| idle_rate(&exe, "conns", n, 3000)).fold(0.0, f64::max);
+    let (few, many) = (best(100), best(2000));
+    assert!(many * 4.0 > few, "100 idle connections: {few:.0} round trips a second, 2000: {many:.0}: the cost of a turn grows with the sockets");
+}

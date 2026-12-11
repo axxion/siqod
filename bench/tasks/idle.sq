@@ -1,0 +1,103 @@
+// Scheduler cost against the number of idle waits. `idle conns N R` holds N idle TCP connections (each with a task on the
+// server side that waits for data with a 30 s limit) and runs R round trips of one active connection beside them;
+// `idle timers N R` holds N tasks that sleep 30 s, and runs R round trips between two tasks over channels. It prints the
+// round trips per second and the microseconds of one: flat in N when a scheduling turn costs the same with many idle
+// sockets or timers, linear in N when every turn looks at all of them.
+use std.net
+use std.task
+use std.time
+fn echo(c:net.Conn)!net{
+loop{
+match c.read(){
+ok(data)=>{
+if data==""{
+break
+}
+if c.write(data).is_err(){
+break
+}
+}
+err(_)=>break
+}
+}
+c.close()
+}
+fn conns(n:Int,rounds:Int)->Int!net!io!async!time{
+let l=net.listen("127.0.0.1",0).unwrap()
+let port=l.port()
+var held:List[net.Conn]=[]
+task.scope(|s|{
+let _acceptor=s.spawn(||{
+for _i in 0..n+1{
+match l.accept(){
+ok(c)=>{
+let c=c.with_timeout(30000)
+let _h=s.spawn(||echo(c))
+}
+err(_)=>break
+}
+}
+})
+for i in 0..n{
+held.push(net.connect("127.0.0.1",port).unwrap())
+// Lets the acceptor take the connections waiting, so that the backlog of the listener does not fill.
+if i%32==31{
+task.yield_now()
+}
+}
+let active=net.connect("127.0.0.1",port).unwrap().with_timeout(30000)
+// One round trip first: every idle connection has been accepted and waits by then.
+let _=active.write("x")
+let _=active.read()
+let start=time.now()
+for _i in 0..rounds{
+let _w=active.write("x")
+let _r=active.read()
+}
+let ns=time.elapsed(start).nanos()
+active.close()
+for c in held{
+c.close()
+}
+l.close()
+ns
+})
+}
+fn timers(n:Int,rounds:Int)->Int!io!async!time{
+let ping:task.Channel[Int]=task.channel()
+let pong:task.Channel[Int]=task.channel()
+task.scope(|s|{
+var sleepers:List[task.Handle[()]]=[]
+for _i in 0..n{
+sleepers.push(s.spawn(||task.sleep(30000)))
+}
+let _echo=s.spawn(||{
+loop{
+match ping.recv(){
+some(v)=>pong.send(v+1)
+none=>break
+}
+}
+})
+// Lets every sleeper start its wait.
+task.yield_now()
+let start=time.now()
+var x=0
+for _i in 0..rounds{
+ping.send(x)
+x=pong.recv().unwrap_or(0)
+}
+let ns=time.elapsed(start).nanos()
+ping.close()
+for h in sleepers{
+h.cancel()
+}
+ns
+})
+}
+fn main(){
+let n=arg(1).int()
+let rounds=arg(2).int()
+let ns=if arg(0)=="conns"{conns(n,rounds)}else{timers(n,rounds)}
+print("idle {arg(0)} {n}: {rounds} round trips; {rounds*1000000000/(ns+1)} per second, {ns/(rounds*1000+1)} us each")
+}

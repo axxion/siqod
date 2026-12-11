@@ -1,0 +1,112 @@
+// Many tasks waiting for sockets, each with a time limit (9.58): 300 connections idle until every one has been made, then all
+// written to in the reverse order. The tasks of the server wake in the order they started waiting (not in the order of the
+// writes, nor of the places of the sockets in the scheduler's lists), each is answered on its own connection, a wait that has a
+// limit and gets no data fails with `Timeout` while the others go on, closing a listener wakes the task waiting in `accept` and closing a connection the task waiting to read it.
+use std.net
+use std.task
+fn serve(c:net.Conn,k:Int,order:task.Channel[Int])->Int!net!async{
+let got=c.read().unwrap_or("")
+order.send(k)
+let sent=if c.write("re:{k}:{got}").is_ok(){1}else{0}
+c.close()
+sent
+}
+fn main(){
+let n=300
+let l=net.listen("127.0.0.1",0).unwrap()
+let port=l.port()
+let order:task.Channel[Int]=task.channel()
+let(answers,sent,timeout,closed,read_ends)=task.scope(|s|{
+var served:List[task.Handle[Int]]=[]
+let acceptor=s.spawn(||{
+var hs:List[task.Handle[Int]]=[]
+for k in 0..n{
+match l.accept(){
+ok(c)=>{
+let c=c.with_timeout(20000)
+hs.push(s.spawn(||serve(c,k,order)))
+}
+err(_)=>{}
+}
+}
+hs
+})
+var clients:List[net.Conn]=[]
+for i in 0..n{
+clients.push(net.connect("127.0.0.1",port).unwrap())
+if i%32==31{
+task.yield_now()
+}
+}
+served=acceptor.join()
+// Every server task has started waiting for its connection.
+task.yield_now()
+task.yield_now()
+var i=n-1
+while i>=0{
+let _w=clients[i].write("{i}")
+i-=1
+}
+var answers=0
+for k in 0..n{
+let a=clients[k].read().unwrap_or("")
+if a=="re:{k}:{k}"{
+answers+=1
+}
+clients[k].close()
+}
+var sent=0
+for h in served{
+sent+=h.join()
+}
+// A wait with a limit and nothing to read.
+let quiet=net.listen("127.0.0.1",0).unwrap()
+let quiet_port=quiet.port()
+let waiter=s.spawn(||{
+match quiet.accept(){
+ok(c)=>{
+let r=c.with_timeout(50).read()
+c.close()
+match r{
+ok(_)=>"data"
+err(net.Err.Timeout)=>"timeout"
+err(_)=>"other"
+}
+}
+err(_)=>"no connection"
+}
+})
+let idle=net.connect("127.0.0.1",quiet_port).unwrap()
+let timeout=waiter.join()
+idle.close()
+quiet.close()
+// A task waiting in `accept` wakes when the listener is closed.
+let gone=net.listen("127.0.0.1",0).unwrap()
+let blocked=s.spawn(||gone.accept().is_err())
+task.yield_now()
+task.yield_now()
+gone.close()
+let closed=blocked.join()
+// A task waiting to read a connection wakes when another task of the program closes it (the system tells a poll about a closed socket,
+// epoll does not).
+let pair=net.listen("127.0.0.1",0).unwrap()
+let far=net.connect("127.0.0.1",pair.port()).unwrap()
+let near=pair.accept().unwrap()
+let reader=s.spawn(||near.read().is_err())
+task.yield_now()
+task.yield_now()
+near.close()
+let read_ends=reader.join()
+far.close()
+pair.close()
+(answers,sent,timeout,closed,read_ends)
+})
+l.close()
+var woke=true
+for k in 0..n{
+if order.recv().unwrap_or(-1)!=k{
+woke=false
+}
+}
+print("answers {answers} sent {sent} woke in the order they waited {woke} wait with a limit {timeout} accept after close fails {closed} read after close fails {read_ends}")
+}

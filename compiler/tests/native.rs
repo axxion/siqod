@@ -1279,6 +1279,27 @@ fn tcp_over_the_loopback_interface() {
     assert_eq!(out, "true\necho:hello\necho:wörld\n40005\n3\n127.0.0.1\n10.1.2.3\n");
 }
 
+/// 9.58: 300 idle connections with time limits, written to in the reverse order, wake their tasks in the order the tasks waited (as when the
+/// sockets were polled one list), a wait with a limit times out, closing a listener wakes `accept`; the same on the interpreter (which polls) and
+/// natively (x86-64 Linux: epoll).
+#[test]
+fn many_waits_for_sockets_wake_in_the_order_they_started() {
+    let out = same("net-idle", include_str!("lib/net_idle.sq"));
+    assert_eq!(out, "answers 300 sent 300 woke in the order they waited true wait with a limit timeout accept after close fails true read after close fails true
+");
+}
+
+/// 9.58: tasks that sleep wake in the order of their times (a heap in the scheduler), a task cancelled while it sleeps leaves it, and
+/// waits given the very same moment wake in the order they started waiting.
+#[test]
+fn sleeping_tasks_wake_in_the_order_of_their_times() {
+    let out = same("task-timers", include_str!("lib/task_timers.sq"));
+    assert_eq!(out, "woke in the order of the times true
+the same sleep in the order they started true
+one moment for every wait, woken in the order they waited true
+");
+}
+
 /// `read_line` and `write_line`: lines buffered across calls and copies of a connection, CR LF line ends, a last line
 /// without a newline, a long line, a timeout that keeps the part of a line that came, and a network for tests.
 #[test]

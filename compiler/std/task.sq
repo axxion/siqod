@@ -546,12 +546,35 @@ oldest:List[Int]
 newest:List[Int]
 /// The first task waiting for a send or a close on any channel.
 activity:Int
-/// Tasks waiting for a socket, with what they wait for (`socket * 2 + 1 to write`).
+/// Tasks waiting for a socket, with what they wait for (`socket * 2 + 1 to write`), and the number of each wait (the
+/// order they started waiting in: the lists are not kept in it, a wait is taken out by moving the last one into its place).
+/// Per task: its place in these lists (-1: it waits for no socket).
 io:List[Int]
 sockets:List[Int]
-/// Tasks waiting until a time (of `sys_now`), maybe for a socket too, and the times.
-timers:List[Int]
-until:List[Int]
+iseq:List[Int]
+ipos:List[Int]
+iwait:Int
+/// Per socket number (below `FD_TABLE`): how many tasks wait to read it and to write it, and the first task that waits for it (the
+/// others follow through `inx`, the next task of a task's socket, -1 at the end).
+fdr:List[Int]
+fdw:List[Int]
+fdh:List[Int]
+inx:List[Int]
+/// Sockets the system refused to watch (closed by another thread meanwhile, say) as if they had told, for tasks that wait for them to look again:
+/// the next look at the sockets finds them (`socket * 4 + 3`).
+told:List[Int]
+/// The epoll descriptor the sockets are waited for with (-2: not asked for yet, -1: there is none, the sockets are polled), and whether they
+/// are waited for with it now: only while many tasks wait for sockets (a call of `poll` over a few is cheaper than the call to arm each wait
+/// and the call to wait), from `EP_ENTER` waits until fewer than `EP_LEAVE` are left.
+ep:Int
+epmode:Bool
+/// Tasks waiting until a time (of `sys_now`), maybe for a socket too: a binary heap of (time, number of the wait, task),
+/// the first to wake at the top. Per task: its place in the heap (-1: no time).
+hu:List[Int]
+hq:List[Int]
+ht:List[Int]
+tpos:List[Int]
+tseq:Int
 /// Sleeps the milliseconds it is given (when above 0), then reads the clock: set by the first
 /// timed wait, so that a program without one reads no clock.
 clock:|task.Turn,Int|->Int
@@ -560,8 +583,13 @@ const DEADLOCK="deadlock: every task is waiting"
 /// How many times an idle thread gives the processor away looking at the wake count before it sleeps on it (not by the clock: a program for
 /// `freestanding` has none, and the scheduler's code is in it too).
 const SPIN=100
+/// The socket numbers `Sched.fdh` and the counts keep.
+const FD_TABLE=1048576
+/// With how many tasks waiting for sockets they are waited for with epoll, and below how many they are polled again.
+const EP_ENTER=64
+const EP_LEAVE=24
 fn sys_fresh()->task.Sched{
-task.Sched{current:task.sys_zeros(65),running:0,deadlock:false,started:0,helpers:[],everywhere:false,pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,active:[false],frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],timers:[],until:[],clock:|_k,_ms|0}
+task.Sched{current:task.sys_zeros(65),running:0,deadlock:false,started:0,helpers:[],everywhere:false,pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,active:[false],frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],iseq:[],ipos:[-1],iwait:0,fdr:[],fdw:[],fdh:[],inx:[-1],told:[],ep:-2,epmode:false,hu:[],hq:[],ht:[],tpos:[-1],tseq:0,clock:|_k,_ms|0}
 }
 fn sys_zeros(n:Int)->List[Int]{
 var out:List[Int]=[]
@@ -720,7 +748,7 @@ let whole=me==0 or s.everywhere
 // Tasks waiting for sockets or times: when no task is ready (and none runs) the program waits for
 // the first of them; otherwise it looks at them, without waiting, once per round of the ready queue.
 let none_ready=s.head>=s.ready.len()
-if whole and(s.io.len()>0 or s.timers.len()>0)and(s.head==0 or none_ready){
+if whole and(s.io.len()>0 or s.hu.len()>0)and(s.head==0 or none_ready){
 let block=none_ready and s.running==0
 s=task.sys_wake_io(own s,block)
 // Other threads ran tasks while this one waited: task 0 may be done.
@@ -728,7 +756,7 @@ if s.done[0]{
 task.sys_put(own s)
 break
 }
-if block and s.head>=s.ready.len()and(s.timers.len()>0 or s.io.len()>0){
+if block and s.head>=s.ready.len()and(s.hu.len()>0 or s.io.len()>0){
 task.sys_put(own s)
 continue
 }
@@ -795,15 +823,10 @@ nanos=4000000
 }else{
 nanos=16000000
 }
-}else if whole and s.timers.len()>0{
+}else if whole and s.hu.len()>0{
 let clock=s.clock
 let now=clock(task.Turn.Step,0)
-var first=s.until[0]
-for u in s.until{
-if u<first{
-first=u
-}
-}
+let first=s.hu[0]
 nanos=if first-now<1000000{1000000}else if first-now>nanos{nanos}else{first-now}
 }
 task.sys_put_idle(own s)
@@ -932,28 +955,46 @@ let _v:T=task.sys_unbox(w)
 }
 /// Asks the system which sockets of the waiting tasks are ready and which times have come
 /// (waiting for the first of them when `block`), and makes their tasks ready: those of sockets
-/// first, in the order they started waiting, then those of times. A task woken by one no longer
-/// waits for the other.
+/// first, in the order they started waiting, then those of times (in the order of the times, those of
+/// one time in the order they started waiting). A task woken by one no longer waits for the other.
 fn sys_wake_io(own from:task.Sched,block:Bool)->task.Sched{
 var st=from
 var ms=if block{-1}else{0}
-if block and st.timers.len()>0{
+if block and st.hu.len()>0{
 let clock=st.clock
 let now=clock(task.Turn.Step,0)
-var first=st.until[0]
-for u in st.until{
-if u<first{
-first=u
-}
-}
+let first=st.hu[0]
 ms=if first<=now{0}else{(first-now+999999)/1000000}
 }
+if not st.told.is_empty(){
+ms=0
+}
 var woke:List[Int]=[]
+// The waits that are ready: the places in the lists of sockets (none of them is moved until the tasks are taken out).
 var ready:List[Int]=[]
+let others=st.started>0
+// The sockets that told (`socket * 4`, 1 to read, 2 to write), when they are waited for with epoll.
+var events:List[Int]=[]
+if st.epmode and st.io.len()<task.EP_LEAVE{
+st.epmode=false
+st.told=[]
+}
+let ep=if st.io.len()>0 and st.epmode{st.ep}else{-1}
 if block and ms!=0{
 // A wait of the system: the scheduler is let go meanwhile, so that tasks other threads wake (by their times)
-// run; this thread counts as running, so that no other one waits too or finds a deadlock. Nothing the
-// scheduler holds is used meanwhile (other threads count it): the sockets and their tasks are copies, and
+// run (and a thread that is not a worker may call it); this thread counts as running, so that no other one waits too or finds a
+// deadlock. With other threads, which may run the tasks it waits for meanwhile (and end the program), a wait for sockets looks
+// again every 10 ms.
+let limit=if(ms<0 or ms>10)and others{10}else{ms}
+if ep>=0{
+// Epoll: the sockets are the system's; the tasks that wait for them are looked for after the wait, by socket.
+st.running+=1
+task.sys_put(own st)
+events=task.sys_epoll_drain(ep,limit)
+st=task.sys_state()
+st.running-=1
+}else{
+// Nothing the scheduler holds is used meanwhile (other threads count it): the sockets and their tasks are copies, and
 // what is ready is found again by task, as other threads may have changed the lists.
 var sockets:List[Int]=[]
 var tasks:List[Int]=[]
@@ -962,14 +1003,10 @@ sockets.push(st.sockets[i])
 tasks.push(st.io[i])
 }
 st.running+=1
-let others=st.started>0
 task.sys_put(own st)
 var ready_tasks:List[Int]=[]
 var ready_socks:List[Int]=[]
 if tasks.len()>0{
-// With other threads, which may run the tasks it waits for meanwhile (and end the program), a wait for
-// sockets looks again every 10 ms.
-let limit=if(ms<0 or ms>10)and others{10}else{ms}
 for i in task.sys_poll(sockets,limit){
 ready_tasks.push(tasks[i])
 ready_socks.push(sockets[i])
@@ -979,75 +1016,72 @@ task.sys_pause(ms*1000000)
 }
 st=task.sys_state()
 st.running-=1
-for i in 0..st.io.len(){
+for k in 0..ready_tasks.len(){
 // The same task waiting for the same socket: one that waits for another now (it was woken, and waits
 // again, while this thread polled) is not ready because of this poll.
-var found=false
-for k in 0..ready_tasks.len(){
-if ready_tasks[k]==st.io[i]and ready_socks[k]==st.sockets[i]{
-found=true
+let at=st.ipos[ready_tasks[k]]
+if at>=0 and st.sockets[at]==ready_socks[k]{
+ready.push(at)
 }
 }
-if found{
-ready.push(i)
 }
-}
+}else if ep>=0{
+events=task.sys_epoll_drain(ep,0)
 }else if st.io.len()>0{
 ready=task.sys_poll(st.sockets,ms)
 }
-if st.io.len()>0{
+for e in st.told{
+events.push(e)
+}
+st.told=[]
+// The waits the events are for (a socket that told when nobody waits for it any more, or for the other direction, is nothing).
+for e in events{
+let fd=e/4
+let flags=e%4
+if fd>=0 and fd<st.fdh.len(){
+var t=st.fdh[fd]
+while t>=0{
+let at=st.ipos[t]
+if(st.sockets[at]%2==0 and flags%2==1)or(st.sockets[at]%2==1 and flags>=2){
+ready.push(at)
+}
+t=st.inx[t]
+}
+}
+}
+let timed=st.hu.len()>0
 if not ready.is_empty(){
-var io:List[Int]=[]
-var sockets:List[Int]=[]
-var k=0
-for i in 0..st.io.len(){
-if k<ready.len()and ready[k]==i{
-woke.push(st.io[i])
-k+=1
-}else{
-io.push(st.io[i])
-sockets.push(st.sockets[i])
+// In the order they started waiting.
+var by_wait:List[(Int,Int)]=[]
+for at in ready{
+by_wait.push((st.iseq[at],st.io[at]))
 }
+if by_wait.len()>1{
+by_wait=by_wait.sort_by(|x|x.0)
 }
-st.io=io
-st.sockets=sockets
+for(_n,t)in by_wait{
+// A wait that was found twice (a socket that told in two calls) is woken once.
+if st.ipos[t]<0{
+continue
 }
-}
-if st.timers.len()>0{
-let clock=st.clock
-let now=clock(task.Turn.Step,0)
-let by_socket=woke.len()
-var timers:List[Int]=[]
-var until:List[Int]=[]
-// Tasks whose times came, woken in the order of the times (several come at once after a stall).
-var expired:List[(Int,Int)]=[]
-for i in 0..st.timers.len(){
-let t=st.timers[i]
-if woke.contains(t){
-}else if st.until[i]<=now{
-expired.push((st.until[i],t))
-}else{
-timers.push(t)
-until.push(st.until[i])
-}
-}
-for(_u,t)in expired.sort_by(|x|x.0){
+task.sys_io_del(mut st,t)
+task.sys_timer_del(mut st,t)
 woke.push(t)
 }
-st.timers=timers
-st.until=until
-if woke.len()>by_socket{
-let late=woke.drop(by_socket)
-var io:List[Int]=[]
-var sockets:List[Int]=[]
-for i in 0..st.io.len(){
-if not late.contains(st.io[i]){
-io.push(st.io[i])
-sockets.push(st.sockets[i])
 }
+// A socket that told is not told again until it is armed: the tasks that still wait for it need it.
+for e in events{
+task.sys_io_arm(mut st,e/4)
 }
-st.io=io
-st.sockets=sockets
+if timed{
+let clock=st.clock
+let now=clock(task.Turn.Step,0)
+// Tasks whose times came, woken in the order of the times (several come at once after a stall).
+while st.hu.len()>0 and st.hu[0]<=now{
+let t=st.ht[0]
+task.sys_timer_del(mut st,t)
+task.sys_io_del(mut st,t)
+woke.push(t)
 }
 }
 for t in woke{
@@ -1058,13 +1092,210 @@ st.ready.push(t)
 }
 st
 }
+/// The time `a` of the heap of timers comes before `b`: the earlier time, the earlier wait among equal times.
+fn sys_heap_before(st:task.Sched,a:Int,b:Int)->Bool{
+st.hu[a]<st.hu[b]or(st.hu[a]==st.hu[b]and st.hq[a]<st.hq[b])
+}
+fn sys_heap_put(mut st:task.Sched,at:Int,u:Int,q:Int,t:Int){
+st.hu.set(at,u)
+st.hq.set(at,q)
+st.ht.set(at,t)
+st.tpos.set(t,at)
+}
+/// Moves the entry at `from` up while its parent comes after it.
+fn sys_heap_up(mut st:task.Sched,from:Int){
+var at=from
+let u=st.hu[at]
+let q=st.hq[at]
+let t=st.ht[at]
+while at>0{
+let p=(at-1)/2
+let pu=st.hu[p]
+let pq=st.hq[p]
+if u<pu or(u==pu and q<pq){
+let pt=st.ht[p]
+task.sys_heap_put(mut st,at,pu,pq,pt)
+at=p
+}else{
+break
+}
+}
+task.sys_heap_put(mut st,at,u,q,t)
+}
+/// Moves the entry at `from` down while a child comes before it.
+fn sys_heap_down(mut st:task.Sched,from:Int){
+var at=from
+let n=st.hu.len()
+let u=st.hu[at]
+let q=st.hq[at]
+let t=st.ht[at]
+loop{
+var c=2*at+1
+if c>=n{
+break
+}
+if c+1<n and task.sys_heap_before(st,c+1,c){
+c+=1
+}
+let cu=st.hu[c]
+let cq=st.hq[c]
+if cu<u or(cu==u and cq<q){
+let ct=st.ht[c]
+task.sys_heap_put(mut st,at,cu,cq,ct)
+at=c
+}else{
+break
+}
+}
+task.sys_heap_put(mut st,at,u,q,t)
+}
+/// Makes task `t` wake at the time `until` of `sys_now` (a time it waited for before is dropped).
+fn sys_timer_add(mut st:task.Sched,t:Int,until:Int){
+task.sys_timer_del(mut st,t)
+let q=st.tseq
+st.tseq+=1
+st.hu.push(until)
+st.hq.push(q)
+st.ht.push(t)
+let at=st.hu.len()-1
+st.tpos.set(t,at)
+task.sys_heap_up(mut st,at)
+}
+/// Drops the time task `t` waits for, if it has one.
+fn sys_timer_del(mut st:task.Sched,t:Int){
+let at=st.tpos[t]
+if at<0{
+return
+}
+st.tpos.set(t,-1)
+let last=st.hu.len()-1
+let u=st.hu[last]
+let q=st.hq[last]
+let lt=st.ht[last]
+let _a=st.hu.remove(last)
+let _b=st.hq.remove(last)
+let _c=st.ht.remove(last)
+if at==last{
+return
+}
+task.sys_heap_put(mut st,at,u,q,lt)
+task.sys_heap_up(mut st,at)
+task.sys_heap_down(mut st,st.tpos[lt])
+}
+/// Makes task `t` wait for `sock` (`socket * 2 + 1 to write`).
+fn sys_io_add(mut st:task.Sched,t:Int,sock:Int){
+task.sys_io_del(mut st,t)
+st.ipos.set(t,st.io.len())
+st.io.push(t)
+st.sockets.push(sock)
+st.iseq.push(st.iwait)
+st.iwait+=1
+let fd=sock/2
+if fd>=0 and fd<task.FD_TABLE{
+while st.fdh.len()<=fd{
+st.fdh.push(-1)
+st.fdr.push(0)
+st.fdw.push(0)
+}
+if sock%2==1{
+st.fdw.set(fd,st.fdw[fd]+1)
+}else{
+st.fdr.set(fd,st.fdr[fd]+1)
+}
+st.inx.set(t,st.fdh[fd])
+st.fdh.set(fd,t)
+}
+}
+/// Drops the socket task `t` waits for, if it waits for one: the last wait takes its place.
+fn sys_io_del(mut st:task.Sched,t:Int){
+let at=st.ipos[t]
+if at<0{
+return
+}
+st.ipos.set(t,-1)
+let sock=st.sockets[at]
+let fd=sock/2
+if fd>=0 and fd<st.fdh.len(){
+if sock%2==1{
+st.fdw.set(fd,st.fdw[fd]-1)
+}else{
+st.fdr.set(fd,st.fdr[fd]-1)
+}
+// Out of the chain of the tasks waiting for the socket.
+var u=st.fdh[fd]
+if u==t{
+st.fdh.set(fd,st.inx[t])
+}else{
+while u>=0 and st.inx[u]!=t{
+u=st.inx[u]
+}
+if u>=0{
+st.inx.set(u,st.inx[t])
+}
+}
+st.inx.set(t,-1)
+}
+let last=st.io.len()-1
+if at!=last{
+let lt=st.io[last]
+st.io.set(at,lt)
+st.sockets.set(at,st.sockets[last])
+st.iseq.set(at,st.iseq[last])
+st.ipos.set(lt,at)
+}
+let _a=st.io.remove(last)
+let _b=st.sockets.remove(last)
+let _c=st.iseq.remove(last)
+}
+/// The sockets that told, all of them: the system gives 256 at most in a call, and the tasks they wake must wake together (in the order they
+/// started waiting), as when the sockets are polled, so a full answer is followed by asking again without waiting.
+fn sys_epoll_drain(ep:Int,ms:Int)->List[Int]{
+var all=task.sys_epoll_wait(ep,ms)
+var batch=all.len()
+while batch>=256{
+let more=task.sys_epoll_wait(ep,0)
+batch=more.len()
+for e in more{
+all.push(e)
+}
+}
+all
+}
+/// Has the epoll descriptor tell once when socket `fd` can be read or written, as the tasks waiting for it need (none: nothing).
+fn sys_io_arm(mut st:task.Sched,fd:Int){
+if st.ep<0 or fd<0 or fd>=st.fdh.len(){
+return
+}
+let events=(if st.fdr[fd]>0{1}else{0})+(if st.fdw[fd]>0{4}else{0})
+if events>0{
+if task.sys_epoll_arm(st.ep,fd,events)<0{
+st.told.push(fd*4+3)
+}
+}
+}
 /// Makes the running task wait until socket `fd` can be read (or written, when `write`), or until
 /// the time `until` of `sys_now` when it is above 0: `std.net` calls this, then suspends.
 pub fn sys_wait_socket(fd:Int,write:Bool,until:Int){
 var st=task.sys_state()
 let me=task.sys_me(st)
-st.io.push(me)
-st.sockets.push(fd*2+if write{1}else{0})
+task.sys_io_add(mut st,me,fd*2+if write{1}else{0})
+if st.epmode{
+task.sys_io_arm(mut st,fd)
+}else if st.io.len()>=task.EP_ENTER and st.ep!=-1{
+if st.ep==-2{
+st.ep=task.sys_epoll_new()
+if st.ep<0{
+st.ep=-1
+}
+}
+if st.ep>=0{
+// Every wait there is gets armed once.
+st.epmode=true
+for i in 0..st.io.len(){
+task.sys_io_arm(mut st,st.sockets[i]/2)
+}
+}
+}
 st.waiting[me]=true
 if until>0{
 st=task.sys_add_timer(own st,me,until)
@@ -1076,34 +1307,31 @@ task.sys_put(own st)
 /// instead of waiting for ever.
 pub fn sys_wake_socket(fd:Int){
 var st=task.sys_state()
-var io:List[Int]=[]
-var sockets:List[Int]=[]
-var woke:List[Int]=[]
+var found:List[(Int,Int)]=[]
+if fd>=0 and fd<task.FD_TABLE{
+// The tasks that wait for it are in its chain (the usual case is none: this is called for every socket that is closed).
+if fd<st.fdh.len(){
+var t=st.fdh[fd]
+while t>=0{
+found.push((st.iseq[st.ipos[t]],t))
+t=st.inx[t]
+}
+}
+}else{
 for i in 0..st.io.len(){
 if st.sockets[i]/2==fd{
-woke.push(st.io[i])
-}else{
-io.push(st.io[i])
-sockets.push(st.sockets[i])
+found.push((st.iseq[i],st.io[i]))
 }
 }
-if woke.is_empty(){
+}
+if found.is_empty(){
 task.sys_put(own st)
 return
 }
-var timers:List[Int]=[]
-var until:List[Int]=[]
-for i in 0..st.timers.len(){
-if not woke.contains(st.timers[i]){
-timers.push(st.timers[i])
-until.push(st.until[i])
-}
-}
-st.io=io
-st.sockets=sockets
-st.timers=timers
-st.until=until
-for t in woke{
+found=found.sort_by(|x|x.0)
+for(_n,t)in found{
+task.sys_io_del(mut st,t)
+task.sys_timer_del(mut st,t)
 st.waiting[t]=false
 if not st.active[t]{
 st.ready.push(t)
@@ -1145,16 +1373,7 @@ if id<0 or id>=st.waiting.len()or not st.waiting[id]{
 task.sys_put(own st)
 return
 }
-var timers:List[Int]=[]
-var until:List[Int]=[]
-for i in 0..st.timers.len(){
-if st.timers[i]!=id{
-timers.push(st.timers[i])
-until.push(st.until[i])
-}
-}
-st.timers=timers
-st.until=until
+task.sys_timer_del(mut st,id)
 st.waiting[id]=false
 if not st.active[id]{
 st.ready.push(id)
@@ -1170,9 +1389,8 @@ task.sys_put(own task.sys_add_timer(own st,me,until))
 }
 fn sys_add_timer(own from:task.Sched,t:Int,until:Int)->task.Sched{
 var st=from
-st.timers.push(t)
-st.until.push(until)
-if st.timers.len()==1{
+task.sys_timer_add(mut st,t,until)
+if st.hu.len()==1{
 st.clock=|_k,ms|task.sys_clock(ms)
 }
 st
@@ -1298,6 +1516,9 @@ st.done.push(false)
 st.failed.push(false)
 st.joined.push(false)
 st.waiting.push(false)
+st.ipos.push(-1)
+st.inx.push(-1)
+st.tpos.push(-1)
 st.scope.push(scope)
 st.next.push(-1)
 st.joiners.push(-1)
@@ -1647,26 +1868,8 @@ st.closers[sc]=h
 let first=st.activity
 let a=task.sys_unlink(mut st,first,id)
 st.activity=a
-var io:List[Int]=[]
-var sockets:List[Int]=[]
-for i in 0..st.io.len(){
-if st.io[i]!=id{
-io.push(st.io[i])
-sockets.push(st.sockets[i])
-}
-}
-st.io=io
-st.sockets=sockets
-var timers:List[Int]=[]
-var until:List[Int]=[]
-for i in 0..st.timers.len(){
-if st.timers[i]!=id{
-timers.push(st.timers[i])
-until.push(st.until[i])
-}
-}
-st.timers=timers
-st.until=until
+task.sys_io_del(mut st,id)
+task.sys_timer_del(mut st,id)
 st.waiting[id]=false
 st
 }
@@ -1777,7 +1980,7 @@ var steps=0
 loop{
 var s=task.sys_state()
 let none_ready=s.head>=s.ready.len()
-if(s.io.len()>0 or s.timers.len()>0)and(s.head==0 or none_ready){
+if(s.io.len()>0 or s.hu.len()>0)and(s.head==0 or none_ready){
 s=task.sys_wake_io(own s,false)
 }
 if s.head>=s.ready.len()or steps>=task.DRIVE_STEPS{
@@ -1795,12 +1998,7 @@ task.sys_run(me,own s,next)
 }
 var s=task.sys_state()
 s.driving=false
-var deadline=-1
-for u in s.until{
-if deadline<0 or u<deadline{
-deadline=u
-}
-}
+let deadline=if s.hu.len()>0{s.hu[0]}else{-1}
 let live=if s.host_scope>=0{s.open[s.host_scope]}else{0}
 // A copy: the host loop keeps it after the scheduler is let go, and the list the scheduler holds is changed by other threads (a count that two threads touch is atomic, or the object is not shared).
 var sockets:List[Int]=[]
@@ -1982,6 +2180,17 @@ fn sys_fail(message:Str)
 /// ready, closed or failed, after at most `ms` milliseconds (-1: no limit); `poll`, or `WSAPoll`.
 @intrinsic
 pub fn sys_poll(sockets:List[Int],ms:Int)->List[Int]
+/// An epoll descriptor for the scheduler's waits for sockets, or -1 where there is none (only native programs for x86-64 Linux have it:
+/// the scheduler polls elsewhere, and under the interpreter).
+@intrinsic
+fn sys_epoll_new()->Int
+/// Has descriptor `ep` tell once (`EPOLLONESHOT`) when socket `fd` has one of `events` (1 to read, 4 to write): 0, or -errno.
+@intrinsic
+fn sys_epoll_arm(ep:Int,fd:Int,events:Int)->Int
+/// The sockets of `ep` that told, after at most `ms` milliseconds (-1: no limit): `socket * 4`, plus 1 when it can be read (or failed,
+/// or was closed) and 2 when it can be written.
+@intrinsic
+fn sys_epoll_wait(ep:Int,ms:Int)->List[Int]
 /// The monotonic clock in nanoseconds (`time.sys_monotonic`), for timed waits.
 @intrinsic
 pub fn sys_now()->Int
