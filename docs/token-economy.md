@@ -9,6 +9,8 @@ Measured with `bench/gen/tokens.py` (a byte-pair model; see its header) on the 2
 
 All 100 Siqod references average 132 tokens.
 
+Scope of every "fewer tokens than Python" figure in this file: short algorithmic tasks (the 25 or 9 small tasks that have a Python reference). On the 30 large tasks (multi-file programs, servers, parsers) the hand-written Siqod references are 33,141 tokens against 28,980 for Python, 14.4 percent more; see "The census with public tokenizers" and "Why the large programs are longer" at the end (2026-12-11).
+
 ## Where the extra tokens go
 
 1. **Fixed boilerplate, 21 tokens against 2.** `use std.io`, `use std.env`, `pub fn main() !io !env {` and the closing brace. Imports, `pub` and the effect list of the entry point say nothing the compiler cannot infer.
@@ -152,3 +154,61 @@ Same protocol and tasks, fresh `sonnet` agents given only the new spec (5108 tok
 What moved: case swap 61 to 8 tokens (`swapcase`), min/max 43 to 20 and word lengths 21 to 10 (the model now writes `xs.min().unwrap()` and `args().map(_.len())`), islands 244 to 206 (a `Set` of tuples instead of integers packed into one number). Worse, by sampling noise or because the model still does not reach for the helper: most frequent 39 to 55 (a `Map` and a loop instead of `counts().entries().max_by(..)`) and factorial 27 to 37 (a loop; `prod` is in the spec but was not used). The one-line list of helpers is not enough for those two; a worked example in the spec is the next thing to try.
 
 Library changes behind it: `swapcase`, `Float` `prod`, native ordering of tuples, structs, enums and lists (generated `cmp` functions, so `Set[(Int, Int)]`, `sort` and `keys()` on such types work in native code), and `Order.Less` as a value, which makes a user `impl Ord` run. A flood fill of 490 000 cells over a `Set[(Int, Int)]` takes 0.29 s natively, so the grid idiom needs no helper. One sample per task, one model: differences of a few tokens on a single task are noise.
+
+## The census with public tokenizers (9.198, 2026-12-11)
+
+`python bench/gen/token_census.py` (full output `bench/gen/results/token-census.txt`), tiktoken `cl100k_base` and `o200k_base` from the local cache, no network. The tokenizers of closed models are not available, so this table orders programs and does not price a run. No change of syntax or names follows from it without the first-try data of 9.120. (The package lives in the user site of the machine that ran it, so it imports without `python -I`; the script falls back to a clearly labelled byte/word proxy when tiktoken is missing.)
+
+| set (tasks) | language | files | cl100k | o200k | per task (cl100k) |
+|---|---|---|---|---|---|
+| 12 with Rust, Go, TypeScript | Siqod | 12 | 735 | 738 | 61.2 |
+| | Rust / Go / TypeScript | 12 | 1435 / 1674 / 1104 | 1441 / 1679 / 1109 | 119.6 / 139.5 / 92.0 |
+| 6 of those 12 with Python | Siqod / Python | 6 | 247 / 332 | 248 / 333 | 41.2 / 55.3 |
+| 25 small, with Python | Siqod / Python | 25 | 622 / 908 | 624 / 910 | 24.9 / 36.3 |
+| 100 small | Siqod | 100 | 5089 | 5100 | 50.9 |
+| 30 large (54 files per language) | Siqod / Python | 54 | 33141 / 28980 | 33273 / 29115 | 1104.7 / 966.0 |
+
+- The two tokenizers agree within 1.1 percent on every set (o200k over cl100k: 1.002 to 1.011).
+- Spec layers: core 1,479 (cl100k) and 1,485 (o200k) tokens, full reference 5,121 and 5,131, the 76 topic sheets 147,179 in all (largest, `math`, 3,297). In the first message of a 6.1 run (prompt template 455 tokens, spec, task text; median task 53 tokens small and 446 large) the core is 74 percent of a small task's message and 62 percent of a large one's; the full reference 91 and 85 percent.
+- Keywords (cl100k and o200k identical): `let`, `var`, `fn`, `return`, `for`, `in`, `and`, `or`, `pub`, `use`, `while`, `struct`, `continue`, `break`, `loop`, `enum`, `const`, `impl` are one token by themselves in 100 percent of their 2,574 uses; `if` 97, `match` 99, `not` 99; `else` only 22 percent and `self` 68, `mut` 68, `true` 47, `false` 35, because the compact layout merges them with a neighbour (`}else{`, `self.`): none is split into more than one token, they share one with the next symbol. Effect marks hardly occur in the references (entry-point effects are inferred): `!net` 5, `!async` 4, `!fs` 1, two tokens each.
+- Identifiers (keywords, comments and string contents left out): one- and two-letter names are 30.0 and 30.0 percent of Siqod's against 20.0 and 23.5 of Python's identifiers on the 6 tasks that have all five languages, 27.1 and 29.6 against 23.7 and 26.7 on the 25 small tasks, 25.9 and 34.1 against 23.9 and 28.6 on the 30 large ones; mean length 3.4 to 3.5 in Siqod, 3.3 to 3.9 in Python. A census, not a rule: the descriptive-names effect of the report comes from obfuscation studies, not from names of one or two words.
+
+## Why the large programs are longer than Python (9.199, 2026-12-11)
+
+`python bench/gen/large_gap.py` (output `bench/gen/results/large-gap.txt`): each token of the 54 + 54 references of the 30 large tasks is shared out over its characters and each character has a construct class, so the classes add up to the file totals (asserted: Siqod 33,141, Python 28,980, difference +4,161 or +14.4 percent). An attribution, not the price of removing a class.
+
+| class | Siqod | Python | difference | share of the +4,161 |
+|---|---|---|---|---|
+| types in parameters, returns and fields | 1,145 | 0 | +1,145 | +28% |
+| `Res`/`Opt` in types | 517 | 0 | +517 | +12% |
+| braces (`{` `}`) against block colons | 1,485 | 436 | +1,049 | +25% |
+| layout (line breaks, indentation) | 2,760 | 5,241 | -2,481 | -60% |
+| signature names and parameters | 1,960 | 1,252 | +708 | +17% |
+| `let` and `var` | 697 | 0 | +697 | +17% |
+| error handling (`?`, `ok`, `err`, `raise`, `try`) | 831 | 250 | +581 | +14% |
+| `pub`, effect marks | 154 | 0 | +154 | +4% |
+| names, numbers, strings, calls, constructors, punctuation | 21,232 | 19,046 | +2,186 | +53% |
+| imports, declarations, comments, control keywords | 2,358 | 2,755 | -397 | -10% |
+
+- By task the ratio runs from 0.99 (f05) to 1.91 (d03, before its rewrite: now 1.24); families: multifile 1.21, concurrent 1.21, server 1.16, parser 1.14, data 1.14, repair 1.03 (per task and per family in the output file). The two largest differences: a05-tinydb +761 tokens (ratio 1.37) and c01-expr-lang +727 (1.32).
+- Language costs: static types in signatures and fields (1,662 with `Res`/`Opt`: 40 percent of the gap), the `let`/`var` marker (17), `pub` (3). They are the price of the checks the language exists for (local reasoning from a signature, mutability stated, visibility stated); the Python references have two type hints in 54 files. Braces are not a cost: Siqod saves 2,481 tokens of layout against Python and pays 1,049 for braces, 1,432 net in its favour.
+- Style costs of the references: the Python references are the tersest Python (no hints, no docstrings, no comments, 4 f-strings), the Siqod ones also have no comments but write one statement per line. The models disagree with the references: in the three five-language runs the final Siqod answer is only +2.2, +2.7 and +0.6 percent longer than the Python answer (1,229 / 1,200 / 1,286 against 1,202 / 1,168 / 1,279 tokens), against +14.4 percent for the references; model Python is 21 to 32 percent longer than the reference Python, model Siqod 9 to 16 percent longer than the reference Siqod. So the 14 percent mixes a language cost with the style of two authors, and the table cannot say how much each is; to separate them five Siqod references need rewriting the way a model would (parked with the model runs). The Siqod references are idiomatic by the longhand counts: no `.set(`, one `.len()==0`, no `.to_str()`, 53 closures in the `_` form against 93 with `|x|`, 47 `Map.new()` and `Set.new()`, 27 `let _=`.
+- Library gaps: none found at the class level (calls to library, builtin and std names are 1,454 tokens against 1,192, +262, 6 percent of the gap).
+
+Top five constructs by cost over Python, and what a change could save, in simulated rewrites of the 54 references (the text is rewritten and re-tokenised, never compiled; no language change is made from tokens alone):
+
+| construct | gap tokens | proposal | sites | tokens saved | of Siqod total | of the gap |
+|---|---|---|---|---|---|---|
+| types in signatures and fields, `Res`/`Opt` | 1,662 | `Res[T]` for `Res[T,Str]` (36 of 63 `Res` types) | 36 | 71 | 0.21% | 1.7% |
+| braces | 1,049 (net -1,432) | none: already cheaper than indentation | | | | |
+| signature names, parameters and commas | 708 | none found | | | | |
+| `let` and `var` | 697 | none on tokens alone (dropping `let` on immutable bindings would save 447, 1.35%, and remove the visible mutability marker) | 426 | 447 | 1.35% | 10.7% |
+| error handling `return err(..)`, `ok(())`, `?`, drops | 581 | `fail EXPR` for `return err(EXPR)` (96 sites, 123 tokens); `let _=` not required for a dropped result (27, 81); `ok(())` implicit at the end of a `Res[(),E]` fn (9, 18); `Map()` and `Set()` for `Map.new()` and `Set.new()` (47, 47) | | | | |
+
+All the proposals together (simulated at once) save 340 tokens: 1.03 percent of the Siqod total and 8.2 percent of the gap; the large set would still be 13.2 percent above Python. The gap is the cost of types, `let`/`var` and `Res`, not of library names or layout. The claim "fewer tokens than Python" therefore holds for short algorithmic tasks (25 tasks: 622 against 908; 12 tasks 247 against 332 on 6), and does not hold for hand-written large programs (33,141 against 28,980); for what models write the large-program difference is 0.6 to 2.7 percent (three runs, one model family each).
+
+## Tokens-to-green from the existing records (9.201, 2026-12-11)
+
+`python bench/gen/eval61/tokens_to_green.py` (output `bench/gen/results/tokens-to-green.txt`, definition in its header). The summaries keep the harness tokens and the agent total per run and per solved task, nothing finer. Per solved task over all runs (failures included), Siqod against Python: harness tokens 2.71, 2.36 and 2.72 times (Sonnet prompt A, Sonnet file-tool, Haiku; 22, 23 and 20 percent of the Siqod harness total is the spec), agent tokens 1.48, 1.34 and 2.03 times. What the harness does not see (the agent shell, reasoning, tool results) is most of the agent total (587,295 of 593,888 tokens a run for Siqod on Sonnet, prompt A), so the language cost is the small part of that ratio. Missing: fresh input, cache read, cache write, output and reasoning apart; per-run records (no paired log-ratio); prices (`bench/gen/eval61/prices.json` holds only null placeholders for the maintainer to fill in, the weighted view refuses until then).
+
+Intervals and power for the comparisons of 6.1 are in `docs/eval-statistics.md`.
