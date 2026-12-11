@@ -93,7 +93,9 @@ def expected():
 
 
 HEAD = '''// The digests of the bit operations of the integer types (7.14), the lines of `expected_bits.txt`, made by `tools/gen_bits.py` from a model in plain
-// Python integers. Generated: change the script, not this file. The same lines on the interpreter, natively, on wasm and under qemu.
+// Python integers. Generated: change the script, not this file. The same lines on the interpreter, natively, on wasm and under qemu; natively also with
+// the argument `soft`, which switches the optional CPU instructions off (`crypto.use_hardware(false)`: `popcnt` on x86-64) before anything is computed.
+use std.crypto
 struct Dg{
 n:Int
 h1:Int

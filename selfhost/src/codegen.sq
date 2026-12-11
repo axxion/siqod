@@ -403,7 +403,7 @@ return buf0
 if name=="Bytes.to_buf"{
 return true
 }
-if name=="Int.trailing_zeros"or name=="Int.rotr32"or name=="Int.rotr64"or name=="crypto.sys_sha_hw"or name=="crypto.sys_sha256_ni"{
+if name=="Int.trailing_zeros"or name=="Int.rotr32"or name=="Int.rotr64"or name=="crypto.sys_sha_hw"or name=="crypto.sys_sha256_ni"or is_bit_op(name){
 return true
 }
 if(name=="index"or name=="index_set")and types.vector_lane(t0).is_some(){
@@ -743,11 +743,15 @@ _=>{}
 }
 -1
 }
+// The bit operations of 9.57 on a 64-bit pattern: the number of one bits, the zero bits above the highest one, the bytes reversed, the bits reversed.
+fn is_bit_op(name:Str)->Bool{
+name=="Int.sys_popcount"or name=="Int.sys_clz"or name=="Int.sys_bswap"or name=="Int.sys_rbit"
+}
 fn builtin_kind(cx:tyctx.Cx,f:sir.Func,name:Str,args:List[Int])->Int{
 if cell_op(name)or name=="Buf.store16"or vstore_op(name){
 return 2
 }
-if vector_op(name).is_some()or name=="Int.trailing_zeros"or name=="Int.rotr32"or name=="Int.rotr64"{
+if vector_op(name).is_some()or name=="Int.trailing_zeros"or name=="Int.rotr32"or name=="Int.rotr64"or is_bit_op(name){
 return 0
 }
 if name=="index_set"and is_vector(f,args[0]){
@@ -959,7 +963,7 @@ if name=="List.push"or name=="List.set"or name=="Buf.set"or name=="Str.append"or
 reuse[v].push(Hint.HReuse(args[0]))
 }
 // A 64-bit `wrap_add` or `wrap_sub` and the rotates are two-address operations.
-if(name=="Int.rotr32"or name=="Int.rotr64"or name.ends_with(".wrap_add")or name.ends_with(".wrap_sub"))and args.len()>0 and int_class(f.ty(args[0])){
+if(name=="Int.rotr32"or name=="Int.rotr64"or name=="Int.sys_bswap"or name.ends_with(".wrap_add")or name.ends_with(".wrap_sub"))and args.len()>0 and int_class(f.ty(args[0])){
 reuse[v].push(Hint.HReuse(args[0]))
 if name.ends_with(".wrap_add")and args.len()>1 and int_class(f.ty(args[1])){
 reuse[v].push(Hint.HReuse(args[1]))
@@ -2311,6 +2315,8 @@ uses_sys:Bool
 uses_buf:Bool
 // The program calls `crypto.sys_sha_hw` or `crypto.sys_sha256_ni` (x86-64: the routines are emitted).
 uses_sha:Bool
+// The program calls a bit operation of 9.57 (the routines of the runtime are emitted).
+uses_bits:Bool
 // Whether an effect is replaced (`sys.fake0`, ...): the data area then holds the three words.
 uses_fakes:Bool
 // Whether the word of a page for tests (`sys.fake3` of `web`) is used: the data area then holds the word `web_word` names.
@@ -2735,6 +2741,52 @@ self.a.load(if w==8{B64}else{B32},RAX,x64.mem_base(p,disp))
 self.a.mov_ri(RDX,word)
 self.a.alu_rr(x64.ALU_CMP,B64,RAX,RDX)
 self.a.jcc(x64.CC_NE,no)
+}
+// The bit operations of 9.57 on the 64 bits of `args[0]`. AArch64 has an instruction for each (`cnt` and `addv`, `clz`, `rev`, `rbit`); x86-64 has
+// `bswap` and `bsr` (the zero is made 64) and tests for `popcnt` in the routine it calls when it has not been tested yet or the CPU has none;
+// RISC-V has none and calls the routines of the runtime, which compute the same in software.
+fn bit_op(mut self,v:Int,name:Str,args:List[Int]){
+let h=self.h
+if self.a.rv or(not self.a.arm and(name=="Int.sys_rbit"or name=="Int.sys_popcount")){
+self.into(RAX,args[0])
+if name=="Int.sys_popcount"{
+self.uses_bits=true
+if self.a.rv{
+self.a.call(h.bits_pc)
+}else{
+// x86-64: `popcnt` when the state word says the CPU has it; the routine decides (and asks the CPU) otherwise.
+let slow=self.a.new_label()
+let done=self.a.new_label()
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_data(runtime.D_POPCNT),1)
+self.a.jcc(x64.CC_NE,slow)
+self.a.popcnt(RAX,RAX)
+self.a.jmp(done)
+self.a.bind(slow)
+self.a.call(h.bits_pc)
+self.a.bind(done)
+}
+}else{
+self.uses_bits=true
+self.a.call(if name=="Int.sys_clz"{h.bits_clz}else if name=="Int.sys_bswap"{h.bits_bswap}else{h.bits_rbit})
+}
+self.store(v,RAX)
+return
+}
+let x=self.src(args[0],RCX)
+let w=self.dest(v)
+if name=="Int.sys_popcount"{
+self.a.popcnt(w,x)
+}else if name=="Int.sys_clz"{
+self.a.lzcnt(w,x,SCRATCH)
+}else if name=="Int.sys_rbit"{
+self.a.rbit(w,x)
+}else{
+if w!=x{
+self.a.mov_rr(B64,w,x)
+}
+self.a.bswap(w)
+}
+self.store(v,w)
 }
 fn string_label(mut self,s:Str)->Int{
 runtime.str_label(mut self.a,mut self.st,s)
@@ -6587,6 +6639,10 @@ if name.starts_with("List.setfld"){
 self.list_setfld(v,name,args)
 return
 }
+if is_bit_op(name){
+self.bit_op(v,name,args)
+return
+}
 if name=="Int.trailing_zeros"{
 let x=self.src(args[0],RCX)
 let w=self.dest(v)
@@ -9591,7 +9647,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0}
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_bits:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0}
 return g
 }
 pub const TARGET_LINUX=0
@@ -9901,6 +9957,9 @@ let tt=runtime.trap_text(mut g.a,mut g.st)
 runtime.emit_helpers(mut g.a,g.rt,g.h,tt,target!=TARGET_WINDOWS and not is_freestanding(target))
 if g.uses_sha and not g.a.arm and not g.a.rv{
 runtime.emit_sha_helpers(mut g.a,g.rt,g.h)
+}
+if g.uses_bits{
+runtime.emit_bits_helpers(mut g.a,g.h)
 }
 if g.uses_buf{
 let neg=runtime.str_label(mut g.a,mut g.st,"bad buffer length")

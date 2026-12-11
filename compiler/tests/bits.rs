@@ -81,6 +81,10 @@ fn the_lines_are_the_same_natively_for_every_number_of_threads() {
         assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
         assert_lines(&common::text(&ran.stdout), &format!("native, {threads} threads"));
     }
+    // With the optional CPU instructions switched off (`popcnt`): the software routines give the same lines.
+    let ran = common::output_within(Command::new(&exe).arg("soft").env("SIQ_THREADS", "1")).unwrap();
+    assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "soft");
+    assert_lines(&common::text(&ran.stdout), "native, CPU instructions off");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

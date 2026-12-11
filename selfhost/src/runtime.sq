@@ -57,7 +57,9 @@ pub const D_WAKE_SLEEP=208
 pub const D_TLS_X=216
 // 0 before the first test, 1 when the CPU has the SHA-256 instructions, 2 when it has not, 3 when a program switched them off (`crypto.sys_sha_hw`).
 pub const D_SHA_HW=224
-pub const DATA_SIZE=232
+// x86-64: 0 before the first test, 1 when the CPU has `popcnt`, 2 when it has not, 3 when a program switched the optional instructions off (`crypto.use_hardware(false)`): 9.57.
+pub const D_POPCNT=232
+pub const DATA_SIZE=240
 // The allocator block of a thread: the count of live objects, the free lists and the chunk, laid out as
 // the runtime's data from offset 0 (the block of the main thread); then the thread's closure, its result
 // (integer and float), its handle (Linux: the thread id, cleared by the kernel when the thread is gone) and its
@@ -203,6 +205,11 @@ pub bytes_of:Int
 // x86-64: (rdi: 0 ask, 1 switch off, 2 allow again) -> 1 when the SHA-256 instructions are in use; `sha256_ni`: (rdi: the state, a list of 8 words, rsi: data, rdx: the offset of the first block, rcx: the number of blocks) -> the state after them, a new list
 pub sha_hw:Int
 pub sha256_ni:Int
+// The bit operations (9.57, `emit_bits_helpers`; the value in rax and the result in rax, rcx and rdx are clobbered): the number of one bits (x86-64 with the `popcnt` of the CPU when it has it, else and on RISC-V in software), the zero bits above the highest one (RISC-V), the bytes reversed (RISC-V), the bits reversed (x86-64 and RISC-V)
+pub bits_pc:Int
+pub bits_clz:Int
+pub bits_bswap:Int
+pub bits_rbit:Int
 // `Buf[T]` (`emit_buf_helpers`, only in programs that use one).
 // (rdi: n, rsi: element size) -> a buffer of n zeros; traps when n is negative or past 2^40
 pub buf_new:Int
@@ -233,7 +240,7 @@ pub fn trap_text(mut a:x64.Asm,mut st:Strings)->TrapText{
 TrapText{index:str_label(mut a,mut st,"index %1 out of bounds for length %2"),slice:str_label(mut a,mut st,"slice %1..%2 out of bounds for length %3"),bytes:str_label(mut a,mut st,"byte range %1..%2 is not within a text of %3 bytes at character boundaries")}
 }
 pub fn new_helpers(mut a:x64.Asm)->Helpers{
-Helpers{show_int:a.new_label(),show_char:a.new_label(),str_eq:a.new_label(),concat:a.new_label(),str_append:a.new_label(),list_push:a.new_label(),unique:a.new_label(),insert:a.new_label(),remove:a.new_label(),set:a.new_label(),str_cmp:a.new_label(),zalloc:a.new_label(),to_c:a.new_label(),from_c:a.new_label(),byte_slice:a.new_label(),str_slice:a.new_label(),list_slice:a.new_label(),list_eq:a.new_label(),bytes_slice:a.new_label(),bytes_of:a.new_label(),sha_hw:a.new_label(),sha256_ni:a.new_label(),buf_new:a.new_label(),buf_unique:a.new_label(),buf_set:a.new_label(),buf_set_f32:a.new_label(),buf_set_f64:a.new_label(),buf_copy:a.new_label(),trap_fmt:a.new_label()}
+Helpers{show_int:a.new_label(),show_char:a.new_label(),str_eq:a.new_label(),concat:a.new_label(),str_append:a.new_label(),list_push:a.new_label(),unique:a.new_label(),insert:a.new_label(),remove:a.new_label(),set:a.new_label(),str_cmp:a.new_label(),zalloc:a.new_label(),to_c:a.new_label(),from_c:a.new_label(),byte_slice:a.new_label(),str_slice:a.new_label(),list_slice:a.new_label(),list_eq:a.new_label(),bytes_slice:a.new_label(),bytes_of:a.new_label(),sha_hw:a.new_label(),sha256_ni:a.new_label(),bits_pc:a.new_label(),bits_clz:a.new_label(),bits_bswap:a.new_label(),bits_rbit:a.new_label(),buf_new:a.new_label(),buf_unique:a.new_label(),buf_set:a.new_label(),buf_set_f32:a.new_label(),buf_set_f64:a.new_label(),buf_copy:a.new_label(),trap_fmt:a.new_label()}
 }
 // Static string objects, laid out like heap strings: `[rc = -1 | len | bytes]`.
 pub struct Strings{
@@ -624,6 +631,123 @@ emit_slices(mut a,rt,h,tt)
 emit_list_eq(mut a,h)
 emit_cold_dups(mut a)
 }
+// One step of the byte swap in software (RISC-V, and the bit reversal of x86-64 ends with `bswap`): the bytes of rax in reverse order. Clobbers rcx and rdx.
+fn bswap_soft(mut a:x64.Asm){
+for t in [(8,0x00FF00FF00FF00FF),(16,0x0000FFFF0000FFFF)]{
+a.mov_rr(B64,RCX,RAX)
+a.shift_ri(x64.SH_SHR,B64,RCX,t.0)
+a.mov_ri(RDX,t.1)
+a.alu_rr(x64.ALU_AND,B64,RCX,RDX)
+a.alu_rr(x64.ALU_AND,B64,RAX,RDX)
+a.shift_ri(x64.SH_SHL,B64,RAX,t.0)
+a.alu_rr(x64.ALU_OR,B64,RAX,RCX)
+}
+a.mov_rr(B64,RCX,RAX)
+a.shift_ri(x64.SH_SHR,B64,RCX,32)
+a.shift_ri(x64.SH_SHL,B64,RAX,32)
+a.alu_rr(x64.ALU_OR,B64,RAX,RCX)
+}
+// The bit operations of 9.57 that the instruction set has no instruction for, as routines of the runtime (the value in rax, the result in rax; rcx and rdx are clobbered, nothing else):
+// x86-64: `bits_pc` (`popcnt` when the CPU has it, tested once in `D_POPCNT`; software otherwise) and `bits_rbit`; RISC-V: all four. AArch64 has an instruction for each: no routines.
+pub fn emit_bits_helpers(mut a:x64.Asm,h:Helpers){
+if a.arm{
+return
+}
+a.align(16,0xCC)
+a.bind(h.bits_pc)
+{
+let soft=a.new_label()
+if not a.rv{
+let hw=a.new_label()
+a.alu_mi(x64.ALU_CMP,B64,x64.mem_data(D_POPCNT),1)
+a.jcc(x64.CC_E,hw)
+a.alu_mi(x64.ALU_CMP,B64,x64.mem_data(D_POPCNT),0)
+a.jcc(x64.CC_NE,soft)
+// The first call: ask the CPU (cpuid leaf 1, bit 23 of ecx), keep the answer, and start again.
+a.push(RBX)
+a.push(RAX)
+a.mov_ri(RAX,1)
+a.cpuid()
+a.mov_rr(B64,RAX,RCX)
+a.shift_ri(x64.SH_SHR,B64,RAX,23)
+a.alu_ri(x64.ALU_AND,B64,RAX,1)
+a.mov_ri(RDX,2)
+a.alu_rr(x64.ALU_SUB,B64,RDX,RAX)
+a.store(B64,x64.mem_data(D_POPCNT),RDX)
+a.pop(RAX)
+a.pop(RBX)
+a.jmp(h.bits_pc)
+a.bind(hw)
+a.popcnt(RAX,RAX)
+a.ret()
+}
+a.bind(soft)
+a.mov_rr(B64,RCX,RAX)
+a.shift_ri(x64.SH_SHR,B64,RCX,1)
+a.mov_ri(RDX,0x5555555555555555)
+a.alu_rr(x64.ALU_AND,B64,RCX,RDX)
+a.alu_rr(x64.ALU_SUB,B64,RAX,RCX)
+a.mov_ri(RDX,0x3333333333333333)
+a.mov_rr(B64,RCX,RAX)
+a.alu_rr(x64.ALU_AND,B64,RAX,RDX)
+a.shift_ri(x64.SH_SHR,B64,RCX,2)
+a.alu_rr(x64.ALU_AND,B64,RCX,RDX)
+a.alu_rr(x64.ALU_ADD,B64,RAX,RCX)
+a.mov_rr(B64,RCX,RAX)
+a.shift_ri(x64.SH_SHR,B64,RCX,4)
+a.alu_rr(x64.ALU_ADD,B64,RAX,RCX)
+a.mov_ri(RDX,0x0F0F0F0F0F0F0F0F)
+a.alu_rr(x64.ALU_AND,B64,RAX,RDX)
+a.mov_ri(RDX,0x0101010101010101)
+a.imul_rr(B64,RAX,RDX)
+a.shift_ri(x64.SH_SHR,B64,RAX,56)
+a.ret()
+}
+if a.rv{
+// The zero bits above the highest one bit: the top 32, 16, 8, 4, 2 and 1 bits are tested in turn; a zero adds 63 and one more.
+a.align(16,0xCC)
+a.bind(h.bits_clz)
+let done=a.new_label()
+a.mov_ri(RDX,0)
+for k in [32,16,8,4,2,1]{
+let skip=a.new_label()
+a.mov_rr(B64,RCX,RAX)
+a.shift_ri(x64.SH_SHR,B64,RCX,64-k)
+a.test_rr(B64,RCX,RCX)
+a.jcc(x64.CC_NE,skip)
+a.alu_ri(x64.ALU_ADD,B64,RDX,k)
+a.shift_ri(x64.SH_SHL,B64,RAX,k)
+a.bind(skip)
+}
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,done)
+a.alu_ri(x64.ALU_ADD,B64,RDX,1)
+a.bind(done)
+a.mov_rr(B64,RAX,RDX)
+a.ret()
+a.align(16,0xCC)
+a.bind(h.bits_bswap)
+bswap_soft(mut a)
+a.ret()
+}
+a.align(16,0xCC)
+a.bind(h.bits_rbit)
+for t in [(1,0x5555555555555555),(2,0x3333333333333333),(4,0x0F0F0F0F0F0F0F0F)]{
+a.mov_rr(B64,RCX,RAX)
+a.shift_ri(x64.SH_SHR,B64,RCX,t.0)
+a.mov_ri(RDX,t.1)
+a.alu_rr(x64.ALU_AND,B64,RCX,RDX)
+a.alu_rr(x64.ALU_AND,B64,RAX,RDX)
+a.shift_ri(x64.SH_SHL,B64,RAX,t.0)
+a.alu_rr(x64.ALU_OR,B64,RAX,RCX)
+}
+if a.rv{
+bswap_soft(mut a)
+}else{
+a.bswap(RAX)
+}
+a.ret()
+}
 // The SHA-256 of x86-64 with the CPU's instructions (SHA-NI: `sha256rnds2`, `sha256msg1`, `sha256msg2`), for `crypto.sys_sha_hw` and `crypto.sys_sha256_ni`; emitted only in a
 // program that calls them, and only for x86-64. `sha_hw` tells whether the CPU has them (`cpuid` leaf 7, bit 29 of ebx, with SSSE3 and SSE4.1 of leaf 1), once, in `D_SHA_HW`.
 pub fn emit_sha_helpers(mut a:x64.Asm,rt:Runtime,h:Helpers){
@@ -638,6 +762,7 @@ let yes=a.new_label()
 a.alu_ri(x64.ALU_CMP,B64,RDI,1)
 a.jcc(x64.CC_NE,not_off)
 a.store_imm(B64,x64.mem_data(D_SHA_HW),3)
+a.store_imm(B64,x64.mem_data(D_POPCNT),3)
 a.mov_ri(RAX,0)
 a.ret()
 a.bind(not_off)
@@ -647,6 +772,7 @@ a.load(B64,RAX,x64.mem_data(D_SHA_HW))
 a.alu_ri(x64.ALU_CMP,B64,RAX,3)
 a.jcc(x64.CC_NE,ask)
 a.store_imm(B64,x64.mem_data(D_SHA_HW),0)
+a.store_imm(B64,x64.mem_data(D_POPCNT),0)
 a.bind(ask)
 a.load(B64,RAX,x64.mem_data(D_SHA_HW))
 a.test_rr(B64,RAX,RAX)
