@@ -7,7 +7,9 @@
 //!   eight times) ends in a program with no errors;
 //! - `// expect: note TEXT`: a note of the first diagnostic contains TEXT;
 //! - `// expect: count N`: the program has N errors (one per unknown name, not one per consequence);
-//! - `// expect: clean`: no diagnostic at all.
+//! - `// expect: clean`: no diagnostic at all;
+//! - `// expect: compiles`: no error (warnings are allowed): the program is right as written;
+//! - `// expect: warns CODE`: a warning with that code (the compiler accepts the program and says what it would rather read).
 //!
 //! Also here: the mistakes that need a package of several modules (a fix goes to the file with the error, a test is shown with the
 //! file that defines it), the error types of the library (every one has `text()`), and the table of effects of common calls in the
@@ -75,6 +77,14 @@ fn each_mistake_of_the_outside_model_has_the_hint_it_needs() {
             if e == "clean" {
                 if !first.is_empty() {
                     why.push(format!("expected no diagnostic, found {}", first.iter().map(|d| d.get("code").and_then(|c| c.as_str()).unwrap_or("?").to_string()).collect::<Vec<_>>().join(" ")));
+                }
+            } else if e == "compiles" {
+                if errors(&first) != 0 {
+                    why.push(format!("expected a program that compiles, found {:?}", first.iter().map(|d| d.get("code").and_then(|c| c.as_str()).unwrap_or("?").to_string()).collect::<Vec<_>>()));
+                }
+            } else if let Some(c) = e.strip_prefix("warns ") {
+                if !first.iter().any(|d| d.get("code").and_then(|x| x.as_str()) == Some(c.trim()) && d.get("severity").and_then(|x| x.as_str()) == Some("warning")) {
+                    why.push(format!("no warning {c}: {:?}", first.iter().map(|d| d.get("code").and_then(|c| c.as_str()).unwrap_or("?").to_string()).collect::<Vec<_>>()));
                 }
             } else if let Some(n) = e.strip_prefix("count ") {
                 let want: usize = n.trim().parse().unwrap();
@@ -343,7 +353,14 @@ fn a_regex_count_is_written_with_an_escaped_brace() {
     assert_eq!(common::interp(escaped).unwrap(), "true false\n");
     assert!(common::codes(escaped).is_empty(), "{:?}", common::codes(escaped));
     let plain = escaped.replace("\\{4}", "{4}");
-    assert_eq!(common::codes(&plain), ["W0007"]);
+    // In the text given to `regex.compile` it is an error (external evaluation run 1: the model ignored the warning and matched `\d4`); elsewhere the warning stays.
+    assert_eq!(common::codes(&plain), ["E0006"]);
+    let elsewhere = "fn main() {
+    let label = \"x{4}\"
+    print(label)
+}
+";
+    assert_eq!(common::codes(elsewhere), ["W0007"]);
     // `\d` with one backslash passes through (with the warning) and means the same.
     let single = escaped.replace("\\\\d", "\\d");
     assert_eq!(common::interp(&single).unwrap(), "true false\n");

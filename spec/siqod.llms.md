@@ -21,6 +21,8 @@ Top-level statements are the body of `main` (then no `fn main`); items may come 
 
 Types, traits and variants are `PascalCase`; functions, values, fields and modules `snake_case`; constants `SCREAMING_CASE`.
 Shadowing: a new `let x` hides the old one in its block. Unused bindings warn; prefix with `_`.
+A capital name in `let` or `for` (`let W = 5`) is a variable with the warning W0009 (write `w`), unless the file declares that name as a variant, constant or type; in a `match` arm it is a variant (E0409 when no enum has it).
+Not usable as names: `fn let var const type struct enum trait impl pub use as if else match for in while loop break continue return mut own requires ensures invariant comptime unsafe extern defer self Self assert with dyn and or not true false`. (`test prop bench fuzz asm` are words only where an item starts.)
 
 ## Values and types
 
@@ -98,6 +100,8 @@ twice(inc,c)+add(1,2)
 - A closure may take a tuple apart: `pairs.map(|(i, x)| i * x)`, or `|i, x|` for one pair (`m.entries().map(|k, v| ..)`).
 - A method with no parameters and no effects that only reads `self` may be written without `()` (`s.len`, `c.code`), unless a function is expected.
 - A closure given directly as an argument may change an outer `var` while the call runs (`xs.for_each(|x| total += x)`, `task.scope`); a kept closure (stored, returned, `s.spawn`, in a `let`) copies it: E0483 (`Shared`). The rest (E0484, `serve` handlers, E0485): `siq topic tasks`.
+- A `mut self` receiver and `mut` arguments are read after the others: `m.f(m.g())` sees `g`'s change.
+- As statements `xs.sort()`, `xs.sort_by(f)`, `xs.reverse()` change `xs`; in an expression (`m.keys().sort()`) they give the copy.
 
 ## Structs, enums, matching
 
@@ -315,4 +319,5 @@ cbrt(x)
 | `let f: Float = n` with `n: Int` | `let f = n.to[Float]()` |
 | `"n=" + n` with `n: Int` | `"n={n}"` (`+` joins only two `Str`) |
 | `x.to_string()`, `s.parse::<Int>()`, `n.digits(2)` | `"{x}"`, `s.int()`, `n.radix(2)` |
+| `"{xs.max()}"` | `"{xs.max().unwrap()}"` |
 | `var none = true` | another name: `none`, `panic`, `todo` are built in |

@@ -5,6 +5,7 @@ use pkg.ast
 use pkg.diag
 use pkg.astdump
 use pkg.delim
+use pkg.builtins
 use pkg.lexer
 use pkg.tree
 pub struct Parser{
@@ -27,6 +28,11 @@ depth:Int
 deep_said:Bool
 // How many diagnostics there were when it was said (the ones after it are dropped).
 deep_keep:Int
+// Set while the pattern of a `let`, a `for` or a destructured closure parameter is read: a binding that cannot fail, where a capital
+// name no declaration of the file owns is a variable (`let W = 5`); in a `match` arm it is a variant.
+irref:Bool
+// The capital names the file declares (variants, constants, types): in a `let` they keep their meaning.
+caps:List[Str]
 }
 // The deepest nesting a program may have, in steps of the parser (about three for a parenthesis or a block, one for a term of a
 // long sum or a link of a method chain). Real code stays under 100.
@@ -37,6 +43,51 @@ pub fn max_depth()->Int{
 const LOOP_STEPS=12
 fn is_upper(s:Str)->Bool{
 s.byte_len()>0 and s.byte_at(0)>=65 and s.byte_at(0)<=90
+}
+// The capital names a file declares: the variants of its enums, its constants and the names of its types. A capital name that is none of
+// these (and no name of the language) is a variable in the pattern of a `let` or a `for`.
+fn declared_capitals(toks:List[lexer.Token])->List[Str]{
+var out:List[Str]=[]
+var i=0
+while i<toks.len(){
+let k=toks[i].kind
+if(k=="Const"or k=="Struct"or k=="Enum"or k=="Trait"or k=="Type")and i+1<toks.len()and toks[i+1].kind=="Ident"{
+out.push(toks[i+1].text)
+}
+if k=="Enum"{
+var j=i+1
+while j<toks.len()and toks[j].kind!="LBrace"and toks[j].kind!="Eof"{
+j+=1
+}
+var braces=0
+var inner=0
+while j<toks.len(){
+let t=toks[j].kind
+if t=="LBrace"{
+braces+=1
+}else if t=="RBrace"{
+braces-=1
+if braces<=0{
+break
+}
+}else if t=="LParen"or t=="LBracket"{
+inner+=1
+}else if t=="RParen"or t=="RBracket"{
+inner-=1
+}else if t=="Ident"and braces==1 and inner==0 and(toks[j-1].kind=="LBrace"or toks[j-1].kind=="Comma"or toks[j-1].kind=="Newline"){
+out.push(toks[j].text)
+}
+j+=1
+}
+}
+i+=1
+}
+out
+}
+// A capital name in the pattern of a `let` or `for` that is a new variable: not declared in the file, no name of the language, no
+// literal of another language (`None`, `True`).
+fn capital_binds(name:Str,caps:List[Str])->Bool{
+is_upper(name)and not caps.contains(name)and not builtins.builtin_types().contains(name)and not["Map","OrdMap","Set","Self","Some","None","Ok","Err","True","False"].contains(name)
 }
 // `Name`, `a.b.Name`, `Self`, `Name[Args]` read as a type in an expression.
 fn is_type_path(e:ast.Expr)->Bool{
@@ -284,11 +335,32 @@ word=false
 }
 if word{
 self.error_here("E0100","expected identifier, found keyword `{text}`")
+self.reserved_note()
 }else{
 let found=self.describe()
 self.error_here("E0100","expected identifier, found {found}")
 }
 err("")
+}
+// A reserved word where a name is wanted (`let loop = 1`, `var and = 0`): the error says so and what to do.
+fn reserved_note(mut self){
+let text=lexer.kind_text(self.kind())
+if text==""or self.diags.is_empty(){
+return
+}
+for k in 0..text.byte_len(){
+let b=text.byte_at(k)
+if not((b>=97 and b<=122)or(b>=65 and b<=90)){
+return
+}
+}
+var d=self.diags[self.diags.len()-1]
+if d.lo!=self.lo()or d.warning{
+return
+}
+d.note("`{text}` is a reserved word, so it cannot name a variable, a parameter, a field or a function; choose another name (`{text}_`, or what it holds). The reserved words are listed in `siq topic` (the core sheet)")
+let at=self.diags.len()-1
+self.diags.set(at,d)
 }
 // Statement and item terminator: a newline, or a following `}` or the end of the file.
 fn end_line(mut self)->Res[Bool,Str]{
@@ -1368,7 +1440,10 @@ let init=self.expr()
 kind=ast.StmtKind.Var{name:name,ty:ty,init:init}
 }else if k=="Let"{
 let _kw=self.bump()
-let pat=self.pat()?
+self.irref=true
+let found=self.pat()
+self.irref=false
+let pat=found?
 var ty:Opt[ast.Type]=none
 var tylo=self.lo()
 if self.eat("Colon"){
@@ -1563,6 +1638,43 @@ params.push(ast.ClosureParam{name:n,ty:none,mode:ast.ParamMode.Borrow})
 }
 ast.expr(ast.ExprKind.Closure{params:params,ret:none,body:e},at,at)
 }
+// A text given to `regex.compile` (or another function of `std.regex`) that interpolates a lone number (`"\d{4}"`) cannot be what was
+// meant: a count of a regular expression is always the intent, so the warning W0007 of the lexer is an error there, with the same patch.
+fn regex_counts(mut self,callee:ast.Expr,args:List[ast.Arg]){
+match callee.kind{
+Field{base,..}=>{
+match base.kind{
+Ident(m)=>{
+if m!="regex"{
+return
+}
+}
+_=>return
+}
+}
+_=>return
+}
+for a in args{
+match a.expr.kind{
+StrLit(_)=>{
+for i in 0..self.diags.len(){
+let d=self.diags[i]
+if d.code=="W0007"and d.warning and d.lo>=a.expr.span.lo and d.hi<=a.expr.span.hi{
+var e=diag.error("E0006",d.lo,d.hi,"a count of a regular expression is written `\\\{`: `\{{self.src.byte_slice(d.lo+1,d.hi-1)}\}` in a text interpolates the number")
+for f in d.fixes{
+e.fix(f.lo,f.hi,f.text)
+}
+for n in d.notes{
+e.note(n)
+}
+self.diags.set(i,e)
+}
+}
+}
+_=>{}
+}
+}
+}
 fn postfix_chain(mut self)->ast.Expr{
 let before=self.depth
 let e=self.postfix_links()
@@ -1585,6 +1697,7 @@ let saved=self.no_struct
 self.no_struct=false
 let args=self.call_args()
 self.no_struct=saved
+self.regex_counts(e,args)
 e=self.mk(ast.ExprKind.Call{callee:e,args:args},lo)
 }else if k=="LBracket"{
 let _open=self.bump()
@@ -1972,7 +2085,10 @@ d.fix(op.lo,next.lo,"")
 self.diags.set(n,d)
 }
 fn for_rest(mut self)->Res[(ast.Pat,ast.Expr,ast.Block),Str]{
-let pat=self.pat()?
+self.irref=true
+let found=self.pat()
+self.irref=false
+let pat=found?
 self.expect("In")?
 let iter=self.expr_s(false)
 let body=self.block()?
@@ -2160,7 +2276,10 @@ mode=ast.ParamMode.Mut
 mode=ast.ParamMode.Own
 }
 if self.at("LParen"){
-let pat=self.pat_single()?
+self.irref=true
+let found=self.pat_single()
+self.irref=false
+let pat=found?
 name=ast.ident("_p{pat.span.lo}",pat.span.lo,pat.span.hi)
 dpats.push(pat)
 dnames.push(name)
@@ -2336,7 +2455,7 @@ kind=ast.PatKind.Variant{path:path,args:args}
 }else if self.at("LBrace")and is_upper(last){
 let parts=self.pat_fields()?
 kind=ast.PatKind.Struct{path:path,fields:parts.0,rest:parts.1}
-}else if path.len()==1 and not is_upper(path[0].name)and path[0].name!="none"{
+}else if path.len()==1 and((not is_upper(path[0].name)and path[0].name!="none")or(self.irref and capital_binds(path[0].name,self.caps))){
 kind=ast.PatKind.Bind(path[0])
 }else{
 kind=ast.PatKind.Path(path)
@@ -2344,6 +2463,7 @@ kind=ast.PatKind.Path(path)
 }else{
 let found=self.describe()
 self.error_here("E0109","expected a pattern, found {found}")
+self.reserved_note()
 return err("")
 }
 ok(ast.pat(kind,lo,self.prev_hi()))
@@ -2396,7 +2516,7 @@ var diags=prior
 for d in lexed.diags{
 diags.push(d)
 }
-var p=Parser{toks:lexed.toks,pos:0,no_struct:false,src:src,diags:diags,holes:[],hole_live:[],bare:[],embeds:embeds,depth:0,deep_said:false,deep_keep:0}
+var p=Parser{toks:lexed.toks,pos:0,no_struct:false,src:src,diags:diags,holes:[],hole_live:[],bare:[],embeds:embeds,depth:0,deep_said:false,deep_keep:0,irref:false,caps:declared_capitals(lexed.toks)}
 let m=p.module()
 var all=p.diags
 if p.deep_said{
@@ -2476,7 +2596,7 @@ var found:List[(Int,Str)]=[]
 for e in embed_paths(src,lo,hi){
 found.push((e.0,""))
 }
-var p=Parser{toks:lexed.toks,pos:0,no_struct:false,src:src,diags:[],holes:[],hole_live:[],bare:[],embeds:found,depth:0,deep_said:false,deep_keep:0}
+var p=Parser{toks:lexed.toks,pos:0,no_struct:false,src:src,diags:[],holes:[],hole_live:[],bare:[],embeds:found,depth:0,deep_said:false,deep_keep:0,irref:false,caps:declared_capitals(lexed.toks)}
 let _m=p.module()
 for d in p.diags{
 if not d.warning{

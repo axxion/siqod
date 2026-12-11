@@ -121,6 +121,39 @@ fn every_topic_sheet_checks() {
     assert!(ran >= 10, "only {ran} blocks in the sheets");
 }
 
+/// The core says which words cannot be names (a model wrote `let loop = ...`, external evaluation run 1): every keyword of the language
+/// that the compiler refuses as a variable name is a word of the core, and the words the core lists as extra are refused.
+#[test]
+fn the_core_names_every_reserved_word() {
+    let core = spec("core.md");
+    let words: std::collections::BTreeSet<String> = core.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| !w.is_empty()).map(|w| w.to_string()).collect();
+    let header = std::fs::read_to_string(common::root().join("compiler/std/cheader.sq")).unwrap();
+    let line = header.lines().find(|l| l.starts_with("const KEYWORDS")).expect("the list of keywords of std.cheader");
+    let keywords: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
+    assert!(keywords.len() > 40, "{keywords:?}");
+    let mut reserved = vec![];
+    for kw in &keywords {
+        let (ok, _) = common::check(&format!("fn main() {{
+    let {kw} = 3
+    print(1)
+}}
+"));
+        if !ok {
+            reserved.push(kw.to_string());
+        }
+    }
+    assert!(reserved.len() > 30, "{reserved:?}");
+    let missing: Vec<&String> = reserved.iter().filter(|w| !words.contains(w.as_str())).collect();
+    assert!(missing.is_empty(), "words the compiler refuses as names that the core does not name: {missing:?}");
+    // The line of the extra words: each of them is refused as a name.
+    let extra = core.lines().find(|l| l.starts_with("- Reserved:")).expect("the Reserved line");
+    let listed: Vec<&str> = extra.split('`').skip(1).step_by(2).flat_map(|c| c.split(' ')).collect();
+    assert!(listed.len() >= 10, "{listed:?}");
+    for w in listed {
+        assert!(reserved.iter().any(|r| r == w), "`{w}` is listed as reserved but the compiler accepts it as a name");
+    }
+}
+
 /// The core and the full reference point at the sheets that exist, and at no other.
 #[test]
 fn the_layers_point_at_each_other() {

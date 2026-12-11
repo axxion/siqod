@@ -791,7 +791,7 @@ fn functions_named_like_the_helpers_of_the_library_build_and_run() {
     }
 }
 
-/// 6.1s: a variable nothing reads needs no type (the warning says to remove it), a capital letter makes a name a variant (E0409 says so),
+/// 6.1s: a variable nothing reads needs no type (the warning says to remove it), a capital letter makes the name in a `match` arm a variant (E0409 says so),
 /// and `for x in xs.sort()` on a variable gives the fix `sorted`.
 #[test]
 fn what_6_1s_accepts_and_explains() {
@@ -800,9 +800,13 @@ fn what_6_1s_accepts_and_explains() {
     // Filled later in a closure: the type follows from the use.
     let c = common::codes("fn main() {\n    var users = Map.new()\n    [1, 2].for_each(|n| users.insert(n, \"x\"))\n    print(users.len())\n}\n");
     assert!(c.is_empty(), "{c:?}");
-    let (ok, msg) = common::check("fn main() {\n    for L in 0..3 {\n        print(L)\n    }\n}\n");
+    // A capital name in a `match` arm is a variant, so one that does not exist is E0409 (a typo never becomes a catch-all arm); in `for`
+    // and `let` it is a variable (external evaluation run 1), with the warning W0009.
+    let (ok, msg) = common::check("fn main() {\n    match 3 {\n        L => print(L)\n        _ => print(0)\n    }\n}\n");
     assert!(!ok);
     assert!(msg.contains("E0409") && msg.contains("is not a variable") && msg.contains("(`l`)"), "{msg}");
+    let c = common::codes("fn main() {\n    for L in 0..3 {\n        print(L)\n    }\n}\n");
+    assert_eq!(c, vec!["W0009".to_string()], "{c:?}");
     let (ok, msg) = common::check("fn main() {\n    var xs = [3, 1, 2]\n    for x in xs.sort() {\n        print(x)\n    }\n}\n");
     assert!(!ok);
     assert!(msg.contains("E0419") && msg.contains("sorted"), "{msg}");

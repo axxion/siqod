@@ -110,3 +110,88 @@ fn indexed_mut_places_keep_exclusivity() {
     let src = "struct Item { n: Int }\nfn bump(mut it: Item) {\n    it.n += 1\n}\nfn main() {\n    let ro = [Item { n: 1 }]\n    print(ro.len())\n}\n\nfn run(ro: List[Item]) {\n    bump(mut ro[0])\n}\n";
     assert!(common::codes(src).contains(&"E0451".to_string()));
 }
+
+/// External evaluation run 1: a capital name in `let`, `for` and a destructuring closure parameter is a variable (W0009, the
+/// lower case name as the guess), unless the file declares it (a variant, a constant, a type); a `match` arm keeps the old rule. The
+/// meaning of a program that compiled before is the same.
+#[test]
+fn a_capital_name_binds_in_let_and_for_not_in_an_arm() {
+    let src = "fn main() {
+    let W = 5
+    var L = 3
+    for N in 0..2 {
+        L += N * W
+    }
+    let (A, b) = (L, W)
+    let f = |(P, q)| P + q
+    print(\"{L} {A} {b} {f((1, 2))}\")
+}
+";
+    let c = common::codes(src);
+    assert_eq!(c, vec!["W0009"; 5].iter().map(|s| s.to_string()).collect::<Vec<_>>(), "{c:?}");
+    assert_eq!(common::interp(src).unwrap().trim(), "8 8 5 3");
+    // A variant, a constant and a type the file declares keep their meaning.
+    let kept = "enum Phase {
+    Done
+}
+const LIMIT = 3
+struct Point {
+    x: Int
+}
+fn main() {
+    let Done = Phase.Done
+    print(LIMIT)
+}
+";
+    assert!(common::codes(kept).is_empty(), "{:?}", common::codes(kept));
+    assert_eq!(common::interp(kept).unwrap().trim(), "3");
+    // The names of the language are not variables: `let None = x` and `let Int = 1` stay errors.
+    for bad in ["fn main() {
+    let None = 1
+    print(1)
+}
+", "fn main() {
+    let Int = 1
+    print(1)
+}
+"] {
+        assert!(!common::check(bad).0, "{bad}");
+    }
+    // A typo of a variant in an arm is E0409, never a catch-all.
+    let typo = "enum Shape {
+    Circle
+    Square
+}
+fn main() {
+    let s = Shape.Circle
+    match s {
+        Cirle => print(1)
+        Square => print(2)
+    }
+}
+";
+    let (ok, msg) = common::check(typo);
+    assert!(!ok && msg.contains("E0409"), "{msg}");
+}
+
+/// A reserved word where a name is wanted is said so (no patch: which later words mean the variable is a guess).
+#[test]
+fn a_reserved_word_as_a_name_is_explained() {
+    for w in ["loop", "and", "type", "const"] {
+        let (ok, msg) = common::check(&format!("fn main() {{
+    let {w} = 3
+    print(1)
+}}
+"));
+        assert!(!ok && msg.contains("is a reserved word"), "{w}: {msg}");
+    }
+    // The words that are only keywords at the start of an item stay usable as names.
+    for w in ["test", "prop", "bench", "fuzz", "where", "move", "ref", "mod", "static", "super", "asm", "await", "yield", "async"] {
+        let src = format!("fn main() {{
+    let {w} = 3
+    print({w})
+}}
+");
+        assert!(common::codes(&src).is_empty(), "{w}: {:?}", common::codes(&src));
+    }
+}

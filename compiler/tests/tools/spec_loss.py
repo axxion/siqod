@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Loss check for moves out of spec/siqod.llms.md.
 
-Usage: python compiler/tests/tools/spec_loss.py [REF]      (REF defaults to origin/main)
+Usage: python compiler/tests/tools/spec_loss.py [REF [FILE]]      (REF defaults to origin/main, FILE to spec/siqod.llms.md)
 
-Takes the full reference as it is at REF (git show REF:spec/siqod.llms.md) and checks that nothing of it is lost
-from the layers on disk (spec/siqod.llms.md, spec/core.md, spec/topics/*.md):
+Takes the file FILE as it is at REF (git show REF:FILE; the full reference, or `spec/core.md` when text moves out of the
+core) and checks that nothing of it is lost from the layers on disk (spec/siqod.llms.md, spec/core.md,
+spec/topics/*.md):
 
   1. every identifier-like token (words, `std.x` names, error codes such as E0483, flags such as --bundle-id,
      numbers) occurs in some layer;
@@ -46,6 +47,18 @@ REWORDED = [
     ("`@layout(c)` structs cross by value", "topics/ffi.md, fourth bullet (all the rules)"),
     ("C interop: `siq topic ffi`", "kept in the Low level line"),
     ("`asm(\"...\")` in `unsafe` (x86-64), the SIMD types", "kept in the Low level line (topics/simd.md: `asm` is inside `unsafe { }`)"),
+    # Text that left spec/core.md (checked with FILE = spec/core.md).
+    ("A closure passed as an argument may change an outer `var`", "siqod.llms.md, the closure bullet (a closure given directly as an argument; E0483 for a kept one)"),
+    ("As statements `xs.sort()`, `xs.sort_by(f)`, `xs.reverse()` change `xs`", "siqod.llms.md, the bullet of sort and reverse as statements; core keeps `sort` and `reverse`"),
+    ("`a && b`, `!a`", "siqod.llms.md, Common mistakes (the first row)"),
+    ("`a and b`, `not a`", "siqod.llms.md, Common mistakes (the first row)"),
+    ("`(a,b)=(b,a)`, `for (i,x) in xs.enumerate()`", "siqod.llms.md, Common mistakes (the second row, spaces after the commas)"),
+    ("xs.for_each(|x| n+=x)", "siqod.llms.md writes `xs.for_each(|x| total += x)`"),
+    ("a kept one (stored, spawned) copies it (E0483)", "siqod.llms.md: a kept closure (stored, returned, `s.spawn`, in a `let`) copies it: E0483"),
+    ("List: len is_empty push pop", "core.md keeps every name of the lists; `parse_int` in the Str line says it reads a sign and not spaces"),
+    ("Modules need no `use` (`json.parse(s)`", "core.md: the modules, then the calls that return a `Res`"),
+    ("`fs env time math json task net http regex csv date cli log url base64 hash compress crypto tls png template`)", "core.md: the same list of modules, after a colon"),
+    ("Library (more: `siq api std.x`, `siq topic collections|text`):", "core.md: the same line, then a note that a method call keeps its `()`"),
 ]
 
 PIPE = "\x01"  # stands for an escaped pipe inside a table cell
@@ -55,8 +68,8 @@ def norm(s):
     return re.sub(r"\s+", " ", s).strip()
 
 
-def old_text(ref):
-    out = subprocess.run(["git", "show", f"{ref}:spec/siqod.llms.md"], cwd=ROOT, capture_output=True, check=True)
+def old_text(ref, path="spec/siqod.llms.md"):
+    out = subprocess.run(["git", "show", f"{ref}:{path}"], cwd=ROOT, capture_output=True, check=True)
     return out.stdout.decode("utf-8").replace("\r\n", "\n")
 
 
@@ -110,7 +123,8 @@ def units(prose):
 
 def main():
     ref = sys.argv[1] if len(sys.argv) > 1 else "origin/main"
-    old = old_text(ref)
+    path = sys.argv[2] if len(sys.argv) > 2 else "spec/siqod.llms.md"
+    old = old_text(ref, path)
     new = layers()
     haystack = norm("\n".join(new.values()).replace("\\|", "|"))
     new_tokens = set(TOKEN.findall("\n".join(new.values())))
@@ -133,6 +147,10 @@ def main():
 
     for b in blocks:
         if norm(b) not in haystack:
+            hit = [w for frag, w in REWORDED if frag in norm(b)]
+            if hit:
+                reworded.append((norm(b).split(" ")[0] + " ...", hit[0]))
+                continue
             bad.append(("code block", b.split("\n")[0] + " ..."))
 
     us = units(prose)
