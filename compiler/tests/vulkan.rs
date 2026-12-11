@@ -73,6 +73,18 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
         assert!(out.lines().any(|l| l.starts_with("background graphics queue: ok")), "background graphics queue missing: {out}");
         assert!(out.lines().any(|l| l.starts_with("background: transfer family -1") || l.starts_with("background transfer queue: ok")), "background transfer queue missing: {out}");
         assert!(out.lines().any(|l| l == "background ok"), "background missing: {out}");
+        // C43: the compressed formats: BC7 decodes bit for bit as `texc.decode_bc7` does on every mode (and the reserved one), BC1 and BC5 within a few units, an atlas encoded here is sampled
+        // by a shader and read back as the blocks written, a mip chain of blocks is written and read level by level, an image never written reads as zero blocks, a Bc7 target is refused (VK085).
+        assert!(out.lines().any(|l| l == "bc ok"), "bc missing: {out}");
+        if !out.contains("bc: this device lacks some compressed formats") {
+            assert!(out.lines().any(|l| l == "bc7 on the card: 1152 random blocks of every mode and partition, 0 bytes differ from texc.decode_bc7, crc32 1941128240 against 1941128240"), "bc7 decode missing: {out}");
+            assert!(out.lines().any(|l| l.starts_with("bc1 on the card: 1152 random blocks, largest difference from texc.decode_bc1 ")), "bc1 decode missing: {out}");
+            assert!(out.lines().any(|l| l.starts_with("bc5 on the card: 1152 random blocks, largest difference from texc.decode_bc5 ") && l.ends_with("z=0 and w=1: true")), "bc5 decode missing: {out}");
+            assert!(out.lines().any(|l| l.starts_with("bc atlas 256x128: ") && l.ends_with("read_image gives the blocks back: true")), "bc atlas missing: {out}");
+            assert!(out.lines().any(|l| l == "bc mip chain 64x32, 4 levels, 2720 bytes: levels read back equal: true"), "bc mips missing: {out}");
+            assert!(out.lines().any(|l| l == "bc mip chain of the wrong size: VK053") && out.lines().any(|l| l == "bc target refused: VK085") && out.lines().any(|l| l == "bc async upload refused: VK086"), "bc refusals missing: {out}");
+            assert!(out.lines().any(|l| l == "bc image never written reads as 64 zero bytes: true"), "bc zero missing: {out}");
+        }
         // C37: patterned bytes written to and read from images and buffers come back exact at awkward sizes, an image never written reads as zeros, and 2 MiB each way takes milliseconds (`transfer.sq`).
         assert!(out.lines().any(|l| l.starts_with("transfer 960x540 (2073600 bytes), best of 8: write_image ")), "transfer timing missing: {out}");
         assert!(out.lines().any(|l| l == "transfer ok"), "transfer missing: {out}");

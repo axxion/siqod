@@ -1714,3 +1714,10 @@ fn main() {
     assert!(o.status == 1 && text.contains("E0499") && text.contains("only a compute stage writes"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// C43: `Bc1`, `Bc5` and `Bc7` textures on `gpu.soft`: blocks written and read back as they are, texels sampled as the decoder gives them, zero blocks for a texture never written, mips written
+/// block by block, and the refusals (a target, `generate_mips`, a copy to a buffer, a wrong size).
+#[test]
+fn compressed_textures_hold_blocks_and_sample_as_the_decoded_texels_on_the_soft_device() {
+    run_tests("src/bc_tests.sq", "gpu-bc");
+}

@@ -1,0 +1,94 @@
+// A texture atlas in a block-compressed format on the card (`std.texc`, `siq topic texc`): the atlas is made here, encoded to BC7 (a quarter of the memory of Rgba8) and its normal map to BC5 on
+// all the cores, written to `std.vulkan` images, sampled by a shader on a full-screen triangle and compared with the source: the picture the card makes (decoding the blocks), and the
+// blocks `read_image` gives back (decoded here).
+//
+//     siq shader -o spv
+//     siq build src/main.sq -o atlas
+//     atlas spv                  1024 by 256 (what the shader samples)
+//
+// Without a Vulkan loader or device the program prints what it encoded and `skip: REASON`, and exits with 0.
+use std.io
+use std.fs
+use std.time
+use std.vulkan
+use pkg.sheet
+use pkg.view
+fn spv(dir:Str,name:Str)->Bytes!fs{
+fs.read_bytes("{dir}/texc_atlas.view.{name}.spv").unwrap()
+}
+fn layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Sampler}]
+}
+// The picture of an image sampled on the card, as RGBA bytes.
+fn picture(d:vulkan.Device,dir:Str,img:vulkan.Image,w:Int,h:Int)->Res[Bytes,gpu.Err]!gpu!fs{
+let dst=d.create_image(w,h,gpu.Format.Rgba8)?
+let smp=d.create_sampler(gpu.SamplerDesc.nearest())?
+let grp=d.create_bind_group(layout(),[vulkan.Bound.Tex(img),vulkan.Bound.Smp(smp)])?
+let pipe=d.create_pipeline(vulkan.PipelineDesc{vertex:spv(dir,"view_vs"),fragment:some(spv(dir,"view_fs")),buffers:[],topology:gpu.Topology.TriangleList,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:none,layouts:[layout()],frag_depth:false})?
+let draw=vulkan.Draw{pipeline:pipe,vertex:[],index:none,index32:false,count:3,instances:1,first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[grp],scissor:none}
+d.render([vulkan.ColorAtt{target:dst,clear:some(gpu.v4(0.0,0.0,0.0,0.0))}],none,[draw])?
+let out=d.read_image(dst)?
+d.destroy_pipeline(pipe)
+d.destroy_bind_group(grp)
+d.destroy_sampler(smp)
+d.destroy_image(dst)
+ok(out)
+}
+fn run(d:vulkan.Device,dir:Str,w:Int,h:Int,rgba:Bytes,rg:Bytes,bc7:Bytes,bc5:Bytes)->Res[Unit,gpu.Err]!gpu!fs!io{
+io.print("device: {d.describe()}")
+let atlas=d.create_image(w,h,gpu.Format.Bc7)?
+d.write_image(atlas,bc7)?
+let normals=d.create_image(w,h,gpu.Format.Bc5)?
+d.write_image(normals,bc5)?
+// the card decodes while it samples
+let px=picture(d,dir,atlas,w,h)?
+io.print("bc7 sampled on the card: {texc.psnr(rgba,px).fixed(2)} dB against the source")
+let nm=picture(d,dir,normals,w,h)?
+// a Bc5 sample is (x, y, 0, 1)
+var rg_back:List[Int]=[]
+var zw=true
+for i in 0..w*h{
+rg_back.push(nm[4*i])
+rg_back.push(nm[4*i+1])
+if nm[4*i+2]!=0 or nm[4*i+3]!=255{
+zw=false
+}
+}
+io.print("bc5 sampled on the card: {texc.psnr(rg,Bytes.of(rg_back)).fixed(2)} dB against the source, z = 0 and w = 1: {zw}")
+// read_image gives the blocks
+let back=d.read_image(atlas)?
+io.print("read_image of the Bc7 image: {back.len()} bytes, the blocks written: {back==bc7}, decoded here {texc.psnr(rgba,texc.decode_bc7(back,w,h)).fixed(2)} dB")
+d.destroy_image(atlas)
+d.destroy_image(normals)
+ok(())
+}
+pub fn main()!io!fs!gpu!time!async{
+let dir=arg(0)
+let w=1024
+let h=256
+let rgba=sheet.rgba(w,h)
+let rg=sheet.normals(w,h)
+io.print("atlas {w}x{h}: {rgba.len()} bytes as Rgba8")
+let t0=time.now()
+let bc7=texc.bc7(rgba,w,h,0)
+let t1=time.now()
+let bc5=texc.bc5(rg,w,h,0)
+let ms7=time.elapsed(t0).millis()
+let ms5=time.elapsed(t1).millis()
+io.print("bc7: {bc7.len()} bytes, a quarter of Rgba8 ({bc7.len()*100/rgba.len()}%), encoded in {ms7} ms; bc5: {bc5.len()} bytes in {ms5} ms")
+io.print("bc7 decoded here: {texc.psnr(rgba,texc.decode_bc7(bc7,w,h)).fixed(2)} dB; bc5: {texc.psnr(rg,texc.decode_bc5(bc5,w,h)).fixed(2)} dB")
+match vulkan.open(){
+err(e)=>io.print("skip: {e.text()}")
+ok(d)=>{
+if not d.supports_format(gpu.Format.Bc7)or not d.supports_format(gpu.Format.Bc5){
+io.print("skip: the device cannot sample BC7 and BC5 images")
+}else{
+match run(d,dir,w,h,rgba,rg,bc7,bc5){
+ok(_)=>io.print("atlas ok")
+err(e)=>io.print("FAILED: {e.text()}")
+}
+}
+d.close()
+}
+}
+}

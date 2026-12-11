@@ -51,3 +51,7 @@ if p.done() { let vb = p.take()? ... }                // done never waits; take 
 - A new block of memory (16 MiB or the size asked) costs a frame 2 ms to 11 ms (the system allocates it): `d.reserve_buffer_memory(bytes)`, `reserve_image_memory` and `reserve_staging` get it at load time.
 - One thread: call the `async` forms, `done`, `take` and `pump_transfers` from the thread that draws (the `Device` is not locked).
 - Measured (`cube spv --stream 256 60 2048 2048 reserve [fallback]` in `examples/vulkan_cube`, GTX 1050 Ti, 1280 by 720; the time is from before `begin_frame` to after `end_frame`, so the host copy is in it; 60 baseline frames, then 256 MB in 16 buffers of 16 MB): the frame call has a mean of 0.47 ms and, with the upload, 1.0 ms (+0.6, the step), the slowest 1.6 to 1.8 ms; 130 frames to land; the GPU time of the pass is the same. On the graphics queue (`fallback`) the mean is +1 ms and the slowest up to 2.8 ms. Not reserved, a frame that gets a block costs 2 to 11 ms more. All 16 buffers read back equal. `docs/performance.md`.
+
+## Compressed images (`Bc1`, `Bc5`, `Bc7`)
+
+Blocks are written and read as they are, a level takes `gpu.level_bytes(f, w, h)` bytes, `write_image_mips` takes the blocks of all levels, a new image reads as zero blocks (`vkCmdClearColorImage` is not allowed on one), `write_image_async` refuses them (`VK086`): `siq topic texc`.

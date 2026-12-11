@@ -193,4 +193,5 @@ fn the_standard_library_readers_replay_their_saved_inputs() {
     assert!(o.stdout.contains("\"jpeg\" (6 cases"), "{}", o.stdout);
     assert!(o.stdout.contains("\"cheader\" (8 cases"), "{}", o.stdout);
     assert!(o.stdout.contains("\"gltf\" (5 cases"), "{}", o.stdout);
+    assert!(o.stdout.contains("\"texc\" (5 cases"), "{}", o.stdout);
 }

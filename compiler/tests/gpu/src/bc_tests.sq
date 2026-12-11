@@ -1,0 +1,127 @@
+use pkg.scenes
+// Block-compressed textures on `gpu.soft` (C43): `Bc1`, `Bc5`, `Bc7` are written and read as blocks, sampled as the decoded texels, never drawn to. `siq test src/bc_tests.sq`.
+fn pattern(n:Int,seed:Int)->Bytes{
+var b:Buf[U8]=Buf.new(n)
+for i in 0..n{
+b[i]=(((i*37+seed*11)^(i>>3))&255).to[U8]()
+}
+b.to_bytes()
+}
+fn binds_of(dev:gpu.Device,tex:gpu.Texture)->gpu.Binds!gpu{
+let lay=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Sampler}]
+let near=scenes.expect(dev.create_sampler(gpu.SamplerDesc.nearest()))
+let g=scenes.expect(dev.create_bind_group(lay,[gpu.BindEntry{binding:0,res:gpu.Resource.Sampled(tex)},gpu.BindEntry{binding:1,res:gpu.Resource.Samp(near)}]))
+gpu.Binds.of_groups([(0,g)])
+}
+fn usage()->Int{
+gpu.SAMPLE|gpu.COPY_SRC|gpu.COPY_DST
+}
+test"a compressed format has block sizes, no texel size, and a level takes whole blocks"{
+assert gpu.is_compressed(gpu.Format.Bc7)and gpu.is_compressed(gpu.Format.Bc1)and gpu.is_compressed(gpu.Format.Bc5)
+assert not gpu.is_compressed(gpu.Format.Rgba8)
+assert gpu.block_bytes(gpu.Format.Bc1)==8 and gpu.block_bytes(gpu.Format.Bc5)==16 and gpu.block_bytes(gpu.Format.Bc7)==16
+assert gpu.block_bytes(gpu.Format.Rgba8)==0 and gpu.texel_bytes(gpu.Format.Bc7)==0
+assert gpu.level_bytes(gpu.Format.Bc7,8192,1536)==8192*1536
+assert gpu.level_bytes(gpu.Format.Bc1,13,7)==4*2*8
+assert gpu.level_bytes(gpu.Format.Bc7,1,1)==16
+assert gpu.level_bytes(gpu.Format.Rgba8,13,7)==13*7*4
+assert gpu.channels(gpu.Format.Bc5)==2 and gpu.channels(gpu.Format.Bc7)==4
+}
+test"blocks written to a Bc7 texture are read back as they are and sampled as the decoded texels"{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+for s in[(4,4),(13,7),(16,8)]{
+let tex=scenes.expect(dev.create_texture(s.0,s.1,gpu.Format.Bc7,usage(),"bc7"))
+let blocks=pattern(gpu.level_bytes(gpu.Format.Bc7,s.0,s.1),s.0)
+scenes.expect(q.write_texture(tex,blocks))
+assert scenes.expect(q.read_texture(tex))==blocks
+let want=texc.decode_bc7(blocks,s.0,s.1)
+let b=binds_of(dev,tex)
+for y in 0..s.1{
+for x in 0..s.0{
+let t=b.load(0,0,x,y)
+let o=(y*s.0+x)*4
+assert t==gpu.v4(want[o].to[F32]()/255.0,want[o+1].to[F32]()/255.0,want[o+2].to[F32]()/255.0,want[o+3].to[F32]()/255.0)
+let uv=gpu.v2((x.to[F32]()+0.5)/s.0.to[F32](),(y.to[F32]()+0.5)/s.1.to[F32]())
+assert b.sample(0,0,1,uv)==t
+}
+}
+}
+}
+test"a Bc5 texel is x, y, 0, 1 and a Bc1 texel its colour with alpha 1 (or 0 in the three-colour mode)"{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let t5=scenes.expect(dev.create_texture(4,4,gpu.Format.Bc5,usage(),"bc5"))
+let b5=pattern(16,3)
+scenes.expect(q.write_texture(t5,b5))
+let d5=texc.decode_bc5(b5,4,4)
+let bind5=binds_of(dev,t5)
+for i in 0..16{
+let v=bind5.load(0,0,i%4,i/4)
+assert v==gpu.v4(d5[2*i].to[F32]()/255.0,d5[2*i+1].to[F32]()/255.0,0.0,1.0)
+}
+let t1=scenes.expect(dev.create_texture(4,4,gpu.Format.Bc1,usage(),"bc1"))
+// three colours (the first not above the second), indices 0 1 2 3 then repeated
+let b1=Bytes.of([31,0,0,248,228,228,228,228])
+scenes.expect(q.write_texture(t1,b1))
+let bind1=binds_of(dev,t1)
+assert bind1.load(0,0,0,0)==gpu.v4(0.0,0.0,1.0,1.0)
+assert bind1.load(0,0,1,0)==gpu.v4(1.0,0.0,0.0,1.0)
+assert bind1.load(0,0,3,0)==gpu.v4(0.0,0.0,0.0,0.0)
+}
+test"a texture never written reads as zero blocks, which decode as the format says"{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let t=scenes.expect(dev.create_texture(8,4,gpu.Format.Bc7,usage(),"z7"))
+let z=scenes.expect(q.read_texture(t))
+assert z.len()==32 and z[0]==0 and z[31]==0
+assert binds_of(dev,t).load(0,0,5,2)==gpu.v4(0.0,0.0,0.0,0.0)
+let t1=scenes.expect(dev.create_texture(4,4,gpu.Format.Bc1,usage(),"z1"))
+assert binds_of(dev,t1).load(0,0,1,1)==gpu.v4(0.0,0.0,0.0,1.0)
+}
+test"mip levels of a compressed texture are written block by block and sampled by level"{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let t=scenes.expect(dev.create_texture_mips(16,8,gpu.Format.Bc7,usage(),3,"m"))
+var levels:List[Bytes]=[]
+for l in 0..3{
+let w=gpu.level_size(16,l)
+let h=gpu.level_size(8,l)
+let b=pattern(gpu.level_bytes(gpu.Format.Bc7,w,h),l+5)
+levels.push(b)
+scenes.expect(q.write_texture_level(t,l,b))
+}
+for l in 0..3{
+assert scenes.expect(q.read_texture_level(t,l))==levels[l]
+}
+// level 1 is 8x4: the decoded first texel
+let d1=texc.decode_bc7(levels[1],8,4)
+let b=binds_of(dev,t)
+let uv=gpu.v2(0.5/8.0,0.5/4.0)
+let got=b.sample_level(0,0,1,uv,1.0)
+assert got==gpu.v4(d1[0].to[F32]()/255.0,d1[1].to[F32]()/255.0,d1[2].to[F32]()/255.0,d1[3].to[F32]()/255.0)
+}
+test"a compressed texture is refused as a target, a mip source, a copy source and with the wrong number of bytes"{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+match dev.create_texture(8,8,gpu.Format.Bc7,gpu.TARGET|gpu.SAMPLE,"t"){
+ok(_)=>assert false
+err(e)=>assert e.code=="GPU085"
+}
+let t=scenes.expect(dev.create_texture_mips(8,8,gpu.Format.Bc1,usage(),3,"c"))
+match q.generate_mips(t){
+ok(_)=>assert false
+err(e)=>assert e.code=="GPU085"
+}
+match q.write_texture(t,Bytes.of([1,2,3])){
+ok(_)=>assert false
+err(e)=>assert e.code=="GPU061"
+}
+let buf=scenes.expect(dev.create_buffer(4096,gpu.COPY_DST|gpu.COPY_SRC,"b"))
+var e=dev.encoder()
+e.copy_texture_to_buffer(t,buf,0,256)
+match e.finish(){
+ok(_)=>assert false
+err(err)=>assert err.code=="GPU085"
+}
+}

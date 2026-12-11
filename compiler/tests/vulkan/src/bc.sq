@@ -1,0 +1,290 @@
+// Compressed textures (C43) on the card: random blocks of every BC7 mode, BC1 and BC5 decode on the device (a texel fetch into an `Rgba8` target) as `texc` decodes them (BC7 bit for
+// bit; BC1 and BC5 within the few units cards differ by), an encoded atlas is written, sampled and read back, a mip chain is written block by block, and an image never written reads as zero blocks.
+use std.fs
+use std.vulkan
+use std.io
+use std.time
+use std.hash
+use pkg.bcgen
+@shader(vertex)
+fn bc_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+lightgpu.fullscreen(v,b)
+}
+// The texel at the pixel's own place, no filter: what the device decodes the block to.
+@shader(fragment)
+fn bc_load_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let x=f.frag_coord.x.to[Int]()
+let y=f.frag_coord.y.to[Int]()
+gpu.color(b.load(0,0,x,y))
+}
+// A nearest-filter sample at the centre of the pixel of a 256 by 128 target.
+@shader(fragment)
+fn bc_sample_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+gpu.color(b.sample(0,0,1,gpu.v2(f.frag_coord.x/256.0,f.frag_coord.y/128.0)))
+}
+fn layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Sampler}]
+}
+fn spv(dir:Str,name:Str)->Bytes!fs{
+fs.read_bytes("{dir}/vulkan_tests.bc.{name}.spv").unwrap()
+}
+// The RGBA pixels (w * h * 4) of an image of a compressed format, drawn into an `Rgba8` target by the fragment stage `fs_name`.
+fn draw(d:vulkan.Device,dir:Str,img:vulkan.Image,w:Int,h:Int,fs_name:Str)->Res[Bytes,gpu.Err]!gpu!fs{
+let dst=d.create_image(w,h,gpu.Format.Rgba8)?
+let smp=d.create_sampler(gpu.SamplerDesc.nearest())?
+let grp=d.create_bind_group(bc.layout(),[vulkan.Bound.Tex(img),vulkan.Bound.Smp(smp)])?
+let pipe=d.create_pipeline(vulkan.PipelineDesc{vertex:bc.spv(dir,"bc_vs"),fragment:some(bc.spv(dir,fs_name)),buffers:[],topology:gpu.Topology.TriangleList,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:none,layouts:[bc.layout()],frag_depth:false})?
+let draw=vulkan.Draw{pipeline:pipe,vertex:[],index:none,index32:false,count:3,instances:1,first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[grp],scissor:none}
+d.render([vulkan.ColorAtt{target:dst,clear:some(gpu.v4(0.0,0.0,0.0,0.0))}],none,[draw])?
+let out=d.read_image(dst)?
+d.destroy_pipeline(pipe)
+d.destroy_bind_group(grp)
+d.destroy_sampler(smp)
+d.destroy_image(dst)
+ok(out)
+}
+fn decode_on_card(d:vulkan.Device,dir:Str,fmt:gpu.Format,w:Int,h:Int,blocks:Bytes)->Res[Bytes,gpu.Err]!gpu!fs{
+let img=d.create_image(w,h,fmt)?
+d.write_image(img,blocks)?
+let out=bc.draw(d,dir,img,w,h,"bc_load_fs")?
+d.destroy_image(img)
+ok(out)
+}
+struct Rng{
+s:Int
+}
+fn next(r:mut Rng)->Int{
+r.s=(r.s*1103515245+12345)&2147483647
+(r.s>>8)&2147483647
+}
+// Overwrites `n` bits of the block at `at` from bit `pos` with the low bits of `v`.
+fn set_bits(l:mut List[Int],at:Int,pos:Int,v:Int,n:Int){
+for k in 0..n{
+let p=pos+k
+let byte=at+(p>>3)
+let bit=p&7
+l[byte]=(l[byte]&(255-(1<<bit)))|(((v>>k)&1)<<bit)
+}
+}
+// `n` random blocks of 16 bytes: block i has the mode i % 9 (8 is the reserved mode) and, for the modes that have one, the partition (i / 9) % 64 (% 16 for mode 0), so that every
+// partition of two and of three subsets reaches the decoder in every mode.
+fn blocks7(r:mut Rng,n:Int)->Bytes{
+var l:List[Int]=[]
+let pbits=[4,6,6,6,0,0,0,6]
+for i in 0..n{
+let mode=i%9
+for _k in 0..16{
+l.push(bc.next(mut r)&255)
+}
+let at=i*16
+if mode<8{
+let mask=(1<<(mode+1))-1
+l[at]=((l[at]&255)&(255-mask))|(1<<mode)
+if pbits[mode]>0{
+bc.set_bits(mut l,at,mode+1,(i/9)%(1<<pbits[mode]),pbits[mode])
+}
+}else{
+l[at]=0
+}
+}
+Bytes.of(l)
+}
+fn random_bytes(r:mut Rng,n:Int)->Bytes{
+var l:List[Int]=[]
+for _i in 0..n{
+l.push(bc.next(mut r)&255)
+}
+Bytes.of(l)
+}
+// The number of bytes that differ and the largest difference, over the first `n` bytes of `a` and `b` taken every `step` bytes from `from` (to skip the channels that do not count).
+fn diff(a:Bytes,b:Bytes,n:Int)->(Int,Int){
+var cnt=0
+var worst=0
+for i in 0..n{
+var q=a[i]-b[i]
+if q<0{
+q=-q
+}
+if q>0{
+cnt+=1
+}
+if q>worst{
+worst=q
+}
+}
+(cnt,worst)
+}
+pub fn checks(d:vulkan.Device,dir:Str)->List[Str]!gpu!fs!io!time!async{
+var bad:List[Str]=[]
+if d.bc_formats!=7{
+io.print("bc: this device lacks some compressed formats (mask {d.bc_formats}): the checks are skipped")
+return bad
+}
+var r=Rng{s:12345}
+// BC7: every mode, bit for bit
+let n=1152
+let b7=bc.blocks7(mut r,n)
+match bc.decode_on_card(d,dir,gpu.Format.Bc7,4*n,4,b7){
+ok(px)=>{
+let mine=texc.decode_bc7(b7,4*n,4)
+let df=bc.diff(px,mine,px.len())
+io.print("bc7 on the card: {n} random blocks of every mode and partition, {df.0} bytes differ from texc.decode_bc7, crc32 {hash.crc32_bytes(px)} against {hash.crc32_bytes(mine)}")
+if df.0!=0{
+bad.push("bc7 decoder differs from the card in {df.0} bytes (worst {df.1})")
+}
+}
+err(e)=>bad.push("bc7 decode on the card: {e.text()}")
+}
+// BC1 and BC5: within what cards differ by
+let b1=bc.random_bytes(mut r,n*8)
+match bc.decode_on_card(d,dir,gpu.Format.Bc1,4*n,4,b1){
+ok(px)=>{
+let df=bc.diff(px,texc.decode_bc1(b1,4*n,4),px.len())
+io.print("bc1 on the card: {n} random blocks, largest difference from texc.decode_bc1 {df.1}")
+if df.1>6{
+bad.push("bc1 differs by {df.1}")
+}
+}
+err(e)=>bad.push("bc1 decode on the card: {e.text()}")
+}
+let b5=bc.random_bytes(mut r,n*16)
+match bc.decode_on_card(d,dir,gpu.Format.Bc5,4*n,4,b5){
+ok(px)=>{
+let mine=texc.decode_bc5(b5,4*n,4)
+var worst=0
+var zw=true
+for i in 0..4*n*4{
+for c in 0..2{
+var q=px[i*4+c]-mine[i*2+c]
+if q<0{
+q=-q
+}
+if q>worst{
+worst=q
+}
+}
+if px[i*4+2]!=0 or px[i*4+3]!=255{
+zw=false
+}
+}
+io.print("bc5 on the card: {n} random blocks, largest difference from texc.decode_bc5 {worst}, z=0 and w=1: {zw}")
+if worst>8 or not zw{
+bad.push("bc5 differs by {worst} (z, w ok {zw})")
+}
+}
+err(e)=>bad.push("bc5 decode on the card: {e.text()}")
+}
+// An encoded atlas: written, sampled by a shader, read back as blocks
+let w=256
+let h=128
+let src=bcgen.soft_noise(w,h)
+let t0=time.now()
+let blocks=texc.bc7(src,w,h,1)
+let enc_ms=time.elapsed(t0).millis()
+match d.create_image(w,h,gpu.Format.Bc7){
+ok(img)=>{
+match d.write_image(img,blocks){
+ok(_)=>{
+match bc.draw(d,dir,img,w,h,"bc_sample_fs"){
+ok(px)=>{
+let p=texc.psnr(src,px)
+let back=texc.psnr(src,texc.decode_bc7(blocks,w,h))
+var same=false
+match d.read_image(img){
+ok(rb)=>same=rb==blocks
+err(e)=>bad.push("read_image of a Bc7 image: {e.text()}")
+}
+io.print("bc atlas {w}x{h}: encoded in {enc_ms} ms, sampled on the card {p.fixed(1)} dB against the source (decoded here {back.fixed(1)} dB), read_image gives the blocks back: {same}")
+if p<40.0 or not same{
+bad.push("atlas: sampled {p} dB, blocks equal {same}")
+}
+}
+err(e)=>bad.push("atlas draw: {e.text()}")
+}
+}
+err(e)=>bad.push("write_image of blocks: {e.text()}")
+}
+d.destroy_image(img)
+}
+err(e)=>bad.push("create_image Bc7: {e.text()}")
+}
+// A mip chain: the blocks of every level written together, each level read back
+match d.create_image_mips(64,32,gpu.Format.Bc7,4){
+ok(mi)=>{
+let chain=texc.mips_bc7(bcgen.edges(64,32),64,32,4,0)
+let sizes=[gpu.level_bytes(gpu.Format.Bc7,64,32),gpu.level_bytes(gpu.Format.Bc7,32,16),gpu.level_bytes(gpu.Format.Bc7,16,8),gpu.level_bytes(gpu.Format.Bc7,8,4)]
+var total=0
+for s in sizes{
+total+=s
+}
+var ok_all=chain.len()==total
+match d.write_image_mips(mi,chain){
+ok(_)=>{
+var at=0
+for l in 0..4{
+match d.read_image_level(mi,l){
+ok(lv)=>{
+if lv!=chain[at..at+sizes[l]]{
+ok_all=false
+}
+}
+err(e)=>bad.push("read_image_level {l}: {e.text()}")
+}
+at+=sizes[l]
+}
+}
+err(e)=>bad.push("write_image_mips of blocks: {e.text()}")
+}
+io.print("bc mip chain 64x32, 4 levels, {total} bytes: levels read back equal: {ok_all}")
+if not ok_all{
+bad.push("mip chain of blocks differs")
+}
+match d.write_image_mips(mi,chain[0..total-1]){
+ok(_)=>bad.push("a chain of the wrong size was accepted")
+err(e)=>io.print("bc mip chain of the wrong size: {e.code}")
+}
+d.destroy_image(mi)
+}
+err(e)=>bad.push("create_image_mips Bc7: {e.text()}")
+}
+// Never written: zero blocks, and a draw that samples it sees what they decode to
+match d.create_image(8,8,gpu.Format.Bc7){
+ok(z)=>{
+match d.read_image(z){
+ok(zb)=>{
+var allz=zb.len()==64
+for i in 0..zb.len(){
+if zb[i]!=0{
+allz=false
+}
+}
+io.print("bc image never written reads as {zb.len()} zero bytes: {allz}")
+if not allz{
+bad.push("a new Bc7 image is not zero")
+}
+}
+err(e)=>bad.push("read of a new Bc7 image: {e.text()}")
+}
+d.destroy_image(z)
+}
+err(e)=>bad.push("create_image: {e.text()}")
+}
+// The background upload cuts by rows of texels: a block format is refused there, clearly
+match d.create_image(8,8,gpu.Format.Bc7){
+ok(ai)=>{
+match d.write_image_async(ai,Bytes.of([0,0,0,0])){
+ok(_)=>bad.push("write_image_async took a Bc7 image")
+err(e)=>io.print("bc async upload refused: {e.code}")
+}
+d.destroy_image(ai)
+}
+err(e)=>bad.push("create_image: {e.text()}")
+}
+// A compressed image as a colour target of a pipeline is refused before anything is made
+let desc=vulkan.PipelineDesc{vertex:bc.spv(dir,"bc_vs"),fragment:some(bc.spv(dir,"bc_load_fs")),buffers:[],topology:gpu.Topology.TriangleList,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Bc7)],depth:none,layouts:[bc.layout()],frag_depth:false}
+match d.create_pipeline(desc){
+ok(_)=>bad.push("a pipeline with a Bc7 target was made")
+err(e)=>io.print("bc target refused: {e.code}")
+}
+bad
+}

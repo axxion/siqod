@@ -260,7 +260,8 @@ self.mul_mat(o)
 }
 }
 /// The pixel and depth formats of textures (single sample, one mip level, one layer). The colour formats are unsigned normalised (`R8`, `Rg8`, `Rgba8`),
-/// half float (`*16F`) and float (`*32F`); `Depth16` is a 16-bit normalised depth and `Depth32F` a float one.
+/// half float (`*16F`) and float (`*32F`); `Depth16` is a 16-bit normalised depth and `Depth32F` a float one. `Bc1`, `Bc5` and `Bc7` are block-compressed colour formats
+/// (4 by 4 texels in 8, 16 and 16 bytes; `siq topic texc`): a texture of one is written and read as blocks, sampled, never drawn to.
 @derive(Eq,Show)
 pub enum Format{
 R8
@@ -275,6 +276,9 @@ Rgba32F
 Depth16
 Depth32F
 Stencil8
+Bc1
+Bc5
+Bc7
 }
 /// How a value `a` is compared with a value `b` (depth tests and comparison samplers pass when `a OP b`).
 @derive(Eq,Show)
@@ -448,9 +452,33 @@ Rgba32F=>4
 Depth16=>1
 Depth32F=>1
 Stencil8=>1
+Bc1=>4
+Bc5=>2
+Bc7=>4
 }
 }
-/// The bytes of one texel of a format.
+/// Whether a format is block-compressed (`Bc1`, `Bc5`, `Bc7`): 4 by 4 texels in one block of `gpu.block_bytes` bytes.
+pub fn is_compressed(f:gpu.Format)->Bool{
+f==gpu.Format.Bc1 or f==gpu.Format.Bc5 or f==gpu.Format.Bc7
+}
+/// The bytes of one 4 by 4 block of a compressed format (8 for `Bc1`, 16 for `Bc5` and `Bc7`), 0 for any other.
+pub fn block_bytes(f:gpu.Format)->Int{
+match f{
+Bc1=>8
+Bc5=>16
+Bc7=>16
+_=>0
+}
+}
+/// The bytes of a `w` by `h` image of a format with its rows tight: `w * h * texel_bytes`, or for a compressed format `((w + 3) / 4) * ((h + 3) / 4)` blocks.
+pub fn level_bytes(f:gpu.Format,w:Int,h:Int)->Int{
+if gpu.is_compressed(f){
+(w+3)/4*((h+3)/4)*gpu.block_bytes(f)
+}else{
+w*h*gpu.texel_bytes(f)
+}
+}
+/// The bytes of one texel of a format (0 for a compressed one: use `gpu.level_bytes`).
 pub fn texel_bytes(f:gpu.Format)->Int{
 match f{
 R8=>1
@@ -465,6 +493,9 @@ Rgba32F=>16
 Depth16=>2
 Depth32F=>4
 Stencil8=>1
+Bc1=>0
+Bc5=>0
+Bc7=>0
 }
 }
 // Whether a format is one of the 32-bit float colour formats (not blendable, not filterable).
@@ -491,6 +522,9 @@ Rgba32F=>4
 Depth16=>2
 Depth32F=>4
 Stencil8=>1
+Bc1=>1
+Bc5=>1
+Bc7=>1
 }
 }
 /// The half-float bits (IEEE 754 binary16) of `v`, rounded to nearest even; overflow gives infinity, a NaN gives 0x7E00.
@@ -571,6 +605,9 @@ Rgba32F=>v
 Depth16=>gpu.unorm_byte(v,65535).to[F32]()/65535.0
 Depth32F=>v
 Stencil8=>v
+Bc1=>gpu.unorm_byte(v,255).to[F32]()/255.0
+Bc5=>gpu.unorm_byte(v,255).to[F32]()/255.0
+Bc7=>gpu.unorm_byte(v,255).to[F32]()/255.0
 }
 }
 // Writes the channel `v` of a texel at `at` (little endian) and gives the bytes written.
@@ -712,6 +749,8 @@ pub mips:Int
 priv data:Shared[Buf[F32]]
 priv lv:Shared[List[Buf[F32]]]
 priv alive:Shared[Bool]
+// The blocks of each level of a compressed texture as written (an empty list for the others, empty bytes for a level never written): `data` and `lv` hold them decoded.
+priv blk:Shared[List[Bytes]]
 }
 /// How a sampler reads a texture: the address mode on each axis, the magnification and minification filters, the filter between mip levels (`mip`: nearest takes
 /// the level `floor(lod + 0.5)`, linear blends the two levels around `lod`), the range of levels `lod_min` to `lod_max` and, for a comparison sampler, the function.
@@ -1306,6 +1345,17 @@ priv atoms:Shared[Map[Int,Int]]
 fn size_of_format(f:gpu.Format)->Int{
 gpu.texel_bytes(f)
 }
+// The stored values of a level never written: zeros, but for a compressed format what a zero block decodes to (`Bc1`: opaque black).
+fn zero_level(f:gpu.Format,w:Int,h:Int)->Buf[F32]{
+let nch=gpu.channels(f)
+var out:Buf[F32]=Buf.new(w*h*nch)
+if f==gpu.Format.Bc1{
+for i in 0..w*h{
+out[i*4+3]=1.0
+}
+}
+out
+}
 impl gpu.Device{
 fn next_id(self)->Int{
 self.counter.modify(|v|(v+1,v))
@@ -1355,14 +1405,24 @@ return err(gpu.fail("GPU003","texture `{label}`: usage {usage} must be some of S
 if levels<1 or levels>gpu.mip_count(width,height){
 return err(gpu.fail("GPU004","texture `{label}`: {levels} mip levels, 1 to {gpu.mip_count(width,height)} for {width} by {height}"))
 }
-let d:Shared[Buf[F32]]=Shared.new(Buf.new(width*height*gpu.channels(format)))
+if gpu.is_compressed(format)and(usage&128)!=0{
+return err(gpu.fail("GPU085","texture `{label}`: {format.show()} is a compressed format: it is sampled and copied, never a TARGET (`siq topic texc`)"))
+}
+let d:Shared[Buf[F32]]=Shared.new(gpu.zero_level(format,width,height))
 var rest:List[Buf[F32]]=[]
 for l in 1..levels{
-rest.push(Buf.new(gpu.level_size(width,l)*gpu.level_size(height,l)*gpu.channels(format)))
+rest.push(gpu.zero_level(format,gpu.level_size(width,l),gpu.level_size(height,l)))
 }
 let lv:Shared[List[Buf[F32]]]=Shared.new(rest)
 let a:Shared[Bool]=Shared.new(true)
-ok(gpu.Texture{id:self.next_id(),dev:self.id,width:width,height:height,format:format,usage:usage,label:label,mips:levels,data:d,lv:lv,alive:a})
+var blocks:List[Bytes]=[]
+if gpu.is_compressed(format){
+for _ in 0..levels{
+blocks.push(Bytes.of([]))
+}
+}
+let blk:Shared[List[Bytes]]=Shared.new(blocks)
+ok(gpu.Texture{id:self.next_id(),dev:self.id,width:width,height:height,format:format,usage:usage,label:label,mips:levels,data:d,lv:lv,alive:a,blk:blk})
 }
 pub fn create_sampler(self,desc:gpu.SamplerDesc)->Res[gpu.Sampler,gpu.Err]!gpu{
 ok(gpu.Sampler{id:self.next_id(),dev:self.id,desc:desc})
@@ -1819,7 +1879,9 @@ self.cmds.push(gpu.Cmd.CopyBB{src:src,so:so,dst:dst,dofs:dofs,size:size})
 /// Copies a whole texture into a buffer, row `y` at `offset + y * row_bytes`: `row_bytes` is a multiple of 256 and at least `width * texel bytes` (WebGPU's rule).
 pub fn copy_texture_to_buffer(mut self,tex:gpu.Texture,buf:gpu.Buffer,offset:Int,row_bytes:Int){
 let need=tex.width*gpu.texel_bytes(tex.format)
-if(tex.usage&gpu.COPY_SRC)==0 or(buf.usage&gpu.COPY_DST)==0{
+if gpu.is_compressed(tex.format){
+self.fail(gpu.fail("GPU085","copy: `{tex.label}` is {tex.format.show()}: a compressed texture is moved with `write_texture` and `read_texture` as blocks"))
+}else if(tex.usage&gpu.COPY_SRC)==0 or(buf.usage&gpu.COPY_DST)==0{
 self.fail(gpu.fail("GPU060","copy: texture `{tex.label}` needs COPY_SRC and buffer `{buf.label}` COPY_DST"))
 }else if row_bytes%256!=0 or row_bytes<need{
 self.fail(gpu.fail("GPU062","copy: row_bytes {row_bytes} must be a multiple of 256 and at least {need} (one row of `{tex.label}`)"))
@@ -1834,7 +1896,9 @@ self.cmds.push(gpu.Cmd.CopyTB{tex:tex,buf:buf,offset:offset,row_bytes:row_bytes}
 /// Copies a buffer into a whole texture (the reverse of `copy_texture_to_buffer`, same rules; the texture has COPY_DST, the buffer COPY_SRC).
 pub fn copy_buffer_to_texture(mut self,buf:gpu.Buffer,tex:gpu.Texture,offset:Int,row_bytes:Int){
 let need=tex.width*gpu.texel_bytes(tex.format)
-if(tex.usage&gpu.COPY_DST)==0 or(buf.usage&gpu.COPY_SRC)==0{
+if gpu.is_compressed(tex.format){
+self.fail(gpu.fail("GPU085","copy: `{tex.label}` is {tex.format.show()}: a compressed texture is moved with `write_texture` and `read_texture` as blocks"))
+}else if(tex.usage&gpu.COPY_DST)==0 or(buf.usage&gpu.COPY_SRC)==0{
 self.fail(gpu.fail("GPU060","copy: texture `{tex.label}` needs COPY_DST and buffer `{buf.label}` COPY_SRC"))
 }else if row_bytes%256!=0 or row_bytes<need{
 self.fail(gpu.fail("GPU062","copy: row_bytes {row_bytes} must be a multiple of 256 and at least {need} (one row of `{tex.label}`)"))
@@ -2183,9 +2247,24 @@ return err(gpu.fail("GPU062","texture `{tex.label}` has {tex.mips} mip levels; l
 }
 let lw=gpu.level_size(tex.width,level)
 let lh=gpu.level_size(tex.height,level)
-let need=lw*lh*gpu.texel_bytes(tex.format)
+let need=gpu.level_bytes(tex.format,lw,lh)
 if data.len()!=need{
 return err(gpu.fail("GPU061","write_texture: {data.len()} bytes for level {level} of `{tex.label}`, which needs {need} ({lw} by {lh} of {tex.format.show()})"))
+}
+if gpu.is_compressed(tex.format){
+let px=gpu.decode_blocks(tex.format,data,lw,lh)
+let nch=gpu.channels(tex.format)
+var out:Buf[F32]=Buf.new(lw*lh*nch)
+for i in 0..lw*lh*nch{
+out[i]=px[i].to[F32]()/255.0
+}
+gpu.set_level(tex,level,out)
+tex.blk.update(|old|{
+var nb=old
+nb[level]=data
+nb
+})
+return ok(())
 }
 let raw=gpu.bytes_of(data)
 let f=tex.format
@@ -2205,6 +2284,9 @@ return err(gpu.dead(tex.label,"texture"))
 }
 if(tex.usage&gpu.COPY_DST)==0 or gpu.is_depth(tex.format){
 return err(gpu.fail("GPU060","generate_mips: texture `{tex.label}` needs COPY_DST and a colour format"))
+}
+if gpu.is_compressed(tex.format){
+return err(gpu.fail("GPU085","generate_mips: `{tex.label}` is {tex.format.show()}: make the levels in RGBA and encode each (`texc.mips_bc7`, `siq topic texc`), then `write_texture_level`"))
 }
 let nch=gpu.channels(tex.format)
 for l in 1..tex.mips{
@@ -2272,12 +2354,36 @@ return err(gpu.fail("GPU060","read_texture: texture `{tex.label}` lacks COPY_SRC
 if level<0 or level>=tex.mips{
 return err(gpu.fail("GPU062","texture `{tex.label}` has {tex.mips} mip levels; level {level} does not exist"))
 }
+if gpu.is_compressed(tex.format){
+let b=tex.blk.get()[level]
+if b.len()==0{
+return ok(Bytes.of(gpu.zeros(gpu.level_bytes(tex.format,gpu.level_size(tex.width,level),gpu.level_size(tex.height,level)))))
+}
+return ok(b)
+}
 let raw=gpu.encode_all(tex.format,gpu.get_level(tex,level))
 ok(raw.to_bytes())
 }
 /// The timestamps of `qs` (work counted on `gpu.soft`, zeros on `gpu.null`).
 pub fn read_query_set(self,qs:gpu.QuerySet)->List[Int]{
 qs.data.get()
+}
+}
+fn zeros(n:Int)->List[Int]{
+var z:List[Int]=[]
+for _ in 0..n{
+z.push(0)
+}
+z
+}
+// The RGBA bytes (Bc1, Bc7: `w * h * 4`) or the two-channel bytes (Bc5: `w * h * 2`) of the blocks of a compressed level.
+fn decode_blocks(f:gpu.Format,data:Bytes,w:Int,h:Int)->Bytes{
+if f==gpu.Format.Bc1{
+texc.decode_bc1(data,w,h)
+}else if f==gpu.Format.Bc5{
+texc.decode_bc5(data,w,h)
+}else{
+texc.decode_bc7(data,w,h)
 }
 }
 // The stored values of level `l` of a texture, and replacing them.

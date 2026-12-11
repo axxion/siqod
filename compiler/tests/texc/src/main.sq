@@ -1,0 +1,378 @@
+// std.texc (C43): decoders checked against blocks built by hand from the layout, every mode of BC7, encoders checked by round trip, the bytes of the encoders
+// (the same on every target and for any number of threads), edge sizes, alpha, mip chains. Prints lines that `expected.txt` holds.
+use pkg.gen
+use std.hash
+use std.io
+// A bit writer for hand-built blocks: `put(v, n)` appends the `n` low bits of `v`, lowest first.
+struct W{
+bits:List[Int]
+}
+fn put(w:mut W,v:Int,n:Int){
+for i in 0..n{
+w.bits.push((v>>i)&1)
+}
+}
+fn block(w:W)->Bytes{
+var out:List[Int]=[]
+for i in 0..16{
+var b=0
+for k in 0..8{
+let at=i*8+k
+if at<w.bits.len(){
+b=b|(w.bits[at]<<k)
+}
+}
+out.push(b)
+}
+Bytes.of(out)
+}
+fn crc(b:Bytes)->Str{
+"{hash.crc32_bytes(b)}"
+}
+fn same(a:Bytes,b:List[Int])->Bool{
+if a.len()!=b.len(){
+return false
+}
+for i in 0..a.len(){
+if a[i]!=b[i]{
+return false
+}
+}
+true
+}
+// The decoded colour of 8-bit endpoints and a weight (of 64), as the format says it.
+fn lerp(a:Int,b:Int,w:Int)->Int{
+((64-w)*a+w*b+32)>>6
+}
+fn expand(v:Int,n:Int)->Int{
+(v<<(8-n))|(v>>(2*n-8))
+}
+fn hex(b:Bytes)->Str{
+var parts:List[Str]=[]
+for i in 0..b.len(){
+parts.push("{b[i]}")
+}
+parts.join(",")
+}
+// The first `n` x values of the two-channel texels.
+fn xs(b:Bytes,n:Int)->Str{
+var parts:List[Str]=[]
+for i in 0..n{
+parts.push("{b[2*i]}")
+}
+parts.join(",")
+}
+fn vectors(){
+// BC1: red and blue, four colours (the first above the second as numbers), indices 0 1 2 3 in the first row
+var l:List[Int]=[0,248,31,0,228,0,0,0]
+let p=texc.decode_bc1_block(Bytes.of(l),0)
+print("bc1 four colours: {hex(p[0..16])}")
+// three colours: the first not above the second; index 3 is transparent black
+l=[31,0,0,248,228,0,0,0]
+print("bc1 three colours: {hex(texc.decode_bc1_block(Bytes.of(l),0)[0..12])}")
+// BC5: 8 values, then the 6-value mode with 0 and 255
+print("bc4 eight values: {xs(texc.decode_bc5_block(Bytes.of([255,0,136,198,250,0,0,0,0,0,0,0,0,0,0,0]),0),8)}")
+print("bc4 six values: {xs(texc.decode_bc5_block(Bytes.of([0,255,136,198,250,0,0,0,0,0,0,0,0,0,0,0]),0),8)}")
+}
+fn bc7_hand(){
+// mode 6: endpoints 100 and 20 (red), 0 and 127 (green), 64 and 64 (blue), 127 and 127 (alpha), both p-bits 1, index k for texel k
+var w=W{bits:[]}
+put(mut w,64,7)
+put(mut w,100,7)
+put(mut w,20,7)
+put(mut w,0,7)
+put(mut w,127,7)
+put(mut w,64,7)
+put(mut w,64,7)
+put(mut w,127,7)
+put(mut w,127,7)
+put(mut w,1,1)
+put(mut w,1,1)
+for k in 0..16{
+put(mut w,k,if k==0{3}else{4})
+}
+let px=texc.decode_bc7_block(block(w),0)
+var ok=true
+let wt=[0,4,9,13,17,21,26,30,34,38,43,47,51,55,60,64]
+for k in 0..16{
+if px[4*k]!=lerp(201,41,wt[k])or px[4*k+1]!=lerp(1,255,wt[k])or px[4*k+2]!=129 or px[4*k+3]!=255{
+ok=false
+}
+}
+print("bc7 mode 6 by hand: {ok}")
+}
+// A block of a mode with every endpoint field equal to `fv` and every p-bit `pv`: every texel is one colour whatever the indices.
+fn flat_block(mode:Int,fv:Int,pv:Int)->Bytes{
+let nsub=[3,2,3,2,1,1,1,2]
+let cb=[4,6,5,7,5,7,7,5]
+let ab=[0,0,0,0,6,8,7,5]
+let pb=[4,6,6,6,0,0,0,6]
+let pmode=[1,2,0,1,0,0,1,1]
+var w=W{bits:[]}
+put(mut w,1<<mode,mode+1)
+put(mut w,5%(1<<pb[mode]),pb[mode])
+if mode==4 or mode==5{
+put(mut w,0,2)
+}
+if mode==4{
+put(mut w,1,1)
+}
+let ne=nsub[mode]*2
+for _ch in 0..3{
+for _e in 0..ne{
+put(mut w,fv%(1<<cb[mode]),cb[mode])
+}
+}
+if ab[mode]>0{
+for _e in 0..ne{
+put(mut w,(fv+1)%(1<<ab[mode]),ab[mode])
+}
+}
+if pmode[mode]==1{
+for _e in 0..ne{
+put(mut w,pv,1)
+}
+}else if pmode[mode]==2{
+for _s in 0..nsub[mode]{
+put(mut w,pv,1)
+}
+}
+while w.bits.len()<128{
+w.bits.push(1)
+}
+block(w)
+}
+fn bc7_modes(){
+let cb=[4,6,5,7,5,7,7,5]
+let ab=[0,0,0,0,6,8,7,5]
+let pmode=[1,2,0,1,0,0,1,1]
+var all=true
+var report:List[Str]=[]
+for mode in 0..8{
+let fv=11
+let pv=1
+let px=texc.decode_bc7_block(flat_block(mode,fv,pv),0)
+let has_p=pmode[mode]!=0
+let want_c=if has_p{expand(2*(fv%(1<<cb[mode]))+pv,cb[mode]+1)}else{expand(fv%(1<<cb[mode]),cb[mode])}
+var want_a=255
+if ab[mode]>0{
+let a=(fv+1)%(1<<ab[mode])
+want_a=if mode==6 or mode==7{expand(2*a+pv,ab[mode]+1)}else{expand(a,ab[mode])}
+}
+var ok=true
+for k in 0..16{
+if px[4*k]!=want_c or px[4*k+1]!=want_c or px[4*k+2]!=want_c or px[4*k+3]!=want_a{
+ok=false
+}
+}
+if not ok{
+all=false
+}
+report.push("{mode}:{want_c}/{want_a}")
+}
+print("bc7 flat blocks of the eight modes: {all} ({report.join(" ")})")
+// the reserved mode 8: zeros
+print("bc7 mode 8: {hex(texc.decode_bc7_block(Bytes.of([0,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255]),0)[0..8])}")
+// mode 5 with rotation 1 swaps red and alpha: endpoints R=10 (7 bits: 80), G=0, B=0, A=200 (8 bits); indices 0
+var w=W{bits:[]}
+put(mut w,32,6)
+put(mut w,1,2)
+for e in[10,10]{
+put(mut w,e,7)
+}
+for _e in 0..4{
+put(mut w,0,7)
+}
+put(mut w,200,8)
+put(mut w,200,8)
+while w.bits.len()<128{
+w.bits.push(0)
+}
+let r=texc.decode_bc7_block(block(w),0)
+print("bc7 mode 5 rotation 1: {r[0]},{r[1]},{r[2]},{r[3]}")
+// mode 1, partition 0 (the right half is the second subset): left colour 0, right colour 255 (6-bit endpoints 0 and 63, p-bit of the second subset 1)
+w=W{bits:[]}
+put(mut w,2,2)
+put(mut w,0,6)
+for _ch in 0..3{
+put(mut w,0,6)
+put(mut w,0,6)
+put(mut w,63,6)
+put(mut w,63,6)
+}
+put(mut w,0,1)
+put(mut w,1,1)
+while w.bits.len()<128{
+w.bits.push(0)
+}
+let q=texc.decode_bc7_block(block(w),0)
+print("bc7 mode 1 partition 0: left {q[0]},{q[1]},{q[2]},{q[3]} right {q[8]},{q[9]},{q[10]},{q[11]}")
+}
+// The decoder over 1152 pseudo-random blocks, 128 of each mode (the ninth, reserved, as well) with every partition of two and of three subsets twice in every mode that has one: the CRC-32
+// of the texels is what a card's decoder gives too (`tests/vulkan/src/bc.sq` decodes the same blocks on the card and prints the same number).
+struct Rng{
+s:Int
+}
+fn next(r:mut Rng)->Int{
+r.s=(r.s*1103515245+12345)&2147483647
+(r.s>>8)&2147483647
+}
+fn set_bits(l:mut List[Int],at:Int,pos:Int,v:Int,n:Int){
+for k in 0..n{
+let p=pos+k
+let byte=at+(p>>3)
+let bit=p&7
+l[byte]=(l[byte]&(255-(1<<bit)))|(((v>>k)&1)<<bit)
+}
+}
+fn blocks7(r:mut Rng,n:Int)->Bytes{
+var l:List[Int]=[]
+let pbits=[4,6,6,6,0,0,0,6]
+for i in 0..n{
+let mode=i%9
+for _k in 0..16{
+l.push(next(mut r)&255)
+}
+let at=i*16
+if mode<8{
+let mask=(1<<(mode+1))-1
+l[at]=((l[at]&255)&(255-mask))|(1<<mode)
+if pbits[mode]>0{
+set_bits(mut l,at,mode+1,(i/9)%(1<<pbits[mode]),pbits[mode])
+}
+}else{
+l[at]=0
+}
+}
+Bytes.of(l)
+}
+fn coverage(){
+var r=Rng{s:12345}
+let n=1152
+let blocks=blocks7(mut r,n)
+print("decode_bc7 of {n} random blocks of every mode and partition: crc32 {crc(texc.decode_bc7(blocks,4*n,4))}")
+}
+struct Img{
+name:Str
+w:Int
+h:Int
+rgba:Bytes
+}
+fn images(w:Int,h:Int)->List[Img]{
+[Img{name:"gradient",w:w,h:h,rgba:gen.gradient(w,h)},Img{name:"soft_noise",w:w,h:h,rgba:gen.soft_noise(w,h)},Img{name:"edges",w:w,h:h,rgba:gen.edges(w,h)},Img{name:"sprites",w:w,h:h,rgba:gen.sprites(w,h)},Img{name:"white_noise",w:w,h:h,rgba:gen.white_noise(w,h)}]
+}
+fn db(p:Float)->Str{
+"{p.floor().to[Int]()}"
+}
+fn roundtrips()!async{
+let w=32
+let h=24
+for im in images(w,h){
+var line="{im.name}:"
+for q in 0..3{
+let blocks=texc.bc7(im.rgba,w,h,q)
+let dec=texc.decode_bc7(blocks,w,h)
+line="{line} bc7 q{q} {blocks.len()} bytes {db(texc.psnr(im.rgba,dec))} dB;"
+}
+for q in 0..2{
+let blocks=texc.bc1(im.rgba,w,h,q)
+line="{line} bc1 q{q} {blocks.len()} bytes {crc(blocks)};"
+}
+print(line)
+}
+let nm=gen.rg_of(gen.soft_noise(w,h),w,h)
+let b5=texc.bc5(nm,w,h,1)
+print("bc5 {b5.len()} bytes {db(texc.psnr(nm,texc.decode_bc5(b5,w,h)))} dB")
+}
+fn hashes()!async{
+// the encoders' bytes: golden CRC-32 for every kind, quality and format (the same on every target and thread count)
+let w=20
+let h=14
+var line=""
+for im in images(w,h){
+for q in 0..3{
+line="{line} {crc(texc.bc7(im.rgba,w,h,q))}"
+}
+line="{line} {crc(texc.bc1(im.rgba,w,h,1))}"
+}
+print("crc 20x14:{line}")
+let rg=gen.rg_of(gen.soft_noise(w,h),w,h)
+print("crc bc5 20x14: {crc(texc.bc5(rg,w,h,0))} {crc(texc.bc5(rg,w,h,1))}")
+}
+fn edge_sizes()!async{
+for s in[(1,1),(2,3),(5,5),(13,7),(4,4),(17,1)]{
+let rgba=gen.soft_noise(s.0,s.1)
+let b=texc.bc7(rgba,s.0,s.1,1)
+let dec=texc.decode_bc7(b,s.0,s.1)
+let b1=texc.bc1(rgba,s.0,s.1,1)
+let rg=gen.rg_of(rgba,s.0,s.1)
+let b5=texc.bc5(rg,s.0,s.1,1)
+print("{s.0}x{s.1}: bc7 {b.len()} bc1 {b1.len()} bc5 {b5.len()} bytes, decoded {dec.len()} bytes, {db(texc.psnr(rgba,dec))} dB")
+}
+}
+fn alpha()!async{
+let w=32
+let h=16
+// opaque input stays opaque exactly, in every quality
+var all=true
+for im in images(w,h){
+if im.name!="sprites"{
+for q in 0..3{
+let dec=texc.decode_bc7(texc.bc7(im.rgba,w,h,q),w,h)
+for i in 0..w*h{
+if dec[4*i+3]!=255{
+all=false
+}
+}
+}
+}
+}
+print("opaque stays alpha 255: {all}")
+let sp=gen.sprites(48,24)
+let dec=texc.decode_bc7(texc.bc7(sp,48,24,1),48,24)
+var worst=0
+for i in 0..48*24{
+let d=sp[4*i+3]-dec[4*i+3]
+let e=if d<0{-d}else{d}
+if e>worst{
+worst=e
+}
+}
+print("sprite alpha off by at most {worst}")
+// a texel with alpha under 128 is transparent black in BC1 (three-colour blocks)
+var px:List[Int]=[]
+for k in 0..16{
+px=px+[200,100,50,if k%4==0{0}else{255}]
+}
+let b1=texc.bc1(Bytes.of(px),4,4,1)
+let d1=texc.decode_bc1(b1,4,4)
+print("bc1 transparent texels: {d1[3]},{d1[7]}, opaque {d1[7+4]}")
+}
+fn mips()!async{
+let rgba=gen.soft_noise(16,8)
+let chain=texc.mips(rgba,16,8,4,4)
+print("mip sizes: {chain[0].len()} {chain[1].len()} {chain[2].len()} {chain[3].len()}")
+let all=texc.mips_bc7(rgba,16,8,4,0)
+let l0=texc.bc7(rgba,16,8,0)
+print("mips_bc7 {all.len()} bytes, level 0 equals bc7: {all[0..l0.len()]==l0}")
+print("mips_bc1 {texc.mips_bc1(rgba,16,8,4,0).len()} bytes, mips_bc5 {texc.mips_bc5(gen.rg_of(rgba,16,8),16,8,4,0).len()} bytes")
+// a 3x5 image has 1 to 3 levels: 3x5, 1x2, 1x1
+let odd=gen.gradient(3,5)
+let oc=texc.mips(odd,3,5,4,3)
+print("odd chain: {oc[0].len()} {oc[1].len()} {oc[2].len()} first texel of level 1: {oc[1][0]},{oc[1][1]}")
+}
+fn short_input(){
+print("too few blocks decode as zeros: {texc.decode_bc7(Bytes.of([1,2,3]),4,4).len()} bytes, all zero {texc.decode_bc7(Bytes.of([1,2,3]),4,4)[5]==0}")
+}
+pub fn main()!io!async{
+vectors()
+bc7_hand()
+bc7_modes()
+coverage()
+roundtrips()
+edge_sizes()
+alpha()
+mips()
+hashes()
+short_input()
+}
