@@ -56,7 +56,7 @@ err(_)=>print("cannot listen")
 ## Servers
 
 - `ws.listen(host, port)` or `ws.listen_tls(host, port, identity)` (`wss`); `.with_options(o)` (subprotocols the server speaks, accepted `Origin`s: a request that names another gets 403, one with no `Origin` is let in; `max_size`; `timeout`; `handshake_ms`, 10 s at first, for the request and the TLS handshake of each client).
-- `srv.accept()` gives an upgraded `Conn`: `c.request_path()` (path and query), `c.request_header(name)`, `c.request_headers()`. A request that is not a WebSocket one is answered with an error status (400, 405, 403, 426 with `Sec-WebSocket-Version: 13`) and gives `Err(Handshake(why))`; call `accept` again. `srv.serve(handler)` runs `handler(conn)` in a task per connection until accepting fails (`with_timeout(ms)`); the handler closes its connection. `srv.port()` (port 0 takes a free one), `srv.close()`.
+- `srv.accept()` gives an upgraded `Conn` (`c.request_path()`, `request_header(name)`, `request_headers()`). A request that is no WebSocket one is answered with an error status and gives `Err(Handshake(why))`: call `accept` again, and stop only on `e.is_fatal()`, never `err(_) => break`. `srv.serve(handler)` runs `handler(conn)` in a task per connection until the listener fails; the handler closes its connection. `srv.port()`, `srv.close()`. Split halves, graceful stop and broadcast: `siq topic ws2`.
 - `ws.accept(net_conn, o)` and `ws.accept_tls(net_conn, id, o)` upgrade a connection you accepted yourself.
 
 ## HTTP and WebSocket on one port

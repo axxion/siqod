@@ -1,0 +1,109 @@
+// The accept loop: a stray TCP connection and a plain HTTP client do not stop a server, `is_fatal` tells the listener's failure
+// from a connection's, `serve_with` reports the refused ones and `shutdown` stops it gracefully. Real sockets, then net.fake.
+use std.ws
+use std.net
+use std.task
+fn echo(c:ws.Conn)!net{
+var w=c
+loop{
+match w.recv(){
+ok(ws.Msg.Text(t))=>{
+let _s=w.send_text("echo {t}")
+}
+ok(ws.Msg.Close(_a,_b))=>break
+ok(_)=>{}
+err(_)=>break
+}
+}
+w.abort()
+}
+// A TCP connection that sends nothing and goes, then one that speaks HTTP, then a real WebSocket client.
+fn strays(port:Int)->Str!net{
+let s=net.connect("127.0.0.1",port).unwrap()
+s.close()
+let h=net.connect("127.0.0.1",port).unwrap()
+h.write_line("GET / HTTP/1.1").unwrap()
+h.write_line("").unwrap()
+let _r=h.read_line()
+h.close()
+let junk=net.connect("127.0.0.1",port).unwrap()
+junk.write_bytes(Bytes.of([22,3,1,0,5,1,2,3,4,5])).unwrap()
+junk.close()
+match ws.connect("ws://127.0.0.1:{port}/x"){
+ok(c)=>{
+var w=c
+w.send_text("hello").unwrap()
+let got=match w.recv(){
+ok(ws.Msg.Text(t))=>t
+_=>"?"
+}
+let _c=w.close(1000,"")
+got
+}
+err(e)=>"connect failed {e.text()}"
+}
+}
+// The loop a user writes: only a fatal error ends it.
+fn manual(srv:ws.Server)->Str!net!async{
+let port=srv.port()
+task.scope(|s|{
+let cl=s.spawn(||strays(port))
+var refused=0
+var fatal="none"
+var served=false
+while not served{
+match srv.accept(){
+ok(c)=>{
+echo(c)
+served=true
+}
+err(e)=>{
+if e.is_fatal(){
+fatal=e.text()
+served=true
+}else{
+refused+=1
+}
+}
+}
+}
+"{cl.join()} refused {refused>=2} fatal {fatal}"
+})
+}
+fn automatic(srv:ws.Server)->Str!net!async{
+let port=srv.port()
+let refused=Atomic.new(0)
+task.scope(|s|{
+let sv=s.spawn(||srv.serve_with(echo,|_e|{
+let _n=refused.add(1)
+}))
+let a=strays(port)
+let b=strays(port)
+let left=srv.shutdown(3000)
+let why=sv.join()
+"{a} {b} refused {refused.load()>=4} left {left} ended by the listener {why.is_fatal()}"
+})
+}
+fn listener_errors(){
+print("timeout fatal {ws.Err.Net(net.Err.Timeout).is_fatal()} reset {ws.Err.Net(net.Err.Reset).is_fatal()} in use {ws.Err.Net(net.Err.InUse).is_fatal()} other {ws.Err.Net(net.Err.Other(9)).is_fatal()}")
+print("handshake {ws.Err.Handshake("x").is_fatal()} closed {ws.Err.Closed.is_fatal()} protocol {ws.Err.Protocol("x").is_fatal()}")
+}
+fn main()!net!async!stdio{
+listener_errors()
+let a=ws.listen("127.0.0.1",0).unwrap()
+print("manual: {manual(a)}")
+a.close()
+let b=ws.listen("127.0.0.1",0).unwrap()
+print("serve: {automatic(b)}")
+// A server whose accept times out ends `serve` with a non fatal error.
+let t=ws.listen("127.0.0.1",0).unwrap().with_timeout(30)
+let why=t.serve(echo)
+print("idle serve ended: {why.text()} fatal {why.is_fatal()}")
+with net=net.fake([]){
+let c=ws.listen("127.0.0.1",0).unwrap()
+print("fake manual: {manual(c)}")
+c.close()
+let d=ws.listen("127.0.0.1",0).unwrap()
+print("fake serve: {automatic(d)}")
+}
+}

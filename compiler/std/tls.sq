@@ -1918,3 +1918,472 @@ let c=tls.start_client("localhost",[],same,Bytes.of([4]*32),[],false,"2026060100
 let d=tls.start_client("localhost",[],same,Bytes.of([4]*32),[],false,"20260601000000")
 assert c.out==d.out
 }
+// ------------------------------------------------------------------ a self-signed certificate, for tests and local servers
+// The length of a DER element.
+fn der_len(n:Int)->Bytes{
+if n<128{
+return Bytes.of([n])
+}
+if n<256{
+return Bytes.of([129,n])
+}
+if n<65536{
+return Bytes.of([130,n>>8,n&255])
+}
+Bytes.of([131,n>>16,(n>>8)&255,n&255])
+}
+fn der_tlv(tag:Int,body:Bytes)->Bytes{
+Bytes.join_all([Bytes.of([tag]),tls.der_len(body.len()),body])
+}
+fn der_seq(parts:List[Bytes])->Bytes{
+tls.der_tlv(48,Bytes.join_all(parts))
+}
+fn der_oid(hex:Str)->Bytes{
+tls.der_tlv(6,tls.unhex(hex))
+}
+// A BIT STRING of whole bytes (no unused bits).
+fn der_bits(body:Bytes)->Bytes{
+tls.der_tlv(3,Bytes.of([0]).plus(body))
+}
+// An extension: its OID, whether it is critical, and the DER of its value.
+fn der_ext(oid:Str,critical:Bool,value:Bytes)->Bytes{
+let flag=if critical{tls.der_tlv(1,Bytes.of([255]))}else{Bytes.of([])}
+tls.der_seq([tls.der_oid(oid),flag,tls.der_tlv(4,value)])
+}
+// A Name with one attribute, the common name.
+fn der_name(cn:Str)->Bytes{
+tls.der_seq([tls.der_tlv(49,tls.der_seq([tls.der_oid("550403"),tls.der_tlv(12,cn.to_bytes())]))])
+}
+// A year before 2050 is a UTCTime, later ones a GeneralizedTime (RFC 5280 4.1.2.5).
+fn der_time(ms:Int)->Bytes{
+let t=tls.now_text(ms*1000000)
+let year=(t.byte_at(0)-48)*1000+(t.byte_at(1)-48)*100+(t.byte_at(2)-48)*10+(t.byte_at(3)-48)
+if year<2050{
+return tls.der_tlv(23,"{t[2..t.byte_len()]}Z".to_bytes())
+}
+tls.der_tlv(24,"{t}Z".to_bytes())
+}
+// The four bytes of an IPv4 address in dotted decimal.
+fn ss_ipv4(h:Str)->Opt[Bytes]{
+let parts=h.split(".")
+if parts.len()!=4{
+return none
+}
+var out:List[Int]=[]
+for p in parts{
+let n=p.byte_len()
+if n==0 or n>3 or(n>1 and p.byte_at(0)==48){
+return none
+}
+var v=0
+for i in 0..n{
+let c=p.byte_at(i)
+if c<48 or c>57{
+return none
+}
+v=v*10+c-48
+}
+if v>255{
+return none
+}
+out.push(v)
+}
+some(Bytes.of(out))
+}
+// The groups of an IPv6 address on one side of a `::`.
+fn ss_groups(s:Str)->Opt[List[Int]]{
+var out:List[Int]=[]
+if s.byte_len()==0{
+return some(out)
+}
+for g in s.split(":"){
+let n=g.byte_len()
+if n==0 or n>4{
+return none
+}
+var v=0
+for i in 0..n{
+let c=g.byte_at(i)
+let d=if c>=48 and c<=57{c-48}else if c>=97 and c<=102{c-87}else if c>=65 and c<=70{c-55}else{-1}
+if d<0{
+return none
+}
+v=v*16+d
+}
+out.push(v)
+}
+some(out)
+}
+// The sixteen bytes of an IPv6 address (no zone, no embedded IPv4).
+fn ss_ipv6(h:Str)->Opt[Bytes]{
+if h.byte_len()<2 or h.byte_len()>39{
+return none
+}
+let halves=h.split("::")
+if halves.len()>2{
+return none
+}
+var groups:List[Int]=[]
+if halves.len()==1{
+groups=tls.ss_groups(h)?
+if groups.len()!=8{
+return none
+}
+}else{
+let a=tls.ss_groups(halves[0])?
+let b=tls.ss_groups(halves[1])?
+if a.len()+b.len()>7{
+return none
+}
+groups=a
+for _k in 0..8-a.len()-b.len(){
+groups.push(0)
+}
+groups=groups+b
+}
+var out:List[Int]=[]
+for g in groups{
+out.push(g>>8)
+out.push(g&255)
+}
+some(Bytes.of(out))
+}
+// Whether `h` is a DNS name a certificate may carry: letters, digits, `-` and `_` in labels of 1 to 63 bytes separated by dots, 253 bytes at most, and `*` as the whole first label.
+fn ss_dns_ok(h:Str)->Bool{
+let n=h.byte_len()
+if n==0 or n>253{
+return false
+}
+var label=0
+for i in 0..n{
+let c=h.byte_at(i)
+if c==46{
+if label==0{
+return false
+}
+label=0
+}else{
+let letter=(c>=48 and c<=57)or(c>=65 and c<=90)or(c>=97 and c<=122)or c==45 or c==95
+let star=c==42 and i==0 and n>1 and h.byte_at(1)==46
+if not letter and not star{
+return false
+}
+label+=1
+if label>63{
+return false
+}
+}
+}
+label>0
+}
+// The private scalar of a P-256 key: 32 random bytes that are not 0 and below the group order.
+fn ss_secret()->Bytes!rand{
+let order=tls.unhex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
+loop{
+let k=rand.bytes(32)
+var zero=true
+var below=false
+var decided=false
+for i in 0..32{
+if k[i]!=0{
+zero=false
+}
+if not decided and k[i]!=order[i]{
+below=k[i]<order[i]
+decided=true
+}
+}
+if not zero and below{
+return k
+}
+}
+}
+// PEM text of DER bytes, lines of 64 characters.
+fn ss_pem(label:Str,der:Bytes)->Str{
+let b=base64.encode_bytes(der,false)
+var lines:List[Str]=["-----BEGIN {label}-----"]
+var at=0
+while at<b.byte_len(){
+let end=if at+64<b.byte_len(){at+64}else{b.byte_len()}
+lines.push(b[at..end])
+at=end
+}
+lines.push("-----END {label}-----")
+"{Str.join_all(lines.map(|l|"{l}\n"))}"
+}
+/// A certificate and its key for tests and local servers, valid for 365 days: `(cert_pem, key_pem)` for `tls.identity`, and the certificate is what a client trusts (`tls.options()` with `roots`, or a PEM file for another tool). See `self_signed_for`.
+pub fn self_signed(host_names:List[Str])->Res[(Str,Str),tls.Err]!rand!time{
+tls.self_signed_for(host_names,365)
+}
+/// A self-signed X.509 v3 certificate and its P-256 key, as PEM text (`(cert_pem, key_pem)`, the key as PKCS#8 `PRIVATE KEY`), valid from an hour ago (clocks differ) for `days` days (1 to 36500). `host_names` are the DNS names (`localhost`, `*.example.test`) and IP addresses (`127.0.0.1`, `::1`) it is for, 1 to 64 of them; the first is also the common name when it is at most 64 bytes. The key comes from the system's entropy (`!rand`), the dates from the wall clock (`!time`; a faked clock gives a fixed certificate date, not a fixed certificate). It is signed with ECDSA and SHA-256, has basicConstraints (not a CA), keyUsage digitalSignature, extendedKeyUsage serverAuth and clientAuth, subjectAltName and the key identifiers. For tests and local servers only: nobody vouches for it, the key is in your hands as text, and nothing revokes it. `Err(Cert(why))` for a name that is empty, not ASCII, too long or not a name, or a `days` out of range; nothing else fails.
+pub fn self_signed_for(host_names:List[Str],days:Int)->Res[(Str,Str),tls.Err]!rand!time{
+if host_names.is_empty()or host_names.len()>64{
+return err(tls.Err.Cert("a certificate needs 1 to 64 host names, not {host_names.len()}"))
+}
+if days<1 or days>36500{
+return err(tls.Err.Cert("the validity must be 1 to 36500 days, not {days}"))
+}
+var names:List[Bytes]=[]
+for i in 0..host_names.len(){
+let h=host_names[i]
+match tls.ss_ipv4(h){
+some(ip)=>{
+names.push(tls.der_tlv(135,ip))
+continue
+}
+none=>{}
+}
+match tls.ss_ipv6(h){
+some(ip)=>{
+names.push(tls.der_tlv(135,ip))
+continue
+}
+none=>{}
+}
+if not tls.ss_dns_ok(h){
+return err(tls.Err.Cert("host name number {i} is not a DNS name or an IP address (letters, digits, `-`, `_` and dots, at most 253 bytes)"))
+}
+names.push(tls.der_tlv(130,h.to_bytes()))
+}
+let cn=if host_names[0].byte_len()<=64{host_names[0]}else{"siqod self-signed"}
+let secret=tls.ss_secret()
+let point=crypto.ecdsa_public(crypto.Curve.P256,secret)
+let spki=tls.der_seq([tls.der_seq([tls.der_oid("2a8648ce3d0201"),tls.der_oid("2a8648ce3d030107")]),tls.der_bits(point)])
+let ski=crypto.sha256(point)[0..20]
+let first=rand.bytes(16)
+let serial=Bytes.of([first[0]%127+1]).plus(first[1..16])
+let now=time.unix_millis()
+let alg=tls.der_seq([tls.der_oid("2a8648ce3d040302")])
+let name=tls.der_name(cn)
+let exts=tls.der_seq([
+tls.der_ext("551d13",true,tls.der_seq([])),
+tls.der_ext("551d0f",true,tls.der_tlv(3,Bytes.of([7,128]))),
+tls.der_ext("551d25",false,tls.der_seq([tls.der_oid("2b06010505070301"),tls.der_oid("2b06010505070302")])),
+tls.der_ext("551d11",false,tls.der_seq(names)),
+tls.der_ext("551d0e",false,tls.der_tlv(4,ski)),
+tls.der_ext("551d23",false,tls.der_seq([tls.der_tlv(128,ski)]))
+])
+let tbs=tls.der_seq([
+tls.der_tlv(160,tls.der_tlv(2,Bytes.of([2]))),
+tls.der_tlv(2,serial),
+alg,
+name,
+tls.der_seq([tls.der_time(now-3600000),tls.der_time(now+days*86400000)]),
+name,
+spki,
+tls.der_tlv(163,exts)
+])
+let sig=crypto.ecdsa_sign(crypto.Curve.P256,crypto.Hash.Sha256,secret,crypto.sha256(tbs))
+let cert=tls.der_seq([tbs,alg,tls.der_bits(sig)])
+let inner=tls.der_seq([tls.der_tlv(2,Bytes.of([1])),tls.der_tlv(4,secret),tls.der_tlv(161,tls.der_bits(point))])
+let pkcs8=tls.der_seq([tls.der_tlv(2,Bytes.of([0])),tls.der_seq([tls.der_oid("2a8648ce3d0201"),tls.der_oid("2a8648ce3d030107")]),tls.der_tlv(4,inner)])
+ok((tls.ss_pem("CERTIFICATE",cert),tls.ss_pem("PRIVATE KEY",pkcs8)))
+}
+// ------------------------------------------------------------------ the two halves of one connection
+/// One side of a TLS connection that `Conn.split` cut in two: one task reads (`read_bytes`) and another writes (`write_bytes`, `close`) the same connection. Both halves keep the one session (the keys and counters of both directions) in a `Shared`, so a record that the reader's side has to answer (a KeyUpdate, an alert) and the records the writer seals leave in the order they were sealed: the socket is written only while holding the write lock, and the session is locked only for the time of a seal or an unseal, never while waiting on the socket.
+pub struct Half{
+priv c:net.Conn
+priv s:Shared[tls.Session]
+// 0 free, 1 held: one writer at a time, from sealing a record to the last byte of it on the socket.
+priv wl:Atomic[Int]
+// What `read_line` had read past its last line: the reader gives it first.
+priv rest:Bytes
+}
+impl tls.Conn{
+/// The two halves of the connection: the same value twice, to be given to the task that reads and the task that writes. The connection must not be used after this.
+pub fn split(own self)->(tls.Half,tls.Half){
+let h=tls.Half{c:self.c,s:Shared.new(self.s),wl:Atomic.new(0),rest:self.rest}
+let w=tls.Half{c:self.c,s:h.s,wl:h.wl,rest:Bytes.of([])}
+(h,w)
+}
+}
+impl tls.Half{
+/// The half, a read or a write failing with `Net(Timeout)` after `ms` milliseconds.
+pub fn with_timeout(self,ms:Int)->tls.Half{
+tls.Half{c:self.c.with_timeout(ms),s:self.s,wl:self.wl,rest:self.rest}
+}
+// The write lock, waited for while the other tasks run: the holder may be blocked in a write, so this waits for the socket to be writable, and gives up (false) after `ms` milliseconds.
+fn lock_within(self,ms:Int)->Bool!net{
+let until=task.sys_now()+ms*1000000
+while not self.wl.compare_exchange(0,1){
+if task.sys_now()>until{
+return false
+}
+// A wait on a socket that was closed meanwhile is not woken again: look again every 50 ms.
+let soon=task.sys_now()+50000000
+let _w=self.c.pause_write(if soon<until{soon}else{until})
+}
+true
+}
+fn unlock(self){
+self.wl.store(0)
+}
+// Sends what the session has to send. The caller holds the write lock.
+fn flush_locked(self)->Res[(),tls.Err]!net{
+let all=self.s.lock(|mut v|{
+let joined=Bytes.join_all(v.out)
+v.out.clear()
+joined
+})
+if all.is_empty(){
+return ok(())
+}
+self.c.write_bytes(all)?
+ok(())
+}
+fn flush(self)->Res[(),tls.Err]!net{
+if not self.lock_within(30000){
+return err(tls.Err.Net(net.Err.Timeout))
+}
+let r=self.flush_locked()
+self.unlock()
+r
+}
+/// The application data that arrived next, waiting for some (the reader's call): empty once the peer has closed with `close_notify`; `Err.Truncated` when the transport closed without one.
+pub fn read_bytes(mut self)->Res[Bytes,tls.Err]!net{
+if not self.rest.is_empty(){
+let kept=self.rest
+self.rest=Bytes.of([])
+return ok(kept)
+}
+loop{
+let(state,data)=self.s.lock(|mut v|{
+if not v.app.is_empty(){
+(1,v.app.remove(0))
+}else if v.closed{
+(if v.cut{3}else{2},Bytes.of([]))
+}else{
+(0,Bytes.of([]))
+}
+})
+if state==1{
+return ok(data)
+}
+if state==2{
+return ok(Bytes.of([]))
+}
+if state==3{
+return err(tls.Err.Truncated)
+}
+// Nothing the lock holds is waited for here.
+let got=self.c.read_bytes()?
+if got.is_empty(){
+self.s.lock(|mut v|{
+v.closed=true
+v.cut=true
+})
+return err(tls.Err.Truncated)
+}
+let res=self.s.lock(|mut v|{
+v.feed(got)
+v.process()
+})
+self.flush()?
+res?
+}
+}
+/// Sends all of `data` as application data (the writer's call).
+pub fn write_bytes(self,data:Bytes)->Res[(),tls.Err]!net{
+if not self.lock_within(30000){
+return err(tls.Err.Net(net.Err.Timeout))
+}
+let r=self.write_locked(data)
+self.unlock()
+r
+}
+fn write_locked(self,data:Bytes)->Res[(),tls.Err]!net{
+if self.s.read(|v|v.exhausted){
+return err(tls.Err.Bad(tls.E_LIMIT))
+}
+self.s.lock(|mut v|{
+v.send(tls.APP,data)
+})
+self.flush_locked()?
+if self.s.read(|v|v.exhausted){
+return err(tls.Err.Bad(tls.E_LIMIT))
+}
+ok(())
+}
+/// Sends close_notify and closes the socket: both halves are over. A writer that is blocked in a write does not hold this up: after a quarter of a second the socket is closed without the close_notify (the blocked write fails).
+pub fn close(self)!net{
+if self.lock_within(250){
+self.s.lock(|mut v|{
+v.send(tls.ALERT,Bytes.of([1,0]))
+})
+let _f=self.flush_locked()
+self.c.close()
+self.unlock()
+}else{
+self.c.close()
+}
+}
+}
+test"DER lengths round trip at the edges of each form"{
+for n in [0,1,126,127,128,129,255,256,257,65535,65536,70000]{
+let body=Bytes.of([7]*n)
+let der=tls.der_tlv(4,body)
+let(t,a,e)=tls.tlv(der,0,der.len()).unwrap()
+assert t==4 and e-a==n and e==der.len()
+}
+}
+test"a self-signed certificate parses back with its names, its dates and its signature"{
+let(cert,key)=tls.self_signed(["host.test","10.1.2.3","2001:db8::7","*.wild.test"]).unwrap()
+let der=tls.pem(cert,"CERTIFICATE")[0]
+let c=tls.parse_cert(der).unwrap()
+assert c.dns==["host.test","*.wild.test"]
+assert c.ips.len()==2
+assert c.cn=="host.test"
+assert not c.ca
+assert c.usage>=0 and (c.usage&128)!=0 or c.usage==1
+assert c.eku.contains(tls.unhex("2b06010505070301"))
+assert c.not_before<c.not_after
+assert tls.names_host(c,"host.test") and tls.names_host(c,"x.wild.test") and not tls.names_host(c,"other.test")
+assert tls.cert_signed(c.key,c.sig_alg,c.sig_params,c.tbs,c.sig)
+assert tls.identity(cert,key).is_ok()
+assert c.issuer==c.subject
+}
+test"host names that are not names are refused, whatever the bytes"{
+var seed=12345
+let abc="ab1-_.*: \0\n%/xyz09ABC\u{e9}"
+let n=abc.byte_len()
+var accepted=0
+for _round in 0..3000{
+seed=(seed*1103515245+12345)%2147483648
+let len=(seed>>20)%40
+var parts:List[Int]=[]
+var s2=seed
+for _k in 0..len{
+s2=(s2*1103515245+12345)%2147483648
+parts.push(abc.byte_at((s2>>24)%n))
+}
+let text=match Bytes.of(parts).text(){
+some(t)=>t
+none=>""
+}
+let ip4=tls.ss_ipv4(text)
+let ip6=tls.ss_ipv6(text)
+let dns=tls.ss_dns_ok(text)
+if ip4.is_some()or ip6.is_some()or dns{
+accepted+=1
+assert text.byte_len()>0 and text.byte_len()<=253
+for i in 0..text.byte_len(){
+let b=text.byte_at(i)
+assert b>32 and b<127
+}
+}
+if ip4.is_some(){
+assert ip4.unwrap().len()==4
+}
+if ip6.is_some(){
+assert ip6.unwrap().len()==16
+}
+}
+assert accepted>0
+assert tls.ss_ipv6("::1").unwrap()==Bytes.of([0]*15+[1])
+assert tls.ss_ipv6("1::").unwrap().len()==16
+assert tls.ss_ipv6("1:2:3:4:5:6:7:8").unwrap().len()==16
+assert tls.ss_ipv6("1:2:3:4:5:6:7::").is_some()
+assert tls.ss_ipv6("1:2:3:4:5:6:7:8::").is_none()
+assert tls.ss_ipv6(":::").is_none() and tls.ss_ipv6("1:2").is_none() and tls.ss_ipv6("::g").is_none()
+assert tls.ss_ipv4("1.2.3.4").unwrap()==Bytes.of([1,2,3,4]) and tls.ss_ipv4("1.2.3").is_none() and tls.ss_ipv4("1.2.3.256").is_none()
+}

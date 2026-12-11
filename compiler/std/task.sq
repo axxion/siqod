@@ -2286,3 +2286,334 @@ fn sys_send_box[T](value:T)->Int
 /// Once threads run, `value` and everything it holds becomes shared (atomic counts).
 @intrinsic
 fn sys_share_all[T](value:T)
+// ------------------------------------------------------------------ broadcast with bounded queues
+/// What a hub does with a subscriber whose queue is full.
+@derive(Eq,Show)
+pub enum Slow{
+/// The oldest queued value is dropped to make room (`Sub.dropped` counts them): for state that is replaced by newer state (positions, prices).
+DropOldest
+/// The subscriber is cut off: its queue is emptied, `recv` gives `none`, `Sub.was_slow` is true, and the hub forgets it: for messages that must not be lost silently (a chat).
+Disconnect
+}
+struct Queue[T]{
+items:List[T]
+dropped:Int
+slow:Bool
+closed:Bool
+// The subscriber found the queue empty and waits for a token: the publisher sends one (and clears this), so at most one is outstanding.
+waiting:Bool
+}
+/// One publisher, many subscribers, each with a queue of at most `cap` values: `publish` never waits, so one subscriber that does not read cannot stop the publisher or the others, and memory is bounded by `cap` values for each subscriber.
+pub struct Hub[T]{
+priv subs:Shared[List[task.Sub[T]]]
+priv next:Atomic[Int]
+priv cap:Int
+priv policy:task.Slow
+}
+/// A subscriber's end of a hub: `recv` takes the values in the order they were published. `Send`.
+pub struct Sub[T]{
+priv id:Int
+priv q:Shared[task.Queue[T]]
+priv wake:task.Channel[Int]
+}
+/// A hub whose subscribers queue at most `cap` values (at least 1), applying `policy` when a queue is full.
+pub fn hub[T:Send](cap:Int,policy:task.Slow)->task.Hub[T]
+requires cap>=1
+{
+task.Hub{subs:Shared.new([]),next:Atomic.new(0),cap:cap,policy:policy}
+}
+impl[T]task.Hub[T]{
+/// A new subscriber: it gets what is published from now on.
+pub fn subscribe(self)->task.Sub[T]{
+let id=self.next.add(1)
+let sub=task.Sub{id:id,q:Shared.new(task.Queue{items:[],dropped:0,slow:false,closed:false,waiting:false}),wake:task.channel()}
+self.subs.lock(|mut l|{
+l.push(sub)
+})
+sub
+}
+/// Queues `value` for every subscriber, never waiting, and answers how many were cut off by the `Disconnect` policy by this call.
+pub fn publish(self,value:T)->Int{
+let cap=self.cap
+let policy=self.policy
+var gone:List[Int]=[]
+var cut=0
+for sub in self.subs.get(){
+let status=sub.q.lock(|mut q|{
+if q.closed or q.slow{
+-1
+}else if q.items.len()>=cap{
+if policy==task.Slow.DropOldest{
+let _old=q.items.remove(0)
+q.dropped+=1
+q.items.push(value)
+if q.waiting{
+q.waiting=false
+1
+}else{
+0
+}
+}else{
+q.items.clear()
+q.slow=true
+if q.waiting{
+q.waiting=false
+2
+}else{
+3
+}
+}
+}else{
+q.items.push(value)
+if q.waiting{
+q.waiting=false
+1
+}else{
+0
+}
+}
+})
+if status==1 or status==2{
+sub.wake.post(1)
+}
+if status==2 or status==3{
+cut+=1
+}
+if status==2 or status==3 or status==-1{
+gone.push(sub.id)
+}
+}
+if not gone.is_empty(){
+self.subs.lock(|mut l|{
+var keep:List[task.Sub[T]]=[]
+for s in l{
+if not gone.contains(s.id){
+keep.push(s)
+}
+}
+l=keep
+})
+}
+cut
+}
+/// How many subscribers the hub has now.
+pub fn subscribers(self)->Int{
+self.subs.read(|l|l.len())
+}
+/// Ends every subscription: queued values are still received, then `recv` gives `none`.
+pub fn close(self){
+for sub in self.subs.get(){
+let wake=sub.q.lock(|mut q|{
+q.closed=true
+let w=q.waiting
+q.waiting=false
+w
+})
+if wake{
+sub.wake.post(1)
+}
+}
+self.subs.lock(|mut l|{
+l.clear()
+})
+}
+}
+impl[T]task.Sub[T]{
+/// The next value, waiting for one (other tasks run); `none` once the hub is closed and the queue is empty, after `leave`, or when the subscriber was cut off for being slow.
+pub fn recv(self)->Opt[T]!async{
+loop{
+let(code,item)=self.q.lock(|mut q|{
+if q.items.is_empty(){
+if q.closed or q.slow{
+(2,none)
+}else{
+q.waiting=true
+(0,none)
+}
+}else{
+(1,some(q.items.remove(0)))
+}
+})
+if code==1{
+return item
+}
+if code==2{
+return none
+}
+let _t=self.wake.recv()
+}
+}
+/// The values dropped from this subscriber's queue by `DropOldest`.
+pub fn dropped(self)->Int{
+self.q.read(|q|q.dropped)
+}
+/// Whether the hub cut this subscriber off (`Disconnect`).
+pub fn was_slow(self)->Bool{
+self.q.read(|q|q.slow)
+}
+/// Values waiting in the queue now.
+pub fn queued(self)->Int{
+self.q.read(|q|q.items.len())
+}
+/// Ends this subscription: the queue is dropped, `recv` gives `none`, and the hub forgets the subscriber at its next `publish`.
+pub fn leave(self){
+let wake=self.q.lock(|mut q|{
+q.items.clear()
+q.closed=true
+let w=q.waiting
+q.waiting=false
+w
+})
+if wake{
+self.wake.post(1)
+}
+}
+}
+@link("kernel32")
+extern"c"{
+@symbol("GetStdHandle")
+fn iw_std_handle(n:I32)->Ptr[U8]
+@symbol("GetFileType")
+fn iw_file_type(h:Ptr[U8])->U32
+@symbol("GetConsoleMode")
+fn iw_console_mode(h:Ptr[U8],mode:Ptr[U32])->I32
+@symbol("PeekNamedPipe")
+fn iw_peek_pipe(h:Ptr[U8],buf:Ptr[U8],size:U32,read:Ptr[U32],avail:Ptr[U32],left:Ptr[U32])->I32
+@symbol("PeekConsoleInputW")
+fn iw_peek_console(h:Ptr[U8],buf:Ptr[U8],n:U32,got:Ptr[U32])->I32
+}
+@link("c")
+extern"c"{
+@symbol("poll")
+fn ip_poll(fds:Ptr[U8],n:U64,ms:I32)->I32
+}
+// Whether a read of standard input would not wait: a byte (or the end) is there. Windows: a disk file is always ready, a pipe by `PeekNamedPipe` (a broken pipe is the end), a console when its buffer holds a finished line (a key press of Enter or Ctrl+Z; any key press when line input is off; at most the first 1,024 events are looked at). Linux and macOS: `poll` on descriptor 0 (a terminal in its usual mode is readable once a line is finished). Where the program cannot ask (the interpreter, wasm) it answers true: a read waits.
+fn input_ready()->Bool{
+unsafe{
+if Int.os_windows(){
+let h=iw_std_handle(-10.to[I32]())
+let kind=iw_file_type(h).to[Int]()
+if kind==3{
+let avail:Ptr[U32]=Ptr.alloc(1)
+avail.write(0.to[U32]())
+let ok=iw_peek_pipe(h,Ptr.null(),0.to[U32](),Ptr.null(),avail,Ptr.null()).to[Int]()
+let n=avail.read().to[Int]()
+avail.free()
+return ok==0 or n>0
+}
+if kind==2{
+let mode:Ptr[U32]=Ptr.alloc(1)
+mode.write(0.to[U32]())
+let is_console=iw_console_mode(h,mode).to[Int]()!=0
+let flags=mode.read().to[Int]()
+mode.free()
+if is_console{
+let cap=1024
+let recs:Ptr[U8]=Ptr.alloc(20*cap)
+let got:Ptr[U32]=Ptr.alloc(1)
+got.write(0.to[U32]())
+var found=false
+if iw_peek_console(h,recs,cap.to[U32](),got).to[Int]()!=0{
+let count=got.read().to[Int]()
+for k in 0..count{
+let at=20*k
+let event=recs.offset(at).read().to[Int]()+256*recs.offset(at+1).read().to[Int]()
+let down=recs.offset(at+4).read().to[Int]()
+let ch=recs.offset(at+14).read().to[Int]()+256*recs.offset(at+15).read().to[Int]()
+if event==1 and down!=0{
+if(flags&2)==0{
+if ch!=0{
+found=true
+}
+}else if ch==13 or ch==26 or ch==10{
+found=true
+}
+}
+}
+}else{
+found=true
+}
+recs.free()
+got.free()
+return found
+}
+}
+return true
+}
+if Int.os_linux(){
+return task.poll_fd0()
+}
+if Int.os_macos(){
+return task.poll_fd0()
+}
+}
+true
+}
+// `poll` on descriptor 0 with no wait: something to read, the end, or an error (a read then says which).
+fn poll_fd0()->Bool{
+unsafe{
+let fds:Ptr[U8]=Ptr.alloc(8)
+for k in 0..8{
+fds.offset(k).write((if k==4{1}else{0}).to[U8]())
+}
+let r=ip_poll(fds,1.to[U64](),0.to[I32]()).to[Int]()
+fds.free()
+return r!=0
+}
+}
+/// Whether a read of standard input would not wait: a whole line is already read ahead, the input is the text of `with io = io.input(..)`, or the system says a byte (or the end) is there. The bytes may be only the start of a line (a pipe, a file); a terminal in its usual mode is ready once a line is finished. Windows (a pipe by `PeekNamedPipe`, a console when its buffer holds a finished line, a file always), Linux and macOS (`poll`); the interpreter and wasm cannot ask and answer true. It is in `std.task` with `read_line_within`, the wait built on it: the calls into the system are `extern` functions, whose names are global, and `io` is linked into every program, so they stay out of it (and `task` out of `io`: linking tasks into every program that prints would cost each `wasm` program 140 KB).
+pub fn stdin_ready()->Bool!stdio{
+if io.has_line(){
+return true
+}
+if io.is_fake(){
+return true
+}
+task.input_ready()
+}
+// One step of `read_line_within`, with no waiting: (1, the line) a whole line, (2, none) the end of the input and nothing left, (3, none) more bytes were read in (look again), (0, none) nothing yet.
+fn input_step()->(Int,Opt[Str])!stdio{
+match io.buffered_line(){
+some(l)=>return(1,some(l))
+none=>{}
+}
+if io.is_fake(){
+return match io.last_line(){
+some(l)=>(1,some(l))
+none=>(2,none)
+}
+}
+if task.input_ready(){
+let(n,more)=io.fetch()
+if n<=0{
+return match io.last_line(){
+some(l)=>(1,some(l))
+none=>(2,none)
+}
+}
+io.read_ahead(more)
+return(3,none)
+}
+(0,none)
+}
+/// The next line of standard input as `io.read_line` gives it, but waiting at most `ms` milliseconds for it (0: only what is there now): `ok(some(line))`, `ok(none)` when no whole line came in time (the part that came is kept for the next call), `err(Eof)` once the input has ended (a last line with no newline is returned first). The wait lets the other tasks run (a task that waits here does not stop one that reads a socket) and looks at the input every 10 ms or less (`task.stdin_ready` is the check), so a chat client is `loop { match task.read_line_within(50) { ok(some(l)) => send(l), ok(none) => {}, err(_) => break } }` next to a task that shows what arrives. It works on a pipe, a file and a terminal on Windows, Linux and macOS; on a Windows console what is typed is not shown until Enter is pressed (the console echoes inside a read); the interpreter and wasm cannot ask, so there the call waits like `read_line`. Call it from one task at a time.
+pub fn read_line_within(ms:Int)->Res[Opt[Str],io.Err]!stdio!async{
+let until=task.sys_now()+ms*1000000
+loop{
+let(code,line)=task.input_step()
+if code==1{
+return ok(line)
+}
+if code==2{
+return err(io.Err.Eof)
+}
+if code==3{
+continue
+}
+let left=(until-task.sys_now())/1000000
+if left<=0{
+return ok(none)
+}
+task.sleep(if left<10{left}else{10})
+}
+}

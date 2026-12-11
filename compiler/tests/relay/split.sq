@@ -1,0 +1,174 @@
+// ws.Conn.split: one task reads while another writes the same connection, on real sockets (ws and wss) and under net.fake.
+// Printed lines are the same on the interpreter and natively. The halves are moved into spawned tasks, so they are Send.
+use std.ws
+use std.net
+use std.task
+use std.tls
+use std.time
+use std.rand
+// The server: a reader task feeds a channel, the writer task answers from it (so two tasks use the one connection).
+fn handler(c:ws.Conn)!stdio!async{
+let mine=c
+match mine.split(){
+ok((r,w))=>{
+let ch:task.Channel[Str]=task.channel()
+task.scope(|s|{
+s.spawn(||{
+var x=w
+loop{
+match ch.recv(){
+some(t)=>{
+if x.send_text(t).is_err(){
+break
+}
+}
+none=>break
+}
+}
+let late=x.send_text("late")
+print("server: send after the peer closed is an error: {late.is_err()} closed {x.is_closed()}")
+})
+var y=r
+loop{
+match y.recv(){
+ok(ws.Msg.Text(t))=>ch.send("echo {t}")
+ok(ws.Msg.Ping(_))=>{}
+ok(ws.Msg.Close(code,_why))=>{
+print("server: peer closed with {code}")
+break
+}
+ok(_)=>{}
+err(e)=>{
+print("server: reader ended {e.text()}")
+break
+}
+}
+}
+ch.close()
+})
+}
+err(e)=>print("server: split failed {e.text()}")
+}
+}
+// The client: the reader task collects, the writer task sends, pings, and closes.
+fn client(url:Str,o:ws.Options)->Str!net!async{
+match ws.connect_with(url,o){
+ok(c)=>{
+match c.split(){
+ok((r,w))=>{
+let echoes=Atomic.new(0)
+task.scope(|s|{
+let got=s.spawn(||{
+var y=r
+var out:List[Str]=[]
+loop{
+match y.recv(){
+ok(ws.Msg.Text(t))=>{
+out.push(t)
+let _n=echoes.add(1)
+}
+ok(ws.Msg.Pong(_))=>{}
+ok(ws.Msg.Close(code,_b))=>{
+out.push("close {code}")
+break
+}
+ok(_)=>{}
+err(e)=>{
+out.push("err {e.text()}")
+break
+}
+}
+}
+out
+})
+var x=w
+for i in 0..3{
+let _s=x.send_text("m{i}")
+}
+let _p=x.ping(Bytes.of([1,2,3]))
+let big=x.with_fragment_size(7).send_text("a message cut in many frames")
+// The close goes out after the echoes came (a close first would end the reader with the echoes still unsent).
+var waited=0
+while echoes.load()<4 and waited<1000{
+task.sleep(10)
+waited+=1
+}
+let _c=x.close(1000,"done")
+let late=x.send_text("late")
+"{got.join()} big {big.is_ok()} late {late.is_err()} closed {x.is_closed()}"
+})
+}
+err(e)=>"split failed {e.text()}"
+}
+}
+err(e)=>"connect failed {e.text()}"
+}
+}
+// A writer that is aborted while the reader waits: the reader gets Closed, not a hang.
+fn abort_case(url:Str,o:ws.Options)->Str!net!async{
+match ws.connect_with(url,o){
+ok(c)=>{
+match c.split(){
+ok((r,w))=>{
+task.scope(|s|{
+let got=s.spawn(||{
+var y=r.with_timeout(3000)
+match y.recv(){
+ok(m)=>"message {m}"
+err(e)=>"reader: {e.text()}"
+}
+})
+task.sleep(50)
+var x=w
+x.abort()
+"{got.join()} writer closed {x.is_closed()} send {x.send_text("x").is_err()}"
+})
+}
+err(e)=>"split failed {e.text()}"
+}
+}
+err(e)=>"connect failed {e.text()}"
+}
+}
+fn silent(c:ws.Conn)!net{
+var w=c
+let _m=w.recv()
+w.abort()
+}
+fn run(tag:Str,srv:ws.Server,scheme:Str,host:Str,o:ws.Options)!net!async!stdio{
+let port=srv.port()
+let out=task.scope(|s|{
+let sv=s.spawn(||srv.serve(handler))
+let a=client("{scheme}://{host}:{port}/",o)
+let left=srv.shutdown(3000)
+let _e=sv.join()
+"{a} left {left}"
+})
+print("{tag}: {out}")
+}
+fn main()!net!async!stdio!rand!time{
+let plain=ws.listen("127.0.0.1",0).unwrap()
+run("ws",plain,"ws","127.0.0.1",ws.options())
+let(cp,kp)=tls.self_signed(["localhost"]).unwrap()
+let id=tls.identity(cp,kp).unwrap()
+let secure=ws.listen_tls("127.0.0.1",0,id).unwrap()
+var o=ws.options()
+o.tls.roots=tls.pem(cp,"CERTIFICATE")
+// A key update every 2 records of the client: what the server's reader answers and what its writer seals leave in order.
+o.tls.record_limit=2
+run("wss",secure,"wss","localhost",o)
+with net=net.fake([]){
+let f=ws.listen("127.0.0.1",0).unwrap()
+run("fake",f,"ws","127.0.0.1",ws.options())
+let g=ws.listen("127.0.0.1",0).unwrap()
+let gp=g.port()
+let out=task.scope(|s|{
+let sv=s.spawn(||g.serve(silent))
+let a=abort_case("ws://127.0.0.1:{gp}/",ws.options())
+let _l=g.shutdown(3000)
+let _e=sv.join()
+a
+})
+print("abort: {out}")
+}
+}

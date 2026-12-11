@@ -46,3 +46,5 @@ err(_)=>"failed"
 }
 }
 ```
+- `tls.self_signed(host_names) -> Res[(cert_pem, key_pem), tls.Err]` (`!rand !time`; `self_signed_for(names, days)`, 365 days at first, valid from an hour ago): a P-256 key from the system's entropy and an X.509 v3 certificate (DNS names, IPv4 and IPv6 addresses, `*.x` wildcards; ECDSA with SHA-256; not a CA; serverAuth and clientAuth; key identifiers) for tests and local servers, never for production. `tls.identity(cert, key)` serves it; a client trusts it with `o.roots = tls.pem(cert, "CERTIFICATE")` (OpenSSL's strict verification and Python's `ssl` accept the PEM as a CA file). `Err(Cert(why))` for an empty list, more than 64 names, a name that is empty, not ASCII or not a name.
+- `e.is_fatal()` on `net.Err`, `ws.Err`, `http.Err`: whether a failure of `accept` ends the listener (`Timeout` and `Reset` do not). A loop `err(_) => break` around `accept` lets one stray connection stop a server (`siq topic ws2`).

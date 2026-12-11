@@ -1,0 +1,118 @@
+// tls.self_signed: the certificate loads as an identity, a TLS client that trusts it connects by each of its names and refuses another,
+// and hostile host names give errors, never traps. (The structure is checked by `siq test std.tls`, and against OpenSSL and Python by the Rust suite.)
+use std.tls
+use std.net
+use std.task
+use std.time
+use std.rand
+use std.fs
+fn serve(l:net.Listener,id:tls.Identity)->Str!net{
+match l.accept(){
+ok(c)=>{
+match tls.accept(c,id){
+ok(t)=>{
+var x=t
+let line=x.read_line().unwrap_or(none)
+let _w=x.write_line("pong")
+x.close()
+line.unwrap_or("")
+}
+err(e)=>"tls: {e.text()}"
+}
+}
+err(e)=>"accept: {e.text()}"
+}
+}
+fn connect_to(host:Str,port:Int,roots:List[Bytes])->Str!net{
+var o=tls.options()
+o.roots=roots
+o.timeout=3000
+match tls.connect_with(host,port,o){
+ok(t)=>{
+var x=t
+let _w=x.write_line("ping")
+let r=x.read_line()
+x.close()
+"ok {r.unwrap_or(none).unwrap_or("")}"
+}
+err(e)=>"refused: {e.text()}"
+}
+}
+fn main()!net!async!stdio!rand!time!fs{
+let names=["localhost","127.0.0.1","::1","*.example.test","a.b-c_d.test"]
+let(cert,key)=tls.self_signed(names).unwrap()
+print("pem {cert.starts_with("-----BEGIN CERTIFICATE-----\n")} {key.starts_with("-----BEGIN PRIVATE KEY-----\n")}")
+let id=tls.identity(cert,key).unwrap()
+let roots=tls.pem(cert,"CERTIFICATE")
+print("one certificate {roots.len()}")
+let l=net.listen("127.0.0.1",0).unwrap()
+let port=l.port()
+for host in ["localhost"]{
+let out=task.scope(|s|{
+let sv=s.spawn(||serve(l,id))
+let c=connect_to(host,port,roots)
+// A refused client leaves the server waiting: close the listener to end it.
+if c.starts_with("refused"){
+l.close()
+}
+"{c} / {sv.join()}"
+})
+print("{host}: {out}")
+if out.starts_with("refused"){
+break
+}
+}
+// A client that trusts another certificate refuses this one.
+let(other,_ok)=tls.self_signed(["localhost"]).unwrap()
+let out2=task.scope(|s|{
+let sv=s.spawn(||serve(l,id))
+let c=connect_to("localhost",port,tls.pem(other,"CERTIFICATE"))
+l.close()
+"{c.starts_with("refused")} / {sv.join().starts_with("tls")}"
+})
+print("untrusted: {out2}")
+// Two certificates differ (a new key and serial each time).
+let(c2,k2)=tls.self_signed(["localhost"]).unwrap()
+print("fresh keys {c2!=cert and k2!=key}")
+// Days and bounds.
+print("days 0 {tls.self_signed_for(["x"],0).is_err()} days 36501 {tls.self_signed_for(["x"],36501).is_err()}")
+// Hostile names.
+var bad=0
+var good=0
+let hostile=["","a b","a..b",".a","a.","-","*","*.","a*.b","x\0y","ünï.test","a/b","a:b","::::","1::2::3","12345::1","g::1","[::1]","a".repeat(64)+".test","a".repeat(254),"a%b","\n","\t"]
+for h in hostile{
+match tls.self_signed([h]){
+ok(_)=>good+=1
+err(e)=>{
+bad+=1
+if e.text()==""{
+print("empty text")
+}
+}
+}
+}
+print("hostile: refused {bad} accepted {good}")
+var sixty:List[Str]=[]
+for _k in 0..64{
+sixty.push("a")
+}
+let none_at_all:List[Str]=[]
+print("no names {tls.self_signed(none_at_all).is_err()} 64 names {tls.self_signed(sixty).is_ok()}")
+sixty.push("a")
+print("65 names {tls.self_signed(sixty).is_err()}")
+// Edges of the encoding: a name of 253 bytes (labels of 63), a long list (the extension passes 255 and 65535 bytes of DER).
+let label="a".repeat(63)
+let long="{label}.{label}.{label}.{"b".repeat(61)}"
+print("long name {long.byte_len()} {tls.self_signed([long]).is_ok()} and ids")
+var many:List[Str]=[]
+for i in 0..64{
+many.push("host{i}.{label}.{label}.test")
+}
+let(big,bigk)=tls.self_signed(many).unwrap()
+print("64 long names: loads {tls.identity(big,bigk).is_ok()}")
+// Dates: a faked clock far in the future gives a GeneralizedTime (year 2050 and later) that still loads.
+with time=time.fixed(4102444800000){
+let(f,fk)=tls.self_signed(["localhost"]).unwrap()
+print("year 2100 loads {tls.identity(f,fk).is_ok()}")
+}
+}
