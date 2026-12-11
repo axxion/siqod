@@ -19,12 +19,14 @@ fn lf(s: &str) -> String {
 }
 
 /// name, source, recorded output
-const PROGRAMS: [(&str, &str, &str); 5] = [
+const PROGRAMS: [(&str, &str, &str); 7] = [
     ("alias", include_str!("flatlist/alias.sq"), include_str!("flatlist/alias.out")),
     ("order", include_str!("flatlist/order.sq"), include_str!("flatlist/order.out")),
     ("floats", include_str!("flatlist/floats.sq"), include_str!("flatlist/floats.out")),
     ("trap_index", include_str!("flatlist/trap_index.sq"), include_str!("flatlist/trap_index.out")),
     ("trap_div", include_str!("flatlist/trap_div.sq"), include_str!("flatlist/trap_div.out")),
+    ("rows", include_str!("flatlist/rows.sq"), include_str!("flatlist/rows.out")),
+    ("tasks", include_str!("flatlist/tasks.sq"), include_str!("flatlist/tasks.out")),
 ];
 
 /// What a run printed: stdout, then `trap: MESSAGE` when it ended with a trap.
@@ -80,6 +82,49 @@ fn native_code_prints_the_same_with_and_without_the_optimizer() {
             let _ = std::fs::remove_dir_all(exe.parent().unwrap());
         }
     }
+}
+
+/// The same programs with `--flat-lists` (9.20 S1b, internal: x86-64 only): a `List` of a struct of scalars keeps its rows in the list. Every
+/// program must print what the interpreter printed, with and without the optimizer, with the leak check, and the tasks on 1, 2 and 8 threads.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn native_code_with_flat_lists_prints_the_same() {
+    for (name, src, want) in PROGRAMS {
+        for flags in [vec!["--flat-lists", "--check-leaks", "--verify"], vec!["--flat-lists", "--no-opt", "--check-leaks"]] {
+            let exe = common::build_exe(name, &lf(src), &flags).unwrap_or_else(|e| panic!("{name} {flags:?}: {e}"));
+            for threads in ["1", "2", "8"] {
+                let out = common::run_exe_env(&exe, &[], &[("SIQ_THREADS", std::ffi::OsStr::new(threads))]);
+                let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                let trap = if out.status.code() == Some(0) { None } else { Some(common::trap_message(&stderr)) };
+                let got = record(&String::from_utf8_lossy(&out.stdout), trap);
+                assert_eq!(got, lf(want), "{name} {flags:?} on {threads} threads: status {:?}, stderr {stderr}", out.status.code());
+                if want.contains("trap: ") {
+                    assert_ne!(out.status.code(), Some(0), "{name} {flags:?}");
+                } else {
+                    assert_eq!((out.status.code(), stderr.as_str()), (Some(0), ""), "{name} {flags:?}");
+                }
+            }
+            let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+        }
+    }
+}
+
+/// `!noalloc` counts what a flat layout builds: a whole element read of a list of structs allocates an object with `--flat-lists`, so
+/// a function that reads one and is `!noalloc` is refused (`E0511`) there and accepted without the flag (the optimizer leaves no object when
+/// the element is only read field by field: `first_x` passes in both).
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn a_whole_element_read_is_an_allocation_for_noalloc_with_flat_lists() {
+    let src = lf(include_str!("flatlist/noalloc.sq"));
+    let dir = common::program("noalloc.sq", &src);
+    let exe = dir.join(if cfg!(windows) { "p.exe" } else { "p.out" });
+    let exe_s = exe.to_string_lossy().into_owned();
+    let plain = common::siq_in(&dir, &["build", "noalloc.sq", "-o", &exe_s]);
+    assert_eq!(plain.status, 0, "{}", plain.stderr);
+    let flat = common::siq_in(&dir, &["build", "noalloc.sq", "-o", &exe_s, "--flat-lists"]);
+    assert_ne!(flat.status, 0, "the flat build must refuse it");
+    assert!(flat.stderr.contains("E0511") && flat.stderr.contains("whole element"), "{}", flat.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn wasm_runtime() -> Option<Vec<String>> {

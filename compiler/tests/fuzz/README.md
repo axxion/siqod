@@ -10,6 +10,9 @@ python run.py --siq PATH/TO/siq --work SCRATCH --seeds 1 1000 --batch 20 --jobs 
 # macOS over ssh (host name `halled-mac` in your ssh config), EMI variants of every program
 python run.py ... --backends interp-noopt,native,native-noopt,native-threads,wasm,arm64,rv64,mac --emi
 
+# `native-flat` and `native-flat-noopt` build with `--flat-lists` (9.20 S1b, internal, x86-64): a List of a struct of scalars holds its rows in the list
+python run.py ... --backends interp-noopt,native,native-flat,native-flat-noopt,native-threads
+
 python triage.py SCRATCH/findings/findings.jsonl                        # what differs, bucketed
 python reduce.py --siq PATH/TO/siq --work SCRATCH2 --backend native SCRATCH/findings/seed-N.sq -o small.sq
 python gen.py N [COUNT]                                                 # print the program(s) of seed N

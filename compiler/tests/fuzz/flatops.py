@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Random operation sequences on `List[Struct]` for the flat layout (9.20 S1b): the interpreter (boxed elements) is the oracle,
+native code built with `--flat-lists` (rows in the list) and without the optimizer must print the same.
+
+    python flatops.py --siq PATH --work DIR [--seeds FIRST COUNT] [--jobs 4]
+
+A program has structs of one to six scalar fields (Int, I16, U8, Float, F32, Bool, Char), two or three lists of each that start
+equal and are updated through aliases (`let b = a` then a change of one of them), and a random sequence of: push of a literal, of an
+element read from a list, insert, remove, pop, set, a field update, a compound update, a swap of two elements, a slice, `+`,
+`extend`-like loops, `reverse`, `sort_by` on one field, `clear`, a list handed to a function that changes its copy, a list captured by
+a closure, `List.with_capacity`. After every few steps every list is printed. Operations that would trap are guarded by length tests,
+so a program ends normally (a trap would end the comparison at the same place on both sides and prints the message).
+"""
+import argparse
+import concurrent.futures
+import os
+import random
+import shutil
+import subprocess
+import sys
+
+IS_WIN = os.name == 'nt'
+
+FIELD_TYPES = [
+    ('Int', lambda r: str(r.randint(-5, 50))),
+    ('I16', lambda r: str(r.randint(-300, 300))),
+    ('U8', lambda r: str(r.randint(0, 255))),
+    ('Float', lambda r: r.choice(['0.5', '-1.25', '3.0', '-0.0', '100.5', '0.1'])),
+    ('F32', lambda r: r.choice(['0.5', '-1.5', '2.0', '0.25', '8.0'])),
+    ('Bool', lambda r: r.choice(['true', 'false'])),
+    ('Char', lambda r: "'" + r.choice('abcxyz') + "'"),
+]
+NUM = ('Int', 'I16', 'U8', 'Float', 'F32')
+
+
+class Gen:
+    def __init__(self, seed):
+        self.r = random.Random(seed)
+        self.lines = []
+        self.structs = []
+
+    def make_structs(self):
+        r = self.r
+        for k in range(r.randint(1, 3)):
+            n = r.choice([1, 1, 2, 3, 4, 6])
+            fields = [(f'f{i}', r.choice(FIELD_TYPES)) for i in range(n)]
+            self.structs.append((f'S{k}', fields))
+
+    def lit(self, st):
+        name, fields = st
+        return f"{name} {{ " + ", ".join(f"{f}: {t[1](self.r)}" for f, t in fields) + " }"
+
+    def decl(self):
+        out = []
+        for name, fields in self.structs:
+            out.append(f"struct {name} {{\n" + "".join(f"    {f}: {t[0]}\n" for f, t in fields) + "}\n")
+            out.append(f"fn show_{name.lower()}(xs: List[{name}]) -> Str {{\n    var s = \"\"\n    for i in 0..xs.len() {{\n        s = \"{{s}}(\" + "
+                       + ' + "," + '.join(f"\"{{xs[i].{f}}}\"" for f, _ in fields)
+                       + " + \")\"\n    }\n    \"{xs.len()}:{s}\"\n}\n")
+            nf = [f for f, t in fields if t[0] in NUM]
+            # a function that changes its copy
+            if nf:
+                f = nf[0]
+                out.append(f"fn touch_{name.lower()}(xs: List[{name}], k: Int) -> List[{name}] {{\n    var ys = xs\n    if ys.len() > 0 {{\n        ys[k % ys.len()].{f} = ys[0].{f}\n    }}\n    ys\n}}\n")
+            else:
+                out.append(f"fn touch_{name.lower()}(xs: List[{name}], k: Int) -> List[{name}] {{\n    var ys = xs\n    ys\n}}\n")
+        return "\n".join(out)
+
+    def program(self):
+        r = self.r
+        self.make_structs()
+        body = []
+        names = {}
+        for st in self.structs:
+            n = st[0]
+            names[n] = ['a', 'b', 'c']
+            body.append(f"    var {n.lower()}a: List[{n}] = [{', '.join(self.lit(st) for _ in range(r.randint(0, 4)))}]")
+            body.append(f"    var {n.lower()}b: List[{n}] = {n.lower()}a")
+            body.append(f"    var {n.lower()}c: List[{n}] = List.with_capacity({r.randint(0, 6)})")
+        steps = r.randint(25, 60)
+        for step in range(steps):
+            st = r.choice(self.structs)
+            n = st[0]
+            L = [f"{n.lower()}{x}" for x in 'abc']
+            x = r.choice(L)
+            y = r.choice(L)
+            name, fields = st
+            op = r.randint(0, 22)
+            k = r.randint(0, 7)
+            if op == 0:
+                body.append(f"    {x}.push({self.lit(st)})")
+            elif op == 1:
+                body.append(f"    if {y}.len() > 0 {{\n        {x}.push({y}[{k} % {y}.len()])\n    }}")
+            elif op == 2:
+                body.append(f"    {x}.insert({k} % ({x}.len() + 1), {self.lit(st)})")
+            elif op == 3:
+                body.append(f"    if {x}.len() > 0 {{\n        let e = {x}.remove({k} % {x}.len())\n        {y}.push(e)\n    }}")
+            elif op == 4:
+                body.append(f"    let p{step} = {x}.pop()\n    match p{step} {{\n        some(v) => {y}.push(v)\n        none => {{}}\n    }}")
+            elif op == 5:
+                body.append(f"    if {x}.len() > 0 {{\n        {x}[{k} % {x}.len()] = {self.lit(st)}\n    }}")
+            elif op == 6:
+                f, t = r.choice(fields)
+                body.append(f"    if {x}.len() > 0 {{\n        {x}[{k} % {x}.len()].{f} = {t[1](r)}\n    }}")
+            elif op == 7:
+                nf = [f for f, t in fields if t[0] in NUM]
+                if nf:
+                    f = r.choice(nf)
+                    body.append(f"    if {x}.len() > 0 {{\n        {x}[{k} % {x}.len()].{f} += {x}[0].{f}\n    }}")
+            elif op == 8:
+                body.append(f"    if {x}.len() > 1 {{\n        let i{step} = {k} % {x}.len()\n        let j{step} = ({k} + 1) % {x}.len()\n        let t{step} = {x}[i{step}]\n        {x}[i{step}] = {x}[j{step}]\n        {x}[j{step}] = t{step}\n    }}")
+            elif op == 9:
+                body.append(f"    if {x}.len() > 2 {{\n        {y} = {x}[1..{x}.len()]\n    }}")
+            elif op == 10:
+                body.append(f"    {y} = {x} + {y}\n    if {y}.len() > 12 {{\n        {y} = {y}[0..6]\n    }}")
+            elif op == 11:
+                body.append(f"    {x}.reverse()")
+            elif op == 12:
+                nf = [f for f, t in fields if t[0] in ('Int', 'I16', 'U8')]
+                if nf:
+                    f = nf[0]
+                    body.append(f"    {x}.sort_by_mut(|p| p.{f})")
+            elif op == 13:
+                body.append(f"    if {x}.len() > {k + 2} {{\n        {x}.clear()\n    }}")
+            elif op == 14:
+                body.append(f"    {y} = touch_{name.lower()}({x}, {k})")
+            elif op == 15:
+                body.append(f"    {y} = {x}")
+            elif op == 16:
+                body.append(f"    let cl{step} = || {x}.len()\n    {y}.push({self.lit(st)})\n    print(\"cl {{cl{step}()}} {{{y}.len()}}\")")
+            elif op == 17:
+                body.append(f"    for q in {x} {{\n        if {y}.len() < 14 {{\n            {y}.push(q)\n        }}\n    }}")
+            elif op == 18:
+                f, t = r.choice(fields)
+                body.append(f"    for i in 0..{x}.len() {{\n        {x}[i].{f} = {t[1](r)}\n    }}")
+            elif op == 19:
+                body.append(f"    if {x}.len() > 3 {{\n        {x}.insert(0, {x}[{x}.len() - 1])\n        let _gone = {x}.remove({x}.len() - 1)\n    }}")
+            elif op == 20:
+                body.append(f"    if {x}.len() > 0 and {y}.len() > 0 {{\n        {x}[0] = {y}[{y}.len() - 1]\n        {y}[0] = {x}[{x}.len() - 1]\n    }}")
+            elif op == 21:
+                body.append(f"    var w{step} = {x}\n    for i in 0..3 {{\n        w{step}.push({self.lit(st)})\n    }}\n    {y} = w{step}")
+            else:
+                body.append(f"    if {x}.len() > 1 {{\n        let (lo, hi) = ({x}[0], {x}[{x}.len() - 1])\n        {x}[0] = hi\n        {x}[{x}.len() - 1] = lo\n    }}")
+            if step % 4 == 3 or step == steps - 1:
+                for s2 in self.structs:
+                    for z in 'abc':
+                        body.append(f"    print(\"{s2[0].lower()}{z} \" + show_{s2[0].lower()}({s2[0].lower()}{z}))")
+        return self.decl() + "\nfn main() {\n" + "\n".join(body) + "\n}\n"
+
+
+def sh(cmd, cwd, timeout=120):
+    try:
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=timeout)
+        return p.returncode, p.stdout.decode('utf-8', 'replace').replace('\r\n', '\n'), p.stderr.decode('utf-8', 'replace').replace('\r\n', '\n')
+    except subprocess.TimeoutExpired:
+        return 'timeout', '', ''
+
+
+def trap(err):
+    ls = [l for l in err.split('\n') if l.startswith('error: ')]
+    return ls[-1] if ls else ''
+
+
+def one(siq, work, seed):
+    wd = os.path.join(work, f's{seed}')
+    os.makedirs(wd, exist_ok=True)
+    src = os.path.join(wd, 'p.sq')
+    with open(src, 'w', newline='\n') as f:
+        f.write(Gen(seed).program())
+    st, out, err = sh([siq, 'run', src, '--no-opt'], wd)
+    oracle = (st if st != 0 else 0, out, trap(err))
+    if st == 'timeout' or 'error[' in err:
+        return seed, 'bad-program', (out + err)[:500], src
+    problems = []
+    for name, flags in [('flat', ['--flat-lists', '--check-leaks']), ('flat-noopt', ['--flat-lists', '--no-opt', '--check-leaks']), ('plain', ['--check-leaks'])]:
+        exe = os.path.join(wd, name + ('.exe' if IS_WIN else ''))
+        b = sh([siq, 'build', src, '-o', exe] + flags, wd, 300)
+        if b[0] != 0:
+            problems.append((name, 'build failed: ' + (b[1] + b[2])[:300]))
+            continue
+        s2, o2, e2 = sh([exe], wd)
+        got = (s2 if s2 != 0 else 0, o2, trap(e2))
+        if got[1] != oracle[1] or (got[0] == 0) != (oracle[0] == 0) or got[2] != oracle[2]:
+            problems.append((name, f'status {got[0]} vs {oracle[0]}; trap {got[2]!r} vs {oracle[2]!r}; stdout differs: {got[1] != oracle[1]}'))
+    if problems:
+        keep = os.path.join(work, f'finding-{seed}.sq')
+        shutil.copy(src, keep)
+        return seed, 'MISMATCH', problems, keep
+    shutil.rmtree(wd, ignore_errors=True)
+    return seed, 'ok', None, None
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--siq', required=True)
+    ap.add_argument('--work', required=True)
+    ap.add_argument('--seeds', nargs=2, type=int, default=[1, 100])
+    ap.add_argument('--jobs', type=int, default=4)
+    a = ap.parse_args()
+    os.makedirs(a.work, exist_ok=True)
+    first, count = a.seeds
+    bad = 0
+    with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
+        for seed, kind, info, path in ex.map(lambda s: one(a.siq, a.work, s), range(first, first + count)):
+            if kind != 'ok':
+                bad += 1
+                print(seed, kind, info, path)
+    print(f'{count} programs from seed {first}: {bad} not ok')
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == '__main__':
+    main()

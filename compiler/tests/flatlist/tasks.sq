@@ -1,0 +1,135 @@
+// 9.20 S1b golden: lists of structs of scalars handed to other tasks (and, natively, other threads): captured by a task's closure,
+// sent through a channel, returned by a task, updated by the task that owns it while another still holds the old list, and a list
+// of lists built by several tasks. A flat list owns no elements, so a list shared between threads is one block with an atomic count.
+use std.task
+
+struct P {
+    x: Int
+    y: Int
+    w: Float
+}
+
+struct Id {
+    n: Int
+}
+
+fn make(n: Int, base: Int) -> List[P] {
+    var xs: List[P] = []
+    for i in 0..n {
+        xs.push(P { x: base + i, y: base * i, w: 0.5 * 2.0 + 1.0 })
+    }
+    xs
+}
+
+fn sum(xs: List[P]) -> Int {
+    var s = 0
+    for p in xs {
+        s += p.x * 3 + p.y
+    }
+    s
+}
+
+fn bump(xs: List[P], k: Int) -> List[P] {
+    var ys = xs
+    for i in 0..ys.len() {
+        ys[i].x += k
+        ys[i].w += 1.0
+    }
+    ys
+}
+
+fn main() !async {
+    let shared = make(50, 7)
+    // Tasks that read the same list (captured) and one that updates its own copy.
+    let totals = task.scope(|s| {
+        var hs: List[task.Handle[Int]] = []
+        for k in 0..6 {
+            hs.push(s.spawn(|| {
+                let mine = bump(shared, k)
+                sum(mine) + sum(shared)
+            }))
+        }
+        hs.map(|h| h.join())
+    })
+    print("{totals.join(" ")} {sum(shared)} {shared[0].x} {shared[49].w}")
+    // A list sent through a channel, changed by the receiver, returned and compared with the sender's.
+    let ch: task.Channel[List[P]] = task.channel()
+    let back: task.Channel[List[P]] = task.channel()
+    let r = task.scope(|s| {
+        let h = s.spawn(|| {
+            var n = 0
+            loop {
+                match ch.recv() {
+                    some(xs) => {
+                        var ys = xs
+                        ys.push(P { x: -1, y: -2, w: -3.5 })
+                        ys[0].y = 1000 + n
+                        back.send(ys)
+                        n += 1
+                    }
+                    none => break
+                }
+            }
+            n
+        })
+        var sent = make(4, 1)
+        var echoes = ""
+        for round in 0..5 {
+            ch.send(sent)
+            match back.recv() {
+                some(ys) => {
+                    echoes = "{echoes}{ys.len()}:{ys[0].y}:{ys[ys.len() - 1].x}:{sum(ys)} "
+                    sent = ys
+                }
+                none => {}
+            }
+            sent[round % sent.len()].x += 10
+        }
+        ch.close()
+        "{echoes}{h.join()} {sent.len()} {sum(sent)}"
+    })
+    print("{r}")
+    // A task returns a list it built; a list of lists built by several tasks.
+    let grid = task.scope(|s| {
+        var hs: List[task.Handle[List[P]]] = []
+        for i in 0..5 {
+            hs.push(s.spawn(|| make(i + 1, i * 10)))
+        }
+        hs.map(|h| h.join())
+    })
+    var line = ""
+    for row in grid {
+        line = "{line}[{row.len()}:{sum(row)}]"
+    }
+    print(line)
+    // Many small lists of one-field structs sent and dropped.
+    let ids: task.Channel[List[Id]] = task.channel()
+    let counted = task.scope(|s| {
+        let h = s.spawn(|| {
+            var t = 0
+            loop {
+                match ids.recv() {
+                    some(xs) => {
+                        for x in xs {
+                            t += x.n
+                        }
+                    }
+                    none => break
+                }
+            }
+            t
+        })
+        for i in 0..200 {
+            var xs: List[Id] = []
+            for j in 0..(i % 7) {
+                xs.push(Id { n: i * j })
+            }
+            ids.send(xs)
+        }
+        ids.close()
+        h.join()
+    })
+    print("{counted}")
+    let pm = task.par_map(make(40, 3), |p| p.x * p.y)
+    print("{pm.sum()}")
+}

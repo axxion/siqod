@@ -12,6 +12,7 @@ use pkg.diag
 use pkg.rc
 use pkg.sir
 use pkg.types
+use pkg.tyctx
 // One instruction that builds a heap object: its value, what it builds and how many values it holds.
 struct Site{
 v:Int
@@ -24,6 +25,8 @@ const K_STRUCT=3
 const K_VARIANT=4
 const K_CLOSURE=5
 const K_COPY=6
+// `--flat-lists` (9.20 S1b): a whole element of a list of structs is read; the list holds rows, so the read builds an object.
+const K_FLAT=7
 // What a function is: its sites and the calls it still makes (callee, the instruction), outside the blocks that only end in a trap.
 struct Info{
 sites:List[Site]
@@ -41,6 +44,10 @@ root:Int
 // A `noalloc { .. }` block (7.9a) is proved instead of the whole function: where its braces are, in the program's text, and whether
 // this root is one (the messages say so).
 region:Bool
+// With `--flat-lists`: the context that says which element types are flat, and whether only the reads of such elements are findings (the other
+// sites were proved at check time, before the optimizer settings of this build).
+flat:Opt[tyctx.Cx]
+only_flat:Bool
 }
 // Blocks that cannot go on: a trap, or a jump to blocks that cannot. What they build is for the message of the panic.
 fn trap_blocks(f:sir.Func)->List[Bool]{
@@ -127,7 +134,7 @@ changed=true
 }
 shared
 }
-fn scan(f:sir.Func,pair:Bool)->Info{
+fn scan(f:sir.Func,pair:Bool,flat:Opt[tyctx.Cx])->Info{
 // An intrinsic or a foreign function has no body here.
 if f.blocks.is_empty(){
 return Info{sites:[],calls:[]}
@@ -166,6 +173,21 @@ sites.push(Site{v:v,kind:K_VARIANT,n:xs.len()})
 }
 IReuse(_,_,_,xs)=>sites.push(Site{v:v,kind:K_VARIANT,n:xs.len()})
 IBuiltin(name,xs)=>{
+match flat{
+some(cx)=>{
+if(name=="index"or name=="index_unchecked")and xs.len()==2{
+match f.ty(xs[0]){
+TBuiltin(b,a)=>{
+if b==types.BuiltinTy.List and cx.flat_words(a[0])>0{
+sites.push(Site{v:v,kind:K_FLAT,n:0})
+}
+}
+_=>{}
+}
+}
+}
+none=>{}
+}
 // `Buf.set` and the like update their first argument in place when nobody else holds it, else a copy of it.
 if not xs.is_empty()and(shared[xs[0]]or name.starts_with("List.setfld"))and rc.builtin_consumes(name,0){
 sites.push(Site{v:v,kind:K_COPY,n:0})
@@ -240,7 +262,10 @@ match self.info[g]{
 some(i)=>return i
 none=>{}
 }
-let i=scan(self.funcs[g],self.pairs[g])
+var i=scan(self.funcs[g],self.pairs[g],self.flat)
+if self.only_flat{
+i=Info{sites:i.sites.filter(|s|s.kind==K_FLAT),calls:i.calls}
+}
 self.info.set(g,some(i))
 i
 }
@@ -282,6 +307,8 @@ what="a tuple of {s.n} values is built on the heap here"
 what="a struct is built on the heap here"
 }else if s.kind==K_COPY{
 what="a value is updated here while the caller, or another variable, still holds it, so the update copies it on the heap"
+}else if s.kind==K_FLAT{
+what="a whole element of a list of structs is read here, and with `--flat-lists` the list holds the fields in rows, so the read builds an object on the heap"
 }else if s.kind==K_VARIANT{
 what="a value with a payload (`some(..)`, `ok(..)`, `err(..)`, a variant with fields) is built on the heap here"
 }
@@ -296,6 +323,8 @@ let tail=if self.region{"in a `noalloc` block of {rq}"}else{"in {rq}, which is `
 var d=diag.error("E0511",pos,self.word(pos),"{what}{from}, {tail}")
 if s.kind==K_COPY{
 d.note("a struct field, a `Buf` or an `Array` is updated in place only when nobody else holds it: take it by `mut` (`fn f(p: mut P)`), so that the caller gives it up, or keep the numbers in locals and build the struct once")
+}else if s.kind==K_FLAT{
+d.note("read the fields (`xs[i].x`) instead of the whole element, so that no object is made, or build without `--flat-lists`")
 }else{
 d.note("the compiler keeps a struct, a tuple, an `Opt` and the values a `mut` parameter gives back in registers only where the function that makes them is inlined and they do not cross a call or a loop (the check is on the code the optimizer leaves); here one stays, one small block of the allocator each time")
 d.note("give back one value at most (a result, or one `mut` parameter: several `mut` buffers and the state go in one `mut` struct), keep the data in numbers and `Buf`s, read with `xs.at(i, d)` where `xs.get(i)` is not removed, and call a small helper, which is inlined, not a large one")
@@ -345,11 +374,18 @@ self.visit(c.0,if l.0>=0{l.0}else{outer})
 /// The findings of the `!noalloc` functions of `funcs` (the SIR after the optimizer): one `E0511` for each object that is built in one of
 /// them or in a function it calls. `src` is the program's own text, the positions before it in the combined text.
 pub fn prove(funcs:List[sir.Func],src:Str,pairs:List[Bool])->List[diag.Diag]{
+prove_with(funcs,src,pairs,none,false)
+}
+/// The proof for a build with `--flat-lists`: only the reads of a whole element of a flat list are findings (the other sites were proved at check time).
+pub fn prove_flat(funcs:List[sir.Func],cx:tyctx.Cx,src:Str,pairs:List[Bool])->List[diag.Diag]{
+prove_with(funcs,src,pairs,some(cx),true)
+}
+fn prove_with(funcs:List[sir.Func],src:Str,pairs:List[Bool],flat:Opt[tyctx.Cx],only_flat:Bool)->List[diag.Diag]{
 var info:List[Opt[Info]]=[]
 for _f in funcs{
 info.push(none)
 }
-var p=Prover{funcs:funcs,pairs:pairs,src:src,info:info,seen:[],shown:[],found:[],root:0,region:false}
+var p=Prover{funcs:funcs,pairs:pairs,src:src,info:info,seen:[],shown:[],found:[],root:0,region:false,flat:flat,only_flat:only_flat}
 for r in 0..funcs.len(){
 var at=-1
 var regions:List[(Int,Int)]=[]

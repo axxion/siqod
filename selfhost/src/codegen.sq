@@ -810,8 +810,19 @@ return 0
 if name=="List.set"{
 match f.ty(args[0]){
 TBuiltin(_,a)=>{
-if not rc.is_heap(cx,a[0]){
+if not rc.is_heap(cx,a[0])or(cx.flat_lists and cx.flat_words(a[0])>0){
 return 0
+}
+}
+_=>{}
+}
+}
+// A whole element of a flat list is a new object: a call, with the operands read after it (`--flat-lists`).
+if(name=="index"or name=="index_unchecked")and cx.flat_lists and is_list_ty(f.ty(args[0])){
+match f.ty(args[0]){
+TBuiltin(_,a)=>{
+if cx.flat_words(a[0])>0{
+return 2
 }
 }
 _=>{}
@@ -5409,7 +5420,8 @@ self.share_at(8+8*k,fts[k])
 }
 if b==types.BuiltinTy.List{
 let et=args[0]
-if self.is_heap(et){
+// A flat list's rows own nothing: there is nothing to share.
+if self.is_heap(et)and self.flat_words_of(et)==0{
 let l=self.share_label(et)
 self.a.mov_ri(R13,0)
 let top=self.a.new_label()
@@ -5602,7 +5614,8 @@ self.release(16,args[0])
 }
 if b==types.BuiltinTy.List{
 let et=args[0]
-if self.is_heap(et){
+// A flat list is one block: no element to release.
+if self.is_heap(et)and self.flat_words_of(et)==0{
 let l=self.drop_label(et)
 self.a.push(12)
 self.a.alu_ri(x64.ALU_SUB,B64,RSP,8)
@@ -6109,8 +6122,54 @@ TBuiltin(_,a)=>a[0]
 _=>types.Ty.TError
 }
 }
+fn flat_words_of(self,t:types.Ty)->Int{
+if not self.cx.flat_lists{
+return 0
+}
+self.cx.flat_words(t)
+}
+fn elem_ty_of(self,t:types.Ty)->types.Ty{
+match t{
+TBuiltin(_,a)=>a[0]
+_=>types.Ty.TError
+}
+}
 fn elem_heap(self,list:Int)->Bool{
 self.is_heap(self.elem_ty(list))
+}
+// `--flat-lists`: the number of words of a row when the list holds its elements inline, else 0 (the elements are objects, or scalars).
+fn elem_flat(self,list:Int)->Int{
+if not self.cx.flat_lists{
+return 0
+}
+self.flat_of(self.f.ty(list))
+}
+// The same for a list type (the `list` literal's own type).
+fn flat_of(self,t:types.Ty)->Int{
+if not self.cx.flat_lists{
+return 0
+}
+match t{
+TBuiltin(b,a)=>{
+if b==types.BuiltinTy.List{
+return self.cx.flat_words(a[0])
+}
+0
+}
+_=>0
+}
+}
+// `dst = list + 8*n*index`: the row `index` of a flat list starts 24 bytes after it (the fields of row `k` of it are at `+24+8*k`).
+fn row_base(mut self,dst:Int,n:Int,lr:Int,ir:Int){
+self.a.imul_rri(B64,dst,ir,8*n)
+self.a.alu_rr(x64.ALU_ADD,B64,dst,lr)
+}
+// Copy the `n` fields of the struct object in `obj` to the row at `row+24`; uses SCRATCH.
+fn obj_to_row(mut self,row:Int,obj:Int,n:Int){
+for j in 0..n{
+self.a.load(B64,SCRATCH,x64.mem_base(obj,8+8*j))
+self.a.store(B64,x64.mem_base(row,24+8*j),SCRATCH)
+}
 }
 // Size of the values a `Ptr[T]` type points to.
 fn elem_size(self,ptr:types.Ty)->Int{
@@ -7006,6 +7065,31 @@ self.store(v,RAX)
 }
 "list"=>{
 let n=args.len()
+let fw=self.flat_of(self.f.ty(v))
+if fw>0 and n>0{
+// Rows: the fields of each element object are copied in, then the objects (the literal took them over) are released.
+self.alloc_obj(24+8*fw*n)
+self.a.store_imm(B64,x64.mem_base(RAX,8),n)
+self.a.store_imm(B64,x64.mem_base(RAX,16),n)
+for k in 0..n{
+self.load(RCX,args[k])
+for j in 0..fw{
+self.a.load(B64,RDX,x64.mem_base(RCX,8+8*j))
+self.a.store(B64,x64.mem_base(RAX,24+8*(k*fw+j)),RDX)
+}
+}
+let drop=self.drop_label(self.elem_ty_of(self.f.ty(v)))
+self.a.push(RAX)
+self.a.alu_ri(x64.ALU_SUB,B64,RSP,8)
+for k in 0..n{
+self.load(RDI,args[k])
+self.a.call(drop)
+}
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,8)
+self.a.pop(RAX)
+self.store(v,RAX)
+return
+}
 self.alloc_obj(24+8*n)
 self.a.store_imm(B64,x64.mem_base(RAX,8),n)
 self.a.store_imm(B64,x64.mem_base(RAX,16),n)
@@ -7017,6 +7101,10 @@ self.store(v,RAX)
 "List.with_capacity"|"List.zeros"=>{
 // Capacity max(n, 0); the operand is still readable after the allocation.
 self.clamp_capacity(RDI,args[0])
+let fw=self.flat_of(self.f.ty(v))
+if fw>0{
+self.a.imul_rri(B64,RDI,RDI,fw)
+}
 self.a.shift_ri(x64.SH_SHL,B64,RDI,3)
 self.a.alu_ri(x64.ALU_ADD,B64,RDI,24)
 self.a.call(self.rt.alloc)
@@ -7179,6 +7267,27 @@ self.call_rt_imm(h.buf_copy,slice(args,0,5),buf_size(self.f.ty(args[0])).unwrap_
 self.store(v,RAX)
 }
 "List.push"=>{
+let fw=self.elem_flat(args[0])
+if fw>0{
+// A new last row, in place when the list is unique and has room; the helper grows or copies.
+let lr=self.src(args[0],RAX)
+let er=self.src(args[1],RDX)
+let slow=self.a.new_label()
+let back=self.a.new_label()
+self.cold.push((slow,Cold.CoCall(h.fl_push,[args[0],args[1]],[RtArg.RtImm(fw)],v,back)))
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(lr,0),1)
+self.a.jcc(x64.CC_NE,slow)
+self.a.load(B64,RCX,x64.mem_base(lr,8))
+self.a.alu_rm(x64.ALU_CMP,B64,RCX,x64.mem_base(lr,16))
+self.a.jcc(x64.CC_AE,slow)
+self.row_base(R10,fw,lr,RCX)
+self.obj_to_row(R10,er,fw)
+self.a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+self.a.store(B64,x64.mem_base(lr,8),RCX)
+self.store(v,lr)
+self.a.bind(back)
+return
+}
 let heap=if self.elem_heap(args[0]){1}else{0}
 if self.is_float(args[1]){
 self.call_rt_gen(h.list_push,slice(args,0,2),[RtArg.RtImm(heap)],true)
@@ -7206,16 +7315,49 @@ self.a.bind(back)
 }
 }
 "List.insert"=>{
+let fw=self.elem_flat(args[0])
+if fw>0{
+self.call_rt_gen(h.fl_insert,slice(args,0,3),[RtArg.RtImm(fw)],true)
+self.store(v,RAX)
+return
+}
 let heap=if self.elem_heap(args[0]){1}else{0}
 self.call_rt_gen(h.insert,slice(args,0,3),[RtArg.RtImm(heap)],true)
 self.store(v,RAX)
 }
 "List.remove"=>{
+let fw=self.elem_flat(args[0])
+if fw>0{
+self.call_rt_imm(h.fl_remove,slice(args,0,2),fw)
+self.store(v,RAX)
+return
+}
 let heap=if self.elem_heap(args[0]){1}else{0}
 self.call_rt_imm(h.remove,slice(args,0,2),heap)
 self.store(v,RAX)
 }
 "List.set"=>{
+let fw=self.elem_flat(args[0])
+if fw>0{
+// The fields of the element copied into the row, in place when the list is unique and the index in range; the helper copies a shared list. Nothing is released: the old row owns nothing.
+let lr=self.src(args[0],RAX)
+let ir=self.src(args[1],RCX)
+let slow=self.a.new_label()
+let back=self.a.new_label()
+self.cold.push((slow,Cold.CoCallKeep(h.fl_set,slice(args,0,3),[RtArg.RtImm(fw)],v,back)))
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(lr,0),1)
+self.a.jcc(x64.CC_NE,slow)
+if not self.checked.contains((args[0],args[1])){
+self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))
+self.a.jcc(x64.CC_AE,slow)
+}
+let er=self.src(args[2],RDX)
+self.row_base(R10,fw,lr,ir)
+self.obj_to_row(R10,er,fw)
+self.store(v,lr)
+self.a.bind(back)
+return
+}
 // The element drop function follows the heap flag.
 let elem=self.elem_ty(args[0])
 var drop:Opt[Int]=none
@@ -7640,8 +7782,13 @@ self.store(v,RAX)
 if self.f.ty(args[0])==types.Ty.TStr{
 self.call_rt(h.str_slice,slice(args,0,3))
 }else{
+let fw=self.elem_flat(args[0])
+if fw>0{
+self.call_rt_imm(h.fl_slice,slice(args,0,3),fw)
+}else{
 let heap=if self.elem_heap(args[0]){1}else{0}
 self.call_rt_imm(h.list_slice,slice(args,0,3),heap)
+}
 }
 self.store(v,RAX)
 }
@@ -7835,7 +7982,7 @@ self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))
 self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(ir),TArg.TaMem(lr,8)])
 }
 let pr=self.elem_ptr(args[0],args[1],lr,ir)
-let at=x64.mem_base(pr,8+8*k)
+let at=x64.mem_base(pr,self.fld_disp(args[0],k))
 if self.is_float(v){
 let r=self.xmm_of(v)
 if r>=0{
@@ -7851,13 +7998,31 @@ self.store(v,w)
 }
 self.ec_prune()
 }
+// `dst` = what `elem_ptr` hands out for `xs[i]`: the element object (a boxed list), or the address `lr + 8*n*i` of a row (a flat one;
+// its fields are at `fld_disp`). `dst` is not `lr` or `ir`.
+fn elem_load(mut self,list:Int,dst:Int,lr:Int,ir:Int){
+let fw=self.elem_flat(list)
+if fw>0{
+self.row_base(dst,fw,lr,ir)
+}else{
+self.a.load(B64,dst,x64.mem_indexed(lr,ir,8,24))
+}
+}
+// Where field `k` of the element is, from what `elem_ptr` gave: in the object after its count, or in the row after the list's header.
+fn fld_disp(self,list:Int,k:Int)->Int{
+if self.elem_flat(list)>0{
+24+8*k
+}else{
+8+8*k
+}
+}
 // The register that holds the element pointer of `xs[i]` (list value, index value): a cached one from R8/R9 when an
 // access later in the block uses the index value again (loaded here the first time), else RDX. The caller has checked the index
 // where it must. Invalid as soon as something else than the accesses of `keeps_elem_ptrs` runs, and after a `List.setfld` that
 // took its out-of-line path (which loads every cached pointer again from the list it returns).
 fn elem_ptr(mut self,list:Int,idx:Int,lr:Int,ir:Int)->Int{
 if not self.ec_on{
-self.a.load(B64,RDX,x64.mem_indexed(lr,ir,8,24))
+self.elem_load(list,RDX,lr,ir)
 return RDX
 }
 // One list at a time: the out-of-line path of a store reloads the pointers from the list it gives back.
@@ -7873,7 +8038,7 @@ return e.2
 }
 let later=self.last_acc.get(idx).unwrap_or(-1)>self.pos
 if not later{
-self.a.load(B64,RDX,x64.mem_indexed(lr,ir,8,24))
+self.elem_load(list,RDX,lr,ir)
 return RDX
 }
 var r=R8
@@ -7886,7 +8051,7 @@ if self.ec.len()>=2{
 r=self.ec[0].2
 let _gone=self.ec.remove(0)
 }
-self.a.load(B64,r,x64.mem_indexed(lr,ir,8,24))
+self.elem_load(list,r,lr,ir)
 self.ec.push((list,idx,r))
 r
 }
@@ -7924,10 +8089,13 @@ self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(i
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(lr,0),1)
 self.a.jcc(x64.CC_NE,slow)
 pr=self.elem_ptr(args[0],args[1],lr,ir)
+// A row has no count of its own: the list being unique is all it takes.
+if self.elem_flat(args[0])==0{
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(pr,0),1)
 self.a.jcc(x64.CC_NE,slow)
 }
-let at=x64.mem_base(pr,8+8*k)
+}
+let at=x64.mem_base(pr,self.fld_disp(args[0],k))
 if self.is_float(args[2]){
 var r=self.xmm_of(args[2])
 if r<0{
@@ -7966,6 +8134,32 @@ self.cold.push((slow,Cold.CoSetFld(args,k,n,v,drop,back,ents)))
 fn setfld_slow(mut self,args:List[Int],fk:Int,n:Int,result:Int,drop:Int,back:Int,ents:List[(Int,Int)]){
 let h=self.h
 let kept=self.save_live()
+if self.elem_flat(args[0])>0{
+// A flat list that is shared: the helper makes the list unique, then the field is stored in the row.
+self.into(RCX,args[0])
+self.into(RDX,args[1])
+self.into(R10,args[2])
+self.a.alu_ri(x64.ALU_SUB,B64,RSP,32)
+self.a.store(B64,x64.mem_base(RSP,0),RDX)
+self.a.store(B64,x64.mem_base(RSP,8),R10)
+self.a.mov_rr(B64,RDI,RCX)
+self.a.mov_ri(RSI,n)
+self.a.mov_ri(RDX,0)
+self.a.call(h.fl_unique)
+self.a.load(B64,RDX,x64.mem_base(RSP,0))
+self.a.load(B64,R10,x64.mem_base(RSP,8))
+self.row_base(RDX,n,RAX,RDX)
+self.a.store(B64,x64.mem_base(RDX,24+8*fk),R10)
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,32)
+self.restore_live(kept)
+for e in ents{
+let ir=self.src(e.0,R10)
+self.row_base(e.1,n,RAX,ir)
+}
+self.store(result,RAX)
+self.a.jmp(back)
+return
+}
 self.into(RCX,args[0])
 self.into(RDX,args[1])
 self.into(R10,args[2])
@@ -8081,6 +8275,20 @@ self.store(v,w)
 return
 }
 none=>{}
+}
+let fw=self.elem_flat(args[0])
+if fw>0{
+// A new object with the fields of the row (the allocation clobbers the caller-saved registers: this instruction is a call for the allocator, whose operands are read again after it).
+self.alloc_obj(8+8*fw)
+let lr2=self.src(args[0],RCX)
+let ir2=self.src(args[1],RDX)
+self.row_base(R8,fw,lr2,ir2)
+for j in 0..fw{
+self.a.load(B64,R9,x64.mem_base(R8,24+8*j))
+self.a.store(B64,x64.mem_base(RAX,8+8*j),R9)
+}
+self.store(v,RAX)
+return
 }
 if self.is_float(v){
 // A float element goes straight into an xmm register.
@@ -10156,7 +10364,13 @@ pub cstrings:Int
 }
 // Compile what `main` reaches together with the runtime of `target`; the rejections are
 // `name: reason` strings.
-pub fn compile_native(cx:tyctx.Cx,funcs:List[sir.Func],m:Int,libs:Map[Str,Str],wanted:Int,check_leaks:Bool,files:List[sir.SrcFile])->Res[Native,List[Str]]{
+/// The targets whose code generator keeps the rows of a `List` of structs in the list (`--flat-lists`, 9.20 S1b): the ones that are x86-64 and not translated.
+pub fn flat_target(t:Int)->Bool{
+t==TARGET_LINUX or t==TARGET_WINDOWS or t==TARGET_FREESTANDING or t==TARGET_ANDROID_X64
+}
+pub fn compile_native(cx0:tyctx.Cx,funcs:List[sir.Func],m:Int,libs:Map[Str,Str],wanted:Int,check_leaks:Bool,files:List[sir.SrcFile],flat:Bool)->Res[Native,List[Str]]{
+var cx=cx0
+cx.flat_lists=flat and flat_target(wanted)
 // An iOS app is the macOS program with the output of `runtime.emit_ios_log`.
 let app=wanted==TARGET_IOS_APP
 let target=if app{TARGET_MACOS}else{wanted}
@@ -10287,6 +10501,9 @@ if g.uses_buf{
 let neg=runtime.str_label(mut g.a,mut g.st,"bad buffer length")
 runtime.emit_buf_helpers(mut g.a,g.rt,g.h,tt,neg)
 }
+if g.cx.flat_lists{
+runtime.emit_flat_helpers(mut g.a,g.rt,g.h,tt)
+}
 let windows=target==TARGET_WINDOWS
 if g.uses_sys{
 if windows{
@@ -10393,7 +10610,7 @@ let m=match main{
 some(x)=>x
 none=>return ok("U the program has no `fn main`")
 }
-let n=match compile_native(cx,funcs,m,Map.new(),TARGET_LINUX,false,files){
+let n=match compile_native(cx,funcs,m,Map.new(),TARGET_LINUX,false,files,false){
 ok(n)=>n
 err(errs)=>{
 var lines:List[Str]=[]
