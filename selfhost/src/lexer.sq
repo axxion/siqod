@@ -273,8 +273,14 @@ self.string()
 }else if c==39{
 self.char_lit()
 }else if c>=128{
+let cp=diag.code_point_at(self.src,lo)
 self.pos+=utf8_len(c)
+if diag.hidden_kind(cp)>0{
+// Said by its code point: the character itself shows nothing, or reorders the line it is printed in.
+self.err_here("E0001",lo,"unexpected character {diag.cp_label(cp)} ({diag.hidden_name(cp)}); identifiers and operators are ASCII")
+}else{
 self.err_here("E0001",lo,"unexpected character `{self.src.byte_slice(lo, self.pos)}`; identifiers and operators are ASCII")
+}
 }else{
 self.punct()
 }
@@ -313,9 +319,54 @@ return
 }
 self.toks.push(Token{kind:"Newline",lo:lo,hi:lo+1,text:"",pieces:[]})
 }
+// The characters that change how the source reads without showing (`diag.hidden_kind`) from `at`, in a comment (`in_text`
+// false) or a text or char literal (true): one E0008 for the run of them, with the fix (the escapes in a text, nothing in
+// a comment). `at` is a lead byte of UTF-8; the result is where the run ends (`at` when there is none).
+fn hidden_run(mut self,at:Int,in_text:Bool)->Int{
+let first=diag.code_point_at(self.src,at)
+if diag.hidden_kind(first)==0{
+return at
+}
+var end=at
+var count=0
+var escapes=""
+while end<self.end and self.src.byte_at(end)>=192{
+let cp=diag.code_point_at(self.src,end)
+if diag.hidden_kind(cp)==0{
+break
+}
+let h=cp.hex().upper()
+escapes="{escapes}\\u\{{"0".repeat(if h.len()<4{4-h.len()}else{0})}{h}\}"
+end+=utf8_len(self.src.byte_at(end))
+count+=1
+}
+let label=diag.cp_label(first)
+let what=diag.hidden_name(first)
+let more=if count>1{" and {count-1} more in a row"}else{""}
+if in_text{
+var d=diag.error("E0008",at,end,"{label} ({what}){more} in a text changes how the source reads without showing it (UTS #55, CVE-2021-42574)")
+d.fix(at,end,escapes)
+d.note("write the character{if count>1{"s"}else{""}} as the escape `{escapes}`: the text is the same and the source shows it")
+self.diags.push(d)
+}else{
+var d=diag.error("E0008",at,end,"{label} ({what}){more} in a comment changes how the source reads without showing it (UTS #55, CVE-2021-42574)")
+d.fix(at,end,"")
+d.note("remove the character{if count>1{"s"}else{""}}; a comment has no use for it")
+self.diags.push(d)
+}
+end
+}
 fn comment(mut self){
 let lo=self.pos
 while self.pos<self.end and self.src.byte_at(self.pos)!=10{
+let here=self.pos
+if self.src.byte_at(here)>=192{
+let stop=self.hidden_run(here,false)
+if stop>here{
+self.pos=stop
+continue
+}
+}
 self.pos+=1
 }
 let text=self.src.byte_slice(lo,self.pos)
@@ -757,10 +808,24 @@ pieces.push(Piece{lit:false,text:"",lo:start,hi:stop})
 }else{
 // The characters up to the next one that needs a look (`"`, `\`, `{` or the end of the line) are taken together.
 var p=self.pos+utf8_len(c)
+if c>=192{
+let here=self.pos
+let stop=self.hidden_run(here,true)
+if stop>here{
+p=stop
+}
+}
 while p<self.end{
 let d=self.src.byte_at(p)
 if d==34 or d==92 or d==123 or d==10{
 break
+}
+if d>=192{
+let stop=self.hidden_run(p,true)
+if stop>p{
+p=stop
+continue
+}
 }
 p+=utf8_len(d)
 }
@@ -778,6 +843,7 @@ let lo=self.pos
 self.pos+=1
 var value=-1
 var count=0
+var skip_to=0
 while self.pos<self.end and self.peek()!=39 and self.peek()!=10{
 var ch=-1
 if self.peek()==92{
@@ -795,6 +861,11 @@ self.push("Char",lo,"92")
 return
 }
 }else{
+let here=self.pos
+if self.peek()>=192 and here>=skip_to{
+// A run of them is reported once; the characters of it still count one each.
+skip_to=self.hidden_run(here,true)
+}
 ch=self.code_at(self.pos)
 self.pos+=utf8_len(self.peek())
 }

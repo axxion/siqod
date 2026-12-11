@@ -2,6 +2,8 @@
 
 `std.unicode`: the Unicode database for text (`use std.unicode`): general category and other properties of a code point, the full case mappings (with Turkish and Azeri), case folding, normalization (NFC, NFD, NFKC, NFKD), grapheme clusters and display width (word, sentence and line breaks, `Alphabetic`, `Script` and `Numeric_Value` are in `siq topic unibreak`, bidirectional text in `siq topic bidi`). `Str` is UTF-8 and `Str.upper`/`lower` act on ASCII only; this module is the explicit, locale-free alternative. Pure Siqod: the tables are text in the library read in place (nothing is built at run time, and a program that does not call a function carries none of its table), so the answers are the same on the interpreter, every native target and `wasm`.
 
+Source text (E0008, UTS #55, CVE-2021-42574): code is ASCII (E0001), comments and texts take any UTF-8 except the characters that change how a file reads without showing: bidirectional controls (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069), invisible characters (U+200B to U+200D, U+2060 to U+2064, U+206A to U+206F, U+FEFF) and tag characters (U+E0000 to U+E007F). In a text or a char literal write one as the escape `\u{200D}` (an emoji with a joiner, a regional flag; `siq fix` does it and the value is the same), in a comment drop it. Diagnostics show them as `<U+202E>`.
+
 ```siqod run
 use std.unicode
 
@@ -14,7 +16,7 @@ fn main() {
     let composed = unicode.nfc("e\u{301}")
     print("{composed} {composed.chars().len()} {unicode.nfd(composed).chars().len()}")
     print(unicode.nfkc("ﬁ ① Ａ"))
-    let text = "e\u{301}🇹🇷👨‍👩‍👧\r\n각"
+    let text = "e\u{301}🇹🇷👨\u{200D}👩\u{200D}👧\r\n각"
     print("{text.chars().len()} chars, {unicode.grapheme_count(text)} graphemes")
     for g in unicode.graphemes(text) {
         print("{g.chars().len()} {unicode.str_width(g)}")
