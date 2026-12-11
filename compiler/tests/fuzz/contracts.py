@@ -251,6 +251,18 @@ def extend(sd):
     if not bounds:
         return
     plan, drv = {}, []
+    r2 = random.Random(sd.seed ^ 0x9C0DE)   # its own stream: the programs of the other helpers do not change
+    if r2.random() < 0.7:
+        # a callee that asks `i < xs.len()` of a `List` and a caller that proves it under guards (9.300): the length of the argument is
+        # the length the callee reads, and a wrong binding would remove a test that a call needs (the run with every test kept differs)
+        ln = f"ls{sd.seed}"
+        sd.defs.append(chr(10).join([f"fn {ln}(xs: List[Int], i: Int) -> Int", "    requires i >= 0 and i < xs.len()", "{", "    xs[i]", "}"]))
+        sd.defs.append(chr(10).join([f"fn {ln}d(xs: List[Int], k: Int) -> Int {{", "  var t = 0", "  for i in 0..xs.len() {", f"    t += {ln}(xs, i) % 7", "  }",
+                                  "  if k >= 0 and k < xs.len() {", f"    t += {ln}(xs, k)", "  }", "  if xs.len() > 1 {",
+                                  f"    t += {ln}(xs, xs.len() - 1) + {ln}(xs, xs.len() - 2)", "  }", "  t", "}"]))
+        for _ in range(r2.choice([1, 2, 3])):
+            lst = ', '.join(str(r2.randint(-9, 9)) for _ in range(r2.randint(0, 5)))
+            plan.setdefault(r2.choice(bounds), []).append((f'  print("{{{ln}d([{lst}], {r2.randint(-2, 6)})}}")', 'raw'))
     for h in helpers:
         pool = [tuple(small(rng.randint(-20, 20)) for _ in h[1]) for _ in range(rng.choice([1, 1, 2, 3]))]
         for _ in range(rng.choice([2, 3, 3, 4])):

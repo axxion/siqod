@@ -1350,3 +1350,35 @@ fn proved_contracts_never_fail_and_kept_tests_change_nothing() {
     assert!(disproved > 0 && cex > 0, "no disproved contract in the sample");
 }
 
+
+/// 9.300: the length of a `List` argument is what a callee's `xs.len()` means, so `at(xs, i)` is proved under the same guards as
+/// `at_n(xs.len(), i)`; a wrong index, a list the caller made and a list a callee may change stay at run time.
+#[test]
+fn length_facts_cross_a_call() {
+    let at = "fn at(xs: List[Int], i: Int) -> Int
+    requires i >= 0 and i < xs.len()
+{
+    xs[i]
+}
+";
+    let cases: &[(&str, &str, &str)] = &[
+        ("guard", "fn g(xs: List[Int], i: Int) -> Int {\n    if i >= 0 and i < xs.len() {\n        return at(xs, i)\n    }\n    0\n}\n", "proved"),
+        ("last", "fn g(xs: List[Int]) -> Int {\n    if xs.len() > 0 {\n        return at(xs, xs.len() - 1)\n    }\n    0\n}\n", "proved"),
+        ("for", "fn g(xs: List[Int]) -> Int {\n    var t = 0\n    for i in 0..xs.len() {\n        t = at(xs, i)\n    }\n    t\n}\n", "proved"),
+        ("prev", "fn g(xs: List[Int]) -> Int {\n    var t = 0\n    for i in 1..xs.len() {\n        t = at(xs, i - 1)\n    }\n    t\n}\n", "proved"),
+        ("two lists", "fn g(xs: List[Int], ps: List[Int]) -> Int\n    requires ps.len() == xs.len() + 1\n{\n    var t = 0\n    for i in 0..xs.len() {\n        t = at(ps, i + 1) + at(xs, i)\n    }\n    t\n}\n", "proved"),
+        ("one past", "fn g(xs: List[Int]) -> Int {\n    var t = 0\n    for i in 0..xs.len() {\n        t = at(xs, i + 1)\n    }\n    t\n}\n", "runtime"),
+        ("other list", "fn g(xs: List[Int], ys: List[Int], i: Int) -> Int {\n    if i >= 0 and i < xs.len() {\n        return at(ys, i)\n    }\n    0\n}\n", "runtime"),
+        ("made here", "fn g(i: Int) -> Int {\n    let ys = [1, 2, 3]\n    if i >= 0 and i < 3 {\n        return at(ys, i)\n    }\n    0\n}\n", "runtime"),
+        ("recursive", "fn g(xs: List[Int], n: Int) -> Int {\n    if n <= 0 or xs.len() == 0 {\n        return 0\n    }\n    g(xs, n - 1) + at(xs, 0)\n}\n", "proved"),
+    ];
+    for (name, g, want) in cases {
+        let (vs, errs) = verdicts(&format!("{at}{g}"));
+        assert!(errs.is_empty(), "{name}: {errs:?}");
+        assert_eq!(status(&vs, "at", "requires", 1), *want, "{name}: {vs:?}");
+    }
+    // A callee that may change the list: its length afterwards is not the caller's, and the test of `at` stays.
+    let src = format!("{at}fn grow(mut xs: List[Int]) -> Int\n    requires xs.len() < 100\n{{\n    xs.push(1)\n    at(xs, 0)\n}}\n");
+    let (vs, _) = verdicts(&src);
+    assert_eq!(status(&vs, "at", "requires", 1), "runtime", "{vs:?}");
+}
