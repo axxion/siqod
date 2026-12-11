@@ -7,7 +7,7 @@
 //
 // - FOLD: constant folding and algebraic identities
 // - PARAMS: block parameters that receive the same value on every edge
-// - BRANCH: `branch` and `switch` on constants, equal targets, `not`
+// - BRANCH: `branch` and `switch` on constants, equal targets, `not`; a run of tests of one value (`match`) as one `switch`
 // - CFG: unreachable blocks, jump threading, merging a block into its only predecessor
 // - DCE: unused pure instructions and block parameters
 // - LOOP: instructions of a loop that cannot trap and do not change in it move in front of it, and
@@ -62,6 +62,8 @@ pub const COVN=4194304
 // Not a pass: keep the tests of the contracts the prover has shown (`--opt=LIST,keep_contracts`), for the differential test of 6.5.
 pub const KEEPC=2097152
 const ROUNDS=16
+// A group of texts of one length is switched on the first byte from this many texts on.
+const TEXT_BYTE=3
 // Constants are folded only when they are this small, so the arithmetic cannot overflow 64 bits.
 const LIM=2147483648
 /// The passes named in a comma-separated list (`fold,params,dce`); `all` and `none` are accepted.
@@ -618,6 +620,12 @@ changed=true
 }
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"branch")
+}
+if dispatch(mut f){
+changed=true
+}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"dispatch")
 }
 }
 if passes&CFG!=0{
@@ -1507,6 +1515,396 @@ none=>{}
 }
 _=>{}
 }
+}
+changed
+}
+// ---------------------------------------------------------------------------------- dispatch
+// One test of a chain: the block `b` computes `x == k` for a constant `k` (an integer or character, or a text) and branches
+// to `ok` when it holds and to `fail` when not, no block parameters either way. `x` is the value tested; `root` identifies
+// what it is a test of: the value itself, or (`tag`) the enum value whose tag it is, so that the tag loaded again in each
+// arm of a `match` is one subject.
+struct Link{
+b:Int
+x:Int
+root:Int
+tag:Bool
+text:Bool
+k:Int
+s:Str
+ok:Int
+fail:Int
+}
+// The block that `b` leads to when it has nothing but a jump without arguments (a few of them in a row).
+fn skip_jumps(f:sir.Func,b:Int)->Int{
+var n=b
+for _i in 0..8{
+if not f.blocks[n].insts.is_empty()or not f.blocks[n].params.is_empty(){
+break
+}
+match f.blocks[n].term{
+some(TJump(t,a))=>{
+if not a.is_empty()or t==n{
+break
+}
+n=t
+}
+_=>break
+}
+}
+n
+}
+// The test that ends block `b`, if it is one. Every instruction of a block that is not the head of a chain must be one that
+// can be dropped, so that the chain can jump past it.
+fn link_of(f:sir.Func,b:Int,head:Bool)->Opt[Link]{
+match f.blocks[b].term{
+some(TBranch(c,ok,oa,fail,fa))=>{
+if not oa.is_empty()or not fa.is_empty()or ok==fail{
+return none
+}
+if not head{
+if not f.blocks[b].params.is_empty(){
+return none
+}
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(i)=>{
+if not is_pure(f,i){
+return none
+}
+}
+DParam(_,_)=>return none
+}
+}
+}
+var x=-1
+var k=0
+var s=""
+var text=false
+match inst_of(f,c){
+some(IBin(op,p,q))=>{
+if op!=sir.SBin.Eq{
+return none
+}
+match const_of(f,p){
+some(KInt(n))=>{
+x=q
+k=n
+}
+some(KChar(n))=>{
+x=q
+k=n
+}
+_=>{
+match const_of(f,q){
+some(KInt(n))=>{
+x=p
+k=n
+}
+some(KChar(n))=>{
+x=p
+k=n
+}
+_=>return none
+}
+}
+}
+match f.values[x].ty{
+TInt(_)=>{}
+TChar=>{}
+_=>return none
+}
+}
+some(IBuiltin(name,args))=>{
+if name!="eq"or args.len()!=2{
+return none
+}
+match const_of(f,args[0]){
+some(KStr(t))=>{
+x=args[1]
+s=t
+}
+_=>return none
+}
+if f.values[x].ty!=types.Ty.TStr or const_of(f,x).is_some(){
+return none
+}
+text=true
+}
+_=>return none
+}
+if const_of(f,x).is_some(){
+return none
+}
+var root=x
+var tag=false
+match inst_of(f,x){
+some(ITag(v))=>{
+root=v
+tag=true
+}
+_=>{}
+}
+some(Link{b:b,x:x,root:root,tag:tag,text:text,k:k,s:s,ok:skip_jumps(f,ok),fail:skip_jumps(f,fail)})
+}
+_=>none
+}
+}
+// Do all the values that block `b` defines have their uses in `b` itself? Then the code after a jump past `b` cannot use any of them.
+fn local_only(f:sir.Func,b:Int,uses:List[Int])->Bool{
+var local:Map[Int,Int]=Map.new()
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(i)=>{
+for u in sir.inst_uses(i){
+let _p=local.insert(u,local.get(u).unwrap_or(0)+1)
+}
+}
+DParam(_,_)=>{}
+}
+}
+match f.blocks[b].term{
+some(t)=>{
+for u in sir.term_uses(t){
+let _p=local.insert(u,local.get(u).unwrap_or(0)+1)
+}
+}
+none=>{}
+}
+for v in f.blocks[b].insts{
+if uses[v]!=local.get(v).unwrap_or(0){
+return false
+}
+}
+true
+}
+// Would switching on the length, and in a group of one length on the first byte, divide the texts at all? A run of texts of one length
+// that begin alike is left as the run it is (and the pass finds the same run again and again, so it must not change it).
+fn text_splits(texts:List[(Str,Int)])->Bool{
+let n0=texts[0].0.byte_len()
+for t in texts{
+if t.0.byte_len()!=n0{
+return true
+}
+}
+if texts.len()<TEXT_BYTE or n0==0{
+return false
+}
+let b0=texts[0].0.byte_at(0)
+for t in texts{
+if t.0.byte_at(0)!=b0{
+return true
+}
+}
+false
+}
+// The tests of `x` against the texts of `arms` in turn, each to its target and the default after the last: its first block.
+fn text_chain(mut f:sir.Func,x:Int,arms:List[(Str,Int)],dflt:Int)->Int{
+var next=dflt
+var i=arms.len()
+while i>0{
+i-=1
+let nbk=f.new_block()
+let lit=f.push(nbk,sir.Inst.IConst(sir.Const.KStr(arms[i].0)),types.Ty.TStr)
+let c=f.push(nbk,sir.Inst.IBuiltin("eq",[lit,x]),types.Ty.TBool)
+f.blocks[nbk].term=some(sir.Term.TBranch(c,arms[i].1,[],next,[]))
+next=nbk
+}
+next
+}
+// The texts of one length: from three of them on, switched on the first byte (the length is known to be at least one, so the byte is
+// there) and tested in turn among those with the same first byte.
+fn text_group(mut f:sir.Func,x:Int,arms:List[(Str,Int)],dflt:Int)->Int{
+if arms.len()<TEXT_BYTE or arms[0].0.byte_len()==0{
+return text_chain(mut f,x,arms,dflt)
+}
+var bytes:List[Int]=[]
+var subs:List[List[(Str,Int)]]=[]
+for a in arms{
+let k=a.0.byte_at(0)
+var gi=-1
+for i in 0..bytes.len(){
+if bytes[i]==k{
+gi=i
+}
+}
+if gi<0{
+bytes.push(k)
+subs.push([a])
+}else{
+subs[gi].push(a)
+}
+}
+if bytes.len()==1{
+return text_chain(mut f,x,arms,dflt)
+}
+let int=types.Ty.TInt(types.IntTy.I64)
+let nbk=f.new_block()
+let z=f.push(nbk,sir.Inst.IConst(sir.Const.KInt(0)),int)
+let first=f.push(nbk,sir.Inst.IBuiltin("Str.byte_at",[x,z]),int)
+var cases:List[(Int,Int)]=[]
+for i in 0..bytes.len(){
+cases.push((bytes[i],text_chain(mut f,x,subs[i],dflt)))
+}
+f.blocks[nbk].term=some(sir.Term.TSwitch(first,cases,dflt))
+nbk
+}
+// A run of tests of one subject, each on the failing edge of the one before and nothing but the test in between (a `match` on
+// an enum, an integer, a character or a text; an `else if` chain), becomes one `switch` on the subject: the tests are kept in
+// order, so the first of two that overlap (the same constant twice) still decides. A text is switched on its length, then
+// tested in a chain among the texts of that length. Block `b` after the first of a chain, which has no other way in, is dead
+// then.
+fn dispatch(mut f:sir.Func)->Bool{
+let nb=f.blocks.len()
+var uses:List[Int]=[]
+var count:List[Int]=[]
+var have=false
+var absorbed:List[Bool]=[]
+for _b in 0..nb{
+absorbed.push(false)
+}
+var changed=false
+for b in 0..nb{
+if absorbed[b]{
+continue
+}
+let first=link_of(f,b,true)
+if first.is_none(){
+continue
+}
+let l0=first.unwrap_or(Link{b:0,x:0,root:0,tag:false,text:false,k:0,s:"",ok:0,fail:0})
+// The chain: the tests that follow on the failing edge.
+var links=[l0]
+var seen=[b]
+var cur=l0
+while true{
+let n=cur.fail
+if n==0 or seen.contains(n){
+break
+}
+match link_of(f,n,false){
+some(l)=>{
+if l.root!=l0.root or l.tag!=l0.tag or l.text!=l0.text or seen.contains(l.ok){
+break
+}
+if not have{
+have=true
+uses=use_counts(f)
+count=[]
+let all=f.blocks.len()
+for _x in 0..all{
+count.push(0)
+}
+for p in 0..all{
+match f.blocks[p].term{
+some(t)=>{
+for e in edges(t){
+count.set(e.0,count[e.0]+1)
+}
+}
+none=>{}
+}
+}
+}
+if not local_only(f,n,uses){
+break
+}
+links.push(l)
+seen.push(n)
+cur=l
+}
+none=>break
+}
+}
+if links.len()<3 or seen.contains(l0.ok){
+continue
+}
+let dflt=cur.fail
+if not f.blocks[dflt].params.is_empty(){
+continue
+}
+// The distinct constants, first test first.
+var cases:List[(Int,Int)]=[]
+var texts:List[(Str,Int)]=[]
+for l in links{
+if l.text{
+var dup=false
+for t in texts{
+if t.0==l.s{
+dup=true
+}
+}
+if not dup{
+texts.push((l.s,l.ok))
+}
+}else{
+var dup=false
+for c in cases{
+if c.0==l.k{
+dup=true
+}
+}
+if not dup{
+cases.push((l.k,l.ok))
+}
+}
+}
+if l0.text{
+if texts.len()<4 or not text_splits(texts){
+continue
+}
+// By length: the first block of the tests of each length.
+let int=types.Ty.TInt(types.IntTy.I64)
+var lens:List[Int]=[]
+var groups:List[List[(Str,Int)]]=[]
+for t in texts{
+let n=t.0.byte_len()
+var gi=-1
+for i in 0..lens.len(){
+if lens[i]==n{
+gi=i
+}
+}
+if gi<0{
+lens.push(n)
+groups.push([t])
+}else{
+groups[gi].push(t)
+}
+}
+var firsts:List[Int]=[]
+for g in groups{
+firsts.push(text_group(mut f,l0.x,g,dflt))
+}
+let len=f.push(b,sir.Inst.IBuiltin("Str.byte_len",[l0.x]),int)
+var arms:List[(Int,Int)]=[]
+for i in 0..lens.len(){
+arms.push((lens[i],firsts[i]))
+}
+f.blocks[b].term=some(sir.Term.TSwitch(len,arms,dflt))
+}else{
+if cases.len()<3{
+continue
+}
+var d=dflt
+// Nothing matched: only an exhaustive `match` has no arm for that, so the last test is not needed.
+var dead=false
+match f.blocks[d].term{
+some(TUnreachable)=>dead=f.blocks[d].insts.is_empty()
+_=>{}
+}
+if dead{
+let last=cases.pop().unwrap_or((0,d))
+d=last.1
+}
+f.blocks[b].term=some(sir.Term.TSwitch(l0.x,cases,d))
+}
+changed=true
+for i in 1..links.len(){
+if count[links[i].b]==1{
+absorbed[links[i].b]=true
+}
+}
+have=false
 }
 changed
 }

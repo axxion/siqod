@@ -21,6 +21,9 @@ use pkg.x64
 use pkg.a64
 use pkg.dwarf
 use std.fs
+// A `switch` of up to this many distinct constants is a run of compares; a leaf of the binary search compares up to `SWITCH_LEAF`.
+const SWITCH_LINEAR=4
+const SWITCH_LEAF=3
 const RAX=0
 const RCX=1
 const RDX=2
@@ -3669,17 +3672,7 @@ self.branch(cond,t,ta,e,ea,next)
 }
 TSwitch(v,cases,d)=>{
 let r=self.src(v,RAX)
-for c in cases{
-if c.0==0{
-self.a.jz_cmp(r,true,self.blocks.get(c.1).unwrap_or(0))
-}else{
-self.a.alu_ri(x64.ALU_CMP,x64.Size.B64,r,c.0)
-self.a.jcc(x64.CC_E,self.blocks.get(c.1).unwrap_or(0))
-}
-}
-if d!=next{
-self.a.jmp(self.blocks.get(d).unwrap_or(0))
-}
+self.switch_cases(r,cases,d,next)
 }
 TReturn(v)=>{
 match self.class(v){
@@ -3695,6 +3688,81 @@ self.trap(m)
 }
 TUnreachable=>self.trap("entered unreachable code")
 }
+}
+// A `switch` on the register `r`: up to four distinct constants are compared one after the other, more are found by binary
+// search over the constants sorted (the first of equal constants decides, as in the list).
+fn switch_cases(mut self,r:Int,cases0:List[(Int,Int)],d:Int,next:Int){
+var cases:List[(Int,Int)]=[]
+for c in cases0{
+var dup=false
+for e in cases{
+if e.0==c.0{
+dup=true
+}
+}
+if not dup{
+cases.push(c)
+}
+}
+if cases.len()>SWITCH_LINEAR{
+// Insertion sort by constant.
+var i=1
+while i<cases.len(){
+let x=cases[i]
+var j=i
+while j>0 and cases[j-1].0>x.0{
+cases.set(j,cases[j-1])
+j-=1
+}
+cases.set(j,x)
+i+=1
+}
+self.switch_search(r,cases,0,cases.len(),d,d==next)
+return
+}
+self.switch_run(r,cases,0,cases.len())
+if d!=next{
+self.a.jmp(self.blocks.get(d).unwrap_or(0))
+}
+}
+// Compare with the constants `cs[lo..hi]` in turn, jumping to the block of the one that is equal.
+fn switch_run(mut self,r:Int,cs:List[(Int,Int)],lo:Int,hi:Int){
+for i in lo..hi{
+let c=cs[i]
+if c.0==0{
+self.a.jz_cmp(r,true,self.blocks.get(c.1).unwrap_or(0))
+}else{
+self.cmp_key(r,c.0)
+self.a.jcc(x64.CC_E,self.blocks.get(c.1).unwrap_or(0))
+}
+}
+}
+// Compare the register with a constant of the 64 bits: one that does not fit an immediate goes through `rcx` first.
+fn cmp_key(mut self,r:Int,k:Int){
+if k>=-2147483648 and k<=2147483647{
+self.a.alu_ri(x64.ALU_CMP,x64.Size.B64,r,k)
+}else{
+self.a.mov_ri(RCX,k)
+self.a.alu_rr(x64.ALU_CMP,x64.Size.B64,r,RCX)
+}
+}
+// The sorted constants `cs[lo..hi]`: halve the range by one signed compare, and a range of three or fewer is compared in turn.
+// `fall`: the code after this is the default block, so its jump can stay out.
+fn switch_search(mut self,r:Int,cs:List[(Int,Int)],lo:Int,hi:Int,d:Int,fall:Bool){
+if hi-lo<=SWITCH_LEAF{
+self.switch_run(r,cs,lo,hi)
+if not fall{
+self.a.jmp(self.blocks.get(d).unwrap_or(0))
+}
+return
+}
+let m=(lo+hi)/2
+let left=self.a.new_label()
+self.cmp_key(r,cs[m].0)
+self.a.jcc(x64.CC_L,left)
+self.switch_search(r,cs,m,hi,d,false)
+self.a.bind(left)
+self.switch_search(r,cs,lo,m,d,fall)
 }
 // The condition code of a branch on `c` (a comparison used only by the branch is made here, on the flags).
 fn branch_cond(mut self,c:Int)->Int{
