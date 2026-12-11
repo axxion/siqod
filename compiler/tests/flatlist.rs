@@ -1,0 +1,155 @@
+//! The safety net for flat storage of plain-data structs in `List` (9.20, stage S1a). The layout of the elements of a
+//! `List[Struct]` (a heap object per element today, a row of the list tomorrow) is invisible to the language, so every
+//! program in `tests/flatlist/` prints the same on every back end and under every oracle, before and after any layout change:
+//! `alias.sq` (value semantics under aliasing, copies out of the list, in-place field updates, swaps, growth, closures, narrow
+//! fields, mutation while indexing), `order.sq` (push, pop, insert, remove, reverse, `sort_by` stability, slices, `+`, windows,
+//! chunks, filter, map, zip, `==`, Show, hash, nested lists, a large list), `floats.sq` (NaN and `-0.0` in `==`, hash and sorting,
+//! `F32` fields, closures that capture an element, `match` on an element) and two programs that trap in the middle of an update
+//! (`trap_index.sq`, `trap_div.sq`). The `.out` files were made by the interpreter before any layout change (a trapping program
+//! ends with the line `trap: MESSAGE`). Checked on the interpreter (optimized, `--no-opt`, `--always-copy`), natively (optimizer
+//! on and off, `--check-leaks`), on wasm and under qemu for `linux-arm64` and `linux-riscv64` where they are there. A backend
+//! that has no runtime for a trap prints its stdout only for the trapping programs.
+
+mod common;
+
+use std::process::Command;
+
+fn lf(s: &str) -> String {
+    s.replace("\r\n", "\n")
+}
+
+/// name, source, recorded output
+const PROGRAMS: [(&str, &str, &str); 5] = [
+    ("alias", include_str!("flatlist/alias.sq"), include_str!("flatlist/alias.out")),
+    ("order", include_str!("flatlist/order.sq"), include_str!("flatlist/order.out")),
+    ("floats", include_str!("flatlist/floats.sq"), include_str!("flatlist/floats.out")),
+    ("trap_index", include_str!("flatlist/trap_index.sq"), include_str!("flatlist/trap_index.out")),
+    ("trap_div", include_str!("flatlist/trap_div.sq"), include_str!("flatlist/trap_div.out")),
+];
+
+/// What a run printed: stdout, then `trap: MESSAGE` when it ended with a trap.
+fn record(stdout: &str, trap: Option<String>) -> String {
+    let mut s = lf(stdout);
+    if let Some(m) = trap {
+        s += &format!("trap: {m}\n");
+    }
+    s
+}
+
+fn stdout_of(recorded: &str) -> String {
+    recorded.lines().filter(|l| !l.starts_with("trap: ")).map(|l| format!("{l}\n")).collect()
+}
+
+fn interp(name: &str, src: &str, flags: &[&str]) -> String {
+    let (out, trap) = common::interp_full(src, flags).unwrap_or_else(|| panic!("{name} does not compile"));
+    record(&out, trap)
+}
+
+#[test]
+fn the_interpreter_prints_the_recorded_lines() {
+    for (name, src, want) in PROGRAMS {
+        assert_eq!(interp(name, &lf(src), &[]), lf(want), "{name}");
+    }
+}
+
+#[test]
+fn the_interpreter_prints_the_same_without_the_optimizer_and_with_every_update_a_copy() {
+    for (name, src, want) in PROGRAMS {
+        for flags in [vec!["--no-opt"], vec!["--always-copy"], vec!["--always-copy", "--no-opt"]] {
+            assert_eq!(interp(name, &lf(src), &flags), lf(want), "{name} {flags:?}");
+        }
+    }
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn native_code_prints_the_same_with_and_without_the_optimizer() {
+    for (name, src, want) in PROGRAMS {
+        for flags in [vec!["--check-leaks", "--verify"], vec!["--no-opt", "--check-leaks"]] {
+            let exe = common::build_exe(name, &lf(src), &flags).unwrap_or_else(|e| panic!("{name} {flags:?}: {e}"));
+            let out = common::run_exe(&exe, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let trap = if out.status.code() == Some(0) { None } else { Some(common::trap_message(&stderr)) };
+            let got = record(&String::from_utf8_lossy(&out.stdout), trap);
+            assert_eq!(got, lf(want), "{name} {flags:?}: status {:?}, stderr {stderr}", out.status.code());
+            if want.contains("trap: ") {
+                assert_ne!(out.status.code(), Some(0), "{name} {flags:?}");
+            } else {
+                assert_eq!((out.status.code(), stderr.as_str()), (Some(0), ""), "{name} {flags:?}");
+            }
+            let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+        }
+    }
+}
+
+fn wasm_runtime() -> Option<Vec<String>> {
+    if let Ok(cmd) = std::env::var("SIQOD_WASMTIME") {
+        return Some(cmd.split_whitespace().map(String::from).collect());
+    }
+    let works = |cmd: &str| Command::new(cmd).arg("--version").output().is_ok_and(|o| o.status.success());
+    if works("wasmtime") {
+        return Some(["wasmtime", "-W", "max-wasm-stack=67108864", "--env", "PATH"].map(String::from).to_vec());
+    }
+    if works("node") {
+        let script = common::root().join("compiler/tests/wasm_node.mjs");
+        return Some(vec!["node".into(), "--no-warnings".into(), script.to_string_lossy().into_owned()]);
+    }
+    None
+}
+
+#[test]
+fn wasm_prints_the_same() {
+    let Some(cmd) = wasm_runtime() else {
+        eprintln!("skipped: no WASI runtime (wasmtime or node)");
+        return;
+    };
+    for (name, src, want) in PROGRAMS {
+        let file = format!("{name}.sq");
+        let bytes = common::build_target(&file, &lf(src), "wasm", true).expect("it has a main").unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let dir = common::scratch("flatlist-wasm");
+        let path = dir.join(format!("{name}.wasm"));
+        std::fs::write(&path, &bytes).unwrap();
+        let out = Command::new(&cmd[0]).args(&cmd[1..]).arg(&path).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let stdout = lf(&String::from_utf8_lossy(&out.stdout));
+        if want.contains("trap: ") {
+            assert_eq!(stdout, stdout_of(want), "wasm {name}");
+            assert_ne!(out.status.code(), Some(0), "wasm {name} must trap");
+        } else {
+            assert_eq!(stdout, lf(want), "wasm {name}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+}
+
+/// `qemu-aarch64` or `qemu-riscv64` (the static user-mode emulators), by name.
+fn emulator(names: &[&str]) -> Option<String> {
+    names.iter().find(|n| Command::new(n).arg("--version").output().is_ok_and(|o| o.status.success())).map(|n| n.to_string())
+}
+
+#[test]
+fn arm64_and_riscv64_print_the_same_under_qemu() {
+    for (target, names) in [("linux-arm64", ["qemu-aarch64-static", "qemu-aarch64"]), ("linux-riscv64", ["qemu-riscv64-static", "qemu-riscv64"])] {
+        let Some(qemu) = emulator(&names) else {
+            eprintln!("skipped: no {} on this host", names[1]);
+            continue;
+        };
+        for (name, src, want) in PROGRAMS {
+            let file = format!("{name}.sq");
+            let dir = common::program(&file, &lf(src));
+            let exe = dir.join("run");
+            let o = common::siq_in(&dir, &["build", &file, "--target", target, "-o", &exe.to_string_lossy(), "--check-leaks"]);
+            assert_eq!(o.status, 0, "{name} {target}: {}", o.stderr);
+            let ran = common::output_within(Command::new(&qemu).arg(&exe).env("SIQ_THREADS", "1")).unwrap();
+            let stderr = String::from_utf8_lossy(&ran.stderr).into_owned();
+            let stdout = lf(&common::text(&ran.stdout));
+            if want.contains("trap: ") {
+                assert_eq!(stdout, stdout_of(want), "{name} on {target}");
+                assert_ne!(ran.status.code(), Some(0), "{name} on {target} must trap");
+            } else {
+                assert_eq!((ran.status.code(), stderr.as_str()), (Some(0), ""), "{name} on {target}");
+                assert_eq!(stdout, lf(want), "{name} on {target} under {qemu}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
