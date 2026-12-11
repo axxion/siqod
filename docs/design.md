@@ -837,7 +837,7 @@ Diagnostics do not cascade: when a file has syntax errors, semantic passes are s
 |---|---|
 | Keywords | English |
 | File extension | `.sq` |
-| License | MIT or Apache-2.0 |
+| License | `(Apache-2.0 WITH LLVM-exception) OR MIT` |
 | Default arguments | None; use an `Options` struct |
 | Colliding keys in `Map` and `Set` | The hash of a key is the same on every run (no per-process key: the order of a map does not depend on it, and a key would need a random source that links the network runtime into every program). An insert that lands more than 128 slots from its home slot turns the table into a balanced tree on the order of the keys, so no input makes an operation cost more than about 128 probes or log n comparisons (9.287) |
 | Contracts in release | `requires` on; `ensures` and `invariant` off |

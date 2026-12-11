@@ -64,4 +64,4 @@ Not here: see [SECURITY.md](SECURITY.md). Please follow the [Code of Conduct](CO
 
 ## License
 
-By contributing you agree that your work is licensed as the project is: Apache-2.0 OR MIT, at the user's option.
+By contributing you agree that your work is licensed as the project is: (Apache-2.0 WITH LLVM-exception) OR MIT, at the user's option.

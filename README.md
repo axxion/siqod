@@ -107,4 +107,4 @@ To use it from an MCP client, register the command (`.mcp.json` or the client's 
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](LICENSE) or [MIT license](LICENSE-MIT), at your option. Bundled third-party data is listed in [NOTICE](NOTICE).
+Licensed under `(Apache-2.0 WITH LLVM-exception) OR MIT`: either the [Apache License, Version 2.0 with the LLVM exception](LICENSE) or the [MIT license](LICENSE-MIT), at your option. A program compiled with Siqod may carry the embedded runtime and library code without the notice requirement, under the exception at the end of `LICENSE`. Bundled third-party data is listed in [NOTICE](NOTICE).
