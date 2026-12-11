@@ -41,7 +41,7 @@ fn the_checker_rejects_bad_certificates_and_accepts_the_provers() {
     let refuted: u64 = info.split("systems: ").nth(1).and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).unwrap();
     assert!(refuted > 500, "only {refuted} refutations were checked: {info}");
     // The laws of the lemmas (9.306): each family ran on many operands and none failed.
-    for name in ["divc", "divv", "divdef", "abs", "min/max", "clamp", "range"] {
+    for name in ["divc", "divv", "divdef", "abs", "min/max", "clamp", "range", "shr/mask", "and/or/xor", "shl"] {
         let line = out.lines().find(|l| l.starts_with(&format!("info: lemma `{name}`: "))).unwrap_or_else(|| panic!("no law for `{name}`:
 {out}"));
         let cases: u64 = line.split(": ").nth(2).and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).unwrap();
@@ -57,6 +57,17 @@ fn the_refutations_behind_proved_contracts_check() {
     assert!(internal.is_empty(), "{internal:?}");
     assert_eq!(rejected, 0);
     assert!(n >= 40, "only {n} certificates were checked");
+}
+
+/// The facts of 9.300 (a list's length crosses a call) and 9.303 (shifts, masks, bit tests): every refutation behind them is re-checked.
+#[test]
+fn the_refutations_of_lengths_and_bit_operations_check() {
+    for (file, least) in [("lists.sq", 30), ("bits.sq", 80)] {
+        let (n, rejected, internal) = verify(&common::root().join("compiler/tests/proofs").join(file));
+        assert!(internal.is_empty(), "{file}: {internal:?}");
+        assert_eq!(rejected, 0, "{file}");
+        assert!(n >= least, "{file}: only {n} certificates were checked");
+    }
 }
 
 /// Every program the tests keep (`compiler/tests`, with the negative corpus of `tests/diag` and its `where` programs, and `examples`): a

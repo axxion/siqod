@@ -457,6 +457,58 @@ return forr(mk_le(lsub(lconst(1),y)),forr(mk_le(ladd(y,lconst(2))),fand(mk_eq(la
 }
 fneg(mk_eq(y))
 }
+// `q` is `x >> j` (an arithmetic shift on a signed type, a logical one on an unsigned type: for both the quotient rounded down, so no case
+// for the sign of `x`) and `rv` is `x & (2^j - 1)` (two's complement: the remainder that is not negative): `x == 2^j * q + rv`, `0 <= rv < 2^j`.
+// `j` is 0 to 30 (a larger coefficient is not followed).
+pub fn lemma_shr(x:Lin,j:Int,q:Int,rv:Int)->F{
+let p=1<<j
+fand(mk_eq(lsub(x,ladd(lscale(lvar(q),p),lvar(rv)))),fand(mk_le(lscale(lvar(rv),-1)),mk_le(lsub(lvar(rv),lconst(p-1)))))
+}
+// `r` is `x & y`: with `y` not negative the result is between 0 and `y`, and the same for `x` (the bits of a non-negative operand clear every
+// bit above it, and a negative operand clears none).
+pub fn lemma_and(x:Lin,y:Lin,r:Lin)->F{
+let ry=fand(mk_le(lscale(r,-1)),mk_le(lsub(r,y)))
+let rx=fand(mk_le(lscale(r,-1)),mk_le(lsub(r,x)))
+fand(forr(mk_le(ladd(y,lconst(1))),ry),forr(mk_le(ladd(x,lconst(1))),rx))
+}
+// `r` is `x | y` or `x ^ y` (`isor`) for operands that are not negative: `max(x, y) <= x | y <= x + y` and `0 <= x ^ y <= x + y`.
+pub fn lemma_orxor(x:Lin,y:Lin,r:Lin,isor:Bool)->F{
+let xneg=mk_le(ladd(x,lconst(1)))
+let yneg=mk_le(ladd(y,lconst(1)))
+let sum=mk_le(lsub(r,ladd(x,y)))
+if isor{
+return forr(xneg,forr(yneg,fand(sum,fand(mk_le(lsub(x,r)),mk_le(lsub(y,r))))))
+}
+forr(xneg,forr(yneg,fand(sum,mk_le(lscale(r,-1)))))
+}
+// `r` is `x << j` in type `k`: the bits shifted out are dropped, so it is `x * 2^j` where that fits the type and some value of the type
+// where it does not.
+pub fn lemma_shl(x:Lin,j:Int,r:Lin,k:types.IntTy)->F{
+let prod=lscale(x,1<<j)
+fand(range_f(r,k),forr(fneg(range_f(prod,k)),mk_eq(lsub(r,prod))))
+}
+// The width of an integer type in bits, and whether it is signed.
+pub fn bits_of(k:types.IntTy)->Int{
+match k{
+I8=>8
+U8=>8
+I16=>16
+U16=>16
+I32=>32
+U32=>32
+I64=>64
+U64=>64
+}
+}
+pub fn is_signed(k:types.IntTy)->Bool{
+match k{
+I8=>true
+I16=>true
+I32=>true
+I64=>true
+_=>false
+}
+}
 // `r` is `abs x`: `x` where it is not negative, `-x` where it is.
 pub fn lemma_abs(x:Lin,r:Lin)->F{
 forr(fand(mk_le(lscale(x,-1)),mk_eq(lsub(r,x))),fand(mk_le(ladd(x,lconst(1))),mk_eq(ladd(r,x))))
@@ -764,7 +816,8 @@ out
 }
 // ------------------------------------------------------------------------------------------------ the prover
 // An unknown that is a function of others: once integers are chosen for those, its value is known exactly, so it may be part of the
-// integers named for a counterexample. `op`: 1 `a / b`, 2 `a % b`, 3 `a * b`, 4 `abs a`, 5 `min a b`, 6 `max a b`, 7 `a` limited to `b ..= c`.
+// integers named for a counterexample. `op`: 1 `a / b`, 2 `a % b`, 3 `a * b`, 4 `abs a`, 5 `min a b`, 6 `max a b`, 7 `a` limited to `b ..= c`, 8 `a >> b`, 9 `a & (2^b - 1)`, 10 `a & b`,
+// 11 `a | b`, 12 `a ^ b`, 13 `a << b` in the type of `c` (its width, negative for a signed type).
 // The facts that say what it is (when they are linear) are among the facts of the path, as for any unknown.
 struct Def{
 op:Int
@@ -1539,6 +1592,21 @@ return self.divrem(e,a,b,true,mut st)
 Rem=>{
 return self.divrem(e,a,b,false,mut st)
 }
+BitAnd=>{
+return self.bitop(e,op,a,b,mut st)
+}
+BitOr=>{
+return self.bitop(e,op,a,b,mut st)
+}
+BitXor=>{
+return self.bitop(e,op,a,b,mut st)
+}
+Shl=>{
+return self.bitop(e,op,a,b,mut st)
+}
+Shr=>{
+return self.bitop(e,op,a,b,mut st)
+}
 _=>{}
 }
 self.opaque(e,mut st)
@@ -1608,6 +1676,103 @@ st.hyps.push(lemma_divv(x,y,l,isdiv))
 // Defined where the divisor is not 0, and (for the quotient) where it fits.
 let ok=fand(fand(a.1,b.1),lemma_divdef(x,y,k,isdiv))
 return(Val.VI(l),ok)
+}
+_=>{}
+}
+}
+_=>{}
+}
+self.opaque(e,mut st)
+}
+// `x >> j` and `x & (2^j - 1)` of the same `x`: the quotient's unknown `q` (the remainder's is the next one), written down once for each pair.
+fn shr_pair(mut self,x:Lin,j:Int,k:types.IntTy,mut st:St)->Int{
+let key="{lkey(x)}>>{j}"
+match st.divs.get(key){
+some(v)=>return v
+none=>{}
+}
+let q=self.fresh("?",2,false)
+let rv=self.fresh("?",2,false)
+let _p=st.divs.insert(key,q)
+let _d1=self.defs.insert(q,Def{op:8,a:x,b:lconst(j),c:lconst(0)})
+let _d2=self.defs.insert(rv,Def{op:9,a:x,b:lconst(j),c:lconst(0)})
+self.fact(lemma_shr(x,j,q,rv),mut st)
+self.fact(range_f(lvar(q),k),mut st)
+q
+}
+// A fact about the unknowns the prover made: kept unless a number in it did not fit (then the unknown just has fewer facts).
+fn fact(mut self,f:F,mut st:St){
+if not has_unk(f){
+st.hyps.push(f)
+}
+}
+// `x >> j`, `x << j`, `x & y`, `x | y` and `x ^ y` (9.303). A shift by a literal 0 to 30 is exact (a quotient rounded down, a product where it
+// fits); a mask `2^j - 1` is the remainder of that quotient; the others are unknowns with the bounds that hold for operands that are not
+// negative. Any other operand, shift count or type is an unknown of its type.
+fn bitop(mut self,e:ast.Expr,op:ast.BinOp,a:(Val,F),b:(Val,F),mut st:St)->(Val,F){
+let k=match self.int_kind(self.ty_of(e)){
+some(x)=>x
+none=>return self.opaque(e,mut st)
+}
+match a.0{
+VI(x)=>{
+match b.0{
+VI(y)=>{
+let d=fand(a.1,b.1)
+let w=bits_of(k)
+match op{
+Shr=>{
+if y.vs.is_empty()and y.c>=0 and y.c<w and y.c<=30{
+let q=self.shr_pair(x,y.c,k,mut st)
+return(Val.VI(lvar(q)),d)
+}
+}
+Shl=>{
+if y.vs.is_empty()and y.c>=0 and y.c<w and y.c<=30{
+let r=self.derived(13,x,y,lconst(if is_signed(k){-w}else{w}))
+self.fact(lemma_shl(x,y.c,r,k),mut st)
+return(Val.VI(r),d)
+}
+}
+BitAnd=>{
+if lkey(x)==lkey(y){
+return(Val.VI(x),d)
+}
+// A mask of the low bits: the remainder of a shift.
+for side in[0,1]{
+let m=if side==0{y}else{x}
+let other=if side==0{x}else{y}
+if m.vs.is_empty()and m.c>=1 and m.c<=1073741823 and(m.c&(m.c+1))==0{
+var j=0
+while(1<<j)<=m.c{
+j+=1
+}
+let q=self.shr_pair(other,j,k,mut st)
+return(Val.VI(lvar(q+1)),d)
+}
+}
+let r=self.derived(10,x,y,lconst(0))
+self.fact(lemma_and(x,y,r),mut st)
+return(Val.VI(r),d)
+}
+BitOr=>{
+if lkey(x)==lkey(y){
+return(Val.VI(x),d)
+}
+let r=self.derived(11,x,y,lconst(0))
+self.fact(lemma_orxor(x,y,r,true),mut st)
+return(Val.VI(r),d)
+}
+BitXor=>{
+if lkey(x)==lkey(y){
+return(Val.VI(lconst(0)),d)
+}
+let r=self.derived(12,x,y,lconst(0))
+self.fact(lemma_orxor(x,y,r,false),mut st)
+return(Val.VI(r),d)
+}
+_=>{}
+}
 }
 _=>{}
 }
@@ -2098,6 +2263,22 @@ some(if a<0{-a}else{a})
 5=>some(if b<a{b}else{a})
 6=>some(if a<b{b}else{a})
 7=>some(if a<b{b}else if a>c{c}else{a})
+8=>some(a>>b)
+9=>some(a&((1<<b)-1))
+10=>some(a&b)
+11=>some(a|b)
+12=>some(a^b)
+13=>{
+let w=if c<0{-c}else{c}
+var t=a<<b
+if w<64{
+t=t&((1<<w)-1)
+if c<0 and t>=(1<<(w-1)){
+t=t-(1<<w)
+}
+}
+some(t)
+}
 _=>none
 }
 }

@@ -1414,3 +1414,171 @@ fn fine(x: Int) -> Int\n    requires x > 0\n    requires x < 10\n    ensures |r|
     assert!(vac("alone", "ensures") && vac("pair", "ensures") && vac("alone", "requires"));
     assert!(!vac("fine", "ensures") && !vac("fine", "requires"));
 }
+
+/// 9.303: shifts by a literal, masks and bit tests are linear facts (`siq selfcheck-proofs` has the law of each rule). What follows from them is
+/// proved, what does not (a negative operand, a shift that wraps, a shift past 30) is not, and a counterexample names real operands.
+#[test]
+fn shifts_masks_and_bit_tests_are_linear_facts() {
+    let src = r#"fn shr_floor(x: Int) -> Int
+    ensures |r| r * 8 <= x and r * 8 > x - 8
+{
+    x >> 3
+}
+fn shr_i8(x: I8) -> I8
+    ensures |r| r >= -16 and r <= 15
+{
+    x >> 3
+}
+fn shr_u8(x: U8) -> U8
+    ensures |r| r <= 31
+{
+    x >> 3
+}
+fn mask_range(x: Int) -> Int
+    ensures |r| r >= 0 and r <= 7
+{
+    x & 7
+}
+fn mask_wrong(x: Int) -> Int
+    ensures |r| r < 7
+{
+    x & 7
+}
+fn mask_le_x_unbounded(x: Int) -> Int
+    ensures |r| r <= x
+{
+    x & 7
+}
+fn mask_le_x(x: Int) -> Int
+    requires x >= 0
+    ensures |r| r <= x
+{
+    x & 7
+}
+fn mask_negative(x: Int) -> Int
+    requires x < 0
+    ensures |r| r == x % 8 + 8
+{
+    x & 7
+}
+fn shl_exact(x: Int) -> Int
+    requires x >= 0 and x < 1000
+    ensures |r| r == 4 * x
+{
+    x << 2
+}
+fn shl_unbounded(x: Int) -> Int
+    ensures |r| r == 4 * x
+{
+    x << 2
+}
+fn shl_i8_wraps(x: I8) -> I8
+    ensures |r| r == 2 * x
+{
+    x << 1
+}
+fn shl_i8_fits(x: I8) -> I8
+    requires x >= -50 and x <= 50
+    ensures |r| r == 2 * x
+{
+    x << 1
+}
+fn shl_u8(x: U8) -> U8
+    requires x < 16
+    ensures |r| r == x * 16
+{
+    x << 4
+}
+fn xor_self(x: Int) -> Int
+    ensures |r| r == 0
+{
+    x ^ x
+}
+fn and_self(x: Int) -> Int
+    ensures |r| r == x
+{
+    x & x
+}
+fn and_le(x: Int, m: Int) -> Int
+    requires x >= 0 and m >= 0
+    ensures |r| r <= x and r <= m and r >= 0
+{
+    x & m
+}
+fn and_le_wrong(x: Int, m: Int) -> Int
+    ensures |r| r <= x
+{
+    x & m
+}
+fn or_bounds(x: Int, m: Int) -> Int
+    requires x >= 0 and m >= 0 and x < 1000 and m < 1000
+    ensures |r| r >= x and r >= m and r <= x + m
+{
+    x | m
+}
+fn or_wrong(x: Int, m: Int) -> Int
+    requires x >= 0 and m >= 0 and x < 1000 and m < 1000
+    ensures |r| r < x + m
+{
+    x | m
+}
+fn xor_bounds(x: Int, m: Int) -> Int
+    requires x >= 0 and m >= 0 and x < 1000 and m < 1000
+    ensures |r| r >= 0 and r <= x + m
+{
+    x ^ m
+}
+fn shift_big(x: Int) -> Int
+    ensures |r| r >= 0
+{
+    x >> 40
+}
+fn index_mask(i: Int) -> Int
+    requires i >= 0 and i < 100
+    ensures |r| r < 8
+{
+    i & 7
+}
+fn index_shr(i: Int) -> Int
+    requires i >= 0 and i < 128
+    ensures |r| r < 16
+{
+    i >> 3
+}
+"#;
+    let (vs, errs) = verdicts(src);
+    let table: &[(&str, &str)] = &[
+        ("shr_floor", "runtime"),
+        ("shr_i8", "proved"),
+        ("shr_u8", "proved"),
+        ("mask_range", "proved"),
+        ("mask_wrong", "disproved"),
+        ("mask_le_x_unbounded", "disproved"),
+        ("mask_le_x", "proved"),
+        ("mask_negative", "disproved"),
+        ("shl_exact", "proved"),
+        ("shl_unbounded", "runtime"),
+        ("shl_i8_wraps", "disproved"),
+        ("shl_i8_fits", "proved"),
+        ("shl_u8", "proved"),
+        ("xor_self", "proved"),
+        ("and_self", "proved"),
+        ("and_le", "proved"),
+        ("and_le_wrong", "disproved"),
+        ("or_bounds", "proved"),
+        ("or_wrong", "disproved"),
+        ("xor_bounds", "proved"),
+        ("shift_big", "runtime"),
+        ("index_mask", "proved"),
+        ("index_shr", "proved"),
+    ];
+    for (f, want) in table {
+        assert_eq!(status(&vs, f, "ensures", 1), *want, "{f}: {vs:?}");
+    }
+    // every disproved one is reported as E0518, and nothing else is an error
+    assert_eq!(errs.len(), table.iter().filter(|(_, w)| *w == "disproved").count(), "{errs:?}");
+    let why = |f: &str| vs.iter().find(|v| v.f == f && v.kind == "ensures").map(|v| v.why.clone()).unwrap();
+    assert!(why("mask_wrong").contains("x = -1"), "{}", why("mask_wrong"));
+    assert!(why("shl_i8_wraps").contains("x = 100"), "{}", why("shl_i8_wraps"));
+    assert!(why("and_le_wrong").contains("x = -1"), "{}", why("and_le_wrong"));
+}

@@ -49,6 +49,20 @@ MUTANTS = {
                  [("let below=mk_le(ladd(lsub(x,lo),lconst(1)))", "let below=mk_le(lsub(x,lo))")]),
     "range-01": ("the greatest value of an 8-bit type is one more",
                  [("some(r)=>fand(mk_le(lsub(l,lconst(r.1))),mk_le(lsub(lconst(r.0),l)))", "some(r)=>fand(mk_le(lsub(l,lconst(r.1+1))),mk_le(lsub(lconst(r.0),l)))")]),
+    "shr-01": ("the remainder of a shift may be 2^j, not 2^j - 1",
+               [("fand(mk_eq(lsub(x,ladd(lscale(lvar(q),p),lvar(rv)))),fand(mk_le(lscale(lvar(rv),-1)),mk_le(lsub(lvar(rv),lconst(p-1)))))", "fand(mk_eq(lsub(x,ladd(lscale(lvar(q),p),lvar(rv)))),fand(mk_le(lscale(lvar(rv),-1)),mk_le(lsub(lvar(rv),lconst(p)))))")]),
+    "shr-02": ("the equation of a shift is `x == 2^j * q - r`",
+               [("mk_eq(lsub(x,ladd(lscale(lvar(q),p),lvar(rv))))", "mk_eq(lsub(x,lsub(lscale(lvar(q),p),lvar(rv))))")]),
+    "and-01": ("`x & y` with y == -1 is bounded by y",
+               [("fand(forr(mk_le(ladd(y,lconst(1))),ry)", "fand(forr(mk_le(ladd(y,lconst(2))),ry)")]),
+    "or-01": ("`x | y` is not bounded below by y",
+              [("fand(sum,fand(mk_le(lsub(x,r)),mk_le(lsub(y,r))))", "fand(sum,mk_le(lsub(x,r)))")]),
+    "xor-01": ("`x ^ y` may be x + y + 1",
+               [("let sum=mk_le(lsub(r,ladd(x,y)))", "let sum=mk_le(lsub(r,ladd(ladd(x,y),lconst(1))))")]),
+    "shl-01": ("`x << j` is x * 2^j where it does not fit",
+               [("forr(fneg(range_f(prod,k)),mk_eq(lsub(r,prod)))", "forr(range_f(prod,k),mk_eq(lsub(r,prod)))")]),
+    "shl-02": ("`x << j` is not kept in its type",
+               [("fand(range_f(r,k),forr(fneg(range_f(prod,k))", "fand(F.FTrue,forr(fneg(range_f(prod,k))")]),
 }
 
 
