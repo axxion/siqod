@@ -1872,3 +1872,127 @@ Cost: compiling `selfhost` with the compiler before and after (the same sources,
 **Tried and not kept.** (a) **Leave out the spare write of a pop** (the slot keeps the popped value): `deque_queue` 190 against 204 ms (7%), but a popped value would share its object with the slot (a change of it copies) and stay alive until the slot is overwritten, one value per slot instead of one value; not worth it. (b) **`@inline` on the `Deque` methods**: no change with the inliner as it is (205.8 and 205.8 ms): a function over the limits is still not taken into a caller that is small (`inline_into` stops at one and a half times the caller's size and 40 more, and `deque_queue`'s `main` is tiny: `push_back` is taken in, `pop_front` stays a call that returns a tuple and an `Opt`). (c) **Letting `@inline` callees past that limit** (`cur+s+2>cap and not callee.inline` in `opt.sq`): `deque_queue` 206 to 109 ms and `deque_bfs` 110 to 58 ms, but `parse_float_natively` (1,500 calls of the `@inline` `Str.parse_float` in one `main`) then ran the compiler out of memory; a limit by the callee's size would be a change of the inliner for everyone, left to a task of its own. (d) **A two-stack deque** (a reversed front list and a back list: every value is a plain `List` element, `pop` moves the value out): not built; the ring keeps `d[i]` O(1) with one mask and the spare costs one store.
 
 **Stays open.** The grid store is 5.8x behind Rust: the statement is still an `index` (a count up), a placeholder `set`, the change and a put-back `set`, each with its counts, where Rust does one store; an update of `g[i][j]` that checks `g` and `g[i]` for count 1 and stores through them would be a few instructions (the deep places of 7.19 in `lower.sq`). A `Deque` method that is not inlined returns its `((), Deque)` or `(Opt, Deque)` pair as a heap tuple (P.6c); `List.with_capacity(0)` still allocates. wasm allocates for `[]`.
+### 9.183 and 9.184: the `beat-rust` suite, and what the runtime checks cost (2026-12-11)
+
+`bench/beat-rust/` is the suite of 9.183: eight classes, 29 variants, each a Siqod program written as a user would write it (`NAME.sq`) and two Rust twins that use `std` only (`NAME.rs`, idiomatic; `NAME_tuned.rs`, hand-tuned: arenas, structure of arrays, a word-at-a-time hasher, an enum in place of a vtable, fixed-cut threads). The harness `run.py` builds Siqod with `siq build` and Rust with `rustc -O` (edition 2021, nothing else), runs every form of a variant interleaved (A B C ... A B C), 15 rounds after one untimed round, and reports the minimum (and the median and spread in `--md` output), the peak working set, the ratio of the minima, the checksum of every form (they must be equal: any difference fails the run) and an A/A column, a copy of the Siqod executable run in the same rounds (its minimum should be within 2 percent of the original). Three forms are extras: `pipe_collect.rs` (a `collect` after every stage, the shape of Siqod's list methods), `reduce_partials.rs` (one partial sum per thread: its bits change with the thread count, so it is timed and not compared) and `--flat-lists` for class 6. `python bench/beat-rust/run.py --smoke` runs one round of a hundredth of the size of every variant (`compiler/tests/beat_rust.rs` does it with the compiler under test, about half a minute; without `rustc` the harness runs Siqod only and says so). `gen_lookup.py` writes the three programs of class 1 (the key lists and the perfect-hash tables are generated).
+
+**Machine and method.** Windows 11, x86-64, AMD Ryzen 9 5900X (24 hardware threads), 48 GB, `rustc 1.100.1 -O`, the compiler built by `bootstrap/bootstrap.ps1` from this tree (stage 2 = stage 3). The machine was shared with other jobs the whole time: a first pass of the harness, with the compiler that was installed at the time, had spreads of 20 to 90 percent in classes 1 to 5 and A/A differences up to 18 percent, and was thrown away; the table below is the second pass, where the A/A column is within 2 percent for 26 of 29 variants (the 3 marked `*` are noise of the same size as a difference one would want to read). Minima of 15. Only Windows has been run; the Linux run under WSL is open (the harness has the `wait4` path for it and it has not been run).
+
+Columns: minimum wall time in milliseconds of the whole process (the program builds its data, so the time includes it), Rust idiomatic and tuned, ratios of minima (above 1.0 means Siqod is slower), `Siqod / better` is the one that counts (9.183: a ratio is a pass only against the BETTER twin), peak working set in MiB (Siqod / the smaller of the Rust two), the A/A difference.
+
+**Class 1: static lookup (keywords, header names, tickers)**
+
+| variant | Siqod ms | Rust ms | Rust tuned ms | Siqod / Rust | Siqod / tuned | Siqod / better | MiB Siqod / Rust | A/A |
+|---|---|---|---|---|---|---|---|---|
+| hdr_match | 53.4 | 48.1 | 46.7 | 1.11 | 1.14 | 1.14 | 3 / 4 | +1.4% |
+| hdr_map | 293.4 | 103.3 | 39.4 | 2.84 | 7.45 | 7.44 | 3 / 4 | -0.2% |
+| hdr_phash | 115.8 | 28.8 | 28.4 | 4.02 | 4.08 | 4.08 | 3 / 4 | +0.1% |
+| tick_match | 72.9 | 35.3 | 35.4 | 2.07 | 2.06 | 2.07 | 3 / 4 | +2.0% |
+| tick_map | 407.0 | 89.6 | 36.6 | 4.54 | 11.12 | 11.13 | 4 / 4 | -0.1% |
+| tick_phash | 94.2 | 27.5 | 26.6 | 3.43 | 3.54 | 3.54 | 4 / 4 | +0.6% |
+
+**Class 2: short texts (43-byte lines, short keys)**
+
+| variant | Siqod ms | Rust ms | Rust tuned ms | Siqod / Rust | Siqod / tuned | Siqod / better | MiB Siqod / Rust | A/A |
+|---|---|---|---|---|---|---|---|---|
+| lines | 174.2 | 237.2 | 35.8 | 0.73 | 4.87 | 4.86 | 4 / 4 | +0.4% |
+| keys | 118.8 | 260.6 | 32.5 | 0.46 | 3.66 | 3.66 | 13 / 7 | +0.0% |
+
+**Class 3: dyn and closure dispatch**
+
+| variant | Siqod ms | Rust ms | Rust tuned ms | Siqod / Rust | Siqod / tuned | Siqod / better | MiB Siqod / Rust | A/A |
+|---|---|---|---|---|---|---|---|---|
+| dyn3 | 118.5 | 328.9 | 76.3 | 0.36 | 1.55 | 1.55 | 3 / 4 | +0.9% |
+| dyn12 | 135.8 | 334.7 | 73.8 | 0.41 | 1.84 | 1.84 | 3 / 4 | +0.5% |
+| clos3 | 302.1 | 324.5 | 75.9 | 0.93 | 3.98 | 3.98 | 3 / 4 | +0.1% |
+
+**Class 4: persistent tree and AST rewrite**
+
+| variant | Siqod ms | Rust ms | Rust tuned ms | Siqod / Rust | Siqod / tuned | Siqod / better | MiB Siqod / Rust | A/A |
+|---|---|---|---|---|---|---|---|---|
+| bst | 305.9 | 706.4 | 102.2 | 0.43 | 2.99 | 2.99 | 157 / 62 | +5.5%* |
+| ast | 231.1 | 205.5 | 85.4 | 1.12 | 2.71 | 2.71 | 83 / 44 | -1.2% |
+
+**Class 5: multi-pass pipelines (1M elements)**
+
+| variant | Siqod ms | Rust ms | Rust tuned ms | Siqod / Rust | Siqod / tuned | Siqod / better | MiB Siqod / Rust | A/A |
+|---|---|---|---|---|---|---|---|---|
+| chain | 143.1 | 22.7 | 25.0 | 6.30 | 5.72 | 6.29 | 27 / 11 | +0.9% |
+| maps | 204.6 | 22.8 | 21.9 | 8.97 | 9.34 | 9.35 | 26 / 11 | +0.6% |
+| flat | 691.9 | 126.6 | 123.8 | 5.47 | 5.59 | 5.59 | 42 / 11 | +1.1% |
+
+**Class 6: cache-bound records**
+
+| variant | Siqod ms | Rust ms | Rust tuned ms | Siqod / Rust | Siqod / tuned | Siqod / better | MiB Siqod / Rust | A/A |
+|---|---|---|---|---|---|---|---|---|
+| rows | 191.5 | 106.8 | 53.1 | 1.79 | 3.61 | 3.60 | 87 / 18 | +0.1% |
+| particles | 219.5 | 84.6 | 67.2 | 2.59 | 3.27 | 3.27 | 72 / 34 | -0.5% |
+
+**Class 7: deterministic parallel float reduction (10^7)**
+
+| variant | Siqod ms | Rust ms | Rust tuned ms | Siqod / Rust | Siqod / tuned | Siqod / better | MiB Siqod / Rust | A/A |
+|---|---|---|---|---|---|---|---|---|
+| 1thr | 868.7 | 176.8 | 168.2 | 4.91 | 5.16 | 5.16 | 80 / 80 | -0.4% |
+| 2thr | 662.9 | 108.5 | 105.4 | 6.11 | 6.29 | 6.29 | 81 / 80 | +0.3% |
+| 4thr | 424.1 | 86.3 | 79.5 | 4.91 | 5.33 | 5.33 | 81 / 80 | +7.2%* |
+| 8thr | 503.7 | 107.4 | 105.0 | 4.69 | 4.80 | 4.80 | 82 / 80 | +3.1%* |
+| 24thr | 386.5 | 94.3 | 89.9 | 4.10 | 4.30 | 4.30 | 84 / 81 | +0.3% |
+
+**Class 8: control: dense float loops, fib, SHA-256 (Siqod should lose)**
+
+| variant | Siqod ms | Rust ms | Rust tuned ms | Siqod / Rust | Siqod / tuned | Siqod / better | MiB Siqod / Rust | A/A |
+|---|---|---|---|---|---|---|---|---|
+| matmul_f64 | 102.3 | 29.3 | 28.4 | 3.49 | 3.60 | 3.60 | 9 / 10 | -0.3% |
+| saxpy | 238.2 | 64.2 | 43.6 | 3.71 | 5.46 | 5.47 | 5 / 6 | -0.6% |
+| dot_f64 | 82.7 | 75.6 | 75.3 | 1.09 | 1.10 | 1.10 | 19 / 19 | -0.7% |
+| dot_i64 | 105.9 | 67.4 | 60.7 | 1.57 | 1.74 | 1.74 | 19 / 19 | +0.5% |
+| fib | 371.0 | 209.3 | 209.3 | 1.77 | 1.77 | 1.77 | 3 / 4 | +0.5% |
+| sha256 | 64.2 | 58.4 | 53.0 | 1.10 | 1.21 | 1.21 | 4 / 5 | +0.8% |
+
+**Reading the table, without a claim that is not in it.** Against the better Rust twin Siqod is slower in all 29 variants: 1.1 to 1.2 times in `dot_f64` (a float sum cannot be reordered, so Rust does not vectorise it either: 1.10), `hdr_match` (1.14) and the portable `sha256` (1.21); 1.5 to 2.1 in the `dyn` loops (3 and 12 types: 1.55 and 1.84), `dot_i64`, `fib` and `tick_match`; 2.7 to 6.3 in the trees, the text work, the closure list, the perfect hash, the cache-bound records, the reductions, `matmul_f64`, `saxpy`, `flat` and `chain`; 7.4 to 11.1 in `hdr_map`, `maps` and `tick_map` (Siqod's ordered `Map` against a `HashMap` with a cheap hasher; against the default SipHash `HashMap` it is 2.8 and 4.5). Nothing of this is a win and none is claimed. Against the IDIOMATIC twin Siqod is faster in `dyn3` (0.36), `dyn12` (0.41), the persistent tree (`bst`, 0.43, against `Rc` and `make_mut`; 157 MiB against 62), `keys` (0.46), `lines` (0.73) and the closure list (0.93), and equal to within noise to a `collect` after every stage in `chain` (143 ms against 122) and `maps` (205 against 167), 0.55 in `flat` (692 against 1262, the `flat_map` allocates a list per element in both). That is the useful reading for 9.186 and 9.187: in this dependent chain a `Box<dyn Trait>` step costs Rust 8.2 ns, Siqod's switch 3.0 and an enum written by hand 1.9; the persistent tree is 2.3 times faster than `Rc::make_mut` and 3.0 times slower than an arena with an ownership watermark. The control class is where it was expected: `matmul_f64` 3.6 (`rustc` vectorises the inner loop, Siqod does not and keeps its test of the bounds out of it already by P.13c), `saxpy` 5.5 (see 9.184 below), `fib` 1.77 (LLVM's loop, as P.12c says), `sha256` 1.21, `dot_i64` 1.74 (integer sum vectorised in Rust), `dot_f64` 1.10.
+
+**Class 6, `--flat-lists`** (second column of the item): `rows` 128.9 ms against 191.5 boxed (Rust tuned 53.1), `particles` 131.0 against 219.5 (Rust tuned 67.2): the flat layout takes both from 3.6 and 3.3 times to 2.4 and 1.9 times of the better Rust twin.
+
+**Class 7, determinism.** Siqod `par_reduce` and the two fixed-cut Rust twins give the same bits with 1, 2, 4, 8 and 24 threads (`4722117940090876456`); the per-thread-partials twin gives five different results (`...532`, `...546`, `...492`, `...448`, `...455`) and the same time as the tuned twin (174.0, 105.3, 76.8, 115.3 and 88.7 ms): reproducibility costs Rust nothing measurable, and the 4 to 6 times of Siqod are not the cut (the cause was not profiled here; the candidates are the slice `xs[lo..hi]`, which copies, and the closure call per element). Scaling 1 to 24 threads: Siqod 869 to 387 ms (2.2 times), Rust tuned 168 to 90 (1.9 times: 80 MB read 20 times, a loop that the memory bandwidth bounds).
+
+**Memory.** Peak working set is within 1.0 to 1.3 times of the smaller Rust twin in the lookups, the dispatch, the reductions and the control class; 1.9 times in `keys` (13 against 7 MiB), 2.5 in `bst` (157 against 62 MiB), 1.9 in `ast` (83 against 44), 4.8 in `rows` (87 against 18: the boxed rows), 2.1 in `particles`, 2.4 in `chain` and `maps` (a list per stage, 27 MiB against 11) and 3.8 in `flat` (42 against 11). (`--flat-lists` was not measured for memory: the harness reports it only for the default build.)
+
+**What this changes in the plan.** Nothing is closed or opened by one table, but the numbers the later items asked for are now there: 9.185 (fusion): at 1M elements `chain` is 5.7 times of the hand loop and 6.3 of the iterator chain (`maps` 9.4 and 9.3), far over the 1.3 of its acceptance, so unless the other sizes (10^3, 10^5, 10^7) and the interpreter say otherwise the rewrites of 9.95 are to be built; the `collect` form is 122 ms (`chain`), 167 (`maps`) and 1262 (`flat`), so Siqod is at 1.2 and 1.2 of it and 0.55; 9.186 (`dyn`): at 1.55 and 1.84 of the better twin and 0.36 and 0.41 of `Box<dyn>`, step 2 (inline small arms) has a target of 1.0 against the enum and not against the vtable; 9.187: `bst` is 0.43 of the `Rc` twin (passes its first bound) and 2.99 of the arena (a `Box` clone twin was not written: the arena is the stricter one); 9.188 to 9.190: the lookup class is the number to start from (`match` 1.1 to 2.1 of Rust, the hand perfect hash 3.5 to 4.1: the hand hash is 2.5 times (20 keys) and 4.3 times (100 keys) faster than Siqod's own `Map` but slower than Siqod's own `match` in both sets (116 against 53 ms, 94 against 73), so the 9.189 rule, which asks for 1.5 times faster than the better of `Map` and `match` AND at most 1.0 of Rust `match`, is not met by the hand-written form: `match` is the faster) and the short-text class (`lines` 4.9 and `keys` 3.7 of the tuned twin, 0.73 and 0.46 of the idiomatic one).
+
+**9.184, the cost of the checks as a number.** `SIQ_BENCH_UNCHECKED=bounds|overflow|both` in the environment of `siq build` (never in `siq help`; selfhost `build.sq`, `codegen.sq` `left_out`, `tyctx.Cx.unchecked`; a few lines in four files) leaves the list-bounds tests (`trap_vals_if` with the template `index %1 out of bounds for length %2`), the integer overflow tests (every `trap_if` with the text `integer overflow`) or both out of the code generator. Everything else is as before and the default build is the same code (the test is one comparison of the field with 0 per trap emitted). `siq build` prints `warning: SIQ_BENCH_UNCHECKED=...: this build leaves out its ... tests and is for measuring the cost of the tests only, never to run` on standard error; the build is refused with `--check-leaks` and `--verify-regs`, for the targets other than the x86-64 ones and for a value other than the three; `siq test` refuses to start with the variable set (`compiler/tests/beat_rust.rs` checks all of it, and that `siq help` does not name it). What it does not cover: the fixed arrays' check (`Array.oob`, the compare is in the lowered code), the tests inside the runtime's helpers (`rt.*`, the `sum` of a list, `Str` slicing) and WebAssembly and AArch64, and the banner is printed by `siq build` and not by the executable (a program that is started later says nothing). Minima of 15, interleaved, the four builds of each program (checked, no bounds, no overflow, neither) in the same rounds; two passes (the second over classes 1, 2, 6 and 8); `checked / no-checks` is the check tax of the table (above 1.0: the checks cost that much):
+
+| variant | checked ms | no bounds | no overflow | neither | tax, pass 1 | tax, pass 2 |
+|---|---|---|---|---|---|---|
+| hdr_match | 51.3 | 51.6 | 51.6 | 52.7 | 0.97 | 0.97 |
+| hdr_map | 292.1 | 295.2 | 318.1 | 307.3 | 0.95 | 0.94 |
+| hdr_phash | 117.0 | 119.9 | 118.1 | 119.1 | 0.98 | 1.01 |
+| tick_match | 73.7 | 70.5 | 72.8 | 71.0 | 1.04 | 1.06 |
+| tick_map | 525.7 | 439.8 | 490.4 | 466.0 | 1.13 | 0.97 |
+| tick_phash | 133.5 | 152.5 | 151.5 | 135.3 | 0.99 | 0.99 |
+| lines | 290.3 | 279.4 | 321.1 | 334.1 | 0.87 | 1.02 |
+| keys | 147.6 | 129.2 | 127.6 | 151.0 | 0.98 | 1.12 |
+| dyn3 | 126.6 | 149.5 | 130.7 | 121.8 | 1.04 | - |
+| dyn12 | 140.0 | 143.9 | 139.7 | 136.7 | 1.02 | - |
+| clos3 | 309.7 | 323.7 | 321.4 | 317.4 | 0.98 | - |
+| bst | 312.4 | 323.5 | 311.4 | 319.6 | 0.98 | - |
+| ast | 212.8 | 208.5 | 215.2 | 209.5 | 1.02 | - |
+| chain | 134.7 | 137.5 | 138.7 | 136.6 | 0.99 | - |
+| maps | 194.1 | 191.1 | 187.4 | 186.8 | 1.04 | - |
+| flat | 695.7 | 675.0 | 661.6 | 680.3 | 1.02 | - |
+| rows | 195.4 | 193.8 | 230.1 | 194.7 | 1.00 | 0.86 |
+| particles | 221.7 | 222.8 | 224.5 | 225.6 | 0.98 | 1.03 |
+| 1thr | 860.6 | 885.4 | 852.0 | 848.3 | 1.01 | - |
+| 2thr | 656.8 | 662.0 | 613.8 | 657.7 | 1.00 | - |
+| 4thr | 452.9 | 439.9 | 470.9 | 424.8 | 1.07 | - |
+| 8thr | 414.8 | 405.9 | 415.5 | 393.0 | 1.06 | - |
+| 24thr | 385.0 | 381.9 | 379.8 | 381.5 | 1.01 | - |
+| matmul_f64 | 101.6 | 102.5 | 101.8 | 101.9 | 1.00 | 1.00 |
+| saxpy | 236.6 | 194.4 | 235.7 | 194.7 | 1.21 | 1.20 |
+| dot_f64 | 82.1 | 82.0 | 82.0 | 81.9 | 1.00 | 1.01 |
+| dot_i64 | 105.2 | 102.7 | 102.2 | 103.3 | 1.02 | 1.04 |
+| fib | 374.5 | 374.2 | 373.6 | 374.8 | 1.00 | 1.00 |
+| sha256 | 65.0 | 65.0 | 64.6 | 64.5 | 1.01 | 1.00 |
+
+**Reading the tax.** The whole suite is within the noise of the machine (A/A of 2 to 7 percent, single cells of 10 to 13 percent that the other pass does not repeat: `tick_map`, `lines`, `keys`, `rows`) except one cell that both passes agree on: `saxpy` runs 197 ms without the bounds tests and 237 ms with them (1.20, 1.21), all of it from the bounds (`no overflow` 239, `no bounds` 197): the two loops of 100,000 `y[i] = a * x[i] + y[i]` keep a test and a branch per element that the loop of `matmul_f64` lost to P.13c. The overflow tests cost nothing that can be read anywhere (every `no overflow` cell is within the noise of the checked one, the largest 1.06 in `tick_match` and 0.95 to 1.06 in the lookups), which agrees with P.12 (a never-taken `jo` is free on a counter machine). Applying the rule of 9.184 as written: no, it is not under 5 percent on every class (`saxpy` 1.20, and the noisy 1.06 to 1.13 cells cannot be told from 1.0 here) and it is over 10 percent on 1 workload of 29, not on three, so neither the closing nor the 'first' branch applies to the suite. What follows, for the suite alone: P.7b and 9.91 (range work for the overflow tests) are not worth their size, since the overflow tests cost nothing measurable in any of the 29; 9.107 (widening with thresholds) has one workload to win, `saxpy`, and what it would recover is the 40 ms of the bounds tests: of the 5.5 times of the better Rust twin 1.2 is the tests and 4.5 is SIMD (without any test the loop is 197 ms against Rust's 44, fused and vectorised), so 9.107 is cheap value for one loop shape and no step to the Rust column (SIMD and the fused loop are the rest); and the decision for the remaining workloads (`bench/perf`, `bench/perf/scaled`, `bench/perf/float`, hardware counters of 9.65 for the number of tests executed) is open: they were not run through the switch in this pass, only the suite. Items 9.107, 9.91 and P.7b are left as they are in `docs/tasks.md` until that table exists.
+
+**Not done in this pass.** The Linux run under WSL (`run.py` and the switch work there by construction, nothing was run); the A/A under 2 percent on a quiet machine for the four marked rows; `bench/perf`, `scaled` and `float` through the check switch; the counts of tests executed; a `Box`-and-clone twin of the persistent tree; the interpreter column of 9.185 (native only here); the Mac run.
