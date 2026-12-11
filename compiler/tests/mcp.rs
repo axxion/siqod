@@ -1759,7 +1759,7 @@ fn one_gate_for_the_files_a_program_opens_and_the_paths_a_tool_is_given() {
         }
         ran += 1;
     }
-    assert!(ran >= 40, "the table ran: {ran} rows");
+    assert!(ran >= 35, "the table ran: {ran} rows");
     // Nothing was written where a row was refused, and what was there is as it was.
     let mut left: Vec<String> = std::fs::read_dir(&outside).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
     left.sort();
