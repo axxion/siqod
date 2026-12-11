@@ -30,7 +30,7 @@ EXT = ".exe" if os.name == "nt" else ""
 THREADS = (1, 2, 4, 8, 24)
 UNCHECKED_NAMES = {"bounds": "no-bounds", "overflow": "no-overflow", "both": "no-checks"}
 CLASSES = [
-    (1, "static lookup (keywords, header names, tickers)",
+    (1, "static lookup (header names, tickers)",
      [(f"{k}_{m}", "lookup", [f"{k}_{m}"], {}) for k in ("hdr", "tick") for m in ("match", "map", "phash")], False, []),
     (2, "short texts (43-byte lines, short keys)",
      [("lines", "text", ["lines"], {}), ("keys", "text", ["keys"], {})], False, []),
@@ -54,7 +54,9 @@ CLASSES = [
 def peak_mib(p, ru=None):
     """Peak working set of a finished child in MiB, if the platform can say (else 0)."""
     if os.name != "nt":
-        return (ru.ru_maxrss / 1024.0) if ru is not None else 0.0
+        # ru_maxrss is in kilobytes on Linux and in bytes on macOS; a forked child inherits the harness's own image, so
+        # the figure has a floor of about 14 MiB.
+        return (ru.ru_maxrss / (1048576.0 if sys.platform == "darwin" else 1024.0)) if ru is not None else 0.0
     import ctypes
     from ctypes import wintypes
 

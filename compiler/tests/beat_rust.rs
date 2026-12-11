@@ -57,6 +57,13 @@ fn the_unchecked_switch_warns_and_is_refused_where_tests_run() {
         let o = common::siq_in_env(&dir, &["build", "p.sq", "-o", ex, "--check-leaks"], "SIQ_BENCH_UNCHECKED", std::ffi::OsStr::new("both"));
         assert_ne!(o.status, 0, "{}", o.stderr);
         assert!(o.stderr.contains("refused"), "{}", o.stderr);
+        let o = common::siq_in_env(&dir, &["build", "p.sq", "-o", ex, "--verify"], "SIQ_BENCH_UNCHECKED", std::ffi::OsStr::new("both"));
+        assert_ne!(o.status, 0, "{}", o.stderr);
+        assert!(o.stderr.contains("--verify"), "{}", o.stderr);
+        let wasm = dir.join("p.wasm");
+        let o = common::siq_in_env(&dir, &["build", "p.sq", "-o", wasm.to_str().unwrap(), "--target", "wasm"], "SIQ_BENCH_UNCHECKED", std::ffi::OsStr::new("both"));
+        assert_ne!(o.status, 0, "a target without the switch must refuse it, not ignore it: {}", o.stderr);
+        assert!(!wasm.exists());
         let o = common::siq_in_env(&dir, &["build", "p.sq", "-o", ex], "SIQ_BENCH_UNCHECKED", std::ffi::OsStr::new("nonsense"));
         assert_ne!(o.status, 0, "{}", o.stderr);
         let o = common::siq_in_env(&dir, &["test", "p.sq"], "SIQ_BENCH_UNCHECKED", std::ffi::OsStr::new("both"));
