@@ -2104,3 +2104,23 @@ passes that change nothing, instructions retired (Linux, 9.65), a table of alloc
 of the 27 MB file (0.4 to 4 s by what the disk and the scanner of the system do). The three rows after the front end (`after lowering`, `after front end`,
 `render warnings`) are 0.1 s together: the release of the checker's state is not what that time was. Left on the list: `optimize` 3.5 s, `typeck` 1.9 s,
 `emit` 1.5 s, `coroutines` 1.4 s (9.335), `lower` 1.3 s, library link 1.1 s (9.336).
+
+
+### 9.378 and 9.379: host to card transfers, and lighting a G-buffer that stays on the card (2026-12-11)
+
+**Question.** A game that draws its G-buffer with `std.vulkan` read it back (`read_image`) and lit it on the host, and lit it on the card only from planes uploaded each frame. `read_image` of 960 by 540 took 300 ms (2 MiB) and 1.2 s at 1080p; `write_image` 3 to 41 ms.
+
+**Where the time went** (GTX 1050 Ti, Windows, driver 581.57; `std.time` around the steps in a copy of the library): the loop over the mapped bytes was all of it. Creating a 2 MiB buffer 5 us, destroying it 1 us, an empty submission and fence wait 190 to 260 us, the copy command and its wait 0.3 ms. A write into write-combined staging memory was 3 ms against 1 ms into cached memory.
+
+| Step (2 MiB unless said) | Before | After |
+|---|---|---|
+| `read_image` `Rgba8` 960x540 | 300 ms | 1.4 ms |
+| `read_image` `Depth32F` 960x540 | 300 ms | 1.2 ms |
+| `write_image` `Rgba8` 960x540 | 3 to 10 ms | 0.65 ms |
+| `read_image` `Rgba8` 1920x1080 (8 MiB) | 1197 ms | 5.0 ms |
+| `read_image` `Depth32F` 1920x1080 | 1219 ms | 4.6 ms |
+| `write_image` `Rgba8` 1920x1080 | 11.3 ms | 3.2 ms |
+
+Best of 5 to 8 runs in one process; the machine is shared with other work, single runs vary by 30 percent. Loops tried on plain memory for the readback (2 MiB, `Buf[U8]` result): a byte at a time 1.6 ms, eight stores a word 1.6 ms, `Buf[U32]` filled in 0.7 ms but its `to_bytes` 2.5 ms, one `Buf[U64]` of the whole frame plus a second buffer 2.3 ms in place (page faults of 4 MiB of fresh memory), a 1 KiB scratch plus `store16` 1.5 ms: the last is used. A block copy intrinsic would leave only the bus and the allocation (item 9.380).
+
+**`render_images`** (1920 by 1080, best of 30 frames, each waits for the card): noon without shadows 2.1 ms, with shadows 5.5 ms, night with two lamps 5.5 ms, from four images on the card; the same frames with `upload` of the planes (8 MiB written each frame) and `render` 12.0, 13.4 and 13.5 ms. The bytes are equal on 28 scenes.

@@ -67,7 +67,14 @@ fn the_light_shader_agrees_on_the_cpu_path_gpu_soft_and_a_vulkan_device() {
     } else {
         assert!(!out.contains("VUID-") && !out.contains("Validation Error") && !out.contains("Validation Warning"), "the validation layer says: {out}");
         assert!(out.ends_with("lightgpu ok\n"), "{out}");
-        eprintln!("{}", out.lines().filter(|l| l.starts_with("device: ") || l.starts_with("vulkan vs soft") || l.starts_with("1280x720")).collect::<Vec<_>>().join("\n"));
+        // C38: a G-buffer that is in images on the card is lit with no copy through the host, byte for byte as `upload` + `render` do (the depth as bytes, as R32F and as Depth32F through a `DepthMap`; a mat image never
+        // written reads as zeros; a wrong size and a wrong format are errors), and the time of a frame of 1920 by 1080 is printed for both paths.
+        assert!(out.lines().any(|l| l.starts_with("render_images: 28 scenes (3 zoomed) byte-identical to upload + render")), "render_images scenes missing: {out}");
+        assert!(out.lines().any(|l| l.starts_with("render_images: depth as R32F (codes) and as Depth32F") && l.contains("0 and 0 bytes differ")), "float depth missing: {out}");
+        assert!(out.lines().any(|l| l == "render_images: a mat image never written reads as zeros: 0 bytes differ"), "blank mat missing: {out}");
+        assert!(out.lines().any(|l| l.starts_with("1920x1080 noon shadows: render_images ")), "1080p time missing: {out}");
+        assert!(out.contains("images ok\n"), "{out}");
+        eprintln!("{}", out.lines().filter(|l| l.starts_with("device: ") || l.starts_with("vulkan vs soft") || l.starts_with("1280x720") || l.starts_with("1920x1080") || l.starts_with("render_images")).collect::<Vec<_>>().join("\n"));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

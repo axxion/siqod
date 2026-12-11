@@ -175,6 +175,10 @@ fn vkc_cmd_blend_constants(f:Ptr[U8],cmd:Ptr[U8],v:Ptr[U8])
 @fnptr
 fn vkc_cmd_copy_buffer(f:Ptr[U8],cmd:Ptr[U8],src:U64,dst:U64,count:U32,regions:Ptr[U8])
 @fnptr
+fn vkc_cmd_clear_color(f:Ptr[U8],cmd:Ptr[U8],image:U64,layout:U32,color:Ptr[U8],count:U32,ranges:Ptr[U8])
+@fnptr
+fn vkc_cmd_clear_depth(f:Ptr[U8],cmd:Ptr[U8],image:U64,layout:U32,value:Ptr[U8],count:U32,ranges:Ptr[U8])
+@fnptr
 fn vkc_cmd_copy_image_to_buffer(f:Ptr[U8],cmd:Ptr[U8],image:U64,layout:U32,buffer:U64,count:U32,regions:Ptr[U8])
 @fnptr
 fn vkc_cmd_barrier(f:Ptr[U8],cmd:Ptr[U8],src_stage:U32,dst_stage:U32,deps:U32,mem_count:U32,mems:Ptr[U8],buf_count:U32,bufs:Ptr[U8],img_count:U32,imgs:Ptr[U8])
@@ -1120,6 +1124,67 @@ unsafe{
 p.offset(at)
 }
 }
+/// The `n` bytes at `p` as `Bytes`. A readback of 2 MiB took 245 ms when it pushed each byte onto a list: here the words are read eight bytes at a time into a `Buf[U64]` and repacked
+/// sixteen bytes at a time (`U8x16`) into a `Buf[U8]`, which `to_bytes` gives without a copy. `p` must be 8-aligned and have the bytes up to the next multiple of 16 (`create_cached` is
+/// asked for such a size); any other pointer, and a target without vector code, takes the byte loop.
+fn host_bytes(p:Ptr[U8],n:Int)->Bytes{
+unsafe{
+if n<=0{
+return Bytes.of([])
+}
+if Int.simd_ok(){
+if (p.addr().to[Int]()&7)==0{
+let q:Ptr[U64]=Ptr.from_addr(p.addr())
+let chunks=(n+15)/16
+// A small scratch buffer that stays in the cache, refilled for each block of 64 chunks (1 KiB), so that only the result is fresh memory.
+var w:Buf[U64]=Buf.new(128)
+var out:Buf[U8]=Buf.new(chunks*16)
+var c0=0
+while c0<chunks{
+let m=if chunks-c0<64{chunks-c0}else{64}
+for i in 0..m*2{
+w[i]=q.offset(c0*2+i).read()
+}
+for c in 0..m{
+out.store16((c0+c)*16,U8x16.load_buf(w,c*2))
+}
+c0+=64
+}
+let all=out.to_bytes()
+return if chunks*16==n{all}else{all.slice(0,n)}
+}
+}
+var b:Buf[U8]=Buf.new(n)
+for i in 0..n{
+b[i]=p.offset(i).read()
+}
+b.to_bytes()
+}
+}
+/// The bytes of `data` written at `p`: sixteen at a time (`U8x16` through a two-word buffer into `U64` stores) where `p` is 8-aligned and vector code exists, the rest a byte tail.
+fn host_write(p:Ptr[U8],data:Bytes)!gpu{
+unsafe{
+let n=data.len()
+var i=0
+if Int.simd_ok(){
+if (p.addr().to[Int]()&7)==0{
+let q:Ptr[U64]=Ptr.from_addr(p.addr())
+let full=n/16
+var w:Buf[U64]=Buf.new(2)
+for k in 0..full{
+w.store16(0,U8x16.load(data,k*16))
+q.offset(k*2).write(w[0])
+q.offset(k*2+1).write(w[1])
+}
+i=full*16
+}
+}
+while i<n{
+p.offset(i).write(data.byte_at(i).to[U8]())
+i+=1
+}
+}
+}
 // The bits of a buffer usage (`gpu.VERTEX` ...) as Vulkan's.
 fn buffer_usage_bits(u:Int)->Int{
 var v=0
@@ -1229,6 +1294,12 @@ view:U64
 mem:vulkan.Alloc
 aspect:Int
 layout:Shared[Int]
+}
+impl vulkan.Image{
+/// Whether `other` is this very image (a copy of the value is: the handle is the identity).
+pub fn same(self,other:vulkan.Image)->Bool{
+self.handle==other.handle
+}
 }
 /// A render pipeline as data over SPIR-V (`siq shader`: one module per entry point, entry `main`; locations as `std.gpu` numbers them): the analogue of `gpu.RenderPipelineDesc`.
 pub struct PipelineDesc{
@@ -1448,6 +1519,16 @@ used+=b.size-free
 }
 /// A buffer of `size` bytes (`host`: visible to the CPU and coherent, for staging and readback).
 pub fn create_buffer(self,size:Int,usage:Int,host:Bool)->Res[vulkan.Buffer,gpu.Err]!gpu{
+self.make_buffer(size,usage,if host{6}else{1},host)
+}
+/// A host buffer for staging both ways: in cached memory (`HOST_CACHED`, fast for the CPU to read; uncached memory is write-combined and slow to read) where the device has a coherent and cached type, else as `create_buffer`.
+fn create_cached(self,size:Int,usage:Int)->Res[vulkan.Buffer,gpu.Err]!gpu{
+match self.make_buffer(size,usage,14,true){
+ok(b)=>ok(b)
+err(_)=>self.make_buffer(size,usage,6,true)
+}
+}
+fn make_buffer(self,size:Int,usage:Int,want:Int,host:Bool)->Res[vulkan.Buffer,gpu.Err]!gpu{
 unsafe{
 let nul:Ptr[U8]=Ptr.null()
 let bi:Ptr[vulkan.BufferInfo]=Ptr.alloc(1)
@@ -1467,7 +1548,7 @@ let need=req.u64(0).to[Int]()
 let align=req.u64(8).to[Int]()
 let bits=req.u32(16).to[Int]()
 req.free()
-let a=match self.allocate(need,align,bits,if host{6}else{1},false){
+let a=match self.allocate(need,align,bits,want,false){
 ok(x)=>x
 err(e)=>{
 vkc_destroy(self.f("vkDestroyBuffer")?,self.dev,handle,nul)
@@ -1500,11 +1581,7 @@ return err(vulkan.fail("VK054","write_host needs a host buffer (`create_buffer(.
 if offset<0 or offset+data.len()>b.size{
 return err(vulkan.fail("VK054","{data.len()} bytes at {offset} are outside a buffer of {b.size}"))
 }
-unsafe{
-for i in 0..data.len(){
-b.mem.mapped.offset(offset+i).write(data.byte_at(i).to[U8]())
-}
-}
+vulkan.host_write(vulkan.at_byte(b.mem.mapped,offset),data)
 ok(())
 }
 /// A device-local buffer holding `data` (a multiple of 4 bytes is made of it), filled through a staging buffer: copy, submit, wait.
@@ -1513,8 +1590,9 @@ unsafe{
 let n=data.len()
 let size=(n+3)/4*4
 let staging=self.create_buffer(size,gpu.COPY_SRC,true)?
-for i in 0..size{
-staging.mem.mapped.offset(i).write(if i<n{data.byte_at(i).to[U8]()}else{0})
+vulkan.host_write(staging.mem.mapped,data)
+for i in n..size{
+staging.mem.mapped.offset(i).write(0)
 }
 let dst=match self.create_buffer(size,usage|gpu.COPY_DST,false){
 ok(b)=>b
@@ -2137,11 +2215,38 @@ sampled.push(im)
 }
 sampled
 }
-/// Barriers in `cmd` that move the `sampled` images to `SHADER_READ_ONLY_OPTIMAL` (where they are not yet).
+/// Records in `cmd` that an image in no layout yet (never written or drawn to) is cleared to zeros (colour 0, depth 0.0) and left in `TRANSFER_DST_OPTIMAL` (7).
+fn zero_image(self,cmd:Ptr[U8],img:vulkan.Image)->Res[Unit,gpu.Err]!gpu{
+unsafe{
+let nul:Ptr[U8]=Ptr.null()
+let b0:Ptr[vulkan.ImgBarrier]=Ptr.alloc(1)
+b0.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:98304,dst_access:98304,old:0,new:7,src_qf:4294967295,dst_qf:4294967295,image:img.handle,aspect:img.aspect.to[U32](),base_mip:0,mips:img.levels.to[U32](),base_layer:0,layers:1})
+vkc_cmd_barrier(self.f("vkCmdPipelineBarrier")?,cmd,65536,65536,0,0,nul,0,nul,1,Ptr.from_addr(b0.addr()))
+b0.free()
+let range=ffi.Image.new(20)
+range.set_u32(0,img.aspect.to[U32]())
+range.set_u32(8,img.levels.to[U32]())
+range.set_u32(16,1)
+let zero=ffi.Image.new(16)
+if img.aspect==1{
+vkc_cmd_clear_color(self.f("vkCmdClearColorImage")?,cmd,img.handle,7,zero.ptr(),1,range.ptr())
+}else{
+vkc_cmd_clear_depth(self.f("vkCmdClearDepthStencilImage")?,cmd,img.handle,7,zero.ptr(),1,range.ptr())
+}
+range.free()
+zero.free()
+ok(())
+}
+}
+/// Barriers in `cmd` that move the `sampled` images to `SHADER_READ_ONLY_OPTIMAL` (where they are not yet; an image that was never written is zeroed first).
 fn to_sampled(self,cmd:Ptr[U8],sampled:List[vulkan.Image])->Res[Unit,gpu.Err]!gpu{
 unsafe{
 let nul:Ptr[U8]=Ptr.null()
 for im in sampled{
+if im.layout.get()==0{
+self.zero_image(cmd,im)?
+im.layout.set(7)
+}
 if im.layout.get()!=5{
 let bar:Ptr[vulkan.ImgBarrier]=Ptr.alloc(1)
 bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:98304,dst_access:98304,old:im.layout.get().to[U32](),new:5,src_qf:4294967295,dst_qf:4294967295,image:im.handle,aspect:im.aspect.to[U32](),base_mip:0,mips:im.levels.to[U32](),base_layer:0,layers:1})
@@ -2220,10 +2325,7 @@ self.read_image_level(img,0)
 /// Level `level` of the image, as `gpu`'s `read_texture_level` (an image that was written for sampling, or sampled by a pass, is moved to `TRANSFER_SRC_OPTIMAL` first).
 pub fn read_image_level(self,img:vulkan.Image,level:Int)->Res[Bytes,gpu.Err]!gpu{
 unsafe{
-let old=img.layout.get()
-if old==0{
-return err(vulkan.fail("VK041","the image has not been drawn to: its contents are undefined"))
-}
+var old=img.layout.get()
 if level<0 or level>=img.levels{
 return err(vulkan.fail("VK042","level {level} of an image of {img.levels} levels"))
 }
@@ -2231,13 +2333,18 @@ let nul:Ptr[U8]=Ptr.null()
 let lw=vulkan.Device.level_dim(img.width,level)
 let lh=vulkan.Device.level_dim(img.height,level)
 let size=lw*lh*gpu.texel_bytes(img.format)
-let stg=self.create_buffer(size,gpu.COPY_DST,true)?
+let stg=self.create_cached((size+15)/16*16,gpu.COPY_DST)?
 let cmd=match self.begin_commands(){
 ok(c)=>c
 err(e)=>{
 self.destroy_buffer(stg)
 return err(e)
 }
+}
+if old==0{
+// An image that was never written or drawn to reads as zeros (colour 0, depth 0.0): it is cleared first, on this queue, and then copied.
+self.zero_image(cmd,img)?
+old=7
 }
 if old!=6{
 let bar:Ptr[vulkan.ImgBarrier]=Ptr.alloc(1)
@@ -2255,16 +2362,14 @@ mb.write(vulkan.MemBarrier{stype:46,next:nul,src:4096,dst:8192})
 vkc_cmd_barrier(self.f("vkCmdPipelineBarrier")?,cmd,4096,16384,0,1,Ptr.from_addr(mb.addr()),0,nul,0,nul)
 mb.free()
 let res=self.finish_commands(cmd)
-var out:List[Int]=[]
+var out=Bytes.of([])
 if res.is_ok(){
 img.layout.set(6)
-for i in 0..size{
-out.push(stg.mem.mapped.offset(i).read().to[Int]())
-}
+out=vulkan.host_bytes(stg.mem.mapped,size)
 }
 self.destroy_buffer(stg)
 match res{
-ok(_)=>ok(Bytes.of(out))
+ok(_)=>ok(out)
 err(e)=>err(e)
 }
 }
@@ -2527,7 +2632,7 @@ if (b.usage&gpu.COPY_SRC)==0{
 return err(vulkan.fail("VK071","read_buffer needs a buffer made with `gpu.COPY_SRC`"))
 }
 let nul:Ptr[U8]=Ptr.null()
-let stg=self.create_buffer(b.size,gpu.COPY_DST,true)?
+let stg=self.create_cached((b.size+15)/16*16,gpu.COPY_DST)?
 let cmd=match self.begin_commands(){
 ok(c)=>c
 err(e)=>{
@@ -2548,15 +2653,13 @@ mb.write(vulkan.MemBarrier{stype:46,next:nul,src:4096,dst:8192})
 vkc_cmd_barrier(self.f("vkCmdPipelineBarrier")?,cmd,4096,16384,0,1,Ptr.from_addr(mb.addr()),0,nul,0,nul)
 mb.free()
 let res=self.finish_commands(cmd)
-var out:List[Int]=[]
+var out=Bytes.of([])
 if res.is_ok(){
-for i in 0..b.size{
-out.push(stg.mem.mapped.offset(i).read().to[Int]())
-}
+out=vulkan.host_bytes(stg.mem.mapped,b.size)
 }
 self.destroy_buffer(stg)
 match res{
-ok(_)=>ok(Bytes.of(out))
+ok(_)=>ok(out)
 err(e)=>err(e)
 }
 }
@@ -2799,12 +2902,9 @@ return err(vulkan.fail("VK053","level {l} of an image of {img.width}x{img.height
 offsets.push(total)
 total+=(want+3)/4*4
 }
-let staging=self.create_buffer(total,gpu.COPY_SRC,true)?
+let staging=self.create_cached(total,gpu.COPY_SRC)?
 for(l,data)in levels.enumerate(){
-let at=offsets[l]
-for i in 0..data.len(){
-staging.mem.mapped.offset(at+i).write(data.byte_at(i).to[U8]())
-}
+vulkan.host_write(vulkan.at_byte(staging.mem.mapped,offsets[l]),data)
 }
 let cmd=match self.begin_commands(){
 ok(c)=>c
@@ -3755,7 +3855,7 @@ ok(_)=>{}
 var staging:Opt[vulkan.Buffer]=none
 if capture{
 let size=st.width*st.height*4
-let stg=self.create_buffer(size,gpu.COPY_DST,true)?
+let stg=self.create_cached((size+15)/16*16,gpu.COPY_DST)?
 staging=some(stg)
 let bar:Ptr[vulkan.ImgBarrier]=Ptr.alloc(1)
 bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:98304,dst_access:98304,old:1000001002,new:6,src_qf:4294967295,dst_qf:4294967295,image:st.images[frame.index],aspect:1,base_mip:0,mips:1,base_layer:0,layers:1})
@@ -3783,23 +3883,20 @@ match depth{
 some(d)=>d.layout.set(3)
 none=>{}
 }
-var picture:List[Int]=[]
+var picture=Bytes.of([])
 match staging{
 some(stg)=>{
 // The picture is in the buffer once the queue is idle.
 let _w=vkc_wait_idle(self.fns.wait_idle,self.dev)
 if shown.is_ok(){
-let size=st.width*st.height*4
-for i in 0..size{
-picture.push(stg.mem.mapped.offset(i).read().to[Int]())
-}
+picture=vulkan.host_bytes(stg.mem.mapped,st.width*st.height*4)
 }
 self.destroy_buffer(stg)
 }
 none=>{}
 }
 let ok_shown=shown?
-ok(vulkan.Shown{shown:ok_shown,picture:Bytes.of(picture)})
+ok(vulkan.Shown{shown:ok_shown,picture:picture})
 }
 }
 }

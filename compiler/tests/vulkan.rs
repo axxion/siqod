@@ -60,6 +60,9 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
         // 5.9g2d2: a 32-bit float texture is not filterable: its bind group gets a nearest twin of a filtering sampler (`float group ok`: the twin made, none for a nearest sampler, `VK055` for a group that mixes
         // a float texture with a texture of another kind and a linear sampler), and the scene `float_nearest` draws the same blocks as `gpu.soft` through linear samplers.
         assert!(out.lines().any(|l| l == "float group ok"), "float group missing: {out}");
+        // C37: patterned bytes written to and read from images and buffers come back exact at awkward sizes, an image never written reads as zeros, and 2 MiB each way takes milliseconds (`transfer.sq`).
+        assert!(out.lines().any(|l| l.starts_with("transfer 960x540 (2073600 bytes), best of 8: write_image ")), "transfer timing missing: {out}");
+        assert!(out.lines().any(|l| l == "transfer ok"), "transfer missing: {out}");
         // The typed interface (5.9g2d2: `@location` structs, a uniform block and a storage block) ran on both devices.
         for name in ["typed n=0 32x32:", "typed n=1 32x32:"] {
             assert!(out.lines().any(|l| l.starts_with(name) && l.contains("2 of 2 probe pixels drawn")), "{name} missing: {out}");
@@ -85,7 +88,7 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
         for name in ["sampling:", "float_nearest:", "formats:", "shadow:", "mip_chain:", "mip_explicit:", "mip_trilinear:", "mip_affine:", "deriv:", "mip_formats:"] {
             assert!(out.lines().any(|l| l.starts_with(name)), "{name} missing: {out}");
         }
-        eprintln!("ran on {}\n{}", out.lines().next().unwrap(), out.lines().filter(|l| l.contains("differ")).collect::<Vec<_>>().join("\n"));
+        eprintln!("ran on {}\n{}", out.lines().next().unwrap(), out.lines().filter(|l| l.contains("differ") || l.starts_with("transfer 960x540")).collect::<Vec<_>>().join("\n"));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

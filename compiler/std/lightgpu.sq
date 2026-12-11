@@ -43,10 +43,15 @@ gpu.VertexOut{pos:gpu.v4(x,y,0.0,1.0),v:[]}
 fn byte_of(v:F32)->F32{
 (v*255.0+0.5).floor()
 }
-// The depth of a texel in 1/2048 metres plus 32768 (0: nothing drawn).
+// The depth of a texel in 1/2048 metres plus 32768 (0: nothing drawn): two bytes, or (slot 115 says so, `render_images`) a float `v * scale + offset`, below 0.5 meaning nothing drawn.
 @shader
 fn depth_at(b:gpu.Binds,x:Int,y:Int)->F32{
 let dv=b.load(0,3,x,y)
+let m=b.vec4(0,0,115)
+if m.y>0.5{
+let c=dv.x*m.z+m.w
+return if c<0.5{0.0}else{c}
+}
 lightgpu.byte_of(dv.x)+lightgpu.byte_of(dv.y)*256.0
 }
 // Value noise of the lattice at (x, y), 0 to 1, repeating every 64 cells (`light.vnoise`).
@@ -969,10 +974,41 @@ nseed:Int
 npaper:Bool
 sbuf:Buf[U8]
 sstep:Int
+xg:Opt[lightgpu.XGroup]
+}
+// The bind group over the four images of a G-buffer that stays on the card (`render_images`), and the images it was made for.
+struct XGroup{
+alb:vulkan.Image
+nrm:vulkan.Image
+dep:vulkan.Image
+mat:vulkan.Image
+grp:vulkan.BindGroup
+}
+/// How a float depth image is read by `render_images_with`: the code of the planes (1/2048 metres plus 32768, the two bytes of `Planes.depth`) is `value * scale + offset`, and a code below 0.5
+/// means that nothing was drawn there. `DepthMap.metres()` is a value that is the depth in metres, nearer the camera larger, as `light` takes it (a value of -16 or less: nothing).
+pub struct DepthMap{
+pub scale:F32
+pub offset:F32
+}
+impl lightgpu.DepthMap{
+pub fn new(scale:F32,offset:F32)->lightgpu.DepthMap{
+lightgpu.DepthMap{scale:scale,offset:offset}
+}
+pub fn metres()->lightgpu.DepthMap{
+lightgpu.DepthMap{scale:2048.0,offset:32768.0}
+}
 }
 // The step of a `Lit` that holds no ring yet (a time below 0 has negative steps too).
 fn no_step()->Int{
 -2000000000
+}
+fn im_is(f:gpu.Format,fits:List[gpu.Format])->Bool{
+for g in fits{
+if f==g{
+return true
+}
+}
+false
 }
 fn rain_w(w:Int,h:Int)->Int{
 w+h/5+2
@@ -1002,7 +1038,7 @@ let grp=dev.create_bind_group(lightgpu.layout(),es)?
 let pipe=dev.create_render_pipeline(gpu.RenderPipelineDesc{label:"light",vertex:lightgpu.fullscreen,fragment:some(lightgpu.shade),buffers:[],varyings:0,topology:gpu.Topology.TriangleList,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:none,layouts:[lightgpu.layout()],derivs:false,frag_depth:false})?
 dev.queue().write_texture(lat,lightgpu.lattice())?
 dev.queue().write_texture(tab,lightgpu.tables())?
-ok(lightgpu.Lit{w:w,h:h,zoom:1,soft:some(lightgpu.SoftSide{dev:dev,alb:alb,nrm:nrm,dep:dep,mat:mat,lat:lat,noi:noi,rai:rai,tab:tab,pal:pal,spk:spk,ub:ub,grp:grp,pipe:pipe}),vk:none,sout:some(out),vout:none,nbuf:Buf.new(0),nseed:-1,npaper:false,sbuf:Buf.new(0),sstep:lightgpu.no_step()})
+ok(lightgpu.Lit{w:w,h:h,zoom:1,soft:some(lightgpu.SoftSide{dev:dev,alb:alb,nrm:nrm,dep:dep,mat:mat,lat:lat,noi:noi,rai:rai,tab:tab,pal:pal,spk:spk,ub:ub,grp:grp,pipe:pipe}),vk:none,sout:some(out),vout:none,nbuf:Buf.new(0),nseed:-1,npaper:false,sbuf:Buf.new(0),sstep:lightgpu.no_step(),xg:none})
 }
 /// A `Lit` on a Vulkan device; `vert` and `frag` are the SPIR-V of the two one-line entry points a program writes (`@shader(vertex) fn vs(v, b) -> gpu.VertexOut { lightgpu.fullscreen(v, b) }`
 /// and `@shader(fragment) fn fs(f, b) -> gpu.FragOut { lightgpu.shade(f, b) }`; `siq shader -o DIR`).
@@ -1023,7 +1059,7 @@ let grp=d.create_bind_group(lightgpu.layout(),[vulkan.Bound.Buf(ub),vulkan.Bound
 let pipe=d.create_pipeline(vulkan.PipelineDesc{vertex:vert,fragment:some(frag),buffers:[],topology:gpu.Topology.TriangleList,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:none,layouts:[lightgpu.layout()],frag_depth:false})?
 d.write_image(lat,lightgpu.lattice())?
 d.write_image(tab,lightgpu.tables())?
-ok(lightgpu.Lit{w:w,h:h,zoom:1,soft:none,vk:some(lightgpu.VkSide{d:d,alb:alb,nrm:nrm,dep:dep,mat:mat,lat:lat,noi:noi,rai:rai,tab:tab,pal:pal,spk:spk,ub:ub,grp:grp,pipe:pipe}),sout:none,vout:some(out),nbuf:Buf.new(0),nseed:-1,npaper:false,sbuf:Buf.new(0),sstep:lightgpu.no_step()})
+ok(lightgpu.Lit{w:w,h:h,zoom:1,soft:none,vk:some(lightgpu.VkSide{d:d,alb:alb,nrm:nrm,dep:dep,mat:mat,lat:lat,noi:noi,rai:rai,tab:tab,pal:pal,spk:spk,ub:ub,grp:grp,pipe:pipe}),sout:none,vout:some(out),nbuf:Buf.new(0),nseed:-1,npaper:false,sbuf:Buf.new(0),sstep:lightgpu.no_step(),xg:none})
 }
 impl lightgpu.Lit{
 /// Gives the device the planes of a frame (once per frame of the G-buffer; the lights change without it).
@@ -1142,12 +1178,26 @@ ok(())
 }
 /// Lights the uploaded planes with the camera and the scene (the same arguments as `light.render`).
 pub fn render(mut self,cam:art.Camera,sc:light.Scene)->Res[Unit,gpu.Err]!gpu{
+self.render_core(cam,sc,none)
+}
+// The frame with the planes the device holds, or (`ext`: the depth image's mapping and the group over the caller's images) the images of a G-buffer that never left the card.
+fn render_core(mut self,cam:art.Camera,sc:light.Scene,ext:Opt[(lightgpu.DepthMap,vulkan.BindGroup)])->Res[Unit,gpu.Err]!gpu{
 self.set_zoom(sc.zoom)?
 self.tables(sc)?
 let rw=lightgpu.ring_width(self.w)
 var ps=lightgpu.params(self.w,self.h,cam,sc)
 let s0=if self.sstep!=lightgpu.no_step(){((self.sstep%rw)+rw)%rw}else{0}
 ps[13*4+3]=s0.to[F32]()
+match ext{
+some(e)=>{
+if e.0.scale!=0.0{
+ps[115*4+1]=1.0
+ps[115*4+2]=e.0.scale
+ps[115*4+3]=e.0.offset
+}
+}
+none=>{}
+}
 let bytes=gpu.f32s(ps)
 let ow=self.w*self.zoom
 let oh=self.h*self.zoom
@@ -1170,12 +1220,58 @@ none=>{}
 match self.vk{
 some(v)=>{
 v.d.write_host(v.ub,0,bytes)?
-let dr=vulkan.Draw{pipeline:v.pipe,vertex:[],index:none,index32:false,count:3,instances:1,first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[v.grp],scissor:none}
+let dr=vulkan.Draw{pipeline:v.pipe,vertex:[],index:none,index32:false,count:3,instances:1,first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[match ext{
+some(e)=>e.1
+none=>v.grp
+}],scissor:none}
 v.d.render([vulkan.ColorAtt{target:self.vout.unwrap(),clear:some(gpu.v4(0.0,0.0,0.0,1.0))}],none,[dr])?
 }
 none=>{}
 }
 ok(())
+}
+/// Lights a G-buffer that is on the card already, with no copy through the host (Vulkan only): `albedo` and `mat` are `Rgba8`, `normal` is `Rg8` (or `Rgba8`: only red and green are read) and
+/// `depth` is `Rg8` (the two bytes of `Planes.depth`, read as they are) or a float image (`R32F`, `Depth32F`: its value as `DepthMap.metres()` says). All are `w` by `h`, as the planes
+/// `upload` takes, with the same encodings. The result is the image `image()` gives, `w * zoom` by `h * zoom`: it belongs to the `Lit` (the next `render` draws into it, a change of `zoom`
+/// makes another) and is in `TRANSFER_SRC_OPTIMAL` for `present`, `read_image` or a later pass. `render_images_with` takes the mapping of a hardware depth buffer (`value * scale + offset`).
+pub fn render_images(mut self,albedo:vulkan.Image,normal:vulkan.Image,depth:vulkan.Image,mat:vulkan.Image,cam:art.Camera,sc:light.Scene)->Res[vulkan.Image,gpu.Err]!gpu{
+self.render_images_with(albedo,normal,depth,mat,cam,sc,lightgpu.DepthMap.metres())
+}
+pub fn render_images_with(mut self,albedo:vulkan.Image,normal:vulkan.Image,depth:vulkan.Image,mat:vulkan.Image,cam:art.Camera,sc:light.Scene,map:lightgpu.DepthMap)->Res[vulkan.Image,gpu.Err]!gpu{
+let v=match self.vk{
+some(v)=>v
+none=>return err(gpu.Err{code:"LGP002",msg:"render_images needs a Vulkan device (`on_vulkan`)"})
+}
+let rgba=gpu.Format.Rgba8
+for(name,im,fits)in[("albedo",albedo,lightgpu.im_is(albedo.format,[rgba])),("normal",normal,lightgpu.im_is(normal.format,[gpu.Format.Rg8,rgba])),("depth",depth,lightgpu.im_is(depth.format,[gpu.Format.Rg8,gpu.Format.R32F,gpu.Format.Depth32F])),("mat",mat,lightgpu.im_is(mat.format,[rgba]))]{
+if im.width!=self.w or im.height!=self.h{
+return err(gpu.Err{code:"LGP003",msg:"render_images: the {name} image is {im.width}x{im.height}, the frame {self.w}x{self.h}"})
+}
+if not fits{
+return err(gpu.Err{code:"LGP004",msg:"render_images: the {name} image has a format the shader does not read as that plane (albedo and mat Rgba8, normal Rg8 or Rgba8, depth Rg8, R32F or Depth32F)"})
+}
+}
+let float_depth=depth.format!=gpu.Format.Rg8
+let g=self.images_group(v,albedo,normal,depth,mat)?
+// A depth in bytes is read as bytes: the mapping goes to the shader for a float depth only (scale 0 is the sign for none).
+self.render_core(cam,sc,some((if float_depth{map}else{lightgpu.DepthMap.new(0.0,0.0)},g)))?
+ok(self.vout.unwrap())
+}
+// The group over the four images (the planes' bindings 1 to 4), kept while the same images come again.
+fn images_group(mut self,v:lightgpu.VkSide,albedo:vulkan.Image,normal:vulkan.Image,depth:vulkan.Image,mat:vulkan.Image)->Res[vulkan.BindGroup,gpu.Err]!gpu{
+match self.xg{
+some(x)=>{
+if x.alb.same(albedo) and x.nrm.same(normal) and x.dep.same(depth) and x.mat.same(mat){
+return ok(x.grp)
+}
+v.d.destroy_bind_group(x.grp)
+self.xg=none
+}
+none=>{}
+}
+let grp=v.d.create_bind_group(lightgpu.layout(),[vulkan.Bound.Buf(v.ub),vulkan.Bound.Tex(albedo),vulkan.Bound.Tex(normal),vulkan.Bound.Tex(depth),vulkan.Bound.Tex(mat),vulkan.Bound.Tex(v.lat),vulkan.Bound.Tex(v.noi),vulkan.Bound.Tex(v.rai),vulkan.Bound.Tex(v.tab),vulkan.Bound.Tex(v.pal),vulkan.Bound.Tex(v.spk)])?
+self.xg=some(lightgpu.XGroup{alb:albedo,nrm:normal,dep:depth,mat:mat,grp:grp})
+ok(grp)
 }
 /// The lit frame, `w * zoom * h * zoom * 4` bytes (red first, rows from the top).
 pub fn read(self)->Res[Bytes,gpu.Err]!gpu{
@@ -1205,6 +1301,10 @@ none=>ok(false)
 pub fn destroy(self)!gpu{
 match self.vk{
 some(v)=>{
+match self.xg{
+some(x)=>v.d.destroy_bind_group(x.grp)
+none=>{}
+}
 v.d.destroy_pipeline(v.pipe)
 v.d.destroy_bind_group(v.grp)
 v.d.destroy_buffer(v.ub)

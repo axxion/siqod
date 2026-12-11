@@ -1,0 +1,176 @@
+// `Lit.render_images` (C38): a G-buffer that is on the card already is lit with no copy through the host. The planes are written once into four images, and the lit frame must equal, byte for byte, the
+// frame `upload` + `render` gives from the same planes (the same shader reads the same texels); the depth may be a float image (`R32F`, `Depth32F`) read through a `DepthMap`; an image that was never
+// written reads as zeros; a wrong size or format is an error; and the time of a frame of 1920 by 1080 is printed for both paths.
+use std.io
+use std.time
+use std.gpu
+use std.vulkan
+use std.art
+use std.light
+use std.lightgpu
+use pkg.frames
+
+fn differ(a:Bytes,b:Bytes)->Int{
+if a.len()!=b.len(){
+return -2
+}
+var n=0
+for i in 0..a.len(){
+if a[i]!=b[i]{
+n+=1
+}
+}
+n
+}
+// The codes of `Planes.depth` (two bytes, low first) as floats: `code * scale + offset`.
+fn depth_floats(dep:Bytes,scale:Float,offset:Float)->Bytes{
+var v:List[F32]=[]
+for i in 0..dep.len()/2{
+let code=(dep[i*2]+dep[i*2+1]*256).to[Float]()
+v.push((code*scale+offset).to[F32]())
+}
+gpu.f32s(v)
+}
+struct Gb{
+alb:vulkan.Image
+nrm:vulkan.Image
+dep:vulkan.Image
+mat:vulkan.Image
+}
+fn make_gb(d:vulkan.Device,w:Int,h:Int,p:lightgpu.Planes)->Gb!gpu{
+let alb=d.create_image(w,h,gpu.Format.Rgba8).unwrap()
+let nrm=d.create_image(w,h,gpu.Format.Rg8).unwrap()
+let dep=d.create_image(w,h,gpu.Format.Rg8).unwrap()
+let mat=d.create_image(w,h,gpu.Format.Rgba8).unwrap()
+d.write_image(alb,p.albedo).unwrap()
+d.write_image(nrm,p.normal).unwrap()
+d.write_image(dep,p.depth).unwrap()
+d.write_image(mat,p.mat).unwrap()
+Gb{alb:alb,nrm:nrm,dep:dep,mat:mat}
+}
+// The lines of what went wrong (empty when every comparison held).
+pub fn run(d:vulkan.Device,vsb:Bytes,fsb:Bytes,w:Int,h:Int,cam:art.Camera,planes:lightgpu.Planes,sl:List[(Str,light.Scene)])->List[Str]!gpu!io!time{
+var bad:List[Str]=[]
+var lit=lightgpu.on_vulkan(d,vsb,fsb,w,h).unwrap()
+lit.upload(planes).unwrap()
+let g=make_gb(d,w,h,planes)
+var checked=0
+var zoomed=0
+for it in sl{
+if it.0.starts_with("snow t ") and it.0!="snow t 1.05"{
+continue
+}
+lit.render(cam,it.1).unwrap()
+let want=lit.read().unwrap()
+let out=lit.render_images(g.alb,g.nrm,g.dep,g.mat,cam,it.1).unwrap()
+let got=d.read_image(out).unwrap()
+let n=differ(want,got)
+if n!=0{
+bad.push("render_images {it.0}: {n} bytes differ from upload + render")
+}
+if it.1.zoom>1{
+zoomed+=1
+}
+checked+=1
+}
+io.print("render_images: {checked} scenes ({zoomed} zoomed) byte-identical to upload + render, the planes in four images of the card")
+// the depth as a float: R32F with the codes themselves, Depth32F with a hardware-like value (nearer smaller: 1 - code / 65536) through its mapping
+let sc=sl[1].1
+lit.render(cam,sc).unwrap()
+let want=lit.read().unwrap()
+let r32=d.create_image(w,h,gpu.Format.R32F).unwrap()
+d.write_image(r32,depth_floats(planes.depth,1.0,0.0)).unwrap()
+// metres() reads value * 2048 + 32768: the code as a float needs scale 1, offset 0
+let o1b=lit.render_images_with(g.alb,g.nrm,r32,g.mat,cam,sc,lightgpu.DepthMap.new(1.0,0.0)).unwrap()
+let n1=differ(want,d.read_image(o1b).unwrap())
+if n1!=0{
+bad.push("R32F depth with its codes: {n1} bytes differ")
+}
+let hw=d.create_image(w,h,gpu.Format.Depth32F).unwrap()
+d.write_image(hw,depth_floats(planes.depth,-1.0/65536.0,1.0)).unwrap()
+let o2=lit.render_images_with(g.alb,g.nrm,hw,g.mat,cam,sc,lightgpu.DepthMap.new(-65536.0,65536.0)).unwrap()
+let n2=differ(want,d.read_image(o2).unwrap())
+if n2!=0{
+bad.push("Depth32F depth (1 - code / 65536) through DepthMap: {n2} bytes differ")
+}
+// the bytes again after the float depth, then a different G-buffer: the group follows the images
+let o3=lit.render_images(g.alb,g.nrm,g.dep,g.mat,cam,sc).unwrap()
+if differ(want,d.read_image(o3).unwrap())!=0{
+bad.push("the byte depth after the float depth differs")
+}
+io.print("render_images: depth as R32F (codes) and as Depth32F (1 - code / 65536, DepthMap) equal the byte depth: {n1} and {n2} bytes differ")
+// a mat image never written (zeros) equals planes whose mat is zeros
+let blank=d.create_image(w,h,gpu.Format.Rgba8).unwrap()
+let zp=lightgpu.Planes{albedo:planes.albedo,normal:planes.normal,depth:planes.depth,mat:zero_bytes(w*h*4)}
+lit.upload(zp).unwrap()
+lit.render(cam,sc).unwrap()
+let wz=lit.read().unwrap()
+let o4=lit.render_images(g.alb,g.nrm,g.dep,blank,cam,sc).unwrap()
+let n4=differ(wz,d.read_image(o4).unwrap())
+if n4!=0{
+bad.push("a mat image never written: {n4} bytes differ from planes with a zero mat")
+}
+io.print("render_images: a mat image never written reads as zeros: {n4} bytes differ")
+// errors, not crashes
+let small=d.create_image(w-1,h,gpu.Format.Rgba8).unwrap()
+match lit.render_images(small,g.nrm,g.dep,g.mat,cam,sc){
+err(e)=>{
+if e.code!="LGP003"{
+bad.push("a wrong size gave {e.code}")
+}
+}
+ok(_)=>bad.push("a wrong size was accepted")
+}
+match lit.render_images(g.alb,g.nrm,g.dep,g.nrm,cam,sc){
+err(e)=>{
+if e.code!="LGP004"{
+bad.push("a wrong format gave {e.code}")
+}
+}
+ok(_)=>bad.push("a wrong format was accepted")
+}
+d.destroy_image(small)
+d.destroy_image(blank)
+d.destroy_image(hw)
+d.destroy_image(r32)
+lit.destroy()
+for im in [g.alb,g.nrm,g.dep,g.mat]{
+d.destroy_image(im)
+}
+// 1920 by 1080: the lit frame from the images against `upload` of the planes and `render`
+let bw=1920
+let bh=1080
+let bcam=frames.cam(bw,bh,72.0)
+var bf=frames.ground(bcam)
+frames.wall(mut bf,bcam,-2.0,2.0,3.0,0.0)
+let bp=lightgpu.planes(bf)
+var big=lightgpu.on_vulkan(d,vsb,fsb,bw,bh).unwrap()
+let bg=make_gb(d,bw,bh,bp)
+for(name,scn)in[sl[0],sl[1],sl[4]]{
+let n=if d.kind==4{2}else{30}
+big.render_images(bg.alb,bg.nrm,bg.dep,bg.mat,bcam,scn).unwrap()
+let t0=time.now()
+for _ in 0..n{
+big.render_images(bg.alb,bg.nrm,bg.dep,bg.mat,bcam,scn).unwrap()
+}
+let us_img=time.elapsed(t0).nanos()/1000/n
+big.upload(bp).unwrap()
+big.render(bcam,scn).unwrap()
+let t1=time.now()
+for _ in 0..n{
+big.upload(bp).unwrap()
+big.render(bcam,scn).unwrap()
+}
+let us_up=time.elapsed(t1).nanos()/1000/n
+io.print("1920x1080 {name}: render_images {us_img} us a frame, upload + render {us_up} us ({n} frames, each waits for the card)")
+}
+big.destroy()
+for im in [bg.alb,bg.nrm,bg.dep,bg.mat]{
+d.destroy_image(im)
+}
+bad
+}
+fn zero_bytes(n:Int)->Bytes{
+let b:Buf[U8]=Buf.new(n)
+b.to_bytes()
+}
