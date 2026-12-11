@@ -1,0 +1,1903 @@
+// glTF 2.0 models (Khronos, `.glb` binary container and `.gltf` JSON with buffers in `data:` URIs or beside the file). `parse` reads the bytes of a file that
+// holds everything itself, `parse_files` also takes the files it names (`externals` lists them), `load` reads a file and the files next to it. The result is a
+// `Doc`: the meshes (triangles with positions, normals, texture coordinates, the joints and weights of a skin, indices), the materials with the image of their
+// base colour (decoded to RGBA when it is a PNG or a JPEG, else the raw bytes with their mime type), the nodes with their transforms and world matrices, the skins
+// (joints, inverse bind matrices), and the animations (translation, rotation, scale and weight channels with STEP, LINEAR or CUBICSPLINE sampling). `rig` turns a
+// skin into a `std.anim` skeleton, `clips` the animations into `std.anim` clips, `binding` the joints and weights into an `anim.Binding` and `surf_mesh` a node's
+// mesh into a `surf.Mesh` in the rest pose, so that `anim.skin_mesh` poses it.
+// The file is not trusted: every length, offset, count, stride and index is checked against the data before it is read, accessors are read once per use against a
+// budget of values, nesting and counts have limits, and a file that is wrong, cut short or too big is a `gltf.Err`, never a trap. Not read: morph targets, cameras,
+// lights, textures other than the base colour, KHR extensions (a required one that changes how the data is read is `Unsupported`: Draco, Meshopt, BasisU).
+/// Why a glTF file could not be read.
+@derive(Eq,Show)
+pub enum Err{
+/// Not a glTF file, or one that breaks the format: what was wrong.
+Bad(Str)
+/// The data ends before the file does.
+Truncated
+/// A glTF feature this reader does not have (a version, a required extension, a primitive mode): what it is.
+Unsupported(Str)
+/// The file is bigger than a limit of this reader: which.
+Limit(Str)
+/// A file the model names (a buffer or an image) was not given: its name.
+Missing(Str)
+/// A file could not be read, or its name is not allowed: why.
+Io(Str)
+}
+impl gltf.Err{
+/// The message, one line.
+pub fn text(self)->Str{
+match self{
+Bad(m)=>"gltf: {m}"
+Truncated=>"gltf: the data ends before the file does"
+Unsupported(m)=>"gltf: not supported: {m}"
+Limit(m)=>"gltf: over a limit: {m}"
+Missing(m)=>"gltf: a file the model names is missing: {m}"
+Io(m)=>"gltf: {m}"
+}
+}
+}
+/// How a sampler interpolates.
+pub const STEP:Int=0
+pub const LINEAR:Int=1
+pub const CUBIC:Int=2
+/// What a channel animates.
+pub const TRANSLATION:Int=0
+pub const ROTATION:Int=1
+pub const SCALE:Int=2
+pub const WEIGHTS:Int=3
+// Limits: the bytes of a file (and of all the files a model reads), of its JSON, the counts of each kind of object, the elements of one accessor and the numbers
+// read from all accessors together, the pixels of all decoded images, the depth of the node tree.
+const MAX_FILE:Int=268435456
+const MAX_JSON:Int=33554432
+const MAX_OBJECTS:Int=1048576
+const MAX_NODES:Int=262144
+const MAX_ELEMS:Int=16777216
+const MAX_VALUES:Int=67108864
+const MAX_PIXELS:Int=67108864
+const MAX_DEPTH:Int=4096
+const MAX_JOINTS:Int=65535
+const MAX_KEYS:Int=4194304
+const BIG:Int=1099511627776
+/// The triangles of one primitive: `count` vertices, and the attributes that were there (an empty `Buf` for the ones that were not).
+pub struct Prim{
+/// The number of vertices.
+pub count:Int
+/// `count * 3` numbers, x y z of each (integer and normalized formats are converted to floats).
+pub positions:Buf[F32]
+/// `count * 3` numbers, or none.
+pub normals:Buf[F32]
+/// `count * 2` numbers (TEXCOORD_0), or none.
+pub uvs:Buf[F32]
+/// `count * 4` skin joints (JOINTS_0: indices into the joints of the node's skin), or none.
+pub joints:Buf[U16]
+/// `count * 4` weights (WEIGHTS_0), or none.
+pub weights:Buf[F32]
+/// Three vertex indices for each triangle (strips and fans are turned into lists; a primitive without indices gets 0, 1, 2, ...).
+pub indices:Buf[U32]
+/// The index into `Doc.materials`, or -1.
+pub material:Int
+}
+/// A mesh: its primitives.
+pub struct Mesh{
+pub name:Str
+pub prims:List[gltf.Prim]
+}
+/// An image of the file. `bytes` is the file as stored (PNG, JPEG, ...); when `decoded`, `rgba` holds `width * height` 8-bit RGBA pixels in rows from the
+/// top (as `png.decode` gives): the images of base colour textures in PNG or JPEG are decoded, the others are not.
+pub struct Image{
+pub name:Str
+/// The mime type the file says (`image/png`), or from the first bytes when it says none, or "".
+pub mime:Str
+pub bytes:Bytes
+pub decoded:Bool
+pub width:Int
+pub height:Int
+pub rgba:Buf[U8]
+}
+/// A material: the factors and the base colour texture of the metallic-roughness model.
+pub struct Material{
+pub name:Str
+/// Red, green, blue and alpha factors (1, 1, 1, 1 when the file gives none).
+pub color:List[Float]
+/// The index into `Doc.images` of the base colour texture, or -1.
+pub texture:Int
+/// Which texture coordinates (TEXCOORD_n) the texture uses.
+pub tex_coord:Int
+pub metallic:Float
+pub roughness:Float
+/// `OPAQUE`, `MASK` or `BLEND`.
+pub alpha_mode:Str
+pub alpha_cutoff:Float
+pub double_sided:Bool
+}
+/// A node of the scene tree. `t`, `r` (a unit quaternion) and `s` are the local transform (taken from `matrix` when the file gives one), `local` the 4 by 4 matrix
+/// of it, 16 numbers by columns.
+pub struct Node{
+pub name:Str
+/// The parent node, or -1 for a root.
+pub parent:Int
+pub children:List[Int]
+/// The index into `Doc.meshes`, or -1.
+pub mesh:Int
+/// The index into `Doc.skins`, or -1.
+pub skin:Int
+pub t:vec.Vec3
+pub r:vec.Quat
+pub s:vec.Vec3
+pub local:List[Float]
+}
+/// A skin: the nodes that are its joints, and the inverse bind matrix of each (16 numbers by columns; the identity when the file gives none).
+pub struct Skin{
+pub name:Str
+pub joints:List[Int]
+pub ibm:List[Float]
+/// The node the skeleton hangs from, or -1.
+pub skeleton:Int
+}
+/// One animated property of one node: `path` (`TRANSLATION`, `ROTATION`, `SCALE`, `WEIGHTS`), `interp` (`STEP`, `LINEAR`, `CUBIC`), the key `times` in seconds
+/// (strictly increasing) and the `values`: 3 numbers a key for translation and scale, 4 (a quaternion, x y z w) for rotation, one for each morph weight; for `CUBIC`
+/// each key has an in-tangent, the value and an out-tangent, in that order.
+pub struct Channel{
+pub node:Int
+pub path:Int
+pub interp:Int
+pub times:List[Float]
+pub values:List[Float]
+}
+/// An animation: its channels and its length (the last key time).
+pub struct Animation{
+pub name:Str
+pub length:Float
+pub channels:List[gltf.Channel]
+}
+/// A scene: the root nodes.
+pub struct Scene{
+pub name:Str
+pub nodes:List[Int]
+}
+/// A glTF file read. `world[i]` is the 4 by 4 matrix (by columns) of node `i` in the scene at rest, `order` the nodes parents first (depth first).
+pub struct Doc{
+pub generator:Str
+pub meshes:List[gltf.Mesh]
+pub materials:List[gltf.Material]
+pub images:List[gltf.Image]
+pub nodes:List[gltf.Node]
+pub skins:List[gltf.Skin]
+pub animations:List[gltf.Animation]
+pub scenes:List[gltf.Scene]
+/// The scene to show: the file's `scene`, else 0, or -1 when there are no scenes.
+pub scene:Int
+pub world:List[List[Float]]
+pub order:List[Int]
+}
+// ---- numbers from the bytes
+fn u32le(d:Bytes,o:Int)->Int{
+d[o]|(d[o+1]<<8)|(d[o+2]<<16)|(d[o+3]<<24)
+}
+fn fmax(a:Float,b:Float)->Float{
+if a>b{a}else{b}
+}
+// The value of the integer or float at `o` of `d`; component types are 5120 byte, 5121 unsigned byte, 5122 short, 5123 unsigned short, 5125 unsigned int, 5126 float
+// (a float comes as its 32 bits).
+fn raw(d:Bytes,o:Int,ct:Int)->Int{
+if ct==5121{
+d[o]
+}else if ct==5120{
+let b=d[o]
+if b>=128{b-256}else{b}
+}else if ct==5123{
+d[o]|(d[o+1]<<8)
+}else if ct==5122{
+let v=d[o]|(d[o+1]<<8)
+if v>=32768{v-65536}else{v}
+}else{
+gltf.u32le(d,o)
+}
+}
+fn comp(d:Bytes,o:Int,ct:Int,norm:Bool)->Float{
+let r=gltf.raw(d,o,ct)
+if ct==5126{
+F32.from_bits(r).to[Float]()
+}else if norm{
+if ct==5120{
+gltf.fmax(r.to[Float]()/127.0,-1.0)
+}else if ct==5121{
+r.to[Float]()/255.0
+}else if ct==5122{
+gltf.fmax(r.to[Float]()/32767.0,-1.0)
+}else if ct==5123{
+r.to[Float]()/65535.0
+}else{
+r.to[Float]()/4294967295.0
+}
+}else{
+r.to[Float]()
+}
+}
+fn csize(ct:Int)->Int{
+if ct==5120 or ct==5121{1}else if ct==5122 or ct==5123{2}else{4}
+}
+fn ctype_ok(ct:Int)->Bool{
+ct==5120 or ct==5121 or ct==5122 or ct==5123 or ct==5125 or ct==5126
+}
+// ---- JSON members
+fn bad(m:Str)->gltf.Err{
+gltf.Err.Bad(m)
+}
+fn int_at(v:json.Value,what:Str)->Res[Int,gltf.Err]{
+match v.as_int(){
+some(n)=>if n>=0 and n<=gltf.BIG{ok(n)}else{err(gltf.bad("{what} is out of range"))}
+none=>err(gltf.bad("{what} is not a whole number"))
+}
+}
+fn need_int(o:json.Value,key:Str,what:Str)->Res[Int,gltf.Err]{
+match o.get(key){
+some(v)=>gltf.int_at(v,"{what}.{key}")
+none=>err(gltf.bad("{what} has no `{key}`"))
+}
+}
+// An integer member that may be missing (then `d`).
+fn int_or(o:json.Value,key:Str,what:Str,d:Int)->Res[Int,gltf.Err]{
+match o.get(key){
+some(v)=>gltf.int_at(v,"{what}.{key}")
+none=>ok(d)
+}
+}
+// A reference to the `n` objects of a list: -1 when the member is missing.
+fn ref_or(o:json.Value,key:Str,n:Int,what:Str)->Res[Int,gltf.Err]{
+match o.get(key){
+some(v)=>{
+let i=gltf.int_at(v,"{what}.{key}")?
+if i>=n{
+return err(gltf.bad("{what}.{key} is {i} but there are {n}"))
+}
+ok(i)
+}
+none=>ok(-1)
+}
+}
+fn float_or(o:json.Value,key:Str,d:Float)->Res[Float,gltf.Err]{
+match o.get(key){
+some(v)=>match v.as_float(){
+some(x)=>ok(x)
+none=>err(gltf.bad("`{key}` is not a number"))
+}
+none=>ok(d)
+}
+}
+fn str_or(o:json.Value,key:Str,d:Str)->Str{
+match o.get(key){
+some(v)=>v.as_text().unwrap_or(d)
+none=>d
+}
+}
+fn bool_or(o:json.Value,key:Str,d:Bool)->Bool{
+match o.get(key){
+some(v)=>v.as_bool().unwrap_or(d)
+none=>d
+}
+}
+// The elements of the array member `key` (none: an empty list), at most `limit`.
+fn list_of(o:json.Value,key:Str,limit:Int)->Res[List[json.Value],gltf.Err]{
+match o.get(key){
+some(v)=>match v.as_items(){
+some(xs)=>if xs.len()>limit{err(gltf.Err.Limit("`{key}` has {xs.len()} items, more than {limit}"))}else{ok(xs)}
+none=>err(gltf.bad("`{key}` is not an array"))
+}
+none=>ok([])
+}
+}
+fn floats_of(v:json.Value,n:Int,what:Str)->Res[List[Float],gltf.Err]{
+let xs=match v.as_items(){
+some(xs)=>xs
+none=>return err(gltf.bad("{what} is not an array"))
+}
+if xs.len()!=n{
+return err(gltf.bad("{what} has {xs.len()} numbers, not {n}"))
+}
+var out:List[Float]=[]
+for x in xs{
+match x.as_float(){
+some(f)=>out.push(f)
+none=>return err(gltf.bad("{what} has something that is not a number"))
+}
+}
+ok(out)
+}
+// ---- file names: where a model may read from
+fn clip_text(s:Str)->Str{
+if s.byte_len()>40{
+let b=s.bytes()
+var out:List[Int]=[]
+for i in 0..40{
+out.push(b[i])
+}
+"{Str.from_bytes(out).unwrap_or("")}..."
+}else{
+s
+}
+}
+fn hex_val(b:Int)->Int{
+if b>=48 and b<=57{b-48}else if b>=65 and b<=70{b-55}else if b>=97 and b<=102{b-87}else{-1}
+}
+fn reserved_name(seg:Str)->Bool{
+var stem=seg.upper()
+match stem.find("."){
+some(i)=>{
+stem=stem[0..i]
+}
+none=>{}
+}
+if stem=="CON" or stem=="PRN" or stem=="AUX" or stem=="NUL" or stem=="CONIN$" or stem=="CONOUT$"{
+return true
+}
+if stem.byte_len()==4 and(stem.starts_with("COM")or stem.starts_with("LPT")){
+let d=stem.byte_at(3)
+return d>=49 and d<=57
+}
+false
+}
+/// The name inside the directory of the model that a URI of a buffer or an image stands for: the URI with its `%XX` escapes decoded. A URI that is not a plain relative path
+/// below the directory (a scheme such as `http:` or `file:`, a drive or stream colon, a backslash, a leading `/`, a `..` segment, an empty segment, a control byte, a
+/// device name such as `NUL`) is an error: nothing is fetched and nothing outside the directory is read.
+fn safe_name(uri:Str)->Res[Str,gltf.Err]{
+let b=uri.bytes()
+if b.len()==0 or b.len()>1024{
+return err(gltf.Err.Io("the name of a file is empty or longer than 1024 bytes"))
+}
+var out:List[Int]=[]
+var i=0
+while i<b.len(){
+var c=b[i]
+if c==37{
+if i+2>=b.len() or gltf.hex_val(b[i+1])<0 or gltf.hex_val(b[i+2])<0{
+return err(gltf.Err.Io("`{gltf.clip_text(uri)}` has a bad % escape"))
+}
+c=gltf.hex_val(b[i+1])*16+gltf.hex_val(b[i+2])
+i+=2
+}
+if c<32 or c==127 or c==92 or c==58 or c==63 or c==35 or c==42 or c==34 or c==60 or c==62 or c==124{
+return err(gltf.Err.Io("`{gltf.clip_text(uri)}` is not a plain relative file name (no scheme, drive, backslash or control byte)"))
+}
+out.push(c)
+i+=1
+}
+if out[0]==47{
+return err(gltf.Err.Io("`{gltf.clip_text(uri)}` is an absolute path"))
+}
+let name=match Str.from_bytes(out){
+some(s)=>s
+none=>return err(gltf.Err.Io("`{gltf.clip_text(uri)}` is not valid UTF-8"))
+}
+var kept:List[Str]=[]
+for seg in name.split("/"){
+if seg=="."{
+continue
+}
+if seg==""or seg==".."or seg.ends_with(".")or seg.ends_with(" ")or gltf.reserved_name(seg){
+return err(gltf.Err.Io("`{gltf.clip_text(uri)}` leaves the directory of the model or names a device"))
+}
+kept.push(seg)
+}
+if kept.len()==0{
+return err(gltf.Err.Io("`{gltf.clip_text(uri)}` names no file"))
+}
+ok(kept.join("/"))
+}
+// ---- the container
+// The JSON text and the BIN chunk of a `.glb`, or the text of a `.gltf`.
+fn split(data:Bytes)->Res[(Str,Opt[Bytes]),gltf.Err]{
+let n=data.len()
+if n>gltf.MAX_FILE{
+return err(gltf.Err.Limit("the file is {n} bytes, more than {gltf.MAX_FILE}"))
+}
+if n>=4 and data[0]==103 and data[1]==108 and data[2]==84 and data[3]==70{
+if n<20{
+return err(gltf.Err.Truncated)
+}
+let ver=gltf.u32le(data,4)
+if ver!=2{
+return err(gltf.Err.Unsupported("glb container version {ver}"))
+}
+let total=gltf.u32le(data,8)
+if total>n{
+return err(gltf.Err.Truncated)
+}
+if total<20{
+return err(gltf.bad("the glb length {total} is too short"))
+}
+var pos=12
+var text:Opt[Str]=none
+var bin:Opt[Bytes]=none
+while pos+8<=total{
+let clen=gltf.u32le(data,pos)
+let kind=gltf.u32le(data,pos+4)
+let start=pos+8
+if clen>total-start{
+return err(gltf.Err.Truncated)
+}
+if kind==1313821514{
+if text.is_some(){
+return err(gltf.bad("two JSON chunks"))
+}
+if clen>gltf.MAX_JSON{
+return err(gltf.Err.Limit("the JSON chunk is {clen} bytes, more than {gltf.MAX_JSON}"))
+}
+match data.slice(start,start+clen).text(){
+some(t)=>{
+text=some(t)
+}
+none=>return err(gltf.bad("the JSON chunk is not UTF-8"))
+}
+}else if kind==5130562{
+if bin.is_none(){
+bin=some(data.slice(start,start+clen))
+}
+}
+pos=start+clen
+}
+if pos!=total{
+return err(gltf.bad("{total-pos} bytes after the last chunk are not a chunk"))
+}
+return match text{
+some(t)=>ok((t,bin))
+none=>err(gltf.bad("no JSON chunk"))
+}
+}
+var from=0
+if n>=3 and data[0]==239 and data[1]==187 and data[2]==191{
+from=3
+}
+if n-from>gltf.MAX_JSON{
+return err(gltf.Err.Limit("the JSON is {n-from} bytes, more than {gltf.MAX_JSON}"))
+}
+match data.slice(from,n).text(){
+some(t)=>ok((t,none))
+none=>err(gltf.bad("the file is not UTF-8 text"))
+}
+}
+fn read_root(data:Bytes)->Res[(json.Value,Opt[Bytes]),gltf.Err]{
+let(text,bin)=gltf.split(data)?
+let root=match json.parse(text){
+ok(v)=>v
+err(e)=>return err(gltf.bad("JSON: {e}"))
+}
+match root{
+json.Value.Fields(_)=>ok((root,bin))
+_=>err(gltf.bad("the JSON is not an object"))
+}
+}
+// The names (as `safe_name` gives them, once each) of the files the buffers and images of a model read: those that are not `data:` URIs.
+fn external_names(root:json.Value)->Res[List[Str],gltf.Err]{
+var names:List[Str]=[]
+for key in ["buffers","images"]{
+for item in gltf.list_of(root,key,gltf.MAX_OBJECTS)?{
+match item.get("uri"){
+some(u)=>match u.as_text(){
+some(s)=>{
+if not s.starts_with("data:"){
+let name=gltf.safe_name(s)?
+if not names.contains(name){
+names.push(name)
+}
+}
+}
+none=>return err(gltf.bad("a uri is not text"))
+}
+none=>{}
+}
+}
+}
+ok(names)
+}
+/// The names of the files a model reads besides itself (external buffers and images, not `data:` URIs), each once, in the form `parse_files` wants them: relative to the
+/// directory of the model, with escapes decoded. A name that is not a plain path below that directory is an error.
+pub fn externals(data:Bytes)->Res[List[Str],gltf.Err]{
+let(root,_bin)=gltf.read_root(data)?
+gltf.external_names(root)
+}
+// The bytes behind the URI of a buffer or an image: a base64 `data:` URI, or one of `files`. Also the mime type the `data:` header says.
+fn uri_bytes(uri:Str,files:List[(Str,Bytes)])->Res[(Bytes,Str),gltf.Err]{
+if uri.starts_with("data:"){
+let b=uri.bytes()
+var comma=-1
+var i=5
+while i<b.len() and i<200{
+if b[i]==44{
+comma=i
+break
+}
+if b[i]>=128{
+return err(gltf.bad("a data URI header has a byte that is not ASCII"))
+}
+i+=1
+}
+if comma<0{
+return err(gltf.bad("a data URI has no comma in its first 200 bytes"))
+}
+let head=uri[5..comma]
+if not head.ends_with(";base64"){
+return err(gltf.Err.Unsupported("a data URI that is not base64"))
+}
+let mime=head[0..head.byte_len()-7]
+if uri.byte_len()>gltf.MAX_FILE/3*4+300{
+return err(gltf.Err.Limit("a data URI is longer than a file may be"))
+}
+let payload=uri[comma+1..uri.len()]
+return match base64.decode_bytes(payload){
+ok(bytes)=>ok((bytes,mime))
+err(e)=>err(gltf.bad("a data URI: {e}"))
+}
+}
+let name=gltf.safe_name(uri)?
+for f in files{
+if f.0==name{
+return ok((f.1,""))
+}
+}
+err(gltf.Err.Missing(name))
+}
+// ---- buffers and views
+struct View{
+buf:Int
+off:Int
+len:Int
+stride:Int
+}
+// What an accessor is: its type, its place in the bytes (`view` -1: zeros) and the sparse part.
+struct Acc{
+ct:Int
+ncomp:Int
+count:Int
+norm:Bool
+view:Int
+base:Int
+stride:Int
+sparse:Opt[json.Value]
+}
+// What reads accessors: the JSON list, the views, the bytes of the buffers and what is left of the budget of numbers.
+struct Ctx{
+accs:List[json.Value]
+views:List[gltf.View]
+bufs:List[Bytes]
+budget:Int
+}
+// The indices and the values of a sparse accessor.
+struct Sp{
+n:Int
+idx:List[Int]
+vbuf:Int
+vbase:Int
+}
+fn ncomp_of(t:Str)->Int{
+if t=="SCALAR"{1}else if t=="VEC2"{2}else if t=="VEC3"{3}else if t=="VEC4"{4}else if t=="MAT4"{16}else if t=="MAT2"{4}else if t=="MAT3"{9}else{0}
+}
+impl gltf.Ctx{
+// The view `v` of the JSON object `o` (`bufferView`, `byteOffset`) that must hold `n` bytes from the offset: its index and the absolute offset.
+fn place(self,o:json.Value,n:Int,what:Str)->Res[(Int,Int),gltf.Err]{
+let vi=gltf.need_int(o,"bufferView",what)?
+if vi>=self.views.len(){
+return err(gltf.bad("{what} names the bufferView {vi} but there are {self.views.len()}"))
+}
+let off=gltf.int_or(o,"byteOffset",what,0)?
+let v=self.views[vi]
+if off+n>v.len{
+return err(gltf.bad("{what} reaches past its bufferView"))
+}
+ok((vi,v.off+off))
+}
+// The accessor `ai` as `vtype` (`VEC3` ...), checked against its view and the budget.
+fn info(mut self,ai:Int,vtype:Str)->Res[gltf.Acc,gltf.Err]{
+if ai<0 or ai>=self.accs.len(){
+return err(gltf.bad("accessor {ai} does not exist"))
+}
+let a=self.accs[ai]
+let what="accessor {ai}"
+let t=gltf.str_or(a,"type","")
+let nc=gltf.ncomp_of(t)
+if t!=vtype{
+return err(gltf.bad("{what} is {t}, expected {vtype}"))
+}
+let ct=gltf.need_int(a,"componentType",what)?
+if not gltf.ctype_ok(ct){
+return err(gltf.bad("{what} has the component type {ct}"))
+}
+if nc>4 and(ct!=5126 or t!="MAT4"){
+return err(gltf.Err.Unsupported("{what}: matrices other than MAT4 of floats"))
+}
+let count=gltf.need_int(a,"count",what)?
+if count<1{
+return err(gltf.bad("{what} has no elements"))
+}
+if count>gltf.MAX_ELEMS{
+return err(gltf.Err.Limit("{what} has {count} elements, more than {gltf.MAX_ELEMS}"))
+}
+if count*nc>self.budget{
+return err(gltf.Err.Limit("the accessors read more than {gltf.MAX_VALUES} numbers"))
+}
+self.budget-=count*nc
+let norm=gltf.bool_or(a,"normalized",false)
+let es=nc*gltf.csize(ct)
+var view=-1
+var base=0
+var stride=es
+match a.get("bufferView"){
+some(vv)=>{
+view=gltf.int_at(vv,"{what}.bufferView")?
+if view>=self.views.len(){
+return err(gltf.bad("{what} names the bufferView {view} but there are {self.views.len()}"))
+}
+let v=self.views[view]
+if v.stride>0{
+if v.stride<es{
+return err(gltf.bad("{what} has a bufferView stride below the size of an element"))
+}
+stride=v.stride
+}
+let off=gltf.int_or(a,"byteOffset",what,0)?
+if off+(count-1)*stride+es>v.len{
+return err(gltf.bad("{what} reaches past its bufferView"))
+}
+base=v.off+off
+}
+none=>{}
+}
+ok(gltf.Acc{ct:ct,ncomp:nc,count:count,norm:norm,view:view,base:base,stride:stride,sparse:a.get("sparse")})
+}
+// The indices of the sparse part of `a` and where its values are.
+fn sparse_of(self,a:gltf.Acc,sp:json.Value)->Res[gltf.Sp,gltf.Err]{
+let n=gltf.need_int(sp,"count","a sparse accessor")?
+if n<1 or n>a.count{
+return err(gltf.bad("a sparse accessor has {n} substitutions for {a.count} elements"))
+}
+let ix=match sp.get("indices"){
+some(v)=>v
+none=>return err(gltf.bad("a sparse accessor has no indices"))
+}
+let vals=match sp.get("values"){
+some(v)=>v
+none=>return err(gltf.bad("a sparse accessor has no values"))
+}
+let ict=gltf.need_int(ix,"componentType","sparse indices")?
+if ict!=5121 and ict!=5123 and ict!=5125{
+return err(gltf.bad("sparse indices have the component type {ict}"))
+}
+let isz=gltf.csize(ict)
+let ip=self.place(ix,n*isz,"sparse indices")?
+let ibytes=self.bufs[self.views[ip.0].buf]
+var idx:List[Int]=[]
+var last=-1
+for j in 0..n{
+let v=gltf.raw(ibytes,ip.1+j*isz,ict)
+if v<=last or v>=a.count{
+return err(gltf.bad("sparse indices are not increasing and inside the accessor"))
+}
+last=v
+idx.push(v)
+}
+let es=a.ncomp*gltf.csize(a.ct)
+let vp=self.place(vals,n*es,"sparse values")?
+ok(gltf.Sp{n:n,idx:idx,vbuf:self.views[vp.0].buf,vbase:vp.1})
+}
+// The numbers of accessor `ai` (of type `vtype`) as floats; integers are normalized when the accessor says so. `only_float` insists on 32-bit floats.
+fn floats(mut self,ai:Int,vtype:Str,only_float:Bool)->Res[Buf[F32],gltf.Err]{
+let a=self.info(ai,vtype)?
+if only_float and a.ct!=5126{
+return err(gltf.bad("accessor {ai} is not floats"))
+}
+if a.ct==5125 and vtype!="SCALAR"{
+return err(gltf.bad("accessor {ai} has 32-bit integers where numbers are read"))
+}
+let nc=a.ncomp
+var out:Buf[F32]=Buf.new(a.count*nc)
+let cs=gltf.csize(a.ct)
+if a.view>=0{
+let d=self.bufs[self.views[a.view].buf]
+for k in 0..a.count{
+let o=a.base+k*a.stride
+for c in 0..nc{
+let x=gltf.comp(d,o+c*cs,a.ct,a.norm)
+if not x.is_finite(){
+return err(gltf.bad("accessor {ai} has a value that is not a number"))
+}
+out[k*nc+c]=x.to[F32]()
+}
+}
+}
+match a.sparse{
+some(sp)=>{
+let s=self.sparse_of(a,sp)?
+let d=self.bufs[s.vbuf]
+for j in 0..s.n{
+for c in 0..nc{
+let x=gltf.comp(d,s.vbase+(j*nc+c)*cs,a.ct,a.norm)
+if not x.is_finite(){
+return err(gltf.bad("accessor {ai} has a value that is not a number"))
+}
+out[s.idx[j]*nc+c]=x.to[F32]()
+}
+}
+}
+none=>{}
+}
+ok(out)
+}
+// The whole numbers of accessor `ai` (bytes, shorts or ints, as they are), `nc` to an element.
+fn ints(mut self,ai:Int,vtype:Str)->Res[Buf[U32],gltf.Err]{
+let a=self.info(ai,vtype)?
+if a.ct!=5121 and a.ct!=5123 and a.ct!=5125{
+return err(gltf.bad("accessor {ai} does not hold unsigned integers"))
+}
+let nc=a.ncomp
+var out:Buf[U32]=Buf.new(a.count*nc)
+let cs=gltf.csize(a.ct)
+if a.view>=0{
+let d=self.bufs[self.views[a.view].buf]
+for k in 0..a.count{
+let o=a.base+k*a.stride
+for c in 0..nc{
+out[k*nc+c]=gltf.raw(d,o+c*cs,a.ct).to[U32]()
+}
+}
+}
+match a.sparse{
+some(sp)=>{
+let s=self.sparse_of(a,sp)?
+let d=self.bufs[s.vbuf]
+for j in 0..s.n{
+for c in 0..nc{
+out[s.idx[j]*nc+c]=gltf.raw(d,s.vbase+(j*nc+c)*cs,a.ct).to[U32]()
+}
+}
+}
+none=>{}
+}
+ok(out)
+}
+}
+// ---- matrices: 4 by 4, 16 numbers by columns
+fn m_id()->List[Float]{
+[1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0]
+}
+// `a` after `b`: a point goes through `b` first.
+fn m_mul(a:List[Float],b:List[Float])->List[Float]{
+var o:List[Float]=List.with_capacity(16)
+for c in 0..4{
+for r in 0..4{
+var s=0.0
+for k in 0..4{
+s=s+a[k*4+r]*b[c*4+k]
+}
+o.push(s)
+}
+}
+o
+}
+fn m_trs(t:vec.Vec3,q:vec.Quat,s:vec.Vec3)->List[Float]{
+let xx=q.x*q.x
+let yy=q.y*q.y
+let zz=q.z*q.z
+let xy=q.x*q.y
+let xz=q.x*q.z
+let yz=q.y*q.z
+let wx=q.w*q.x
+let wy=q.w*q.y
+let wz=q.w*q.z
+[(1.0-2.0*(yy+zz))*s.x,2.0*(xy+wz)*s.x,2.0*(xz-wy)*s.x,0.0,2.0*(xy-wz)*s.y,(1.0-2.0*(xx+zz))*s.y,2.0*(yz+wx)*s.y,0.0,2.0*(xz+wy)*s.z,2.0*(yz-wx)*s.z,(1.0-2.0*(xx+yy))*s.z,0.0,t.x,t.y,t.z,1.0]
+}
+fn m_finite(m:List[Float])->Bool{
+for x in m{
+if not x.is_finite(){
+return false
+}
+}
+true
+}
+fn qnorm(q:vec.Quat)->vec.Quat{
+let l=math.sqrt(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w)
+if l>1.0e-12{
+vec.Quat{x:q.x/l,y:q.y/l,z:q.z/l,w:q.w/l}
+}else{
+vec.Quat{x:0.0,y:0.0,z:0.0,w:1.0}
+}
+}
+// The translation, the rotation and the scale of a matrix (a shear is dropped; a mirror makes the x scale negative).
+fn m_parts(m:List[Float])->(vec.Vec3,vec.Quat,vec.Vec3){
+var sx=math.sqrt(m[0]*m[0]+m[1]*m[1]+m[2]*m[2])
+let sy=math.sqrt(m[4]*m[4]+m[5]*m[5]+m[6]*m[6])
+let sz=math.sqrt(m[8]*m[8]+m[9]*m[9]+m[10]*m[10])
+let t=vec.Vec3{x:m[12],y:m[13],z:m[14]}
+let det=m[0]*(m[5]*m[10]-m[6]*m[9])-m[4]*(m[1]*m[10]-m[2]*m[9])+m[8]*(m[1]*m[6]-m[2]*m[5])
+if det<0.0{
+sx=-sx
+}
+if sx==0.0 or sy==0.0 or sz==0.0{
+return (t,vec.Quat{x:0.0,y:0.0,z:0.0,w:1.0},vec.Vec3{x:sx,y:sy,z:sz})
+}
+let r00=m[0]/sx
+let r10=m[1]/sx
+let r20=m[2]/sx
+let r01=m[4]/sy
+let r11=m[5]/sy
+let r21=m[6]/sy
+let r02=m[8]/sz
+let r12=m[9]/sz
+let r22=m[10]/sz
+let tr=r00+r11+r22
+var q=vec.Quat{x:0.0,y:0.0,z:0.0,w:1.0}
+if tr>0.0{
+let s=math.sqrt(tr+1.0)*2.0
+q=vec.Quat{x:(r21-r12)/s,y:(r02-r20)/s,z:(r10-r01)/s,w:0.25*s}
+}else if r00>r11 and r00>r22{
+let s=math.sqrt(1.0+r00-r11-r22)*2.0
+q=vec.Quat{x:0.25*s,y:(r01+r10)/s,z:(r02+r20)/s,w:(r21-r12)/s}
+}else if r11>r22{
+let s=math.sqrt(1.0+r11-r00-r22)*2.0
+q=vec.Quat{x:(r01+r10)/s,y:0.25*s,z:(r12+r21)/s,w:(r02-r20)/s}
+}else{
+let s=math.sqrt(1.0+r22-r00-r11)*2.0
+q=vec.Quat{x:(r02+r20)/s,y:(r12+r21)/s,z:0.25*s,w:(r10-r01)/s}
+}
+(t,gltf.qnorm(q),vec.Vec3{x:sx,y:sy,z:sz})
+}
+// A world matrix as a rigid transform and one scale (the mean of the three), which is what `std.anim` can hold.
+fn rigid(m:List[Float])->(anim.Xf,Float){
+let p=gltf.m_parts(m)
+(anim.Xf{pos:p.0,rot:p.1},(math.sqrt(p.2.x*p.2.x)+math.sqrt(p.2.y*p.2.y)+math.sqrt(p.2.z*p.2.z))/3.0)
+}
+// The point (x, y, z) through the matrix.
+fn m_point(m:List[Float],x:Float,y:Float,z:Float)->vec.Vec3{
+vec.Vec3{x:m[0]*x+m[4]*y+m[8]*z+m[12],y:m[1]*x+m[5]*y+m[9]*z+m[13],z:m[2]*x+m[6]*y+m[10]*z+m[14]}
+}
+// The normal (x, y, z) through the matrix: the cofactor matrix of its 3 by 3 part, so that a scale that is not the same on all axes is right.
+fn m_normal(m:List[Float],x:Float,y:Float,z:Float)->vec.Vec3{
+let c0x=m[5]*m[10]-m[6]*m[9]
+let c0y=m[6]*m[8]-m[4]*m[10]
+let c0z=m[4]*m[9]-m[5]*m[8]
+let c1x=m[9]*m[2]-m[10]*m[1]
+let c1y=m[10]*m[0]-m[8]*m[2]
+let c1z=m[8]*m[1]-m[9]*m[0]
+let c2x=m[1]*m[6]-m[2]*m[5]
+let c2y=m[2]*m[4]-m[0]*m[6]
+let c2z=m[0]*m[5]-m[1]*m[4]
+let det=m[0]*c0x+m[1]*c0y+m[2]*c0z
+let f=if det<0.0{-1.0}else{1.0}
+vec.Vec3{x:(c0x*x+c1x*y+c2x*z)*f,y:(c0y*x+c1y*y+c2y*z)*f,z:(c0z*x+c1z*y+c2z*z)*f}
+}
+// ---- the images
+fn sniff(b:Bytes)->Str{
+if b.len()>=8 and b[0]==137 and b[1]==80 and b[2]==78 and b[3]==71 and b[4]==13 and b[5]==10 and b[6]==26 and b[7]==10{
+"image/png"
+}else if b.len()>=3 and b[0]==255 and b[1]==216 and b[2]==255{
+"image/jpeg"
+}else{
+""
+}
+}
+// A PNG or JPEG decoded to RGBA (false and nothing for any other format), within what is left of the pixel budget.
+fn decode_image(i:Int,b:Bytes,left:Int)->Res[(Bool,Int,Int,Buf[U8]),gltf.Err]{
+let kind=gltf.sniff(b)
+var w=0
+var h=0
+if kind=="image/png"{
+if b.len()<24{
+return err(gltf.Err.Truncated)
+}
+w=(b[16]<<24)|(b[17]<<16)|(b[18]<<8)|b[19]
+h=(b[20]<<24)|(b[21]<<16)|(b[22]<<8)|b[23]
+}else if kind=="image/jpeg"{
+match jpeg.size(b){
+ok(s)=>{
+w=s.0
+h=s.1
+}
+err(e)=>return err(gltf.bad("image {i}: {e}"))
+}
+}else{
+return ok((false,0,0,Buf.new(0)))
+}
+if w<1 or h<1{
+return err(gltf.bad("image {i} has no pixels"))
+}
+if w>gltf.MAX_PIXELS or h>gltf.MAX_PIXELS or w*h>left{
+return err(gltf.Err.Limit("the images of the model have more than {gltf.MAX_PIXELS} pixels"))
+}
+if kind=="image/png"{
+match png.decode(b){
+ok(img)=>ok((true,img.width,img.height,img.rgba))
+err(e)=>err(gltf.bad("image {i}: {e}"))
+}
+}else{
+match jpeg.decode(b){
+ok(img)=>ok((true,img.width,img.height,img.rgba))
+err(e)=>err(gltf.bad("image {i}: {e}"))
+}
+}
+}
+// ---- reading the model
+fn read_buffers(root:json.Value,bin:Opt[Bytes],files:List[(Str,Bytes)])->Res[(List[Bytes],List[Int]),gltf.Err]{
+var bufs:List[Bytes]=[]
+var lens:List[Int]=[]
+var total=0
+let items=gltf.list_of(root,"buffers",gltf.MAX_OBJECTS)?
+for i in 0..items.len(){
+let len=gltf.need_int(items[i],"byteLength","buffer {i}")?
+total+=len
+if total>gltf.MAX_FILE{
+return err(gltf.Err.Limit("the buffers are more than {gltf.MAX_FILE} bytes"))
+}
+let data:Bytes=match items[i].get("uri"){
+some(u)=>{
+let s=match u.as_text(){
+some(s)=>s
+none=>return err(gltf.bad("buffer {i} has a uri that is not text"))
+}
+let r=gltf.uri_bytes(s,files)?
+r.0
+}
+none=>{
+if i!=0{
+return err(gltf.bad("buffer {i} has no uri"))
+}
+match bin{
+some(x)=>x
+none=>return err(gltf.bad("buffer 0 has no uri and the file has no BIN chunk"))
+}
+}
+}
+if data.len()<len{
+return err(gltf.Err.Truncated)
+}
+bufs.push(data)
+lens.push(len)
+}
+ok((bufs,lens))
+}
+fn read_views(root:json.Value,lens:List[Int])->Res[List[gltf.View],gltf.Err]{
+var out:List[gltf.View]=[]
+let items=gltf.list_of(root,"bufferViews",gltf.MAX_OBJECTS)?
+for i in 0..items.len(){
+let v=items[i]
+let what="bufferView {i}"
+let b=gltf.need_int(v,"buffer",what)?
+if b>=lens.len(){
+return err(gltf.bad("{what} names the buffer {b} but there are {lens.len()}"))
+}
+let off=gltf.int_or(v,"byteOffset",what,0)?
+let len=gltf.need_int(v,"byteLength",what)?
+let stride=gltf.int_or(v,"byteStride",what,0)?
+if stride!=0 and(stride<4 or stride>252){
+return err(gltf.bad("{what} has the byteStride {stride}"))
+}
+if off+len>lens[b]{
+return err(gltf.bad("{what} reaches past its buffer"))
+}
+out.push(gltf.View{buf:b,off:off,len:len,stride:stride})
+}
+ok(out)
+}
+// The primitives' triangles from their indices: lists as they are, strips and fans turned into lists.
+fn triangles(mode:Int,ix:Buf[U32])->Res[Buf[U32],gltf.Err]{
+let m=ix.len()
+if mode==4{
+if m%3!=0{
+return err(gltf.bad("a triangle primitive has {m} indices, not a multiple of 3"))
+}
+return ok(ix)
+}
+if m<3{
+return ok(Buf.new(0))
+}
+var out:Buf[U32]=Buf.new(3*(m-2))
+for i in 0..m-2{
+if mode==6{
+out[3*i]=ix[0]
+out[3*i+1]=ix[i+1]
+out[3*i+2]=ix[i+2]
+}else if i%2==0{
+out[3*i]=ix[i]
+out[3*i+1]=ix[i+1]
+out[3*i+2]=ix[i+2]
+}else{
+out[3*i]=ix[i+1]
+out[3*i+1]=ix[i]
+out[3*i+2]=ix[i+2]
+}
+}
+ok(out)
+}
+impl gltf.Ctx{
+fn read_prim(mut self,p:json.Value,what:Str,nmat:Int)->Res[gltf.Prim,gltf.Err]{
+match p.get("extensions"){
+some(e)=>if e.get("KHR_draco_mesh_compression").is_some(){
+return err(gltf.Err.Unsupported("{what} is Draco compressed"))
+}
+none=>{}
+}
+let mode=gltf.int_or(p,"mode",what,4)?
+if mode<4 or mode>6{
+return err(gltf.Err.Unsupported("{what} has the mode {mode}: only triangles, strips and fans"))
+}
+let attrs=match p.get("attributes"){
+some(a)=>a
+none=>return err(gltf.bad("{what} has no attributes"))
+}
+let positions=self.floats(gltf.need_int(attrs,"POSITION",what)?,"VEC3",false)?
+let count=positions.len()/3
+var normals:Buf[F32]=Buf.new(0)
+match attrs.get("NORMAL"){
+some(v)=>{
+normals=self.floats(gltf.int_at(v,"{what} NORMAL")?,"VEC3",false)?
+if normals.len()!=positions.len(){
+return err(gltf.bad("{what} has {normals.len()/3} normals for {count} positions"))
+}
+}
+none=>{}
+}
+var uvs:Buf[F32]=Buf.new(0)
+match attrs.get("TEXCOORD_0"){
+some(v)=>{
+uvs=self.floats(gltf.int_at(v,"{what} TEXCOORD_0")?,"VEC2",false)?
+if uvs.len()!=count*2{
+return err(gltf.bad("{what} has {uvs.len()/2} texture coordinates for {count} positions"))
+}
+}
+none=>{}
+}
+var joints:Buf[U16]=Buf.new(0)
+var weights:Buf[F32]=Buf.new(0)
+match attrs.get("JOINTS_0"){
+some(v)=>{
+let js=self.ints(gltf.int_at(v,"{what} JOINTS_0")?,"VEC4")?
+if js.len()!=count*4{
+return err(gltf.bad("{what} has {js.len()/4} joint sets for {count} positions"))
+}
+joints=Buf.new(js.len())
+for k in 0..js.len(){
+let j=js[k].to[Int]()
+if j>gltf.MAX_JOINTS{
+return err(gltf.bad("{what} has a joint index above {gltf.MAX_JOINTS}"))
+}
+joints[k]=j.to[U16]()
+}
+let wi=match attrs.get("WEIGHTS_0"){
+some(w)=>gltf.int_at(w,"{what} WEIGHTS_0")?
+none=>return err(gltf.bad("{what} has JOINTS_0 and no WEIGHTS_0"))
+}
+weights=self.floats(wi,"VEC4",false)?
+if weights.len()!=count*4{
+return err(gltf.bad("{what} has {weights.len()/4} weight sets for {count} positions"))
+}
+}
+none=>{}
+}
+var ix:Buf[U32]=Buf.new(0)
+match p.get("indices"){
+some(v)=>{
+ix=self.ints(gltf.int_at(v,"{what} indices")?,"SCALAR")?
+for k in 0..ix.len(){
+if ix[k].to[Int]()>=count{
+return err(gltf.bad("{what} has the index {ix[k].to[Int]()} for {count} vertices"))
+}
+}
+}
+none=>{
+ix=Buf.new(count)
+for k in 0..count{
+ix[k]=k.to[U32]()
+}
+}
+}
+let tris=gltf.triangles(mode,ix)?
+let mat=gltf.ref_or(p,"material",nmat,what)?
+ok(gltf.Prim{count:count,positions:positions,normals:normals,uvs:uvs,joints:joints,weights:weights,indices:tris,material:mat})
+}
+fn read_skin(mut self,s:json.Value,i:Int,nn:Int)->Res[gltf.Skin,gltf.Err]{
+let what="skin {i}"
+let js=gltf.list_of(s,"joints",gltf.MAX_JOINTS+1)?
+if js.len()==0{
+return err(gltf.bad("{what} has no joints"))
+}
+var joints:List[Int]=[]
+for jv in js{
+let n=gltf.int_at(jv,"{what} joint")?
+if n>=nn{
+return err(gltf.bad("{what} has the joint {n} but there are {nn} nodes"))
+}
+joints.push(n)
+}
+var ibm:List[Float]=[]
+match s.get("inverseBindMatrices"){
+some(v)=>{
+let m=self.floats(gltf.int_at(v,"{what} inverseBindMatrices")?,"MAT4",true)?
+if m.len()<joints.len()*16{
+return err(gltf.bad("{what} has {m.len()/16} inverse bind matrices for {joints.len()} joints"))
+}
+for k in 0..joints.len()*16{
+ibm.push(m[k].to[Float]())
+}
+}
+none=>{
+for _j in 0..joints.len(){
+ibm=ibm+gltf.m_id()
+}
+}
+}
+let skel=gltf.ref_or(s,"skeleton",nn,what)?
+ok(gltf.Skin{name:gltf.str_or(s,"name",""),joints:joints,ibm:ibm,skeleton:skel})
+}
+fn read_animation(mut self,a:json.Value,i:Int,nn:Int)->Res[gltf.Animation,gltf.Err]{
+let what="animation {i}"
+let samplers=gltf.list_of(a,"samplers",gltf.MAX_OBJECTS)?
+let chans=gltf.list_of(a,"channels",gltf.MAX_OBJECTS)?
+var out:List[gltf.Channel]=[]
+var length=0.0
+for ci in 0..chans.len(){
+let c=chans[ci]
+let cw="{what} channel {ci}"
+let target=match c.get("target"){
+some(t)=>t
+none=>return err(gltf.bad("{cw} has no target"))
+}
+// A target without a node (an extension animates something else) is not read.
+let node=match target.get("node"){
+some(v)=>gltf.int_at(v,"{cw} node")?
+none=>continue
+}
+if node>=nn{
+return err(gltf.bad("{cw} animates the node {node} but there are {nn}"))
+}
+let path=gltf.str_or(target,"path","")
+var kind=-1
+var vtype="VEC3"
+if path=="translation"{
+kind=gltf.TRANSLATION
+}else if path=="rotation"{
+kind=gltf.ROTATION
+vtype="VEC4"
+}else if path=="scale"{
+kind=gltf.SCALE
+}else if path=="weights"{
+kind=gltf.WEIGHTS
+vtype="SCALAR"
+}else{
+continue
+}
+let si=gltf.need_int(c,"sampler",cw)?
+if si>=samplers.len(){
+return err(gltf.bad("{cw} names the sampler {si} but there are {samplers.len()}"))
+}
+let sm=samplers[si]
+let mode=gltf.str_or(sm,"interpolation","LINEAR")
+var interp=gltf.LINEAR
+if mode=="STEP"{
+interp=gltf.STEP
+}else if mode=="CUBICSPLINE"{
+interp=gltf.CUBIC
+}else if mode!="LINEAR"{
+return err(gltf.bad("{cw} has the interpolation `{gltf.clip_text(mode)}`"))
+}
+let times=self.floats(gltf.need_int(sm,"input",cw)?,"SCALAR",true)?
+let vals=self.floats(gltf.need_int(sm,"output",cw)?,vtype,false)?
+let n=times.len()
+if n>gltf.MAX_KEYS{
+return err(gltf.Err.Limit("{cw} has {n} keys"))
+}
+if interp==gltf.CUBIC{
+if n<2{
+return err(gltf.bad("{cw} has a cubic spline with one key"))
+}
+}
+let per=gltf.ncomp_of(vtype)*(if interp==gltf.CUBIC{3}else{1})
+if vals.len()!=n*per{
+return err(gltf.bad("{cw} has {vals.len()} numbers for {n} keys"))
+}
+var ts:List[Float]=List.with_capacity(n)
+var last=-1.0
+for k in 0..n{
+let t=times[k].to[Float]()
+if t<0.0 or t<=last{
+return err(gltf.bad("{cw} has key times that are not increasing from 0"))
+}
+last=t
+ts.push(t)
+}
+var vs:List[Float]=List.with_capacity(vals.len())
+for k in 0..vals.len(){
+vs.push(vals[k].to[Float]())
+}
+if last>length{
+length=last
+}
+out.push(gltf.Channel{node:node,path:kind,interp:interp,times:ts,values:vs})
+}
+ok(gltf.Animation{name:gltf.str_or(a,"name",""),length:length,channels:out})
+}
+}
+// The image a texture stands for (its `source`, or the one an extension gives), or -1.
+fn texture_source(t:json.Value,nimg:Int)->Res[Int,gltf.Err]{
+var src=-1
+match t.get("source"){
+some(v)=>{
+src=gltf.int_at(v,"a texture source")?
+}
+none=>{
+match t.get("extensions"){
+some(ex)=>match ex{
+json.Value.Fields(members)=>{
+for m in members{
+match m.1.get("source"){
+some(v)=>{
+src=gltf.int_at(v,"a texture source")?
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+none=>{}
+}
+}
+}
+if src>=nimg{
+return err(gltf.bad("a texture names the image {src} but there are {nimg}"))
+}
+ok(src)
+}
+fn read_materials(root:json.Value,nimg:Int)->Res[(List[gltf.Material],List[Bool]),gltf.Err]{
+let texs=gltf.list_of(root,"textures",gltf.MAX_OBJECTS)?
+let items=gltf.list_of(root,"materials",gltf.MAX_OBJECTS)?
+var want:List[Bool]=[]
+for _i in 0..nimg{
+want.push(false)
+}
+var out:List[gltf.Material]=[]
+for i in 0..items.len(){
+let m=items[i]
+let what="material {i}"
+var color=[1.0,1.0,1.0,1.0]
+var tex=-1
+var tc=0
+var metallic=1.0
+var rough=1.0
+match m.get("pbrMetallicRoughness"){
+some(pbr)=>{
+match pbr.get("baseColorFactor"){
+some(f)=>{
+color=gltf.floats_of(f,4,"{what} baseColorFactor")?
+}
+none=>{}
+}
+metallic=gltf.float_or(pbr,"metallicFactor",1.0)?
+rough=gltf.float_or(pbr,"roughnessFactor",1.0)?
+match pbr.get("baseColorTexture"){
+some(bt)=>{
+let ti=gltf.need_int(bt,"index","{what} baseColorTexture")?
+if ti>=texs.len(){
+return err(gltf.bad("{what} names the texture {ti} but there are {texs.len()}"))
+}
+tex=gltf.texture_source(texs[ti],nimg)?
+tc=gltf.int_or(bt,"texCoord",what,0)?
+if tex>=0{
+want.set(tex,true)
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+out.push(gltf.Material{name:gltf.str_or(m,"name",""),color:color,texture:tex,tex_coord:tc,metallic:metallic,roughness:rough,alpha_mode:gltf.str_or(m,"alphaMode","OPAQUE"),alpha_cutoff:gltf.float_or(m,"alphaCutoff",0.5)?,double_sided:gltf.bool_or(m,"doubleSided",false)})
+}
+ok((out,want))
+}
+fn read_images(root:json.Value,want:List[Bool],views:List[gltf.View],bufs:List[Bytes],files:List[(Str,Bytes)])->Res[List[gltf.Image],gltf.Err]{
+let items=gltf.list_of(root,"images",gltf.MAX_OBJECTS)?
+var out:List[gltf.Image]=[]
+var left=gltf.MAX_PIXELS
+for i in 0..items.len(){
+let im=items[i]
+var bytes=Bytes.of([])
+var mime=gltf.str_or(im,"mimeType","")
+match im.get("uri"){
+some(u)=>{
+let s=match u.as_text(){
+some(s)=>s
+none=>return err(gltf.bad("image {i} has a uri that is not text"))
+}
+let r=gltf.uri_bytes(s,files)?
+bytes=r.0
+if mime==""{
+mime=r.1
+}
+}
+none=>{
+let vi=gltf.need_int(im,"bufferView","image {i}")?
+if vi>=views.len(){
+return err(gltf.bad("image {i} names the bufferView {vi} but there are {views.len()}"))
+}
+let v=views[vi]
+bytes=bufs[v.buf].slice(v.off,v.off+v.len)
+}
+}
+let sn=gltf.sniff(bytes)
+if sn!=""{
+mime=sn
+}
+var decoded=false
+var w=0
+var h=0
+var rgba:Buf[U8]=Buf.new(0)
+if want[i]{
+let d=gltf.decode_image(i,bytes,left)?
+decoded=d.0
+w=d.1
+h=d.2
+rgba=d.3
+left-=w*h
+}
+out.push(gltf.Image{name:gltf.str_or(im,"name",""),mime:mime,bytes:bytes,decoded:decoded,width:w,height:h,rgba:rgba})
+}
+ok(out)
+}
+fn read_nodes(root:json.Value,nmesh:Int,nskin:Int)->Res[(List[gltf.Node],List[Int],List[List[Float]]),gltf.Err]{
+let items=gltf.list_of(root,"nodes",gltf.MAX_NODES)?
+let nn=items.len()
+var parent:List[Int]=[]
+var kids:List[List[Int]]=[]
+for _i in 0..nn{
+parent.push(-1)
+}
+for i in 0..nn{
+var cs:List[Int]=[]
+for cv in gltf.list_of(items[i],"children",gltf.MAX_NODES)?{
+let c=gltf.int_at(cv,"a child of node {i}")?
+if c>=nn{
+return err(gltf.bad("node {i} has the child {c} but there are {nn} nodes"))
+}
+if c==i or parent[c]>=0{
+return err(gltf.bad("node {c} is a child of two nodes, or of itself"))
+}
+parent.set(c,i)
+cs.push(c)
+}
+kids.push(cs)
+}
+var nodes:List[gltf.Node]=[]
+for i in 0..nn{
+let n=items[i]
+let what="node {i}"
+var t=vec.Vec3{x:0.0,y:0.0,z:0.0}
+var q=vec.Quat{x:0.0,y:0.0,z:0.0,w:1.0}
+var s=vec.Vec3{x:1.0,y:1.0,z:1.0}
+var local=gltf.m_id()
+match n.get("matrix"){
+some(mv)=>{
+local=gltf.floats_of(mv,16,"{what} matrix")?
+let p=gltf.m_parts(local)
+t=p.0
+q=p.1
+s=p.2
+}
+none=>{
+match n.get("translation"){
+some(v)=>{
+let f=gltf.floats_of(v,3,"{what} translation")?
+t=vec.Vec3{x:f[0],y:f[1],z:f[2]}
+}
+none=>{}
+}
+match n.get("rotation"){
+some(v)=>{
+let f=gltf.floats_of(v,4,"{what} rotation")?
+if f[0]*f[0]+f[1]*f[1]+f[2]*f[2]+f[3]*f[3]<1.0e-18{
+return err(gltf.bad("{what} has a rotation of length 0"))
+}
+q=gltf.qnorm(vec.Quat{x:f[0],y:f[1],z:f[2],w:f[3]})
+}
+none=>{}
+}
+match n.get("scale"){
+some(v)=>{
+let f=gltf.floats_of(v,3,"{what} scale")?
+s=vec.Vec3{x:f[0],y:f[1],z:f[2]}
+}
+none=>{}
+}
+local=gltf.m_trs(t,q,s)
+}
+}
+if not gltf.m_finite(local){
+return err(gltf.bad("{what} has a transform that overflows"))
+}
+let mesh=gltf.ref_or(n,"mesh",nmesh,what)?
+let skin=gltf.ref_or(n,"skin",nskin,what)?
+nodes.push(gltf.Node{name:gltf.str_or(n,"name",""),parent:parent[i],children:kids[i],mesh:mesh,skin:skin,t:t,r:q,s:s,local:local})
+}
+// The nodes parents first (depth first from the roots, in the order of the file), and their matrices in the world.
+var order:List[Int]=[]
+var world:List[List[Float]]=[]
+var depth:List[Int]=[]
+for _i in 0..nn{
+world.push([])
+depth.push(0)
+}
+var stack:List[Int]=[]
+var r=nn-1
+while r>=0{
+if parent[r]<0{
+stack.push(r)
+}
+r-=1
+}
+while stack.len()>0{
+let n=stack.pop().unwrap()
+order.push(n)
+let pw=if parent[n]>=0{world[parent[n]]}else{gltf.m_id()}
+let w=gltf.m_mul(pw,nodes[n].local)
+if not gltf.m_finite(w){
+return err(gltf.bad("node {n} has a world transform that overflows"))
+}
+world.set(n,w)
+let cs=kids[n]
+var k=cs.len()-1
+while k>=0{
+if depth[n]+1>gltf.MAX_DEPTH{
+return err(gltf.Err.Limit("the nodes are nested deeper than {gltf.MAX_DEPTH}"))
+}
+depth.set(cs[k],depth[n]+1)
+stack.push(cs[k])
+k-=1
+}
+}
+if order.len()!=nn{
+return err(gltf.bad("the nodes have a cycle"))
+}
+ok((nodes,order,world))
+}
+fn build(root:json.Value,bin:Opt[Bytes],files:List[(Str,Bytes)])->Res[gltf.Doc,gltf.Err]{
+let asset=root.get("asset")
+let ver=match asset{
+some(a)=>gltf.str_or(a,"version","")
+none=>""
+}
+if ver==""{
+return err(gltf.bad("the file has no asset.version"))
+}
+if not ver.starts_with("2"){
+return err(gltf.Err.Unsupported("glTF version `{gltf.clip_text(ver)}`"))
+}
+for e in gltf.list_of(root,"extensionsRequired",gltf.MAX_OBJECTS)?{
+let name=e.as_text().unwrap_or("")
+if name!="KHR_mesh_quantization"{
+return err(gltf.Err.Unsupported("the required extension `{gltf.clip_text(name)}`"))
+}
+}
+let bl=gltf.read_buffers(root,bin,files)?
+let views=gltf.read_views(root,bl.1)?
+let accs=gltf.list_of(root,"accessors",gltf.MAX_OBJECTS)?
+var ctx=gltf.Ctx{accs:accs,views:views,bufs:bl.0,budget:gltf.MAX_VALUES}
+let imgs=gltf.list_of(root,"images",gltf.MAX_OBJECTS)?
+let mats=gltf.read_materials(root,imgs.len())?
+let images=gltf.read_images(root,mats.1,views,bl.0,files)?
+let mitems=gltf.list_of(root,"meshes",gltf.MAX_OBJECTS)?
+var meshes:List[gltf.Mesh]=[]
+for mi in 0..mitems.len(){
+var prims:List[gltf.Prim]=[]
+let ps=gltf.list_of(mitems[mi],"primitives",65536)?
+for pi in 0..ps.len(){
+prims.push(ctx.read_prim(ps[pi],"mesh {mi} primitive {pi}",mats.0.len())?)
+}
+meshes.push(gltf.Mesh{name:gltf.str_or(mitems[mi],"name",""),prims:prims})
+}
+let sitems=gltf.list_of(root,"skins",1024)?
+let nodes=gltf.read_nodes(root,meshes.len(),sitems.len())?
+let nn=nodes.0.len()
+var mark:List[Int]=[]
+for _i in 0..nn{
+mark.push(0)
+}
+var skins:List[gltf.Skin]=[]
+for si in 0..sitems.len(){
+let sk=ctx.read_skin(sitems[si],si,nn)?
+for n in sk.joints{
+if mark[n]==si+1{
+return err(gltf.bad("skin {si} lists node {n} twice"))
+}
+mark.set(n,si+1)
+}
+skins.push(sk)
+}
+for n in nodes.0{
+if n.skin>=0 and n.mesh<0{
+return err(gltf.bad("a node has a skin and no mesh"))
+}
+}
+let aitems=gltf.list_of(root,"animations",4096)?
+var anims:List[gltf.Animation]=[]
+for ai in 0..aitems.len(){
+anims.push(ctx.read_animation(aitems[ai],ai,nn)?)
+}
+var scenes:List[gltf.Scene]=[]
+for sc in gltf.list_of(root,"scenes",gltf.MAX_OBJECTS)?{
+var ns:List[Int]=[]
+for nv in gltf.list_of(sc,"nodes",gltf.MAX_NODES)?{
+let n=gltf.int_at(nv,"a scene node")?
+if n>=nn{
+return err(gltf.bad("a scene has the node {n} but there are {nn}"))
+}
+ns.push(n)
+}
+scenes.push(gltf.Scene{name:gltf.str_or(sc,"name",""),nodes:ns})
+}
+var scene=-1
+if scenes.len()>0{
+scene=gltf.ref_or(root,"scene",scenes.len(),"the file")?
+if scene<0{
+scene=0
+}
+}
+let gen=match asset{
+some(a)=>gltf.clip_text(gltf.str_or(a,"generator",""))
+none=>""
+}
+ok(gltf.Doc{generator:gen,meshes:meshes,materials:mats.0,images:images,nodes:nodes.0,skins:skins,animations:anims,scenes:scenes,scene:scene,world:nodes.2,order:nodes.1})
+}
+/// The model in the bytes of a `.glb` (the binary container) or of a `.gltf` (JSON) file whose buffers and images are inside it (the BIN chunk, or `data:` URIs). A model that
+/// names other files is `Missing(name)` (`parse_files` takes them).
+pub fn parse(data:Bytes)->Res[gltf.Doc,gltf.Err]{
+gltf.parse_files(data,[])
+}
+/// `parse` with the files the model names: pairs of a name (as `externals` lists them) and the bytes of that file.
+pub fn parse_files(data:Bytes,files:List[(Str,Bytes)])->Res[gltf.Doc,gltf.Err]{
+let(root,bin)=gltf.read_root(data)?
+gltf.build(root,bin,files)
+}
+/// The model in the file `path`, and the buffers and images it names in the directory of the file: a name is a plain relative path below that directory (no `..`, no drive, no
+/// absolute path, no scheme: nothing is fetched from a network), and each file is checked against the limits before it is read. Links in the directory are followed.
+pub fn load(path:Str)->Res[gltf.Doc,gltf.Err]!fs{
+match fs.metadata(path){
+ok(m)=>if m.size>gltf.MAX_FILE{
+return err(gltf.Err.Limit("`{gltf.clip_text(path)}` is {m.size} bytes, more than {gltf.MAX_FILE}"))
+}
+err(_)=>{}
+}
+let data=match fs.read_bytes(path){
+ok(b)=>b
+err(_)=>return err(gltf.Err.Io("cannot read `{gltf.clip_text(path)}`"))
+}
+let names=gltf.externals(data)?
+let pb=path.bytes()
+var cut=0
+for i in 0..pb.len(){
+if pb[i]==47 or pb[i]==92{
+cut=i+1
+}
+}
+var dir:List[Int]=[]
+for i in 0..cut{
+dir.push(pb[i])
+}
+let prefix=Str.from_bytes(dir).unwrap_or("")
+var files:List[(Str,Bytes)]=[]
+var total=data.len()
+for name in names{
+let full="{prefix}{name}"
+match fs.metadata(full){
+ok(m)=>if m.size+total>gltf.MAX_FILE{
+return err(gltf.Err.Limit("the files of the model are more than {gltf.MAX_FILE} bytes"))
+}
+err(_)=>return err(gltf.Err.Missing(name))
+}
+let b=match fs.read_bytes(full){
+ok(b)=>b
+err(_)=>return err(gltf.Err.Missing(name))
+}
+total+=b.len()
+if total>gltf.MAX_FILE{
+return err(gltf.Err.Limit("the files of the model are more than {gltf.MAX_FILE} bytes"))
+}
+files.push((name,b))
+}
+gltf.parse_files(data,files)
+}
+impl gltf.Doc{
+/// The first node called `name`, or -1.
+pub fn find_node(self,name:Str)->Int{
+for i in 0..self.nodes.len(){
+if self.nodes[i].name==name{
+return i
+}
+}
+-1
+}
+/// The first animation called `name`, or -1.
+pub fn find_animation(self,name:Str)->Int{
+for i in 0..self.animations.len(){
+if self.animations[i].name==name{
+return i
+}
+}
+-1
+}
+}
+// ---- to std.anim and std.surf
+/// A skin as a `std.anim` skeleton. `skeleton` has a bone for each joint, parents first (the order of the node tree, which is not the order of the skin's list: `bone_of_joint`
+/// maps a joint of the skin, as JOINTS_0 numbers it, to its bone); `nodes[b]` is the node of bone `b`. A bone's offset and rotation are in its parent bone's frame, in world
+/// units: the scale of the nodes above it (a scaled armature) is folded into the offsets, because `std.anim` has rigid transforms only (a scale of a joint node itself is
+/// dropped; the mean of the three axes is used when they differ). `frames[b]` and `scales[b]` are what `clips` needs to carry the keys of node `nodes[b]` into the bone's frame.
+pub struct Rig{
+pub skin:Int
+pub skeleton:anim.Skeleton
+pub nodes:List[Int]
+pub bone_of_joint:List[Int]
+pub frames:List[anim.Xf]
+pub scales:List[Float]
+}
+/// The rig of skin `skin` of the model.
+pub fn rig(doc:gltf.Doc,skin:Int)->Res[gltf.Rig,gltf.Err]{
+if skin<0 or skin>=doc.skins.len(){
+return err(gltf.bad("there is no skin {skin}"))
+}
+let sk=doc.skins[skin]
+let nn=doc.nodes.len()
+var slot:List[Int]=[]
+var below:List[Int]=[]
+var bone_of_node:List[Int]=[]
+for _i in 0..nn{
+slot.push(-1)
+below.push(-1)
+bone_of_node.push(-1)
+}
+for j in 0..sk.joints.len(){
+slot.set(sk.joints[j],j)
+}
+var s=anim.Skeleton.new()
+var nodes:List[Int]=[]
+var frames:List[anim.Xf]=[]
+var scales:List[Float]=[]
+for n in doc.order{
+let nd=doc.nodes[n]
+let up=if nd.parent>=0{below[nd.parent]}else{-1}
+if slot[n]>=0{
+let b=nodes.len()
+let pr=gltf.rigid(if nd.parent>=0{doc.world[nd.parent]}else{gltf.m_id()})
+var xb=anim.Xf.identity()
+if up>=0{
+xb=gltf.rigid(doc.world[nodes[up]]).0
+}
+let f=xb.inverse().mul(pr.0)
+let p=f.apply(vec.Vec3{x:nd.t.x*pr.1,y:nd.t.y*pr.1,z:nd.t.z*pr.1})
+let name=if nd.name==""{"node{n}"}else{nd.name}
+s=s.bone_rot(name,up,p.x,p.y,p.z,anim.qmul(f.rot,nd.r))
+nodes.push(n)
+frames.push(f)
+scales.push(pr.1)
+bone_of_node.set(n,b)
+below.set(n,b)
+}else{
+below.set(n,up)
+}
+}
+var boj:List[Int]=[]
+for j in 0..sk.joints.len(){
+boj.push(bone_of_node[sk.joints[j]])
+}
+ok(gltf.Rig{skin:skin,skeleton:s,nodes:nodes,bone_of_joint:boj,frames:frames,scales:scales})
+}
+// The keys of a cubic spline sampled: each segment gets 3 more keys, from the Hermite curve, so that a linear clip follows it closely.
+fn cubic_keys(times:List[Float],values:List[Float],c:Int)->(List[Float],List[Float]){
+let n=times.len()
+var ts:List[Float]=[]
+var vs:List[Float]=[]
+for k in 0..n{
+ts.push(times[k])
+for ci in 0..c{
+vs.push(values[(3*k+1)*c+ci])
+}
+if k+1<n{
+let dt=times[k+1]-times[k]
+for sub in 1..4{
+let u=sub.to[Float]()/4.0
+let h00=2.0*u*u*u-3.0*u*u+1.0
+let h10=u*u*u-2.0*u*u+u
+let h01=-2.0*u*u*u+3.0*u*u
+let h11=u*u*u-u*u
+ts.push(times[k]+u*dt)
+for ci in 0..c{
+vs.push(h00*values[(3*k+1)*c+ci]+h10*dt*values[(3*k+2)*c+ci]+h01*values[(3*(k+1)+1)*c+ci]+h11*dt*values[(3*(k+1))*c+ci])
+}
+}
+}
+}
+(ts,vs)
+}
+/// The animations of the model as `std.anim` clips for the bones of `rig`: translation and rotation channels of the joints (a scale or a weights channel, and channels of other
+/// nodes, are left out), STEP as `anim.STEP`, LINEAR as `anim.LINEAR` (rotations are blended by normalized linear interpolation, not by spherical), CUBICSPLINE sampled into
+/// linear keys (3 more between each two). Key times are as in the file; `looped` is the loop flag of every clip.
+pub fn clips(doc:gltf.Doc,rig:gltf.Rig,looped:Bool)->List[anim.Clip]{
+var bone:List[Int]=[]
+for _i in 0..doc.nodes.len(){
+bone.push(-1)
+}
+for b in 0..rig.nodes.len(){
+bone.set(rig.nodes[b],b)
+}
+var out:List[anim.Clip]=[]
+for a in doc.animations{
+var tracks:List[anim.Track]=[]
+for ch in a.channels{
+if ch.path>gltf.ROTATION{
+continue
+}
+let b=bone[ch.node]
+if b<0{
+continue
+}
+let c=if ch.path==gltf.ROTATION{4}else{3}
+var times=ch.times
+var vals=ch.values
+if ch.interp==gltf.CUBIC{
+let k=gltf.cubic_keys(times,vals,c)
+times=k.0
+vals=k.1
+}
+let ease=if ch.interp==gltf.STEP{anim.STEP}else{anim.LINEAR}
+let f=rig.frames[b]
+let sp=rig.scales[b]
+var ps:List[vec.Vec3]=[]
+var qs:List[vec.Quat]=[]
+var es:List[Int]=[]
+for k in 0..times.len(){
+es.push(ease)
+if ch.path==gltf.TRANSLATION{
+ps.push(f.apply(vec.Vec3{x:vals[k*3]*sp,y:vals[k*3+1]*sp,z:vals[k*3+2]*sp}))
+}else{
+qs.push(anim.qmul(f.rot,gltf.qnorm(vec.Quat{x:vals[k*4],y:vals[k*4+1],z:vals[k*4+2],w:vals[k*4+3]})))
+}
+}
+tracks.push(anim.Track{bone:b,rot:ch.path==gltf.ROTATION,times:times,pos:ps,quat:qs,ease:es})
+}
+out.push(anim.Clip{name:a.name,length:a.length,looped:looped,root:0,tracks:tracks})
+}
+out
+}
+/// The joints and weights of the mesh of node `node` as an `anim.Binding` for `rig` (the vertices in the order `surf_mesh` gives them: the primitives one after the other):
+/// each vertex has its four joints (as bones of the rig) and their weights made to sum to 1; a vertex with no weight is held by the first joint.
+pub fn binding(doc:gltf.Doc,node:Int,rig:gltf.Rig)->Res[anim.Binding,gltf.Err]{
+if node<0 or node>=doc.nodes.len() or doc.nodes[node].mesh<0{
+return err(gltf.bad("node {node} has no mesh"))
+}
+let nd=doc.nodes[node]
+if nd.skin!=rig.skin{
+return err(gltf.bad("node {node} uses the skin {nd.skin}, not the skin {rig.skin} of the rig"))
+}
+var idx:List[Int]=[]
+var w:List[Float]=[]
+var n=0
+for p in doc.meshes[nd.mesh].prims{
+if p.joints.len()==0{
+return err(gltf.bad("a primitive of node {node} has no joints and weights"))
+}
+for e in 0..p.count{
+var sum=0.0
+for k in 0..4{
+sum=sum+p.weights[e*4+k].to[Float]()
+}
+for k in 0..4{
+let j=p.joints[e*4+k].to[Int]()
+if j>=rig.bone_of_joint.len(){
+return err(gltf.bad("a joint index {j} is above the {rig.bone_of_joint.len()} joints of the skin"))
+}
+idx.push(rig.bone_of_joint[j])
+if sum>1.0e-9{
+w.push(p.weights[e*4+k].to[Float]()/sum)
+}else{
+w.push(if k==0{1.0}else{0.0})
+}
+}
+}
+n+=p.count
+}
+ok(anim.Binding{n:n,idx:idx,w:w})
+}
+/// The mesh of node `node` (all its primitives, one after the other) as a `surf.Mesh` in the pose of the file at rest: a skinned mesh as the joints at rest and the inverse bind
+/// matrices carry it (the transform of the node itself does not count, as in glTF), any other mesh by the node's world matrix. The positions and normals are set, the
+/// radius of every vertex is `cell` (also the mesh's `cell`), the rest of each record is zero. The triangles are the primitives' indices.
+pub fn surf_mesh(doc:gltf.Doc,node:Int,cell:Float)->Res[surf.Mesh,gltf.Err]{
+if node<0 or node>=doc.nodes.len() or doc.nodes[node].mesh<0{
+return err(gltf.bad("node {node} has no mesh"))
+}
+let nd=doc.nodes[node]
+let prims=doc.meshes[nd.mesh].prims
+var total=0
+for p in prims{
+total+=p.count
+if total>gltf.MAX_ELEMS{
+return err(gltf.Err.Limit("the mesh has more than {gltf.MAX_ELEMS} vertices"))
+}
+}
+var mk:List[List[Float]]=[]
+if nd.skin>=0{
+let sk=doc.skins[nd.skin]
+for j in 0..sk.joints.len(){
+mk.push(gltf.m_mul(doc.world[sk.joints[j]],sk.ibm[j*16..j*16+16]))
+}
+}
+var data:Buf[F64]=Buf.new(total*20)
+var tris:List[Int]=[]
+var base=0
+for p in prims{
+for e in 0..p.count{
+let x=p.positions[e*3].to[Float]()
+let y=p.positions[e*3+1].to[Float]()
+let z=p.positions[e*3+2].to[Float]()
+var nx=0.0
+var ny=1.0
+var nz=0.0
+if p.normals.len()>0{
+nx=p.normals[e*3].to[Float]()
+ny=p.normals[e*3+1].to[Float]()
+nz=p.normals[e*3+2].to[Float]()
+}
+var pos=vec.Vec3{x:x,y:y,z:z}
+var nr=vec.Vec3{x:nx,y:ny,z:nz}
+if nd.skin>=0 and p.joints.len()>0{
+var sw=0.0
+for k in 0..4{
+sw=sw+p.weights[e*4+k].to[Float]()
+}
+var ax=0.0
+var ay=0.0
+var az=0.0
+var bx=0.0
+var by=0.0
+var bz=0.0
+if sw>1.0e-9{
+for k in 0..4{
+let wk=p.weights[e*4+k].to[Float]()/sw
+if wk>0.0{
+let j=p.joints[e*4+k].to[Int]()
+if j>=mk.len(){
+return err(gltf.bad("a joint index {j} is above the {mk.len()} joints of the skin"))
+}
+let q=gltf.m_point(mk[j],x,y,z)
+let r=gltf.m_normal(mk[j],nx,ny,nz)
+ax=ax+q.x*wk
+ay=ay+q.y*wk
+az=az+q.z*wk
+bx=bx+r.x*wk
+by=by+r.y*wk
+bz=bz+r.z*wk
+}
+}
+pos=vec.Vec3{x:ax,y:ay,z:az}
+nr=vec.Vec3{x:bx,y:by,z:bz}
+}
+}else{
+let w=doc.world[node]
+pos=gltf.m_point(w,x,y,z)
+nr=gltf.m_normal(w,nx,ny,nz)
+}
+let l=math.sqrt(nr.x*nr.x+nr.y*nr.y+nr.z*nr.z)
+if l>1.0e-12{
+nr=vec.Vec3{x:nr.x/l,y:nr.y/l,z:nr.z/l}
+}
+let o=(base+e)*20
+data[o]=pos.x
+data[o+1]=pos.y
+data[o+2]=pos.z
+data[o+3]=nr.x
+data[o+4]=nr.y
+data[o+5]=nr.z
+data[o+7]=cell
+}
+for k in 0..p.indices.len(){
+tris.push(base+p.indices[k].to[Int]())
+}
+base+=p.count
+}
+ok(surf.Mesh{n:total,cell:cell,data:data,tris:tris})
+}
