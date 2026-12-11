@@ -1511,6 +1511,28 @@ fn a_ceiling_refuses_the_adversarial_corpus_through_run_and_test() {
     c.finish();
 }
 
+/// 9.279: `siq mcp --allow` reads what a program with effect variables performs as `--ceiling` does: a variable named like an effect is the error E0525 (nothing
+/// runs), a variable that is not names no capability and no effect, and what a function value given to one performs is what the program is refused for.
+#[test]
+fn a_ceiling_reads_effect_variables_as_the_ceiling_of_run_does() {
+    use common::ceiling_cases::{KNOWN_FAILURES, VARIABLES};
+    let mut c = Client::start_with(None, &["--allow", "time,rand"], None);
+    for case in VARIABLES {
+        let (text, failed) = c.tool("run", &format!("{{\"source\":{}}}", json::str(case.src)));
+        let known = KNOWN_FAILURES.contains(&case.name);
+        assert!(matches!(case.want, Want::Error(_)) || !text.contains("LEAK"), "{}: the program ran:\n{text}", case.name);
+        if known {
+            continue;
+        }
+        match &case.want {
+            Want::Effects(e) => assert!(failed && text.starts_with("refused (effects)") && text.contains(&format!("`!{e}`")), "{}: not refused for `{e}`:\n{text}", case.name),
+            Want::Error(code) => assert!(!text.starts_with("refused (effects)") && text.contains(code), "{}: expected {code}:\n{text}", case.name),
+            Want::Pass => assert!(!failed && !text.contains("refused"), "{}: refused though it stays inside:\n{text}", case.name),
+        }
+    }
+    c.finish();
+}
+
 /// Only the launch sets the ceiling: no tool takes an argument that names one, and one passed anyway changes nothing; the package
 /// manifest of the program is not read for it either.
 #[test]

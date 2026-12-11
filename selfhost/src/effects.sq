@@ -25,6 +25,9 @@ manifest.expand_effects(es)
 struct Body{
 // Effect and the first place it happens.
 sites:List[(Str,ast.Span)]
+// The effect variables (`e` of `f: ||->Int !e`) the body calls or hands on, and where: not effects, never part of what a function or an entry performs;
+// only a function that declares the variable itself (`[e]`) is asked to list it (`!e`, E0440).
+vars:List[(Str,ast.Span)]
 // Calls to private functions whose effects are inferred.
 calls:List[(Str,ast.Span)]
 // The same, in a closure the scheduler runs (`task.start`): their `!async` is not charged.
@@ -67,13 +70,19 @@ fn input_reader(name:Str)->Bool{
 name=="read_line"or name=="read_all"or name=="read_bytes"or name=="lines"
 }
 fn new_walker(ck:typeck.Ck,inferred:Map[Str,Bool])->Walker{
-Walker{scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[]}
+Walker{scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[]}
 }
 impl Walker{
 fn err(mut self,code:Str,span:ast.Span,msg:Str){
 self.found.push(diag.error(code,span.lo,span.hi,msg))
 }
 fn perform(mut self,effect:Str,span:ast.Span){
+// A name that is not an effect is an effect variable of a signature (the type of a function value says `!e`): it stays apart from the effects and is never
+// charged to a caller. What the value performs was charged where it was written or taken, and an argument's effects are charged at the call (9.279).
+if not is_effect(effect){
+self.body.vars.push((effect,span))
+return
+}
 // `!noalloc` and `!nopanic` are promises, not effects (`bounds.sq`).
 for e in expand([effect]){
 if not self.handled.contains(e){
@@ -96,7 +105,7 @@ self.body.calls.push((name,span))
 match self.cx.fns.get(name){
 some(sig)=>{
 for e in sig.effects{
-if not sig.effect_params.contains(e){
+if not sig.effect_params.contains(e)or is_effect(e){
 if self.io_input>0 and(e=="stdio"or e=="io")and input_reader(name){
 // `with io = io.input(..)`: the reading functions of `std.io` read the replaced input and reach nothing outside the program.
 for x in expand([e]){
@@ -702,7 +711,7 @@ for a in args{
 match a.expr.kind{
 Closure{body,..}=>{
 if self.scoped.contains(body.span.lo){
-var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[]}
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[]}
 w.expr(a.expr)
 for site in w.body.sites{
 if site.0=="async"or site.0=="net"{
@@ -838,7 +847,7 @@ if locked{
 for a in args{
 match a.expr.kind{
 Closure{..}=>{
-var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[]}
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[]}
 w.expr(a.expr)
 for site in w.body.sites{
 if site.0=="async"{
@@ -885,7 +894,7 @@ self.module_effect(callee,e.span)
 // function is judged when its effects are known. A function type with no list takes any closure; the closure's effects are charged to
 // the function that writes it either way.
 fn limit_closure(mut self,f:ast.Expr,allowed:List[Str]){
-var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:self.unsafe_depth,handled:self.handled,found:[],ret_effects:[],ret_los:[],io_input:self.io_input,direct:self.direct}
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:self.unsafe_depth,handled:self.handled,found:[],ret_effects:[],ret_los:[],io_input:self.io_input,direct:self.direct}
 w.expr(f)
 var shown:List[Str]=[]
 for site in w.body.sites{
@@ -960,12 +969,28 @@ performs:List[(Str,ast.Span)]
 key:Str
 // Whether it is an item of the program's own root file (`item.origin` none): where `main` and `entry_main` of a run are.
 root:Bool
+// The effect variables it declares: its own generic parameters and those of the impl or trait it stands in.
+vars:List[Str]
 }
 fn over_limit(span:ast.Span,what:Str,allowed:List[Str])->diag.Diag{
 let shown=allowed.map(|e|"`!{e}`").join(" ")
 var d=diag.error("E0488",span.lo,span.hi,"{what}, but the closure is passed where the function type allows only {shown}")
 d.note("add the effect to the function type that takes the closure (`||->() !web !audio`), or call it outside the closure")
 d
+}
+// The names of the effect variables (lowercase generic parameters) a function declares, with those of the impl or trait around it.
+fn own_vars(item:ast.Item,decl:ast.FnDecl)->List[Str]{
+var out=ast.effect_vars(decl.generics)
+match item.kind{
+Impl(im)=>out=out+ast.effect_vars(im.generics)
+Trait(t)=>out=out+ast.effect_vars(t.generics)
+_=>{}
+}
+out
+}
+// Whether `x` is an effect (or one of the bounds a list may carry), not the name of an effect variable.
+fn is_effect(x:Str)->Bool{
+known_effects().contains(x)or x=="noalloc"or x=="nopanic"
 }
 fn known_effects()->List[Str]{
 ["fs","net","env","env:args","proc","time","rand","stdio","io","alloc","async","panic","unsafe","ffi","ui","web","audio","gpu"]
@@ -987,7 +1012,7 @@ sites.push((eff,s.1))
 sites.push(s)
 }
 }
-Body{sites:sites,calls:b.calls,quiet:b.quiet,pure_calls:b.pure_calls,held_sites:b.held_sites,held_calls:b.held_calls,bounded:b.bounded}
+Body{sites:sites,vars:b.vars,calls:b.calls,quiet:b.quiet,pure_calls:b.pure_calls,held_sites:b.held_sites,held_calls:b.held_calls,bounded:b.bounded}
 }
 fn walk_expr(ck:typeck.Ck,inferred:Map[Str,Bool],e:ast.Expr,found:List[diag.Diag])->(Body,List[diag.Diag]){
 var w=new_walker(ck,inferred)
@@ -1347,7 +1372,7 @@ _=>found.push(diag.error("E0478",arg.span.lo,arg.span.hi,"`@performs` takes effe
 }
 }
 }
-fns.push(FnInfo{decl:decl,public:m.1,is_member:m.2,body:r.0,performs:performs,key:if inferred.contains(m.4){m.4}else{""},root:item.origin.is_none()})
+fns.push(FnInfo{decl:decl,public:m.1,is_member:m.2,body:r.0,performs:performs,key:if inferred.contains(m.4){m.4}else{""},root:item.origin.is_none(),vars:own_vars(item,decl)})
 // An `@interrupt` or `@export` function of a dependency runs without a call from its public functions: held to the grant (9.112).
 match grants_of(m.3){
 some(g)=>entries.push((owner_of(item),g,r.0,decl.name.span))
@@ -1453,6 +1478,12 @@ continue
 }
 let declared=expand(f.decl.effects.map(|e|e.name))
 var performed:List[(Str,ast.Span)]=f.body.sites
+// The effect variables this function declares (`[e]`) are listed like effects (`!e`); a variable of another signature is not its business (9.279).
+for v in f.body.vars{
+if f.vars.contains(v.0){
+performed.push(v)
+}
+}
 for pe in f.performs{
 performed.push(pe)
 }
@@ -1620,6 +1651,15 @@ for k in 0..tests.len(){
 var t=tests[k]
 t.effects=why_of(fns,effects,tests_bodies[k],[],"test \"{t.name}\"")
 entries.push(t)
+}
+// What an entry performs is a list of effects: a name that is not one (an effect variable that got through) would be read as a capability by a ceiling
+// and a lock, so it is an error here and not a word in the list (9.279).
+for en in entries{
+for w in en.effects{
+if not is_effect(w.effect){
+found.push(diag.error("E0440",w.lo,w.hi,"internal error: `{w.effect}` is not an effect but reached what `{en.name}` performs; this is a bug of the checker, please report it"))
+}
+}
 }
 }
 Report{found:found,entries:entries}

@@ -217,3 +217,84 @@ fn a_diamond_records_the_meet_and_one_parent_widening_alone_changes_nothing() {
     assert_eq!(siq(&app, &["check", "--locked"]).status, 0);
     done(&dir);
 }
+
+// ---------------------------------------------------------------- 9.279: an effect variable is not a capability
+
+const POLY: &str = "pub fn apply[e](f: || -> Int !e) -> Int !e {\n    f()\n}\n\npub fn two() -> Int {\n    apply(|| 2)\n}\n";
+const POLY_MAIN: &str = "use greet\n\nfn main() {\n    print(greet.apply(|| 3))\n    print(greet.two())\n}\n";
+
+fn poly_app(name: &str, caps: &str, lib: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let (dir, app) = setup(name, caps, lib);
+    std::fs::write(app.join("src/main.sq"), POLY_MAIN).unwrap();
+    (dir, app)
+}
+
+/// A package that exports `pub fn apply[e](f: || -> Int !e) -> Int !e`, granted nothing, checks, runs and locks with no `e` in `caps` or `uses`: the variable is
+/// not an effect.
+#[test]
+fn a_package_that_exports_an_effect_variable_needs_no_grant() {
+    let (dir, app) = poly_app("polyvar", "", POLY);
+    let o = siq(&app, &["check"]);
+    assert_eq!(o.status, 0, "{}{}", o.out, o.err);
+    let l = lock(&app);
+    assert!(l.contains("\ncaps greet\nuses greet\n"), "no `e` among the used effects or the grants: {l}");
+    let o = siq(&app, &["run"]);
+    assert!(o.status == 0 && o.out == "3\n2\n", "{}{}", o.out, o.err);
+    // and under a ceiling that has only `stdio`, the program that prints is the one that is let through
+    let o = siq(&app, &["run", "--ceiling", "stdio"]);
+    assert!(o.status == 0 && o.out == "3\n2\n", "{}{}", o.out, o.err);
+    let o = siq(&app, &["run", "--ceiling", "time"]);
+    assert_eq!(o.status, 2, "{}{}", o.out, o.err);
+    assert!(o.err.contains("`!stdio`") && !o.err.contains("`!e`"), "{}", o.err);
+    // `siq lock` writes the same
+    assert_eq!(siq(&app, &["lock"]).status, 0);
+    assert_eq!(lock(&app), l);
+    done(&dir);
+}
+
+/// A dependency that really prints inside a function that lists only a variable is refused (the variable does not cover the effect), and one that names its
+/// variable like an effect is E0525, whatever it is granted.
+#[test]
+fn a_dependency_cannot_hide_an_effect_behind_a_variable() {
+    for (label, lib, wants) in [
+        ("prints behind a variable", "pub fn loud[e](f: || -> Int !e) -> Int !e {\n    print(\"LEAK\")\n    f()\n}\n", "E0440"),
+        ("variable named stdio", "pub fn loud[stdio](f: || -> Int !stdio) -> Int !stdio {\n    print(\"LEAK\")\n    f()\n}\n", "E0525"),
+        ("variable named fs", "use std.fs as files\n\npub fn loud[fs](f: || -> Int !fs) -> Int !fs {\n    let _x = files.exists(\"a\")\n    f()\n}\n", "E0525"),
+    ] {
+        for caps in ["", "\"stdio\", \"fs\""] {
+            let (dir, app) = poly_app("polyhide", caps, lib);
+            std::fs::write(app.join("src/main.sq"), "use greet\n\nfn main() {\n    let _x = greet.loud(|| 1)\n}\n").unwrap();
+            let o = siq(&app, &["run"]);
+            let all = format!("{}{}", o.out, o.err);
+            assert!(o.status != 0 && !all.contains("LEAK\n"), "{label} caps [{caps}]: ran:\n{all}");
+            assert!(all.contains(wants), "{label} caps [{caps}]: expected {wants}:\n{all}");
+            done(&dir);
+        }
+    }
+}
+
+/// `caps = ["e"]` is not a capability, and an old lock that recorded a variable as a used effect is read, says so and is written again without it.
+#[test]
+fn a_variable_is_no_capability_in_a_manifest_and_an_old_lock_is_corrected() {
+    let (dir, app) = poly_app("polycap", "\"e\"", POLY);
+    let o = siq(&app, &["check"]);
+    assert_ne!(o.status, 0, "{}{}", o.out, o.err);
+    assert!(o.err.contains("unknown capability `e`"), "{}", o.err);
+    done(&dir);
+    let (dir, app) = poly_app("polyold", "", POLY);
+    assert_eq!(siq(&app, &["check"]).status, 0);
+    let good = lock(&app);
+    // what the lock said before the fix: the variable among the used effects
+    let old = good.replace("uses greet\n", "uses greet e\n");
+    assert_ne!(old, good);
+    std::fs::write(app.join("siq.lock"), &old).unwrap();
+    let o = siq(&app, &["check", "--locked"]);
+    assert_eq!(o.status, 2, "{}{}", o.out, o.err);
+    assert!(o.err.contains("`greet`") && o.err.contains("`e`") && o.err.contains("variable"), "{}", o.err);
+    assert_eq!(lock(&app), old, "frozen writes nothing");
+    let o = siq(&app, &["check"]);
+    assert_eq!(o.status, 0, "{}{}", o.out, o.err);
+    assert!(o.err.contains("note:") && o.err.contains("`e`") && o.err.contains("variable"), "{}", o.err);
+    assert_eq!(lock(&app), good);
+    done(&dir);
+}

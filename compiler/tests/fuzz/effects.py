@@ -555,10 +555,116 @@ def t_comptime(g, b):
 def t_main_ret(g, b):
     return Body(b.lines, b.effs)
 
+# ---- effect variables (9.280): callbacks typed `!e`, the variable of a signature is never an effect
+
+def var_apply(g, pub=None):
+    """`fn applyN[e](f:||->()!e)!e{f()}`: the name, declared once per call of the place."""
+    a = g.fresh('ap')
+    pub = g.rng.random() < 0.3 if pub is None else pub
+    g.decls.append('%sfn %s[e](f:||->()!e)!e{\nf()\n}' % ('pub ' if pub else '', a))
+    return a
+
+
+def t_var_apply(g, b):
+    a = var_apply(g)
+    return Body([a + '(||{'] + b.lines + ['})'], b.effs)
+
+
+def t_var_forward(g, b):
+    a, w = var_apply(g), g.fresh('fw')
+    if g.rng.random() < 0.3:
+        g.decls.append('pub fn %s[e](g:||->()!e)!e{\n%s(g)\n}' % (w, a))
+    else:
+        g.decls.append('fn %s[e](g:||->()!e){\n%s(g)\n}' % (w, a))
+    return Body([w + '(||{'] + b.lines + ['})'], b.effs)
+
+
+def t_var_returned(g, b):
+    w, f = g.fresh('wr'), g.fresh('g')
+    g.decls.append('fn %s[e](f:||->()!e)->(||->()!e){\nf\n}' % w)
+    return Body(['let %s=%s(||{' % (f, w)] + b.lines + ['})', f + '()'], b.effs)
+
+
+def t_var_fnvalue(g, b):
+    n, w, f = g.fresh('nf'), g.fresh('wr'), g.fresh('g')
+    g.fn(n, b.lines, b.effs, pub=True, force='declare')
+    g.decls.append('fn %s[e](f:||->()!e)->(||->()!e){\nf\n}' % w)
+    if g.rng.random() < 0.5:
+        a = var_apply(g)
+        return Body(['%s(%s)' % (a, n)], b.effs)
+    return Body(['let %s=%s(%s)' % (f, w, n), f + '()'], b.effs)
+
+
+def t_var_keep(g, b):
+    h, kp, v = g.fresh('H'), g.fresh('keep'), g.fresh('h')
+    g.decls.append('struct %s{\nf:||->()\n}' % h)
+    g.decls.append('fn %s[e](f:||->()!e)->%s{\n%s{f:f}\n}' % (kp, h, h))
+    return Body(['let %s=%s(||{' % (v, kp)] + b.lines + ['})', 'let %s2=%s.f' % (v, v), v + '2()'], b.effs)
+
+
+def t_var_generic(g, b):
+    p = g.fresh('pass')
+    g.decls.append('fn %s[T,e](x:T,f:|T|->T!e)->T!e{\nf(x)\n}' % p)
+    r = g.fresh('route')
+    g.decls.append('fn %s[T](x:T,f:|T|->T)->T{\n%s(x,f)\n}' % (r, p))
+    if g.rng.random() < 0.5:
+        return Body(['let _y=%s(1,|v|{' % p] + b.lines + ['v', '})'], b.effs)
+    return Body(['let _y=%s(1,|v|{' % r] + b.lines + ['v', '})'], b.effs)
+
+
+def t_var_trait(g, b):
+    t, s, d, u = g.fresh('T'), g.fresh('S'), g.fresh('d'), g.fresh('use')
+    g.decls.append('trait %s{\nfn visit[e](self,f:||->()!e)!e\n}' % t)
+    g.decls.append('struct %s{\nn:Int\n}\nimpl %s for %s{\nfn visit[e](self,f:||->()!e)!e{\nf()\n}\n}' % (s, t, s))
+    if g.rng.random() < 0.5:
+        g.decls.append('fn %s[X:%s](x:X,f:||->()){\nx.visit(f)\n}' % (u, t))
+        return Body(['%s(%s{n:1},||{' % (u, s)] + b.lines + ['})'], b.effs)
+    return Body(['let %s=%s{n:1}' % (d, s), '%s.visit(||{' % d] + b.lines + ['})'], b.effs)
+
+
+def t_var_alias(g, b):
+    al, r = g.fresh('Hd'), g.fresh('run')
+    g.decls.append('type %s[e]=||->()!e' % al)
+    g.decls.append('fn %s[e](h:%s[e])!e{\nh()\n}' % (r, al))
+    return Body([r + '(||{'] + b.lines + ['})'], b.effs)
+
+
+def t_var_two(g, b):
+    t = g.fresh('two')
+    g.decls.append('fn %s[e1,e2](f:||->()!e1,g:||->()!e2)!e1!e2{\nf()\ng()\n}' % t)
+    return Body(['%s(||{' % t] + b.lines + ['},||{}'.replace('||{}', '||{let _z=1}') + ')'], b.effs)
+
+
+def t_var_escape(g, b):
+    """A closure given to a polymorphic function inside a `with` fake, kept and called after the block."""
+    name, ctor, cls = g.rng.choice([f for f in FAKES if g.slow or f[0] != 'net'])
+    peek = FAKE_PEEK[name]
+    w, f = g.fresh('wr'), g.fresh('g')
+    g.decls.append('fn %s[e](f:||->()!e)->(||->()!e){\nf\n}' % w)
+    k = g.rng.choice(['assign', 'value', 'direct'])
+    if k == 'assign':
+        out = ['var %s:||->()=||{}' % f, 'with %s=%s{' % (name, ctor), '%s=%s(||{' % (f, w), peek, '})', '}', f + '()']
+    elif k == 'value':
+        out = ['let %s=with %s=%s{' % (f, name, ctor), '%s(||{' % w, peek, '})', '}', f + '()']
+    else:
+        a = var_apply(g)
+        out = ['with %s=%s{' % (name, ctor), '%s(||{' % a, peek, '})', '}']
+    return Body(out + b.lines, b.effs | ({FAKE_EFF[name]} if k != 'direct' else set()))
+
+
+def t_var_named_effect(g, b):
+    """A variable named like an effect is refused (E0525), whatever the body does: a program that gets through has the effect in its set."""
+    n, v = g.fresh('sn'), g.rng.choice(['stdio', 'fs', 'net', 'env', 'time', 'rand', 'io'])
+    g.decls.append('fn %s[%s](f:||->()!%s)!%s{\nf()\n}' % (n, v, v, v))
+    return Body([n + '(||{'] + b.lines + ['})'], b.effs)
+
+
 nl = chr(10)
 PLACES = [t_cmpres, t_from_q, t_chain, t_recursive, t_closure_local, t_closure_struct, t_closure_list, t_closure_map, t_closure_ret, t_closure_param, t_closure_generic,
           t_fnvalue, t_fnvalue_in_list, t_higher, t_par, t_defer, t_branch, t_question, t_trait, t_inherent, t_generic_fn, t_eq, t_ord, t_hash, t_show,
           t_default, t_clone, t_add, t_scope, t_scope_early, t_fake, t_fake_escape, t_comptime]
+VAR_PLACES = [t_var_apply, t_var_forward, t_var_returned, t_var_fnvalue, t_var_keep, t_var_generic, t_var_trait, t_var_alias, t_var_two, t_var_escape]
+PLACES = PLACES + VAR_PLACES + VAR_PLACES + [t_var_named_effect]
 # the holes the 9.119 Log names, tried more often
 FOCUS = [t_fake_escape, t_fake_escape, t_cmpres, t_from_q, t_hash, t_default, t_ord, t_eq, t_scope, t_fake, t_show, t_add, t_clone]
 
@@ -864,6 +970,11 @@ MUTANTS = [
     ('private-call-loses-fs', 'for c in f.body.calls{\nfor x in effects.get(c.0).unwrap_or([]){\nset.push(x)\n}\n}',
      'for c in f.body.calls{\nfor x in effects.get(c.0).unwrap_or([]){\nif x!="fs"{\nset.push(x)\n}\n}\n}'),
     ('with-discharges-stdio', 'for h in expand([name.name]){\nself.handled.push(h)\n}', 'for h in expand([name.name]){\nself.handled.push(h)\n}\nself.handled.push("stdio")'),
+    # 9.280: the effect variables (the places t_var_*)
+    ('variable-shadows-effect', 'known_effects().contains(x)or x=="noalloc"or x=="nopanic"', 'known_effects().contains(x)and x!="stdio"and x!="fs"or x=="noalloc"or x=="nopanic"'),
+    ('argument-holding-function-ignored', 'some(TFn(_,_,_))=>{}\nsome(t)=>{\nif self.holds_fn(t,0){\nreturn true\n}\n}', 'some(TFn(_,_,_))=>{}\nsome(t)=>{\nif false{\nreturn true\n}\n}'),
+    ('receiver-holding-function-ignored', 'if not module{\nmatch self.etypes.get(typeck.key(base.span.lo,base.span.hi)){\nsome(t)=>{\nif self.holds_fn(t,0){', 'if not module{\nmatch self.etypes.get(typeck.key(base.span.lo,base.span.hi)){\nsome(t)=>{\nif false{'),
+    ('kept-closure-discharged-by-with', 'match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){\nsome(t)=>{\nif self.holds_fn(t,0){\nreturn true\n}\n}\nnone=>return true\n}', 'match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){\nsome(t)=>{\nif false{\nreturn true\n}\n}\nnone=>return true\n}'),
     ('with-discharges-everything', 'for h in expand([name.name]){\nself.handled.push(h)\n}', 'for h in expand([name.name]){\nself.handled.push(h)\n}\nself.handled.push("fs")\nself.handled.push("time")'),
 ]
 

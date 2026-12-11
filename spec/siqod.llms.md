@@ -209,7 +209,7 @@ A function lists its effects after its return type: `fn f() -> Int !io !panic`.
 
 - Tests replace effects: `with fs=fs.memory(){...}`, `io.input(s)` (`siq topic testing`).
 - A function with no effects is pure. A `pub` function declares all its effects; private functions and `main` have them inferred (a list there is a minimum).
-- `with v{...}` (trait `Scope`), effect variables (`fn apply[e](f: || -> Int !e) -> Int !e`), `[caps]`: `siq topic errors`.
+- `with v{...}` (trait `Scope`), effect variables (`fn apply[e](f: || -> Int !e) -> Int !e`; never named like an effect: `E0525`), `[caps]`: `siq topic errors`.
 
 ## Contracts and tests
 

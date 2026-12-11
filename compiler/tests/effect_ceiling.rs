@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::ceiling_cases::{Want, CASES, TESTS};
+use common::ceiling_cases::{Want, CASES, KNOWN_FAILURES, TESTS, VARIABLES};
 use std::path::{Path, PathBuf};
 
 fn write(dir: &Path, name: &str, src: &str) -> PathBuf {
@@ -50,6 +50,27 @@ fn the_adversarial_corpus_is_refused_under_a_narrow_ceiling() {
         let out = run(&dir, &["run", f.to_str().unwrap(), "--ceiling", NARROW]);
         judge("run", &dir, c.name, &c.want, &out);
     }
+}
+
+/// 9.279 and 9.280: effect variables are not effect names. The programs with variables (`VARIABLES`) are judged like the corpus above; the ones named in
+/// `KNOWN_FAILURES` are known to fail (written before the fix) and must still do so, so that the fix turns them green and the name is removed.
+#[test]
+fn effect_variables_are_judged_by_what_their_arguments_perform() {
+    let dir = common::scratch("ceiling-variables");
+    let mut bad = vec![];
+    for c in VARIABLES {
+        let f = write(&dir, "p.sq", c.src);
+        let out = run(&dir, &["run", f.to_str().unwrap(), "--ceiling", NARROW]);
+        let known = KNOWN_FAILURES.contains(&c.name);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| judge("run", &dir, c.name, &c.want, &out)));
+        match (known, res.is_ok()) {
+            (false, false) => bad.push(format!("{}: fails", c.name)),
+            (true, true) => bad.push(format!("{}: passes now, remove it from KNOWN_FAILURES", c.name)),
+            _ => {}
+        }
+        let _ = std::fs::remove_file(dir.join("LEAK.txt"));
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
 /// The test blocks (`test` and `prop`) of a program are held to the ceiling too, one by one, and a clean program is not refused.
