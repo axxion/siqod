@@ -1,7 +1,8 @@
 // `siq test --sim` (7.8): the world of a simulated run. One seed makes the numbers the scheduler, the faults of the memory file system
 // and the fake network and the randomness draw (`task.sys_sim_draw`), and one virtual clock answers every time call: it moves only
 // when the program sleeps or waits (`time.sleep`, `task.sleep`, a wait for a timer), so a run takes no time and the same seed gives
-// the same run, bit for bit. Everything else goes to the host underneath.
+// the same run, bit for bit. Everything else goes to the host underneath, except the real file system, network and environment, which a
+// simulated test may not touch unless it is allowed to (9.357).
 //
 // 9.356: every decision of the run (a draw with its answer, a clock read, a sleep, a random read, a call that went to the host with its
 // result) is folded into a 64-bit FNV hash, the trace hash: the same seed gives the same hash, and a test that read the real world
@@ -145,6 +146,62 @@ t
 pub fn hex16(h:Int)->Str{
 "{hex8((h>>32)&4294967295)}{hex8(h&4294967295)}"
 }
+/// The effect a host call of the real world stands for (`fs`, `net`, `env`, `proc`), or the empty text for the calls a simulated test may
+/// make (printing, ending the program, the clocks and the randomness the world owns).
+pub fn effect_of(name:Str,a:List[interp.Rv])->Str{
+if name.starts_with("fs.")or name=="net.sys_file"{
+return"fs"
+}
+if name.starts_with("net.")or(name=="task.sys_poll"and not a.is_empty()and not(match a[0]{
+RList(xs)=>xs.is_empty()
+_=>true
+})){
+return"net"
+}
+if name.starts_with("env.")or name=="io.sys_read_bytes"{
+return"env"
+}
+if name.starts_with("proc.")and name!="proc.exit"{
+return"proc"
+}
+""
+}
+/// What the refusal says: the effect, the call and its first argument when that is a text (a path, a name), never what is written or read.
+fn refusal(effect:Str,name:Str,a:List[interp.Rv])->Str{
+var arg=""
+if not a.is_empty(){
+match a[0]{
+RStr(s)=>{
+let cut=if s.byte_len()>60{"{s.byte_slice(0,60)}..."}else{s}
+arg="\"{cut}\""
+}
+RInt(i)=>arg="{i}"
+_=>{}
+}
+}
+"simulated test touched the real {effect}: {name}({arg}){callers(name)}; put it behind {if effect=="fs"{"`fs.memory()`"}else if effect=="net"{"`net.fake`"}else{"a fake"}}, or run `siq test --sim --sim-allow {effect}` to let the test reach it (the seed then no longer decides the whole run)"
+}
+// The functions of the library that make a host call, for the message.
+fn callers(name:Str)->Str{
+let who=match name{
+"fs.sys_read"=>"fs.read_text, fs.read_bytes"
+"fs.sys_write"|"fs.sys_write_bytes"=>"fs.write_text, fs.write_bytes, fs.append_text"
+"fs.exists"=>"fs.exists"
+"fs.sys_remove"=>"fs.remove"
+"fs.sys_rename"=>"fs.rename"
+"fs.sys_create_dir"=>"fs.create_dir"
+"fs.sys_list_dir"=>"fs.list_dir"
+"fs.sys_stat"=>"fs.metadata, fs.is_link"
+"net.sys_connect"=>"net.connect"
+"net.sys_listen"=>"net.listen"
+"net.sys_resolve"=>"net.resolve"
+"env.sys_get"=>"env.get"
+"env.sys_args"=>"env.args"
+"io.sys_read_bytes"=>"io.read_line, io.read_all"
+_=>""
+}
+if who==""{""}else{" (from {who})"}
+}
 /// A simulated world: the host to run the test with, the state (generator, virtual time, trace hash, entries), the log of the entries (three
 /// numbers each, kept only when asked for) and the names of the host calls in it.
 pub struct World{
@@ -189,8 +246,8 @@ i+=3
 out
 }
 /// The world of a simulated run with seed `seed`, over `inner` (the real host: files, standard output, sockets). `keep` keeps the log of the
-/// entries (for `--verify` and `--trace`).
-pub fn make(inner:host.Host,seed:Int,keep:Bool)->World{
+/// entries (for `--verify` and `--trace`); `allow` lists the real effects (`fs`, `net`, `env`, `proc`) the test may use.
+pub fn make(inner:host.Host,seed:Int,keep:Bool,allow:List[Str])->World{
 let st=Shared.new(start(seed))
 let log:Shared[List[Int]]=Shared.new([])
 let names:Shared[Map[Int,Str]]=Shared.new(Map.new())
@@ -249,6 +306,10 @@ ok(interp.Rv.RList(out))
 }
 "test.take_output"=>inner(name,a)
 _=>{
+let effect=effect_of(name,a)
+if effect!=""and not allow.contains(effect){
+return err(refusal(effect,name,a))
+}
 let r=inner(name,a)
 // What the real world answered is part of the run: a test that reads a file or a socket and sees another answer the second time
 // is caught. A line printed is counted by its length only (the printed output is compared as text).

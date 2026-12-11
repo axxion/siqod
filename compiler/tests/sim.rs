@@ -299,15 +299,68 @@ fn leaky_dir() -> PathBuf {
 #[test]
 fn a_test_that_reads_the_real_world_is_caught_by_verify_within_ten_seeds() {
     let dir = leaky_dir();
-    let o = sim(&dir, "leak.sq", &["--filter", "counter", "--verify", "--sim-runs", "10"]);
+    let o = sim(&dir, "leak.sq", &["--filter", "counter", "--sim-allow", "fs", "--verify", "--sim-runs", "10"]);
     assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
     assert!(o.stdout.contains("not reproducible") && o.stdout.contains("fs.sys_read"), "{}", o.stdout);
     let seed: u32 = o.stdout.split("simulated with seed ").nth(1).unwrap().split(':').next().unwrap().parse().unwrap();
     assert!(seed <= 10, "{}", o.stdout);
     // Without --verify the second run never happens and the leak goes unseen: that is what the flag is for.
     let _ = std::fs::remove_file(dir.join("counter.txt"));
-    let o = sim(&dir, "leak.sq", &["--filter", "counter", "--sim-runs", "10"]);
+    let o = sim(&dir, "leak.sq", &["--filter", "counter", "--sim-allow", "fs", "--sim-runs", "10"]);
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+}
+
+#[test]
+fn a_simulated_test_may_not_touch_the_real_world_unless_allowed() {
+    let dir = leaky_dir();
+    // Refused by default, naming the effect and the call, and never printing the contents.
+    let o = sim(&dir, "leak.sq", &["--filter", "reads a file", "--seed", "1"]);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("simulated test touched the real fs: fs.sys_read(\"secret.txt\")"), "{}", o.stdout);
+    assert!(o.stdout.contains("--sim-allow fs") && !o.stdout.contains("hunter2"), "{}", o.stdout);
+    // Allowed, it passes; without --sim there is nothing to refuse.
+    let ok = sim(&dir, "leak.sq", &["--filter", "reads a file", "--sim-allow", "fs", "--sim-runs", "3"]);
+    assert_eq!(ok.status, 0, "{}{}", ok.stdout, ok.stderr);
+    let plain = siq_in(&dir, &["test", "leak.sq", "--filter", "reads a file"]);
+    assert_eq!(plain.status, 0, "{}{}", plain.stdout, plain.stderr);
+    // The other effects.
+    let other = common::program(
+        "other.sq",
+        "use std.env\nuse std.net\ntest \"env\"{\nlet _v=env.get(\"PATH\")\nassert true\n}\ntest \"net\"{\nlet _c=net.connect(\"127.0.0.1\",1)\nassert true\n}\ntest \"args\"{\nlet _a=env.args()\nassert true\n}\n",
+    );
+    let o = sim(&other, "other.sq", &["--filter", "env", "--seed", "1"]);
+    assert!(o.stdout.contains("touched the real env: env.sys_get(\"PATH\")"), "{}", o.stdout);
+    let o = sim(&other, "other.sq", &["--filter", "net", "--seed", "1"]);
+    assert!(o.stdout.contains("touched the real net: net.sys_"), "{}", o.stdout);
+    let o = sim(&other, "other.sq", &["--filter", "env", "--sim-allow", "net,env", "--seed", "1"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    // The list is checked, and needs --sim.
+    let o = sim(&dir, "leak.sq", &["--sim-allow", "disk"]);
+    assert_eq!(o.status, 2, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("--sim-allow takes a list of fs, net, env and proc"), "{}", o.stderr);
+    let o = siq_in(&dir, &["test", "leak.sq", "--verify"]);
+    assert_eq!(o.status, 2, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("--verify needs --sim"), "{}", o.stderr);
+}
+
+#[test]
+fn the_manifest_can_allow_an_effect_for_the_tests_of_a_package() {
+    let dir = common::scratch("sim-manifest");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let test = "use std.fs\ntest \"reads a file\"{\nlet t=fs.read_text(\"siq.toml\")\nassert t.is_ok()\n}\n";
+    std::fs::write(dir.join("src/main.sq"), format!("fn main(){{\n}}\n{test}")).unwrap();
+    let toml = "[package]\nname = \"simallow\"\nversion = \"0.1.0\"\nedition = \"2027\"\n";
+    std::fs::write(dir.join("siq.toml"), toml).unwrap();
+    let o = siq_in(&dir, &["test", "--sim", "--sim-runs", "2"]);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("touched the real fs"), "{}", o.stdout);
+    std::fs::write(dir.join("siq.toml"), format!("{toml}\n[sim]\nallow = [\"fs\"]\n")).unwrap();
+    let o = siq_in(&dir, &["test", "--sim", "--sim-runs", "2"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    std::fs::write(dir.join("siq.toml"), format!("{toml}\n[sim]\nallow = [\"disk\"]\n")).unwrap();
+    let o = siq_in(&dir, &["test", "--sim"]);
+    assert_ne!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("[sim] allow lists `disk`") || o.stdout.contains("[sim] allow lists `disk`"), "{}{}", o.stdout, o.stderr);
 }
 
 #[test]

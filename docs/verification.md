@@ -167,7 +167,7 @@ Run it: `SIQ=PATH/siq cargo test --release --test determinism` (about 2 minutes 
 | Check | Result |
 |---|---|
 | `--verify` over 1,000 seeds of `race.sq` "one step" and "save keeps trying", and seeds 1 to 4 of `trace.sq`, `threads.sq`, `loopback.sq` | silent (no difference) |
-| a test that keeps a counter in a real file (`--verify`) | caught on seed 1: `not reproducible: entry 1 is host call fs.sys_read ...` |
+| a test that keeps a counter in a real file (`--sim-allow fs --verify`; without the allow the first read ends the test, see below) | caught on seed 1: `not reproducible: entry 1 is host call fs.sys_read ...` |
 | the same without `--verify` | passes all 10 seeds: the leak is invisible to a single run |
 | a scheduler that draws once more (`skip=sim.draw(eligible)` followed by another `sim.draw`, in a copy of the library) | the golden hashes move (`compiler/tests/sim/golden_hashes.txt` holds 12: 4 seeds of `trace.sq`, one of them 2^62 + 1, 4 of `loopback.sq`, 4 of `race.sq`; the test needs one to move) |
 | the 12 golden hashes on Linux x86-64 (a `siq` built with `--target linux`, run in WSL) | the same 12 hashes as on Windows, and `--verify` silent on `trace.sq` seed 7 |
@@ -175,6 +175,10 @@ Run it: `SIQ=PATH/siq cargo test --release --test determinism` (about 2 minutes 
 | cost of `--verify`, 2,000 seeds of `race.sq` "one step", this machine (the compile of about 0.5 s not counted) | 1.3 to 1.9 times the time of the plain run (three measurements of 2,000 seeds each, on a machine shared with other work: compile 0.5 s, plain 0.8 to 1.3 s, with `--verify` 1.3 to 1.7 s) |
 
 The golden hashes are the contract that a stored seed means the same run: they may change only with `GENERATOR` in `selfhost/src/simhost.sq` bumped in the same commit (the test says so). Version 1 was xorshift32 over the low 32 bits of the seed; version 2 is splitmix64 over all 63 bits, and the hash itself is new.
+
+## A simulated test and the real world (9.357, `compiler/tests/sim.rs`)
+
+Under `siq test --sim` the host of the run answers the clocks, the sleeps, the random bytes and `sim.draw` itself, passes printing and the capture of output, and ends the test at any other host call that reaches the real world: `fs` (`fs.*`, `net.sys_file`), `net` (`net.*`, `task.sys_poll` with sockets), `env` (`env.*`, standard input) and `proc`. The message names the effect, the call, the function of the library it came from and its first argument when that is a text, never a content: `simulated test touched the real fs: fs.sys_read("secret.txt") (from fs.read_text, fs.read_bytes); put it behind fs.memory() ...`. `--sim-allow fs,net,env,proc` or `[sim] allow = ["fs"]` in `siq.toml` lets the calls through (and into the trace hash). Tests: refusal and pass with the allow list, no content in the message, pass without `--sim`, `env` and `net`, a bad list (status 2), the manifest, `--verify` and `--sim-allow` without `--sim` (status 2). `proc` has no test: the interpreter cannot start a program (`std.proc` answers `Unsupported` before the host), so the name is accepted for a host that can, and checked by nothing yet. No `--sim` test of the repository (`compiler/tests/sim`, `examples/sim`, `par`, `rand`, `cli`) touched the real world: none changed.
 
 ## Cross-platform sweep (2026-12-11)
 

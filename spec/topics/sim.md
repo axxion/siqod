@@ -31,7 +31,7 @@ Outside `--sim` the program is not simulated: `sim.active()` is false, `sim.pick
 - **Tasks over a socket.** `net.listen` under `net.fake` is a loopback inside the process: another task `connect`s to the listener (`"localhost"`, `"127.0.0.1"`, or the host it listens on) and `accept`, `read_line`, `write` and `close` work between them, in the order the seed gives the tasks. The same faults of `connect` apply; a `write` is lost with its link (a partition: that write and every later one of either end vanish, and the readers wait for their `with_timeout`, or deadlock if they set none) one in twenty-four, arrives twice one in twelve, or arrives ahead of the bytes the reader has not taken yet one in twelve. A closed end gives the other one its end after what was sent; a partitioned link gives none.
 - **Your own faults.** `sim.chance(n)` (true about once in `n`) and `sim.pick(n)` (a number below `n`) draw from the same stream, so a handler of your own, a fake of a service, fails and varies by seed too.
 
-The real file system, real sockets and the real `env` are not simulated: put them behind `fs.memory()` and `net.fake` in the test, as without `--sim`.
+The real file system, real sockets, the real `env` and `proc` are not simulated, and a simulated test may not touch them silently: a call that reaches one ends the test with an error that names the effect and the call (`simulated test touched the real fs: fs.sys_read("x")`; never the contents). Put them behind `fs.memory()` and `net.fake`, as without `--sim`, or allow the effect on purpose: `--sim-allow fs,net,env,proc` (any of them) or `[sim] allow = ["fs"]` in `siq.toml`. An allowed effect still counts in the trace hash (below), so a test that reads something the seed does not decide is found by `--verify`. `env` also covers the arguments and standard input; `proc` is accepted for a host that can start programs (the interpreter cannot: `std.proc` answers `Unsupported`).
 
 ## Using it
 
@@ -65,6 +65,6 @@ The example `examples/sim/race.sq`: two workers claim a job (look, wait for the 
 - Only `test` blocks are simulated. `prop` and `fuzz` blocks run once as before (they have their own seeds).
 - `--sim` runs on the interpreter, on one thread (`--jobs` and `SIQ_THREADS` change nothing; `par_map`, `par_filter`, `par_reduce` and `task.pool` run their parts on it in the seed's order), and does not go with `--changed` or `--coverage`. Programs built natively or for wasm are never simulated: `sim.active()` is false there.
 - A test must not depend on what the seed leaves open: an assertion of the exact order of tasks that nothing orders is a bug the simulation will find, as is a retry loop that gives up after one try.
-- Not simulated yet: real threads of a built program (`SIQ_THREADS`), `std.http` over real sockets, `proc`, `env`, UDP between tasks, clock skew between nodes `siq test --sim` natively.
+- Not simulated: real threads of a built program (`SIQ_THREADS`), `std.http` over real sockets, `proc`, `env`, UDP between tasks, clock skew between nodes (the first four end the test unless allowed, see above); `siq test --sim` natively.
 
 See also: `siq topic testing` (`test`, `prop`, `with fs = ...`), `siq topic tasks` (tasks, channels, `select`), `siq topic net`.
