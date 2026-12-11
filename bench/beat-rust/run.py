@@ -28,6 +28,13 @@ EXT = ".exe" if os.name == "nt" else ""
 
 # class number, title, [(label, stem, args, env)], flat (also build Siqod with --flat-lists), extra twins [(suffix, info)]
 THREADS = (1, 2, 4, 8, 24)
+# Variants whose stem has a `STEM_x.rs` (a Rust twin tuned further, std only) or a `STEM_x.sq` (Siqod written the way the
+# tuned Rust is: fused loops, structure of arrays, packed keys, a hand-cut task scope). Both must print the same line.
+EXPERT_RS = {"lookup": {"hdr_phash", "tick_phash"}, "text": {"lines", "keys"}, "dispatch": {"dyn3", "dyn12"},
+             "tree": {"bst", "ast"}, "pipe": {"chain", "maps", "flat"}, "particles": {"particles"},
+             "reduce": {f"{t}thr" for t in (1, 2, 4, 8, 24)}}
+EXPERT_SQ = {"text": {"lines", "keys"}, "tree": {"bst"}, "pipe": {"chain", "maps", "flat"}, "rows": {"rows"},
+             "reduce": {f"{t}thr" for t in (1, 2, 4, 8, 24)}}
 UNCHECKED_NAMES = {"bounds": "no-bounds", "overflow": "no-overflow", "both": "no-checks"}
 CLASSES = [
     (1, "static lookup (header names, tickers)",
@@ -184,6 +191,11 @@ def main():
                     shutil.copyfile(sx, aa)
                     shutil.copymode(sx, aa)
                     systems.append(["A/A", aa, False])
+                    xs = os.path.join(HERE, stem + "_x.sq")
+                    if os.path.exists(xs) and stem in EXPERT_SQ:
+                        xx = os.path.join(work, stem + "_xsq" + EXT)
+                        build_siq(siq, xs, xx, [], {})
+                        systems.append(["siq-x", xx, False])
                     if rustc:
                         twins = [("rust", stem + ".rs", False), ("tuned", stem + "_tuned.rs", False)]
                         twins += [(sfx, f"{stem}_{sfx}.rs", info) for sfx, info in extra]
@@ -194,8 +206,15 @@ def main():
                             rx = os.path.join(work, f[:-3] + "_rs" + EXT)
                             build_rust(rustc, src, rx)
                             systems.append([name, rx, info])
+                        xr = os.path.join(HERE, stem + "_x.rs")
+                        if os.path.exists(xr) and stem in EXPERT_RS:
+                            rx = os.path.join(work, stem + "_xrs" + EXT)
+                            build_rust(rustc, xr, rx)
+                            systems.append(["rust-x", rx, False])
                     built[stem] = systems
-                systems = built[stem]
+                systems = [s for s in built[stem]
+                           if (s[0] != "siq-x" or label in EXPERT_SQ.get(stem, ())) and
+                           (s[0] != "rust-x" or label in EXPERT_RS.get(stem, ()))]
                 cargs = (vargs or [label]) + [str(div)]
                 best = {s[0]: 1e18 for s in systems}
                 allt = {s[0]: [] for s in systems}
@@ -232,6 +251,10 @@ def main():
                 if len(chk) > 40:
                     chk = chk[:37] + "..."
                 extras = [f"{n} {best[n]:.1f}" for n, _, info in systems if n not in ("siq", "A/A", "rust", "tuned")]
+                if "rust-x" in best:
+                    extras.append(f"Siqod / best Rust incl. rust-x {best['siq'] / min(rs + [best['rust-x']]):.2f}")
+                if "siq-x" in best and rs:
+                    extras.append(f"siq-x / best Rust {best['siq-x'] / min(rs + ([best['rust-x']] if 'rust-x' in best else [])):.2f}")
                 aa_cell = f"{aa:+.1f}%" + (" (noisy)" if abs(aa) > 2.0 else "")
                 if unchecked:
                     cells = " | ".join(f"{best[UNCHECKED_NAMES[m]]:.1f}" for m in unchecked)
