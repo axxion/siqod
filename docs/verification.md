@@ -348,3 +348,21 @@ Each cell is the number of passing tests of the suite on that system (a note say
 | words | 4 | 4 | 4 |  |
 | ws | 8 | 8 | 8 |  |
 | zstd | 5 | 5 | 5 |  |
+
+## Holes of the effect checker, found and closed
+
+A ceiling (`siq run --ceiling`, `siq mcp --allow`, the grants of a dependency) is as strong as the effect checker and the classes of the primitives it reads. Each hole found in them is listed here with the test that pins it. The rule: a new hole adds a row and a permanent place in the generator of `compiler/tests/fuzz/effects.py` (or in the corpus of `compiler/tests/common/ceiling_cases.rs`); `compiler/tests/claims.rs` fails for a row whose test does not exist.
+
+| Date | Item | Class | The hole and its closure | Test |
+|---|---|---|---|---|
+| 2026-12-11 | 9.112 | hidden effect | a private function, a closure, a trait object, a generic, `defer`, `comptime` or a constant performing an effect the signature does not say: charged to the public function (E0440, E0442, E0443) | `hidden_effects_of_a_dependency_are_refused` |
+| 2026-12-11 | 9.112 | entry point nobody calls | the test blocks, `@interrupt` and `@export` functions of a dependency: held to its grant | `a_test_block_of_a_dependency_stays_inside_its_grant` |
+| 2026-12-11 | 9.119 | handler | a trait impl naming an effect its trait does not (E0524), `with io` discharging more than input, a closure that outlives its `with` (9.166) | `the_adversarial_corpus_is_refused_under_a_narrow_ceiling` |
+| 2026-12-11 | 9.279 | effect variable | a type variable named like an effect, a function value given to a function with an effect variable (E0525) | `effect_variables_are_judged_by_what_their_arguments_perform` |
+| 2026-12-11 | 9.163 | argument injection | an argument that starts a second command on Windows or begins with `-` | `an_argument_cannot_start_a_second_command` |
+| 2026-12-11 | 9.365 | wrong resource | a file read declared `!net`, and primitives named directly under `with net = net.fake(..)`: a file is `!fs`, the primitives only the library needs are `pub(pkg)` and `!unsafe` for others | `a_dependency_cannot_reach_the_system_through_a_primitive_of_another_resource`, `internal_primitives_are_not_reachable_from_user_code`, `every_primitive_of_std_has_a_row_with_the_effect_of_its_resource` |
+| 2026-12-11 | 9.366 | gate parity | the file gate of a program weaker than the gate of the tools (names of the trust boundary, odd names) | `one_gate_for_the_files_a_program_opens_and_the_paths_a_tool_is_given` |
+| 2026-12-11 | 9.366 | link | a link or junction inside the root followed by a program | `a_program_does_not_follow_a_link_inside_the_root` |
+| 2026-12-11 | 9.366 | dependency outside the root | a `path` dependency outside the root loaded by the tools | `a_path_dependency_outside_the_root_is_refused` |
+| 2026-12-11 | 9.367 | empty setting | an empty `SIQ_EFFECT_CEILING` read as no ceiling | `a_blank_ceiling_variable_never_opens_the_server` |
+| 2026-12-11 | 9.368 | check and run | the sources read twice, a file changing in between | `a_source_changed_between_the_check_and_the_run_is_refused` |

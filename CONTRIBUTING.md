@@ -32,6 +32,7 @@ For a program of your own: `bin/siq check FILE`, `bin/siq run FILE`, `bin/siq te
 ## Rules for a change
 
 - **Library or compiler change**: add the test that fails without it, in the Rust test file for that area or as a Siqod `test` block.
+- **A new primitive** (an `@intrinsic` of `compiler/std`): add its row to `compiler/tests/primitives.table` (`compiler/tests/primitives.rs` fails without it). The effect of a primitive names its resource: a `pub` primitive carries the effect of what it touches (a file `!fs`, a socket `!net`, a clock `!time`, entropy `!rand`, a process `!proc`, the console `!stdio`, raw memory `!unsafe`); what only the library needs is `pub(pkg)` or private, and user code that names it performs `!unsafe`.
 - **Generated files** (`selfhost/src/stdsrc.sq`, `compiler/std/unicode_data.sq`, recorded expectations) say in their header which script writes them. Run the script; do not edit them by hand.
 - **Spec size limits** (checked by `compiler/tests/spec.rs`): `spec/siqod.llms.md` under 16,000 characters, `spec/core.md` at most 4,400, each sheet in `spec/topics/` under 9,000. They are read whole by a model, so a sentence added must pay for itself. Every code example in them is compiled by the suite.
 - **Docs**: a finished item adds one entry to the Log in `docs/tasks.md` with what was checked and on which systems. Do not claim a target or system as verified unless a test ran there.
