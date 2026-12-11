@@ -130,3 +130,16 @@ See the Log entry of this item in `docs/tasks.md` for the numbers of the last ru
 make: file and network I/O, windows, GPU and audio, `asm`, `ffi` (they have tests of their own and are not deterministic
 across hosts), programs that read their input, tasks with real parallelism beyond `par_map`, and anything that needs more than
 one module.
+
+## Mutated inputs, not generated programs
+
+The generator above checks that the backends agree. `cargo test --release --test fuzz` (`compiler/tests/fuzz.rs`, `fuzz/process.rs`) checks
+the other promise: no input may make the compiler or a library parser trap, hang or crash. Mutated files, deterministic from
+`SIQ_FUZZ_SEED` (`SIQ_FUZZ_ITERS` of each kind), go to the front end (`siq check`, `siq fmt`), the library parsers (JSON, URL, DEFLATE,
+regex, PNG, CSV, dates, HTTP, TLS records, X.509, PEM), the language server's framing, and, in `the_manifest_and_lock_readers_*`, to
+`siq.toml` and `siq.lock`: `siq check`, `lock`, `semver` and `check` again are run on each mutated manifest or lock, and status 0, 1
+and 2 are answers, anything else is a finding. The inputs it found stay in `compiler/tests/fuzz/corpus/KIND/` and are replayed first
+(`corpus/package/`: `NAME.lock` is a lock next to a good manifest, any other file a manifest). `compiler/tests/lock_malformed.rs` is the
+table of hand-made damage (doubled or orphaned `dep`, `caps` and `uses`, the format line, huge numbers, CR and LF, a byte order mark, NUL,
+bytes that are not UTF-8, empty and truncated files, very long lines) that every command which reads the two files must end in a message.
+The whole binary takes about eight minutes: run it alone.
