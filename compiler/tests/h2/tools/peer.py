@@ -240,7 +240,20 @@ def main():
             break
     print(f'streams: refused {refused}')
     c.close()
-    # Streams opened and reset in a row (a rapid reset): the server goes on.
+    # Streams opened and reset in a row (the rapid reset of CVE-2023-44487): a few are fine (50 pairs, as a client that cancels), 2000 end the connection
+    # with ENHANCE_YOUR_CALM (11), and the handlers started stay at the budget.
+    c = Conn(port)
+    c.start()
+    batch = b''
+    for i in range(50):
+        sid = 1 + 2 * i
+        batch += frame(1, 5, sid, c.enc.encode([(':method', 'GET'), (':scheme', 'http'), (':path', '/hello'), (':authority', 'peer.test')])) + frame(3, 0, sid, struct.pack('>I', 8))
+    c.send(batch)
+    time.sleep(0.5)
+    c.request(5000 * 2 + 1, '/hello')
+    status, n, body, trouble = c.response(10001)
+    print(f'rapid reset, 50 pairs: {status} {body.decode()} {trouble}')
+    c.close()
     c = Conn(port)
     c.start()
     batch = b''
@@ -248,10 +261,13 @@ def main():
         sid = 1 + 2 * i
         batch += frame(1, 5, sid, c.enc.encode([(':method', 'GET'), (':scheme', 'http'), (':path', '/hello'), (':authority', 'peer.test')])) + frame(3, 0, sid, struct.pack('>I', 8))
     c.send(batch)
-    time.sleep(0.5)
-    c.request(5000 * 2 + 1, '/hello')
-    status, n, body, trouble = c.response(10001)
-    print(f'rapid reset: {status} {body.decode()} {trouble}')
+    print(f'rapid reset, 2000 pairs: goaway {c.goaway_code()}')
+    c.close()
+    c = Conn(port)
+    c.start()
+    c.request(1, '/count')
+    status, n, body, trouble = c.response(1)
+    print(f'handlers started by the floods: {int(body.decode()) <= 150}')
     c.close()
     # The end.
     c = Conn(port)

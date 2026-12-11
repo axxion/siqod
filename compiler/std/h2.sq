@@ -3,7 +3,7 @@
 // the settings of both sides, HPACK (`std.hpack`) for each direction, the streams with their states and their flow-control windows
 // (connection and stream), the queue of the data a window does not let go yet, PING, GOAWAY, RST_STREAM and the limits that make
 // hostile input harmless (the size of a frame is checked from its nine-byte head, the header block and the body are bounded, the
-// streams the peer may open are counted, a flood of cheap frames ends the connection). Priority is ignored, push is refused.
+// streams the peer may open are counted, a flood of cheap frames, streams reset before an answer (rapid reset, CVE-2023-44487) and control frames that pile up unread end the connection with ENHANCE_YOUR_CALM). Priority is ignored, push is refused.
 // `std.http` drives a `Core` over a socket (`http.get_h2`, `Server.h2`); it also runs on `wasm`, where there are no sockets.
 /// A connection error (the peer is told with GOAWAY and the connection ends): the HTTP/2 error code and what was wrong.
 @derive(Eq,Show)
@@ -112,10 +112,16 @@ pub table:Int
 pub max_body:Int
 /// Whether a server allows extended CONNECT (RFC 8441: SETTINGS_ENABLE_CONNECT_PROTOCOL, the `:protocol` pseudo-header, which is what WebSocket over HTTP/2 uses). A client never sends the setting.
 pub connect_protocol:Bool
+/// Streams a client may open and reset before the server sent the first byte of the answer, counted over a connection (a server's budget against the rapid reset of CVE-2023-44487; the streams a client cancels while the answer is coming are not counted). The count falls by `reset_rate` a second (see `Core.tick`); one more than the budget ends the connection with ENHANCE_YOUR_CALM. 0: no limit.
+pub max_resets:Int
+/// How many of those resets are forgiven each second.
+pub reset_rate:Int
+/// Frames the core queued on its own for the peer (acknowledgements of SETTINGS and PING, resets) that `take` has not fetched yet; one more ends the connection with ENHANCE_YOUR_CALM (RFC 9113 10.5, a peer that sends and does not read). 0: no limit.
+pub max_queued:Int
 }
-/// The defaults: 100 streams, 65535-byte windows, frames of 16384, a header list of 64 KiB, a table of 4096, bodies of 64 MiB.
+/// The defaults: 100 streams, 65535-byte windows, frames of 16384, a header list of 64 KiB, a table of 4096, bodies of 64 MiB, 100 resets before an answer (and 100 more each second), 10000 queued control frames.
 pub fn options()->h2.Options{
-h2.Options{max_streams:100,window:65535,conn_window:65535,max_frame:16384,max_list:65536,table:4096,max_body:67108864,connect_protocol:false}
+h2.Options{max_streams:100,window:65535,conn_window:65535,max_frame:16384,max_list:65536,table:4096,max_body:67108864,connect_protocol:false,max_resets:100,reset_rate:100,max_queued:10000}
 }
 struct Set{
 table:Int
@@ -148,6 +154,8 @@ bodiless:Bool
 tunnel:Bool
 // Trailers to send after the data that is queued (they end the message).
 trail:Opt[List[(Str,Str)]]
+// The head of the answer was sent: a reset after it is a client that cancels a download, not a reset before an answer.
+answered:Bool
 }
 const MAXWIN:Int=2147483647
 /// One side of an HTTP/2 connection: build with `client` or `server`.
@@ -181,11 +189,16 @@ priv dead:Bool
 priv fatal:h2.Err
 priv events:List[h2.Event]
 priv cheap:Int
+// The clock the host gives with `tick` (milliseconds), the resets before an answer that count against the budget and when they were last forgiven, the control frames queued since `take`.
+priv now:Int
+priv reset_used:Int
+priv reset_at:Int
+priv ctl:Int
 }
 fn new_core(server:Bool,o:h2.Options)->h2.Core{
 let local=h2.Set{table:o.table,push:0,streams:o.max_streams,window:o.window,frame:o.max_frame,list:o.max_list,connect:if o.connect_protocol{1}else{0}}
 let peer=h2.Set{table:4096,push:1,streams:2147483647,window:65535,frame:16384,list:2147483647,connect:0}
-var c=h2.Core{server:server,buf:Bytes.of([]),pos:0,out:[],need_preface:server,got_settings:false,local:local,peer:peer,opts:o,enc:hpack.encoder(4096),dec:hpack.decoder(o.table,o.max_list),streams:Map.new(),send_win:65535,recv_win:65535,conn_unacked:0,acked:false,next_id:if server{2}else{1},last_in:0,hdr_sid:0,hdr_end:false,hdr_parts:[],hdr_size:0,hdr_frames:0,sent_goaway:false,gone:false,dead:false,fatal:h2.Err{code:0,why:""},events:[],cheap:0}
+var c=h2.Core{server:server,buf:Bytes.of([]),pos:0,out:[],need_preface:server,got_settings:false,local:local,peer:peer,opts:o,enc:hpack.encoder(4096),dec:hpack.decoder(o.table,o.max_list),streams:Map.new(),send_win:65535,recv_win:65535,conn_unacked:0,acked:false,next_id:if server{2}else{1},last_in:0,hdr_sid:0,hdr_end:false,hdr_parts:[],hdr_size:0,hdr_frames:0,sent_goaway:false,gone:false,dead:false,fatal:h2.Err{code:0,why:""},events:[],cheap:0,now:0,reset_used:0,reset_at:0,ctl:0}
 if not server{
 c.out.push(h2.preface())
 }
@@ -362,7 +375,37 @@ impl h2.Core{
 pub fn take(mut self)->Bytes{
 let b=Bytes.join_all(self.out)
 self.out=[]
+self.ctl=0
 b
+}
+/// Tells the core what time it is, in milliseconds from any fixed point: the budget of resets before an answer (`Options.max_resets`) is forgiven as time goes by (`reset_rate` a second). A host that never calls it has the budget once for the whole connection.
+pub fn tick(mut self,now_ms:Int){
+if now_ms>self.now{
+self.now=now_ms
+}
+}
+// Queues a frame the core sends on its own (not an answer to something the host asked for): they are counted until `take`, so that a peer that sends and never reads cannot make them grow without bound.
+fn queue_ctl(mut self,frame:Bytes){
+self.out.push(frame)
+self.ctl+=1
+}
+// Counts a stream the peer reset before the first byte of its answer; false when that is more than the budget allows.
+fn spend_reset(mut self)->Bool{
+let rate=self.opts.reset_rate
+if self.reset_used==0{
+self.reset_at=self.now
+}else if rate>0{
+let credit=(self.now-self.reset_at)*rate/1000
+if credit>=self.reset_used{
+self.reset_used=0
+self.reset_at=self.now
+}else if credit>0{
+self.reset_used-=credit
+self.reset_at+=credit*1000/rate
+}
+}
+self.reset_used+=1
+self.reset_used<=self.opts.max_resets
 }
 /// Whether bytes wait to be written.
 pub fn has_output(self)->Bool{
@@ -489,7 +532,7 @@ if n==":method"{
 method=v
 }
 }
-self.streams.insert(sid,h2.Stream{id:sid,local_end:end,remote_end:false,send_win:self.peer.window,recv_win:self.recv0(),pend:Bytes.of([]),fin:false,headed:false,trailed:false,declared:-1,got:0,bodiless:method=="HEAD",tunnel:method=="CONNECT",trail:none})
+self.streams.insert(sid,h2.Stream{id:sid,local_end:end,remote_end:false,send_win:self.peer.window,recv_win:self.recv0(),pend:Bytes.of([]),fin:false,headed:false,trailed:false,declared:-1,got:0,bodiless:method=="HEAD",tunnel:method=="CONNECT",trail:none,answered:false})
 self.write_block(sid,fields,end)?
 ok(sid)
 }
@@ -507,11 +550,12 @@ return err(h2.Err{code:h2.STREAM_CLOSED,why:"the stream {sid} has been ended on 
 if end and(s.pend.len()>0){
 return err(h2.Err{code:h2.INTERNAL_ERROR,why:"trailers after data that is queued: send them with `end_data`"})
 }
-if end{
 var t=s
+t.answered=true
+if end{
 t.local_end=true
-self.streams.insert(sid,t)
 }
+self.streams.insert(sid,t)
 }
 none=>return err(h2.Err{code:h2.STREAM_CLOSED,why:"no open stream {sid}"})
 }
@@ -728,6 +772,9 @@ return err(self.fail(h2.PROTOCOL_ERROR,"a {h2.frame_name(f.kind)} frame inside a
 if self.cheap>10000{
 return err(self.fail(h2.ENHANCE_YOUR_CALM,"too many frames that carry nothing"))
 }
+if self.opts.max_queued>0 and self.ctl>self.opts.max_queued{
+return err(self.fail(h2.ENHANCE_YOUR_CALM,"more than {self.opts.max_queued} frames queued for a peer that does not read"))
+}
 match f.kind{
 0=>self.on_data(f)
 1=>self.on_headers(f)
@@ -762,7 +809,7 @@ sid>=self.next_id
 }
 // A stream error on a stream that may not exist (an RST_STREAM goes out only for streams that are not idle).
 fn refuse(mut self,sid:Int,code:Int){
-self.out.push(h2.encode_frame(3,0,sid,h2.u32(code)))
+self.queue_ctl(h2.encode_frame(3,0,sid,h2.u32(code)))
 if self.streams.contains(sid){
 self.streams.remove(sid)
 self.events.push(h2.Event.Reset(sid,code))
@@ -779,9 +826,16 @@ return err(self.fail(h2.FRAME_SIZE_ERROR,"RST_STREAM of {f.payload.len()} bytes"
 if self.is_idle(f.stream){
 return err(self.fail(h2.PROTOCOL_ERROR,"RST_STREAM on a stream that is idle"))
 }
-if self.streams.contains(f.stream){
+match self.streams.get(f.stream){
+some(t)=>{
 self.streams.remove(f.stream)
 self.events.push(h2.Event.Reset(f.stream,h2.read32(f.payload,0)))
+// A client that opens streams and resets them before the first byte of the answer makes the server do the work and none of the waiting (CVE-2023-44487); resets of streams that were answered, and of those that ended, are not counted.
+if self.server and not t.answered and self.opts.max_resets>0 and not self.spend_reset(){
+return err(self.fail(h2.ENHANCE_YOUR_CALM,"more than {self.opts.max_resets} streams reset before an answer"))
+}
+}
+none=>{}
 }
 ok(())
 }
@@ -796,7 +850,7 @@ return err(self.fail(h2.FRAME_SIZE_ERROR,"PING of {f.payload.len()} bytes"))
 if(f.flags&1)!=0{
 self.events.push(h2.Event.Pong(f.payload))
 }else{
-self.out.push(h2.encode_frame(6,1,0,f.payload))
+self.queue_ctl(h2.encode_frame(6,1,0,f.payload))
 }
 ok(())
 }
@@ -942,7 +996,7 @@ _=>{}
 }
 }
 self.got_settings=true
-self.out.push(h2.encode_frame(4,1,0,Bytes.of([])))
+self.queue_ctl(h2.encode_frame(4,1,0,Bytes.of([])))
 self.pump()
 ok(())
 }
@@ -1108,17 +1162,17 @@ return ok(())
 }
 self.last_in=sid
 if self.sent_goaway{
-self.out.push(h2.encode_frame(3,0,sid,h2.u32(h2.REFUSED_STREAM)))
+self.queue_ctl(h2.encode_frame(3,0,sid,h2.u32(h2.REFUSED_STREAM)))
 return ok(())
 }
 if self.count(false)>=self.local.streams{
-self.out.push(h2.encode_frame(3,0,sid,h2.u32(h2.REFUSED_STREAM)))
+self.queue_ctl(h2.encode_frame(3,0,sid,h2.u32(h2.REFUSED_STREAM)))
 return ok(())
 }
 let checked=match h2.check(fields,0,self.local.connect==1){
 ok(len)=>len
 err(_)=>{
-self.out.push(h2.encode_frame(3,0,sid,h2.u32(h2.PROTOCOL_ERROR)))
+self.queue_ctl(h2.encode_frame(3,0,sid,h2.u32(h2.PROTOCOL_ERROR)))
 return ok(())
 }
 }
@@ -1130,9 +1184,9 @@ method=v
 }
 // A tunnel has no length: its content-length (if any) means nothing.
 let len=if method=="CONNECT"{-1}else{checked}
-let st=h2.Stream{id:sid,local_end:false,remote_end:end,send_win:self.peer.window,recv_win:self.recv0(),pend:Bytes.of([]),fin:false,headed:true,trailed:false,declared:len,got:0,bodiless:method=="HEAD",tunnel:method=="CONNECT",trail:none}
+let st=h2.Stream{id:sid,local_end:false,remote_end:end,send_win:self.peer.window,recv_win:self.recv0(),pend:Bytes.of([]),fin:false,headed:true,trailed:false,declared:len,got:0,bodiless:method=="HEAD",tunnel:method=="CONNECT",trail:none,answered:false}
 if end and len>0{
-self.out.push(h2.encode_frame(3,0,sid,h2.u32(h2.PROTOCOL_ERROR)))
+self.queue_ctl(h2.encode_frame(3,0,sid,h2.u32(h2.PROTOCOL_ERROR)))
 return ok(())
 }
 self.streams.insert(sid,st)
