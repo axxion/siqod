@@ -1662,3 +1662,46 @@ fn the_default_is_still_open() {
     assert!(!failed && text == "outside\n0\n", "{text}");
     c.finish();
 }
+
+/// 9.367: an empty or blank `SIQ_EFFECT_CEILING` is never "no ceiling": a harness template that expands an unset variable to nothing
+/// must not open the server. The server ends with status 2 and says that `none` is the empty ceiling and an unset variable is no
+/// ceiling; `--allow ""` stays the empty ceiling.
+#[test]
+fn a_blank_ceiling_variable_never_opens_the_server() {
+    let own = PathBuf::from(common::siq().to_string_lossy().trim_start_matches("\\\\?\\").to_string());
+    for blank in ["", " ", "  ", "\t", " \t "] {
+        let out = Command::new(&own).arg("mcp").stdin(Stdio::null()).env("SIQ_EFFECT_CEILING", blank).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(2), "{blank:?}: the server must not start; stderr: {err}");
+        assert!(err.contains("SIQ_EFFECT_CEILING") && err.contains("none") && err.contains("unset"), "{blank:?}: {err}");
+        assert!(out.stdout.is_empty(), "{blank:?}: nothing on the protocol stream");
+    }
+    // `--allow ""` is the empty ceiling: everything is refused.
+    let mut c = Client::start_with(None, &["--allow", ""], None);
+    let (text, failed) = c.tool("run", "{\"source\":\"print(1)\"}");
+    assert!(failed && text.starts_with("refused (effects)"), "{text}");
+    c.finish();
+    // The variable alone as `none` is the empty ceiling too.
+    let mut c = Client::start_env(None, &[], None, &[("SIQ_EFFECT_CEILING", "none")]);
+    let (text, failed) = c.tool("run", "{\"source\":\"print(1)\"}");
+    assert!(failed && text.starts_with("refused (effects)"), "{text}");
+    c.finish();
+}
+
+/// 9.367: `--allow io` is a group that includes `fs`, `net`, `proc` and `env` (not the console alone): one note on the error stream,
+/// never on the protocol stream.
+#[test]
+fn the_io_group_is_noted_on_the_error_stream_only() {
+    let own = PathBuf::from(common::siq().to_string_lossy().trim_start_matches("\\\\?\\").to_string());
+    let run = |allow: &str| {
+        let out = Command::new(&own).arg("mcp").arg("--allow").arg(allow).stdin(Stdio::null()).env_remove("SIQ_EFFECT_CEILING").output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    let (code, stdout, stderr) = run("io");
+    assert_eq!(code, Some(0));
+    assert!(stdout.is_empty(), "the protocol stream stays clean: {stdout}");
+    assert!(stderr.contains("`io`") && stderr.contains("fs") && stderr.contains("net") && stderr.contains("proc") && stderr.contains("env"), "{stderr}");
+    assert_eq!(stderr.matches("note:").count(), 1, "one note: {stderr}");
+    let (_, _, stderr) = run("stdio,fs");
+    assert!(!stderr.contains("`io`"), "no note without the group: {stderr}");
+}
