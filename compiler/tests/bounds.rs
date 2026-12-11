@@ -46,7 +46,7 @@ fn each_way_to_allocate_is_refused() {
         ("a `mut` parameter with a `Float` result", "pub fn f(mut b: Buf[Int]) -> Float !noalloc {\n    0.0\n}\nfn main() {}\n", "E0511"),
         ("a result and two `mut` parameters (7.9b3)", "pub fn f(mut a: Buf[Int], mut b: Buf[Int]) -> Int !noalloc {\n    0\n}\nfn main() {}\n", "E0511"),
         ("a call of an unbounded function", "pub fn g(x: Int) -> Int {\n    x\n}\npub fn f(x: Int) -> Int !noalloc {\n    g(x)\n}\nfn main() {}\n", "E0513"),        ("`?` that turns the error into text", "pub fn f(r: Res[Int, Int]) -> Res[Int, Str] !noalloc {\n    let v = r?\n    ok(v)\n}\nfn main() {}\n", "E0511"),
-        ("a closure written inside, given to a library function (7.9d: a closure is built where the callee is not inlined, and a bounded function is not)", "pub fn f(o: Opt[Int]) -> Int !noalloc {\n    o.map_or(0, |x| x.wrap_mul(2))\n}\nfn main() {}\n", "E0511"),
+        ("a closure that captures, given to a library function (7.9d2: one that captures nothing is called directly and is free)", "pub fn f(o: Opt[Int], k: Int) -> Int !noalloc {\n    o.map_or(0, |x| x.wrap_mul(k))\n}\nfn main() {}\n", "E0511"),
     ];
     for (what, src, code) in cases {
         assert!(has(src, code), "{what}: {code} expected, got {:?}", common::codes(src));

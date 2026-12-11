@@ -154,13 +154,27 @@ cur=out
 // Callees before callers: a function is optimized before it is copied anywhere.
 var info=call_info(funcs,roots)
 let scope=noalloc_scope(funcs)
+var total=0
+for g in funcs{
+total+=func_size(g)
+}
+var sp=Spec{keys:Map.new(),budget:SPEC_FLOOR+total/SPEC_SHARE}
 for fi in info.order{
 var f=cur[fi]
 inline_into(mut f,fi,cur,info,scope[fi])
 if checking{
 note(mut found,cur,f,cx,"inline")
 }
+if passes&FOLD!=0{
+specialize(mut f,fi,mut cur,mut info,mut sp,cx,passes,scope[fi],0,checking,mut found)
+}
+let indirect=count_indirect(f)
 optimize_with(mut f,cx,passes,if checking{some(cur)}else{none},mut found)
+// Calls of closures that are known now are direct calls: the closure's function may be inlined.
+if count_indirect(f)<indirect{
+inline_into(mut f,fi,cur,info,scope[fi])
+optimize_with(mut f,cx,passes,if checking{some(cur)}else{none},mut found)
+}
 cur.set(fi,f)
 if passes&PURE!=0{
 budget=fold_rounds(mut cur,cx,fi,passes,budget)
@@ -1002,6 +1016,22 @@ FCopy(Int)
 // The instruction is replaced by another one.
 FInst(sir.Inst)
 }
+// Can a closure value take these parameters (`codegen.classify`, `check_supported`): at most `ints` in integer registers, 8 floats, no SIMD vector.
+fn closure_regs(tys:List[types.Ty],ints:Int)->Bool{
+var ni=0
+var nf=0
+for t in tys{
+if types.vector_lane(t).is_some(){
+return false
+}
+if is_float(t){
+nf+=1
+}else{
+ni+=1
+}
+}
+ni<=ints and nf<=8
+}
 pub fn simplify(f:sir.Func,rep:List[Int],inst:sir.Inst)->Fold{
 match inst{
 IBin(op0,a0,b0)=>{
@@ -1204,6 +1234,32 @@ ys.push(find(rep,x))
 }
 ys.set(i,find(rep,y0))
 Fold.FInst(sir.Inst.IStruct(adt,ys))
+}
+_=>Fold.FNo
+}
+}
+// A closure that was just made is called directly: its captures first, as its function takes them (7.9d2).
+ICallIndirect(c0,xs)=>{
+match inst_of(f,find(rep,c0)){
+some(IClosure(h,caps))=>{
+var ys:List[Int]=[]
+var tys:List[types.Ty]=[]
+for c in caps{
+ys.push(find(rep,c))
+tys.push(f.values[find(rep,c)].ty)
+}
+var args:List[types.Ty]=[]
+for x in xs{
+ys.push(find(rep,x))
+args.push(f.values[find(rep,x)].ty)
+tys.push(f.values[find(rep,x)].ty)
+}
+// What the code generator refuses of a closure value is refused with the optimizer off as well (`closure_regs`).
+if closure_regs(args,5)and closure_regs(tys,6){
+Fold.FInst(sir.Inst.ICall(h,ys))
+}else{
+Fold.FNo
+}
 }
 _=>Fold.FNo
 }
@@ -3543,7 +3599,11 @@ some(ICall(g,_))=>{
 succ[i].push(g)
 sites.set(g,sites[g]+1)
 }
-some(IClosure(g,_))=>sites.set(g,sites[g]+2)
+some(IClosure(g,_))=>{
+// The closure's function is finished before the function that makes it (a call of it is direct once the closure is known).
+succ[i].push(g)
+sites.set(g,sites[g]+2)
+}
 _=>{}
 }
 }
@@ -3933,6 +3993,236 @@ none=>{}
 }
 let noargs:List[Int]=[]
 f.blocks[b].term=some(sir.Term.TJump(base,noargs))
+}
+// ---------------------------------------------------------------------------------- specialization
+// 9.93: a call of a function that is not inlined (it has a loop, or is big) with a closure that is made right there gets a copy of the
+// function in which that parameter is the closure: its captures are parameters of the copy, the closure is built in its first block and
+// a call of it is direct (the fold of `ICallIndirect`), so the optimizer inlines the closure's function into the copy's loop. A
+// copy is made once for each function and set of closure functions (`Spec.keys`).
+// The biggest function that is copied.
+const SPEC_CALLEE=160
+// The biggest closure function that is given to a copy (what the inliner takes into a loop, `SMALL_LOOP`).
+const SPEC_LAMBDA=40
+// Copies inside copies, and the depth of the search for a call of the parameter.
+const SPEC_DEPTH=3
+// Instructions of copies a program may hold, besides those of the functions that `!noalloc` code reaches: a part of the program's size
+// (and `SPEC_FLOOR`).
+const SPEC_FLOOR=2000
+const SPEC_SHARE=16
+struct Spec{
+keys:Map[Str,Int]
+budget:Int
+}
+// Does function `g` call its parameter `i` (or give it to one that does)?
+fn calls_param(funcs:List[sir.Func],g:Int,i:Int,depth:Int)->Bool{
+let c=funcs[g]
+if c.blocks.is_empty()or i>=c.blocks[0].params.len(){
+return false
+}
+let p=c.blocks[0].params[i]
+var called=false
+for blk in c.blocks{
+for v in blk.insts{
+match inst_of(c,v){
+some(ICallIndirect(x,xs))=>{
+if x==p{
+// A call that the code generator refuses stays as it is (it is refused with the optimizer off as well).
+if not closure_regs(xs.map(|a|c.values[a].ty),5){
+return false
+}
+called=true
+}
+}
+some(ICall(h,xs))=>{
+if depth<SPEC_DEPTH and h!=g and not called{
+for j in 0..xs.len(){
+if xs[j]==p and calls_param(funcs,h,j,depth+1){
+called=true
+}
+}
+}
+}
+_=>{}
+}
+}
+}
+called
+}
+fn count_indirect(f:sir.Func)->Int{
+var n=0
+for blk in f.blocks{
+for v in blk.insts{
+match inst_of(f,v){
+some(ICallIndirect(_,_))=>n+=1
+_=>{}
+}
+}
+}
+n
+}
+// The copy of `callee` whose parameters `sel` ((index, closure function, captures) triples) are closures: in their place come the
+// captures, in order.
+fn specialized(callee:sir.Func,sel:List[(Int,Int,Int)],funcs:List[sir.Func])->sir.Func{
+var c=callee
+let entry=callee.blocks[0].params
+var ps:List[Int]=[]
+var tys:List[types.Ty]=[]
+var bor:List[Bool]=[]
+var shift:List[Int]=[]
+var made:List[Int]=[]
+for i in 0..entry.len(){
+var h=-1
+var n=0
+for s in sel{
+if s.0==i{
+h=s.1
+n=s.2
+}
+}
+shift.push(ps.len())
+if h<0{
+ps.push(entry[i])
+tys.push(callee.params[i])
+bor.push(callee.borrowed[i])
+}else{
+let hp=funcs[h].params
+var caps:List[Int]=[]
+for j in 0..n{
+let nv=c.values.len()
+c.values.push(sir.ValueData{ty:hp[j],def:sir.ValueDef.DParam(0,0),at:0})
+caps.push(nv)
+ps.push(nv)
+tys.push(hp[j])
+bor.push(true)
+}
+c.values[entry[i]].def=sir.ValueDef.DInst(sir.Inst.IClosure(h,caps))
+made.push(entry[i])
+}
+}
+for i in 0..ps.len(){
+match c.values[ps[i]].def{
+DParam(_,_)=>c.values[ps[i]].def=sir.ValueDef.DParam(0,i)
+_=>{}
+}
+}
+var muts:List[Int]=[]
+for m in callee.mut_params{
+muts.push(shift[m])
+}
+var insts=made
+for v in c.blocks[0].insts{
+insts.push(v)
+}
+c.blocks[0].params=ps
+c.blocks[0].insts=insts
+c.params=tys
+c.borrowed=bor
+c.mut_params=muts
+c
+}
+// The calls of `f` (function `me`, whose finished callees are in `funcs`) that get a copy of the callee for the closures they are given.
+fn specialize(mut f:sir.Func,me:Int,mut funcs:List[sir.Func],mut info:CallInfo,mut sp:Spec,cx:tyctx.Cx,passes:Int,scoped:Bool,depth:Int,checking:Bool,mut found:List[Str]){
+if depth>=SPEC_DEPTH{
+return
+}
+let nb=f.blocks.len()
+for b in 0..nb{
+let insts=f.blocks[b].insts
+for v in insts{
+match inst_of(f,v){
+some(ICall(g,args))=>{
+if g==me or g>=info.sizes.len()or info.recursive[g]or info.blocked[g]or info.sizes[g]==0 or info.sizes[g]>SPEC_CALLEE{
+continue
+}
+let callee=funcs[g]
+if callee.blocks.is_empty()or args.len()!=callee.blocks[0].params.len()or callee.name.starts_with("prof."){
+continue
+}
+var sel:List[(Int,Int,Int)]=[]
+var key="{g}"
+for i in 0..args.len(){
+match inst_of(f,args[i]){
+some(IClosure(h,caps))=>{
+var ok=h!=me and h<info.sizes.len()and callee.borrowed[i]and not callee.mut_params.contains(i)
+if ok{
+match callee.params[i]{
+TFn(_,_,_)=>{}
+_=>ok=false
+}
+}
+if ok{
+ok=closure_regs(funcs[h].params,6)and info.sizes[h]>0 and info.sizes[h]<=SPEC_LAMBDA and not info.recursive[h]and not info.blocked[h]and not info.loops[h]and funcs[h].params.len()>=caps.len()
+}
+if ok and calls_param(funcs,g,i,0){
+sel.push((i,h,caps.len()))
+key="{key}:{i}={h}"
+}
+}
+_=>{}
+}
+}
+if sel.is_empty(){
+continue
+}
+var cid=-1
+match sp.keys.get(key){
+some(x)=>cid=x
+none=>{
+let size=info.sizes[g]
+if not scoped and sp.budget<size{
+continue
+}
+if not scoped{
+sp.budget-=size
+}
+let cl=specialized(callee,sel,funcs)
+cid=funcs.len()
+funcs.push(cl)
+info.recursive.push(false)
+info.sites.push(1)
+info.sizes.push(size)
+info.blocked.push(false)
+info.loops.push(false)
+info.leaf.push(false)
+let _p=sp.keys.insert(key,cid)
+var c=cl
+specialize(mut c,cid,mut funcs,mut info,mut sp,cx,passes,scoped,depth+1,checking,mut found)
+optimize_with(mut c,cx,passes,none,mut found)
+inline_into(mut c,cid,funcs,info,scoped)
+optimize_with(mut c,cx,passes,none,mut found)
+if checking{
+note(mut found,funcs,c,cx,"specialize")
+}
+funcs.set(cid,c)
+record(mut info,cid,c)
+}
+}
+var ys:List[Int]=[]
+for i in 0..args.len(){
+var done=false
+for s in sel{
+if s.0==i{
+match inst_of(f,args[i]){
+some(IClosure(_,caps))=>{
+for c in caps{
+ys.push(c)
+}
+}
+_=>{}
+}
+done=true
+}
+}
+if not done{
+ys.push(args[i])
+}
+}
+f.values[v].def=sir.ValueDef.DInst(sir.Inst.ICall(cid,ys))
+}
+_=>{}
+}
+}
+}
 }
 // ---------------------------------------------------------------------------------- loops
 // Blocks reachable from the entry without entering `skip`.
