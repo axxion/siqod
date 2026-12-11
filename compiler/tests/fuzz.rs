@@ -405,6 +405,42 @@ fn a_source_file_that_is_not_utf8_is_refused_not_crashed_on() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Found by the language server's mutated sessions: a `let` or `var` without a value (`let a`), when blanks, a comment or the end
+/// of the file came after the name, took the text from the start of the next token back to the end of the name for the type to
+/// show, a slice with its end before its start, and the compiler trapped (`byte range 18..15`) in `check`, `fmt`, `fix`, the
+/// language server and `mcp`. It is the error E0100 now, whatever follows the name.
+#[test]
+fn a_binding_without_a_value_is_an_error_whatever_follows_the_name() {
+    let dir = scratch("fuzz-noinit");
+    let cases: [(&str, &str); 12] = [
+        ("blanks-newline", "fn f(){\n  let a  \n}\n"),
+        ("blanks-comment", "fn f(){\n  let a  // c\n}\n"),
+        ("blanks-brace", "fn f(){\n  let a  }\n"),
+        ("end-of-file", "fn f(){\n  let a"),
+        ("blank-end-of-file", "fn f(){\n  let a "),
+        ("var-end-of-file", "fn f(){\n  var a"),
+        ("var-blanks", "fn f(){\n  var a   \n}\n"),
+        ("typed-blanks", "fn f(){\n  var a: Int   \n}\n"),
+        ("let-typed-blanks", "fn f(){\n  let a: Int   // c\n}\n"),
+        ("crlf", "fn f(){\r\n  let a  \r\n}\r\n"),
+        ("tabs", "fn f(){\n\tlet a\t\t\n}\n"),
+        ("pattern", "fn f(){\n  let (a, b)  \n}\n"),
+    ];
+    for (name, text) in cases {
+        let file = format!("{name}.sq");
+        std::fs::write(dir.join(&file), text).unwrap();
+        for args in [vec!["check", &file], vec!["check", "--json", &file], vec!["fmt", "--check", &file], vec!["fmt", &file], vec!["fix", &file]] {
+            let o = common::siq_in(&dir, &args);
+            assert!(o.status == 1 || o.status == 2, "{name} {args:?}: {}: {}{}", o.status, o.stdout, o.stderr);
+            assert!(!o.stderr.contains("byte range") && !o.stdout.contains("byte range"), "{name} {args:?}: {}{}", o.stdout, o.stderr);
+        }
+        std::fs::write(dir.join(&file), text).unwrap();
+        let o = common::siq_in(&dir, &["check", &file]);
+        assert!(o.stdout.contains("E0100") || o.stderr.contains("E0100"), "{name}: {}{}", o.stdout, o.stderr);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // --------------------------------------------------------------------------------------------- library parsers
 
 struct Kind {
