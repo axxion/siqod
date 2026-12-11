@@ -438,14 +438,17 @@ def reorder(fn, rnd):
     return '\n'.join(ls)
 
 
-def build_file(seed, count, emi=False, skip=()):
+def build_file(seed, count, emi=False, skip=(), post=None):
     """The text of one file with the programs of the seeds seed .. seed+count-1. A program with a feature named in `skip`
-    (`simd` for wasm) is left out: its `#seed` line is still printed, with nothing after it."""
+    (`simd` for wasm) is left out: its `#seed` line is still printed, with nothing after it. `post(seed, defs, fn)` may change
+    the items and the function of a program (the second pass of `contracts.py` adds clauses)."""
     defs = []
     fns = []
     uses = set()
     for s in range(seed, seed + count):
         d, f, feats, u = build_program(s, emi)
+        if post:
+            d, f = post(s, d, f)
         if feats & set(skip):
             fns.append((s, None))
             continue

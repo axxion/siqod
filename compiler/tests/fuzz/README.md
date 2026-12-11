@@ -13,6 +13,11 @@ python run.py ... --backends interp-noopt,native,native-noopt,native-threads,was
 python triage.py SCRATCH/findings/findings.jsonl                        # what differs, bucketed
 python reduce.py --siq PATH/TO/siq --work SCRATCH2 --backend native SCRATCH/findings/seed-N.sq -o small.sq
 python gen.py N [COUNT]                                                 # print the program(s) of seed N
+
+# the second pass (9.64): contracts, effect lists and asserts that hold for each run; prover, `keep_contracts` and effect checkers are the oracles
+python run.py --siq PATH/TO/siq --work SCRATCH --seeds 1 200 --backends interp-noopt,native --contracts
+python contracts.py --siq PATH/TO/siq --work SCRATCH N [COUNT] --stats                     # the annotated program(s), statistics on standard error
+python gencov.py 1 200                                                  # grammar coverage of the generator
 ```
 
 - Needs Python 3.10 or later (3.12 is what the seeds were made with: the same seed is the same program with the same minor version). Set `PYTHONUTF8=1` on Windows.

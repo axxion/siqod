@@ -25,6 +25,8 @@ literal trip count, recursion has a literal depth, a string that is assigned in 
 | `run.py` | the driver: batches of programs per file, every backend, comparison, findings; `--emi` for the EMI variants |
 | `reduce.py` | the reducer: delta debugging over statements, blocks and top-level items, then shrinking literals |
 | `triage.py` | buckets the findings by backend and first differing line |
+| `contracts.py` | the second pass: contracts, effect lists and asserts that hold for each program's run (`run.py --contracts`, below) |
+| `gencov.py` | grammar coverage of the generator: (parent kind, child kind) pairs made and never made |
 | `wsl_run.sh`, `mac_run.sh` | the remote halves of the driver: qemu in WSL, and macOS over ssh |
 | `../fuzz_diff.rs` | a `cargo test` that runs seeds 1 to 200 on the interpreter and native code |
 
@@ -76,6 +78,51 @@ value that was shared (an alias that the count or the ownership analysis missed)
 `fuzz_found` run it too. What it covers: the blocks of `feat*.py` on copy-on-write, `mut` parameters, take and put of fields, and
 write-back order. What it does not: a bug that gives the same wrong answer with and without sharing (that needs an independent reference, 9.27),
 or a sharing bug that only the native runtime has and that no generated program reaches.
+
+## Clauses that hold for the run: the second pass (`--contracts`)
+
+The generator's own functions take lists, structs and closures, so no `requires` can describe them, and the prover of `contracts.sq`
+and the checkers of effects and `!nopanic` saw only the hand-written programs. `contracts.py` is a second pass over each generated
+program that adds clauses which are true for its deterministic run; `run.py --contracts` runs it first and then compares the
+annotated programs on every backend as before.
+
+1. **Helpers.** Two to five functions with primitive parameters are added to each program, with calls (printed) at top-level places:
+   half of them made of the generator's guarded expressions on integers, floats, `Bool` and `Str`, half in the shape the prover
+   follows (`+ - *`, `/` and `%` by constants, `abs`, `min`, `max`, `clamp`, `if`, `match` on an integer, a `for` over a range, an
+   early `return`) with small literal arguments, called from a function that has nothing else, so that every call is one the prover
+   sees.
+2. **Observe.** Every helper that takes plain parameters is wrapped (the wrapper prints the arguments and the result, `f__o` is the
+   original) and every top-level variable of `p<seed>` is printed at a few places. One interpreter run gives the argument tuples and
+   results of all calls, the functions that were running when the program printed, the functions on the stack at a trap and the value of each probe.
+3. **Annotate.** `assert x == v` (or a range, `len`, the bits of a float) at the probe points; `requires` as the exact set of
+   argument tuples seen (up to eight) or as the range of each argument; `ensures` only where the `requires` pins the domain
+   (a table of the results seen, a range, `r == a + b`, `r >= a`, `r % 2 == 0`), so that a clause that held for the calls that
+   happened holds for every input the `requires` allows and a counterexample of the prover is a real one; `pub` with the effect
+   list that the run showed and `!nopanic` on functions without contracts. The compiler may refuse a clause for no bug (`!nopanic` it
+   cannot prove, E0513, a call with literal arguments in dead code that breaks a `requires`, E0435): the clause is dropped and
+   `siq check` runs again, up to eight rounds. The count of what was dropped and why is in the statistics.
+4. **Oracles.** (a) E0518 for a clause that held, a program that does not compile after the pass, or an output that differs from the plain
+   program's is a finding; (b) `interp-keep` and `native-keep` (`--opt=all,keep_contracts`: no test of a proved contract removed; the native build also runs the
+   SIR verifier after every pass, `--verify`) must print what the default builds print and build without a verifier failure; (c) `negE`: a `pub` function that printed, without `!stdio`, and a function that was on the stack at
+   a trap, with `!nopanic`, must be refused by the checkers; (d) `negC`: a false `ensures` (`r != v`, the result of a call) and a false
+   `assert` at a probe: the prover must not say `proved` (`disproved` and `runtime` are both fine) and the program must stop at one of them.
+   The findings are `prover-disproved-true-clause`, `annotation-compile-error`, `contracts-changed-output`, `checker-accepts-undeclared-effect`,
+   `checker-accepts-nopanic-that-panicked`, `prover-proves-false-clause`, `false-clause-not-checked`; the variant with the wrong clause
+   is saved as `seed-N.negE.sq` or `seed-N.negC.sq` beside `seed-N.sq`.
+
+The pass is deterministic per seed (its random numbers come from the seed, the run it observes is deterministic):
+`python compiler/tests/fuzz/contracts.py --siq PATH --work DIR FIRST [COUNT] [--stats]` prints the annotated programs (the statistics
+and findings to standard error). It does not do loop `invariant` lines (9.32 is not built) and it does not attribute the effects other than
+`!stdio` (9.25's effect trace would give the rest).
+
+## Grammar coverage of the generator
+
+`python compiler/tests/fuzz/gencov.py FIRST COUNT [--all]` makes the programs of a range of seeds and counts the pairs (parent kind, child kind): a
+node is a call of an expression or statement method of the generator or of a feature block, its kind is the first alternative the method
+picked (`iexp:wadd`, `stmt:for`, `b_enum:block`). It prints how many pairs were produced, the most frequent, and the pairs never produced: a
+kind of a method that was made three times or more and never made a node of a method that this method makes for other kinds. The
+list is an approximation of "possible but missing" (the grammar is in the Python code, not a table), meant for choosing what to add
+to the generator next.
 
 ## What is not covered yet
 

@@ -2,7 +2,7 @@
 """Differential driver: generated programs on every backend, compared with the interpreter (see docs/fuzzing.md).
 
     python run.py --siq PATH --work DIR --seeds FIRST COUNT [--batch 20] [--jobs 8]
-                  [--backends interp-noopt,interp-copy,interp-copy-noopt,native,native-noopt,native-threads,wasm,arm64,rv64,mac] [--emi]
+                  [--backends interp-noopt,interp-copy,interp-copy-noopt,native,native-noopt,native-threads,wasm,arm64,rv64,mac] [--emi | --contracts]
 
 Programs are generated in batches (one file, one `main` that runs them in turn and prints `#seed` before each), built
 once per backend and run once. A trap or a crash ends a run: the driver reads the segment of every program it saw, then
@@ -12,6 +12,9 @@ runs again from the seed after the one that ended the run. Per program the outco
 run cross-built executables under qemu in WSL (`wsl_run.sh`), `mac` runs a macOS build over ssh (`mac_run.sh`); both in
 waves of batches (one remote call per wave). `--emi` compares each program with an equivalent variant (dead code, identity
 wrappers, reordered independent statements; see emi.py) on the same backend.
+`--contracts` runs the second pass of `contracts.py` first (clauses and effect lists that hold for each program's run: 9.64); the
+programs are then the annotated ones, they must print what the plain ones print, and `interp-keep` and `native-keep` (no proved test
+removed) must agree with the oracle.
 Findings go to DIR/findings: `seed-N.sq` (that program alone) and `findings.jsonl` (one line per mismatch).
 """
 import argparse
@@ -33,6 +36,9 @@ IS_WIN = os.name == 'nt'
 LOCK = threading.Lock()
 STATS = {}
 REMOTE = ('arm64', 'rv64', 'mac')
+# the findings of the second pass (contracts.py) that need the variant with one thing wrong to be read
+NEG_VARIANT = {'checker-accepts-undeclared-effect': ('negE',), 'checker-accepts-nopanic-that-panicked': ('negE',),
+               'prover-proves-false-clause': ('negC',), 'false-clause-not-checked': ('negC', 'negA')}
 
 
 CAP = None   # the reducer sets a short limit for every command
@@ -92,9 +98,9 @@ def run_segments(run_from, first, last):
     return res
 
 
-def gen_file(path, first, count, emi=False):
+def gen_file(path, first, count, emi=False, post=None):
     import blocks
-    text = blocks.build_file(first, count, emi)
+    text = blocks.build_file(first, count, emi, (), post)
     with open(path, 'w', encoding='utf-8', newline='\n') as f:
         f.write(text)
 
@@ -158,6 +164,9 @@ LOCAL = {
     'interp-copy-noopt': lambda: Interp('interp-copy-noopt', ['--always-copy', '--no-opt']),
     'native': lambda: Native('native', []),
     'native-noopt': lambda: Native('native-noopt', ['--no-opt']),
+    # with `--contracts`: every test of a contract kept, also those the prover proved (9.64): same output as the default build
+    'interp-keep': lambda: Interp('interp-keep', ['--opt=all,keep_contracts']),
+    'native-keep': lambda: Native('native-keep', ['--opt=all,keep_contracts', '--verify']),
     'wasm': lambda: Wasm(),
 }
 TARGET = {'arm64': 'linux-arm64', 'rv64': 'linux-riscv64', 'mac': 'macos'}
@@ -179,7 +188,10 @@ def record(ctx, seed, backend, kind, detail, emi=False):
             f.write(json.dumps({'seed': seed, 'backend': backend, 'kind': kind, 'detail': detail}, ensure_ascii=False) + '\n')
     p = os.path.join(ctx.findings, f'seed-{seed}.sq')
     if not os.path.exists(p):
-        gen_file(p, seed, 1)
+        gen_file(p, seed, 1, False, ctx.posts.get(seed))
+    if kind in NEG_VARIANT and seed in ctx.posts:
+        for v in NEG_VARIANT[kind]:
+            gen_file(os.path.join(ctx.findings, f'seed-{seed}.{v}.sq'), seed, 1, False, ctx.p2s[seed].post(v))
     if emi:
         gen_file(os.path.join(ctx.findings, f'seed-{seed}.emi.sq'), seed, 1, True)
 
@@ -215,14 +227,27 @@ def phase1(ctx, first, count):
     shutil.rmtree(wd, ignore_errors=True)
     os.makedirs(wd)
     src = os.path.join(wd, 'prog.sq')
-    gen_file(src, first, count)
+    post, p2 = None, None
+    if ctx.contracts:   # the second pass (9.64): the program with the clauses that hold for its run
+        import contracts
+        import blocks
+        p2 = contracts.Pass2(ctx.siq, first, count, wd, blocks.build_file, sh, run_segments).run()
+        post = p2.post('pos')
+        for s in range(first, last + 1):
+            ctx.posts[s], ctx.p2s[s] = post, p2
+        for k, v in p2.stats.items():
+            bump('c:' + k, v)
+        for s, kind, detail in p2.findings:
+            record(ctx, s, 'contracts', kind, detail)
+            bump('mismatch:contracts')
+    gen_file(src, first, count, False, post)
     st, out, err = sh([ctx.siq, 'check', src], wd, 300)
     if st != 0:
         # a program that does not compile: a bug of the generator (or of the checker): find which, run the others
         bad = []
         for s in range(first, last + 1):
             p1 = os.path.join(wd, f's{s}.sq')
-            gen_file(p1, s, 1)
+            gen_file(p1, s, 1, False, post)
             st1, o1, e1 = sh([ctx.siq, 'check', p1], wd, 120)
             if st1 != 0:
                 bad.append(s)
@@ -239,6 +264,12 @@ def phase1(ctx, first, count):
         return out
     oracle = run_segments(Interp('interp', []).prepare(ctx, src, wd)[1], first, last)
     bump('programs', count)
+    if p2:   # the clauses must not change what the program prints
+        for s in range(first, last + 1):
+            b = p2.base(s)
+            if b is not None and s in oracle and oracle[s] != b:
+                record(ctx, s, 'interp', 'contracts-changed-output', 'status %s vs plain %s, trap %r vs %r; ' % (oracle[s][1], b[1], oracle[s][2], b[2]) + diff_text(oracle[s][0], b[0]))
+                bump('mismatch:contracts')
     for s, (o, stt, trap) in oracle.items():
         for line in o.split('\n'):
             if line.startswith('CHECKFAIL'):   # a law the program checks itself (feat4.py) does not hold
@@ -262,7 +293,7 @@ def phase1(ctx, first, count):
             if skipped:
                 bsrc = os.path.join(wd, 'prog_wasm.sq')
                 with open(bsrc, 'w', encoding='utf-8', newline='\n') as f:
-                    f.write(blocks.build_file(first, count, False, ('simd',)))
+                    f.write(blocks.build_file(first, count, False, ('simd',), post))
         err, runner = be.prepare(ctx, bsrc, wd)
         if err == 'refused':
             bump(f'refused:{name}', count)
@@ -406,6 +437,7 @@ def main():
     ap.add_argument('--wave', type=int, default=40, help='batches per remote call')
     ap.add_argument('--backends', default='interp-noopt,native,native-noopt')
     ap.add_argument('--emi', action='store_true')
+    ap.add_argument('--contracts', action='store_true', help='the second pass (contracts.py): clauses that hold for each run; adds the keep_contracts backends')
     a = ap.parse_args()
     ctx = Ctx()
     ctx.siq = os.path.abspath(a.siq) if os.path.exists(a.siq) else a.siq
@@ -414,6 +446,12 @@ def main():
     ctx.tests = os.path.dirname(HERE)
     ctx.backends = [b for b in a.backends.split(',') if b]
     ctx.emi = a.emi
+    ctx.contracts = a.contracts
+    ctx.posts, ctx.p2s = {}, {}
+    if a.contracts:
+        if a.emi:
+            ap.error('--emi and --contracts do not combine')
+        ctx.backends += [b for b in ('interp-keep', 'native-keep') if b not in ctx.backends]
     os.makedirs(ctx.work, exist_ok=True)
     first, count = a.seeds
     t0 = time.time()

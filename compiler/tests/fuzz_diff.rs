@@ -69,3 +69,84 @@ fn two_hundred_generated_programs_agree_on_interpreter_and_native() {
     assert!(out.contains(&format!("\"compared:interp-copy\": {count}")), "{out}");
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// 9.64: the second pass of the generator (`fuzz/contracts.py`) gives the same annotated programs for the same seed (it observes
+/// one interpreter run, and that run is deterministic), and the programs have clauses.
+#[test]
+fn the_second_pass_is_deterministic_per_seed() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no python");
+        return;
+    };
+    let work = common::scratch("fuzzpass2");
+    let annotate = |tag: &str| {
+        let dir = work.join(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let o = Command::new(py).env("PYTHONUTF8", "1").current_dir(fuzz_dir()).arg("contracts.py").arg("--siq").arg(common::siq()).arg("--work").arg(&dir).args(["41", "6"]).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        o.stdout
+    };
+    let a = annotate("a");
+    assert_eq!(a, annotate("b"), "the second pass is not deterministic");
+    let text = String::from_utf8_lossy(&a);
+    assert!(text.contains("requires ") && text.contains("ensures |") && text.contains("assert "), "no clause was inserted");
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// 9.64: programs with contracts, effect lists and asserts that hold for their run print what the plain programs print, with
+/// the proved tests removed and kept, on the interpreter and natively; the prover never disproves a clause that holds, never
+/// proves one that is false, and the effect and `!nopanic` checkers refuse what the run showed to be wrong (no finding).
+#[test]
+fn programs_with_clauses_agree_and_the_checkers_hold() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no python");
+        return;
+    };
+    let (first, count) = match std::env::var("SIQ_FUZZ_SEEDS") {
+        Ok(v) => {
+            let mut it = v.split(',').map(|x| x.parse::<u64>().unwrap());
+            (it.next().unwrap(), it.next().unwrap())
+        }
+        Err(_) => (1, 40),
+    };
+    let work = common::scratch("fuzzcontracts");
+    let jobs = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 4));
+    let o = Command::new(py)
+        .env("PYTHONUTF8", "1")
+        .current_dir(fuzz_dir())
+        .arg("run.py")
+        .arg("--siq")
+        .arg(common::siq())
+        .arg("--work")
+        .arg(&work)
+        .args(["--seeds", &first.to_string(), &count.to_string(), "--batch", "20", "--jobs", &jobs.to_string(), "--backends", "interp-noopt,native", "--contracts"])
+        .output()
+        .unwrap();
+    let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    if !o.status.success() {
+        let findings = std::fs::read_to_string(work.join("findings/findings.jsonl")).unwrap_or_default();
+        panic!("programs with clauses differ or a checker is wrong:\n{out}\n{findings}\n(the programs are in {})", work.join("findings").display());
+    }
+    for key in ["compared:native-keep", "compared:interp-keep", "compared:native"] {
+        assert!(out.contains(&format!("\"{key}\": {count}")), "{key}: {out}");
+    }
+    // what is left of the clauses after the compiler's refusals (a pass that silently dropped everything would leave none)
+    for key in ["c:final-ensures", "c:final-requires", "c:final-asserts", "c:final-effect-lists", "c:negC-stopped", "c:negA-stopped", "c:negE-refused:eff"] {
+        assert!(out.contains(&format!("\"{key}\"")), "{key} is missing, the second pass did not annotate: {out}");
+    }
+    assert!(!out.contains("\"c:settle-gave-up\""), "the second pass gave up: {out}");
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// 9.64: the grammar coverage report of the generator runs and says how many (parent kind, child kind) pairs were made.
+#[test]
+fn the_generator_reports_its_grammar_coverage() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no python");
+        return;
+    };
+    let o = Command::new(py).env("PYTHONUTF8", "1").current_dir(fuzz_dir()).args(["gencov.py", "1", "40"]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let t = String::from_utf8_lossy(&o.stdout);
+    assert!(t.contains("pairs produced") && t.contains("pairs never produced"), "{t}");
+}
