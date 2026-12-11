@@ -63,6 +63,8 @@ pub const COVN=4194304
 pub const FLAT=8388608
 // Not a pass: keep the tests of the contracts the prover has shown (`--opt=LIST,keep_contracts`), for the differential test of 6.5.
 pub const KEEPC=2097152
+// Not a pass: the fusion of list pipelines (9.322) is off (`--opt=...,nofuse`).
+pub const NOFUSE=16777216
 const ROUNDS=16
 // A group of texts of one length is switched on the first byte from this many texts on.
 const TEXT_BYTE=3
@@ -98,6 +100,8 @@ mask=mask|KEEPC
 }else if name=="flat"{
 // `--flat-lists` (9.20, internal): `siq sir FILE --opt=all,flat` shows what a flat build optimizes.
 mask=mask|FLAT
+}else if name=="nofuse"{
+mask=mask|NOFUSE
 }else if name=="all"{
 mask=mask|ALL
 }else if name=="none"or name==""{
@@ -134,7 +138,7 @@ run_checked(funcs,cx,passes,roots,mut found)
 }
 /// `run`; with `VERIFY` among the passes, what `verify.check` finds after each pass is added to `found`.
 pub fn run_checked(funcs:List[sir.Func],cx:tyctx.Cx,passes0:Int,roots:List[Int],mut found:List[Str])->List[sir.Func]{
-let passes=passes0&(VERIFY-1|WASM|FLAT)
+let passes=passes0&(VERIFY-1|WASM|FLAT|NOFUSE)
 let checking=passes0&VERIFY!=0
 if passes&(VERIFY-1)==0{
 return funcs
@@ -161,6 +165,9 @@ total+=func_size(g)
 var sp=Spec{keys:Map.new(),budget:SPEC_FLOOR+total/SPEC_SHARE}
 for fi in info.order{
 var f=cur[fi]
+if passes&NOFUSE==0 and passes&FOLD!=0{
+fuse(mut f,fi,mut cur,mut info,cx,passes,scope[fi],checking,mut found)
+}
 inline_into(mut f,fi,cur,info,scope[fi])
 if checking{
 note(mut found,cur,f,cx,"inline")
@@ -4465,6 +4472,620 @@ ys.push(args[i])
 f.values[v].def=sir.ValueDef.DInst(sir.Inst.ICall(cid,ys))
 }
 _=>{}
+}
+}
+}
+}
+// ---------------------------------------------------------------------------------- fusion of list pipelines
+// 9.322: `xs.map(f).filter(g).sum()` is one loop and no list between the stages. A chain is a run of calls in one block of
+// `List.map` and `List.filter` (each result used by the next call only) ending in one of those or in `List.sum` (Int, Float),
+// `List.count`, `List.fold`, `List.any` or `List.all`, every stage given a closure that is made in the function and every
+// element a scalar. The chain becomes one call of a new function that loops over the source and calls the closures
+// of the stages in turn on each element (a call of a closure function with its captures first, as `specialized` does), which
+// the inliner then takes into the loop.
+// What can be seen is kept: a closure may hold arithmetic only (no call, no memory: no effect), and the stages may trap in
+// another order than the lists were made in (element by element, not stage by stage) only when every trap they can reach has
+// one text (the overflow of `+`, `-` and `*` of one type has) or when one stage alone can trap. `any` and `all` stop early, so
+// the stages before them must not trap at all. `--opt=...,nofuse` turns it off.
+const FUSE_ROUNDS=1000
+struct Stage{
+// 0 map, 1 filter, 2 sum, 3 count, 4 fold, 5 any, 6 all
+kind:Int
+call:Int
+h:Int
+caps:List[Int]
+src:Int
+init:Int
+}
+// The closure value `clo` as a known closure function that takes `extra` parameters besides its captures: (function, captures).
+fn fuse_closure(f:sir.Func,funcs:List[sir.Func],clo:Int,extra:Int)->Opt[(Int,List[Int])]{
+match inst_of(f,clo){
+some(IClosure(h,caps))=>{
+if h>=funcs.len(){
+return none
+}
+let g=funcs[h]
+if g.blocks.is_empty()or not g.mut_params.is_empty()or g.params.len()!=caps.len()+extra{
+return none
+}
+for bor in g.borrowed{
+if not bor{
+return none
+}
+}
+some((h,caps))
+}
+_=>none
+}
+}
+// The elements of the list type `t` when they are scalars.
+fn fuse_elem(t:types.Ty)->Opt[types.Ty]{
+match list_elem(t){
+some(e)=>{
+if flat_scalar(e){
+return some(e)
+}
+none
+}
+none=>none
+}
+}
+// The stage that value `v` is, when it is one.
+fn stage_of(f:sir.Func,funcs:List[sir.Func],v:Int)->Opt[Stage]{
+match inst_of(f,v){
+some(IBuiltin(name,args))=>{
+if name=="List.sum"and args.len()==1{
+let rt=f.values[v].ty
+if(rt==types.Ty.TInt(types.IntTy.I64)or rt==types.Ty.TFloat(types.FloatTy.F64))and fuse_elem(f.values[args[0]].ty)==some(rt){
+return some(Stage{kind:2,call:v,h:-1,caps:[],src:args[0],init:-1})
+}
+}
+none
+}
+some(ICall(g,args))=>{
+if g>=funcs.len()or args.len()<2{
+return none
+}
+let name=funcs[g].name
+var kind=-1
+if name.starts_with("List.map["){
+kind=0
+}else if name.starts_with("List.filter["){
+kind=1
+}else if name.starts_with("List.count["){
+kind=3
+}else if name.starts_with("List.fold["){
+kind=4
+}else if name.starts_with("List.any["){
+kind=5
+}else if name.starts_with("List.all["){
+kind=6
+}
+if kind<0 or args.len()!=(if kind==4{3}else{2}){
+return none
+}
+var et=types.Ty.TError
+match fuse_elem(f.values[args[0]].ty){
+some(e)=>et=e
+none=>return none
+}
+var init=-1
+var extra=1
+if kind==4{
+init=args[1]
+extra=2
+if not flat_scalar(f.values[init].ty){
+return none
+}
+}
+var h=-1
+var caps:List[Int]=[]
+match fuse_closure(f,funcs,args[args.len()-1],extra){
+some(c)=>{
+h=c.0
+caps=c.1
+}
+none=>return none
+}
+let g2=funcs[h]
+let np=g2.params.len()
+if g2.params[np-1]!=et{
+return none
+}
+if kind==0{
+if not flat_scalar(g2.ret){
+return none
+}
+}else if kind==4{
+if g2.ret!=f.values[init].ty or g2.params[np-2]!=g2.ret or f.values[v].ty!=g2.ret{
+return none
+}
+}else if g2.ret!=types.Ty.TBool{
+return none
+}
+some(Stage{kind:kind,call:v,h:h,caps:caps,src:args[0],init:init})
+}
+_=>none
+}
+}
+// How many times `v` is used, not counting `drop`s of it.
+fn nondrop_uses(f:sir.Func,v:Int)->Int{
+var n=0
+for blk in f.blocks{
+for w in blk.insts{
+match f.values[w].def{
+DInst(i)=>{
+match i{
+IDrop(_)=>{}
+_=>{
+for u in sir.inst_uses(i){
+if u==v{
+n+=1
+}
+}
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+match blk.term{
+some(t)=>{
+for u in sir.term_uses(t){
+if u==v{
+n+=1
+}
+}
+}
+none=>{}
+}
+}
+n
+}
+fn pos_in(f:sir.Func,b:Int,v:Int)->Int{
+let xs=f.blocks[b].insts
+for k in 0..xs.len(){
+if xs[k]==v{
+return k
+}
+}
+-1
+}
+fn add_key(mut out:List[Str],k:Str){
+if not out.contains(k){
+out.push(k)
+}
+}
+// The traps closure function `h` can reach, as texts that are equal when the traps are (the overflow of `+`, `-`, `*` and `-x` of one integer
+// type has one text; a division or a shift that may trap is its own, by function); none when it is anything else than arithmetic on
+// numbers (a call, memory, a text, an explicit trap).
+fn closure_traps(funcs:List[sir.Func],h:Int)->Opt[List[Str]]{
+let g=funcs[h]
+var out:List[Str]=[]
+// A loop may not end: what the stages after it may do is seen then.
+if has_loop(g){
+return none
+}
+for blk in g.blocks{
+for v in blk.insts{
+match inst_of(g,v){
+some(IConst(_))=>{}
+some(IBin(op,a,b))=>{
+match g.values[a].ty{
+TFloat(_)=>{}
+TBool=>{}
+TChar=>{}
+TInt(t)=>{
+let nm=types.int_name(t)
+if op==sir.SBin.Add or op==sir.SBin.Sub or op==sir.SBin.Mul{
+add_key(mut out,"ovf:{nm}")
+}else if op==sir.SBin.Div or op==sir.SBin.Rem{
+var safe=false
+match kint(g,b){
+some(k)=>safe=k!=0 and k!=-1
+none=>{}
+}
+if not safe{
+add_key(mut out,"div:{nm}:{h}")
+}
+}else if op==sir.SBin.Shl or op==sir.SBin.Shr{
+var safe=false
+match kint(g,b){
+some(k)=>safe=k>=0 and k<types.int_bits(t)
+none=>{}
+}
+if not safe{
+add_key(mut out,"shift:{nm}:{h}")
+}
+}
+}
+_=>return none
+}
+}
+some(IUn(op,a))=>{
+match g.values[a].ty{
+TInt(t)=>{
+if op==sir.SUn.Neg{
+add_key(mut out,"ovf:{types.int_name(t)}")
+}
+}
+TFloat(_)=>{}
+TBool=>{}
+_=>return none
+}
+}
+_=>return none
+}
+}
+match blk.term{
+some(TTrap(_,_))=>return none
+some(TUnreachable)=>return none
+_=>{}
+}
+}
+some(out)
+}
+// May the stages of `ch` run element by element? The traps they can reach must not be told apart by their order (see above).
+fn fuse_order_ok(f:sir.Func,funcs:List[sir.Func],ch:List[Stage])->Bool{
+var sets:List[List[Str]]=[]
+for s in ch{
+if s.kind==2{
+// `sum`: the overflow of its type (a float sum does not trap).
+match f.values[s.call].ty{
+TInt(t)=>sets.push(["ovf:{types.int_name(t)}"])
+_=>sets.push([])
+}
+}else{
+match closure_traps(funcs,s.h){
+some(t)=>sets.push(t)
+none=>return false
+}
+}
+}
+let last=ch[ch.len()-1].kind
+var traps=0
+var key=""
+for k in 0..sets.len(){
+if sets[k].is_empty(){
+continue
+}
+if(last==5 or last==6)and k<sets.len()-1{
+return false
+}
+traps+=1
+if traps==1{
+key=sets[k][0]
+}
+// A second stage that can trap: the same one text for both (one kind of trap in each), else the order tells them apart.
+if traps>1 and(sets[k].len()!=1 or sets[k][0]!=key){
+return false
+}
+if traps==1 and sets[k].len()!=1{
+key="*"
+}
+}
+true
+}
+// The new function for the chain `ch`: the source list, then the captures of every stage (a `fold` has its initial value before them).
+fn build_fused(f:sir.Func,funcs:List[sir.Func],ch:List[Stage],name:Str)->sir.Func{
+let last=ch[ch.len()-1]
+let res_ty=f.values[last.call].ty
+var ptys:List[types.Ty]=[f.values[ch[0].src].ty]
+var filtering=false
+var fold_at=-1
+for s in ch{
+if s.kind==4{
+fold_at=ptys.len()
+ptys.push(f.values[s.init].ty)
+}
+if s.kind==1{
+filtering=true
+}
+for c in s.caps{
+ptys.push(f.values[c].ty)
+}
+}
+var g=sir.new_func(name,ptys,res_ty,[])
+for i in 0..ptys.len(){
+g.borrowed.set(i,true)
+}
+let ps=g.blocks[0].params
+let int=types.Ty.TInt(types.IntTy.I64)
+let bool_t=types.Ty.TBool
+var elem=types.Ty.TError
+match list_elem(ptys[0]){
+some(e)=>elem=e
+none=>{}
+}
+let n=g.push(0,sir.Inst.IBuiltin("len",[ps[0]]),int)
+let zero=g.push(0,sir.Inst.IConst(sir.Const.KInt(0)),int)
+// The state that goes round the loop: the list made, the sum or count, the folded value; nothing for `any` and `all`.
+var state_ty=res_ty
+var has_state=true
+var init_state=-1
+if last.kind<=1{
+if filtering{
+init_state=g.push(0,sir.Inst.IBuiltin("list",[]),res_ty)
+}else{
+init_state=g.push(0,sir.Inst.IBuiltin("List.with_capacity",[n]),res_ty)
+}
+}else if last.kind==2{
+if res_ty==types.Ty.TInt(types.IntTy.I64){
+init_state=zero
+}else{
+init_state=g.push(0,sir.Inst.IConst(sir.Const.KFloat(0.0)),res_ty)
+}
+}else if last.kind==3{
+state_ty=int
+init_state=zero
+}else if last.kind==4{
+init_state=ps[fold_at]
+}else{
+has_state=false
+}
+let hb=g.new_block()
+let bb=g.new_block()
+let eb=g.new_block()
+let iv=g.add_param(hb,int)
+var st=-1
+if has_state{
+st=g.add_param(hb,state_ty)
+}
+if has_state{
+g.blocks[0].term=some(sir.Term.TJump(hb,[zero,init_state]))
+}else{
+g.blocks[0].term=some(sir.Term.TJump(hb,[zero]))
+}
+let lt=g.push(hb,sir.Inst.IBin(sir.SBin.Lt,iv,n),bool_t)
+g.blocks[hb].term=some(sir.Term.TBranch(lt,bb,[],eb,[]))
+// The way out.
+if has_state{
+g.blocks[eb].term=some(sir.Term.TReturn(st))
+}else{
+let r=g.push(eb,sir.Inst.IConst(sir.Const.KBool(last.kind==6)),bool_t)
+g.blocks[eb].term=some(sir.Term.TReturn(r))
+}
+let one=g.push(bb,sir.Inst.IConst(sir.Const.KInt(1)),int)
+let i1=g.push(bb,sir.Inst.IBin(sir.SBin.Add,iv,one),int)
+var x=g.push(bb,sir.Inst.IBuiltin("index",[ps[0],iv]),elem)
+var skip=-1
+var cur=bb
+var k=1
+for s in ch{
+if s.kind==4{
+k+=1
+}
+var args:List[Int]=[]
+for j in 0..s.caps.len(){
+args.push(ps[k+j])
+}
+k+=s.caps.len()
+if s.kind==4{
+args.push(st)
+}
+args.push(x)
+if s.kind==0{
+elem=funcs[s.h].ret
+x=g.push(cur,sir.Inst.ICall(s.h,args),elem)
+}else if s.kind==2{
+let sum=g.push(cur,sir.Inst.IBin(sir.SBin.Add,st,x),res_ty)
+g.blocks[cur].term=some(sir.Term.TJump(hb,[i1,sum]))
+}else if s.kind==4{
+let nv=g.push(cur,sir.Inst.ICall(s.h,args),res_ty)
+g.blocks[cur].term=some(sir.Term.TJump(hb,[i1,nv]))
+}else{
+// A test: `filter`, `count`, `any`, `all`.
+let p=g.push(cur,sir.Inst.ICall(s.h,args),bool_t)
+if skip<0{
+skip=g.new_block()
+if has_state{
+g.blocks[skip].term=some(sir.Term.TJump(hb,[i1,st]))
+}else{
+g.blocks[skip].term=some(sir.Term.TJump(hb,[i1]))
+}
+}
+if s.kind==5{
+let hit=g.new_block()
+let t=g.push(hit,sir.Inst.IConst(sir.Const.KBool(true)),bool_t)
+g.blocks[hit].term=some(sir.Term.TReturn(t))
+g.blocks[cur].term=some(sir.Term.TBranch(p,hit,[],skip,[]))
+}else if s.kind==6{
+let miss=g.new_block()
+let t=g.push(miss,sir.Inst.IConst(sir.Const.KBool(false)),bool_t)
+g.blocks[miss].term=some(sir.Term.TReturn(t))
+g.blocks[cur].term=some(sir.Term.TBranch(p,skip,[],miss,[]))
+}else{
+let nb=g.new_block()
+g.blocks[cur].term=some(sir.Term.TBranch(p,nb,[],skip,[]))
+cur=nb
+if s.kind==3{
+let c1=g.push(cur,sir.Inst.IConst(sir.Const.KInt(1)),int)
+let c2=g.push(cur,sir.Inst.IBin(sir.SBin.Add,st,c1),int)
+g.blocks[cur].term=some(sir.Term.TJump(hb,[i1,c2]))
+}
+}
+}
+}
+if last.kind<=1{
+let out2=g.push(cur,sir.Inst.IBuiltin("List.push",[st,x]),res_ty)
+g.blocks[cur].term=some(sir.Term.TJump(hb,[i1,out2]))
+}
+g
+}
+// The chain that ends in stage `last` (in block `b`): the stages before it that make lists nobody else uses.
+fn chain_of(f:sir.Func,funcs:List[sir.Func],b:Int,last:Stage)->List[Stage]{
+var rev:List[Stage]=[last]
+var cur=last
+var more=true
+while more{
+more=false
+match stage_of(f,funcs,cur.src){
+some(prev)=>{
+if prev.kind<=1 and pos_in(f,b,prev.call)>=0 and nondrop_uses(f,cur.src)==1{
+rev.push(prev)
+cur=prev
+more=true
+}
+}
+none=>{}
+}
+}
+rev.reverse()
+rev
+}
+// Replace the chain `ch` of block `b` by a call of the function `fid`; the closures stay (and are dropped after the call: what they hold
+// is used by it) and so does whatever else lies between the calls.
+fn fuse_rewrite(mut f:sir.Func,b:Int,ch:List[Stage],fid:Int)->Bool{
+let last=ch[ch.len()-1]
+var inter:List[Int]=[]
+var calls:List[Int]=[]
+for s in ch{
+calls.push(s.call)
+if s.call!=last.call{
+inter.push(s.call)
+}
+}
+let lo=pos_in(f,b,ch[0].call)
+let hi=pos_in(f,b,last.call)
+if lo<0 or hi<=lo{
+return false
+}
+var prev=lo
+for s in ch{
+let p=pos_in(f,b,s.call)
+if p<prev{
+return false
+}
+prev=p
+}
+let insts=f.blocks[b].insts
+// Only closures, constants and counts between the calls (drops are moved behind the new call).
+for k in lo..hi{
+let w=insts[k]
+if calls.contains(w){
+continue
+}
+match inst_of(f,w){
+some(IClosure(_,_))=>{}
+some(IConst(_))=>{}
+some(IDup(_))=>{}
+some(IDrop(_))=>{}
+_=>return false
+}
+}
+var args:List[Int]=[ch[0].src]
+for s in ch{
+if s.kind==4{
+args.push(s.init)
+}
+for c in s.caps{
+args.push(c)
+}
+}
+var out:List[Int]=[]
+var deferred:List[Int]=[]
+for k in 0..insts.len(){
+let w=insts[k]
+if k>=lo and k<=hi{
+if w==last.call{
+out.push(w)
+for d in deferred{
+out.push(d)
+}
+continue
+}
+if calls.contains(w){
+continue
+}
+match inst_of(f,w){
+some(IDrop(x))=>{
+if not inter.contains(x){
+deferred.push(w)
+}
+continue
+}
+_=>{}
+}
+}
+out.push(w)
+}
+f.blocks[b].insts=out
+f.values[last.call].def=sir.ValueDef.DInst(sir.Inst.ICall(fid,args))
+// The drops of the lists that are no more.
+for bi in 0..f.blocks.len(){
+var keep:List[Int]=[]
+var cut=false
+for w in f.blocks[bi].insts{
+match inst_of(f,w){
+some(IDrop(x))=>{
+if inter.contains(x){
+cut=true
+continue
+}
+}
+_=>{}
+}
+keep.push(w)
+}
+if cut{
+f.blocks[bi].insts=keep
+}
+}
+true
+}
+// Fuse the chains of `f` (function `me`).
+fn fuse(mut f:sir.Func,me:Int,mut funcs:List[sir.Func],mut info:CallInfo,cx:tyctx.Cx,passes:Int,scoped:Bool,checking:Bool,mut found:List[Str]){
+var tried:List[Int]=[]
+var rounds=0
+var did=true
+while did and rounds<FUSE_ROUNDS{
+rounds+=1
+did=false
+for b in 0..f.blocks.len(){
+if did{
+break
+}
+var k=f.blocks[b].insts.len()
+while k>0 and not did{
+k-=1
+let v=f.blocks[b].insts[k]
+if tried.contains(v){
+continue
+}
+var last:Opt[Stage]=none
+match stage_of(f,funcs,v){
+some(s)=>last=some(s)
+none=>{}
+}
+if last.is_none(){
+continue
+}
+tried.push(v)
+let ch=chain_of(f,funcs,b,last.unwrap_or(Stage{kind:-1,call:-1,h:-1,caps:[],src:-1,init:-1}))
+if ch.len()<2 or not fuse_order_ok(f,funcs,ch){
+continue
+}
+let fid=funcs.len()
+var c=build_fused(f,funcs,ch,"{f.name}$fuse{fid}")
+if not fuse_rewrite(mut f,b,ch,fid){
+continue
+}
+funcs.push(c)
+info.recursive.push(false)
+info.sites.push(1)
+info.sizes.push(func_size(c))
+info.blocked.push(false)
+info.loops.push(true)
+info.leaf.push(false)
+optimize_with(mut c,cx,passes,none,mut found)
+inline_into(mut c,fid,funcs,info,scoped)
+optimize_with(mut c,cx,passes,none,mut found)
+if checking{
+note(mut found,funcs,c,cx,"fuse")
+}
+funcs.set(fid,c)
+record(mut info,fid,c)
+did=true
 }
 }
 }

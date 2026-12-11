@@ -109,7 +109,7 @@ fn native_code_with_flat_lists_prints_the_same() {
 fn the_calls_of_main_build_no_closure() {
     let src = lf(include_str!("hof/direct.sq"));
     let dir = common::program("direct.sq", &src);
-    let out = common::siq_in(&dir, &["sir", "direct.sq", "--opt=all"]);
+    let out = common::siq_in(&dir, &["sir", "direct.sq", "--opt=all,nofuse"]);
     assert_eq!(out.status, 0, "{}", out.stderr);
     let dump = format!("\n{}", out.stdout);
     let main = dump.split("\nfn ").find(|f| f.starts_with("main ")).expect("main in the dump").to_string();

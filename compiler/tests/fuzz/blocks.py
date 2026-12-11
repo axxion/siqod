@@ -396,9 +396,10 @@ import feat2
 import feat3
 import feat4
 import feat5
+import feat6
 
 BLOCKS = [b_arith, b_list, b_list, feat.b_struct, feat.b_struct, feat.b_enum, feat.b_optres, feat.b_closure, feat.b_pair, feat.b_recur, feat.b_str, feat.b_str,
-          feat.b_coll, feat.b_generic, feat.b_cow, feat.b_float, feat.b_bits, feat2.b_buf, feat2.b_array, feat2.b_simd, feat2.b_fixint, feat2.b_tasks, feat3.b_calls, feat3.b_calls, feat3.b_loops, feat3.b_loops, feat3.b_alias, feat3.b_alias, feat3.b_alias, feat4.b_laws_int, feat4.b_laws_float, feat4.b_laws_str, feat4.b_laws_list, feat4.b_model, feat4.b_comptime, feat4.b_chars, feat4.b_builtins, feat4.b_lib, feat4.b_lib, feat4.b_constgen, feat4.b_closure2, feat4.b_floatkeys, feat4.b_parse, feat5.b_own, feat5.b_iter, feat5.b_enum2, feat5.b_layout]
+          feat.b_coll, feat.b_generic, feat.b_cow, feat.b_float, feat.b_bits, feat2.b_buf, feat2.b_array, feat2.b_simd, feat2.b_fixint, feat2.b_tasks, feat3.b_calls, feat3.b_calls, feat3.b_loops, feat3.b_loops, feat3.b_alias, feat3.b_alias, feat3.b_alias, feat4.b_laws_int, feat4.b_laws_float, feat4.b_laws_str, feat4.b_laws_list, feat4.b_model, feat4.b_comptime, feat4.b_chars, feat4.b_builtins, feat4.b_lib, feat4.b_lib, feat4.b_constgen, feat4.b_closure2, feat4.b_floatkeys, feat4.b_parse, feat5.b_own, feat5.b_iter, feat5.b_enum2, feat5.b_layout, feat6.b_pipe, feat6.b_pipe]
 
 
 def chosen_blocks():
