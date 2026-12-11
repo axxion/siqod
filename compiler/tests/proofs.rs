@@ -40,6 +40,13 @@ fn the_checker_rejects_bad_certificates_and_accepts_the_provers() {
     let info = out.lines().find(|l| l.starts_with("info: 3000 random systems")).unwrap_or_else(|| panic!("no info line:\n{out}"));
     let refuted: u64 = info.split("systems: ").nth(1).and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).unwrap();
     assert!(refuted > 500, "only {refuted} refutations were checked: {info}");
+    // The laws of the lemmas (9.306): each family ran on many operands and none failed.
+    for name in ["divc", "divv", "divdef", "abs", "min/max", "clamp", "range"] {
+        let line = out.lines().find(|l| l.starts_with(&format!("info: lemma `{name}`: "))).unwrap_or_else(|| panic!("no law for `{name}`:
+{out}"));
+        let cases: u64 = line.split(": ").nth(2).and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).unwrap();
+        assert!(cases > 50, "the law of `{name}` ran on only {cases} cases: {line}");
+    }
 }
 
 /// Contracts proved by refutations of every shape (a sum of bounds, an equality used to eliminate, one with no integer solution, a cut that
