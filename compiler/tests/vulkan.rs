@@ -66,6 +66,13 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
         assert!(out.lines().any(|l| l == "timing hook: no timestamps: 0 timings, 0 commands, works false"), "timing hook missing: {out}");
         assert!(out.lines().any(|l| l.starts_with("timing: this queue has no timestamps") || (l.starts_with("timing labels A A B A C: [A,B,C]") && l.ends_with("8 timestamp commands"))), "timing labels missing: {out}");
         assert!(out.lines().any(|l| l == "timing ok"), "timing missing: {out}");
+        // C44: background transfers (`background.sq`): `upload_async` and `write_image_async` in chunks, exact bytes, `done` and `take`, the ownership of the data handed from the transfer queue family to the graphics family where the
+        // device has one (that line is printed only there), the graphics queue as the fallback (the only path where the device has one family; `simulate_no_transfer_queue` forces it), many small transfers, an image destroyed or a device
+        // closed before `take`, a texture written in the background drawn as one written with `write_image`.
+        assert!(out.lines().any(|l| l.starts_with("background: transfer family ")), "background line missing: {out}");
+        assert!(out.lines().any(|l| l.starts_with("background graphics queue: ok")), "background graphics queue missing: {out}");
+        assert!(out.lines().any(|l| l.starts_with("background: transfer family -1") || l.starts_with("background transfer queue: ok")), "background transfer queue missing: {out}");
+        assert!(out.lines().any(|l| l == "background ok"), "background missing: {out}");
         // C37: patterned bytes written to and read from images and buffers come back exact at awkward sizes, an image never written reads as zeros, and 2 MiB each way takes milliseconds (`transfer.sq`).
         assert!(out.lines().any(|l| l.starts_with("transfer 960x540 (2073600 bytes), best of 8: write_image ")), "transfer timing missing: {out}");
         assert!(out.lines().any(|l| l == "transfer ok"), "transfer missing: {out}");

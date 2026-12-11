@@ -2136,6 +2136,24 @@ Best of 5 to 8 runs in one process; the machine is shared with other work, singl
 
 Packing the scene (head, lamps, tile lists, `to_bytes`) on the CPU, in microseconds for 16, 64 and 256 lights at 48 and 72 px a metre: tiles of 32 px 75, 153, 608 and 90, 305, 1086 (tiles of 16 px: 340, 800, 2000 and 430, 1240, 3900; a `List[F32]` with `gpu.f32s` before: up to 8 ms). Tiles of 64 px were the same on the card as 32. The lights beyond the 16th have no shadow march; the cost of a light is about the pixels its circle covers (a lamp of 4 m covers 12 percent of the frame at 72 px a metre).
 
+### 9.388: background transfers (C44, `d.upload_async`, `d.write_image_async`; 2026-12-12)
+
+**Question.** A game streams 64 m world chunks; `upload` and `write_image` submit and wait for the fence, so the frame that asks for a chunk stalls. The acceptance: 256 MB in the background while a loop of 60 frames with a small draw runs, no frame more than 2 ms longer than the same loop without the upload, the data right at the end.
+
+**Program.** `examples/vulkan_cube/src/stream.sq`, `cube spv --stream 256 60 0 0 reserve`: a window of 1280 by 720, a spinning lit cube drawn straight into the swap chain (`begin_frame`, `end_frame`, vsync off, the window loop is paced by the display at 16.7 ms), 30 warm-up frames and 60 measured frames without an upload, then 16 calls of `upload_async` of 16 MB (one a frame) while the same loop runs until `transfers_pending() == 0`, then each buffer is `take`n, read with `read_buffer` and compared. Two figures for each frame: the time from the acquire to the return of `end_frame` (what the program does in a frame) and the time between two frames. GTX 1050 Ti (driver 581.57, Windows), shared with other programs: it has a copy-engine queue family (family 1, granularity 1) next to the graphics family 0; the transfers use it.
+
+| Run (60 baseline frames, then the upload) | Slowest frame call without / with | Frames to land | Slowest gap, difference |
+|---|---|---|---|
+| reserved, run 1 | 0.755 / 1.169 ms | 130 | +0.73 ms |
+| reserved, run 2 | 0.750 / 1.053 ms | 130 | -0.25 ms |
+| reserved, run 3 | 0.806 / 0.778 ms | 130 | +0.11 ms |
+| not reserved, run 1 | 1.295 / 1.847 ms | 146 | busy machine |
+| not reserved, run 2 | 0.914 / 1.722 ms | 146 | +0.52 ms |
+
+Means of the frame call 0.35 to 0.40 ms in both parts (the upload costs nothing a frame on average). The per-frame work is one step: 2 MiB of host copy in two chunks, their fences, command buffers and submits; 256 MB take 130 frames (2 MiB a frame: 120 MB a second at 60 frames a second; `set_transfer_budget` trades it against the frame). The 2 ms of the acceptance holds with the memory reserved (`d.reserve_buffer_memory` and `reserve_staging` at load time); without it the frame that starts a buffer gets a new block of memory, and `vkAllocateMemory` plus the map of 16 MiB took 1.5 ms here and 5 to 11 ms on a busy machine, so the first version, which made the buffer in the call, had frames of 3 ms (+2.7) and the periodic frames of an upload in 16 MB blocks stay 0.5 to 2 ms longer. The program that streams chunks of a megabyte or two carves them from 16 MiB blocks and meets a block every eight or so.
+
+**What was not measured.** The path on the graphics queue (the fallback) under the same loop: it shares the queue with the frames, so the copies delay them on the GPU where the transfer family does not (the tests run both for the bytes, not for the time). A device with no copy family (lavapipe in WSL) uses it. The 2 ms are the frame call; the gap between frames follows the display.
+
 ### 9.321 and 9.322: list pipelines are one loop, and `par_reduce` does not copy its parts (2026-12-11)
 
 **Reproduction** (compiler of main, `bench/beat-rust/run.py`, minima of 9 interleaved runs, a shared Windows machine). Class 5 (`pipe.sq`, 30 rounds over 1,000,000 integers): `chain` (`map`, `filter`, `sum`) 167.1 ms, `maps` (`map`, `map`, `filter`, `map`, `sum`) 246.3 ms, `flat` (`flat_map`, `filter`, `sum`) 779.6 ms; against the better Rust twin 7.24, 10.94 and 6.21 times. The hand-fused Siqod twin (`pipe_x.sq`) takes 36.7, 32.8 and 171.4 ms. Class 7 (`reduce.sq`, `par_reduce` of 10^7 floats, 20 rounds) 1111 ms at one thread (4.80 times Rust), 971, 1003, 425 and 384 ms at 2, 4, 8 and 24 threads; the hand-cut twin 259 ms at one thread.

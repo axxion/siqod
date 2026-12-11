@@ -1,0 +1,295 @@
+// Background transfers (C44): `upload_async` and `write_image_async` give a `Pending` at once; `done()` asks, `take()` waits for what is left. The checks run on both paths: the transfer queue family where the device has
+// one (the ownership of the data goes from it to the graphics family: release in the last chunk, acquire when it landed) and the graphics queue (the fallback, which is the only path of a device with one family and which
+// `simulate_no_transfer_queue` forces on any machine). A transfer is cut into chunks (a small chunk size makes a few kilobytes several of them), the data reads back exact, a texture written in the background is drawn
+// like one written with `write_image`, many small transfers give back every staging buffer, and a transfer whose image was destroyed or whose device was closed says so at `take`.
+use std.vulkan
+use std.io
+use std.fs
+use pkg.cube
+
+fn pattern(n:Int,seed:Int)->Bytes{
+var b:Buf[U8]=Buf.new(n)
+for i in 0..n{
+b[i]=((i*13+7+seed)&255).to[U8]()
+}
+b.to_bytes()
+}
+fn padded(b:Bytes)->Bytes{
+let n=b.len()
+let size=if n<4{4}else{(n+3)/4*4}
+var o:Buf[U8]=Buf.new(size)
+for i in 0..n{
+o[i]=b.byte_at(i).to[U8]()
+}
+o.to_bytes()
+}
+fn first_diff(a:Bytes,b:Bytes)->Int{
+if a.len()!=b.len(){
+return -2
+}
+for i in 0..a.len(){
+if a.byte_at(i)!=b.byte_at(i){
+return i
+}
+}
+-1
+}
+fn code_of(r:Res[Unit,gpu.Err])->Str{
+match r{
+ok(_)=>"ok"
+err(e)=>e.code
+}
+}
+/// A scene: the cube drawn with the texture `tex`, as `timing.sq` draws it, and the pixels.
+fn draw_with(d:vulkan.Device,dir:Str,tex:vulkan.Image)->Bytes!gpu!fs{
+let vs=fs.read_bytes("{dir}/vulkan_tests.cube.cube_vs.spv").unwrap()
+let fsb=fs.read_bytes("{dir}/vulkan_tests.cube.cube_fs.spv").unwrap()
+let samp=d.create_sampler(cube.sampler_desc()).unwrap()
+let ub=d.create_buffer(160,gpu.UNIFORM|gpu.STORAGE,true).unwrap()
+let lay=cube.layout()
+let bg=d.create_bind_group(lay,[vulkan.Bound.Buf(ub),vulkan.Bound.Tex(tex),vulkan.Bound.Smp(samp)]).unwrap()
+let vb=d.upload(gpu.f32s(cube.cube_vertices()),gpu.VERTEX).unwrap()
+let ib=d.upload(gpu.u16s(cube.cube_indices()),gpu.INDEX).unwrap()
+let pl=d.create_pipeline(vulkan.PipelineDesc{vertex:vs,fragment:some(fsb),buffers:[cube.cube_layout()],topology:gpu.Topology.TriangleList,cull:gpu.Cull.Back,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:some(cube.depth_state()),layouts:[lay],frag_depth:false}).unwrap()
+d.write_host(ub,0,cube.frames()[0]).unwrap()
+let g=vulkan.Draw{pipeline:pl,vertex:[vb],index:some(ib),index32:false,count:36,instances:1,first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[bg],scissor:none}
+let t=d.create_image(64,64,gpu.Format.Rgba8).unwrap()
+let dt=d.create_image(64,64,gpu.Format.Depth32F).unwrap()
+d.render([vulkan.ColorAtt{target:t,clear:some(gpu.v4(0.05,0.07,0.12,1.0))}],some(vulkan.DepthAtt{target:dt,clear:some(1.0)}),[g]).unwrap()
+let px=d.read_image(t).unwrap()
+d.destroy_image(t)
+d.destroy_image(dt)
+d.destroy_pipeline(pl)
+d.destroy_buffer(ib)
+d.destroy_buffer(vb)
+d.destroy_bind_group(bg)
+d.destroy_buffer(ub)
+d.destroy_sampler(samp)
+px
+}
+/// The checks of one path (`fallback` forces the graphics queue); the failures as lines.
+fn path_checks(d:vulkan.Device,dir:Str,fallback:Bool)->List[Str]!gpu!io!fs{
+var bad:List[Str]=[]
+let name=if fallback{"graphics queue"}else{"transfer queue"}
+d.simulate_no_transfer_queue(fallback)
+let s0=d.transfer_submits()
+// A buffer of 1 MiB + 6 bytes in chunks of 64 KiB: a few steps, `done` goes true, `take` gives a buffer that reads back exact (padded to 4 bytes).
+d.set_transfer_chunk(65536)
+d.set_transfer_budget(65536)
+let data=pattern(1048576+6,3)
+let p=d.upload_async(data,gpu.STORAGE|gpu.COPY_SRC).unwrap()
+var polls=0
+while not p.done() and polls<100000{
+polls+=1
+}
+if not p.done() or polls<2{
+bad.push("{name}: a 1 MiB upload in 64 KiB steps was done after {polls} polls")
+}
+let b=p.take().unwrap()
+let back=d.read_buffer(b).unwrap()
+if first_diff(padded(data),back)!=-1{
+bad.push("{name}: buffer read back differs at {first_diff(padded(data),back)} ({back.len()} bytes)")
+}
+d.destroy_buffer(b)
+let s1=d.transfer_submits()
+let ded=not fallback and d.transfer_family>=0
+if (if ded{s1.0-s0.0}else{s1.1-s0.1})!=17 or (if ded{s1.1-s0.1}else{s1.0-s0.0})!=0{
+bad.push("{name}: 1 MiB in chunks of 64 KiB took {s1.0-s0.0} submissions on the transfer queue and {s1.1-s0.1} on the graphics queue (17 on one of them)")
+}
+// A second `take` and a `take` after the first: an error, no crash.
+match p.take(){
+ok(_)=>bad.push("{name}: a second take succeeded")
+err(e)=>{
+if e.code!="VK080"{
+bad.push("{name}: a second take gave {e.code}")
+}
+}
+}
+// Many small transfers: 300 buffers of different sizes, taken in reverse order, each exact; the staging memory goes back (the memory in use is the same before and after).
+let before=d.memory_use()
+var ps:List[(vulkan.Pending[vulkan.Buffer],Bytes)]=[]
+for i in 0..300{
+let bytes=pattern(1+i*7%251,i)
+ps.push((d.upload_async(bytes,gpu.STORAGE|gpu.COPY_SRC).unwrap(),bytes))
+}
+var k=ps.len()-1
+var bufs:List[vulkan.Buffer]=[]
+while k>=0{
+let got=ps[k].0.take().unwrap()
+let rb=d.read_buffer(got).unwrap()
+if first_diff(padded(ps[k].1),rb)!=-1{
+bad.push("{name}: small transfer {k} differs")
+}
+bufs.push(got)
+k-=1
+}
+for x in bufs{
+d.destroy_buffer(x)
+}
+d.pump_transfers()
+let after=d.memory_use()
+if d.transfers_pending()!=0 or after.1!=before.1{
+bad.push("{name}: after 300 small transfers {d.transfers_pending()} are pending and {after.1} bytes are in use (were {before.1})")
+}
+// An image in chunks (rows of 4 KiB at 1024 texels of Rgba8: 4 rows a chunk): read back exact, then drawn.
+d.set_transfer_chunk(16384)
+let w=256
+let h=61
+let img=d.create_image(w,h,gpu.Format.Rgba8).unwrap()
+let pix=pattern(w*h*4,5)
+let s2=d.transfer_submits()
+let pi=d.write_image_async(img,pix).unwrap()
+pi.take().unwrap()
+let s3=d.transfer_submits()
+if (s3.0-s2.0)+(s3.1-s2.1)!=(w*h*4+16383)/16384{
+bad.push("{name}: an image of {w*h*4} bytes in chunks of 16384 took {(s3.0-s2.0)+(s3.1-s2.1)} submissions")
+}
+if not fallback and d.transfer_family>=0 and s3.0-s2.0==0{
+bad.push("{name}: a fresh image did not use the transfer queue")
+}
+if first_diff(pix,d.read_image(img).unwrap())!=-1{
+bad.push("{name}: image read back differs")
+}
+// The image has been used now: a second write in the background goes through the graphics queue, and reads back too.
+let pix2=pattern(w*h*4,9)
+let s4=d.transfer_submits()
+let pj=d.write_image_async(img,pix2).unwrap()
+pj.take().unwrap()
+let s5=d.transfer_submits()
+if s5.0!=s4.0{
+bad.push("{name}: a used image was written through the transfer queue")
+}
+if first_diff(pix2,d.read_image(img).unwrap())!=-1{
+bad.push("{name}: the second image write differs")
+}
+d.destroy_image(img)
+// Mip levels: 4 levels of 16x16 Rgba8, each read back (the whole chain is written, so the transfer queue serves it too).
+let mimg=d.create_image_mips(16,16,gpu.Format.Rgba8,4).unwrap()
+var lv:List[Bytes]=[]
+for l in 0..4{
+lv.push(pattern((16>>l)*(16>>l)*4,l))
+}
+d.write_image_levels_async(mimg,lv).unwrap().take().unwrap()
+for l in 0..4{
+if first_diff(lv[l],d.read_image_level(mimg,l).unwrap())!=-1{
+bad.push("{name}: mip level {l} differs")
+}
+}
+d.destroy_image(mimg)
+// A texture written in the background is drawn as one written with `write_image` (the acquire and the layout are right): the cube's pixels are the same.
+let tex_sync=d.create_image(8,8,gpu.Format.Rgba8).unwrap()
+d.write_image(tex_sync,cube.checker_bytes()).unwrap()
+let want=draw_with(d,dir,tex_sync)
+d.destroy_image(tex_sync)
+let tex=d.create_image(8,8,gpu.Format.Rgba8).unwrap()
+let pt=d.write_image_async(tex,cube.checker_bytes()).unwrap()
+while not pt.done(){
+}
+pt.take().unwrap()
+let got=draw_with(d,dir,tex)
+if first_diff(want,got)!=-1{
+bad.push("{name}: the cube drawn with a background texture differs from the one with write_image at {first_diff(want,got)}")
+}
+d.destroy_image(tex)
+// Using the image before `take` finishes the transfer (a read here), and `take` then says it is there.
+let early=d.create_image(32,32,gpu.Format.Rgba8).unwrap()
+let ep=pattern(32*32*4,11)
+let pe=d.write_image_async(early,ep).unwrap()
+if first_diff(ep,d.read_image(early).unwrap())!=-1{
+bad.push("{name}: a read of an image before take differs")
+}
+pe.take().unwrap()
+// Another write to an image whose transfer has not landed is refused.
+d.set_transfer_chunk(4096)
+d.set_transfer_budget(4096)
+let busy=d.create_image(64,64,gpu.Format.Rgba8).unwrap()
+let pb=d.write_image_async(busy,pattern(64*64*4,1)).unwrap()
+let again=d.write_image_async(busy,pattern(64*64*4,2))
+match again{
+ok(_)=>bad.push("{name}: a second background write to a busy image was accepted")
+err(e)=>{
+if e.code!="VK081"{
+bad.push("{name}: a second write to a busy image gave {e.code}")
+}
+}
+}
+pb.take().unwrap()
+d.destroy_image(busy)
+d.destroy_image(early)
+// A destroyed image: `take` gives VK083, nothing crashes, the device goes on.
+let gone=d.create_image(64,64,gpu.Format.Rgba8).unwrap()
+let pg=d.write_image_async(gone,pattern(64*64*4,4)).unwrap()
+d.destroy_image(gone)
+match pg.take(){
+ok(_)=>bad.push("{name}: take after destroy_image succeeded")
+err(e)=>{
+if e.code!="VK083"{
+bad.push("{name}: take after destroy_image gave {e.code}")
+}
+}
+}
+// A size that does not fit is refused at once.
+let small=d.create_image(4,4,gpu.Format.Rgba8).unwrap()
+match d.write_image_async(small,pattern(10,0)){
+ok(_)=>bad.push("{name}: a wrong size was accepted")
+err(e)=>{
+if e.code!="VK053"{
+bad.push("{name}: a wrong size gave {e.code}")
+}
+}
+}
+d.destroy_image(small)
+d.set_transfer_chunk(1048576)
+d.set_transfer_budget(2097152)
+d.simulate_no_transfer_queue(false)
+io.print("background {name}: ok ({d.transfer_submits()})")
+bad
+}
+/// A device closed before `take`: the transfer's buffer is freed by the close, and `take` says so.
+fn close_checks()->List[Str]!gpu!io{
+var bad:List[Str]=[]
+match vulkan.open(){
+err(e)=>io.print("background close: no second device ({e.text()})")
+ok(d2)=>{
+d2.set_transfer_chunk(4096)
+d2.set_transfer_budget(4096)
+let p=d2.upload_async(pattern(100000,1),gpu.STORAGE).unwrap()
+let q=d2.upload_async(pattern(9000,2),gpu.STORAGE).unwrap()
+// Some chunks are on their way (staged and submitted) and some are not when the device is closed.
+d2.pump_transfers()
+d2.close()
+if not p.done() or not q.done(){
+bad.push("done() after close is false")
+}
+for r in [p,q]{
+match r.take(){
+ok(_)=>bad.push("take after close succeeded")
+err(e)=>{
+if e.code!="VK082"{
+bad.push("take after close gave {e.code}")
+}
+}
+}
+}
+io.print("background close: ok")
+}
+}
+bad
+}
+/// The failures, each a line; empty when background transfers behave on both paths.
+pub fn checks(d:vulkan.Device,dir:Str)->List[Str]!gpu!io!fs{
+var bad:List[Str]=[]
+io.print("background: transfer family {d.transfer_family} (graphics {d.queue_family}), the transfer queue is used: {d.transfer_queue_used()}")
+if d.transfer_queue_used(){
+for m in path_checks(d,dir,false){
+bad.push(m)
+}
+}
+for m in path_checks(d,dir,true){
+bad.push(m)
+}
+for m in close_checks(){
+bad.push(m)
+}
+bad
+}

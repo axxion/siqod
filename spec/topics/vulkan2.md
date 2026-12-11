@@ -33,3 +33,21 @@ io.print("{sh.timings} of {sh.gpu_ms} ms")              // the frame two back (b
 - At most 61 spans a pass (the draws of later ones count in the 61st); a span without draws is left out.
 - No timestamps (`timestamp_bits` 0, or the pool cannot be made): every list is empty and nothing is recorded, never an error. `d.timing_commands()` counts the timestamp and reset commands recorded since `open` (0 while off), `d.timing_works()` says whether queries are taken, `d.simulate_no_timestamps(true)` is the test hook of that path. `d.set_timing(false)` clears the lists.
 - Older calls stay: `d.enable_timing(sc)` (`VK068` where there are no timestamps) turns timing on, and `d.gpu_time_ns(sc, frame.slot) -> Res[Opt[Int]]` after `begin_frame` is the render pass of that slot's frame before, in nanoseconds.
+
+## Background transfers (`upload_async`, `write_image_async`)
+
+`upload` and `write_image` wait for the queue. For data that streams in while frames are drawn there are two that never do:
+
+```text
+let p = d.upload_async(mesh_bytes, gpu.VERTEX)?       // Pending[Buffer]: returns at once
+let q = d.write_image_async(tex, pixels)?             // Pending[()] (`write_image_levels_async` takes the levels)
+... frames: begin_frame, end_frame ...                // each frame moves the transfers on a little
+if p.done() { let vb = p.take()? ... }                // done never waits; take waits for what is left
+```
+
+- The `Buffer` exists only inside the `Pending`: `take()` is the one way to get it, so it cannot be used before the data is there. An image is the caller's, so `write_image_async` makes the rule a runtime one: a draw, `read_image` or `write_image` that meets an image with a transfer on its way finishes the transfer first (it waits), `destroy_image` cancels it and `take` then says `VK083`, a second background write to it is `VK081`. A second `take` is `VK080`, a closed device `VK082`; nothing crashes.
+- The queue: a family with transfer and no graphics (a copy engine) when the device has one (`d.transfer_family`, -1 if not; GTX 1050 Ti: family 1, granularity 1), else the graphics queue with a command pool and fences of its own. Never `vkQueueWaitIdle` or `vkDeviceWaitIdle`. Ownership of the data goes from the transfer family to the graphics family inside: the release is in the last chunk's commands, the acquire is a small submission on the graphics queue when the last fence has signaled (done by the step that sees it, no wait), so frames submitted later come after it. A fresh image of every level goes through the transfer queue; one that was used goes through the graphics queue (its contents would have to be released first). `d.simulate_no_transfer_queue(true)` forces the fallback.
+- The cost to a frame is bounded: a transfer is cut into chunks (`set_transfer_chunk`, 1 MiB), each staged in its own host buffer; one step (`begin_frame`, `render`, `pump_transfers`) copies at most `set_transfer_budget` bytes (2 MiB) and at most `set_transfer_cap` (32 MiB) is staged in flight, so 256 MB never takes more host memory than that; finished chunks give theirs back. `done` copies only when nothing is in flight, so polling many `Pending`s in a frame costs no more than polling one. The destination buffer is made when its first chunk is due, and a step that needs a new block of memory ends there.
+- A new block of memory (16 MiB or the size asked) costs a frame 2 ms to 11 ms (the system allocates it): `d.reserve_buffer_memory(bytes)`, `reserve_image_memory` and `reserve_staging` get it at load time.
+- One thread: call the `async` forms, `done`, `take` and `pump_transfers` from the thread that draws (the `Device` is not locked).
+- Measured (`cube spv --stream 256 60 0 0 reserve` in `examples/vulkan_cube`, GTX 1050 Ti, 1280 by 720, 60 baseline frames, then 256 MB in 16 buffers of 16 MB): the slowest frame call was 0.0 to 0.4 ms longer than without the upload (three runs), 130 frames to land, every buffer read back equal; unreserved 0.5 to 2 ms longer, and 5 to 11 ms on a busy machine in the frames that get a block. `docs/performance.md`.

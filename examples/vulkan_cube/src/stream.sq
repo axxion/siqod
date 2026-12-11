@@ -1,0 +1,168 @@
+// `cube spv --stream MB [FRAMES]`: what a background upload costs a frame loop (C44, `d.upload_async`). A spinning cube is drawn straight into the swap chain (`begin_frame`, `end_frame`) for FRAMES frames
+// (60 at first) without any upload, then MB megabytes go to the card in 16 MB buffers in the background while the same loop runs, and the frames of both runs are compared: the time from the acquire to the
+// return of `end_frame` (the work the program does in a frame), and the time between two frames. The loop goes on until every buffer has landed; each is then read back and compared with its pattern.
+use std.io
+use std.window
+use std.vulkan
+use std.time
+use pkg.cube
+
+const WARM:Int=30
+const PART:Int=16777216
+
+struct Run{
+phase:Int
+n:Int
+cpus:List[Int]
+gaps:List[Int]
+prev:Int
+base_cpus:List[Int]
+base_gaps:List[Int]
+pend:List[vulkan.Pending[vulkan.Buffer]]
+made:Int
+calls:List[Int]
+landed_at:Int
+depth:vulkan.Image
+}
+fn pattern(n:Int,seed:Int)->Bytes{
+var b:Buf[U8]=Buf.new(n)
+for i in 0..n{
+b[i]=((i*31+seed*7+(i>>8))&255).to[U8]()
+}
+b.to_bytes()
+}
+fn ms(us:Int)->Str{
+let a=if us<0{-us}else{us}
+let frac=a%1000
+let pad=if frac<10{"00"}else if frac<100{"0"}else{""}
+"{if us<0{"-"}else{""}}{a/1000}.{pad}{frac}"
+}
+fn stats(name:Str,xs:List[Int])->Int!io{
+let s=xs.sorted()
+var total=0
+for x in s{
+total+=x
+}
+let n=s.len()
+io.print("{name}: {n} frames, mean {ms(total/n/1000)} ms, median {ms(s[n/2]/1000)}, 95th {ms(s[n*95/100]/1000)}, slowest {ms(s[n-1]/1000)}")
+s[n-1]
+}
+/// Opens the window's device and runs the comparison; the caller made the window.
+pub fn run(d:vulkan.Device,dir:Str,mb:Int,frames:Int,budget_kb:Int,chunk_kb:Int,reserve:Bool)!io!gpu!fs!ui!time{
+io.print("device: {d.describe()}")
+io.print("transfer family {d.transfer_family} (graphics {d.queue_family}), granularity {d.transfer_granularity}, transfers use the transfer queue: {d.transfer_queue_used()}")
+if budget_kb>0{
+d.set_transfer_budget(budget_kb*1024)
+}
+if chunk_kb>0{
+d.set_transfer_chunk(chunk_kb*1024)
+}
+let size=window.client_size()
+let sc=d.create_swapchain(size.0,size.1,false).unwrap()
+let scene=cube.make_scene(d,dir,some(sc)).unwrap()
+let parts=(mb*1048576+PART-1)/PART
+if reserve{
+d.reserve_buffer_memory(parts*PART+PART).unwrap()
+d.reserve_staging(33554432+16777216).unwrap()
+io.print("reserved {parts*PART/1048576+16} MB of buffer memory and 48 MB of staging before the frames")
+}
+var datas:List[Bytes]=[]
+for i in 0..parts{
+datas.push(pattern(PART,i))
+}
+let t0=time.now()
+let z=d.create_image(sc.size().0,sc.size().1,gpu.Format.Depth32F).unwrap()
+let st=Shared.new(Run{phase:0,n:0,cpus:[],gaps:[],prev:0,base_cpus:[],base_gaps:[],pend:[],made:0,calls:[],landed_at:0,depth:z})
+let code=window.frame_loop(|_dt|{
+var r=st.get()
+let now0=time.now().since(t0).nanos()
+match d.begin_frame(sc){
+err(e)=>{
+io.print("FAILED: {e.text()}")
+r.phase=9
+}
+ok(none)=>{}
+ok(some(fr))=>{
+let a=time.now().since(t0).nanos()
+let angle=r.n.to[F32]()*0.0872665
+d.write_host(scene.ubs[fr.slot],0,cube.frame_words(angle,fr.width.to[F32]()/fr.height.to[F32]())).unwrap()
+// Phase 1: one upload is started a frame (its call is part of the frame's time), after the first frames of the phase.
+if r.phase==1 and r.made<parts{
+let c0=time.now().since(t0).nanos()
+r.pend.push(d.upload_async(datas[r.made],gpu.STORAGE|gpu.COPY_SRC).unwrap())
+r.calls.push(time.now().since(t0).nanos()-c0)
+r.made+=1
+}
+let _sh=d.end_frame(sc,fr,cube.clear_color(),some(r.depth),[cube.draw_of(scene,fr.slot,true)],false).unwrap()
+let b=time.now().since(t0).nanos()
+r.n+=1
+if r.n>WARM{
+r.cpus.push(b-a)
+r.gaps.push(now0-r.prev)
+}
+r.prev=now0
+if r.phase==0 and r.cpus.len()>=frames{
+r.base_cpus=r.cpus
+r.base_gaps=r.gaps
+r.cpus=[]
+r.gaps=[]
+r.phase=1
+}else if r.phase==1 and r.made>=parts and d.transfers_pending()==0{
+r.landed_at=r.cpus.len()
+r.phase=2
+}
+}
+}
+st.set(r)
+if r.phase>=2{
+window.close()
+}
+})
+let r=st.get()
+let _w=d.wait_idle()
+if r.phase==2{
+io.print("--- {parts} buffers of {PART/1048576} MB, {parts*PART/1048576} MB in the background ---")
+let b1=stats("without an upload, time in the frame call",r.base_cpus)
+let b2=stats("without an upload, time between frames  ",r.base_gaps)
+let u1=stats("with the upload,    time in the frame call",r.cpus)
+let u2=stats("with the upload,    time between frames  ",r.gaps)
+io.print("the upload took {r.landed_at} frames; slowest frame call {ms((u1-b1)/1000)} ms longer than without, slowest gap {ms((u2-b2)/1000)} ms longer")
+var cmax=0
+for c in r.calls{
+if c>cmax{
+cmax=c
+}
+}
+io.print("the {r.calls.len()} calls of upload_async: slowest {ms(cmax/1000)} ms")
+var slow=""
+for(i,c)in r.cpus.enumerate(){
+if c>1000000{
+slow="{slow} {i}:{ms(c/1000)}"
+}
+}
+io.print("frames above 1 ms (index:ms):{slow}")
+var over=0
+for c in r.cpus{
+if c>b1+2000000{
+over+=1
+}
+}
+io.print("frame calls more than 2 ms above the slowest without an upload: {over}")
+// The data on the card is the data that was sent.
+var bad=0
+for i in 0..parts{
+let buf=r.pend[i].take().unwrap()
+let back=d.read_buffer(buf).unwrap()
+if back.len()!=PART or back.slice(0,4096)!=datas[i].slice(0,4096) or back.slice(PART-4096,PART)!=datas[i].slice(PART-4096,PART) or back.slice(PART/2,PART/2+4096)!=datas[i].slice(PART/2,PART/2+4096){
+bad+=1
+}
+d.destroy_buffer(buf)
+}
+io.print("read back: {parts-bad} of {parts} buffers equal")
+}
+d.destroy_image(r.depth)
+cube.destroy_scene(d,scene)
+d.destroy_swapchain(sc)
+d.close()
+io.print("closed {code}")
+}

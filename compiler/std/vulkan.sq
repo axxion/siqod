@@ -649,6 +649,66 @@ mips:U32
 base_layer:U32
 layers:U32
 }
+@layout(c)
+struct BufBarrier{
+stype:U32
+next:Ptr[U8]
+src_access:U32
+dst_access:U32
+src_qf:U32
+dst_qf:U32
+buffer:U64
+offset:U64
+size:U64
+}
+/// One staging chunk of a background transfer in flight: its fence, its command buffer (as an address, 0 once freed), its staging buffer and how many bytes of staging it holds.
+struct Chunk{
+fence:U64
+cmd:U64
+stg:vulkan.Buffer
+bytes:Int
+}
+/// A background transfer (`upload_async`, `write_image_async`): `state` is 0 while chunks are still to be staged or in flight, 2 when everything landed (and, on the transfer queue, the acquire is submitted on the graphics queue), 3 when it
+/// failed or was cancelled (`why`). `ded`: it runs on the transfer queue family. `data` holds the bytes (the caller's `Bytes`, not copied) until the last chunk is staged; `lvl` and `pos` are the cursor (a buffer: `pos` bytes done; an
+/// image: `pos` rows of level `lvl` done).
+struct Xfer{
+id:Int
+image:Bool
+state:Int
+why:Str
+ded:Bool
+target:U64
+buf:Opt[vulkan.Buffer]
+size:Int
+usage:Int
+img:Opt[vulkan.Image]
+data:List[Bytes]
+lvl:Int
+pos:Int
+started:Bool
+chunks:List[vulkan.Chunk]
+}
+/// The background transfers of a device (`Device.xf`): the jobs, the next id, whether the device was closed, the test hook that sends every new job to the graphics queue, the chunk size, the bytes of host copy one `pump` may do,
+/// the cap on the staging bytes in flight, the acquire submissions not yet reaped (fence, command buffer) and the count of chunk submissions on each path.
+struct Xfers{
+items:List[vulkan.Xfer]
+next:Int
+closed:Bool
+hook:Bool
+chunk:Int
+budget:Int
+cap:Int
+lingering:List[(U64,U64)]
+sub_ded:Int
+sub_gfx:Int
+}
+/// A transfer running in the background (`d.upload_async`, `d.write_image_async`): `done()` asks without waiting, `take()` gives the result (it waits while the data is still on its way). The value, a `Buffer`, is made by the
+/// transfer and handed out only by `take`, so a resource cannot be used before the data is there.
+pub struct Pending[T]{
+dev:vulkan.Device
+id:Int
+make:|Opt[vulkan.Buffer]|->T
+}
 /// The Vulkan functions a device calls, fetched once: the instance's and then the device's own (`vkGetDeviceProcAddr` skips the loader's dispatch).
 pub struct Fns{
 gipa:Ptr[U8]
@@ -690,6 +750,8 @@ pub driver_version:Int
 pub vendor_id:Int
 pub device_id:Int
 pub queue_family:Int
+/// The queue family of the background transfers (`upload_async`): a family with transfer and no graphics (a copy engine), `-1` where the device has none (they then use the graphics queue).
+pub transfer_family:Int
 pub timestamp_bits:Int
 pub timestamp_period:F32
 pub max_image_2d:Int
@@ -716,6 +778,12 @@ surface:U64
 cache:Shared[Map[Str,Ptr[U8]]]
 blocks:Shared[List[vulkan.Block]]
 tq:Shared[vulkan.Timing]
+tqueue:Ptr[U8]
+tpool:U64
+apool:U64
+/// The `minImageTransferGranularity` height of the transfer queue family (an image copy there is in multiples of it, unless it reaches the image's edge; 1 where there is none).
+pub transfer_granularity:Int
+xf:Shared[vulkan.Xfers]
 }
 fn fail(code:Str,msg:Str)->gpu.Err{
 gpu.Err{code:code,msg:msg}
@@ -966,6 +1034,24 @@ return err(vulkan.fail("VK004","no Vulkan physical device has a queue that does 
 let pd=pds.offset(best).read()
 pds.free()
 vkc_device_props(props_fn,pd,props.ptr())
+// The families of the chosen device (the loop above left those of the last one in `qs`): the queue family for background transfers is one with transfer (or compute) and no graphics, a pure copy engine first.
+let qn2:Ptr[U32]=Ptr.alloc(1)
+qn2.write(64)
+vkc_queue_families(qfp_fn,pd,qn2,qs.ptr())
+var tfamily=-1
+var transfer_granularity=1
+for round in 0..2{
+for k in 0..qn2.read().to[Int](){
+let fl=qs.u32(24*k).to[Int]()
+let pure=(fl&1)==0 and (fl&2)==0 and (fl&4)!=0
+let comp=(fl&1)==0 and (fl&2)!=0
+if tfamily<0 and k!=best_family and ((round==0 and pure) or (round==1 and comp)){
+tfamily=k
+transfer_granularity=qs.u32(24*k+16).to[Int]()
+}
+}
+}
+qn2.free()
 let name=vulkan.name_of(props,20,256)
 let kind=props.u32(16).to[Int]()
 let api=props.u32(0).to[Int]()
@@ -1000,13 +1086,16 @@ feats.set_u32(12,1)
 }
 let prio:Ptr[F32]=Ptr.alloc(1)
 prio.write(1.0)
-let qi:Ptr[vulkan.QueueInfo]=Ptr.alloc(1)
+let qi:Ptr[vulkan.QueueInfo]=Ptr.alloc(2)
 qi.write(vulkan.QueueInfo{stype:2,next:nul,flags:0,family:best_family.to[U32](),count:1,priorities:Ptr.from_addr(prio.addr())})
+if tfamily>=0{
+qi.offset(1).write(vulkan.QueueInfo{stype:2,next:nul,flags:0,family:tfamily.to[U32](),count:1,priorities:Ptr.from_addr(prio.addr())})
+}
 let di:Ptr[vulkan.DeviceInfo]=Ptr.alloc(1)
 let swap_name=if surface!=0{"VK_KHR_swapchain".to_c()}else{nul}
 let dev_exts:Ptr[Ptr[U8]]=Ptr.alloc(1)
 dev_exts.write(swap_name)
-di.write(vulkan.DeviceInfo{stype:3,next:nul,flags:0,queue_count:1,queues:Ptr.from_addr(qi.addr()),layer_count:0,layers:nul,ext_count:if surface!=0{1}else{0},exts:Ptr.from_addr(dev_exts.addr()),features:feats.ptr()})
+di.write(vulkan.DeviceInfo{stype:3,next:nul,flags:0,queue_count:if tfamily>=0{2}else{1},queues:Ptr.from_addr(qi.addr()),layer_count:0,layers:nul,ext_count:if surface!=0{1}else{0},exts:Ptr.from_addr(dev_exts.addr()),features:feats.ptr()})
 let dev_out:Ptr[Ptr[U8]]=Ptr.alloc(1)
 let rd=vkc_create_device(create_dev,pd,Ptr.from_addr(di.addr()),nul,dev_out)
 let dev=dev_out.read()
@@ -1050,7 +1139,19 @@ let rp=vkc_create_pool(f.create_pool,dev,Ptr.from_addr(pi.addr()),nul,pool_out)
 let pool=pool_out.read()
 pi.free()
 pool_out.free()
-let d=vulkan.Device{name:name,kind:kind,api_version:api,driver_version:props.u32(4).to[Int](),vendor_id:props.u32(8).to[Int](),device_id:props.u32(12).to[Int](),queue_family:best_family,timestamp_bits:tsbits,timestamp_period:props.f32(lim+424),max_image_2d:props.u32(lim+4).to[Int](),max_color_attachments:props.u32(lim+392).to[Int](),min_uniform_align:props.u64(lim+320).to[Int](),min_storage_align:props.u64(lim+328).to[Int](),buffer_image_granularity:props.u64(lim+48).to[Int](),max_memory_allocations:props.u32(lim+36).to[Int](),memory_flags:mflags,memory_heap:mheap,heap_sizes:hsizes,independent_blend:independent,lib:lib,fns:f,inst:inst,pd:pd,dev:dev,queue:queue,pool:pool,gdpa:gdpa,surface:surface,cache:Shared.new(Map.new()),blocks:Shared.new([]),tq:Shared.new(vulkan.Timing{on:false,hook:false,dead:false,pool:0,last:[],last_ms:0.0,cmds:0})}
+// The transfer queue and the two command pools of the background transfers (one for its family, one on the graphics family for the fallback and the acquire).
+var tqueue:Ptr[U8]=Ptr.null()
+var tpool:U64=0
+var apool:U64=0
+if tfamily>=0{
+let tq_out:Ptr[Ptr[U8]]=Ptr.alloc(1)
+vkc_get_queue(f.get_queue,dev,tfamily.to[U32](),0,tq_out)
+tqueue=tq_out.read()
+tq_out.free()
+tpool=vulkan.new_pool(f,dev,tfamily)
+}
+apool=vulkan.new_pool(f,dev,best_family)
+let d=vulkan.Device{name:name,kind:kind,api_version:api,driver_version:props.u32(4).to[Int](),vendor_id:props.u32(8).to[Int](),device_id:props.u32(12).to[Int](),queue_family:best_family,transfer_family:tfamily,timestamp_bits:tsbits,timestamp_period:props.f32(lim+424),max_image_2d:props.u32(lim+4).to[Int](),max_color_attachments:props.u32(lim+392).to[Int](),min_uniform_align:props.u64(lim+320).to[Int](),min_storage_align:props.u64(lim+328).to[Int](),buffer_image_granularity:props.u64(lim+48).to[Int](),max_memory_allocations:props.u32(lim+36).to[Int](),memory_flags:mflags,memory_heap:mheap,heap_sizes:hsizes,independent_blend:independent,lib:lib,fns:f,inst:inst,pd:pd,dev:dev,queue:queue,pool:pool,gdpa:gdpa,surface:surface,cache:Shared.new(Map.new()),blocks:Shared.new([]),tq:Shared.new(vulkan.Timing{on:false,hook:false,dead:false,pool:0,last:[],last_ms:0.0,cmds:0}),tqueue:tqueue,tpool:tpool,apool:apool,transfer_granularity:transfer_granularity,xf:Shared.new(vulkan.Xfers{items:[],next:1,closed:false,hook:false,chunk:1048576,budget:2097152,cap:33554432,lingering:[],sub_ded:0,sub_gfx:0})}
 props.free()
 qs.free()
 mem.free()
@@ -1059,6 +1160,24 @@ let _r=d.destroy_all(false)
 return err(vulkan.fail("VK007","vkCreateCommandPool gave {vulkan.result_name(rp.to[Int]())}"))
 }
 ok(d)
+}
+}
+/// A command pool for `family` whose buffers can be reset (0 where the driver refuses).
+fn new_pool(f:vulkan.Fns,dev:Ptr[U8],family:Int)->U64!gpu{
+unsafe{
+let nul:Ptr[U8]=Ptr.null()
+let pi:Ptr[vulkan.PoolInfo]=Ptr.alloc(1)
+pi.write(vulkan.PoolInfo{stype:39,next:nul,flags:2,family:family.to[U32]()})
+let out:Ptr[U64]=Ptr.alloc(1)
+out.write(0)
+let r=vkc_create_pool(f.create_pool,dev,Ptr.from_addr(pi.addr()),nul,out)
+let pool=out.read()
+pi.free()
+out.free()
+if r!=0{
+return 0
+}
+pool
 }
 }
 fn load_device_fns(gipa:Ptr[U8],gdpa:Ptr[U8],inst:Ptr[U8],dev:Ptr[U8],destroy_inst:Ptr[U8],mem_fn:Ptr[U8])->Res[vulkan.Fns,gpu.Err]!gpu{
@@ -1814,6 +1933,7 @@ ok(vulkan.Image{width:width,height:height,format:format,levels:levels,handle:han
 }
 }
 pub fn destroy_image(self,i:vulkan.Image)!gpu{
+self.cancel_image_xfers(i.handle)
 unsafe{
 let nul:Ptr[U8]=Ptr.null()
 match self.f("vkDestroyImageView"){
@@ -2131,6 +2251,7 @@ self.render_labelled(colors,depth,[("",draws)])
 /// `render` with the draws in labelled spans, `[(label, draws), ..]`, for the GPU timings (`d.set_timing`, `d.timings()`): the time of a label is the sum of its spans; a span without draws is left out.
 /// A label names a part of the frame (`"gbuffer"`, `"light"`, `"paint"`). With timing off the spans are only a way to give the draws.
 pub fn render_labelled(self,colors:List[vulkan.ColorAtt],depth:Opt[vulkan.DepthAtt],spans:List[(Str,List[vulkan.Draw])])->Res[Unit,gpu.Err]!gpu{
+self.pump_transfers()
 let runs=vulkan.span_runs(spans)
 let draws=runs.0
 unsafe{
@@ -2337,6 +2458,7 @@ fn to_sampled(self,cmd:Ptr[U8],sampled:List[vulkan.Image])->Res[Unit,gpu.Err]!gp
 unsafe{
 let nul:Ptr[U8]=Ptr.null()
 for im in sampled{
+self.settle_image(im.handle)?
 if im.layout.get()==0{
 self.zero_image(cmd,im)?
 im.layout.set(7)
@@ -2424,6 +2546,7 @@ self.read_image_level(img,0)
 }
 /// Level `level` of the image, as `gpu`'s `read_texture_level` (an image that was written for sampling, or sampled by a pass, is moved to `TRANSFER_SRC_OPTIMAL` first).
 pub fn read_image_level(self,img:vulkan.Image,level:Int)->Res[Bytes,gpu.Err]!gpu{
+self.settle_image(img.handle)?
 unsafe{
 var old=img.layout.get()
 if level<0 or level>=img.levels{
@@ -2566,7 +2689,13 @@ let tp=self.tq.get().pool
 if tp!=0{
 self.destroy_handle("vkDestroyQueryPool",tp)
 }
+// The background transfers: every fence, command buffer and staging buffer goes, a destination buffer nobody took too, and a `take` afterwards says the device was closed.
+self.close_transfers()
 vkc_destroy_pool(self.fns.destroy_pool,self.dev,self.pool,nul)
+vkc_destroy_pool(self.fns.destroy_pool,self.dev,self.apool,nul)
+if self.tpool!=0{
+vkc_destroy_pool(self.fns.destroy_pool,self.dev,self.tpool,nul)
+}
 // Every block of the sub-allocator goes back to the driver before the device is destroyed (the buffers and images in them must be destroyed by now).
 match self.f("vkFreeMemory"){
 ok(p)=>{
@@ -3026,6 +3155,7 @@ if v<1{1}else{v}
 }
 /// Writes every level in `levels` (level `i` of the image from `levels[i]`) with one staging buffer and one copy for each: all the levels go to `TRANSFER_DST_OPTIMAL` and then to `SHADER_READ_ONLY_OPTIMAL`.
 fn write_levels(self,img:vulkan.Image,levels:List[Bytes])->Res[Unit,gpu.Err]!gpu{
+self.settle_image(img.handle)?
 unsafe{
 let nul:Ptr[U8]=Ptr.null()
 let tb=gpu.texel_bytes(img.format)
@@ -4019,6 +4149,7 @@ ok(shown)
 /// Starts a frame to draw straight into the swap chain: waits for the frame two back (so its slot's buffers are free), rebuilds the swap chain when the window changed size, acquires an image.
 /// `none`: no frame this time (the window has no area, or the swap chain was out of date and has been rebuilt: call again). After `some(frame)` write what the frame reads, then `end_frame`.
 pub fn begin_frame(self,sc:vulkan.Swapchain)->Res[Opt[vulkan.Frame],gpu.Err]!gpu{
+self.pump_transfers()
 let s=ffi.Image.new(512)
 let r=self.acquire_frame(sc,s)
 s.free()
@@ -4256,6 +4387,746 @@ none=>{}
 }
 let ok_shown=shown?
 ok(vulkan.Shown{shown:ok_shown,picture:picture,timings:earlier,gpu_ms:earlier_ms})
+}
+}
+}
+// Background transfers (C44): `upload_async` and `write_image_async` return at once with a `Pending`; the bytes are copied to the card in chunks, on a queue of their own where the device has one (a family with transfer and no
+// graphics), else on the graphics queue with a command pool and fences of their own. Nothing here waits for the queue to go idle.
+/// The bytes `from`, `n` of `data` written at `p`, as `host_write` writes a whole `Bytes`.
+fn host_write_range(p:Ptr[U8],data:Bytes,from:Int,n:Int)!gpu{
+unsafe{
+var i=0
+if Int.simd_ok(){
+if (p.addr().to[Int]()&7)==0{
+let q:Ptr[U64]=Ptr.from_addr(p.addr())
+let full=n/16
+var w:Buf[U64]=Buf.new(2)
+for k in 0..full{
+w.store16(0,U8x16.load(data,from+k*16))
+q.offset(k*2).write(w[0])
+q.offset(k*2+1).write(w[1])
+}
+i=full*16
+}
+}
+while i<n{
+p.offset(i).write(data.byte_at(from+i).to[U8]())
+i+=1
+}
+}
+}
+/// The `Pending` forms: `done` asks (it also moves the transfers on, a little), `take` waits for what is left and gives the result; a second `take`, a closed device or a destroyed image is an error, never a crash.
+impl[T]vulkan.Pending[T]{
+/// Whether the data has landed (or the transfer failed): never waits. It moves the queue of transfers on by one step, as every frame does (`d.pump_transfers()`).
+pub fn done(self)->Bool!gpu{
+self.dev.xfer_poll(self.id)
+}
+/// The result: a `Buffer` that is filled and may be used at once (`upload_async`) or `()` (`write_image_async`: the image is then in the layout of a sampled texture). It waits for the data that is still on its way (staging and
+/// copying the rest in this call), so call it after `done()` to never wait. A transfer that failed gives its error; so do a second `take`, an image destroyed meanwhile and a device closed meanwhile.
+pub fn take(self)->Res[T,gpu.Err]!gpu{
+let got=self.dev.xfer_finish(self.id)?
+ok(self.make(got))
+}
+}
+impl vulkan.Device{
+/// Whether new background transfers use the transfer queue family (`transfer_family >= 0` and the test hook is off).
+pub fn transfer_queue_used(self)->Bool{
+self.transfer_family>=0 and not self.xf.get().hook
+}
+/// A test hook: with `true` every new transfer goes to the graphics queue, as on a device with one queue family, so the fallback path runs on any machine.
+pub fn simulate_no_transfer_queue(self,on:Bool){
+var s=self.xf.get()
+s.hook=on
+self.xf.set(s)
+}
+/// The bytes in one chunk of a background transfer (at least 4096, a multiple of 4; 1 MiB at first): a transfer is staged and copied this much at a time.
+pub fn set_transfer_chunk(self,bytes:Int){
+var s=self.xf.get()
+s.chunk=if bytes<4096{4096}else{bytes/4*4}
+self.xf.set(s)
+}
+/// The bytes of host copy one step of the transfers (`d.pump_transfers()`, `done`, a frame) may do (2 MiB at first): what a frame pays for the transfers in the background.
+pub fn set_transfer_budget(self,bytes:Int){
+var s=self.xf.get()
+s.budget=bytes
+self.xf.set(s)
+}
+/// The most bytes of staging memory in flight at once (32 MiB at first): a bigger transfer waits for its earlier chunks, so the host memory it takes stays bounded.
+pub fn set_transfer_cap(self,bytes:Int){
+var s=self.xf.get()
+s.cap=if bytes<4096{4096}else{bytes}
+self.xf.set(s)
+}
+/// Gets `bytes` of device-local memory for buffers now, in one block that later `create_buffer`, `upload` and `upload_async` carve from. A new block costs a frame about 2 ms on a GTX 1050 Ti (the system allocates and maps the memory),
+/// so a program that will stream data reserves what it expects at load time and no frame allocates.
+pub fn reserve_buffer_memory(self,bytes:Int)->Res[Unit,gpu.Err]!gpu{
+self.reserve_block(bytes,1,false)
+}
+/// As `reserve_buffer_memory`, for images (`create_image`).
+pub fn reserve_image_memory(self,bytes:Int)->Res[Unit,gpu.Err]!gpu{
+self.reserve_block(bytes,1,true)
+}
+/// Gets `bytes` of host memory for the staging buffers of the transfers (and of `read_image`, `read_buffer`, `write_image`) now: with the cap on the staging in flight (32 MiB at first) that is all the host memory they use.
+pub fn reserve_staging(self,bytes:Int)->Res[Unit,gpu.Err]!gpu{
+self.reserve_block(bytes,14,false)
+}
+fn reserve_block(self,bytes:Int,want:Int,optimal:Bool)->Res[Unit,gpu.Err]!gpu{
+let ti=match self.find_memory(4294967295,want){
+some(t)=>t
+none=>match self.find_memory(4294967295,if want==14{6}else{want}){
+some(t)=>t
+none=>return err(vulkan.fail("VK032","no memory type with the properties {want}"))
+}
+}
+let nb=self.new_block(ti,bytes,optimal)?
+var bs=self.blocks.get()
+bs.push(nb)
+self.blocks.set(bs)
+ok(())
+}
+/// How many transfers have not landed yet.
+pub fn transfers_pending(self)->Int{
+var n=0
+for x in self.xf.get().items{
+if x.state<2{
+n+=1
+}
+}
+n
+}
+/// How many chunks were submitted on the transfer queue and on the graphics queue since `open`.
+pub fn transfer_submits(self)->(Int,Int){
+let s=self.xf.get()
+(s.sub_ded,s.sub_gfx)
+}
+/// One step of the background transfers: finished chunks give their staging memory back, new chunks are staged and submitted (at most the budget of bytes of host copy), a transfer whose last chunk is done is made
+/// ready (on the transfer queue the acquire for the graphics family is submitted, without a wait). `begin_frame` and `render` do it, so a frame loop needs nothing more; call it where no frame is drawn.
+pub fn pump_transfers(self)!gpu{
+self.pump(self.xf.get().budget,false)
+}
+fn new_xfer(self,image:Bool,ded:Bool,target:U64,size:Int,usage:Int,img:Opt[vulkan.Image],data:List[Bytes])->Int{
+var st=self.xf.get()
+let id=st.next
+st.next=id+1
+st.items.push(vulkan.Xfer{id:id,image:image,state:0,why:"",ded:ded,target:target,buf:none,size:size,usage:usage,img:img,data:data,lvl:0,pos:0,started:false,chunks:[]})
+self.xf.set(st)
+id
+}
+/// A device-local buffer holding `data` (as `upload`: padded to a multiple of 4 bytes), filled in the background. The buffer is made now, in the `Pending`; `take()` gives it once the data is in. The frame is never stalled: no
+/// wait for the queue, the host copy is spread over the next frames (`set_transfer_budget`), the staging memory is bounded (`set_transfer_cap`) and given back as chunks finish. Use `usage` as for `upload` (add `gpu.COPY_SRC` to read it back).
+pub fn upload_async(self,data:Bytes,usage:Int)->Res[vulkan.Pending[vulkan.Buffer],gpu.Err]!gpu{
+if self.xf.get().closed{
+return err(vulkan.fail("VK082","the device was closed"))
+}
+let n=data.len()
+let size=if n<4{4}else{(n+3)/4*4}
+let id=self.new_xfer(false,self.transfer_queue_used(),0,size,usage|gpu.COPY_DST,none,[data])
+ok(vulkan.Pending{dev:self,id:id,make:|b:Opt[vulkan.Buffer]|b.unwrap()})
+}
+/// Fills level 0 of `img` with `data` in the background (as `write_image`), and gives the image the layout of a sampled texture when `take()` returns. A fresh image (never written or drawn to) goes through the transfer queue;
+/// one that has been used goes through the graphics queue. Do not use the image before `take()`: a draw, `read_image` or `write_image` that meets it finishes the transfer first (it waits), and `destroy_image` cancels it.
+pub fn write_image_async(self,img:vulkan.Image,data:Bytes)->Res[vulkan.Pending[()],gpu.Err]!gpu{
+self.write_image_levels_async(img,[data])
+}
+/// `write_image_async` with level `i` of the image from `levels[i]` (1 to the image's levels; the mip chain is the caller's: `write_image_mips` makes it on the host in the call, which a frame cannot afford).
+pub fn write_image_levels_async(self,img:vulkan.Image,levels:List[Bytes])->Res[vulkan.Pending[()],gpu.Err]!gpu{
+if self.xf.get().closed{
+return err(vulkan.fail("VK082","the device was closed"))
+}
+if levels.len()<1 or levels.len()>img.levels{
+return err(vulkan.fail("VK053","{levels.len()} levels for an image of {img.levels}"))
+}
+let tb=gpu.texel_bytes(img.format)
+for(l,data)in levels.enumerate(){
+let want=vulkan.Device.level_dim(img.width,l)*vulkan.Device.level_dim(img.height,l)*tb
+if data.len()!=want{
+return err(vulkan.fail("VK053","level {l} of an image of {img.width}x{img.height} takes {want} bytes, not {data.len()}"))
+}
+}
+for x in self.xf.get().items{
+if x.image and x.target==img.handle and x.state<2{
+return err(vulkan.fail("VK081","this image has a transfer in the background that has not landed (take it first)"))
+}
+}
+let ded=self.transfer_queue_used() and img.layout.get()==0 and levels.len()==img.levels and img.aspect==1
+let id=self.new_xfer(true,ded,img.handle,0,0,some(img),levels)
+ok(vulkan.Pending{dev:self,id:id,make:|_b:Opt[vulkan.Buffer]|()})
+}
+fn find_xfer(items:List[vulkan.Xfer],id:Int)->Int{
+for i in 0..items.len(){
+if items[i].id==id{
+return i
+}
+}
+-1
+}
+/// `VkResult` of waiting `ns` nanoseconds for one fence (0: signaled, 2: not yet).
+fn wait_one(self,fence:U64,ns:U64)->Int!gpu{
+unsafe{
+let fp:Ptr[U64]=Ptr.alloc(1)
+fp.write(fence)
+let r=vkc_wait_fences(self.fns.wait_fences,self.dev,1,fp,1,ns)
+fp.free()
+r.to[Int]()
+}
+}
+/// Allocates a primary command buffer from `pool` and begins it (one time submit).
+fn begin_in(self,pool:U64)->Res[Ptr[U8],gpu.Err]!gpu{
+unsafe{
+let nul:Ptr[U8]=Ptr.null()
+let ai:Ptr[vulkan.CmdAllocInfo]=Ptr.alloc(1)
+ai.write(vulkan.CmdAllocInfo{stype:40,next:nul,pool:pool,level:0,count:1})
+let out:Ptr[Ptr[U8]]=Ptr.alloc(1)
+let ra=vkc_alloc_cmd(self.fns.alloc_cmd,self.dev,Ptr.from_addr(ai.addr()),out)
+let cmd=out.read()
+ai.free()
+out.free()
+if ra!=0{
+return err(vulkan.fail("VK020","vkAllocateCommandBuffers gave {vulkan.result_name(ra.to[Int]())}"))
+}
+let bi:Ptr[vulkan.CmdBeginInfo]=Ptr.alloc(1)
+bi.write(vulkan.CmdBeginInfo{stype:42,next:nul,flags:1,inherit:nul})
+let rb=vkc_begin_cmd(self.fns.begin_cmd,cmd,Ptr.from_addr(bi.addr()))
+bi.free()
+if rb!=0{
+self.free_in(pool,cmd.addr().to[U64]())
+return err(vulkan.fail("VK020","vkBeginCommandBuffer gave {vulkan.result_name(rb.to[Int]())}"))
+}
+ok(cmd)
+}
+}
+fn free_in(self,pool:U64,cmd:U64)!gpu{
+unsafe{
+if cmd==0{
+return
+}
+let one:Ptr[Ptr[U8]]=Ptr.alloc(1)
+let p:Ptr[U8]=Ptr.from_addr(cmd)
+one.write(p)
+vkc_free_cmd(self.fns.free_cmd,self.dev,pool,1,one)
+one.free()
+}
+}
+/// Ends `cmd` and submits it to `queue` with `fence`.
+fn end_submit(self,queue:Ptr[U8],cmd:Ptr[U8],fence:U64)->Res[Unit,gpu.Err]!gpu{
+unsafe{
+let nul:Ptr[U8]=Ptr.null()
+vulkan.check(vkc_end_cmd(self.fns.end_cmd,cmd),"vkEndCommandBuffer")?
+let one:Ptr[Ptr[U8]]=Ptr.alloc(1)
+one.write(cmd)
+let si:Ptr[vulkan.SubmitInfo]=Ptr.alloc(1)
+si.write(vulkan.SubmitInfo{stype:4,next:nul,wait_count:0,waits:nul,wait_stages:nul,cmd_count:1,cmds:Ptr.from_addr(one.addr()),signal_count:0,signals:nul})
+let r=vkc_submit(self.fns.submit,queue,1,Ptr.from_addr(si.addr()),fence)
+si.free()
+one.free()
+vulkan.check(r,"vkQueueSubmit")
+}
+}
+/// Whether every byte of the job has been staged (the chunks may still be in flight).
+fn staged_all(x:vulkan.Xfer)->Bool{
+if x.image{
+x.lvl>=x.data.len()
+}else{
+x.pos>=x.size
+}
+}
+/// Records, stages and submits the next chunk of `x`: gives `x` with the chunk added and the cursor moved, and the bytes of staging it holds. On an error nothing of the chunk is left.
+fn stage_chunk(self,x:vulkan.Xfer,csz:Int)->Res[(vulkan.Xfer,Int),gpu.Err]!gpu{
+unsafe{
+let nul:Ptr[U8]=Ptr.null()
+// What goes in the chunk: pieces (level, first row, rows, offset in the staging buffer) of an image, a range of a buffer.
+var pieces:List[(Int,Int,Int,Int)]=[]
+var total=0
+var lvl=x.lvl
+var row=x.pos
+var tb=1
+var done_after=false
+match x.img{
+some(im)=>{
+tb=gpu.texel_bytes(im.format)
+let gh=if x.ded and self.transfer_granularity>1{self.transfer_granularity}else{1}
+var go=true
+while go and lvl<x.data.len(){
+let lw=vulkan.Device.level_dim(im.width,lvl)
+let lh=vulkan.Device.level_dim(im.height,lvl)
+let rb=lw*tb
+let room=if total==0{csz}else{csz-total}
+if total>0 and room<rb{
+go=false
+}else{
+var rows=lh-row
+var fit=room/rb
+if fit<1{
+fit=1
+}
+if fit<rows{
+rows=fit
+if gh>1{
+rows=rows/gh*gh
+if rows==0{
+rows=if gh<lh-row{gh}else{lh-row}
+}
+}
+}
+let pad=(rows*rb+3)/4*4
+if total>0 and pad>room{
+go=false
+}else{
+pieces.push((lvl,row,rows,total))
+total+=pad
+row+=rows
+if row>=lh{
+lvl+=1
+row=0
+}
+}
+}
+}
+done_after=lvl>=x.data.len()
+}
+none=>{
+let n=if csz<x.size-x.pos{csz}else{x.size-x.pos}
+pieces.push((0,x.pos,n,0))
+total=n
+done_after=x.pos+n>=x.size
+}
+}
+let stg=self.create_cached((total+15)/16*16,gpu.COPY_SRC)?
+// The bytes into the staging buffer.
+match x.img{
+some(im)=>{
+for pc in pieces{
+let rb=vulkan.Device.level_dim(im.width,pc.0)*tb
+vulkan.host_write_range(vulkan.at_byte(stg.mem.mapped,pc.3),x.data[pc.0],pc.1*rb,pc.2*rb)
+}
+}
+none=>{
+let d=x.data[0]
+let n=pieces[0].2
+let from=pieces[0].1
+let avail=if from>=d.len(){0}else if d.len()-from<n{d.len()-from}else{n}
+vulkan.host_write_range(stg.mem.mapped,d,from,avail)
+for i in avail..n{
+stg.mem.mapped.offset(i).write(0)
+}
+}
+}
+let pool=if x.ded{self.tpool}else{self.apool}
+let queue=if x.ded{self.tqueue}else{self.queue}
+let cmd=match self.begin_in(pool){
+ok(c)=>c
+err(e)=>{
+self.destroy_buffer(stg)
+return err(e)
+}
+}
+var fence:U64=0
+var res=self.record_chunk(cmd,x,stg,pieces,done_after)
+if res.is_ok(){
+match self.make_fence(false){
+ok(fh)=>{
+fence=fh
+res=self.end_submit(queue,cmd,fence)
+}
+err(e)=>{
+res=err(e)
+}
+}
+}
+match res{
+ok(_)=>{
+var y=x
+y.started=true
+y.lvl=lvl
+y.pos=if x.image{row}else{x.pos+total}
+let held=(total+15)/16*16
+y.chunks.push(vulkan.Chunk{fence:fence,cmd:cmd.addr().to[U64](),stg:stg,bytes:held})
+ok((y,held))
+}
+err(e)=>{
+if fence!=0{
+vkc_destroy_fence(self.fns.destroy_fence,self.dev,fence,nul)
+}
+self.free_in(pool,cmd.addr().to[U64]())
+self.destroy_buffer(stg)
+err(e)
+}
+}
+}
+}
+/// The commands of one chunk: the first chunk moves the image to `TRANSFER_DST_OPTIMAL`, every chunk copies its pieces, the last releases the data to the graphics family (the transfer queue) or makes it visible to later work (the
+/// graphics queue): an image goes to `SHADER_READ_ONLY_OPTIMAL`, a buffer gets a memory barrier or a release.
+fn record_chunk(self,cmd:Ptr[U8],x:vulkan.Xfer,stg:vulkan.Buffer,pieces:List[(Int,Int,Int,Int)],last:Bool)->Res[Unit,gpu.Err]!gpu{
+unsafe{
+let nul:Ptr[U8]=Ptr.null()
+let ign=4294967295
+let fam_t=if x.ded{self.transfer_family.to[U32]()}else{ign.to[U32]()}
+let fam_g=if x.ded{self.queue_family.to[U32]()}else{ign.to[U32]()}
+let pb=self.f("vkCmdPipelineBarrier")?
+match x.img{
+some(im)=>{
+let bar:Ptr[vulkan.ImgBarrier]=Ptr.alloc(1)
+if not x.started{
+// The old contents are overwritten where every level is written (the transfer queue), else kept (the graphics queue).
+let old=if x.ded{0}else{im.layout.get()}
+bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:98304,dst_access:98304,old:old.to[U32](),new:7,src_qf:ign.to[U32](),dst_qf:ign.to[U32](),image:im.handle,aspect:im.aspect.to[U32](),base_mip:0,mips:im.levels.to[U32](),base_layer:0,layers:1})
+vkc_cmd_barrier(pb,cmd,65536,65536,0,0,nul,0,nul,1,Ptr.from_addr(bar.addr()))
+}
+let rg:Ptr[vulkan.ImgCopy]=Ptr.alloc(pieces.len())
+for(k,pc)in pieces.enumerate(){
+let lw=vulkan.Device.level_dim(im.width,pc.0)
+rg.offset(k).write(vulkan.ImgCopy{buffer_offset:pc.3.to[U64](),row_length:0,image_height:0,aspect:im.aspect.to[U32](),mip:pc.0.to[U32](),base_layer:0,layers:1,x:0,y:pc.1.to[I32](),z:0,w:lw.to[U32](),h:pc.2.to[U32](),d:1})
+}
+vkc_cmd_copy_buffer_to_image(self.f("vkCmdCopyBufferToImage")?,cmd,stg.handle,im.handle,7,pieces.len().to[U32](),Ptr.from_addr(rg.addr()))
+rg.free()
+if last{
+bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:if x.ded{4096}else{98304},dst_access:if x.ded{0}else{98304},old:7,new:5,src_qf:fam_t,dst_qf:fam_g,image:im.handle,aspect:im.aspect.to[U32](),base_mip:0,mips:im.levels.to[U32](),base_layer:0,layers:1})
+vkc_cmd_barrier(pb,cmd,if x.ded{4096}else{65536},if x.ded{8192}else{65536},0,0,nul,0,nul,1,Ptr.from_addr(bar.addr()))
+}
+bar.free()
+}
+none=>{
+match x.buf{
+some(b)=>{
+let rg:Ptr[vulkan.BufCopy]=Ptr.alloc(1)
+rg.write(vulkan.BufCopy{src:0,dst:pieces[0].1.to[U64](),size:pieces[0].2.to[U64]()})
+vkc_cmd_copy_buffer(self.f("vkCmdCopyBuffer")?,cmd,stg.handle,b.handle,1,Ptr.from_addr(rg.addr()))
+rg.free()
+if last{
+if x.ded{
+let bb:Ptr[vulkan.BufBarrier]=Ptr.alloc(1)
+bb.write(vulkan.BufBarrier{stype:44,next:nul,src_access:4096,dst_access:0,src_qf:fam_t,dst_qf:fam_g,buffer:b.handle,offset:0,size:b.size.to[U64]()})
+vkc_cmd_barrier(pb,cmd,4096,8192,0,0,nul,1,Ptr.from_addr(bb.addr()),0,nul)
+bb.free()
+}else{
+let mb:Ptr[vulkan.MemBarrier]=Ptr.alloc(1)
+mb.write(vulkan.MemBarrier{stype:46,next:nul,src:4096,dst:98304})
+vkc_cmd_barrier(pb,cmd,4096,65536,0,1,Ptr.from_addr(mb.addr()),0,nul,0,nul)
+mb.free()
+}
+}
+}
+none=>{}
+}
+}
+}
+ok(())
+}
+}
+/// The acquire of the transfer queue's data on the graphics queue: a small command buffer that is submitted (no wait) and whose fence and buffer are reaped later. The queue's order puts it before every later submission.
+fn submit_acquire(self,x:vulkan.Xfer)->Res[(U64,U64),gpu.Err]!gpu{
+unsafe{
+let nul:Ptr[U8]=Ptr.null()
+let cmd=self.begin_in(self.apool)?
+let pb=self.f("vkCmdPipelineBarrier")?
+match x.img{
+some(im)=>{
+let bar:Ptr[vulkan.ImgBarrier]=Ptr.alloc(1)
+bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:0,dst_access:98304,old:7,new:5,src_qf:self.transfer_family.to[U32](),dst_qf:self.queue_family.to[U32](),image:im.handle,aspect:im.aspect.to[U32](),base_mip:0,mips:im.levels.to[U32](),base_layer:0,layers:1})
+vkc_cmd_barrier(pb,cmd,1,65536,0,0,nul,0,nul,1,Ptr.from_addr(bar.addr()))
+bar.free()
+}
+none=>{
+match x.buf{
+some(b)=>{
+let bb:Ptr[vulkan.BufBarrier]=Ptr.alloc(1)
+bb.write(vulkan.BufBarrier{stype:44,next:nul,src_access:0,dst_access:98304,src_qf:self.transfer_family.to[U32](),dst_qf:self.queue_family.to[U32](),buffer:b.handle,offset:0,size:b.size.to[U64]()})
+vkc_cmd_barrier(pb,cmd,1,65536,0,0,nul,1,Ptr.from_addr(bb.addr()),0,nul)
+bb.free()
+}
+none=>{}
+}
+}
+}
+let fence=match self.make_fence(false){
+ok(fh)=>fh
+err(e)=>{
+self.free_in(self.apool,cmd.addr().to[U64]())
+return err(e)
+}
+}
+match self.end_submit(self.queue,cmd,fence){
+ok(_)=>ok((fence,cmd.addr().to[U64]()))
+err(e)=>{
+vkc_destroy_fence(self.fns.destroy_fence,self.dev,fence,nul)
+self.free_in(self.apool,cmd.addr().to[U64]())
+err(e)
+}
+}
+}
+}
+/// Frees the finished chunks of `x` (fence, command buffer, staging): those whose fence is signaled, or all of them after `wait` (up to 10 seconds each). A failed wait fails the job.
+fn reap(self,x:vulkan.Xfer,wait:Bool)->vulkan.Xfer!gpu{
+unsafe{
+let nul:Ptr[U8]=Ptr.null()
+var y=x
+var keep:List[vulkan.Chunk]=[]
+let pool=if x.ded{self.tpool}else{self.apool}
+for c in x.chunks{
+let r=self.wait_one(c.fence,if wait{10000000000}else{0})
+if r==2 and not wait{
+keep.push(c)
+}else{
+if r!=0 and y.state!=3{
+y.state=3
+y.why="a background transfer failed: the wait for its fence gave {vulkan.result_name(r)}"
+}
+vkc_destroy_fence(self.fns.destroy_fence,self.dev,c.fence,nul)
+self.free_in(pool,c.cmd)
+self.destroy_buffer(c.stg)
+}
+}
+y.chunks=keep
+y
+}
+}
+/// Ends a job that will not finish: the chunks in flight are waited for and freed, the destination buffer is destroyed, the state is 3 with the reason.
+fn abort(self,x:vulkan.Xfer,why:Str)->vulkan.Xfer!gpu{
+var y=self.reap(x,true)
+if y.state!=3 or y.why==""{
+y.why=why
+}
+y.state=3
+match y.buf{
+some(b)=>{
+self.destroy_buffer(b)
+y.buf=none
+}
+none=>{}
+}
+y.data=[]
+y
+}
+/// One step of the transfers: finished chunks are reaped; new chunks are staged up to `budget` bytes of host copy, or (`idle_only`) only when nothing is in flight, so that many polls of `done` in one frame copy no more than one.
+fn pump(self,budget:Int,idle_only:Bool)!gpu{
+unsafe{
+var st=self.xf.get()
+if st.closed{
+return
+}
+let nul:Ptr[U8]=Ptr.null()
+var items=st.items
+var inflight=0
+for i in 0..items.len(){
+var x=items[i]
+if x.chunks.len()>0{
+x=self.reap(x,false)
+if x.state==3{
+x=self.abort(x,x.why)
+}
+}
+for c in x.chunks{
+inflight+=c.bytes
+}
+items[i]=x
+}
+// The acquires submitted earlier: their fences and buffers go when they signal.
+var linger:List[(U64,U64)]=[]
+for l in st.lingering{
+if self.wait_one(l.0,0)==2{
+linger.push(l)
+}else{
+vkc_destroy_fence(self.fns.destroy_fence,self.dev,l.0,nul)
+self.free_in(self.apool,l.1)
+}
+}
+let bounded=budget<1099511627776
+var left=if idle_only and inflight>0{0}else{budget}
+for i in 0..items.len(){
+var x=items[i]
+while x.state==0 and left>0 and inflight<st.cap and not vulkan.Device.staged_all(x){
+// A buffer is made when its first chunk is due; a step that had to get a new block of memory for it ends the pump, so a frame pays for one allocation at most.
+if not x.image and x.buf.is_none(){
+let blocks=self.blocks.get().len()
+match self.create_buffer(x.size,x.usage,false){
+ok(b)=>{
+x.buf=some(b)
+x.target=b.handle
+}
+err(e)=>{
+x=self.abort(x,e.text())
+}
+}
+if bounded and self.blocks.get().len()>blocks{
+left=0
+}
+}
+if x.state==0 and left>0{
+let blocks=self.blocks.get().len()
+match self.stage_chunk(x,st.chunk){
+ok(r)=>{
+x=r.0
+left-=r.1
+inflight+=r.1
+if x.ded{
+st.sub_ded+=1
+}else{
+st.sub_gfx+=1
+}
+}
+err(e)=>{
+x=self.abort(x,e.text())
+}
+}
+if bounded and self.blocks.get().len()>blocks{
+left=0
+}
+}
+}
+if x.state==0 and vulkan.Device.staged_all(x) and x.chunks.len()==0{
+// Everything landed. The transfer queue's data is acquired on the graphics queue now; the image is in the layout of a sampled texture from here on.
+var landed=true
+if x.ded{
+match self.submit_acquire(x){
+ok(l)=>linger.push(l)
+err(e)=>{
+x=self.abort(x,e.text())
+landed=false
+}
+}
+}
+if landed{
+x.state=2
+x.data=[]
+match x.img{
+some(im)=>im.layout.set(5)
+none=>{}
+}
+}
+}
+items[i]=x
+}
+st.items=items
+st.lingering=linger
+self.xf.set(st)
+}
+}
+/// Whether the transfer has landed (or failed, or the device is closed, or it was taken): a step of the transfers is made first.
+fn xfer_poll(self,id:Int)->Bool!gpu{
+if self.xf.get().closed{
+return true
+}
+self.pump(self.xf.get().budget,true)
+let st=self.xf.get()
+let k=vulkan.Device.find_xfer(st.items,id)
+k<0 or st.items[k].state>=2
+}
+/// Drives the job `id` to the end (state 2 or 3): chunks are staged and submitted without a budget and waited for as the staging cap asks. Gives the final state, 0 for a job that is not there.
+fn xfer_drive(self,id:Int)->Res[Int,gpu.Err]!gpu{
+for _round in 0..1000000{
+let st=self.xf.get()
+if st.closed{
+return err(vulkan.fail("VK082","the device was closed before the transfer was taken"))
+}
+let k=vulkan.Device.find_xfer(st.items,id)
+if k<0{
+return ok(0)
+}
+if st.items[k].state>=2{
+return ok(st.items[k].state)
+}
+self.pump(1152921504606846976,false)
+let st2=self.xf.get()
+let k2=vulkan.Device.find_xfer(st2.items,id)
+if k2>=0 and st2.items[k2].state<2{
+// Still going: wait for the oldest chunk in flight (of this job, else of any job: the staging cap may be held by an earlier one).
+var fence:U64=0
+for c in st2.items[k2].chunks{
+if fence==0{
+fence=c.fence
+}
+}
+for it in st2.items{
+for c in it.chunks{
+if fence==0{
+fence=c.fence
+}
+}
+}
+if fence==0{
+return err(vulkan.fail("VK084","a background transfer made no progress"))
+}
+let r=self.wait_one(fence,10000000000)
+if r!=0{
+return err(vulkan.fail("VK084","waiting for a background transfer gave {vulkan.result_name(r)}"))
+}
+}
+}
+err(vulkan.fail("VK084","a background transfer made no progress"))
+}
+/// `Pending.take`: drives the job to the end and removes it, or gives why it failed.
+fn xfer_finish(self,id:Int)->Res[Opt[vulkan.Buffer],gpu.Err]!gpu{
+let _state=self.xfer_drive(id)?
+var st=self.xf.get()
+let k=vulkan.Device.find_xfer(st.items,id)
+if k<0{
+return err(vulkan.fail("VK080","this transfer was taken already"))
+}
+let x=st.items[k]
+var rest:List[vulkan.Xfer]=[]
+for i in 0..st.items.len(){
+if i!=k{
+rest.push(st.items[i])
+}
+}
+st.items=rest
+self.xf.set(st)
+if x.state==3{
+return err(vulkan.fail("VK083",x.why))
+}
+ok(x.buf)
+}
+/// An image that a draw, a read or a write is about to use: a transfer to it that has not landed is finished first (it waits), so using an image before `take()` is slow, never wrong.
+fn settle_image(self,handle:U64)->Res[Unit,gpu.Err]!gpu{
+for x in self.xf.get().items{
+if x.image and x.target==handle and x.state<2{
+let _s=self.xfer_drive(x.id)?
+}
+}
+ok(())
+}
+/// `destroy_image` while a transfer to the image is not taken: the chunks are waited for and freed, and `take` says the image was destroyed.
+fn cancel_image_xfers(self,handle:U64)!gpu{
+var st=self.xf.get()
+if st.closed{
+return
+}
+var items=st.items
+for i in 0..items.len(){
+let x=items[i]
+if x.image and x.target==handle and x.state!=3{
+items[i]=self.abort(x,"the image was destroyed before the transfer to it was taken")
+}
+}
+st.items=items
+self.xf.set(st)
+}
+/// `close`: every job is aborted (a destination buffer nobody took is destroyed), the acquire submissions are reaped, and the device is marked closed for `take`.
+fn close_transfers(self)!gpu{
+unsafe{
+var st=self.xf.get()
+if st.closed{
+return
+}
+let nul:Ptr[U8]=Ptr.null()
+var items=st.items
+for i in 0..items.len(){
+let x=items[i]
+if x.state!=3{
+items[i]=self.abort(x,"the device was closed before the transfer was taken")
+}else{
+items[i]=self.reap(x,true)
+}
+}
+for l in st.lingering{
+let _r=self.wait_one(l.0,10000000000)
+vkc_destroy_fence(self.fns.destroy_fence,self.dev,l.0,nul)
+self.free_in(self.apool,l.1)
+}
+st.items=items
+st.lingering=[]
+st.closed=true
+self.xf.set(st)
 }
 }
 }
