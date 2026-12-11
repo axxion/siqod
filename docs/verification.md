@@ -127,6 +127,39 @@ cargo test --release --test proofs                     # both, and --verify-proo
 
 `--verify-proofs` is not in `siq help`. The default run records nothing: a prover that is not asked for certificates carries one integer per row (an id that is -1), and the build is as fast as before (see the Log of 9.62 for the measurement). With the flag the listing ends with `proofs: N certificates checked, M rejected`; a contract that needs several cubes (the cases of an `or`) or a `where` bound with `==` needs one certificate for each. The checked run is the one to use on a change to `contracts.sq` or `linarith.sq`; `compiler/tests/tools/check_mutants.py` has it as tier P, so a mutant of the provers that makes a proof the checker rejects is caught there.
 
+## The determinism corpus (9.355, `compiler/tests/determinism.rs`)
+
+The claim of the language is that the same input gives the same bytes on every backend, and the differential fuzzer (`docs/fuzzing.md`) compares one run of generated programs. The corpus is the other half: one small program for each row of the table below (`compiler/tests/determinism/*.sq`), run twice, on every backend the machine has, and judged by one routine. A program with no `.pin` file is stable: its standard output, exit status and first `error:` line must be equal on `interp`, `interp2` (a second run), `interp-noopt`, `interp-t7` (`SIQ_THREADS=7`), `native`, `native2`, `native-t1`, `native-t3`, `native-t7`, `native-t24`, `wasm` (`siq build --target wasm`, run by node) and, with `SIQ_DET_LINUX=1`, `linux`, `linux2`, `linux-t1`, `linux-t3`, `linux-t7` (`--target linux`, run in WSL under the lock of the machine), and equal to the golden file `NAME.out` beside it (`SIQ_BLESS=1` writes it; read the diff first). A test file (`sim_trace.sq`) runs as `siq test --sim --seed S --show-output` for three seeds, from two directories, with the `(N seeds, M us, ...)` timing masked. A program with a `.pin` file documents a difference: `reason:`, `differs: A B` (the two must NOT agree, so a change that removes a difference is noticed; a race is run again up to 25 times first), `equal:` and `same-error-line:` for what must still agree, `skip:` for a backend that cannot run it. Four mutants must fail the same routine (a test each): `par_reduce` cut by the thread count, a `Map` that iterates in insertion order, a program that prints a pointer, and a `libm` call in `math.sq` (a test reads the file: no `extern`, no foreign import, one primitive, `sqrt`). AArch64, RISC-V and macOS are not in this runner: the fuzz driver has them (`fuzz/run.py`) and they were not run for it.
+
+| Row | Probe | Program | Result on interp, native (Windows), wasm; Linux x86-64 | Class |
+|---|---|---|---|---|
+| 1 | `Map`, `Set`, `OrdMap`, keys of `Str`, `Int`, tuple, struct, `Bool`, `Char`, `Float`, removals, past 256 keys | `map_order`, `key_kinds` | same everywhere, key order | stable |
+| 2 | elementary functions of `std.math` over a grid, bits printed; a float loop sum | `math_bits` | same bits, with and without the optimizer | stable (not correctly rounded: accuracy is 9.46) |
+| 3 | NaN made at run time, read back by `bits` (F64 and F32) | `nan_bits` | one canonical NaN | stable |
+| 4 | float printing and parsing of edge values | `math_bits` | same | stable |
+| 5 | `List.sum`, `par_reduce`, `par_map`, `parallel_reduce_range` at 1, 3, 7, 24 threads | `float_sum`, `par_helpers` | same bits at every thread count | stable |
+| 6 | `parallel_map_range`, `parallel_find_first`, `par_filter` | `par_helpers` | same | stable |
+| 7 | `parallel_for` whose body pushes to a shared list | none | the order changes from run to run at 7 and 24 threads: the program's own race | excluded (a data race in the program, not in the language) |
+| 8 | tasks, channels, `Shared`, `yield_now`, `sleep` at the default | `tasks_channels` | same everywhere, run to run, if the sleeps are further apart than the clock jitter (see the note) | stable |
+| 9 | the same program at `SIQ_THREADS` 7 | `tasks_channels.pin` | the order of the log differs (real threads); `--sim` does not cover real threads | differs, pinned |
+| 10 | `fs.list_dir` of names with case, digits, `_`, space, a non-ASCII letter | `fs_list_dir` | sorted bytewise | stable (wasm has no `std.fs`: skipped) |
+| 11 | `env.args()`, `env.get` of an unset name | `env_args` | same | stable |
+| 12 | `rand.seeded`, `time.fixed`; unseeded `rand` and the wall clock | `rand_time_fixed`; `unseeded_rand.pin` | seeded: same; unseeded: differs run to run | stable; differs by effect, pinned |
+| 13 | stack depth of a recursion | `stack_depth.pin` | the depth at which it traps differs (interpreter between 10 thousand and 100 thousand frames, native between 100 thousand and 1 million, wasm over 1 million); the first `error:` line is the same | differs, pinned (host limit, 9.360) |
+| 14 | `List.with_capacity` of a size no machine has | `alloc_capacity.pin` | lazy in the interpreter, `out of memory` natively and in wasm | differs, pinned (host limit, 9.360) |
+| 15 | `Ptr.alloc`, `Ptr.addr` | `ptr_addr.pin` | synthetic in the interpreter, a real address natively; needs `!unsafe` | differs, pinned |
+| 16 | `Buf.new`, `List.with_capacity` contents | `buf_zero` | zero filled | stable |
+| 17 | a child writing both streams, apart and merged, 3 calls | `proc_output.pin` | native: equal, merged output in program order; the interpreter and wasm refuse to start a program | stable native; not available elsewhere |
+| 18 | `net.resolve("localhost")` | none | `["127.0.0.1"]`; real DNS cannot be tested here | not testable |
+| 19 | `Show` of a closure and of a `Shared` | none | `closure.show()` ends the interpreter with an unrelated error (9.360e); identity cannot leak by printing | not testable |
+| 20 | `--sim` seeds twice, with `SIQ_THREADS=7`, `--no-opt`, from another directory | `sim_trace` | same, with the timing masked | stable |
+| 21 | `--sim` of a built program | none | `sim.active()` is false: nothing is simulated | by design |
+| 22 | AArch64, RISC-V, macOS | none | not run for this table | not testable here |
+
+A finding of the first run: tasks that `task.sleep` for times 1 ms apart wake in an order that follows the real clock, and on a loaded machine the interpreter gave two orders for one program (`tasks_channels.sq` as the probe had it). The corpus program sleeps 30 ms apart; the sleeps of a real program are a source of order like any wall clock (under `--sim` the clock is virtual and the order is the seed's).
+
+Run it: `SIQ=PATH/siq cargo test --release --test determinism` (about 2 minutes on one Windows machine; the interpreter, native and wasm parts), and `SIQ_DET_LINUX=1` adds the WSL part (about 6 minutes more, because every program is built for Linux and run five times).
+
 ## Cross-platform sweep (2026-12-11)
 
 Many changes had been verified on Windows only or on part of the suites, so every test binary of `compiler/tests` (142) was run one at a time (`cargo test --release --no-fail-fast --test NAME`, the compiler named by `SIQ`) on the tree of commit f9575511, on three systems: Windows 11 x86-64, Linux x86-64 (Ubuntu 24.04 in WSL, GNU binutils 2.42, node 18) and macOS 27 on Apple Silicon (shared machine, default `kern.ipc.somaxconn` of 128 and 256 open files per process, node 26). On each system the compiler was built by `bootstrap/bootstrap.sh` (`bootstrap.ps1`) from the pinned seed of 557ed90 (the macOS seed file checked against `bootstrap/seeds.sha256`): stage 2 equals stage 3 everywhere. A suite that failed was run again alone, then the cause was read. The first run on Linux and macOS used the tree unchanged; Windows ran after the fixes below, and the three suites that are red on all systems were also run on Windows before the fixes as the control.
