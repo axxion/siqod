@@ -1,4 +1,4 @@
-// TLS 1.3 (RFC 8446) over std.net, client and server, in Siqod on std.crypto: X25519 or P-256 key
+// TLS 1.3 (RFC 9846, which obsoletes RFC 8446 and keeps its wire format) over std.net, client and server, in Siqod on std.crypto: X25519 or P-256 key
 // exchange (a HelloRetryRequest from a server is followed), ChaCha20-Poly1305, AES-128-GCM and
 // AES-256-GCM, server certificates checked against a root store (the system's by default: Windows'
 // store, else the certificate file of the system) and the host name. The protocol is a `Session`
@@ -17,6 +17,8 @@ Alert(Int)
 Bad(Str)
 /// The server's certificates are not trusted for the host: why.
 Cert(Str)
+/// The transport closed without a `close_notify`: the peer, or someone on the path, may have cut the data short (RFC 9846 6.1), so `read` does not take it for the end.
+Truncated
 }
 /// What a client checks and offers.
 pub struct Options{
@@ -29,10 +31,12 @@ pub verify:Bool
 pub alpn:List[Str]
 /// Milliseconds connecting, or waiting for each read or write, may take (0: no limit).
 pub timeout:Int
+/// Records sent under one key before the client starts a KeyUpdate (RFC 9846 5.5); 0: the limit of the cipher (about 23.7 million for AES-GCM, 2^24.5), which a test lowers to cross it in a few records.
+pub record_limit:Int
 }
-/// The defaults: the system's roots, certificates checked, no ALPN, no time limit.
+/// The defaults: the system's roots, certificates checked, no ALPN, no time limit, the cipher's record limit.
 pub fn options()->tls.Options{
-tls.Options{roots:[],verify:true,alpn:[],timeout:0}
+tls.Options{roots:[],verify:true,alpn:[],timeout:0,record_limit:0}
 }
 /// A TLS connection.
 pub struct Conn{
@@ -60,6 +64,7 @@ err(e)
 pub fn client(c:net.Conn,host:Str,o:tls.Options)->Res[tls.Conn,tls.Err]!net{
 let roots=if o.verify and o.roots.is_empty(){tls.system_roots()}else{o.roots}
 var s=tls.start_client(host,o.alpn,net.sys_random(64),net.sys_random(32),roots,o.verify,tls.now_text(net.sys_wall()))
+s.record_limit=o.record_limit
 var t=tls.Conn{c:c,s:s,rest:Bytes.of([])}
 t.handshake()?
 ok(t)
@@ -124,7 +129,7 @@ self.c.write_bytes(all)?
 }
 ok(())
 }
-/// The application data that arrived next, waiting for some; empty once the peer has closed. What `read_line` read
+/// The application data that arrived next, waiting for some; empty once the peer has closed with `close_notify`; `Err.Truncated` when the transport closed without one. What `read_line` read
 /// past its line comes first.
 pub fn read_bytes(mut self)->Res[Bytes,tls.Err]!net{
 if not self.rest.is_empty(){
@@ -137,13 +142,17 @@ if not self.s.app.is_empty(){
 return ok(self.s.app.remove(0))
 }
 if self.s.closed{
+if self.s.cut{
+return err(tls.Err.Truncated)
+}
 return ok(Bytes.of([]))
 }
 let data=self.c.read_bytes()?
 if data.is_empty(){
-// Closed without close_notify: taken as the end.
+// Closed without close_notify: the data may have been cut short (RFC 9846 6.1), which is not an end.
 self.s.closed=true
-return ok(data)
+self.s.cut=true
+return err(tls.Err.Truncated)
 }
 self.s.feed(data)
 let res=self.s.process()
@@ -199,12 +208,27 @@ self.write("{text}\n")
 }
 /// Sends all of `data` as application data.
 pub fn write_bytes(mut self,data:Bytes)->Res[(),tls.Err]!net{
+if self.s.exhausted{
+return err(tls.Err.Bad(tls.E_LIMIT))
+}
 self.s.send(tls.APP,data)
-self.flush()
+self.flush()?
+if self.s.exhausted{
+return err(tls.Err.Bad(tls.E_LIMIT))
+}
+ok(())
+}
+/// Changes the number of records sent under one key before a KeyUpdate (`Options.record_limit`; 0: the cipher's limit), for the server side of a test.
+pub fn set_record_limit(mut self,n:Int){
+self.s.record_limit=n
 }
 /// Sends the bytes of `text`.
 pub fn write(mut self,text:Str)->Res[(),tls.Err]!net{
 self.write_bytes(text.to_bytes())
+}
+/// The KeyUpdates this side has sent (one before the record limit of a key, one in answer to the peer's request).
+pub fn key_updates(self)->Int{
+self.s.epoch
 }
 /// The application protocol agreed (ALPN), or `""`.
 pub fn protocol(self)->Str{
@@ -894,6 +918,12 @@ const APP:Int=23
 const ALERT:Int=21
 const CCS:Int=20
 const CONNECTED:Int=5
+// The records one AES-GCM key may seal, 2^24.5 (RFC 9846 5.5), and for ChaCha20-Poly1305 a number the sequence number does not reach.
+const GCM_LIMIT:Int=23726566
+const CHACHA_LIMIT:Int=1<<60
+// The most key updates one side may send (RFC 9846 4.7.3: the epoch must not pass 2^48-1).
+const EPOCH_MAX:Int=(1<<48)-1
+const E_LIMIT:Str="the record limit of the key is reached and no KeyUpdate is allowed"
 // The state of a TLS connection, without the connection: `feed` it the bytes received, `process`
 // them, send the records of `out`; application data received is in `app`.
 struct Session{
@@ -907,6 +937,12 @@ hsbuf:Bytes
 pub out:List[Bytes]
 pub app:List[Bytes]
 pub closed:Bool
+// Whether the transport closed without a close_notify.
+cut:Bool
+// Records sent under one key before a KeyUpdate (0: the cipher's limit), the KeyUpdates sent, and whether the limit was reached where none can be sent (a close_notify went out, nothing more is sent).
+pub record_limit:Int
+pub epoch:Int
+pub exhausted:Bool
 // The handshake messages so far (until the hash is known), and the transcript hash.
 msgs:List[Bytes]
 transcript:crypto.Hasher
@@ -951,7 +987,7 @@ pub protocol:Str
 fn blank_session(server:Bool,state:Int,random:Bytes)->tls.Session{
 let none_key=crypto.aead(crypto.Cipher.ChaCha20Poly1305,Bytes.of([0]*32))
 let empty=Bytes.of([])
-tls.Session{server:server,state:state,inbuf:empty,hsbuf:empty,out:[],app:[],closed:false,msgs:[],transcript:crypto.hasher(crypto.Hash.Sha256),suite:0,alg:crypto.Hash.Sha256,cipher:crypto.Cipher.ChaCha20Poly1305,random:random[0..32],session:empty,x_key:random[32..64],p_key:empty,group:0,hello:empty,retried:false,host:"",offer:[],roots:[],verify:false,now:"",certs:[],asked:false,ask_context:empty,chain:[],key:empty,hs_secret:empty,master:empty,c_secret:empty,s_secret:empty,read_key:none_key,read_iv:empty,read_seq:0,reading:false,write_key:none_key,write_iv:empty,write_seq:0,writing:false,protocol:""}
+tls.Session{server:server,state:state,inbuf:empty,hsbuf:empty,out:[],app:[],closed:false,cut:false,record_limit:0,epoch:0,exhausted:false,msgs:[],transcript:crypto.hasher(crypto.Hash.Sha256),suite:0,alg:crypto.Hash.Sha256,cipher:crypto.Cipher.ChaCha20Poly1305,random:random[0..32],session:empty,x_key:random[32..64],p_key:empty,group:0,hello:empty,retried:false,host:"",offer:[],roots:[],verify:false,now:"",certs:[],asked:false,ask_context:empty,chain:[],key:empty,hs_secret:empty,master:empty,c_secret:empty,s_secret:empty,read_key:none_key,read_iv:empty,read_seq:0,reading:false,write_key:none_key,write_iv:empty,write_seq:0,writing:false,protocol:""}
 }
 // A client session for `host`: `secret` gives the random (32 bytes) and the X25519 key (32),
 // `session` the legacy session id; its ClientHello is in `out`.
@@ -1103,12 +1139,15 @@ self.transcript.update(msg)
 fn hash(self)->Bytes{
 self.transcript.digest()
 }
-// Sends `data` as records of type `kind` (encrypted once the keys are set).
-fn send(mut self,kind:Int,data:Bytes){
-var at=0
-loop{
-let n=(data.len()-at).min(16384)
-let part=data[at..at+n]
+// The records one key may seal before a KeyUpdate.
+fn limit(self)->Int{
+if self.record_limit>0{
+return self.record_limit.max(2)
+}
+if self.cipher==crypto.Cipher.ChaCha20Poly1305{tls.CHACHA_LIMIT}else{tls.GCM_LIMIT}
+}
+// One record of type `kind`, encrypted once the keys are set.
+fn seal_record(mut self,kind:Int,part:Bytes){
 if self.writing{
 let inner=part.plus(Bytes.of([kind]))
 let head=Bytes.join_all([tls.unhex("170303"),tls.u16(inner.len()+16)])
@@ -1116,8 +1155,43 @@ let sealed=self.write_key.seal(tls.nonce(self.write_iv,self.write_seq),head,inne
 self.write_seq+=1
 self.out.push(head.plus(sealed))
 }else{
-self.out.push(Bytes.join_all([Bytes.of([kind,3,3]),tls.u16(n),part]))
+self.out.push(Bytes.join_all([Bytes.of([kind,3,3]),tls.u16(part.len()),part]))
 }
+}
+// Starts a KeyUpdate: the message under the old keys, then every record under the next generation (RFC 9846 4.7.3). False, and nothing sent, when the epoch would pass 2^48-1.
+fn rekey(mut self,request:Bool)->Bool{
+if self.epoch>=tls.EPOCH_MAX{
+return false
+}
+self.seal_record(tls.HANDSHAKE,tls.message(24,Bytes.of([if request{1}else{0}])))
+let mine=if self.server{self.s_secret}else{self.c_secret}
+let up=tls.expand(self.alg,mine,"traffic upd",Bytes.of([]),self.alg.size())
+if self.server{
+self.s_secret=up
+}else{
+self.c_secret=up
+}
+self.set_write(up)
+self.epoch+=1
+true
+}
+// Sends `data` as records of type `kind` (encrypted once the keys are set). Application data starts a KeyUpdate before the record that would reach the limit of the key; where none is allowed the connection is closed with a close_notify and the rest is dropped (`exhausted`).
+fn send(mut self,kind:Int,data:Bytes){
+if self.exhausted{
+return
+}
+var at=0
+loop{
+if kind==tls.APP and self.writing and self.state==tls.CONNECTED and self.write_seq+1>=self.limit(){
+if not self.rekey(false){
+self.exhausted=true
+self.seal_record(tls.ALERT,Bytes.of([1,0]))
+self.closed=true
+return
+}
+}
+let n=(data.len()-at).min(16384)
+self.seal_record(kind,data[at..at+n])
 at+=n
 if at>=data.len(){
 return
@@ -1213,6 +1287,8 @@ return self.bad(50,"an alert of {data.len()} bytes")
 }
 if data[1]==0{
 self.closed=true
+}else if data[1]==90{
+// user_canceled: no error; the peer's close_notify follows (RFC 9846 6.1).
 }else{
 self.closed=true
 self.state=-1
@@ -1385,15 +1461,8 @@ self.s_secret=next
 }
 self.set_read(next)
 if body[0]==1{
-self.send(tls.HANDSHAKE,tls.message(24,Bytes.of([0])))
-let mine_w=if self.server{self.s_secret}else{self.c_secret}
-let up=tls.expand(self.alg,mine_w,"traffic upd",Bytes.of([]),self.alg.size())
-if self.server{
-self.s_secret=up
-}else{
-self.c_secret=up
-}
-self.set_write(up)
+// Answered with one update, under the old keys, before the next application data; past the epoch limit the request is ignored (RFC 9846 4.7.3).
+let _sent=self.rekey(false)
 }
 ok(())
 }
@@ -1731,4 +1800,115 @@ s.feed(tls.unhex("160303005a020000560303a6af06a4121860dc5e6e60249cd34c95930c8ac5
 s.feed(Bytes.of(flight))
 assert s.process()==err(tls.Err.Bad("a record that does not decrypt"))
 assert s.out.len()==1 and s.state<0
+}
+// A client and a server session of a finished handshake with fixed traffic secrets (AES-128-GCM, SHA-256).
+fn test_pair()->(tls.Session,tls.Session){
+var c=tls.blank_session(false,tls.CONNECTED,Bytes.of([1]*64))
+var s=tls.blank_session(true,tls.CONNECTED,Bytes.of([2]*64))
+let cs=Bytes.of([11]*32)
+let ss=Bytes.of([22]*32)
+c.alg=crypto.Hash.Sha256
+c.cipher=crypto.Cipher.Aes128Gcm
+c.suite=0x1301
+c.c_secret=cs
+c.s_secret=ss
+c.set_write(cs)
+c.set_read(ss)
+s.alg=crypto.Hash.Sha256
+s.cipher=crypto.Cipher.Aes128Gcm
+s.suite=0x1301
+s.c_secret=cs
+s.s_secret=ss
+s.set_write(ss)
+s.set_read(cs)
+(c,s)
+}
+test"a KeyUpdate starts before the record limit and the data after it decrypts (RFC 9846 5.5)"{
+let (c0,s0)=tls.test_pair()
+var c=c0
+var s=s0
+assert c.limit()==23726566 and s.limit()==23726566
+c.record_limit=10
+for i in 0..30{
+c.send(tls.APP,Bytes.of([i]))
+}
+// 30 records of data and three KeyUpdates (after the 9th, 18th and 27th record of data), none beyond ten under one key
+assert c.out.len()==33 and c.epoch==3 and c.write_seq==3
+s.feed(Bytes.join_all(c.out))
+assert s.process().is_ok()
+assert s.app.len()==30 and s.read_seq==3
+for i in 0..30{
+assert s.app[i]==Bytes.of([i])
+}
+// the receiver took each generation of keys in turn, and answers under its own keys unchanged
+s.send(tls.APP,Bytes.of([99]))
+c.feed(Bytes.join_all(s.out))
+assert c.process().is_ok() and c.app==[Bytes.of([99])]
+}
+test"the limit of ChaCha20-Poly1305 is out of reach of the sequence number and a limit of one is two"{
+let (c0,s0)=tls.test_pair()
+var c=c0
+var s=s0
+c.cipher=crypto.Cipher.ChaCha20Poly1305
+assert c.limit()==1<<60
+c.record_limit=1
+assert c.limit()==2
+s.record_limit=5
+assert s.limit()==5
+}
+test"past the epoch limit the connection is closed with a close_notify, and update_requested is ignored (RFC 9846 4.7.3)"{
+let (c0,s0)=tls.test_pair()
+var c=c0
+var s=s0
+c.record_limit=10
+c.epoch=tls.EPOCH_MAX
+for i in 0..12{
+c.send(tls.APP,Bytes.of([i]))
+}
+assert c.exhausted and c.closed and c.epoch==tls.EPOCH_MAX
+// nine records of data and the close_notify, nothing more
+assert c.out.len()==10
+s.feed(Bytes.join_all(c.out))
+assert s.process().is_ok() and s.app.len()==9 and s.closed
+// a request for an update that would pass the limit is ignored: nothing is sent, the keys of the reading side move
+let (d0,t0)=tls.test_pair()
+var d=d0
+var t=t0
+d.epoch=tls.EPOCH_MAX
+assert t.rekey(true)
+d.feed(Bytes.join_all(t.out))
+assert d.process().is_ok() and d.out.is_empty() and d.epoch==tls.EPOCH_MAX
+t.out.clear()
+t.send(tls.APP,Bytes.of([7]))
+d.feed(Bytes.join_all(t.out))
+assert d.process().is_ok() and d.app==[Bytes.of([7])]
+}
+test"user_canceled is ignored and the close_notify after it ends the connection (RFC 9846 6.1)"{
+let (c0,s0)=tls.test_pair()
+var c=c0
+var s=s0
+s.send(tls.ALERT,Bytes.of([1,90]))
+s.send(tls.APP,Bytes.of([5]))
+c.feed(Bytes.join_all(s.out))
+assert c.process().is_ok() and not c.closed and c.app==[Bytes.of([5])]
+s.out.clear()
+s.send(tls.ALERT,Bytes.of([1,0]))
+c.feed(Bytes.join_all(s.out))
+assert c.process().is_ok() and c.closed
+// another alert is still an error
+let (d0,u0)=tls.test_pair()
+var d=d0
+var u=u0
+u.send(tls.ALERT,Bytes.of([2,40]))
+d.feed(Bytes.join_all(u.out))
+assert d.process()==err(tls.Err.Alert(40))
+}
+test"two client sessions do not send the same key share"{
+let a=tls.start_client("localhost",[],net.sys_random(64),net.sys_random(32),[],false,"20260601000000")
+let b=tls.start_client("localhost",[],net.sys_random(64),net.sys_random(32),[],false,"20260601000000")
+assert a.x_key!=b.x_key and a.out!=b.out
+let same=Bytes.of([3]*64)
+let c=tls.start_client("localhost",[],same,Bytes.of([4]*32),[],false,"20260601000000")
+let d=tls.start_client("localhost",[],same,Bytes.of([4]*32),[],false,"20260601000000")
+assert c.out==d.out
 }

@@ -1,6 +1,8 @@
 // TLS 1.3 over the loopback interface: a server task with a P-256 certificate under a P-384
 // intermediate and an RSA root, clients that trust the root (or another, or none), host names
-// and IP addresses, an expired chain, ALPN, data in many records.
+// and IP addresses, an expired chain, ALPN, data in many records, KeyUpdates at a record limit of ten, a transport
+// closed without close_notify (RFC 9846 5.5 and 6.1).
+use std.http
 use std.net
 use std.task
 use std.tls
@@ -144,6 +146,97 @@ ok(t)=>"{host}: {t.cipher()} {t.protocol()} {talk(t,msg)}"
 err(e)=>"{host}: {e}"
 }
 }
+// Both ends start a KeyUpdate every ten records (`record_limit`): 30 lines each way, echoed.
+fn update_server(l:net.Listener,id:tls.Identity)->List[Str]{
+var t=tls.accept(l.accept().unwrap(),id).unwrap()
+t.set_record_limit(10)
+var n=0
+loop{
+match t.read_line(){
+ok(some(line))=>{
+n+=1
+let _=t.write_line("echo {line}")
+}
+_=>break
+}
+}
+let seen="server echoed {n}, key updates sent {t.key_updates()}"
+t.close()
+[seen]
+}
+fn update_client(port:Int,o:tls.Options)->Str{
+var opts=o
+opts.record_limit=10
+var t=tls.client(net.connect("127.0.0.1",port).unwrap(),"localhost",opts).unwrap()
+var good=0
+for i in 0..30{
+t.write_line("m{i}").unwrap()
+if t.read_line().unwrap()==some("echo m{i}"){
+good+=1
+}
+}
+let seen="client got {good} of 30, key updates sent {t.key_updates()}"
+t.close()
+seen
+}
+// A server that sends `sent` and then closes the transport, with a close_notify or without.
+fn ending_server(l:net.Listener,id:tls.Identity,notify:Bool)->Str{
+let c=l.accept().unwrap()
+var t=tls.accept(c,id).unwrap()
+let req=t.read_bytes().unwrap()
+let _=t.write("partial")
+if notify{
+t.close()
+}else{
+c.close()
+}
+"served {req.len()}"
+}
+fn reads(port:Int,o:tls.Options)->List[Str]{
+var t=tls.client(net.connect("127.0.0.1",port).unwrap(),"localhost",o).unwrap()
+t.write("go").unwrap()
+var out:List[Str]=[]
+loop{
+match t.read(){
+ok("")=>{
+out.push("end")
+break
+}
+ok(s)=>out.push("data {s}")
+err(e)=>{
+out.push("error {e}")
+// the error stays
+out.push("again {t.read().show()}")
+break
+}
+}
+}
+out
+}
+// An HTTP/1.1 server by hand: the head and `body` as the response, then the transport closes with `notify` or without.
+fn raw_http(l:net.Listener,id:tls.Identity,head:Str,body:Str,notify:Bool)->Str{
+let c=l.accept().unwrap()
+var t=tls.accept(c,id).unwrap()
+var seen=Bytes.of([])
+while not seen.text().unwrap_or("").contains("\r\n\r\n"){
+seen=seen.plus(t.read_bytes().unwrap())
+}
+let _=t.write("{head}\r\n\r\n{body}")
+if notify{
+t.close()
+}else{
+c.close()
+}
+"served"
+}
+fn fetch(port:Int)->Str{
+var c=http.client()
+c.tls_options.roots=tls.pem(root(),"CERTIFICATE")
+match c.get("https://localhost:{port}/"){
+ok(r)=>"{r.status} {r.text()}"
+err(e)=>"{e}"
+}
+}
 fn main(){
 var id=tls.identity(chain(),key()).unwrap()
 id.alpn=["http/1.1"]
@@ -190,4 +283,40 @@ let heard=line_client(port3,mine)
 print(seen.join(" | "))
 print(heard.join(" | "))
 l3.close()
+// KeyUpdates at the record limit, on both ends.
+let l4=net.listen("127.0.0.1",0).unwrap()
+let port4=l4.port()
+let (said,sent)=task.scope(|s|{
+let server=s.spawn(||update_server(l4,id))
+let said=update_client(port4,mine)
+(said,server.join())
+})
+print(said)
+print(sent.join(""))
+l4.close()
+// A transport closed without close_notify is not the end of the data.
+for notify in [true,false]{
+let l5=net.listen("127.0.0.1",0).unwrap()
+let port5=l5.port()
+let (got,served)=task.scope(|s|{
+let server=s.spawn(||ending_server(l5,id,notify))
+let got=reads(port5,mine)
+(got,server.join())
+})
+print("close_notify {notify}: {got.join(" | ")} ({served})")
+l5.close()
+}
+// The same under an HTTP response that ends with the connection, and one that is chunked and unfinished.
+let cases=[("Content-Length: 5","hello",false),("Connection: close","hello",true),("Connection: close","hello",false),("Transfer-Encoding: chunked","5\r\nhello\r\n0\r\n\r\n",false),("Transfer-Encoding: chunked","5\r\nhello\r\n",true),("Transfer-Encoding: chunked","5\r\nhello\r\n",false)]
+for (extra,body,notify) in cases{
+let l6=net.listen("127.0.0.1",0).unwrap()
+let port6=l6.port()
+let (got,_served)=task.scope(|s|{
+let server=s.spawn(||raw_http(l6,id,"HTTP/1.1 200 OK\r\n{extra}",body,notify))
+let got=fetch(port6)
+(got,server.join())
+})
+print("http {extra} close_notify {notify}: {got}")
+l6.close()
+}
 }
