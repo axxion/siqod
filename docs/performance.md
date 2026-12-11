@@ -2124,3 +2124,14 @@ of the 27 MB file (0.4 to 4 s by what the disk and the scanner of the system do)
 Best of 5 to 8 runs in one process; the machine is shared with other work, single runs vary by 30 percent. Loops tried on plain memory for the readback (2 MiB, `Buf[U8]` result): a byte at a time 1.6 ms, eight stores a word 1.6 ms, `Buf[U32]` filled in 0.7 ms but its `to_bytes` 2.5 ms, one `Buf[U64]` of the whole frame plus a second buffer 2.3 ms in place (page faults of 4 MiB of fresh memory), a 1 KiB scratch plus `store16` 1.5 ms: the last is used. A block copy intrinsic would leave only the bus and the allocation (item 9.380).
 
 **`render_images`** (1920 by 1080, best of 30 frames, each waits for the card): noon without shadows 2.1 ms, with shadows 5.5 ms, night with two lamps 5.5 ms, from four images on the card; the same frames with `upload` of the planes (8 MiB written each frame) and `render` 12.0, 13.4 and 13.5 ms. The bytes are equal on 28 scenes.
+
+**Many point lights (C40, `std.lightgpu`, 9.381)**: 1920 by 1080, torches of 4 m spread over the screen, GTX 1050 Ti shared with other work (load 30 percent from other programs), best of 14 runs of 10 frames, render + submit + wait, the frame with no light 4.0 to 4.2 ms.
+
+| lights | 48 px a metre | 72 px a metre |
+|---|---|---|
+| 1 | 4.4 ms | 4.6 ms |
+| 16 (before: 6.2 and 7.0) | 5.2 | 6.0 |
+| 64 | 6.1 | 8.1 |
+| 256 | 10.0 | 15.5 |
+
+Packing the scene (head, lamps, tile lists, `to_bytes`) on the CPU, in microseconds for 16, 64 and 256 lights at 48 and 72 px a metre: tiles of 32 px 75, 153, 608 and 90, 305, 1086 (tiles of 16 px: 340, 800, 2000 and 430, 1240, 3900; a `List[F32]` with `gpu.f32s` before: up to 8 ms). Tiles of 64 px were the same on the card as 32. The lights beyond the 16th have no shadow march; the cost of a light is about the pixels its circle covers (a lamp of 4 m covers 12 percent of the frame at 72 px a metre).
