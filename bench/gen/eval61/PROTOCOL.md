@@ -268,3 +268,7 @@ python bench/gen/eval61/score.py RUNS_LARGE --csv RUNS_LARGE\scores --matrix
 file `RUN/prompt.md`, made from `prompt_large_<lang>.md`, which is the agent's whole instruction; the Siqod one holds `spec/core.md`). The agent's
 tools: read, write, edit, and the shell for `python check.py` and `python siq.py ...` only. Audit as for the small set (no path outside
 `work/`; `--violation`).
+
+## Statistics and tokens-to-green (9.200, 9.201; fixed before any new run)
+
+Intervals, exact tests and power are computed by `stats.py` (Wilson and exact intervals; exact McNemar on the paired runs; task-clustered bootstrap of 10,000 resamples with a fixed seed; Holm over the comparisons against Siqod; see `docs/eval-statistics.md`). Tokens-to-green of a run is every token the run used until its first passing check, or until its last check when it never passed, by class (fresh input, cache read, cache write when recorded, visible output, reasoning when recorded); the estimate per language is all tokens of all runs, failures included, divided by the runs that solved; the paired view is the log-ratio on the tasks both languages solved. The price table is `prices.json`, owned by the maintainer (null until filled in); the agent shell is reported apart. The definition is in the header of `tokens_to_green.py` and may not change after a run.
