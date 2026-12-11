@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Random operation sequences on `Array[T, N]` at variable indexes (one bounds test and an indexed load or store): the interpreter
-without the optimizer is the oracle, native code with the optimizer, without it, and with debug information must print the same.
+without the optimizer is the oracle, native code with the optimizer, without it, with debug information and with flat lists must print the same.
 
     python arrayops.py --siq PATH --work DIR [--seeds FIRST COUNT] [--jobs 4] [--oracle PATH]
 
@@ -160,7 +160,7 @@ def one(siq, work, seed, oracle_siq=None):
     if st == 'timeout' or 'error[' in err:
         return seed, 'bad-program', (out + err)[:500], src
     problems = []
-    for name, flags in [('native', ['--check-leaks']), ('noopt', ['--no-opt', '--check-leaks']), ('debug', ['-g'])]:
+    for name, flags in [('native', ['--check-leaks']), ('noopt', ['--no-opt', '--check-leaks']), ('debug', ['-g']), ('flat', ['--flat-lists', '--check-leaks'])]:
         exe = os.path.join(wd, name + ('.exe' if IS_WIN else ''))
         b = sh([siq, 'build', src, '-o', exe] + flags, wd, 300)
         if b[0] != 0:
