@@ -63,6 +63,10 @@ python compiler/tests/tools/check_mutants.py ... --at ownership.sq:54,bounds.sq:
 
 What it showed on that first run: the negative corpus alone leaves most of what a checker does on its edges unchecked (each comparison of a `where` bound, the boundary of a limit, what an `if` without an `else` tells about what follows), the prover's verdicts are better watched on the annotated fuzz programs (the E tier killed prover mutants that `contracts.rs` and the diag corpus did not), and a mutant that survives everything often points at a real hole: the survivor of `typeck.sq` that skipped the test of an impl's type arguments led to a program that the checker accepted and that ran a method written for `Box[Int]` on a `Box[Str]` (see the Log).
 
+## The effect checker against a trace
+
+The checker that the ceiling of `siq mcp` relies on (`effects.sq`) is also watched from the outside: `compiler/tests/fuzz/effects.py` runs generated programs on the interpreter with `SIQ_EFFECT_TRACE=FILE`, which records the host primitives that really ran, and fails when one of their effect classes is not in the set `siq check --effects` gave for `main` or the test blocks (docs/fuzzing.md, "The effect soundness oracle"). It checks the claim "the effects that happen are inside the inferred set" and not the converse (the checker may say more). What it does not see: effects of code that the interpreter does not run (`@interrupt`, `@export`, `ffi`, a re-exported library module), classes the interpreter has no primitive for, and effects that a program has only on a path the generator did not take. `effects.py mutants` builds the checker with eight wrong edits and shows that the oracle notices each.
+
 ## What a proved claim rests on
 
 A contract the compiler calls `proved` has no test in the code it writes, and a `where` bound it accepts is never looked at again, so each of them rests on something. Written down, in the order of trust:

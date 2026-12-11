@@ -492,7 +492,7 @@ A function's signature states everything it can do. Effects double as capabiliti
 - A declared effect that is never performed is a warning: signatures stay exact.
 - Contracts and constant initializers must be pure.
 - `asm` and foreign calls must appear inside `unsafe { }`, and `unsafe { }` performs `!unsafe`.
-- Effects can be replaced in tests: `with fs = fs.memory() { ... }` discharges `!fs` inside the block. No mocking framework needed.
+- Effects can be replaced in tests: `with fs = fs.memory() { ... }` discharges `!fs` inside the block (what runs in it: a closure that is written there and kept for later, by a `let`, a field, a list or a `return`, or handed to `spawn`, `start` or `par_map`, may run after the block ends or on another thread, so its effects are charged to the function; a closure that is the argument of a call that keeps nothing, such as `map`, stays discharged). No mocking framework needed.
 
 **Replacing an effect.** `with name = value { ... }` puts `value` in the place of what the effect `name` reaches, inside the block and in everything the block calls, and the block's function does not perform the effect (the effect checker takes it off, so a test of code that reads files or fetches needs no `!fs`, no `!net`). Four modules have something that can take their place (`E0474` for another):
 

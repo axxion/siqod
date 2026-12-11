@@ -21,6 +21,13 @@ python gen.py N [COUNT]                                                 # print 
 python run.py --siq PATH/TO/siq --work SCRATCH --seeds 1 200 --backends interp-noopt,native --contracts
 python contracts.py --siq PATH/TO/siq --work SCRATCH N [COUNT] --stats                     # the annotated program(s), statistics on standard error
 python gencov.py 1 200                                                  # grammar coverage of the generator
+
+# the effect soundness oracle (9.166): hidden effects, the interpreter's effect trace against `siq check --effects`
+python effects.py --siq PATH/TO/siq --work SCRATCH --seeds 1 1000 --jobs 8
+EFFECTS_PLACES=t_fake_escape,t_hash python effects.py ...              # only those places of `effects.py`
+python effects.py gen N                                                 # the program of seed N
+python effects.py reduce --siq PATH/TO/siq SCRATCH/findings/seed-N.sq   # shrink a violation, line by line
+python effects.py mutants --seed PINNED_SEED --work SCRATCH --seeds 1 300   # builds the checker with one wrong edit at a time: each must be caught
 ```
 
 - Needs Python 3.10 or later (3.12 is what the seeds were made with: the same seed is the same program with the same minor version). Set `PYTHONUTF8=1` on Windows.
