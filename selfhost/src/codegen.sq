@@ -20,6 +20,7 @@ use pkg.threads
 use pkg.x64
 use pkg.a64
 use pkg.dwarf
+use pkg.regcheck
 use std.fs
 // A `switch` of up to this many distinct constants is a run of compares; a leaf of the binary search compares up to `SWITCH_LEAF`.
 const SWITCH_LINEAR=4
@@ -2018,6 +2019,19 @@ Facts{has_imm:has_imm,imm:imm,elided:elided}
 fn fits(crosses_call:Bool,r:Int,callee:List[Int])->Bool{
 not crosses_call or callee.contains(r)
 }
+// The register allocation checker's view of a location, and of a move.
+fn rc_move(dst:Loc,src:Loc,wide:Bool)->regcheck.Move{
+let d=rc_kind(dst)
+let s=rc_kind(src)
+regcheck.Move{dk:d.0,di:d.1,sk:s.0,si:s.1,wide:wide}
+}
+fn rc_kind(l:Loc)->(Int,Int){
+match l{
+LocReg(r)=>(0,r)
+LocXmm(x)=>(1,x)
+LocStack(i)=>(2,i)
+}
+}
 fn free_index(free:List[Int],r:Int)->Int{
 var k=-1
 for j in 0..free.len(){
@@ -2414,6 +2428,18 @@ leaf:Opt[LeafExit]
 keep_g:List[Int]
 keep_x:List[Int]
 keep_wide:Bool
+// The register allocation checker (`regcheck.sq`, `siq build --verify-regs`): on, the violations found, whether `mov_kind` records its moves, the
+// moves of the parallel move being made, the registers the prologue pushed and those each epilogue popped.
+rc_on:Bool
+rc_errs:List[Str]
+rc_rec:Bool
+rc_prims:List[regcheck.Move]
+rc_pro:List[Int]
+rc_epi:List[List[Int]]
+// The locations of the values as the checker was given them (for the moves of an edge).
+rc_kind:List[Int]
+rc_idx:List[Int]
+rc_wide:List[Bool]
 // The (list, index) pairs of the `index` operations of the block so far: the list value has this length for good, so a
 // `List.set` of the same pair needs no bounds check.
 checked:List[(Int,Int)]
@@ -2836,6 +2862,48 @@ self.store(v,w)
 fn string_label(mut self,s:Str)->Int{
 runtime.str_label(mut self.a,mut self.st,s)
 }
+// Hand the answer of the allocator to the register allocation checker (`regcheck.sq`) and keep what it finds.
+fn rc_plan(mut self,f:sir.Func,al:Alloc,nv:Int,wanted:List[(Int,Int)],extra:Map[Int,List[Int]]){
+var call:List[Bool]=[]
+var inside:List[Bool]=[]
+var kind:List[Int]=[]
+var idx:List[Int]=[]
+var flt:List[Bool]=[]
+var wide:List[Bool]=[]
+for v in 0..nv{
+var c=false
+var ins=false
+match f.values[v].def{
+DInst(i)=>{
+c=inst_is_call(self.cx,f,i)
+ins=inst_call_inside(self.cx,f,i)
+}
+DParam(_,_)=>{}
+}
+call.push(c)
+inside.push(ins)
+let l=rc_kind(al.loc[v])
+kind.push(l.0)
+idx.push(l.1)
+let w=types.vector_lane(f.values[v].ty).is_some()
+flt.push(is_float_ty(f.values[v].ty)or w)
+wide.push(w)
+}
+var consts:List[(Int,Int)]=[]
+for k in 0..wanted.len(){
+match al.loc[nv+k]{
+LocReg(r)=>consts.push((r,wanted[k].1))
+_=>{}
+}
+}
+self.rc_kind=kind
+self.rc_idx=idx
+self.rc_wide=wide
+let plan=regcheck.Plan{f:f,order:self.order,elided:self.elided,extra:extra,call:call,inside:inside,kind:kind,idx:idx,flt:flt,wide:wide,arm:self.a.arm,slots:al.slots,saved:al.saved,saved_f:al.saved_f,keep_g:self.keep_g,keep_x:self.keep_x,reserve:if self.ec_on{[R8,R9]}else{[]},consts:consts}
+for m in regcheck.check(plan){
+self.rc_errs.push(m)
+}
+}
 // Open a function: allocate registers and emit the prologue.
 fn begin(mut self,f:sir.Func){
 self.f=f
@@ -2965,6 +3033,11 @@ self.keep_x=keep_x
 self.keep_wide=keep_wide
 self.saved=al.saved
 self.saved_f=al.saved_f
+self.rc_pro=[]
+self.rc_epi=[]
+if self.rc_on{
+self.rc_plan(f,al,nv,wanted,extra)
+}
 self.blocks=Map.new()
 for b in self.order{
 let l=self.a.new_label()
@@ -3057,6 +3130,7 @@ match self.leaf{
 some(l)=>self.emit_leaf_exit(l)
 none=>{}
 }
+let pushed_before=self.a.pushes.len()
 // AArch64: x28 is the canonical frame address until `settle` (the pushes are pending), and the return
 // address is in x30 until `fn_entry` stores it.
 let arm=self.a.arm
@@ -3113,6 +3187,13 @@ self.a.movsd_store(m,self.saved_f[k])
 }
 self.frame=frame
 self.tr_frames.push((self.a.pos(),steps))
+if self.rc_on{
+var pushed:List[Int]=[]
+for k in pushed_before..self.a.pushes.len(){
+pushed.push(self.a.pushes[k])
+}
+self.rc_pro=pushed
+}
 }
 // The leaf exit: the comparison on the argument registers, a jump to the prologue unless it takes the
 // exit, the result in rax and a return.
@@ -3312,8 +3393,15 @@ self.a.jmp(back)
 CoFused(kind,args,e,fw,result,back)=>self.fused_slow(kind,args,e,fw,result,back)
 }
 }
+if self.rc_on{
+let msg=regcheck.check_frame(self.f.name,self.saved,self.frameless,self.rc_pro,self.rc_epi,RBP)
+if msg!=""{
+self.rc_errs.push(msg)
+}
+}
 }
 fn epilogue(mut self){
+let popped_before=self.a.pops.len()
 for k in 0..self.saved_f.len(){
 let m=self.mem(self.fsave+k)
 self.a.movsd_load(self.saved_f[k],m)
@@ -3328,6 +3416,13 @@ if not self.frameless{
 self.a.pop(RBP)
 }
 self.a.ret()
+if self.rc_on{
+var popped:List[Int]=[]
+for k in popped_before..self.a.pops.len(){
+popped.push(self.a.pops[k])
+}
+self.rc_epi.push(popped)
+}
 }
 // -------------------------------------------------------- moves
 fn load(mut self,r:Int,v:Int){
@@ -3422,6 +3517,9 @@ self.parallel_moves(moves.map(|m|(m.0,m.1,if m.2{Mv.MvF}else{Mv.MvI})))
 }
 // A move of 16 bytes of a vector; the others go through `mov_loc`.
 fn mov_kind(mut self,dst:Loc,src:Loc,kind:Mv){
+if self.rc_rec{
+self.rc_prims.push(rc_move(dst,src,kind==Mv.MvV))
+}
 if kind!=Mv.MvV{
 self.mov_loc(dst,src,kind==Mv.MvF)
 return
@@ -3447,8 +3545,29 @@ LocReg(_)=>{}
 LocReg(_)=>{}
 }
 }
-// Perform simultaneous moves `dst <- src`, breaking cycles through a scratch register.
+// Perform simultaneous moves `dst <- src`. With the register allocation checker on, the moves `mov_kind` made are replayed against the ones asked for.
 fn parallel_moves(mut self,moves:List[(Loc,Loc,Mv)]){
+if not self.rc_on{
+self.parallel_moves_run(moves)
+return
+}
+self.rc_prims=[]
+self.rc_rec=true
+self.parallel_moves_run(moves)
+self.rc_rec=false
+var want:List[regcheck.Move]=[]
+for m in moves{
+if m.0!=m.1{
+want.push(rc_move(m.0,m.1,m.2==Mv.MvV))
+}
+}
+let msg=regcheck.check_moves(self.f.name,want,self.rc_prims,[SCRATCH,32+FSCRATCH])
+if msg!=""{
+self.rc_errs.push(msg)
+}
+}
+// Simultaneous moves `dst <- src`, breaking cycles through a scratch register.
+fn parallel_moves_run(mut self,moves:List[(Loc,Loc,Mv)]){
 var pending:List[(Loc,Loc,Mv)]=[]
 for m in moves{
 if m.0!=m.1{
@@ -3497,6 +3616,14 @@ moves.push((self.loc[params[i]],self.loc[args[i]],self.mv(params[i])))
 }
 }
 self.parallel_moves(moves)
+if self.rc_on{
+// The moves of the edge as the checker derives them from the locations of the parameters and of the arguments.
+let want=regcheck.edge_moves(params,args,self.rc_kind,self.rc_idx,self.rc_wide)
+let msg=regcheck.check_moves(self.f.name,want,self.rc_prims,[SCRATCH,32+FSCRATCH])
+if msg!=""{
+self.rc_errs.push(msg)
+}
+}
 }
 // -------------------------------------------------------- traps
 // Record the return address of the call just emitted, for the trace of a trap; `extra` bytes
@@ -10358,9 +10485,11 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_bits:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new()}
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_bits:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new()}
 return g
 }
+// Bit of the `passes` of `siq build` that turns on the register allocation checker (`--verify-regs`); `build.sq` takes it out before the passes see it.
+pub const REGCHECK=1<<40
 pub const TARGET_LINUX=0
 pub const TARGET_WINDOWS=1
 // macOS AArch64: the Linux runtime translated to AArch64, its system calls made through libSystem
@@ -10550,7 +10679,7 @@ pub cstrings:Int
 pub fn flat_target(t:Int)->Bool{
 t==TARGET_LINUX or t==TARGET_WINDOWS
 }
-pub fn compile_native(cx0:tyctx.Cx,funcs:List[sir.Func],m:Int,libs:Map[Str,Str],wanted:Int,check_leaks:Bool,files:List[sir.SrcFile],flat:Bool)->Res[Native,List[Str]]{
+pub fn compile_native(cx0:tyctx.Cx,funcs:List[sir.Func],m:Int,libs:Map[Str,Str],wanted:Int,check_leaks:Bool,files:List[sir.SrcFile],flat:Bool,regs:Bool)->Res[Native,List[Str]]{
 var cx=cx0
 cx.flat_lists=flat and flat_target(wanted)
 // An iOS app is the macOS program with the output of `runtime.emit_ios_log`.
@@ -10574,6 +10703,8 @@ return err(coded)
 }
 let pairs=pair_returns(funcs,needed,m,closure_target_set(funcs))
 var g=new_gen(cx,funcs,true,libs,target)
+g.rc_on=regs
+g.a.trace=regs
 g.waits=waits_for_wake(wanted)
 for _k in 0..funcs.len(){
 let l=g.a.new_label()
@@ -10641,6 +10772,9 @@ let start=g.a.pos()
 starts.push(start)
 g.begin(native_form(funcs[k],k,pairs,cx))
 g.emit_function()
+if not g.rc_errs.is_empty(){
+return err(g.rc_errs)
+}
 let t=g.tr_funcs[g.tr_funcs.len()-1]
 g.tr_funcs.set(g.tr_funcs.len()-1,(t.0,t.1,start,g.a.pos()))
 }
@@ -10792,7 +10926,7 @@ let m=match main{
 some(x)=>x
 none=>return ok("U the program has no `fn main`")
 }
-let n=match compile_native(cx,funcs,m,Map.new(),TARGET_LINUX,false,files,false){
+let n=match compile_native(cx,funcs,m,Map.new(),TARGET_LINUX,false,files,false,false){
 ok(n)=>n
 err(errs)=>{
 var lines:List[Str]=[]

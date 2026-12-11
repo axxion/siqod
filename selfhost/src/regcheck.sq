@@ -1,0 +1,606 @@
+// The checker of the register allocation (9.145): translation validation in the sense of CompCert. `codegen.sq` decides where every
+// value of a function lives (`intervals`, `allocate`) and how the moves between locations are made; this module takes the SIR and
+// the answer as plain data and checks, with a liveness of its holder, that the answer cannot lose a value. It shares no code with
+// the allocator: the only things it takes from the code generator are the answer (a location per value), the table of which
+// instructions call, and the traces of the instructions the code generator emitted for the moves and the saved registers.
+//
+// What is checked (every check names the function and the value):
+// - domain: an integer value is in a register the allocator may hand out (not rax, rcx, rdx, r10, r11, which division, shifts,
+//   multiplication and the scratch uses clobber, and not a register the function reserved) or in a frame slot, a float or a vector
+//   in an xmm register the allocator may hand out or a slot, and a slot lies in the frame (two slots for a vector);
+// - interference: no two values that are live at the same point share a register or a slot. Liveness is a backward dataflow over
+//   the blocks, with the block parameters defined at the entry of their block (a parameter nothing reads still receives a value:
+//   it must not hide a live one). The result of an instruction may take the location of an operand that dies there only where
+//   the instruction is two-address (`add`, `and`, `or`, `xor` of either operand, `sub` and `mul` of the first, `neg` and `not`,
+//   the builtins that update their first operand);
+// - calls: a value that is live across a call (and the operands an instruction that calls reads again after it) is in a callee-saved
+//   register or a slot, never in a caller-saved register or an xmm register of the caller-saved kind;
+// - callee-saved registers: every one the function allocates is in `saved` (the registers the prologue pushes and the epilogue
+//   pops), `saved` holds nothing else, and the caller-saved registers an out-of-line call path saves (`keep_g`, `keep_x`) are all
+//   the ones the function allocates;
+// - constants held in registers (AArch64): no value lives in their register while they are held;
+// - the moves: every parallel move the code generator made (the edges between blocks, the arguments of the function and of calls)
+//   is replayed on symbolic contents of the locations, and must leave in each destination what the source held before, and
+//   write nothing but destinations and the two scratch registers;
+// - the frame: the registers the prologue pushed are the ones in `saved` (and the frame pointer), and every epilogue pops them in
+//   the opposite order.
+//
+// What it does not check: the emitted instruction bytes (that an instruction that is not a call leaves the allocatable registers
+// alone is a property of the emitter, which the differential tests exercise), and the table of calls it is given.
+use pkg.sir
+
+/// A move the code generator made or asked for: `dst <- src`, a location is (kind, index) with kind 0 a general register, 1 an
+/// xmm register and 2 a frame slot; `wide` moves 16 bytes (two slots).
+pub struct Move{
+pub dk:Int
+pub di:Int
+pub sk:Int
+pub si:Int
+pub wide:Bool
+}
+/// The function and the answer of the allocator.
+pub struct Plan{
+pub f:sir.Func
+// The blocks the code generator emits.
+pub order:List[Int]
+// Values that have no location (constants made immediates, the result of a block that only returns).
+pub elided:List[Bool]
+// Operands an instruction reads that its holder operand list does not show (`--flat-lists`).
+pub extra:Map[Int,List[Int]]
+// Per value: the instruction calls (everything but the callee-saved registers and the frame is lost), and it reads its operands again after the call.
+pub call:List[Bool]
+pub inside:List[Bool]
+// Per value: where it lives.
+pub kind:List[Int]
+pub idx:List[Int]
+// Per value: a float or a vector, and a vector.
+pub flt:List[Bool]
+pub wide:List[Bool]
+pub arm:Bool
+pub slots:Int
+pub saved:List[Int]
+pub saved_f:List[Int]
+pub keep_g:List[Int]
+pub keep_x:List[Int]
+// Registers the function keeps for itself (the cached element pointers).
+pub reserve:List[Int]
+// AArch64: (register, index in `order` of the last block that reads it).
+pub consts:List[(Int,Int)]
+}
+const GP=0
+const XMM=1
+const SLOT=2
+// The numbering of the cells used to find two values in one place.
+const XBASE=32
+const SBASE=64
+const HIGH=256
+const LIMIT=12
+struct Rep{
+out:List[Str]
+total:Int
+}
+impl Rep{
+fn add(mut self,s:Str){
+self.total+=1
+if self.out.len()<LIMIT{
+self.out.push(s)
+}
+}
+}
+fn gp_ok(arm:Bool,r:Int)->Bool{
+// x86-64: rbx, rsi, rdi, r8, r9, r12-r15; AArch64 has r16-r24 as well.
+r==3 or(r>=6 and r<=9)or(r>=12 and r<=(if arm{24}else{15}))
+}
+fn gp_callee(arm:Bool,r:Int)->Bool{
+r==3 or(r>=12 and r<=15)or(arm and r>=21 and r<=24)
+}
+fn xmm_ok(arm:Bool,x:Int)->Bool{
+(x>=2 and x<=12)or(arm and x>=16 and x<=23)
+}
+fn xmm_callee(arm:Bool,x:Int)->Bool{
+arm and x>=16 and x<=23
+}
+fn cell(kind:Int,idx:Int)->Int{
+if kind==GP{
+idx
+}else if kind==XMM{
+XBASE+idx
+}else{
+SBASE+idx
+}
+}
+fn cells(kind:Int,idx:Int,wide:Bool)->List[Int]{
+if kind==SLOT and wide{
+[SBASE+idx,SBASE+idx+1]
+}else{
+[cell(kind,idx)]
+}
+}
+// The cells a move of 16 bytes touches: a slot and the next one, an xmm register and its upper half.
+fn move_cells(kind:Int,idx:Int,wide:Bool)->List[Int]{
+if wide and kind==XMM{
+[XBASE+idx,HIGH+XBASE+idx]
+}else{
+cells(kind,idx,wide)
+}
+}
+fn cell_name(c:Int)->Str{
+if c>=HIGH{
+return "the upper half of {cell_name(c-HIGH)}"
+}
+if c<XBASE{
+"r{c}"
+}else if c<SBASE{
+"xmm{c-XBASE}"
+}else{
+"slot {c-SBASE}"
+}
+}
+fn show_val(f:sir.Func,v:Int)->Str{
+match f.values[v].def{
+DInst(_)=>"v{v}"
+DParam(b,k)=>"v{v} (parameter {k} of block b{b})"
+}
+}
+// The first operand list of an instruction, with the operands read where it is put (`extra`).
+fn operands(p:Plan,v:Int)->List[Int]{
+match p.f.values[v].def{
+DInst(i)=>{
+var xs:List[Int]=sir.inst_uses(i)
+match p.extra.get(v){
+some(more)=>{
+for u in more{
+xs.push(u)
+}
+}
+none=>{}
+}
+xs
+}
+DParam(_,_)=>[]
+}
+}
+// May the result of `v` take the location of the operand `u` that dies at `v`?
+fn reuse_ok(p:Plan,v:Int,u:Int)->Bool{
+if p.flt[v]{
+return false
+}
+match p.f.values[v].def{
+DInst(i)=>{
+match i{
+IBin(op,x,y)=>{
+match op{
+Add=>u==x or u==y
+And=>u==x or u==y
+Or=>u==x or u==y
+Xor=>u==x or u==y
+Sub=>u==x
+Mul=>u==x
+_=>false
+}
+}
+IUn(_,x)=>u==x
+IBuiltin(name,args)=>{
+if args.is_empty(){
+return false
+}
+u==args[0]or(name.ends_with(".wrap_add")and args.len()>1 and u==args[1])
+}
+_=>false
+}
+}
+DParam(_,_)=>false
+}
+}
+// Where a value is, as cells; empty when the answer is outside the domain (reported on its holder).
+fn cells_of(p:Plan,v:Int)->List[Int]{
+let k=p.kind[v]
+let i=p.idx[v]
+if i<0 or(k==GP and i>=XBASE)or(k==XMM and i>=XBASE)or(k==SLOT and i+(if p.wide[v]{2}else{1})>p.slots){
+return []
+}
+if k<0 or k>SLOT{
+return []
+}
+cells(k,i,p.wide[v])
+}
+fn dangerous(p:Plan,v:Int)->Bool{
+let k=p.kind[v]
+if k==GP{
+return not gp_callee(p.arm,p.idx[v])
+}
+if k==XMM{
+return not(xmm_callee(p.arm,p.idx[v])and not p.wide[v])
+}
+false
+}
+fn loc_name(p:Plan,v:Int)->Str{
+let k=p.kind[v]
+if k==GP{
+"r{p.idx[v]}"
+}else if k==XMM{
+"xmm{p.idx[v]}"
+}else{
+"slot {p.idx[v]}"
+}
+}
+fn overlap(a:List[Int],b:List[Int])->Bool{
+for x in a{
+if b.contains(x){
+return true
+}
+}
+false
+}
+/// The violations of the allocation of `p.f`, each one a message that starts with `internal error`; empty when the answer holds.
+pub fn check(p:Plan)->List[Str]{
+let f=p.f
+let nv=f.values.len()
+let nb=f.blocks.len()
+var rep=Rep{out:[],total:0}
+let name=f.name
+// The domain.
+var in_reg:List[List[Int]]=[]
+for _r in 0..32{
+in_reg.push([])
+}
+for b in p.order{
+var defs:List[Int]=[]
+for v in f.blocks[b].params{
+defs.push(v)
+}
+for v in f.blocks[b].insts{
+defs.push(v)
+}
+for v in defs{
+if p.elided[v]{
+continue
+}
+let k=p.kind[v]
+let i=p.idx[v]
+if k==GP{
+if p.flt[v]{
+rep.add("internal error: register allocation: fn {name}: {show_val(f,v)} is a float or a vector and lives in the general register r{i}")
+}else if not gp_ok(p.arm,i)or p.reserve.contains(i){
+rep.add("internal error: register allocation: fn {name}: {show_val(f,v)} lives in r{i}, which is not a register the allocator may hand out (scratch, argument clobbered by the code of division, shifts and multiplication, or reserved)")
+}else{
+in_reg[i].push(v)
+}
+}else if k==XMM{
+if not p.flt[v]{
+rep.add("internal error: register allocation: fn {name}: {show_val(f,v)} is an integer and lives in the xmm register {i}")
+}else if not xmm_ok(p.arm,i){
+rep.add("internal error: register allocation: fn {name}: {show_val(f,v)} lives in xmm{i}, which is not a register the allocator may hand out")
+}
+}else if k==SLOT{
+let n=if p.wide[v]{2}else{1}
+if i<0 or i+n>p.slots{
+rep.add("internal error: register allocation: fn {name}: {show_val(f,v)} lives in slot {i}, outside the frame of {p.slots} slots")
+}
+}else{
+rep.add("internal error: register allocation: fn {name}: {show_val(f,v)} has no location")
+}
+}
+}
+// The liveness: what each block reads before it writes it, and what it writes.
+var gens:List[List[Int]]=[]
+var kills:List[Set[Int]]=[]
+for _b in 0..nb{
+gens.push([])
+kills.push(Set.new())
+}
+for b in p.order{
+var gen_:List[Int]=[]
+var kill:Set[Int]=Set.new()
+for v in f.blocks[b].params{
+kill.insert(v)
+}
+for v in f.blocks[b].insts{
+for u in operands(p,v){
+if not p.elided[u]and not kill.contains(u){
+gen_.push(u)
+}
+}
+kill.insert(v)
+}
+let tm=f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)
+for u in sir.term_uses(tm){
+if not p.elided[u]and not kill.contains(u){
+gen_.push(u)
+}
+}
+gens.set(b,gen_)
+kills.set(b,kill)
+}
+var live_in:List[Set[Int]]=[]
+var live_out:List[Set[Int]]=[]
+for _b in 0..nb{
+live_in.push(Set.new())
+live_out.push(Set.new())
+}
+var changed=true
+while changed{
+changed=false
+for b in p.order.reversed(){
+var out:Set[Int]=Set.new()
+for s in sir.term_successors(f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)){
+for x in live_in[s].to_list(){
+out.insert(x)
+}
+}
+var inn:Set[Int]=Set.new()
+for x in out.to_list(){
+if not kills[b].contains(x){
+inn.insert(x)
+}
+}
+for g in gens[b]{
+inn.insert(g)
+}
+if inn.len()!=live_in[b].len()or out.len()!=live_out[b].len(){
+live_in.set(b,inn)
+live_out.set(b,out)
+changed=true
+}
+}
+}
+// Each block, backwards, with the values that are live in a cell each.
+let size=SBASE+p.slots+4
+for b in p.order{
+var holder:List[Int]=[]
+for _c in 0..size{
+holder.push(-1)
+}
+var danger:Set[Int]=Set.new()
+let blk=f.blocks[b]
+// Adding a value to the live ones: two values in one cell are live together.
+var todo:List[Int]=live_out[b].to_list()
+for u in sir.term_uses(blk.term.unwrap_or(sir.Term.TUnreachable)){
+if not p.elided[u]{
+todo.push(u)
+}
+}
+var k=blk.insts.len()
+var more=true
+while more{
+// `todo` holds the values to add before the next instruction (backwards): first the live-out and the terminator's, then each instruction's operands.
+for u in todo{
+let cs=cells_of(p,u)
+for c in cs{
+if holder[c]!=u{
+if holder[c]>=0{
+rep.add("internal error: register allocation: fn {name}: block b{b}: {show_val(f,u)} and {show_val(f,holder[c])} are live at the same time and both live in {cell_name(c)}")
+}else{
+holder.set(c,u)
+}
+}
+}
+if dangerous(p,u){
+danger.insert(u)
+}
+}
+todo=[]
+if k==0{
+more=false
+}else{
+k-=1
+let v=blk.insts[k]
+let ops=operands(p,v)
+if not p.elided[v]{
+let cs=cells_of(p,v)
+for c in cs{
+if holder[c]>=0 and holder[c]!=v{
+rep.add("internal error: register allocation: fn {name}: block b{b}: the result {show_val(f,v)} is written to {cell_name(c)}, where {show_val(f,holder[c])} is still live")
+}
+}
+for u in ops{
+if not p.elided[u]and u!=v{
+let cu=cells_of(p,u)
+if not cu.is_empty()and holder[cu[0]]!=u and overlap(cs,cu)and not reuse_ok(p,v,u){
+rep.add("internal error: register allocation: fn {name}: block b{b}: the result {show_val(f,v)} takes the location {loc_name(p,v)} of the operand {show_val(f,u)} that dies there, which this instruction does not allow")
+}
+}
+}
+if p.call[v]{
+for w in danger.to_list(){
+if w!=v{
+rep.add("internal error: register allocation: fn {name}: block b{b}: {show_val(f,w)} is live across the call at v{v} and lives in {loc_name(p,w)}, which the call does not preserve")
+}
+}
+}
+if p.inside[v]{
+for u in ops{
+if not p.elided[u]and dangerous(p,u){
+rep.add("internal error: register allocation: fn {name}: block b{b}: {show_val(f,u)} is read after the call inside v{v} and lives in {loc_name(p,u)}, which the call does not preserve")
+}
+}
+}
+for c in cs{
+if holder[c]==v{
+holder.set(c,-1)
+}
+}
+danger.remove(v)
+}
+for u in ops{
+if not p.elided[u]{
+todo.push(u)
+}
+}
+}
+}
+// The parameters are defined here, the unused ones too.
+for q in blk.params{
+if not p.elided[q]{
+let cs=cells_of(p,q)
+for c in cs{
+if holder[c]!=q{
+if holder[c]>=0{
+rep.add("internal error: register allocation: fn {name}: block b{b}: the parameter {show_val(f,q)} and {show_val(f,holder[c])} are live together at the entry and both live in {cell_name(c)}")
+}else{
+holder.set(c,q)
+}
+}
+}
+}
+}
+}
+// Constants held in registers from the entry on.
+for cst in p.consts{
+for i in 0..p.order.len(){
+if i<=cst.1{
+let b=p.order[i]
+for w in in_reg[cst.0]{
+if live_in[b].contains(w)or kills[b].contains(w){
+rep.add("internal error: register allocation: fn {name}: {show_val(f,w)} lives in r{cst.0}, which holds a constant through block b{b}")
+}
+}
+}
+}
+}
+// The registers the prologue pushes.
+var used:List[Int]=[]
+for r in 0..32{
+if gp_callee(p.arm,r)and not in_reg[r].is_empty()and not p.saved.contains(r){
+rep.add("internal error: register allocation: fn {name}: the callee-saved register r{r} holds {show_val(f,in_reg[r][0])} and is not saved and restored")
+}
+}
+for c in p.consts{
+if gp_callee(p.arm,c.0)and not p.saved.contains(c.0){
+rep.add("internal error: register allocation: fn {name}: the callee-saved register r{c.0} holds a constant and is not saved and restored")
+}
+}
+for r in p.saved{
+if not gp_callee(p.arm,r){
+rep.add("internal error: register allocation: fn {name}: r{r} is saved and restored and is not callee-saved")
+}
+if used.contains(r){
+rep.add("internal error: register allocation: fn {name}: r{r} is saved twice")
+}
+used.push(r)
+}
+var low:List[Int]=[]
+for b in p.order{
+var defs:List[Int]=[]
+for v in f.blocks[b].params{
+defs.push(v)
+}
+for v in f.blocks[b].insts{
+defs.push(v)
+}
+for v in defs{
+if not p.elided[v]and p.kind[v]==XMM{
+if xmm_callee(p.arm,p.idx[v])and not p.saved_f.contains(p.idx[v]){
+rep.add("internal error: register allocation: fn {name}: the callee-saved register xmm{p.idx[v]} holds {show_val(f,v)} and is not saved and restored")
+}
+if not xmm_callee(p.arm,p.idx[v])and not low.contains(p.idx[v]){
+low.push(p.idx[v])
+}
+}
+}
+}
+for x in p.saved_f{
+if not xmm_callee(p.arm,x){
+rep.add("internal error: register allocation: fn {name}: xmm{x} is saved and restored and is not callee-saved")
+}
+}
+// The caller-saved registers an out-of-line path saves around its call.
+for r in 0..32{
+if not in_reg[r].is_empty()and not gp_callee(p.arm,r)and not p.keep_g.contains(r){
+rep.add("internal error: register allocation: fn {name}: the caller-saved register r{r} holds {show_val(f,in_reg[r][0])} and an out-of-line call path does not save it")
+}
+}
+for x in low{
+if not p.keep_x.contains(x){
+rep.add("internal error: register allocation: fn {name}: the caller-saved register xmm{x} is in use and an out-of-line call path does not save it")
+}
+}
+if rep.total>rep.out.len(){
+rep.out.push("internal error: register allocation: fn {name}: {rep.total-rep.out.len()} more violations")
+}
+rep.out
+}
+/// The moves a jump to a block with parameters `params` makes with the arguments `args`, from where the checker was told the values are.
+pub fn edge_moves(params:List[Int],args:List[Int],kind:List[Int],idx:List[Int],wide:List[Bool])->List[Move]{
+var out:List[Move]=[]
+var n=params.len()
+if args.len()<n{
+n=args.len()
+}
+for i in 0..n{
+let p=params[i]
+let a=args[i]
+if kind[p]!=kind[a]or idx[p]!=idx[a]{
+out.push(Move{dk:kind[p],di:idx[p],sk:kind[a],si:idx[a],wide:wide[p]})
+}
+}
+out
+}
+fn show_move(m:Move)->Str{
+"{cell_name(cell(m.dk,m.di))} <- {cell_name(cell(m.sk,m.si))}"
+}
+/// A parallel move: `want` is what was asked (all moves at once), `did` the moves that were made one after the other, `scratch` the
+/// cells the code may use to break a cycle. Empty when the moves made leave in each destination what its source held before and
+/// touch no other cell.
+pub fn check_moves(name:Str,want:List[Move],did:List[Move],scratch:List[Int])->Str{
+var held:Map[Int,Int]=Map.new()
+var written:Set[Int]=Set.new()
+for m in did{
+let ds=move_cells(m.dk,m.di,m.wide)
+let ss=move_cells(m.sk,m.si,m.wide)
+var vals:List[Int]=[]
+for s in ss{
+vals.push(held.get(s).unwrap_or(s))
+}
+for j in 0..ds.len(){
+held.insert(ds[j],vals[j])
+written.insert(ds[j])
+}
+}
+var dsts:Set[Int]=Set.new()
+for m in want{
+let ds=move_cells(m.dk,m.di,m.wide)
+let ss=move_cells(m.sk,m.si,m.wide)
+for j in 0..ds.len(){
+if dsts.contains(ds[j])and held.get(ds[j]).unwrap_or(ds[j])!=ss[j]{
+return "internal error: register allocation: fn {name}: two moves of one parallel move write {cell_name(ds[j])}"
+}
+dsts.insert(ds[j])
+if held.get(ds[j]).unwrap_or(ds[j])!=ss[j]{
+return "internal error: register allocation: fn {name}: the parallel move `{show_move(m)}` leaves {cell_name(held.get(ds[j]).unwrap_or(ds[j]))} in {cell_name(ds[j])}, not the original {cell_name(ss[j])}"
+}
+}
+}
+for c in written.to_list(){
+if not dsts.contains(c)and not scratch.contains(c)and not(c>=HIGH and scratch.contains(c-HIGH)){
+return "internal error: register allocation: fn {name}: a parallel move overwrites {cell_name(c)}, which is neither a destination nor a scratch register"
+}
+}
+""
+}
+/// The frame of a function: the registers its prologue pushed (`pushed`, with the frame pointer first unless `frameless`) and what each epilogue popped.
+pub fn check_frame(name:Str,saved:List[Int],frameless:Bool,pushed:List[Int],popped:List[List[Int]],fp:Int)->Str{
+var want:List[Int]=[]
+if not frameless{
+want.push(fp)
+}
+for r in saved{
+want.push(r)
+}
+if pushed!=want{
+return "internal error: register allocation: fn {name}: the prologue pushes {pushed}, the allocation needs {want}"
+}
+var back:List[Int]=[]
+for r in saved.reversed(){
+back.push(r)
+}
+if not frameless{
+back.push(fp)
+}
+for e in popped{
+if e!=back{
+return "internal error: register allocation: fn {name}: an epilogue pops {e} (callee-saved registers and frame pointer), the prologue pushed {pushed}: it must restore {back}"
+}
+}
+""
+}
