@@ -27,16 +27,19 @@ while i<buf.len()and buf[i]!=10{
 i+=1
 }
 if i<buf.len(){
-io.keep(buf,i+1,fake)
-return some(io.line_text(buf[at..i]))
+// The line is cut before the input is given back: after that another thread has the buffer.
+let line=io.line_text(buf[at..i])
+io.keep(own buf,i+1,fake)
+return some(line)
 }
 let(n,more)=io.more(fake)
 if n<=0{
-io.keep(Bytes.of([]),0,fake)
-if at>=buf.len(){
-return none
+var last:Opt[Str]=none
+if at<buf.len(){
+last=some(io.line_text(buf[at..buf.len()]))
 }
-return some(io.line_text(buf[at..buf.len()]))
+io.keep(own Bytes.of([]),0,fake)
+return last
 }
 scan=buf.len()-at
 buf=buf[at..buf.len()].plus(more)
@@ -58,7 +61,7 @@ break
 }
 parts.push(more)
 }
-io.keep(Bytes.of([]),0,fake)
+io.keep(own Bytes.of([]),0,fake)
 Bytes.join_all(parts)
 }
 /// The lines left on standard input (`for line in io.lines()`), read to the end first.
@@ -92,14 +95,17 @@ priv old:Int
 }
 /// Puts `input` in the place of standard input until the scope it gives is left (`with io = input { }` calls this).
 pub fn install(input:io.Input)->io.Installed{
-let old=io.sys_fake()
-io.sys_set_fake(io.sys_box(io.Pending{buf:input.data,at:0,fake:true}))
+let pending=io.Pending{buf:input.data,at:0,fake:true}
+// Once threads run, the input is shared (atomic counts): every thread that reads takes it in turn.
+io.sys_share(pending)
+let old=io.sys_take_fake()
+io.sys_put_fake(io.sys_box(pending))
 io.Installed{old:old}
 }
 impl Scope for io.Installed{
 fn exit(mut self){
-let w=io.sys_fake()
-io.sys_set_fake(self.old)
+let w=io.sys_take_fake()
+io.sys_put_fake(self.old)
 if w!=0{
 let _gone:io.Pending=io.sys_unbox(w)
 }
@@ -112,21 +118,22 @@ at:Int
 fake:Bool
 }
 // The unread part of the input: the bytes read so far, where the next line starts, and whether they are the whole
-// input. They live in a word of the runtime (see `sys_fake`), as the effects the tests replace do.
+// input. They live in a word of the runtime (see `sys_fake`), as the effects the tests replace do. The word is a lock between `taken` and
+// `keep` (which every `taken` is followed by): one thread at a time reads, so that input is neither lost nor read twice; what is read in
+// between (`more`) may wait for the system.
 fn taken()->(Bytes,Int,Bool){
-let w=io.sys_fake()
+let w=io.sys_take_fake()
 if w==0{
 return(Bytes.of([]),0,false)
 }
-io.sys_set_fake(0)
 let p:io.Pending=io.sys_unbox(w)
 (p.buf,p.at,p.fake)
 }
-fn keep(buf:Bytes,at:Int,fake:Bool){
+fn keep(own buf:Bytes,at:Int,fake:Bool){
 if at>=buf.len()and not fake{
-io.sys_set_fake(0)
+io.sys_put_fake(0)
 }else{
-io.sys_set_fake(io.sys_box(io.Pending{buf:buf,at:at,fake:fake}))
+io.sys_put_fake(io.sys_box(io.Pending{buf:buf,at:at,fake:fake}))
 }
 }
 // More input from the system: none (the end) for the text of a test.
@@ -159,6 +166,13 @@ Str.join_all(parts)
 fn sys_fake()->Int
 @intrinsic
 fn sys_set_fake(w:Int)
+// Once threads run, the value and all it holds become shared (atomic counts): `task.sys_share_all`.
+@intrinsic
+fn sys_share[T](value:T)
+@intrinsic
+fn sys_take_fake()->Int
+@intrinsic
+fn sys_put_fake(w:Int)
 @intrinsic
 fn sys_box[T](value:T)->Int
 @intrinsic

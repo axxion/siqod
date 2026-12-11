@@ -42,7 +42,8 @@ pub fn read_bytes(path:Str)->Res[Bytes,fs.Err]!fs{
 if fs.sys_fake()!=0{
 let m=fs.taken()
 let found=m.files.get(fs.plain(path))
-fs.put(m)
+fs.sys_share(found)
+fs.put(own m)
 return match found{
 // Under `siq test --sim` one read in sixteen is short: the first bytes of the file, up to a point the seed picks.
 some(data)=>if data.len()>0 and sim.chance(16){ok(data[0..sim.pick(data.len())])}else{ok(data)}
@@ -59,14 +60,17 @@ if fs.sys_fake()!=0{
 if sim.chance(8){
 return err(fs.Err.Other(path,"simulated disk error"))
 }
+let name=fs.plain(path)
+fs.sys_share(name)
+fs.sys_share(data)
 var m=fs.taken()
 if sim.chance(16){
-m.files[fs.plain(path)]=data[0..sim.pick(data.len())]
-fs.put(m)
+m.files[name]=data[0..sim.pick(data.len())]
+fs.put(own m)
 return err(fs.Err.Other(path,"simulated torn write"))
 }
-m.files[fs.plain(path)]=data
-fs.put(m)
+m.files[name]=data
+fs.put(own m)
 return ok(())
 }
 fs.done(fs.sys_write_bytes(path,data,false),path)
@@ -84,11 +88,12 @@ if fs.sys_fake()!=0{
 if sim.chance(8){
 return err(fs.Err.Other(path,"simulated disk error"))
 }
-var m=fs.taken()
 let name=fs.plain(path)
+fs.sys_share(name)
+var m=fs.taken()
 let before=m.files.get_or(name,Bytes.of([]))
 m.files[name]=before.plus(text.to_bytes())
-fs.put(m)
+fs.put(own m)
 return ok(())
 }
 fs.done(fs.sys_write(path,text,true),path)
@@ -99,7 +104,7 @@ if fs.sys_fake()!=0{
 let m=fs.taken()
 let name=fs.plain(path)
 let there=m.files.contains(name)or m.has_dir(name)
-fs.put(m)
+fs.put(own m)
 return there
 }
 fs.sys_exists(path)
@@ -122,7 +127,7 @@ status=0
 status=1039
 }
 }
-fs.put(m)
+fs.put(own m)
 return fs.done(status,path)
 }
 fs.done(fs.sys_remove(path),path)
@@ -130,12 +135,13 @@ fs.done(fs.sys_remove(path),path)
 /// Creates a directory and any missing parents.
 pub fn create_dir(path:Str)->Res[(),fs.Err]!fs{
 if fs.sys_fake()!=0{
-var m=fs.taken()
 let name=fs.plain(path)
+fs.sys_share(name)
+var m=fs.taken()
 if not m.dirs.contains(name){
 m.dirs.push(name)
 }
-fs.put(m)
+fs.put(own m)
 return ok(())
 }
 fs.done(fs.sys_create_dir(path),path)
@@ -144,9 +150,10 @@ fs.done(fs.sys_create_dir(path),path)
 /// system (`rename(2)`, `MoveFileExW` with write-through): a reader sees the old file or the new one, never half of one.
 pub fn rename(from:Str,to:Str)->Res[(),fs.Err]!fs{
 if fs.sys_fake()!=0{
-var m=fs.taken()
 let a=fs.plain(from)
 let b=fs.plain(to)
+fs.sys_share(b)
+var m=fs.taken()
 var status=1
 if m.files.contains(a){
 let data=m.files.get_or(a,Bytes.of([]))
@@ -165,7 +172,7 @@ m.files["{b}/{k.byte_slice(under.byte_len(),k.byte_len())}"]=data
 m.dirs=m.dirs.map(|d|if d==a{b}else if d.starts_with(under){"{b}/{d.byte_slice(under.byte_len(),d.byte_len())}"}else{d})
 status=0
 }
-fs.put(m)
+fs.put(own m)
 return fs.done(status,from)
 }
 fs.done(fs.sys_rename(from,to),from)
@@ -393,7 +400,8 @@ let m=fs.taken()
 let name=fs.plain(path)
 let found=m.files.get(name)
 let dir=m.has_dir(name)
-fs.put(m)
+fs.sys_share(found)
+fs.put(own m)
 return match found{
 some(data)=>ok(fs.Meta{size:data.len(),is_dir:false,modified:some(0)})
 none=>if dir{ok(fs.Meta{size:0,is_dir:true,modified:some(0)})}else{err(fs.Err.NotFound(path))}
@@ -417,7 +425,7 @@ if fs.sys_fake()!=0{
 let m=fs.taken()
 let name=fs.plain(path)
 let there=m.files.contains(name)or m.has_dir(name)
-fs.put(m)
+fs.put(own m)
 return if there{ok(false)}else{err(fs.Err.NotFound(path))}
 }
 let linked=fs.sys_stat(path,2)
@@ -450,7 +458,8 @@ let m=fs.taken()
 let name=fs.plain(path)
 let there=m.has_dir(name)
 let found=m.entries(name)
-fs.put(m)
+fs.sys_share(found)
+fs.put(own m)
 return if there{ok(found)}else{err(fs.Err.NotFound(path))}
 }
 let(status,names)=fs.sys_list_dir(path)
@@ -523,27 +532,31 @@ priv old:Int
 }
 /// Puts `files` in the place of the disk until the scope it gives is left (`with fs = files { }` calls this).
 pub fn install(files:fs.Memory)->fs.Installed{
-let old=fs.sys_fake()
-fs.sys_set_fake(fs.sys_box(files))
+// Once threads run, what the files hold is shared (atomic counts): tasks on every thread reach it, each under the word's lock.
+fs.sys_share(files)
+let old=fs.sys_take_fake()
+fs.sys_put_fake(fs.sys_box(files))
 fs.Installed{old:old}
 }
 impl Scope for fs.Installed{
 fn exit(mut self){
-let w=fs.sys_fake()
-fs.sys_set_fake(self.old)
+let w=fs.sys_take_fake()
+fs.sys_put_fake(self.old)
 if w!=0{
 let _gone:fs.Memory=fs.sys_unbox(w)
 }
 }
 }
-// The file system in memory out of its word (which is empty until `put`).
+// The file system in memory out of its word, which is held (a lock: 1 in the word, so the program still counts as faked) until `put`, so that
+// no other thread works on it meanwhile. The region between the two takes no other `fs.taken`, calls no closure of the program and does not
+// wait. A value read out that outlives the region is shared first, as is one of the program that the files keep (`task.sys_share_all`: atomic
+// counts once threads run), because the thread that owns it drops its own count outside the lock.
 fn taken()->fs.Memory{
-let w=fs.sys_fake()
-fs.sys_set_fake(0)
+let w=fs.sys_take_fake()
 fs.sys_unbox(w)
 }
-fn put(m:fs.Memory){
-fs.sys_set_fake(fs.sys_box(m))
+fn put(own m:fs.Memory){
+fs.sys_put_fake(fs.sys_box(m))
 }
 // A path as the memory names it: without `./` in front and `/` behind.
 fn plain(path:Str)->Str{
@@ -556,11 +569,19 @@ p=p.byte_slice(0,p.byte_len()-1)
 }
 if p=="."{""}else{p}
 }
-// What replaces the disk (0: nothing), and values moved into such a word and back.
+// What replaces the disk (0: nothing, 1: a thread has it to work on), and values moved into such a word and back. `sys_take_fake` takes the
+// word (waits while another thread has it; before threads run it only reads it and leaves 1), `sys_put_fake` gives a value back and lets the next thread take it.
 @intrinsic
 fn sys_fake()->Int
 @intrinsic
 fn sys_set_fake(w:Int)
+// Once threads run, the value and all it holds become shared (atomic counts): `task.sys_share_all`.
+@intrinsic
+fn sys_share[T](value:T)
+@intrinsic
+fn sys_take_fake()->Int
+@intrinsic
+fn sys_put_fake(w:Int)
 @intrinsic
 fn sys_box[T](value:T)->Int
 @intrinsic
@@ -691,9 +712,10 @@ failure=some(fs.Err.NotFound(path))
 }else if not there and fs.parent_missing(m,name){
 failure=some(fs.Err.NotFound(path))
 }else if not there or o.truncate{
+fs.sys_share(name)
 m.files[name]=Bytes.of([])
 }
-fs.put(m)
+fs.put(own m)
 return match failure{
 some(e)=>err(e)
 none=>ok(fs.File{fd:Shared.new(0),path:path,bits:bits,pos:Shared.new(0),mem:true})
@@ -810,19 +832,66 @@ return err(fs.Err.Other(self.path,"the memory file system is gone"))
 }
 let m=fs.taken()
 let found=m.files.get(fs.plain(self.path))
-fs.put(m)
+fs.sys_share(found)
+fs.put(own m)
 match found{
 some(d)=>ok(d)
 none=>err(fs.Err.NotFound(self.path))
 }
 }
-fn mem_put(self,data:Bytes)->Res[(),fs.Err]{
+// A change of a file of the memory file system, read and stored in one step (tasks on other threads change it too, none between the two):
+// `kind` 0 writes `data` at the offset `a` (zeros fill a gap past the end), 1 appends `data`, 2 cuts the file to `a` bytes or grows it with zeros.
+fn mem_change(self,kind:Int,a:Int,data:Bytes)->Res[(),fs.Err]{
 if fs.sys_fake()==0{
 return err(fs.Err.Other(self.path,"the memory file system is gone"))
 }
+let name=fs.plain(self.path)
+fs.sys_share(name)
+fs.sys_share(data)
 var m=fs.taken()
-m.files[fs.plain(self.path)]=data
-fs.put(m)
+let old=match m.files.get(name){
+some(d)=>d
+none=>{
+fs.put(own m)
+return err(fs.Err.NotFound(self.path))
+}
+}
+var fresh=old
+if kind==1{
+fresh=old.plus(data)
+}else if kind==0{
+if a>fs.MEMORY_MAX or data.len()>fs.MEMORY_MAX-a{
+fs.put(own m)
+return err(fs.Err.Other(self.path,"a file of the memory file system is limited to 256 MiB"))
+}
+let end=a+data.len()
+var parts:List[Bytes]=[]
+if a<=old.len(){
+parts.push(old[0..a])
+}else{
+parts.push(old)
+let gap:Buf[U8]=Buf.new(a-old.len())
+parts.push(gap.to_bytes())
+}
+parts.push(data)
+if end<old.len(){
+parts.push(old[end..old.len()])
+}
+fresh=Bytes.join_all(parts)
+}else{
+if a>fs.MEMORY_MAX{
+fs.put(own m)
+return err(fs.Err.Other(self.path,"a file of the memory file system is limited to 256 MiB"))
+}
+if a<=old.len(){
+fresh=old[0..a]
+}else{
+let gap:Buf[U8]=Buf.new(a-old.len())
+fresh=old.plus(gap.to_bytes())
+}
+}
+m.files[name]=fresh
+fs.put(own m)
 ok(())
 }
 /// The length of the file in bytes.
@@ -948,32 +1017,14 @@ fs.done(fs.sys_fpwrite(fd,offset,data),self.path)
 }
 // A write in a file of the memory file system.
 fn mem_write(self,offset:Int,data:Bytes)->Res[(),fs.Err]{
-let old=self.mem_data()?
-if offset>fs.MEMORY_MAX or data.len()>fs.MEMORY_MAX-offset{
-return err(fs.Err.Other(self.path,"a file of the memory file system is limited to 256 MiB"))
-}
-let end=offset+data.len()
-var parts:List[Bytes]=[]
-if offset<=old.len(){
-parts.push(old[0..offset])
-}else{
-parts.push(old)
-let gap:Buf[U8]=Buf.new(offset-old.len())
-parts.push(gap.to_bytes())
-}
-parts.push(data)
-if end<old.len(){
-parts.push(old[end..old.len()])
-}
-self.mem_put(Bytes.join_all(parts))
+self.mem_change(0,offset,data)
 }
 /// Writes all of `data` at the position, which moves past it (a file opened with `append` writes at its end).
 pub fn write(self,data:Bytes)->Res[(),fs.Err]!fs{
 let fd=self.need(6,"the file is not open for writing")?
 if(self.bits&4)!=0{
 if self.mem{
-let old=self.mem_data()?
-return self.mem_put(old.plus(data))
+return self.mem_change(1,0,data)
 }
 return fs.done(fs.sys_fpwrite(fd,-1,data),self.path)
 }
@@ -1006,15 +1057,7 @@ if size<0{
 return err(fs.Err.Other(self.path,"negative size"))
 }
 if self.mem{
-let old=self.mem_data()?
-if size>fs.MEMORY_MAX{
-return err(fs.Err.Other(self.path,"a file of the memory file system is limited to 256 MiB"))
-}
-if size<=old.len(){
-return self.mem_put(old[0..size])
-}
-let gap:Buf[U8]=Buf.new(size-old.len())
-return self.mem_put(old.plus(gap.to_bytes()))
+return self.mem_change(2,size,Bytes.of([]))
 }
 fs.done(fs.sys_fset_len(fd,size),self.path)
 }

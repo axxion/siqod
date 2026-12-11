@@ -93,17 +93,18 @@ let waiters=l2.waiters
 l2.waiters=[]
 f.lis[li]=l2
 let made=-1000-(f.conns.len()-2)
-net.put(f)
+net.sys_share(waiters)
+net.put(own f)
 net.wake(waiters)
 return ok(net.Conn{fd:made,limit:0,rest:Shared.new(Bytes.of([]))})
 }
 }
-net.put(f)
+net.put(own f)
 return err(net.Err.NotFound(host))
 }
 f.conns.push(net.pipe(found))
 let made=-1000-(f.conns.len()-1)
-net.put(f)
+net.put(own f)
 return ok(net.Conn{fd:made,limit:0,rest:Shared.new(Bytes.of([]))})
 }
 let until=net.deadline(ms)
@@ -152,6 +153,7 @@ net.listen_with(host,port,net.ListenOptions{backlog:0,reuse_port:false})
 pub fn listen_with(host:Str,port:Int,opts:net.ListenOptions)->Res[net.Listener,net.Err]!net{
 if net.sys_fake()!=0{
 // A network for tests has listeners too: tasks of the program reach them (`connect` here), and nothing leaves the process.
+net.sys_share(host)
 var f=net.taken()
 var at=port
 if at==0{
@@ -162,12 +164,12 @@ at+=1
 f.next_port=at+1
 }
 if net.in_use(f,at){
-net.put(f)
+net.put(own f)
 return err(net.Err.InUse)
 }
 f.lis.push(net.Lis{host:host,port:at,open:true,backlog:[],waiters:[]})
 let made=-1000-(f.lis.len()-1)
-net.put(f)
+net.put(own f)
 return ok(net.Listener{fd:made,limit:0})
 }
 let ip=if host==""{"0.0.0.0"}else{net.resolve(host)?[0]}
@@ -520,27 +522,32 @@ priv old:Int
 /// Puts `network` in the place of the system's until the scope it gives is left (`with net = network { }`
 /// calls this).
 pub fn install(network:net.Fake)->net.Installed{
-let old=net.sys_fake()
-net.sys_set_fake(net.sys_box(network))
+// Once threads run, what the network holds is shared (atomic counts): tasks on every thread reach it, each under the word's lock.
+net.sys_share(network)
+let old=net.sys_take_fake()
+net.sys_put_fake(net.sys_box(network))
 net.Installed{old:old}
 }
 impl Scope for net.Installed{
 fn exit(mut self){
-let w=net.sys_fake()
-net.sys_set_fake(self.old)
+let w=net.sys_take_fake()
+net.sys_put_fake(self.old)
 if w!=0{
 let _gone:net.Fake=net.sys_unbox(w)
 }
 }
 }
-// The network for tests out of its word (which is empty until `put`).
+// The network for tests out of its word, which is held (a lock: 1 in the word, so the program still counts as faked) until `put`, so that
+// no other thread works on the network meanwhile. The region between the two takes no other `net.taken`, calls no closure of the program and
+// does not wait (`park`, `wake` and the routes' `answer` come after `put`). A value read out that outlives the region is shared first, as is
+// one of the program that the network keeps (`task.sys_share_all`: atomic counts once threads run), because the thread that owns it
+// drops its own count outside the lock.
 fn taken()->net.Fake{
-let w=net.sys_fake()
-net.sys_set_fake(0)
+let w=net.sys_take_fake()
 net.sys_unbox(w)
 }
-fn put(f:net.Fake){
-net.sys_set_fake(net.sys_box(f))
+fn put(own f:net.Fake){
+net.sys_put_fake(net.sys_box(f))
 }
 // Bytes written to a connection of the network for tests. A route's connection keeps them for the answer; the end of a pair
 // puts them in the other end's inbox and wakes the tasks that wait there.
@@ -548,26 +555,27 @@ fn fake_write(fd:Int,data:Bytes)->Res[(),net.Err]!net{
 if net.sys_fake()==0{
 return ok(())
 }
+net.sys_share(data)
 var f=net.taken()
 let k=-1000-fd
 if k>=f.conns.len(){
-net.put(f)
+net.put(own f)
 return ok(())
 }
 var p=f.conns[k]
 if p.route>=0{
 p.sent=p.sent.plus(data)
 f.conns[k]=p
-net.put(f)
+net.put(own f)
 return ok(())
 }
 let q=p.peer
 if p.closed or p.shut or f.conns[q].closed{
-net.put(f)
+net.put(own f)
 return err(net.Err.Reset)
 }
 if p.cut{
-net.put(f)
+net.put(own f)
 return ok(())
 }
 // Under `siq test --sim` a write may find the link partitioned (one in twenty-four: this and every later write of either end is lost and
@@ -578,7 +586,7 @@ var far=f.conns[q]
 far.cut=true
 f.conns[k]=p
 f.conns[q]=far
-net.put(f)
+net.put(own f)
 return ok(())
 }
 var other=f.conns[q]
@@ -593,7 +601,8 @@ other.inbox=other.inbox.plus(data)
 let waiters=other.waiters
 other.waiters=[]
 f.conns[q]=other
-net.put(f)
+net.sys_share(waiters)
+net.put(own f)
 net.wake(waiters)
 ok(())
 }
@@ -605,7 +614,7 @@ return
 var f=net.taken()
 let k=-1000-fd
 if k>=f.conns.len()or f.conns[k].route>=0{
-net.put(f)
+net.put(own f)
 return
 }
 var p=f.conns[k]
@@ -629,7 +638,8 @@ p.waiters=[]
 }
 f.conns[k]=p
 f.conns[q]=other
-net.put(f)
+net.sys_share(waiters)
+net.put(own f)
 net.wake(waiters)
 }
 // What the connection reads next. A route's: the answer to what was written, once; then the end. The end of a pair: what the other
@@ -642,13 +652,13 @@ loop{
 var f=net.taken()
 let k=-1000-fd
 if k>=f.conns.len(){
-net.put(f)
+net.put(own f)
 return ok(Bytes.of([]))
 }
 var p=f.conns[k]
 if p.route<0{
 if p.closed{
-net.put(f)
+net.put(own f)
 return err(net.Err.Reset)
 }
 if not p.inbox.is_empty(){
@@ -656,21 +666,22 @@ let n=if p.inbox.len()>16000{16000}else{p.inbox.len()}
 let out=p.inbox[0..n]
 p.inbox=p.inbox[n..p.inbox.len()]
 f.conns[k]=p
-net.put(f)
+net.sys_share(out)
+net.put(own f)
 return ok(out)
 }
 if p.eof{
-net.put(f)
+net.put(own f)
 return ok(Bytes.of([]))
 }
 if until>0 and task.sys_now()>=until{
-net.put(f)
+net.put(own f)
 return err(net.Err.Timeout)
 }
 let me=task.sys_task_id()
 p.waiters.push(me)
 f.conns[k]=p
-net.put(f)
+net.put(own f)
 net.park(until)
 net.forget_reader(k,me)
 continue
@@ -678,8 +689,10 @@ continue
 if p.ready.is_empty()and not p.sent.is_empty(){
 let ask=f.routes[p.route].answer
 let said=p.sent.text().unwrap_or("")
-// The answer runs with the network in its place (it may itself connect).
-net.put(f)
+// The answer runs with the network in its place (it may itself connect), on any thread: the closure and the text are shared.
+net.sys_share(ask)
+net.sys_share(said)
+net.put(own f)
 let reply=ask(said)
 f=net.taken()
 p.sent=Bytes.of([])
@@ -696,7 +709,8 @@ p.ready=p.ready.plus(p.ready)
 let out=p.ready
 p.ready=Bytes.of([])
 f.conns[k]=p
-net.put(f)
+net.sys_share(out)
+net.put(own f)
 return ok(out)
 }
 }
@@ -720,7 +734,7 @@ var p=f.conns[k]
 p.waiters=p.waiters.filter(|t|t!=me)
 f.conns[k]=p
 }
-net.put(f)
+net.put(own f)
 }
 fn forget_acceptor(k:Int,me:Int){
 var f=net.taken()
@@ -729,7 +743,7 @@ var l=f.lis[k]
 l.waiters=l.waiters.filter(|t|t!=me)
 f.lis[k]=l
 }
-net.put(f)
+net.put(own f)
 }
 // The same address: a listener on `""` or an unspecified address takes every host, the loopback names are one host.
 fn same_host(listening:Str,host:Str)->Bool{
@@ -751,7 +765,7 @@ fn fake_port(fd:Int)->Int{
 var f=net.taken()
 let k=-1000-fd
 let at=if k<f.lis.len(){f.lis[k].port}else{0}
-net.put(f)
+net.put(own f)
 at
 }
 fn fake_accept(fd:Int,until:Int)->Res[net.Conn,net.Err]!net{
@@ -759,7 +773,7 @@ loop{
 var f=net.taken()
 let k=-1000-fd
 if k>=f.lis.len(){
-net.put(f)
+net.put(own f)
 return err(net.Err.Reset)
 }
 var l=f.lis[k]
@@ -767,21 +781,21 @@ if not l.backlog.is_empty(){
 let s=l.backlog[0]
 l.backlog=l.backlog.drop(1)
 f.lis[k]=l
-net.put(f)
+net.put(own f)
 return ok(net.Conn{fd:-1000-s,limit:0,rest:Shared.new(Bytes.of([]))})
 }
 if not l.open{
-net.put(f)
+net.put(own f)
 return err(net.Err.Reset)
 }
 if until>0 and task.sys_now()>=until{
-net.put(f)
+net.put(own f)
 return err(net.Err.Timeout)
 }
 let me=task.sys_task_id()
 l.waiters.push(me)
 f.lis[k]=l
-net.put(f)
+net.put(own f)
 net.park(until)
 net.forget_acceptor(k,me)
 }
@@ -793,7 +807,7 @@ return
 var f=net.taken()
 let k=-1000-fd
 if k>=f.lis.len(){
-net.put(f)
+net.put(own f)
 return
 }
 var l=f.lis[k]
@@ -814,7 +828,8 @@ f.conns[ci]=client
 }
 l.backlog=[]
 f.lis[k]=l
-net.put(f)
+net.sys_share(waiters)
+net.put(own f)
 net.wake(waiters)
 }
 // Waits until `fd` can be read (or written), or has failed, or the time `until` (0: none) has
@@ -1421,11 +1436,19 @@ at
 // Sockets are non-blocking.
 /// A socket connecting to `addr` (see `sockaddr`), maybe not connected yet: wait until it can be
 /// written, then ask `sys_connected`.
-// What replaces the network (0: nothing), and values moved into such a word and back.
+// What replaces the network (0: nothing, 1: a thread has it to work on), and values moved into such a word and back. `sys_take_fake` takes the
+// word (waits while another thread has it; before threads run it only reads it and leaves 1), `sys_put_fake` gives a value back and lets the next thread take it.
 @intrinsic
 fn sys_fake()->Int
 @intrinsic
 fn sys_set_fake(w:Int)
+// Once threads run, the value and all it holds become shared (atomic counts): `task.sys_share_all`.
+@intrinsic
+fn sys_share[T](value:T)
+@intrinsic
+fn sys_take_fake()->Int
+@intrinsic
+fn sys_put_fake(w:Int)
 @intrinsic
 fn sys_box[T](value:T)->Int
 @intrinsic

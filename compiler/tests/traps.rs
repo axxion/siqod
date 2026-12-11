@@ -110,10 +110,6 @@ fn run_all(name: &str, wasm: &Option<Vec<String>>) -> Vec<Option<Seen>> {
     match build(&scratch, name, &[], &format!("{name}.{ext}")) {
         Ok(exe) => {
             for threads in ["1", "4"] {
-                if threads == "4" && NO_POOL.contains(&name) {
-                    rows.push(None);
-                    continue;
-                }
                 let mut c = Command::new(&exe);
                 c.env("SIQ_THREADS", threads);
                 rows.push(Some(seen(&limited(c))));
@@ -141,10 +137,6 @@ fn run_all(name: &str, wasm: &Option<Vec<String>>) -> Vec<Option<Seen>> {
 /// Programs in which several threads trap together (the workers of a `par_map` or `parallel_for`, two children): which trap
 /// is the first one, and so the first error line, is not the same from run to run; the report is one whole report (9.343).
 const REPORTS_VARY: &[&str] = &["p03_par_map_many", "p09_two_children_trap", "q06_parallel_for"];
-
-/// Programs that are not run with a pool of threads: a program with `net.fake` ends in `invalid memory access` or hangs
-/// under `SIQ_THREADS=4` in most runs with no trap at all (found by this corpus; open, see the Log), so it has no `native4` row.
-const NO_POOL: &[&str] = &["p21_server_handler_traps"];
 
 /// What a threaded run (`native4`) gives is the status and the first error line: the output depends on which thread runs
 /// first (a sibling that wakes at the instant of the trap may print one more line), so it is not compared (`*`); nor is the
