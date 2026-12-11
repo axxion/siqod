@@ -36,11 +36,18 @@ struct Client {
     next_id: i64,
     /// The server's temporary directory (`TEMP`): empty again when the server has ended.
     temp: PathBuf,
+    /// The directory the server runs in.
+    cwd: PathBuf,
 }
 
 impl Client {
     fn start(recording: Option<&str>) -> Client {
         Client::start_with(recording, &[], None)
+    }
+
+    /// A server whose workspace root is `root` (`--root`): the paths of the calls are inside it.
+    fn start_rooted(root: &Path) -> Client {
+        Client::start_with(None, &["--root", &root.to_string_lossy()], None)
     }
 
     /// `siq mcp --exe EXE ARGS`, `EXE` being the compiler under test unless `exe` says another.
@@ -49,7 +56,8 @@ impl Client {
         let own = std::path::PathBuf::from(common::siq().to_string_lossy().trim_start_matches("\\\\?\\").to_string());
         let temp = common::scratch("mcp-temp");
         let mut cmd = Command::new(&own);
-        cmd.current_dir(common::scratch("mcp-cwd"));
+        let cwd = common::scratch("mcp-cwd");
+        cmd.current_dir(&cwd);
         cmd.arg("mcp").arg("--exe").arg(exe.map(PathBuf::from).unwrap_or(own.clone())).args(extra);
         cmd.env("TEMP", &temp).env("TMP", &temp).env("TMPDIR", &temp).env_remove("SIQ_CORPUS");
         let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
@@ -70,7 +78,7 @@ impl Client {
                 }
             }
         });
-        Client { child, stdin, lines, rec: recording.map(Recording::open), next_id: 1, temp }
+        Client { child, stdin, lines, rec: recording.map(Recording::open), next_id: 1, temp, cwd }
     }
 
     fn send(&mut self, body: &str) {
@@ -286,7 +294,7 @@ fn tools_work_on_files() {
     let file = dir.join("shapes.sq");
     std::fs::write(&file, "/// Twice.\npub fn twice(x:Int)->Int{\nx*2\n}\npub fn use_it()->Int{\ntwice(3)\n}\ntest\"twice\"{\nassert twice(2)==4\n}\n").unwrap();
     let p = file.to_string_lossy().replace('\\', "/");
-    let mut c = Client::start(None);
+    let mut c = Client::start_rooted(&dir);
     let (text, failed) = c.tool("ctx", &format!("{{\"path\":{},\"symbol\":\"twice\"}}", json::str(&p)));
     assert!(!failed && text.contains("fn twice(x:Int)->Int") || text.contains("twice"), "{text}");
     let (text, _) = c.tool("api", &format!("{{\"target\":{}}}", json::str(&p)));
@@ -325,7 +333,7 @@ fn a_file_nested_without_end_gets_one_short_answer() {
     let file = dir.join("deep.sq");
     std::fs::write(&file, format!("fn main(){{\nprint({}1{})\n}}\n", "(".repeat(100_000), ")".repeat(100_000))).unwrap();
     let p = file.to_string_lossy().replace('\\', "/");
-    let mut c = Client::start(None);
+    let mut c = Client::start_rooted(&dir);
     let (text, _) = c.tool("check", &format!("{{\"path\":{}}}", json::str(&p)));
     assert_eq!(text.matches("E0114").count(), 1, "{}", text.chars().take(600).collect::<String>());
     assert!(text.len() < 3000, "{} bytes", text.len());
@@ -425,7 +433,7 @@ fn the_tools_answer_as_the_command_line_does() {
     std::fs::write(&shapes, "/// Twice.\npub fn twice(x:Int)->Int{\nx*2\n}\npub fn use_it()->Int{\ntwice(3)\n}\ntest\"twice\"{\nassert twice(2)==4\n}\n").unwrap();
     let p = shapes.to_string_lossy().replace('\\', "/");
     let missing = dir.join("missing.sq").to_string_lossy().replace('\\', "/");
-    let mut c = Client::start(None);
+    let mut c = Client::start_rooted(&dir);
     // A program given as text: the diagnostics name `main.sq`, as the command does in the program's directory.
     for (name, source) in [("broken", BROKEN), ("fixable", FIXABLE), ("fine", "print(1)\n"), ("two", "fn f()->Int{\n\"a\"\n}\nfn g()->Str{\n1\n}\nprint(f())")] {
         let work = dir.join(name);
@@ -537,7 +545,7 @@ fn a_compiler_that_traps_is_an_error_and_the_server_goes_on() {
     let shapes = dir.join("shapes.sq");
     std::fs::write(&shapes, "pub fn twice(x:Int)->Int{\nx*2\n}\n").unwrap();
     let p = shapes.to_string_lossy().replace('\\', "/");
-    let mut c = Client::start_with(None, &[], Some(&exe_s));
+    let mut c = Client::start_with(None, &["--root", &dir.to_string_lossy()], Some(&exe_s));
     let calls: Vec<(&str, String)> = vec![
         ("check", format!("{{\"source\":{}}}", json::str("print(1)"))),
         ("check", format!("{{\"path\":{},\"format\":\"json\"}}", json::str(&p))),
@@ -833,4 +841,411 @@ fn read_response(s: &mut std::net::TcpStream) -> (u16, String) {
     let mut body = vec![0u8; len];
     s.read_exact(&mut body).unwrap();
     (status, String::from_utf8_lossy(&body).to_string())
+}
+
+// ---------------------------------------------------------------- reach (9.163)
+
+fn slash(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+/// A link to the directory `target` at `link`: a symbolic link, or a junction on Windows (no privilege needed). False where the
+/// system does not allow it.
+fn make_dir_link(link: &Path, target: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().map(|o| o.status.success()).unwrap_or(false)
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (link, target);
+        false
+    }
+}
+
+/// The answer is a refusal of the call (`isError`) that names the rule.
+fn refused(got: &(String, bool), rule: &str, what: &str) {
+    assert!(got.1 && got.0.starts_with(&format!("refused ({rule})")), "{what}: wanted a refusal by the rule `{rule}`, got {:?}", got.0);
+}
+
+/// Every call that takes a path, `p` being the path (the file of the position, the `target` of `api`).
+fn path_calls(p: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("check", format!("{{\"path\":{}}}", json::str(p))),
+        ("fix", format!("{{\"path\":{}}}", json::str(p))),
+        ("ctx", format!("{{\"path\":{},\"symbol\":\"f\"}}", json::str(p))),
+        ("api", format!("{{\"target\":{}}}", json::str(p))),
+        ("query", format!("{{\"kind\":\"callers\",\"path\":{},\"function\":\"f\"}}", json::str(p))),
+        ("query", format!("{{\"kind\":\"type\",\"position\":{}}}", json::str(&format!("{p}:1:1")))),
+        ("run", format!("{{\"path\":{}}}", json::str(p))),
+        ("test", format!("{{\"path\":{}}}", json::str(p))),
+        ("fmt", format!("{{\"path\":{}}}", json::str(p))),
+        ("build", format!("{{\"path\":{}}}", json::str(p))),
+    ]
+}
+
+/// 9.163: `path`, `output` and the files `fix` and `fmt` rewrite stay inside the workspace root; one case after another,
+/// each tool, each refused with the rule named, and what is outside is as it was.
+#[test]
+fn paths_outside_the_root_are_refused_by_every_tool() {
+    let base = common::scratch("mcp-reach");
+    let root = base.join("root");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(root.join("ok.sq"), "print(1)\n").unwrap();
+    std::fs::write(root.join("-dash.sq"), "print(1)\n").unwrap();
+    std::fs::write(root.join("fixme.sq"), FIXABLE).unwrap();
+    let secret = outside.join("secret.sq");
+    std::fs::write(&secret, FIXABLE).unwrap();
+    let mut c = Client::start_rooted(&root);
+
+    // The same calls inside the root work, in the spellings a model uses.
+    for p in ["ok.sq", "./ok.sq", "pkg/../ok.sq", "-dash.sq", &slash(&root.join("ok.sq")), &format!("{}/pkg/../ok.sq", slash(&root))] {
+        let (text, failed) = c.tool("check", &format!("{{\"path\":{}}}", json::str(p)));
+        assert!(!failed && text.trim() == "ok", "{p}: {text}");
+    }
+    let (text, failed) = c.tool("run", "{\"path\":\"ok.sq\"}");
+    assert!(!failed && text == "1\n", "{text}");
+    let (text, failed) = c.tool("fix", "{\"path\":\"fixme.sq\"}");
+    assert!(!failed && text.contains("1 fix applied"), "{text}");
+    assert!(std::fs::read_to_string(root.join("fixme.sq")).unwrap().contains("some(5)"));
+
+    // Outside the root: every spelling, every tool.
+    let mut outside_forms: Vec<(&str, String)> = vec![
+        ("absolute", slash(&secret)),
+        ("dot dot", "../outside/secret.sq".to_string()),
+        ("dot dot after a name", "pkg/../../outside/secret.sq".to_string()),
+        ("backslashes", "..\\outside\\secret.sq".to_string()),
+        ("the parent", "..".to_string()),
+        ("the parent of the root, absolute", format!("{}/..", slash(&root))),
+        ("out through the root", format!("{}/../outside/secret.sq", slash(&root))),
+        ("doubled slash", format!("/{}", slash(&secret))),
+        ("the root of the file system", "/".to_string()),
+        ("a system file", if cfg!(windows) { "C:/Windows/win.ini".to_string() } else { "/etc/passwd".to_string() }),
+        ("a UNC name", "//server/share/x.sq".to_string()),
+        ("a UNC name with backslashes", "\\\\server\\share\\x.sq".to_string()),
+        ("a device path", "\\\\?\\C:\\Windows\\win.ini".to_string()),
+    ];
+    if cfg!(windows) {
+        outside_forms.push(("a drive-relative path", "C:secret.sq".to_string()));
+        outside_forms.push(("another drive", "Z:/x.sq".to_string()));
+    }
+    for (what, p) in &outside_forms {
+        for (tool, args) in path_calls(p) {
+            refused(&c.tool(tool, &args), "root", &format!("{what} ({p:?}) with {tool}"));
+        }
+    }
+    // Names that spell another file, and text no path has.
+    let mut odd: Vec<(&str, &str, &str)> = vec![
+        ("a trailing dot", "ok.sq.", "name"),
+        ("a trailing space", "ok.sq ", "name"),
+        ("a stream", "ok.sq::$DATA", "name"),
+        ("a wildcard", "*.sq", "name"),
+        ("a percent sign", "%TEMP%/x.sq", "name"),
+        ("a dollar sign", "$HOME/x.sq", "name"),
+        ("a backtick", "`id`.sq", "name"),
+        ("an ampersand", "a&b.sq", "name"),
+        ("a quote", "a\"b.sq", "name"),
+        ("a semicolon", "a;b.sq", "name"),
+        ("nothing", "", "path"),
+        ("a control character", "ok.sq\u{1}", "path"),
+        ("a line break", "ok.sq\nx", "path"),
+        ("a NUL", "ok.sq\u{0}", "path"),
+    ];
+    if cfg!(windows) {
+        odd.push(("a short name", "PROGRA~1/x.sq", "name"));
+        odd.push(("a device", "NUL", "name"));
+        odd.push(("a device with an extension", "con.txt", "name"));
+        odd.push(("a device in a directory", "pkg/COM1", "name"));
+    }
+    for (what, p, rule) in &odd {
+        for (tool, args) in path_calls(p) {
+            refused(&c.tool(tool, &args), rule, &format!("{what} ({p:?}) with {tool}"));
+        }
+    }
+
+    // A link that leaves the root (a junction on Windows).
+    let link = root.join("lnk");
+    if make_dir_link(&link, &outside) {
+        for p in ["lnk/secret.sq", "lnk", "./lnk/secret.sq", "pkg/../lnk/secret.sq"] {
+            for (tool, args) in path_calls(p) {
+                refused(&c.tool(tool, &args), "link", &format!("{p} with {tool}"));
+            }
+        }
+        // A link inside a package directory: the package is not read or rewritten either.
+        let pkg = root.join("pkg2");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("main.sq"), "print(1)\n").unwrap();
+        assert!(make_dir_link(&pkg.join("inner"), &outside));
+        for (tool, args) in path_calls("pkg2") {
+            refused(&c.tool(tool, &args), "link", &format!("pkg2 with {tool}"));
+        }
+        // `output` through the link.
+        let got = c.tool("build", "{\"path\":\"ok.sq\",\"output\":\"lnk/evil.exe\"}");
+        refused(&got, "link", "output through a link");
+    } else {
+        eprintln!("skipped: no link can be made here");
+    }
+
+    // `output` outside the root.
+    for out in [slash(&outside.join("evil.exe")), "../outside/evil.exe".to_string(), "pkg/../../outside/evil.exe".to_string(), "\\\\server\\share\\evil.exe".to_string()] {
+        let got = c.tool("build", &format!("{{\"path\":\"ok.sq\",\"output\":{}}}", json::str(&out)));
+        refused(&got, "root", &format!("output {out}"));
+    }
+    // What is outside is as it was: the file untouched, nothing new beside it.
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), FIXABLE);
+    let mut left: Vec<String> = std::fs::read_dir(&outside).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+    left.sort();
+    assert_eq!(left, ["secret.sq"], "nothing was written outside the root");
+
+    // Inside, `output` works.
+    let built = if cfg!(windows) { "pkg/built.exe" } else { "pkg/built_out" };
+    let (text, failed) = c.tool("build", &format!("{{\"path\":\"ok.sq\",\"output\":\"{built}\"}}"));
+    assert!(!failed && text.contains("wrote") && root.join(built).exists(), "{text}");
+    c.finish();
+}
+
+/// 9.163: the names that decide what runs later with the user's authority are never written by a tool, even inside the
+/// root, in any case and at any depth; they can be read.
+#[test]
+fn the_trust_boundary_names_are_never_written() {
+    let root = common::scratch("mcp-trust");
+    let names = [
+        ".git/x.sq",
+        ".git/hooks/pre-commit",
+        ".claude/hook.sq",
+        ".cursor/rules.sq",
+        ".vscode/tasks.sq",
+        "w.code-workspace",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "siq.toml",
+        "siq.lock",
+        ".mcp.json",
+        ".Git/x.sq",
+        ".CLAUDE/hook.sq",
+        "sub/.claude/hook.sq",
+        "Claude.md",
+        "SIQ.TOML",
+        "SUB.CODE-WORKSPACE",
+    ];
+    for n in names {
+        let f = root.join(n);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, if n.ends_with(".sq") { FIXABLE } else { "unchanged\n" }).unwrap();
+    }
+    std::fs::write(root.join("ok.sq"), "print(1)\n").unwrap();
+    let mut c = Client::start_rooted(&root);
+    for n in names {
+        // `fix` and `fmt` rewrite the file: refused. (`fmt` with `check` only reports: it is a read.)
+        refused(&c.tool("fix", &format!("{{\"path\":{}}}", json::str(n))), "trust boundary", &format!("fix {n}"));
+        refused(&c.tool("fix", &format!("{{\"path\":{},\"all\":true}}", json::str(&slash(&root.join(n))))), "trust boundary", &format!("fix all {n}"));
+        refused(&c.tool("fmt", &format!("{{\"path\":{}}}", json::str(n))), "trust boundary", &format!("fmt {n}"));
+        let (text, _) = c.tool("fmt", &format!("{{\"path\":{},\"check\":true}}", json::str(n)));
+        assert!(!text.starts_with("refused"), "fmt --check of {n} only reads: {text}");
+        // `output` of a build.
+        let got = c.tool("build", &format!("{{\"path\":\"ok.sq\",\"output\":{}}}", json::str(n)));
+        refused(&got, "trust boundary", &format!("output {n}"));
+        let got = c.tool("build", &format!("{{\"path\":\"ok.sq\",\"output\":{}}}", json::str(&format!("{n}/x"))));
+        refused(&got, "trust boundary", &format!("output {n}/x"));
+        let after = std::fs::read_to_string(root.join(n)).unwrap();
+        assert_eq!(after, if n.ends_with(".sq") { FIXABLE } else { "unchanged\n" }, "{n} is as it was");
+    }
+    // Reading them is allowed.
+    let (text, failed) = c.tool("check", "{\"path\":\".claude/hook.sq\"}");
+    assert!(!failed && !text.starts_with("refused"), "{text}");
+    let (text, failed) = c.tool("api", "{\"target\":\".claude/hook.sq\"}");
+    assert!(!failed && !text.starts_with("refused"), "{text}");
+    c.finish();
+}
+
+/// 9.163: with no `--root` the root is the directory the server runs in; a root that is not a directory ends the server.
+#[test]
+fn the_default_root_is_the_working_directory() {
+    let mut c = Client::start(None);
+    std::fs::write(c.cwd.join("hello.sq"), "print(3)\n").unwrap();
+    let (text, failed) = c.tool("run", "{\"path\":\"hello.sq\"}");
+    assert!(!failed && text == "3\n", "{text}");
+    let (text, failed) = c.tool("run", &format!("{{\"path\":{}}}", json::str(&slash(&c.cwd.join("hello.sq")))));
+    assert!(!failed && text == "3\n", "{text}");
+    let outside = common::scratch("mcp-default-outside");
+    std::fs::write(outside.join("o.sq"), "print(4)\n").unwrap();
+    refused(&c.tool("run", &format!("{{\"path\":{}}}", json::str(&slash(&outside.join("o.sq"))))), "root", "a file beside the working directory");
+    refused(&c.tool("run", "{\"path\":\"../x.sq\"}"), "root", "the parent of the working directory");
+    c.finish();
+
+    let own = std::path::PathBuf::from(common::siq().to_string_lossy().trim_start_matches("\\\\?\\").to_string());
+    let missing = outside.join("no-such-directory");
+    let temp = common::scratch("mcp-noroot-temp");
+    let child = Command::new(&own).arg("mcp").arg("--root").arg(&missing).env("TEMP", &temp).env("TMP", &temp).env("TMPDIR", &temp).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let (status, err) = exits_within(child, 60);
+    assert_eq!(status, Some(2), "{err}");
+    assert!(err.contains("cannot resolve the root"), "{err}");
+    assert!(std::fs::read_dir(&temp).unwrap().next().is_none(), "nothing is left in the temporary directory");
+}
+
+/// Waits at most `secs` for the process to end; its exit code (`None` when it had to be killed) and what it wrote to standard error.
+fn exits_within(mut child: Child, secs: u64) -> (Option<i32>, String) {
+    let mut err = child.stderr.take();
+    let began = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s.code();
+        }
+        if began.elapsed() > Duration::from_secs(secs) {
+            kill_tree(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut text = String::new();
+    if let Some(e) = err.as_mut() {
+        let _ = e.read_to_string(&mut text);
+    }
+    (status, text)
+}
+
+struct HttpServer(Child);
+
+impl Drop for HttpServer {
+    fn drop(&mut self) {
+        kill_tree(self.0.id());
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `siq mcp --http 0 ARGS` on this machine; the server and its port.
+fn start_http(extra: &[&str], env: &[(&str, &str)]) -> (HttpServer, u16) {
+    let own = std::path::PathBuf::from(common::siq().to_string_lossy().trim_start_matches("\\\\?\\").to_string());
+    let temp = common::scratch("mcp-http-x");
+    let mut cmd = Command::new(&own);
+    cmd.current_dir(common::scratch("mcp-http-cwd")).arg("mcp").arg("--exe").arg(&own).args(["--http", "0"]).args(extra);
+    cmd.env("TEMP", &temp).env("TMP", &temp).env("TMPDIR", &temp).env_remove("SIQ_CORPUS").env_remove("SIQ_MCP_TOKEN");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let err = child.stderr.take().unwrap();
+    let server = HttpServer(child);
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let mut err = BufReader::new(err);
+        let mut line = String::new();
+        let _ = err.read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let line = rx.recv_timeout(Duration::from_secs(120)).expect("the server says where it listens");
+    let port: u16 = line.split("127.0.0.1:").nth(1).and_then(|r| r.split('/').next()).and_then(|p| p.parse().ok()).unwrap_or_else(|| panic!("no port in {line:?}"));
+    (server, port)
+}
+
+/// 9.163: an HTTP server on an address that is not this machine's refuses to start without a token (and a weak one), and
+/// with one every request must carry it.
+#[test]
+fn an_http_server_off_this_machine_needs_a_token_and_checks_it() {
+    let own = std::path::PathBuf::from(common::siq().to_string_lossy().trim_start_matches("\\\\?\\").to_string());
+    let temp = common::scratch("mcp-host-temp");
+    let strong = "0123456789abcdef-token";
+    let cases: Vec<(&str, Vec<&str>)> = vec![
+        ("0.0.0.0", vec![]),
+        ("::", vec![]),
+        ("192.168.1.10", vec![]),
+        ("example.com", vec![]),
+        ("127.0.0.1.evil.example", vec![]),
+        ("128.0.0.1", vec![]),
+        ("127.0.0", vec![]),
+        ("", vec![]),
+        ("0.0.0.0", vec!["--token", "short"]),
+        ("127.0.0.1", vec!["--token", "short"]),
+    ];
+    for (host, extra) in &cases {
+        let child = Command::new(&own).arg("mcp").arg("--exe").arg(&own).args(["--http", "0", "--host", host]).args(extra).env("TEMP", &temp).env("TMP", &temp).env("TMPDIR", &temp).env_remove("SIQ_MCP_TOKEN").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+        let (status, err) = exits_within(child, 60);
+        assert_eq!(status, Some(2), "--host {host:?} {extra:?} must not start: {err}");
+        assert!(err.contains("--token") || err.contains("shorter than 16"), "--host {host:?}: {err}");
+    }
+    assert!(std::fs::read_dir(&temp).unwrap().next().is_none(), "a refused start leaves nothing behind");
+
+    // With a token (on this machine, so the test opens no public port) every request must carry it.
+    let (server, port) = start_http(&["--token", strong], &[]);
+    let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
+    let bearer = format!("Bearer {strong}");
+    let lower = format!("bearer {strong}");
+    for bad in [None, Some("Bearer wrong-token-0123456789"), Some("Bearer"), Some("Basic 0123456789abcdef-token"), Some("0123456789abcdef-token")] {
+        let headers: Vec<(&str, &str)> = bad.map(|b| vec![("Authorization", b)]).unwrap_or_default();
+        let (status, _, body, hs) = http(port, "POST", "/mcp", &headers, init);
+        assert_eq!(status, 401, "{bad:?}: {body}");
+        assert!(hs.iter().any(|(k, v)| k == "www-authenticate" && v == "Bearer"), "{hs:?}");
+    }
+    let longer = format!("Bearer {strong}x");
+    let shorter = format!("Bearer {}", &strong[..strong.len() - 1]);
+    for bad in [&longer, &shorter] {
+        let (status, _, _, _) = http(port, "POST", "/mcp", &[("Authorization", bad)], init);
+        assert_eq!(status, 401, "{bad}");
+    }
+    for good in [&bearer, &lower] {
+        let (status, _, body, _) = http(port, "POST", "/mcp", &[("Authorization", good)], init);
+        assert!(status == 200 && body.contains("\"result\""), "{status} {body}");
+    }
+    // GET and other paths are asked for the token too (nothing is learned without it); the Origin rule still holds with it.
+    let (status, _, _, _) = http(port, "GET", "/mcp", &[], "");
+    assert_eq!(status, 401);
+    let (status, _, _, _) = http(port, "POST", "/mcp", &[("Authorization", &bearer), ("Origin", "http://evil.example")], init);
+    assert_eq!(status, 403);
+    drop(server);
+
+    // The token can come from the environment.
+    let (server, port) = start_http(&[], &[("SIQ_MCP_TOKEN", strong)]);
+    let (status, _, _, _) = http(port, "POST", "/mcp", &[], init);
+    assert_eq!(status, 401);
+    let (status, _, _, _) = http(port, "POST", "/mcp", &[("Authorization", &bearer)], init);
+    assert_eq!(status, 200);
+    drop(server);
+}
+
+/// Found with `run` and `args` on Windows: an argument with a quote closed the quote of the command line and ran a second
+/// command. A quote or a percent sign is refused there, a line break everywhere; an option cannot be passed as a word.
+#[test]
+fn an_argument_cannot_start_a_second_command() {
+    let dir = common::scratch("mcp-args");
+    let marker = dir.join("pwned.txt");
+    let mut c = Client::start_rooted(&dir);
+    let evil = format!("x\" & echo INJECTED> \"{}\" & echo \"", slash(&marker));
+    let (text, failed) = c.tool("run", &format!("{{\"source\":{},\"args\":[{}]}}", json::str("print(args().len())"), json::str(&evil)));
+    assert!(!marker.exists(), "a second command ran");
+    if cfg!(windows) {
+        assert!(failed && text.starts_with("refused (argument)"), "{text}");
+    } else {
+        assert!(!failed && text.trim() == "1", "{text}");
+    }
+    assert!(!marker.exists());
+    for bad in ["a\nb", "a\rb"] {
+        let (text, failed) = c.tool("run", &format!("{{\"source\":{},\"args\":[{}]}}", json::str("print(1)"), json::str(bad)));
+        assert!(failed && text.starts_with("refused (argument)"), "{bad:?}: {text}");
+    }
+    if cfg!(windows) {
+        let (text, failed) = c.tool("run", &format!("{{\"source\":{},\"args\":[\"%PATH%\"]}}", json::str("print(1)")));
+        assert!(failed && text.starts_with("refused (argument)"), "{text}");
+    }
+    // Words that go to the command line must not read as options.
+    std::fs::write(dir.join("ok.sq"), "pub fn f()->Int{\n1\n}\n").unwrap();
+    for (tool, args) in [
+        ("ctx", "{\"path\":\"ok.sq\",\"symbol\":\"--json\"}"),
+        ("query", "{\"kind\":\"callers\",\"path\":\"ok.sq\",\"function\":\"--json\"}"),
+        ("explain", "{\"code\":\"--all\"}"),
+        ("topic", "{\"name\":\"--full\"}"),
+        ("build", "{\"path\":\"ok.sq\",\"target\":\"--help\"}"),
+    ] {
+        let (text, failed) = c.tool(tool, args);
+        assert!(failed && text.starts_with("refused"), "{tool} {args}: {text}");
+    }
+    c.finish();
 }

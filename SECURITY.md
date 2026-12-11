@@ -15,7 +15,7 @@ Include what you can: the version or commit, the system, a minimal program or in
 
 ## What is not
 
-- `siq run`, `siq test` and the `run` and `test` tools of `siq mcp` execute the program they are given with the privileges of the user who started them. That is their job: run only programs you trust, or run them in a sandbox. The effect annotations (`!fs`, `!net`, ...) and the capability check of packages are a help for review, not a sandbox.
+- `siq run`, `siq test` and the `run` and `test` tools of `siq mcp` execute the program they are given with the privileges of the user who started them. That is their job: run only programs you trust, or run them in a sandbox. The effect annotations (`!fs`, `!net`, ...) and the capability check of packages are a help for review, not a sandbox. What `siq mcp` itself opens (the `path` of a tool, `output`, the files `fix` and `fmt` rewrite) is held to a workspace root and to a list of names it never writes (`.git`, `.claude`, `AGENTS.md`, `siq.toml`, ...), and an HTTP server off this machine needs a token; the program a `run` or `test` call starts is not confined by that.
 - The private keys and certificates under `compiler/tests/h2/certs`, `compiler/tests/ws/certs` and in some tests are generated for the test suite. They protect nothing; a scanner that flags them is right and the finding is harmless.
 - The cryptography in `std.crypto` and `std.tls` has not had an independent audit; do not rely on it for anything that matters without one.
 

@@ -93,7 +93,7 @@ To use it from an MCP client, register the command (`.mcp.json` or the client's 
 }
 ```
 
-`siq` must be on the client's path; otherwise give its full path as `command`, or pass `"args": ["mcp", "--exe", "/full/path/siq"]` (`SIQ_EXE` names it too). `run` and `test` execute the program given and stop it, with everything it started, after `timeout_secs` (default 120, at most 3600). `siq mcp --http PORT` serves Streamable HTTP at `http://127.0.0.1:PORT/mcp`; requests from other origins are refused. Do not point it at programs you do not trust: `run` and `test` execute them with your privileges (see [SECURITY.md](SECURITY.md)).
+`siq` must be on the client's path; otherwise give its full path as `command`, or pass `"args": ["mcp", "--exe", "/full/path/siq"]` (`SIQ_EXE` names it too). `run` and `test` execute the program given and stop it, with everything it started, after `timeout_secs` (default 120, at most 3600). `siq mcp --http PORT` serves Streamable HTTP at `http://127.0.0.1:PORT/mcp`; requests from other origins are refused, and an address other than this machine's (`--host`) needs `--token`. The tools reach only the directory the server was started in (`--root DIR` names another): paths outside it, links, and writes to `.git`, `.claude`, `AGENTS.md`, `siq.toml` and the like are refused. Do not point it at programs you do not trust: `run` and `test` execute them with your privileges (see [SECURITY.md](SECURITY.md)).
 
 ## Documentation
 

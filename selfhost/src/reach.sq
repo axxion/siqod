@@ -1,0 +1,212 @@
+// What `siq mcp` may touch: the workspace root (9.163).
+//
+// A tool takes a `path` (a file or a package directory), `fix` and `fmt` rewrite it in place and `build` takes an
+// `output`: before this module any of them reached any file the server's user could. `place` is the one gate: it
+// takes the path a model gave, resolves `.` and `..` by text first (so what is checked is what the child gets), and
+// refuses
+//   - a path outside the root (absolute, `..`, another drive, a UNC name, `\\?\`, a drive-relative `C:x`);
+//   - a path that goes through a link (a symbolic link, or on Windows a junction) below the root, and a package
+//     directory with a link anywhere inside it: where a link leads is not asked, because a link that stays in the root
+//     is as rare as one that leaves it, and the child follows both. (The system's own shell tells: `[ -L p ]` and
+//     `find -type l`, or `%~aI` and `dir /AL`; the pinned seed's `std.fs` has no `is_link`.)
+//   - on Windows spellings of one name: `NAME~1` (the short form of a long name), a name ending in a dot or a space,
+//     a device name (`NUL`, `COM1`), a colon (a stream `x::$DATA`), `<>|"*?`, and any control character, everywhere;
+//   - for a write, the names that decide what runs later with the user's authority: `.git`, `.claude`, `.cursor`,
+//     `.vscode`, `.mcp.json`, `*.code-workspace`, `AGENTS.md`, `CLAUDE.md`, `siq.toml`, `siq.lock` (at any depth, any case).
+// The path the child gets is the one asked for, spelled plainly (relative to the root when it was relative, so it never
+// starts with `-`).
+use std.env
+use std.fs
+use pkg.spawn
+struct Place{
+vol:Str
+names:List[Str]
+}
+fn letter(b:Int)->Bool{
+(b>=65 and b<=90)or(b>=97 and b<=122)
+}
+fn has_drive(s:Str)->Bool{
+s.byte_len()>=2 and s.byte_at(1)==58 and letter(s.byte_at(0))
+}
+/// `vol` (`D:`, `/` or `//`) and the names of an absolute `s` with `.` and `..` resolved; none when `..` leaves the
+/// top, when a drive has no `/` after it, or for a relative `s` (give the root first).
+fn split_place(s:Str)->Opt[Place]{
+var vol="/"
+var rest=s
+if has_drive(s){
+vol=s.byte_slice(0,2).upper()
+rest=s.byte_slice(2,s.byte_len())
+if not rest.starts_with("/"){
+return none
+}
+}else if s.starts_with("//"){
+vol="//"
+}else if not s.starts_with("/"){
+return none
+}
+var out:List[Str]=[]
+for part in rest.split("/"){
+if part.is_empty()or part=="."{
+continue
+}
+if part==".."{
+if out.is_empty(){
+return none
+}
+let _gone=out.pop()
+}else{
+out.push(part)
+}
+}
+some(Place{vol:vol,names:out})
+}
+fn same_name(a:Str,b:Str,ci:Bool)->Bool{
+if ci{a.lower()==b.lower()}else{a==b}
+}
+fn under(root:Place,full:Place,ci:Bool)->Bool{
+if root.vol!=full.vol or full.names.len()<root.names.len(){
+return false
+}
+for i in 0..root.names.len(){
+if not same_name(root.names[i],full.names[i],ci){
+return false
+}
+}
+true
+}
+fn trust_names()->List[Str]{
+[".git",".claude",".cursor",".vscode",".mcp.json","agents.md","claude.md","siq.toml","siq.lock"]
+}
+/// Whether `name` is one a tool never writes (any case: on Windows and macOS `.GIT` is `.git`).
+pub fn trusted(name:Str)->Bool{
+let low=name.lower()
+trust_names().contains(low)or low.ends_with(".code-workspace")
+}
+fn device(name:Str)->Bool{
+let stem=name.split(".")[0].lower()
+if stem=="con"or stem=="prn"or stem=="aux"or stem=="nul"{
+return true
+}
+stem.byte_len()==4 and(stem.starts_with("com")or stem.starts_with("lpt"))and stem.byte_at(3)>=49 and stem.byte_at(3)<=57
+}
+// Why `name` is not a plain name for a file, or "".
+fn odd_name(name:Str,win:Bool)->Str{
+let bytes=name.bytes()
+for i in 0..bytes.len(){
+let b=bytes[i]
+if b<32 or b==127{
+return "a control character"
+}
+if b==58 or b==60 or b==62 or b==124 or b==34 or b==42 or b==63 or b==37 or b==94 or b==38 or b==39 or b==36 or b==96 or b==33 or b==59{
+return "a character that is no part of a plain name (one of `:<>|\"*?%^&'$`!;`)"
+}
+if win and b==126 and i+1<bytes.len()and bytes[i+1]>=48 and bytes[i+1]<=57{
+return "a short-name spelling (`~1`)"
+}
+}
+if name.ends_with(".")or name.ends_with(" "){
+return "a trailing dot or space"
+}
+if win and device(name){
+return "a device name"
+}
+""
+}
+fn join(dir:Str,name:Str)->Str{
+if dir.ends_with("/"){"{dir}{name}"}else{"{dir}/{name}"}
+}
+fn windows()->Bool!env{
+env.get("OS").unwrap_or("")=="Windows_NT"
+}
+fn quoted(s:Str)->Str!env{
+if windows(){
+"\"{s.replace("/","\\")}\""
+}else{
+"\"{s.replace("\\","\\\\").replace("\"","\\\"").replace("$","\\$").replace("`","\\`")}\""
+}
+}
+// Whether one of `paths` is a link: a symbolic link, or on Windows a junction (a reparse point: the ninth character of
+// the attributes `cmd` prints for a name is `l`). The last name is looked at, not followed.
+fn any_link(paths:List[Str])->Bool!fs!env!unsafe!ffi{
+if paths.is_empty(){
+return false
+}
+let items=paths.map(|x|quoted(x))
+if windows(){
+spawn.run(".",0,"(for %I in ({items.join(" ")}) do @echo %~aI) | findstr /R \"^........l\" >nul",0).status==0
+}else{
+spawn.run(".",0,"for p in {items.join(" ")}; do [ -L \"$p\" ] && exit 3; done; exit 0",0).status==3
+}
+}
+// Whether a link is anywhere below the directory `dir` (the contents of `.git` are not looked at).
+fn link_inside(dir:Str)->Bool!fs!env!unsafe!ffi{
+if windows(){
+spawn.run(".",0,"dir /AL /S /B {quoted(dir)} 2>nul | findstr /R \".\" >nul",0).status==0
+}else{
+spawn.run(".",0,"find {quoted(dir)} -name .git -prune -o -type l -print 2>/dev/null | grep -q .",0).status==0
+}
+}
+/// The path `p` as a child process gets it (`root` is absolute, with `/` and no trailing `/`),
+/// or the refusal that names the rule. `write` is for a path the tool rewrites or creates.
+pub fn place(root:Str,p:Str,write:Bool)->Res[Str,Str]!fs!env!unsafe!ffi{
+let given=p.replace("\\","/")
+if given.is_empty(){
+return err("refused (path): the path is empty")
+}
+for b in given.bytes(){
+if b<32 or b==127{
+return err("refused (path): a control character in the path")
+}
+}
+let rp=match split_place(root){
+some(x)=>x
+none=>return err("refused (root): the workspace root is not a usable absolute path")
+}
+let win=has_drive(root)or root.starts_with("//")
+let full=if has_drive(given)or given.starts_with("/"){given}else{join(root,given)}
+let fp=match split_place(full){
+some(x)=>x
+none=>return err("refused (root): `{p}` is outside the workspace root (or is a drive-relative or malformed path); give a path inside it")
+}
+if not under(rp,fp,win){
+return err("refused (root): `{p}` is outside the workspace root; the server reaches only the directory it was started in or `--root DIR`")
+}
+var rel:List[Str]=[]
+for i in rp.names.len()..fp.names.len(){
+rel.push(fp.names[i])
+}
+var cur=root
+var prefixes:List[Str]=[]
+for name in rel{
+let why=odd_name(name,win)
+if not why.is_empty(){
+return err("refused (name): `{p}` has {why} in `{name}`")
+}
+if write and trusted(name){
+return err("refused (trust boundary): `{name}` is never written by a tool (it decides what runs with your authority: .git, .claude, .cursor, .vscode, .mcp.json, *.code-workspace, AGENTS.md, CLAUDE.md, siq.toml, siq.lock); edit it yourself")
+}
+cur=join(cur,name)
+prefixes.push(cur)
+}
+if any_link(prefixes){
+return err("refused (link): `{p}` goes through a link (a symbolic link or a junction), which is not followed")
+}
+// A path given in full comes back in full (spelled plainly: `.`, `..` and doubled `/` resolved), so that what a command
+// prints is what was asked for; one given as relative comes back relative to the root, where the child runs.
+var text=if rel.is_empty(){"."}else{rel.join("/")}
+if has_drive(given)or given.starts_with("/"){
+let head=if has_drive(given){given.byte_slice(0,2)}else if given.starts_with("//"){"/"}else{""}
+text="{head}/{fp.names.join("/")}"
+}
+let is_dir=match fs.metadata(cur){
+ok(m)=>m.is_dir
+err(_)=>false
+}
+if is_dir and link_inside(cur){
+return err("refused (link): the package directory `{p}` has a link inside it, which is not followed")
+}
+if text.starts_with("-"){
+text="./{text}"
+}
+ok(text)
+}

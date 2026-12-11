@@ -35,3 +35,10 @@ fn main() {
 - Effects are in signatures: `fn f() -> Str !fs !net`; a caller needs the effects of what it calls, `main` needs none. `siq api` shows them.
 - Your own types need `@derive(Eq, Show)` (or `Ord`, `Hash`, `Json`, `Clone`) above the `struct` or `enum` for `==`, interpolation, `Map` keys, even inside a `Res` or `List` (`E0428`; the fix adds the line).
 - A function named `print` replaces the built-in in the whole file (no overloading): call yours `render` or `to_json`. `xs.remove(i)` gives back the removed element; `proc.run(program, args)` gives the exit status and nothing it printed.
+
+## Using the compiler as an MCP server (`siq mcp`)
+
+- Register it in the client (`"command": "siq", "args": ["mcp"]`). The server works in the directory it was started in, its **root**; `--root DIR` names another. `path`, `target`, `output` and the file of a `position` must be inside it: an absolute path elsewhere, `..` out of it, a path through a link or a junction (also one inside a package directory), a UNC or device name, and on Windows a spelling such as `NAME~1`, `NUL` or `x.sq::$DATA` are refused with `refused (RULE): ...` (the rules: `root`, `link`, `name`, `path`, `argument`). A relative path means relative to the root.
+- `fix` and `fmt` with `path` and `build` with `output` never write `.git`, `.claude`, `.cursor`, `.vscode`, `.mcp.json`, `*.code-workspace`, `AGENTS.md`, `CLAUDE.md`, `siq.toml` or `siq.lock` (any case, any depth): the answer is `refused (trust boundary)`; edit those yourself. Reading them is allowed.
+- `run` and `test` still execute the program with the authority of the user who started the server; the root confines what the tools open, not what a program does. An argument of `run` with a line break (on Windows also `"` or `%`) is refused.
+- `siq mcp --http PORT` listens on 127.0.0.1. `--host HOST` for any address that is not this machine's needs `--token TOKEN` (16 bytes or more; or `SIQ_MCP_TOKEN`), and then every request must carry `Authorization: Bearer TOKEN` (401 otherwise); without one the server does not start.

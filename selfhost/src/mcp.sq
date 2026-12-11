@@ -28,6 +28,7 @@ use std.time
 use pkg.explain
 use pkg.lsp
 use pkg.proc
+use pkg.reach
 use pkg.spawn
 use pkg.toolcli
 use pkg.topics
@@ -41,7 +42,7 @@ const DEFAULT_CHARS=8000
 // The time a `run` or `test` may take before it is killed, unless `timeout_secs` says otherwise, and the most it may ask.
 const DEFAULT_SECS=120
 const MAX_SECS=3600
-const INSTRUCTIONS="Siqod compiler tools. Start with `topic` (the language core in about 1,300 tokens; the prompt `start-task` puts it in front of your task), write the program, run `check` (one line per finding with its fix) and `fix`, then `run` and `test`. `explain` takes a diagnostic code; `api` and `ctx` show a library module or a symbol without bodies. The topic sheets (and the corpus of verified programs, when the server finds it) are also resources: `siq://topic/NAME`. Long output is cut: pass the `offset` the text names to continue."
+const INSTRUCTIONS="Siqod compiler tools. Start with `topic` (the language core in about 1,300 tokens; the prompt `start-task` puts it in front of your task), write the program, run `check` (one line per finding with its fix) and `fix`, then `run` and `test`. `explain` takes a diagnostic code; `api` and `ctx` show a library module or a symbol without bodies. The topic sheets (and the corpus of verified programs, when the server finds it) are also resources: `siq://topic/NAME`. Long output is cut: pass the `offset` the text names to continue. Paths stay inside the workspace root."
 // ---------------------------------------------------------------- JSON helpers
 fn text(x:Str)->json.Value{
 json.Value.Text(x)
@@ -132,6 +133,21 @@ if windows(){
 "\"{s.replace("\\","\\\\").replace("\"","\\\"").replace("$","\\$").replace("`","\\`")}\""
 }
 }
+// Why `s` cannot be handed to the system's shell inside double quotes, or "": a line break or NUL ends or splits the
+// command line, and on Windows a `"` closes the quote for `cmd` (which does not read `\"` as an escape) and `%` expands
+// a variable, so `x" & calc & "` would run a second command (found with `run` and `args`).
+fn hostile(s:Str)->Str!env{
+let win=windows()
+for b in s.bytes(){
+if b==0 or b==10 or b==13{
+return "a line break or NUL byte"
+}
+if win and(b==34 or b==37){
+return "a `\"` or `%`, which the Windows command shell would read as part of the command"
+}
+}
+""
+}
 fn temp_dir()->Str!env{
 for name in if windows(){["TEMP","TMP","TMPDIR"]}else{["TMPDIR","TEMP","TMP"]}{
 match env.get(name){
@@ -152,6 +168,12 @@ base:Str
 // The directory of the corpus of verified programs, or empty when there is none to offer.
 corpus:Str
 n:Int
+// The workspace root (absolute, `/`, no trailing `/`): `path`, `output` and the files `fix` and `fmt` rewrite stay below it.
+root:Str
+// The directory a child starts in when it is not the one the server runs in (`--root DIR`), else empty.
+work:Str
+// The bearer token an HTTP request must carry, or empty.
+token:Str
 }
 /// What a child process did: its exit status and what it wrote to standard output and standard error.
 struct Ran{
@@ -182,7 +204,14 @@ err(_)=>temp_dir()
 }
 // Run `exe ARGS` (in `dir` when given) with its two streams in files, waiting at most `secs` seconds (0: for ever);
 // the files are read and removed.
-fn launch(c:Cx,args:List[Str],dir:Str,secs:Int)->Ran!fs!env!unsafe!ffi{
+fn launch(c:Cx,args:List[Str],where_:Str,secs:Int)->Ran!fs!env!unsafe!ffi{
+for a in args{
+let why=hostile(a)
+if not why.is_empty(){
+return Ran{status:2,out:"",errs:"refused (argument): {why}",cut:0}
+}
+}
+let dir=if where_.is_empty(){c.work}else{where_}
 let out_file=temp_name(c.base,c.n,"out")
 let err_file=temp_name(c.base,c.n,"err")
 var parts=[quoted(c.exe)]
@@ -343,8 +372,9 @@ let lines=r.out.split("\n").map(|l|without_time(l))
 report(Ran{status:r.status,out:lines.join("\n"),errs:r.errs,cut:r.cut})
 }
 // A program given as text lives in a directory of its own as `main.sq`, so diagnostics name `main.sq`; `work` gets
-// the directory to run in (empty for a path) and the file.
-fn with_source[e](c:Cx,a:json.Value,work:|Str,Str|->Answer!e)->Answer!e!fs!env{
+// the directory to run in (empty for a path) and the file. A `path` is checked by `reach.place` first (`write`: the tool
+// rewrites it) and `work` gets it as relative to the root.
+fn with_source[e](c:Cx,a:json.Value,write:Bool,work:|Str,Str|->Answer!e)->Answer!e!fs!env!unsafe!ffi{
 match str_at(a,"source"){
 some(src)=>{
 let dir=temp_name(c.base,c.n,"src")
@@ -363,16 +393,40 @@ let _d=fs.remove(dir)
 answer
 }
 none=>match str_at(a,"path"){
-some(p)=>work("",p)
+some(p)=>match reach.place(c.root,p,write){
+ok(rel)=>work("",rel)
+err(why)=>bad(why)
+}
 none=>bad("give `path` (a file or package) or `source` (program text)")
 }
+}
+}
+// A word given to a tool that goes to the command line (a symbol, a code, a target): it must not read as an option.
+fn word(what:Str,v:Str)->Opt[Str]{
+if v.starts_with("-"){
+some("refused (argument): `{what}` must not start with `-`")
+}else{
+none
+}
+}
+// The position `file.sq:line:col` of `query type` with the file checked and given relative to the root.
+fn position_place(c:Cx,pos:Str)->Res[Str,Str]!fs{
+let parts=pos.split(":")
+let n=parts.len()
+if n>=3 and parts[n-1].parse_int().is_some()and parts[n-2].parse_int().is_some(){
+match reach.place(c.root,parts.take(n-2).join(":"),false){
+ok(rel)=>ok("{rel}:{parts[n-2]}:{parts[n-1]}")
+err(why)=>err(why)
+}
+}else{
+err("`query` of kind `type` needs `position` as `file.sq:line:col`")
 }
 }
 fn call(c:Cx,name:Str,a:json.Value)->Answer!fs!env!net!unsafe!ffi{
 if name=="check"{
 let format=str_at(a,"format").unwrap_or("brief")
 let flag=if format=="json"{"--json"}else if format=="human"{""}else{"--brief"}
-with_source(c,a,|dir,file|{
+with_source(c,a,false,|dir,file|{
 var args=["check"]
 if not flag.is_empty(){
 args.push(flag)
@@ -383,7 +437,7 @@ front_answer(r,report(r))
 })
 }else if name=="fix"{
 let all=bool_at(a,"all").unwrap_or(false)
-with_source(c,a,|dir,file|{
+with_source(c,a,true,|dir,file|{
 let inplace=dir.is_empty()
 var args=["fix"]
 if all{
@@ -403,41 +457,66 @@ front_answer(r,joined(r.out,r.errs))
 })
 }else if name=="ctx"{
 match(str_at(a,"path"),str_at(a,"symbol")){
-(some(p),some(s))=>shown_by(front(c,["ctx",p,s],""))
+(some(p),some(s))=>match(reach.place(c.root,p,false),word("symbol",s)){
+(ok(rel),none)=>shown_by(front(c,["ctx",rel,s],""))
+(err(why),_)=>bad(why)
+(_,some(why))=>bad(why)
+}
 _=>bad("`ctx` needs `path` and `symbol`")
 }
 }else if name=="api"{
 match str_at(a,"target"){
-some(t)=>shown_by(front(c,["api",t],""))
+some(t)=>if t.starts_with("std."){
+match word("target",t){
+some(why)=>bad(why)
+none=>shown_by(front(c,["api",t],""))
+}
+}else{
+match reach.place(c.root,t,false){
+ok(rel)=>shown_by(front(c,["api",rel],""))
+err(why)=>bad(why)
+}
+}
 none=>bad("`api` needs `target` (a path or `std.NAME`)")
 }
 }else if name=="query"{
 let kind=str_at(a,"kind").unwrap_or("")
 if kind=="type"{
 match str_at(a,"position"){
-some(p)=>shown_by(front(c,["query","type",p],""))
+some(p)=>match position_place(c,p){
+ok(rel)=>shown_by(front(c,["query","type",rel],""))
+err(why)=>bad(why)
+}
 none=>bad("`query` of kind `type` needs `position` (`file.sq:line:col`)")
 }
 }else if kind=="callers"{
 match(str_at(a,"path"),str_at(a,"function")){
-(some(p),some(f))=>shown_by(front(c,["query","callers",p,f],""))
+(some(p),some(f))=>match(reach.place(c.root,p,false),word("function",f)){
+(ok(rel),none)=>shown_by(front(c,["query","callers",rel,f],""))
+(err(why),_)=>bad(why)
+(_,some(why))=>bad(why)
+}
 _=>bad("`query` of kind `callers` needs `path` and `function`")
 }
 }else{
 bad("`query` needs `kind`: `type` or `callers`")
 }
 }else if name=="explain"{
-let args=match str_at(a,"code"){
-some(code)=>["explain",code]
-none=>["explain"]
+match str_at(a,"code"){
+some(code)=>match word("code",code){
+some(why)=>bad(why)
+none=>shown_by(front(c,["explain",code],""))
 }
-shown_by(front(c,args,""))
+none=>shown_by(front(c,["explain"],""))
+}
 }else if name=="topic"{
-let args=match str_at(a,"name"){
-some(t)=>["topic",t]
-none=>["topic"]
+match str_at(a,"name"){
+some(t)=>match word("name",t){
+some(why)=>bad(why)
+none=>shown_by(front(c,["topic",t],""))
 }
-shown_by(front(c,args,""))
+none=>shown_by(front(c,["topic"],""))
+}
 }else if name=="run"{
 var extra:List[Str]=[]
 match a.get("args"){
@@ -448,7 +527,13 @@ extra.push(item.as_text().unwrap_or(""))
 }
 none=>{}
 }
-with_source(c,a,|dir,file|{
+for x in extra{
+let why=hostile(x)
+if not why.is_empty(){
+return bad("refused (argument): an argument of `args` has {why}")
+}
+}
+with_source(c,a,false,|dir,file|{
 var args=["run",file]
 if not extra.is_empty(){
 args.push("--")
@@ -460,11 +545,11 @@ good(report(launch(c,args,dir,limit(a))))
 })
 }else if name=="test"{
 let cov=bool_at(a,"coverage").unwrap_or(false)
-with_source(c,a,|dir,file|good(test_report(launch(c,if cov{["test",file,"--coverage"]}else{["test",file]},dir,limit(a)))))
+with_source(c,a,false,|dir,file|good(test_report(launch(c,if cov{["test",file,"--coverage"]}else{["test",file]},dir,limit(a)))))
 }else if name=="fmt"{
 let check=bool_at(a,"check").unwrap_or(false)
 let given=str_at(a,"source").is_some()
-with_source(c,a,|dir,file|{
+with_source(c,a,not check,|dir,file|{
 var args=["fmt"]
 if check{
 args.push("--check")
@@ -480,9 +565,17 @@ good(report(r))
 }else if name=="build"{
 match str_at(a,"path"){
 some(p)=>{
-var args=["build",p]
+let rel=match reach.place(c.root,p,false){
+ok(r)=>r
+err(why)=>return bad(why)
+}
+var args=["build",rel]
 match str_at(a,"target"){
 some(t)=>{
+match word("target",t){
+some(why)=>return bad(why)
+none=>{}
+}
 args.push("--target")
 args.push(t)
 }
@@ -490,8 +583,13 @@ none=>{}
 }
 match str_at(a,"output"){
 some(o)=>{
+match reach.place(c.root,o,true){
+ok(out_rel)=>{
 args.push("-o")
-args.push(o)
+args.push(out_rel)
+}
+err(why)=>return bad(why)
+}
 }
 none=>{}
 }
@@ -779,7 +877,48 @@ host=="localhost"or host=="127.0.0.1"or host=="[::1]"
 fn no_body(status:Int,headers:List[(Str,Str)])->http.Response{
 http.Response{status:status,headers:headers,body:"".to_bytes()}
 }
+// Whether `a` and `b` are the same text, looking at every byte of the longer one however early they differ.
+fn same_text(a:Str,b:Str)->Bool{
+var diff=if a.byte_len()==b.byte_len(){0}else{1}
+let n=if a.byte_len()<b.byte_len(){a.byte_len()}else{b.byte_len()}
+for i in 0..n{
+diff=diff|(a.byte_at(i)^b.byte_at(i))
+}
+diff==0
+}
+// Whether the request carries `Authorization: Bearer TOKEN`.
+fn has_token(req:http.Request,token:Str)->Bool{
+match header_of(req,"authorization"){
+some(h)=>h.byte_len()>7 and h.byte_slice(0,7).lower()=="bearer " and same_text(h.byte_slice(7,h.byte_len()).trim(),token)
+none=>false
+}
+}
+// Whether `host` is the loopback of this machine: `localhost`, an IPv4 address of 127.0.0.0/8, or `::1`.
+fn loopback(host:Str)->Bool{
+let h=host.lower()
+if h=="localhost" or h=="::1" or h=="[::1]"{
+return true
+}
+let parts=h.split(".")
+if parts.len()!=4 or parts[0]!="127"{
+return false
+}
+for part in parts{
+match part.parse_int(){
+some(n)=>{
+if n<0 or n>255 or part.byte_len()>3{
+return false
+}
+}
+none=>return false
+}
+}
+true
+}
 fn answer_http(c:Cx,req:http.Request)->http.Response!fs!env!net!unsafe!ffi{
+if not c.token.is_empty()and not has_token(req,c.token){
+return no_body(401,[("WWW-Authenticate","Bearer")])
+}
 match header_of(req,"origin"){
 some(o)=>{
 if not local_origin(o){
@@ -826,7 +965,7 @@ return no_body(202,[])
 let text_out=if batch{"[{replies.join(",")}]"}else{replies[0]}
 http.reply_bytes(200,"application/json",text_out.to_bytes())
 }
-fn serve_http(exe:Str,corpus:Str,base:Str,host:Str,port:Int)!fs!env!io!net!unsafe!ffi!async{
+fn serve_http(exe:Str,corpus:Str,base:Str,root:Str,work:Str,token:Str,host:Str,port:Int)!fs!env!io!net!unsafe!ffi!async{
 let server=match http.listen(host,port){
 ok(sv)=>sv
 err(_)=>{
@@ -842,7 +981,7 @@ io.eprint("siq mcp: Streamable HTTP at http://{host}:{server.port()}/mcp")
 // thread until the child ends. (A pool of threads would let two calls run together on Windows, but the thread that
 // waits for sockets also takes tasks, so on Linux a call that blocks it still holds up the rest: not worth the unevenness.)
 let calls:Atomic[Int]=Atomic.new(0)
-let _stopped=server.serve(|req|answer_http(Cx{exe:exe,base:base,corpus:corpus,n:calls.add(1)+1},req))
+let _stopped=server.serve(|req|answer_http(Cx{exe:exe,base:base,corpus:corpus,n:calls.add(1)+1,root:root,work:work,token:token},req))
 }
 // One line of input, without its line break; `none` at the end of the input.
 fn read_message()->Opt[Str]!unsafe!ffi{
@@ -867,14 +1006,48 @@ let _gone=bytes.pop()
 }
 some(lsp.text_of(bytes))
 }
-/// `mcp [--exe PATH] [--corpus DIR] [--http PORT [--host HOST]]`: serve until the end of the input (standard input and
-/// output), or over HTTP.
+// The absolute path of `given` (the working directory when empty) as the shell resolves it, with `/` and no trailing
+// `/`, or "" when there is no such directory. The shell prints it (`cd` on Windows, `pwd -P` elsewhere, links resolved).
+fn resolve_root(base:Str,given:Str)->Str!fs!env!unsafe!ffi{
+let out_file=temp_name(base,0,"root")
+let go=if given.is_empty(){""}else{"cd {if windows() { "/d " } else { "" }}{quoted(given)} && "}
+let command="{go}{if windows() { "cd" } else { "pwd -P" }} > {quoted(out_file)}"
+let ended=spawn.run(base,0,command,60)
+let found=fs.read_text(out_file).unwrap_or("")
+let _gone=fs.remove(out_file)
+if ended.status!=0 or ended.timed_out{
+return ""
+}
+var path=found.replace("\r","").replace("\n","").trim().replace("\\","/")
+while path.byte_len()>1 and path.ends_with("/") and not(path.byte_len()==3 and path.byte_at(1)==58){
+path=path.byte_slice(0,path.byte_len()-1)
+}
+if path.byte_len()>=2 and path.byte_at(1)==58{
+path="{path.byte_slice(0,1).upper()}{path.byte_slice(1,path.byte_len())}"
+}
+if path.byte_len()==2 and path.byte_at(1)==58{
+path="{path}/"
+}
+path
+}
+/// `mcp [--exe PATH] [--corpus DIR] [--root DIR] [--http PORT [--host HOST] [--token TOKEN]]`: serve until the end of
+/// the input (standard input and output), or over HTTP. Paths stay below the root (the directory the server runs in, or
+/// `--root`); an HTTP server on an address other than this machine's needs a token of 16 bytes or more (`--token` or
+/// `SIQ_MCP_TOKEN`) and every request must carry it as `Authorization: Bearer TOKEN`.
 pub fn cli(args:List[Str])!fs!env!io!time!net!unsafe!ffi!async{
 var exe=env.get("SIQ_EXE").unwrap_or("siq")
 var corpus=env.get("SIQ_CORPUS").unwrap_or("")
 var http_port=-1
 var host="127.0.0.1"
+var given_root=""
+var token=env.get("SIQ_MCP_TOKEN").unwrap_or("")
 for k in 0..args.len(){
+if args[k]=="--root"and k+1<args.len(){
+given_root=args[k+1]
+}
+if args[k]=="--token"and k+1<args.len(){
+token=args[k+1]
+}
 if args[k]=="--http"and k+1<args.len(){
 http_port=args[k+1].parse_int().unwrap_or(-1)
 }
@@ -893,9 +1066,27 @@ if corpus.is_empty()and fs.exists("corpus/INDEX.md"){
 corpus="corpus"
 }
 corpus=corpus.replace("\\","/")
+if http_port>=0 and not loopback(host)and token.is_empty(){
+io.eprint("error: --host {host} is not this machine, and an HTTP server there needs `--token TOKEN` (16 bytes or more; or SIQ_MCP_TOKEN): every request must then carry `Authorization: Bearer TOKEN`")
+proc.quit(2)
+return
+}
+if not token.is_empty()and token.byte_len()<16{
+io.eprint("error: the token is shorter than 16 bytes")
+proc.quit(2)
+return
+}
 let base=make_base()
+let root=resolve_root(base,given_root)
+if root.is_empty(){
+io.eprint("error: cannot resolve the root directory `{given_root}`")
+let _gone=fs.remove(base)
+proc.quit(2)
+return
+}
+let work=if given_root.is_empty(){""}else{root}
 if http_port>=0{
-serve_http(exe,corpus,base,host,http_port)
+serve_http(exe,corpus,base,root,work,token,host,http_port)
 return
 }
 var n=0
@@ -912,7 +1103,7 @@ if line.trim().is_empty(){
 continue
 }
 n+=1
-match handle(Cx{exe:exe,base:base,corpus:corpus,n:n},line){
+match handle(Cx{exe:exe,base:base,corpus:corpus,n:n,root:root,work:work,token:""},line){
 some(reply)=>lsp.write_text("{reply}\n")
 none=>{}
 }
