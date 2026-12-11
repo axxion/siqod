@@ -179,3 +179,38 @@ fn a_re_exported_module_cannot_be_run() {
     }
     done(&pkg);
 }
+
+fn write_package(dir: &Path, name: &str, deps: &str, lib: &str) {
+    let d = dir.join(name);
+    std::fs::create_dir_all(d.join("src")).unwrap();
+    std::fs::write(d.join("siq.toml"), format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nedition = \"2027\"\n{deps}")).unwrap();
+    std::fs::write(d.join("src/lib.sq"), lib).unwrap();
+}
+
+/// 9.113: a package reached through two parents is held to what BOTH grant it. `left` grants `shared` the console, `right`
+/// grants it nothing; `shared` prints. The old rule joined the grants of the parents (union), so the print was allowed because
+/// `left` allowed it, whatever `right` meant. The meet (what both grant, `io` covering `fs`) refuses it.
+#[test]
+fn a_package_reached_through_two_parents_gets_what_both_grant() {
+    let dir = common::tmp_base().join(format!("siqod-ceiling-diamond-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    write_package(&dir, "shared", "", "pub fn hi() !stdio {\n    print(\"hi\")\n}\n");
+    write_package(&dir, "left", "\n[deps]\nshared = { path = \"../shared\", caps = [\"stdio\"] }\n", "use shared\n\npub fn go() !stdio {\n    shared.hi()\n}\n");
+    write_package(&dir, "right", "\n[deps]\nshared = { path = \"../shared\" }\n", "use shared\n\npub fn quiet() -> Int {\n    1\n}\n");
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    let both = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[deps]\nleft = { path = \"../left\", caps = [\"stdio\"] }\nright = { path = \"../right\" }\n";
+    std::fs::write(app.join("siq.toml"), both).unwrap();
+    std::fs::write(app.join("src/main.sq"), "use left\nuse right\n\npub fn main() !stdio {\n    left.go()\n    let _q = right.quiet()\n}\n").unwrap();
+    let out = siq(&app, &["check"]);
+    let err = text(&out.stderr);
+    assert!(!out.status.success() && err.contains("E0214") && err.contains("package `shared` is not granted the capability `stdio`"), "{err}");
+    // Both parents grant it: it builds and runs (`right` grants the whole group `io`, which covers `stdio`).
+    let granted = both.replace("right = { path = \"../right\" }", "right = { path = \"../right\", caps = [\"io\"] }");
+    std::fs::write(app.join("siq.toml"), granted).unwrap();
+    write_package(&dir, "right", "\n[deps]\nshared = { path = \"../shared\", caps = [\"io\"] }\n", "use shared\n\npub fn quiet() -> Int {\n    1\n}\n");
+    let out = siq(&app, &["run"]);
+    assert!(out.status.success() && text(&out.stdout) == "hi\n", "{}{}", text(&out.stdout), text(&out.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
