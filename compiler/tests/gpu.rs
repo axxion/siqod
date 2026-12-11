@@ -697,6 +697,168 @@ fn the_validator_knows_atomics() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// C39: bit operators and float bits in a shader. `ops` of `src/bitops.sq` (`& | ^ ~ << >>` of `Int`, `I32` and `U32`, `wrap_*`, unsigned `/ % < >=`, `bits()`, `F32.from_bits`) gives, on the
+/// CPU and as the stage on `gpu.soft`, the 1,312 words of an independent model in Python (`tools/golden_bits.py`); `tests/vulkan` compares the module on a device.
+#[test]
+fn bit_operators_and_float_bits_give_the_words_of_the_model_on_the_cpu_and_the_soft_device() {
+    run_tests("src/bitops_tests.sq", "gpu-bitops");
+}
+
+/// C39: the validator knows the new instructions (shifts, bitwise operations, `OpNot`, `OpBitcast`, the unsigned division and comparisons and the unsigned conversions): damaged copies of the
+/// module `bitops` are refused, each for its own reason (and by `spirv-val` too where it is installed).
+#[test]
+fn the_validator_knows_bit_operations_and_conversions() {
+    let dir = common::scratch("gpu-spirv-bits");
+    std::fs::create_dir_all(&dir).unwrap();
+    let gold = common::root().join("compiler/tests/gpu/spirv");
+    let tool = std::env::var("SPIRV_VAL").unwrap_or_else(|_| "spirv-val".to_string());
+    let have_tool = Command::new(&tool).arg("--version").output().is_ok_and(|o| o.status.success());
+    let refuse = |name: &str, w: &[u32], want: &str| {
+        let (status, text) = validate(&dir, name, &bytes_of(w));
+        assert!(status != 0 && text.contains(want), "{name}: expected `{want}`, got status {status}: {text}");
+        if have_tool {
+            let o = Command::new(&tool).arg("--target-env").arg("vulkan1.1").arg(dir.join(name)).output().unwrap();
+            assert!(!o.status.success(), "{name}: spirv-val accepts what the validator refuses");
+        }
+    };
+    let h = words_of(&std::fs::read(gold.join("gpu_tests.bitops.bitops.spv")).unwrap());
+    let (s, text) = validate(&dir, "ok.spv", &bytes_of(&h));
+    assert_eq!(s, 0, "{text}");
+    let hi = instructions(&h);
+    let first = |op: u32| *hi.iter().find(|i| i.1 == op).unwrap_or_else(|| panic!("the module has no instruction {op}"));
+    for op in [109, 112, 124, 134, 137, 176, 174, 194, 195, 196, 197, 198, 199, 200] {
+        first(op);
+    }
+    let float_t = hi.iter().find(|i| i.1 == 22).map(|i| h[i.0 + 1]).unwrap();
+    let int_t = hi.iter().find(|i| i.1 == 21 && h[i.0 + 3] == 1).map(|i| h[i.0 + 1]).unwrap();
+    let a_float = h[first(111).0 + 2];
+    // A bitwise operation whose result is a float, or one of whose operands is.
+    let and = first(199).0;
+    let mut m = h.clone();
+    m[and + 1] = float_t;
+    refuse("and_float_result.spv", &m, "is not on integers of its result type");
+    let mut m = h.clone();
+    m[and + 4] = a_float;
+    refuse("and_float_operand.spv", &m, "is not on integers of its result type");
+    // A shift of a float.
+    let shl = first(196).0;
+    let mut m = h.clone();
+    m[shl + 3] = a_float;
+    refuse("shift_float.spv", &m, "is not on integers of its result type");
+    // `OpNot` of a float, and with a float result.
+    let not = first(200).0;
+    let mut m = h.clone();
+    m[not + 3] = a_float;
+    refuse("not_float_operand.spv", &m, "is not on an integer of its result type");
+    let mut m = h.clone();
+    m[not + 1] = float_t;
+    refuse("not_float_result.spv", &m, "is not on an integer of its result type");
+    // `OpConvertUToF` with an integer result, `OpConvertFToU` with a float result.
+    let utof = first(112).0;
+    let mut m = h.clone();
+    m[utof + 1] = int_t;
+    refuse("utof_int_result.spv", &m, "is not from an integer to a float");
+    let ftou = first(109).0;
+    let mut m = h.clone();
+    m[ftou + 1] = float_t;
+    refuse("ftou_float_result.spv", &m, "is not from a float to an integer");
+    // `OpBitcast` of a `Bool`, the result of the first unsigned comparison.
+    let ult = h[first(176).0 + 2];
+    let cast = first(124).0;
+    let mut m = h.clone();
+    m[cast + 3] = ult;
+    refuse("bitcast_bool.spv", &m, "is not between a float and an integer, or two integers");
+    // The unsigned division and remainder work on `u32` words (a result type that is `u32`): an operand that is a float is refused.
+    let udiv = first(134).0;
+    let mut m = h.clone();
+    m[udiv + 3] = a_float;
+    refuse("udiv_float_operand.spv", &m, "not of its result type");
+    let umod = first(137).0;
+    let mut m = h.clone();
+    m[umod + 4] = a_float;
+    refuse("umod_float_operand.spv", &m, "not of its result type");
+    // An unsigned comparison of two operands of different types.
+    let mut m = h.clone();
+    m[first(174).0 + 4] = a_float;
+    refuse("uge_mixed.spv", &m, "operands of the comparison");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// C39: what a shader's bit operators do not do is said by the compiler: a constant shift count outside 0 to 31 is `E0499` (a shader shifts 32-bit words), a count that is a value is masked with 31,
+/// `~` and the forms `x.bits()`, `F32.from_bits(n)`, `wrap_add`, `wrap_sub` and `wrap_mul` are accepted.
+#[test]
+fn a_constant_shift_count_outside_the_word_is_refused_and_the_other_forms_compile() {
+    let dir = package("gpu-bit-forms");
+    let head = "struct CIn {
+    @builtin(global_invocation_id) gid: (Int, Int, Int)
+}
+";
+    let shader = |tag: &str, body: &str| -> (i32, String) {
+        let file = format!("src/{tag}.sq");
+        std::fs::write(dir.join(&file), format!("{head}{body}")).unwrap();
+        let o = common::siq_in(&dir, &["shader", &file]);
+        (o.status, format!("{}{}", o.stdout, o.stderr))
+    };
+    let stage = |expr: &str| format!("@shader(compute, 8, 1, 1)\nfn k(i: CIn, @group(0) @binding(0) mut o: gpu.Storage[Int]) {{\n    let n = o.items[0]\n    o.items[i.gid.0] = {expr}\n}}\n");
+    for (tag, expr) in [("sh32", "1 << 32"), ("shneg", "n >> -1"), ("sh40u", "(n.to[U32]() << 40).to[Int]()")] {
+        let (s, t) = shader(tag, &stage(expr));
+        assert!(s != 0 && t.contains("E0499") && t.contains("outside 0 to 31"), "{tag}: {t}");
+    }
+    for (tag, expr) in [
+        ("sh31", "(1 << 31) | (n >> 31)"),
+        ("shvar", "(n << (n & 31)) ^ ~n"),
+        ("bitsf", "F32.from_bits(n).bits()"),
+        ("wraps", "n.to[U32]().wrap_mul(2654435761).wrap_add(3).wrap_sub(1).to[Int]()"),
+    ] {
+        let (s, t) = shader(tag, &stage(expr));
+        assert_eq!(s, 0, "{tag}: {t}");
+        assert!(t.contains(" compute "), "{tag}: {t}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// C42: `siq shader` says when there is nothing to write. A module with entry points that `main` does not reach gives `0 entry points (module ... is not reachable from main)`, a program with no entry
+/// point at all says so, both on stderr with status 1; once the module is reached the command writes it and says nothing.
+#[test]
+fn siq_shader_says_when_it_finds_no_entry_point() {
+    let dir = common::scratch("gpu-no-entry");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("siq.toml"), "[package]\nname = \"noentry\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(dir.join("src/main.sq"), "fn main() {\n}\n").unwrap();
+    std::fs::write(
+        dir.join("src/fx.sq"),
+        "@shader(fragment)\nfn fs(f: gpu.FragIn, b: gpu.Binds) -> gpu.FragOut {\n    gpu.color(gpu.v4(1.0, 0.0, 0.0, 1.0))\n}\n",
+    )
+    .unwrap();
+    let o = common::siq_in(&dir, &["shader"]);
+    assert_eq!((o.status, o.stdout.as_str()), (1, ""), "{}", o.stderr);
+    assert!(o.stderr.contains("error: 0 entry points (module src/fx.sq is not reachable from main"), "{}", o.stderr);
+    // A second module with an entry point: both are named.
+    std::fs::write(dir.join("src/gx.sq"), "@shader(compute, 8, 1, 1)\nfn k(i: gpu.ComputeIn, b: gpu.Binds) -> List[gpu.Store] {\n    []\n}\n").unwrap();
+    let o = common::siq_in(&dir, &["shader"]);
+    assert_eq!(o.status, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("0 entry points (modules src/fx.sq, src/gx.sq are not reachable from main") || o.stderr.contains("0 entry points (modules src/gx.sq, src/fx.sq are not reachable from main"), "{}", o.stderr);
+    let _ = std::fs::remove_file(dir.join("src/gx.sq"));
+    // Reached from main: the module is written, nothing on stderr, status 0.
+    std::fs::write(dir.join("src/main.sq"), "use pkg.fx\nfn main() {\n}\n").unwrap();
+    let out = dir.join("spv");
+    let o = common::siq_in(&dir, &["shader", "-o", &out.to_string_lossy()]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains("noentry.fx.fs fragment "), "{}", o.stdout);
+    assert!(out.join("noentry.fx.fs.spv").exists());
+    // No entry point anywhere (a helper is not one): the program is named, not a module.
+    std::fs::write(dir.join("src/fx.sq"), "@shader\nfn half(x: F32) -> F32 {\n    x * 0.5\n}\n").unwrap();
+    let o = common::siq_in(&dir, &["shader"]);
+    assert_eq!((o.status, o.stdout.as_str()), (1, ""), "{}", o.stderr);
+    assert!(o.stderr.contains("error: 0 entry points (the program has no `@shader(vertex)`"), "{}", o.stderr);
+    // A single file that is no package.
+    let single = common::scratch("gpu-no-entry-file");
+    std::fs::write(single.join("a.sq"), "fn main() {\n}\n").unwrap();
+    let o = common::siq_in(&single, &["shader", "a.sq"]);
+    assert_eq!((o.status, o.stdout.as_str()), (1, ""), "{}", o.stderr);
+    assert!(o.stderr.contains("error: 0 entry points (the program has no"), "{}", o.stderr);
+}
+
 /// 5.9g2d2: the blocks of `gpu.Uniform[T]` and `gpu.Storage[T]` (std140 and std430 layouts, access chains into structs) are checked by the validator: damaged copies of
 /// the typed vertex module (a uniform block of five members and a storage block of structs) are refused, each for its reason, and the intact module passes.
 #[test]

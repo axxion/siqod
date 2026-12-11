@@ -1,6 +1,6 @@
 # Topic: shader
 
-The shader subset of `std.gpu` (G2 of `docs/gpu-design.md`, task 5.9g2). A shader is an ordinary Siqod function marked `@shader`; `siq check` enforces the subset, each rule with an error code and a fix. Today a pipeline still takes the stages as functions that `gpu.soft` calls (`siq topic gpu`); the shader IR and SPIR-V (`siq shader`) are in, the native path is not, and the compiler refuses what it cannot lower with `E0499`.
+The shader subset of `std.gpu` (G2 of `docs/gpu-design.md`, task 5.9g2). A shader is an ordinary Siqod function marked `@shader`; `siq check` enforces the subset, each rule with an error code and a fix. Today a pipeline still takes the stages as functions that `gpu.soft` calls (`siq topic gpu`); the shader IR and SPIR-V (`siq shader`) are in, the native path is not, and the compiler refuses what it cannot lower with `E0499`. What `siq shader` writes, how loops, `match`, `return` and `discard` are lowered, and how integers and bits behave on the device and on the CPU: `siq topic spirv`.
 
 ```siqod
 @shader
@@ -52,23 +52,6 @@ fn fs(f: gpu.FragIn, b: gpu.Binds) -> gpu.FragOut {
 | E0516 | an atomic (`atomic_add` ...) on a buffer that is no `mut` parameter of a compute stage, or on anything but a parameter named directly | declare it `mut`; call the method on it (`siq topic compute`) |
 
 `siq explain E0491` says more. The corpus (`compiler/tests/gpu/`, 39 golden scenes) is marked `@shader` throughout and passes `siq check`.
-
-## SPIR-V (`siq shader`)
-
-`siq shader [PATH] [-o DIR]` lowers every `@shader(vertex)`, `fragment` and `compute` function (with what it calls, inlined, the library's methods too) to a scalar IR with structured control flow, and writes a SPIR-V 1.3 module for each as `DIR/NAME.spv`; a compute shader's size is `@shader(compute, 8, 1, 1)`. `siq shader --validate FILE.spv` checks a module with the structural validator (ids, types, capabilities, entry points, decorations, blocks, loops and their merge and continue blocks); Khronos' `spirv-val` accepts all 40 goldens (not part of `siq`). Every buffer of `gpu.Binds` is a read-only `StorageBuffer` of floats at its set and binding (written when the shader stores), a texture and a sampler are separate `UniformConstant` variables, `Int` is 32 bits, float operations are `NoContraction`.
-
-## Loops, `match`, `return`, indexes, `discard`
-
-All five are in the subset and lowered; `gpu.soft` runs the same source as plain closures and is the reference.
-- **Loops**: `for i in a..b`, `a..=b` (the bounds are values, read at run time if you like), `while cond`, `break`, `continue`. The header holds a phi for each variable the body changes and tests the condition (and `not broke`); there is one exit, so `break`, `continue` and `return` set flags that guard the rest of the iteration. No unrolling.
-- **`match`** on `Int`, `Bool`, enums without payloads (`Kind.Hard`) and tuples of those: literals, ranges, `a | b`, bindings, `_`, guards; it is a chain of `if`s (no `OpSwitch`). The last arm of a match with no guard is taken without a test, since the match is exhaustive.
-- **`return`** before the end of a function, also inside loops and `match` arms, in helpers (each call has its own flag) and in the entry point: a flag and a value, merged where the function ends.
-- **Indexes**: `xs[i]` of a list or array of literal length with a value `i` is a chain of selects. **Out of range**: `gpu.soft` traps (as any list does), the SPIR-V gives the last element; keep it in range. Writes through places work: `xs[i] = v`, `p.x = v`, `xs[i].y += v` (out of range changes nothing). The index of `f.v[k]`, `v.attrs[k]` stays a literal (an `E0499`: the locations are the pipeline's).
-- **`discard`**: `return gpu.discard()` anywhere, also decided by a value that a loop computed. The fragment is discarded at the end of the stage (`OpKill`: SPIR-V 1.3 has no `OpTerminateInvocation` without an extension). A discarded fragment writes **nothing**, as in WebGPU: no colour, blend, depth or stencil operation, not even a stencil `fail`; the stage runs before the tests of a pipeline with a stencil (`docs/gpu-design.md`, G2).
-- **Fragment depth** (`frag_depth`): `gpu.color_depth(c, d)` and `gpu.colors_depth(cs, d)` give the depth `d` of the fragment; the pipeline needs `frag_depth: true` and a depth state (`GPU044`). SPIR-V: a `BuiltIn FragDepth` output and `DepthReplacing`. Every path that does not discard gives a depth, or none does (a mix is `E0499`). `d` replaces the interpolated depth for the test and the write, which run after the stage (clamping, bias and order: `siq topic gpu`). The pipeline's `frag_depth` must match the stage: with `false` `gpu.soft` ignores a depth that the module's `DepthReplacing` makes a GPU use. It loses early depth rejection.
-- **Uniformity** (not checked): an implicit-level `sample` or `dpdx`/`dpdy` after a per-pixel early `return` or `discard`, or in a divergent `if` or loop, is undefined on a GPU: use `sample_level` or `sample_grad` (`docs/gpu-design.md`, G2).
-
-Left as `E0499`, no module: an index by a value into the varyings or attributes, a `Store` whose group or binding is a value, a loop that changes the length of a list, lists of different lengths on the two sides of an `if` (a `discard` against a colour is fine), the bit operators (`& | ^ ~ << >>`).
 
 ## Typed interface
 

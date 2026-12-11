@@ -98,6 +98,26 @@ pub const AMIN=69
 pub const AMAX=70
 pub const AXCHG=71
 pub const ACMPX=72
+// Bit operations of 32-bit words (C39). `IAND IOR IXOR` and `INOT` are the same for a signed and an unsigned word; `ISHL` shifts left, `ISHR` is the arithmetic shift of a signed word (copies the sign),
+// `IUSHR` the logical one of a `U32`; the count is 0 to 31 (the lowering masks a count that is not a constant). `UDIV UREM ULT ULE UGT UGE` are the `/ % < <= > >=` of a `U32`, `UTOF` and `FTOU` its
+// conversions to and from `F32`. `FBITS` is `OpBitcast` of a float to an integer (`x.bits()`), `IBITSF` the other way (`F32.from_bits(n)`).
+pub const IAND=73
+pub const IOR=74
+pub const IXOR=75
+pub const INOT=76
+pub const ISHL=77
+pub const ISHR=78
+pub const IUSHR=79
+pub const UDIV=80
+pub const UREM=81
+pub const ULT=82
+pub const ULE=83
+pub const UGT=84
+pub const UGE=85
+pub const UTOF=86
+pub const FTOU=87
+pub const FBITS=88
+pub const IBITSF=89
 // The classes of an input: where a value comes from.
 pub const IN_VERTEX=0
 pub const IN_INSTANCE=1
@@ -1724,7 +1744,7 @@ let k=self.kind_of(a)
 match op{
 Neg=>Sh.Leaf(self.op1(if k==KF{FNEG}else{INEG},k,a))
 Not=>Sh.Leaf(self.op1(BNOT,KB,a))
-BitNot=>self.fail(e.span,"`~`")
+BitNot=>if k==KI{Sh.Leaf(self.op1(INOT,KI,a))}else{self.fail(e.span,"`~` of this value")}
 }
 }
 _=>self.fail(e.span,"a unary operator on a vector")
@@ -1935,9 +1955,24 @@ Leaf(a)=>{
 match r{
 Leaf(b)=>{
 let k=self.kind_of(a)
-let o=self.scalar_op(op,k)
+var o=self.scalar_op(op,k)
 if o==0{
 return self.fail(span,"this operator")
+}
+var rb=b
+if k==KI{
+let shift=match op{
+Shl=>true
+Shr=>true
+_=>false
+}
+// A `U32` on either side makes the comparison, the division and the remainder unsigned; a shift is by the type of its left side.
+if self.is_u32(le)or(self.is_u32(re)and not shift){
+o=self.unsigned_op(o)
+}
+if shift{
+rb=self.shift_count(b,span)
+}
 }
 let rk=match op{
 Eq=>KB
@@ -1950,7 +1985,7 @@ Or=>KB
 And=>KB
 _=>k
 }
-return Sh.Leaf(self.op2(o,rk,a,b))
+return Sh.Leaf(self.op2(o,rk,a,rb))
 }
 _=>{}
 }
@@ -2014,6 +2049,57 @@ none=>shown="{shown} and ?"
 }
 self.fail(span,"this operator on {shown}")
 }
+// Is the type of this expression `U32`?
+fn is_u32(self,e:ast.Expr)->Bool{
+match self.ety(e){
+some(TInt(k))=>k==types.IntTy.U32
+_=>false
+}
+}
+// The unsigned form of an integer operation (the same operation when a word and its sign do not matter).
+fn unsigned_op(self,o:Int)->Int{
+if o==IDIV{
+return UDIV
+}
+if o==IREM{
+return UREM
+}
+if o==ILT{
+return ULT
+}
+if o==ILE{
+return ULE
+}
+if o==IGT{
+return UGT
+}
+if o==IGE{
+return UGE
+}
+if o==ISHR{
+return IUSHR
+}
+o
+}
+// The count of a shift is 0 to 31: a constant outside that is refused, any other value is masked with 31, so that every device shifts by the same count (SPIR-V leaves a larger count undefined).
+fn shift_count(mut self,b:Int,span:ast.Span)->Int{
+var known=self.ins[b].op==CI
+var n=self.ins[b].i
+// `-1` is a negation of a literal.
+if self.ins[b].op==INEG and self.ins[self.ins[b].a].op==CI{
+known=true
+n=0-self.ins[self.ins[b].a].i
+}
+if known{
+if n<0 or n>31{
+let _x=self.fail(span,"a shift by a constant count outside 0 to 31 (a shader shifts 32-bit words)")
+return self.ci(0)
+}
+return b
+}
+let m=self.ci(31)
+self.op2(IAND,KI,b,m)
+}
 fn scalar_op(self,op:ast.BinOp,k:Int)->Int{
 if k==KF{
 return match op{
@@ -2037,6 +2123,11 @@ Sub=>ISUB
 Mul=>IMUL
 Div=>IDIV
 Rem=>IREM
+BitAnd=>IAND
+BitOr=>IOR
+BitXor=>IXOR
+Shl=>ISHL
+Shr=>ISHR
 Lt=>ILT
 Le=>ILE
 Gt=>IGT
@@ -2107,6 +2198,24 @@ _=>{}
 }
 _=>{}
 }
+// `F32.from_bits(n)`: the float whose bits are the low 32 bits of `n`.
+match callee.kind{
+Field{base,name}=>{
+if name.name=="from_bits"and args.len()==1{
+match base.kind{
+Ident(tn)=>{
+if tn=="F32"{
+let v=self.expr(args[0].expr)
+let a=self.leaf(v,e.span)
+return Sh.Leaf(self.op1(IBITSF,KF,a))
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
 // A function: `f(..)` or `module.f(..)`.
 let target=self.target_item(callee)
 match target{
@@ -2131,7 +2240,7 @@ var vs:List[Sh]=[]
 for a in args{
 vs.push(self.expr(a.expr))
 }
-return self.method(e,callee,recv,vs,name,args)
+return self.method(e,callee,recv,vs,name,args,self.is_u32(base))
 }
 _=>{}
 }
@@ -2164,7 +2273,7 @@ _=>none
 _=>none
 }
 }
-fn method(mut self,e:ast.Expr,callee:ast.Expr,recv:Sh,vs:List[Sh],name:ast.Ident,args:List[ast.Arg])->Sh{
+fn method(mut self,e:ast.Expr,callee:ast.Expr,recv:Sh,vs:List[Sh],name:ast.Ident,args:List[ast.Arg],ru:Bool)->Sh{
 match self.ck.method_targets.get(key(callee.span.lo,callee.span.hi)){
 some(t)=>{
 match t.origin{
@@ -2180,7 +2289,7 @@ some(m)=>m!="gpu"and stdlink.modules_known().contains(m)
 none=>false
 }
 if std_origin{
-return self.scalar_method(e,recv,vs,name.name)
+return self.scalar_method(e,recv,vs,name.name,ru)
 }
 if lib{
 match im.target{
@@ -2224,9 +2333,9 @@ OTrait(_)=>{}
 }
 none=>{}
 }
-self.scalar_method(e,recv,vs,name.name)
+self.scalar_method(e,recv,vs,name.name,ru)
 }
-fn scalar_method(mut self,e:ast.Expr,recv:Sh,vs:List[Sh],name:Str)->Sh{
+fn scalar_method(mut self,e:ast.Expr,recv:Sh,vs:List[Sh],name:Str,ru:Bool)->Sh{
 if name=="len"{
 match recv{
 Agg(xs)=>return Sh.Leaf(self.ci(xs.len()))
@@ -2235,6 +2344,13 @@ _=>return self.fail(e.span,"the length of this value")
 }
 let a=self.leaf(recv,e.span)
 let k=self.kind_of(a)
+if name=="bits"and k==KF{
+return Sh.Leaf(self.op1(FBITS,KI,a))
+}
+if(name=="wrap_add"or name=="wrap_sub"or name=="wrap_mul")and k==KI and vs.len()==1{
+let b=self.leaf(vs[0],e.span)
+return Sh.Leaf(self.op2(if name=="wrap_add"{IADD}else if name=="wrap_sub"{ISUB}else{IMUL},KI,a,b))
+}
 if name=="sqrt"and k==KF{
 return Sh.Leaf(self.op1(FSQRT,KF,a))
 }
@@ -2258,13 +2374,13 @@ if name=="to"{
 match self.ety(e){
 some(TFloat(_))=>{
 if k==KI{
-return Sh.Leaf(self.op1(ITOF,KF,a))
+return Sh.Leaf(self.op1(if ru{UTOF}else{ITOF},KF,a))
 }
 return Sh.Leaf(a)
 }
-some(TInt(_))=>{
+some(TInt(t))=>{
 if k==KF{
-return Sh.Leaf(self.op1(FTOI,KI,a))
+return Sh.Leaf(self.op1(if t==types.IntTy.U32{FTOU}else{FTOI},KI,a))
 }
 return Sh.Leaf(a)
 }
