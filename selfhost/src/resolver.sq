@@ -388,6 +388,8 @@ item_origin:List[Opt[Str]]
 // variants of an enum: the type paths `module.f` and `Enum.Variant` are E0202.
 item_what:List[Str]
 item_variants:List[List[Str]]
+// The name an import (`use pkg.protocol`, `use std.json as j`) gives its module; "" for an item that is no import.
+item_alias:List[Str]
 current_origin:Opt[Str]
 }
 fn from_std(item:ast.Item)->Bool{
@@ -915,6 +917,49 @@ _=>{}
 }
 out
 }
+// The names under which an imported module of this file exports an item called `name`: `protocol` for `use pkg.protocol` when
+// that module has a `pub` item `Cmd`. A `use` brings in the module, not what is in it, so the item is written `protocol.Cmd`. Every import
+// of the file counts (several files may import one module, and the map of names holds the first of them).
+fn exporters(self,name:Str)->List[Str]{
+var out:List[Str]=[]
+for e in self.std_imports.entries(){
+let i=e.0
+if self.item_alias[i].is_empty()or self.item_origin[i]!=self.current_origin or self.in_std{
+continue
+}
+match self.items.get("{e.1}.{name}"){
+some(Item(j))=>{
+let shown=match self.item_vis[j]{
+Private=>false
+_=>true
+}
+// (a module that is not the root writes the alias qualified by the module: `relay.server.protocol`)
+let alias=plain_name(self.item_alias[i])
+if shown and not out.contains(alias){
+out.push(alias)
+}
+}
+_=>{}
+}
+}
+out
+}
+// The report for an unknown `name` that an imported module exports: the fix (a safe one for a type or a variant when one module exports it, a
+// guess for a function or constant in lower case, which may be a typo of a local) and the note. `code` is the code of the report.
+fn module_export_error(mut self,code:Str,span:ast.Span,msg:Str,name:Str,found:List[Str])->diag.Diag{
+var d=diag.error(code,span.lo,span.hi,msg)
+if found.len()==1{
+if is_upper_byte(name.byte_at(0)){
+d.fix(span.lo,span.hi,"{found[0]}.{name}")
+}else{
+d.guess_fix(span.lo,span.hi,"{found[0]}.{name}")
+}
+d.note("`use` imports the module `{found[0]}`, not the names in it: write `{found[0]}.{name}`")
+}else{
+d.note("several imported modules export `{name}`: write the one you mean in front of it, {found.map(|a|"`{a}.{name}`").join(" or ")}")
+}
+d
+}
 fn lookup_type_name(mut self,name:Str,span:ast.Span){
 if self.is_generic(name)or builtin_types().contains(name){
 return
@@ -939,6 +984,12 @@ cands.push(b)
 }
 for g in self.gen_names{
 cands.push(g)
+}
+let found=self.exporters(name)
+if not found.is_empty(){
+let d=self.module_export_error("E0202",span,"unknown type `{name}`",name,found)
+self.findings.push(d)
+return
 }
 match foreign_type(name){
 some(s)=>{
@@ -1239,11 +1290,23 @@ self.uses.insert(span.lo,Def.Builtin)
 return
 }
 var cands:List[Str]=[]
+// A capital letter starts the name of a type, a variant or a constant: a local or a function in lower case is not what was meant (an
+// import is: `Json` for `json`), the built-in `none` is (`None`).
+let capital=is_upper_byte(name.byte_at(0))
 for n in self.names{
+if not capital{
 cands.push(n.0)
 }
+}
 for k in self.items.keys(){
+var keep=not capital or is_upper_byte(k.byte_at(0))
+match self.items.get(k){
+some(Import(_))=>keep=true
+_=>{}
+}
+if keep{
 cands.push(k)
+}
 }
 for b in builtin_values(){
 cands.push(b)
@@ -1256,7 +1319,11 @@ cands.push(b)
 }
 var d=diag.error("E0200",span.lo,span.hi,"unknown name `{name}`")
 let qv=self.variants.get(name).unwrap_or("")
-if stdlink.modules_known().contains(name)and name!="core"and name!="prelude"{
+let exported=self.exporters(name)
+if not exported.is_empty(){
+// `Cmd.Ping` after `use pkg.protocol`: the module exports the name.
+d=self.module_export_error("E0200",span,"unknown name `{name}`",name,exported)
+}else if stdlink.modules_known().contains(name)and name!="core"and name!="prelude"{
 // A library module used without its `use`.
 d.fix(0,0,"use std.{name}\n")
 d.note("`{name}` is a standard library module: it needs `use std.{name}` at the top of the file")
@@ -1816,6 +1883,17 @@ self.error_suggest("E0209",name.span,"module `{shown}` has no item `{name.name}`
 /// part that is the file itself, in the line format of `siq resolve`.
 /// Resolve the first `nuser` items of the program; the library is trusted, and its names are what
 /// the file's items are bound to.
+fn item_alias_of(i:ast.Item)->Str{
+match i.kind{
+Use(u)=>{
+match u.alias{
+some(a)=>a.name
+none=>u.path[u.path.len()-1].name
+}
+}
+_=>""
+}
+}
 fn item_what_of(i:ast.Item)->Str{
 match i.kind{
 Fn(_)=>"a function"
@@ -1864,6 +1942,7 @@ none=>""
 item_vis:items.map(|i|i.vis),
 item_origin:items.map(|i|i.origin),
 item_what:items.map(|i|item_what_of(i)),
+item_alias:items.map(|i|item_alias_of(i)),
 item_variants:items.map(|i|item_variants_of(i)),
 current_origin:none,
 }

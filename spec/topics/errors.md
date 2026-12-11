@@ -20,7 +20,7 @@ ok(lines[0])
 
 - `?` returns early with the error (in a function returning `Res`) or `none` (returning `Opt`). An `fs.Err` converts automatically into an enum with exactly one variant holding it, like `Io(fs.Err)`.
 - `x.unwrap()`, `x.expect("why")` panic on failure (`!panic` is inferred and never written in a signature); `unwrap_or(d)` does not.
-- `main` may return `Res[(), E]` (`E` has `Show`; every error of the library does: `fs.Err`, `net.Err`, `http.Err`, `json.Err`, `tls.Err`, `png.Err`, `compress.Err`, `template.Err`): an `err(e)` ends the program with `error: {e}` on standard error and status 1. `proc.exit(code)` (`use std.proc`, `!proc`) ends the program at once from anywhere, without releasing what is alive.
+- `main` may return `Res[(), E]` (`E` has `Show`; every error of the library does: `fs.Err`, `net.Err`, `http.Err`, `json.Err`, `tls.Err`, `png.Err`, `compress.Err`, `template.Err`; each also has `e.text()`, one line of text, the same as `"{e}"` unless a sentence says more: `match fs.read_text(p) { err(e) => print(e.text()) ... }`): an `err(e)` ends the program with `error: {e}` on standard error and status 1. `proc.exit(code)` (`use std.proc`, `!proc`) ends the program at once from anywhere, without releasing what is alive.
 - An unused `Res` is an error: handle it, use `?`, or write `let _ = f()`.
 - `Opt`: `unwrap expect unwrap_or is_some is_none ok_or(e) ok_or_else(f) map(f) and_then(f) or_else(f) unwrap_or_else(f) filter(f) is_some_and(f) is_none_or(f) map_or(d,f) map_or_else(g,f) unwrap_or_default() zip(o)`. `Res`: `unwrap expect unwrap_err expect_err unwrap_or is_ok is_err ok() err() map(f) map_err(f) and_then(f) or_else(f) unwrap_or_else(f) is_ok_and(f) is_err_and(f) map_or(d,f) map_or_else(g,f) unwrap_or_default()` (there is no `or` or `and` method: they are keywords; `unwrap_or_default` needs a type with `Default`). The closures may have effects (`!io` ...) and the combinators carry them; `unwrap_or_else` runs its closure only on the failure.
 - A struct of the program is `Json`, `Eq`, `Hash`, `Show`... only when it says so: `@derive(Json)` (E0428 `does not implement` otherwise; `siq fix` writes the derive). A program may name its own struct, enum or function `Ord`, `Show`, `Order`, `Map`, `asm`; `Int`, `Str`, `List` and the names `some none ok err panic` stay reserved (E0201).
@@ -46,6 +46,20 @@ A function lists its effects after its return type: `fn f() -> Int !io !panic`. 
 | `!unsafe` | `unsafe { }` blocks, raw pointers |
 | `!ffi` | calls to `extern` functions |
 | `!ui` | `std.ui` |
+
+What common calls need (a test checks each row against the signatures of the library; a call is often another effect than its name suggests, `task.sleep` is `!async` and `time.sleep` is `!time`; `W0006` names what a function performs instead):
+
+| Calls | Effect |
+|---|---|
+| `print` `io.print` `io.eprint` `io.write` `io.read_line` | `!stdio` |
+| `task.sleep` (waiting in a task) | `!async` |
+| `time.now` `time.elapsed` `time.unix_millis` `time.sleep` | `!time` |
+| `fs.read_text` `fs.write_text` `fs.exists` | `!fs` |
+| `net.listen` `net.read_line` `http.get` `http.post` `ws.recv` (sockets) | `!net` |
+| `rand.int` `rand.float` | `!rand` |
+| `env.get` | `!env` |
+| `env.args` (`args()`) | `!env:args` |
+| `proc.run` `proc.exit` | `!proc` |
 
 - `main` needs no `pub` and no effect list.
 - `with v{...}` runs the block, then `v.exit()` (trait `Scope`) on any way out.
