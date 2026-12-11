@@ -149,11 +149,75 @@ let what=if bits==1{"list-bounds"}else if bits==2{"integer overflow"}else{"list-
 io.eprint("warning: SIQ_BENCH_UNCHECKED={raw}: this build leaves out its {what} tests and is for measuring the cost of the tests only, never to run")
 ok(bits)
 }
-// The tools that build a program of their own (and `--verify`) do not honour `SIQ_BENCH_UNCHECKED`: with it set they stop.
+// `SIQ_LAYOUT_SEED=N`, `SIQ_STACK_SEED=N` and `SIQ_HEAP_SEED=N` (9.192 and 9.314, measurement only, not in `siq help`): where the code, the stack and the first
+// allocator chunk of the program sit. The first pads before every function by 0, 16, 32 or 48 bytes drawn from the seed, the second lowers the stack pointer at the
+// start by 0 to 4096 bytes and the third starts the chunk 0 to 4080 bytes in (all multiples of 16); no instruction is added to a path that runs and the program
+// prints what it printed. Each result is the seed plus one (0: the switch is not set), the fields `tyctx.Cx.layout_code`, `layout_stack` and `layout_heap`. Refused
+// by the tools that build a program of their own and for the targets other than x86-64 Windows and Linux.
+fn layout_seeds(target:Int,passes0:Int)->Res[(Int,Int,Int,Str,Int),List[Str]]!env{
+var seeds:List[Int]=[]
+var any=false
+for name in["SIQ_LAYOUT_SEED","SIQ_STACK_SEED","SIQ_HEAP_SEED"]{
+let raw=env.get(name).unwrap_or("")
+if raw==""{
+seeds.push(0)
+}else{
+match raw.parse_int(){
+some(n)=>{
+if n<0 or n>2147483646{
+return err(["{name} must be a number from 0 to 2147483646, not `{raw}`"])
+}
+seeds.push(n+1)
+any=true
+}
+none=>return err(["{name} must be a number from 0 to 2147483646, not `{raw}`"])
+}
+}
+}
+// `SIQ_LAYOUT_FN=name=units,name=units` (9.245): explicit padding, 0 to 7 units of 16 bytes, before the functions of those names (`main`, `Str.find_byte`).
+let fns=env.get("SIQ_LAYOUT_FN").unwrap_or("")
+if fns!=""{
+any=true
+for item in fns.split(","){
+let kv=item.split("=")
+let n=if kv.len()==2{kv[1].parse_int().unwrap_or(-1)}else{-1}
+if kv[0]=="" or n<0 or n>7{
+return err(["SIQ_LAYOUT_FN must be name=units pairs separated by commas, the units from 0 to 7, not `{fns}`"])
+}
+}
+}
+// `SIQ_LAYOUT_HDR=1|16|32|64` (9.54): the alignment of every loop header the code generator aligns (1: none); the default is 16. The padding is executed when the header is reached
+// by falling through, so a larger alignment adds instructions: a probe of what alignment does, never a default.
+let hdr_raw=env.get("SIQ_LAYOUT_HDR").unwrap_or("")
+var hdr=0
+if hdr_raw!=""{
+any=true
+hdr=hdr_raw.parse_int().unwrap_or(0)
+if hdr!=1 and hdr!=16 and hdr!=32 and hdr!=64{
+return err(["SIQ_LAYOUT_HDR must be 1, 16, 32 or 64, not `{hdr_raw}`"])
+}
+}
+if any{
+if passes0&(opt.BENCH|opt.FUZZ|opt.PROFILE|opt.COVN)!=0{
+return err(["SIQ_LAYOUT_SEED, SIQ_STACK_SEED, SIQ_HEAP_SEED, SIQ_LAYOUT_FN and SIQ_LAYOUT_HDR are for `siq build` only: they are refused by the builds of `siq bench`, `siq fuzz`, `siq profile` and `siq test`"])
+}
+if not codegen.flat_target(target){
+return err(["SIQ_LAYOUT_SEED, SIQ_STACK_SEED, SIQ_HEAP_SEED, SIQ_LAYOUT_FN and SIQ_LAYOUT_HDR are for the x86-64 Windows and Linux targets only"])
+}
+}
+ok((seeds[0],seeds[1],seeds[2],fns,hdr))
+}
+// The tools that build a program of their own (and `--verify`) do not honour `SIQ_BENCH_UNCHECKED` and the layout seeds: with one set they stop.
 pub fn refuse_unchecked(what:Str)!env!stdio!ffi!unsafe{
 if env.get("SIQ_BENCH_UNCHECKED").unwrap_or("")!=""{
 io.eprint("error: SIQ_BENCH_UNCHECKED is for `siq build` only and is refused with {what}")
 proc.quit(2)
+}
+for name in["SIQ_LAYOUT_SEED","SIQ_STACK_SEED","SIQ_HEAP_SEED","SIQ_LAYOUT_FN","SIQ_LAYOUT_HDR"]{
+if env.get(name).unwrap_or("")!=""{
+io.eprint("error: {name} is for `siq build` only and is refused with {what}")
+proc.quit(2)
+}
 }
 }
 // The passes with the flags the library reads about the system the program is built for (`Int.simd_ok()`, `Int.os_windows()`, `Int.os_macos()`).
@@ -178,6 +242,7 @@ passes
 fn native(path:Str,stddir:Str,target:Int,check_leaks:Bool,passes0:Int)->Res[(codegen.Native,Str),List[Str]]!fs!env{
 let regs=regs_on(passes0)
 let ub=unchecked_bits(target,check_leaks,regs,passes0)?
+let lay=layout_seeds(target,passes0)?
 let passes=flat_env(passes0-(passes0&(codegen.REGCHECK|codegen.TIMEPASSES)))
 let checked=match front.program_diag_at(path,stddir,true,true,target_passes(target,passes)){
 ok(r)=>r
@@ -200,6 +265,11 @@ files.push(sir.src_file(part.name,checked.2.text,part.lo,part.hi))
 }
 var cx1=p.1
 cx1.unchecked=ub
+cx1.layout_code=lay.0
+cx1.layout_stack=lay.1
+cx1.layout_heap=lay.2
+cx1.layout_fn=lay.3
+cx1.layout_hdr=lay.4
 let n=codegen.compile_native(cx1,p.0,m,p.3,target,check_leaks,files,passes&opt.FLAT!=0 and codegen.flat_target(target),regs)?
 ok((n,warnings))
 }
@@ -320,6 +390,7 @@ executable_timed(path,stddir,target,check_leaks,debug,pdb_name,passes0,all,timin
 pub fn executable_timed(path:Str,stddir:Str,target:Int,check_leaks:Bool,debug:Bool,pdb_name:Str,passes0:Int,all:Bool,tm:timing.Timer)->Res[(List[Int],Str,List[Int]),List[Str]]!fs!net!env!stdio{
 let regs=regs_on(passes0)
 let ub=unchecked_bits(target,check_leaks,regs,passes0)?
+let lay=layout_seeds(target,passes0)?
 let passes=flat_env(passes0-(passes0&(codegen.REGCHECK|codegen.TIMEPASSES)))
 let checked=match front.program_diag_timed(path,stddir,true,true,target_passes(target,passes),all,tm){
 ok(r)=>r
@@ -354,6 +425,11 @@ err(e)=>err(e)
 }
 var cx1=p.1
 cx1.unchecked=ub
+cx1.layout_code=lay.0
+cx1.layout_stack=lay.1
+cx1.layout_heap=lay.2
+cx1.layout_fn=lay.3
+cx1.layout_hdr=lay.4
 let n=codegen.compile_native_timed(cx1,p.0,m,p.3,target,check_leaks,files,passes&opt.FLAT!=0 and codegen.flat_target(target),regs,tm)?
 if target==codegen.TARGET_MACOS or target==codegen.TARGET_IOS_APP{
 var imports:List[(Str,Str)]=[]

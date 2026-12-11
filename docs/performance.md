@@ -2191,3 +2191,174 @@ The spread between the runs is the machine: a layout benchmark of another agent 
 **Rejected variants.** (a) Fusion while lowering (`lower.sq`) on the syntax: it would fuse with `--no-opt` too, so the comparison of the optimizer on and off could not see it, and it has no information on traps and effects of a closure body. (b) The rule of 9.95 (at most one stage that can trap): neither `chain` nor `maps` fuses. (c) Fusing `map`, `filter` and `sum` into new library functions (`map_filter_sum`): a function for every shape. (d) A lazy `Iter` type returned by `map`: changes the type of `xs.map(f)` that programs bind and print.
 
 **Equivalence.** `compiler/tests/fusion.rs` (6 programs: every consumer, floats, captures, shared intermediates, empty lists, chains in loops and with a call as source, closures that print and change a variable, four that trap; the interpreter without the optimizer is the record; with the optimizer with and without `nofuse`, `--always-copy`, native with `--check-leaks --verify`, without the optimizer, `--flat-lists` on 1 and 2 threads, wasm, the dump counts the fused functions); `fuzz/feat6.py` (`b_pipe` only): 1,500 seeds on the first compiler and 1,200 on the last (with the division-then-overflow templates added), each on the interpreter, native, native without the optimizer and native `--flat-lists`: no difference (a fifth of the programs trap on the oracle, and the others agree with it); the same fuzz on a compiler whose `fuse_order_ok` is always true finds 14 differences in 400 seeds, so the generator does reach the order of traps. Suites run on the final compiler (stage 2 equal to stage 3 from the pinned seed): `opt`, `opt_exh`, `std`, `native`, `diff`, `rc`, `noalloc_gate`, `heap_check`, `task`, `par`, `bounds`, `bounds_exact`, `fuzz_diff`, `fuzz_found`, `flatlist`, `hof`, `fusion`, `par_parts`.
+
+### 9.192, 9.314, 9.245 and 9.54: layout seeds, the harness `bench/perf/layout.py`, and what layout does to the benchmarks (2026-12-11)
+
+Items 9.192 and 9.314 of `docs/tasks.md`, the measurement part of 9.245 and 9.54. No speed change: the compiler's output is the same bytes as before unless a hidden switch is set.
+
+**The switches** (read by `siq build` only; refused by `--verify`, `siq test`, `siq bench`, `siq fuzz`, `siq profile` and the tools that build a program of their own, and for every target but x86-64 Windows and Linux; not in `siq help`). They move a program in memory, add no instruction to a path that runs and leave its output alone:
+
+| switch | what it does |
+|---|---|
+| `SIQ_LAYOUT_SEED=N` | before every function, 0, 16, 32 or 48 bytes of `int3` (drawn from N and the function's number): the 32-byte and 64-byte phase of all code moves; headers keep `align(16,144)`; the padding sits between functions, never on a path |
+| `SIQ_STACK_SEED=N` | the entry rounds the stack pointer down to a page and lowers it by 0 to 4096 bytes (a multiple of 16) before it calls `main`, with a store at each new top so that a Windows stack is grown page by page. The rounding is what makes the seed mean something: the system starts a program at another place in its first page on every launch (six launches of a small Rust program on this machine gave six different low 12 bits of a local's address) |
+| `SIQ_HEAP_SEED=N` | every 1 MiB chunk of the allocator starts 0 to 4080 bytes (a multiple of 16) into its pages, so every small block moves by it; a block of more than 64 KiB has its own pages and does not move |
+| `SIQ_LAYOUT_FN=name=units,..` (9.245) | 0 to 7 units of 16 bytes before the named functions (`main`, `Str.find_byte`) instead of the drawn ones |
+| `SIQ_LAYOUT_HDR=1\|16\|32\|64` (9.54) | the alignment of every loop header that the code generator aligns (default 16; 1 is none). The fill is executed when the header is reached by falling through, so 32 and 64 add instructions: a probe, never a default |
+
+**Proof that nothing changes without a switch.** (1) The compiler built from this tree compiles the `selfhost/` sources of the commit before it (`git archive` of `origin/main`) to the same 27,911,680 bytes as the compiler of that commit (SHA-256 88e39c71bc94...), so the self-compile is the same bytes with and without the change. (2) 605 programs of `corpus/`, `bench/` and `examples/` built by the old and by the new compiler: 485 identical, 120 that neither builds (library and test files that are not programs), 0 different. (3) Stage 2 equals stage 3 of the new tree (Windows, and Linux in WSL). (4) `compiler/tests/layout.rs`: a build without a seed is deterministic; each of the four axes and `all` for seeds 1, 2 and 7 gives bytes that differ from the plain build and from each other, the same seed twice gives the same bytes, and the program prints the same line; `SIQ_LAYOUT_HDR=16` is the plain build; the switches are refused where they cannot work. A third test runs the harness (one smoke round alone, on the stack axis, as A/B with one compiler on both sides: the ratio is near 1, and `--agree` on the two runs). All three pass on Windows and on Linux (WSL), as do the suites `native`, `opt`, `wasm`, `bounds`, `diff`, `regcheck`, `cli`, `expect` and `spec` of the tree.
+
+**The harness.** `python bench/perf/layout.py [--siq A] [--siq-b B] --suite scaled,float,gaps,beat-rust,perf,layout|FILE.sq [--axes code,stack,heap,all] [--seeds 12] [--runs 5] [--env-a K=V] [--env-b K=V] [--per-seed] [--grid F1,F2]`. For each program it builds K layouts (seeds 1..K) of each compiler, runs them interleaved (seed after seed, A and B in alternating order, round after round), takes the minimum of R runs per executable and pins the harness (and so its children) to one logical CPU. The figure is the cycle count of the process (`QueryProcessCycleTime`, Windows: it does not count the time the process waited for a core, but it does grow when the other thread of the core is busy) and the wall time elsewhere. Alone (no `--siq-b`) it prints min, median and max of the per-seed minima, the spread across seeds S = max / min - 1, the repeatability N of one executable (minimum of the odd runs against minimum of the even runs, median over seeds), the class (`layout-bound`: S at least 15% and above 2N; `layout-sensitive`: at least 5% and above 2N; `noisy`: at least 5% but not above 2N; `too short`: under 25 Mcycles; else `stable`) and, when the per-seed minima fall into two groups, the groups (the 40-percent cliff of `find` prints as `7 at 346.1, 5 at 478.8 (+35%)`). With `--siq-b` the same seeds are built with both compilers and it prints the median of B / A over the seeds with a 95% bootstrap interval of that median (2000 resamples of the seeds), the range of B / A across seeds and a verdict (`B faster` or `B slower` only when the interval and the range both stay on one side of 1.0, `likely` when only the interval does, `no verdict (layout-bound)` for a program that is layout-bound in either compiler). `--agree RUN1.md RUN2.md ..` reads the `--md` files of several runs made with `--per-seed` and gives the verdict over runs: the spread of each run, the Spearman correlation of the per-seed figures between runs and `layout-bound` (S at least 15% in two runs and a median correlation of at least 0.6), `layout-sensitive` (5%), `stable` (under 5% in two runs) or `unsteady` (a spread that did not come back on the same seeds is load, not layout). **Self-test (A/A):** the same compiler as A and as B, 12 seeds, 9 runs, five programs on each of the three axes (below): the median of B / A is within 2 percent in all 15 cases, as the acceptance asks (0.982 to 1.016); for `find` on the code axis 1.000 with the interval 0.999 to 1.002 in a quieter pass.
+
+**Machine and what it does to the figures.** Ryzen 9 5900X, native Windows 11, 24 logical CPUs, shared with the maintainer's editors and with other agents' builds and test runs: the total processor use when a run started was between 7 and 100% (each pass of `layout.py` says it in its first line). The cycle count of one program differs by up to 70% between two passes (`float/nbody`: 1,259 Mcycles in a pass that started at 88% load, 2,116 at 99%, 1,377 in the A/A pass at 24%; the thread that shares the core runs the program slower when it is busy, and `QueryProcessCycleTime` counts those cycles), and a burst of load that lasts minutes moves every round of some seeds. So no single pass is trusted. Every program was measured in four code-axis passes, with different conditions that are named here because they are what the verdicts rest on: **(1)** 5 runs per executable, one harness process, 88% load at the start; **(2)** 9 runs, three harness processes at once on three cores (code, stack and heap); **(3)** 7 runs, one harness process but the nine Windows test suites, and later the Linux ones, running at the same time; **(4)** 7 runs, nothing else of mine running (load 10% at the start for `scaled` and `beat-rust`, 82% for `gaps`). Quiet single-program passes (15 runs, no other work of mine) were added for `find`, SHA-256, `fannkuch_redux` and `spectral_norm`. The verdict of `--agree` asks that the spread comes back **on the same seeds** (Spearman correlation of the per-seed figures at least 0.6): a layout effect is the same in every pass, load is not. Pinned to logical CPU 10. WSL has no performance counters and Windows gives cycles only: instructions retired are not available, the harness has no path for them (it uses wall time on Linux), and `siq bench`, which has the 9.65 counters, refuses the seeds; the seed-invariance check of 9.192 is therefore the identical output on every seed, not a counter.
+
+**Result 1, the code axis: of 66 programs two are layout-bound on this machine, `scaled/find` and `beat-rust/saxpy`; the rest of what single passes show is load.** `scaled` (24 programs) and `float` (4), `gaps` (13; `g12_file_io` is left out, it is the disk) and `beat-rust` (25; class 7 as `1thr`), 12 seeds each:
+
+| program | S in the four passes | rho | verdict |
+|---|---|---|---|
+| scaled/alloc | 1% / 3% / 1% | -0.24 | stable |
+| scaled/counts | 17% / 42% / 13% / 10% | +0.17 | unsteady |
+| scaled/counts_hash | 17% / 27% / 12% / 6% | +0.45 | unsteady |
+| scaled/deque_bfs | 44% / 20% / 63% / 16% | -0.09 | unsteady |
+| scaled/deque_queue | 38% / 18% / 31% / 17% | +0.51 | unsteady |
+| scaled/deque_str | 34% / 21% / 51% / 22% | +0.24 | unsteady |
+| scaled/dispatch | 27% / 24% / 36% / 18% | +0.01 | unsteady |
+| scaled/empty | 19% / 45% / 47% | -0.06 | too short |
+| scaled/fib | 21% / 23% / 38% | +0.20 | too short |
+| scaled/fibcalls | 15% / 7% / 29% / 14% | +0.15 | unsteady |
+| scaled/find | 54% / 48% / 42% / 57% | +0.81 | layout-bound |
+| scaled/floattext | 13% / 4% / 4% / 14% | +0.43 | stable |
+| scaled/grid_set | 22% / 10% / 6% / 27% | +0.09 | unsteady |
+| scaled/hexb64 | 25% / 11% / 13% / 12% | +0.31 | unsteady |
+| scaled/index | 5% / 1% / 18% | -0.23 | unsteady |
+| scaled/loops | 4% / 1% / 16% | -0.12 | stable |
+| scaled/mapbuild | 18% / 65% / 13% / 15% | -0.14 | unsteady |
+| scaled/mapget | 11% / 11% / 5% / 8% | +0.58 | unsteady |
+| scaled/mapget_hash | 10% / 11% / 5% / 25% | +0.34 | unsteady |
+| scaled/parselong | 9% / 12% / 6% / 18% | +0.30 | unsteady |
+| scaled/push | 22% / 28% / 13% / 12% | +0.23 | unsteady |
+| scaled/scan | 19% / 12% / 23% / 26% | +0.24 | unsteady |
+| scaled/set | 32% / 29% / 21% / 26% | +0.30 | unsteady |
+| scaled/sort | 24% / 20% / 19% / 7% | -0.15 | unsteady |
+| float/fannkuch_redux | 19% / 6% / 7% / 7% | +0.10 | unsteady |
+| float/matmul_f64 | 17% / 8% / 46% / 37% | +0.32 | unsteady |
+| float/nbody | 3% / 2% / 24% | -0.20 | stable |
+| float/spectral_norm | 11% / 16% / 78% / 33% | -0.05 | unsteady |
+| gaps/g01_str_format | 4% / 15% / 43% | -0.05 | unsteady |
+| gaps/g02_json_codec | 16% / 15% / 12% / 37% | -0.14 | unsteady |
+| gaps/g03_map_str_keys | 22% / 6% / 5% / 18% | +0.16 | unsteady |
+| gaps/g04_sort_strings | 51% / 178% / 275% / 6% | +0.18 | unsteady |
+| gaps/g05_binary_trees | 23% / 14% / 13% / 12% | +0.27 | unsteady |
+| gaps/g06_sieve | 12% / 42% / 29% / 15% | +0.40 | unsteady |
+| gaps/g07_mandelbrot | 13% / 9% / 8% / 5% | +0.61 | layout-sensitive |
+| gaps/g08_nbody | 20% / 28% / 2% / 8% | +0.01 | unsteady |
+| gaps/g09_spectral_norm | 32% / 25% / 16% / 12% | +0.02 | unsteady |
+| gaps/g10_fannkuch | 4% / 29% / 7% | +0.13 | unsteady |
+| gaps/g11_base64 | 50% / 21% / 26% / 11% | +0.25 | unsteady |
+| gaps/g13_revcomp | 34% / 5% / 11% / 35% | -0.19 | unsteady |
+| gaps/g14_deque_window | 41% / 10% / 6% / 8% | -0.02 | unsteady |
+| beat-rust/hdr_match | 45% / 24% / 38% / 9% | -0.08 | unsteady |
+| beat-rust/hdr_map | 36% / 15% / 23% / 9% | +0.40 | unsteady |
+| beat-rust/hdr_phash | 30% / 5% / 5% / 7% | +0.06 | unsteady |
+| beat-rust/tick_match | 48% / 13% / 19% / 18% | +0.35 | unsteady |
+| beat-rust/tick_map | 17% / 16% / 5% / 13% | +0.16 | unsteady |
+| beat-rust/tick_phash | 20% / 27% / 12% / 7% | +0.02 | unsteady |
+| beat-rust/lines | 26% / 37% / 12% / 8% | -0.07 | unsteady |
+| beat-rust/keys | 70% / 10% / 105% / 14% | +0.07 | unsteady |
+| beat-rust/dyn3 | 15% / 22% / 48% / 16% | +0.38 | unsteady |
+| beat-rust/dyn12 | 22% / 76% / 42% / 23% | +0.36 | unsteady |
+| beat-rust/clos3 | 14% / 18% / 12% / 22% | +0.34 | unsteady |
+| beat-rust/bst | 20% / 20% / 7% / 12% | +0.21 | unsteady |
+| beat-rust/ast | 156% / 25% / 28% / 10% | -0.05 | unsteady |
+| beat-rust/chain | 11% / 15% / 24% / 20% | -0.05 | unsteady |
+| beat-rust/maps | 12% / 23% / 18% / 30% | +0.13 | unsteady |
+| beat-rust/flat | 9% / 10% / 17% / 10% | -0.11 | unsteady |
+| beat-rust/rows | 11% / 12% / 17% / 8% | -0.10 | unsteady |
+| beat-rust/particles | 21% / 24% / 21% / 16% | -0.15 | unsteady |
+| beat-rust/1thr | 11% / 12% / 38% / 16% | +0.22 | unsteady |
+| beat-rust/matmul_f64 | 37% / 13% / 34% / 3% | +0.21 | unsteady |
+| beat-rust/saxpy | 58% / 38% / 34% / 27% | +0.60 | layout-bound |
+| beat-rust/dot_f64 | 46% / 14% / 9% / 6% | +0.36 | unsteady |
+| beat-rust/dot_i64 | 58% / 11% / 29% / 15% | -0.21 | unsteady |
+| beat-rust/fib | 24% / 7% / 7% / 14% | +0.02 | unsteady |
+| beat-rust/sha256 | 18% / 2% / 4% / 9% | -0.12 | stable |
+
+`scaled/find`: 42 to 57% in every pass, correlation +0.81, the same five seeds slow every time (above). `beat-rust/saxpy`: seeds 1, 4 and 9 are 20 to 25% slower in the four passes (897, 883 and 883 against 709 to 733 Mcycles in the quiet one), correlation +0.60 (the rank correlation is held down by the noise among the nine fast seeds). `gaps/g07_mandelbrot` is `layout-sensitive` (5 to 13%, two groups of 5 and 7 seeds 6% apart). Rows marked `stable` have under 5% in at least two passes. The `unsteady` rows had a spread of 10 to 60% in some pass that did not come back on the same seeds: they cannot be called layout-bound, because that would be load, and they cannot be called stable, so a quiet machine has to decide them (there are 56). Programs with four distinct binaries over 12 seeds (`alloc`, `empty`, `fib`, `grid_set`, `index`, `loops`, `push`, `scan`, `set`, `float/matmul_f64`) have so few functions that the seeds make only four layouts. The rule of 9.192 taken alone (a range above 15% across seeds for one binary prints `layout-bound`) printed it for 33 of the 66 programs in the first pass: the correlation across passes is what keeps the table honest.
+
+**Result 2, the stack and heap axes (9.314): no program has a stack or heap effect that comes back.** The first version of the two switches (a stack lowered from wherever the system started it, a heap shift of the first chunk only) was replaced during the work: Windows (six launches of a small Rust program gave six different low 12 bits of a local's address) and Linux (stack randomisation) start a program at another place in its first stack page on every launch, which would have buried a 16-byte seed, and the first chunk is only 1 MiB. They are now as in the table of switches above. A first pass over all 41 programs of `scaled`, `float` and `gaps` (12 seeds, 7 runs, load 17% and 7% at the start) gave a spread of 10% or more for 20 programs on each axis (up to 107% on the stack axis, up to 34% on the heap axis); the 25 stack rows and 25 heap rows at or above 8% were measured again (load 28% and 100%):
+
+| program | stack axis: S in two passes | rho | verdict | heap axis: S in two passes | rho | verdict |
+|---|---|---|---|---|---|---|
+| scaled/counts | 9% / 12% | +0.66 | layout-sensitive | 10% / 55% | -0.51 | unsteady |
+| scaled/counts_hash | 7% / 10% | +0.24 | unsteady | 7% / 24% | -0.32 | unsteady |
+| scaled/deque_bfs | 10% / 29% | +0.40 | unsteady | 10% / 14% | -0.36 | unsteady |
+| scaled/find | 15% / 25% | -0.47 | unsteady | 9% / 3% | -0.18 | unsteady |
+| scaled/floattext | 11% / 44% | -0.13 | unsteady |  |  | S under 8% in the first pass |
+| scaled/grid_set | 22% / 2% | +0.13 | unsteady |  |  | S under 8% in the first pass |
+| scaled/hexb64 | 14% / 6% | -0.12 | unsteady |  |  | S under 8% in the first pass |
+| scaled/index | 16% / 4% | -0.17 | unsteady |  |  | S under 8% in the first pass |
+| scaled/loops | 15% / 3% | -0.07 | unsteady |  |  | S under 8% in the first pass |
+| scaled/mapbuild | 26% / 10% | +0.17 | unsteady | 24% / 12% | -0.63 | unsteady |
+| scaled/push | 19% / 10% | -0.31 | unsteady |  |  | S under 8% in the first pass |
+| scaled/scan | 9% / 5% | -0.32 | unsteady | 24% / 23% | +0.14 | unsteady |
+| scaled/set | 28% / 4% | -0.17 | unsteady | 22% / 4% | +0.40 | unsteady |
+| scaled/sort | 107% / 6% | +0.24 | unsteady | 11% / 7% | -0.03 | unsteady |
+| float/matmul_f64 | 18% / 6% | +0.03 | unsteady | 11% / 18% | +0.19 | unsteady |
+| float/nbody | 14% / 36% | +0.23 | unsteady |  |  | S under 8% in the first pass |
+| gaps/g01_str_format | 22% / 19% | -0.34 | unsteady |  |  | S under 8% in the first pass |
+| gaps/g03_map_str_keys | 13% / 27% | -0.02 | unsteady | 12% / 24% | +0.55 | unsteady |
+| gaps/g04_sort_strings | 12% / 23% | +0.09 | unsteady | 15% / 16% | +0.09 | unsteady |
+| gaps/g05_binary_trees | 9% / 11% | +0.22 | unsteady | 12% / 9% | -0.03 | unsteady |
+| gaps/g06_sieve | 9% / 8% | +0.11 | unsteady | 9% / 25% | -0.11 | unsteady |
+| gaps/g08_nbody | 9% / 7% | +0.31 | unsteady | 34% / 20% | +0.13 | unsteady |
+| gaps/g09_spectral_norm | 17% / 12% | -0.11 | unsteady | 14% / 20% | -0.31 | unsteady |
+| gaps/g11_base64 | 17% / 40% | -0.49 | unsteady | 21% / 32% | -0.21 | unsteady |
+| gaps/g13_revcomp | 8% / 5% | +0.25 | unsteady |  |  | S under 8% in the first pass |
+| gaps/g14_deque_window | 14% / 5% | +0.17 | unsteady | 18% / 20% | +0.31 | unsteady |
+| scaled/deque_queue |  |  | S under 8% in the first pass | 9% / 3% | -0.07 | unsteady |
+| scaled/deque_str |  |  | S under 8% in the first pass | 9% / 25% | -0.56 | unsteady |
+| scaled/dispatch |  |  | S under 8% in the first pass | 14% / 7% | -0.08 | unsteady |
+| scaled/fibcalls |  |  | S under 8% in the first pass | 8% / 1% | +0.52 | unsteady |
+| scaled/mapget |  |  | S under 8% in the first pass | 19% / 4% | +0.23 | unsteady |
+| scaled/mapget_hash |  |  | S under 8% in the first pass | 18% / 15% | -0.59 | unsteady |
+| scaled/parselong |  |  | S under 8% in the first pass | 28% / 9% | -0.16 | unsteady |
+| float/fannkuch_redux |  |  | S under 8% in the first pass | 9% / 22% | +0.19 | unsteady |
+| float/spectral_norm |  |  | S under 8% in the first pass | 22% / 44% | -0.17 | unsteady |
+
+One row is `layout-sensitive` on the stack axis (`scaled/counts`, 9% and 12%, correlation +0.66), none on the heap axis, and none is `layout-bound`: a spread of up to 107% (`scaled/sort`, N 41%) did not come back on the same seeds. The axes stay as checks (they are in the `layout.rs` tests and in the harness), the allocator items rely on the code axis, as 9.314 allows. The A/A per axis (the same compiler as A and as B, 12 seeds, 9 runs, five programs, load 24%): the median of B / A lies between 0.982 and 1.016 in all 15 cases (`find` 0.985 code, 0.997 stack, 1.004 heap; `nbody` 0.991, 0.988, 1.006; `sort` 0.998, 1.016, 1.007).
+
+**The `find` cliff (9.54, 9.245).** (1) *Reproduced as two classes.* 12 code seeds, 15 runs per executable, load 32%: seeds 1 to 6 and 10 at 349.5 Mcycles (median of the class), seeds 7, 8, 9, 11 and 12 at 489.9 (+40%, S 44.0%, N 1.8%); in the other passes the same seeds are slow, the groups 7 at 346 and 5 at 479 to 7 at 335 and 5 at 472 (+35%).
+
+(2) *Which function's phase.* `SIQ_LAYOUT_FN` pads named functions by 0 to 3 units of 16 bytes (`--grid F1,F2`: one program, a 4 x 4 table, minimum of 9 or 11 runs per cell, Mcycles; `main`, `List.join[Str]` and `Str.split` are emitted before `Str.find_byte`, `print[Int]` and `Str.is_empty` after it: the offset of its `pmovmskb` moves with padding before the first three and not with the last two). Padding before `Str.find_byte` (rows) against padding before `print[Int]`, a function emitted after it (columns), load 17%:
+
+| padding before `Str.find_byte` / `print[Int]` | 0 | 1 | 2 | 3 |
+|---|---|---|---|---|
+| 0 | 493.6 | 465.1 | 483.7 | 472.2 |
+| 1 | 481.6 | 480.6 | 470.3 | 470.9 |
+| 2 | 343.9 | 344.4 | 340.6 | 342.8 |
+| 3 | 331.9 | 329.7 | 331.1 | 331.5 |
+
+The class is a function of the row alone: everything emitted after `find_byte` (the callee `print[Int]`, `Str.is_empty`, the runtime and its helpers) can sit in any of the four phases and nothing changes (`Str.find_byte` against `Str.is_empty`: the same, rows 0 and 1 at 470 to 508, rows 2 and 3 at 332 to 364). Padding before `Str.split` (rows) against `Str.find_byte` (columns), load 12%, and the same against `List.join[Str]` (before it) and against `main` (first in the file, load 9%) give tables in which the class is a function of the **sum** of the two paddings, that is of the 64-byte phase of `Str.find_byte` alone: sums 0, 1, 4 and 5 slow, sums 2, 3 and 6 fast (the first of these:
+
+| padding before `Str.split` / `Str.find_byte` | 0 | 1 | 2 | 3 |
+|---|---|---|---|---|
+| 0 | 470.3 | 468.2 | 352.6 | 331.3 |
+| 1 | 470.9 | 342.9 | 329.0 | 464.5 |
+| 2 | 340.5 | 332.1 | 465.2 | 467.2 |
+| 3 | 330.3 | 476.4 | 466.4 | 339.4 |
+
+two groups of 8 cells, 335.7 and 467.7, +39%). So the phase of the caller (`Str.split`), of `main` and of `List.join[Str]` does not matter, and neither does anything after the function. A second run of the first grid on a busier machine (load 33%, levels 380 to 660 Mcycles) has the same cells slow and fast but for two in the middle. The R13 probes recorded in the Log of 9.245 say the same of the `pmovmskb` of the loop (class follows its 64-byte phase); their second family (a prologue that shifts the heap by 0 to 360 bytes, all fast at the slow code phase) is **not** explained by this: the harness has no switch that reproduces it, and the heap axis of this item (below) does not.
+
+(3) *Not the branch predictor (9.245 b).* `bench/perf/layout/find_period.sq` reads the period of the numbers from the argument: period 97 (the original) 5 seeds at 336 and 7 at 492 (+30%); period 10, every line of the text 28 bytes, the places of the searched byte repeat every 28 bytes, as predictable as it gets: 5 seeds at 405 and 7 at 533 (+28%, S 36%, N 1.0%). The cliff does not collapse with predictable data: the cause is not a predictor entry that two branches share but the front end (op cache, fetch window or decoder).
+
+(4) *Loop headers (9.245 c, 9.54).* `SIQ_LAYOUT_HDR` against the default, same 12 seeds, 15 runs, load 15 to 29%: with every loop header 32-aligned the classes stay (5 seeds at 347 and 7 at 493, +42%); with every header **64-aligned** all seeds are within 413 to 464 Mcycles (S 12.6% in this run, 3.2% in another): the dependence on the phase of the function is gone, at a level (428 median) between the classes because the fill of a 64-byte alignment is executed; with no header alignment (`=1`, nothing executed) the classes stay and **both are faster**: 5 seeds at 325 against 347 and 7 at 453 against 485 (-6 to -7%). That the 64-aligned build of the whole program removes the spread also covers the runtime blocks and static strings that moved with the seed, so it does not by itself say that the loop of `find_byte` is the one; (2) says the function is.
+
+(5) *Data.* The text of `find` is a block of about 0.6 MB: above 64 KiB, so in its own pages (page + 16), at the same address phase in every layout of every seed: its alignment is the same in the fast and the slow binaries and cannot explain the class. `SIQ_HEAP_SEED` moves the small blocks (the pieces `split` makes) and does not change `find`.
+
+(6) *Verdict.* The cliff is a code-phase effect of the SIMD loop of `Str.find_byte`: two of the four 64-byte phases of that function are slow (+35 to 40%), whatever the phase of everything else, and it is not the branch predictor, not the JCC erratum (Zen 3 has none), not the data pattern and not the data alignment. Which resource of the front end (op-cache line, fetch window, loop buffer) is **not established**: that needs the Zen 3 counters (op cache hits, ops from the decoder, instruction-cache misses), and they need a native Linux box (9.245 d); Windows gives cycles only and WSL no counters. No change of the default layout, and none follows: the condition of 9.246 (a spread of 15% or more across phases in a program of `bench/perf` besides `find`) is not met by the table above.
+
+**Executed padding, one number for 9.247.** The 13 one-byte no-ops of `align(16,144)` before the inner loop of `Str.find_byte` run once per 16 bytes searched. `SIQ_LAYOUT_HDR=1` (no alignment, so nothing executed) makes both classes of `find` 6 to 7% faster (above): the only program measured with it, and one that runs the pad more often than most, so this is the upper end and not a general figure.
+
+**P.15, SHA-256 at 12 registers: the patch is not in the repository, so the 0.92x was neither reproduced nor refuted here.** The patch of 9.41 is described in the Log and in P.15 and was reverted; a search of every ref (`git log --all -S cd_safe -- selfhost/src/codegen.sq`) finds no commit that has it, and no stash does. The 12-register compiler would have to be written again, which 9.196 owns (it depends on this harness and on 9.193); the part of the acceptance of 9.192 that names that replay is therefore **not met** and moves there. What the harness says of the baseline: portable SHA-256 (`beat-rust/sha256`, `crypto.use_hardware(false)`, the code of `sha256_compress`) is **layout-stable**: S 2.1% (N 1.3%) in a quiet 15-run pass (236.8 to 241.8 Mcycles over 12 seeds), 1.6% and 4.0% in two more passes, 9% in a fourth that did not come back on the same seeds (and 17.8% with N 7.3% in the first, a load burst); so a median shift of 8% is about four times the spread of the code layout, and if the 12-register compiler gives it, it is the code and not the layout. The two losses P.15 blamed on layout have a spread of their own that is as large as the loss: `float/fannkuch_redux` S 6.4% in the quiet pass (N 2.2%, 9 distinct binaries; two seeds 4 to 5% above the rest) and `float/spectral_norm` S 4.2% (N 3.1%); a change of 4% in either cannot be told from layout with 12 seeds, which fits P.15's reading (the loop headers moved) and is not a proof of it.
+
+**Not done.** (a) The 12-register replay (above). (b) The Zen 3 counters of 9.245 d: no native Linux box. (c) Padding of loop headers by the seed: it would add executed no-ops, the thing 9.192 promises not to do; headers are only swept by `SIQ_LAYOUT_HDR`. (d) Instructions retired. (e) macOS and the AArch64 targets: the switches are refused there; the tests ran on Windows and on Linux x86-64 (WSL), the Mac was not used. (f) The `unsteady` rows need a quiet machine: `python bench/perf/layout.py --suite scaled,float,gaps,beat-rust --runs 11 --per-seed --md a.md` twice and `--agree a.md b.md` settles them. (g) Large blocks (over 64 KiB) are not moved by `SIQ_HEAP_SEED`. (h) 9.246 and a layout policy: not started, its condition is not met.

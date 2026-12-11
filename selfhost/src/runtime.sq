@@ -90,6 +90,23 @@ pub check_leaks:Bool
 pub threads:Bool
 // Where in the data the allocator counts its allocations and the bytes (two words), or -1: `siq bench` and `siq profile` read them.
 pub count_at:Int
+// 9.314 (`SIQ_STACK_SEED` and `SIQ_HEAP_SEED`, measurement only): `stack_pad` is -1 in every normal build (the entry is then the same bytes as before), else the bytes,
+// a multiple of 16, by which the entry lowers the stack pointer, after it has rounded it down to a page, before it calls `main`; `heap_pad` is 0 in every normal build,
+// else the bytes, a multiple of 16, at which every chunk of the allocator starts into its pages (a block of more than 64 KiB has its own pages and does not move).
+pub stack_pad:Int
+pub heap_pad:Int
+}
+// The code of 9.314 at the end of an entry (x86-64 Windows and Linux): the stack pointer is rounded down to a page (the system starts a program at a different place in its
+// first page every time) and lowered by `stack_pad` (0 to 4096), with a store at each new top so that a Windows stack grows by its guard page, one page at a time.
+fn layout_shift(mut a:x64.Asm,opts:RuntimeOptions){
+if opts.stack_pad>=0{
+a.alu_ri(x64.ALU_AND,B64,RSP,-4096)
+a.store_imm(B64,x64.mem_base(RSP,0),0)
+if opts.stack_pad>0{
+a.alu_ri(x64.ALU_SUB,B64,RSP,opts.stack_pad)
+a.store_imm(B64,x64.mem_base(RSP,0),0)
+}
+}
 }
 // r8 = the allocator block of the running thread: the runtime's data, or, once threads run, the block of the
 // slot whose stack holds rsp (Linux, macOS) or the thread's TLS value (Windows; 0 for the main thread).
@@ -2919,7 +2936,7 @@ emit_linux_shim(mut a)
 }else{
 emit_x64_shim(mut a)
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad)
 entry
 }
 // Emit the Linux entry point and runtime routines; returns the entry label.
@@ -2981,6 +2998,7 @@ a.syscall()
 a.alu_ri(x64.ALU_ADD,B64,RSP,64)
 // The floating-point environment is the default when the program starts (a library loaded with it may have changed it, 9.59).
 a.fenv_reset()
+layout_shift(mut a,opts)
 a.call_fn(main)
 if opts.check_leaks{
 let okl=a.new_label()
@@ -3031,7 +3049,7 @@ a.jmp(crash)
 if a.arm or a.rv{
 emit_linux_shim(mut a)
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads,opts.count_at)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads,opts.count_at,opts.heap_pad)
 entry
 }
 // x86-64 system calls the Linux runtime makes that keep their arguments on AArch64 Linux: (x86-64 number,
@@ -3203,7 +3221,7 @@ a.ret()
 // `print`, `trap`, `alloc` and `free` over Linux system calls.
 // With `log` (not -1) output goes to the Android log routine at that label and a trap ends at `quit` (rdi: the
 // status) instead of the process.
-fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int,threads:Bool,count_at:Int){
+fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int,threads:Bool,count_at:Int,heap_pad:Int){
 // print(rdi: Str)
 a.align(16,0xCC)
 a.bind(rt.print)
@@ -3329,10 +3347,19 @@ linux_mmap(mut a,fail)
 a.pop(R8)
 a.pop(RDX)
 a.pop(RCX)
+if heap_pad>0{
+// 9.314: the chunk starts `heap_pad` bytes in (measurement only; its end is still the end of the mapping).
+a.mov_ri(R9,CHUNK)
+a.alu_rr(x64.ALU_ADD,B64,R9,RAX)
+a.store(B64,x64.mem_base(R8,B_CHUNK_END),R9)
+a.alu_ri(x64.ALU_ADD,B64,RAX,heap_pad)
+a.store(B64,x64.mem_base(R8,B_CHUNK_PTR),RAX)
+}else{
 a.store(B64,x64.mem_base(R8,B_CHUNK_PTR),RAX)
 a.mov_ri(R9,CHUNK)
 a.alu_rr(x64.ALU_ADD,B64,R9,RAX)
 a.store(B64,x64.mem_base(R8,B_CHUNK_END),R9)
+}
 a.jmp(bump)
 a.bind(have)
 a.store(B64,x64.mem_base(RAX,0),RCX)
@@ -3838,7 +3865,7 @@ emit_shim(mut a,opts.threads)
 if app>=0{
 emit_ios_log(mut a,log,quit,app,formats[0],formats[1])
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad)
 entry
 }
 // macOS: `r` bytes fewer taken from the system (atomically when threads run). Clobbers `t`.
@@ -4636,6 +4663,7 @@ a.lea(RDX,x64.Mem.MLabel(filter))
 a.call_m(x64.Mem.MSym(set_filter))
 // The floating-point environment is the default when the program starts (a library loaded with it may have changed it, 9.59).
 a.fenv_reset()
+layout_shift(mut a,opts)
 a.call_fn(main)
 if opts.check_leaks{
 let okl=a.new_label()
@@ -4814,10 +4842,19 @@ a.load(B64,R8,x64.mem_base(RSP,48))
 a.alu_ri(x64.ALU_ADD,B64,RSP,56)
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_E,fail)
+if opts.heap_pad>0{
+// 9.314: the chunk starts `heap_pad` bytes in (measurement only; its end is still the end of the mapping).
+a.mov_ri(R9,CHUNK)
+a.alu_rr(x64.ALU_ADD,B64,R9,RAX)
+a.store(B64,x64.mem_base(R8,B_CHUNK_END),R9)
+a.alu_ri(x64.ALU_ADD,B64,RAX,opts.heap_pad)
+a.store(B64,x64.mem_base(R8,B_CHUNK_PTR),RAX)
+}else{
 a.store(B64,x64.mem_base(R8,B_CHUNK_PTR),RAX)
 a.mov_ri(R9,CHUNK)
 a.alu_rr(x64.ALU_ADD,B64,R9,RAX)
 a.store(B64,x64.mem_base(R8,B_CHUNK_END),R9)
+}
 a.jmp(bump)
 a.bind(have)
 a.store(B64,x64.mem_base(RAX,0),RCX)
