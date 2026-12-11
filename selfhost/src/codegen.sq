@@ -137,6 +137,9 @@ CoSetFld(List[Int],Int,Int,Int,Int,Int,List[(Int,Int)])
 CoDup(Int,Int)
 // The floating-point environment found changed after a foreign call (`fenv_guard`, 9.59): set to the default, then the jump back.
 CoFenv(Int)
+// A fused `List.push` (0) or `List.set` (1) that the fast path cannot do (`fused_put`): the kind, the instruction's operands, the element
+// value, the number of fields, the result and the jump back.
+CoFused(Int,List[Int],Int,Int,Int,Int)
 }
 // Where a value a trap names is when the out-of-line code runs (the registers are those of the jump).
 enum TArg{
@@ -1047,7 +1050,7 @@ out.push(h)
 out
 }
 // The live intervals, sorted by start, and the positions of calls.
-fn intervals(cx:tyctx.Cx,f:sir.Func,order:List[Int],elided:List[Bool])->(List[Interval],List[Int]){
+fn intervals(cx:tyctx.Cx,f:sir.Func,order:List[Int],elided:List[Bool],extra:Map[Int,List[Int]])->(List[Interval],List[Int]){
 let nv=f.values.len()
 let nb=f.blocks.len()
 var pos_start:List[Int]=[]
@@ -1109,6 +1112,18 @@ uses[u].push(def_pos[v]+after)
 if not kill.contains(u){
 gen_.push(u)
 }
+}
+// The operands of an element that is made where it is put (`rc.flat_fusions`) are read here.
+match extra.get(v){
+some(xs)=>{
+for u in xs{
+uses[u].push(def_pos[v])
+if not kill.contains(u){
+gen_.push(u)
+}
+}
+}
+none=>{}
 }
 }
 DParam(_,_)=>{}
@@ -2411,6 +2426,9 @@ done:List[Int]
 ec_on:Bool
 last_acc:Map[Int,Int]
 pos:Int
+// `--flat-lists` (9.20 S1c): an element that goes into a flat list where it is made (`rc.flat_fusions`): the instruction that puts it -> the
+// element (a whole element read or a struct built, neither emitted).
+fuse:Map[Int,Int]
 }
 // A path that returns before the prologue, with nothing saved (AArch64: the return address stays in
 // x30): the entry block only compares integers held in argument registers or constants, and one side of
@@ -2850,8 +2868,21 @@ _=>{}
 }
 }
 self.rets=rets
+// `--flat-lists`: an element that goes into a flat list where it is made is never built; the operands it is made from are read where it is put.
+self.fuse=Map.new()
+var extra:Map[Int,List[Int]]=Map.new()
+for z in rc.flat_fusions(self.cx,f){
+self.fuse.insert(z.1,z.0)
+elided.set(z.0,true)
+elided.set(z.2,true)
+match f.values[z.0].def{
+DInst(IBuiltin(_,xs))=>extra.insert(z.1,xs)
+DInst(IStruct(_,xs))=>extra.insert(z.1,xs)
+_=>{}
+}
+}
 self.elided=elided
-let iv_calls=intervals(self.cx,f,self.order,self.elided)
+let iv_calls=intervals(self.cx,f,self.order,self.elided,extra)
 var ivs=iv_calls.0
 // AArch64: the constants of loops live in registers from the entry on, as values after the others.
 let nv=f.values.len()
@@ -3278,6 +3309,7 @@ CoFenv(back)=>{
 self.a.fenv_reset()
 self.a.jmp(back)
 }
+CoFused(kind,args,e,fw,result,back)=>self.fused_slow(kind,args,e,fw,result,back)
 }
 }
 }
@@ -3555,6 +3587,7 @@ CoCallKeep(_,_,_,_,_)=>{}
 CoSetFld(_,_,_,_,_,_,_)=>{}
 CoDup(_,_)=>{}
 CoFenv(_)=>{}
+CoFused(_,_,_,_,_,_)=>{}
 }
 }
 if l<0{
@@ -7267,6 +7300,13 @@ self.call_rt_imm(h.buf_copy,slice(args,0,5),buf_size(self.f.ty(args[0])).unwrap_
 self.store(v,RAX)
 }
 "List.push"=>{
+match self.fuse.get(v){
+some(e)=>{
+self.fused_put(v,0,args,e)
+return
+}
+none=>{}
+}
 let fw=self.elem_flat(args[0])
 if fw>0{
 // A new last row, in place when the list is unique and has room; the helper grows or copies.
@@ -7337,6 +7377,13 @@ self.call_rt_imm(h.remove,slice(args,0,2),heap)
 self.store(v,RAX)
 }
 "List.set"=>{
+match self.fuse.get(v){
+some(e)=>{
+self.fused_put(v,1,args,e)
+return
+}
+none=>{}
+}
 let fw=self.elem_flat(args[0])
 if fw>0{
 // The fields of the element copied into the row, in place when the list is unique and the index in range; the helper copies a shared list. Nothing is released: the old row owns nothing.
@@ -8244,6 +8291,140 @@ self.a.movsd_load(x,x64.mem_base(RSP,at))
 at+=step
 }
 self.a.alu_ri(x64.ALU_ADD,B64,RSP,bytes)
+}
+// `--flat-lists` (9.20 S1c): `List.push` (kind 0) or `List.set` (kind 1) of the element `e`, which is not built (`rc.flat_fusions`): a whole element
+// read of a flat list, whose row is copied to the row it goes to, or a struct, whose fields are stored there. In place when the list is unique
+// (and has room, or the index is in range); else out of line (`fused_slow`), which builds the object for the helper.
+fn fused_put(mut self,v:Int,kind:Int,args:List[Int],e:Int){
+let fw=self.elem_flat(args[0])
+var from_row=false
+match self.f.values[e].def{
+DInst(IBuiltin(name,xs))=>{
+// The read of the element: its bounds check (here, before anything is changed), then the address of its row in R10.
+from_row=true
+self.locate(self.f.values[e].at)
+let yr=self.src(xs[0],RDX)
+let ir=self.src(xs[1],RCX)
+if name=="index"{
+self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(yr,8))
+self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(ir),TArg.TaMem(yr,8)])
+}
+self.checked.push((xs[0],xs[1]))
+self.row_base(R10,fw,yr,ir)
+self.locate(self.f.values[v].at)
+}
+_=>{}
+}
+let slow=self.a.new_label()
+let back=self.a.new_label()
+self.cold.push((slow,Cold.CoFused(kind,args,e,fw,v,back)))
+let lr=self.src(args[0],RAX)
+if kind==0{
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(lr,0),1)
+self.a.jcc(x64.CC_NE,slow)
+self.a.load(B64,RCX,x64.mem_base(lr,8))
+self.a.alu_rm(x64.ALU_CMP,B64,RCX,x64.mem_base(lr,16))
+self.a.jcc(x64.CC_AE,slow)
+self.row_base(RDX,fw,lr,RCX)
+}else{
+let jr=self.src(args[1],RCX)
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(lr,0),1)
+self.a.jcc(x64.CC_NE,slow)
+if not self.checked.contains((args[0],args[1])){
+self.a.alu_rm(x64.ALU_CMP,B64,jr,x64.mem_base(lr,8))
+self.a.jcc(x64.CC_AE,slow)
+}
+self.row_base(RDX,fw,lr,jr)
+}
+// Row to row, or the fields to the row.
+if from_row{
+for j in 0..fw{
+self.a.load(B64,SCRATCH,x64.mem_base(R10,24+8*j))
+self.a.store(B64,x64.mem_base(RDX,24+8*j),SCRATCH)
+}
+}else{
+match self.f.values[e].def{
+DInst(IStruct(_,fs))=>{
+for j in 0..fw{
+self.into(SCRATCH,fs[j])
+self.a.store(B64,x64.mem_base(RDX,24+8*j),SCRATCH)
+}
+}
+_=>{}
+}
+}
+if kind==0{
+self.a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+self.a.store(B64,x64.mem_base(lr,8),RCX)
+}
+self.store(v,lr)
+self.a.bind(back)
+}
+// The out-of-line part of `fused_put`: the element is built (from the row at R10, or from the fields) for the helper of the plain instruction,
+// which grows or copies the list, and given up afterwards.
+fn fused_slow(mut self,kind:Int,args:List[Int],e:Int,fw:Int,result:Int,back:Int){
+let h=self.h
+let kept=self.save_live()
+let size=32+8*fw+(if fw%2==1{8}else{0})
+self.a.alu_ri(x64.ALU_SUB,B64,RSP,size)
+var from_row=false
+match self.f.values[e].def{
+DInst(IBuiltin(_,_))=>from_row=true
+_=>{}
+}
+if from_row{
+self.a.store(B64,x64.mem_base(RSP,0),R10)
+}
+self.into(RCX,args[0])
+self.a.store(B64,x64.mem_base(RSP,8),RCX)
+if kind==1{
+self.into(RCX,args[1])
+self.a.store(B64,x64.mem_base(RSP,16),RCX)
+}
+if not from_row{
+match self.f.values[e].def{
+DInst(IStruct(_,fs))=>{
+for j in 0..fw{
+self.into(RCX,fs[j])
+self.a.store(B64,x64.mem_base(RSP,32+8*j),RCX)
+}
+}
+_=>{}
+}
+}
+self.alloc_obj(8+8*fw)
+self.a.store(B64,x64.mem_base(RSP,24),RAX)
+if from_row{
+self.a.load(B64,RCX,x64.mem_base(RSP,0))
+for j in 0..fw{
+self.a.load(B64,RDX,x64.mem_base(RCX,24+8*j))
+self.a.store(B64,x64.mem_base(RAX,8+8*j),RDX)
+}
+}else{
+for j in 0..fw{
+self.a.load(B64,RDX,x64.mem_base(RSP,32+8*j))
+self.a.store(B64,x64.mem_base(RAX,8+8*j),RDX)
+}
+}
+self.a.load(B64,RDI,x64.mem_base(RSP,8))
+if kind==0{
+self.a.mov_rr(B64,RSI,RAX)
+self.a.mov_ri(RDX,fw)
+self.a.call(h.fl_push)
+}else{
+self.a.load(B64,RSI,x64.mem_base(RSP,16))
+self.a.mov_rr(B64,RDX,RAX)
+self.a.mov_ri(RCX,fw)
+self.a.call(h.fl_set)
+}
+self.a.store(B64,x64.mem_base(RSP,0),RAX)
+self.a.load(B64,RDI,x64.mem_base(RSP,24))
+self.a.call(self.rt.free)
+self.a.load(B64,RAX,x64.mem_base(RSP,0))
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,size)
+self.restore_live(kept)
+self.store(result,RAX)
+self.a.jmp(back)
 }
 fn index_list(mut self,v:Int,args:List[Int],check:Bool){
 if types.buf_elem(self.f.ty(args[0])).is_none()and is_list_ty(self.f.ty(args[0])){
@@ -10177,7 +10358,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_bits:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0}
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_bits:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new()}
 return g
 }
 pub const TARGET_LINUX=0

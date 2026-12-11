@@ -95,6 +95,9 @@ mask=mask|PURE
 mask=mask|MEMO
 }else if name=="keep_contracts"{
 mask=mask|KEEPC
+}else if name=="flat"{
+// `--flat-lists` (9.20, internal): `siq sir FILE --opt=all,flat` shows what a flat build optimizes.
+mask=mask|FLAT
 }else if name=="all"{
 mask=mask|ALL
 }else if name=="none"or name==""{
@@ -131,7 +134,7 @@ run_checked(funcs,cx,passes,roots,mut found)
 }
 /// `run`; with `VERIFY` among the passes, what `verify.check` finds after each pass is added to `found`.
 pub fn run_checked(funcs:List[sir.Func],cx:tyctx.Cx,passes0:Int,roots:List[Int],mut found:List[Str])->List[sir.Func]{
-let passes=passes0&(VERIFY-1|WASM)
+let passes=passes0&(VERIFY-1|WASM|FLAT)
 let checking=passes0&VERIFY!=0
 if passes&(VERIFY-1)==0{
 return funcs
@@ -663,6 +666,14 @@ changed=true
 }
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"elemfld")
+}
+if passes&FLAT!=0{
+if flatrows(mut f,cx){
+changed=true
+}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"flatrows")
+}
 }
 if elem_cse(mut f){
 changed=true
@@ -2844,6 +2855,75 @@ out.push(v)
 }
 }
 f.blocks[b].insts=out
+}
+}
+changed
+}
+// `--flat-lists` (9.20 S1c): a whole element read of a flat list (`index`, `index_unchecked`) that `elemfld` could not turn into field reads
+// (its result goes somewhere as a whole) becomes the reads of its fields and a struct built from them. The optimizer then removes the struct
+// where it can (`sroa` follows a struct through a loop and a call that is inlined, `IField` of it is the field itself), and what is left is a
+// struct that needs an object, built where the element was read. An element that the next instruction puts into a list and nothing else
+// uses stays as it is: the code generator copies the row (`rc.flat_fusions`).
+fn flatrows(mut f:sir.Func,cx:tyctx.Cx)->Bool{
+let uses=use_counts(f)
+var changed=false
+for b in 0..f.blocks.len(){
+let insts=f.blocks[b].insts
+var out:List[Int]=[]
+var touched=false
+for k in 0..insts.len(){
+let v=insts[k]
+var rows=false
+match f.values[v].def{
+DInst(IBuiltin(name,args))=>{
+if(name=="index"or name=="index_unchecked")and args.len()==2 and is_int_val(f,args[1]){
+match list_elem(f.ty(args[0])){
+some(et)=>{
+let n=cx.flat_words(et)
+if n>0 and f.ty(v)==et{
+var keep=false
+if uses[v]==1 and k+1<insts.len(){
+match f.values[insts[k+1]].def{
+DInst(IBuiltin(n2,xs))=>keep=(n2=="List.push"and xs.len()==2 and xs[1]==v)or(n2=="List.set"and xs.len()==3 and xs[2]==v)
+_=>{}
+}
+}
+if not keep{
+var adt=-1
+match et{
+TAdt(id,_)=>adt=id
+_=>{}
+}
+let fts=agg_fields(cx,et)
+if adt>=0 and fts.len()==n{
+var fs:List[Int]=[]
+for j in 0..n{
+let nv=f.values.len()
+let nm=if name=="index"and j==0{"List.fld.0"}else{"List.fldu.{j}"}
+f.values.push(sir.ValueData{ty:fts[j],def:sir.ValueDef.DInst(sir.Inst.IBuiltin(nm,[args[0],args[1]])),at:f.values[v].at})
+out.push(nv)
+fs.push(nv)
+}
+f.values[v].def=sir.ValueDef.DInst(sir.Inst.IStruct(adt,fs))
+rows=true
+}
+}
+}
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+if rows{
+touched=true
+}
+out.push(v)
+}
+if touched{
+f.blocks[b].insts=out
+changed=true
 }
 }
 changed

@@ -46,6 +46,16 @@ class Gen:
             fields = [(f'f{i}', r.choice(FIELD_TYPES)) for i in range(n)]
             self.structs.append((f'S{k}', fields))
 
+    def comb(self, ft, a, b):
+        """An expression of the type `ft` made of `a` and `b` (no overflow, so a program does not trap)."""
+        if ft in ('Int', 'I16', 'U8'):
+            return f"{a} ^ {b}"
+        if ft in ('Float', 'F32'):
+            return f"{a} + {b}"
+        if ft == 'Bool':
+            return f"{a} and {b}"
+        return b
+
     def lit(self, st):
         name, fields = st
         return f"{name} {{ " + ", ".join(f"{f}: {t[1](self.r)}" for f, t in fields) + " }"
@@ -85,7 +95,7 @@ class Gen:
             x = r.choice(L)
             y = r.choice(L)
             name, fields = st
-            op = r.randint(0, 22)
+            op = r.randint(0, 27)
             k = r.randint(0, 7)
             if op == 0:
                 body.append(f"    {x}.push({self.lit(st)})")
@@ -139,8 +149,27 @@ class Gen:
                 body.append(f"    if {x}.len() > 0 and {y}.len() > 0 {{\n        {x}[0] = {y}[{y}.len() - 1]\n        {y}[0] = {x}[{x}.len() - 1]\n    }}")
             elif op == 21:
                 body.append(f"    var w{step} = {x}\n    for i in 0..3 {{\n        w{step}.push({self.lit(st)})\n    }}\n    {y} = w{step}")
-            else:
+            elif op == 22:
                 body.append(f"    if {x}.len() > 1 {{\n        let (lo, hi) = ({x}[0], {x}[{x}.len() - 1])\n        {x}[0] = hi\n        {x}[{x}.len() - 1] = lo\n    }}")
+            elif op == 23:
+                # 9.20 S1c: a struct carried through a loop and built from the elements read (the optimizer splits it into scalars)
+                comb = ", ".join(f"{f}: {self.comb(t[0], f'acc{step}.{f}', f'c.{f}')}" for f, t in fields)
+                body.append(f"    if {x}.len() > 0 {{\n        var acc{step} = {x}[0]\n        for i in 1..{x}.len() {{\n            let c = {x}[i]\n            acc{step} = {name} {{ {comb} }}\n        }}\n        {y}.push(acc{step})\n    }}")
+            elif op == 24:
+                # an element read, pushed, and read again by fields afterwards (more than one use)
+                f = fields[0][0]
+                body.append(f"    if {x}.len() > 0 {{\n        let e{step} = {x}[{k} % {x}.len()]\n        {y}.push(e{step})\n        print(\"e {{e{step}.{f}}}\")\n    }}")
+            elif op == 25:
+                # a struct built from the fields of two elements goes into a list by push and by set
+                comb = ", ".join(f"{f}: {self.comb(t[0], f'{x}[0].{f}', f'{y}[{y}.len() - 1].{f}')}" for f, t in fields)
+                body.append(f"    if {x}.len() > 0 and {y}.len() > 0 {{\n        {y}.push({name} {{ {comb} }})\n        {x}[{k} % {x}.len()] = {name} {{ {comb} }}\n    }}")
+            elif op == 26:
+                # map: every element goes through a struct built from its fields
+                comb = ", ".join(f"{f}: {self.comb(t[0], f'{x}[i].{f}', f'{x}[0].{f}')}" for f, t in fields)
+                body.append(f"    if {x}.len() > 0 and {y}.len() < 10 {{\n        for i in 0..{x}.len() {{\n            {y}.push({name} {{ {comb} }})\n        }}\n    }}")
+            else:
+                # the same list read and written at once: a row to a row of one list
+                body.append(f"    if {x}.len() > 1 and {x}.len() < 8 {{\n        for i in 0..{x}.len() {{\n            {x}.push({x}[{x}.len() - 1 - i])\n        }}\n    }}\n    if {x}.len() > 1 {{\n        {x}[0] = {x}[{x}.len() - 1]\n        {x}[{x}.len() - 1] = {x}[1]\n    }}")
             if step % 4 == 3 or step == steps - 1:
                 for s2 in self.structs:
                     for z in 'abc':
