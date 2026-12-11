@@ -12,7 +12,7 @@
 //! `differs` where the backends do not agree on the oracle. The test fails when a row changes without the file changing, so a
 //! later item flips its rows on purpose: read the difference, then `SIQ_BLESS=1 cargo test --release --test traps` writes the
 //! file from the compiler under test. A threaded row (`native4`) depends on which thread ran first, so its output is not
-//! compared (`*`) and, where several workers trap together, its number of reports and its first error line are `?` and `*`.
+//! compared (`*`) and, where several workers trap together, its first error line (which trap came first) is `*`; its number of reports is compared: one.
 //!
 //! `trap_placement_generator` is the small fuzz place: a program of ten scope shapes, run with a shape, a number of
 //! checkpoints and the checkpoint that traps, for `SIQ_TRAPS_N` variants (200) from `SIQ_TRAPS_SEED`; the seed and the
@@ -138,8 +138,8 @@ fn run_all(name: &str, wasm: &Option<Vec<String>>) -> Vec<Option<Seen>> {
     rows
 }
 
-/// Programs whose threaded native row reports a different number of traps, or a different first one, from run to run
-/// (the workers of a `par_map` or `parallel_for` trap together): 9.343 makes it one whole report.
+/// Programs in which several threads trap together (the workers of a `par_map` or `parallel_for`, two children): which trap
+/// is the first one, and so the first error line, is not the same from run to run; the report is one whole report (9.343).
 const REPORTS_VARY: &[&str] = &["p03_par_map_many", "p09_two_children_trap", "q06_parallel_for"];
 
 /// Programs that are not run with a pool of threads: a program with `net.fake` ends in `invalid memory access` or hangs
@@ -147,22 +147,21 @@ const REPORTS_VARY: &[&str] = &["p03_par_map_many", "p09_two_children_trap", "q0
 const NO_POOL: &[&str] = &["p21_server_handler_traps"];
 
 /// What a threaded run (`native4`) gives is the status and the first error line: the output depends on which thread runs
-/// first (a sibling that wakes at the instant of the trap may print one more line), so it is not compared (`*`); the number
-/// of reports and the first error line, where several threads trap together (the first one is not the same each time), are `?` and `*`.
+/// first (a sibling that wakes at the instant of the trap may print one more line), so it is not compared (`*`); nor is the
+/// first error line where several threads trap together (the first one is not the same each time). The number of reports is.
 fn mask(name: &str, backend: &str, s: &Seen) -> Seen {
     if backend != "native4" {
         return s.clone();
     }
     let mut m = Seen { out: "*".into(), ..s.clone() };
     if REPORTS_VARY.contains(&name) {
-        m.reports = usize::MAX;
         m.error = "*".into();
     }
     m
 }
 
 fn row(backend: &str, s: &Seen) -> String {
-    let reports = if s.reports == usize::MAX { "?".to_string() } else { s.reports.to_string() };
+    let reports = s.reports.to_string();
     format!("  {backend}\t{}\t{reports}\t{}\t{}\n", s.status, escape(&s.error), escape(&s.out))
 }
 
@@ -257,11 +256,7 @@ fn the_corpus_has_the_pinned_rows() {
 /// did until 9.342); `message` is a first error line that is not the trap's (`deadlock: ..`); `reports` is more than
 /// one report on standard error (threads, until 9.343). A row that no longer disagrees is removed from this list with the
 /// change that fixed it, so the generator holds it from then on.
-const KNOWN_TODAY: &[(&str, u32, &str)] = &[
-    ("native4", 4, "reports"),
-    ("native4", 4, "message"),
-    ("native4", 8, "reports"),
-];
+const KNOWN_TODAY: &[(&str, u32, &str)] = &[];
 
 fn known(backend: &str, shape: u32, what: &str) -> bool {
     KNOWN_TODAY.contains(&(backend, shape, what))
@@ -377,6 +372,52 @@ fn programs_without_a_trap_leak_nothing() {
             assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{name} with SIQ_THREADS={threads}: {}", o.stdout);
         }
     }
+}
+
+/// Whether standard error is one whole report: `error: ` once, at the start of the first line, a message that is whole (an
+/// index out of range or a division by zero, the traps these programs have), and every other line a line of the trace.
+fn one_whole_report(stderr: &str) -> Result<(), String> {
+    let mut lines = stderr.lines();
+    let head = lines.next().unwrap_or("");
+    let whole = |m: &str| {
+        m == "division by zero"
+            || m.strip_prefix("index ").and_then(|r| r.split_once(" out of bounds for length ")).is_some_and(|(i, n)| i.parse::<i64>().is_ok() && n.parse::<u64>().is_ok())
+    };
+    if !head.strip_prefix("error: ").is_some_and(whole) || stderr.matches("error: ").count() != 1 {
+        return Err(format!("not one whole report: {stderr:?}"));
+    }
+    match lines.find(|l| !l.starts_with("  in ")) {
+        Some(l) => Err(format!("a line that is not of the trace: {l:?} in {stderr:?}")),
+        None => Ok(()),
+    }
+}
+
+/// 9.343: with several threads that trap together (`par_map`, `parallel_for`, two children, on a pool of 4 threads) the
+/// first trap wins: `SIQ_TRAPS_RUNS` (200) runs of each, and standard error is one whole report every time, the status 101.
+#[test]
+fn threads_that_trap_together_write_one_whole_report() {
+    let runs: usize = std::env::var("SIQ_TRAPS_RUNS").ok().and_then(|s| s.parse().ok()).unwrap_or(200);
+    let scratch = common::scratch("traps-one");
+    let ext = if cfg!(windows) { "exe" } else { "bin" };
+    let mut bad = Vec::new();
+    for name in REPORTS_VARY {
+        std::fs::copy(dir().join(format!("{name}.sq")), scratch.join(format!("{name}.sq"))).unwrap();
+        let exe = build(&scratch, name, &[], &format!("{name}.{ext}")).unwrap_or_else(|s| panic!("{name} does not build: {s:?}"));
+        let all: Vec<usize> = (0..runs).collect();
+        let seen_all = common::parallel(&all, |_| {
+            let mut c = Command::new(&exe);
+            c.env("SIQ_THREADS", "4");
+            limited(c)
+        });
+        for (i, o) in seen_all.iter().enumerate() {
+            if o.status != 101 {
+                bad.push(format!("{name} run {i}: status {}", o.status));
+            } else if let Err(e) = one_whole_report(&o.stderr) {
+                bad.push(format!("{name} run {i}: {e}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} runs without one whole report:\n{}", bad.len(), bad.iter().take(10).cloned().collect::<Vec<_>>().join("\n"));
 }
 
 /// The output of `siq test` (`--sim`) with the timings taken out: `ok ... (15 us)` is `ok ...`.
