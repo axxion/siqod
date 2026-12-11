@@ -210,6 +210,7 @@ fn a_package_reached_through_two_parents_gets_what_both_grant() {
     let granted = both.replace("right = { path = \"../right\" }", "right = { path = \"../right\", caps = [\"io\"] }");
     std::fs::write(app.join("siq.toml"), granted).unwrap();
     write_package(&dir, "right", "\n[deps]\nshared = { path = \"../shared\", caps = [\"io\"] }\n", "use shared\n\npub fn quiet() -> Int {\n    1\n}\n");
+    assert_eq!(siq(&app, &["lock", "--accept-caps"]).status.code(), Some(0));
     let out = siq(&app, &["run"]);
     assert!(out.status.success() && text(&out.stdout) == "hi\n", "{}{}", text(&out.stdout), text(&out.stderr));
     let _ = std::fs::remove_dir_all(&dir);

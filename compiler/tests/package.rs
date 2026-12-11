@@ -364,6 +364,10 @@ fn a_dependency_gets_only_the_capabilities_it_is_granted() {
     // Granting it makes the same program build and run.
     let manifest = std::fs::read_to_string(pkg.join("siq.toml")).unwrap().replace("{ path = \"../libs/greet\" }", "{ path = \"../libs/greet\", caps = [\"io\"] }");
     std::fs::write(pkg.join("siq.toml"), manifest).unwrap();
+    // The ceiling grew since the lock was written (by the check that failed): taking it is a word of its own.
+    let out = siq(&pkg, &["run"]);
+    assert!(!out.status.success() && text(&out.stderr).contains("--accept-caps"), "{}", text(&out.stderr));
+    assert!(siq(&pkg, &["lock", "--accept-caps"]).status.success());
     let out = siq(&pkg, &["run"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(text(&out.stdout), "hi\n");
@@ -601,7 +605,7 @@ fn the_lock_pins_dependencies_by_content() {
     // The first build writes the lock.
     assert!(siq(&pkg, &["run"]).status.success());
     let lock = std::fs::read_to_string(pkg.join("siq.lock")).unwrap();
-    let line = lock.lines().next().unwrap();
+    let line = lock.lines().find(|l| l.starts_with("dep ")).unwrap();
     let parts: Vec<&str> = line.split(' ').collect();
     assert_eq!(&parts[..3], ["dep", "greet", "1.4.2"]);
     assert_eq!(parts[3].len(), 64);

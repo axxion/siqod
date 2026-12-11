@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 pub mod json;
+pub mod lockpkg;
 pub mod record;
 pub mod sha256;
 

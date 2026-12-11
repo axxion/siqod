@@ -479,7 +479,7 @@ fn the_second_rule_is_explained_and_marked_and_the_lock_records_the_edition() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert!(text(&out.stdout).contains("at version 0.1.0 (edition 2028)"), "{}", text(&out.stdout));
     let lock = std::fs::read_to_string(dir.join("siq.lock")).unwrap().replace("\r\n", "\n");
-    assert!(lock.starts_with("api 0.1.0\nedition 2028\n"), "{lock}");
+    assert!(lock.starts_with("format 2\napi 0.1.0\nedition 2028\n"), "{lock}");
     assert!(siq(&dir, &["semver"]).status.success());
     std::fs::write(dir.join("siq.lock"), lock.replace("edition 2028\n", "")).unwrap();
     let out = siq(&dir, &["semver"]);
