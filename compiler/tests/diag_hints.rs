@@ -335,3 +335,17 @@ fn the_table_of_effects_is_what_the_signatures_say() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert!(checked >= 20, "{checked}");
 }
+
+#[test]
+fn a_regex_count_is_written_with_an_escaped_brace() {
+    // `{4}` unescaped is the number 4 in the text (so the pattern is `\d4-x`); `\{4}` is the count.
+    let escaped = "fn main() {\n    match regex.compile(\"\\\\d\\{4}-x\") {\n        ok(r) => print(\"{r.matches(\"2024-x\")} {r.matches(\"24-x\")}\")\n        err(e) => print(e)\n    }\n}\n";
+    assert_eq!(common::interp(escaped).unwrap(), "true false\n");
+    assert!(common::codes(escaped).is_empty(), "{:?}", common::codes(escaped));
+    let plain = escaped.replace("\\{4}", "{4}");
+    assert_eq!(common::codes(&plain), ["W0007"]);
+    // `\d` with one backslash passes through (with the warning) and means the same.
+    let single = escaped.replace("\\\\d", "\\d");
+    assert_eq!(common::interp(&single).unwrap(), "true false\n");
+    assert_eq!(common::codes(&single), ["W0010"]);
+}
