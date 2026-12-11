@@ -6,6 +6,7 @@
 //     cube spv                   a window until it is closed
 //     cube spv --auto 40         40 frames, one resize in the middle, the pictures checked against gpu.soft, then it exits
 //     cube spv --bench 300       frame times at 1920 by 1080 (a spinning cube, then 64 cubes), 300 frames each, then it exits
+//     cube spv --timing 300      the 64 cubes at 1920 by 1080 drawn as three labelled spans (the GPU time of each label from the timestamp queries, `d.set_timing`), 300 frames, then it exits
 //     cube spv --forge 300 [W H SM [apart]]   frame times of the forge-like scene (`src/forge.sq`: 5,992 surfels, 64 bobbing characters, a shadow map of SM by SM; default 1920 by 1080 and 128)
 //
 // Without a Vulkan loader, a device that can present, or a desktop, the program prints `skip: REASON` and exits with 0.
@@ -48,6 +49,15 @@ shown:Int
 failed:Int
 last:Int
 run:Run
+}
+/// The GPU times of the labels of the measured frames added up (`--timing`): the labels, their milliseconds, the milliseconds from the first to the last command, the frames, and the calls seen (the warm-up is not counted).
+struct Acc{
+on:Bool
+names:List[Str]
+sums:List[Float]
+gms:Float
+frames:Int
+seen:Int
 }
 struct Bench{
 phase:Int
@@ -117,7 +127,60 @@ ok(Run{depth:z,dw:w,dh:h})
 }
 /// One frame of a job drawn straight into the swap chain: the words of the frame go to the buffer of the frame's slot (free, as `begin_frame` waited for the frame that used it), then `end_frame`
 /// draws and presents. `cpu` is the time from the acquire to the return of `end_frame`, in nanoseconds.
-fn swap_frame(d:vulkan.Device,sc:vulkan.Swapchain,job:Job,angle:F32,cap:Bool,run:Run,t0:time.Instant)->Res[Drawn,gpu.Err]!gpu!time{
+/// What a frame draws, in labelled spans: the draw once (for `--timing`: once as `gbuffer`, four times as `light` and twice as `paint`).
+fn spans(dr:vulkan.Draw,on:Bool)->List[(Str,List[vulkan.Draw])]{
+if not on{
+return [("",[dr])]
+}
+[("gbuffer",[dr]),("light",[dr,dr,dr,dr]),("paint",[dr,dr])]
+}
+/// Adds the times of a frame to the sums (not the first `WARM` calls: the driver and the clocks settle).
+fn acc_add(ta:Shared[Acc],tm:List[(Str,Float)],gms:Float){
+var a=ta.get()
+if not a.on{
+return
+}
+a.seen+=1
+if a.seen<=WARM or tm.is_empty(){
+ta.set(a)
+return
+}
+if a.names.is_empty(){
+for t in tm{
+a.names.push(t.0)
+a.sums.push(0.0)
+}
+}
+if tm.len()==a.names.len(){
+for(i,t)in tm.enumerate(){
+a.sums[i]=a.sums[i]+t.1
+}
+a.gms+=gms
+a.frames+=1
+}
+ta.set(a)
+}
+/// The mean GPU times of the labels of the measured frames, their sum against the first-to-last-command time (the labels leave out what is outside the pass), and the frame time the CPU saw.
+fn acc_report(name:Str,ta:Shared[Acc])!io{
+let a=ta.get()
+if not a.on{
+return
+}
+if a.frames==0{
+io.print("{name}: no GPU timings (no timestamps, or no frame measured)")
+return
+}
+let n=a.frames.to[Float]()
+var sum=0.0
+var text=""
+for(i,l)in a.names.enumerate(){
+text="{text} {l} {a.sums[i]/n}"
+sum+=a.sums[i]/n
+}
+let frame=a.gms/n
+io.print("{name}: GPU ms by label (mean of {a.frames} frames):{text}; sum {sum}; first to last command {frame}; the labels are {sum/frame*100.0} percent of it")
+}
+fn swap_frame(d:vulkan.Device,sc:vulkan.Swapchain,job:Job,angle:F32,cap:Bool,run:Run,t0:time.Instant,ta:Shared[Acc])->Res[Drawn,gpu.Err]!gpu!time{
 let begun=d.begin_frame(sc)?
 match begun{
 none=>ok(Drawn{run:run,shown:false,drawn:false,picture:Bytes.of([]),words:Bytes.of([]),w:0,h:0,cpu:0,gpu:-1})
@@ -128,7 +191,8 @@ let gpu=d.gpu_time_ns(sc,fr.slot)?.unwrap_or(-1)
 let run2=fit_depth(d,run,fr.width,fr.height)?
 let words=job.words(angle,fr.width.to[F32]()/fr.height.to[F32]())
 d.write_host(job.ubs[fr.slot],0,words)?
-let sh=d.end_frame(sc,fr,cube.clear_color(),some(run2.depth),[job.draw(fr.slot,true)],cap)?
+let sh=d.end_frame_labelled(sc,fr,cube.clear_color(),some(run2.depth),spans(job.draw(fr.slot,true),ta.get().on),cap)?
+acc_add(ta,sh.timings,sh.gpu_ms)
 let b=time.now().since(t0).nanos()
 ok(Drawn{run:run2,shown:sh.shown,drawn:true,picture:sh.picture,words:words,w:fr.width,h:fr.height,cpu:b-a,gpu:gpu})
 }
@@ -137,7 +201,8 @@ ok(Drawn{run:run2,shown:sh.shown,drawn:true,picture:sh.picture,words:words,w:fr.
 pub fn main()!io!gpu!fs!ui!env!time{
 let dir=if arg(0)!=""{arg(0)}else{"spv"}
 let auto=if arg(1)=="--auto"{arg(2).parse_int().unwrap_or(40)}else{0}
-let bench=if arg(1)=="--bench"{arg(2).parse_int().unwrap_or(300)}else{0}
+let bench=if arg(1)=="--bench" or arg(1)=="--timing"{arg(2).parse_int().unwrap_or(300)}else{0}
+let timing=arg(1)=="--timing"
 let forge_n=if arg(1)=="--forge"{arg(2).parse_int().unwrap_or(300)}else{0}
 let fw=if arg(3)!=""{arg(3).parse_int().unwrap_or(1920)}else{1920}
 let fh=if arg(4)!=""{arg(4).parse_int().unwrap_or(1080)}else{1080}
@@ -166,12 +231,12 @@ ok(d)=>{
 if forge_n>0{
 forge_in_window(d,dir,forge_n,fsm,fapart)
 }else{
-cube_in_window(d,dir,auto,bench)
+cube_in_window(d,dir,auto,bench,timing)
 }
 }
 }
 }
-fn cube_in_window(d:vulkan.Device,dir:Str,auto:Int,bench:Int)!io!gpu!fs!ui!time{
+fn cube_in_window(d:vulkan.Device,dir:Str,auto:Int,bench:Int,timing:Bool)!io!gpu!fs!ui!time{
 io.print("device: {d.describe()}")
 let size=window.client_size()
 let sc=match d.create_swapchain(size.0,size.1,bench==0){
@@ -195,7 +260,8 @@ panic("scene")
 }
 }
 let cube_job=Job{name:"cube",ubs:scene.ubs,words:|a:F32,r:F32|cube.frame_words(a,r),draw:|slot:Int,swap:Bool|cube.draw_of(scene,slot,swap)}
-var jobs:List[Job]=[cube_job]
+var jobs:List[Job]=if timing{[]}else{[cube_job]}
+let ta=Shared.new(Acc{on:timing,names:[],sums:[],gms:0.0,frames:0,seen:0})
 var crowd_made:Opt[crowd.Crowd]=none
 if bench>0{
 match crowd.make(d,dir,some(sc)){
@@ -205,6 +271,9 @@ jobs.push(Job{name:"64 cubes",ubs:c.mvps,words:|a:F32,r:F32|crowd.mvp_bytes(a,r)
 }
 err(e)=>io.print("FAILED: {e.text()}")
 }
+}
+if timing{
+d.set_timing(true)
 }
 if bench>0{
 match d.enable_timing(sc){
@@ -219,7 +288,7 @@ let st=Shared.new(State{n:0,shown:0,failed:0,last:0,run:Run{depth:z0,dw:1,dh:1}}
 let bn=Shared.new(Bench{phase:0,done:0,ends:[],cpus:[],gpus:[],run:Run{depth:z0,dw:1,dh:1},colour:off})
 let code=window.frame_loop(|_dt|{
 if bench>0{
-run_bench(d,sc,jobs,bench,bn,t0)
+run_bench(d,sc,jobs,bench,bn,t0,ta)
 if bn.get().phase>=2*jobs.len(){
 let _w=d.wait_idle()
 d.destroy_image(bn.get().run.depth)
@@ -245,7 +314,7 @@ var failed=s.failed
 var shown=s.shown
 var last=s.last
 var run=s.run
-match swap_frame(d,sc,cube_job,angle,cap,run,t0){
+match swap_frame(d,sc,cube_job,angle,cap,run,t0,ta){
 err(e)=>{
 io.print("FAILED draw: {e.text()}")
 failed+=1
@@ -379,7 +448,7 @@ io.print("{name}: {n} frames, mean {ms3(mean)} ms ({1000000/(if mean>0{mean}else
 }
 /// Draws `BATCH` frames of the scene of the current phase (phases 0 and 1: the cube and the 64 cubes into the swap chain; 2 and 3: into a picture of our own, 1920 by 1080, the program
 /// waiting for each), and prints the figures when the phase has had its frames.
-fn run_bench(d:vulkan.Device,sc:vulkan.Swapchain,jobs:List[Job],frames:Int,bn:Shared[Bench],t0:time.Instant)!io!gpu!time{
+fn run_bench(d:vulkan.Device,sc:vulkan.Swapchain,jobs:List[Job],frames:Int,bn:Shared[Bench],t0:time.Instant,ta:Shared[Acc])!io!gpu!time{
 var b=bn.get()
 var prev=time.now().since(t0).nanos()
 let swap=b.phase<jobs.len()
@@ -388,7 +457,7 @@ for _k in 0..BATCH{
 if b.phase<2*jobs.len() and b.done<frames+WARM{
 let angle=b.done.to[F32]()*0.0872665
 if swap{
-match swap_frame(d,sc,job,angle,false,b.run,t0){
+match swap_frame(d,sc,job,angle,false,b.run,t0,ta){
 ok(r)=>{
 b=Bench{phase:b.phase,done:b.done,ends:b.ends,cpus:b.cpus,gpus:b.gpus,run:r.run,colour:b.colour}
 if r.drawn{
@@ -409,7 +478,7 @@ b=Bench{phase:2*jobs.len(),done:0,ends:[],cpus:[],gpus:[],run:b.run,colour:b.col
 }
 }
 }else{
-match offscreen_frame(d,job,angle,b,t0,prev){
+match offscreen_frame(d,job,angle,b,t0,prev,ta){
 ok(nb)=>{
 b=nb
 prev=time.now().since(t0).nanos()
@@ -424,17 +493,22 @@ b=Bench{phase:2*jobs.len(),done:0,ends:[],cpus:[],gpus:[],run:b.run,colour:b.col
 }
 if b.phase<2*jobs.len() and b.done>=frames+WARM{
 report("{job.name} {if swap{"into the swap chain"}else{"into a picture of our own, waited for"}} ({sc.size().0}x{sc.size().1})",b.ends,b.cpus,b.gpus)
+acc_report(job.name,ta)
+if ta.get().on{
+ta.set(Acc{on:true,names:[],sums:[],gms:0.0,frames:0,seen:0})
+}
 b=Bench{phase:b.phase+1,done:0,ends:[],cpus:[],gpus:[],run:b.run,colour:b.colour}
 }
 bn.set(b)
 }
 /// One frame of a job drawn into the picture of our own (`render` submits and waits for its fence).
-fn offscreen_frame(d:vulkan.Device,job:Job,angle:F32,b:Bench,t0:time.Instant,prev:Int)->Res[Bench,gpu.Err]!gpu!time{
+fn offscreen_frame(d:vulkan.Device,job:Job,angle:F32,b:Bench,t0:time.Instant,prev:Int,ta:Shared[Acc])->Res[Bench,gpu.Err]!gpu!time{
 let run=fit_depth(d,b.run,b.colour.width,b.colour.height)?
 let a=time.now().since(t0).nanos()
 let words=job.words(angle,b.colour.width.to[F32]()/b.colour.height.to[F32]())
 d.write_host(job.ubs[0],0,words)?
-d.render([vulkan.ColorAtt{target:b.colour,clear:some(cube.clear_color())}],some(vulkan.DepthAtt{target:run.depth,clear:some(1.0)}),[job.draw(0,false)])?
+d.render_labelled([vulkan.ColorAtt{target:b.colour,clear:some(cube.clear_color())}],some(vulkan.DepthAtt{target:run.depth,clear:some(1.0)}),spans(job.draw(0,false),ta.get().on))?
+acc_add(ta,d.timings(),d.gpu_ms())
 let e=time.now().since(t0).nanos()
 var ends=b.ends
 var cpus=b.cpus

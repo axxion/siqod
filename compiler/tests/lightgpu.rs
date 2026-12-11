@@ -79,6 +79,8 @@ fn the_light_shader_agrees_on_the_cpu_path_gpu_soft_and_a_vulkan_device() {
         assert!(out.lines().any(|l| l == "render_images: a mat image never written reads as zeros: 0 bytes differ"), "blank mat missing: {out}");
         assert!(out.lines().any(|l| l.starts_with("1920x1080 noon shadows: render_images ")), "1080p time missing: {out}");
         assert!(out.contains("images ok\n"), "{out}");
+        // C45: the lighting pass is labelled `light` in the GPU timings (or the queue has no timestamps and the list is empty).
+        assert!(out.lines().any(|l| l.starts_with("render_images: GPU timings of the lighting pass: labels ")), "timing label missing: {out}");
         assert!(out.contains("lamps device ok\n") && out.lines().any(|l| l.starts_with("vulkan vs soft lamps 256:")) && out.lines().any(|l| l.starts_with("1920x1080 scale 48.0 64 lights:")), "lamps on the device missing: {out}");
         eprintln!("{}", out.lines().filter(|l| l.starts_with("device: ") || l.starts_with("vulkan vs soft") || l.starts_with("1280x720") || l.starts_with("1920x1080") || l.starts_with("render_images")).collect::<Vec<_>>().join("\n"));
     }

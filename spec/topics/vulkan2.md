@@ -15,3 +15,21 @@ It reads as zeros (colour 0, depth 0.0), and a draw that samples it sees zeros: 
 ## Sizes and bytes
 
 `write_image` takes exactly `w * h * texel` bytes (`VK053` otherwise); `read_image` gives as many, rows from the top. `upload` pads to a multiple of 4 and `read_buffer` gives the padded size. `compiler/tests/vulkan/src/transfer.sq` moves a pattern through sizes that are not a multiple of 8, 16 or 1024 bytes and checks every byte.
+
+## GPU timings by pass (labelled spans and timestamp queries)
+
+Off is the start: no query pool, no extra command in any pass. `d.set_timing(true)` asks for the times. The draws of a pass come in labelled spans, `[(label, draws), ..]`, to `d.render_labelled(colours, depth, spans)`, `d.end_frame_labelled(sc, frame, clear, depth, spans, capture)` and `d.compute_labelled(spans)`; the spans of one label add up. The old `render`, `end_frame` and `compute` take a plain list (one span labelled `""`), and `Draw` and `Dispatch` are as they were, so no existing code changes. (`std.lightgpu` labels its pass `light`.)
+
+```text
+d.set_timing(true)
+d.render_labelled(colour, depth, [("gbuffer", g_draws), ("light", [lamp]), ("paint", p_draws)])?
+for t in d.timings() { io.print("{t.0}: {t.1} ms") }    // this very call, labels in order of first appearance
+let sh = d.end_frame_labelled(sc, fr, clear, depth, spans, false)?
+io.print("{sh.timings} of {sh.gpu_ms} ms")              // the frame two back (below)
+```
+
+- `render` and `compute` wait for the queue, so `d.timings() -> List[(Str, Float)]` (milliseconds) and `d.gpu_ms()` (first to last command) are those of the call just made. `end_frame` is asynchronous: `Shown.timings` and `Shown.gpu_ms` are those of the last frame that used the same slot, the frame two back (`begin_frame` waited for its fence, so the queries are read at once, without `WAIT`); empty for the first two frames and after a frame that was not submitted.
+- A timestamp (bottom of the pipe) is written at the start of the commands, at the start of the pass, after each span and at the end; `VK_QUERY_RESULT_64_BIT`, `timestampPeriod` from the limits, `timestampValidBits` masks the difference. The first span starts with the commands, so the transitions before the pass, the clears at its start and (in `end_frame`) a wait for the image are the first label's; the last span ends after the pass. The labels tile the pass: they add up to `gpu_ms` less what follows the pass (a capture copy). GTX 1050 Ti, 64 cubes at 1920x1080 in three labels: they were 99.3 percent of `gpu_ms`.
+- At most 61 spans a pass (the draws of later ones count in the 61st); a span without draws is left out.
+- No timestamps (`timestamp_bits` 0, or the pool cannot be made): every list is empty and nothing is recorded, never an error. `d.timing_commands()` counts the timestamp and reset commands recorded since `open` (0 while off), `d.timing_works()` says whether queries are taken, `d.simulate_no_timestamps(true)` is the test hook of that path. `d.set_timing(false)` clears the lists.
+- Older calls stay: `d.enable_timing(sc)` (`VK068` where there are no timestamps) turns timing on, and `d.gpu_time_ns(sc, frame.slot) -> Res[Opt[Int]]` after `begin_frame` is the render pass of that slot's frame before, in nanoseconds.

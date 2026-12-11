@@ -67,3 +67,41 @@ fn a_cube_spins_in_a_window_on_vulkan_or_the_machine_has_none() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// C45: three labelled spans of draws (`gbuffer`, `light`, `paint`) drawn into the swap chain and into a picture of our own with `d.set_timing(true)`: `end_frame` (`Shown.timings`, the frame two back) and `render`
+/// (`d.timings()`) give the milliseconds of each label, and the labels add up to the time from the first to the last command of the frame within 10 percent. Where the queue has no timestamps the line says so.
+#[test]
+fn labelled_spans_are_timed_on_the_gpu_in_a_window_or_the_machine_has_none() {
+    let dir = package("vulkan-cube-timing");
+    let exe = dir.join(if cfg!(windows) { "cube.exe" } else { "cube" });
+    let o = common::siq_in(&dir, &["build", "src/main.sq", "-o", &exe.to_string_lossy()]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let spv = dir.join("spv");
+    let o = common::siq_in(&dir, &["shader", "-o", &spv.to_string_lossy()]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    let ran = common::run_exe(&exe, &[&spv.to_string_lossy(), "--timing", "120"]);
+    let out = common::text(&ran.stdout);
+    let err = String::from_utf8_lossy(&ran.stderr).into_owned();
+    assert_eq!((ran.status.code(), err.as_str()), (Some(0), ""), "{out}");
+    if let Some(why) = out.strip_prefix("skip: ") {
+        eprintln!("skipped: no Vulkan window here ({})", why.trim());
+    } else {
+        assert!(!out.contains("FAILED") && out.ends_with("closed 0\n"), "{out}");
+        let lines: Vec<&str> = out.lines().filter(|l| l.starts_with("64 cubes: ")).collect();
+        let timed: Vec<&&str> = lines.iter().filter(|l| l.contains("GPU ms by label")).collect();
+        if timed.is_empty() {
+            // A queue without timestamps: the lists are empty and the program says so (never an error).
+            assert!(lines.iter().any(|l| l.contains("no GPU timings")), "{out}");
+        } else {
+            // The swap chain and the picture of our own, each with the three labels in order, and the labels are 90 to 100.5 percent of the frame.
+            assert_eq!(timed.len(), 2, "{out}");
+            for l in timed {
+                assert!(l.contains(" gbuffer ") && l.contains(" light ") && l.contains(" paint "), "{l}");
+                let pct: f64 = l.split("the labels are ").nth(1).and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or(0.0);
+                assert!((90.0..=100.5).contains(&pct), "labels are {pct} percent of the frame: {l}");
+            }
+        }
+        eprintln!("{}", lines.join("\n"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

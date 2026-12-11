@@ -60,6 +60,12 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
         // 5.9g2d2: a 32-bit float texture is not filterable: its bind group gets a nearest twin of a filtering sampler (`float group ok`: the twin made, none for a nearest sampler, `VK055` for a group that mixes
         // a float texture with a texture of another kind and a linear sampler), and the scene `float_nearest` draws the same blocks as `gpu.soft` through linear samplers.
         assert!(out.lines().any(|l| l == "float group ok"), "float group missing: {out}");
+        // C45: GPU timings by label (`timing.sq`): off records no timestamp command (0 commands, empty lists), the hook of a queue without timestamps gives empty lists and records nothing, and on the labels
+        // round-trip (A A B A C gives A, B, C; eight timestamp commands for four spans) for `render` and `compute`.
+        assert!(out.lines().any(|l| l == "timing off: 3 passes recorded 0 timestamp commands, timings 0"), "timing off missing: {out}");
+        assert!(out.lines().any(|l| l == "timing hook: no timestamps: 0 timings, 0 commands, works false"), "timing hook missing: {out}");
+        assert!(out.lines().any(|l| l.starts_with("timing: this queue has no timestamps") || (l.starts_with("timing labels A A B A C: [A,B,C]") && l.ends_with("8 timestamp commands"))), "timing labels missing: {out}");
+        assert!(out.lines().any(|l| l == "timing ok"), "timing missing: {out}");
         // C37: patterned bytes written to and read from images and buffers come back exact at awkward sizes, an image never written reads as zeros, and 2 MiB each way takes milliseconds (`transfer.sq`).
         assert!(out.lines().any(|l| l.starts_with("transfer 960x540 (2073600 bytes), best of 8: write_image ")), "transfer timing missing: {out}");
         assert!(out.lines().any(|l| l == "transfer ok"), "transfer missing: {out}");
