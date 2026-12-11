@@ -121,3 +121,172 @@ cargo test --release --test proofs                     # both, and --verify-proo
 ```
 
 `--verify-proofs` is not in `siq help`. The default run records nothing: a prover that is not asked for certificates carries one integer per row (an id that is -1), and the build is as fast as before (see the Log of 9.62 for the measurement). With the flag the listing ends with `proofs: N certificates checked, M rejected`; a contract that needs several cubes (the cases of an `or`) or a `where` bound with `==` needs one certificate for each. The checked run is the one to use on a change to `contracts.sq` or `linarith.sq`; `compiler/tests/tools/check_mutants.py` has it as tier P, so a mutant of the provers that makes a proof the checker rejects is caught there.
+
+## Cross-platform sweep (2026-12-11)
+
+Many changes had been verified on Windows only or on part of the suites, so every test binary of `compiler/tests` (142) was run one at a time (`cargo test --release --no-fail-fast --test NAME`, the compiler named by `SIQ`) on the tree of commit f9575511, on three systems: Windows 11 x86-64, Linux x86-64 (Ubuntu 24.04 in WSL, GNU binutils 2.42, node 18) and macOS 27 on Apple Silicon (shared machine, default `kern.ipc.somaxconn` of 128 and 256 open files per process, node 26). On each system the compiler was built by `bootstrap/bootstrap.sh` (`bootstrap.ps1`) from the pinned seed of 557ed90 (the macOS seed file checked against `bootstrap/seeds.sha256`): stage 2 equals stage 3 everywhere. A suite that failed was run again alone, then the cause was read. The first run on Linux and macOS used the tree unchanged; Windows ran after the fixes below, and the three suites that are red on all systems were also run on Windows before the fixes as the control.
+
+**First run (before any fix):** Windows 1 suite red (`android`, a hang, below; `audio_win`, `bounds_exact` and `window` red in the control), Linux 5 suites red, macOS 8 suites red. Passing tests: Windows 1,256, Linux 1,255, macOS 1,242 (the counts differ where a test is only for one system). **After the fixes:** Windows 142 of 142 suites green, Linux 142 of 142, macOS 139 of 142 (`cli`, `native`, `opt`, all three for one cause, items 9.266 and 9.267 in `tasks.md`).
+
+### The red tests
+
+| Test | Systems | Cause | What was done |
+| --- | --- | --- | --- |
+| `audio_win` `a_dependency_needs_the_audio_capability`, `window` `a_dependency_needs_the_ui_capability_to_open_a_window` | all | Since the lock ceiling (9.113) a dependency granted a capability the lock does not record is refused until `siq lock --accept-caps`; the two tests granted `audio` / `ui` and checked at once | the tests write the lock first |
+| `bounds_exact` (both tests) | all | 9.93 made a call of a closure that was just made a direct call: a closure called where it is made (also one that captures) is free, so `!noalloc` accepts it and the bench no longer counts its allocation; the table still expected a refusal and the old counts. A Mac run also read 3.06 allocs/op for 3 (the tolerance was 0.05) | the refused closures are now passed to a function that is not inlined, the counts follow, the tolerance is 0.2 |
+| `hashes` `the_sha_instructions_are_encoded_as_the_reference_disassembler_reads_them` | Linux, macOS | the image has no section headers, so GNU `objdump -d` prints nothing (`objdump has no cpuid`); the `objdump` of macOS is LLVM's and prints other text | `-D -b binary -m i386:x86-64`, and the comparison is made only when `objdump --version` says GNU |
+| `fuzz_found` (wasm backend) | Linux | node 18 has no `WASI.getImportObject()`; every wasm case ended with status 134 | `wasm_node.mjs` uses `wasi.wasiImport` when there is no `getImportObject` |
+| `mcp` (8 tests) | macOS | the scratch directory is under `/var/folders`, a link to `/private/var`; the server's root is the real path of its working directory, so a path given as `/var/...` is outside the root | `common::tmp_base` gives the real name on macOS |
+| `android` | Windows with a device | the example `netplay_echo/src/server.sq` serves until it is stopped; the test ran it on the device and on the interpreter (35 minutes lost, then a 600 s kill). The Linux, macOS and RISC-V tests already skip `server` | `android.rs` and `ios.rs` skip it too; the suite is green on the device (9 tests, 8 minutes) |
+| `native` `network_options_backlog_and_write_parts`, `opt` (`net_options.sq` under every pass setting), `cli` `run_prints_what_was_recorded_on_the_programs_of_the_repository` | macOS | `net_options.sq` needs a backlog of 300 and macOS cuts it to `kern.ipc.somaxconn` (128): `connections kept in the backlog 128 failed 172`; `net_idle.sq` needs more than 256 open files (green with `ulimit -n 8192`) and, in the interpreter only, prints `woke in the order they waited false` in about two runs of three while the native program prints `true` | not fixed: item 9.266 (the machine's limits) and item 9.267 (the order of the wake-ups of the interpreter on macOS) |
+
+No other test was red on any system, and none was a flake after the first run except the 3.06 allocs/op above. Not run anywhere in the sweep: what needs a host that none of the three has (a booted Android device on Linux and macOS, an iOS simulator, PostgreSQL where the suite cannot find `SIQ_PG_BIN`, a GPU where the suite cannot open one): such a test prints `skipped:` and passes, as it does in every run.
+
+### Every suite
+
+Each cell is the number of passing tests of the suite on that system (a note says when the first run was red). The first line of a pair of numbers that differ is a test that exists for one system only.
+
+| Suite | Windows | Linux | macOS | Notes |
+| --- | --- | --- | --- | --- |
+| android | 9 (first run 1 red, green after the fix) | 9 | 9 | W: the server example ran on the device for ever; fixed (skip). Linux and macOS have no device, the device tests skip |
+| art | 69 | 69 | 69 |  |
+| art_tools | 7 | 7 | 7 |  |
+| art_watch | 5 | 5 | 5 |  |
+| audio | 7 | 7 | 7 |  |
+| audio_win | 3 (control before the fix: 1 red) | 3 (first run 1 red, green after the fix) | 3 (first run 1 red, green after the fix) | lock needs --accept-caps; fixed in the test |
+| bench | 8 | 8 | 8 |  |
+| bench_gen | 4 | 4 | 4 |  |
+| bidi | 5 | 5 | 5 |  |
+| bigint | 5 | 5 | 5 |  |
+| bits | 6 | 6 | 6 |  |
+| bootstrap | 2 | 2 | 2 |  |
+| bounds | 9 | 9 | 9 |  |
+| bounds_exact | 2 (control before the fix: 2 red) | 2 (first run 2 red, green after the fix) | 2 (first run 2 red, green after the fix) | closures that are called where they are made are free since 9.93; table updated, allocs/op tolerance 0.2 (macOS read 3.06 for 3) |
+| cbor | 5 | 5 | 5 |  |
+| ceiling | 6 | 6 | 6 |  |
+| cheader | 7 | 7 | 7 |  |
+| cli | 31 | 32 | 31 ok + 1 red | macOS: net_options.sq and net_idle.sq (9.266, 9.267) |
+| codegen_regs | 4 | 4 | 4 |  |
+| compound_once | 1 | 1 | 1 |  |
+| constgen | 10 | 10 | 10 |  |
+| contracts | 16 | 16 | 16 |  |
+| corpus | 2 | 2 | 2 |  |
+| coverage | 17 | 17 | 17 |  |
+| deep | 5 | 5 | 5 |  |
+| deque | 5 | 5 | 5 |  |
+| diff | 12 | 12 | 12 |  |
+| dispatch | 4 | 4 | 4 |  |
+| dyn_trait | 9 | 9 | 9 |  |
+| editions | 11 | 11 | 11 |  |
+| effect_ceiling | 7 | 7 | 7 |  |
+| elemfld | 6 | 6 | 6 |  |
+| examples | 2 | 2 | 2 |  |
+| expect | 1 | 1 | 1 |  |
+| f32 | 6 | 6 | 6 |  |
+| fenv | 1 | 2 | 2 |  |
+| ffi_abi | 1 | 1 | 2 |  |
+| ffi_open | 3 | 3 | 3 |  |
+| first_try | 18 | 18 | 18 |  |
+| fixint | 12 | 12 | 12 |  |
+| flatlist | 7 | 7 | 5 |  |
+| float_order | 5 | 5 | 5 |  |
+| floattext | 3 | 3 | 3 |  |
+| fma | 2 | 2 | 2 |  |
+| fp | 9 | 9 | 9 |  |
+| freestanding | 3 | 3 | 0 |  |
+| freestanding_riscv64 | 4 | 4 | 4 |  |
+| fs_handles | 8 | 8 | 8 |  |
+| fs_links | 2 | 2 | 2 |  |
+| fuzz | 12 | 12 | 12 |  |
+| fuzz_blocks | 9 | 9 | 9 |  |
+| fuzz_diff | 5 | 5 | 5 |  |
+| fuzz_found | 1 | 1 (first run 1 red, green after the fix) | 1 | Linux: node 18 has no WASI.getImportObject; wasm_node.mjs falls back |
+| fuzz_native | 9 | 9 | 9 |  |
+| gfx | 8 | 8 | 8 |  |
+| gpu | 38 | 38 | 38 |  |
+| h2 | 13 | 13 | 13 |  |
+| hashes | 7 | 7 (first run 1 red, green after the fix) | 7 (first run 1 red, green after the fix) | Linux: GNU objdump needs -D -b binary on an image with no sections; macOS: its objdump is LLVM, only GNU objdump is compared |
+| heap_check | 5 | 5 | 5 |  |
+| hof | 7 | 7 | 6 |  |
+| hot_reload | 6 | 6 | 6 |  |
+| http_server | 11 | 11 | 11 |  |
+| i18n | 3 | 3 | 3 |  |
+| input | 13 | 12 | 13 |  |
+| input_evdev | 1 | 3 | 1 |  |
+| intparse | 6 | 6 | 6 |  |
+| ios | 4 | 4 | 8 | macOS ran with SIQ_IOS_SIMULATOR=none (no simulator started); Linux and Windows run the 4 that need no Mac |
+| jpeg | 3 | 3 | 3 |  |
+| kdf | 5 | 5 | 5 |  |
+| lang_gaps | 8 | 8 | 8 |  |
+| lightgpu | 2 | 2 | 2 |  |
+| linux_arm64 | 8 | 8 | 8 |  |
+| linux_riscv64 | 5 | 5 | 5 |  |
+| lock_ceiling | 8 | 8 | 8 |  |
+| lock_frozen | 2 | 2 | 2 |  |
+| lock_malformed | 3 | 3 | 3 |  |
+| lsp | 8 | 8 | 8 |  |
+| macos | 2 | 2 | 5 |  |
+| map_range | 4 | 4 | 4 |  |
+| mathfn | 6 | 6 | 6 |  |
+| mcp | 26 | 26 | 26 (first run 8 red, green after the fix) | macOS: /var is a link to /private/var; the scratch directory is now given by its real name |
+| native | 114 | 113 | 109 ok + 2 red | macOS: network_options_backlog_and_write_parts (somaxconn 128), net_idle needs more than 256 open files (9.266) |
+| native_flush | 15 | 15 | 15 |  |
+| netplay_pong | 3 | 3 | 3 |  |
+| ogg | 3 | 3 | 3 |  |
+| opt | 30 | 30 | 29 ok + 1 red | macOS: net_options.sq, every pass setting (9.266) |
+| opt_exh | 3 | 3 | 3 | 1 ignored (the full division check, run by hand) |
+| package | 41 | 41 | 41 | 1 ignored |
+| pair_mut | 3 | 3 | 3 |  |
+| par | 5 | 5 | 5 |  |
+| parsefloat | 2 | 2 | 2 |  |
+| pe_manifest | 3 | 2 | 2 |  |
+| pg | 7 | 7 | 7 |  |
+| places | 3 | 3 | 3 |  |
+| platformer | 6 | 6 | 6 |  |
+| proc_capture | 3 | 3 | 3 |  |
+| profile | 8 | 8 | 8 |  |
+| proofs | 4 | 4 | 4 |  |
+| prop | 4 | 4 | 4 |  |
+| quadratic | 6 | 6 | 6 |  |
+| rand | 7 | 7 | 7 |  |
+| ranges | 4 | 4 | 4 |  |
+| rational | 6 | 6 | 6 |  |
+| rc | 10 | 10 | 10 |  |
+| repair | 16 | 16 | 16 |  |
+| repro | 3 | 3 | 3 |  |
+| robust | 1 | 1 | 1 |  |
+| run | 12 | 12 | 12 |  |
+| save | 5 | 5 | 5 |  |
+| shipped | 21 | 21 | 21 |  |
+| signals | 5 | 6 | 6 |  |
+| sim | 8 | 8 | 8 |  |
+| simd | 5 | 5 | 5 |  |
+| slotmap | 6 | 6 | 6 |  |
+| sorting | 4 | 4 | 4 |  |
+| source_text | 5 | 5 | 5 |  |
+| spec | 6 | 6 | 6 |  |
+| sqlite | 12 | 12 | 12 |  |
+| std | 63 | 61 | 61 |  |
+| steam_lib | 0 | 1 | 1 |  |
+| str_append | 4 | 4 | 4 |  |
+| task | 13 | 14 | 13 |  |
+| text_speed | 6 | 6 | 6 |  |
+| toml | 5 | 5 | 5 |  |
+| tools | 6 | 6 | 6 |  |
+| trust | 6 | 7 | 7 |  |
+| tz | 7 | 7 | 7 |  |
+| tzif | 8 | 8 | 8 |  |
+| ui_spike | 3 | 3 | 3 |  |
+| unicode | 10 | 10 | 10 |  |
+| vec32 | 6 | 6 | 6 |  |
+| verify | 4 | 4 | 4 |  |
+| vulkan | 1 | 1 | 1 |  |
+| vulkan_window | 2 | 2 | 2 |  |
+| wasm | 13 | 13 | 13 |  |
+| wasm_flush | 2 | 2 | 2 |  |
+| web | 18 | 18 | 18 |  |
+| web_fake | 15 | 15 | 15 |  |
+| window | 15 (control before the fix: 1 red) | 16 (first run 1 red, green after the fix) | 16 (first run 1 red, green after the fix) | lock needs --accept-caps; fixed in the test |
+| words | 4 | 4 | 4 |  |
+| ws | 8 | 8 | 8 |  |
+| zstd | 5 | 5 | 5 |  |
