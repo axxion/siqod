@@ -1,6 +1,8 @@
 // The prover of the `where` bounds on integer parameters (8.7, `docs/design.md` 3.5a): Fourier-Motzkin elimination on linear
 // constraints `k1*x1 + .. + c >= 0` over the integers (the comparisons of an assumption or a goal, negated). It answers whether the
 // assumptions make a goal true for every value; "no" means unproved, not false.
+use pkg.proofcheck
+use pkg.proofrec
 use pkg.types
 pub struct Cn{
 pub terms:List[(Str,Int)]
@@ -99,14 +101,18 @@ return [[diff(l,r,0)]]
 }
 [[diff(l,r,-1)],[diff(r,l,-1)]]
 }
-fn tighten(c:Cn)->Cn{
-if c.terms.is_empty(){
-return c
-}
+fn gcd_terms(c:Cn)->Int{
 var g=0
 for t in c.terms{
 g=gcd(g,t.1)
 }
+g
+}
+fn tighten(c:Cn)->Cn{
+if c.terms.is_empty(){
+return c
+}
+let g=gcd_terms(c)
 if g<=1{
 return c
 }
@@ -117,44 +123,116 @@ q=q-1
 }
 Cn{terms:c.terms.map(|t|(t.0,t.1/g)),c:q}
 }
-/// Whether the constraints have no integer solution (a "no" is "do not know").
-fn infeasible(cs:List[Cn])->Bool{
-var cur=cs.map(|c|tighten(c))
+/// `c` as the row `-c.c - sum <= 0` of `proofcheck`, the variables numbered by `keys` and in increasing order.
+fn row_of(c:Cn,keys:List[Str])->proofcheck.Row{
+var ps:List[(Int,Int)]=[]
+for t in c.terms{
+let at=keys.index_of(t.0).unwrap_or(-1)
+var i=ps.len()
+ps.push((at,0-t.1))
+while i>0 and ps[i-1].0>ps[i].0{
+let tmp=ps[i-1]
+ps[i-1]=ps[i]
+ps[i]=tmp
+i-=1
+}
+}
+proofcheck.Row{c:0-c.c,vs:ps.map(|p|p.0),cs:ps.map(|p|p.1)}
+}
+/// A constraint with a number past 2^30 is not looked at (the arithmetic below then cannot overflow).
+fn small(c:Cn)->Bool{
+if big(c.c){
+return false
+}
+for t in c.terms{
+if big(t.1){
+return false
+}
+}
+true
+}
+/// Whether the constraints have no integer solution (a "no" is "do not know"). With `on` the refutation is also written down (9.62): the
+/// certificate for `proofcheck` is the second member.
+pub fn infeasible(cs:List[Cn],on:Bool)->(Bool,proofcheck.Cert){
+var rec=proofrec.new(on)
+var keys:List[Str]=[]
+var hyps:List[proofcheck.Row]=[]
+for c in cs{
+if not small(c){
+return (false,proofcheck.Cert{hyps:[],eq:[],steps:[]})
+}
+if on{
+for t in c.terms{
+if not keys.contains(t.0){
+keys.push(t.0)
+}
+}
+}
+}
+if on{
+for c in cs{
+hyps.push(row_of(c,keys))
+}
+}
+var cur:List[Cn]=[]
+var ids:List[Int]=[]
+for i in 0..cs.len(){
+let t=tighten(cs[i])
+let g=gcd_terms(cs[i])
+cur.push(t)
+ids.push(if g>1 and not cs[i].terms.is_empty(){rec.cut(rec.hyp(i,1),g)}else{rec.hyp(i,1)})
+}
 var rounds=0
 while rounds<64{
 rounds+=1
-for c in cur{
-if c.terms.is_empty()and c.c<0{
-return true
+for i in 0..cur.len(){
+if cur[i].terms.is_empty()and cur[i].c<0{
+if not on{
+return (true,proofcheck.Cert{hyps:[],eq:[],steps:[]})
+}
+return (true,proofrec.certificate(rec,ids[i],hyps,hyps.map(|_h|false)))
 }
 }
-cur=cur.filter(|c|not c.terms.is_empty())
+var live:List[Cn]=[]
+var live_ids:List[Int]=[]
+for i in 0..cur.len(){
+if not cur[i].terms.is_empty(){
+live.push(cur[i])
+live_ids.push(ids[i])
+}
+}
+cur=live
+ids=live_ids
 if cur.is_empty(){
-return false
+return (false,proofcheck.Cert{hyps:[],eq:[],steps:[]})
 }
 let v=cur[0].terms[0].0
-var pos:List[Cn]=[]
-var neg:List[Cn]=[]
+var pos:List[Int]=[]
+var neg:List[Int]=[]
 var rest:List[Cn]=[]
-for c in cur{
-let k=coef_of(c,v)
+var rest_ids:List[Int]=[]
+for i in 0..cur.len(){
+let k=coef_of(cur[i],v)
 if k>0{
-pos.push(c)
+pos.push(i)
 }else if k<0{
-neg.push(c)
+neg.push(i)
 }else{
-rest.push(c)
+rest.push(cur[i])
+rest_ids.push(ids[i])
 }
 }
 if pos.len()*neg.len()+rest.len()>400{
-return false
+return (false,proofcheck.Cert{hyps:[],eq:[],steps:[]})
 }
-for p in pos{
-for n in neg{
+for pi in pos{
+for ni in neg{
+let p=cur[pi]
+let n=cur[ni]
 let a=coef_of(p,v)
 let b=0-coef_of(n,v)
 if big(a)or big(b)or big(p.c)or big(n.c){
-return false
+return (false,proofcheck.Cert{hyps:[],eq:[],steps:[]})
 }
 var terms:List[(Str,Int)]=[]
 for t in p.terms{
@@ -170,34 +248,46 @@ terms.push((t.0,t.1*a))
 let m=merge(terms)
 for t in m{
 if big(t.1){
-return false
+return (false,proofcheck.Cert{hyps:[],eq:[],steps:[]})
 }
 }
-rest.push(tighten(Cn{terms:m,c:p.c*b+n.c*a}))
+let raw=Cn{terms:m,c:p.c*b+n.c*a}
+let g=gcd_terms(raw)
+let id=rec.comb(ids[pi],b,ids[ni],a)
+rest.push(tighten(raw))
+rest_ids.push(if g>1 and not m.is_empty(){rec.cut(id,g)}else{id})
 }
 }
 cur=rest
+ids=rest_ids
 }
-false
+(false,proofcheck.Cert{hyps:[],eq:[],steps:[]})
 }
 /// Whether `goal` follows from `assume`, each a comparison `(lhs, op, rhs)` of integer arguments.
 pub fn proves(assume:List[(types.Ty,Str,types.Ty)],goal:(types.Ty,Str,types.Ty))->Bool{
+proves_cert(assume,goal,false).0
+}
+/// `proves`, and with `on` the certificates of its refutations (one for each way the goal can fail), for `proofcheck`.
+pub fn proves_cert(assume:List[(types.Ty,Str,types.Ty)],goal:(types.Ty,Str,types.Ty),on:Bool)->(Bool,List[proofcheck.Cert]){
 var base:List[Cn]=[]
 for a in assume{
 for c in holds(a.0,a.1,a.2){
 base.push(c)
 }
 }
+var certs:List[proofcheck.Cert]=[]
 for alt in fails(goal.0,goal.1,goal.2){
 var cs=base
 for c in alt{
 cs.push(c)
 }
-if not infeasible(cs){
-return false
+let r=infeasible(cs,on)
+if not r.0{
+return (false,[])
 }
+certs.push(r.1)
 }
-true
+(true,certs)
 }
 /// The truth of a comparison of two numbers.
 pub fn compare(a:Int,op:Str,b:Int)->Bool{

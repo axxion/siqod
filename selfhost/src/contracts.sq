@@ -16,6 +16,8 @@
 // its test would turn a panic into a result. The prover's own arithmetic is checked: an overflow in it is "cannot tell". Every size is capped (variables, constraints, cases, paths).
 use pkg.ast
 use pkg.diag
+use pkg.proofcheck
+use pkg.proofrec
 use pkg.resolver
 use pkg.typeck
 use pkg.types
@@ -40,7 +42,7 @@ fn cadd(a:Int,b:Int)->Opt[Int]{
 if b>0 and a>9223372036854775807-b{
 return none
 }
-if b<0 and a<-9223372036854775807-1-b{
+if b<0 and a<-9223372036854775807-b{
 return none
 }
 some(a+b)
@@ -187,15 +189,32 @@ s="{s},{l.cs[i]}v{l.vs[i]}"
 }
 s
 }
+// Whether `proofcheck` can follow the term: it keeps every number off the least `Int`, so that a sign change cannot overflow.
+fn fits(l:Lin)->Bool{
+if l.c< -9223372036854775807{
+return false
+}
+for k in l.cs{
+if k< -9223372036854775807{
+return false
+}
+}
+true
+}
+// The gcd of the absolute values of the coefficients.
+fn gcd_of(l:Lin)->Int{
+var g=0
+for c in l.cs{
+g=gcd_i(g,if c<0{-c}else{c})
+}
+g
+}
 // Divide by the gcd of the coefficients: `sum <= -c` becomes `sum / g <= floor(-c / g)`, the tightening that makes the elimination see integers.
 fn norm_le(l:Lin)->Lin{
 if l.vs.is_empty()or l.bad{
 return l
 }
-var g=0
-for c in l.cs{
-g=gcd_i(g,if c<0{-c}else{c})
-}
+let g=gcd_of(l)
 if g<=1{
 return l
 }
@@ -730,11 +749,25 @@ exits:List[St]
 weak:Bool
 // The unknowns that are functions of others (see `Def`), by variable.
 defs:Map[Int,Def]
+// `--verify-proofs` (9.62): every refutation is re-checked by `proofcheck`; how many were, and the ones it rejected. `fname` and `what`
+// name the function and the goal for the message.
+verify:Bool
+nproofs:Int
+badproofs:List[Str]
+fname:Str
+what:Str
 }
 // What the analysis of one function leaves: the verdicts of its own contracts, and what its calls showed about the contracts of others.
 struct FnOut{
 vs:List[Verdict]
 sites:List[(Int,Int,List[Bool])]
+nproofs:Int
+badproofs:List[Str]
+}
+/// What `--verify-proofs` found: the refutations the checker accepted, and the messages of those it rejected (each a bug of the prover).
+pub struct ProofReport{
+pub checked:Int
+pub bad:List[Str]
 }
 impl P{
 fn fresh(mut self,name:Str,kind:Int,is_bool:Bool)->Int{
@@ -1203,6 +1236,7 @@ for h in c2.hyps{
 fs.push(h)
 }
 fs.push(fneg(conj))
+self.what="`requires` {k+1} of the call to `{f.name.name}`"
 let sv=self.solve(fs)
 if sv==0{
 ok=true
@@ -1547,38 +1581,63 @@ self.opaque(e,mut st)
 }
 // ------------------------------------------------------------------------------------------------ solving
 // Whether the cube has no integer point: eliminate the equalities that have a unit coefficient, then Fourier-Motzkin on the rest.
-// `false` is "cannot tell".
-fn refute_cube(self,c:Cube)->Bool{
+// `false` is "cannot tell". With `self.verify` every refutation is written down as the steps that make it (`Rec`) and re-checked by
+// `proofcheck` (9.62); a normal run records nothing (`rec.on` is false and every id is -1).
+fn refute_cube(mut self,c:Cube)->Bool{
+var rec=proofrec.new(self.verify)
 var les:List[Lin]=[]
-for l in c.les{
-if l.bad{
+var lid:List[Int]=[]
+for i in 0..c.les.len(){
+let l=c.les[i]
+if l.bad or not fits(l){
 return false
 }
 les.push(l)
+lid.push(rec.hyp(i,1))
 }
 var pending=c.eqs
+var pid:List[Int]=[]
+var nid:List[Int]=[]
+for j in 0..c.eqs.len(){
+if not fits(c.eqs[j]){
+return false
+}
+pid.push(rec.hyp(c.les.len()+j,1))
+nid.push(rec.hyp(c.les.len()+j,-1))
+}
 while not pending.is_empty(){
 let e0=match pending.pop(){
 some(x)=>x
 none=>break
 }
+let p0=pid.pop().unwrap_or(-1)
+let n0=nid.pop().unwrap_or(-1)
 if e0.bad{
 return false
 }
 if e0.vs.is_empty(){
 if e0.c!=0{
+self.certify(c,rec,if e0.c>0{p0}else{n0})
 return true
 }
 continue
 }
-var g=0
-for k in e0.cs{
-g=gcd_i(g,if k<0{-k}else{k})
-}
+let g=gcd_of(e0)
 if e0.c%g!=0{
+// The two sides, cut by `g`, add up to `1 <= 0`.
+let a=rec.cut(p0,g)
+let b=rec.cut(n0,g)
+let sum=rec.comb(a,1,b,1)
+self.certify(c,rec,sum)
 return true
 }
 let e=Lin{c:e0.c/g,vs:e0.vs,cs:e0.cs.map(|x|x/g),bad:false}
+var ep=p0
+var en=n0
+if g>1{
+ep=rec.cut(p0,g)
+en=rec.cut(n0,g)
+}
 var at=-1
 for i in 0..e.cs.len(){
 if e.cs[i]==1 or e.cs[i]==-1{
@@ -1587,51 +1646,74 @@ at=i
 }
 if at<0{
 les.push(e)
+lid.push(ep)
 les.push(lscale(e,-1))
+lid.push(en)
 continue
 }
 let x=e.vs[at]
 let a=e.cs[at]
 var les2:List[Lin]=[]
-for l in les{
+var lid2:List[Int]=[]
+for i in 0..les.len(){
+let l=les[i]
 let k=lcoef(l,x)
 if k==0{
 les2.push(l)
+lid2.push(lid[i])
 }else{
 les2.push(lcomb(l,1,e,-k*a))
+lid2.push(rec.plus_eq(lid[i],-k*a,ep,en))
 }
 }
 les=les2
+lid=lid2
 var pend2:List[Lin]=[]
-for l in pending{
+var pid2:List[Int]=[]
+var nid2:List[Int]=[]
+for i in 0..pending.len(){
+let l=pending[i]
 let k=lcoef(l,x)
 if k==0{
 pend2.push(l)
+pid2.push(pid[i])
+nid2.push(nid[i])
 }else{
 pend2.push(lcomb(l,1,e,-k*a))
+pid2.push(rec.plus_eq(pid[i],-k*a,ep,en))
+nid2.push(rec.plus_eq(nid[i],k*a,ep,en))
 }
 }
 pending=pend2
+pid=pid2
+nid=nid2
 }
 // Fourier-Motzkin.
 var rounds=0
 while rounds<40{
 rounds+=1
 var live:List[Lin]=[]
-for l in les{
+var live_id:List[Int]=[]
+for i in 0..les.len(){
+let l=les[i]
 if l.bad{
 return false
 }
 let n=norm_le(l)
+let g=gcd_of(l)
+let id=if g>1 and not l.vs.is_empty(){rec.cut(lid[i],g)}else{lid[i]}
 if n.vs.is_empty(){
 if n.c>0{
+self.certify(c,rec,id)
 return true
 }
 }else{
 live.push(n)
+live_id.push(id)
 }
 }
 les=live
+lid=live_id
 if les.is_empty(){
 return false
 }
@@ -1667,31 +1749,58 @@ best_cost=cost
 }
 }
 var next:List[Lin]=[]
-var pos:List[Lin]=[]
-var neg:List[Lin]=[]
-for l in les{
-let k=lcoef(l,best)
+var nxt_id:List[Int]=[]
+var pos:List[Int]=[]
+var neg:List[Int]=[]
+for i in 0..les.len(){
+let k=lcoef(les[i],best)
 if k>0{
-pos.push(l)
+pos.push(i)
 }else if k<0{
-neg.push(l)
+neg.push(i)
 }else{
-next.push(l)
+next.push(les[i])
+nxt_id.push(lid[i])
 }
 }
-for p in pos{
-for n in neg{
+for pi in pos{
+for ni in neg{
+let p=les[pi]
+let n=les[ni]
 let kp=lcoef(p,best)
 let kn=-lcoef(n,best)
 next.push(lcomb(p,kn,n,kp))
+nxt_id.push(rec.comb(lid[pi],kn,lid[ni],kp))
 if next.len()>MAXCON*2{
 return false
 }
 }
 }
 les=next
+lid=nxt_id
 }
 false
+}
+// The refutation that `rec` holds ends at row `fin`: have `proofcheck` re-check it (9.62).
+fn certify(mut self,c:Cube,rec:proofrec.Rec,fin:Int){
+if not rec.on{
+return
+}
+var hyps:List[proofcheck.Row]=[]
+var eq:List[Bool]=[]
+for l in c.les{
+hyps.push(proofcheck.Row{c:l.c,vs:l.vs,cs:l.cs})
+eq.push(false)
+}
+for l in c.eqs{
+hyps.push(proofcheck.Row{c:l.c,vs:l.vs,cs:l.cs})
+eq.push(true)
+}
+let why=proofcheck.check(proofrec.certificate(rec,fin,hyps,eq))
+self.nproofs+=1
+if why!=""{
+self.badproofs.push("the certificate of {self.what} in `{self.fname}` was rejected: {why}")
+}
 }
 // The value of a term under an assignment, or `none` when the arithmetic would overflow.
 fn eval_lin(self,l:Lin,vars:List[Int],vals:List[Int])->Opt[Int]{
@@ -2726,6 +2835,7 @@ hyps.push(s2.hyps[k])
 var fs=hyps
 fs.push(fneg(conj))
 // What a failed check on this path means is a test that stops the program, so the later checks may assume this one.
+self.what="`ensures` {i+1}"
 let sv=self.solve(fs)
 if sv==0{
 status=0
@@ -2755,14 +2865,15 @@ self.ewhy[i]=why
 }
 }
 // ------------------------------------------------------------------------------------------------ driver
-fn analyze_fn(ck:typeck.Ck,local_at:Map[Int,Int],elig:Map[Int,Bool],item:Int,d:ast.FnDecl)->FnOut{
+fn analyze_fn(ck:typeck.Ck,local_at:Map[Int,Int],elig:Map[Int,Bool],item:Int,d:ast.FnDecl,verify:Bool)->FnOut{
 var out:List[Verdict]=[]
 let body=match d.body{
 some(b)=>b
-none=>return FnOut{vs:out,sites:[]}
+none=>return FnOut{vs:out,sites:[],nproofs:0,badproofs:[]}
 }
 let name=d.name.name
-var p=P{ck:ck,local_at:local_at,vname:[],vkind:[],vbool:[],atoms:Map.new(),lenvars:Map.new(),base:[],ens:d.ens,goal:false,unsup:false,bail:"",paths:0,nodes:0,model:"",est:d.ens.map(|_x|0),ewhy:d.ens.map(|_x|""),elig:elig,sites:[],quiet:0,steps:0,scratch:0,exits:[],weak:false,defs:Map.new()}
+var p=P{ck:ck,local_at:local_at,vname:[],vkind:[],vbool:[],atoms:Map.new(),lenvars:Map.new(),base:[],ens:d.ens,goal:false,unsup:false,bail:"",paths:0,nodes:0,model:"",est:d.ens.map(|_x|0),ewhy:d.ens.map(|_x|""),elig:elig,sites:[],quiet:0,steps:0,scratch:0,exits:[],weak:false,defs:Map.new(),verify:verify,nproofs:0,badproofs:[],fname:"",what:""}
+p.fname=name
 var reason=""
 if not d.generics.is_empty(){
 reason="a generic function"
@@ -2907,9 +3018,9 @@ out.push(Verdict{fname:name,kind:"ensures",index:i+1,lo:r.span.lo,hi:r.span.hi,s
 }
 // What the calls showed counts only for a function that was followed to its end.
 if reason!=""{
-return FnOut{vs:out,sites:[]}
+return FnOut{vs:out,sites:[],nproofs:p.nproofs,badproofs:p.badproofs}
 }
-FnOut{vs:out,sites:p.sites}
+FnOut{vs:out,sites:p.sites,nproofs:p.nproofs,badproofs:p.badproofs}
 }
 // A function whose `requires` can be dropped once every call proves it: it is called by name from the program's code and nothing else
 // can reach it (no attribute: `@export`, `@interrupt`, ...), and it is not generic.
@@ -2927,6 +3038,11 @@ false
 /// Every contract of the program's functions, with what the prover found. `nitems` is the number of items of the program (the library's
 /// included: its contracts are proved too, so that the code the compiler writes for them has no test either).
 pub fn analyze(ck:typeck.Ck,nitems:Int)->List[Verdict]{
+analyze_proofs(ck,nitems,false).0
+}
+/// `analyze`, and with `verify` (`siq check --verify-proofs`, 9.62) every refutation behind a verdict re-checked by `proofcheck`.
+pub fn analyze_proofs(ck:typeck.Ck,nitems:Int,verify:Bool)->(List[Verdict],ProofReport){
+var rep=ProofReport{checked:0,bad:[]}
 var out:List[Verdict]=[]
 var elig:Map[Int,Bool]=Map.new()
 var any=false
@@ -2957,7 +3073,7 @@ _=>{}
 }
 }
 if not any{
-return out
+return (out,rep)
 }
 var local_at:Map[Int,Int]=Map.new()
 for i in 0..ck.rlocals.len(){
@@ -2985,7 +3101,7 @@ let item=ck.cx.items[i]
 match item.kind{
 Fn(f)=>{
 if f.body.is_some()and(not f.reqs.is_empty()or not f.ens.is_empty()or spans_use(epos,item.span.lo,item.span.hi)){
-found.push(analyze_fn(ck,local_at,elig,i,f))
+found.push(analyze_fn(ck,local_at,elig,i,f,verify))
 }
 }
 Impl(im)=>{
@@ -2994,7 +3110,7 @@ for it in im.items{
 match it.kind{
 Fn(f)=>{
 if f.body.is_some()and(not f.reqs.is_empty()or not f.ens.is_empty()or spans_use(epos,it.span.lo,it.span.hi)){
-found.push(analyze_fn(ck,local_at,elig,i,f))
+found.push(analyze_fn(ck,local_at,elig,i,f,verify))
 }
 }
 _=>{}
@@ -3006,6 +3122,10 @@ _=>{}
 }
 }
 for o in found{
+rep.checked+=o.nproofs
+for b in o.badproofs{
+rep.bad.push(b)
+}
 for v in o.vs{
 out.push(v)
 }
@@ -3060,7 +3180,7 @@ nv.why=why
 }
 out[k]=nv
 }
-out
+(out,rep)
 }
 /// The places (the start of the condition) of the contracts that are proved: the code written for them has no test.
 pub fn proved_set(vs:List[Verdict])->Map[Int,Bool]{

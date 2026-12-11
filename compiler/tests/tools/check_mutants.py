@@ -20,6 +20,9 @@ Operators (on the lines of conditions and returns, in the compact style of `self
 The corpus (`--base` is the unmutated compiler, built from the same tree; its outputs are the reference):
   A  `siq check` of every program of `compiler/tests/diag` (the negative corpus the E-code tests record in `tests/expect`);
   E  `siq check --contracts` of the generated programs with clauses (`fuzz/contracts.py`, seeds 1 to 40), the prover's verdicts;
+  P  `siq selfcheck-proofs` (hand-made certificates, `linarith` against brute force) and `siq check --verify-proofs` of `tests/proofs`, `tests/proofs/gives_up.sq` (the give-up paths of `linarith`) and of
+     the generated programs of E: the certificate checker of `proofcheck.sq` (9.62) sees every refutation the provers make, so a mutant that
+     makes a proof the checker rejects, or changes how many there are, is caught here;
   B  `siq check` of `compiler/tests/bounds` and of the programs of `compiler/tests/lib` (what must stay accepted);
   C  `siq check selfhost` (the compiler's own source: no new false alarm);
   D  (modules whose edits change the code and not only the diagnostics: `rc`, `ownership`, `contracts`, `bounds`) a native build of
@@ -61,8 +64,8 @@ CARGO_TESTS = {
     "bounds": ["bounds", "bounds_exact", "lang_gaps"],
     "exhaust": ["lang_gaps", "first_try", "editions"],
     "resolver": ["lang_gaps", "first_try", "editions", "dyn_trait"],
-    "contracts": ["contracts", "first_try"],
-    "linarith": ["contracts", "bounds_exact"],
+    "contracts": ["contracts", "first_try", "proofs"],
+    "linarith": ["contracts", "bounds_exact", "proofs"],
     "rc": ["deep", "verify", "places"],
 }
 EQUIV = os.path.join(HERE, "check_mutants_equiv.txt")
@@ -126,6 +129,9 @@ def candidates(path):
             out.append((i, "push", line, ""))
         if s == "return true" or s == "return false":
             out.append((i, "ret", line, line.replace("true", "TMP").replace("false", "true").replace("TMP", "false")))
+        mt = re.match(r"^(\s*return \()(true|false)(,.*)$", line)   # `return (false, ..)`: a prover that answers with a certificate too
+        if mt:
+            out.append((i, "ret", line, mt.group(1) + ("false" if mt.group(2) == "true" else "true") + mt.group(3)))
         if not (is_cond or is_ret):
             continue
         for mm in CMP.finditer(m):
@@ -218,6 +224,12 @@ class Corpus:
                 shutil.rmtree(os.path.join(ann, f"w{first}"), ignore_errors=True)
             jobs.append((f"annot/c{first}", ["check", "--contracts", f"c{first}.sq"], ann))
         self.tiers.append(("E contracts", jobs))
+        pj = [("selfcheck-proofs", ["selfcheck-proofs"], ROOT),
+              ("verify refutations", ["check", "--verify-proofs", "compiler/tests/proofs/refutations.sq"], ROOT),
+              ("gives up", ["check", "compiler/tests/proofs/gives_up.sq"], ROOT)]
+        for first in (1, 21):
+            pj.append((f"verify annot/c{first}", ["check", "--verify-proofs", "--contracts", f"c{first}.sq"], ann))
+        self.tiers.append(("P proofs", pj))
         bj = []
         for d in ("bounds", "lib"):
             dd = os.path.join(TESTS, d)
