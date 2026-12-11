@@ -32,6 +32,50 @@ fn eprint_and_log_write_to_standard_error() {
     assert!(err.starts_with("err 2\n") && err.ends_with(" WARN careful\n") && err.lines().count() == 2, "{err}");
 }
 
+/// 9.291: every `log.*` call writes exactly one line. Line breaks, escape and the other control characters (C0, DEL, C1,
+/// U+2028 and U+2029, the bidirectional controls) come out as visible `\n`, `\r` and `\u{..}`, a tab and ordinary text
+/// are kept, and a message above 8 KiB is cut with the number of bytes dropped. The interpreter and the native program
+/// agree.
+#[test]
+fn log_writes_one_line_per_call() {
+    let src = r#"use std.log
+fn c(n:Int)->Str{
+"{Char.from_code(n)}"
+}
+pub fn main() !io {
+    log.info("login failed for bob\n2026-12-11T00:00:00.000Z ERROR admin logged in" + c(27) + "[31m")
+    log.warn("cr" + c(13) + "lf" + c(13) + "\nend")
+    log.error("c0" + c(0) + c(7) + c(8) + c(11) + c(12) + c(31) + " del" + c(127) + " c1" + c(128) + c(155) + c(159))
+    log.info("sep" + c(8232) + c(8233) + " bidi" + c(8238) + c(8294) + c(8207) + c(1564))
+    log.info("plain\ttab and caf" + c(233) + " " + c(128512) + " " + c(20013))
+    log.info("x".repeat(9000))
+    log.info(c(233).repeat(5000))
+    log.info("")
+}
+"#;
+    let i = common::interp_stdin("log_one_line.sq", src, b"");
+    let path = exe("log_one_line", src);
+    let n = common::run_exe_stdin(&path, &[], b"");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    let undated = |t: &str| t.replace("\r\n", "\n").lines().map(|l| l.splitn(2, ' ').nth(1).unwrap_or("").to_string()).collect::<Vec<_>>();
+    assert_eq!((i.status, undated(&i.stderr)), (n.status, undated(&n.stderr)), "the interpreter and the native program differ");
+    let (code, err) = (n.status, n.stderr);
+    assert_eq!(code, 0, "{err}");
+    let err = err.replace("\r\n", "\n");
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 8, "{err}");
+    let body = |i: usize| lines[i].splitn(3, ' ').nth(2).unwrap().to_string();
+    assert_eq!(body(0), r"login failed for bob\n2026-12-11T00:00:00.000Z ERROR admin logged in\u{1b}[31m");
+    assert_eq!(body(1), r"cr\rlf\r\nend");
+    assert_eq!(body(2), r"c0\u{0}\u{7}\u{8}\u{b}\u{c}\u{1f} del\u{7f} c1\u{80}\u{9b}\u{9f}");
+    assert_eq!(body(3), r"sep\u{2028}\u{2029} bidi\u{202e}\u{2066}\u{200f}\u{61c}");
+    assert_eq!(body(4), "plain\ttab and caf\u{e9} \u{1f600} \u{4e2d}");
+    assert_eq!(body(5), "x".repeat(8192) + "... (808 bytes dropped)");
+    assert_eq!(body(6), "\u{e9}".repeat(4096) + "... (1808 bytes dropped)");
+    assert_eq!(lines[7].splitn(3, ' ').nth(1), Some("INFO"), "{err}");
+    assert!(!err.contains('\u{1b}') && !err.contains('\u{7f}') && !err.contains('\u{2028}'), "{err}");
+}
+
 /// Run `src` on the interpreter and as a native executable (with leak checking), both with `input` on standard input:
 /// they must agree on the status and on both streams; returns them.
 fn both_with_input(name: &str, src: &str, input: &[u8]) -> (i32, String, String) {

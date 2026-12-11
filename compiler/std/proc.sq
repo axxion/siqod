@@ -35,6 +35,14 @@ err("starting a program needs a native build (`siq build`) for Windows, Linux or
 extern"c"{
 @symbol("CreateProcessW")
 fn prw_create_process(app:Ptr[U16],cmd:Ptr[U16],pattr:Ptr[U8],tattr:Ptr[U8],inherit:I32,flags:U32,env:Ptr[U8],cwd:Ptr[U16],si:Ptr[U8],pi:Ptr[U8])->I32
+@symbol("InitializeProcThreadAttributeList")
+fn prw_attr_init(list:Ptr[U8],count:U32,flags:U32,size:Ptr[U64])->I32
+@symbol("UpdateProcThreadAttribute")
+fn prw_attr_update(list:Ptr[U8],flags:U32,attr:U64,value:Ptr[U8],size:U64,prev:Ptr[U8],ret:Ptr[U8])->I32
+@symbol("DeleteProcThreadAttributeList")
+fn prw_attr_delete(list:Ptr[U8])
+@symbol("SetHandleInformation")
+fn prw_set_info(h:Ptr[U8],mask:U32,flags:U32)->I32
 @symbol("WaitForSingleObject")
 fn prw_wait(h:Ptr[U8],ms:U32)->U32
 @symbol("GetExitCodeProcess")
@@ -155,26 +163,43 @@ mut_buf.free()
 return err(why)
 }
 let cmd=proc.command_line(program,args).to_utf16_c()
-// STARTUPINFOW (104 bytes): size at 0, flags at 60 (`STARTF_USESTDHANDLES`), the three handles at 80, 88 and 96.
-let si:Ptr[U8]=Ptr.alloc(104)
+// STARTUPINFOEXW (112 bytes): the STARTUPINFOW (104 bytes: size at 0, flags at 60 (`STARTF_USESTDHANDLES`), the three handles at 80, 88 and
+// 96) and the attribute list at 104, which names the only handles the child inherits (9.292).
+let si:Ptr[U8]=Ptr.alloc(112)
 let pi:Ptr[U8]=Ptr.alloc(24)
-for i in 0..104{
+for i in 0..112{
 si.offset(i).write(0.to[U8]())
 }
 for i in 0..24{
 pi.offset(i).write(0.to[U8]())
 }
+let s_in=prw_std_handle(4294967286.to[U32]())
+let s_out=prw_std_handle(4294967285.to[U32]())
+let s_err=prw_std_handle(4294967284.to[U32]())
+let(attrs,arr,count)=proc.win_inherit(s_in,s_out,s_err)
+if count<0{
+pi.free()
+si.free()
+cmd.free()
+mut_buf.free()
+return err("cannot start `{program}`: no handle list")
+}
 let w32:Ptr[U32]=Ptr.from_addr(si.addr())
-w32.write(104.to[U32]())
+w32.write(112.to[U32]())
+if count>0{
 let flags:Ptr[U32]=Ptr.from_addr(si.addr()+60.to[U64]())
 flags.write(256.to[U32]())
 let h_in:Ptr[Ptr[U8]]=Ptr.from_addr(si.addr()+80.to[U64]())
-h_in.write(prw_std_handle(4294967286.to[U32]()))
+h_in.write(if s_in.addr()==18446744073709551615{Ptr.from_addr(0)}else{s_in})
 let h_out:Ptr[Ptr[U8]]=Ptr.from_addr(si.addr()+88.to[U64]())
-h_out.write(prw_std_handle(4294967285.to[U32]()))
+h_out.write(if s_out.addr()==18446744073709551615{Ptr.from_addr(0)}else{s_out})
 let h_err:Ptr[Ptr[U8]]=Ptr.from_addr(si.addr()+96.to[U64]())
-h_err.write(prw_std_handle(4294967284.to[U32]()))
-let ok=prw_create_process(mut_buf,cmd,Ptr.from_addr(0),Ptr.from_addr(0),1,0.to[U32](),Ptr.from_addr(0),Ptr.from_addr(0),si,pi)
+h_err.write(if s_err.addr()==18446744073709551615{Ptr.from_addr(0)}else{s_err})
+let list:Ptr[Ptr[U8]]=Ptr.from_addr(si.addr()+104.to[U64]())
+list.write(attrs)
+}
+let ok=prw_create_process(mut_buf,cmd,Ptr.from_addr(0),Ptr.from_addr(0),if count>0{1}else{0},(if count>0{524288}else{0}).to[U32](),Ptr.from_addr(0),Ptr.from_addr(0),si,pi)
+proc.win_inherit_free(attrs,arr,count)
 cmd.free()
 si.free()
 if ok==0{
@@ -1525,6 +1550,63 @@ avail.free()
 s.open=false
 }
 }
+// 9.292: the handles a child inherits are the ones named, and no others (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`): a socket or a file of this
+// program that is inheritable is not in the child, so a listening socket closed here is closed. `win_inherit` takes the handles of the
+// three standard streams (a null or invalid one is left out, a repeated one counts once), makes them inheritable, and returns the attribute
+// list, the array it points into and the number of handles (0: none, nothing to free; -1: the system refused).
+fn win_inherit(h0:Ptr[U8],h1:Ptr[U8],h2:Ptr[U8])->(Ptr[U8],Ptr[U8],Int){
+unsafe{
+let nothing:Ptr[U8]=Ptr.from_addr(0)
+var picked:List[Int]=[]
+var handles:List[Ptr[U8]]=[]
+for h in [h0,h1,h2]{
+if h.is_null()or h.addr()==18446744073709551615{
+continue
+}
+if not picked.contains(h.addr().to[Int]()){
+picked.push(h.addr().to[Int]())
+handles.push(h)
+}
+}
+let n=handles.len()
+if n==0{
+return(nothing,nothing,0)
+}
+let arr:Ptr[U8]=Ptr.alloc(8*n)
+for i in 0..n{
+let _set=prw_set_info(handles[i],1.to[U32](),1.to[U32]())
+let slot:Ptr[Ptr[U8]]=Ptr.from_addr(arr.addr()+(8*i).to[U64]())
+slot.write(handles[i])
+}
+let size:Ptr[U64]=Ptr.alloc(1)
+size.write(0.to[U64]())
+let _probe=prw_attr_init(nothing,1.to[U32](),0.to[U32](),size)
+let attrs:Ptr[U8]=Ptr.alloc(size.read().to[Int]())
+if prw_attr_init(attrs,1.to[U32](),0.to[U32](),size)==0{
+attrs.free()
+arr.free()
+size.free()
+return(nothing,nothing,-1)
+}
+size.free()
+if prw_attr_update(attrs,0.to[U32](),131074.to[U64](),arr,(8*n).to[U64](),nothing,nothing)==0{
+prw_attr_delete(attrs)
+attrs.free()
+arr.free()
+return(nothing,nothing,-1)
+}
+(attrs,arr,n)
+}
+}
+fn win_inherit_free(attrs:Ptr[U8],arr:Ptr[U8],n:Int){
+unsafe{
+if n>0{
+prw_attr_delete(attrs)
+attrs.free()
+arr.free()
+}
+}
+}
 fn win_close(h:Ptr[U8]){
 unsafe{
 if not h.is_null(){
@@ -1584,25 +1666,31 @@ let own_out=capture
 let own_err=capture and not c.merge
 let own_in=capture or piped_in
 if made{
-// STARTUPINFOW (104 bytes): size at 0, flags at 60 (`STARTF_USESTDHANDLES`), the three handles at 80, 88 and 96.
-let si:Ptr[U8]=Ptr.alloc(104)
+// STARTUPINFOEXW (112 bytes): the STARTUPINFOW (size at 0, flags at 60 (`STARTF_USESTDHANDLES`), the three handles at 80, 88 and 96) and the
+// attribute list at 104 that names the only handles the child inherits (9.292).
+let si:Ptr[U8]=Ptr.alloc(112)
 let pi:Ptr[U8]=Ptr.alloc(24)
-for i in 0..104{
+for i in 0..112{
 si.offset(i).write(0.to[U8]())
 }
 for i in 0..24{
 pi.offset(i).write(0.to[U8]())
 }
+let(attrs,arr,count)=proc.win_inherit(in_child,out_child,err_child)
 let w32:Ptr[U32]=Ptr.from_addr(si.addr())
-w32.write(104.to[U32]())
+w32.write(112.to[U32]())
+if count>0{
 let sflags:Ptr[U32]=Ptr.from_addr(si.addr()+60.to[U64]())
 sflags.write(256.to[U32]())
 let h_in:Ptr[Ptr[U8]]=Ptr.from_addr(si.addr()+80.to[U64]())
-h_in.write(in_child)
+h_in.write(if in_child.addr()==18446744073709551615{Ptr.from_addr(0)}else{in_child})
 let h_out:Ptr[Ptr[U8]]=Ptr.from_addr(si.addr()+88.to[U64]())
-h_out.write(out_child)
+h_out.write(if out_child.addr()==18446744073709551615{Ptr.from_addr(0)}else{out_child})
 let h_err:Ptr[Ptr[U8]]=Ptr.from_addr(si.addr()+96.to[U64]())
-h_err.write(err_child)
+h_err.write(if err_child.addr()==18446744073709551615{Ptr.from_addr(0)}else{err_child})
+let list:Ptr[Ptr[U8]]=Ptr.from_addr(si.addr()+104.to[U64]())
+list.write(attrs)
+}
 // Created suspended into a job when there is a time limit, so that nothing it starts escapes the kill.
 let job=if c.millis>0{prv_job(Ptr.from_addr(0),Ptr.from_addr(0))}else{Ptr.from_addr(0)}
 let suspended=not job.is_null()
@@ -1610,7 +1698,11 @@ var cflags=1024
 if suspended{
 cflags+=4
 }
-let created=prw_create_process(app,cmd,Ptr.from_addr(0),Ptr.from_addr(0),1,cflags.to[U32](),envb,dirw,si,pi)
+if count>0{
+cflags+=524288
+}
+let created=if count<0{0}else{prw_create_process(app,cmd,Ptr.from_addr(0),Ptr.from_addr(0),if count>0{1}else{0},cflags.to[U32](),envb,dirw,si,pi)}
+proc.win_inherit_free(attrs,arr,count)
 si.free()
 if own_out{
 proc.win_close(out_child)

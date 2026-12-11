@@ -159,31 +159,128 @@ return fs.done(status,from)
 }
 fs.done(fs.sys_rename(from,to),from)
 }
-/// Writes the file so that it is never seen half written: the bytes go to a temporary file beside `path` (`path.tmp`),
-/// which is flushed to the disk (`fsync`) and then renamed over `path`. A program that stops before the rename leaves the old file whole (and a stray
-/// `path.tmp`, which the next call overwrites). Where the target has no rename (a few embedded systems) the bytes are
-/// written to `path` directly.
+//// Writes the file so that it is never seen half written: the bytes go to a new temporary file in the same directory (`.NAME.TIME.tmp`, made with
+/// an exclusive create, so a name that is already there, a symbolic link planted by someone else included, is never opened: the next name is
+/// tried, 100 times, then an error), which is flushed to the disk (`fsync`) and renamed over `path`; the directory is then flushed too, where the
+/// system lets a program do it. A program that stops before the rename leaves the old file whole and a stray `.NAME.TIME.tmp`. Where the target
+/// has no rename (a few embedded systems) the bytes are written to `path` directly. The interpreter has no open files: it writes the temporary
+/// file with a plain write after it found the name unused, so there the protection is only that the name holds the clock to the nanosecond; a
+/// native program has the exclusive create.
 pub fn write_atomic(path:Str,data:Bytes)->Res[(),fs.Err]!fs{
-let tmp="{path}.tmp"
+if fs.sys_fake()!=0{
+return fs.write_atomic_memory(path,data)
+}
+let at=fs.name_start(path)
+let dir=path.byte_slice(0,at)
+let base=path.byte_slice(at,path.byte_len())
+var tmp=""
+var handles=true
+var tries=0
+var made=false
+while not made{
+if tries>=100{
+return err(fs.Err.Other(path,"no unused temporary name beside it after 100 tries"))
+}
+tmp="{dir}.{base}.{task.sys_now().hex()}{tries}.tmp"
+tries+=1
+if handles{
+let o=fs.OpenOptions{read:false,write:true,append:false,create:false,truncate:false,create_new:true}
+match fs.open_with(tmp,o){
+ok(f)=>{
+fs.fill_temp(f,tmp,data)?
+made=true
+}
+err(e)=>{
+match e{
+Exists(_)=>{}
+_=>{
+if not fs.no_handles(e){
+return err(e)
+}
+handles=false
+tries-=1
+}
+}
+}
+}
+}else if not fs.sys_exists(tmp){
 fs.write_bytes(tmp,data)?
-if fs.sys_fake()==0{
 let st=fs.sys_sync(tmp)
 if st!=0{
 let _gone=fs.remove(tmp)
 return err(fs.failure(st,tmp))
 }
+made=true
+}
 }
 match fs.rename(tmp,path){
-ok(_)=>ok(())
+ok(_)=>{
+// The rename is in the directory's own data: flush it. A directory cannot be flushed everywhere and the answer is not needed.
+let _flushed=fs.sys_sync(if at==0{"."}else{dir})
+ok(())
+}
 err(e)=>{
 let unsupported=match e{
 Other(_,why)=>why=="system error 38"
 _=>false
 }
+let _gone=fs.remove(tmp)
 if unsupported{
-let _h=fs.remove(tmp)
 return fs.write_bytes(path,data)
 }
+err(e)
+}
+}
+}
+// Writes `data` to the new temporary file `f`, flushes it and closes it; on a failure the file is removed.
+fn fill_temp(f:fs.File,tmp:Str,data:Bytes)->Res[(),fs.Err]!fs{
+var failure:Opt[fs.Err]=none
+if data.len()>0{
+match f.write_at(0,data){
+ok(_)=>{}
+err(e)=>failure=some(e)
+}
+}
+if failure.is_none(){
+match f.sync(){
+ok(_)=>{}
+err(e)=>failure=some(e)
+}
+}
+let closed=f.close()
+if failure.is_none(){
+match closed{
+ok(_)=>{}
+err(e)=>failure=some(e)
+}
+}
+match failure{
+some(e)=>{
+let _gone=fs.remove(tmp)
+err(e)
+}
+none=>ok(())
+}
+}
+// The index in `path` where its last name starts: after the last `/` or backslash.
+fn name_start(path:Str)->Int{
+var i=path.byte_len()
+while i>0{
+let b=path.byte_at(i-1)
+if b==47 or b==92{
+return i
+}
+i-=1
+}
+0
+}
+// `write_atomic` in a memory file system: the name is fixed and the rename is the memory's.
+fn write_atomic_memory(path:Str,data:Bytes)->Res[(),fs.Err]!fs{
+let tmp="{path}.tmp"
+fs.write_bytes(tmp,data)?
+match fs.rename(tmp,path){
+ok(_)=>ok(())
+err(e)=>{
 let _gone=fs.remove(tmp)
 err(e)
 }

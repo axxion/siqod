@@ -142,6 +142,10 @@ let secure=u.scheme=="https"
 if u.scheme!="http"and not secure{
 return err(http.Err.Url("only http and https are supported, not {u.scheme}"))
 }
+match http.check_request(method,headers){
+ok(_)=>{}
+err(why)=>return err(http.Err.Bad(why))
+}
 let host=if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"}
 // Kept connections are found by scheme and host.
 let key="{u.scheme}://{host}"
@@ -225,6 +229,10 @@ return err(http.Err.Url("only http and https are supported, not {u.scheme}"))
 }
 if self.h2==http.H2Mode.Off{
 return err(http.Err.Bad(http.NO_H2))
+}
+match http.check_headers(headers){
+ok(_)=>{}
+err(why)=>return err(http.Err.Bad(why))
 }
 let host=if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"}
 let key="{u.scheme}://{host}"
@@ -513,20 +521,44 @@ err(_)=>""
 }
 // A message: the start line and headers in `head`, then `headers`, the framing of `body` (chunked when
 // the headers ask for it, else its length when `sized`) and the body.
+// The framing of the message is the library's (9.286): a `Content-Length` of the caller is not written (the library writes the length of the
+// body, or, for the answer to a HEAD request, the caller's number: the length the body would have), and `Host` and `Connection` are not
+// written a second time when `head` has them. The caller has run `http.check_headers` on `headers`.
 fn encode(head:List[Str],headers:List[(Str,Str)],body:Bytes,sized:Bool,head_only:Bool)->Bytes{
 var lines=head
 var chunked=false
+var mine:List[Str]=[]
+for part in head{
+for line in part.split("\r\n"){
+match line.find(":"){
+some(i)=>mine.push(line[0..i].lower())
+none=>{}
+}
+}
+}
+var length=body.len()
 for(k,v)in headers{
 if k.starts_with(":"){
 continue
 }
+let l=k.lower()
+if l=="content-length"{
+let n=v.trim().int_or(-1)
+if head_only and n>=0{
+length=n
+}
+continue
+}
+if(l=="host"or l=="connection")and mine.contains(l){
+continue
+}
 lines.push("{k}: {v}\r\n")
-if k.lower()=="transfer-encoding"and v.lower().contains("chunked"){
+if l=="transfer-encoding"and v.lower().contains("chunked"){
 chunked=true
 }
 }
 if not chunked and(sized or body.len()>0){
-lines.push("Content-Length: {body.len()}\r\n")
+lines.push("Content-Length: {length}\r\n")
 }
 lines.push("\r\n")
 let start=Str.join_all(lines).to_bytes()
@@ -564,6 +596,73 @@ ok((http.Response{status:status,headers:headers,body:body},again))
 }
 fn says_close(headers:List[(Str,Str)])->Bool{
 http.find_header(headers,"Connection").unwrap_or("").lower().contains("close")
+}
+// Whether a byte may be in a header name or a method (an RFC 9110 `tchar`): letters, digits and the characters of `http.check_headers`.
+fn token_byte(b:Int)->Bool{
+(b>=48 and b<=57)or(b>=65 and b<=90)or(b>=97 and b<=122)or b==33 or(b>=35 and b<=39)or b==42 or b==43 or b==45 or b==46 or b==94 or b==95 or b==96 or b==124 or b==126
+}
+fn is_token(s:Str)->Bool{
+if s.byte_len()==0{
+return false
+}
+for i in 0..s.byte_len(){
+if not http.token_byte(s.byte_at(i)){
+return false
+}
+}
+true
+}
+// `s` for a message about it: a control byte is a `?`, so that the message is one line whatever `s` holds.
+fn shown(s:Str)->Str{
+var parts:List[Str]=[]
+for ch in s.chars(){
+let c=ch.code()
+parts.push(if c<32 or c==127{"?"}else{"{ch}"})
+}
+Str.join_all(parts)
+}
+/// Whether `headers` can be written to a message: every name is a token (RFC 9110: letters, digits and `!#$%&'*+-.^_|~` and the backquote), no value
+/// has a CR, LF or NUL (RFC 9113 8.2.1 for HTTP/2; in HTTP/1.1 a CR LF in a value is how a header is added by whoever controls the value), and
+/// `Transfer-Encoding` is `chunked` or not given. Names that start with `:` are the library's own (pseudo header fields) and are not written. A value
+/// with bytes above 127 is written as the UTF-8 it is (RFC 9110 `obs-text`). The `Err` names the header and says what is wrong, and never repeats
+/// the value; `std.http` calls this before it writes a request (`Err(Bad)` to the caller) or an answer (the server answers 500 instead).
+pub fn check_headers(headers:List[(Str,Str)])->Res[(),Str]{
+for(k,v)in headers{
+var name=k
+if k.starts_with(http.TRAILER_PREFIX){
+name=k[http.TRAILER_PREFIX.len()..k.len()]
+}else if k.starts_with(":"){
+continue
+}
+if not http.is_token(name){
+return err("the header name `{http.shown(name)}` is not a token")
+}
+for i in 0..v.byte_len(){
+let b=v.byte_at(i)
+if b==0 or b==10 or b==13{
+return err("the value of the header `{name}` has a CR, LF or NUL")
+}
+}
+if name.lower()=="transfer-encoding"and v.trim().lower()!="chunked"{
+return err("Transfer-Encoding is `chunked` or not given")
+}
+}
+ok(())
+}
+// The same for a request: its method too.
+fn check_request(method:Str,headers:List[(Str,Str)])->Res[(),Str]{
+if not http.is_token(method){
+return err("the method `{http.shown(method)}` is not a token")
+}
+http.check_headers(headers)
+}
+// What a server sends for `resp`: itself, or when its headers cannot be written a 500 that says nothing of them (the library cannot log; a handler that
+// wants to know calls `http.check_headers` itself).
+fn answer_or_500(resp:http.Response)->http.Response{
+match http.check_headers(resp.headers){
+ok(_)=>resp
+err(_)=>http.reply(500,"internal server error")
+}
 }
 /// A listening server; see `serve` and `next`.
 pub struct Server{
@@ -785,6 +884,10 @@ self.line
 }
 /// Sends a response (head, then the body unless the status has none) as a server would, without closing.
 pub fn send(mut self,resp:http.Response)->Res[(),http.Err]!net{
+match http.check_headers(resp.headers){
+ok(_)=>{}
+err(why)=>return err(http.Err.Bad(why))
+}
 let bodiless=resp.status==204 or resp.status==304 or(resp.status>=100 and resp.status<200)
 self.st.write_bytes(http.encode(["HTTP/1.1 {resp.status} {http.reason(resp.status)}\r\n"],resp.headers,if bodiless{Bytes.of([])}else{resp.body},not bodiless,false))
 }
@@ -1091,7 +1194,7 @@ return err(e)
 }
 }
 let req=http.Request{method:req0.method,path:req0.path,query:req0.query,headers:req0.headers,body:body}
-let resp=handler(req)
+let resp=http.answer_or_500(handler(req))
 if resp.status==101{
 if version!="HTTP/1.1"{
 let _=r.c.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -1183,6 +1286,10 @@ fn send_all(mut self,resp:http.Response)->Res[(),http.Err]!net{
 if resp.status==101{
 return err(http.Err.Bad("a streaming handler cannot switch protocols"))
 }
+match http.check_headers(resp.headers){
+ok(_)=>{}
+err(why)=>return err(http.Err.Bad(why))
+}
 let open=self.keep and not http.says_close(resp.headers)and self.mode.load()==0
 var head=["HTTP/1.1 {resp.status} {http.reason(resp.status)}\r\n"]
 if not open{
@@ -1196,6 +1303,10 @@ self.r.c.write_bytes(http.encode(head,resp.headers,resp.body,not bodiless,self.h
 fn start_head(mut self,status:Int,headers:List[(Str,Str)])->Res[(),http.Err]!net{
 if status<200 or status==101{
 return err(http.Err.Bad("a response that is written in pieces has a final status"))
+}
+match http.check_headers(headers){
+ok(_)=>{}
+err(why)=>return err(http.Err.Bad(why))
 }
 var lines=["HTTP/1.1 {status} {http.reason(status)}\r\n"]
 var sized=false
@@ -2746,7 +2857,16 @@ heads.push([])
 bodies.push([])
 match url.parse(calls[i].url){
 ok(u)=>{
+match http.check_request(calls[i].method,calls[i].headers){
+ok(_)=>{
 fields.push(http.h2_fields(calls[i].method,u,calls[i].headers,calls[i].body))
+}
+err(why)=>{
+results[i]=err(http.Err.Bad(why))
+state[i]=2
+fields.push([])
+}
+}
 }
 err(why)=>{
 results[i]=err(http.Err.Url(why))
@@ -2949,7 +3069,7 @@ fields.push((l,v))
 // Queues the answer for a stream.
 fn h2_reply(mut core:h2.Core,sid:Int,answer:http.Response,head_only:Bool){
 // HTTP/2 has no 101: a handler that switches protocols gets an error here (a request for a tunnel is answered by `h2_grant`).
-let resp=if answer.status==101{http.reply(500,"HTTP/2 cannot switch protocols")}else{answer}
+let resp=if answer.status==101{http.reply(500,"HTTP/2 cannot switch protocols")}else{http.answer_or_500(answer)}
 let(fields0,tr,sized)=http.h2_head(resp.status,resp.headers)
 var fields=fields0
 let bodiless=resp.status==204 or resp.status==304 or(resp.status>=100 and resp.status<200)
@@ -2979,7 +3099,11 @@ let l=k.lower()
 if http.h1_only(l)or l=="content-length"or k.starts_with(":"){
 continue
 }
-fields.push((l,v))
+// A field that cannot be written is left out (`http.check_headers` says which).
+match http.check_headers([(k,v)]){
+ok(_)=>fields.push((l,v))
+err(_)=>{}
+}
 }
 let _h=core.headers(sid,fields,false)
 }

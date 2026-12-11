@@ -1,6 +1,6 @@
 # Topic: crypto
 
-`std.crypto` (`use std.crypto`): SHA-256/384/512 (`crypto.sha256(bytes)`, `crypto.digest(alg, bytes)`, `crypto.hasher(alg)` with `update`/`digest`), `crypto.hmac(alg, key, data)`, HKDF, `crypto.equal(a, b)` (constant time for equal lengths), BLAKE2b, X25519, `crypto.aead(Cipher.ChaCha20Poly1305 | Aes128Gcm | Aes256Gcm, key)` with `seal`/`open`, ECDSA and RSA verification; and passwords, below. `siq api std.crypto` lists everything. Random bytes: `siq topic rand`.
+`std.crypto` (`use std.crypto`): SHA-256/384/512 (`crypto.sha256(bytes)`, `crypto.digest(alg, bytes)`, `crypto.hasher(alg)` with `update`/`digest`), `crypto.hmac(alg, key, data)`, HKDF, `crypto.equal(a, b)` (constant time for equal lengths), BLAKE2b, X25519, `crypto.aead(Cipher.ChaCha20Poly1305 | Aes128Gcm | Aes256Gcm, key)` with `seal`/`open`, ECDSA and RSA verification; and passwords, below. Contracts (a wrong size is a panic that names the range, never a wrong answer): `aead` takes a key of `alg.key_size()` bytes, `seal` and `open` a nonce of 12 bytes and `seal` at most `alg.max_plain()` bytes (2^36 - 32 GCM, 2^38 - 64 ChaCha20-Poly1305), `chacha20` a 32-byte key, a 12-byte nonce and a counter 0 to 2^32 - 1 that the data does not carry past 2^32, `x25519` and `x25519_base` 32-byte values (a low-order point gives 32 zero bytes: refuse it, as `std.tls` does), `hkdf_expand` 0 to 255 digests. `siq api std.crypto` lists everything. Random bytes: `siq topic rand`.
 
 ## Passwords: store `password_hash`, check `password_verify`
 
