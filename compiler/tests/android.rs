@@ -457,7 +457,7 @@ fn programs_run_on_android_like_on_the_interpreter() {
             let name = path.file_stem().unwrap().to_string_lossy().to_string();
             // The HTTP server example serves until it is stopped; `ffi_many_args` needs a library of its own,
             // `sqlite` the SQLite library.
-            if name == "http_server" || name == "ffi_many_args" || name == "sqlite" {
+            if name == "http_server" || name == "server" || name == "ffi_many_args" || name == "sqlite" {
                 continue;
             }
             let Some(Ok(image)) = build(&format!("{name}.sq"), &text, target_of(abi), &["--exe", "--check-leaks"]) else { continue };

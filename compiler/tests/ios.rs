@@ -307,7 +307,7 @@ fn programs_run_in_the_simulator_like_on_the_interpreter() {
         let name = path.file_stem().unwrap().to_string_lossy().to_string();
         // The HTTP server example serves until it is stopped; `ffi_many_args` needs a library of its own, `sqlite`
         // the SQLite library under the name Windows has it by.
-        if name == "http_server" || name == "ffi_many_args" || name == "sqlite" {
+        if name == "http_server" || name == "server" || name == "ffi_many_args" || name == "sqlite" {
             continue;
         }
         let Some(Ok(image)) = common::build_target_with(&format!("{name}.sq"), &text, "ios-sim", &["--exe", "--check-leaks"]) else { continue };

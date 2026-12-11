@@ -148,9 +148,10 @@ fn the_sha_instructions_are_encoded_as_the_reference_disassembler_reads_them() {
     for (bytes, text) in forms {
         assert!(has(bytes), "{text}: {bytes:02x?} is not in the image");
     }
-    // Where the binutils are, the disassembler reads the same words.
-    if let Ok(o) = Command::new("objdump").args(["-d", "-M", "intel"]).arg(&exe).output() {
-        if o.status.success() {
+    // Where the GNU binutils are (the objdump of macOS is LLVM's and prints other text), the disassembler reads the same words.
+    let gnu = Command::new("objdump").arg("--version").output().is_ok_and(|v| String::from_utf8_lossy(&v.stdout).contains("GNU"));
+    if let Ok(o) = Command::new("objdump").args(["-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel"]).arg(&exe).output() {
+        if gnu && o.status.success() {
             let listing = String::from_utf8_lossy(&o.stdout).into_owned();
             let squeeze = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
             let lines: Vec<String> = listing.lines().map(|l| squeeze(&l.replace(',', ", "))).collect();

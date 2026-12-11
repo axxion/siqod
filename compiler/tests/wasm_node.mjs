@@ -24,7 +24,8 @@ if (isMainThread) {
     // A pipe that node (or its parent) made non-blocking answers a write that finds it full with EAGAIN (WASI errno 6) and nothing written; the
     // runtime's `write_bytes` gives up on any error, so a reader slower than the module (a loaded host) cut the output short with status 0. Write
     // again, after a short wait, until the pipe takes it.
-    const imports = wasi.getImportObject();
+    // node before 20 has no `getImportObject`: its `wasiImport` is the same table
+    const imports = wasi.getImportObject ? wasi.getImportObject() : { wasi_snapshot_preview1: wasi.wasiImport };
     const sys = imports.wasi_snapshot_preview1;
     const fdWrite = sys.fd_write;
     const nap = new Int32Array(new SharedArrayBuffer(4));

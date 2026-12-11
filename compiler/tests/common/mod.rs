@@ -125,16 +125,18 @@ fn out_of(o: Output) -> Out {
 }
 
 /// The directory the tests make their scratch directories in: `SIQOD_TEST_TMP` when it is set (and not empty), else the system's
-/// temporary directory. It is created when it is missing.
+/// temporary directory. It is created when it is missing. On macOS the system's directory is reached through a link (`/var` is
+/// `/private/var`) and a program that asks for its working directory gets the real name, so a scratch path is given by its real name.
 pub fn tmp_base() -> PathBuf {
-    match std::env::var_os("SIQOD_TEST_TMP").filter(|p| !p.is_empty()) {
+    let base = match std::env::var_os("SIQOD_TEST_TMP").filter(|p| !p.is_empty()) {
         Some(p) => {
             let p = PathBuf::from(p);
             let _ = std::fs::create_dir_all(&p);
             p
         }
         None => std::env::temp_dir(),
-    }
+    };
+    if cfg!(target_os = "macos") { std::fs::canonicalize(&base).unwrap_or(base) } else { base }
 }
 
 /// The scratch directories made on the thread that runs a test are removed when it ends (its thread-local data is dropped,

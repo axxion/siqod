@@ -368,6 +368,8 @@ lib = {{ path = \"../lib\", caps = [{caps}] }}
     assert_ne!(denied.status, 0, "{}{}", denied.stdout, denied.stderr);
     assert!(denied.stderr.contains("E0214") || denied.stdout.contains("E0214"), "{}{}", denied.stdout, denied.stderr);
     std::fs::write(app.join("siq.toml"), manifest("\"ui\"")).unwrap();
+    let locked = common::siq_in(&app, &["lock", "--accept-caps"]);
+    assert_eq!(locked.status, 0, "{}{}", locked.stdout, locked.stderr);
     let granted = common::siq_in(&app, &["check"]);
     assert_eq!(granted.status, 0, "{}{}", granted.stdout, granted.stderr);
     let _ = std::fs::remove_dir_all(&root);
