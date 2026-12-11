@@ -1,0 +1,125 @@
+// Texture arrays (C46): the shaders that read a layer picked per vertex (`b.sample_layer`, `b.sample_layer_level`, with `b.dimensions` of the array) and the scene they draw: a 4 by 4 grid of cells of 16 by 16 pixels, each cell two
+// triangles whose three vertices carry the cell's layer, so that one draw shows up to 16 textures. The SPIR-V of these functions is a golden (`tests/gpu/spirv/gpu_tests.layers.*.spv`), and `array_tests.sq` draws the
+// scene on `gpu.soft` and compares it with a picture worked out on the CPU. `tests/vulkan/src/layers.sq` is a copy that draws on a device too.
+@shader(vertex)
+pub fn arr_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+gpu.VertexOut{pos:v.attrs[0],v:[v.attrs[1]]}
+}
+// The texel of the layer the vertices name, at the interpolated place.
+@shader(fragment)
+pub fn arr_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+gpu.color(b.sample_layer(0,0,1,f.v[0].xy(),f.v[0].z))
+}
+// The same at level 1 of the layer.
+@shader(fragment)
+pub fn arrl_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+gpu.color(b.sample_layer_level(0,0,1,f.v[0].xy(),f.v[0].z,1.0))
+}
+// The size of the array in the blue and alpha channels, in units of 1/255, next to the first two channels of the texel.
+@shader(fragment)
+pub fn arrd_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let d=b.dimensions(0,0)
+let s=b.sample_layer(0,0,1,f.v[0].xy(),f.v[0].z)
+gpu.color(gpu.v4(s.x,s.y,d.0.to[F32]()/255.0,d.1.to[F32]()/255.0))
+}
+pub fn layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.TextureArray},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Sampler}]
+}
+pub fn vertex_layout()->gpu.VertexLayout{
+gpu.VertexLayout{stride:20,step:gpu.Step.PerVertex,attrs:[gpu.VertexAttr{loc:0,offset:0,fmt:gpu.VFormat.Float32x2},gpu.VertexAttr{loc:1,offset:8,fmt:gpu.VFormat.Float32x3}]}
+}
+/// 96 vertices (x, y, u, v, layer): cell `c` is column `c % 4` and row `c / 4` of the 64 by 64 target and takes the layer `lays[c]`.
+pub fn vertices(lays:List[F32])->Bytes{
+var v:List[F32]=[]
+for cell in 0..16{
+let x0=-1.0+(cell%4).to[F32]()*0.5
+let x1=x0+0.5
+let y0=1.0-(cell/4).to[F32]()*0.5
+let y1=y0-0.5
+let l=lays[cell]
+let pts=[(x0,y0,0.0,0.0),(x1,y0,1.0,0.0),(x0,y1,0.0,1.0),(x1,y0,1.0,0.0),(x1,y1,1.0,1.0),(x0,y1,0.0,1.0)]
+for p in pts{
+v.push(p.0)
+v.push(p.1)
+v.push(p.2)
+v.push(p.3)
+v.push(l)
+}
+}
+gpu.f32s(v)
+}
+/// The 16 by 16 pixels of layer `k` of the test arrays: a gradient that differs from layer to layer (RGBA, tight rows).
+pub fn layer_rgba(k:Int)->Bytes{
+var l:List[Int]=[]
+for y in 0..16{
+for x in 0..16{
+l.push((x*9+k*13)&255)
+l.push((y*9+k*29)&255)
+l.push((x*y+k*16)&255)
+l.push(255)
+}
+}
+Bytes.of(l)
+}
+/// The layer a float picks among `n`, worked out here from the rule (round to the nearest integer, a half to the even one, then clamp) with no code of the library: a float below 0 gives 0.
+pub fn ref_layer(x:F32,n:Int)->Int{
+var k=0
+if x>=0.0{
+let f=x.floor()
+let d=x-f
+k=f.to[Int]()
+if d>0.5 or(d==0.5 and k%2==1){
+k+=1
+}
+}
+if k>n-1{
+k=n-1
+}
+k
+}
+/// The 64 by 64 picture of the grid for layers `lays` when layer `i` has the 16 by 16 RGBA pixels `px[i]`.
+pub fn expected(px:List[Bytes],lays:List[F32])->Bytes{
+var out:List[Int]=[]
+for y in 0..64{
+for x in 0..64{
+let cell=(y/16)*4+x/16
+let k=layers.ref_layer(lays[cell],px.len())
+let o=((y%16)*16+x%16)*4
+for c in 0..4{
+out.push(px[k][o+c])
+}
+}
+}
+Bytes.of(out)
+}
+/// The layers of a picture where cell `c` shows layer `c`.
+pub fn identity()->List[F32]{
+var l:List[F32]=[]
+for c in 0..16{
+l.push(c.to[F32]())
+}
+l
+}
+/// Layers that are no whole numbers or lie outside the array (never a half, where the rule is the device's): below 0, above the last, and just under and over a half.
+pub fn fractional()->List[F32]{
+[-3.0,99.0,2.4,2.6,15.4,15.6,0.4,0.6,7.3,7.7,100.0,-0.4,3.0,4.0,5.0,6.0]
+}
+/// The picture `gpu.soft` draws: the array `tex` (bound as a texture array with a nearest sampler) through the fragment stage `fs`, one draw of 96 vertices.
+pub fn soft_draw(dev:gpu.Device,tex:gpu.Texture,lays:List[F32],fs:|gpu.FragIn,gpu.Binds|->gpu.FragOut)->Bytes!gpu{
+let q=dev.queue()
+let t=dev.create_texture(64,64,gpu.Format.Rgba8,gpu.TARGET|gpu.COPY_SRC,"rt").unwrap()
+let vb=dev.create_buffer_with(gpu.VERTEX,layers.vertices(lays),"vb").unwrap()
+let lay=layers.layout()
+let smp=dev.create_sampler(gpu.SamplerDesc.nearest()).unwrap()
+let bg=dev.create_bind_group(lay,[gpu.BindEntry{binding:0,res:gpu.Resource.SampledArray(tex)},gpu.BindEntry{binding:1,res:gpu.Resource.Samp(smp)}]).unwrap()
+let pl=dev.create_render_pipeline(gpu.RenderPipelineDesc{label:"layers",vertex:arr_vs,fragment:some(fs),buffers:[layers.vertex_layout()],varyings:1,topology:gpu.Topology.TriangleList,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:none,layouts:[lay],derivs:false,frag_depth:false}).unwrap()
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"layers",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.0,0.0,0.0,0.0))],depth:none})
+p.set_pipeline(pl)
+p.set_vertex_buffer(0,vb,0)
+p.set_bind_group(0,bg)
+p.draw(96,1,0,0)
+e.end_pass(own p)
+q.submit([e.finish().unwrap()]).unwrap()
+q.read_texture(t).unwrap()
+}

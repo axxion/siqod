@@ -687,6 +687,8 @@ size:Int
 usage:Int
 img:Opt[vulkan.Image]
 data:List[Bytes]
+// For an image, where each item of `data` goes: (layer, level).
+dest:List[(Int,Int)]
 lvl:Int
 pos:Int
 started:Bool
@@ -1437,7 +1439,7 @@ pub host:Bool
 handle:U64
 mem:vulkan.Alloc
 }
-/// A 2D image of one level, one layer and one sample, used as a colour or depth attachment, a copy source and target and (later) a sampled texture. Its layout is tracked: after a pass it is
+/// A 2D image of one sample, used as a colour or depth attachment, a copy source and target and a sampled texture; made by `create_image_array`, an array of layers (never an attachment). Its layout is tracked: after a pass it is
 /// `TRANSFER_SRC_OPTIMAL`, where the next pass loads it from and readback copies it.
 pub struct Image{
 pub width:Int
@@ -1445,6 +1447,10 @@ pub height:Int
 pub format:gpu.Format
 /// The number of mip levels (1 unless made by `create_image_mips`).
 pub levels:Int
+/// The number of layers (1 unless made by `create_image_array`).
+pub layers:Int
+/// Whether the image is a texture array (`create_image_array`: a one-layer array is one too): it is sampled with `sample_layer`, written and read by layer, and never drawn to.
+pub array:Bool
 handle:U64
 view:U64
 mem:vulkan.Alloc
@@ -1907,6 +1913,24 @@ self.create_image_mips(width,height,format,1)
 }
 /// An image of `levels` mip levels (1 to `gpu.mip_count(width, height)`); `write_image_mips` fills them. A mip chain is for sampling: it is not a pass's target.
 pub fn create_image_mips(self,width:Int,height:Int,format:gpu.Format,levels:Int)->Res[vulkan.Image,gpu.Err]!gpu{
+self.make_image(width,height,1,false,format,levels)
+}
+/// A texture array of `layers` (1 to `gpu.MAX_LAYERS`) layers of `width` by `height` texels of a colour format, all zero. A shader reads it with `b.sample_layer` (the layer is a float, rounded to the nearest integer and
+/// clamped to the layers there are), a bind group holds it as `gpu.BindKind.TextureArray`. Layers are written by `write_image_layer` and read by `read_image_layer`; an array is never drawn to (`siq topic vulkan3`).
+pub fn create_image_array(self,width:Int,height:Int,layers:Int,format:gpu.Format)->Res[vulkan.Image,gpu.Err]!gpu{
+self.make_image(width,height,layers,true,format,1)
+}
+/// A texture array whose layers have `levels` mip levels each (1 to `gpu.mip_count(width, height)`).
+pub fn create_image_array_mips(self,width:Int,height:Int,layers:Int,format:gpu.Format,levels:Int)->Res[vulkan.Image,gpu.Err]!gpu{
+self.make_image(width,height,layers,true,format,levels)
+}
+fn make_image(self,width:Int,height:Int,layers:Int,array:Bool,format:gpu.Format,levels:Int)->Res[vulkan.Image,gpu.Err]!gpu{
+if array and(layers<1 or layers>gpu.MAX_LAYERS){
+return err(vulkan.fail("VK088","a texture array has 1 to {gpu.MAX_LAYERS} layers, not {layers}"))
+}
+if array and vulkan.is_depth_format(format){
+return err(vulkan.fail("VK087","a texture array holds a colour format, not {format.show()}"))
+}
 if levels<1 or levels>gpu.mip_count(width,height){
 return err(vulkan.fail("VK056","an image of {width}x{height} has 1 to {gpu.mip_count(width,height)} levels, not {levels}"))
 }
@@ -1918,9 +1942,9 @@ let nul:Ptr[U8]=Ptr.null()
 let depth=vulkan.is_depth_format(format)
 let aspect=if depth{2}else{1}
 // A block-compressed image cannot be an attachment: no colour attachment bit.
-let usage=(if depth{32}else if gpu.is_compressed(format){0}else{16})|1|2|4
+let usage=(if depth{32}else if gpu.is_compressed(format)or array{0}else{16})|1|2|4
 let ii:Ptr[vulkan.ImageInfo]=Ptr.alloc(1)
-ii.write(vulkan.ImageInfo{stype:14,next:nul,flags:0,kind:1,format:vulkan.vk_format(format).to[U32](),w:width.to[U32](),h:height.to[U32](),d:1,mips:levels.to[U32](),layers:1,samples:1,tiling:0,usage:usage.to[U32](),sharing:0,qf_count:0,qfs:nul,layout:0})
+ii.write(vulkan.ImageInfo{stype:14,next:nul,flags:0,kind:1,format:vulkan.vk_format(format).to[U32](),w:width.to[U32](),h:height.to[U32](),d:1,mips:levels.to[U32](),layers:layers.to[U32](),samples:1,tiling:0,usage:usage.to[U32](),sharing:0,qf_count:0,qfs:nul,layout:0})
 let out:Ptr[U64]=Ptr.alloc(1)
 out.write(0)
 let r=vkc_create(self.f("vkCreateImage")?,self.dev,Ptr.from_addr(ii.addr()),nul,out)
@@ -1952,7 +1976,7 @@ vkc_destroy(self.f("vkDestroyImage")?,self.dev,handle,nul)
 return err(vulkan.fail("VK034","vkBindImageMemory gave {vulkan.result_name(rb.to[Int]())}"))
 }
 let vi:Ptr[vulkan.ViewInfo]=Ptr.alloc(1)
-vi.write(vulkan.ViewInfo{stype:15,next:nul,flags:0,image:handle,kind:1,format:vulkan.vk_format(format).to[U32](),swz_r:0,swz_g:0,swz_b:0,swz_a:0,aspect:aspect.to[U32](),base_mip:0,mips:levels.to[U32](),base_layer:0,layers:1})
+vi.write(vulkan.ViewInfo{stype:15,next:nul,flags:0,image:handle,kind:if array{5}else{1},format:vulkan.vk_format(format).to[U32](),swz_r:0,swz_g:0,swz_b:0,swz_a:0,aspect:aspect.to[U32](),base_mip:0,mips:levels.to[U32](),base_layer:0,layers:layers.to[U32]()})
 out.write(0)
 let rv=vkc_create(self.f("vkCreateImageView")?,self.dev,Ptr.from_addr(vi.addr()),nul,out)
 let view=out.read()
@@ -1963,10 +1987,19 @@ self.release(a)
 vkc_destroy(self.f("vkDestroyImage")?,self.dev,handle,nul)
 return err(vulkan.fail("VK035","vkCreateImageView gave {vulkan.result_name(rv.to[Int]())}"))
 }
-let img=vulkan.Image{width:width,height:height,format:format,levels:levels,handle:handle,view:view,mem:a,aspect:aspect,layout:Shared.new(0)}
+let img=vulkan.Image{width:width,height:height,format:format,levels:levels,layers:layers,array:array,handle:handle,view:view,mem:a,aspect:aspect,layout:Shared.new(0)}
 if gpu.is_compressed(format){
 // `vkCmdClearColorImage` is not allowed on a compressed image: it is filled with zero blocks (they decode to zero, `Bc1` to opaque black) by a copy from a zeroed staging buffer.
 match self.write_levels_zero(img){
+ok(_)=>{}
+err(e)=>{
+self.destroy_image(img)
+return err(e)
+}
+}
+}else if array{
+// A layer is written alone, and the others must read as zeros: the whole array is cleared once, here, so that a write of one layer keeps the rest (an array is never in the undefined layout).
+match self.zero_array(img){
 ok(_)=>{}
 err(e)=>{
 self.destroy_image(img)
@@ -2327,6 +2360,9 @@ w=colors[0].target.width
 h=colors[0].target.height
 }
 for c in colors{
+if c.target.array{
+return err(vulkan.fail("VK087","a pass cannot draw to a texture array: it is sampled with `sample_layer`, never drawn to"))
+}
 if gpu.is_compressed(c.target.format){
 return err(vulkan.fail("VK085","a pass cannot draw to a {c.target.format.show()} image: a compressed format is sampled, never drawn to"))
 }
@@ -2336,8 +2372,8 @@ return err(vulkan.fail("VK057","the attachments of a pass are single-level image
 }
 match depth{
 some(d)=>{
-if d.target.levels>1 or d.target.width!=w or d.target.height!=h{
-return err(vulkan.fail("VK057","the attachments of a pass are single-level images of one size"))
+if d.target.array or d.target.levels>1 or d.target.width!=w or d.target.height!=h{
+return err(vulkan.fail("VK057","the attachments of a pass are single-level images of one size (not texture arrays)"))
 }
 }
 none=>{}
@@ -2492,13 +2528,13 @@ fn zero_image(self,cmd:Ptr[U8],img:vulkan.Image)->Res[Unit,gpu.Err]!gpu{
 unsafe{
 let nul:Ptr[U8]=Ptr.null()
 let b0:Ptr[vulkan.ImgBarrier]=Ptr.alloc(1)
-b0.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:98304,dst_access:98304,old:0,new:7,src_qf:4294967295,dst_qf:4294967295,image:img.handle,aspect:img.aspect.to[U32](),base_mip:0,mips:img.levels.to[U32](),base_layer:0,layers:1})
+b0.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:98304,dst_access:98304,old:0,new:7,src_qf:4294967295,dst_qf:4294967295,image:img.handle,aspect:img.aspect.to[U32](),base_mip:0,mips:img.levels.to[U32](),base_layer:0,layers:img.layers.to[U32]()})
 vkc_cmd_barrier(self.f("vkCmdPipelineBarrier")?,cmd,65536,65536,0,0,nul,0,nul,1,Ptr.from_addr(b0.addr()))
 b0.free()
 let range=ffi.Image.new(20)
 range.set_u32(0,img.aspect.to[U32]())
 range.set_u32(8,img.levels.to[U32]())
-range.set_u32(16,1)
+range.set_u32(16,img.layers.to[U32]())
 let zero=ffi.Image.new(16)
 if img.aspect==1{
 vkc_cmd_clear_color(self.f("vkCmdClearColorImage")?,cmd,img.handle,7,zero.ptr(),1,range.ptr())
@@ -2508,6 +2544,29 @@ vkc_cmd_clear_depth(self.f("vkCmdClearDepthStencilImage")?,cmd,img.handle,7,zero
 range.free()
 zero.free()
 ok(())
+}
+}
+// Clears every layer and level of a new array image and leaves it in `SHADER_READ_ONLY_OPTIMAL`.
+fn zero_array(self,img:vulkan.Image)->Res[Unit,gpu.Err]!gpu{
+unsafe{
+let nul:Ptr[U8]=Ptr.null()
+let cmd=self.begin_commands()?
+match self.zero_image(cmd,img){
+ok(_)=>{}
+err(e)=>{
+self.free_command(cmd)
+return err(e)
+}
+}
+let bar:Ptr[vulkan.ImgBarrier]=Ptr.alloc(1)
+bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:98304,dst_access:98304,old:7,new:5,src_qf:4294967295,dst_qf:4294967295,image:img.handle,aspect:img.aspect.to[U32](),base_mip:0,mips:img.levels.to[U32](),base_layer:0,layers:img.layers.to[U32]()})
+vkc_cmd_barrier(self.f("vkCmdPipelineBarrier")?,cmd,65536,65536,0,0,nul,0,nul,1,Ptr.from_addr(bar.addr()))
+bar.free()
+let res=self.finish_commands(cmd)
+if res.is_ok(){
+img.layout.set(5)
+}
+res
 }
 }
 /// Barriers in `cmd` that move the `sampled` images to `SHADER_READ_ONLY_OPTIMAL` (where they are not yet; an image that was never written is zeroed first).
@@ -2522,7 +2581,7 @@ im.layout.set(7)
 }
 if im.layout.get()!=5{
 let bar:Ptr[vulkan.ImgBarrier]=Ptr.alloc(1)
-bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:98304,dst_access:98304,old:im.layout.get().to[U32](),new:5,src_qf:4294967295,dst_qf:4294967295,image:im.handle,aspect:im.aspect.to[U32](),base_mip:0,mips:im.levels.to[U32](),base_layer:0,layers:1})
+bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:98304,dst_access:98304,old:im.layout.get().to[U32](),new:5,src_qf:4294967295,dst_qf:4294967295,image:im.handle,aspect:im.aspect.to[U32](),base_mip:0,mips:im.levels.to[U32](),base_layer:0,layers:im.layers.to[U32]()})
 vkc_cmd_barrier(self.f("vkCmdPipelineBarrier")?,cmd,65536,65536,0,0,nul,0,nul,1,Ptr.from_addr(bar.addr()))
 bar.free()
 }
@@ -2603,6 +2662,26 @@ self.read_image_level(img,0)
 }
 /// Level `level` of the image, as `gpu`'s `read_texture_level` (an image that was written for sampling, or sampled by a pass, is moved to `TRANSFER_SRC_OPTIMAL` first).
 pub fn read_image_level(self,img:vulkan.Image,level:Int)->Res[Bytes,gpu.Err]!gpu{
+if img.array{
+return err(vulkan.fail("VK087","an image of {img.layers} layers is read by layer: `read_image_layer`"))
+}
+self.read_sub(img,0,level)
+}
+/// Level 0 of layer `layer` of a texture array as `read_image` gives an image (blocks for a compressed format).
+pub fn read_image_layer(self,img:vulkan.Image,layer:Int)->Res[Bytes,gpu.Err]!gpu{
+self.read_image_layer_level(img,layer,0)
+}
+/// Level `level` of layer `layer` of a texture array.
+pub fn read_image_layer_level(self,img:vulkan.Image,layer:Int,level:Int)->Res[Bytes,gpu.Err]!gpu{
+if not img.array{
+return err(vulkan.fail("VK087","the image is not a texture array (`create_image_array`): `read_image` reads it"))
+}
+if layer<0 or layer>=img.layers{
+return err(vulkan.fail("VK088","layer {layer} of an array of {img.layers} layers"))
+}
+self.read_sub(img,layer,level)
+}
+fn read_sub(self,img:vulkan.Image,layer:Int,level:Int)->Res[Bytes,gpu.Err]!gpu{
 self.settle_image(img.handle)?
 unsafe{
 var old=img.layout.get()
@@ -2628,12 +2707,12 @@ old=7
 }
 if old!=6{
 let bar:Ptr[vulkan.ImgBarrier]=Ptr.alloc(1)
-bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:98304,dst_access:98304,old:old.to[U32](),new:6,src_qf:4294967295,dst_qf:4294967295,image:img.handle,aspect:img.aspect.to[U32](),base_mip:0,mips:img.levels.to[U32](),base_layer:0,layers:1})
+bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:98304,dst_access:98304,old:old.to[U32](),new:6,src_qf:4294967295,dst_qf:4294967295,image:img.handle,aspect:img.aspect.to[U32](),base_mip:0,mips:img.levels.to[U32](),base_layer:0,layers:img.layers.to[U32]()})
 vkc_cmd_barrier(self.f("vkCmdPipelineBarrier")?,cmd,65536,65536,0,0,nul,0,nul,1,Ptr.from_addr(bar.addr()))
 bar.free()
 }
 let rg:Ptr[vulkan.ImgCopy]=Ptr.alloc(1)
-rg.write(vulkan.ImgCopy{buffer_offset:0,row_length:0,image_height:0,aspect:img.aspect.to[U32](),mip:level.to[U32](),base_layer:0,layers:1,x:0,y:0,z:0,w:lw.to[U32](),h:lh.to[U32](),d:1})
+rg.write(vulkan.ImgCopy{buffer_offset:0,row_length:0,image_height:0,aspect:img.aspect.to[U32](),mip:level.to[U32](),base_layer:layer.to[U32](),layers:1,x:0,y:0,z:0,w:lw.to[U32](),h:lh.to[U32](),d:1})
 vkc_cmd_copy_image_to_buffer(self.f("vkCmdCopyImageToBuffer")?,cmd,img.handle,6,stg.handle,1,Ptr.from_addr(rg.addr()))
 rg.free()
 // TRANSFER (4096) writes to HOST (16384) reads: TRANSFER_WRITE (4096), HOST_READ (8192).
@@ -2995,6 +3074,7 @@ Uniform=>7
 Storage=>7
 UniformBlock=>6
 Texture=>2
+TextureArray=>2
 DepthTexture=>2
 Sampler=>0
 Comparison=>0
@@ -3031,6 +3111,17 @@ pub fn create_bind_group(self,entries:List[gpu.LayoutEntry],res:List[vulkan.Boun
 unsafe{
 if entries.len()!=res.len(){
 return err(vulkan.fail("VK051","a bind group of {entries.len()} entries was given {res.len()} resources"))
+}
+for(i,e)in entries.enumerate(){
+match res[i]{
+Tex(t)=>{
+if t.array!=(e.kind==gpu.BindKind.TextureArray){
+let what=if t.array{"a texture array"}else{"a plain image"}
+return err(vulkan.fail("VK087","binding {e.binding} is {e.kind.show()} and holds {what}: an array is a `gpu.BindKind.TextureArray`, a plain image a `gpu.BindKind.Texture`"))
+}
+}
+_=>{}
+}
 }
 var has32=false
 var other=false
@@ -3195,6 +3286,11 @@ pub fn write_image_mips(self,img:vulkan.Image,data:Bytes)->Res[Unit,gpu.Err]!gpu
 if img.levels==1{
 return self.write_levels(img,[data])
 }
+let all=self.chain_of(img,data)?
+self.write_levels(img,all)
+}
+/// The bytes of every level of an image from level 0 (`data`), as `write_image_mips` and `write_image_layer_mips` write them.
+fn chain_of(self,img:vulkan.Image,data:Bytes)->Res[List[Bytes],gpu.Err]!gpu{
 if gpu.is_compressed(img.format){
 // The blocks of all the levels, level 0 first (`texc.mips_bc7` makes them): there is no host box filter over blocks.
 var parts:List[Bytes]=[]
@@ -3210,7 +3306,7 @@ at+=n
 if at!=data.len(){
 return err(vulkan.fail("VK053","the {img.levels} levels of a {img.width}x{img.height} {img.format.show()} image take {at} bytes (level 0 first), not {data.len()}"))
 }
-return self.write_levels(img,parts)
+return ok(parts)
 }
 let dev=gpu.soft()?
 let tex=dev.create_texture_mips(img.width,img.height,img.format,gpu.SAMPLE|gpu.COPY_SRC|gpu.COPY_DST,img.levels,"mips")?
@@ -3221,7 +3317,37 @@ var all:List[Bytes]=[]
 for l in 0..img.levels{
 all.push(q.read_texture_level(tex,l)?)
 }
-self.write_levels(img,all)
+ok(all)
+}
+/// Fills level 0 of layer `layer` of a texture array with `data` (tight rows from the top, as `write_image`; blocks for a compressed format). The other layers and levels keep what they hold (zeros for a new array),
+/// and the array is in `SHADER_READ_ONLY_OPTIMAL` when the call returns.
+pub fn write_image_layer(self,img:vulkan.Image,layer:Int,data:Bytes)->Res[Unit,gpu.Err]!gpu{
+self.write_layer_levels(img,layer,[data])
+}
+/// Fills level 0 of the layer and the levels above it as `write_image_mips` makes them (`data` is the whole chain, level 0 first, for a compressed format).
+pub fn write_image_layer_mips(self,img:vulkan.Image,layer:Int,data:Bytes)->Res[Unit,gpu.Err]!gpu{
+if img.levels==1{
+return self.write_layer_levels(img,layer,[data])
+}
+let all=self.chain_of(img,data)?
+self.write_layer_levels(img,layer,all)
+}
+/// Writes level `i` of layer `layer` from `levels[i]` (1 to the levels of the array) with one staging buffer.
+pub fn write_image_layer_levels(self,img:vulkan.Image,layer:Int,levels:List[Bytes])->Res[Unit,gpu.Err]!gpu{
+self.write_layer_levels(img,layer,levels)
+}
+fn write_layer_levels(self,img:vulkan.Image,layer:Int,levels:List[Bytes])->Res[Unit,gpu.Err]!gpu{
+if not img.array{
+return err(vulkan.fail("VK087","the image is not a texture array (`create_image_array`): `write_image` writes it"))
+}
+if layer<0 or layer>=img.layers{
+return err(vulkan.fail("VK088","layer {layer} of an array of {img.layers} layers"))
+}
+if levels.len()<1 or levels.len()>img.levels{
+return err(vulkan.fail("VK053","{levels.len()} levels for an image of {img.levels}"))
+}
+self.settle_image(img.handle)?
+self.write_levels_with(img,levels,false,layer)
 }
 fn level_dim(n:Int,l:Int)->Int{
 let v=n>>l
@@ -3236,15 +3362,18 @@ n+=gpu.level_bytes(img.format,vulkan.Device.level_dim(img.width,l),vulkan.Device
 n
 }
 fn write_levels_zero(self,img:vulkan.Image)->Res[Unit,gpu.Err]!gpu{
-self.write_levels_with(img,[],true)
+self.write_levels_with(img,[],true,0)
 }
 /// Writes every level in `levels` (level `i` of the image from `levels[i]`) with one staging buffer and one copy for each: all the levels go to `TRANSFER_DST_OPTIMAL` and then to `SHADER_READ_ONLY_OPTIMAL`.
 fn write_levels(self,img:vulkan.Image,levels:List[Bytes])->Res[Unit,gpu.Err]!gpu{
-self.settle_image(img.handle)?
-self.write_levels_with(img,levels,false)
+if img.array{
+return err(vulkan.fail("VK087","an image of {img.layers} layers is written by layer: `write_image_layer`"))
 }
-// `zero`: every level of the image is made of zero bytes (`levels` is empty): the staging buffer is filled with `vkCmdFillBuffer`.
-fn write_levels_with(self,img:vulkan.Image,levels_in:List[Bytes],zero:Bool)->Res[Unit,gpu.Err]!gpu{
+self.settle_image(img.handle)?
+self.write_levels_with(img,levels,false,0)
+}
+// `zero`: every level of every layer of the image is made of zero bytes (`levels` is empty): the staging buffer is filled with `vkCmdFillBuffer`. Else the levels are those of layer `layer`.
+fn write_levels_with(self,img:vulkan.Image,levels_in:List[Bytes],zero:Bool,layer:Int)->Res[Unit,gpu.Err]!gpu{
 unsafe{
 let nul:Ptr[U8]=Ptr.null()
 var offsets:List[Int]=[]
@@ -3287,14 +3416,18 @@ fb.free()
 let old=img.layout.get()
 let bar:Ptr[vulkan.ImgBarrier]=Ptr.alloc(1)
 // To TRANSFER_DST_OPTIMAL (7) from whatever it was (the contents are overwritten), then to SHADER_READ_ONLY_OPTIMAL (5): everything before, everything after.
-bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:98304,dst_access:98304,old:old.to[U32](),new:7,src_qf:4294967295,dst_qf:4294967295,image:img.handle,aspect:img.aspect.to[U32](),base_mip:0,mips:img.levels.to[U32](),base_layer:0,layers:1})
+bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:98304,dst_access:98304,old:old.to[U32](),new:7,src_qf:4294967295,dst_qf:4294967295,image:img.handle,aspect:img.aspect.to[U32](),base_mip:0,mips:img.levels.to[U32](),base_layer:0,layers:img.layers.to[U32]()})
 vkc_cmd_barrier(self.f("vkCmdPipelineBarrier")?,cmd,65536,65536,0,0,nul,0,nul,1,Ptr.from_addr(bar.addr()))
-let rg:Ptr[vulkan.ImgCopy]=Ptr.alloc(levels.len())
+// A zero fill copies the one staging area to every layer; a write is of one layer.
+let lcount=if zero{img.layers}else{1}
+let rg:Ptr[vulkan.ImgCopy]=Ptr.alloc(levels.len()*lcount)
 for l in 0..levels.len(){
-rg.offset(l).write(vulkan.ImgCopy{buffer_offset:offsets[l].to[U64](),row_length:0,image_height:0,aspect:img.aspect.to[U32](),mip:l.to[U32](),base_layer:0,layers:1,x:0,y:0,z:0,w:vulkan.Device.level_dim(img.width,l).to[U32](),h:vulkan.Device.level_dim(img.height,l).to[U32](),d:1})
+for k in 0..lcount{
+rg.offset(l*lcount+k).write(vulkan.ImgCopy{buffer_offset:offsets[l].to[U64](),row_length:0,image_height:0,aspect:img.aspect.to[U32](),mip:l.to[U32](),base_layer:(if zero{k}else{layer}).to[U32](),layers:1,x:0,y:0,z:0,w:vulkan.Device.level_dim(img.width,l).to[U32](),h:vulkan.Device.level_dim(img.height,l).to[U32](),d:1})
 }
-vkc_cmd_copy_buffer_to_image(self.f("vkCmdCopyBufferToImage")?,cmd,staging.handle,img.handle,7,levels.len().to[U32](),Ptr.from_addr(rg.addr()))
-bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:98304,dst_access:98304,old:7,new:5,src_qf:4294967295,dst_qf:4294967295,image:img.handle,aspect:img.aspect.to[U32](),base_mip:0,mips:img.levels.to[U32](),base_layer:0,layers:1})
+}
+vkc_cmd_copy_buffer_to_image(self.f("vkCmdCopyBufferToImage")?,cmd,staging.handle,img.handle,7,(levels.len()*lcount).to[U32](),Ptr.from_addr(rg.addr()))
+bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:98304,dst_access:98304,old:7,new:5,src_qf:4294967295,dst_qf:4294967295,image:img.handle,aspect:img.aspect.to[U32](),base_mip:0,mips:img.levels.to[U32](),base_layer:0,layers:img.layers.to[U32]()})
 vkc_cmd_barrier(self.f("vkCmdPipelineBarrier")?,cmd,65536,65536,0,0,nul,0,nul,1,Ptr.from_addr(bar.addr()))
 rg.free()
 bar.free()
@@ -4079,6 +4212,9 @@ s.set_u32(at+64,1)
 /// A window whose size changed is noticed before the acquire, so that the swap chain follows a resize without a failed frame.
 pub fn present(self,sc:vulkan.Swapchain,img:vulkan.Image)->Res[Bool,gpu.Err]!gpu{
 unsafe{
+if img.array{
+return err(vulkan.fail("VK087","a texture array cannot be presented"))
+}
 if img.layout.get()!=6{
 return err(vulkan.fail("VK041","the image has not been drawn to: there is nothing to present"))
 }
@@ -4608,11 +4744,11 @@ let s=self.xf.get()
 pub fn pump_transfers(self)!gpu{
 self.pump(self.xf.get().budget,false)
 }
-fn new_xfer(self,image:Bool,ded:Bool,target:U64,size:Int,usage:Int,img:Opt[vulkan.Image],data:List[Bytes])->Int{
+fn new_xfer(self,image:Bool,ded:Bool,target:U64,size:Int,usage:Int,img:Opt[vulkan.Image],data:List[Bytes],dest:List[(Int,Int)])->Int{
 var st=self.xf.get()
 let id=st.next
 st.next=id+1
-st.items.push(vulkan.Xfer{id:id,image:image,state:0,why:"",ded:ded,target:target,buf:none,size:size,usage:usage,img:img,data:data,lvl:0,pos:0,started:false,chunks:[]})
+st.items.push(vulkan.Xfer{id:id,image:image,state:0,why:"",ded:ded,target:target,buf:none,size:size,usage:usage,img:img,data:data,dest:dest,lvl:0,pos:0,started:false,chunks:[]})
 self.xf.set(st)
 id
 }
@@ -4624,7 +4760,7 @@ return err(vulkan.fail("VK082","the device was closed"))
 }
 let n=data.len()
 let size=if n<4{4}else{(n+3)/4*4}
-let id=self.new_xfer(false,self.transfer_queue_used(),0,size,usage|gpu.COPY_DST,none,[data])
+let id=self.new_xfer(false,self.transfer_queue_used(),0,size,usage|gpu.COPY_DST,none,[data],[])
 ok(vulkan.Pending{dev:self,id:id,make:|b:Opt[vulkan.Buffer]|b.unwrap()})
 }
 /// Fills level 0 of `img` with `data` in the background (as `write_image`), and gives the image the layout of a sampled texture when `take()` returns. A fresh image (never written or drawn to) goes through the transfer queue;
@@ -4632,31 +4768,81 @@ ok(vulkan.Pending{dev:self,id:id,make:|b:Opt[vulkan.Buffer]|b.unwrap()})
 pub fn write_image_async(self,img:vulkan.Image,data:Bytes)->Res[vulkan.Pending[()],gpu.Err]!gpu{
 self.write_image_levels_async(img,[data])
 }
-/// `write_image_async` with level `i` of the image from `levels[i]` (1 to the image's levels; the mip chain is the caller's: `write_image_mips` makes it on the host in the call, which a frame cannot afford).
+/// `write_image_async` with level `i` of the image from `levels[i]` (1 to the image's levels; the mip chain is the caller's: `write_image_mips` makes it on the host in the call, which a frame cannot afford). A block format is cut by
+/// block rows (4 rows of texels, `gpu.level_bytes` for each level, the chain down to 1 by 1 as one block a level). An array is written by layer: `write_image_layer_async`.
 pub fn write_image_levels_async(self,img:vulkan.Image,levels:List[Bytes])->Res[vulkan.Pending[()],gpu.Err]!gpu{
+if img.array{
+return err(vulkan.fail("VK087","an image of {img.layers} layers is written by layer: `write_image_layer_async`"))
+}
+var items:List[(Int,Int,Bytes)]=[]
+for(l,data)in levels.enumerate(){
+items.push((0,l,data))
+}
+self.start_image_xfer(img,items)
+}
+/// `write_image_async` for level 0 of layer `layer` of a texture array (`create_image_array`): the other layers keep what they hold. A transfer of an array always goes through the graphics queue, and an image has one transfer
+/// in the background at a time (`VK081`): `write_image_layers_async` writes several layers in one.
+pub fn write_image_layer_async(self,img:vulkan.Image,layer:Int,data:Bytes)->Res[vulkan.Pending[()],gpu.Err]!gpu{
+self.write_image_layer_levels_async(img,layer,[data])
+}
+/// Level `i` of layer `layer` from `levels[i]` (1 to the levels of the array), in the background.
+pub fn write_image_layer_levels_async(self,img:vulkan.Image,layer:Int,levels:List[Bytes])->Res[vulkan.Pending[()],gpu.Err]!gpu{
+if not img.array{
+return err(vulkan.fail("VK087","the image is not a texture array (`create_image_array`): `write_image_async` writes it"))
+}
+if layer<0 or layer>=img.layers{
+return err(vulkan.fail("VK088","layer {layer} of an array of {img.layers} layers"))
+}
+var items:List[(Int,Int,Bytes)]=[]
+for(l,data)in levels.enumerate(){
+items.push((layer,l,data))
+}
+self.start_image_xfer(img,items)
+}
+/// Layers `0` to `layers.len() - 1` of a texture array in one background transfer: `layers[k]` are the levels of layer `k` (as `write_image_layer_levels_async`; every layer has the same number of levels).
+pub fn write_image_layers_async(self,img:vulkan.Image,layers:List[List[Bytes]])->Res[vulkan.Pending[()],gpu.Err]!gpu{
+if not img.array{
+return err(vulkan.fail("VK087","the image is not a texture array (`create_image_array`): `write_image_async` writes it"))
+}
+if layers.len()<1 or layers.len()>img.layers{
+return err(vulkan.fail("VK088","{layers.len()} layers for an array of {img.layers}"))
+}
+var items:List[(Int,Int,Bytes)]=[]
+for(k,levels)in layers.enumerate(){
+for(l,data)in levels.enumerate(){
+items.push((k,l,data))
+}
+}
+self.start_image_xfer(img,items)
+}
+// A background write of the items (layer, level, bytes) to `img`: each is checked against the bytes its level takes (`gpu.level_bytes`: a block format is cut by block rows, 4 rows of texels).
+fn start_image_xfer(self,img:vulkan.Image,items:List[(Int,Int,Bytes)])->Res[vulkan.Pending[()],gpu.Err]!gpu{
 if self.xf.get().closed{
 return err(vulkan.fail("VK082","the device was closed"))
 }
-if levels.len()<1 or levels.len()>img.levels{
-return err(vulkan.fail("VK053","{levels.len()} levels for an image of {img.levels}"))
+if items.len()<1{
+return err(vulkan.fail("VK053","no levels to write to an image of {img.levels}"))
 }
-if gpu.is_compressed(img.format){
-return err(vulkan.fail("VK086","{img.format.show()} is a block format: the background upload cuts by rows of texels; use write_image or write_image_mips (the blocks of a whole level in one copy)"))
+var data:List[Bytes]=[]
+var dest:List[(Int,Int)]=[]
+for it in items{
+if it.1<0 or it.1>=img.levels{
+return err(vulkan.fail("VK053","level {it.1} of an image of {img.levels} levels"))
 }
-let tb=gpu.texel_bytes(img.format)
-for(l,data)in levels.enumerate(){
-let want=vulkan.Device.level_dim(img.width,l)*vulkan.Device.level_dim(img.height,l)*tb
-if data.len()!=want{
-return err(vulkan.fail("VK053","level {l} of an image of {img.width}x{img.height} takes {want} bytes, not {data.len()}"))
+let want=gpu.level_bytes(img.format,vulkan.Device.level_dim(img.width,it.1),vulkan.Device.level_dim(img.height,it.1))
+if it.2.len()!=want{
+return err(vulkan.fail("VK053","level {it.1} of an image of {img.width}x{img.height} takes {want} bytes, not {it.2.len()}"))
 }
+data.push(it.2)
+dest.push((it.0,it.1))
 }
 for x in self.xf.get().items{
 if x.image and x.target==img.handle and x.state<2{
 return err(vulkan.fail("VK081","this image has a transfer in the background that has not landed (take it first)"))
 }
 }
-let ded=self.transfer_queue_used() and img.layout.get()==0 and levels.len()==img.levels and img.aspect==1
-let id=self.new_xfer(true,ded,img.handle,0,0,some(img),levels)
+let ded=self.transfer_queue_used() and img.layout.get()==0 and items.len()==img.levels and img.aspect==1 and not img.array
+let id=self.new_xfer(true,ded,img.handle,0,0,some(img),data,dest)
 ok(vulkan.Pending{dev:self,id:id,make:|_b:Opt[vulkan.Buffer]|()})
 }
 fn find_xfer(items:List[vulkan.Xfer],id:Int)->Int{
@@ -4751,12 +4937,14 @@ var done_after=false
 match x.img{
 some(im)=>{
 tb=gpu.texel_bytes(im.format)
+// A block format is cut by block rows (4 rows of texels, `(lw + 3) / 4` blocks across): `lh` and `row` count those rows, as `rb` the bytes of one.
+let bh=if gpu.is_compressed(im.format){4}else{1}
 let gh=if x.ded and self.transfer_granularity>1{self.transfer_granularity}else{1}
 var go=true
 while go and lvl<x.data.len(){
-let lw=vulkan.Device.level_dim(im.width,lvl)
-let lh=vulkan.Device.level_dim(im.height,lvl)
-let rb=lw*tb
+let lw=vulkan.Device.level_dim(im.width,x.dest[lvl].1)
+let lh=(vulkan.Device.level_dim(im.height,x.dest[lvl].1)+bh-1)/bh
+let rb=if bh==4{(lw+3)/4*gpu.block_bytes(im.format)}else{lw*tb}
 let room=if total==0{csz}else{csz-total}
 if total>0 and room<rb{
 go=false
@@ -4803,7 +4991,8 @@ let stg=self.create_cached((total+15)/16*16,gpu.COPY_SRC)?
 match x.img{
 some(im)=>{
 for pc in pieces{
-let rb=vulkan.Device.level_dim(im.width,pc.0)*tb
+let lw=vulkan.Device.level_dim(im.width,x.dest[pc.0].1)
+let rb=if gpu.is_compressed(im.format){(lw+3)/4*gpu.block_bytes(im.format)}else{lw*tb}
 vulkan.host_write_range(vulkan.at_byte(stg.mem.mapped,pc.3),x.data[pc.0],pc.1*rb,pc.2*rb)
 }
 }
@@ -4876,18 +5065,24 @@ let bar:Ptr[vulkan.ImgBarrier]=Ptr.alloc(1)
 if not x.started{
 // The old contents are overwritten where every level is written (the transfer queue), else kept (the graphics queue).
 let old=if x.ded{0}else{im.layout.get()}
-bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:98304,dst_access:98304,old:old.to[U32](),new:7,src_qf:ign.to[U32](),dst_qf:ign.to[U32](),image:im.handle,aspect:im.aspect.to[U32](),base_mip:0,mips:im.levels.to[U32](),base_layer:0,layers:1})
+bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:98304,dst_access:98304,old:old.to[U32](),new:7,src_qf:ign.to[U32](),dst_qf:ign.to[U32](),image:im.handle,aspect:im.aspect.to[U32](),base_mip:0,mips:im.levels.to[U32](),base_layer:0,layers:im.layers.to[U32]()})
 vkc_cmd_barrier(pb,cmd,65536,65536,0,0,nul,0,nul,1,Ptr.from_addr(bar.addr()))
 }
 let rg:Ptr[vulkan.ImgCopy]=Ptr.alloc(pieces.len())
+let bh=if gpu.is_compressed(im.format){4}else{1}
 for(k,pc)in pieces.enumerate(){
-let lw=vulkan.Device.level_dim(im.width,pc.0)
-rg.offset(k).write(vulkan.ImgCopy{buffer_offset:pc.3.to[U64](),row_length:0,image_height:0,aspect:im.aspect.to[U32](),mip:pc.0.to[U32](),base_layer:0,layers:1,x:0,y:pc.1.to[I32](),z:0,w:lw.to[U32](),h:pc.2.to[U32](),d:1})
+let lev=x.dest[pc.0].1
+let lw=vulkan.Device.level_dim(im.width,lev)
+let lh=vulkan.Device.level_dim(im.height,lev)
+// The rows of a piece, as texels: the last block row of a level ends at the level's edge.
+let y0=pc.1*bh
+let hh=if y0+pc.2*bh>lh{lh-y0}else{pc.2*bh}
+rg.offset(k).write(vulkan.ImgCopy{buffer_offset:pc.3.to[U64](),row_length:0,image_height:0,aspect:im.aspect.to[U32](),mip:lev.to[U32](),base_layer:x.dest[pc.0].0.to[U32](),layers:1,x:0,y:y0.to[I32](),z:0,w:lw.to[U32](),h:hh.to[U32](),d:1})
 }
 vkc_cmd_copy_buffer_to_image(self.f("vkCmdCopyBufferToImage")?,cmd,stg.handle,im.handle,7,pieces.len().to[U32](),Ptr.from_addr(rg.addr()))
 rg.free()
 if last{
-bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:if x.ded{4096}else{98304},dst_access:if x.ded{0}else{98304},old:7,new:5,src_qf:fam_t,dst_qf:fam_g,image:im.handle,aspect:im.aspect.to[U32](),base_mip:0,mips:im.levels.to[U32](),base_layer:0,layers:1})
+bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:if x.ded{4096}else{98304},dst_access:if x.ded{0}else{98304},old:7,new:5,src_qf:fam_t,dst_qf:fam_g,image:im.handle,aspect:im.aspect.to[U32](),base_mip:0,mips:im.levels.to[U32](),base_layer:0,layers:im.layers.to[U32]()})
 vkc_cmd_barrier(pb,cmd,if x.ded{4096}else{65536},if x.ded{8192}else{65536},0,0,nul,0,nul,1,Ptr.from_addr(bar.addr()))
 }
 bar.free()
@@ -4929,7 +5124,7 @@ let pb=self.f("vkCmdPipelineBarrier")?
 match x.img{
 some(im)=>{
 let bar:Ptr[vulkan.ImgBarrier]=Ptr.alloc(1)
-bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:0,dst_access:98304,old:7,new:5,src_qf:self.transfer_family.to[U32](),dst_qf:self.queue_family.to[U32](),image:im.handle,aspect:im.aspect.to[U32](),base_mip:0,mips:im.levels.to[U32](),base_layer:0,layers:1})
+bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:0,dst_access:98304,old:7,new:5,src_qf:self.transfer_family.to[U32](),dst_qf:self.queue_family.to[U32](),image:im.handle,aspect:im.aspect.to[U32](),base_mip:0,mips:im.levels.to[U32](),base_layer:0,layers:im.layers.to[U32]()})
 vkc_cmd_barrier(pb,cmd,1,65536,0,0,nul,0,nul,1,Ptr.from_addr(bar.addr()))
 bar.free()
 }

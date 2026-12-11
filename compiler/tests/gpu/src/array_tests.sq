@@ -1,0 +1,259 @@
+use pkg.scenes
+use pkg.layers
+// Texture arrays on `gpu.soft` (C46): `create_texture_array`, a layer written and read alone, `b.sample_layer` with a float layer (rounded to the nearest integer, halves to the even one, clamped, NaN is 0), the
+// kinds a bind group checks, the compressed formats, mip levels. `siq test src/sq`.
+fn usage()->Int{
+gpu.SAMPLE|gpu.COPY_SRC|gpu.COPY_DST
+}
+// The colour of layer `k` as the bytes of an `Rgba8` texture of `n` texels.
+fn colour(k:Int)->List[Int]{
+[k*16+1,200-k*7,k*3+9,255-k]
+}
+fn solid(n:Int,k:Int)->Bytes{
+var l:List[Int]=[]
+for _ in 0..n{
+for c in colour(k){
+l.push(c)
+}
+}
+Bytes.of(l)
+}
+fn zeros(n:Int)->Bytes{
+var l:List[Int]=[]
+for _ in 0..n{
+l.push(0)
+}
+Bytes.of(l)
+}
+fn code(r:Res[gpu.Texture,gpu.Err])->Str{
+match r{
+ok(_)=>"ok"
+err(e)=>e.code
+}
+}
+fn want(k:Int)->gpu.Vec4{
+let c=colour(k)
+gpu.v4(c[0].to[F32]()/255.0,c[1].to[F32]()/255.0,c[2].to[F32]()/255.0,c[3].to[F32]()/255.0)
+}
+fn binds_of(dev:gpu.Device,tex:gpu.Texture)->gpu.Binds!gpu{
+let lay=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.TextureArray},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Sampler}]
+let near=scenes.expect(dev.create_sampler(gpu.SamplerDesc.nearest()))
+let g=scenes.expect(dev.create_bind_group(lay,[gpu.BindEntry{binding:0,res:gpu.Resource.SampledArray(tex)},gpu.BindEntry{binding:1,res:gpu.Resource.Samp(near)}]))
+gpu.Binds.of_groups([(0,g)])
+}
+fn filled(dev:gpu.Device,layers:Int)->gpu.Texture!gpu{
+let q=dev.queue()
+let tex=scenes.expect(dev.create_texture_array(4,4,layers,gpu.Format.Rgba8,usage(),"arr"))
+for k in 0..layers{
+scenes.expect(q.write_texture_layer(tex,k,solid(16,k)))
+}
+tex
+}
+test"an array has layers, a layer is written and read alone and the others stay zero"{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let tex=scenes.expect(dev.create_texture_array(4,4,5,gpu.Format.Rgba8,usage(),"arr"))
+assert tex.array and tex.layers==5 and tex.width==4 and tex.mips==1
+scenes.expect(q.write_texture_layer(tex,3,solid(16,3)))
+assert scenes.expect(q.read_texture_layer(tex,3))==solid(16,3)
+assert scenes.expect(q.read_texture_layer(tex,2))==zeros(64)
+assert scenes.expect(q.read_texture(tex.layer(3)))==solid(16,3)
+let plain=scenes.expect(dev.create_texture(4,4,gpu.Format.Rgba8,usage(),"p"))
+assert not plain.array and plain.layers==1
+}
+test"sample_layer picks the layer a float rounds to, clamps it and takes NaN as layer 0"{
+let dev=gpu.soft().unwrap()
+let tex=filled(dev,6)
+let b=binds_of(dev,tex)
+let uv=gpu.v2(0.3,0.6)
+for k in 0..6{
+assert b.sample_layer(0,0,1,uv,k.to[F32]())==want(k)
+}
+assert b.sample_layer(0,0,1,uv,2.4)==want(2)
+assert b.sample_layer(0,0,1,uv,2.6)==want(3)
+// halves go to the even layer
+assert b.sample_layer(0,0,1,uv,0.5)==want(0)
+assert b.sample_layer(0,0,1,uv,1.5)==want(2)
+assert b.sample_layer(0,0,1,uv,2.5)==want(2)
+assert b.sample_layer(0,0,1,uv,3.5)==want(4)
+assert b.sample_layer(0,0,1,uv,4.5)==want(4)
+// clamped
+assert b.sample_layer(0,0,1,uv,-3.0)==want(0)
+assert b.sample_layer(0,0,1,uv,-0.4)==want(0)
+assert b.sample_layer(0,0,1,uv,99.0)==want(5)
+assert b.sample_layer(0,0,1,uv,5.4)==want(5)
+assert b.sample_layer(0,0,1,uv,F32.from_bits(2139095040))==want(5)
+assert b.sample_layer(0,0,1,uv,F32.from_bits(4286578688))==want(0)
+assert b.sample_layer(0,0,1,uv,F32.from_bits(2143289344))==want(0)
+assert b.dimensions(0,0)==(4,4)
+}
+test"a one-layer array is an array and a layer holds mip levels of its own"{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let one=scenes.expect(dev.create_texture_array(4,4,1,gpu.Format.Rgba8,usage(),"one"))
+scenes.expect(q.write_texture_layer(one,0,solid(16,7)))
+let b1=binds_of(dev,one)
+assert b1.sample_layer(0,0,1,gpu.v2(0.5,0.5),0.0)==want(7)
+assert b1.sample_layer(0,0,1,gpu.v2(0.5,0.5),5.0)==want(7)
+let m=scenes.expect(dev.create_texture_array_mips(4,4,3,gpu.Format.Rgba8,usage(),3,"mips"))
+assert m.mips==3
+for k in 0..3{
+scenes.expect(q.write_texture_layer(m,k,solid(16,k)))
+}
+scenes.expect(q.generate_mips(m))
+let bm=binds_of(dev,m)
+for k in 0..3{
+assert bm.sample_layer_level(0,0,1,gpu.v2(0.5,0.5),k.to[F32](),1.0)==want(k)
+assert scenes.expect(q.read_texture_layer_level(m,k,2))==Bytes.of(colour(k))
+}
+scenes.expect(q.write_texture_layer_level(m,1,1,solid(4,9)))
+// the bind group reads the texture as it is when the binds are made
+let bn=binds_of(dev,m)
+assert bn.sample_layer_level(0,0,1,gpu.v2(0.5,0.5),1.0,1.0)==want(9)
+assert bn.sample_layer_level(0,0,1,gpu.v2(0.5,0.5),1.0,0.0)==want(1)
+assert bn.sample_layer_level(0,0,1,gpu.v2(0.5,0.5),0.0,1.0)==want(0)
+}
+test"a Bc7 array holds blocks by layer and samples as the decoded texels"{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let tex=scenes.expect(dev.create_texture_array(8,8,3,gpu.Format.Bc7,usage(),"bc"))
+var blocks:List[Bytes]=[]
+for k in 0..3{
+var l:List[Int]=[]
+for i in 0..64{
+l.push((i*37+k*101+(i>>2))&255)
+}
+let b=Bytes.of(l)
+blocks.push(b)
+scenes.expect(q.write_texture_layer(tex,k,b))
+}
+let bd=binds_of(dev,tex)
+for k in 0..3{
+assert scenes.expect(q.read_texture_layer(tex,k))==blocks[k]
+let d=texc.decode_bc7(blocks[k],8,8)
+for(x,y)in[(0,0),(5,2),(7,7)]{
+let o=(y*8+x)*4
+let uv=gpu.v2((x.to[F32]()+0.5)/8.0,(y.to[F32]()+0.5)/8.0)
+assert bd.sample_layer(0,0,1,uv,k.to[F32]())==gpu.v4(d[o].to[F32]()/255.0,d[o+1].to[F32]()/255.0,d[o+2].to[F32]()/255.0,d[o+3].to[F32]()/255.0)
+}
+}
+}
+test"an array is checked where it is made, written, read, copied and bound"{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+assert code(dev.create_texture_array(4,4,0,gpu.Format.Rgba8,usage(),"a"))=="GPU110"
+assert code(dev.create_texture_array(4,4,257,gpu.Format.Rgba8,usage(),"a"))=="GPU110"
+assert code(dev.create_texture_array(4,4,256,gpu.Format.Rgba8,usage(),"a"))=="ok"
+assert code(dev.create_texture_array(4,4,2,gpu.Format.Rgba8,gpu.SAMPLE|gpu.TARGET,"a"))=="GPU111"
+let tex=scenes.expect(dev.create_texture_array(4,4,2,gpu.Format.Rgba8,usage(),"a"))
+match q.write_texture_layer(tex,2,solid(16,1)){
+ok(_)=>assert false
+err(e)=>assert e.code=="GPU112"
+}
+match q.write_texture_layer(tex,0,solid(15,1)){
+ok(_)=>assert false
+err(e)=>assert e.code=="GPU061"
+}
+match q.write_texture(tex,solid(16,1)){
+ok(_)=>assert false
+err(e)=>assert e.code=="GPU113"
+}
+match q.read_texture(tex){
+ok(_)=>assert false
+err(e)=>assert e.code=="GPU113"
+}
+let plain=scenes.expect(dev.create_texture(4,4,gpu.Format.Rgba8,usage(),"p"))
+match q.read_texture_layer(plain,0){
+ok(_)=>assert false
+err(e)=>assert e.code=="GPU113"
+}
+let buf=scenes.expect(dev.create_buffer(4096,gpu.COPY_DST|gpu.COPY_SRC,"b"))
+var e=dev.encoder()
+e.copy_texture_to_buffer(tex,buf,0,256)
+match e.finish(){
+ok(_)=>assert false
+err(err)=>assert err.code=="GPU113"
+}
+// an array bound as a plain texture, a plain texture bound as an array, and the layout kinds that do not match
+let plain_lay=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Texture}]
+match dev.create_bind_group(plain_lay,[gpu.BindEntry{binding:0,res:gpu.Resource.Sampled(tex)}]){
+ok(_)=>assert false
+err(e)=>assert e.code=="GPU114"
+}
+let arr_lay=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.TextureArray}]
+match dev.create_bind_group(arr_lay,[gpu.BindEntry{binding:0,res:gpu.Resource.SampledArray(plain)}]){
+ok(_)=>assert false
+err(e)=>assert e.code=="GPU114"
+}
+match dev.create_bind_group(plain_lay,[gpu.BindEntry{binding:0,res:gpu.Resource.SampledArray(tex)}]){
+ok(_)=>assert false
+err(e)=>assert e.code=="GPU020"
+}
+match dev.create_bind_group(arr_lay,[gpu.BindEntry{binding:0,res:gpu.Resource.Sampled(tex)}]){
+ok(_)=>assert false
+err(e)=>assert e.code=="GPU020"
+}
+}
+fn sixteen(dev:gpu.Device,fmt:gpu.Format,levels:Int)->(gpu.Texture,List[Bytes])!gpu{
+let q=dev.queue()
+let tex=scenes.expect(dev.create_texture_array_mips(16,16,16,fmt,usage(),levels,"sixteen"))
+var px:List[Bytes]=[]
+for k in 0..16{
+let rgba=layers.layer_rgba(k)
+if fmt==gpu.Format.Bc7{
+let blocks=texc.bc7(rgba,16,16,1)
+scenes.expect(q.write_texture_layer(tex,k,blocks))
+px.push(texc.decode_bc7(blocks,16,16))
+}else{
+scenes.expect(q.write_texture_layer(tex,k,rgba))
+px.push(rgba)
+}
+}
+(tex,px)
+}
+test"one draw shows 16 layers of an Rgba8 array picked by a per-vertex layer, and layers that are no whole numbers or lie outside"{
+let dev=gpu.soft().unwrap()
+let a=sixteen(dev,gpu.Format.Rgba8,1)
+assert layers.soft_draw(dev,a.0,layers.identity(),layers.arr_fs)==layers.expected(a.1,layers.identity())
+assert layers.soft_draw(dev,a.0,layers.fractional(),layers.arr_fs)==layers.expected(a.1,layers.fractional())
+// the same cells, in the reverse order: a different picture
+var rev:List[F32]=[]
+for k in 0..16{
+rev.push((15-k).to[F32]())
+}
+let r=layers.soft_draw(dev,a.0,rev,layers.arr_fs)
+assert r==layers.expected(a.1,rev)
+assert r!=layers.soft_draw(dev,a.0,layers.identity(),layers.arr_fs)
+}
+test"one draw shows 16 layers of a Bc7 array"{
+let dev=gpu.soft().unwrap()
+let a=sixteen(dev,gpu.Format.Bc7,1)
+assert layers.soft_draw(dev,a.0,layers.identity(),layers.arr_fs)==layers.expected(a.1,layers.identity())
+assert layers.soft_draw(dev,a.0,layers.fractional(),layers.arr_fs)==layers.expected(a.1,layers.fractional())
+}
+test"the size of an array and level 1 of its layers are read by a shader"{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let a=sixteen(dev,gpu.Format.Rgba8,3)
+scenes.expect(q.generate_mips(a.0))
+let d=layers.soft_draw(dev,a.0,layers.identity(),layers.arrd_fs)
+let want=layers.expected(a.1,layers.identity())
+for i in 0..64*64{
+assert d[i*4]==want[i*4] and d[i*4+1]==want[i*4+1] and d[i*4+2]==16 and d[i*4+3]==16
+}
+let l=layers.soft_draw(dev,a.0,layers.identity(),layers.arrl_fs)
+for k in 0..16{
+let lv=scenes.expect(q.read_texture_layer_level(a.0,k,1))
+assert lv.len()==8*8*4
+// the cell of layer k: row k / 4, column k % 4 of the picture, 2 by 2 pixels for a texel of the level
+let cx=(k%4)*16
+let cy=(k/4)*16
+for y in 0..16{
+for x in 0..16{
+for c in 0..4{
+assert l[((cy+y)*64+cx+x)*4+c]==lv[((y/2)*8+x/2)*4+c]
+}
+}
+}
+}
+}

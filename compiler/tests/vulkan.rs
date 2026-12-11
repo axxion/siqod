@@ -82,9 +82,32 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
             assert!(out.lines().any(|l| l.starts_with("bc5 on the card: 1152 random blocks, largest difference from texc.decode_bc5 ") && l.ends_with("z=0 and w=1: true")), "bc5 decode missing: {out}");
             assert!(out.lines().any(|l| l.starts_with("bc atlas 256x128: ") && l.ends_with("read_image gives the blocks back: true")), "bc atlas missing: {out}");
             assert!(out.lines().any(|l| l == "bc mip chain 64x32, 4 levels, 2720 bytes: levels read back equal: true"), "bc mips missing: {out}");
-            assert!(out.lines().any(|l| l == "bc mip chain of the wrong size: VK053") && out.lines().any(|l| l == "bc target refused: VK085") && out.lines().any(|l| l == "bc async upload refused: VK086"), "bc refusals missing: {out}");
+            assert!(out.lines().any(|l| l == "bc mip chain of the wrong size: VK053") && out.lines().any(|l| l == "bc target refused: VK085"), "bc refusals missing: {out}");
+            // C46: the background upload cuts a block format by block rows, so a Bc7 image written that way reads back as the blocks.
+            assert!(out.lines().any(|l| l.starts_with("bc async upload of ") && l.ends_with("reads back equal: true")), "bc async upload missing: {out}");
             assert!(out.lines().any(|l| l == "bc image never written reads as 64 zero bytes: true"), "bc zero missing: {out}");
         }
+        // C46: texture arrays (`layers.sq`): 16 layers of Rgba8 (and of Bc7 where the card has it) in one draw picked by a per-vertex layer, equal to the CPU's picture and to `gpu.soft`'s (0 bytes differ), the layer a float
+        // picks (rounded, clamped), one layer read and written alone, an array never written reads as zeros, mip levels by layer, the writes in the background (a block format cut by block rows, layers in one transfer) on the
+        // transfer queue and on the graphics queue, and the refusals.
+        for (name, fmt) in [("identity", "Rgba8"), ("reversed", "Rgba8"), ("fractional", "Rgba8")] {
+            let want = format!("layers {fmt} 16 layers, {name}: 0 of 16384 bytes differ from the reference on the card, 0 on gpu.soft");
+            assert!(out.lines().any(|l| l == want), "{want} missing: {out}");
+        }
+        if !out.contains("layers: this device cannot sample Bc7") {
+            for name in ["identity", "fractional"] {
+                let want = format!("layers Bc7 16 layers, {name}: 0 of 16384 bytes differ from the reference on the card, 0 on gpu.soft");
+                assert!(out.lines().any(|l| l == want), "{want} missing: {out}");
+            }
+            assert!(out.lines().any(|l| l == "layers Bc7 blocks read back by layer equal: true"), "layers Bc7 read back missing: {out}");
+            assert!(out.lines().filter(|l| l.starts_with("layers async ") && l.contains("a Bc7 98x58 image of 7 levels") && l.ends_with("reads back equal: true")).count() == 2, "layers async Bc7 missing: {out}");
+        }
+        assert!(out.lines().any(|l| l == "layers one-layer array: 0 of 16384 bytes differ"), "one-layer array missing: {out}");
+        assert!(out.lines().any(|l| l == "layers read back: a new array reads as zeros true, layer 4 as written true, the other layers still zero true, two layers kept true"), "layers read back missing: {out}");
+        assert!(out.lines().any(|l| l == "layers mips 16 layers x 3 levels: levels read back equal gpu.soft's true, level 1 drawn 0 bytes differ from gpu.soft, size in the shader 0"), "layers mips missing: {out}");
+        assert!(out.lines().filter(|l| l.starts_with("layers async ") && l.contains("Rgba8 array of 16 layers x 2 levels in one transfer: levels read back equal true, drawn 0 bytes differ from the reference, one layer rewritten alone true")).count() == 2, "layers async arrays missing: {out}");
+        assert!(out.lines().any(|l| l == "layers refusals: VK088 VK088 VK087 VK087 VK087 VK087 VK087 VK088 VK088 VK088 VK053 VK087 VK087 VK088 VK088 VK087 VK087 VK087"), "layers refusals missing: {out}");
+        assert!(out.lines().any(|l| l == "layers ok"), "layers missing: {out}");
         // C37: patterned bytes written to and read from images and buffers come back exact at awkward sizes, an image never written reads as zeros, and 2 MiB each way takes milliseconds (`transfer.sq`).
         assert!(out.lines().any(|l| l.starts_with("transfer 960x540 (2073600 bytes), best of 8: write_image ")), "transfer timing missing: {out}");
         assert!(out.lines().any(|l| l == "transfer ok"), "transfer missing: {out}");

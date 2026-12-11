@@ -396,6 +396,8 @@ Texture
 DepthTexture
 Sampler
 Comparison
+// A 2D texture array (`create_texture_array`; the shader reads it with `b.sample_layer`).
+TextureArray
 }
 /// Which device a `gpu.Device` is.
 @derive(Eq,Show)
@@ -413,6 +415,8 @@ pub const COPY_DST:Int=32
 /// Texture usage bits: `SAMPLE` (read by shaders), `TARGET` (render attachment); `COPY_SRC` and `COPY_DST` as for buffers.
 pub const SAMPLE:Int=64
 pub const TARGET:Int=128
+/// The most layers of a texture array.
+pub const MAX_LAYERS:Int=256
 /// The write mask of a colour target: all four channels.
 pub const MASK_ALL:Int=15
 /// The limits every device has (WebGPU's defaults where they exist).
@@ -746,11 +750,17 @@ pub format:gpu.Format
 pub usage:Int
 pub label:Str
 pub mips:Int
+/// The number of layers of a texture array (1 for a plain texture).
+pub layers:Int
+/// Whether the texture is an array (`create_texture_array`): a one-layer array is one too, and is sampled with `sample_layer`.
+pub array:Bool
 priv data:Shared[Buf[F32]]
 priv lv:Shared[List[Buf[F32]]]
 priv alive:Shared[Bool]
 // The blocks of each level of a compressed texture as written (an empty list for the others, empty bytes for a level never written): `data` and `lv` hold them decoded.
 priv blk:Shared[List[Bytes]]
+// The layers of an array, each a texture of its own (empty for a plain texture): `data`, `lv` and `blk` of the array are those of layer 0 and are not used.
+priv sub:List[gpu.Texture]
 }
 /// How a sampler reads a texture: the address mode on each axis, the magnification and minification filters, the filter between mip levels (`mip`: nearest takes
 /// the level `floor(lod + 0.5)`, linear blends the two levels around `lod`), the range of levels `lod_min` to `lod_max` and, for a comparison sampler, the function.
@@ -797,6 +807,7 @@ Storage(gpu.Buffer)
 Sampled(gpu.Texture)
 Depth(gpu.Texture)
 Samp(gpu.Sampler)
+SampledArray(gpu.Texture)
 }
 /// One entry of a bind group layout: `binding` and what it holds.
 @derive(Eq,Show)
@@ -821,6 +832,7 @@ match r{
 Uniform(_)=>gpu.BindKind.Uniform
 Storage(_)=>gpu.BindKind.Storage
 Sampled(_)=>gpu.BindKind.Texture
+SampledArray(_)=>gpu.BindKind.TextureArray
 Depth(_)=>gpu.BindKind.DepthTexture
 Samp(s)=>if s.desc.compare.is_some(){gpu.BindKind.Comparison}else{gpu.BindKind.Sampler}
 }
@@ -1327,6 +1339,8 @@ priv data:Shared[List[Int]]
 enum Bound{
 TextureB(Buf[F32],Int,Int,gpu.Format,List[Buf[F32]])
 SamplerB(gpu.SamplerDesc)
+// The layers of a texture array, each a `TextureB`.
+ArrayB(List[gpu.Bound])
 Unbound
 }
 /// The resources of the bind groups of a draw, read by a shader: `uniform` and `storage` words, `sample`, `sample_compare`, `load`.
@@ -1422,7 +1436,27 @@ blocks.push(Bytes.of([]))
 }
 }
 let blk:Shared[List[Bytes]]=Shared.new(blocks)
-ok(gpu.Texture{id:self.next_id(),dev:self.id,width:width,height:height,format:format,usage:usage,label:label,mips:levels,data:d,lv:lv,alive:a,blk:blk})
+ok(gpu.Texture{id:self.next_id(),dev:self.id,width:width,height:height,format:format,usage:usage,label:label,mips:levels,layers:1,array:false,data:d,lv:lv,alive:a,blk:blk,sub:[]})
+}
+/// A texture array: `layers` (1 to `gpu.MAX_LAYERS`) layers of `width` by `height` texels of one format, all zero. A layer is a texture of its own (`queue.write_texture_layer`, `read_texture_layer`); a shader picks one
+/// with `b.sample_layer` (`siq topic vulkan3`). An array is sampled and copied, never a `TARGET`, and a one-layer array is an array too.
+pub fn create_texture_array(self,width:Int,height:Int,layers:Int,format:gpu.Format,usage:Int,label:Str)->Res[gpu.Texture,gpu.Err]!gpu{
+self.create_texture_array_mips(width,height,layers,format,usage,1,label)
+}
+/// A texture array whose layers have `levels` mip levels each (1 to `gpu.mip_count(width, height)`).
+pub fn create_texture_array_mips(self,width:Int,height:Int,layers:Int,format:gpu.Format,usage:Int,levels:Int,label:Str)->Res[gpu.Texture,gpu.Err]!gpu{
+if layers<1 or layers>gpu.MAX_LAYERS{
+return err(gpu.fail("GPU110","texture array `{label}`: {layers} layers, 1 to {gpu.MAX_LAYERS}"))
+}
+if(usage&128)!=0{
+return err(gpu.fail("GPU111","texture array `{label}`: an array is sampled and copied, never a TARGET"))
+}
+var subs:List[gpu.Texture]=[]
+for k in 0..layers{
+subs.push(self.create_texture_mips(width,height,format,usage,levels,"{label}[{k}]")?)
+}
+let s0=subs[0]
+ok(gpu.Texture{id:self.next_id(),dev:self.id,width:width,height:height,format:format,usage:usage,label:label,mips:levels,layers:layers,array:true,data:s0.data,lv:s0.lv,alive:Shared.new(true),blk:s0.blk,sub:subs})
 }
 pub fn create_sampler(self,desc:gpu.SamplerDesc)->Res[gpu.Sampler,gpu.Err]!gpu{
 ok(gpu.Sampler{id:self.next_id(),dev:self.id,desc:desc})
@@ -1474,6 +1508,17 @@ return err(gpu.fail("GPU022","bind group: buffer `{b.label}` is not STORAGE; cre
 Sampled(t)=>{
 if(t.usage&gpu.SAMPLE)==0 or gpu.is_depth(t.format){
 return err(gpu.fail("GPU022","bind group: texture `{t.label}` must have SAMPLE and a colour format (a depth texture is `gpu.Resource.Depth`)"))
+}
+if t.array{
+return err(gpu.fail("GPU114","bind group: texture `{t.label}` is an array: bind it as `gpu.Resource.SampledArray` (layout kind `gpu.BindKind.TextureArray`)"))
+}
+}
+SampledArray(t)=>{
+if(t.usage&gpu.SAMPLE)==0 or gpu.is_depth(t.format){
+return err(gpu.fail("GPU022","bind group: texture `{t.label}` must have SAMPLE and a colour format"))
+}
+if not t.array{
+return err(gpu.fail("GPU114","bind group: texture `{t.label}` is not an array (`create_texture_array`): bind it as `gpu.Resource.Sampled`"))
 }
 }
 Depth(t)=>{
@@ -1624,8 +1669,18 @@ self.alive.set(false)
 }
 }
 impl gpu.Texture{
+/// Layer `k` of a texture array as a plain texture (it shares the array's storage: a copy command or a read of it is the layer's; `k` outside the array is a texture of the last layer).
+pub fn layer(self,k:Int)->gpu.Texture{
+if not self.array{
+return self
+}
+self.sub[if k<0{0}else if k>=self.layers{self.layers-1}else{k}]
+}
 pub fn destroy(self){
 self.alive.set(false)
+for s in self.sub{
+s.alive.set(false)
+}
 }
 }
 // ---- commands ----
@@ -1879,7 +1934,9 @@ self.cmds.push(gpu.Cmd.CopyBB{src:src,so:so,dst:dst,dofs:dofs,size:size})
 /// Copies a whole texture into a buffer, row `y` at `offset + y * row_bytes`: `row_bytes` is a multiple of 256 and at least `width * texel bytes` (WebGPU's rule).
 pub fn copy_texture_to_buffer(mut self,tex:gpu.Texture,buf:gpu.Buffer,offset:Int,row_bytes:Int){
 let need=tex.width*gpu.texel_bytes(tex.format)
-if gpu.is_compressed(tex.format){
+if tex.array{
+self.fail(gpu.fail("GPU113","copy: `{tex.label}` is a texture array: copy a layer (`tex.layer(k)`) or use `read_texture_layer`"))
+}else if gpu.is_compressed(tex.format){
 self.fail(gpu.fail("GPU085","copy: `{tex.label}` is {tex.format.show()}: a compressed texture is moved with `write_texture` and `read_texture` as blocks"))
 }else if(tex.usage&gpu.COPY_SRC)==0 or(buf.usage&gpu.COPY_DST)==0{
 self.fail(gpu.fail("GPU060","copy: texture `{tex.label}` needs COPY_SRC and buffer `{buf.label}` COPY_DST"))
@@ -1896,7 +1953,9 @@ self.cmds.push(gpu.Cmd.CopyTB{tex:tex,buf:buf,offset:offset,row_bytes:row_bytes}
 /// Copies a buffer into a whole texture (the reverse of `copy_texture_to_buffer`, same rules; the texture has COPY_DST, the buffer COPY_SRC).
 pub fn copy_buffer_to_texture(mut self,buf:gpu.Buffer,tex:gpu.Texture,offset:Int,row_bytes:Int){
 let need=tex.width*gpu.texel_bytes(tex.format)
-if gpu.is_compressed(tex.format){
+if tex.array{
+self.fail(gpu.fail("GPU113","copy: `{tex.label}` is a texture array: copy a layer (`tex.layer(k)`) or use `write_texture_layer`"))
+}else if gpu.is_compressed(tex.format){
 self.fail(gpu.fail("GPU085","copy: `{tex.label}` is {tex.format.show()}: a compressed texture is moved with `write_texture` and `read_texture` as blocks"))
 }else if(tex.usage&gpu.COPY_DST)==0 or(buf.usage&gpu.COPY_SRC)==0{
 self.fail(gpu.fail("GPU060","copy: texture `{tex.label}` needs COPY_DST and buffer `{buf.label}` COPY_SRC"))
@@ -2242,6 +2301,9 @@ return err(gpu.dead(tex.label,"texture"))
 if(tex.usage&gpu.COPY_DST)==0{
 return err(gpu.fail("GPU060","write_texture: texture `{tex.label}` lacks COPY_DST; create it with `gpu.COPY_DST`"))
 }
+if tex.array{
+return err(gpu.fail("GPU113","write_texture: `{tex.label}` is an array of {tex.layers} layers: write a layer with `write_texture_layer`"))
+}
 if level<0 or level>=tex.mips{
 return err(gpu.fail("GPU062","texture `{tex.label}` has {tex.mips} mip levels; level {level} does not exist"))
 }
@@ -2284,6 +2346,12 @@ return err(gpu.dead(tex.label,"texture"))
 }
 if(tex.usage&gpu.COPY_DST)==0 or gpu.is_depth(tex.format){
 return err(gpu.fail("GPU060","generate_mips: texture `{tex.label}` needs COPY_DST and a colour format"))
+}
+if tex.array{
+for l in tex.sub{
+self.generate_mips(l)?
+}
+return ok(())
 }
 if gpu.is_compressed(tex.format){
 return err(gpu.fail("GPU085","generate_mips: `{tex.label}` is {tex.format.show()}: make the levels in RGBA and encode each (`texc.mips_bc7`, `siq topic texc`), then `write_texture_level`"))
@@ -2336,6 +2404,24 @@ out.push(d[offset+i].to[Int]())
 }
 ok(Bytes.of(out))
 }
+/// Writes level 0 of layer `layer` of a texture array from tightly packed rows (as `write_texture`).
+pub fn write_texture_layer(self,tex:gpu.Texture,layer:Int,data:Bytes)->Res[Unit,gpu.Err]!gpu{
+self.write_texture_layer_level(tex,layer,0,data)
+}
+/// Writes level `level` of layer `layer` (as `write_texture_level`).
+pub fn write_texture_layer_level(self,tex:gpu.Texture,layer:Int,level:Int,data:Bytes)->Res[Unit,gpu.Err]!gpu{
+let l=gpu.layer_of(tex,layer)?
+self.write_texture_level(l,level,data)
+}
+/// Level 0 of layer `layer` of a texture array as the bytes of its format (as `read_texture`).
+pub fn read_texture_layer(self,tex:gpu.Texture,layer:Int)->Res[Bytes,gpu.Err]!gpu{
+self.read_texture_layer_level(tex,layer,0)
+}
+/// Level `level` of layer `layer` (as `read_texture_level`).
+pub fn read_texture_layer_level(self,tex:gpu.Texture,layer:Int,level:Int)->Res[Bytes,gpu.Err]!gpu{
+let l=gpu.layer_of(tex,layer)?
+self.read_texture_level(l,level)
+}
 /// The texels of `tex` as the bytes of its format, rows tightly packed, top row first (it has COPY_SRC).
 pub fn read_texture(self,tex:gpu.Texture)->Res[Bytes,gpu.Err]!gpu{
 self.read_texture_level(tex,0)
@@ -2350,6 +2436,9 @@ return err(gpu.dead(tex.label,"texture"))
 }
 if(tex.usage&gpu.COPY_SRC)==0{
 return err(gpu.fail("GPU060","read_texture: texture `{tex.label}` lacks COPY_SRC; create it with `gpu.COPY_SRC`"))
+}
+if tex.array{
+return err(gpu.fail("GPU113","read_texture: `{tex.label}` is an array of {tex.layers} layers: read a layer with `read_texture_layer`"))
 }
 if level<0 or level>=tex.mips{
 return err(gpu.fail("GPU062","texture `{tex.label}` has {tex.mips} mip levels; level {level} does not exist"))
@@ -2368,6 +2457,16 @@ ok(raw.to_bytes())
 pub fn read_query_set(self,qs:gpu.QuerySet)->List[Int]{
 qs.data.get()
 }
+}
+// The layer `layer` of the array `tex` as a texture of its own.
+fn layer_of(tex:gpu.Texture,layer:Int)->Res[gpu.Texture,gpu.Err]{
+if not tex.array{
+return err(gpu.fail("GPU113","texture `{tex.label}` is not an array (`create_texture_array`)"))
+}
+if layer<0 or layer>=tex.layers{
+return err(gpu.fail("GPU112","texture array `{tex.label}` has {tex.layers} layers; layer {layer} does not exist"))
+}
+ok(tex.sub[layer])
 }
 fn zeros(n:Int)->List[Int]{
 var z:List[Int]=[]
@@ -2443,6 +2542,7 @@ Uniform(b)=>if b.alive.get(){none}else{some(gpu.dead(b.label,"buffer"))}
 Storage(b)=>if b.alive.get(){none}else{some(gpu.dead(b.label,"buffer"))}
 Sampled(t)=>if t.alive.get(){none}else{some(gpu.dead(t.label,"texture"))}
 Depth(t)=>if t.alive.get(){none}else{some(gpu.dead(t.label,"texture"))}
+SampledArray(t)=>if t.alive.get(){none}else{some(gpu.dead(t.label,"texture"))}
 Samp(_)=>none
 }
 }
@@ -2685,6 +2785,72 @@ gpu.sample_one(d,w,h,nch,s,uv,linear)
 gpu.sample_one(lv[k-1],gpu.level_size(w,k),gpu.level_size(h,k),nch,s,uv,linear)
 }
 }
+// The sampling of the texture `t` with the sampler `sm` at `uv` and the level of detail `lod` (`Binds.sample_level`).
+fn lookup(t:gpu.Bound,sm:gpu.Bound,uv:gpu.Vec2,lod:F32)->gpu.Vec4{
+match(t,sm){
+(TextureB(d,w,h,f,lv),SamplerB(s))=>{
+let nch=gpu.channels(f)
+let maxl=lv.len()
+var l=lod
+if l<s.lod_min{
+l=s.lod_min
+}
+if l>s.lod_max{
+l=s.lod_max
+}
+let top=maxl.to[F32]()
+if l>top{
+l=top
+}
+if not(l>0.0){
+l=0.0
+}
+// The 32-bit float formats are not filterable (WebGPU's `unfilterable-float`): they are read at the nearest texel, from the nearest level, whatever the sampler says.
+let hard=gpu.is_f32_fmt(f)
+let linear=not hard and(if l<=0.0{s.mag==gpu.Filter.Linear}else{s.min==gpu.Filter.Linear})
+if maxl==0{
+gpu.sample_one(d,w,h,nch,s,uv,linear)
+}else if s.mip==gpu.Filter.Nearest or hard{
+var k=gpu.ftoi((l+0.5).floor())
+if k>maxl{
+k=maxl
+}
+gpu.sample_at(d,w,h,nch,lv,s,uv,linear,k)
+}else{
+let l0=gpu.ftoi(l.floor())
+let fr=l-l0.to[F32]()
+let l1=if l0+1<maxl{l0+1}else{maxl}
+let a=gpu.sample_at(d,w,h,nch,lv,s,uv,linear,l0)
+if fr==0.0 or l1==l0{
+a
+}else{
+let b=gpu.sample_at(d,w,h,nch,lv,s,uv,linear,l1)
+a*(1.0-fr)+b*fr
+}
+}
+}
+_=>gpu.Vec4{x:0.0,y:0.0,z:0.0,w:0.0}
+}
+}
+// The layer a float picks in an array of `n`: rounded to the nearest integer, halves to the even one (Vulkan's rule), then clamped; NaN is 0.
+fn layer_index(x:F32,n:Int)->Int{
+if not(x>-1000000000.0 and x<1000000000.0){
+return if x>0.0{n-1}else{0}
+}
+let f=x.floor()
+let d=x-f
+var k=gpu.ftoi(f)
+if d>0.5 or(d==0.5 and k%2!=0){
+k+=1
+}
+if k<0{
+k=0
+}
+if k>n-1{
+k=n-1
+}
+k
+}
 impl gpu.Binds{
 /// One atomic step on word `i` of the buffer at `group` and `binding` (what `gpu.Storage[Int].atomic_*` call): `f` maps the word's current value to its new one, the old value is returned. The current value is
 /// what an earlier atomic of this dispatch wrote, else the word as it was before the dispatch. An index outside the buffer is `GPU102`.
@@ -2794,12 +2960,13 @@ for g in self.groups{
 var es:List[gpu.Bound]=[]
 for e in g{
 match e{
-TextureB(d,w,h,f,lv)=>{
-var lv2:List[Buf[F32]]=[]
-for l in lv{
-lv2.push(gpu.copy_small(l))
+TextureB(_,_,_,_,_)=>es.push(gpu.solo_texture(e))
+ArrayB(ls)=>{
+var ms:List[gpu.Bound]=[]
+for t in ls{
+ms.push(gpu.solo_texture(t))
 }
-es.push(gpu.Bound.TextureB(gpu.copy_small(d),w,h,f,lv2))
+es.push(gpu.Bound.ArrayB(ms))
 }
 SamplerB(sd)=>es.push(gpu.Bound.SamplerB(gpu.SamplerDesc{address_u:sd.address_u,address_v:sd.address_v,mag:sd.mag,min:sd.min,mip:sd.mip,lod_min:sd.lod_min,lod_max:sd.lod_max,compare:sd.compare,label:sd.label}))
 Unbound=>es.push(gpu.Bound.Unbound)
@@ -2813,6 +2980,10 @@ gpu.Binds{groups:gs,ngroups:self.ngroups,stride:self.stride,offs:self.offs,lens:
 pub fn dimensions(self,group:Int,binding:Int)->(Int,Int){
 match self.find(group,binding){
 TextureB(_,w,h,_,_)=>(w,h)
+ArrayB(ls)=>match ls[0]{
+TextureB(_,w,h,_,_)=>(w,h)
+_=>(0,0)
+}
 _=>(0,0)
 }
 }
@@ -2839,48 +3010,17 @@ self.sample_level(group,tex,smp,uv,0.0)
 /// as `a * (1 - f) + b * f`). Within a level nearest takes the texel containing the point; linear takes the 2 by 2 texels around it, `a * (1 - f) + b * f`
 /// along x then along y.
 pub fn sample_level(self,group:Int,tex:Int,smp:Int,uv:gpu.Vec2,lod:F32)->gpu.Vec4{
-match(self.find(group,tex),self.find(group,smp)){
-(TextureB(d,w,h,f,lv),SamplerB(s))=>{
-let nch=gpu.channels(f)
-let maxl=lv.len()
-var l=lod
-if l<s.lod_min{
-l=s.lod_min
+gpu.lookup(self.find(group,tex),self.find(group,smp),uv,lod)
 }
-if l>s.lod_max{
-l=s.lod_max
+/// Samples layer `layer` of the texture array at `tex` (`create_texture_array`) at `uv` as `sample` does (level 0). The layer is a float, as in Vulkan: it is rounded to the nearest integer (halves to the even one) and clamped to
+/// 0 to the last layer, a NaN is layer 0; a shader that takes it from a vertex must give all three vertices of a triangle the same value (it is interpolated), and a value that is not a whole number is not portable at a half.
+pub fn sample_layer(self,group:Int,tex:Int,smp:Int,uv:gpu.Vec2,layer:F32)->gpu.Vec4{
+self.sample_layer_level(group,tex,smp,uv,layer,0.0)
 }
-let top=maxl.to[F32]()
-if l>top{
-l=top
-}
-if not(l>0.0){
-l=0.0
-}
-// The 32-bit float formats are not filterable (WebGPU's `unfilterable-float`): they are read at the nearest texel, from the nearest level, whatever the sampler says.
-let hard=gpu.is_f32_fmt(f)
-let linear=not hard and(if l<=0.0{s.mag==gpu.Filter.Linear}else{s.min==gpu.Filter.Linear})
-if maxl==0{
-gpu.sample_one(d,w,h,nch,s,uv,linear)
-}else if s.mip==gpu.Filter.Nearest or hard{
-var k=gpu.ftoi((l+0.5).floor())
-if k>maxl{
-k=maxl
-}
-gpu.sample_at(d,w,h,nch,lv,s,uv,linear,k)
-}else{
-let l0=gpu.ftoi(l.floor())
-let fr=l-l0.to[F32]()
-let l1=if l0+1<maxl{l0+1}else{maxl}
-let a=gpu.sample_at(d,w,h,nch,lv,s,uv,linear,l0)
-if fr==0.0 or l1==l0{
-a
-}else{
-let b=gpu.sample_at(d,w,h,nch,lv,s,uv,linear,l1)
-a*(1.0-fr)+b*fr
-}
-}
-}
+/// `sample_layer` at the level of detail `lod` (as `sample_level`) of the layer.
+pub fn sample_layer_level(self,group:Int,tex:Int,smp:Int,uv:gpu.Vec2,layer:F32,lod:F32)->gpu.Vec4{
+match self.find(group,tex){
+ArrayB(ls)=>gpu.lookup(ls[gpu.layer_index(layer,ls.len())],self.find(group,smp),uv,lod)
 _=>gpu.Vec4{x:0.0,y:0.0,z:0.0,w:0.0}
 }
 }
@@ -2941,6 +3081,19 @@ _=>0.0
 }
 }
 }
+// A texture (`TextureB`) with its levels copied for one task (`Binds.solo`).
+fn solo_texture(e:gpu.Bound)->gpu.Bound{
+match e{
+TextureB(d,w,h,f,lv)=>{
+var lv2:List[Buf[F32]]=[]
+for l in lv{
+lv2.push(gpu.copy_small(l))
+}
+gpu.Bound.TextureB(gpu.copy_small(d),w,h,f,lv2)
+}
+_=>e
+}
+}
 // The most values (texels times channels) a texture or a level can hold for `Binds.solo` to copy it for each task.
 const SOLO_MAX:Int=65536
 fn copy_small(b:Buf[F32])->Buf[F32]{
@@ -2996,6 +3149,13 @@ es[at]=gpu.Bound.TextureB(t.data.get(),t.width,t.height,t.format,t.lv.get())
 }
 Depth(t)=>{
 es[at]=gpu.Bound.TextureB(t.data.get(),t.width,t.height,t.format,t.lv.get())
+}
+SampledArray(t)=>{
+var ls:List[gpu.Bound]=[]
+for s in t.sub{
+ls.push(gpu.Bound.TextureB(s.data.get(),s.width,s.height,s.format,s.lv.get()))
+}
+es[at]=gpu.Bound.ArrayB(ls)
 }
 Samp(s)=>{
 es[at]=gpu.Bound.SamplerB(s.desc)

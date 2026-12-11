@@ -54,4 +54,4 @@ if p.done() { let vb = p.take()? ... }                // done never waits; take 
 
 ## Compressed images (`Bc1`, `Bc5`, `Bc7`)
 
-Blocks are written and read as they are, a level takes `gpu.level_bytes(f, w, h)` bytes, `write_image_mips` takes the blocks of all levels, a new image reads as zero blocks (`vkCmdClearColorImage` is not allowed on one), `write_image_async` refuses them (`VK086`): `siq topic texc`.
+Blocks are written and read as they are, a level takes `gpu.level_bytes(f, w, h)` bytes, `write_image_mips` takes the blocks of all levels, a new image reads as zero blocks (`vkCmdClearColorImage` is not allowed on one), `write_image_async` cuts them by block rows: `siq topic texc`.

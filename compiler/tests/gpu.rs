@@ -1721,3 +1721,45 @@ fn main() {
 fn compressed_textures_hold_blocks_and_sample_as_the_decoded_texels_on_the_soft_device() {
     run_tests("src/bc_tests.sq", "gpu-bc");
 }
+
+/// C46: texture arrays on `gpu.soft` (`tests/gpu/src/array_tests.sq`): layers written and read alone, the layer of `b.sample_layer` rounded (a half to the even layer) and clamped, NaN as layer 0, a Bc7 array, mip
+/// levels by layer, one draw of 16 layers picked per vertex (Rgba8 and Bc7, whole and fractional layers) equal to the picture worked out on the CPU, and every refusal (`GPU110` to `GPU114`).
+#[test]
+fn texture_arrays_are_written_read_and_sampled_by_layer_on_the_soft_device() {
+    run_tests("src/array_tests.sq", "gpu-arrays");
+}
+
+/// C46: a texture binding is read as an array (`sample_layer`) or as a plain texture (`sample`, `load`), not both (the image type of the module is one or the other); a binding of its own for each is fine,
+/// `b.dimensions` works on an array, and the group, binding and sampler of `sample_layer` are literals like those of `sample`.
+#[test]
+fn a_binding_is_an_array_or_a_plain_texture_in_a_shader() {
+    let dir = common::scratch("gpu-array-use");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("siq.toml"), "[package]\nname = \"arruse\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(dir.join("src/main.sq"), "use pkg.fx\nfn main() {\n}\n").unwrap();
+    let stage = |body: &str| format!("@shader(fragment)\npub fn fs(f: gpu.FragIn, b: gpu.Binds) -> gpu.FragOut {{\n{body}\n}}\n");
+    let out = dir.join("spv");
+    // The same binding as an array and as a plain texture: refused, in either order.
+    for body in [
+        "    let a = b.sample(0, 0, 1, f.v[0].xy())\n    let c = b.sample_layer(0, 0, 1, f.v[0].xy(), 1.0)\n    gpu.color(a + c)",
+        "    let c = b.sample_layer(0, 0, 1, f.v[0].xy(), 1.0)\n    let a = b.load(0, 0, 1, 1)\n    gpu.color(a + c)",
+        "    let c = b.sample_layer_level(0, 0, 1, f.v[0].xy(), 1.0, 0.0)\n    let a = b.sample_level(0, 0, 1, f.v[0].xy(), 0.0)\n    gpu.color(a + c)",
+    ] {
+        std::fs::write(dir.join("src/fx.sq"), stage(body)).unwrap();
+        let o = common::siq_in(&dir, &["shader", "-o", &out.to_string_lossy()]);
+        assert!(o.status != 0 && o.stderr.contains("read both as an array (`sample_layer`) and as a plain texture"), "{body}: {}{}", o.stdout, o.stderr);
+    }
+    // Two bindings, one of each, and the size of an array: written, and valid for the structural validator.
+    std::fs::write(
+        dir.join("src/fx.sq"),
+        stage("    let a = b.sample(0, 0, 1, f.v[0].xy())\n    let c = b.sample_layer(0, 2, 1, f.v[0].xy(), f.v[0].z)\n    let d = b.dimensions(0, 2)\n    let e = b.dimensions(0, 0)\n    gpu.color(a + c * d.0.to[F32]() + gpu.v4(e.1.to[F32](), 0.0, 0.0, 0.0))"),
+    )
+    .unwrap();
+    let o = common::siq_in(&dir, &["shader", "-o", &out.to_string_lossy()]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    common::spirv_val_dir(&out);
+    // The binding is a literal.
+    std::fs::write(dir.join("src/fx.sq"), stage("    let t = 2\n    gpu.color(b.sample_layer(0, t, 1, f.v[0].xy(), 1.0))")).unwrap();
+    let o = common::siq_in(&dir, &["shader", "-o", &out.to_string_lossy()]);
+    assert!(o.status != 0 && o.stderr.contains("E0500"), "{}{}", o.stdout, o.stderr);
+}
