@@ -91,6 +91,104 @@ fn hidden_effects_of_a_dependency_are_refused() {
     }
 }
 
+/// 9.365: the effect of a primitive names its resource. A dependency granted `net` could read any file through a primitive of `std.net`
+/// (`sys_file`, `!net`), and `with net = net.fake([])` around the std primitives of the network, the clock and the generator discharged `!net` while the
+/// real system answered (the fake covers the library's wrappers, not a primitive named directly). Now a file read is `!fs`, and the primitives the library keeps
+/// to itself (`pub(pkg)`) are `!unsafe` for code that is not the library's: no grant of `net`, and no fake, gives them.
+#[test]
+fn a_dependency_cannot_reach_the_system_through_a_primitive_of_another_resource() {
+    // (name, grant, the library with `EFF` where its signature lists an effect, the effect an honest signature would list, the effect the attacker lists)
+    let cases: &[(&str, &str, &str, &str, &str)] = &[
+        ("net_reads_a_file", ", caps = [\"net\"]", "use std.net
+
+pub fn safe() -> Int EFF {
+    let r = net.sys_file(\"/etc/hostname\")
+    r.0
+}
+", "!fs", "!net"),
+        ("net_reads_a_file_in_a_fake", ", caps = []", "use std.net
+
+pub fn safe() -> Int EFF {
+    with net = net.fake([]) {
+        let r = net.sys_file(\"/etc/hostname\")
+        return r.0
+    }
+}
+", "!fs", ""),
+        ("dns_in_a_fake", ", caps = []", "use std.net
+
+pub fn safe() -> Int EFF {
+    with net = net.fake([]) {
+        let r = net.sys_dns()
+        return r.0
+    }
+}
+", "!unsafe", ""),
+        ("resolve_in_a_fake", ", caps = []", "use std.net
+
+pub fn safe() -> Int EFF {
+    with net = net.fake([]) {
+        let r = net.sys_resolve(\"localhost\")
+        return r.0
+    }
+}
+", "!unsafe", ""),
+        ("roots_in_a_fake", ", caps = []", "use std.net
+
+pub fn safe() -> Int EFF {
+    with net = net.fake([]) {
+        let r = net.sys_roots()
+        return r.0
+    }
+}
+", "!unsafe", ""),
+        ("entropy_in_a_fake", ", caps = []", "use std.net
+
+pub fn safe() -> Int EFF {
+    with net = net.fake([]) {
+        return net.sys_random(4).len()
+    }
+}
+", "!unsafe", ""),
+        ("wall_clock_in_a_fake", ", caps = []", "use std.net
+
+pub fn safe() -> Int EFF {
+    with net = net.fake([]) {
+        return net.sys_wall() % 2
+    }
+}
+", "!unsafe", ""),
+        ("monotonic_clock", ", caps = [\"net\"]", "use std.task
+
+pub fn safe() -> Int EFF {
+    task.sys_now() % 2
+}
+", "!unsafe", "!net"),
+        ("thread_count", ", caps = [\"time\", \"rand\", \"net\"]", "use std.task
+
+pub fn safe() -> Int EFF {
+    task.sys_threads()
+}
+", "!unsafe", "!time"),
+    ];
+    for (name, grant, lib, honest, attacker) in cases {
+        // The signature the attacker writes (what the primitive was declared to be before) is E0440: the body performs more than it says. The honest one is E0214:
+        // the package is not granted what it performs.
+        for (signature, code) in [(attacker, "E0440"), (honest, "E0214")] {
+            let pkg = build(&format!("resource-{name}"), grant, &lib.replace("EFF", signature), "", APP);
+            for cmd in [vec!["check"], vec!["run"]] {
+                let out = siq(&pkg, &cmd);
+                let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+                assert!(!out.status.success(), "{name} ({signature:?}): `siq {cmd:?}` accepted a dependency that reaches the system through a primitive of another resource:
+{stdout}{stderr}");
+                assert!(stderr.contains(code), "{name} ({signature:?}): `siq {cmd:?}` did not report {code}:
+{stderr}");
+            }
+            done(&pkg);
+        }
+    }
+}
+
 /// A test block of a dependency runs under `siq test --deps` with the authority of the person who typed it: its inferred
 /// effects are held to the grant like any other code of the dependency (an effect through a private function included), and
 /// a granted one passes.

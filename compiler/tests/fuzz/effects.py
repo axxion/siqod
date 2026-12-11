@@ -719,7 +719,7 @@ def program(seed):
 
 # ---------------------------------------------------------------- classes of the primitives
 
-_SIG = re.compile(r'^\s*(?:pub\s+)?fn\s+([a-z_0-9]+)\s*\(')
+_SIG = re.compile(r'^\s*(?:pub(?:\(pkg\))?\s+)?fn\s+([a-z_0-9]+)\s*\(')
 _EFF = re.compile(r'!([a-z]+(?::[a-z]+)?)')
 _CLASSES = None
 
@@ -757,8 +757,33 @@ def classes():
 ALTERNATIVES = {'net.sys_random': 'rand|net', 'net.sys_wall': 'time|net'}
 
 
+# 9.365, the second leg: the RESOURCE a primitive touches (the kind column of `compiler/tests/primitives.table`) and the effect that names it. A program
+# whose trace holds a primitive of a resource must have that effect in its inferred set, whatever class the primitive was declared with: a file read
+# declared `!net` is a violation here although both sides said `net`. Kinds that serve the library (`support`, `config`, `sched`, `thread`, `rawcall`) and
+# the pure ones name no effect.
+RESOURCE_CLASS = {'file': 'fs', 'network': 'net', 'clock': 'time', 'entropy': 'rand', 'process': 'proc', 'environment': 'env|env:args', 'console': 'stdio', 'memory': 'unsafe'}
+_KINDS = None
+
+
+def kinds():
+    """`module.name` -> kind of resource, from the table of primitives."""
+    global _KINDS
+    if _KINDS is not None:
+        return _KINDS
+    out = {}
+    table = os.path.join(HERE, '..', 'primitives.table')
+    for line in open(table, encoding='utf-8').read().split(chr(10)):
+        w = line.split()
+        if len(w) >= 6 and not line.startswith('#'):
+            out['%s.%s' % (w[0], w[1])] = w[4]
+    out['fs.exists'] = 'file'
+    _KINDS = out
+    return out
+
+
 def seen_classes(trace_text):
     c = classes()
+    k = kinds()
     seen, unknown = set(), set()
     for name in trace_text.split():
         if name in ALTERNATIVES:
@@ -767,6 +792,10 @@ def seen_classes(trace_text):
             seen.update(c[name])
         else:
             unknown.add(name)
+        # the resource leg: the class of what the primitive touches, as well as the class it was declared with
+        res = RESOURCE_CLASS.get(k.get(name, ''))
+        if res and name not in ('net.sys_random', 'net.sys_wall'):
+            seen.add(res)
     return seen, unknown
 
 # ---------------------------------------------------------------- the oracle
