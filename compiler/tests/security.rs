@@ -143,6 +143,40 @@ fn write_atomic_ignores_planted_links() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Permission bits of `write_atomic` (Linux and macOS; Windows has none): a new file gets 0644 whatever the umask says (the
+/// temporary file was 0666 less the umask, so under umask 002 a file written for a secret was group-writable), a file that is
+/// there keeps its bits (0600 stays 0600, 0640 stays 0640), and no temporary file is left.
+#[cfg(unix)]
+#[test]
+fn write_atomic_sets_the_mode_of_the_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = program("atomic_write.sq");
+    let exe = common::build_exe("atomic_write", &src, &[]).unwrap_or_else(|e| panic!("{e}"));
+    let dir = common::scratch("atomic-mode");
+    let run = |umask: &str| {
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("umask {umask}; exec \"$0\" \"$@\""), &exe.to_string_lossy(), &dir.to_string_lossy()])
+            .output()
+            .unwrap();
+        assert_eq!(common::text(&out.stdout).trim(), "ok", "umask {umask}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+    for (umask, existing, want) in [("002", None, 0o644), ("077", None, 0o644), ("002", Some(0o600), 0o600), ("002", Some(0o640), 0o640), ("077", Some(0o664), 0o664)] {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        if let Some(m) = existing {
+            std::fs::write(dir.join("data"), "old").unwrap();
+            std::fs::set_permissions(dir.join("data"), std::fs::Permissions::from_mode(m)).unwrap();
+        }
+        run(umask);
+        assert_eq!(std::fs::read_to_string(dir.join("data")).unwrap(), "new");
+        assert_eq!(mode(&dir.join("data")), want, "umask {umask}, existing {existing:?}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "a temporary file is left");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+}
+
 /// Runs a program of `tests/security` on the interpreter and as a native executable: the same output both times.
 fn both(name: &str) -> String {
     let src = program(name);

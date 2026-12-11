@@ -257,8 +257,12 @@ fn run(mut self){
 while self.pos<self.end{
 let c=self.peek()
 let lo=self.pos
-if c==32 or c==9 or c==13{
+if c==32 or c==9{
 self.pos+=1
+}else if c==13 and self.hid_len(lo)==0{
+self.pos+=1
+}else if c==13 or c==11 or c==12{
+self.code_terminator(lo)
 }else if c==10{
 self.pos+=1
 self.newline(lo)
@@ -319,37 +323,63 @@ return
 }
 self.toks.push(Token{kind:"Newline",lo:lo,hi:lo+1,text:"",pieces:[]})
 }
+// How many bytes the character at `i` takes when it changes how the source reads without showing or is a line end for some
+// tools and not for Siqod (`diag.hidden_kind`; VT, FF and a CR that is not followed by LF; 9.310, UTS #55): 0 when it is
+// neither. Only LF and CRLF end a line.
+fn hid_len(self,i:Int)->Int{
+let b=self.src.byte_at(i)
+if b<128{
+if b==11 or b==12 or(b==13 and(i+1>=self.end or self.src.byte_at(i+1)!=10)){
+return 1
+}
+return 0
+}
+if b>=192 and diag.hidden_kind(diag.code_point_at(self.src,i))>0{
+return utf8_len(b)
+}
+0
+}
+// A VT, FF or lone CR in code: E0008, the fix a LF for the CR (where a tool that ends the line there shows the break) and a
+// space for the others.
+fn code_terminator(mut self,at:Int){
+let cp=self.src.byte_at(at)
+self.pos=at+1
+let what=if cp==13{"carriage return without a line feed"}else{"line terminator"}
+var d=diag.error("E0008",at,self.pos,"{diag.cp_label(cp)} ({what}) in code is a line end for some editors and tools and not for Siqod: only LF and CRLF end a line (UTS #55, CVE-2021-42574)")
+d.fix(at,self.pos,if cp==13{"\n"}else{" "})
+d.note("write a line feed (or a space) instead")
+self.diags.push(d)
+}
 // The characters that change how the source reads without showing (`diag.hidden_kind`) from `at`, in a comment (`in_text`
 // false) or a text or char literal (true): one E0008 for the run of them, with the fix (the escapes in a text, nothing in
 // a comment). `at` is a lead byte of UTF-8; the result is where the run ends (`at` when there is none).
 fn hidden_run(mut self,at:Int,in_text:Bool)->Int{
-let first=diag.code_point_at(self.src,at)
-if diag.hidden_kind(first)==0{
+if self.hid_len(at)==0{
 return at
 }
+let first=diag.code_point_at(self.src,at)
 var end=at
 var count=0
 var escapes=""
-while end<self.end and self.src.byte_at(end)>=192{
+while end<self.end and self.hid_len(end)>0{
 let cp=diag.code_point_at(self.src,end)
-if diag.hidden_kind(cp)==0{
-break
-}
 let h=cp.hex().upper()
 escapes="{escapes}\\u\{{"0".repeat(if h.len()<4{4-h.len()}else{0})}{h}\}"
-end+=utf8_len(self.src.byte_at(end))
+end+=self.hid_len(end)
 count+=1
 }
 let label=diag.cp_label(first)
 let what=diag.hidden_name(first)
 let more=if count>1{" and {count-1} more in a row"}else{""}
+let ends=diag.hidden_kind(first)==4 or first==13
+let why=if ends{"is a line end for some editors and tools and not for Siqod: only LF and CRLF end a line"}else{"changes how the source reads without showing it"}
 if in_text{
-var d=diag.error("E0008",at,end,"{label} ({what}){more} in a text changes how the source reads without showing it (UTS #55, CVE-2021-42574)")
+var d=diag.error("E0008",at,end,"{label} ({what}){more} in a text {why} (UTS #55, CVE-2021-42574)")
 d.fix(at,end,escapes)
 d.note("write the character{if count>1{"s"}else{""}} as the escape `{escapes}`: the text is the same and the source shows it")
 self.diags.push(d)
 }else{
-var d=diag.error("E0008",at,end,"{label} ({what}){more} in a comment changes how the source reads without showing it (UTS #55, CVE-2021-42574)")
+var d=diag.error("E0008",at,end,"{label} ({what}){more} in a comment {why} (UTS #55, CVE-2021-42574)")
 d.fix(at,end,"")
 d.note("remove the character{if count>1{"s"}else{""}}; a comment has no use for it")
 self.diags.push(d)
@@ -360,7 +390,7 @@ fn comment(mut self){
 let lo=self.pos
 while self.pos<self.end and self.src.byte_at(self.pos)!=10{
 let here=self.pos
-if self.src.byte_at(here)>=192{
+if self.src.byte_at(here)>=192 or self.hid_len(here)>0{
 let stop=self.hidden_run(here,false)
 if stop>here{
 self.pos=stop
@@ -808,7 +838,7 @@ pieces.push(Piece{lit:false,text:"",lo:start,hi:stop})
 }else{
 // The characters up to the next one that needs a look (`"`, `\`, `{` or the end of the line) are taken together.
 var p=self.pos+utf8_len(c)
-if c>=192{
+if c>=192 or c==11 or c==12 or c==13{
 let here=self.pos
 let stop=self.hidden_run(here,true)
 if stop>here{
@@ -820,7 +850,7 @@ let d=self.src.byte_at(p)
 if d==34 or d==92 or d==123 or d==10{
 break
 }
-if d>=192{
+if d>=192 or d==11 or d==12 or d==13{
 let stop=self.hidden_run(p,true)
 if stop>p{
 p=stop
@@ -862,7 +892,7 @@ return
 }
 }else{
 let here=self.pos
-if self.peek()>=192 and here>=skip_to{
+if(self.peek()>=192 or self.peek()==11 or self.peek()==12 or self.peek()==13)and here>=skip_to{
 // A run of them is reported once; the characters of it still count one each.
 skip_to=self.hidden_run(here,true)
 }

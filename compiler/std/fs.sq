@@ -173,6 +173,8 @@ return fs.write_atomic_memory(path,data)
 let at=fs.name_start(path)
 let dir=path.byte_slice(0,at)
 let base=path.byte_slice(at,path.byte_len())
+// The mode of the file that is there (or 0644); the temporary file is private (0600) while it is written and gets this one before the rename.
+let want=fs.target_mode(path)
 var tmp=""
 var handles=true
 var tries=0
@@ -185,9 +187,9 @@ tmp="{dir}.{base}.{task.sys_now().hex()}{tries}.tmp"
 tries+=1
 if handles{
 let o=fs.OpenOptions{read:false,write:true,append:false,create:false,truncate:false,create_new:true}
-match fs.open_with(tmp,o){
+match fs.open_mode(tmp,o,64){
 ok(f)=>{
-fs.fill_temp(f,tmp,data)?
+fs.fill_temp(f,tmp,data,want)?
 made=true
 }
 err(e)=>{
@@ -233,13 +235,18 @@ err(e)
 }
 }
 // Writes `data` to the new temporary file `f`, flushes it and closes it; on a failure the file is removed.
-fn fill_temp(f:fs.File,tmp:Str,data:Bytes)->Res[(),fs.Err]!fs{
+fn fill_temp(f:fs.File,tmp:Str,data:Bytes,want:Int)->Res[(),fs.Err]!fs{
 var failure:Opt[fs.Err]=none
 if data.len()>0{
 match f.write_at(0,data){
 ok(_)=>{}
 err(e)=>failure=some(e)
 }
+}
+if failure.is_none() and not f.mem{
+// By the open file, so that a name swapped meanwhile is not touched. A file system without permission bits may refuse: the file then
+// keeps 0600, which is the safe side.
+let _mode=fs.sys_fmode(f.fd.get(),want)
 }
 if failure.is_none(){
 match f.sync(){
@@ -260,6 +267,15 @@ let _gone=fs.remove(tmp)
 err(e)
 }
 none=>ok(())
+}
+}
+// The permission bits of the file at `path` (its 0777 part), or 0644 where there is none or the system has no such bits (Windows, the interpreter).
+fn target_mode(path:Str)->Int!fs{
+let m=fs.sys_stat(path,3)
+if m<0{
+420
+}else{
+m&511
 }
 }
 // The index in `path` where its last name starts: after the last `/` or backslash.
@@ -556,7 +572,7 @@ fn sys_rename(from:Str,to:Str)->Int!fs
 @intrinsic
 fn sys_sync(path:Str)->Int!fs
 // The size (`what` 0) or the modification time in milliseconds (`what` 1) of a file, or whether the path itself is a
-// symbolic link (`what` 2, 1 or 0, not followed), or the negated status.
+// symbolic link (`what` 2, 1 or 0, not followed), or its permission bits (`what` 3; the negated status on Windows and in the interpreter), or the negated status.
 @intrinsic
 fn sys_stat(path:Str,what:Int)->Int!fs
 @intrinsic
@@ -616,6 +632,10 @@ fs.open_with(path,fs.OpenOptions{read:false,write:true,append:false,create:true,
 }
 /// Opens a file as `o` says. A directory is `Other(path, "is a directory")`, a missing file `NotFound`, `create_new` on a file that is there `Exists`.
 pub fn open_with(path:Str,o:fs.OpenOptions)->Res[fs.File,fs.Err]!fs{
+fs.open_mode(path,o,0)
+}
+// `open_with`; `extra` adds bits for the system (64: a new file gets mode 0600 instead of 0666 less the umask; Windows ignores it).
+fn open_mode(path:Str,o:fs.OpenOptions,extra:Int)->Res[fs.File,fs.Err]!fs{
 let writes=o.write or o.append
 if not(o.read or writes){
 return err(fs.Err.Other(path,"open options: none of read, write and append"))
@@ -626,7 +646,7 @@ return err(fs.Err.Other(path,"open options: create needs write or append"))
 if o.truncate and(not o.write or o.append){
 return err(fs.Err.Other(path,"open options: truncate needs write and no append"))
 }
-var bits=0
+var bits=extra
 if o.read{
 bits=bits|1
 }
@@ -1202,3 +1222,6 @@ fn sys_fpwrite(fd:Int,offset:Int,data:Bytes)->Int!fs
 fn sys_fset_len(fd:Int,size:Int)->Int!fs
 @intrinsic
 fn sys_ffsync(fd:Int)->Int!fs
+// fchmod: the permission bits of an open file (nothing on Windows).
+@intrinsic
+fn sys_fmode(fd:Int,mode:Int)->Int!fs
