@@ -194,3 +194,19 @@ fn idle_sockets_cost_nothing_per_scheduling_turn_on_linux() {
     let (few, many) = (best(100), best(2000));
     assert!(many * 4.0 > few, "100 idle connections: {few:.0} round trips a second, 2000: {many:.0}: the cost of a turn grows with the sockets");
 }
+
+/// 9.60: a streaming response (the head, a piece, the end of the chunked body: three small writes) on a kept connection does not wait for the
+/// peer's delayed acknowledgement (Nagle's algorithm: 44 ms a request on Linux before `TCP_NODELAY` was set; Windows loopback never showed it,
+/// so there the test only keeps the numbers in bounds), and a one-write answer is as fast as ever.
+#[test]
+fn streaming_responses_do_not_stall_on_nagle() {
+    let exe = common::build_exe("stall", include_str!("../../bench/tasks/stall.sq"), &[]).unwrap_or_else(|e| panic!("{e}"));
+    for mode in ["pieces", "one"] {
+        let o = common::output_within(std::process::Command::new(&exe).args(["60", mode])).unwrap();
+        let text = common::text(&o.stdout);
+        assert!(o.status.success(), "stall {mode}: {text} {}", common::text(&o.stderr));
+        let at = text.find("median ").unwrap_or_else(|| panic!("no median in: {text}")) + "median ".len();
+        let micros: f64 = text[at..].split(' ').next().unwrap().parse().unwrap();
+        assert!(micros < 10_000.0, "stall {mode}: {text}");
+    }
+}

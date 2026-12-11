@@ -1300,6 +1300,44 @@ one moment for every wait, woken in the order they waited true
 ");
 }
 
+/// 9.60: `write_parts` sends its parts in one write, `set_nodelay` answers, a backlog of 1,024 keeps 300 connections nobody accepted yet
+/// (Linux, Windows and macOS).
+#[test]
+fn network_options_backlog_and_write_parts() {
+    let out = same("net-options", include_str!("lib/net_options.sq"));
+    assert_eq!(out, "connections kept in the backlog 300 failed 0
+the parts arrived together head:body:123 and 300 connections were served
+second listener without the option InUse
+second listener with reuse_port answered true
+");
+}
+
+/// 9.60: `reuse_port` lets a second listener bind the port of the first on Linux (`SO_REUSEPORT`); elsewhere the option is not set and the
+/// second bind is refused.
+#[test]
+fn reuse_port_shares_a_port_on_linux() {
+    let src = "use std.net
+fn main() {
+    let first = net.listen_with(\"127.0.0.1\", 0, net.ListenOptions { backlog: 0, reuse_port: true }).unwrap()
+    let port = first.port()
+    let second = match net.listen_with(\"127.0.0.1\", port, net.ListenOptions { backlog: 0, reuse_port: true }) {
+        ok(l) => {
+            l.close()
+            \"ok\"
+        }
+        err(net.Err.InUse) => \"InUse\"
+        err(_) => \"other\"
+    }
+    first.close()
+    print(second)
+}
+";
+    let out = same("reuse-port", src);
+    assert_eq!(out, if cfg!(target_os = "linux") { "ok
+" } else { "InUse
+" });
+}
+
 /// `read_line` and `write_line`: lines buffered across calls and copies of a connection, CR LF line ends, a last line
 /// without a newline, a long line, a timeout that keeps the part of a line that came, and a network for tests.
 #[test]

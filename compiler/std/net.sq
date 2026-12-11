@@ -107,6 +107,7 @@ writable=net.sys_wait(fd,true,0)!=0
 }
 let status=net.sys_connected(fd)
 if status==0{
+net.nodelay(fd,true)
 return ok(net.Conn{fd:fd,limit:0,rest:Shared.new(Bytes.of([]))})
 }
 net.sys_close(fd)
@@ -117,9 +118,22 @@ last=net.failure(fd,host)
 }
 err(last)
 }
+/// What `listen_with` sets besides the address.
+pub struct ListenOptions{
+/// How many connections the system keeps waiting for `accept` (0: 128; the system caps it: Linux `net.core.somaxconn`).
+pub backlog:Int
+/// Lets several listeners (one per thread or process) bind the same address and port, the system sharing the connections among them
+/// (`SO_REUSEPORT`; Linux only: on other systems the option is not set, and a second bind of the port fails with `InUse`).
+pub reuse_port:Bool
+}
 /// Listens on `host` (`""` for every IPv4 interface, `"::"` for every IPv6 one) and `port` (0: any
-/// free port).
+/// free port), with a backlog of 128.
 pub fn listen(host:Str,port:Int)->Res[net.Listener,net.Err]!net{
+net.listen_with(host,port,net.ListenOptions{backlog:0,reuse_port:false})
+}
+/// `listen` with a backlog of your own and, on Linux, the port shared with other listeners (`ListenOptions`). A server that expects
+/// bursts of connections (more than 128 arriving before it accepts them) sets a larger backlog; the system caps it (Linux: `net.core.somaxconn`).
+pub fn listen_with(host:Str,port:Int,opts:net.ListenOptions)->Res[net.Listener,net.Err]!net{
 if net.sys_fake()!=0{
 // A network for tests has listeners too: tasks of the program reach them (`connect` here), and nothing leaves the process.
 var f=net.taken()
@@ -141,7 +155,7 @@ net.put(f)
 return ok(net.Listener{fd:made,limit:0})
 }
 let ip=if host==""{"0.0.0.0"}else{net.resolve(host)?[0]}
-let fd=net.sys_listen(net.sockaddr(ip,port))
+let fd=net.sys_listen(Bytes.join_all([net.sockaddr(ip,port),net.int_bytes(opts.backlog),net.int_bytes(if opts.reuse_port{1}else{0})]))
 if fd<0{
 return err(net.failure(fd,host))
 }
@@ -191,6 +205,7 @@ return net.fake_accept(self.fd,until)
 loop{
 let fd=net.sys_accept(self.fd)
 if fd>=0{
+net.nodelay(fd,true)
 return ok(net.Conn{fd:fd,limit:0,rest:Shared.new(Bytes.of([]))})
 }
 if fd!=-1{
@@ -322,6 +337,27 @@ net.wait(self.fd,true,until)?
 }else{
 return err(net.failure(n,""))
 }
+}
+ok(())
+}
+/// Sends all the `parts` as one piece: they are put together and written once, so a head and a body (or the pieces of a frame) leave in one
+/// segment where they fit (written one by one, a small write waits for the acknowledgement of the one before it when `set_nodelay(false)`).
+pub fn write_parts(self,parts:List[Bytes])->Res[(),net.Err]!net{
+if parts.len()==1{
+return self.write_bytes(parts[0])
+}
+self.write_bytes(Bytes.join_all(parts))
+}
+/// Whether small writes are sent at once (on, the default for connections made by `connect` and taken by `accept`) or wait, as Nagle's
+/// algorithm does, until the peer has acknowledged what was sent before or a segment is full (off: fewer, larger segments for a writer that
+/// sends a stream in small pieces and does not mind a delay of tens of milliseconds, next to a reader that acknowledges late).
+pub fn set_nodelay(self,on:Bool)->Res[(),net.Err]!net{
+if self.fd<=-1000{
+return ok(())
+}
+let r=net.sys_opt(self.fd,6,1,net.int_bytes(if on{1}else{0}))
+if r<0{
+return err(net.failure(r,""))
 }
 ok(())
 }
@@ -1058,6 +1094,11 @@ if net.bsd_numbers(){65535}else{1}
 }
 fn name_broadcast()->Int{
 if net.bsd_numbers(){32}else{6}
+}
+// `TCP_NODELAY` (level `IPPROTO_TCP` 6, option 1: the same numbers on every system) on a connection: a failure is not told, the connection
+// works with Nagle's algorithm on.
+fn nodelay(fd:Int,on:Bool){
+let _r=net.sys_opt(fd,6,1,net.int_bytes(if on{1}else{0}))
 }
 // An `int` option value.
 fn int_bytes(v:Int)->Bytes{
