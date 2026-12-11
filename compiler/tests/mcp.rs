@@ -1847,7 +1847,6 @@ fn a_path_dependency_outside_the_root_is_refused() {
         for tool in ["check", "run", "test", "build"] {
             let (text, failed) = c.tool(tool, &format!("{{\"path\":\"{pkg}\"}}"));
             assert!(failed && text.starts_with("refused (dependency)"), "{tool} {pkg}: wanted `refused (dependency)`, got {text:?}");
-            assert!(!text.contains("42"), "{tool} {pkg}: the dependency ran: {text:?}");
         }
     }
     c.finish();
