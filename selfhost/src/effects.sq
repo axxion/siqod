@@ -871,6 +871,8 @@ _=>{}
 }
 // Collect every function body, including methods.
 var fns:List[FnInfo]=[]
+// Entry points of dependencies (tests, interrupt handlers, exports): (package, its grants, the body, where).
+var entries:List[(Str,List[Str],Body,ast.Span)]=[]
 for i in 0..nuser{
 let item=ck.cx.items[i]
 var members:List[(ast.FnDecl,Bool,Bool,List[ast.Attr],Str)]=[]
@@ -963,6 +965,11 @@ _=>found.push(diag.error("E0478",arg.span.lo,arg.span.hi,"`@performs` takes effe
 }
 }
 fns.push(FnInfo{decl:decl,public:m.1,is_member:m.2,body:r.0,performs:performs,key:if inferred.contains(m.4){m.4}else{""}})
+// An `@interrupt` or `@export` function of a dependency runs without a call from its public functions: held to the grant (9.112).
+match grants_of(m.3){
+some(g)=>entries.push((owner_of(item),g,r.0,decl.name.span))
+none=>{}
+}
 }
 }
 // Fixpoint over inferred private functions.
@@ -1159,11 +1166,68 @@ match ck.cx.items[i].kind{
 Test(t)=>{
 let r=walk_block(ck,inferred,t.body,found)
 found=r.1
+match grants_of(ck.cx.items[i].attrs){
+some(g)=>entries.push((owner_of(ck.cx.items[i]),g,r.0,ck.cx.items[i].span))
+none=>{}
+}
 }
 _=>{}
 }
 }
+// What a dependency's entry points perform, through private functions, must be granted to its package (E0214, 9.112): a
+// test block runs under `siq test --deps` with the authority of whoever typed it, a handler runs when the system calls it.
+for en in entries{
+var performed:List[(Str,ast.Span)]=en.2.sites
+for c in en.2.calls{
+for x in effects.get(c.0).unwrap_or([]){
+performed.push((x,c.1))
+}
+}
+for c in en.2.quiet{
+for x in effects.get(c.0).unwrap_or([]){
+performed.push((x,c.1))
+}
+}
+var seen:List[Str]=[]
+for p in performed{
+// `panic` is a bug, not a capability; `async` waits for tasks and reaches nothing outside the program.
+if p.0=="panic"or p.0=="async"or manifest.is_bound(p.0)or seen.contains(p.0)or manifest.covers(en.1,p.0){
+continue
+}
+seen.push(p.0)
+var d=diag.error("E0214",p.1.lo,p.1.hi,"package `{en.0}` is not granted the capability `{p.0}`")
+d.note("this code of the package runs without a call from its public functions (a test block under `siq test --deps`, an interrupt handler, an export), so its effects are held to the grant too")
+d.note("grant it where the package is declared: `{en.0} = \{ path = \"..\", caps = [\"{p.0}\"] \}` in [deps]")
+found.push(d)
+}
+}
 found
+}
+/// The grants stamped on an entry point of a dependency by `package.stamp_grants` (`grant:` marks it, `grant:CAP` one grant), none for any other item.
+fn grants_of(attrs:List[ast.Attr])->Opt[List[Str]]{
+var marked=false
+var out:List[Str]=[]
+for a in attrs{
+let n=a.name.name
+if n.starts_with("grant:"){
+marked=true
+if n.byte_len()>6{
+out.push(n.byte_slice(6,n.byte_len()))
+}
+}
+}
+var r:Opt[List[Str]]=none
+if marked{
+r=some(out)
+}
+r
+}
+/// The package of an item: the first part of its module path.
+fn owner_of(item:ast.Item)->Str{
+match item.origin{
+some(o)=>o.split(".")[0]
+none=>""
+}
 }
 /// The findings of effect checking for a file, in the line format of `siq effects`.
 pub fn dump(src:Str,stddir:Str)->Res[Str,Str]!fs{
