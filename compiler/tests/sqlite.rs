@@ -280,3 +280,116 @@ fn the_sql_answers_are_the_same_on_wasm() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// The oracle for writes (9.229): `golden_sqlite.py check DIR`, `mutate`, `fixtures`, `rollback`, `replay`. No Siqod code runs here.
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+fn golden_run(py: &str, args: &[&std::ffi::OsStr]) -> std::process::Output {
+    Command::new(py).arg("-I").arg(golden()).args(args).env("SIQOD_TEST_TMP", common::tmp_base()).output().unwrap()
+}
+
+fn os(s: &str) -> &std::ffi::OsStr {
+    std::ffi::OsStr::new(s)
+}
+
+/// Python's integrity_check and quick_check pass on every committed database and on every big one.
+#[test]
+fn the_checker_passes_on_every_database_of_dbs_and_of_big() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3 with sqlite3");
+        return;
+    };
+    let small = common::root().join("compiler/tests/sqlite/dbs");
+    let o = golden_run(&py, &[os("check"), small.as_os_str()]);
+    let text = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
+    assert!(o.status.success(), "{text}{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(text.lines().filter(|l| l.starts_with("# ")).count(), 14, "{text}");
+    assert!(text.lines().filter(|l| l.starts_with("# ") && !l.contains("empty file")).all(|l| l.contains("integrity_check=ok quick_check=ok")), "{text}");
+    // the dump after the notes is the dump of `dump DIR`, so a file written by Siqod can be compared with its own dump line by line
+    let plain = golden_run(&py, &[os("dump"), small.as_os_str()]);
+    let without_notes: String = text.lines().filter(|l| !l.starts_with("# ")).map(|l| format!("{l}\n")).collect();
+    assert_same(&without_notes, &String::from_utf8_lossy(&plain.stdout).replace("\r\n", "\n"), "check against dump");
+    let Some((big, _)) = big_databases() else { return };
+    let o = golden_run(&py, &[os("check"), big.as_os_str()]);
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(o.status.success(), "{}{}", text.lines().filter(|l| l.starts_with("# ")).collect::<Vec<_>>().join("\n"), String::from_utf8_lossy(&o.stderr));
+    let _ = std::fs::remove_dir_all(&big);
+}
+
+/// 20 structural faults: the ones `integrity_check` reports and the ones it does not are recorded in `mutants.expected`. A later item may call a
+/// fault 'caught by integrity_check' only if it is `reported` there; the flipped bit in a value is not (no checksum in the main file).
+#[test]
+fn the_mutants_are_reported_as_recorded() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3 with sqlite3");
+        return;
+    };
+    let o = golden_run(&py, &[os("mutate")]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let want = std::fs::read_to_string(common::root().join("compiler/tests/sqlite/mutants.expected")).unwrap().replace("\r\n", "\n");
+    assert_same(&String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n"), &want, "mutants");
+}
+
+/// The fixtures (hot journal, PERSIST leftover, torn logs, freelist-heavy, fragmented) are made, Python opens each, rolls the hot journal back to the
+/// bytes of before the transaction, and the log files are the ones the names say.
+#[test]
+fn the_fixtures_are_made_and_python_recovers_them() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3 with sqlite3");
+        return;
+    };
+    let dir = common::scratch("sqlite-fixtures");
+    let o = golden_run(&py, &[os("fixtures"), dir.as_os_str()]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = golden_run(&py, &[os("check"), dir.as_os_str()]);
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(o.status.success(), "{text}{}", String::from_utf8_lossy(&o.stderr));
+    for (name, note) in [("hot_journal.db", "journal=journal"), ("persist_leftover.db", "journal=leftover"), ("wal_header_only.db", "wal=32")] {
+        assert!(text.lines().any(|l| l.starts_with(&format!("# {name}:")) && l.contains(note)), "{name} {note}\n{text}");
+    }
+    let rolled = common::scratch("sqlite-fixtures-rolled");
+    let o = golden_run(&py, &[os("rollback"), dir.as_os_str(), rolled.as_os_str()]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(std::fs::read(rolled.join("hot_journal.db")).unwrap(), std::fs::read(dir.join("hot_journal_pre.db")).unwrap(), "rollback");
+    // a log with a commit frame is `ERR Wal` in the dump; a header only, one frame without a commit, and a flipped byte in frame 2 (frame 1 is no commit) are not
+    // the files of the hot journal are not a database that can be dumped as it lies: remove them first
+    std::fs::remove_file(dir.join("hot_journal.db")).unwrap();
+    std::fs::remove_file(dir.join("hot_journal.db-journal")).unwrap();
+    let dump = golden_run(&py, &[os("dump"), dir.as_os_str()]);
+    let dump = String::from_utf8_lossy(&dump.stdout).replace("\r\n", "\n");
+    let section = |name: &str| dump.split("== ").find(|s| s.starts_with(&format!("{name}\n"))).unwrap_or_default().to_string();
+    for name in ["wal_full.db", "wal_last_frame_cut.db", "wal_stale_salts.db"] {
+        assert!(section(name).contains("ERR Wal"), "{name}");
+    }
+    for name in ["wal_header_only.db", "wal_one_frame.db", "wal_flipped_frame2.db"] {
+        assert!(!section(name).contains("ERR Wal"), "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&rolled);
+}
+
+/// `replay PLAN DB` prints the dump after every commit.
+#[test]
+fn replay_dumps_after_every_commit() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3 with sqlite3");
+        return;
+    };
+    let dir = common::scratch("sqlite-replay");
+    let plan = dir.join("plan.txt");
+    std::fs::write(
+        &plan,
+        "-- a plan\nCREATE TABLE t(a INTEGER PRIMARY KEY, b)\nBEGIN\nINSERT INTO t VALUES(1,'x')\nINSERT INTO t VALUES(2,'y')\nCOMMIT\nBEGIN\nINSERT INTO t VALUES(3,'z')\nROLLBACK\nINSERT INTO t VALUES(4,'w')\n",
+    )
+    .unwrap();
+    let db = dir.join("r.db");
+    let o = golden_run(&py, &[os("replay"), plan.as_os_str(), db.as_os_str()]);
+    let text = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
+    assert!(o.status.success(), "{text}{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(text.lines().filter(|l| l.starts_with("== commit ")).count(), 3, "{text}");
+    let sections: Vec<&str> = text.split("== commit ").skip(1).collect();
+    assert!(sections[1].contains("R T\"t\"|1|") && sections[1].contains("R T\"t\"|2|") && !sections[1].contains("R T\"t\"|3|"), "{text}");
+    assert!(sections[2].contains("R T\"t\"|4|") && !sections[2].contains("R T\"t\"|3|"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

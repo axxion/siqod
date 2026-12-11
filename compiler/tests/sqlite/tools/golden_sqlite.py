@@ -5,6 +5,12 @@
   golden_sqlite.py big DIR         writes the big ones (made at test time: every page size, deep trees, long overflow chains, UTF-16, auto-vacuum, WAL)
   golden_sqlite.py dump DIR [...]  prints the dump of every *.db in the directories (sorted by name), the format tests/sqlite/src/main.sq prints
   golden_sqlite.py check           dumps ../dbs and compares it with ../expected.txt
+  golden_sqlite.py check DIR       opens every *.db of DIR (a copy: a hot journal is rolled back on the copy, DIR is not touched), runs integrity_check and
+                                   quick_check, prints one '# name ...' line per database and then Python's dump of it (what dump.sq prints); exit 1 when a check fails
+  golden_sqlite.py mutate          makes 20 structural faults on copies of one good database and prints which of them integrity_check reports
+  golden_sqlite.py fixtures DIR    writes the journal and WAL fixtures (hot journal, PERSIST leftover, torn WALs, freelist-heavy, fragmented) and the expected files
+  golden_sqlite.py rollback DIR OUT  copies every *.db of DIR with its -journal and -wal to OUT, lets Python recover each copy, and leaves only the .db files
+  golden_sqlite.py replay PLAN DB  runs a plan (one SQL statement per line, BEGIN and COMMIT lines, '--' comments) on a fresh database DB and prints the dump after each commit
 
 The dump is one line per fact, values as N (NULL), I<n>, R<the 16 hex digits of the double>, T"<text, bytes outside printable ASCII
 and \\ " | as \\xNN>", B<hex>. Tables are read with NOT INDEXED, indexes with INDEXED BY: what Python prints is what SQLite itself reads.
@@ -15,8 +21,12 @@ import random
 import re
 import struct
 import sys
-import sqlite3
 import pathlib
+
+try:
+    import sqlite3
+except ImportError:
+    sys.exit("golden_sqlite.py needs a Python 3 whose standard library has the sqlite3 module (it is the oracle); none was found")
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -61,7 +71,7 @@ def dump(path, name):
         out.append("EMPTY")
         return out
     wal = path + "-wal"
-    if os.path.exists(wal) and os.path.getsize(wal) > 0:
+    if os.path.exists(wal) and wal_has_commit(open(wal, "rb").read()):
         out.append("ERR Wal")
         return out
     raw = open(path, "rb").read(100)
@@ -588,6 +598,605 @@ def make_big(d):
     make_wal_pending(os.path.join(d, "wal_pending.db"))
 
 
+# ------------------------------------------------------------------------------------------------ the log (WAL) header and frames
+def wal_checksum(data, big, s0=0, s1=0):
+    """The checksum of the WAL format (file format section 4.3): pairs of 32-bit words, a running pair (s0, s1)."""
+    fmt = ">%dI" if big else "<%dI"
+    words = struct.unpack(fmt % (len(data) // 4), data)
+    for i in range(0, len(words), 2):
+        s0 = (s0 + words[i] + s1) & 0xFFFFFFFF
+        s1 = (s1 + words[i + 1] + s0) & 0xFFFFFFFF
+    return s0, s1
+
+
+def wal_scan(data):
+    """(frames that are valid in a row, index (1 based) of the last commit frame or 0). A bad or short header is (0, 0)."""
+    if len(data) < 32:
+        return 0, 0
+    magic, version, ps, _seq, salt1, salt2, c1, c2 = struct.unpack(">8I", data[:32])
+    if magic not in (0x377F0682, 0x377F0683) or version != 3007000:
+        return 0, 0
+    if ps < 512 or ps > 65536 or ps & (ps - 1):
+        return 0, 0
+    big = magic & 1 == 1
+    s0, s1 = wal_checksum(data[:24], big)
+    if (s0, s1) != (c1, c2):
+        return 0, 0
+    valid = 0
+    commit = 0
+    pos = 32
+    while pos + 24 + ps <= len(data):
+        pgno, size, f1, f2, k1, k2 = struct.unpack(">6I", data[pos : pos + 24])
+        if pgno == 0 or (f1, f2) != (salt1, salt2):
+            break
+        t0, t1 = wal_checksum(data[pos : pos + 8], big, s0, s1)
+        t0, t1 = wal_checksum(data[pos + 24 : pos + 24 + ps], big, t0, t1)
+        if (t0, t1) != (k1, k2):
+            break
+        s0, s1 = t0, t1
+        valid += 1
+        if size != 0:
+            commit = valid
+        pos += 24 + ps
+    return valid, commit
+
+
+def wal_has_commit(data):
+    """Whether a -wal file holds at least one committed transaction: otherwise the main file alone is the database."""
+    return wal_scan(data)[1] > 0
+
+
+# ------------------------------------------------------------------------------------------------ check
+def copy_set(src, dst):
+    """The database src with its -journal and -wal (not -shm) copied to dst."""
+    import shutil
+
+    for suffix in ("", "-journal", "-wal"):
+        if os.path.exists(src + suffix):
+            shutil.copyfile(src + suffix, dst + suffix)
+
+
+def journal_state(path):
+    """none, leftover (a journal of 512 bytes or less, or with a zero header) or journal (the magic is there)."""
+    j = path + "-journal"
+    if not os.path.exists(j):
+        return "none"
+    data = open(j, "rb").read(8)
+    if os.path.getsize(j) <= 512 or data != bytes.fromhex("d9d505f920a163d7"):
+        return "leftover"
+    return "journal"
+
+
+def check_set(path, name):
+    """(note line, dump lines, ok) for a database copy at path: integrity_check, quick_check, then the dump."""
+    jstate = journal_state(path)
+    wal = path + "-wal"
+    walsize = os.path.getsize(wal) if os.path.exists(wal) else 0
+    notes = "journal=%s wal=%d" % (jstate, walsize)
+    try:
+        con = sqlite3.connect(path, isolation_level=None)
+        integrity = [r[0] for r in con.execute("PRAGMA integrity_check").fetchall()]
+        quick = [r[0] for r in con.execute("PRAGMA quick_check").fetchall()]
+        con.close()
+    except sqlite3.DatabaseError as e:
+        return "# %s: error=%s %s" % (name, str(e).replace("\n", " "), notes), [], False
+    ok = integrity == ["ok"] and quick == ["ok"]
+    line = "# %s: integrity_check=%s quick_check=%s %s" % (
+        name,
+        "ok" if integrity == ["ok"] else "|".join(integrity[:5]),
+        "ok" if quick == ["ok"] else "|".join(quick[:5]),
+        notes,
+    )
+    return line, dump(path, name), ok
+
+
+def check_dir(d):
+    import tempfile
+
+    out = []
+    allok = True
+    with tempfile.TemporaryDirectory(dir=os.environ.get('SIQOD_TEST_TMP') or None, ignore_cleanup_errors=True) as tmp:
+        for f in sorted(os.listdir(d)):
+            if not f.endswith(".db"):
+                continue
+            dst = os.path.join(tmp, f)
+            copy_set(os.path.join(d, f), dst)
+            if os.path.getsize(dst) == 0:
+                out.append("# %s: empty file (not a database yet)" % f)
+                out += dump(dst, f)
+                continue
+            line, lines, ok = check_set(dst, f)
+            allok = allok and ok
+            out.append(line)
+            out += lines
+    return "\n".join(out) + "\n", allok
+
+
+def rollback_dir(d, out):
+    """Python's recovery of every database of d: the files that remain, as .db files in out."""
+    import shutil
+    import tempfile
+
+    os.makedirs(out, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=os.environ.get('SIQOD_TEST_TMP') or None, ignore_cleanup_errors=True) as tmp:
+        for f in sorted(os.listdir(d)):
+            if not f.endswith(".db"):
+                continue
+            dst = os.path.join(tmp, f)
+            copy_set(os.path.join(d, f), dst)
+            con = sqlite3.connect(dst, isolation_level=None)
+            con.execute("PRAGMA schema_version").fetchall()
+            con.close()
+            shutil.copyfile(dst, os.path.join(out, f))
+
+
+# ------------------------------------------------------------------------------------------------ the mutants
+class Img:
+    """A database file as bytes with the little a mutant needs to find pages and cells."""
+
+    def __init__(self, data):
+        self.d = bytearray(data)
+        raw = struct.unpack(">H", self.d[16:18])[0]
+        self.ps = 65536 if raw == 1 else raw
+        self.pages = len(self.d) // self.ps
+
+    def hdr(self, pno):
+        return (pno - 1) * self.ps + (100 if pno == 1 else 0)
+
+    def u16(self, at):
+        return struct.unpack(">H", self.d[at : at + 2])[0]
+
+    def u32(self, at):
+        return struct.unpack(">I", self.d[at : at + 4])[0]
+
+    def put16(self, at, v):
+        self.d[at : at + 2] = struct.pack(">H", v)
+
+    def put32(self, at, v):
+        self.d[at : at + 4] = struct.pack(">I", v)
+
+    def kind(self, pno):
+        return self.d[self.hdr(pno)]
+
+    def ncells(self, pno):
+        return self.u16(self.hdr(pno) + 3)
+
+    def ptr_at(self, pno, i):
+        h = self.hdr(pno)
+        hs = 12 if self.d[h] in (2, 5) else 8
+        return h + hs + 2 * i
+
+    def cell_at(self, pno, i):
+        """The absolute offset of cell i of the page."""
+        return (pno - 1) * self.ps + self.u16(self.ptr_at(pno, i))
+
+    def children(self, pno):
+        """Child page numbers of an interior page, the right-most last."""
+        out = [self.u32(self.cell_at(pno, i)) for i in range(self.ncells(pno))]
+        out.append(self.u32(self.hdr(pno) + 8))
+        return out
+
+    def varint(self, at):
+        v = 0
+        for k in range(9):
+            b = self.d[at + k]
+            if k == 8:
+                return (v << 8) | b, 9
+            v = (v << 7) | (b & 0x7F)
+            if b < 0x80:
+                return v, k + 1
+        raise AssertionError
+
+    def walk(self, root):
+        """(page, kind) of every page of the tree, parents first."""
+        out = []
+        todo = [root]
+        while todo:
+            p = todo.pop(0)
+            k = self.kind(p)
+            out.append((p, k))
+            if k in (2, 5):
+                todo += self.children(p)
+        return out
+
+
+def make_mutation_base(path):
+    con = fresh(path, 512)
+    con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER NOT NULL, s TEXT)")
+    rows = [(i, i * 3, "s%04d" % (i * 7919 % 10007)) for i in range(1, 301)]
+    rows[149] = (150, 450, "x" * 3000)
+    rows[1] = (2, 0, rows[1][2])  # a = 0 is serial type 8 (no body): the mutant turns it into NULL (type 0) and nothing else moves
+    many(con, "INSERT INTO t VALUES(?,?,?)", rows)
+    con.execute("CREATE INDEX t_s ON t(s)")
+    con.execute("CREATE TABLE u(k INTEGER PRIMARY KEY, v TEXT, n INTEGER)")
+    many(con, "INSERT INTO u VALUES(?,?,?)", [(i, "text-%d" % i, 1000 + i) for i in range(1, 30)])
+    con.execute("BEGIN")
+    con.execute("DELETE FROM t WHERE id BETWEEN 200 AND 280")
+    con.execute("COMMIT")
+    con.close()
+
+
+def _first_leaf(img, root, kind):
+    for p, k in img.walk(root):
+        if k == kind and img.ncells(p) >= 2:
+            return p
+    raise AssertionError("no leaf")
+
+
+def mut_freelist_count(img, roots):
+    img.put32(36, img.u32(36) + 1)
+
+
+def mut_trunk_outside(img, roots):
+    img.put32(32, img.pages + 5)
+
+
+def mut_trunk_leaf_count(img, roots):
+    t = img.u32(32)
+    img.put32((t - 1) * img.ps + 4, img.ps // 4)
+
+
+def mut_cell_pointer_outside(img, roots):
+    p = _first_leaf(img, roots["t"], 13)
+    img.put16(img.ptr_at(p, 0), img.ps + 20)
+
+
+def mut_overflow_cut(img, roots):
+    x = img.ps - 35
+    for p, k in img.walk(roots["t"]):
+        if k != 13:
+            continue
+        for i in range(img.ncells(p)):
+            c = img.cell_at(p, i)
+            n, a = img.varint(c)
+            _rid, b = img.varint(c + a)
+            if n > x:
+                u = img.ps
+                m = ((u - 12) * 32 // 255) - 23
+                kk = m + ((n - m) % (u - 4))
+                local = kk if kk <= x else m
+                img.put32(c + a + b + local, 0)
+                return
+    raise AssertionError("no overflow cell")
+
+
+def mut_child_out_of_range(img, roots):
+    for p, k in img.walk(roots["t"]):
+        if k == 5:
+            img.put32(img.cell_at(p, 0), img.pages + 10)
+            return
+
+
+def mut_root_missing_from_schema(img, roots):
+    pass  # made with SQL (writable_schema), see mutants()
+
+
+def mut_index_entry_without_row(img, roots):
+    p = _first_leaf(img, roots["t"], 13)
+    c = img.cell_at(p, 0)
+    n, a = img.varint(c)
+    rid, _b = img.varint(c + a)
+    assert rid < 128
+    img.d[c + a] = 0
+
+
+def mut_header_size(img, roots):
+    img.put32(28, img.pages - 1)
+
+
+def mut_not_null_holds_null(img, roots):
+    p = _first_leaf(img, roots["t"], 13)
+    c = img.cell_at(p, 1)
+    n, a = img.varint(c)
+    _rid, b = img.varint(c + a)
+    rec = c + a + b
+    # record header: size (1 byte), id (NULL, 0), a (serial type 8: the integer 0), s (text)
+    assert img.d[rec] <= 8 and img.d[rec + 1] == 0 and img.d[rec + 2] == 8
+    img.d[rec + 2] = 0
+
+
+def mut_bit_flip_text(img, roots):
+    # the table u has no index: the text of v is not compared with anything
+    p = _first_leaf(img, roots["u"], 13)
+    c = img.cell_at(p, 1)
+    n, a = img.varint(c)
+    _rid, b = img.varint(c + a)
+    rec = c + a + b
+    img.d[rec + img.d[rec]] ^= 0x01
+
+
+def mut_bit_flip_integer(img, roots):
+    p = _first_leaf(img, roots["u"], 13)
+    c = img.cell_at(p, 1)
+    n, a = img.varint(c)
+    _rid, b = img.varint(c + a)
+    img.d[c + a + b + n - 1] ^= 0x04  # the last byte of the record is the low byte of the integer n
+
+
+def mut_content_area(img, roots):
+    p = _first_leaf(img, roots["t"], 13)
+    img.put16(img.hdr(p) + 5, 3)
+
+
+def mut_freeblock_outside(img, roots):
+    p = _first_leaf(img, roots["t"], 13)
+    img.put16(img.hdr(p) + 1, img.ps + 50)
+
+
+def mut_cell_count(img, roots):
+    p = _first_leaf(img, roots["t"], 13)
+    img.put16(img.hdr(p) + 3, img.ncells(p) + 300)
+
+
+def _swap_first_two_cells(img, p):
+    a, b = img.ptr_at(p, 0), img.ptr_at(p, 1)
+    x, y = img.u16(a), img.u16(b)
+    img.put16(a, y)
+    img.put16(b, x)
+
+
+def mut_index_order(img, roots):
+    _swap_first_two_cells(img, _first_leaf(img, roots["t_s"], 10))
+
+
+def mut_table_order(img, roots):
+    _swap_first_two_cells(img, _first_leaf(img, roots["t"], 13))
+
+
+def mut_page_type(img, roots):
+    p = _first_leaf(img, roots["t"], 13)
+    img.d[img.hdr(p)] = 7
+
+
+def mut_duplicate_child(img, roots):
+    for p, k in img.walk(roots["t"]):
+        if k == 5 and img.ncells(p) >= 2:
+            img.put32(img.cell_at(p, 1), img.u32(img.cell_at(p, 0)))
+            return
+
+
+def mut_freelist_page_in_tree(img, roots):
+    t = img.u32(32)
+    base = (t - 1) * img.ps
+    assert img.u32(base + 4) >= 1
+    img.put32(base + 8, roots["u"])
+
+
+MUTANTS = [
+    ("freelist_count_off_by_one", mut_freelist_count),
+    ("freelist_trunk_outside_file", mut_trunk_outside),
+    ("freelist_trunk_leaf_count_too_big", mut_trunk_leaf_count),
+    ("cell_pointer_outside_page", mut_cell_pointer_outside),
+    ("overflow_chain_cut_short", mut_overflow_cut),
+    ("child_page_out_of_range", mut_child_out_of_range),
+    ("root_page_missing_from_schema", mut_root_missing_from_schema),
+    ("index_entry_without_row", mut_index_entry_without_row),
+    ("header_size_disagrees_with_file", mut_header_size),
+    ("not_null_column_holds_null", mut_not_null_holds_null),
+    ("bit_flip_in_text_value", mut_bit_flip_text),
+    ("bit_flip_in_integer_value", mut_bit_flip_integer),
+    ("cell_content_area_start_wrong", mut_content_area),
+    ("freeblock_outside_page", mut_freeblock_outside),
+    ("cell_count_too_big", mut_cell_count),
+    ("index_entries_out_of_order", mut_index_order),
+    ("table_rowids_out_of_order", mut_table_order),
+    ("invalid_page_type", mut_page_type),
+    ("duplicate_child_reference", mut_duplicate_child),
+    ("freelist_page_also_in_a_tree", mut_freelist_page_in_tree),
+]
+
+
+def mutants(verbose=False):
+    """Makes each fault on a copy of one good database; the lines say which ones integrity_check reports."""
+    import tempfile
+
+    out = []
+    with tempfile.TemporaryDirectory(dir=os.environ.get('SIQOD_TEST_TMP') or None, ignore_cleanup_errors=True) as tmp:
+        base = os.path.join(tmp, "base.db")
+        make_mutation_base(base)
+        con = sqlite3.connect(base)
+        roots = dict(con.execute("SELECT name, rootpage FROM sqlite_schema WHERE rootpage > 0").fetchall())
+        assert con.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert con.execute("PRAGMA freelist_count").fetchall()[0][0] >= 2
+        con.close()
+        good = open(base, "rb").read()
+        reported = []
+        for name, fn in MUTANTS:
+            path = os.path.join(tmp, name + ".db")
+            if name == "root_page_missing_from_schema":
+                open(path, "wb").write(good)
+                con = sqlite3.connect(path, isolation_level=None)
+                con.execute("PRAGMA writable_schema=ON")
+                con.execute("DELETE FROM sqlite_schema WHERE name='u'")
+                con.close()
+            else:
+                img = Img(good)
+                fn(img, roots)
+                if bytes(img.d) == good:
+                    sys.exit("mutant %s changed nothing" % name)
+                open(path, "wb").write(bytes(img.d))
+            con = sqlite3.connect(path, isolation_level=None)
+            try:
+                res = [r[0] for r in con.execute("PRAGMA integrity_check").fetchall()]
+                bad = res != ["ok"]
+                msg = res[0] if bad else ""
+            except sqlite3.DatabaseError as e:
+                bad = True
+                msg = "error: " + str(e)
+            finally:
+                con.close()
+            if bad:
+                reported.append(name)
+            out.append("MUT %s %s%s" % (name, "reported" if bad else "NOT-REPORTED", (" | " + msg) if (bad and verbose) else ""))
+    out.append("reported %d of %d" % (len(reported), len(MUTANTS)))
+    out.append("not reported: " + (",".join(n for n, _ in MUTANTS if n not in reported) or "none"))
+    return "\n".join(out) + "\n"
+
+
+# ------------------------------------------------------------------------------------------------ the fixtures of the journal and the log
+def _rm(path):
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        if os.path.exists(path + suffix):
+            os.remove(path + suffix)
+
+
+def make_hot_journal(path, pre=None, page_size=1024):
+    """The database and its -journal as they are on disk in the middle of a write transaction (cache_size=5 forces the pages out first).
+    `pre` is the database as it was before the transaction: a correct rollback gives these bytes."""
+    import shutil
+
+    tmp = path + ".live"
+    _rm(tmp)
+    con = fresh(tmp, page_size)
+    con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+    many(con, "INSERT INTO t VALUES(?,?)", [(i, "row-%d-" % i + "p" * 40) for i in range(1, 401)])
+    con.execute("CREATE INDEX t_v ON t(v)")
+    con.execute("PRAGMA cache_size=5")
+    if pre:
+        shutil.copyfile(tmp, pre)
+    con.execute("BEGIN")
+    con.execute("UPDATE t SET v = 'changed-' || id || '-' || v")
+    con.execute("INSERT INTO t VALUES(1000,'new')")
+    shutil.copyfile(tmp, path)
+    shutil.copyfile(tmp + "-journal", path + "-journal")
+    con.execute("ROLLBACK")
+    con.close()
+    _rm(tmp)
+    assert os.path.getsize(path + "-journal") > 512
+
+
+def make_persist_leftover(path):
+    """A database whose last transaction used journal_mode=PERSIST: the -journal stays, its header zeroed."""
+    _rm(path)
+    con = fresh(path, 1024, None, None, "PERSIST")
+    con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+    many(con, "INSERT INTO t VALUES(?,?)", [(i, "r%d" % i) for i in range(1, 100)])
+    many(con, "INSERT INTO t VALUES(?,?)", [(i, "s%d" % i) for i in range(100, 200)])
+    con.close()
+    assert os.path.getsize(path + "-journal") > 512
+    assert open(path + "-journal", "rb").read(8) == bytes(8)
+
+
+def make_wal_pair(path):
+    """The db and wal files copied while a WAL connection with two transactions (A, then B) is open and nothing is checkpointed."""
+    import shutil
+
+    tmp = path + ".live"
+    _rm(tmp)
+    con = fresh(tmp, 1024, None, None, "WAL")
+    con.execute("PRAGMA wal_autocheckpoint=0")
+    con.execute("CREATE TABLE t(a INTEGER PRIMARY KEY, b)")
+    many(con, "INSERT INTO t VALUES(?,?)", [(i, "A%d" % i) for i in range(30)])
+    many(con, "INSERT INTO t VALUES(?,?)", [(i, "B%d" % i) for i in range(30, 60)])
+    shutil.copyfile(tmp, path)
+    shutil.copyfile(tmp + "-wal", path + "-wal")
+    con.close()
+    _rm(tmp)
+    return open(path + "-wal", "rb").read()
+
+
+def make_wal_variants(d):
+    import shutil
+
+    full = os.path.join(d, "wal_full.db")
+    wal = make_wal_pair(full)
+    ps = 1024
+    valid, commit = wal_scan(wal)
+    assert commit == valid and valid > 3, (valid, commit)
+
+    def put(name, data):
+        base = os.path.join(d, name)
+        shutil.copyfile(full, base)
+        open(base + "-wal", "wb").write(data)
+
+    put("wal_header_only.db", wal[:32])
+    put("wal_one_frame.db", wal[: 32 + 24 + ps])  # no commit frame (the first transaction has several frames)
+    put("wal_last_frame_cut.db", wal[: len(wal) - 100])
+    flipped = bytearray(wal)
+    flipped[32 + (24 + ps) + 24 + 5] ^= 0xFF  # one byte in the page of frame 2
+    put("wal_flipped_frame2.db", bytes(flipped))
+    # stale salts: a checkpoint with RESTART, then one more commit; the old frames behind the new ones carry the old salts
+    tmp = os.path.join(d, "stale.live")
+    _rm(tmp)
+    con = fresh(tmp, ps, None, None, "WAL")
+    con.execute("PRAGMA wal_autocheckpoint=0")
+    con.execute("CREATE TABLE t(a INTEGER PRIMARY KEY, b)")
+    many(con, "INSERT INTO t VALUES(?,?)", [(i, "A%d" % i) for i in range(60)])
+    con.execute("PRAGMA wal_checkpoint(RESTART)")
+    many(con, "INSERT INTO t VALUES(?,?)", [(100, "after-restart")])
+    base = os.path.join(d, "wal_stale_salts.db")
+    shutil.copyfile(tmp, base)
+    shutil.copyfile(tmp + "-wal", base + "-wal")
+    con.close()
+    _rm(tmp)
+
+
+def make_freelist_heavy(path):
+    con = fresh(path, 512)
+    con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+    many(con, "INSERT INTO t VALUES(?,?)", [(i, "v" * 200) for i in range(1, 400)])
+    con.execute("DELETE FROM t WHERE id % 5 != 0")
+    con.execute("DELETE FROM t WHERE id > 300")
+    con.close()
+
+
+def make_fragmented(path):
+    """Pages with free blocks and fragmented bytes: rows of unequal size deleted and replaced in place."""
+    con = fresh(path, 1024)
+    con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+    many(con, "INSERT INTO t VALUES(?,?)", [(i, "x" * (1 + (i * 37) % 90)) for i in range(1, 200)])
+    for i in range(1, 200, 3):
+        con.execute("DELETE FROM t WHERE id=?", (i,))
+    for i in range(1, 200, 6):
+        con.execute("INSERT INTO t VALUES(?,?)", (i, "y" * (1 + (i * 11) % 30)))
+    for i in range(2, 200, 9):
+        con.execute("UPDATE t SET v=? WHERE id=?", ("z" * (1 + (i * 5) % 70), i))
+    con.close()
+
+
+def make_fixtures(d):
+    os.makedirs(d, exist_ok=True)
+    make_hot_journal(os.path.join(d, "hot_journal.db"), os.path.join(d, "hot_journal_pre.db"))
+    make_persist_leftover(os.path.join(d, "persist_leftover.db"))
+    make_wal_variants(d)
+    make_freelist_heavy(os.path.join(d, "freelist_heavy.db"))
+    make_fragmented(os.path.join(d, "fragmented.db"))
+    for f in os.listdir(d):
+        if ".live" in f:
+            os.remove(os.path.join(d, f))
+
+
+# ------------------------------------------------------------------------------------------------ replay
+def replay(plan, path):
+    """Runs a plan on a fresh database: one statement per line; BEGIN and COMMIT lines group them; a dump after every commit
+    (a statement outside a transaction is a commit of its own)."""
+    _rm(path)
+    con = sqlite3.connect(path, isolation_level=None)
+    out = []
+    n = 0
+    in_tx = False
+    for line in open(plan, encoding="utf-8").read().split("\n"):
+        line = line.strip()
+        if not line or line.startswith("--"):
+            continue
+        word = line.split()[0].upper().rstrip(";")
+        con.execute(line)
+        if word == "BEGIN":
+            in_tx = True
+            continue
+        if word in ("COMMIT", "END", "ROLLBACK"):
+            in_tx = False
+            if word == "ROLLBACK":
+                continue
+        elif in_tx:
+            continue
+        n += 1
+        out.append("== commit %d" % n)
+        out += dump(path, os.path.basename(path))[1:]
+    con.close()
+    return "\n".join(out) + "\n"
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "check"
     if cmd == "small":
@@ -596,6 +1205,18 @@ def main():
         make_big(sys.argv[2])
     elif cmd == "dump":
         sys.stdout.buffer.write(dump_dirs(sys.argv[2:]).encode("utf-8"))
+    elif cmd == "check" and len(sys.argv) > 2:
+        text, ok = check_dir(sys.argv[2])
+        sys.stdout.buffer.write(text.encode("utf-8"))
+        sys.exit(0 if ok else 1)
+    elif cmd == "mutate":
+        sys.stdout.buffer.write(mutants("-v" in sys.argv).encode("utf-8"))
+    elif cmd == "fixtures":
+        make_fixtures(sys.argv[2])
+    elif cmd == "rollback":
+        rollback_dir(sys.argv[2], sys.argv[3])
+    elif cmd == "replay":
+        sys.stdout.buffer.write(replay(sys.argv[2], sys.argv[3]).encode("utf-8"))
     elif cmd == "check":
         want = (HERE.parent / "expected.txt").read_text(encoding="utf-8").replace("\r\n", "\n")
         got = dump_dirs([str(HERE.parent / "dbs")])
@@ -607,7 +1228,7 @@ def main():
             sys.exit(1)
         print("ok: %d lines" % got.count("\n"))
     else:
-        sys.exit("usage: golden_sqlite.py small|big|dump|check")
+        sys.exit("usage: golden_sqlite.py small|big|dump|check [DIR]|mutate|fixtures DIR|rollback DIR OUT|replay PLAN DB")
 
 
 if __name__ == "__main__":
