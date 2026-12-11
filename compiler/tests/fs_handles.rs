@@ -438,6 +438,9 @@ fn a_dependency_needs_fs_to_open_a_file() {
     let all = format!("{}{}", denied.stdout, denied.stderr);
     assert!(all.contains("E0214") && all.contains("`fs`"), "{all}");
     grant(&root, "\"fs\"");
+    // The grant is a ceiling that grew (9.113): the lock takes it only when it is told to.
+    let lock = common::siq_in(&root.join("app"), &["lock", "--accept-caps"]);
+    assert_eq!(lock.status, 0, "{}{}", lock.stdout, lock.stderr);
     let granted = common::siq_in(&root.join("app"), &["check"]);
     assert_eq!(granted.status, 0, "{}{}", granted.stdout, granted.stderr);
 }

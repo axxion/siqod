@@ -82,6 +82,28 @@ fn the_native_program_counts_the_edges_the_interpreter_counts() {
     assert!(n.stdout.lines().count() >= 9, "{}", n.stdout);
 }
 
+/// A program that hashes: the CPU's SHA-256 instructions (SHA-NI, x86-64) take the place of the compression's loops natively, and the
+/// interpreter has none, so the native program that counted edges ran other blocks than the interpreter did on a CPU that has them (the
+/// edges of `password_roundtrip` of `examples/fuzz/parsers.sq` differed by three on such a machine). The counting program runs the
+/// portable code, and the two report the same.
+#[test]
+fn the_cpus_sha_instructions_do_not_change_the_edges_counted() {
+    let dir = project("use std.crypto
+
+fuzz \"sum\" (data: Bytes) {
+    let text = \"{data.len()} and some more text to make blocks \".repeat(8)
+    let h = crypto.sha256(text.to_bytes())
+    assert h.len() == 32
+}
+");
+    let i = fuzz(&dir, &["--no-save", "--runs", "300", "--seed", "4", "--batch", "4096"]);
+    let n = fuzz(&dir, &["--no-save", "--runs", "300", "--seed", "4", "--native"]);
+    assert_eq!(i.status, 0, "{}{}", i.stdout, i.stderr);
+    assert_eq!(n.status, 0, "{}{}", n.stdout, n.stderr);
+    assert_eq!(stable(&i), stable(&n));
+    assert!(i.stdout.contains("300 execs"), "{}", i.stdout);
+}
+
 #[test]
 fn a_native_run_is_the_same_for_the_same_seed() {
     let dir = project(SCORE);
