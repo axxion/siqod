@@ -70,6 +70,9 @@ def dump(path, name):
     if size == 0:
         out.append("EMPTY")
         return out
+    if journal_state(path) == "journal":
+        out.append("ERR HotJournal")
+        return out
     wal = path + "-wal"
     if os.path.exists(wal) and wal_has_commit(open(wal, "rb").read()):
         out.append("ERR Wal")
@@ -370,7 +373,7 @@ def leaf_payloads(path):
     return out
 
 
-def make_page(path, page_size, rows, seed):
+def make_page(path, page_size, rows, seed, extra=False):
     rnd = random.Random(seed)
     con = fresh(path, page_size)
     con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, s TEXT, b BLOB)")
@@ -383,6 +386,14 @@ def make_page(path, page_size, rows, seed):
         data.append((10000000 + k * 7 + 3, 5, "s", rnd.randbytes(n)))
         m = text_for_index_payload(xi + delta)
         data.append((20000000 + k * 7 + 3, 5, "i" * m, b""))
+    if extra:
+        for base, mk in ((xt, blob_for_table_payload), (xi, text_for_index_payload)):
+            for p in (base + (page_size - 4), base + (page_size - 4) + 1, base + 2 * (page_size - 4) - 1):
+                n = mk(p)
+                if mk is blob_for_table_payload:
+                    data.append((30000000 + p, 5, "s", rnd.randbytes(n)))
+                else:
+                    data.append((40000000 + p, 5, "i" * n, b""))
     big = [2 * xt, 3 * page_size]
     for i in range(rows):
         if i % 17 == 0:
@@ -590,7 +601,7 @@ def make_big(d):
     os.makedirs(d, exist_ok=True)
     make_deep(os.path.join(d, "deep512.db"))
     for ps, rows in [(512, 9000), (1024, 3000), (2048, 1500), (4096, 800), (8192, 600), (16384, 500), (32768, 400), (65536, 400)]:
-        make_page(os.path.join(d, "page%d.db" % ps), ps, rows, ps)
+        make_page(os.path.join(d, "page%d.db" % ps), ps, rows, ps, True)
     make_utf16(os.path.join(d, "utf16le_big.db"), "UTF-16le")
     make_autovac(os.path.join(d, "autovac_big.db"), 512, 4000, "INCREMENTAL")
     make_autovac(os.path.join(d, "autovac_4k.db"), 4096, 4000, "FULL")

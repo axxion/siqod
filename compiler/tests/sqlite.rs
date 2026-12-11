@@ -352,19 +352,23 @@ fn the_fixtures_are_made_and_python_recovers_them() {
     let o = golden_run(&py, &[os("rollback"), dir.as_os_str(), rolled.as_os_str()]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(std::fs::read(rolled.join("hot_journal.db")).unwrap(), std::fs::read(dir.join("hot_journal_pre.db")).unwrap(), "rollback");
-    // a log with a commit frame is `ERR Wal` in the dump; a header only, one frame without a commit, and a flipped byte in frame 2 (frame 1 is no commit) are not
-    // the files of the hot journal are not a database that can be dumped as it lies: remove them first
-    std::fs::remove_file(dir.join("hot_journal.db")).unwrap();
-    std::fs::remove_file(dir.join("hot_journal.db-journal")).unwrap();
     let dump = golden_run(&py, &[os("dump"), dir.as_os_str()]);
     let dump = String::from_utf8_lossy(&dump.stdout).replace("\r\n", "\n");
     let section = |name: &str| dump.split("== ").find(|s| s.starts_with(&format!("{name}\n"))).unwrap_or_default().to_string();
+    assert!(section("hot_journal.db").contains("ERR HotJournal"));
     for name in ["wal_full.db", "wal_last_frame_cut.db", "wal_stale_salts.db"] {
         assert!(section(name).contains("ERR Wal"), "{name}");
     }
-    for name in ["wal_header_only.db", "wal_one_frame.db", "wal_flipped_frame2.db"] {
-        assert!(!section(name).contains("ERR Wal"), "{name}");
+    // a header only, one frame without a commit, and a flipped byte in frame 2 (frame 1 is no commit) are no transaction; a PERSIST leftover is not hot
+    for name in ["wal_header_only.db", "wal_one_frame.db", "wal_flipped_frame2.db", "persist_leftover.db"] {
+        assert!(!section(name).contains("ERR "), "{name}");
     }
+    // the reader says the same for every file (9.230): hot journal, committed log, torn logs, the leftover
+    let pkg = package("sqlite-fixtures-siq");
+    let o = common::siq_in(&pkg, &["run", "src/dirmain.sq", "--", &dir.to_string_lossy()]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    assert_same(&o.stdout, &dump, "the reader on the fixtures");
+    let _ = std::fs::remove_dir_all(&pkg);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&rolled);
 }

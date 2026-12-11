@@ -8,13 +8,15 @@ Real(Float)
 Text(Str)
 Blob(Bytes)
 }
-/// Why a database could not be read. `Wal` is a database in write-ahead-log mode whose `-wal` file is not empty: the main file alone is not the database.
+/// Why a database could not be read. `Wal` is a database in write-ahead-log mode whose `-wal` file holds a committed transaction: the main file alone is not the database.
+/// `HotJournal` is a database with a rollback journal that a writer left in the middle of a transaction: the main file may be half changed.
 @derive(Eq,Show)
 pub enum Err{
 NotSqlite
 Truncated
 Corrupt(Str)
 Wal
+HotJournal
 Unsupported(Str)
 NoTable(Str)
 NoIndex(Str)
@@ -30,7 +32,8 @@ match self{
 NotSqlite=>"not an SQLite 3 database (the header says no)"
 Truncated=>"the database file is shorter than its header says"
 Corrupt(s)=>"the database is damaged: {s}"
-Wal=>"the database is in WAL mode and its -wal file is not empty: the main file alone is not the database"
+Wal=>"the database is in WAL mode and its -wal file holds committed changes: the main file alone is not the database"
+HotJournal=>"a rollback journal is there (a writer did not finish): open the database once with SQLite to roll it back"
 Unsupported(s)=>"not supported: {s}"
 NoTable(s)=>"no table `{s}`"
 NoIndex(s)=>"no index `{s}`"
@@ -1612,8 +1615,8 @@ let ps=if raw==1{65536}else{raw}
 if ps<512 or ps>65536 or ps%2!=0 or(ps&(ps-1))!=0{
 return err(sqlite.corrupt("the page size {ps} is not a power of two from 512 to 65536"))
 }
-if data[18]>2 or data[19]>2{
-return err(sqlite.Err.Unsupported("the file format versions {data[18]}, {data[19]} are newer than this reader"))
+if data[19]>2{
+return err(sqlite.Err.Unsupported("the file format read version {data[19]} is newer than this reader"))
 }
 let reserved=data[20]
 if ps-reserved<480{
@@ -1693,18 +1696,122 @@ ok(db)
 pub fn from_bytes(data:Bytes)->Res[sqlite.Db,sqlite.Err]{
 sqlite.open_bytes(data)
 }
-/// The database in the file at `path`. A database whose `path-wal` file is not empty is `Err(Wal)`: the committed changes are in that file and not merged.
+// The first `n` bytes of the file at `path`, without reading all of it where the system has open files.
+fn file_head(path:Str,n:Int)->Res[Bytes,fs.Err]!fs{
+match fs.read_range(path,0,n){
+ok(b)=>ok(b)
+err(_)=>match fs.read_bytes(path){
+ok(b)=>ok(if b.len()>n{b[0..n]}else{b})
+err(e)=>err(e)
+}
+}
+}
+// Whether the bytes of a rollback journal begin with the eight magic bytes of its header (file format section 3).
+fn journal_magic(h:Bytes)->Bool{
+let magic=[217,213,5,249,32,161,99,215]
+if h.len()<8{
+return false
+}
+for i in 0..8{
+if h[i]!=magic[i]{
+return false
+}
+}
+true
+}
+// The checksum of the log (file format 4.3) over the 8-byte pairs of `n` bytes of `data` from `at`, the running pair `s` in and out; `big` reads the words big endian.
+fn wal_sum(data:Bytes,at:Int,n:Int,big:Bool,s:(Int,Int))->(Int,Int){
+var s0=s.0
+var s1=s.1
+var i=at
+while i+8<=at+n{
+let a=if big{sqlite.rd32(data,i)}else{data[i+3]*16777216+data[i+2]*65536+data[i+1]*256+data[i]}
+let b=if big{sqlite.rd32(data,i+4)}else{data[i+7]*16777216+data[i+6]*65536+data[i+5]*256+data[i+4]}
+s0=(s0+a+s1)&4294967295
+s1=(s1+b+s0)&4294967295
+i+=8
+}
+(s0,s1)
+}
+// Whether a `-wal` file holds a committed transaction: a valid header (magic, version 3007000, a power of two for the page size, its own checksum) and, from
+// the start, frames whose salts equal the header's and whose cumulative checksum holds, up to one whose database-size field is not 0. A header only, a log
+// with no commit frame, a bad header and frames of another generation are no transaction: the main file is the database (file format 4.2 and 4.3).
+fn wal_has_commit(w:Bytes)->Bool{
+if w.len()<32{
+return false
+}
+let magic=sqlite.rd32(w,0)
+if magic!=931071618 and magic!=931071619{
+return false
+}
+let ps=sqlite.rd32(w,8)
+if sqlite.rd32(w,4)!=3007000 or ps<512 or ps>65536 or(ps&(ps-1))!=0{
+return false
+}
+let big=(magic&1)==1
+var s=sqlite.wal_sum(w,0,24,big,(0,0))
+if s.0!=sqlite.rd32(w,24) or s.1!=sqlite.rd32(w,28){
+return false
+}
+let salt1=sqlite.rd32(w,16)
+let salt2=sqlite.rd32(w,20)
+var pos=32
+while pos+24+ps<=w.len(){
+if sqlite.rd32(w,pos)==0 or sqlite.rd32(w,pos+8)!=salt1 or sqlite.rd32(w,pos+12)!=salt2{
+return false
+}
+s=sqlite.wal_sum(w,pos,8,big,s)
+s=sqlite.wal_sum(w,pos+24,ps,big,s)
+if s.0!=sqlite.rd32(w,pos+16) or s.1!=sqlite.rd32(w,pos+20){
+return false
+}
+if sqlite.rd32(w,pos+4)!=0{
+return true
+}
+pos+=24+ps
+}
+false
+}
+/// The database in the file at `path`. A `path-journal` of more than 512 bytes that starts with the journal magic is a writer that did not finish (a journal that
+/// names a super-journal is refused too): `Err(HotJournal)`. A journal of 512 bytes or less, or with a zero header (the leftover of `journal_mode=PERSIST`),
+/// is not hot and the file opens. A database whose `path-wal` holds a committed transaction is `Err(Wal)` (the committed changes are in that file and not merged);
+/// a log of 32 bytes or one with no commit frame is nothing and the main file is read.
 pub fn open(path:Str)->Res[sqlite.Db,sqlite.Err]!fs{
 let data=match fs.read_bytes(path){
 ok(d)=>d
 err(e)=>return err(sqlite.Err.Io("{e}"))
 }
+let journal="{path}-journal"
+if fs.exists(journal){
+match fs.metadata(journal){
+ok(m)=>{
+if m.size>512{
+match sqlite.file_head(journal,8){
+ok(h)=>{
+if sqlite.journal_magic(h){
+return err(sqlite.Err.HotJournal)
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
 let wal="{path}-wal"
 if fs.exists(wal){
 match fs.metadata(wal){
 ok(m)=>{
-if m.size>0{
+if m.size>32{
+match fs.read_bytes(wal){
+ok(w)=>{
+if sqlite.wal_has_commit(w){
 return err(sqlite.Err.Wal)
+}
+}
+err(_)=>{}
+}
 }
 }
 err(_)=>{}
