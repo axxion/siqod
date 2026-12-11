@@ -1,8 +1,14 @@
 // deque (7.11): a double-ended queue on a ring buffer. `Deque[T]` pushes and pops at both ends in O(1) (amortized: the buffer
 // doubles when it is full), reads and writes any position in O(1) and walks the values front to back. A queue is `push_back`
-// and `pop_front`, a stack `push_back` and `pop_back`, a sliding window both. The values sit in a list whose length is a power
-// of two (the capacity); `head` is where the front is and a position `i` is at `(head + i) & (capacity - 1)`, so a push at
-// the front is a step back with the same mask. An empty slot holds `none`, which also releases the value that was there.
+// and `pop_front`, a stack `push_back` and `pop_back`, a sliding window both. The values sit in a list of `T` whose length is a
+// power of two plus one: the capacity (the ring) and a spare value after it. `head` is where the front is and a position `i` is
+// at `(head + i) & (capacity - 1)`, so a push at the front is a step back with the same mask. A slot that holds no value holds
+// the spare (the first value that was pushed into the buffer, or the one that was pushed when it grew): a slot is never boxed in
+// an `Opt` (9.15: a push is a store, not an allocation), and the value that leaves a slot is replaced by the spare, so a popped
+// value has no other owner (a change of it is in place) and the ring keeps nothing alive but the spare: ONE value, which is
+// shared with its first owner and stays until the buffer grows or `clear` runs (a popped value that is still the spare is copied
+// by its first change, as any shared value is). The buffer is made when the first value comes (a deque from `new()` or
+// `with_capacity(n)` owns nothing), and `clear` gives it back.
 // `==`, `Hash` and `Show` go by the values front to back, not by where the ring starts: two deques that hold 1, 2, 3 are equal
 // whatever was pushed and popped to get there. Positions out of range are `none` and `false`, never a trap, except the
 // `d[i]` operator, which traps as `xs[i]` does.
@@ -10,14 +16,18 @@
 /// (front first).
 @derive(Clone)
 pub struct Deque[T]{
-priv buf:List[Opt[T]]
+priv buf:List[T]
 priv head:Int
 priv size:Int
+// The ring's length while there is a buffer, else 0.
+priv cap:Int
+// The capacity the buffer gets when the first value comes (`with_capacity`, or what `clear` gave back); 0 for the default.
+priv want:Int
 }
 impl[T]deque.Deque[T]{
 /// An empty deque.
 pub fn new()->deque.Deque[T]{
-deque.Deque{buf:[],head:0,size:0}
+deque.Deque{buf:[],head:0,size:0,cap:0,want:0}
 }
 /// An empty deque with room for `n` values before the buffer first grows (the capacity is `n` rounded up to a power of two).
 pub fn with_capacity(n:Int)->deque.Deque[T]{
@@ -28,11 +38,7 @@ while cap<n and cap<4611686018427387904{
 cap*=2
 }
 }
-var buf:List[Opt[T]]=List.with_capacity(cap)
-for _ in 0..cap{
-buf.push(none)
-}
-deque.Deque{buf:buf,head:0,size:0}
+deque.Deque{buf:[],head:0,size:0,cap:0,want:cap}
 }
 /// A deque with the values of `xs`, the first of them at the front.
 pub fn from_list(xs:List[T])->deque.Deque[T]{
@@ -51,38 +57,46 @@ self.size==0
 }
 /// The number of values the buffer holds before it grows (a power of two, or 0 for a deque that never had a value).
 pub fn capacity(self)->Int{
-self.buf.len()
+if self.cap>0{
+self.cap
+}else{
+self.want
 }
-// Makes the buffer twice as long (4 slots at first) with the front at slot 0.
-fn grow(mut self){
-let cap=self.buf.len()
-let mask=cap-1
-var nb:List[Opt[T]]=List.with_capacity(if cap==0{4}else{cap*2})
+}
+// Makes the buffer: twice as long (4 slots at first, or `want`) with the front at slot 0, every slot that holds no value and the
+// spare after the ring holding `x`.
+fn grow(mut self,x:T){
+let old=self.cap
+let ncap=if old>0{old*2}else if self.want>0{self.want}else{4}
+var nb:List[T]=List.with_capacity(ncap+1)
+if old>0{
+let mask=old-1
 for i in 0..self.size{
 nb.push(self.buf[(self.head+i)&mask])
 }
-let ncap=if cap==0{4}else{cap*2}
-while nb.len()<ncap{
-nb.push(none)
+}
+while nb.len()<=ncap{
+nb.push(x)
 }
 self.buf=nb
 self.head=0
+self.cap=ncap
 }
 /// Puts `value` after the last one.
 pub fn push_back(mut self,value:T){
-if self.size==self.buf.len(){
-self.grow()
+if self.size==self.cap{
+self.grow(value)
 }
-self.buf.set((self.head+self.size)&(self.buf.len()-1),some(value))
+self.buf.set((self.head+self.size)&(self.cap-1),value)
 self.size+=1
 }
 /// Puts `value` before the first one.
 pub fn push_front(mut self,value:T){
-if self.size==self.buf.len(){
-self.grow()
+if self.size==self.cap{
+self.grow(value)
 }
-self.head=(self.head-1)&(self.buf.len()-1)
-self.buf.set(self.head,some(value))
+self.head=(self.head-1)&(self.cap-1)
+self.buf.set(self.head,value)
 self.size+=1
 }
 /// Takes the last value out; `none` when the deque is empty.
@@ -90,22 +104,25 @@ pub fn pop_back(mut self)->Opt[T]{
 if self.size==0{
 return none
 }
-let at=(self.head+self.size-1)&(self.buf.len()-1)
+let at=(self.head+self.size-1)&(self.cap-1)
 let v=self.buf[at]
-self.buf.set(at,none)
+let pad=self.buf[self.cap]
+self.buf.set(at,pad)
 self.size-=1
-v
+some(v)
 }
 /// Takes the first value out; `none` when the deque is empty.
 pub fn pop_front(mut self)->Opt[T]{
 if self.size==0{
 return none
 }
-let v=self.buf[self.head]
-self.buf.set(self.head,none)
-self.head=(self.head+1)&(self.buf.len()-1)
+let h=self.head
+let v=self.buf[h]
+let pad=self.buf[self.cap]
+self.buf.set(h,pad)
+self.head=(h+1)&(self.cap-1)
 self.size-=1
-v
+some(v)
 }
 /// The first value, which stays in.
 pub fn front(self)->Opt[T]{
@@ -120,7 +137,7 @@ pub fn get(self,i:Int)->Opt[T]{
 if i<0 or i>=self.size{
 return none
 }
-self.buf[(self.head+i)&(self.buf.len()-1)]
+some(self.buf[(self.head+i)&(self.cap-1)])
 }
 /// The value at `i`, or `fallback`.
 pub fn get_or(self,i:Int,fallback:T)->T{
@@ -131,7 +148,7 @@ pub fn set(mut self,i:Int,value:T)->Bool{
 if i<0 or i>=self.size{
 return false
 }
-self.buf.set((self.head+i)&(self.buf.len()-1),some(value))
+self.buf.set((self.head+i)&(self.cap-1),value)
 true
 }
 /// Puts `value` at position `i` (0 to `len()`: `len()` is `push_back`), moving the values from `i` on one step back; false (and
@@ -148,19 +165,16 @@ if i==0{
 self.push_front(value)
 return true
 }
-let last=self.buf[(self.head+self.size-1)&(self.buf.len()-1)]
-match last{
-some(l)=>self.push_back(l)
-none=>{}
-}
+let last=self.buf[(self.head+self.size-1)&(self.cap-1)]
+self.push_back(last)
 var j=self.size-2
 while j>i{
-let m=self.buf.len()-1
+let m=self.cap-1
 let moved=self.buf[(self.head+j-1)&m]
 self.buf.set((self.head+j)&m,moved)
 j-=1
 }
-self.buf.set((self.head+i)&(self.buf.len()-1),some(value))
+self.buf.set((self.head+i)&(self.cap-1),value)
 true
 }
 /// Takes out the value at position `i` and closes the gap; `none` when `i` is out of range. O(len).
@@ -168,7 +182,7 @@ pub fn remove(mut self,i:Int)->Opt[T]{
 if i<0 or i>=self.size{
 return none
 }
-let m=self.buf.len()-1
+let m=self.cap-1
 let v=self.buf[(self.head+i)&m]
 var j=i
 while j+1<self.size{
@@ -176,15 +190,16 @@ let moved=self.buf[(self.head+j+1)&m]
 self.buf.set((self.head+j)&m,moved)
 j+=1
 }
-self.buf.set((self.head+self.size-1)&m,none)
+let pad=self.buf[self.cap]
+self.buf.set((self.head+self.size-1)&m,pad)
 self.size-=1
-v
+some(v)
 }
-/// Takes out every value and keeps the buffer.
+/// Takes out every value and gives the buffer back (the capacity stays: the next value makes a buffer of it).
 pub fn clear(mut self){
-for i in 0..self.buf.len(){
-self.buf.set(i,none)
-}
+self.want=self.capacity()
+self.buf=[]
+self.cap=0
 self.head=0
 self.size=0
 }
@@ -205,12 +220,9 @@ self.push_back(x)
 pub fn to_list(self)->List[T]{
 var out:List[T]=List.with_capacity(self.size)
 if self.size>0{
-let m=self.buf.len()-1
+let m=self.cap-1
 for i in 0..self.size{
-match self.buf[(self.head+i)&m]{
-some(v)=>out.push(v)
-none=>{}
-}
+out.push(self.buf[(self.head+i)&m])
 }
 }
 out
@@ -218,29 +230,24 @@ out
 /// Calls `f` on each value, front to back.
 pub fn for_each[e](self,f:|T|->()!e)!e{
 if self.size>0{
-let m=self.buf.len()-1
+let m=self.cap-1
 for i in 0..self.size{
-match self.buf[(self.head+i)&m]{
-some(v)=>f(v)
-none=>{}
-}
+f(self.buf[(self.head+i)&m])
 }
 }
 }
 /// Keeps the values `keep` says yes to, in order. `keep` cannot reach this deque (`E0484`).
 pub fn retain[e](mut self,keep:|T|->Bool!e)!e{
 let n=self.size
-let m=self.buf.len()-1
-let h=self.head
 var kept:List[T]=[]
+if n>0{
+let m=self.cap-1
+let h=self.head
 for i in 0..n{
-match self.buf[(h+i)&m]{
-some(v)=>{
+let v=self.buf[(h+i)&m]
 if keep(v){
 kept.push(v)
 }
-}
-none=>{}
 }
 }
 self.clear()

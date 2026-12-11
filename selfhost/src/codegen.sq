@@ -127,6 +127,9 @@ CoTrap(Str,Int)
 // per template, line and operands.
 CoTrapV(Str,Int,List[TArg])
 CoCall(Int,List[Int],List[RtArg],Int,Int)
+// The release of an object whose count is 1 or below (`IDrop`): nothing for an immortal object (9.16: the static empty list), else the drop
+// function of the target with the object, then the jump back.
+CoDrop(Int,Int,Int)
 // A call like `CoCall` (the operands travel as bits) that keeps every register the function allocates: the instruction is not a
 // call for the allocator (`builtin_kind`), so values stay in caller-saved registers across it (`save_live`).
 CoCallKeep(Int,List[Int],List[RtArg],Int,Int)
@@ -3370,6 +3373,17 @@ self.store(result,RAX)
 }
 self.a.jmp(back)
 }
+CoDrop(target,x,back)=>{
+self.load(RCX,x)
+let go=self.a.new_label()
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RCX,0),0)
+self.a.jcc(x64.CC_G,go)
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RCX,0),runtime.IMMORTAL_MIN)
+self.a.jcc(x64.CC_GE,back)
+self.a.bind(go)
+self.call_rt_then(target,[x],[])
+self.a.jmp(back)
+}
 CoCallKeep(target,args,extra,result,back)=>{
 let kept=self.save_live()
 self.call_rt_gen(target,args,extra,true)
@@ -3710,6 +3724,7 @@ l=k.0
 }
 CoTrapV(_,_,_)=>{}
 CoCall(_,_,_,_,_)=>{}
+CoDrop(_,_,_)=>{}
 CoCallKeep(_,_,_,_,_)=>{}
 CoSetFld(_,_,_,_,_,_,_)=>{}
 CoDup(_,_)=>{}
@@ -6066,7 +6081,7 @@ let l=self.drop_label(xt)
 let r=self.src(x,RAX)
 let slow=self.a.new_label()
 let back=self.a.new_label()
-self.cold.push((slow,Cold.CoCall(l,[x],[],-1,back)))
+self.cold.push((slow,Cold.CoDrop(l,x,back)))
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(r,0),1)
 self.a.jcc(x64.CC_LE,slow)
 self.a.alu_mi(x64.ALU_SUB,B64,x64.mem_base(r,0),1)
@@ -7225,6 +7240,13 @@ self.store(v,RAX)
 }
 "list"=>{
 let n=args.len()
+if n==0{
+// `[]` is the static immortal empty list (9.16): no allocation, and the first change of it is a copy.
+let nil=runtime.nil_label(mut self.a,mut self.st)
+self.a.lea(RAX,x64.Mem.MLabel(nil))
+self.store(v,RAX)
+return
+}
 let fw=self.flat_of(self.f.ty(v))
 if fw>0 and n>0{
 // Rows: the fields of each element object are copied in, then the objects (the literal took them over) are released.
@@ -7565,8 +7587,38 @@ self.a.store(B64,x64.mem_indexed(lr,ir,8,24),er)
 self.store(v,lr)
 self.a.bind(back)
 }else{
-self.call_rt_gen(h.set,slice(args,0,3),[RtArg.RtImm(if drop.is_some(){1}else{0}),RtArg.RtFn(drop)],true)
-self.store(v,RAX)
+// A heap element of a unique list, in range, whose old value has other owners (or is immortal, like the placeholder of a deep
+// place, 9.16): the old one loses a reference and the new one gains one in line. The last owner of the old value, a shared
+// list, an index out of range and a shared old value go to the helper, before anything changed.
+let lr=self.src(args[0],RAX)
+let ir=self.src(args[1],RCX)
+let slow=self.a.new_label()
+let back=self.a.new_label()
+let imm=self.a.new_label()
+let put=self.a.new_label()
+self.cold.push((slow,Cold.CoCallKeep(h.set,slice(args,0,3),[RtArg.RtImm(1),RtArg.RtFn(drop)],v,back)))
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(lr,0),1)
+self.a.jcc(x64.CC_NE,slow)
+if not self.checked.contains((args[0],args[1])){
+self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))
+self.a.jcc(x64.CC_AE,slow)
+}
+let er=self.src(args[2],RDX)
+self.a.load(B64,R10,x64.mem_indexed(lr,ir,8,24))
+self.a.load(B64,R11,x64.mem_base(R10,0))
+self.a.alu_ri(x64.ALU_CMP,B64,R11,1)
+self.a.jcc(x64.CC_E,slow)
+self.a.jcc(x64.CC_L,imm)
+self.a.alu_mi(x64.ALU_SUB,B64,x64.mem_base(R10,0),1)
+self.a.jmp(put)
+self.a.bind(imm)
+self.a.alu_ri(x64.ALU_CMP,B64,R11,runtime.IMMORTAL_MIN)
+self.a.jcc(x64.CC_L,slow)
+self.a.bind(put)
+self.a.store(B64,x64.mem_indexed(lr,ir,8,24),er)
+self.dup_inline(er)
+self.store(v,lr)
+self.a.bind(back)
 }
 }
 "concat"|"Str.append"=>{

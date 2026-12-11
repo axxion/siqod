@@ -1003,6 +1003,18 @@ fn inline_list_and_reference_count_paths() {
 ");
 }
 
+/// The empty list is one static object (9.16): operations on it, values that share it, deep places that put it in a slot
+/// as a placeholder, and tasks on 2, 4 and 8 threads that push to copies of it; with leak checking.
+#[test]
+fn the_empty_list_is_one_static_object() {
+    let src = include_str!("lib/empty_list.sq");
+    let want = include_str!("lib/empty_list.out").replace("
+", "
+");
+    assert_eq!(same("empty-list", src), want);
+    on_threads("empty_list_threads", src, &want);
+}
+
 #[test]
 fn inline_set_out_of_range_traps() {
     let (code, _, err) = run("set-oob", "fn f(xs: List[Int], i: Int) -> List[Int] {\n    var ys = xs\n    ys.set(i, 1)\n    ys\n}\npub fn main() {\n    let _x = f([1, 2, 3], 3)\n}\n");
