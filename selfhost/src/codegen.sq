@@ -2249,6 +2249,14 @@ active.push((iv.stop,iv.value,l,iv.crosses_call,iv.wide))
 Alloc{loc:loc,saved:used_callee.sorted(),slots:slots,saved_f:used_f.sorted()}
 }
 // ------------------------------------------------------------ emission
+// `x >= lo and x <= hi` as one test: `x - lo` is at most `hi - lo` as an unsigned number; to block `ok` when it is, else to `fail`.
+struct RangeTest{
+x:Int
+lo:Int
+hi:Int
+ok:Int
+fail:Int
+}
 struct Gen{
 cx:tyctx.Cx
 a:x64.Asm
@@ -2280,6 +2288,8 @@ stub:Int
 has_imm:List[Bool]
 imm:List[Int]
 elided:List[Bool]
+// 9.67: blocks that end in the first of two tests that make one range test (`range_plan`).
+ranges:Map[Int,RangeTest]
 cold:List[(Int,Cold)]
 // With the runtime: its entry points and helpers, and the code shared between functions.
 use_rt:Bool
@@ -3193,6 +3203,7 @@ headers.push(s)
 }
 }
 }
+order=self.range_plan(order,headers)
 for i in 0..order.len(){
 let b=order[i]
 let next=if i+1<order.len(){order[i+1]}else{-1}
@@ -3667,6 +3678,13 @@ return
 }
 none=>{}
 }
+match self.ranges.get(b){
+some(rt)=>{
+self.range_branch(rt,next)
+return
+}
+none=>{}
+}
 let cond=self.branch_cond(c)
 self.branch(cond,t,ta,e,ea,next)
 }
@@ -3688,6 +3706,169 @@ self.trap(m)
 }
 TUnreachable=>self.trap("entered unreachable code")
 }
+}
+// The block that `b` leads to when it has nothing but a jump without arguments (a few of them in a row).
+fn through_jumps(self,b:Int)->Int{
+var n=b
+for _i in 0..8{
+if not self.f.blocks[n].insts.is_empty()or not self.f.blocks[n].params.is_empty(){
+break
+}
+match self.f.blocks[n].term{
+some(TJump(t,a))=>{
+if not a.is_empty()or t==n{
+break
+}
+n=t
+}
+_=>break
+}
+}
+n
+}
+// A comparison of an integer with a constant that is a bound of a range: (the value, `true` for a lower bound, the bound as
+// `>=` or `<=`).
+fn range_bound(self,c:Int)->Opt[(Int,Bool,Int,types.IntTy)]{
+if not self.elided[c]{
+return none
+}
+match self.f.values[c].def{
+DInst(IBin(op,x,k))=>{
+if self.has_imm[x]or not self.has_imm[k]{
+return none
+}
+match class_of(self.f.ty(x)).unwrap_or(Class.ClsInt(types.IntTy.I64)){
+ClsInt(it)=>{
+let n=self.imm[k]
+if n< -1073741824 or n>1073741824{
+return none
+}
+match op{
+Ge=>some((x,true,n,it))
+Gt=>some((x,true,n+1,it))
+Le=>some((x,false,n,it))
+Lt=>some((x,false,n-1,it))
+_=>none
+}
+}
+_=>none
+}
+}
+_=>none
+}
+}
+// 9.67: two tests of one value against constants, `x >= lo` and then `x <= hi` (either order, `>` and `<` too), the second in a block
+// that has only that test and that nothing else enters, both failing to the same place, are one test: `x - lo` as an unsigned number
+// against `hi - lo`. The comparisons cannot trap, and nothing else is in between, so what runs is the same. Returns the blocks to emit
+// (the second tests are left out).
+fn range_plan(mut self,order:List[Int],headers:List[Int])->List[Int]{
+self.ranges=Map.new()
+if self.profiling or order.len()<2{
+return order
+}
+var count:Map[Int,Int]=Map.new()
+for b in order{
+for s in sir.term_successors(self.f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)){
+let _p=count.insert(s,count.get(s).unwrap_or(0)+1)
+}
+}
+var gone:List[Int]=[]
+for b in order{
+if(b==0 and self.leaf.is_some())or headers.contains(b)or gone.contains(b){
+continue
+}
+match self.f.blocks[b].term{
+some(TBranch(c1,b2,ta,e1,ea))=>{
+if not ta.is_empty()or not ea.is_empty()or b2==b or b2==0 or headers.contains(b2)or self.ranges.contains(b2)or count.get(b2).unwrap_or(0)!=1{
+continue
+}
+let blk=self.f.blocks[b]
+if blk.insts.is_empty()or blk.insts[blk.insts.len()-1]!=c1{
+continue
+}
+let first=match self.range_bound(c1){
+some(x)=>x
+none=>(-1,false,0,types.IntTy.I64)
+}
+if first.0<0{
+continue
+}
+let two=self.f.blocks[b2]
+if not two.params.is_empty()or two.insts.is_empty(){
+continue
+}
+let c2=two.insts[two.insts.len()-1]
+var plain=true
+for v in two.insts{
+if not self.elided[v]{
+plain=false
+}
+}
+if not plain{
+continue
+}
+match two.term{
+some(TBranch(c2b,ok,oa,e2,ea2))=>{
+if c2b!=c2 or not oa.is_empty()or not ea2.is_empty()or self.through_jumps(e1)!=self.through_jumps(e2){
+continue
+}
+match self.range_bound(c2){
+some(second)=>{
+// A lower bound and an upper bound of the same value.
+if second.0!=first.0 or second.1==first.1{
+continue
+}
+let lo=if first.1{first.2}else{second.2}
+let hi=if first.1{second.2}else{first.2}
+let it=first.3
+let wide=hi-lo
+if lo>hi or wide>2147483647{
+continue
+}
+if int_signed(it){
+if lo< -2147483648 or hi>2147483647{
+continue
+}
+}else if lo<0{
+continue
+}
+let _p=self.ranges.insert(b,RangeTest{x:first.0,lo:lo,hi:hi,ok:ok,fail:e1})
+gone.push(b2)
+// The failing edge of the second test, when it is a block of its own that only jumps, has no way in any more.
+if e2!=e1 and e2!=0 and count.get(e2).unwrap_or(0)==1 and self.through_jumps(e2)!=e2{
+gone.push(e2)
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+if gone.is_empty(){
+return order
+}
+var out:List[Int]=[]
+for b in order{
+if not gone.contains(b){
+out.push(b)
+}
+}
+out
+}
+// The code of a range test: `lea t,[x-lo]; cmp t,hi-lo; jbe`.
+fn range_branch(mut self,rt:RangeTest,next:Int){
+let r=self.src(rt.x,RAX)
+var t=r
+if rt.lo!=0{
+self.a.lea(SCRATCH,x64.mem_base(r,-rt.lo))
+t=SCRATCH
+}
+self.a.alu_ri(x64.ALU_CMP,x64.Size.B64,t,rt.hi-rt.lo)
+self.branch(x64.CC_BE,rt.ok,[],rt.fail,[],next)
 }
 // A `switch` on the register `r`: up to four distinct constants are compared one after the other, more are found by binary
 // search over the constants sorted (the first of equal constants decides, as in the list).
@@ -9728,7 +9909,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_bits:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0}
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_bits:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0}
 return g
 }
 pub const TARGET_LINUX=0
