@@ -478,6 +478,14 @@ _=>return false
 "Bytes.len"=>return true
 "Bytes.byte_at"=>return true
 "Array.oob"=>return true
+"Array.at"=>return types.array_of(t0).is_some()
+// A store at a variable index into an array of scalars (a heap element is released and referenced by the call of `aset`).
+"Array.set"=>{
+match types.array_of(t0){
+some(ar)=>return not rc.is_heap(cx,ar.0)
+none=>return false
+}
+}
 "Bytes.slice"=>return true
 "Bytes.join_all"=>return true
 "Bytes.of"=>return true
@@ -761,7 +769,7 @@ fn is_bit_op(name:Str)->Bool{
 name=="Int.sys_popcount"or name=="Int.sys_clz"or name=="Int.sys_bswap"or name=="Int.sys_rbit"
 }
 fn builtin_kind(cx:tyctx.Cx,f:sir.Func,name:Str,args:List[Int])->Int{
-if cell_op(name)or name=="Buf.store16"or vstore_op(name){
+if cell_op(name)or name=="Buf.store16"or vstore_op(name)or name=="Array.set"{
 return 2
 }
 if vector_op(name).is_some()or name=="Int.trailing_zeros"or name=="Int.rotr32"or name=="Int.rotr64"or is_bit_op(name){
@@ -835,7 +843,7 @@ return 2
 _=>{}
 }
 }
-for n in["len","List.len","List.is_empty","Str.len","Array.oob","index","index_unchecked","math.sqrt","Ptr.null","Ptr.from_addr","Ptr.addr","Ptr.is_null","Ptr.read","Ptr.write","Ptr.offset"]{
+for n in["len","List.len","List.is_empty","Str.len","Array.oob","Array.at","index","index_unchecked","math.sqrt","Ptr.null","Ptr.from_addr","Ptr.addr","Ptr.is_null","Ptr.read","Ptr.write","Ptr.offset"]{
 if name==n{
 return 0
 }
@@ -983,7 +991,7 @@ reuse[v].push(Hint.HReuse(x))
 }
 // A list updated in place stays where it is.
 IBuiltin(name,args)=>{
-if name=="List.push"or name=="List.set"or name=="Buf.set"or name=="Str.append"or name.starts_with("List.setfld")or vstore_op(name){
+if name=="List.push"or name=="List.set"or name=="Buf.set"or name=="Array.set"or name=="Str.append"or name.starts_with("List.setfld")or vstore_op(name){
 reuse[v].push(Hint.HReuse(args[0]))
 }
 // A 64-bit `wrap_add` or `wrap_sub` and the rotates are two-address operations.
@@ -7368,6 +7376,8 @@ self.store(v,RAX)
 }
 "index"=>self.index_list(v,args,true)
 "index_unchecked"=>self.index_list(v,args,false)
+"Array.at"=>self.array_at(v,args)
+"Array.set"=>self.array_set(v,args)
 // The word of what replaces an effect (`with fs = ... { }`): after the scheduler's word.
 "sys.fake0"|"sys.fake1"|"sys.fake2"|"sys.fake4"|"sys.fake5"|"sys.fake6"=>{
 self.uses_fakes=true
@@ -8622,6 +8632,88 @@ self.a.alu_ri(x64.ALU_ADD,B64,RSP,size)
 self.restore_live(kept)
 self.store(result,RAX)
 self.a.jmp(back)
+}
+// `v = a[i]` for a fixed array `a` (an object of `N` words from offset 8): one unsigned compare with `N` (the trap is the
+// one of a list's index), then the indexed load, with a new reference when the element is a heap value.
+fn array_at(mut self,v:Int,args:List[Int]){
+let n=types.array_of(self.f.ty(args[0])).unwrap_or((types.Ty.TError,0)).1
+let lr=self.src(args[0],RCX)
+let ir=self.src(args[1],RAX)
+self.a.alu_ri(x64.ALU_CMP,B64,ir,n)
+// Always tested (unlike a list's index, which `unchecked` leaves out): the array's check was `Array.oob`, which is never left out.
+let l=self.trap_vals_label("index %1 out of bounds for length %2",[TArg.TaReg(ir),TArg.TaImm(n)])
+self.a.jcc(x64.CC_AE,l)
+let at=x64.mem_indexed(lr,ir,8,8)
+if self.is_float(v){
+let xr=self.xmm_of(v)
+if xr>=0{
+self.a.movsd_load(xr,at)
+}else{
+self.a.movsd_load(FSCRATCH,at)
+self.fstore(v,FSCRATCH)
+}
+return
+}
+let w=self.dest(v)
+self.a.load(B64,w,at)
+if self.is_heap(self.f.ty(v)){
+self.dup_inline(w)
+}
+self.store(v,w)
+}
+// `v = a` with the element `i` replaced by `x` (a scalar): the index tested as `array_at` does, then the store in place when the
+// array has one owner, else into a copy of its `N` words (the original loses a reference, as in `set_field`).
+fn array_set(mut self,v:Int,args:List[Int]){
+let n=types.array_of(self.f.ty(args[0])).unwrap_or((types.Ty.TError,0)).1
+let copy=self.a.new_label()
+let done=self.a.new_label()
+let ir=self.src(args[1],RDX)
+self.a.alu_ri(x64.ALU_CMP,B64,ir,n)
+let l=self.trap_vals_label("index %1 out of bounds for length %2",[TArg.TaReg(ir),TArg.TaImm(n)])
+self.a.jcc(x64.CC_AE,l)
+self.load(RCX,args[0])
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RCX,0),1)
+self.a.jcc(x64.CC_NE,copy)
+let xr=self.src(args[2],SCRATCH)
+self.a.store(B64,x64.mem_indexed(RCX,ir,8,8),xr)
+self.a.mov_rr(B64,RAX,RCX)
+self.a.jmp(done)
+// Shared: a new object with the words of the old one, then the store.
+self.a.bind(copy)
+self.alloc_obj(8+8*n)
+self.load(RCX,args[0])
+let top=self.a.new_label()
+self.a.mov_ri(RDX,0)
+self.a.bind(top)
+self.a.load(B64,SCRATCH,x64.mem_indexed(RCX,RDX,8,8))
+self.a.store(B64,x64.mem_indexed(RAX,RDX,8,8),SCRATCH)
+self.a.alu_ri(x64.ALU_ADD,B64,RDX,1)
+self.a.alu_ri(x64.ALU_CMP,B64,RDX,n)
+self.a.jcc(x64.CC_B,top)
+let ir2=self.src(args[1],RDX)
+let xr2=self.src(args[2],SCRATCH)
+self.a.store(B64,x64.mem_indexed(RAX,ir2,8,8),xr2)
+// The original keeps its other owners: one reference less (cannot reach zero, unless the object is shared between threads,
+// whose drop function handles the last reference).
+let neg=self.a.new_label()
+self.a.load(B64,RDX,x64.mem_base(RCX,0))
+self.a.test_rr(B64,RDX,RDX)
+self.a.jcc(x64.CC_S,neg)
+self.a.alu_ri(x64.ALU_SUB,B64,RDX,1)
+self.a.store(B64,x64.mem_base(RCX,0),RDX)
+self.a.jmp(done)
+self.a.bind(neg)
+self.a.alu_ri(x64.ALU_CMP,B64,RDX,runtime.IMMORTAL_MIN)
+self.a.jcc(x64.CC_GE,done)
+let dl=self.drop_label(self.f.ty(args[0]))
+self.a.push(RAX)
+self.a.push(RAX)
+self.a.mov_rr(B64,RDI,RCX)
+self.a.call(dl)
+self.a.pop(RAX)
+self.a.pop(RAX)
+self.a.bind(done)
+self.store(v,RAX)
 }
 fn index_list(mut self,v:Int,args:List[Int],check:Bool){
 if types.buf_elem(self.f.ty(args[0])).is_none()and is_list_ty(self.f.ty(args[0])){

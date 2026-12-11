@@ -715,6 +715,31 @@
   local.get $r
 )
 
+;; An array (an object of `words` words after its count) when this is its only owner, else a copy (the old one loses a reference).
+(func $arr_unique (param $b i64) (param $words i64) (result i64)
+  (local $a i32) (local $r i64) (local $c i32) (local $bytes i32) (local $k i32)
+  local.get $b i32.wrap_i64 local.tee $a i64.load i64.const 1 i64.eq
+  if
+    local.get $b return
+  end
+  local.get $words i32.wrap_i64 i32.const 3 i32.shl local.set $bytes
+  local.get $bytes i64.extend_i32_u i64.const 8 i64.add call $alloc_obj local.tee $r
+  i32.wrap_i64 local.set $c
+  i32.const 0 local.set $k
+  block $done
+    loop $top
+      local.get $k local.get $bytes i32.ge_u br_if $done
+      local.get $c local.get $k i32.add
+      local.get $a local.get $k i32.add i64.load offset=8
+      i64.store offset=8
+      local.get $k i32.const 8 i32.add local.set $k
+      br $top
+    end
+  end
+  local.get $a local.get $a i64.load i64.const 1 i64.sub i64.store
+  local.get $r
+)
+
 ;; The element at `i` as 64 bits: `kind` is its size, plus 16 when it is signed.
 (func $buf_get (param $b i64) (param $i i64) (param $kind i64) (result i64)
   (local $a i32) (local $k i32) (local $at i32)

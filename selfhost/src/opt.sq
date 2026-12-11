@@ -335,7 +335,7 @@ fn memo_builtin(name:Str)->Bool{
 if name.ends_with(".to")or name.ends_with(".wrap_add")or name.ends_with(".wrap_sub")or name.ends_with(".wrap_mul"){
 return true
 }
-for n in["list","len","concat","Str.append","eq","cmp","show","index","slice","panic","List.len","List.is_empty","List.push","List.insert","List.remove","List.set","List.with_capacity","List.zeros","List.sum","List.sum_from","Str.len","Str.byte_len","Str.byte_at","Str.byte_slice","Str.join_all","Char.code","Char.from_code_unchecked","Float.bits","F32.bits","F32.round","F32.from_bits","Float.from_bits","math.sqrt","Bytes.len","Bytes.byte_at","Bytes.slice","Bytes.join_all","Bytes.of","Bytes.text_unchecked","Str.to_bytes","Buf.new","Buf.set","Buf.copy_from","Buf.store16","Buf.to_bytes","Bytes.to_buf","Int.rotr32","Int.rotr64","Int.trailing_zeros","Int.sys_popcount","Int.sys_clz","Int.sys_bswap","Int.sys_rbit"]{
+for n in["list","len","concat","Str.append","eq","cmp","show","index","slice","panic","List.len","List.is_empty","List.push","List.insert","List.remove","List.set","List.with_capacity","List.zeros","List.sum","List.sum_from","Str.len","Str.byte_len","Str.byte_at","Array.at","Array.set","Str.byte_slice","Str.join_all","Char.code","Char.from_code_unchecked","Float.bits","F32.bits","F32.round","F32.from_bits","Float.from_bits","math.sqrt","Bytes.len","Bytes.byte_at","Bytes.slice","Bytes.join_all","Bytes.of","Bytes.text_unchecked","Str.to_bytes","Buf.new","Buf.set","Buf.copy_from","Buf.store16","Buf.to_bytes","Bytes.to_buf","Int.rotr32","Int.rotr64","Int.trailing_zeros","Int.sys_popcount","Int.sys_clz","Int.sys_bswap","Int.sys_rbit"]{
 if n==name{
 return true
 }
@@ -656,6 +656,12 @@ broken=check_pass(mut found,chk,f,cx,"cfg")
 }
 }
 if passes&SROA!=0{
+if array_expand(mut f){
+changed=true
+}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"array_expand")
+}
 if sroa(mut f){
 changed=true
 }
@@ -1264,6 +1270,26 @@ Fold.FNo
 _=>Fold.FNo
 }
 }
+// An element of a fixed array at an index that turned constant (after inlining) and inside it is the projection.
+IBuiltin(name,xs)=>{
+if name=="Array.at"and xs.len()==2{
+let a=find(rep,xs[0])
+match kint(f,find(rep,xs[1])){
+some(k)=>{
+match types.array_of(f.values[a].ty){
+some(ar)=>{
+if k>=0 and k<ar.1{
+return Fold.FInst(sir.Inst.ITupleGet(a,k))
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+Fold.FNo
+}
 ITag(a0)=>{
 match inst_of(f,find(rep,a0)){
 some(IVariant(_,i,_))=>Fold.FConst(sir.Const.KInt(i))
@@ -1298,6 +1324,41 @@ _=>Fold.FNo
 }
 }
 // ---------------------------------------------------------------------------------- fold
+// A conversion between integer types (`x.to[U8]()`) of a constant that the target type holds is that constant; one that
+// does not fit stays, to trap where it stands with the message of the run time. (A source that is not an integer, or
+// a constant outside its type's range as `int_range` knows it (the top of `U64`), is not touched.)
+fn conv_const(f:sir.Func,rep:List[Int],v:Int,inst:sir.Inst)->Opt[sir.Const]{
+match inst{
+IBuiltin(name,xs)=>{
+if xs.len()==1 and name.ends_with(".to"){
+match f.values[v].ty{
+TInt(t)=>{
+let x=find(rep,xs[0])
+match int_ty(f,x){
+some(st)=>{
+// Not `kint`, which leaves out the constants of 2^31 and beyond: the bounds of the 32 and 64-bit types fold too.
+match const_of(f,x){
+some(KInt(k))=>{
+let sr=int_range(st)
+let r=int_range(t)
+if k>=sr.0 and k<=sr.1 and k>=r.0 and k<=r.1{
+return some(sir.Const.KInt(k))
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+none
+}
 fn fold(mut f:sir.Func)->Bool{
 var rep=identity(f.values.len())
 var changed=false
@@ -1307,6 +1368,14 @@ let insts=f.blocks[b].insts
 for v in insts{
 match f.values[v].def{
 DInst(inst)=>{
+match conv_const(f,rep,v,inst){
+some(c)=>{
+f.values[v].def=sir.ValueDef.DInst(sir.Inst.IConst(c))
+changed=true
+continue
+}
+none=>{}
+}
 match simplify(f,rep,inst){
 FNo=>{}
 FConst(c)=>{
@@ -2425,6 +2494,182 @@ some(t)=>f.blocks[b].term=some(remap_term(t,map))
 none=>{}
 }
 }
+}
+// ---------------------------------------------------------------------------------- array_expand
+// An `Array.at` (an indexed load) of a small array that `sroa` can take apart (one built right here by a constructor, or a
+// block parameter that is one on every edge) goes back to a switch on the index over the projections, as a call of the
+// function that read it was inlined: the array is then no object at all (a lookup table of four constants, a counter array that
+// a loop carries). An array that is an object anyway (a parameter, a result, one that is stored) keeps the load.
+// Does `sroa` take the aggregate `a` apart (see `kind_of`)? `incoming` are the arguments of each block parameter.
+fn array_splits(f:sir.Func,a:Int,i:Int,incoming:List[List[List[Int]]])->Bool{
+let n=match types.array_of(f.values[a].ty){
+some(ar)=>ar.1
+none=>return false
+}
+if n<1 or n>8 or f.values[i].ty!=types.Ty.TInt(types.IntTy.I64){
+return false
+}
+match f.values[a].def{
+DInst(_)=>{
+match kind_of(f,a,-1,0){
+KoKind(_,m)=>m==n
+_=>false
+}
+}
+DParam(pb,pi)=>{
+if pb==0 or pb>=incoming.len(){
+return false
+}
+var built=false
+for x in incoming[pb][pi]{
+match kind_of(f,x,a,0){
+KoSelf=>{}
+KoKind(_,m)=>{
+if m!=n{
+return false
+}
+built=true
+}
+KoNo=>return false
+}
+}
+built
+}
+}
+}
+// Replace the `Array.at` at position `k` of block `b` by a switch over the index: block `b` ends in it, one block per element
+// jumps to the second half (whose parameter is the result), and any other index fails as `Array.at` does.
+fn expand_at(mut f:sir.Func,b:Int,k:Int){
+let v=f.blocks[b].insts[k]
+var a=0
+var i=0
+match inst_of(f,v){
+some(IBuiltin(_,xs))=>{
+a=xs[0]
+i=xs[1]
+}
+_=>return
+}
+let n=match types.array_of(f.values[a].ty){
+some(ar)=>ar.1
+none=>0
+}
+let at=f.values[v].at
+let elem=f.values[v].ty
+let tail=f.new_block()
+var rest:List[Int]=[]
+var head:List[Int]=[]
+let old=f.blocks[b].insts
+for j in 0..old.len(){
+if j<k{
+head.push(old[j])
+}else if j>k{
+rest.push(old[j])
+}
+}
+f.blocks[b].insts=head
+let term=f.blocks[b].term
+f.blocks[tail].insts=rest
+f.blocks[tail].term=term
+f.blocks[tail].params=[v]
+f.values[v].def=sir.ValueDef.DParam(tail,0)
+var arms:List[(Int,Int)]=[]
+for j in 0..n{
+let ab=f.new_block()
+let g=f.push(ab,sir.Inst.ITupleGet(a,j),elem)
+f.values[g].at=at
+f.blocks[ab].term=some(sir.Term.TJump(tail,[g]))
+arms.push((j,ab))
+}
+let fail=f.new_block()
+let c=f.push(fail,sir.Inst.IConst(sir.Const.KInt(n)),types.Ty.TInt(types.IntTy.I64))
+f.values[c].at=at
+let o=f.push(fail,sir.Inst.IBuiltin("Array.oob",[i,c]),types.Ty.TUnit)
+f.values[o].at=at
+f.blocks[fail].term=some(sir.Term.TTrap("panic",at))
+f.blocks[b].term=some(sir.Term.TSwitch(i,arms,fail))
+}
+fn array_expand(mut f:sir.Func)->Bool{
+var found=false
+for blk in f.blocks{
+for v in blk.insts{
+match inst_of(f,v){
+some(IBuiltin(n,_))=>{
+if n=="Array.at"{
+found=true
+}
+}
+_=>{}
+}
+}
+}
+if not found{
+return false
+}
+let nb=f.blocks.len()
+var incoming:List[List[List[Int]]]=[]
+for b in 0..nb{
+var per:List[List[Int]]=[]
+for _p in f.blocks[b].params{
+per.push([])
+}
+incoming.push(per)
+}
+for b in 0..nb{
+match f.blocks[b].term{
+some(t)=>{
+for e in edges(t){
+for i in 0..e.1.len(){
+incoming[e.0][i].push(e.1[i])
+}
+}
+}
+none=>{}
+}
+}
+// An array that is built outside the loop that reads it (a table of constants) stays an object read once built: a load
+// beats a switch whose index is not predictable.
+var inside=loop_blocks(f)
+var def_in:List[Bool]=[]
+for _v in 0..f.values.len(){
+def_in.push(false)
+}
+for b in 0..nb{
+for v in f.blocks[b].insts{
+def_in.set(v,inside[b])
+}
+}
+var changed=false
+var b=0
+while b<f.blocks.len(){
+var k=0
+while k<f.blocks[b].insts.len(){
+let v=f.blocks[b].insts[k]
+match inst_of(f,v){
+some(IBuiltin(name,xs))=>{
+if name=="Array.at"and xs.len()==2{
+var hoisted=false
+match f.values[xs[0]].def{
+DInst(_)=>hoisted=inside[b]and xs[0]<def_in.len()and not def_in[xs[0]]
+DParam(_,_)=>{}
+}
+if not hoisted and array_splits(f,xs[0],xs[1],incoming){
+expand_at(mut f,b,k)
+while inside.len()<f.blocks.len(){
+inside.push(inside[b])
+}
+changed=true
+break
+}
+}
+}
+_=>{}
+}
+k+=1
+}
+b+=1
+}
+changed
 }
 // ---------------------------------------------------------------------------------- sroa
 @derive(Eq)
