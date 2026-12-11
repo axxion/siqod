@@ -119,11 +119,20 @@ fn a_whole_element_read_is_an_allocation_for_noalloc_with_flat_lists() {
     let dir = common::program("noalloc.sq", &src);
     let exe = dir.join(if cfg!(windows) { "p.exe" } else { "p.out" });
     let exe_s = exe.to_string_lossy().into_owned();
-    let plain = common::siq_in(&dir, &["build", "noalloc.sq", "-o", &exe_s]);
-    assert_eq!(plain.status, 0, "{}", plain.stderr);
-    let flat = common::siq_in(&dir, &["build", "noalloc.sq", "-o", &exe_s, "--flat-lists"]);
-    assert_ne!(flat.status, 0, "the flat build must refuse it");
-    assert!(flat.stderr.contains("E0511") && flat.stderr.contains("whole element"), "{}", flat.stderr);
+    // (With `SIQ_FLAT_LISTS=1` in the environment every build is a flat one, so there is no plain build to look at.)
+    if std::env::var("SIQ_FLAT_LISTS").as_deref() != Ok("1") {
+        let plain = common::siq_in(&dir, &["build", "noalloc.sq", "-o", &exe_s]);
+        assert_eq!(plain.status, 0, "{}", plain.stderr);
+    }
+    // The proof is of the program: with every pass and with none (`--no-opt` keeps the whole `index` of `xs[0].x`, which is not a finding).
+    for flags in [vec!["--flat-lists"], vec!["--flat-lists", "--no-opt"]] {
+        let mut args = vec!["build", "noalloc.sq", "-o", exe_s.as_str()];
+        args.extend_from_slice(&flags);
+        let flat = common::siq_in(&dir, &args);
+        assert_ne!(flat.status, 0, "{flags:?}: the flat build must refuse it");
+        assert!(flat.stderr.contains("E0511") && flat.stderr.contains("whole element"), "{flags:?}: {}", flat.stderr);
+        assert!(flat.stderr.contains("in `whole`") && !flat.stderr.contains("in `first_x`"), "{flags:?}: {}", flat.stderr);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

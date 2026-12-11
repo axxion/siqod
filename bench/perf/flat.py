@@ -5,7 +5,8 @@
 Workloads in `flat/` (and `float/nbody`): `<name>.sq` is the program as a user writes it (a `List` of structs, one heap
 object per element), `<name>_flat.sq` is the same program written by hand on `Buf`s (the upper bound of a flat
 layout, not what a compiler would generate), `<name>.rs` is the Rust twin (`rustc -O`). All must print the same
-line (`particles` also has `<name>_ptr.sq`, the same slots through a `Ptr`, the machine bound). The systems are run interleaved (A B C A B C ...), N rounds (default 9); the table has the minimum and
+line (`particles` also has `<name>_ptr.sq`, the same slots through a `Ptr`, the machine bound). `lists` is `<name>.sq` built with the internal
+`--flat-lists` (9.20 S1b): the same program as `boxed`, the rows of the list stored in the list. The systems are run interleaved (A B C A B C ...), N rounds (default 9); the table has the minimum and
 the median of the wall time in milliseconds and the peak working set in MiB (Windows only), then the ratios
 of the minima to Rust.
 """
@@ -71,7 +72,7 @@ failed = False
 for name in names:
     src = os.path.join(HERE, "float" if name == "nbody" else "flat")
     progs = {}
-    for label, f, kind in (("boxed", name + ".sq", "siq"), ("flat", name + "_flat.sq", "siq"), ("ptr", name + "_ptr.sq", "siq"), ("rust", name + ".rs", "rs")):
+    for label, f, kind in (("boxed", name + ".sq", "siq"), ("lists", name + ".sq", "siq-flat"), ("flat", name + "_flat.sq", "siq"), ("ptr", name + "_ptr.sq", "siq"), ("rust", name + ".rs", "rs")):
         path = os.path.join(src, f)
         if name == "nbody" and label == "flat":
             path = os.path.join(FL, "nbody_flat.sq")
@@ -80,6 +81,8 @@ for name in names:
         exe = os.path.join(work, name + "_" + label + ext)
         if kind == "siq":
             cmd = [siq, "build", path, "-o", exe]
+        elif kind == "siq-flat":
+            cmd = [siq, "build", path, "-o", exe, "--flat-lists"]
         elif shutil.which("rustc"):
             cmd = ["rustc", "-O", "-C", "opt-level=3", "-o", exe, path]
         else:
