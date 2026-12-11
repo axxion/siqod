@@ -18,6 +18,8 @@ gaps:List[Int]
 prev:Int
 base_cpus:List[Int]
 base_gaps:List[Int]
+gpus:List[Int]
+base_gpus:List[Int]
 pend:List[vulkan.Pending[vulkan.Buffer]]
 made:Int
 calls:List[Int]
@@ -48,7 +50,7 @@ io.print("{name}: {n} frames, mean {ms(total/n/1000)} ms, median {ms(s[n/2]/1000
 s[n-1]
 }
 /// Opens the window's device and runs the comparison; the caller made the window.
-pub fn run(d:vulkan.Device,dir:Str,mb:Int,frames:Int,budget_kb:Int,chunk_kb:Int,reserve:Bool)!io!gpu!fs!ui!time{
+pub fn run(d:vulkan.Device,dir:Str,mb:Int,frames:Int,budget_kb:Int,chunk_kb:Int,reserve:Bool,fallback:Bool)!io!gpu!fs!ui!time{
 io.print("device: {d.describe()}")
 io.print("transfer family {d.transfer_family} (graphics {d.queue_family}), granularity {d.transfer_granularity}, transfers use the transfer queue: {d.transfer_queue_used()}")
 if budget_kb>0{
@@ -57,6 +59,10 @@ d.set_transfer_budget(budget_kb*1024)
 if chunk_kb>0{
 d.set_transfer_chunk(chunk_kb*1024)
 }
+if fallback{
+d.simulate_no_transfer_queue(true)
+}
+d.set_timing(true)
 let size=window.client_size()
 let sc=d.create_swapchain(size.0,size.1,false).unwrap()
 let scene=cube.make_scene(d,dir,some(sc)).unwrap()
@@ -72,7 +78,7 @@ datas.push(pattern(PART,i))
 }
 let t0=time.now()
 let z=d.create_image(sc.size().0,sc.size().1,gpu.Format.Depth32F).unwrap()
-let st=Shared.new(Run{phase:0,n:0,cpus:[],gaps:[],prev:0,base_cpus:[],base_gaps:[],pend:[],made:0,calls:[],landed_at:0,depth:z})
+let st=Shared.new(Run{phase:0,n:0,cpus:[],gaps:[],prev:0,base_cpus:[],base_gaps:[],gpus:[],base_gpus:[],pend:[],made:0,calls:[],landed_at:0,depth:z})
 let code=window.frame_loop(|_dt|{
 var r=st.get()
 let now0=time.now().since(t0).nanos()
@@ -83,7 +89,7 @@ r.phase=9
 }
 ok(none)=>{}
 ok(some(fr))=>{
-let a=time.now().since(t0).nanos()
+let a=now0
 let angle=r.n.to[F32]()*0.0872665
 d.write_host(scene.ubs[fr.slot],0,cube.frame_words(angle,fr.width.to[F32]()/fr.height.to[F32]())).unwrap()
 // Phase 1: one upload is started a frame (its call is part of the frame's time), after the first frames of the phase.
@@ -93,17 +99,20 @@ r.pend.push(d.upload_async(datas[r.made],gpu.STORAGE|gpu.COPY_SRC).unwrap())
 r.calls.push(time.now().since(t0).nanos()-c0)
 r.made+=1
 }
-let _sh=d.end_frame(sc,fr,cube.clear_color(),some(r.depth),[cube.draw_of(scene,fr.slot,true)],false).unwrap()
+let sh=d.end_frame_labelled(sc,fr,cube.clear_color(),some(r.depth),[("cube",[cube.draw_of(scene,fr.slot,true)])],false).unwrap()
 let b=time.now().since(t0).nanos()
 r.n+=1
 if r.n>WARM{
 r.cpus.push(b-a)
+r.gpus.push((sh.gpu_ms*1000000.0).to[Int]())
 r.gaps.push(now0-r.prev)
 }
 r.prev=now0
 if r.phase==0 and r.cpus.len()>=frames{
 r.base_cpus=r.cpus
 r.base_gaps=r.gaps
+r.base_gpus=r.gpus
+r.gpus=[]
 r.cpus=[]
 r.gaps=[]
 r.phase=1
@@ -126,6 +135,8 @@ let b1=stats("without an upload, time in the frame call",r.base_cpus)
 let b2=stats("without an upload, time between frames  ",r.base_gaps)
 let u1=stats("with the upload,    time in the frame call",r.cpus)
 let u2=stats("with the upload,    time between frames  ",r.gaps)
+let _g1=stats("without an upload, GPU time of the pass       ",r.base_gpus)
+let _g2=stats("with the upload,    GPU time of the pass       ",r.gpus)
 io.print("the upload took {r.landed_at} frames; slowest frame call {ms((u1-b1)/1000)} ms longer than without, slowest gap {ms((u2-b2)/1000)} ms longer")
 var cmax=0
 for c in r.calls{
@@ -153,7 +164,7 @@ var bad=0
 for i in 0..parts{
 let buf=r.pend[i].take().unwrap()
 let back=d.read_buffer(buf).unwrap()
-if back.len()!=PART or back.slice(0,4096)!=datas[i].slice(0,4096) or back.slice(PART-4096,PART)!=datas[i].slice(PART-4096,PART) or back.slice(PART/2,PART/2+4096)!=datas[i].slice(PART/2,PART/2+4096){
+if back!=datas[i]{
 bad+=1
 }
 d.destroy_buffer(buf)
