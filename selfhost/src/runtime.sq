@@ -529,8 +529,9 @@ a.call(rt.free)
 a.bind(done)
 }
 // ------------------------------------------------------------ Windows
-// Copy `len` bytes from `src` to `dst`; all three registers are advanced. Clobbers rax.
-fn copy_bytes(mut a:x64.Asm,dst:Int,src:Int,len:Int){
+// Copy `len` bytes from `src` to `dst`, one byte per turn; all three registers are advanced. Clobbers rax. Correct for
+// regions that overlap with `dst` below `src` (and for the console and UART copies, which stay as they were).
+fn copy_bytes_slow(mut a:x64.Asm,dst:Int,src:Int,len:Int){
 let top=a.new_label()
 let done=a.new_label()
 a.bind(top)
@@ -542,6 +543,68 @@ a.alu_ri(x64.ALU_ADD,B64,src,1)
 a.alu_ri(x64.ALU_ADD,B64,dst,1)
 a.alu_ri(x64.ALU_SUB,B64,len,1)
 a.jmp(top)
+a.bind(done)
+}
+// Copy `len` bytes from `src` to `dst` (9.56): 8 bytes per step, then the last word again overlapping the end (8 bytes
+// and more), two 4-byte words overlapping (4 to 7) or single bytes (up to 3); all three registers are advanced, as
+// for `copy_bytes_slow`. Clobbers rax. The two regions must not overlap (a fresh object, or the end of an object
+// that is grown): the overlapping last word reads bytes the steps before wrote when they do. RISC-V keeps the byte
+// loop (a misaligned word access may trap there).
+fn copy_bytes(mut a:x64.Asm,dst:Int,src:Int,len:Int){
+if a.rv{
+copy_bytes_slow(mut a,dst,src,len)
+return
+}
+let words=a.new_label()
+let small=a.new_label()
+let bytes=a.new_label()
+let rest=a.new_label()
+let done=a.new_label()
+a.alu_ri(x64.ALU_CMP,B64,len,8)
+a.jcc(x64.CC_B,small)
+a.bind(words)
+a.load(B64,RAX,x64.mem_base(src,0))
+a.store(B64,x64.mem_base(dst,0),RAX)
+a.alu_ri(x64.ALU_ADD,B64,src,8)
+a.alu_ri(x64.ALU_ADD,B64,dst,8)
+a.alu_ri(x64.ALU_SUB,B64,len,8)
+a.alu_ri(x64.ALU_CMP,B64,len,8)
+a.jcc(x64.CC_AE,words)
+// 1 to 7 bytes are left and at least 8 were copied before them: the last 8 bytes again.
+a.test_rr(B64,len,len)
+a.jcc(x64.CC_E,done)
+a.alu_ri(x64.ALU_SUB,B64,src,8)
+a.alu_rr(x64.ALU_ADD,B64,src,len)
+a.alu_ri(x64.ALU_SUB,B64,dst,8)
+a.alu_rr(x64.ALU_ADD,B64,dst,len)
+a.load(B64,RAX,x64.mem_base(src,0))
+a.store(B64,x64.mem_base(dst,0),RAX)
+a.alu_ri(x64.ALU_ADD,B64,src,8)
+a.alu_ri(x64.ALU_ADD,B64,dst,8)
+a.mov_ri(len,0)
+a.jmp(done)
+// Fewer than 8 bytes in all.
+a.bind(small)
+a.alu_ri(x64.ALU_CMP,B64,len,4)
+a.jcc(x64.CC_B,bytes)
+a.load(B32,RAX,x64.mem_base(src,0))
+a.store(B32,x64.mem_base(dst,0),RAX)
+a.load(B32,RAX,x64.mem_indexed(src,len,1,-4))
+a.store(B32,x64.mem_indexed(dst,len,1,-4),RAX)
+a.alu_rr(x64.ALU_ADD,B64,src,len)
+a.alu_rr(x64.ALU_ADD,B64,dst,len)
+a.mov_ri(len,0)
+a.jmp(done)
+a.bind(bytes)
+a.bind(rest)
+a.test_rr(B64,len,len)
+a.jcc(x64.CC_E,done)
+a.load(B8,RAX,x64.mem_base(src,0))
+a.store(B8,x64.mem_base(dst,0),RAX)
+a.alu_ri(x64.ALU_ADD,B64,src,1)
+a.alu_ri(x64.ALU_ADD,B64,dst,1)
+a.alu_ri(x64.ALU_SUB,B64,len,1)
+a.jmp(rest)
 a.bind(done)
 }
 // Emit the helpers. Each is entered with rsp 8 mod 16 and keeps its calls aligned.
@@ -916,7 +979,7 @@ a.alu_ri(x64.ALU_ADD,B64,RDI,8)
 a.alu_ri(x64.ALU_SUB,B64,R8,8)
 a.jmp(words)
 a.bind(tail)
-copy_bytes(mut a,RDI,RDX,R8)
+copy_bytes_slow(mut a,RDI,RDX,R8)
 a.jmp(done)
 a.bind(back)
 a.bind(btop)
@@ -1396,19 +1459,51 @@ a.bind(done)
 a.alu_ri(x64.ALU_ADD,B64,RSP,24)
 a.ret()
 }
-// Same length and same bytes.
+// Same length and same bytes (9.56): at once when both are one object, 8 bytes per step, then the 4 to 7 bytes that
+// are left as two overlapping 4-byte words and the last 3 as bytes. RISC-V compares bytes (a misaligned word access may
+// trap there).
 fn emit_str_eq(mut a:x64.Asm,at:Int){
 a.align(16,0xCC)
 a.bind(at)
 let no=a.new_label()
 let yes=a.new_label()
 let top=a.new_label()
+a.alu_rr(x64.ALU_CMP,B64,RDI,RSI)
+a.jcc(x64.CC_E,yes)
 a.load(B64,RCX,x64.mem_base(RDI,8))
 a.load(B64,RDX,x64.mem_base(RSI,8))
 a.alu_rr(x64.ALU_CMP,B64,RCX,RDX)
 a.jcc(x64.CC_NE,no)
 a.alu_ri(x64.ALU_ADD,B64,RDI,16)
 a.alu_ri(x64.ALU_ADD,B64,RSI,16)
+if not a.rv{
+let words=a.new_label()
+let tail=a.new_label()
+a.alu_ri(x64.ALU_CMP,B64,RCX,8)
+a.jcc(x64.CC_B,tail)
+a.bind(words)
+a.load(B64,RAX,x64.mem_base(RDI,0))
+a.load(B64,RDX,x64.mem_base(RSI,0))
+a.alu_rr(x64.ALU_CMP,B64,RAX,RDX)
+a.jcc(x64.CC_NE,no)
+a.alu_ri(x64.ALU_ADD,B64,RDI,8)
+a.alu_ri(x64.ALU_ADD,B64,RSI,8)
+a.alu_ri(x64.ALU_SUB,B64,RCX,8)
+a.alu_ri(x64.ALU_CMP,B64,RCX,8)
+a.jcc(x64.CC_AE,words)
+a.bind(tail)
+a.alu_ri(x64.ALU_CMP,B64,RCX,4)
+a.jcc(x64.CC_B,top)
+a.load(B32,RAX,x64.mem_base(RDI,0))
+a.load(B32,RDX,x64.mem_base(RSI,0))
+a.alu_rr(x64.ALU_CMP,B64,RAX,RDX)
+a.jcc(x64.CC_NE,no)
+a.load(B32,RAX,x64.mem_indexed(RDI,RCX,1,-4))
+a.load(B32,RDX,x64.mem_indexed(RSI,RCX,1,-4))
+a.alu_rr(x64.ALU_CMP,B64,RAX,RDX)
+a.jcc(x64.CC_NE,no)
+a.jmp(yes)
+}
 a.bind(top)
 a.test_rr(B64,RCX,RCX)
 a.jcc(x64.CC_E,yes)
@@ -1941,6 +2036,9 @@ let greater=a.new_label()
 let equal=a.new_label()
 let top3=a.new_label()
 let shorter=a.new_label()
+// One object: equal at once (9.56).
+a.alu_rr(x64.ALU_CMP,B64,RDI,RSI)
+a.jcc(x64.CC_E,equal)
 a.load(B64,RCX,x64.mem_base(RDI,8))
 a.load(B64,RDX,x64.mem_base(RSI,8))
 a.mov_rr(B64,R8,RCX)
@@ -1950,6 +2048,21 @@ a.mov_rr(B64,R8,RDX)
 a.bind(shorter)
 a.alu_ri(x64.ALU_ADD,B64,RDI,16)
 a.alu_ri(x64.ALU_ADD,B64,RSI,16)
+if not a.rv{
+// Words that are equal are passed 8 bytes at a time; the first word that differs (or the last 7 bytes) is left to the byte loop below.
+let words=a.new_label()
+a.bind(words)
+a.alu_ri(x64.ALU_CMP,B64,R8,8)
+a.jcc(x64.CC_B,top3)
+a.load(B64,RAX,x64.mem_base(RDI,0))
+a.load(B64,R9,x64.mem_base(RSI,0))
+a.alu_rr(x64.ALU_CMP,B64,RAX,R9)
+a.jcc(x64.CC_NE,top3)
+a.alu_ri(x64.ALU_ADD,B64,RDI,8)
+a.alu_ri(x64.ALU_ADD,B64,RSI,8)
+a.alu_ri(x64.ALU_SUB,B64,R8,8)
+a.jmp(words)
+}
 a.bind(top3)
 let tail=a.new_label()
 a.test_rr(B64,R8,R8)
@@ -2815,7 +2928,7 @@ a.lea(RDI,x64.mem_data(console+8))
 a.alu_rr(x64.ALU_ADD,B64,RDI,RDX)
 a.alu_rr(x64.ALU_ADD,B64,RDX,RCX)
 a.store(B64,x64.mem_data(console),RDX)
-copy_bytes(mut a,RDI,RSI,RCX)
+copy_bytes_slow(mut a,RDI,RSI,RCX)
 }
 // The bytes of the string object at `ptr` to the UART, each once the transmitter can take it. Keeps rbx, rbp, r12-r15.
 fn uart_write(mut a:x64.Asm,ptr:Int){

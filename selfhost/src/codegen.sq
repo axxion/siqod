@@ -721,6 +721,28 @@ none
 fn cell_op(name:Str)->Bool{
 ["Shared.new","Shared.sys_take","Shared.sys_put","Shared.sys_out","Atomic.new","Atomic.load","Atomic.store","Atomic.swap","Atomic.compare_exchange","Atomic.add"].contains(name)
 }
+// Which operand of an `eq` of two texts is a literal of 1 to 16 bytes (the other one is then compared in line, 9.56): 0 or 1, else -1.
+fn literal_operand(f:sir.Func,args:List[Int])->Int{
+if args.len()!=2{
+return -1
+}
+for k in 0..2{
+match f.values[args[k]].def{
+DInst(IConst(KStr(t)))=>{
+if t.byte_len()<=16{
+match f.values[args[1-k]].def{
+DInst(IConst(KStr(_)))=>{
+return -1
+}
+_=>return k
+}
+}
+}
+_=>{}
+}
+}
+-1
+}
 fn builtin_kind(cx:tyctx.Cx,f:sir.Func,name:Str,args:List[Int])->Int{
 if cell_op(name)or name=="Buf.store16"or vstore_op(name){
 return 2
@@ -2662,6 +2684,57 @@ LocReg(_)=>{}
 }
 fn mem(self,slot:Int)->x64.Mem{
 x64.mem_base(RBP,-8*(self.saved.len()+1+slot))
+}
+// The text of the literal `x` (the value must be one: see `literal_operand`).
+fn literal_text(self,x:Int)->Str{
+match self.f.values[x].def{
+DInst(IConst(KStr(t)))=>t
+_=>""
+}
+}
+// `x == literal` in line (9.56), x86-64 and AArch64: `RAX` is 1 when the text of `x` is `text` (at most 16 bytes), else 0.
+// Uses rax, rcx and rdx only.
+fn eq_literal(mut self,x:Int,text:Str){
+let n=text.byte_len()
+let p=self.src(x,RCX)
+let no=self.a.new_label()
+let done=self.a.new_label()
+self.a.load(B64,RAX,x64.mem_base(p,8))
+self.a.alu_ri(x64.ALU_CMP,B64,RAX,n)
+self.a.jcc(x64.CC_NE,no)
+if n>=8{
+self.cmp_word(p,16,text,0,8,no)
+if n>8{
+self.cmp_word(p,16+n-8,text,n-8,8,no)
+}
+}else if n>=4{
+self.cmp_word(p,16,text,0,4,no)
+if n>4{
+self.cmp_word(p,16+n-4,text,n-4,4,no)
+}
+}else{
+for i in 0..n{
+self.a.load(B8,RAX,x64.mem_base(p,16+i))
+self.a.alu_ri(x64.ALU_CMP,B64,RAX,text.byte_at(i))
+self.a.jcc(x64.CC_NE,no)
+}
+}
+self.a.mov_ri(RAX,1)
+self.a.jmp(done)
+self.a.bind(no)
+self.a.mov_ri(RAX,0)
+self.a.bind(done)
+}
+// Jump to `no` unless the `w` (4 or 8) bytes at `disp` in the object `p` are the bytes of `text` from `at`.
+fn cmp_word(mut self,p:Int,disp:Int,text:Str,at:Int,w:Int,no:Int){
+var word=0
+for i in 0..w{
+word=word|(text.byte_at(at+i)<<(8*i))
+}
+self.a.load(if w==8{B64}else{B32},RAX,x64.mem_base(p,disp))
+self.a.mov_ri(RDX,word)
+self.a.alu_rr(x64.ALU_CMP,B64,RAX,RDX)
+self.a.jcc(x64.CC_NE,no)
 }
 fn string_label(mut self,s:Str)->Int{
 runtime.str_label(mut self.a,mut self.st,s)
@@ -6903,7 +6976,13 @@ if is_list_ty(self.f.ty(args[0])){
 let strings=if self.elem_ty(args[0])==types.Ty.TStr{1}else{0}
 self.call_rt_imm(h.list_eq,slice(args,0,2),strings)
 }else{
+let k=literal_operand(self.f,args)
+if k>=0 and not self.a.rv{
+// A text of up to 16 bytes against a literal (9.56): the length, then the bytes as immediate words, in line.
+self.eq_literal(args[1-k],self.literal_text(args[k]))
+}else{
 self.call_rt(h.str_eq,slice(args,0,2))
+}
 }
 self.store(v,RAX)
 }
