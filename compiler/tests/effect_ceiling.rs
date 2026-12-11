@@ -288,3 +288,75 @@ fn a_package_is_held_to_the_ceiling_through_its_modules_tests_and_dependencies()
     assert_eq!(out.status, 2, "{}{}", out.stdout, out.stderr);
     assert!(out.stderr.starts_with("refused (effects)") && out.stdout.is_empty(), "{}{}", out.stdout, out.stderr);
 }
+
+/// Waits until `path` exists (at most `secs`); false when it does not.
+fn appears(path: &Path, secs: u64) -> bool {
+    for _ in 0..secs * 20 {
+        if path.exists() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
+}
+
+/// 9.368: one read of the sources between the check and the run. The check infers the effects from the files and the command compiles them again; a file that
+/// changes in between (another process of the same user) must not run unchecked: the command ends with `refused (changed)` and status 2, and nothing of the
+/// program runs. `SIQ_TEST_GAP=FILE` is the test aid that makes a gap: the process writes FILE after the check and waits for `FILE.go`.
+#[test]
+fn a_source_changed_between_the_check_and_the_run_is_refused() {
+    for (what, args, prog) in [
+        ("run", vec!["run", "prog.sq", "--ceiling", "stdio"], "fn main() {
+    print(\"OLD\")
+}
+"),
+        ("test", vec!["test", "prog.sq", "--ceiling", "stdio"], "test \"t\" {
+    print(\"OLD\")
+    assert 1 == 1
+}
+"),
+    ] {
+        let dir = common::scratch("ceiling-gap");
+        let file = dir.join("prog.sq");
+        std::fs::write(&file, prog).unwrap();
+        let gap = dir.join("gap.mark");
+        let mut cmd = std::process::Command::new(common::siq());
+        cmd.current_dir(&dir).args(&args).env("SIQ_TEST_GAP", &gap).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        let child = cmd.spawn().unwrap();
+        assert!(appears(&gap, 120), "{what}: the check did not finish");
+        // Over the ceiling (`fs`), written after it was checked.
+        let changed = if what == "run" { "fn main() {
+    print(fs.exists(\"prog.sq\"))
+    print(\"NEW\")
+}
+" } else { "test \"t\" {
+    print(\"NEW\")
+    assert fs.exists(\"prog.sq\")
+}
+" };
+        std::fs::write(&file, changed).unwrap();
+        std::fs::write(dir.join("gap.mark.go"), "go").unwrap();
+        let out = child.wait_with_output().unwrap();
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string());
+        assert_eq!(out.status.code(), Some(2), "{what}: {stdout}{stderr}");
+        assert!(stderr.starts_with("refused (changed)"), "{what}: {stderr}");
+        assert!(!stdout.contains("NEW") && !stdout.contains("OLD"), "{what}: the program ran:
+{stdout}");
+    }
+    // A program that does not change prints what it printed.
+    let dir = common::scratch("ceiling-gap-same");
+    let file = write(&dir, "prog.sq", "fn main() {
+    print(\"SAME\")
+}
+");
+    let gap = dir.join("gap.mark");
+    let mut cmd = std::process::Command::new(common::siq());
+    cmd.current_dir(&dir).args(["run", file.to_str().unwrap(), "--ceiling", "stdio"]).env("SIQ_TEST_GAP", &gap).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let child = cmd.spawn().unwrap();
+    assert!(appears(&gap, 120));
+    std::fs::write(dir.join("gap.mark.go"), "go").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "SAME
+");
+}
