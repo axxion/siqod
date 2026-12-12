@@ -108,6 +108,17 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
         assert!(out.lines().filter(|l| l.starts_with("layers async ") && l.contains("Rgba8 array of 16 layers x 2 levels in one transfer: levels read back equal true, drawn 0 bytes differ from the reference, one layer rewritten alone true")).count() == 2, "layers async arrays missing: {out}");
         assert!(out.lines().any(|l| l == "layers refusals: VK088 VK088 VK087 VK087 VK087 VK087 VK087 VK088 VK088 VK088 VK053 VK087 VK087 VK088 VK088 VK087 VK087 VK087"), "layers refusals missing: {out}");
         assert!(out.lines().any(|l| l == "layers ok"), "layers missing: {out}");
+        // C53: a range of a buffer written (`write_range`, in pieces, `write_range_async`) and copied (`copy_buffer`) on the card (`ranges.sq`): the middle megabyte of a 64 MiB storage buffer, drawn (64 probes, 8 before the
+        // range, 48 inside, 8 after) and read back whole, equal to `gpu.soft`'s picture and to the CPU's, the rest of the buffer unchanged, the refusals, the background write.
+        assert!(out.lines().any(|l| l.starts_with("ranges: the middle 1 MiB of a 64 MiB buffer written whole, ") && l.contains("(0 bytes differ between the soft ways)") && l.ends_with("64 of 64 megabytes of the buffer as they must be on both")), "ranges missing: {out}");
+        assert!(out.lines().any(|l| l.starts_with("ranges: 1 MiB into a 64 MiB buffer, best of 8: write_range ")), "ranges timing missing: {out}");
+        assert!(out.lines().any(|l| l == "ranges ok"), "ranges ok missing: {out}");
+        // C47: culling on the card and an indirect draw (`cull.sq`): the counter of the compaction is the instance count of the draw, the picture equals `gpu.soft`'s and the plain draw of the CPU's list, the counts are
+        // clamped to their caps, and 2,000,000 instances (a tenth visible) run a whole frame with no read-back.
+        assert!(out.lines().any(|l| l.starts_with("cull scene: 3000 instances, 672 visible: counter 672 equal to the CPU's, the picture of the indirect draw 0 bytes from gpu.soft's and 0 from the plain draw of the list")), "cull scene missing: {out}");
+        assert!(out.lines().any(|l| l.starts_with("cull clamps: 8 cases ")), "cull clamps missing: {out}");
+        assert!(out.lines().any(|l| l.starts_with("cull 2M: 2000000 instances, 199712 visible (9 percent), counter on the card 199712;") && l.ends_with("0 bytes differ from the plain draw of the CPU's list")), "cull 2M missing: {out}");
+        assert!(out.lines().any(|l| l == "cull ok"), "cull missing: {out}");
         // C37: patterned bytes written to and read from images and buffers come back exact at awkward sizes, an image never written reads as zeros, and 2 MiB each way takes milliseconds (`transfer.sq`).
         assert!(out.lines().any(|l| l.starts_with("transfer 960x540 (2073600 bytes), best of 8: write_image ")), "transfer timing missing: {out}");
         assert!(out.lines().any(|l| l == "transfer ok"), "transfer missing: {out}");

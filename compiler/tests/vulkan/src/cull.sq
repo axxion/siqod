@@ -1,0 +1,558 @@
+// Culling on the card and an indirect draw (C47): a compute stage tests each instance against a window, compacts the visible ones into a list with an atomic counter that is the instance count of a draw command
+// (`args` word 1), and `d.render_indirect` draws that many instances with no read-back to the host: `gpu.soft` runs the same stage and `draw_indirect` reads the same words when the pass runs.
+// The scene is order free on purpose: each instance is a quad of its own depth (the less the id, the nearer), so what a pixel shows does not depend on the order the invocations got their slots (a device
+// gives them in any order, `gpu.soft` in the order of their ids). Checked: the picture of the card against `gpu.soft` and against a plain draw of the list the CPU made, the counter against the CPU's count, the
+// list (sorted) against the CPU's, the clamps (a count above the cap, a count of 2^31 and more, a vertex count above its cap, a slot that does not fit the list), the refusals of `create_indirect`, and 2,000,000
+// instances of which a tenth are visible: the whole frame (the counter reset, the culling pass, the indirect draw) with no read-back, compared with the plain draw of the CPU's list.
+use std.fs
+use std.hash
+use std.io
+use std.time
+use std.vulkan
+use pkg.clampsrc
+// The parameters of the culling stage (std140): the window `x0 y0 x1 y1` at bytes 0 to 12, the instance count `n` at 16, the capacity of the list `cap` at 20.
+struct CullP{
+x0:F32
+y0:F32
+x1:F32
+y1:F32
+n:Int
+cap:Int
+}
+// One instance (std430, 16 bytes): where it is, its depth and a number that tints it.
+struct Inst{
+c:gpu.Vec4
+}
+struct CIn{
+@builtin(global_invocation_id)gid:(Int,Int,Int)
+}
+struct VIn{
+@builtin(vertex_index)vid:Int
+@builtin(instance_index)iid:Int
+}
+struct VOut{
+@builtin(position)pos:gpu.Vec4
+@location(0)color:gpu.Vec4
+}
+struct FIn{
+@location(0)color:gpu.Vec4
+}
+struct FOut{
+@location(0)color:gpu.Vec4
+}
+/// The culling stage: instance `k` is visible when its place is inside the window; a visible one takes the next slot of `vis` (`atomic_add` on the instance count word of `args`, which the host set to `[4, 0, 0, 0]`) and
+/// writes its id there, unless the slot is past the capacity (the counter still counts it: the draw is clamped to the capacity).
+@shader(compute,64,1,1)
+fn cull_cs(i:CIn,@group(0)@binding(0)u:gpu.Uniform[CullP],@group(0)@binding(1)inst:gpu.Storage[Inst],@group(0)@binding(2)mut args:gpu.Storage[Int],@group(0)@binding(3)mut vis:gpu.Storage[Int]){
+let k=i.gid.0
+if k<u.value.n{
+let c=inst.items[k].c
+if c.x>=u.value.x0 and c.x<=u.value.x1 and c.y>=u.value.y0 and c.y<=u.value.y1{
+let slot=args.atomic_add(1,1)
+if slot<u.value.cap{
+vis.items[slot]=k
+}
+}
+}
+}
+/// The vertex stage of the draw: the instance `iid` of the draw is the visible instance `vis[iid]`; a quad (4 vertices of a strip) of half the size `inst.c.w` around its place, at its depth, tinted by its id.
+@shader(vertex)
+fn cull_vs(i:VIn,@group(0)@binding(0)inst:gpu.Storage[Inst],@group(0)@binding(1)vis:gpu.Storage[Int])->VOut{
+let k=vis.items[i.iid]
+let c=inst.items[k].c
+var qx:F32=1.0
+var qy:F32=1.0
+if i.vid%2==0{
+qx=-1.0
+}
+if i.vid<2{
+qy=-1.0
+}
+VOut{pos:gpu.v4(c.x+qx*c.w,c.y+qy*c.w,c.z,1.0),color:gpu.v4(((k*7)%251).to[F32]()/250.0,((k*13)%251).to[F32]()/250.0,((k*29)%251).to[F32]()/250.0,1.0)}
+}
+@shader(fragment)
+fn cull_fs(f:FIn)->FOut{
+FOut{color:f.color}
+}
+fn compute_layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.UniformBlock},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:3,kind:gpu.BindKind.Storage}]
+}
+fn draw_layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Storage}]
+}
+fn clear_colour()->gpu.Vec4{
+gpu.v4(0.1,0.1,0.2,1.0)
+}
+/// The instances of a grid of `w` by `h`: the place of the centre of each cell in the square from -1 to 1, the depth `0.1 + 0.8 k / n` (distinct, the less the id the nearer), the half size of its quad (1.5 cells of the shorter side).
+fn instances(w:Int,h:Int)->Bytes{
+let n=w*h
+let size=3.0/(if w<h{w}else{h}).to[F32]()
+let b:Buf[U8]=Buf.new(n*16)
+for k in 0..n{
+let vals=[-1.0+2.0*((k%w).to[F32]()+0.5)/w.to[F32](),-1.0+2.0*((k/w).to[F32]()+0.5)/h.to[F32](),0.1+0.8*k.to[F32]()/n.to[F32](),size]
+for j in 0..4{
+let bits=vals[j].bits()&4294967295
+let o=k*16+j*4
+b[o]=(bits&255).to[U8]()
+b[o+1]=((bits>>8)&255).to[U8]()
+b[o+2]=((bits>>16)&255).to[U8]()
+b[o+3]=((bits>>24)&255).to[U8]()
+}
+}
+b.to_bytes()
+}
+/// The ids of the instances inside the window on the CPU, in order.
+fn visible_ids(w:Int,h:Int,win:List[F32])->List[Int]{
+var out:List[Int]=[]
+for k in 0..w*h{
+let x=-1.0+2.0*((k%w).to[F32]()+0.5)/w.to[F32]()
+let y=-1.0+2.0*((k/w).to[F32]()+0.5)/h.to[F32]()
+if x>=win[0]and x<=win[2]and y>=win[1]and y<=win[3]{
+out.push(k)
+}
+}
+out
+}
+fn params(win:List[F32],n:Int,cap:Int)->Bytes{
+gpu.u32s([gpu.f32_bits(win[0]),gpu.f32_bits(win[1]),gpu.f32_bits(win[2]),gpu.f32_bits(win[3]),n,cap,0,0])
+}
+fn args_start()->Bytes{
+gpu.u32s([4,0,0,0])
+}
+fn ids_bytes(ids:List[Int])->Bytes{
+gpu.u32s(ids)
+}
+fn words(b:Bytes)->List[Int]{
+var out:List[Int]=[]
+var i=0
+while i+4<=b.len(){
+out.push(b.byte_at(i)|(b.byte_at(i+1)<<8)|(b.byte_at(i+2)<<16)|(b.byte_at(i+3)<<24))
+i+=4
+}
+out
+}
+fn differ(a:Bytes,b:Bytes)->Int{
+if a.len()!=b.len(){
+return a.len()+b.len()+1
+}
+var n=0
+for i in 0..a.len(){
+let d=a.byte_at(i)-b.byte_at(i)
+if d>2 or d<-2{
+n+=1
+}
+}
+n
+}
+fn zero_bytes(n:Int)->Bytes{
+let b:Buf[U8]=Buf.new(n)
+b.to_bytes()
+}
+fn code[T](r:Res[T,gpu.Err])->Str{
+match r{
+ok(_)=>"ok"
+err(e)=>e.code
+}
+}
+fn spv(dir:Str,name:Str)->Bytes!fs{
+fs.read_bytes("{dir}/vulkan_tests.cull.{name}.spv").unwrap()
+}
+// ---- gpu.soft ----
+/// What `gpu.soft` does with the grid `w` by `h` and the window: the culling pass, then (`indirect`) the draw whose counts are read from `args` or (not) a plain draw of the `cpu` ids; the picture (128 by 128), the counter word
+/// and the list of ids the stage wrote.
+fn soft_run(w:Int,h:Int,win:List[F32],cap:Int,indirect:Bool,cpu:List[Int])->(Bytes,Int,List[Int])!gpu{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let n=w*h
+let ub=dev.create_buffer_with(gpu.UNIFORM|gpu.COPY_DST,cull.params(win,n,cap),"params").unwrap()
+let ib=dev.create_buffer_with(gpu.STORAGE|gpu.COPY_DST,cull.instances(w,h),"inst").unwrap()
+let ab=dev.create_buffer_with(gpu.STORAGE|gpu.COPY_SRC|gpu.COPY_DST,cull.args_start(),"args").unwrap()
+let vb=dev.create_buffer_with(gpu.STORAGE|gpu.COPY_SRC|gpu.COPY_DST,cull.zero_bytes(cap*4),"vis").unwrap()
+let clay=cull.compute_layout()
+let cbg=dev.create_bind_group(clay,[gpu.BindEntry{binding:0,res:gpu.Resource.Uniform(ub)},gpu.BindEntry{binding:1,res:gpu.Resource.Storage(ib)},gpu.BindEntry{binding:2,res:gpu.Resource.Storage(ab)},gpu.BindEntry{binding:3,res:gpu.Resource.Storage(vb)}]).unwrap()
+let cpl=dev.create_typed_compute_pipeline(gpu.TypedComputeDesc{label:"cull",shader:cull_cs_soft,workgroup:(64,1,1),layouts:[clay]}).unwrap()
+var e=dev.encoder()
+if indirect{
+var c=e.begin_compute_pass()
+c.set_pipeline(cpl)
+c.set_bind_group(0,cbg)
+c.dispatch((n+63)/64,1,1)
+e.end_compute_pass(own c)
+}
+q.submit([e.finish().unwrap()]).unwrap()
+// The plain draw takes the list of the CPU in the buffer of the ids.
+if not indirect{
+q.write_buffer(vb,0,cull.ids_bytes(cpu)).unwrap()
+}
+let dlay=cull.draw_layout()
+let dbg=dev.create_bind_group(dlay,[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(ib)},gpu.BindEntry{binding:1,res:gpu.Resource.Storage(vb)}]).unwrap()
+let pl=dev.create_render_pipeline(gpu.RenderPipelineDesc{label:"cull",vertex:cull_vs_soft,fragment:some(cull_fs_soft),buffers:[],varyings:1,topology:gpu.Topology.TriangleStrip,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:some(gpu.DepthState.test(gpu.Format.Depth32F,true,gpu.Compare.Less)),layouts:[dlay],derivs:false,frag_depth:false}).unwrap()
+let t=dev.create_texture(128,128,gpu.Format.Rgba8,gpu.TARGET|gpu.COPY_SRC,"rt").unwrap()
+let dt=dev.create_texture(128,128,gpu.Format.Depth32F,gpu.TARGET,"dt").unwrap()
+var e2=dev.encoder()
+var p=e2.begin_pass(gpu.PassDesc{label:"cull",colors:[gpu.ColorAttach.clear(t,cull.clear_colour())],depth:some(gpu.DepthAttach.clear(dt,1.0))})
+p.set_pipeline(pl)
+p.set_bind_group(0,dbg)
+if indirect{
+p.draw_indirect(ab,0,4,cap)
+}else{
+p.draw(4,cpu.len(),0,0)
+}
+e2.end_pass(own p)
+q.submit([e2.finish().unwrap()]).unwrap()
+let counter=cull.words(q.read_buffer(ab,0,16).unwrap())[1]
+let ids=cull.words(q.read_buffer(vb,0,cap*4).unwrap())
+(q.read_texture(t).unwrap(),counter,ids)
+}
+// ---- the card ----
+struct Rig{
+img:vulkan.Image
+depth:vulkan.Image
+pipe:vulkan.Pipeline
+dgroup:vulkan.BindGroup
+}
+/// The picture of a draw on the card (`ind`: indirect draw prepared by `create_indirect`, or the plain draw of `count` instances).
+fn card_draw(d:vulkan.Device,dir:Str,ib:vulkan.Buffer,vb:vulkan.Buffer,ind:Opt[vulkan.Indirect],count:Int,w:Int,h:Int)->Res[Bytes,gpu.Err]!gpu!fs{
+let dlay=cull.draw_layout()
+let dbg=d.create_bind_group(dlay,[vulkan.Bound.Buf(ib),vulkan.Bound.Buf(vb)])?
+let pl=d.create_pipeline(vulkan.PipelineDesc{vertex:cull.spv(dir,"cull_vs"),fragment:some(cull.spv(dir,"cull_fs")),buffers:[],topology:gpu.Topology.TriangleStrip,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:some(gpu.DepthState.test(gpu.Format.Depth32F,true,gpu.Compare.Less)),layouts:[dlay],frag_depth:false})?
+let img=d.create_image(w,h,gpu.Format.Rgba8)?
+let dep=d.create_image(w,h,gpu.Format.Depth32F)?
+let draw=vulkan.Draw{pipeline:pl,vertex:[],index:none,index32:false,count:4,instances:count,first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[dbg],scissor:none}
+let r=d.render_indirect([vulkan.ColorAtt{target:img,clear:some(cull.clear_colour())}],some(vulkan.DepthAtt{target:dep,clear:some(1.0)}),[(draw,ind)])
+var out:Res[Bytes,gpu.Err]=err(gpu.Err{code:"VK099",msg:"not run"})
+match r{
+ok(_)=>out=d.read_image(img)
+err(e)=>out=err(e)
+}
+d.destroy_image(dep)
+d.destroy_image(img)
+d.destroy_pipeline(pl)
+d.destroy_bind_group(dbg)
+out
+}
+/// The culling pass on the card: the counter reset by `write_range`, one dispatch.
+fn card_cull(d:vulkan.Device,dir:Str,ub:vulkan.Buffer,ib:vulkan.Buffer,ab:vulkan.Buffer,vb:vulkan.Buffer,n:Int)->Res[Unit,gpu.Err]!gpu!fs{
+let clay=cull.compute_layout()
+let cbg=d.create_bind_group(clay,[vulkan.Bound.Buf(ub),vulkan.Bound.Buf(ib),vulkan.Bound.Buf(ab),vulkan.Bound.Buf(vb)])?
+let cpl=d.create_compute_pipeline(cull.spv(dir,"cull_cs"),[clay])?
+d.write_range(ab,0,cull.args_start())?
+let r=d.compute([vulkan.Dispatch{pipeline:cpl,groups:[cbg],x:(n+63)/64,y:1,z:1}])
+d.destroy_compute_pipeline(cpl)
+d.destroy_bind_group(cbg)
+r
+}
+fn sorted(xs:List[Int])->List[Int]{
+var l=xs
+l.sort()
+l
+}
+/// The grid of `w` by `h` (at most 65,536 instances: what `gpu.soft` takes) on the card and on `gpu.soft`: pictures, counter, list.
+fn scene(d:vulkan.Device,dir:Str,bad:mut List[Str])!gpu!fs{
+let w=60
+let h=50
+let n=w*h
+let win=[-0.55,-0.4,0.5,0.45]
+let ids=cull.visible_ids(w,h,win)
+let cap=n
+let soft_i=cull.soft_run(w,h,win,cap,true,[])
+let soft_p=cull.soft_run(w,h,win,cap,false,ids)
+if soft_i.1!=ids.len()or cull.sorted(cull.take(soft_i.2,soft_i.1))!=ids{
+bad.push("soft: the counter is {soft_i.1}, the list has {cull.take(soft_i.2, soft_i.1).len()} ids, the CPU has {ids.len()}")
+}
+let sd=cull.differ(soft_i.0,soft_p.0)
+if sd>0{
+bad.push("soft: the indirect draw differs from the plain draw of the CPU's list in {sd} bytes")
+}
+let ub=d.create_buffer(32,gpu.UNIFORM,true).unwrap()
+d.write_host(ub,0,cull.params(win,n,cap)).unwrap()
+let ib=d.upload(cull.instances(w,h),gpu.STORAGE).unwrap()
+let ab=d.upload(cull.args_start(),gpu.STORAGE|gpu.COPY_SRC).unwrap()
+let vb=d.upload(cull.zero_bytes(cap*4),gpu.STORAGE|gpu.COPY_SRC).unwrap()
+match cull.card_cull(d,dir,ub,ib,ab,vb,n){
+err(e)=>bad.push("card: the culling pass: {e.text()}")
+ok(_)=>{
+let counter=cull.words(d.read_buffer(ab).unwrap())
+let list=cull.take(cull.words(d.read_buffer(vb).unwrap()),counter[1])
+if counter[1]!=ids.len()or cull.sorted(list)!=ids{
+bad.push("card: the counter is {counter[1]}, the list has {list.len()} ids and {ids.len()} are visible on the CPU")
+}
+let ind=d.create_indirect(ab,0,false,4,cap).unwrap()
+let pic=cull.card_draw(d,dir,ib,vb,some(ind),0,128,128)
+d.destroy_indirect(ind)
+match pic{
+err(e)=>bad.push("card: the indirect draw: {e.text()}")
+ok(p)=>{
+let a=cull.differ(p,soft_i.0)
+if a>40{
+bad.push("card: the indirect draw differs from gpu.soft's in {a} bytes of 65536")
+}
+// The plain draw of the CPU's list on the card.
+let vb2=d.upload(cull.ids_bytes(ids),gpu.STORAGE).unwrap()
+match cull.card_draw(d,dir,ib,vb2,none,ids.len(),128,128){
+err(e)=>bad.push("card: the plain draw: {e.text()}")
+ok(q)=>{
+let b=cull.differ(p,q)
+let lit=cull.lit(p)
+if lit<2000{
+bad.push("card: only {lit} of 16384 pixels of the picture are drawn")
+}
+if b>0{
+bad.push("card: the indirect draw differs from the plain draw of the list in {b} bytes")
+}
+io.print("cull scene: {n} instances, {ids.len()} visible: counter {counter[1]} equal to the CPU's, the picture of the indirect draw {a} bytes from gpu.soft's and {b} from the plain draw of the list, {lit} of 16384 pixels drawn")
+}
+}
+d.destroy_buffer(vb2)
+}
+}
+}
+}
+d.destroy_buffer(vb)
+d.destroy_buffer(ab)
+d.destroy_buffer(ib)
+d.destroy_buffer(ub)
+}
+/// The pixels that are not the colour of the first (a corner nothing draws to).
+fn lit(pic:Bytes)->Int{
+var n=0
+for i in 0..pic.len()/4{
+if pic.byte_at(i*4)!=pic.byte_at(0)or pic.byte_at(i*4+2)!=pic.byte_at(2){
+n+=1
+}
+}
+n
+}
+fn take(xs:List[Int],n:Int)->List[Int]{
+var out:List[Int]=[]
+for i in 0..n{
+if i<xs.len(){
+out.push(xs[i])
+}
+}
+out
+}
+/// The clamps: counts a shader could get wrong (or a host could write), and what the draw does with them, on both devices. The list is written by the host (the ids 0 to 59, so the instance `s` is `s`), the counts by `write_range`.
+fn clamps(d:vulkan.Device,dir:Str,bad:mut List[Str])!gpu!fs{
+let w=60
+let h=50
+let n=w*h
+var ids:List[Int]=[]
+for s in 0..60{
+ids.push(s*41%n)
+}
+let ib=d.upload(cull.instances(w,h),gpu.STORAGE).unwrap()
+let vb=d.upload(cull.ids_bytes(ids),gpu.STORAGE).unwrap()
+let ab=d.upload(cull.args_start(),gpu.STORAGE|gpu.COPY_SRC).unwrap()
+// (what it is, the vertex count word, the instance count word, max_count, max_instances, the instances drawn, the vertices drawn)
+let cases=[("exact",4,10,4,10,10,4),("count above the cap",4,1000000,4,7,7,4),("count of 2^32 - 1",4,4294967295,4,5,5,4),("count of 2^31",4,2147483648,4,6,6,4),("vertex count above its cap",100,8,4,8,8,4),("zero instances",4,0,4,10,0,4),("zero vertices",0,9,4,10,9,0),("cap zero",4,9,4,0,0,4)]
+for c in cases{
+d.write_range(ab,0,gpu.u32s([c.1,c.2,0,0])).unwrap()
+match d.create_indirect(ab,0,false,c.3,c.4){
+err(e)=>bad.push("clamps `{c.0}`: create_indirect: {e.text()}")
+ok(ind)=>{
+let card=cull.card_draw(d,dir,ib,vb,some(ind),0,128,128)
+d.destroy_indirect(ind)
+// gpu.soft: the same words, the same caps.
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let sib=dev.create_buffer_with(gpu.STORAGE,cull.instances(w,h),"inst").unwrap()
+let svb=dev.create_buffer_with(gpu.STORAGE,cull.ids_bytes(ids),"vis").unwrap()
+let sab=dev.create_buffer_with(gpu.STORAGE|gpu.COPY_DST,gpu.u32s([c.1,c.2,0,0]),"args").unwrap()
+let dlay=cull.draw_layout()
+let dbg=dev.create_bind_group(dlay,[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(sib)},gpu.BindEntry{binding:1,res:gpu.Resource.Storage(svb)}]).unwrap()
+let pl=dev.create_render_pipeline(gpu.RenderPipelineDesc{label:"clamp",vertex:cull_vs_soft,fragment:some(cull_fs_soft),buffers:[],varyings:1,topology:gpu.Topology.TriangleStrip,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:some(gpu.DepthState.test(gpu.Format.Depth32F,true,gpu.Compare.Less)),layouts:[dlay],derivs:false,frag_depth:false}).unwrap()
+let t=dev.create_texture(128,128,gpu.Format.Rgba8,gpu.TARGET|gpu.COPY_SRC,"rt").unwrap()
+let dt=dev.create_texture(128,128,gpu.Format.Depth32F,gpu.TARGET,"dt").unwrap()
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"clamp",colors:[gpu.ColorAttach.clear(t,cull.clear_colour())],depth:some(gpu.DepthAttach.clear(dt,1.0))})
+p.set_pipeline(pl)
+p.set_bind_group(0,dbg)
+p.draw_indirect(sab,0,c.3,c.4)
+e.end_pass(own p)
+q.submit([e.finish().unwrap()]).unwrap()
+let soft=q.read_texture(t).unwrap()
+// What the first `c.4` instances of the list look like when drawn plainly (the picture the clamp must give): the plain draw of c.4 instances with c.5 vertices is what `c.0` should show on both.
+match card{
+err(e2)=>bad.push("clamps `{c.0}`: the card: {e2.text()}")
+ok(pic)=>{
+let dd=cull.differ(pic,soft)
+if dd>40{
+bad.push("clamps `{c.0}`: the card differs from gpu.soft in {dd} bytes")
+}
+// The expected picture: a plain draw of c.4 instances from the list, 4 vertices when the vertex count is 4 or more (a strip of 4), fewer vertices draw less.
+let want=cull.plain_soft(w,h,ids,c.5,c.6)
+let ww=cull.differ(soft,want)
+if ww>0{
+bad.push("clamps `{c.0}`: gpu.soft's picture is not the plain draw of {c.5} instances and {c.6} vertices ({ww} bytes)")
+}
+}
+}
+}
+}
+}
+d.destroy_buffer(ab)
+d.destroy_buffer(vb)
+d.destroy_buffer(ib)
+io.print("cull clamps: {cases.len()} cases (a count above its cap, 2^31 and above, a vertex count above its cap, zero counts) draw the same on the card and on gpu.soft, and what the caps allow")
+}
+/// A plain draw of `count` instances of the list `ids` with `vertices` vertices on `gpu.soft` (the picture an indirect draw clamped to those counts must give).
+fn plain_soft(w:Int,h:Int,ids:List[Int],count:Int,vertices:Int)->Bytes!gpu{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let ib=dev.create_buffer_with(gpu.STORAGE,cull.instances(w,h),"inst").unwrap()
+let vb=dev.create_buffer_with(gpu.STORAGE,cull.ids_bytes(ids),"vis").unwrap()
+let dlay=cull.draw_layout()
+let dbg=dev.create_bind_group(dlay,[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(ib)},gpu.BindEntry{binding:1,res:gpu.Resource.Storage(vb)}]).unwrap()
+let pl=dev.create_render_pipeline(gpu.RenderPipelineDesc{label:"plain",vertex:cull_vs_soft,fragment:some(cull_fs_soft),buffers:[],varyings:1,topology:gpu.Topology.TriangleStrip,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:some(gpu.DepthState.test(gpu.Format.Depth32F,true,gpu.Compare.Less)),layouts:[dlay],derivs:false,frag_depth:false}).unwrap()
+let t=dev.create_texture(128,128,gpu.Format.Rgba8,gpu.TARGET|gpu.COPY_SRC,"rt").unwrap()
+let dt=dev.create_texture(128,128,gpu.Format.Depth32F,gpu.TARGET,"dt").unwrap()
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"plain",colors:[gpu.ColorAttach.clear(t,cull.clear_colour())],depth:some(gpu.DepthAttach.clear(dt,1.0))})
+p.set_pipeline(pl)
+p.set_bind_group(0,dbg)
+p.draw(vertices,count,0,0)
+e.end_pass(own p)
+q.submit([e.finish().unwrap()]).unwrap()
+q.read_texture(t).unwrap()
+}
+/// The refusals of `create_indirect` (a buffer that no shader can write, an offset that is not a multiple of 4 or leaves too few bytes, caps below 0 or above 2^31 - 1), of an indirect draw whose indexedness is not its
+/// draw's, and of `draw_indirect` on `gpu.soft`.
+fn refusals(d:vulkan.Device,dir:Str,bad:mut List[Str])!gpu!fs{
+let nostore=d.upload(cull.zero_bytes(64),gpu.COPY_SRC).unwrap()
+let st=d.upload(cull.zero_bytes(64),gpu.STORAGE).unwrap()
+let cases=[("no STORAGE",cull.code(d.create_indirect(nostore,0,false,4,10)),"VK094"),("offset 2",cull.code(d.create_indirect(st,2,false,4,10)),"VK094"),("past the end",cull.code(d.create_indirect(st,56,false,4,10)),"VK094"),("indexed needs 20 bytes",cull.code(d.create_indirect(st,48,true,4,10)),"VK094"),("indexed fits",cull.code(d.create_indirect(st,44,true,4,10)),"ok"),("negative cap",cull.code(d.create_indirect(st,0,false,4,-1)),"VK094"),("cap above 2^31 - 1",cull.code(d.create_indirect(st,0,false,4,2147483648)),"VK094"),("the last 16 bytes",cull.code(d.create_indirect(st,48,false,4,10)),"ok")]
+for c in cases{
+if c.1!=c.2{
+bad.push("create_indirect `{c.0}`: {c.1}, wanted {c.2}")
+}
+}
+// An indexed indirect with a draw that has no index buffer is refused when the pass is recorded.
+let ib=d.upload(cull.instances(60,50),gpu.STORAGE).unwrap()
+let ind=d.create_indirect(st,0,true,4,10).unwrap()
+let r=cull.card_draw(d,dir,ib,st,some(ind),0,32,32)
+if cull.code(r)!="VK095"{
+bad.push("an indexed indirect with a draw that has no index buffer: {cull.code(r)}, wanted VK095")
+}
+d.destroy_indirect(ind)
+d.destroy_buffer(ib)
+d.destroy_buffer(st)
+d.destroy_buffer(nostore)
+// gpu.soft.
+let dev=gpu.soft().unwrap()
+let sb=dev.create_buffer(64,gpu.COPY_SRC,"nostore").unwrap()
+let sa=dev.create_buffer(64,gpu.STORAGE,"args").unwrap()
+let lay=cull.draw_layout()
+let pl=dev.create_render_pipeline(gpu.RenderPipelineDesc{label:"r",vertex:cull_vs_soft,fragment:some(cull_fs_soft),buffers:[],varyings:1,topology:gpu.Topology.TriangleStrip,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:none,layouts:[lay],derivs:false,frag_depth:false}).unwrap()
+let t=dev.create_texture(8,8,gpu.Format.Rgba8,gpu.TARGET|gpu.COPY_SRC,"rt").unwrap()
+let tries=[(sb,0,"no STORAGE"),(sa,2,"offset 2"),(sa,56,"past the end"),(sa,-4,"negative offset")]
+for tr in tries{
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"r",colors:[gpu.ColorAttach.clear(t,cull.clear_colour())],depth:none})
+p.set_pipeline(pl)
+p.draw_indirect(tr.0,tr.1,4,10)
+e.end_pass(own p)
+match e.finish(){
+ok(_)=>bad.push("soft: draw_indirect `{tr.2}` was taken")
+err(x)=>{
+if x.code!="GPU120"{
+bad.push("soft: draw_indirect `{tr.2}` gave {x.code}, wanted GPU120")
+}
+}
+}
+}
+}
+/// 2,000,000 instances, a tenth visible, the whole frame with no read-back: the counter reset (`write_range`), the culling pass, the indirect draw; compared with the plain draw of the CPU's list, and timed.
+fn million(d:vulkan.Device,dir:Str,bad:mut List[Str])!gpu!fs!io!time{
+let w=2000
+let h=1000
+let n=w*h
+let win=[-0.3162,-0.3162,0.3162,0.3162]
+let ids=cull.visible_ids(w,h,win)
+let ub=d.create_buffer(32,gpu.UNIFORM,true).unwrap()
+d.write_host(ub,0,cull.params(win,n,n)).unwrap()
+let ib=d.upload(cull.instances(w,h),gpu.STORAGE).unwrap()
+let ab=d.upload(cull.args_start(),gpu.STORAGE|gpu.COPY_SRC).unwrap()
+let vb=d.upload(cull.zero_bytes(n*4),gpu.STORAGE|gpu.COPY_SRC).unwrap()
+let ind=d.create_indirect(ab,0,false,4,n).unwrap()
+let clay=cull.compute_layout()
+let cbg=d.create_bind_group(clay,[vulkan.Bound.Buf(ub),vulkan.Bound.Buf(ib),vulkan.Bound.Buf(ab),vulkan.Bound.Buf(vb)]).unwrap()
+let cpl=d.create_compute_pipeline(cull.spv(dir,"cull_cs"),[clay]).unwrap()
+let dlay=cull.draw_layout()
+let dbg=d.create_bind_group(dlay,[vulkan.Bound.Buf(ib),vulkan.Bound.Buf(vb)]).unwrap()
+let pl=d.create_pipeline(vulkan.PipelineDesc{vertex:cull.spv(dir,"cull_vs"),fragment:some(cull.spv(dir,"cull_fs")),buffers:[],topology:gpu.Topology.TriangleStrip,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:some(gpu.DepthState.test(gpu.Format.Depth32F,true,gpu.Compare.Less)),layouts:[dlay],frag_depth:false}).unwrap()
+let img=d.create_image(1280,720,gpu.Format.Rgba8).unwrap()
+let dep=d.create_image(1280,720,gpu.Format.Depth32F).unwrap()
+let draw=vulkan.Draw{pipeline:pl,vertex:[],index:none,index32:false,count:4,instances:0,first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[dbg],scissor:none}
+d.set_timing(true)
+var best_cull=1000000.0
+var best_draw=1000000.0
+var best_frame=1000000000
+for _f in 0..6{
+let t0=time.now()
+d.write_range(ab,0,cull.args_start()).unwrap()
+d.compute_labelled([("cull",[vulkan.Dispatch{pipeline:cpl,groups:[cbg],x:(n+63)/64,y:1,z:1}])]).unwrap()
+let tc=d.gpu_ms()
+d.render_indirect_labelled([vulkan.ColorAtt{target:img,clear:some(cull.clear_colour())}],some(vulkan.DepthAtt{target:dep,clear:some(1.0)}),[("draw",[(draw,some(ind))])]).unwrap()
+let td=d.gpu_ms()
+let t1=time.now()
+if tc<best_cull{
+best_cull=tc
+}
+if td<best_draw{
+best_draw=td
+}
+let us=t1.since(t0).nanos()/1000
+if us<best_frame{
+best_frame=us
+}
+}
+let pic=d.read_image(img).unwrap()
+let counter=cull.words(d.read_buffer(ab).unwrap())[1]
+if counter!=ids.len(){
+bad.push("2M: the counter is {counter}, {ids.len()} are visible on the CPU")
+}
+// The plain draw of the CPU's list (the same pass, the same shader, a draw with the count written by the host).
+let vb2=d.upload(cull.ids_bytes(ids),gpu.STORAGE).unwrap()
+let dbg2=d.create_bind_group(dlay,[vulkan.Bound.Buf(ib),vulkan.Bound.Buf(vb2)]).unwrap()
+let plain=vulkan.Draw{pipeline:pl,vertex:[],index:none,index32:false,count:4,instances:ids.len(),first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[dbg2],scissor:none}
+d.render([vulkan.ColorAtt{target:img,clear:some(cull.clear_colour())}],some(vulkan.DepthAtt{target:dep,clear:some(1.0)}),[plain]).unwrap()
+let want=d.read_image(img).unwrap()
+let diff=cull.differ(pic,want)
+if diff>0{
+bad.push("2M: the picture of the indirect draw differs from the plain draw of the CPU's list in {diff} bytes of {pic.len()}")
+}
+let lit=cull.lit(pic)
+if lit<10000{
+bad.push("2M: only {lit} pixels are not the clear colour")
+}
+io.print("cull 2M: {n} instances, {ids.len()} visible ({ids.len() * 100 / n} percent), counter on the card {counter}; per frame with no read-back: culling pass {best_cull} ms, indirect draw {best_draw} ms on the card (wall time of the frame, the counter reset and both passes, {best_frame} us); {lit} pixels lit, {diff} bytes differ from the plain draw of the CPU's list")
+d.destroy_image(dep)
+d.destroy_image(img)
+d.destroy_bind_group(dbg2)
+d.destroy_buffer(vb2)
+d.destroy_pipeline(pl)
+d.destroy_bind_group(dbg)
+d.destroy_compute_pipeline(cpl)
+d.destroy_bind_group(cbg)
+d.destroy_indirect(ind)
+d.destroy_buffer(vb)
+d.destroy_buffer(ab)
+d.destroy_buffer(ib)
+d.destroy_buffer(ub)
+}
+// The failures (each a line), empty when every check holds.
+pub fn checks(d:vulkan.Device,dir:Str)->List[Str]!gpu!fs!io!time{
+var bad:List[Str]=[]
+// The SPIR-V the library carries for the clamping pass is the one `siq shader` makes of `clampsrc.sq`.
+let file=fs.read_bytes("{dir}/vulkan_tests.clampsrc.indirect_clamp.spv").unwrap()
+let lib=vulkan.indirect_clamp_spirv()
+if cull.differ(file,lib)!=0 or file.len()!=lib.len(){
+bad.push("the clamping module in the library ({lib.len()} bytes) is not the one siq shader makes of clampsrc.sq ({file.len()} bytes)")
+}
+cull.scene(d,dir,mut bad)
+cull.clamps(d,dir,mut bad)
+cull.refusals(d,dir,mut bad)
+cull.million(d,dir,mut bad)
+bad
+}

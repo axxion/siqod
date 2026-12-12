@@ -687,6 +687,9 @@ size:Int
 usage:Int
 img:Opt[vulkan.Image]
 data:List[Bytes]
+// A write to a range of a buffer of the caller's (`write_range_async`): `range` is true, `buf` is that buffer (never destroyed by the transfer), `base` the byte offset the data lands at.
+range:Bool
+base:Int
 // For an image, where each item of `data` goes: (layer, level).
 dest:List[(Int,Int)]
 lvl:Int
@@ -792,6 +795,8 @@ apool:U64
 /// The `minImageTransferGranularity` height of the transfer queue family (an image copy there is in multiples of it, unless it reaches the image's edge; 1 where there is none).
 pub transfer_granularity:Int
 xf:Shared[vulkan.Xfers]
+// The compute pipeline that clamps the counts of an indirect draw (made when the first `create_indirect` needs it, destroyed by `close`).
+clamp:Shared[List[vulkan.ComputePipeline]]
 }
 fn fail(code:Str,msg:Str)->gpu.Err{
 gpu.Err{code:code,msg:msg}
@@ -1175,7 +1180,7 @@ tq_out.free()
 tpool=vulkan.new_pool(f,dev,tfamily)
 }
 apool=vulkan.new_pool(f,dev,best_family)
-let d=vulkan.Device{name:name,kind:kind,api_version:api,driver_version:props.u32(4).to[Int](),vendor_id:props.u32(8).to[Int](),device_id:props.u32(12).to[Int](),queue_family:best_family,transfer_family:tfamily,timestamp_bits:tsbits,timestamp_period:props.f32(lim+424),max_image_2d:props.u32(lim+4).to[Int](),max_color_attachments:props.u32(lim+392).to[Int](),min_uniform_align:props.u64(lim+320).to[Int](),min_storage_align:props.u64(lim+328).to[Int](),buffer_image_granularity:props.u64(lim+48).to[Int](),max_memory_allocations:props.u32(lim+36).to[Int](),memory_flags:mflags,memory_heap:mheap,heap_sizes:hsizes,independent_blend:independent,bc_formats:bc_mask,lib:lib,fns:f,inst:inst,pd:pd,dev:dev,queue:queue,pool:pool,gdpa:gdpa,surface:surface,cache:Shared.new(Map.new()),blocks:Shared.new([]),tq:Shared.new(vulkan.Timing{on:false,hook:false,dead:false,pool:0,last:[],last_ms:0.0,cmds:0}),tqueue:tqueue,tpool:tpool,apool:apool,transfer_granularity:transfer_granularity,xf:Shared.new(vulkan.Xfers{items:[],next:1,closed:false,hook:false,chunk:2097152,budget:2097152,cap:33554432,lingering:[],sub_ded:0,sub_gfx:0})}
+let d=vulkan.Device{name:name,kind:kind,api_version:api,driver_version:props.u32(4).to[Int](),vendor_id:props.u32(8).to[Int](),device_id:props.u32(12).to[Int](),queue_family:best_family,transfer_family:tfamily,timestamp_bits:tsbits,timestamp_period:props.f32(lim+424),max_image_2d:props.u32(lim+4).to[Int](),max_color_attachments:props.u32(lim+392).to[Int](),min_uniform_align:props.u64(lim+320).to[Int](),min_storage_align:props.u64(lim+328).to[Int](),buffer_image_granularity:props.u64(lim+48).to[Int](),max_memory_allocations:props.u32(lim+36).to[Int](),memory_flags:mflags,memory_heap:mheap,heap_sizes:hsizes,independent_blend:independent,bc_formats:bc_mask,lib:lib,fns:f,inst:inst,pd:pd,dev:dev,queue:queue,pool:pool,gdpa:gdpa,surface:surface,cache:Shared.new(Map.new()),blocks:Shared.new([]),tq:Shared.new(vulkan.Timing{on:false,hook:false,dead:false,pool:0,last:[],last_ms:0.0,cmds:0}),tqueue:tqueue,tpool:tpool,apool:apool,transfer_granularity:transfer_granularity,xf:Shared.new(vulkan.Xfers{items:[],next:1,closed:false,hook:false,chunk:2097152,budget:2097152,cap:33554432,lingering:[],sub_ded:0,sub_gfx:0}),clamp:Shared.new([])}
 props.free()
 qs.free()
 mem.free()
@@ -1349,6 +1354,8 @@ if (u&gpu.UNIFORM)!=0{v=v|16}
 if (u&gpu.STORAGE)!=0{v=v|32}
 if (u&gpu.COPY_SRC)!=0{v=v|1}
 if (u&gpu.COPY_DST)!=0{v=v|2}
+// The internal bit of the scratch buffer of an `Indirect` (the draw commands a shader wrote are read from it).
+if (u&1048576)!=0{v=v|256}
 v
 }
 fn vk_format(f:gpu.Format)->Int{
@@ -1585,6 +1592,8 @@ handle:U64
 pool:U64
 layout:U64
 images:List[vulkan.Image]
+// The buffers of the group (their handles): a background write to one of them is finished before a draw or dispatch uses the group.
+buffers:List[U64]
 // The nearest samplers the group made for its filtering ones when it holds a 32-bit float texture (`create_bind_group`); destroyed with it.
 twins:List[U64]
 }
@@ -1783,6 +1792,7 @@ ok(vulkan.Buffer{size:size,usage:usage,host:host,handle:handle,mem:a})
 }
 }
 pub fn destroy_buffer(self,b:vulkan.Buffer)!gpu{
+self.cancel_buffer_xfers(b.handle)
 unsafe{
 match self.f("vkDestroyBuffer"){
 ok(p)=>vkc_destroy(p,self.dev,b.handle,Ptr.null())
@@ -1831,12 +1841,22 @@ err(e)
 }
 }
 fn copy_buffers(self,src:vulkan.Buffer,dst:vulkan.Buffer,size:Int)->Res[Unit,gpu.Err]!gpu{
+self.copy_range(src,0,dst,0,size)
+}
+/// `size` bytes from `so` of `src` to `dofs` of `dst`: copy, submit, wait. A host destination gets the barrier that makes the copy visible to the host.
+fn copy_range(self,src:vulkan.Buffer,so:Int,dst:vulkan.Buffer,dofs:Int,size:Int)->Res[Unit,gpu.Err]!gpu{
 unsafe{
 let cmd=self.begin_commands()?
 let rg:Ptr[vulkan.BufCopy]=Ptr.alloc(1)
-rg.write(vulkan.BufCopy{src:0,dst:0,size:size.to[U64]()})
+rg.write(vulkan.BufCopy{src:so.to[U64](),dst:dofs.to[U64](),size:size.to[U64]()})
 vkc_cmd_copy_buffer(self.f("vkCmdCopyBuffer")?,cmd,src.handle,dst.handle,1,Ptr.from_addr(rg.addr()))
 rg.free()
+if dst.host{
+let mb:Ptr[vulkan.MemBarrier]=Ptr.alloc(1)
+mb.write(vulkan.MemBarrier{stype:46,next:Ptr.null(),src:4096,dst:8192})
+vkc_cmd_barrier(self.f("vkCmdPipelineBarrier")?,cmd,4096,16384,0,1,Ptr.from_addr(mb.addr()),0,Ptr.null(),0,Ptr.null())
+mb.free()
+}
 self.finish_commands(cmd)
 }
 }
@@ -2338,9 +2358,13 @@ self.render_labelled(colors,depth,[("",draws)])
 /// `render` with the draws in labelled spans, `[(label, draws), ..]`, for the GPU timings (`d.set_timing`, `d.timings()`): the time of a label is the sum of its spans; a span without draws is left out.
 /// A label names a part of the frame (`"gbuffer"`, `"light"`, `"paint"`). With timing off the spans are only a way to give the draws.
 pub fn render_labelled(self,colors:List[vulkan.ColorAtt],depth:Opt[vulkan.DepthAtt],spans:List[(Str,List[vulkan.Draw])])->Res[Unit,gpu.Err]!gpu{
+self.render_inner(colors,depth,spans,[])
+}
+fn render_inner(self,colors:List[vulkan.ColorAtt],depth:Opt[vulkan.DepthAtt],spans:List[(Str,List[vulkan.Draw])],inds:List[Opt[vulkan.Indirect]])->Res[Unit,gpu.Err]!gpu{
 self.pump_transfers()
 let runs=vulkan.span_runs(spans)
 let draws=runs.0
+self.settle_draws(draws,inds)?
 unsafe{
 if colors.len()==0 and depth.is_none(){
 return err(vulkan.fail("VK039","a pass needs a colour or a depth attachment"))
@@ -2448,7 +2472,7 @@ if tp!=0{
 names=runs.1
 ends=runs.2
 }
-let res=self.record_pass(pass,fb,w,h,total,cv,draws,sampled,tp,ends)
+let res=self.record_pass(pass,fb,w,h,total,cv,draws,sampled,tp,ends,inds)
 if tp!=0 and res.is_ok(){
 self.keep_times(tp,0,names)
 }
@@ -2470,7 +2494,7 @@ none=>{}
 res
 }
 }
-fn record_pass(self,pass:U64,fb:U64,w:Int,h:Int,total:Int,cv:ffi.Image,draws:List[vulkan.Draw],sampled:List[vulkan.Image],tp:U64,ends:List[Int])->Res[Unit,gpu.Err]!gpu{
+fn record_pass(self,pass:U64,fb:U64,w:Int,h:Int,total:Int,cv:ffi.Image,draws:List[vulkan.Draw],sampled:List[vulkan.Image],tp:U64,ends:List[Int],inds:List[Opt[vulkan.Indirect]])->Res[Unit,gpu.Err]!gpu{
 unsafe{
 let nul:Ptr[U8]=Ptr.null()
 let cmd=self.begin_commands()?
@@ -2480,6 +2504,7 @@ self.reset_stamps(cmd,tp,0,n+3)?
 self.stamp_top(cmd,tp,0)?
 }
 self.to_sampled(cmd,sampled)?
+self.record_clamps(cmd,inds)?
 let bi:Ptr[vulkan.PassBegin]=Ptr.alloc(1)
 bi.write(vulkan.PassBegin{stype:43,next:nul,pass:pass,framebuffer:fb,x:0,y:0,w:w.to[U32](),h:h.to[U32](),clear_count:total.to[U32](),clears:cv.ptr()})
 vkc_cmd_begin_pass(self.f("vkCmdBeginRenderPass")?,cmd,Ptr.from_addr(bi.addr()),0)
@@ -2487,7 +2512,7 @@ bi.free()
 if tp!=0{
 self.stamp(cmd,tp,1)?
 }
-let res=self.record_draws(cmd,w,h,draws,tp,0,ends)
+let res=self.record_draws(cmd,w,h,draws,tp,0,ends,inds)
 vkc_cmd_end_pass(self.f("vkCmdEndRenderPass")?,cmd)
 if tp!=0 and res.is_ok(){
 if n>0{
@@ -2590,7 +2615,7 @@ ok(())
 }
 }
 /// The draws of a pass in the command buffer `cmd` inside a render pass of `w` by `h`: pipeline, groups, viewport (negative height), scissor, blend constants, buffers and the draw.
-fn record_draws(self,cmd:Ptr[U8],w:Int,h:Int,draws:List[vulkan.Draw],tp:U64,base:Int,ends:List[Int])->Res[Unit,gpu.Err]!gpu{
+fn record_draws(self,cmd:Ptr[U8],w:Int,h:Int,draws:List[vulkan.Draw],tp:U64,base:Int,ends:List[Int],inds:List[Opt[vulkan.Indirect]])->Res[Unit,gpu.Err]!gpu{
 unsafe{
 let vp:Ptr[vulkan.Viewport4]=Ptr.alloc(1)
 vp.write(vulkan.Viewport4{x:0.0,y:h.to[Float]().to[F32](),w:w.to[Float]().to[F32](),h:-(h.to[Float]().to[F32]()),min_depth:0.0,max_depth:1.0})
@@ -2635,12 +2660,31 @@ hs.offset(i).write(b.handle)
 }
 vkc_cmd_bind_vertex(self.f("vkCmdBindVertexBuffers")?,cmd,0,d.vertex.len().to[U32](),hs,offs)
 }
+let ind:Opt[vulkan.Indirect]=if di<inds.len(){inds[di]}else{none}
+match ind{
+some(ik)=>{
+// The counts are in the scratch buffer of the `Indirect`, clamped by `record_clamps` before the pass: words 8 to 12 (byte 32).
+if ik.indexed!=d.index.is_some(){
+res=err(vulkan.fail("VK095","an indirect draw was made {if ik.indexed{"indexed"}else{"not indexed"}}, and its draw {if d.index.is_some(){"has"}else{"has no"}} index buffer"))
+break
+}
+match d.index{
+some(ib)=>{
+vkc_cmd_bind_index(self.f("vkCmdBindIndexBuffer")?,cmd,ib.handle,0,if d.index32{1}else{0})
+vkc_cmd_draw_indexed_indirect(self.f("vkCmdDrawIndexedIndirect")?,cmd,ik.scratch.handle,32,1,20)
+}
+none=>vkc_cmd_draw_indirect(self.f("vkCmdDrawIndirect")?,cmd,ik.scratch.handle,32,1,16)
+}
+}
+none=>{
 match d.index{
 some(ib)=>{
 vkc_cmd_bind_index(self.f("vkCmdBindIndexBuffer")?,cmd,ib.handle,0,if d.index32{1}else{0})
 vkc_cmd_draw_indexed(self.f("vkCmdDrawIndexed")?,cmd,d.count.to[U32](),d.instances.to[U32](),d.first.to[U32](),d.base_vertex.to[I32](),d.first_instance.to[U32]())
 }
 none=>vkc_cmd_draw(self.f("vkCmdDraw")?,cmd,d.count.to[U32](),d.instances.to[U32](),d.first.to[U32](),d.first_instance.to[U32]())
+}
+}
 }
 // The end of a span of one label (the last span ends after the pass, where the caller writes it).
 if tp!=0 and span+1<ends.len() and di+1==ends[span]{
@@ -2825,6 +2869,10 @@ let tp=self.tq.get().pool
 if tp!=0{
 self.destroy_handle("vkDestroyQueryPool",tp)
 }
+for cp in self.clamp.get(){
+self.destroy_compute_pipeline(cp)
+}
+self.clamp.set([])
 // The background transfers: every fence, command buffer and staging buffer goes, a destination buffer nobody took too, and a `take` afterwards says the device was closed.
 self.close_transfers()
 vkc_destroy_pool(self.fns.destroy_pool,self.dev,self.pool,nul)
@@ -2889,6 +2937,10 @@ base_index:I32
 extern "c" {
 @fnptr
 fn vkc_cmd_dispatch(f:Ptr[U8],cmd:Ptr[U8],x:U32,y:U32,z:U32)
+@fnptr
+fn vkc_cmd_draw_indirect(f:Ptr[U8],cmd:Ptr[U8],buffer:U64,offset:U64,count:U32,stride:U32)
+@fnptr
+fn vkc_cmd_draw_indexed_indirect(f:Ptr[U8],cmd:Ptr[U8],buffer:U64,offset:U64,count:U32,stride:U32)
 }
 impl vulkan.Device{
 /// A compute pipeline from the module `spv` (a `@shader(compute)` function written by `siq shader`) and the layouts of its bind groups.
@@ -2967,6 +3019,7 @@ self.compute_labelled([("",ds)])
 pub fn compute_labelled(self,spans:List[(Str,List[vulkan.Dispatch])])->Res[Unit,gpu.Err]!gpu{
 let runs=vulkan.dispatch_runs(spans)
 let ds=runs.0
+self.settle_dispatches(ds)?
 unsafe{
 let nul:Ptr[U8]=Ptr.null()
 for d in ds{
@@ -3029,6 +3082,7 @@ res
 }
 /// The bytes of a buffer made with `gpu.COPY_SRC` (after `compute`, the storage buffer a stage wrote), copied into a host-visible buffer: the host waits for the fence.
 pub fn read_buffer(self,b:vulkan.Buffer)->Res[Bytes,gpu.Err]!gpu{
+self.settle_buffer(b.handle)?
 unsafe{
 if (b.usage&gpu.COPY_SRC)==0{
 return err(vulkan.fail("VK071","read_buffer needs a buffer made with `gpu.COPY_SRC`"))
@@ -3206,6 +3260,7 @@ self.destroy_handle("vkDestroyDescriptorSetLayout",layout)
 return err(vulkan.fail("VK050","vkAllocateDescriptorSets gave {vulkan.result_name(ra.to[Int]())}"))
 }
 var sampled:List[vulkan.Image]=[]
+var held:List[U64]=[]
 let writes:Ptr[vulkan.SetWrite]=Ptr.alloc(entries.len()+1)
 let bufs:Ptr[vulkan.DescBuffer]=Ptr.alloc(entries.len()+1)
 let imgs:Ptr[vulkan.DescImage]=Ptr.alloc(entries.len()+1)
@@ -3213,6 +3268,7 @@ for(i,e)in entries.enumerate(){
 let kind=vulkan.Device.descriptor_kind(e.kind).to[U32]()
 match res[i]{
 Buf(b)=>{
+held.push(b.handle)
 bufs.offset(i).write(vulkan.DescBuffer{buffer:b.handle,offset:0,range:b.size.to[U64]()})
 writes.offset(i).write(vulkan.SetWrite{stype:35,next:nul,set:set,binding:e.binding.to[U32](),element:0,count:1,kind:kind,images:nul,buffers:Ptr.from_addr(bufs.offset(i).addr()),texel_views:nul})
 }
@@ -3231,7 +3287,7 @@ vkc_update_sets(self.f("vkUpdateDescriptorSets")?,self.dev,entries.len().to[U32]
 writes.free()
 bufs.free()
 imgs.free()
-ok(vulkan.BindGroup{handle:set,pool:pool,layout:layout,images:sampled,twins:twins})
+ok(vulkan.BindGroup{handle:set,pool:pool,layout:layout,images:sampled,buffers:held,twins:twins})
 }
 }
 pub fn destroy_bind_group(self,g:vulkan.BindGroup)!gpu{
@@ -4494,8 +4550,12 @@ self.end_frame_labelled(sc,frame,clear,depth,[("",draws)],capture)
 }
 /// `end_frame` with the draws in labelled spans, `[(label, draws), ..]` (as `render_labelled`): `Shown.timings` holds the GPU time of each label of an earlier frame (`d.set_timing(true)` first).
 pub fn end_frame_labelled(self,sc:vulkan.Swapchain,frame:vulkan.Frame,clear:gpu.Vec4,depth:Opt[vulkan.Image],spans:List[(Str,List[vulkan.Draw])],capture:Bool)->Res[vulkan.Shown,gpu.Err]!gpu{
+self.end_frame_inner(sc,frame,clear,depth,spans,[],capture)
+}
+fn end_frame_inner(self,sc:vulkan.Swapchain,frame:vulkan.Frame,clear:gpu.Vec4,depth:Opt[vulkan.Image],spans:List[(Str,List[vulkan.Draw])],inds:List[Opt[vulkan.Indirect]],capture:Bool)->Res[vulkan.Shown,gpu.Err]!gpu{
 let runs=vulkan.span_runs(spans)
 let draws=runs.0
+self.settle_draws(draws,inds)?
 unsafe{
 let nul:Ptr[U8]=Ptr.null()
 let st=sc.st.get()
@@ -4545,6 +4605,7 @@ self.reset_stamps(cmd,tpool,tbase,names.len()+3)?
 self.stamp_top(cmd,tpool,tbase)?
 }
 self.to_sampled(cmd,sampled)?
+self.record_clamps(cmd,inds)?
 let bi:Ptr[vulkan.PassBegin]=Ptr.alloc(1)
 bi.write(vulkan.PassBegin{stype:43,next:nul,pass:dr.pass,framebuffer:dr.fbs[frame.index],x:0,y:0,w:st.width.to[U32](),h:st.height.to[U32](),clear_count:total.to[U32](),clears:cv.ptr()})
 vkc_cmd_begin_pass(self.f("vkCmdBeginRenderPass")?,cmd,Ptr.from_addr(bi.addr()),0)
@@ -4552,7 +4613,7 @@ bi.free()
 if tpool!=0{
 self.stamp(cmd,tpool,tbase+1)?
 }
-let res=self.record_draws(cmd,st.width,st.height,draws,tpool,tbase,ends)
+let res=self.record_draws(cmd,st.width,st.height,draws,tpool,tbase,ends,inds)
 vkc_cmd_end_pass(self.f("vkCmdEndRenderPass")?,cmd)
 if tpool!=0 and res.is_ok(){
 if names.len()>0{
@@ -4748,7 +4809,7 @@ fn new_xfer(self,image:Bool,ded:Bool,target:U64,size:Int,usage:Int,img:Opt[vulka
 var st=self.xf.get()
 let id=st.next
 st.next=id+1
-st.items.push(vulkan.Xfer{id:id,image:image,state:0,why:"",ded:ded,target:target,buf:none,size:size,usage:usage,img:img,data:data,dest:dest,lvl:0,pos:0,started:false,chunks:[]})
+st.items.push(vulkan.Xfer{id:id,image:image,state:0,why:"",ded:ded,target:target,buf:none,size:size,usage:usage,img:img,data:data,range:false,base:0,dest:dest,lvl:0,pos:0,started:false,chunks:[]})
 self.xf.set(st)
 id
 }
@@ -5091,7 +5152,7 @@ none=>{
 match x.buf{
 some(b)=>{
 let rg:Ptr[vulkan.BufCopy]=Ptr.alloc(1)
-rg.write(vulkan.BufCopy{src:0,dst:pieces[0].1.to[U64](),size:pieces[0].2.to[U64]()})
+rg.write(vulkan.BufCopy{src:0,dst:(x.base+pieces[0].1).to[U64](),size:pieces[0].2.to[U64]()})
 vkc_cmd_copy_buffer(self.f("vkCmdCopyBuffer")?,cmd,stg.handle,b.handle,1,Ptr.from_addr(rg.addr()))
 rg.free()
 if last{
@@ -5191,7 +5252,9 @@ y.why=why
 y.state=3
 match y.buf{
 some(b)=>{
+if not y.range{
 self.destroy_buffer(b)
+}
 y.buf=none
 }
 none=>{}
@@ -5430,5 +5493,331 @@ st.lingering=[]
 st.closed=true
 self.xf.set(st)
 }
+}
+}
+// ---- C53: writes to a range of a buffer and copies between buffers; C47: indirect draws (the counts are written by a shader) ----
+/// `n` bytes at `offset` of a buffer of `size` bytes: both multiples of 4 (the rule of `gpu.soft`'s `write_buffer`) and inside it.
+fn range_check(what:Str,size:Int,offset:Int,n:Int)->Res[Unit,gpu.Err]{
+if offset<0 or n<0 or offset%4!=0 or n%4!=0 or offset+n>size{
+return err(vulkan.fail("VK090","{what}: {n} bytes at offset {offset} must be multiples of 4 and inside a buffer of {size} bytes"))
+}
+ok(())
+}
+fn hex_nibble(c:Int)->Int{
+if c>=97{
+c-87
+}else if c>=65{
+c-55
+}else{
+c-48
+}
+}
+/// The SPIR-V of the shader that clamps the counts of an indirect draw (`create_indirect`): the function `indirect_clamp` of `compiler/tests/vulkan/src/clampsrc.sq`, one invocation: it reads the two counts at word `io[0]` of
+/// the buffer `src`, replaces a count above its cap (`io[1]`, `io[2]`, a count of 2^31 and more is above) by the cap and writes the five words of a draw command to `io[8]` to `io[12]` (the other words 0).
+pub fn indirect_clamp_spirv()->Bytes{
+let h=[
+"0302230700030100000000004b0000000000000011000200010000000e00030000000000010000000f00060005000000030000006d61696e000000000b000000100006000300000011000000010000000100000001000000470004000b0000000b0000001c000000480005001100000000000000230000000000000047000400120000000600000004000000480005001300000000000000230000000000000047000300130000000200000047000400150000002200000000000000470004001500000021000000",
+"010000004800050019000000000000002300000000000000470004001a0000000600000004000000480005001b000000000000002300000000000000480004001b0000000000000018000000470003001b00000002000000470004001d0000002200000000000000470004001d00000021000000000000001300020001000000210003000200000001000000160003000500000020000000150004000600000020000000010000001400020007000000170004000800000005000000040000001700040009000000",
+"0600000003000000200004000a00000001000000090000003b0004000a0000000b000000010000002b0004000600000010000000000000001e00030011000000060000001d00030012000000110000001e000300130000001200000020000400140000000c000000130000003b00040014000000150000000c00000020000400160000000c000000060000001e00030019000000060000001d0003001a000000190000001e0003001b0000001a000000200004001c0000000c0000001b0000003b0004001c000000",
+"1d0000000c0000002b0004000600000020000000010000002b0004000600000026000000020000002b0004000600000037000000080000002b000400060000003b000000090000002b000400060000003f0000000a0000002b00040006000000430000000b0000002b00040006000000470000000c0000003600050001000000030000000000000002000000f8000200040000003d000400090000000c0000000b00000051000500060000000d0000000c0000000000000051000500060000000e0000000c000000",
+"0100000051000500060000000f0000000c00000002000000410007001600000017000000150000001000000010000000100000003d00040006000000180000001700000041000700160000001e0000001d0000001000000018000000100000003d000400060000001f0000001e00000080000500060000002100000018000000200000004100070016000000220000001d0000001000000021000000100000003d000400060000002300000022000000410007001600000024000000150000001000000020000000",
+"100000003d000400060000002500000024000000410007001600000027000000150000001000000026000000100000003d000400060000002800000027000000b100050007000000290000001f00000010000000ad000500070000002a0000001f00000025000000a6000500070000002b000000290000002a000000f70003002e00000000000000fa0004002b0000002c0000002d000000f80002002c000000f90002002e000000f80002002d000000f90002002e000000f80002002e000000f500070006000000",
+"2f000000250000002c0000001f0000002d000000b100050007000000300000002300000010000000ad00050007000000310000002300000028000000a600050007000000320000003000000031000000f70003003500000000000000fa000400320000003300000034000000f800020033000000f900020035000000f800020034000000f900020035000000f800020035000000f5000700060000003600000028000000330000002300000034000000410007001600000038000000150000001000000037000000",
+"100000003d00040006000000390000003800000041000700160000003a000000150000001000000037000000100000003e0003003a0000002f00000041000700160000003c00000015000000100000003b000000100000003d000400060000003d0000003c00000041000700160000003e00000015000000100000003b000000100000003e0003003e0000003600000041000700160000004000000015000000100000003f000000100000003d000400060000004100000040000000410007001600000042000000",
+"15000000100000003f000000100000003e0003004200000010000000410007001600000044000000150000001000000043000000100000003d000400060000004500000044000000410007001600000046000000150000001000000043000000100000003e0003004600000010000000410007001600000048000000150000001000000047000000100000003d00040006000000490000004800000041000700160000004a000000150000001000000047000000100000003e0003004a00000010000000fd000100",
+"38000100"
+].join("").bytes()
+var l:List[Int]=[]
+var i=0
+while i+1<h.len(){
+l.push(vulkan.hex_nibble(h[i])*16+vulkan.hex_nibble(h[i+1]))
+i+=2
+}
+Bytes.of(l)
+}
+/// An indirect draw prepared by `d.create_indirect`: the buffer a shader wrote the counts into, where in it, whether the draw is indexed, the caps, and a small buffer and bind group of its own that the clamping pass writes. Used
+/// with a `Draw` in `d.render_indirect` and `d.end_frame_indirect`; `d.destroy_indirect` frees it.
+pub struct Indirect{
+pub args:vulkan.Buffer
+pub offset:Int
+pub indexed:Bool
+pub max_count:Int
+pub max_instances:Int
+scratch:vulkan.Buffer
+group:vulkan.BindGroup
+}
+/// The draws and the indirect parts of the items of labelled spans, in the order `span_runs` gives them (a span without items is left out).
+fn split_spans(spans:List[(Str,List[(vulkan.Draw,Opt[vulkan.Indirect])])])->(List[(Str,List[vulkan.Draw])],List[Opt[vulkan.Indirect]]){
+var out:List[(Str,List[vulkan.Draw])]=[]
+var inds:List[Opt[vulkan.Indirect]]=[]
+for sp in spans{
+if sp.1.is_empty(){
+continue
+}
+var ds:List[vulkan.Draw]=[]
+for it in sp.1{
+ds.push(it.0)
+inds.push(it.1)
+}
+out.push((sp.0,ds))
+}
+(out,inds)
+}
+impl vulkan.Device{
+/// Writes `data` at byte `offset` of a buffer (a device-local one: through a staging buffer, in pieces of 16 MiB, each copied, submitted and waited for; a host buffer: as `write_host`). `offset` and `data.len()` are multiples
+/// of 4 and the range is inside the buffer, else `VK090`; a device-local buffer needs `gpu.COPY_DST` (`VK091`; `upload` adds it). The rest of the buffer is not touched. On `gpu.soft` this is `queue.write_buffer`.
+pub fn write_range(self,b:vulkan.Buffer,offset:Int,data:Bytes)->Res[Unit,gpu.Err]!gpu{
+vulkan.range_check("write_range",b.size,offset,data.len())?
+let n=data.len()
+if n==0{
+return ok(())
+}
+self.settle_buffer(b.handle)?
+if b.host{
+unsafe{
+vulkan.host_write(vulkan.at_byte(b.mem.mapped,offset),data)
+}
+return ok(())
+}
+if(b.usage&gpu.COPY_DST)==0{
+return err(vulkan.fail("VK091","write_range: the buffer lacks COPY_DST; create it with `gpu.COPY_DST` (`upload` adds it)"))
+}
+let csz=if n<16777216{n}else{16777216}
+let stg=self.create_cached((csz+15)/16*16,gpu.COPY_SRC)?
+var pos=0
+var res:Res[Unit,gpu.Err]=ok(())
+while pos<n and res.is_ok(){
+let m=if n-pos<csz{n-pos}else{csz}
+unsafe{
+vulkan.host_write_range(stg.mem.mapped,data,pos,m)
+}
+res=self.copy_range(stg,0,b,offset+pos,m)
+pos+=m
+}
+self.destroy_buffer(stg)
+res
+}
+/// `write_range` in the background: returns at once with a `Pending[()]` (`done()`, `take()`), the bytes are copied to the card in chunks over the next frames (`upload_async`'s budget and cap) on the graphics queue, and a last barrier
+/// makes them visible to later work. Do not use the buffer before `take()`: a draw, dispatch, read or copy that meets it finishes the write first (it waits), `destroy_buffer` cancels it (`VK083` at `take`). A range that overlaps one
+/// still on its way is `VK089` (disjoint ranges of one buffer may be on their way together).
+pub fn write_range_async(self,b:vulkan.Buffer,offset:Int,data:Bytes)->Res[vulkan.Pending[()],gpu.Err]!gpu{
+if self.xf.get().closed{
+return err(vulkan.fail("VK082","the device was closed"))
+}
+let n=data.len()
+vulkan.range_check("write_range_async",b.size,offset,n)?
+if not b.host and (b.usage&gpu.COPY_DST)==0{
+return err(vulkan.fail("VK091","write_range_async: the buffer lacks COPY_DST; create it with `gpu.COPY_DST` (`upload_async` adds it)"))
+}
+for x in self.xf.get().items{
+if x.range and x.target==b.handle and x.state<2 and offset<x.base+x.size and x.base<offset+n{
+return err(vulkan.fail("VK089","this range of the buffer has a background write that has not landed (take it first)"))
+}
+}
+if b.host{
+self.write_range(b,offset,data)?
+}
+var st=self.xf.get()
+let id=st.next
+st.next=id+1
+st.items.push(vulkan.Xfer{id:id,image:false,state:if b.host{2}else{0},why:"",ded:false,target:b.handle,buf:some(b),size:n,usage:0,img:none,data:if b.host{[]}else{[data]},range:true,base:offset,dest:[],lvl:0,pos:0,started:false,chunks:[]})
+self.xf.set(st)
+ok(vulkan.Pending{dev:self,id:id,make:|_b:Opt[vulkan.Buffer]|()})
+}
+/// Copies `n` bytes from `src_off` of `src` to `dst_off` of `dst` on the card (copy, submit, wait): `src` has `gpu.COPY_SRC`, `dst` `gpu.COPY_DST` (`VK091`), the offsets and `n` are multiples of 4 and both ranges are inside their
+/// buffers (`VK090`), and inside one buffer the ranges must not overlap (`VK092`). On `gpu.soft` this is `encoder.copy_buffer_to_buffer`.
+pub fn copy_buffer(self,src:vulkan.Buffer,dst:vulkan.Buffer,src_off:Int,dst_off:Int,n:Int)->Res[Unit,gpu.Err]!gpu{
+if(src.usage&gpu.COPY_SRC)==0 or(dst.usage&gpu.COPY_DST)==0{
+return err(vulkan.fail("VK091","copy_buffer: the source needs `gpu.COPY_SRC` and the destination `gpu.COPY_DST`"))
+}
+vulkan.range_check("copy_buffer (source)",src.size,src_off,n)?
+vulkan.range_check("copy_buffer (destination)",dst.size,dst_off,n)?
+if src.handle==dst.handle and n>0 and src_off<dst_off+n and dst_off<src_off+n{
+return err(vulkan.fail("VK092","copy_buffer: the ranges {src_off} and {dst_off} of {n} bytes overlap in one buffer"))
+}
+if n==0{
+return ok(())
+}
+self.settle_buffer(src.handle)?
+self.settle_buffer(dst.handle)?
+self.copy_range(src,src_off,dst,dst_off,n)
+}
+/// Whether a write to a range of a buffer is on its way.
+fn has_range_xfers(self)->Bool{
+for x in self.xf.get().items{
+if x.range and x.state<2{
+return true
+}
+}
+false
+}
+/// A buffer that a draw, a dispatch, a read or a copy is about to use: a background write to it that has not landed is finished first (it waits), so using it early is slow, never wrong.
+fn settle_buffer(self,handle:U64)->Res[Unit,gpu.Err]!gpu{
+for x in self.xf.get().items{
+if x.range and x.target==handle and x.state<2{
+let _s=self.xfer_drive(x.id)?
+}
+}
+ok(())
+}
+fn settle_draws(self,draws:List[vulkan.Draw],inds:List[Opt[vulkan.Indirect]])->Res[Unit,gpu.Err]!gpu{
+if not self.has_range_xfers(){
+return ok(())
+}
+for d in draws{
+for b in d.vertex{
+self.settle_buffer(b.handle)?
+}
+match d.index{
+some(ib)=>self.settle_buffer(ib.handle)?
+none=>{}
+}
+for g in d.groups{
+for h in g.buffers{
+self.settle_buffer(h)?
+}
+}
+}
+for o in inds{
+match o{
+some(i)=>self.settle_buffer(i.args.handle)?
+none=>{}
+}
+}
+ok(())
+}
+fn settle_dispatches(self,ds:List[vulkan.Dispatch])->Res[Unit,gpu.Err]!gpu{
+if not self.has_range_xfers(){
+return ok(())
+}
+for d in ds{
+for g in d.groups{
+for h in g.buffers{
+self.settle_buffer(h)?
+}
+}
+}
+ok(())
+}
+/// `destroy_buffer` while a write to the buffer is not taken: the chunks are waited for and freed, and `take` says the buffer was destroyed.
+fn cancel_buffer_xfers(self,handle:U64)!gpu{
+var st=self.xf.get()
+if st.closed{
+return
+}
+var items=st.items
+for i in 0..items.len(){
+let x=items[i]
+if x.range and x.target==handle and x.state!=3{
+items[i]=self.abort(x,"the buffer was destroyed before the write to it was taken")
+}
+}
+st.items=items
+self.xf.set(st)
+}
+fn clamp_pipeline(self)->Res[vulkan.ComputePipeline,gpu.Err]!gpu{
+let have=self.clamp.get()
+if have.len()>0{
+return ok(have[0])
+}
+let lay=[[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Storage}]]
+let p=self.create_compute_pipeline(vulkan.indirect_clamp_spirv(),lay)?
+self.clamp.set([p])
+ok(p)
+}
+/// An indirect draw (C47): the vertex count (an index count if `indexed`) and the instance count are the first two words at byte `offset` of `args`, which a compute stage wrote (a `gpu.Storage[Int]`: the buffer has `gpu.STORAGE`;
+/// the 16 bytes of `VkDrawIndirectCommand`, or 20 of the indexed one, are inside it; `offset` a multiple of 4, else `VK094`). Before the pass the card clamps both words, read as unsigned numbers, to `max_count` and `max_instances`
+/// (a pass of its own, one invocation, into a buffer of the draw's: the buffer `args` is not changed), so a count a shader got wrong draws at most the caps, never reads past them. The other two words are ignored: the draw starts at
+/// vertex 0 and instance 0. No read-back to the host. Use it in `render_indirect` or `end_frame_indirect` with a `Draw` whose `count`, `instances`, `first`, `base_vertex` and `first_instance` are not used.
+pub fn create_indirect(self,args:vulkan.Buffer,offset:Int,indexed:Bool,max_count:Int,max_instances:Int)->Res[vulkan.Indirect,gpu.Err]!gpu{
+let need=if indexed{20}else{16}
+if(args.usage&gpu.STORAGE)==0{
+return err(vulkan.fail("VK094","create_indirect: the buffer needs `gpu.STORAGE`: a shader writes the counts into it"))
+}
+if offset<0 or offset%4!=0 or offset+need>args.size{
+return err(vulkan.fail("VK094","create_indirect: offset {offset} must be a multiple of 4 and leave {need} bytes in a buffer of {args.size}"))
+}
+if max_count<0 or max_instances<0 or max_count>2147483647 or max_instances>2147483647{
+return err(vulkan.fail("VK094","create_indirect: the caps {max_count} and {max_instances} are 0 to 2147483647"))
+}
+let _pipe=self.clamp_pipeline()?
+let scratch=self.create_buffer(64,gpu.STORAGE|1048576,true)?
+unsafe{
+vulkan.host_write(scratch.mem.mapped,gpu.u32s([offset/4,max_count,max_instances,0,0,0,0,0,0,0,0,0,0,0,0,0]))
+}
+let entries=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Storage}]
+let g=match self.create_bind_group(entries,[vulkan.Bound.Buf(args),vulkan.Bound.Buf(scratch)]){
+ok(x)=>x
+err(e)=>{
+self.destroy_buffer(scratch)
+return err(e)
+}
+}
+ok(vulkan.Indirect{args:args,offset:offset,indexed:indexed,max_count:max_count,max_instances:max_instances,scratch:scratch,group:g})
+}
+pub fn destroy_indirect(self,i:vulkan.Indirect)!gpu{
+self.destroy_bind_group(i.group)
+self.destroy_buffer(i.scratch)
+}
+/// The clamping passes of the indirect draws of a pass, recorded before it: a barrier (an earlier frame's draw read the scratch buffer, an earlier write put the counts there), one dispatch for each, a barrier to the indirect read.
+fn record_clamps(self,cmd:Ptr[U8],inds:List[Opt[vulkan.Indirect]])->Res[Unit,gpu.Err]!gpu{
+var live:List[vulkan.Indirect]=[]
+for o in inds{
+match o{
+some(i)=>{
+var seen=false
+for l in live{
+if l.scratch.handle==i.scratch.handle{
+seen=true
+}
+}
+if not seen{
+live.push(i)
+}
+}
+none=>{}
+}
+}
+if live.is_empty(){
+return ok(())
+}
+let cp=self.clamp_pipeline()?
+unsafe{
+let nul:Ptr[U8]=Ptr.null()
+let mb:Ptr[vulkan.MemBarrier]=Ptr.alloc(1)
+// DRAW_INDIRECT, COMPUTE_SHADER, TRANSFER and HOST (0x5802) reads and writes before COMPUTE_SHADER (0x800) reads and writes of storage.
+mb.write(vulkan.MemBarrier{stype:46,next:nul,src:20545,dst:96})
+vkc_cmd_barrier(self.f("vkCmdPipelineBarrier")?,cmd,22530,2048,0,1,Ptr.from_addr(mb.addr()),0,nul,0,nul)
+vkc_cmd_bind_pipeline(self.f("vkCmdBindPipeline")?,cmd,1,cp.handle)
+let sets:Ptr[U64]=Ptr.alloc(1)
+for i in live{
+sets.write(i.group.handle)
+vkc_cmd_bind_sets(self.f("vkCmdBindDescriptorSets")?,cmd,1,cp.layout,0,1,sets,0,Ptr.null())
+vkc_cmd_dispatch(self.f("vkCmdDispatch")?,cmd,1,1,1)
+}
+sets.free()
+// COMPUTE_SHADER writes before the DRAW_INDIRECT (0x2) read of the command.
+mb.write(vulkan.MemBarrier{stype:46,next:nul,src:64,dst:1})
+vkc_cmd_barrier(self.f("vkCmdPipelineBarrier")?,cmd,2048,2,0,1,Ptr.from_addr(mb.addr()),0,nul,0,nul)
+mb.free()
+}
+ok(())
+}
+/// `render` with indirect draws: the items are draws, each with `some(indirect)` (its counts come from the card, see `create_indirect`) or `none` (a plain draw), in order.
+pub fn render_indirect(self,colors:List[vulkan.ColorAtt],depth:Opt[vulkan.DepthAtt],items:List[(vulkan.Draw,Opt[vulkan.Indirect])])->Res[Unit,gpu.Err]!gpu{
+self.render_indirect_labelled(colors,depth,[("",items)])
+}
+/// `render_indirect` with the items in labelled spans, as `render_labelled`.
+pub fn render_indirect_labelled(self,colors:List[vulkan.ColorAtt],depth:Opt[vulkan.DepthAtt],spans:List[(Str,List[(vulkan.Draw,Opt[vulkan.Indirect])])])->Res[Unit,gpu.Err]!gpu{
+let sp=vulkan.split_spans(spans)
+self.render_inner(colors,depth,sp.0,sp.1)
+}
+/// `end_frame` with indirect draws (as `render_indirect`): the clamping passes are recorded in the frame's command buffer before its pass, with no wait for the queue.
+pub fn end_frame_indirect(self,sc:vulkan.Swapchain,frame:vulkan.Frame,clear:gpu.Vec4,depth:Opt[vulkan.Image],items:List[(vulkan.Draw,Opt[vulkan.Indirect])],capture:Bool)->Res[vulkan.Shown,gpu.Err]!gpu{
+self.end_frame_indirect_labelled(sc,frame,clear,depth,[("",items)],capture)
+}
+pub fn end_frame_indirect_labelled(self,sc:vulkan.Swapchain,frame:vulkan.Frame,clear:gpu.Vec4,depth:Opt[vulkan.Image],spans:List[(Str,List[(vulkan.Draw,Opt[vulkan.Indirect])])],capture:Bool)->Res[vulkan.Shown,gpu.Err]!gpu{
+let sp=vulkan.split_spans(spans)
+self.end_frame_inner(sc,frame,clear,depth,sp.0,sp.1,capture)
 }
 }

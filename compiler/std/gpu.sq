@@ -1750,6 +1750,8 @@ pub first:Int
 pub base_vertex:Int
 pub first_instance:Int
 pub stencil_ref:Int
+/// An indirect draw (`draw_indirect`): the buffer and the byte offset of its words; `count` and `instances` are then the caps, and `gpu.soft` reads the words when the pass runs.
+pub ind:Opt[(gpu.Buffer,Int)]
 }
 /// A recorded render pass.
 pub struct PassRec{
@@ -1919,7 +1921,7 @@ some(e)=>self.fail(e)
 none=>self.cmds.push(gpu.Cmd.Compute(p.dispatches))
 }
 }
-/// Copies `size` bytes (a multiple of 4) between buffers; `src` has COPY_SRC, `dst` COPY_DST, the offsets are multiples of 4 and the ranges fit.
+/// Copies `size` bytes (a multiple of 4) between buffers; `src` has COPY_SRC, `dst` COPY_DST, the offsets are multiples of 4 and the ranges fit (inside one buffer they must not overlap).
 pub fn copy_buffer_to_buffer(mut self,src:gpu.Buffer,so:Int,dst:gpu.Buffer,dofs:Int,size:Int){
 if(src.usage&gpu.COPY_SRC)==0 or(dst.usage&gpu.COPY_DST)==0{
 self.fail(gpu.fail("GPU060","copy: `{src.label}` needs COPY_SRC and `{dst.label}` COPY_DST"))
@@ -1927,6 +1929,8 @@ self.fail(gpu.fail("GPU060","copy: `{src.label}` needs COPY_SRC and `{dst.label}
 self.fail(gpu.fail("GPU061","copy: offsets {so} and {dofs} and size {size} must be multiples of 4 and inside both buffers ({src.size} and {dst.size} bytes)"))
 }else if src.dev!=self.dev.id or dst.dev!=self.dev.id{
 self.fail(gpu.fail("GPU010","copy: a buffer belongs to another device"))
+}else if src.id==dst.id and size>0 and so<dofs+size and dofs<so+size{
+self.fail(gpu.fail("GPU061","copy: the ranges {so} and {dofs} of {size} bytes overlap in `{src.label}` (a device refuses a copy inside one buffer that overlaps)"))
 }else{
 self.cmds.push(gpu.Cmd.CopyBB{src:src,so:so,dst:dst,dofs:dofs,size:size})
 }
@@ -2184,7 +2188,7 @@ return
 }
 }
 }
-fn record(mut self,indexed:Bool,count:Int,instances:Int,first:Int,base:Int,first_instance:Int){
+fn record(mut self,indexed:Bool,count:Int,instances:Int,first:Int,base:Int,first_instance:Int,ind:Opt[(gpu.Buffer,Int)]){
 if self.failed.is_some(){
 return
 }
@@ -2193,15 +2197,48 @@ if self.failed.is_some(){
 return
 }
 let p=self.pipeline.unwrap()
-self.rec.draws.push(gpu.DrawRec{pipeline:p,vbufs:self.vbufs,ibuf:self.ibuf,groups:self.groups,viewport:self.viewport,scissor:self.scissor,blend_const:self.blend_const,indexed:indexed,count:count,instances:instances,first:first,base_vertex:base,first_instance:first_instance,stencil_ref:self.stencil_ref})
+self.rec.draws.push(gpu.DrawRec{pipeline:p,vbufs:self.vbufs,ibuf:self.ibuf,groups:self.groups,viewport:self.viewport,scissor:self.scissor,blend_const:self.blend_const,indexed:indexed,count:count,instances:instances,first:first,base_vertex:base,first_instance:first_instance,stencil_ref:self.stencil_ref,ind:ind})
 }
 /// Draws `vertex_count` vertices (from `first_vertex`) of `instance_count` instances (from `first_instance`).
 pub fn draw(mut self,vertex_count:Int,instance_count:Int,first_vertex:Int,first_instance:Int){
-self.record(false,vertex_count,instance_count,first_vertex,0,first_instance)
+self.record(false,vertex_count,instance_count,first_vertex,0,first_instance,none)
 }
 /// Draws `index_count` indices of the index buffer (from index `first_index`, each plus `base_vertex`) of `instance_count` instances.
 pub fn draw_indexed(mut self,index_count:Int,instance_count:Int,first_index:Int,base_vertex:Int,first_instance:Int){
-self.record(true,index_count,instance_count,first_index,base_vertex,first_instance)
+self.record(true,index_count,instance_count,first_index,base_vertex,first_instance,none)
+}
+/// The draw whose counts a shader wrote (C47): the words at `offset` of `args` (a buffer with `STORAGE`; `offset` a multiple of 4, 4 words from it inside the buffer) are the vertex count and the instance count, as the first two words of Vulkan's
+/// `VkDrawIndirectCommand`; the other two words are ignored (the draw starts at vertex 0 and instance 0). Both are read when the pass runs, as unsigned numbers, and clamped to `max_count` and `max_instances`: a count a shader got wrong
+/// draws at most the caps, never more, and the caps are what the vertex buffers are checked against here. The same on a device (`vulkan.Indirect`).
+pub fn draw_indirect(mut self,args:gpu.Buffer,offset:Int,max_count:Int,max_instances:Int){
+if self.indirect_ok(args,offset,16,max_count,max_instances){
+self.record(false,max_count,max_instances,0,0,0,some((args,offset)))
+}
+}
+/// `draw_indirect` for the indexed draw: the first two words are the index count and the instance count (`VkDrawIndexedIndirectCommand` has 5 words, all inside the buffer); the draw starts at index 0, base vertex 0, instance 0.
+pub fn draw_indexed_indirect(mut self,args:gpu.Buffer,offset:Int,max_count:Int,max_instances:Int){
+if self.indirect_ok(args,offset,20,max_count,max_instances){
+self.record(true,max_count,max_instances,0,0,0,some((args,offset)))
+}
+}
+fn indirect_ok(mut self,args:gpu.Buffer,offset:Int,bytes:Int,max_count:Int,max_instances:Int)->Bool{
+if self.failed.is_some(){
+return false
+}
+if args.dev!=self.dev.id{
+self.fail(gpu.fail("GPU010","draw_indirect: buffer `{args.label}` belongs to another device"))
+}else if not args.alive.get(){
+self.fail(gpu.dead(args.label,"buffer"))
+}else if(args.usage&gpu.STORAGE)==0{
+self.fail(gpu.fail("GPU120","draw_indirect: buffer `{args.label}` lacks STORAGE; the counts are written by a shader into a `gpu.Storage` buffer"))
+}else if offset<0 or offset%4!=0 or offset+bytes>args.size{
+self.fail(gpu.fail("GPU120","draw_indirect: offset {offset} must be a multiple of 4 and leave {bytes} bytes in the {args.size} bytes of `{args.label}`"))
+}else if max_count<0 or max_instances<0{
+self.fail(gpu.fail("GPU120","draw_indirect: the caps {max_count} and {max_instances} must not be negative"))
+}else{
+return true
+}
+false
 }
 }
 impl gpu.ComputePass{
@@ -4888,7 +4925,38 @@ frags+=gpu.ref_frag_px(pc,pd,f,has_frag,pr,pr.minx,pr.miny,y0,1.0,0.0,0.0,mut b0
 }
 gpu.BandOut{colors:[b0,b1,b2,b3],depth:db,stencil:sb,frags:frags}
 }
-fn exec_pass(dev:gpu.Device,p:gpu.PassRec){
+// The words of an indirect draw as the pass runs: the vertex (or index) count and the instance count, each an unsigned 32-bit number clamped to the caps the draw was recorded with.
+fn resolve_indirect(p:gpu.PassRec)->gpu.PassRec{
+var any=false
+for d in p.draws{
+if d.ind.is_some(){
+any=true
+}
+}
+if not any{
+return p
+}
+var out:List[gpu.DrawRec]=[]
+for d in p.draws{
+match d.ind{
+none=>out.push(d)
+some(a)=>{
+let b=a.0.data.get()
+let o=a.1
+let c=b[o].to[Int]()|(b[o+1].to[Int]()<<8)|(b[o+2].to[Int]()<<16)|(b[o+3].to[Int]()<<24)
+let n=b[o+4].to[Int]()|(b[o+5].to[Int]()<<8)|(b[o+6].to[Int]()<<16)|(b[o+7].to[Int]()<<24)
+var e=d
+e.count=if c>d.count{d.count}else{c}
+e.instances=if n>d.instances{d.instances}else{n}
+e.ind=none
+out.push(e)
+}
+}
+}
+gpu.PassRec{label:p.label,colors:p.colors,depth:p.depth,draws:out,width:p.width,height:p.height}
+}
+fn exec_pass(dev:gpu.Device,p0:gpu.PassRec){
+let p=gpu.resolve_indirect(p0)
 let w=p.width
 let h=p.height
 var draws:List[gpu.PDraw]=[]

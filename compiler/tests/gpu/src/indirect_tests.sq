@@ -1,0 +1,158 @@
+use pkg.scenes
+// Indirect draws and writes to a range of a buffer on `gpu.soft` (C47, C53). A target of 8 by 1 pixels, instance `i` of the draw is the quad that fills pixel `i`: the pixels that are lit are the
+// instances that were drawn, so the picture counts them. The counts of a draw are the first two words at an offset of a buffer, read when the pass runs (not when it is recorded) and clamped to the caps
+// of `draw_indirect`; a buffer without STORAGE, an offset that is not a multiple of 4 and too few bytes are `GPU120`. `write_buffer` changes only its range and `copy_buffer_to_buffer` refuses
+// ranges that overlap inside one buffer (a device does). `tests/vulkan/src/cull.sq` and `ranges.sq` draw the same on a card and on `gpu.soft`.
+fn quad_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+let i=v.instance_index
+let qx=(v.vertex_index%2).to[F32]()
+let qy=(v.vertex_index/2).to[F32]()
+gpu.VertexOut{pos:gpu.v4(-1.0+(i.to[F32]()+qx)*0.25,-1.0+qy*2.0,0.5,1.0),v:[]}
+}
+fn white_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+gpu.color(gpu.v4(1.0,1.0,1.0,1.0))
+}
+fn pipeline(dev:gpu.Device)->gpu.RenderPipeline!gpu{
+scenes.expect(dev.create_render_pipeline(gpu.RenderPipelineDesc{label:"quads",vertex:quad_vs,fragment:some(white_fs),buffers:[],varyings:0,topology:gpu.Topology.TriangleStrip,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:none,layouts:[],derivs:false,frag_depth:false}))
+}
+fn target(dev:gpu.Device)->gpu.Texture!gpu{
+scenes.expect(dev.create_texture(8,1,gpu.Format.Rgba8,gpu.TARGET|gpu.COPY_SRC,"rt"))
+}
+// The pixels that are lit, as a list of columns.
+fn lit(px:Bytes)->List[Int]{
+var out:List[Int]=[]
+for i in 0..8{
+if px.byte_at(i*4)>128{
+out.push(i)
+}
+}
+out
+}
+fn cols(n:Int)->List[Int]{
+var out:List[Int]=[]
+for i in 0..n{
+out.push(i)
+}
+out
+}
+// A pass with one indirect draw (the counts at word `at` of a buffer holding `words`, caps `maxc` and `maxi`); `late` is written to the buffer after the pass was recorded and before it is submitted.
+fn run(words:List[Int],at:Int,maxc:Int,maxi:Int,late:Opt[List[Int]])->List[Int]!gpu{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let ab=scenes.expect(dev.create_buffer_with(gpu.STORAGE|gpu.COPY_DST,gpu.u32s(words),"args"))
+let pl=quad_vs_pipeline(dev)
+let t=target(dev)
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"p",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.0,0.0,0.0,1.0))],depth:none})
+p.set_pipeline(pl)
+p.draw_indirect(ab,at,maxc,maxi)
+e.end_pass(own p)
+let cb=scenes.expect(e.finish())
+match late{
+some(w)=>scenes.expect(q.write_buffer(ab,0,gpu.u32s(w)))
+none=>{}
+}
+scenes.expect(q.submit([cb]))
+lit(scenes.expect(q.read_texture(t)))
+}
+fn quad_vs_pipeline(dev:gpu.Device)->gpu.RenderPipeline!gpu{
+pipeline(dev)
+}
+test"an indirect draw draws as many instances as the buffer says"{
+assert run([4,3,0,0],0,4,8,none)==cols(3)
+assert run([4,8,0,0],0,4,8,none)==cols(8)
+assert run([4,0,0,0],0,4,8,none)==[]
+assert run([0,5,0,0],0,4,8,none)==[]
+// the words are at an offset of the buffer
+assert run([9,9,4,2,0,0],8,4,8,none)==cols(2)
+}
+test"the counts are read when the pass runs, not when it is recorded"{
+assert run([4,1,0,0],0,4,8,some([4,5,0,0]))==cols(5)
+assert run([4,7,0,0],0,4,8,some([4,2,0,0]))==cols(2)
+}
+test"the counts are clamped to the caps: a count above its cap, 2^31 and more, a vertex count above 4"{
+assert run([4,1000,0,0],0,4,6,none)==cols(6)
+assert run([4,4294967295,0,0],0,4,3,none)==cols(3)
+assert run([4,2147483648,0,0],0,4,5,none)==cols(5)
+assert run([4,2147483647,0,0],0,4,2,none)==cols(2)
+// a vertex count above its cap of 4 draws the quad, not more vertices; a strip of 2 vertices draws nothing
+assert run([100,3,0,0],0,4,8,none)==cols(3)
+assert run([2,3,0,0],0,4,8,none)==[]
+assert run([4,3,0,0],0,4,0,none)==[]
+assert run([4,3,0,0],0,0,8,none)==[]
+}
+test"the first two words are all that is read: the draw starts at vertex 0 and instance 0"{
+assert run([4,3,7,5],0,4,8,none)==cols(3)
+}
+test"an indexed indirect draw reads the index count and the instance count"{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let ab=scenes.expect(dev.create_buffer_with(gpu.STORAGE,gpu.u32s([4,6,0,0,0]),"args"))
+let ib=scenes.expect(dev.create_buffer_with(gpu.INDEX,gpu.u16s([0,1,2,3]),"ib"))
+let pl=pipeline(dev)
+let t=target(dev)
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"p",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.0,0.0,0.0,1.0))],depth:none})
+p.set_pipeline(pl)
+p.set_index_buffer(ib,gpu.IndexFormat.U16,0)
+p.draw_indexed_indirect(ab,0,4,7)
+e.end_pass(own p)
+scenes.expect(q.submit([scenes.expect(e.finish())]))
+assert lit(scenes.expect(q.read_texture(t)))==cols(6)
+}
+fn refused(dev:gpu.Device,args:gpu.Buffer,at:Int,indexed:Bool)->Str!gpu{
+let pl=pipeline(dev)
+let t=target(dev)
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"p",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.0,0.0,0.0,1.0))],depth:none})
+p.set_pipeline(pl)
+if indexed{
+let ib=scenes.expect(dev.create_buffer_with(gpu.INDEX,gpu.u16s([0,1,2,3]),"ib"))
+p.set_index_buffer(ib,gpu.IndexFormat.U16,0)
+p.draw_indexed_indirect(args,at,4,8)
+}else{
+p.draw_indirect(args,at,4,8)
+}
+e.end_pass(own p)
+match e.finish(){
+ok(_)=>"ok"
+err(x)=>x.code
+}
+}
+test"draw_indirect refuses a buffer without STORAGE, a bad offset and too few bytes"{
+let dev=gpu.soft().unwrap()
+let plain=scenes.expect(dev.create_buffer(64,gpu.COPY_SRC,"plain"))
+let good=scenes.expect(dev.create_buffer(64,gpu.STORAGE,"good"))
+assert refused(dev,plain,0,false)=="GPU120"
+assert refused(dev,good,2,false)=="GPU120"
+assert refused(dev,good,-4,false)=="GPU120"
+assert refused(dev,good,52,false)=="GPU120"
+assert refused(dev,good,48,false)=="ok"
+assert refused(dev,good,48,true)=="GPU120"
+assert refused(dev,good,44,true)=="ok"
+}
+test"write_buffer changes only its range and copy_buffer_to_buffer inside one buffer must not overlap"{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let b=scenes.expect(dev.create_buffer_with(gpu.STORAGE|gpu.COPY_SRC|gpu.COPY_DST,gpu.u32s([1,2,3,4,5,6,7,8]),"b"))
+scenes.expect(q.write_buffer(b,8,gpu.u32s([30,40])))
+assert scenes.expect(q.read_buffer(b,0,32))==gpu.u32s([1,2,30,40,5,6,7,8])
+assert q.write_buffer(b,28,gpu.u32s([9,9])).is_err()
+assert q.write_buffer(b,2,gpu.u32s([9])).is_err()
+assert q.write_buffer(b,0,Bytes.of([1,2,3])).is_err()
+assert scenes.expect(q.read_buffer(b,0,32))==gpu.u32s([1,2,30,40,5,6,7,8])
+// a copy inside the buffer: disjoint is fine, overlapping is GPU061
+var e=dev.encoder()
+e.copy_buffer_to_buffer(b,0,b,16,8)
+scenes.expect(q.submit([scenes.expect(e.finish())]))
+assert scenes.expect(q.read_buffer(b,0,32))==gpu.u32s([1,2,30,40,1,2,7,8])
+var e2=dev.encoder()
+e2.copy_buffer_to_buffer(b,0,b,4,8)
+match e2.finish(){
+ok(_)=>panic("an overlapping copy was taken")
+err(x)=>assert x.code=="GPU061"
+}
+var e3=dev.encoder()
+e3.copy_buffer_to_buffer(b,0,b,8,8)
+assert e3.finish().is_ok()
+}

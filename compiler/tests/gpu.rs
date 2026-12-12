@@ -1729,6 +1729,13 @@ fn texture_arrays_are_written_read_and_sampled_by_layer_on_the_soft_device() {
     run_tests("src/array_tests.sq", "gpu-arrays");
 }
 
+/// C47 and C53: `draw_indirect` and `draw_indexed_indirect` on `gpu.soft` (`tests/gpu/src/indirect_tests.sq`): the counts read when the pass runs and clamped to the caps, the refusals (`GPU120`), `write_buffer` of a
+/// range, and the overlap of a copy inside one buffer (`GPU061`).
+#[test]
+fn indirect_draws_and_buffer_ranges_work_on_the_soft_device() {
+    run_tests("src/indirect_tests.sq", "gpu-indirect");
+}
+
 /// C46: a texture binding is read as an array (`sample_layer`) or as a plain texture (`sample`, `load`), not both (the image type of the module is one or the other); a binding of its own for each is fine,
 /// `b.dimensions` works on an array, and the group, binding and sampler of `sample_layer` are literals like those of `sample`.
 #[test]

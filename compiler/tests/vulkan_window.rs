@@ -105,3 +105,45 @@ fn labelled_spans_are_timed_on_the_gpu_in_a_window_or_the_machine_has_none() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// C47: `examples/vulkan_cull` checks as a package, runs headless (2,000,000 instances cut to a tenth by a compute stage and drawn with `render_indirect`, no read-back in the frame) and in a window (`--window`:
+/// `end_frame_indirect` into the swap chain; the captured pictures of the frames equal the plain draw of the CPU's list byte for byte and the counter equals the CPU's count). Without a loader, a device that can present or a
+/// desktop it prints `skip: REASON` and the test passes with a note.
+#[test]
+fn the_vulkan_cull_example_draws_with_counts_the_card_wrote_or_the_machine_has_none() {
+    let dir = common::scratch("vulkan-cull-run");
+    copy(&common::root().join("examples/vulkan_cull"), &dir);
+    let o = common::siq_in(&dir, &["check", "src/main.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let exe = dir.join(if cfg!(windows) { "cull.exe" } else { "cull" });
+    let o = common::siq_in(&dir, &["build", "src/main.sq", "-o", &exe.to_string_lossy()]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let spv = dir.join("spv");
+    let o = common::siq_in(&dir, &["shader", "-o", &spv.to_string_lossy()]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    common::spirv_val_dir(&spv);
+    let ran = common::run_exe(&exe, &[&spv.to_string_lossy(), "20000"]);
+    let out = common::text(&ran.stdout);
+    let err = String::from_utf8_lossy(&ran.stderr).into_owned();
+    assert_eq!((ran.status.code(), err.as_str()), (Some(0), ""), "{out}");
+    if let Some(why) = out.strip_prefix("skip: ") {
+        eprintln!("skipped: no usable Vulkan here ({})", why.trim());
+    } else {
+        assert!(out.starts_with("20000 instances, 1896 visible (9 percent): culling ") && out.trim_end().ends_with("no read-back in the loop"), "{out}");
+        let ran = common::run_exe(&exe, &[&spv.to_string_lossy(), "--window", "6"]);
+        let out = common::text(&ran.stdout);
+        let err = String::from_utf8_lossy(&ran.stderr).into_owned();
+        assert_eq!((ran.status.code(), err.as_str()), (Some(0), ""), "{out}");
+        if let Some(why) = out.strip_prefix("skip: ") {
+            eprintln!("skipped: no Vulkan window here ({})", why.trim());
+        } else {
+            assert!(out.contains("window: 6 frames, 6 shown, counter 20224 of 20224 visible, ") && out.contains(" 0 bytes differ from the plain draw of the CPU's list
+") && out.ends_with("window ok
+"), "{out}");
+            assert!(!out.contains("FAILED"), "{out}");
+            eprintln!("ran on a window:
+{out}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -55,4 +55,4 @@ pub fn main() !io !gpu {
 
 ## Open, and testing
 
-Not yet: presenting on Linux (X11/Wayland surfaces), a pipeline cache on disk, inferred (not conservative) barriers, a `gpu.Device` kind that runs a whole `std.gpu` program, compute pipelines; the module enables no validation layer. `cargo test --test vulkan --test vulkan_window` builds the package and the example and runs them: `skip: REASON` without a loader, a device (or, for the window, a desktop). Mesa's `lavapipe` runs them on Linux without a GPU.
+Not yet: presenting on Linux (X11/Wayland surfaces), a pipeline cache on disk, inferred (not conservative) barriers, a `gpu.Device` kind that runs a whole `std.gpu` program; the module enables no validation layer. Ranges of buffers, indirect draws: `siq topic vulkan4`. `cargo test --test vulkan --test vulkan_window` builds the package and the example and runs them: `skip: REASON` without a loader, a device (or, for the window, a desktop). Mesa's `lavapipe` runs them on Linux without a GPU.
