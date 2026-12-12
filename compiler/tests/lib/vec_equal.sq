@@ -1,0 +1,398 @@
+// The equality corpus of the vector paths (item 9.210 of docs/tasks.md): every vector way to compute what a scalar loop
+// computes must give the same bits, in the same order of operations, with the same trap. `compiler/tests/vector_equal.rs`
+// runs this program on the interpreter and as a native executable, compares the two outputs and checks the lines.
+//
+// SECTION [ARGS]:
+//   mm SHAPE        every kernel against the scalar loop on the matrix shape MxKxN, for three kinds of data
+//   values          the witnesses: fused against unfused, the cancellation sums in every lane layout, NaN operands
+//   trap KERNEL LIST DEFICIT   a kernel on lists of which one is DEFICIT elements short (a trap, of the kernel's own text)
+//   shift KERNEL S  an elementwise loop that reads one list and writes it S places on (alias matrix)
+//   gen SEED        random elementwise bodies: the scalar loop against the two-lane loop with a scalar tail
+// Kernels: `ref` (the scalar loop, the oracle), `exp_tile` (the experiment's 4 x 4 register tile of docs/tasks.md 9.209, no
+// edge code: M and N multiples of 4), `vecj` (two lanes over `j`: N even), `reassoc` (the same loop with the k range summed
+// in two halves: must differ, it is the kernel the corpus has to catch), and the library functions of `std.simd`.
+
+fn mix(s: Int) -> Int {
+    s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+}
+
+fn pow2(e: Int) -> Float {
+    Float.from_bits((1023 + e) << 52)
+}
+
+// kind 0: mixed signs and magnitudes (cancellation); 1: signed zeros, infinities, NaNs of several payloads, subnormals and
+// the extremes among ordinary values; 2: small integers (every sum exact)
+fn pick(kind: Int, r: Int, r2: Int) -> Float {
+    let mant = 0.5 + (r % 1000).to[Float]() / 1000.0
+    let e = (r2 % 61) - 30
+    let mixed = if r % 2 == 0 { mant * pow2(e) } else { -(mant * pow2(e)) }
+    if kind == 0 {
+        mixed
+    } else if kind == 2 {
+        ((r % 17) - 8).to[Float]()
+    } else {
+        let w = r % 400
+        if w == 0 {
+            0.0
+        } else if w == 1 {
+            -0.0
+        } else if w == 2 {
+            Float.from_bits(9218868437227339776 + 65536)
+        } else if w == 3 {
+            Float.from_bits(-4503599627370496)
+        } else if w == 4 {
+            Float.from_bits(9221120237041090561)
+        } else if w == 5 {
+            Float.from_bits(-2251799813685248 + 66)
+        } else if w == 6 {
+            Float.from_bits(1)
+        } else if w == 7 {
+            Float.from_bits(4503599627370495)
+        } else if w == 8 {
+            Float.from_bits(9218868437227405311)
+        } else if w == 9 {
+            Float.from_bits(4503599627370496)
+        } else if w == 10 {
+            1.0
+        } else if w == 11 {
+            -1.0
+        } else if w == 12 {
+            1e16
+        } else if w == 13 {
+            -1e16
+        } else if w == 14 {
+            Float.from_bits(9218868437227405313)
+        } else if w == 15 {
+            Float.from_bits(-1)
+        } else {
+            mixed
+        }
+    }
+}
+
+fn gen(kind: Int, len: Int, seed: Int) -> List[Float] {
+    var out: List[Float] = List.with_capacity(len)
+    var s = seed
+    for _i in 0..len {
+        s = mix(s)
+        out.push(pick(kind, (s >> 33) & 2147483647, (s >> 8) & 1023))
+    }
+    out
+}
+
+fn hash(xs: List[Float]) -> Int {
+    var h = 1469598103934665603
+    for x in xs {
+        h = (h ^ x.bits()).wrap_mul(1099511628211)
+    }
+    h
+}
+
+fn same(a: List[Float], b: List[Float]) -> Bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].bits() != b[i].bits() {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------------- matrix kernels
+fn ref_mm(a: List[Float], b: List[Float], mut c: List[Float], m: Int, k: Int, n: Int) {
+    for i in 0..m {
+        for q in 0..k {
+            let aq = a[i * k + q]
+            for j in 0..n {
+                c[i * n + j] = c[i * n + j] + aq * b[q * n + j]
+            }
+        }
+    }
+}
+
+fn reassoc_mm(a: List[Float], b: List[Float], mut c: List[Float], m: Int, k: Int, n: Int) {
+    let half = k / 2
+    for i in 0..m {
+        for j in 0..n {
+            var lo = 0.0
+            var hi = 0.0
+            for q in 0..half {
+                lo = lo + a[i * k + q] * b[q * n + j]
+            }
+            for q in half..k {
+                hi = hi + a[i * k + q] * b[q * n + j]
+            }
+            c[i * n + j] = (c[i * n + j] + lo) + hi
+        }
+    }
+}
+
+fn vecj_mm(a: List[Float], b: List[Float], mut c: List[Float], m: Int, k: Int, n: Int) {
+    for i in 0..m {
+        for q in 0..k {
+            let aq = F64x2.splat(a[i * k + q])
+            var j = 0
+            while j < n {
+                let r = F64x2.load(c, i * n + j) + aq * F64x2.load(b, q * n + j)
+                r.store(mut c, i * n + j)
+                j += 2
+            }
+        }
+    }
+}
+
+// the vector loop behind the test the compiler would put in front of it (docs/tasks.md 9.212): every extent in range, else the
+// scalar loop, which then traps where it traps
+fn guard_vecj_mm(a: List[Float], b: List[Float], mut c: List[Float], m: Int, k: Int, n: Int) {
+    if m >= 0 and k >= 0 and n >= 0 and n % 2 == 0 and a.len() >= m * k and b.len() >= k * n and c.len() >= m * n {
+        vecj_mm(a, b, mut c, m, k, n)
+    } else {
+        ref_mm(a, b, mut c, m, k, n)
+    }
+}
+
+fn tile_mm(a: List[Float], b: List[Float], mut c: List[Float], m: Int, k: Int, n: Int) {
+    var i = 0
+    while i < m {
+        var j = 0
+        while j < n {
+            var c00 = F64x2.load(c, i * n + j)
+            var c01 = F64x2.load(c, i * n + j + 2)
+            var c10 = F64x2.load(c, (i + 1) * n + j)
+            var c11 = F64x2.load(c, (i + 1) * n + j + 2)
+            var c20 = F64x2.load(c, (i + 2) * n + j)
+            var c21 = F64x2.load(c, (i + 2) * n + j + 2)
+            var c30 = F64x2.load(c, (i + 3) * n + j)
+            var c31 = F64x2.load(c, (i + 3) * n + j + 2)
+            for q in 0..k {
+                let b0 = F64x2.load(b, q * n + j)
+                let b1 = F64x2.load(b, q * n + j + 2)
+                let s0 = F64x2.splat(a[i * k + q])
+                c00 = c00 + s0 * b0
+                c01 = c01 + s0 * b1
+                let s1 = F64x2.splat(a[(i + 1) * k + q])
+                c10 = c10 + s1 * b0
+                c11 = c11 + s1 * b1
+                let s2 = F64x2.splat(a[(i + 2) * k + q])
+                c20 = c20 + s2 * b0
+                c21 = c21 + s2 * b1
+                let s3 = F64x2.splat(a[(i + 3) * k + q])
+                c30 = c30 + s3 * b0
+                c31 = c31 + s3 * b1
+            }
+            c00.store(mut c, i * n + j)
+            c01.store(mut c, i * n + j + 2)
+            c10.store(mut c, (i + 1) * n + j)
+            c11.store(mut c, (i + 1) * n + j + 2)
+            c20.store(mut c, (i + 2) * n + j)
+            c21.store(mut c, (i + 2) * n + j + 2)
+            c30.store(mut c, (i + 3) * n + j)
+            c31.store(mut c, (i + 3) * n + j + 2)
+            j += 4
+        }
+        i += 4
+    }
+}
+
+fn applicable(kernel: Str, m: Int, k: Int, n: Int) -> Bool {
+    match kernel {
+        "exp_tile" => m % 4 == 0 and n % 4 == 0
+        "vecj" => n % 2 == 0
+        _ => true
+    }
+}
+
+fn run_mm(kernel: Str, a: List[Float], b: List[Float], c0: List[Float], m: Int, k: Int, n: Int) -> List[Float] {
+    var c = c0
+    match kernel {
+        "ref" => ref_mm(a, b, mut c, m, k, n)
+        "reassoc" => reassoc_mm(a, b, mut c, m, k, n)
+        "vecj" => vecj_mm(a, b, mut c, m, k, n)
+        "guard_vecj" => guard_vecj_mm(a, b, mut c, m, k, n)
+        "naive_vecj" => vecj_mm(a, b, mut c, m, k, n)
+        "exp_tile" => tile_mm(a, b, mut c, m, k, n)
+        _ => panic("unknown kernel {kernel}")
+    }
+    c
+}
+
+fn shape(s: Str) -> (Int, Int, Int) {
+    let parts = s.split("x")
+    (parts[0].parse_int().unwrap(), parts[1].parse_int().unwrap(), parts[2].parse_int().unwrap())
+}
+
+fn section_mm(s: Str) {
+    let (m, k, n) = shape(s)
+    let kinds = ["mixed", "special", "ints"]
+    for d in 0..3 {
+        let a = gen(d, m * k, 11 + d)
+        let b = gen(d, k * n, 29 + d)
+        let c0 = gen(d, m * n, 53 + d)
+        let want = run_mm("ref", a, b, c0, m, k, n)
+        print("{s} {kinds[d]} ref {hash(want)}")
+        for kernel in ["exp_tile", "vecj", "guard_vecj", "reassoc"] {
+            if applicable(kernel, m, k, n) {
+                let got = run_mm(kernel, a, b, c0, m, k, n)
+                print("{s} {kinds[d]} {kernel} {if same(got, want) { "equal" } else { "DIFF" }}")
+            } else {
+                print("{s} {kinds[d]} {kernel} n/a")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------- values
+fn section_values() {
+    // (1 + 2^-27) * (1 - 2^-27) + -1.0: 0 with a rounded product, -2^-54 fused; two roundings here, in a scalar and in a lane
+    let x = 1.0 + pow2(-27)
+    let y = 1.0 - pow2(-27)
+    let scalar = x * y + -1.0
+    let lane = F64x2.splat(x) * F64x2.splat(y) + F64x2.splat(-1.0)
+    print("witness scalar {scalar.bits()} lane0 {lane[0].bits()} lane1 {lane[1].bits()} fused-would-be {(-pow2(-54)).bits()}")
+    // the cancellation list and every way to add it
+    let xs = [1e16, 1.0, -1e16, 1.0, 1e-16, 1e16, -1e16, 1.0]
+    var left = 0.0
+    for v in xs {
+        left = left + v
+    }
+    var two = F64x2.splat(0.0)
+    var i = 0
+    while i < 8 {
+        two = two + F64x2.of(xs[i], xs[i + 1])
+        i += 2
+    }
+    var l0 = 0.0
+    var l1 = 0.0
+    var l2 = 0.0
+    var l3 = 0.0
+    i = 0
+    while i < 8 {
+        l0 = l0 + xs[i]
+        l1 = l1 + xs[i + 1]
+        l2 = l2 + xs[i + 2]
+        l3 = l3 + xs[i + 3]
+        i += 4
+    }
+    print("sum left-to-right {left}")
+    print("sum two-lanes {two[0] + two[1]}")
+    print("sum four-lanes-in-order {((l0 + l1) + l2) + l3}")
+    print("sum four-lanes-pairwise {(l0 + l1) + (l2 + l3)}")
+    // the NaN a machine makes (0 * inf, inf - inf): the bits a scalar operation and a lane give (x86-64 makes the one with the sign
+    // bit set; `bits()` shows what the language keeps of it, and `Float.from_bits` of any NaN gives the one quiet NaN)
+    let inf = Float.from_bits(9218868437227405312)
+    let dm = inf * 0.0
+    let ds = inf - inf
+    let lm = F64x2.of(1.0, inf) * F64x2.of(1.0, 0.0)
+    let ls = F64x2.of(inf, 1.0) - F64x2.of(inf, 1.0)
+    print("default-nan mul {dm.bits()} lane {lm[1].bits()} sub {ds.bits()} lane {ls[0].bits()} made {Float.from_bits(-2251799813685248 + 66).bits()}")
+    // NaN operands: the result's payload and sign, by `*` and `+`, scalar against each lane, both operand orders
+    let nans = [Float.from_bits(9221120237041090561), Float.from_bits(-2251799813685248 + 66), Float.from_bits(9218868437227405313), 1.5]
+    for p in 0..4 {
+        for q in 0..4 {
+            let u = nans[p]
+            let v = nans[q]
+            let s1 = u * v
+            let s2 = u + v
+            let vm = F64x2.of(u, 2.0) * F64x2.of(v, 3.0)
+            let va = F64x2.of(2.0, u) + F64x2.of(3.0, v)
+            let ok = vm[0].bits() == s1.bits() and va[1].bits() == s2.bits()
+            print("nan {p} {q} mul {s1.bits()} add {s2.bits()} lanes {if ok { "equal" } else { "DIFF" }}")
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------ traps
+fn section_trap(kernel: Str, which: Str, deficit: Int) {
+    let m = 8
+    let k = 3
+    let n = 10
+    let la = m * k - if which == "a" { deficit } else { 0 }
+    let lb = k * n - if which == "b" { deficit } else { 0 }
+    let lc = m * n - if which == "c" { deficit } else { 0 }
+    let a = gen(0, la, 3)
+    let b = gen(0, lb, 5)
+    let c0 = gen(0, lc, 7)
+    let got = run_mm(kernel, a, b, c0, m, k, n)
+    print("ran {hash(got)}")
+}
+
+// ------------------------------------------------------------------------------------------------------------ shifts
+fn shift_scalar(mut xs: List[Float], s: Int) {
+    if s >= 0 {
+        for i in 0..(xs.len() - s) {
+            xs[i + s] = xs[i] * 2.0 + 1.0
+        }
+    } else {
+        for i in (-s)..xs.len() {
+            xs[i + s] = xs[i] * 2.0 + 1.0
+        }
+    }
+}
+
+fn shift_vec(mut xs: List[Float], s: Int) {
+    let lo = if s >= 0 { 0 } else { -s }
+    let hi = if s >= 0 { xs.len() - s } else { xs.len() }
+    var i = lo
+    while i + 2 <= hi {
+        let v = F64x2.load(xs, i) * F64x2.splat(2.0) + F64x2.splat(1.0)
+        v.store(mut xs, i + s)
+        i += 2
+    }
+    while i < hi {
+        xs[i + s] = xs[i] * 2.0 + 1.0
+        i += 1
+    }
+}
+
+// the vector loop behind the overlap test: a write ahead of the reads by less than one vector keeps the scalar loop
+fn shift_guard(mut xs: List[Float], s: Int) {
+    if s > 0 and s < 2 {
+        shift_scalar(mut xs, s)
+    } else {
+        shift_vec(mut xs, s)
+    }
+}
+
+fn section_shift(kernel: Str, s: Int) {
+    var xs = gen(0, 21, 99)
+    match kernel {
+        "ref" => shift_scalar(mut xs, s)
+        "naive_vec" => shift_vec(mut xs, s)
+        _ => shift_guard(mut xs, s)
+    }
+    print("shift {s} {hash(xs)}")
+}
+
+// -------------------------------------------------------------------------------------------------- generated bodies
+fn zeros_like(n: Int) -> List[Float] {
+    var out: List[Float] = List.with_capacity(n)
+    for _i in 0..n {
+        out.push(0.0)
+    }
+    out
+}
+
+// The test replaces this function by the bodies it generated (`vec_equal.rs`): for each of them a scalar loop and a two-lane loop
+// with a scalar tail, run on every kind of data and several lengths, one line each.
+fn gen_all() {
+    print("no generated bodies")
+}
+
+fn main() {
+    let sect = arg(0)
+    if sect == "mm" {
+        section_mm(arg(1))
+    } else if sect == "values" {
+        section_values()
+    } else if sect == "trap" {
+        section_trap(arg(1), arg(2), arg(3).int_or(0))
+    } else if sect == "shift" {
+        section_shift(arg(1), arg(2).int_or(0))
+    } else if sect == "gen" {
+        gen_all()
+    } else {
+        panic("section {sect}")
+    }
+}
