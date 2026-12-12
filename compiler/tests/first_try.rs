@@ -5,6 +5,7 @@
 //!   constructors, patterns and `?` working in the same scope
 //! - `discarded_branches`: the branches of an `if`/`match` used as a statement need not agree on a type
 //! - `late_receiver`: a method called on a value whose type is only decided further down (`Map.new()` filled later)
+//! - `late_operand`: `+` and `+=` on a value whose type is only decided further down (`g.get(k).unwrap() + [w]` before the first `insert`): the list or text on the other side is its type
 //! - `closure_methods`: about seventy library methods called on a closure parameter whose type is only known from the call
 //! - `trait_methods`: `cmp`, `hash` and `default` called on numbers, text, tuples, structs and enums that have no impl of their own
 //! - `char_to`: `c.to[Str]()` and `c.to[Int]()` on a `Char`
@@ -50,6 +51,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
         ("local_ok", include_str!("first_try/local_ok.sq"), include_str!("first_try/local_ok.out")),
         ("discarded_branches", include_str!("first_try/discarded_branches.sq"), include_str!("first_try/discarded_branches.out")),
         ("late_receiver", include_str!("first_try/late_receiver.sq"), include_str!("first_try/late_receiver.out")),
+        ("late_operand", include_str!("first_try/late_operand.sq"), include_str!("first_try/late_operand.out")),
         ("closure_methods", include_str!("first_try/closure_methods.sq"), include_str!("first_try/closure_methods.out")),
         ("trait_methods", include_str!("first_try/trait_methods.sq"), include_str!("first_try/trait_methods.out")),
         ("char_to", include_str!("first_try/char_to.sq"), include_str!("first_try/char_to.out")),
@@ -79,7 +81,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
 #[test]
 fn the_guesses_check_with_zero_diagnostics() {
     for (name, src, _) in cases() {
-        if ["auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values", "guesses_6_1l", "comparators_6_1m", "guesses_6_1n", "guesses_6_1o", "guesses_6_1p", "guesses_6_1q", "guesses_6_1r", "floats_6_1r", "guesses_6_1s", "mixed_operators", "fixed_arrays"].contains(&name) {
+        if ["late_operand", "auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values", "guesses_6_1l", "comparators_6_1m", "guesses_6_1n", "guesses_6_1o", "guesses_6_1p", "guesses_6_1q", "guesses_6_1r", "floats_6_1r", "guesses_6_1s", "mixed_operators", "fixed_arrays"].contains(&name) {
             let found = common::findings(&src.replace("
 ", "
 "));
@@ -817,4 +819,19 @@ fn what_6_1s_accepts_and_explains() {
     let (ok, msg) = common::check("fn f(xs: List[Int]) -> List[Int] {\n    xs.sort_by(|a| a)\n    xs\n}\n\nfn main() {\n    print(f([2, 1]))\n}\n");
     assert!(!ok);
     assert!(msg.contains("E0426") && msg.contains("`sort_by` changes `xs`"), "{msg}");
+}
+
+/// What stays an error with an operator on a value of a type not known yet: a list on the right makes the value a list, so a later
+/// insert of a number is one E0400 (not an E0401 about `Add` on top of it), and a map whose value type nothing decides is one E0489.
+#[test]
+fn what_stays_an_error_with_a_late_operand() {
+    let head = "fn main() {\n    var g = Map.new()\n    let w = \"a\"\n";
+    let case = |body: &str| common::codes(&format!("{head}{body}\n}}\n")).into_iter().filter(|c| c.starts_with('E')).collect::<Vec<_>>();
+    assert_eq!(case("    if g.contains(\"k\") { g.insert(\"k\", g.get(\"k\").unwrap() + [w]) } else { g.insert(\"k\", 5) }\n    print(g)"), ["E0400"]);
+    assert_eq!(case("    if g.contains(\"k\") { g.insert(\"k\", g.get(\"k\").unwrap() + \"s\") } else { g.insert(\"k\", [w]) }\n    print(g)"), ["E0400"]);
+    assert_eq!(case("    if g.contains(\"k\") {\n        var x = g.get(\"k\").unwrap()\n        x += [w]\n        g.insert(\"k\", x)\n    } else { g.insert(\"k\", 3) }\n    print(g)"), ["E0400"]);
+    assert_eq!(case("    if g.contains(\"k\") { g.insert(\"k\", g.get(\"k\").unwrap() + g.get(\"j\").unwrap()) }\n    print(g)"), ["E0489"]);
+    // A type of the program with no `Add` is still the E0401 with the note, whether or not the map is filled before.
+    let src = "struct P { x: Int }\nfn main() {\n    var g = Map.new()\n    g.insert(\"k\", P { x: 1 })\n    g.insert(\"k\", g.get(\"k\").unwrap() + P { x: 2 })\n}\n";
+    assert_eq!(common::codes(src), ["E0401"]);
 }
