@@ -50,8 +50,8 @@ mod limits {
 
 /// Raises the soft limit of open files of this process (and so of every program it starts) to 10,240 or the hard limit, whichever is
 /// lower. A macOS shell starts with 256, which `net_idle.sq` (600 sockets) does not fit in; the limit is the machine's setting, not a
-/// property of the program, so the harness asks for what the programs of the repository need (10,240 is also the most macOS lets a
-/// process ask for).
+/// property of the program, so the harness asks for what the programs of the repository need (the hard limit on macOS is unlimited, and a
+/// call asks for no more than `kern.maxfilesperproc`, 61,440 on the Mac of the sweep, so 10,240 is a safe ask; a refusal is ignored).
 pub fn raise_open_files() {
     #[cfg(unix)]
     unsafe {

@@ -202,18 +202,18 @@ No other test was red on any system, and none was a flake after the first run ex
 
 ### The second run on macOS (2026-12-12)
 
-The tree of b8bb4641 with the changes of 9.266, 9.267 and the `F_FULLFSYNC` call, on the same Apple Silicon Mac (a shared machine, the shell's 256 open files, `kern.ipc.somaxconn` 128, nothing changed on it), every test binary one at a time with `cargo test --release --no-fail-fast --test NAME` and the compiler built by the harness from the pinned seed of 557ed90 (`SIQ_SEED`); a log per suite. The repository had 167 test binaries by then (142 at the first sweep): **163 suites green at the first run, 4 red, 2 of the 4 green on a rerun, 2 red for causes older than these changes:**
+The tree of b8bb4641 with the changes of 9.266, 9.267 and the `F_FULLFSYNC` call, on the same Apple Silicon Mac (a shared machine, the shell's 256 open files, `kern.ipc.somaxconn` 128, nothing changed on it), every test binary one at a time with `cargo test --release --no-fail-fast --test NAME` and the compiler built by the harness from the pinned seed of 557ed90 (`SIQ_SEED`); a log per suite. The repository had 167 test binaries by then (142 at the first sweep): **163 suites green at the first run, 4 red, 1 of the 4 green on a rerun, 3 red for causes older than these changes (9.417 to 9.419):**
 
 | Suite | First run | After | Cause |
 | --- | --- | --- | --- |
 | `cli` | 31 ok + 1 red | 32 of 32 | `api_ctx_and_query_answer_what_was_recorded`: the recorded text of `api std.fs` (the comment of `sync_full`) was blessed after the run had started; the rerun on the final tree is green, and so is `run_prints_what_was_recorded_on_the_programs_of_the_repository` (9.266 and 9.267 at work) |
-| `web` | 17 ok + 1 red | see the note | `programs_print_in_a_browser_what_the_interpreter_prints`: `lib_compound_once_d.html`, the browser did not finish (twice): a headless Chrome on a loaded machine, not a program difference |
+| `web` | 17 ok + 1 red | red | `programs_print_in_a_browser_what_the_interpreter_prints`: `lib_compound_once_d.html` never finishes in the browser (`the browser did not finish (twice)`). The same file on Windows, with the compiler of this tree and with one built from b8bb4641, and on a second Mac run (killed by a lost ssh connection): not a loaded machine, not one of the changes of the day; filed |
 | `bench` | 7 ok + 1 red | red | `allocations_and_bytes_per_operation_are_counted`: `make 100` takes 6 allocations, the test expects 7. The same on Windows, and on a compiler built from b8bb4641 itself, so it is not one of the changes of the day (the compiler of the pinned seed gives 7): a change of list growth since the first sweep, filed |
 | `intervals_scale` | red | red | `liveness_grows_with_the_size_of_the_function`: 23.6 ms at 800 and 89 to 92 ms at 1,600 (the limit is three times the larger of the small one and 20 ms: 71 ms); the same on a compiler built from b8bb4641, so not from the changes of the day; the first sweep had it green: filed |
 
 The five suites asked for by name ran their native rows on the Mac (the harness runs them): `traps` 7, `determinism` 6, `fake_threads` 4, `relay_gaps` 9, `sqlite` 30 and 1 ignored (the 1.1 GiB test); all green. `native` 113, `opt` 30 and `macos` 6 are green with no change of the machine: `net_options.sq` is left out of the runs by the harness where the listen limit is below 1,024 (the line `skipped:` says so), the open-file limit is raised by the harness, and `net_idle.sq` is run in full (20 runs of the interpreter and 20 of the native program, all `true`). Passing tests over the 167 suites of the first run: 1,413 (4 red tests, 3 ignored).
 
-Linux x86-64 (WSL Ubuntu, stage 2 = stage 3 of this tree): `fs_handles` 8, `native` 115, `cli` 32 green. Windows: `fs_handles` 8, `primitives` 5, `spec` 7, `native` 116, `regcheck` 4, `opt` 30 and `cli` 31 of 31 (after the bless) green; `bench` red as above.
+Linux x86-64 (WSL Ubuntu, stage 2 = stage 3 of this tree): `fs_handles` 8, `native` 115, `cli` 32 green. Windows: `fs_handles` 8, `primitives` 5, `spec` 7, `native` 116, `regcheck` 4, `opt` 30 and `cli` 31 of 31 (the whole suite once more after the bless) green; `bench` and `web` red as above.
 
 ### Every suite
 
