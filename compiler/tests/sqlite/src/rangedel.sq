@@ -1,0 +1,147 @@
+// Range deletes (9.237): the shapes of delete that thin a tree from one side or from the middle, which random deletes hardly make. A table of N rows (page size 512 or 1024, three
+// levels or more) loses its rows in ascending order, in descending order, from the middle outwards, and in blocks (`DELETE WHERE id BETWEEN`), each time through to the empty table; after
+// every delete the whole file is audited (`wlib.audit`: every page in one place, leaves at one depth, no interior page below the root with one child, the free list as long as the header
+// says), and every STEP-th state is written to DIR for Python's `integrity_check` (SQLite refuses an interior page below the root that has no cell, which the audit also says).
+//   rangedel DIR N STEP [WMUT]   (WMUT: a fault of the writer, see `with_writer_mutant`; 11 leaves an interior page with one child, which the audit and SQLite refuse)
+use std.fs
+use std.sqlite
+use std.io
+use std.env
+use pkg.wlib
+
+fn rows_equal(path:Str,want:List[Int])->Bool!fs{
+let f=fs.open(path).unwrap()
+let n=f.len().unwrap()
+let b=f.read_exact_at(0,n).unwrap()
+f.close().unwrap()
+let db=sqlite.from_bytes(b).unwrap()
+let got=db.scan_with_rowid("t").unwrap()
+if got.len()!=want.len(){
+return false
+}
+for i in 0..got.len(){
+if got[i].0!=want[i]{
+return false
+}
+}
+true
+}
+// The ids of one shape: 0 ascending, 1 descending, 2 from the middle outwards, 3 in blocks of 25 taken from the end.
+fn order(shape:Int,n:Int)->List[Int]{
+var ids:List[Int]=[]
+if shape==0{
+for i in 1..n+1{
+ids.push(i)
+}
+}else if shape==1{
+var i=n
+while i>=1{
+ids.push(i)
+i-=1
+}
+}else if shape==2{
+var lo=n/2
+var hi=n/2+1
+while lo>=1 or hi<=n{
+if lo>=1{
+ids.push(lo)
+lo-=1
+}
+if hi<=n{
+ids.push(hi)
+hi+=1
+}
+}
+}else{
+var top=n
+while top>=1{
+var i=top
+while i>top-25 and i>=1{
+ids.push(i)
+i-=1
+}
+top-=25
+}
+}
+ids
+}
+fn run(ps:Int,n:Int,shape:Int,step:Int,wmut:Int)->(List[(Str,Bytes)],Str)!fs{
+var snaps:List[(Str,Bytes)]=[]
+var failure=""
+with fs=fs.memory(){
+var p=wlib.make_db("w.db",ps,512).unwrap().with_writer_mutant(wmut)
+var i=1
+while i<=n{
+p.begin().unwrap()
+for _k in 0..100{
+if i>n{
+break
+}
+let _x=p.insert_record(2,some(i),[sqlite.Value.Null,sqlite.Value.Text("r{i}-"+"x".repeat(30+(i*7)%40)),sqlite.Value.Int(i)]).unwrap()
+i+=1
+}
+p.commit().unwrap()
+}
+var live:Map[Int,Bool]=Map.new()
+for k in 1..n+1{
+live.insert(k,true)
+}
+let ids=order(shape,n)
+var done=0
+for id in ids{
+if not p.delete_record(2,id).unwrap(){
+failure="shape {shape}: row {id} was not there"
+break
+}
+live.remove(id)
+done+=1
+let f=fs.open("w.db").unwrap()
+let len=f.len().unwrap()
+let b=f.read_exact_at(0,len).unwrap()
+f.close().unwrap()
+let r=wlib.audit(b,ps,0,[1,2,3])
+if r!=""{
+failure="shape {shape} ps {ps} after {done} deletes: {r}"
+snaps.push(("bad-{ps}-{shape}-{done}.db",b))
+break
+}
+if done%step==0 or done==n{
+snaps.push(("r{ps}-s{shape}-{done}.db",b))
+if not rows_equal("w.db",live.keys().sorted()){
+failure="shape {shape} ps {ps} after {done} deletes: the rows are not the model's"
+break
+}
+}
+}
+}
+(snaps,failure)
+}
+fn main()->Res[(),Str]!fs!io!env{
+let dir=arg(0)
+let n=arg(1).parse_int().unwrap_or(600)
+let step=arg(2).parse_int().unwrap_or(40)
+let wmut=if env.args().len()>3{arg(3).parse_int().unwrap_or(0)}else{0}
+var written=0
+var failures=0
+for ps in [512,1024]{
+for shape in 0..4{
+let(snaps,failure)=run(ps,n,shape,step,wmut)
+for(name,b)in snaps{
+fs.write_bytes("{dir}/{name}",b).map_err(|e|"{e}")?
+written+=1
+}
+if failure!=""{
+print("FAIL {failure}")
+failures+=1
+}
+}
+}
+print("rangedel: {written} files, {failures} failures")
+ok(())
+}
+test"every shape of range delete leaves a tree that audits clean and holds the model's rows"{
+for shape in 0..4{
+let(_s,failure)=run(512,350,shape,1000,0)
+assert failure==""
+}
+}

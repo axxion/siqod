@@ -1271,8 +1271,41 @@ def touch_dir(d):
     return "\n".join(out) + "\n", ok
 
 
+def space(path, n, keep):
+    """For 9.237: the same rows and deletes as `src/space.sq` (page size 4096; row i has the text "r<i>-" and (i*37)%100 times "x"; a row stays when the hash says so, KEEP percent of them;
+    deleted in ascending order, in transactions of 1,000) made by SQLite, and the line `space.sq` prints, so that the pages left behind by the two can be compared."""
+    if os.path.exists(path):
+        os.remove(path)
+    con = sqlite3.connect(path)
+    con.execute("PRAGMA page_size=4096")
+    con.execute("PRAGMA journal_mode=DELETE")
+    con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a, b)")
+    for lo in range(1, n + 1, 1000):
+        con.executemany("INSERT INTO t VALUES(?,?,?)", [(i, "r%d-" % i + "x" * ((i * 37) % 100), i) for i in range(lo, min(lo + 1000, n + 1))])
+        con.commit()
+    full = con.execute("PRAGMA page_count").fetchone()[0]
+    left = 0
+    for lo in range(1, n + 1, 1000):
+        gone = []
+        for i in range(lo, min(lo + 1000, n + 1)):
+            if (((i * 2654435761) & 4294967295) >> 16) % 100 < keep:
+                left += 1
+            else:
+                gone.append((i,))
+        con.executemany("DELETE FROM t WHERE id=?", gone)
+        con.commit()
+    pages = con.execute("PRAGMA page_count").fetchone()[0]
+    free = con.execute("PRAGMA freelist_count").fetchone()[0]
+    ok = con.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    con.close()
+    return "rows %d pages %d free %d in_use %d bytes %d before_delete_pages %d%s" % (left, pages, free, pages - free, os.path.getsize(path), full, "" if ok else " INTEGRITY_CHECK_FAILED")
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "check"
+    if cmd == "space":
+        print(space(sys.argv[2], int(sys.argv[3]), int(sys.argv[4])))
+        return
     if cmd == "small":
         make_small(sys.argv[2])
     elif cmd == "big":

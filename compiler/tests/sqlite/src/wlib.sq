@@ -205,3 +205,183 @@ n
 pub fn be32(b:Bytes,at:Int)->Int{
 b[at]*16777216+b[at+1]*65536+b[at+2]*256+b[at+3]
 }
+pub fn be16(b:Bytes,at:Int)->Int{
+b[at]*256+b[at+1]
+}
+// A varint at `at`: (value, next position).
+pub fn var_at(b:Bytes,at:Int)->(Int,Int){
+var v=0
+var i=0
+while i<8{
+let x=b[at+i]
+v=(v<<7)|(x&127)
+if x<128{
+return(v,at+i+1)
+}
+i+=1
+}
+((v<<8)|b[at+8],at+9)
+}
+/// The state of `audit`: what each page is used for, the first problem, the depth of the leaves of the tree being walked.
+pub struct Audit{
+pub seen:Map[Int,Str]
+pub problem:Str
+pub depth:Int
+}
+fn mark(mut a:Audit,pno:Int,pages:Int,what:Str){
+if a.problem!=""{
+return
+}
+if pno<1 or pno>pages{
+a.problem="{what} names page {pno}, which is not in the file of {pages} pages"
+return
+}
+match a.seen.get(pno){
+some(w)=>{
+a.problem="page {pno} is used twice ({w} and {what})"
+}
+none=>{
+a.seen.insert(pno,what)
+}
+}
+}
+fn walk(mut a:Audit,file:Bytes,ps:Int,usable:Int,pno:Int,pages:Int,lo:Int,hi:Int,depth:Int,what:Str){
+if a.problem!=""{
+return
+}
+mark(mut a,pno,pages,what)
+if a.problem!=""{
+return
+}
+if depth>20{
+a.problem="{what} is deeper than 20"
+return
+}
+let base=(pno-1)*ps
+let h=if pno==1{100}else{0}
+let kind=file[base+h]
+let n=be16(file,base+h+3)
+if kind==13{
+if a.depth<0{
+a.depth=depth
+}else if a.depth!=depth{
+a.problem="{what}: the leaf {pno} is at depth {depth} and another at {a.depth}"
+return
+}
+var prev=lo
+var first=true
+for i in 0..n{
+let c=be16(file,base+h+8+2*i)
+if c<h+8+2*n or c>=usable{
+a.problem="page {pno}: cell {i} at {c}"
+return
+}
+let(size,p1)=var_at(file,base+c)
+let(rid,p2)=var_at(file,p1)
+if(not first and rid<=prev)or rid>hi or(first and rid<lo){
+a.problem="page {pno}: rowid {rid} is not in ({lo}, {hi}] after {prev}"
+return
+}
+first=false
+prev=rid
+if size>usable-35{
+let x=usable-35
+let m=(usable-12)*32/255-23
+let k=m+(size-m)%(usable-4)
+let local=if k<=x{k}else{m}
+let per=usable-4
+let npg=(size-local+per-1)/per
+var q=be32(file,p2+local)
+for _j in 0..npg{
+mark(mut a,q,pages,"overflow of row {rid}")
+if a.problem!=""{
+return
+}
+q=be32(file,(q-1)*ps)
+}
+if q!=0{
+a.problem="the overflow chain of row {rid} does not end"
+return
+}
+}
+}
+return
+}
+if kind!=5{
+a.problem="page {pno} (in {what}) is neither a leaf nor an interior table page: kind {kind}"
+return
+}
+if n==0 and depth>0{
+a.problem="page {pno} (in {what}) is an interior page with no cell below the root"
+return
+}
+var l=lo
+for i in 0..n{
+let c=be16(file,base+h+12+2*i)
+if c<h+12+2*n or c>=usable-4{
+a.problem="page {pno}: cell {i} at {c}"
+return
+}
+let child=be32(file,base+c)
+let(key,_q)=var_at(file,base+c+4)
+if key<l or key>hi{
+a.problem="page {pno}: key {key} is not in [{l}, {hi}]"
+return
+}
+walk(mut a,file,ps,usable,child,pages,l,key,depth+1,what)
+if a.problem!=""{
+return
+}
+l=key
+}
+walk(mut a,file,ps,usable,be32(file,base+h+8),pages,l,hi,depth+1,what)
+}
+/// A check of the whole file, the part of `integrity_check` that finds a leak or a page used twice: every page of the file except the lock-byte page `lock` (a page number, 0 for none)
+/// is in exactly one place (a tree of the table roots `roots` or the free list, the overflow pages of each cell included), every tree has its leaves at one depth, the rowids of a leaf
+/// grow and stay between the keys above, the free list is as long as the header says. "" when it all holds, else the first thing that does not.
+pub fn audit(file:Bytes,ps:Int,lock:Int,roots:List[Int])->Str{
+let pages=file.len()/ps
+let usable=ps-file[20]
+var a=Audit{seen:Map.new(),problem:"",depth:-1}
+let mn=-9223372036854775807-1
+for r in roots{
+a.depth=-1
+walk(mut a,file,ps,usable,r,pages,mn,9223372036854775807,0,"the tree at page {r}")
+if a.problem!=""{
+return a.problem
+}
+}
+var t=be32(file,32)
+var listed=0
+while t!=0{
+mark(mut a,t,pages,"the free list")
+if a.problem!=""{
+return a.problem
+}
+let off=(t-1)*ps
+let leaves=be32(file,off+4)
+if leaves>(usable-8)/4{
+return "a trunk lists {leaves} pages"
+}
+listed+=1+leaves
+for k in 0..leaves{
+mark(mut a,be32(file,off+8+4*k),pages,"the free list")
+if a.problem!=""{
+return a.problem
+}
+}
+t=be32(file,off)
+}
+if listed!=be32(file,36){
+return "the header says {be32(file,36)} free pages, the list has {listed}"
+}
+for q in 1..pages+1{
+if q!=lock and not a.seen.contains(q){
+return "page {q} is in no tree and not on the free list (leaked)"
+}
+}
+if lock>0 and lock<=pages and a.seen.contains(lock){
+return "the lock-byte page {lock} is used"
+}
+""
+}

@@ -836,3 +836,187 @@ fn python_reads_a_database_whose_lock_byte_page_was_moved_to_page_20() {
     let _ = std::fs::remove_dir_all(&pkg);
     let _ = std::fs::remove_dir_all(&out);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// The table b-tree writer, delete and update side (9.237)
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+/// `src/writerdel.sq` on the interpreter: every row of a table goes out in a random order (in transactions and out of them) and every page but the three of the schema ends on the free list;
+/// an overflow chain is given back by a delete and by an update and taken again; a rowid changes (one in use is refused and changes nothing, in a transaction too); a page that grows
+/// is split; `delete_row` and `update_row`; a table that lost nine rows of ten gives back most of its pages (neighbouring leaves are merged); deletes and updates on damaged copies never trap.
+/// The audit of `wlib.audit` (every page is in one place, leaves at one depth, rowids in order, the free list as long as the header says) runs after each.
+#[test]
+fn the_writer_deletes_and_updates_as_a_model_says_on_the_interpreter() {
+    let pkg = package("sqlite-writerdel");
+    let o = common::siq_in(&pkg, &["test", "src/writerdel.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("8 passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// Range deletes: tables of 600 rows (page sizes 512 and 1024, three levels) lose all their rows in ascending order, in descending order, from the middle outwards and in blocks of 25; the
+/// whole file is audited after every delete (`wlib.audit`, which also refuses an interior page below the root with one child) and the rows are the model's; 120 states (every 40th delete)
+/// are written out and Python's `integrity_check` and `quick_check` pass on each and SQLite then writes into each file itself. Without the repair of thin interior pages (fault 11) SQLite
+/// says "database disk image is malformed" on such a file and the audit finds it.
+#[test]
+fn range_deletes_leave_files_that_python_accepts_and_the_audit_refuses_a_page_with_one_child() {
+    let pkg = package("sqlite-rangedel");
+    let exe = built(&pkg, "src/rangedel.sq", "rd.exe");
+    let out = common::scratch("sqlite-rangedel-out");
+    let line = wcamp(&exe, &[&out.to_string_lossy(), "600", "40"]);
+    assert_eq!(line, "rangedel: 120 files, 0 failures");
+    if let Some(py) = python() {
+        let o = golden_run(&py, &[os("check"), out.as_os_str()]);
+        let text = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
+        assert!(o.status.success(), "{}{}", &text[..text.len().min(2000)], String::from_utf8_lossy(&o.stderr));
+        assert_eq!(text.matches("integrity_check=ok quick_check=ok").count(), 120, "{}", &text[..text.len().min(2000)]);
+        let o = golden_run(&py, &[os("touch"), out.as_os_str()]);
+        let text = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(o.status.success(), "{}{}", &text[..text.len().min(2000)], String::from_utf8_lossy(&o.stderr));
+        assert_eq!(text.matches("integrity_check=ok").count(), 120, "{}", &text[..text.len().min(2000)]);
+    }
+    let broken = common::scratch("sqlite-rangedel-broken");
+    let line = wcamp(&exe, &[&broken.to_string_lossy(), "600", "40", "11"]);
+    assert!(line.contains("FAIL ") && line.contains("interior page with no cell below the root") && !line.ends_with(" 0 failures"), "{line}");
+    let o = common::siq_in(&pkg, &["test", "src/rangedel.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("1 passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&pkg);
+    let _ = std::fs::remove_dir_all(&out);
+    let _ = std::fs::remove_dir_all(&broken);
+}
+
+/// The model campaign with deletes and updates (`MIX` 30: 30 percent deletes, 30 percent updates, some of them to another rowid, some to a rowid in use, the rest inserts), natively: 12
+/// seeds of 1,500 operations in transactions of 1 to 8. After each commit the rows touched are found (or not found) by `lookup`; every 100th commit and the end are a full scan equal to
+/// the model and the audit of the whole file; every 50th commit of four seeds is written out, Python's `integrity_check` passes on each, its dump is the reader's, and SQLite then writes
+/// into each file itself (`touch`) with `integrity_check` still ok.
+#[test]
+fn the_model_campaign_with_deletes_and_updates_agrees_with_the_model_and_with_python() {
+    let pkg = package("sqlite-wmix");
+    let exe = built(&pkg, "src/writercamp.sq", "wc.exe");
+    let out = common::scratch("sqlite-wmix-out");
+    let line = wcamp(&exe, &["model", "4", "12", "1500", "0", "0", &out.to_string_lossy(), "50", "30"]);
+    assert!(line.starts_with("model seeds 12 ops 1500 commits ") && line.contains("failing_seeds 0 ") && line.ends_with("mix 30"), "{line}");
+    let exported: u32 = line.split("exported ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!(exported >= 12, "{line}");
+    if let Some(py) = python() {
+        let o = golden_run(&py, &[os("check"), out.as_os_str()]);
+        let text = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
+        assert!(o.status.success(), "{}{}", &text[..text.len().min(2000)], String::from_utf8_lossy(&o.stderr));
+        assert_eq!(text.matches("integrity_check=ok quick_check=ok").count() as u32, exported, "{}", &text[..text.len().min(2000)]);
+        let dirdump = built(&pkg, "src/dirmain.sq", "dirdump.exe");
+        let reader = common::run_exe(&dirdump, &[&out.to_string_lossy()]);
+        assert!(reader.status.success(), "{}", String::from_utf8_lossy(&reader.stderr));
+        let without_notes: String = text.lines().filter(|l| !l.starts_with("# ")).map(|l| format!("{l}\n")).collect();
+        assert_same(&common::text(&reader.stdout), &without_notes, "the reader on the files of the campaign with deletes and updates");
+        let o = golden_run(&py, &[os("touch"), out.as_os_str()]);
+        let text = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(o.status.success(), "{}{}", &text[..text.len().min(2000)], String::from_utf8_lossy(&o.stderr));
+        assert_eq!(text.matches("integrity_check=ok").count() as u32, exported, "{}", &text[..text.len().min(2000)]);
+    }
+    let _ = std::fs::remove_dir_all(&pkg);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// The faults of the delete and update side (an overflow chain that is not given back, a taken free leaf that stays in its trunk, an emptied leaf that stays in its parent, a freed page
+/// that the header does not count) are each found by the model campaign with deletes and updates within 12 seeds (the audit finds the leaks and the double use, the model finds the rows).
+/// Fault 10 is not a fault but the first version of the writer, which never merges leaves: it passes.
+#[test]
+fn each_fault_of_the_delete_and_update_side_is_found_by_the_model_campaign() {
+    let pkg = package("sqlite-wdmutants");
+    let exe = built(&pkg, "src/writercamp.sq", "wc.exe");
+    for m in 1..=9 {
+        let line = wcamp(&exe, &["model", "1", "12", "1500", &m.to_string(), "0", "", "0", "30"]);
+        assert!(!line.contains("failing_seeds 0 "), "writer fault {m} was not found with deletes and updates: {line}");
+    }
+    let line = wcamp(&exe, &["model", "1", "12", "1500", "10", "0", "", "0", "30"]);
+    assert!(line.contains("failing_seeds 0 "), "{line}");
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// The crash campaign with deletes and updates: 400 plans of 1 to 5 transactions of 1 to 10 operations (30 percent deletes, 30 percent updates) on a table of 80 rows (made in the setup),
+/// page sizes 512 and 4096, sectors 512 and 4096, a free list on a third, on a disk that loses power, cut at every sync boundary (3 variants), before each sync (4) and at 50 random
+/// places: after a restart the file is, byte for byte, the file after the last transaction that finished or the one after it. The five faults of the pager's commit are found again.
+#[test]
+fn four_hundred_plans_with_deletes_and_updates_cut_everywhere_leave_the_old_state_or_the_new_one() {
+    let pkg = package("sqlite-wdcrash");
+    let exe = built(&pkg, "src/writercamp.sq", "wc.exe");
+    let line = wcamp(&exe, &["crash", "1", "400", "0", "0", "30"]);
+    assert!(line.starts_with("crash seeds 400 cuts ") && line.contains("failing_seeds 0 failures 0") && line.ends_with("mix 30"), "{line}");
+    let cuts: u32 = line.split("cuts ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!(cuts > 50_000, "{line}");
+    for m in 1..=5 {
+        let line = wcamp(&exe, &["crash", "1", "200", "0", &m.to_string(), "30"]);
+        assert!(!line.contains("failing_seeds 0 "), "pager fault {m} was not found with deletes and updates: {line}");
+    }
+    let o = common::siq_in(&pkg, &["test", "src/writercamp.sq", "--sim", "--sim-runs", "4", "--filter", "after any cut"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("1 passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// `writerio` with a mix of deletes and updates makes four databases on the real disk (the page sizes 512 to 65536); Python's `integrity_check` and `quick_check` pass on each, the
+/// reader prints what Python prints, and SQLite then writes into the files itself with `integrity_check` still ok.
+#[test]
+fn python_checks_the_files_with_deletes_and_updates_and_writes_into_them() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3 with sqlite3");
+        return;
+    };
+    let pkg = package("sqlite-wdio");
+    let exe = built(&pkg, "src/writerio.sq", "wio.exe");
+    let out = common::scratch("sqlite-wdio-out");
+    let o = common::run_exe(&exe, &[&out.to_string_lossy(), "5", "60", "30"]);
+    assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let lines = common::text(&o.stdout);
+    assert_eq!(lines.lines().count(), 4, "{lines}");
+    assert!(lines.lines().all(|l| !l.contains(" 0 deletes and updates")), "{lines}");
+    let o = golden_run(&py, &[os("check"), out.as_os_str()]);
+    let text = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
+    assert!(o.status.success(), "{text}{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(text.matches("integrity_check=ok quick_check=ok").count(), 4, "{text}");
+    let reader = common::siq_in(&pkg, &["run", "src/dirmain.sq", "--", &out.to_string_lossy()]);
+    assert_eq!((reader.status, reader.stderr.as_str()), (0, ""));
+    let without_notes: String = text.lines().filter(|l| !l.starts_with("# ")).map(|l| format!("{l}\n")).collect();
+    assert_same(&reader.stdout, &without_notes, "the reader on the files with deletes and updates");
+    let o = golden_run(&py, &[os("touch"), out.as_os_str()]);
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(o.status.success(), "{text}{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(text.matches("integrity_check=ok").count(), 4, "{text}");
+    let _ = std::fs::remove_dir_all(&pkg);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// The space left behind by deletes: a table of 100,000 rows (page size 4096) loses nine rows of ten, in the Siqod writer and in SQLite, by the same rule and in the same order. The pages in
+/// use after it (the file keeps its size in both) are printed next to each other; the Siqod writer must not use more than three times what SQLite does (it merges neighbouring leaves; without
+/// that it used eight times as much, 1,727 pages for 212), `integrity_check` passes and the rows are SQLite's.
+#[test]
+fn a_table_that_lost_nine_rows_of_ten_takes_about_the_pages_sqlite_takes() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3 with sqlite3");
+        return;
+    };
+    let pkg = package("sqlite-space");
+    let exe = built(&pkg, "src/space.sq", "space.exe");
+    let out = common::scratch("sqlite-space-out");
+    let theirs = out.join("sqlite.db");
+    let mine = out.join("siqod.db");
+    let o = golden_run(&py, &[os("space"), theirs.as_os_str(), os("100000"), os("10")]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let sqlite_line = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let o = common::run_exe(&exe, &[&mine.to_string_lossy(), "100000", "10"]);
+    assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let my_line = common::text(&o.stdout).trim().to_string();
+    eprintln!("SQLite: {sqlite_line}\nSiqod:  {my_line}");
+    let field = |line: &str, name: &str| -> i64 { line.split(&format!("{name} ")).nth(1).unwrap().split(' ').next().unwrap().parse().unwrap() };
+    assert!(!sqlite_line.contains("INTEGRITY_CHECK_FAILED"), "{sqlite_line}");
+    assert_eq!(field(&my_line, "rows"), field(&sqlite_line, "rows"), "{my_line} / {sqlite_line}");
+    assert_eq!(field(&my_line, "pages"), field(&my_line, "before_delete_pages"), "{my_line}");
+    assert!(field(&my_line, "in_use") <= 3 * field(&sqlite_line, "in_use"), "{my_line} / {sqlite_line}");
+    let script = "import sqlite3,sys\nc=sqlite3.connect(sys.argv[1])\nd=sqlite3.connect(sys.argv[2])\nq='select count(*),sum(b),sum(length(a)),min(id),max(id) from t'\nprint(c.execute(q).fetchone()==d.execute(q).fetchone())\nprint(c.execute('pragma integrity_check').fetchall()[0][0])\n";
+    let o = Command::new(&py).arg("-I").arg("-c").arg(script).arg(&mine).arg(&theirs).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n"), "True\nok\n");
+    let _ = std::fs::remove_dir_all(&pkg);
+    let _ = std::fs::remove_dir_all(&out);
+}

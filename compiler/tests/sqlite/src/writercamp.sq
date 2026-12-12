@@ -1,11 +1,12 @@
 // The campaigns of the table writer (9.236).
-//   writercamp model FIRST COUNT OPS [WMUT [PMUT [EXPORTDIR EVERY]]]
+//   writercamp model FIRST COUNT OPS [WMUT [PMUT [EXPORTDIR EVERY [MIX]]]]
 //       COUNT seeds, each a new database on a memory disk, OPS inserts in transactions of 1 to 8 (rowids given and not, payloads at every edge of the page, a free list on one seed
 //       of three, the lock-byte page moved to page 20 on one of seven): after each commit the rows just written are found by `lookup` through a FileDb, every 100th commit and at the
 //       end a full scan equals the model, the free list is as long as the header says, the lock page is empty. EXPORTDIR: every EVERY-th commit of the first seeds is written there.
-//   writercamp crash FIRST COUNT [WMUT [PMUT]]
+//   writercamp crash FIRST COUNT [WMUT [PMUT [MIX]]]
 //       COUNT seeds, each a plan of 1 to 5 transactions of 1 to 10 inserts on a disk that loses power; cut at every sync boundary and at 50 random places, after a restart the file is,
 //       byte for byte, the file after the last transaction that finished before the cut or the one after it.
+//   MIX (a number of percent, 0 by default): that share of the operations deletes a row and as many change one (the same rowid, or sometimes another, free or in use); the rest insert.
 //   Each prints one line. WMUT is a fault of the writer, PMUT one of the pager's commit (0: none).
 use std.fs
 use std.sqlite
@@ -60,7 +61,7 @@ commits:Int
 failure:Str
 exported:Int
 }
-fn run_model(seed:Int,ops:Int,wmut:Int,pmut:Int,exportdir:Str,every:Int)->ModelResult!fs{
+fn run_model(seed:Int,ops:Int,wmut:Int,pmut:Int,exportdir:Str,every:Int,mix:Int)->ModelResult!fs{
 let sizes=[512,1024,4096,65536]
 let ps=sizes[seed%4]
 let lockmoved=seed%7==3
@@ -77,20 +78,98 @@ if lockmoved{
 p=p.with_pending_byte(19*ps+5)
 }
 var model:Map[Int,List[sqlite.Value]]=Map.new()
+// the rowids that are in the table (to pick one to delete or change)
+var live:List[Int]=[]
 var i=0
 while i<ops and failure==""{
 let nb=1+r.below(8)
 p.begin().unwrap()
+// the rowids this transaction touched, to look at after the commit
 var ids:List[Int]=[]
 for _k in 0..nb{
 if i>=ops{
 break
 }
-let op=wlib.gen_op(mut r,ps,ops*3,ps<=4096,false)
+let kind=r.below(100)
 i+=1
+if mix>0 and live.len()>0 and kind<mix{
+// delete a row, or try one that is not there
+let pos=r.below(live.len())
+let id=live[pos]
+match p.delete_record(2,id){
+ok(found)=>{
+if not found{
+failure="delete {i}: row {id} is in the model and not in the table"
+}
+model.remove(id)
+live.set(pos,live[live.len()-1])
+let _x=live.pop()
+ids.push(id)
+}
+err(e)=>{
+failure="delete {i}: {e}"
+}
+}
+if failure==""and r.below(20)==0{
+match p.delete_record(2,id){
+ok(found)=>{
+if found{
+failure="delete {i}: row {id} again"
+}
+}
+err(e)=>{
+failure="delete {i}, again: {e}"
+}
+}
+}
+continue
+}
+if mix>0 and live.len()>0 and kind<2*mix{
+// change a row: the same rowid, or another (free or in use)
+let pos=r.below(live.len())
+let id=live[pos]
+let op=wlib.gen_op(mut r,ps,ops*3,ps<=4096,false)
+var newid:Opt[Int]=none
+let t=r.below(10)
+if t==0{
+newid=some(r.below(ops*3)+1)
+}else if t==1 and live.len()>1{
+newid=some(live[r.below(live.len())])
+}
+let nid=newid.unwrap_or(id)
+match p.update_record(2,id,newid,[sqlite.Value.Null,op.a,op.b]){
+ok(found)=>{
+if not found{
+failure="update {i}: row {id} is in the model and not in the table"
+}
+if nid!=id{
+model.remove(id)
+live.set(pos,nid)
+}
+model.insert(nid,model_row(nid,op))
+ids.push(id)
+ids.push(nid)
+}
+err(e)=>{
+match e{
+Constraint(_)=>{
+if not(nid!=id and model.contains(nid)){
+failure="update {i}: a refusal that is not a rowid in use"
+}
+}
+_=>{
+failure="update {i}: {e}"
+}
+}
+}
+}
+continue
+}
+let op=wlib.gen_op(mut r,ps,ops*3,ps<=4096,false)
 match p.insert_record(2,op.rowid,[sqlite.Value.Null,op.a,op.b]){
 ok(id)=>{
 model.insert(id,model_row(id,op))
+live.push(id)
 ids.push(id)
 }
 err(e)=>{
@@ -131,12 +210,16 @@ match f.lookup("t",id){
 ok(row)=>{
 match row{
 some(got)=>{
-if wlib.row_text(got)!=wlib.row_text(model.get(id).unwrap()){
+if not model.contains(id){
+failure="after commit {commits}: row {id} was deleted and is still there"
+}else if wlib.row_text(got)!=wlib.row_text(model.get(id).unwrap()){
 failure="after commit {commits}: row {id} is not what was written"
 }
 }
 none=>{
+if model.contains(id){
 failure="after commit {commits}: row {id} is not found"
+}
 }
 }
 }
@@ -154,6 +237,12 @@ failure=scan_equals("w.db",model)
 if failure!=""{
 failure="after commit {commits}: {failure}"
 }
+if failure==""{
+failure=wlib.audit(read_all("w.db"),ps,if lockmoved{20}else{0},[1,2,3])
+if failure!=""{
+failure="after commit {commits}: audit: {failure}"
+}
+}
 }
 if exportdir!=""and every>0 and commits%every==0{
 snaps.push((commits,read_all("w.db")))
@@ -166,11 +255,17 @@ failure="at the end: {failure}"
 }
 }
 let bytes=read_all("w.db")
-if failure==""and nfree>0{
+if failure==""{
 let listed=wlib.free_listed(bytes,ps)
 let said=wlib.be32(bytes,36)
 if listed!=said{
 failure="the header says {said} free pages, the list has {listed}"
+}
+}
+if failure==""{
+failure=wlib.audit(bytes,ps,if lockmoved{20}else{0},[1,2,3])
+if failure!=""{
+failure="at the end: audit: {failure}"
 }
 }
 if failure==""and lockmoved and bytes.len()>=20*ps{
@@ -238,7 +333,7 @@ cuts:Int
 failures:Int
 first:Str
 }
-fn run_crash(seed:Int,wmut:Int,pmut:Int)->CrashResult!fs{
+fn run_crash(seed:Int,wmut:Int,pmut:Int,mix:Int)->CrashResult!fs{
 var r=wlib.Rng{s:seed*104729+7}
 let _w=r.next()
 let ps=if r.below(2)==0{512}else{4096}
@@ -253,15 +348,59 @@ let cuts=with fs=disk{
 var p=wlib.make_db_free("t.db",ps,sector,nfree).unwrap().with_writer_mutant(wmut).with_mutant(pmut)
 // the states after the transactions of make_db_free are not recorded one by one: the first state is after the whole setup, and a cut inside it must leave one of the states the
 // setup passes through, which the pager campaign has shown for any transaction; here the state just after the setup is the first
+var live:List[Int]=[]
+if mix>0{
+// a table with a few levels for the deletes and updates to work on (part of the setup: it is not cut)
+p.begin().unwrap()
+for i in 1..81{
+let op=wlib.gen_op(mut r,ps,200,false,ps==4096)
+let _x=p.insert_record(2,some(i),[sqlite.Value.Null,op.a,op.b]).unwrap()
+live.push(i)
+}
+p.commit().unwrap()
+}
 states.push(pages_of(read_all("t.db"),ps))
 after.push(fs.power_ops())
 for _t in 0..ntx{
 p.begin().unwrap()
 let nops=1+r.below(10)
 for _k in 0..nops{
+let kind=r.below(100)
+if mix>0 and live.len()>0 and kind<mix{
+let pos=r.below(live.len())
+let id=live[pos]
+assert p.delete_record(2,id).unwrap()
+live.set(pos,live[live.len()-1])
+let _x=live.pop()
+continue
+}
+if mix>0 and live.len()>0 and kind<2*mix{
+let pos=r.below(live.len())
+let id=live[pos]
+let op=wlib.gen_op(mut r,ps,200,false,ps==4096)
+let newid=if r.below(8)==0{some(r.below(200)+1)}else{none}
+match p.update_record(2,id,newid,[sqlite.Value.Null,op.a,op.b]){
+ok(found)=>{
+assert found
+let nid=newid.unwrap_or(id)
+if nid!=id{
+live.set(pos,nid)
+}
+}
+err(e)=>{
+match e{
+Constraint(_)=>{}
+_=>assert false
+}
+}
+}
+continue
+}
 let op=wlib.gen_op(mut r,ps,200,false,ps==4096)
 match p.insert_record(2,op.rowid,[sqlite.Value.Null,op.a,op.b]){
-ok(_)=>{}
+ok(id)=>{
+live.push(id)
+}
 err(e)=>{
 match e{
 Constraint(_)=>{}
@@ -335,12 +474,13 @@ let first=arg_int(args,1,1)
 let count=arg_int(args,2,10)
 let wmut=arg_int(args,3,0)
 let pmut=arg_int(args,4,0)
+let mix=arg_int(args,5,0)
 var cuts=0
 var failures=0
 var failing=0
 var line=""
 for s in first..first+count{
-let res=run_crash(s,wmut,pmut)
+let res=run_crash(s,wmut,pmut,mix)
 cuts+=res.cuts
 failures+=res.failures
 if res.failures>0{
@@ -350,7 +490,7 @@ line=res.first
 }
 }
 }
-print("crash seeds {count} cuts {cuts} failing_seeds {failing} failures {failures} wmut {wmut} pmut {pmut}{if line==""{""}else{"; first: {line}"}}")
+print("crash seeds {count} cuts {cuts} failing_seeds {failing} failures {failures} wmut {wmut} pmut {pmut} mix {mix}{if line==""{""}else{"; first: {line}"}}")
 return
 }
 let first=arg_int(args,1,1)
@@ -360,12 +500,13 @@ let wmut=arg_int(args,4,0)
 let pmut=arg_int(args,5,0)
 let exportdir=if args.len()>6{args[6]}else{""}
 let every=arg_int(args,7,0)
+let mix=arg_int(args,8,0)
 var commits=0
 var failing=0
 var line=""
 var exported=0
 for s in first..first+count{
-let res=run_model(s,ops,wmut,pmut,if s<first+4{exportdir}else{""},every)
+let res=run_model(s,ops,wmut,pmut,if s<first+4{exportdir}else{""},every,mix)
 commits+=res.commits
 exported+=res.exported
 if res.failure!=""{
@@ -375,14 +516,14 @@ line="seed {s}: {res.failure}"
 }
 }
 }
-print("model seeds {count} ops {ops} commits {commits} failing_seeds {failing} exported {exported} wmut {wmut} pmut {pmut}{if line==""{""}else{"; first: {line}"}}")
+print("model seeds {count} ops {ops} commits {commits} failing_seeds {failing} exported {exported} wmut {wmut} pmut {pmut} mix {mix}{if line==""{""}else{"; first: {line}"}}")
 }
 // Under `siq test --sim` each seed makes its own plan and its own power failures.
 test"after any cut a plan of inserts leaves the old state or the new one"{
-let res=run_crash(1+sim.pick(1000000),0,0)
+let res=run_crash(1+sim.pick(1000000),0,0,if sim.pick(2)==0{0}else{30})
 assert res.failures==0
 }
 test"a model run of the writer on a memory disk agrees with its model"{
-let res=run_model(1+sim.pick(1000000),120,0,0,"",0)
+let res=run_model(1+sim.pick(1000000),120,0,0,"",0,if sim.pick(2)==0{0}else{30})
 assert res.failure==""
 }

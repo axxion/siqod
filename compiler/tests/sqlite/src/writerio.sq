@@ -1,5 +1,5 @@
 // The writer on real files (9.236), for Python to check: `writerio DIR` makes w512.db, w1024.db, w4096.db and w65536.db in DIR, each from a new database with random inserts
-// of every payload edge (rowids given and not, some rejected as duplicates, transactions of several inserts), compares what the reader of std.sqlite finds with the model
+// of every payload edge, and with a third argument MIX (percent) that share of the operations deletes a row and as many change one (rowids given and not, some rejected as duplicates, transactions of several inserts), compares what the reader of std.sqlite finds with the model
 // after each commit and prints one line per file. The test then asks Python for `integrity_check`, for the same rows, and to write into the files itself.
 use std.fs
 use std.sqlite
@@ -25,22 +25,64 @@ let db=sqlite.from_bytes(read_all(path)).unwrap()
 let rows=db.scan_with_rowid("t")?
 ok(rows.map(|r|"{r.0}:"+wlib.row_text(r.1)))
 }
-fn one(dir:Str,ps:Int,seed:Int,ops:Int)->Res[Str,Str]!fs{
+fn one(dir:Str,ps:Int,seed:Int,ops:Int,mix:Int)->Res[Str,Str]!fs{
 let path="{dir}/w{ps}.db"
 let _gone=fs.remove(path)
 var p=wlib.make_db(path,ps,512).map_err(|e|"{e}")?
 var model:Map[Int,List[sqlite.Value]]=Map.new()
 var r=wlib.Rng{s:seed}
 var dups=0
+var live:List[Int]=[]
+var changes=0
 for i in 0..ops{
 let op=wlib.gen_op(mut r,ps,ops*3,ps<=4096,false)
 let batch=r.below(6)==0
 if batch and not p.in_transaction(){
 p.begin().map_err(|e|"{e}")?
 }
+let kind=r.below(100)
+if mix>0 and live.len()>0 and kind<mix{
+let pos=r.below(live.len())
+let id=live[pos]
+let found=p.delete_record(2,id).map_err(|e|"delete {i}: {e}")?
+if not found{
+return err("delete {i}: row {id} is not there")
+}
+model.remove(id)
+live.set(pos,live[live.len()-1])
+let _x=live.pop()
+changes+=1
+}else if mix>0 and live.len()>0 and kind<2*mix{
+let pos=r.below(live.len())
+let id=live[pos]
+let newid=if r.below(8)==0{some(r.below(ops*3)+1)}else{none}
+let nid=newid.unwrap_or(id)
+match p.update_record(2,id,newid,[sqlite.Value.Null,op.a,op.b]){
+ok(found)=>{
+if not found{
+return err("update {i}: row {id} is not there")
+}
+if nid!=id{
+model.remove(id)
+live.set(pos,nid)
+}
+model.insert(nid,[sqlite.Value.Int(nid),op.a,op.b])
+changes+=1
+}
+err(e)=>{
+match e{
+Constraint(_)=>{
+dups+=1
+}
+_=>return err("update {i}: {e}")
+}
+}
+}
+}else{
 match p.insert_record(2,op.rowid,[sqlite.Value.Null,op.a,op.b]){
 ok(id)=>{
 model.insert(id,[sqlite.Value.Int(id),op.a,op.b])
+live.push(id)
 }
 err(e)=>{
 match e{
@@ -48,6 +90,7 @@ Constraint(_)=>{
 dups+=1
 }
 _=>return err("insert {i}: {e}")
+}
 }
 }
 }
@@ -70,14 +113,15 @@ let got=file_text(path).map_err(|e|"{e}")?
 if got!=model_text(model){
 return err("{path}: the rows of the file are not the model's at the end")
 }
-ok("w{ps}.db: {model.len()} rows, {dups} rowids refused, {pages} pages")
+ok("w{ps}.db: {model.len()} rows, {dups} rowids refused, {changes} deletes and updates, {pages} pages")
 }
 fn main()->Res[(),Str]!fs!io!env{
 let dir=arg(0)
 let seed=if env.args().len()>1{env.args()[1].parse_int().unwrap_or(1)}else{1}
 let ops=if env.args().len()>2{env.args()[2].parse_int().unwrap_or(600)}else{600}
+let mix=if env.args().len()>3{env.args()[3].parse_int().unwrap_or(0)}else{0}
 for ps in [512,1024,4096,65536]{
-print(one(dir,ps,seed*1000+ps,ops)?)
+print(one(dir,ps,seed*1000+ps,ops,mix)?)
 }
 ok(())
 }
