@@ -149,6 +149,9 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
         assert!(out.lines().any(|l| l.starts_with("mathfn 64 triples: worst error") && l.ends_with("tolerance: kept")), "mathfn missing: {out}");
         // C51: PackHalf2x16 and UnpackHalf2x16 on the card give the words of `gpu.pack_half2` and `gpu.unpack_half2` (and of `gpu.soft`) for 4,096 pairs and 4,096 words; a NaN's payload may differ and is counted.
         assert!(out.lines().any(|l| l.starts_with("half2 4096 pairs and 4096 words: 0 packed words and 0 unpacked floats differ from gpu.soft;")), "half2 missing or different: {out}");
+        // C48: `std.gpusort` on the card: thirteen shapes of keys equal the CPU reference, and a million keys with values are sorted five times (the line gives the GPU time and the wall times).
+        assert!(out.lines().any(|l| l == "gpusort shapes: 13 cases, 0 differ from the reference"), "gpusort shapes missing: {out}");
+        assert!(out.lines().any(|l| l.starts_with("gpusort 1000000 keys with values: gpu ") && l.ends_with("equal to the reference: true")), "gpusort 1000000 missing: {out}");
         // C51b: `sin`, `cos`, `atan2`, `fract`, `gpu.smoothstep` and `gpu.mod` within the tolerance of `trigfn.close` (`fract` and `mod` exact).
         assert!(out.lines().any(|l| l.starts_with("trigfn 256 pairs: worst error within -pi..pi") && l.ends_with("tolerance: kept")), "trigfn missing: {out}");
         // C51b and C51c: a texture read in the vertex stage with `sample_level` (the cells of a grid take their colour from the texture and the flagged ones leave the picture), and blending on an `Rgba16F` target

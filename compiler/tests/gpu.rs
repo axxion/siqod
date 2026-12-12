@@ -725,6 +725,13 @@ fn sin_cos_atan2_fract_smoothstep_and_mod_of_a_shader_are_the_cpus_on_the_soft_d
     run_tests("src/trigfn_tests.sq", "gpu-trigfn");
 }
 
+/// C48: `std.gpusort`, the stable radix sort of keys with values: the CPU reference is the order of an ordinary sort, and the five stages on `gpu.soft` (workgroup memory, barriers, atomics; the same
+/// source a card runs as SPIR-V) give the reference's words for sizes around the tile and block edges and for several shapes of keys; `tests/vulkan` sorts a million keys on a device.
+#[test]
+fn the_radix_sort_of_the_library_equals_the_reference_on_the_soft_device() {
+    run_tests("src/gpusort_tests.sq", "gpu-gpusort");
+}
+
 /// C39: the validator knows the new instructions (shifts, bitwise operations, `OpNot`, `OpBitcast`, the unsigned division and comparisons and the unsigned conversions): damaged copies of the
 /// module `bitops` are refused, each for its own reason (and by `spirv-val` too where it is installed).
 #[test]

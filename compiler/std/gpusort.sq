@@ -1,0 +1,425 @@
+// `std.gpusort` (C48, `siq topic gpusort`): a stable 32-bit radix sort of keys with values on the graphics card, as typed compute stages of the shader subset (workgroup memory, barriers, atomics) that
+// run as SPIR-V on `std.vulkan` and as closures on `gpu.soft`: one source, two devices. Four passes of 8 bits from the lowest digit; each pass counts the digits of a tile of 256 keys into a
+// histogram in workgroup memory (an atomic add), writes the 256 counts of the tile as a column of a bucket-major table, scans the whole table (exclusive, in three steps: 256 entries a workgroup,
+// the sums of the workgroups, the sums added back) and scatters each key to the offset of its digit and tile plus its rank inside the tile (the number of keys of the tile before it with the same
+// digit, counted in workgroup memory: no atomic decides an order, so the sort is stable and the same on every run). The keys are the unsigned 32-bit words (the low 32 bits of an `Int`).
+use std.fs
+use std.gpu
+use std.vulkan
+/// The invocation of every stage here.
+struct WIn{
+@builtin(global_invocation_id)gid:(Int,Int,Int)
+@builtin(local_invocation_id)lid:(Int,Int,Int)
+@builtin(workgroup_id)wg:(Int,Int,Int)
+}
+// The words of `p` (binding 0): 0 the number of keys, 1 the shift of the digit, 2 the number of tiles, 3 the number of scan blocks, 4 the length of the table (256 tiles).
+/// Pass 1: the histogram of the digit of each tile, as column `tile` of the table `hist` (the row of a digit is `digit * tiles`).
+@shader(compute,256,1,1)
+pub fn radix_count(i:gpusort.WIn,@group(0)@binding(0)p:gpu.Storage[Int],@group(0)@binding(1)keys:gpu.Storage[Int],@group(0)@binding(5)mut hist:gpu.Storage[Int],@workgroup(256)h:gpu.Workgroup[Int])!gpu{
+let t=i.lid.0
+let tile=i.wg.0
+let tiles=p.items[2]
+h.set(t,0)
+h.barrier()
+let at=tile*256+t
+if at<p.items[0]{
+let d=(keys.items[at]>>p.items[1])&255
+let _o=h.atomic_add(d,1)
+}
+h.barrier()
+hist.items[t*tiles+tile]=h.get(t)
+}
+/// Pass 2a: the exclusive scan of 256 entries of `hist` in place (Hillis and Steele in workgroup memory), the total of the block into `sums`.
+@shader(compute,256,1,1)
+pub fn scan_blocks(i:gpusort.WIn,@group(0)@binding(0)p:gpu.Storage[Int],@group(0)@binding(5)mut hist:gpu.Storage[Int],@group(0)@binding(6)mut sums:gpu.Storage[Int],@workgroup(256)cell:gpu.Workgroup[Int])!gpu{
+let t=i.lid.0
+let at=i.wg.0*256+t
+var x=0
+if at<p.items[4]{
+x=hist.items[at]
+}
+cell.set(t,x)
+cell.barrier()
+var off=1
+while off<256{
+var v=cell.get(t)
+if t>=off{
+v=v+cell.get(t-off)
+}
+cell.barrier()
+cell.set(t,v)
+cell.barrier()
+off=off*2
+}
+if at<p.items[4]{
+hist.items[at]=cell.get(t)-x
+}
+if t==255{
+sums.items[i.wg.0]=cell.get(255)
+}
+}
+/// Pass 2b: the exclusive scan of the block sums by one workgroup, 256 at a time with the running total carried over.
+@shader(compute,256,1,1)
+pub fn scan_sums(i:gpusort.WIn,@group(0)@binding(0)p:gpu.Storage[Int],@group(0)@binding(6)mut sums:gpu.Storage[Int],@workgroup(256)cell:gpu.Workgroup[Int])!gpu{
+let t=i.lid.0
+let blocks=p.items[3]
+var base=0
+var carry=0
+while base<blocks{
+let at=base+t
+var x=0
+if at<blocks{
+x=sums.items[at]
+}
+cell.set(t,x)
+cell.barrier()
+var off=1
+while off<256{
+var v=cell.get(t)
+if t>=off{
+v=v+cell.get(t-off)
+}
+cell.barrier()
+cell.set(t,v)
+cell.barrier()
+off=off*2
+}
+if at<blocks{
+sums.items[at]=carry+cell.get(t)-x
+}
+carry=carry+cell.get(255)
+cell.barrier()
+base=base+256
+}
+}
+/// Pass 2c: the scanned sum of the blocks before it is added to every entry of a block.
+@shader(compute,256,1,1)
+pub fn scan_add(i:gpusort.WIn,@group(0)@binding(0)p:gpu.Storage[Int],@group(0)@binding(5)mut hist:gpu.Storage[Int],@group(0)@binding(6)sums:gpu.Storage[Int]){
+let at=i.gid.0
+if at<p.items[4]{
+hist.items[at]=hist.items[at]+sums.items[i.wg.0]
+}
+}
+/// Pass 3: each key and value of a tile goes to `hist[digit * tiles + tile]` plus its rank among the keys of the tile with the same digit.
+@shader(compute,256,1,1)
+pub fn radix_scatter(i:gpusort.WIn,@group(0)@binding(0)p:gpu.Storage[Int],@group(0)@binding(1)keys:gpu.Storage[Int],@group(0)@binding(2)vals:gpu.Storage[Int],@group(0)@binding(3)mut keys_out:gpu.Storage[Int],@group(0)@binding(4)mut vals_out:gpu.Storage[Int],@group(0)@binding(5)hist:gpu.Storage[Int],@workgroup(256)digits:gpu.Workgroup[Int])!gpu{
+let t=i.lid.0
+let tile=i.wg.0
+let at=tile*256+t
+var d=256
+var key=0
+var val=0
+if at<p.items[0]{
+key=keys.items[at]
+val=vals.items[at]
+d=(key>>p.items[1])&255
+}
+digits.set(t,d)
+digits.barrier()
+if at<p.items[0]{
+var rank=0
+for j in 0..t{
+if digits.get(j)==d{
+rank=rank+1
+}
+}
+let to=hist.items[d*p.items[2]+tile]+rank
+keys_out.items[to]=key
+vals_out.items[to]=val
+}
+}
+/// The layout of every stage: the words of `p`, the keys and values in and out, the table and the block sums (a stage names the bindings it uses).
+pub fn layout()->List[gpu.LayoutEntry]{
+[
+gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage},
+gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Storage},
+gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Storage},
+gpu.LayoutEntry{binding:3,kind:gpu.BindKind.Storage},
+gpu.LayoutEntry{binding:4,kind:gpu.BindKind.Storage},
+gpu.LayoutEntry{binding:5,kind:gpu.BindKind.Storage},
+gpu.LayoutEntry{binding:6,kind:gpu.BindKind.Storage}
+]
+}
+/// The number of tiles of 256 keys for `n` keys (at least 1).
+pub fn tiles(n:Int)->Int{
+if n<=0{1}else{(n+255)/256}
+}
+/// The number of scan blocks of 256 entries for `n` keys.
+pub fn blocks(n:Int)->Int{
+(gpusort.tiles(n)*256+255)/256
+}
+/// The words of `p` for a pass: `n` keys, the digit at bit `shift`.
+pub fn params(n:Int,shift:Int)->Bytes{
+gpu.u32s([n,shift,gpusort.tiles(n),gpusort.blocks(n),gpusort.tiles(n)*256])
+}
+/// The size in bytes of the table of a sort of up to `cap` keys.
+pub fn table_bytes(cap:Int)->Int{
+gpusort.tiles(cap)*256*4
+}
+/// The words of a byte array as `Int`s (unsigned 32-bit, little endian): what `sort_words` gives back, as a list.
+pub fn words(b:Bytes)->List[Int]{
+var out:List[Int]=[]
+for i in 0..b.len()/4{
+out.push(b.byte_at(i*4)|(b.byte_at(i*4+1)<<8)|(b.byte_at(i*4+2)<<16)|(b.byte_at(i*4+3)<<24))
+}
+out
+}
+/// The CPU reference: the pairs stably sorted by key as an unsigned 32-bit word (only the low 32 bits of a key count; equal keys keep their order). Four counting passes of 8 bits, the algorithm
+/// the stages run, written for one invocation; the tests compare it with a sort of `(key, index)` pairs and with the stages.
+pub fn reference(keys:List[Int],vals:List[Int])->(List[Int],List[Int]){
+let n=keys.len()
+var ks=keys
+var vs=vals
+for pass in 0..4{
+let shift=pass*8
+var count:List[Int]=[]
+for _ in 0..256{
+count.push(0)
+}
+for k in ks{
+let d=(k>>shift)&255
+count[d]=count[d]+1
+}
+var at=0
+for d in 0..256{
+let c=count[d]
+count[d]=at
+at+=c
+}
+var ko:List[Int]=[]
+var vo:List[Int]=[]
+for _ in 0..n{
+ko.push(0)
+vo.push(0)
+}
+for i in 0..n{
+let d=(ks[i]>>shift)&255
+ko[count[d]]=ks[i]
+vo[count[d]]=vs[i]
+count[d]=count[d]+1
+}
+ks=ko
+vs=vo
+}
+(ks,vs)
+}
+/// The five modules of the stages as SPIR-V (`siq shader -o DIR` writes them for a program that uses `std.gpusort`).
+pub struct Modules{
+pub count:Bytes
+pub blocks:Bytes
+pub sums:Bytes
+pub add:Bytes
+pub scatter:Bytes
+}
+fn read_module(dir:Str,name:Str)->Res[Bytes,Str]!fs{
+match fs.read_bytes("{dir}/gpusort.{name}.spv"){
+ok(b)=>ok(b)
+err(_)=>err("cannot read {dir}/gpusort.{name}.spv")
+}
+}
+/// Reads the modules of the stages from the directory `dir` that `siq shader -o dir` filled.
+pub fn load_modules(dir:Str)->Res[gpusort.Modules,Str]!fs{
+let count=gpusort.read_module(dir,"radix_count")?
+let blocks=gpusort.read_module(dir,"scan_blocks")?
+let sums=gpusort.read_module(dir,"scan_sums")?
+let add=gpusort.read_module(dir,"scan_add")?
+let scatter=gpusort.read_module(dir,"radix_scatter")?
+ok(gpusort.Modules{count:count,blocks:blocks,sums:sums,add:add,scatter:scatter})
+}
+/// A sorter on a Vulkan device for up to `cap` keys: the five pipelines and the scratch buffers (a second copy of the keys and the values, the table and the block sums).
+pub struct VkSort{
+pub d:vulkan.Device
+pub cap:Int
+pub pipes:List[vulkan.ComputePipeline]
+pub keys2:vulkan.Buffer
+pub vals2:vulkan.Buffer
+pub hist:vulkan.Buffer
+pub sums:vulkan.Buffer
+}
+pub fn on_vulkan(d:vulkan.Device,m:gpusort.Modules,cap:Int)->Res[gpusort.VkSort,gpu.Err]!gpu{
+if cap<0 or cap>16777215{
+return err(gpu.Err{code:"VK090",msg:"a sorter holds 0 to 16777215 keys (a dispatch has at most 65535 workgroups of 256), not {cap}"})
+}
+let lay=gpusort.layout()
+var pipes:List[vulkan.ComputePipeline]=[]
+for spv in[m.count,m.blocks,m.sums,m.add,m.scatter]{
+pipes.push(d.create_compute_pipeline(spv,[lay])?)
+}
+let words=if cap<1{4}else{cap*4}
+let keys2=d.create_buffer(words,gpu.STORAGE,false)?
+let vals2=d.create_buffer(words,gpu.STORAGE,false)?
+let hist=d.create_buffer(gpusort.table_bytes(cap),gpu.STORAGE,false)?
+let sums=d.create_buffer(gpusort.blocks(cap)*4,gpu.STORAGE,false)?
+ok(gpusort.VkSort{d:d,cap:cap,pipes:pipes,keys2:keys2,vals2:vals2,hist:hist,sums:sums})
+}
+/// The work of sorting `n` words of two buffers, made once by `VkSort.prepare` and run as often as needed with `VkSort.run` (the buffers, `n` and the words of every pass are fixed in it): the 20
+/// dispatches, the four bind groups and the four buffers of the pass words. `VkSort.release` frees them.
+pub struct VkJob{
+pub runs:List[vulkan.Dispatch]
+pub groups:List[vulkan.BindGroup]
+pub params:List[vulkan.Buffer]
+}
+impl gpusort.VkSort{
+/// Sorts the first `n` words of `keys` and of `vals` (buffers made with `gpu.STORAGE`, and `gpu.COPY_SRC` to read them back) by key, stably: the two buffers hold the result when it returns (four
+/// passes go from the buffers to the scratch ones and back). One submission of 20 dispatches; it waits for the queue. It prepares, runs and releases a job; a program that sorts the same buffers
+/// again and again (with a fixed `n`: pad with the key 4294967295) keeps the job.
+pub fn sort(self,keys:vulkan.Buffer,vals:vulkan.Buffer,n:Int)->Res[Unit,gpu.Err]!gpu{
+let job=self.prepare(keys,vals,n)?
+let res=self.run(job)
+self.release(job)
+res
+}
+/// Submits the job's dispatches and waits for the queue.
+pub fn run(self,job:gpusort.VkJob)->Res[Unit,gpu.Err]!gpu{
+self.d.compute(job.runs)
+}
+/// Frees the bind groups and the buffers of a job.
+pub fn release(self,job:gpusort.VkJob)!gpu{
+for g in job.groups{
+self.d.destroy_bind_group(g)
+}
+for p in job.params{
+self.d.destroy_buffer(p)
+}
+}
+pub fn prepare(self,keys:vulkan.Buffer,vals:vulkan.Buffer,n:Int)->Res[gpusort.VkJob,gpu.Err]!gpu{
+if n<0 or n>self.cap{
+return err(gpu.Err{code:"VK090",msg:"{n} keys: this sorter holds 0 to {self.cap}"})
+}
+let lay=gpusort.layout()
+let tiles=gpusort.tiles(n)
+let blocks=gpusort.blocks(n)
+var groups:List[vulkan.BindGroup]=[]
+var params:List[vulkan.Buffer]=[]
+var runs:List[vulkan.Dispatch]=[]
+for pass in 0..4{
+let p=self.d.upload(gpusort.params(n,pass*8),gpu.STORAGE)?
+params.push(p)
+let from_keys=if pass%2==0{keys}else{self.keys2}
+let from_vals=if pass%2==0{vals}else{self.vals2}
+let to_keys=if pass%2==0{self.keys2}else{keys}
+let to_vals=if pass%2==0{self.vals2}else{vals}
+let g=self.d.create_bind_group(lay,[vulkan.Bound.Buf(p),vulkan.Bound.Buf(from_keys),vulkan.Bound.Buf(from_vals),vulkan.Bound.Buf(to_keys),vulkan.Bound.Buf(to_vals),vulkan.Bound.Buf(self.hist),vulkan.Bound.Buf(self.sums)])?
+groups.push(g)
+runs.push(vulkan.Dispatch{pipeline:self.pipes[0],groups:[g],x:tiles,y:1,z:1})
+runs.push(vulkan.Dispatch{pipeline:self.pipes[1],groups:[g],x:blocks,y:1,z:1})
+runs.push(vulkan.Dispatch{pipeline:self.pipes[2],groups:[g],x:1,y:1,z:1})
+runs.push(vulkan.Dispatch{pipeline:self.pipes[3],groups:[g],x:blocks,y:1,z:1})
+runs.push(vulkan.Dispatch{pipeline:self.pipes[4],groups:[g],x:tiles,y:1,z:1})
+}
+ok(gpusort.VkJob{runs:runs,groups:groups,params:params})
+}
+/// Sorts the words of two byte arrays (`n` keys of 4 bytes, `n` values of 4 bytes) and gives them back: an upload, `sort` and two reads.
+pub fn sort_words(self,keys:Bytes,vals:Bytes)->Res[(Bytes,Bytes),gpu.Err]!gpu{
+let n=keys.len()/4
+let kb=self.d.upload(keys,gpu.STORAGE|gpu.COPY_SRC)?
+let vb=self.d.upload(vals,gpu.STORAGE|gpu.COPY_SRC)?
+var out:Res[(Bytes,Bytes),gpu.Err]=err(gpu.Err{code:"VK099",msg:"not run"})
+match self.sort(kb,vb,n){
+ok(_)=>{
+match self.d.read_buffer(kb){
+ok(a)=>{
+match self.d.read_buffer(vb){
+ok(b)=>out=ok((a,b))
+err(e)=>out=err(e)
+}
+}
+err(e)=>out=err(e)
+}
+}
+err(e)=>out=err(e)
+}
+self.d.destroy_buffer(kb)
+self.d.destroy_buffer(vb)
+out
+}
+/// Frees the pipelines and the scratch buffers.
+pub fn destroy(self)!gpu{
+for p in self.pipes{
+self.d.destroy_compute_pipeline(p)
+}
+self.d.destroy_buffer(self.keys2)
+self.d.destroy_buffer(self.vals2)
+self.d.destroy_buffer(self.hist)
+self.d.destroy_buffer(self.sums)
+}
+}
+/// A sorter on `gpu.soft` (or any `gpu.Device`): the same five stages as closures (the `_soft` adapters of the compiler), the reference of the tests for what a card gives. It runs the invocations
+/// one at a time, so it is for the tests and for small `n`.
+pub struct SoftSort{
+pub dev:gpu.Device
+pub cap:Int
+pub pipes:List[gpu.ComputePipeline]
+pub keys2:gpu.Buffer
+pub vals2:gpu.Buffer
+pub hist:gpu.Buffer
+pub sums:gpu.Buffer
+}
+pub fn on_soft(dev:gpu.Device,cap:Int)->Res[gpusort.SoftSort,gpu.Err]!gpu{
+if cap<0 or cap>16777215{
+return err(gpu.Err{code:"GPU090",msg:"a sorter holds 0 to 16777215 keys (a dispatch has at most 65535 workgroups of 256), not {cap}"})
+}
+let lay=gpusort.layout()
+var pipes:List[gpu.ComputePipeline]=[]
+pipes.push(dev.create_workgroup_compute_pipeline(gpu.WorkgroupComputeDesc{label:"radix_count",shader:gpusort.radix_count_soft,workgroup:(256,1,1),layouts:[lay]})?)
+pipes.push(dev.create_workgroup_compute_pipeline(gpu.WorkgroupComputeDesc{label:"scan_blocks",shader:gpusort.scan_blocks_soft,workgroup:(256,1,1),layouts:[lay]})?)
+pipes.push(dev.create_workgroup_compute_pipeline(gpu.WorkgroupComputeDesc{label:"scan_sums",shader:gpusort.scan_sums_soft,workgroup:(256,1,1),layouts:[lay]})?)
+pipes.push(dev.create_typed_compute_pipeline(gpu.TypedComputeDesc{label:"scan_add",shader:gpusort.scan_add_soft,workgroup:(256,1,1),layouts:[lay]})?)
+pipes.push(dev.create_workgroup_compute_pipeline(gpu.WorkgroupComputeDesc{label:"radix_scatter",shader:gpusort.radix_scatter_soft,workgroup:(256,1,1),layouts:[lay]})?)
+let words=if cap<1{4}else{cap*4}
+let usage=gpu.STORAGE|gpu.COPY_SRC|gpu.COPY_DST
+let keys2=dev.create_buffer(words,usage,"keys2")?
+let vals2=dev.create_buffer(words,usage,"vals2")?
+let hist=dev.create_buffer(gpusort.table_bytes(cap),usage,"table")?
+let sums=dev.create_buffer(gpusort.blocks(cap)*4,usage,"sums")?
+ok(gpusort.SoftSort{dev:dev,cap:cap,pipes:pipes,keys2:keys2,vals2:vals2,hist:hist,sums:sums})
+}
+impl gpusort.SoftSort{
+/// As `VkSort.sort` for `gpu.Buffer`s (made with `gpu.STORAGE | gpu.COPY_SRC | gpu.COPY_DST`).
+pub fn sort(self,keys:gpu.Buffer,vals:gpu.Buffer,n:Int)->Res[Unit,gpu.Err]!gpu{
+if n<0 or n>self.cap{
+return err(gpu.Err{code:"GPU090",msg:"{n} keys: this sorter holds 0 to {self.cap}"})
+}
+let lay=gpusort.layout()
+let tiles=gpusort.tiles(n)
+let blocks=gpusort.blocks(n)
+let counts=[tiles,blocks,1,blocks,tiles]
+var e=self.dev.encoder()
+for pass in 0..4{
+let p=self.dev.create_buffer_with(gpu.STORAGE|gpu.COPY_DST,gpusort.params(n,pass*8),"p")?
+let from_keys=if pass%2==0{keys}else{self.keys2}
+let from_vals=if pass%2==0{vals}else{self.vals2}
+let to_keys=if pass%2==0{self.keys2}else{keys}
+let to_vals=if pass%2==0{self.vals2}else{vals}
+let bound=[p,from_keys,from_vals,to_keys,to_vals,self.hist,self.sums]
+var entries:List[gpu.BindEntry]=[]
+for(b,buf)in bound.enumerate(){
+entries.push(gpu.BindEntry{binding:b,res:gpu.Resource.Storage(buf)})
+}
+let g=self.dev.create_bind_group(lay,entries)?
+for(k,pl)in self.pipes.enumerate(){
+var c=e.begin_compute_pass()
+c.set_pipeline(pl)
+c.set_bind_group(0,g)
+c.dispatch(counts[k],1,1)
+e.end_compute_pass(own c)
+}
+}
+match e.finish(){
+ok(cb)=>self.dev.queue().submit([cb])
+err(x)=>err(x)
+}
+}
+/// As `VkSort.sort_words`.
+pub fn sort_words(self,keys:Bytes,vals:Bytes)->Res[(Bytes,Bytes),gpu.Err]!gpu{
+let n=keys.len()/4
+let usage=gpu.STORAGE|gpu.COPY_SRC|gpu.COPY_DST
+let kb=self.dev.create_buffer_with(usage,keys,"keys")?
+let vb=self.dev.create_buffer_with(usage,vals,"vals")?
+self.sort(kb,vb,n)?
+let q=self.dev.queue()
+let a=q.read_buffer(kb,0,n*4)?
+let b=q.read_buffer(vb,0,n*4)?
+ok((a,b))
+}
+}
