@@ -185,8 +185,13 @@ fn test_filter_and_list_select_tests() {
     assert!(out.contains("format number") && out.ends_with("1 passed, 0 failed\n"), "{out}");
     let (_, out, _) = siq_test("test_filter.sq", src, &["--filter", "arse"]);
     assert!(out.ends_with("3 passed, 0 failed\n"), "{out}");
-    // A filter that matches nothing runs nothing; the failing test is skipped, so the status is 0.
-    let (status, out, _) = siq_test("test_filter.sq", src, &["--filter", "no such test"]);
+    // A filter that matches nothing runs nothing and is status 1 with a note (9.223), so it does not look like a pass;
+    // `--allow-empty` makes it 0.
+    let (status, out, err) = siq_test("test_filter.sq", src, &["--filter", "no such test"]);
+    assert_eq!(status, 1, "{out}{err}");
+    assert!(out.starts_with("\n0 passed, 0 failed\n"), "{out}");
+    assert!(format!("{out}{err}").contains("no test matched no such test"), "{out}{err}");
+    let (status, out, _) = siq_test("test_filter.sq", src, &["--filter", "no such test", "--allow-empty"]);
     assert_eq!((status, out.as_str()), (0, "\n0 passed, 0 failed\n"));
     let (status, _, _) = siq_test("test_filter.sq", src, &[]);
     assert_eq!(status, 1);
