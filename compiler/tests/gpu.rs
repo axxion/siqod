@@ -711,6 +711,20 @@ fn log2_exp2_and_powf_of_a_shader_are_the_cpus_on_the_soft_device() {
     run_tests("src/mathfn_tests.sq", "gpu-mathfn");
 }
 
+/// C51: `gpu.pack_half2` and `gpu.unpack_half2` (GLSL.std.450 PackHalf2x16 and UnpackHalf2x16): the CPU rounds to nearest even as an independent oracle says (and every half is itself again), and the stage on
+/// `gpu.soft` writes the CPU's words for 4,096 pairs and 4,096 words (the same source); `tests/vulkan` compares a device with the same words.
+#[test]
+fn pack_half2_and_unpack_half2_are_ieee_halves_on_the_cpu_and_the_soft_device() {
+    run_tests("src/half2_tests.sq", "gpu-half2");
+}
+
+/// C51b: `sin`, `cos`, `atan2`, `fract` (methods of an `F32`), `gpu.smoothstep` and `gpu.mod` in a shader: the CPU gives the values of the mathematics and the stage on `gpu.soft` the CPU's bits (the same
+/// source); `tests/vulkan` compares a device within a stated tolerance.
+#[test]
+fn sin_cos_atan2_fract_smoothstep_and_mod_of_a_shader_are_the_cpus_on_the_soft_device() {
+    run_tests("src/trigfn_tests.sq", "gpu-trigfn");
+}
+
 /// C39: the validator knows the new instructions (shifts, bitwise operations, `OpNot`, `OpBitcast`, the unsigned division and comparisons and the unsigned conversions): damaged copies of the
 /// module `bitops` are refused, each for its own reason (and by `spirv-val` too where it is installed).
 #[test]

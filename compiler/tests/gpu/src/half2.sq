@@ -1,0 +1,211 @@
+// `gpu.pack_half2(x, y)` and `gpu.unpack_half2(w)` in a shader (C51): GLSL.std.450 PackHalf2x16 and UnpackHalf2x16. One invocation takes the pair `k` of floats and the word `k` from storage buffers and
+// writes the packed word of the pair and the two floats of the word; `gpu.pack_half2` is an ordinary function, so the CPU runs the very same source as the stage (and as `gpu.soft`). The 4,096 pairs
+// are the directed cases first (every half exponent from 2^-26 to 2^16 with the mantissa tails that decide the rounding: exact, just below, a tie, just above a tie, all ones; both signs; the
+// specials: zeros, infinities, NaNs, the overflow edge 65504 to 65520, the subnormal edge 2^-25 to 2^-24) and then random bit patterns with exponents from 2^-26 to 2^17, so that most pairs are
+// finite halves; the 4,096 words are the specials of the half format, then random words. A NaN is compared by its class (a device may write another payload; the line the test prints counts them).
+struct CIn{
+@builtin(global_invocation_id)gid:(Int,Int,Int)
+}
+@shader(compute,64,1,1)
+fn half2(i:CIn,@group(0)@binding(0)xs:gpu.Storage[F32],@group(0)@binding(1)ws:gpu.Storage[Int],@group(0)@binding(2)mut packed:gpu.Storage[Int],@group(0)@binding(3)mut halves:gpu.Storage[F32]){
+// 64 invocations of one workgroup, 64 pairs each (the pair `g + 64 j`).
+for j in 0..64{
+let k=i.gid.0+64*j
+packed.items[k]=gpu.pack_half2(xs.items[2*k],xs.items[2*k+1])
+let u=gpu.unpack_half2(ws.items[k])
+halves.items[2*k]=u.x
+halves.items[2*k+1]=u.y
+}
+}
+pub fn layout()->List[gpu.LayoutEntry]{
+[
+gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage},
+gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Storage},
+gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Storage},
+gpu.LayoutEntry{binding:3,kind:gpu.BindKind.Storage}
+]
+}
+// xorshift32 on the low 32 bits of an `Int`.
+fn next(s:Int)->Int{
+var x=s
+x=x^((x<<13)&4294967295)
+x=x^(x>>17)
+x=x^((x<<5)&4294967295)
+x
+}
+/// The float with these bits.
+pub fn fb(sign:Int,e:Int,m:Int)->F32{
+F32.from_bits((sign<<31)|(e<<23)|m)
+}
+/// The directed floats: the specials, then for every half exponent (single exponent field 101 to 143, that is 2^-26 to 2^16) the rounding cases of a few half mantissas, both signs.
+pub fn directed()->List[F32]{
+var v:List[F32]=[]
+let specials=[0,2147483648,1,2155872257,8388607,1065353216,3212836864,1056964608,1199570688,1199569920,1199570432,1199570433,1199571968,1203982336,2139095040,4286578688,2143289344,2139095041,4290772992,855638016,855638017,855638015,864026624,864026625,872415232,947929088,947929087,947912703,947912704,947912705,947929089]
+for b in specials{
+v.push(F32.from_bits(b))
+}
+let tails=[0,4095,4096,4097,8191,1,8192]
+let mants=[0,1,2,510,511,1022,1023]
+for e in 101..144{
+for hm in mants{
+for t in tails{
+v.push(fb(0,e,(hm<<13)|t))
+v.push(fb(1,e,(hm<<13)|t))
+}
+}
+}
+v
+}
+/// The 8,192 floats of the 4,096 pairs: the directed ones, then random patterns with a single exponent field of 101 to 144.
+pub fn floats()->List[F32]{
+var out=directed()
+var s=2463534242
+while out.len()<8192{
+s=next(s)
+let sign=s&1
+s=next(s)
+let e=101+(s>>8)%44
+s=next(s)
+out.push(fb(sign,e,s&8388607))
+}
+out
+}
+/// The 4,096 words to unpack: the special halves in both positions, then random words.
+pub fn words()->List[Int]{
+let hs=[0,32768,1,32769,1023,1024,31743,31744,64512,32256,31745,65535,15360,48128,14336,512,33280]
+var out:List[Int]=[]
+for a in hs{
+for b in hs{
+out.push(a|(b<<16))
+}
+}
+var s=88172645
+while out.len()<4096{
+s=next(s)
+out.push(s)
+}
+out
+}
+/// The input buffers.
+pub fn input_floats()->Bytes{
+gpu.f32s(floats())
+}
+pub fn input_words()->Bytes{
+gpu.u32s(words())
+}
+/// The two output buffers before the dispatch: words of 0x11111111 and NaNs, so a place the stage does not write is seen.
+pub fn start_words()->Bytes{
+var w:List[Int]=[]
+for _ in 0..4096{
+w.push(286331153)
+}
+gpu.u32s(w)
+}
+pub fn start_floats()->Bytes{
+var w:List[F32]=[]
+for _ in 0..8192{
+w.push(F32.from_bits(2143289344))
+}
+gpu.f32s(w)
+}
+/// The word `i` of a buffer (unsigned, little endian).
+pub fn word(b:Bytes,i:Int)->Int{
+b.byte_at(i*4)|(b.byte_at(i*4+1)<<8)|(b.byte_at(i*4+2)<<16)|(b.byte_at(i*4+3)<<24)
+}
+/// What the CPU gives (the library function the stage calls): the 4,096 packed words (low 32 bits) and the 8,192 unpacked floats.
+pub fn cpu_packed()->List[Int]{
+let xs=floats()
+var out:List[Int]=[]
+for k in 0..4096{
+out.push(gpu.pack_half2(xs[2*k],xs[2*k+1])&4294967295)
+}
+out
+}
+pub fn cpu_halves()->List[F32]{
+var out:List[F32]=[]
+for w in words(){
+let u=gpu.unpack_half2(w)
+out.push(u.x)
+out.push(u.y)
+}
+out
+}
+/// Whether the half in the 16 low bits of `h` is a NaN.
+pub fn half_is_nan(h:Int)->Bool{
+(h&31744)==31744 and(h&1023)!=0
+}
+/// The result of comparing the words and floats of a stage with the CPU's: how many packed words differ (a NaN half compares by class and sign only), how many of them differ only in the payload of a NaN,
+/// how many unpacked floats differ in their bits (a NaN by class), and the first difference as text ("" when there is none).
+pub struct Report{
+pub words_differ:Int
+pub nan_payloads:Int
+pub floats_differ:Int
+pub first:Str
+}
+pub fn compare(packed:Bytes,halves:Bytes)->Report{
+var r=Report{words_differ:0,nan_payloads:0,floats_differ:0,first:""}
+let want=cpu_packed()
+let xs=floats()
+for k in 0..4096{
+let got=word(packed,k)
+if got!=want[k]{
+var same=true
+for sh in[0,16]{
+let a=(got>>sh)&65535
+let b=(want[k]>>sh)&65535
+if a!=b{
+if not(half_is_nan(a)and half_is_nan(b)and(a&32768)==(b&32768)){
+same=false
+}
+}
+}
+if same{
+r.nan_payloads+=1
+}else{
+r.words_differ+=1
+if r.first==""{
+r.first="pair {k} ({xs[2 * k]}, {xs[2 * k + 1]}): got {got.hex()}, want {want[k].hex()}"
+}
+}
+}
+}
+let wf=cpu_halves()
+let gf=gpu.read_f32s(halves)
+if gf.len()!=wf.len(){
+r.floats_differ=wf.len()
+r.first="length {gf.len()} not {wf.len()}"
+return r
+}
+for i in 0..wf.len(){
+let a=gf[i]
+let b=wf[i]
+let both_nan=a!=a and b!=b
+if a.bits()!=b.bits()and not both_nan{
+r.floats_differ+=1
+if r.first==""{
+r.first="word {i / 2} half {i % 2}: got {a.bits().hex()}, want {b.bits().hex()}"
+}
+}
+}
+r
+}
+/// The words and floats the stage writes on `gpu.soft`.
+pub fn run_soft()->(Bytes,Bytes)!gpu{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let xs=dev.create_buffer_with(gpu.STORAGE|gpu.COPY_DST,input_floats(),"xs").unwrap()
+let ws=dev.create_buffer_with(gpu.STORAGE|gpu.COPY_DST,input_words(),"ws").unwrap()
+let pw=dev.create_buffer_with(gpu.STORAGE|gpu.COPY_SRC|gpu.COPY_DST,start_words(),"packed").unwrap()
+let hf=dev.create_buffer_with(gpu.STORAGE|gpu.COPY_SRC|gpu.COPY_DST,start_floats(),"halves").unwrap()
+let lay=layout()
+let bg=dev.create_bind_group(lay,[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(xs)},gpu.BindEntry{binding:1,res:gpu.Resource.Storage(ws)},gpu.BindEntry{binding:2,res:gpu.Resource.Storage(pw)},gpu.BindEntry{binding:3,res:gpu.Resource.Storage(hf)}]).unwrap()
+let pl=dev.create_typed_compute_pipeline(gpu.TypedComputeDesc{label:"half2",shader:half2_soft,workgroup:(64,1,1),layouts:[lay]}).unwrap()
+var e=dev.encoder()
+var c=e.begin_compute_pass()
+c.set_pipeline(pl)
+c.set_bind_group(0,bg)
+c.dispatch(1,1,1)
+e.end_compute_pass(own c)
+q.submit([e.finish().unwrap()]).unwrap()
+(q.read_buffer(pw,0,16384).unwrap(),q.read_buffer(hf,0,32768).unwrap())
+}

@@ -147,6 +147,15 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
         assert!(out.lines().any(|l| l.starts_with("bitops 32 pairs x 41 words: 0 of 5248 bytes differ from gpu.soft; model: equal")), "bitops missing: {out}");
         // `log2`, `exp2` and `powf` of an `F32` in a shader: 64 triples, the device within the tolerance of the CPU's values (the line prints the worst errors).
         assert!(out.lines().any(|l| l.starts_with("mathfn 64 triples: worst error") && l.ends_with("tolerance: kept")), "mathfn missing: {out}");
+        // C51: PackHalf2x16 and UnpackHalf2x16 on the card give the words of `gpu.pack_half2` and `gpu.unpack_half2` (and of `gpu.soft`) for 4,096 pairs and 4,096 words; a NaN's payload may differ and is counted.
+        assert!(out.lines().any(|l| l.starts_with("half2 4096 pairs and 4096 words: 0 packed words and 0 unpacked floats differ from gpu.soft;")), "half2 missing or different: {out}");
+        // C51b: `sin`, `cos`, `atan2`, `fract`, `gpu.smoothstep` and `gpu.mod` within the tolerance of `trigfn.close` (`fract` and `mod` exact).
+        assert!(out.lines().any(|l| l.starts_with("trigfn 256 pairs: worst error within -pi..pi") && l.ends_with("tolerance: kept")), "trigfn missing: {out}");
+        // C51b and C51c: a texture read in the vertex stage with `sample_level` (the cells of a grid take their colour from the texture and the flagged ones leave the picture), and blending on an `Rgba16F` target
+        // (every blend state of the 8-bit scene but the constant one, with colours that are halves: the card gives the bits of `gpu.soft` to one step; the other colours are reported only).
+        assert!(out.lines().any(|l| l.starts_with("vertex_texture: [1.0] 0 of 16384 differ")), "vertex_texture missing: {out}");
+        assert!(out.lines().any(|l| l.starts_with("blend_16f: [0.0] ") && l.contains("(tolerance 1)")), "blend_16f missing: {out}");
+        assert!(out.lines().any(|l| l.starts_with("blend_16f_rounded: [0.0] ") && l.contains("(reported, not checked)")), "blend_16f_rounded missing: {out}");
         // The scenes with textures, shadows and mip levels (`scenes2.sq`) ran too, each with its figures.
         for name in ["sampling:", "float_nearest:", "formats:", "shadow:", "mip_chain:", "mip_explicit:", "mip_trilinear:", "mip_affine:", "deriv:", "mip_formats:"] {
             assert!(out.lines().any(|l| l.starts_with(name)), "{name} missing: {out}");
