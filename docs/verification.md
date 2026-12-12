@@ -156,6 +156,7 @@ The claim of the language is that the same input gives the same bytes on every b
 | 21 | `--sim` of a built program | none | `sim.active()` is false: nothing is simulated | by design |
 | 22 | AArch64, RISC-V, macOS | none | not run for this table | not testable here |
 | 23 | `task.spawn_thread` jobs: results by `join` and by `poll`, an `Atomic` and a `Shared` the jobs share, a `Str` list result; the same under `--sim` (the job runs at the call, its draws are the seed's) | `spawn_thread`, `spawn_thread_sim` | same everywhere and at every thread count: native runs the jobs on real threads, the interpreter and wasm at the call | stable |
+| 24 | `task.job_pool` jobs: 40 jobs through 1, 3 and 40 workers give the same results (by `join` and by `poll`), the first-in first-out order of one worker, an `Atomic`, a `Shared` and a `Str` list result; the same under `--sim` (the job runs at the submit, its draws are the seed's) | `job_pool`, `job_pool_sim` | same everywhere and at every thread count: native runs the jobs on worker threads, the interpreter and wasm at the call | stable |
 
 A finding of the first run: tasks that `task.sleep` for times 1 ms apart wake in an order that follows the real clock, and on a loaded machine the interpreter gave two orders for one program (`tasks_channels.sq` as the probe had it). The corpus program sleeps 30 ms apart; the sleeps of a real program are a source of order like any wall clock (under `--sim` the clock is virtual and the order is the seed's).
 

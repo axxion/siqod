@@ -519,6 +519,21 @@ task.sys_wait_until(task.sys_now()+(ms+if late>0{late}else{0})*1000000)
 task.sys_suspend()
 }
 // ---------------------------------------------------------------- a job on a thread of its own
+// Calls `f` on this thread, to its end. The call is made through the frame of `f` and not directly: a closure of the shape `||->T` that never waits
+// (the job of a thread) is, in a program where another closure of that shape waits (a task started by `s.spawn`), a frame that a plain call
+// cannot run, as the compiler gives a type of closure one calling convention for all its closures. The frame of a job that cannot wait
+// (E0488) ends in its first step; a step that is not the last is run again.
+fn sys_run_frame[T,e](f:||->T!e)->T!e{
+let first=task.sys_frame(f)
+var n=first()
+loop{
+match n{
+Done(v)=>return v
+More(rest)=>n=rest()
+Again=>n=first()
+}
+}
+}
 /// A job running on a thread of its own (`task.spawn_thread`): the caller goes on, and asks `poll` (never waits) or `join` (waits) for the
 /// result. Copies are handles to the same job; the result is given once.
 pub struct Thread[T]{
@@ -535,7 +550,7 @@ pub fn spawn_thread[T:Send,e](f:||->T!e)->task.Thread[T]!e{
 let done:Atomic[Int]=Atomic.new(0)
 let flag=done
 let h=task.sys_thread(own|_t|{
-let r=f()
+let r=task.sys_run_frame(f)
 flag.store(1)
 r
 })
@@ -563,6 +578,194 @@ if not self.taken.compare_exchange(0,1){
 panic("thread: the result was taken already")
 }
 task.sys_thread_join(self.h)
+}
+}
+// ---------------------------------------------------------------- a pool of job threads
+/// A pool of threads that the program owns (`task.job_pool(n)`), for many jobs that must not each take a thread: `submit` queues a job and
+/// returns a `task.Job[T]` at once; at most `n` jobs run at a time, the others wait in the queue, first in, first out. `Send`; a copy is
+/// another handle to the same pool.
+pub struct JobPool{
+priv st:Shared[task.PoolState]
+priv n:Int
+}
+struct PoolState{
+// The jobs waiting (`none` for one taken), the first not taken yet, the workers running and the workers made (their thread and a flag
+// they set when they end), whether `close` was called.
+jobs:List[Opt[|task.Turn|->()]]
+head:Int
+active:Int
+workers:List[(Int,Atomic[Int])]
+closed:Bool
+}
+/// A job queued on a pool (`JobPool.submit`): `poll` (never waits), `join` and `is_done` as for `task.Thread`. Copies are handles to the same
+/// job; the result is given once.
+pub struct Job[T]{
+priv slot:Shared[Opt[T]]
+priv done:Atomic[Int]
+priv taken:Atomic[Int]
+}
+/// A pool of `n` job threads (at least 1; more than 32 is 32, as the `par_*` pool's threads and those of `spawn_thread` count in the 64 that may run at once). No thread is made until a job is
+/// submitted, and a thread ends when the queue is empty, so an idle pool holds nothing.
+pub fn job_pool(n:Int)->task.JobPool
+requires n>=1
+{
+// At most 32 workers, so that the 64 threads that may run at once are not used up by one pool (the others are for `par_*` and `spawn_thread`).
+let w=if n>32{32}else{n}
+task.JobPool{st:Shared.new(task.PoolState{jobs:[],head:0,active:0,workers:[],closed:false}),n:w}
+}
+/// A pool with one job thread for each processor (`SIQ_THREADS` when set; 1 in the interpreter), at most 32 and no more than what the pool of
+/// `par_map` (one thread for each processor) leaves of the 64 threads that may run at once, less 4 for `spawn_thread`: with 48 processors, 12.
+pub fn job_pool_cores()->task.JobPool{
+let c=task.sys_threads()
+let left=60-c
+task.job_pool(if c<=left{c}else if left>=1{left}else{1})
+}
+// What a worker does: takes the next job and runs it until none is left (it then counts itself out under the same lock that found the queue empty,
+// so a job submitted after that starts a worker of its own), and sets `ended` last.
+fn sys_pool_work(st:Shared[task.PoolState],ended:Atomic[Int]){
+loop{
+let next=st.lock(|mut s|{
+if s.head<s.jobs.len(){
+let j=s.jobs[s.head]
+s.jobs[s.head]=none
+s.head+=1
+if s.head==s.jobs.len(){
+s.jobs.clear()
+s.head=0
+}else if s.head>=256 and s.head*2>s.jobs.len(){
+// A pool that never runs dry: the taken prefix goes, so the list stays as long as the queue.
+var rest:List[Opt[|task.Turn|->()]]=[]
+var k=s.head
+while k<s.jobs.len(){
+rest.push(s.jobs[k])
+k+=1
+}
+s.jobs=rest
+s.head=0
+}
+j
+}else{
+s.active-=1
+none
+}
+})
+match next{
+some(j)=>j(task.Turn.Step)
+none=>break
+}
+}
+ended.store(1)
+}
+impl task.JobPool{
+/// Queues `f` and returns at once. What `f` captures must be `Send` and `f` cannot wait (`E0466`, `E0488`), as for `task.spawn_thread`; a trap in
+/// it ends the program (one report). Jobs start in the order submitted; the results are those of calling `f` alone. In the interpreter, on `wasm`
+/// and `freestanding` the job runs at once, inside this call, so jobs run in program order and `poll` finds the result.
+pub fn submit[T:Send,e](self,f:||->T!e)->task.Job[T]!e{
+let slot:Shared[Opt[T]]=Shared.new(none)
+let done:Atomic[Int]=Atomic.new(0)
+let into=slot
+let flag=done
+let run:|task.Turn|->()=|_t|{
+let r=task.sys_run_frame(f)
+into.set(some(r))
+flag.store(1)
+}
+let n=self.n
+let ended:Atomic[Int]=Atomic.new(0)
+// Under the lock: queue the job, count a worker in when fewer than `n` run, and take the workers that ended out to join them (their
+// slots are held until then).
+let made=self.st.lock(|mut s|{
+if s.closed{
+panic("job pool: submit after close")
+}
+s.jobs.push(some(run))
+var old:List[Int]=[]
+var go=false
+if s.active<n{
+s.active+=1
+go=true
+var keep:List[(Int,Atomic[Int])]=[]
+for w in s.workers{
+if w.1.load()!=0{
+old.push(w.0)
+}else{
+keep.push(w)
+}
+}
+s.workers=keep
+}
+(go,old)
+})
+for h in made.1{
+let _u:()=task.sys_thread_join(h)
+}
+if made.0{
+let st=self.st
+let h=task.sys_thread(own|_t|task.sys_pool_work(st,ended))
+self.st.lock(|mut s|s.workers.push((h,ended)))
+}
+task.Job{slot:slot,done:done,taken:Atomic.new(0)}
+}
+/// The number of jobs queued and not started.
+pub fn queued(self)->Int{
+self.st.lock(|mut s|s.jobs.len()-s.head)
+}
+/// Waits until every job submitted is done and the worker threads are joined: after it the pool holds no thread. A job submitted after `close`
+/// stops the program. Stops this thread (use it where `join` may be used).
+pub fn close(self){
+self.st.lock(|mut s|{
+s.closed=true
+})
+loop{
+let w=self.st.lock(|mut s|s.workers.pop())
+match w{
+some(x)=>{
+let _u:()=task.sys_thread_join(x.0)
+}
+none=>break
+}
+}
+}
+}
+/// `with pool=task.job_pool(4){ ... }` closes the pool (waits for its jobs, joins its workers) on every way out of the block.
+impl Scope for task.JobPool{
+fn exit(mut self){
+self.close()
+}
+}
+impl[T]task.Job[T]{
+/// The result when the job is done, `none` while it waits or runs: never waits. The result is given once (a second `poll` or `join`, from any
+/// copy of the handle, stops the program).
+pub fn poll(self)->Opt[T]{
+if self.done.load()==0{
+return none
+}
+some(self.take())
+}
+/// Waits for the job and returns its result: stops this thread until it is done (use `poll` in a task). Once, like `poll`.
+pub fn join(self)->T{
+// A short job is awaited by giving the processor away, a long one by short sleeps (a sleep lasts a timer tick on some systems).
+var spins=0
+while self.done.load()==0{
+if spins<2000{
+spins+=1
+task.sys_idle()
+}else{
+task.sys_pause(200000)
+}
+}
+self.take()
+}
+/// Whether the job is done (its result not taken yet): never waits.
+pub fn is_done(self)->Bool{
+self.done.load()!=0 and self.taken.load()==0
+}
+fn take(self)->T{
+if not self.taken.compare_exchange(0,1){
+panic("job: the result was taken already")
+}
+let r=self.slot.modify(|v|(none,v))
+r.unwrap()
 }
 }
 // ---------------------------------------------------------------- the scheduler

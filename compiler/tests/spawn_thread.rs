@@ -163,3 +163,27 @@ fn the_interpreter_runs_the_jobs_at_the_call() {
     let src = "use std.task\nfn square(k: Int) -> Int {\n    k * k\n}\npub fn main() {\n    let a = task.spawn_thread(|| square(6))\n    print(a.is_done())\n    print(a.poll().unwrap())\n    let b = task.spawn_thread(|| \"done\")\n    print(b.join())\n}\n";
     assert_eq!(common::interp(src).unwrap(), "true\n36\ndone\n");
 }
+
+/// A job of the shape `||->()` in a program that also has a task of that shape that waits: the job runs, on the interpreter and natively (before, the
+/// thread called it as a frame: `tag of Closure`, `entered unreachable code`).
+#[test]
+fn a_job_runs_next_to_a_waiting_task_of_the_same_closure_type() {
+    let want = "[10, 11, 12]\n";
+    let dir = common::program("with_tasks.sq", &source("with_tasks"));
+    let o = common::siq_in(&dir, &["run", "with_tasks.sq"]);
+    assert_eq!((o.status, lines(&o.stdout).as_str()), (0, want), "{}", o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let exe = native("with_tasks", &source("with_tasks"));
+        for threads in [None, Some("1"), Some("4")] {
+            let mut c = Command::new(&exe);
+            if let Some(t) = threads {
+                c.env("SIQ_THREADS", t);
+            }
+            let o = common::run_limited(c, 60);
+            assert_eq!((o.status, lines(&o.stdout).as_str(), o.stderr.as_str()), (0, want, ""), "threads {threads:?}");
+        }
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+}

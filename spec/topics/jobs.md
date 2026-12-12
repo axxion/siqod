@@ -40,4 +40,44 @@ fn main() {
 - Linux programs that link C libraries run on one thread for `par_map`, but a job still gets a thread of its own: keep calls into C out of it.
 - `examples/background_worker.sq` starts a job of about 60 ms every second frame under a 16 ms loop and prints the work of the worst frame (about 0.2 ms): the same job called in the frame would cost four frames.
 
+## A pool of workers for many jobs
+
+A hundred chunks must not be a hundred threads: `let pool = task.job_pool(n)` (`task.job_pool_cores()`: one worker per core) makes a pool the program owns (the library has no global one), and `pool.submit(|| T) -> task.Job[T]` queues a job and returns at once.
+
+```siqod run
+use std.task
+
+fn chunk(k: Int) -> Int {
+    var h = k + 1
+    for i in 0..1000 {
+        h = (h * 31 + i) % 1000003
+    }
+    h
+}
+
+fn main() {
+    let pool = task.job_pool(4)
+    var jobs: List[task.Job[Int]] = []
+    for k in 0..100 {
+        jobs.push(pool.submit(|| chunk(k)))
+    }
+    var sum = 0
+    for j in jobs {
+        sum += j.join()
+    }
+    pool.close()
+    print(sum)
+}
+```
+
+```output
+46014008
+```
+
+- At most `n` jobs run at a time (1 or more; more than 32 is 32, as the 64 threads of the program are shared with `par_*` and `spawn_thread`: `job_pool_cores()` takes what the `par_*` pool, one thread per core, leaves, less 4); the others wait in the queue and start in the order submitted, so 200 jobs through 4 workers never meet `too many threads`. A worker thread is made when a job comes and none of the `n` is free, and ends when the queue is empty: an idle pool holds no thread, and one that runs dry again and again does not pile up slots (ended workers are joined by the next `submit`).
+- `Job[T]` has `poll`, `join` and `is_done` as `Thread[T]` does (`poll` never waits, the result is given once; a handle may be dropped unread). `pool.queued()` is the number of jobs not started. `pool.close()` waits for every job submitted and joins the workers, and so does `with pool { ... }` on every way out of the block; a `submit` after `close` stops the program (`job pool: submit after close`). A pool works without `close` and the program ends at once with jobs still queued, as with `spawn_thread`, but `--check-leaks` then reports the ended worker threads that nothing joined.
+- The closure follows the rule of `spawn_thread`: `Send` captures (E0466), no wait (E0488), a trap ends the program with one report. A job may submit to its pool but must not `join` a job queued behind it on a full pool. Copies of a pool are handles to one pool; call `close` after the last `submit`.
+- The interpreter, `--sim` and `wasm` run a job at the `submit`, in program order: results and the draws of a seed repeat. `examples/chunk_queue.sq` queues 100 chunks of about 60 ms under a 16 ms loop (worst frame work about 0.7 ms with 24 workers, the submits included).
+- Not there: stopping a job (`cancel`), priorities, a bound on the queue.
+
 See also `siq topic tasks` (tasks, `par_map`), `siq topic sim`.
