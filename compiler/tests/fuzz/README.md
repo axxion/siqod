@@ -7,7 +7,7 @@ Random Siqod programs, run on every backend and compared with the interpreter. T
 python run.py --siq PATH/TO/siq --work SCRATCH --seeds 1 1000 --batch 20 --jobs 8 --backends interp-noopt,native,native-noopt
 
 # more backends: wasm (needs node), native with 1 and 8 threads (programs that use tasks), AArch64 and RISC-V under qemu in WSL,
-# macOS over ssh (host name `halled-mac` in your ssh config), EMI variants of every program
+# macOS over ssh (ssh host from SIQ_MAC_HOST, default `mac`), EMI variants of every program
 python run.py ... --backends interp-noopt,native,native-noopt,native-threads,wasm,arm64,rv64,mac --emi
 
 # `native-flat` and `native-flat-noopt` build with `--flat-lists` (9.20 S1b, internal, x86-64): a List of a struct of scalars holds its rows in the list

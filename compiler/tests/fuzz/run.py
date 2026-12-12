@@ -385,12 +385,13 @@ def remote_wave(ctx, name, pendings):
         if st != 0:
             print(f"{name}: wsl run failed ({st}): {out[-300:]} {err[-300:]}", file=sys.stderr)
     else:
+        host = os.environ.get('SIQ_MAC_HOST', 'mac')
         remote = f"siqod-work/fuzz-{os.getpid()}"
         tgz = os.path.join(ctx.work, f"wave-{name}.tgz")
         with tarfile.open(tgz, 'w:gz') as t:
             t.add(root, arcname='w')
-        steps = [(['scp', '-q', tgz, f"halled-mac:{remote}.tgz"], 600),
-                 (['ssh', 'halled-mac', f"mkdir -p {remote} && cd {remote} && tar xzf ../fuzz-{os.getpid()}.tgz && chmod +x w/*/prog.bin && bash -s w"], 3600)]
+        steps = [(['scp', '-q', tgz, f"{host}:{remote}.tgz"], 600),
+                 (['ssh', host, f"mkdir -p {remote} && cd {remote} && tar xzf ../fuzz-{os.getpid()}.tgz && chmod +x w/*/prog.bin && bash -s w"], 3600)]
         st, out, err = sh(steps[0][0], root, steps[0][1])
         if st == 0:
             with open(script, 'rb') as f:
@@ -399,10 +400,10 @@ def remote_wave(ctx, name, pendings):
             st = p.returncode
             err = p.stderr.decode('utf-8', 'replace')
         if st == 0:
-            st, out, err = sh(['ssh', 'halled-mac', f"cd {remote} && tar czf ../fuzz-{os.getpid()}-out.tgz --exclude=prog.bin w"], root, 600)
+            st, out, err = sh(['ssh', host, f"cd {remote} && tar czf ../fuzz-{os.getpid()}-out.tgz --exclude=prog.bin w"], root, 600)
         if st == 0:
-            st, out, err = sh(['scp', '-q', f"halled-mac:{remote}-out.tgz", os.path.join(ctx.work, 'out.tgz')], root, 600)
-        sh(['ssh', 'halled-mac', f"rm -rf {remote} {remote}.tgz {remote}-out.tgz"], root, 120)
+            st, out, err = sh(['scp', '-q', f"{host}:{remote}-out.tgz", os.path.join(ctx.work, 'out.tgz')], root, 600)
+        sh(['ssh', host, f"rm -rf {remote} {remote}.tgz {remote}-out.tgz"], root, 120)
         if st == 0:
             shutil.rmtree(root, ignore_errors=True)
             with tarfile.open(os.path.join(ctx.work, 'out.tgz')) as t:
