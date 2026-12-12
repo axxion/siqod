@@ -19,7 +19,7 @@ c0003c00 1.0 -2.0
 - `gpu.pack_half2(x: F32, y: F32) -> Int`: `x` as IEEE binary16 in the low 16 bits, `y` in the high 16 (GLSL `packHalf2x16`, SPIR-V `PackHalf2x16`). `gpu.unpack_half2(w: Int) -> gpu.Vec2`: the two halves of the low 32 bits of `w` (`UnpackHalf2x16`), exact.
 - Rounding is to nearest, ties to even; a value of 65520 or more (and an infinity) is `inf`; below 2^-25 (a tie) it is 0, up to the subnormals (the smallest is 2^-24), which are kept. `-0` keeps its sign. `gpu.half_bits(x)` and `gpu.half_value(h)` are the same rules for one half.
 - **Word**: the CPU and `gpu.soft` give 0 to 2^32 - 1 (as `x.bits()`), a device the signed 32-bit word: use `.to[U32]()` or `& 4294967295` before comparing or shifting.
-- **NaN**: the CPU gives `0x7E00` (with the sign); a device may write another payload (the GTX 1050 Ti did for 2 of the 4,096 test words, the class and sign agree). Compare NaNs by class.
+- **NaN**: the CPU and `gpu.soft` give `0x7E00` (with the sign); the GTX 1050 Ti writes `0x7FFF` (`pack_half2(NaN, NaN)`: card `7fff7fff`, CPU `7e007e00`: the 2 test words with a NaN differ only in that payload). The class and the sign agree; unpacking a NaN half gives the same float bits on the card and on the CPU. Compare NaNs by class.
 - **Measured** (`tests/vulkan/src/half2.sq`): 4,096 pairs (every half exponent from 2^-26 to 2^16 with the mantissa tails that decide the rounding, the specials, then random patterns) and 4,096 words (the special halves, then random): the card equals `gpu.soft` in every word and every unpacked float; on the CPU an independent oracle checks the neighbours of each result and all 65,536 halves.
 
 ## sin, cos, atan2, fract, smoothstep, mod
