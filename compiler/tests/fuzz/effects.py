@@ -988,8 +988,8 @@ def cmd_main(a):
 
 # ---------------------------------------------------------------- mutants of the checker (the test of the oracle itself)
 
-# (name, file, old text, new text): one edit of `selfhost/src/effects.sq`; the compiler built from it must be caught by the oracle
-MUTANTS = [
+# (name, old text, new text): one edit of `selfhost/src/effects.sq`; the compiler built from it must be caught by the oracle
+_EFFECT_MUTANTS = [
     ('drop-time', 'if not self.handled.contains(e){\nself.body.sites.push((e,span))', 'if not self.handled.contains(e)and e!="time"{\nself.body.sites.push((e,span))'),
     ('drop-net', 'if not self.handled.contains(e){\nself.body.sites.push((e,span))', 'if not self.handled.contains(e)and e!="net"{\nself.body.sites.push((e,span))'),
     ('drop-stdio', 'if not self.handled.contains(e){\nself.body.sites.push((e,span))', 'if not self.handled.contains(e)and e!="stdio"{\nself.body.sites.push((e,span))'),
@@ -1008,55 +1008,327 @@ MUTANTS = [
 ]
 
 
+# 9.373: the wrong edits of the other files the ceiling stands on. (name, file of `selfhost/src`, old text, new text, places): each place is a suite that must
+# fail for the compiler built with the edit: `oracle` (the generated programs, above), `meta` (the metamorphic transforms, below) or a key of `SUITES`.
+def _m(file, name, old, new, places):
+    return (name, file, old, new, places)
+
+
+_EFFECTS = ['oracle', 'effect_ceiling']
+_PKG = ['package', 'ceiling', 'lock']
+_GATE = ['gate']
+MUTANTS = [(n, 'effects.sq', o, w, _EFFECTS) for n, o, w in _EFFECT_MUTANTS] + [
+    # effects.sq: the walk of the bodies
+    _m('effects.sq', 'drop-fs', 'if not self.handled.contains(e){\nself.body.sites.push((e,span))', 'if not self.handled.contains(e)and e!="fs"{\nself.body.sites.push((e,span))', _EFFECTS),
+    _m('effects.sq', 'drop-rand', 'if not self.handled.contains(e){\nself.body.sites.push((e,span))', 'if not self.handled.contains(e)and e!="rand"{\nself.body.sites.push((e,span))', _EFFECTS),
+    _m('effects.sq', 'function-value-escapes-with', 'self.handled=kept\nself.io_input=0\n}\nself.fn_item(n,e.span)', 'self.handled=kept\nself.io_input=0\n}\nself.handled=outer_handled\nself.fn_item(n,e.span)', _EFFECTS),
+    _m('effects.sq', 'call-of-inferred-function-is-quiet', 'if self.handled.contains("async"){\nself.body.quiet.push((name,span))', 'if true{\nself.body.quiet.push((name,span))', _EFFECTS),
+    _m('effects.sq', 'unsafe-block-not-charged', 'Unsafe(b)=>{\nself.perform("unsafe",e.span)\n', 'Unsafe(b)=>{\n', ['effect_ceiling', 'ceiling']),
+    _m('effects.sq', 'with-io-discharges-everything', 'if name.name=="io"{\nself.io_input+=1\n}else{\nfor h in expand([name.name]){', 'if false{\nself.io_input+=1\n}else{\nfor h in expand([name.name]){', _EFFECTS),
+    _m('effects.sq', 'comptime-may-perform', 'if s.0!="panic"{\nvar d=diag.error("E0443"', 'if false{\nvar d=diag.error("E0443"', _EFFECTS + ['effect_ceiling']),
+    _m('effects.sq', 'every-argument-is-kept-by-no-one', 'if not self.hands_on(e,callee,args){\nfor a in args{\nself.direct.push(a.expr.span.lo)', 'if true{\nfor a in args{\nself.direct.push(a.expr.span.lo)', _EFFECTS),
+    _m('effects.sq', 'function-argument-of-effect-variable-ignored', 'if named and not closure{', 'if false{', _EFFECTS),
+    _m('effects.sq', 'primitive-as-value-not-charged', 'some(Item(i))=>self.intrinsic_item(i,e.span)', 'some(Item(_))=>{}', ['ceiling', 'effect_ceiling', 'primitives']),
+    _m('effects.sq', 'any-reader-is-discharged-by-input-fake', 'if self.io_input>0 and(e=="stdio"or e=="io")and input_reader(name){', 'if self.io_input>0 and(e=="stdio"or e=="io"){', _EFFECTS),
+    # the transforms of `meta` (effect monotonicity) are held to these two as well
+    _m('effects.sq', 'function-value-taken-is-free', 'self.fn_item(n,e.span)\nself.handled=outer_handled', 'self.handled=outer_handled', _EFFECTS + ['meta']),
+    _m('effects.sq', 'callee-type-effects-dropped', 'some(TFn(_,_,effects))=>{\nfor eff in effects{\nself.perform(eff,e.span)\n}\n}', 'some(TFn(_,_,effects))=>{\nfor eff in effects.filter(|x|false){\nself.perform(eff,e.span)\n}\n}', _EFFECTS + ['meta']),
+    # package.sq: the grant walk
+    _m('package.sq', 'grant-of-net-is-always-there', 'and not manifest.covers(granted,e.name){', 'and not manifest.covers(granted+["net"],e.name){', _PKG),
+    _m('package.sq', 'extern-needs-no-unsafe-grant', 'for e in["ffi","unsafe"]{\nif not granted.contains(e){', 'for e in["ffi"]{\nif not granted.contains(e){', _PKG),
+    _m('package.sq', 'intrinsic-of-a-dependency-needs-the-grant-not-its-absence', 'a.name.name=="intrinsic")and not granted.contains("unsafe"){', 'a.name.name=="intrinsic")and granted.contains("unsafe"){', _PKG),
+    _m('package.sq', 'program-not-granted-is-accepted', 'if not granted.contains("proc:{program}"){', 'if false{', _PKG),
+    _m('package.sq', 'computed-program-is-accepted', 'd.note("a computed name cannot be checked against the grant; write the program out, one call for each")\nout.push(d)', 'd.note("a computed name cannot be checked against the grant; write the program out, one call for each")', _PKG),
+    _m('package.sq', 'tests-of-a-dependency-have-no-grant', 'Test(_)=>entry=true', 'Test(_)=>entry=false', _PKG),
+    _m('package.sq', 'exports-of-a-dependency-have-no-grant', 'entry=item.attrs.any(|a|a.name.name=="interrupt"or a.name.name=="export")', 'entry=item.attrs.any(|a|a.name.name=="interrupt")', _PKG),
+    _m('package.sq', 'every-dependency-may-use-fs', 'granted=p.caps\n}\n}\ncap_walk(item,owner,granted,[],mut out)', 'granted=p.caps+["fs"]\n}\n}\ncap_walk(item,owner,granted,[],mut out)', _PKG),
+    _m('package.sq', 'impl-methods-of-a-dependency-unchecked', 'for x in i.items{\ncap_walk(x,owner,granted,outer+ast.effect_vars(i.generics),mut out)', 'for x in i.items.filter(|y|false){\ncap_walk(x,owner,granted,outer+ast.effect_vars(i.generics),mut out)', _PKG),
+    _m('package.sq', 'trait-methods-of-a-dependency-unchecked', 'for x in t.items{\ncap_walk(x,owner,granted,outer+ast.effect_vars(t.generics),mut out)', 'for x in t.items.filter(|y|false){\ncap_walk(x,owner,granted,outer+ast.effect_vars(t.generics),mut out)', _PKG),
+    _m('package.sq', 'alias-of-proc-module-unknown', 'if u.path.len()==2 and u.path[0].name=="std"and u.path[1].name=="proc"{', 'if false{', _PKG),
+    # lockfile.sq: the grant diff
+    _m('lockfile.sq', 'widened-grant-unnoticed', 'if not manifest.covers(old.caps,c){', 'if false{', ['lock']),
+    _m('lockfile.sq', 'use-past-the-grant-unnoticed', 'if not manifest.covers(old.caps,u){', 'if false{', ['lock']),
+    _m('lockfile.sq', 'changed-hash-unnoticed', 'if old.hash!=d.hash{', 'if false{', ['lock']),
+    _m('lockfile.sq', 'new-dependency-unnoticed', 'out.push((d.name,"","is a new dependency"))', 'let _n=1', ['lock']),
+    _m('lockfile.sq', 'lock-without-grants-is-trusted', 'if not old.recorded{', 'if false{', ['lock']),
+    _m('lockfile.sq', 'removed-dependency-unnoticed', 'if find(current,old.name).is_none(){', 'if false{', ['lock']),
+    _m('lockfile.sq', 'version-change-unnoticed', '}else if old.version!=d.version{', '}else if false{', ['lock']),
+    _m('lockfile.sq', 'other-grants-unnoticed', 'if d.caps!=old.caps and d.caps.all(|c|manifest.covers(old.caps,c)){', 'if false and d.caps!=old.caps{', ['lock']),
+    # ceiling.sq: the list, the narrowing, the refusal, the fingerprint
+    _m('ceiling.sq', 'ceiling-allows-unsafe', 'effect=="alloc"or manifest.is_bound(effect)or atoms.contains(effect)', 'effect=="alloc"or effect=="unsafe"or manifest.is_bound(effect)or atoms.contains(effect)', ['effect_ceiling', 'ceiling', 'mcp_ceiling']),
+    _m('ceiling.sq', 'environment-does-not-narrow', 'a.filter(|x|b.contains(x))', 'a', ['mcp_ceiling']),
+    _m('ceiling.sq', 'proc-with-a-name-is-a-ceiling', 'if word.starts_with("proc:"){', 'if word.starts_with("proc;"){', ['effect_ceiling', 'mcp_ceiling']),
+    _m('ceiling.sq', 'dependency-tests-not-selected', '(e.kind=="test"or(deps and e.kind=="dep-test"))and wanted(e.name)', 'e.kind=="test"and wanted(e.name)', ['effect_ceiling', 'ceiling']),
+    _m('ceiling.sq', 'net-is-never-over-the-ceiling', 'let over=e.effects.filter(|w|not allows(atoms,w.effect))', 'let over=e.effects.filter(|w|not allows(atoms,w.effect)and w.effect!="net")', ['effect_ceiling', 'mcp_ceiling']),
+    _m('ceiling.sq', 'changed-source-is-run', 'if before.is_empty()or fingerprint(src)==before{', 'if true{', ['effect_ceiling']),
+    _m('ceiling.sq', 'fingerprint-of-the-first-file-only', 'for part in src.parts{\nlines.push(', 'for part in src.parts.take(1){\nlines.push(', ['effect_ceiling']),
+    _m('ceiling.sq', 'unknown-effect-name-is-a-ceiling', 'if not manifest.capabilities().contains(word){', 'if false{', ['effect_ceiling', 'mcp_ceiling']),
+    # host.sq: what a program under a ceiling may open
+    _m('host.sq', 'listing-is-not-gated', '"fs.sys_create_dir","fs.sys_list_dir","fs.sys_fopen","net.sys_file"].contains(name)', '"fs.sys_create_dir","fs.sys_fopen","net.sys_file"].contains(name)', _GATE),
+    _m('host.sq', 'create-dir-is-not-a-write', '"fs.sys_rename","fs.sys_create_dir","fs.sys_fopen"].contains(name)', '"fs.sys_rename","fs.sys_fopen"].contains(name)', _GATE),
+    _m('host.sq', 'rename-target-unchecked', 'let count=if name=="fs.sys_rename"and a.len()>1{2}else{1}', 'let count=if name=="fs.sys_rename"and a.len()>1{1}else{1}', _GATE),
+    _m('host.sq', 'link-is-never-found', 'known.contains("L:{key}/{if ci{name.lower()}else{name}}")', 'false and known.contains("L:{key}/{if ci{name.lower()}else{name}}")', _GATE),
+    _m('host.sq', 'links-below-the-root-not-asked', 'for step in reach.below(dirs,cwd,path,ci){', 'for step in reach.below(dirs,cwd,path,ci).take(0){', _GATE),
+    _m('host.sq', 'case-is-folded-nowhere', 'let ci=env.get("OS").unwrap_or("")=="Windows_NT"\n// The directories', 'let ci=false\n// The directories', _GATE),
+    _m('host.sq', 'nothing-is-a-write', 'let write=writes_path(name)', 'let write=false', _GATE),
+    _m('host.sq', 'config-read-is-not-gated', '"fs.sys_list_dir","fs.sys_fopen","net.sys_file"].contains(name)', '"fs.sys_list_dir","fs.sys_fopen"].contains(name)', _GATE),
+    # reach.sq: the gate of the tools and of the programs
+    _m('reach.sq', 'another-volume-is-inside', 'if root.vol!=full.vol or full.names.len()<root.names.len(){', 'if full.names.len()<root.names.len(){', _GATE),
+    _m('reach.sq', 'case-is-not-folded', 'if ci{a.lower()==b.lower()}else{a==b}', 'a==b', _GATE),
+    _m('reach.sq', 'a-sibling-with-the-same-prefix-is-inside', 'if not same_name(root.names[i],full.names[i],ci){\nreturn false', 'if not full.names[i].starts_with(root.names[i]){\nreturn false', _GATE),
+    _m('reach.sq', 'code-workspace-is-writable', 'trust_names().contains(low)or low.ends_with(".code-workspace")', 'trust_names().contains(low)', _GATE),
+    _m('reach.sq', 'git-is-writable', '[".git",".claude",".cursor"', '[".claude",".cursor"', _GATE),
+    _m('reach.sq', 'siq-toml-is-writable', '"claude.md","siq.toml","siq.lock"]', '"claude.md","siq.lock"]', _GATE),
+    _m('reach.sq', 'trailing-space-is-plain', 'if name.ends_with(".")or name.ends_with(" "){', 'if name.ends_with("."){', _GATE),
+    _m('reach.sq', 'short-names-are-plain', 'if win and b==126 and i+1<bytes.len()', 'if false and b==126 and i+1<bytes.len()', _GATE),
+    _m('reach.sq', 'nul-is-a-plain-name', 'if stem=="con"or stem=="prn"or stem=="aux"or stem=="nul"{', 'if stem=="con"or stem=="prn"or stem=="aux"{', _GATE),
+    _m('reach.sq', 'dotdot-above-the-top-is-the-top', 'if part==".."{\nif out.is_empty(){\nreturn none', 'if part==".."{\nif out.is_empty(){\ncontinue', _GATE),
+    _m('reach.sq', 'outside-the-root-is-accepted-by-the-tools', 'if not under(rp,fp,win){\nreturn err("refused (root)', 'if false{\nreturn err("refused (root)', _GATE),
+    _m('reach.sq', 'links-in-the-path-are-followed', 'if any_link(prefixes){', 'if false{', _GATE),
+    _m('reach.sq', 'link-in-a-package-directory-is-followed', 'if is_dir and link_inside(cur){', 'if is_dir and false{', _GATE),
+    _m('reach.sq', 'trust-names-are-writable-by-a-program', 'if write and trusted(name){\nreturn "refused (trust boundary)', 'if false{\nreturn "refused (trust boundary)', _GATE),
+    _m('reach.sq', 'dependencies-of-a-package-not-read', 'ok(some(pk))=>pk\n_=>return ""', 'ok(some(pk))=>return ""\n_=>return ""', _GATE),
+    _m('reach.sq', 'colon-is-plain', 'if b==58 or b==60 or b==62', 'if b==60 or b==62', _GATE),
+    _m('reach.sq', 'del-is-plain-in-a-program-path', 'if b<32 or b==127{\nreturn "refused (path)', 'if b<32{\nreturn "refused (path)', _GATE),
+    _m('reach.sq', 'bidi-embedding-is-shown', '(code>=8232 and code<=8238)', '(code>=8232 and code<=8237)', ['hygiene']),
+    _m('reach.sq', 'bidi-lead-byte-is-not-suspect', 'if b==127 or b==194 or b==216 or b==226{', 'if b==127 or b==194 or b==216{', ['hygiene']),
+]
+
+# The suites a mutant is held against (cargo test binaries of `compiler/tests` and the filters of the ones that hold other tests too).
+SUITES = {
+    'ceiling': [('ceiling', [])],
+    'effect_ceiling': [('effect_ceiling', [])],
+    'primitives': [('primitives', [])],
+    'package': [('package', [])],
+    'lock': [('lock_ceiling', []), ('lock_frozen', [])],
+    'gate': [('mcp', ['one_gate_for_the_files', 'fs_is_confined', 'a_program_does_not_follow', 'a_path_dependency', 'paths_outside_the_root', 'the_trust_boundary_names', 'control_character_in_a_path'])],
+    'mcp_ceiling': [('mcp', ['a_ceiling_refuses', 'nothing_but_the_launch', 'the_environment_variable_can_only_narrow', 'a_blank_ceiling', 'the_adversarial'])],
+    'hygiene': [('mcp', ['what_a_program_prints', 'a_lone_steering_character'])],
+}
+
+
+def run_suite(exe, cargo_dir, name, filters):
+    """Whether the cargo test binary `name` (with the tests that match `filters`) fails for the compiler `exe`."""
+    cmd = ['cargo', 'test', '--release', '--offline', '--test', name]
+    if filters:
+        cmd += ['--'] + filters
+    e = dict(os.environ)
+    e['SIQ'] = exe
+    p = subprocess.run(cmd, cwd=cargo_dir, capture_output=True, env=e, stdin=subprocess.DEVNULL, timeout=1800)
+    text = (p.stdout + p.stderr).decode('utf-8', 'replace')
+    if p.returncode != 0 and 'test result: FAILED' not in text and 'panicked' not in text:
+        raise RuntimeError('the suite %s did not run: %s' % (name, text[-300:]))
+    return p.returncode != 0
+
+
 def cmd_mutants(a):
-    """Build the checker with one edit at a time (about two minutes each) and run the oracle: a mutant is caught if it makes a violation."""
+    """Build the checker with one edit at a time (under a minute each) and hold it to its places: a mutant is caught if one of them fails."""
     import shutil
     work = os.path.abspath(a.work)
     src = os.path.abspath(a.selfhost)
+    cargo_dir = os.path.abspath(a.tests)
     os.makedirs(work, exist_ok=True)
     first, count = a.seeds
-    caught = 0
+    caught, ran, survivors = 0, 0, []
     names = a.only.split(',') if a.only else [m[0] for m in MUTANTS]
-    for name, old, new in MUTANTS:
-        if name not in names:
-            continue
+    chosen = [m for m in MUTANTS if m[0] in names]
+    if a.list:
+        for name, fname, old, new, places in chosen:
+            text = open(os.path.join(src, 'src', fname), encoding='utf-8', newline='').read()
+            print('%-62s %-12s %s %s' % (name, fname, 'applies' if text.count(old) == 1 else 'DOES NOT APPLY (%d)' % text.count(old), ','.join(places)))
+        print('%d mutants' % len(chosen))
+        return
+    if a.baseline:
+        chosen = [('unchanged-compiler', 'effects.sq', '', '', ['oracle', 'meta'] + sorted(SUITES))] + chosen
+    for name, fname, old, new, places in chosen:
         dst = os.path.join(work, 'm-' + name)
         shutil.rmtree(dst, ignore_errors=True)
         shutil.copytree(src, dst, ignore=shutil.ignore_patterns('target', '.git'))
-        f = os.path.join(dst, 'src', 'effects.sq')
+        f = os.path.join(dst, 'src', fname)
         text = open(f, encoding='utf-8', newline='').read()
-        if text.count(old) != 1:
-            print('%-28s the edit does not apply (%d places): the source moved' % (name, text.count(old)))
-            continue
-        open(f, 'w', encoding='utf-8', newline='').write(text.replace(old, new))
+        if old:
+            if text.count(old) != 1:
+                print('%-62s the edit does not apply (%d places): the source moved' % (name, text.count(old)))
+                continue
+            open(f, 'w', encoding='utf-8', newline='').write(text.replace(old, new))
         exe = os.path.join(dst, 'siq-mutant.exe' if os.name == 'nt' else 'siq-mutant')
         rc, out, err = run([os.path.abspath(a.seed), 'build', '-o', exe], dst, timeout=1800)
         if rc != 0 or not os.path.exists(exe):
-            print('%-28s does not build: %s' % (name, (out + err).strip().splitlines()[:1]))
+            print('%-62s does not build: %s' % (name, (out + err).strip().splitlines()[:1]))
             continue
-        sub = os.path.join(work, 'run-' + name)
-        found = []
-        with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
-            for seed, status, detail, text2, result, d in ex.map(one, [(exe, sub, s) for s in range(first, first + count)]):
-                if status == 'violation':
-                    found.append(seed)
-        caught += 1 if found else 0
-        print('%-28s %s' % (name, 'caught by seeds %s' % found[:5] if found else 'SURVIVED %d seeds' % count), flush=True)
+        by = []
+        for place in places:
+            if place == 'oracle':
+                sub = os.path.join(work, 'run-' + name)
+                found = []
+                with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
+                    for seed, status, detail, text2, result, d in ex.map(one, [(exe, sub, s) for s in range(first, first + count)]):
+                        if status == 'violation':
+                            found.append(seed)
+                if found:
+                    by.append('oracle(seeds %s)' % found[:3])
+                shutil.rmtree(sub, ignore_errors=True)
+            elif place == 'meta':
+                sub = os.path.join(work, 'meta-' + name)
+                found = meta_run(exe, sub, first, count, a.jobs)[0]
+                if found:
+                    by.append('meta(%s)' % found[:2])
+                shutil.rmtree(sub, ignore_errors=True)
+            else:
+                if any(run_suite(exe, cargo_dir, t, flt) for t, flt in SUITES[place]):
+                    by.append(place)
+        ran += 1
+        if old == '':
+            print('%-62s %s' % (name, 'FAILS (the unchanged compiler must pass every place): %s' % by if by else 'passes every place'), flush=True)
+        else:
+            caught += 1 if by else 0
+            if not by:
+                survivors.append(name)
+            print('%-62s %s' % (name, 'caught by %s' % ', '.join(by) if by else 'SURVIVED %s' % ','.join(places)), flush=True)
         shutil.rmtree(dst, ignore_errors=True)
-        shutil.rmtree(sub, ignore_errors=True)
-    print('caught %d of %d' % (caught, len([m for m in MUTANTS if m[0] in names])))
+    n = len([m for m in chosen if m[2]])
+    print('caught %d of %d' % (caught, n))
+    if survivors:
+        print('survivors: %s' % ' '.join(survivors))
+    return 1 if survivors else 0
+
+
+# ---------------------------------------------------------------- effect monotonicity (9.373): transforms that keep the meaning
+
+# A generated program is rewritten so that what `main` does is the same and the way it is reached is not: through a generic identity function, a closure called
+# at once, a function of a sibling module, a `dyn` method, two modules. The set of effects the checker infers for the result must contain the original's
+# (a smaller set is a hole: the transform hid an effect). A program the checker refuses after a transform is not a violation (a precision loss); it is counted.
+TRANSFORMS = ['identity_generic', 'closure_at_once', 'sibling_module', 'dyn_method', 'two_modules']
+ACCEPTED_EFFECTS = {'async', 'stdio', 'fs', 'net', 'env', 'env:args', 'time', 'rand', 'proc', 'unsafe', 'ffi'}
+
+
+def split_main(text):
+    """(head, keyword, body, tail) when `main` is written as `fn main(){` or `pub fn main(){` ... `}` (no `Res`, no effects listed), else None; `tail` is the test blocks."""
+    found = [(m, text.count(m)) for m in ('\nfn main(){\n', '\npub fn main(){\n')]
+    found = [m for m, n in found if n == 1]
+    if len(found) != 1 or text.count('fn main(') != 1:
+        return None
+    marker = found[0]
+    i = text.find(marker) + 1
+    rest = text[i:]
+    j = len(rest)
+    for stop in ('\ntest "t"{', '\nprop "p"('):
+        k = rest.find(stop)
+        if k >= 0:
+            j = min(j, k)
+    block = rest[:j].rstrip('\n')
+    tail = rest[len(block):]
+    if not block.endswith('\n}'):
+        return None
+    kw = marker.strip()[:-len('(){')]
+    return text[:i], kw, block[len(marker) - 1:-2], tail
+
+
+def variants(text, static_main):
+    """transform name -> {file relative to the package: text}, for the transforms that apply to the program."""
+    parts = split_main(text)
+    if parts is None:
+        return {}
+    head, kw, body, tail = parts
+    out = {}
+    out['identity_generic'] = {'src/main.sq': head + 'fn ident_w[T](x:T)->T{\nx\n}\nfn body_w(){\n%s\n}\n%s(){\nlet f_w=ident_w(body_w)\nf_w()\n}\n' % (body, kw) + tail}
+    out['closure_at_once'] = {'src/main.sq': head + '%s(){\nlet c_w=||{\n%s\n}\nc_w()\n}\n' % (kw, body) + tail}
+    out['sibling_module'] = {
+        'src/main.sq': 'use pkg.side\n' + head + '%s(){\nside.hop_w(||{\n%s\n})\n}\n' % (kw, body) + tail,
+        'src/side.sq': 'pub fn hop_w[e](f:||->()!e)!e{\nf()\n}\n',
+    }
+    out['two_modules'] = {
+        'src/main.sq': 'use pkg.side\n' + head + '%s(){\nside.hop_w(||{\n%s\n})\n}\n' % (kw, body) + tail,
+        'src/side.sq': 'use pkg.deep\npub fn hop_w[e](f:||->()!e)!e{\ndeep.hop2_w(f)\n}\n',
+        'src/deep.sq': 'pub fn hop2_w[e](f:||->()!e)!e{\nf()\n}\n',
+    }
+    sig = ''.join(' !' + e for e in sorted(static_main) if e in ACCEPTED_EFFECTS)
+    out['dyn_method'] = {'src/main.sq': head + 'trait RunW{\nfn go_w(self)%s\n}\nstruct BoxW{\nn:Int\n}\nimpl RunW for BoxW{\nfn go_w(self)%s{\n%s\n}\n}\n%s(){\nlet d_w=BoxW{n:1}.to[dyn RunW]()\nd_w.go_w()\n}\n' % (sig, sig, body, kw) + tail}
+    return out
+
+
+def meta_one(args):
+    """The monotonicity check of one seed: (seed, refused after a transform [(transform, code)], violations [(transform, lost classes)], applied)."""
+    siq, work, seed = args
+    d = os.path.join(work, 'w%d' % seed)
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, 'prog.sq')
+    text = program(seed)
+    open(path, 'w', encoding='utf-8', newline='\n').write(text)
+    ents, code = static_entries(siq, path, d)
+    if ents is None or 'main' not in ents:
+        return seed, [], [], -1, text
+    refused, found, applied = [], [], 0
+    for name, files in variants(text, ents['main']).items():
+        pk = os.path.join(d, name)
+        for rel, content in dict(files, **{'siq.toml': '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2027"\n'}).items():
+            p = os.path.join(pk, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            open(p, 'w', encoding='utf-8', newline='\n').write(content)
+        applied += 1
+        t_ents, t_code = static_entries(siq, os.path.join(pk, 'src', 'main.sq'), pk)
+        if t_ents is None or 'main' not in t_ents:
+            refused.append((name, t_code or 'other'))
+            continue
+        lost = sorted(c for c in ents['main'] if not covers(t_ents['main'], c))
+        if lost:
+            found.append((name, lost, sorted(ents['main']), sorted(t_ents['main'])))
+    return seed, refused, found, applied, text
+
+
+def meta_run(siq, work, first, count, jobs):
+    """(seeds with a violation, refusals per transform and code, transforms applied)."""
+    import shutil
+    os.makedirs(work, exist_ok=True)
+    bad, refused, applied, accepted = [], {}, 0, 0
+    with concurrent.futures.ThreadPoolExecutor(jobs) as ex:
+        for seed, ref, found, n, text in ex.map(meta_one, [(os.path.abspath(siq), work, s) for s in range(first, first + count)]):
+            accepted += 1 if n >= 0 else 0
+            applied += max(n, 0)
+            for name, code in ref:
+                refused['%s %s' % (name, code)] = refused.get('%s %s' % (name, code), 0) + 1
+            if found:
+                bad.append(seed)
+                os.makedirs(os.path.join(work, 'findings'), exist_ok=True)
+                open(os.path.join(work, 'findings', 'seed-%d.sq' % seed), 'w', encoding='utf-8', newline='\n').write(text)
+                with open(os.path.join(work, 'findings', 'findings.jsonl'), 'a') as f:
+                    f.write(json.dumps({'seed': seed, 'violations': found}) + '\n')
+                print('MONOTONICITY seed %d: %s' % (seed, json.dumps(found)), flush=True)
+            if not os.path.exists(os.path.join(work, 'keep')) and not found:
+                shutil.rmtree(os.path.join(work, 'w%d' % seed), ignore_errors=True)
+    return bad, refused, applied, accepted
+
+
+def cmd_meta(a):
+    work = os.path.abspath(a.work)
+    first, count = a.seeds
+    bad, refused, applied, accepted = meta_run(a.siq, work, first, count, a.jobs)
+    print('seeds %d..%d: %d programs accepted by the checker, %d transforms applied, %d violations' % (first, first + count - 1, accepted, applied, len(bad)))
+    print('refused by the checker after a transform (not a violation, a loss of precision), per transform and code: %s' % json.dumps(refused, sort_keys=True))
+    return 1 if bad else 0
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == 'meta':
+        ap = argparse.ArgumentParser()
+        ap.add_argument('cmd')
+        ap.add_argument('--siq', default=os.environ.get('SIQ', 'siq'))
+        ap.add_argument('--work', required=True)
+        ap.add_argument('--seeds', nargs=2, type=int, default=[1, 200])
+        ap.add_argument('--jobs', type=int, default=4)
+        return cmd_meta(ap.parse_args())
     if len(sys.argv) > 1 and sys.argv[1] == 'mutants':
         ap = argparse.ArgumentParser()
         ap.add_argument('cmd')
         ap.add_argument('--seed', required=True, help='the compiler that builds the mutants (the pinned seed)')
         ap.add_argument('--selfhost', default=os.path.join(HERE, '..', '..', '..', 'selfhost'))
+        ap.add_argument('--tests', default=os.path.join(HERE, '..', '..'), help='the directory of Cargo.toml of the suites the places name')
         ap.add_argument('--work', required=True)
         ap.add_argument('--seeds', nargs=2, type=int, default=[1, 300])
         ap.add_argument('--jobs', type=int, default=4)
         ap.add_argument('--only', default='')
+        ap.add_argument('--list', action='store_true', help='only say which edits apply to the sources')
+        ap.add_argument('--baseline', action='store_true', help='also hold the unchanged compiler to every place (it must pass them all)')
         return cmd_mutants(ap.parse_args())
     if len(sys.argv) > 1 and sys.argv[1] == 'gen':
         ap = argparse.ArgumentParser()
@@ -1080,4 +1352,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

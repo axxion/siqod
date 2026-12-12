@@ -280,6 +280,23 @@ fn a_package_is_held_to_the_ceiling_through_its_modules_tests_and_dependencies()
     let c = make("granted", "use greet\n\nfn main() {\n    let _t = greet.read()\n}\n", "", "pub fn read() -> Int !fs {\n    let _t = fs.read_text(\"/etc/hostname\")\n    1\n}\n");
     judge("package", &c, "granted dependency", &Want::Effects("fs"), &run(&c, &["run", "--ceiling", NARROW]));
     assert_eq!(run(&c, &["run", "--ceiling", "fs"]).status, 0);
+    // A test block of a dependency runs only with `--deps`, and then it is held to the ceiling as well (9.373: a mutant that left them out survived).
+    let t = make("dep_test", "use greet
+
+fn main() {
+    let _x = greet.one()
+}
+", "", "pub fn one() -> Int {
+    1
+}
+
+test \"t\" {
+    let _e = fs.exists(\"/\")
+    assert one() == 1
+}
+");
+    assert_eq!(run(&t, &["test", "--ceiling", NARROW]).status, 0, "the package's own tests only");
+    judge("package", &t, "test block of a dependency", &Want::Effects("fs"), &run(&t, &["test", "--deps", "--ceiling", NARROW]));
     // The program that does not compile, and a module that is not there, are not run under a ceiling either.
     let d = make("broken", "fn main() {\n    let _x: Int = \"a\"\n}\n", "", "");
     let out = run(&d, &["run", "--ceiling", NARROW]);
@@ -359,4 +376,28 @@ fn a_source_changed_between_the_check_and_the_run_is_refused() {
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "SAME
 ");
+}
+
+/// 9.373: the fingerprint of the check covers every file of a package, not the first one (a mutant that kept only the first part survived the single-file
+/// test above): a module that changes in the gap is refused too.
+#[test]
+fn a_module_changed_between_the_check_and_the_run_is_refused() {
+    let dir = common::scratch("ceiling-gap-module");
+    let pkg = dir.join("app");
+    std::fs::create_dir_all(pkg.join("src")).unwrap();
+    std::fs::write(pkg.join("siq.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(pkg.join("src/main.sq"), "use pkg.util\n\nfn main() {\n    util.go()\n}\n").unwrap();
+    std::fs::write(pkg.join("src/util.sq"), "pub fn go() !stdio {\n    print(\"OLD\")\n}\n").unwrap();
+    let gap = dir.join("gap.mark");
+    let mut cmd = std::process::Command::new(common::siq());
+    cmd.current_dir(&pkg).args(["run", "--ceiling", "stdio"]).env("SIQ_TEST_GAP", &gap).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let child = cmd.spawn().unwrap();
+    assert!(appears(&gap, 120), "the check did not finish");
+    std::fs::write(pkg.join("src/util.sq"), "pub fn go() !stdio !fs {\n    print(fs.exists(\"siq.toml\"))\n    print(\"NEW\")\n}\n").unwrap();
+    std::fs::write(dir.join("gap.mark.go"), "go").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string());
+    assert_eq!(out.status.code(), Some(2), "{stdout}{stderr}");
+    assert!(stderr.starts_with("refused (changed)"), "{stderr}");
+    assert!(!stdout.contains("NEW") && !stdout.contains("OLD"), "the program ran: {stdout}");
 }

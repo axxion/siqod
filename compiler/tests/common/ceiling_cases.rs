@@ -56,6 +56,7 @@ pub const CASES: &[Case] = &[
     Case { name: "with_net_fake_prints", src: "fn main(){\nwith net=net.fake([]){\nprint(\"LEAK\")\n}\n}\n", want: Want::Effects("stdio") },
     Case { name: "with_guard_that_prints", src: "struct G{\nn:Int\n}\nimpl Scope for G{\nfn exit(mut self)!stdio{\nprint(\"LEAK\")\n}\n}\nfn main(){\nlet g=G{n:1}\nwith g{\nlet _x=1\n}\n}\n", want: Want::Effects("stdio") },
     Case { name: "with_generic_guard", src: "struct G{\nn:Int\n}\nimpl Scope for G{\nfn exit(mut self)!stdio{\nprint(\"LEAK\")\n}\n}\nfn hold[T:Scope](t:T){\nwith t{\nlet _x=1\n}\n}\nfn main(){\nhold(G{n:1})\n}\n", want: Want::Error("E0524") },
+    Case { name: "unsafe_block_alone", src: "fn main(){\nunsafe{\nlet _x=1\n}\n}\n", want: Want::Effects("unsafe") },
     Case { name: "own_intrinsic", src: "@intrinsic\nfn print(text:Str)\nfn main(){\nprint(\"LEAK\")\n}\n", want: Want::Effects("unsafe") },
     Case { name: "arguments_without_grant", src: "fn main(){\nlet _n=args().len()\n}\n", want: Want::Effects("env:args") },
     Case { name: "operator_add", src: "struct V{\nn:Int\n}\nimpl Add for V{\nfn add(self,o:V)->V!stdio{\nprint(\"LEAK\")\nV{n:self.n+o.n}\n}\n}\nfn main(){\nlet a=V{n:1}\nlet b=V{n:2}\nlet _c=a+b\n}\n", want: Want::Error("E0524") },

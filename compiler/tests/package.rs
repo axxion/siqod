@@ -456,6 +456,71 @@ fn foreign_functions_need_the_ffi_capability() {
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
 }
 
+/// 9.373: an `extern` block of a dependency is held to `ffi` and to `unsafe` by itself, with no function of the package that calls it (a mutant of the grant walk
+/// that asked for `ffi` only survived the test above, where the function that uses the block asks for both).
+#[test]
+fn an_extern_block_needs_both_grants_by_itself() {
+    let lib = "extern \"c\" {
+    fn getpid() -> Int
+}
+
+pub fn one() -> Int {
+    1
+}
+";
+    let app = "use greet
+
+pub fn main() {
+}
+";
+    let only_ffi = with_dep("dep-extern-ffi", "greet = { path = \"../libs/greet\", caps = [\"ffi\"] }", app, lib, "");
+    let out = siq(&only_ffi, &["check"]);
+    let err = text(&out.stderr);
+    assert!(!out.status.success() && err.contains("`unsafe`") && !err.contains("`ffi`"), "{err}");
+    let _ = std::fs::remove_dir_all(only_ffi.parent().unwrap());
+    let both = with_dep("dep-extern-both", "greet = { path = \"../libs/greet\", caps = [\"ffi\", \"unsafe\"] }", app, lib, "");
+    let out = siq(&both, &["check"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let _ = std::fs::remove_dir_all(both.parent().unwrap());
+}
+
+/// 9.373: the effects a dependency writes on the methods of an `impl` and of a `trait` are held to its grant by what is declared, not only by what the code does
+/// (two mutants of the grant walk that skipped them survived: the methods here perform nothing).
+#[test]
+fn declared_effects_of_methods_are_held_to_the_grant() {
+    let app = "use greet
+
+pub fn main() {
+}
+";
+    for (name, lib) in [
+        ("impl", "pub struct S {
+    n: Int
+}
+
+impl S {
+    pub fn f(self) -> Int !fs {
+        1
+    }
+}
+"),
+        ("trait", "pub trait T {
+    fn go(self) !fs
+}
+"),
+    ] {
+        let pkg = with_dep(&format!("dep-declared-{name}"), "greet = { path = \"../libs/greet\" }", app, lib, "");
+        let out = siq(&pkg, &["check"]);
+        let err = text(&out.stderr);
+        assert!(!out.status.success() && err.contains("E0214") && err.contains("`fs`"), "{name}: {err}");
+        let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+        let ok = with_dep(&format!("dep-declared-{name}-granted"), "greet = { path = \"../libs/greet\", caps = [\"fs\"] }", app, lib, "");
+        let out = siq(&ok, &["check"]);
+        assert!(out.status.success(), "{name}: {}", text(&out.stderr));
+        let _ = std::fs::remove_dir_all(ok.parent().unwrap());
+    }
+}
+
 #[test]
 fn dependency_declarations_are_checked() {
     // A dependency without a path, a name that is not the package's, a version it does

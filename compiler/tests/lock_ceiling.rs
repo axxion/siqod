@@ -172,6 +172,16 @@ fn a_lock_that_was_tampered_with_is_refused_or_corrected() {
     assert!(o.err.contains("dependency `greet` changed") && o.err.contains("siq lock"), "{}", o.err);
     assert_eq!(siq(&app, &["check"]).status, 0);
     assert_eq!(lock(&app), good);
+    // The same hash with another version (a hand-edited lock): the version is part of what the lock pins (9.373: a mutant that ignored it survived).
+    let dep_line = good.lines().find(|l| l.starts_with("dep greet ")).unwrap().to_string();
+    let parts: Vec<&str> = dep_line.split(' ').collect();
+    let bad = good.replace(&dep_line, &format!("dep greet 9.9.9 {}", parts[3]));
+    std::fs::write(app.join("siq.lock"), &bad).unwrap();
+    let o = siq(&app, &["check", "--locked"]);
+    assert_eq!(o.status, 2, "{}", o.err);
+    assert!(o.err.contains("`greet`") && o.err.contains("version"), "{}", o.err);
+    assert_eq!(siq(&app, &["check"]).status, 0);
+    assert_eq!(lock(&app), good);
     done(&dir);
 }
 

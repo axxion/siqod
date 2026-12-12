@@ -40,12 +40,16 @@ fn the_words_never_to_use_are_not_used() {
 #[test]
 fn the_sentences_that_keep_the_claim_honest_stay() {
     let security = read("SECURITY.md");
-    for s in ["as strong as the effect checker and no stronger", "not a sandbox", "virtual machine", "`siq build` is not gated", "Memory and the number of processes are not limited", "timing and side channels"] {
+    for s in ["as strong as the effect checker and no stronger", "not a sandbox", "virtual machine", "`siq build` is not gated", "Memory and the number of processes are not limited", "timing and side channels", "with any arguments", "every socket the host has", "one note on the error stream for each", "can only narrow"] {
         assert!(security.contains(s), "SECURITY.md lost `{s}`");
     }
     let start = read("spec/topics/start.md");
-    for s in ["not a sandbox", "virtual machine", "`build` is not gated", "not an operating-system boundary"] {
+    for s in ["not a sandbox", "virtual machine", "`build` is not gated", "not an operating-system boundary", "`fs` with `net`", "A second `siq mcp` that a program starts"] {
         assert!(start.contains(s), "the start sheet lost `{s}`");
+    }
+    let packages = read("spec/topics/packages.md");
+    for s in ["with any arguments", "is every socket the host has, not a list of hosts", "resolved address"] {
+        assert!(packages.contains(s), "the packages sheet lost `{s}`");
     }
     let design = read("docs/design.md");
     assert!(design.contains("A dependency is held to the capabilities its manifest grants, and the lock records grants and used effects"));
