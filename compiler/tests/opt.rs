@@ -696,6 +696,76 @@ fn main() {
     assert_eq!(interpret(src, opt::ALL), interpret(src, 0));
 }
 
+/// 9.437: counted loops with a step above one, constants added to the index and two-element vector loads are versioned too. The loop of the packed
+/// tile (`base + p + 3`, `p`, `p + 2` of two lists, step 4) has one guard and a copy that reads at displacements (`index_unchecked.K`,
+/// `F64x2.load_unchecked.K`) with no `index` or `F64x2.load` left in it and no checked sum; the original loop is still there and is the one that
+/// traps. A loop that writes the list it reads is left as it was, and so is a read in the header. Every program of `tests/opt_traps/loop_version_*.sq`
+/// ends with the same output and message with the passes and without.
+#[test]
+fn strided_loops_with_offsets_and_vector_loads_are_versioned_and_the_original_traps() {
+    let src = std::fs::read_to_string(root().join("tests/opt/loop_version_k.sq")).unwrap().replace("
+", "
+");
+    let text = sir(&src, opt::ALL);
+    let t = func(&text, "tile");
+    assert_eq!(count(&t, "builtin F64x2.load_unchecked.0("), 1, "{t}");
+    assert_eq!(count(&t, "builtin F64x2.load_unchecked.2("), 1, "{t}");
+    assert_eq!(count(&t, "builtin index_unchecked("), 1, "{t}");
+    for k in 1..4 {
+        assert_eq!(count(&t, &format!("builtin index_unchecked.{k}(")), 1, "{t}");
+    }
+    // The original loop is kept for the guard that fails: its reads still have their tests.
+    assert_eq!(count(&t, "builtin F64x2.load("), 2, "{t}");
+    assert_eq!(count(&t, "builtin index(v0, "), 4, "{t}");
+    assert!(t.contains("Int.wrap_sub") && t.contains("builtin List.len"), "no guard
+{t}");
+    // The guard has its division (`last`): step 4.
+    assert!(t.contains("Int.wrap_mul") && t.contains(" div "), "no last value of the counter
+{t}");
+    for f in ["stride3", "sum_pairs", "two"] {
+        let t = func(&text, f);
+        assert!(t.contains("index_unchecked.") || t.contains("load_unchecked."), "{f} has no copy
+{t}");
+    }
+    // The list that the loop writes: its loads keep their tests (the length is not known to be the one that entered).
+    let st = func(&text, "store_loop");
+    assert!(!st.contains("load_unchecked"), "{st}");
+    // The copy has no sum of its own for the reads at an offset (the displacement does it) and its counter does not test for overflow: the
+    // only `Int.wrap_add` of the loop are `base + p` and `p + 4`.
+    assert_eq!(count(&t, "Int.wrap_add"), 3, "{t}");
+    let plain = sir(&src, opt::ALL & !opt::LOOP);
+    assert!(!plain.contains("unchecked.") && !plain.contains("load_unchecked") && !plain.contains("Int.wrap_sub"), "versioned without the loop pass");
+    assert_eq!(interpret(&src, opt::ALL), interpret(&src, 0));
+    assert_eq!(interpret(&src, opt::ALL & !opt::LOOP), interpret(&src, 0));
+    let wanted = [
+        ("loop_version_vec_straddle", "index 10 out of bounds for length 10"),
+        ("loop_version_k_last_step", "index 13 out of bounds for length 13"),
+        ("loop_version_k_negative_base", "index -1 out of bounds for length 10"),
+        ("loop_version_k_overflow", "integer overflow"),
+        ("loop_version_header_read", "index 6 out of bounds for length 6"),
+    ];
+    for (name, message) in wanted {
+        let p = std::fs::read_to_string(root().join(format!("tests/opt_traps/{name}.sq"))).unwrap().replace("
+", "
+");
+        let with = interpret(&p, opt::ALL).unwrap_or_else(|| panic!("{name} does not compile"));
+        assert_eq!(with, interpret(&p, 0).unwrap(), "{name}: the passes change what happens");
+        assert!(with.1.as_deref().is_some_and(|m| m.contains(message)), "{name}: {with:?}");
+    }
+    // Natively (the register checker on) the same lines, to the bit.
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let want = interpret(&src, 0).unwrap().0;
+        let exe = common::build_exe("loop-version-k", &src, &["--verify-regs"]).unwrap_or_else(|e| panic!("{e}"));
+        let out = common::run_exe(&exe, &[]);
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).replace("
+", "
+"), want);
+    }
+}
+
 /// P.13c: a counted loop over `xs[row + j]` is versioned: a test before the loop (`n >= 0`, `n <= len`, `row >= 0`, `row <= len - n`
 /// with the wrapping `Int.wrap_sub`), a copy without the tests (`index_unchecked`, `Int.wrap_add`) and the original loop, which is the
 /// one that traps. Without the loop pass nothing of it exists; a loop with an early exit is left alone; every program of

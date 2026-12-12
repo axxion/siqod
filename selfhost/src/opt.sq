@@ -2375,7 +2375,7 @@ _=>return false
 }
 true
 }
-IBuiltin(name,_)=>pure_builtins().contains(name)
+IBuiltin(name,_)=>pure_builtins().contains(name)or name.ends_with(".wrap_add")or name.ends_with(".wrap_sub")or name.ends_with(".wrap_mul")
 _=>false
 }
 }
@@ -7093,14 +7093,22 @@ f.blocks[lp.pre].term=some(sir.Term.TJump(h,args))
 f.blocks[h].term=some(sir.Term.TJump(eb,eargs))
 true
 }
-// P.13c. Loop versioning for bounds checks. A counted innermost loop `for j in s..n` (the counter starts at `s >= 0`, only grows by
-// positive constants, the header tests `j < n` with `n` set outside the loop, the header is the loop's only exit) whose body reads
-// `xs[inv + j]` or `xs[j]` with `inv` set outside the loop and the length of `xs` that of a list `R` set outside the loop (`len_root`:
-// the length of a list value never changes, and `List.set` and `List.setfld` keep it) is copied: before the loop the test
-// `n >= 0 and n <= len(R) and inv >= 0 and inv <= len(R) - n` (the subtraction wraps, it cannot trap) chooses the copy in which the
-// `index` of those pairs is `index_unchecked` and the sum `inv + j` is `Int.wrap_add` (it stays below `len(R)`: no overflow), or the
-// original loop, which runs as before: a test that fails, in an iteration or by the sum, fails there with its message. The loop-defined
-// values that the code after the loop uses reach the exit block as new parameters, one more argument on each of the two exit edges.
+// P.13c, 9.437. Loop versioning for bounds checks. A counted innermost loop (the counter `p` starts at `s >= 0`, every back edge adds a
+// constant from 1 up to 2^20, the header tests `p < n` with `n` set outside the loop and is the loop's only exit) whose body, outside the
+// header, reads `xs[e]` (`index`, `List.set`) or `F64x2.load(xs, e)` (two elements) with `e = p`, `inv + p` or `p + inv` plus constants from 0
+// up (`inv` set outside the loop; `base + p + 3`, `p + 2`) and the length of `xs` that of a list `R` set outside the loop (`len_root`: the
+// length of a list value never changes, and `List.set` and `List.setfld` keep it; a list stored over by `F64x2.store` is not followed, so
+// its reads keep their tests) is copied. The guard before the loop: when `s >= n` the original loop runs (it leaves at once); else the counter
+// takes the values `s + m * step` up to `last = s + ((n - 1 - s) / step) * step` (`n - 1` for a step of 1 or steps that differ) and, for each
+// pair (`R`, `inv`) and the end `K` of the highest element read (`k + 1` for an `index` at `inv + p + k`, `k + 2` for a vector load), the
+// guard asks `inv >= 0`, `inv <= len(R) - K` and `last <= len(R) - K - inv`. Then every index `inv + p + k` of the copy is from 0 up to
+// `len(R) - 1`: `index` is `index_unchecked` (`index_unchecked.K` with a displacement of `K` elements when the element is a number),
+// `F64x2.load` is `F64x2.load_unchecked.K`, the sums of the indexes and the step of the counter are `Int.wrap_add` (a sum stays in the list,
+// the counter stays below `last` plus its step, and `len(R)` is below 2^61). No difference of the guard can wrap: `len(R)` is from 0 up
+// and below 2^61, `K` is below 2^21, `inv` is tested before it is subtracted. The original loop runs when the guard fails and fails
+// where and how it always did: a test that fails, in an iteration or by a sum, fails there with its message. The header runs once more with
+// the counter at or past `n`, which the guard does not cover, so a read in the header is left as it is. The loop-defined values that the
+// code after the loop uses reach the exit block as new parameters, one more argument on each of the two exit edges.
 fn def_blocks(f:sir.Func)->List[Int]{
 var out:List[Int]=[]
 for _v in 0..f.values.len(){
@@ -7212,15 +7220,48 @@ changed=true
 }
 changed
 }
-// `e` is `i` (-1) or `inv + i` / `i + inv` with `inv` set outside the body: (the value of `inv`, `e`); (-2, -1): neither.
-fn index_shape(f:sir.Func,e:Int,i:Int,body:List[Bool],defb:List[Int])->(Int,Int){
-if e==i{
-return(-1,-1)
+// `e` is `i`, `inv + i` or `i + inv` (`inv` set outside the body), with constants from zero up added on top of it (9.437: `base + p + 3`,
+// `p + 2`): (`inv` or -1 when there is none, the sum `k` of the constants, the additions of the chain, which cannot overflow when the
+// whole index is in the list, and the value that the constants are added to: `i` or `inv + i`). (-2, 0, [], -1): `e` is not of that shape.
+fn access_shape(f:sir.Func,e:Int,i:Int,body:List[Bool],defb:List[Int])->(Int,Int,List[Int],Int){
+var cur=e
+var k=0
+var nodes:List[Int]=[]
+let none_found=(-2,0,[],-1)
+for _s in 0..8{
+if cur==i{
+return(-1,k,nodes,i)
 }
-match f.values[e].def{
+match f.values[cur].def{
 DInst(IBin(op,p,q))=>{
-if op!=sir.SBin.Add or not is_i64(f,e){
-return(-2,-1)
+if op!=sir.SBin.Add or not is_i64(f,cur){
+return none_found
+}
+var c=-1
+var rest=-1
+match kint(f,q){
+some(c0)=>{
+c=c0
+rest=p
+}
+none=>{
+match kint(f,p){
+some(c0)=>{
+c=c0
+rest=q
+}
+none=>{}
+}
+}
+}
+if rest>=0{
+if c<0 or c>1048576{
+return none_found
+}
+k+=c
+nodes.push(cur)
+cur=rest
+continue
 }
 var inv=-1
 if p==i{
@@ -7229,12 +7270,22 @@ inv=q
 inv=p
 }
 if inv>=0 and defb[inv]>=0 and not body[defb[inv]]and is_i64(f,inv){
-return(inv,e)
+nodes.push(cur)
+return(inv,k,nodes,cur)
 }
-(-2,-1)
+return none_found
 }
-_=>(-2,-1)
+_=>return none_found
 }
+}
+none_found
+}
+// One test of the guard of `version_loop`: a branch to a new block when `c` holds, to `slow` when it does not. Returns the new block.
+fn guard_test(mut f:sir.Func,cur:Int,c:Int,slow:Int)->Int{
+let nx=f.new_block()
+let noargs:List[Int]=[]
+f.blocks[cur].term=some(sir.Term.TBranch(c,nx,noargs,slow,noargs))
+nx
 }
 fn version_loop(mut f:sir.Func,lp:Loop)->Bool{
 let nb=f.blocks.len()
@@ -7319,6 +7370,10 @@ var fuel=40
 if not nonneg(f,start[k],[],mut fuel){
 return false
 }
+// The step of the counter: the constant that every back edge adds (`cstep`; 1 when they differ, which only makes the last value of the
+// counter, n - 1, a bound instead of the exact one), and the additions themselves (`ctr_adds`).
+var cstep=-1
+var ctr_adds:List[Int]=[]
 for b in 0..nb{
 if not body[b]{
 continue
@@ -7344,12 +7399,18 @@ return false
 }
 match kint(f,step){
 some(sv)=>{
-if sv<1{
+if sv<1 or sv>1048576{
 return false
+}
+if cstep<0{
+cstep=sv
+}else if cstep!=sv{
+cstep=1
 }
 }
 none=>return false
 }
+ctr_adds.push(e.1[k])
 }
 _=>return false
 }
@@ -7358,10 +7419,19 @@ _=>return false
 none=>{}
 }
 }
-// The accesses: (root list, inv) pairs to test, and the instructions to change.
-var pairs:List[(Int,Int)]=[]
-var idx_ops:List[Int]=[]
+if cstep<0{
+return false
+}
+// The accesses: (root list, inv, the end of the highest element read) to test, and the instructions to change: `index` becomes
+// `index_unchecked` and `F64x2.load` (two elements) becomes `F64x2.load_unchecked`.
+var pairs:List[(Int,Int,Int)]=[]
+var idx_ops:List[(Int,Int,Int)]=[]
+var vec_ops:List[(Int,Int,Int)]=[]
 var add_ops:List[Int]=[]
+// The sums `inv + p` that the copy makes with `Int.wrap_add` (a sum with a test of overflow in the original): the constants on top of them cost
+// nothing in the copy, they only cost a test of the original, so a loop is not versioned for them (the rotation loop of `fannkuch_redux`, `perm[i] =
+// perm[i + 1]`, runs about two iterations).
+var base_sums:List[Int]=[]
 for b in 0..nb{
 if not body[b]{
 continue
@@ -7369,13 +7439,17 @@ continue
 for v in f.blocks[b].insts{
 match f.values[v].def{
 DInst(IBuiltin(name,args))=>{
-if(name!="index"and name!="List.set")or args.len()<2{
+if(name!="index"and name!="List.set"and name!="F64x2.load")or args.len()<2{
+continue
+}
+// The header also runs once more, with the counter at or past `n`, which the test before the loop does not cover.
+if defb[v]==h{
 continue
 }
 if list_elem(f.ty(args[0])).is_none(){
 continue
 }
-let sh=index_shape(f,args[1],i,body,defb)
+let sh=access_shape(f,args[1],i,body,defb)
 if sh.0==-2{
 continue
 }
@@ -7383,32 +7457,43 @@ let root=entry_list(f,args[0],h,start,body,defb)
 if root<0 or list_elem(f.ty(root)).is_none(){
 continue
 }
+let kend=sh.1+(if name=="F64x2.load"{2}else{1})
 var known=false
-for pr in pairs{
-if pr.0==root and pr.1==sh.0{
+for j in 0..pairs.len(){
+if pairs[j].0==root and pairs[j].1==sh.0{
 known=true
+if kend>pairs[j].2{
+pairs.set(j,(root,sh.0,kend))
+}
 }
 }
 if not known{
-pairs.push((root,sh.0))
+pairs.push((root,sh.0,kend))
 }
 if name=="index"{
-idx_ops.push(v)
+idx_ops.push((v,sh.1,sh.3))
+}else if name=="F64x2.load"{
+vec_ops.push((v,sh.1,sh.3))
 }
-if sh.1>=0 and not add_ops.contains(sh.1){
-add_ops.push(sh.1)
+for nd in sh.2{
+if not add_ops.contains(nd){
+add_ops.push(nd)
+}
+}
+if sh.0>=0 and not base_sums.contains(sh.3){
+base_sums.push(sh.3)
 }
 }
 _=>{}
 }
 }
 }
-if idx_ops.is_empty()or pairs.len()>4{
+if(idx_ops.is_empty()and vec_ops.is_empty())or pairs.len()>4{
 return false
 }
 // The test before the loop costs about as much as the checks of two iterations: a loop that gets rid of one check an iteration (the swap
 // loop of `fannkuch_redux` runs three or four iterations) is left as it is.
-if idx_ops.len()+add_ops.len()<2{
+if idx_ops.len()+2*vec_ops.len()+base_sums.len()<2{
 return false
 }
 // The values the header defines that the code after the loop uses; a value of the body used there is not ours.
@@ -7521,14 +7606,41 @@ _=>{}
 }
 _=>{}
 }
-// The unchecked forms in the copy.
-for v in idx_ops{
-match f.values[map[v]].def{
-DInst(IBuiltin(_,args))=>f.values[map[v]].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("index_unchecked",args))
+// The unchecked forms in the copy. An access at `x + k` (k constant) of a list of numbers is read at the displacement:
+// `index_unchecked.K(xs, x)` and `F64x2.load_unchecked.K(xs, x)`, so that the sums `x + 1`, `x + 2`... are not made (they go when nothing
+// else uses them).
+for o in idx_ops{
+match f.values[map[o.0]].def{
+DInst(IBuiltin(_,args))=>{
+var nm="index_unchecked"
+var xs=args
+var scalar=false
+match list_elem(f.ty(args[0])){
+some(t)=>scalar=flat_scalar(t)
+none=>{}
+}
+if o.1>0 and scalar{
+nm="index_unchecked.{o.1}"
+xs=[args[0],map[o.2]]
+}
+f.values[map[o.0]].def=sir.ValueDef.DInst(sir.Inst.IBuiltin(nm,xs))
+}
 _=>{}
 }
 }
-for v in add_ops{
+for o in vec_ops{
+match f.values[map[o.0]].def{
+DInst(IBuiltin(_,args))=>f.values[map[o.0]].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("F64x2.load_unchecked.{o.1}",[args[0],map[o.2]]))
+_=>{}
+}
+}
+// The sums of the indexes stay in the list, and the counter stays below the last value that the test lets through, plus its step: no
+// overflow in either.
+var wraps=add_ops
+for v in ctr_adds{
+wraps.push(v)
+}
+for v in wraps{
 match f.values[map[v]].def{
 DInst(IBin(_,p,q))=>f.values[map[v]].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("Int.wrap_add",[p,q]))
 _=>{}
@@ -7571,6 +7683,11 @@ some(TBranch(c0,t0,ta0,x0,_))=>f.blocks[bmap[h]].term=some(sir.Term.TBranch(c0,t
 _=>{}
 }
 // ---- the test before the loop
+// The loop does not run when `start >= n`: the original loop leaves at once (the copy without tests is for loops that run). Else the counter takes the values
+// `start + m * step` up to `last = start + ((n - 1 - start) / step) * step` (n - 1 without a division for a step of one), and for each
+// pair (list R, inv, end K) the guard asks `inv >= 0`, `inv <= len(R) - K` and `last <= len(R) - K - inv`: every index `inv + p + k` of the
+// loop (k + width = K at most) is then from 0 to len(R) - 1, so no sum of the index overflows and no test of it fails. The differences
+// cannot wrap (`len(R)` is from 0 up and below 2^61, K is below 2^21, `inv` is tested before it is subtracted).
 let slow=f.new_block()
 let fast=f.new_block()
 f.blocks[slow].term=some(sir.Term.TJump(h,start))
@@ -7579,47 +7696,54 @@ let noargs:List[Int]=[]
 var cur=lp.pre
 let zero=f.push(cur,sir.Inst.IConst(sir.Const.KInt(0)),it)
 f.values[zero].at=at
-// The tests, one block each: `n >= 0`; per list `d = len - n >= 0` (the subtraction wraps: it cannot trap, and with `n >= 0` and
-// a length it does not wrap); per offset `inv >= 0` and `inv <= d`.
-var steps:List[(Int,Int,Int)]=[(0,n,zero)]
-var roots:List[Int]=[]
-for pr in pairs{
-if not roots.contains(pr.0){
-roots.push(pr.0)
-steps.push((1,pr.0,zero))
-}
+let one=f.push(cur,sir.Inst.IConst(sir.Const.KInt(1)),it)
+f.values[one].at=at
+let sv=start[k]
+let c0=f.push(cur,sir.Inst.IBin(sir.SBin.Lt,sv,n),types.Ty.TBool)
+f.values[c0].at=at
+let nx0=f.new_block()
+f.blocks[cur].term=some(sir.Term.TBranch(c0,nx0,noargs,slow,noargs))
+cur=nx0
+let nm1=f.push(cur,sir.Inst.IBuiltin("Int.wrap_sub",[n,one]),it)
+f.values[nm1].at=at
+var last=nm1
+if cstep>1{
+let m=f.push(cur,sir.Inst.IBuiltin("Int.wrap_sub",[nm1,sv]),it)
+f.values[m].at=at
+let cc=f.push(cur,sir.Inst.IConst(sir.Const.KInt(cstep)),it)
+f.values[cc].at=at
+let q=f.push(cur,sir.Inst.IBin(sir.SBin.Div,m,cc),it)
+f.values[q].at=at
+let r=f.push(cur,sir.Inst.IBuiltin("Int.wrap_mul",[q,cc]),it)
+f.values[r].at=at
+last=f.push(cur,sir.Inst.IBuiltin("Int.wrap_add",[sv,r]),it)
+f.values[last].at=at
 }
 for pr in pairs{
 if pr.1>=0{
-steps.push((0,pr.1,zero))
-steps.push((2,pr.1,pr.0))
+let t1=f.push(cur,sir.Inst.IBin(sir.SBin.Ge,pr.1,zero),types.Ty.TBool)
+f.values[t1].at=at
+cur=guard_test(mut f,cur,t1,slow)
 }
-}
-for k2 in 0..steps.len(){
-let tt=steps[k2]
-var cv=0
-if tt.0==0{
-cv=f.push(cur,sir.Inst.IBin(sir.SBin.Ge,tt.1,tt.2),types.Ty.TBool)
-}else{
-let l=f.push(cur,sir.Inst.IBuiltin("List.len",[if tt.0==1{tt.1}else{tt.2}]),it)
+let l=f.push(cur,sir.Inst.IBuiltin("List.len",[pr.0]),it)
 f.values[l].at=at
-let d=f.push(cur,sir.Inst.IBuiltin("Int.wrap_sub",[l,n]),it)
-f.values[d].at=at
-if tt.0==1{
-cv=f.push(cur,sir.Inst.IBin(sir.SBin.Ge,d,zero),types.Ty.TBool)
-}else{
-cv=f.push(cur,sir.Inst.IBin(sir.SBin.Le,tt.1,d),types.Ty.TBool)
+let kc=f.push(cur,sir.Inst.IConst(sir.Const.KInt(pr.2)),it)
+f.values[kc].at=at
+let e=f.push(cur,sir.Inst.IBuiltin("Int.wrap_sub",[l,kc]),it)
+f.values[e].at=at
+var room=e
+if pr.1>=0{
+let t2=f.push(cur,sir.Inst.IBin(sir.SBin.Le,pr.1,e),types.Ty.TBool)
+f.values[t2].at=at
+cur=guard_test(mut f,cur,t2,slow)
+room=f.push(cur,sir.Inst.IBuiltin("Int.wrap_sub",[e,pr.1]),it)
+f.values[room].at=at
 }
+let t3=f.push(cur,sir.Inst.IBin(sir.SBin.Le,last,room),types.Ty.TBool)
+f.values[t3].at=at
+cur=guard_test(mut f,cur,t3,slow)
 }
-f.values[cv].at=at
-if k2==steps.len()-1{
-f.blocks[cur].term=some(sir.Term.TBranch(cv,fast,noargs,slow,noargs))
-}else{
-let nx=f.new_block()
-f.blocks[cur].term=some(sir.Term.TBranch(cv,nx,noargs,slow,noargs))
-cur=nx
-}
-}
+f.blocks[cur].term=some(sir.Term.TJump(fast,noargs))
 true
 }
 fn loop_pass(mut f:sir.Func)->Bool{

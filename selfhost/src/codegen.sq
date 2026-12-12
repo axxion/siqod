@@ -82,6 +82,21 @@ Single=>x64.Pk.PkPs
 Double=>x64.Pk.PkPd
 }
 }
+// `index_unchecked.K` (9.437): the element `K` places past the index, read with no test (the loop guard of `opt.version_loop` has shown it is in
+// the list); -1 for any other name.
+fn unchecked_k(name:Str)->Int{
+if name.starts_with("index_unchecked."){
+return name.byte_slice(16,name.byte_len()).int()
+}
+-1
+}
+// The elements past the index of `F64x2.load_unchecked.K` (the operation `load_unchecked.K`): `K`, 0 for any other operation.
+fn load_k(op:Str)->Int{
+if op.starts_with("load_unchecked."){
+return op.byte_slice(15,op.byte_len()).int()
+}
+0
+}
 // A builtin of a SIMD vector type (`I64x2.add`): its lanes and the operation.
 fn vector_op(name:Str)->Opt[(types.Lane,Str)]{
 let at=name.find_byte(".",0)
@@ -403,6 +418,9 @@ let list0=is_list_ty(t0)or buf0
 let str0=t0==types.Ty.TStr
 if vector_op(name).is_some(){
 return true
+}
+if unchecked_k(name)>=0{
+return list0 and is_int_ty(t1)
 }
 if ptr_of_fid(name)>=0{
 return true
@@ -849,6 +867,9 @@ return 2
 }
 _=>{}
 }
+}
+if unchecked_k(name)>=0{
+return 0
 }
 for n in["len","List.len","List.is_empty","Str.len","Array.oob","Array.at","index","index_unchecked","math.sqrt","Ptr.null","Ptr.from_addr","Ptr.addr","Ptr.is_null","Ptr.read","Ptr.write","Ptr.offset"]{
 if name==n{
@@ -5064,6 +5085,34 @@ let tmp=x
 x=y
 y=tmp
 }
+// x86-64 (9.437): a 64-bit addition that cannot overflow (`wrap_add`, or a sum `no_overflow` has proved), whose result is in neither
+// operand's register, is one `lea` instead of a move and an addition.
+if alu==x64.ALU_ADD and wide and not self.a.arm and not self.a.rv and(not checked or self.no_overflow[v])and not self.has_imm[x]{
+match self.loc[x]{
+LocReg(xr)=>{
+if xr!=w{
+if self.has_imm[y]and self.imm[y]>=-2147483648 and self.imm[y]<=2147483647{
+self.a.lea(w,x64.mem_base(xr,self.imm[y]))
+self.store(v,w)
+return
+}
+if not self.has_imm[y]{
+match self.loc[y]{
+LocReg(yr)=>{
+if yr!=w{
+self.a.lea(w,x64.mem_indexed(xr,yr,1,0))
+self.store(v,w)
+return
+}
+}
+_=>{}
+}
+}
+}
+}
+_=>{}
+}
+}
 self.into(w,x)
 let yo=self.operand(y,RCX)
 self.alu(alu,w,yo)
@@ -7094,17 +7143,20 @@ self.a.vsplatf(p,rd,src)
 }else if op=="splat"{
 let r=self.src(args[0],RAX)
 self.a.vsplat(p,0,r)
-}else if op=="load"or op=="load_text"{
+}else if op=="load"or op=="load_text"or op.starts_with("load_unchecked"){
 // List elements are 8-byte words from offset 24; bytes start at offset 16.
 let l=self.src(args[0],RCX)
 let i=self.src(args[1],RAX)
 let scale=if lane==types.Lane.Byte{1}else{8}
-let off=if lane==types.Lane.Byte{16}else{24}
+// `load_unchecked.K` (9.437, only `F64x2`): the loop guard of `opt.version_loop` has shown that both elements, `K` places past the index, are in the list.
+let off=if lane==types.Lane.Byte{16}else{24+8*load_k(op)}
+if not op.starts_with("load_unchecked"){
 self.a.alu_rm(x64.ALU_CMP,B64,i,x64.mem_base(l,8))
 self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(i),TArg.TaMem(l,8)])
 self.a.lea(RDX,x64.mem_base(i,types.lane_count(lane)))
 self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(l,8))
 self.trap_vals_if(x64.CC_A,"index %1 out of bounds for length %2",[TArg.TaRegAdd(RDX,-1),TArg.TaMem(l,8)])
+}
 if not self.a.arm and not self.a.rv{
 rd=self.vdst(v)
 }
@@ -7874,8 +7926,8 @@ self.a.jmp(top)
 self.a.bind(done)
 self.store(v,RAX)
 }
-"index"=>self.index_list(v,args,true)
-"index_unchecked"=>self.index_list(v,args,false)
+"index"=>self.index_list(v,args,true,0)
+"index_unchecked"=>self.index_list(v,args,false,0)
 "Array.at"=>self.array_at(v,args)
 "Array.set"=>self.array_set(v,args)
 // The word of what replaces an effect (`with fs = ... { }`): after the scheduler's word.
@@ -8656,7 +8708,9 @@ self.load(RCX,args[1])
 self.a.store(B64,x64.mem_base(RAX,0),RCX)
 }
 _=>{
-if name.ends_with(".to"){
+if unchecked_k(name)>=0{
+self.index_list(v,args,false,unchecked_k(name))
+}else if name.ends_with(".to"){
 self.convert(v,args[0])
 }else if is_wrap(name){
 // The 64-bit operation (its low bits are the same signed or not), then the type's width,
@@ -9248,7 +9302,7 @@ self.a.pop(RAX)
 self.a.bind(done)
 self.store(v,RAX)
 }
-fn index_list(mut self,v:Int,args:List[Int],check:Bool){
+fn index_list(mut self,v:Int,args:List[Int],check:Bool,disp:Int){
 if types.buf_elem(self.f.ty(args[0])).is_none()and is_list_ty(self.f.ty(args[0])){
 self.checked.push((args[0],args[1]))
 }
@@ -9295,7 +9349,7 @@ return
 }
 if self.is_float(v){
 // A float element goes straight into an xmm register.
-let at=x64.mem_indexed(lr,ir,8,24)
+let at=x64.mem_indexed(lr,ir,8,24+8*disp)
 let xr=self.xmm_of(v)
 if xr>=0{
 self.a.movsd_load(xr,at)
@@ -9306,7 +9360,7 @@ self.fstore(v,self.fs())
 return
 }
 let w=self.dest(v)
-self.a.load(B64,w,x64.mem_indexed(lr,ir,8,24))
+self.a.load(B64,w,x64.mem_indexed(lr,ir,8,24+8*disp))
 if self.is_heap(self.f.ty(v)){
 self.dup_inline(w)
 }

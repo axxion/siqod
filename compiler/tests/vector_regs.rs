@@ -103,7 +103,58 @@ fn the_accumulators_of_a_loop_stay_in_registers() {
     // Twelve vectors are live in the loop (eight accumulators, two loads, a splat and a product): eleven registers kept a loop parameter in the
     // frame (a load and a store a step), and with the code after the loop placed before the body (the order of `rpo`) the parameters of the
     // block with the stores took the registers and five accumulators lived in the frame. With xmm15 and the body placed before the code after
-    // the loop, none of the four added functions has a vector in the frame.
+    // the loop, none of the loops of the four added functions has a vector in the frame. The loop is versioned since 9.437 (a guard, a copy with no
+    // tests and the original loop), and the eight values that enter it live across the guard: they are stored to the frame once (8) and read back
+    // on each of the four edges where a test of the guard fails (4 x 8), so each added function has 40 accesses outside the loops; a loop that
+    // keeps an accumulator in the frame adds at least two more (a load and a store each step).
     let added = frame_vector_accesses(&five) - frame_vector_accesses(&one);
-    assert_eq!(added, 0, "{added} accesses to vectors in the frame in four added copies of the tile's loop");
+    assert_eq!(added, 4 * 40, "{added} accesses to vectors in the frame in four added copies of the tile's function (40 each outside the loops)");
+}
+
+/// `movsd xmm, [base + index*8 + 0x20 | 0x28 | 0x30]` (`F2 [REX] 0F 10`, a SIB byte with scale 8 and a displacement of one byte): an element of a list
+/// read 1, 2 or 3 places past the index with no sum made for the index (the elements start at 0x18).
+fn movsd_past_index(b: &[u8]) -> usize {
+    let mut n = 0;
+    for j in 0..b.len().saturating_sub(6) {
+        if b[j] != 0xf2 {
+            continue;
+        }
+        let k = if b[j + 1] & 0xf0 == 0x40 { j + 2 } else { j + 1 };
+        if b[k] == 0x0f && b[k + 1] == 0x10 && b[k + 2] & 0xc7 == 0x44 && b[k + 3] >> 6 == 3 && matches!(b[k + 4], 0x20 | 0x28 | 0x30) {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// `movdqu xmm, [base + index*8 + 0x28]` (`F3 [REX] 0F 6F`): the two elements 2 places past the index.
+fn movdqu_two_past_index(b: &[u8]) -> usize {
+    let mut n = 0;
+    for j in 0..b.len().saturating_sub(6) {
+        if b[j] != 0xf3 {
+            continue;
+        }
+        let k = if b[j + 1] & 0xf0 == 0x40 { j + 2 } else { j + 1 };
+        if b[k] == 0x0f && b[k + 1] == 0x6f && b[k + 2] & 0xc7 == 0x44 && b[k + 3] >> 6 == 3 && b[k + 4] == 0x28 {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// 9.437: the loop of the packed tile is versioned: a guard before it (`last <= len - K` for the end of the highest element read), a copy that reads
+/// `pa[p + 1]`, `pa[p + 2]`, `pa[p + 3]` and the vector of `pb` at `p + 2` at displacements (no sum, no bounds test, no overflow test) and the
+/// original loop for the guard that fails. The displaced reads are in the image once a copy (3 scalar loads and 1 vector load) and in none of
+/// the loops that are not versioned; a compiler without the change has none.
+#[test]
+fn the_copy_of_the_tile_loop_reads_at_displacements() {
+    let image = |k: usize| match common::build_target_with(&format!("vguard{k}"), &tile_program(k), "linux", &[]) {
+        Some(Ok(b)) => b,
+        other => panic!("the program does not build: {other:?}"),
+    };
+    let (one, five) = (image(1), image(5));
+    let scalar = movsd_past_index(&five) - movsd_past_index(&one);
+    let vector = movdqu_two_past_index(&five) - movdqu_two_past_index(&one);
+    assert_eq!(scalar, 4 * 3, "{scalar} scalar loads at a displacement in four added copies of the tile: the copy of the loop is not made");
+    assert_eq!(vector, 4, "{vector} vector loads at a displacement in four added copies of the tile");
 }
