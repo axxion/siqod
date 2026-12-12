@@ -189,6 +189,38 @@ fn c_calls_use_eight_integer_registers() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "0 127.0.0.1\n0 localhost\n");
 }
 
+/// `File.sync_full` on macOS issues `fcntl(fd, F_FULLFSYNC)` (what `fsync` does not do: it leaves the data in the drive's cache) and, when
+/// the system refuses that request, `fsync`; `sync` and `sync_data` are `fsync` and never `fcntl`. The calls are seen by a library that is
+/// inserted into the program (`DYLD_INSERT_LIBRARIES`, no privilege needed) and wraps `fsync` and `fcntl`, written in C
+/// (`tests/macos_sync/interpose.c`), so a C compiler is needed (the command line tools); without one the test says so and passes.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn sync_full_issues_the_full_flush_and_falls_back_to_fsync() {
+    let dir = common::scratch("macos-sync");
+    let lib = dir.join("interpose.dylib");
+    let built = std::process::Command::new("cc").args(["-dynamiclib", "-o"]).arg(&lib).arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/macos_sync/interpose.c")).output();
+    if !built.is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no C compiler (xcode-select --install): the calls of the sync functions are not observed");
+        return;
+    }
+    let text = "use std.fs\nfn main() {\n    let f = fs.create(\"f.bin\").unwrap()\n    f.write_text(\"data\").unwrap()\n    print(\"sync {f.sync().is_ok()}\")\n    print(\"data {f.sync_data().is_ok()}\")\n    print(\"full {f.sync_full().is_ok()}\")\n    f.close().unwrap()\n}\n";
+    let image = executable(text, Target::MacOS, false).unwrap().unwrap();
+    let exe = dir.join("sync");
+    std::fs::write(&exe, image).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (refuse, want) in [(false, "fsync\nfsync\nfcntl F_FULLFSYNC\n"), (true, "fsync\nfsync\nfcntl F_FULLFSYNC\nfsync\n")] {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.current_dir(&dir).env("DYLD_INSERT_LIBRARIES", &lib);
+        if refuse {
+            cmd.env("SIQ_FAIL_FULLFSYNC", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "sync true\ndata true\nfull true\n", "refuse {refuse}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr).replace("interposed: ", ""), want, "refuse {refuse}");
+    }
+}
+
 /// `-g`: the functions as symbols and the DWARF sections in a `__DWARF` segment that is not loaded;
 /// the signature still covers the file, the program runs and `dwarfdump` finds nothing to report.
 #[test]
