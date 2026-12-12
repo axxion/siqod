@@ -31,6 +31,8 @@ fn programs() -> Vec<PathBuf> {
     // `win_main.sq` of the games opens a window and plays until a person closes it; the servers (`http_server.sq`, `netplay_echo/src/server.sq`) serve until stopped.
     // `bake_cache` prints how long it took and whether its files were there (it keeps them in `target/bake-cache`): `art.rs` runs it twice.
     files.retain(|p| !p.ends_with("bake_cache/src/main.sq"));
+    // A program that asks of the machine what it does not hold (a listen backlog above the system's limit: macOS keeps 128).
+    files.retain(|p| !common::left_out_here(p));
     files.retain(|p| !p.ends_with("errors.sq") && !p.ends_with("concurrency.sq") && !p.ends_with("http_server.sq") && !p.ends_with("server.sq") && !p.ends_with("win_main.sq"));
     files
 }

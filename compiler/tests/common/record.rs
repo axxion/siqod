@@ -39,6 +39,8 @@ pub struct Recording {
     got: Vec<(String, String)>,
     seen: HashMap<String, usize>,
     failures: Vec<String>,
+    /// Starts of the labels of commands this run leaves out on purpose (a program the machine cannot run).
+    left_out: Vec<String>,
 }
 
 fn parse(text: &str) -> Vec<(String, String)> {
@@ -95,7 +97,7 @@ impl Recording {
                 }
             }
         }
-        Recording { path, plain, variants, got: vec![], seen: HashMap::new(), failures: vec![] }
+        Recording { path, plain, variants, got: vec![], seen: HashMap::new(), failures: vec![], left_out: vec![] }
     }
 
     /// What this system should print for `label`.
@@ -125,9 +127,16 @@ impl Recording {
         self.got.len()
     }
 
+    /// A command this run leaves out on purpose (a program the machine cannot run, said in the run): the entries whose label starts with
+    /// `label_start` are not reported as recorded but not asked for. Blessing is refused after it (the entry would be lost).
+    pub fn leave_out(&mut self, label_start: &str) {
+        self.left_out.push(label_start.to_string());
+    }
+
     /// Write the file when blessing, else fail with every difference (and the entries never asked for).
     pub fn finish(self) {
         if let Some(own) = blessing() {
+            assert!(self.left_out.is_empty(), "this system leaves programs out of {}: bless on one that runs them", self.path.display());
             let mut out = String::new();
             for (label, text) in &self.got {
                 let base = match (own, self.plain.get(label)) {
@@ -150,7 +159,7 @@ impl Recording {
         }
         let mut failures = self.failures;
         let asked: HashSet<&str> = self.got.iter().map(|(l, _)| l.as_str()).collect();
-        let mut unasked: Vec<&String> = self.plain.keys().filter(|l| !asked.contains(l.as_str())).collect();
+        let mut unasked: Vec<&String> = self.plain.keys().filter(|l| !asked.contains(l.as_str()) && !self.left_out.iter().any(|s| l.starts_with(s.as_str()))).collect();
         unasked.sort();
         for l in unasked {
             failures.push(format!("{l}: recorded but not asked for"));

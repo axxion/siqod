@@ -148,6 +148,12 @@ fn run_writes_eprint_to_standard_error() {
 fn run_prints_what_was_recorded_on_the_programs_of_the_repository() {
     let mut rec = Recording::open("cli/run_repo");
     let files = programs_in(&["tests/heap", "tests/lib", "tests/opt", "tests/opt_traps", "tests/comptime", "tests/comptime_err"]);
+    // A program that asks of the machine what it does not hold (a listen backlog above the system's limit: macOS keeps 128) is not run here.
+    let (left, run): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|f| common::left_out_here(f));
+    for f in &left {
+        rec.leave_out(&rel(f));
+    }
+    let files = run;
     record_runs(&mut rec, "run-repo", &files, &[(&[], &[])]);
     assert!(files.len() >= 105, "{} programs", files.len());
     rec.finish();

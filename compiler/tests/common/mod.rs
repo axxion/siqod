@@ -21,14 +21,73 @@ pub fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
-/// The compiler under test.
+/// The compiler under test. The first call also raises the limit of open files of this process (see `raise_open_files`).
 pub fn siq() -> PathBuf {
     static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    EXE.get_or_init(|| match std::env::var_os("SIQ") {
-        Some(p) if !p.is_empty() => std::fs::canonicalize(&p).unwrap_or_else(|e| panic!("SIQ={}: {e}", Path::new(&p).display())),
-        _ => build_siqod(),
+    EXE.get_or_init(|| {
+        raise_open_files();
+        match std::env::var_os("SIQ") {
+            Some(p) if !p.is_empty() => std::fs::canonicalize(&p).unwrap_or_else(|e| panic!("SIQ={}: {e}", Path::new(&p).display())),
+            _ => build_siqod(),
+        }
     })
     .clone()
+}
+
+#[cfg(unix)]
+mod limits {
+    #[repr(C)]
+    pub struct Rlimit {
+        pub cur: u64,
+        pub max: u64,
+    }
+    unsafe extern "C" {
+        pub fn getrlimit(resource: i32, limit: *mut Rlimit) -> i32;
+        pub fn setrlimit(resource: i32, limit: *const Rlimit) -> i32;
+    }
+    pub const RLIMIT_NOFILE: i32 = if cfg!(target_os = "macos") { 8 } else { 7 };
+}
+
+/// Raises the soft limit of open files of this process (and so of every program it starts) to 10,240 or the hard limit, whichever is
+/// lower. A macOS shell starts with 256, which `net_idle.sq` (600 sockets) does not fit in; the limit is the machine's setting, not a
+/// property of the program, so the harness asks for what the programs of the repository need (10,240 is also the most macOS lets a
+/// process ask for).
+pub fn raise_open_files() {
+    #[cfg(unix)]
+    unsafe {
+        let mut l = limits::Rlimit { cur: 0, max: 0 };
+        if limits::getrlimit(limits::RLIMIT_NOFILE, &mut l) == 0 && l.cur < 10240 {
+            l.cur = l.max.min(10240);
+            let _ = limits::setrlimit(limits::RLIMIT_NOFILE, &l);
+        }
+    }
+}
+
+/// The largest listen backlog the system keeps (`net.core.somaxconn` on Linux, `kern.ipc.somaxconn` on macOS), where the harness can read
+/// it: a program cannot change it, it is a setting of the machine, and a larger backlog is cut to it.
+pub fn backlog_limit() -> Option<u64> {
+    if cfg!(target_os = "linux") {
+        std::fs::read_to_string("/proc/sys/net/core/somaxconn").ok()?.trim().parse().ok()
+    } else if cfg!(target_os = "macos") {
+        let o = Command::new("sysctl").args(["-n", "kern.ipc.somaxconn"]).output().ok()?;
+        String::from_utf8_lossy(&o.stdout).trim().parse().ok()
+    } else {
+        None
+    }
+}
+
+/// Whether a program of the repository asks of this machine what it does not hold, so that a run leaves it out (and says so):
+/// `net_options.sq` keeps 300 connections nobody has accepted in a listener made with a backlog of 1,024, and a machine whose limit is
+/// lower cuts the backlog and fails the later connects (macOS keeps 128 unless it is set higher; 9.266).
+pub fn left_out_here(file: &Path) -> bool {
+    if file.file_name().is_some_and(|n| n == "net_options.sq")
+        && let Some(limit) = backlog_limit()
+        && limit < 1024
+    {
+        eprintln!("skipped: {} asks for a listen backlog of 1,024 and this system cuts it to {limit}", file.display());
+        return true;
+    }
+    false
 }
 
 /// FNV-1a over the bytes.

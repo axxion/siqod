@@ -1360,6 +1360,10 @@ one moment for every wait, woken in the order they waited true
 /// (Linux, Windows and macOS).
 #[test]
 fn network_options_backlog_and_write_parts() {
+    // The backlog is cut to the system's limit (macOS keeps 128 unless the machine says more: 9.266): the program cannot hold 300 there.
+    if common::left_out_here(std::path::Path::new("net_options.sq")) {
+        return;
+    }
     let out = same("net-options", include_str!("lib/net_options.sq"));
     assert_eq!(out, "connections kept in the backlog 300 failed 0
 the parts arrived together head:body:123 and 300 connections were served
