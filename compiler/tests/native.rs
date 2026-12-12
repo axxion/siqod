@@ -1489,6 +1489,15 @@ fn http_keep_alive_chunked_bodies_and_a_server_with_a_task_per_connection() {
 
 const KEEPALIVE: &str = "1 answer 1, answer 2, answer 3\n2 answer 1, answer 2\n2 answers (true true), closed: true\n40 of 40\ntrue\nPUT 5000 chunked, GET 0 -, POST /e go\nNet(Timeout)\n";
 
+/// 9.270: the pool of `http.Client` (`max_idle`, `max_idle_per_host`, `idle_ms`, `kept`) and the rule for sending a request again after a kept connection was
+/// dead (once, only on a kept connection, only before the first byte of the answer, only for an idempotent method), against a scripted server on
+/// `net.fake`; the same on the interpreter and natively.
+#[test]
+fn the_http_pool_has_caps_an_age_and_one_rule_for_sending_again() {
+    let out = same("http-pool", include_str!("lib/http_pool.sq"));
+    assert_eq!(out, include_str!("lib/http_pool.out").replace("\r\n", "\n"));
+}
+
 /// The keep-alive program does not depend on how fast it runs. Under heavy load it once hung: `serve`, which
 /// stops once no connection came for two seconds, had stopped before the last clients connected, and they
 /// waited for an answer without a limit. Now the whole program stops for 2.5 s while answering the first

@@ -466,3 +466,12 @@ fn keep_fs_writes_the_disk_of_the_failing_seed_and_keep_all_every_seed() {
     let o = siq_in(&trace_dir(), &["test", "keep.sq", "--keep-fs", &d2]);
     assert_eq!(o.status, 2, "{}{}", o.stdout, o.stderr);
 }
+
+/// 9.270: an HTTP client sends requests at random moments to servers that close idle connections at random, on `net.fake` under eight seeds (one
+/// server, forty, two hundred): its pool never holds more connections than `max_idle`, and no GET, HEAD or PUT fails because a kept connection was dead.
+#[test]
+fn the_http_pool_keeps_its_cap_and_no_idempotent_request_fails_on_a_dead_kept_connection() {
+    let o = sim(&trace_dir(), "http_pool.sq", &["--sim-runs", "8"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("(8 seeds"), "{}", o.stdout);
+}
