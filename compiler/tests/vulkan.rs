@@ -60,8 +60,8 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
         // 5.9g2d2: a 32-bit float texture is not filterable: its bind group gets a nearest twin of a filtering sampler (`float group ok`: the twin made, none for a nearest sampler, `VK055` for a group that mixes
         // a float texture with a texture of another kind and a linear sampler), and the scene `float_nearest` draws the same blocks as `gpu.soft` through linear samplers.
         assert!(out.lines().any(|l| l == "float group ok"), "float group missing: {out}");
-        // C49: anisotropic filtering (`create_sampler_aniso`, scene `mip_aniso`): stripes one texel high on a flat quad whose footprint is 2 texels by 1; the anisotropic half differs from the isotropic one on both devices, and the
-        // card's picture is nearer `gpu.soft`'s anisotropic one (the specification's rule) than its isotropic one (on the GTX 1050 Ti it equals it to the bit); the refusals `VK096`.
+        // C49: anisotropic filtering (`create_sampler_aniso`, scene `mip_aniso`): stripes one texel high on a flat quad whose footprint is 2 texels by 1; the anisotropic half differs from the isotropic one on `gpu.soft`, and where it does on the
+        // card the card's picture is nearer `gpu.soft`'s anisotropic one (the specification's rule) than its isotropic one (on the GTX 1050 Ti it equals it to the bit; lavapipe's llvmpipe filters isotropically); the refusals `VK096`.
         assert!(out.lines().any(|l| l.starts_with("aniso 8 on a flat quad ")), "aniso line missing: {out}");
         assert!(out.lines().any(|l| l == "aniso ok"), "aniso missing: {out}");
         // C45: GPU timings by label (`timing.sq`): off records no timestamp command (0 commands, empty lists), the hook of a queue without timestamps gives empty lists and records nothing, and on the labels
