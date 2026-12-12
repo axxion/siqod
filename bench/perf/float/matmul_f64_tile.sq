@@ -1,0 +1,331 @@
+// 9.209: where the last factor of two of the matrix product goes. Five ways to compute C = A * B for n x n `Float`
+// matrices, row-major `List[Float]`, n a multiple of 4. Every variant adds the products of one element of C in the order of
+// k, with no fused multiply-add, so every variant gives the bits of the plain loop (`check` compares them elementwise).
+//   plain   the i-k-j loop of matmul_f64.sq
+//   vec     the same loop with `F64x2` over j (every vector access keeps its test)
+//   tile    a 4 x 4 register tile: eight `F64x2` accumulators loaded from c, summed over k in order, stored once
+//   tileb   the same with the k range cut into blocks of 128 (c reloaded per block)
+//   packed  `tileb` with the A panel and the B panel packed into scratch lists
+// Usage: matmul_f64_tile VARIANT [N]   prints the bits of the sum of C (`check`: one line per variant and `equal`).
+fn zeros(n: Int) -> List[Float] {
+    var out: List[Float] = List.with_capacity(n)
+    for _i in 0..n {
+        out.push(0.0)
+    }
+    out
+}
+
+fn fill(n: Int, m: Int, add: Int, mul: Int) -> List[Float] {
+    var out: List[Float] = List.with_capacity(n)
+    for i in 0..n {
+        let v = ((i * mul + add) % m).to[Float]() * 0.01
+        // mixed signs and magnitudes: every third element is negative and every fifth is scaled
+        let s = if i % 3 == 0 { -v } else { v }
+        out.push(if i % 5 == 0 { s * 1048576.0 } else { s })
+    }
+    out
+}
+
+fn plain(a: List[Float], b: List[Float], n: Int) -> List[Float] {
+    var c = zeros(n * n)
+    for i in 0..n {
+        let row = i * n
+        for k in 0..n {
+            let aik = a[row + k]
+            let brow = k * n
+            for j in 0..n {
+                c[row + j] = c[row + j] + aik * b[brow + j]
+            }
+        }
+    }
+    c
+}
+
+fn vec(a: List[Float], b: List[Float], n: Int) -> List[Float] {
+    var c = zeros(n * n)
+    for i in 0..n {
+        let row = i * n
+        for k in 0..n {
+            let aik = F64x2.splat(a[row + k])
+            let brow = k * n
+            var j = 0
+            while j < n {
+                let r = F64x2.load(c, row + j) + aik * F64x2.load(b, brow + j)
+                r.store(mut c, row + j)
+                j += 2
+            }
+        }
+    }
+    c
+}
+
+// The k range [k0, k1) of the 4 x 4 tile at (i, j), from the matrices themselves.
+fn tile_range(a: List[Float], b: List[Float], mut c: List[Float], n: Int, i: Int, j: Int, k0: Int, k1: Int) {
+    var c00 = F64x2.load(c, i * n + j)
+    var c01 = F64x2.load(c, i * n + j + 2)
+    var c10 = F64x2.load(c, (i + 1) * n + j)
+    var c11 = F64x2.load(c, (i + 1) * n + j + 2)
+    var c20 = F64x2.load(c, (i + 2) * n + j)
+    var c21 = F64x2.load(c, (i + 2) * n + j + 2)
+    var c30 = F64x2.load(c, (i + 3) * n + j)
+    var c31 = F64x2.load(c, (i + 3) * n + j + 2)
+    var k = k0
+    while k < k1 {
+        let bo = k * n + j
+        let b0 = F64x2.load(b, bo)
+        let b1 = F64x2.load(b, bo + 2)
+        let s0 = F64x2.splat(a[i * n + k])
+        c00 = c00 + s0 * b0
+        c01 = c01 + s0 * b1
+        let s1 = F64x2.splat(a[(i + 1) * n + k])
+        c10 = c10 + s1 * b0
+        c11 = c11 + s1 * b1
+        let s2 = F64x2.splat(a[(i + 2) * n + k])
+        c20 = c20 + s2 * b0
+        c21 = c21 + s2 * b1
+        let s3 = F64x2.splat(a[(i + 3) * n + k])
+        c30 = c30 + s3 * b0
+        c31 = c31 + s3 * b1
+        k += 1
+    }
+    c00.store(mut c, i * n + j)
+    c01.store(mut c, i * n + j + 2)
+    c10.store(mut c, (i + 1) * n + j)
+    c11.store(mut c, (i + 1) * n + j + 2)
+    c20.store(mut c, (i + 2) * n + j)
+    c21.store(mut c, (i + 2) * n + j + 2)
+    c30.store(mut c, (i + 3) * n + j)
+    c31.store(mut c, (i + 3) * n + j + 2)
+}
+
+fn tile(a: List[Float], b: List[Float], n: Int, kb: Int) -> List[Float] {
+    var c = zeros(n * n)
+    var k0 = 0
+    while k0 < n {
+        let k1 = min(k0 + kb, n)
+        var i = 0
+        while i < n {
+            var j = 0
+            while j < n {
+                tile_range(a, b, mut c, n, i, j, k0, k1)
+                j += 4
+            }
+            i += 4
+        }
+        k0 += kb
+    }
+    c
+}
+
+fn packed(a: List[Float], b: List[Float], n: Int, kb: Int) -> List[Float] {
+    var c = zeros(n * n)
+    var pa = zeros(n * kb)
+    var pb = zeros(kb * 4)
+    var k0 = 0
+    while k0 < n {
+        let k1 = min(k0 + kb, n)
+        let len = k1 - k0
+        // the A panels of the block: panel i / 4 starts at (i / 4) * kb * 4
+        var i = 0
+        while i < n {
+            let base = (i / 4) * kb * 4
+            for k in 0..len {
+                for r in 0..4 {
+                    pa[base + k * 4 + r] = a[(i + r) * n + k0 + k]
+                }
+            }
+            i += 4
+        }
+        var j = 0
+        while j < n {
+            for k in 0..len {
+                let bo = (k0 + k) * n + j
+                for q in 0..4 {
+                    pb[k * 4 + q] = b[bo + q]
+                }
+            }
+            var i2 = 0
+            while i2 < n {
+                tile_packed_at(pa, (i2 / 4) * kb * 4, pb, mut c, n, i2, j, len)
+                i2 += 4
+            }
+            j += 4
+        }
+        k0 += kb
+    }
+    c
+}
+
+// The tile over packed panels: pa holds the 4 rows of A of the k range from `base` on as pa[base + (k - k0) * 4 + r], pb the
+// 4 columns of B as pb[(k - k0) * 4 + q].
+fn tile_packed_at(pa: List[Float], base: Int, pb: List[Float], mut c: List[Float], n: Int, i: Int, j: Int, len: Int) {
+    var c00 = F64x2.load(c, i * n + j)
+    var c01 = F64x2.load(c, i * n + j + 2)
+    var c10 = F64x2.load(c, (i + 1) * n + j)
+    var c11 = F64x2.load(c, (i + 1) * n + j + 2)
+    var c20 = F64x2.load(c, (i + 2) * n + j)
+    var c21 = F64x2.load(c, (i + 2) * n + j + 2)
+    var c30 = F64x2.load(c, (i + 3) * n + j)
+    var c31 = F64x2.load(c, (i + 3) * n + j + 2)
+    var p = 0
+    let end = len * 4
+    while p < end {
+        let b0 = F64x2.load(pb, p)
+        let b1 = F64x2.load(pb, p + 2)
+        let s0 = F64x2.splat(pa[base + p])
+        c00 = c00 + s0 * b0
+        c01 = c01 + s0 * b1
+        let s1 = F64x2.splat(pa[base + p + 1])
+        c10 = c10 + s1 * b0
+        c11 = c11 + s1 * b1
+        let s2 = F64x2.splat(pa[base + p + 2])
+        c20 = c20 + s2 * b0
+        c21 = c21 + s2 * b1
+        let s3 = F64x2.splat(pa[base + p + 3])
+        c30 = c30 + s3 * b0
+        c31 = c31 + s3 * b1
+        p += 4
+    }
+    c00.store(mut c, i * n + j)
+    c01.store(mut c, i * n + j + 2)
+    c10.store(mut c, (i + 1) * n + j)
+    c11.store(mut c, (i + 1) * n + j + 2)
+    c20.store(mut c, (i + 2) * n + j)
+    c21.store(mut c, (i + 2) * n + j + 2)
+    c30.store(mut c, (i + 3) * n + j)
+    c31.store(mut c, (i + 3) * n + j + 2)
+}
+
+// Smaller tiles over packed panels, to see what the number of accumulators costs: `p42` is 4 rows x 2 columns (four
+// accumulators, panels of 4 and 2), `p24` is 2 rows x 4 columns (four accumulators, panels of 2 and 4).
+fn tile42_at(pa: List[Float], base: Int, pb: List[Float], mut c: List[Float], n: Int, i: Int, j: Int, len: Int) {
+    var c0 = F64x2.load(c, i * n + j)
+    var c1 = F64x2.load(c, (i + 1) * n + j)
+    var c2 = F64x2.load(c, (i + 2) * n + j)
+    var c3 = F64x2.load(c, (i + 3) * n + j)
+    var p = 0
+    var q = 0
+    while q < len * 4 {
+        let b0 = F64x2.load(pb, p)
+        c0 = c0 + F64x2.splat(pa[base + q]) * b0
+        c1 = c1 + F64x2.splat(pa[base + q + 1]) * b0
+        c2 = c2 + F64x2.splat(pa[base + q + 2]) * b0
+        c3 = c3 + F64x2.splat(pa[base + q + 3]) * b0
+        p += 2
+        q += 4
+    }
+    c0.store(mut c, i * n + j)
+    c1.store(mut c, (i + 1) * n + j)
+    c2.store(mut c, (i + 2) * n + j)
+    c3.store(mut c, (i + 3) * n + j)
+}
+
+fn tile24_at(pa: List[Float], base: Int, pb: List[Float], mut c: List[Float], n: Int, i: Int, j: Int, len: Int) {
+    var c00 = F64x2.load(c, i * n + j)
+    var c01 = F64x2.load(c, i * n + j + 2)
+    var c10 = F64x2.load(c, (i + 1) * n + j)
+    var c11 = F64x2.load(c, (i + 1) * n + j + 2)
+    var p = 0
+    var q = 0
+    while p < len * 4 {
+        let b0 = F64x2.load(pb, p)
+        let b1 = F64x2.load(pb, p + 2)
+        let s0 = F64x2.splat(pa[base + q])
+        c00 = c00 + s0 * b0
+        c01 = c01 + s0 * b1
+        let s1 = F64x2.splat(pa[base + q + 1])
+        c10 = c10 + s1 * b0
+        c11 = c11 + s1 * b1
+        p += 4
+        q += 2
+    }
+    c00.store(mut c, i * n + j)
+    c01.store(mut c, i * n + j + 2)
+    c10.store(mut c, (i + 1) * n + j)
+    c11.store(mut c, (i + 1) * n + j + 2)
+}
+
+// rows x cols with the panels of the two small tiles: `wide` is the number of columns a tile covers (2 or 4).
+fn packed_small(a: List[Float], b: List[Float], n: Int, kb: Int, rows: Int, wide: Int) -> List[Float] {
+    var c = zeros(n * n)
+    var pa = zeros(n * kb)
+    var pb = zeros(kb * wide)
+    var k0 = 0
+    while k0 < n {
+        let k1 = min(k0 + kb, n)
+        let len = k1 - k0
+        var i = 0
+        while i < n {
+            let base = (i / rows) * kb * rows
+            for k in 0..len {
+                for r in 0..rows {
+                    pa[base + k * rows + r] = a[(i + r) * n + k0 + k]
+                }
+            }
+            i += rows
+        }
+        var j = 0
+        while j < n {
+            for k in 0..len {
+                let bo = (k0 + k) * n + j
+                for q in 0..wide {
+                    pb[k * wide + q] = b[bo + q]
+                }
+            }
+            var i2 = 0
+            while i2 < n {
+                if rows == 4 {
+                    tile42_at(pa, (i2 / 4) * kb * 4, pb, mut c, n, i2, j, len)
+                } else {
+                    tile24_at(pa, (i2 / 2) * kb * 2, pb, mut c, n, i2, j, len)
+                }
+                i2 += rows
+            }
+            j += wide
+        }
+        k0 += kb
+    }
+    c
+}
+
+fn run(v: Str, a: List[Float], b: List[Float], n: Int) -> List[Float] {
+    match v {
+        "plain" => plain(a, b, n),
+        "vec" => vec(a, b, n),
+        "tile" => tile(a, b, n, n),
+        "tileb" => tile(a, b, n, 128),
+        "p42" => packed_small(a, b, n, 128, 4, 2),
+        "p24" => packed_small(a, b, n, 128, 2, 4),
+        _ => packed(a, b, n, 128)
+    }
+}
+
+fn total(c: List[Float]) -> Float {
+    var sum = 0.0
+    for i in 0..c.len() {
+        sum += c[i]
+    }
+    sum
+}
+
+fn main() {
+    let v = arg(0)
+    let n = arg(1).int_or(512)
+    let a = fill(n * n, 97, 3, 17)
+    let b = fill(n * n, 89, 7, 31)
+    if v == "check" {
+        let want = plain(a, b, n)
+        for name in ["vec", "tile", "tileb", "packed", "p42", "p24"] {
+            let got = run(name, a, b, n)
+            var same = true
+            for i in 0..(n * n) {
+                if got[i].bits() != want[i].bits() {
+                    same = false
+                }
+            }
+            print("{name} {same}")
+        }
+        return
+    }
+    print(total(run(v, a, b, n)).bits())
+}
