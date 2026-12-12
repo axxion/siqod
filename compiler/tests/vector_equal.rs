@@ -66,6 +66,7 @@ fn every_kernel_is_bit_equal_to_the_scalar_loop_and_a_reassociated_one_is_caught
     let p = build("vec_equal", SRC);
     let mut caught = 0;
     let mut checked = 0;
+    let mut lib = 0;
     // (shape, run on the interpreter too)
     for (shape, slow) in [("1x1x1", true), ("3x5x7", true), ("8x16x12", true), ("4x3x4", true), ("17x33x65", true), ("64x64x64", false), ("129x257x513", false)] {
         let o = if slow { both(&p, "vec_equal", &["mm", shape]) } else { native(&p, &["mm", shape]) };
@@ -77,13 +78,23 @@ fn every_kernel_is_bit_equal_to_the_scalar_loop_and_a_reassociated_one_is_caught
                 assert!(res == "equal" || res == "n/a", "{shape} {kind} {kernel}: {res}");
                 checked += (res == "equal") as usize;
             }
+            // the library functions (9.211) apply to every shape: no `n/a`
+            if kernel.starts_with("lib") {
+                assert_eq!(res, "equal", "{shape} {kind} {kernel}");
+                lib += 1;
+            }
+            // `matmul` is `matmul_acc` into zeros, and row i of it is `matmul` of row i of `a`
+            if kernel == "matmul" {
+                assert_eq!(l[3..], ["equal", "rows", "equal"], "{shape} {kind}: {}", l.join(" "));
+                lib += 1;
+            }
             if kernel == "reassoc" && kind == "mixed" && k >= 3 {
                 assert_eq!(res, "DIFF", "{shape}: the kernel that sums k in two halves was not caught");
                 caught += 1;
             }
         }
     }
-    assert!(checked >= 20 && caught >= 5, "the corpus ran too little: {checked} equal results, {caught} caught");
+    assert!(checked >= 20 && caught >= 5 && lib >= 7 * 3 * 6, "the corpus ran too little: {checked} equal results, {caught} caught, {lib} of the library");
 }
 
 #[test]
@@ -124,7 +135,7 @@ fn a_trap_in_the_guarded_vector_loop_is_the_scalar_loops_trap() {
         for deficit in ["1", "2", "3", "4", "5", "9", &len.to_string()] {
             let want = native(&p, &["trap", "ref", which, deficit]);
             assert_eq!(want.status, 101, "{which} {deficit}: the scalar loop must trap\n{}", want.stdout);
-            for kernel in ["guard_vecj", "naive_vecj"] {
+            for kernel in ["guard_vecj", "naive_vecj", "lib", "lib_kb3", "lib_scalar"] {
                 let got = native(&p, &["trap", kernel, which, deficit]);
                 assert_eq!(got.status, 101, "{kernel} {which} {deficit}: {}", got.stdout);
                 assert_eq!(common::trap_message(&got.stderr), common::trap_message(&want.stderr), "{kernel} {which} {deficit}");
@@ -135,7 +146,7 @@ fn a_trap_in_the_guarded_vector_loop_is_the_scalar_loops_trap() {
     // the interpreter is the oracle for the text: a few of them
     for (which, deficit) in [("c", "1"), ("c", "3"), ("b", "2"), ("a", "5")] {
         let want = native(&p, &["trap", "ref", which, deficit]);
-        for kernel in ["ref", "guard_vecj", "naive_vecj"] {
+        for kernel in ["ref", "guard_vecj", "naive_vecj", "lib", "lib_kb3"] {
             let i = interp(&p, "vec_equal_trap", &["trap", kernel, which, deficit]);
             assert_eq!(i.status, 101, "{kernel} {which} {deficit}");
             assert_eq!(common::trap_message(&i.stderr), common::trap_message(&want.stderr), "{kernel} {which} {deficit}: the interpreter's trap");
@@ -252,6 +263,9 @@ fn random_shapes_with_opaque_bounds_are_bit_equal() {
         for l in lines(&o) {
             if EQUAL.contains(&l[2].as_str()) {
                 assert!(l[3] == "equal" || l[3] == "n/a", "{shape}: {}", l.join(" "));
+            }
+            if l[2].starts_with("lib") {
+                assert_eq!(l[3], "equal", "{shape}: {}", l.join(" "));
             }
         }
     }

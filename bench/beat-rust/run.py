@@ -53,7 +53,7 @@ CLASSES = [
      [(f"{t}thr", "reduce", ["sum"], {"SIQ_THREADS": str(t), "BR_THREADS": str(t)}) for t in THREADS], False,
      [("partials", True)]),
     (8, "control: dense float loops, fib, SHA-256 (Siqod should lose)",
-     [("matmul_f64", "matmul", [], {}), ("saxpy", "saxpy", [], {}), ("dot_f64", "dot", [], {}),
+     [("matmul_f64", "matmul", [], {}), ("matmul_f64_lib", "matmul", [], {}), ("saxpy", "saxpy", [], {}), ("dot_f64", "dot", [], {}),
       ("dot_i64", "idot", [], {}), ("fib", "fib", [], {}), ("sha256", "sha256", [], {})], False, []),
 ]
 

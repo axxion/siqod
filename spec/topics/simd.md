@@ -31,6 +31,7 @@ print(U8x16.load(bytes,0)[2])
 - `F32.fma(a,b,c)` and `F32x4.fma(a,b,c)` are the fused `a*b+c`: exact product, one rounding, the same bits on every target (software; checked on a million inputs against exact rationals). `a*b+c` written out is never fused: two roundings, as everywhere.
 - An `F32x4` lane is an `F32` (`siq topic math`): `v + w` has the bits of the four scalar `F32` sums, on every target.
 - A vector lives in a register: a local, parameter or result, never inside another value (a list of vectors, a field, a tuple part, an `Opt`, a closure capture: `E0456`).
+- Matrix product, row-major `List[Float]`: `F64x2.matmul(a,b,m,k,n)` is `a` (m x k) times `b` (k x n) as a new list; `F64x2.matmul_acc(a,b,mut c,m,k,n)` adds the product to `c` (m x n). Each `c[i*n+j]` is the sum over `q` in order (no fused multiply-add, no regrouping), so the bits are those of the plain triple loop `F64x2.matmul_scalar` on every target; a 4 x 4 tile of `F64x2` accumulators over packed panels makes it 1.9x of the Rust loop at 512 x 512 and 2.0x at 1024 where the Siqod loop is 3.2x and 3.6x. A list shorter than the shape, a side under 4 or over 2^20 run the plain loop itself, so the trap is the loop's. Native and the interpreter only: a program that names it does not build for WebAssembly (`E0218`).
 - There are no 256-bit types. The library already uses vectors in `Str.find`, `contains`, `split`, `replace` and `xs.sum()`.
 
 ## Inline asm (x86-64, native only)

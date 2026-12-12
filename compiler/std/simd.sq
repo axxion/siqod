@@ -415,6 +415,158 @@ out.push(self[i])
 }
 out
 }
+/// The loop every matrix function below stands for: `c[i*n+j] = c[i*n+j] + a[i*k+q] * b[q*n+j]` for `i` in `0..m`, `q` in
+/// `0..k`, `j` in `0..n`, row-major, one product and one sum per step and no fused multiply-add, so each `c[i*n+j]` is the
+/// left fold over `q`. It is also the code that runs when a shape or a list is outside what the vector path proves.
+pub fn matmul_scalar(a:List[Float],b:List[Float],mut c:List[Float],m:Int,k:Int,n:Int){
+for i in 0..m{
+let row=i*n
+let arow=i*k
+for q in 0..k{
+let aq=a[arow+q]
+let brow=q*n
+for j in 0..n{
+c[row+j]=c[row+j]+aq*b[brow+j]
+}
+}
+}
+}
+/// The 4 x 4 tile at `(i,j)` of `c` over `len` steps of the packed panels: `pa[base+t*4+r]` is `a` of row `i+r` and `pb[t*4+s]` is
+/// `b` of column `j+s`, each of the 8 accumulators (2 lanes) starting at `c` and adding the steps in order.
+fn matmul_tile(pa:List[Float],base:Int,pb:List[Float],mut c:List[Float],n:Int,i:Int,j:Int,len:Int){
+let o0=i*n+j
+let o1=o0+n
+let o2=o1+n
+let o3=o2+n
+var c00=F64x2.load(c,o0)
+var c01=F64x2.load(c,o0+2)
+var c10=F64x2.load(c,o1)
+var c11=F64x2.load(c,o1+2)
+var c20=F64x2.load(c,o2)
+var c21=F64x2.load(c,o2+2)
+var c30=F64x2.load(c,o3)
+var c31=F64x2.load(c,o3+2)
+var p=0
+let end=len*4
+while p<end{
+let b0=F64x2.load(pb,p)
+let b1=F64x2.load(pb,p+2)
+let s0=F64x2.splat(pa[base+p])
+c00=c00+s0*b0
+c01=c01+s0*b1
+let s1=F64x2.splat(pa[base+p+1])
+c10=c10+s1*b0
+c11=c11+s1*b1
+let s2=F64x2.splat(pa[base+p+2])
+c20=c20+s2*b0
+c21=c21+s2*b1
+let s3=F64x2.splat(pa[base+p+3])
+c30=c30+s3*b0
+c31=c31+s3*b1
+p+=4
+}
+c00.store(mut c,o0)
+c01.store(mut c,o0+2)
+c10.store(mut c,o1)
+c11.store(mut c,o1+2)
+c20.store(mut c,o2)
+c21.store(mut c,o2+2)
+c30.store(mut c,o3)
+c31.store(mut c,o3+2)
+}
+/// `matmul_acc` with the `k` range cut into blocks of `kb` (at least 1). The bits do not depend on `kb`; it is a parameter so
+/// that a test can reach the partial block with small shapes.
+pub fn matmul_blocked(a:List[Float],b:List[Float],mut c:List[Float],m:Int,k:Int,n:Int,kb:Int){
+let lim=1048576
+if m<4 or n<4 or k<1 or kb<1 or m>lim or n>lim or k>lim or a.len()<m*k or b.len()<k*n or c.len()<m*n{
+F64x2.matmul_scalar(a,b,mut c,m,k,n)
+return
+}
+let m4=m-m%4
+let n4=n-n%4
+let kbe=if kb<k{kb}else{k}
+var pa:List[Float]=List.with_capacity(m4*kbe)
+for _x in 0..m4*kbe{
+pa.push(0.0)
+}
+var pb:List[Float]=List.with_capacity(kbe*4)
+for _x in 0..kbe*4{
+pb.push(0.0)
+}
+var k0=0
+while k0<k{
+let len=if k-k0<kbe{k-k0}else{kbe}
+var i=0
+while i<m4{
+let base=(i/4)*kbe*4
+for t in 0..len{
+for r in 0..4{
+pa[base+t*4+r]=a[(i+r)*k+k0+t]
+}
+}
+i+=4
+}
+var j=0
+while j<n4{
+for t in 0..len{
+let bo=(k0+t)*n+j
+for s in 0..4{
+pb[t*4+s]=b[bo+s]
+}
+}
+var i2=0
+while i2<m4{
+F64x2.matmul_tile(pa,(i2/4)*kbe*4,pb,mut c,n,i2,j,len)
+i2+=4
+}
+j+=4
+}
+k0+=kbe
+}
+// the rows past the last full tile row, then the columns past the last full tile column of the rows before them
+for i in m4..m{
+let row=i*n
+let arow=i*k
+for q in 0..k{
+let aq=a[arow+q]
+let brow=q*n
+for j in 0..n{
+c[row+j]=c[row+j]+aq*b[brow+j]
+}
+}
+}
+if n4<n{
+for i in 0..m4{
+let row=i*n
+let arow=i*k
+for q in 0..k{
+let aq=a[arow+q]
+let brow=q*n
+for j in n4..n{
+c[row+j]=c[row+j]+aq*b[brow+j]
+}
+}
+}
+}
+}
+/// `c += a * b` for the row-major matrices `a` (`m` x `k`), `b` (`k` x `n`) and `c` (`m` x `n`), in lists of `Float`, with the
+/// bits of `matmul_scalar` (each `c[i*n+j]` is the sum over `q` in order, no fused multiply-add, no regrouping): a 4 x 4 register
+/// tile of `F64x2` accumulators over panels of `a` and `b` packed per block of 128 steps of `q`. A list shorter than the shape
+/// needs, a shape under one tile and a size over 2^20 run `matmul_scalar` itself, so the trap and the lists it leaves are the
+/// loop's. On a target without vector types (`E0218`, WebAssembly today) a program cannot name it.
+pub fn matmul_acc(a:List[Float],b:List[Float],mut c:List[Float],m:Int,k:Int,n:Int){
+F64x2.matmul_blocked(a,b,mut c,m,k,n,128)
+}
+/// `a * b` as a new row-major list of `m * n` `Float`: `matmul_acc` into zeros. Row `i` of the result has the bits of the same
+/// function over row `i` of `a` alone.
+pub fn matmul(a:List[Float],b:List[Float],m:Int,k:Int,n:Int)->List[Float]{
+var c:List[Float]=List.with_capacity(m*n)
+for _x in 0..m*n{
+c.push(0.0)
+}
+F64x2.matmul_acc(a,b,mut c,m,k,n)
+c
+}
 }
 impl Eq for F64x2{
 fn eq(self,other:F64x2)->Bool{
