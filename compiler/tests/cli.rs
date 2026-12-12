@@ -259,6 +259,40 @@ fn crypto_and_tls_tests_of_the_library_run() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The corpus of certificate paths of `std.tls` (9.275): `slow/tls_certpath.sq.in` (made by `slow/tls_certpath_gen.py`: chains with name
+/// constraints, policies, path lengths, key usages, dates, a wrong order, loops) joins a copy of `std/tls.sq`, a program that prints
+/// `tls.cp_main()` is built against it and run natively (the interpreter needs a second for each case), and every category must
+/// report no case wrong: each chain is accepted, or refused with the error the corpus names.
+#[test]
+fn certificate_paths_of_the_corpus_are_judged_as_expected() {
+    let dir = scratch("certpath");
+    let copy = dir.join("std");
+    std::fs::create_dir_all(&copy).unwrap();
+    for e in std::fs::read_dir(std_dir()).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_file() {
+            std::fs::copy(&p, copy.join(p.file_name().unwrap())).unwrap();
+        }
+    }
+    let mut tls = std::fs::read_to_string(copy.join("tls.sq")).unwrap();
+    tls.push_str(&std::fs::read_to_string(manifest().join("tests/slow/tls_certpath.sq.in")).unwrap());
+    std::fs::write(copy.join("tls.sq"), tls).unwrap();
+    std::fs::write(dir.join("drv.sq"), "use std.tls\nprint(tls.cp_main())\n").unwrap();
+    let exe = if cfg!(windows) { "drv.exe" } else { "drv" };
+    let o = siq(&dir, &["build", "drv.sq", "--std", &copy.to_string_lossy(), "-o", exe]);
+    assert!(o.status == 0, "{}{}", o.stdout, o.stderr);
+    let run = common::run_exe(&dir.join(exe), &[]);
+    let stdout = text(&run.stdout);
+    assert_eq!(run.status.code(), Some(0), "{}{}", stdout, text(&run.stderr));
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
+    let total = lines.last().copied().unwrap_or("");
+    assert!(lines.iter().all(|l| l.ends_with(" 0 wrong")), "{}", stdout);
+    assert!(lines.len() >= 10, "{}", stdout);
+    let n: usize = total.strip_prefix("total ").and_then(|t| t.split(' ').next()).and_then(|t| t.parse().ok()).unwrap_or(0);
+    assert!(n >= 200, "{total}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn test_prints_what_was_recorded() {
     let mut rec = Recording::open("cli/test");
