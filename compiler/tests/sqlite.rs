@@ -397,3 +397,37 @@ fn replay_dumps_after_every_commit() {
     assert!(sections[2].contains("R T\"t\"|4|") && !sections[2].contains("R T\"t\"|3|"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 9.233: what the memory file system holds after `fs.power_cut()` is written to real files by `Memory.export` and the oracle opens it: the clean disk
+/// passes `check` and Python's dump of it is the reader's; the eight outcomes of the cut in the middle of an unsynced page overwrite are all opened by
+/// Python, and some of them differ from the clean disk.
+#[test]
+fn the_oracle_sees_the_disk_the_simulator_made() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3 with sqlite3");
+        return;
+    };
+    let pkg = package("sqlite-export");
+    let out = common::scratch("sqlite-export-out");
+    let o = common::siq_in(&pkg, &["run", "src/export.sq", "--", &out.to_string_lossy()]);
+    assert_eq!((o.status, o.stderr.as_str(), o.stdout.trim()), (0, "", "exported"));
+    let clean = out.join("clean/dir");
+    let o = golden_run(&py, &[os("check"), clean.as_os_str()]);
+    let text = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
+    assert!(o.status.success() && text.contains("integrity_check=ok quick_check=ok"), "{text}");
+    let reader = common::siq_in(&pkg, &["run", "src/dirmain.sq", "--", &clean.to_string_lossy()]);
+    let without_notes: String = text.lines().filter(|l| !l.starts_with("# ")).map(|l| format!("{l}\n")).collect();
+    assert_same(&reader.stdout, &without_notes, "the reader on the exported disk");
+    let mut differing = 0;
+    for v in 0..8 {
+        let d = out.join(format!("cut{v}/dir"));
+        let o = golden_run(&py, &[os("check"), d.as_os_str()]);
+        assert!(String::from_utf8_lossy(&o.stdout).contains("# t.db:"), "cut{v}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        if std::fs::read(d.join("t.db")).unwrap() != std::fs::read(clean.join("t.db")).unwrap() {
+            differing += 1;
+        }
+    }
+    assert!(differing > 0 && differing < 8, "{differing} of 8 cuts differ from the clean disk");
+    let _ = std::fs::remove_dir_all(&pkg);
+    let _ = std::fs::remove_dir_all(&out);
+}

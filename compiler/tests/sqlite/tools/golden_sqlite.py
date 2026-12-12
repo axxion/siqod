@@ -736,7 +736,10 @@ def rollback_dir(d, out):
             dst = os.path.join(tmp, f)
             copy_set(os.path.join(d, f), dst)
             con = sqlite3.connect(dst, isolation_level=None)
-            con.execute("PRAGMA schema_version").fetchall()
+            try:
+                con.execute("PRAGMA schema_version").fetchall()
+            except sqlite3.DatabaseError:
+                pass  # a damaged database: the journal was rolled back before the header was read
             con.close()
             shutil.copyfile(dst, os.path.join(out, f))
 
