@@ -223,7 +223,7 @@ pub fn kernel(x: Int) -> Int /*NA*/ {
     );
     add(
         "three values given back in a tuple by a function too large to inline (what the reduction of a huge argument was)",
-        "fn three(x: Float) -> (Int, Float, Float) {\n    var a = x\n    var b = x\n    for _i in 0..4 {\n        a = a * 1.5 + b\n        b = b * 0.5 - a\n    }\n    (3, a, b)\n}\npub fn kernel(x: Float) -> Float /*NA*/ {\n    let (n, a, b) = three(x)\n    n.to[Float]() + a + b\n}\n",
+        "fn three(x: Float) -> (Int, Float, Float) {\n    var a = x\n    var b = x\n    for _i in 0..4 {\n        a = a * 1.5 + b\n        b = b * 0.5 - a\n    }\n    (3, a, b)\n}\npub fn kernel(x: Float) -> Float /*NA*/ {\n    let (n, a, b) = three(x)\n    let (m, c, d) = three(a)\n    n.to[Float]() + m.to[Float]() + a + b + c + d\n}\n",
         "    bench.black_box(kernel(bench.black_box(2.5)))",
         0.0,
         false,
@@ -293,7 +293,7 @@ fn block_table() -> Vec<(&'static str, String, f64, bool)> {
     let call = "    bench.black_box(kernel(a))";
     add(
         "an Opt of a number read in a loop, a list built outside",
-        "pub fn kernel(a: Buf[Float]) -> Float {\n    let note = [1, 2, 3]\n    var t = 0.0\n    /*NA*/ {\n        for i in 0..a.len() {\n            match a.get(i) {\n                some(v) => { t = t + v }\n                none => {}\n            }\n        }\n    }\n    t + note.len().to[Float]()\n}\n",
+        "pub fn kernel(a: Buf[Float]) -> Float {\n    let note = [1, 2, 3]\n    var t = 0.0\n    /*NA*/ {\n        for i in 0..a.len() {\n            match a.get(i) {\n                some(v) => { t = t + v }\n                none => {}\n            }\n        }\n    }\n    t + note[a.len() % 3].to[Float]()\n}\n",
         call,
         1.0,
         true,
