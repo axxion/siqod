@@ -64,12 +64,16 @@ let name=fs.plain(path)
 fs.sys_share(name)
 fs.sys_share(data)
 var m=fs.taken()
+let existed=m.files.contains(name)
 if sim.chance(16){
-m.files[name]=data[0..sim.pick(data.len())]
+let part=data[0..sim.pick(data.len())]
+m.files[name]=part
+m.note_replace(name,existed,part)
 fs.put(own m)
 return err(fs.Err.Other(path,"simulated torn write"))
 }
 m.files[name]=data
+m.note_replace(name,existed,data)
 fs.put(own m)
 return ok(())
 }
@@ -91,8 +95,13 @@ return err(fs.Err.Other(path,"simulated disk error"))
 let name=fs.plain(path)
 fs.sys_share(name)
 var m=fs.taken()
+let there=m.files.contains(name)
 let before=m.files.get_or(name,Bytes.of([]))
 m.files[name]=before.plus(text.to_bytes())
+if not there{
+m.rec(fs.OP_CREATE,name,"",0,Bytes.of([]))
+}
+m.rec(fs.OP_WRITE,name,"",before.len(),text.to_bytes())
 fs.put(own m)
 return ok(())
 }
@@ -127,6 +136,9 @@ status=0
 status=1039
 }
 }
+if status==0{
+m.rec(fs.OP_REMOVE,name,"",0,Bytes.of([]))
+}
 fs.put(own m)
 return fs.done(status,path)
 }
@@ -140,6 +152,7 @@ fs.sys_share(name)
 var m=fs.taken()
 if not m.dirs.contains(name){
 m.dirs.push(name)
+m.rec(fs.OP_MKDIR,name,"",0,Bytes.of([]))
 }
 fs.put(own m)
 return ok(())
@@ -172,6 +185,9 @@ m.files["{b}/{k.byte_slice(under.byte_len(),k.byte_len())}"]=data
 m.dirs=m.dirs.map(|d|if d==a{b}else if d.starts_with(under){"{b}/{d.byte_slice(under.byte_len(),d.byte_len())}"}else{d})
 status=0
 }
+if status==0{
+m.rec(fs.OP_RENAME,a,b,0,Bytes.of([]))
+}
 fs.put(own m)
 return fs.done(status,from)
 }
@@ -185,6 +201,9 @@ pub fn sync_dir(path:Str)->Res[(),fs.Err]!fs{
 if fs.sys_fake()!=0{
 var m=fs.taken()
 let there=m.has_dir(fs.plain(path))
+if there{
+m.rec(fs.OP_SYNCDIR,fs.plain(path),"",0,Bytes.of([]))
+}
 fs.put(own m)
 return if there{ok(())}else{err(fs.Err.NotFound(path))}
 }
@@ -202,6 +221,28 @@ return ok(())
 }
 }
 err(fs.failure(st,path))
+}
+// `sync` of the file `path` in the memory file system: noted (what is written so far is durable), or a fault of `with_faults`.
+fn mem_sync_path(path:Str)->Res[(),fs.Err]!fs{
+if fs.sys_fake()==0{
+return err(fs.Err.Other(path,"the memory file system is gone"))
+}
+let name=fs.plain(path)
+var m=fs.taken()
+if m.fails(8){
+fs.put(own m)
+return err(fs.Err.Other(path,"simulated sync failure"))
+}
+if m.pl.on and(m.pl.faults&16)!=0 and not m.pl.gate and sim.chance(m.pl.rate){
+// The first failure: the system drops the dirty data and later calls say ok.
+m.pl.gate=true
+m.rec(fs.OP_LOSE,name,"",0,Bytes.of([]))
+fs.put(own m)
+return err(fs.Err.Other(path,"simulated sync failure: the data of this file is lost"))
+}
+m.rec(fs.OP_SYNC,name,"",0,Bytes.of([]))
+fs.put(own m)
+ok(())
 }
 //// Writes the file so that it is never seen half written: the bytes go to a new temporary file in the same directory (`.NAME.TIME.tmp`, made with
 /// an exclusive create, so a name that is already there, a symbolic link planted by someone else included, is never opened: the next name is
@@ -338,8 +379,12 @@ i-=1
 fn write_atomic_memory(path:Str,data:Bytes)->Res[(),fs.Err]!fs{
 let tmp="{path}.tmp"
 fs.write_bytes(tmp,data)?
+fs.mem_sync_path(tmp)?
 match fs.rename(tmp,path){
-ok(_)=>ok(())
+ok(_)=>{
+let _flushed=fs.sync_dir(fs.parent_of(fs.plain(path)))
+ok(())
+}
 err(e)=>{
 let _gone=fs.remove(tmp)
 err(e)
@@ -512,10 +557,361 @@ ok(sorted)
 pub struct Memory{
 priv files:Map[Str,Bytes]
 priv dirs:List[Str]
+priv pl:fs.PowerLoss
 }
 /// An empty file system in memory.
 pub fn memory()->fs.Memory{
-fs.Memory{files:Map.new(),dirs:[]}
+fs.Memory{files:Map.new(),dirs:[],pl:fs.no_loss()}
+}
+// ---- The disk that can lose power (9.232): `fs.memory().with_power_loss()` records what the program does to its files and `fs.power_cut_at(k, variant)`
+// computes the disk a restart would find if the power had failed after the first `k` operations. Nothing here changes a memory file system that did
+// not ask for it: no operation is recorded and no number is drawn from the seed.
+const OP_CREATE=1
+const OP_WRITE=2
+const OP_TRUNC=3
+const OP_SYNC=4
+const OP_RENAME=5
+const OP_REMOVE=6
+const OP_SYNCDIR=7
+const OP_MKDIR=8
+const OP_LOSE=9
+const SECTOR=512
+/// One operation done to a file of the memory file system while it records.
+pub struct Op{
+priv kind:Int
+priv a:Str
+priv b:Str
+priv off:Int
+priv data:Bytes
+}
+/// What a memory file system keeps to answer `power_cut_at`: the files it began with and every operation since.
+pub struct PowerLoss{
+priv on:Bool
+priv seed:Int
+priv faults:Int
+priv rate:Int
+priv gate:Bool
+priv base:Map[Str,Bytes]
+priv dirs0:List[Str]
+priv ops:List[fs.Op]
+}
+fn no_loss()->fs.PowerLoss{
+fs.PowerLoss{on:false,seed:0,faults:0,rate:0,gate:false,base:Map.new(),dirs0:[],ops:[]}
+}
+impl fs.Memory{
+/// This file system with the disk of a machine that can lose power: every write, truncation, `sync`, rename, removal and `sync_dir` is recorded, the
+/// files it holds now are the ones that are on the disk, and `fs.power_cut_at(k, variant)` (or `fs.power_cut()`, for the end) gives the disk a restart would
+/// find. The seed of the run (under `siq test --sim`) is drawn once, here, and decides the choices of every cut; without `--sim` the seed is 0.
+pub fn with_power_loss(self)->fs.Memory{
+var m=self
+let s=sim.draw(2147483647)
+m.pl=fs.PowerLoss{on:true,seed:if s<0{0}else{s},faults:self.pl.faults,rate:self.pl.rate,gate:false,base:self.files,dirs0:self.dirs,ops:[]}
+m
+}
+/// This file system with faults on its open files, which draw from the seed of `--sim` (never without it): `kinds` adds 1 (a `write_at` fails and
+/// writes nothing), 2 (a `write_at` writes a part and fails), 4 (`set_len` fails), 8 (a `sync` fails and the data stays unsynced), 16 (the first `sync`
+/// that fails loses the data of the file, and every `sync` after it says ok: what Linux does after an I/O error). The rate, one call in `fault_rate()`, is drawn
+/// here from the seed (3 to 32) and is 0 without `--sim`.
+pub fn with_faults(self,kinds:Int)->fs.Memory{
+var m=self
+m.pl.faults=kinds
+m.pl.rate=if sim.active(){3+sim.pick(30)}else{0}
+m
+}
+/// The rate chosen by `with_faults`: one call in so many fails (0: none).
+pub fn fault_rate(self)->Int{
+self.pl.rate
+}
+// A file replaced or made with these bytes: noted as a truncation (or a creation) and a write.
+fn note_replace(mut self,name:Str,existed:Bool,data:Bytes){
+if self.pl.on{
+if existed{
+self.rec(fs.OP_TRUNC,name,"",0,Bytes.of([]))
+}else{
+self.rec(fs.OP_CREATE,name,"",0,Bytes.of([]))
+}
+if data.len()>0{
+self.rec(fs.OP_WRITE,name,"",0,data)
+}
+}
+}
+// Notes an operation when the file system records.
+fn rec(mut self,kind:Int,a:Str,b:Str,off:Int,data:Bytes){
+if self.pl.on{
+self.pl.ops.push(fs.Op{kind:kind,a:a,b:b,off:off,data:data})
+}
+}
+// Whether a fault of the kind `bit` happens now.
+fn fails(self,bit:Int)->Bool{
+self.pl.on and(self.pl.faults&bit)!=0 and sim.chance(self.pl.rate)
+}
+}
+/// How many operations the installed memory file system has recorded (the cuts are 0 to this number), or 0 when it does not record.
+pub fn power_ops()->Int!fs{
+if fs.sys_fake()==0{
+return 0
+}
+let m=fs.taken()
+let n=m.pl.ops.len()
+fs.put(own m)
+n
+}
+/// The numbers of operations just after each `sync`, `sync_data`, `sync_full` and `sync_dir` that was recorded: the cuts that a crash test visits first.
+pub fn power_sync_points()->List[Int]!fs{
+var out:List[Int]=[]
+if fs.sys_fake()==0{
+return out
+}
+let m=fs.taken()
+let ops=m.pl.ops
+fs.sys_share(ops)
+fs.put(own m)
+for i in 0..ops.len(){
+if ops[i].kind==fs.OP_SYNC or ops[i].kind==fs.OP_SYNCDIR{
+out.push(i+1)
+}
+}
+out
+}
+/// The disk a restart would find if the power had failed after the first `k` operations (all of them for `k` past the end or below 0). Per file: what its
+/// last `sync` made durable, then any subset of the writes and truncations done since, each in order, a write cut at a 512-byte sector when the cut tears it; a
+/// file that grew is extended with zeros or with garbage; a file made, renamed over another or removed is there or not until `sync_dir` of its directory has
+/// run (a created file is absent until then). `variant` draws another outcome of the same cut. The memory file system must record (`with_power_loss`).
+pub fn power_cut_at(k:Int,variant:Int)->fs.Memory!fs{
+if fs.sys_fake()==0{
+return fs.memory()
+}
+let m=fs.taken()
+let pl=m.pl
+fs.sys_share(pl)
+fs.put(own m)
+fs.crash_image(pl,k,variant)
+}
+/// `power_cut_at` after the last operation.
+pub fn power_cut()->fs.Memory!fs{
+fs.power_cut_at(-1,0)
+}
+// The directory part of a name of the memory file system ("" for the top).
+fn parent_of(name:Str)->Str{
+let cut=name.split("/")
+if cut.len()<=1{
+""
+}else{
+name.byte_slice(0,name.byte_len()-cut[cut.len()-1].byte_len()-1)
+}
+}
+// The next number of the generator the cuts draw from (31 bits).
+fn mix(s:Int)->Int{
+var x=(s*1103515245+12345)&2147483647
+x=x^(x>>11)
+(x*1664525+1013904223)&2147483647
+}
+// Whether a bit of the generator says yes (about half the time).
+fn coin(r:Int)->Bool{
+((r>>12)&1)==1
+}
+// `data` as a buffer of `n` bytes, the part beyond its length filled with `fill`.
+fn grown(data:Bytes,n:Int,fill:Int)->Buf[U8]{
+var out:Buf[U8]=Buf.new(n)
+let keep=if data.len()<n{data.len()}else{n}
+if keep>0{
+out.copy_from(0,data.to_buf(),0,keep)
+}
+if fill!=0{
+for i in keep..n{
+out[i]=fill.to[U8]()
+}
+}
+out
+}
+// One recorded operation on the bytes of a file. `r` is the generator when the cut tears (-1: whole). A write cut at sectors keeps the sectors that a coin says; the
+// bytes a larger file gets that nothing wrote are zeros or garbage by a coin. Gives the new bytes and the generator.
+fn apply_op(bytes:Bytes,op:fs.Op,r0:Int)->(Bytes,Int){
+var r=r0
+if op.kind==fs.OP_TRUNC{
+if op.off<=bytes.len(){
+return(bytes[0..op.off],r)
+}
+var fill=0
+if r>=0{
+r=fs.mix(r)
+fill=if fs.coin(r){(r>>4)&255}else{0}
+}
+return(fs.grown(bytes,op.off,fill).to_bytes(),r)
+}
+let end=op.off+op.data.len()
+var fill=0
+if r>=0 and end>bytes.len(){
+r=fs.mix(r)
+fill=if fs.coin(r){(r>>4)&255}else{0}
+}
+let size=if end>bytes.len(){end}else{bytes.len()}
+var out=fs.grown(bytes,size,0)
+if fill!=0{
+for i in bytes.len()..size{
+out[i]=fill.to[U8]()
+}
+}
+var torn=false
+if r>=0{
+r=fs.mix(r)
+torn=((r>>12)&3)==0 and op.data.len()>fs.SECTOR
+}
+if not torn{
+if op.data.len()>0{
+out.copy_from(op.off,op.data.to_buf(),0,op.data.len())
+}
+return(out.to_bytes(),r)
+}
+var s=op.off/fs.SECTOR
+while s*fs.SECTOR<end{
+let lo=if s*fs.SECTOR>op.off{s*fs.SECTOR}else{op.off}
+let hi=if (s+1)*fs.SECTOR<end{(s+1)*fs.SECTOR}else{end}
+r=fs.mix(r)
+if fs.coin(r){
+out.copy_from(lo,op.data.to_buf(),lo-op.off,hi-op.off)
+}
+s+=1
+}
+(out.to_bytes(),r)
+}
+// `bytes` with the operations of `idx` done in order, whole.
+fn apply_all(bytes:Bytes,ops:List[fs.Op],idx:List[Int])->Bytes{
+var cur=bytes
+for i in idx{
+cur=fs.apply_op(cur,ops[i],-1).0
+}
+cur
+}
+// A name moved in a table of names (a file, or every file under a directory); false when there is nothing of that name.
+fn move_name(mut names:Map[Str,Int],from:Str,to:Str)->Bool{
+match names.remove(from){
+some(id)=>{
+names.insert(to,id)
+return true
+}
+none=>{}
+}
+let under="{from}/"
+var moved=false
+for k in names.keys(){
+if k.starts_with(under){
+let id=names.get_or(k,0)
+let _gone=names.remove(k)
+names.insert("{to}/{k.byte_slice(under.byte_len(),k.byte_len())}",id)
+moved=true
+}
+}
+moved
+}
+fn drop_name(mut names:Map[Str,Int],name:Str){
+let _gone=names.remove(name)
+let under="{name}/"
+for k in names.keys(){
+if k.starts_with(under){
+let _g=names.remove(k)
+}
+}
+}
+// The disk after the power failed once `k` operations had been done: see `power_cut_at`.
+fn crash_image(pl:fs.PowerLoss,k0:Int,variant:Int)->fs.Memory{
+let n=pl.ops.len()
+let k=if k0<0 or k0>n{n}else{k0}
+let ops=pl.ops
+// pass 1: the names as the program sees them, what each file made durable, what is written and not synced, which names need their directory flushed
+var live:Map[Str,Int]=Map.new()
+var dur:Map[Int,Bytes]=Map.new()
+var pend:Map[Int,List[Int]]=Map.new()
+var need:Map[Int,List[Str]]=Map.new()
+var dirs=pl.dirs0
+var next=0
+for name in pl.base.keys().sorted(){
+live.insert(name,next)
+dur.insert(next,pl.base.get_or(name,Bytes.of([])))
+pend.insert(next,[])
+next+=1
+}
+let base_names=live
+for i in 0..k{
+let op=ops[i]
+if op.kind==fs.OP_CREATE{
+let id=1000000+i
+live.insert(op.a,id)
+dur.insert(id,Bytes.of([]))
+pend.insert(id,[])
+need.insert(i,[fs.parent_of(op.a)])
+}else if op.kind==fs.OP_WRITE or op.kind==fs.OP_TRUNC{
+match live.get(op.a){
+some(id)=>{
+var l=pend.get_or(id,[])
+l.push(i)
+pend.insert(id,l)
+}
+none=>{}
+}
+}else if op.kind==fs.OP_SYNC{
+match live.get(op.a){
+some(id)=>{
+dur.insert(id,fs.apply_all(dur.get_or(id,Bytes.of([])),ops,pend.get_or(id,[])))
+pend.insert(id,[])
+}
+none=>{}
+}
+}else if op.kind==fs.OP_LOSE{
+match live.get(op.a){
+some(id)=>pend.insert(id,[])
+none=>{}
+}
+}else if op.kind==fs.OP_RENAME{
+let _moved=fs.move_name(mut live,op.a,op.b)
+need.insert(i,[fs.parent_of(op.a),fs.parent_of(op.b)])
+}else if op.kind==fs.OP_REMOVE{
+fs.drop_name(mut live,op.a)
+need.insert(i,[fs.parent_of(op.a)])
+}else if op.kind==fs.OP_SYNCDIR{
+for j in need.keys(){
+need.insert(j,need.get_or(j,[]).filter(|d|d!=op.a))
+}
+}else if op.kind==fs.OP_MKDIR{
+if not dirs.contains(op.a){
+dirs.push(op.a)
+}
+}
+}
+// pass 2: the names the restart finds: the changes of names that are durable, and any subset of the others, in order
+var r=fs.mix(pl.seed+k*7919+variant*104729+1)
+var image=base_names
+for i in 0..k{
+let op=ops[i]
+if op.kind==fs.OP_CREATE or op.kind==fs.OP_RENAME or op.kind==fs.OP_REMOVE{
+r=fs.mix(r)
+if need.get_or(i,[]).is_empty()or fs.coin(r){
+if op.kind==fs.OP_CREATE{
+image.insert(op.a,1000000+i)
+}else if op.kind==fs.OP_RENAME{
+let _moved=fs.move_name(mut image,op.a,op.b)
+}else{
+fs.drop_name(mut image,op.a)
+}
+}
+}
+}
+// pass 3: the bytes of each file that is there: the durable image, then any subset of what was written since, a write possibly cut at sectors
+var files:Map[Str,Bytes]=Map.new()
+for name in image.keys().sorted(){
+let id=image.get_or(name,0)
+var bytes=dur.get_or(id,Bytes.of([]))
+for oi in pend.get_or(id,[]){
+r=fs.mix(r)
+if fs.coin(r){
+let res=fs.apply_op(bytes,ops[oi],r)
+bytes=res.0
+r=res.1
+}
+}
+files.insert(name,bytes)
+}
+fs.Memory{files:files,dirs:dirs,pl:fs.no_loss()}
 }
 impl fs.Memory{
 /// This file system with the file `path` holding `text` (to prepare what a test reads).
@@ -740,6 +1136,7 @@ failure=some(fs.Err.NotFound(path))
 }else if not there or o.truncate{
 fs.sys_share(name)
 m.files[name]=Bytes.of([])
+m.note_replace(name,there,Bytes.of([]))
 }
 fs.put(own m)
 return match failure{
@@ -867,6 +1264,8 @@ none=>err(fs.Err.NotFound(self.path))
 }
 // A change of a file of the memory file system, read and stored in one step (tasks on other threads change it too, none between the two):
 // `kind` 0 writes `data` at the offset `a` (zeros fill a gap past the end), 1 appends `data`, 2 cuts the file to `a` bytes or grows it with zeros.
+// The file is taken out of the table while it changes, so that a write in the middle of a big file is made in the bytes it already is (the cost is the
+// bytes written, not the size of the file); a value that something else still holds, such as a `read_bytes` of before, is copied first and does not change.
 fn mem_change(self,kind:Int,a:Int,data:Bytes)->Res[(),fs.Err]{
 if fs.sys_fake()==0{
 return err(fs.Err.Other(self.path,"the memory file system is gone"))
@@ -875,49 +1274,65 @@ let name=fs.plain(self.path)
 fs.sys_share(name)
 fs.sys_share(data)
 var m=fs.taken()
-let old=match m.files.get(name){
+let old=match m.files.remove(name){
 some(d)=>d
 none=>{
 fs.put(own m)
 return err(fs.Err.NotFound(self.path))
 }
 }
-var fresh=old
+let olen=old.len()
+if(kind==0 and(a>fs.MEMORY_MAX or data.len()>fs.MEMORY_MAX-a))or(kind==2 and a>fs.MEMORY_MAX){
+m.files[name]=old
+fs.put(own m)
+return err(fs.Err.Other(self.path,"a file of the memory file system is limited to 256 MiB"))
+}
+if m.fails(if kind==2{4}else{1}){
+m.files[name]=old
+fs.put(own m)
+return err(fs.Err.Other(self.path,"simulated disk error"))
+}
 if kind==1{
-fresh=old.plus(data)
-}else if kind==0{
-if a>fs.MEMORY_MAX or data.len()>fs.MEMORY_MAX-a{
+m.rec(fs.OP_WRITE,name,"",olen,data)
+m.files[name]=old.plus(data)
 fs.put(own m)
-return err(fs.Err.Other(self.path,"a file of the memory file system is limited to 256 MiB"))
+return ok(())
 }
-let end=a+data.len()
-var parts:List[Bytes]=[]
-if a<=old.len(){
-parts.push(old[0..a])
+if kind==2{
+m.rec(fs.OP_TRUNC,name,"",a,Bytes.of([]))
+if a<=olen{
+m.files[name]=old[0..a]
 }else{
-parts.push(old)
-let gap:Buf[U8]=Buf.new(a-old.len())
-parts.push(gap.to_bytes())
+let gap:Buf[U8]=Buf.new(a-olen)
+m.files[name]=old.plus(gap.to_bytes())
 }
-parts.push(data)
-if end<old.len(){
-parts.push(old[end..old.len()])
-}
-fresh=Bytes.join_all(parts)
-}else{
-if a>fs.MEMORY_MAX{
 fs.put(own m)
-return err(fs.Err.Other(self.path,"a file of the memory file system is limited to 256 MiB"))
+return ok(())
 }
-if a<=old.len(){
-fresh=old[0..a]
-}else{
-let gap:Buf[U8]=Buf.new(a-old.len())
-fresh=old.plus(gap.to_bytes())
+var cut=data
+var short=false
+if m.fails(2)and data.len()>1{
+cut=data[0..1+sim.pick(data.len()-1)]
+short=true
 }
+let end=a+cut.len()
+var buf:Buf[U8]=old.to_buf()
+if end>olen or a>olen{
+var bigger:Buf[U8]=Buf.new(if end>olen{end}else{olen})
+if olen>0{
+bigger.copy_from(0,buf,0,olen)
 }
-m.files[name]=fresh
+buf=bigger
+}
+if cut.len()>0{
+buf.copy_from(a,cut.to_buf(),0,cut.len())
+}
+m.rec(fs.OP_WRITE,name,"",a,cut)
+m.files[name]=buf.to_bytes()
 fs.put(own m)
+if short{
+return err(fs.Err.Other(self.path,"simulated short write"))
+}
 ok(())
 }
 /// The length of the file in bytes.
@@ -1073,7 +1488,10 @@ ok(())
 /// drive and the drive may still hold it (`sync_full`). A failure is not to be retried: the data of that call may be gone (a program treats the first failure as fatal).
 pub fn sync(self)->Res[(),fs.Err]!fs{
 let fd=self.live()?
-if self.mem or(self.bits&6)==0{
+if self.mem{
+return self.mem_sync()
+}
+if(self.bits&6)==0{
 return ok(())
 }
 fs.done(fs.sys_ffsync(fd,0),self.path)
@@ -1083,7 +1501,10 @@ fs.done(fs.sys_ffsync(fd,0),self.path)
 /// where the system has one call (Windows, macOS) it is `sync`.
 pub fn sync_data(self)->Res[(),fs.Err]!fs{
 let fd=self.live()?
-if self.mem or(self.bits&6)==0{
+if self.mem{
+return self.mem_sync()
+}
+if(self.bits&6)==0{
 return ok(())
 }
 fs.done(fs.sys_ffsync(fd,1),self.path)
@@ -1092,10 +1513,20 @@ fs.done(fs.sys_ffsync(fd,1),self.path)
 /// slow and not recommended: an option, not the default). That call is not built yet: today this is `sync` on every system. `F_BARRIERFSYNC` is never used.
 pub fn sync_full(self)->Res[(),fs.Err]!fs{
 let fd=self.live()?
-if self.mem or(self.bits&6)==0{
+if self.mem{
+return self.mem_sync()
+}
+if(self.bits&6)==0{
 return ok(())
 }
 fs.done(fs.sys_ffsync(fd,2),self.path)
+}
+// `sync` of a file of the memory file system: what was written is durable now (recorded), unless a fault says otherwise.
+fn mem_sync(self)->Res[(),fs.Err]!fs{
+if(self.bits&6)==0{
+return ok(())
+}
+fs.mem_sync_path(self.path)
 }
 /// Cuts the file to `size` bytes or grows it with zeros (a hole where the system has them). The position does not move.
 pub fn set_len(self,size:Int)->Res[(),fs.Err]!fs{

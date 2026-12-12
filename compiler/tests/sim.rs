@@ -388,3 +388,51 @@ fn a_seed_is_63_bits_wide_and_the_trace_file_lists_the_decisions() {
     assert!(x.starts_with("# test \"trace\" seed 3 generator ") && x.lines().next().unwrap().contains(&format!("trace {hash} entries ")), "{}", x.lines().next().unwrap());
     assert!(x.lines().any(|l| l.starts_with("draw ")) && x.lines().any(|l| l.starts_with("sleep ")), "{x}");
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// The disk that loses power (9.232): `fs.memory().with_power_loss()`, `fs.power_cut()`, `with_faults`.
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+/// A test of `power.sq` that must fail on some seed within `runs`: the failing run names its seed.
+fn power_finds(name: &str, runs: u32) -> String {
+    let o = sim(&trace_dir(), "power.sq", &["--filter", name, "--sim-runs", &runs.to_string()]);
+    assert_eq!(o.status, 1, "{name}: no seed of {runs} failed:\n{}{}", o.stdout, o.stderr);
+    let at = o.stdout.find("simulated with seed ").unwrap_or_else(|| panic!("no seed:\n{}{}", o.stdout, o.stderr));
+    let seed: u32 = o.stdout[at + 20..].split(':').next().unwrap().parse().unwrap();
+    assert!(seed <= runs, "{seed}");
+    // the failing seed fails again alone
+    let again = sim(&trace_dir(), "power.sq", &["--filter", name, "--seed", &seed.to_string()]);
+    assert_eq!(again.status, 1, "{}{}", again.stdout, again.stderr);
+    o.stdout
+}
+
+fn power_passes(name: &str, runs: u32) {
+    let o = sim(&trace_dir(), "power.sq", &["--filter", name, "--sim-runs", &runs.to_string()]);
+    assert_eq!(o.status, 0, "{name}:\n{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains(&format!("({runs} seeds,")), "{}", o.stdout);
+}
+
+/// A program that writes a file and renames it over the target with no sync is found by the power cut within 200 seeds; `write_atomic`'s steps (flush the
+/// file, rename, flush the directory) pass 1,000.
+#[test]
+fn a_save_without_sync_is_found_by_a_power_cut_and_the_flushed_save_passes() {
+    power_finds("finds: a save with no sync is damaged by a power cut", 200);
+    power_passes("a save that flushes the file and the directory", 1000);
+}
+
+/// A program that calls `sync` again after a failure and believes the second answer is found within 200 seeds; the one that stops at the first failure passes.
+#[test]
+fn trusting_the_second_sync_after_a_failed_one_is_found_and_stopping_passes() {
+    power_finds("finds: a program that calls sync again", 200);
+    power_passes("a program that stops at the first failed sync", 1000);
+}
+
+/// 10,000 writes of 4 KiB at random places of a 64 MiB file take under 2 seconds (on the interpreter), the bytes are where they were written.
+#[test]
+fn writes_into_a_big_memory_file_cost_the_bytes_written() {
+    let o = siq_in(&trace_dir(), &["run", "power_perf.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    let ms: u64 = o.stdout.split(": ").nth(1).unwrap().split(" ms").next().unwrap().parse().unwrap();
+    assert!(ms < 2000, "{}", o.stdout);
+    assert!(o.stdout.contains("size 67108864") && o.stdout.contains("check 05050505"), "{}", o.stdout);
+}
