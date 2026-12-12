@@ -772,8 +772,13 @@ fn is_bit_op(name:Str)->Bool{
 name=="Int.sys_popcount"or name=="Int.sys_clz"or name=="Int.sys_bswap"or name=="Int.sys_rbit"
 }
 fn builtin_kind(cx:tyctx.Cx,f:sir.Func,name:Str,args:List[Int])->Int{
-if cell_op(name)or name=="Buf.store16"or vstore_op(name)or name=="Array.set"{
+if cell_op(name)or name=="Buf.store16"or name=="Array.set"{
 return 2
+}
+// The store of a vector into a list or a buffer: its out-of-line path (the list is shared) keeps every register (`save_live`), as
+// `List.setfld` does, so it is not a call for the allocator (9.422: a vector that lives across the stores of a loop keeps its register).
+if vstore_op(name){
+return 0
 }
 if vector_op(name).is_some()or name=="Int.trailing_zeros"or name=="Int.rotr32"or name=="Int.rotr64"or is_bit_op(name){
 return 0
@@ -933,6 +938,17 @@ some(ClsInt(_))=>true
 _=>false
 }
 }
+// A value that lives in an xmm register: a float or a SIMD vector.
+fn xmm_class(t:types.Ty)->Bool{
+is_float_ty(t)or types.vector_lane(t).is_some()
+}
+// The operations `vector` makes with `vbin`: two-address, the result computed in the register of the first operand.
+fn vector_binop(lane:types.Lane,op:Str)->Bool{
+if(op=="add"or op=="sub")and not types.lane_float(lane){
+return false
+}
+["add","sub","mul","div","wrap_add","wrap_sub","and","or","xor","min","max"].contains(op)
+}
 // 2: the result may take the register of either operand, 1: of the first one, 0: of neither.
 fn reuse_kind(op:sir.SBin)->Int{
 match op{
@@ -986,6 +1002,10 @@ if k==2{
 reuse[v].push(Hint.HReuse(y))
 }
 }
+// 9.422: a float result is made in the register of the first operand (`fbin` computes in the result's register).
+if is_float_ty(f.ty(x))and is_float_ty(f.ty(v))and(op==sir.SBin.Add or op==sir.SBin.Sub or op==sir.SBin.Mul or op==sir.SBin.Div){
+reuse[v].push(Hint.HReuse(x))
+}
 }
 IUn(_,x)=>{
 if int_class(f.ty(x)){
@@ -1003,6 +1023,15 @@ reuse[v].push(Hint.HReuse(args[0]))
 if name.ends_with(".wrap_add")and args.len()>1 and int_class(f.ty(args[1])){
 reuse[v].push(Hint.HReuse(args[1]))
 }
+}
+// 9.422: a vector result of `vbin` is made in the register of the first operand.
+match vector_op(name){
+some(lo)=>{
+if vector_binop(lo.0,lo.1)and args.len()==2 and types.vector_lane(f.ty(args[0])).is_some(){
+reuse[v].push(Hint.HReuse(args[0]))
+}
+}
+none=>{}
 }
 }
 ICall(_,args)=>{
@@ -1044,7 +1073,7 @@ if ed.1.len()<n{
 n=ed.1.len()
 }
 for k in 0..n{
-if int_class(f.ty(ps[k])){
+if int_class(f.ty(ps[k]))or xmm_class(f.ty(ps[k])){
 like[ps[k]].push(Hint.HLike(ed.1[k]))
 like[ed.1[k]].push(Hint.HLike(ps[k]))
 }
@@ -2277,6 +2306,48 @@ got=some(Loc.LocReg(r))
 _=>{}
 }
 }
+}
+}
+}
+}
+if iv.is_float and not iv.crosses_call{
+// 9.422: a float or a vector takes the register of the operand that dies here (the first of a two-address operation) or
+// the one of the value it is joined to by a block parameter.
+for h in iv.hints{
+if got==none{
+match h{
+HReuse(u)=>{
+var k=-1
+for j in 0..active.len(){
+if k<0 and active[j].1==u and active[j].0==iv.start{
+k=j
+}
+}
+if k>=0{
+match active[k].2{
+LocXmm(x)=>{
+if x<16{
+let _gone=active.remove(k)
+got=some(Loc.LocXmm(x))
+}
+}
+_=>{}
+}
+}
+}
+HLike(u)=>{
+match loc[u]{
+LocXmm(x)=>{
+let k=free_index(free_f,x)
+if k>=0 and x<16{
+let _gone=free_f.remove(k)
+got=some(Loc.LocXmm(x))
+}
+}
+_=>{}
+}
+}
+HReg(_)=>{}
 }
 }
 }
@@ -6768,16 +6839,29 @@ self.store(v,RAX)
 fn vector(mut self,v:Int,lane:types.Lane,op:Str,args:List[Int]){
 let p=pk(lane)
 let fl=types.lane_float(lane)
+// The register the result is made in: xmm0, or (x86-64, the splat and the loads) the value's own register.
+var rd=0
 if op=="store"or op=="store_buf"or op=="load"and(lane==types.Lane.Word or lane==types.Lane.Single){
 self.vlist(v,lane,op,args)
 return
 }
 if op=="splat"and fl{
+var src=1
+if lane!=types.Lane.Single and not self.a.arm and not self.a.rv{
+// x86-64: the splat reads the scalar where it is.
+src=self.xmm_of(args[0])
+}
+if src<0 or src==1{
+src=1
 self.fload(1,args[0])
+}
 if lane==types.Lane.Single{
 self.a.cvtsd2ss(1,1)
 }
-self.a.vsplatf(p,0,1)
+if not self.a.arm and not self.a.rv{
+rd=self.vdst(v)
+}
+self.a.vsplatf(p,rd,src)
 }else if op=="splat"{
 let r=self.src(args[0],RAX)
 self.a.vsplat(p,0,r)
@@ -6792,7 +6876,10 @@ self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(i
 self.a.lea(RDX,x64.mem_base(i,types.lane_count(lane)))
 self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(l,8))
 self.trap_vals_if(x64.CC_A,"index %1 out of bounds for length %2",[TArg.TaRegAdd(RDX,-1),TArg.TaMem(l,8)])
-self.a.movdqu_load(0,x64.mem_indexed(l,i,scale,off))
+if not self.a.arm and not self.a.rv{
+rd=self.vdst(v)
+}
+self.a.movdqu_load(rd,x64.mem_indexed(l,i,scale,off))
 }else if op=="load_buf"{
 // The 16 bytes of the elements from the index on: all inside the buffer.
 let size=buf_size(self.f.ty(args[0])).unwrap_or(1)
@@ -6803,7 +6890,10 @@ self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(i
 self.a.lea(RDX,x64.mem_base(i,16/size))
 self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(l,8))
 self.trap_vals_if(x64.CC_A,"index %1 out of bounds for length %2",[TArg.TaRegAdd(RDX,-1),TArg.TaMem(l,8)])
-self.a.movdqu_load(0,x64.mem_indexed(l,i,size,16))
+if not self.a.arm and not self.a.rv{
+rd=self.vdst(v)
+}
+self.a.movdqu_load(rd,x64.mem_indexed(l,i,size,16))
 }else if(op=="add"or op=="sub")and not fl{
 // Lanes that overflow trap, as integers do everywhere.
 self.vload(0,args[0])
@@ -6840,8 +6930,6 @@ self.a.test_rr(B64,RAX,RAX)
 }
 self.trap_if(x64.CC_NE,overflow_text(lane_int(lane)))
 }else if["add","sub","mul","div","wrap_add","wrap_sub","and","or","xor","min","max"].contains(op){
-self.vload(0,args[0])
-self.vload(1,args[1])
 let o=match op{
 "add"=>x64.Vop.VAdd
 "wrap_add"=>x64.Vop.VAdd
@@ -6855,6 +6943,12 @@ let o=match op{
 "min"=>x64.Vop.VMin
 _=>x64.Vop.VMax
 }
+if not self.a.arm and not self.a.rv{
+self.vbin(v,o,p,args[0],args[1])
+return
+}
+self.vload(0,args[0])
+self.vload(1,args[1])
 self.a.vop(o,p,0,1)
 }else if op=="select"{
 // (mask & a) | (!mask & b)
@@ -6908,7 +7002,32 @@ if neg{
 self.a.vnot(0,13)
 }
 }
-self.vstore(v,0)
+self.vstore(v,rd)
+}
+// The register a vector or float result is made in on x86-64: its own when it has one, else xmm0.
+fn vdst(self,v:Int)->Int{
+let r=self.xmm_of(v)
+if r<0{0}else{r}
+}
+// `v = x op y` of two vectors on x86-64 (the instruction is two-address: `op d, y` after `d = x`): in the register of the result,
+// so that an operation in registers is one instruction when the result took the register of `x` (9.422). When the result's
+// register is `y`'s and not `x`'s, `x` must not be copied over it: xmm0 does the work, as in `fbin`. The operands are not swapped
+// (a NaN operand gives the first one's payload).
+fn vbin(mut self,v:Int,o:x64.Vop,p:x64.Pk,x:Int,y:Int){
+var w=self.xmm_of(v)
+let xr=self.xmm_of(x)
+let yr=self.xmm_of(y)
+if w<0 or(w==yr and w!=xr){
+w=0
+}
+self.vload(w,x)
+var s=yr
+if s<0{
+self.vload(1,y)
+s=1
+}
+self.a.vop(o,p,w,s)
+self.vstore(v,w)
 }
 // A vector loaded from, or stored over, the elements of a list (8-byte words from offset 24: `F32x4` lanes are floats widened
 // to doubles, `I32x4` lanes sign-extended words) or of a buffer (`_buf`: packed, from offset 16, one 16-byte move). Stores are
@@ -6926,9 +7045,9 @@ self.uses_buf=true
 let slow=self.a.new_label()
 let back=self.a.new_label()
 if packed{
-self.cold.push((slow,Cold.CoCall(self.h.buf_unique,slice(args,0,1),[RtArg.RtImm(size)],-1,back)))
+self.cold.push((slow,Cold.CoCallKeep(self.h.buf_unique,slice(args,0,1),[RtArg.RtImm(size)],-1,back)))
 }else{
-self.cold.push((slow,Cold.CoCall(self.h.unique,slice(args,0,1),[RtArg.RtImm(0),RtArg.RtImm(0)],-1,back)))
+self.cold.push((slow,Cold.CoCallKeep(self.h.unique,slice(args,0,1),[RtArg.RtImm(0),RtArg.RtImm(0)],-1,back)))
 }
 self.load(RAX,args[0])
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RAX,0),1)
@@ -6939,6 +7058,7 @@ self.a.mov_rr(B64,RCX,RAX)
 l=self.src(args[0],RCX)
 }
 let ir=self.src(args[1],RAX)
+var rd=0
 self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(l,8))
 self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(ir),TArg.TaMem(l,8)])
 self.a.lea(RDX,x64.mem_base(ir,n))
@@ -6948,13 +7068,24 @@ let at=x64.mem_indexed(l,ir,size,off)
 if packed or wide{
 // One 16-byte move.
 if store{
+var sr=0
+if not(packed and types.lane_float(lane))and not self.a.arm and not self.a.rv{
+// The vector is stored from the register it is in.
+sr=self.xmm_of(args[2])
+}
+if sr<=0{
+sr=0
 self.vload(0,args[2])
+}
 if packed and types.lane_float(lane){
 self.canon_nan(lane)
 }
-self.a.movdqu_store(at,0)
+self.a.movdqu_store(at,sr)
 }else{
-self.a.movdqu_load(0,at)
+if not self.a.arm and not self.a.rv{
+rd=self.vdst(v)
+}
+self.a.movdqu_load(rd,at)
 }
 }else if not self.a.arm and not self.a.rv{
 self.vlist_x64(lane,store,ir,l,args)
@@ -7001,7 +7132,7 @@ self.a.movdqu_load(0,base)
 if store{
 self.store(v,l)
 }else{
-self.vstore(v,0)
+self.vstore(v,rd)
 }
 }
 // The conversions of `vlist` on x86-64: a list of floats holds doubles, a list of 32-bit integers sign-extended words.

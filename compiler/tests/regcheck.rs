@@ -136,3 +136,18 @@ fn the_checker_changes_no_code() {
     assert_eq!(a, std::fs::read(&enved).unwrap(), "the environment variable changed the program");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The hulls of a function with loops (9.421: from the loops and not from sets, `live.sq`) are the old ones: the checker makes the intervals both ways and compares
+/// them, and the program, whose loops are of the shapes that matter (a value read only after a loop or only in an inner one, `break`, `continue`, an early
+/// `return`), prints what the interpreter does.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn loop_shapes_have_the_old_intervals_and_the_interpreters_answers() {
+    let src = include_str!("lib/loop_live.sq");
+    let want = common::interp(src).unwrap_or_else(|e| panic!("the interpreter trapped: {e}"));
+    let exe = common::build_exe("loop-live", src, &["--verify-regs"]).unwrap_or_else(|e| panic!("{e}"));
+    let out = common::run_exe(&exe, &[]);
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), want);
+}

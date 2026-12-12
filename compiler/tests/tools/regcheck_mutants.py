@@ -57,7 +57,7 @@ MUTANTS = [
     ("m16", "the operands an allocating instruction reads after its call die at the call", "alloc",
      [("codegen.sq", "let after=if inst_call_inside(cx,f,i){1}else{0}", "let after=if inst_call_inside(cx,f,i){0}else{0}")]),
     ("m17", "a result takes the register of an operand that is still live", "alloc",
-     [("codegen.sq", "if k<0 and active[j].1==u and active[j].0==iv.start{", "if k<0 and active[j].1==u and active[j].0>=iv.start{")]),
+     [("codegen.sq", "if k<0 and active[j].1==u and active[j].0==iv.start{\nk=j\n}\n}\nif k>=0{\nmatch active[k].2{\nLocReg(r)=>{", "if k<0 and active[j].1==u and active[j].0>=iv.start{\nk=j\n}\n}\nif k>=0{\nmatch active[k].2{\nLocReg(r)=>{")]),
     ("m18", "a vector that lives in the frame gets one slot, not two", "alloc",
      [("codegen.sq", "let n=if iv.wide{2}else{1}", "let n=1")]),
     ("m19", "a cycle of moves is broken through r10, which holds the cached element", "alloc",
@@ -68,6 +68,14 @@ MUTANTS = [
      [("codegen.sq", "LocReg(r)=>ok_=not iv.is_float and(not iv.crosses_call or callee.contains(r))", "LocReg(r)=>ok_=not iv.is_float")]),
     ("m24", "a float that lives across a call may take an xmm register", "alloc",
      [("codegen.sq", "if not iv.crosses_call{\nmatch free_f.pop(){", "if true{\nmatch free_f.pop(){")]),
+    ("m26", "the result of a float subtraction may take the register of its second operand (9.422)", "alloc",
+     [("codegen.sq", "op==sir.SBin.Div){\nreuse[v].push(Hint.HReuse(x))\n}", "op==sir.SBin.Div){\nreuse[v].push(Hint.HReuse(y))\n}")]),
+    ("m27", "a float that lives across a call may take the register of its operand or of a block parameter (9.422)", "alloc",
+     [("codegen.sq", "if iv.is_float and not iv.crosses_call{\n// 9.422", "if iv.is_float{\n// 9.422")]),
+    ("m28", "the result of a vector operation may take the register of its second operand (9.422)", "alloc",
+     [("codegen.sq", "is_some(){\nreuse[v].push(Hint.HReuse(args[0]))", "is_some(){\nreuse[v].push(Hint.HReuse(args[1]))")]),
+    ("m29", "a float block parameter takes the register of its argument although another value holds it (the hint ignores that the register is taken)", "alloc",
+     [("codegen.sq", "let k=free_index(free_f,x)\nif k>=0 and x<16{\nlet _gone=free_f.remove(k)\ngot=some(Loc.LocXmm(x))", "let k=free_index(free_f,x)\nif x<16{\nif k>=0{\nlet _gone=free_f.remove(k)\n}\ngot=some(Loc.LocXmm(x))")]),
     ("m25", "the entry block's last parameter is not moved from its argument register (emitted code)", "emitter",
      [("codegen.sq", "some(src)=>moves.push((self.loc[params[i]],src,self.mv(params[i])))", "some(src)=>{\nif i+1<params.len(){\nmoves.push((self.loc[params[i]],src,self.mv(params[i])))\n}\n}")]),
     ("m20", "an out-of-line call path does not save its last register (emitted code)", "emitter",
@@ -83,6 +91,7 @@ PROBES = [
     ("simd", ["build", "ROOT/compiler/tests/lib/simd.sq", "--verify-regs"]),
     ("simd_big_frame", ["build", "ROOT/compiler/tests/lib/simd_big_frame.sq", "--verify-regs"]),
     ("float_regs", ["build", "ROOT/compiler/tests/lib/float_regs.sq", "--verify-regs"]),
+    ("vector_regs", ["build", "ROOT/compiler/tests/lib/vector_regs.sq", "--verify-regs"]),
 ]
 
 

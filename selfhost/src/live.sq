@@ -7,6 +7,107 @@ const WORD=62
 fn bits_minus(a:Int,k:Int)->Int{
 a-(a&k)
 }
+// How far loops stretch the hull of each value (9.421): a value that is live into the header of a loop (defined before it, with a read that the header
+// reaches going forward: in the loop, or after it) is live in every block of that loop, so its hull reaches the end of the last block of the loop; the hull
+// of every other value is from its definition to its last read, since a value is live from its definition, which dominates every read, to its reads. A
+// retreating edge matters to a value only through the header it goes to, and a path from a header to a read never needs a back edge (the header of the
+// loop that the back edge closes is on it already, or the read is in a loop that contains this one and is then looked at itself). `uses_v[k]` is read
+// in block `uses_b[k]`. The answer is, per value, the stop that the loops give (-1: none), or none when the method does not apply: a loop whose header does
+// not dominate its latch (a retreating edge that is not a back edge: the natural loop found backwards from the latches reaches the entry block), or
+// more work than the sets cost (one search of the blocks and the reads for each loop); the caller then solves the sets.
+fn loop_stops(f:sir.Func,order:List[Int],idx:List[Int],def_blk:List[Int],pos_end:List[Int],uses_v:List[Int],uses_b:List[Int])->Opt[List[Int]]{
+let nb=f.blocks.len()
+var succs:List[List[Int]]=[]
+var preds:List[List[Int]]=[]
+var latches:List[List[Int]]=[]
+var mark:List[Int]=[]
+var seen:List[Int]=[]
+for _b in 0..nb{
+succs.push([])
+preds.push([])
+latches.push([])
+mark.push(-1)
+seen.push(-1)
+}
+var loops=0
+for b in order{
+let ss=sir.term_successors(f.blocks[b].term.unwrap_or(sir.Term.TUnreachable))
+for t in ss{
+preds[t].push(b)
+if idx[t]<=idx[b]{
+if latches[t].is_empty(){
+loops+=1
+}
+latches[t].push(b)
+}
+}
+succs.set(b,ss)
+}
+// One search of the blocks and of the reads for each loop: more than the sets cost, then the sets.
+if loops*(order.len()+uses_v.len())>8000000{
+return none
+}
+var stops:List[Int]=[]
+for _v in 0..f.values.len(){
+stops.push(-1)
+}
+var id=0
+for h in order{
+if latches[h].is_empty(){
+continue
+}
+// The natural loop of `h`: the blocks that reach a latch without passing `h`; its last block in `order` ends the hull of what is live around it.
+var last=idx[h]
+mark.set(h,id)
+var work:List[Int]=[]
+for l in latches[h]{
+if mark[l]!=id{
+mark.set(l,id)
+work.push(l)
+if idx[l]>last{
+last=idx[l]
+}
+}
+}
+while not work.is_empty(){
+let x=work.pop().unwrap_or(0)
+for p in preds[x]{
+if mark[p]!=id{
+mark.set(p,id)
+work.push(p)
+if idx[p]>last{
+last=idx[p]
+}
+}
+}
+}
+// The entry block is in the loop of a header that is not the entry: the header does not dominate its latch.
+if h!=order[0] and mark[order[0]]==id{
+return none
+}
+let stop=pos_end[order[last]]
+// The blocks `h` reaches going forward (the edges that are not retreating).
+seen.set(h,id)
+work.push(h)
+while not work.is_empty(){
+let x=work.pop().unwrap_or(0)
+for t in succs[x]{
+if idx[t]>idx[x] and seen[t]!=id{
+seen.set(t,id)
+work.push(t)
+}
+}
+}
+for k in 0..uses_v.len(){
+let v=uses_v[k]
+if seen[uses_b[k]]==id and idx[def_blk[v]]<idx[h] and stop>stops[v]{
+stops.set(v,stop)
+}
+}
+id+=1
+}
+some(stops)
+}
 // The positions of a function, its values and the hull of each of them. A block of `order` takes two positions for its parameters, two for each
 // instruction and two for its end; `start_of[v]` and `stop_of[v]` are the first and the last position where `v` is live (`def_pos[v]` is -1 for a
 // value that is not in a block of `order`), `calls` the positions of the instructions that `is_call` names.
@@ -74,6 +175,10 @@ back=true
 var last_use:List[Int]=[]
 var def_blk:List[Int]=[]
 var global:List[Bool]=[]
+// With a back edge: the (value, block) pairs of the reads, and whether some read comes before the definition (then the sets are solved).
+var uses_v:List[Int]=[]
+var uses_b:List[Int]=[]
+var odd=false
 for _v in 0..nv{
 last_use.push(-1)
 def_blk.push(-1)
@@ -100,6 +205,13 @@ last_use.set(u,at)
 if def_blk[u]!=b or def_pos[u]>=def_pos[v]{
 global.set(u,true)
 }
+if back{
+uses_v.push(u)
+uses_b.push(b)
+if def_blk[u]<0 or idx[def_blk[u]]>idx[b]or(def_blk[u]==b and def_pos[u]>=def_pos[v]){
+odd=true
+}
+}
 }
 // The operands of an element that is made where it is put (`rc.flat_fusions`) are read here.
 match extra.get(v){
@@ -110,6 +222,13 @@ last_use.set(u,def_pos[v])
 }
 if def_blk[u]!=b or def_pos[u]>=def_pos[v]{
 global.set(u,true)
+}
+if back{
+uses_v.push(u)
+uses_b.push(b)
+if def_blk[u]<0 or idx[def_blk[u]]>idx[b]or(def_blk[u]==b and def_pos[u]>=def_pos[v]){
+odd=true
+}
 }
 }
 }
@@ -127,14 +246,27 @@ last_use.set(u,pos_end[b])
 if def_blk[u]!=b or def_pos[u]>=pos_end[b]{
 global.set(u,true)
 }
+if back{
+uses_v.push(u)
+uses_b.push(b)
+if def_blk[u]<0 or idx[def_blk[u]]>idx[b]{
+odd=true
 }
 }
+}
+}
+// With a back edge, the hulls come from the loops when the function is one the method covers (`loop_stops`), else from the sets below.
+var stretch:Opt[List[Int]]=none
+if back and not odd{
+stretch=loop_stops(f,order,idx,def_blk,pos_end,uses_v,uses_b)
+}
+let solve=back and stretch.is_none()
 // Only a value that some block reads before it defines it can be live into a block; the sets are over those values alone (a value that is
 // defined and read in one block is live from its definition to its last read and nowhere else), numbered from 0.
 var gid:List[Int]=[]
 var gval:List[Int]=[]
 for v in 0..nv{
-if back and global[v] and def_blk[v]>=0{
+if solve and global[v] and def_blk[v]>=0{
 gid.push(gval.len())
 gval.push(v)
 }else{
@@ -149,7 +281,7 @@ for _k in 0..nb*nws{
 gens.push(0)
 kills.push(0)
 }
-if back{
+if solve{
 for b in order{
 let base=b*nws
 for v in f.blocks[b].params{
@@ -224,6 +356,16 @@ var stop_of:List[Int]=[]
 for v in 0..nv{
 start_of.push(def_pos[v])
 stop_of.push(if last_use[v]>def_pos[v]{last_use[v]}else{def_pos[v]})
+}
+match stretch{
+some(ls)=>{
+for v in 0..nv{
+if ls[v]>stop_of[v]{
+stop_of.set(v,ls[v])
+}
+}
+}
+none=>{}
 }
 // The positions grow along `order`, so the least start is that of the first block (in `order`) a value is live into and the greatest stop is that
 // of the last block it is live out of: each value is looked at once, in the block where it first (last) shows in the set, and the words that show
