@@ -5,7 +5,7 @@
 // ready tasks run in the order they became ready, on ONE thread, in the fixed order of the interpreter, on every
 // target. Only the data-parallel helpers (`par_map`, `par_filter`, `par_reduce`) use more threads (one per
 // processor, started when one of them first runs), and a program that asks for them (`task.pool(n)`,
-// `SIQ_THREADS=n`) runs every task on a pool of `n` threads. `SIQ_THREADS=1` means no threads at all.
+// `SIQ_THREADS=n`) runs every task on a pool of `n` threads. `SIQ_THREADS=1` means no threads at all (a `spawn_thread` job keeps the thread of its own).
 //
 // Tasks are stackless. The compiler turns every function that may wait into a
 // state machine whose frame holds what it needs across the wait (`docs/design.md`,
@@ -517,6 +517,53 @@ return
 let late=sim.draw(ms/2+1)
 task.sys_wait_until(task.sys_now()+(ms+if late>0{late}else{0})*1000000)
 task.sys_suspend()
+}
+// ---------------------------------------------------------------- a job on a thread of its own
+/// A job running on a thread of its own (`task.spawn_thread`): the caller goes on, and asks `poll` (never waits) or `join` (waits) for the
+/// result. Copies are handles to the same job; the result is given once.
+pub struct Thread[T]{
+priv h:Int
+priv done:Atomic[Int]
+priv taken:Atomic[Int]
+}
+/// Starts `f` on a new thread of the operating system and returns at once: for work that must not stall a frame (a loop that draws, a server
+/// loop). What `f` captures must be `Send`, as for `s.spawn`; `f` cannot wait (no `!async`), and a trap in it ends the program as in every
+/// task. Jobs on several threads run on several cores. The thread is made now and ends with `f`: a handle that is never polled to the end
+/// or joined keeps its thread slot (there are at most 64 threads, the pool's included). In the interpreter (`siq run`, `siq test`, `--sim`), on
+/// `wasm` and `freestanding`, where there are no threads, `f` runs at once, to its end, inside this call: `poll` then finds the result.
+pub fn spawn_thread[T:Send,e](f:||->T!e)->task.Thread[T]!e{
+let done:Atomic[Int]=Atomic.new(0)
+let flag=done
+let h=task.sys_thread(own|_t|{
+let r=f()
+flag.store(1)
+r
+})
+task.Thread{h:h,done:done,taken:Atomic.new(0)}
+}
+impl[T]task.Thread[T]{
+/// The result when the job is done, `none` while it runs: never waits. The result is given once (a second `poll` or `join` of the job, from any
+/// copy of the handle, stops the program).
+pub fn poll(self)->Opt[T]{
+if self.done.load()==0{
+return none
+}
+some(self.take())
+}
+/// Waits for the job and returns its result: stops this thread (not the other tasks of a pool) until it is done. Once, like `poll`.
+pub fn join(self)->T{
+self.take()
+}
+/// Whether the job is done (its result not taken yet): never waits.
+pub fn is_done(self)->Bool{
+self.done.load()!=0 and self.taken.load()==0
+}
+fn take(self)->T{
+if not self.taken.compare_exchange(0,1){
+panic("thread: the result was taken already")
+}
+task.sys_thread_join(self.h)
+}
 }
 // ---------------------------------------------------------------- the scheduler
 /// One step of a suspended computation: its result, or the computation that is left (`Again`:

@@ -155,6 +155,7 @@ The claim of the language is that the same input gives the same bytes on every b
 | 20 | `--sim` seeds twice, with `SIQ_THREADS=7`, `--no-opt`, from another directory | `sim_trace` | same, with the timing masked | stable |
 | 21 | `--sim` of a built program | none | `sim.active()` is false: nothing is simulated | by design |
 | 22 | AArch64, RISC-V, macOS | none | not run for this table | not testable here |
+| 23 | `task.spawn_thread` jobs: results by `join` and by `poll`, an `Atomic` and a `Shared` the jobs share, a `Str` list result; the same under `--sim` (the job runs at the call, its draws are the seed's) | `spawn_thread`, `spawn_thread_sim` | same everywhere and at every thread count: native runs the jobs on real threads, the interpreter and wasm at the call | stable |
 
 A finding of the first run: tasks that `task.sleep` for times 1 ms apart wake in an order that follows the real clock, and on a loaded machine the interpreter gave two orders for one program (`tasks_channels.sq` as the probe had it). The corpus program sleeps 30 ms apart; the sleeps of a real program are a source of order like any wall clock (under `--sim` the clock is virtual and the order is the seed's).
 
