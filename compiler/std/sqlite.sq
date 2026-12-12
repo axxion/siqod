@@ -218,6 +218,8 @@ order:List[Int]
 head:Int
 cap:Int
 reads:Int
+// The rows given to a callback by `scan_each` so far.
+given:Int
 }
 // A token of CREATE text: kind 0 word, 1 quoted name, 2 string, 3 number, 4 punctuation.
 struct Tok{
@@ -1029,13 +1031,14 @@ st.pages=0
 st.done=false
 st.rows=[]
 st.keys=[]
+st.given=0
 }
 // The source of a database in memory: never called (`fetch` does not ask for a page of a database that holds its bytes).
 fn no_src(pno:Int)->Res[Bytes,sqlite.Err]{
 err(sqlite.corrupt("page {pno} asked of a source that has none"))
 }
 fn new_scan(limit:Int)->sqlite.Scan{
-sqlite.Scan{pages:0,limit:limit,done:false,rows:[],keys:[],cache:Map.new(),order:[],head:0,cap:0,reads:0}
+sqlite.Scan{pages:0,limit:limit,done:false,rows:[],keys:[],cache:Map.new(),order:[],head:0,cap:0,reads:0,given:0}
 }
 fn text_value(v:sqlite.Value)->Str{
 match v{
@@ -1263,6 +1266,73 @@ self.walk_table(pg.right,depth+1,mut st,src)?
 }
 ok(())
 }
+// The rows of a table b-tree in order, each given to `each` when it has been read and then forgotten: `each` answers whether to go on (`false` stops the walk).
+fn walk_table_each[e,g](self,t:sqlite.Table,gen:List[(Int,sqlite.Ex)],pno:Int,depth:Int,mut st:sqlite.Scan,src:|Int|->Res[Bytes,sqlite.Err] !e,each:|Int,List[sqlite.Value]|->Bool !g)->Res[(),sqlite.Err] !e !g{
+if depth>20{
+return err(sqlite.corrupt("a b-tree is deeper than 20 levels"))
+}
+self.touch(mut st)?
+let pg=self.load(pno,true,mut st,src)?
+if pg.kind==13{
+for i in 0..pg.ncell{
+let c=self.cell(pg,i,mut st,src)?
+let rec=self.decode(c.payload)?
+let row=self.shape(t,c.rowid,rec,gen)?
+st.given+=1
+if not each(c.rowid,row){
+st.done=true
+return ok(())
+}
+}
+}else{
+for i in 0..pg.ncell{
+let c=self.cell(pg,i,mut st,src)?
+self.walk_table_each(t,gen,c.child,depth+1,mut st,src,each)?
+if st.done{
+return ok(())
+}
+}
+self.walk_table_each(t,gen,pg.right,depth+1,mut st,src,each)?
+}
+ok(())
+}
+// The same for a table WITHOUT ROWID (an index b-tree whose entries are the rows): the entry of an interior cell comes after the rows of its child.
+fn walk_index_each[e,g](self,t:sqlite.Table,gen:List[(Int,sqlite.Ex)],pno:Int,depth:Int,mut st:sqlite.Scan,src:|Int|->Res[Bytes,sqlite.Err] !e,each:|Int,List[sqlite.Value]|->Bool !g)->Res[(),sqlite.Err] !e !g{
+if depth>20{
+return err(sqlite.corrupt("a b-tree is deeper than 20 levels"))
+}
+self.touch(mut st)?
+let pg=self.load(pno,false,mut st,src)?
+if pg.kind==10{
+for i in 0..pg.ncell{
+let c=self.cell(pg,i,mut st,src)?
+let rec=self.decode(c.payload)?
+let row=self.shape(t,0,rec,gen)?
+st.given+=1
+if not each(0,row){
+st.done=true
+return ok(())
+}
+}
+}else{
+for i in 0..pg.ncell{
+let c=self.cell(pg,i,mut st,src)?
+let rec=self.decode(c.payload)?
+self.walk_index_each(t,gen,c.child,depth+1,mut st,src,each)?
+if st.done{
+return ok(())
+}
+let row=self.shape(t,0,rec,gen)?
+st.given+=1
+if not each(0,row){
+st.done=true
+return ok(())
+}
+}
+self.walk_index_each(t,gen,pg.right,depth+1,mut st,src,each)?
+}
+ok(())
+}
 fn cmp_val(self,a:sqlite.Value,b:sqlite.Value)->Int{
 if self.enc!=1{
 match a{
@@ -1473,6 +1543,31 @@ ok(out)
 pub fn scan(self,name:Str)->Res[List[List[sqlite.Value]],sqlite.Err]{
 let rows=self.scan_with_rowid(name)?
 ok(rows.map(|r|r.1))
+}
+/// Every row of a table in the order of `scan_with_rowid`, given one at a time to `each(rowid, values)`, which answers whether to go on (`false` ends the scan early, and that is not
+/// an error). Nothing is collected: the call holds a row and the pages of the walk. Answers how many rows `each` was given. A table WITHOUT ROWID gives the rowid 0.
+pub fn scan_each_with_rowid[g](self,name:Str,each:|Int,List[sqlite.Value]|->Bool !g)->Res[Int,sqlite.Err] !g{
+var st=sqlite.new_scan(self.page_count+1)
+self.scan_each_via(name,mut st,sqlite.no_src,each)
+}
+/// `scan_each_with_rowid` without the rowid: `each(values)`.
+pub fn scan_each[g](self,name:Str,each:|List[sqlite.Value]|->Bool !g)->Res[Int,sqlite.Err] !g{
+self.scan_each_with_rowid(name,|_rid,row|each(row))
+}
+// The same for any source of pages (see `fetch`).
+fn scan_each_via[e,g](self,name:Str,mut st:sqlite.Scan,src:|Int|->Res[Bytes,sqlite.Err] !e,each:|Int,List[sqlite.Value]|->Bool !g)->Res[Int,sqlite.Err] !e !g{
+sqlite.rescan(mut st)
+let t=self.lookup_table(name)?
+if t.is_virtual or t.root==0{
+return err(sqlite.Err.Unsupported("`{name}` is a virtual table"))
+}
+let gen=self.gen_exprs(t)?
+if t.without_rowid{
+self.walk_index_each(t,gen,t.root,0,mut st,src,each)?
+}else{
+self.walk_table_each(t,gen,t.root,0,mut st,src,each)?
+}
+ok(st.given)
 }
 /// The row of a table with this rowid, or `none`. A table WITHOUT ROWID has none: use `lookup_key`.
 pub fn lookup(self,name:Str,rowid:Int)->Res[Opt[List[sqlite.Value]],sqlite.Err]{
@@ -1990,6 +2085,18 @@ self.db.scan_via(name,mut self.st,|pno|sqlite.fread(f,ps,pno))
 pub fn scan(mut self,name:Str)->Res[List[List[sqlite.Value]],sqlite.Err]!fs{
 let rows=self.scan_with_rowid(name)?
 ok(rows.map(|r|r.1))
+}
+/// `Db.scan_each_with_rowid` over the file: the rows of a table are given one at a time to `each(rowid, values)` (it answers whether to go on) as the pages are read, so the memory of
+/// a scan is the page cache (`cache_pages` pages) and a row, not the table: a database larger than memory can be walked from end to end. Answers how many rows `each` was given. `each`
+/// may do anything its effect allows; it must not read this `FileDb` (it is borrowed by the scan).
+pub fn scan_each_with_rowid[g](mut self,name:Str,each:|Int,List[sqlite.Value]|->Bool !g)->Res[Int,sqlite.Err]!fs!g{
+let f=self.file
+let ps=self.db.page_size
+self.db.scan_each_via(name,mut self.st,|pno|sqlite.fread(f,ps,pno),each)
+}
+/// `scan_each_with_rowid` without the rowid: `each(values)`.
+pub fn scan_each[g](mut self,name:Str,each:|List[sqlite.Value]|->Bool !g)->Res[Int,sqlite.Err]!fs!g{
+self.scan_each_with_rowid(name,|_rid,row|each(row))
 }
 /// `Db.lookup` over the file: the pages from the root to the leaf, and the overflow pages of the row.
 pub fn lookup(mut self,name:Str,rowid:Int)->Res[Opt[List[sqlite.Value]],sqlite.Err]!fs{

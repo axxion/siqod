@@ -660,6 +660,11 @@ fn a_database_larger_than_the_cache_is_searched_by_reading_the_pages_it_needs() 
     assert!(reads < 600, "a range of {entries} entries read {reads} pages: {text}");
     let text = run("file-scan");
     assert!(text.contains(&format!("scan: {rows} rows, 0 wrong")), "{text}");
+    // the same walk without the list of rows (`scan_each`): every row checked as it comes, the pages it keeps are the cache (9.237)
+    let text = run("file-scan-each");
+    assert!(text.contains(&format!("scan_each: {rows} rows, 0 wrong")), "{text}");
+    let cached = number(&text, " pages cached");
+    assert!(cached > 1000 && cached <= 2048, "the cache holds at most its 2048 pages: {text}");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&pkg);
 }

@@ -4,7 +4,26 @@ The rest of `std.sqlite`: a database that stays in its file, the pager, and the 
 
 ## A database in its file: `open_file`
 
-`sqlite.open(path)` and `from_bytes` hold the whole file, so a database larger than memory cannot be opened. `sqlite.open_file(path)` (or `open_file_with(path, cache_pages)`, `!fs`) reads page 1 and the schema, keeps the file open and answers `FileDb`, whose `mut self` methods `scan`, `scan_with_rowid`, `lookup`, `lookup_key`, `index_range`, `index_rows` are those of `Db` with the same results and the same errors, reading only the pages a walk needs through a cache of the most recent pages (8 MiB, or `cache_pages`; the oldest goes first). `f.db` is the `Db` (header fields, `tables`, `indexes`) with no page in it; `page_reads()` and `cached_pages()` count; `close()`. The same checks as `open` (a hot journal is `HotJournal`, a committed log is `Wal`). Real files need a native build (the interpreter has no open files), but `open_file` works over `fs.memory()` on both. `sqlite.sql` reads a `Db` in memory, not a `FileDb`. A 310 MiB database: 2,000 lookups and an index range with its rows run in under 25 MiB; `scan` still builds the whole result list, so its memory is the result's.
+`sqlite.open(path)` and `from_bytes` hold the whole file, so a database larger than memory cannot be opened. `sqlite.open_file(path)` (or `open_file_with(path, cache_pages)`, `!fs`) reads page 1 and the schema, keeps the file open and answers `FileDb`, whose `mut self` methods `scan`, `scan_with_rowid`, `lookup`, `lookup_key`, `index_range`, `index_rows` are those of `Db` with the same results and the same errors, reading only the pages a walk needs through a cache of the most recent pages (8 MiB, or `cache_pages`; the oldest goes first). `f.db` is the `Db` (header fields, `tables`, `indexes`) with no page in it; `page_reads()` and `cached_pages()` count; `close()`. The same checks as `open` (a hot journal is `HotJournal`, a committed log is `Wal`). Real files need a native build (the interpreter has no open files), but `open_file` works over `fs.memory()` on both. `sqlite.sql` reads a `Db` in memory, not a `FileDb`. A 310 MiB database: 2,000 lookups and an index range with its rows run in under 25 MiB; `scan` builds the whole result list (1.3 GiB for a 310 MiB file); `scan_each` does not:
+
+```siqod
+use std.sqlite
+
+fn total(path: Str) -> Res[Int, sqlite.Err] {
+    var f = sqlite.open_file(path)?
+    var sum = 0
+    let n = f.scan_each("t", |row| {   // or scan_each_with_rowid("t", |rowid, row| ...)
+        match row[1] {
+            Int(v) => { sum += v }
+            _ => {}
+        }
+        true                           // false stops the scan (not an error)
+    })?                                // n: the rows given; Db has scan_each too, and it is pure
+    ok(sum + n)
+}
+```
+
+`each` is called once per row in b-tree order and the row is forgotten after it, so the memory of a scan is the page cache (default 8 MiB) and one row: all 1,250,000 rows of the 310 MiB file in 20 MiB peak (the list form: 1,300 MiB), 75,190 page reads. `each` may use any effect its type has (`[g]` effect variable) but must not touch the `FileDb`.
 
 Design: the reader is one code for both. Its page functions take the source of pages as a closure `|Int| -> Res[Bytes, sqlite.Err] !e` (an effect variable), so for `from_bytes` the source is never called and the reader is pure, and for a file it is `!fs`. The cache lives in the scan state; `FileDb` owns it and the file.
 
