@@ -591,12 +591,13 @@ priv seed:Int
 priv faults:Int
 priv rate:Int
 priv gate:Bool
+priv sector:Int
 priv base:Map[Str,Bytes]
 priv dirs0:List[Str]
 priv ops:List[fs.Op]
 }
 fn no_loss()->fs.PowerLoss{
-fs.PowerLoss{on:false,seed:0,faults:0,rate:0,gate:false,base:Map.new(),dirs0:[],ops:[]}
+fs.PowerLoss{on:false,seed:0,faults:0,rate:0,gate:false,sector:512,base:Map.new(),dirs0:[],ops:[]}
 }
 impl fs.Memory{
 /// This file system with the disk of a machine that can lose power: every write, truncation, `sync`, rename, removal and `sync_dir` is recorded, the
@@ -605,7 +606,7 @@ impl fs.Memory{
 pub fn with_power_loss(self)->fs.Memory{
 var m=self
 let s=sim.draw(2147483647)
-m.pl=fs.PowerLoss{on:true,seed:if s<0{0}else{s},faults:self.pl.faults,rate:self.pl.rate,gate:false,base:self.files,dirs0:self.dirs,ops:[]}
+m.pl=fs.PowerLoss{on:true,seed:if s<0{0}else{s},faults:self.pl.faults,rate:self.pl.rate,gate:false,sector:self.pl.sector,base:self.files,dirs0:self.dirs,ops:[]}
 m
 }
 /// This file system with faults on its open files, which draw from the seed of `--sim` (never without it): `kinds` adds 1 (a `write_at` fails and
@@ -616,6 +617,14 @@ pub fn with_faults(self,kinds:Int)->fs.Memory{
 var m=self
 m.pl.faults=kinds
 m.pl.rate=if sim.active(){3+sim.pick(30)}else{0}
+m
+}
+/// This file system with a device sector of `bytes` (a power of two from 512; 512 is the default and changes nothing): a write that is not yet synced when the power fails may, one time in four, leave
+/// the other bytes of the sectors it touches as zeros or as one garbage byte value (a drive that rewrites a whole sector for a small write and loses it): what a journal that covers only the
+/// pages it changes does not survive (`siq topic sqlite`).
+pub fn with_sector(self,bytes:Int)->fs.Memory{
+var m=self
+m.pl.sector=if bytes<512 or(bytes&(bytes-1))!=0{512}else{bytes}
 m
 }
 /// The rate chosen by `with_faults`: one call in so many fails (0: none).
@@ -701,7 +710,9 @@ name.byte_slice(0,name.byte_len()-cut[cut.len()-1].byte_len()-1)
 }
 }
 // The next number of the generator the cuts draw from (31 bits).
-fn mix(s:Int)->Int{
+fn mix(s0:Int)->Int{
+// (an input past 8e9 would overflow the product: such a one is taken modulo 2^31; smaller ones are as they were)
+let s=if s0>8000000000{s0&2147483647}else{s0}
 var x=(s*1103515245+12345)&2147483647
 x=x^(x>>11)
 (x*1664525+1013904223)&2147483647
@@ -726,7 +737,7 @@ out
 }
 // One recorded operation on the bytes of a file. `r` is the generator when the cut tears (-1: whole). A write cut at sectors keeps the sectors that a coin says; the
 // bytes a larger file gets that nothing wrote are zeros or garbage by a coin. Gives the new bytes and the generator.
-fn apply_op(bytes:Bytes,op:fs.Op,r0:Int)->(Bytes,Int){
+fn apply_op(bytes:Bytes,op:fs.Op,r0:Int,sector:Int)->(Bytes,Int){
 var r=r0
 if op.kind==fs.OP_TRUNC{
 if op.off<=bytes.len(){
@@ -761,6 +772,24 @@ if not torn{
 if op.data.len()>0{
 out.copy_from(op.off,op.data.to_buf(),0,op.data.len())
 }
+// A device sector larger than 512 bytes: the write may take the rest of its sectors with it.
+if sector>fs.SECTOR and r>=0 and op.data.len()>0{
+r=fs.mix(r)
+if((r>>12)&3)==0{
+r=fs.mix(r)
+let junk=if fs.coin(r){(r>>4)&255}else{0}
+let lo=(op.off/sector)*sector
+var hi=((end+sector-1)/sector)*sector
+if hi>size{
+hi=size
+}
+for i in lo..hi{
+if i<op.off or i>=end{
+out[i]=junk.to[U8]()
+}
+}
+}
+}
 return(out.to_bytes(),r)
 }
 var s=op.off/fs.SECTOR
@@ -779,7 +808,7 @@ s+=1
 fn apply_all(bytes:Bytes,ops:List[fs.Op],idx:List[Int])->Bytes{
 var cur=bytes
 for i in idx{
-cur=fs.apply_op(cur,ops[i],-1).0
+cur=fs.apply_op(cur,ops[i],-1,512).0
 }
 cur
 }
@@ -904,7 +933,7 @@ var bytes=dur.get_or(id,Bytes.of([]))
 for oi in pend.get_or(id,[]){
 r=fs.mix(r)
 if fs.coin(r){
-let res=fs.apply_op(bytes,ops[oi],r)
+let res=fs.apply_op(bytes,ops[oi],r,pl.sector)
 bytes=res.0
 r=res.1
 }

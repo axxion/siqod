@@ -5842,3 +5842,484 @@ pub fn sql_indexes(db:sqlite.Db,text:Str)->Res[List[Str],sqlite.Err]{
 let(sel,_n)=sqlite.sql_parse(text)?
 ok(sqlite.plan_indexes(sqlite.plan_select(db,sel,[],[],sqlite.Env{params:[],steps:Shared.new(sqlite.SQL_STEPS)})?))
 }
+// ====================================================================================================
+// The pager and the rollback journal (9.235): transactions of whole pages over a database file, DELETE mode, one process.
+// ====================================================================================================
+// A database file opened for writing: pages are read from the file, changed pages wait in `dirty` until `commit`, which journals the pages it is about to change
+// (file format 3 and the atomic commit page), makes the journal durable, changes the database, makes that durable and deletes the journal. After any failed
+// call that touched the disk every later call of the pager answers `Io` (a failed `sync` may have lost the data and a second `sync` may say ok): open the database again,
+// which rolls a hot journal back.
+/// What the pager has: the file, the page size, the pages of the transaction in progress and whether the pager is dead.
+pub struct Pager{
+priv path:Str
+priv db:fs.File
+priv page_size:Int
+priv count:Int
+priv base:Int
+priv dirty:Map[Int,Bytes]
+priv active:Bool
+priv failed:Str
+priv sector:Int
+priv mutant:Int
+priv stamp:Bool
+priv serial:Int
+}
+fn pager_io(e:fs.Err)->sqlite.Err{
+sqlite.Err.Io(e.text())
+}
+fn pager_dir(path:Str)->Str{
+let cut=path.split("/")
+if cut.len()<=1{
+return"."
+}
+let d=path.byte_slice(0,path.byte_len()-cut[cut.len()-1].byte_len()-1)
+if d==""{"/"}else{d}
+}
+fn pager_zeros(n:Int)->Bytes{
+let b:Buf[U8]=Buf.new(n)
+b.to_bytes()
+}
+fn put32(v:Int)->Bytes{
+Bytes.of([(v>>24)&255,(v>>16)&255,(v>>8)&255,v&255])
+}
+// The checksum of a journal page (file format 3.2): the nonce of the header plus the bytes at `page_size - 200`, `- 400`, and so on while above 0.
+fn page_sum(ps:Int,nonce:Int,data:Bytes)->Int{
+var c=nonce
+var i=ps-200
+while i>0{
+c+=data[i]
+i-=200
+}
+c&4294967295
+}
+fn has_magic(b:Bytes)->Bool{
+if b.len()<100{
+return false
+}
+let want="SQLite format 3".to_bytes()
+for i in 0..15{
+if b[i]!=want[i]{
+return false
+}
+}
+b[15]==0
+}
+/// `page1` (the first page of a database) with the three numbers a write transaction changes (file format 1.3): the change counter at 24 and the version-valid-for number
+/// at 92 are set to `counter`, the size in pages at 28 to `count`. A page that does not begin with the SQLite header is given back as it is.
+pub fn stamp_header(page1:Bytes,count:Int,counter:Int)->Bytes{
+if not sqlite.has_magic(page1){
+return page1
+}
+var out=page1.to_buf()
+let c=sqlite.put32(counter&4294967295)
+let n=sqlite.put32(count)
+for i in 0..4{
+out[24+i]=c[i].to[U8]()
+out[92+i]=c[i].to[U8]()
+out[28+i]=n[i].to[U8]()
+}
+out.to_bytes()
+}
+/// Opens the database file at `path` for writing (made when it is not there) and rolls a hot journal back first. `page_size` 0 reads it from the header of a file
+/// that has one. The pager takes no lock of its own beyond the journal: see the topic `sqlite`.
+pub fn pager_open(path:Str,page_size:Int)->Res[sqlite.Pager,sqlite.Err]!fs{
+if page_size!=0 and(page_size<512 or page_size>65536 or(page_size&(page_size-1))!=0){
+return err(sqlite.Err.BadArgument("the page size {page_size} is not a power of two from 512 to 65536"))
+}
+let rw=fs.OpenOptions{read:true,write:true,append:false,create:true,truncate:false,create_new:false}
+let db=fs.open_with(path,rw).map_err(|e|sqlite.pager_io(e))?
+sqlite.recover_journal(db,path)?
+let len=db.len().map_err(|e|sqlite.pager_io(e))?
+var ps=page_size
+if ps==0{
+let head=db.read_at(0,100).map_err(|e|sqlite.pager_io(e))?
+if not sqlite.has_magic(head){
+return err(sqlite.Err.BadArgument("a new database needs a page size"))
+}
+let raw=sqlite.rd16(head,16)
+ps=if raw==1{65536}else{raw}
+if ps<512 or ps>65536 or(ps&(ps-1))!=0{
+return err(sqlite.corrupt("the page size {ps} is not a power of two from 512 to 65536"))
+}
+}
+if len%ps!=0{
+return err(sqlite.corrupt("the file is not a whole number of pages"))
+}
+// A database in WAL mode, or with a log that holds changes, is not ours to write: the pager knows only the rollback journal.
+if len>=100{
+let head=db.read_at(0,100).map_err(|e|sqlite.pager_io(e))?
+if sqlite.has_magic(head)and(head[18]==2 or head[19]==2){
+return err(sqlite.Err.Unsupported("a database in WAL mode cannot be written by the pager (it knows the rollback journal only)"))
+}
+}
+if fs.exists("{path}-wal"){
+match fs.metadata("{path}-wal"){
+ok(m)=>{
+if m.size>32{
+return err(sqlite.Err.Wal)
+}
+}
+err(_)=>{}
+}
+}
+ok(sqlite.Pager{path:path,db:db,page_size:ps,count:len/ps,base:len/ps,dirty:Map.new(),active:false,failed:"",sector:512,mutant:0,stamp:true,serial:0})
+}
+// Rolls the hot journal of the database at `path` back, if there is one (file format 3.4): the pages of the journal are written back while their checksums hold (a torn
+// tail is the end), the database is cut to the size it had, made durable, and the journal is deleted and the directory made durable. A journal that is not hot (no
+// header, a header of zeros, a page size or sector size that is not a power of two in range) is deleted: nothing was changed in the database before the journal was complete.
+fn recover_journal(db:fs.File,path:Str)->Res[(),sqlite.Err]!fs{
+let jpath="{path}-journal"
+if not fs.exists(jpath){
+return ok(())
+}
+// (read through a handle and to the end: `read_bytes` may answer a short read, and a journal read short and then deleted would lose the pages it did not give back)
+let jh=fs.open(jpath).map_err(|e|sqlite.pager_io(e))?
+let jn=jh.len().map_err(|e|sqlite.pager_io(e))?
+let j=jh.read_exact_at(0,jn).map_err(|e|sqlite.pager_io(e))?
+let _jc=jh.close()
+let dlen=db.len().map_err(|e|sqlite.pager_io(e))?
+let n=j.len()
+var off=0
+var first=true
+var stop=false
+while not stop and off+28<=n{
+if not sqlite.journal_magic(j.slice(off,off+8)){
+break
+}
+let nrec0=sqlite.rd32(j,off+8)
+let nonce=sqlite.rd32(j,off+12)
+let initial=sqlite.rd32(j,off+16)
+let sector=sqlite.rd32(j,off+20)
+let ps=sqlite.rd32(j,off+24)
+if ps<512 or ps>65536 or(ps&(ps-1))!=0 or sector<32 or sector>65536 or(sector&(sector-1))!=0{
+break
+}
+var nrec=nrec0
+if nrec0==4294967295{
+nrec=if n-off-sector>0{(n-off-sector)/(ps+8)}else{0}
+}
+if first{
+// What a journal can put back: the pages it holds beyond what the file has. A size beyond that is a damaged header, not a database to make.
+if initial*ps>dlen+(n/(ps+8)+1)*ps{
+return err(sqlite.corrupt("the journal says the database had {initial} pages, more than the file and the journal can restore"))
+}
+db.set_len(initial*ps).map_err(|e|sqlite.pager_io(e))?
+first=false
+}
+var at=off+sector
+var i=0
+while i<nrec{
+if at+ps+8>n{
+stop=true
+break
+}
+let pno=sqlite.rd32(j,at)
+let data=j.slice(at+4,at+4+ps)
+if pno==0 or sqlite.rd32(j,at+4+ps)!=sqlite.page_sum(ps,nonce,data){
+stop=true
+break
+}
+if pno<=initial{
+db.write_at((pno-1)*ps,data).map_err(|e|sqlite.pager_io(e))?
+}
+at+=ps+8
+i+=1
+}
+if stop or nrec0==4294967295{
+break
+}
+off=((at+sector-1)/sector)*sector
+}
+if not first{
+db.sync().map_err(|e|sqlite.pager_io(e))?
+}
+fs.remove(jpath).map_err(|e|sqlite.pager_io(e))?
+fs.sync_dir(sqlite.pager_dir(path)).map_err(|e|sqlite.pager_io(e))?
+ok(())
+}
+impl sqlite.Pager{
+/// The size of a device sector the journal is written for (512 by default, the size every system SQLite runs on has): every page that shares a sector with a changed page is journaled too, and the journal says the size in its header.
+pub fn with_sector(self,bytes:Int)->sqlite.Pager{
+var p=self
+p.sector=if bytes<512 or(bytes&(bytes-1))!=0{512}else{bytes}
+p
+}
+/// Whether `commit` sets the change counter, the version-valid-for number and the size in the header of page 1 (when it has the SQLite header; on by default).
+pub fn with_stamp(self,on:Bool)->sqlite.Pager{
+var p=self
+p.stamp=on
+p
+}
+/// For the tests of the pager only: a commit with one step of the order left out, so that the crash tests can show they notice. 1: no sync after the count is patched. 2: the
+/// count is patched before the body of the journal is synced (one sync for both). 3: no sync of the database before the journal is deleted. 4: pages that share a sector
+/// with a changed page are not journaled. 5: no `sync_dir` after the journal is synced.
+pub fn with_mutant(self,n:Int)->sqlite.Pager{
+var p=self
+p.mutant=n
+p
+}
+pub fn page_size(self)->Int{
+self.page_size
+}
+/// The number of pages now (with the transaction in progress).
+pub fn page_count(self)->Int{
+self.count
+}
+pub fn in_transaction(self)->Bool{
+self.active
+}
+/// The text of the error that made the pager unusable, or the empty text.
+pub fn failure(self)->Str{
+self.failed
+}
+fn alive(self)->Res[(),sqlite.Err]{
+if self.failed!=""{
+return err(sqlite.Err.Io("the pager failed earlier and must be opened again: {self.failed}"))
+}
+ok(())
+}
+// An error that touched the disk: the pager is dead from now on.
+fn die(mut self,e:sqlite.Err)->sqlite.Err{
+self.failed=e.text()
+e
+}
+/// Starts a transaction.
+pub fn begin(mut self)->Res[(),sqlite.Err]{
+self.alive()?
+if self.active{
+return err(sqlite.Err.BadArgument("a transaction is already in progress"))
+}
+self.active=true
+self.base=self.count
+self.dirty=Map.new()
+ok(())
+}
+/// Page `n` (1 to `page_count()`) as the transaction sees it.
+pub fn read_page(mut self,n:Int)->Res[Bytes,sqlite.Err]!fs{
+self.alive()?
+if n<1 or n>self.count{
+return err(sqlite.Err.BadArgument("page {n} is outside the database"))
+}
+match self.dirty.get(n){
+some(b)=>return ok(b)
+none=>{}
+}
+self.committed_page(n)
+}
+// Page `n` as the file has it (zeros past its end).
+fn committed_page(mut self,n:Int)->Res[Bytes,sqlite.Err]!fs{
+let b=match self.db.read_at((n-1)*self.page_size,self.page_size){
+ok(b)=>b
+err(e)=>return err(self.die(sqlite.pager_io(e)))
+}
+if b.len()==self.page_size{
+return ok(b)
+}
+ok(Bytes.join_all([b,sqlite.pager_zeros(self.page_size-b.len())]))
+}
+/// Puts `data` (exactly one page) in page `n` of the transaction; a page past the end makes the database longer.
+pub fn write_page(mut self,n:Int,data:Bytes)->Res[(),sqlite.Err]{
+self.alive()?
+if not self.active{
+return err(sqlite.Err.BadArgument("no transaction: call begin first"))
+}
+if n<1 or n>2147483647{
+return err(sqlite.Err.BadArgument("page {n} is outside the range of page numbers"))
+}
+if data.len()!=self.page_size{
+return err(sqlite.Err.BadArgument("a page is {self.page_size} bytes, not {data.len()}"))
+}
+self.dirty.insert(n,data)
+if n>self.count{
+self.count=n
+}
+ok(())
+}
+/// Makes the database `pages` pages long (shorter: the pages past it are dropped; longer: zeros).
+pub fn truncate(mut self,pages:Int)->Res[(),sqlite.Err]{
+self.alive()?
+if not self.active{
+return err(sqlite.Err.BadArgument("no transaction: call begin first"))
+}
+if pages<0 or pages>2147483647{
+return err(sqlite.Err.BadArgument("{pages} pages is outside the range of page numbers"))
+}
+for k in self.dirty.keys(){
+if k>pages{
+let _gone=self.dirty.remove(k)
+}
+}
+self.count=pages
+ok(())
+}
+/// Drops the changes of the transaction; nothing was written.
+pub fn rollback(mut self)->Res[(),sqlite.Err]{
+self.alive()?
+if not self.active{
+return err(sqlite.Err.BadArgument("no transaction in progress"))
+}
+self.active=false
+self.count=self.base
+self.dirty=Map.new()
+ok(())
+}
+/// Closes the file; a transaction in progress is rolled back.
+pub fn close(self)->Res[(),sqlite.Err]!fs{
+self.db.close().map_err(|e|sqlite.pager_io(e))
+}
+/// Makes the transaction durable: the order is the journal body, `sync`, `sync_dir`, the page count patched into the header, `sync`, the database pages, `sync`,
+/// the journal deleted, `sync_dir`. A power cut at any point leaves the database as it was before or as it is after (the journal found by the next `open` puts the
+/// old pages back). An error after the journal was made leaves the journal where it is and the pager dead.
+pub fn commit(mut self)->Res[(),sqlite.Err]!fs{
+self.alive()?
+if not self.active{
+return err(sqlite.Err.BadArgument("no transaction in progress"))
+}
+let ps=self.page_size
+if self.dirty.len()==0 and self.count==self.base{
+self.active=false
+return ok(())
+}
+// the change counter, the version-valid-for number and the size of the header of page 1
+if self.stamp and self.count>=1{
+var cur=match self.dirty.get(1){
+some(b)=>b
+none=>if self.base>=1{self.committed_page(1)?}else{Bytes.of([])}
+}
+if sqlite.has_magic(cur){
+var old=0
+if self.base>=1{
+let c1=self.committed_page(1)?
+if sqlite.has_magic(c1){
+old=sqlite.rd32(c1,24)
+}
+}
+self.dirty.insert(1,sqlite.stamp_header(cur,self.count,(old+1)&4294967295))
+}
+}
+// the pages that existed and are about to change, with the pages they share a sector with
+let per=if self.sector>ps{self.sector/ps}else{1}
+var want:Map[Int,Bool]=Map.new()
+var changed:List[Int]=[]
+for k in self.dirty.keys(){
+// (a page past the end of the old file shares its sector with old pages too)
+changed.push(k)
+}
+if self.count<self.base{
+for k in self.count+1..self.base+1{
+changed.push(k)
+}
+}
+for k in changed{
+if self.mutant==4{
+if k<=self.base{
+want.insert(k,true)
+}
+}else{
+let g=((k-1)/per)*per+1
+for q in g..g+per{
+if q<=self.base{
+want.insert(q,true)
+}
+}
+}
+}
+let jpages=want.keys().sorted()
+let jpath="{self.path}-journal"
+let jo=fs.OpenOptions{read:true,write:true,append:false,create:false,truncate:false,create_new:true}
+let jf=match fs.open_with(jpath,jo){
+ok(f)=>f
+err(e)=>{
+// a journal is there: another writer (or one that did not finish) holds the database
+return err(sqlite.Err.Io("the database is in use: {e.text()}"))
+}
+}
+self.serial+=1
+let nonce=((self.serial*2654435761+self.base*40503+self.count*9973+jpages.len()*131+1)^(self.serial<<9))&4294967295
+let sec=self.sector
+var head:List[Int]=[217,213,5,249,32,161,99,215,0,0,0,0]
+for b in sqlite.put32(nonce).to_list(){
+head.push(b)
+}
+for b in sqlite.put32(self.base).to_list(){
+head.push(b)
+}
+for b in sqlite.put32(sec).to_list(){
+head.push(b)
+}
+for b in sqlite.put32(ps).to_list(){
+head.push(b)
+}
+let hdr=Bytes.join_all([Bytes.of(head),sqlite.pager_zeros(sec-28)])
+match jf.write_at(0,hdr){
+ok(_)=>{}
+err(e)=>return err(self.die(sqlite.pager_io(e)))
+}
+var at=sec
+for q in jpages{
+let orig=self.committed_page(q)?
+let rec=Bytes.join_all([sqlite.put32(q),orig,sqlite.put32(sqlite.page_sum(ps,nonce,orig))])
+match jf.write_at(at,rec){
+ok(_)=>{}
+err(e)=>return err(self.die(sqlite.pager_io(e)))
+}
+at+=ps+8
+}
+if self.mutant!=2{
+match jf.sync(){
+ok(_)=>{}
+err(e)=>return err(self.die(sqlite.pager_io(e)))
+}
+}
+if self.mutant!=5{
+match fs.sync_dir(sqlite.pager_dir(self.path)){
+ok(_)=>{}
+err(e)=>return err(self.die(sqlite.pager_io(e)))
+}
+}
+match jf.write_at(8,sqlite.put32(jpages.len())){
+ok(_)=>{}
+err(e)=>return err(self.die(sqlite.pager_io(e)))
+}
+if self.mutant!=1{
+match jf.sync(){
+ok(_)=>{}
+err(e)=>return err(self.die(sqlite.pager_io(e)))
+}
+}
+for k in self.dirty.keys().sorted(){
+match self.db.write_at((k-1)*ps,self.dirty.get_or(k,Bytes.of([]))){
+ok(_)=>{}
+err(e)=>return err(self.die(sqlite.pager_io(e)))
+}
+}
+if self.count!=self.base{
+match self.db.set_len(self.count*ps){
+ok(_)=>{}
+err(e)=>return err(self.die(sqlite.pager_io(e)))
+}
+}
+if self.mutant!=3{
+match self.db.sync(){
+ok(_)=>{}
+err(e)=>return err(self.die(sqlite.pager_io(e)))
+}
+}
+match jf.close(){
+ok(_)=>{}
+err(e)=>return err(self.die(sqlite.pager_io(e)))
+}
+match fs.remove(jpath){
+ok(_)=>{}
+err(e)=>return err(self.die(sqlite.pager_io(e)))
+}
+match fs.sync_dir(sqlite.pager_dir(self.path)){
+ok(_)=>{}
+err(e)=>return err(self.die(sqlite.pager_io(e)))
+}
+self.active=false
+self.base=self.count
+self.dirty=Map.new()
+ok(())
+}
+}

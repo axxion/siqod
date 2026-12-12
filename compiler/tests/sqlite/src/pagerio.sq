@@ -1,0 +1,79 @@
+// The pager against the oracle (9.235, interop). Run with `-- cuts OUT` or `-- recover DIR OUT`.
+//   cuts OUT [back]      a transaction that turns the database tiny.db into the database autovac.db (`back`: the other way, the file gets shorter) on a memory disk that loses power; OUT/a/t.db is the database before, OUT/final/t.db
+//                 after a commit that finished, and OUT/cutK_V/ the disk of a power cut after K operations (variant V), a hot journal included, for `golden_sqlite.py`
+//   recover DIR OUT   for every database of DIR: copies it and its journal to OUT, opens it with the pager (which rolls a hot journal back) and prints the result
+use std.fs
+use std.sqlite
+use std.env
+use std.io
+
+fn a_bytes()->Bytes{
+comptime embed("../dbs/tiny.db")
+}
+fn b_bytes()->Bytes{
+comptime embed("../dbs/autovac.db")
+}
+fn cuts(out:Str,back:Bool)!fs!io{
+let a=if back{b_bytes()}else{a_bytes()}
+let b=if back{a_bytes()}else{b_bytes()}
+let ps=a[16]*256+a[17]
+var all:List[(Int,Int,fs.Memory)]=[]
+let finished=with fs=fs.memory().file_bytes("t.db",a).with_power_loss(){
+var p=sqlite.pager_open("t.db",0).unwrap()
+p.begin().unwrap()
+let pages=b.len()/ps
+for i in 1..pages+1{
+p.write_page(i,b[(i-1)*ps..i*ps]).unwrap()
+}
+p.truncate(pages).unwrap()
+p.commit().unwrap()
+for k in fs.power_sync_points(){
+for v in 0..3{
+all.push((k,v,fs.power_cut_at(k,v)))
+}
+}
+// the cuts in the middle of the changes of the database (before its sync) too
+let n=fs.power_ops()
+for k in n-12..n-2{
+all.push((k,7,fs.power_cut_at(k,7)))
+}
+fs.read_bytes("t.db").unwrap()
+}
+fs.create_dir("{out}/a").unwrap()
+fs.write_bytes("{out}/a/t.db",a).unwrap()
+fs.create_dir("{out}/final").unwrap()
+fs.write_bytes("{out}/final/t.db",finished).unwrap()
+for(k,v,img)in all{
+img.export("{out}/cut{k}_{v}").unwrap()
+}
+print("cuts {all.len()}")
+}
+fn recover(dir:Str,out:Str)!fs!io{
+fs.create_dir(out).unwrap()
+for name in fs.list_dir(dir).unwrap(){
+if not name.ends_with(".db"){
+continue
+}
+fs.write_bytes("{out}/{name}",fs.read_bytes("{dir}/{name}").unwrap()).unwrap()
+if fs.exists("{dir}/{name}-journal"){
+fs.write_bytes("{out}/{name}-journal",fs.read_bytes("{dir}/{name}-journal").unwrap()).unwrap()
+}
+match sqlite.pager_open("{out}/{name}",0){
+ok(p)=>{
+let _c=p.close()
+print("{name}: opened, {p.page_count()} pages, journal {if fs.exists("{out}/{name}-journal"){"still there"}else{"gone"}}")
+}
+err(e)=>print("{name}: {e.text()}")
+}
+}
+}
+fn main()!fs!io!env{
+let args=env.args()
+if args.len()>=2 and args[0]=="cuts"{
+cuts(args[1],args.len()>2 and args[2]=="back")
+}else if args.len()>=3 and args[0]=="recover"{
+recover(args[1],args[2])
+}else{
+print("usage: pagerio cuts OUT | recover DIR OUT")
+}
+}

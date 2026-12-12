@@ -1,0 +1,288 @@
+// The crash campaign of the pager (9.235): random plans of 1 to 8 transactions of 1 to 30 page writes (page sizes 512 and 4096, growth and truncation) run on a memory disk
+// that can lose power; the disk is cut at every sync boundary and at 50 random places, and what a restart finds (the database opened, a hot journal rolled back) must be
+// the state after the last transaction that was done before the cut or the state after the next one, byte for byte, and never a mix.
+//   pagercamp FIRST_SEED COUNT [MUTANT]     prints one line: seeds, cuts, failures, the first failing seed and why
+use std.fs
+use std.sqlite
+use std.env
+use std.io
+use std.sim
+
+struct Rng{
+s:Int
+}
+impl Rng{
+fn next(mut self)->Int{
+self.s=self.s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+(self.s>>33)&2147483647
+}
+fn below(mut self,n:Int)->Int{
+if n<=1{
+return 0
+}
+self.next()%n
+}
+}
+struct Tx{
+writes:List[(Int,Bytes)]
+trunc:Int
+}
+fn magic_page(mut r:Rng,ps:Int)->Bytes{
+var b=sparse_page(mut r,ps,false).to_buf()
+let m="SQLite format 3".to_bytes()
+for i in 0..15{
+b[i]=m[i].to[U8]()
+}
+b[15]=0.to[U8]()
+b[18]=1.to[U8]()
+b[19]=1.to[U8]()
+b[16]=((ps>>8)&255).to[U8]()
+b[17]=(ps&255).to[U8]()
+b.to_bytes()
+}
+// A page of random bytes; `sparse`: the bytes the journal checksum looks at (every 200th from the end) are zero, so a torn copy that lost the other bytes still has the right sum.
+fn sparse_page(mut r:Rng,ps:Int,sparse:Bool)->Bytes{
+var l:List[Int]=[]
+for _i in 0..ps{
+l.push(r.next()%256)
+}
+if sparse{
+var i=ps-200
+while i>0{
+l.set(i,0)
+i-=200
+}
+}
+Bytes.of(l)
+}
+fn plan(mut r:Rng,ps:Int,magic:Bool)->List[Tx]{
+var txs:List[Tx]=[]
+var cur=0
+let n=1+r.below(8)
+for _t in 0..n{
+var writes:List[(Int,Bytes)]=[]
+let nw=1+r.below(30)
+for _w in 0..nw{
+var p=1
+if cur==0 or r.below(4)==0{
+p=cur+1+r.below(3)
+}else{
+p=1+r.below(cur)
+}
+let data=if p==1 and magic{magic_page(mut r,ps)}else{sparse_page(mut r,ps,r.below(2)==0)}
+writes.push((p,data))
+if p>cur{
+cur=p
+}
+}
+var tr=-1
+if cur>2 and r.below(4)==0{
+tr=1+r.below(cur-1)
+cur=tr
+}
+// a write past the truncation is dropped with the pages: the reference does the same
+txs.push(Tx{writes:writes,trunc:tr})
+}
+txs
+}
+// The pages after a transaction, as the pager must have them (it stamps page 1 when that has the SQLite header).
+fn apply(before:List[Bytes],tx:Tx,ps:Int,stamp:Bool)->List[Bytes]{
+var pages=before
+let had=before.len()
+for w in tx.writes{
+let p=w.0
+while pages.len()<p{
+pages.push(zeros(ps))
+}
+pages.set(p-1,w.1)
+}
+if tx.trunc>=0{
+var cut:List[Bytes]=[]
+for i in 0..tx.trunc{
+if i<pages.len(){
+cut.push(pages[i])
+}else{
+cut.push(zeros(ps))
+}
+}
+pages=cut
+}
+let kept=tx.writes.any(|w|w.0<=pages.len())
+if stamp and pages.len()>=1 and not(pages.len()==had and not kept){
+var old=0
+if had>=1 and has_magic(before[0]){
+old=be32(before[0],24)
+}
+if has_magic(pages[0]){
+pages.set(0,sqlite.stamp_header(pages[0],pages.len(),(old+1)&4294967295))
+}
+}
+pages
+}
+fn zeros(n:Int)->Bytes{
+let b:Buf[U8]=Buf.new(n)
+b.to_bytes()
+}
+fn be32(b:Bytes,at:Int)->Int{
+b[at]*16777216+b[at+1]*65536+b[at+2]*256+b[at+3]
+}
+fn has_magic(b:Bytes)->Bool{
+let m="SQLite format 3".to_bytes()
+if b.len()<100{
+return false
+}
+for i in 0..15{
+if b[i]!=m[i]{
+return false
+}
+}
+b[15]==0
+}
+fn same(a:List[Bytes],b:List[Bytes])->Bool{
+if a.len()!=b.len(){
+return false
+}
+for i in 0..a.len(){
+if a[i].to_list()!=b[i].to_list(){
+return false
+}
+}
+true
+}
+// What the disk holds after a restart: the pages of the database after it has been opened (and a hot journal rolled back), or why not.
+fn restart(ps:Int,sector:Int)->Res[List[Bytes],Str]!fs{
+var p=match sqlite.pager_open("t.db",ps){
+ok(p)=>p
+err(e)=>return err("open: {e.text()}")
+}
+var out:List[Bytes]=[]
+for i in 1..p.page_count()+1{
+match p.read_page(i){
+ok(b)=>out.push(b)
+err(e)=>return err("read: {e.text()}")
+}
+}
+if fs.exists("t.db-journal"){
+return err("the journal is still there after open")
+}
+let _c=p.close()
+ok(out)
+}
+fn describe(pages:List[Bytes])->Str{
+"{pages.len()} pages"
+}
+struct Result{
+cuts:Int
+failures:Int
+first:Str
+}
+fn run_seed(seed:Int,mutant:Int)->Result!fs{
+var r=Rng{s:seed*7919+12345}
+let _w=r.next()
+let ps=if r.below(2)==0{512}else{4096}
+let sector=if seed%4==0{4096}else{512}
+let magic=seed%3==0
+let txs=plan(mut r,ps,magic)
+let disk=fs.memory().with_power_loss().with_sector(sector)
+var states:List[List[Bytes]]=[[]]
+var after:List[Int]=[0]
+let cuts=with fs=disk{
+var p=sqlite.pager_open("t.db",ps).unwrap().with_sector(sector).with_mutant(mutant).with_stamp(magic)
+for tx in txs{
+p.begin().unwrap()
+for w in tx.writes{
+p.write_page(w.0,w.1).unwrap()
+}
+if tx.trunc>=0{
+p.truncate(tx.trunc).unwrap()
+}
+p.commit().unwrap()
+states.push(apply(states[states.len()-1],tx,ps,magic))
+after.push(fs.power_ops())
+}
+var imgs:List[(Int,fs.Memory)]=[]
+let total=fs.power_ops()
+for k in fs.power_sync_points(){
+for v in 0..3{
+imgs.push((k,fs.power_cut_at(k,v)))
+}
+// and the moment before the sync, when everything written since the last one is in doubt
+for v in 10..14{
+imgs.push((k-1,fs.power_cut_at(k-1,v)))
+}
+}
+for _c in 0..50{
+let k=r.below(total+1)
+imgs.push((k,fs.power_cut_at(k,r.below(100000))))
+}
+imgs
+}
+var failures=0
+var first=""
+for(k,img)in cuts{
+// the transactions that were finished before the cut
+var c=0
+for j in 0..after.len(){
+if after[j]<=k{
+c=j
+}
+}
+let allowed_hi=if c+1<states.len(){c+1}else{c}
+var got:List[Bytes]=[]
+var why=""
+with fs=img{
+match restart(ps,sector){
+ok(g)=>got=g
+err(m)=>why=m
+}
+}
+if why==""{
+if not(same(got,states[c])or same(got,states[allowed_hi])){
+why="after cut {k} the database is neither the state after {c} transactions nor after {allowed_hi} ({describe(got)}, wanted {describe(states[c])} or {describe(states[allowed_hi])})"
+}
+}
+if why!=""{
+failures+=1
+if first==""{
+first="seed {seed} ps {ps} sector {sector} stamp {magic}: {why}"
+}
+}
+}
+Result{cuts:cuts.len(),failures:failures,first:first}
+}
+fn arg_int(args:List[Str],i:Int,dflt:Int)->Int{
+if i>=args.len(){
+return dflt
+}
+match args[i].parse_int(){
+some(n)=>n
+none=>dflt
+}
+}
+fn main()!fs!io!env{
+let args=env.args()
+let first=arg_int(args,0,1)
+let count=arg_int(args,1,10)
+let mutant=arg_int(args,2,0)
+var cuts=0
+var failures=0
+var failing_seeds=0
+var line=""
+for s in first..first+count{
+let res=run_seed(s,mutant)
+cuts+=res.cuts
+failures+=res.failures
+if res.failures>0{
+failing_seeds+=1
+if line==""{
+line=res.first
+}
+}
+}
+print("seeds {count} cuts {cuts} failing_seeds {failing_seeds} failures {failures} mutant {mutant}{if line==""{""}else{"; first: {line}"}}")
+}
+// Under `siq test --sim` each seed makes its own plan and its own power failures (the seed of the run decides both).
+test"the database is the old state or the new one after every cut of a random plan"{
+let res=run_seed(1+sim.pick(1000000),0)
+assert res.failures==0
+}

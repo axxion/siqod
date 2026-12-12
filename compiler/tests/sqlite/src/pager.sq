@@ -1,0 +1,220 @@
+// The pager and the rollback journal (9.235): transactions of whole pages on a memory disk, commit, rollback, a hot journal rolled back on open,
+// a failed sync that kills the pager. The crash campaign is `pagercamp.sq`.
+use std.fs
+use std.sqlite
+use std.sim
+
+fn page(ps:Int,fill:Int)->Bytes{
+var l:List[Int]=[]
+for i in 0..ps{
+l.push((fill*7+i*3)%256)
+}
+Bytes.of(l)
+}
+// A whole file through a handle (`read_bytes` of a memory file system is short one time in sixteen under `--sim`).
+fn read_all(path:Str)->Bytes!fs{
+let f=fs.open(path).unwrap()
+let n=f.len().unwrap()
+let b=f.read_exact_at(0,n).unwrap()
+f.close().unwrap()
+b
+}
+fn be32(b:Bytes,at:Int)->Int{
+b[at]*16777216+b[at+1]*65536+b[at+2]*256+b[at+3]
+}
+fn same(a:Bytes,b:Bytes)->Bool{
+a.len()==b.len()and a.to_list()==b.to_list()
+}
+test"a committed transaction is read back and a rolled back one is not"{
+with fs=fs.memory(){
+var p=sqlite.pager_open("t.db",512).unwrap().with_stamp(false)
+p.begin().unwrap()
+p.write_page(1,page(512,1)).unwrap()
+p.write_page(2,page(512,2)).unwrap()
+assert p.page_count()==2
+p.commit().unwrap()
+assert not fs.exists("t.db-journal")
+p.begin().unwrap()
+p.write_page(2,page(512,9)).unwrap()
+p.write_page(3,page(512,3)).unwrap()
+assert same(p.read_page(2).unwrap(),page(512,9))
+p.rollback().unwrap()
+assert p.page_count()==2
+assert same(p.read_page(2).unwrap(),page(512,2))
+p.begin().unwrap()
+p.truncate(1).unwrap()
+p.commit().unwrap()
+assert p.page_count()==1
+p.close().unwrap()
+let q=sqlite.pager_open("t.db",512).unwrap()
+assert q.page_count()==1
+}
+}
+test"the header of page 1 gets the change counter, the version-valid-for number and the size"{
+with fs=fs.memory(){
+var l:List[Int]=[]
+for _i in 0..512{
+l.push(0)
+}
+var one=Bytes.of(l).to_buf()
+let magic="SQLite format 3".to_bytes()
+for i in 0..15{
+one[i]=magic[i].to[U8]()
+}
+one[17]=2.to[U8]()
+var p=sqlite.pager_open("t.db",512).unwrap()
+p.begin().unwrap()
+p.write_page(1,one.to_bytes()).unwrap()
+p.write_page(2,page(512,2)).unwrap()
+p.commit().unwrap()
+p.begin().unwrap()
+p.write_page(2,page(512,5)).unwrap()
+p.commit().unwrap()
+let got=p.read_page(1).unwrap()
+assert be32(got,24)==2
+assert be32(got,92)==2
+assert be32(got,28)==2
+}
+}
+// A disk where a transaction was cut after the journal was complete and part of the database was written: the next open puts the old pages back.
+test"a hot journal is rolled back when the database is opened"{
+let cuts=with fs=fs.memory().with_power_loss(){
+var p=sqlite.pager_open("t.db",512).unwrap().with_stamp(false)
+p.begin().unwrap()
+for i in 1..6{
+p.write_page(i,page(512,i)).unwrap()
+}
+p.commit().unwrap()
+p.begin().unwrap()
+for i in 2..5{
+p.write_page(i,page(512,i+50)).unwrap()
+}
+p.commit().unwrap()
+// the three last operations are the sync of the database, the removal of the journal and the sync of the directory: cut before them
+var out:List[fs.Memory]=[]
+for v in 0..8{
+out.push(fs.power_cut_at(fs.power_ops()-3,v))
+}
+out
+}
+for disk in cuts{
+with fs=disk{
+assert fs.exists("t.db-journal")
+let q=sqlite.pager_open("t.db",512).unwrap()
+assert not fs.exists("t.db-journal")
+assert q.page_count()==5
+for i in 1..6{
+var r=sqlite.pager_open("t.db",512).unwrap()
+assert same(r.read_page(i).unwrap(),page(512,i))
+}
+}
+}
+}
+// One failing `sync` (the data stays unsynced), or the first failing `sync` that loses the data and after which every `sync` says ok (what Linux does after an I/O error): the commit
+// that met it is an error and so is every later call, never an ok.
+fn failing_sync(kinds:Int){
+let disk=fs.memory().with_power_loss().with_faults(kinds)
+with fs=disk{
+var p=sqlite.pager_open("t.db",512).unwrap().with_stamp(false)
+var failed=false
+for round in 0..60{
+if failed{
+break
+}
+let _b=p.begin()
+let _w=p.write_page(1,page(512,round))
+match p.commit(){
+ok(_)=>{}
+err(_)=>failed=true
+}
+}
+if sim.active(){
+assert failed
+assert p.failure()!=""
+assert p.begin().is_err()
+assert p.read_page(1).is_err()
+assert p.commit().is_err()
+}
+}
+}
+test"after a failed sync every call fails until the database is opened again"{
+failing_sync(8)
+failing_sync(16)
+}
+// A disk cut in the middle of the second transaction (the journal is whole, the database is partly changed): what a restart finds.
+fn interrupted()->fs.Memory{
+with fs=fs.memory().with_power_loss(){
+var p=sqlite.pager_open("t.db",512).unwrap().with_stamp(false)
+p.begin().unwrap()
+for i in 1..9{
+p.write_page(i,page(512,i)).unwrap()
+}
+p.commit().unwrap()
+p.begin().unwrap()
+for i in 2..7{
+p.write_page(i,page(512,i+50)).unwrap()
+}
+p.commit().unwrap()
+fs.power_cut_at(fs.power_ops()-3,5)
+}
+}
+// The restart of a disk that holds `db` and the journal `j`: how many pages the database has when it opens, or why not.
+fn restart_with(db:Bytes,j:Bytes)->Res[Int,Str]{
+let disk=fs.memory().file_bytes("t.db",db).file_bytes("t.db-journal",j)
+with fs=disk{
+match sqlite.pager_open("t.db",512){
+ok(p)=>ok(p.page_count())
+err(e)=>err(e.text())
+}
+}
+}
+fn restarted_bytes(db:Bytes,j:Bytes)->Bytes{
+let disk=fs.memory().file_bytes("t.db",db).file_bytes("t.db-journal",j)
+with fs=disk{
+let _p=sqlite.pager_open("t.db",512).unwrap()
+read_all("t.db")
+}
+}
+test"a damaged journal is a typed error or a rollback, never a trap"{
+let cut=interrupted()
+let(db,j)=with fs=cut{
+(read_all("t.db"),read_all("t.db-journal"))
+}
+var opened=0
+// every byte of the header and of the first record changed, then the journal cut at every 61st length
+for at in 0..1100{
+var l=j.to_list()
+l.set(at,(l[at]+1+at%251)%256)
+match restart_with(db,Bytes.of(l)){
+ok(_)=>opened+=1
+err(m)=>assert m.len()>0
+}
+}
+for n in 0..j.len()/61+1{
+match restart_with(db,j[0..n*61]){
+ok(_)=>opened+=1
+err(m)=>assert m.len()>0
+}
+}
+assert opened>0
+// a count of -1: all the records to the end of the file are read, and the result is the same
+var l=j.to_list()
+for i in 8..12{
+l.set(i,255)
+}
+let a=restarted_bytes(db,Bytes.of(l))
+let b=restarted_bytes(db,j)
+assert a.to_list()==b.to_list()
+var want:List[Bytes]=[]
+for i in 1..9{
+want.push(page(512,i))
+}
+assert a.to_list()==Bytes.join_all(want).to_list()
+// a header that claims a database larger than the file and the journal can restore is `Corrupt`
+var big=j.to_list()
+big.set(16,255)
+match restart_with(db,Bytes.of(big)){
+ok(_)=>assert false
+err(m)=>assert m.contains("damaged")
+}
+}

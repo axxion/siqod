@@ -451,3 +451,133 @@ fn the_files_of_a_seed_kept_by_the_runner_are_opened_by_the_oracle() {
     assert!(text.contains("# t.db:"), "{text}{}", String::from_utf8_lossy(&o.stderr));
     let _ = std::fs::remove_dir_all(&pkg);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// The pager and the rollback journal (9.235)
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+fn built(pkg: &Path, src: &str, name: &str) -> PathBuf {
+    let exe = pkg.join(name);
+    let o = common::siq_in(pkg, &["build", src, "-o", &exe.to_string_lossy()]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    exe
+}
+
+fn camp(exe: &Path, first: u32, count: u32, mutant: u32) -> String {
+    let o = common::run_exe(exe, &[&first.to_string(), &count.to_string(), &mutant.to_string()]);
+    assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+/// `src/pager.sq`: commit, rollback, the header numbers, a hot journal rolled back on open, a failed sync that kills the pager, damaged journals (every byte of the
+/// header and the first record changed, cut at every length, a count of -1) never a trap; the same under 8 seeds of `--sim`.
+#[test]
+fn the_pager_commits_rolls_back_and_recovers() {
+    let pkg = package("sqlite-pager");
+    let o = common::siq_in(&pkg, &["test", "src/pager.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("5 passed, 0 failed"), "{}", o.stdout);
+    let o = common::siq_in(&pkg, &["test", "src/pager.sq", "--sim", "--sim-runs", "8"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("5 passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// The crash campaign: 1,000 random plans (1 to 8 transactions of 1 to 30 page writes, page sizes 512 and 4096, growth and truncation, device sectors of 512 and 4096),
+/// each cut at every sync boundary (three variants) and at 50 random places: after a restart the database is the state after the last finished transaction or after
+/// the next one, byte for byte, in every one of about 117,000 cuts. Natively; 20 seeds of the interpreter run under `--sim` (each seed draws its own plan and its own
+/// power failures).
+#[test]
+fn a_thousand_plans_cut_everywhere_leave_the_old_state_or_the_new_one() {
+    let pkg = package("sqlite-campaign");
+    let exe = built(&pkg, "src/pagercamp.sq", "camp.exe");
+    let line = camp(&exe, 1, 1000, 0);
+    assert!(line.starts_with("seeds 1000 cuts ") && line.contains("failing_seeds 0 failures 0"), "{line}");
+    let cuts: u32 = line.split("cuts ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!(cuts > 100_000, "{line}");
+    let o = common::siq_in(&pkg, &["test", "src/pagercamp.sq", "--sim", "--sim-runs", "20"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// The five mutants of the commit (no sync after the count, the count before the body is synced, no database sync before the journal goes, pages that share a sector
+/// with a changed page not journaled, no `sync_dir` after the journal is synced) each make the campaign fail within 200 seeds.
+#[test]
+fn each_mutant_of_the_commit_is_caught_within_200_seeds() {
+    let pkg = package("sqlite-mutants");
+    let exe = built(&pkg, "src/pagercamp.sq", "camp.exe");
+    for m in 1..=5 {
+        let line = camp(&exe, 1, 200, m);
+        assert!(!line.contains("failing_seeds 0 "), "mutant {m} was not caught: {line}");
+    }
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// Interop: the transaction that turns tiny.db into autovac.db (and back, the file getting shorter) is cut at every sync boundary and in the middle of the changes of the
+/// database; Python opens each cut (a hot journal rolled back by its own recovery), passes `integrity_check` and gives the file as it was before or as it is after, byte
+/// for byte, and the pager's own recovery gives the same bytes. A hot journal made by Python (`make_hot_journal`: a journal of several headers) is rolled back by the
+/// pager to the same bytes as by Python.
+#[test]
+fn python_opens_the_cuts_of_the_pager_and_the_pager_rolls_back_what_python_wrote() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3 with sqlite3");
+        return;
+    };
+    let pkg = package("sqlite-pagerio");
+    let exe = built(&pkg, "src/pagerio.sq", "pio.exe");
+    for mode in ["forward", "back"] {
+        let out = common::scratch(&format!("sqlite-pagerio-{mode}"));
+        let o = common::run_exe(&exe, &["cuts", &out.to_string_lossy(), mode]);
+        assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        let before = std::fs::read(out.join("a/t.db")).unwrap();
+        let after = std::fs::read(out.join("final/t.db")).unwrap();
+        assert_ne!(before, after);
+        let (mut hot, mut was_before, mut was_after) = (0, 0, 0);
+        for e in std::fs::read_dir(&out).unwrap() {
+            let d = e.unwrap().path();
+            if !d.file_name().unwrap().to_string_lossy().starts_with("cut") {
+                continue;
+            }
+            let o = golden_run(&py, &[os("check"), d.as_os_str()]);
+            let text = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
+            assert!(text.contains("integrity_check=ok quick_check=ok"), "{mode} {}: {text}", d.display());
+            if d.join("t.db-journal").exists() {
+                hot += 1;
+            }
+            let rolled = common::scratch(&format!("sqlite-pagerio-rolled-{mode}"));
+            let r = golden_run(&py, &[os("rollback"), d.as_os_str(), rolled.as_os_str()]);
+            assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+            let got = std::fs::read(rolled.join("t.db")).unwrap();
+            if got == before {
+                was_before += 1;
+            } else if got == after {
+                was_after += 1;
+            } else {
+                panic!("{mode} {}: Python's recovery gives neither the file before nor the file after", d.display());
+            }
+            let mine = common::scratch(&format!("sqlite-pagerio-mine-{mode}"));
+            let o = common::run_exe(&exe, &["recover", &d.to_string_lossy(), &mine.to_string_lossy()]);
+            assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            assert_eq!(std::fs::read(mine.join("t.db")).unwrap(), got, "{mode} {}: the pager's recovery and Python's differ", d.display());
+            let _ = std::fs::remove_dir_all(&rolled);
+            let _ = std::fs::remove_dir_all(&mine);
+        }
+        assert!(hot > 0 && was_before > 0 && was_after > 0, "{mode}: {hot} hot journals, {was_before} before, {was_after} after");
+        let _ = std::fs::remove_dir_all(&out);
+    }
+    // a hot journal Python wrote (cache_size=5 spills pages: several journal headers), rolled back by the pager and by Python to the file before the transaction
+    let fx = common::scratch("sqlite-pagerio-fixtures");
+    let o = golden_run(&py, &[os("fixtures"), fx.as_os_str()]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let mine = common::scratch("sqlite-pagerio-fixtures-mine");
+    let o = common::run_exe(&exe, &["recover", &fx.to_string_lossy(), &mine.to_string_lossy()]);
+    assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let pre = std::fs::read(fx.join("hot_journal_pre.db")).unwrap();
+    assert_eq!(std::fs::read(mine.join("hot_journal.db")).unwrap(), pre, "the pager's rollback of Python's hot journal");
+    assert!(!mine.join("hot_journal.db-journal").exists());
+    let rolled = common::scratch("sqlite-pagerio-fixtures-rolled");
+    let r = golden_run(&py, &[os("rollback"), fx.as_os_str(), rolled.as_os_str()]);
+    assert!(r.status.success());
+    assert_eq!(std::fs::read(rolled.join("hot_journal.db")).unwrap(), pre, "Python's rollback of its own hot journal");
+    let _ = std::fs::remove_dir_all(&pkg);
+}
