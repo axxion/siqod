@@ -156,6 +156,9 @@ pub sql:Str
 /// An open database: the bytes of the file and what its header and schema say.
 pub struct Db{
 data:Bytes
+// A database read from a file keeps no bytes (`data` is empty) and takes its pages from a source given to each call (`FileDb`); its size is `flen`.
+from_file:Bool
+flen:Int
 pub page_size:Int
 /// The number of pages (the header's, or the file's when the header's is out of date).
 pub page_count:Int
@@ -206,6 +209,12 @@ limit:Int
 done:Bool
 rows:List[(Int,List[sqlite.Value])]
 keys:List[List[sqlite.Value]]
+// The pages a file-backed database holds (by page number, at most `cap`, the oldest goes first), and how many pages were read from the file.
+cache:Map[Int,Bytes]
+order:List[Int]
+head:Int
+cap:Int
+reads:Int
 }
 // A token of CREATE text: kind 0 word, 1 quoted name, 2 string, 3 number, 4 punctuation.
 struct Tok{
@@ -1011,8 +1020,19 @@ plain=false
 sqlite.Index{name:name,table:table,root:root,sql:sql,columns:cols,unique:unique,auto:false,plain:plain}
 }
 // ---------------------------------------------------------------------------------------------------- the database
+// A walk starts with nothing counted and nothing collected (the pages the cache holds stay).
+fn rescan(mut st:sqlite.Scan){
+st.pages=0
+st.done=false
+st.rows=[]
+st.keys=[]
+}
+// The source of a database in memory: never called (`fetch` does not ask for a page of a database that holds its bytes).
+fn no_src(pno:Int)->Res[Bytes,sqlite.Err]{
+err(sqlite.corrupt("page {pno} asked of a source that has none"))
+}
 fn new_scan(limit:Int)->sqlite.Scan{
-sqlite.Scan{pages:0,limit:limit,done:false,rows:[],keys:[]}
+sqlite.Scan{pages:0,limit:limit,done:false,rows:[],keys:[],cache:Map.new(),order:[],head:0,cap:0,reads:0}
 }
 fn text_value(v:sqlite.Value)->Str{
 match v{
@@ -1038,16 +1058,43 @@ ok(())
 }
 // The one place a page of the database is read from (9.234): the bytes that hold page `pno` and the offset of the page in them. Today the whole file is in
 // memory, so these are the file and the offset of the page; a reader that holds only some pages gives the bytes of one page and 0, and nothing else changes.
-fn fetch(self,pno:Int)->Res[(Bytes,Int),sqlite.Err]{
+//
+// The reader is generic over where a page comes from by an effect variable (9.234): `src` gives the bytes of page `pno` and is called only for a database read
+// from a file, after the cache of `st` missed. The functions that call it are `!e`; a database in memory passes `sqlite.no_src`, which is never called, so
+// `e` is nothing and the reader of `from_bytes` stays pure. A file-backed database (`FileDb`) passes a closure that reads the page, so there `e` is `fs`.
+fn fetch[e](self,pno:Int,mut st:sqlite.Scan,src:|Int|->Res[Bytes,sqlite.Err] !e)->Res[(Bytes,Int),sqlite.Err] !e{
 let off=self.page_off(pno)?
-ok((self.data,off))
+if not self.from_file{
+return ok((self.data,off))
+}
+match st.cache.get(pno){
+some(b)=>return ok((b,0))
+none=>{}
+}
+let b=src(pno)?
+if b.len()!=self.page_size{
+return err(sqlite.Err.Truncated)
+}
+st.reads+=1
+if st.cap>0{
+if st.order.len()<st.cap{
+st.order.push(pno)
+}else{
+let old=st.order[st.head]
+st.cache.remove(old)
+st.order[st.head]=pno
+st.head=(st.head+1)%st.cap
+}
+st.cache.insert(pno,b)
+}
+ok((b,0))
 }
 // The length of the file in bytes: the bound for the size of a record.
 fn file_len(self)->Int{
-self.data.len()
+if self.from_file{self.flen}else{self.data.len()}
 }
-fn load(self,pno:Int,want_table:Bool)->Res[sqlite.Page,sqlite.Err]{
-let(buf,off)=self.fetch(pno)?
+fn load[e](self,pno:Int,want_table:Bool,mut st:sqlite.Scan,src:|Int|->Res[Bytes,sqlite.Err] !e)->Res[sqlite.Page,sqlite.Err] !e{
+let(buf,off)=self.fetch(pno,mut st,src)?
 let h=off+if pno==1{100}else{0}
 let kind=buf[h]
 if kind!=2 and kind!=5 and kind!=10 and kind!=13{
@@ -1070,7 +1117,7 @@ let right=if interior{sqlite.rd32(buf,h+8)}else{0}
 ok(sqlite.Page{buf:buf,off:off,kind:kind,ncell:ncell,ptrs:ptrs,ptr_end:ptr_end,end:off+usable,right:right})
 }
 // Cell `i` of the page; the payload of a record is joined from its overflow pages.
-fn cell(self,pg:sqlite.Page,i:Int,mut st:sqlite.Scan)->Res[sqlite.Cell,sqlite.Err]{
+fn cell[e](self,pg:sqlite.Page,i:Int,mut st:sqlite.Scan,src:|Int|->Res[Bytes,sqlite.Err] !e)->Res[sqlite.Cell,sqlite.Err] !e{
 let usable=self.page_size-self.reserved
 let c=sqlite.rd16(pg.buf,pg.ptrs+2*i)
 if c<pg.ptr_end or c>usable-4{
@@ -1124,7 +1171,7 @@ var remaining=size-local
 var next=sqlite.rd32(pg.buf,pos+local)
 while remaining>0{
 self.touch(mut st)?
-let(ob,po)=self.fetch(next)?
+let(ob,po)=self.fetch(next,mut st,src)?
 let take=sqlite.imin(remaining,u-4)
 parts.push(ob.slice(po+4,po+4+take))
 remaining-=take
@@ -1192,24 +1239,24 @@ at+=size
 ok(out)
 }
 // Collects the rows of a table b-tree in order.
-fn walk_table(self,pno:Int,depth:Int,mut st:sqlite.Scan)->Res[(),sqlite.Err]{
+fn walk_table[e](self,pno:Int,depth:Int,mut st:sqlite.Scan,src:|Int|->Res[Bytes,sqlite.Err] !e)->Res[(),sqlite.Err] !e{
 if depth>20{
 return err(sqlite.corrupt("a b-tree is deeper than 20 levels"))
 }
 self.touch(mut st)?
-let pg=self.load(pno,true)?
+let pg=self.load(pno,true,mut st,src)?
 if pg.kind==13{
 for i in 0..pg.ncell{
-let c=self.cell(pg,i,mut st)?
+let c=self.cell(pg,i,mut st,src)?
 let rec=self.decode(c.payload)?
 st.rows.push((c.rowid,rec))
 }
 }else{
 for i in 0..pg.ncell{
-let c=self.cell(pg,i,mut st)?
-self.walk_table(c.child,depth+1,mut st)?
+let c=self.cell(pg,i,mut st,src)?
+self.walk_table(c.child,depth+1,mut st,src)?
 }
-self.walk_table(pg.right,depth+1,mut st)?
+self.walk_table(pg.right,depth+1,mut st,src)?
 }
 ok(())
 }
@@ -1241,15 +1288,15 @@ return c
 if rec.len()<key.len(){-1}else{0}
 }
 // Collects the entries of an index b-tree between `lo` and `hi` (compared on their first values; an empty key is no bound), in order.
-fn walk_index(self,pno:Int,depth:Int,lo:List[sqlite.Value],hi:List[sqlite.Value],mut st:sqlite.Scan)->Res[(),sqlite.Err]{
+fn walk_index[e](self,pno:Int,depth:Int,lo:List[sqlite.Value],hi:List[sqlite.Value],mut st:sqlite.Scan,src:|Int|->Res[Bytes,sqlite.Err] !e)->Res[(),sqlite.Err] !e{
 if depth>20{
 return err(sqlite.corrupt("a b-tree is deeper than 20 levels"))
 }
 self.touch(mut st)?
-let pg=self.load(pno,false)?
+let pg=self.load(pno,false,mut st,src)?
 if pg.kind==10{
 for i in 0..pg.ncell{
-let c=self.cell(pg,i,mut st)?
+let c=self.cell(pg,i,mut st,src)?
 let rec=self.decode(c.payload)?
 if not hi.is_empty()and self.cmp_prefix(rec,hi)>0{
 st.done=true
@@ -1261,10 +1308,10 @@ st.keys.push(rec)
 }
 }else{
 for i in 0..pg.ncell{
-let c=self.cell(pg,i,mut st)?
+let c=self.cell(pg,i,mut st,src)?
 let rec=self.decode(c.payload)?
 if lo.is_empty()or self.cmp_prefix(rec,lo)>=0{
-self.walk_index(c.child,depth+1,lo,hi,mut st)?
+self.walk_index(c.child,depth+1,lo,hi,mut st,src)?
 if st.done{
 break
 }
@@ -1276,13 +1323,13 @@ st.keys.push(rec)
 }
 }
 if not st.done{
-self.walk_index(pg.right,depth+1,lo,hi,mut st)?
+self.walk_index(pg.right,depth+1,lo,hi,mut st,src)?
 }
 }
 ok(())
 }
 // The record of the row `rowid` of a table b-tree.
-fn find_rowid(self,root:Int,rowid:Int,mut st:sqlite.Scan)->Res[Opt[List[sqlite.Value]],sqlite.Err]{
+fn find_rowid[e](self,root:Int,rowid:Int,mut st:sqlite.Scan,src:|Int|->Res[Bytes,sqlite.Err] !e)->Res[Opt[List[sqlite.Value]],sqlite.Err] !e{
 var pno=root
 var depth=0
 loop{
@@ -1290,10 +1337,10 @@ if depth>20{
 return err(sqlite.corrupt("a b-tree is deeper than 20 levels"))
 }
 self.touch(mut st)?
-let pg=self.load(pno,true)?
+let pg=self.load(pno,true,mut st,src)?
 if pg.kind==13{
 for i in 0..pg.ncell{
-let c=self.cell(pg,i,mut st)?
+let c=self.cell(pg,i,mut st,src)?
 if c.rowid==rowid{
 return ok(some(self.decode(c.payload)?))
 }
@@ -1302,7 +1349,7 @@ return ok(none)
 }
 var next=pg.right
 for i in 0..pg.ncell{
-let c=self.cell(pg,i,mut st)?
+let c=self.cell(pg,i,mut st,src)?
 if rowid<=c.rowid{
 next=c.child
 break
@@ -1394,20 +1441,25 @@ none
 }
 /// Every row of a table as `(rowid, values)`, in the order of the b-tree (by rowid, or by primary key for a table WITHOUT ROWID, whose rowid is 0). The values are in the order of the columns; an `INTEGER PRIMARY KEY` column holds the rowid.
 pub fn scan_with_rowid(self,name:Str)->Res[List[(Int,List[sqlite.Value])],sqlite.Err]{
+var st=sqlite.new_scan(self.page_count+1)
+self.scan_via(name,mut st,sqlite.no_src)
+}
+// The same for any source of pages (see `fetch`).
+fn scan_via[e](self,name:Str,mut st:sqlite.Scan,src:|Int|->Res[Bytes,sqlite.Err] !e)->Res[List[(Int,List[sqlite.Value])],sqlite.Err] !e{
+sqlite.rescan(mut st)
 let t=self.lookup_table(name)?
 if t.is_virtual or t.root==0{
 return err(sqlite.Err.Unsupported("`{name}` is a virtual table"))
 }
 let gen=self.gen_exprs(t)?
-var st=sqlite.new_scan(self.page_count+1)
 var out:List[(Int,List[sqlite.Value])]=[]
 if t.without_rowid{
-self.walk_index(t.root,0,[],[],mut st)?
+self.walk_index(t.root,0,[],[],mut st,src)?
 for rec in st.keys{
 out.push((0,self.shape(t,0,rec,gen)?))
 }
 }else{
-self.walk_table(t.root,0,mut st)?
+self.walk_table(t.root,0,mut st,src)?
 for(rid,rec)in st.rows{
 out.push((rid,self.shape(t,rid,rec,gen)?))
 }
@@ -1421,6 +1473,11 @@ ok(rows.map(|r|r.1))
 }
 /// The row of a table with this rowid, or `none`. A table WITHOUT ROWID has none: use `lookup_key`.
 pub fn lookup(self,name:Str,rowid:Int)->Res[Opt[List[sqlite.Value]],sqlite.Err]{
+var st=sqlite.new_scan(self.page_count+1)
+self.lookup_via(name,rowid,mut st,sqlite.no_src)
+}
+fn lookup_via[e](self,name:Str,rowid:Int,mut st:sqlite.Scan,src:|Int|->Res[Bytes,sqlite.Err] !e)->Res[Opt[List[sqlite.Value]],sqlite.Err] !e{
+sqlite.rescan(mut st)
 let t=self.lookup_table(name)?
 if t.is_virtual or t.root==0{
 return err(sqlite.Err.Unsupported("`{name}` is a virtual table"))
@@ -1429,14 +1486,18 @@ if t.without_rowid{
 return err(sqlite.Err.Unsupported("`{name}` is WITHOUT ROWID: it has no rowid, use lookup_key"))
 }
 let gen=self.gen_exprs(t)?
-var st=sqlite.new_scan(self.page_count+1)
-match self.find_rowid(t.root,rowid,mut st)?{
+match self.find_rowid(t.root,rowid,mut st,src)?{
 some(rec)=>ok(some(self.shape(t,rowid,rec,gen)?))
 none=>ok(none)
 }
 }
 /// The row of a table WITHOUT ROWID whose primary key is `key` (all its columns, in order), or `none`.
 pub fn lookup_key(self,name:Str,key:List[sqlite.Value])->Res[Opt[List[sqlite.Value]],sqlite.Err]{
+var st=sqlite.new_scan(self.page_count+1)
+self.lookup_key_via(name,key,mut st,sqlite.no_src)
+}
+fn lookup_key_via[e](self,name:Str,key:List[sqlite.Value],mut st:sqlite.Scan,src:|Int|->Res[Bytes,sqlite.Err] !e)->Res[Opt[List[sqlite.Value]],sqlite.Err] !e{
+sqlite.rescan(mut st)
 let t=self.lookup_table(name)?
 if not t.without_rowid{
 return err(sqlite.Err.BadArgument("`{name}` is not a table WITHOUT ROWID: use lookup"))
@@ -1444,12 +1505,11 @@ return err(sqlite.Err.BadArgument("`{name}` is not a table WITHOUT ROWID: use lo
 if key.is_empty(){
 return err(sqlite.Err.BadArgument("an empty key"))
 }
-var st=sqlite.new_scan(self.page_count+1)
 if t.pk_plain{
-self.walk_index(t.root,0,key,key,mut st)?
+self.walk_index(t.root,0,key,key,mut st,src)?
 }else{
 // A key in DESC or collated order cannot be followed by comparing: read the whole tree.
-self.walk_index(t.root,0,[],[],mut st)?
+self.walk_index(t.root,0,[],[],mut st,src)?
 var hits:List[List[sqlite.Value]]=[]
 for rec in st.keys{
 if self.cmp_prefix(rec,key)==0{
@@ -1466,6 +1526,11 @@ ok(some(self.shape(t,0,st.keys[0],gen)?))
 }
 /// The entries of an index whose first values are between `lo` and `hi` (both included; `[]` is no bound), in index order. An entry is the record of the index: the key values, then the rowid (for a table WITHOUT ROWID the primary key columns the key does not hold). `[]` and `[]` give all the entries. A search with a bound needs an index of `plain` keys (else `Unsupported`).
 pub fn index_range(self,name:Str,lo:List[sqlite.Value],hi:List[sqlite.Value])->Res[List[List[sqlite.Value]],sqlite.Err]{
+var st=sqlite.new_scan(self.page_count+1)
+self.index_range_via(name,lo,hi,mut st,sqlite.no_src)
+}
+fn index_range_via[e](self,name:Str,lo:List[sqlite.Value],hi:List[sqlite.Value],mut st:sqlite.Scan,src:|Int|->Res[Bytes,sqlite.Err] !e)->Res[List[List[sqlite.Value]],sqlite.Err] !e{
+sqlite.rescan(mut st)
 let ix=match self.index(name){
 some(x)=>x
 none=>return err(sqlite.Err.NoIndex(name))
@@ -1476,23 +1541,26 @@ return err(sqlite.corrupt("the index `{name}` has no root page"))
 if(not lo.is_empty()or not hi.is_empty())and not ix.plain{
 return err(sqlite.Err.Unsupported("the index `{name}` has an expression, a WHERE, a DESC key or a collation other than BINARY"))
 }
-var st=sqlite.new_scan(self.page_count+1)
-self.walk_index(ix.root,0,lo,hi,mut st)?
+self.walk_index(ix.root,0,lo,hi,mut st,src)?
 ok(st.keys)
 }
 /// The rows of the table found through `index_range` (the rowid at the end of an entry, or the primary key for a table WITHOUT ROWID), in index order.
 pub fn index_rows(self,name:Str,lo:List[sqlite.Value],hi:List[sqlite.Value])->Res[List[List[sqlite.Value]],sqlite.Err]{
+var st=sqlite.new_scan(self.page_count+1)
+self.index_rows_via(name,lo,hi,mut st,sqlite.no_src)
+}
+fn index_rows_via[e](self,name:Str,lo:List[sqlite.Value],hi:List[sqlite.Value],mut st:sqlite.Scan,src:|Int|->Res[Bytes,sqlite.Err] !e)->Res[List[List[sqlite.Value]],sqlite.Err] !e{
 let ix=match self.index(name){
 some(x)=>x
 none=>return err(sqlite.Err.NoIndex(name))
 }
 let t=self.lookup_table(ix.table)?
-let entries=self.index_range(name,lo,hi)?
+let entries=self.index_range_via(name,lo,hi,mut st,src)?
 var out:List[List[sqlite.Value]]=[]
 for e in entries{
 if t.without_rowid{
 let want=sqlite.pk_of_entry(t,ix,e)?
-match self.lookup_key(ix.table,want)?{
+match self.lookup_key_via(ix.table,want,mut st,src)?{
 some(r)=>out.push(r)
 none=>return err(sqlite.corrupt("an index entry names a row that is not in the table"))
 }
@@ -1502,7 +1570,7 @@ return err(sqlite.corrupt("an empty index entry"))
 }
 match e[e.len()-1]{
 Int(rid)=>{
-match self.lookup(ix.table,rid)?{
+match self.lookup_via(ix.table,rid,mut st,src)?{
 some(r)=>out.push(r)
 none=>return err(sqlite.corrupt("an index entry names a row that is not in the table"))
 }
@@ -1602,9 +1670,19 @@ ok(out)
 }
 // Reads the header and the schema.
 fn open_bytes(data:Bytes)->Res[sqlite.Db,sqlite.Err]{
-let n=data.len()
+let db=sqlite.open_head(data,data.len(),false)?
+if db.page_count==0{
+return ok(db)
+}
+var st=sqlite.new_scan(db.page_count+1)
+sqlite.load_schema(db,mut st,sqlite.no_src)
+}
+// Reads the header: `head` holds the first bytes of the file (all of it for a database in memory), `n` is the length of the file, `file` says the pages come from a source.
+fn open_head(head:Bytes,n:Int,file:Bool)->Res[sqlite.Db,sqlite.Err]{
+let data=head
+let held=if file{Bytes.of([])}else{head}
 let magic="SQLite format 3".to_bytes()
-let empty=sqlite.Db{data:data,page_size:4096,page_count:0,reserved:0,encoding:"UTF-8",enc:1,user_version:0,application_id:0,schema_cookie:0,schema_format:0,change_counter:0,freelist_pages:0,sqlite_version:0,wal_mode:false,schema:[],tables:[],indexes:[]}
+let empty=sqlite.Db{data:held,from_file:file,flen:n,page_size:4096,page_count:0,reserved:0,encoding:"UTF-8",enc:1,user_version:0,application_id:0,schema_cookie:0,schema_format:0,change_counter:0,freelist_pages:0,sqlite_version:0,wal_mode:false,schema:[],tables:[],indexes:[]}
 if n==0{
 return ok(empty)
 }
@@ -1658,9 +1736,13 @@ if format>4{
 return err(sqlite.Err.Unsupported("the schema format {format}"))
 }
 let e=if enc==0{1}else{enc}
-var db=sqlite.Db{data:data,page_size:ps,page_count:count,reserved:reserved,encoding:if e==1{"UTF-8"}else if e==2{"UTF-16le"}else{"UTF-16be"},enc:e,user_version:sqlite.rd32(data,60),application_id:sqlite.rd32(data,68),schema_cookie:sqlite.rd32(data,40),schema_format:format,change_counter:sqlite.rd32(data,24),freelist_pages:sqlite.rd32(data,36),sqlite_version:sqlite.rd32(data,96),wal_mode:data[19]==2,schema:[],tables:[],indexes:[]}
-var st=sqlite.new_scan(count+1)
-db.walk_table(1,0,mut st)?
+let db=sqlite.Db{data:held,from_file:file,flen:n,page_size:ps,page_count:count,reserved:reserved,encoding:if e==1{"UTF-8"}else if e==2{"UTF-16le"}else{"UTF-16be"},enc:e,user_version:sqlite.rd32(data,60),application_id:sqlite.rd32(data,68),schema_cookie:sqlite.rd32(data,40),schema_format:format,change_counter:sqlite.rd32(data,24),freelist_pages:sqlite.rd32(data,36),sqlite_version:sqlite.rd32(data,96),wal_mode:data[19]==2,schema:[],tables:[],indexes:[]}
+ok(db)
+}
+// Reads the schema table into the database.
+fn load_schema[e](db0:sqlite.Db,mut st:sqlite.Scan,src:|Int|->Res[Bytes,sqlite.Err] !e)->Res[sqlite.Db,sqlite.Err] !e{
+var db=db0
+db.walk_table(1,0,mut st,src)?
 var entries:List[sqlite.Entry]=[]
 for(_r,rec)in st.rows{
 if rec.len()<5{
@@ -1784,15 +1866,8 @@ pos+=24+ps
 }
 false
 }
-/// The database in the file at `path`. A `path-journal` of more than 512 bytes that starts with the journal magic is a writer that did not finish (a journal that
-/// names a super-journal is refused too): `Err(HotJournal)`. A journal of 512 bytes or less, or with a zero header (the leftover of `journal_mode=PERSIST`),
-/// is not hot and the file opens. A database whose `path-wal` holds a committed transaction is `Err(Wal)` (the committed changes are in that file and not merged);
-/// a log of 32 bytes or one with no commit frame is nothing and the main file is read.
-pub fn open(path:Str)->Res[sqlite.Db,sqlite.Err]!fs{
-let data=match fs.read_bytes(path){
-ok(d)=>d
-err(e)=>return err(sqlite.Err.Io("{e}"))
-}
+// The files that sit beside a database and say its latest state is not in it: a hot rollback journal and a log with a committed transaction.
+fn check_sidecars(path:Str)->Res[(),sqlite.Err]!fs{
 let journal="{path}-journal"
 if fs.exists(journal){
 match fs.metadata(journal){
@@ -1829,7 +1904,129 @@ err(_)=>{}
 err(_)=>{}
 }
 }
+ok(())
+}
+/// The database in the file at `path`. A `path-journal` of more than 512 bytes that starts with the journal magic is a writer that did not finish (a journal that
+/// names a super-journal is refused too): `Err(HotJournal)`. A journal of 512 bytes or less, or with a zero header (the leftover of `journal_mode=PERSIST`),
+/// is not hot and the file opens. A database whose `path-wal` holds a committed transaction is `Err(Wal)` (the committed changes are in that file and not merged);
+/// a log of 32 bytes or one with no commit frame is nothing and the main file is read.
+pub fn open(path:Str)->Res[sqlite.Db,sqlite.Err]!fs{
+let data=match fs.read_bytes(path){
+ok(d)=>d
+err(e)=>return err(sqlite.Err.Io("{e}"))
+}
+sqlite.check_sidecars(path)?
 sqlite.open_bytes(data)
+}
+// One page of an open file for the reader of a `FileDb`: `page_size` bytes (fewer at the end of the file, which `fetch` calls a truncated file).
+fn fread(f:fs.File,ps:Int,pno:Int)->Res[Bytes,sqlite.Err]!fs{
+match f.read_at((pno-1)*ps,ps){
+ok(b)=>ok(b)
+err(e)=>err(sqlite.Err.Io("{e}"))
+}
+}
+/// A database that stays in its file (9.234): `open_file` reads the header and the schema and keeps the open file; a read of a table or an index asks the file
+/// for the pages it walks, through a cache of the most recent ones (the oldest page goes first). The working set is the cache (`cache_pages` pages) and the
+/// result of the call, not the file, so a database larger than memory can be searched. `db` is the same `sqlite.Db` that `from_bytes` gives (header fields,
+/// `tables`, `indexes`) but holds no page. The reads are the ones of `sqlite.Db` of the same names; `sqlite.sql` is not here (it reads a `Db` in memory). The
+/// cache and the open file belong to this value (`mut self`), so two tasks do not share one; the reader is the one code of `from_bytes`, run with a source of
+/// pages whose effect is `fs` here and nothing there.
+pub struct FileDb{
+pub db:sqlite.Db
+file:fs.File
+st:sqlite.Scan
+}
+/// The database in the file at `path`, kept open, with a cache of 8 MiB of pages (at least 16 pages). The checks of `open` hold (a hot journal is `HotJournal`, a log
+/// with a committed transaction is `Wal`); a damaged file is an `Err`, never a trap.
+pub fn open_file(path:Str)->Res[sqlite.FileDb,sqlite.Err]!fs{
+sqlite.open_file_with(path,0)
+}
+/// `open_file` with a cache of `cache_pages` pages (0 for the default; at most 1,000,000).
+pub fn open_file_with(path:Str,cache_pages:Int)->Res[sqlite.FileDb,sqlite.Err]!fs{
+if cache_pages<0 or cache_pages>1000000{
+return err(sqlite.Err.BadArgument("cache_pages is {cache_pages}, not 0 to 1000000"))
+}
+let f=match fs.open(path){
+ok(x)=>x
+err(e)=>return err(sqlite.Err.Io("{e}"))
+}
+sqlite.check_sidecars(path)?
+let n=match f.len(){
+ok(x)=>x
+err(e)=>return err(sqlite.Err.Io("{e}"))
+}
+let head=match f.read_at(0,100){
+ok(x)=>x
+err(e)=>return err(sqlite.Err.Io("{e}"))
+}
+let db0=sqlite.open_head(head,n,true)?
+var cap=cache_pages
+if cap==0{
+cap=8388608/db0.page_size
+if cap<16{
+cap=16
+}
+}
+var st=sqlite.new_scan(db0.page_count+1)
+st.cap=cap
+if db0.page_count==0{
+return ok(sqlite.FileDb{db:db0,file:f,st:st})
+}
+let ps=db0.page_size
+let db=sqlite.load_schema(db0,mut st,|pno|sqlite.fread(f,ps,pno))?
+ok(sqlite.FileDb{db:db,file:f,st:st})
+}
+impl sqlite.FileDb{
+/// `Db.scan_with_rowid` over the file.
+pub fn scan_with_rowid(mut self,name:Str)->Res[List[(Int,List[sqlite.Value])],sqlite.Err]!fs{
+let f=self.file
+let ps=self.db.page_size
+self.db.scan_via(name,mut self.st,|pno|sqlite.fread(f,ps,pno))
+}
+/// `Db.scan` over the file.
+pub fn scan(mut self,name:Str)->Res[List[List[sqlite.Value]],sqlite.Err]!fs{
+let rows=self.scan_with_rowid(name)?
+ok(rows.map(|r|r.1))
+}
+/// `Db.lookup` over the file: the pages from the root to the leaf, and the overflow pages of the row.
+pub fn lookup(mut self,name:Str,rowid:Int)->Res[Opt[List[sqlite.Value]],sqlite.Err]!fs{
+let f=self.file
+let ps=self.db.page_size
+self.db.lookup_via(name,rowid,mut self.st,|pno|sqlite.fread(f,ps,pno))
+}
+/// `Db.lookup_key` over the file.
+pub fn lookup_key(mut self,name:Str,key:List[sqlite.Value])->Res[Opt[List[sqlite.Value]],sqlite.Err]!fs{
+let f=self.file
+let ps=self.db.page_size
+self.db.lookup_key_via(name,key,mut self.st,|pno|sqlite.fread(f,ps,pno))
+}
+/// `Db.index_range` over the file: the pages of the range only.
+pub fn index_range(mut self,name:Str,lo:List[sqlite.Value],hi:List[sqlite.Value])->Res[List[List[sqlite.Value]],sqlite.Err]!fs{
+let f=self.file
+let ps=self.db.page_size
+self.db.index_range_via(name,lo,hi,mut self.st,|pno|sqlite.fread(f,ps,pno))
+}
+/// `Db.index_rows` over the file.
+pub fn index_rows(mut self,name:Str,lo:List[sqlite.Value],hi:List[sqlite.Value])->Res[List[List[sqlite.Value]],sqlite.Err]!fs{
+let f=self.file
+let ps=self.db.page_size
+self.db.index_rows_via(name,lo,hi,mut self.st,|pno|sqlite.fread(f,ps,pno))
+}
+/// How many pages were read from the file so far (a page that the cache held is not counted again).
+pub fn page_reads(self)->Int{
+self.st.reads
+}
+/// How many pages the cache holds now (never more than `cache_pages`).
+pub fn cached_pages(self)->Int{
+self.st.cache.len()
+}
+/// Closes the file.
+pub fn close(self)->Res[(),sqlite.Err]!fs{
+match self.file.close(){
+ok(_)=>ok(())
+err(e)=>err(sqlite.Err.Io("{e}"))
+}
+}
 }
 // ====================================================================================================
 // SQL (6.6f1): `sqlite.sql(db, "SELECT ...", params)`. The values, their conversions and their order first; then the text of a statement

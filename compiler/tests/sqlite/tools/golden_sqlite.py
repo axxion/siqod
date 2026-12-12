@@ -3,6 +3,7 @@
 
   golden_sqlite.py small DIR       writes the small databases (the ones committed in ../dbs)
   golden_sqlite.py big DIR         writes the big ones (made at test time: every page size, deep trees, long overflow chains, UTF-16, auto-vacuum, WAL)
+  golden_sqlite.py huge FILE MIB   writes one database of about MIB MiB (9.234 acceptance, 300; made locally, never committed)
   golden_sqlite.py dump DIR [...]  prints the dump of every *.db in the directories (sorted by name), the format tests/sqlite/src/main.sq prints
   golden_sqlite.py check           dumps ../dbs and compares it with ../expected.txt
   golden_sqlite.py check DIR       opens every *.db of DIR (a copy: a hot journal is rolled back on the copy, DIR is not touched), runs integrity_check and
@@ -607,6 +608,36 @@ def make_big(d):
     make_autovac(os.path.join(d, "autovac_4k.db"), 4096, 4000, "FULL")
     make_wal_checkpointed(os.path.join(d, "wal_checkpointed.db"))
     make_wal_pending(os.path.join(d, "wal_pending.db"))
+
+
+def huge_row(i):
+    """The row `i` of the big file: the key is a function of the id, so a reader can check a row without a second copy of the data."""
+    return (i, (i * 2654435761) % 1000003, "row%d-" % i + "x" * (150 + i % 100), bytes([(i + j) & 255 for j in range(16)]))
+
+
+def make_huge(path, mib):
+    """A database of about `mib` MiB (page size 4096): the table t(id INTEGER PRIMARY KEY, k, s, b) and the index t_k on k. For the 9.234 acceptance, made
+    locally and never committed: `golden_sqlite.py huge FILE 300`."""
+    if os.path.exists(path):
+        os.remove(path)
+    con = sqlite3.connect(path)
+    con.execute("PRAGMA page_size=4096")
+    con.execute("PRAGMA journal_mode=OFF")
+    con.execute("PRAGMA synchronous=OFF")
+    con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, s TEXT, b BLOB)")
+    con.execute("CREATE INDEX t_k ON t(k)")
+    n = 0
+    target = mib * 1024 * 1024
+    while True:
+        con.executemany("INSERT INTO t VALUES(?,?,?,?)", (huge_row(i) for i in range(n, n + 50000)))
+        n += 50000
+        con.commit()
+        if os.path.getsize(path) >= target:
+            break
+    con.execute("ANALYZE")
+    con.commit()
+    con.close()
+    return n
 
 
 # ------------------------------------------------------------------------------------------------ the log (WAL) header and frames
@@ -1217,6 +1248,8 @@ def main():
         make_small(sys.argv[2])
     elif cmd == "big":
         make_big(sys.argv[2])
+    elif cmd == "huge":
+        print("rows: %d" % make_huge(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 300))
     elif cmd == "dump":
         sys.stdout.buffer.write(dump_dirs(sys.argv[2:]).encode("utf-8"))
     elif cmd == "check" and len(sys.argv) > 2:
@@ -1242,7 +1275,7 @@ def main():
             sys.exit(1)
         print("ok: %d lines" % got.count("\n"))
     else:
-        sys.exit("usage: golden_sqlite.py small|big|dump|check [DIR]|mutate|fixtures DIR|rollback DIR OUT|replay PLAN DB")
+        sys.exit("usage: golden_sqlite.py small|big|huge FILE MIB|dump|check [DIR]|mutate|fixtures DIR|rollback DIR OUT|replay PLAN DB")
 
 
 if __name__ == "__main__":

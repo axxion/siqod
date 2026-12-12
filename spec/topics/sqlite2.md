@@ -1,0 +1,14 @@
+# Topic: sqlite2
+
+The rest of `std.sqlite`: a database that stays in its file, the pager, and the table writer. `siq topic sqlite` has the reader.
+
+## A database in its file: `open_file`
+
+`sqlite.open(path)` and `from_bytes` hold the whole file, so a database larger than memory cannot be opened. `sqlite.open_file(path)` (or `open_file_with(path, cache_pages)`, `!fs`) reads page 1 and the schema, keeps the file open and answers `FileDb`, whose `mut self` methods `scan`, `scan_with_rowid`, `lookup`, `lookup_key`, `index_range`, `index_rows` are those of `Db` with the same results and the same errors, reading only the pages a walk needs through a cache of the most recent pages (8 MiB, or `cache_pages`; the oldest goes first). `f.db` is the `Db` (header fields, `tables`, `indexes`) with no page in it; `page_reads()` and `cached_pages()` count; `close()`. The same checks as `open` (a hot journal is `HotJournal`, a committed log is `Wal`). Native only (the interpreter has no open files; `fs.memory()` is for the pager). `sqlite.sql` reads a `Db` in memory, not a `FileDb`. A 310 MiB database: 2,000 lookups and an index range with its rows run in under 25 MiB; `scan` still builds the whole result list, so its memory is the result's.
+
+Design: the reader is one code for both. Its page functions take the source of pages as a closure `|Int| -> Res[Bytes, sqlite.Err] !e` (an effect variable), so for `from_bytes` the source is never called and the reader is pure, and for a file it is `!fs`. The cache lives in the scan state; `FileDb` owns it and the file.
+
+## The pager: writing whole pages
+
+`sqlite.pager_open(path, page_size)` (0: from the header) opens a database for writing (made when it is not there); a `path-journal` a crash left is rolled back first (pages are put back while their checksums hold, a torn tail ends it, a count of -1 reads to the end, several headers are read, the file is cut to its old size, synced, the journal deleted and the directory synced). `begin`, `write_page(n, bytes)`, `truncate(pages)`, `read_page(n)`, `commit`, `rollback`, `close`, all `!fs`; no b-tree yet. `commit` sets the change counter (24), version-valid-for (92) and size (28) of page 1 when it has the SQLite header. Order: journal body, sync, `sync_dir`, patch the count, sync, database pages, sync, delete the journal, `sync_dir`; pages that share a sector with a changed page are journaled (`with_sector`). After any failed call that touched the disk every later call is `Io` until the database is opened again. A power cut leaves the file as before or as after, never a mix (tested: 1,000 random plans cut at every sync and at random places, five broken orders caught, Python opens every cut). No locks: a commit finding a journal gets `Io`, but opening a database during another writer's commit rolls that journal back (one writer, by contract). WAL databases, a super-journal, TRUNCATE and PERSIST modes are refused or not written.
+

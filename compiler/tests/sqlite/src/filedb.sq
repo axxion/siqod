@@ -1,0 +1,141 @@
+// `sqlite.open_file` against `sqlite.open`: for every *.db file of the directory given as the first argument (and a cache of 2 pages, which makes the
+// cache evict on every page of a walk), the header fields, every table's scan, a sample of rowid and key lookups, every index's full range and a bounded
+// range, and `index_rows` must say the same thing from the file and from the bytes. One line per database: what was compared and `same` or the first difference.
+use pkg.dump
+fn show_res(r:Res[List[List[sqlite.Value]],sqlite.Err])->Str{
+match r{
+ok(rows)=>rows.map(|row|dump.enc_row(row)).join("/")
+err(e)=>"ERR "+dump.variant(e)
+}
+}
+fn show_opt(r:Res[Opt[List[sqlite.Value]],sqlite.Err])->Str{
+match r{
+ok(o)=>match o{
+some(row)=>dump.enc_row(row)
+none=>"-"
+}
+err(e)=>"ERR "+dump.variant(e)
+}
+}
+fn show_rid(r:Res[List[(Int,List[sqlite.Value])],sqlite.Err])->Str{
+match r{
+ok(rows)=>rows.map(|p|"{p.0}:"+dump.enc_row(p.1)).join("/")
+err(e)=>"ERR "+dump.variant(e)
+}
+}
+fn compare(path:Str,cap:Int)->Str!fs{
+let mem=match sqlite.open(path){
+ok(d)=>d
+err(e)=>{
+return match sqlite.open_file_with(path,cap){
+ok(_)=>"file opened, bytes said {dump.variant(e)}"
+err(f)=>if dump.variant(f)==dump.variant(e){"same refusal {dump.variant(e)}"}else{"DIFFERENT refusal {dump.variant(e)} {dump.variant(f)}"}
+}
+}
+}
+var f=match sqlite.open_file_with(path,cap){
+ok(x)=>x
+err(e)=>return "DIFF the file did not open: {e}"
+}
+if "{f.db}"!="{mem}"or f.db.tables.len()!=mem.tables.len()or f.db.indexes.len()!=mem.indexes.len()or f.db.page_count!=mem.page_count or f.db.change_counter!=mem.change_counter{
+return "DIFF header or schema"
+}
+var rows=0
+var looks=0
+var ranges=0
+var bad=""
+for t in mem.tables{
+if t.is_virtual{
+continue
+}
+let a=show_rid(mem.scan_with_rowid(t.name))
+let b=show_rid(f.scan_with_rowid(t.name))
+if a!=b{
+bad="scan of {t.name}"
+break
+}
+let all=match mem.scan_with_rowid(t.name){
+ok(r)=>r
+err(_)=>[]
+}
+rows+=all.len()
+var k=0
+for(rid,row)in all{
+if k%5==0 and not t.without_rowid{
+if show_opt(mem.lookup(t.name,rid))!=show_opt(f.lookup(t.name,rid)){
+bad="lookup {t.name} {rid}"
+break
+}
+looks+=1
+}
+if k%5==0 and t.without_rowid{
+if show_opt(mem.lookup_key(t.name,row))!=show_opt(f.lookup_key(t.name,row)){
+bad="lookup_key {t.name}"
+break
+}
+looks+=1
+}
+k+=1
+}
+if bad!=""{
+break
+}
+if not t.without_rowid{
+if show_opt(mem.lookup(t.name,-7))!=show_opt(f.lookup(t.name,-7))or show_opt(mem.lookup(t.name,1000000000))!=show_opt(f.lookup(t.name,1000000000)){
+bad="missing lookup {t.name}"
+break
+}
+}
+}
+if bad==""{
+for ix in mem.indexes{
+let a=show_res(mem.index_range(ix.name,[],[]))
+let b=show_res(f.index_range(ix.name,[],[]))
+if a!=b{
+bad="index_range of {ix.name}"
+break
+}
+ranges+=1
+let ents=match mem.index_range(ix.name,[],[]){
+ok(r)=>r
+err(_)=>[]
+}
+if ents.len()>3{
+let lo=[ents[ents.len()/3][0]]
+let hi=[ents[2*ents.len()/3][0]]
+if show_res(mem.index_range(ix.name,lo,hi))!=show_res(f.index_range(ix.name,lo,hi)){
+bad="bounded range of {ix.name}"
+break
+}
+if show_res(mem.index_rows(ix.name,lo,hi))!=show_res(f.index_rows(ix.name,lo,hi)){
+bad="index_rows of {ix.name}"
+break
+}
+ranges+=2
+}
+}
+}
+let reads=f.page_reads()
+let held=f.cached_pages()
+let _c=f.close()
+if bad!=""{
+return "DIFF {bad}"
+}
+if cap>0 and held>cap{
+return "DIFF the cache holds {held} pages, more than {cap}"
+}
+"same: {mem.tables.len()} tables, {mem.indexes.len()} indexes, {rows} rows, {looks} lookups, {ranges} ranges"
+}
+fn main()->Res[(),Str]!io{
+let dir=arg(0)
+var names=fs.list_dir(dir).map_err(|e|"{e}")?
+names=names.sorted()
+for name in names{
+if not name.ends_with(".db"){
+continue
+}
+let path="{dir}/{name}"
+print("{name}: {compare(path,0)} | cache 2: {compare(path,2)}")
+}
+ok(())
+}

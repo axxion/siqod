@@ -581,3 +581,85 @@ fn python_opens_the_cuts_of_the_pager_and_the_pager_rolls_back_what_python_wrote
     assert_eq!(std::fs::read(rolled.join("hot_journal.db")).unwrap(), pre, "Python's rollback of its own hot journal");
     let _ = std::fs::remove_dir_all(&pkg);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// A database that stays in its file (9.234): `sqlite.open_file`
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+fn filedb_lines(exe: &Path, dir: &Path) -> String {
+    let o = common::run_exe(exe, &[&dir.to_string_lossy()]);
+    assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let text = common::text(&o.stdout);
+    assert!(!text.contains("DIFF"), "the file and the bytes differ:\n{text}");
+    text
+}
+
+/// `src/filedb.sq` opens every database of a directory twice, from the bytes and from the file (the default cache, then 2 pages, which evicts on every step of a walk),
+/// and asks both the same: the header and schema, every scan, a sample of rowid and key lookups, every index range, bounded ranges and `index_rows`. The committed
+/// databases, the big ones (every page size, UTF-16, auto-vacuum, a WAL file) and the fixtures (a hot journal and a committed log are refused the same way).
+#[test]
+fn a_database_read_from_its_file_says_what_the_same_bytes_say() {
+    let pkg = package("sqlite-filedb");
+    let exe = built(&pkg, "src/filedb.sq", "filedb.exe");
+    let text = filedb_lines(&exe, &pkg.join("dbs"));
+    assert_eq!(text.lines().count(), 14, "{text}");
+    assert!(text.lines().all(|l| l.contains(": same") && l.contains("| cache 2: same")), "{text}");
+    if let Some(py) = python() {
+        let big = common::scratch("sqlite-filedb-big");
+        let o = golden_run(&py, &[os("big"), big.as_os_str()]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let text = filedb_lines(&exe, &big);
+        assert!(text.lines().count() >= 12 && text.lines().all(|l| l.contains(": same") && l.contains("| cache 2: same")), "{text}");
+        let fx = common::scratch("sqlite-filedb-fixtures");
+        let o = golden_run(&py, &[os("fixtures"), fx.as_os_str()]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let text = filedb_lines(&exe, &fx);
+        assert!(text.contains("hot_journal.db: same refusal HotJournal") && text.contains("wal_full.db: same refusal Wal"), "{text}");
+        assert!(text.contains("persist_leftover.db: same:") && text.contains("wal_header_only.db: same:"), "{text}");
+        let _ = std::fs::remove_dir_all(&big);
+        let _ = std::fs::remove_dir_all(&fx);
+    }
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// A 24 MiB database (Python made it: about 120,000 rows and an index) is searched through the file: 2,000 lookups and a range of the index with the rows it names are
+/// right (each row checked against the formula that made it), the cache never holds more than its 2,048 pages (the 2,000 lookups touch fewer), and the range reads a few hundred pages, not 6,000.
+#[test]
+fn a_database_larger_than_the_cache_is_searched_by_reading_the_pages_it_needs() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3 with sqlite3");
+        return;
+    };
+    let pkg = package("sqlite-hugeprobe");
+    let exe = built(&pkg, "src/hugeprobe.sq", "hugeprobe.exe");
+    let dir = common::scratch("sqlite-hugeprobe-db");
+    let db = dir.join("huge.db");
+    let o = golden_run(&py, &[os("huge"), db.as_os_str(), os("24")]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let rows: i64 = String::from_utf8_lossy(&o.stdout).trim().trim_start_matches("rows: ").parse().unwrap();
+    let run = |mode: &str| {
+        let o = common::run_exe(&exe, &[&db.to_string_lossy(), mode, &rows.to_string()]);
+        assert!(o.status.success(), "{mode}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        common::text(&o.stdout)
+    };
+    // the number in front of `after` on the last line
+    let number = |text: &str, after: &str| -> i64 {
+        let last = text.lines().last().unwrap();
+        last.split(after).next().unwrap().rsplit(' ').find(|w| !w.is_empty()).unwrap().trim_end_matches(',').parse().unwrap()
+    };
+    let text = run("file-lookup");
+    assert!(text.contains("2000 lookups, 0 wrong"), "{text}");
+    assert!(text.lines().next().unwrap().contains("1 page reads"), "the open reads page 1 and the schema is on it: {text}");
+    let cached = number(&text, " pages cached");
+    assert!(cached > 1000 && cached <= 2048, "the cache holds at most its 2048 pages: {text}");
+    let text = run("file-range");
+    assert!(text.contains(" 0 wrong,"), "{text}");
+    let entries = number(&text, " entries");
+    assert!(entries > 0, "{text}");
+    let reads = number(&text, " page reads");
+    assert!(reads < 600, "a range of {entries} entries read {reads} pages: {text}");
+    let text = run("file-scan");
+    assert!(text.contains(&format!("scan: {rows} rows, 0 wrong")), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&pkg);
+}
