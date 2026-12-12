@@ -111,6 +111,8 @@ def main():
     ap.add_argument("--expect", type=int, default=0, help="the number of tasks the set must have")
     ap.add_argument("--alt", default="", help="a folder with sNNN.sq and sNNN.rs second references (NNN = the slot), copied beside the Python ones")
     ap.add_argument("--fixtures", action="store_true", help="a public fixture set: no id shuffling, skip the size rules")
+    ap.add_argument("--prefix", default="q", help="the letter of the task ids (default q; a later run of new tasks uses another, so an id never names two tasks)")
+    ap.add_argument("--id-seed", default=ID_SEED, help="the seed of the id shuffle and of the salts (default: the one of run 1; a new task set takes its own)")
     a = ap.parse_args()
     a.out, a.manifest, a.src = os.path.abspath(a.out), os.path.abspath(a.manifest), os.path.abspath(a.src)
     tasks = parse_sources(a.src)
@@ -128,10 +130,10 @@ def main():
 
     order = list(range(len(tasks)))
     if not a.fixtures:
-        random.Random(ID_SEED).shuffle(order)
+        random.Random(a.id_seed).shuffle(order)
     ids = {}
     for rank, idx in enumerate(order):
-        ids[tasks[idx]["slot"]] = "q%03d" % (rank + 1) if not a.fixtures else "f%02d" % tasks[idx]["slot"]
+        ids[tasks[idx]["slot"]] = "%s%03d" % (a.prefix, rank + 1) if not a.fixtures else "f%02d" % tasks[idx]["slot"]
     manifest = {"format": 1, "tasks": {}}
     problems = []
     for t in tasks:
@@ -153,7 +155,7 @@ def main():
             alt = os.path.join(a.alt, "s%03d%s" % (t["slot"], ext)) if a.alt else ""
             if alt and os.path.exists(alt):
                 shutil.copyfile(alt, os.path.join(author, "ref", tid + ext))
-        salt = common.sha256_bytes(f"{ID_SEED}/{tid}".encode())[:16]
+        salt = common.sha256_bytes(f"{a.id_seed}/{tid}".encode())[:16]
         vis, hid, seen = [], [], set()
         plain = []
         if not a.fixtures and not (8 <= len(cases) <= 20):
