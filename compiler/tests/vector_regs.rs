@@ -58,3 +58,52 @@ fn vector_arithmetic_is_made_in_the_result_register() {
     let added = movaps_register_copies(&five) - movaps_register_copies(&one);
     assert!(added <= 4 * 18, "{added} register copies in four added pairs of functions: the vector operations are made through xmm0 and xmm1 again");
 }
+
+/// `k` copies of the loop of the packed 4 x 4 tile: eight accumulators, two loads of `b`, four splats and the products, with the stores of the
+/// accumulators after the loop (the exit edge of the loop reads the loop parameters).
+fn tile_program(k: usize) -> String {
+    let mut s = String::from("use std.io\n");
+    for i in 0..k {
+        s += &format!(
+            "fn tile{i}(pa: List[Float], pb: List[Float], mut c: List[Float], n: Int, len: Int) {{\n    var c00 = F64x2.load(c, 0)\n    var c01 = F64x2.load(c, 2)\n    var c10 = F64x2.load(c, n)\n    var c11 = F64x2.load(c, n + 2)\n    var c20 = F64x2.load(c, 2 * n)\n    var c21 = F64x2.load(c, 2 * n + 2)\n    var c30 = F64x2.load(c, 3 * n)\n    var c31 = F64x2.load(c, 3 * n + 2)\n    var p = 0\n    let end = len * 4\n    while p < end {{\n        let b0 = F64x2.load(pb, p)\n        let b1 = F64x2.load(pb, p + 2)\n        let s0 = F64x2.splat(pa[p])\n        c00 = c00 + s0 * b0\n        c01 = c01 + s0 * b1\n        let s1 = F64x2.splat(pa[p + 1])\n        c10 = c10 + s1 * b0\n        c11 = c11 + s1 * b1\n        let s2 = F64x2.splat(pa[p + 2])\n        c20 = c20 + s2 * b0\n        c21 = c21 + s2 * b1\n        let s3 = F64x2.splat(pa[p + 3])\n        c30 = c30 + s3 * b0\n        c31 = c31 + s3 * b1\n        p += 4\n    }}\n    c00.store(mut c, 0)\n    c01.store(mut c, 2)\n    c10.store(mut c, n)\n    c11.store(mut c, n + 2)\n    c20.store(mut c, 2 * n)\n    c21.store(mut c, 2 * n + 2)\n    c30.store(mut c, 3 * n)\n    c31.store(mut c, 3 * n + 2)\n}}\n"
+        );
+    }
+    s += "pub fn main() !io {\n    var c = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]\n    let a = [1.5, 2.25, -0.5, 4.0, 8.5, 0.25, 3.0, 1.0, 1.5, 2.25, -0.5, 4.0, 8.5, 0.25, 3.0, 1.0]\n";
+    for i in 0..k {
+        s += &format!("    tile{i}(a, a, mut c, 4, 2)\n");
+    }
+    s += "    io.print(\"{c[0]}\")\n}\n";
+    s
+}
+
+/// `movdqu xmm, [rbp + disp]` and `movdqu [rbp + disp], xmm` (`F3 [REX] 0F 6F` and `0F 7F` with the base rbp and a displacement of one or four
+/// bytes): a vector that lives in the frame.
+fn frame_vector_accesses(b: &[u8]) -> usize {
+    let mut n = 0;
+    for j in 0..b.len().saturating_sub(5) {
+        if b[j] != 0xf3 {
+            continue;
+        }
+        let k = if b[j + 1] == 0x44 { j + 2 } else { j + 1 };
+        if b[k] == 0x0f && (b[k + 1] == 0x6f || b[k + 1] == 0x7f) && matches!(b[k + 2] & 0xc7, 0x45 | 0x85) {
+            n += 1;
+        }
+    }
+    n
+}
+
+#[test]
+fn the_accumulators_of_a_loop_stay_in_registers() {
+    let image = |k: usize| match common::build_target_with(&format!("vtile{k}"), &tile_program(k), "linux", &[]) {
+        Some(Ok(b)) => b,
+        other => panic!("the program does not build: {other:?}"),
+    };
+    let (one, five) = (image(1), image(5));
+    assert!(five.len() > one.len());
+    // Twelve vectors are live in the loop (eight accumulators, two loads, a splat and a product): eleven registers kept a loop parameter in the
+    // frame (a load and a store a step), and with the code after the loop placed before the body (the order of `rpo`) the parameters of the
+    // block with the stores took the registers and five accumulators lived in the frame. With xmm15 and the body placed before the code after
+    // the loop, none of the four added functions has a vector in the frame.
+    let added = frame_vector_accesses(&five) - frame_vector_accesses(&one);
+    assert_eq!(added, 0, "{added} accesses to vectors in the frame in four added copies of the tile's loop");
+}

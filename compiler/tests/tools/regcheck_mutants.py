@@ -76,6 +76,8 @@ MUTANTS = [
      [("codegen.sq", "is_some(){\nreuse[v].push(Hint.HReuse(args[0]))", "is_some(){\nreuse[v].push(Hint.HReuse(args[1]))")]),
     ("m29", "a float block parameter takes the register of its argument although another value holds it (the hint ignores that the register is taken)", "alloc",
      [("codegen.sq", "let k=free_index(free_f,x)\nif k>=0 and x<16{\nlet _gone=free_f.remove(k)\ngot=some(Loc.LocXmm(x))", "let k=free_index(free_f,x)\nif x<16{\nif k>=0{\nlet _gone=free_f.remove(k)\n}\ngot=some(Loc.LocXmm(x))")]),
+    ("m30", "xmm15 is the scratch register of floats and of the cycles of parallel moves and is also handed out (9.424)", "alloc",
+     [("codegen.sq", "if self.a.arm or self.a.rv{\n15\n}else{\n13\n}", "if self.a.arm or self.a.rv{\n15\n}else{\n15\n}")]),
     ("m25", "the entry block's last parameter is not moved from its argument register (emitted code)", "emitter",
      [("codegen.sq", "some(src)=>moves.push((self.loc[params[i]],src,self.mv(params[i])))", "some(src)=>{\nif i+1<params.len(){\nmoves.push((self.loc[params[i]],src,self.mv(params[i])))\n}\n}")]),
     ("m20", "an out-of-line call path does not save its last register (emitted code)", "emitter",

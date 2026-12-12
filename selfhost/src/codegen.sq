@@ -47,7 +47,6 @@ const B8=x64.Size.B8
 const B16=x64.Size.B16
 const B32=x64.Size.B32
 const B64=x64.Size.B64
-const FSCRATCH=15
 const SCRATCH=11
 const MIN_INT=-9223372036854775807-1
 // The one quiet NaN a program can read out of a float (7.1): `Float.bits` and the stores of a `Buf` give these patterns.
@@ -912,6 +911,225 @@ IReuse(_,_,_,_)=>true
 IBuiltin(n,args)=>builtin_kind(cx,f,n,args)==2
 _=>false
 }
+}
+// ------------------------------------------------------------ block order
+// 9.423: the order the blocks are placed in, which is also the order of the positions the allocator's intervals are made from. It is the reverse
+// postorder of `rpo` with two changes for loops. (1) The blocks of a natural loop follow their header at once (in `rpo` the code after a loop
+// comes before the body, because the first target of a branch is visited first), so that the hull of a value that is live in the loop does not
+// take in the code after it: the accumulators of a loop of vectors were hulls over the stores that follow the loop, whose parameters then had no
+// register left, and the allocator spilled the accumulators, which end last. (2) A block with no parameters and no instructions that only jumps
+// (the edge that leaves a loop, made by the splitting of critical edges) is placed right after the block that branches to it, so that what its
+// jump reads (the loop parameters the exit edge passes on) is read before the body and not after it: its hull ends where the body reads it last,
+// the new value made from it takes its register, and the two are never live together. Every edge that is not a back edge still goes forward, so
+// every block follows the blocks that dominate it, as in `rpo`. A loop is left where `rpo` has it when a block of it has a predecessor outside it,
+// when it can be entered other than through its header, and when the code after it reads a value made in it other than through the arguments of an
+// edge that only jumps (`while i < n { acc += .. }` and then `acc` used: the hull of `acc` then ends in the middle of the body, because the code after the
+// loop comes before it, where after the body it would reach past the new value made from it); so is the whole function when the work would be more than
+// the sets cost.
+fn layout_order(f:sir.Func)->List[Int]{
+let rpo=f.rpo()
+let nb=f.blocks.len()
+var idx:List[Int]=[]
+var preds:List[List[Int]]=[]
+var latches:List[List[Int]]=[]
+var mark:List[Int]=[]
+var depth:List[Int]=[]
+for _b in 0..nb{
+idx.push(-1)
+preds.push([])
+latches.push([])
+mark.push(-1)
+depth.push(0)
+}
+for k in 0..rpo.len(){
+idx.set(rpo[k],k)
+}
+var loops=0
+for b in rpo{
+for t in sir.term_successors(f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)){
+preds[t].push(b)
+if idx[t]<=idx[b]{
+if latches[t].is_empty(){
+loops+=1
+}
+latches[t].push(b)
+}
+}
+}
+if loops==0 or loops*rpo.len()>4000000{
+return rpo
+}
+// Where each value is defined and the (value, block) pairs of its reads, those of a block that only jumps (an edge made by the splitting of critical
+// edges, moved below) left out: a loop whose values are read by the code after it, and not through the edge's arguments, keeps that code before its
+// body (`rpo`), where the hull of such a value ends in the middle of the body instead of after it.
+var def_blk:List[Int]=[]
+for _v in 0..f.values.len(){
+def_blk.push(-1)
+}
+for b in rpo{
+for v in f.blocks[b].params{
+def_blk.set(v,b)
+}
+for v in f.blocks[b].insts{
+def_blk.set(v,b)
+}
+}
+var uses_v:List[Int]=[]
+var uses_b:List[Int]=[]
+for b in rpo{
+let blk=f.blocks[b]
+var edge=false
+if b!=0 and blk.params.is_empty()and blk.insts.is_empty()and preds[b].len()==1{
+match blk.term.unwrap_or(sir.Term.TUnreachable){
+TJump(_,_)=>edge=true
+_=>{}
+}
+}
+if not edge{
+for v in blk.insts{
+match f.values[v].def{
+DInst(i)=>{
+for u in sir.inst_uses(i){
+uses_v.push(u)
+uses_b.push(b)
+}
+}
+DParam(_,_)=>{}
+}
+}
+for u in sir.term_uses(blk.term.unwrap_or(sir.Term.TUnreachable)){
+uses_v.push(u)
+uses_b.push(b)
+}
+}
+}
+if loops*(rpo.len()+uses_v.len())>8000000{
+return rpo
+}
+var order=rpo
+var id=0
+for h in rpo{
+if latches[h].is_empty(){
+continue
+}
+// The natural loop of `h`: the blocks that reach a latch without passing `h`.
+mark.set(h,id)
+var work:List[Int]=[]
+var members:List[Int]=[h]
+for l in latches[h]{
+if mark[l]!=id{
+mark.set(l,id)
+work.push(l)
+members.push(l)
+}
+}
+while not work.is_empty(){
+let x=work.pop().unwrap_or(0)
+for p in preds[x]{
+if mark[p]!=id{
+mark.set(p,id)
+work.push(p)
+members.push(p)
+}
+}
+}
+// One entry, the header: the entry block is not in the loop (unless it is the header) and no block but the header has a predecessor outside it.
+var plain=(h==rpo[0])or(mark[rpo[0]]!=id)
+for x in members{
+if x!=h{
+for p in preds[x]{
+if mark[p]!=id{
+plain=false
+}
+}
+}
+}
+if plain{
+for k in 0..uses_v.len(){
+let d=def_blk[uses_v[k]]
+if d>=0 and mark[d]==id and mark[uses_b[k]]!=id{
+plain=false
+}
+}
+}
+if plain{
+for x in members{
+depth.set(x,depth[x]+1)
+}
+// The blocks of the loop in their order, put after the header.
+var inside:List[Int]=[]
+var gap=false
+var seen_h=false
+for b in order{
+if b==h{
+seen_h=true
+}else if mark[b]==id{
+inside.push(b)
+}else if seen_h and inside.len()<members.len()-1{
+gap=true
+}
+}
+if gap{
+var out:List[Int]=[]
+for b in order{
+if b==h{
+out.push(b)
+for x in inside{
+out.push(x)
+}
+}else if mark[b]!=id{
+out.push(b)
+}
+}
+order=out
+}
+}
+id+=1
+}
+// The blocks that only jump out of a loop, right after the block that branches to them.
+var tramps:List[List[Int]]=[]
+var moved:List[Bool]=[]
+for _b in 0..nb{
+tramps.push([])
+moved.push(false)
+}
+var found=false
+for b in order{
+let blk=f.blocks[b]
+if b!=0 and blk.params.is_empty()and blk.insts.is_empty()and preds[b].len()==1{
+let p=preds[b][0]
+match blk.term.unwrap_or(sir.Term.TUnreachable){
+TJump(_,_)=>{
+if p!=b and depth[p]>depth[b]{
+tramps[p].push(b)
+moved.set(b,true)
+found=true
+}
+}
+_=>{}
+}
+}
+}
+if not found{
+return order
+}
+var out:List[Int]=[]
+for b in order{
+if not moved[b]{
+// A tramp may itself have a tramp after it (an exit of two loops at once, made in two steps): they are placed in turn.
+var stack:List[Int]=[b]
+while not stack.is_empty(){
+let x=stack.pop().unwrap_or(0)
+out.push(x)
+var k=tramps[x].len()
+while k>0{
+k-=1
+stack.push(tramps[x][k])
+}
+}
+}
+}
+out
 }
 // ------------------------------------------------------------ liveness and intervals
 struct Interval{
@@ -2213,7 +2431,7 @@ DParam(_,_)=>{}
 }
 false
 }
-fn allocate(ivs:List[Interval],nv:Int,arm:Bool,reserve:List[Int])->Alloc{
+fn allocate(ivs:List[Interval],nv:Int,arm:Bool,x86:Bool,reserve:List[Int])->Alloc{
 let caller=caller_saved(arm)
 let callee=callee_saved(arm)
 var loc:List[Loc]=[]
@@ -2234,7 +2452,8 @@ if not reserve.contains(r){
 free_int.push(r)
 }
 }
-var free_f:List[Int]=[2,3,4,5,6,7,8,9,10,11,12]
+// 9.424: on x86-64 xmm15 is the twelfth (taken last, so that a function that needs eleven or fewer is as it was).
+var free_f:List[Int]=if x86{[15,2,3,4,5,6,7,8,9,10,11,12]}else{[2,3,4,5,6,7,8,9,10,11,12]}
 // AArch64: floats live across calls take d8-d15, whose low halves callees keep (popped from the end).
 var free_cf:List[Int]=[]
 if arm{
@@ -3057,7 +3276,7 @@ _=>{}
 self.rc_kind=kind
 self.rc_idx=idx
 self.rc_wide=wide
-let plan=regcheck.Plan{f:f,order:self.order,elided:self.elided,extra:extra,call:call,inside:inside,kind:kind,idx:idx,flt:flt,wide:wide,arm:self.a.arm,slots:al.slots,saved:al.saved,saved_f:al.saved_f,keep_g:self.keep_g,keep_x:self.keep_x,reserve:if self.ec_on{[R8,R9]}else{[]},consts:consts}
+let plan=regcheck.Plan{f:f,order:self.order,elided:self.elided,extra:extra,call:call,inside:inside,kind:kind,idx:idx,flt:flt,wide:wide,arm:self.a.arm,rv:self.a.rv,fscratch:self.fs(),slots:al.slots,saved:al.saved,saved_f:al.saved_f,keep_g:self.keep_g,keep_x:self.keep_x,reserve:if self.ec_on{[R8,R9]}else{[]},consts:consts}
 for m in regcheck.check(plan){
 self.rc_errs.push(m)
 }
@@ -3066,7 +3285,7 @@ self.rc_errs.push(m)
 fn begin(mut self,f:sir.Func){
 self.f=f
 self.done=[]
-self.order=f.rpo()
+self.order=layout_order(f)
 self.unique=unique_updates(f,self.order)
 let facts=analyze(f,self.order,not self.a.rv)
 self.has_imm=facts.has_imm
@@ -3147,7 +3366,7 @@ at=j
 ivs.insert(at,Interval{value:nv+k,start:0,stop:stop,is_float:false,wide:false,crosses_call:crosses,hints:[]})
 }
 self.ec_on=elem_cache_worth(f,self.order,self.elided)
-let al=allocate(ivs,nv+wanted.len(),self.a.arm,if self.ec_on{[R8,R9]}else{[]})
+let al=allocate(ivs,nv+wanted.len(),self.a.arm,not(self.a.arm or self.a.rv),if self.ec_on{[R8,R9]}else{[]})
 self.tm.lap(timing.CG_ALLOC)
 var consts:List[(Int,Int,Int)]=[]
 for k in 0..wanted.len(){
@@ -3465,8 +3684,8 @@ for k in 0..from_stack.len(){
 let p=from_stack[k]
 let at=x64.mem_base(RBP,16+8*k)
 if self.is_float(p){
-self.a.movsd_load(FSCRATCH,at)
-self.fstore(p,FSCRATCH)
+self.a.movsd_load(self.fs(),at)
+self.fstore(p,self.fs())
 }else{
 self.a.load(x64.Size.B64,SCRATCH,at)
 self.store(p,SCRATCH)
@@ -3630,6 +3849,16 @@ LocStack(i)=>self.a.store(x64.Size.B64,self.mem(i),r)
 LocXmm(x)=>self.a.movq_xr(x,r)
 }
 }
+// 9.424: the xmm register the code uses as its scratch for floats (a float in memory on its way to somewhere, a stack argument, the temporary of a cycle of
+// parallel moves): on x86-64 xmm13, which the vector operations use inside one operation only (they use it in no operation that also uses this scratch),
+// so that xmm15 can hold a value; on AArch64 and RISC-V xmm15, as before (the RISC-V translation keeps f15 and f31 for itself, and no value lives in them).
+fn fs(self)->Int{
+if self.a.arm or self.a.rv{
+15
+}else{
+13
+}
+}
 // A copy of a scalar float between registers. On x86-64 the whole register is copied (`movaps`): `movsd` keeps the
 // destination's upper half, which makes every copy wait for the last write of the destination.
 fn fmov(mut self,d:Int,s:Int){
@@ -3744,7 +3973,7 @@ if m.0!=m.1{
 want.push(rc_move(m.0,m.1,m.2==Mv.MvV))
 }
 }
-let msg=regcheck.check_moves(self.f.name,want,self.rc_prims,[SCRATCH,32+FSCRATCH])
+let msg=regcheck.check_moves(self.f.name,want,self.rc_prims,[SCRATCH,32+self.fs()])
 if msg!=""{
 self.rc_errs.push(msg)
 }
@@ -3779,7 +4008,7 @@ self.mov_kind(m.0,m.1,m.2)
 // A cycle: save one destination in scratch and redirect its readers.
 let d=pending[0].0
 let kind=pending[0].2
-let tmp=if kind==Mv.MvI{Loc.LocReg(SCRATCH)}else{Loc.LocXmm(FSCRATCH)}
+let tmp=if kind==Mv.MvI{Loc.LocReg(SCRATCH)}else{Loc.LocXmm(self.fs())}
 self.mov_kind(tmp,d,kind)
 for i in 0..pending.len(){
 let m=pending[i]
@@ -3802,7 +4031,7 @@ self.parallel_moves(moves)
 if self.rc_on{
 // The moves of the edge as the checker derives them from the locations of the parameters and of the arguments.
 let want=regcheck.edge_moves(params,args,self.rc_kind,self.rc_idx,self.rc_wide)
-let msg=regcheck.check_moves(self.f.name,want,self.rc_prims,[SCRATCH,32+FSCRATCH])
+let msg=regcheck.check_moves(self.f.name,want,self.rc_prims,[SCRATCH,32+self.fs()])
 if msg!=""{
 self.rc_errs.push(msg)
 }
@@ -4761,12 +4990,12 @@ self.a.alu_ri(x64.ALU_SUB,x64.Size.B64,RSP,frame)
 for i in 0..stack.len(){
 let at=x64.mem_base(RSP,reserved+8*i)
 if self.is_float(stack[i]){
-self.fload(FSCRATCH,stack[i])
+self.fload(self.fs(),stack[i])
 if i<named.len()and named[i]and self.is_f32(stack[i]){
-self.a.cvtsd2ss(FSCRATCH,FSCRATCH)
-self.a.movss_store(at,FSCRATCH)
+self.a.cvtsd2ss(self.fs(),self.fs())
+self.a.movss_store(at,self.fs())
 }else{
-self.a.movsd_store(at,FSCRATCH)
+self.a.movsd_store(at,self.fs())
 }
 }else{
 self.load(SCRATCH,stack[i])
@@ -7729,19 +7958,19 @@ self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))
 self.a.jcc(x64.CC_AE,slow)
 let at=x64.mem_indexed(lr,ir,size,16)
 if float{
-self.fload(FSCRATCH,args[2])
+self.fload(self.fs(),args[2])
 // A NaN is stored as the canonical one (7.1).
-self.a.ucomisd(FSCRATCH,FSCRATCH)
+self.a.ucomisd(self.fs(),self.fs())
 let ok=self.a.new_label()
 self.a.jcc(x64.CC_NP,ok)
 self.a.mov_ri(SCRATCH,CANON_NAN)
-self.a.movq_xr(FSCRATCH,SCRATCH)
+self.a.movq_xr(self.fs(),SCRATCH)
 self.a.bind(ok)
 if size==4{
-self.a.cvtsd2ss(FSCRATCH,FSCRATCH)
-self.a.movss_store(at,FSCRATCH)
+self.a.cvtsd2ss(self.fs(),self.fs())
+self.a.movss_store(at,self.fs())
 }else{
-self.a.movsd_store(at,FSCRATCH)
+self.a.movsd_store(at,self.fs())
 }
 }else{
 let er=self.src(args[2],RDX)
@@ -7906,8 +8135,8 @@ self.a.jcc(x64.CC_AE,slow)
 if self.is_float(args[2]){
 var xr=self.xmm_of(args[2])
 if xr<0{
-self.fload(FSCRATCH,args[2])
-xr=FSCRATCH
+self.fload(self.fs(),args[2])
+xr=self.fs()
 }
 self.a.movsd_store(x64.mem_indexed(lr,ir,8,24),xr)
 }else{
@@ -8074,8 +8303,8 @@ self.store(v,RAX)
 let x=args[0]
 match self.class(x){
 ClsFloat=>{
-self.fload(FSCRATCH,x)
-self.fstore(v,FSCRATCH)
+self.fload(self.fs(),x)
+self.fstore(v,self.fs())
 }
 _=>{
 self.load(RAX,x)
@@ -8221,8 +8450,8 @@ self.a.bind(top)
 self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(RCX,8))
 self.a.jcc(x64.CC_AE,done)
 if float{
-self.a.movsd_load(FSCRATCH,x64.mem_indexed(RCX,RDX,8,24))
-self.a.sse_sd(x64.SSE_ADD,0,FSCRATCH)
+self.a.movsd_load(self.fs(),x64.mem_indexed(RCX,RDX,8,24))
+self.a.sse_sd(x64.SSE_ADD,0,self.fs())
 if self.f.ty(v)==types.Ty.TFloat(types.FloatTy.F32){
 // Each partial sum of singles is a single.
 self.a.cvtsd2ss(0,0)
@@ -8546,8 +8775,8 @@ let r=self.xmm_of(v)
 if r>=0{
 self.a.movsd_load(r,at)
 }else{
-self.a.movsd_load(FSCRATCH,at)
-self.fstore(v,FSCRATCH)
+self.a.movsd_load(self.fs(),at)
+self.fstore(v,self.fs())
 }
 }else{
 let w=self.dest(v)
@@ -8657,8 +8886,8 @@ let at=x64.mem_base(pr,self.fld_disp(args[0],k))
 if self.is_float(args[2]){
 var r=self.xmm_of(args[2])
 if r<0{
-self.fload(FSCRATCH,args[2])
-r=FSCRATCH
+self.fload(self.fs(),args[2])
+r=self.fs()
 }
 self.a.movsd_store(at,r)
 }else{
@@ -8953,8 +9182,8 @@ let xr=self.xmm_of(v)
 if xr>=0{
 self.a.movsd_load(xr,at)
 }else{
-self.a.movsd_load(FSCRATCH,at)
-self.fstore(v,FSCRATCH)
+self.a.movsd_load(self.fs(),at)
+self.fstore(v,self.fs())
 }
 return
 }
@@ -9038,12 +9267,12 @@ let xr=self.xmm_of(v)
 if xr>=0{
 self.load_scalar(et,at,RAX,xr)
 }else{
-self.load_scalar(et,at,RAX,FSCRATCH)
-self.fstore(v,FSCRATCH)
+self.load_scalar(et,at,RAX,self.fs())
+self.fstore(v,self.fs())
 }
 }else{
 let w=self.dest(v)
-self.load_scalar(et,at,w,FSCRATCH)
+self.load_scalar(et,at,w,self.fs())
 self.store(v,w)
 }
 return
@@ -9071,8 +9300,8 @@ let xr=self.xmm_of(v)
 if xr>=0{
 self.a.movsd_load(xr,at)
 }else{
-self.a.movsd_load(FSCRATCH,at)
-self.fstore(v,FSCRATCH)
+self.a.movsd_load(self.fs(),at)
+self.fstore(v,self.fs())
 }
 return
 }
@@ -9126,10 +9355,10 @@ if bv>=0{
 self.load(RCX,bv)
 at=x64.mem_base(RCX,disp+off)
 }
-self.load_scalar(ft,at,RDX,FSCRATCH)
+self.load_scalar(ft,at,RDX,self.fs())
 let slot=x64.mem_base(RAX,8+8*k)
 if is_float_ty(ft){
-self.a.movsd_store(slot,FSCRATCH)
+self.a.movsd_store(slot,self.fs())
 }else{
 self.a.store(B64,slot,RDX)
 }
@@ -9167,12 +9396,12 @@ at=x64.mem_base(RCX,disp+off)
 }
 match ft{
 TFloat(fl)=>{
-self.a.movsd_load(FSCRATCH,slot)
+self.a.movsd_load(self.fs(),slot)
 if fl==types.FloatTy.F32{
-self.a.cvtsd2ss(FSCRATCH,FSCRATCH)
-self.a.movss_store(at,FSCRATCH)
+self.a.cvtsd2ss(self.fs(),self.fs())
+self.a.movss_store(at,self.fs())
 }else{
-self.a.movsd_store(at,FSCRATCH)
+self.a.movsd_store(at,self.fs())
 }
 }
 _=>{
@@ -9243,12 +9472,12 @@ self.load(RCX,args[0])
 let at=x64.mem_base(RCX,0)
 match t{
 TFloat(fl)=>{
-self.fload(FSCRATCH,args[1])
+self.fload(self.fs(),args[1])
 if fl==types.FloatTy.F32{
-self.a.cvtsd2ss(FSCRATCH,FSCRATCH)
-self.a.movss_store(at,FSCRATCH)
+self.a.cvtsd2ss(self.fs(),self.fs())
+self.a.movss_store(at,self.fs())
 }else{
-self.a.movsd_store(at,FSCRATCH)
+self.a.movsd_store(at,self.fs())
 }
 }
 _=>{
@@ -9370,8 +9599,8 @@ self.fstore(v,0)
 // Compare xmm0 with the constant `f` (left in the scratch register).
 fn bound(mut self,f:Float){
 self.a.mov_ri(SCRATCH,f.bits())
-self.a.movq_xr(FSCRATCH,SCRATCH)
-self.a.ucomisd(0,FSCRATCH)
+self.a.movq_xr(self.fs(),SCRATCH)
+self.a.ucomisd(0,self.fs())
 }
 fn convert_float_int(mut self,v:Int,x:Int,dst:types.IntTy){
 let msg="a float does not fit in {types.int_name(dst)}"
@@ -9393,7 +9622,7 @@ let small=self.a.new_label()
 let done=self.a.new_label()
 self.bound(9223372036854775808.0)
 self.a.jcc(x64.CC_B,small)
-self.a.sse_sd(x64.SSE_SUB,0,FSCRATCH)
+self.a.sse_sd(x64.SSE_SUB,0,self.fs())
 self.a.cvttsd2si(RAX,0)
 self.a.mov_ri(SCRATCH,MIN_INT)
 self.a.alu_rr(x64.ALU_OR,B64,RAX,SCRATCH)
@@ -10011,12 +10240,12 @@ if pc.cls==6{
 self.load(SCRATCH,args[k])
 self.a.store(byte_size(pc.size),to,SCRATCH)
 }else if pc.cls==7{
-self.fload(FSCRATCH,args[k])
+self.fload(self.fs(),args[k])
 if pc.size==4{
-self.a.cvtsd2ss(FSCRATCH,FSCRATCH)
-self.a.movss_store(to,FSCRATCH)
+self.a.cvtsd2ss(self.fs(),self.fs())
+self.a.movss_store(to,self.fs())
 }else{
-self.a.movsd_store(to,FSCRATCH)
+self.a.movsd_store(to,self.fs())
 }
 }else if pc.cls==3{
 self.copy_bytes(imgs[k]+pc.off,sbase+pc.reg,pc.size)
@@ -10262,12 +10491,12 @@ self.a.alu_ri(x64.ALU_SUB,B64,RSP,frame)
 for i in 0..stack.len(){
 let m=x64.mem_base(RSP,places[i].0)
 if self.is_float(stack[i]){
-self.fload(FSCRATCH,stack[i])
+self.fload(self.fs(),stack[i])
 if single[i]and self.is_f32(stack[i]){
-self.a.cvtsd2ss(FSCRATCH,FSCRATCH)
-self.a.movss_store(m,FSCRATCH)
+self.a.cvtsd2ss(self.fs(),self.fs())
+self.a.movss_store(m,self.fs())
 }else{
-self.a.movsd_store(m,FSCRATCH)
+self.a.movsd_store(m,self.fs())
 }
 }else{
 self.load(SCRATCH,stack[i])
@@ -10615,11 +10844,11 @@ if pc.cls==0{
 self.a.load(B64,RAX,x64.mem_base(RSP,hi+8*pc.reg))
 self.a.store(B64,img,RAX)
 }else if pc.cls==1{
-self.a.movsd_load(FSCRATCH,x64.mem_base(RSP,hf+8*pc.reg))
-self.a.movsd_store(img,FSCRATCH)
+self.a.movsd_load(self.fs(),x64.mem_base(RSP,hf+8*pc.reg))
+self.a.movsd_store(img,self.fs())
 }else if pc.cls==2{
-self.a.movss_load(FSCRATCH,x64.mem_base(RSP,hf+8*pc.reg))
-self.a.movss_store(img,FSCRATCH)
+self.a.movss_load(self.fs(),x64.mem_base(RSP,hf+8*pc.reg))
+self.a.movss_store(img,self.fs())
 }else if pc.cls==3{
 self.copy_in(RSP,inb+pc.reg,imgs[k],pc.size)
 }else if pc.cls==4 or pc.cls==5{
@@ -10672,7 +10901,7 @@ src=x64.mem_base(RSP,hf+8*pc.reg)
 src=x64.mem_base(RSP,inb+pc.reg)
 }
 if is_float_ty(t){
-var x=FSCRATCH
+var x=self.fs()
 match dst{
 some(LocXmm(y))=>x=y
 _=>{}
@@ -10687,7 +10916,7 @@ match dst{
 some(LocReg(y))=>r=y
 _=>{}
 }
-self.load_scalar(t,src,r,FSCRATCH)
+self.load_scalar(t,src,r,self.fs())
 if stack_at>=0{
 self.a.store(B64,x64.mem_base(RSP,stack_at),SCRATCH)
 }
