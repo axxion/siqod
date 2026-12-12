@@ -837,8 +837,11 @@ cancel_flag:Int
 // Values moved into words (`task.sys_box`): word `k` is slot `k - 1`; freed slots are reused.
 boxes:List[Rv]
 free_boxes:List[Int]
-// Failures of tasks, kept for whoever joins them: the task, the message and the functions it passed through.
-failures:List[(Int,Str,List[Str])]
+// A step of a task under `task.supervise` runs now (`sys_catch_step`; a count, steps do not nest), and the `Shared` cells it has taken and not put
+// back: the cell, the value it held (a borrowing method of `Shared` can give it back after a trap) and whether the change is in place (`lock`,
+// `update_owned`: the value is gone and the trap ends the program).
+contained:Int
+held:List[(Int,Rv,Bool)]
 // The values of `Shared` and `Atomic` handles (`RInt(k)` is cell `k`), and whether a `Shared` one is locked.
 cells:List[Rv]
 locked:List[Bool]
@@ -870,11 +873,11 @@ pub tally_out:Map[Int,Int]
 }
 pub const COV_SIZE=65536
 pub fn new_interp(funcs:List[sir.Func],cx:tyctx.Cx)->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],failures:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false}
 }
 /// An interpreter for running a program: effects go to `host`.
 pub fn new_runner(funcs:List[sir.Func],cx:tyctx.Cx,host:|Str,List[Rv]|->Res[Rv,Str])->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),memo:Map.new(),pure:false,host:host,frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],failures:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),memo:Map.new(),pure:false,host:host,frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false}
 }
 const MAX_INT_FUEL=9223372036854775807
 fn pure_blocked(head:Str)->Bool{
@@ -2135,7 +2138,8 @@ self.frames=[]
 self.global=0
 self.boxes=[]
 self.free_boxes=[]
-self.failures=[]
+self.contained=0
+self.held=[]
 // A test that failed inside `with fs = ...` left the replacement in place.
 self.fakes=[0,0,0,0,0,0,0]
 }
@@ -2489,19 +2493,89 @@ self.task_op("task.sys_box",own[r])
 "task.sys_share_all"=>ok(Rv.RUnit)
 // A trap in a task ends the program at once, as it does natively (9.342): the unit of failure is the program. The
 // step is a plain call; its error runs up through the scheduler to the top, with the trace of the failed task.
-// (`failures` and `sys_rethrow` are for a failure that is kept as a value, 9.346.)
-"task.sys_try_step"=>self.call_closure(a[0],own[a[1],a[2]])
+// (`failures` and `sys_rethrow` are for a failure that is kept as a value: a task under `task.supervise`, 9.346.)
+"task.sys_try_step"=>{
+let contained=match a[3]{
+RBool(b)=>b
+_=>false
+}
+if not contained{
+return self.call_closure(a[0],own[a[1],a[2]])
+}
+// A task under `task.supervise`: its trap is kept as a value (a boxed `(message, where, trace)` in the result, `-2 - word`).
+let saved=self.frames
+self.frames=[]
+let mark=self.held.len()
+self.contained+=1
+let r=self.call_closure(a[0],own[a[1],a[2]])
+self.contained-=1
+match r{
+ok(x)=>{
+self.frames=saved
+ok(x)
+}
+err(msg)=>{
+// What no task can survive ends the program as it does without a supervisor (9.349, 9.348): a stack overflow, running out of memory, the
+// scheduler's word held (its state is gone), a `Shared` value being changed in place.
+var ends=msg.starts_with("stack overflow")or msg.starts_with("out of memory")or self.global==0
+for i in mark..self.held.len(){
+if self.held[i].2{
+ends=true
+}
+}
+if ends{
+return err(msg)
+}
+// A borrowing `Shared` method gives the value back and lets the lock go before the failure is kept.
+var i=self.held.len()
+while i>mark{
+i-=1
+let h=self.held[i]
+self.cells.set(h.0,h.1)
+self.locked.set(h.0,false)
+}
+while self.held.len()>mark{
+let _gone=self.held.pop()
+}
+var trace:List[Rv]=[]
+for fr in self.frames{
+trace.push(Rv.RStr(fr))
+}
+let at=if self.frames.is_empty(){""}else{self.frames[0]}
+let w=int_arg(self.task_op("task.sys_box",own[Rv.RAgg([Rv.RStr(msg),Rv.RStr(at),Rv.RList(trace)])])?)?
+self.frames=saved
+ok(Rv.RInt(-2-w))
+}
+}
+}
 "task.sys_rethrow"=>{
-let id=int_arg(a[0])?
-for i in 0..self.failures.len(){
-let fl=self.failures[i]
-if fl.0==id{
-let _gone=self.failures.remove(i)
-self.frames=fl.2
-return err(fl.1)
+let w=int_arg(a[0])?
+if w==0{
+return err("a task failed")
+}
+let failure=self.task_op("task.sys_unbox",own[a[0]])?
+match failure{
+RAgg(xs)=>{
+var trace:List[Str]=[]
+match xs[2]{
+RList(frames)=>{
+for fr in frames{
+match fr{
+RStr(name)=>trace.push(name)
+_=>{}
 }
 }
-err("a task failed")
+}
+_=>{}
+}
+self.frames=trace
+match xs[0]{
+RStr(msg)=>err(msg)
+_=>err("a task failed")
+}
+}
+_=>err("a task failed")
+}
 }
 "task.sys_fail"=>{
 match a[0]{
@@ -2530,12 +2604,35 @@ return err("deadlock: a `Shared` value is locked by a task that waits")
 }
 self.locked.set(k,true)
 let v=self.cells[k]
+if self.contained>0{
+// Under a supervisor: a change in place (`lock`, `update_owned`: the closure's last parameter is lent mutably or owned) cannot be undone, the
+// others work on a borrowed or copied value, which stays in the cell's place here so that a trap can give it back (9.348).
+// (The cells the compiler makes for an outer `var` that a closure changes are taken with the cell itself as `a[1]`: they are the failed task's own,
+// nobody reads them again, and they are not registered.)
+match a[1]{
+RClosure(fid,_)=>{
+let f=self.funcs[fid]
+let n=f.params.len()
+let in_place=n>0 and(f.mut_params.contains(n-1)or not f.borrowed[n-1])
+self.held.push((k,if in_place{Rv.RUnit}else{v},in_place))
+}
+_=>{}
+}
+}
 self.cells.set(k,Rv.RUnit)
 ok(v)
 }
 "Shared.sys_put"=>{
 self.cells.set(k,a[1])
 self.locked.set(k,false)
+var i=self.held.len()
+while i>0{
+i-=1
+if self.held[i].0==k{
+let _gone=self.held.remove(i)
+break
+}
+}
 ok(Rv.RUnit)
 }
 "Shared.sys_out"=>ok(a[1])

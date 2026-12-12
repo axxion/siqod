@@ -451,6 +451,56 @@ fn a_trapping_test_fails_and_the_next_one_runs() {
     assert!(sim.ends_with("2 passed, 2 failed\n"), "{sim}");
 }
 
+/// `siq ARGS` on `tests/NAME.sq` of the corpus, in a scratch directory.
+fn corpus_test_run(name: &str, args: &[&str]) -> common::Out {
+    let scratch = common::scratch("traps-sup");
+    std::fs::copy(dir().join(format!("tests/{name}.sq")), scratch.join(format!("{name}.sq"))).unwrap();
+    let file = format!("{name}.sq");
+    let mut all = vec!["test", file.as_str()];
+    all.extend_from_slice(args);
+    common::siq_in(&scratch, &all)
+}
+
+/// 9.346: a failure as a value, under `siq test` and under `--sim` with 100 seeds that reorder the tasks (the default number): every test passes, the trace
+/// hash is the same twice (`--verify` runs each seed twice and the two must agree), and a second run of the whole thing prints the same traces.
+#[test]
+fn supervised_failures_are_values_under_the_simulation() {
+    let plain = corpus_test_run("s10_supervise_sim", &[]);
+    assert_eq!(plain.status, 0, "{}{}", plain.stdout, plain.stderr);
+    assert!(plain.stdout.contains("4 passed, 0 failed"), "{}", plain.stdout);
+    let hashes = |o: &common::Out| -> Vec<String> { o.stdout.lines().filter_map(|l| l.split("trace ").nth(1)).map(|h| h.trim_end_matches(')').to_string()).collect() };
+    let first = corpus_test_run("s10_supervise_sim", &["--sim", "--verify"]);
+    assert_eq!(first.status, 0, "{}{}", first.stdout, first.stderr);
+    assert!(first.stdout.contains("100 seeds") && first.stdout.contains("4 passed, 0 failed"), "{}", first.stdout);
+    let second = corpus_test_run("s10_supervise_sim", &["--sim", "--verify"]);
+    assert_eq!(hashes(&first).len(), 4, "{}", first.stdout);
+    assert_eq!(hashes(&first), hashes(&second), "the same seeds, the same traces");
+    // One seed alone repeats too.
+    let a = corpus_test_run("s10_supervise_sim", &["--sim", "--seed", "7"]);
+    let b = corpus_test_run("s10_supervise_sim", &["--sim", "--seed", "7"]);
+    assert_eq!(a.status, 0, "{}{}", a.stdout, a.stderr);
+    assert_eq!(hashes(&a), hashes(&b));
+}
+
+/// 9.346: a native, freestanding or wasm build of a program that keeps a failure as a value is refused with `E0526` and a fix text, and `siq check`
+/// accepts it (it runs on the interpreter); 9.349: the same trap-ending rows are unchanged without `supervise`.
+#[test]
+fn a_native_build_refuses_supervision_with_a_code() {
+    let scratch = common::scratch("traps-refuse");
+    std::fs::copy(dir().join("s01_supervise_sibling_finishes.sq"), scratch.join("s01.sq")).unwrap();
+    let ok = common::siq_in(&scratch, &["check", "s01.sq"]);
+    assert_eq!(ok.status, 0, "{}{}", ok.stdout, ok.stderr);
+    for target in ["windows", "linux", "freestanding", "wasm"] {
+        let o = common::siq_in(&scratch, &["build", "s01.sq", "--target", target, "-o", "s01.out"]);
+        assert_eq!(o.status, 1, "{target}: {}{}", o.stdout, o.stderr);
+        assert!(o.stderr.contains("error[E0526]") && o.stderr.contains("siq explain E0526"), "{target}: {}", o.stderr);
+        assert!(o.stderr.contains("`task.scope`"), "the fix is named: {}", o.stderr);
+    }
+    let explain = common::siq_in(&scratch, &["explain", "E0526"]);
+    assert_eq!(explain.status, 0);
+    assert!(explain.stdout.contains("interpreter"), "{}", explain.stdout);
+}
+
 /// One request over a plain socket: what the server sent before it closed the connection (or reset it). A server that
 /// says nothing and keeps the connection open fails the test at the read limit.
 fn http_get(port: u16, path: &str) -> std::io::Result<Vec<u8>> {
