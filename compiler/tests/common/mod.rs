@@ -87,6 +87,11 @@ pub fn left_out_here(file: &Path) -> bool {
         eprintln!("skipped: {} asks for a listen backlog of 1,024 and this system cuts it to {limit}", file.display());
         return true;
     }
+    // `net_connect_any.sq` needs 127.0.0.2 to be a loopback address (9.269); macOS has to alias it.
+    if file.file_name().is_some_and(|n| n == "net_connect_any.sq") && cfg!(target_os = "macos") {
+        eprintln!("skipped: {} needs 127.0.0.2 as a loopback address, which macOS has only with an alias", file.display());
+        return true;
+    }
     false
 }
 

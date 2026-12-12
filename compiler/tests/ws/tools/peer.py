@@ -397,9 +397,11 @@ def connect(port, ctx=None):
     return Conn(s)
 
 
-def request(target="/", key=None, version="13", extra="", method="GET", http="HTTP/1.1", upgrade="websocket", connection="Upgrade", skip=()):
+def request(target="/", key=None, version="13", extra="", method="GET", http="HTTP/1.1", upgrade="websocket", connection="Upgrade", skip=(), host="localhost"):
     key = key or base64.b64encode(b"0123456789abcdef").decode()
-    lines = ["%s %s %s" % (method, target, http), "Host: localhost"]
+    lines = ["%s %s %s" % (method, target, http)]
+    if "host" not in skip:
+        lines.append("Host: " + host)
     if "upgrade" not in skip:
         lines.append("Upgrade: " + upgrade)
     if "connection" not in skip:
@@ -454,6 +456,11 @@ def c_handshake_errors(port, ctx):
     cases = [
         ("post", dict(method="POST")),
         ("http10", dict(http="HTTP/1.0")),
+        ("no_host", dict(skip=("host",))),
+        ("two_hosts", dict(extra="Host: other\r\n")),
+        ("host_space", dict(host="a b")),
+        ("host_userinfo", dict(host="a@b")),
+        ("host_list", dict(host="a, b")),
         ("no_upgrade", dict(skip=("upgrade",))),
         ("upgrade_other", dict(upgrade="h2c")),
         ("no_connection", dict(skip=("connection",))),

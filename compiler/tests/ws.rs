@@ -176,7 +176,7 @@ fn server_run(py: &str, dir: &Path, how: &How, tls: bool, node_client: Option<&s
     let certs = dir.join("certs");
     let portfile = dir.join("port.txt");
     let _ = std::fs::remove_file(&portfile);
-    let count = if node_client.is_some() { "3" } else { "45" };
+    let count = if node_client.is_some() { "3" } else { "50" };
     let mut sargs = vec![portfile.to_string_lossy().into_owned(), count.to_string()];
     if tls {
         sargs.extend([certs.join("chain.pem").to_string_lossy().into_owned(), certs.join("key.pem").to_string_lossy().into_owned()]);

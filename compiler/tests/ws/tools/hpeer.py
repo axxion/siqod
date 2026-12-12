@@ -169,6 +169,11 @@ def s_refused(port, ctx):
         ("no Connection", dict(skip=("connection",))),
         ("Connection: keep-alive", dict(connection="keep-alive")),
         ("HTTP/1.0", dict(http="HTTP/1.0")),
+        ("no Host", dict(skip=("host",))),
+        ("two Hosts", dict(extra="Host: other\r\n")),
+        ("Host with a space", dict(host="a b")),
+        ("Host with userinfo", dict(host="a@b")),
+        ("Host of two values", dict(host="a, b")),
     ]
     for name, kw in cases:
         c = connect(port, ctx)

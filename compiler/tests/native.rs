@@ -1372,6 +1372,29 @@ second listener with reuse_port answered true
 ");
 }
 
+/// 9.269: `net.connect_any` (and `connect_within` over the addresses of a name) shares the limit among the addresses: a first one that drops the connection (a full
+/// backlog) does not take all of it, and the second is reached in about half. Needs 127.0.0.2 to be a loopback address (Linux and Windows; not macOS, which has to alias it).
+#[test]
+fn a_dead_first_address_does_not_take_the_whole_connect_limit() {
+    if cfg!(target_os = "macos") {
+        eprintln!("skipped: 127.0.0.2 is not a loopback address of macOS without an alias");
+        return;
+    }
+    let out = same("net-connect-any", include_str!("lib/net_connect_any.sq"));
+    assert_eq!(
+        out,
+        "the first address is full true
+one full address: true after the limit true
+full then answering: connected true in under 1,500 ms true not at once true
+the second listener has it true
+refused then answering: true
+refused alone: true
+no limit, one address: true
+no address: true
+"
+    );
+}
+
 /// 9.60: `reuse_port` lets a second listener bind the port of the first on Linux (`SO_REUSEPORT`); elsewhere the option is not set and the
 /// second bind is refused.
 #[test]
