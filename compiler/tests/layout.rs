@@ -58,11 +58,16 @@ fn a_seed_moves_the_bytes_and_leaves_the_output_alone() {
         let (m1, o1) = build(&dir, "m1", &[("SIQ_LAYOUT_FN", "main=1")]);
         let (m2, o2) = build(&dir, "m2", &[("SIQ_LAYOUT_FN", "main=2,f=1")]);
         assert!(o1 == want && o2 == want && m1 != plain && m2 != plain && m1 != m2, "named padding moves the code and nothing else");
-        // 9.54: the alignment of the loop headers (the default is 16, so 16 is the plain build)
+        // 9.54 and 9.247: the alignment of the loop headers (the default is 16 with long no-ops, which is the build with 2; 16 is the same alignment with
+        // one-byte no-ops, so the same size and other bytes)
+        let (h2, o2b) = build(&dir, "h2", &[("SIQ_LAYOUT_HDR", "2")]);
         let (h16, o16) = build(&dir, "h16", &[("SIQ_LAYOUT_HDR", "16")]);
         let (h64, o64) = build(&dir, "h64", &[("SIQ_LAYOUT_HDR", "64")]);
+        let (h4, o4) = build(&dir, "h4", &[("SIQ_LAYOUT_HDR", "4")]);
         let (h1, o1b) = build(&dir, "h1", &[("SIQ_LAYOUT_HDR", "1")]);
-        assert!(h16 == plain && o16 == want && o64 == want && o1b == want && h64 != plain && h1 != plain && h1 != h64, "header alignment 16 is the default");
+        assert!(h2 == plain && o2b == want && o16 == want && o64 == want && o4 == want && o1b == want, "header alignment 16 with long no-ops is the default");
+        assert!(h16.len() == plain.len() && h16 != plain, "one-byte no-ops fill the same bytes");
+        assert!(h64 != plain && h4 != h64 && h1 != plain && h1 != h64, "the other alignments are other builds");
         // the code axis only inserts padding: the file grows by 0 to 48 bytes a function and no more
         let (c1, _) = build(&dir, "c1", &[("SIQ_LAYOUT_SEED", "1")]);
         assert!(c1.len() >= plain.len() && c1.len() - plain.len() <= 48 * 40, "{} against {}", c1.len(), plain.len());
