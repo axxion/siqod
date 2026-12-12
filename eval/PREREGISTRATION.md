@@ -87,3 +87,60 @@ tasks the report is descriptive only. Early stopping never selects which tasks a
 The report states: this file's commit, the three hashes above, the compiler snapshot hash, the number of units finished and excluded, the token counter used, the minimum detectable effect,
 and, for each model, the primary table before any secondary one. Raw per-run records (`results.jsonl`, `attempts.jsonl`, `schedule.json`) are kept (the CSV of `score.py --csv` goes to
 `bench/gen/eval61/results/` beside the summary, item 9.221).
+
+---
+
+# Run 2 (version 2 of this file, written and committed BEFORE any run-2 unit)
+
+Everything above stays as registered for run 1 (the 120 tasks of `manifest.json`, DeepSeek and Gemini). This section registers a second, separate experiment. A report on
+run 2 names the commit that holds this section. Run 1 and run 2 are never pooled and never tested against each other: the compiler, the language description and the tasks
+differ (see below); a comparison of the two runs is descriptive only, and no statement of the kind "Siqod improved" is made from it.
+
+## Why a second run and what changed
+
+Run 1 found Siqod first-try 90.0 percent against 96.7 (Python) and 97.5 (Rust) for DeepSeek. Afterwards, because of that run: the compiler and `spec/core.md` were changed (a capital name binds in `let`/`for`;
+reserved words, bit operators, the `Res` results, `()` on methods and write-through of nested elements are stated in the core; a count in `regex.compile` is an error; a reserved word as a name is
+explained; an operator on a value whose type is still open takes its type from the other side), and five run-1 tasks were found to be unfair (the text did not state what the hidden cases demanded,
+four of them hit Siqod's first-try count). Run 2 asks the same question with the fixed language description and 120 NEW tasks that were written under the lessons of run 1 (every rule that a hidden
+case uses is in the text; generators asserted inside the stated input grammar; visible examples show each non-obvious branch; the reference does not rely on behaviour of one language that the
+text does not state). Same categories, difficulty mix (48 easy, 48 medium, 24 hard), 10 JSON, 8 file and 12 hash tasks; 10 to 19 cases per task (mean 13.4). The tasks were written offline by the
+maintainer's assistant without running them in any model; every task has a Python, a Siqod and a Rust reference, and all 360 references pass all cases of their task through `run.py`'s own check
+code (`check_refs.py`), with the compiler named below.
+
+## Frozen inputs of run 2
+
+| what | SHA-256 |
+|---|---|
+| task set (120 tasks; ids `r001` to `r120`; `common.taskset_hash`) | `3efb793fdf520390bd7aaa66f7be953e25748e4321238a2a1cb1aa4189a11e80` |
+| `eval/manifest-run2.json` (the kit carries it as `eval/manifest.json`) | `4d4c2b633baab67dca65f2adb9b8caa9332bba898b9d2c14187afd54dea80143` |
+| `spec/core.md` (LF line ends; 4,383 bytes) | `bd85e0b51f5d55f4540ca53562964ed7f14bd1855aaeffdbec7363f8329dde4a` |
+| compiler snapshot copied into the kit (`bin/siq.exe`, built from the tree that holds the typing fix `fdf19e37`; bootstrap stage 1 = 2 = 3) | `af49905ff8dbbf794f79a753e0ebfad3e38bbe1c410bfc46212613deba935558` |
+
+The harness (`run.py`, `common.py`, `sandbox.py`) is the one of run 1 and of this commit. The compiler, the description, the diagnostics and the tasks are not changed while run 2 is in progress (a harness bug
+is fixed by a new version of this file and the affected units are rerun). The task ids and the salts come from their own seed, so no id names a task of run 1.
+
+## Run 2 design
+
+One model, DeepSeek (in the maintainer's own agent tool); Gemini is not run in run 2. 120 tasks x 3 languages (Siqod, Python, Rust) = 360 units, the same paired design as run 1 (three rounds, a Latin square
+stratified by difficulty, 18 batches of 20, every task in each language once). Schedule seed `2026121201` (mixed with the model name `deepseek`); bootstrap seed 20261211. Attempt policy, feedback format, comparison rule,
+tokens and logs as in `PROTOCOL.md`.
+
+## Endpoints, tests, hypotheses of run 2
+
+Primary: first-try pass (attempt 1 passes every case), Siqod against Python and Siqod against Rust, paired by task; the same tests as run 1 (exact two-sided McNemar, task bootstrap 10,000 resamples,
+Holm over the 2 comparisons; "real" only when Holm p < 0.05 and the interval excludes 0). Secondary endpoints, sensitivity analyses (JSON tasks apart, first-exposure only, by difficulty, category and exposure) and the
+list of what is NOT claimed: as for run 1. Hypotheses, stated before the data: (H1) Siqod's first-try pass rate is still lower than Python's and Rust's, but by less than the 6.7 and 7.5 points of run 1 (the
+description now states what run 1 had to guess); (H2) after 3 repairs the languages are not distinguishable (all 360 units of run 1 were solved); (H3) the Siqod first answer has more source tokens than the
+Python one, as in run 1 (ratio about 1.4); (H4) harness-visible tokens to green of Siqod are about 2.5 to 3 times Python's because the prompt carries the description (about 1,435 tokens). These are expectations,
+not claims; the tests are two-sided and the numbers are reported whichever way they go. Power: N = 120 gives the minimum detectable effects of run 1 (9.2, 13.3, 15.8 points).
+
+## Exclusions and special cases of run 2 (decided now, from logs and notes, never from the outcome)
+
+* The exclusion rules (a) to (c) of run 1 apply unchanged, and the exclusion of a task removes it in all three languages for the model.
+* A check that failed only because of how the operator's agent tool wrote the source file (for example a backslash escape lost in a shell here-document: a syntax error that the algorithm did not cause), as
+  documented in the agent's notes or visible in the source, is NOT excluded: it counts as it happened (intention to treat). The primary numbers include it; the report lists such units from the agent's notes and repeats the
+  primary test with those units' tasks removed (all three languages) as a sensitivity table. The operator is told in the kit's README to write source files with the
+  agent's file-writing tool and not through a shell string.
+* A task found ambiguous after the run (two defensible readings, shown by a failure that is the same in several languages or a note of the agent) is listed with the reason; the primary analysis is repeated without it as a
+  sensitivity run, and it is not silently dropped.
+* If the subscription limit stops the run early, the stopping rule of run 1 applies (analysis on the tasks finished in all three languages; fewer than 60 means descriptive only).
