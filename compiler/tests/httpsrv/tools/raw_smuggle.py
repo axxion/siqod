@@ -46,6 +46,19 @@ CASES = [
     ('a version that is not one', b'GET /hello HTTP/1.1x\r\nHost: x\r\n\r\n' + HIDDEN),
     ('a negative length', b'POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: -1\r\n\r\n' + HIDDEN),
     ('a signed length', b'POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: +5\r\n\r\nhello' + HIDDEN),
+    ('no Host', b'GET /hello HTTP/1.1\r\nX-A: b\r\n\r\n' + HIDDEN),
+    ('two Hosts', b'GET /hello HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n' + HIDDEN),
+    ('a Host with a space', b'GET /hello HTTP/1.1\r\nHost: a b\r\n\r\n' + HIDDEN),
+    ('a Host with userinfo', b'GET /hello HTTP/1.1\r\nHost: a@b\r\n\r\n' + HIDDEN),
+    ('a Host that is two values', b'GET /hello HTTP/1.1\r\nHost: a, b\r\n\r\n' + HIDDEN),
+    ('a name with a control character', b'GET /hello HTTP/1.1\r\nHost: x\r\nX\x01A: b\r\n\r\n' + HIDDEN),
+    ('a name that is not a token', b'GET /hello HTTP/1.1\r\nHost: x\r\nX(A: b\r\n\r\n' + HIDDEN),
+    ('an empty name', b'GET /hello HTTP/1.1\r\nHost: x\r\n: b\r\n\r\n' + HIDDEN),
+    ('a value with NUL', b'GET /hello HTTP/1.1\r\nHost: x\r\nX-A: b\x00c\r\n\r\n' + HIDDEN),
+    ('a value with a vertical tab', b'GET /hello HTTP/1.1\r\nHost: x\r\nX-A: b\x0bc\r\n\r\n' + HIDDEN),
+    ('a value with DEL', b'GET /hello HTTP/1.1\r\nHost: x\r\nX-A: b\x7fc\r\n\r\n' + HIDDEN),
+    ('101 trailer lines', b'POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n' + b'X-T: 1\r\n' * 101 + b'\r\n' + HIDDEN),
+    ('a chunk extension of 1,100 bytes', b'POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5;' + b'e' * 1100 + b'\r\nhello\r\n0\r\n\r\n' + HIDDEN),
 ]
 
 
@@ -63,6 +76,12 @@ def main():
     print('Content-Length twice, equal: %s' % ' | '.join(got))
     got, closed = answers(b'POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: Chunked\r\n\r\n0\r\n\r\n' + HIDDEN)
     print('Transfer-Encoding: Chunked: %s' % ' | '.join(got))
+    got, closed = answers(b'GET /hello HTTP/1.0\r\n\r\n')
+    print('HTTP/1.0 with no Host: %s' % ' | '.join(got))
+    got, closed = answers(b'GET /hello HTTP/1.1\r\nHost: example.org:8080\r\nX-Tab: a\tb\r\n\r\n')
+    print('Host with a port, a tab in a value: %s' % ' | '.join(got))
+    got, closed = answers(b'POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5;' + b'e' * 1000 + b'\r\nhello\r\n0\r\n' + b'X-T: 1\r\n' * 100 + b'\r\n')
+    print('a 1,000 byte extension and 100 trailer lines: %s' % ' | '.join(got))
     # HTTP/2: a Content-Length that is not the length of the DATA, a field of one HTTP/1 connection.
     c = Conn(port)
     c.start()
@@ -76,8 +95,17 @@ def main():
     c.request(5, '/hello', extra=[('transfer-encoding', 'chunked')])
     status, n, body, trouble = c.response(5)
     print('h2 transfer-encoding field: %s %s' % (status, trouble))
-    c.request(7, '/hello')
+    c.request(7, '/hello', extra=[('x-a', 'b\x00c')])
     status, n, body, trouble = c.response(7)
+    print('h2 value with NUL: %s %s' % (status, trouble))
+    c.request(9, '/hello', extra=[('x a', 'b')])
+    status, n, body, trouble = c.response(9)
+    print('h2 name with a space: %s %s' % (status, trouble))
+    c.request(11, '/hello', extra=[('x-a', 'b\nc')])
+    status, n, body, trouble = c.response(11)
+    print('h2 value with LF: %s %s' % (status, trouble))
+    c.request(13, '/hello')
+    status, n, body, trouble = c.response(13)
     print('h2 then an ordinary request: %s %s' % (status, trouble))
     c.close()
     c = Raw(port)

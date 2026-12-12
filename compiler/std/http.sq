@@ -114,7 +114,7 @@ fn once(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes)->Res[http.Resp
 http.once_within(method,target,headers,body,http.TIMEOUT)
 }
 fn once_within(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes,ms:Int)->Res[http.Response,http.Err]!net{
-var c=http.Client{idle:[],keep:false,timeout:ms,tls_options:tls.options(),h2:http.H2Mode.Auto,h2_options:h2.options(),conns:[]}
+var c=http.Client{idle:[],keep:false,timeout:ms,tls_options:tls.options(),h2:http.H2Mode.Auto,h2_options:h2.options(),lenient_lines:false,conns:[]}
 c.send(method,target,headers,body)
 }
 /// A client that keeps a connection open to each server it talks to (HTTP keep-alive), so that
@@ -130,13 +130,21 @@ pub tls_options:tls.Options
 pub h2:http.H2Mode
 /// The limits and settings of HTTP/2 connections.
 pub h2_options:h2.Options
+/// Whether a response head may end its lines with a bare LF (RFC 9112 2.2 allows it to a reader that is willing); off at first: a bare LF or a bare CR in a head is an error.
+pub lenient_lines:Bool
 priv conns:List[(Str,http.H2Conn)]
 }
 /// A client with no connection open yet.
 pub fn client()->http.Client{
-http.Client{idle:[],keep:true,timeout:http.TIMEOUT,tls_options:tls.options(),h2:http.H2Mode.Auto,h2_options:h2.options(),conns:[]}
+http.Client{idle:[],keep:true,timeout:http.TIMEOUT,tls_options:tls.options(),h2:http.H2Mode.Auto,h2_options:h2.options(),lenient_lines:false,conns:[]}
 }
 impl http.Client{
+/// The client that accepts (`true`) or refuses (`false`, at first) a response head whose lines end with a bare LF; a bare CR in a head is refused either way.
+pub fn with_lenient_lines(self,on:Bool)->http.Client{
+var c=self
+c.lenient_lines=on
+c
+}
 /// `GET url`.
 pub fn get(mut self,target:Str)->Res[http.Response,http.Err]!net{
 self.send("GET",target,[],Bytes.of([]))
@@ -193,7 +201,7 @@ var i=0
 while i<self.idle.len(){
 if self.idle[i].0==key{
 var c=self.idle.remove(i).1
-match http.exchange(mut c,message,head_only){
+match http.exchange(mut c,message,head_only,self.lenient_lines){
 ok((resp,again))=>{
 self.done(key,c,again)
 return ok(resp)
@@ -219,7 +227,7 @@ let got=http.h2_run(mut hc,[call])
 self.keep_h2(key,hc,got)
 return self.retry_h2(u,secure,key,[call],got)[0]
 }
-match http.exchange(mut c,message,head_only){
+match http.exchange(mut c,message,head_only,self.lenient_lines){
 ok((resp,again))=>{
 self.done(key,c,again)
 ok(resp)
@@ -588,9 +596,10 @@ Bytes.join_all([start,"{body.len().hex()}\r\n".to_bytes(),body,"\r\n0\r\n\r\n".t
 }
 // Sends a request and reads the response: the response, and whether the connection may carry
 // another request.
-fn exchange(mut c:http.Stream,message:Bytes,head_only:Bool)->Res[(http.Response,Bool),http.Err]!net{
+fn exchange(mut c:http.Stream,message:Bytes,head_only:Bool,lenient:Bool)->Res[(http.Response,Bool),http.Err]!net{
 c.write_bytes(message)?
 var r=http.reader(c)
+r.crlf=not lenient
 let res=http.response(mut r,head_only)
 c=r.c
 res
@@ -959,6 +968,7 @@ self.st.write_bytes(data)
 /// Reads the head of the next response: 16 KiB at most, 100 headers; interim responses are skipped. What was read after it is `pending`. For a client that goes on over the connection after a 101 (`ws.connect`).
 pub fn read_head(mut self)->Res[http.Head,http.Err]!net{
 var r=http.reader(self.st)
+r.crlf=true
 r.buf=self.rest
 r.limit=16388
 r.maxh=100
@@ -1709,6 +1719,45 @@ total:Int
 done:Bool
 }
 // The head of the next request of a server: the request without its body, its version and request line, and the framing of its body (checked against `max_body` at once).
+// A field value has no control character but the tab (RFC 9110 5.5: NUL, CR, LF and the rest are how one reader sees what another does not).
+fn hdr_value_ok(v:Str)->Bool{
+for b in v.bytes(){
+if(b<32 and b!=9)or b==127{
+return false
+}
+}
+true
+}
+// A `Host` value is a host and an optional port (RFC 9110 7.2): no space, no `/`, `@`, `?`, `#` or `,` (a `,` is how two values merge into one).
+fn host_value_ok(v:Str)->Bool{
+for b in v.bytes(){
+let good=(b>=48 and b<=57)or(b>=65 and b<=90)or(b>=97 and b<=122)or b==45 or b==46 or b==95 or b==126 or b==37 or b==58 or b==91 or b==93 or b==33 or b==36 or b==38 or b==39 or b==40 or b==41 or b==42 or b==43 or b==59 or b==61
+if not good{
+return false
+}
+}
+true
+}
+// The size of a chunk from its line (hexadecimal digits, then an extension of at most 1,024 bytes that is ignored).
+fn chunk_len_of(line:Str)->Res[Int,http.Err]{
+let first=line.split(";")[0]
+let digits=first.trim()
+var size=0
+if digits==""{
+return err(http.Err.Bad("chunk size `{line}`"))
+}
+if line.byte_len()-first.byte_len()>1025{
+return err(http.Err.Bad("a chunk extension longer than 1,024 bytes"))
+}
+for c in digits.bytes(){
+let d=if c>=48 and c<=57{c-48}else if c>=97 and c<=102{c-87}else if c>=65 and c<=70{c-55}else{-1}
+if d<0 or size>1<<40{
+return err(http.Err.Bad("chunk size `{line}`"))
+}
+size=size*16+d
+}
+ok(size)
+}
 fn serve_head(mut r:http.Reader,peer:Str,max_body:Int)->Res[(http.Request,Str,Str,http.Framing),http.Err]!net{
 let line=match r.line(){
 ok(l)=>l
@@ -1724,6 +1773,16 @@ if words.len()!=3 or(words[2]!="HTTP/1.1"and words[2]!="HTTP/1.0")or words[0]=="
 return err(http.Err.Bad("request line `{line}`"))
 }
 var headers=r.headers()?
+// RFC 9112 3.2: a request of HTTP/1.1 has exactly one `Host`, with a value that is a host (a client that sends two lets a proxy and this server read two different ones).
+if words[2]=="HTTP/1.1"{
+let hosts=headers.filter(|h|h.0.lower()=="host")
+if hosts.len()!=1{
+return err(http.Err.Bad(if hosts.len()==0{"a request of HTTP/1.1 with no Host"}else{"Host given twice"}))
+}
+if not http.host_value_ok(hosts[0].1){
+return err(http.Err.Bad("the Host `{hosts[0].1}` is not a host"))
+}
+}
 var fr=http.Framing{kind:0,len:0,expect:http.find_header(headers,"Expect").unwrap_or("").lower()=="100-continue"}
 // The framing of a body must be one thing (RFC 9112 6.3): a request with both Transfer-Encoding and Content-Length, with two Content-Length values that differ, with a Transfer-Encoding that is not exactly `chunked`, is refused, so that no other server in the chain can see a different request than this one.
 let tes=headers.filter(|h|h.0.lower()=="transfer-encoding")
@@ -1866,9 +1925,11 @@ used:Int
 strict:Bool
 idle:Int
 stop:Opt[Atomic[Int]]
+// A reader that is not a server's also wants CR LF at the end of a line (`crlf`): the client's, unless it is told to be lenient.
+crlf:Bool
 }
 fn reader(c:http.Stream)->http.Reader{
-http.Reader{c:c,buf:Bytes.of([]),pos:0,limit:0,maxh:0,by:0,used:0,strict:false,idle:0,stop:none}
+http.Reader{c:c,buf:Bytes.of([]),pos:0,limit:0,maxh:0,by:0,used:0,strict:false,idle:0,stop:none,crlf:false}
 }
 impl http.Reader{
 // Reads more into the buffer; false at the end of the stream.
@@ -1949,7 +2010,7 @@ let n=self.buf.len()
 while i<n{
 if self.buf[i]==10{
 let end=if i>self.pos and self.buf[i-1]==13{i-1}else{i}
-if self.strict{
+if self.strict or self.crlf{
 // A line ends with CR LF; a bare LF or a CR inside a line is how one server sees two lines where another sees one.
 if end==i{
 return err(http.Err.Bad("a line that ends with a bare LF"))
@@ -2014,10 +2075,14 @@ return ok(out)
 match line.find(":"){
 some(i)=>{
 let name=line[0..i]
-if name==""or name.contains(" ")or name.contains("	"){
+if not http.is_token(name){
 return err(http.Err.Bad("the header name `{name}` is not a name"))
 }
-out.push((name,line[i+1..line.len()].trim()))
+let raw=line[i+1..line.len()]
+if not http.hdr_value_ok(raw){
+return err(http.Err.Bad("the value of the header `{name}` has a control character"))
+}
+out.push((name,raw.trim()))
 }
 none=>return err(http.Err.Bad("the header `{line}` has no colon"))
 }
@@ -2063,19 +2128,7 @@ b.total+=got.len()
 return ok(got)
 }
 if b.left==0{
-let line=self.line()?
-let digits=line.split(";")[0].trim()
-var size=0
-if digits==""{
-return err(http.Err.Bad("chunk size `{line}`"))
-}
-for c in digits.bytes(){
-let d=if c>=48 and c<=57{c-48}else if c>=97 and c<=102{c-87}else if c>=65 and c<=70{c-55}else{-1}
-if d<0 or size>1<<40{
-return err(http.Err.Bad("chunk size `{line}`"))
-}
-size=size*16+d
-}
+let size=http.chunk_len_of(self.line()?)?
 if size==0{
 // Trailer fields, then the empty line.
 var lines=0
@@ -2193,22 +2246,15 @@ parts.push(more)
 fn chunked(mut self)->Res[Bytes,http.Err]!net{
 var parts:List[Bytes]=[]
 loop{
-let line=self.line()?
-let digits=line.split(";")[0].trim()
-var size=0
-if digits==""{
-return err(http.Err.Bad("chunk size `{line}`"))
-}
-for b in digits.bytes(){
-let d=if b>=48 and b<=57{b-48}else if b>=97 and b<=102{b-87}else if b>=65 and b<=70{b-55}else{-1}
-if d<0 or size>1<<40{
-return err(http.Err.Bad("chunk size `{line}`"))
-}
-size=size*16+d
-}
+let size=http.chunk_len_of(self.line()?)?
 if size==0{
 // Trailer fields, then the empty line.
+var lines=0
 while self.line()?!=""{
+lines+=1
+if lines>100{
+return err(http.Err.Bad("more than 100 trailer lines"))
+}
 }
 return ok(Bytes.join_all(parts))
 }
@@ -2258,7 +2304,7 @@ http.send_h2("POST",target,[("Content-Type",http.kind_of(body))],body.to_bytes()
 }
 /// Any request over HTTP/2 only, on a connection of its own.
 pub fn send_h2(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes)->Res[http.Response,http.Err]!net{
-var c=http.Client{idle:[],keep:false,timeout:0,tls_options:tls.options(),h2:http.H2Mode.Only,h2_options:h2.options(),conns:[]}
+var c=http.Client{idle:[],keep:false,timeout:0,tls_options:tls.options(),h2:http.H2Mode.Only,h2_options:h2.options(),lenient_lines:false,conns:[]}
 let got=c.send(method,target,headers,body)
 c.close()
 got

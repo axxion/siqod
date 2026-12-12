@@ -286,6 +286,54 @@ fn a_request_with_ambiguous_framing_is_refused() {
     check("limits", "raw_smuggle.py", &[], "smuggle.txt");
 }
 
+/// 9.268(c), (d): the client of `std.http` against a raw server of `tools/raw_badserver.py`: a head with a bare LF or CR, a control character in a value, a name that is not a token,
+/// 101 trailer lines and a chunk extension of 1,100 bytes are each an error and the connection is not used again; what is allowed (a tab, 100 trailer lines, 1,000 bytes of extension)
+/// and the bare LF of a `with_lenient_lines(true)` client are answered. The client's lines, then the server's.
+#[test]
+fn the_client_refuses_a_head_that_is_not_strict() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3");
+        return;
+    };
+    let want = expected("smuggle_client.txt");
+    let dir = package("httpsrv-smuggle-client");
+    let run = |how: &How, what: &str| {
+        let portfile = dir.join("port.txt");
+        let _ = std::fs::remove_file(&portfile);
+        let mut server = Command::new(py).arg(dir.join("tools").join("raw_badserver.py")).arg(&portfile).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let end = Instant::now() + Duration::from_secs(30);
+        let port = loop {
+            if let Ok(t) = std::fs::read_to_string(&portfile) {
+                if !t.is_empty() {
+                    break t;
+                }
+            }
+            assert!(Instant::now() < end && server.try_wait().unwrap().is_none(), "{what}: the bad server wrote no port");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut cmd = how.command(&dir, "smuggle_client", &[port]);
+        let o = common::output_within(&mut cmd).unwrap();
+        if !o.status.success() {
+            let _ = server.kill();
+            panic!("{what}: {}{}", String::from_utf8_lossy(&o.stderr), common::text(&o.stdout));
+        }
+        let mut theirs = String::new();
+        server.stdout.take().unwrap().read_to_string(&mut theirs).unwrap();
+        wait_for(&mut server, 30, "the bad server");
+        assert_eq!(String::from_utf8_lossy(&o.stderr), "", "{what}: standard error");
+        format!("{}--\n{}", common::text(&o.stdout), common::text(theirs.as_bytes()))
+    };
+    assert_text(&run(&How::Interpreter, "interpreter"), &want, "interpreter");
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let exe = build(&dir, "smuggle_client");
+        for threads in ["1", "8"] {
+            assert_text(&run(&How::Exe(exe.clone(), threads), &format!("native, {threads} threads")), &want, &format!("native, {threads} threads"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// S2: a body of 100 MB, with a length and chunked, is answered 413 by a server with the default limits, and its memory stays small.
 #[test]
 fn a_body_past_the_default_limit_is_refused_without_buffering() {
