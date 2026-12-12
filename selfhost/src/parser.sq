@@ -33,6 +33,16 @@ deep_keep:Int
 irref:Bool
 // The capital names the file declares (variants, constants, types): in a `let` they keep their meaning.
 caps:List[Str]
+// The reserved words the file uses as names (`let loop = 3`, 9.415).
+kws:List[KwName]
+}
+// One such word: its token kind, the places of the declaration and of the uses that cannot mean the keyword, and the index of the
+// diagnostic that holds the rename.
+struct KwName{
+word:Str
+kind:Str
+sites:List[(Int,Int)]
+diag:Int
 }
 // The deepest nesting a program may have, in steps of the parser (about three for a parenthesis or a block, one for a term of a
 // long sum or a link of a method chain). Real code stays under 100.
@@ -151,6 +161,23 @@ kept="{kept}{lexeme.byte_slice(k, k + 1)}"
 }
 }
 kept.float_or(0.0)
+}
+// How many tokens of the kind `kind` start at `from` or later, counting the text of interpolations in strings.
+fn count_kind(toks:List[lexer.Token],kind:Str,from:Int,src:Str)->Int{
+var n=0
+for t in toks{
+if t.kind==kind and t.lo>=from{
+n+=1
+}
+if t.kind=="Str"{
+for p in t.pieces{
+if not p.lit{
+n+=count_kind(lexer.lex_range(lexer.plain_quotes(src,p.lo,p.hi),p.lo,p.hi).toks,kind,from,src)
+}
+}
+}
+}
+n
 }
 impl Parser{
 // One level deeper; false (and the error, once) when that is too deep, and then the caller gives up on this part.
@@ -334,6 +361,10 @@ word=false
 }
 }
 if word{
+match self.reserved_decl("E0100","expected identifier, found keyword `{text}`"){
+some(id)=>return ok(id)
+none=>{}
+}
 self.error_here("E0100","expected identifier, found keyword `{text}`")
 self.reserved_note()
 }else{
@@ -361,6 +392,112 @@ return
 d.note("`{text}` is a reserved word, so it cannot name a variable, a parameter, a field or a function; choose another name (`{text}_`, or what it holds). The reserved words are listed in `siq topic` (the core sheet)")
 let at=self.diags.len()-1
 self.diags.set(at,d)
+}
+// A reserved word where a name is declared (`let loop = 1`, `fn f(and: Int)`; 9.415): it is told once, and the parser goes on as if the
+// word were a name, so that the uses that follow are not read as the construct (`print(loop)` as a loop that lacks `{`). Only the
+// first word of a file is followed; the declaration is a place where only a name can stand when the next token continues a binding.
+fn reserved_decl(mut self,code:Str,msg:Str)->Opt[ast.Ident]{
+let text=lexer.kind_text(self.kind())
+if text==""{
+return none
+}
+for k in 0..text.byte_len(){
+let b=text.byte_at(k)
+if not((b>=97 and b<=122)or(b>=65 and b<=90)){
+return none
+}
+}
+// `self`, `true` and `false` are values the program means, and a name after a dot is a member of something else: neither is a declaration.
+if text=="self"or text=="Self"or text=="true"or text=="false"or(self.pos>0 and self.toks[self.pos-1].kind=="Dot"){
+return none
+}
+let n=self.kind_at(1)
+if not(n=="Eq"or n=="Colon"or n=="Comma"or n=="RParen"or n=="RBracket"or n=="In"or n=="Newline"or n=="RBrace"or n=="LParen"or n=="LBracket"){
+return none
+}
+var at=self.kw_index()
+if at<0{
+let before=self.diags.len()
+self.error_here(code,msg)
+self.reserved_note()
+if self.diags.len()==before{
+return none
+}
+self.kws.push(KwName{word:text,kind:self.kind(),sites:[],diag:before})
+at=self.kws.len()-1
+}
+let sp=self.bump()
+var w=self.kws[at]
+w.sites.push(sp)
+self.kws.set(at,w)
+some(ast.ident(text,sp.0,sp.1))
+}
+// The index of the reserved word under the cursor among the words the file uses as names, or -1.
+fn kw_index(self)->Int{
+let k=self.kind()
+for i in 0..self.kws.len(){
+if self.kws[i].kind==k{
+return i
+}
+}
+-1
+}
+// Whether the reserved word the file uses as a name stands here as that name: the next token is one the construct of the word cannot
+// have there (`loop` is followed by `{`, so `loop)` and `loop + 1` are the variable). Words that may stand alone (`return`, `break`,
+// `continue`) count only before an operator. Anything else stays what the word means; the rename is then not offered.
+fn kw_use_here(self)->Bool{
+if self.kws.is_empty()or self.kw_index()<0{
+return false
+}
+let n=self.kind_at(1)
+if n=="Plus"or n=="Slash"or n=="Percent"or n=="EqEq"or n=="NotEq"or n=="Lt"or n=="Le"or n=="Gt"or n=="Ge"or n=="Dot"or n=="Eq"or n=="PlusEq"or n=="MinusEq"or n=="StarEq"or n=="SlashEq"or n=="PercentEq"or n=="And"or n=="Or"or n=="DotDot"or n=="DotDotEq"or n=="Question"or n=="Caret"or n=="Star"{
+return true
+}
+let k=self.kind()
+if k=="Return"or k=="Break"or k=="Continue"{
+return false
+}
+if n=="Comma"or n=="RParen"or n=="RBracket"or n=="RBrace"or n=="Newline"or n=="Eof"or n=="FatArrow"{
+return true
+}
+let takes_expr=k=="If"or k=="While"or k=="Match"or k=="For"or k=="Not"or k=="Assert"or k=="Defer"
+if takes_expr{
+return false
+}
+n=="Minus"or n=="LBracket"
+}
+// A use of a reserved word that the file uses as a name: the token is taken as the name and its place is noted.
+fn kw_take(mut self)->ast.Expr{
+let lo=self.lo()
+let at=self.kw_index()
+let word=self.kws[at].word
+let sp=self.bump()
+var w=self.kws[at]
+w.sites.push(sp)
+self.kws.set(at,w)
+self.mk(ast.ExprKind.Ident(word),lo)
+}
+// The end of the parse of a file that used reserved words as names: for each, when every token of the word from the declaration on
+// (in the text of an interpolation too) is the name, the diagnostic of the declaration carries the rename of all of them.
+fn kw_finish(mut self){
+for w in self.kws{
+let want="{w.word}_"
+let seen=count_kind(self.toks,w.kind,w.sites[0].0,self.src)
+var clash=false
+for t in self.toks{
+if t.kind=="Ident"and t.text==want{
+clash=true
+}
+}
+if seen==w.sites.len()and not clash and w.diag<self.diags.len(){
+var d=self.diags[w.diag]
+for s in w.sites{
+d.fix(s.0,s.1,want)
+}
+d.note("every `{w.word}` from here on is this name, so the patch renames all {w.sites.len()} of them to `{want}`")
+self.diags.set(w.diag,d)
+}
+}
 }
 // Statement and item terminator: a newline, or a following `}` or the end of the file.
 fn end_line(mut self)->Res[Bool,Str]{
@@ -1412,6 +1549,63 @@ self.diags.set(n,d)
 }
 err("")
 }
+// `x, y = y, x` (other languages): a tuple assignment is written with parentheses on both sides, `(x, y) = (y, x)`. Read as that, with one
+// error whose patch is certain when both sides have the same number of places; when what follows the comma is no list of places and
+// an `=`, nothing is consumed and the plain error of the line stands.
+fn tuple_assign(mut self,first:ast.Expr)->Opt[ast.StmtKind]{
+let save=self.pos
+let kept=self.diags.len()
+var lhs:List[ast.Expr]=[first]
+while self.eat("Comma"){
+lhs.push(self.expr())
+}
+var places=true
+for l in lhs{
+let ok_place=match l.kind{
+Ident(_)=>true
+Field{..}=>true
+TupleField{..}=>true
+Index{..}=>true
+_=>false
+}
+if not ok_place{
+places=false
+}
+}
+if not places or not self.at("Eq")or self.diags.len()>kept{
+self.pos=save
+var back:List[diag.Diag]=[]
+for k in 0..kept{
+back.push(self.diags[k])
+}
+self.diags=back
+return none
+}
+let _eq=self.bump()
+var rhs:List[ast.Expr]=[self.expr()]
+while self.eat("Comma"){
+rhs.push(self.expr())
+}
+let llo=lhs[0].span.lo
+let lhi=lhs[lhs.len()-1].span.hi
+let rlo=rhs[0].span.lo
+let rhi=rhs[rhs.len()-1].span.hi
+var shown_l=self.src.byte_slice(llo,lhi)
+var shown_r=self.src.byte_slice(rlo,rhi)
+var d=diag.error("E0100",llo,rhi,"a tuple assignment is written with parentheses on both sides: `({shown_l}) = ({shown_r})`")
+d.note("`a, b = b, a` is not Siqod: put parentheses around both sides; `(a, b) = (b, a)` reads the right side first and then assigns both places, so it swaps")
+if lhs.len()!=rhs.len(){
+d.note("the sides have {lhs.len()} and {rhs.len()} places, so no patch is offered")
+}
+if lhs.len()==rhs.len(){
+d.fix(llo,llo,"(")
+d.fix(lhi,lhi,")")
+d.fix(rlo,rlo,"(")
+d.fix(rhi,rhi,")")
+}
+self.diags.push(d)
+some(ast.StmtKind.Assign{op:ast.AssignOp.Set,place:ast.expr(ast.ExprKind.TupleLit(lhs),llo,lhi),value:ast.expr(ast.ExprKind.TupleLit(rhs),rlo,rhi)})
+}
 fn stmt(mut self)->Res[ast.Stmt,Str]{
 let lo=self.lo()
 let k=self.kind()
@@ -1481,6 +1675,13 @@ self.error_here("E0100","items must be declared at module level; use a closure `
 return err("")
 }else{
 let e=self.expr()
+match(if self.at("Comma"){self.tuple_assign(e)}else{none}){
+some(done)=>{
+kind=done
+return ok(ast.stmt(kind,lo,self.prev_hi()))
+}
+none=>{}
+}
 match assign_op(self.kind()){
 some(op)=>{
 let _eq=self.bump()
@@ -1544,7 +1745,7 @@ e
 fn binary_at(mut self,min:Int)->ast.Expr{
 let lo=self.lo()
 var lhs=ast.expr(ast.ExprKind.Unit,lo,lo)
-if min<=3 and self.at("Not"){
+if min<=3 and self.at("Not")and not self.kw_use_here(){
 let _kw=self.bump()
 let e=self.binary(4)
 lhs=self.mk(ast.ExprKind.Unary{op:ast.UnOp.Not,expr:e},lo)
@@ -1839,6 +2040,9 @@ fn primary(mut self)->ast.Expr{
 let lo=self.lo()
 let tk=self.toks[self.pos]
 let k=tk.kind
+if self.kw_use_here(){
+return self.kw_take()
+}
 if k=="Int"{
 let _tok=self.bump()
 return self.mk(ast.ExprKind.IntLit(tk.text),lo)
@@ -2462,6 +2666,10 @@ kind=ast.PatKind.Path(path)
 }
 }else{
 let found=self.describe()
+match self.reserved_decl("E0109","expected a pattern, found {found}"){
+some(id)=>return ok(ast.pat(ast.PatKind.Bind(id),lo,self.prev_hi()))
+none=>{}
+}
 self.error_here("E0109","expected a pattern, found {found}")
 self.reserved_note()
 return err("")
@@ -2516,8 +2724,9 @@ var diags=prior
 for d in lexed.diags{
 diags.push(d)
 }
-var p=Parser{toks:lexed.toks,pos:0,no_struct:false,src:src,diags:diags,holes:[],hole_live:[],bare:[],embeds:embeds,depth:0,deep_said:false,deep_keep:0,irref:false,caps:declared_capitals(lexed.toks)}
+var p=Parser{toks:lexed.toks,pos:0,no_struct:false,src:src,diags:diags,holes:[],hole_live:[],bare:[],embeds:embeds,depth:0,deep_said:false,deep_keep:0,irref:false,caps:declared_capitals(lexed.toks),kws:[]}
 let m=p.module()
+p.kw_finish()
 var all=p.diags
 if p.deep_said{
 // Nothing after the first level that is too deep: the rest is the parser reading on from where it gave up.
@@ -2596,7 +2805,7 @@ var found:List[(Int,Str)]=[]
 for e in embed_paths(src,lo,hi){
 found.push((e.0,""))
 }
-var p=Parser{toks:lexed.toks,pos:0,no_struct:false,src:src,diags:[],holes:[],hole_live:[],bare:[],embeds:found,depth:0,deep_said:false,deep_keep:0,irref:false,caps:declared_capitals(lexed.toks)}
+var p=Parser{toks:lexed.toks,pos:0,no_struct:false,src:src,diags:[],holes:[],hole_live:[],bare:[],embeds:found,depth:0,deep_said:false,deep_keep:0,irref:false,caps:declared_capitals(lexed.toks),kws:[]}
 let _m=p.module()
 for d in p.diags{
 if not d.warning{

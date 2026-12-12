@@ -3,6 +3,7 @@
 //! `tests/outsider`, and this test asks what a model needs to get on: a fix where one is promised, that the fix leads to a program
 //! that compiles, and the note that names the way out where no safe fix exists. The first lines of a fixture say what it must show:
 //!
+//! - `// expect: nofix`: no diagnostic carries a patch (where no patch is certain, none is offered);
 //! - `// expect: fix`: the first diagnostic carries a patch, and applying the patch of the first diagnostic again and again (at most
 //!   eight times) ends in a program with no errors;
 //! - `// expect: note TEXT`: a note of the first diagnostic contains TEXT;
@@ -96,6 +97,10 @@ fn each_mistake_of_the_outside_model_has_the_hint_it_needs() {
                     Some(d) if notes(d).iter().any(|n| n.contains(t)) => {}
                     Some(d) => why.push(format!("no note of the first diagnostic contains `{t}`: {:?}", notes(d))),
                     None => why.push("no diagnostic".to_string()),
+                }
+            } else if e == "nofix" {
+                if first.iter().any(|d| d.get("fix").and_then(|f| f.as_array()).is_some_and(|f| !f.is_empty())) {
+                    why.push(format!("a fix is offered where none is certain: {:?}", first.iter().map(|d| d.to_json()).collect::<Vec<_>>()));
                 }
             } else if e == "fix" {
                 let mut text = src.clone();

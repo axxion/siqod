@@ -458,7 +458,10 @@ fn the_tools_answer_as_the_command_line_does() {
             args.extend(flag);
             args.push("main.sq");
             assert!(!failed);
-            assert_eq!(text, command_line(&work, &args), "check {name} {format}");
+            let want = command_line(&work, &args);
+            // The JSON of a tool is the JSON alone (9.222): the line `[exit status 1]` after it would not parse, and the findings say it.
+            let want = if format == "json" { want.split("[exit status").next().unwrap().to_string() } else { want };
+            assert_eq!(text, want, "check {name} {format}");
         }
         for (all, extra) in [(false, None), (true, Some("--all"))] {
             let (text, _) = c.tool("fix", &format!("{{\"source\":{},\"all\":{all}}}", json::str(source)));
@@ -1850,4 +1853,300 @@ fn a_path_dependency_outside_the_root_is_refused() {
         }
     }
     c.finish();
+}
+
+// ---------------------------------------------------------------- R24: 9.222, 9.224, 9.223, 9.225
+
+/// Every file under `dir` with its bytes, in path order: what a tool must not change when it says it is read-only.
+fn tree_of(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        let mut names: Vec<PathBuf> = std::fs::read_dir(dir).map(|r| r.map(|e| e.unwrap().path()).collect()).unwrap_or_default();
+        names.sort();
+        for p in names {
+            if p.is_dir() {
+                walk(base, &p, out);
+            } else {
+                out.push((p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/"), std::fs::read(&p).unwrap_or_default()));
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(dir, dir, &mut out);
+    out
+}
+
+fn annotations_of(list: &json::Value) -> Vec<(String, [bool; 4])> {
+    list.get("tools")
+        .and_then(|t| t.as_array())
+        .unwrap()
+        .iter()
+        .map(|t| {
+            let a = t.get("annotations").unwrap_or_else(|| panic!("no annotations: {}", t.to_json()));
+            let flag = |k: &str| match a.get(k) {
+                Some(json::Value::Bool(b)) => *b,
+                _ => panic!("no {k} in {}", t.to_json()),
+            };
+            (t.get("name").and_then(|n| n.as_str()).unwrap().to_string(), [flag("readOnlyHint"), flag("destructiveHint"), flag("idempotentHint"), flag("openWorldHint")])
+        })
+        .collect()
+}
+
+/// 9.224: every tool carries the four hints, a tool that says it is read-only leaves the root and the temporary directory as they
+/// were (with `path` and with `source`), a writing tool is not marked read-only, the hash covers the hints and both transports
+/// send the same list.
+#[test]
+fn the_tool_hints_are_labels_that_are_true() {
+    let root = common::scratch("mcp-hints");
+    let sq = "/// Twice.\npub fn twice(x:Int)->Int{\nx*2\n}\nfn main(){\nlet unused:Int=1\nprint(twice(3))\n}\ntest\"t\"{\nassert twice(2)==4\n}\n";
+    std::fs::write(root.join("a.sq"), sq).unwrap();
+    let mut c = Client::start_rooted(&root);
+    let list = c.result("tools/list", "{}");
+    let got = annotations_of(&list);
+    // (read-only, destructive, idempotent, open world)
+    let want: &[(&str, [bool; 4])] = &[
+        ("check", [true, false, true, false]),
+        ("fix", [false, true, true, false]),
+        ("ctx", [true, false, true, false]),
+        ("api", [true, false, true, false]),
+        ("query", [true, false, true, false]),
+        ("explain", [true, false, true, false]),
+        ("topic", [true, false, true, false]),
+        ("run", [false, true, false, true]),
+        ("test", [false, true, false, true]),
+        ("fmt", [false, true, true, false]),
+        ("build", [false, true, true, false]),
+    ];
+    assert_eq!(got.len(), want.len());
+    for (name, flags) in want {
+        assert_eq!(got.iter().find(|g| g.0 == *name).map(|g| g.1), Some(*flags), "the hints of `{name}`");
+    }
+    // The read-only tools leave the tree and the temporary directory as they were, whatever the form of the call.
+    let a = json::str("a.sq");
+    let src = json::str(sq);
+    let calls: Vec<(&str, String)> = vec![
+        ("check", format!("{{\"path\":{a}}}")),
+        ("check", format!("{{\"source\":{src}}}")),
+        ("check", format!("{{\"path\":{a},\"format\":\"json\"}}")),
+        ("check", format!("{{\"source\":{src},\"format\":\"human\"}}")),
+        ("ctx", format!("{{\"path\":{a},\"symbol\":\"twice\"}}")),
+        ("api", format!("{{\"target\":{a}}}")),
+        ("api", "{\"target\":\"std.math\"}".to_string()),
+        ("query", format!("{{\"kind\":\"callers\",\"path\":{a},\"function\":\"twice\"}}")),
+        ("query", format!("{{\"kind\":\"type\",\"position\":{}}}", json::str("a.sq:7:7"))),
+        ("explain", "{\"code\":\"E0400\"}".to_string()),
+        ("explain", "{}".to_string()),
+        ("topic", "{}".to_string()),
+        ("topic", "{\"name\":\"errors\"}".to_string()),
+    ];
+    for (tool, args) in &calls {
+        let read_only = want.iter().find(|w| w.0 == *tool).unwrap().1[0];
+        assert!(read_only, "{tool} is in the read-only list");
+        let before = tree_of(&root);
+        let (text, failed) = c.tool(tool, args);
+        assert!(!failed, "{tool} {args}: {text}");
+        assert_eq!(before, tree_of(&root), "{tool} {args} changed the tree it said it would not touch");
+        assert!(tree_of(&c.temp).is_empty(), "{tool} {args} left files in the temporary directory: {:?}", tree_of(&c.temp).iter().map(|f| f.0.clone()).collect::<Vec<_>>());
+    }
+    // The tools that write are the ones that are not marked read-only: with `path` the file changes, with `source` nothing does.
+    let before = tree_of(&root);
+    let (_, failed) = c.tool("fmt", &format!("{{\"source\":{src}}}"));
+    assert!(!failed);
+    let (_, failed) = c.tool("fix", &format!("{{\"source\":{src}}}"));
+    assert!(!failed);
+    assert_eq!(before, tree_of(&root), "`source` writes nothing");
+    let (_, failed) = c.tool("fix", &format!("{{\"path\":{a},\"all\":true}}"));
+    assert!(!failed);
+    assert_ne!(before, tree_of(&root), "`fix` with `path` writes");
+    let after_fix = tree_of(&root);
+    let (_, _) = c.tool("fix", &format!("{{\"path\":{a},\"all\":true}}"));
+    assert_eq!(after_fix, tree_of(&root), "`fix` is idempotent, as its hint says");
+    // The hash covers the hints: one edited hint is another hash.
+    let init = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}";
+    let mut c2 = Client::start(None);
+    let hash = hash_of(&c2.request("initialize", init));
+    let raw_list = tools_array(&c2.request("tools/list", "{}"));
+    assert_eq!(digest(&raw_list), hash);
+    assert!(raw_list.contains("\"annotations\":{\"readOnlyHint\":true"));
+    for hint in ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] {
+        let flipped = if raw_list.contains(&format!("\"{hint}\":true")) { raw_list.replacen(&format!("\"{hint}\":true"), &format!("\"{hint}\":false"), 1) } else { raw_list.replacen(&format!("\"{hint}\":false"), &format!("\"{hint}\":true"), 1) };
+        assert_ne!(digest(&flipped), hash, "{hint} is covered by the hash");
+    }
+    c2.finish();
+    // The same list on both transports.
+    let (server, port) = start_http(&[], &[]);
+    let over_http = tools_array(&http(port, "POST", "/mcp", &[], "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}").2);
+    drop(server);
+    assert_eq!(over_http, raw_list);
+    c.finish();
+}
+
+/// What a tool says to a model, in one place: the check, the count and the cut of the findings, whatever the transport.
+fn findings_of(text: &str) -> (Vec<String>, i64, Option<i64>) {
+    let v = json::parse(text.trim()).unwrap_or_else(|| panic!("not JSON ({} chars): {text}", text.len()));
+    let o = &v.as_array().unwrap()[0];
+    let keys = o.get("diagnostics").and_then(|d| d.as_array()).unwrap().iter().map(|d| format!("{}@{}", d.get("code").and_then(|c| c.as_str()).unwrap(), d.get("at").and_then(|a| a.get("offset")).and_then(|x| x.as_i64()).unwrap())).collect();
+    (keys, o.get("omitted").and_then(|x| x.as_i64()).unwrap_or(0), o.get("offset").and_then(|x| x.as_i64()))
+}
+
+fn many_errors(n: usize) -> String {
+    let mut s = String::from("fn main() {\n");
+    for i in 0..n {
+        s.push_str(&format!("    let v{i}: Int = \"s\"\n"));
+    }
+    s.push_str("}\n");
+    s
+}
+
+/// 9.222: the `check` tool keeps whole findings: the answer is JSON for every `max_chars`, shown plus omitted is the total, and
+/// following `offset` returns the rest in order; `brief` ends with `... N more (offset K)`.
+#[test]
+fn the_check_tool_cuts_findings_whole_and_continues() {
+    let src = many_errors(120);
+    let mut c = Client::start(None);
+    // The whole answer, as a limit that is not reached gives it: 120 errors and 120 warnings.
+    let (full, _) = c.tool("check", &format!("{{\"source\":{},\"format\":\"json\",\"max_chars\":10000000,\"max_diagnostics\":100000}}", json::str(&src)));
+    let (all, omitted, _) = findings_of(&full);
+    assert_eq!((all.len(), omitted), (240, 0));
+    let errors_first: Vec<String> = all.iter().filter(|k| k.starts_with('E')).chain(all.iter().filter(|k| k.starts_with('W'))).cloned().collect();
+    for limit in [200, 400, 1000, 3000, 8000, 20000] {
+        let mut seen: Vec<String> = vec![];
+        let mut offset = 0i64;
+        for page in 0..40 {
+            let (text, failed) = c.tool("check", &format!("{{\"source\":{},\"format\":\"json\",\"max_chars\":{limit},\"offset\":{offset}}}", json::str(&src)));
+            assert!(!failed);
+            let (keys, omitted, next) = findings_of(&text);
+            assert!(!keys.is_empty());
+            if keys.len() > 1 {
+                assert!(text.len() <= limit, "limit {limit}: {} characters for {} records", text.len(), keys.len());
+            }
+            assert!(keys.len() <= 50, "the default is 50 findings");
+            seen.extend(keys);
+            assert_eq!(seen.len() as i64 + omitted, 240, "shown plus omitted is the total");
+            if omitted == 0 {
+                break;
+            }
+            offset = next.unwrap();
+            assert_eq!(offset as usize, seen.len());
+            if limit < 3000 && page == 2 {
+                // Small pages: the first ones are the first records, in order.
+                assert_eq!(seen[..], errors_first[..seen.len()]);
+                seen = errors_first.clone();
+                break;
+            }
+        }
+        assert_eq!(seen, errors_first, "limit {limit}");
+    }
+    // `max_diagnostics` is the cap on the records.
+    let (text, _) = c.tool("check", &format!("{{\"source\":{},\"format\":\"json\",\"max_diagnostics\":7}}", json::str(&src)));
+    let (keys, omitted, next) = findings_of(&text);
+    assert_eq!((keys.len(), omitted, next), (7, 233, Some(7)));
+    // `brief`: its lines, then the count left out.
+    let (text, _) = c.tool("check", &format!("{{\"source\":{},\"max_diagnostics\":4}}", json::str(&src)));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 6, "{text}");
+    assert_eq!(lines[4], "... 236 more (offset 4)");
+    assert_eq!(lines[5], "[exit status 1]");
+    // A program that is fine says `ok`.
+    let (text, _) = c.tool("check", &format!("{{\"source\":{}}}", json::str("print(1)\n")));
+    assert_eq!(text.trim(), "ok");
+    c.finish();
+}
+
+/// 9.223: the `test` tool does not list the tests that passed (it counts them), keeps the failures whole, and a `filter` that keeps
+/// no test is an error that says so.
+#[test]
+fn the_test_tool_is_quiet_and_a_filter_that_matches_nothing_is_not_a_pass() {
+    let mut s = String::new();
+    for i in 0..30 {
+        s.push_str(&format!("test \"case {i}\" {{\n    assert {i} == {i}\n}}\n"));
+    }
+    s.push_str("test \"broken\" {\n    assert 1 == 2\n}\n");
+    let mut c = Client::start(None);
+    let (quiet, failed) = c.tool("test", &format!("{{\"source\":{}}}", json::str(&s)));
+    assert!(!failed);
+    assert!(quiet.contains("30 passed, 1 failed") && quiet.contains("FAIL  main.sq \"broken\""), "{quiet}");
+    assert!(!quiet.contains("ok    "), "{quiet}");
+    let (loud, _) = c.tool("test", &format!("{{\"source\":{},\"verbose\":true}}", json::str(&s)));
+    assert!(loud.contains("ok    main.sq \"case 3\""), "{loud}");
+    assert!(quiet.len() * 3 < loud.len(), "{} against {}", quiet.len(), loud.len());
+    let (none, failed) = c.tool("test", &format!("{{\"source\":{},\"filter\":\"zzz\"}}", json::str(&s)));
+    assert!(!failed, "the call was right; the answer is the compiler's");
+    assert!(none.contains("no test matched zzz") && none.contains("[exit status 1]"), "{none}");
+    let (some, _) = c.tool("test", &format!("{{\"source\":{},\"filter\":\"case 1*\"}}", json::str(&s)));
+    assert!(some.contains("11 passed, 0 failed") && !some.contains("no test matched"), "{some}");
+    let (refused, failed) = c.tool("test", &format!("{{\"source\":{},\"filter\":\"--json\"}}", json::str(&s)));
+    assert!(failed && refused.starts_with("refused"), "{refused}");
+    c.finish();
+}
+
+/// 9.225: the answers of the tools are the same bytes from two servers that differ in root, working directory, `TEMP`, the order of
+/// `PATH` and one more environment variable, and they name files relative to the root.
+#[test]
+fn the_tool_answers_are_the_same_bytes_from_another_root_and_environment() {
+    let sq = "/// Twice.\npub fn twice(x:Int)->Int{\nx*2\n}\npub fn main(){\nlet unused:Int=1\nprint(twice(21))\n}\ntest\"t\"{\nassert twice(2)==4\n}\n";
+    let bad = "pub fn f()->Int{\nlet x:Int=5\n\"a\"\n}\n";
+    let mk = |tag: &str| {
+        let root = common::scratch(tag);
+        std::fs::write(root.join("a.sq"), sq).unwrap();
+        std::fs::write(root.join("bad.sq"), bad).unwrap();
+        root
+    };
+    let (ra, rb) = (mk("mcp-det-a"), mk("mcp-det-b-with-a-longer-name"));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut parts: Vec<_> = std::env::split_paths(&path).collect();
+    parts.reverse();
+    let reversed = std::env::join_paths(parts).unwrap().to_string_lossy().to_string();
+    let calls: Vec<(&str, String)> = vec![
+        ("check", "{\"path\":\"bad.sq\"}".to_string()),
+        ("check", "{\"path\":\"bad.sq\",\"format\":\"json\"}".to_string()),
+        ("check", "{\"path\":\"bad.sq\",\"format\":\"human\"}".to_string()),
+        ("check", format!("{{\"source\":{},\"format\":\"json\"}}", json::str(bad))),
+        ("fix", format!("{{\"source\":{}}}", json::str(sq))),
+        ("fmt", format!("{{\"source\":{}}}", json::str(sq))),
+        ("ctx", "{\"path\":\"a.sq\",\"symbol\":\"twice\"}".to_string()),
+        ("api", "{\"target\":\"a.sq\"}".to_string()),
+        ("query", "{\"kind\":\"callers\",\"path\":\"a.sq\",\"function\":\"twice\"}".to_string()),
+        ("explain", "{\"code\":\"E0400\"}".to_string()),
+        ("topic", "{\"name\":\"errors\"}".to_string()),
+        ("test", "{\"path\":\"a.sq\"}".to_string()),
+        ("run", "{\"path\":\"a.sq\"}".to_string()),
+    ];
+    // A path written in full, inside the root: the answer names the file as the root does, not as the machine does.
+    let full = |root: &Path| -> Vec<(&'static str, String)> {
+        let p = root.join("bad.sq").to_string_lossy().replace('\\', "/");
+        vec![("check", format!("{{\"path\":{}}}", json::str(&p))), ("check", format!("{{\"path\":{},\"format\":\"json\"}}", json::str(&p)))]
+    };
+    let one = |root: &Path, env: &[(&str, &str)]| -> Vec<String> {
+        let mut c = Client::start_env(None, &["--root", &root.to_string_lossy()], None, env);
+        let mut out: Vec<String> = calls.iter().map(|(t, a)| c.tool(t, a).0).collect();
+        for (t, a) in full(root) {
+            out.push(c.tool(t, &a).0);
+        }
+        c.finish();
+        out
+    };
+    let first = one(&ra, &[]);
+    let second = one(&rb, &[("PATH", &reversed), ("SIQ_DETERMINISM_PROBE", "1")]);
+    let again = one(&ra, &[]);
+    let mut differing = vec![];
+    let mut named: Vec<(&str, String)> = calls.clone();
+    named.extend(full(&ra));
+    // The one documented exception (9.163): a path given in full comes back as it was given, so the answer to such a call holds the root
+    // the caller wrote; it is the same bytes once that is named.
+    let plain = |text: &str, root: &Path| text.replace('\\', "/").replace(&root.to_string_lossy().replace('\\', "/"), "<root>");
+    for (i, (t, a)) in named.iter().enumerate() {
+        if plain(&first[i], &ra) != plain(&again[i], &ra) || (i < calls.len() && first[i] != again[i]) {
+            differing.push(format!("{t} {a}: two runs differ:\n{}\n{}", first[i], again[i]));
+        }
+        if plain(&first[i], &ra) != plain(&second[i], &rb) || (i < calls.len() && first[i] != second[i]) {
+            differing.push(format!("{t} {a}: another root and environment:\n{}\n{}", first[i], second[i]));
+        }
+        if i < calls.len() {
+            for root in [&ra, &rb] {
+                let r = root.to_string_lossy().replace('\\', "/");
+                assert!(!first[i].replace('\\', "/").contains(&r) && !second[i].replace('\\', "/").contains(&r), "{t} {a} names the root: {}", first[i]);
+            }
+        }
+    }
+    assert!(differing.is_empty(), "{}", differing.join("\n"));
 }

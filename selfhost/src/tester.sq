@@ -43,7 +43,7 @@ hash:Str
 out:Str
 }
 // The lines of what a test printed, under its result: shown for a failed test, and for the others with `--show-output`.
-fn output_lines(r:Ran)->Str{
+fn output_lines(r:Ran,quiet:Bool)->Str{
 if r.out.trim()==""{
 return ""
 }
@@ -52,31 +52,52 @@ if lines.len()>0 and lines[lines.len()-1]==""{
 lines.pop()
 }
 var shown=lines.map(|l|"    {l}")
-if shown.len()>200{
+if quiet and shown.len()>QUIET_LINES*2{
+// `--quiet` (9.223): the first and the last lines of what a failed test printed, and how many lie between.
+let more=shown.len()-QUIET_LINES*2
+shown=shown.take(QUIET_LINES)+["    ... {more} more lines"]+shown.drop(shown.len()-QUIET_LINES)
+}else if shown.len()>200{
 let more=shown.len()-200
 shown=shown.take(200)
 shown.push("    ... {more} more lines")
 }
 "\n  output:\n{shown.join("\n")}"
 }
-fn json_line(r:Ran,show:Bool)->Str{
+// How many lines at the start and at the end of its output a failed test keeps under `--quiet`.
+const QUIET_LINES=20
+// The text cut to its first and last `QUIET_LINES` lines, for the `output` of a record under `--quiet`.
+fn quiet_text(text:Str)->Str{
+var lines=text.split("\n")
+let ended=lines.len()>0 and lines[lines.len()-1]==""
+if ended{
+lines.pop()
+}
+if lines.len()<=QUIET_LINES*2{
+return text
+}
+let more=lines.len()-QUIET_LINES*2
+"{(lines.take(QUIET_LINES)+["... {more} more lines"]+lines.drop(lines.len()-QUIET_LINES)).join("\n")}\n"
+}
+fn json_line(r:Ran,show:Bool,times:Bool,quiet:Bool)->Str{
 let error=match r.failure{
 some(m)=>diag.json_str(m)
 none=>"null"
 }
 var cases=if r.cases>=0{",\"cases\":{r.cases}"}else if r.sim>=0{",\"sim\":{r.sim}{if r.seed>=0{",\"seed\":{r.seed}"}else{""}{if r.hash!=""{",\"hash\":\"{r.hash}\""}else{""}}"}else{""}
 if r.out!=""and(show or r.failure.is_some()){
-cases="{cases},\"output\":{diag.json_str(r.out)}"
+cases="{cases},\"output\":{diag.json_str(if quiet{quiet_text(r.out)}else{r.out})}"
 }
-"\{\"file\":{diag.json_str(r.file)},\"test\":{diag.json_str(r.name)},\"ok\":{r.failure.is_none()},\"micros\":{r.micros}{cases},\"error\":{error}\}"
+// The run time is the one field that differs between two runs of the same tests: it is there with `--times` only (9.223).
+let took=if times{",\"micros\":{r.micros}"}else{""}
+"\{\"file\":{diag.json_str(r.file)},\"test\":{diag.json_str(r.name)},\"ok\":{r.failure.is_none()}{took}{cases},\"error\":{error}\}"
 }
-fn text_line(r:Ran,show:Bool)->Str{
+fn text_line(r:Ran,show:Bool,quiet:Bool)->Str{
 match r.failure{
 none=>{
 let cases=if r.cases>=0{"{r.cases} cases, "}else if r.sim>=0{"{r.sim} seeds, "}else{""}
-"ok    {r.file} \"{r.name}\" ({cases}{r.micros} us{if r.hash!=""{", trace {r.hash}"}else{""}}){if show{output_lines(r)}else{""}}"
+"ok    {r.file} \"{r.name}\" ({cases}{r.micros} us{if r.hash!=""{", trace {r.hash}"}else{""}}){if show{output_lines(r,quiet)}else{""}}"
 }
-some(m)=>"FAIL  {r.file} \"{r.name}\": {m}{output_lines(r)}"
+some(m)=>"FAIL  {r.file} \"{r.name}\": {m}{output_lines(r,quiet)}"
 }
 }
 // Whether `name` is one the filters ask for: none given asks for all; a filter with `*` or `?` is a glob over the whole
@@ -740,13 +761,14 @@ err(_)=>[]
 none=>[]
 }
 }
-/// `test [FILE...] [--filter NAME]... [--list] [--json] [--jobs N] [--changed] [--no-opt|--opt=LIST] [--std DIR] [--coverage [--native]
+/// `test [FILE...] [--filter NAME]... [--allow-empty] [--list] [--json [--times]] [--quiet] [--jobs N] [--changed] [--no-opt|--opt=LIST] [--std DIR] [--coverage [--native]
 /// [--coverage-min N] [--lcov FILE]]`: run the tests
 /// of each file (of the package around the working directory when none is named). `--filter` keeps the tests whose name has
 /// the text (or matches the glob with `*` and `?`); several filters keep what any of them keeps. `--list` prints the tests
 /// (kind, name, file, line) and runs none. `--jobs N` runs them on N threads (an interpreter each; the report keeps the order of
 /// the program). `--changed` runs only the tests of the files whose fingerprint (`changed.sq`) differs from the last green
-/// run's, and records the files that passed. Only the tests of the package itself run; `--deps` (or `--all`) adds those of its dependencies. Status 1 when one fails.
+/// run's, and records the files that passed. A filter that keeps no test is status 1 (`no test matched NAME`) unless `--allow-empty`. `--quiet` lists failures only
+/// and counts the passed; `--json` has no run times (`--times` adds them) and the findings of a program that does not compile are `build` records. Only the tests of the package itself run; `--deps` (or `--all`) adds those of its dependencies. Status 1 when one fails.
 pub fn cli(args0:List[Str])!fs!env!io!unsafe!ffi!time!net!async{
 // 9.184: a build that leaves tests out (`SIQ_BENCH_UNCHECKED`, bench only) is never a build that tests run on.
 if env.get("SIQ_BENCH_UNCHECKED").unwrap_or("")!=""{
@@ -772,6 +794,9 @@ var sim_verify=false
 var sim_trace=""
 var sim_allow:List[Str]=[]
 var show_output=false
+var times=false
+var quiet=false
+var allow_empty=false
 var with_deps=false
 var sim_seed=-1
 var keep_fs=""
@@ -852,6 +877,12 @@ proc.quit(2)
 }
 }else if a=="--show-output"{
 show_output=true
+}else if a=="--times"{
+times=true
+}else if a=="--quiet"or a=="-q"{
+quiet=true
+}else if a=="--allow-empty"{
+allow_empty=true
 }else if a=="--sim"{
 with_sim=true
 }else if a=="--keep-all"{
@@ -1016,7 +1047,9 @@ roots.push(if is_package{some(p)}else{package.root_of(m)})
 var passed=0
 var failed=0
 var skipped=0
+var matched=0
 var same_files=0
+var build_json:List[Str]=[]
 var json_out:List[Str]=[]
 var listed:List[Str]=[]
 for mi in 0..mains.len(){
@@ -1048,8 +1081,9 @@ all_same=false
 }
 }
 if all_same{
-// Nothing to run, and nothing to compile.
+// Nothing to run, and nothing to compile (the tests there are known, so a filter has not kept nothing).
 same_files+=prints.len()
+matched+=1
 continue
 }
 }
@@ -1065,6 +1099,9 @@ err(f)=>{
 if f.message!=""{
 io.eprint(build.error_text(f.message))
 proc.quit(2)
+}else if o.json{
+// In JSON the findings are records next to `tests` (9.223): a compile error is told from a failed assertion.
+build_json.push(diag.render_json(f.diags,f.source))
 }else{
 io.eprint(diag.render_human(f.diags,f.source).trim())
 }
@@ -1075,7 +1112,11 @@ continue
 // What was checked is what runs (9.368).
 ceiling.unchanged(checked_text,checked.2)
 if not checked.1.is_empty(){
+if o.json{
+build_json.push(diag.render_json(checked.1,checked.2))
+}else{
 io.eprint(diag.render_human(checked.1,checked.2).trim())
+}
 }
 let p=checked.0
 var places=checked.2
@@ -1115,6 +1156,7 @@ let file=changed.key(places.locate(t.pos).0,root)
 if not seen.contains(file){
 seen.push(file)
 }
+matched+=1
 if only_changed and prints.contains(file)and cache.get(file)==prints.get(file){
 skipped+=1
 continue
@@ -1165,9 +1207,11 @@ broken.push(files[k])
 }
 }
 if o.json{
-json_out.push(json_line(r,show_output))
-}else{
-print(text_line(r,show_output))
+if not quiet or r.failure.is_some()or show_output{
+json_out.push(json_line(r,show_output,times,quiet))
+}
+}else if not quiet or r.failure.is_some()or show_output{
+print(text_line(r,show_output,quiet))
 }
 }
 if only_changed and filters.is_empty(){
@@ -1191,13 +1235,22 @@ print("\{\"tests\":[{listed.join(",")}]\}")
 }
 proc.quit(0)
 }
+// A filter that keeps no test is not a pass (9.223): nothing was run, and `--allow-empty` says that this is meant.
+let nomatch=not filters.is_empty()and matched==0 and failed==0 and not allow_empty
+let nomatch_text="no test matched {filters.join(" ")}"
 let note=if not only_changed{""}else if same_files>0 and skipped==0{", nothing changed since the last green run ({same_files} files)"}else{", {skipped} unchanged"}
 if o.json{
 let extra=if only_changed{",\"skipped\":{skipped}"}else{""}
 let cov=if with_cov{",\"coverage\":{coverage.json(covered)}"}else{""}
-print("\{\"passed\":{passed},\"failed\":{failed}{extra},\"tests\":[{json_out.join(",")}]{cov}\}")
+let found=if build_json.is_empty(){""}else{",\"build\":[{build_json.join(",")}]"}
+let why=if nomatch{",\"error\":{diag.json_str(nomatch_text)}"}else{""}
+print("\{\"passed\":{passed},\"failed\":{failed}{extra},\"tests\":[{json_out.join(",")}]{found}{cov}{why}\}")
 }else{
-print("\n{passed} passed, {failed} failed{note}")
+// (`--quiet` with nothing to show starts with the count: no blank line above it)
+print("{if quiet and failed==0 and not show_output{""}else{"\n"}}{passed} passed, {failed} failed{note}")
+if nomatch{
+print(nomatch_text)
+}
 if with_cov{
 print(coverage.text(covered))
 }
@@ -1216,5 +1269,5 @@ if cov_min>=0 and coverage.line_tenths(covered)<cov_min*10{
 io.eprint("error: line coverage is below {cov_min}%")
 low=true
 }
-proc.quit(if failed>0 or low{1}else{0})
+proc.quit(if failed>0 or low or nomatch{1}else{0})
 }
