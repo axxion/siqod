@@ -24,7 +24,7 @@ NoColumn(Str)
 BadArgument(Str)
 Io(Str)
 Sql(Str)
-/// A write that a rule of the table forbids (a rowid that is there; later a NOT NULL, a UNIQUE, a CHECK).
+/// A write that a rule of the table forbids: a rowid or a key that is there, a NOT NULL, a UNIQUE (the writer runs no CHECK: a table with one is `Unsupported`).
 Constraint(Str)
 }
 impl sqlite.Err{
@@ -131,6 +131,8 @@ unique_desc:List[Bool]
 order:List[Int]
 // Whether the primary key is in plain BINARY ascending order (a search can follow the key).
 pk_plain:Bool
+// Whether the PRIMARY KEY has a DESC key.
+pk_desc:Bool
 }
 /// An index of `sqlite_schema`.
 @derive(Eq,Show)
@@ -272,6 +274,9 @@ if p>=limit{
 return(0,-1)
 }
 (v.wrap_mul(256).wrap_add(data[p]),p+1)
+}
+fn imax(a:Int,b:Int)->Int{
+if a>b{a}else{b}
 }
 fn imin(a:Int,b:Int)->Int{
 if a<b{a}else{b}
@@ -875,22 +880,8 @@ rest_d.push(udesc[k])
 uniques=rest
 udesc=rest_d
 }
-if d.ok and d.without_rowid{
-// The primary key of a table WITHOUT ROWID is the table's own tree.
-var rest:List[List[Str]]=[]
-var rest_d:List[Bool]=[]
-var dropped=false
-for k in 0..uniques.len(){
-if not dropped and uniques[k]==d.pk_names{
-dropped=true
-}else{
-rest.push(uniques[k])
-rest_d.push(udesc[k])
-}
-}
-uniques=rest
-udesc=rest_d
-}
+// (The primary key of a table WITHOUT ROWID is the table's own tree and has no row in sqlite_schema, but it keeps its place in the numbering of the automatic indexes: in
+// `t(a PRIMARY KEY, u UNIQUE) WITHOUT ROWID` the index of `u` is `sqlite_autoindex_t_2`.)
 var pk_plain=not d.pk_desc
 for pn in d.pk_names{
 let pi=sqlite.column_index(d.columns,pn)
@@ -898,7 +889,7 @@ if pi>=0 and d.columns[pi].collation!=""{
 pk_plain=false
 }
 }
-sqlite.Table{name:name,root:root,sql:sql,columns:d.columns,without_rowid:d.without_rowid,is_virtual:d.is_virtual,rowid_column:rowid_col,parsed:d.ok,uniques:uniques,unique_desc:udesc,order:order,pk_plain:pk_plain}
+sqlite.Table{name:name,root:root,sql:sql,columns:d.columns,without_rowid:d.without_rowid,is_virtual:d.is_virtual,rowid_column:rowid_col,parsed:d.ok,uniques:uniques,unique_desc:udesc,order:order,pk_plain:pk_plain,pk_desc:d.pk_desc}
 }
 // The index for a row of `sqlite_schema`; `by_name` finds a table by its lower-case name.
 fn make_index(name:Str,table:Str,root:Int,sql:Str,tables:List[sqlite.Table],by_name:Map[Str,Int])->sqlite.Index{
@@ -1190,6 +1181,11 @@ ok(sqlite.Cell{child:child,rowid:rowid,payload:Bytes.join_all(parts)})
 }
 // The values of a record.
 fn decode(self,pl:Bytes)->Res[List[sqlite.Value],sqlite.Err]{
+sqlite.decode_record(pl,self.enc)
+}
+}
+// The values of a record (`enc` 1 for UTF-8, 2 and 3 for UTF-16).
+fn decode_record(pl:Bytes,enc:Int)->Res[List[sqlite.Value],sqlite.Err]{
 let n=pl.len()
 let(hsize,p0)=sqlite.varint(pl,0,n)
 if p0<0 or hsize<1 or hsize>n{
@@ -1238,12 +1234,13 @@ out.push(sqlite.Value.Real(Float.from_bits(sqlite.be(pl,at,8))))
 }else if t%2==0{
 out.push(sqlite.Value.Blob(pl.slice(at,at+size)))
 }else{
-out.push(sqlite.Value.Text(sqlite.text_of(pl,at,at+size,self.enc)))
+out.push(sqlite.Value.Text(sqlite.text_of(pl,at,at+size,enc)))
 }
 at+=size
 }
 ok(out)
 }
+impl sqlite.Db{
 // Collects the rows of a table b-tree in order.
 fn walk_table[e](self,pno:Int,depth:Int,mut st:sqlite.Scan,src:|Int|->Res[Bytes,sqlite.Err] !e)->Res[(),sqlite.Err] !e{
 if depth>20{
@@ -1498,7 +1495,7 @@ var cols:List[sqlite.Column]=[]
 for(cn,ct)in[("type","text"),("name","text"),("tbl_name","text"),("rootpage","int"),("sql","text")]{
 cols.push(sqlite.Column{name:cn,decl_type:ct,affinity:sqlite.affinity_of(ct),pk:0,not_null:false,hidden:0,collation:"",dflt:none})
 }
-return some(sqlite.Table{name:name,root:1,sql:"",columns:cols,without_rowid:false,is_virtual:false,rowid_column:-1,parsed:true,uniques:[],unique_desc:[],order:[],pk_plain:true})
+return some(sqlite.Table{name:name,root:1,sql:"",columns:cols,without_rowid:false,is_virtual:false,rowid_column:-1,parsed:true,uniques:[],unique_desc:[],order:[],pk_plain:true,pk_desc:false})
 }
 none
 }
@@ -2358,12 +2355,25 @@ keys.push(rid)
 }
 }
 let right=if interior{sqlite.rd32(buf,h+8)}else{0}
+if not sqlite.w_fits(pno,kind,cells,usable){
+return err(sqlite.corrupt("the cells of page {pno} overlap: they do not fit the page together"))
+}
 ok(sqlite.WPage{kind:kind,cells:cells,keys:keys,right:right})
 }
 // The bytes of a page with these cells (in key order), the first 100 bytes `prefix` for page 1.
-fn w_lay(prefix:Bytes,kind:Int,cells:List[Bytes],right:Int,ps:Int,usable:Int)->Bytes{
+fn w_lay(prefix:Bytes,kind:Int,cells0:List[Bytes],right:Int,ps:Int,usable:Int)->Bytes{
+let interior=kind==5 or kind==2
+let hs=if interior{12}else{8}
+// a cell takes at least 4 bytes (a leaf cell of an index can be shorter: the rest is zeros)
+var cells=cells0
+if kind==10{
+for i in 0..cells.len(){
+if cells[i].len()<4{
+cells.set(i,Bytes.join_all([cells[i],sqlite.zero_page(4-cells[i].len())]))
+}
+}
+}
 let n=cells.len()
-let hs=if kind==5{12}else{8}
 var total=0
 for c in cells{
 total+=c.len()
@@ -2377,7 +2387,7 @@ ptr.push((at>>8)&255)
 ptr.push(at&255)
 }
 var hdr=[kind,0,0,(n>>8)&255,n&255,if start>=65536{0}else{(start>>8)&255},if start>=65536{0}else{start&255},0]
-if kind==5{
+if interior{
 for x in sqlite.be_bytes(right,4){
 hdr.push(x)
 }
@@ -2394,9 +2404,9 @@ Bytes.join_all(parts)
 // Whether the cells fit a page.
 fn w_fits(pno:Int,kind:Int,cells:List[Bytes],usable:Int)->Bool{
 var total=if pno==1{100}else{0}
-total+=if kind==5{12}else{8}
+total+=if kind==5 or kind==2{12}else{8}
 for c in cells{
-total+=c.len()+2
+total+=sqlite.imax(c.len(),4)+2
 }
 total<=usable
 }
@@ -3082,6 +3092,1250 @@ let(_s,p)=sqlite.varint(cell,0,cell.len())
 let(k,_n)=sqlite.varint(cell,p,cell.len())
 k
 }
+// ====================================================================================================
+// Index b-trees and constraints (9.238): the index page types 2 (interior) and 10 (leaf), whose cells carry a record (the indexed values, then the rowid, or for a table WITHOUT ROWID
+// the key columns of the table) and, in an interior cell, a child page; the entries of a table WITHOUT ROWID are the rows themselves. An interior cell is an entry too (it is in no leaf), so
+// a split moves the middle entry up, a delete in an interior page takes the entry before it from the left subtree, and a page that is left with no cell takes a neighbour and the entry that
+// divides them down. Everything is built in the `Wx` of the operation, like the table tree, and one row operation changes the table tree and every index tree in the same `Wx`.
+// ====================================================================================================
+// A page of an index b-tree: its cells as stored (an interior cell starts with its 4-byte child page) and the right-most child of an interior page.
+struct IPage{
+kind:Int
+cells:List[Bytes]
+right:Int
+}
+// The way to a place in an index b-tree: the pages from the root, for each interior page the cell that was followed (the cell count for the right-most child), and for the last page the
+// place of the entry (`found`) or where it would go.
+struct IPath{
+pnos:List[Int]
+pages:List[sqlite.IPage]
+idxs:List[Int]
+found:Bool
+}
+// How the entries of an index tree are ordered: the collation ("" for BINARY, NOCASE, RTRIM) and the direction of each column of the record.
+struct KeyCmp{
+coll:List[Str]
+desc:List[Bool]
+}
+// An index of a table as the writer keeps it: its root, the table column of each indexed value, the order of its entries, and the values after the key (the rowid: -1; for a table
+// WITHOUT ROWID the key columns of the table that are not in the index).
+struct IxSpec{
+name:Str
+root:Int
+unique:Bool
+kcols:List[Int]
+nkey:Int
+kc:sqlite.KeyCmp
+tail:List[Int]
+what:Str
+}
+// A table the writer can write and everything it has to keep in step with it.
+struct WPlan{
+t:sqlite.Table
+ixs:List[sqlite.IxSpec]
+npk:Int
+tkc:sqlite.KeyCmp
+}
+// What the text of a CREATE INDEX says.
+struct IxDef{
+ok:Bool
+why:Str
+unique:Bool
+names:List[Str]
+colls:List[Str]
+desc:List[Bool]
+}
+// The most an index cell keeps in its page (file format 1.6): X = ((U-12)*64/255)-23.
+fn ix_max(usable:Int)->Int{
+(usable-12)*64/255-23
+}
+// How much of a payload of `p` bytes stays in the cell for a maximum of `x`: all of it up to X, else K when that is at most X, else M.
+fn local_sz(p:Int,usable:Int,x:Int)->Int{
+if p<=x{
+return p
+}
+let m=(usable-12)*32/255-23
+let k=m+(p-m)%(usable-4)
+if k<=x{k}else{m}
+}
+fn nocase_bytes(s:Str)->Bytes{
+let b=s.to_bytes()
+var out:List[Int]=[]
+for i in 0..b.len(){
+let c=b[i]
+out.push(if c>=65 and c<=90{c+32}else{c})
+}
+Bytes.of(out)
+}
+fn rtrim_bytes(s:Str)->Bytes{
+let b=s.to_bytes()
+var n=b.len()
+while n>0 and b[n-1]==32{
+n-=1
+}
+b.slice(0,n)
+}
+// The order of two values of an index column under its collation (only text is affected by one).
+fn key_cmp_val(a:sqlite.Value,b:sqlite.Value,coll:Str)->Int{
+if coll=="NOCASE"or coll=="RTRIM"{
+match a{
+Text(x)=>{
+match b{
+Text(y)=>{
+if coll=="NOCASE"{
+return sqlite.cmp_bytes(sqlite.nocase_bytes(x),sqlite.nocase_bytes(y))
+}
+return sqlite.cmp_bytes(sqlite.rtrim_bytes(x),sqlite.rtrim_bytes(y))
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+sqlite.compare(a,b)
+}
+// The order of two entries on their first `n` values (a DESC column reverses its own comparison).
+fn key_cmp(k:sqlite.KeyCmp,a:List[sqlite.Value],b:List[sqlite.Value],n:Int)->Int{
+let m=sqlite.imin(n,sqlite.imin(a.len(),b.len()))
+for i in 0..m{
+var c=sqlite.key_cmp_val(a[i],b[i],if i<k.coll.len(){k.coll[i]}else{""})
+if i<k.desc.len()and k.desc[i]{
+c=-c
+}
+if c!=0{
+return c
+}
+}
+if n>m{
+return sqlite.cmp_int(a.len(),b.len())
+}
+0
+}
+// Parses an index b-tree page (the cells in the order of the pointer array); anything that does not fit the page is `Corrupt`.
+fn i_parse(buf:Bytes,pno:Int,usable:Int)->Res[sqlite.IPage,sqlite.Err]{
+if buf.len()<usable or usable<480 or pno==1{
+return err(sqlite.corrupt("page {pno} is not a page of an index"))
+}
+let kind=buf[0]
+if kind!=2 and kind!=10{
+return err(sqlite.corrupt("page {pno} is not an index b-tree page"))
+}
+let interior=kind==2
+let n=sqlite.rd16(buf,3)
+let ptrs=if interior{12}else{8}
+if ptrs+2*n>usable{
+return err(sqlite.corrupt("the cell pointers of page {pno} do not fit in the page"))
+}
+let x=sqlite.ix_max(usable)
+let off=if interior{4}else{0}
+var cells:List[Bytes]=[]
+for i in 0..n{
+let c=sqlite.rd16(buf,ptrs+2*i)
+if c<ptrs+2*n or c>usable-4{
+return err(sqlite.corrupt("a cell pointer of page {pno} is outside the page"))
+}
+let(size,p1)=sqlite.varint(buf,c+off,usable)
+if p1<0 or size<0 or size>2147483647{
+return err(sqlite.corrupt("the size of a cell of page {pno} is out of range"))
+}
+let local=sqlite.local_sz(size,usable,x)
+let e=p1+local+if size>x{4}else{0}
+if e>usable{
+return err(sqlite.corrupt("a cell of page {pno} ends outside its page"))
+}
+cells.push(buf.slice(c,e))
+}
+if not sqlite.w_fits(pno,kind,cells,usable){
+return err(sqlite.corrupt("the cells of page {pno} overlap: they do not fit the page together"))
+}
+ok(sqlite.IPage{kind:kind,cells:cells,right:if interior{sqlite.rd32(buf,8)}else{0}})
+}
+// The entry of an interior cell without its child: the form of a leaf cell.
+fn i_leafcell(cell:Bytes,interior:Bool)->Bytes{
+if interior{cell.slice(4,cell.len())}else{cell}
+}
+fn i_with_child(leafcell:Bytes,child:Int)->Bytes{
+Bytes.join_all([sqlite.put32(child),leafcell])
+}
+// The cell that goes up when a page with these cells is split: the one at which the cells before it are about half the bytes.
+fn i_median(cells:List[Bytes])->Int{
+let n=cells.len()
+var total=0
+for c in cells{
+total+=sqlite.imax(c.len(),4)+2
+}
+var acc=0
+for i in 0..n{
+acc+=sqlite.imax(cells[i].len(),4)+2
+if acc*2>=total{
+var m=i
+if m<1{
+m=1
+}
+if m>n-2{
+m=n-2
+}
+return m
+}
+}
+n/2
+}
+fn w_has_null(e:List[sqlite.Value],n:Int)->Bool{
+for i in 0..sqlite.imin(n,e.len()){
+if e[i].is_null(){
+return true
+}
+}
+false
+}
+// The entry an index holds for a row: the indexed values, then the rowid (or the key columns of a table WITHOUT ROWID not in the index).
+fn w_entry(ix:sqlite.IxSpec,full:List[sqlite.Value],rowid:Int)->List[sqlite.Value]{
+var e:List[sqlite.Value]=[]
+for c in ix.kcols{
+e.push(full[c])
+}
+for c in ix.tail{
+if c<0{
+e.push(sqlite.Value.Int(rowid))
+}else{
+e.push(full[c])
+}
+}
+e
+}
+// What the text of a CREATE INDEX says, or why the writer cannot place its entries.
+fn parse_index_def(sql:Str)->sqlite.IxDef{
+let bad=sqlite.IxDef{ok:false,why:"its CREATE text is not understood",unique:false,names:[],colls:[],desc:[]}
+let t=sqlite.tokens(sql)
+var k=0
+if not sqlite.is_word(t,k,"CREATE"){
+return bad
+}
+k+=1
+var unique=false
+if sqlite.is_word(t,k,"UNIQUE"){
+unique=true
+k+=1
+}
+if not sqlite.is_word(t,k,"INDEX"){
+return bad
+}
+k+=1
+if sqlite.is_word(t,k,"IF"){
+k+=3
+}
+k+=1
+if sqlite.is_punct(t,k,"."){
+k+=2
+}
+if not sqlite.is_word(t,k,"ON"){
+return bad
+}
+k+=2
+if sqlite.is_punct(t,k,"."){
+k+=2
+}
+if not sqlite.is_punct(t,k,"("){
+return bad
+}
+let open=k
+let close=sqlite.group_end(t,open)
+if close>=t.len(){
+return bad
+}
+if close+1<t.len(){
+return sqlite.IxDef{ok:false,why:"it is a partial index (WHERE)",unique:unique,names:[],colls:[],desc:[]}
+}
+var names:List[Str]=[]
+var colls:List[Str]=[]
+var desc:List[Bool]=[]
+for(a,b)in sqlite.split_items(t,open,close){
+if a>=b or t[a].kind==4{
+return sqlite.IxDef{ok:false,why:"it is an expression index",unique:unique,names:[],colls:[],desc:[]}
+}
+var coll=""
+var d=false
+var j=a+1
+while j<b{
+if sqlite.is_word(t,j,"COLLATE")and j+1<b{
+coll=t[j+1].text.upper()
+j+=2
+}else if sqlite.is_word(t,j,"ASC"){
+j+=1
+}else if sqlite.is_word(t,j,"DESC"){
+d=true
+j+=1
+}else{
+return sqlite.IxDef{ok:false,why:"it is an expression index",unique:unique,names:[],colls:[],desc:[]}
+}
+}
+names.push(t[a].text)
+colls.push(coll)
+desc.push(d)
+}
+sqlite.IxDef{ok:true,why:"",unique:unique,names:names,colls:colls,desc:desc}
+}
+// The first thing in the CREATE text of a table that SQLite would run and the writer does not (a CHECK, a foreign key, AUTOINCREMENT, an ON CONFLICT clause, a generated column, STRICT,
+// a COLLATE in a table constraint), or "".
+fn w_refusal(sql:Str)->Str{
+let tk=sqlite.tokens(sql)
+for i in 0..tk.len(){
+if tk[i].kind!=0{
+continue
+}
+let w=tk[i].text.upper()
+if w=="CHECK"{
+return"a CHECK constraint"
+}
+if w=="REFERENCES"or w=="FOREIGN"{
+return"a foreign key"
+}
+if w=="AUTOINCREMENT"{
+return"AUTOINCREMENT (sqlite_sequence is not written)"
+}
+if w=="GENERATED"{
+return"a generated column"
+}
+if w=="CONFLICT"and i>0 and sqlite.is_word(tk,i-1,"ON"){
+return"an ON CONFLICT clause"
+}
+}
+var open=0
+while open<tk.len()and not sqlite.is_punct(tk,open,"("){
+open+=1
+}
+if open>=tk.len(){
+return"its CREATE text is not understood"
+}
+let close=sqlite.group_end(tk,open)
+for j in close+1..tk.len(){
+if sqlite.is_word(tk,j,"STRICT"){
+return"STRICT (the column types are not enforced by the writer)"
+}
+}
+for(a,b)in sqlite.split_items(tk,open,close){
+if a>=b{
+continue
+}
+var q=a
+if sqlite.is_word(tk,q,"CONSTRAINT"){
+q+=2
+}
+if sqlite.is_word(tk,q,"PRIMARY")or sqlite.is_word(tk,q,"UNIQUE"){
+for j in q..b{
+if sqlite.is_word(tk,j,"COLLATE"){
+return"a COLLATE inside a table constraint"
+}
+}
+}
+}
+""
+}
+fn w_collation(c:Str)->Str{
+let u=c.upper()
+if u=="BINARY"{""}else{u}
+}
+fn w_coll_ok(c:Str)->Bool{
+c==""or c=="NOCASE"or c=="RTRIM"
+}
+impl sqlite.Pager{
+// The payload of a cell as stored (`off`: where its size starts, 4 for an interior index cell; `table`: a table leaf cell, which has a rowid after the size): the part in the page and the
+// overflow pages joined.
+fn wpayload(mut self,mut wx:sqlite.Wx,cell:Bytes,off:Int,table:Bool)->Res[Bytes,sqlite.Err]!fs{
+let usable=wx.usable
+let(size,p1)=sqlite.varint(cell,off,cell.len())
+if p1<0 or size<0{
+return err(sqlite.corrupt("a cell has no size"))
+}
+var pos=p1
+if table{
+let(_r,p2)=sqlite.varint(cell,p1,cell.len())
+if p2<0{
+return err(sqlite.corrupt("a cell has no rowid"))
+}
+pos=p2
+}
+let x=if table{usable-35}else{sqlite.ix_max(usable)}
+if size<=x{
+if pos+size>cell.len(){
+return err(sqlite.corrupt("a cell ends outside its page"))
+}
+return ok(cell.slice(pos,pos+size))
+}
+let local=sqlite.local_sz(size,usable,x)
+if pos+local+4>cell.len(){
+return err(sqlite.corrupt("a cell ends outside its page"))
+}
+var parts:List[Bytes]=[cell.slice(pos,pos+local)]
+var remaining=size-local
+var next=sqlite.rd32(cell,pos+local)
+let per=usable-4
+var guard=0
+while remaining>0{
+if next<2 or next>wx.top or next==wx.lock or guard>wx.top{
+return err(sqlite.corrupt("an overflow chain names page {next}, which cannot be one of its pages"))
+}
+let pg=self.wget(mut wx,next)?
+let take=sqlite.imin(remaining,per)
+parts.push(pg.slice(4,4+take))
+remaining-=take
+next=sqlite.rd32(pg,0)
+guard+=1
+}
+ok(Bytes.join_all(parts))
+}
+// The record of an entry cell.
+fn ikey(mut self,mut wx:sqlite.Wx,cell:Bytes,interior:Bool)->Res[List[sqlite.Value],sqlite.Err]!fs{
+let pl=self.wpayload(mut wx,cell,if interior{4}else{0},false)?
+sqlite.decode_record(pl,1)
+}
+// The stored record of the row `rowid` of a table b-tree, `none` when there is no such row.
+fn wfind(mut self,mut wx:sqlite.Wx,root:Int,rowid:Int)->Res[Opt[List[sqlite.Value]],sqlite.Err]!fs{
+let path=self.wpath(mut wx,root,rowid)?
+let leaf=path.pages[path.pnos.len()-1]
+for i in 0..leaf.keys.len(){
+if leaf.keys[i]==rowid{
+let pl=self.wpayload(mut wx,leaf.cells[i],0,true)?
+return ok(some(sqlite.decode_record(pl,1)?))
+}
+}
+ok(none)
+}
+// The leaf-form cell for a record, with the overflow pages of a payload that does not fit (taken from the free list or the end of the file).
+fn icell(mut self,mut wx:sqlite.Wx,payload:Bytes)->Res[Bytes,sqlite.Err]!fs{
+let usable=wx.usable
+let total=payload.len()
+let local=sqlite.local_sz(total,usable,sqlite.ix_max(usable))
+var head=Bytes.join_all([Bytes.of(sqlite.varint_bytes(total)),payload.slice(0,local)])
+if local<total{
+let per=usable-4
+let npages=(total-local+per-1)/per
+var ov:List[Int]=[]
+for _i in 0..npages{
+ov.push(self.walloc(mut wx)?)
+}
+var off=local
+for i in 0..npages{
+let take=sqlite.imin(per,total-off)
+let next=if i+1<npages{ov[i+1]}else{0}
+wx.ov.insert(ov[i],Bytes.join_all([sqlite.put32(next),payload.slice(off,off+take),sqlite.zero_page(per-take)]))
+off+=take
+}
+head=Bytes.join_all([head,sqlite.put32(ov[0])])
+}
+ok(head)
+}
+// The way from `root` to the leaf where the entry `key` is or would go, compared on its first `n` values; `found` when an entry equal on those values is on the way.
+fn isearch(mut self,mut wx:sqlite.Wx,root:Int,kc:sqlite.KeyCmp,key:List[sqlite.Value],n:Int)->Res[sqlite.IPath,sqlite.Err]!fs{
+let usable=wx.usable
+var pnos:List[Int]=[]
+var pages:List[sqlite.IPage]=[]
+var idxs:List[Int]=[]
+var pno=root
+var depth=0
+while true{
+if depth>20{
+return err(sqlite.corrupt("a b-tree is deeper than 20 levels"))
+}
+let pg=sqlite.i_parse(self.wget(mut wx,pno)?,pno,usable)?
+pnos.push(pno)
+pages.push(pg)
+let interior=pg.kind==2
+var lo=0
+var hi=pg.cells.len()
+while lo<hi{
+let mid=(lo+hi)/2
+let rec=self.ikey(mut wx,pg.cells[mid],interior)?
+let c=sqlite.key_cmp(kc,key,rec,n)
+if c==0{
+idxs.push(mid)
+return ok(sqlite.IPath{pnos:pnos,pages:pages,idxs:idxs,found:true})
+}
+if c<0{
+hi=mid
+}else{
+lo=mid+1
+}
+}
+idxs.push(lo)
+if not interior{
+break
+}
+var next=pg.right
+if lo<pg.cells.len(){
+next=sqlite.rd32(pg.cells[lo],0)
+}
+if next<2 or next>wx.top or next==wx.lock{
+return err(sqlite.corrupt("a child page number is outside the database"))
+}
+pno=next
+depth+=1
+}
+ok(sqlite.IPath{pnos:pnos,pages:pages,idxs:idxs,found:false})
+}
+// The page at `level` of `path` now has the cells `cells0` (and the right-most child `right0` when it is interior). Written as it is when it fits; else split in two, the middle entry goes up
+// into the page above (which is settled the same way, up to the root: the root keeps its page number and becomes an interior page over two new ones).
+fn isettle(mut self,mut wx:sqlite.Wx,path:sqlite.IPath,level0:Int,cells0:List[Bytes],right0:Int)->Res[(),sqlite.Err]!fs{
+let usable=wx.usable
+var level=level0
+var cells=cells0
+var right=right0
+var kind=path.pages[level].kind
+while true{
+let here=path.pnos[level]
+if sqlite.w_fits(here,kind,cells,usable){
+wx.ov.insert(here,sqlite.w_lay(self.wprefix(wx,here),kind,cells,right,wx.ps,usable))
+break
+}
+let n=cells.len()
+if n<3{
+return err(sqlite.corrupt("an index page with {n} cells cannot be split"))
+}
+let m=sqlite.i_median(cells)
+let med=cells[m]
+let lcells=cells[0..m]
+let rcells=if wx.mu==19 and kind==10{cells[m..n]}else{cells[m+1..n]}
+let interior=kind==2
+let lright=if interior{sqlite.rd32(med,0)}else{0}
+let medpay=sqlite.i_leafcell(med,interior)
+let rp=self.walloc(mut wx)?
+if level==0{
+let lp=self.walloc(mut wx)?
+if not sqlite.w_fits(lp,kind,lcells,usable)or not sqlite.w_fits(rp,kind,rcells,usable){
+return err(sqlite.corrupt("a split left cells that do not fit a page"))
+}
+wx.ov.insert(lp,sqlite.w_lay(Bytes.of([]),kind,lcells,lright,wx.ps,usable))
+wx.ov.insert(rp,sqlite.w_lay(Bytes.of([]),kind,rcells,right,wx.ps,usable))
+cells=[sqlite.i_with_child(medpay,lp)]
+right=rp
+kind=2
+continue
+}
+if not sqlite.w_fits(here,kind,lcells,usable)or not sqlite.w_fits(rp,kind,rcells,usable){
+return err(sqlite.corrupt("a split left cells that do not fit a page"))
+}
+wx.ov.insert(here,sqlite.w_lay(Bytes.of([]),kind,lcells,lright,wx.ps,usable))
+wx.ov.insert(rp,sqlite.w_lay(Bytes.of([]),kind,rcells,right,wx.ps,usable))
+let up=path.pages[level-1]
+let ui=path.idxs[level-1]
+var nc:List[Bytes]=[]
+for i in 0..ui{
+nc.push(up.cells[i])
+}
+nc.push(sqlite.i_with_child(medpay,here))
+if ui<up.cells.len(){
+nc.push(sqlite.i_with_child(sqlite.i_leafcell(up.cells[ui],true),rp))
+for i in ui+1..up.cells.len(){
+nc.push(up.cells[i])
+}
+right=up.right
+}else{
+right=rp
+}
+cells=nc
+kind=2
+level-=1
+}
+ok(())
+}
+// Adds the entry `entry` to the index tree at `root`, ordered by `kc` on its first `n` values.
+fn iinsert(mut self,mut wx:sqlite.Wx,root:Int,kc:sqlite.KeyCmp,entry:List[sqlite.Value],n:Int)->Res[(),sqlite.Err]!fs{
+let path=self.isearch(mut wx,root,kc,entry,n)?
+if path.found{
+return err(sqlite.Err.Constraint("an entry with this key is in the index already"))
+}
+let cell=self.icell(mut wx,sqlite.encode_record(entry,wx.fmt))?
+let last=path.pnos.len()-1
+var cells=path.pages[last].cells
+cells.insert(path.idxs[last],cell)
+self.isettle(mut wx,path,last,cells,0)
+}
+// Gives the overflow pages of an index cell (as stored) to the free list; `busy` are the pages of the tree that is being walked.
+fn ifreechain(mut self,mut wx:sqlite.Wx,cell:Bytes,interior:Bool,busy:List[Int])->Res[(),sqlite.Err]!fs{
+let usable=wx.usable
+let(size,_p)=sqlite.varint(cell,if interior{4}else{0},cell.len())
+let x=sqlite.ix_max(usable)
+if size<=x or wx.mu==14{
+return ok(())
+}
+let local=sqlite.local_sz(size,usable,x)
+let per=usable-4
+let n=(size-local+per-1)/per
+if n>wx.top or cell.len()<8{
+return err(sqlite.corrupt("an overflow chain of {n} pages in a database of {wx.top}"))
+}
+var pg=sqlite.rd32(cell,cell.len()-4)
+for _i in 0..n{
+if pg<2 or pg>wx.top or pg==wx.lock or busy.contains(pg){
+return err(sqlite.corrupt("an overflow chain names page {pg}, which cannot be one of its pages"))
+}
+let next=sqlite.rd32(self.wget(mut wx,pg)?,0)
+self.wfree(mut wx,pg)?
+pg=next
+}
+ok(())
+}
+// Removes the entry `entry` (compared on its first `n` values) from the index tree at `root`; `false` when it is not there. An entry of a leaf just leaves its page; an entry of an interior
+// page is replaced by the last entry of the subtree on its left, which leaves a leaf. A page left with no cell is joined to a neighbour (see `ifix`).
+fn idelete(mut self,mut wx:sqlite.Wx,root:Int,kc:sqlite.KeyCmp,entry:List[sqlite.Value],n:Int)->Res[Bool,sqlite.Err]!fs{
+let path=self.isearch(mut wx,root,kc,entry,n)?
+if not path.found{
+return ok(false)
+}
+let lv=path.pnos.len()-1
+let pg=path.pages[lv]
+let i=path.idxs[lv]
+self.ifreechain(mut wx,pg.cells[i],pg.kind==2,path.pnos)?
+if pg.kind==10{
+var cells=pg.cells
+cells.remove(i)
+self.ifix(mut wx,path,lv,cells,0)?
+return ok(true)
+}
+var pnos=path.pnos
+var pages=path.pages
+var idxs=path.idxs
+let child=sqlite.rd32(pg.cells[i],0)
+var pno=child
+var d=lv
+while true{
+d+=1
+if d>20{
+return err(sqlite.corrupt("a b-tree is deeper than 20 levels"))
+}
+if pno<2 or pno>wx.top or pno==wx.lock{
+return err(sqlite.corrupt("a child page number is outside the database"))
+}
+let q=sqlite.i_parse(self.wget(mut wx,pno)?,pno,wx.usable)?
+pnos.push(pno)
+pages.push(q)
+if q.kind==10{
+idxs.push(0)
+break
+}
+idxs.push(q.cells.len())
+pno=q.right
+}
+let last=pnos.len()-1
+let leaf=pages[last]
+if leaf.cells.is_empty(){
+return err(sqlite.corrupt("a leaf of the index has no cells"))
+}
+let pred=leaf.cells[leaf.cells.len()-1]
+var pc=pg.cells
+pc.set(i,sqlite.i_with_child(pred,child))
+pages.set(lv,sqlite.IPage{kind:2,cells:pc,right:pg.right})
+let ext=sqlite.IPath{pnos:pnos,pages:pages,idxs:idxs,found:true}
+var lc=leaf.cells
+lc.remove(lc.len()-1)
+if wx.mu!=13{
+self.ifix(mut wx,ext,last,lc,0)?
+}
+let top=path.pnos[lv]
+if not wx.ov.contains(top)and not wx.freed.contains(top){
+self.isettle(mut wx,ext,lv,pc,pg.right)?
+}
+ok(true)
+}
+// The page at `level` of `path` now has the cells `cells0` and the right-most child `right0`, after a delete took an entry out of it. A page with cells is settled as it is (an interior page
+// that took a longer entry may split). A page with no cell (SQLite refuses one below the root) is joined to the neighbour under the same parent with the entry that divides them: one page
+// when the cells fit, else the cells are shared out again and a new entry divides them; the parent loses a cell, or changes one, and is settled in turn. A root with no cell takes the content
+// of its only child.
+fn ifix(mut self,mut wx:sqlite.Wx,path:sqlite.IPath,level0:Int,cells0:List[Bytes],right0:Int)->Res[(),sqlite.Err]!fs{
+let usable=wx.usable
+var level=level0
+var cells=cells0
+var right=right0
+while true{
+let here=path.pnos[level]
+let kind=path.pages[level].kind
+if level==0 and kind==2 and cells.is_empty(){
+let ch=right
+if ch<2 or ch>wx.top or ch==wx.lock{
+return err(sqlite.corrupt("a child page number is outside the database"))
+}
+let cp=sqlite.i_parse(self.wget(mut wx,ch)?,ch,usable)?
+wx.ov.insert(here,sqlite.w_lay(self.wprefix(wx,here),cp.kind,cp.cells,cp.right,wx.ps,usable))
+self.wfree(mut wx,ch)?
+return ok(())
+}
+if level==0 or not cells.is_empty(){
+return self.isettle(mut wx,path,level,cells,right)
+}
+if wx.mu==18{
+wx.ov.insert(here,sqlite.w_lay(Bytes.of([]),kind,cells,right,wx.ps,usable))
+return ok(())
+}
+// a page with no cell below the root
+let up=path.pages[level-1]
+let ui=path.idxs[level-1]
+let un=up.cells.len()
+if un==0{
+return err(sqlite.corrupt("an interior page below the root has no cell"))
+}
+var si=0
+var a_pno=0
+var b_pno=0
+var acells:List[Bytes]=[]
+var aright=0
+var bcells:List[Bytes]=[]
+var bright=0
+if ui>0{
+si=ui-1
+a_pno=sqlite.rd32(up.cells[si],0)
+let ap=sqlite.i_parse(self.wget(mut wx,a_pno)?,a_pno,usable)?
+acells=ap.cells
+aright=ap.right
+b_pno=here
+bcells=cells
+bright=right
+}else{
+si=ui
+a_pno=here
+acells=cells
+aright=right
+b_pno=if si+1<un{sqlite.rd32(up.cells[si+1],0)}else{up.right}
+let bp=sqlite.i_parse(self.wget(mut wx,b_pno)?,b_pno,usable)?
+bcells=bp.cells
+bright=bp.right
+}
+let interior=kind==2
+let seppay=sqlite.i_leafcell(up.cells[si],true)
+var comb=acells
+comb.push(if interior{sqlite.i_with_child(seppay,aright)}else{seppay})
+for c in bcells{
+comb.push(c)
+}
+if sqlite.w_fits(a_pno,kind,comb,usable){
+wx.ov.insert(a_pno,sqlite.w_lay(Bytes.of([]),kind,comb,bright,wx.ps,usable))
+self.wfree(mut wx,b_pno)?
+var nc=up.cells
+var nr=up.right
+nc.remove(si)
+if si<nc.len(){
+nc.set(si,sqlite.i_with_child(sqlite.i_leafcell(nc[si],true),a_pno))
+}else{
+nr=a_pno
+}
+cells=nc
+right=nr
+level-=1
+continue
+}
+if comb.len()<3{
+return err(sqlite.corrupt("two index pages do not fit one page with {comb.len()} cells"))
+}
+let m=sqlite.i_median(comb)
+let med=comb[m]
+let lc=comb[0..m]
+let rc=comb[m+1..comb.len()]
+let lright=if interior{sqlite.rd32(med,0)}else{0}
+if not sqlite.w_fits(a_pno,kind,lc,usable)or not sqlite.w_fits(b_pno,kind,rc,usable){
+return err(sqlite.corrupt("shared cells do not fit a page"))
+}
+wx.ov.insert(a_pno,sqlite.w_lay(Bytes.of([]),kind,lc,lright,wx.ps,usable))
+wx.ov.insert(b_pno,sqlite.w_lay(Bytes.of([]),kind,rc,bright,wx.ps,usable))
+var nc=up.cells
+nc.set(si,sqlite.i_with_child(sqlite.i_leafcell(med,interior),a_pno))
+cells=nc
+right=up.right
+level-=1
+}
+ok(())
+}
+}
+impl sqlite.Pager{
+// The table `table` with everything the writer must keep in step with it, or why it cannot be written: its indexes (each of them is maintained or the table is refused), the key of a
+// table WITHOUT ROWID. A table is refused when it is virtual or not understood, has a trigger, a CHECK, a foreign key, a generated column, AUTOINCREMENT, an ON CONFLICT clause, a STRICT
+// type, a partial or expression index, an index with a collation the writer does not know (BINARY, NOCASE and RTRIM are), or a DESC key in a constraint.
+fn wplan(mut self,table:Str)->Res[sqlite.WPlan,sqlite.Err]!fs{
+let db=self.schema()?
+let t=db.lookup_table(table)?
+if t.is_virtual or not t.parsed{
+return err(sqlite.Err.Unsupported("`{table}` is virtual or not understood: it cannot be written"))
+}
+let why=sqlite.w_refusal(t.sql)
+if why!=""{
+return err(sqlite.Err.Unsupported("`{table}` has {why}: the writer would not run what SQLite runs"))
+}
+for c in t.columns{
+if c.hidden!=0{
+return err(sqlite.Err.Unsupported("`{table}` has a generated column"))
+}
+if not sqlite.w_coll_ok(c.collation){
+return err(sqlite.Err.Unsupported("`{table}` has the collation {c.collation} on `{c.name}`: only BINARY, NOCASE and RTRIM are written"))
+}
+}
+// a foreign key of another table that names this one: deleting or changing a row here is what SQLite checks there
+for en in db.schema{
+if en.kind!="table"or en.name.lower()==t.name.lower(){
+continue
+}
+let tk=sqlite.tokens(en.sql)
+for i in 0..tk.len(){
+if sqlite.is_word(tk,i,"REFERENCES")and i+1<tk.len()and tk[i+1].text.lower()==t.name.lower(){
+return err(sqlite.Err.Unsupported("`{table}` is named by a foreign key of `{en.name}`: the writer would not run the check"))
+}
+}
+}
+var npk=0
+var tkc=sqlite.KeyCmp{coll:[],desc:[]}
+if t.without_rowid{
+for c in t.columns{
+if c.pk>0{
+npk+=1
+}
+}
+if npk==0 or t.order.len()!=t.columns.len(){
+return err(sqlite.Err.Unsupported("`{table}` is WITHOUT ROWID and its key is not understood"))
+}
+if t.pk_desc{
+return err(sqlite.Err.Unsupported("`{table}` has a DESC key in its PRIMARY KEY"))
+}
+var colls:List[Str]=[]
+var descs:List[Bool]=[]
+for j in 0..npk{
+colls.push(t.columns[t.order[j]].collation)
+descs.push(false)
+}
+tkc=sqlite.KeyCmp{coll:colls,desc:descs}
+}
+for j in 0..t.uniques.len(){
+for q in j+1..t.uniques.len(){
+if t.uniques[j]==t.uniques[q]{
+return err(sqlite.Err.Unsupported("`{table}` repeats a constraint on the same columns: SQLite leaves one index out and the writer does not follow it"))
+}
+}
+}
+var ixs:List[sqlite.IxSpec]=[]
+for en in db.schema{
+if en.table.lower()!=t.name.lower(){
+continue
+}
+if en.kind=="trigger"{
+return err(sqlite.Err.Unsupported("`{table}` has a trigger (`{en.name}`): the writer would not run it"))
+}
+if en.kind!="index"{
+continue
+}
+var names:List[Str]=[]
+var colls:List[Str]=[]
+var descs:List[Bool]=[]
+var unique=false
+if en.sql==""{
+var n=0
+match en.name.strip_prefix("sqlite_autoindex_{en.table}_"){
+some(num)=>{
+n=num.parse_int().unwrap_or(0)
+}
+none=>{}
+}
+if n<1 or n>t.uniques.len(){
+return err(sqlite.Err.Unsupported("`{table}` has an automatic index (`{en.name}`) that the writer cannot map to a constraint"))
+}
+if t.unique_desc[n-1]{
+return err(sqlite.Err.Unsupported("`{table}` has a DESC key in a constraint (`{en.name}`)"))
+}
+names=t.uniques[n-1]
+unique=true
+for _c in names{
+colls.push("")
+descs.push(false)
+}
+}else{
+let d=sqlite.parse_index_def(en.sql)
+if not d.ok{
+return err(sqlite.Err.Unsupported("`{table}` has the index `{en.name}`, which the writer cannot keep: {d.why}"))
+}
+names=d.names
+colls=d.colls
+descs=d.desc
+unique=d.unique
+}
+var kcols:List[Int]=[]
+var kc_coll:List[Str]=[]
+var kc_desc:List[Bool]=[]
+var what:List[Str]=[]
+for j in 0..names.len(){
+let ci=sqlite.column_index(t.columns,names[j])
+if ci<0{
+return err(sqlite.Err.Unsupported("`{table}` has the index `{en.name}` on `{names[j]}`, which is not a column"))
+}
+var coll=sqlite.w_collation(colls[j])
+if coll==""{
+coll=t.columns[ci].collation
+}
+if not sqlite.w_coll_ok(coll){
+return err(sqlite.Err.Unsupported("`{table}` has the index `{en.name}` with the collation {coll}: only BINARY, NOCASE and RTRIM are written"))
+}
+kcols.push(ci)
+kc_coll.push(coll)
+kc_desc.push(descs[j])
+what.push("{t.name}.{t.columns[ci].name}")
+}
+var tail:List[Int]=[]
+if t.without_rowid{
+for j in 0..npk{
+let ci=t.order[j]
+var at=-1
+for q in 0..kcols.len(){
+if kcols[q]==ci and at<0{
+at=q
+}
+}
+if at>=0{
+if kc_coll[at]!=t.columns[ci].collation{
+return err(sqlite.Err.Unsupported("`{table}` has the index `{en.name}` with another collation than the key column `{t.columns[ci].name}`"))
+}
+continue
+}
+tail.push(ci)
+kc_coll.push(t.columns[ci].collation)
+kc_desc.push(false)
+}
+}else{
+tail.push(-1)
+kc_coll.push("")
+kc_desc.push(false)
+}
+ixs.push(sqlite.IxSpec{name:en.name,root:en.root,unique:unique,kcols:kcols,nkey:kcols.len(),kc:sqlite.KeyCmp{coll:kc_coll,desc:kc_desc},tail:tail,what:what.join(", ")})
+}
+ok(sqlite.WPlan{t:t,ixs:ixs,npk:npk,tkc:tkc})
+}
+}
+// Applies the affinity of each column to the row, turns a NaN into NULL (as SQLite stores it) and checks NOT NULL. The rowid the row names (`none` when the INTEGER PRIMARY KEY holds NULL
+// or the table has none) and the row to store (the rowid column as NULL).
+fn wprep(plan:sqlite.WPlan,row:List[sqlite.Value])->Res[(Opt[Int],List[sqlite.Value]),sqlite.Err]{
+let t=plan.t
+if row.len()!=t.columns.len(){
+return err(sqlite.Err.BadArgument("`{t.name}` has {t.columns.len()} columns, the row has {row.len()}"))
+}
+var rid:Opt[Int]=none
+var out:List[sqlite.Value]=[]
+for i in 0..t.columns.len(){
+let c=t.columns[i]
+if i==t.rowid_column{
+match row[i]{
+Null=>{}
+Int(n)=>{
+rid=some(n)
+}
+_=>return err(sqlite.Err.BadArgument("the INTEGER PRIMARY KEY of `{t.name}` must be an integer or NULL"))
+}
+out.push(sqlite.Value.Null)
+continue
+}
+var v=sqlite.apply_affinity(row[i],c.affinity)
+match v{
+Real(x)=>{
+if x!=x{
+v=sqlite.Value.Null
+}
+}
+_=>{}
+}
+if v.is_null()and c.not_null{
+return err(sqlite.Err.Constraint("NOT NULL constraint failed: {t.name}.{c.name}"))
+}
+out.push(v)
+}
+ok((rid,out))
+}
+// The columns of a stored record in the order of the table (a record shorter than the table, from before an ADD COLUMN, takes the defaults), the rowid in its column.
+fn w_full(t:sqlite.Table,rowid:Int,rec:List[sqlite.Value])->List[sqlite.Value]{
+var row:List[sqlite.Value]=[]
+for _i in 0..t.columns.len(){
+row.push(sqlite.Value.Null)
+}
+for j in 0..t.columns.len(){
+let i=if t.without_rowid and j<t.order.len(){t.order[j]}else{j}
+var v=sqlite.Value.Null
+if j<rec.len(){
+v=rec[j]
+}else{
+match t.columns[i].dflt{
+some(d)=>{
+v=d
+}
+none=>{}
+}
+}
+if i==t.rowid_column{
+v=sqlite.Value.Int(rowid)
+}
+row[i]=v
+}
+row
+}
+// The record of a row of a table WITHOUT ROWID: the columns in the order of its tree (the key first).
+fn w_record(t:sqlite.Table,full:List[sqlite.Value])->List[sqlite.Value]{
+var rec:List[sqlite.Value]=[]
+for j in 0..t.columns.len(){
+rec.push(full[t.order[j]])
+}
+rec
+}
+impl sqlite.Pager{
+// The checks that come before an entry goes into an index: a UNIQUE index refuses a key that is there already unless one of its values is NULL.
+fn iadd(mut self,mut wx:sqlite.Wx,ix:sqlite.IxSpec,e:List[sqlite.Value])->Res[(),sqlite.Err]!fs{
+if wx.mu==12 and not ix.unique{
+return ok(())
+}
+if ix.unique and wx.mu!=15 and(wx.mu==16 or not sqlite.w_has_null(e,ix.nkey)){
+let p=self.isearch(mut wx,ix.root,ix.kc,e,ix.nkey)?
+if p.found{
+return err(sqlite.Err.Constraint("UNIQUE constraint failed: {ix.what}"))
+}
+}
+self.iinsert(mut wx,ix.root,ix.kc,e,e.len())
+}
+// A row of a table with a rowid: an insert (`op` 0), a delete (1) or an update (2), in the `Wx` of the call.
+fn wrow_rt(mut self,mut wx:sqlite.Wx,plan:sqlite.WPlan,op:Int,rowid:Int,row:List[sqlite.Value])->Res[Int,sqlite.Err]!fs{
+let t=plan.t
+if op==0{
+let(rid,stored)=sqlite.wprep(plan,row)?
+let id=self.winsert(mut wx,t.root,rid,sqlite.encode_record(stored,wx.fmt))?
+var full=stored
+if t.rowid_column>=0{
+full.set(t.rowid_column,sqlite.Value.Int(id))
+}
+for ix in plan.ixs{
+self.iadd(mut wx,ix,sqlite.w_entry(ix,full,id))?
+}
+return ok(id)
+}
+let old=match self.wfind(mut wx,t.root,rowid)?{
+some(r)=>r
+none=>return ok(0)
+}
+let ofull=sqlite.w_full(t,rowid,old)
+if op==1{
+for ix in plan.ixs{
+let found=self.idelete(mut wx,ix.root,ix.kc,sqlite.w_entry(ix,ofull,rowid),ix.nkey+ix.tail.len())?
+if not found and wx.mu==0{
+return err(sqlite.corrupt("the index `{ix.name}` has no entry for row {rowid}"))
+}
+}
+let _gone=self.wdelete(mut wx,t.root,rowid)?
+return ok(1)
+}
+let(rid,stored)=sqlite.wprep(plan,row)?
+let newid=rid.unwrap_or(rowid)
+var nfull=stored
+if t.rowid_column>=0{
+nfull.set(t.rowid_column,sqlite.Value.Int(newid))
+}
+// the entries that change leave first, so that a row does not meet its own old key
+var changed:List[Bool]=[]
+for ix in plan.ixs{
+let eo=sqlite.w_entry(ix,ofull,rowid)
+let en=sqlite.w_entry(ix,nfull,newid)
+let c=eo!=en
+changed.push(c)
+if c and wx.mu!=17{
+let found=self.idelete(mut wx,ix.root,ix.kc,eo,eo.len())?
+if not found and wx.mu==0{
+return err(sqlite.corrupt("the index `{ix.name}` has no entry for row {rowid}"))
+}
+}
+}
+let _u=self.wupdate(mut wx,t.root,rowid,rid,sqlite.encode_record(stored,wx.fmt))?
+for k in 0..plan.ixs.len(){
+if changed[k]{
+self.iadd(mut wx,plan.ixs[k],sqlite.w_entry(plan.ixs[k],nfull,newid))?
+}
+}
+ok(1)
+}
+// The stored record of the row of a table WITHOUT ROWID whose key is `key` (the key columns in order), `none` when there is none.
+fn wfind_wr(mut self,mut wx:sqlite.Wx,plan:sqlite.WPlan,key:List[sqlite.Value])->Res[Opt[List[sqlite.Value]],sqlite.Err]!fs{
+let path=self.isearch(mut wx,plan.t.root,plan.tkc,key,plan.npk)?
+if not path.found{
+return ok(none)
+}
+let lv=path.pnos.len()-1
+let pg=path.pages[lv]
+let pl=self.wpayload(mut wx,pg.cells[path.idxs[lv]],if pg.kind==2{4}else{0},false)?
+ok(some(sqlite.decode_record(pl,1)?))
+}
+// A row of a table WITHOUT ROWID: an insert (`op` 0, `row`), a delete (1, `key`) or an update (2, `key` and `row`).
+fn wrow_wr(mut self,mut wx:sqlite.Wx,plan:sqlite.WPlan,op:Int,key:List[sqlite.Value],row:List[sqlite.Value])->Res[Int,sqlite.Err]!fs{
+let t=plan.t
+var oldfull:List[sqlite.Value]=[]
+if op!=0{
+if key.len()!=plan.npk{
+return err(sqlite.Err.BadArgument("the key of `{t.name}` has {plan.npk} columns, the key given has {key.len()}"))
+}
+var k:List[sqlite.Value]=[]
+for j in 0..plan.npk{
+k.push(sqlite.apply_affinity(key[j],t.columns[t.order[j]].affinity))
+}
+let old=match self.wfind_wr(mut wx,plan,k)?{
+some(r)=>r
+none=>return ok(0)
+}
+oldfull=sqlite.w_full(t,0,old)
+let orec=sqlite.w_record(t,oldfull)
+for ix in plan.ixs{
+let eo=sqlite.w_entry(ix,oldfull,0)
+let found=self.idelete(mut wx,ix.root,ix.kc,eo,eo.len())?
+if not found and wx.mu==0{
+return err(sqlite.corrupt("the index `{ix.name}` has no entry for a row"))
+}
+}
+let _gone=self.idelete(mut wx,t.root,plan.tkc,orec,plan.npk)?
+if op==1{
+return ok(1)
+}
+}
+let(_rid,stored)=sqlite.wprep(plan,row)?
+let rec=sqlite.w_record(t,stored)
+let at=self.isearch(mut wx,t.root,plan.tkc,rec,plan.npk)?
+if at.found{
+var names:List[Str]=[]
+for j in 0..plan.npk{
+names.push("{t.name}.{t.columns[t.order[j]].name}")
+}
+return err(sqlite.Err.Constraint("UNIQUE constraint failed: {names.join(", ")}"))
+}
+self.iinsert(mut wx,t.root,plan.tkc,rec,plan.npk)?
+for ix in plan.ixs{
+self.iadd(mut wx,ix,sqlite.w_entry(ix,stored,0))?
+}
+ok(if op==0{0}else{1})
+}
+// The checks and the first 100 bytes of the file, and an empty `Wx` for the operation (the pager has a transaction open).
+fn wopen(mut self)->Res[sqlite.Wx,sqlite.Err]!fs{
+if self.count<1{
+return err(sqlite.Err.Unsupported("a database with no pages: make it first"))
+}
+let p1=self.read_page(1)?
+if not sqlite.has_magic(p1){
+return err(sqlite.Err.NotSqlite)
+}
+let ps=self.page_size
+let raw=sqlite.rd16(p1,16)
+if(if raw==1{65536}else{raw})!=ps{
+return err(sqlite.corrupt("the header says another page size than the pager has"))
+}
+if sqlite.rd32(p1,52)!=0 or sqlite.rd32(p1,64)!=0{
+return err(sqlite.Err.Unsupported("an auto-vacuum database has pointer-map pages the writer does not keep"))
+}
+if sqlite.rd32(p1,56)>1{
+return err(sqlite.Err.Unsupported("only UTF-8 databases are written"))
+}
+let usable=ps-p1[20]
+if usable<480{
+return err(sqlite.corrupt("the page has fewer than 480 usable bytes"))
+}
+ok(sqlite.Wx{ov:Map.new(),top:self.count,ps:ps,usable:usable,fmt:sqlite.rd32(p1,44),head:p1.slice(0,100),p1:p1,lock:self.pending/ps+1,reused:0,mu:self.wmut,freed:Map.new()})
+}
+// Gives what the operation changed to the pager.
+fn wflush(mut self,mut wx:sqlite.Wx)->Res[(),sqlite.Err]!fs{
+let p1=wx.p1
+let had1=wx.ov.contains(1)
+let head=sqlite.put32_into(wx.head,28,wx.top)
+let moved=head!=p1.slice(0,100)
+let base=match wx.ov.get(1){
+some(b)=>b
+none=>p1
+}
+let order=wx.ov.keys().sorted()
+for k in order{
+if k==1{
+continue
+}
+self.write_page(k,wx.ov.get(k).unwrap_or(p1))?
+}
+if had1 or moved{
+self.write_page(1,Bytes.join_all([head,base.slice(100,base.len())]))?
+}
+ok(())
+}
+// One row operation on a table, in the transaction that is open: the plan, the work in one `Wx`, the flush.
+fn wrowtxn(mut self,op:Int,table:Str,rowid:Int,key:List[sqlite.Value],row:List[sqlite.Value])->Res[Int,sqlite.Err]!fs{
+let plan=self.wplan(table)?
+if plan.t.without_rowid{
+if rowid!=0{
+return err(sqlite.Err.BadArgument("`{table}` is WITHOUT ROWID: it has no rowid (use delete_key and update_key)"))
+}
+}else if op!=0 and key.len()>0{
+return err(sqlite.Err.BadArgument("`{table}` has a rowid: use delete_row and update_row"))
+}
+var wx=self.wopen()?
+var id=0
+if plan.t.without_rowid{
+id=self.wrow_wr(mut wx,plan,op,key,row)?
+}else{
+id=self.wrow_rt(mut wx,plan,op,rowid,row)?
+}
+self.wflush(mut wx)?
+ok(id)
+}
+// `wrowtxn` in a transaction of its own, or in the one that is open.
+fn wrowrun(mut self,op:Int,table:Str,rowid:Int,key:List[sqlite.Value],row:List[sqlite.Value])->Res[Int,sqlite.Err]!fs{
+self.alive()?
+let mine=not self.active
+if mine{
+self.begin()?
+}
+let r=self.wrowtxn(op,table,rowid,key,row)
+if not mine{
+return r
+}
+match r{
+ok(id)=>{
+self.commit()?
+ok(id)
+}
+err(e)=>{
+if self.failed==""{
+let _x=self.rollback()
+}
+err(e)
+}
+}
+}
+/// Adds the row `row` (one value for each column, in order) to the table `table` and to each of its indexes, and answers its rowid (0 for a table WITHOUT ROWID). The affinity of each column
+/// is applied (text `'5'` in an INTEGER column becomes 5), the `INTEGER PRIMARY KEY` column gives the rowid (`Null` is the next one) and is stored as `Null`. NOT NULL, UNIQUE and PRIMARY KEY
+/// are enforced: a NULL in a NOT NULL column, a rowid or a key (a UNIQUE index, the key of a table WITHOUT ROWID) that is there is `Err.Constraint`, and nothing changes (not a byte of the
+/// file, in a transaction of its own or inside `begin`). A key with a NULL in it is never a duplicate. Defaults are not applied (the row has every column). A table that SQLite would
+/// run more for (a trigger, a CHECK, a foreign key, a generated column, AUTOINCREMENT, ON CONFLICT, STRICT, a partial or expression index, a collation other than BINARY, NOCASE or
+/// RTRIM, a DESC key in a constraint) or that is virtual is `Unsupported` before anything is touched.
+pub fn insert_row(mut self,table:Str,row:List[sqlite.Value])->Res[Int,sqlite.Err]!fs{
+self.wrowrun(0,table,0,[],row)
+}
+/// Removes the row `rowid` of the table `table` and its entry in each index; the same tables as `insert_row` (a table WITHOUT ROWID is deleted by `delete_key`). Answers whether the row was there.
+pub fn delete_row(mut self,table:Str,rowid:Int)->Res[Bool,sqlite.Err]!fs{
+let r=self.wrowrun(1,table,rowid,[],[])?
+ok(r==1)
+}
+/// Replaces the row `rowid` of `table` by `row` (one value for each column; the same tables and the same checks as `insert_row`). The `INTEGER PRIMARY KEY` column gives the new rowid: an
+/// integer that is another rowid moves the row (`Constraint` when it is in use), `Null` keeps the rowid. The entries of the indexes whose values changed are replaced; a UNIQUE index does
+/// not refuse the row's own old key. Answers whether the row was there.
+pub fn update_row(mut self,table:Str,rowid:Int,row:List[sqlite.Value])->Res[Bool,sqlite.Err]!fs{
+let r=self.wrowrun(2,table,rowid,[],row)?
+ok(r==1)
+}
+/// Removes the row of a table WITHOUT ROWID whose key is `key` (the values of its PRIMARY KEY columns in order) and its entry in each index. Answers whether the row was there.
+pub fn delete_key(mut self,table:Str,key:List[sqlite.Value])->Res[Bool,sqlite.Err]!fs{
+if key.is_empty(){
+return err(sqlite.Err.BadArgument("a key needs at least one value"))
+}
+let r=self.wrowrun(1,table,0,key,[])?
+ok(r==1)
+}
+/// Replaces the row of a table WITHOUT ROWID whose key is `key` by `row` (one value for each column; the key may change: `Constraint` when the new key is another row's). Answers whether the
+/// row was there.
+pub fn update_key(mut self,table:Str,key:List[sqlite.Value],row:List[sqlite.Value])->Res[Bool,sqlite.Err]!fs{
+if key.is_empty(){
+return err(sqlite.Err.BadArgument("a key needs at least one value"))
+}
+let r=self.wrowrun(2,table,0,key,row)?
+ok(r==1)
+}
+}
 impl sqlite.Pager{
 /// For the tests: the byte of the file that SQLite locks (1073741824 for every database it makes); the page that holds it is never used. A test sets it low (page 20 of 4096 is
 /// byte 77824) so that no 1 GiB file is needed.
@@ -3090,7 +4344,7 @@ var p=self
 p.pending=if byte<0{1073741824}else{byte}
 p
 }
-/// For the tests of the tests: a writer with one deliberate fault, so that the model and crash tests can show they notice. 1: the key that goes up at a leaf split is the first key of the next page. 2: the first overflow page of a chain does not name the next. 3: a leaf taken from the free list is not counted off. 4: the lock-byte page is used. 5: a new cell goes before the others. 6: a delete or update does not free the overflow pages of the old row. 7: a free leaf that is taken is not removed from its trunk. 8: a leaf that was emptied is freed but stays in its parent. 9: a freed page is listed but not counted in the header. 10: not a fault: a leaf that a delete left nearly empty is not merged with a neighbour (the first version, to measure what merging saves). 11: an interior page that a delete left with one child stays as it is (SQLite refuses such a file).
+/// For the tests of the tests: a writer with one deliberate fault, so that the model and crash tests can show they notice. 1: the key that goes up at a leaf split is the first key of the next page. 2: the first overflow page of a chain does not name the next. 3: a leaf taken from the free list is not counted off. 4: the lock-byte page is used. 5: a new cell goes before the others. 6: a delete or update does not free the overflow pages of the old row. 7: a free leaf that is taken is not removed from its trunk. 8: a leaf that was emptied is freed but stays in its parent. 9: a freed page is listed but not counted in the header. 10: not a fault: a leaf that a delete left nearly empty is not merged with a neighbour (the first version, to measure what merging saves). 11: an interior page that a delete left with one child stays as it is (SQLite refuses such a file). Faults 12 to 19 are of the index side: 12: a non-unique index gets no entry for a new row. 13: a delete in an interior index page leaves the entry that should have moved up in its leaf. 14: the overflow pages of a deleted index entry are not given back. 15: a UNIQUE key is not looked for. 16: a key with a NULL is looked for (and refused). 17: an update leaves the old entries of the indexes that changed. 18: an index page left with no cell stays so. 19: the entry that goes up at a leaf split stays in the new page too.
 pub fn with_writer_mutant(self,n:Int)->sqlite.Pager{
 var p=self
 p.wmut=n
@@ -3178,94 +4432,12 @@ err(e)
 }
 }
 }
-/// Adds the row `row` (one value for each column, in order) to the table `table`: the `INTEGER PRIMARY KEY` column gives the rowid (`Null` is the next one) and is stored as `Null`.
-/// Values are stored as given (no affinity, no default, no NOT NULL or CHECK yet), and a table that has an index (a UNIQUE or a PRIMARY KEY that is not the rowid makes one), is
-/// WITHOUT ROWID, is virtual, has a generated column or AUTOINCREMENT is `Unsupported` until the index and constraint work of 9.238.
-pub fn insert_row(mut self,table:Str,row:List[sqlite.Value])->Res[Int,sqlite.Err]!fs{
-let(t,rowid,values)=self.wrow(table,row)?
-self.insert_record(t.root,rowid,values)
-}
-/// Removes the row `rowid` of the table `table` (`delete_record` on its root page); the same tables as `insert_row`. Answers whether the row was there.
-pub fn delete_row(mut self,table:Str,rowid:Int)->Res[Bool,sqlite.Err]!fs{
-let t=self.wtable(table)?
-self.delete_record(t.root,rowid)
-}
-/// Replaces the row `rowid` of `table` by `row` (one value for each column, in order; the same tables as `insert_row`). The `INTEGER PRIMARY KEY` column gives the new rowid: an integer
-/// that is another rowid moves the row (`Constraint` when it is in use), `Null` keeps the rowid. Answers whether the row was there.
-pub fn update_row(mut self,table:Str,rowid:Int,row:List[sqlite.Value])->Res[Bool,sqlite.Err]!fs{
-let(t,newid,values)=self.wrow(table,row)?
-self.update_record(t.root,rowid,newid,values)
-}
-// The table `table` if the writer can write it.
-fn wtable(mut self,table:Str)->Res[sqlite.Table,sqlite.Err]!fs{
-let db=self.schema()?
-let t=db.lookup_table(table)?
-if t.is_virtual or t.without_rowid or not t.parsed{
-return err(sqlite.Err.Unsupported("`{table}` is virtual, WITHOUT ROWID or not understood: it cannot be written yet"))
-}
-for en in db.schema{
-if en.kind=="index" and en.table.lower()==t.name.lower(){
-return err(sqlite.Err.Unsupported("`{table}` has an index (`{en.name}`): index maintenance is not written yet"))
-}
-}
-if t.sql.upper().contains("AUTOINCREMENT"){
-return err(sqlite.Err.Unsupported("`{table}` is AUTOINCREMENT: sqlite_sequence is not written yet"))
-}
-for c in t.columns{
-if c.hidden!=0{
-return err(sqlite.Err.Unsupported("`{table}` has a generated column"))
-}
-}
-ok(t)
-}
-// The table, the rowid the row names (`none` when it has no integer in its `INTEGER PRIMARY KEY`) and the record to store.
-fn wrow(mut self,table:Str,row:List[sqlite.Value])->Res[(sqlite.Table,Opt[Int],List[sqlite.Value]),sqlite.Err]!fs{
-let t=self.wtable(table)?
-if row.len()!=t.columns.len(){
-return err(sqlite.Err.BadArgument("`{table}` has {t.columns.len()} columns, the row has {row.len()}"))
-}
-var rowid:Opt[Int]=none
-var values=row
-if t.rowid_column>=0{
-match row[t.rowid_column]{
-Null=>{}
-Int(n)=>{
-rowid=some(n)
-}
-_=>return err(sqlite.Err.BadArgument("the INTEGER PRIMARY KEY of `{table}` must be an integer or NULL"))
-}
-values.set(t.rowid_column,sqlite.Value.Null)
-}
-ok((t,rowid,values))
-}
-// One insert in the transaction that is open: the pages are built in `Wx` and given to the pager when the insert has worked.
+// One insert, delete or update of a record in the transaction that is open: the pages are built in `Wx` and given to the pager when the operation has worked.
 fn wtxn(mut self,op:Int,root:Int,rowid:Opt[Int],newid:Opt[Int],values:List[sqlite.Value])->Res[Int,sqlite.Err]!fs{
-if self.count<1{
-return err(sqlite.Err.Unsupported("a database with no pages: make it first"))
-}
-let p1=self.read_page(1)?
-if not sqlite.has_magic(p1){
-return err(sqlite.Err.NotSqlite)
-}
-let ps=self.page_size
-let raw=sqlite.rd16(p1,16)
-if(if raw==1{65536}else{raw})!=ps{
-return err(sqlite.corrupt("the header says another page size than the pager has"))
-}
-if sqlite.rd32(p1,52)!=0 or sqlite.rd32(p1,64)!=0{
-return err(sqlite.Err.Unsupported("an auto-vacuum database has pointer-map pages the writer does not keep"))
-}
-if sqlite.rd32(p1,56)>1{
-return err(sqlite.Err.Unsupported("only UTF-8 databases are written"))
-}
-let usable=ps-p1[20]
-if usable<480{
-return err(sqlite.corrupt("the page has fewer than 480 usable bytes"))
-}
+var wx=self.wopen()?
 if root<1 or root>self.count{
 return err(sqlite.Err.BadArgument("page {root} is not in the database"))
 }
-var wx=sqlite.Wx{ov:Map.new(),top:self.count,ps:ps,usable:usable,fmt:sqlite.rd32(p1,44),head:p1.slice(0,100),p1:p1,lock:self.pending/ps+1,reused:0,mu:self.wmut,freed:Map.new()}
 var id=0
 if op==0{
 id=self.winsert(mut wx,root,rowid,sqlite.encode_record(values,wx.fmt))?
@@ -3278,23 +4450,7 @@ if self.wupdate(mut wx,root,rowid.unwrap_or(0),newid,sqlite.encode_record(values
 id=1
 }
 }
-let had1=wx.ov.contains(1)
-let head=sqlite.put32_into(wx.head,28,wx.top)
-let moved=head!=p1.slice(0,100)
-let base=match wx.ov.get(1){
-some(b)=>b
-none=>p1
-}
-let order=wx.ov.keys().sorted()
-for k in order{
-if k==1{
-continue
-}
-self.write_page(k,wx.ov.get(k).unwrap_or(p1))?
-}
-if had1 or moved{
-self.write_page(1,Bytes.join_all([head,base.slice(100,base.len())]))?
-}
+self.wflush(mut wx)?
 ok(id)
 }
 }

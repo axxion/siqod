@@ -9,6 +9,8 @@
   golden_sqlite.py check DIR       opens every *.db of DIR (a copy: a hot journal is rolled back on the copy, DIR is not touched), runs integrity_check and
                                    quick_check, prints one '# name ...' line per database and then Python's dump of it (what dump.sq prints); exit 1 when a check fails
   golden_sqlite.py touch DIR       lets SQLite insert, delete and update in the table t of every *.db of DIR (files the Siqod writer made) and prints integrity_check
+  golden_sqlite.py idxtouch DIR    lets SQLite delete, insert and update in the table t of every *.db of DIR (files the index writer made: indexes, UNIQUE, WITHOUT ROWID) and prints integrity_check
+  golden_sqlite.py constraints     the experiment of 9.238: a NOT NULL, a UNIQUE, a CHECK, a STRICT type, a foreign key and an affinity broken behind SQLite's back, and which of its checks report each
   golden_sqlite.py mutate          makes 20 structural faults on copies of one good database and prints which of them integrity_check reports
   golden_sqlite.py fixtures DIR    writes the journal and WAL fixtures (hot journal, PERSIST leftover, torn WALs, freelist-heavy, fragmented) and the expected files
   golden_sqlite.py rollback DIR OUT  copies every *.db of DIR with its -journal and -wal to OUT, lets Python recover each copy, and leaves only the .db files
@@ -1271,6 +1273,95 @@ def touch_dir(d):
     return "\n".join(out) + "\n", ok
 
 
+def idxtouch_dir(d):
+    """For the index writer (9.238): SQLite itself changes the table t of every *.db of DIR (a table with indexes and constraints, with or without a rowid, made by the Siqod writer): a
+    delete of every third row, up to 60 rows made of the values of other rows (INSERT OR IGNORE: a key that is there is skipped), up to 40 updates that take a value of another row
+    (UPDATE OR IGNORE), then `integrity_check`. The file the writer is given next (`idxcamp resume`) has pages that SQLite laid out. Returns the text and whether all passed."""
+    out = []
+    ok = True
+    rnd = random.Random(7)
+    for name in sorted(os.listdir(d)):
+        if not name.endswith(".db"):
+            continue
+        path = os.path.join(d, name)
+        con = sqlite3.connect(path)
+        try:
+            sql = con.execute("SELECT sql FROM sqlite_schema WHERE name = 't'").fetchone()[0]
+            wr = "WITHOUT ROWID" in sql.upper()
+            cols = [r[1] for r in con.execute("PRAGMA table_info(t)").fetchall()]
+            alias = [r[1] for r in con.execute("PRAGMA table_info(t)").fetchall() if r[5] == 1 and r[2].upper() == "INTEGER" and not wr]
+            pk = [r[1] for r in sorted(con.execute("PRAGMA table_info(t)").fetchall(), key=lambda r: r[5]) if r[5] > 0]
+            sel = "SELECT %s FROM t" % ", ".join(q(c) for c in cols)
+            rows = con.execute(sel if wr else "SELECT rowid, %s FROM t" % ", ".join(q(c) for c in cols)).fetchall()
+            n0 = len(rows)
+            where = (" AND ".join("%s = ?" % q(c) for c in pk)) if wr else "rowid = ?"
+            for i, r in enumerate(rows):
+                if i % 3 == 0:
+                    key = [r[cols.index(c)] for c in pk] if wr else [r[0]]
+                    con.execute("DELETE FROM t WHERE " + where, key)
+            vals = [r if wr else r[1:] for r in rows]
+            if vals:
+                for k in range(60):
+                    new = [rnd.choice(vals)[j] for j in range(len(cols))]
+                    for a in alias:
+                        new[cols.index(a)] = None
+                    con.execute("INSERT OR IGNORE INTO t(%s) VALUES (%s)" % (", ".join(q(c) for c in cols), ", ".join("?" for _ in cols)), new)
+                live = con.execute(sel if wr else "SELECT rowid, %s FROM t" % ", ".join(q(c) for c in cols)).fetchall()
+                for k in range(40):
+                    if not live:
+                        break
+                    r = rnd.choice(live)
+                    j = rnd.randrange(len(cols))
+                    if cols[j] in alias or cols[j] in pk and wr:
+                        continue
+                    key = [r[cols.index(c)] for c in pk] if wr else [r[0]]
+                    v = rnd.choice(vals)[j]
+                    con.execute("UPDATE OR IGNORE t SET %s = ? WHERE %s" % (q(cols[j]), where), [v] + key)
+            con.commit()
+            n1 = con.execute("SELECT count(*) FROM t").fetchone()[0]
+            res = con.execute("PRAGMA integrity_check").fetchall()
+            good = res == [("ok",)]
+            ok = ok and good
+            out.append("# %s: before=%d after=%d integrity_check=%s" % (name, n0, n1, "ok" if good else res))
+        finally:
+            con.close()
+    return "\n".join(out) + "\n", ok
+
+
+def constraints():
+    """The experiment of 9.238: which broken rule does SQLite's own check report? Each case is a table (or index) made without the rule, a row that breaks it put in, then the rule
+    written into `sqlite_schema` behind SQLite's back (`writable_schema`); `integrity_check`, `quick_check` and `foreign_key_check` then say what they find. What they do not report the
+    writer must keep by itself (or refuse the table): the oracle cannot see it. One line per case."""
+    import tempfile
+    cases = [
+        ("notnull", ["CREATE TABLE t(a INT, b)"], ["INSERT INTO t VALUES(NULL, 1)"], "UPDATE sqlite_schema SET sql='CREATE TABLE t(a INT NOT NULL, b)' WHERE name='t'"),
+        ("unique", ["CREATE TABLE t(a INT, b)", "CREATE INDEX i ON t(a)"], ["INSERT INTO t VALUES(1, 1)", "INSERT INTO t VALUES(1, 2)"], "UPDATE sqlite_schema SET sql='CREATE UNIQUE INDEX i ON t(a)' WHERE name='i'"),
+        ("check", ["CREATE TABLE t(a INT, b)"], ["INSERT INTO t VALUES(-5, 1)"], "UPDATE sqlite_schema SET sql='CREATE TABLE t(a INT CHECK(a>0), b)' WHERE name='t'"),
+        ("strict", ["CREATE TABLE t(a INT, b ANY)"], ["INSERT INTO t VALUES('abc', 1)"], "UPDATE sqlite_schema SET sql='CREATE TABLE t(a INT, b ANY) STRICT' WHERE name='t'"),
+        ("foreign key", ["CREATE TABLE p(x INTEGER PRIMARY KEY)", "CREATE TABLE t(a INT, b)"], ["INSERT INTO t VALUES(7, 1)"], "UPDATE sqlite_schema SET sql='CREATE TABLE t(a INT REFERENCES p(x), b)' WHERE name='t'"),
+        ("affinity", ["CREATE TABLE t(a, b)", "CREATE INDEX i ON t(a)"], ["INSERT INTO t VALUES('5', 1)", "INSERT INTO t VALUES(5, 2)"], "UPDATE sqlite_schema SET sql='CREATE TABLE t(a INTEGER, b)' WHERE name='t'"),
+    ]
+    out = []
+    with tempfile.TemporaryDirectory(dir=os.environ.get('SIQOD_TEST_TMP') or None, ignore_cleanup_errors=True) as d:
+        for name, create, rows, tweak in cases:
+            path = os.path.join(d, name.replace(" ", "_") + ".db")
+            con = sqlite3.connect(path, isolation_level=None)
+            for c in create + rows:
+                con.execute(c)
+            con.execute("PRAGMA writable_schema = ON")
+            con.execute(tweak)
+            con.execute("PRAGMA writable_schema = OFF")
+            con.close()
+            con = sqlite3.connect(path)
+            res = []
+            for pragma in ("integrity_check", "quick_check", "foreign_key_check"):
+                got = [r for r in con.execute("PRAGMA " + pragma).fetchall() if r != ("ok",)]
+                res.append("reports" if got else "silent")
+            con.close()
+            out.append("%s: integrity_check %s, quick_check %s, foreign_key_check %s" % (name, res[0], res[1], res[2]))
+    return "\n".join(out) + "\n"
+
+
 def space(path, n, keep):
     """For 9.237: the same rows and deletes as `src/space.sq` (page size 4096; row i has the text "r<i>-" and (i*37)%100 times "x"; a row stays when the hash says so, KEEP percent of them;
     deleted in ascending order, in transactions of 1,000) made by SQLite, and the line `space.sq` prints, so that the pages left behind by the two can be compared."""
@@ -1320,6 +1411,12 @@ def main():
         sys.exit(0 if ok else 1)
     elif cmd == "touch":
         text, ok = touch_dir(sys.argv[2])
+        sys.stdout.buffer.write(text.encode("utf-8"))
+        sys.exit(0 if ok else 1)
+    elif cmd == "constraints":
+        sys.stdout.buffer.write(constraints().encode("utf-8"))
+    elif cmd == "idxtouch":
+        text, ok = idxtouch_dir(sys.argv[2])
         sys.stdout.buffer.write(text.encode("utf-8"))
         sys.exit(0 if ok else 1)
     elif cmd == "mutate":

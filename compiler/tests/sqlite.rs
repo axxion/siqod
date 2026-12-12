@@ -1038,3 +1038,145 @@ fn a_table_that_lost_nine_rows_of_ten_takes_about_the_pages_sqlite_takes() {
     let _ = std::fs::remove_dir_all(&pkg);
     let _ = std::fs::remove_dir_all(&out);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// Index maintenance and constraints (9.238)
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+/// The experiment of 9.238: a NOT NULL, a UNIQUE, a CHECK, a STRICT type, a foreign key and an affinity broken behind SQLite's back (the rule is written into `sqlite_schema` after the row
+/// is in), and which of its checks report each. `integrity_check` sees all of them but the foreign key (`foreign_key_check` does) and `quick_check` misses a UNIQUE, so what the oracle
+/// proves about the writer is NOT NULL, UNIQUE, affinity (and, as refusals, the CHECK, STRICT and foreign key that the writer does not run).
+#[test]
+fn the_oracle_says_which_broken_rules_sqlite_reports() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3 with sqlite3");
+        return;
+    };
+    let o = golden_run(&py, &[os("constraints")]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let want = "notnull: integrity_check reports, quick_check reports, foreign_key_check silent\n\
+unique: integrity_check reports, quick_check silent, foreign_key_check silent\n\
+check: integrity_check reports, quick_check reports, foreign_key_check silent\n\
+strict: integrity_check reports, quick_check reports, foreign_key_check silent\n\
+foreign key: integrity_check silent, quick_check silent, foreign_key_check reports\n\
+affinity: integrity_check reports, quick_check reports, foreign_key_check silent\n";
+    assert_same(&common::text(&o.stdout), want, "the constraints experiment");
+}
+
+/// `src/idx.sq` on the interpreter: NOT NULL, UNIQUE, a rowid in use and a NULL in a UNIQUE key; a refused row changes nothing (the file is compared outside `begin`, every page the pager sees
+/// inside it); a transaction takes refusals as they come; the affinity of a column; the tables the writer refuses (twenty kinds) are `Unsupported` before the file is touched; a table
+/// WITHOUT ROWID by its key; keys that overflow.
+#[test]
+fn the_index_writer_enforces_its_constraints_and_refuses_the_tables_it_cannot_keep() {
+    let pkg = package("sqlite-idx");
+    let o = common::siq_in(&pkg, &["test", "src/idx.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("6 passed, 0 failed"), "{}", o.stdout);
+    let o = common::siq_in(&pkg, &["test", "src/idx2.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("1 passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// The campaign of the index writer, natively: the 50 schemas of `idxcamp.sq` (one index, composite, UNIQUE, NOT NULL, DESC, NOCASE and RTRIM, an index on the rowid column, long keys that
+/// overflow, WITHOUT ROWID with one and two key columns, secondary indexes and a UNIQUE column on them) take 600 operations each in transactions that commit or roll back (and a quarter of the
+/// operations on their own). The model says for each operation whether it must succeed or be refused; a refused one leaves the file as it was; after every commit the table and every index equal
+/// the model (entries in the model's own order) and the audit of the file holds. Every 30th commit is written out: SQLite's `integrity_check` and `quick_check` pass on each file, its dump
+/// (indexes read with INDEXED BY, so in the order SQLite keeps them) is the dump of the reader of std.sqlite, SQLite then deletes, inserts and updates in every file (`idxtouch`) with
+/// `integrity_check` still ok, and the writer takes those files back (`resume`: the model is what the reader says is in them) for 300 more operations each.
+#[test]
+fn the_index_campaign_agrees_with_the_model_and_with_python() {
+    let pkg = package("sqlite-idxcamp");
+    let exe = built(&pkg, "src/idxcamp.sq", "ic.exe");
+    let out = common::scratch("sqlite-idxcamp-out");
+    let line = wcamp(&exe, &["run", "0", "50", "600", &out.to_string_lossy(), "30"]);
+    assert!(line.starts_with("idx schemas 50 ops 600 commits ") && line.contains(" failing 0 "), "{line}");
+    let field = |name: &str| -> u32 { line.split(&format!(" {name} ")).nth(1).unwrap().split(' ').next().unwrap().parse().unwrap() };
+    assert!(field("unique") > 500 && field("notnull") > 100 && field("rowid") > 50, "{line}");
+    let exported = field("exported");
+    assert!(exported >= 300, "{line}");
+    if let Some(py) = python() {
+        let o = golden_run(&py, &[os("check"), out.as_os_str()]);
+        let text = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
+        assert!(o.status.success(), "{}{}", &text[..text.len().min(2000)], String::from_utf8_lossy(&o.stderr));
+        assert_eq!(text.matches("integrity_check=ok quick_check=ok").count() as u32, exported, "{}", &text[..text.len().min(2000)]);
+        let dirdump = built(&pkg, "src/dirmain.sq", "dirdump.exe");
+        let reader = common::run_exe(&dirdump, &[&out.to_string_lossy()]);
+        assert!(reader.status.success(), "{}", String::from_utf8_lossy(&reader.stderr));
+        let without_notes: String = text.lines().filter(|l| !l.starts_with("# ")).map(|l| format!("{l}\n")).collect();
+        assert_same(&common::text(&reader.stdout), &without_notes, "the reader on the files of the index campaign");
+        let o = golden_run(&py, &[os("idxtouch"), out.as_os_str()]);
+        let text = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(o.status.success(), "{}{}", &text[..text.len().min(2000)], String::from_utf8_lossy(&o.stderr));
+        assert_eq!(text.matches("integrity_check=ok").count() as u32, exported, "{}", &text[..text.len().min(2000)]);
+        let resumed = wcamp(&exe, &["resume", &out.to_string_lossy(), "300"]);
+        assert!(resumed.starts_with(&format!("idx resumed {exported} files ops 300 commits ")) && resumed.ends_with(" failing 0"), "{resumed}");
+    }
+    let _ = std::fs::remove_dir_all(&pkg);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// The faults of the index side (12 to 19 of `with_writer_mutant`: a non-unique index gets no entry, an interior delete leaves the entry that should move up in its leaf, the overflow pages of
+/// a deleted key are not given back, a UNIQUE key is not looked for, a NULL key is looked for, an update leaves the old entries, an emptied page stays, a split keeps the entry that goes up in
+/// the new page too) are each found by the campaign within 50 schemas of 600 operations.
+#[test]
+fn each_fault_of_the_index_side_is_found_by_the_campaign() {
+    let pkg = package("sqlite-idxmutants");
+    let exe = built(&pkg, "src/idxcamp.sq", "ic.exe");
+    for m in 12..20 {
+        let line = wcamp(&exe, &["run", "0", "50", "600", "", "0", &m.to_string()]);
+        assert!(line.starts_with("idx schemas 50 ops 600 commits ") && !line.contains(" failing 0 ") && line.contains(&format!(" mut {m}")), "fault {m} was not found: {line}");
+    }
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// Range deletes in index trees: tables of 600 rows (page sizes 512 and 1024, three levels, three indexes that fall in the same order, in a scattered one and in the opposite one) lose all
+/// their rows in ascending order, in descending order, from the middle outwards and in blocks of 25; the whole file is audited after every delete (one entry per row in every tree, no
+/// interior page without a cell below the root) and the entries are the model's; 120 states are written out and SQLite's `integrity_check` passes on each. The same with keys that overflow and
+/// shuffled inserts, and a 20,000-row table (four levels at page size 512). With a fault of the index side the audit refuses the file.
+#[test]
+fn range_deletes_in_index_trees_leave_files_that_python_accepts() {
+    let pkg = package("sqlite-idxrange");
+    let exe = built(&pkg, "src/idxrange.sq", "ir.exe");
+    let out = common::scratch("sqlite-idxrange-out");
+    let line = wcamp(&exe, &[&out.to_string_lossy(), "600", "40"]);
+    assert_eq!(line, "idxrange: 120 files, 0 failures");
+    let long = common::scratch("sqlite-idxrange-long");
+    let line = wcamp(&exe, &[&long.to_string_lossy(), "600", "40", "0", "1", "0", "shuffled", "long"]);
+    assert_eq!(line, "idxrange: 120 files, 0 failures");
+    let deep = common::scratch("sqlite-idxrange-deep");
+    let line = wcamp(&exe, &[&deep.to_string_lossy(), "20000", "2000", "0", "2000", "512", "shuffled"]);
+    assert_eq!(line, "idxrange: 40 files, 0 failures");
+    if let Some(py) = python() {
+        for (dir, n) in [(&out, 120), (&long, 120), (&deep, 40)] {
+            let o = golden_run(&py, &[os("check"), dir.as_os_str()]);
+            let text = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
+            assert!(o.status.success(), "{}{}", &text[..text.len().min(2000)], String::from_utf8_lossy(&o.stderr));
+            assert_eq!(text.matches("integrity_check=ok quick_check=ok").count(), n, "{}", &text[..text.len().min(2000)]);
+        }
+    }
+    let broken = common::scratch("sqlite-idxrange-broken");
+    for m in ["13", "18", "19"] {
+        let line = wcamp(&exe, &[&broken.to_string_lossy(), "600", "100", m, "1", "512"]);
+        assert!(line.contains("FAIL ") && !line.ends_with(" 0 failures"), "fault {m}: {line}");
+    }
+    let o = common::siq_in(&pkg, &["test", "src/idxrange.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("1 passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&pkg);
+    let _ = std::fs::remove_dir_all(&out);
+    let _ = std::fs::remove_dir_all(&long);
+    let _ = std::fs::remove_dir_all(&deep);
+    let _ = std::fs::remove_dir_all(&broken);
+}
+
+/// Damaged databases (bytes changed in a file with indexes, a table WITHOUT ROWID and a key that overflows) given to the row calls in a transaction: the writer answers Ok or an Err and never
+/// traps, and a refused call leaves the transaction as it was.
+#[test]
+fn damaged_databases_never_trap_the_index_writer() {
+    let pkg = package("sqlite-idxdamage");
+    let o = common::siq_in(&pkg, &["test", "src/idxdamage.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("1 passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&pkg);
+}
