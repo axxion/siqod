@@ -183,6 +183,8 @@ fn show(self)->Str{
 }
 // A page of a b-tree: where it is, what kind, how many cells.
 struct Page{
+// The bytes the page is in (the whole file or the page alone) and the offset of the page in them: every offset below is into `buf`.
+buf:Bytes
 off:Int
 kind:Int
 ncell:Int
@@ -1034,10 +1036,20 @@ return err(sqlite.corrupt("the b-tree reaches a page twice (a loop)"))
 }
 ok(())
 }
-fn load(self,pno:Int,want_table:Bool)->Res[sqlite.Page,sqlite.Err]{
+// The one place a page of the database is read from (9.234): the bytes that hold page `pno` and the offset of the page in them. Today the whole file is in
+// memory, so these are the file and the offset of the page; a reader that holds only some pages gives the bytes of one page and 0, and nothing else changes.
+fn fetch(self,pno:Int)->Res[(Bytes,Int),sqlite.Err]{
 let off=self.page_off(pno)?
+ok((self.data,off))
+}
+// The length of the file in bytes: the bound for the size of a record.
+fn file_len(self)->Int{
+self.data.len()
+}
+fn load(self,pno:Int,want_table:Bool)->Res[sqlite.Page,sqlite.Err]{
+let(buf,off)=self.fetch(pno)?
 let h=off+if pno==1{100}else{0}
-let kind=self.data[h]
+let kind=buf[h]
 if kind!=2 and kind!=5 and kind!=10 and kind!=13{
 return err(sqlite.corrupt("page {pno} is not a b-tree page"))
 }
@@ -1047,46 +1059,46 @@ return err(sqlite.corrupt("page {pno} is a {if is_table{"table"}else{"index"}} p
 }
 let interior=kind==2 or kind==5
 let hs=if interior{12}else{8}
-let ncell=sqlite.rd16(self.data,h+3)
+let ncell=sqlite.rd16(buf,h+3)
 let ptrs=h+hs
 let ptr_end=ptrs-off+2*ncell
 let usable=self.page_size-self.reserved
 if ptr_end>usable{
 return err(sqlite.corrupt("the cell pointers of page {pno} do not fit in the page"))
 }
-let right=if interior{sqlite.rd32(self.data,h+8)}else{0}
-ok(sqlite.Page{off:off,kind:kind,ncell:ncell,ptrs:ptrs,ptr_end:ptr_end,end:off+usable,right:right})
+let right=if interior{sqlite.rd32(buf,h+8)}else{0}
+ok(sqlite.Page{buf:buf,off:off,kind:kind,ncell:ncell,ptrs:ptrs,ptr_end:ptr_end,end:off+usable,right:right})
 }
 // Cell `i` of the page; the payload of a record is joined from its overflow pages.
 fn cell(self,pg:sqlite.Page,i:Int,mut st:sqlite.Scan)->Res[sqlite.Cell,sqlite.Err]{
 let usable=self.page_size-self.reserved
-let c=sqlite.rd16(self.data,pg.ptrs+2*i)
+let c=sqlite.rd16(pg.buf,pg.ptrs+2*i)
 if c<pg.ptr_end or c>usable-4{
 return err(sqlite.corrupt("a cell pointer is outside the page"))
 }
 let at=pg.off+c
 let empty=Bytes.of([])
 if pg.kind==5{
-let(key,np)=sqlite.varint(self.data,at+4,pg.end)
+let(key,np)=sqlite.varint(pg.buf,at+4,pg.end)
 if np<0{
 return err(sqlite.corrupt("a cell ends outside its page"))
 }
-return ok(sqlite.Cell{child:sqlite.rd32(self.data,at),rowid:key,payload:empty})
+return ok(sqlite.Cell{child:sqlite.rd32(pg.buf,at),rowid:key,payload:empty})
 }
 var child=0
 var p=at
 if pg.kind==2{
-child=sqlite.rd32(self.data,at)
+child=sqlite.rd32(pg.buf,at)
 p=at+4
 }
-let(size,p1)=sqlite.varint(self.data,p,pg.end)
-if p1<0 or size<0 or size>self.data.len(){
+let(size,p1)=sqlite.varint(pg.buf,p,pg.end)
+if p1<0 or size<0 or size>self.file_len(){
 return err(sqlite.corrupt("the size of a cell is out of range"))
 }
 var rowid=0
 var pos=p1
 if pg.kind==13{
-let(rid,p2)=sqlite.varint(self.data,p1,pg.end)
+let(rid,p2)=sqlite.varint(pg.buf,p1,pg.end)
 if p2<0{
 return err(sqlite.corrupt("a cell ends outside its page"))
 }
@@ -1099,7 +1111,7 @@ if size<=x{
 if pos+size>pg.end{
 return err(sqlite.corrupt("a cell ends outside its page"))
 }
-return ok(sqlite.Cell{child:child,rowid:rowid,payload:self.data.slice(pos,pos+size)})
+return ok(sqlite.Cell{child:child,rowid:rowid,payload:pg.buf.slice(pos,pos+size)})
 }
 let m=(u-12)*32/255-23
 let k=m+(size-m)%(u-4)
@@ -1107,16 +1119,16 @@ let local=if k<=x{k}else{m}
 if pos+local+4>pg.end{
 return err(sqlite.corrupt("a cell ends outside its page"))
 }
-var parts:List[Bytes]=[self.data.slice(pos,pos+local)]
+var parts:List[Bytes]=[pg.buf.slice(pos,pos+local)]
 var remaining=size-local
-var next=sqlite.rd32(self.data,pos+local)
+var next=sqlite.rd32(pg.buf,pos+local)
 while remaining>0{
 self.touch(mut st)?
-let po=self.page_off(next)?
+let(ob,po)=self.fetch(next)?
 let take=sqlite.imin(remaining,u-4)
-parts.push(self.data.slice(po+4,po+4+take))
+parts.push(ob.slice(po+4,po+4+take))
 remaining-=take
-next=sqlite.rd32(self.data,po)
+next=sqlite.rd32(ob,po)
 if remaining>0 and next==0{
 return err(sqlite.corrupt("an overflow chain ends before the payload does"))
 }
