@@ -408,6 +408,33 @@ fn small_callees_are_inlined_into_big_functions() {
     assert!(text.contains("call heavy"), "a big callee is not copied into a big function");
 }
 
+/// 9.324: a loop of a few passes, a constant number of them, is written out (and what it computes folds: no loop is left in `five`), a loop of
+/// more than eight passes, one whose count is not a constant, one that has a way out besides its test and one round a loop with a variable count stay loops, and `nounroll` keeps all of them.
+#[test]
+fn a_loop_of_a_constant_few_passes_is_written_out() {
+    let src = "fn five(n: Int) -> Int {\n    var s = 0\n    for i in 0..5 {\n        s += i * i + n\n    }\n    s\n}\n\
+fn nine(n: Int) -> Int {\n    var s = 0\n    for i in 0..9 {\n        s += i + n\n    }\n    s\n}\n\
+fn many(n: Int) -> Int {\n    var s = 0\n    for i in 0..n {\n        s += i\n    }\n    s\n}\n\
+fn leaves(n: Int) -> Int {\n    var s = 0\n    for i in 0..4 {\n        if s > n {\n            break\n        }\n        s += i + n\n    }\n    s\n}\n\
+fn tri(n: Int) -> Int {\n    var s = 0\n    for i in 0..4 {\n        for j in (i + 1)..4 {\n            s += i * j + n\n        }\n    }\n    s\n}\n\
+fn rounds(xs: List[Int]) -> Int {\n    var s = 0\n    for p in 0..6 {\n        for i in 0..xs.len() {\n            s += xs[i] ^ p\n        }\n    }\n    s\n}\n\
+pub fn main() -> Int {\n    var k = 1\n    k += 1\n    five(k) + nine(k) + many(k) + leaves(k) + tri(k) + rounds([k, 2, 3])\n}\n";
+    let on = sir(src, opt::ALL & !opt::INLINE & !opt::PURE);
+    let off = sir_with(src, opt::ALL & !opt::INLINE & !opt::PURE, &["--opt=fold,params,branch,cfg,dce,sroa,loop,memo,nounroll"]).expect("builds");
+    let loops = |text: &str, name: &str| count(&func(text, name), " lt ");
+    assert_eq!(loops(&on, "five"), 0, "{}", func(&on, "five"));
+    assert_eq!(loops(&on, "tri"), 0, "{}", func(&on, "tri"));
+    for name in ["nine", "many", "leaves"] {
+        assert!(loops(&on, name) >= 1, "{name} is a loop: {}", func(&on, name));
+    }
+    // six passes round a loop that runs as many times as the list is long: copying it six times would only be more code
+    assert!(loops(&on, "rounds") >= 2, "rounds keeps both loops: {}", func(&on, "rounds"));
+    for name in ["five", "nine", "many", "leaves", "tri", "rounds"] {
+        assert!(loops(&off, name) >= 1, "{name} with nounroll is a loop: {}", func(&off, name));
+    }
+    assert_eq!(interpret(src, opt::ALL), interpret(src, 0));
+}
+
 /// A function of straight-line float arithmetic is inlined up to 40 instructions anywhere (`art.byte` has 25, `vec.smoothstep` 27: over
 /// the 12 of any other callee outside a loop); the same shape in integers, a float function with a loop and a float function of 60
 /// instructions stay calls.
@@ -423,7 +450,7 @@ fn float_arithmetic_leaves_are_inlined_up_to_forty_instructions() {
     let mut src = format!("fn fsmall(x: Float, y: Float) -> Float {{\n{}}}\n", body(7, ".5"));
     src += &format!("fn isame(x: Int, y: Int) -> Int {{\n{}}}\n", body(7, ""));
     src += &format!("fn fbig(x: Float, y: Float) -> Float {{\n{}}}\n", body(20, ".5"));
-    src += "fn floop(x: Float, y: Float) -> Float {\n    var v = x\n    var n = 0\n    while n < 3 {\n        v = v * 1.5 + y\n        n += 1\n    }\n    v\n}\n";
+    src += "fn floop(x: Float, y: Float) -> Float {\n    var v = x\n    while v < 1000.0 {\n        v = v * 1.5 + y\n    }\n    v\n}\n";
     src += "pub fn main() -> Float {\n    var k = 1\n    k += 1\n    let f = k.to[Float]()\n    var a = fsmall(f, 2.5) + fsmall(f, 3.5)\n    a += isame(k, 2).to[Float]() + isame(k, 3).to[Float]()\n    a += fbig(f, 2.5) + fbig(f, 3.5)\n    a + floop(f, 1.5) + floop(f, 2.5)\n}\n";
     let plain = func(&sir(&src, opt::ALL & !opt::INLINE & !opt::PURE), "main");
     assert!(plain.contains("call fsmall"), "{plain}");

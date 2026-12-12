@@ -104,3 +104,114 @@ def _b_pipe(g):
 
 
 b_pipe = _b_pipe
+
+
+@scoped
+def _b_unroll(g):
+    """Loops of a constant few passes (9.324: `opt.sq`, `unroll`) and lists of constant length that they read and change (`list_sroa`):
+    the optimizer writes them out; every check, every print and every trap must come in the same order as in the loop."""
+    r = g.r
+    n = r.randrange(1, 10)
+    lo = r.randrange(-2, 3)
+    step = r.choice([1, 1, 1, 2, 3])
+    k = r.choice([1, 2, 3, 5, 7, 1000, 3037000500])
+    c = r.randrange(0, 20)
+    acc = g.fresh('ua')
+    g.w(f"var {acc} = {r.choice([0, 1, 7, -3])}")
+    shown = g.chance(0.4)
+    form = r.choice(['for', 'while', 'down', 'tri', 'nest', 'brk', 'cont', 'list', 'listset', 'lists'])
+    body = f"{acc} = {acc} * {k} + IDX + {c}"
+    if form == 'for':
+        if step == 1:
+            g.w(f"for i in {lo}..{lo + n} {{" if g.chance(0.5) else f"for i in {lo}..={lo + n - 1} {{")
+        else:
+            g.w(f"for q in 0..{n} {{")
+            g.w(f"  let i = {lo} + q * {step}")
+        g.w("  " + body.replace("IDX", "i"))
+        if shown:
+            g.w(f'  print("u {{i}} {{{acc}}}")')
+        g.w("}")
+    elif form == 'while':
+        i = g.fresh('ui')
+        g.w(f"var {i} = {lo}")
+        g.w(f"while {i} < {lo + n * step} {{")
+        g.w("  " + body.replace("IDX", i))
+        if shown:
+            g.w(f'  print("u {{{i}}} {{{acc}}}")')
+        g.w(f"  {i} += {step}")
+        g.w("}")
+    elif form == 'down':
+        i = g.fresh('ui')
+        g.w(f"var {i} = {lo + n * step}")
+        g.w(f"while {i} > {lo} {{")
+        g.w("  " + body.replace("IDX", i))
+        if shown:
+            g.w(f'  print("u {{{i}}} {{{acc}}}")')
+        g.w(f"  {i} -= {step}")
+        g.w("}")
+    elif form == 'tri':
+        g.w(f"for i in 0..{n} {{")
+        g.w(f"  for j in (i + 1)..{n} {{")
+        g.w(f"    {acc} = {acc} * {k} + i * j + {c}")
+        if shown:
+            g.w(f'    print("u {{i}} {{j}} {{{acc}}}")')
+        g.w("  }")
+        g.w("}")
+    elif form == 'nest':
+        m = r.randrange(1, 4)
+        g.w(f"for i in 0..{n} {{")
+        g.w(f"  for j in 0..{m} {{")
+        g.w(f"    {acc} = {acc} * {k} + i - j + {c}")
+        g.w("  }")
+        if shown:
+            g.w(f'  print("u {{i}} {{{acc}}}")')
+        g.w("}")
+    elif form == 'brk':
+        g.w(f"for i in 0..{n} {{")
+        g.w(f"  if {acc} > {r.choice([5, 50, 5000])} {{")
+        g.w("    break")
+        g.w("  }")
+        g.w("  " + body.replace("IDX", "i"))
+        g.w("}")
+    elif form == 'cont':
+        g.w(f"for i in 0..{n} {{")
+        g.w(f"  if i % {r.choice([2, 3])} == 0 {{")
+        g.w("    continue")
+        g.w("  }")
+        g.w("  " + body.replace("IDX", "i"))
+        if shown:
+            g.w(f'  print("u {{i}} {{{acc}}}")')
+        g.w("}")
+    else:
+        ln = r.randrange(1, 7)
+        xs = g.fresh('ux')
+        vals = ", ".join(str(r.randrange(-9, 30)) for _ in range(ln))
+        g.w(f"var {xs}: List[Int] = [{vals}]")
+        # the loop may run past the end of the list: the trap must come at the same pass
+        top = n if g.chance(0.3) else min(n, ln)
+        if form == 'list':
+            g.w(f"for i in 0..{top} {{")
+            g.w(f"  {acc} = {acc} * {k} + {xs}[i] + {c}")
+            g.w("}")
+        elif form == 'listset':
+            g.w(f"for i in 0..{top} {{")
+            g.w(f"  {xs}[i] = {xs}[i] * {k} + {c}")
+            g.w(f"  {acc} += {xs}[i]")
+            g.w("}")
+        else:
+            # pairs, as the n-body kernel: a loop round a loop over a list that is carried
+            g.w(f"for _s in 0..{r.randrange(1, 4)} {{")
+            g.w(f"  for i in 0..{min(ln, 4)} {{")
+            g.w(f"    for j in (i + 1)..{min(ln, 4)} {{")
+            g.w(f"      let d = {xs}[i] - {xs}[j]")
+            g.w(f"      {xs}[i] = {xs}[i] - d / 3")
+            g.w(f"      {xs}[j] = {xs}[j] + d / 3")
+            g.w("    }")
+            g.w("  }")
+            g.w("}")
+        g.w(f'print("ulist {{{xs}.show()}}")')
+    g.w(f'print("unroll {{{acc}}}")')
+
+
+b_unroll = _b_unroll
+

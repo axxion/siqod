@@ -65,6 +65,8 @@ pub const FLAT=8388608
 pub const KEEPC=2097152
 // Not a pass: the fusion of list pipelines (9.322) is off (`--opt=...,nofuse`).
 pub const NOFUSE=16777216
+// Not a pass: the unrolling of loops with a few constant passes (9.324) is off (`--opt=...,nounroll`).
+pub const NOUNROLL=33554432
 const ROUNDS=16
 // A group of texts of one length is switched on the first byte from this many texts on.
 const TEXT_BYTE=3
@@ -102,6 +104,8 @@ mask=mask|KEEPC
 mask=mask|FLAT
 }else if name=="nofuse"{
 mask=mask|NOFUSE
+}else if name=="nounroll"{
+mask=mask|NOUNROLL
 }else if name=="all"{
 mask=mask|ALL
 }else if name=="none"or name==""{
@@ -138,7 +142,7 @@ run_checked(funcs,cx,passes,roots,mut found)
 }
 /// `run`; with `VERIFY` among the passes, what `verify.check` finds after each pass is added to `found`.
 pub fn run_checked(funcs:List[sir.Func],cx:tyctx.Cx,passes0:Int,roots:List[Int],mut found:List[Str])->List[sir.Func]{
-let passes=passes0&(VERIFY-1|WASM|FLAT|NOFUSE)
+let passes=passes0&(VERIFY-1|WASM|FLAT|NOFUSE|NOUNROLL)
 let checking=passes0&VERIFY!=0
 if passes&(VERIFY-1)==0{
 return funcs
@@ -618,10 +622,14 @@ return
 var broken=false
 var round=0
 var stage=0
+// A function that `unroll`, `list_sroa` or `lit_list` changed gets twice the rounds: what they open up is a chain (a loop written out, its list taken
+// apart, the sums folded) that a long function does not finish in the usual number.
+var limit=ROUNDS
 while stage<2{
 stage+=1
 round=0
-while round<ROUNDS{
+var settled=false
+while round<limit{
 round+=1
 var changed=false
 if passes&FOLD!=0{
@@ -681,6 +689,20 @@ changed=true
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"vsplit")
 }
+if list_sroa(mut f){
+changed=true
+limit=ROUNDS*2
+}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"list_sroa")
+}
+if lit_list(mut f){
+changed=true
+limit=ROUNDS*2
+}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"lit_list")
+}
 if passes&WASM==0{
 if cse(mut f){
 changed=true
@@ -711,6 +733,13 @@ broken=check_pass(mut found,chk,f,cx,"elem_cse")
 }
 }
 if passes&LOOP!=0{
+if passes&NOUNROLL==0 and unroll(mut f){
+changed=true
+limit=ROUNDS*2
+}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"unroll")
+}
 if loop_pass(mut f){
 changed=true
 }
@@ -727,12 +756,16 @@ broken=check_pass(mut found,chk,f,cx,"dce")
 }
 }
 if not changed{
+settled=true
 break
 }
 }
-// The second stage runs the passes over what the versioning of the loops made.
-if stage==1 and(passes&LOOP==0 or passes&WASM!=0 or not version_loops(mut f)){
+// The second stage runs the passes over what the versioning of the loops made (and over the rest of a function that the first stage did not finish).
+if stage==1 and settled and(passes&LOOP==0 or passes&WASM!=0 or not version_loops(mut f)){
 break
+}
+if stage==1 and not settled and passes&LOOP!=0 and passes&WASM==0{
+let _v=version_loops(mut f)
 }
 if stage==1 and not broken{
 broken=check_pass(mut found,chk,f,cx,"version")
@@ -5449,6 +5482,1013 @@ _=>{}
 }
 }
 out
+}
+// ---------------------------------------------------------------------------------- list_sroa (9.324)
+// A small list of scalars that is written out (`builtin list(a, b, c)`), read by `index` with constants, changed by `List.set` with a
+// constant index and carried round loops as a block parameter, and used in no other way, is taken apart: its elements are scalars
+// (new block parameters where it was one) and every `List.set` makes a new tuple of them. The n-body kernel, whose six lists of five
+// numbers stay in the registers once `unroll` has written out its loops over the pairs. The values of a list are exactly what its
+// versions held, so the order of the reads and writes does not matter; a list that is passed to a call, stored, or read with an index that
+// is not a constant stays an object (and so do the lists it is made from or makes).
+const LIST_SROA_MAX=8
+fn list_sroa(mut f:sir.Func)->Bool{
+let nv=f.values.len()
+let nb=f.blocks.len()
+var n:List[Int]=[]
+var ok:List[Bool]=[]
+for _v in 0..nv{
+n.push(-1)
+ok.push(false)
+}
+var any=false
+for b in 0..nb{
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(IBuiltin(name,xs))=>{
+if name=="list"and not xs.is_empty()and xs.len()<=LIST_SROA_MAX{
+match list_elem(f.values[v].ty){
+some(t)=>{
+if flat_scalar(t){
+n.set(v,xs.len())
+ok.set(v,true)
+any=true
+}
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+}
+if not any{
+return false
+}
+var incoming:List[List[List[Int]]]=[]
+for b in 0..nb{
+var per:List[List[Int]]=[]
+for _p in f.blocks[b].params{
+per.push([])
+}
+incoming.push(per)
+}
+for b in 0..nb{
+match f.blocks[b].term{
+some(t)=>{
+for e in edges(t){
+for i in 0..e.1.len(){
+incoming[e.0][i].push(e.1[i])
+}
+}
+}
+none=>{}
+}
+}
+// The lists that can be taken apart: those made from one, by `List.set` and by a block parameter.
+var grew=true
+while grew{
+grew=false
+for b in 0..nb{
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(IBuiltin(name,xs))=>{
+if name=="List.set"and xs.len()==3 and n[xs[0]]>=0 and n[v]<0{
+n.set(v,n[xs[0]])
+ok.set(v,true)
+grew=true
+}
+}
+_=>{}
+}
+}
+if b>0{
+let ps=f.blocks[b].params
+for i in 0..ps.len(){
+let p=ps[i]
+if n[p]>=0{
+continue
+}
+match list_elem(f.values[p].ty){
+some(t)=>{
+if not flat_scalar(t){
+continue
+}
+}
+none=>{
+continue
+}
+}
+for a in incoming[b][i]{
+if n[a]>=0{
+n.set(p,n[a])
+ok.set(p,true)
+grew=true
+break
+}
+}
+}
+}
+}
+}
+// Take out the ones that something else than a read, a change or a block parameter of the same kind uses, until no more go.
+let uses=use_counts(f)
+var bad=true
+while bad{
+bad=false
+for b in 0..nb{
+if b>0{
+let ps=f.blocks[b].params
+for i in 0..ps.len(){
+let p=ps[i]
+if not ok[p]{
+continue
+}
+for a in incoming[b][i]{
+if not ok[a]or n[a]!=n[p]{
+ok.set(p,false)
+bad=true
+break
+}
+}
+}
+}
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(i)=>{
+match i{
+IBuiltin(name,xs)=>{
+if(name=="len"or name=="List.len")and xs.len()==1{
+}else if(name=="index"or name=="index_unchecked")and xs.len()==2{
+if ok[xs[1]]{
+ok.set(xs[1],false)
+bad=true
+}
+if ok[xs[0]]{
+var good=false
+match kint(f,xs[1]){
+some(k)=>good=k>=0 and k<n[xs[0]]
+none=>{}
+}
+if not good{
+ok.set(xs[0],false)
+bad=true
+}
+}
+}else if name=="List.set"and xs.len()==3{
+let l=xs[0]
+if ok[v]and not ok[l]{
+ok.set(v,false)
+bad=true
+}
+if ok[l]{
+var good=ok[v]and xs[1]!=l and xs[2]!=l
+match kint(f,xs[1]){
+some(k)=>good=good and k>=0 and k<n[l]
+none=>good=false
+}
+if not good{
+ok.set(l,false)
+bad=true
+}
+}
+if ok[xs[1]]or ok[xs[2]]{
+ok.set(xs[1],false)
+ok.set(xs[2],false)
+bad=true
+}
+}else{
+for u in sir.inst_uses(i){
+if ok[u]{
+ok.set(u,false)
+bad=true
+}
+}
+}
+}
+IDrop(a)=>{
+if ok[a]and uses[v]>0{
+ok.set(a,false)
+bad=true
+}
+}
+_=>{
+for u in sir.inst_uses(i){
+if ok[u]{
+ok.set(u,false)
+bad=true
+}
+}
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+match f.blocks[b].term{
+some(t)=>{
+match t{
+TJump(_,_)=>{}
+TBranch(c,_,_,_,_)=>{
+if ok[c]{
+ok.set(c,false)
+bad=true
+}
+}
+_=>{
+for u in sir.term_uses(t){
+if ok[u]{
+ok.set(u,false)
+bad=true
+}
+}
+}
+}
+for e in edges(t){
+let tp=f.blocks[e.0].params
+for i in 0..e.1.len(){
+if ok[e.1[i]]and not ok[tp[i]]{
+ok.set(e.1[i],false)
+bad=true
+}
+}
+}
+}
+none=>{}
+}
+}
+}
+var found=false
+for v in 0..nv{
+if ok[v]{
+found=true
+}
+}
+if not found{
+return false
+}
+// The elements: the parameters get new ones, the rest follows from the definitions in the order of the blocks.
+var elems:List[List[Int]]=[]
+for _v in 0..nv{
+elems.push([])
+}
+for b in 1..nb{
+for p in f.blocks[b].params{
+if not ok[p]{
+continue
+}
+var et=types.Ty.TError
+match list_elem(f.values[p].ty){
+some(t)=>et=t
+none=>{}
+}
+var es:List[Int]=[]
+for _i in 0..n[p]{
+es.push(f.values.len())
+f.values.push(sir.ValueData{ty:et,def:sir.ValueDef.DParam(b,0),at:f.values[p].at})
+}
+elems.set(p,es)
+}
+}
+for b in f.rpo(){
+for v in f.blocks[b].insts{
+if not ok[v]{
+continue
+}
+match f.values[v].def{
+DInst(IBuiltin(name,xs))=>{
+if name=="list"{
+elems.set(v,xs)
+}else{
+var es=elems[xs[0]]
+match kint(f,xs[1]){
+some(k)=>es.set(k,xs[2])
+none=>{}
+}
+elems.set(v,es)
+}
+}
+_=>{}
+}
+}
+}
+var rep=identity(f.values.len())
+for b in 0..nb{
+var kept:List[Int]=[]
+for v in f.blocks[b].insts{
+if ok[v]{
+continue
+}
+match f.values[v].def{
+DInst(IBuiltin(name,xs))=>{
+if(name=="len"or name=="List.len")and xs.len()==1 and ok[xs[0]]{
+f.values[v].def=sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KInt(n[xs[0]])))
+}else if(name=="index"or name=="index_unchecked")and xs.len()==2 and ok[xs[0]]{
+match kint(f,xs[1]){
+some(k)=>rep.set(v,elems[xs[0]][k])
+none=>{}
+}
+}
+}
+DInst(IDrop(a))=>{
+if ok[a]{
+continue
+}
+}
+_=>{}
+}
+kept.push(v)
+}
+f.blocks[b].insts=kept
+}
+for b in 0..nb{
+match f.blocks[b].term{
+some(t)=>{
+let es=edges(t)
+var out:List[(Int,List[Int])]=[]
+var changed=false
+for e in es{
+let tp=f.blocks[e.0].params
+var args:List[Int]=[]
+for i in 0..e.1.len(){
+if ok[tp[i]]{
+changed=true
+for x in elems[e.1[i]]{
+args.push(x)
+}
+}else{
+args.push(e.1[i])
+}
+}
+out.push((e.0,args))
+}
+if changed{
+f.blocks[b].term=some(with_edges(t,out))
+}
+}
+none=>{}
+}
+}
+for b in 1..nb{
+let ps=f.blocks[b].params
+var np:List[Int]=[]
+var changed=false
+for p in ps{
+if ok[p]{
+changed=true
+for x in elems[p]{
+np.push(x)
+}
+}else{
+np.push(p)
+}
+}
+if changed{
+f.blocks[b].params=np
+for i in 0..np.len(){
+f.values[np[i]].def=sir.ValueDef.DParam(b,i)
+}
+}
+}
+apply(mut f,rep)
+true
+}
+// ---------------------------------------------------------------------------------- lit_list (9.322)
+// A list written out (`builtin list(a, b)`) of scalars that nothing but `len`, `index`, `index_unchecked` and `drop` use is never
+// changed, so its length is the number of elements, an `index` with a constant in range is the element, and when no use needs the
+// list itself (an `index` with another index, or one out of range) the list and its drops are gone: the inner list of
+// `xs.flat_map(|x| [x, x + r])`, whose loop `unroll` writes out, is no object at all.
+fn lit_list(mut f:sir.Func)->Bool{
+let nv=f.values.len()
+var count:List[Int]=[]
+var found=false
+for _v in 0..nv{
+count.push(-1)
+}
+for b in 0..f.blocks.len(){
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(IBuiltin(n,xs))=>{
+if n=="list"and not xs.is_empty(){
+match list_elem(f.values[v].ty){
+some(t)=>{
+if flat_scalar(t){
+count.set(v,xs.len())
+found=true
+}
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+}
+if not found{
+return false
+}
+// Every use must be one of the four.
+for b in 0..f.blocks.len(){
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(i)=>{
+var ok=0
+var x=-1
+match i{
+IBuiltin(n,xs)=>{
+if(n=="len"or n=="List.len")and xs.len()==1{
+x=xs[0]
+ok=1
+}else if(n=="index"or n=="index_unchecked")and xs.len()==2 and xs[0]!=xs[1]{
+x=xs[0]
+ok=1
+}
+}
+IDrop(a)=>{
+x=a
+ok=1
+}
+_=>{}
+}
+for u in sir.inst_uses(i){
+if count[u]>=0 and not(ok==1 and u==x){
+count.set(u,-1)
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+match f.blocks[b].term{
+some(t)=>{
+for u in sir.term_uses(t){
+count.set(u,-1)
+}
+}
+none=>{}
+}
+}
+let uses=use_counts(f)
+var rep=identity(nv)
+var keep:List[Bool]=[]
+for _v in 0..nv{
+keep.push(false)
+}
+var changed=false
+for b in 0..f.blocks.len(){
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(IBuiltin(n,xs))=>{
+if(n=="len"or n=="List.len")and xs.len()==1 and count[xs[0]]>=0{
+f.values[v].def=sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KInt(count[xs[0]])))
+changed=true
+}else if(n=="index"or n=="index_unchecked")and xs.len()==2 and count[xs[0]]>=0{
+let l=xs[0]
+var hit=false
+match kint(f,xs[1]){
+some(k)=>{
+if k>=0 and k<count[l]{
+match f.values[l].def{
+DInst(IBuiltin(_,es))=>{
+rep.set(v,es[k])
+hit=true
+}
+_=>{}
+}
+}
+}
+none=>{}
+}
+if hit{
+changed=true
+}else{
+keep.set(l,true)
+}
+}
+}
+_=>{}
+}
+}
+}
+if not changed{
+return false
+}
+// The drops of a list that is not needed any more.
+for b in 0..f.blocks.len(){
+var kept:List[Int]=[]
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(IDrop(a))=>{
+if count[a]>=0 and not keep[a]and uses[v]==0{
+continue
+}
+}
+_=>{}
+}
+kept.push(v)
+}
+f.blocks[b].insts=kept
+}
+apply(mut f,rep)
+true
+}
+// ---------------------------------------------------------------------------------- unrolling
+// 9.324: a loop that runs a few times, a constant number of times, is written out: one copy of the loop for every pass (the
+// header of each copy goes straight on to the body of the same copy, the last copy leaves the loop), so the index is a constant in
+// each copy and the passes of `fold`, `params` and the forwarding of loads and stores apply. A copy is the loop's instructions
+// as they are (every check and every trap in the order of the loop), so only the count of passes has to be right.
+// The most passes that are written out.
+const UNROLL_TRIPS=8
+// The most instructions a loop may have with its copies, and the most a function may have after it.
+const UNROLL_SIZE=1200
+const UNROLL_FUNC=3000
+// Is `v` a constant, or a constant away from one of `bases`?
+fn near_base(f:sir.Func,v:Int,bases:List[Int])->Bool{
+if is_const(f,v)or bases.contains(v){
+return true
+}
+match f.values[v].def{
+DInst(IBin(o,a,b))=>{
+if o!=sir.SBin.Add and o!=sir.SBin.Sub{
+return false
+}
+if is_const(f,b)and(is_const(f,a)or bases.contains(a)){
+return true
+}
+o==sir.SBin.Add and is_const(f,a)and bases.contains(b)
+}
+_=>false
+}
+}
+// The builtins that a loop that is written out may hold: reads and writes of lists, arrays and buffers at an index, lengths, the square root, the
+// numbers of the library (`Int.rotr64`, `Float.bits`).
+fn compute_builtin(name:Str)->Bool{
+name=="index"or name=="index_unchecked"or name=="len"or name=="List.len"or name=="List.set"or name=="list"or name=="Buf.set"or name=="Buf.len"or name=="Array.at"or name=="Array.set"or name.starts_with("math.")or name.starts_with("Float.")or name.starts_with("Int.")
+}
+// Does the loop do arithmetic and move scalars, lists and fields only: no call, no text, no allocation but a list written out? What is written out of a loop
+// that calls a function or builds a text is the same calls again with another code layout (`beat-rust/lines`: the 8 passes that build a word, 3 percent
+// slower in 11 of 12 layouts), and no index becomes a constant that something uses.
+fn compute_loop(f:sir.Func,lp:Loop)->Bool{
+for b in 0..lp.body.len(){
+if not lp.body[b]{
+continue
+}
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(i)=>{
+match i{
+IConst(_)=>{}
+IBin(_,_,_)=>{}
+IUn(_,_)=>{}
+ITuple(_)=>{}
+ITupleGet(_,_)=>{}
+IStruct(_,_)=>{}
+IField(_,_)=>{}
+ISetField(_,_,_)=>{}
+ITakeField(_,_)=>{}
+IPutField(_,_,_)=>{}
+ITag(_)=>{}
+IVariantField(_,_,_)=>{}
+IDrop(_)=>{}
+IDup(_)=>{}
+IBuiltin(name,_)=>{
+if not compute_builtin(name){
+return false
+}
+}
+_=>{
+return false
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+}
+true
+}
+// The header parameter that the test of the loop compares (the index of a counted loop), or -1.
+fn loop_index(f:sir.Func,lp:Loop)->Int{
+match f.blocks[lp.head].term{
+some(TBranch(c,_,_,_,_))=>{
+match f.values[c].def{
+DInst(IBin(o,a,_))=>{
+match f.values[a].def{
+DParam(pb,_)=>{
+if is_cmp(o)and pb==lp.head{
+return a
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+-1
+}
+// Writing a loop out only pays when the loops inside it are counted ones too, whose counts are constants or follow from the index of the loop (the
+// triangular nest `for j in (i + 1)..5`): they become constant in the copies and are written out in turn. A loop round loops that run as many times as
+// the data says (the passes of a radix sort) would only be copied: more code, the same work.
+fn inner_loops_follow(f:sir.Func,lp:Loop,ls:List[Loop])->Bool{
+var bases:List[Int]=[loop_index(f,lp)]
+for lq in ls{
+if lq.head!=lp.head and lq.body.len()==lp.body.len()and lp.body[lq.head]{
+bases.push(loop_index(f,lq))
+}
+}
+for lq in ls{
+if lq.head==lp.head or lq.body.len()!=lp.body.len()or not lp.body[lq.head]{
+continue
+}
+var ok=false
+match f.blocks[lq.head].term{
+some(TBranch(c,_,_,_,_))=>{
+match f.values[c].def{
+DInst(IBin(o,a,b))=>{
+if is_cmp(o)and bases.contains(a)and near_base(f,b,bases){
+ok=true
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+if not ok{
+return false
+}
+}
+true
+}
+// The number of times the body of loop `lp` runs when the loop is a counted one (`for i in a..b`: an index that starts at a
+// constant, goes up or down by a constant and is compared with a constant) and the loop is left only at its header; -1 when it is
+// not, or when the count is more than `UNROLL_TRIPS` or the copies are more than `UNROLL_SIZE` instructions.
+fn unroll_trips(f:sir.Func,lp:Loop,ls:List[Loop])->Int{
+let h=lp.head
+var cond=-1
+var stay=0
+var other=0
+var stay_true=true
+match f.blocks[h].term{
+some(TBranch(c,x,_,y,_))=>{
+if lp.body[x]and not lp.body[y]{
+cond=c
+stay=x
+other=y
+}else if lp.body[y]and not lp.body[x]{
+cond=c
+stay=y
+other=x
+stay_true=false
+}
+}
+_=>{}
+}
+if cond<0{
+return-1
+}
+var size=0
+var back:List[List[Int]]=[]
+for b in 0..lp.body.len(){
+if not lp.body[b]{
+continue
+}
+size+=f.blocks[b].insts.len()+1
+match f.blocks[b].term{
+some(t)=>{
+for s in sir.term_successors(t){
+if s>=lp.body.len()or(b!=h and not lp.body[s]){
+return-1
+}
+}
+if b!=h{
+for e in edges(t){
+if e.0==h{
+back.push(e.1)
+}
+}
+}
+}
+none=>{
+return-1
+}
+}
+}
+if back.is_empty(){
+return-1
+}
+// The comparison: the index (a parameter of the header) against a constant.
+var op=sir.SBin.Eq
+var iv=-1
+var bound=0
+match f.values[cond].def{
+DInst(IBin(o,a,b))=>{
+match f.values[a].def{
+DParam(pb,_)=>{
+if pb==h and is_cmp(o){
+match kint(f,b){
+some(k)=>{
+op=o
+iv=a
+bound=k
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+if iv<0 or not is_i64(f,iv){
+return-1
+}
+var ip=-1
+for i in 0..f.blocks[h].params.len(){
+if f.blocks[h].params[i]==iv{
+ip=i
+}
+}
+// The first value, from the block that enters the loop, and the step, from the jump back.
+var start=0
+match f.blocks[lp.pre].term{
+some(TJump(_,args))=>{
+match kint(f,args[ip]){
+some(k)=>start=k
+none=>{
+return-1
+}
+}
+}
+_=>{
+return-1
+}
+}
+var step=0
+for args in back{
+if args.len()!=f.blocks[h].params.len(){
+return-1
+}
+var mine=0
+match f.values[args[ip]].def{
+DInst(IBin(o,a,b))=>{
+if a==iv and(o==sir.SBin.Add or o==sir.SBin.Sub){
+match kint(f,b){
+some(k)=>mine=if o==sir.SBin.Add{k}else{-k}
+none=>{}
+}
+}
+}
+_=>{}
+}
+if mine==0 or(step!=0 and mine!=step){
+return-1
+}
+step=mine
+}
+if not compute_loop(f,lp)or not inner_loops_follow(f,lp,ls){
+return-1
+}
+var trips=0
+var x=start
+while trips<=UNROLL_TRIPS{
+var t=false
+if op==sir.SBin.Lt{
+t=x<bound
+}else if op==sir.SBin.Le{
+t=x<=bound
+}else if op==sir.SBin.Gt{
+t=x>bound
+}else if op==sir.SBin.Ge{
+t=x>=bound
+}else if op==sir.SBin.Ne{
+t=x!=bound
+}else{
+return-1
+}
+if t!=stay_true{
+break
+}
+trips+=1
+x+=step
+}
+if trips>UNROLL_TRIPS or trips*size>UNROLL_SIZE{
+return-1
+}
+trips
+}
+// Write loop `lp` out `trips` times.
+fn unroll_loop(mut f:sir.Func,lp:Loop,trips:Int){
+let h=lp.head
+let old=lp.body.len()
+let nb0=f.blocks.len()
+let nv0=f.values.len()
+var stay=0
+var other=0
+var sargs:List[Int]=[]
+var oargs:List[Int]=[]
+match f.blocks[h].term{
+some(TBranch(_,x,xa,y,ya))=>{
+if lp.body[x]{
+stay=x
+sargs=xa
+other=y
+oargs=ya
+}else{
+stay=y
+sargs=ya
+other=x
+oargs=xa
+}
+}
+_=>{}
+}
+var members:List[Int]=[h]
+for b in 0..old{
+if lp.body[b]and b!=h{
+members.push(b)
+}
+}
+// copy `c` of block `b` is `nb0+c*members.len()+k` where `b` is the k-th member (the last copy has the header only).
+var slot:List[Int]=[]
+for _b in 0..nb0{
+slot.push(-1)
+}
+for k in 0..members.len(){
+slot.set(members[k],k)
+}
+var maps:List[List[Int]]=[]
+for c in 0..trips+1{
+var m:List[Int]=[]
+for v in 0..nv0{
+m.push(v)
+}
+let first=if c==trips{1}else{members.len()}
+var made:List[Int]=[]
+for k in 0..first{
+made.push(f.new_block())
+}
+for k in 0..first{
+let ob=f.blocks[members[k]]
+let nb=made[k]
+for i in 0..ob.params.len(){
+let p=ob.params[i]
+let nv=f.values.len()
+f.values.push(sir.ValueData{ty:f.values[p].ty,def:sir.ValueDef.DParam(nb,i),at:f.values[p].at})
+f.blocks[nb].params.push(nv)
+m.set(p,nv)
+}
+for iv in ob.insts{
+let nv=f.values.len()
+f.values.push(sir.ValueData{ty:f.values[iv].ty,def:f.values[iv].def,at:f.values[iv].at})
+f.blocks[nb].insts.push(nv)
+m.set(iv,nv)
+}
+}
+maps.push(m)
+}
+let mlen=members.len()
+for c in 0..trips+1{
+let m=maps[c]
+let first=if c==trips{1}else{mlen}
+let base=nb0+c*mlen
+for k in 0..first{
+let nb=base+k
+for i in 0..f.blocks[nb].insts.len(){
+let nv=f.blocks[nb].insts[i]
+match f.values[nv].def{
+DInst(inst)=>f.values[nv].def=sir.ValueDef.DInst(remap_inst(inst,m))
+DParam(_,_)=>{}
+}
+}
+let ob=members[k]
+if ob==h{
+if c<trips{
+f.blocks[nb].term=some(sir.Term.TJump(base+slot[stay],remap_list(sargs,m)))
+}else{
+f.blocks[nb].term=some(sir.Term.TJump(other,remap_list(oargs,m)))
+}
+continue
+}
+match f.blocks[ob].term{
+some(t)=>{
+var new=t
+match t{
+TJump(tb,a)=>{
+if tb==h{
+new=sir.Term.TJump(nb0+(c+1)*mlen,remap_list(a,m))
+}else{
+new=sir.Term.TJump(base+slot[tb],remap_list(a,m))
+}
+}
+TBranch(cv,x,a,y,bb)=>{
+let tx=if x==h{nb0+(c+1)*mlen}else{base+slot[x]}
+let ty=if y==h{nb0+(c+1)*mlen}else{base+slot[y]}
+new=sir.Term.TBranch(m[cv],tx,remap_list(a,m),ty,remap_list(bb,m))
+}
+TSwitch(s,cs,d)=>{
+var out:List[(Int,Int)]=[]
+for cc in cs{
+out.push((cc.0,base+slot[cc.1]))
+}
+new=sir.Term.TSwitch(m[s],out,base+slot[d])
+}
+other=>new=remap_term(other,m)
+}
+f.blocks[nb].term=some(new)
+}
+none=>{}
+}
+}
+}
+// The block that entered the loop enters the first copy; what is used after the loop of the header's values is the last copy's.
+match f.blocks[lp.pre].term{
+some(TJump(_,a))=>f.blocks[lp.pre].term=some(sir.Term.TJump(nb0,a))
+_=>{}
+}
+var out:List[Int]=[]
+for v in 0..nv0{
+out.push(v)
+}
+let last=maps[trips]
+for p in f.blocks[h].params{
+out.set(p,last[p])
+}
+for iv in f.blocks[h].insts{
+out.set(iv,last[iv])
+}
+for b in 0..nb0{
+if b<old and lp.body[b]{
+continue
+}
+for i in 0..f.blocks[b].insts.len(){
+let v=f.blocks[b].insts[i]
+match f.values[v].def{
+DInst(inst)=>f.values[v].def=sir.ValueDef.DInst(remap_inst(inst,out))
+DParam(_,_)=>{}
+}
+}
+match f.blocks[b].term{
+some(t)=>f.blocks[b].term=some(remap_term(t,out))
+none=>{}
+}
+}
+}
+// Write out the loops of `f` that `unroll_trips` takes (the ones that share no block, inner loops first), while the function stays within
+// `UNROLL_FUNC` instructions.
+fn unroll(mut f:sir.Func)->Bool{
+let ls=find_loops(f)
+if ls.is_empty(){
+return false
+}
+var size=func_size(f)
+var touched:List[Bool]=[]
+for _b in 0..f.blocks.len(){
+touched.push(false)
+}
+var any=false
+for lp in ls{
+var clash=touched[lp.pre]
+for b in 0..touched.len(){
+if lp.body[b]and touched[b]{
+clash=true
+}
+}
+if clash{
+continue
+}
+let n=unroll_trips(f,lp,ls)
+if n<0{
+continue
+}
+var body=0
+for b in 0..lp.body.len(){
+if lp.body[b]{
+body+=f.blocks[b].insts.len()+1
+}
+}
+if n>1 and size+body*(n-1)>UNROLL_FUNC{
+continue
+}
+unroll_loop(mut f,lp,n)
+size+=body*n
+for b in 0..touched.len(){
+if lp.body[b]{
+touched.set(b,true)
+}
+}
+touched.set(lp.pre,true)
+any=true
+}
+if any{
+let _p=prune(mut f)
+}
+any
 }
 fn is_const(f:sir.Func,v:Int)->Bool{
 match const_of(f,v){

@@ -1,6 +1,6 @@
 //! Fusion of list pipelines (9.322, `opt.sq`, `fuse`): `xs.map(f).filter(g).sum()` and the like are one loop with no list between the stages, when
 //! the closures are arithmetic and their traps cannot be told apart by the order. None of it may be seen from the program, so every program in
-//! `tests/fusion/` prints the same on every back end, with the fusion on and off: `pipes.sq` (every consumer, floats, captures, shared
+//! `tests/fusion/` prints the same on every back end, with the fusion on and off: `unroll.sq` (loops of a constant number of passes, 9.324), `pipes.sq` (every consumer, floats, captures, shared
 //! intermediates, empty lists, chains in loops), `effects.sq` (closures that print or change a variable stay as written) and four programs that
 //! end in a trap (`trap_ovf_stage`, `trap_ovf_sum`: one text for the overflow of any stage, so the chain is fused; `trap_div_first`, `trap_any`:
 //! the order of the traps is seen, so the chain is not fused). The `.out` files were made by the interpreter without the optimizer (a trapping
@@ -13,13 +13,14 @@ fn lf(s: &str) -> String {
 }
 
 /// name, source, recorded output, how many chains the optimizer fuses in it
-const PROGRAMS: [(&str, &str, &str, usize); 6] = [
+const PROGRAMS: [(&str, &str, &str, usize); 7] = [
     ("pipes", include_str!("fusion/pipes.sq"), include_str!("fusion/pipes.out"), 17),
     ("effects", include_str!("fusion/effects.sq"), include_str!("fusion/effects.out"), 2),
     ("trap_ovf_stage", include_str!("fusion/trap_ovf_stage.sq"), include_str!("fusion/trap_ovf_stage.out"), 1),
     ("trap_ovf_sum", include_str!("fusion/trap_ovf_sum.sq"), include_str!("fusion/trap_ovf_sum.out"), 1),
     ("trap_div_first", include_str!("fusion/trap_div_first.sq"), include_str!("fusion/trap_div_first.out"), 0),
     ("trap_any", include_str!("fusion/trap_any.sq"), include_str!("fusion/trap_any.out"), 0),
+    ("unroll", include_str!("fusion/unroll.sq"), include_str!("fusion/unroll.out"), 0),
 ];
 
 /// What a run printed: stdout, then `trap: MESSAGE` when it ended with a trap.
@@ -53,7 +54,7 @@ fn the_recorded_output_is_what_the_interpreter_prints_without_the_optimizer() {
 #[test]
 fn the_interpreter_prints_the_same_with_the_optimizer_with_and_without_the_fusion() {
     for (name, src, want, _) in PROGRAMS {
-        for flags in [vec!["--opt=all"], vec!["--opt=all,nofuse"], vec!["--opt=all", "--always-copy"]] {
+        for flags in [vec!["--opt=all"], vec!["--opt=all,nofuse"], vec!["--opt=all,nounroll"], vec!["--opt=all", "--always-copy"]] {
             assert_eq!(interp(name, &lf(src), &flags), lf(want), "{name} {flags:?}");
         }
     }
@@ -81,7 +82,7 @@ fn native_matches(name: &str, src: &str, want: &str, flags: &[&str], threads: &[
 #[test]
 fn native_code_prints_the_same_with_the_fusion_on_and_off_and_without_the_optimizer() {
     for (name, src, want, _) in PROGRAMS {
-        for flags in [vec!["--check-leaks", "--verify"], vec!["--opt=all,nofuse", "--check-leaks"], vec!["--no-opt", "--check-leaks"]] {
+        for flags in [vec!["--check-leaks", "--verify"], vec!["--opt=all,nofuse", "--check-leaks"], vec!["--opt=all,nounroll", "--check-leaks"], vec!["--no-opt", "--check-leaks"]] {
             native_matches(name, src, want, &flags, &["1"]);
         }
     }
