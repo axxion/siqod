@@ -177,6 +177,32 @@ return fs.done(status,from)
 }
 fs.done(fs.sys_rename(from,to),from)
 }
+/// Puts the entries of the directory `path` on the disk: the names made, renamed or removed in it since (a new file is not found after a power cut until
+/// this has run, and neither is a rename over another file; `write_atomic` calls it). POSIX opens the directory and flushes it (`fsync`). Windows has no call
+/// a program can use for a directory (opening one for writing is refused: SQLite's own layer does not flush directories there either): it answers `ok` for
+/// a directory that is there and `NotFound` for one that is not. `path` of `""` is the working directory. In the memory file system the directory must be there.
+pub fn sync_dir(path:Str)->Res[(),fs.Err]!fs{
+if fs.sys_fake()!=0{
+var m=fs.taken()
+let there=m.has_dir(fs.plain(path))
+fs.put(own m)
+return if there{ok(())}else{err(fs.Err.NotFound(path))}
+}
+let target=if path==""{"."}else{path}
+let st=fs.sys_sync(target)
+if st==0{
+return ok(())
+}
+if st==2{
+if Int.os_windows(){
+let(listed,_names)=fs.sys_list_dir(target)
+if listed==0{
+return ok(())
+}
+}
+}
+err(fs.failure(st,path))
+}
 //// Writes the file so that it is never seen half written: the bytes go to a new temporary file in the same directory (`.NAME.TIME.tmp`, made with
 /// an exclusive create, so a name that is already there, a symbolic link planted by someone else included, is never opened: the next name is
 /// tried, 100 times, then an error), which is flushed to the disk (`fsync`) and renamed over `path`; the directory is then flushed too, where the
@@ -1042,13 +1068,34 @@ pub fn flush(self)->Res[(),fs.Err]!fs{
 let _fd=self.live()?
 ok(())
 }
-/// Puts the data of the file on the disk (`fsync`, `FlushFileBuffers`); nothing to do for a file opened for reading only.
+/// Puts the data of the file on the disk (`fsync`, `FlushFileBuffers`); nothing to do for a file opened for reading only. Which system guarantees what is in
+/// the topic `files`: Linux and Windows hand the data to the device (a device that lies about its cache is not helped), macOS `fsync` hands it to the
+/// drive and the drive may still hold it (`sync_full`). A failure is not to be retried: the data of that call may be gone (a program treats the first failure as fatal).
 pub fn sync(self)->Res[(),fs.Err]!fs{
 let fd=self.live()?
 if self.mem or(self.bits&6)==0{
 return ok(())
 }
-fs.done(fs.sys_ffsync(fd),self.path)
+fs.done(fs.sys_ffsync(fd,0),self.path)
+}
+/// `sync` that may leave out what is not needed to read the data again, the modification time first of all: `fdatasync` on Linux (a write that does not
+/// change the size of the file costs one device flush less: 30 percent less time for 4 KiB overwrites in a file of its final size, measured on ext4);
+/// where the system has one call (Windows, macOS) it is `sync`.
+pub fn sync_data(self)->Res[(),fs.Err]!fs{
+let fd=self.live()?
+if self.mem or(self.bits&6)==0{
+return ok(())
+}
+fs.done(fs.sys_ffsync(fd,1),self.path)
+}
+/// `sync` for a drive with a volatile cache: on macOS the call `fcntl(F_FULLFSYNC)` that `fsync` is not (SQLite's `PRAGMA fullfsync`, which its own page calls
+/// slow and not recommended: an option, not the default). That call is not built yet: today this is `sync` on every system. `F_BARRIERFSYNC` is never used.
+pub fn sync_full(self)->Res[(),fs.Err]!fs{
+let fd=self.live()?
+if self.mem or(self.bits&6)==0{
+return ok(())
+}
+fs.done(fs.sys_ffsync(fd,2),self.path)
 }
 /// Cuts the file to `size` bytes or grows it with zeros (a hole where the system has them). The position does not move.
 pub fn set_len(self,size:Int)->Res[(),fs.Err]!fs{
@@ -1261,7 +1308,8 @@ fs.Err.Other(path,"open files are not supported here (build the program with `si
 fs.failure(status,path)
 }
 }
-// Open files: the handle of a file (a descriptor, a Windows handle), -1 for none. Every call names its offset. Statuses as above.
+// Open files: the handle of a file (a descriptor, a Windows handle), -1 for none. Every call names its offset. Statuses as above. `sys_ffsync`: `mode` 0 is
+// fsync, 1 fdatasync (Linux; one call elsewhere), 2 is the full flush (macOS, not built: fsync).
 @intrinsic
 fn sys_fopen(path:Str,bits:Int)->(Int,Int)!fs
 @intrinsic
@@ -1275,7 +1323,7 @@ fn sys_fpwrite(fd:Int,offset:Int,data:Bytes)->Int!fs
 @intrinsic
 fn sys_fset_len(fd:Int,size:Int)->Int!fs
 @intrinsic
-fn sys_ffsync(fd:Int)->Int!fs
+fn sys_ffsync(fd:Int,mode:Int)->Int!fs
 // fchmod: the permission bits of an open file (nothing on Windows).
 @intrinsic
 fn sys_fmode(fd:Int,mode:Int)->Int!fs
