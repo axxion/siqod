@@ -1,4 +1,4 @@
-# Topic: vulkan4 (writing a range of a buffer, culling on the card, indirect draws)
+# Topic: vulkan4 (writing a range of a buffer, culling on the card, indirect draws and dispatches)
 
 More of `std.vulkan` (`siq topic vulkan`, `vulkan2`): update part of a device-local buffer without sending all of it, and draw with a count the card wrote. `examples/vulkan_cull`, `compiler/tests/vulkan/src/ranges.sq` and `cull.sq` (the card against `gpu.soft`).
 
@@ -26,6 +26,10 @@ A draw command is `VkDrawIndirectCommand`: vertex count, instance count (and two
 - `d.destroy_indirect(ind)` frees its buffer and bind group; `close` destroys the clamping pipeline.
 - `gpu.soft`: `pass.draw_indirect(args, offset, max_count, max_instances)` and `draw_indexed_indirect` (`GPU120`: no `STORAGE`, a bad offset, too few bytes); the words are read when the pass runs (not when it is recorded) and clamped the same, and the vertex buffers are checked against the caps.
 
+## Indirect dispatches
+
+`d.create_indirect_dispatch(args, offset, max_x, max_y, max_z) -> Res[vulkan.IndirectDispatch, gpu.Err]` (`args` has `gpu.STORAGE`, `offset` a multiple of 4 with 12 bytes inside, the caps 0 to 65,535, else `VK094`) and `d.compute_indirect(items)` / `compute_indirect_labelled(spans)` with items `(vulkan.Dispatch, Opt[IndirectDispatch])` (the `x`, `y`, `z` of an indirect item are not used). The three words are the workgroup counts of `VkDispatchIndirectCommand`; **just before the dispatch** the card clamps each (read as an unsigned number: 2^31 and more are above) to its cap with a one-invocation dispatch (`vulkan.dispatch_clamp_spirv()`) into the item's own buffer, so the dispatch that wrote the counts may come earlier in the same call and a wrong count runs at most the caps, never a device loss. `args` is not changed. `d.destroy_indirect_dispatch(i)`. `gpu.soft`: `pass.dispatch_indirect(args, offset, max_x, max_y, max_z)`, the words read when the dispatch runs (after the writes of the dispatches before it); `GPU120` (no `STORAGE`, a bad offset, too few bytes), `GPU095` (a cap outside 0 to 65,535). Tests: `tests/vulkan/src/dind.sq` (8 cases, equal to the words worked out by hand, the same as `tests/gpu/src/dind.sq` on `gpu.soft`). **Open**: `vkCmdDrawIndirectCount` and several draws in one command (`multiDrawIndirect`) for a list of meshlets: the commands would be clamped one by one, each with its own `first` fields bounded against the buffers (and `drawIndirectFirstInstance` enabled), and the count word zeroes the commands past it; not built.
+
 ## Culling with an atomic counter
 
 ```text
@@ -48,4 +52,4 @@ Touch the counter by atomics only (a plain write and an atomic on one word race)
 
 ## Errors
 
-`VK089` overlapping background write, `VK090` range, `VK091` usage bits, `VK092` overlapping copy, `VK094` `create_indirect`, `VK095` indexedness, `GPU120` `draw_indirect` on `gpu.soft`.
+`VK089` overlapping background write, `VK090` range, `VK091` usage bits, `VK092` overlapping copy, `VK094` `create_indirect` and `create_indirect_dispatch`, `VK095` indexedness, `GPU120` `draw_indirect` and `dispatch_indirect` on `gpu.soft`, `VK096` anisotropy (`siq topic shader2`).

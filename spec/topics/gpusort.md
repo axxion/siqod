@@ -53,6 +53,6 @@ The tile's rank loop is quadratic in the tile (256 by 256 in workgroup memory): 
 
 ## Notes
 
-- The stages are in a library module (`std.gpusort`): the compiler gives such a module the `NAME_soft` adapters of its typed stages like a program's own (`siq topic compute`). On `gpu.soft` a stage without workgroup memory (`scan_add`) goes in a typed pipeline (`create_typed_compute_pipeline`), the others in workgroup pipelines (`scan_add` in a workgroup pipeline sorted wrongly from two tiles on, on `gpu.soft` only; the cause is open).
+- The stages are in a library module (`std.gpusort`): the compiler gives such a module the `NAME_soft` adapters of its typed stages like a program's own (`siq topic compute`). On `gpu.soft` a stage without workgroup memory (`scan_add`) goes in a typed pipeline (`create_typed_compute_pipeline`), the others in workgroup pipelines (a stage without workgroup memory also runs in a workgroup pipeline: that pipeline calls the adapter once for a workgroup, and the adapter then runs the invocations of the workgroup one after the other).
 - Workgroups are 256 invocations (the limit of `gpu.soft`; Vulkan guarantees 128, every desktop card gives 1,024). The modules use `Storage[Int]` words: a key above 2^31 is a negative `Int` on a device, and `>>` and `& 255` give the digit either way.
 - Not done: keys of 64 bits, a sort by a float or a signed key (flip the sign bit, or all bits of a negative float, into the key first), and a radix of 4 bits for a smaller table.

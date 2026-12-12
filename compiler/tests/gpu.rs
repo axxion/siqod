@@ -71,6 +71,27 @@ fn workgroup_memory_and_the_barrier_run_in_lockstep_on_the_soft_device() {
     run_tests("src/shared_tests.sq", "gpu-shared");
 }
 
+/// 9.440: a typed stage without workgroup memory writes the same words in a typed pipeline and in a workgroup pipeline (a workgroup of 4 by 2 by 2, a dispatch of 2 by 2), the ones worked out by hand
+/// (`src/wg2d.sq`); `gpusort_tests.sq` has the radix sort's `scan_add` in a workgroup pipeline, where it sorted wrongly from two tiles on.
+#[test]
+fn a_stage_without_workgroup_memory_runs_in_a_workgroup_pipeline_too() {
+    run_tests("src/wg2d_tests.sq", "gpu-wg2d");
+}
+
+/// 9.441 (C47): `dispatch_indirect` on `gpu.soft`: the workgroup counts are the words of a buffer read when the dispatch runs (after the dispatch before it in the pass wrote them), clamped to the caps, and the
+/// refusals (`src/dind.sq`; `tests/vulkan/src/dind.sq` runs the same on a card).
+#[test]
+fn an_indirect_dispatch_reads_its_counts_when_it_runs_and_clamps_them_on_the_soft_device() {
+    run_tests("src/dind_tests.sq", "gpu-dind");
+}
+
+/// 9.442 (C49): anisotropic filtering on `gpu.soft` (`create_sampler_aniso`): the specification's rule worked out from `sample_level` lookups (the number of lookups, the level of detail, the positions, both axes), the
+/// sampler's cap, round footprints and given levels unchanged, the refusals (`src/aniso_tests.sq`).
+#[test]
+fn an_anisotropic_sampler_averages_the_lookups_along_the_long_axis_on_the_soft_device() {
+    run_tests("src/aniso_tests.sq", "gpu-aniso");
+}
+
 #[test]
 fn blending_sampling_formats_and_targets_obey_their_rules() {
     run_tests("src/soft3_tests.sq", "gpu-soft3");

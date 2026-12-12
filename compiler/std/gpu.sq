@@ -817,6 +817,8 @@ pub struct Sampler{
 pub id:Int
 pub dev:Int
 pub desc:gpu.SamplerDesc
+/// The anisotropy of a sampler made by `create_sampler_aniso` (1 to 16; 1: none).
+pub aniso:Int
 }
 /// What a bind group binds at a binding.
 pub enum Resource{
@@ -1356,7 +1358,7 @@ priv data:Shared[List[Int]]
 // ---- the shader's view of its bind groups ----
 enum Bound{
 TextureB(Buf[F32],Int,Int,gpu.Format,List[Buf[F32]])
-SamplerB(gpu.SamplerDesc)
+SamplerB(gpu.SamplerDesc,Int)
 // The layers of a texture array, each a `TextureB`.
 ArrayB(List[gpu.Bound])
 Unbound
@@ -1477,7 +1479,16 @@ let s0=subs[0]
 ok(gpu.Texture{id:self.next_id(),dev:self.id,width:width,height:height,format:format,usage:usage,label:label,mips:levels,layers:layers,array:true,data:s0.data,lv:s0.lv,alive:Shared.new(true),blk:s0.blk,sub:subs})
 }
 pub fn create_sampler(self,desc:gpu.SamplerDesc)->Res[gpu.Sampler,gpu.Err]!gpu{
-ok(gpu.Sampler{id:self.next_id(),dev:self.id,desc:desc})
+ok(gpu.Sampler{id:self.next_id(),dev:self.id,desc:desc,aniso:1})
+}
+/// `create_sampler` with anisotropic filtering (C49): up to `max_aniso` (1 to 16, else `GPU121`; 1 is `create_sampler`) texels along the long axis of the footprint of a pixel are averaged, each looked up as the sampler's other fields
+/// say, at the level of detail the short axis picks. It applies to `b.sample_grad` (the footprint is the one the gradients give) and not to `sample_level` or `sample` (a level of detail given). It is a field of its own
+/// beside `SamplerDesc` so that a `SamplerDesc` written out in full stays valid. `siq topic aniso`.
+pub fn create_sampler_aniso(self,desc:gpu.SamplerDesc,max_aniso:Int)->Res[gpu.Sampler,gpu.Err]!gpu{
+if max_aniso<1 or max_aniso>16{
+return err(gpu.fail("GPU121","create_sampler_aniso: the anisotropy {max_aniso} must be 1 to 16"))
+}
+ok(gpu.Sampler{id:self.next_id(),dev:self.id,desc:desc,aniso:max_aniso})
 }
 /// A set of `count` timestamp slots (1 to 64).
 pub fn create_query_set(self,count:Int)->Res[gpu.QuerySet,gpu.Err]!gpu{
@@ -1660,7 +1671,7 @@ err(e)=>err(e)
 }
 }
 /// A compute pipeline whose stage shares memory in its workgroup (`@workgroup(n) tile: gpu.Workgroup[T]` and `tile.barrier()`): its adapter (`NAME_soft`, written by the compiler) runs the
-/// invocations of one workgroup in lockstep, and the pipeline calls it once for each workgroup (`local_id` is 0 in what it gets; `global_id` and `workgroup_id` are the workgroup's).
+/// invocations of one workgroup in lockstep, and the pipeline calls it once for each workgroup (`local_id` is (-1, -1, -1) in what it gets; `global_id` and `workgroup_id` are the workgroup's). A stage without workgroup memory runs in either kind of pipeline: given here, its adapter runs the invocations of the workgroup one after the other.
 pub fn create_workgroup_compute_pipeline(self,d:gpu.WorkgroupComputeDesc)->Res[gpu.ComputePipeline,gpu.Err]!gpu{
 let base=gpu.ComputePipelineDesc{label:d.label,shader:|i,b|[],workgroup:d.workgroup,layouts:d.layouts}
 match self.create_compute_pipeline(base){
@@ -1786,6 +1797,8 @@ pub groups:List[(Int,gpu.BindGroup)]
 pub x:Int
 pub y:Int
 pub z:Int
+/// An indirect dispatch (`dispatch_indirect`): the buffer and the byte offset of its three words; `x`, `y` and `z` are then the caps, and `gpu.soft` reads the words when the dispatch runs.
+pub ind:Opt[(gpu.Buffer,Int)]
 }
 enum Cmd{
 Pass(gpu.PassRec)
@@ -2305,8 +2318,45 @@ self.fail(gpu.fail("GPU097","dispatch: pipeline `{p.desc.label}` has bind group 
 return
 }
 }
-self.dispatches.push(gpu.DispatchRec{pipeline:p,groups:self.groups,x:x,y:y,z:z})
+self.dispatches.push(gpu.DispatchRec{pipeline:p,groups:self.groups,x:x,y:y,z:z,ind:none})
 }
+}
+}
+/// A dispatch whose workgroup counts a shader wrote (C47): the words at `offset` of `args` (a buffer with `STORAGE`; `offset` a multiple of 4, 12 bytes from it inside the buffer) are the counts along x, y and z, as
+/// `VkDispatchIndirectCommand`. They are read when the dispatch runs (after the dispatches before it in the pass have written their words), as unsigned numbers, and each is clamped to its cap `max_x`, `max_y`, `max_z` (0 to 65535):
+/// a count a shader got wrong runs at most the caps. The same on a device (`vulkan.IndirectDispatch`).
+pub fn dispatch_indirect(mut self,args:gpu.Buffer,offset:Int,max_x:Int,max_y:Int,max_z:Int){
+if self.failed.is_some(){
+return
+}
+if args.dev!=self.dev.id{
+self.fail(gpu.fail("GPU010","dispatch_indirect: buffer `{args.label}` belongs to another device"))
+return
+}
+if not args.alive.get(){
+self.fail(gpu.dead(args.label,"buffer"))
+return
+}
+if(args.usage&gpu.STORAGE)==0{
+self.fail(gpu.fail("GPU120","dispatch_indirect: buffer `{args.label}` lacks STORAGE; the counts are written by a shader into a `gpu.Storage` buffer"))
+return
+}
+if offset<0 or offset%4!=0 or offset+12>args.size{
+self.fail(gpu.fail("GPU120","dispatch_indirect: offset {offset} must be a multiple of 4 and leave 12 bytes in the {args.size} bytes of `{args.label}`"))
+return
+}
+if max_x<0 or max_y<0 or max_z<0 or max_x>65535 or max_y>65535 or max_z>65535{
+self.fail(gpu.fail("GPU095","dispatch_indirect: the caps {max_x}, {max_y}, {max_z} must each be 0 to 65535"))
+return
+}
+self.dispatch(max_x,max_y,max_z)
+if self.failed.is_none(){
+var ds=self.dispatches
+let last=ds.len()-1
+var r=ds[last]
+r.ind=some((args,offset))
+ds[last]=r
+self.dispatches=ds
 }
 }
 }
@@ -2843,7 +2893,7 @@ gpu.sample_one(lv[k-1],gpu.level_size(w,k),gpu.level_size(h,k),nch,s,uv,linear)
 // The sampling of the texture `t` with the sampler `sm` at `uv` and the level of detail `lod` (`Binds.sample_level`).
 fn lookup(t:gpu.Bound,sm:gpu.Bound,uv:gpu.Vec2,lod:F32)->gpu.Vec4{
 match(t,sm){
-(TextureB(d,w,h,f,lv),SamplerB(s))=>{
+(TextureB(d,w,h,f,lv),SamplerB(s,_))=>{
 let nch=gpu.channels(f)
 let maxl=lv.len()
 var l=lod
@@ -3023,7 +3073,7 @@ ms.push(gpu.solo_texture(t))
 }
 es.push(gpu.Bound.ArrayB(ms))
 }
-SamplerB(sd)=>es.push(gpu.Bound.SamplerB(gpu.SamplerDesc{address_u:sd.address_u,address_v:sd.address_v,mag:sd.mag,min:sd.min,mip:sd.mip,lod_min:sd.lod_min,lod_max:sd.lod_max,compare:sd.compare,label:sd.label}))
+SamplerB(sd,an)=>es.push(gpu.Bound.SamplerB(gpu.SamplerDesc{address_u:sd.address_u,address_v:sd.address_v,mag:sd.mag,min:sd.min,mip:sd.mip,lod_min:sd.lod_min,lod_max:sd.lod_max,compare:sd.compare,label:sd.label},an))
 Unbound=>es.push(gpu.Bound.Unbound)
 }
 }
@@ -3094,7 +3144,38 @@ let by=ddy.y*fh
 let rx=((ax*ax)+(ay*ay)).sqrt()
 let ry=((bx*bx)+(by*by)).sqrt()
 let rho=if rx>ry{rx}else{ry}
-self.sample_level(group,tex,smp,uv,gpu.log2_approx(rho))
+var an=1
+match self.find(group,smp){
+SamplerB(_,k)=>an=k
+_=>{}
+}
+let rmin=if rx>ry{ry}else{rx}
+if an<=1 or not(rho>0.0)or(rmin==rho){
+return self.sample_level(group,tex,smp,uv,gpu.log2_approx(rho))
+}
+// Anisotropic filtering (the rule of the Vulkan specification): `n` = the ratio of the long to the short axis rounded up, at most the sampler's; the level of detail is that of the long axis cut `n` times; `n` lookups at
+// `uv + major * (i / (n + 1) - 1/2)` for i = 1 to n are averaged with equal weights.
+var n=an
+if rmin>0.0{
+let q=rho/rmin
+var c=gpu.ftoi(q.ceil())
+if c<1{
+c=1
+}
+if c<n{
+n=c
+}
+}
+let nf=n.to[F32]()
+let lod=gpu.log2_approx(rho/nf)
+let major=if rx>ry{ddx}else{ddy}
+var acc=gpu.Vec4{x:0.0,y:0.0,z:0.0,w:0.0}
+for i in 1..n+1{
+let t=i.to[F32]()/(nf+1.0)-0.5
+let p=gpu.Vec2{x:uv.x+major.x*t,y:uv.y+major.y*t}
+acc=acc+self.sample_level(group,tex,smp,p,lod)
+}
+acc*(1.0/nf)
 }
 _=>gpu.Vec4{x:0.0,y:0.0,z:0.0,w:0.0}
 }
@@ -3103,7 +3184,7 @@ _=>gpu.Vec4{x:0.0,y:0.0,z:0.0,w:0.0}
 /// a linear sampler compares the 2 by 2 texels around `uv` and filters the results (a percentage-closer filter).
 pub fn sample_compare(self,group:Int,tex:Int,smp:Int,uv:gpu.Vec2,reference:F32)->F32{
 match(self.find(group,tex),self.find(group,smp)){
-(TextureB(d,w,h,_,_),SamplerB(s))=>{
+(TextureB(d,w,h,_,_),SamplerB(s,_))=>{
 let c=match s.compare{
 some(c)=>c
 none=>gpu.Compare.Always
@@ -3213,7 +3294,7 @@ ls.push(gpu.Bound.TextureB(s.data.get(),s.width,s.height,s.format,s.lv.get()))
 es[at]=gpu.Bound.ArrayB(ls)
 }
 Samp(s)=>{
-es[at]=gpu.Bound.SamplerB(s.desc)
+es[at]=gpu.Bound.SamplerB(s.desc,s.aniso)
 }
 }
 }
@@ -5083,8 +5164,29 @@ none=>{}
 let add=verts+frags
 dev.ticks.update(|t|t+add)
 }
+// The words of an indirect dispatch as it runs: the workgroup counts, each an unsigned 32-bit number clamped to the cap the dispatch was recorded with.
+fn resolve_dispatch(d:gpu.DispatchRec)->gpu.DispatchRec{
+match d.ind{
+none=>d
+some(a)=>{
+let b=a.0.data.get()
+let o=a.1
+var w:List[Int]=[]
+for k in 0..3{
+w.push(b[o+k*4].to[Int]()|(b[o+k*4+1].to[Int]()<<8)|(b[o+k*4+2].to[Int]()<<16)|(b[o+k*4+3].to[Int]()<<24))
+}
+var e=d
+e.x=if w[0]>d.x{d.x}else{w[0]}
+e.y=if w[1]>d.y{d.y}else{w[1]}
+e.z=if w[2]>d.z{d.z}else{w[2]}
+e.ind=none
+e
+}
+}
+}
 fn exec_compute(ds:List[gpu.DispatchRec]){
-for d in ds{
+for d0 in ds{
+let d=gpu.resolve_dispatch(d0)
 let binds=gpu.binds_of(d.groups)
 let lw=d.pipeline.desc.workgroup
 var stores:List[gpu.Store]=[]
@@ -5095,7 +5197,7 @@ some(f)=>{
 for wz in 0..d.z{
 for wy in 0..d.y{
 for wx in 0..d.x{
-let first=gpu.ComputeIn{global_id:(wx*lw.0,wy*lw.1,wz*lw.2),local_id:(0,0,0),workgroup_id:(wx,wy,wz)}
+let first=gpu.ComputeIn{global_id:(wx*lw.0,wy*lw.1,wz*lw.2),local_id:(-1,-1,-1),workgroup_id:(wx,wy,wz)}
 for q in f(first,binds){
 pokes.push(q)
 }

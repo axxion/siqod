@@ -60,6 +60,10 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
         // 5.9g2d2: a 32-bit float texture is not filterable: its bind group gets a nearest twin of a filtering sampler (`float group ok`: the twin made, none for a nearest sampler, `VK055` for a group that mixes
         // a float texture with a texture of another kind and a linear sampler), and the scene `float_nearest` draws the same blocks as `gpu.soft` through linear samplers.
         assert!(out.lines().any(|l| l == "float group ok"), "float group missing: {out}");
+        // C49: anisotropic filtering (`create_sampler_aniso`, scene `mip_aniso`): stripes one texel high on a flat quad whose footprint is 2 texels by 1; the anisotropic half differs from the isotropic one on both devices, and the
+        // card's picture is nearer `gpu.soft`'s anisotropic one (the specification's rule) than its isotropic one (on the GTX 1050 Ti it equals it to the bit); the refusals `VK096`.
+        assert!(out.lines().any(|l| l.starts_with("aniso 8 on a flat quad ")), "aniso line missing: {out}");
+        assert!(out.lines().any(|l| l == "aniso ok"), "aniso missing: {out}");
         // C45: GPU timings by label (`timing.sq`): off records no timestamp command (0 commands, empty lists), the hook of a queue without timestamps gives empty lists and records nothing, and on the labels
         // round-trip (A A B A C gives A, B, C; eight timestamp commands for four spans) for `render` and `compute`.
         assert!(out.lines().any(|l| l == "timing off: 3 passes recorded 0 timestamp commands, timings 0"), "timing off missing: {out}");
@@ -119,6 +123,10 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
         assert!(out.lines().any(|l| l.starts_with("cull clamps: 8 cases ")), "cull clamps missing: {out}");
         assert!(out.lines().any(|l| l.starts_with("cull 2M: 2000000 instances, 199712 visible (9 percent), counter on the card 199712;") && l.ends_with("0 bytes differ from the plain draw of the CPU's list")), "cull 2M missing: {out}");
         assert!(out.lines().any(|l| l == "cull ok"), "cull missing: {out}");
+        // C47: an indirect dispatch (`dind.sq`): the workgroup counts written by the host or by a dispatch of the same call, clamped to the caps (2^31, 2^32 - 1, one axis), used twice in a call, the refusals, the library's
+        // clamping module equal to the one `siq shader` makes of `clampsrc.sq`; the words are the ones `tests/gpu/src/dind.sq` works out by hand on `gpu.soft`.
+        assert!(out.lines().any(|l| l.starts_with("dind: 8 cases ")), "dind cases missing: {out}");
+        assert!(out.lines().any(|l| l == "dind ok"), "dind missing: {out}");
         // C37: patterned bytes written to and read from images and buffers come back exact at awkward sizes, an image never written reads as zeros, and 2 MiB each way takes milliseconds (`transfer.sq`).
         assert!(out.lines().any(|l| l.starts_with("transfer 960x540 (2073600 bytes), best of 8: write_image ")), "transfer timing missing: {out}");
         assert!(out.lines().any(|l| l == "transfer ok"), "transfer missing: {out}");
