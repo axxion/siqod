@@ -1,0 +1,388 @@
+// The campaigns of the table writer (9.236).
+//   writercamp model FIRST COUNT OPS [WMUT [PMUT [EXPORTDIR EVERY]]]
+//       COUNT seeds, each a new database on a memory disk, OPS inserts in transactions of 1 to 8 (rowids given and not, payloads at every edge of the page, a free list on one seed
+//       of three, the lock-byte page moved to page 20 on one of seven): after each commit the rows just written are found by `lookup` through a FileDb, every 100th commit and at the
+//       end a full scan equals the model, the free list is as long as the header says, the lock page is empty. EXPORTDIR: every EVERY-th commit of the first seeds is written there.
+//   writercamp crash FIRST COUNT [WMUT [PMUT]]
+//       COUNT seeds, each a plan of 1 to 5 transactions of 1 to 10 inserts on a disk that loses power; cut at every sync boundary and at 50 random places, after a restart the file is,
+//       byte for byte, the file after the last transaction that finished before the cut or the one after it.
+//   Each prints one line. WMUT is a fault of the writer, PMUT one of the pager's commit (0: none).
+use std.fs
+use std.sqlite
+use std.env
+use std.io
+use std.sim
+use pkg.wlib
+
+fn read_all(path:Str)->Bytes!fs{
+let f=fs.open(path).unwrap()
+let n=f.len().unwrap()
+let b=f.read_exact_at(0,n).unwrap()
+f.close().unwrap()
+b
+}
+fn arg_int(args:List[Str],i:Int,dflt:Int)->Int{
+if i>=args.len(){
+return dflt
+}
+match args[i].parse_int(){
+some(n)=>n
+none=>dflt
+}
+}
+fn model_row(id:Int,op:wlib.Op)->List[sqlite.Value]{
+[sqlite.Value.Int(id),op.a,op.b]
+}
+// Whether what a FileDb reads of the table equals the model.
+fn scan_equals(path:Str,model:Map[Int,List[sqlite.Value]])->Str!fs{
+var f=match sqlite.open_file_with(path,256){
+ok(x)=>x
+err(e)=>return "cannot open: {e}"
+}
+let rows=match f.scan_with_rowid("t"){
+ok(r)=>r
+err(e)=>return "scan: {e}"
+}
+let _c=f.close()
+let keys=model.keys().sorted()
+if rows.len()!=keys.len(){
+return "the table has {rows.len()} rows, the model {keys.len()}"
+}
+for i in 0..keys.len(){
+if rows[i].0!=keys[i]or wlib.row_text(rows[i].1)!=wlib.row_text(model.get(keys[i]).unwrap()){
+return "row {keys[i]} differs"
+}
+}
+""
+}
+struct ModelResult{
+commits:Int
+failure:Str
+exported:Int
+}
+fn run_model(seed:Int,ops:Int,wmut:Int,pmut:Int,exportdir:Str,every:Int)->ModelResult!fs{
+let sizes=[512,1024,4096,65536]
+let ps=sizes[seed%4]
+let lockmoved=seed%7==3
+var r=wlib.Rng{s:seed*7919+104729}
+let _w=r.next()
+let nfree=if seed%3==1{if ps==65536{4}else if lockmoved{12}else{150}}else{0}
+let disk=fs.memory()
+var failure=""
+var commits=0
+var snaps:List[(Int,Bytes)]=[]
+with fs=disk{
+var p=wlib.make_db_free("w.db",ps,512,nfree).unwrap().with_writer_mutant(wmut).with_mutant(pmut)
+if lockmoved{
+p=p.with_pending_byte(19*ps+5)
+}
+var model:Map[Int,List[sqlite.Value]]=Map.new()
+var i=0
+while i<ops and failure==""{
+let nb=1+r.below(8)
+p.begin().unwrap()
+var ids:List[Int]=[]
+for _k in 0..nb{
+if i>=ops{
+break
+}
+let op=wlib.gen_op(mut r,ps,ops*3,ps<=4096,false)
+i+=1
+match p.insert_record(2,op.rowid,[sqlite.Value.Null,op.a,op.b]){
+ok(id)=>{
+model.insert(id,model_row(id,op))
+ids.push(id)
+}
+err(e)=>{
+match e{
+Constraint(_)=>{
+if not(op.rowid.is_some()and model.contains(op.rowid.unwrap_or(0))){
+failure="insert {i}: a refusal that is not a rowid in use"
+}
+}
+_=>{
+failure="insert {i}: {e}"
+}
+}
+}
+}
+}
+if failure!=""{
+break
+}
+match p.commit(){
+ok(_)=>{}
+err(e)=>{
+failure="commit: {e}"
+break
+}
+}
+commits+=1
+// the rows just written, through a FileDb
+var f=match sqlite.open_file_with("w.db",64){
+ok(x)=>x
+err(e)=>{
+failure="after commit {commits}: cannot open: {e}"
+break
+}
+}
+for id in ids{
+match f.lookup("t",id){
+ok(row)=>{
+match row{
+some(got)=>{
+if wlib.row_text(got)!=wlib.row_text(model.get(id).unwrap()){
+failure="after commit {commits}: row {id} is not what was written"
+}
+}
+none=>{
+failure="after commit {commits}: row {id} is not found"
+}
+}
+}
+err(e)=>{
+failure="after commit {commits}: lookup {id}: {e}"
+}
+}
+if failure!=""{
+break
+}
+}
+let _c=f.close()
+if failure==""and commits%100==0{
+failure=scan_equals("w.db",model)
+if failure!=""{
+failure="after commit {commits}: {failure}"
+}
+}
+if exportdir!=""and every>0 and commits%every==0{
+snaps.push((commits,read_all("w.db")))
+}
+}
+if failure==""{
+failure=scan_equals("w.db",model)
+if failure!=""{
+failure="at the end: {failure}"
+}
+}
+let bytes=read_all("w.db")
+if failure==""and nfree>0{
+let listed=wlib.free_listed(bytes,ps)
+let said=wlib.be32(bytes,36)
+if listed!=said{
+failure="the header says {said} free pages, the list has {listed}"
+}
+}
+if failure==""and lockmoved and bytes.len()>=20*ps{
+if not bytes.slice(19*ps,20*ps).to_list().all(|b|b==0){
+failure="the lock-byte page (20) was written"
+}
+}
+if failure==""and bytes.len()%ps!=0{
+failure="the file is not a whole number of pages"
+}
+if failure==""{
+snaps.push((0,bytes))
+}
+}
+var exported=0
+if exportdir!=""{
+for(c,b)in snaps{
+let path="{exportdir}/s{seed}-c{c}.db"
+fs.write_bytes(path,b).unwrap()
+exported+=1
+}
+}
+ModelResult{commits:commits,failure:failure,exported:exported}
+}
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+fn same(a:List[Bytes],b:List[Bytes])->Bool{
+if a.len()!=b.len(){
+return false
+}
+for i in 0..a.len(){
+if a[i].to_list()!=b[i].to_list(){
+return false
+}
+}
+true
+}
+// What the disk holds after a restart: the pages after the database was opened (a hot journal rolled back), or why not.
+fn restart(ps:Int)->Res[List[Bytes],Str]!fs{
+var p=match sqlite.pager_open("t.db",ps){
+ok(p)=>p
+err(e)=>return err("open: {e.text()}")
+}
+var out:List[Bytes]=[]
+for i in 1..p.page_count()+1{
+match p.read_page(i){
+ok(b)=>out.push(b)
+err(e)=>return err("read: {e.text()}")
+}
+}
+if fs.exists("t.db-journal"){
+return err("the journal is still there after open")
+}
+let _c=p.close()
+ok(out)
+}
+fn pages_of(file:Bytes,ps:Int)->List[Bytes]{
+var out:List[Bytes]=[]
+for i in 0..file.len()/ps{
+out.push(file.slice(i*ps,(i+1)*ps))
+}
+out
+}
+struct CrashResult{
+cuts:Int
+failures:Int
+first:Str
+}
+fn run_crash(seed:Int,wmut:Int,pmut:Int)->CrashResult!fs{
+var r=wlib.Rng{s:seed*104729+7}
+let _w=r.next()
+let ps=if r.below(2)==0{512}else{4096}
+let sector=if seed%4==0{4096}else{512}
+let nfree=if seed%3==0{12}else{0}
+let ntx=1+r.below(5)
+let disk=fs.memory().with_power_loss().with_sector(sector)
+var states:List[List[Bytes]]=[[]]
+var after:List[Int]=[0]
+let cuts=with fs=disk{
+// the database is made inside the recording: its own transactions are cut too (the pager commits in `make_db_free`)
+var p=wlib.make_db_free("t.db",ps,sector,nfree).unwrap().with_writer_mutant(wmut).with_mutant(pmut)
+// the states after the transactions of make_db_free are not recorded one by one: the first state is after the whole setup, and a cut inside it must leave one of the states the
+// setup passes through, which the pager campaign has shown for any transaction; here the state just after the setup is the first
+states.push(pages_of(read_all("t.db"),ps))
+after.push(fs.power_ops())
+for _t in 0..ntx{
+p.begin().unwrap()
+let nops=1+r.below(10)
+for _k in 0..nops{
+let op=wlib.gen_op(mut r,ps,200,false,ps==4096)
+match p.insert_record(2,op.rowid,[sqlite.Value.Null,op.a,op.b]){
+ok(_)=>{}
+err(e)=>{
+match e{
+Constraint(_)=>{}
+_=>assert false
+}
+}
+}
+}
+p.commit().unwrap()
+states.push(pages_of(read_all("t.db"),ps))
+after.push(fs.power_ops())
+}
+var imgs:List[(Int,fs.Memory)]=[]
+let total=fs.power_ops()
+for k in fs.power_sync_points(){
+if k<after[1]{
+continue
+}
+for v in 0..3{
+imgs.push((k,fs.power_cut_at(k,v)))
+}
+if k-1>=after[1]{
+for v in 10..14{
+imgs.push((k-1,fs.power_cut_at(k-1,v)))
+}
+}
+}
+for _c in 0..50{
+let k=after[1]+r.below(total-after[1]+1)
+imgs.push((k,fs.power_cut_at(k,r.below(100000))))
+}
+imgs
+}
+var failures=0
+var first=""
+for(k,img)in cuts{
+var c=1
+for j in 1..after.len(){
+if after[j]<=k{
+c=j
+}
+}
+let hi=if c+1<states.len(){c+1}else{c}
+var got:List[Bytes]=[]
+var why=""
+with fs=img{
+match restart(ps){
+ok(g)=>got=g
+err(m)=>why=m
+}
+}
+if why==""{
+if not(same(got,states[c])or same(got,states[hi])){
+why="after cut {k} the database is neither the state after {c-1} transactions nor after {hi-1} ({got.len()} pages, wanted {states[c].len()} or {states[hi].len()})"
+}
+}
+if why!=""{
+failures+=1
+if first==""{
+first="seed {seed} ps {ps} sector {sector} free {nfree}: {why}"
+}
+}
+}
+CrashResult{cuts:cuts.len(),failures:failures,first:first}
+}
+fn main()!fs!io!env{
+let args=env.args()
+let mode=if args.len()>0{args[0]}else{"model"}
+if mode=="crash"{
+let first=arg_int(args,1,1)
+let count=arg_int(args,2,10)
+let wmut=arg_int(args,3,0)
+let pmut=arg_int(args,4,0)
+var cuts=0
+var failures=0
+var failing=0
+var line=""
+for s in first..first+count{
+let res=run_crash(s,wmut,pmut)
+cuts+=res.cuts
+failures+=res.failures
+if res.failures>0{
+failing+=1
+if line==""{
+line=res.first
+}
+}
+}
+print("crash seeds {count} cuts {cuts} failing_seeds {failing} failures {failures} wmut {wmut} pmut {pmut}{if line==""{""}else{"; first: {line}"}}")
+return
+}
+let first=arg_int(args,1,1)
+let count=arg_int(args,2,4)
+let ops=arg_int(args,3,1000)
+let wmut=arg_int(args,4,0)
+let pmut=arg_int(args,5,0)
+let exportdir=if args.len()>6{args[6]}else{""}
+let every=arg_int(args,7,0)
+var commits=0
+var failing=0
+var line=""
+var exported=0
+for s in first..first+count{
+let res=run_model(s,ops,wmut,pmut,if s<first+4{exportdir}else{""},every)
+commits+=res.commits
+exported+=res.exported
+if res.failure!=""{
+failing+=1
+if line==""{
+line="seed {s}: {res.failure}"
+}
+}
+}
+print("model seeds {count} ops {ops} commits {commits} failing_seeds {failing} exported {exported} wmut {wmut} pmut {pmut}{if line==""{""}else{"; first: {line}"}}")
+}
+// Under `siq test --sim` each seed makes its own plan and its own power failures.
+test"after any cut a plan of inserts leaves the old state or the new one"{
+let res=run_crash(1+sim.pick(1000000),0,0)
+assert res.failures==0
+}
+test"a model run of the writer on a memory disk agrees with its model"{
+let res=run_model(1+sim.pick(1000000),120,0,0,"",0)
+assert res.failure==""
+}

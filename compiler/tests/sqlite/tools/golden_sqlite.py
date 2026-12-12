@@ -8,6 +8,7 @@
   golden_sqlite.py check           dumps ../dbs and compares it with ../expected.txt
   golden_sqlite.py check DIR       opens every *.db of DIR (a copy: a hot journal is rolled back on the copy, DIR is not touched), runs integrity_check and
                                    quick_check, prints one '# name ...' line per database and then Python's dump of it (what dump.sq prints); exit 1 when a check fails
+  golden_sqlite.py touch DIR       lets SQLite insert, delete and update in the table t of every *.db of DIR (files the Siqod writer made) and prints integrity_check
   golden_sqlite.py mutate          makes 20 structural faults on copies of one good database and prints which of them integrity_check reports
   golden_sqlite.py fixtures DIR    writes the journal and WAL fixtures (hot journal, PERSIST leftover, torn WALs, freelist-heavy, fragmented) and the expected files
   golden_sqlite.py rollback DIR OUT  copies every *.db of DIR with its -journal and -wal to OUT, lets Python recover each copy, and leaves only the .db files
@@ -1242,6 +1243,34 @@ def replay(plan, path):
     return "\n".join(out) + "\n"
 
 
+def touch_dir(d):
+    """For the writer tests (9.236): SQLite itself writes into every *.db of DIR that has the table t(id, a, b) (200 inserts of several sizes, a delete of every third row, an update, a
+    vacuum of the free list with an insert of big rows), then runs `integrity_check`. A file that the Siqod writer made must take SQLite's own writes. Returns the text and whether all passed."""
+    out = []
+    ok = True
+    for name in sorted(os.listdir(d)):
+        if not name.endswith(".db"):
+            continue
+        path = os.path.join(d, name)
+        con = sqlite3.connect(path)
+        try:
+            n0 = con.execute("SELECT count(*) FROM t").fetchone()[0]
+            rows = [("py%d-" % i + "z" * ((i * 37) % 700), i) for i in range(200)]
+            con.executemany("INSERT INTO t(a, b) VALUES(?, ?)", rows)
+            con.execute("DELETE FROM t WHERE id % 3 = 0")
+            con.execute("UPDATE t SET b = b + 1 WHERE id % 5 = 1")
+            con.executemany("INSERT INTO t(a, b) VALUES(?, ?)", [("big" + "q" * 9000, i) for i in range(5)])
+            con.commit()
+            n1 = con.execute("SELECT count(*) FROM t").fetchone()[0]
+            res = con.execute("PRAGMA integrity_check").fetchall()
+            good = res == [("ok",)]
+            ok = ok and good
+            out.append("# %s: before=%d after=%d integrity_check=%s" % (name, n0, n1, "ok" if good else res))
+        finally:
+            con.close()
+    return "\n".join(out) + "\n", ok
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "check"
     if cmd == "small":
@@ -1254,6 +1283,10 @@ def main():
         sys.stdout.buffer.write(dump_dirs(sys.argv[2:]).encode("utf-8"))
     elif cmd == "check" and len(sys.argv) > 2:
         text, ok = check_dir(sys.argv[2])
+        sys.stdout.buffer.write(text.encode("utf-8"))
+        sys.exit(0 if ok else 1)
+    elif cmd == "touch":
+        text, ok = touch_dir(sys.argv[2])
         sys.stdout.buffer.write(text.encode("utf-8"))
         sys.exit(0 if ok else 1)
     elif cmd == "mutate":

@@ -1,0 +1,450 @@
+// The table b-tree writer, insert side (9.236), on a memory disk: rows of every payload size for four page sizes read back by the reader of std.sqlite as a model says,
+// the rowid rules, a rowid that is there, the free list (a free leaf is never read), the lock-byte page, a failed insert in a transaction, hostile arguments.
+// The same plans are written to real files and checked by Python in `writerio.sq` and the model campaign is `writercamp.sq`.
+use std.fs
+use std.sqlite
+use pkg.wlib
+use pkg.dump
+
+// A whole file through a handle (`read_bytes` of a memory file system is short one time in sixteen under `--sim`).
+fn read_all(path:Str)->Bytes!fs{
+let f=fs.open(path).unwrap()
+let n=f.len().unwrap()
+let b=f.read_exact_at(0,n).unwrap()
+f.close().unwrap()
+b
+}
+fn rows_of(path:Str,table:Str)->List[(Int,List[sqlite.Value])]!fs{
+let db=sqlite.from_bytes(read_all(path)).unwrap()
+db.scan_with_rowid(table).unwrap()
+}
+fn same_rows(got:List[(Int,List[sqlite.Value])],want:List[(Int,List[sqlite.Value])])->Bool{
+if got.len()!=want.len(){
+return false
+}
+for i in 0..got.len(){
+if got[i].0!=want[i].0 or wlib.row_text(got[i].1)!=wlib.row_text(want[i].1){
+return false
+}
+}
+true
+}
+// The row the reader gives for a row put in as [Null, a, b] with this rowid.
+fn stored(rowid:Int,a:sqlite.Value,b:sqlite.Value)->List[sqlite.Value]{
+[sqlite.Value.Int(rowid),a,b]
+}
+fn model_rows(model:Map[Int,List[sqlite.Value]])->List[(Int,List[sqlite.Value])]{
+var want:List[(Int,List[sqlite.Value])]=[]
+for k in model.keys().sorted(){
+want.push((k,model.get(k).unwrap()))
+}
+want
+}
+test"a new database takes rows in and out of order for every page size, some in transactions"{
+for ps in [512,1024,4096,65536]{
+with fs=fs.memory(){
+var p=wlib.make_db("w.db",ps,512).unwrap()
+var model:Map[Int,List[sqlite.Value]]=Map.new()
+var r=wlib.Rng{s:ps}
+let nrows=if ps==65536{500}else if ps==512{350}else{200}
+var dups=0
+for i in 0..nrows{
+let want_id=if i%3==0{none}else{some(r.below(3000)+1)}
+let a=sqlite.Value.Text(wlib.text_of(i,r.below(60)))
+let b=sqlite.Value.Int(r.below(100000)-50000)
+if not p.in_transaction() and i%7==0{
+p.begin().unwrap()
+}
+match p.insert_record(2,want_id,[sqlite.Value.Null,a,b]){
+ok(id)=>{
+model.insert(id,stored(id,a,b))
+}
+err(e)=>{
+match e{
+Constraint(_)=>{
+dups+=1
+assert want_id.unwrap_or(0)>0 and model.contains(want_id.unwrap_or(0))
+}
+_=>assert false
+}
+}
+}
+if p.in_transaction() and i%7==3{
+p.commit().unwrap()
+}
+}
+if p.in_transaction(){
+p.commit().unwrap()
+}
+assert dups>0
+assert same_rows(rows_of("w.db","t"),model_rows(model))
+// the schema table (page 1) and the second table are as they were
+assert rows_of("w.db","sqlite_schema").len()==2
+assert rows_of("w.db","u").len()==0
+let db=sqlite.from_bytes(read_all("w.db")).unwrap()
+assert db.page_count>=3
+assert db.tables.len()==2
+}
+}
+}
+test"payloads at every edge of the local size and in overflow chains"{
+for ps in [512,1024,4096,65536]{
+with fs=fs.memory(){
+var p=wlib.make_db("w.db",ps,512).unwrap()
+var model:Map[Int,List[sqlite.Value]]=Map.new()
+var id=1
+for round in 0..2{
+for size in wlib.payload_sizes(ps){
+if ps>1024 and size>4*ps{
+continue
+}
+let n=wlib.text_len_for(size)
+let a=sqlite.Value.Text(wlib.text_of(size+round,n))
+let got=p.insert_record(2,some(id),[sqlite.Value.Null,a,sqlite.Value.Null]).unwrap()
+assert got==id
+model.insert(id,stored(id,a,sqlite.Value.Null))
+// the next row goes before everything: the splits happen in the middle too
+id=if round==0{id+2}else{id-2*wlib.payload_sizes(ps).len()+3}
+}
+id=2
+}
+assert same_rows(rows_of("w.db","t"),model_rows(model))
+}
+}
+}
+test"the rowid rules: largest plus one, negative and large rowids, a rowid that is there"{
+with fs=fs.memory(){
+var p=wlib.make_db("w.db",512,512).unwrap()
+let nul=sqlite.Value.Null
+assert p.insert_record(2,none,[nul,sqlite.Value.Int(1),nul]).unwrap()==1
+assert p.insert_record(2,none,[nul,sqlite.Value.Int(2),nul]).unwrap()==2
+assert p.insert_record(2,some(-5),[nul,sqlite.Value.Int(3),nul]).unwrap()==-5
+assert p.insert_record(2,some(1000000000000),[nul,sqlite.Value.Int(4),nul]).unwrap()==1000000000000
+assert p.insert_record(2,none,[nul,sqlite.Value.Int(5),nul]).unwrap()==1000000000001
+assert p.insert_record(2,some(9223372036854775807),[nul,sqlite.Value.Int(6),nul]).unwrap()==9223372036854775807
+assert p.insert_record(2,some(-9223372036854775807-1),[nul,sqlite.Value.Int(7),nul]).unwrap()==-9223372036854775807-1
+// the largest rowid is in use: the next one is refused, not invented
+match p.insert_record(2,none,[nul,sqlite.Value.Int(8),nul]){
+ok(_)=>assert false
+err(e)=>{
+match e{
+BadArgument(_)=>{}
+_=>assert false
+}
+}
+}
+// a rowid that is there is a Constraint and changes nothing
+let before=read_all("w.db")
+match p.insert_record(2,some(2),[nul,sqlite.Value.Int(9),nul]){
+ok(_)=>assert false
+err(e)=>{
+match e{
+Constraint(_)=>{}
+_=>assert false
+}
+}
+}
+assert read_all("w.db").to_list()==before.to_list()
+assert p.failure()==""
+let rows=rows_of("w.db","t")
+assert rows.map(|r|r.0)==[-9223372036854775807-1,-5,1,2,1000000000000,1000000000001,9223372036854775807]
+}
+}
+test"a failed insert inside a transaction changes nothing of it"{
+with fs=fs.memory(){
+var p=wlib.make_db("w.db",512,512).unwrap()
+let nul=sqlite.Value.Null
+p.begin().unwrap()
+let _x=p.insert_record(2,some(10),[nul,sqlite.Value.Text(wlib.text_of(1,3000)),nul]).unwrap()
+let count=p.page_count()
+let seen=p.read_page(2).unwrap()
+match p.insert_record(2,some(10),[nul,sqlite.Value.Text(wlib.text_of(2,3000)),nul]){
+ok(_)=>assert false
+err(_)=>{}
+}
+assert p.page_count()==count
+assert p.read_page(2).unwrap().to_list()==seen.to_list()
+assert p.in_transaction()
+p.commit().unwrap()
+assert rows_of("w.db","t").len()==1
+// an empty record, a root that is not a page, a page that is not a table b-tree
+match p.insert_record(2,none,[]){
+ok(_)=>assert false
+err(_)=>{}
+}
+match p.insert_record(99,none,[nul]){
+ok(_)=>assert false
+err(_)=>{}
+}
+match p.insert_record(0,none,[nul]){
+ok(_)=>assert false
+err(_)=>{}
+}
+}
+}
+test"the page that holds the lock byte is never used"{
+for ps in [512,4096]{
+with fs=fs.memory(){
+var p=wlib.make_db("w.db",ps,512).unwrap().with_pending_byte(19*ps+7)
+var model:Map[Int,List[sqlite.Value]]=Map.new()
+for i in 1..1500{
+let a=sqlite.Value.Text(wlib.text_of(i,120))
+let id=p.insert_record(2,none,[sqlite.Value.Null,a,sqlite.Value.Null]).unwrap()
+model.insert(id,stored(id,a,sqlite.Value.Null))
+}
+let bytes=read_all("w.db")
+assert bytes.len()%ps==0
+assert bytes.len()/ps>20
+let page20=bytes.slice(19*ps,20*ps)
+assert page20.to_list().all(|b|b==0)
+assert same_rows(rows_of("w.db","t"),model_rows(model))
+// no page of the tree names page 20
+let db=sqlite.from_bytes(bytes).unwrap()
+assert db.page_count==bytes.len()/ps
+}
+}
+}
+test"a free page comes from the free list before the file grows, and a free leaf is never read"{
+with fs=fs.memory(){
+var p=wlib.make_db("w.db",512,512).unwrap().with_read_log(true)
+// pages 4 (trunk), 5 and 6 (leaves) and 7 (trunk of its own, no leaves) are free
+p.begin().unwrap()
+var b=p.read_page(1).unwrap().to_buf()
+wlib.put32(mut b,32,4)
+wlib.put32(mut b,36,4)
+p.write_page(1,b.to_bytes()).unwrap()
+var tb:Buf[U8]=Buf.new(512)
+wlib.put32(mut tb,0,7)
+wlib.put32(mut tb,4,2)
+wlib.put32(mut tb,8,5)
+wlib.put32(mut tb,12,6)
+p.write_page(4,tb.to_bytes()).unwrap()
+let filler:Buf[U8]=Buf.new(512)
+for i in 0..512{
+filler[i]=(7+i%11).to[U8]()
+}
+p.write_page(5,filler.to_bytes()).unwrap()
+p.write_page(6,filler.to_bytes()).unwrap()
+p.write_page(7,wlib.zeros(512)).unwrap()
+p.commit().unwrap()
+assert p.page_count()==7
+var model:Map[Int,List[sqlite.Value]]=Map.new()
+var free=4
+var taken=0
+for i in 1..120{
+// the free leaves now (the trunk 4 lists them), and how often each was read
+let h=p.read_page(1).unwrap()
+var listed:List[Int]=[]
+if h[35]==4{
+let t=p.read_page(4).unwrap()
+for k in 0..t[7]{
+listed.push(t[11+4*k])
+}
+}
+let r5=p.reads_of(5)
+let r6=p.reads_of(6)
+let a=sqlite.Value.Text(wlib.text_of(i,100))
+let id=p.insert_record(2,none,[sqlite.Value.Null,a,sqlite.Value.Null]).unwrap()
+model.insert(id,stored(id,a,sqlite.Value.Null))
+// a leaf that was free at the start of the insert was not read by it, whether it was taken or not
+if listed.contains(5){
+assert p.reads_of(5)==r5
+}
+if listed.contains(6){
+assert p.reads_of(6)==r6
+}
+let now=sqlite.from_bytes(read_all("w.db")).unwrap().freelist_pages
+taken+=free-now
+free=now
+}
+assert taken==4
+// (once a page is a page of the tree it is read like any other)
+assert p.reads_of(4)>0
+let head=p.read_page(1).unwrap()
+assert head[32]==0 and head[33]==0 and head[34]==0 and head[35]==0
+assert head[36]==0 and head[37]==0 and head[38]==0 and head[39]==0
+assert same_rows(rows_of("w.db","t"),model_rows(model))
+let db=sqlite.from_bytes(read_all("w.db")).unwrap()
+assert db.freelist_pages==0
+}
+}
+test"a database the writer does not write is refused, not changed"{
+with fs=fs.memory(){
+// auto-vacuum (largest root page in the header), UTF-16, a file that is not a database
+var p=wlib.make_db("a.db",512,512).unwrap()
+p.begin().unwrap()
+var one=p.read_page(1).unwrap().to_buf()
+one[55]=2.to[U8]()
+p.write_page(1,one.to_bytes()).unwrap()
+p.commit().unwrap()
+match p.insert_record(2,none,[sqlite.Value.Null]){
+ok(_)=>assert false
+err(e)=>{
+match e{
+Unsupported(_)=>{}
+_=>assert false
+}
+}
+}
+var q=wlib.make_db("b.db",512,512).unwrap()
+q.begin().unwrap()
+var two=q.read_page(1).unwrap().to_buf()
+two[59]=2.to[U8]()
+q.write_page(1,two.to_bytes()).unwrap()
+q.commit().unwrap()
+match q.insert_record(2,none,[sqlite.Value.Null]){
+ok(_)=>assert false
+err(e)=>{
+match e{
+Unsupported(_)=>{}
+_=>assert false
+}
+}
+}
+}
+}
+test"insert_row knows the table: the integer primary key gives the rowid"{
+with fs=fs.memory(){
+var p=wlib.make_db("w.db",512,512).unwrap()
+assert p.insert_row("t",[sqlite.Value.Null,sqlite.Value.Text("a"),sqlite.Value.Int(1)]).unwrap()==1
+assert p.insert_row("t",[sqlite.Value.Int(40),sqlite.Value.Text("b"),sqlite.Value.Int(2)]).unwrap()==40
+assert p.insert_row("t",[sqlite.Value.Null,sqlite.Value.Text("c"),sqlite.Value.Real(2.5)]).unwrap()==41
+assert p.insert_row("u",[sqlite.Value.Int(7),sqlite.Value.Blob(Bytes.of([1,2,3]))]).unwrap()==1
+let db=sqlite.from_bytes(read_all("w.db")).unwrap()
+assert db.scan("t").unwrap().len()==3
+assert wlib.row_text(db.scan("t").unwrap()[2])=="Int(41)|Text(\"c\")|Real(2.5)"
+assert wlib.row_text(db.scan("u").unwrap()[0])=="Int(7)|Blob([1, 2, 3])"
+// wrong shapes and tables that need an index or another table
+match p.insert_row("t",[sqlite.Value.Null]){
+ok(_)=>assert false
+err(_)=>{}
+}
+match p.insert_row("t",[sqlite.Value.Text("x"),sqlite.Value.Null,sqlite.Value.Null]){
+ok(_)=>assert false
+err(_)=>{}
+}
+match p.insert_row("nope",[sqlite.Value.Null]){
+ok(_)=>assert false
+err(e)=>{
+match e{
+NoTable(_)=>{}
+_=>assert false
+}
+}
+}
+}
+}
+// The tables of a database read from bytes and from a file: what each scan, lookup and index range says, or the kind of error.
+fn said(r:Res[List[(Int,List[sqlite.Value])],sqlite.Err])->Str{
+match r{
+ok(rows)=>rows.map(|p|"{p.0}:"+wlib.row_text(p.1)).join("/")
+err(e)=>"ERR "+dump.variant(e)
+}
+}
+fn said_one(r:Res[Opt[List[sqlite.Value]],sqlite.Err])->Str{
+match r{
+ok(o)=>match o{
+some(row)=>wlib.row_text(row)
+none=>"-"
+}
+err(e)=>"ERR "+dump.variant(e)
+}
+}
+fn report_bytes(data:Bytes)->Str{
+match sqlite.from_bytes(data){
+ok(db)=>{
+var out:List[Str]=["ok"]
+for t in db.tables{
+out.push(said(db.scan_with_rowid(t.name)))
+out.push(said_one(db.lookup(t.name,3)))
+}
+out.join(" ## ")
+}
+err(e)=>"open ERR "+dump.variant(e)
+}
+}
+fn report_file(path:Str)->Str!fs{
+match sqlite.open_file_with(path,3){
+ok(f0)=>{
+var f=f0
+var out:List[Str]=["ok"]
+for t in f.db.tables{
+out.push(said(f.scan_with_rowid(t.name)))
+out.push(said_one(f.lookup(t.name,3)))
+}
+out.join(" ## ")
+}
+err(e)=>"open ERR "+dump.variant(e)
+}
+}
+// A damaged copy is given to the writer in a transaction: an Ok, or an Err of a kind a damaged file has, and a refused insert leaves the transaction as it was.
+fn try_write(path:Str,ps:Int)->Bool!fs{
+match sqlite.pager_open(path,ps){
+ok(p0)=>{
+var p=p0
+let nul=sqlite.Value.Null
+let big=sqlite.Value.Text(wlib.text_of(5,900))
+match p.begin(){
+ok(_)=>{
+let n=p.page_count()
+match p.insert_record(2,none,[nul,big,nul]){
+ok(_)=>{}
+err(_)=>{
+if p.page_count()!=n or p.failure()!=""{
+return false
+}
+}
+}
+let _a=p.insert_record(2,some(7),[nul,big,nul])
+let _b=p.insert_row("t",[nul,big,nul])
+let _c=p.commit()
+}
+err(_)=>{}
+}
+true
+}
+err(_)=>true
+}
+}
+test"damaged databases: the writer never traps and the file reader says what the bytes reader says"{
+let base:Bytes=with fs=fs.memory(){
+var p=wlib.make_db_free("b.db",512,512,3).unwrap()
+for i in 1..40{
+let _r=p.insert_record(2,none,[sqlite.Value.Null,sqlite.Value.Text(wlib.text_of(i,40+i%7)),sqlite.Value.Int(i)]).unwrap()
+}
+let _o=p.insert_record(2,none,[sqlite.Value.Null,sqlite.Value.Text(wlib.text_of(77,1300)),sqlite.Value.Null]).unwrap()
+p.close().unwrap()
+read_all("b.db")
+}
+assert base.len()>2000
+var tried=0
+var differ=0
+var at=0
+while at<=base.len(){
+for v in [0,255,129]{
+var damaged=base
+if at==base.len(){
+damaged=base.slice(0,base.len()-37)
+}else{
+var b=base.to_buf()
+b[at]=(if v==129{(base[at]+129)%256}else{v}).to[U8]()
+damaged=b.to_bytes()
+}
+let want=report_bytes(damaged)
+let got=with fs=fs.memory(){
+fs.write_bytes("d.db",damaged).unwrap()
+let r=report_file("d.db")
+let ok=try_write("d.db",512)
+assert ok
+r
+}
+tried+=1
+if want!=got{
+differ+=1
+}
+}
+at+=if at<200{3}else{23}
+}
+assert tried>150
+assert differ==0
+}

@@ -663,3 +663,176 @@ fn a_database_larger_than_the_cache_is_searched_by_reading_the_pages_it_needs() 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&pkg);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// The table b-tree writer, insert side (9.236)
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+/// `src/writer.sq` on the interpreter: new databases of four page sizes take rows in and out of order (some in transactions, some rowids refused) and the reader finds exactly the
+/// model's rows; every payload edge (X-1, X, X+1, M, the sizes where K changes, three and seventy pages); the rowid rules; a refused insert changes nothing; the lock-byte page
+/// (moved to page 20) is never used; a free leaf is never read and the free list is used before the file grows; databases the writer does not write are refused; damaged copies (every
+/// third byte of the first 200, every 23rd after, three values each, and a cut file) never trap the writer and the file reader says what the bytes reader says.
+#[test]
+fn the_writer_puts_rows_in_as_a_model_says_on_the_interpreter() {
+    let pkg = package("sqlite-writer");
+    let o = common::siq_in(&pkg, &["test", "src/writer.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("9 passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// `writerio` makes four databases on the real disk (page sizes 512, 1024, 4096, 65536; random inserts at every payload edge, transactions of several rows, rowids in use refused).
+/// Python's `integrity_check` and `quick_check` pass on each, the reader of std.sqlite prints what Python prints (`dirmain` against `dump`), and SQLite itself then inserts, deletes and
+/// updates in the files (200 rows of several sizes, every third row gone, five rows of 9,000 bytes) and `integrity_check` still passes.
+#[test]
+fn python_checks_the_files_the_writer_made_and_writes_into_them() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3 with sqlite3");
+        return;
+    };
+    let pkg = package("sqlite-writerio");
+    let exe = built(&pkg, "src/writerio.sq", "wio.exe");
+    let out = common::scratch("sqlite-writerio-out");
+    let o = common::run_exe(&exe, &[&out.to_string_lossy(), "3", "150"]);
+    assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let lines = common::text(&o.stdout);
+    assert_eq!(lines.lines().count(), 4, "{lines}");
+    let o = golden_run(&py, &[os("check"), out.as_os_str()]);
+    let text = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
+    assert!(o.status.success(), "{text}{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(text.matches("integrity_check=ok quick_check=ok").count(), 4, "{text}");
+    let reader = common::siq_in(&pkg, &["run", "src/dirmain.sq", "--", &out.to_string_lossy()]);
+    assert_eq!((reader.status, reader.stderr.as_str()), (0, ""));
+    let without_notes: String = text.lines().filter(|l| !l.starts_with("# ")).map(|l| format!("{l}\n")).collect();
+    assert_same(&reader.stdout, &without_notes, "the reader on the files the writer made");
+    let o = golden_run(&py, &[os("touch"), out.as_os_str()]);
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(o.status.success(), "{text}{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(text.matches("integrity_check=ok").count(), 4, "{text}");
+    let _ = std::fs::remove_dir_all(&pkg);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+fn wcamp(exe: &Path, args: &[&str]) -> String {
+    let o = common::run_exe(exe, args);
+    assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+/// The model campaign, natively: 8 seeds (seeds 4 to 11: 4 page sizes twice, a free list on seeds 4, 7 and 10, the lock-byte page at page 20 on seed 10) of 1,200 inserts each on a memory disk in
+/// transactions of 1 to 8: the rows of each commit are found by `lookup`, every 100th commit and the end are a full scan equal to the model, the free list is as long as the header says,
+/// the lock page is empty. Every 60th commit of four seeds is written to the real disk: Python's `integrity_check` passes and its dump is the reader's.
+#[test]
+fn the_model_campaign_agrees_with_the_model_and_with_python() {
+    let pkg = package("sqlite-wmodel");
+    let exe = built(&pkg, "src/writercamp.sq", "wc.exe");
+    let out = common::scratch("sqlite-wmodel-out");
+    let line = wcamp(&exe, &["model", "4", "8", "1200", "0", "0", &out.to_string_lossy(), "60"]);
+    assert!(line.starts_with("model seeds 8 ops 1200 commits ") && line.contains("failing_seeds 0 "), "{line}");
+    let exported: u32 = line.split("exported ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!(exported >= 16, "{line}");
+    if let Some(py) = python() {
+        let o = golden_run(&py, &[os("check"), out.as_os_str()]);
+        let text = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
+        assert!(o.status.success(), "{}{}", &text[..text.len().min(2000)], String::from_utf8_lossy(&o.stderr));
+        assert_eq!(text.matches("integrity_check=ok quick_check=ok").count() as u32, exported, "{}", &text[..text.len().min(2000)]);
+        // (the reader natively: the files are up to 37 MB and the interpreter would take minutes)
+        let dirdump = built(&pkg, "src/dirmain.sq", "dirdump.exe");
+        let reader = common::run_exe(&dirdump, &[&out.to_string_lossy()]);
+        assert!(reader.status.success(), "{}", String::from_utf8_lossy(&reader.stderr));
+        let without_notes: String = text.lines().filter(|l| !l.starts_with("# ")).map(|l| format!("{l}\n")).collect();
+        assert_same(&common::text(&reader.stdout), &without_notes, "the reader on the files of the model campaign");
+    }
+    let _ = std::fs::remove_dir_all(&pkg);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// Five faults of the writer (a wrong key goes up at a split, an overflow chain is cut, a free leaf is not counted off, the lock-byte page is used, a new cell goes first) are each found by
+/// the model campaign within 8 seeds.
+#[test]
+fn each_fault_of_the_writer_is_found_by_the_model_campaign() {
+    let pkg = package("sqlite-wmutants");
+    let exe = built(&pkg, "src/writercamp.sq", "wc.exe");
+    for m in 1..=5 {
+        let line = wcamp(&exe, &["model", "1", "8", "1500", &m.to_string()]);
+        assert!(!line.contains("failing_seeds 0 "), "writer fault {m} was not found: {line}");
+    }
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// The crash campaign over inserts: 1,000 plans of 1 to 5 transactions of 1 to 10 inserts (page sizes 512 and 4096, device sectors 512 and 4096, a free list on a third of them) on a
+/// disk that loses power, cut at every sync boundary (three variants), before each sync (four) and at 50 random places: after a restart the file is, byte for byte, the file after the last
+/// transaction that finished or the one after it, and each of those files holds the model's rows. Natively; the interpreter runs three seeds of the same plans under `--sim`.
+/// The five faults of the pager's commit are each found again with inserts as the workload.
+#[test]
+fn a_thousand_insert_plans_cut_everywhere_leave_the_old_state_or_the_new_one() {
+    let pkg = package("sqlite-wcrash");
+    let exe = built(&pkg, "src/writercamp.sq", "wc.exe");
+    let line = wcamp(&exe, &["crash", "1", "1000"]);
+    assert!(line.starts_with("crash seeds 1000 cuts ") && line.contains("failing_seeds 0 failures 0"), "{line}");
+    let cuts: u32 = line.split("cuts ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!(cuts > 100_000, "{line}");
+    for m in 1..=5 {
+        let line = wcamp(&exe, &["crash", "1", "200", "0", &m.to_string()]);
+        assert!(!line.contains("failing_seeds 0 "), "pager fault {m} was not found with inserts: {line}");
+    }
+    let o = common::siq_in(&pkg, &["test", "src/writercamp.sq", "--sim", "--sim-runs", "3", "--filter", "after any cut"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("1 passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// Slow (about a minute and 1.1 GB of disk; `cargo test -- --ignored`): the writer makes a database of 65,536-byte pages that is longer than 1 GiB, so the page that holds the
+/// lock byte of SQLite (byte 1,073,741,824, page 16385) must be skipped. Python reads every row, the page count and `integrity_check` are what the writer says.
+#[test]
+#[ignore]
+fn a_database_longer_than_a_gibibyte_skips_the_lock_byte_page() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3 with sqlite3");
+        return;
+    };
+    let pkg = package("sqlite-bigfile");
+    let exe = built(&pkg, "src/bigfile.sq", "bigfile.exe");
+    let dir = common::scratch("sqlite-bigfile-out");
+    let db = dir.join("huge.db");
+    let line = wcamp(&exe, &[&db.to_string_lossy()]);
+    let rows: i64 = line.split("rows ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    let pages: i64 = line.split("pages ").nth(1).unwrap().trim().parse().unwrap();
+    assert!(pages > 16385, "{line}");
+    assert_eq!(std::fs::metadata(&db).unwrap().len() as i64, pages * 65536, "{line}");
+    let script = "import sqlite3,sys\nc=sqlite3.connect(sys.argv[1])\nprint(c.execute('select count(*) from t').fetchone()[0])\nprint(c.execute('pragma page_count').fetchone()[0])\nprint(c.execute('pragma integrity_check').fetchall()[0][0])\n";
+    let o = Command::new(&py).arg("-I").arg("-c").arg(script).arg(&db).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let got = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
+    assert_eq!(got, format!("{rows}\n{pages}\nok\n"), "{line}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// The lock-byte page moved to page 20 (the campaign does it on seed 3, a 65,536-byte-page database of 570 pages): the writer never uses page 20, Python reads the file and every row
+/// (the model run checked them against its model), and the only thing `integrity_check` says is that page 20 is never used, which is true on purpose (SQLite's own lock-byte page is
+/// at byte 1,073,741,824; the page of the test is not).
+#[test]
+fn python_reads_a_database_whose_lock_byte_page_was_moved_to_page_20() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3 with sqlite3");
+        return;
+    };
+    let pkg = package("sqlite-wlock");
+    let exe = built(&pkg, "src/writercamp.sq", "wc.exe");
+    let out = common::scratch("sqlite-wlock-out");
+    let line = wcamp(&exe, &["model", "3", "1", "1500", "0", "0", &out.to_string_lossy(), "1000000"]);
+    assert!(line.contains("failing_seeds 0 ") && line.contains("exported 1 "), "{line}");
+    let db = out.join("s3-c0.db");
+    let script = "import sqlite3,sys\nc=sqlite3.connect(sys.argv[1])\nprint(c.execute('select count(*) from t').fetchone()[0])\nprint(c.execute('select count(*) from t where a is not null').fetchone()[0])\nprint(c.execute('pragma integrity_check').fetchall()[0][0].replace(chr(10),' '))\n";
+    let o = Command::new(&py).arg("-I").arg("-c").arg(script).arg(&db).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let got = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
+    let lines: Vec<&str> = got.lines().collect();
+    assert!(lines[0].parse::<i64>().unwrap() > 1000 && lines[0] == lines[1], "{got}");
+    assert_eq!(lines[2], "*** in database main *** Page 20: never used", "{got}");
+    let bytes = std::fs::read(&db).unwrap();
+    assert!(bytes[19 * 65536..20 * 65536].iter().all(|b| *b == 0), "page 20 was written");
+    let _ = std::fs::remove_dir_all(&pkg);
+    let _ = std::fs::remove_dir_all(&out);
+}

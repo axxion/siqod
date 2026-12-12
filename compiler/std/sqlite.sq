@@ -24,6 +24,8 @@ NoColumn(Str)
 BadArgument(Str)
 Io(Str)
 Sql(Str)
+/// A write that a rule of the table forbids (a rowid that is there; later a NOT NULL, a UNIQUE, a CHECK).
+Constraint(Str)
 }
 impl sqlite.Err{
 /// A sentence for the error.
@@ -41,6 +43,7 @@ NoColumn(s)=>"no column `{s}`"
 BadArgument(s)=>"bad argument: {s}"
 Io(s)=>"cannot read the file: {s}"
 Sql(s)=>"SQL error: {s}"
+Constraint(s)=>"constraint failed: {s}"
 }
 }
 }
@@ -2026,6 +2029,745 @@ match self.file.close(){
 ok(_)=>ok(())
 err(e)=>err(sqlite.Err.Io("{e}"))
 }
+}
+}
+// ====================================================================================================
+// The table b-tree writer, insert side (9.236): records, cells, overflow pages, leaf and interior splits up to the root, the freelist, the lock-byte page.
+// It runs over the pager: each insert reads pages through `read_page`, builds every changed page in memory (`Wx`), and only when the insert has succeeded gives them to
+// `write_page`, so a failed insert changes nothing of an open transaction. A page is laid out whole each time it changes (cells packed at the end, no free blocks, no
+// fragments), which is a valid page and what `integrity_check` accepts.
+// ====================================================================================================
+// What one insert has changed so far.
+struct Wx{
+ov:Map[Int,Bytes]
+// The number of pages the database has so far (the pager's, and the pages this insert made).
+top:Int
+ps:Int
+usable:Int
+// The schema format number (serial types 8 and 9 are for 4 and higher).
+fmt:Int
+// The first 100 bytes of page 1 as they are now (the freelist and the size change).
+head:Bytes
+// Page 1 as the pager gave it.
+p1:Bytes
+// The page the lock byte is in: never used.
+lock:Int
+// The free pages taken from the list.
+reused:Int
+// For the tests of the tests: 0, or the number of a deliberate fault (see `with_writer_mutant`).
+mu:Int
+}
+// A parsed table b-tree page: its cells as stored, the key of each (the rowid of a leaf cell, the key of an interior one), and the right-most child of an interior page.
+struct WPage{
+kind:Int
+cells:List[Bytes]
+keys:List[Int]
+right:Int
+}
+// A part of the pages of a split: the cells of the group and, for an interior group, its right-most child.
+struct WGroup{
+lo:Int
+hi:Int
+}
+fn varint_bytes(v:Int)->List[Int]{
+if v<0 or v>=72057594037927936{
+var out:List[Int]=[]
+let hi=(v>>8)&72057594037927935
+for i in 0..8{
+out.push(((hi>>(7*(7-i)))&127)|128)
+}
+out.push(v&255)
+return out
+}
+var n=1
+var t=v>>7
+while t>0{
+n+=1
+t=t>>7
+}
+var out:List[Int]=[]
+for i in 0..n{
+let b=(v>>(7*(n-1-i)))&127
+out.push(if i<n-1{b|128}else{b})
+}
+out
+}
+fn be_bytes(v:Int,n:Int)->List[Int]{
+var out:List[Int]=[]
+for i in 0..n{
+out.push((v>>(8*(n-1-i)))&255)
+}
+out
+}
+// The serial type of an integer (file format 2.1): 8 and 9 stand for 0 and 1 in a database of schema format 4 or higher.
+fn int_serial(v:Int,fmt:Int)->Int{
+if fmt>=4 and v==0{
+return 8
+}
+if fmt>=4 and v==1{
+return 9
+}
+if v>=-128 and v<=127{
+return 1
+}
+if v>=-32768 and v<=32767{
+return 2
+}
+if v>=-8388608 and v<=8388607{
+return 3
+}
+if v>=-2147483648 and v<=2147483647{
+return 4
+}
+if v>=-140737488355328 and v<=140737488355327{
+return 5
+}
+6
+}
+/// The record of a row (file format 2.1): the header (its own size and a serial type for each value) and the values. An integer takes the smallest of the integer types
+/// (0 and 1 take types 8 and 9 in a database of schema format 4 or higher), a real 8 bytes, text its bytes (UTF-8 databases only) and a blob its bytes; a NaN is stored as NULL, as
+/// SQLite does.
+pub fn encode_record(values:List[sqlite.Value],schema_format:Int)->Bytes{
+var types:List[Int]=[]
+var data:List[Bytes]=[]
+for v in values{
+match v{
+Null=>{
+types.push(0)
+}
+Int(n)=>{
+let t=sqlite.int_serial(n,schema_format)
+types.push(t)
+if t<8{
+let size=if t<=4{t}else if t==5{6}else{8}
+data.push(Bytes.of(sqlite.be_bytes(n,size)))
+}
+}
+Real(x)=>{
+if x!=x{
+types.push(0)
+}else{
+types.push(7)
+data.push(Bytes.of(sqlite.be_bytes(x.bits(),8)))
+}
+}
+Text(s)=>{
+let b=s.to_bytes()
+types.push(13+2*b.len())
+data.push(b)
+}
+Blob(b)=>{
+types.push(12+2*b.len())
+data.push(b)
+}
+}
+}
+var tb:List[Int]=[]
+for t in types{
+for x in sqlite.varint_bytes(t){
+tb.push(x)
+}
+}
+var hs=tb.len()+1
+while sqlite.varint_bytes(hs).len()+tb.len()!=hs{
+hs=sqlite.varint_bytes(hs).len()+tb.len()
+}
+Bytes.join_all([Bytes.of(sqlite.varint_bytes(hs)),Bytes.of(tb),Bytes.join_all(data)])
+}
+// How much of a payload of `p` bytes stays in a table leaf cell (file format 1.6): all of it up to X, else K when that is at most X, else M.
+fn local_size(p:Int,usable:Int)->Int{
+let x=usable-35
+if p<=x{
+return p
+}
+let m=(usable-12)*32/255-23
+let k=m+(p-m)%(usable-4)
+if k<=x{k}else{m}
+}
+// A page of `n` zero bytes.
+fn zero_page(n:Int)->Bytes{
+sqlite.pager_zeros(n)
+}
+fn put32_into(b:Bytes,at:Int,v:Int)->Bytes{
+Bytes.join_all([b.slice(0,at),sqlite.put32(v),b.slice(at+4,b.len())])
+}
+// Parses a table b-tree page (the cells in the order of the pointer array); anything that does not fit the page is `Corrupt`.
+fn w_parse(buf:Bytes,pno:Int,usable:Int)->Res[sqlite.WPage,sqlite.Err]{
+let h=if pno==1{100}else{0}
+if buf.len()<usable or usable<480{
+return err(sqlite.corrupt("page {pno} is shorter than the page size"))
+}
+let kind=buf[h]
+if kind!=5 and kind!=13{
+return err(sqlite.corrupt("page {pno} is not a table b-tree page"))
+}
+let interior=kind==5
+let n=sqlite.rd16(buf,h+3)
+let ptrs=h+if interior{12}else{8}
+if ptrs+2*n>usable{
+return err(sqlite.corrupt("the cell pointers of page {pno} do not fit in the page"))
+}
+var cells:List[Bytes]=[]
+var keys:List[Int]=[]
+for i in 0..n{
+let c=sqlite.rd16(buf,ptrs+2*i)
+if c<ptrs+2*n or c>usable-4{
+return err(sqlite.corrupt("a cell pointer of page {pno} is outside the page"))
+}
+if interior{
+let(key,np)=sqlite.varint(buf,c+4,usable)
+if np<0{
+return err(sqlite.corrupt("a cell of page {pno} ends outside its page"))
+}
+cells.push(buf.slice(c,np))
+keys.push(key)
+}else{
+let(size,p1)=sqlite.varint(buf,c,usable)
+if p1<0 or size<0 or size>2147483647{
+return err(sqlite.corrupt("the size of a cell of page {pno} is out of range"))
+}
+let(rid,p2)=sqlite.varint(buf,p1,usable)
+if p2<0{
+return err(sqlite.corrupt("a cell of page {pno} ends outside its page"))
+}
+let local=sqlite.local_size(size,usable)
+var e=p2+local+if size>usable-35{4}else{0}
+if e-c<4{
+e=c+4
+}
+if e>usable{
+return err(sqlite.corrupt("a cell of page {pno} ends outside its page"))
+}
+cells.push(buf.slice(c,e))
+keys.push(rid)
+}
+}
+let right=if interior{sqlite.rd32(buf,h+8)}else{0}
+ok(sqlite.WPage{kind:kind,cells:cells,keys:keys,right:right})
+}
+// The bytes of a page with these cells (in key order), the first 100 bytes `prefix` for page 1.
+fn w_lay(prefix:Bytes,kind:Int,cells:List[Bytes],right:Int,ps:Int,usable:Int)->Bytes{
+let n=cells.len()
+let hs=if kind==5{12}else{8}
+var total=0
+for c in cells{
+total+=c.len()
+}
+let start=usable-total
+var ptr:List[Int]=[]
+var at=usable
+for c in cells{
+at-=c.len()
+ptr.push((at>>8)&255)
+ptr.push(at&255)
+}
+var hdr=[kind,0,0,(n>>8)&255,n&255,if start>=65536{0}else{(start>>8)&255},if start>=65536{0}else{start&255},0]
+if kind==5{
+for x in sqlite.be_bytes(right,4){
+hdr.push(x)
+}
+}
+var parts:List[Bytes]=[prefix,Bytes.of(hdr),Bytes.of(ptr),sqlite.zero_page(start-prefix.len()-hs-2*n)]
+var i=n-1
+while i>=0{
+parts.push(cells[i])
+i-=1
+}
+parts.push(sqlite.zero_page(ps-usable))
+Bytes.join_all(parts)
+}
+// Whether the cells fit a page.
+fn w_fits(pno:Int,kind:Int,cells:List[Bytes],usable:Int)->Bool{
+var total=if pno==1{100}else{0}
+total+=if kind==5{12}else{8}
+for c in cells{
+total+=c.len()+2
+}
+total<=usable
+}
+// The cell of an interior page: the child and the key.
+fn w_interior_cell(child:Int,key:Int)->Bytes{
+Bytes.join_all([sqlite.put32(child),Bytes.of(sqlite.varint_bytes(key))])
+}
+// Groups of cells for the pages a full leaf becomes: packed from the left as far as each page goes, then moved toward the right where that evens the pages out; a cell that
+// goes at the very end of a full page gets a page of its own and the old page stays as it was.
+fn w_leaf_groups(cells:List[Bytes],cap:Int,append:Bool)->List[sqlite.WGroup]{
+let n=cells.len()
+if append{
+return[sqlite.WGroup{lo:0,hi:n-1},sqlite.WGroup{lo:n-1,hi:n}]
+}
+var cuts:List[Int]=[0]
+var sum=0
+for i in 0..n{
+let sz=cells[i].len()+2
+if sum+sz>cap and i>cuts[cuts.len()-1]{
+cuts.push(i)
+sum=0
+}
+sum+=sz
+}
+cuts.push(n)
+// cuts[g]..cuts[g+1] is group g; move cells from a group to the one after it while that makes them more equal
+var g=cuts.len()-3
+while g>=0{
+var moved=true
+while moved{
+moved=false
+let lo=cuts[g]
+let mid=cuts[g+1]
+let hi=cuts[g+2]
+if mid-lo<=1{
+break
+}
+var left=0
+for i in lo..mid{
+left+=cells[i].len()+2
+}
+var right=0
+for i in mid..hi{
+right+=cells[i].len()+2
+}
+let c=cells[mid-1].len()+2
+if c<left-right and right+c<=cap{
+cuts.set(g+1,mid-1)
+moved=true
+}
+}
+g-=1
+}
+var out:List[sqlite.WGroup]=[]
+for g in 0..cuts.len()-1{
+out.push(sqlite.WGroup{lo:cuts[g],hi:cuts[g+1]})
+}
+out
+}
+impl sqlite.Pager{
+// A page as this insert sees it: the pages it has changed, else the pager's.
+fn wget(mut self,mut wx:sqlite.Wx,pno:Int)->Res[Bytes,sqlite.Err]!fs{
+match wx.ov.get(pno){
+some(b)=>return ok(b)
+none=>{}
+}
+if pno==1{
+return ok(wx.p1)
+}
+self.read_page(pno)
+}
+// A page for a new cell of the tree: from the free list (a leaf of the first trunk, or the trunk itself when it has no leaves), else the next page of the file, skipping the page the lock byte is in. A leaf of the free list is never read: the page is written whole.
+fn walloc(mut self,mut wx:sqlite.Wx)->Res[Int,sqlite.Err]!fs{
+let free=sqlite.rd32(wx.head,36)
+let trunk=sqlite.rd32(wx.head,32)
+if free>0 and trunk!=0{
+if trunk>wx.top{
+return err(sqlite.corrupt("the free list names page {trunk}, which is not in the database"))
+}
+let tb=self.wget(mut wx,trunk)?
+let leaves=sqlite.rd32(tb,4)
+if leaves>(wx.usable-8)/4{
+return err(sqlite.corrupt("a free-list trunk holds {leaves} pages, more than fit"))
+}
+var h=wx.head
+if leaves>0{
+let leaf=sqlite.rd32(tb,8+4*(leaves-1))
+if leaf<2 or leaf>wx.top or leaf==wx.lock{
+return err(sqlite.corrupt("the free list names page {leaf}, which cannot be a free page"))
+}
+wx.ov.insert(trunk,sqlite.put32_into(tb,4,leaves-1))
+if wx.mu!=3{
+wx.head=sqlite.put32_into(h,36,free-1)
+}
+wx.reused+=1
+return ok(leaf)
+}
+// a trunk with no leaves is itself the page
+wx.head=sqlite.put32_into(sqlite.put32_into(h,32,sqlite.rd32(tb,0)),36,free-1)
+wx.reused+=1
+return ok(trunk)
+}
+var n=wx.top+1
+if n==wx.lock and wx.mu!=4{
+wx.ov.insert(n,sqlite.zero_page(wx.ps))
+wx.top=n
+n+=1
+}
+wx.top=n
+ok(n)
+}
+// The rowid after the largest one of the tree (1 for an empty tree): the right-most path.
+fn wmax(mut self,mut wx:sqlite.Wx,root:Int)->Res[Int,sqlite.Err]!fs{
+var pno=root
+for _d in 0..21{
+let pg=sqlite.w_parse(self.wget(mut wx,pno)?,pno,wx.usable)?
+if pg.kind==13{
+if pg.keys.is_empty(){
+if pno==root{
+return ok(0)
+}
+return err(sqlite.corrupt("a leaf of the table has no cells"))
+}
+return ok(pg.keys[pg.keys.len()-1])
+}
+if pg.right<2 or pg.right>wx.top{
+return err(sqlite.corrupt("a child page number is outside the database"))
+}
+pno=pg.right
+}
+err(sqlite.corrupt("a b-tree is deeper than 20 levels"))
+}
+// One insert: everything it changes ends in `wx.ov` and `wx.head`; the caller gives it to the pager.
+fn winsert(mut self,mut wx:sqlite.Wx,root:Int,rowid:Opt[Int],payload:Bytes)->Res[Int,sqlite.Err]!fs{
+let usable=wx.usable
+var key=0
+match rowid{
+some(r)=>{
+key=r
+}
+none=>{
+let m=self.wmax(mut wx,root)?
+if m==9223372036854775807{
+return err(sqlite.Err.BadArgument("the largest rowid is in use: give a rowid"))
+}
+key=m+1
+}
+}
+// the path from the root: the page, the cell followed (the cell count for the right-most child)
+var pnos:List[Int]=[]
+var pages:List[sqlite.WPage]=[]
+var idxs:List[Int]=[]
+var pno=root
+var depth=0
+while true{
+if depth>20{
+return err(sqlite.corrupt("a b-tree is deeper than 20 levels"))
+}
+let pg=sqlite.w_parse(self.wget(mut wx,pno)?,pno,usable)?
+pnos.push(pno)
+pages.push(pg)
+if pg.kind==13{
+idxs.push(0)
+break
+}
+var next=pg.right
+var at=pg.keys.len()
+for i in 0..pg.keys.len(){
+if key<=pg.keys[i]{
+next=sqlite.rd32(pg.cells[i],0)
+at=i
+break
+}
+}
+if next<2 or next>wx.top or next==wx.lock{
+return err(sqlite.corrupt("a child page number is outside the database"))
+}
+idxs.push(at)
+pno=next
+depth+=1
+}
+// the cell, with the overflow pages of a payload that does not fit
+let total=payload.len()
+let local=sqlite.local_size(total,usable)
+var head=Bytes.join_all([Bytes.of(sqlite.varint_bytes(total)),Bytes.of(sqlite.varint_bytes(key)),payload.slice(0,local)])
+if local<total{
+let per=usable-4
+let npages=(total-local+per-1)/per
+var ov:List[Int]=[]
+for _i in 0..npages{
+ov.push(self.walloc(mut wx)?)
+}
+var off=local
+for i in 0..npages{
+let take=sqlite.imin(per,total-off)
+let next=if i+1<npages and not(wx.mu==2 and i==0){ov[i+1]}else{0}
+wx.ov.insert(ov[i],Bytes.join_all([sqlite.put32(next),payload.slice(off,off+take),sqlite.zero_page(per-take)]))
+off+=take
+}
+head=Bytes.join_all([head,sqlite.put32(ov[0])])
+}
+var cell=head
+if cell.len()<4{
+cell=Bytes.join_all([cell,sqlite.zero_page(4-cell.len())])
+}
+// into the leaf, in key order
+var level=pnos.len()-1
+var cur=pages[level]
+var at=cur.keys.len()
+for i in 0..cur.keys.len(){
+if cur.keys[i]==key{
+return err(sqlite.Err.Constraint("a row with rowid {key} exists"))
+}
+if key<cur.keys[i]{
+at=i
+break
+}
+}
+if wx.mu==5{
+at=0
+}
+let appended=at==cur.keys.len()
+var cells=cur.cells
+cells.insert(at,cell)
+var kind=13
+var right=0
+var first=true
+// settle the page at `level` with `cells`; when it is too full, split it and put the divider keys in the page above
+while true{
+let here=pnos[level]
+if sqlite.w_fits(here,kind,cells,usable){
+wx.ov.insert(here,sqlite.w_lay(if here==1{wx.head}else{Bytes.of([])},kind,cells,right,wx.ps,usable))
+break
+}
+// the groups, each page's cells, and the keys that go up
+var groups:List[List[Bytes]]=[]
+var rights:List[Int]=[]
+var divs:List[Int]=[]
+if kind==13{
+let gs=sqlite.w_leaf_groups(cells,usable-8,first and appended and cells.len()>1)
+for g in gs{
+groups.push(cells[g.lo..g.hi])
+rights.push(0)
+}
+for g in 0..gs.len()-1{
+let last=gs[g].hi-1
+divs.push(sqlite.w_key_of(cells[if wx.mu==1 and last+1<cells.len(){last+1}else{last}],13))
+}
+}else{
+let n=cells.len()
+var m=n/2
+if m<1 or m+2>n{
+return err(sqlite.corrupt("an interior page with {n} cells cannot be split"))
+}
+groups.push(cells[0..m])
+rights.push(sqlite.rd32(cells[m],0))
+divs.push(sqlite.w_key_of(cells[m],5))
+groups.push(cells[m+1..n])
+rights.push(right)
+}
+first=false
+let k=groups.len()
+// the pages of the groups: the root takes none of them (it keeps its number and becomes the parent), another page keeps the first
+var gp:List[Int]=[]
+for g in 0..k{
+if g==0 and level>0{
+gp.push(here)
+}else{
+gp.push(self.walloc(mut wx)?)
+}
+}
+for g in 0..k{
+let pg_cells=groups[g]
+if not sqlite.w_fits(gp[g],kind,pg_cells,usable){
+return err(sqlite.corrupt("a split left cells that do not fit a page"))
+}
+wx.ov.insert(gp[g],sqlite.w_lay(Bytes.of([]),kind,pg_cells,rights[g],wx.ps,usable))
+}
+if level==0{
+// the root becomes an interior page over the new pages
+var rc:List[Bytes]=[]
+for g in 0..k-1{
+rc.push(sqlite.w_interior_cell(gp[g],divs[g]))
+}
+cells=rc
+right=gp[k-1]
+kind=5
+continue
+}
+// the page above: its cell for this page now names the first group, and the others follow it
+let up=pages[level-1]
+let ui=idxs[level-1]
+var nc:List[Bytes]=[]
+for i in 0..ui{
+nc.push(up.cells[i])
+}
+for g in 0..k-1{
+nc.push(sqlite.w_interior_cell(gp[g],divs[g]))
+}
+if ui<up.cells.len(){
+nc.push(sqlite.w_interior_cell(gp[k-1],up.keys[ui]))
+for i in ui+1..up.cells.len(){
+nc.push(up.cells[i])
+}
+right=up.right
+}else{
+right=gp[k-1]
+}
+cells=nc
+kind=5
+level-=1
+}
+ok(key)
+}
+}
+// The key of a cell as stored: the rowid of a leaf cell, the key of an interior one.
+fn w_key_of(cell:Bytes,kind:Int)->Int{
+if kind==5{
+let(k,_n)=sqlite.varint(cell,4,cell.len())
+return k
+}
+let(_s,p)=sqlite.varint(cell,0,cell.len())
+let(k,_n)=sqlite.varint(cell,p,cell.len())
+k
+}
+impl sqlite.Pager{
+/// For the tests: the byte of the file that SQLite locks (1073741824 for every database it makes); the page that holds it is never used. A test sets it low (page 20 of 4096 is
+/// byte 77824) so that no 1 GiB file is needed.
+pub fn with_pending_byte(self,byte:Int)->sqlite.Pager{
+var p=self
+p.pending=if byte<0{1073741824}else{byte}
+p
+}
+/// For the tests of the tests: a writer with one deliberate fault, so that the model and crash tests can show they notice. 1: the key that goes up at a leaf split is the first key of the next page. 2: the first overflow page of a chain does not name the next. 3: a leaf taken from the free list is not counted off. 4: the lock-byte page is used. 5: a new cell goes before the others.
+pub fn with_writer_mutant(self,n:Int)->sqlite.Pager{
+var p=self
+p.wmut=n
+p
+}
+/// For the tests: count the reads of each page (`reads_of`).
+pub fn with_read_log(self,on:Bool)->sqlite.Pager{
+var p=self
+p.rlog_on=on
+p
+}
+/// How many times page `n` was read through `read_page` since the log was turned on (the writer reads only the pages of the tree it walks and the trunk of the free list, never a free leaf).
+pub fn reads_of(self,n:Int)->Int{
+self.rlog.get(n).unwrap_or(0)
+}
+/// The database as it is now, the transaction in progress included: its header fields, `tables` and `indexes` (read through the pager's mine pages, so a table made a moment ago is there).
+pub fn schema(mut self)->Res[sqlite.Db,sqlite.Err]!fs{
+self.alive()?
+if self.count<1{
+return err(sqlite.Err.Unsupported("a database with no pages"))
+}
+let p1=self.read_page(1)?
+let n=self.count*self.page_size
+let head=sqlite.put32_into(sqlite.put32_into(p1.slice(0,sqlite.imin(100,p1.len())),28,self.count),92,if p1.len()>=28{sqlite.rd32(p1,24)}else{0})
+let db0=sqlite.open_head(head,n,true)?
+var st=sqlite.new_scan(db0.page_count+1)
+let ps=self.page_size
+let f=self.db
+let dirty=self.dirty
+sqlite.load_schema(db0,mut st,|pno|match dirty.get(pno){
+some(b)=>ok(b)
+none=>sqlite.fread(f,ps,pno)
+})
+}
+/// Adds a row to the table b-tree whose root page is `root` and answers its rowid: `rowid` (a rowid that is there is `Constraint`) or, with `none`, the largest plus one. `values` is the
+/// record as stored (for a table with an `INTEGER PRIMARY KEY`, `Null` in its place). The record is built as file format 2.1 says (`encode_record`), a payload that does not fit the page
+/// goes to overflow pages, a full page is split up to the root (which keeps its page number), pages come from the free list before the file grows, and the lock-byte page is never used.
+/// Without a transaction the insert is one of its mine (committed, or rolled back on an error); inside `begin` it joins the transaction and a failed insert changes nothing of it. No
+/// index, constraint or default is applied here: `insert_row` is the call that knows the table. Only a database with UTF-8 text, no auto-vacuum and the rollback journal.
+pub fn insert_record(mut self,root:Int,rowid:Opt[Int],values:List[sqlite.Value])->Res[Int,sqlite.Err]!fs{
+self.alive()?
+if values.is_empty(){
+return err(sqlite.Err.BadArgument("a row needs at least one value"))
+}
+let mine=not self.active
+if mine{
+self.begin()?
+}
+let r=self.winsert_txn(root,rowid,values)
+if not mine{
+return r
+}
+match r{
+ok(id)=>{
+self.commit()?
+ok(id)
+}
+err(e)=>{
+if self.failed==""{
+let _x=self.rollback()
+}
+err(e)
+}
+}
+}
+/// Adds the row `row` (one value for each column, in order) to the table `table`: the `INTEGER PRIMARY KEY` column gives the rowid (`Null` is the next one) and is stored as `Null`.
+/// Values are stored as given (no affinity, no default, no NOT NULL or CHECK yet), and a table that has an index (a UNIQUE or a PRIMARY KEY that is not the rowid makes one), is
+/// WITHOUT ROWID, is virtual, has a generated column or AUTOINCREMENT is `Unsupported` until the index and constraint work of 9.238.
+pub fn insert_row(mut self,table:Str,row:List[sqlite.Value])->Res[Int,sqlite.Err]!fs{
+let db=self.schema()?
+let t=db.lookup_table(table)?
+if t.is_virtual or t.without_rowid or not t.parsed{
+return err(sqlite.Err.Unsupported("`{table}` is virtual, WITHOUT ROWID or not understood: it cannot be written yet"))
+}
+for en in db.schema{
+if en.kind=="index" and en.table.lower()==t.name.lower(){
+return err(sqlite.Err.Unsupported("`{table}` has an index (`{en.name}`): index maintenance is not written yet"))
+}
+}
+if t.sql.upper().contains("AUTOINCREMENT"){
+return err(sqlite.Err.Unsupported("`{table}` is AUTOINCREMENT: sqlite_sequence is not written yet"))
+}
+for c in t.columns{
+if c.hidden!=0{
+return err(sqlite.Err.Unsupported("`{table}` has a generated column"))
+}
+}
+if row.len()!=t.columns.len(){
+return err(sqlite.Err.BadArgument("`{table}` has {t.columns.len()} columns, the row has {row.len()}"))
+}
+var rowid:Opt[Int]=none
+var values=row
+if t.rowid_column>=0{
+match row[t.rowid_column]{
+Null=>{}
+Int(n)=>{
+rowid=some(n)
+}
+_=>return err(sqlite.Err.BadArgument("the INTEGER PRIMARY KEY of `{table}` must be an integer or NULL"))
+}
+values.set(t.rowid_column,sqlite.Value.Null)
+}
+self.insert_record(t.root,rowid,values)
+}
+// One insert in the transaction that is open: the pages are built in `Wx` and given to the pager when the insert has worked.
+fn winsert_txn(mut self,root:Int,rowid:Opt[Int],values:List[sqlite.Value])->Res[Int,sqlite.Err]!fs{
+if self.count<1{
+return err(sqlite.Err.Unsupported("a database with no pages: make it first"))
+}
+let p1=self.read_page(1)?
+if not sqlite.has_magic(p1){
+return err(sqlite.Err.NotSqlite)
+}
+let ps=self.page_size
+let raw=sqlite.rd16(p1,16)
+if(if raw==1{65536}else{raw})!=ps{
+return err(sqlite.corrupt("the header says another page size than the pager has"))
+}
+if sqlite.rd32(p1,52)!=0 or sqlite.rd32(p1,64)!=0{
+return err(sqlite.Err.Unsupported("an auto-vacuum database has pointer-map pages the writer does not keep"))
+}
+if sqlite.rd32(p1,56)>1{
+return err(sqlite.Err.Unsupported("only UTF-8 databases are written"))
+}
+let usable=ps-p1[20]
+if usable<480{
+return err(sqlite.corrupt("the page has fewer than 480 usable bytes"))
+}
+if root<1 or root>self.count{
+return err(sqlite.Err.BadArgument("page {root} is not in the database"))
+}
+var wx=sqlite.Wx{ov:Map.new(),top:self.count,ps:ps,usable:usable,fmt:sqlite.rd32(p1,44),head:p1.slice(0,100),p1:p1,lock:self.pending/ps+1,reused:0,mu:self.wmut}
+let payload=sqlite.encode_record(values,wx.fmt)
+let id=self.winsert(mut wx,root,rowid,payload)?
+let had1=wx.ov.contains(1)
+let head=sqlite.put32_into(wx.head,28,wx.top)
+let moved=head!=p1.slice(0,100)
+let base=match wx.ov.get(1){
+some(b)=>b
+none=>p1
+}
+let order=wx.ov.keys().sorted()
+for k in order{
+if k==1{
+continue
+}
+self.write_page(k,wx.ov.get(k).unwrap_or(p1))?
+}
+if had1 or moved{
+self.write_page(1,Bytes.join_all([head,base.slice(100,base.len())]))?
+}
+ok(id)
 }
 }
 // ====================================================================================================
@@ -6060,6 +6802,10 @@ priv sector:Int
 priv mutant:Int
 priv stamp:Bool
 priv serial:Int
+priv pending:Int
+priv rlog:Map[Int,Int]
+priv rlog_on:Bool
+priv wmut:Int
 }
 fn pager_io(e:fs.Err)->sqlite.Err{
 sqlite.Err.Io(e.text())
@@ -6159,7 +6905,7 @@ return err(sqlite.Err.Wal)
 err(_)=>{}
 }
 }
-ok(sqlite.Pager{path:path,db:db,page_size:ps,count:len/ps,base:len/ps,dirty:Map.new(),active:false,failed:"",sector:512,mutant:0,stamp:true,serial:0})
+ok(sqlite.Pager{path:path,db:db,page_size:ps,count:len/ps,base:len/ps,dirty:Map.new(),active:false,failed:"",sector:512,mutant:0,stamp:true,serial:0,pending:1073741824,rlog:Map.new(),rlog_on:false,wmut:0})
 }
 // Rolls the hot journal of the database at `path` back, if there is one (file format 3.4): the pages of the journal are written back while their checksums hold (a torn
 // tail is the end), the database is cut to the size it had, made durable, and the journal is deleted and the directory made durable. A journal that is not hot (no
@@ -6296,6 +7042,9 @@ pub fn read_page(mut self,n:Int)->Res[Bytes,sqlite.Err]!fs{
 self.alive()?
 if n<1 or n>self.count{
 return err(sqlite.Err.BadArgument("page {n} is outside the database"))
+}
+if self.rlog_on{
+self.rlog.insert(n,self.rlog.get(n).unwrap_or(0)+1)
 }
 match self.dirty.get(n){
 some(b)=>return ok(b)

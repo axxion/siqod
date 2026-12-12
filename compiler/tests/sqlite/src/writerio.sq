@@ -1,0 +1,83 @@
+// The writer on real files (9.236), for Python to check: `writerio DIR` makes w512.db, w1024.db, w4096.db and w65536.db in DIR, each from a new database with random inserts
+// of every payload edge (rowids given and not, some rejected as duplicates, transactions of several inserts), compares what the reader of std.sqlite finds with the model
+// after each commit and prints one line per file. The test then asks Python for `integrity_check`, for the same rows, and to write into the files itself.
+use std.fs
+use std.sqlite
+use std.env
+use pkg.wlib
+
+fn read_all(path:Str)->Bytes!fs{
+let f=fs.open(path).unwrap()
+let n=f.len().unwrap()
+let b=f.read_exact_at(0,n).unwrap()
+f.close().unwrap()
+b
+}
+fn model_text(model:Map[Int,List[sqlite.Value]])->List[Str]{
+var out:List[Str]=[]
+for k in model.keys().sorted(){
+out.push("{k}:"+wlib.row_text(model.get(k).unwrap()))
+}
+out
+}
+fn file_text(path:Str)->Res[List[Str],sqlite.Err]!fs{
+let db=sqlite.from_bytes(read_all(path)).unwrap()
+let rows=db.scan_with_rowid("t")?
+ok(rows.map(|r|"{r.0}:"+wlib.row_text(r.1)))
+}
+fn one(dir:Str,ps:Int,seed:Int,ops:Int)->Res[Str,Str]!fs{
+let path="{dir}/w{ps}.db"
+let _gone=fs.remove(path)
+var p=wlib.make_db(path,ps,512).map_err(|e|"{e}")?
+var model:Map[Int,List[sqlite.Value]]=Map.new()
+var r=wlib.Rng{s:seed}
+var dups=0
+for i in 0..ops{
+let op=wlib.gen_op(mut r,ps,ops*3,ps<=4096,false)
+let batch=r.below(6)==0
+if batch and not p.in_transaction(){
+p.begin().map_err(|e|"{e}")?
+}
+match p.insert_record(2,op.rowid,[sqlite.Value.Null,op.a,op.b]){
+ok(id)=>{
+model.insert(id,[sqlite.Value.Int(id),op.a,op.b])
+}
+err(e)=>{
+match e{
+Constraint(_)=>{
+dups+=1
+}
+_=>return err("insert {i}: {e}")
+}
+}
+}
+if p.in_transaction() and r.below(4)==0{
+p.commit().map_err(|e|"{e}")?
+}
+if not p.in_transaction() and i%50==49{
+let got=file_text(path).map_err(|e|"{e}")?
+if got!=model_text(model){
+return err("{path}: the rows of the file are not the model's after {i+1} inserts")
+}
+}
+}
+if p.in_transaction(){
+p.commit().map_err(|e|"{e}")?
+}
+let pages=p.page_count()
+p.close().map_err(|e|"{e}")?
+let got=file_text(path).map_err(|e|"{e}")?
+if got!=model_text(model){
+return err("{path}: the rows of the file are not the model's at the end")
+}
+ok("w{ps}.db: {model.len()} rows, {dups} rowids refused, {pages} pages")
+}
+fn main()->Res[(),Str]!fs!io!env{
+let dir=arg(0)
+let seed=if env.args().len()>1{env.args()[1].parse_int().unwrap_or(1)}else{1}
+let ops=if env.args().len()>2{env.args()[2].parse_int().unwrap_or(600)}else{600}
+for ps in [512,1024,4096,65536]{
+print(one(dir,ps,seed*1000+ps,ops)?)
+}
+ok(())
+}

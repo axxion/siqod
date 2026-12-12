@@ -1,0 +1,207 @@
+// Helpers of the writer tests (9.236): a new database made with the pager, a deterministic generator, and the model a table is compared with.
+use std.fs
+use std.sqlite
+
+pub struct Rng{
+pub s:Int
+}
+impl Rng{
+pub fn next(mut self)->Int{
+self.s=self.s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+(self.s>>33)&2147483647
+}
+pub fn below(mut self,n:Int)->Int{
+if n<=1{
+return 0
+}
+self.next()%n
+}
+}
+pub fn put16(mut b:Buf[U8],at:Int,v:Int){
+b[at]=((v>>8)&255).to[U8]()
+b[at+1]=(v&255).to[U8]()
+}
+pub fn put32(mut b:Buf[U8],at:Int,v:Int){
+b[at]=((v>>24)&255).to[U8]()
+b[at+1]=((v>>16)&255).to[U8]()
+b[at+2]=((v>>8)&255).to[U8]()
+b[at+3]=(v&255).to[U8]()
+}
+// Page 1 of a new database: the 100-byte header and an empty table leaf (the schema table).
+pub fn first_page(ps:Int)->Bytes{
+var b:Buf[U8]=Buf.new(ps)
+let m="SQLite format 3".to_bytes()
+for i in 0..15{
+b[i]=m[i].to[U8]()
+}
+put16(mut b,16,if ps==65536{1}else{ps})
+b[18]=1.to[U8]()
+b[19]=1.to[U8]()
+b[21]=64.to[U8]()
+b[22]=32.to[U8]()
+b[23]=32.to[U8]()
+put32(mut b,40,1)
+put32(mut b,44,4)
+put32(mut b,56,1)
+put32(mut b,96,3045000)
+b[100]=13.to[U8]()
+if ps<65536{
+put16(mut b,105,ps)
+}
+b.to_bytes()
+}
+// An empty table leaf.
+pub fn empty_leaf(ps:Int)->Bytes{
+var b:Buf[U8]=Buf.new(ps)
+b[0]=13.to[U8]()
+if ps<65536{
+put16(mut b,5,ps)
+}
+b.to_bytes()
+}
+/// A database of one page size with the tables `t(id INTEGER PRIMARY KEY, a, b)` on page 2 and `u(x, y)` on page 3, the schema rows written by the writer itself.
+pub fn make_db(path:Str,ps:Int,sector:Int)->Res[sqlite.Pager,sqlite.Err]!fs{
+var p=sqlite.pager_open(path,ps)?.with_sector(sector)
+p.begin()?
+p.write_page(1,first_page(ps))?
+p.write_page(2,empty_leaf(ps))?
+p.write_page(3,empty_leaf(ps))?
+p.commit()?
+p.begin()?
+let _a=p.insert_record(1,none,[sqlite.Value.Text("table"),sqlite.Value.Text("t"),sqlite.Value.Text("t"),sqlite.Value.Int(2),sqlite.Value.Text("CREATE TABLE t(id INTEGER PRIMARY KEY, a, b)")])?
+let _b=p.insert_record(1,none,[sqlite.Value.Text("table"),sqlite.Value.Text("u"),sqlite.Value.Text("u"),sqlite.Value.Int(3),sqlite.Value.Text("CREATE TABLE u(x, y)")])?
+p.commit()?
+ok(p)
+}
+// A text of `n` bytes that depends on `seed` (ASCII, so the length is the byte length).
+pub fn text_of(seed:Int,n:Int)->Str{
+var parts:List[Str]=[]
+var left=n
+var k=seed
+while left>0{
+let piece="{k%1000003}-"
+if piece.byte_len()>left{
+parts.push("x".repeat(left))
+left=0
+}else{
+parts.push(piece)
+left-=piece.byte_len()
+k=(k*31+7)%1000003
+}
+}
+parts.join("")
+}
+/// The record sizes (the payload of a cell) that matter for a table leaf of usable size `u`: the smallest, a few, X-1, X and X+1 (X = u-35: the most a cell keeps in its page),
+/// M and M+1, the places where K is chosen (K = X and K = X+1: the first overflow page is full or one byte over), three pages and seventy.
+pub fn payload_sizes(u:Int)->List[Int]{
+let x=u-35
+let m=(u-12)*32/255-23
+[4,5,40,x-1,x,x+1,m,m+1,x+u-5,x+u-4,x+u-3,3*u,70*u]
+}
+/// The length of a text that makes the record of `[Null, Text, Null]` exactly `p` bytes (the table `t`).
+pub fn text_len_for(p:Int)->Int{
+var n=if p>8{p-8}else{0}
+while n<=p{
+if sqlite.encode_record([sqlite.Value.Null,sqlite.Value.Text("x".repeat(n)),sqlite.Value.Null],4).len()==p{
+return n
+}
+n+=1
+}
+0
+}
+pub fn row_text(vals:List[sqlite.Value])->Str{
+vals.map(|v|"{v}").join("|")
+}
+/// A page of zeros.
+pub fn zeros(n:Int)->Bytes{
+let b:Buf[U8]=Buf.new(n)
+b.to_bytes()
+}
+
+/// One random insert for a table t(id INTEGER PRIMARY KEY, a, b): the rowid (none: the next one), the text a (small, or the size of a payload edge, or a few pages), a value b.
+/// `big` allows the payloads of seventy pages, `fat` makes the small ones a few hundred bytes (so that a few inserts fill a page).
+pub struct Op{
+pub rowid:Opt[Int]
+pub a:sqlite.Value
+pub b:sqlite.Value
+}
+pub fn gen_op(mut r:Rng,ps:Int,span:Int,big:Bool,fat:Bool)->Op{
+let rowid=if r.below(100)<55{none}else{some(r.below(span)+1)}
+let k=r.below(100)
+var n=r.below(60)
+if k>=70 and k<95{
+let sizes=payload_sizes(ps)
+let sz=sizes[r.below(sizes.len()-1)]
+n=text_len_for(sz)
+}else if k>=95{
+n=r.below(3*ps)
+}
+if fat and k<70{
+n=200+r.below(1200)
+}
+if big and r.below(200)==0{
+n=text_len_for(70*ps)
+}
+let a=sqlite.Value.Text(text_of(r.next(),n))
+let t=r.below(6)
+let b=if t==0{sqlite.Value.Null}else if t==1{sqlite.Value.Real(r.below(100000).to[Float]()/8.0)}else if t==2{sqlite.Value.Blob(Bytes.of([r.below(256),r.below(256),r.below(256)]))}else{sqlite.Value.Int(r.below(2000000000)-1000000000)}
+Op{rowid:rowid,a:a,b:b}
+}
+/// A new database like `make_db` with `nfree` free pages after the three: trunks of 60 leaves each, the leaves full of 0xA5 (a page that is used without being written whole shows).
+pub fn make_db_free(path:Str,ps:Int,sector:Int,nfree:Int)->Res[sqlite.Pager,sqlite.Err]!fs{
+var p=make_db(path,ps,sector)?
+if nfree==0{
+return ok(p)
+}
+p.begin()?
+var h=p.read_page(1)?.to_buf()
+put32(mut h,32,4)
+put32(mut h,36,nfree)
+p.write_page(1,h.to_bytes())?
+var at=4
+var left=nfree
+while left>0{
+let trunk=at
+var leaves=left-1
+if leaves>60{
+leaves=60
+}
+left-=1+leaves
+let next=if left>0{trunk+1+leaves}else{0}
+var t:Buf[U8]=Buf.new(ps)
+put32(mut t,0,next)
+put32(mut t,4,leaves)
+for k in 0..leaves{
+put32(mut t,8+4*k,trunk+1+k)
+}
+p.write_page(trunk,t.to_bytes())?
+for k in 0..leaves{
+var junk:Buf[U8]=Buf.new(ps)
+junk.fill(165.to[U8]())
+p.write_page(trunk+1+k,junk.to_bytes())?
+}
+at=trunk+1+leaves
+}
+p.commit()?
+ok(p)
+}
+/// The number of pages the free list of this file names (the trunks and their leaves), or -1 when the list loops or leaves the file.
+pub fn free_listed(file:Bytes,ps:Int)->Int{
+let pages=file.len()/ps
+var t=be32(file,32)
+var n=0
+var guard=0
+while t!=0{
+if t>pages or guard>pages{
+return -1
+}
+let off=(t-1)*ps
+n+=1+be32(file,off+4)
+t=be32(file,off)
+guard+=1
+}
+n
+}
+pub fn be32(b:Bytes,at:Int)->Int{
+b[at]*16777216+b[at+1]*65536+b[at+2]*256+b[at+3]
+}
