@@ -1064,14 +1064,14 @@ affinity: integrity_check reports, quick_check reports, foreign_key_check silent
 }
 
 /// `src/idx.sq` on the interpreter: NOT NULL, UNIQUE, a rowid in use and a NULL in a UNIQUE key; a refused row changes nothing (the file is compared outside `begin`, every page the pager sees
-/// inside it); a transaction takes refusals as they come; the affinity of a column; the tables the writer refuses (twenty kinds) are `Unsupported` before the file is touched; a table
-/// WITHOUT ROWID by its key; keys that overflow.
+/// inside it); a transaction takes refusals as they come; the affinity of a column; the tables the writer refuses (25 kinds) are `Unsupported` before the file is touched; a file of
+/// schema format 3 (no DESC, no serial types 8 and 9); a table WITHOUT ROWID by its key; keys that overflow.
 #[test]
 fn the_index_writer_enforces_its_constraints_and_refuses_the_tables_it_cannot_keep() {
     let pkg = package("sqlite-idx");
     let o = common::siq_in(&pkg, &["test", "src/idx.sq"]);
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
-    assert!(o.stdout.contains("6 passed, 0 failed"), "{}", o.stdout);
+    assert!(o.stdout.contains("7 passed, 0 failed"), "{}", o.stdout);
     let o = common::siq_in(&pkg, &["test", "src/idx2.sq"]);
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     assert!(o.stdout.contains("1 passed, 0 failed"), "{}", o.stdout);
