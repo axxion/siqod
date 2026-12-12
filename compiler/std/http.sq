@@ -1005,6 +1005,146 @@ err(e)=>err(e)
 pub fn close(self)!net{
 self.l.close()
 }
+/// The server with isolation: a handler (and a `takeover`) that traps does not end the program and does not touch the other connections; see `Isolated`. The interpreter and `siq test --sim` only: a native, freestanding or `wasm` build of a program that calls it is refused (`E0526`).
+pub fn isolate(self)->http.Isolated{
+http.Isolated{srv:self,budget:1000,traps:Atomic.new(0),seq:Atomic.new(0)}
+}
+// What a server stops accepting and answering: the first half of `shutdown`, which does not wait.
+fn drain_now(self)!net{
+self.ctl.mode.store(1)
+self.l.close()
+}
+}
+/// A server that runs each handler call as a child task under a supervisor (`Server.isolate`), so that a trap in a handler is contained: the client of that request gets a `500` with the fixed body `internal server error` and the number of the request (nothing of the message, the path or the trace), or, when the answer had been started already (`serve_stream`: `x.start`; a `takeover` after its `101`), its connection is closed (HTTP/2: its stream is reset) and the client sees a body that is not complete, never a `200` with an error text in it. The message, the function and the number go to standard error, one line each (`http: request N trapped: ... (in f); contained trap K`; the trace is not kept). Every other connection, and the next request on the same connection, go on. What is contained is a trap of the handler and of what it started in `task.scope`; a trap in the server's own code (the reading of a head, a limit) is not, it ends the program as before, and so are the cases that always do (`siq topic tasks`: a stack overflow, out of memory, a change in place of a `Shared` value). A handler that traps leaks what its locals held at that moment, so the server keeps a budget: after `with_budget` contained traps (1,000 by default) it stops accepting, answers the connections it has and ends with a trap of its own (status 101), so that a supervisor of the system starts a clean process; a budget of 0 is no isolation. Interpreter and `--sim` only (`E0526` natively).
+pub struct Isolated{
+priv srv:http.Server
+priv budget:Int
+priv traps:Atomic[Int]
+priv seq:Atomic[Int]
+}
+impl http.Isolated{
+/// The server with this budget of contained traps (see `Isolated`; 0: a handler that traps ends the program, as without `isolate`).
+pub fn with_budget(self,n:Int)->http.Isolated{
+http.Isolated{srv:self.srv,budget:n,traps:self.traps,seq:self.seq}
+}
+/// How many traps were contained so far (what a metrics endpoint reads).
+pub fn traps(self)->Int{
+self.traps.load()
+}
+/// The server underneath (`port`, `shutdown`, `connections`, the limits).
+pub fn server(self)->http.Server{
+self.srv
+}
+/// The port the server listens on.
+pub fn port(self)->Int!net{
+self.srv.port()
+}
+/// `Server.serve`, with each handler call contained.
+pub fn serve[e](self,handler:|http.Request|->http.Response!e)->http.Err!net!async!stdio!e{
+if self.budget==0{
+return self.srv.serve(handler)
+}
+let me=self
+let e=self.srv.serve(|req|me.guarded(req,handler))
+self.ended(e)
+}
+/// `Server.serve_stream`, with each handler call contained.
+pub fn serve_stream[e](self,handler:|http.Request,http.Exchange|->()!e)->http.Err!net!async!stdio!e{
+if self.budget==0{
+return self.srv.serve_stream(handler)
+}
+let me=self
+let e=self.srv.serve_stream(|req,x|me.guarded_stream(req,x,handler))
+self.ended(e)
+}
+/// `Server.serve_upgrade`, with each handler call and each `takeover` contained (a `takeover` that traps has its connection closed).
+pub fn serve_upgrade[e](self,handler:|http.Request|->http.Response!e,takeover:|http.Request,http.Upgraded|->()!e)->http.Err!net!async!stdio!e{
+if self.budget==0{
+return self.srv.serve_upgrade(handler,takeover)
+}
+let me=self
+let e=self.srv.serve_upgrade(|req|me.guarded(req,handler),|req,u|me.guarded_takeover(req,u,takeover))
+self.ended(e)
+}
+// What `serve` returns: with the budget used up the server has drained, and ends with a trap, which is the status 101 of a program that a supervisor of the system restarts.
+fn ended(self,e:http.Err)->http.Err{
+if self.budget>0 and self.traps.load()>=self.budget{
+panic("http server: {self.traps.load()} contained traps used up the budget of {self.budget}; the server drained and ends so that a clean process takes over")
+}
+e
+}
+// One trap kept: counted, logged, and when it was the last one of the budget the server stops accepting.
+fn lost(self,n:Int,t:task.Trap)!net!stdio{
+let k=self.traps.add(1)+1
+io.eprint("http: request {n} trapped: {http.shown(t.message)} (in {http.shown(t.where)}); contained trap {k}")
+if self.budget>0 and k>=self.budget{
+self.srv.drain_now()
+}
+}
+fn guarded[e](self,req:http.Request,handler:|http.Request|->http.Response!e)->http.Response!async!stdio!net!e{
+let n=self.seq.add(1)+1
+match task.supervise(|s|s.spawn(||handler(req)).try_join()){
+ok(r)=>r
+err(t)=>{
+self.lost(n,t)
+http.reply(500,"internal server error (request {n})")
+}
+}
+}
+fn guarded_stream[e](self,req:http.Request,x:http.Exchange,handler:|http.Request,http.Exchange|->()!e)->()!async!stdio!net!e{
+let n=self.seq.add(1)+1
+match task.supervise(|s|s.spawn(||handler(req,x)).try_join()){
+ok(_)=>{}
+err(t)=>{
+self.lost(n,t)
+x.after_trap(n)
+}
+}
+}
+fn guarded_takeover[e](self,req:http.Request,u:http.Upgraded,takeover:|http.Request,http.Upgraded|->()!e)->()!async!stdio!net!e{
+let n=self.seq.add(1)+1
+match task.supervise(|s|s.spawn(||takeover(req,u)).try_join()){
+ok(_)=>{}
+err(t)=>{
+self.lost(n,t)
+u.abandon()
+}
+}
+}
+}
+impl http.Exchange{
+// A handler of `Isolated.serve_stream` trapped: nothing sent yet, the answer is a 500; the head sent, the exchange is cut short (the connection is closed, the stream is reset) so that the client sees a body that is not complete; the response over, nothing.
+fn after_trap(self,n:Int)!net{
+let state=self.st.load()
+if state==0{
+let _s=self.send(http.reply(500,"internal server error (request {n})"))
+}else if state==1{
+self.st.store(2)
+match self.tun{
+some(t)=>t.cancel()
+none=>{
+match self.lend(){
+some(h)=>{
+var x=h
+x.dead=true
+x.keep=false
+self.give(x)
+}
+none=>{}
+}
+}
+}
+}
+}
+}
+impl http.Upgraded{
+// A `takeover` that trapped: the connection is closed as it is (no goodbye over TLS), a tunnel's stream is reset.
+fn abandon(self)!net{
+match self.tun{
+some(t)=>t.cancel()
+none=>self.st.c.close()
+}
+}
 }
 /// A response that switches protocols (status 101) with these headers: what a handler of `serve_upgrade` returns to take its connection over.
 pub fn switching(headers:List[(Str,Str)])->http.Response{
