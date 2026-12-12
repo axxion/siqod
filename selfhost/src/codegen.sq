@@ -14,6 +14,7 @@ use pkg.cabi
 use pkg.types
 use pkg.rc
 use pkg.opt
+use pkg.live
 use pkg.runtime
 use pkg.sys
 use pkg.netsys
@@ -1063,170 +1064,30 @@ out.push(h)
 }
 out
 }
-// Bits of a word of the sets of values below: 62, so that no word is negative and no shift reaches the sign.
-const WORD=62
-// `a` without the bits of `k`.
-fn bits_minus(a:Int,k:Int)->Int{
-a-(a&k)
-}
-// The live intervals, sorted by start, and the positions of calls (9.333: liveness on bit sets, one word of 62 values at a time).
+// The live intervals, sorted by start, and the positions of calls (9.333: liveness on bit sets, one word of 62 values at a time, now in `live.sq`).
 // `intervals_scan` is the version with a list of `Bool` for each block that this replaced: `--verify-regs` makes both and compares them.
 fn intervals(cx:tyctx.Cx,f:sir.Func,order:List[Int],elided:List[Bool],extra:Map[Int,List[Int]])->(List[Interval],List[Int]){
 let nv=f.values.len()
-let nb=f.blocks.len()
-let nw=(nv+WORD-1)/WORD
-var pos_start:List[Int]=[]
-var pos_end:List[Int]=[]
-for _b in 0..nb{
-pos_start.push(0)
-pos_end.push(0)
-}
-var def_pos:List[Int]=[]
-for _v in 0..nv{
-def_pos.push(-1)
-}
-var calls:List[Int]=[]
-var p=0
-for b in order{
-pos_start.set(b,p)
-for v in f.blocks[b].params{
-def_pos.set(v,p)
-}
-p+=2
-for v in f.blocks[b].insts{
-def_pos.set(v,p)
-match f.values[v].def{
-DInst(i)=>{
-if inst_is_call(cx,f,i){
-calls.push(p)
-}
-}
-DParam(_,_)=>{}
-}
-p+=2
-}
-pos_end.set(b,p)
-p+=2
-}
-// The last position where each value is read, and per block the sets of values it reads before it defines them (`gen`) and defines (`kill`),
-// block `b` at words `b*nw ..`.
-var last_use:List[Int]=[]
-for _v in 0..nv{
-last_use.push(-1)
-}
-var gens:List[Int]=[]
-var kills:List[Int]=[]
-for _k in 0..nb*nw{
-gens.push(0)
-kills.push(0)
-}
-for b in order{
-let base=b*nw
-for v in f.blocks[b].params{
-kills.set(base+v/WORD,kills[base+v/WORD]|(1<<(v%WORD)))
-}
-for v in f.blocks[b].insts{
-match f.values[v].def{
-DInst(i)=>{
-// Operands read after an internal call must survive it.
-let after=if inst_call_inside(cx,f,i){1}else{0}
-for u in sir.inst_uses(i){
-let at=def_pos[v]+after
-if at>last_use[u]{
-last_use.set(u,at)
-}
-if kills[base+u/WORD]&(1<<(u%WORD))==0{
-gens.set(base+u/WORD,gens[base+u/WORD]|(1<<(u%WORD)))
-}
-}
-// The operands of an element that is made where it is put (`rc.flat_fusions`) are read here.
-match extra.get(v){
-some(xs)=>{
-for u in xs{
-if def_pos[v]>last_use[u]{
-last_use.set(u,def_pos[v])
-}
-if kills[base+u/WORD]&(1<<(u%WORD))==0{
-gens.set(base+u/WORD,gens[base+u/WORD]|(1<<(u%WORD)))
-}
-}
-}
-none=>{}
-}
-}
-DParam(_,_)=>{}
-}
-kills.set(base+v/WORD,kills[base+v/WORD]|(1<<(v%WORD)))
-}
-let tm=f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)
-for u in sir.term_uses(tm){
-if pos_end[b]>last_use[u]{
-last_use.set(u,pos_end[b])
-}
-if kills[base+u/WORD]&(1<<(u%WORD))==0{
-gens.set(base+u/WORD,gens[base+u/WORD]|(1<<(u%WORD)))
-}
-}
-}
-// Liveness: in = (out minus kill) plus gen, out = the union of the successors' in; the least solution, so the order of the sweeps does not matter.
-var live_in:List[Int]=[]
-var live_out:List[Int]=[]
-for _k in 0..nb*nw{
-live_in.push(0)
-live_out.push(0)
-}
-let rev=order.reversed()
-var changed=true
-while changed{
-changed=false
-for b in rev{
-let base=b*nw
-for s in sir.term_successors(f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)){
-let sb=s*nw
-for w in 0..nw{
-live_out.set(base+w,live_out[base+w]|live_in[sb+w])
-}
-}
-for w in 0..nw{
-let inn=bits_minus(live_out[base+w],kills[base+w])|gens[base+w]
-if inn!=live_in[base+w]{
-live_in.set(base+w,inn)
-changed=true
-}
-}
-}
-}
-let hs=hints(f,order)
-// The interval of a value: from its definition and the starts of the blocks it is live into, to its last read and the ends of the blocks it is live out of.
-var start_of:List[Int]=[]
-var stop_of:List[Int]=[]
+var is_call:List[Bool]=[]
+var after:List[Int]=[]
 for v in 0..nv{
-start_of.push(def_pos[v])
-stop_of.push(if last_use[v]>def_pos[v]{last_use[v]}else{def_pos[v]})
+match f.values[v].def{
+DInst(i)=>{
+is_call.push(inst_is_call(cx,f,i))
+after.push(if inst_call_inside(cx,f,i){1}else{0})
 }
-for b in order{
-let base=b*nw
-for w in 0..nw{
-var x=live_in[base+w]
-var v=w*WORD
-while x!=0{
-if x&1!=0 and pos_start[b]<start_of[v]{
-start_of.set(v,pos_start[b])
-}
-x=x>>1
-v+=1
-}
-x=live_out[base+w]
-v=w*WORD
-while x!=0{
-if x&1!=0 and pos_end[b]>stop_of[v]{
-stop_of.set(v,pos_end[b])
-}
-x=x>>1
-v+=1
+DParam(_,_)=>{
+is_call.push(false)
+after.push(0)
 }
 }
 }
+let hl=live.hulls(f,order,is_call,after,extra)
+let calls=hl.calls
+let def_pos=hl.def_pos
+let start_of=hl.start_of
+let stop_of=hl.stop_of
+let hs=hints(f,order)
 let none_iv=Interval{value:0,start:0,stop:0,is_float:false,wide:false,crosses_call:false,hints:[]}
 var made:List[Interval]=[]
 var keys:List[Int]=[]

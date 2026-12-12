@@ -34,6 +34,31 @@ fn the_generator_is_deterministic() {
     assert!(String::from_utf8_lossy(&a).contains("fn p11()"));
 }
 
+/// 9.420: a generated program must print the same whatever seed the run started at. The harness starts a run at the seed after a
+/// program that trapped, and a back end that leaves programs out (wasm has no SIMD) restarts at other seeds than the interpreter
+/// does, so a program that printed something of `arg(0).len()` (the digits of the start seed) "differed" on wasm for seed 17 though
+/// both back ends were right. The argument may be read only as an opaque zero (`arg(0).len() - arg(0).len()`) or against the
+/// limit of the guard of `blocks.py`.
+#[test]
+fn a_generated_program_does_not_depend_on_the_seed_the_run_started_at() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no python");
+        return;
+    };
+    let o = Command::new(py).env("PYTHONUTF8", "1").current_dir(fuzz_dir()).args(["gen.py", "1", "400"]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    let mut reads = 0;
+    for line in text.lines().filter(|l| l.contains("arg(0)")) {
+        reads += 1;
+        let zero = line.contains("arg(0).len() - arg(0).len()");
+        let guard = line.contains("arg(0).len() > 40");
+        let start = line.contains("var k = arg(0).int_or(");
+        assert!(zero || guard || start, "a program reads the start argument: {line}");
+    }
+    assert!(reads >= 30, "{reads} reads of the argument in 400 programs: the generator changed, so did this test");
+}
+
 #[test]
 fn two_hundred_generated_programs_agree_on_interpreter_and_native() {
     let Some(py) = python() else {

@@ -162,8 +162,9 @@ fn allocations_and_bytes_per_operation_are_counted() {
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     let doc = json_of(&o);
     let make = bench_named(&doc, "make 100");
-    // A list grown by `push` from empty to 100: 7 allocations of doubling sizes.
-    assert!((num(make, "allocs_per_op") - 7.0).abs() < 0.5, "{make:?}");
+    // A list grown by `push` from empty to 100: 6 allocations of doubling sizes (9.15: `[]` is one static empty list that allocates
+    // nothing, so the first block is the one the first `push` makes; it was 7 before, with an allocation for the empty list).
+    assert!((num(make, "allocs_per_op") - 6.0).abs() < 0.5, "{make:?}");
     assert!(num(make, "bytes_per_op") > 1000.0, "{make:?}");
     let sum = bench_named(&doc, "sum 1000");
     assert!(num(sum, "allocs_per_op") < 0.5, "{sum:?}");

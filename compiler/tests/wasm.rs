@@ -374,3 +374,103 @@ fn text_search_builds_for_wasm_and_agrees_with_the_interpreter() {
         assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), want, "{}", String::from_utf8_lossy(&out.stderr));
     }
 }
+
+/// The most locals any function body of a module declares (the code section: for each body its size, then groups of `count type`).
+fn most_locals(bytes: &[u8]) -> usize {
+    fn leb(bytes: &[u8], at: &mut usize) -> usize {
+        let (mut v, mut shift) = (0usize, 0);
+        loop {
+            let b = bytes[*at];
+            *at += 1;
+            v |= ((b & 0x7F) as usize) << shift;
+            shift += 7;
+            if b & 0x80 == 0 {
+                return v;
+            }
+        }
+    }
+    let mut at = 8;
+    let mut most = 0;
+    while at < bytes.len() {
+        let id = bytes[at];
+        at += 1;
+        let size = leb(bytes, &mut at);
+        if id == 10 {
+            let end = at + size;
+            let n = leb(bytes, &mut at);
+            for _ in 0..n {
+                let body = leb(bytes, &mut at);
+                let next = at + body;
+                let groups = leb(bytes, &mut at);
+                let mut total = 0;
+                for _ in 0..groups {
+                    total += leb(bytes, &mut at);
+                    at += 1;
+                }
+                most = most.max(total);
+                at = next;
+            }
+            at = end;
+        } else {
+            at += size;
+        }
+    }
+    most
+}
+
+/// 9.419: a local for every value made the `main` of `compound_once.sq` (639 lines, the calls inlined) a function of 20,260 locals, and the
+/// compiler of a browser pays for each local at every join of the code (the page of the web suite never finished; node took 4.4 seconds to run
+/// the module and 0.5 now). Values whose live ranges do not touch share a local: the module has to stay under 3,000 (886 when this was
+/// written) and run like the interpreter, and so does a loop that swaps what it carries and passes floats and integers through the same joins.
+#[test]
+fn values_that_are_not_live_together_share_a_local() {
+    let src = include_str!("lib/compound_once.sq");
+    let big = module("compound_once.sq", src).expect("it has a main").unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(well_formed(&big));
+    let most = most_locals(&big);
+    assert!(most < 3000, "{most} locals in one function");
+    let swaps = r#"fn mix(n: Int) -> (Int, Float, Int, Float) {
+    var a = 1
+    var b = 2
+    var x = 0.5
+    var y = 1.5
+    for i in 0..n {
+        let t = a
+        a = b + i
+        b = t * 3 % 1000003
+        let u = x
+        x = y + 0.25
+        y = u * 1.5
+        if i % 3 == 0 {
+            let s = a
+            a = b
+            b = s
+        }
+    }
+    (a, x, b, y)
+}
+
+fn main() {
+    let r = mix(40)
+    print("{r.0} {r.1} {r.2} {r.3}")
+    let q = mix(7)
+    print("{q.0} {q.1} {q.2} {q.3}")
+}
+"#;
+    let small = module("swaps.sq", swaps).expect("it has a main").unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(well_formed(&small));
+    let (want_small, failed) = interpret("swaps.sq".to_string(), swaps.to_string());
+    assert!(failed.is_none(), "{failed:?}");
+    assert_eq!(want_small.lines().count(), 2, "{want_small}");
+    if let Some(cmd) = runtime() {
+        let want_big = interpret("compound_once.sq".to_string(), src.to_string()).0;
+        for (name, wasm, want) in [("share-compound", &big, want_big), ("share-swaps", &small, want_small)] {
+            let dir = common::scratch(name);
+            let path = dir.join("m.wasm");
+            std::fs::write(&path, wasm).unwrap();
+            let out = Command::new(&cmd[0]).args(&cmd[1..]).arg(&path).output().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), want, "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+}

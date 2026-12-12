@@ -1,6 +1,6 @@
 // `--target wasm`, as `bootstrap/rust/src/wasm.rs`: SIR to a WebAssembly 1.0 module for WASI preview 1
 // runtimes, step by step the same bytes. Every SIR value is a local (i64 for integers, booleans,
-// characters and addresses; f64 for floats); reducible functions become structured code (Ramsey,
+// characters and addresses; f64 for floats; values that are not live together share one, 9.419); reducible functions become structured code (Ramsey,
 // "Beyond Relooper"), the others a dispatch loop; memory is the native layout in linear memory, with
 // the same reference counts, drop functions and traps. The runtime is the text `wasm.wat` of the
 // library directory, assembled here as the Rust compiler assembles it.
@@ -9,6 +9,7 @@ use pkg.sir
 use pkg.tyctx
 use pkg.types
 use pkg.rc
+use pkg.live
 const WI32=127
 const WI64=126
 const WF64=124
@@ -1234,11 +1235,66 @@ entry=i
 }
 DInst(_)=>{}
 }
-if entry>=0{
 local.push(entry)
+}
+// A local for each value would be one local for every instruction (20,000 for a function of a few hundred lines once the calls are inlined),
+// and a browser's compiler pays for each of them at every join of the code (9.419: a page that never finished). Values whose live ranges do not
+// touch share a local of the same type (the same hulls as the register allocation of `codegen.sq`, in `live.sq`: the ends of the ranges are
+// closed, so a result never takes the local of an operand of its own instruction); a value of a block that cannot be reached has a local of its own.
+let nv=f.values.len()
+var no_call:List[Bool]=[]
+var no_after:List[Int]=[]
+for _v in 0..nv{
+no_call.push(false)
+no_after.push(0)
+}
+let no_extra:Map[Int,List[Int]]=Map.new()
+let hl=live.hulls(f,f.rpo(),no_call,no_after,no_extra)
+var by_start:List[Int]=[]
+var by_stop:List[Int]=[]
+for v in 0..nv{
+if local[v]<0 and hl.def_pos[v]>=0{
+by_start.push(hl.start_of[v]*4294967296+v)
+by_stop.push(hl.stop_of[v]*4294967296+v)
+}
+}
+by_start=by_start.sorted()
+by_stop=by_stop.sorted()
+var free_int:List[Int]=[]
+var free_float:List[Int]=[]
+var released=0
+for key in by_start{
+let v=key%4294967296
+while released<by_stop.len() and by_stop[released]/4294967296<key/4294967296{
+let u=local[by_stop[released]%4294967296]
+if kinds[u-nparams]==WF64{
+free_float.push(u)
 }else{
-local.push(nparams+kinds.len())
-kinds.push(vtype(v.ty))
+free_int.push(u)
+}
+released+=1
+}
+let kind=vtype(f.values[v].ty)
+var got=-1
+if kind==WF64{
+if not free_float.is_empty(){
+got=free_float.pop().unwrap_or(-1)
+}
+}else{
+if not free_int.is_empty(){
+got=free_int.pop().unwrap_or(-1)
+}
+}
+if got<0{
+got=nparams+kinds.len()
+kinds.push(kind)
+}
+local.set(v,got)
+}
+for v in 0..nv{
+if local[v]<0{
+local.set(v,nparams+kinds.len())
+kinds.push(vtype(f.values[v].ty))
 }
 }
 let pc=nparams+kinds.len()

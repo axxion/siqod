@@ -207,7 +207,10 @@ def b_loops(g):
 def _opaque_pair(g, n):
     """Two indices into a list of length n that the compiler cannot know: sometimes equal, sometimes not."""
     ln = g.fresh('ln')
-    g.w(f"let {ln}: Int = arg(0).len()")
+    # An unknown number that is the same on every run: the length of the argument is the number of digits of the seed the run
+    # started at, and a run that starts later (after a program that traps, or one that a back end leaves out) would print another
+    # index (9.420: the "difference" of seed 17 on wasm). An opaque zero and a constant of the generator's own.
+    g.w(f"let {ln}: Int = arg(0).len() - arg(0).len() + {g.pick(list(range(2 * n)))}")
     i, j = g.fresh('ai'), g.fresh('aj')
     g.w(f"let {i}: Int = {ln} % {n}")
     d = g.pick([0, 0, n, 1, 2, n - 1, 2 * n])

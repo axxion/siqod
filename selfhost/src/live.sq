@@ -1,0 +1,272 @@
+// Live ranges of the values of a function, as the hull of the positions where each is live (9.333 liveness on bit sets, 9.418): what the register
+// allocation of `codegen.sq` and the reuse of locals of `wasm.sq` both start from.
+use pkg.sir
+// Bits of a word of the sets of values below: 62, so that no word is negative and no shift reaches the sign.
+const WORD=62
+// `a` without the bits of `k`.
+fn bits_minus(a:Int,k:Int)->Int{
+a-(a&k)
+}
+// The positions of a function, its values and the hull of each of them. A block of `order` takes two positions for its parameters, two for each
+// instruction and two for its end; `start_of[v]` and `stop_of[v]` are the first and the last position where `v` is live (`def_pos[v]` is -1 for a
+// value that is not in a block of `order`), `calls` the positions of the instructions that `is_call` names.
+pub struct Hulls{
+pub def_pos:List[Int]
+pub start_of:List[Int]
+pub stop_of:List[Int]
+pub calls:List[Int]
+}
+// `is_call[v]`: the instruction that defines `v` is a call; `after[v]`: 1 when its operands are read after a call inside it (they must survive it).
+// `extra[v]`: operands that are read at `v` besides those of its instruction. The hull is a superset of the places where a value is live, and
+// two values whose hulls do not touch are never live at the same time.
+pub fn hulls(f:sir.Func,order:List[Int],is_call:List[Bool],after:List[Int],extra:Map[Int,List[Int]])->Hulls{
+let nv=f.values.len()
+let nb=f.blocks.len()
+var pos_start:List[Int]=[]
+var pos_end:List[Int]=[]
+for _b in 0..nb{
+pos_start.push(0)
+pos_end.push(0)
+}
+var def_pos:List[Int]=[]
+for _v in 0..nv{
+def_pos.push(-1)
+}
+var calls:List[Int]=[]
+var p=0
+for b in order{
+pos_start.set(b,p)
+for v in f.blocks[b].params{
+def_pos.set(v,p)
+}
+p+=2
+for v in f.blocks[b].insts{
+def_pos.set(v,p)
+if is_call[v]{
+calls.push(p)
+}
+p+=2
+}
+pos_end.set(b,p)
+p+=2
+}
+// Without a back edge (every successor of a block comes later in `order`) a value is live from its definition, which dominates every read, to
+// its last read and nowhere else: a block it is live into or out of lies between the two, so there is nothing to solve (9.418: the sets cost
+// blocks times values over 62 words however little they show). With a back edge the sets are solved (`nws` is 0 without one, so
+// the lists are empty and the loops below do nothing).
+var idx:List[Int]=[]
+for _b in 0..nb{
+idx.push(-1)
+}
+for k in 0..order.len(){
+idx.set(order[k],k)
+}
+var back=false
+for b in order{
+for s in sir.term_successors(f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)){
+if idx[s]<=idx[b]{
+back=true
+}
+}
+}
+// The last position where each value is read, the block that defines it, and the values that are read in a block before that block has defined
+// them (`gen`: in some block, then, a value that is read where it is not defined, or before its definition when a loop goes round to it).
+var last_use:List[Int]=[]
+var def_blk:List[Int]=[]
+var global:List[Bool]=[]
+for _v in 0..nv{
+last_use.push(-1)
+def_blk.push(-1)
+global.push(false)
+}
+for b in order{
+for v in f.blocks[b].params{
+def_blk.set(v,b)
+}
+for v in f.blocks[b].insts{
+def_blk.set(v,b)
+}
+}
+for b in order{
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(i)=>{
+// Operands read after an internal call must survive it.
+for u in sir.inst_uses(i){
+let at=def_pos[v]+after[v]
+if at>last_use[u]{
+last_use.set(u,at)
+}
+if def_blk[u]!=b or def_pos[u]>=def_pos[v]{
+global.set(u,true)
+}
+}
+// The operands of an element that is made where it is put (`rc.flat_fusions`) are read here.
+match extra.get(v){
+some(xs)=>{
+for u in xs{
+if def_pos[v]>last_use[u]{
+last_use.set(u,def_pos[v])
+}
+if def_blk[u]!=b or def_pos[u]>=def_pos[v]{
+global.set(u,true)
+}
+}
+}
+none=>{}
+}
+}
+DParam(_,_)=>{}
+}
+}
+let tm=f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)
+for u in sir.term_uses(tm){
+if pos_end[b]>last_use[u]{
+last_use.set(u,pos_end[b])
+}
+if def_blk[u]!=b or def_pos[u]>=pos_end[b]{
+global.set(u,true)
+}
+}
+}
+// Only a value that some block reads before it defines it can be live into a block; the sets are over those values alone (a value that is
+// defined and read in one block is live from its definition to its last read and nowhere else), numbered from 0.
+var gid:List[Int]=[]
+var gval:List[Int]=[]
+for v in 0..nv{
+if back and global[v] and def_blk[v]>=0{
+gid.push(gval.len())
+gval.push(v)
+}else{
+gid.push(-1)
+}
+}
+let nws=(gval.len()+WORD-1)/WORD
+// Per block the sets of the values it reads before it defines them (`gen`) and defines (`kill`), block `b` at words `b*nws ..`.
+var gens:List[Int]=[]
+var kills:List[Int]=[]
+for _k in 0..nb*nws{
+gens.push(0)
+kills.push(0)
+}
+if back{
+for b in order{
+let base=b*nws
+for v in f.blocks[b].params{
+if gid[v]>=0{
+kills.set(base+gid[v]/WORD,kills[base+gid[v]/WORD]|(1<<(gid[v]%WORD)))
+}
+}
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(i)=>{
+for u in sir.inst_uses(i){
+if gid[u]>=0 and (def_blk[u]!=b or def_pos[u]>=def_pos[v]){
+gens.set(base+gid[u]/WORD,gens[base+gid[u]/WORD]|(1<<(gid[u]%WORD)))
+}
+}
+match extra.get(v){
+some(xs)=>{
+for u in xs{
+if gid[u]>=0 and (def_blk[u]!=b or def_pos[u]>=def_pos[v]){
+gens.set(base+gid[u]/WORD,gens[base+gid[u]/WORD]|(1<<(gid[u]%WORD)))
+}
+}
+}
+none=>{}
+}
+}
+DParam(_,_)=>{}
+}
+if gid[v]>=0{
+kills.set(base+gid[v]/WORD,kills[base+gid[v]/WORD]|(1<<(gid[v]%WORD)))
+}
+}
+let tm=f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)
+for u in sir.term_uses(tm){
+if gid[u]>=0 and (def_blk[u]!=b or def_pos[u]>=pos_end[b]){
+gens.set(base+gid[u]/WORD,gens[base+gid[u]/WORD]|(1<<(gid[u]%WORD)))
+}
+}
+}
+}
+// Liveness: in = (out minus kill) plus gen, out = the union of the successors' in; the least solution, so the order of the sweeps does not matter.
+var live_in:List[Int]=[]
+var live_out:List[Int]=[]
+for _k in 0..nb*nws{
+live_in.push(0)
+live_out.push(0)
+}
+let rev=order.reversed()
+var changed=true
+while changed{
+changed=false
+for b in rev{
+let base=b*nws
+for s in sir.term_successors(f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)){
+let sb=s*nws
+for w in 0..nws{
+live_out.set(base+w,live_out[base+w]|live_in[sb+w])
+}
+}
+for w in 0..nws{
+let inn=bits_minus(live_out[base+w],kills[base+w])|gens[base+w]
+if inn!=live_in[base+w]{
+live_in.set(base+w,inn)
+changed=true
+}
+}
+}
+}
+// The interval of a value: from its definition and the starts of the blocks it is live into, to its last read and the ends of the blocks it is live out of.
+var start_of:List[Int]=[]
+var stop_of:List[Int]=[]
+for v in 0..nv{
+start_of.push(def_pos[v])
+stop_of.push(if last_use[v]>def_pos[v]{last_use[v]}else{def_pos[v]})
+}
+// The positions grow along `order`, so the least start is that of the first block (in `order`) a value is live into and the greatest stop is that
+// of the last block it is live out of: each value is looked at once, in the block where it first (last) shows in the set, and the words that show
+// nothing new cost one `bits_minus` (9.418: a value that is live through thousands of blocks was visited once for each of them).
+var seen_in:List[Int]=[]
+var seen_out:List[Int]=[]
+for _w in 0..nws{
+seen_in.push(0)
+seen_out.push(0)
+}
+for b in order{
+let base=b*nws
+for w in 0..nws{
+var x=bits_minus(live_in[base+w],seen_in[w])
+if x!=0{
+seen_in.set(w,seen_in[w]|x)
+var g=w*WORD
+while x!=0{
+if x&1!=0 and pos_start[b]<start_of[gval[g]]{
+start_of.set(gval[g],pos_start[b])
+}
+x=x>>1
+g+=1
+}
+}
+}
+}
+for b in rev{
+let base=b*nws
+for w in 0..nws{
+var x=bits_minus(live_out[base+w],seen_out[w])
+if x!=0{
+seen_out.set(w,seen_out[w]|x)
+var g=w*WORD
+while x!=0{
+if x&1!=0 and pos_end[b]>stop_of[gval[g]]{
+stop_of.set(gval[g],pos_end[b])
+}
+x=x>>1
+g+=1
+}
+}
+}
+}
+Hulls{def_pos:def_pos,start_of:start_of,stop_of:stop_of,calls:calls}
+}
