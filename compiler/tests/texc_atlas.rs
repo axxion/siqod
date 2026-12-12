@@ -52,7 +52,7 @@ fn an_atlas_is_encoded_sampled_on_the_card_and_read_back_or_the_machine_has_no_c
     assert!(out.starts_with("atlas 1024x256: 1048576 bytes as Rgba8\n"), "{out}");
     let l: Vec<&str> = out.lines().collect();
     // a quarter of the memory, the 40 dB the encoder reaches on this atlas
-    assert!(l[1].starts_with("bc7: 262144 bytes, a quarter of Rgba8 (25%), encoded in ") && l[1].contains("bc5: 262144 bytes in "), "{out}");
+    assert_eq!(l[1], "bc7: 262144 bytes, a quarter of Rgba8 (25%); bc5: 262144 bytes", "{out}");
     assert!(db_after(l[2], "bc7 decoded here:") > 40.0 && db_after(l[2], "dB; bc5:") > 40.0, "{out}");
     if let Some(why) = l[3].strip_prefix("skip: ") {
         eprintln!("skipped: no Vulkan with BC here ({why})");
