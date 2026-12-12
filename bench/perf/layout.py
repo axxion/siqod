@@ -2,7 +2,7 @@
 
     python layout.py [--siq A] [--siq-b B] [--suite scaled,float,gaps,beat-rust,perf | FILE.sq | DIR ...] [--only a,b]
                      [--seeds K] [--seed-base N] [--runs R] [--axes code,stack,heap,all] [--div D] [--cpu N | --no-pin]
-                     [--metric auto|ms|cycles] [--per-seed] [--env-a K=V,..] [--env-b K=V,..] [--args X,..]
+                     [--metric auto|ms|cycles] [--per-seed] [--env-a K=V,..] [--env-b K=V,..] [--run-env K=V,..] [--args X,..]
                      [--grid F1,F2] [--md out.md] [--smoke] [--list]
     python layout.py --agree run1.md run2.md [run3.md ..]
 
@@ -33,7 +33,8 @@ seeds and a verdict: `B faster`, `B slower` when the interval and the range both
 `likely slower` when only the interval does, `no change` otherwise; a layout-bound program gets no verdict.
 
 `--env-a` and `--env-b` add environment variables to the builds of A and of B (`SIQ_LAYOUT_HDR=32` against the default with one compiler:
-`--siq-b` the same compiler); `--args` adds arguments to the programs. `--grid F1,F2` replaces the seeds by the 4 x 4 table of the padding in
+`--siq-b` the same compiler); `--run-env` adds environment variables to every run (`SIQ_THREADS=2` for a threaded program: the harness otherwise
+starts it without one); `--args` adds arguments to the programs. `--grid F1,F2` replaces the seeds by the 4 x 4 table of the padding in
 units of 16 bytes before the functions F1 and F2 (`SIQ_LAYOUT_FN`, 9.245), one program, and prints the figure of each cell: which phase of
 the code each hot function needs, in the sense that the cells of a column are one phase of F2.
 
@@ -66,6 +67,7 @@ AXIS_ENV = {"code": ["SIQ_LAYOUT_SEED"], "stack": ["SIQ_STACK_SEED"], "heap": ["
             "all": ["SIQ_LAYOUT_SEED", "SIQ_STACK_SEED", "SIQ_HEAP_SEED"]}
 ALL_VARS = AXIS_ENV["all"] + ["SIQ_LAYOUT_FN", "SIQ_LAYOUT_HDR"]
 BUILT = {}  # (compiler, source, build environment) -> executable
+RUN_ENV = {}  # --run-env: added to the environment of every run
 
 
 # ------------------------------------------------------------------------------------------------ measuring one run
@@ -253,6 +255,7 @@ def measure(compilers, prog, axis, seeds, runs, div, work, metric, jobs, extra=(
     env_run = dict(os.environ)
     env_run.pop("SIQ_THREADS", None)
     env_run.update(penv)
+    env_run.update(RUN_ENV)
     exes = {}
     tasks = []
     for ci, siq in enumerate(compilers):
@@ -435,6 +438,7 @@ def main():
     md = opt("--md", None)
     jobs = int(opt("--jobs", 4))
     env_a = dict(kv.split("=", 1) for kv in (opt("--env-a", "") or "").split(",") if kv)
+    RUN_ENV.update(dict(kv.split("=", 1) for kv in (opt("--run-env", "") or "").split(",") if kv))
     env_b = dict(kv.split("=", 1) for kv in (opt("--env-b", "") or "").split(",") if kv)
     more_args = [x for x in (opt("--args", "") or "").split(",") if x]
     gridf = opt("--grid", None)

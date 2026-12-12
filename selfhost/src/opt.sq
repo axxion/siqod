@@ -4374,16 +4374,13 @@ c
 }
 // The calls of `f` (function `me`, whose finished callees are in `funcs`) that get a copy of the callee for the closures they are given.
 fn specialize(mut f:sir.Func,me:Int,mut funcs:List[sir.Func],mut info:CallInfo,mut sp:Spec,cx:tyctx.Cx,passes:Int,scoped:Bool,depth:Int,checking:Bool,mut found:List[Str]){
-if depth>=SPEC_DEPTH{
-return
-}
 let nb=f.blocks.len()
 for b in 0..nb{
 let insts=f.blocks[b].insts
 for v in insts{
 match inst_of(f,v){
 some(ICall(g,args))=>{
-if g==me or g>=info.sizes.len()or info.recursive[g]or info.blocked[g]or info.sizes[g]==0 or info.sizes[g]>SPEC_CALLEE{
+if depth>=SPEC_DEPTH or g==me or g>=info.sizes.len()or info.recursive[g]or info.blocked[g]or info.sizes[g]==0 or info.sizes[g]>SPEC_CALLEE{
 continue
 }
 let callee=funcs[g]
@@ -4471,10 +4468,237 @@ ys.push(args[i])
 }
 f.values[v].def=sir.ValueDef.DInst(sir.Inst.ICall(cid,ys))
 }
+some(IClosure(h,caps))=>{
+// 9.321: a closure made with closures as captures that it only calls.
+if caps.is_empty()or h==me or h>=info.sizes.len()or info.recursive[h]or info.blocked[h]or info.sizes[h]==0 or info.sizes[h]>SPEC_CALLEE or funcs[h].blocks.is_empty()or funcs[h].name.starts_with("prof."){
+continue
+}
+match flatten_closure(f,funcs,info,h,caps){
+some(fl)=>{
+var cid=-1
+match sp.keys.get(fl.2){
+some(x)=>cid=x
+none=>{
+let size=info.sizes[h]
+if not scoped and sp.budget<size{
+continue
+}
+if not scoped{
+sp.budget-=size
+}
+cid=closure_copy(fl.0,h,fl.2,mut funcs,mut info,mut sp,cx,passes,scoped,depth,checking,mut found)
+}
+}
+if cid>=0{
+f.values[v].def=sir.ValueDef.DInst(sir.Inst.IClosure(cid,fl.1))
+}
+}
+none=>{}
+}
+}
 _=>{}
 }
 }
 }
+}
+// 9.321: a closure that is made with a closure as one of its captures, and only calls it (the part of `par_reduce` that a thread runs
+// holds the closure of the part, which holds the closure of the reduction), is called through a pointer for every element, because the
+// closure is reached only through the capture and the thread starts it with an indirect call. The copy of the closure's function takes the
+// captures of the known closure in place of the closure (several levels of them), builds it in its first block, and so the optimizer
+// makes the calls direct and the callee that gets the closure a copy of its own. A copy is made once for each function and shape (`Spec.keys`
+// holds -1 for a shape that was tried and refused).
+const CLOSURE_ROUNDS=4
+// Does function `c` use its parameter `i` only to call it, or to give it to a function (`funcs[g]` is `c`'s own number) that calls it?
+fn only_called(funcs:List[sir.Func],g:Int,c:sir.Func,i:Int)->Bool{
+if c.blocks.is_empty()or i>=c.blocks[0].params.len(){
+return false
+}
+let p=c.blocks[0].params[i]
+var called=false
+for blk in c.blocks{
+for v in blk.insts{
+match inst_of(c,v){
+some(ICallIndirect(x,xs))=>{
+if xs.contains(p){
+return false
+}
+if x==p{
+called=true
+}
+}
+some(ICall(h,xs))=>{
+for j in 0..xs.len(){
+if xs[j]==p{
+if h==g or not calls_param(funcs,h,j,0){
+return false
+}
+called=true
+}
+}
+}
+some(ins)=>{
+for u in sir.inst_uses(ins){
+if u==p{
+return false
+}
+}
+}
+none=>{}
+}
+}
+match blk.term{
+some(t)=>{
+for u in sir.term_uses(t){
+if u==p{
+return false
+}
+}
+}
+none=>{}
+}
+}
+called
+}
+fn count_closures(f:sir.Func)->Int{
+var n=0
+for blk in f.blocks{
+for v in blk.insts{
+match inst_of(f,v){
+some(IClosure(_,_))=>n+=1
+_=>{}
+}
+}
+}
+n
+}
+// The copy of closure function `h` for the captures `caps` (values of `f`) when closures made in `f` are among them: the copy, its
+// captures at the site, and its key. Only when every closure that the copy still calls is a known one.
+fn flatten_closure(f:sir.Func,funcs:List[sir.Func],info:CallInfo,h:Int,caps:List[Int])->Opt[(sir.Func,List[Int],Str)]{
+var cur=funcs[h]
+var cs=caps
+var src:List[(Int,Int)]=[]
+for j in 0..caps.len(){
+src.push((h,j))
+}
+var key="c{h}"
+var made=false
+for _r in 0..CLOSURE_ROUNDS{
+var sel:List[(Int,Int,Int)]=[]
+var ncs:List[Int]=[]
+var nsrc:List[(Int,Int)]=[]
+var step=""
+for j in 0..cs.len(){
+var flat=false
+match inst_of(f,cs[j]){
+some(IClosure(h2,c2))=>{
+var ok=h2!=h and h2<info.sizes.len()and cur.borrowed[j]and not cur.mut_params.contains(j)
+if ok{
+match cur.params[j]{
+TFn(_,_,_)=>{}
+_=>ok=false
+}
+}
+if ok{
+ok=closure_regs(funcs[h2].params,6)and info.sizes[h2]>0 and info.sizes[h2]<=SPEC_LAMBDA and not info.recursive[h2]and not info.blocked[h2]and not info.loops[h2]and funcs[h2].params.len()>=c2.len()
+}
+if ok{
+ok=only_called(funcs,src[j].0,funcs[src[j].0],src[j].1)
+}
+if ok{
+sel.push((j,h2,c2.len()))
+step="{step}:{j}={h2}"
+for c in c2{
+ncs.push(c)
+}
+for k in 0..c2.len(){
+nsrc.push((h2,k))
+}
+flat=true
+}
+}
+_=>{}
+}
+if not flat{
+ncs.push(cs[j])
+nsrc.push(src[j])
+}
+}
+if sel.is_empty(){
+break
+}
+cur=specialized(cur,sel,funcs)
+cs=ncs
+src=nsrc
+key="{key}/{step}"
+made=true
+}
+if not made{
+return none
+}
+// A closure that is still called and not known is a closure that stays called through a pointer: no gain (a deeper copy of an
+// enclosing function may know it).
+for j in 0..cs.len(){
+match cur.params[j]{
+TFn(_,_,_)=>{
+match inst_of(f,cs[j]){
+some(IClosure(_,_))=>{}
+_=>{
+if only_called(funcs,src[j].0,funcs[src[j].0],src[j].1){
+return none
+}
+}
+}
+}
+_=>{}
+}
+}
+some((cur,cs,key))
+}
+// Settles a copy: what is known is called directly, what is small is inlined, again until the calls of closures are gone.
+fn settle(mut c:sir.Func,cid:Int,funcs:List[sir.Func],info:CallInfo,cx:tyctx.Cx,passes:Int,scoped:Bool,mut found:List[Str]){
+for r in 0..4{
+let indirect=count_indirect(c)
+optimize_with(mut c,cx,passes,none,mut found)
+inline_into(mut c,cid,funcs,info,scoped)
+if count_indirect(c)>=indirect and r>0{
+break
+}
+}
+optimize_with(mut c,cx,passes,none,mut found)
+}
+// The function number of the copy `cl` of closure function `h`, -1 when the copy rebuilds a closure that it does not call (a closure
+// made again at every run of the closure's function would cost more than the call through the pointer).
+fn closure_copy(cl:sir.Func,h:Int,key:Str,mut funcs:List[sir.Func],mut info:CallInfo,mut sp:Spec,cx:tyctx.Cx,passes:Int,scoped:Bool,depth:Int,checking:Bool,mut found:List[Str])->Int{
+if not closure_regs(cl.params,6){
+let _p=sp.keys.insert(key,-1)
+return -1
+}
+let before=count_closures(funcs[h])
+let size=info.sizes[h]
+let cid=funcs.len()
+funcs.push(cl)
+info.recursive.push(false)
+info.sites.push(1)
+info.sizes.push(size)
+info.blocked.push(false)
+info.loops.push(false)
+info.leaf.push(false)
+let _p=sp.keys.insert(key,cid)
+var c=cl
+settle(mut c,cid,funcs,info,cx,passes,scoped,mut found)
+// The copy has a depth of its own to look for the calls that the known closures made direct.
+specialize(mut c,cid,mut funcs,mut info,mut sp,cx,passes,scoped,if depth>=SPEC_DEPTH{SPEC_DEPTH-1}else{depth},checking,mut found)
+settle(mut c,cid,funcs,info,cx,passes,scoped,mut found)
+funcs.set(cid,c)
+if count_closures(c)>before{
+let _q=sp.keys.insert(key,-1)
+return -1
+}
+if checking{
+note(mut found,funcs,c,cx,"specialize")
+}
+record(mut info,cid,c)
+cid
 }
 // ---------------------------------------------------------------------------------- fusion of list pipelines
 // 9.322: `xs.map(f).filter(g).sum()` is one loop and no list between the stages. A chain is a run of calls in one block of
