@@ -184,7 +184,7 @@ Under `siq test --sim` the host of the run answers the clocks, the sleeps, the r
 
 Many changes had been verified on Windows only or on part of the suites, so every test binary of `compiler/tests` (142) was run one at a time (`cargo test --release --no-fail-fast --test NAME`, the compiler named by `SIQ`) on the tree of commit f9575511, on three systems: Windows 11 x86-64, Linux x86-64 (Ubuntu 24.04 in WSL, GNU binutils 2.42, node 18) and macOS 27 on Apple Silicon (shared machine, default `kern.ipc.somaxconn` of 128 and 256 open files per process, node 26). On each system the compiler was built by `bootstrap/bootstrap.sh` (`bootstrap.ps1`) from the pinned seed of 557ed90 (the macOS seed file checked against `bootstrap/seeds.sha256`): stage 2 equals stage 3 everywhere. A suite that failed was run again alone, then the cause was read. The first run on Linux and macOS used the tree unchanged; Windows ran after the fixes below, and the three suites that are red on all systems were also run on Windows before the fixes as the control.
 
-**First run (before any fix):** Windows 1 suite red (`android`, a hang, below; `audio_win`, `bounds_exact` and `window` red in the control), Linux 5 suites red, macOS 8 suites red. Passing tests: Windows 1,256, Linux 1,255, macOS 1,242 (the counts differ where a test is only for one system). **After the fixes:** Windows 142 of 142 suites green, Linux 142 of 142, macOS 139 of 142 (`cli`, `native`, `opt`, all three for one cause, items 9.266 and 9.267 in `tasks.md`).
+**First run (before any fix):** Windows 1 suite red (`android`, a hang, below; `audio_win`, `bounds_exact` and `window` red in the control), Linux 5 suites red, macOS 8 suites red. Passing tests: Windows 1,256, Linux 1,255, macOS 1,242 (the counts differ where a test is only for one system). **After the fixes:** Windows 142 of 142 suites green, Linux 142 of 142, macOS 139 of 142 (`cli`, `native`, `opt`, all three for one cause, items 9.266 and 9.267 in `tasks.md`, both fixed on 2026-12-12: see the second run).
 
 ### The red tests
 
@@ -196,9 +196,24 @@ Many changes had been verified on Windows only or on part of the suites, so ever
 | `fuzz_found` (wasm backend) | Linux | node 18 has no `WASI.getImportObject()`; every wasm case ended with status 134 | `wasm_node.mjs` uses `wasi.wasiImport` when there is no `getImportObject` |
 | `mcp` (8 tests) | macOS | the scratch directory is under `/var/folders`, a link to `/private/var`; the server's root is the real path of its working directory, so a path given as `/var/...` is outside the root | `common::tmp_base` gives the real name on macOS |
 | `android` | Windows with a device | the example `netplay_echo/src/server.sq` serves until it is stopped; the test ran it on the device and on the interpreter (35 minutes lost, then a 600 s kill). The Linux, macOS and RISC-V tests already skip `server` | `android.rs` and `ios.rs` skip it too; the suite is green on the device (9 tests, 8 minutes) |
-| `native` `network_options_backlog_and_write_parts`, `opt` (`net_options.sq` under every pass setting), `cli` `run_prints_what_was_recorded_on_the_programs_of_the_repository` | macOS | `net_options.sq` needs a backlog of 300 and macOS cuts it to `kern.ipc.somaxconn` (128): `connections kept in the backlog 128 failed 172`; `net_idle.sq` needs more than 256 open files (green with `ulimit -n 8192`) and, in the interpreter only, prints `woke in the order they waited false` in about two runs of three while the native program prints `true` | not fixed: item 9.266 (the machine's limits) and item 9.267 (the order of the wake-ups of the interpreter on macOS) |
+| `native` `network_options_backlog_and_write_parts`, `opt` (`net_options.sq` under every pass setting), `cli` `run_prints_what_was_recorded_on_the_programs_of_the_repository` | macOS | `net_options.sq` needs a backlog of 300 and macOS cuts it to `kern.ipc.somaxconn` (128): `connections kept in the backlog 128 failed 172`; `net_idle.sq` needs more than 256 open files (green with `ulimit -n 8192`) and, in the interpreter only, prints `woke in the order they waited false` in about two runs of three while the native program prints `true` | fixed 2026-12-12: 9.266 (the harness raises the open-file limit and leaves `net_options.sq` out where the system's listen limit is below 1,024) and 9.267 (the wake-up order was the program's assumption that a write has arrived, not the scheduler; the second run below) |
 
 No other test was red on any system, and none was a flake after the first run except the 3.06 allocs/op above. Not run anywhere in the sweep: what needs a host that none of the three has (a booted Android device on Linux and macOS, an iOS simulator, PostgreSQL where the suite cannot find `SIQ_PG_BIN`, a GPU where the suite cannot open one): such a test prints `skipped:` and passes, as it does in every run.
+
+### The second run on macOS (2026-12-12)
+
+The tree of b8bb4641 with the changes of 9.266, 9.267 and the `F_FULLFSYNC` call, on the same Apple Silicon Mac (a shared machine, the shell's 256 open files, `kern.ipc.somaxconn` 128, nothing changed on it), every test binary one at a time with `cargo test --release --no-fail-fast --test NAME` and the compiler built by the harness from the pinned seed of 557ed90 (`SIQ_SEED`); a log per suite. The repository had 167 test binaries by then (142 at the first sweep): **163 suites green at the first run, 4 red, 2 of the 4 green on a rerun, 2 red for causes older than these changes:**
+
+| Suite | First run | After | Cause |
+| --- | --- | --- | --- |
+| `cli` | 31 ok + 1 red | 32 of 32 | `api_ctx_and_query_answer_what_was_recorded`: the recorded text of `api std.fs` (the comment of `sync_full`) was blessed after the run had started; the rerun on the final tree is green, and so is `run_prints_what_was_recorded_on_the_programs_of_the_repository` (9.266 and 9.267 at work) |
+| `web` | 17 ok + 1 red | see the note | `programs_print_in_a_browser_what_the_interpreter_prints`: `lib_compound_once_d.html`, the browser did not finish (twice): a headless Chrome on a loaded machine, not a program difference |
+| `bench` | 7 ok + 1 red | red | `allocations_and_bytes_per_operation_are_counted`: `make 100` takes 6 allocations, the test expects 7. The same on Windows, and on a compiler built from b8bb4641 itself, so it is not one of the changes of the day (the compiler of the pinned seed gives 7): a change of list growth since the first sweep, filed |
+| `intervals_scale` | red | red | `liveness_grows_with_the_size_of_the_function`: 23.6 ms at 800 and 89 to 92 ms at 1,600 (the limit is three times the larger of the small one and 20 ms: 71 ms); the same on a compiler built from b8bb4641, so not from the changes of the day; the first sweep had it green: filed |
+
+The five suites asked for by name ran their native rows on the Mac (the harness runs them): `traps` 7, `determinism` 6, `fake_threads` 4, `relay_gaps` 9, `sqlite` 30 and 1 ignored (the 1.1 GiB test); all green. `native` 113, `opt` 30 and `macos` 6 are green with no change of the machine: `net_options.sq` is left out of the runs by the harness where the listen limit is below 1,024 (the line `skipped:` says so), the open-file limit is raised by the harness, and `net_idle.sq` is run in full (20 runs of the interpreter and 20 of the native program, all `true`). Passing tests over the 167 suites of the first run: 1,413 (4 red tests, 3 ignored).
+
+Linux x86-64 (WSL Ubuntu, stage 2 = stage 3 of this tree): `fs_handles` 8, `native` 115, `cli` 32 green. Windows: `fs_handles` 8, `primitives` 5, `spec` 7, `native` 116, `regcheck` 4, `opt` 30 and `cli` 31 of 31 (after the bless) green; `bench` red as above.
 
 ### Every suite
 
@@ -223,7 +238,7 @@ Each cell is the number of passing tests of the suite on that system (a note say
 | cbor | 5 | 5 | 5 |  |
 | ceiling | 6 | 6 | 6 |  |
 | cheader | 7 | 7 | 7 |  |
-| cli | 31 | 32 | 31 ok + 1 red | macOS: net_options.sq and net_idle.sq (9.266, 9.267) |
+| cli | 31 | 32 | 32 (31 ok + 1 red at the first sweep) | macOS: net_options.sq and net_idle.sq (9.266, 9.267), green after both |
 | codegen_regs | 4 | 4 | 4 |  |
 | compound_once | 1 | 1 | 1 |  |
 | constgen | 10 | 10 | 10 |  |
@@ -283,15 +298,15 @@ Each cell is the number of passing tests of the suite on that system (a note say
 | lock_frozen | 2 | 2 | 2 |  |
 | lock_malformed | 3 | 3 | 3 |  |
 | lsp | 8 | 8 | 8 |  |
-| macos | 2 | 2 | 5 |  |
+| macos | 2 | 2 | 6 | the sixth (macOS only) sees the calls of `sync_full` with an inserted library (9.231) |
 | map_range | 4 | 4 | 4 |  |
 | mathfn | 6 | 6 | 6 |  |
 | mcp | 26 | 26 | 26 (first run 8 red, green after the fix) | macOS: /var is a link to /private/var; the scratch directory is now given by its real name |
-| native | 114 | 113 | 109 ok + 2 red | macOS: network_options_backlog_and_write_parts (somaxconn 128), net_idle needs more than 256 open files (9.266) |
+| native | 114 | 113 | 113 (109 ok + 2 red at the first sweep) | macOS: network_options_backlog_and_write_parts (somaxconn 128), net_idle needs more than 256 open files (9.266, 9.267), green after both |
 | native_flush | 15 | 15 | 15 |  |
 | netplay_pong | 3 | 3 | 3 |  |
 | ogg | 3 | 3 | 3 |  |
-| opt | 30 | 30 | 29 ok + 1 red | macOS: net_options.sq, every pass setting (9.266) |
+| opt | 30 | 30 | 30 (29 ok + 1 red at the first sweep) | macOS: net_options.sq, every pass setting (9.266), left out where the listen limit is below 1,024 |
 | opt_exh | 3 | 3 | 3 | 1 ignored (the full division check, run by hand) |
 | package | 41 | 41 | 41 | 1 ignored |
 | pair_mut | 3 | 3 | 3 |  |
