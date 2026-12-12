@@ -436,3 +436,33 @@ fn writes_into_a_big_memory_file_cost_the_bytes_written() {
     assert!(ms < 2000, "{}", o.stdout);
     assert!(o.stdout.contains("size 67108864") && o.stdout.contains("check 05050505"), "{}", o.stdout);
 }
+
+/// 9.233: `--keep-fs DIR` writes the memory file system of the failing seed under `DIR/seed-N` and the replay line names it; `--keep-all` does it for every seed.
+#[test]
+fn keep_fs_writes_the_disk_of_the_failing_seed_and_keep_all_every_seed() {
+    let dir = common::scratch("sim-keep");
+    let d = dir.to_string_lossy().to_string();
+    let o = sim(&trace_dir(), "keep.sq", &["--filter", "a failing test with a disk", "--seed", "7", "--keep-fs", &d]);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    assert_eq!(std::fs::read(dir.join("seed-7").join("x")).unwrap(), vec![9, 9], "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("seed-7"), "the replay line names the directory: {}", o.stdout);
+    // A passing seed leaves nothing without --keep-all, and the disk after the cut is what --keep-all leaves.
+    let dir2 = common::scratch("sim-keep-all");
+    let d2 = dir2.to_string_lossy().to_string();
+    let o = sim(&trace_dir(), "keep.sq", &["--filter", "a file synced and one", "--sim-runs", "3", "--keep-fs", &d2]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(!dir2.join("seed-1").exists());
+    let o = sim(&trace_dir(), "keep.sq", &["--filter", "a file synced and one", "--sim-runs", "3", "--keep-fs", &d2, "--keep-all"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    for s in 1..=3 {
+        assert_eq!(std::fs::read(dir2.join(format!("seed-{s}")).join("a").join("kept")).unwrap(), vec![1, 2, 3]);
+    }
+    // The run with the flag has the same trace hash as one without; the flags need --sim.
+    let plain = sim(&trace_dir(), "keep.sq", &["--filter", "a file synced and one", "--sim-runs", "3", "--json"]);
+    let kept = sim(&trace_dir(), "keep.sq", &["--filter", "a file synced and one", "--sim-runs", "3", "--keep-fs", &d2, "--keep-all", "--json"]);
+    let hash = |s: &str| s.split("\"hash\":\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or("").to_string();
+    assert_eq!(hash(&plain.stdout), hash(&kept.stdout));
+    assert_ne!(hash(&plain.stdout), "", "{}", plain.stdout);
+    let o = siq_in(&trace_dir(), &["test", "keep.sq", "--keep-fs", &d2]);
+    assert_eq!(o.status, 2, "{}{}", o.stdout, o.stderr);
+}

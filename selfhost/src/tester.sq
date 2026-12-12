@@ -542,6 +542,9 @@ struct SimOpts{
 verify:Bool
 trace:Str
 allow:List[Str]
+// `--keep-fs DIR` (empty: not asked): the memory file system a failing seed leaves is written to DIR/seed-N, that of every seed with `--keep-all`.
+keep_dir:Str
+keep_all:Bool
 }
 // Why two runs of one seed are not the same run, or the empty text: the first entry of the log that differs (both shown), the trace hashes,
 // the printed text and the verdict.
@@ -570,6 +573,78 @@ return"the run is not reproducible: the two runs made the same decisions (trace 
 }
 ""
 }
+// `--keep-fs` (9.233): the memory file system the interpreter kept (`Interp.kept_fs`: a `fs.Memory` is its files, a map of names to bytes, then its directories,
+// then what it records for a power cut) is written under `dir` as real files. The map is read as the two lists it keeps (names, contents) in the order they
+// are in; a map that has grown into its tree form of 9.15 is not read (nothing is written for it).
+fn write_kept(kept:List[interp.Rv],dir:Str)!fs{
+if kept.is_empty(){
+return
+}
+let _made=fs.create_dir(dir)
+match kept[0]{
+RAgg(m)=>{
+if m.len()<2{
+return
+}
+match m[1]{
+RList(ds)=>{
+for d in ds{
+match d{
+RStr(name)=>{
+let _d=fs.create_dir("{dir}/{name}")
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+match m[0]{
+RAgg(map)=>{
+if map.len()<2{
+return
+}
+match map[0]{
+RList(names)=>{
+match map[1]{
+RList(contents)=>{
+for i in 0..names.len(){
+if i>=contents.len(){
+break
+}
+match names[i]{
+RStr(name)=>{
+match contents[i]{
+RList(bytes)=>{
+let path="{dir}/{name}"
+let parts=name.split("/")
+if parts.len()>1{
+let _p=fs.create_dir("{dir}/{name.byte_slice(0,name.byte_len()-parts[parts.len()-1].byte_len()-1)}")
+}
+let _w=fs.write_bytes(path,Bytes.of(bytes.map(|x|match x{
+RInt(n)=>n
+_=>0
+})))
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
 // `--sim`: a test block runs once for each seed, the world of `simhost.make` around it; the first seed that fails ends the test, and the
 // message says how to run that seed again, with the generator version and the trace hash of the run. Properties and fuzz blocks run once as before.
 fn run_sim_one(mut it:interp.Interp,mut it2:interp.Interp,file:Str,t:lower.TestInfo,dir:Str,base:host.Host,seeds:List[Int],o:SimOpts)->Ran!time!fs{
@@ -583,10 +658,17 @@ var n=0
 var last=""
 var all=0
 for s in seeds{
+let kd=if o.keep_dir!=""and o.keep_all{"{o.keep_dir}/seed-{s}"}else{""}
+it.keep_on=kd!=""
+it.kept_fs=[]
 let w=simhost.make(base,s,keep,o.allow)
 it.host=w.host
 let r=run_one(mut it,file,t,dir)
 it.host=base
+it.keep_on=false
+if kd!=""{
+write_kept(it.left_fs(),kd)
+}
 let h=simhost.trace_hash(w)
 let hex=simhost.hex16(h)
 last=r.out
@@ -610,7 +692,23 @@ return Ran{file:file,name:t.name,failure:some("{why}\n  simulated with seed {s}:
 }
 match r.failure{
 some(m)=>{
-return Ran{file:file,name:t.name,failure:some("{m}\n  simulated with seed {s}: run it again with `siq test --sim --seed {s}` (generator {simhost.GENERATOR}, trace {hex})"),micros:micros,cases:-1,sim:n,seed:s,hash:hex,out:r.out}
+// `--keep-fs`: the failing seed runs once more with the directory told to the world (the run is the same: nothing of the keeping is in the trace).
+var kept=""
+if o.keep_dir!=""{
+kept="{o.keep_dir}/seed-{s}"
+if not o.keep_all{
+it2.keep_on=true
+it2.kept_fs=[]
+let wk=simhost.make(base,s,false,o.allow)
+it2.host=wk.host
+let _again=run_one(mut it2,file,t,dir)
+it2.host=base
+it2.keep_on=false
+write_kept(it2.left_fs(),kept)
+}
+}
+let at=if kept!=""{"; the files of its memory file system are in `{kept}`"}else{""}
+return Ran{file:file,name:t.name,failure:some("{m}\n  simulated with seed {s}: run it again with `siq test --sim --seed {s}` (generator {simhost.GENERATOR}, trace {hex}){at}"),micros:micros,cases:-1,sim:n,seed:s,hash:hex,out:r.out}
 }
 none=>{}
 }
@@ -676,6 +774,8 @@ var sim_allow:List[Str]=[]
 var show_output=false
 var with_deps=false
 var sim_seed=-1
+var keep_fs=""
+var keep_all=false
 var sim_runs=100
 var args:List[Str]=[]
 var k0=0
@@ -754,6 +854,19 @@ proc.quit(2)
 show_output=true
 }else if a=="--sim"{
 with_sim=true
+}else if a=="--keep-all"{
+keep_all=true
+}else if a=="--keep-fs"or a.starts_with("--keep-fs="){
+if a.contains("="){
+keep_fs=a.byte_slice(a.byte_len()-a.split("=")[1].byte_len(),a.byte_len())
+}else if k0+1<args0.len(){
+keep_fs=args0[k0+1]
+k0+=1
+}
+if keep_fs==""{
+io.eprint("error: --keep-fs needs a directory")
+proc.quit(2)
+}
 }else if a=="--verify"{
 sim_verify=true
 }else if a=="--trace"or a.starts_with("--trace=")or a=="--sim-allow"or a.starts_with("--sim-allow="){
@@ -848,8 +961,12 @@ jobs=1
 }else if sim_seed>=0{
 io.eprint("error: --seed needs --sim")
 proc.quit(2)
-}else if sim_verify or sim_trace!=""or not sim_allow.is_empty(){
-io.eprint("error: {if sim_verify{"--verify"}else if sim_trace!=""{"--trace"}else{"--sim-allow"}} needs --sim")
+}else if sim_verify or sim_trace!=""or not sim_allow.is_empty()or keep_fs!=""or keep_all{
+io.eprint("error: {if sim_verify{"--verify"}else if sim_trace!=""{"--trace"}else if keep_fs!=""{"--keep-fs"}else if keep_all{"--keep-all"}else{"--sim-allow"}} needs --sim")
+proc.quit(2)
+}
+if keep_all and keep_fs==""{
+io.eprint("error: --keep-all needs --keep-fs DIR (the directory the disks are written to)")
 proc.quit(2)
 }
 if sim_trace!=""{
@@ -1029,7 +1146,7 @@ if not allowed.contains(e){
 allowed.push(e)
 }
 }
-ran=run_simulated(p,ids,dirs,main_path,sim_seeds,SimOpts{verify:sim_verify,trace:sim_trace,allow:allowed})
+ran=run_simulated(p,ids,dirs,main_path,sim_seeds,SimOpts{verify:sim_verify,trace:sim_trace,allow:allowed,keep_dir:keep_fs,keep_all:keep_all})
 }else{
 ran=run_all(p,ids,dirs,main_path,o.stddir,o.passes,whole[mi],jobs)
 }

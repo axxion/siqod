@@ -431,3 +431,23 @@ fn the_oracle_sees_the_disk_the_simulator_made() {
     let _ = std::fs::remove_dir_all(&pkg);
     let _ = std::fs::remove_dir_all(&out);
 }
+
+/// 9.233: a sim test that writes a database page by page, cut by `fs.power_cut()`, leaves `DIR/seed-7/` with `siq test --sim --seed 7 --keep-fs DIR --keep-all`,
+/// and the oracle opens the files of the disk after the cut and prints its integrity result.
+#[test]
+fn the_files_of_a_seed_kept_by_the_runner_are_opened_by_the_oracle() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3 with sqlite3");
+        return;
+    };
+    let pkg = package("sqlite-keep");
+    let out = common::scratch("sqlite-keep-out");
+    let o = common::siq_in(&pkg, &["test", "src/keepdb.sq", "--sim", "--seed", "7", "--keep-fs", &out.to_string_lossy(), "--keep-all"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let d = out.join("seed-7/dir");
+    assert!(d.join("t.db").exists(), "{}{}", o.stdout, o.stderr);
+    let o = golden_run(&py, &[os("check"), d.as_os_str()]);
+    let text = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
+    assert!(text.contains("# t.db:"), "{text}{}", String::from_utf8_lossy(&o.stderr));
+    let _ = std::fs::remove_dir_all(&pkg);
+}

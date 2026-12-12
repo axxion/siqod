@@ -43,6 +43,7 @@ siq test --sim --seed 20       # exactly seed 20 (what a failure prints)
 siq test --sim --filter claim  # as usual, only some tests
 siq test --sim --verify        # every seed twice, in a second interpreter: the two must agree
 siq test --sim --seed 20 --trace run.txt   # the decisions of the run, one entry a line, for a diff
+siq test --sim --keep-fs out            # the memory file system of a failing seed as real files in out/seed-20 (--keep-all: every seed)
 ```
 
 A test passes when it passes with every seed (`ok  f.sq "name" (100 seeds, 27010 us, trace 3fa9c1d27be04e55)`); the first seed that fails ends it:
