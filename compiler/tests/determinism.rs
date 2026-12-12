@@ -92,6 +92,7 @@ struct Pin {
     differs: Vec<(String, String)>,
     equal: Vec<Vec<String>>,
     same_err: Vec<Vec<String>>,
+    host_limit: Vec<(String, String)>,
     skip: Vec<String>,
     child: Option<String>,
 }
@@ -106,6 +107,7 @@ fn parse_pin(text: &str) -> Pin {
             "differs" => p.differs.push((words[0].clone(), words[1].clone())),
             "equal" => p.equal.push(words),
             "same-error-line" => p.same_err.push(words),
+            "host-limit" => p.host_limit.push((words[0].clone(), words[1].clone())),
             "skip" => p.skip.push(words[0].clone()),
             "child" => p.child = Some(words[0].clone()),
             other => panic!("unknown pin directive `{other}`"),
@@ -400,7 +402,7 @@ fn judge(name: &str, src: &str, pin: Option<&Pin>, golden: Option<&str>, runs: &
     let mut bad: Vec<String> = vec![];
     let obs = &runs.obs;
     let has = |d: &str| obs.contains_key(d);
-    let only_skips = pin.is_some_and(|p| p.differs.is_empty() && p.equal.is_empty() && p.same_err.is_empty());
+    let only_skips = pin.is_some_and(|p| p.differs.is_empty() && p.equal.is_empty() && p.same_err.is_empty() && p.host_limit.is_empty());
     match pin.filter(|_| !only_skips) {
         None => {
             for p in &runs.problems {
@@ -447,6 +449,19 @@ fn judge(name: &str, src: &str, pin: Option<&Pin>, golden: Option<&str>, runs: &
                     }
                 }
             }
+            // A limit of the host (the engine decides how deep): the two may agree or differ in how far the program got, but not in how
+            // it ended (status, first error line), and what the one printed is the start of what the other printed.
+            for (a, b) in &p.host_limit {
+                if !has(a) || !has(b) {
+                    continue;
+                }
+                let (x, y) = (&obs[a], &obs[b]);
+                if x.status != y.status || x.err_line != y.err_line {
+                    bad.push(format!("{name}: {a} and {b} must end the same way (a host limit moves how far, not how): {}", first_difference(x, y)));
+                } else if !x.stdout.starts_with(&y.stdout) && !y.stdout.starts_with(&x.stdout) {
+                    bad.push(format!("{name}: {a} and {b} printed different things before the limit: {}", first_difference(x, y)));
+                }
+            }
             for (a, b) in &p.differs {
                 if !has(a) || !has(b) {
                     continue;
@@ -473,7 +488,7 @@ fn judge(name: &str, src: &str, pin: Option<&Pin>, golden: Option<&str>, runs: &
 
 /// A program with no pin, or one that only skips a backend, must give the same bytes everywhere and as its golden file.
 fn is_stable(pin: &Option<Pin>) -> bool {
-    pin.as_ref().is_none_or(|p| p.differs.is_empty() && p.equal.is_empty() && p.same_err.is_empty())
+    pin.as_ref().is_none_or(|p| p.differs.is_empty() && p.equal.is_empty() && p.same_err.is_empty() && p.host_limit.is_empty())
 }
 
 fn setup_for<'a>(dims: &[&'static str], std: Option<&'a Path>, linux: &'a HashMap<(String, String), Obs>) -> Setup<'a> {
@@ -528,7 +543,7 @@ fn every_pin_names_its_reason() {
     for (name, _, pin) in programs() {
         if let Some(p) = pin {
             assert!(!p.reason.is_empty(), "{name}.pin has no reason");
-            assert!(!p.differs.is_empty() || !p.equal.is_empty() || !p.skip.is_empty(), "{name}.pin pins nothing");
+            assert!(!p.differs.is_empty() || !p.equal.is_empty() || !p.skip.is_empty() || !p.host_limit.is_empty(), "{name}.pin pins nothing");
         }
     }
 }

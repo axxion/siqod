@@ -97,6 +97,20 @@ fn build(dir: &std::path::Path, name: &str, flags: &[&str], out: &str) -> Result
     if o.status == 0 { Ok(exe) } else { Err(seen(&o)) }
 }
 
+/// What the wasm row saw. The module cannot catch the engine's stack trap: the host maps it. `wasm_node.mjs` (and the page of `--web`)
+/// answer a runaway recursion with the runtime's own words and status 101; the `wasmtime` command line has no hook, so it ends the
+/// process with its own report (`wasm trap: call stack exhausted`, status 134), which is read here as the same stack overflow. Only that
+/// one trap is read so; any other engine trap stays what the engine said.
+fn wasm_seen(runtime: &str, mut o: common::Out) -> Seen {
+    let wasmtime = std::path::Path::new(runtime).file_stem().is_some_and(|s| s == "wasmtime");
+    if wasmtime && o.status == 134 && o.stderr.contains("wasm trap: call stack exhausted") {
+        o.status = 101;
+        o.stderr = "error: stack overflow: recursion too deep
+".to_string();
+    }
+    seen(&o)
+}
+
 /// All backends on one program: `None` for a backend that cannot run here.
 fn run_all(name: &str, wasm: &Option<Vec<String>>) -> Vec<Option<Seen>> {
     let scratch = common::scratch(&format!("traps-{name}"));
@@ -126,7 +140,7 @@ fn run_all(name: &str, wasm: &Option<Vec<String>>) -> Vec<Option<Seen>> {
             Ok(m) => {
                 let mut c = Command::new(&cmd[0]);
                 c.args(&cmd[1..]).arg(&m);
-                rows.push(Some(seen(&limited(c))));
+                rows.push(Some(wasm_seen(&cmd[0], limited(c))));
             }
             Err(s) => rows.push(Some(s)),
         },
