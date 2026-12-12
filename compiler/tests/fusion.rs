@@ -1,6 +1,6 @@
 //! Fusion of list pipelines (9.322, `opt.sq`, `fuse`): `xs.map(f).filter(g).sum()` and the like are one loop with no list between the stages, when
 //! the closures are arithmetic and their traps cannot be told apart by the order. None of it may be seen from the program, so every program in
-//! `tests/fusion/` prints the same on every back end, with the fusion on and off: `unroll.sq` (loops of a constant number of passes, 9.324), `pipes.sq` (every consumer, floats, captures, shared
+//! `tests/fusion/` prints the same on every back end, with the fusion on and off: `flat.sq` and `trap_flat.sq` (a `flat_map` as a stage, 9.322), `unroll.sq` (loops of a constant number of passes, 9.324), `pipes.sq` (every consumer, floats, captures, shared
 //! intermediates, empty lists, chains in loops), `effects.sq` (closures that print or change a variable stay as written) and four programs that
 //! end in a trap (`trap_ovf_stage`, `trap_ovf_sum`: one text for the overflow of any stage, so the chain is fused; `trap_div_first`, `trap_any`:
 //! the order of the traps is seen, so the chain is not fused). The `.out` files were made by the interpreter without the optimizer (a trapping
@@ -13,13 +13,15 @@ fn lf(s: &str) -> String {
 }
 
 /// name, source, recorded output, how many chains the optimizer fuses in it
-const PROGRAMS: [(&str, &str, &str, usize); 7] = [
+const PROGRAMS: [(&str, &str, &str, usize); 9] = [
     ("pipes", include_str!("fusion/pipes.sq"), include_str!("fusion/pipes.out"), 17),
     ("effects", include_str!("fusion/effects.sq"), include_str!("fusion/effects.out"), 2),
     ("trap_ovf_stage", include_str!("fusion/trap_ovf_stage.sq"), include_str!("fusion/trap_ovf_stage.out"), 1),
     ("trap_ovf_sum", include_str!("fusion/trap_ovf_sum.sq"), include_str!("fusion/trap_ovf_sum.out"), 1),
     ("trap_div_first", include_str!("fusion/trap_div_first.sq"), include_str!("fusion/trap_div_first.out"), 0),
     ("trap_any", include_str!("fusion/trap_any.sq"), include_str!("fusion/trap_any.out"), 0),
+    ("flat", include_str!("fusion/flat.sq"), include_str!("fusion/flat.out"), 10),
+    ("trap_flat", include_str!("fusion/trap_flat.sq"), include_str!("fusion/trap_flat.out"), 1),
     ("unroll", include_str!("fusion/unroll.sq"), include_str!("fusion/unroll.out"), 0),
 ];
 

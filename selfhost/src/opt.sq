@@ -4746,7 +4746,7 @@ cid
 // the stages before them must not trap at all. `--opt=...,nofuse` turns it off.
 const FUSE_ROUNDS=1000
 struct Stage{
-// 0 map, 1 filter, 2 sum, 3 count, 4 fold, 5 any, 6 all
+// 0 map, 1 filter, 2 sum, 3 count, 4 fold, 5 any, 6 all, 7 flat_map (its closure returns a list written out)
 kind:Int
 call:Int
 h:Int
@@ -4817,6 +4817,8 @@ kind=4
 kind=5
 }else if name.starts_with("List.all["){
 kind=6
+}else if name.starts_with("List.flat_map["){
+kind=7
 }
 if kind<0 or args.len()!=(if kind==4{3}else{2}){
 return none
@@ -4853,6 +4855,10 @@ if kind==0{
 if not flat_scalar(g2.ret){
 return none
 }
+}else if kind==7{
+if fuse_elem(g2.ret).is_none()or not returns_literal(g2){
+return none
+}
 }else if kind==4{
 if g2.ret!=f.values[init].ty or g2.params[np-2]!=g2.ret or f.values[v].ty!=g2.ret{
 return none
@@ -4863,6 +4869,21 @@ return none
 some(Stage{kind:kind,call:v,h:h,caps:caps,src:args[0],init:init})
 }
 _=>none
+}
+}
+// Does closure function `g` return a list that it writes out (`builtin list(a, b)`), and nothing else is done after that?
+fn returns_literal(g:sir.Func)->Bool{
+if g.blocks.len()!=1{
+return false
+}
+match g.blocks[0].term{
+some(TReturn(r))=>{
+match inst_of(g,r){
+some(IBuiltin(n,xs))=>n=="list"and not xs.is_empty()
+_=>false
+}
+}
+_=>false
 }
 }
 // How many times `v` is used, not counting `drop`s of it.
@@ -4927,6 +4948,11 @@ for blk in g.blocks{
 for v in blk.insts{
 match inst_of(g,v){
 some(IConst(_))=>{}
+some(IBuiltin(nm,_))=>{
+if nm!="list"{
+return none
+}
+}
 some(IBin(op,a,b))=>{
 match g.values[a].ty{
 TFloat(_)=>{}
@@ -5035,7 +5061,7 @@ if s.kind==4{
 fold_at=ptys.len()
 ptys.push(f.values[s.init].ty)
 }
-if s.kind==1{
+if s.kind==1 or s.kind==7{
 filtering=true
 }
 for c in s.caps{
@@ -5060,7 +5086,8 @@ let zero=g.push(0,sir.Inst.IConst(sir.Const.KInt(0)),int)
 var state_ty=res_ty
 var has_state=true
 var init_state=-1
-if last.kind<=1{
+let makes_list=last.kind<=1 or last.kind==7
+if makes_list{
 if filtering{
 init_state=g.push(0,sir.Inst.IBuiltin("list",[]),res_ty)
 }else{
@@ -5107,6 +5134,10 @@ let i1=g.push(bb,sir.Inst.IBin(sir.SBin.Add,iv,one),int)
 var x=g.push(bb,sir.Inst.IBuiltin("index",[ps[0],iv]),elem)
 var skip=-1
 var cur=bb
+// Where the stages go on to the next element: the loop over the source, or the loop over the list a `flat_map` made.
+var back=hb
+var bidx=i1
+var lives:List[Int]=[]
 var k=1
 for s in ch{
 if s.kind==4{
@@ -5124,30 +5155,76 @@ args.push(x)
 if s.kind==0{
 elem=funcs[s.h].ret
 x=g.push(cur,sir.Inst.ICall(s.h,args),elem)
+}else if s.kind==7{
+// A loop over the list the closure makes (it has a fixed length, so `unroll` and `lit_list` take the list away).
+let lty=funcs[s.h].ret
+match list_elem(lty){
+some(e)=>elem=e
+none=>{}
+}
+let l=g.push(cur,sir.Inst.ICall(s.h,args),lty)
+let ln=g.push(cur,sir.Inst.IBuiltin("len",[l]),int)
+let z=g.push(cur,sir.Inst.IConst(sir.Const.KInt(0)),int)
+let hb2=g.new_block()
+let bb2=g.new_block()
+let eb2=g.new_block()
+let j=g.add_param(hb2,int)
+var st2=-1
+if has_state{
+st2=g.add_param(hb2,state_ty)
+g.blocks[cur].term=some(sir.Term.TJump(hb2,[z,st]))
+}else{
+g.blocks[cur].term=some(sir.Term.TJump(hb2,[z]))
+}
+let cnd=g.push(hb2,sir.Inst.IBin(sir.SBin.Lt,j,ln),bool_t)
+g.blocks[hb2].term=some(sir.Term.TBranch(cnd,bb2,[],eb2,[]))
+let _dr=g.push(eb2,sir.Inst.IDrop(l),types.Ty.TUnit)
+if has_state{
+g.blocks[eb2].term=some(sir.Term.TJump(back,[bidx,st2]))
+}else{
+g.blocks[eb2].term=some(sir.Term.TJump(back,[bidx]))
+}
+let o2=g.push(bb2,sir.Inst.IConst(sir.Const.KInt(1)),int)
+let j1=g.push(bb2,sir.Inst.IBin(sir.SBin.Add,j,o2),int)
+x=g.push(bb2,sir.Inst.IBuiltin("index",[l,j]),elem)
+cur=bb2
+if has_state{
+st=st2
+}
+back=hb2
+bidx=j1
+skip=-1
+lives.push(l)
 }else if s.kind==2{
 let sum=g.push(cur,sir.Inst.IBin(sir.SBin.Add,st,x),res_ty)
-g.blocks[cur].term=some(sir.Term.TJump(hb,[i1,sum]))
+g.blocks[cur].term=some(sir.Term.TJump(back,[bidx,sum]))
 }else if s.kind==4{
 let nv=g.push(cur,sir.Inst.ICall(s.h,args),res_ty)
-g.blocks[cur].term=some(sir.Term.TJump(hb,[i1,nv]))
+g.blocks[cur].term=some(sir.Term.TJump(back,[bidx,nv]))
 }else{
 // A test: `filter`, `count`, `any`, `all`.
 let p=g.push(cur,sir.Inst.ICall(s.h,args),bool_t)
 if skip<0{
 skip=g.new_block()
 if has_state{
-g.blocks[skip].term=some(sir.Term.TJump(hb,[i1,st]))
+g.blocks[skip].term=some(sir.Term.TJump(back,[bidx,st]))
 }else{
-g.blocks[skip].term=some(sir.Term.TJump(hb,[i1]))
+g.blocks[skip].term=some(sir.Term.TJump(back,[bidx]))
 }
 }
 if s.kind==5{
 let hit=g.new_block()
+for l in lives{
+let _d=g.push(hit,sir.Inst.IDrop(l),types.Ty.TUnit)
+}
 let t=g.push(hit,sir.Inst.IConst(sir.Const.KBool(true)),bool_t)
 g.blocks[hit].term=some(sir.Term.TReturn(t))
 g.blocks[cur].term=some(sir.Term.TBranch(p,hit,[],skip,[]))
 }else if s.kind==6{
 let miss=g.new_block()
+for l in lives{
+let _d=g.push(miss,sir.Inst.IDrop(l),types.Ty.TUnit)
+}
 let t=g.push(miss,sir.Inst.IConst(sir.Const.KBool(false)),bool_t)
 g.blocks[miss].term=some(sir.Term.TReturn(t))
 g.blocks[cur].term=some(sir.Term.TBranch(p,skip,[],miss,[]))
@@ -5158,14 +5235,14 @@ cur=nb
 if s.kind==3{
 let c1=g.push(cur,sir.Inst.IConst(sir.Const.KInt(1)),int)
 let c2=g.push(cur,sir.Inst.IBin(sir.SBin.Add,st,c1),int)
-g.blocks[cur].term=some(sir.Term.TJump(hb,[i1,c2]))
+g.blocks[cur].term=some(sir.Term.TJump(back,[bidx,c2]))
 }
 }
 }
 }
-if last.kind<=1{
+if makes_list{
 let out2=g.push(cur,sir.Inst.IBuiltin("List.push",[st,x]),res_ty)
-g.blocks[cur].term=some(sir.Term.TJump(hb,[i1,out2]))
+g.blocks[cur].term=some(sir.Term.TJump(back,[bidx,out2]))
 }
 g
 }
@@ -5178,7 +5255,7 @@ while more{
 more=false
 match stage_of(f,funcs,cur.src){
 some(prev)=>{
-if prev.kind<=1 and pos_in(f,b,prev.call)>=0 and nondrop_uses(f,cur.src)==1{
+if(prev.kind<=1 or prev.kind==7)and pos_in(f,b,prev.call)>=0 and nondrop_uses(f,cur.src)==1{
 rev.push(prev)
 cur=prev
 more=true

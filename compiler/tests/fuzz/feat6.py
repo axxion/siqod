@@ -48,7 +48,11 @@ def _b_pipe(g):
     fill["k"] = cap if g.chance(0.5) else k
     stages = []
     for _ in range(r.randrange(1, 5)):
-        if g.chance(0.55):
+        if g.chance(0.2):
+            # `flat_map` whose closure writes out a list of scalars (a stage of the fused chain, 9.322)
+            els = ", ".join(fmt(r.choice(INT_STAGES), fill) for _ in range(r.randrange(1, 4)))
+            stages.append(f".flat_map(|x| [{els}])")
+        elif g.chance(0.55):
             body = fmt(r.choice(INT_STAGES), fill)
             stages.append(f".map(|x| {body})")
         else:
