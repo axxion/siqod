@@ -61,21 +61,21 @@ fn both(name: &str, threads: &[&str]) -> String {
 
 #[test]
 fn a_split_connection_reads_in_one_task_and_writes_in_another() {
-    let out = both("split", &["1", "2"]);
+    let out = both("split", &["1", "2", "4", "8"]);
     assert!(out.contains("wss: [\"echo m0\", \"echo m1\", \"echo m2\""), "{out}");
     assert!(out.contains("abort: reader: Closed writer closed true send true"), "{out}");
 }
 
 #[test]
 fn a_stray_connection_does_not_stop_a_server() {
-    let out = both("serve", &["1", "2"]);
+    let out = both("serve", &["1", "2", "4", "8"]);
     assert!(out.contains("manual: echo hello refused true fatal none"), "{out}");
     assert!(out.contains("timeout fatal false reset false in use true other true"), "{out}");
 }
 
 #[test]
 fn a_slow_subscriber_costs_a_bounded_queue() {
-    let out = both("hub", &["1", "2"]);
+    let out = both("hub", &["1", "2", "4", "8"]);
     assert!(out.contains("queued 16 dropped 99984 other queued 16"), "{out}");
     assert!(out.contains("then close 1008 too slow"), "{out}");
 }
@@ -89,7 +89,7 @@ fn a_writer_blocked_in_a_write_does_not_hold_up_a_ping_or_an_abort() {
 
 #[test]
 fn hostile_input_to_the_halves_ends_every_connection() {
-    both("fuzzsplit", &["1", "2"]);
+    both("fuzzsplit", &["1", "2", "4", "8"]);
 }
 
 #[test]

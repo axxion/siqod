@@ -115,3 +115,43 @@ fn the_server_of_the_trap_corpus_ends_with_its_one_trap_with_a_pool() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.iter().take(20).cloned().collect::<Vec<_>>().join("\n"));
 }
+
+/// 9.402: the split connection of `ws` over `net.fake` (a reader task and a writer task on one connection, a server task and a client
+/// task), five rounds in each process, with 2, 4 and 8 threads. A task that registered itself as a waiter of a fake connection and was woken
+/// by another thread before it parked was never woken (`task.sys_unpark` found it not waiting and dropped the wake): about 13 of 100 runs
+/// hung with 8 threads on Windows, 3 of 60 ended in `deadlock: every task is waiting` on Linux. `SIQ_FAKE_RUNS` (30) sets the runs at 8 threads,
+/// a half at 4 and a third at 2; a run is 30 seconds at most and the test stops after five failures, so a hang costs a bounded time.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn a_split_connection_over_the_fake_network_never_loses_a_wake_with_threads() {
+    let name = "ws_split";
+    let dir = common::scratch("fakethr-wssplit");
+    std::fs::copy(source(name), dir.join(format!("{name}.sq"))).unwrap();
+    let want = {
+        let o = common::siq_in(&dir, &["run", &format!("{name}.sq")]);
+        assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{name} on the interpreter: {}", o.stdout);
+        lines(&o.stdout)
+    };
+    assert_eq!(want.lines().count(), 20, "{want}");
+    let exe = exe_of(&dir, name);
+    let o = common::siq_in(&dir, &["build", &format!("{name}.sq"), "-o", &exe.to_string_lossy()]);
+    assert_eq!(o.status, 0, "{name}: {}{}", o.stdout, o.stderr);
+    let mut failures = Vec::new();
+    for (threads, n) in [("8", runs()), ("4", runs() / 2), ("2", runs() / 3)] {
+        for run in 0..n {
+            if failures.len() >= 5 {
+                break;
+            }
+            let mut c = Command::new(&exe);
+            c.env("SIQ_THREADS", threads).stdin(std::process::Stdio::null());
+            let o = common::run_limited(c, 30);
+            if o.status == common::TIMED_OUT {
+                failures.push(format!("{threads} threads, run {run}: hung"));
+            } else if o.status != 0 || lines(&o.stdout) != want || !o.stderr.is_empty() {
+                failures.push(format!("{threads} threads, run {run}: status {} stdout {:?} stderr {:?}", o.status, o.stdout, o.stderr));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
