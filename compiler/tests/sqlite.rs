@@ -862,7 +862,8 @@ fn the_writer_deletes_and_updates_as_a_model_says_on_the_interpreter() {
 /// Range deletes: tables of 600 rows (page sizes 512 and 1024, three levels) lose all their rows in ascending order, in descending order, from the middle outwards and in blocks of 25; the
 /// whole file is audited after every delete (`wlib.audit`, which also refuses an interior page below the root with one child) and the rows are the model's; 120 states (every 40th delete)
 /// are written out and Python's `integrity_check` and `quick_check` pass on each and SQLite then writes into each file itself. Without the repair of thin interior pages (fault 11) SQLite
-/// says "database disk image is malformed" on such a file and the audit finds it.
+/// says "database disk image is malformed" on such a file and the audit finds it. A second run of 20,000 rows (four levels, shuffled inserts) reaches the repair that recurses and the one that
+/// moves a cell over from a neighbour with no room (temporary faults put in those branches made it stop).
 #[test]
 fn range_deletes_leave_files_that_python_accepts_and_the_audit_refuses_a_page_with_one_child() {
     let pkg = package("sqlite-rangedel");
@@ -880,6 +881,18 @@ fn range_deletes_leave_files_that_python_accepts_and_the_audit_refuses_a_page_wi
         assert!(o.status.success(), "{}{}", &text[..text.len().min(2000)], String::from_utf8_lossy(&o.stderr));
         assert_eq!(text.matches("integrity_check=ok").count(), 120, "{}", &text[..text.len().min(2000)]);
     }
+    // a deeper tree (20,000 rows of page size 512: four levels, rows inserted in a shuffled order, which leaves interior pages full): the repair of a thin interior page that recurses into a
+    // non-root parent, joins two interior pages and moves a cell over from a neighbour that has no room, audited every 10th delete, 40 states to Python
+    let deep = common::scratch("sqlite-rangedel-deep");
+    let line = wcamp(&exe, &[&deep.to_string_lossy(), "20000", "2000", "0", "10", "512", "shuffled"]);
+    assert_eq!(line, "rangedel: 40 files, 0 failures");
+    if let Some(py) = python() {
+        let o = golden_run(&py, &[os("check"), deep.as_os_str()]);
+        let text = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
+        assert!(o.status.success(), "{}{}", &text[..text.len().min(2000)], String::from_utf8_lossy(&o.stderr));
+        assert_eq!(text.matches("integrity_check=ok quick_check=ok").count(), 40, "{}", &text[..text.len().min(2000)]);
+    }
+    let _ = std::fs::remove_dir_all(&deep);
     let broken = common::scratch("sqlite-rangedel-broken");
     let line = wcamp(&exe, &[&broken.to_string_lossy(), "600", "40", "11"]);
     assert!(line.contains("FAIL ") && line.contains("interior page with no cell below the root") && !line.ends_with(" 0 failures"), "{line}");

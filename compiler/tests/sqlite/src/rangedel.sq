@@ -2,7 +2,7 @@
 // levels or more) loses its rows in ascending order, in descending order, from the middle outwards, and in blocks (`DELETE WHERE id BETWEEN`), each time through to the empty table; after
 // every delete the whole file is audited (`wlib.audit`: every page in one place, leaves at one depth, no interior page below the root with one child, the free list as long as the header
 // says), and every STEP-th state is written to DIR for Python's `integrity_check` (SQLite refuses an interior page below the root that has no cell, which the audit also says).
-//   rangedel DIR N STEP [WMUT]   (WMUT: a fault of the writer, see `with_writer_mutant`; 11 leaves an interior page with one child, which the audit and SQLite refuse)
+//   rangedel DIR N STEP [WMUT [EVERY [PAGESIZES [shuffled]]]]   (shuffled: the rows go in in a shuffled order; EVERY: audit after every EVERY-th delete, 1 by default, which a table of 20,000 rows cannot afford; PAGESIZES: 512 or 1024 for one page size, 0 for both; WMUT: a fault of the writer, see `with_writer_mutant`; 11 leaves an interior page with one child, which the audit and SQLite refuse)
 use std.fs
 use std.sqlite
 use std.io
@@ -65,19 +65,36 @@ top-=25
 }
 ids
 }
-fn run(ps:Int,n:Int,shape:Int,step:Int,wmut:Int)->(List[(Str,Bytes)],Str)!fs{
+fn run(ps:Int,n:Int,shape:Int,step:Int,wmut:Int,every:Int,shuffled:Bool)->(List[(Str,Bytes)],Str)!fs{
 var snaps:List[(Str,Bytes)]=[]
 var failure=""
 with fs=fs.memory(){
 var p=wlib.make_db("w.db",ps,512).unwrap().with_writer_mutant(wmut)
-var i=1
-while i<=n{
+// the rows go in in ascending order, or in a shuffled one (which leaves the interior pages fuller, so that a thin page finds a neighbour with no room)
+var seq:List[Int]=[]
+for k in 1..n+1{
+seq.push(k)
+}
+if shuffled{
+var r=wlib.Rng{s:n*31+shape}
+var k=n-1
+while k>0{
+let j=r.below(k+1)
+let t=seq[k]
+seq.set(k,seq[j])
+seq.set(j,t)
+k-=1
+}
+}
+var i=0
+while i<n{
 p.begin().unwrap()
 for _k in 0..100{
-if i>n{
+if i>=n{
 break
 }
-let _x=p.insert_record(2,some(i),[sqlite.Value.Null,sqlite.Value.Text("r{i}-"+"x".repeat(30+(i*7)%40)),sqlite.Value.Int(i)]).unwrap()
+let id=seq[i]
+let _x=p.insert_record(2,some(id),[sqlite.Value.Null,sqlite.Value.Text("r{id}-"+"x".repeat(30+(id*7)%40)),sqlite.Value.Int(id)]).unwrap()
 i+=1
 }
 p.commit().unwrap()
@@ -95,6 +112,9 @@ break
 }
 live.remove(id)
 done+=1
+if done%every!=0 and done!=n and done%step!=0{
+continue
+}
 let f=fs.open("w.db").unwrap()
 let len=f.len().unwrap()
 let b=f.read_exact_at(0,len).unwrap()
@@ -106,7 +126,7 @@ snaps.push(("bad-{ps}-{shape}-{done}.db",b))
 break
 }
 if done%step==0 or done==n{
-snaps.push(("r{ps}-s{shape}-{done}.db",b))
+snaps.push(("r{ps}-s{shape}{if shuffled{"x"}else{""}}-{done}.db",b))
 if not rows_equal("w.db",live.keys().sorted()){
 failure="shape {shape} ps {ps} after {done} deletes: the rows are not the model's"
 break
@@ -121,11 +141,17 @@ let dir=arg(0)
 let n=arg(1).parse_int().unwrap_or(600)
 let step=arg(2).parse_int().unwrap_or(40)
 let wmut=if env.args().len()>3{arg(3).parse_int().unwrap_or(0)}else{0}
+let every=if env.args().len()>4{arg(4).parse_int().unwrap_or(1)}else{1}
+let only=if env.args().len()>5{arg(5).parse_int().unwrap_or(0)}else{0}
+let shuffled=env.args().len()>6 and arg(6)=="shuffled"
 var written=0
 var failures=0
 for ps in [512,1024]{
+if only!=0 and only!=ps{
+continue
+}
 for shape in 0..4{
-let(snaps,failure)=run(ps,n,shape,step,wmut)
+let(snaps,failure)=run(ps,n,shape,step,wmut,every,shuffled)
 for(name,b)in snaps{
 fs.write_bytes("{dir}/{name}",b).map_err(|e|"{e}")?
 written+=1
@@ -141,7 +167,7 @@ ok(())
 }
 test"every shape of range delete leaves a tree that audits clean and holds the model's rows"{
 for shape in 0..4{
-let(_s,failure)=run(512,350,shape,1000,0)
+let(_s,failure)=run(512,350,shape,1000,0,1,shape%2==1)
 assert failure==""
 }
 }
