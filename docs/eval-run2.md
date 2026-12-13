@@ -205,6 +205,25 @@ Findings:
 * Library names: 54 of the 100 names of the rows are not used by any of the 120 programs (62 tokens at one name each); across all 896 programs only 4 are unused (`min_by`, `map_or`, `map_err`, the statement `reverse`; 4 to 5 tokens in all). The names cost about 1 token each, so the rows are cheap; the cost of the sheet is its prose (1,122 of 1,696 tokens) and the two example programs (about 250).
 * Facts the programs of the model need and the sheet lacks: `else if` is used by 115 programs of the repository and by none of the 120 (69 of them have an `else{` that opens with an `if`; the pattern is loose); `and`, `or`, `not` are used by 59, 37 and 30 of the 120 and by 126, 88 and 115 of the rest and appear nowhere on the sheet; the `args`/`arg` entry points are not used by run 2 at all (standard input), `io.read_all()` is (it is in the IO row).
 
+### The sheet after the census (items 9.448 to 9.451; 2026-12-13)
+
+`spec/core.md` went from 1,696 to 1,656 tokens (cl100k_base; 4,383 to 4,338 bytes), the only text of the language in the prompt of the harness, so the prompt of a Siqod unit falls from about 2,472 to about 2,432 tokens (the rules and the task text are unchanged). The same wording edit gives the full reference `spec/siqod.llms.md` 6,100 to 6,166 tokens (15,799 to 15,995 bytes; it is not in the prompt) and the topic `collections` 3,473 to 3,540. The census found that the sheet cannot be cut by use alone, so every line added had to be paid for by wording and by text the models do not need:
+
+| change | tokens | what names it |
+|---|---|---|
+| an `else if` arm in the first program | +8 | 69 of 120 sources nest `else{ if`, none uses `else if`; 115 of the other 776 programs use it |
+| `logic is and or not` | +8 | `and` 59, `or` 37, `not` 30 of the 120; one unit tried `&&` |
+| `-7%3 is -1` | +12 | the model's friction note asks for the sign of `%` |
+| `(not a local copy)` after `f(mut x)` | +6 | 2 units of run 2 |
+| `find(->Opt)`, `int(0 if no number)`, `div_euclid rem_euclid` | +11 | 1 unit met all three |
+| sort: the copies are `sorted() sorted_by(f) reversed()` instead of the temporary clause | -6 | 1 unit; the rule is `sort` and `reverse` of a variable give `()` |
+| `Typed, expression-based` to `Typed.` | -4 | the next bullet says a block's last expression is its value |
+| the arguments of `max` and `gcd` (`min(a,b)` shows them) | -10 | the same two arguments as `min(a,b)` |
+| the escapes `\n \t \\ \"` | -12 | programs that write them: `\n` 14, `\t` 5, `\\` 0, `\"` 6 of 120 (61, 10, 11, 20 of 776); none of the 360 units of run 2 failed on an escape; the full reference keeps all seven |
+| the second program without `half` and its `?` | -55 | `?` in 4 of 120 and 39 of 776 programs; the bullet that states `?` and `parse_int` stays |
+
+The `test` line stays (13 programs of the repository use it; 0 of 120). Net -40 tokens (-2.4 percent); the effect on first-try is not measured and no model call was made. Estimate, from the figures of the run only: the prompt is 82 percent of the cost over Python and the sheet is 1,656 of 2,432 prompt tokens, so this edit lowers the tokens to green by about 40 (1.3 percent of 3,192); the ratio to Python moves from 2.43 to about 2.40. A cut that matters needs the census of a second run, the shortening of the full reference's examples, or a smaller sheet for tasks that never use a struct (0 of 120 here).
+
 ## Open items opened by this analysis (in `docs/tasks.md`)
 
 9.448 else-if on the sheet and the unclosed-delimiter diagnostics; 9.449 `mut` parameter wording and the E0405 note; 9.450 `let s=xs.sort()`; 9.451 Rust-prior names and silent gaps (`div_euclid`, `rem_euclid`, `and or not`,

@@ -2738,11 +2738,98 @@ return (m,kept)
 }
 if all.len()>prior.len()and hi-lo<=REPAIR_MAX{
 let found=find_patches(src,lo,hi,lexed.toks,all,prior.len())
+match open_report(src,lo,hi,lexed.toks,all,prior.len(),found){
+some(r)=>all=r
+none=>{
 if not found.patches.is_empty(){
 all=with_patch(all,found.patches[0],found.safe)
 }
 }
+}
+}
 (m,all)
+}
+// A missing `}` is one record (9.448). The lexer says that a `{` stays open (once for each, at its opener) and the parser then fails
+// where the next item begins inside the block, with a cascade; the guess of `find_patches` goes before an interior `}else{`, compiles
+// and changes what the program means. The record lists every block open where the recovery ends, with the line and the words that
+// opened it; what the parser said after that point is dropped; a fix is given only where the layout names the place or where one
+// block is open (the `}` goes before the item that begins inside it), never for several blocks.
+fn open_report(src:Str,lo:Int,hi:Int,toks:List[lexer.Token],all:List[diag.Diag],first:Int,found:Found)->Opt[List[diag.Diag]]{
+var braces=0
+var i=first
+while i<all.len(){
+let d=all[i]
+if d.code=="E0005"and d.msg.starts_with("unclosed delimiter"){
+if d.msg!="unclosed delimiter `\{`: expected `\}`"{
+return none
+}
+braces+=1
+}
+i+=1
+}
+if braces==0{
+return none
+}
+let b=match delim.open_blocks(src,lo,hi,toks){
+some(b)=>b
+none=>return none
+}
+let outer=b.open[0]
+var d=diag.error("E0005",outer.at,outer.at+1,"unclosed delimiter `\{`: expected `\}`")
+let n=b.open.len()
+var shown:List[Str]=[]
+for o in b.open{
+shown.push("`{if o.kw.is_empty(){"\{"}else{o.kw}}` (line {o.line})")
+}
+if n>1{
+d.note("{n} blocks are open, outermost first: {shown.join(", ")}")
+}
+if b.item.is_empty(){
+d.note("the file ends while {if n==1{"this block is"}else{"these blocks are"}} open")
+}else{
+if n==1{
+d.note("`{b.item}` (line {b.item_line}) begins while the block of line {b.open[0].line} is still open")
+}else{
+d.note("`{b.item}` (line {b.item_line}) begins while these blocks are open: a `\}` is missing in one of them, before line {b.item_line}")
+}
+}
+d.note("the blocks between line {b.open[0].line} and {if b.item.is_empty(){"the end"}else{"line {b.item_line}"}} have {b.lbraces} `\{` and {b.rbraces} `\}`")
+if not found.patches.is_empty()and found.named{
+let pt=found.patches[0]
+d.fix(pt.at,pt.at+pt.del,pt.text)
+}else if n==1 and b.lbraces==1 and b.rbraces==0{
+// No block inside the open one: its `}` can only go before the next item, or at the end of the text.
+if b.item.is_empty(){
+d.fix(hi,hi,"\}")
+}else{
+d.fix(b.point,b.point,"\}\n")
+}
+}else{
+// The `}` may be missing anywhere in the blocks: a patch at the end of the function parses and gives the program another meaning.
+d.note("no fix is offered: the layout does not say which block lacks its `\}`")
+}
+var out:List[diag.Diag]=[]
+var placed=false
+i=0
+while i<all.len(){
+let k=all[i]
+let new_one=i>=first
+let lexer_error=k.code=="E0001"or k.code=="E0002"or k.code=="E0003"or k.code=="E0004"
+if new_one and k.code=="E0005"and k.msg.starts_with("unclosed delimiter"){
+if not placed{
+out.push(d)
+placed=true
+}
+}else if new_one and not k.warning and not lexer_error and not b.item.is_empty()and k.lo>=b.point{
+// what the parser said after it ran into the item is the cascade of the missing `}`
+}else if new_one and not k.warning and not lexer_error and b.item.is_empty()and k.lo>=hi and(k.code=="E0100"or k.code=="E0105"){
+// `expected `}`, found end of file`
+}else{
+out.push(k)
+}
+i+=1
+}
+some(out)
 }
 // Files longer than this are not searched for the place of a dropped delimiter (each place tried is a parse of the file).
 const REPAIR_MAX=100000
@@ -2783,6 +2870,9 @@ pub del:Int
 pub struct Found{
 pub patches:List[Patch]
 pub safe:Bool
+// The first patch is the place the layout names (the indentation, a blank line), not only the one place after which the file parses: that
+// place can be a wrong one (a `}` before an interior `}else{` parses and changes the program).
+pub named:Bool
 }
 /// `diags` with the patch as the fix of its diagnostic.
 pub fn with_patch(diags:List[diag.Diag],p:Patch,safe:Bool)->List[diag.Diag]{
@@ -2818,7 +2908,7 @@ true
 /// than the syntax (`front.refine`).
 pub fn repair_patches(src:Str,diags:List[diag.Diag])->Found{
 if src.byte_len()>REPAIR_MAX{
-return Found{patches:[],safe:false}
+return Found{patches:[],safe:false,named:false}
 }
 find_patches(src,0,src.byte_len(),lexer.lex_range(src,0,src.byte_len()).toks,diags,0)
 }
@@ -2856,7 +2946,7 @@ out.push(Patch{index:target,at:c.at,text:c.text,del:c.del})
 }
 }
 let alone=out.len()==1 and cands.len()<=limit
-Found{patches:out,safe:alone or(first_sure and sure==1)}
+Found{patches:out,safe:alone or(first_sure and sure==1),named:first_sure and sure==1}
 }
 // The patches that put a dropped delimiter back, found by trying the places `delim` lists and keeping those after which the file parses.
 fn find_patches(src:Str,lo:Int,hi:Int,toks:List[lexer.Token],diags:List[diag.Diag],first:Int)->Found{
@@ -2909,7 +2999,7 @@ i+=1
 }
 target=if expected_at>=0{expected_at}else{unmatched_at}
 if target<0{
-return Found{patches:[],safe:false}
+return Found{patches:[],safe:false,named:false}
 }
 clean_ones(src,lo,hi,target,delim.sorted_cands(cands))
 }

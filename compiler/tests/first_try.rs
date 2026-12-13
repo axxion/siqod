@@ -576,7 +576,8 @@ fn what_6_1o_warns_about_and_what_stays_an_error() {
     // e04#3, b04#1: the missing last `}` is reported where the block opened; the fix closes it at the end of the file.
     let d = common::check_json("fn main() {\n    let n = 1\n    if n > 0 {\n        print(\"positive\")\n    }\n");
     assert_eq!(common::first_fix(&d[0]), "}", "{d:?}");
-    assert_eq!(ws("fn main() {\n    let n = 1\n    if n > 0 {\n        print(\"positive\")\n    }\n"), vec!["E0005".to_string(), "E0100".to_string()]);
+    // (9.448: one record for a missing `}`; the parser's "expected `}`, found end of file" after it is dropped)
+    assert_eq!(ws("fn main() {\n    let n = 1\n    if n > 0 {\n        print(\"positive\")\n    }\n"), vec!["E0005".to_string()]);
     // c04#3: a type of another language is E0202 with a guessed fix.
     let d = common::check_json("fn f(a: List[str_t]) {\n}\n\nfn main() {\n}\n");
     assert_eq!(d.len(), 1, "{d:?}");

@@ -85,6 +85,20 @@ fn math_module() {
     assert_eq!(interp(MATH).unwrap(), "3 9 a 10\n21 1594323 7\ntrue true\n");
 }
 
+/// `Int.div_euclid` and `Int.rem_euclid` (9.451): the remainder is never negative whatever the signs; `/` and `%` truncate toward zero;
+/// a zero divisor panics as `/` does. `Str.int()` of a text that is no number stays 0 and never panics (the library reads text from the
+/// network with it); `parse_int` and `int_or` are the forms that say so.
+#[test]
+fn euclidean_division_and_the_total_int_of_text() {
+    const SRC: &str = "fn main() {\n    print(\"{(-7).div_euclid(3)} {(-7).rem_euclid(3)} {7.div_euclid(-3)} {7.rem_euclid(-3)} {(-7).div_euclid(-3)} {(-7).rem_euclid(-3)}\")\n    print(\"{(-7) / 3} {(-7) % 3} {6.div_euclid(3)} {6.rem_euclid(3)} {(-6).rem_euclid(3)} {5.rem_euclid(-1)}\")\n    print(\"{\"\".int()} {\"12\".int()} {\"-5\".int()} {\"abc\".int()} {\"1 2\".int()} {\"abc\".int_or(9)} {\"abc\".parse_int().is_none()}\")\n}\n";
+    let want = "-3 2 -2 1 3 2\n-2 -1 2 0 0 0\n0 12 -5 0 0 9 true\n";
+    assert_eq!(interp(SRC).unwrap(), want);
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    assert_eq!(stdout(&native(SRC)), want);
+    assert!(interp("fn main() {\n    var d = 0\n    print(5.div_euclid(d))\n}\n").is_err());
+    assert!(interp("fn main() {\n    var d = 0\n    print(5.rem_euclid(d))\n}\n").is_err());
+}
+
 #[test]
 fn option_and_result_methods() {
     let out = interp("use std.io\nfn half(n: Int) -> Opt[Int] {\n    if n % 2 == 0 { some(n / 2) } else { none }\n}\npub fn main() !io !panic {\n    let a = half(10).unwrap()\n    let b = half(3).unwrap_or(-1)\n    let c = half(3).ok_or(\"odd\")\n    io.print(\"{a} {b} {half(4).is_some()} {half(5).is_none()} {c.is_err()} {c.ok().is_none()}\")\n}\n").unwrap();

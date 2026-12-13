@@ -36,6 +36,9 @@ FEATURES = [
     ("defer", r"\bdefer\b"), ("as", r"\bas\b"), ("type", r"\btype\b"), ("Self", r"\bSelf\b"), ("mut self", r"\bmut\s+self\b"),
 ]
 FEATURE_RX = {k: re.compile(v) for k, v in FEATURES}
+# Features of the raw text (strings are not blanked): the escapes of a text, which the sheet once listed.
+RAW_FEATURES = [("escape \\n", r"\\n"), ("escape \\t", r"\\t"), ("escape \\\\", r"\\\\"), ("escape \\\"", r'\\"'), ("escape \\r", r"\\r"), ("escape \\{", r"\\\{")]
+RAW_RX = {k: re.compile(v) for k, v in RAW_FEATURES}
 
 # which features belong to which prose or code line of the sheet (matched by a needle of the line)
 LINE_FEATURES = [
@@ -125,10 +128,12 @@ def census(files, sheet):
     docs = []
     for f in files:
         try:
-            t = blank(open(f, encoding="utf-8", errors="replace", newline="").read().replace("\r\n", "\n"))
+            raw = open(f, encoding="utf-8", errors="replace", newline="").read().replace("\r\n", "\n")
         except OSError:
             continue
-        docs.append((methods_of(t), {k for k, rx in FEATURE_RX.items() if rx.search(t)}, {m for m in MODULES if re.search(r"(?<![.\w])" + m + r"\.", t)}, t))
+        t = blank(raw)
+        feats = {k for k, rx in FEATURE_RX.items() if rx.search(t)} | {k for k, rx in RAW_RX.items() if rx.search(raw)}
+        docs.append((methods_of(t), feats, {m for m in MODULES if re.search(r"(?<![.\w])" + m + r"\.", t)}, t))
     n = len(docs)
     res = {"files": n, "atoms": {}, "features": {}, "modules": {}}
     for _, feats, mods, _t in docs:

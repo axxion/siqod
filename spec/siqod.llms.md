@@ -13,9 +13,9 @@ print(a)
 
 Top-level statements are the body of `main` (then no `fn main`); items may come before or after.
 
-- A file is a module. `main` is the entry point; it needs no `pub` or effect list. `siq run file.sq -- args`, `siq build file.sq` (`--target wasm`, ...: `siq topic targets`).
-- Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)`; a local may take these names. Library modules need no `use` (`fs.read_text(p)`); `use std.<module>` also imports one (`module.name`). Packages: `siq topic packages`.
-- No semicolons: a newline ends a statement; a line continues when it ends with an operator, `,`, `=`, `->` or `=>`, or the next starts with `.`. Braces delimit blocks. Write every block compact (`siq fmt` makes it): no indentation, no blank lines, a space only where two tokens would merge (`a+b==c`, `if x{`, `}else{`).
+- A file is a module. `main` is the entry point; it needs no `pub` or effect list. `siq run file.sq -- args`, `siq build file.sq` (`--target wasm`: `siq topic targets`).
+- Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max`, `abs(n)`, `gcd`, `pow(n,e)`; a local may take these names. Library modules need no `use` (`fs.read_text(p)`); `use std.<module>` also imports one (`module.name`). Packages: `siq topic packages`.
+- No semicolons: a newline ends a statement; a line continues when it ends with an operator, `,`, `=`, `->` or `=>`, or the next starts with `.`. Braces delimit blocks. Write every block compact (`siq fmt` makes it): no indentation, no blank lines, a space only where two tokens would merge (`a+b==c`, `}else{`).
 
 ## Names
 
@@ -42,7 +42,7 @@ Not usable as names: `fn let var const type struct enum trait impl pub use as if
 | `(A, B)` | tuples; `()` is unit (also `Unit`) |
 | `Shared[T]`, `Atomic[T]` | one value across tasks: `siq topic tasks` |
 
-- No implicit conversions: `x.to[Float]()` (floats truncate; a value that does not fit panics). Integer literals never become floats (`2.0`, not `2`). Overflow, division by zero and out-of-bounds indexing panic; `a.wrap_add(b)`, `wrap_sub`, `wrap_mul` wrap instead.
+- No implicit conversions: `x.to[Float]()` (floats truncate; a value that does not fit panics). Integer literals never become floats (`2.0`, not `2`). Overflow, division by zero and out-of-bounds indexing panic; `/` and `%` truncate (`-7%3` is `-1`; `div_euclid`, `rem_euclid` round down); `a.wrap_add(b)`, `wrap_sub`, `wrap_mul` wrap instead.
 - `a + b` joins two `Str` or two lists, `s * n` and `n * xs` repeat, `a ** n` is the power (`-2 ** 2` is `-4`; `siq topic errors`).
 - Strings interpolate: `"total: {a + b}"`; `\{` is a literal brace (`"a\{2,5}"`). Strings inside braces need no escaping: `"{xs.join(", ")}"`. Escapes `\n \r \t \0 \\ \" \'`; `"\\n"` is a backslash and an `n`.
 - `let` binds; `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`; indexes run once, then the right side). A changed `let` is a `var`.
@@ -71,7 +71,7 @@ none
 
 - Everything is an expression; the last expression of a block is its value.
 - `for x in list`, `for i in 0..n` (excludes `n`), `for i in 0..=n`, `while cond { }`, `loop { }`, `break`, `continue`, `return`.
-- Logic is `and`, `or`, `not`. Comparisons do not chain: `a < b and b < c`.
+- `if a { } else if b { } else { }`. Logic is `and`, `or`, `not`. Comparisons do not chain: `a < b and b < c`.
 - A struct literal in the head of `if`/`while`/`for`/`match` needs parentheses.
 
 ## Functions and closures
@@ -94,14 +94,14 @@ twice(inc,c)+add(1,2)
 }
 ```
 
-- Parameters are read-only, except `mut p: T` (changes the caller's variable; the call says `f(mut x)`, `x` a `var`) and `own p: T` (takes ownership and may change it: `f(own x)`).
+- Parameters are read-only, except `mut p: T` (changes the caller's variable; the call says `f(mut x)`, `x` a `var`; not a local copy: that is `var y=p`) and `own p: T` (takes ownership and may change it: `f(own x)`).
 - Closures: `|x| x + 1`, `|a, b| { ... }`, `|| 0`. Type `|Int| -> Int`; `|mut v| v.push(1)`, type `|mut T| -> R`, changes its argument in place (`s.lock`, `m.edit`); `|own v|`, `|own T| -> R`, owns it (`f(own x)`).
 - `_` inside a call argument makes the argument a closure: `xs.map(_ * 2)`, `xs.filter(_ > 3)`, `xs.sort_by(_.len())`, `xs.fold(0, _ + _)` (each `_` is the next parameter). Elsewhere `_` is an error (E0113).
 - A closure may take a tuple apart: `pairs.map(|(i, x)| i * x)`, or `|i, x|` for one pair (`m.entries().map(|k, v| ..)`).
 - A method with no parameters and no effects that only reads `self` may be written without `()` (`s.len`, `c.code`), unless a function is expected.
 - A closure given directly as an argument may change an outer `var` while the call runs (`xs.for_each(|x| total += x)`, `task.scope`); a kept closure (stored, returned, `s.spawn`, in a `let`) copies it: E0483 (`Shared`). The rest (E0484, `serve` handlers, E0485): `siq topic tasks`.
 - A `mut self` receiver and `mut` arguments are read after the others: `m.f(m.g())` sees `g`'s change.
-- As statements `xs.sort()`, `xs.sort_by(f)`, `xs.reverse()` change `xs`; in an expression (`m.keys().sort()`) they give the copy.
+- As statements `xs.sort()`, `xs.sort_by(f)`, `xs.reverse()` change `xs`; copies: `sorted()`, `sorted_by(f)`, `reversed()`. `sort()`, `reverse()` of a variable give `()` (a `let` of it is E0400).
 
 ## Structs, enums, matching
 
@@ -261,7 +261,7 @@ List[T]:  with_capacity(n)  len()  is_empty()  push(x)  pop() -> Opt[T]  get(i) 
           (ordered T) min() max() -> Opt[T]  sorted()  unique()  counts() -> Map[T, Int]
           (equatable T) runs() -> List[(T, Int)]   (Int, Float) sum()  prod()   List[Str]: ints()  concat()
 Str:      len()  is_empty()  contains(s)  upper()  lower()  trim()  trim_start()  trim_end()  strip_prefix(p)  strip_suffix(s) -> Opt[Str]  split(sep) -> List[Str]  lines() (no `\r`, no empty last one)
-          chars() -> List[Char]  rev()  int()  parse_int() -> Opt[Int]  int_or(d)  parse_float()  float_or(d)  pad_left(w)  pad_right(w)  zfill(w)
+          chars() -> List[Char]  rev()  int() (0 for no number)  parse_int() -> Opt[Int]  int_or(d)  parse_float()  float_or(d)  pad_left(w)  pad_right(w)  zfill(w)
           starts_with(s)  ends_with(s)  replace(from, to)  repeat(n)  find(s) -> Opt[Int]
 Char:     is_digit()  is_alpha()  is_space()  is_upper()  is_lower()  upper()  lower()  swapcase()  digit() -> Int  code() -> Int  Char.from_code(n) -> Char  Char.try_from_code(n) -> Opt[Char]
 Map[K,V]: Map.new()  len()  m[k] read (panics if absent, not 0: `get(k).unwrap_or(0)`)  m[k] = v  m[k] += d (starts at 0, "" or [])  get(k) -> Opt[V]  contains(k)  insert(k, v) -> Opt[V]
@@ -273,7 +273,7 @@ numbers:  x.to[T]()   Int: abs()  min(b)  max(b)  pow(e)  gcd(b)  digits() -> Li
           Float: fixed(n) -> Str  floor()  ceil()  round()  ln()  exp()  powf(y)
 ```
 
-Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by(_.1)`, `abs(n)`. A `Set` or `Map` may have tuple keys (grids): `seen.insert((y, x))`.
+Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `abs(n)`. A `Set` or `Map` may have tuple keys (grids): `seen.insert((y, x))`.
 
 `split("")` splits on runs of whitespace; `trim`, `upper`, `lower` act on ASCII. Slices `s[a..b]`, `xs[a..b]` count characters and elements and panic when out of bounds.
 `a..b` and `a..=b` are also lists of the values: `(1..=n).filter(..).sum()`. The last line of a loop body or of an `if` without `else` may have any type; it is dropped.
@@ -318,6 +318,6 @@ cbrt(x)
 | `let x = 1` then `let x = 2` | `var x = 1` then `x = 2`, or a new name |
 | `let f: Float = n` with `n: Int` | `let f = n.to[Float]()` |
 | `"n=" + n` with `n: Int` | `"n={n}"` (`+` joins only two `Str`) |
-| `x.to_string()`, `s.parse::<Int>()`, `n.digits(2)` | `"{x}"`, `s.int()`, `n.radix(2)` |
+| `x.to_string()`, `s.parse::<Int>()`, `n.digits(2)` | `"{x}"`, `s.parse_int()`, `n.radix(2)` |
 | `"{xs.max()}"` | `"{xs.max().unwrap()}"` |
 | `var none = true` | another name: `none`, `panic`, `todo` are built in |

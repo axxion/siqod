@@ -895,6 +895,65 @@ fn api_of_a_library_module_prints_the_methods_of_its_types() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `siq api std.Char` (and `std.Int`, `std.Str`, the other types of the language) says where the methods of a type are, not only which modules
+/// exist (9.451); an unknown name still lists the modules.
+#[test]
+fn api_of_a_type_name_points_at_the_core() {
+    let dir = scratch("api_type_names");
+    for ty in ["Char", "Int", "Str", "Float", "List", "Map", "Set", "Opt", "Res", "Bool"] {
+        let o = siq(&dir, &["api", &format!("std.{ty}")]);
+        assert_eq!(o.status, 1, "{ty}");
+        assert!(o.stderr.contains(&format!("`{ty}` is a type, not a module: its methods are in `std.core`")), "{ty}: {}", o.stderr);
+    }
+    let o = siq(&dir, &["api", "std.nosuch"]);
+    assert_eq!(o.status, 1);
+    assert!(o.stderr.contains("no module `std.nosuch`; modules: core"), "{}", o.stderr);
+    let o = siq(&dir, &["api", "std.core"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("pub fn div_euclid(self,d:Int)->Int") && o.stdout.contains("pub fn rem_euclid(self,d:Int)->Int"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 9.449: the E0405 fix (`mut ` at the call) still applies and the program runs; its record says what the fix lets the function do. 9.448: a
+/// `}` lost in an unindented block gets no patch, not even from `fix --all` (the places that parse again change the program), and the
+/// diagnostic is one record that counts the braces; a surplus `}` is still deleted.
+#[test]
+fn the_mut_fix_applies_and_a_lost_brace_gets_no_patch() {
+    let dir = scratch("mut_and_brace_fix");
+    let bump = "fn bump(mut p:Int)->Int{\np+=1\np\n}\nfn main(){\nvar x=1\nprint(bump(x))\nprint(x)\n}\n";
+    std::fs::write(dir.join("bump.sq"), bump).unwrap();
+    let o = siq(&dir, &["check", "bump.sq"]);
+    assert!(o.stderr.contains("E0405") && o.stderr.contains("applying the fix lets the function change the caller's variable"), "{}", o.stderr);
+    let o = siq(&dir, &["fix", "bump.sq"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    assert!(std::fs::read_to_string(dir.join("bump.sq")).unwrap().contains("bump(mut x)"));
+    let o = siq(&dir, &["run", "bump.sq"]);
+    assert_eq!((o.status, o.stdout.replace("\r\n", "\n")), (0, "2\n2\n".to_string()), "{}", o.stderr);
+    // a chain of `else{ if ... }` blocks, nine deep, one `}` short
+    let mut lines: Vec<String> = vec!["fn f(n:Int)->Int{".into(), "if n<0{".into(), "0".into()];
+    for i in 1..=9 {
+        lines.push("}else{".into());
+        if i < 9 {
+            lines.push(format!("if n<{}{{", i * 5));
+            lines.push(i.to_string());
+        } else {
+            lines.push("99".into());
+        }
+    }
+    for _ in 0..9 {
+        lines.push("}".into());
+    }
+    lines.extend(["fn g()->Int{", "2", "}", "fn main(){", "print(f(3)+g())", "}"].map(String::from));
+    let short = lines.join("\n") + "\n";
+    std::fs::write(dir.join("short.sq"), &short).unwrap();
+    let o = siq(&dir, &["check", "--json", "short.sq"]);
+    assert_eq!(o.stdout.matches("\"code\":").count(), 1, "one record: {}", o.stdout);
+    assert!(o.stdout.contains("\"code\":\"E0005\"") && o.stdout.contains("\"fix\":[]"), "{}", o.stdout);
+    let o = siq(&dir, &["fix", "--all", "short.sq"]);
+    assert_eq!(std::fs::read_to_string(dir.join("short.sq")).unwrap(), short, "fix --all changed a file whose lost brace has no place: {}{}", o.stdout, o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `siq fix` applies the patches of E0110 (angle brackets, also nested, and in a declaration), E0202 (`impl[T]`), E0428 (`@derive`
 /// above a type inside a `Res`) and the interpolation of W0001, and the file checks afterwards.
 #[test]
