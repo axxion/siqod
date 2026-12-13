@@ -1165,3 +1165,14 @@ fn json_pretty_has_a_fixed_layout_and_reads_back() {
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     assert!(o.stdout.contains("3 passed, 0 failed"), "{}", o.stdout);
 }
+
+/// 9.536: `csv.parse_lines` gives each record with the line it began on (the blocks of `tests/lib/csv_lines.sq`, run on the interpreter).
+#[test]
+fn csv_lines_say_where_each_record_began() {
+    let dir = common::scratch("csv-lines");
+    std::fs::copy(common::root().join("compiler/tests/lib/csv_lines.sq"), dir.join("csv_lines.sq")).unwrap();
+    let o = common::siq_in(&dir, &["test", "csv_lines.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("4 passed, 0 failed"), "{}", o.stdout);
+}
