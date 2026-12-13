@@ -1155,3 +1155,13 @@ fn main() {
     let o = common::output_within(&mut std::process::Command::new(&exe)).unwrap();
     assert_eq!(common::text(&o.stdout), "bad 0\n");
 }
+/// 9.533: `json.pretty` has a fixed layout and `parse(pretty(v, n)) == v` (the blocks of `tests/lib/json_pretty.sq`, run on the interpreter).
+#[test]
+fn json_pretty_has_a_fixed_layout_and_reads_back() {
+    let dir = common::scratch("json-pretty");
+    std::fs::copy(common::root().join("compiler/tests/lib/json_pretty.sq"), dir.join("json_pretty.sq")).unwrap();
+    let o = common::siq_in(&dir, &["test", "json_pretty.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("3 passed, 0 failed"), "{}", o.stdout);
+}
