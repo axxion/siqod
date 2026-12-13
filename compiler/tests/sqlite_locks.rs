@@ -63,7 +63,7 @@ fn python() -> Option<String> {
 
 /// Python's `sqlite3` as the second process: its read transaction makes our commit busy, its write transaction our begin, our reserved lock its `BEGIN IMMEDIATE`, its
 /// exclusive transaction our reads; a second writer of ours in another process; Python's integrity check of the file at the end.
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn the_writer_and_stock_sqlite_share_one_file() {
     let Some(py) = python() else {

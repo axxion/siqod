@@ -2196,7 +2196,7 @@ if self.mem{
 self.mem_unlock_all()
 return ok(())
 }
-fs.done(fs.sys_fclose(fd),self.path)
+fs.done(fs.close_fd(fd),self.path)
 }
 }
 /// The lock levels of a file in SQLite's order: `Unlocked`, `Shared` (a reader), `Reserved` (the one that will write: readers may go on), `Pending` (no new
@@ -2237,13 +2237,198 @@ const LOCK_SHARED_FIRST=1073741826
 const LOCK_SHARED_SIZE=510
 // `sys_lockrange` returns this for a range that somebody else holds.
 const LOCK_BUSY=5000
+// ... and this when the system does not know the open file description locks (an old kernel): the handle then uses the classic process locks (`F_SETLK`) and the table below.
+const LOCK_NOOFD=5001
+// The classic process locks of POSIX belong to the process and not to a descriptor: two handles of one program never conflict, and closing any descriptor of the file
+// ends every lock the process has on it. SQLite's own unix code has the same trap and keeps a table of the files the process has open (its `unixInodeInfo`); so does the
+// library, for the handles that use these locks (an old kernel, or `use_classic_locks`). The table is one word of the program (`sys_take_ltab`), a list with one entry for
+// each file (device and inode) on which this process holds a lock: the locks of each handle (one per part of the file: the pending byte, the reserved byte, the shared
+// range; the owner is the descriptor), the state the system has been asked for (the strongest of the handles' locks, 0 none, 1 shared, 2 exclusive) and the descriptors
+// that were closed while a lock was held (they stay open until the last lock is let go, as the unix code of SQLite does, and are closed then).
+struct CHold{
+owner:Int
+seg:Int
+excl:Bool
+}
+struct CInode{
+dev:Int
+ino:Int
+holds:List[fs.CHold]
+kern:List[Int]
+parked:List[Int]
+}
+// The three parts of the file that the levels use: the pending byte, the reserved byte, the shared range.
+fn seg_at(k:Int)->(Int,Int){
+match k{
+0=>(fs.LOCK_PENDING,1)
+1=>(fs.LOCK_RESERVED,1)
+_=>(fs.LOCK_SHARED_FIRST,fs.LOCK_SHARED_SIZE)
+}
+}
+fn ltab_take()->List[fs.CInode]{
+let w=fs.sys_take_ltab()
+if w==0{
+return []
+}
+fs.sys_unbox(w)
+}
+fn ltab_put(own t:List[fs.CInode]){
+if t.is_empty(){
+fs.sys_put_ltab(0)
+return
+}
+fs.sys_share(t)
+fs.sys_put_ltab(fs.sys_box(t))
+}
+// The place of a file in the table, or -1.
+fn ltab_find(t:List[fs.CInode],dev:Int,ino:Int)->Int{
+var at=-1
+for i in 0..t.len(){
+if t[i].dev==dev and t[i].ino==ino{
+at=i
+}
+}
+at
+}
+// The device and the inode of an open file, as the table keys them (a macOS device number is 32 bits); a negative first number is the failed status.
+fn file_id(fd:Int)->(Int,Int)!fs{
+let dev=fs.sys_fident(fd,0)
+if dev<0{
+return(dev,0)
+}
+let ino=fs.sys_fident(fd,1)
+if ino<0{
+return(ino,0)
+}
+let d=if Int.os_macos(){dev&4294967295}else{dev}
+(d,ino)
+}
+// One request on the classic locks, on the table `t` (taken by the caller): the handle `fd` takes (`mode` 1 shared, 2 exclusive) or lets go (0) the parts `segs`.
+// 0 done, 1 another handle of this process or another process holds a conflicting part (nothing is changed), a negative number is the failed status. The
+// system is asked only where the strongest lock of the handles on a part changes, and the file's entry goes (its parked descriptors are closed) when the last lock goes.
+fn classic_apply(mut t:List[fs.CInode],fd:Int,dev:Int,ino:Int,mode:Int,segs:List[Int])->Int!fs{
+let at=fs.ltab_find(t,dev,ino)
+if at<0 and mode==0{
+return 0
+}
+var e=if at>=0{t[at]}else{fs.CInode{dev:dev,ino:ino,holds:[],kern:[0,0,0],parked:[]}}
+if mode!=0{
+for h in e.holds{
+if h.owner!=fd and(h.excl or mode==2){
+for k in segs{
+if h.seg==k{
+return 1
+}
+}
+}
+}
+}
+var next:List[fs.CHold]=[]
+for h in e.holds{
+var mine=false
+if h.owner==fd{
+for k in segs{
+if h.seg==k{
+mine=true
+}
+}
+}
+if not mine{
+next.push(h)
+}
+}
+if mode!=0{
+for k in segs{
+next.push(fs.CHold{owner:fd,seg:k,excl:mode==2})
+}
+}
+var want=[0,0,0]
+for h in next{
+let m=if h.excl{2}else{1}
+if m>want[h.seg]{
+want.set(h.seg,m)
+}
+}
+var kern=e.kern
+var done:List[Int]=[]
+for k in segs{
+if want[k]!=kern[k]{
+let r=fs.seg_at(k)
+let st=fs.sys_lockrange(fd,want[k]+4,r.0,r.1)
+if st!=0{
+// what this request changed in the system goes back
+for j in done{
+let q=fs.seg_at(j)
+let _b=fs.sys_lockrange(fd,e.kern[j]+4,q.0,q.1)
+}
+return if st==fs.LOCK_BUSY{1}else{-st}
+}
+done.push(k)
+kern.set(k,want[k])
+}
+}
+// the state of the system is what was asked
+var any=not next.is_empty()
+for m in kern{
+if m!=0{
+any=true
+}
+}
+if not any{
+for p in e.parked{
+let _c=fs.sys_fclose(p)
+}
+if at>=0{
+let _g=t.remove(at)
+}
+return 0
+}
+e.holds=next
+e.kern=kern
+if at>=0{
+t.set(at,e)
+}else{
+t.push(e)
+}
+0
+}
+// Closes the descriptor of a handle. With classic locks held by this process on the file, the descriptor is not closed (that would end the locks of every handle of the
+// file) but kept until the last of them is let go; the locks of the descriptor itself end now. With no classic lock held anywhere in the program: `close`.
+fn close_fd(fd:Int)->Int!fs{
+if Int.os_windows(){
+return fs.sys_fclose(fd)
+}
+var t=fs.ltab_take()
+if t.is_empty(){
+fs.ltab_put(own t)
+return fs.sys_fclose(fd)
+}
+let id=fs.file_id(fd)
+if id.0<0{
+fs.ltab_put(own t)
+return fs.sys_fclose(fd)
+}
+let _r=fs.classic_apply(mut t,fd,id.0,id.1,0,[0,1,2])
+let at=fs.ltab_find(t,id.0,id.1)
+if at>=0{
+var e=t[at]
+e.parked.push(fd)
+t.set(at,e)
+fs.ltab_put(own t)
+return 0
+}
+fs.ltab_put(own t)
+fs.sys_fclose(fd)
+}
 impl fs.File{
 /// The level this handle holds now.
 pub fn lock_state(self)->fs.Lock{
 fs.Lock.of_rank(self.lk.get()&7)
 }
-/// Makes this handle use the classic process locks (`F_SETLK`) and not the open file description locks, which a system that knows them uses by default;
-/// the classic ones end when any descriptor of the process for the file is closed, so a program that opens the same file twice should not use them.
+/// Makes this handle use the classic process locks (`F_SETLK`) and not the open file description locks, which a system that knows them (Linux 3.15 on, macOS) uses by default.
+/// The classic ones belong to the process, so the library keeps a table of the files it holds them on: handles of one program conflict as two processes do, and
+/// `close` of a handle does not end the locks of the others (its descriptor stays open until the last lock goes). What the table cannot see ends them, as in SQLite's own
+/// unix code: a descriptor of the file closed by other means (`fs.read_bytes` and the other whole-file calls open and close it inside), or the file opened by other code of the program.
 /// For tests, and for a kernel that has no description locks (the library falls back to these by itself when the system answers `EINVAL`).
 pub fn use_classic_locks(self){
 let _o=self.lk.modify(|v|(v|8,v))
@@ -2251,9 +2436,9 @@ let _o=self.lk.modify(|v|(v|8,v))
 /// Tries to take the lock level `to` (and the levels below it that this handle has not got yet) without waiting: `ok(true)` when the handle holds
 /// `to` now, `ok(false)` when another handle or process holds a conflicting range (`Busy` of SQLite; the level of this handle is what it was, except
 /// that a refused `Exclusive` leaves `Pending` held so that no new reader comes in: call `unlock(Shared)` or go on trying), an `Err` when the system
-/// failed. A level this handle holds or passed is `ok(true)` and nothing is done. Linux: open file description locks (two handles of one process
-/// conflict, and closing another descriptor of the file does not drop the locks); Windows: `LockFileEx`; macOS and the interpreter have none (`Unsupported`);
-/// a memory file system models the ranges, so that two handles in a `--sim` run conflict as two processes do.
+/// failed. A level this handle holds or passed is `ok(true)` and nothing is done. Linux and macOS: open file description locks (two handles of one process
+/// conflict, and closing another descriptor of the file does not drop the locks), or the classic process locks with a table (`use_classic_locks`); Windows: `LockFileEx`; the interpreter has
+/// none (`Unsupported`); a memory file system models the ranges, so that two handles in a `--sim` run conflict as two processes do.
 pub fn try_lock(self,to:fs.Lock)->Res[Bool,fs.Err]!fs{
 let _fd=self.live()?
 let cur=self.lk.get()&7
@@ -2263,9 +2448,6 @@ return ok(true)
 }
 if self.mem{
 return self.lock_posix(cur,want)
-}
-if Int.os_macos(){
-return err(fs.Err.Other(self.path,"not supported here: byte-range locks on macOS are not made"))
 }
 if Int.os_windows(){
 return self.lock_windows(cur,want)
@@ -2286,9 +2468,6 @@ return ok(())
 if self.mem{
 return self.unlock_posix(cur,want)
 }
-if Int.os_macos(){
-return err(fs.Err.Other(self.path,"not supported here: byte-range locks on macOS are not made"))
-}
 if Int.os_windows(){
 return self.unlock_windows(cur,want)
 }
@@ -2300,15 +2479,47 @@ if self.mem{
 return ok(self.mem_range(mode,start,len)!=0)
 }
 let fd=self.fd.get()
-let classic=if(self.lk.get()&8)!=0{4}else{0}
-let st=fs.sys_lockrange(fd,mode+classic,start,len)
+if(self.lk.get()&8)==0{
+let st=fs.sys_lockrange(fd,mode,start,len)
 if st==0{
 return ok(false)
 }
 if st==fs.LOCK_BUSY{
 return ok(true)
 }
-err(fs.hfailure(st,self.path))
+if st!=fs.LOCK_NOOFD{
+return err(fs.hfailure(st,self.path))
+}
+// a system without open file description locks: this handle goes on with the classic ones
+let _o=self.lk.modify(|v|(v|8,v))
+}
+self.classic_range(fd,mode,start,len)
+}
+// The same request on the classic locks: a part of the file that the levels use at a time (or several, to let go), through the table of the process.
+fn classic_range(self,fd:Int,mode:Int,start:Int,len:Int)->Res[Bool,fs.Err]!fs{
+var segs:List[Int]=[]
+for k in 0..3{
+let r=fs.seg_at(k)
+if r.0>=start and r.0+r.1<=start+len{
+segs.push(k)
+}else if r.0<start+len and start<r.0+r.1{
+return err(fs.Err.Other(self.path,"a lock range must hold whole parts of the file that the levels use"))
+}
+}
+let id=fs.file_id(fd)
+if id.0<0{
+return err(fs.hfailure(-id.0,self.path))
+}
+var t=fs.ltab_take()
+let r=fs.classic_apply(mut t,fd,id.0,id.1,mode,segs)
+fs.ltab_put(own t)
+if r==0{
+return ok(false)
+}
+if r==1{
+return ok(true)
+}
+err(fs.hfailure(-r,self.path))
 }
 fn set_level(self,n:Int){
 let _o=self.lk.modify(|v|((v&-8)|n,v))
@@ -2690,6 +2901,15 @@ fn sys_ffsync(fd:Int,mode:Int)->Int!fs
 // fchmod: the permission bits of an open file (nothing on Windows).
 @intrinsic
 fn sys_fmode(fd:Int,mode:Int)->Int!fs
+// The device (`which` 0) or the inode (1) of an open file, or the negated status.
+@intrinsic
+fn sys_fident(fd:Int,which:Int)->Int!fs
+// The word that holds the table of the classic file locks (`close_fd`): 0 while the table is empty. Taken (waiting while another thread has it) and given back like the
+// word of a file system in memory, which this is not: no `with` block replaces it.
+@intrinsic
+fn sys_take_ltab()->Int
+@intrinsic
+fn sys_put_ltab(w:Int)
 // Tests of the private parts and of the table of names (`siq test std.fs`).
 test"join_within: a table of names"{
 let root="/srv/data"

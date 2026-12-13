@@ -87,6 +87,12 @@ def us():
     return p
 
 
+def second_handle(p, label):
+    check(label + ": open", p.cmd("open " + db), "ok")
+    if classic:
+        check(label + ": classic", p.cmd("classic"), "ok")
+
+
 # (1) a Python read transaction: our SHARED and RESERVED go, our EXCLUSIVE is busy and leaves PENDING, which keeps new readers out
 fresh()
 p = us()
@@ -144,31 +150,58 @@ p = us()
 check("trap: shared", p.cmd("lock shared"), "ok")
 check("trap: reserved", p.cmd("lock reserved"), "ok")
 check("trap: second handle", p.cmd("h 1"), "ok")
-check("trap: open it", p.cmd("open " + db), "ok")
+second_handle(p, "trap")
 check("trap: close it", p.cmd("close"), "ok")
 check("trap: back to the first", p.cmd("h 0"), "ok")
 c = connect()
-if classic:
-    # the known limit of the classic locks: closing any descriptor of the file in the process drops all its locks
-    check("classic: the trap drops the locks (known)", elsewhere("BEGIN IMMEDIATE"), "went through")
-else:
-    check("trap: python is still blocked", elsewhere("BEGIN IMMEDIATE"), "locked")
+# also with the classic locks: the library keeps the descriptor until the last lock goes (a table of the files, as SQLite's unix code has)
+check("trap: python is still blocked", elsewhere("BEGIN IMMEDIATE"), "locked")
 check("trap: the state is kept", p.cmd("state"), "Reserved")
 c.close()
 p.quit()
 
-# (5) two handles of ours conflict as two processes do (an open file description lock, a handle lock on Windows)
-if not classic:
-    fresh()
-    p = us()
-    check("two handles: shared", p.cmd("lock shared"), "ok")
-    check("two handles: second", p.cmd("h 1"), "ok")
-    check("two handles: open", p.cmd("open " + db), "ok")
-    check("two handles: shared too", p.cmd("lock shared"), "ok")
-    check("two handles: reserved", p.cmd("lock reserved"), "ok")
-    check("two handles: the first cannot have reserved", p.cmd("h 0") + "/" + p.cmd("lock reserved"), "ok/busy")
-    check("two handles: the first cannot be exclusive", p.cmd("lock exclusive"), "busy")
-    p.quit()
+# (5) two handles of ours conflict as two processes do (an open file description lock, a handle lock on Windows, the table of the classic locks)
+fresh()
+p = us()
+check("two handles: shared", p.cmd("lock shared"), "ok")
+check("two handles: second", p.cmd("h 1"), "ok")
+second_handle(p, "two handles")
+check("two handles: shared too", p.cmd("lock shared"), "ok")
+check("two handles: reserved", p.cmd("lock reserved"), "ok")
+check("two handles: the first cannot have reserved", p.cmd("h 0") + "/" + p.cmd("lock reserved"), "ok/busy")
+check("two handles: the first cannot be exclusive", p.cmd("lock exclusive"), "busy")
+p.quit()
+
+# (7) two readers of ours: one letting go does not let a writer commit, the last does (the classic locks of the process are the strongest of the handles')
+fresh()
+p = us()
+check("readers: shared", p.cmd("lock shared"), "ok")
+check("readers: second", p.cmd("h 1"), "ok")
+second_handle(p, "readers")
+check("readers: shared too", p.cmd("lock shared"), "ok")
+c = connect()
+c.execute("BEGIN IMMEDIATE")
+c.execute("insert into t values (3)")
+check("readers: both block the commit", locked(lambda: c.execute("COMMIT")), "locked")
+check("readers: the first leaves", p.cmd("h 0") + "/" + p.cmd("unlock unlocked"), "ok/ok")
+check("readers: one is enough to block the commit", locked(lambda: c.execute("COMMIT")), "locked")
+check("readers: the second closes", p.cmd("h 1") + "/" + p.cmd("close"), "ok/ok")
+check("readers: none is left, the commit goes", locked(lambda: c.execute("COMMIT")), "went through")
+c.close()
+p.quit()
+
+# (8) the handle that closes is not the one that locked: the locks of the other stay
+fresh()
+p = us()
+check("closer: shared, reserved", p.cmd("lock shared") + "/" + p.cmd("lock reserved"), "ok/ok")
+check("closer: second", p.cmd("h 1"), "ok")
+second_handle(p, "closer")
+check("closer: shared", p.cmd("lock shared"), "ok")
+check("closer: close the second", p.cmd("close"), "ok")
+check("closer: python is blocked", elsewhere("BEGIN IMMEDIATE"), "locked")
+check("closer: the first lets go", p.cmd("h 0") + "/" + p.cmd("unlock unlocked"), "ok/ok")
+check("closer: python goes through", elsewhere("BEGIN IMMEDIATE"), "went through")
+p.quit()
 
 # (6) a Python writer commits and we see its change and its locks go
 fresh()
