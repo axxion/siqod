@@ -1,7 +1,7 @@
 # Evaluation run 2, DeepSeek: results and failure analysis
 
-Status: the DeepSeek half of run 2 is finished and scored here. The Gemini half (the second model of the addendum) is STILL RUNNING and is not part of this
-document; it will be analysed separately, never pooled with DeepSeek (`eval/PREREGISTRATION.md`). Run 1 against run 2 is DESCRIPTIVE ONLY: the compiler, the
+Status: the DeepSeek half of run 2 is finished and scored here. The Gemini half (the second model of the addendum) is finished and is not part of this
+document; it is analysed separately in docs/eval-run2-gemini.md, never pooled with DeepSeek (`eval/PREREGISTRATION.md`). Run 1 against run 2 is DESCRIPTIVE ONLY: the compiler, the
 language description and the 120 tasks all changed between them, so no test is made and no statement of the kind "Siqod improved" follows from the two sets of numbers.
 
 This document holds no task text, no task or unit ids and no hidden data. The per-unit detail is private (kept outside the repository).
@@ -231,5 +231,5 @@ The `test` line stays (13 programs of the repository use it; 0 of 120). Net -40 
 
 ## What is not claimed
 
-Everything of the registration's list applies. In particular: no claim about other models (the Gemini half is pending and separate); no claim from the run-1 against run-2 differences; the failure classes
+Everything of the registration's list applies. In particular: no claim about other models (the Gemini half is analysed separately); no claim from the run-1 against run-2 differences; the failure classes
 are one model's observations on 120 tasks and the proposed fixes are untested; the expected token and correctness effects above are estimates, not measurements; the category and difficulty tables are descriptive.
