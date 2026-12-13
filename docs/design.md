@@ -88,6 +88,8 @@ Closures have two shorthands, both expanded by the parser (the formatter works o
 
 Writing `&&`, `||`, `!`, `;` or `a < b < c` is an error that carries the correct spelling as a machine-applicable fix.
 
+A rename suggestion is a patch only if it can be right: for `module.name(args)` the candidate must take as many parameters as the call has arguments and fit its literal arguments, and spell close to the name (a third of its length); otherwise there is no patch and a note names up to three near functions of the right arity (9.524). `fs.read_file("f")` is no `fs.temp_file()`.
+
 ### 2.5 Further rules
 - No numeric suffixes: `let x: U8 = 10`, not `10u8`.
 - Shadowing of locals is allowed (6.1o, it was an error before): a new `let`, parameter, closure parameter or pattern variable hides an earlier local of the name for the rest of its scope; a parameter or local may also have the name of a module-level item, which it hides inside that function (the item is reached with its module name).

@@ -390,6 +390,14 @@ item_what:List[Str]
 item_variants:List[List[Str]]
 // The name an import (`use pkg.protocol`, `use std.json as j`) gives its module; "" for an item that is no import.
 item_alias:List[Str]
+// For each item: the number of parameters when it is a function (-1 when it is not), and the name of each parameter's type
+// when it is a plain one (`Str`, `Int`; "" for anything else): what a rename suggestion for `module.name(...)` is checked against.
+item_arity:List[Int]
+item_ptypes:List[List[Str]]
+// The arguments of the call whose callee is `module.name` (-1 and none: not a call): their number and the type of each one that
+// is a literal ("" for any other).
+member_arity:Int
+member_lits:List[Str]
 current_origin:Opt[Str]
 }
 fn from_std(item:ast.Item)->Bool{
@@ -1639,6 +1647,19 @@ self.call_arity=-1
 self.module_called(n,callee)
 }
 }
+Field{base,..}=>{
+// `module.name(args)`: what the call gives is what a rename suggestion for `name` is checked against.
+match base.kind{
+Ident(_)=>{
+self.member_arity=args.len()
+self.member_lits=args.map(|a|literal_type(a.expr))
+}
+_=>{}
+}
+self.expr(callee)
+self.member_arity=-1
+self.member_lits=[]
+}
 _=>self.expr(callee)
 }
 for a in args{
@@ -1814,6 +1835,113 @@ none=>{}
 }
 self.findings.push(d)
 }
+// An unknown `module.name(args)`: a rename is a guessed fix only for a function that takes as many arguments as the call gives, of
+// parameter types the literal arguments fit, and a spelling close to the name (a third of its length). Any other near name is a
+// hint in a note, with no patch: `temp_file()` is not what `read_file("f")` meant. Up to 3 candidates that fit are listed.
+fn unknown_function(mut self,module:Str,shown:Str,name:ast.Ident,members:List[Str]){
+var d=diag.error("E0209",name.span.lo,name.span.hi,"module `{shown}` has no item `{name.name}`")
+var limit=name.name.byte_len()/3
+if limit<1{
+limit=1
+}
+// The functions that fit the call, as (distance, name), and the near ones that do not, as (name, number of parameters).
+var fit:List[(Int,Str)]=[]
+var other:List[(Str,Str)]=[]
+for m in members{
+if m==name.name{
+continue
+}
+let dist=edit_distance(name.name,m)
+let longer=if m.byte_len()>name.name.byte_len(){m.byte_len()}else{name.name.byte_len()}
+if dist>longer/2{
+continue
+}
+match self.items.get("{module}.{m}"){
+some(Item(j))=>{
+let private=match self.item_vis[j]{
+Private=>true
+Pub=>false
+PubPkg=>false
+}
+if private and self.item_origin[j]!=self.current_origin{
+continue
+}
+let n=self.item_arity[j]
+if n<0{
+continue
+}
+let bad=self.literal_misfit(j)
+if n!=self.member_arity or bad>=0{
+if dist<=limit{
+if n!=self.member_arity{
+let s_n=if n==1{""}else{"s"}
+other.push((m,"takes {n} argument{s_n}, the call gives {self.member_arity}"))
+}else{
+other.push((m,"takes a `{self.item_ptypes[j][bad]}` as argument {bad+1}, the call gives a `{self.member_lits[bad]}`"))
+}
+}
+continue
+}
+fit.push((dist,m))
+}
+_=>{}
+}
+}
+// The closest first, the alphabetically first of equally close ones.
+var order:List[Str]=[]
+var rest=fit
+while not rest.is_empty(){
+var bi=0
+for k in 1..rest.len(){
+if rest[k].0<rest[bi].0 or(rest[k].0==rest[bi].0 and rest[k].1<rest[bi].1){
+bi=k
+}
+}
+order.push(rest[bi].1)
+var next:List[(Int,Str)]=[]
+for k in 0..rest.len(){
+if k!=bi{
+next.push(rest[k])
+}
+}
+rest=next
+}
+let plural=if self.member_arity==1{""}else{"s"}
+// The names that spell close enough to be the fix; the others are only hints.
+var tight=0
+for c in order{
+if edit_distance(name.name,c)<=limit{
+tight+=1
+}
+}
+if tight>0{
+d.guess_fix(name.span.lo,name.span.hi,order[0])
+}
+if tight>1 or(tight==0 and not order.is_empty()){
+var listed:List[Str]=[]
+for k in 0..order.len(){
+if k<3 and(tight==0 or k<tight){
+listed.push("`{order[k]}`")
+}
+}
+d.note("{shown} has these functions of {self.member_arity} argument{plural}: {listed.join(", ")}")
+}
+for o in other{
+d.note("`{o.0}` {o.1}: not offered as a fix")
+}
+self.findings.push(d)
+}
+// The first argument of the call that is a literal the parameter type of the function item `j` does not fit, or -1 (an argument
+// that is no literal, and a parameter that is no plain scalar type, are not compared).
+fn literal_misfit(self,j:Int)->Int{
+let pts=self.item_ptypes[j]
+for k in 0..self.member_lits.len(){
+if k<pts.len()and not self.member_lits[k].is_empty()and is_plain_scalar(pts[k])and pts[k]!=self.member_lits[k]{
+return k
+}
+}
+-1
+}
 // `module.item` for an imported library module.
 fn module_member(mut self,base:ast.Expr,name:ast.Ident,types_only:Bool){
 match base.kind{
@@ -1874,7 +2002,11 @@ d.note("`with name = value \{ ... \}` replaces an effect inside the block; `fs` 
 self.findings.push(d)
 return
 }
+if types_only or self.member_arity<0{
 self.error_suggest("E0209",name.span,"module `{shown}` has no item `{name.name}`",name.name,members)
+}else{
+self.unknown_function(module,shown,name,members)
+}
 }
 }
 }
@@ -1901,6 +2033,44 @@ Extern(_)=>"a function"
 Const(_)=>"a constant"
 _=>""
 }
+}
+fn item_arity_of(i:ast.Item)->Int{
+match i.kind{
+Fn(f)=>f.params.len()
+_=>-1
+}
+}
+fn item_ptypes_of(i:ast.Item)->List[Str]{
+match i.kind{
+Fn(f)=>f.params.map(|p|plain_type_name(p.ty))
+_=>[]
+}
+}
+/// The name of a parameter's type when it is one name with no arguments (`Str`), else "".
+fn plain_type_name(t:Opt[ast.Type])->Str{
+match t{
+some(ty)=>{
+match ty.kind{
+Path{path,args}=>if path.len()==1 and args.is_empty(){path[0].name}else{""}
+_=>""
+}
+}
+none=>""
+}
+}
+/// The type an argument has when it is a literal (`"f"` is `Str`), else "".
+fn literal_type(e:ast.Expr)->Str{
+match e.kind{
+IntLit(_)=>"Int"
+FloatLit(_)=>"Float"
+StrLit(_)=>"Str"
+CharLit(_)=>"Char"
+BoolLit(_)=>"Bool"
+_=>""
+}
+}
+fn is_plain_scalar(name:Str)->Bool{
+name=="Int"or name=="Float"or name=="Str"or name=="Char"or name=="Bool"
 }
 fn item_variants_of(i:ast.Item)->List[Str]{
 match i.kind{
@@ -1943,6 +2113,10 @@ item_vis:items.map(|i|i.vis),
 item_origin:items.map(|i|i.origin),
 item_what:items.map(|i|item_what_of(i)),
 item_alias:items.map(|i|item_alias_of(i)),
+item_arity:items.map(|i|item_arity_of(i)),
+item_ptypes:items.map(|i|item_ptypes_of(i)),
+member_arity:-1,
+member_lits:[],
 item_variants:items.map(|i|item_variants_of(i)),
 current_origin:none,
 }
@@ -1985,7 +2159,6 @@ Generic=>"Generic"
 Builtin=>"Builtin"
 }
 }
-
 // The type an expression spells (`Shape`, `shapes.Shape`, `Iter[Int]`), for what the parser reads as an expression
 // where a type is written (`dyn Trait` among generic arguments).
 fn type_of_expr(e:ast.Expr)->Opt[ast.Type]{
