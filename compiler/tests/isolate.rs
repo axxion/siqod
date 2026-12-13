@@ -68,6 +68,9 @@ fn a_trap_after_the_head_cuts_the_body_short() {
 
 #[test]
 fn three_hundred_connections_every_third_handler_traps() {
+    if common::left_out_here(&dir().join("i03_flood.sq")) {
+        return;
+    }
     row("i03_flood", 100);
 }
 

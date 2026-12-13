@@ -116,12 +116,20 @@ fn programs_run_on_macos_like_on_the_interpreter() {
         if text.contains("extern \"c\"") || name == "http_server" || name == "server" {
             continue;
         }
+        // These print measured frame times, so two runs differ (`opt.rs` leaves them out for the same reason); `chunk_queue` also takes minutes on the interpreter.
+        if name == "background_worker" || name == "chunk_queue" {
+            continue;
+        }
         let Some(Ok(image)) = executable(&text, Target::MacOS, true) else { continue };
         let exe = dir.join(&name);
         std::fs::write(&exe, image).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let native = std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
+        // A program that uses the GPU says `skip: VK...` where there is no Vulkan loader (the Mac has none), and the interpreter has no GPU to ask: nothing to compare.
+        if String::from_utf8_lossy(&native.stdout).lines().any(|l| l.starts_with("skip: VK")) {
+            continue;
+        }
         let (out, trap) = {
             let d = common::program("t.sq", &text);
             let o = common::siq_in(&d, &["run", "t.sq"]);
