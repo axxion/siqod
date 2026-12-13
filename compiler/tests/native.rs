@@ -1631,6 +1631,15 @@ fn crypto_edge_cases_match_independent_implementations() {
     assert_eq!(out.replace("\r\n", "\n"), include_str!("slow/crypto_edge.out").replace("\r\n", "\n"));
 }
 
+/// 6.4f: AES-128 and AES-256 GCM with the CPU's instructions (x86-64) and with the bit-plane circuit give the bytes OpenSSL gives, for lengths that cross the block, four-block and tail
+/// boundaries, and a tampered text, tag or associated datum never opens (`slow/aes_gcm_hw.sq`, expected lines by `slow/aes_gcm_hw_gen.py`). Runs the same on every target.
+#[test]
+fn aes_gcm_on_the_cpu_instructions_matches_the_circuit_and_openssl() {
+    let (code, out, err) = run("aes-gcm-hw", include_str!("slow/aes_gcm_hw.sq"));
+    assert_eq!((code, err.as_str()), (0, ""), "native run failed");
+    assert_eq!(out.replace("\r\n", "\n"), include_str!("slow/aes_gcm_hw.out").replace("\r\n", "\n"));
+}
+
 /// 9.443: the ECDH and ECDSA vectors of Project Wycheproof for P-256 and P-384 (3,699 cases that decide), run when the directory `testvectors_v1` is named by
 /// `SIQ_WYCHEPROOF`; the files are not in the repository, and without the variable the test skips.
 #[test]
