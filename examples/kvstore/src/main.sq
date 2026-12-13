@@ -1,0 +1,384 @@
+use std.base64
+use std.hash
+/// The log and its directory; the live state is kept beside it, not inside.
+struct Store{
+dir:Str
+log:Str
+}
+/// One record of the write-ahead log.
+struct Rec{
+op:Str
+key:Str
+val:Str
+}
+/// One change, for checking what a crash left.
+struct Op{
+key:Str
+val:Opt[Str]
+}
+// ---------------------------------------------------------------------------
+// The record format: one line, fields separated by spaces, base64 for bytes,
+// and a checksum over everything before it. A torn or changed line ends replay.
+// ---------------------------------------------------------------------------
+fn field(text:Str)->Str{
+if text.is_empty(){
+"-"
+}else{
+base64.encode(text)
+}
+}
+fn unfield(text:Str)->Opt[Str]{
+if text=="-"{
+some("")
+}else{
+match base64.decode(text){
+ok(s)=>some(s),
+err(_)=>none,
+}
+}
+}
+fn record_line(op:Str,key:Str,val:Str)->Str{
+let kb=field(key)
+let vb=if op=="del"{
+"-"
+}else{
+field(val)
+}
+let payload="kv1 {op} {kb} {vb}"
+"{payload} {hash.crc32(payload)}"
+}
+fn parse_record(line:Str)->Opt[Rec]{
+let f=line.split(" ")
+if f.len()!=5 or f[0]!="kv1"{
+return none
+}
+let op=f[1]
+if op!="put"and op!="del"{
+return none
+}
+let payload="kv1 {op} {f[2]} {f[3]}"
+if hash.crc32(payload)!=f[4].parse_int().unwrap_or(-1){
+return none
+}
+let key=match unfield(f[2]){
+some(k)=>k,
+none=>return none,
+}
+let val=match unfield(f[3]){
+some(v)=>v,
+none=>return none,
+}
+some(Rec{op:op,key:key,val:val})
+}
+// ---------------------------------------------------------------------------
+// Durability: append one record and flush it before the state changes.
+// ---------------------------------------------------------------------------
+fn append_line(store:Store,line:Str)->Res[(),fs.Err]{
+let existed=fs.exists(store.log)
+let file=fs.open_with(store.log,fs.OpenOptions{
+read:false,
+write:true,
+append:true,
+create:true,
+truncate:false,
+create_new:false,
+private:false,
+})?
+file.write_text(line+"\n")?
+file.sync()?
+let _=file.close()
+if not existed{
+// A new name is only durable after its directory is flushed.
+fs.sync_dir(store.dir)?
+}
+ok(())
+}
+// ---------------------------------------------------------------------------
+// Replay and the operations
+// ---------------------------------------------------------------------------
+/// Reads the whole file: a simulated disk may answer a read with only its first
+/// bytes, so the length is checked and the read is tried again.
+fn read_whole_text(path:Str)->Res[Str,fs.Err]{
+var i=0
+while i<16{
+let text=fs.read_text(path)?
+let size=fs.metadata(path)?.size
+if text.byte_len()==size{
+return ok(text)
+}
+i+=1
+}
+err(fs.Err.Other(path,"the reads were short"))
+}
+/// The replayed state and the number of whole records.
+fn open_store(store:Store)->Res[(Map[Str,Str],Int),fs.Err]{
+var state:Map[Str,Str]=Map.new()
+if not fs.exists(store.log){
+return ok((state,0))
+}
+let text=read_whole_text(store.log)?
+var records=0
+for line in text.lines(){
+match parse_record(line){
+some(rec)=>{
+if rec.op=="put"{
+let _=state.insert(rec.key,rec.val)
+}else{
+let _=state.remove(rec.key)
+}
+records+=1
+}
+none=>break,
+}
+}
+ok((state,records))
+}
+fn get(state:Map[Str,Str],key:Str)->Opt[Str]{
+state.get(key)
+}
+fn put(store:Store,mut state:Map[Str,Str],key:Str,val:Str)->Res[(),fs.Err]{
+append_line(store,record_line("put",key,val))?
+let _=state.insert(key,val)
+ok(())
+}
+fn delete(store:Store,mut state:Map[Str,Str],key:Str)->Res[(),fs.Err]{
+append_line(store,record_line("del",key,""))?
+let _=state.remove(key)
+ok(())
+}
+/// Writes the live rows as a fresh log and puts it in place of the old one.
+fn compact(store:Store,state:Map[Str,Str])->Res[(),fs.Err]{
+let tmp=store.log+".tmp"
+let file=fs.create(tmp)?
+for(k,v)in state.entries(){
+file.write_text(record_line("put",k,v)+"\n")?
+}
+file.sync()?
+let _=file.close()
+fs.rename(tmp,store.log)?
+fs.sync_dir(store.dir)?
+ok(())
+}
+// ---------------------------------------------------------------------------
+// Main: a tiny command line over the store
+// ---------------------------------------------------------------------------
+fn main()!fs!env{
+let store=Store{dir:"data",log:"data/kv.log"}
+let _=fs.create_dir(store.dir)
+let opened=match open_store(store){
+ok(pair)=>pair,
+err(e)=>{
+io.eprint("cannot open the log: {e.text()}\n")
+return proc.exit(1)
+}
+}
+var state=opened.0
+match arg(0){
+"put"=>match put(store,mut state,arg(1),arg(2)){
+ok(_)=>print("ok"),
+err(e)=>io.eprint("put failed: {e.text()}\n"),
+},
+"get"=>match get(state,arg(1)){
+some(v)=>print("{arg(1)} = {v}"),
+none=>print("{arg(1)} is absent"),
+},
+"del"=>match delete(store,mut state,arg(1)){
+ok(_)=>print("ok"),
+err(e)=>io.eprint("del failed: {e.text()}\n"),
+},
+"list"=>{
+for(k,v)in state.entries(){
+print("{k} = {v}")
+}
+}
+"compact"=>match compact(store,state){
+ok(_)=>print("compacted {state.keys().len()} keys"),
+err(e)=>io.eprint("compact failed: {e.text()}\n"),
+},
+_=>print("usage: kvstore put KEY VALUE | get KEY | del KEY | list | compact"),
+}
+}
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+fn test_store()->Store{
+Store{dir:".",log:"kv.log"}
+}
+test"values survive a reopen"{
+with fs=fs.memory(){
+let store=test_store()
+let opened=open_store(store).unwrap()
+var state=opened.0
+put(store,mut state,"a","1").unwrap()
+put(store,mut state,"b","two words").unwrap()
+put(store,mut state,"a","3").unwrap()
+delete(store,mut state,"b").unwrap()
+let again=open_store(store).unwrap()
+assert again.0.get("a")==some("3")
+assert again.0.get("b").is_none()
+assert again.0.keys().len()==1
+}
+}
+test"a torn last line is ignored"{
+if sim.active(){
+// A seeded disk may fail the write that cuts the file; the power-cut test
+// covers torn tails through the cuts instead.
+return
+}
+with fs=fs.memory(){
+let store=test_store()
+let opened=open_store(store).unwrap()
+var state=opened.0
+put(store,mut state,"a","1").unwrap()
+put(store,mut state,"b","2").unwrap()
+// Cut the file in the middle of the second record.
+let text=read_whole_text("kv.log").unwrap()
+fs.write_text("kv.log",text[0..text.len()-6]).unwrap()
+let again=open_store(store).unwrap()
+assert again.0.keys().len()==1
+assert again.0.get("a")==some("1")
+}
+}
+test"compaction keeps the state and shrinks the log"{
+with fs=fs.memory(){
+let store=test_store()
+let opened=open_store(store).unwrap()
+var state=opened.0
+for i in 0..40{
+put(store,mut state,"k{i % 3}","v{i}").unwrap()
+}
+put(store,mut state,"gone","x").unwrap()
+delete(store,mut state,"gone").unwrap()
+let before=read_whole_text("kv.log").unwrap().lines().len()
+compact(store,state).unwrap()
+let after=read_whole_text("kv.log").unwrap().lines().len()
+assert after==3
+assert after<before
+// A later write goes to the compacted log and replays with it.
+put(store,mut state,"k0","after").unwrap()
+let again=open_store(store).unwrap()
+assert again.0.get("k0")==some("after")
+assert again.0.keys().len()==3
+}
+}
+prop"the store matches a Map"(keys:List[Str],vals:List[Str],drops:List[Bool]){
+with fs=fs.memory(){
+let store=test_store()
+let opened=open_store(store).unwrap()
+var state=opened.0
+var model:Map[Str,Str]=Map.new()
+for(i,k)in keys.enumerate(){
+let v=match vals.get(i){
+some(x)=>x,
+none=>"v{i}",
+}
+put(store,mut state,k,v).unwrap()
+let _=model.insert(k,v)
+if drops.get(i).unwrap_or(false){
+delete(store,mut state,k).unwrap()
+let _=model.remove(k)
+}
+}
+assert state.keys().len()==model.keys().len()
+for k in state.keys(){
+assert state.get(k)==model.get(k)
+}
+}
+}
+fn same_map(a:Map[Str,Str],b:Map[Str,Str])->Bool{
+if a.keys().len()!=b.keys().len(){
+return false
+}
+for k in a.keys(){
+if a.get(k)!=b.get(k){
+return false
+}
+}
+true
+}
+/// Whether `state` is the result of applying a prefix of `ops` to nothing.
+fn is_a_prefix(state:Map[Str,Str],ops:List[Op])->Bool{
+var model:Map[Str,Str]=Map.new()
+if same_map(state,model){
+return true
+}
+for op in ops{
+match op.val{
+some(v)=>{
+let _=model.insert(op.key,v)
+}
+none=>{
+let _=model.remove(op.key)
+}
+}
+if same_map(state,model){
+return true
+}
+}
+false
+}
+test"every power cut leaves the prefix that was flushed"{
+let disk=fs.memory().with_power_loss()
+var ops:List[Op]=[]
+var images:List[fs.Memory]=[]
+with fs=disk{
+let store=test_store()
+let opened=open_store(store).unwrap()
+var state=opened.0
+for(k,v)in[("a","1"),("b","2"),("a","3"),("c","4"),("c","5")]{
+put(store,mut state,k,v).unwrap()
+ops.push(Op{key:k,val:some(v)})
+}
+delete(store,mut state,"b").unwrap()
+ops.push(Op{key:"b",val:none})
+compact(store,state).unwrap()
+put(store,mut state,"d","6").unwrap()
+ops.push(Op{key:"d",val:some("6")})
+let total=fs.power_ops()
+for k in 0..=total{
+for variant in 0..3{
+images.push(fs.power_cut_at(k,variant))
+}
+}
+}
+for image in images{
+with fs=image{
+let opened=open_store(test_store())
+assert opened.is_ok()
+let state=opened.unwrap().0
+assert is_a_prefix(state,ops),"a power cut left a state that is not a prefix"
+}
+}
+}
+test"injected write and sync faults never make a wrong record"{
+let disk=fs.memory().with_faults(1|2|4|8|16)
+with fs=disk{
+let store=test_store()
+match open_store(store){
+ok(opened)=>{
+var state=opened.0
+for i in 0..30{
+let k="k{i % 5}"
+let v="v{i}"
+match put(store,mut state,k,v){
+ok(_)=>{}
+err(_)=>{}
+}
+}
+match open_store(store){
+ok(again)=>{
+// Every value that survived is a whole value we wrote.
+for k in again.0.keys(){
+let v=again.0.get(k).unwrap()
+let idx=v.strip_prefix("v").and_then(_.parse_int())
+assert idx.is_some(),v
+assert k=="k{idx.unwrap() % 5}"
+}
+}
+err(_)=>{}
+}
+}
+err(_)=>{}
+}
+}
+}
