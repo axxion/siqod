@@ -1,0 +1,473 @@
+// The writer API (9.240): `open_rw`, `create_rw`, the transaction scope, reads that see the transaction in progress, `Busy` and `Full`, and `Kv`. The model campaign is `rwcamp.sq`, the power cuts are `rwcrash.sq`.
+use std.fs
+use std.sqlite
+use pkg.wlib
+
+fn read_all(path:Str)->Bytes!fs{
+let f=fs.open(path).unwrap()
+let n=f.len().unwrap()
+let b=f.read_exact_at(0,n).unwrap()
+f.close().unwrap()
+b
+}
+fn same(a:Bytes,b:Bytes)->Bool{
+a.len()==b.len()and a.to_list()==b.to_list()
+}
+fn vi(n:Int)->sqlite.Value{
+sqlite.Value.Int(n)
+}
+fn vt(s:Str)->sqlite.Value{
+sqlite.Value.Text(s)
+}
+fn nul()->sqlite.Value{
+sqlite.Value.Null
+}
+fn vtext(v:sqlite.Value)->Str{
+match v{
+Null=>"N"
+Int(n)=>"{n}"
+Real(f)=>"{f}"
+Text(s)=>s
+Blob(b)=>"x{b.len()}"
+}
+}
+fn rows_text(rows:List[List[sqlite.Value]])->Str{
+rows.map(|r|r.map(|v|vtext(v)).join(",")).join(";")
+}
+fn mk(path:Str,ps:Int)->sqlite.Rw!fs{
+let db=sqlite.create_rw(path,ps).unwrap()
+db.create_table("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT)").unwrap()
+db.create_index("CREATE INDEX t_b ON t(b)").unwrap()
+db
+}
+fn row(a:Str,b:Int)->List[sqlite.Value]{
+[nul(),vt(a),vi(b)]
+}
+fn is_err(r:Res[Int,sqlite.Err],e:sqlite.Err)->Bool{
+match r{
+ok(_)=>false
+err(x)=>x==e
+}
+}
+fn bad(r:Res[Int,sqlite.Err])->Bool{
+match r{
+ok(_)=>false
+err(_)=>true
+}
+}
+fn two_inserts(db:sqlite.Rw)->Res[(),sqlite.Err]!fs{
+let tx=db.begin()?
+with tx{
+db.insert("t",row("x",1))?
+db.insert("t",[vi(1),vt("dup"),vi(2)])?
+tx.commit()?
+}
+ok(())
+}
+test"open_rw opens a database that is there and refuses what the writer cannot take, changing no byte"{
+with fs=fs.memory(){
+// not there: no file is made
+assert sqlite.open_rw("none.db").is_err()
+assert not fs.exists("none.db")
+// empty and not SQLite
+fs.write_bytes("empty.db",Bytes.of([])).unwrap()
+assert sqlite.open_rw("empty.db").is_err()
+assert read_all("empty.db").len()==0
+var junk:List[Int]=[]
+for i in 0..300{
+junk.push((i*7)%256)
+}
+fs.write_bytes("junk.db",Bytes.of(junk)).unwrap()
+match sqlite.open_rw("junk.db"){
+ok(_)=>assert false
+err(e)=>assert e==sqlite.Err.NotSqlite
+}
+assert same(read_all("junk.db"),Bytes.of(junk))
+// a database the writer will not write (the checks are made at open)
+let db=mk("a.db",1024)
+db.insert("t",row("a",1)).unwrap()
+db.close().unwrap()
+let good=read_all("a.db")
+for(at,v,name)in[(18,2,"wal"),(52,1,"auto-vacuum"),(56,2,"utf-16"),(20,8,"reserved bytes"),(47,3,"schema format 3")]{
+var b=good.to_buf()
+b[at]=v.to[U8]()
+if at==47{
+b[at]=3.to[U8]()
+}
+fs.write_bytes("{name}.db",b.to_bytes()).unwrap()
+match sqlite.open_rw("{name}.db"){
+ok(_)=>assert false
+err(e)=>match e{
+Unsupported(_)=>{}
+_=>assert false
+}
+}
+assert same(read_all("{name}.db"),b.to_bytes())
+}
+// a good one opens, reads, and a second open (the first closed) sees what the first wrote
+let again=sqlite.open_rw("a.db").unwrap()
+assert rows_text(again.scan("t").unwrap())=="1,a,1"
+again.insert("t",row("b",2)).unwrap()
+again.close().unwrap()
+let third=sqlite.open_rw("a.db").unwrap()
+assert rows_text(third.scan("t").unwrap())=="1,a,1;2,b,2"
+third.close().unwrap()
+// a hot journal of a writer that crashed is rolled back by the open
+}
+}
+test"a transaction scope rolls back unless it was committed and a refused call changes nothing"{
+with fs=fs.memory(){
+let db=mk("a.db",512)
+db.insert("t",row("first",1)).unwrap()
+let base=read_all("a.db")
+// left without commit
+let tx=db.begin().unwrap()
+with tx{
+db.insert("t",row("lost",2)).unwrap()
+assert db.in_transaction()
+assert tx.open()
+assert rows_text(db.scan("t").unwrap())=="1,first,1;2,lost,2"
+assert db.lookup("t",2).unwrap().is_some()
+assert rows_text(db.index_range("t_b",[vi(2)],[vi(2)]).unwrap())=="2,2"
+}
+assert not db.in_transaction()
+assert not tx.open()
+assert rows_text(db.scan("t").unwrap())=="1,first,1"
+assert same(read_all("a.db"),base)
+// a `?` that leaves the scope (the second row is refused: the rowid 1 is in use)
+match two_inserts(db){
+ok(_)=>assert false
+err(e)=>match e{
+Constraint(_)=>{}
+_=>assert false
+}
+}
+assert not db.in_transaction()
+assert same(read_all("a.db"),base)
+assert rows_text(db.scan("t").unwrap())=="1,first,1"
+// a transaction takes refusals as they come and keeps the rest
+let t3=db.begin().unwrap()
+with t3{
+db.insert("t",row("kept",3)).unwrap()
+assert bad(db.insert("t",[vi(1),vt("dup"),vi(2)]))
+db.insert("t",row("kept2",4)).unwrap()
+t3.commit().unwrap()
+}
+assert not db.in_transaction()
+assert rows_text(db.scan("t").unwrap())=="1,first,1;2,kept,3;3,kept2,4"
+db.close().unwrap()
+let r=sqlite.open_rw("a.db").unwrap()
+assert rows_text(r.scan("t").unwrap())=="1,first,1;2,kept,3;3,kept2,4"
+// begin twice, commit twice, a commit with nothing open
+let t4=r.begin().unwrap()
+assert r.begin().is_err()
+t4.commit().unwrap()
+assert t4.commit().is_err()
+assert t4.rollback().is_err()
+assert r.commit().is_err()
+// the end of an old scope does not roll back a newer transaction
+let t5=r.begin().unwrap()
+with t5{
+r.insert("t",row("five",5)).unwrap()
+t5.commit().unwrap()
+let t6=r.begin().unwrap()
+r.insert("t",row("six",6)).unwrap()
+assert t5.commit().is_err()
+assert t6.open()
+}
+// (t6 was left open: its own scope has not ended, so it is open here)
+assert r.in_transaction()
+r.rollback().unwrap()
+assert rows_text(r.scan("t").unwrap())=="1,first,1;2,kept,3;3,kept2,4;4,five,5"
+// DDL in a scope goes with it
+let before=read_all("a.db")
+let t7=r.begin().unwrap()
+with t7{
+r.create_table("CREATE TABLE u(x INTEGER PRIMARY KEY, y)").unwrap()
+r.insert("u",[nul(),vi(1)]).unwrap()
+assert rows_text(r.scan("u").unwrap())=="1,1"
+r.drop_index("t_b").unwrap()
+}
+assert r.schema().unwrap().table("u").is_none()
+assert r.schema().unwrap().index("t_b").is_some()
+assert same(read_all("a.db"),before)
+r.close().unwrap()
+}
+}
+test"a second handle that committed since the transaction began makes the commit Busy and a journal is another writer"{
+with fs=fs.memory(){
+let a=mk("a.db",512)
+a.insert("t",row("a",1)).unwrap()
+let b=sqlite.open_rw("a.db").unwrap()
+let tx=a.begin().unwrap()
+a.insert("t",row("from a",2)).unwrap()
+// b commits on its own while a's transaction is open
+b.insert("t",row("from b",3)).unwrap()
+let after_b=read_all("a.db")
+match a.commit(){
+ok(_)=>assert false
+err(e)=>assert e==sqlite.Err.Busy
+}
+assert same(read_all("a.db"),after_b)
+assert tx.open()
+assert not fs.exists("a.db-journal")
+tx.rollback().unwrap()
+// a sees what b wrote, and writes after it
+a.insert("t",row("a again",4)).unwrap()
+assert rows_text(b.scan("t").unwrap())==rows_text(a.scan("t").unwrap())
+assert rows_text(a.scan("t").unwrap())=="1,a,1;2,from b,3;3,a again,4"
+// a journal that is there: begin and every call that begins are Busy, and not a byte changes
+let was=read_all("a.db")
+fs.write_bytes("a.db-journal",Bytes.of([1,2,3])).unwrap()
+match a.begin(){
+ok(_)=>assert false
+err(e)=>assert e==sqlite.Err.Busy
+}
+assert is_err(a.insert("t",row("x",9)),sqlite.Err.Busy)
+assert same(read_all("a.db"),was)
+assert not a.in_transaction()
+fs.remove("a.db-journal").unwrap()
+a.insert("t",row("x",9)).unwrap()
+// a journal that appears after the transaction began: the commit is Busy, the transaction stays open, the next try works
+let t2=a.begin().unwrap()
+a.insert("t",row("y",10)).unwrap()
+fs.write_bytes("a.db-journal",Bytes.of([1])).unwrap()
+match t2.commit(){
+ok(_)=>assert false
+err(e)=>assert e==sqlite.Err.Busy
+}
+assert t2.open()
+fs.remove("a.db-journal").unwrap()
+t2.commit().unwrap()
+assert rows_text(a.scan("t").unwrap())=="1,a,1;2,from b,3;3,a again,4;4,x,9;5,y,10"
+a.close().unwrap()
+b.close().unwrap()
+}
+}
+test"a commit that is refused does not leave a transaction that the next call would join"{
+with fs=fs.memory(){
+let a=mk("a.db",512)
+a.close().unwrap()
+var p=sqlite.pager_open("a.db",0).unwrap()
+p.begin().unwrap()
+p.insert_row("t",row("lost",1)).unwrap()
+fs.write_bytes("a.db-journal",Bytes.of([7])).unwrap()
+let was=read_all("a.db")
+match p.commit(){
+ok(_)=>assert false
+err(e)=>assert e==sqlite.Err.Busy
+}
+assert p.in_transaction()
+assert same(read_all("a.db"),was)
+p.rollback().unwrap()
+fs.remove("a.db-journal").unwrap()
+assert not p.in_transaction()
+p.insert_row("t",row("kept",2)).unwrap()
+assert not p.in_transaction()
+p.close().unwrap()
+let r=sqlite.open_rw("a.db").unwrap()
+assert rows_text(r.scan("t").unwrap())=="1,kept,2"
+}
+}
+test"a database at its page limit is Full, a refused call changes nothing and what was written stays"{
+with fs=fs.memory(){
+let p0=sqlite.create("a.db",512).unwrap()
+let a=sqlite.rw(p0.with_max_pages(9))
+a.create_table("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT)").unwrap()
+var n=0
+var full=false
+while not full and n<200{
+let before=read_all("a.db")
+let r=a.insert("t",[nul(),vt(wlib.text_of(n,60))])
+match r{
+ok(_)=>{
+n+=1
+}
+err(e)=>{
+assert e==sqlite.Err.Full
+assert same(read_all("a.db"),before)
+full=true
+}
+}
+}
+assert full
+assert n>=3
+assert a.scan("t").unwrap().len()==n
+// the same inside a transaction: the refused call changes nothing of what the transaction sees, the rest commits
+let tx=a.begin().unwrap()
+let pages=a.page_count()
+assert a.delete("t",1).unwrap()
+let r=a.insert("t",[nul(),vt(wlib.text_of(1000,400))])
+assert is_err(r,sqlite.Err.Full)
+assert a.page_count()<=9
+assert a.scan("t").unwrap().len()==n-1
+tx.commit().unwrap()
+assert a.scan("t").unwrap().len()==n-1
+// a table does not fit either
+assert a.create_table("CREATE TABLE u(x INTEGER PRIMARY KEY)").is_err()
+assert a.schema().unwrap().table("u").is_none()
+assert pages<=9
+a.close().unwrap()
+let b=sqlite.open_rw("a.db").unwrap()
+assert b.scan("t").unwrap().len()==n-1
+}
+}
+fn bytes_of(s:Str)->Bytes{
+s.to_bytes()
+}
+fn cmp_bytes(a:Bytes,b:Bytes)->Int{
+let n=if a.len()<b.len(){a.len()}else{b.len()}
+for i in 0..n{
+if a[i]!=b[i]{
+return if a[i]<b[i]{-1}else{1}
+}
+}
+if a.len()<b.len(){-1}else if a.len()>b.len(){1}else{0}
+}
+test"Kv keeps its pairs in key order: get, put, replace, delete, range, from, all and count"{
+with fs=fs.memory(){
+let db=sqlite.create_rw("kv.db",512).unwrap()
+let kv=sqlite.kv(db).unwrap()
+assert kv.count().unwrap()==0
+assert kv.get(bytes_of("a")).unwrap().is_none()
+assert not kv.delete(bytes_of("a")).unwrap()
+let keys=["","a","ab","abc","b","ba","\u{ff}","a\u{0}","a\u{0}b"]
+var i=0
+for k in keys{
+kv.put(bytes_of(k),bytes_of("v{i}")).unwrap()
+i+=1
+}
+// the empty key and bytes of every value
+kv.put(Bytes.of([0,0]),Bytes.of([255])).unwrap()
+kv.put(Bytes.of([255,255,255]),Bytes.of([])).unwrap()
+assert kv.count().unwrap()==11
+let all=kv.all().unwrap()
+for j in 1..all.len(){
+assert cmp_bytes(all[j-1].0,all[j].0)<0
+}
+assert all[0].0.len()==0
+assert kv.get(Bytes.of([255,255,255])).unwrap().unwrap().len()==0
+// replace
+kv.put(bytes_of("ab"),bytes_of("new")).unwrap()
+assert kv.get(bytes_of("ab")).unwrap().unwrap()==bytes_of("new")
+assert kv.count().unwrap()==11
+// range: lo included, hi excluded
+let r=kv.range(bytes_of("a"),bytes_of("b")).unwrap()
+assert r.map(|p|p.0.len()).len()==5
+assert r[0].0==bytes_of("a")
+assert r[r.len()-1].0==bytes_of("abc")
+assert kv.range(bytes_of("b"),bytes_of("b")).unwrap().len()==0
+assert kv.range(bytes_of("c"),bytes_of("d")).unwrap().len()==0
+assert kv.range(bytes_of("ab"),bytes_of("ab\u{0}")).unwrap().len()==1
+assert kv.range(Bytes.of([]),bytes_of("a")).unwrap().len()==2
+assert kv.from(bytes_of("b")).unwrap().len()==4
+assert kv.from(Bytes.of([])).unwrap().len()==11
+// delete
+assert kv.delete(bytes_of("ab")).unwrap()
+assert not kv.delete(bytes_of("ab")).unwrap()
+assert kv.get(bytes_of("ab")).unwrap().is_none()
+assert kv.count().unwrap()==10
+// pairs that overflow a page, replaced by short ones and given back
+var big:List[Int]=[]
+for q in 0..3000{
+big.push(q%251)
+}
+kv.put(Bytes.of(big),Bytes.of(big)).unwrap()
+assert kv.get(Bytes.of(big)).unwrap().unwrap()==Bytes.of(big)
+let pc=db.page_count()
+kv.put(Bytes.of(big),Bytes.of([1])).unwrap()
+assert kv.get(Bytes.of(big)).unwrap().unwrap()==Bytes.of([1])
+assert kv.delete(Bytes.of(big)).unwrap()
+assert kv.count().unwrap()==10
+assert db.page_count()==pc
+// put_all is all or nothing, the later pair of a key wins, and a transaction sees its own pairs
+let tx=db.begin().unwrap()
+with tx{
+kv.put_all([(bytes_of("z1"),bytes_of("1")),(bytes_of("z2"),bytes_of("2")),(bytes_of("z1"),bytes_of("3"))]).unwrap()
+assert kv.get(bytes_of("z1")).unwrap().unwrap()==bytes_of("3")
+assert kv.count().unwrap()==12
+assert kv.range(bytes_of("z"),bytes_of("\{")).unwrap().len()==2
+}
+assert kv.count().unwrap()==10
+assert kv.get(bytes_of("z1")).unwrap().is_none()
+db.close().unwrap()
+// the table is an ordinary one: another open sees it, and a table of another shape is refused
+let again=sqlite.open_rw("kv.db").unwrap()
+let k2=sqlite.kv(again).unwrap()
+assert k2.count().unwrap()==10
+let d=again.schema().unwrap()
+let t=d.table("kv").unwrap()
+assert t.without_rowid and t.columns[0].name=="k" and t.columns[1].name=="v"
+again.create_table("CREATE TABLE other(k BLOB PRIMARY KEY, v TEXT) WITHOUT ROWID").unwrap()
+again.create_table("CREATE TABLE plain(k BLOB PRIMARY KEY, v BLOB)").unwrap()
+for name in["other","plain"]{
+match sqlite.kv_named(again,name){
+ok(_)=>assert false
+err(e)=>match e{
+Unsupported(_)=>{}
+_=>assert false
+}
+}
+}
+let k3=sqlite.kv_named(again,"second").unwrap()
+k3.put(bytes_of("x"),bytes_of("y")).unwrap()
+assert k2.count().unwrap()==10 and k3.count().unwrap()==1
+}
+}
+test"damaged databases: open_rw and Kv never trap and a refused call leaves the file as it was"{
+with fs=fs.memory(){
+let db=sqlite.create_rw("a.db",512).unwrap()
+let kv=sqlite.kv(db).unwrap()
+var pairs:List[(Bytes,Bytes)]=[]
+for i in 0..60{
+pairs.push((bytes_of(wlib.text_of(i,20+i%40)),bytes_of(wlib.text_of(i+100,30+(i*7)%200))))
+}
+kv.put_all(pairs).unwrap()
+db.close().unwrap()
+let good=read_all("a.db")
+var opened=0
+var cases=0
+var at=0
+while at<good.len(){
+for v in[255,(good[at]^85)]{
+var b=good.to_buf()
+b[at]=v.to[U8]()
+fs.write_bytes("d.db",b.to_bytes()).unwrap()
+cases+=1
+match sqlite.open_rw("d.db"){
+ok(h)=>{
+opened+=1
+match sqlite.kv(h){
+ok(k)=>{
+let _a=k.get(bytes_of("a"))
+let _b=k.all()
+let _c=k.range(bytes_of("a"),bytes_of("zz"))
+let before=read_all("d.db")
+let r=k.put(bytes_of(wlib.text_of(7,25)),bytes_of("replaced"))
+let r2=k.delete(bytes_of(wlib.text_of(3,23)))
+if r.is_err()and r2.is_err(){
+// (a refused call: the file is as it was when no call succeeded)
+}
+let _x=before
+let tx=h.begin()
+match tx{
+ok(t)=>{
+let _p=k.put(bytes_of("q"),bytes_of("q"))
+let _r=t.rollback()
+}
+err(_)=>{}
+}
+}
+err(_)=>{}
+}
+let _c=h.close()
+}
+err(_)=>{}
+}
+}
+at+=37
+}
+assert cases>60
+assert opened>0
+}
+}

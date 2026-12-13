@@ -1,6 +1,6 @@
 # Topic: sqlite
 
-`std.sqlite`: a read-only reader for SQLite 3 database files (`use std.sqlite`). Pure Siqod, no C and no system library, the same answers on the interpreter, every native target and `wasm`. It reads the file format: header, b-trees of tables and indexes, overflow pages, records with every serial type, `sqlite_schema` and the columns of the CREATE text, UTF-8 and UTF-16 text. SQL on top of it is `sqlite.sql` (`siq topic sql`); here: scan a table, look up a rowid or a key, search an index, or filter with `sqlite.query`. A damaged or hostile file is an `Err`, never a trap or a loop.
+`std.sqlite`: SQLite 3 database files, read and written (`use std.sqlite`). Pure Siqod, no C and no system library, the same answers on the interpreter, every native target and `wasm`. It reads the file format: header, b-trees of tables and indexes, overflow pages, records with every serial type, `sqlite_schema` and the columns of the CREATE text, UTF-8 and UTF-16 text. SQL on top of it is `sqlite.sql` (`siq topic sql`); here: scan a table, look up a rowid or a key, search an index, or filter with `sqlite.query`. A damaged or hostile file is an `Err`, never a trap or a loop. Writing (`open_rw`, `Tx`, `Kv`): `siq topic sqlite4`.
 
 ```siqod
 use std.sqlite
@@ -55,7 +55,7 @@ db.index_rows(index, lo, hi) -> Res[List[List[Value]], Err]    the table rows of
 sqlite.query(db, table, col, op, value) -> Res[List[List[Value]], Err]   op: = == != <> < <= > >=   col may be "rowid"
 sqlite.compare(a, b) -> Int                                    SQLite's order (BINARY): NULL < numbers < text < blobs
 Value: Null  Int(Int)  Real(Float)  Text(Str)  Blob(Bytes)   (Eq, Show; is_null as_int as_real as_text as_blob kind)
-Err: NotSqlite Truncated Corrupt(Str) Wal HotJournal Unsupported(Str) NoTable(Str) NoIndex(Str) NoColumn(Str) BadArgument(Str) Io(Str) Sql(Str)   e.text()
+Err: NotSqlite Truncated Corrupt(Str) Wal HotJournal Unsupported(Str) NoTable(Str) NoIndex(Str) NoColumn(Str) BadArgument(Str) Io(Str) Sql(Str) Constraint(Str) Busy Full   e.text()
 Table{name root sql columns without_rowid is_virtual rowid_column parsed}   Column{name decl_type affinity pk not_null hidden collation dflt}
 Index{name table root sql columns unique auto plain}   Entry{kind name table root sql}   (the rows of sqlite_schema)
 ```
@@ -68,15 +68,21 @@ Index{name table root sql columns unique auto plain}   Entry{kind name table roo
 
 ## Limits and what is refused
 
-- The reader only reads. `open` looks at the files beside the database. A `path-wal` that holds a committed transaction (a valid header and a frame chain with a commit frame) is `Err(Wal)` (merging the log is not done); a log of 32 bytes or with no commit frame, or a bad header, is nothing and the main file is read. A `path-journal` of more than 512 bytes that starts with the eight journal magic bytes is `Err(HotJournal)` (a writer died in a transaction: open it once with SQLite, or with the writer, to roll it back; a journal that names a super-journal counts as hot too); a leftover of `journal_mode=PERSIST` (zeroed header) or a journal of 512 bytes or less is not hot. `from_bytes` sees no other file. A file whose write version is above 2 reads when its read version is 1 or 2. A 0-byte file is an empty database.
+- `open` and `from_bytes` only read. `open` looks at the files beside the database. A `path-wal` that holds a committed transaction (a valid header and a frame chain with a commit frame) is `Err(Wal)` (merging the log is not done); a log of 32 bytes or with no commit frame, or a bad header, is nothing and the main file is read. A `path-journal` of more than 512 bytes that starts with the eight journal magic bytes is `Err(HotJournal)` (a writer died in a transaction: open it once with SQLite, or with the writer, to roll it back; a journal that names a super-journal counts as hot too); a leftover of `journal_mode=PERSIST` (zeroed header) or a journal of 512 bytes or less is not hot. `from_bytes` sees no other file. A file whose write version is above 2 reads when its read version is 1 or 2. A 0-byte file is an empty database.
 - Not read: virtual tables (`Unsupported` on scan; the shadow tables of FTS and R-tree are tables and read), collations other than BINARY in `index_range`, DESC keys in a search (`lookup_key` on such a primary key reads the whole table), schema formats above 4.
 - Never a trap: page numbers, cell offsets, payload sizes, serial types, overflow chains and varints are checked against the file; a walk touches each page at most once (a loop is `Corrupt`), a tree deeper than 20 levels is `Corrupt`, a size larger than the file is `Corrupt`. Page counts come from the header only when it agrees with the file (`Truncated` when the file is shorter).
+
+## The writer's limits
+
+One process at a time until the locks of 9.242 (a second handle's commit is noticed, `Busy`, when the file changed since the transaction began); the rollback journal only until WAL writes (9.243: a database in WAL mode is `Unsupported`); UTF-8, schema format 4, no auto-vacuum, no reserved bytes. Refused with `Unsupported` before a byte changes: triggers, CHECK, foreign keys, generated columns, AUTOINCREMENT, ON CONFLICT, STRICT, partial and expression indexes on rows, collations other than BINARY, NOCASE and RTRIM, views, ALTER, VACUUM (the lists are in `sqlite2` and `sqlite3`). A freed page is not given back to the file; `sqlite_stat1` rows stay.
 
 ## More
 
 `siq topic sqlite2`: a database kept in its file (`open_file`), the pager and the table writer.
 
 `siq topic sqlite3`: `create`, CREATE and DROP of tables and indexes.
+
+`siq topic sqlite4`: `open_rw`, the transaction scope `Tx`, `Busy` and `Full`, and `Kv`.
 
 ## Checked
 

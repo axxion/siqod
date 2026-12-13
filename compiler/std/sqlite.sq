@@ -1,4 +1,4 @@
-// SQLite 3 database files, read only: the header, the b-trees of tables and indexes, overflow pages, records, `sqlite_schema` and the CREATE text. Pure Siqod.
+// SQLite 3 database files: the reader (the header, the b-trees of tables and indexes, overflow pages, records, `sqlite_schema` and the CREATE text), the pager and the writer (rollback journal, tables, indexes, DDL, `Rw`, `Tx`, `Kv`). Pure Siqod.
 /// A value of a column, as SQLite stores it. `Real` of a column with REAL affinity holds what the file holds as an integer too (SQLite reads it as a float).
 @derive(Eq,Show)
 pub enum Value{
@@ -26,6 +26,10 @@ Io(Str)
 Sql(Str)
 /// A write that a rule of the table forbids: a rowid or a key that is there, a NOT NULL, a UNIQUE (the writer runs no CHECK: a table with one is `Unsupported`).
 Constraint(Str)
+/// Another writer holds the database (a journal is there, or the file changed since the transaction began): nothing of this call was written; roll back and try again.
+Busy
+/// The database cannot grow: it is at its largest size (4,294,967,294 pages, or the limit of `with_max_pages`). The call changed nothing.
+Full
 }
 impl sqlite.Err{
 /// A sentence for the error.
@@ -44,6 +48,8 @@ BadArgument(s)=>"bad argument: {s}"
 Io(s)=>"cannot read the file: {s}"
 Sql(s)=>"SQL error: {s}"
 Constraint(s)=>"constraint failed: {s}"
+Busy=>"the database is in use by another writer (a journal is there, or the file changed since the transaction began)"
+Full=>"the database is full: it cannot have more pages"
 }
 }
 }
@@ -1643,6 +1649,24 @@ return ok(none)
 let gen=self.gen_exprs(t)?
 ok(some(self.shape(t,0,st.keys[0],gen)?))
 }
+// The rows of a table WITHOUT ROWID whose key is between `lo` and `hi` (compared on their first values, both included; `[]` is no bound), in key order. A key of DESC or collated order is `Unsupported`.
+fn range_key_via[e](self,name:Str,lo:List[sqlite.Value],hi:List[sqlite.Value],mut st:sqlite.Scan,src:|Int|->Res[Bytes,sqlite.Err] !e)->Res[List[List[sqlite.Value]],sqlite.Err] !e{
+sqlite.rescan(mut st)
+let t=self.lookup_table(name)?
+if not t.without_rowid{
+return err(sqlite.Err.BadArgument("`{name}` is not a table WITHOUT ROWID"))
+}
+if not t.pk_plain{
+return err(sqlite.Err.Unsupported("the key of `{name}` has a DESC column or a collation other than BINARY: a range cannot follow it"))
+}
+self.walk_index(t.root,0,lo,hi,mut st,src)?
+let gen=self.gen_exprs(t)?
+var out:List[List[sqlite.Value]]=[]
+for rec in st.keys{
+out.push(self.shape(t,0,rec,gen)?)
+}
+ok(out)
+}
 /// The entries of an index whose first values are between `lo` and `hi` (both included; `[]` is no bound), in index order. An entry is the record of the index: the key values, then the rowid (for a table WITHOUT ROWID the primary key columns the key does not hold). `[]` and `[]` give all the entries. A search with a bound needs an index of `plain` keys (else `Unsupported`).
 pub fn index_range(self,name:Str,lo:List[sqlite.Value],hi:List[sqlite.Value])->Res[List[List[sqlite.Value]],sqlite.Err]{
 var st=sqlite.new_scan(self.page_count+1)
@@ -2186,6 +2210,8 @@ reused:Int
 mu:Int
 // The pages this operation has put on the free list (a page is freed once).
 freed:Map[Int,Bool]
+// The most pages the database may have.
+maxp:Int
 }
 // The way from the root to a leaf: the pages, their parsed cells, and for each interior page the cell that was followed (the cell count for the right-most child).
 struct WPath{
@@ -2538,10 +2564,15 @@ let _f=wx.freed.remove(trunk)
 return ok(trunk)
 }
 var n=wx.top+1
-if n==wx.lock and wx.mu!=4{
-wx.ov.insert(n,sqlite.zero_page(wx.ps))
-wx.top=n
+let skip=n==wx.lock and wx.mu!=4
+if skip{
 n+=1
+}
+if n>wx.maxp{
+return err(sqlite.Err.Full)
+}
+if skip{
+wx.ov.insert(wx.lock,sqlite.zero_page(wx.ps))
 }
 wx.top=n
 ok(n)
@@ -3961,6 +3992,23 @@ impl sqlite.Pager{
 // table WITHOUT ROWID. A table is refused when it is virtual or not understood, has a trigger, a CHECK, a foreign key, a generated column, AUTOINCREMENT, an ON CONFLICT clause, a STRICT
 // type, a partial or expression index, an index with a collation the writer does not know (BINARY, NOCASE and RTRIM are), or a DESC key in a constraint.
 fn wplan(mut self,table:Str)->Res[sqlite.WPlan,sqlite.Err]!fs{
+let ck=if self.count>=1{sqlite.rd32(self.read_page(1)?,40)}else{0}
+if ck!=self.plan_ck{
+self.plans=Map.new()
+self.plan_ck=ck
+}
+let key=table.lower()
+match self.plans.get(key){
+some(pl)=>return ok(pl)
+none=>{}
+}
+let pl=self.wplan_build(table)?
+if self.active{
+self.plans.insert(key,pl)
+}
+ok(pl)
+}
+fn wplan_build(mut self,table:Str)->Res[sqlite.WPlan,sqlite.Err]!fs{
 let db=self.schema()?
 let t=db.lookup_table(table)?
 if t.is_virtual or not t.parsed{
@@ -4292,7 +4340,7 @@ let usable=ps-p1[20]
 if usable<480{
 return err(sqlite.corrupt("the page has fewer than 480 usable bytes"))
 }
-ok(sqlite.Wx{ov:Map.new(),top:self.count,ps:ps,usable:usable,fmt:sqlite.rd32(p1,44),head:p1.slice(0,100),p1:p1,lock:self.pending/ps+1,reused:0,mu:self.wmut,freed:Map.new()})
+ok(sqlite.Wx{ov:Map.new(),top:self.count,ps:ps,usable:usable,fmt:sqlite.rd32(p1,44),head:p1.slice(0,100),p1:p1,lock:self.pending/ps+1,reused:0,mu:self.wmut,freed:Map.new(),maxp:self.maxp})
 }
 // Gives what the operation changed to the pager.
 fn wflush(mut self,mut wx:sqlite.Wx)->Res[(),sqlite.Err]!fs{
@@ -4315,6 +4363,18 @@ if had1 or moved{
 self.write_page(1,Bytes.join_all([head,base.slice(100,base.len())]))?
 }
 ok(())
+}
+// The end of a transaction of a call's own: committed, or (when the commit is refused and the pager is still alive, as for `Busy`) rolled back, so that the next call does not join a transaction nobody owns.
+fn end_own(mut self)->Res[(),sqlite.Err]!fs{
+match self.commit(){
+ok(_)=>ok(())
+err(e)=>{
+if self.failed==""and self.active{
+let _x=self.rollback()
+}
+err(e)
+}
+}
 }
 // One row operation on a table, in the transaction that is open: the plan, the work in one `Wx`, the flush.
 fn wrowtxn(mut self,op:Int,table:Str,rowid:Int,key:List[sqlite.Value],row:List[sqlite.Value])->Res[Int,sqlite.Err]!fs{
@@ -4341,7 +4401,7 @@ fn wrowrun(mut self,op:Int,table:Str,rowid:Int,key:List[sqlite.Value],row:List[s
 self.alive()?
 let mine=not self.active
 if mine{
-self.begin()?
+self.begin_own()?
 }
 let r=self.wrowtxn(op,table,rowid,key,row)
 if not mine{
@@ -4349,7 +4409,7 @@ return r
 }
 match r{
 ok(id)=>{
-self.commit()?
+self.end_own()?
 ok(id)
 }
 err(e)=>{
@@ -4414,6 +4474,7 @@ p.wmut=n
 p
 }
 // Faults 20 to 25 are of the DDL: 20: the schema cookie is not changed. 21: DROP TABLE leaves the index trees (their pages are lost). 22: CREATE TABLE writes no row for the automatic indexes. 23: CREATE INDEX over rows writes no entries. 24: a UNIQUE index is built without the check. 25: the text kept in `sqlite_schema` is the text as given.
+// Faults 26 to 29 are of the writer API (9.240): 26: `Kv.put` does not replace a key that is there (the insert is tried and the key is `Constraint`). 27: the end of a `Tx` scope does not roll back. 28: `Kv.range` includes its upper bound. 29: a read ignores the pages of the transaction in progress.
 /// For the tests: count the reads of each page (`reads_of`).
 pub fn with_read_log(self,on:Bool)->sqlite.Pager{
 var p=self
@@ -4427,6 +4488,14 @@ self.rlog.get(n).unwrap_or(0)
 /// The database as it is now, the transaction in progress included: its header fields, `tables` and `indexes` (read through the pager's mine pages, so a table made a moment ago is there).
 pub fn schema(mut self)->Res[sqlite.Db,sqlite.Err]!fs{
 self.alive()?
+if not self.active{
+// no transaction: the file may have grown since (another handle committed)
+let len=self.db.len().map_err(|e|sqlite.pager_io(e))?
+if len%self.page_size==0{
+self.count=len/self.page_size
+self.base=self.count
+}
+}
 if self.count<1{
 return err(sqlite.Err.Unsupported("a database with no pages"))
 }
@@ -4477,7 +4546,7 @@ return err(sqlite.Err.BadArgument("a row needs at least one value"))
 }
 let mine=not self.active
 if mine{
-self.begin()?
+self.begin_own()?
 }
 let r=self.wtxn(op,root,rowid,newid,values)
 if not mine{
@@ -4485,7 +4554,7 @@ return r
 }
 match r{
 ok(id)=>{
-self.commit()?
+self.end_own()?
 ok(id)
 }
 err(e)=>{
@@ -5960,6 +6029,7 @@ sqlite.d_cookie(mut wx)
 self.wflush(mut wx)
 }
 fn dd_do(mut self,st:sqlite.DStmt,text:Str)->Res[(),sqlite.Err]!fs{
+self.plans=Map.new()
 var wx=self.dopen()?
 let db=self.schema()?
 if st.op==1{
@@ -5979,7 +6049,7 @@ return err(sqlite.Err.BadArgument("this call is for {if want==1{"CREATE TABLE"}e
 }
 let mine=not self.active
 if mine{
-self.begin()?
+self.begin_own()?
 }
 let r=self.dd_do(st,text)
 if not mine{
@@ -5987,7 +6057,7 @@ return r
 }
 match r{
 ok(_)=>{
-self.commit()?
+self.end_own()?
 ok(())
 }
 err(e)=>{
@@ -10110,6 +10180,15 @@ priv pending:Int
 priv rlog:Map[Int,Int]
 priv rlog_on:Bool
 priv wmut:Int
+priv maxp:Int
+// The change counter of the file when the transaction began and its size in bytes (-1: no check at commit): `commit` finds out that another writer has changed the file since.
+priv snap:Int
+priv snaplen:Int
+// The number of transactions begun by `begin_own` (a scope rolls back only its own).
+priv txn:Int
+// The plans of the tables written in this transaction (`wplan`), by lower-case name and for the schema cookie `plan_ck`: dropped when a transaction begins or ends, and by DDL.
+priv plans:Map[Str,sqlite.WPlan]
+priv plan_ck:Int
 }
 fn pager_io(e:fs.Err)->sqlite.Err{
 sqlite.Err.Io(e.text())
@@ -10175,6 +10254,16 @@ return err(sqlite.Err.BadArgument("the page size {page_size} is not a power of t
 }
 let rw=fs.OpenOptions{read:true,write:true,append:false,create:true,truncate:false,create_new:false}
 let db=fs.open_with(path,rw).map_err(|e|sqlite.pager_io(e))?
+match sqlite.pager_open_on(db,path,page_size){
+ok(p)=>ok(p)
+err(e)=>{
+let _c=db.close()
+err(e)
+}
+}
+}
+// `pager_open` on the file that was opened (the caller closes it when this is an error).
+fn pager_open_on(db:fs.File,path:Str,page_size:Int)->Res[sqlite.Pager,sqlite.Err]!fs{
 sqlite.recover_journal(db,path)?
 let len=db.len().map_err(|e|sqlite.pager_io(e))?
 var ps=page_size
@@ -10209,7 +10298,7 @@ return err(sqlite.Err.Wal)
 err(_)=>{}
 }
 }
-ok(sqlite.Pager{path:path,db:db,page_size:ps,count:len/ps,base:len/ps,dirty:Map.new(),active:false,failed:"",sector:512,mutant:0,stamp:true,serial:0,pending:1073741824,rlog:Map.new(),rlog_on:false,wmut:0})
+ok(sqlite.Pager{path:path,db:db,page_size:ps,count:len/ps,base:len/ps,dirty:Map.new(),active:false,failed:"",sector:512,mutant:0,stamp:true,serial:0,pending:1073741824,rlog:Map.new(),rlog_on:false,wmut:0,maxp:4294967294,snap:-1,snaplen:0,txn:0,plans:Map.new(),plan_ck:0})
 }
 // Rolls the hot journal of the database at `path` back, if there is one (file format 3.4): the pages of the journal are written back while their checksums hold (a torn
 // tail is the end), the database is cut to the size it had, made durable, and the journal is deleted and the directory made durable. A journal that is not hot (no
@@ -10339,7 +10428,53 @@ return err(sqlite.Err.BadArgument("a transaction is already in progress"))
 self.active=true
 self.base=self.count
 self.dirty=Map.new()
+self.snap=-1
+self.plans=Map.new()
 ok(())
+}
+// The beginning of a transaction of the row and DDL calls and of `Rw.begin`: a journal that is there is another writer (`Busy`; a crashed one is rolled back when the database is opened), the size of the file is
+// read again (another writer may have committed since the last transaction), and its change counter and size are kept for `commit` to compare.
+fn begin_own(mut self)->Res[(),sqlite.Err]!fs{
+self.alive()?
+if self.active{
+return err(sqlite.Err.BadArgument("a transaction is already in progress"))
+}
+if fs.exists("{self.path}-journal"){
+return err(sqlite.Err.Busy)
+}
+let len=self.db.len().map_err(|e|sqlite.pager_io(e))?
+if len%self.page_size!=0{
+return err(sqlite.corrupt("the file is not a whole number of pages"))
+}
+let counter=self.file_counter(len)?
+self.count=len/self.page_size
+self.begin()?
+self.snap=counter
+self.snaplen=len
+self.txn+=1
+ok(())
+}
+// The change counter of the file (0 when page 1 has no SQLite header).
+fn file_counter(mut self,len:Int)->Res[Int,sqlite.Err]!fs{
+if len<100{
+return ok(0)
+}
+let head=self.db.read_at(0,100).map_err(|e|sqlite.pager_io(e))?
+if sqlite.has_magic(head){
+ok(sqlite.rd32(head,24))
+}else{
+ok(0)
+}
+}
+/// The most pages the database may have (4,294,967,294 by default, SQLite's own limit); a call that would need one more is `Err.Full` and changes nothing. A hook for the tests: no file of that size is needed.
+pub fn with_max_pages(self,n:Int)->sqlite.Pager{
+var p=self
+p.maxp=if n<1{4294967294}else{n}
+p
+}
+/// The number of transactions begun by the handle so far (a scope notes its own).
+pub fn transactions(self)->Int{
+self.txn
 }
 /// Page `n` (1 to `page_count()`) as the transaction sees it.
 pub fn read_page(mut self,n:Int)->Res[Bytes,sqlite.Err]!fs{
@@ -10411,6 +10546,8 @@ return err(sqlite.Err.BadArgument("no transaction in progress"))
 self.active=false
 self.count=self.base
 self.dirty=Map.new()
+self.snap=-1
+self.plans=Map.new()
 ok(())
 }
 /// Closes the file; a transaction in progress is rolled back.
@@ -10428,7 +10565,16 @@ return err(sqlite.Err.BadArgument("no transaction in progress"))
 let ps=self.page_size
 if self.dirty.len()==0 and self.count==self.base{
 self.active=false
+self.snap=-1
+self.plans=Map.new()
 return ok(())
+}
+if self.snap>=0{
+// another writer committed since this transaction began: its pages are not the ones this transaction read (nothing was written; the transaction stays open for a rollback)
+let len=self.db.len().map_err(|e|sqlite.pager_io(e))?
+if len!=self.snaplen or self.file_counter(len)?!=self.snap{
+return err(sqlite.Err.Busy)
+}
 }
 // the change counter, the version-valid-for number and the size of the header of page 1
 if self.stamp and self.count>=1{
@@ -10481,7 +10627,10 @@ let jf=match fs.open_with(jpath,jo){
 ok(f)=>f
 err(e)=>{
 // a journal is there: another writer (or one that did not finish) holds the database
-return err(sqlite.Err.Io("the database is in use: {e.text()}"))
+match e{
+Exists(_)=>return err(sqlite.Err.Busy)
+_=>return err(sqlite.Err.Io("the journal cannot be made: {e.text()}"))
+}
 }
 }
 self.serial+=1
@@ -10570,6 +10719,439 @@ err(e)=>return err(self.die(sqlite.pager_io(e)))
 self.active=false
 self.base=self.count
 self.dirty=Map.new()
+self.snap=-1
+self.plans=Map.new()
 ok(())
+}
+}
+// ====================================================================================================
+// The writer API (9.240): `open_rw` and `create_rw` give an `Rw` (a handle on a pager that copies share), `begin` a `Tx` (a scope that rolls back unless it was committed), the row calls
+// and DDL of 9.236 to 9.239 under shorter names, reads that see the pages of the transaction in progress, and `Kv`, an ordered key-value store in a table WITHOUT ROWID of an ordinary file.
+// ====================================================================================================
+impl sqlite.Pager{
+// The pages a read sees: those of the transaction in progress, then the file (fault 29: the file only).
+fn rd_dirty(self)->Map[Int,Bytes]{
+if self.wmut==29{
+Map.new()
+}else{
+self.dirty
+}
+}
+/// The row of the table `name` with this rowid as the transaction in progress sees it (`Db.lookup` over the pager's pages), or `none`.
+pub fn lookup(mut self,name:Str,rowid:Int)->Res[Opt[List[sqlite.Value]],sqlite.Err]!fs{
+let db=self.schema()?
+let f=self.db
+let ps=self.page_size
+let dirty=self.rd_dirty()
+var st=sqlite.new_scan(db.page_count+1)
+db.lookup_via(name,rowid,mut st,|pno|match dirty.get(pno){
+some(b)=>ok(b)
+none=>sqlite.fread(f,ps,pno)
+})
+}
+/// The row of the table WITHOUT ROWID `name` whose key is `key` (`Db.lookup_key`), or `none`.
+pub fn lookup_key(mut self,name:Str,key:List[sqlite.Value])->Res[Opt[List[sqlite.Value]],sqlite.Err]!fs{
+let db=self.schema()?
+let f=self.db
+let ps=self.page_size
+let dirty=self.rd_dirty()
+var st=sqlite.new_scan(db.page_count+1)
+db.lookup_key_via(name,key,mut st,|pno|match dirty.get(pno){
+some(b)=>ok(b)
+none=>sqlite.fread(f,ps,pno)
+})
+}
+/// Every row of the table `name` in table order (`Db.scan`), the transaction in progress included.
+pub fn scan(mut self,name:Str)->Res[List[List[sqlite.Value]],sqlite.Err]!fs{
+let db=self.schema()?
+let f=self.db
+let ps=self.page_size
+let dirty=self.rd_dirty()
+var st=sqlite.new_scan(db.page_count+1)
+let rows=db.scan_via(name,mut st,|pno|match dirty.get(pno){
+some(b)=>ok(b)
+none=>sqlite.fread(f,ps,pno)
+})?
+ok(rows.map(|r|r.1))
+}
+/// The rows of the table WITHOUT ROWID `name` whose key is between `lo` and `hi` (compared on the first values, both included; `[]` is no bound), in key order.
+pub fn key_range(mut self,name:Str,lo:List[sqlite.Value],hi:List[sqlite.Value])->Res[List[List[sqlite.Value]],sqlite.Err]!fs{
+let db=self.schema()?
+let f=self.db
+let ps=self.page_size
+let dirty=self.rd_dirty()
+var st=sqlite.new_scan(db.page_count+1)
+db.range_key_via(name,lo,hi,mut st,|pno|match dirty.get(pno){
+some(b)=>ok(b)
+none=>sqlite.fread(f,ps,pno)
+})
+}
+/// The entries of the index `name` between `lo` and `hi` (`Db.index_range`), the transaction in progress included.
+pub fn index_range(mut self,name:Str,lo:List[sqlite.Value],hi:List[sqlite.Value])->Res[List[List[sqlite.Value]],sqlite.Err]!fs{
+let db=self.schema()?
+let f=self.db
+let ps=self.page_size
+let dirty=self.rd_dirty()
+var st=sqlite.new_scan(db.page_count+1)
+db.index_range_via(name,lo,hi,mut st,|pno|match dirty.get(pno){
+some(b)=>ok(b)
+none=>sqlite.fread(f,ps,pno)
+})
+}
+// The rows of a `Kv` put in one transaction: the value of a key that is there replaced, else a row added.
+fn kv_put(mut self,name:Str,rows:List[(Bytes,Bytes)])->Res[(),sqlite.Err]!fs{
+self.alive()?
+let mine=not self.active
+if mine{
+self.begin_own()?
+}
+var failed:Opt[sqlite.Err]=none
+for(k,v)in rows{
+let row=[sqlite.Value.Blob(k),sqlite.Value.Blob(v)]
+var there=false
+if self.wmut!=26{
+match self.wrowtxn(2,name,0,[sqlite.Value.Blob(k)],row){
+ok(n)=>{
+there=n==1
+}
+err(e)=>{
+failed=some(e)
+break
+}
+}
+}
+if not there{
+match self.wrowtxn(0,name,0,[],row){
+ok(_)=>{}
+err(e)=>{
+failed=some(e)
+break
+}
+}
+}
+}
+match failed{
+some(e)=>{
+if mine and self.failed==""and self.active{
+let _x=self.rollback()
+}
+err(e)
+}
+none=>{
+if mine{
+self.end_own()?
+}
+ok(())
+}
+}
+}
+}
+// The pairs of the rows of a kv table, as bytes.
+fn kv_rows(rows:List[List[sqlite.Value]])->Res[List[(Bytes,Bytes)],sqlite.Err]{
+var out:List[(Bytes,Bytes)]=[]
+for r in rows{
+if r.len()!=2{
+return err(sqlite.corrupt("a kv row has {r.len()} columns"))
+}
+out.push((sqlite.kv_bytes(r[0])?,sqlite.kv_bytes(r[1])?))
+}
+ok(out)
+}
+fn kv_bytes(v:sqlite.Value)->Res[Bytes,sqlite.Err]{
+match v{
+Blob(b)=>ok(b)
+Text(s)=>ok(s.to_bytes())
+_=>err(sqlite.Err.Unsupported("a kv table holds a {v.kind()} where a blob is read"))
+}
+}
+/// A database open for writing: the pager of 9.235 behind a handle that copies share. Every call is a transaction of its own unless a `Tx` from `begin` is open; a refused call changes not a byte (the pages the
+/// transaction sees, inside it). One process at a time until 9.242: a second writer is noticed at commit (`Busy`) when it changed the file since this one began, not before.
+pub struct Rw{
+priv st:Shared[sqlite.Pager]
+}
+/// A transaction in progress (`Rw.begin`): `commit` makes it durable; left without that (`with tx { ... }` ends, a `?` returns) it is rolled back.
+pub struct Tx{
+priv st:Shared[sqlite.Pager]
+priv id:Int
+}
+/// Opens the SQLite database at `path` for writing: the file must be there, with an SQLite header (`NotSqlite`, `Io`), a hot rollback journal is rolled back first (what a crashed writer left), a database in WAL mode, with
+/// auto-vacuum, UTF-16 text, or a damaged schema is refused (`Unsupported`, `Corrupt`) and the file is as it was (but for that roll back). It makes no file: use `create_rw` for a new database.
+pub fn open_rw(path:Str)->Res[sqlite.Rw,sqlite.Err]!fs{
+if not fs.exists(path){
+return err(sqlite.Err.Io("no such database file: {path}"))
+}
+let p=match sqlite.pager_open(path,0){
+ok(p)=>p
+err(e)=>{
+// no SQLite header (after the roll back of a hot journal, if there was one): an empty file is what a journal that was hot leaves of a database that was being made
+let size=match fs.metadata(path){
+ok(m)=>m.size
+err(_)=>-1
+}
+if size==0{
+return err(sqlite.Err.Io("the database is empty (a rollback journal put it back to the state before it was made, or nothing was written): use create_rw"))
+}
+match e{
+BadArgument(_)=>return err(sqlite.Err.NotSqlite)
+_=>return err(e)
+}
+}
+}
+sqlite.rw_check(p)
+}
+// The checks of a handle that has been opened: the writer takes the database (a refusal closes the file), and the schema reads.
+fn rw_check(p:sqlite.Pager)->Res[sqlite.Rw,sqlite.Err]!fs{
+var q=p
+let r=q.rw_ready()
+match r{
+ok(_)=>ok(sqlite.rw(q))
+err(e)=>{
+let _x=q.close()
+err(e)
+}
+}
+}
+impl sqlite.Pager{
+fn rw_ready(mut self)->Res[(),sqlite.Err]!fs{
+let _w=self.dopen()?
+let _d=self.schema()?
+ok(())
+}
+}
+/// A new database file (`create`) behind a handle.
+pub fn create_rw(path:Str,page_size:Int)->Res[sqlite.Rw,sqlite.Err]!fs{
+let p=sqlite.create(path,page_size)?
+ok(sqlite.rw(p))
+}
+/// A handle on a pager (`create`, `pager_open`, with the test hooks `with_mutant`, `with_writer_mutant`, `with_sector`, `with_max_pages` set).
+pub fn rw(p:sqlite.Pager)->sqlite.Rw{
+sqlite.Rw{st:Shared.new(p)}
+}
+impl sqlite.Rw{
+/// Starts a transaction: `Busy` when a journal is there (another writer, or one that crashed and the database was not opened again), `BadArgument` when one is open already. The file is read again first, so what another
+/// handle committed since is seen.
+pub fn begin(self)->Res[sqlite.Tx,sqlite.Err]!fs{
+let r=self.st.lock(|mut p|match p.begin_own(){
+ok(_)=>ok(p.transactions())
+err(e)=>err(e)
+})
+match r{
+ok(id)=>ok(sqlite.Tx{st:self.st,id:id})
+err(e)=>err(e)
+}
+}
+/// Makes the transaction in progress durable (`BadArgument` when there is none). `Busy` (nothing written, the transaction stays open: roll it back) when another writer changed the file since it began.
+pub fn commit(self)->Res[(),sqlite.Err]!fs{
+self.st.lock(|mut p|p.commit())
+}
+/// Drops the transaction in progress.
+pub fn rollback(self)->Res[(),sqlite.Err]!fs{
+self.st.lock(|mut p|p.rollback())
+}
+pub fn in_transaction(self)->Bool{
+self.st.lock(|mut p|p.in_transaction())
+}
+/// `Pager.insert_row`: the rowid (0 for a table WITHOUT ROWID).
+pub fn insert(self,table:Str,row:List[sqlite.Value])->Res[Int,sqlite.Err]!fs{
+self.st.lock(|mut p|p.insert_row(table,row))
+}
+/// `Pager.update_row`: whether the row was there.
+pub fn update(self,table:Str,rowid:Int,row:List[sqlite.Value])->Res[Bool,sqlite.Err]!fs{
+self.st.lock(|mut p|p.update_row(table,rowid,row))
+}
+/// `Pager.delete_row`: whether the row was there.
+pub fn delete(self,table:Str,rowid:Int)->Res[Bool,sqlite.Err]!fs{
+self.st.lock(|mut p|p.delete_row(table,rowid))
+}
+/// `Pager.update_key` (a table WITHOUT ROWID).
+pub fn update_key(self,table:Str,key:List[sqlite.Value],row:List[sqlite.Value])->Res[Bool,sqlite.Err]!fs{
+self.st.lock(|mut p|p.update_key(table,key,row))
+}
+/// `Pager.delete_key` (a table WITHOUT ROWID).
+pub fn delete_key(self,table:Str,key:List[sqlite.Value])->Res[Bool,sqlite.Err]!fs{
+self.st.lock(|mut p|p.delete_key(table,key))
+}
+/// `Pager.create_table`.
+pub fn create_table(self,sql:Str)->Res[(),sqlite.Err]!fs{
+self.st.lock(|mut p|p.create_table(sql))
+}
+/// `Pager.create_index`.
+pub fn create_index(self,sql:Str)->Res[(),sqlite.Err]!fs{
+self.st.lock(|mut p|p.create_index(sql))
+}
+/// `Pager.drop_table`.
+pub fn drop_table(self,name:Str)->Res[(),sqlite.Err]!fs{
+self.st.lock(|mut p|p.drop_table(name))
+}
+/// `Pager.drop_index`.
+pub fn drop_index(self,name:Str)->Res[(),sqlite.Err]!fs{
+self.st.lock(|mut p|p.drop_index(name))
+}
+/// `Pager.ddl`.
+pub fn ddl(self,sql:Str)->Res[(),sqlite.Err]!fs{
+self.st.lock(|mut p|p.ddl(sql))
+}
+/// The database as it is now, the transaction in progress included (`Pager.schema`).
+pub fn schema(self)->Res[sqlite.Db,sqlite.Err]!fs{
+self.st.lock(|mut p|p.schema())
+}
+/// `Pager.lookup`.
+pub fn lookup(self,table:Str,rowid:Int)->Res[Opt[List[sqlite.Value]],sqlite.Err]!fs{
+self.st.lock(|mut p|p.lookup(table,rowid))
+}
+/// `Pager.lookup_key`.
+pub fn lookup_key(self,table:Str,key:List[sqlite.Value])->Res[Opt[List[sqlite.Value]],sqlite.Err]!fs{
+self.st.lock(|mut p|p.lookup_key(table,key))
+}
+/// `Pager.scan`.
+pub fn scan(self,table:Str)->Res[List[List[sqlite.Value]],sqlite.Err]!fs{
+self.st.lock(|mut p|p.scan(table))
+}
+/// `Pager.key_range`.
+pub fn key_range(self,table:Str,lo:List[sqlite.Value],hi:List[sqlite.Value])->Res[List[List[sqlite.Value]],sqlite.Err]!fs{
+self.st.lock(|mut p|p.key_range(table,lo,hi))
+}
+/// `Pager.index_range`.
+pub fn index_range(self,index:Str,lo:List[sqlite.Value],hi:List[sqlite.Value])->Res[List[List[sqlite.Value]],sqlite.Err]!fs{
+self.st.lock(|mut p|p.index_range(index,lo,hi))
+}
+/// Closes the file; a transaction in progress is dropped (nothing of it was written).
+pub fn close(self)->Res[(),sqlite.Err]!fs{
+self.st.lock(|mut p|p.close())
+}
+/// The number of pages of the database now (the transaction in progress included).
+pub fn page_count(self)->Int{
+self.st.lock(|mut p|p.page_count())
+}
+}
+impl Scope for sqlite.Rw{
+fn exit(mut self)!fs{
+let _r=self.close()
+}
+}
+impl sqlite.Tx{
+/// Makes the transaction durable. A transaction that is over (committed, rolled back, or another one begun since) is `BadArgument`.
+pub fn commit(self)->Res[(),sqlite.Err]!fs{
+let id=self.id
+self.st.lock(|mut p|{
+if not p.in_transaction()or p.transactions()!=id{
+return err(sqlite.Err.BadArgument("this transaction is over"))
+}
+p.commit()
+})
+}
+/// Drops the transaction (the same as leaving the scope without `commit`).
+pub fn rollback(self)->Res[(),sqlite.Err]!fs{
+let id=self.id
+self.st.lock(|mut p|{
+if not p.in_transaction()or p.transactions()!=id{
+return err(sqlite.Err.BadArgument("this transaction is over"))
+}
+p.rollback()
+})
+}
+/// Whether the transaction is still open.
+pub fn open(self)->Bool{
+let id=self.id
+self.st.lock(|mut p|p.in_transaction()and p.transactions()==id)
+}
+}
+impl Scope for sqlite.Tx{
+fn exit(mut self)!fs{
+let id=self.id
+self.st.lock(|mut p|{
+if p.in_transaction()and p.transactions()==id and p.wmut!=27{
+let _r=p.rollback()
+}
+})
+}
+}
+/// An ordered key-value store in a table `kv(k BLOB PRIMARY KEY, v BLOB) WITHOUT ROWID` of an ordinary SQLite file: keys compare as bytes (`memcmp`, a shorter prefix first), `SELECT` reads the same table. Every
+/// call is one transaction, or joins the open `Tx`.
+pub struct Kv{
+priv db:sqlite.Rw
+priv name:Str
+}
+/// The store in the table `kv` of `db`, made when it is not there (in a transaction of its own, or in the open one); a table of that name of another shape is `Unsupported`.
+pub fn kv(db:sqlite.Rw)->Res[sqlite.Kv,sqlite.Err]!fs{
+sqlite.kv_named(db,"kv")
+}
+/// `kv` for a table of another name.
+pub fn kv_named(db:sqlite.Rw,name:Str)->Res[sqlite.Kv,sqlite.Err]!fs{
+if name==""{
+return err(sqlite.Err.BadArgument("a table needs a name"))
+}
+let d=db.schema()?
+match d.table(name){
+some(t)=>{
+let ok_shape=t.without_rowid and t.columns.len()==2 and t.columns[0].name.lower()=="k"and t.columns[1].name.lower()=="v"and t.columns[0].pk==1 and t.columns[1].pk==0 and t.columns[0].affinity.lower()=="blob"and t.columns[1].affinity.lower()=="blob"and t.pk_plain
+if not ok_shape{
+return err(sqlite.Err.Unsupported("the table `{name}` is not a kv table (k BLOB PRIMARY KEY, v BLOB) WITHOUT ROWID"))
+}
+}
+none=>{
+if d.index(name).is_some(){
+return err(sqlite.Err.Sql("there is already an index named {name}"))
+}
+db.create_table("CREATE TABLE {sqlite.d_quote(name)}(k BLOB PRIMARY KEY, v BLOB) WITHOUT ROWID")?
+}
+}
+ok(sqlite.Kv{db:db,name:name})
+}
+impl sqlite.Kv{
+/// The value of `key`, or `none`.
+pub fn get(self,key:Bytes)->Res[Opt[Bytes],sqlite.Err]!fs{
+match self.db.lookup_key(self.name,[sqlite.Value.Blob(key)])?{
+some(r)=>{
+if r.len()!=2{
+return err(sqlite.corrupt("a kv row has {r.len()} columns"))
+}
+ok(some(sqlite.kv_bytes(r[1])?))
+}
+none=>ok(none)
+}
+}
+/// Sets the value of `key` (a key that is there is replaced).
+pub fn put(self,key:Bytes,value:Bytes)->Res[(),sqlite.Err]!fs{
+let n=self.name
+self.db.st.lock(|mut p|p.kv_put(n,[(key,value)]))
+}
+/// Sets every pair in one transaction (all of them or none; later pairs of the same key win).
+pub fn put_all(self,pairs:List[(Bytes,Bytes)])->Res[(),sqlite.Err]!fs{
+let n=self.name
+self.db.st.lock(|mut p|p.kv_put(n,pairs))
+}
+/// Removes `key`; whether it was there.
+pub fn delete(self,key:Bytes)->Res[Bool,sqlite.Err]!fs{
+self.db.delete_key(self.name,[sqlite.Value.Blob(key)])
+}
+/// The pairs with `lo <= key < hi`, in key order (`lo` and `hi` are keys: the empty key is the smallest).
+pub fn range(self,lo:Bytes,hi:Bytes)->Res[List[(Bytes,Bytes)],sqlite.Err]!fs{
+let rows=self.db.key_range(self.name,[sqlite.Value.Blob(lo)],[sqlite.Value.Blob(hi)])?
+let all=sqlite.kv_rows(rows)?
+var out:List[(Bytes,Bytes)]=[]
+let wm=self.db.st.lock(|mut p|p.wmut)
+for pair in all{
+if pair.0==hi and wm!=28{
+continue
+}
+out.push(pair)
+}
+ok(out)
+}
+/// The pairs with `key >= lo`, in key order.
+pub fn from(self,lo:Bytes)->Res[List[(Bytes,Bytes)],sqlite.Err]!fs{
+let rows=self.db.key_range(self.name,[sqlite.Value.Blob(lo)],[])?
+sqlite.kv_rows(rows)
+}
+/// Every pair, in key order.
+pub fn all(self)->Res[List[(Bytes,Bytes)],sqlite.Err]!fs{
+let rows=self.db.key_range(self.name,[],[])?
+sqlite.kv_rows(rows)
+}
+/// The number of pairs.
+pub fn count(self)->Res[Int,sqlite.Err]!fs{
+let rows=self.db.scan(self.name)?
+ok(rows.len())
 }
 }

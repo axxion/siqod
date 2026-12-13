@@ -1273,3 +1273,133 @@ fn the_create_texts_of_the_corpus_make_the_same_tables_and_indexes() {
     let _ = std::fs::remove_dir_all(&pkg);
     let _ = std::fs::remove_dir_all(&out);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// The writer API (9.240): `open_rw`, the transaction scope, `Busy`, `Full`, `Kv`
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+fn golden_rw() -> PathBuf {
+    common::root().join("compiler/tests/sqlite/tools/golden_rw.py")
+}
+
+fn rw_py(py: &str, args: &[&std::ffi::OsStr]) -> std::process::Output {
+    Command::new(py).arg("-I").arg(golden_rw()).args(args).env("SIQOD_TEST_TMP", common::tmp_base()).output().unwrap()
+}
+
+/// `src/rw.sq` on the interpreter: `open_rw` refuses what the writer cannot take and changes no byte, a `Tx` rolls back unless it was committed (a `?` that leaves it, DDL in it, an old scope
+/// that ends while a newer transaction is open), a second handle that committed since the transaction began makes its commit `Busy` (and a journal makes `begin` and every call `Busy`), a commit
+/// that is refused leaves no transaction behind, a database at its page limit is `Full` and a refused call changes nothing, `Kv` (order, replace, delete, ranges, empty and overflowing keys,
+/// all-or-nothing `put_all`, a transaction's own pairs, a table of another shape refused), and damaged files never trap `open_rw` or `Kv`.
+#[test]
+fn the_writer_api_scopes_transactions_reports_busy_and_full_and_keeps_pairs_in_order() {
+    let pkg = package("sqlite-rw");
+    let o = common::siq_in(&pkg, &["test", "src/rw.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("7 passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// The campaign of the writer API, natively, on a memory disk: 60 runs of 400 units (a call of its own, a `Tx` that commits, one left without commit, a commit made `Busy` by a second handle, the
+/// file opened again) on `kv`, a table with an index and a table that comes and goes, against a model; reads inside a transaction see its writes; a refused call changes nothing; after every unit the
+/// pairs, the rows, the index and the schema are the model's and the audit of the file holds. Every 25th commit is written out: Python's `integrity_check` and `quick_check` pass, its pairs (read with
+/// ORDER BY k) and rows are the reader's, SQLite then deletes, replaces and adds pairs in each file (`touch`) with `integrity_check` still ok, and the writer takes those files back (`resume`) for
+/// 300 more units each and the files it leaves pass again. Files that SQLite made (`make`: page sizes 512 to 65536, 500 pairs of every length) are taken the same way.
+#[test]
+fn the_writer_api_campaign_agrees_with_the_model_and_with_python() {
+    let pkg = package("sqlite-rwcamp");
+    let exe = built(&pkg, "src/rwcamp.sq", "rc.exe");
+    let out = common::scratch("sqlite-rwcamp-out");
+    let line = wcamp(&exe, &["run", "0", "60", "400", &out.to_string_lossy(), "25"]);
+    assert!(line.starts_with("rw runs 60 ops 400 commits ") && line.contains(" failing 0 "), "{line}");
+    let field = |name: &str| -> u32 { line.split(&format!(" {name} ")).nth(1).unwrap().split(' ').next().unwrap().parse().unwrap() };
+    assert!(field("puts") > 5000 && field("deletes") > 1000 && field("ranges") > 800 && field("refused") > 100, "{line}");
+    assert!(field("busy") > 500 && field("scopes") > 1000 && field("reopens") > 500, "{line}");
+    assert!(field("exported") >= 200, "{line}");
+    // (a file is written once for each commit count: units that commit nothing do not make another)
+    let exported = std::fs::read_dir(&out).unwrap().count() as u32;
+    assert!(exported >= 150, "{line}");
+    if let Some(py) = python() {
+        let o = rw_py(&py, &[os("check"), out.as_os_str()]);
+        let text = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
+        assert!(o.status.success(), "{}{}", &text[..text.len().min(2000)], String::from_utf8_lossy(&o.stderr));
+        let reader = common::run_exe(&exe, &["dump", &out.to_string_lossy()]);
+        assert!(reader.status.success(), "{}", String::from_utf8_lossy(&reader.stderr));
+        let mine: String = common::text(&reader.stdout).lines().filter(|l| !l.is_empty()).map(|l| format!("{l}\n")).collect();
+        assert_eq!(mine.lines().count() as u32, exported);
+        assert_same(&mine, &text, "the reader on the files of the writer API campaign");
+        let o = rw_py(&py, &[os("touch"), out.as_os_str()]);
+        let text = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(o.status.success(), "{}{}", &text[..text.len().min(2000)], String::from_utf8_lossy(&o.stderr));
+        assert_eq!(text.matches("integrity_check=ok").count() as u32, exported, "{}", &text[..text.len().min(2000)]);
+        let back = common::scratch("sqlite-rwcamp-back");
+        let resumed = wcamp(&exe, &["resume", &out.to_string_lossy(), "300", &back.to_string_lossy()]);
+        assert!(resumed.starts_with(&format!("rw resumed {exported} files ops 300 commits ")) && resumed.ends_with(" failing 0"), "{resumed}");
+        let o = rw_py(&py, &[os("check"), back.as_os_str()]);
+        assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        // files SQLite made
+        let made = common::scratch("sqlite-rwcamp-made");
+        let o = rw_py(&py, &[os("make"), made.as_os_str()]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let back2 = common::scratch("sqlite-rwcamp-back2");
+        let resumed = wcamp(&exe, &["resume", &made.to_string_lossy(), "300", &back2.to_string_lossy()]);
+        assert!(resumed.starts_with("rw resumed 4 files ops 300 commits ") && resumed.ends_with(" failing 0"), "{resumed}");
+        let o = rw_py(&py, &[os("check"), back2.as_os_str()]);
+        assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        for d in [&back, &made, &back2] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&pkg);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// The faults of the writer API (26 to 29 of `with_writer_mutant`: `put` does not replace a key that is there, the end of a `Tx` scope does not roll back, a range includes its upper bound,
+/// a read ignores the transaction's pages) are each found by the campaign within 30 runs.
+#[test]
+fn each_fault_of_the_writer_api_is_found_by_the_campaign() {
+    let pkg = package("sqlite-rwmutants");
+    let exe = built(&pkg, "src/rwcamp.sq", "rc.exe");
+    for m in 26..30 {
+        let line = wcamp(&exe, &["run", "0", "30", "400", "", "0", &m.to_string()]);
+        assert!(line.starts_with("rw runs 30 ops 400 commits ") && !line.contains(" failing 0 ") && line.contains(&format!(" mut {m}")), "fault {m} was not found: {line}");
+    }
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// The crash campaign through the handle: 300 random plans (a database made by `create_rw`, a `Kv`, 1 to 8 units: `put`, `delete`, `put_all`, a `Tx` that commits or is left; page sizes 512 and 4096,
+/// sectors 512 and 4096), each cut at every sync boundary (three variants and the moment before each sync) and at 40 random places: what `open_rw` finds is the state after the last finished unit
+/// or the one after it (or no database, or one with no table, before the first commits), a hot journal is gone, and the database takes a write and passes the audit. The five faults of the commit
+/// (`with_mutant` 1 to 5) are each found through the handle. 20 seeds of the interpreter run under `--sim`, with one cut each and with a disk whose calls fail.
+#[test]
+fn plans_of_the_writer_api_cut_by_power_failures_leave_a_committed_state() {
+    let pkg = package("sqlite-rwcrash");
+    let exe = built(&pkg, "src/rwcrash.sq", "rk.exe");
+    let line = wcamp(&exe, &["1", "300"]);
+    assert!(line.starts_with("seeds 300 cuts ") && line.contains("failing_seeds 0 failures 0"), "{line}");
+    let cuts: u32 = line.split("cuts ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!(cuts > 50_000, "{line}");
+    for m in 1..=5 {
+        let line = wcamp(&exe, &["1", "200", &m.to_string()]);
+        assert!(!line.contains("failing_seeds 0 "), "mutant {m} was not caught: {line}");
+    }
+    let o = common::siq_in(&pkg, &["test", "src/rwcrash.sq", "--sim", "--sim-runs", "20"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("2 passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// `examples/store.sq`: the program writes 1,000 pairs in one transaction, leaves a transaction without commit, opens the file again and reads (its recorded output is in `tests/expect/cli/`), and its
+/// test cuts the power at a random moment of a run (a different one for each of 1,000 seeds of `--sim`): the file a restart finds holds the pairs of a transaction that was committed, and takes a write.
+#[test]
+fn the_store_example_runs_and_its_files_survive_a_thousand_power_cuts() {
+    let dir = common::scratch("sqlite-store");
+    std::fs::copy(common::root().join("examples/store.sq"), dir.join("store.sq")).unwrap();
+    let o = common::siq_in(&dir, &["run", "store.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.starts_with("wrote 1000 pairs\nafter a scope left without commit: 1000 pairs\nreopened: 1000 pairs\n"), "{}", o.stdout);
+    assert!(o.stdout.ends_with("user:0500 is now changed, 999 pairs\n"), "{}", o.stdout);
+    let o = common::siq_in(&dir, &["test", "store.sq", "--sim", "--sim-runs", "1000"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("1000 seeds") && o.stdout.contains("1 passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
