@@ -1199,3 +1199,14 @@ fn crypto_parameters_from_outside_give_a_res() {
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     assert!(o.stdout.contains("3 passed, 0 failed"), "{}", o.stdout);
 }
+
+/// 9.539: `Dec.sqrt` (every mode), `decimal.pi`, `decimal.e` and `decimal.of_big` against Python's `decimal` and an integer Chudnovsky (`tests/lib/decimal_more.sq`).
+#[test]
+fn decimal_square_roots_pi_and_e_match_an_independent_computation() {
+    let dir = common::scratch("decimal-more");
+    std::fs::copy(common::root().join("compiler/tests/lib/decimal_more.sq"), dir.join("decimal_more.sq")).unwrap();
+    let o = common::siq_in(&dir, &["test", "decimal_more.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("3 passed, 0 failed"), "{}", o.stdout);
+}

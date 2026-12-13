@@ -26,6 +26,8 @@ sqlite.create_rw(path, page_size) -> Res[Rw, Err]    a new file          sqlite.
 sqlite.rw(pager) -> Rw                               wrap a Pager (create, pager_open) with its test hooks
 rw.begin() -> Res[Tx, Err]   tx.commit()   tx.rollback()   tx.open()    rw.commit()   rw.rollback()   rw.in_transaction()   rw.close()
 rw.insert(table,row)->Int  update(table,rowid,row)->Bool  delete(table,rowid)->Bool  update_key  delete_key   (the calls of `sqlite2`)
+rw.update_columns(table,rowid,[(name,value)])->Bool   only those columns change, the others keep their values: reads the row and updates it in the
+        transaction in progress or one of its own (BadArgument for an unknown column or a WITHOUT ROWID table, nothing changes)
 rw.create_table(sql)  create_index(sql)  drop_table(name)  drop_index(name)  ddl(sql)                         (`sqlite3`)
 rw.schema() -> Db   lookup(table,rowid)  lookup_key(table,key)  scan(table)  key_range(table,lo,hi)  index_range(index,lo,hi)
 sqlite.kv(rw) / sqlite.kv_named(rw, name) -> Res[Kv, Err]   kv.get(k) -> Opt[Bytes]  put(k,v)  put_all(pairs)  delete(k) -> Bool
