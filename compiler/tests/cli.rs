@@ -293,6 +293,33 @@ fn certificate_paths_of_the_corpus_are_judged_as_expected() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The text of a certificate time is digits and a final `Z`, nothing else (a time read with `.int()` of garbage was year 2000):
+/// `slow/tls_time.sq.in` joins a copy of `std/tls.sq` and `tls.ct_main()` is run natively.
+#[test]
+fn certificate_times_are_digits_only() {
+    let dir = scratch("certtime");
+    let copy = dir.join("std");
+    std::fs::create_dir_all(&copy).unwrap();
+    for e in std::fs::read_dir(std_dir()).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_file() {
+            std::fs::copy(&p, copy.join(p.file_name().unwrap())).unwrap();
+        }
+    }
+    let mut tls = std::fs::read_to_string(copy.join("tls.sq")).unwrap();
+    tls.push_str(&std::fs::read_to_string(manifest().join("tests/slow/tls_time.sq.in")).unwrap());
+    std::fs::write(copy.join("tls.sq"), tls).unwrap();
+    std::fs::write(dir.join("drv.sq"), "use std.tls\nprint(tls.ct_main())\n").unwrap();
+    let exe = if cfg!(windows) { "drv.exe" } else { "drv" };
+    let o = siq(&dir, &["build", "drv.sq", "--std", &copy.to_string_lossy(), "-o", exe]);
+    assert!(o.status == 0, "{}{}", o.stdout, o.stderr);
+    let run = common::run_exe(&dir.join(exe), &[]);
+    let stdout = text(&run.stdout);
+    assert_eq!(run.status.code(), Some(0), "{}{}", stdout, text(&run.stderr));
+    assert_eq!(stdout.trim(), "times wrong 0", "{}", stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The x509-limbo corpus of C2SP (9.439) through `verify_chain`: `slow/tls_limbo.sq.in` joins a copy of `std/tls.sq`, a program that prints
 /// `tls.lb_main(path, false, "")` is built against it and run natively. The corpus is not in the repository (`limbo.json`, 41 MB, Apache-2.0):
 /// `SIQ_LIMBO_JSON` names it, and the test is skipped with a message when that is not set or the file is not there. Every case of the kind
