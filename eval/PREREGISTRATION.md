@@ -144,3 +144,18 @@ not claims; the tests are two-sided and the numbers are reported whichever way t
 * A task found ambiguous after the run (two defensible readings, shown by a failure that is the same in several languages or a note of the agent) is listed with the reason; the primary analysis is repeated without it as a
   sensitivity run, and it is not silently dropped.
 * If the subscription limit stops the run early, the stopping rule of run 1 applies (analysis on the tasks finished in all three languages; fewer than 60 means descriptive only).
+
+## Addendum to run 2: a second model (written and committed BEFORE any unit is run by the second model)
+
+* Run 1 with Gemini did not finish (about 186 of 360 units). Those data are declared abandoned: they are not scored, not analysed and not reported as a result. Run 1 of DeepSeek stays as registered above.
+* A second model, named `gemini` in the plan (the agent tool is Antigravity), solves the SAME 120 tasks of run 2 with the SAME kit contents as the DeepSeek kit: the same task-set hash, the same manifest, the same
+  `spec/core.md` and the same compiler snapshot as in the table "Frozen inputs of run 2" (the kit's own build output prints them and they are compared with the table before the kit is handed out). The harness, the
+  attempt policy, the feedback format and the per-unit prompt are unchanged. The statement above "Gemini is not run in run 2" is superseded by this addendum for the second model only.
+* The design is the one of "Run 2 design": 120 tasks x 3 languages = 360 units, three rounds, a Latin square stratified by difficulty, 18 batches of 20. The schedule is the model's own: seed `2026121301`
+  (mixed with the model name `gemini`); the bootstrap seed stays 20261211. The two models therefore see different orders; the task set is the same.
+* Each model is analysed separately with the endpoints, tests and Holm correction of "Endpoints, tests, hypotheses of run 2" (Holm over the 2 comparisons within a model; no correction across the two models, because
+  no claim is made across them). The two models are NOT pooled and are not tested against each other. Any comparison between the models is descriptive only (side-by-side tables), and no statement of
+  the kind "model A is better with Siqod than model B" is made from it. H1 to H4 are expectations for each model separately and are reported whichever way they go.
+* The exclusions and special cases of run 2 apply to each model on its own logs and notes: a task excluded for one model is excluded for that model only. The stopping rule of run 1 applies to each model separately;
+  if the second model stops early, it is reported as incomplete and the DeepSeek analysis is not changed by it.
+* The compiler, the description, the diagnostics and the tasks stay frozen for both models while either is in progress.
