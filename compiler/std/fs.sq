@@ -172,11 +172,13 @@ var status=1
 var notempty=false
 if m.files.contains(name){
 let _old=m.files.remove(name)
+m.set_perm(name,420)
 status=0
 }else if m.has_dir(name){
 // A directory goes when nothing is in it.
 if m.entries(name).is_empty(){
 m.dirs=m.dirs.filter(|d|d!=name)
+let _o=m.modes.remove(name)
 status=0
 }else{
 notempty=true
@@ -221,6 +223,9 @@ if m.files.contains(a){
 let data=m.files.get_or(a,Bytes.of([]))
 let _old=m.files.remove(a)
 m.files[b]=data
+let mode=m.modes.get_or(a,420)
+m.set_perm(a,420)
+m.set_perm(b,mode)
 status=0
 }else if m.has_dir(a){
 let under="{a}/"
@@ -228,7 +233,11 @@ for k in m.files.keys(){
 if k.starts_with(under){
 let data=m.files.get_or(k,Bytes.of([]))
 let _old=m.files.remove(k)
-m.files["{b}/{k.byte_slice(under.byte_len(),k.byte_len())}"]=data
+let moved="{b}/{k.byte_slice(under.byte_len(),k.byte_len())}"
+m.files[moved]=data
+let mode=m.modes.get_or(k,420)
+m.set_perm(k,420)
+m.set_perm(moved,mode)
 }
 }
 m.dirs=m.dirs.map(|d|if d==a{b}else if d.starts_with(under){"{b}/{d.byte_slice(under.byte_len(),d.byte_len())}"}else{d})
@@ -304,6 +313,11 @@ pub fn write_atomic(path:Str,data:Bytes)->Res[(),fs.Err]!fs{
 if fs.sys_fake()!=0{
 return fs.write_atomic_memory(path,data)
 }
+// A symbolic link at the path: a rename would replace the link and leave its target as it was, so the bytes go through the link to the target (not atomic).
+match fs.is_link(path){
+ok(true)=>return fs.write_through(path,data)
+_=>{}
+}
 let at=fs.name_start(path)
 let dir=path.byte_slice(0,at)
 let base=path.byte_slice(at,path.byte_len())
@@ -320,8 +334,8 @@ return err(fs.Err.Other(path,"no unused temporary name beside it after 100 tries
 tmp="{dir}.{base}.{task.sys_now().hex()}{tries}.tmp"
 tries+=1
 if handles{
-let o=fs.OpenOptions{read:false,write:true,append:false,create:false,truncate:false,create_new:true}
-match fs.open_mode(tmp,o,64){
+let o=fs.OpenOptions{read:false,write:true,append:false,create:false,truncate:false,create_new:true,private:true}
+match fs.open_with(tmp,o){
 ok(f)=>{
 fs.fill_temp(f,tmp,data,want)?
 made=true
@@ -349,7 +363,7 @@ return err(fs.failure(st,tmp))
 made=true
 }
 }
-match fs.rename(tmp,path){
+match fs.rename_retrying(tmp,path){
 ok(_)=>{
 // The rename is in the directory's own data: flush it. A directory cannot be flushed everywhere and the answer is not needed.
 let _flushed=fs.sys_sync(if at==0{"."}else{dir})
@@ -363,6 +377,52 @@ return fs.write_bytes(path,data)
 }
 err(e)
 }
+}
+}
+// `rename`, again for a while on Windows when the target is busy: a rename over a file that another handle (a reader, another rename of the same target) holds
+// open is refused with "access denied" or a sharing violation, and goes through a moment later. 100 tries of 1 to 2 milliseconds (the wait is a spin on the clock: a program has no sleep without the `time` effect).
+fn rename_retrying(from:Str,to:Str)->Res[(),fs.Err]!fs{
+var r=fs.rename(from,to)
+if Int.os_windows(){
+var tries=0
+while tries<100{
+let again=match r{
+err(e)=>e.kind()==fs.Kind.Denied or e.kind()==fs.Kind.Busy
+ok(_)=>false
+}
+if not again{
+break
+}
+let until=task.sys_now()+1000000+(tries&1)*1000000
+while task.sys_now()<until{
+}
+tries+=1
+r=fs.rename(from,to)
+}
+}
+r
+}
+// `write_atomic` of a path that is a symbolic link: the target is emptied, written and flushed in place (the link and the mode of the target stay).
+fn write_through(path:Str,data:Bytes)->Res[(),fs.Err]!fs{
+let o=fs.OpenOptions{read:false,write:true,append:false,create:true,truncate:true,create_new:false,private:false}
+let f=fs.open_with(path,o)?
+var failure:Opt[fs.Err]=none
+if data.len()>0{
+match f.write_at(0,data){
+ok(_)=>{}
+err(e)=>failure=some(e)
+}
+}
+if failure.is_none(){
+match f.sync(){
+ok(_)=>{}
+err(e)=>failure=some(e)
+}
+}
+let closed=f.close()
+match failure{
+some(e)=>err(e)
+none=>closed
 }
 }
 // Writes `data` to the new temporary file `f`, flushes it and closes it; on a failure the file is removed.
@@ -421,11 +481,31 @@ i-=1
 }
 0
 }
-// `write_atomic` in a memory file system: the name is fixed and the rename is the memory's.
+// `write_atomic` in a memory file system: a name of its own for each call (a counter of the memory file system, so that tasks writing one path never share
+// a temporary file), the mode of the file it replaces (or 0644), and the rename is the memory's.
 fn write_atomic_memory(path:Str,data:Bytes)->Res[(),fs.Err]!fs{
-let tmp="{path}.tmp"
-fs.write_bytes(tmp,data)?
-fs.mem_sync_path(tmp)?
+var m=fs.taken()
+m.seq+=1
+let n=m.seq
+let want=m.modes.get_or(fs.plain(path),420)
+fs.put(own m)
+let at=fs.name_start(path)
+let tmp="{path.byte_slice(0,at)}.{path.byte_slice(at,path.byte_len())}.{n}.tmp"
+match fs.write_bytes(tmp,data){
+ok(_)=>{}
+err(e)=>{
+let _gone=fs.remove(tmp)
+return err(e)
+}
+}
+match fs.mem_sync_path(tmp){
+ok(_)=>{}
+err(e)=>{
+let _gone=fs.remove(tmp)
+return err(e)
+}
+}
+let _mode=fs.set_mode(tmp,want)
 match fs.rename(tmp,path){
 ok(_)=>{
 let _flushed=fs.sync_dir(fs.parent_of(fs.plain(path)))
@@ -436,6 +516,129 @@ let _gone=fs.remove(tmp)
 err(e)
 }
 }
+}
+/// A temporary file made by `temp_file`: `with t = fs.temp_file().unwrap() { t.file.write(...) }` closes the file and removes it when the block ends.
+pub struct TempFile{
+/// The open file (read and write).
+pub file:fs.File
+priv path:Str
+}
+impl fs.TempFile{
+/// Where the file is (in the temporary directory of the system), to hand to a program that wants a name.
+pub fn path(self)->Str{
+self.path
+}
+}
+impl Scope for fs.TempFile{
+fn exit(mut self)!fs{
+let _c=self.file.close()
+let _r=fs.remove(self.path)
+}
+}
+/// A temporary directory made by `temp_dir`: `with t = fs.temp_dir().unwrap() { ... t.path() ... }` removes it and all that is in it when the block ends.
+pub struct TempDir{
+priv path:Str
+}
+impl fs.TempDir{
+pub fn path(self)->Str{
+self.path
+}
+}
+impl Scope for fs.TempDir{
+fn exit(mut self)!fs{
+let _r=fs.remove_dir(self.path)
+}
+}
+// The directory for temporary files: `TMPDIR` or `/tmp`; on Windows `TEMP`, then `TMP`; in a memory file system `/tmp`.
+fn temp_root()->Str!fs!env{
+if fs.sys_fake()!=0{
+return "/tmp"
+}
+var dir=""
+if Int.os_windows(){
+dir=env.get("TEMP").unwrap_or(env.get("TMP").unwrap_or("C:/Windows/Temp"))
+}else{
+dir=env.get("TMPDIR").unwrap_or("/tmp")
+}
+if dir==""{
+dir="/tmp"
+}
+while dir.byte_len()>1 and(dir.ends_with("/")or dir.ends_with("\\")){
+dir=dir.byte_slice(0,dir.byte_len()-1)
+}
+dir
+}
+// A name in the temporary directory that nothing has yet (the clock, the number of the try and the number of this memory file system's own counter).
+fn temp_name(root:Str,tries:Int)->Str!fs{
+var extra=0
+if fs.sys_fake()!=0{
+var m=fs.taken()
+m.seq+=1
+extra=m.seq
+fs.put(own m)
+}
+"{root}/siq-{task.sys_now().hex()}{tries}{extra}"
+}
+/// A new empty temporary file in the temporary directory of the system, made exclusively (no name that was there is ever opened: the next one is tried,
+/// 100 times) and private (mode 0600 on Linux and macOS), open for reading and writing. It is removed when its `Scope` ends. In a memory file system it is
+/// in `/tmp` there.
+pub fn temp_file()->Res[fs.TempFile,fs.Err]!fs!env{
+let root=fs.temp_root()
+if fs.sys_fake()!=0{
+fs.create_dir(root)?
+}
+var tries=0
+while tries<100{
+let name="{fs.temp_name(root,tries)}.tmp"
+tries+=1
+let o=fs.OpenOptions{read:true,write:true,append:false,create:false,truncate:false,create_new:true,private:true}
+match fs.open_with(name,o){
+ok(f)=>return ok(fs.TempFile{file:f,path:name})
+err(e)=>match e{
+Exists(_)=>{}
+_=>return err(e)
+}
+}
+}
+err(fs.Err.Other(root,"no unused temporary name after 100 tries"))
+}
+/// A new empty temporary directory in the temporary directory of the system (mode 0700 on Linux and macOS), removed with all that is in it when its `Scope` ends.
+/// A name that is there, a symbolic link included, is not used: the next one is tried.
+pub fn temp_dir()->Res[fs.TempDir,fs.Err]!fs!env{
+let root=fs.temp_root()
+var tries=0
+while tries<100{
+let name=fs.temp_name(root,tries)
+tries+=1
+if fs.exists(name){
+continue
+}
+if fs.sys_fake()==0{
+// a link that points nowhere is not "there" to `exists`
+match fs.is_link(name){
+ok(true)=>continue
+_=>{}
+}
+}
+fs.create_dir(name)?
+if fs.sys_fake()==0{
+match fs.is_link(name){
+ok(true)=>continue
+_=>{}
+}
+}
+match fs.set_mode(name,448){
+ok(_)=>{}
+err(e)=>{
+if e.kind()!=fs.Kind.Unsupported{
+let _gone=fs.remove_dir(name)
+return err(e)
+}
+}
+}
+return ok(fs.TempDir{path:name})
+}
+err(fs.Err.Other(root,"no unused temporary name after 100 tries"))
 }
 /// `write_atomic` of a text.
 pub fn write_text_atomic(path:Str,text:Str)->Res[(),fs.Err]!fs{
@@ -509,6 +712,9 @@ pub is_dir:Bool
 /// The last write, in milliseconds since 1970-01-01 UTC; `none` where the system call is missing (the interpreter,
 /// some embedded targets). In a memory file system (`fs.memory()`) it is `some(0)`.
 pub modified:Opt[Int]
+/// The permission bits (the 0777 part: 384 is 0600, 420 is 0644); `none` on Windows and in the interpreter, which have no such bits. A memory file system
+/// has 420 for a file (493 for a directory) until `private` or `set_mode` says otherwise.
+pub mode:Opt[Int]
 }
 /// The size, kind and modification time of `path`.
 pub fn metadata(path:Str)->Res[fs.Meta,fs.Err]!fs{
@@ -517,11 +723,13 @@ let m=fs.taken()
 let name=fs.plain(path)
 let found=m.files.get(name)
 let dir=m.has_dir(name)
+let mode=m.modes.get_or(name,420)
+let dmode=m.modes.get_or(name,493)
 fs.sys_share(found)
 fs.put(own m)
 return match found{
-some(data)=>ok(fs.Meta{size:data.len(),is_dir:false,modified:some(0)})
-none=>if dir{ok(fs.Meta{size:0,is_dir:true,modified:some(0)})}else{err(fs.Err.NotFound(path))}
+some(data)=>ok(fs.Meta{size:data.len(),is_dir:false,modified:some(0),mode:some(mode)})
+none=>if dir{ok(fs.Meta{size:0,is_dir:true,modified:some(0),mode:some(dmode)})}else{err(fs.Err.NotFound(path))}
 }
 }
 let size=fs.sys_stat(path,0)
@@ -530,7 +738,39 @@ return err(fs.failure(-size,path))
 }
 let(listed,_names)=fs.sys_list_dir(path)
 let when=fs.sys_stat(path,1)
-ok(fs.Meta{size:if listed==0{0}else{size},is_dir:listed==0,modified:if when>=0{some(when)}else{none}})
+let bits=fs.sys_stat(path,3)
+ok(fs.Meta{size:if listed==0{0}else{size},is_dir:listed==0,modified:if when>=0{some(when)}else{none},mode:if bits>=0{some(bits&511)}else{none}})
+}
+/// Sets the permission bits of a file or directory (`mode` 384 is 0600, 420 is 0644; only the 0777 part counts). On Windows (the ACL stays) it does nothing and
+/// answers `ok` for a path that is there; `NotFound` for one that is not; the interpreter has no open files (`Unsupported`). In a memory file system the bits are kept and `metadata` tells them.
+pub fn set_mode(path:Str,mode:Int)->Res[(),fs.Err]!fs{
+if mode<0 or mode>511{
+return err(fs.Err.Other(path,"mode out of range"))
+}
+if fs.sys_fake()!=0{
+var m=fs.taken()
+let name=fs.plain(path)
+let there=m.files.contains(name)
+let dir=m.has_dir(name)
+if there{
+m.set_perm(name,mode)
+}else if dir{
+m.modes[name]=mode
+}
+fs.put(own m)
+return if there or dir{ok(())}else{err(fs.Err.NotFound(path))}
+}
+if Int.os_windows(){
+return if fs.sys_exists(path){ok(())}else{err(fs.Err.NotFound(path))}
+}
+// A descriptor opened for reading takes `fchmod` too, and a directory opens for reading.
+let(status,fd)=fs.sys_fopen(path,1)
+if status!=0{
+return err(fs.hfailure(status,path))
+}
+let done=fs.sys_fmode(fd,mode)
+let _c=fs.sys_fclose(fd)
+fs.done(done,path)
 }
 /// Whether `path` itself is a symbolic link, or on Windows a junction: the last name is looked at and not followed (`metadata`,
 /// `exists` and `read_bytes` follow it), so a link to a missing file is a link. A name before the last one that is a link is
@@ -604,10 +844,14 @@ pub struct Memory{
 priv files:Map[Str,Bytes]
 priv dirs:List[Str]
 priv pl:fs.PowerLoss
+// The permission bits of a file that has others than 0644 (`private`, `set_mode`; not part of the power model: a disk after a cut has 0644 everywhere),
+// and the number the next temporary name takes.
+priv modes:Map[Str,Int]
+priv seq:Int
 }
 /// An empty file system in memory.
 pub fn memory()->fs.Memory{
-fs.Memory{files:Map.new(),dirs:[],pl:fs.no_loss()}
+fs.Memory{files:Map.new(),dirs:[],pl:fs.no_loss(),modes:Map.new(),seq:0}
 }
 // ---- The disk that can lose power (9.232): `fs.memory().with_power_loss()` records what the program does to its files and `fs.power_cut_at(k, variant)`
 // computes the disk a restart would find if the power had failed after the first `k` operations. Nothing here changes a memory file system that did
@@ -688,6 +932,14 @@ self.rec(fs.OP_CREATE,name,"",0,Bytes.of([]))
 if data.len()>0{
 self.rec(fs.OP_WRITE,name,"",0,data)
 }
+}
+}
+// The permission bits of the file `name`: 420 (0644) is not kept in the table.
+fn set_perm(mut self,name:Str,mode:Int){
+if mode==420{
+let _o=self.modes.remove(name)
+}else{
+self.modes[name]=mode
 }
 }
 // Notes an operation when the file system records.
@@ -986,7 +1238,7 @@ r=res.1
 }
 files.insert(name,bytes)
 }
-fs.Memory{files:files,dirs:dirs,pl:fs.no_loss()}
+fs.Memory{files:files,dirs:dirs,pl:fs.no_loss(),modes:Map.new(),seq:0}
 }
 impl fs.Memory{
 /// This file system with the file `path` holding `text` (to prepare what a test reads).
@@ -1278,7 +1530,8 @@ const CHUNK=1048576
 const MEMORY_MAX=268435456
 /// How `open_with` opens a file. `read`, `write` and `append` say what the handle may do (at least one); `append` makes every write go to the
 /// end (and `write_at` fail); `create` makes the file when it is not there (needs `write` or `append`); `truncate` empties it (needs `write`, not
-/// `append`); `create_new` makes it and fails with `Exists` when it is there (it implies `create`).
+/// `append`); `create_new` makes it and fails with `Exists` when it is there (it implies `create`); `private` gives a file that this call makes the
+/// mode 0600 (Linux and macOS: no one else may read it; a file that is there keeps its mode; Windows keeps the ACL it inherits and does nothing).
 @derive(Eq,Show)
 pub struct OpenOptions{
 pub read:Bool
@@ -1287,6 +1540,7 @@ pub append:Bool
 pub create:Bool
 pub truncate:Bool
 pub create_new:Bool
+pub private:Bool
 }
 /// A place in a file for `seek`: bytes from the start, from the current position (negative goes back) or from the end (`End(0)` is the length).
 @derive(Eq,Show)
@@ -1306,18 +1560,19 @@ priv mem:Bool
 }
 /// Opens an existing file for reading.
 pub fn open(path:Str)->Res[fs.File,fs.Err]!fs{
-fs.open_with(path,fs.OpenOptions{read:true,write:false,append:false,create:false,truncate:false,create_new:false})
+fs.open_with(path,fs.OpenOptions{read:true,write:false,append:false,create:false,truncate:false,create_new:false,private:false})
 }
 /// Creates the file (or empties it) and opens it for writing.
 pub fn create(path:Str)->Res[fs.File,fs.Err]!fs{
-fs.open_with(path,fs.OpenOptions{read:false,write:true,append:false,create:true,truncate:true,create_new:false})
+fs.open_with(path,fs.OpenOptions{read:false,write:true,append:false,create:true,truncate:true,create_new:false,private:false})
 }
 /// Opens a file as `o` says. A directory is `Other(path, "is a directory")`, a missing file `NotFound`, `create_new` on a file that is there `Exists`.
 pub fn open_with(path:Str,o:fs.OpenOptions)->Res[fs.File,fs.Err]!fs{
-fs.open_mode(path,o,0)
+// bit 64 (`private`): a new file gets mode 0600 instead of 0666 less the umask; Windows ignores it
+let bits=if o.private{64}else{0}
+fs.open_bits(path,o,bits)
 }
-// `open_with`; `extra` adds bits for the system (64: a new file gets mode 0600 instead of 0666 less the umask; Windows ignores it).
-fn open_mode(path:Str,o:fs.OpenOptions,extra:Int)->Res[fs.File,fs.Err]!fs{
+fn open_bits(path:Str,o:fs.OpenOptions,extra:Int)->Res[fs.File,fs.Err]!fs{
 let writes=o.write or o.append
 if not(o.read or writes){
 return err(fs.Err.Other(path,"open options: none of read, write and append"))
@@ -1365,6 +1620,9 @@ failure=some(fs.Err.NotFound(path))
 fs.sys_share(name)
 m.files[name]=Bytes.of([])
 m.note_replace(name,there,Bytes.of([]))
+if not there{
+m.set_perm(name,if o.private{384}else{420})
+}
 }
 fs.put(own m)
 return match failure{
