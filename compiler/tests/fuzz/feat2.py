@@ -350,7 +350,7 @@ def t_unwrap(g):
     elif kind == 'parse':
         g.w(f'print("{{"x{{{z}}}".parse_int().unwrap()}}")')
     else:
-        g.w(f'print("{{"1x".int()}}")')
+        g.w(f'let ones = "1x"\nprint("{{ones.int()}}")')
 
 
 @trap

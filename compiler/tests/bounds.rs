@@ -83,6 +83,16 @@ fn each_way_to_panic_is_refused() {
     }
 }
 
+/// A literal past the range of `Int` (`18446744073709551615` is a `U64`) is no bound: the check read it as 0 (`.int()` of its text), so a
+/// `clamp` to it proved a conversion to `U8` safe and the function that is `!nopanic` panicked ("-1 does not fit in U8"). The same clamp
+/// with a bound that is a number is still accepted.
+#[test]
+fn a_literal_past_the_range_of_int_is_no_bound() {
+    let src = |hi: &str| format!("pub fn g(x: Int) -> U8 !nopanic {{\n    x.clamp(0, {hi}).to[U8]()\n}}\nfn main() {{}}\n");
+    assert!(has(&src("18446744073709551615"), "E0513"), "{:?}", common::codes(&src("18446744073709551615")));
+    assert_eq!(common::codes(&src("255")), Vec::<String>::new());
+}
+
 /// What the check accepts: the ways that need no proof, and the proofs it knows.
 #[test]
 fn what_needs_no_proof_is_accepted() {

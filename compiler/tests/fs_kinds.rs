@@ -115,6 +115,27 @@ fn the_interpreter_has_no_open_files_and_says_unsupported() {
     same("the interpreter", &o.stdout, "interpreter: Unsupported Unsupported\n");
 }
 
+/// A failure the system numbers reaches an interpreted program with its own number (`system error 145` or `39`): the host passes the
+/// failure on as 1000 plus the number, and the number is the digits that follow `system error `, with the words after them
+/// (`145 (directory not empty)`) that the whole text is not a number for. Read as the whole text, every such failure was 1000.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn a_system_error_of_the_interpreter_keeps_its_number() {
+    const SRC: &str = "use std.env\nuse std.fs\nfn main()!env!fs{\nlet d=env.args()[0]\nlet _a=fs.create_dir(\"{d}/full\")\nlet _b=fs.write_text(\"{d}/full/f.txt\",\"x\")\nmatch fs.remove(\"{d}/full\"){\nok(_)=>print(\"removed\")\nerr(e)=>print(e.text())\n}\n}\n";
+    fn number(out: &str) -> String {
+        let at = out.find("system error ").unwrap_or_else(|| panic!("no system error in `{out}`"));
+        out[at + "system error ".len()..].chars().take_while(|c| c.is_ascii_digit()).collect()
+    }
+    let dir = common::scratch("fsk-number-native");
+    let exe = common::build_exe("sysnum", SRC, &[]).unwrap();
+    let o = common::run_exe(&exe, &[&dir.to_string_lossy()]);
+    let native = common::text(&o.stdout);
+    let dir2 = common::scratch("fsk-number-interp");
+    let interp = common::interp_named("sysnum.sq", SRC, &[&dir2.to_string_lossy()], &[]).unwrap();
+    assert!(!number(&native).is_empty() && number(&native) != "0", "the native program: {native}");
+    assert_eq!(number(&interp), number(&native), "the interpreter said `{interp}`, the program `{native}`");
+}
+
 #[cfg(target_os = "linux")]
 fn sh(script: &str) -> bool {
     Command::new("sh").arg("-c").arg(script).status().map(|s| s.success()).unwrap_or(false)
