@@ -1,0 +1,362 @@
+// The ML-KEM vectors that live outside the repository (`std.mlkem`, item 9.444): the files of NIST ACVP (the folder SIQ_ACVP_DIR holds `ML-KEM-keyGen-FIPS203`,
+// `ML-KEM-encapDecap-FIPS203` and `ML-KEM-encapDecap-FIPS203-tr1`, each with `prompt.json` and `expectedResults.json`) and of Wycheproof (SIQ_WYCHEPROOF_DIR holds
+// `mlkem_512_test.json`, `mlkem_768_encaps_test.json`, ...). A variable that is not set, or a folder that is not there, is a skip with a message, never a failure and never a
+// download. The program prints one line per kind of test (`ok NAME: N passed, 0 failed`, or `FAIL ...` with the first failing test) and ends with `done`.
+// Build it natively (`siq build src/main.sq`): the interpreter takes minutes for the 8,000 and more cases.
+use std.env
+use std.fs
+use std.json
+use std.mlkem
+use pkg.util
+struct Tally{
+passed:Map[Str,Int]
+failed:Map[Str,Int]
+first:Map[Str,Str]
+}
+impl Tally{
+fn new()->Tally{
+Tally{passed:Map.new(),failed:Map.new(),first:Map.new()}
+}
+fn add(mut self,label:Str,ok:Bool,what:Str){
+if ok{
+self.passed[label]+=1
+}else{
+self.failed[label]+=1
+if not self.first.contains(label){
+self.first[label]=what
+}
+}
+}
+fn report(self)->Int{
+var bad=0
+var labels=Set.new()
+for l in self.passed.keys(){
+labels.insert(l)
+}
+for l in self.failed.keys(){
+labels.insert(l)
+}
+for l in labels.to_list(){
+let p=self.passed.get(l).unwrap_or(0)
+let f=self.failed.get(l).unwrap_or(0)
+if f==0{
+print("ok {l}: {p} passed, 0 failed")
+}else{
+bad+=f
+print("FAIL {l}: {p} passed, {f} failed, first: {self.first[l]}")
+}
+}
+bad
+}
+}
+fn load(path:Str)->Opt[json.Value]{
+match fs.read_text(path){
+ok(text)=>match json.parse(text){
+ok(v)=>some(v)
+err(_e)=>{
+print("FAIL {path}: not JSON")
+none
+}
+}
+err(_e)=>{
+print("skipped: {path} cannot be read")
+none
+}
+}
+}
+fn hex_eq(b:Bytes,want:Str)->Bool{
+b.hex()==want.lower()
+}
+// ------------------------------------------------------------------ NIST ACVP
+fn acvp_files(dir:Str,name:Str)->Opt[(json.Value,json.Value)]{
+match load("{dir}/{name}/prompt.json"){
+some(p)=>match load("{dir}/{name}/expectedResults.json"){
+some(e)=>some((p,e))
+none=>none
+}
+none=>none
+}
+}
+// The expected test `tc` of the group `tg`.
+fn expected_of(e:json.Value,tg:Int,tc:Int)->Opt[json.Value]{
+for g in util.items(e,"testGroups"){
+if util.num(g,"tgId")==tg{
+for t in util.items(g,"tests"){
+if util.num(t,"tcId")==tc{
+return some(t)
+}
+}
+}
+}
+none
+}
+fn acvp_run(dir:Str,name:Str,mut tally:Tally){
+match acvp_files(dir,name){
+some((p,e))=>{
+for g in util.items(p,"testGroups"){
+let set=util.text(g,"parameterSet")
+let fun=if util.text(g,"function")==""{"keyGen"}else{util.text(g,"function")}
+let fmt=util.text(g,"keyFormat")
+let label="acvp {name} {set} {fun}{if fmt==""{""}else{" ("+fmt+")"}}"
+let param=match mlkem.Param.from_name(set){
+some(q)=>q
+none=>{
+tally.add(label,false,"unknown parameter set {set}")
+continue
+}
+}
+let tg=util.num(g,"tgId")
+for t in util.items(g,"tests"){
+let tc=util.num(t,"tcId")
+let want=match expected_of(e,tg,tc){
+some(w)=>w
+none=>{
+tally.add(label,false,"tcId {tc}: no expected result")
+continue
+}
+}
+let ok=acvp_case(param,fun,t,want)
+tally.add(label,ok,"tcId {tc}")
+}
+}
+}
+none=>{}
+}
+}
+fn acvp_case(param:mlkem.Param,fun:Str,t:json.Value,want:json.Value)->Bool{
+if fun=="keyGen"{
+match mlkem.keygen(param,util.bytes(t,"d"),util.bytes(t,"z")){
+ok(kp)=>hex_eq(kp.ek,util.text(want,"ek"))and hex_eq(kp.dk,util.text(want,"dk"))
+err(_)=>false
+}
+}else if fun=="encapsulation"{
+let ek=util.bytes(t,"ek")
+if mlkem.param_for_ek(ek)!=some(param){
+return false
+}
+match mlkem.encaps(ek,util.bytes(t,"m")){
+ok(r)=>hex_eq(r.ct,util.text(want,"c"))and hex_eq(r.secret,util.text(want,"k"))
+err(_)=>false
+}
+}else if fun=="decapsulation"{
+let dk=if util.text(t,"dk")==""{
+match mlkem.keygen(param,util.bytes(t,"d"),util.bytes(t,"z")){
+ok(kp)=>kp.dk
+err(_)=>Bytes.of([])
+}
+}else{
+util.bytes(t,"dk")
+}
+if mlkem.param_for_dk(dk)!=some(param){
+return false
+}
+match mlkem.decaps(dk,util.bytes(t,"c")){
+ok(k)=>hex_eq(k,util.text(want,"k"))
+err(_)=>false
+}
+}else if fun=="encapsulationKeyCheck"{
+let ek=util.bytes(t,"ek")
+let passed=match mlkem.check_ek(ek){
+ok(q)=>q==param
+err(_)=>false
+}
+passed==util.flag(want,"testPassed")
+}else if fun=="decapsulationKeyCheck"{
+let dk=util.bytes(t,"dk")
+let passed=match mlkem.check_dk(dk){
+ok(q)=>q==param
+err(_)=>false
+}
+passed==util.flag(want,"testPassed")
+}else{
+false
+}
+}
+// ------------------------------------------------------------------ Wycheproof
+fn wyche_run(dir:Str,mut tally:Tally){
+for bits in["512","768","1024"]{
+let param=mlkem.Param.from_name("ML-KEM-{bits}").unwrap()
+for kind in["test","encaps_test","keygen_seed_test","semi_expanded_decaps_test"]{
+let name="mlkem_{bits}_{kind}"
+match load("{dir}/{name}.json"){
+some(v)=>{
+for g in util.items(v,"testGroups"){
+if util.text(g,"parameterSet")!="ML-KEM-{bits}"{
+tally.add("wycheproof {name}",false,"group of another parameter set")
+}
+for t in util.items(g,"tests"){
+let tc=util.num(t,"tcId")
+let ok=wyche_case(param,kind,t)
+tally.add("wycheproof {name}",ok,"tcId {tc}: {util.text(t,"comment")}")
+}
+}
+}
+none=>{}
+}
+}
+}
+}
+// The error a test with the result `invalid` must give, from its comment and flags.
+fn wyche_error(t:json.Value)->Opt[mlkem.Err]{
+let c=util.text(t,"comment")
+let flags=util.items(t,"flags").map(|f|match f{
+Text(s)=>s
+_=>""
+})
+if c.starts_with("Ciphertext too"){
+return some(mlkem.Err.CtLength)
+}
+if c.starts_with("Private key too"){
+return some(mlkem.Err.SeedLength)
+}
+if c.starts_with("Decapsulation key too"){
+return some(mlkem.Err.DkLength)
+}
+if c.starts_with("Decapsulation key with corrupted"){
+return some(mlkem.Err.DkHash)
+}
+if c.starts_with("Public key is too"){
+return some(mlkem.Err.EkLength)
+}
+if c=="Public key not reduced"or flags.contains("ModulusOverflow"){
+return some(mlkem.Err.EkModulus)
+}
+none
+}
+fn wyche_case(param:mlkem.Param,kind:Str,t:json.Value)->Bool{
+let valid=util.text(t,"result")=="valid"
+let why=wyche_error(t)
+if not valid and why.is_none(){
+return false
+}
+if kind=="test"{
+// a seed of 64 bytes (d and z), the encapsulation key it must give, and a ciphertext whose decapsulation is K
+let seed=util.bytes(t,"seed")
+let d=seed.slice(0,min(32,seed.len()))
+let z=seed.slice(min(32,seed.len()),seed.len())
+match mlkem.keygen(param,d,z){
+err(e)=>not valid and why==some(e)
+ok(kp)=>{
+if not valid and why==some(mlkem.Err.SeedLength){
+return false
+}
+if valid and not hex_eq(kp.ek,util.text(t,"ek")){
+return false
+}
+match mlkem.decaps(kp.dk,util.bytes(t,"c")){
+ok(k)=>valid and hex_eq(k,util.text(t,"K"))
+err(e)=>not valid and why==some(e)
+}
+}
+}
+}else if kind=="encaps_test"{
+match mlkem.encaps(util.bytes(t,"ek"),util.bytes(t,"m")){
+ok(r)=>valid and hex_eq(r.ct,util.text(t,"c"))and hex_eq(r.secret,util.text(t,"K"))and mlkem.param_for_ek(util.bytes(t,"ek"))==some(param)
+err(e)=>not valid and why==some(e)
+}
+}else if kind=="keygen_seed_test"{
+let seed=util.bytes(t,"seed")
+match mlkem.keygen(param,seed.slice(0,32),seed.slice(32,64)){
+ok(kp)=>valid and hex_eq(kp.ek,util.text(t,"ek"))and hex_eq(kp.dk,util.text(t,"dk"))
+err(_)=>false
+}
+}else{
+let dk=util.bytes(t,"dk")
+match mlkem.decaps(dk,util.bytes(t,"c")){
+ok(k)=>valid and hex_eq(k,util.text(t,"K"))and mlkem.param_for_dk(dk)==some(param)
+err(e)=>not valid and why==some(e)
+}
+}
+}
+// The reduction modulo 3329 by a multiplication and a shift, for every number it is documented for (0 to 2^28 - 1), against the remainder.
+fn reduce_exhaustive(mut tally:Tally){
+var wrong=0
+var first=-1
+var x=0
+while x<268435456{
+if mlkem.reduce(x)!=x%3329{
+wrong+=1
+if first<0{
+first=x
+}
+}
+x+=1
+}
+tally.add("reduce equals x % 3329 for every x below 2^28 (exhaustive)",wrong==0,"{wrong} wrong, the first {first}")
+}
+// A number for the round trips (a linear congruential generator; the keys of a test need no secrecy).
+fn next(s:Int)->Int{
+s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+}
+fn bytes_of(seed:Int,n:Int)->Bytes{
+var s=seed
+var out:List[Int]=[]
+for _i in 0..n{
+s=next(s)
+out.push((s>>33)&255)
+}
+Bytes.of(out)
+}
+// 1,000 keys of each parameter set: key generation, encapsulation, decapsulation (the same secret), and a ciphertext with one changed byte (another secret, no error).
+fn round_trips(mut tally:Tally){
+for p in[mlkem.Param.Mlkem512,mlkem.Param.Mlkem768,mlkem.Param.Mlkem1024]{
+let label="round trip {p.name()} (keygen, encaps, decaps, one changed byte)"
+for i in 0..1000{
+let d=bytes_of(7*i+1,32)
+let z=bytes_of(7*i+2,32)
+let m=bytes_of(7*i+3,32)
+let good=match mlkem.keygen(p,d,z){
+ok(kp)=>match mlkem.encaps(kp.ek,m){
+ok(r)=>{
+var bad=r.ct.to_list()
+let at=(i*37)%bad.len()
+bad[at]=bad[at]^(1<<(i%8))
+match mlkem.decaps(kp.dk,r.ct){
+ok(k)=>match mlkem.decaps(kp.dk,Bytes.of(bad)){
+ok(k2)=>k.hex()==r.secret.hex()and k2.hex()!=r.secret.hex()
+err(_)=>false
+}
+err(_)=>false
+}
+}
+err(_)=>false
+}
+err(_)=>false
+}
+tally.add(label,good,"key {i}")
+}
+}
+}
+fn main(){
+var tally=Tally.new()
+reduce_exhaustive(mut tally)
+round_trips(mut tally)
+var ran=false
+match env.get("SIQ_ACVP_DIR"){
+some(dir)=>{
+if fs.exists(dir){
+for name in["ML-KEM-keyGen-FIPS203","ML-KEM-encapDecap-FIPS203","ML-KEM-encapDecap-FIPS203-tr1"]{
+acvp_run(dir,name,mut tally)
+}
+ran=true
+}else{
+print("skipped: SIQ_ACVP_DIR names {dir}, which is not there")
+}
+}
+none=>print("skipped: SIQ_ACVP_DIR is not set (the NIST ACVP files for ML-KEM are not in the repository)")
+}
+match env.get("SIQ_WYCHEPROOF_DIR"){
+some(dir)=>{
+if fs.exists(dir){
+wyche_run(dir,mut tally)
+ran=true
+}else{
+print("skipped: SIQ_WYCHEPROOF_DIR names {dir}, which is not there")
+}
+}
+none=>print("skipped: SIQ_WYCHEPROOF_DIR is not set (the Wycheproof files for ML-KEM are not in the repository)")
+}
+let bad=tally.report()
+print(if bad==0{"done"}else{"failed: {bad}"})
+let _ran=ran
+}
