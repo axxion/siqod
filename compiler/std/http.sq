@@ -363,7 +363,7 @@ return err(http.Err.Bad("HTTP/2: the stream was reset before the server answered
 }
 return err(http.Err.Bad("the server answered {b.status}, not 200"))
 }
-ok(http.H2Tunnel{cell:Shared.new(some(hc)),sid:sid,solo:false,key:key,status:b.status,fields:b.fields,sock:hc.st.c})
+ok(http.H2Tunnel{cell:Shared.new(some(hc)),sid:sid,solo:false,key:key,status:b.status,fields:b.fields,sock:hc.st.c,stop:none,stop_at:0})
 }
 // The calls whose answers say the server did not handle them are sent again, up to twice, each time on a new connection (an unsent one whatever its method, a refused one when its method is idempotent): the answers in the order of `calls`, with the new ones in place of the old.
 fn retry_h2(mut self,u:url.Url,secure:Bool,key:Str,calls:List[http.Call],got:List[Res[http.Response,http.Err]])->List[Res[http.Response,http.Err]]!net{
@@ -863,6 +863,28 @@ mode:Atomic[Int]
 fn new_ctl()->http.Ctl{
 http.Ctl{conns:Atomic.new(0),mode:Atomic.new(0)}
 }
+// How long after the first GOAWAY of a shutdown the second goes at the latest, when the peer does not answer the PING that asks for a round trip.
+const NOTICE_NS:Int=1000000000
+// A mode that no flag of `Conn.with_stop` stops at (the modes are 0 to 2).
+const STOP_OFF:Int=1000000
+impl http.Ctl{
+// Waits until no connection is left or `until` (`task.sys_now`). Where threads run, a connection that began to wait just as the mode changed on another thread can have missed the wake: it is woken again every 50 ms.
+fn wait_ended(self,until:Int)!net!async{
+var again=task.sys_now()+50000000
+while self.conns.load()>0 and task.sys_now()<until{
+task.sleep(10)
+if task.sys_threads()>1 and task.sys_now()>=again{
+net.wake_all()
+again=task.sys_now()+50000000
+}
+}
+}
+// Changes the mode and wakes the tasks that wait for sockets, so that the connections that wait for their next request (or, at 2, for any bytes) look at it at once.
+fn set_mode(self,m:Int)!net{
+self.mode.store(m)
+net.wake_all()
+}
+}
 /// Listens on `host` (`""` for every interface) and `port` (0: any free port).
 pub fn listen(host:Str,port:Int)->Res[http.Server,http.Err]!net{
 ok(http.Server{l:net.listen(host,port)?,id:none,h2on:false,h2o:h2.options(),lim:http.limits(),ctl:http.new_ctl()})
@@ -911,20 +933,15 @@ self.lim
 pub fn connections(self)->Int{
 self.ctl.conns.load()
 }
-/// Stops the server gracefully, from another task than the one in `serve`: it stops accepting at once (a connection that arrives is answered with 503), a connection that is waiting for its next request is closed (HTTP/2: GOAWAY, its streams finish), and the request being answered is finished and its answer says `Connection: close`. It waits until no connection is left or `grace_ms` milliseconds have passed, then ends what is left (a connection waiting for bytes ends within a quarter of a second; a handler that is running is not interrupted), for at most two seconds more. `serve` returns when the last connection has ended, with the error of the listener that was closed. Several calls are the same as one.
+/// Stops the server gracefully, from another task than the one in `serve` (the one that waits for `proc.signals()`, say): it stops accepting at once (a connection that arrives is answered with 503), then tells the connections, and wakes the ones that wait, so none is polled and a thousand idle ones end at once: a connection that is waiting for its next request is closed; HTTP/2 gets a first GOAWAY (last stream 2^31-1, NO_ERROR) with a PING and, when the PING is back (a round trip: what the client sent before it saw the first GOAWAY has arrived, and is answered), the true last stream (RFC 9113 6.8); the request being answered is finished and its answer says `Connection: close`; a WebSocket that `ws.serve_http` took over (on HTTP/1.1 or a stream of HTTP/2) is sent the close frame 1001 by its next `recv`, which goes on reading until the peer's close frame. It waits until no connection is left or `grace_ms` milliseconds have passed, then ends what is left (a read that waits fails, `ws.Conn.recv` ends with `Closed`, a connection waiting for bytes ends at once; a handler that is running is not interrupted), for at most two seconds more. `serve` returns when the last connection has ended, with the error of the listener that was closed. Several calls are the same as one.
 pub fn shutdown(self,grace_ms:Int)!net!async{
-self.ctl.mode.store(1)
+self.ctl.set_mode(1)
 self.l.close()
 let until=task.sys_now()+grace_ms*1000000
-while self.ctl.conns.load()>0 and task.sys_now()<until{
-task.sleep(10)
-}
+self.ctl.wait_ended(until)
 if self.ctl.conns.load()>0{
-self.ctl.mode.store(2)
-let hard=task.sys_now()+2000000000
-while self.ctl.conns.load()>0 and task.sys_now()<hard{
-task.sleep(10)
-}
+self.ctl.set_mode(2)
+self.ctl.wait_ended(task.sys_now()+2000000000)
 }
 }
 /// Answers the requests of each connection, in a task per connection, until accepting a
@@ -1011,7 +1028,7 @@ http.Isolated{srv:self,budget:1000,traps:Atomic.new(0),seq:Atomic.new(0)}
 }
 // What a server stops accepting and answering: the first half of `shutdown`, which does not wait.
 fn drain_now(self)!net{
-self.ctl.mode.store(1)
+self.ctl.set_mode(1)
 self.l.close()
 }
 }
@@ -1157,8 +1174,14 @@ priv rest:Bytes
 priv version:Str
 priv line:Str
 priv tun:Opt[http.H2Tunnel]
+// The mode of the server that took the connection over (`none`: no server): above 0 the server is going away.
+priv stop:Opt[Atomic[Int]]
 }
 impl http.Upgraded{
+/// For `ws.take`: the flag that says the server is going away (1) or is done waiting (2), so that a WebSocket sends the close frame 1001 and ends.
+pub(pkg) fn going(self)->Opt[Atomic[Int]]{
+self.stop
+}
 /// The stream, when this is a request for a tunnel of an HTTP/2 connection (extended CONNECT, RFC 8441) that was granted: read and write that, and not the socket (which the connection's other streams use).
 pub fn tunnel(self)->Opt[http.H2Tunnel]{
 self.tun
@@ -1216,7 +1239,7 @@ if head_ms>0{
 r.by=task.sys_now()+head_ms*1000000
 }
 match http.request(mut r,http.peer_text(c)){
-ok((req,version,line))=>ok((req,http.Upgraded{st:r.c,rest:r.buf[r.pos..r.buf.len()],version:version,line:line,tun:none}))
+ok((req,version,line))=>ok((req,http.Upgraded{st:r.c,rest:r.buf[r.pos..r.buf.len()],version:version,line:line,tun:none,stop:none}))
 err(e)=>{
 match e{
 http.Err.Bad(why)=>{
@@ -1271,14 +1294,14 @@ if x.alpn.is_empty(){
 x.alpn=alpn
 }
 match tls.client(conn,host,x){
-ok(t)=>return ok(http.Upgraded{st:http.Stream{c:conn,t:some(t)},rest:Bytes.of([]),version:"",line:"",tun:none})
+ok(t)=>return ok(http.Upgraded{st:http.Stream{c:conn,t:some(t)},rest:Bytes.of([]),version:"",line:"",tun:none,stop:none})
 err(e)=>{
 conn.close()
 return err(http.Err.Tls(e))
 }
 }
 }
-ok(http.Upgraded{st:http.Stream{c:conn,t:none},rest:Bytes.of([]),version:"",line:"",tun:none})
+ok(http.Upgraded{st:http.Stream{c:conn,t:none},rest:Bytes.of([]),version:"",line:"",tun:none,stop:none})
 }
 // The requests of one connection, answered until the client closes it or asks to.
 fn serve_conn[e](c:net.Conn,id:Opt[tls.Identity],h2on:Bool,h2o:h2.Options,lim:http.Limits,ctl:http.Ctl,handler:|http.Request|->http.Response!e,takeover:|http.Request,http.Upgraded|->()!e,sh:Opt[|http.Request,http.Exchange|->()!e])!net!e{
@@ -1406,6 +1429,23 @@ none=>ok(self.c.write_bytes(data)?)
 fn write(mut self,text:Str)->Res[(),http.Err]!net{
 self.write_bytes(text.to_bytes())
 }
+// The same connection, a read that has to wait failing with `Timeout` once `flag` is at least `at` (`STOP_OFF`: never).
+fn with_stop(self,flag:Atomic[Int],at:Int)->http.Stream{
+let t=match self.t{
+some(x)=>some(x.with_stop(flag,at))
+none=>none
+}
+http.Stream{c:self.c.with_stop(flag,at),t:t}
+}
+// `read_bytes` that is cut when `flag` reaches `at` (a server going away: the tasks that wait are woken by `Ctl.set_mode`); the flag is off again afterwards, so the reads of a body and of a handler are not cut.
+fn read_bytes_stop(mut self,flag:Atomic[Int],at:Int)->Res[Bytes,http.Err]!net{
+var on=self.with_stop(flag,at)
+let got=on.read_bytes()
+let off=on.with_stop(flag,http.STOP_OFF)
+self.c=off.c
+self.t=off.t
+got
+}
 // The same connection, reads and writes failing with `Timeout` after `ms` milliseconds.
 fn with_timeout(self,ms:Int)->http.Stream{
 let t=match self.t{
@@ -1503,7 +1543,7 @@ let _=r.c.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: cl
 return ok(0)
 }
 r.c.write_bytes(http.encode(["HTTP/1.1 101 Switching Protocols\r\n"],resp.headers,Bytes.of([]),false,false))?
-takeover(req,http.Upgraded{st:r.c,rest:r.buf[r.pos..r.buf.len()],version:version,line:line,tun:none})
+takeover(req,http.Upgraded{st:r.c,rest:r.buf[r.pos..r.buf.len()],version:version,line:line,tun:none,stop:some(ctl.mode)})
 return ok(2)
 }
 let open=keep and version=="HTTP/1.1"and not http.says_close(req.headers)and not http.says_close(resp.headers)and ctl.mode.load()==0
@@ -2207,7 +2247,7 @@ limit:Int
 maxh:Int
 by:Int
 used:Int
-// A server's reader: the limits are `E_*` errors, reads wait in slices of a quarter of a second to see `stop` (the mode of the server, 2: end now), and `idle` is how long a read may wait for the next bytes (0: no limit).
+// A server's reader: the limits are `E_*` errors, a read that waits is cut when `stop` (the mode of the server, 2: end now) changes (`Ctl.set_mode` wakes it), and `idle` is how long a read may wait for the next bytes (0: no limit).
 strict:Bool
 idle:Int
 stop:Opt[Atomic[Int]]
@@ -2253,18 +2293,23 @@ return err(http.Err.Bad(http.E_STOP))
 none=>{}
 }
 first=false
-var wait=250
+// A wait that has the server's mode to look at is woken when it changes (`Ctl.set_mode`), so it lasts as long as its limit; without one it looks every quarter of a second.
+var wait=if self.stop.is_some(){0}else{250}
 if until>0{
 let left=(until-task.sys_now())/1000000
 if left<=0{
 return err(http.Err.Bad(if self.by>0{http.E_HEAD_TIME}else{http.E_BODY_TIME}))
 }
-if left<wait{
+if wait==0 or left<wait{
 wait=left
 }
 }
 self.c=self.c.with_timeout(wait)
-match self.c.read_bytes(){
+let got=match self.stop{
+some(a)=>self.c.read_bytes_stop(a,if waiting{1}else{2})
+none=>self.c.read_bytes()
+}
+match got{
 ok(more)=>{
 if more.is_empty(){
 return ok(false)
@@ -2776,11 +2821,18 @@ _=>{}
 }
 // Reads from the socket once and takes it in: what was written first, the events to the tunnels and, on a server, to `serve_event`. An error is the connection's (a read that timed out can be tried again).
 fn pump_in(mut self)->Res[(),http.Err]!net{
+self.pump_in_stop(none,0)
+}
+// `pump_in`, a read that has to wait cut when `flag` reaches `at` (`Timeout`).
+fn pump_in_stop(mut self,flag:Opt[Atomic[Int]],at:Int)->Res[(),http.Err]!net{
 self.flush()?
 if self.core.is_dead(){
 return err(http.Err.Net(net.Err.Reset))
 }
-let got=self.st.read_bytes()?
+let got=match flag{
+some(a)=>self.st.read_bytes_stop(a,at)?
+none=>self.st.read_bytes()?
+}
 if got.is_empty(){
 return err(http.Err.Net(net.Err.Reset))
 }
@@ -2817,8 +2869,15 @@ priv key:Str
 priv status:Int
 priv fields:List[(Str,Str)]
 priv sock:net.Conn
+// A server's flag (`with_stop`): a read of the tunnel that has to wait fails with `Timeout` once it is at least `stop_at`.
+priv stop:Opt[Atomic[Int]]
+priv stop_at:Int
 }
 impl http.H2Tunnel{
+// The tunnel whose reads that have to wait are cut once `flag` is at least `at` (the server is going away); a write is not.
+pub(pkg) fn with_stop(self,flag:Atomic[Int],at:Int)->http.H2Tunnel{
+http.H2Tunnel{cell:self.cell,sid:self.sid,solo:self.solo,key:self.key,status:self.status,fields:self.fields,sock:self.sock,stop:some(flag),stop_at:at}
+}
 fn lend(self)->Opt[http.H2Conn]{
 self.cell.modify(|v|(none,v))
 }
@@ -2926,7 +2985,7 @@ self.sock
 }
 /// The tunnel that closes the connection too when it ends (`finish`, `cancel`): for one whose connection nobody else uses.
 pub fn owning(self)->http.H2Tunnel{
-http.H2Tunnel{cell:self.cell,sid:self.sid,solo:true,key:self.key,status:self.status,fields:self.fields,sock:self.sock}
+http.H2Tunnel{cell:self.cell,sid:self.sid,solo:true,key:self.key,status:self.status,fields:self.fields,sock:self.sock,stop:self.stop,stop_at:self.stop_at}
 }
 /// The next bytes the peer sent on the stream, waiting for them; empty once the peer ended its side, reset the stream or the connection is gone. A timeout (`set_timeout`) fails with `Net(Timeout)` and what came is kept. The connection's other streams go on meanwhile (a client's answers are kept for `send_all`); a server's requests wait: `read_with` answers them.
 pub fn read(self)->Res[Bytes,http.Err]!net{
@@ -2962,7 +3021,7 @@ self.give(hc)
 return ok(Bytes.of([]))
 }
 }
-match hc.pump_in(){
+match hc.pump_in_stop(self.stop,self.stop_at){
 ok(_)=>{}
 err(e)=>{
 if not http.timed_out(e){
@@ -3483,7 +3542,11 @@ var served=0
 var input=first
 var live=true
 var last=task.sys_now()
+// The shutdown, RFC 9113 6.8: `draining` once the first GOAWAY (last stream 2^31-1, which takes nothing away) and a PING went out at `noticed`; `final` once the true last stream was said, after the PING came back (a round trip: a request the peer sent before it saw the first one has arrived) or after a second.
 var draining=false
+var noticed=0
+var ponged=false
+var final=false
 while live{
 while not hc.ready.is_empty(){
 let r=hc.ready.remove(0)
@@ -3497,7 +3560,7 @@ some(f)=>{
 // While the handler runs the connection's reads wait as long as the idle time (not the quarter of a second of the loop): a pause of the peer is not an error for `read` or `write`, a stall of the idle time is.
 hc.st=hc.st.with_timeout(lim.idle_ms)
 let cell=Shared.new(some(hc))
-let tun=http.H2Tunnel{cell:cell,sid:r.id,solo:false,key:"",status:0,fields:[],sock:stream.c}
+let tun=http.H2Tunnel{cell:cell,sid:r.id,solo:false,key:"",status:0,fields:[],sock:stream.c,stop:none,stop_at:0}
 let x=http.Exchange{h1:Shared.new(none),tun:some(tun),st:Atomic.new(0),got:Atomic.new(0),cap:Atomic.new(lim.max_body),why:Atomic.new(0),head_only:r.req.method=="HEAD"}
 f(r.req,x)
 match cell.modify(|v|(none,v)){
@@ -3538,8 +3601,8 @@ let resp=handler(r.req)
 if r.tunnel and resp.status==101{
 http.h2_grant(mut hc.core,r.id,resp)
 let cell=Shared.new(some(hc))
-let tun=http.H2Tunnel{cell:cell,sid:r.id,solo:false,key:"",status:200,fields:[],sock:stream.c}
-takeover(r.req,http.Upgraded{st:stream,rest:Bytes.of([]),version:"HTTP/2",line:"",tun:some(tun)})
+let tun=http.H2Tunnel{cell:cell,sid:r.id,solo:false,key:"",status:200,fields:[],sock:stream.c,stop:none,stop_at:0}
+takeover(r.req,http.Upgraded{st:stream,rest:Bytes.of([]),version:"HTTP/2",line:"",tun:some(tun),stop:some(ctl.mode)})
 match cell.modify(|v|(none,v)){
 some(h)=>{
 hc=h
@@ -3584,15 +3647,38 @@ if ctl.mode.load()==2{
 break
 }
 if ctl.mode.load()>0 and not draining{
-// The server is going away: no new stream, those that are open finish.
+// The server is going away: the peer is told so and is asked a PING, requests it has sent meanwhile are still answered; no new stream is taken after the second GOAWAY, those that are open finish.
 draining=true
-hc.core.goaway(0,"")
+noticed=task.sys_now()
+hc.core.goaway_notice()
+hc.core.ping(Bytes.of([]))
+continue
 }
-if draining and hc.ready.is_empty()and hc.open.is_empty()and hc.core.open_streams()==0 and not hc.core.has_pending(){
+if draining and not final and(ponged or task.sys_now()-noticed>http.NOTICE_NS){
+final=true
+hc.core.goaway(0,"")
+continue
+}
+if final and hc.ready.is_empty()and hc.open.is_empty()and hc.core.open_streams()==0 and not hc.core.has_pending(){
 break
 }
 if input.is_empty(){
-match hc.st.read_bytes(){
+// The read waits as long as the idle time (or the second GOAWAY) allows and is woken when the server's mode changes.
+var wait=0
+if lim.idle_ms>0{
+wait=lim.idle_ms-(task.sys_now()-last)/1000000
+if wait<1{
+wait=1
+}
+}
+if draining and not final{
+let w=(http.NOTICE_NS-(task.sys_now()-noticed))/1000000
+if wait==0 or w<wait{
+wait=if w<1{1}else{w}
+}
+}
+hc.st=hc.st.with_timeout(wait)
+match hc.st.read_bytes_stop(ctl.mode,if draining{2}else{1}){
 ok(b)=>{
 if b.is_empty(){
 break
@@ -3617,6 +3703,12 @@ hc.core.tick(task.sys_now()/1000000)
 match hc.core.feed(b){
 ok(evs)=>{
 for ev in evs{
+match ev{
+h2.Event.Pong(_)=>{
+ponged=true
+}
+_=>{}
+}
 if not hc.tun_event(ev){
 hc.serve_event(ev)
 }

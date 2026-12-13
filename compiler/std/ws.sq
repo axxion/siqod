@@ -484,7 +484,11 @@ priv svc:Opt[|http.Request|->http.Response!net]
 // A connection that `split` cut in two: what the halves share, and the transport of TLS as one half of it.
 priv link:Opt[ws.Link]
 priv th:Opt[tls.Half]
+// A connection that an `http.Server` took over (`take`): the mode of the server, 1 once it is going away (`Server.shutdown`): `recv` then sends the close frame 1001 and goes on reading until the peer's close; 2 once the grace is over: `recv` ends the connection.
+priv going:Opt[Atomic[Int]]
 }
+// A mode of the server that no flag stops at.
+const STOP_OFF:Int=1000000
 // What the two halves of a split connection share: `closing` and `over` go from 0 to 1 and never back (a close frame went out, from either half; the connection is over); `wl` is the write lock (0 free, 1 held), taken for a whole message so that frames of two messages never mix.
 struct Link{
 closing:Atomic[Int]
@@ -516,7 +520,7 @@ _=>ws.Err.Net(net.Err.Reset)
 }
 }
 fn new_conn(c:net.Conn,t:Opt[tls.Conn],server:Bool,o:ws.Options)->ws.Conn{
-ws.Conn{c:c,t:t,buf:Bytes.of([]),pos:0,server:server,asm:ws.assembler(o.max_size),max:o.max_size,fragment:o.fragment,limit:o.timeout,sent_close:false,dead:false,sub:"",target:"",headers:[],h:none,svc:none,link:none,th:none}
+ws.Conn{c:c,t:t,buf:Bytes.of([]),pos:0,server:server,asm:ws.assembler(o.max_size),max:o.max_size,fragment:o.fragment,limit:o.timeout,sent_close:false,dead:false,sub:"",target:"",headers:[],h:none,svc:none,link:none,th:none,going:none}
 }
 impl ws.Conn{
 /// The subprotocol that was agreed (`""`: none).
@@ -677,7 +681,12 @@ err(e)=>err(ws.from_tls(e))
 none=>{}
 }
 match self.h{
-some(h)=>{
+some(h0)=>{
+// A server's connection that is going away cuts the wait for bytes (see `going`).
+let h=match self.going{
+some(a)=>h0.with_stop(a,if self.closing(){2}else{1})
+none=>h0
+}
 let got=match self.svc{
 some(f)=>h.read_with(f)
 none=>h.read()
@@ -689,6 +698,36 @@ err(e)=>err(ws.from_stream(e))
 }
 none=>{}
 }
+match self.going{
+some(a)=>{
+// A read that has to wait ends when the server begins to go away (to give up, after our close frame).
+let at=if self.closing(){2}else{1}
+self.c=self.c.with_stop(a,at)
+match self.t{
+some(t)=>{
+self.t=some(t.with_stop(a,at))
+}
+none=>{}
+}
+}
+none=>{}
+}
+let off=self.read_plain()
+match self.going{
+some(a)=>{
+self.c=self.c.with_stop(a,ws.STOP_OFF)
+match self.t{
+some(t)=>{
+self.t=some(t.with_stop(a,ws.STOP_OFF))
+}
+none=>{}
+}
+}
+none=>{}
+}
+off
+}
+fn read_plain(mut self)->Res[Bytes,ws.Err]!net{
 match self.t{
 some(t)=>{
 var x=t
@@ -808,6 +847,21 @@ loop{
 if self.over(){
 return err(ws.Err.Closed)
 }
+match self.going{
+some(a)=>{
+let m=a.load()
+if m>=1 and not self.closing(){
+// The server is going away: 1001, and the peer's answer is waited for (the grace of the server ends the wait).
+let _w=self.write_frame(true,8,Bytes.of([3,233]))
+self.mark_close()
+}
+if m>=2{
+self.finish()
+return err(ws.Err.Closed)
+}
+}
+none=>{}
+}
 // After a close frame of ours (the writer's), the peer's answer is waited for at most 5 s when there is no other limit.
 if self.limit==0 and self.link.is_some()and self.closing(){
 self.set_limit(5000)
@@ -829,6 +883,13 @@ self.finish()
 return err(ws.Err.Closed)
 }
 err(e)=>{
+let woken=match e{
+ws.Err.Net(net.Err.Timeout)=>self.drain_flagged()
+_=>false
+}
+if woken{
+continue
+}
 return match e{
 ws.Err.Protocol(_)=>self.fail(e)
 ws.Err.TooBig=>self.fail(e)
@@ -856,6 +917,16 @@ err(e)
 }
 }
 }
+}
+}
+// Whether the server's mode asks `recv` to look again: it is going away and no close frame went out, or it is done waiting.
+fn drain_flagged(self)->Bool{
+match self.going{
+some(a)=>{
+let at=if self.closing(){2}else{1}
+a.load()>=at
+}
+none=>false
 }
 }
 fn answer(mut self,m:ws.Msg)->Res[ws.Msg,ws.Err]!net{
@@ -1588,6 +1659,7 @@ var w=ws.new_conn(up.conn(),up.tls(),true,o)
 // A stream of an HTTP/2 connection: its bytes are the stream's.
 w.h=up.tunnel()
 w.buf=up.pending()
+w.going=up.going()
 w.sub=ws.pick(req,o)
 w.target=if req.query==""{req.path}else{"{req.path}?{req.query}"}
 w.headers=req.headers

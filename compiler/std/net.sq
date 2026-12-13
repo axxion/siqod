@@ -55,6 +55,9 @@ priv fd:Int
 priv limit:Int
 /// What `read_line` has read past the last line (shared by the copies of the connection).
 priv rest:Shared[Bytes]
+/// A server's flag (`with_stop`): a read that has to wait fails with `Timeout` once the flag is at least `stop_at`, and does not wait.
+priv stop:Opt[Atomic[Int]]
+priv stop_at:Int
 }
 /// A listening TCP socket.
 pub struct Listener{
@@ -104,7 +107,7 @@ let made=-1000-(f.conns.len()-2)
 net.sys_share(waiters)
 net.put(own f)
 net.wake(waiters)
-return ok(net.Conn{fd:made,limit:0,rest:Shared.new(Bytes.of([]))})
+return ok(net.Conn{fd:made,limit:0,rest:Shared.new(Bytes.of([])),stop:none,stop_at:0})
 }
 }
 net.put(own f)
@@ -113,7 +116,7 @@ return err(net.Err.NotFound(host))
 f.conns.push(net.pipe(found))
 let made=-1000-(f.conns.len()-1)
 net.put(own f)
-return ok(net.Conn{fd:made,limit:0,rest:Shared.new(Bytes.of([]))})
+return ok(net.Conn{fd:made,limit:0,rest:Shared.new(Bytes.of([])),stop:none,stop_at:0})
 }
 net.connect_addrs(host,net.resolve(host)?,port,ms)
 }
@@ -162,7 +165,7 @@ last=net.Err.Timeout
 let status=net.sys_connected(fd)
 if status==0{
 net.nodelay(fd,true)
-return ok(net.Conn{fd:fd,limit:0,rest:Shared.new(Bytes.of([]))})
+return ok(net.Conn{fd:fd,limit:0,rest:Shared.new(Bytes.of([])),stop:none,stop_at:0})
 }
 net.sys_close(fd)
 last=net.failure(status,host)
@@ -264,7 +267,7 @@ loop{
 let fd=net.sys_accept(self.fd)
 if fd>=0{
 net.nodelay(fd,true)
-return ok(net.Conn{fd:fd,limit:0,rest:Shared.new(Bytes.of([]))})
+return ok(net.Conn{fd:fd,limit:0,rest:Shared.new(Bytes.of([])),stop:none,stop_at:0})
 }
 if fd!=-1{
 return err(net.failure(fd,""))
@@ -286,7 +289,18 @@ impl net.Conn{
 /// The connection, a read or a write failing with `Timeout` after waiting `ms` milliseconds
 /// (0: no limit).
 pub fn with_timeout(self,ms:Int)->net.Conn{
-net.Conn{fd:self.fd,limit:ms,rest:self.rest}
+net.Conn{fd:self.fd,limit:ms,rest:self.rest,stop:self.stop,stop_at:self.stop_at}
+}
+/// For the library (`std.http`, `std.ws`): the connection whose reads that have to wait (no byte has arrived) fail with `Timeout` as soon as `flag` is at least `at`, and at once when it is that already. A server uses it to be told that it is going away without looking every quarter of a second: whoever sets the flag calls `net.wake_all` after, which wakes the tasks that wait for sockets (they look at the flag and fail the read; a task that is not waiting looks the next time it has to). The time limit of `with_timeout` is kept.
+pub(pkg) fn with_stop(self,flag:Atomic[Int],at:Int)->net.Conn{
+net.Conn{fd:self.fd,limit:self.limit,rest:self.rest,stop:some(flag),stop_at:at}
+}
+// Whether the flag of `with_stop` is up.
+fn stopped(self)->Bool{
+match self.stop{
+some(a)=>a.load()>=self.stop_at
+none=>false
+}
 }
 /// For the library (`std.ws` and `std.tls`, whose two halves of a split connection take turns in writing): lets the other tasks run until the socket can be written (a task that is blocked in a write is waiting for exactly that) or until the time `until` of `task.sys_now` (0: none); `Timeout` once it has passed.
 pub(pkg) fn pause_write(self,until:Int)->Res[(),net.Err]!net{
@@ -334,7 +348,7 @@ ok(())
 /// The bytes that arrived next, as they are (`read` gives text); empty once the peer has closed its side.
 pub fn read_bytes(self)->Res[Bytes,net.Err]!net{
 if self.fd<=-1000{
-return net.fake_read(self.fd,net.deadline(self.limit))
+return net.fake_read(self.fd,net.deadline(self.limit),self.stop,self.stop_at)
 }
 let until=net.deadline(self.limit)
 loop{
@@ -344,6 +358,9 @@ return ok(data)
 }
 if n!=-1{
 return err(net.failure(n,""))
+}
+if self.stopped(){
+return err(net.Err.Timeout)
 }
 net.wait(self.fd,false,until)?
 }
@@ -692,7 +709,7 @@ net.wake(waiters)
 }
 // What the connection reads next. A route's: the answer to what was written, once; then the end. The end of a pair: what the other
 // end wrote (up to 16000 bytes), waiting for some until `until` (`Timeout`; 0: no limit); the end once the other end closed its side.
-fn fake_read(fd:Int,until:Int)->Res[Bytes,net.Err]!net{
+fn fake_read(fd:Int,until:Int,stop:Opt[Atomic[Int]],stop_at:Int)->Res[Bytes,net.Err]!net{
 if net.sys_fake()==0{
 return ok(Bytes.of([]))
 }
@@ -725,6 +742,15 @@ return ok(Bytes.of([]))
 if until>0 and task.sys_now()>=until{
 net.put(own f)
 return err(net.Err.Timeout)
+}
+match stop{
+some(a)=>{
+if a.load()>=stop_at{
+net.put(own f)
+return err(net.Err.Timeout)
+}
+}
+none=>{}
 }
 let me=task.sys_task_id()
 p.waiters.push(me)
@@ -761,6 +787,30 @@ net.sys_share(out)
 net.put(own f)
 return ok(out)
 }
+}
+/// For the library: wakes every task of the program that waits for a socket or on a network for tests (the reads and accepts look again and
+/// wait as before unless their flag, `Conn.with_stop`, says to stop). A server that sets such a flag calls it right after. A thread that
+/// registers its wait just as this runs can miss the wake: the caller that waits for the effect (`Server.shutdown`) calls it again.
+pub(pkg) fn wake_all()!net{
+task.sys_wake_sockets()
+if net.sys_fake()==0{
+return
+}
+let f=net.taken()
+var waiters:List[Int]=[]
+for p in f.conns{
+for t in p.waiters{
+waiters.push(t)
+}
+}
+for l in f.lis{
+for t in l.waiters{
+waiters.push(t)
+}
+}
+net.sys_share(waiters)
+net.put(own f)
+net.wake(waiters)
 }
 // Tasks that wait on something of the network for tests are made ready (one that is not parked is left alone).
 fn wake(waiters:List[Int]){
@@ -830,7 +880,7 @@ let s=l.backlog[0]
 l.backlog=l.backlog.drop(1)
 f.lis[k]=l
 net.put(own f)
-return ok(net.Conn{fd:-1000-s,limit:0,rest:Shared.new(Bytes.of([]))})
+return ok(net.Conn{fd:-1000-s,limit:0,rest:Shared.new(Bytes.of([])),stop:none,stop_at:0})
 }
 if not l.open{
 net.put(own f)
@@ -1642,4 +1692,55 @@ let m6=Bytes.of([28,30,31,64,0,0,0,0]+six+[0,0,0,0])
 assert net.addr_of(l6)==net.Addr{host:"100::1",port:8000}
 assert net.addr_of(m6)==net.Addr{host:"100::1",port:8000}
 assert net.addr_of(w6)==net.Addr{host:"100::1%2",port:8000}
+}
+
+/// The connections that a group of tasks opens, closed together: `let g=net.group()`, `let c=g.hold(net.connect(host,port)?)` in a task, and `with g { ... }`
+/// (or `g.close_all()`) closes what is left when the block ends. A task that is cancelled (`Handle.cancel`, `task.scope_fail_fast`, `task.with_deadline`) does not
+/// close what it holds (its frame is released, `defer` does not run: `docs/performance.md`, 9.272), so a connection that the group holds is closed
+/// when the group is, whatever happened to the task. A handle is closed once: close a held connection with `g.close(c)` (or leave it to the group), not
+/// with `c.close()`, or the group closes a number that may be another socket's by then. Copies of a group are the same group.
+pub struct Group{
+priv conns:Shared[List[net.Conn]]
+}
+/// A new group with no connection.
+pub fn group()->net.Group{
+net.Group{conns:Shared.new([])}
+}
+impl net.Group{
+/// Adds the connection to the group and gives it back.
+pub fn hold(self,c:net.Conn)->net.Conn{
+self.conns.lock(|mut v|v.push(c))
+c
+}
+/// The connections the group holds now.
+pub fn len(self)->Int{
+self.conns.read(|v|v.len())
+}
+/// Closes `c` and takes it out of the group (nothing is closed twice); a connection that is not in the group is closed all the same.
+pub fn close(self,c:net.Conn)!net{
+self.conns.lock(|mut v|{
+var keep:List[net.Conn]=[]
+for x in v{
+if x.fd!=c.fd{
+keep.push(x)
+}
+}
+v=keep
+})
+c.close()
+}
+/// Closes every connection of the group, the last owned first; the group is empty after.
+pub fn close_all(self)!net{
+let todo=self.conns.modify(|v|([],v))
+var i=todo.len()
+while i>0{
+i-=1
+todo[i].close()
+}
+}
+}
+impl Scope for net.Group{
+fn exit(mut self)!net{
+self.close_all()
+}
 }

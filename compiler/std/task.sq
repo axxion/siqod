@@ -47,6 +47,111 @@ let result=body(s)
 task.sys_close_scope(s.id)
 result
 }
+/// What `with_deadline` answers when the time was up before `f` ended: the milliseconds that were given.
+@derive(Eq,Show)
+pub struct TimedOut{
+pub ms:Int
+}
+/// Runs `f` and waits for its result at most `ms` milliseconds, by the clock the scheduler uses (the virtual one under `siq test --sim`, where
+/// the deadline falls at exactly the time given: only `task.sleep` is made late by the seed): `ok(result)`, or `err(TimedOut{ms})` once the time is
+/// up, when `f` is cancelled where it waits (its frame is released and the tasks it started are cancelled, as with `Handle.cancel`; what it
+/// holds is dropped, not closed: a socket it owns stays open unless a `defer` or `with` of its own closes it, see `Handle.cancel`). `f` runs in
+/// a task of its own, so what it captures must be `Send`. A trap in `f` ends the program, as in any task. Only a wait is a place where the time
+/// can end `f`: a body that computes and never waits runs to its end first and the answer is `ok` (the timer cannot fire on the one thread that
+/// runs it; with `SIQ_THREADS` above 1, or `task.pool(n)`, the timer's task runs on another thread, but `f` is still cancelled at its next
+/// wait, not in the middle of a step). `ms` of 0 or less: `err` at the first wait of `f`.
+pub fn with_deadline[T:Send,e](ms:Int,f:||->T!e)->Res[T,task.TimedOut]!e!async{
+let until=task.sys_now()+ms*1000000
+task.scope(|s|{
+let work=s.spawn(f)
+let id=work.id
+// The clock task waits for the time and cancels the work; the work that ends first has the clock cancelled (a task that waits only for its timer: no scan of the
+// program's tasks, so the cost of a deadline does not grow with the number of tasks the program has made).
+let clock=s.spawn(||{
+task.sys_wait_until(until)
+task.sys_suspend()
+task.sys_cancel(id)
+})
+match task.sys_join_opt[T](id){
+some(v)=>{
+task.sys_cancel_sleeper(clock.id)
+ok(v)
+}
+none=>err(task.TimedOut{ms:ms})
+}
+})
+}
+/// The scope of `scope_fail_fast`: tasks that answer with a `Res`. The first `err` among them is kept, and every other task of the scope is cancelled at
+/// once (a task that is started after that is cancelled as it starts).
+pub struct FailScope[E]{
+priv s:task.Scope
+priv errs:Shared[List[E]]
+priv ids:Shared[List[Int]]
+}
+/// A task started by `FailScope.spawn`.
+pub struct FailHandle[U]{
+priv id:Int
+}
+/// Like `task.scope`, but for tasks that fail with a value: the body gets a `FailScope`, and when a task started with its `spawn` answers `err(x)` the other
+/// tasks of the scope are cancelled (where they wait: see `Handle.cancel`) and the scope answers `err(x)`, the first failure, once every task has ended;
+/// with no failure it answers `ok` of the body's result. `task.scope` keeps its meaning (it waits for every task). A trap is not a failure: it ends
+/// the program in every task (`siq topic tasks`), so a trap cancels nothing. The body's own waits are not cancelled: a body that waits for what a
+/// cancelled task would have sent (a channel) waits for ever, so it joins handles (`FailHandle.join` answers `none` for a task that was cancelled) and
+/// asks `failed()` rather than waiting for a message. Works on every target.
+pub fn scope_fail_fast[T,E:Send,e](body:|task.FailScope[E]|->T!e)->Res[T,E]!e!async{
+let errs:Shared[List[E]]=Shared.new([])
+let ids:Shared[List[Int]]=Shared.new([])
+let out=task.scope(|s|{
+body(task.FailScope{s:s,errs:errs,ids:ids})
+})
+let found=errs.get()
+if found.is_empty(){
+ok(out)
+}else{
+err(found[0])
+}
+}
+impl[E:Send]task.FailScope[E]{
+/// Starts `f` as a task of the scope. `err(x)` ends it as the failure of the scope (when it is the first): the other tasks are cancelled. The task is
+/// cancelled at once when the scope has failed already.
+pub fn spawn[U:Send,e](self,f:||->Res[U,E]!e)->task.FailHandle[U]!e!async{
+let errs=self.errs
+let ids=self.ids
+let h=self.s.spawn(||{
+match f(){
+ok(v)=>some(v)
+err(x)=>{
+errs.lock(|mut v|v.push(x))
+let mine=task.sys_task_id()
+for id in ids.get(){
+if id!=mine{
+task.sys_cancel(id)
+}
+}
+none
+}
+}
+})
+ids.lock(|mut v|v.push(h.id))
+if not errs.read(|v|v.is_empty()){
+task.sys_cancel(h.id)
+}
+task.FailHandle{id:h.id}
+}
+/// Whether a task of the scope has failed.
+pub fn failed(self)->Bool{
+not self.errs.read(|v|v.is_empty())
+}
+}
+impl[U]task.FailHandle[U]{
+/// Waits for the task: its result, or `none` when it answered `err` or was cancelled because another task failed (or the scope was cancelled).
+pub fn join(self)->Opt[U]!async{
+match task.sys_join_opt[Opt[U]](self.id){
+some(r)=>r
+none=>none
+}
+}
+}
 impl task.Scope{
 /// How many tasks of this scope have failed so far (only a scope of `task.supervise` or one inside a task of it has any).
 pub fn failures(self)->Int{
@@ -84,7 +189,10 @@ task.sys_try_join(self.id)
 }
 /// Stops the task where it waits: its frame is released (what it holds with it), the tasks it started in the
 /// scopes it opened are cancelled too, and whoever joins it fails. A task cancelling itself ends at its next
-/// wait. Nothing happens to a task that is done.
+/// wait. Nothing happens to a task that is done. What the task owned is released, not closed: a socket, a listener or a file it opened stays open
+/// (as it does when a task ends without closing, and `defer` and `with` do not run on a cancel), so a task that may be cancelled has what it opens
+/// held by something that closes it afterwards: `net.group()` (`with g { ... }`), or the caller that opened it. Only a wait is a place where a task
+/// is stopped: one that computes and never waits runs on (`SIQ_THREADS` above 1 lets another task's timer fire meanwhile).
 pub fn cancel(self){
 task.sys_cancel(self.id)
 }
@@ -1677,6 +1785,31 @@ st.ready.push(t)
 }
 task.sys_put(own st)
 }
+/// Makes ready every task that waits for a socket (read or write), in the order they began to wait, and drops their timers: `std.net` calls
+/// this (`net.wake_all`) when a server changes its mode, so that the connections that wait for their next bytes look at the mode at once
+/// instead of every quarter of a second. A task that is woken without its socket being ready looks again and waits as before (every wait on a
+/// socket is a loop), keeping the time it was given.
+pub fn sys_wake_sockets(){
+var st=task.sys_state()
+if st.io.is_empty(){
+task.sys_put(own st)
+return
+}
+var found:List[(Int,Int)]=[]
+for i in 0..st.io.len(){
+found.push((st.iseq[i],st.io[i]))
+}
+found=found.sort_by(|x|x.0)
+for(_n,t)in found{
+task.sys_io_del(mut st,t)
+task.sys_timer_del(mut st,t)
+st.waiting[t]=false
+if not st.active[t]{
+st.ready.push(t)
+}
+}
+task.sys_put(own st)
+}
 /// The id of the running task (`sys_park` and `sys_unpark` name tasks by it).
 pub fn sys_task_id()->Int{
 let st=task.sys_state()
@@ -1942,6 +2075,39 @@ if failed{
 task.sys_rethrow(task.sys_take_trap(id))
 }
 return task.sys_unbox(w)
+}
+let me=task.sys_me(st)
+st.next[me]=st.joiners[id]
+st.joiners[id]=me
+st.waiting[me]=true
+task.sys_put(own st)
+task.sys_block()
+}
+}
+/// `sys_join`, except that a task that was cancelled gives `none` (and is joined) where `sys_join` fails the program.
+fn sys_join_opt[T](id:Int)->Opt[T]!async{
+loop{
+var st=task.sys_state()
+if st.done[id]{
+if st.joined[id]{
+task.sys_put(own st)
+task.sys_fail("a task was joined twice")
+return none
+}
+if st.cancelled[id]{
+st.joined[id]=true
+task.sys_put(own st)
+return none
+}
+st.joined[id]=true
+let failed=st.failed[id]
+let w=st.result[id]
+st.result[id]=0
+task.sys_put(own st)
+if failed{
+task.sys_rethrow(task.sys_take_trap(id))
+}
+return some(task.sys_unbox(w))
 }
 let me=task.sys_me(st)
 st.next[me]=st.joiners[id]
@@ -2228,6 +2394,38 @@ while t>=0{
 st=task.sys_cancel_task(own st,t)
 t=st.sibling[t]
 }
+task.sys_put(own st)
+task.sys_notify()
+}
+/// Cancels task `id` that waits only for a time (a clock task of `with_deadline`: it holds no scope and no list but the ready queue and the heap of timers),
+/// without the scans of every channel, task and scope that `sys_cancel` makes: its cost does not grow with the number of tasks the program has made.
+fn sys_cancel_sleeper(id:Int){
+var st=task.sys_state()
+if id==0 or st.done[id]or st.cancelled[id]or st.active[id]{
+task.sys_put(own st)
+return
+}
+st.cancelled[id]=true
+if st.head<st.ready.len(){
+var rest:List[Int]=[]
+for i in st.head..st.ready.len(){
+if st.ready[i]!=id{
+rest.push(st.ready[i])
+}
+}
+st.ready=rest
+st.head=0
+}
+task.sys_io_del(mut st,id)
+task.sys_timer_del(mut st,id)
+st.waiting[id]=false
+let w=st.frame[id]
+st.frame[id]=0
+if w!=0{
+let drop=st.drop[id]
+drop(w,task.Turn.Step)
+}
+st=task.sys_finish(own st,id,false)
 task.sys_put(own st)
 task.sys_notify()
 }

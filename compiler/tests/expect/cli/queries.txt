@@ -8664,6 +8664,37 @@ pub where:Str
 /// or `update_owned` (a change in place) still ends the program; one in the other `Shared` methods leaves the value as it was.
 pub fn supervise[T,e](body:|task.Scope|->T!e)->T!e!async
 
+/// What `with_deadline` answers when the time was up before `f` ended: the milliseconds that were given.
+@derive(Eq,Show)
+pub struct TimedOut{
+pub ms:Int
+}
+
+/// Runs `f` and waits for its result at most `ms` milliseconds, by the clock the scheduler uses (the virtual one under `siq test --sim`, where
+/// the deadline falls at exactly the time given: only `task.sleep` is made late by the seed): `ok(result)`, or `err(TimedOut{ms})` once the time is
+/// up, when `f` is cancelled where it waits (its frame is released and the tasks it started are cancelled, as with `Handle.cancel`; what it
+/// holds is dropped, not closed: a socket it owns stays open unless a `defer` or `with` of its own closes it, see `Handle.cancel`). `f` runs in
+/// a task of its own, so what it captures must be `Send`. A trap in `f` ends the program, as in any task. Only a wait is a place where the time
+/// can end `f`: a body that computes and never waits runs to its end first and the answer is `ok` (the timer cannot fire on the one thread that
+/// runs it; with `SIQ_THREADS` above 1, or `task.pool(n)`, the timer's task runs on another thread, but `f` is still cancelled at its next
+/// wait, not in the middle of a step). `ms` of 0 or less: `err` at the first wait of `f`.
+pub fn with_deadline[T:Send,e](ms:Int,f:||->T!e)->Res[T,task.TimedOut]!e!async
+
+/// The scope of `scope_fail_fast`: tasks that answer with a `Res`. The first `err` among them is kept, and every other task of the scope is cancelled at
+/// once (a task that is started after that is cancelled as it starts).
+pub struct FailScope[E]
+
+/// A task started by `FailScope.spawn`.
+pub struct FailHandle[U]
+
+/// Like `task.scope`, but for tasks that fail with a value: the body gets a `FailScope`, and when a task started with its `spawn` answers `err(x)` the other
+/// tasks of the scope are cancelled (where they wait: see `Handle.cancel`) and the scope answers `err(x)`, the first failure, once every task has ended;
+/// with no failure it answers `ok` of the body's result. `task.scope` keeps its meaning (it waits for every task). A trap is not a failure: it ends
+/// the program in every task (`siq topic tasks`), so a trap cancels nothing. The body's own waits are not cancelled: a body that waits for what a
+/// cancelled task would have sent (a channel) waits for ever, so it joins handles (`FailHandle.join` answers `none` for a task that was cancelled) and
+/// asks `failed()` rather than waiting for a message. Works on every target.
+pub fn scope_fail_fast[T,E:Send,e](body:|task.FailScope[E]|->T!e)->Res[T,E]!e!async
+
 /// A new channel.
 pub fn channel[T:Send]()->task.Channel[T]
 
@@ -8785,6 +8816,12 @@ pub fn sys_wait_socket(fd:Int,write:Bool,until:Int)
 /// when it closes a socket, so that a task blocked in `accept` or `read` on it looks again (and finds it closed)
 /// instead of waiting for ever.
 pub fn sys_wake_socket(fd:Int)
+
+/// Makes ready every task that waits for a socket (read or write), in the order they began to wait, and drops their timers: `std.net` calls
+/// this (`net.wake_all`) when a server changes its mode, so that the connections that wait for their next bytes look at the mode at once
+/// instead of every quarter of a second. A task that is woken without its socket being ready looks again and waits as before (every wait on a
+/// socket is a loop), keeping the time it was given.
+pub fn sys_wake_sockets()
 
 /// The id of the running task (`sys_park` and `sys_unpark` name tasks by it).
 pub fn sys_task_id()->Int
@@ -8916,7 +8953,10 @@ impl[T]task.Handle[T] {
     pub fn try_join(self)->Res[T,task.Trap]!async
     /// Stops the task where it waits: its frame is released (what it holds with it), the tasks it started in the
     /// scopes it opened are cancelled too, and whoever joins it fails. A task cancelling itself ends at its next
-    /// wait. Nothing happens to a task that is done.
+    /// wait. Nothing happens to a task that is done. What the task owned is released, not closed: a socket, a listener or a file it opened stays open
+    /// (as it does when a task ends without closing, and `defer` and `with` do not run on a cancel), so a task that may be cancelled has what it opens
+    /// held by something that closes it afterwards: `net.group()` (`with g { ... }`), or the caller that opened it. Only a wait is a place where a task
+    /// is stopped: one that computes and never waits runs on (`SIQ_THREADS` above 1 lets another task's timer fire meanwhile).
     pub fn cancel(self)
     /// The result of a task that is done (`none` while it runs), without waiting: for the host loop of
     /// `sys_drive`, which cannot wait. Fails like `join` when the task failed or was cancelled; the result is
@@ -8934,6 +8974,19 @@ impl[T]task.Channel[T] {
     pub fn post(self,value:T)
     /// No more values will be sent.
     pub fn close(self)
+}
+
+impl[E:Send]task.FailScope[E] {
+    /// Starts `f` as a task of the scope. `err(x)` ends it as the failure of the scope (when it is the first): the other tasks are cancelled. The task is
+    /// cancelled at once when the scope has failed already.
+    pub fn spawn[U:Send,e](self,f:||->Res[U,E]!e)->task.FailHandle[U]!e!async
+    /// Whether a task of the scope has failed.
+    pub fn failed(self)->Bool
+}
+
+impl[U]task.FailHandle[U] {
+    /// Waits for the task: its result, or `none` when it answered `err` or was cancelled because another task failed (or the scope was cancelled).
+    pub fn join(self)->Opt[U]!async
 }
 
 impl[T]task.Thread[T] {

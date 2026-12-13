@@ -1,0 +1,260 @@
+// 9.272, `task.scope_fail_fast` and `task.with_deadline`, in `test` blocks over `net.fake`, under `siq test` and under `--sim` with 100 seeds (the order of the tasks,
+// the clock, and the faults of connecting). What holds for every seed: a task that fails cancels its siblings and, with the connections they held owned by a
+// `net.Group`, no connection stays open (the peer of each reads the end at once); the first failure in time is the one given; a deadline falls at the virtual time
+// given, to the millisecond, and a result that comes first is the answer.
+use std.net
+use std.sim
+use std.task
+use std.time
+// `n` connections between this program's clients and servers: (clients, servers). A seed may refuse or time out a connect; the pairs that were made are returned.
+fn pairs(l:net.Listener,port:Int,n:Int)->(List[net.Conn],List[net.Conn])!net{
+    var clients:List[net.Conn]=[]
+    var servers:List[net.Conn]=[]
+    for _i in 0..n{
+        match net.connect("127.0.0.1",port){
+            ok(c)=>{
+                match l.with_timeout(50).accept(){
+                    ok(s)=>{
+                        clients.push(c)
+                        servers.push(s)
+                    }
+                    err(_)=>c.close()
+                }
+            }
+            err(_)=>{}
+        }
+    }
+    (clients,servers)
+}
+// A peer whose server end was closed reads the end at once (after what was sent); one whose end is open waits (a timeout).
+fn ended(c:net.Conn)->Bool!net{
+    var left=8
+    while left>0{
+        left-=1
+        match c.with_timeout(5).read(){
+            ok(t)=>{
+                if t==""{
+                    return true
+                }
+            }
+            err(_)=>return false
+        }
+    }
+    false
+}
+test "a task that fails cancels its siblings and the group leaves no connection open"{
+    with net=net.fake([]){
+        let l=net.listen("127.0.0.1",0).unwrap()
+        let port=l.port()
+        let(clients,servers)=pairs(l,port,6)
+        let g=net.group()
+        let last=servers.len()-1
+        let r=with g{
+            task.scope_fail_fast(|s|{
+                var i=0
+                for sc in servers{
+                    let owned=g.hold(sc)
+                    let k=i
+                    let _h=s.spawn(||{
+                        if k==last{
+                            task.sleep(20)
+                            err("child {k} failed")
+                        }else{
+                            // Waits for a byte that never comes; cancelled where it waits.
+                            let _r=owned.read()
+                            ok(k)
+                        }
+                    })
+                    i+=1
+                }
+                task.sleep(200)
+                s.failed()
+            })
+        }
+        if servers.len()>1{
+            assert(r.is_err())
+        }
+        assert(g.len()==0)
+        for c in clients{
+            assert(ended(c))
+        }
+        l.close()
+    }
+}
+test "no failure: the results come, and the group closes what is left"{
+    with net=net.fake([]){
+        let l=net.listen("127.0.0.1",0).unwrap()
+        let port=l.port()
+        let(clients,servers)=pairs(l,port,4)
+        let g=net.group()
+        let r=with g{
+            task.scope_fail_fast(|s|{
+                var hs:List[task.FailHandle[Int]]=[]
+                var i=0
+                for sc in servers{
+                    let owned=g.hold(sc)
+                    let k=i
+                    hs.push(s.spawn(||{
+                        task.sleep(5*(k+1))
+                        let _w=owned.write("x")
+                        let ok_:Res[Int,Str]=ok(k*10)
+                        ok_
+                    }))
+                    i+=1
+                }
+                var sum=0
+                for h in hs{
+                    sum+=h.join().unwrap_or(0)
+                }
+                sum
+            })
+        }
+        match r{
+            ok(sum)=>assert(sum==10*(servers.len()*(servers.len()-1)/2))
+            err(_)=>assert(false)
+        }
+        // Under the simulation a write may be lost with its link, and a partitioned link gives no end: the peers are asked in a run with no faults.
+        if not sim.active(){
+            for c in clients{
+                assert(ended(c))
+            }
+        }
+    }
+}
+test "the first failure in time is the one the scope gives"{
+    let r=task.scope_fail_fast(|s|{
+        let _a=s.spawn(||{
+            task.sleep(80)
+            let x:Res[Int,Str]=err("late")
+            x
+        })
+        let _b=s.spawn(||{
+            task.sleep(20)
+            let x:Res[Int,Str]=err("early")
+            x
+        })
+        let c=s.spawn(||{
+            task.sleep(10000)
+            let x:Res[Int,Str]=ok(1)
+            x
+        })
+        // Joins answer `none` for a task that was cancelled: the body goes on, and does not wait for ever.
+        assert(c.join().is_none())
+        0
+    })
+    assert(r==err("early"))
+}
+test "a task started after the failure is cancelled as it starts"{
+    let r=task.scope_fail_fast(|s|{
+        let _a=s.spawn(||{
+            let x:Res[Int,Str]=err("first")
+            x
+        })
+        task.sleep(10)
+        assert(s.failed())
+        let late=s.spawn(||{
+            task.sleep(50)
+            let x:Res[Int,Str]=ok(2)
+            x
+        })
+        assert(late.join().is_none())
+        1
+    })
+    assert(r==err("first"))
+}
+test "a deadline falls at the virtual time given"{
+    let t0=time.now()
+    let r=task.with_deadline(100,||{
+        task.sleep(1000)
+        1
+    })
+    let ms=time.elapsed(t0).millis()
+    assert(r==err(task.TimedOut{ms:100}))
+    if sim.active(){
+        // The clock of the simulation moves only to the next time, and the deadline is not made late by the seed as a sleep is.
+        assert(ms==100)
+    }else{
+        assert(ms>=100 and ms<400)
+    }
+}
+test "a result that comes before the deadline is the answer"{
+    let r=task.with_deadline(500,||{
+        task.sleep(10)
+        7
+    })
+    assert(r==ok(7))
+    let q=task.with_deadline(500,||5)
+    assert(q==ok(5))
+}
+test "a deadline cancels a read, and the caller closes what it opened"{
+    with net=net.fake([]){
+        let l=net.listen("127.0.0.1",0).unwrap()
+        let port=l.port()
+        let(clients,servers)=pairs(l,port,3)
+        if servers.len()>0{
+            let sc=servers[0]
+            let r=task.with_deadline(60,||{
+                // Waits for bytes that never come.
+                sc.read().is_ok()
+            })
+            assert(r==err(task.TimedOut{ms:60}))
+            // The task was cancelled, not the connection: it is open until the caller closes it.
+            assert(not ended(clients[0]))
+            sc.close()
+            assert(ended(clients[0]))
+        }
+    }
+}
+test "deadlines nest, the inner one first"{
+    let r=task.with_deadline(300,||{
+        let inner=task.with_deadline(50,||{
+            task.sleep(1000)
+            1
+        })
+        match inner{
+            ok(_)=>0
+            err(e)=>e.ms
+        }
+    })
+    assert(r==ok(50))
+    let s=task.with_deadline(40,||{
+        let inner=task.with_deadline(5000,||{
+            task.sleep(1000)
+            1
+        })
+        match inner{
+            ok(_)=>0
+            err(_)=>1
+        }
+    })
+    assert(s==err(task.TimedOut{ms:40}))
+}
+test "a group closes a connection once, and what is left when it ends"{
+    with net=net.fake([]){
+        let l=net.listen("127.0.0.1",0).unwrap()
+        let port=l.port()
+        let(clients,servers)=pairs(l,port,3)
+        let g=net.group()
+        for sc in servers{
+            let _c=g.hold(sc)
+        }
+        assert(g.len()==servers.len())
+        if servers.len()>1{
+            g.close(servers[0])
+            assert(g.len()==servers.len()-1)
+            if not sim.active(){
+                assert(ended(clients[0]))
+                assert(not ended(clients[1]))
+            }
+        }
+        with g{
+            assert(g.len()==servers.len()-1 or servers.len()<2)
+        }
+        assert(g.len()==0)
+        if not sim.active(){
+            for c in clients{
+                assert(ended(c))
+            }
+        }
+    }
+}
