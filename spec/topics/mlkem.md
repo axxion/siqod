@@ -1,6 +1,6 @@
 # Topic: mlkem
 
-`std.mlkem` (`use std.mlkem`): ML-KEM of FIPS 203 (ML-KEM-512, -768, -1024), the post-quantum key encapsulation, and the SHA-3 functions under it, in Siqod only. A key encapsulation mechanism has no "send my key, you send yours": the receiver makes a key pair and sends the encapsulation key `ek`; the sender runs `encaps(ek)`, which gives a 32-byte shared secret and a ciphertext `ct`, and sends `ct`; the receiver runs `decaps(dk, ct)` and gets the same 32 bytes. Use it next to a classical exchange (a hybrid), never alone, until you have a reason; derive the keys you use from the secret with HKDF (`std.crypto`), never use it as a key unmixed in a protocol you invented.
+`std.mlkem` (`use std.mlkem`): ML-KEM of FIPS 203 (ML-KEM-512, -768, -1024), the post-quantum key encapsulation, on the SHA-3 functions of `std.sha3`, in Siqod only. A key encapsulation mechanism has no "send my key, you send yours": the receiver makes a key pair and sends the encapsulation key `ek`; the sender runs `encaps(ek)`, which gives a 32-byte shared secret and a ciphertext `ct`, and sends `ct`; the receiver runs `decaps(dk, ct)` and gets the same 32 bytes. Use it next to a classical exchange (a hybrid), never alone, until you have a reason; derive the keys you use from the secret with HKDF (`std.crypto`), never use it as a key unmixed in a protocol you invented.
 
 ```siqod run
 use std.mlkem
@@ -42,7 +42,7 @@ decaps(dk, ct)->Res[Bytes, Err]         the set comes from the size of dk
 check_ek(ek)->Res[Param, Err]  check_dk(dk)->Res[Param, Err]  param_for_ek(ek) param_for_dk(dk)->Opt[Param]
 KeyPair { ek, dk }   Encapsulated { secret, ct }   (no Show and no Eq: a key is not printed or compared by accident)
 Err: SeedLength EkLength EkModulus DkLength DkHash CtLength        (Show, Eq)
-sha3_256(b) sha3_512(b) shake128(b, n) shake256(b, n)              FIPS 202
+sha3_256(b) sha3_512(b) shake128(b, n) shake256(b, n)              forwards to std.sha3 (`siq topic sha3`)
 ntt inv_ntt mul_ntt compress decompress reduce byte_encode byte_decode sample_ntt sample_cbd   the algorithms of FIPS 203 section 4, for tests
 ```
 
