@@ -31,6 +31,7 @@ fn lint(dir:Str,file:Str)->Str!proc{
 }
 ```
 
+- A `main` that returns an `Int` ends the program with it as the status (modulo 256: `-1` is 255; the same on the interpreter, native and wasm), one that returns a `Res` with status 1 on `err`; `proc.exit(n)` ends it at once.
 - `proc.command(program)` makes a `proc.Command`; the methods return the changed command, nothing runs until `.output()` or `.status()`. `proc.output(program, args)` is `proc.command(program).args(args).output()`.
 - Methods: `arg(a)`, `args(list)`, `env(name, value)` (a later call for a name replaces the earlier), `env_clear()` (only the variables set with `env`), `cwd(dir)`, `stdin(bytes)`, `timeout(ms)`, `max_output(bytes)`, `merge_stderr()`.
 - `output() -> Res[proc.Output, proc.Err] !proc`. `proc.Output { status, signal, stdout: Bytes, stderr: Bytes, truncated }`: `status` is the exit status (a program killed by a signal: 128 plus the signal, which `signal` also holds; Windows: always 0 there). Output is bytes: `stdout.text()` is `none` when it is not UTF-8; a Windows tool prints `\r\n`.

@@ -73,6 +73,11 @@ REWORDED = [
     ("int() parse_int() -> Opt[Int]", "siqod.llms.md: the same block, `int() (0 for no number)`"),
     ("List: len is_empty push pop", "core.md keeps every name of the lists; `parse_int` in the Str line says it reads a sign and not spaces"),
     ("Modules need no `use` (`json.parse(s)`", "core.md: the modules, then the calls that return a `Res`"),
+    # 9.530, 9.531, 9.543 (run 2 and demo run 1: the same lines with what the compiler now does).
+    ("`for x in list`, `for i in 0..n` (excludes `n`)", "siqod.llms.md: the same bullet with the walks over a `Set` and a `Map` in key order (9.530)"),
+    ("a `main` returning a `Res` ends with status 1 on `err`", "siqod.llms.md: the same row, a `main` may return an `Int` (the status) too (9.531)"),
+    ("`d.iso()` (`siq api std.x`)", "core.md: the same list; `siq api std.x` stays in the Library line (9.543)"),
+    ("List[T]: with_capacity(n)", "siqod.llms.md: the same block with `abs()  bits()` added to the `Float` line (9.543)"),
     ("`fs env time math json task net http regex csv date cli log url base64 hash compress crypto tls png template`)", "core.md: the same list of modules, after a colon"),
     ("Library (more: `siq api std.x`, `siq topic collections|text`):", "core.md: the same line, then a note that a method call keeps its `()`"),
 ]

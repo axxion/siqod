@@ -18,6 +18,8 @@ sys.path.insert(0, HERE)
 def main():
     import sheet_census
     sheet_census.selftest()
+    import visible_first
+    visible_first.selftest()
     scratch = tempfile.mkdtemp(prefix="siqeval-selftest-", dir=os.environ.get("EVAL_SCRATCH") or None)
     try:
         priv = os.path.join(scratch, "private")

@@ -70,7 +70,7 @@ none
 ```
 
 - Everything is an expression; the last expression of a block is its value.
-- `for x in list`, `for i in 0..n` (excludes `n`), `for i in 0..=n`, `while cond { }`, `loop { }`, `break`, `continue`, `return`.
+- `for x in list` (a `Set`, or `for (k, v) in map`: key order), `for i in 0..n` (excludes `n`), `for i in 0..=n`, `while cond { }`, `loop { }`, `break`, `continue`, `return`.
 - `if a { } else if b { } else { }`. Logic is `and`, `or`, `not`. Comparisons do not chain: `a < b and b < c`.
 - A struct literal in the head of `if`/`while`/`for`/`match` needs parentheses.
 
@@ -199,8 +199,6 @@ ok(lines[0])
 
 ## Effects
 
-A function lists its effects after its return type: `fn f() -> Int !io !panic`.
-
 | Effect | Needed for |
 |---|---|
 | `!stdio` | `print`, `io.read_line` |
@@ -270,7 +268,7 @@ Set[T]:   Set.new()  len()  contains(x)  insert(x) -> Bool  remove(x) -> Bool  t
 Opt[T]:   unwrap()  expect(why)  unwrap_or(x)  unwrap_or_default()  is_some()  is_none()  ok_or(e)  map(f)  map_or(d, f)  and_then(f)  unwrap_or_else(f)  filter(f)
 Res[T,E]: unwrap()  expect(why)  unwrap_or(x)  unwrap_err()  is_ok()  is_err()  ok() -> Opt[T]  err()  map(f)  map_or(d, f)  map_err(f)  and_then(f)  unwrap_or_else(f)
 numbers:  x.to[T]()   Int: abs()  min(b)  max(b)  pow(e)  gcd(b)  digits() -> List[Int]  radix(base) -> Str  bin()  hex()
-          Float: fixed(n) -> Str  floor()  ceil()  round()  ln()  exp()  powf(y)
+          Float: abs()  bits()  fixed(n) -> Str  floor()  ceil()  round()  ln()  exp()  powf(y)
 ```
 
 Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `abs(n)`. A `Set` or `Map` may have tuple keys (grids): `seen.insert((y, x))`.
@@ -281,7 +279,7 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `abs(n)`. A
 | Module | Members |
 |---|---|
 | `std.io` | `print(text)`, `eprint(text)`, `write(text)`, `read_line() -> Opt[Str]`, `read_all()`, `lines()`; `!stdio` |
-| `std.proc` | `exit(code)`; a `main` returning a `Res` ends with status 1 on `err` |
+| `std.proc` | `exit(code)`; a `main` may return an `Int` (the status) or a `Res` (status 1 on `err`) |
 | `std.env` | `args() -> List[Str]`, `get(name) -> Opt[Str]` |
 | `std.fs` | `read_text`, `write_text`, `append_text`, `read_bytes`, `write_bytes`, `remove`, `create_dir`, `list_dir` (all `Res[_, fs.Err]`), `exists(path) -> Bool`; `rename`, `copy`, `metadata`, `fs.Err`, `env.data_dir(app)`: `siq topic files` |
 | `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (`!time`); `time.Duration.from_secs(n)`, `d.millis()` |

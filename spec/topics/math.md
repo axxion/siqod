@@ -27,7 +27,7 @@ print(math.pow(2, 10))
 ```
 consts      PI E TAU            inf() nan() is_nan(x) is_finite(x)   radians(d) degrees(r)
 functions   sin cos tan asin acos atan atan2(y,x) exp log powf(x,y) cbrt sqrt floor ceil round trunc fract
-Int         min max clamp abs pow(base,exp) gcd      Float: abs_float(x)
+Int         min max clamp abs pow(base,exp) gcd      Float: x.abs() abs_float(x) (`abs(x)`: `Int` only) x.bits() -> Int
 as methods  x.sin() cos() tan() asin() acos() atan() y.atan2(x) exp() ln() powf(y) sqrt() cbrt() fract() floor() ...
 ```
 

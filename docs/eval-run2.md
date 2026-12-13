@@ -224,6 +224,14 @@ Findings:
 
 The `test` line stays (13 programs of the repository use it; 0 of 120). Net -40 tokens (-2.4 percent); the effect on first-try is not measured and no model call was made. Estimate, from the figures of the run only: the prompt is 82 percent of the cost over Python and the sheet is 1,656 of 2,432 prompt tokens, so this edit lowers the tokens to green by about 40 (1.3 percent of 3,192); the ratio to Python moves from 2.43 to about 2.40. A cut that matters needs the census of a second run, the shortening of the full reference's examples, or a smaller sheet for tasks that never use a struct (0 of 120 here).
 
+## The visible examples and the first check (item 9.452, part b; no model call)
+
+The unit rules let the agent run the visible examples itself before it spends a check, and four of the six slip failures of run 2 already failed a visible example. The harness does not see the agent's own runs, but it records the first check of each unit with `visible_pass` and `visible_total`, so a first check that fails a visible example is a check the agent could have saved: `eval/visible_first.py` (a test in `eval/selftest.py`; run with `python -I eval/visible_first.py ATTEMPTS.jsonl ...`) prints, per language, the first checks, those that passed, the compile errors, the checks that failed a visible example and those that failed hidden cases only. The count of the fourth column is the number of first tries that running the examples would have caught (a lower bound: a hidden case can fail for the same reason). The complete logs of run 2 are not in the repository, so the table is filled from the logs of the next run; the registered figure stays the one of this analysis (4 of the 6 slip failures).
+
+| language | first checks | passed | compile error | failed a visible example | failed hidden cases only |
+|---|---|---|---|---|---|
+| (the next run) | | | | | |
+
 ## Open items opened by this analysis (in `docs/tasks.md`)
 
 9.448 else-if on the sheet and the unclosed-delimiter diagnostics; 9.449 `mut` parameter wording and the E0405 note; 9.450 `let s=xs.sort()`; 9.451 Rust-prior names and silent gaps (`div_euclid`, `rem_euclid`, `and or not`,

@@ -84,7 +84,7 @@ abs() sign() is_zero() is_neg() is_even() cmp(o) -> Order
 ```
 shl(n)  shr(n)              n >= 0; shr rounds down (-5 >> 1 is -3), as the shift of an Int
 bit_and(o) bit_or(o) bit_xor(o) bit_not()     two's complement with endless sign bits: -1 is all ones, bit_not = -x - 1
-bit(i) -> Bool   bits() length of |x|   trailing_zeros()   count_ones()    (the last three of |x|)
+bit(i) -> Bool   bits() length of |x| in bits   trailing_zeros() zero bits below the lowest 1   count_ones()    (the last three of |x|)
 ```
 
 (`and`, `or`, `not` are keywords, so the methods are `bit_and`, `bit_or`, `bit_not`.)
