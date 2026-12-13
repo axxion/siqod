@@ -403,9 +403,13 @@ fn siq_test_runs_the_dns_stub_resolver_against_a_loopback_server() {
     let dir = common::scratch("shipped-dns-stub");
     write_file(&dir, "dns_stub.sq", &lf(include_str!("shipped/dns_stub.sq")));
     let o = common::siq_in(&dir, &["test", "dns_stub.sq"]);
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     assert!(untimed(&o.stdout).trim_end().ends_with("6 passed, 0 failed"), "{}", o.stdout);
+    // The test with real sockets is marked `@sim(off)` (9.528): under `--sim` it is skipped, not run and not passed.
+    let o = common::siq_in(&dir, &["test", "dns_stub.sq", "--sim", "--sim-runs", "2", "--filter", "asked again over TCP"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("skip  dns_stub.sq \"a reply cut short is asked again over TCP\"") && o.stdout.contains("0 passed, 0 failed, 1 skipped"), "{}", o.stdout);
 }
 
 /// 5.12e: sockets are not on `--target wasm` (E0218), also for UDP; a program that only simulates builds.

@@ -1,6 +1,6 @@
 # Topic: deterministic simulation (`siq test --sim`)
 
-`siq test --sim` runs each `test` block many times in a world that one number, the seed, decides: which task runs next, how long a wait takes, what the clock says, which write fails, which packet is lost. A failing run prints its seed, and `--seed N` runs it again bit for bit. It finds the bug that shows once in a thousand real runs (a race, a retry that is missing, an order nobody thought of) in one run of the test suite, and gives it back as a seed.
+`siq test --sim` runs each `test` block many times in a world that one number, the seed, decides: which task runs next, how long a wait takes, what the clock says, which write fails, which packet is lost. A failing run prints its seed, and `--seed N` runs it again bit for bit. It finds the bug that shows once in a thousand real runs (a race, a missing retry, an order nobody thought of) in one run of the suite, as a seed.
 
 ```siqod run
 use std.sim
@@ -18,7 +18,7 @@ false
 false
 ```
 
-Outside `--sim` the program is not simulated: `sim.active()` is false, `sim.pick(n)` is 0 and `sim.chance(n)` is false, so code may ask without a flag of its own.
+Outside `--sim`: `sim.active()` is false, `sim.pick(n)` is 0 and `sim.chance(n)` is false, so code may ask without a flag of its own.
 
 ## What the seed decides
 
@@ -46,7 +46,7 @@ siq test --sim --seed 20 --trace run.txt   # the decisions of the run, one entry
 siq test --sim --keep-fs out            # the memory file system of a failing seed as real files in out/seed-20 (--keep-all: every seed)
 ```
 
-A test passes when it passes with every seed (`ok  f.sq "name" (100 seeds, 27010 us, trace 3fa9c1d27be04e55)`); the first seed that fails ends it:
+A test passes when every seed passes (`ok  f.sq "name" (100 seeds, 27010 us, trace 3fa9c1d27be04e55)`); the first failing seed ends it:
 
 ```
 FAIL  race.sq "one worker gets the job (look, then write)": assertion failed: race(claim).len() == 1
@@ -56,17 +56,18 @@ FAIL  race.sq "one worker gets the job (look, then write)": assertion failed: ra
   simulated with seed 20: run it again with `siq test --sim --seed 20` (generator 2, trace 3fa9c1d27be04e55)
 ```
 
-`--json` adds `"sim": N` (seeds run), `"seed": S` (the failing one) and `"hash"`. A seed is a number from 0 to 2^63-1 and all its bits count.
+`--json` adds `"sim"` (seeds run), `"seed"` (the failing one), `"hash"`. A seed is a number from 0 to 2^63-1 and all its bits count.
 
-**The trace hash.** Every decision of a run (each draw with its bound and answer, each clock read, each virtual sleep, each call that went to the host with its answer) goes into a 64-bit FNV hash, printed on every line of a simulated test (the one of the seed given or failing; for a sweep, of all seeds). The same seed gives the same hash. `--verify` runs each seed a second time in a second interpreter and compares the hashes and the printed text; a difference names the first entry that differs and both of its values, and means something outside the seed (a real clock, a real random source, a file or a socket, a state that outlives the test) decided part of the run. The generator has a version (printed with the hash); a seed names the same run only under the same version, within one build of `siq`. Nothing promises a seed across versions of the compiler: keep a failure as a test of its own. Put the seed in the test as a regression when the bug is fixed: `siq test --sim --seed 20` in the build script, or the shape of the failure as a plain test. A run under a seed starts from nothing (clock at zero, the generator from the seed, a new scheduler): the same seed gives the same run with any other test, `--filter` or order; it does not depend on the machine.
+**The trace hash.** Every decision of a run (each draw with its bound and answer, each clock read, each virtual sleep, each call that went to the host with its answer) goes into a 64-bit FNV hash, printed on every line of a simulated test (the one of the seed given or failing; for a sweep, of all seeds). The same seed gives the same hash. `--verify` runs each seed a second time in a second interpreter and compares the hashes and the printed text; a difference names the first entry that differs and both of its values, and means something outside the seed (a real clock or random source, a file, a socket, a state that outlives the test) decided part of the run. The generator has a version (printed with the hash). A seed means the same run only within one build of `siq`: when the bug is fixed keep the failure as a test of its own (or `--seed 20` in the build script). A run starts from nothing (clock at zero, the generator from the seed, a new scheduler): the same seed gives the same run with any other test, `--filter` or order, on any machine.
 
-The example `examples/sim/race.sq`: two workers claim a job (look, wait for the store, write); `siq test` passes, `siq test --sim` finds the seed on which both write, and the version that checks and writes in one step passes every seed. A file written and read back without a retry fails on a seed too.
+`examples/sim/race.sq`: two workers claim a job (look, wait, write); `siq test` passes, `--sim` finds the seed on which both write, and checking and writing in one step passes every seed. A file written and read back without a retry fails on a seed too.
 
 ## Rules
 
 - Only `test` blocks are simulated. `prop` and `fuzz` blocks run once as before (they have their own seeds).
+- **Per test: `@sim(once)`, `@sim(clean)`, `@sim(off)`** before a `test` (`once, clean` combine; `off` stands alone). `once`: one seed (1, or `--seed N`) for a deterministic test (a golden hash, one signature) that 100 seeds only repeat; the line says `(1 seed (@sim(once)), ...)`. `clean`: no faults (`sim.faults()` is false, `sim.chance` never true: `fs.memory()`, `with_faults` and `net.fake` never fail; `power_cut` is asked for and still follows the seed; the scheduler, clock and latency too), for a test of a strict order. `off`: not run under `--sim`, shown as `skip`, counted as `N skipped` (`"skipped":true` in JSON), never as passed: for a real socket or file. Plain `siq test` runs all. Not `if sim.active() { return }`: it tests nothing.
 - `--sim` runs on the interpreter, on one thread (`--jobs` and `SIQ_THREADS` change nothing; `par_map`, `par_filter`, `par_reduce` and `task.pool` run their parts on it in the seed's order), and does not go with `--changed` or `--coverage`. Programs built natively or for wasm are never simulated: `sim.active()` is false there.
-- A test must not depend on what the seed leaves open: an assertion of the exact order of tasks that nothing orders is a bug the simulation will find, as is a retry loop that gives up after one try.
+- A test must not depend on what the seed leaves open: an exact order of tasks that nothing orders is a bug the simulation finds, as is a retry loop that gives up after one try.
 - Not simulated: real threads of a built program (`SIQ_THREADS`), `std.http` over real sockets, `proc`, `env`, UDP between tasks, clock skew between nodes (the first four end the test unless allowed, see above); `siq test --sim` natively.
 
 See also: `siq topic testing` (`test`, `prop`, `with fs = ...`), `siq topic tasks` (tasks, channels, `select`), `siq topic net`.

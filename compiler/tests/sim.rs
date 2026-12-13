@@ -475,3 +475,86 @@ fn the_http_pool_keeps_its_cap_and_no_idempotent_request_fails_on_a_dead_kept_co
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     assert!(o.stdout.contains("(8 seeds"), "{}", o.stdout);
 }
+
+#[test]
+fn a_test_says_how_the_simulation_treats_it() {
+    // 9.528: `@sim(once)` runs one seed and the report says so, `@sim(clean)` has no faults, `@sim(off)` is listed as skipped (not as
+    // passed) and `siq test` without `--sim` runs all of them.
+    let dir = trace_dir();
+    let o = sim(&dir, "control.sq", &[]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("\"every seed\" (100 seeds,"), "{}", o.stdout);
+    assert!(o.stdout.contains("\"one seed is enough\" (1 seed (@sim(once)),"), "{}", o.stdout);
+    assert!(o.stdout.contains("\"one seed and no faults\" (1 seed (@sim(once, clean)),"), "{}", o.stdout);
+    assert!(o.stdout.contains("\"no fault in a clean test\" (100 seeds (@sim(clean)),"), "{}", o.stdout);
+    assert!(o.stdout.contains("\"faults are on without the mark\" (100 seeds,"), "{}", o.stdout);
+    assert!(o.stdout.contains("skip  control.sq \"a real socket\" (`@sim(off)`: not run under --sim)"), "{}", o.stdout);
+    assert!(o.stdout.contains("9 passed, 0 failed, 1 skipped (`@sim(off)`)"), "{}", o.stdout);
+    // `--seed` names the seed of a `once` test; `--verify` agrees with the clean world.
+    let o = sim(&dir, "control.sq", &["--seed", "7", "--verify"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("\"one seed is enough\" (1 seed (@sim(once)),"), "{}", o.stdout);
+    assert!(o.stdout.contains("\"every seed\" (1 seeds,"), "{}", o.stdout);
+    // JSON: a skipped test is `skipped`, a marked one says its mode.
+    let o = sim(&dir, "control.sq", &["--json"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("\"test\":\"a real socket\",\"ok\":true,\"skipped\":true,\"mode\":\"off\""), "{}", o.stdout);
+    assert!(o.stdout.contains("\"mode\":\"once\"") && o.stdout.contains("\"mode\":\"once, clean\"") && o.stdout.contains("\"mode\":\"clean\""), "{}", o.stdout);
+    assert!(o.stdout.contains("\"passed\":9,\"failed\":0,\"skipped\":1"), "{}", o.stdout);
+    // Without `--sim` every test runs, the marked ones too.
+    let o = siq_in(&dir, &["test", "control.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("10 passed, 0 failed") && !o.stdout.contains("skip"), "{}", o.stdout);
+    // A strict conversation over `net.fake` passes every seed when it is `clean`, and fails on some seed without the mark.
+    let o = sim(&dir, "control.sq", &["--filter", "strict conversation"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    for name in ["a strict conversation without the mark", "handle calls without the mark"] {
+        let o = sim(&dir, "control_faults.sq", &["--filter", name]);
+        assert_eq!(o.status, 1, "{name}: {}{}", o.stdout, o.stderr);
+        assert!(o.stdout.contains("simulated with seed "), "{}", o.stdout);
+    }
+    // The marks work in a module of a package that is not the main one.
+    let work = common::scratch("sim-modes");
+    for f in ["siq.toml", "src/main.sq", "src/other.sq"] {
+        std::fs::create_dir_all(work.join(f).parent().unwrap()).unwrap();
+        std::fs::copy(dir.join("pkg").join(f), work.join(f)).unwrap();
+    }
+    let o = siq_in(&work, &["test", "--sim"]);
+    let _ = std::fs::remove_dir_all(&work);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("\"once in a module\" (1 seed (@sim(once)),"), "{}", o.stdout);
+    assert!(o.stdout.contains("skip  src/other.sq \"off in a module\""), "{}", o.stdout);
+    assert!(o.stdout.contains("2 passed, 0 failed, 1 skipped"), "{}", o.stdout);
+    // The same real socket without the mark is refused, as before.
+    let o = sim(&dir, "control_real.sq", &[]);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("simulated test touched the real net"), "{}", o.stdout);
+}
+
+/// `sim.active()`, `sim.faults()`, `sim.chance` and `sim.pick(-1)` outside `--sim`: on the interpreter, natively and on wasm they are
+/// false, true, false and 0 (a program is never simulated there).
+#[test]
+fn the_questions_of_the_simulation_have_the_same_answers_without_it() {
+    let src = "use std.sim\nfn main() {\n    print(\"{sim.active()} {sim.faults()} {sim.chance(2)} {sim.pick(-1)} {sim.pick(0)} {sim.pick(5)}\")\n}\n";
+    let want = "false true false 0 0 0\n";
+    let dir = common::scratch("sim-plain");
+    std::fs::write(dir.join("plain.sq"), src).unwrap();
+    let o = siq_in(&dir, &["run", "plain.sq"]);
+    assert_eq!((o.status, o.stdout.replace("\r\n", "\n")), (0, want.to_string()), "{}", o.stderr);
+    if cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos"))) {
+        let exe = dir.join(if cfg!(windows) { "plain.exe" } else { "plain" });
+        let b = siq_in(&dir, &["build", "plain.sq", "-o", &exe.to_string_lossy()]);
+        assert_eq!(b.status, 0, "{}", b.stderr);
+        let ran = std::process::Command::new(&exe).output().unwrap();
+        assert_eq!(common::text(&ran.stdout).replace("\r\n", "\n"), want);
+    }
+    let module = dir.join("plain.wasm");
+    let b = siq_in(&dir, &["build", "plain.sq", "--target", "wasm", "-o", &module.to_string_lossy()]);
+    assert_eq!(b.status, 0, "{}", b.stderr);
+    if std::process::Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let script = root().join("compiler/tests/wasm_node.mjs");
+        let ran = std::process::Command::new("node").arg("--no-warnings").arg(script).arg(&module).output().unwrap();
+        assert_eq!(common::text(&ran.stdout).replace("\r\n", "\n"), want);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
