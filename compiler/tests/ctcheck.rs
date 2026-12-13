@@ -71,3 +71,44 @@ fn a_seed_that_is_not_in_the_program_is_said() {
     let (lines, _) = run("mutants.sq", &["--only-seeds", "--seed", "no_such_function:0"]);
     assert!(lines.iter().any(|l| l.starts_with("note: seed no_such_function:0")), "{}", lines.join("\n"));
 }
+
+/// 9.443: the elliptic-curve code is checked as the rest is, not just listed. Each mutant puts back a leak that the code had (a branch for a mask in `reduce`, a checked sum in
+/// `Mont.add`, a division in `Mont.sub`, a ladder that adds when the scalar's bit is set, a nonce range test that is not declassified) into a copy of the library, and the
+/// check on that copy must report it in the function that has it.
+#[test]
+fn the_leaks_of_the_elliptic_curve_code_are_reported() {
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let t = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy(&e.path(), &t);
+            } else {
+                std::fs::copy(e.path(), &t).unwrap();
+            }
+        }
+    }
+    let dir = common::scratch("ctec");
+    copy(&common::root().join("compiler/std"), &dir);
+    let crypto = std::fs::read_to_string(dir.join("crypto.sq")).unwrap().replace("\r\n", "\n");
+    let prog = common::root().join("compiler/tests/ct/primitives.sq");
+    let mutants: [(&str, &str, &str); 5] = [
+        ("out[j]=(t[j]&keep)|(d[j]&~keep)", "out[j]=if keep!=0{t[j]}else{d[j]}", "crypto.reduce "),
+        ("let x=a[j].wrap_add(b[j]).wrap_add(c)\ns[j]=", "let x=a[j]+b[j]+c\ns[j]=", "crypto.Mont.add "),
+        ("let back=c>>63", "let back=c/(1<<63)", "crypto.Mont.sub "),
+        (
+            "let bit=(k[i/30]>>(i%30))&1\ncrypto.point_swap(mut r0,mut r1,bit)",
+            "let bit=(k[i/30]>>(i%30))&1\nif bit==1{\nr1=self.add(r1,a)\n}\ncrypto.point_swap(mut r0,mut r1,bit)",
+            "crypto.Group.times ",
+        ),
+        ("if crypto.nonce_ok(k,q.n){", "if not crypto.nat_zero(k)and crypto.nat_less(k,q.n){", "crypto.ecdsa_sign "),
+    ];
+    for (from, to, func) in mutants {
+        assert_eq!(crypto.matches(from).count(), 1, "the mutant `{from}` does not apply: the code changed");
+        std::fs::write(dir.join("crypto.sq"), crypto.replace(from, to)).unwrap();
+        let o = common::siq_in(&common::root(), &["selfcheck-ct", &prog.to_string_lossy(), "--std", &dir.to_string_lossy()]);
+        assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        assert!(o.stdout.lines().any(|l| l.starts_with(func)), "the leak `{to}` was not reported in {func}:\n{}", o.stdout);
+    }
+}

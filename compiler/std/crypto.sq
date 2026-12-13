@@ -5,7 +5,9 @@
 //
 // What is constant time. Secret data is handled in constant time (no branch and no memory index depends on a key or a
 // message) in the hashes, HMAC, HKDF, BLAKE2b, PBKDF2, X25519, Ed25519 (the public key and the signature: a ladder of masked swaps;
-// the verification is on public data and is not), ChaCha20-Poly1305, AES (bit planes with the S-box as a
+// the verification is on public data and is not), ECDSA signing, ECDH and the public key of P-256 and P-384 (a ladder of masked swaps over the complete formulas,
+// Montgomery arithmetic with masked subtractions and wrapping limbs, Fermat inversion with a fixed exponent; the verification, the decoding of a peer's point and the DER
+// of a finished signature are on public data and are not; the retry of RFC 6979 is a public event: see `nonce_ok`), ChaCha20-Poly1305, AES (bit planes with the S-box as a
 // circuit) and GHASH (64-bit products); `equal`, and so the check of `password_verify`, compares in a time that
 // depends on the lengths only. NOT constant time, by design of the algorithms: scrypt reads its table at an index the
 // data gives (a cache-timing channel); Argon2d does so from the first block on and Argon2id in the second half of the
@@ -4402,6 +4404,62 @@ c=(a[i]-b[i]+c)>>30
 }
 c!=0
 }
+// ---- Declassifiers (9.443). `siq selfcheck-ct` follows secret data through every function and a function that is called with a secret anywhere is tainted for every caller, so the
+// few places where a secret-derived value is made public on purpose go through these (they are listed in `declassified` of `selfhost/src/ctcheck.sq`; each has a loop, so
+// the optimizer keeps the call; their own bodies are checked like any other: no branch and no index depends on the data). A value passed through one is public by an argument made
+// at the call site and written there.
+// Whether `0 < k < n`, for the nonce of a signature. The retry of RFC 6979 on a candidate outside the range is public by design: it happens with probability about 2^-32 on P-256 and 2^-190 on
+// P-384, the rejected candidate is thrown away, and (HMAC being a pseudo-random function of the key) it says nothing of the nonce that is used in the end; only the fact of a retry is seen.
+fn nonce_ok(k:List[Int],n:List[Int])->Bool{
+var c=0
+var d=0
+for i in 0..k.len(){
+c=(k[i].wrap_sub(n[i]).wrap_add(c))>>30
+d=d|k[i]
+}
+((c&(0.wrap_sub(d)>>63))&1)!=0
+}
+// Whether `a` is zero, for a number whose zero is public: the `r` and the `s` of a signature (a retry on zero is the standard rule, and a zero has probability 2^-255), the point at
+// infinity of an ECDH (the key is zero modulo the order: no key that was made by a generator), the comparisons of the decoding of a peer's point.
+fn open_zero(a:List[Int])->Bool{
+var d=0
+for x in a{
+d=d|x
+}
+d==0
+}
+// Whether `a < b` for numbers that are public (the coordinates of a peer's point against the prime).
+fn open_less(a:List[Int],b:List[Int])->Bool{
+var c=0
+for i in 0..a.len(){
+c=(a[i].wrap_sub(b[i]).wrap_add(c))>>30
+}
+c!=0
+}
+// Whether `a == b` for numbers that are public.
+fn open_equal(a:List[Int],b:List[Int])->Bool{
+var d=0
+for i in 0..a.len(){
+d=d|(a[i]^b[i])
+}
+d==0
+}
+// `a`, as a number that is public: the limbs of a modulus or of a constant, the coordinates of a peer's point, and the `r` and `s` of a finished signature.
+fn open_list(a:List[Int])->List[Int]{
+var out=[0]*a.len()
+for i in 0..a.len(){
+out[i]=a[i]
+}
+out
+}
+// `b`, as bytes that are public (a finished signature).
+fn open_bytes(b:Bytes)->Bytes{
+var out=[0]*b.len()
+for i in 0..b.len(){
+out[i]=b[i]
+}
+Bytes.of(out)
+}
 // The numbers of bits of `a`.
 fn nat_bits(a:List[Int])->Int{
 var i=a.len()
@@ -4425,16 +4483,32 @@ fn reduce(t:List[Int],high:Int,n:List[Int],l:Int)->List[Int]{
 var d=[0]*l
 var c=0
 for j in 0..l{
-let x=t[j]-n[j]+c
+let x=t[j].wrap_sub(n[j]).wrap_add(c)
 d[j]=x&crypto.LMASK
 c=x>>30
 }
-let keep=(high+c)>>63
+let keep=high.wrap_add(c)>>63
 var out=[0]*l
 for j in 0..l{
 out[j]=(t[j]&keep)|(d[j]&~keep)
 }
 out
+}
+// `reduce` for a number that is public (the constants of `mont`: `x` is the modulus's own doubling), with a branch. Kept apart from `reduce`, which the secrets go through, so
+// that nothing the check sees as secret reaches the constants of a `Mont`.
+fn reduce_public(t:List[Int],high:Int,n:List[Int],l:Int)->List[Int]{
+var d=[0]*l
+var c=0
+for j in 0..l{
+let x=t[j]-n[j]+c
+d[j]=x&crypto.LMASK
+c=x>>30
+}
+if high+c<0{
+t
+}else{
+d
+}
 }
 /// Arithmetic modulo an odd number, in Montgomery form (R = 2^(30 limbs)).
 struct Mont{
@@ -4447,13 +4521,16 @@ one:List[Int]
 // The Montgomery arithmetic of the odd big-endian `modulus`.
 fn mont(modulus:Bytes)->crypto.Mont{
 let l=(modulus.len()*8+29)/30
-let n=crypto.nat(modulus,l)
+// The modulus and its constants are public: `open_list` keeps them clean for `siq selfcheck-ct` (a `Mont` with a tainted field would taint its `l`).
+let n=crypto.open_list(crypto.nat(modulus,l))
 // -1/n modulo 2^30 by Newton's iteration.
 var y=1
 for _i in 0..5{
 y=(y*(2-((n[0]*y)&crypto.LMASK)))&crypto.LMASK
 }
-var x=[1]+[0]*(l-1)
+// (`[1]+[0]*(l-1)` would be `List.plus`, whose result `siq selfcheck-ct` counts as secret: it is called on secrets elsewhere)
+var x=[0]*l
+x[0]=1
 var one=x
 for i in 0..60*l{
 var c=0
@@ -4462,7 +4539,7 @@ let v=2*x[j]+c
 x[j]=v&crypto.LMASK
 c=v>>30
 }
-x=crypto.reduce(x,c,n,l)
+x=crypto.reduce_public(x,c,n,l)
 if i==30*l-1{
 one=x
 }
@@ -4479,23 +4556,23 @@ for i in 0..l{
 let ai=a[i]
 var c=0
 for j in 0..l{
-let x=t[j]+ai*b[j]+c
+let x=t[j].wrap_add(ai.wrap_mul(b[j])).wrap_add(c)
 t[j]=x&crypto.LMASK
 c=x>>30
 }
-let y=t[l]+c
+let y=t[l].wrap_add(c)
 t[l]=y&crypto.LMASK
 t[l+1]=y>>30
-let u=(t[0]*self.ninv)&crypto.LMASK
-var c2=(t[0]+u*n[0])>>30
+let u=t[0].wrap_mul(self.ninv)&crypto.LMASK
+var c2=t[0].wrap_add(u.wrap_mul(n[0]))>>30
 for j in 1..l{
-let x=t[j]+u*n[j]+c2
+let x=t[j].wrap_add(u.wrap_mul(n[j])).wrap_add(c2)
 t[j-1]=x&crypto.LMASK
 c2=x>>30
 }
-let z=t[l]+c2
+let z=t[l].wrap_add(c2)
 t[l-1]=z&crypto.LMASK
-t[l]=t[l+1]+(z>>30)
+t[l]=t[l+1].wrap_add(z>>30)
 }
 crypto.reduce(t,t[l],n,l)
 }
@@ -4504,7 +4581,7 @@ let l=self.l
 var s=[0]*l
 var c=0
 for j in 0..l{
-let x=a[j]+b[j]+c
+let x=a[j].wrap_add(b[j]).wrap_add(c)
 s[j]=x&crypto.LMASK
 c=x>>30
 }
@@ -4515,7 +4592,7 @@ let l=self.l
 var d=[0]*l
 var c=0
 for j in 0..l{
-let x=a[j]-b[j]+c
+let x=a[j].wrap_sub(b[j]).wrap_add(c)
 d[j]=x&crypto.LMASK
 c=x>>30
 }
@@ -4524,7 +4601,7 @@ let back=c>>63
 var out=[0]*l
 var k=0
 for j in 0..l{
-let x=d[j]+(self.n[j]&back)+k
+let x=d[j].wrap_add(self.n[j]&back).wrap_add(k)
 out[j]=x&crypto.LMASK
 k=x>>30
 }
@@ -4535,7 +4612,9 @@ fn to(self,a:List[Int])->List[Int]{
 self.mul(a,self.rr)
 }
 fn from(self,a:List[Int])->List[Int]{
-self.mul(a,[1]+[0]*(self.l-1))
+var unit=[0]*self.l
+unit[0]=1
+self.mul(a,unit)
 }
 // `a` (in Montgomery form) to the power of the public big-endian `e`.
 fn pow(self,a:List[Int],e:Bytes)->List[Int]{
@@ -4554,7 +4633,7 @@ r
 fn invert(self,a:List[Int])->List[Int]{
 var e=self.n
 e[0]-=2
-self.pow(a,crypto.nat_bytes(e,(30*self.l+7)/8))
+self.pow(a,crypto.open_bytes(crypto.nat_bytes(e,(30*self.l+7)/8)))
 }
 // `a` (any number of `l` limbs below 2^bits(n)) modulo n, assuming it is below 2n.
 fn fold(self,a:List[Int])->List[Int]{
@@ -4584,7 +4663,7 @@ P384=>("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff
 }
 let fp=crypto.mont(crypto.unhex(p))
 let l=fp.l
-crypto.Group{p:fp,q:crypto.mont(crypto.unhex(q)),b:fp.to(crypto.nat(crypto.unhex(b),l)),gx:fp.to(crypto.nat(crypto.unhex(gx),l)),gy:fp.to(crypto.nat(crypto.unhex(gy),l)),size:p.byte_len()/2}
+crypto.Group{p:fp,q:crypto.mont(crypto.unhex(q)),b:crypto.open_list(fp.to(crypto.nat(crypto.unhex(b),l))),gx:crypto.open_list(fp.to(crypto.nat(crypto.unhex(gx),l))),gy:crypto.open_list(fp.to(crypto.nat(crypto.unhex(gy),l))),size:p.byte_len()/2}
 }
 // A point in projective coordinates (X:Y:Z), Montgomery form; the neutral point is (0:1:0).
 struct Point{
@@ -4641,7 +4720,8 @@ crypto.point_swap(mut r0,mut r1,bit)
 }
 r0
 }
-// The point of the uncompressed encoding `04 x y`, when it is on the curve.
+// The point of the uncompressed encoding `04 x y`, when it is on the curve. The encoding is a peer's public key, so this runs on public data and may take a time that depends on it
+// (the checks below branch on it); the point itself goes on into the constant-time ladder as any other.
 fn point(self,enc:Bytes)->Opt[crypto.Point]{
 let s=self.size
 if enc.len()!=2*s+1 or enc[0]!=4{
@@ -4649,16 +4729,16 @@ return none
 }
 let f=self.p
 let l=f.l
-let x=crypto.nat(enc[1..s+1],l)
-let y=crypto.nat(enc[s+1..2*s+1],l)
-if not crypto.nat_less(x,f.n)or not crypto.nat_less(y,f.n){
+let x=crypto.open_list(crypto.nat(enc[1..s+1],l))
+let y=crypto.open_list(crypto.nat(enc[s+1..2*s+1],l))
+if not crypto.open_less(x,f.n)or not crypto.open_less(y,f.n){
 return none
 }
 let xm=f.to(x)
 let ym=f.to(y)
 // y^2 = x^3 - 3x + b
 let rhs=f.add(f.sub(f.mul(f.mul(xm,xm),xm),f.add(f.add(xm,xm),xm)),self.b)
-if f.from(f.mul(ym,ym))!=f.from(rhs){
+if not crypto.open_equal(f.from(f.mul(ym,ym)),f.from(rhs)){
 return none
 }
 some(crypto.Point{x:xm,y:ym,z:f.one})
@@ -4675,7 +4755,7 @@ crypto.fe_swap_n(mut p.y,mut q.y,bit)
 crypto.fe_swap_n(mut p.z,mut q.z,bit)
 }
 fn fe_swap_n(mut p:List[Int],mut q:List[Int],bit:Int){
-let mask=~(bit-1)
+let mask=0.wrap_sub(bit)
 for i in 0..p.len(){
 let t=mask&(p[i]^q[i])
 p[i]=p[i]^t
@@ -4726,7 +4806,7 @@ from+=1
 some((b[from..at+2+n],at+2+n))
 }
 /// Whether `sig` (DER, as in TLS and X.509) is an ECDSA signature of the digest `h` by the
-/// public key `public` (the uncompressed point `04 x y`).
+/// public key `public` (the uncompressed point `04 x y`). Everything here is public data and the time depends on it (not constant time, by design).
 pub fn ecdsa_verify(curve:crypto.Curve,public:Bytes,h:Bytes,sig:Bytes)->Bool{
 let g=crypto.group(curve)
 let q=g.q
@@ -4774,26 +4854,28 @@ let(x,_y)=g.affine(acc)
 // x mod q (x < p < 2q) must be r.
 q.fold(crypto.nat(crypto.nat_bytes(x,g.size),l))==r
 }
-/// The public key (`04 x y`) of the private key `secret` (big-endian, below the order).
+/// The public key (`04 x y`) of the private key `secret` (big-endian, below the order), in constant time.
 pub fn ecdsa_public(curve:crypto.Curve,secret:Bytes)->Bytes{
 let g=crypto.group(curve)
 let(x,y)=g.affine(g.times(crypto.nat(secret,g.q.l),g.base()))
 Bytes.join_all([Bytes.of([4]),crypto.nat_bytes(x,g.size),crypto.nat_bytes(y,g.size)])
 }
 /// The ECDH shared secret (the x coordinate) of the private key `secret` and the peer's
-/// uncompressed point `public`; `none` when that point is not on the curve.
+/// uncompressed point `public`; `none` when that point is not on the curve. The time does not depend on `secret`; it depends on `public` (a peer's key is public data).
 pub fn ecdh(curve:crypto.Curve,secret:Bytes,public:Bytes)->Opt[Bytes]{
 let g=crypto.group(curve)
 let pt=g.point(public)?
 let r=g.times(crypto.nat(secret,g.q.l),pt)
-if crypto.nat_zero(g.p.from(r.z)){
+// The point at infinity (the secret is zero modulo the order) is refused; that outcome is public (`open_zero`).
+if crypto.open_zero(g.p.from(r.z)){
 return none
 }
 let(x,_y)=g.affine(r)
 some(crypto.nat_bytes(x,g.size))
 }
 /// The DER ECDSA signature of the digest `h` (made with `alg`) by the private key `secret`, with
-/// the nonce of RFC 6979 (derived from the key and the digest, so no randomness is needed).
+/// the nonce of RFC 6979 (derived from the key and the digest, so no randomness is needed). The time does not depend on `secret` or on the nonce
+/// (a candidate nonce outside the range, a zero `r` or `s`: a retry, which shows only that it happened; see `nonce_ok`).
 pub fn ecdsa_sign(curve:crypto.Curve,alg:crypto.Hash,secret:Bytes,h:Bytes)->Bytes{
 let g=crypto.group(curve)
 let q=g.q
@@ -4818,15 +4900,16 @@ v=crypto.hmac(alg,key,v)
 t=t.plus(v)
 }
 let k=crypto.nat(t[0..size],l)
-if not crypto.nat_zero(k)and crypto.nat_less(k,q.n){
+if crypto.nonce_ok(k,q.n){
 let(rx,_ry)=g.affine(g.times(k,g.base()))
 let r=q.fold(crypto.nat(crypto.nat_bytes(rx,size),l))
-if not crypto.nat_zero(r){
+if not crypto.open_zero(r){
 // s = (e + r d) / k
 let km=q.to(k)
 let s=q.from(q.mul(q.add(q.to(e),q.mul(q.to(r),q.to(d))),q.invert(km)))
-if not crypto.nat_zero(s){
-return crypto.der_sig(crypto.nat_bytes(r,size),crypto.nat_bytes(s,size))
+if not crypto.open_zero(s){
+// `r` and `s` are the signature, public from here on (the DER encoding below branches on their leading zeros).
+return crypto.der_sig(crypto.open_bytes(crypto.nat_bytes(r,size)),crypto.open_bytes(crypto.nat_bytes(s,size)))
 }
 }
 }

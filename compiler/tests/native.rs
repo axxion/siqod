@@ -1631,8 +1631,25 @@ fn crypto_edge_cases_match_independent_implementations() {
     assert_eq!(out.replace("\r\n", "\n"), include_str!("slow/crypto_edge.out").replace("\r\n", "\n"));
 }
 
+/// 9.443: the ECDH and ECDSA vectors of Project Wycheproof for P-256 and P-384 (3,699 cases that decide), run when the directory `testvectors_v1` is named by
+/// `SIQ_WYCHEPROOF`; the files are not in the repository, and without the variable the test skips.
+#[test]
+fn wycheproof_ecdh_and_ecdsa_vectors_when_present() {
+    let present = std::env::var_os("SIQ_WYCHEPROOF").is_some_and(|d| std::path::Path::new(&d).join("ecdh_secp256r1_ecpoint_test.json").exists());
+    if !present {
+        eprintln!("SIQ_WYCHEPROOF names no Wycheproof directory: skipped");
+        return;
+    }
+    let (code, out, err) = run("wycheproof-ec", include_str!("slow/wycheproof_ec.sq"));
+    assert_eq!((code, err.as_str()), (0, ""), "native run failed");
+    let last = out.lines().last().unwrap_or("");
+    assert!(last.starts_with("wycheproof: ") && last.ends_with(" ok, 0 wrong"), "{out}");
+    let ok: usize = last.trim_start_matches("wycheproof: ").split(' ').next().unwrap().parse().unwrap();
+    assert!(ok >= 3600, "{out}");
+}
+
 /// A timing test of the secret-dependent code of `std.crypto` (6.4, after dudect): AES keys and data, GCM's tag check,
-/// ChaCha20-Poly1305, X25519 and P-256 scalars and `crypto.equal`, a fixed secret against random ones in an interleaved
+/// ChaCha20-Poly1305, X25519, Ed25519 and the P-256 and P-384 keys of ECDH and ECDSA signing, and `crypto.equal`, a fixed secret against random ones in an interleaved
 /// order, Welch's t after dropping the slowest tenth, up to five tries each; a comparison that stops at the first
 /// difference must be detected, or the test shows nothing. It cannot see which cache line a lookup touches.
 #[test]
