@@ -1,0 +1,458 @@
+// `siq selfcheck-ct FILE`: a taint check of the program as the optimizer leaves it (9.158). What the source of `std.crypto` says of secret data (no branch,
+// no memory index and no instruction of a data-dependent time depends on it) is checked on the SIR after the optimizer, where a pass could have turned a
+// mask select into a branch or a table into an index.
+//
+// Seeds: the parameters of the functions named in `default_seeds` (or given with `--seed NAME:INDEX`) are secret. Taint flows through every value an
+// instruction makes from a tainted one (a list is tainted as a whole, a load from it is tainted; a struct, a tuple or an enum variant keeps one mark for each field, a
+// field of a tainted field is tainted as a whole), through
+// the arguments of a block, the arguments of a call (a function's parameter is tainted when any call passes a tainted value; its result when it returns
+// one) and nothing else: the LENGTH of a list or of bytes is public, and the result of a function in `declassified` (the answer of `crypto.equal`) is
+// public. A finding is one of: a branch or a switch on a tainted value, a list, bytes or buffer index or the bounds of a slice that is tainted, a
+// division or remainder with a tainted operand, a shift or rotate by a tainted amount, checked arithmetic (`+`, `-`, `*`, `-x`) of a tainted integer
+// (its trap on overflow depends on the data: `wrap_add` and its kin do not trap), the comparison of whole values (`==` of lists and bytes stops at the
+// first difference), and a library operation that is not known to take the same time for every value.
+//
+// What it does not see: the machine code below SIR (the code generator is trusted to give the same instructions for the same SIR; the evidence for that
+// is a disassembly and the timing test of `compiler/tests/timing`), the hardware's own timing of `mul` and `div` on old cores, and the cache lines a
+// lookup reads (there are no lookups by a tainted index: that is what the check says). Inlining is switched off by default (`--inline` leaves it on)
+// so that the seeds stay at function boundaries: a seed that is not in the program is reported. Nothing here is used by an ordinary compilation.
+use pkg.sir
+use pkg.types
+use pkg.front
+use pkg.opt
+pub struct Finding{
+pub func:Str
+pub block:Int
+pub value:Int
+pub what:Str
+}
+pub struct Report{
+pub findings:List[Finding]
+pub notes:List[Str]
+pub functions:Int
+pub tainted:Int
+}
+// A taint is a mask: bit 61 (`WHOLE`) says the value is tainted as a whole, bit k that field k of a struct, tuple or variant is; 0 is clean.
+const WHOLE=2305843009213693952
+struct St{
+public:List[Bool]
+ptaint:List[List[Int]]
+rtaint:List[Int]
+taint:List[List[Int]]
+declass:List[Bool]
+}
+/// The functions whose parameters are secret, by the name SIR gives them and the index of the parameter.
+pub fn default_seeds()->List[(Str,Int)]{
+[("crypto.aes_encrypt",0),("crypto.aes_encrypt",1),("crypto.ghash",0),("crypto.ghash",1),("crypto.ghash",2),("crypto.ghash",3),("crypto.chacha20",0),("crypto.chacha20",3),("crypto.poly1305",0),("crypto.x25519",0),("crypto.ed25519_public",0),("crypto.ed25519_sign",0),("crypto.hmac",1),("crypto.hkdf_extract",2),("crypto.hkdf_expand",1),("crypto.equal",0),("crypto.equal",1),("crypto.Hasher.update",1),("crypto.Aead.seal",0),("crypto.Aead.seal",3),("crypto.Aead.open",0)]
+}
+/// The functions whose result is public although its arguments are not.
+pub fn declassified()->List[Str]{
+["crypto.equal"]
+}
+// A value of an enum without payloads (`crypto.Hash`, `crypto.Cipher`: the choices of a caller) is public.
+fn is_public(st:St,t:types.Ty)->Bool{
+match t{
+TAdt(i,_)=>i<st.public.len()and st.public[i]
+_=>false
+}
+}
+fn is_int(t:types.Ty)->Bool{
+match t{
+TInt(_)=>true
+_=>false
+}
+}
+// Builtins whose result does not depend on the value of a list, bytes or string argument, only on its length.
+fn length_only(name:Str)->Bool{
+["List.len","len","Bytes.len","List.is_empty","Str.len"].contains(name)
+}
+// Builtins known to take the same time for every value of their operands (and not to trap on one).
+fn constant_time(name:Str)->Bool{
+if name.starts_with("Int.wrap_")or name.starts_with("Int.rotr")or name.starts_with("Int.rotl")or name.starts_with("crypto.sys_sha"){
+return true
+}
+["list","List.push","List.with_capacity","Bytes.of","Bytes.join_all","concat","List.len","len","Bytes.len","List.is_empty","Buf.new","Buf.copy_from","List.fldu.0","List.fldu.1","panic","Bytes.slice","slice"].contains(name)
+}
+fn any(st:St,fi:Int,xs:List[Int])->Int{
+for x in xs{
+if st.taint[fi][x]!=0{
+return WHOLE
+}
+}
+0
+}
+// The mask of the fields of an aggregate built from `xs`.
+fn fields(st:St,fi:Int,xs:List[Int])->Int{
+var m=0
+for k in 0..xs.len(){
+if st.taint[fi][xs[k]]!=0{
+m=m|(1<<(if k<60{k}else{60}))
+}
+}
+m
+}
+// What reading field `k` of a value of taint `m` gives.
+fn field_of(m:Int,k:Int)->Int{
+if m&WHOLE!=0 or m&(1<<(if k<60{k}else{60}))!=0{
+WHOLE
+}else{
+0
+}
+}
+// The taint of what instruction `inst` of function `fi` makes, and the taint it puts on the parameters of a callee.
+fn inst_taint(mut st:St,funcs:List[sir.Func],fi:Int,inst:sir.Inst)->Int{
+match inst{
+IConst(_)=>0
+ICall(g,xs)=>{
+for k in 0..xs.len(){
+if k<st.ptaint[g].len(){
+st.ptaint[g][k]=st.ptaint[g][k]|st.taint[fi][xs[k]]
+}
+}
+if st.declass[g]{
+0
+}else{
+st.rtaint[g]
+}
+}
+IBuiltin(name,xs)=>{
+if length_only(name){
+0
+}else if name=="index"or name=="index_unchecked"or name=="Bytes.byte_at"{
+if st.taint[fi][xs[0]]!=0{
+WHOLE
+}else{
+0
+}
+}else{
+any(st,fi,xs)
+}
+}
+IDup(_)=>0
+IDrop(_)=>0
+ITag(a)=>st.taint[fi][a]&WHOLE
+ITupleGet(a,k)=>field_of(st.taint[fi][a],k)
+IField(a,k)=>field_of(st.taint[fi][a],k)
+ITakeField(a,k)=>field_of(st.taint[fi][a],k)
+IVariantField(a,_,k)=>field_of(st.taint[fi][a],k)
+ITakeVariantField(a,_,k)=>field_of(st.taint[fi][a],k)
+IUn(_,a)=>st.taint[fi][a]&WHOLE
+IBin(_,a,b)=>if st.taint[fi][a]!=0 or st.taint[fi][b]!=0{WHOLE}else{0}
+ISetField(a,k,b)=>{
+let m=st.taint[fi][a]
+if st.taint[fi][b]!=0{
+m|(1<<(if k<60{k}else{60}))
+}else{
+m
+}
+}
+IPutField(a,k,b)=>{
+let m=st.taint[fi][a]
+if st.taint[fi][b]!=0{
+m|(1<<(if k<60{k}else{60}))
+}else{
+m
+}
+}
+ICallIndirect(f,xs)=>if st.taint[fi][f]!=0{WHOLE}else{any(st,fi,xs)}
+ICallExtern(_,xs)=>any(st,fi,xs)
+ITuple(xs)=>fields(st,fi,xs)
+IStruct(_,xs)=>fields(st,fi,xs)
+IVariant(_,_,xs)=>fields(st,fi,xs)
+IClosure(_,xs)=>any(st,fi,xs)
+IAsm(_,xs)=>any(st,fi,xs)
+IReuse(old,_,_,xs)=>st.taint[fi][old]|fields(st,fi,xs)
+}
+}
+fn flow(mut st:St,f:sir.Func,fi:Int,target:Int,args:List[Int])->Bool{
+var changed=false
+let ps=f.blocks[target].params
+for k in 0..args.len(){
+if k<ps.len(){
+let m=if is_public(st,f.values[ps[k]].ty){0}else{st.taint[fi][ps[k]]|st.taint[fi][args[k]]}
+if m!=st.taint[fi][ps[k]]{
+st.taint[fi][ps[k]]=m
+changed=true
+}
+}
+}
+changed
+}
+// One sweep over a function: false when nothing changed.
+fn step(mut st:St,funcs:List[sir.Func],fi:Int)->Bool{
+let f=funcs[fi]
+var changed=false
+let entry=f.blocks[0].params
+for k in 0..entry.len(){
+let m=if is_public(st,f.values[entry[k]].ty){0}else{st.taint[fi][entry[k]]|st.ptaint[fi][k]}
+if m!=st.taint[fi][entry[k]]{
+st.taint[fi][entry[k]]=m
+changed=true
+}
+}
+for b in 0..f.blocks.len(){
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(inst)=>{
+let m=if is_public(st,f.values[v].ty){0}else{st.taint[fi][v]|inst_taint(mut st,funcs,fi,inst)}
+if m!=st.taint[fi][v]{
+st.taint[fi][v]=m
+changed=true
+}
+}
+DParam(_,_)=>{}
+}
+}
+match f.blocks[b].term{
+some(term)=>{
+match term{
+TJump(t,args)=>{
+if flow(mut st,f,fi,t,args){
+changed=true
+}
+}
+TBranch(_,a,aa,c,ca)=>{
+if flow(mut st,f,fi,a,aa){
+changed=true
+}
+if flow(mut st,f,fi,c,ca){
+changed=true
+}
+}
+TReturn(v)=>{
+let m=st.rtaint[fi]|st.taint[fi][v]
+if m!=st.rtaint[fi]{
+st.rtaint[fi]=m
+changed=true
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+changed
+}
+fn found(mut out:List[Finding],f:sir.Func,b:Int,v:Int,what:Str){
+out.push(Finding{func:f.name,block:b,value:v,what:what})
+}
+// The findings of one function, after the taint is known.
+fn check(st:St,f:sir.Func,fi:Int)->List[Finding]{
+var out:List[Finding]=[]
+let t=|v:Int|st.taint[fi][v]!=0
+for b in 0..f.blocks.len(){
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(inst)=>{
+match inst{
+IBin(op,x,y)=>{
+let tx=t(x)
+let ty=t(y)
+if(tx or ty)and(op==sir.SBin.Div or op==sir.SBin.Rem){
+found(mut out,f,b,v,"a division or remainder with a tainted operand")
+}else if ty and(op==sir.SBin.Shl or op==sir.SBin.Shr){
+found(mut out,f,b,v,"a shift by a tainted amount")
+}else if(tx or ty)and(op==sir.SBin.Add or op==sir.SBin.Sub or op==sir.SBin.Mul)and is_int(f.values[v].ty){
+found(mut out,f,b,v,"checked arithmetic on a tainted integer (its trap depends on the data: use wrap_add, wrap_sub or wrap_mul)")
+}
+}
+IUn(op,x)=>{
+if t(x)and op==sir.SUn.Neg and is_int(f.values[v].ty){
+found(mut out,f,b,v,"checked negation of a tainted integer")
+}
+}
+IBuiltin(name,xs)=>{
+if name=="index"or name=="index_unchecked"or name=="Bytes.byte_at"or name=="List.set"or name=="Buf.set"{
+if xs.len()>1 and t(xs[1]){
+found(mut out,f,b,v,"a list, bytes or buffer index that is tainted ({name})")
+}
+}else if name=="slice"or name=="Bytes.slice"{
+if(xs.len()>1 and t(xs[1]))or(xs.len()>2 and t(xs[2])){
+found(mut out,f,b,v,"slice bounds that are tainted")
+}
+}else if name.starts_with("Int.rotr")or name.starts_with("Int.rotl"){
+if xs.len()>1 and t(xs[1]){
+found(mut out,f,b,v,"a rotation by a tainted amount")
+}
+}else if name=="List.remove"or name=="List.insert"{
+if xs.len()>1 and t(xs[1]){
+found(mut out,f,b,v,"a list position that is tainted ({name})")
+}
+}else if not length_only(name)and not constant_time(name){
+var tt=false
+for x in xs{
+if t(x){
+tt=true
+}
+}
+if tt{
+found(mut out,f,b,v,"the builtin `{name}` on a tainted value (not known to take the same time for every value)")
+}
+}
+}
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+}
+match f.blocks[b].term{
+some(term)=>{
+match term{
+TBranch(c,_,_,_,_)=>{
+if t(c){
+found(mut out,f,b,c,"a branch on a tainted value")
+}
+}
+TSwitch(c,_,_)=>{
+if t(c){
+found(mut out,f,b,c,"a switch on a tainted value")
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+out
+}
+/// The taint analysis of `funcs` from `seeds` (name, parameter index) and its findings, in the order of the functions.
+pub fn analyze(funcs:List[sir.Func],seeds:List[(Str,Int)],declass:List[Str],public:List[Bool])->Report{
+var index:Map[Str,Int]=Map.new()
+var st=St{public:public,ptaint:[],rtaint:[],taint:[],declass:[]}
+for i in 0..funcs.len(){
+let _p=index.insert(funcs[i].name,i)
+st.ptaint.push([0]*funcs[i].params.len())
+st.rtaint.push(0)
+st.taint.push([0]*funcs[i].values.len())
+st.declass.push(declass.contains(funcs[i].name))
+}
+var notes:List[Str]=[]
+for s in seeds{
+match index.get(s.0){
+some(i)=>{
+if s.1<funcs[i].params.len(){
+st.ptaint[i][s.1]=WHOLE
+}else{
+notes.push("seed {s.0}:{s.1}: the function has {funcs[i].params.len()} parameters")
+}
+}
+none=>notes.push("seed {s.0}:{s.1}: no such function in the program (not called, or inlined)")
+}
+}
+var rounds=0
+loop{
+var changed=false
+for fi in 0..funcs.len(){
+if step(mut st,funcs,fi){
+changed=true
+}
+}
+rounds+=1
+if not changed or rounds>1000{
+break
+}
+}
+// Only the functions a seeded function can reach are reported: the caller that prints a secret-derived value is not the code under test.
+var reach:List[Bool]=[false]*funcs.len()
+var work:List[Int]=[]
+for s in seeds{
+match index.get(s.0){
+some(i)=>{
+if not reach[i]{
+reach[i]=true
+work.push(i)
+}
+}
+none=>{}
+}
+}
+while not work.is_empty(){
+let fi=work.pop().unwrap_or(0)
+for b in 0..funcs[fi].blocks.len(){
+for v in funcs[fi].blocks[b].insts{
+match funcs[fi].values[v].def{
+DInst(ICall(g,_))=>{
+if not reach[g]{
+reach[g]=true
+work.push(g)
+}
+}
+DInst(IClosure(g,_))=>{
+if not reach[g]{
+reach[g]=true
+work.push(g)
+}
+}
+_=>{}
+}
+}
+}
+}
+var findings:List[Finding]=[]
+var tainted=0
+for fi in 0..funcs.len(){
+if reach[fi]{
+for x in check(st,funcs[fi],fi){
+findings.push(x)
+}
+}
+for v in st.taint[fi]{
+if v!=0{
+tainted+=1
+}
+}
+}
+Report{findings:findings,notes:notes,functions:funcs.len(),tainted:tainted}
+}
+/// The lines of the report: a line for each finding and note, then a summary.
+pub fn lines(r:Report)->List[Str]{
+var out:List[Str]=[]
+for n in r.notes{
+out.push("note: {n}")
+}
+for f in r.findings{
+out.push("{f.func} b{f.block} v{f.value}: {f.what}")
+}
+out.push("{r.findings.len()} findings, {r.notes.len()} notes ({r.functions} functions, {r.tainted} tainted values)")
+out
+}
+/// `siq selfcheck-ct FILE [--std DIR] [--seed NAME:INDEX]... [--only-seeds] [--inline] [--opt=LIST]`: the report of the program of FILE as the optimizer leaves it.
+pub fn cli(a:List[Str],stddir:Str,passes:Int)->Res[List[Str],Str]!fs!net!env!stdio{
+var seeds:List[(Str,Int)]=[]
+var only=false
+for k in 0..a.len(){
+if a[k]=="--only-seeds"{
+only=true
+}else if a[k]=="--seed"and k+1<a.len(){
+let parts=a[k+1].split(":")
+if parts.len()==2{
+seeds.push((parts[0],parts[1].parse_int().unwrap_or(0)))
+}
+}
+}
+if not only{
+for s in default_seeds(){
+seeds.push(s)
+}
+}
+let p=front.program_at(a[1].replace("\\","/"),stddir,false,true,passes)?
+var public:List[Bool]=[]
+for d in p.1.adts{
+public.push(match d.kind{
+EnumKind(vs)=>{
+var plain=true
+for v in vs{
+if not v.fields.is_empty(){
+plain=false
+}
+}
+plain
+}
+_=>false
+})
+}
+ok(lines(analyze(p.0,seeds,declassified(),public)))
+}

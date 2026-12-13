@@ -34,6 +34,10 @@ fn crypto_contracts_refuse_misuse() {
         ("x25519_short_point", "crypto.x25519: the point has 5 bytes, not 32"),
         ("x25519_empty_point", "crypto.x25519: the point has 0 bytes, not 32"),
         ("x25519_base_short", "crypto.x25519: the scalar has 16 bytes, not 32"),
+        ("ed25519_public_short", "crypto.ed25519_public: the seed has 31 bytes, not 32"),
+        ("ed25519_public_long", "crypto.ed25519_public: the seed has 33 bytes, not 32"),
+        ("ed25519_sign_short", "crypto.ed25519_sign: the seed has 16 bytes, not 32"),
+        ("ed25519_sign_empty", "crypto.ed25519_sign: the seed has 0 bytes, not 32"),
         ("hkdf_over", "crypto.hkdf_expand: the length is 0 to 8160 bytes (255 digests), not 8161"),
         ("hkdf_over_sha512", "crypto.hkdf_expand: the length is 0 to 16320 bytes (255 digests), not 16321"),
         ("hkdf_negative", "crypto.hkdf_expand: the length is 0 to 8160 bytes (255 digests), not -1"),
@@ -58,6 +62,12 @@ fn crypto_contracts_refuse_misuse() {
         64\n";
     assert_eq!(out.replace("\r\n", "\n"), want);
     assert_eq!(crypto_case("chacha_counter_last").unwrap().trim(), "64");
+    // 9.171: a verification of anything of another size is false and never a trap.
+    let out = crypto_case("ed25519_odd_lengths").unwrap();
+    let want = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\n\
+        e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b\n\
+        true\nfalse\nfalse\nfalse\nfalse\nfalse\nfalse\nfalse\nfalse\nfalse\n";
+    assert_eq!(out.replace("\r\n", "\n"), want);
 }
 
 /// Makes a symbolic link at `at` to `target`; `false` where the system refuses (Windows without the privilege or developer mode).

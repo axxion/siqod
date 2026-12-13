@@ -155,7 +155,76 @@ def blake2b():
     a("}")
     return o
 
-REGIONS = {"sha256": sha256, "sha512": sha512, "blake2b": blake2b}
+
+def chain(terms):
+    s = terms[0]
+    for t in terms[1:]:
+        s += ".wrap_add(" + t + ")"
+    return s
+
+def fe25519():
+    """The product and the square of the field elements of X25519 and Ed25519 (16 limbs of 16 bits), written out: the limbs in locals, one
+    statement for each column of the product, the folding of the high limbs (2^256 = 38) and two carry passes. No list is read inside."""
+    o = []
+    a = o.append
+
+    def carry_pass(tag):
+        for i in range(16):
+            a("v%d=v%d.wrap_add(65536)" % (i, i))
+            a("let c%s%d=v%d>>16" % (tag, i, i))
+            a("v%d=v%d.wrap_sub(c%s%d<<16)" % (i, i, tag, i))
+            if i < 15:
+                a("v%d=v%d.wrap_add(c%s%d.wrap_sub(1))" % (i + 1, i + 1, tag, i))
+            else:
+                a("v0=v0.wrap_add(38.wrap_mul(c%s15.wrap_sub(1)))" % tag)
+
+    def finish():
+        a("var v15=t15")
+        a("// two carry passes: 65536 is added to keep a limb positive, the carry of the top limb goes into the bottom one with 38")
+        carry_pass("a")
+        carry_pass("b")
+        a("[" + ",".join("v%d" % i for i in range(16)) + "]")
+        a("}")
+
+    def fold():
+        a("// the columns above 15 come down: 2^256 = 38 (mod 2^255 - 19)")
+        for i in range(15):
+            a("var v%d=t%d.wrap_add(38.wrap_mul(t%d))" % (i, i, i + 16))
+
+    a("// The sum and the difference of two field elements (no carry: the limbs grow by a bit, `fe_mul` takes that).")
+    for name, op in (("fe_add", "wrap_add"), ("fe_sub", "wrap_sub")):
+        a("fn %s(a:List[Int],b:List[Int])->List[Int]{" % name)
+        a("[" + ",".join("a[%d].%s(b[%d])" % (i, op, i) for i in range(16)) + "]")
+        a("}")
+    a("// The product of two field elements of 16 limbs: modulo 2^255 - 19, in 16 limbs below 2^16 (the limbs of the factors may be a few bits larger or negative).")
+    a("fn fe_mul(a:List[Int],b:List[Int])->List[Int]{")
+    for i in range(16):
+        a("let a%d=a[%d]" % (i, i))
+    for i in range(16):
+        a("let b%d=b[%d]" % (i, i))
+    for k in range(31):
+        a("let t%d=%s" % (k, chain(["a%d.wrap_mul(b%d)" % (i, k - i) for i in range(16) if 0 <= k - i < 16])))
+    fold()
+    finish()
+    a("// The square of a field element (136 products instead of 256).")
+    a("fn fe_sqr(a:List[Int])->List[Int]{")
+    for i in range(16):
+        a("let a%d=a[%d]" % (i, i))
+    for i in range(15):
+        a("let d%d=a%d.wrap_add(a%d)" % (i, i, i))
+    for k in range(31):
+        terms = []
+        for i in range(16):
+            j = k - i
+            if j < i or j > 15:
+                continue
+            terms.append("a%d.wrap_mul(a%d)" % (i, i) if i == j else "d%d.wrap_mul(a%d)" % (i, j))
+        a("let t%d=%s" % (k, chain(terms)))
+    fold()
+    finish()
+    return o
+
+REGIONS = {"sha256": sha256, "sha512": sha512, "blake2b": blake2b, "fe25519": fe25519}
 
 def main():
     import re, sys
