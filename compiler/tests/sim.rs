@@ -585,3 +585,16 @@ fn a_closed_channel_can_be_asked_and_try_send_says_false() {
     }
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// 9.534: over `net.fake` each connection between two tasks has a peer address: a server sees `127.0.0.1:32768` and up (one more for each
+/// connection), `Request.remote_addr()` says it, and a table keyed by it has one entry for each of three clients, with and without `--sim`.
+#[test]
+fn the_fake_network_gives_every_peer_an_address() {
+    let dir = trace_dir();
+    let o = siq_in(&dir, &["test", "peers.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("3 passed, 0 failed"), "{}", o.stdout);
+    let o = sim(&dir, "peers.sq", &["--verify"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("3 passed, 0 failed"), "{}", o.stdout);
+}
