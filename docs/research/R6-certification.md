@@ -1,8 +1,10 @@
 # R6: certification, what a language and a compiler need for safety-critical use
 
 Status: a first pass, written 2026-12-13. Input: one deep-research report (about 70,000 characters, 11 sections, an
-appendix of about 100 source entries), kept privately and not in this repository. This file is the audit of that report
+appendix of about 100 source entries in the first capture), kept privately and not in this repository. This file is the audit of that report
 against primary sources, what survives, and the plan that follows. Items are 9.463 to 9.469 in `docs/tasks.md`.
+
+Capture note: complete text (export). The first pass used a browser capture cut inside the source list, partly rebuilt by hand, with no citation markers. The second pass read the full text (86,955 characters against 70,209), whose 129 numbered footnotes bind a claim to its source; section 2 notes each verdict that changed by it, and section 9 lists what the capture lacked.
 
 Labels used here: VERIFIED (a primary or vendor page says it), WRONG (a primary source says otherwise), OVERSTATED
 (true in part), UNVERIFIABLE (the source is paywalled or no public page was found; no guess is made). A claim the report marks
@@ -30,8 +32,7 @@ Labels used here: VERIFIED (a primary or vendor page says it), WRONG (a primary 
 
 ## 2. Audit of the report, claim by claim
 
-Citation markers were not kept in the saved text, so a claim could not be matched to the entry the report meant. Each
-claim below was checked on its own against the best public page that could be reached. No package was downloaded or installed.
+The first pass could not match a claim to the entry the report meant (no markers). The second pass, with the footnotes, re-read the cited page for every row that was UNVERIFIABLE, WRONG or OVERSTATED; rows marked "(full text)" changed by it. A footnote number counts lines of the list at the end of the report; section 11.2 of the report uses another numbering. No package was downloaded or installed.
 
 | # | Claim in the report | Result | Evidence or note |
 |---|---|---|---|
@@ -41,57 +42,59 @@ claim below was checked on its own against the best public page that could be re
 | 4 | Ferrocene: EN 50716 class T3 | VERIFIED (as a plan) | The public qualification plan lists EN 50716 class T3; the page is an unsigned draft from a development branch, so this shows the plan, not a held certificate |
 | 5 | A certified subset of the core library at ISO 26262 ASIL B and IEC 61508 SIL 2 | VERIFIED | Home page |
 | 6 | Ferrocene sources are MIT or Apache-2.0 | VERIFIED | README |
-| 7 | The traceability table has 349 reference sections and 54 CLI options at 100% | UNVERIFIABLE | The page is too large for the fetch tool used; the page exists |
-| 8 | Individual Ferrocene seat for 25 euro a month (240 a year), 2024 | UNVERIFIABLE | The pricing page tried gave 404 and no search result names the figure; do not plan on this number |
+| 7 | The traceability table has 349 reference sections and 54 CLI options at 100% | OVERSTATED (stale) (full text) | The matrix page is too large for the fetch tool; a search summary of the current page gives 331 of 352 sections linked and 21 informational, and 54 of 54 CLI options at 100%: the 54 is right, 349 is an older snapshot of a moving document |
+| 8 | Individual Ferrocene seat for 25 euro a month (240 a year), 2024 | VERIFIED as a plan (full text) | The vendor post of November 2023 announces 25 euro a seat a month or 240 a year for early 2024 (organisations: ten seats minimum); whether it is the price today is unknown. Still no budget line on it |
 | 9 | The Ferrocene Language Specification was donated to the Rust Project in March 2025 | VERIFIED | Rust Foundation announcement and the Rust blog of 2025-03-26 |
-| 10 | Rust async runtimes are outside the current qualification | UNVERIFIABLE | Not found in the pages that could be read |
+| 10 | Rust async runtimes are outside the current qualification | VERIFIED (secondary) (full text) | A consultancy page says the current qualification "does not cover" async runtimes (Tokio, Embassy) |
 | 11 | SAE JA1020 (Rust in critical systems) was published March 2026 | VERIFIED | SAE listing; the report's URL uses a different host than the listing, the title and number match. The consortium site still calls it a members-only draft |
 | 12 | The Safety-Critical Rust Consortium publishes coding guidelines with a deviation process | VERIFIED | The site exists; version 0.1; about 20 topic areas; has a compliance and deviation section |
 | 13 | CompCert: 100,000 lines of Coq, 6 person-years | VERIFIED (vendor) | AbsInt page. Older papers give smaller numbers for smaller scopes (37,000 lines, 2 person-years for the back end), so the figures are not in conflict |
 | 14 | Csmith found no wrong-code bug in CompCert's verified part in 6 CPU-years | VERIFIED | Csmith found bugs only in the unproved parts, as the report also says |
 | 15 | CompCert current version 3.17, Feb 2026 | OVERSTATED (stale) | The project page now shows 3.18 (Aug 2026). Not a wrong claim, a dated one |
 | 16 | AbsInt and Airbus qualified CompCert for DO-178C and ISO 26262 credit | OVERSTATED | The page names DO-178C, DO-333 and DO-330 credits for a flight computer (March 2026); ISO 26262 is not on that page |
-| 17 | CakeML needs a garbage collector and has no qualification package | UNVERIFIABLE | Only a forum source; plausible, not checked against the project |
+| 17 | CakeML needs a garbage collector and has no qualification package | UNVERIFIABLE (qualification part) | The cited forum thread supports "high-level and garbage collected" (Pancake is the low-level offshoot); nothing on qualification, and the report itself says it found none |
 | 18 | AdaCore tools certified to DAL A, ISO 26262 ASIL D, EN 50128 SIL 4, IEC 61508 SIL 4 | VERIFIED (with a note) | AdaCore's page says this of its products and toolchains in general, not of one product named GNAT Pro |
-| 19 | GNAT Pro costs about 5,000 dollars a seat | UNVERIFIABLE | A forum guess from 2019; no vendor price exists. Do not use |
+| 19 | GNAT Pro costs about 5,000 dollars a seat | UNVERIFIABLE | The vendor page shows no price ("request pricing"); a 2024 forum thread repeats a five-seat minimum at 5,000 dollars per seat per year, anecdotal, not the 2019 thread the report cites |
 | 20 | Green Hills MULTI and compiler qualified to IEC 61508 SIL 4, EN 50128 SIL 4, ISO 26262 ASIL D | VERIFIED | Vendor page; it names the 2011 edition of ISO 26262 |
 | 21 | Arm Compiler for Embedded FuSa 6.22 LTS: TUV SUD certificate, qualification kit, user-based licence only | VERIFIED | Arm pages. The exact SIL and ASIL wording for 6.22 was not on the pages that could be read |
 | 22 | TI's compiler qualification kit is free, process-based for ASIL A/B and validation-based for ASIL C/D and SIL | VERIFIED | TI page: free for TI customers |
 | 23 | aiT analyses Arm, PowerPC, TriCore and RISC-V binaries | WRONG (partly) | The aiT targets page (www.absint.com/ait/targets.htm) lists RISC-V only as "Prototype, not widely advertised for now", on request. StackAnalyzer does list RISC-V. TimeWeaver for RISC-V is a custom project version. This matters for Siqod's RISC-V plans |
 | 24 | TimeWeaver combines static paths with hardware trace (ETM and others) | VERIFIED | AbsInt pages |
-| 25 | OTAWA is open source, uses flow facts (FFX), works with oRange and SWEET | UNVERIFIABLE (licence, FFX, tools) | The toolbox and its flow-fact input exist; the licence was not confirmed here |
+| 25 | OTAWA is open source, uses flow facts (FFX), works with oRange and SWEET | UNVERIFIABLE (licence) | The project page says open-source toolbox; LGPL is probable (a 2007 paper and a mirror), the licence file was not read |
 | 26 | RapiTime facts "could not be verified" | Filled in | RapiTime is a hybrid, measurement-based tool with source instrumentation for C, C++ and Ada, sold with qualification kits and said to be usable at DAL A |
 | 27 | DO-178C objective counts 71, 69, 62, 26 by level | VERIFIED | Several sources agree |
-| 28 | Objectives with independence: 30, 18, 5, 2 | UNVERIFIABLE | One vendor table gives 33, 21, 8, 5. The standard is paywalled |
-| 29 | DO-178C Table A-7 rows 5 to 9 (MC/DC, decision, statement, coupling, object code not traceable to source) | UNVERIFIABLE | Plausible and widely cited; the text is paywalled |
+| 28 | Objectives with independence: 30, 18, 5, 2 | VERIFIED (full text) | The cited guide gives 71, 69, 62, 26 and 30, 18, 5, 2 (hedged "check against your copy"); the 33, 21, 8, 5 of the first pass came from a vendor table that the report does not cite |
+| 29 | DO-178C Table A-7 rows 5 to 9 (MC/DC, decision, statement, coupling, object code not traceable to source) | UNVERIFIABLE | The cited guide describes the MC/DC, decision, statement and coupling requirements by level but never names Table A-7 or its rows |
 | 30 | DO-330 TQL matrix (criterion 1: TQL-1 to 4; criterion 2: TQL-4 at A and B, TQL-5 at C and D; criterion 3: TQL-5) | VERIFIED | Vendor briefing reproducing the matrix |
-| 31 | DO-330 has up to 76 objectives; TQL-5 needs tables T-1 to T-7 | UNVERIFIABLE | No source gave the number |
+| 31 | DO-330 has up to 76 objectives; TQL-5 needs tables T-1 to T-7 | UNVERIFIABLE | The marker is ambiguous (T-7 plus a footnote); the likely source is a PDF that does not decompress here; no objective count found |
 | 32 | DO-332 (object-oriented technology) adds rules for type consistency (OO.6.7.2) and robust dynamic memory management; it applies only where those techniques are used | VERIFIED | TASKING guide. DO-333 is formal methods (the report has this right) |
-| 33 | DO-333 FM.1.6.1: a formal model needs a defined syntax and semantics | UNVERIFIABLE (clause number) | The idea (unambiguous mathematical syntax and semantics) is stated in public DO-333 commentary; the clause number is not |
-| 34 | ISO 26262-8 clause 11: TI and TD give TCL; qualification methods 1a to 1d; 1d not highly recommended at TCL2 in 2018 | VERIFIED (substance) | Vendor and tool-maker papers. The sub-clause numbers 11.4.5 and 11.4.6 are UNVERIFIABLE |
-| 35 | ISO 26262-6 clause 5.4.6, Table 1, 9.4.4 and Table 9 numbering | UNVERIFIABLE | Secondary sources disagree on 9.4.4 and 9.4.5 |
+| 33 | DO-333 FM.1.6.1: a formal model needs a defined syntax and semantics | UNVERIFIABLE (clause number) | The idea (unambiguous mathematical syntax and semantics) is public; the cited thesis host and guide do not contain the clause number |
+| 34 | ISO 26262-8 clause 11: TI and TD give TCL; qualification methods 1a to 1d; 1d not highly recommended at TCL2 in 2018 | VERIFIED (full text) | Siemens, which the report cites, says method 1d is no longer highly recommended at TCL2 in 2018 and names clauses 11.4.5 (TI, TD, TCL) and 11.4.6 (the four methods); the other cited page (governancedocs) only says clause 11 |
+| 35 | ISO 26262-6 clause 5.4.6, Table 1, 9.4.4 and Table 9 numbering | UNVERIFIABLE | LDRA (cited) supports 9.4.4 and Table 9 (MC/DC recommended at A to C, highly at D); 5.4.6 and Table 1 rest on copies of the standard, not read |
 | 36 | MC/DC is highly recommended at ASIL D | VERIFIED | Consensus of the secondary sources |
 | 37 | In section 5 and 9.4: structural coverage is "mandatory at ASIL B to D" and "required" for IEC 62304 class B and C | WRONG | ISO 26262 gives recommendation levels, and a deviation with a rationale is allowed; IEC 62304 asks for unit acceptance criteria, which for class B may be met by static analysis or review. The firm finding is the report's self-contradiction: sections 2.2 and 8.1 say recommended levels and no MC/DC for class B, sections 5 and 9.4 say mandatory or required. For ISO 26262 the secondary sources agree on recommendation levels; for IEC 62304 a search could not confirm what clause 5.5 says about coverage. The standards are paywalled, so treat the flat statement as probable, not proved |
 | 38 | IEC 61508-4 tool classes T1, T2, T3 (T3: compilers, linkers) | VERIFIED | Part 4, 3.2.11 (several sources) |
-| 39 | IEC 61508-3 clause 7.4.4 and Table A.3 for tools and languages | UNVERIFIABLE | Not checked in the text |
+| 39 | IEC 61508-3 clause 7.4.4 and Table A.3 for tools and languages | UNVERIFIABLE (likely) | The publisher's table of contents gives 7.4.4 as "support tools, including programming languages" and Table A.3 as support tools and languages; the text is not read |
 | 40 | IEC 62304 Edition 2 is still a draft, with two rigor levels replacing classes | VERIFIED | The draft reached the final stage in 2026; publication is expected in 2027; Edition 1.1 stays the harmonised one |
 | 41 | FDA recognises IEC 62304 as consensus standard 13-79 | VERIFIED | FDA database entry (Edition 1.1, 2015) |
-| 42 | EN 50128 replaced by EN 50716:2023; EN 50657 merged | VERIFIED | Cover of the standard; the exact withdrawal date (the report says 2023-12-01) is UNVERIFIABLE, sources differ |
-| 43 | EN 50716 clause 7.3.4.25 and Table A.15 replace the list of named languages by properties | UNVERIFIABLE | Table A.15 was the language table of EN 50128; the new text was not seen. Do not rely on it |
+| 42 | EN 50128 replaced by EN 50716:2023; EN 50657 merged | VERIFIED (substance; date secondary) (full text) | Cover of the standard; a consultancy says EN 50128 is withdrawn from 1 December 2023 |
+| 43 | EN 50716 clause 7.3.4.25 and Table A.15 replace the list of named languages by properties | VERIFIED (full text) | A Swiss test-body page (cited in the report's table) says the table no longer lists languages (Ada, BASIC, C, PL/M) and now lists properties (modular programming, strict typing, testability); the clause number 7.3.4.25 is not on it |
 | 44 | UNECE R155: new types from July 2022, all new vehicles from July 2024 | VERIFIED | UK VCA and others (small-series dates differ) |
-| 45 | ISO/SAE 21434 clause layout (5, 6, 7, 8, 9, 10, 11, 15) | VERIFIED (layout) | Clause 5.2(h) and the placing of fuzzing in clause 11 are UNVERIFIABLE |
+| 45 | ISO/SAE 21434 clause layout (5, 6, 7, 8, 9, 10, 11, 15) | VERIFIED (layout) | Clause 5.2(h) is not on the page the report cites (it names clauses 7, 8, 10, 11, 13, 15; fuzzing is not tied to clause 11) |
 | 46 | MISRA Dir 4.12 and Rule 21.3 ban dynamic allocation | VERIFIED | Tool maker rule pages |
 | 47 | MISRA C:2023 has 221 guidelines; C:2025 about 225 | VERIFIED (hedged) | Vendors count 223, 224 or 225 for 2025; the report hedges |
-| 48 | MISRA C++:2023 has 179 guidelines | UNVERIFIABLE | Not found in the search made |
+| 48 | MISRA C++:2023 has 179 guidelines | VERIFIED (full text) | A cited vendor page says 179 rules and directives for MISRA C++:2023 (a search summary: 4 directives and 175 rules) |
 | 49 | CERT FLP30-C: no floating-point loop counters | VERIFIED | SEI wiki. FLP02-C, FLP04-C, FLP34-C and MSC23-C were not retrieved |
-| 50 | Ada Ravenscar and Jorvik profiles, a certifiable multicore runtime of about 11 KSLOC | UNVERIFIABLE (size) | The paper exists (sections on AC 20-193); the PDF text could not be read |
+| 50 | Ada Ravenscar and Jorvik profiles, a certifiable multicore runtime of about 11 KSLOC | VERIFIED (full text) | The cited paper says about 100 Ada packages, about 11 KSLOC, a Ravenscar and Jorvik runtime; note: it is the restricted-tasking part of the runtime |
 | 51 | Phrack 73: seven CVEs for kernel soundness bugs in Lean 4 and Rocq | VERIFIED | The article lists 2 for Lean and 5 for Rocq (one of them dates from 2020) |
 | 52 | Sonair's ultrasonic sensor is SIL 2 and built in Rust | VERIFIED | Vendor datasheet and press. That it used Ferrocene is not stated |
-| 53 | Theiling and Wilhelm: 17 to 40 percent less overestimation | UNVERIFIABLE | Not checked |
+| 53 | Theiling and Wilhelm: 17 to 40 percent less overestimation | UNVERIFIABLE | The paper is on a host that refuses downloads; the footnote the report binds to the figure is a webinar video, not the paper |
 | 54 | Cited URLs | See section 3 | |
 
-Counts: 53 claims (row 54 is the citation check); 32 VERIFIED (including the hedged ones), 4 WRONG or OVERSTATED
-(rows 15, 16, 23, 37), 16 UNVERIFIABLE, one filled in (row 26). No row was judged an invented citation, and no cited URL gave 404 (section 3).
+Counts after the full text: 53 claims (row 54 is the citation check); 38 VERIFIED (including the hedged ones; first pass 32), 5 WRONG or OVERSTATED
+(rows 7, 15, 16, 23, 37; first pass 4), 9 UNVERIFIABLE (rows 17, 19, 25, 29, 31, 33, 35, 39, 53; first pass 16), one filled in (row 26). No row was judged an invented citation, and no cited URL gave 404 (section 3).
+
+Bindings found by the footnotes that matter: row 37 (below) cites one page that covers DO-178C only; the CompCert figures of row 13 are not on the page the report cites (they are on the vendor page of the first pass, so the claim stands); the GNAT Pro levels of row 18 are on the vendor safety page, not on the product page the report cites; the Ferrocene IEC 62304 class B claim for a Rust sensor firm rests on a consultancy page, not on the Ferrocene pages.
 
 ## 3. Citations
 
@@ -100,7 +103,7 @@ Counts: 53 claims (row 54 is the citation check); 32 VERIFIED (including the hed
   (see below). Result: 87 answered 200; 11 answered 403 (hosts that refuse automated clients: ResearchGate, UNECE, NRC,
   Arm support, MathWorks and others), 1 answered 401 (a vendor page that did read in a browser-like fetch), 1 did not
   answer at all (a BusinessWire release of 2026-11-17, 403 also in the second tool). None answered 404, so no cited
-  page is known not to exist. Existence is not support: the blogs (Kealu, Zyberum, Komainu, Safeguard and others) were
+  page is known not to exist. Second pass, all 138 distinct URLs of the full list (status only): 57 answered 200, 59 answered 206 (range request), 3 answered 401 and 12 answered 403 or 429 (hosts that refuse automated clients; three of them were read through another tool), 3 gave no answer to the sweep tool and two of those are alive; none was dead. Five entries of the report's section 11.2 carry a description that does not match the title of the page behind them (a Munich dissertation cited for DO-333 FM.1.6.1, a WCET paper, a landing-aid paper cited as a DLR certification overview, an NRC document, a ResearchGate paper on an operational design domain cited for EN 50716); the claims they carry stay unsupported by them. Existence is not support: the blogs (Kealu, Zyberum, Komainu, Safeguard and others) were
   not read, so the report's open question about agent-written code and the EASA paper rests on pages that were not
   checked.
 - Pages that exist and match their title: the Ferrocene home page, the repository and the qualification plan, the
@@ -121,9 +124,9 @@ Counts: 53 claims (row 54 is the citation check); 32 VERIFIED (including the hed
 | Section | Verdict |
 |---|---|
 | 1 Summary | Reliable in direction; repeats the coverage error of section 5 |
-| 2 Standards | Mostly reliable on structure (tool classes, TQL matrix, TI/TD/TCL, R155). Clause and table numbers are unchecked. Structural coverage is overstated for ISO 26262 and IEC 62304 |
+| 2 Standards | Mostly reliable on structure (tool classes, TQL matrix, TI/TD/TCL, R155); the full text confirms ISO 26262-8 11.4.5 and 11.4.6, the DO-178C objective counts and the EN 50716 property table; other clause and table numbers stay unchecked. Structural coverage is overstated for ISO 26262 and IEC 62304 |
 | 3 Subsets | Reliable on MISRA and CERT in outline; counts vary by vendor; Rust items verified |
-| 4 Compiler qualification | Reliable on Ferrocene, CompCert, Arm, Green Hills, TI. Cost data: the price of a seat is unverified, the GNAT Pro figure is a guess. Said honestly by the report itself where it found nothing |
+| 4 Compiler qualification | Reliable on Ferrocene, CompCert, Arm, Green Hills, TI. Cost data: the seat price is a 2023 announcement (full text), the GNAT Pro figure is anecdotal. Said honestly by the report itself where it found nothing |
 | 5 Siqod audit | The mapping is a fair first reading but was written without the repository: it lists as missing some things that exist (section 6 below) and treats reference counting as a worry on every path |
 | 6 WCET and stack | Method correct; the tool list is too optimistic for RISC-V (row 23) |
 | 7 Formal semantics | Sound advice: do not mechanise the backend now; the Phrack point is real but small |
@@ -139,8 +142,8 @@ Counts: 53 claims (row 54 is the citation check); 32 VERIFIED (including the hed
    expectation of assessors, not a clause.
 2. aiT does not yet cover RISC-V as a product. Only StackAnalyzer lists it. A WCET plan for Siqod's RISC-V targets has
    to start with stack bounds, not time bounds.
-3. A seat price for Ferrocene and a price for GNAT Pro are not established. No budget line should depend on them.
-4. Some clause numbers (ISO 26262 5.4.6, 9.4.4, Table 9; DO-333 FM.1.6.1; EN 50716 Table A.15; ISO 21434 5.2(h); DO-330
+3. A seat price for Ferrocene (an announcement of 2023: 25 euro a month, 240 a year) and a price for GNAT Pro (anecdotes only) are not established today. No budget line should depend on them.
+4. Some clause numbers (ISO 26262 5.4.6; DO-333 FM.1.6.1; EN 50716 7.3.4.25; ISO 21434 5.2(h); DO-178C Table A-7 rows; DO-330
    "76 objectives") are plausible but not confirmed. Buy the texts before any document of ours cites a clause.
 5. The costs in weeks (section 9 of the report) are the model's guesses. The estimates below come from reading the
    code base and also need a first measurement.
@@ -269,3 +272,9 @@ notified body or an assessor and the manufacturer's own risk file; the language 
   our evidence folder; (c) assessor treatment of agent-written code and the human-review boundary (the report's open
   question); (d) MC/DC on short-circuit code after optimization, the published practice for object-code correspondence;
   (e) prices of qualification services, from vendors, as quotes.
+
+## 9. What the full text added (second pass)
+
+What the capture lacked: the 129 numbered footnotes (a title and URL each, binding every claim to its page), the complete source list in section 11.2 (138 distinct URLs against the 105 of the capture; 33 entries were missing, among them the pages the cited claims actually sit on), and the exact table cells. The common part, body and tables, is the same text; the hand-typed source part of the capture held the same URLs as the real list, in a different order, and none that the real list lacks.
+
+Verdict changes by the full text: UNVERIFIABLE to VERIFIED for rows 8, 10, 28, 34 (sub-clauses), 43, 48 and 50; UNVERIFIABLE to OVERSTATED for row 7 (stale counts); row 37 (coverage "mandatory") is still WRONG and now also shown to be mis-bound: its footnote covers DO-178C only, and the LDRA page the report cites elsewhere says "recommended" for ASIL A to C and "highly recommended" for D. Row 23 stays WRONG (aiT lists RISC-V as an on-request prototype; StackAnalyzer lists it). Row 15 is more stale now (CompCert 3.18, August 2026). Plan items 9.463 to 9.469: no acceptance, premise or number changed; the header counts of the block in `docs/tasks.md` were updated.
