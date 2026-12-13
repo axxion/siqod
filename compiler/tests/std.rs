@@ -1225,3 +1225,14 @@ fn semver_follows_the_specification() {
     assert_eq!(f.status, 0, "{}{}", f.stdout, f.stderr);
     assert!(f.stdout.contains("no crash"), "{}", f.stdout);
 }
+
+/// 9.537: `toml.decode[T]` reads a TOML document into a struct with `@derive(Json)` and names the path of a missing or mistyped field (`tests/lib/toml_decode.sq`).
+#[test]
+fn toml_decodes_into_a_struct_and_names_the_path() {
+    let dir = common::scratch("toml-decode");
+    std::fs::copy(common::root().join("compiler/tests/lib/toml_decode.sq"), dir.join("toml_decode.sq")).unwrap();
+    let o = common::siq_in(&dir, &["test", "toml_decode.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("4 passed, 0 failed"), "{}", o.stdout);
+}
