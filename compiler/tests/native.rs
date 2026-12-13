@@ -1648,6 +1648,24 @@ fn wycheproof_ecdh_and_ecdsa_vectors_when_present() {
     assert!(ok >= 3600, "{out}");
 }
 
+/// 6.4e: the Wycheproof vectors of AES-GCM and GMAC, ChaCha20-Poly1305, HMAC, HKDF, PBKDF2, X25519, Ed25519 and the RSA verifiers (PKCS #1 v1.5 and PSS: 6,400 cases that
+/// decide), run when the directory `testvectors_v1` is named by `SIQ_WYCHEPROOF`; without it the test skips. Cases outside the API (an IV that is not 12 bytes, a 192-bit key, a
+/// hash `std.crypto` has not, a PSS salt length) are counted and not run.
+#[test]
+fn wycheproof_aead_mac_kdf_curve_and_rsa_vectors_when_present() {
+    let present = std::env::var_os("SIQ_WYCHEPROOF").is_some_and(|d| std::path::Path::new(&d).join("aes_gcm_test.json").exists());
+    if !present {
+        eprintln!("SIQ_WYCHEPROOF names no Wycheproof directory: skipped");
+        return;
+    }
+    let (code, out, err) = run("wycheproof-prim", include_str!("slow/wycheproof_prim.sq"));
+    assert_eq!((code, err.as_str()), (0, ""), "native run failed");
+    let last = out.lines().last().unwrap_or("");
+    assert!(last.starts_with("wycheproof-prim: ") && last.ends_with(" 0 wrong"), "{out}");
+    let run_count: usize = last.split(" files, ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!(run_count >= 6400, "{out}");
+}
+
 /// A timing test of the secret-dependent code of `std.crypto` (6.4, after dudect): AES keys and data, GCM's tag check,
 /// ChaCha20-Poly1305, X25519, Ed25519 and the P-256 and P-384 keys of ECDH and ECDSA signing, and `crypto.equal`, a fixed secret against random ones in an interleaved
 /// order, Welch's t after dropping the slowest tenth, up to five tries each; a comparison that stops at the first
