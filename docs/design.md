@@ -4,6 +4,8 @@ Version 0.3. This document is the specification the compiler is built against. E
 
 Siqod is written primarily by machines. The design optimizes, in order, for: correctness of generated code, local reasoning (a function is understood from its signature), predictable performance, and token economy. Human readability is not a goal: people are not expected to read or write Siqod.
 
+The vision, the pillars, the mistakes of other languages we do not repeat and the research agenda are in [vision.md](vision.md).
+
 Markers: **[open]** not yet decided, **[measure]** to be validated by benchmarks.
 
 ---

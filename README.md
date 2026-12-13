@@ -4,7 +4,7 @@ Siqod is an AI-first systems language: a language meant to be written and read b
 
 ## Design in brief
 
-Details and the reason for each rule are in [docs/design.md](docs/design.md).
+Details and the reason for each rule are in [docs/design.md](docs/design.md). The vision and the research agenda are in [docs/vision.md](docs/vision.md).
 
 - **The signature is the contract.** Types, errors and effects (`!fs`, `!net`, `!async`, ...) are visible without reading the body.
 - **One way to write things.** No null, no exceptions, no macros, no overloading, no implicit conversions. Naming conventions are enforced by the compiler.
