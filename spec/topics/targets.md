@@ -1,6 +1,6 @@
 # Topic: targets
 
-`siq build [PATH] [-o OUT] [--target T] [--exe|--lib|--apk] [--bundle-id ID] [--profile FILE] [--sign IDENTITY] [--check-leaks] [-g]` writes a native executable for this host by default. No external toolchain is needed for any target.
+`siq build [PATH] [-o OUT] [--target T] [--exe|--lib|--apk] [--bundle-id ID] [--profile FILE] [--sign IDENTITY] [--check-leaks] [--contain-traps] [-g]` writes a native executable for this host by default. No external toolchain is needed for any target. `--contain-traps` (x86-64 Windows and Linux) lets a trap in a task under `task.supervise` be a value, as on the interpreter (`siq topic tasks`); `--check-leaks` then says how many traps were contained.
 
 | Target | Output | Notes |
 |---|---|---|

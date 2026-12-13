@@ -95,6 +95,8 @@ pub count_at:Int
 // else the bytes, a multiple of 16, at which every chunk of the allocator starts into its pages (a block of more than 64 KiB has its own pages and does not move).
 pub stack_pad:Int
 pub heap_pad:Int
+// 9.350: where the data holds the words of trap containment (`contain_routines`), or -1 (a program without `--contain-traps`, or one that has nothing to contain).
+pub contain:Int
 }
 // The code of 9.314 at the end of an entry (x86-64 Windows and Linux): the stack pointer is rounded down to a page (the system starts a program at a different place in its
 // first page every time) and lowered by `stack_pad` (0 to 4096), with a store at each new top so that a Windows stack grows by its guard page, one page at a time.
@@ -209,9 +211,35 @@ pub free:Int
 pub trace:Int
 // The start of the code: table offsets count from it.
 pub code:Int
+// 9.350 (`--contain-traps`; labels only, no code without the switch): `fatal` is where `trap` ends the program (the same place as `trap` without the switch; the
+// traps of the runtime itself, out of memory and a lock that no thread can free, call it); `contained` the code that gives a trap to the step that is running;
+// `carea`, `hold`, `unhold` and `sched` the small routines of `contain_routines`.
+pub fatal:Int
+pub contained:Int
+pub carea:Int
+pub hold:Int
+pub unhold:Int
+pub sched:Int
+// 9.350 `--check-leaks`: `note` says how many traps were contained (rax, 0: none) and what that does to the check.
+pub note:Int
 }
-pub fn new_runtime(mut a:x64.Asm)->Runtime{
-Runtime{print:a.new_label(),eprint:a.new_label(),write:a.new_label(),exit:a.new_label(),trap:a.new_label(),trap_code:a.new_label(),alloc:a.new_label(),free:a.new_label(),trace:a.new_label(),code:a.new_label()}
+// `contain`: the build has `--contain-traps`. Without it `fatal` is `trap` itself, and the labels of the routines are not made, so that the code and the data of a build without the switch are what they were.
+pub fn new_runtime(mut a:x64.Asm,contain:Bool)->Runtime{
+let print=a.new_label()
+let eprint=a.new_label()
+let write=a.new_label()
+let exit=a.new_label()
+let trap=a.new_label()
+let trap_code=a.new_label()
+let alloc=a.new_label()
+let free=a.new_label()
+let trace=a.new_label()
+let code=a.new_label()
+if contain{
+Runtime{print:print,eprint:eprint,write:write,exit:exit,trap:trap,trap_code:trap_code,alloc:alloc,free:free,trace:trace,code:code,fatal:a.new_label(),contained:a.new_label(),carea:a.new_label(),hold:a.new_label(),unhold:a.new_label(),sched:a.new_label(),note:a.new_label()}
+}else{
+Runtime{print:print,eprint:eprint,write:write,exit:exit,trap:trap,trap_code:trap_code,alloc:alloc,free:free,trace:trace,code:code,fatal:trap,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0}
+}
 }
 // Labels of the target-independent helpers used by generated code.
 pub struct Helpers{
@@ -2936,7 +2964,7 @@ emit_linux_shim(mut a)
 }else{
 emit_x64_shim(mut a)
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain)
 entry
 }
 // Emit the Linux entry point and runtime routines; returns the entry label.
@@ -3002,6 +3030,11 @@ layout_shift(mut a,opts)
 a.call_fn(main)
 if opts.check_leaks{
 let okl=a.new_label()
+if opts.contain>=0{
+a.call(rt.note)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,okl)
+}
 a.load(B64,RAX,x64.mem_data(D_LIVE))
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_E,okl)
@@ -3016,7 +3049,7 @@ a.syscall()
 a.int3()
 a.bind(no_stack)
 a.lea(RDI,x64.Mem.MLabel(oom))
-a.call(rt.trap)
+a.call(rt.fatal)
 // handler(rdi: signal, rsi: siginfo, rdx: ucontext): a fault within 64 KiB of the faulting
 // code's stack pointer is a stack overflow. The trace starts at the faulting instruction and
 // stack pointer (rip and rsp of the saved registers, at 168 and 160; on AArch64 the kernel calls the handler
@@ -3049,7 +3082,7 @@ a.jmp(crash)
 if a.arm or a.rv{
 emit_linux_shim(mut a)
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads,opts.count_at,opts.heap_pad)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads,opts.count_at,opts.heap_pad,opts.contain)
 entry
 }
 // x86-64 system calls the Linux runtime makes that keep their arguments on AArch64 Linux: (x86-64 number,
@@ -3221,7 +3254,7 @@ a.ret()
 // `print`, `trap`, `alloc` and `free` over Linux system calls.
 // With `log` (not -1) output goes to the Android log routine at that label and a trap ends at `quit` (rdi: the
 // status) instead of the process.
-fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int,threads:Bool,count_at:Int,heap_pad:Int){
+fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int,threads:Bool,count_at:Int,heap_pad:Int,contain:Int){
 // print(rdi: Str)
 a.align(16,0xCC)
 a.bind(rt.print)
@@ -3269,6 +3302,12 @@ a.int3()
 // by the crash handler (see `emit_trace`).
 a.align(16,0xCC)
 a.bind(rt.trap)
+if contain>=0{
+contain_entry(mut a,rt)
+}
+if rt.fatal!=rt.trap{
+a.bind(rt.fatal)
+}
 a.mov_rr(B64,R12,RSP)
 a.mov_ri(R14,0)
 a.bind(crash)
@@ -3289,7 +3328,7 @@ log_write(mut a,2,R10,log)
 log_write(mut a,2,RBX,log)
 a.lea(R10,x64.Mem.MLabel(newline))
 log_write(mut a,2,R10,log)
-emit_trace(mut a,rt,mut strings,newline,false,-1,log)
+emit_trace(mut a,rt,mut strings,newline,false,-1,log,-1)
 a.mov_rr(B64,RDI,RBP)
 if quit>=0{
 a.jmp(quit)
@@ -3384,7 +3423,7 @@ a.lea(RAX,x64.mem_base(RAX,16))
 a.ret()
 a.bind(fail)
 a.lea(RDI,x64.Mem.MLabel(oom))
-a.call(rt.trap)
+a.call(rt.fatal)
 // free(rdi: block): onto the free list of the thread's block, whichever thread allocated it.
 a.align(16,0xCC)
 a.bind(rt.free)
@@ -3407,6 +3446,9 @@ a.syscall()
 thread_block(mut a,threads,false)
 bump_block_live(mut a,-1)
 a.ret()
+if contain>=0{
+contain_routines(mut a,rt,mut strings,contain,threads,false)
+}
 }
 // ------------------------------------------------------------ macOS
 // Functions of libSystem the macOS runtime calls. Index = relocation symbol.
@@ -3590,7 +3632,7 @@ console_write(mut a,sink,R10)
 console_write(mut a,sink,RBX)
 a.lea(R10,x64.Mem.MLabel(newline))
 console_write(mut a,sink,R10)
-emit_trace(mut a,rt,mut strings,newline,false,sink,-1)
+emit_trace(mut a,rt,mut strings,newline,false,sink,-1,-1)
 a.mov_rr(B64,RAX,RBP)
 a.jmp(leave)
 if rv{
@@ -3720,7 +3762,7 @@ a.lea(RAX,x64.mem_base(RAX,16))
 a.ret()
 a.bind(fail)
 a.lea(RDI,x64.Mem.MLabel(oom))
-a.call(rt.trap)
+a.call(rt.fatal)
 // free(rdi: block)
 a.align(16,0xCC)
 a.bind(rt.free)
@@ -3840,7 +3882,7 @@ a.int3()
 }
 a.bind(no_stack)
 a.lea(RDI,x64.Mem.MLabel(oom))
-a.call(rt.trap)
+a.call(rt.fatal)
 // handler(rdi: signal, rsi: siginfo, rdx: ucontext): a fault within 64 KiB of the faulting code's
 // stack pointer (x28 in the saved registers) is a stack overflow. The trace starts at the faulting
 // instruction and stack pointer (pc at 272 and x28 at 240 of the machine context).
@@ -3865,7 +3907,7 @@ emit_shim(mut a,opts.threads)
 if app>=0{
 emit_ios_log(mut a,log,quit,app,formats[0],formats[1])
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain)
 entry
 }
 // macOS: `r` bytes fewer taken from the system (atomically when threads run). Clobbers `t`.
@@ -4352,6 +4394,305 @@ write_str(mut a,RAX)
 linux_write_all(mut a,2,RAX)
 }
 }
+// ------------------------------------------------------------ containment of a trap (9.350, `siq build --contain-traps`)
+// The words of a thread (`carea`): the step that contains traps (`TOP`: the record of `task.sys_try_step` that is running, 0 for none: a trap then ends the
+// program), the `Shared` locks the thread holds (`COUNT` of them, the first `HELD_MAX` kept: the address of the cell, with bit 0 set when the closure changes the value in place),
+// and `POISON` (more locks than kept: no trap is contained any more). The main thread's words are in the data at `at`, a thread's at `C_BLOCK` in its block (168 to 247: free
+// in the blocks of both operating systems). Behind the main thread's words, in the data at `at`: the thread that holds the scheduler's word (`C_OWNER`: the address of its
+// words) and the count of the traps that were contained (`C_TRAPS`).
+pub const C_TOP=0
+pub const C_COUNT=8
+pub const C_HELD=16
+pub const C_HELD_MAX=6
+pub const C_POISON=64
+// The name of the function where a failure that was kept began, while `task.sys_rethrow` raises it again (0 otherwise): the trap that follows keeps it as its own.
+pub const C_WHERE=72
+pub const C_BLOCK=168
+pub const C_OWNER=80
+pub const C_TRAPS=88
+pub const C_SLOT=128
+// The record of a step that contains traps, built on the stack by `sys_try_step` (from the lowest address): the address to go on at, the previous `TOP`, the number of locks
+// held before the step, r15, r14, r13, r12, rbx, rbp, and the thread's words.
+pub const R_LAND=0
+pub const R_OLDTOP=8
+pub const R_MARK=16
+pub const R_R15=24
+pub const R_R14=32
+pub const R_R13=40
+pub const R_R12=48
+pub const R_RBX=56
+pub const R_RBP=64
+pub const R_AREA=72
+pub const R_SIZE=80
+// What `trap` does first when the program is built with the switch (code only then): a thread that is inside a step that contains traps goes on at `contained`, else
+// the trap is the one that ends the program (`fatal`). Clobbers rax, rcx, r8 and the flags; rdi is kept.
+fn contain_entry(mut a:x64.Asm,rt:Runtime){
+a.call(rt.carea)
+a.load(B64,RCX,x64.mem_base(RAX,C_TOP))
+a.test_rr(B64,RCX,RCX)
+a.jcc(x64.CC_NE,rt.contained)
+}
+// The routines: `carea` (rax = the thread's words; clobbers r8 and the flags), `hold` (rdi = the cell, bit 0 set for a change in place: notes a lock taken; clobbers rax and r8),
+// `unhold` (rdi = the cell: notes the lock let go; clobbers rax and r8), `sched` (notes that the thread holds the scheduler's word; keeps rax) and `contained`.
+fn contain_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,at:Int,threads:Bool,windows:Bool){
+a.align(16,0xCC)
+a.bind(rt.carea)
+if threads{
+// Before the first thread starts the words are the main thread's: no block to look for.
+let slow=a.new_label()
+let main=a.new_label()
+a.alu_mi(x64.ALU_CMP,B64,x64.mem_data(D_THREADS),0)
+a.jcc(x64.CC_NE,slow)
+a.lea(RAX,x64.mem_data(at))
+a.ret()
+a.bind(slow)
+thread_block(mut a,threads,windows)
+a.lea(RAX,x64.mem_data(0))
+a.alu_rr(x64.ALU_CMP,B64,R8,RAX)
+a.lea(RAX,x64.mem_data(at))
+a.jcc(x64.CC_E,main)
+a.lea(RAX,x64.mem_base(R8,C_BLOCK))
+a.bind(main)
+}else{
+a.lea(RAX,x64.mem_data(at))
+}
+a.ret()
+a.align(16,0xCC)
+a.bind(rt.hold)
+{
+let over=a.new_label()
+let fin=a.new_label()
+a.call(rt.carea)
+a.load(B64,R8,x64.mem_base(RAX,C_COUNT))
+a.alu_ri(x64.ALU_CMP,B64,R8,C_HELD_MAX)
+a.jcc(x64.CC_AE,over)
+a.store(B64,x64.mem_indexed(RAX,R8,8,C_HELD),RDI)
+a.jmp(fin)
+a.bind(over)
+a.store_imm(B64,x64.mem_base(RAX,C_POISON),1)
+a.bind(fin)
+a.alu_mi(x64.ALU_ADD,B64,x64.mem_base(RAX,C_COUNT),1)
+a.ret()
+}
+a.align(16,0xCC)
+a.bind(rt.unhold)
+{
+let out=a.new_label()
+let lim=a.new_label()
+let lp=a.new_label()
+let found=a.new_label()
+let miss=a.new_label()
+let fin=a.new_label()
+a.call(rt.carea)
+a.push(RCX)
+a.push(RDX)
+a.load(B64,R8,x64.mem_base(RAX,C_COUNT))
+a.test_rr(B64,R8,R8)
+a.jcc(x64.CC_E,out)
+a.mov_rr(B64,RCX,R8)
+a.alu_ri(x64.ALU_CMP,B64,RCX,C_HELD_MAX)
+a.jcc(x64.CC_BE,lim)
+a.mov_ri(RCX,C_HELD_MAX)
+a.bind(lim)
+a.mov_rr(B64,R8,RCX)
+a.bind(lp)
+a.test_rr(B64,RCX,RCX)
+a.jcc(x64.CC_E,miss)
+a.alu_ri(x64.ALU_SUB,B64,RCX,1)
+a.load(B64,RDX,x64.mem_indexed(RAX,RCX,8,C_HELD))
+a.alu_ri(x64.ALU_AND,B64,RDX,-2)
+a.alu_rr(x64.ALU_CMP,B64,RDX,RDI)
+a.jcc(x64.CC_NE,lp)
+a.bind(found)
+// The last kept lock takes its place.
+a.load(B64,RDX,x64.mem_indexed(RAX,R8,8,C_HELD-8))
+a.store(B64,x64.mem_indexed(RAX,RCX,8,C_HELD),RDX)
+a.bind(miss)
+a.alu_mi(x64.ALU_SUB,B64,x64.mem_base(RAX,C_COUNT),1)
+a.jmp(fin)
+a.bind(out)
+a.bind(fin)
+a.pop(RDX)
+a.pop(RCX)
+a.ret()
+}
+a.align(16,0xCC)
+a.bind(rt.sched)
+a.push(RAX)
+a.call(rt.carea)
+a.store(B64,x64.mem_data(at+C_OWNER),RAX)
+a.pop(RAX)
+a.ret()
+// note: `N traps contained, leak check not exact` on standard error when a trap was contained (`--check-leaks`: the frames of a contained trap are not released, so
+// objects are alive at exit). rax = N, or 0 with nothing written.
+{
+let out=a.new_label()
+let digit=a.new_label()
+let tail=str_label(mut a,mut strings," traps contained, leak check not exact\n")
+a.align(16,0xCC)
+a.bind(rt.note)
+a.load(B64,RAX,x64.mem_data(at+C_TRAPS))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,out)
+a.push(RBP)
+a.mov_rr(B64,RBP,RSP)
+a.alu_ri(x64.ALU_AND,B64,RSP,-16)
+a.alu_ri(x64.ALU_SUB,B64,RSP,128)
+a.lea(RCX,x64.mem_base(RSP,120))
+a.mov_ri(R8,10)
+a.bind(digit)
+a.mov_ri(RDX,0)
+a.unary(x64.UN_DIV,B64,R8)
+a.alu_ri(x64.ALU_ADD,B64,RDX,48)
+a.alu_ri(x64.ALU_SUB,B64,RCX,1)
+a.store(B8,x64.mem_base(RCX,0),RDX)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,digit)
+a.lea(RAX,x64.mem_base(RSP,120))
+a.alu_rr(x64.ALU_SUB,B64,RAX,RCX)
+a.store(B64,x64.mem_base(RCX,-8),RAX)
+a.store_imm(B64,x64.mem_base(RCX,-16),-1)
+a.lea(RAX,x64.mem_base(RCX,-16))
+a.store(B64,x64.mem_base(RSP,56),RAX)
+if windows{
+std_handle(mut a,STDERR)
+}
+a.load(B64,RAX,x64.mem_base(RSP,56))
+trace_write(mut a,windows,-1,-1)
+a.lea(RAX,x64.Mem.MLabel(tail))
+trace_write(mut a,windows,-1,-1)
+a.mov_rr(B64,RSP,RBP)
+a.pop(RBP)
+a.load(B64,RAX,x64.mem_data(at+C_TRAPS))
+a.bind(out)
+a.ret()
+}
+// mk(rsi: a string object) -> rax: a copy with a count of 1. Clobbers the caller-saved registers.
+let mk=a.new_label()
+a.align(16,0xCC)
+a.bind(mk)
+{
+let lp=a.new_label()
+let done=a.new_label()
+a.push(RSI)
+a.load(B64,RDI,x64.mem_base(RSI,8))
+a.alu_ri(x64.ALU_ADD,B64,RDI,16)
+a.call(rt.alloc)
+a.pop(RSI)
+a.store_imm(B64,x64.mem_base(RAX,0),1)
+a.load(B64,RCX,x64.mem_base(RSI,8))
+a.store(B64,x64.mem_base(RAX,8),RCX)
+a.lea(RDI,x64.mem_base(RAX,16))
+a.alu_ri(x64.ALU_ADD,B64,RSI,16)
+a.bind(lp)
+a.test_rr(B64,RCX,RCX)
+a.jcc(x64.CC_E,done)
+a.load(B8,RDX,x64.mem_base(RSI,0))
+a.store(B8,x64.mem_base(RDI,0),RDX)
+a.alu_ri(x64.ALU_ADD,B64,RSI,1)
+a.alu_ri(x64.ALU_ADD,B64,RDI,1)
+a.alu_ri(x64.ALU_SUB,B64,RCX,1)
+a.jmp(lp)
+a.bind(done)
+a.ret()
+}
+// contained: rax = the thread's words, rcx = the record of the step, rdi = the message, [rsp] = the return address into the trapping code. A thread that holds the
+// scheduler's word, that changed a `Shared` value in place or that holds more locks than are kept cannot give its trap to the step: it ends the program. Else the locks the step
+// took by lending are let go (the cell has the value it had), the message and the name of the function are copied into memory that no frame of the step owns, the
+// failure is made as the interpreter makes it (`(message, where, trace)` in a box, the word of the box is `-2 - w`) and the step is left: the stack pointer and the registers
+// of the record come back and the code goes on after the call of the step, with the word in rax.
+let fatal=rt.fatal
+let newline=str_label(mut a,mut strings,"\n")
+let empty=str_label(mut a,mut strings,"")
+let nil=nil_label(mut a,mut strings)
+a.align(16,0xCC)
+a.bind(rt.contained)
+{
+let chk=a.new_label()
+let checked=a.new_label()
+let rel=a.new_label()
+let released=a.new_label()
+a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RAX,C_POISON),0)
+a.jcc(x64.CC_NE,fatal)
+a.load(B64,RDX,x64.mem_data(at+C_OWNER))
+a.alu_rr(x64.ALU_CMP,B64,RDX,RAX)
+a.jcc(x64.CC_E,fatal)
+a.load(B64,RSI,x64.mem_base(RAX,C_COUNT))
+a.load(B64,R8,x64.mem_base(RCX,R_MARK))
+a.mov_rr(B64,RDX,RSI)
+a.bind(chk)
+a.alu_rr(x64.ALU_CMP,B64,RDX,R8)
+a.jcc(x64.CC_BE,checked)
+a.alu_ri(x64.ALU_SUB,B64,RDX,1)
+a.load(B64,R9,x64.mem_indexed(RAX,RDX,8,C_HELD))
+a.alu_ri(x64.ALU_AND,B64,R9,1)
+a.jcc(x64.CC_NE,fatal)
+a.jmp(chk)
+a.bind(checked)
+// From here the trap is contained; a trap on the way (out of memory) ends the program.
+a.store_imm(B64,x64.mem_base(RAX,C_TOP),0)
+a.mov_rr(B64,RDX,R8)
+a.bind(rel)
+a.alu_rr(x64.ALU_CMP,B64,RDX,RSI)
+a.jcc(x64.CC_AE,released)
+a.load(B64,R9,x64.mem_indexed(RAX,RDX,8,C_HELD))
+a.store_imm(B64,x64.mem_base(R9,8),0)
+a.alu_ri(x64.ALU_ADD,B64,RDX,1)
+a.jmp(rel)
+a.bind(released)
+a.store(B64,x64.mem_base(RAX,C_COUNT),R8)
+a.lock_add(x64.mem_data(at+C_TRAPS),1)
+// The trace is walked from the trapping code's return address, as `trap` does; its first named function is kept.
+a.mov_rr(B64,R12,RSP)
+a.mov_ri(R14,0)
+a.alu_ri(x64.ALU_AND,B64,RSP,-16)
+a.alu_ri(x64.ALU_SUB,B64,RSP,176)
+a.store(B64,x64.mem_base(RSP,128),RCX)
+a.store(B64,x64.mem_base(RSP,136),RDI)
+a.store(B64,x64.mem_base(RSP,160),RAX)
+a.lea(RAX,x64.Mem.MLabel(empty))
+a.store(B64,x64.mem_base(RSP,144),RAX)
+emit_trace(mut a,rt,mut strings,newline,windows,-1,-1,144)
+{
+let keep=a.new_label()
+a.load(B64,RAX,x64.mem_base(RSP,160))
+a.load(B64,RDX,x64.mem_base(RAX,C_WHERE))
+a.test_rr(B64,RDX,RDX)
+a.jcc(x64.CC_E,keep)
+a.store(B64,x64.mem_base(RSP,144),RDX)
+a.store_imm(B64,x64.mem_base(RAX,C_WHERE),0)
+a.bind(keep)
+}
+a.load(B64,RSI,x64.mem_base(RSP,136))
+a.call(mk)
+a.store(B64,x64.mem_base(RSP,152),RAX)
+a.load(B64,RSI,x64.mem_base(RSP,144))
+a.call(mk)
+a.store(B64,x64.mem_base(RSP,144),RAX)
+a.mov_ri(RDI,32)
+a.call(rt.alloc)
+a.store_imm(B64,x64.mem_base(RAX,0),1)
+a.load(B64,RCX,x64.mem_base(RSP,152))
+a.store(B64,x64.mem_base(RAX,8),RCX)
+a.load(B64,RCX,x64.mem_base(RSP,144))
+a.store(B64,x64.mem_base(RAX,16),RCX)
+a.lea(RCX,x64.Mem.MLabel(nil))
+a.store(B64,x64.mem_base(RAX,24),RCX)
+a.mov_ri(RDX,-2)
+a.alu_rr(x64.ALU_SUB,B64,RDX,RAX)
+a.load(B64,RCX,x64.mem_base(RSP,128))
+a.mov_rr(B64,RSP,RCX)
+a.load(B64,R15,x64.mem_base(RSP,R_R15))
+a.load(B64,R14,x64.mem_base(RSP,R_R14))
+a.load(B64,R13,x64.mem_base(RSP,R_R13))
+a.load(B64,R12,x64.mem_base(RSP,R_R12))
+a.load(B64,RBX,x64.mem_base(RSP,R_RBX))
+a.load(B64,RBP,x64.mem_base(RSP,R_RBP))
+a.mov_rr(B64,RAX,RDX)
+a.load(B64,RCX,x64.mem_base(RSP,R_LAND))
+a.jmp_r(RCX)
+}
+}
 // Frames a trace prints at most (a stack overflow has many).
 const TRACE_FRAMES=32
 // The call trace of a trap, one `  in NAME at FILE:LINE` line per function, from the table of
@@ -4362,8 +4703,9 @@ const TRACE_FRAMES=32
 // whose code holds it comes first, without a line, then its callers. Code inlined into a function
 // prints a frame for each inlined call, innermost first. Uses rbx and r12-r15, which the output
 // routine keeps; rsp has 128 bytes of frame, the top of the stack at +56, a buffer for the line
-// number below +120 and the count of frames left at +120.
-fn emit_trace(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,windows:Bool,console:Int,log:Int){
+// number below +120 and the count of frames left at +120. `capture` (9.350, -1 for a trace that is written): the frame offset where the name of the first
+// function is kept, and nothing is written.
+fn emit_trace(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,windows:Bool,console:Int,log:Int,capture:Int){
 let inn=str_label(mut a,mut strings,"  in ")
 let at=str_label(mut a,mut strings," at ")
 let colon=str_label(mut a,mut strings,":")
@@ -4476,6 +4818,12 @@ a.bind(print)
 a.load(B32,RAX,x64.mem_base(RBX,0))
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_E,after)
+if capture>=0{
+// 9.350: the first function with a name is not written, its name (a string object of the table) is kept at [rsp+capture].
+a.lea(RAX,x64.mem_indexed(R13,RAX,1,0))
+a.store(B64,x64.mem_base(RSP,capture),RAX)
+a.jmp(done)
+}
 a.load(B64,RAX,x64.mem_base(RSP,120))
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_E,cut)
@@ -4671,6 +5019,11 @@ layout_shift(mut a,opts)
 a.call_fn(main)
 if opts.check_leaks{
 let okl=a.new_label()
+if opts.contain>=0{
+a.call(rt.note)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,okl)
+}
 a.load(B64,RAX,x64.mem_data(D_LIVE))
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_E,okl)
@@ -4760,6 +5113,12 @@ a.int3()
 // trap(rdi: Str): "error: <message>" on stderr, exit with TRAP_EXIT.
 a.align(16,0xCC)
 a.bind(rt.trap)
+if opts.contain>=0{
+contain_entry(mut a,rt)
+}
+if rt.fatal!=rt.trap{
+a.bind(rt.fatal)
+}
 // r12: where the return address into the trapping function is, for the trace; r14: no crash.
 a.mov_rr(B64,R12,RSP)
 a.mov_ri(R14,0)
@@ -4781,7 +5140,7 @@ write_str(mut a,RAX)
 write_str(mut a,RDI)
 a.lea(RAX,x64.Mem.MLabel(newline))
 write_str(mut a,RAX)
-emit_trace(mut a,rt,mut strings,newline,true,-1,-1)
+emit_trace(mut a,rt,mut strings,newline,true,-1,-1,-1)
 a.mov_rr(B64,RCX,RSI)
 a.call_m(x64.Mem.MSym(EXIT_PROCESS))
 a.int3()
@@ -4890,7 +5249,7 @@ a.lea(RAX,x64.mem_base(RAX,16))
 a.ret()
 a.bind(fail)
 a.lea(RDI,x64.Mem.MLabel(oom))
-a.call(rt.trap)
+a.call(rt.fatal)
 // free(rdi: block): onto the free list of the thread's block, whichever thread allocated it.
 a.align(16,0xCC)
 a.bind(rt.free)
@@ -4923,5 +5282,8 @@ a.alu_ri(x64.ALU_ADD,B64,RSP,40)
 thread_block(mut a,opts.threads,true)
 bump_block_live(mut a,-1)
 a.ret()
+if opts.contain>=0{
+contain_routines(mut a,rt,mut strings,opts.contain,opts.threads,true)
+}
 entry
 }

@@ -240,15 +240,21 @@ passes
 }
 // `task.supervise`, `Handle.try_join`, `Scope.failures` and `http.Server.isolate` keep the failure of a task as a value: only the interpreter can (E0526). The refusal of
 // any other build, when the program calls one of them (the library functions are lowered where something calls them).
-fn refuse_supervision(funcs:List[sir.Func])->Res[(),List[Str]]{
+fn refuse_supervision(funcs:List[sir.Func],contain:Bool,target:Int)->Res[(),List[Str]]{
+if contain{
+if target!=codegen.TARGET_WINDOWS and target!=codegen.TARGET_LINUX{
+return err(["error[E0526]: `--contain-traps` is for the x86-64 Windows and Linux targets (`--target windows`, `--target linux`): on the others, and on `freestanding` and `wasm`, a trap ends the program (see `siq explain E0526`)"])
+}
+return ok(())
+}
 for f in funcs{
 if f.name=="http.Server.isolate"{
-return err(["error[E0526]: `http.Server.isolate` (a server that contains the trap of a handler: its client gets a 500 and the next request is served) runs on the interpreter only (`siq run`, `siq test`, `siq test --sim`): in a native, freestanding or wasm program a trap ends the program; serve with `Server.serve` and run several processes under a supervisor of the system, or run the program on the interpreter (see `siq explain E0526`)"])
+return err(["error[E0526]: `http.Server.isolate` (a server that contains the trap of a handler: its client gets a 500 and the next request is served) runs on the interpreter (`siq run`, `siq test`, `siq test --sim`) and, for x86-64 Windows and Linux, in a build with `siq build --contain-traps`: otherwise a native, freestanding or wasm program ends at a trap; serve with `Server.serve` and run several processes under a supervisor of the system, build with `--contain-traps`, or run the program on the interpreter (see `siq explain E0526`)"])
 }
 }
 for f in funcs{
 if f.name=="task.sys_open_supervised"or f.name.starts_with("task.sys_try_join")or f.name=="task.Scope.failures"{
-return err(["error[E0526]: `task.supervise`, `Handle.try_join` and `Scope.failures` (the failure of a task as a value) run on the interpreter only (`siq run`, `siq test`, `siq test --sim`): in a native, freestanding or wasm program a trap ends the program; run the program on the interpreter, or start the tasks in `task.scope` (see `siq explain E0526`)"])
+return err(["error[E0526]: `task.supervise`, `Handle.try_join` and `Scope.failures` (the failure of a task as a value) run on the interpreter (`siq run`, `siq test`, `siq test --sim`) and, for x86-64 Windows and Linux, in a build with `siq build --contain-traps`: otherwise a native, freestanding or wasm program ends at a trap; run the program on the interpreter, build with `--contain-traps`, or start the tasks in `task.scope` (see `siq explain E0526`)"])
 }
 }
 ok(())
@@ -258,7 +264,8 @@ fn native(path:Str,stddir:Str,target:Int,check_leaks:Bool,passes0:Int)->Res[(cod
 let regs=regs_on(passes0)
 let ub=unchecked_bits(target,check_leaks,regs,passes0)?
 let lay=layout_seeds(target,passes0)?
-let passes=flat_env(passes0-(passes0&(codegen.REGCHECK|codegen.TIMEPASSES)))
+let contain=passes0&codegen.CONTAIN!=0
+let passes=flat_env(passes0-(passes0&(codegen.REGCHECK|codegen.TIMEPASSES|codegen.CONTAIN)))
 let checked=match front.program_diag_at(path,stddir,true,true,target_passes(target,passes)){
 ok(r)=>r
 err(f)=>{
@@ -269,7 +276,7 @@ return err([diag.render_human(f.diags,f.source)])
 }
 }
 let p=checked.0
-refuse_supervision(p.0)?
+refuse_supervision(p.0,contain,target)?
 let warnings=if checked.1.is_empty(){""}else{diag.render_human(checked.1,checked.2)}
 let m=match p.2{
 some(x)=>x
@@ -286,6 +293,7 @@ cx1.layout_stack=lay.1
 cx1.layout_heap=lay.2
 cx1.layout_fn=lay.3
 cx1.layout_hdr=lay.4
+cx1.contain=contain
 let n=codegen.compile_native(cx1,p.0,m,p.3,target,check_leaks,files,passes&opt.FLAT!=0 and codegen.flat_target(target),regs)?
 ok((n,warnings))
 }
@@ -407,7 +415,8 @@ pub fn executable_timed(path:Str,stddir:Str,target:Int,check_leaks:Bool,debug:Bo
 let regs=regs_on(passes0)
 let ub=unchecked_bits(target,check_leaks,regs,passes0)?
 let lay=layout_seeds(target,passes0)?
-let passes=flat_env(passes0-(passes0&(codegen.REGCHECK|codegen.TIMEPASSES)))
+let contain=passes0&codegen.CONTAIN!=0
+let passes=flat_env(passes0-(passes0&(codegen.REGCHECK|codegen.TIMEPASSES|codegen.CONTAIN)))
 let checked=match front.program_diag_timed(path,stddir,true,true,target_passes(target,passes),all,tm){
 ok(r)=>r
 err(f)=>{
@@ -429,7 +438,7 @@ for part in checked.2.parts{
 files.push(sir.src_file(part.name,checked.2.text,part.lo,part.hi))
 }
 tm.lap(timing.WARNINGS)
-refuse_supervision(p.0)?
+refuse_supervision(p.0,contain,target)?
 if target==TARGET_WASM{
 let rt_text=match stdsrc.read(stddir,"wasm.wat"){
 ok(t)=>t
@@ -447,6 +456,7 @@ cx1.layout_stack=lay.1
 cx1.layout_heap=lay.2
 cx1.layout_fn=lay.3
 cx1.layout_hdr=lay.4
+cx1.contain=contain
 let n=codegen.compile_native_timed(cx1,p.0,m,p.3,target,check_leaks,files,passes&opt.FLAT!=0 and codegen.flat_target(target),regs,tm)?
 if target==codegen.TARGET_MACOS or target==codegen.TARGET_IOS_APP{
 var imports:List[(Str,Str)]=[]
@@ -722,7 +732,7 @@ proc.quit(if errs.any(|e|lockfile.refused(e)){2}else{1})
 fn quote(s:Str)->Str{
 "'{s.replace("'","'\\''")}'"
 }
-/// `selfhost build [PATH] [-o OUT] [--target windows|linux|linux-arm64|macos|ios-arm64|ios-sim|android-arm64|android-x64|android|freestanding|wasm] [--web] [--exe|--lib|--apk] [--bundle-id ID] [--profile FILE] [--sign IDENTITY] [--std DIR] [--check-leaks]`: compile the file
+/// `selfhost build [PATH] [-o OUT] [--target windows|linux|linux-arm64|macos|ios-arm64|ios-sim|android-arm64|android-x64|android|freestanding|wasm] [--web] [--exe|--lib|--apk] [--bundle-id ID] [--profile FILE] [--sign IDENTITY] [--std DIR] [--check-leaks] [--contain-traps]`: compile the file
 /// or package at PATH (a directory with a `siq.toml`, or a file of a package; the working directory when
 /// absent). The output defaults to `target/NAME` of a package, or the file with its extension replaced.
 pub fn cli(args:List[Str])!fs!env!io!unsafe!ffi!net!time{
@@ -811,6 +821,10 @@ verify=true
 k+=1
 }else if a=="--verify-regs"{
 passes=passes|codegen.REGCHECK
+k+=1
+}else if a=="--contain-traps"{
+// 9.350: a trap in a task under `task.supervise` is contained, natively (x86-64 Windows and Linux).
+passes=passes|codegen.CONTAIN
 k+=1
 }else if a=="--time-passes"{
 // Hidden (9.330): the table of the stages of the build on standard error.

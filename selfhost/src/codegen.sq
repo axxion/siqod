@@ -760,7 +760,7 @@ none
 // calls (to allocate) and reads its operands afterwards.
 // The operations of `Shared[T]` and `Atomic[T]`.
 fn cell_op(name:Str)->Bool{
-["Shared.new","Shared.sys_take","Shared.sys_put","Shared.sys_out","Atomic.new","Atomic.load","Atomic.store","Atomic.swap","Atomic.compare_exchange","Atomic.add"].contains(name)
+["Shared.new","Shared.sys_take","Shared.sys_take_in_place","Shared.sys_put","Shared.sys_out","Atomic.new","Atomic.load","Atomic.store","Atomic.swap","Atomic.compare_exchange","Atomic.add"].contains(name)
 }
 // Which operand of an `eq` of two texts is a literal of 1 to 16 bytes (the other one is then compared in line, 9.56): 0 or 1, else -1.
 fn literal_operand(f:sir.Func,args:List[Int])->Int{
@@ -9728,7 +9728,7 @@ self.a.load(B64,RCX,x64.mem_base(RAX,16))
 self.dup_inline(RCX)
 }
 self.store(v,RAX)
-}else if name=="Shared.sys_take"{
+}else if name=="Shared.sys_take"or name=="Shared.sys_take_in_place"{
 // What the closure holds may go into the value: shared first. Then the lock, and the value out of the cell.
 if self.threads{
 self.load(RDI,args[1])
@@ -9744,6 +9744,15 @@ self.a.call(self.th.lock)
 self.uses_threads=true
 self.a.pop(RCX)
 self.a.pop(RCX)
+if self.cx.contain{
+// The thread notes the lock (9.350): bit 0 says that the closure changes the value in place (`lock`, `update_owned`, the cell of a variable a closure changes).
+let _at=self.memo_table("contain",runtime.C_SLOT)
+self.a.mov_rr(B64,RDI,RCX)
+if name=="Shared.sys_take_in_place"or(args[0]==args[1]and self.is_heap(self.f.ty(v))){
+self.a.alu_ri(x64.ALU_OR,B64,RDI,1)
+}
+self.a.call(self.rt.hold)
+}
 self.cell_load(v,RCX,16)
 }else if name=="Shared.sys_put"{
 self.load(RCX,args[0])
@@ -9754,6 +9763,11 @@ self.a.movq_rx(RAX,0)
 self.load(RAX,args[1])
 }
 self.a.store(B64,x64.mem_base(RCX,16),RAX)
+if self.cx.contain{
+let _at=self.memo_table("contain",runtime.C_SLOT)
+self.a.mov_rr(B64,RDI,RCX)
+self.a.call(self.rt.unhold)
+}
 self.a.mov_ri(RAX,0)
 self.a.store_release(x64.mem_base(RCX,8),RAX)
 }else if name=="Shared.sys_out"{
@@ -9952,10 +9966,19 @@ self.a.bind(alone)
 self.a.load(B64,RAX,x64.mem_data(task_word()))
 self.a.store_imm(B64,x64.mem_data(task_word()),0)
 self.a.bind(done)
+if self.cx.contain{
+// The thread that holds the scheduler's word is known: a trap that it makes cannot be given to a step (the state would stay taken).
+let _at=self.memo_table("contain",runtime.C_SLOT)
+self.a.call(self.rt.sched)
+}
 self.store(v,RAX)
 }else if name=="task.sys_put_word"{
 self.uses_tasks=true
 self.load(RAX,args[0])
+if self.cx.contain{
+let at=self.memo_table("contain",runtime.C_SLOT)
+self.a.store_imm(B64,x64.mem_data(at+runtime.C_OWNER),0)
+}
 if self.threads{
 self.a.store_release(x64.mem_data(task_word()),RAX)
 }else{
@@ -10030,7 +10053,32 @@ self.fstore(v,0)
 self.store(v,RAX)
 }
 }else if name=="task.sys_try_step"{
+if self.cx.contain{
+self.contain_step(v,args)
+}else{
 self.call_closure(v,args[0],slice(args,1,3))
+}
+}else if name=="task.sys_rethrow"and self.cx.contain{
+// A failure kept by a step that contained it (`runtime.contain_routines`): the message of the box, a trap again, in the task that asks.
+let again=self.a.new_label()
+let msg=self.string_label("a task failed")
+self.load(RCX,args[0])
+self.a.lea(RDI,x64.Mem.MLabel(msg))
+self.a.test_rr(B64,RCX,RCX)
+self.a.jcc(x64.CC_E,again)
+// The place of the first trap stays the place of the failure (`runtime.C_WHERE`).
+self.a.push(RCX)
+self.a.push(RCX)
+self.a.call(self.rt.carea)
+self.a.pop(RCX)
+self.a.pop(RCX)
+self.a.load(B64,RDX,x64.mem_base(RCX,16))
+self.a.store(B64,x64.mem_base(RAX,runtime.C_WHERE),RDX)
+self.a.load(B64,RDI,x64.mem_base(RCX,8))
+self.a.bind(again)
+let tr=self.rt.trap
+self.a.call(tr)
+self.site(0)
 }else if name=="task.sys_poll"{
 self.uses_poll=true
 let poll=self.nt.poll
@@ -10057,8 +10105,63 @@ self.site(0)
 self.trap("a task failed")
 }
 }
-// `v = c(args)`: the closure object goes first, then the arguments; its trampoline is at offset 8.
-fn call_closure(mut self,v:Int,c:Int,args:List[Int]){
+// `task.sys_try_step(step, frame, turn, contained)` with `--contain-traps` (9.350). A step that is contained (a task under `task.supervise`) leaves a record on the stack
+// (`runtime.R_LAND`.. : where to go on, the previous record of the thread, the locks held, the registers that a function keeps, the thread's words) and makes it the thread's
+// `TOP`; a trap that reaches `trap` while it is the top gives the step up (`runtime.contain_routines`): the registers and the stack pointer come back from the record, the
+// result is `-2 - w` (the box of the failure), and the code goes on at `land` as after a call that returned. A step that is not contained clears `TOP` for its time, so that a
+// trap in it ends the program, and puts the old one back after.
+fn contain_step(mut self,v:Int,args:List[Int]){
+let _at=self.memo_table("contain",runtime.C_SLOT)
+let plain=self.a.new_label()
+let done=self.a.new_label()
+let land=self.a.new_label()
+self.load(RAX,args[3])
+self.a.movzx_rr(x64.Size.B8,RAX,RAX)
+self.a.test_rr(B64,RAX,RAX)
+self.a.jcc(x64.CC_E,plain)
+self.closure_args(args[0],slice(args,1,3))
+self.a.call(self.rt.carea)
+self.a.push(RAX)
+self.a.push(RBP)
+self.a.push(RBX)
+self.a.push(R12)
+self.a.push(R13)
+self.a.push(R14)
+self.a.push(R15)
+self.a.load(B64,RCX,x64.mem_base(RAX,runtime.C_COUNT))
+self.a.push(RCX)
+self.a.load(B64,RCX,x64.mem_base(RAX,runtime.C_TOP))
+self.a.push(RCX)
+self.a.lea(RCX,x64.Mem.MLabel(land))
+self.a.push(RCX)
+self.a.store(B64,x64.mem_base(RAX,runtime.C_TOP),RSP)
+self.a.load(B64,SCRATCH,x64.mem_base(RDI,8))
+self.a.call_r(SCRATCH)
+self.site(0)
+self.a.bind(land)
+self.a.load(B64,RCX,x64.mem_base(RSP,runtime.R_AREA))
+self.a.load(B64,RDX,x64.mem_base(RSP,runtime.R_OLDTOP))
+self.a.store(B64,x64.mem_base(RCX,runtime.C_TOP),RDX)
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,runtime.R_SIZE)
+self.a.jmp(done)
+self.a.bind(plain)
+self.closure_args(args[0],slice(args,1,3))
+self.a.call(self.rt.carea)
+self.a.push(RAX)
+self.a.load(B64,RCX,x64.mem_base(RAX,runtime.C_TOP))
+self.a.push(RCX)
+self.a.store_imm(B64,x64.mem_base(RAX,runtime.C_TOP),0)
+self.a.load(B64,SCRATCH,x64.mem_base(RDI,8))
+self.a.call_r(SCRATCH)
+self.site(0)
+self.a.pop(RCX)
+self.a.pop(RDX)
+self.a.store(B64,x64.mem_base(RDX,runtime.C_TOP),RCX)
+self.a.bind(done)
+self.store(v,RAX)
+}
+// The closure object and the arguments of a call of a closure move to where a call takes them.
+fn closure_args(mut self,c:Int,args:List[Int]){
 var all:List[Int]=[c]
 for a in args{
 all.push(a)
@@ -10073,6 +10176,10 @@ for k in 0..all.len(){
 moves.push((dests[k],self.loc[all[k]],self.is_float(all[k])))
 }
 self.parallel_move(moves)
+}
+// `v = c(args)`: the closure object goes first, then the arguments; its trampoline is at offset 8.
+fn call_closure(mut self,v:Int,c:Int,args:List[Int]){
+self.closure_args(c,args)
 self.a.load(B64,SCRATCH,x64.mem_base(RDI,8))
 self.a.call_r(SCRATCH)
 self.site(0)
@@ -10681,7 +10788,7 @@ self.a.alu_rm(x64.ALU_CMP,B64,RAX,x64.mem_data(cb_word()))
 self.a.jcc(x64.CC_E,fine)
 let l=self.string_label("a C callback arrived on a thread that Siqod did not start: callbacks run on the thread that took the address with `Ptr.of` or on a thread of the scheduler's pool")
 self.a.lea(RDI,x64.Mem.MLabel(l))
-self.a.call(self.rt.trap)
+self.a.call(self.rt.fatal)
 self.a.bind(fine)
 self.a.pop(RCX)
 self.a.pop(R8)
@@ -10768,6 +10875,19 @@ self.a.movdqu_store(x64.mem_base(RSP,8+16*k),6+k)
 self.fenv_guard_here()
 if simple{
 self.thread_check()
+}
+if self.cx.contain{
+// 9.350: a trap in a callback must not jump over the frames of foreign code: no step is open for the time of the callback (r8 and the arguments are kept).
+let _at=self.memo_table("contain",runtime.C_SLOT)
+self.a.push(R8)
+self.a.call(self.rt.carea)
+self.a.pop(R8)
+self.a.load(B64,R10,x64.mem_base(RAX,runtime.C_TOP))
+self.a.push(RAX)
+self.a.push(R10)
+self.a.store_imm(B64,x64.mem_base(RAX,runtime.C_TOP),0)
+}
+if simple{
 var moves:List[(Loc,Loc,Bool)]=[]
 let ins=internal.unwrap_or([])
 let outs=from_c.unwrap_or([])
@@ -10795,8 +10915,13 @@ if arm{
 self.a.mov_rr(B64,RDI,RAX)
 }
 }else{
-let in_base=if arm{40+160}else{extra+8*saved.len()+8+(if win{32}else{0})}
+let in_base=if arm{40+160}else{extra+8*saved.len()+8+(if win{32}else{0})+(if self.cx.contain{16}else{0})}
 self.cthunk_agg(f,fid,in_base)
+}
+if self.cx.contain{
+self.a.pop(R10)
+self.a.pop(R11)
+self.a.store(B64,x64.mem_base(R11,runtime.C_TOP),R10)
 }
 if arm{
 self.a.alu_ri(x64.ALU_ADD,B64,RSP,40)
@@ -11234,13 +11359,15 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_bits:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),tm:timing.off()}
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_bits:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),tm:timing.off()}
 return g
 }
 // Bit of the `passes` of `siq build` that turns on the register allocation checker (`--verify-regs`); `build.sq` takes it out before the passes see it.
 pub const REGCHECK=1<<40
 // Bit of the `passes` of `siq build` for `--time-passes` (hidden, 9.330); `build.sq` takes it out too.
 pub const TIMEPASSES=1<<41
+// `--contain-traps` (9.350): native containment of a trap at `task.sys_try_step`; `build.sq` takes the bit out before the passes see it.
+pub const CONTAIN=1<<42
 pub const TARGET_LINUX=0
 pub const TARGET_WINDOWS=1
 // macOS AArch64: the Linux runtime translated to AArch64, its system calls made through libSystem
@@ -11539,7 +11666,7 @@ _=>{}
 }
 // A RISC-V image starts at its first word: a jump to the entry.
 var boot=-1
-g.rt=runtime.new_runtime(mut g.a)
+g.rt=runtime.new_runtime(mut g.a,cx.contain)
 g.a.bind(g.rt.code)
 if target==TARGET_FREESTANDING_RISCV64{
 // (after `rt.code`, the base of the offsets of the call sites the traces use)
@@ -11667,7 +11794,13 @@ threads.emit(mut g.a,g.rt,g.th,os,allow,real_wait,mut g.st,mut im,g.profiling)
 g.imports=im.names
 g.libs=im.libs
 }
-let opts=runtime.RuntimeOptions{check_leaks:check_leaks,threads:g.threads,count_at:count_at,stack_pad:if cx.layout_stack>0{16*layout_draw(cx.layout_stack-1,1,257)}else{-1},heap_pad:if cx.layout_heap>0{16*layout_draw(cx.layout_heap-1,2,256)}else{0}}
+var contain_at=-1
+for m in g.memo{
+if m.0=="contain"{
+contain_at=m.1
+}
+}
+let opts=runtime.RuntimeOptions{check_leaks:check_leaks,threads:g.threads,count_at:count_at,stack_pad:if cx.layout_stack>0{16*layout_draw(cx.layout_stack-1,1,257)}else{-1},heap_pad:if cx.layout_heap>0{16*layout_draw(cx.layout_heap-1,2,256)}else{0},contain:contain_at}
 var base_data=if g.memo_bytes>0{memo_base()+g.memo_bytes}else if g.uses_fakes{fake_word(7)}else if g.uses_tasks{cancel_word()+8}else{runtime.DATA_SIZE}
 if g.uses_callbacks and base_data<memo_base(){
 base_data=memo_base()
