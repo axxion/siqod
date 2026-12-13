@@ -44,7 +44,8 @@ fn the_programs_print_the_same_lines_on_the_interpreter() {
         let dir = common::scratch(&format!("fakethr-interp-{name}"));
         std::fs::copy(source(name), dir.join(format!("{name}.sq"))).unwrap();
         let o = common::siq_in(&dir, &["run", &format!("{name}.sq")]);
-        assert_eq!((o.status, lines(&o.stdout).as_str(), o.stderr.as_str()), (0, want, ""), "{name} on the interpreter");
+        // (a program that seeds the generator in `main` on purpose is told so by W0015: 9.296)
+        assert_eq!((o.status, lines(&o.stdout).as_str(), common::without_warning(&o.stderr, "W0015").as_str()), (0, want, ""), "{name} on the interpreter");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

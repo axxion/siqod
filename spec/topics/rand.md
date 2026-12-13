@@ -21,38 +21,29 @@ The kernel's CSPRNG, through one call on each target: `getrandom` on Linux (no f
 
 ## Tests: a source you choose
 
-`with rand = rand.seeded(seed) { ... }` replaces the system's generator in everything the block calls, as `with time = time.fixed(ms)` replaces the clock: `rand.bytes`, `rand.int`, `rand.token`, `rand.shuffle` and the salt of `crypto.password_hash` then repeat for a seed, on every target and every run. The generator is SplitMix64 (the seed is the first state, eight bytes to a step, little-endian): fast and **not secure**, because its output tells the next; it is for tests, never for keys. Blocks nest; the outer source goes on where it stopped. The replacement is one word of the program, shared by its tasks: set it in a test, not in a server.
+`with rand = rand.seeded(seed) { ... }` replaces the system's generator in everything the block calls, as `with time = time.fixed(ms)` replaces the clock: `rand.bytes`, `rand.int`, `rand.token`, `rand.shuffle` and the salt of `crypto.password_hash` then repeat for a seed, on every target and every run. The generator is SplitMix64 (the seed is the first state, eight bytes to a step, little-endian): fast and **not secure**, because its output tells the next; it is for tests, never for keys. Blocks nest; the outer source goes on where it stopped. The replacement is one word of the program, shared by its tasks: set it in a test, not in a server: `siq check` warns (W0015) for a `with rand = ..` outside a `test`, `prop`, `fuzz` or `bench` block.
 
-```siqod run
+```siqod
 use std.rand
 
 fn session_id() -> Str !rand {
     rand.token(12)
 }
 
-fn main() {
+test "a seed repeats the numbers" {
     with rand = rand.seeded(7) {
-        print(session_id())
-        print(rand.int(10, 20))
-        print(rand.hex(3))
+        assert session_id() == "1w0yWeThy2McZjz0"
+        assert rand.int(10, 20) == 18
+        assert rand.hex(3) == "cb293e"
         var xs = [1, 2, 3, 4, 5]
         rand.shuffle(mut xs)
-        print(xs.sorted())
+        assert xs.sorted() == [1, 2, 3, 4, 5]
     }
     with rand = rand.seeded(7) {
-        print(session_id())
+        assert session_id() == "1w0yWeThy2McZjz0"
     }
-    print(rand.token(16).len())
+    assert rand.token(16).len() == 22
 }
-```
-
-```output
-1w0yWeThy2McZjz0
-18
-cb293e
-[1, 2, 3, 4, 5]
-1w0yWeThy2McZjz0
-22
 ```
 
 `rand.Seeded` has one method, `bytes(mut self, n)`, to draw from a generator you hold yourself.

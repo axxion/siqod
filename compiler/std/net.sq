@@ -1397,11 +1397,14 @@ servers.push(words[1])
 }
 }
 }
-// The A and AAAA queries (the identifier of a query is 4660 plus its kind).
-let qs=[net.dns_query(host,1),net.dns_query(host,28)]
+// The A and AAAA queries (random identifiers, the name in random case).
+let qs=net.dns_queries(host)
+if qs.is_empty(){
+return[]
+}
 for server in servers{
 if net.is_ip(server){
-let ips=net.dns_ask(server,qs)
+let ips=net.dns_ask(server,53,qs)
 if not ips.is_empty(){
 return ips
 }
@@ -1409,34 +1412,48 @@ return ips
 }
 []
 }
-// The addresses `server` answers for the two queries, both sent from one UDP socket: the first reply may take two
-// seconds, the other 200 ms more once the A reply came.
-fn dns_ask(server:Str,qs:List[Bytes])->List[Str]!net{
+// The addresses `server` answers on `port` for the two queries, both sent from one UDP socket: the first reply may take two
+// seconds, the other 200 ms more once the A reply came. A datagram counts only when it comes from the address and port that were
+// asked and `dns_read` takes it for the answer to a query; anything else is dropped without a word (a forged reply is not an
+// error, the real one may still come). A reply cut short (TC) is asked again over TCP.
+fn dns_ask(server:Str,port:Int,qs:List[Bytes])->List[Str]!net{
 let any=if server.contains(":"){"[::]:0"}else{"0.0.0.0:0"}
 let sock=match net.udp_bind(any){
 ok(s)=>s
-err(net.Err.Unsupported)=>return net.dns_ask_legacy(server,qs)
 err(_)=>return[]
 }
-let to=net.Addr{host:server,port:53}
+let to=net.Addr{host:server,port:port}
+let want=net.addr_of(net.sockaddr(server,port))
 for q in qs{
 let _sent=sock.send_to(to,q)
 }
-var replies=[Bytes.of([]),Bytes.of([])]
+var found:List[List[Str]]=[[],[]]
+var done=[false,false]
+var cut=[false,false]
 var until=net.deadline(2000)
 loop{
 match sock.try_recv_from(){
 ok(some(got))=>{
-let r=got.0
+let(r,from)=got
+if from==want{
 for k in 0..2{
-if r.len()>=12 and r[0..2]==qs[k][0..2]and replies[k].is_empty(){
-replies[k]=r
-if k==0 and replies[1].is_empty()and not net.dns_answers(r).is_empty(){
+if not done[k]and not cut[k]{
+let(state,ips)=net.dns_read(qs[k],r)
+if state==1{
+done[k]=true
+found[k]=ips
+if k==0 and not done[1]and not ips.is_empty(){
 until=net.deadline(200)
 }
+break
+}else if state==2{
+cut[k]=true
+break
 }
 }
-if not replies[0].is_empty()and not replies[1].is_empty(){
+}
+}
+if(done[0]or cut[0])and(done[1]or cut[1]){
 break
 }
 }
@@ -1449,85 +1466,319 @@ err(_)=>break
 }
 }
 sock.close()
-net.dns_answers(replies[0])+net.dns_answers(replies[1])
+for k in 0..2{
+if cut[k]{
+found[k]=net.dns_tcp(server,port,qs[k])
 }
-// The same on sockets that sent their query when they opened (`sys_udp`), for the interpreter, whose host has no UDP of its own yet.
-fn dns_ask_legacy(server:Str,qs:List[Bytes])->List[Str]!net{
-let fds=qs.map(|q|net.sys_udp(net.sockaddr(server,53),q))
-let first=net.ask(fds[0],qs[0],net.deadline(2000))
-let second=net.ask(fds[1],qs[1],net.deadline(if first.is_empty(){2000}else{200}))
-net.dns_answers(first)+net.dns_answers(second)
 }
-// The reply on the UDP socket `fd` (closed then) to the query `q`, or nothing by the time `until`.
-fn ask(fd:Int,q:Bytes,until:Int)->Bytes!net{
-if fd<0{
-return Bytes.of([])
+found[0]+found[1]
 }
+// The reply to `q` over TCP (a 2-byte length before each message), for a server that cut its UDP reply short; nothing when
+// the connection fails, takes over three seconds or gives a message that is not the answer.
+fn dns_tcp(server:Str,port:Int,q:Bytes)->List[Str]!net{
+let c=match net.connect_within(server,port,2000){
+ok(c)=>c.with_timeout(2000)
+err(_)=>return[]
+}
+let until=net.deadline(3000)
+if c.write_bytes(Bytes.of([q.len()>>8,q.len()&255]).plus(q)).is_err(){
+c.close()
+return[]
+}
+var buf=Bytes.of([])
+var out:List[Str]=[]
 loop{
-let(n,reply)=net.sys_read_bytes(fd,2048)
-if n>=12 and reply[0..2]==q[0..2]{
-net.sys_close(fd)
-return reply
+if buf.len()>=2 and buf.len()>=2+buf[0]*256+buf[1]{
+let(state,ips)=net.dns_read(q,buf[2..2+buf[0]*256+buf[1]])
+if state==1{
+out=ips
 }
-if n<0 and n!=-1 or net.wait(fd,false,until).is_err(){
-net.sys_close(fd)
-return Bytes.of([])
+break
+}
+if task.sys_now()>=until{
+break
+}
+match c.read_bytes(){
+ok(more)=>{
+if more.len()==0{
+break
+}
+buf=buf.plus(more)
+}
+err(_)=>break
 }
 }
+c.close()
+out
 }
-// A DNS query for the records of `host` of type `kind` (1: A, 28: AAAA), with recursion desired.
-fn dns_query(host:Str,kind:Int)->Bytes{
-var parts=[Bytes.of([18,52+kind/28,1,0,0,1,0,0,0,0,0,0])]
+/// The addresses of `host` (IPv4 first, then IPv6) asked of the DNS server `server` over UDP, nothing else consulted (no hosts
+/// file, no other server): `NotFound` when it gives none within two seconds. A reply counts only when it comes from that address
+/// and port, repeats the random identifier and the question (the name in the random upper and lower case it was sent in), and
+/// the addresses are those of the asked name or of the end of a chain of at most 8 CNAME records in the same reply.
+pub fn resolve_via(server:net.Addr,host:Str)->Res[List[Str],net.Err]!net{
+if net.sys_fake()!=0 or not net.is_ip(server.host){
+return err(net.Err.NotFound(host))
+}
+let qs=net.dns_queries(host)
+if qs.is_empty(){
+return err(net.Err.NotFound(host))
+}
+let found=net.dns_ask(server.host,server.port,qs)
+if found.is_empty(){
+return err(net.Err.NotFound(host))
+}
+ok(found)
+}
+/// The addresses in the DNS message `reply` when it answers the message `query` (a question of type A or AAAA, in the form of RFC 1035), for a
+/// program that speaks DNS over another way than `resolve_via` (over HTTPS, over TLS, to a multicast group): `some(addresses)` (none when the
+/// reply says there are none, or has an error code) when the reply has the identifier of the query, is a response to a standard query with
+/// exactly its question, and every record in it is of the asked name or of the end of a chain of at most 8 CNAME records; `none` for
+/// anything else, and for a reply cut short (TC), which the program asks again by a way that has room. It reads the bytes and does nothing else.
+pub fn dns_reply_addresses(query:Bytes,reply:Bytes)->Opt[List[Str]]{
+let(state,ips)=net.dns_read(query,reply)
+if state==1{some(ips)}else{none}
+}
+// The A and AAAA queries for `host`, each with an identifier of its own and the name spelled in random case; none when the name
+// cannot be asked (a label over 63 bytes or empty, a name over 253 bytes) or the system gives no random bytes.
+fn dns_queries(host:Str)->List[Bytes]!net{
+let name=if host.ends_with("."){host[0..host.byte_len()-1]}else{host}
+if name.byte_len()==0 or name.byte_len()>253{
+return[]
+}
+for label in name.split("."){
+if label.byte_len()==0 or label.byte_len()>63{
+return[]
+}
+}
+let ids=net.dns_ids(2)
+let rnd=net.sys_random(32)
+if ids.len()<2 or rnd.len()<32{
+return[]
+}
+[net.dns_query(name,1,ids[0],rnd),net.dns_query(name,28,ids[1],rnd)]
+}
+// `n` different identifiers of 16 bits from the system's random bytes (fewer when it gives none: the caller asks nothing then).
+fn dns_ids(n:Int)->List[Int]!net{
+var out:List[Int]=[]
+var rounds=0
+while out.len()<n and rounds<64{
+rounds+=1
+let b=net.sys_random(2*(n-out.len()))
+var i=0
+while i+1<b.len()and out.len()<n{
+let id=b[i]*256+b[i+1]
+if not out.contains(id){
+out.push(id)
+}
+i+=2
+}
+}
+if out.len()<n{
+return[]
+}
+out
+}
+// A DNS query with the identifier `id` for the records of `host` of type `kind` (1: A, 28: AAAA), with recursion desired. The
+// letters of the name are spelled in upper or lower case by the bits of `rnd` (32 bytes), a server that echoes the question
+// echoes the spelling too, and a forger has to guess it ("0x20").
+fn dns_query(host:Str,kind:Int,id:Int,rnd:Bytes)->Bytes{
+var parts=[Bytes.of([id>>8,id&255,1,0,0,1,0,0,0,0,0,0])]
+var bit=0
 for label in host.split("."){
 parts.push(Bytes.of([label.byte_len()]))
-parts.push(label.to_bytes())
+var spelled:List[Int]=[]
+for x in label.to_bytes().to_list(){
+let up=(rnd[(bit/8)%rnd.len()]>>(bit%8))&1
+bit+=1
+if x>=97 and x<=122 and up==1{
+spelled.push(x-32)
+}else{
+spelled.push(x)
+}
+}
+parts.push(Bytes.of(spelled))
 }
 parts.push(Bytes.of([0,0,kind,0,1]))
 Bytes.join_all(parts)
 }
-// The addresses in the A and AAAA records of a DNS reply.
-fn dns_answers(r:Bytes)->List[Str]{
-var out:List[Str]=[]
-if r.len()<12 or(r[3]&15)!=0{
-return out
-}
-let questions=r[4]*256+r[5]
-let answers=r[6]*256+r[7]
-var at=12
-for _q in 0..questions{
-at=net.skip_name(r,at)+4
-}
-for _a in 0..answers{
-at=net.skip_name(r,at)
-if at+10>r.len(){
-return out
-}
-let kind=r[at]*256+r[at+1]
-let size=r[at+8]*256+r[at+9]
-at+=10
-if kind==1 and size==4 and at+4<=r.len(){
-out.push("{r[at]}.{r[at+1]}.{r[at+2]}.{r[at+3]}")
-}else if kind==28 and size==16 and at+16<=r.len(){
-out.push(net.ip6_text(r[at..at+16].to_list()))
-}
-at+=size
-}
-out
-}
-// The offset after a (possibly compressed) name.
-fn skip_name(r:Bytes,from:Int)->Int{
+// The name at `from` in the DNS message `r`, as its labels (a length and the bytes of each, then 0) without compression, and the
+// offset where the name ends in the message; none when it is malformed: a label of 64 bytes or more (the reserved label types),
+// a pointer that does not point back, more than 16 pointers, a name over 255 bytes, or the end of the message.
+fn dns_name(r:Bytes,from:Int)->Opt[(Bytes,Int)]{
+var out:List[Int]=[]
 var at=from
-while at<r.len(){
+var next=-1
+var jumps=0
+loop{
+if at>=r.len(){
+return none
+}
 let n=r[at]
 if n==0{
-return at+1
+out.push(0)
+if next<0{
+next=at+1
+}
+return some((Bytes.of(out),next))
 }
 if n>=192{
-return at+2
+if at+1>=r.len(){
+return none
+}
+let to=(n&63)*256+r[at+1]
+if next<0{
+next=at+2
+}
+jumps+=1
+if jumps>16 or to>=at{
+return none
+}
+at=to
+}else if n>=64{
+return none
+}else{
+if at+1+n>r.len()or out.len()+n+2>255{
+return none
+}
+out.push(n)
+for i in 0..n{
+out.push(r[at+1+i])
 }
 at+=n+1
 }
-at
+}
+}
+// The bytes of a name with the letters in lower case (names are the same without regard to case).
+fn dns_fold(b:Bytes)->Bytes{
+var out:List[Int]=[]
+for x in b.to_list(){
+out.push(if x>=65 and x<=90{x+32}else{x})
+}
+Bytes.of(out)
+}
+// Whether the bytes have a capital and a small letter.
+fn dns_mixed(b:Bytes)->Bool{
+var up=false
+var low=false
+for x in b.to_list(){
+if x>=65 and x<=90{
+up=true
+}else if x>=97 and x<=122{
+low=true
+}
+}
+up and low
+}
+// What the datagram `r` is to the query `q`: (0, nothing) not an answer to it, so it is dropped (another identifier, not a response,
+// not a standard query, not exactly the one question, another name, type or class, or a name, a CNAME chain or a record that does
+// not hold together); (2, nothing) an answer cut short (TC); (1, the addresses) an answer, with the A or AAAA records the query
+// asked for whose owner is the asked name or the end of a chain of at most 8 CNAME records of the reply, none when the server
+// says it has none (an error code in the reply, or no such record). The question must come back in the spelling it was sent
+// in, or all in one case (a server that does not echo it); a spelling of mixed case that differs is a forger's guess.
+fn dns_read(q:Bytes,r:Bytes)->(Int,List[Str]){
+if r.len()<12 or q.len()<12 or r[0..2]!=q[0..2]or(r[2]&128)==0 or((r[2]>>3)&15)!=0 or r[4]!=0 or r[5]!=1{
+return(0,[])
+}
+let qn=match net.dns_name(q,12){
+some(x)=>x
+none=>return(0,[])
+}
+let rn=match net.dns_name(r,12){
+some(x)=>x
+none=>return(0,[])
+}
+let qa=qn.1
+let ra=rn.1
+if qa+4>q.len()or ra+4>r.len()or r[ra..ra+4]!=q[qa..qa+4]{
+return(0,[])
+}
+let asked=net.dns_fold(qn.0)
+if net.dns_fold(rn.0)!=asked or(rn.0!=qn.0 and net.dns_mixed(rn.0)){
+return(0,[])
+}
+if(r[2]&2)!=0{
+return(2,[])
+}
+if(r[3]&15)!=0{
+return(1,[])
+}
+let asked_kind=q[qa]*256+q[qa+1]
+var owners:List[Bytes]=[]
+var kinds:List[Int]=[]
+var starts:List[Int]=[]
+var sizes:List[Int]=[]
+var targets:List[Bytes]=[]
+var at=ra+4
+for _a in 0..r[6]*256+r[7]{
+let named=match net.dns_name(r,at){
+some(x)=>x
+none=>return(0,[])
+}
+at=named.1
+if at+10>r.len(){
+return(0,[])
+}
+let kind=r[at]*256+r[at+1]
+let size=r[at+8]*256+r[at+9]
+let inet=r[at+2]==0 and r[at+3]==1
+at+=10
+if at+size>r.len(){
+return(0,[])
+}
+var target=Bytes.of([])
+if kind==5 and inet{
+match net.dns_name(r,at){
+some(t)=>{
+if t.1>at+size{
+return(0,[])
+}
+target=net.dns_fold(t.0)
+}
+none=>return(0,[])
+}
+}
+owners.push(net.dns_fold(named.0))
+kinds.push(if inet{kind}else{0})
+starts.push(at)
+sizes.push(size)
+targets.push(target)
+at+=size
+}
+var cur=asked
+var seen=[asked]
+loop{
+var next=Bytes.of([])
+for i in 0..kinds.len(){
+if kinds[i]==5 and owners[i]==cur{
+next=targets[i]
+break
+}
+}
+if next.len()==0{
+break
+}
+if seen.contains(next)or seen.len()>8{
+return(0,[])
+}
+seen.push(next)
+cur=next
+}
+var out:List[Str]=[]
+for i in 0..kinds.len(){
+if not seen.contains(owners[i]){
+return(0,[])
+}
+if owners[i]!=cur or kinds[i]!=asked_kind{
+continue
+}
+let s=starts[i]
+if kinds[i]==1 and sizes[i]==4{
+out.push("{r[s]}.{r[s+1]}.{r[s+2]}.{r[s+3]}")
+}else if kinds[i]==28 and sizes[i]==16{
+out.push(net.ip6_text(r[s..s+16].to_list()))
+}
+}
+(1,out)
 }
 // System interface. Results below zero are statuses: -1 not ready yet, -2 refused, -3 reset, -4 in
 // use, -5 not found, -6 unreachable, -7 no system resolver, or -1000 minus the system error code.
@@ -1630,25 +1881,180 @@ pub(pkg) fn sys_wall()->Int!net
 pub(pkg) fn sys_roots()->(Int,List[Bytes])!net
 // Tests of the private DNS message code (`siq test std.net`).
 test"a DNS query asks for the A records of each label"{
-let q=net.dns_query("example.com",1)
+let q=net.dns_query("example.com",1,4660,Bytes.of([0]*32))
 assert q.len()==29
 assert q[0..6]==Bytes.of([18,52,1,0,0,1])
 assert q[12..21]==Bytes.of([7]).plus("example".to_bytes()).plus(Bytes.of([3]))
 assert q[25..29]==Bytes.of([0,1,0,1])
+assert net.dns_query("example.com",28,1,Bytes.of([0]*32))[25..29]==Bytes.of([0,28,0,1])
+}
+// The pieces of a forged or honest reply to the query `q`: its header with `flags` and `n` answers, then the records `an`.
+fn dns_test_reply(q:Bytes,flags:Int,n:Int,an:List[Int])->Bytes{
+var h=q.to_list()
+h[2]=flags>>8
+h[3]=flags&255
+h[6]=n>>8
+h[7]=n&255
+Bytes.of(h+an)
+}
+// One record: the owner name (as bytes), the type, class IN, a time to live of 60 and the data.
+fn dns_test_rr(owner:List[Int],kind:Int,data:List[Int])->List[Int]{
+owner+[kind>>8,kind&255,0,1,0,0,0,60,0,data.len()]+data
 }
 test"the addresses of a DNS reply, past a compressed name"{
-let q=net.dns_query("a.io",1)
-var reply=q.to_list()
-reply[2]=129
-reply[3]=128
-reply[7]=2
-for(kind,ip)in[(5,[9,9,9,9]),(1,[93,184,216,34])]{
-reply=reply+[192,12,0,kind,0,1,0,0,0,60,0,4]+ip
+let q=net.dns_query("a.io",1,4660,Bytes.of([0]*32))
+var an:List[Int]=[]
+for(kind,data)in[(5,[1,98,2,105,111,0]),(1,[93,184,216,34])]{
+an=an+net.dns_test_rr([192,12],kind,data)
 }
-assert net.dns_answers(Bytes.of(reply))==["93.184.216.34"]
-reply[3]=131
-assert net.dns_answers(Bytes.of(reply)).is_empty()
-assert net.dns_answers(Bytes.of([1,2,3])).is_empty()
+// the CNAME leads from the asked name to `b.io`, whose record is not for the asked name: nothing is taken from it.
+let honest=net.dns_test_reply(q,33152,2,an)
+assert net.dns_read(q,honest)==(1,[])
+let direct=net.dns_test_reply(q,33152,2,net.dns_test_rr([192,12],28,[0]*16)+net.dns_test_rr([192,12],1,[93,184,216,34]))
+assert net.dns_read(q,direct)==(1,["93.184.216.34"])
+let qa=net.dns_query("a.io",28,4660,Bytes.of([0]*32))
+assert net.dns_read(qa,net.dns_test_reply(qa,33152,1,net.dns_test_rr([192,12],28,[0]*15+[1])))==(1,["::1"])
+// an A record in the answer to the AAAA query is not taken
+assert net.dns_read(qa,net.dns_test_reply(qa,33152,1,net.dns_test_rr([192,12],1,[6,6,6,6])))==(1,[])
+// an error code in the reply, or none of the asked type: an answer, with no address
+assert net.dns_read(q,net.dns_test_reply(q,33155,0,[]))==(1,[])
+assert net.dns_read(q,net.dns_test_reply(q,33152,0,[]))==(1,[])
+assert net.dns_read(Bytes.of([1,2,3]),Bytes.of([1,2,3])).0==0
+}
+test"a forged DNS reply is not an answer"{
+let q=net.dns_query("a.io",1,4660,Bytes.of([0]*32))
+let rr=net.dns_test_rr([192,12],1,[6,6,6,6])
+assert net.dns_read(q,net.dns_test_reply(q,33152,1,rr))==(1,["6.6.6.6"])
+// another identifier
+var other=net.dns_test_reply(q,33152,1,rr).to_list()
+other[1]=other[1]^1
+assert net.dns_read(q,Bytes.of(other)).0==0
+// not a response, and not a standard query
+assert net.dns_read(q,net.dns_test_reply(q,256,1,rr)).0==0
+assert net.dns_read(q,net.dns_test_reply(q,33152+8192,1,rr)).0==0
+// another question: name, type, class, or two questions or none
+for bad in[net.dns_query("b.io",1,4660,Bytes.of([0]*32)),net.dns_query("a.io",28,4660,Bytes.of([0]*32)),net.dns_query("a.io.x",1,4660,Bytes.of([0]*32))]{
+assert net.dns_read(q,net.dns_test_reply(bad,33152,1,rr)).0==0
+}
+var classes=net.dns_test_reply(q,33152,1,rr).to_list()
+classes[21]=3
+assert net.dns_read(q,Bytes.of(classes)).0==0
+var none_=net.dns_test_reply(q,33152,1,rr).to_list()
+none_[5]=0
+assert net.dns_read(q,Bytes.of(none_)).0==0
+none_[5]=2
+assert net.dns_read(q,Bytes.of(none_)).0==0
+// an address for a name that was not asked
+let evil=[4,101,118,105,108,2,105,111,0]
+assert net.dns_read(q,net.dns_test_reply(q,33152,1,net.dns_test_rr(evil,1,[6,6,6,6]))).0==0
+assert net.dns_read(q,net.dns_test_reply(q,33152,2,rr+net.dns_test_rr(evil,1,[6,6,6,6]))).0==0
+// a record that runs past the end, a name that points at itself or forward
+assert net.dns_read(q,net.dns_test_reply(q,33152,1,rr+[7])).0==1
+assert net.dns_read(q,net.dns_test_reply(q,33152,2,rr)).0==0
+assert net.dns_read(q,net.dns_test_reply(q,33152,1,rr[0..14])).0==0
+assert net.dns_read(q,net.dns_test_reply(q,33152,1,net.dns_test_rr([192,22],1,[6,6,6,6]))).0==0
+assert net.dns_read(q,net.dns_test_reply(q,33152,1,net.dns_test_rr([192,200],1,[6,6,6,6]))).0==0
+assert net.dns_read(q,net.dns_test_reply(q,33152,1,net.dns_test_rr([64,1],1,[6,6,6,6]))).0==0
+// a datagram cut short is asked again over TCP
+assert net.dns_read(q,net.dns_test_reply(q,33152+512,0,[])).0==2
+assert net.dns_read(q,net.dns_test_reply(q,33152+512,1,rr)).0==2
+}
+test"a CNAME chain of a DNS reply: 8 links are followed, loops and 9 are not"{
+let q=net.dns_query("a.io",1,4660,Bytes.of([0]*32))
+let tail=[2,105,111,0]
+// the name of link `i` is `<letter i>.io`
+let nm=|i:Int|[1,97+i]+tail
+for links in[1,7,8,9,10]{
+var an:List[Int]=[]
+for i in 0..links{
+an=an+net.dns_test_rr(nm(i),5,nm(i+1))
+}
+an=an+net.dns_test_rr(nm(links),1,[9,9,9,9])+net.dns_test_rr(nm(0),1,[6,6,6,6])
+let got=net.dns_read(q,net.dns_test_reply(q,33152,links+2,an))
+if links<=8{
+assert got==(1,["9.9.9.9"])
+}else{
+assert got.0==0
+}
+}
+// a loop of two, a name that is its own target, a loop that comes back to the first
+let two=net.dns_test_rr(nm(0),5,nm(1))+net.dns_test_rr(nm(1),5,nm(0))
+assert net.dns_read(q,net.dns_test_reply(q,33152,2,two)).0==0
+assert net.dns_read(q,net.dns_test_reply(q,33152,1,net.dns_test_rr(nm(0),5,nm(0)))).0==0
+// the order of the records does not matter
+let back=net.dns_test_rr(nm(1),1,[9,9,9,9])+net.dns_test_rr(nm(0),5,nm(1))
+assert net.dns_read(q,net.dns_test_reply(q,33152,2,back))==(1,["9.9.9.9"])
+}
+test"the spelling of the question in a DNS reply"{
+let q=net.dns_query("ab.io",1,4660,Bytes.of([1]+[0]*31))
+assert q[13..15]==Bytes.of([65,98])
+let rr=[192,12,0,1,0,1,0,0,0,60,0,4,9,9,9,9]
+let echo=|name:List[Int]|{
+var r=net.dns_test_reply(q,33152,1,rr).to_list()
+r[13]=name[0]
+r[14]=name[1]
+Bytes.of(r)
+}
+// the same spelling, or all small letters (a server that does not echo it)
+assert net.dns_read(q,echo([65,98])).0==1
+assert net.dns_read(q,echo([97,98])).0==1
+// another mixed spelling is a guess
+assert net.dns_read(q,echo([97,66])).0==0
+assert net.dns_read(q,echo([65,66])).0==0
+assert net.dns_read(q,echo([97,99])).0==0
+}
+test"DNS identifiers and queries come from random bytes"{
+let ids=net.dns_ids(1000)
+assert ids.len()==1000
+var seen:List[Bool]=[false]*65536
+var distinct=0
+var high=0
+for id in ids{
+assert id>=0 and id<65536
+if not seen[id]{
+seen[id]=true
+distinct+=1
+}
+if id>=32768{
+high+=1
+}
+}
+assert distinct==1000
+assert high>400 and high<600
+var upper=0
+var lower=0
+for _i in 0..40{
+let qs=net.dns_queries("Example.com")
+assert qs.len()==2
+assert qs[0][0..2]!=qs[1][0..2]
+assert qs[0][2..12]==Bytes.of([1,0,0,1,0,0,0,0,0,0])
+assert net.dns_fold(qs[0][13..20])==Bytes.of("example".to_bytes().to_list())
+assert qs[0][25..29]==Bytes.of([0,1,0,1])and qs[1][25..29]==Bytes.of([0,28,0,1])
+for x in qs[0][13..20].to_list(){
+if x<=90{
+upper+=1
+}else{
+lower+=1
+}
+}
+}
+assert upper>100 and lower>100
+// 4660 and its kind are no longer the identifiers
+var same=0
+for _i in 0..50{
+let qs=net.dns_queries("a.io")
+if qs[0][0..2]==Bytes.of([18,52])and qs[1][0..2]==Bytes.of([18,53]){
+same+=1
+}
+}
+assert same==0
+// names that cannot be asked
+assert net.dns_queries("").is_empty()
+assert net.dns_queries("a..io").is_empty()
+assert net.dns_queries("{"x".repeat(64)}.io").is_empty()
+assert net.dns_queries("{"x".repeat(63)}.io").len()==2
+assert net.dns_queries("{"x.".repeat(127)}x").is_empty()
+assert net.dns_queries("a.io.").len()==2
 }
 test"addresses in network order"{
 assert net.sockaddr("10.1.2.3",80)[0..8]==Bytes.of([2,0,0,80,10,1,2,3])

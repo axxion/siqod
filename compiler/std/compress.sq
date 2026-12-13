@@ -10,6 +10,8 @@ Bad(Str)
 Truncated
 /// The CRC-32, Adler-32 or length stored after the data does not match it: which one.
 Checksum(Str)
+/// The data would give more bytes than the limit of `inflate_max`, `gunzip_max`, `unzlib_max` or `unzlib_buf_max`.
+TooBig
 }
 impl compress.Err{
 /// The error as one line of text (the `Show` text where no sentence says more): `e.text()`, or `"{e}"`.
@@ -24,10 +26,22 @@ compress.deflate_into(mut w,data)
 w.flush()
 Bytes.of(w.out)
 }
-/// The bytes of the raw DEFLATE stream `data`.
+/// The bytes of the raw DEFLATE stream `data`. For data you trust: a few bytes can ask for gigabytes (a stream of zeros is a
+/// thousandth of its size), so data from outside goes to `inflate_max`.
 pub fn inflate(data:Bytes)->Res[Bytes,compress.Err]{
-let(out,len,_end)=compress.inflate_at(data,0,0)?
+let(out,len,_end)=compress.inflate_at(data,0,0,-1)?
 ok(compress.bytes_of(out,len))
+}
+/// `inflate` that ends with `Err(TooBig)` as soon as the stream would give more than `max` bytes (`max` 0 or more): at the symbol,
+/// whatever the block, so a stream that asks for a gigabyte costs `max` bytes and not more than about a sixteenth of that besides
+/// while the buffer grows (it grows by sixteen times and ends at `max` plus 64 bytes).
+pub fn inflate_max(data:Bytes,max:Int)->Res[Bytes,compress.Err]{
+let(out,len,_end)=compress.inflate_at(data,0,0,compress.limit(max))?
+ok(compress.bytes_of(out,len))
+}
+// The limit `max` as the readers take it (a negative one is the same as 0: nothing may be written).
+fn limit(max:Int)->Int{
+if max<0{0}else{max}
 }
 /// `data` as a gzip file (no name, no time).
 pub fn gzip(data:Bytes)->Bytes{
@@ -38,9 +52,19 @@ compress.le32(mut w.out,hash.crc32_bytes(data))
 compress.le32(mut w.out,data.len()&4294967295)
 Bytes.of(w.out)
 }
-/// The bytes of gzip data; several members are joined, as `gunzip` does.
+/// The bytes of gzip data; several members are joined, as `gunzip` does. For data you trust (see `inflate`); data from outside goes
+/// to `gunzip_max`.
 pub fn gunzip(data:Bytes)->Res[Bytes,compress.Err]{
+compress.gunzip_to(data,-1)
+}
+/// `gunzip` that ends with `Err(TooBig)` as soon as all the members together would give more than `max` bytes.
+pub fn gunzip_max(data:Bytes,max:Int)->Res[Bytes,compress.Err]{
+compress.gunzip_to(data,compress.limit(max))
+}
+// `gunzip` with the room left for the output as `max` (-1: no limit).
+fn gunzip_to(data:Bytes,max:Int)->Res[Bytes,compress.Err]{
 var parts:List[Bytes]=[]
+var total=0
 var at=0
 let n=data.len()
 loop{
@@ -72,7 +96,7 @@ p+=2
 if p>=n{
 return err(compress.Err.Truncated)
 }
-let(out,len,end)=compress.inflate_at(data,p,0)?
+let(out,len,end)=compress.inflate_at(data,p,0,if max<0{-1}else{max-total})?
 if end+8>n{
 return err(compress.Err.Truncated)
 }
@@ -84,6 +108,7 @@ if bytes.len()&4294967295!=compress.read_le32(data,end+4){
 return err(compress.Err.Checksum("length"))
 }
 parts.push(bytes)
+total+=bytes.len()
 at=end+8
 // Anything after the last member that is not another member is ignored, as `gzip -d` does.
 if at+1>=n or data[at]!=31 or data[at+1]!=139{
@@ -102,16 +127,29 @@ w.out.push((a>>shift)&255)
 }
 Bytes.of(w.out)
 }
-/// The bytes of a zlib stream.
+/// The bytes of a zlib stream. For data you trust (see `inflate`); data from outside goes to `unzlib_max`.
 pub fn unzlib(data:Bytes)->Res[Bytes,compress.Err]{
 let(out,len)=compress.unzlib_buf(data,0)?
+ok(compress.bytes_of(out,len))
+}
+/// `unzlib` that ends with `Err(TooBig)` as soon as the stream would give more than `max` bytes.
+pub fn unzlib_max(data:Bytes,max:Int)->Res[Bytes,compress.Err]{
+let(out,len)=compress.unzlib_buf_max(data,0,max)?
 ok(compress.bytes_of(out,len))
 }
 /// The bytes of a zlib stream as a buffer, for a caller that changes them in place (`std.png` unfilters in the buffer it gets). `size`
 /// is the length the stream is expected to have (0 when not known: the buffer grows as the stream is read); the answer is the
 /// buffer and how many of its bytes the stream wrote: the buffer may be longer, and what is past the written bytes is not defined.
-/// The Adler-32 is checked as `unzlib` does.
+/// The Adler-32 is checked as `unzlib` does. For data you trust (see `inflate`).
 pub fn unzlib_buf(data:Bytes,size:Int)->Res[(Buf[U8],Int),compress.Err]{
+compress.unzlib_buf_to(data,size,-1)
+}
+/// `unzlib_buf` that ends with `Err(TooBig)` as soon as the stream would give more than `max` bytes; the buffer never has more than
+/// `max` plus 64 bytes (`size` past that is not taken).
+pub fn unzlib_buf_max(data:Bytes,size:Int,max:Int)->Res[(Buf[U8],Int),compress.Err]{
+compress.unzlib_buf_to(data,size,compress.limit(max))
+}
+fn unzlib_buf_to(data:Bytes,size:Int,max:Int)->Res[(Buf[U8],Int),compress.Err]{
 if data.len()<6{
 return err(compress.Err.Truncated)
 }
@@ -126,7 +164,7 @@ return err(compress.Err.Bad("not zlib data: the header check fails"))
 if(flg&32)!=0{
 return err(compress.Err.Bad("a preset dictionary is not supported"))
 }
-let(out,len,end)=compress.inflate_at(data,2,size)?
+let(out,len,end)=compress.inflate_at(data,2,size,max)?
 if end+4>data.len(){
 return err(compress.Err.Truncated)
 }
@@ -369,10 +407,13 @@ fn fixed_lengths()->List[Int]{
 // Inflates the stream starting at byte `from`. The bytes go into a buffer of about `size` bytes (the length the stream is expected to
 // have; 0 when not known: three times the input) that grows when the stream is longer. The answer is the buffer, how many of its
 // bytes the stream wrote and the offset after the stream. Past the written bytes the buffer has room (and anything): the copies of
-// matches write 16 bytes at a time.
-fn inflate_at(data:Bytes,from:Int,size:Int)->Res[(Buf[U8],Int,Int),compress.Err]{
+// matches write 16 bytes at a time. `max` is the most the stream may write (-1: no limit), checked at every symbol: `Err(TooBig)`
+// before the byte that would pass it is written; with a limit the buffer is never more than `max` plus 64 bytes.
+fn inflate_at(data:Bytes,from:Int,size:Int,max:Int)->Res[(Buf[U8],Int,Int),compress.Err]{
 var r=compress.Bits{src:data,n:data.len(),pos:from,bits:0,count:0,short:false}
-var out:Buf[U8]=Buf.new(if size>0{size+64}else{data.len()*3+64})
+let lim=if max<0{4611686018427387904}else{max}
+let first=if size>0{size+64}else{data.len()*3+64}
+var out:Buf[U8]=Buf.new(if max>=0 and first>max+64{max+64}else{first})
 var olen=0
 let t=compress.tables()
 // The fixed codes, built when a block first asks for them.
@@ -397,8 +438,11 @@ r.pos+=4
 if r.pos+len>r.n{
 return err(compress.Err.Truncated)
 }
+if olen+len>lim{
+return err(compress.Err.TooBig)
+}
 if olen+len+64>out.len(){
-out=compress.grow(out,olen,olen+len+64)
+out=compress.grow(out,olen,olen+len+64,max)
 }
 let base=r.pos
 for k in 0..len{
@@ -411,10 +455,10 @@ if fixed.is_empty(){
 fixed.push(compress.huff(compress.fixed_lengths()).unwrap_or(compress.no_code()))
 fixed.push(compress.huff([5]*30).unwrap_or(compress.no_code()))
 }
-olen=compress.decode_block(mut r,mut out,olen,fixed[0],fixed[1],t)?
+olen=compress.decode_block(mut r,mut out,olen,fixed[0],fixed[1],t,lim,max)?
 }else if kind==2{
 let(lit,dist)=compress.header(mut r)?
-olen=compress.decode_block(mut r,mut out,olen,lit,dist,t)?
+olen=compress.decode_block(mut r,mut out,olen,lit,dist,t,lim,max)?
 }else{
 return err(compress.Err.Bad("block type 3"))
 }
@@ -426,9 +470,14 @@ return ok((out,olen,r.pos-r.count/8))
 }
 }
 }
-// A buffer of at least `need` bytes with the first `used` bytes of `out`.
-fn grow(out:Buf[U8],used:Int,need:Int)->Buf[U8]{
-var size=out.len()*2
+// A buffer of at least `need` bytes with the first `used` bytes of `out`: twice as long, or with a limit (`max` 0 or more) sixteen
+// times (the old and the new buffer are alive together: the last step is from a sixteenth of the limit at least) and at most `max`
+// plus 64 bytes.
+fn grow(out:Buf[U8],used:Int,need:Int,max:Int)->Buf[U8]{
+var size=out.len()*(if max>=0{16}else{2})
+if max>=0 and size>max+64{
+size=max+64
+}
 if size<need{
 size=need
 }
@@ -516,7 +565,7 @@ code=code<<1
 // The symbols of a block up to its end, written into `out` from `at` on: the offset after the last byte. The bits are kept in locals
 // here (the reader of the headers is a struct), and a match is copied 16 bytes at a time: from 16 or more bytes back as they are, from
 // fewer by the pattern they make (every multiple of the distance is the same distance), a run of one byte by a vector of it.
-fn decode_block(mut r:compress.Bits,mut out:Buf[U8],at:Int,lit:compress.Huff,dist:compress.Huff,t:compress.Tables)->Res[Int,compress.Err]{
+fn decode_block(mut r:compress.Bits,mut out:Buf[U8],at:Int,lit:compress.Huff,dist:compress.Huff,t:compress.Tables,lim:Int,max:Int)->Res[Int,compress.Err]{
 let src=r.src
 let n=r.n
 var pos=r.pos
@@ -524,6 +573,8 @@ var bits=r.bits
 var count=r.count
 var olen=at
 var cap=out.len()
+// Where a literal has to stop and look: the end of the buffer, or the limit of the output when that comes first.
+var lcap=if cap<lim{cap}else{lim}
 let lf=lit.fast
 let df=dist.fast
 let lbase=t.lbase
@@ -559,14 +610,18 @@ bits=bits>>len
 count-=len
 let sym=e>>4
 if sym<256{
-if olen>=cap{
-out=compress.grow(out,olen,olen+1)
+if olen>=lcap{
+if olen>=lim{
+return err(compress.Err.TooBig)
+}
+out=compress.grow(out,olen,olen+1,max)
 cap=out.len()
+lcap=if cap<lim{cap}else{lim}
 }
 out[olen]=sym.to[U8]()
 olen+=1
 // The literals that follow, while the bits in hand hold their codes (a short code is most of the symbols of an image).
-while count>=15 and olen<cap{
+while count>=15 and olen<lcap{
 let f=lf[bits&1023].to[Int]()
 if f==0 or f>=4096{
 break
@@ -638,9 +693,13 @@ count-=dx
 if d>olen{
 return err(compress.Err.Bad("a distance of {d} bytes back, {olen} written"))
 }
+if olen+mlen>lim{
+return err(compress.Err.TooBig)
+}
 if olen+mlen+16>cap{
-out=compress.grow(out,olen,olen+mlen+16)
+out=compress.grow(out,olen,olen+mlen+16,max)
 cap=out.len()
+lcap=if cap<lim{cap}else{lim}
 }
 let start=olen-d
 var k=0
@@ -1107,4 +1166,114 @@ assert kraft==1<<15
 }
 test"runs of code lengths"{
 assert compress.length_runs([0]*20+[5]*5+[3])==[18+(9<<5),5,16+(1<<5),3]
+}
+// A DEFLATE stream of the fixed codes made by hand, for the tests of the limit: a literal 0, then `n` matches of 258 bytes at distance 1,
+// then the end of the block, as bits (a code goes most significant bit first).
+fn test_bits(n:Int)->List[Int]{
+var bits=[1,1,0]+[0,0,1,1,0,0,0,0]
+for _i in 0..n{
+bits=bits+[1,1,0,0,0,1,0,1]+[0,0,0,0,0]
+}
+bits+[0]*7
+}
+fn test_pack(bits:List[Int])->Bytes{
+var out=[0]*((bits.len()+7)/8)
+for i in 0..bits.len(){
+out[i/8]=out[i/8]|(bits[i]<<(i%8))
+}
+Bytes.of(out)
+}
+// The bytes of a stream that never ends in a block of matches that write 2,064 bytes for 13 of its own: the first two bytes, then the
+// same 13 bytes again and again (the pattern of 8 matches is 104 bits, so it repeats at a byte), `chunks` times.
+fn test_bomb(chunks:Int)->Bytes{
+var bits=[1,1,0]+[0,0,1,1,0,0,0,0]
+for _i in 0..24{
+bits=bits+[1,1,0,0,0,1,0,1]+[0,0,0,0,0]
+}
+let all=compress.test_pack(bits)
+var piece=all[2..15]
+var out=all[0..2]
+var n=chunks
+while n>0{
+if(n&1)==1{
+out=out.plus(piece)
+}
+piece=piece.plus(piece)
+n=n>>1
+}
+out
+}
+test"the limit of inflate_max is exact at every kind of block"{
+let zeros=Bytes.of([0]*1000)
+let packed=compress.deflate(zeros)
+assert compress.inflate_max(packed,1000)==ok(zeros)
+assert compress.inflate_max(packed,999)==err(compress.Err.TooBig)
+assert compress.inflate_max(packed,0)==err(compress.Err.TooBig)
+assert compress.inflate_max(packed,-5)==err(compress.Err.TooBig)
+assert compress.inflate_max(compress.deflate(Bytes.of([])),0)==ok(Bytes.of([]))
+assert compress.inflate_max(packed,1000000)==ok(zeros)
+// literals only (bytes that do not repeat) and a stored block
+var noise:List[Int]=[]
+var x=12345
+for _i in 0..3000{
+x=(x*1103515245+12345)&2147483647
+noise.push((x>>16)&255)
+}
+let rough=Bytes.of(noise)
+for d in[compress.deflate(rough),Bytes.of([1,184,11,71,244]).plus(rough[0..3000-0])]{
+let want=compress.inflate(d)
+if want.is_ok(){
+let n=want.unwrap().len()
+assert compress.inflate_max(d,n)==want
+assert compress.inflate_max(d,n-1)==err(compress.Err.TooBig)
+assert compress.inflate_max(d,1)==err(compress.Err.TooBig)
+}
+}
+// matches of 258 bytes by hand: 1 + 258 n bytes
+for n in[1,2,50]{
+let d=compress.test_pack(compress.test_bits(n))
+assert compress.inflate(d).unwrap().len()==1+258*n
+assert compress.inflate_max(d,1+258*n).unwrap().len()==1+258*n
+assert compress.inflate_max(d,258*n)==err(compress.Err.TooBig)
+assert compress.inflate_max(d,257*n)==err(compress.Err.TooBig)
+}
+}
+test"the limits of gunzip_max, unzlib_max and unzlib_buf_max"{
+let a=Bytes.of([7]*600)
+let b=Bytes.of([9]*600)
+let both=compress.gzip(a).plus(compress.gzip(b))
+assert compress.gunzip_max(both,1200)==ok(a.plus(b))
+assert compress.gunzip_max(both,1199)==err(compress.Err.TooBig)
+assert compress.gunzip_max(compress.gzip(a),599)==err(compress.Err.TooBig)
+assert compress.gunzip_max(compress.gzip(a),600)==ok(a)
+assert compress.gunzip_max(both,0)==err(compress.Err.TooBig)
+assert compress.unzlib_max(compress.zlib(a),600)==ok(a)
+assert compress.unzlib_max(compress.zlib(a),599)==err(compress.Err.TooBig)
+assert compress.unzlib_max(compress.zlib(Bytes.of([])),0)==ok(Bytes.of([]))
+// the buffer is never more than the limit and 64 bytes, whatever size is asked for
+let(buf,len)=compress.unzlib_buf_max(compress.zlib(a),1<<30,600).unwrap()
+assert len==600 and buf.len()<=664
+let(small,n2)=compress.unzlib_buf_max(compress.zlib(a),0,600).unwrap()
+assert n2==600 and small.len()<=664
+assert compress.unzlib_buf_max(compress.zlib(a),1<<30,10)==err(compress.Err.TooBig)
+// the unbounded forms are as before
+assert compress.gunzip(both)==ok(a.plus(b))
+assert compress.unzlib(compress.zlib(a))==ok(a)
+}
+test"a stream that asks for a gigabyte is refused at the limit"{
+// 520,300 chunks of 2,064 bytes: a gigabyte from 6.8 MB, a bomb that no limit stops from growing the buffer to the gigabyte
+let bomb=compress.test_bomb(520300)
+assert bomb.len()==2+13*520300
+let cap=1048576
+assert compress.inflate_max(bomb,cap)==err(compress.Err.TooBig)
+assert compress.inflate_max(bomb,cap/16)==err(compress.Err.TooBig)
+assert compress.inflate_max(bomb,0)==err(compress.Err.TooBig)
+// as a zlib stream and a gzip member of the same data (the checksums are not reached)
+assert compress.unzlib_max(Bytes.of([120,156]).plus(bomb),cap)==err(compress.Err.TooBig)
+assert compress.gunzip_max(Bytes.of([31,139,8,0,0,0,0,0,0,255]).plus(bomb),cap)==err(compress.Err.TooBig)
+// cut short and unbounded it is an error too, at the end of the input and not past a gigabyte of memory: a short one
+let few=compress.test_bomb(40)
+assert compress.inflate(few)==err(compress.Err.Truncated)
+assert compress.inflate_max(few,1<<20)==err(compress.Err.Truncated)
+assert compress.inflate_max(few,1000)==err(compress.Err.TooBig)
 }

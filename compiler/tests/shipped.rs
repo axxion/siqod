@@ -396,6 +396,18 @@ fn siq_test_runs_udp_peers() {
     assert!(untimed(&o.stdout).trim_end().ends_with("3 passed, 0 failed"), "{}", o.stdout);
 }
 
+/// 9.293: the stub resolver against a DNS server of the test on the loopback interface: the honest reply is taken, forged ones (another
+/// source port, identifier, question, owner name, not a response) are not, and a reply cut short is asked again over TCP.
+#[test]
+fn siq_test_runs_the_dns_stub_resolver_against_a_loopback_server() {
+    let dir = common::scratch("shipped-dns-stub");
+    write_file(&dir, "dns_stub.sq", &lf(include_str!("shipped/dns_stub.sq")));
+    let o = common::siq_in(&dir, &["test", "dns_stub.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(untimed(&o.stdout).trim_end().ends_with("6 passed, 0 failed"), "{}", o.stdout);
+}
+
 /// 5.12e: sockets are not on `--target wasm` (E0218), also for UDP; a program that only simulates builds.
 #[test]
 fn udp_is_refused_on_wasm_with_e0218() {

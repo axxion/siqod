@@ -30,22 +30,19 @@ false
 
 ```siqod run
 use std.crypto
-use std.rand
 
 fn main() {
-    with rand = rand.seeded(1) {
-        let params = crypto.PasswordParams.Argon2id { memory_kib: 32, passes: 1, lanes: 1 }
-        let stored = crypto.password_hash("correct horse", params)
-        print(stored)
-        print(crypto.password_verify("correct horse", stored))
-        print(crypto.password_verify("wrong", stored))
-        print(crypto.password_needs_rehash(stored, crypto.password_defaults()))
-    }
+    let params = crypto.PasswordParams.Argon2id { memory_kib: 32, passes: 1, lanes: 1 }
+    let stored = crypto.password_hash("correct horse", params)
+    print(stored.starts_with("$argon2id$v=19$m=32,t=1,p=1$"))
+    print(crypto.password_verify("correct horse", stored))
+    print(crypto.password_verify("wrong", stored))
+    print(crypto.password_needs_rehash(stored, crypto.password_defaults()))
 }
 ```
 
 ```output
-$argon2id$v=19$m=32,t=1,p=1$wVwCiewtCpFn7I5loY3rvg$C9PrZnpJi9bs01Ai6ED0L4/CJtV4ok8Q2mZd3LByE4E
+true
 true
 false
 true

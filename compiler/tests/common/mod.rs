@@ -751,3 +751,24 @@ pub const NET_PAGE_LINES: &[&str] = &[
     "upload=200 true fields:title,photo,box,extra;file:a.txt full true fields 4 hello a.txt",
     "upabort=0 aborted",
 ];
+
+/// What a run printed on standard error without the warnings of `code` (`W0015`, say): the diagnostic block of a warning is its header line and
+/// the indented lines after it. For programs that do on purpose what the warning is about (9.296: a generator seeded in `main`, to show what
+/// a seed gives).
+#[allow(dead_code)]
+pub fn without_warning(stderr: &str, code: &str) -> String {
+    let header = format!("warning[{code}]");
+    let mut out = String::new();
+    let mut skipping = false;
+    for line in stderr.lines() {
+        if line.starts_with(&header) {
+            skipping = true;
+        } else if skipping && line.starts_with(' ') {
+        } else {
+            skipping = false;
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}

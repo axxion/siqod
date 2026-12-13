@@ -633,6 +633,10 @@ fn embed_stays_inside_its_package() {
         ("c:key.txt", "is an absolute path (a drive)"),
         ("../k.txt:stream", "a `:`"),
         ("...", "which Windows reads as another name"),
+        ("NUL", "the name of a Windows device"),
+        ("../assets/con.txt", "the name of a Windows device"),
+        ("com1", "the name of a Windows device"),
+        ("src/Lpt9 .log", "the name of a Windows device"),
         ("src/../../../x", "leaves the package directory"),
     ] {
         std::fs::write(libs.join("greet/src/lib.sq"), lib(path)).unwrap();

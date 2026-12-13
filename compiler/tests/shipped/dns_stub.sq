@@ -1,0 +1,174 @@
+// 9.293: the stub resolver (`net.resolve_via`) against a DNS server of the test on the loopback interface: the honest reply is taken, and
+// replies that a forger could send first (another source port, another identifier, another question, a name that was not asked,
+// not a response) are not; a reply cut short is asked again over TCP. Datagrams only on loopback, nothing leaves the machine.
+use std.net
+use std.task
+// The reply of an honest server to the query `q`: the question as it came, and one record at the name asked.
+fn reply(q:Bytes,flags:Int,kind:Int,data:List[Int],owner:List[Int])->Bytes{
+    let head = [q[0], q[1], flags >> 8, flags & 255, 0, 1, 0, 1, 0, 0, 0, 0]
+    let rr = owner + [kind >> 8, kind & 255, 0, 1, 0, 0, 0, 60, 0, data.len()] + data
+    Bytes.of(head).plus(q[12..q.len()]).plus(Bytes.of(rr))
+}
+fn kind_of(q:Bytes)->Int{
+    q[q.len() - 4] * 256 + q[q.len() - 3]
+}
+fn honest(q:Bytes)->Bytes{
+    if kind_of(q) == 1 {
+        reply(q, 33152, 1, [192, 0, 2, 7], [192, 12])
+    } else {
+        reply(q, 33152, 28, [32, 1, 13, 184] + [0] * 11 + [7], [192, 12])
+    }
+}
+// What a forger puts before the honest reply, by `mode`.
+fn forged(q:Bytes, mode:Int)->Bytes{
+    let evil = [6, 6, 6, 6]
+    if mode == 2 {
+        // the right source, another identifier
+        var r = reply(q, 33152, 1, evil, [192, 12]).to_list()
+        r[1] = r[1] ^ 1
+        return Bytes.of(r)
+    }
+    if mode == 3 {
+        // another question: the reply to a query for another name
+        var other = q.to_list()
+        other[13] = other[13] ^ 4
+        return reply(Bytes.of(other), 33152, 1, evil, [192, 12])
+    }
+    if mode == 4 {
+        // an address for a name that was not asked
+        return reply(q, 33152, 1, evil, [4, 101, 118, 105, 108, 2, 105, 111, 0])
+    }
+    if mode == 5 {
+        // not a response
+        return reply(q, 256, 1, evil, [192, 12])
+    }
+    reply(q, 33152, 1, evil, [192, 12])
+}
+// Serves `rounds` queries on `sock`: before each honest reply the forged one of `mode` goes out (mode 1: from another socket, so
+// from another port; mode 0: nothing forged, mode 9: only forged replies, no honest one).
+fn serve(sock:net.Udp, other:net.Udp, mode:Int, rounds:Int)->Int !net {
+    var served = 0
+    for _i in 0..rounds {
+        match sock.with_timeout(4000).recv_from() {
+            ok(got) => {
+                let (q, from) = got
+                if mode == 1 {
+                    let _f = other.send_to(from, forged(q, 1))
+                } else if mode >= 2 {
+                    let _f = sock.send_to(from, forged(q, if mode == 9 { 2 } else { mode }))
+                }
+                if mode != 9 {
+                    let _h = sock.send_to(from, honest(q))
+                }
+                served += 1
+            }
+            err(_) => {}
+        }
+    }
+    served
+}
+fn run_with(mode:Int) -> Res[List[Str], net.Err] !net !async {
+    let server = net.udp_bind("127.0.0.1:0").unwrap()
+    let other = net.udp_bind("127.0.0.1:0").unwrap()
+    let at = server.local_addr()
+    let got = task.scope(|s| {
+        let h = s.spawn(|| serve(server, other, mode, 2))
+        let r = net.resolve_via(at, "Example.Test")
+        let n = h.join()
+        (r, n)
+    })
+    server.close()
+    other.close()
+    assert got.1 == 2
+    got.0
+}
+test "the honest reply of the server is taken" {
+    assert run_with(0).unwrap() == ["192.0.2.7", "2001:db8::7"]
+}
+test "a reply from another port is not taken" {
+    assert run_with(1).unwrap() == ["192.0.2.7", "2001:db8::7"]
+}
+test "a reply with another identifier, question, owner name, or not a response is not taken" {
+    for mode in [2, 3, 4, 5] {
+        assert run_with(mode).unwrap() == ["192.0.2.7", "2001:db8::7"]
+    }
+}
+test "forged replies alone leave the name unresolved" {
+    let r = run_with(9)
+    assert r.is_err()
+}
+test "a name that cannot be asked, and no server" {
+    let nobody = net.Addr { host: "127.0.0.1", port: 9 }
+    assert net.resolve_via(nobody, "a..b").is_err()
+    assert net.resolve_via(nobody, "").is_err()
+    assert net.resolve_via(net.Addr { host: "not-an-ip", port: 53 }, "a.test").is_err()
+}
+fn tcp_server(l:net.Listener, rounds:Int) -> Int !net {
+    var served = 0
+    for _i in 0..rounds {
+        served += tcp_one(l)
+    }
+    served
+}
+fn tcp_one(l:net.Listener) -> Int !net {
+    match l.with_timeout(4000).accept() {
+        ok(c) => {
+            let c2 = c.with_timeout(2000)
+            var buf = Bytes.of([])
+            while buf.len() < 2 or buf.len() < 2 + buf[0] * 256 + buf[1] {
+                match c2.read_bytes() {
+                    ok(more) => {
+                        if more.len() == 0 {
+                            c2.close()
+                            return 0
+                        }
+                        buf = buf.plus(more)
+                    }
+                    err(_) => {
+                        c2.close()
+                        return 0
+                    }
+                }
+            }
+            let q = buf[2..buf.len()]
+            let r = honest(q)
+            let _w = c2.write_bytes(Bytes.of([r.len() >> 8, r.len() & 255]).plus(r))
+            c2.close()
+            1
+        }
+        err(_) => 0
+    }
+}
+// The UDP side answers that the reply is cut short (TC) and nothing else; the TCP side on the same port number answers.
+fn cut_short(sock:net.Udp, rounds:Int) -> Int !net {
+    var n = 0
+    for _i in 0..rounds {
+        match sock.with_timeout(4000).recv_from() {
+            ok(got) => {
+                let (q, from) = got
+                let head = [q[0], q[1], 0x83, 0x80, 0, 1, 0, 0, 0, 0, 0, 0]
+                let _s = sock.send_to(from, Bytes.of(head).plus(q[12..q.len()]))
+                n += 1
+            }
+            err(_) => {}
+        }
+    }
+    n
+}
+test "a reply cut short is asked again over TCP" {
+    let l = net.listen("127.0.0.1", 0).unwrap()
+    let port = l.port()
+    let sock = net.udp_bind("127.0.0.1:{port}").unwrap()
+    let at = sock.local_addr()
+    let got = task.scope(|s| {
+        let u = s.spawn(|| cut_short(sock, 2))
+        let t = s.spawn(|| tcp_server(l, 2))
+        let r = net.resolve_via(at, "tcp.test")
+        (r, u.join(), t.join())
+    })
+    sock.close()
+    l.close()
+    assert got.1 == 2
+    assert got.2 == 2
+    assert got.0.unwrap() == ["192.0.2.7", "2001:db8::7"]
+}

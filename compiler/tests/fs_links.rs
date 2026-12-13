@@ -131,3 +131,46 @@ fn the_interpreter_does_not_tell_and_a_memory_file_system_has_no_links() {
     let mem = "use std.fs\nuse std.io\n\npub fn main() !fs !io {\n    with fs = fs.memory().file(\"a.txt\", \"x\") {\n        for p in [\"a.txt\", \"b.txt\"] {\n            match fs.is_link(p) {\n                ok(l) => io.print(\"{p} {l}\")\n                err(fs.Err.NotFound(_)) => io.print(\"{p} missing\")\n                err(_) => io.print(\"{p} error\")\n            }\n        }\n    }\n}\n";
     assert_eq!(common::interp(mem).unwrap(), "a.txt false\nb.txt missing\n");
 }
+
+const WITHIN: &str = "use std.env\nuse std.fs\nuse std.io\n\npub fn main() !env !fs !io {\n    let args = env.args()\n    for rel in args.drop(1) {\n        match fs.join_within_real(args[0], rel) {\n            ok(p) => io.print(\"{rel} ok {p}\")\n            err(e) => io.print(\"{rel} refused {e.text()}\")\n        }\n    }\n}\n";
+
+/// 9.297: `fs.join_within_real` refuses a name that has a link below the root (a symbolic link, a junction on Windows), whatever it points
+/// to, and a link that dangles, and lets what is not there pass; names the text refuses are refused before the disk is asked.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn join_within_real_refuses_a_link_below_the_root() {
+    let dir = common::scratch("fs-within");
+    let top = dir.join("top");
+    std::fs::create_dir_all(top.join("sub")).unwrap();
+    std::fs::create_dir_all(dir.join("outside")).unwrap();
+    std::fs::write(top.join("plain.txt"), "x").unwrap();
+    std::fs::write(top.join("sub/inner.txt"), "y").unwrap();
+    std::fs::write(dir.join("outside/secret.txt"), "z").unwrap();
+    // a link to a directory that is inside the tree, and one that leads out of it
+    let ld = top.join("ld");
+    let lout = top.join("lout");
+    let _unlink = Unlink(vec![ld.clone(), lout.clone()]);
+    assert!(link(&top.join("sub"), &ld, true), "link to a directory in the tree");
+    assert!(link(&dir.join("outside"), &lout, true), "link to a directory outside the tree");
+    let root = top.to_string_lossy().replace('\\', "/");
+    let exe = common::build_exe("within", WITHIN, &[]).unwrap_or_else(|e| panic!("{e}"));
+    let rels = ["plain.txt", "sub/inner.txt", "ld", "ld/inner.txt", "lout/secret.txt", "absent/x.txt", "sub/absent", "../outside/secret.txt", "a\\b", "NUL", "PROGRA~1"];
+    let mut args = vec![root.as_str()];
+    args.extend(rels);
+    let out = common::run_exe(&exe, &args);
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    let stdout = common::text(&out.stdout).replace("\r\n", "\n");
+    let line = |rel: &str| stdout.lines().find(|l| l.starts_with(&format!("{rel} "))).unwrap_or_else(|| panic!("no line for {rel}: {stdout}{}", common::text(&out.stderr))).to_string();
+    for ok in ["plain.txt", "sub/inner.txt", "absent/x.txt", "sub/absent"] {
+        assert!(line(ok).starts_with(&format!("{ok} ok {root}/")), "{}", line(ok));
+    }
+    assert!(line("ld").contains("ld refused ld: refused: `ld` is a link"), "{}", line("ld"));
+    assert!(line("ld/inner.txt").contains("`ld` is a link"), "{}", line("ld/inner.txt"));
+    assert!(line("lout/secret.txt").contains("`lout` is a link"), "{}", line("lout/secret.txt"));
+    assert!(line("../outside/secret.txt").contains("a `..` segment"), "{}", line("../outside/secret.txt"));
+    assert!(line("a\\b").contains("a backslash"), "{}", line("a\\b"));
+    assert!(line("NUL").contains("a Windows device name"), "{}", line("NUL"));
+    // the short form of a name is refused on every system
+    assert!(line("PROGRA~1").contains("a short form of a name"), "{}", line("PROGRA~1"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

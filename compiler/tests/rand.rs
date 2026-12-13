@@ -34,7 +34,8 @@ fn expected() -> String {
 fn the_lines_are_the_same_on_the_interpreter() {
     let dir = package("rand-interp");
     let o = common::siq_in(&dir, &["run", "src/main.sq"]);
-    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    assert_eq!((o.status, common::without_warning(&o.stderr, "W0015").as_str()), (0, ""));
+    assert!(o.stderr.contains("warning[W0015]"), "{}", o.stderr);
     assert_eq!(o.stdout.replace("\r\n", "\n"), expected());
     let _ = std::fs::remove_dir_all(&dir);
 }

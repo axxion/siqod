@@ -4,23 +4,20 @@
 
 ```siqod run
 use std.mlkem
-use std.rand
 
 fn main() {
     let p = mlkem.Param.Mlkem768
-    with rand = rand.seeded(1) {
-        let kp = mlkem.keygen_random(p)
-        let sent = mlkem.encaps_random(kp.ek).unwrap()
-        let got = mlkem.decaps(kp.dk, sent.ct).unwrap()
-        print("{p.name()}: ek {kp.ek.len()}, dk {kp.dk.len()}, ct {sent.ct.len()}, secret {sent.secret.len()}")
-        print(got.hex() == sent.secret.hex())
-        var bad = sent.ct.to_list()
-        bad[0] = bad[0] ^ 1
-        let other = mlkem.decaps(kp.dk, Bytes.of(bad)).unwrap()
-        print(other.hex() == sent.secret.hex())
-        print(mlkem.decaps(kp.dk, Bytes.of([1, 2, 3])).show())
-        print(mlkem.check_ek(Bytes.of([0] * 1184)).show())
-    }
+    let kp = mlkem.keygen_random(p)
+    let sent = mlkem.encaps_random(kp.ek).unwrap()
+    let got = mlkem.decaps(kp.dk, sent.ct).unwrap()
+    print("{p.name()}: ek {kp.ek.len()}, dk {kp.dk.len()}, ct {sent.ct.len()}, secret {sent.secret.len()}")
+    print(got.hex() == sent.secret.hex())
+    var bad = sent.ct.to_list()
+    bad[0] = bad[0] ^ 1
+    let other = mlkem.decaps(kp.dk, Bytes.of(bad)).unwrap()
+    print(other.hex() == sent.secret.hex())
+    print(mlkem.decaps(kp.dk, Bytes.of([1, 2, 3])).show())
+    print(mlkem.check_ek(Bytes.of([0] * 1184)).show())
 }
 ```
 

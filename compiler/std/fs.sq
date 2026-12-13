@@ -808,6 +808,150 @@ err(fs.Err.NotFound(_))=>ok(())
 err(e)=>err(e)
 }
 }
+/// The path of the untrusted relative name `rel` below the directory `root`, or why the name may not be used: `Err(Other(rel, "refused: ..."))`.
+/// The name is text only, the disk is not looked at (`join_within_real` looks), and it is judged the same on every system, so a server that
+/// runs on Linux refuses what Windows would read as another name. `rel` is split at `/` and **refused** when it is empty or longer than 4,096
+/// bytes; has a byte below 32, 127 (DEL), a backslash (on every system: it is a separator on Windows), a `:` (a drive, `C:x`, or a stream,
+/// `file.txt::$DATA`) or one of `< > " | ? *`; starts with `/` (absolute, or the start of `//host/share`); has an empty segment (`a//b`, `a/`),
+/// a `..` segment, a segment of over 255 bytes, a segment that ends in a dot or a space (Windows drops them: `...` is `..` there, `a.` is
+/// `a`), or a segment whose base name (up to the first dot, spaces at its end dropped, case ignored) is a Windows device (`CON PRN AUX NUL
+/// COM0 to COM9 LPT0 to LPT9`, also with the superscripts 1 to 3, `CONIN$ CONOUT$`): `NUL`, `nul.txt`; or has a `~` and a digit after it
+/// (`PROGRA~1`, the short form of a name that Windows makes: refused on every system, because the interpreter cannot tell the system it runs
+/// on and a tree is copied from one to the other). A segment of one dot is dropped (`./x` is `root/x`). Nothing is
+/// decoded: `rel` is what the program has after it decoded the request **once** (never decode a name twice: `%252e%252e` is `%2e%2e` after
+/// the first time and must stay so); `%2e%2e` is then a name of six characters, and that is all it is. The result is `root`, a `/` and the
+/// segments, with no `.`, `..` or empty segment in it; the root is taken as it is (its trailing slashes are dropped).
+pub fn join_within(root:Str,rel:Str)->Res[Str,fs.Err]{
+let parts=match fs.name_parts(rel){
+ok(p)=>p
+err(why)=>return err(fs.Err.Other(rel,"refused: {why}"))
+}
+ok(fs.join_parts(root,parts))
+}
+/// `join_within` and then a look at the disk: refused too when a part of the path that is below `root` and exists is a link (a symbolic
+/// link, or what `fs.is_link` calls one). The links are refused and not followed, so no link of the tree can lead out of it, whatever its
+/// target. **A check is not a lock**: between it and the `open` a part of the path can be replaced by a link, so a program that serves files
+/// to others opens relative to a directory it holds (where the system has such a call, `openat`) or runs as a user that cannot make a link
+/// in the tree; this function narrows the gap and cannot close it.
+pub fn join_within_real(root:Str,rel:Str)->Res[Str,fs.Err]!fs{
+let parts=match fs.name_parts(rel){
+ok(p)=>p
+err(why)=>return err(fs.Err.Other(rel,"refused: {why}"))
+}
+var at=fs.join_parts(root,[])
+for part in parts{
+at="{at}/{part}"
+match fs.is_link(at){
+ok(true)=>return err(fs.Err.Other(rel,"refused: `{part}` is a link"))
+ok(false)=>{}
+err(fs.Err.NotFound(_))=>break
+err(e)=>return err(e)
+}
+}
+ok(fs.join_parts(root,parts))
+}
+// `root` and the segments with `/` between.
+fn join_parts(root:Str,parts:List[Str])->Str{
+var base=root
+while base.byte_len()>1 and base.ends_with("/"){
+base=base.byte_slice(0,base.byte_len()-1)
+}
+if parts.is_empty(){
+return if base==""{"."}else{base}
+}
+if base==""{
+return parts.join("/")
+}
+if base=="/"{
+return "/{parts.join("/")}"
+}
+"{base}/{parts.join("/")}"
+}
+// The segments of the untrusted name `rel` (a segment of one dot dropped), or why it is refused.
+fn name_parts(rel:Str)->Res[List[Str],Str]{
+let n=rel.byte_len()
+if n==0{
+return err("an empty name")
+}
+if n>4096{
+return err("a name of over 4096 bytes")
+}
+for i in 0..n{
+let b=rel.byte_at(i)
+if b<32 or b==127{
+return err("a control byte")
+}
+if b==92{
+return err("a backslash (write `/`, on every system)")
+}
+if b==58{
+return err("a `:` (a drive or a stream of a file)")
+}
+if b==60 or b==62 or b==34 or b==124 or b==63 or b==42{
+return err("a character that Windows does not allow in a name")
+}
+}
+if rel.starts_with("/"){
+return err("an absolute path")
+}
+var out:List[Str]=[]
+for seg in rel.split("/"){
+if seg==""{
+return err("an empty segment")
+}
+if seg=="."{
+continue
+}
+if seg==".."{
+return err("a `..` segment")
+}
+if seg.byte_len()>255{
+return err("a segment of over 255 bytes")
+}
+let last=seg.byte_at(seg.byte_len()-1)
+if last==46 or last==32{
+return err("a segment that ends in a dot or a space (Windows drops it)")
+}
+if fs.is_device(seg){
+return err("a Windows device name (`{seg}`)")
+}
+for i in 0..seg.byte_len()-1{
+if seg.byte_at(i)==126 and seg.byte_at(i+1)>=48 and seg.byte_at(i+1)<=57{
+return err("a short form of a name (`~` and a digit), which Windows reads as another name")
+}
+}
+out.push(seg)
+}
+ok(out)
+}
+// Whether the segment is the name of a Windows device: its base name (before the first dot, spaces at its end dropped) in capitals
+// is `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM` or `LPT` and a digit 0 to 9 or a superscript 1 to 3.
+fn is_device(seg:Str)->Bool{
+var base:List[Int]=[]
+for b in seg.to_bytes().to_list(){
+if b==46{
+break
+}
+base.push(if b>=97 and b<=122{b-32}else{b})
+}
+while base.len()>0 and base[base.len()-1]==32{
+let _gone=base.pop()
+}
+let name=Bytes.of(base)
+for d in["CON","PRN","AUX","NUL","CONIN$","CONOUT$"]{
+if name==d.to_bytes(){
+return true
+}
+}
+if base.len()==4 and(base[0..3]==[67,79,77]or base[0..3]==[76,80,84])and base[3]>=48 and base[3]<=57{
+return true
+}
+// COM and LPT with a superscript 1, 2 or 3 (U+00B9, U+00B2, U+00B3: two bytes in UTF-8)
+if base.len()==5 and(base[0..3]==[67,79,77]or base[0..3]==[76,80,84])and base[3]==194 and(base[4]==185 or base[4]==178 or base[4]==179){
+return true
+}
+false
+}
 /// Names of the entries of a directory, sorted.
 pub fn list_dir(path:Str)->Res[List[Str],fs.Err]!fs{
 if fs.sys_fake()!=0{
@@ -2246,3 +2390,128 @@ fn sys_ffsync(fd:Int,mode:Int)->Int!fs
 // fchmod: the permission bits of an open file (nothing on Windows).
 @intrinsic
 fn sys_fmode(fd:Int,mode:Int)->Int!fs
+// Tests of the private parts and of the table of names (`siq test std.fs`).
+test"join_within: a table of names"{
+let root="/srv/data"
+let long=[97]*300
+let seg255="{"a".repeat(255)}"
+// (name, answer): "!" is refused, else the path
+let table:List[(Str,Str)]=[
+("a.txt","/srv/data/a.txt"),
+("dir/a.txt","/srv/data/dir/a.txt"),
+("a/b/c/d.txt","/srv/data/a/b/c/d.txt"),
+("./x","/srv/data/x"),
+("a/./b","/srv/data/a/b"),
+(".","/srv/data"),
+("%2e%2e/x","/srv/data/%2e%2e/x"),
+("..%2fx","/srv/data/..%2fx"),
+("%c0%af","/srv/data/%c0%af"),
+("%252e%252e","/srv/data/%252e%252e"),
+("a b.txt","/srv/data/a b.txt"),
+(".hidden","/srv/data/.hidden"),
+("..a","/srv/data/..a"),
+("a..b","/srv/data/a..b"),
+("a-b_c.d","/srv/data/a-b_c.d"),
+("\u{fc}n\u{ef}.txt","/srv/data/\u{fc}n\u{ef}.txt"),
+("COM10","/srv/data/COM10"),
+("CONSOLE","/srv/data/CONSOLE"),
+("NULL","/srv/data/NULL"),
+("AUXILIARY.txt","/srv/data/AUXILIARY.txt"),
+("com.txt","/srv/data/com.txt"),
+("LPT","/srv/data/LPT"),
+("a.NUL","/srv/data/a.NUL"),
+("tilde~","/srv/data/tilde~"),
+("a~b","/srv/data/a~b"),
+("PROGRA~1","!"),
+("FILE~1.TXT","!"),
+("a/~2/b","!"),
+(seg255,"/srv/data/{seg255}"),
+("{seg255}a","!"),
+("","!"),
+("/","!"),
+("/etc/passwd","!"),
+("//server/share","!"),
+("\\x","!"),
+("a\\b","!"),
+("..\\..\\x","!"),
+("..","!"),
+("../x","!"),
+("a/../b","!"),
+("a/../../b","!"),
+("a/..","!"),
+("....//","!"),
+("...","!"),
+("....","!"),
+("a/.../b","!"),
+("a//b","!"),
+("a/","!"),
+("C:x","!"),
+("C:/x","!"),
+("C:\\x","!"),
+("\\\\?\\C:\\x","!"),
+("file.txt::$DATA","!"),
+("file.txt:stream","!"),
+("NUL","!"),
+("nul","!"),
+("NUL.txt","!"),
+("con.log","!"),
+("PRN","!"),
+("aux","!"),
+("Com1","!"),
+("COM9.txt","!"),
+("lpt9.x","!"),
+("dir/LPT1","!"),
+("COM1 .txt","!"),
+("CONIN$","!"),
+("conout$","!"),
+("COM\u{b9}","!"),
+("file.txt.","!"),
+("file.txt ","!"),
+("a/y./b","!"),
+("a/b ","!"),
+("a\0b","!"),
+("\0","!"),
+("a\nb","!"),
+("a\tb","!"),
+("a\x7fb","!"),
+("a<b","!"),
+("a>b","!"),
+("a|b","!"),
+("a\"b","!"),
+("a?b","!"),
+("a*b","!"),
+("*","!"),
+("{"a/".repeat(299)}a","/srv/data/{"a/".repeat(299)}a"),
+("{"x".repeat(5000)}","!")
+]
+assert table.len()>=60
+for(name,want)in table{
+let got=fs.join_within(root,name)
+if want=="!"{
+assert got.is_err()
+}else{
+assert got==ok(want)
+}
+}
+assert long.len()==300
+}
+test"join_within: the root and the text of the refusal"{
+assert fs.join_within("/srv/data/","a")==ok("/srv/data/a")
+assert fs.join_within("/srv/data///","a")==ok("/srv/data/a")
+assert fs.join_within("/","a/b")==ok("/a/b")
+assert fs.join_within("","a/b")==ok("a/b")
+assert fs.join_within(".","a")==ok("./a")
+assert fs.join_within("C:/data","a")==ok("C:/data/a")
+assert fs.join_within("/srv","")==err(fs.Err.Other("","refused: an empty name"))
+assert fs.join_within("/srv","a/../b")==err(fs.Err.Other("a/../b","refused: a `..` segment"))
+assert fs.join_within("/srv","NUL.txt").is_err()
+assert fs.join_within("/srv","/x").unwrap_or("")==""
+}
+test"join_within_real: a link below the root is refused, a missing part is not"{
+let m=fs.memory().file("data/a/b.txt","x")
+with fs=m{
+assert fs.join_within_real("data","a/b.txt")==ok("data/a/b.txt")
+assert fs.join_within_real("data","a/missing/c.txt")==ok("data/a/missing/c.txt")
+assert fs.join_within_real("data","../x").is_err()
+}
+}
