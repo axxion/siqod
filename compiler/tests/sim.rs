@@ -558,3 +558,30 @@ fn the_questions_of_the_simulation_have_the_same_answers_without_it() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 9.532: `try_send` and `is_closed`: a broadcast to a room one of whose members leaves passes on every seed, `send` on a closed channel
+/// is still a trap, and a program prints the same on the interpreter and natively.
+#[test]
+fn a_closed_channel_can_be_asked_and_try_send_says_false() {
+    let dir = trace_dir();
+    let o = sim(&dir, "broadcast.sq", &[]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("2 passed, 0 failed") && o.stdout.contains("(100 seeds,"), "{}", o.stdout);
+    let want = "true false\nfalse true some(1) none\n";
+    let o = siq_in(&dir, &["run", "broadcast.sq"]);
+    assert_eq!((o.status, o.stdout.replace("\r\n", "\n")), (0, want.to_string()), "{}", o.stderr);
+    let work = common::scratch("sim-closed");
+    std::fs::copy(dir.join("broadcast.sq"), work.join("broadcast.sq")).unwrap();
+    std::fs::write(work.join("trap.sq"), "fn main() {\n    let q: task.Channel[Int] = task.channel()\n    q.close()\n    q.send(1)\n}\n").unwrap();
+    let o = siq_in(&work, &["run", "trap.sq"]);
+    assert_ne!(o.status, 0, "{}", o.stdout);
+    assert!(o.stderr.contains("send on a closed channel"), "{}", o.stderr);
+    if cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos"))) {
+        let exe = work.join(if cfg!(windows) { "b.exe" } else { "b" });
+        let b = siq_in(&work, &["build", "broadcast.sq", "-o", &exe.to_string_lossy()]);
+        assert_eq!(b.status, 0, "{}", b.stderr);
+        let ran = std::process::Command::new(&exe).output().unwrap();
+        assert_eq!(common::text(&ran.stdout).replace("\r\n", "\n"), want);
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
