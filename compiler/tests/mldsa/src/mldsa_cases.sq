@@ -1,0 +1,619 @@
+// `std.mldsa` (item 9.481; `siq test src/mldsa_cases.sq`): the known answers of NIST ACVP (a few per parameter set, `src/vectors.sq`), the building blocks of FIPS 204 against plain definitions
+// (the number theoretic transform and the product against the school-book product modulo X^256 + 1, Power2Round, Decompose and UseHint against the definitions with `/` and `%` over a
+// spread of residues, the samplers bit by bit), round trips over many keys, the hedged and deterministic forms, the pre-hash interface for every hash, and every way an input can be wrong
+// (an error value or false each time, never a trap). The large files of ACVP and Wycheproof, and every residue modulo q, are run natively by `src/main.sq`.
+use std.mldsa
+use std.sha3
+use std.crypto
+use std.rand
+use pkg.util
+use pkg.vectors
+// ------------------------------------------------------------------ helpers
+// A generator of numbers for the tests (a linear congruential generator of 64 bits; not for anything else).
+struct Gen{
+s:Int
+}
+impl Gen{
+fn new(seed:Int)->Gen{
+Gen{s:seed}
+}
+fn next(mut self)->Int{
+self.s=self.s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+(self.s>>33)&2147483647
+}
+fn below(mut self,n:Int)->Int{
+self.next()%n
+}
+fn bytes(mut self,n:Int)->Bytes{
+var out:List[Int]=[]
+for _i in 0..n{
+out.push(self.below(256))
+}
+Bytes.of(out)
+}
+fn poly(mut self)->List[Int]{
+var f:List[Int]=[]
+for _i in 0..256{
+f.push(self.below(8380417))
+}
+f
+}
+}
+fn params()->List[mldsa.Param]{
+[mldsa.Param.Mldsa44,mldsa.Param.Mldsa65,mldsa.Param.Mldsa87]
+}
+fn vectors_of(p:mldsa.Param)->List[Str]{
+match p{
+Mldsa44=>vectors.set_44()
+Mldsa65=>vectors.set_65()
+Mldsa87=>vectors.set_87()
+}
+}
+fn h(b:Bytes)->Str{
+sha3.sha3_256(b).hex()
+}
+fn zeros32()->Bytes{
+Bytes.of([0]*32)
+}
+fn flip(b:Bytes,at:Int,bit:Int)->Bytes{
+var l=b.to_list()
+l[at]=l[at]^(1<<bit)
+Bytes.of(l)
+}
+// ------------------------------------------------------------------ sizes and names
+test"the sizes of the keys and signatures are the ones of FIPS 204, Table 2"{
+assert mldsa.Param.Mldsa44.pk_size()==1312
+assert mldsa.Param.Mldsa65.pk_size()==1952
+assert mldsa.Param.Mldsa87.pk_size()==2592
+assert mldsa.Param.Mldsa44.sk_size()==2560
+assert mldsa.Param.Mldsa65.sk_size()==4032
+assert mldsa.Param.Mldsa87.sk_size()==4896
+assert mldsa.Param.Mldsa44.sig_size()==2420
+assert mldsa.Param.Mldsa65.sig_size()==3309
+assert mldsa.Param.Mldsa87.sig_size()==4627
+for p in params(){
+assert mldsa.Param.from_name(p.name())==some(p)
+}
+assert mldsa.Param.from_name("ML-DSA-5").is_none()
+assert mldsa.Prehash.from_name("SHA2-256")==some(mldsa.Prehash.Sha256)
+assert mldsa.Prehash.from_name("SHA2-224").is_none()
+}
+// ------------------------------------------------------------------ the known answers of ACVP
+test"the ACVP vectors of the repository: key generation, every kind of signing, verification"{
+for p in params(){
+let v=vectors_of(p)
+let kp=mldsa.keygen(p,util.unhex(v[0])).unwrap()
+assert h(kp.pk)==v[1]
+assert h(kp.sk)==v[2]
+assert kp.pk.len()==p.pk_size()and kp.sk.len()==p.sk_size()
+assert mldsa.check_pk(kp.pk)==ok(p)
+assert mldsa.check_sk(kp.sk)==ok(p)
+let a=mldsa.keygen(p,util.unhex(v[3])).unwrap()
+let sa=mldsa.sign_deterministic(a.sk,util.unhex(v[4]),util.unhex(v[5])).unwrap()
+assert h(sa)==v[6]
+assert sa.len()==p.sig_size()
+assert mldsa.verify(a.pk,util.unhex(v[4]),sa,util.unhex(v[5]))
+let b=mldsa.keygen(p,util.unhex(v[7])).unwrap()
+let sb=mldsa.sign(b.sk,util.unhex(v[8]),util.unhex(v[9]),util.unhex(v[10])).unwrap()
+assert h(sb)==v[11]
+assert mldsa.verify(b.pk,util.unhex(v[8]),sb,util.unhex(v[9]))
+let c=mldsa.keygen(p,util.unhex(v[12])).unwrap()
+let ph=mldsa.Prehash.from_name(v[13]).unwrap()
+let sc=mldsa.sign_prehash(c.sk,util.unhex(v[14]),util.unhex(v[15]),ph,util.unhex(v[16])).unwrap()
+assert h(sc)==v[17]
+assert mldsa.verify_prehash(c.pk,util.unhex(v[14]),sc,util.unhex(v[15]),ph)
+assert not mldsa.verify(c.pk,util.unhex(v[14]),sc,util.unhex(v[15]))
+let d=mldsa.keygen(p,util.unhex(v[18])).unwrap()
+let sd=mldsa.sign_mu(d.sk,util.unhex(v[19]),util.unhex(v[20])).unwrap()
+assert h(sd)==v[21]
+assert mldsa.verify_mu(d.pk,util.unhex(v[19]),sd)
+assert mldsa.verify(util.unhex(v[22]),util.unhex(v[23]),util.unhex(v[25]),util.unhex(v[24]))
+assert not mldsa.verify(util.unhex(v[26]),util.unhex(v[27]),util.unhex(v[29]),util.unhex(v[28]))
+assert mldsa.verify_mu(util.unhex(v[30]),util.unhex(v[31]),util.unhex(v[32]))
+}
+}
+// ------------------------------------------------------------------ the arithmetic against the definitions
+test"reduce equals the remainder modulo q on a spread of numbers up to 2^50"{
+var g=Gen.new(11)
+for _i in 0..3000{
+let x=(g.next()<<19)^g.next()
+assert mldsa.reduce(x)==x%8380417
+}
+for k in[0,1,2,100,1000,134217727]{
+let b=k*8380417
+assert mldsa.reduce(b)==0
+assert mldsa.reduce(b+1)==1
+assert mldsa.reduce(b+8380416)==8380416
+if k>0{
+assert mldsa.reduce(b-1)==8380416
+}
+}
+assert mldsa.reduce(1125899906842623)==1125899906842623%8380417
+assert mldsa.reduce(0)==0
+}
+fn ref_p2r(r:Int)->(Int,Int){
+var r0=r%8192
+if r0>4096{
+r0-=8192
+}
+((r-r0)/8192,r0)
+}
+fn ref_dec(r:Int,alpha:Int)->(Int,Int){
+var r0=r%alpha
+if r0>alpha/2{
+r0-=alpha
+}
+if r-r0==8380416{
+(0,r0-1)
+}else{
+((r-r0)/alpha,r0)
+}
+}
+fn ref_use(h:Bool,r:Int,alpha:Int)->Int{
+let m=8380416/alpha
+let(r1,r0)=ref_dec(r,alpha)
+if h and r0>0{
+return (r1+1)%m
+}
+if h and r0<=0{
+return (r1-1+m)%m
+}
+r1
+}
+// The residues that matter: every one near a multiple of 2 gamma2 and of 2^13, near 0 and q - 1, and a regular spread through the rest.
+fn residues()->List[Int]{
+var out:List[Int]=[]
+var r=0
+while r<8380417{
+out.push(r)
+r+=997
+}
+for base in[0,8192,190464,523776,95232,261888,8380416]{
+for d in -3..4{
+let x=base+d
+if x>=0 and x<8380417{
+out.push(x)
+}
+}
+}
+var m=0
+while m<8380417{
+for d in -2..3{
+let x=m+d
+if x>=0 and x<8380417{
+out.push(x)
+}
+}
+m+=190464
+}
+m=0
+while m<8380417{
+for d in -2..3{
+let x=m+d
+if x>=0 and x<8380417{
+out.push(x)
+}
+}
+m+=523776
+}
+out
+}
+test"Power2Round, Decompose and UseHint equal the definitions on the residues near every edge"{
+for r in residues(){
+assert mldsa.power2round(r)==ref_p2r(r)
+assert mldsa.decompose(mldsa.Param.Mldsa44,r)==ref_dec(r,190464)
+assert mldsa.decompose(mldsa.Param.Mldsa65,r)==ref_dec(r,523776)
+assert mldsa.decompose(mldsa.Param.Mldsa87,r)==ref_dec(r,523776)
+for hint in[false,true]{
+assert mldsa.use_hint(mldsa.Param.Mldsa44,hint,r)==ref_use(hint,r,190464)
+assert mldsa.use_hint(mldsa.Param.Mldsa65,hint,r)==ref_use(hint,r,523776)
+}
+}
+}
+test"MakeHint is whether the high bits change"{
+var g=Gen.new(5)
+for r in residues(){
+let z=g.below(8380417)
+let p=if r%2==0{mldsa.Param.Mldsa44}else{mldsa.Param.Mldsa65}
+let alpha=if r%2==0{190464}else{523776}
+let(a,_x)=ref_dec(r,alpha)
+let(b,_y)=ref_dec((r+z)%8380417,alpha)
+assert mldsa.make_hint(p,z,r)==(a!=b)
+}
+}
+test"the transform is the remainder modulo each X - zeta and the product is the school-book product modulo X^256 + 1"{
+var g=Gen.new(3)
+for _t in 0..3{
+let a=g.poly()
+let b=g.poly()
+assert mldsa.inv_ntt(mldsa.ntt(a))==a
+// the school-book product modulo X^256 + 1
+var school=[0]*256
+for x in 0..256{
+for y in 0..256{
+let prod=(a[x]*b[y])%8380417
+if x+y<256{
+school[x+y]=(school[x+y]+prod)%8380417
+}else{
+school[x+y-256]=(school[x+y-256]+8380417-prod)%8380417
+}
+}
+}
+assert mldsa.inv_ntt(mldsa.mul_ntt(mldsa.ntt(a),mldsa.ntt(b)))==school
+}
+// NTT(w)[i] = w(zeta^(2 BitRev8(i) + 1)): the value of the polynomial at the root, by Horner's rule
+let w=g.poly()
+let f=mldsa.ntt(w)
+for i in[0,1,2,3,100,127,128,200,254,255]{
+var br=0
+for bit in 0..8{
+br=br+(((i>>bit)&1)<<(7-bit))
+}
+var root=1
+for _e in 0..2*br+1{
+root=(root*1753)%8380417
+}
+var acc=0
+var j=255
+while j>=0{
+acc=(acc*root+w[j])%8380417
+j-=1
+}
+assert f[i]==acc
+}
+}
+// ------------------------------------------------------------------ the samplers, bit by bit
+test"RejBoundedPoly keeps the half bytes below 15 (eta 2) or 9 (eta 4), in order"{
+var g=Gen.new(8)
+for i in 0..30{
+let seed=g.bytes(66)
+let eta=if i%2==0{2}else{4}
+let stream=sha3.shake256(seed,3000)
+var want:List[Int]=[]
+var at=0
+while want.len()<256{
+let z=stream[at]
+at+=1
+for half in 0..2{
+let b=if half==0{z%16}else{z/16}
+if want.len()<256{
+if eta==2 and b<15{
+want.push((2-(b%5)+8380417)%8380417)
+}else if eta==4 and b<9{
+want.push((4-b+8380417)%8380417)
+}
+}
+}
+}
+assert mldsa.rej_bounded_poly(seed,eta)==want
+}
+}
+test"RejNTTPoly keeps the 23-bit numbers below q, in order"{
+var g=Gen.new(9)
+for _i in 0..10{
+let seed=g.bytes(34)
+let stream=sha3.shake128(seed,3000)
+var want:List[Int]=[]
+var at=0
+while want.len()<256{
+let z=stream[at]+256*stream[at+1]+65536*(stream[at+2]%128)
+at+=3
+if z<8380417{
+want.push(z)
+}
+}
+assert mldsa.rej_ntt_poly(seed)==want
+}
+}
+test"SampleInBall gives tau coefficients of 1 or -1, by the Fisher-Yates of the standard"{
+var g=Gen.new(21)
+for tau in[39,49,60]{
+for _i in 0..5{
+let seed=g.bytes(if tau==39{32}else if tau==49{48}else{64})
+let c=mldsa.sample_challenge(seed,tau)
+var nonzero=0
+for x in c{
+assert x==0 or x==1 or x==8380416
+if x!=0{
+nonzero+=1
+}
+}
+assert nonzero==tau
+// the standard's text: the first 8 bytes are the signs, then one byte at a time
+let stream=sha3.shake256(seed,2000)
+var s=0
+for k in 0..8{
+s=s+(stream[k]<<(8*k))
+}
+var want=[0]*256
+var at=8
+for i in 256-tau..256{
+var j=stream[at]
+at+=1
+while j>i{
+j=stream[at]
+at+=1
+}
+want[i]=want[j]
+want[j]=if((s>>(i+tau-256))&1)==1{8380416}else{1}
+}
+assert c==want
+}
+}
+}
+test"ExpandMask gives coefficients in -gamma1 + 1 .. gamma1"{
+var g=Gen.new(2)
+for p in params(){
+let y=mldsa.expand_mask_for(p,g.bytes(64),0)
+assert y.len()==256*p.l()
+let gamma1=if p==mldsa.Param.Mldsa44{131072}else{524288}
+var seen_neg=false
+for x in y{
+let signed=if x>4190208{x-8380417}else{x}
+assert signed>-gamma1 and signed<=gamma1
+if signed<0{
+seen_neg=true
+}
+}
+assert seen_neg
+// the counter moves the stream by one polynomial
+let rho=g.bytes(64)
+let y0=mldsa.expand_mask_for(p,rho,0)
+let y1=mldsa.expand_mask_for(p,rho,1)
+var same=true
+for i in 0..256{
+if y1[i]!=y0[256+i]{
+same=false
+}
+}
+assert same
+}
+}
+// ------------------------------------------------------------------ round trips, forms and inputs
+test"keys, signatures and every form round trip and differ where they must"{
+var g=Gen.new(77)
+for p in params(){
+for i in 0..2{
+let kp=mldsa.keygen(p,g.bytes(32)).unwrap()
+assert mldsa.keygen(p,g.bytes(32)).unwrap().pk!=kp.pk
+let msg=g.bytes(i*53)
+let ctx=g.bytes(i*80)
+let det=mldsa.sign_deterministic(kp.sk,msg,ctx).unwrap()
+assert det==mldsa.sign_deterministic(kp.sk,msg,ctx).unwrap()
+assert det==mldsa.sign(kp.sk,msg,ctx,zeros32()).unwrap()
+let rnd=g.bytes(32)
+let hed=mldsa.sign(kp.sk,msg,ctx,rnd).unwrap()
+assert hed!=det
+assert mldsa.verify(kp.pk,msg,det,ctx)
+assert mldsa.verify(kp.pk,msg,hed,ctx)
+// the context binds
+assert not mldsa.verify(kp.pk,msg,det,Bytes.of(ctx.to_list()+[1]))
+}
+}
+}
+// FIPS 204, Algorithm 4: M' is 1, the length of the context, the context, the DER object identifier of the hash (06 09 60 86 48 01 65 03 04 02 and one byte) and the digest.
+test"the pre-hash interface of every hash signs the standard's M' (the object identifiers and digest sizes)"{
+var g=Gen.new(78)
+let p=mldsa.Param.Mldsa44
+let kp=mldsa.keygen(p,g.bytes(32)).unwrap()
+let msg=g.bytes(77)
+let ctx=g.bytes(5)
+let rnd=g.bytes(32)
+let cases=[(mldsa.Prehash.Sha256,1,crypto.sha256(msg)),(mldsa.Prehash.Sha384,2,crypto.sha384(msg)),(mldsa.Prehash.Sha512,3,crypto.sha512(msg)),(mldsa.Prehash.Sha3x224,7,sha3.sha3_224(msg)),(mldsa.Prehash.Sha3x256,8,sha3.sha3_256(msg)),(mldsa.Prehash.Sha3x384,9,sha3.sha3_384(msg)),(mldsa.Prehash.Sha3x512,10,sha3.sha3_512(msg)),(mldsa.Prehash.Shake128,11,sha3.shake128(msg,32)),(mldsa.Prehash.Shake256,12,sha3.shake256(msg,64))]
+for c in cases{
+let(ph,oid,digest)=c
+let mp=Bytes.of([1,ctx.len()]+ctx.to_list()+[6,9,96,134,72,1,101,3,4,2,oid]+digest.to_list())
+let s=mldsa.sign_prehash(kp.sk,msg,ctx,ph,rnd).unwrap()
+assert s==mldsa.sign_internal(kp.sk,mp,rnd).unwrap()
+assert mldsa.verify_prehash(kp.pk,msg,s,ctx,ph)
+assert mldsa.verify_internal(kp.pk,mp,s)
+assert not mldsa.verify_prehash(kp.pk,Bytes.of(msg.to_list()+[0]),s,ctx,ph)
+assert not mldsa.verify(kp.pk,msg,s,ctx)
+assert not mldsa.verify_prehash(kp.pk,msg,s,ctx,if ph==mldsa.Prehash.Sha256{mldsa.Prehash.Sha3x256}else{mldsa.Prehash.Sha256})
+}
+// the pure interface's M' is 0, the length of the context, the context, the message
+let pure=mldsa.sign(kp.sk,msg,ctx,rnd).unwrap()
+assert pure==mldsa.sign_internal(kp.sk,Bytes.of([0,ctx.len()]+ctx.to_list()+msg.to_list()),rnd).unwrap()
+// the external mu: SHAKE256 of the 64-byte tr (the hash of the public key) and M'
+let tr=sha3.shake256(kp.pk,64)
+let mu=sha3.shake256(Bytes.of(tr.to_list()+[0,ctx.len()]+ctx.to_list()+msg.to_list()),64)
+assert mldsa.sign_mu(kp.sk,mu,rnd).unwrap()==pure
+assert mldsa.verify_mu(kp.pk,mu,pure)
+}
+test"the random forms round trip and a seeded source repeats"{
+for p in params(){
+let(pk1,sig1)=with rand=rand.seeded(3){
+let kp=mldsa.keygen_random(p)
+let s=mldsa.sign_hedged(kp.sk,"abc".to_bytes(),Bytes.of([])).unwrap()
+(kp.pk,s)
+}
+let(pk2,sig2)=with rand=rand.seeded(3){
+let kp=mldsa.keygen_random(p)
+let s=mldsa.sign_hedged(kp.sk,"abc".to_bytes(),Bytes.of([])).unwrap()
+(kp.pk,s)
+}
+assert pk1==pk2
+assert sig1==sig2
+assert mldsa.verify(pk1,"abc".to_bytes(),sig1,Bytes.of([]))
+let sig3=with rand=rand.seeded(4){
+let kp=mldsa.keygen_random(p)
+let first=mldsa.sign_hedged(kp.sk,"abc".to_bytes(),Bytes.of([])).unwrap()
+let second=mldsa.sign_hedged(kp.sk,"abc".to_bytes(),Bytes.of([])).unwrap()
+assert first!=second
+assert mldsa.verify(kp.pk,"abc".to_bytes(),second,Bytes.of([]))
+first
+}
+assert sig3.len()==p.sig_size()
+}
+}
+test"every wrong input is an error value or false, never a trap"{
+var g=Gen.new(5)
+for p in params(){
+let kp=mldsa.keygen(p,g.bytes(32)).unwrap()
+let msg="message".to_bytes()
+let empty=Bytes.of([])
+// seeds
+assert mldsa.keygen(p,g.bytes(31)).err()==some(mldsa.Err.SeedLength)
+assert mldsa.keygen(p,g.bytes(33)).err()==some(mldsa.Err.SeedLength)
+assert mldsa.keygen(p,empty).err()==some(mldsa.Err.SeedLength)
+assert mldsa.sign(kp.sk,msg,empty,g.bytes(31))==err(mldsa.Err.SeedLength)
+assert mldsa.sign(kp.sk,msg,empty,g.bytes(33))==err(mldsa.Err.SeedLength)
+assert mldsa.sign_mu(kp.sk,g.bytes(63),zeros32())==err(mldsa.Err.MuLength)
+assert mldsa.sign_mu(kp.sk,g.bytes(65),zeros32())==err(mldsa.Err.MuLength)
+// the context: 255 bytes are fine, 256 are not
+let c255=g.bytes(255)
+let s255=mldsa.sign_deterministic(kp.sk,msg,c255).unwrap()
+assert mldsa.verify(kp.pk,msg,s255,c255)
+assert mldsa.sign_deterministic(kp.sk,msg,g.bytes(256))==err(mldsa.Err.CtxLength)
+assert mldsa.sign_prehash(kp.sk,msg,g.bytes(256),mldsa.Prehash.Sha256,zeros32())==err(mldsa.Err.CtxLength)
+assert not mldsa.verify(kp.pk,msg,s255,g.bytes(256))
+// key sizes around each size
+for n in[0,1,1311,1312,1313,1951,1952,1953,2559,2560,2561,2591,2592,2593,4031,4032,4033,4895,4896,4897]{
+let k=g.bytes(n)
+if n!=p.pk_size(){
+assert not mldsa.verify(k,msg,s255,empty)
+}
+if mldsa.param_for_pk(k).is_none(){
+assert mldsa.check_pk(k)==err(mldsa.Err.PkLength)
+}
+if mldsa.param_for_sk(k).is_none(){
+assert mldsa.check_sk(k)==err(mldsa.Err.SkLength)
+assert mldsa.sign_deterministic(k,msg,empty)==err(mldsa.Err.SkLength)
+}
+}
+// signature sizes
+let sig=mldsa.sign_deterministic(kp.sk,msg,empty).unwrap()
+let sl=sig.to_list()
+assert not mldsa.verify(kp.pk,msg,Bytes.of(sl.take(sl.len()-1)),empty)
+assert not mldsa.verify(kp.pk,msg,Bytes.of(sl+[0]),empty)
+assert not mldsa.verify(kp.pk,msg,empty,empty)
+assert not mldsa.verify_mu(kp.pk,g.bytes(63),sig)
+// a private key with a coefficient of s1 outside -eta to eta: the first 3 (eta 2) or 4 (eta 4) bits of s1[0][0] set to the largest value
+var bad=kp.sk.to_list()
+bad[128]=bad[128]|7
+if p==mldsa.Param.Mldsa65{
+bad[128]=bad[128]|15
+}
+assert mldsa.check_sk(Bytes.of(bad))==err(mldsa.Err.SkRange)
+assert mldsa.sign_deterministic(Bytes.of(bad),msg,empty)==err(mldsa.Err.SkRange)
+}
+}
+test"a signature changed anywhere, a message or a context changed anywhere, is refused"{
+var g=Gen.new(6)
+for p in params(){
+let kp=mldsa.keygen(p,g.bytes(32)).unwrap()
+let msg=g.bytes(100)
+let ctx=g.bytes(7)
+let sig=mldsa.sign_deterministic(kp.sk,msg,ctx).unwrap()
+assert mldsa.verify(kp.pk,msg,sig,ctx)
+// one flipped bit at 40 places spread over the whole signature, the first and the last byte included
+for k in 0..40{
+let at=if k==39{sig.len()-1}else{(k*sig.len())/40}
+assert not mldsa.verify(kp.pk,msg,flip(sig,at,k%8),ctx)
+}
+for k in 0..msg.len(){
+if k%7==0{
+assert not mldsa.verify(kp.pk,flip(msg,k,k%8),sig,ctx)
+}
+}
+for k in 0..ctx.len(){
+assert not mldsa.verify(kp.pk,msg,sig,flip(ctx,k,k%8))
+}
+// a flipped bit in the public key
+for k in 0..20{
+assert not mldsa.verify(flip(kp.pk,(k*kp.pk.len())/20,k%8),msg,sig,ctx)
+}
+// a signature of another key
+let other=mldsa.keygen(p,g.bytes(32)).unwrap()
+assert not mldsa.verify(other.pk,msg,sig,ctx)
+}
+}
+test"a hint that is not in the canonical form is refused (Algorithm 21)"{
+var g=Gen.new(4)
+for p in params(){
+let kp=mldsa.keygen(p,g.bytes(32)).unwrap()
+let msg=g.bytes(20)
+let sig=mldsa.sign_deterministic(kp.sk,msg,Bytes.of([])).unwrap()
+let n=sig.len()
+let omega=if p==mldsa.Param.Mldsa44{80}else if p==mldsa.Param.Mldsa65{55}else{75}
+let k=p.k()
+let hs=n-omega-k
+let sl=sig.to_list()
+// the count of the last polynomial above omega
+var a=sl
+a[n-1]=omega+1
+assert not mldsa.verify(kp.pk,msg,Bytes.of(a),Bytes.of([]))
+// a count byte of 255 (far past omega and past the end of the signature if the reader trusted it)
+a[n-1]=255
+assert not mldsa.verify(kp.pk,msg,Bytes.of(a),Bytes.of([]))
+var a2=sl
+a2[hs+omega]=255
+assert not mldsa.verify(kp.pk,msg,Bytes.of(a2),Bytes.of([]))
+// a count that decreases
+var b=sl
+b[hs+omega]=255
+assert not mldsa.verify(kp.pk,msg,Bytes.of(b),Bytes.of([]))
+// positions not in increasing order in the first polynomial: two ones at 9 and 5
+var c=sl
+for i in 0..omega+k{
+c[hs+i]=0
+}
+c[hs]=9
+c[hs+1]=5
+for i in 0..k{
+c[hs+omega+i]=2
+}
+assert not mldsa.verify(kp.pk,msg,Bytes.of(c),Bytes.of([]))
+// the same position twice
+c[hs+1]=9
+assert not mldsa.verify(kp.pk,msg,Bytes.of(c),Bytes.of([]))
+// a leftover byte after the last index
+var d=sl
+for i in 0..omega+k{
+d[hs+i]=0
+}
+d[omega-1+hs]=1
+assert not mldsa.verify(kp.pk,msg,Bytes.of(d),Bytes.of([]))
+// more than omega ones cannot be written down: every count byte at its largest allowed value and no bytes in the list
+var e=sl
+for i in 0..omega+k{
+e[hs+i]=0
+}
+for i in 0..k{
+e[hs+omega+i]=omega
+}
+assert not mldsa.verify(kp.pk,msg,Bytes.of(e),Bytes.of([]))
+}
+}
+test"a response z with a coefficient out of range is refused"{
+var g=Gen.new(12)
+for p in params(){
+let kp=mldsa.keygen(p,g.bytes(32)).unwrap()
+let msg=g.bytes(20)
+let sig=mldsa.sign_deterministic(kp.sk,msg,Bytes.of([])).unwrap()
+let cl=if p==mldsa.Param.Mldsa44{32}else if p==mldsa.Param.Mldsa65{48}else{64}
+// the first coefficient of z set to gamma1 - beta (the first value that is too large) and to gamma1 (largest of the encoding): x = gamma1 - z = beta, or 0
+let bits=if p==mldsa.Param.Mldsa44{18}else{20}
+let beta=if p==mldsa.Param.Mldsa44{78}else if p==mldsa.Param.Mldsa65{196}else{120}
+for x in[0,beta,1,beta-1]{
+var l=sig.to_list()
+var bits_left=bits
+var at=cl
+var v=x
+// write x little endian into the first `bits` bits of z[0][0]
+var shift=0
+while bits_left>0{
+let take=if bits_left>=8{8}else{bits_left}
+let mask=((1<<take)-1)
+let cur=l[at]
+l[at]=(cur&(255^mask))|(v&mask)
+v=v>>take
+bits_left-=take
+at+=1
+shift+=take
+}
+let changed=Bytes.of(l)
+assert not mldsa.verify(kp.pk,msg,changed,Bytes.of([]))
+}
+}
+}
