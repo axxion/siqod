@@ -1187,3 +1187,15 @@ fn cli_tells_help_from_a_mistake() {
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     assert!(o.stdout.contains("3 passed, 0 failed"), "{}", o.stdout);
 }
+
+/// 9.542: `try_argon2`, `try_argon2_keyed`, `try_x25519` and `try_x25519_base` refuse every parameter out of range with a `ParamError` and agree
+/// with the panicking functions on right ones (the blocks of `tests/lib/crypto_try.sq`).
+#[test]
+fn crypto_parameters_from_outside_give_a_res() {
+    let dir = common::scratch("crypto-try");
+    std::fs::copy(common::root().join("compiler/tests/lib/crypto_try.sq"), dir.join("crypto_try.sq")).unwrap();
+    let o = common::siq_in(&dir, &["test", "crypto_try.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("3 passed, 0 failed"), "{}", o.stdout);
+}
