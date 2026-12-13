@@ -184,6 +184,16 @@ pub name:Str
 pub span:ast.Span
 pub what:Str
 }
+// Whether the expression names a place: a variable, a field, a tuple field or an element of one (what a `mut` argument may be).
+fn is_place_expr(e:ast.Expr)->Bool{
+match e.kind{
+Ident(_)=>true
+Field{base,..}=>is_place_expr(base)
+TupleField{base,..}=>is_place_expr(base)
+Index{base,..}=>is_place_expr(base)
+_=>false
+}
+}
 pub fn key(lo:Int,hi:Int)->Int{
 lo*4294967296+hi
 }
@@ -2514,6 +2524,7 @@ none=>{}
 _=>{}
 }
 self.cx.findings.push(d)
+self.unwrap_note(e,bt)
 types.Ty.TError
 }
 }
@@ -3250,6 +3261,57 @@ d.note("`{ls}` has `{opt}` with a right operand of: {shown.join(", ")}")
 self.cx.findings.push(d)
 some(types.Ty.TError)
 }
+// `abs(x)` of a `Float` (9.543): the prelude's `abs` is for `Int`, so the fix is the method `x.abs()` that a `Float` has (a `.to[Int]()` would cut the fraction).
+fn float_abs_patch(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg],params:List[types.Ty],first_t:types.Ty){
+if args.len()!=1 or params.len()!=1 or src_text(callee)!="abs" or not self.float_like(self.shallow(first_t)){
+return
+}
+// the `abs` of the prelude, not a function of the program or of a module that happens to have the name
+let prelude=match self.uses.get(callee.span.lo){
+some(Item(i))=>match self.cx.items[i].origin{
+some(o)=>not o.contains(".")
+none=>false
+}
+_=>false
+}
+if not prelude{
+return
+}
+let at=args[0].expr.span
+for k in 0..self.cx.findings.len(){
+let f=self.cx.findings[k]
+if f.code=="E0400"and f.lo==at.lo and f.hi==at.hi{
+var g=f
+g.fixes=[]
+g.guess=false
+g.notes=["a `Float` has the method `abs()`: `x.abs()` (the prelude's `abs(n)` is for `Int`)"]
+let plain=match args[0].expr.kind{
+Ident(_)=>true
+Field{..}=>true
+TupleField{..}=>true
+Index{..}=>true
+Call{..}=>true
+FloatLit(_)=>true
+_=>false
+}
+let lo=callee.span.lo
+g.fix(lo,at.lo,if plain{""}else{"("})
+g.fix(at.hi,e.span.hi,if plain{".abs()"}else{").abs()"})
+self.cx.findings.set(k,g)
+// the same value reported inside the argument (`a-b` as a part of it) is the same finding
+var kept:List[diag.Diag]=[]
+for j in 0..self.cx.findings.len(){
+let h=self.cx.findings[j]
+if j!=k and h.code=="E0400"and h.msg==f.msg and h.lo>=at.lo and h.hi<=at.hi and h.fixes.is_empty(){
+continue
+}
+kept.push(h)
+}
+self.cx.findings=kept
+return
+}
+}
+}
 // The note of the E0405 whose fix adds `mut` (9.449): the callee then changes the caller's variable, which a parameter marked `mut` only
 // to be assigned to inside the function (Rust's `mut x`) never meant.
 fn mut_param_note(self,mut d:diag.Diag,mode:ast.ParamMode){
@@ -3431,6 +3493,15 @@ self.err("E0404",e.span.lo,e.span.hi,"`{fname}` takes at least {params.len()} ar
 }else if not variadic and params.len()!=args.len(){
 let fname=src_text(callee)
 var d=diag.error("E0404",e.span.lo,e.span.hi,"`{fname}` takes {params.len()} argument{if params.len()==1{""}else{"s"}}, but {args.len()} were given")
+if fname=="print"and args.len()>1{
+// `print("{} items", n)`: the other values go inside the text (9.543).
+if is_place_expr(args[1].expr){
+let shown=src_text(args[1].expr)
+d.note("`print` takes one value: write the others inside the text, `\{{shown}\}` for the value `{shown}` (a `\{\}` is not a placeholder that arguments fill)")
+}else{
+d.note("`print` takes one value: write the others inside the text, `print(\"\{a\} \{b\}\")` (a `\{\}` is not a placeholder that arguments fill)")
+}
+}
 // Too few arguments: one `todo()` per missing parameter, for the one who knows what they are (7.10).
 var lent=false
 for i in args.len()..params.len(){
@@ -3462,6 +3533,7 @@ _=>false
 }){
 self.closure_calls.push(e)
 }
+var first_t=types.Ty.TError
 for i in 0..args.len(){
 let a=args[i]
 var pt:Opt[types.Ty]=none
@@ -3469,6 +3541,9 @@ if i<params.len(){
 pt=some(types.unmut(params[i]))
 }
 let at0=self.check_expr(a.expr,pt)
+if i==0{
+first_t=at0
+}
 if a.mode==ast.ParamMode.Mut{
 self.note_mut_arg(a.expr)
 }
@@ -3486,6 +3561,12 @@ self.err("E0405",at.lo,at.hi,"parameter {i + 1} is passed by borrow; remove `{kw
 var d=diag.fixed("E0405",at.lo,at.hi,"parameter {i + 1} takes `{kw_text(ms[i]).trim()}`; the call must say so",at.lo-4,at.lo,kw_text(ms[i]))
 self.mut_param_note(mut d,ms[i])
 self.cx.findings.push(d)
+}else if ms[i]==ast.ParamMode.Mut and not is_place_expr(a.expr){
+// A temporary (`f(parts[1].int())`, `f(a+b)`) cannot be lent for change: `mut` there is E0451, so no fix is offered (9.514); the
+// parameter is most likely a local copy that was meant.
+var d=diag.error("E0405",at.lo,at.hi,"parameter {i + 1} takes `mut`, but this argument is not a variable")
+d.note("the function changes its own copy of a parameter marked `mut`; if that is all it needs, drop `mut` from the parameter and write `var y=p` in the body; if the caller's variable must change, pass a variable, a field of one or an element of a list")
+self.cx.findings.push(d)
 }else{
 var d=diag.fixed("E0405",at.lo,at.hi,"parameter {i + 1} takes `{kw_text(ms[i]).trim()}`; the call must say so",at.lo,at.lo,kw_text(ms[i]))
 self.mut_param_note(mut d,ms[i])
@@ -3497,6 +3578,7 @@ none=>{}
 }
 }
 self.check_closure_exclusive(callee,args,params)
+self.float_abs_patch(e,callee,args,params,first_t)
 ret
 }
 TVar(_)=>{
@@ -4255,6 +4337,7 @@ cands.push(f.name)
 EnumKind(_)=>{}
 }
 self.unknown_member(name,"`{shown}` has no field or method",cands,none)
+self.unwrap_note(e,bt)
 return types.Ty.TError
 }
 }
@@ -4297,6 +4380,7 @@ self.cx.findings.push(d)
 return types.Ty.TError
 }
 self.unknown_member(name,"`{shown}` has no method",cands,none)
+self.unwrap_note(e,bt)
 return types.Ty.TError
 }
 // A value whose type is decided later; not a type or a module (`Ptr[U16].from_addr(a)`, `Opt.some(x)`).
@@ -4326,6 +4410,45 @@ if not value_like{
 self.opaque.push(open)
 }
 open
+}
+// The note for a field or method that an `Opt` or a `Res` does not have (9.513): the value must be unwrapped first, and when it is the
+// result of a method call, that the method gives one (`let last=xs.pop()` then `last.0`). It goes on the finding just made.
+fn unwrap_note(mut self,e:ast.Expr,bt:types.Ty){
+match bt{
+TAdt(id,_)=>{
+if id!=0 and id!=1{
+return
+}
+let base=match e.kind{
+Field{base:b,..}=>b
+TupleField{base:b,..}=>b
+_=>return
+}
+let what=if id==0{"Opt"}else{"Res"}
+var from=""
+match base.kind{
+Call{callee:c,..}=>{
+match c.kind{
+Field{name:n,..}=>{
+from="`{n.name}` gives {if id==0{"an"}else{"a"}} `{what}`: "
+}
+_=>{}
+}
+}
+_=>{}
+}
+if self.cx.findings.is_empty(){
+return
+}
+var d=self.cx.findings.pop().unwrap()
+d.note("{from}{if id==0{"an `Opt` holds a value or `none`"}else{"a `Res` holds a value or an error"}}, so unwrap it first: `.unwrap()` (a panic on {if id==0{"`none`"}else{"`err`"}}), `.unwrap_or(d)`, `?` or a `match`")
+if from==""and id==0{
+d.note("these give an `Opt`: a list's `pop`, `get`, `first`, `last`, `min`, `max`, `index_of`, a map's `get`, a text's `find` and `parse_int`")
+}
+self.cx.findings.push(d)
+}
+_=>{}
+}
 }
 // `o.m()` or `o.f` where `o` is an `Opt[T]` or `Res[T,E]` that has no `m` or `f` but `T` has: the fix unwraps `o`.
 fn wrapped_miss(mut self,e:ast.Expr,name:ast.Ident,bt:types.Ty)->Bool{
@@ -4933,6 +5056,16 @@ TVar(_)=>return self.fresh()
 TError=>return self.fresh()
 _=>{}
 }
+// `for x in set` and `for (k, v) in map` walk in key order (9.530): the elements, the pairs.
+match t{
+TAdt(id,args)=>{
+let def=self.cx.adts[id]
+if self.library_adt(id)and(def.name=="Set"and args.len()==1 or(def.name=="Map"or def.name=="OrdMap")and args.len()==2){
+return if def.name=="Set"{args[0]}else{types.Ty.TTuple([args[0],args[1]])}
+}
+}
+_=>{}
+}
 var generic=false
 match t{
 TAdt(_,_)=>generic=true
@@ -5030,7 +5163,7 @@ self.cx.findings.push(d)
 let _p=self.fcx.pop()
 }
 // Whether the struct or enum `id` is a type of the standard library (`Secret`, `Heap`): a program cannot derive a trait for it.
-fn library_adt(self,id:Int)->Bool{
+pub fn library_adt(self,id:Int)->Bool{
 match self.cx.adts[id].item{
 some(i)=>{
 match self.cx.items[i].origin{
@@ -6576,6 +6709,7 @@ if not self.wrapped_miss(e,name,t){
 let shown=self.show(t)
 let cands=self.callable_names(t)
 self.unknown_member(name,"`{shown}` has no method",cands,none)
+self.unwrap_note(e,t)
 }
 }
 }

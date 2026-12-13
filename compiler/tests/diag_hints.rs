@@ -243,8 +243,7 @@ pub fn load() -> Int {
     assert_eq!(fix.get("line").and_then(|w| w.as_i64()), Some(1));
     let human = common::siq_in(&dir, &["check", "src/main.sq"]);
     let said = format!("{}{}", human.stdout, human.stderr);
-    assert!(said.contains("= fix: insert `use std.ws
-` at 1:1"), "{said}");
+    assert!(said.contains("= fix: insert `use std.ws\\n` at 1:1"), "{said}");
     assert!(!said.contains("src/main.sq:1:1"), "{said}");
     // The patch is applied to the file with the error, and the package builds.
     let main_before = std::fs::read_to_string(dir.join("src/main.sq")).unwrap();

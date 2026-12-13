@@ -981,6 +981,56 @@ fn the_mut_fix_applies_and_a_lost_brace_gets_no_patch() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 9.512: a `;` before another statement on the line is a line break (one pass of `siq fix` gives a program that checks and means the
+/// same, with no E0102 left), at the end of a line it goes; `&&` and `||` written without spaces get the spaces the words need.
+#[test]
+fn semicolons_and_tight_operators_are_repaired_in_one_pass() {
+    let dir = scratch("semicolon_tight_fix");
+    let src = "fn main(){\nvar a=0\nvar b=0\nlet x=1\nif x==1{a=x; b=2}\nlet c=3; let d=4\nlet e=5;\nlet s=\"x\"\nlet t=s==\"x\"||s==\"y\"\nlet u=s==\"x\"&&s==\"y\"\nif (t)||(u){\nprint(\"{a} {b} {c} {d} {e} {t} {u}\")\n}\n}\n";
+    std::fs::write(dir.join("p.sq"), src).unwrap();
+    let o = siq(&dir, &["check", "--json", "p.sq"]);
+    assert!(!o.stdout.contains("E0102"), "one record per semicolon, no E0102: {}", o.stdout);
+    let o = siq(&dir, &["fix", "p.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("0 errors left") || o.stderr.contains("0 errors left"), "{}{}", o.stdout, o.stderr);
+    let o = siq(&dir, &["run", "p.sq"]);
+    assert_eq!((o.status, o.stdout.replace("\r\n", "\n")), (0, "1 2 3 4 5 true false\n".to_string()), "{}", o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 9.530 and 9.531: `for` walks a `Set` and a `Map` in key order (the interpreter and a native build agree), and a `main` that returns an `Int`
+/// ends the program with that status (modulo 256) on both; `abs` of a `Float` is repaired to `x.abs()`.
+#[test]
+fn for_walks_sets_and_maps_and_main_returns_a_status() {
+    let dir = scratch("for_set_map_status");
+    let src = "fn main()->Int{\nvar st:Set[Int]=Set.new()\nst.insert(3)\nst.insert(1)\nfor x in st{\nprint(\"{x}\")\n}\nvar mm:Map[Str,Int]=Map.new()\nmm[\"b\"]=2\nmm[\"a\"]=1\nfor (k,v) in mm{\nprint(\"{k}={v}\")\n}\n300\n}\n";
+    std::fs::write(dir.join("w.sq"), src).unwrap();
+    let want = "1\n3\na=1\nb=2\n";
+    let o = siq(&dir, &["run", "w.sq"]);
+    assert_eq!((o.status, o.stdout.replace("\r\n", "\n")), (44, want.to_string()), "{}", o.stderr);
+    let o = siq(&dir, &["build", "w.sq", "-o", "w.exe"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let r = common::run_exe(&dir.join("w.exe"), &[]);
+    assert_eq!((r.status.code(), String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n")), (Some(44), want.to_string()));
+    // the same status on wasm, where there is a host to run it
+    if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let o = siq(&dir, &["build", "w.sq", "--target", "wasm", "-o", "w.wasm"]);
+        assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        let host = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wasm_node.mjs");
+        let r = Command::new("node").arg("--no-warnings").arg(host).arg(dir.join("w.wasm")).output().unwrap();
+        assert_eq!((r.status.code(), String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n")), (Some(44), want.to_string()));
+    }
+    let abs = "fn main(){\nlet x=-2.5\nprint(abs(x))\nprint(abs(1.5-x))\n}\n";
+    std::fs::write(dir.join("a.sq"), abs).unwrap();
+    let o = siq(&dir, &["fix", "a.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let fixed = std::fs::read_to_string(dir.join("a.sq")).unwrap();
+    assert!(fixed.contains("x.abs()") && fixed.contains("(1.5-x).abs()"), "{fixed}");
+    let o = siq(&dir, &["run", "a.sq"]);
+    assert_eq!((o.status, o.stdout.replace("\r\n", "\n")), (0, "2.5\n4.0\n".to_string()), "{}", o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `siq fix` applies the patches of E0110 (angle brackets, also nested, and in a declaration), E0202 (`impl[T]`), E0428 (`@derive`
 /// above a type inside a `Res`) and the interpolation of W0001, and the file checks afterwards.
 #[test]
