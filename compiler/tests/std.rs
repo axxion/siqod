@@ -1210,3 +1210,18 @@ fn decimal_square_roots_pi_and_e_match_an_independent_computation() {
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     assert!(o.stdout.contains("3 passed, 0 failed"), "{}", o.stdout);
 }
+
+/// 9.540: `std.semver` against the rules of semver.org and the requirement corpus of `tests/lib/semver_cases.sq` (test, prop and fuzz blocks; the fuzz block
+/// runs on its empty input here, `siq fuzz` runs it).
+#[test]
+fn semver_follows_the_specification() {
+    let dir = common::scratch("semver-cases");
+    std::fs::copy(common::root().join("compiler/tests/lib/semver_cases.sq"), dir.join("semver_cases.sq")).unwrap();
+    let o = common::siq_in(&dir, &["test", "semver_cases.sq"]);
+    let f = common::siq_in(&dir, &["fuzz", "semver_cases.sq", "--time", "10", "--no-save"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("0 failed"), "{}", o.stdout);
+    assert_eq!(f.status, 0, "{}{}", f.stdout, f.stderr);
+    assert!(f.stdout.contains("no crash"), "{}", f.stdout);
+}
