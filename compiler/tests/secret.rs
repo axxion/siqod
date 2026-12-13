@@ -173,6 +173,13 @@ fn what_leaks_today_on_the_interpreter() {
     same(&got, "expected_plain.txt");
 }
 
+#[test]
+fn nothing_leaks_from_a_secret_on_the_interpreter() {
+    let dir = package("secret-sealed-interp", "sealed");
+    let got = table_of(&dir, false, false) + &channels(&dir, false) + &tools(&dir);
+    assert!(!got.contains("LEAK"), "{got}");
+    same(&got, "expected_sealed.txt");
+}
 
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
@@ -184,8 +191,117 @@ fn what_leaks_today_natively() {
     assert!(want.starts_with(&got), "native:\n{got}\ninterpreter table:\n{want}");
 }
 
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn nothing_leaks_from_a_secret_natively() {
+    let dir = package("secret-sealed-native", "sealed");
+    let got = table_of(&dir, true, false) + &channels(&dir, true);
+    let want = expected("expected_sealed.txt");
+    assert!(want.starts_with(&got), "native:\n{got}\ninterpreter table:\n{want}");
+    assert!(!got.contains("LEAK"), "{got}");
+}
 
+/// A `Secret` is refused by the encoders, `==`, `<`, a derived `Hash` and the functions that take text: one error each.
+fn refusals(dir: &Path, std: Option<&Path>) -> String {
+    let mut names: Vec<String> = std::fs::read_dir(dir.join("refuse")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".sq")).collect();
+    names.sort();
+    let mut out = String::new();
+    for n in names {
+        let rel = format!("refuse/{n}");
+        let mut args = vec!["check", rel.as_str(), "--brief"];
+        let s = std.map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+        if std.is_some() {
+            args.push("--std");
+            args.push(&s);
+        }
+        let o = common::siq_in(dir, &args);
+        out += &lines(&o.stdout);
+        out += &lines(&o.stderr);
+        if o.status == 0 {
+            out += &format!("{rel} compiles\n");
+        }
+        // A machine fix never inserts the release.
+        if std.is_some() {
+            continue;
+        }
+        let mut jargs = vec!["check", rel.as_str(), "--json"];
+        if std.is_some() {
+            jargs.push("--std");
+            jargs.push(&s);
+        }
+        let j = common::siq_in(dir, &jargs);
+        assert!(!j.stdout.contains("reveal") && !j.stderr.contains("reveal"), "a fix of {rel} writes `reveal`: {}", j.stdout);
+    }
+    out
+}
 
+#[test]
+fn a_secret_is_refused_where_it_would_be_written_or_compared() {
+    let dir = package("secret-refuse", "sealed");
+    let got = refusals(&dir, None);
+    same(&got, "refuse/expected.txt");
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
+/// Five damaged copies of `std/secret.sq`: the value held in a field (a derived `Json`, `Eq` and `Show` of the language see it), an `Eq`, a `reveal` that does not
+/// count, a `Show` that writes the value, and a `reveal` that writes the value into a panic text. Each must still compile and each must change what the tests above
+/// compare (a leak in the table, a run that ends in a trap, a count that is not 3, a refusal that is no longer one).
+#[test]
+fn the_mutants_of_the_module_are_caught() {
+    let src = std::fs::read_to_string(common::root().join("compiler/std/secret.sq")).unwrap().replace("\r\n", "\n");
+    let mutants: [(&str, Vec<(&str, &str)>); 5] = [
+        ("held in a field", vec![("priv take:||->T", "priv take:T"), ("secret.Secret{take:||value}", "secret.Secret{take:value}"), ("(self.take)()", "self.take"), ("(other.take)()", "other.take")]),
+        ("with an Eq", vec![("impl[T]Show for secret.Secret[T]{", "impl[T]Eq for secret.Secret[T]{\nfn eq(self,other:secret.Secret[T])->Bool{\ntrue\n}\n}\nimpl[T]Show for secret.Secret[T]{")]),
+        ("without the count", vec![("secret.sys_store(at,secret.sys_load(at)+1)", "let _unused=at")]),
+        ("showing the value", vec![("impl[T]Show for secret.Secret[T]{\nfn show(self)->Str{\nsecret.REDACTED", "impl[T:Show]Show for secret.Secret[T]{\nfn show(self)->Str{\n\"{(self.take)()}\"")]),
+        ("writing the value in reveal", vec![("impl[T]secret.Secret[T]{", "impl[T:Show]secret.Secret[T]{"), ("pub fn reveal(self)->T{\n", "pub fn reveal(self)->T{\npanic(\"{(self.take)()}\")\n")]),
+    ];
+    let sealed = package("secret-mutants", "sealed");
+    for (name, edits) in mutants {
+        let mut text = src.clone();
+        for (from, to) in &edits {
+            assert!(text.contains(from), "{name}: `{from}` is not in secret.sq");
+            text = text.replace(from, to);
+        }
+        let std = common::scratch("secret-mutant-std");
+        copy(&common::root().join("compiler/std"), &std);
+        std::fs::write(std.join("secret.sq"), text).unwrap();
+        let sd = std.to_string_lossy().to_string();
+        let o = common::siq_in(&sealed, &["run", "src/cases.sq", "--std", &sd]);
+        assert!(!o.stderr.contains("does not compile"), "the mutant `{name}` is not a program:\n{}", o.stderr);
+        let table = lines(&o.stdout);
+        let caught_table = o.status != 0 || leaks(&(o.stdout.clone() + &o.stderr)) || table.contains("LEAK") || !table.contains("releases after 3");
+        let caught_refusals = refusals(&sealed, Some(&std)) != expected("refuse/expected.txt");
+        assert!(caught_table || caught_refusals, "the mutant `{name}` was not caught:\n{table}");
+        let _ = std::fs::remove_dir_all(&std);
+    }
+}
 
+#[test]
+fn the_release_shows_in_the_simulation_trace() {
+    let dir = package("secret-sim-count", "sealed");
+    let trace = dir.join("trace.txt");
+    let o = common::siq_in(&dir, &["test", "src/simtest.sq", "--sim", "--seed", "1", "--trace", &trace.to_string_lossy()]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let t = std::fs::read_to_string(&trace).unwrap();
+    assert_eq!(t.matches("draw 2 ->").count(), 1, "{t}");
+    assert!(!leaks(&t) && !leaks(&o.stdout));
+    let plain = package("secret-sim-count-plain", "plain");
+    let o = common::siq_in(&plain, &["test", "src/simtest.sq", "--sim", "--seed", "1", "--trace", &trace.to_string_lossy()]);
+    assert_eq!(o.status, 0);
+    assert_eq!(std::fs::read_to_string(&trace).unwrap().matches("draw 2 ->").count(), 0);
+}
 
+/// `std.secret` stays small: the public names are the type, `new`, `reveal`, `equal`, `equal_text`, `releases` and `REDACTED`, and no
+/// function of the module writes (`print`, `eprint`, `log`) or encodes.
+#[test]
+fn the_module_is_small_and_never_writes() {
+    let src = std::fs::read_to_string(common::root().join("compiler/std/secret.sq")).unwrap().replace("\r\n", "\n");
+    let mut public: Vec<String> = src.lines().filter(|l| l.starts_with("pub ")).map(|l| l.split(['(', '{', ':', '[']).next().unwrap().trim().to_string()).collect();
+    public.sort();
+    assert_eq!(public, ["pub const REDACTED", "pub fn equal", "pub fn equal_text", "pub fn new", "pub fn releases", "pub fn reveal", "pub struct Secret"].map(String::from).to_vec());
+    for bad in ["print(", "eprint(", "log.", "json.", "io."] {
+        let code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        assert!(!code.contains(bad), "secret.sq uses `{bad}`");
+    }
+}
