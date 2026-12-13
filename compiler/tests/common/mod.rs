@@ -89,9 +89,14 @@ pub fn left_out_here(file: &Path) -> bool {
     }
     // `i03_flood.sq` (9.347) opens 300 connections at once to a server that listens with the default backlog of 128: Linux drops the connections past it and the
     // clients' TCP asks again, macOS answers the ones past `kern.ipc.somaxconn` with a reset (the system cuts a larger backlog to that setting), so the 172 that do not
-    // fit fail there. The server of `i08_server_process.sq` takes its flood from threads and fits.
+    // fit fail there. The flood of `i08_server_process.sq` (200 clients from threads) is left out for the same reason, below.
     if file.file_name().is_some_and(|n| n == "i03_flood.sq") && cfg!(target_os = "macos") && backlog_limit().is_some_and(|l| l < 300) {
         eprintln!("skipped: {} opens 300 connections at once and this system refuses the ones past its listen backlog limit", file.display());
+        return true;
+    }
+    // `i08_server_process.sq` takes 200 clients that connect from threads at once, with the same default backlog: it fits by luck of timing below 128 and fails there.
+    if file.file_name().is_some_and(|n| n == "i08_server_process.sq") && cfg!(target_os = "macos") && backlog_limit().is_some_and(|l| l < 200) {
+        eprintln!("skipped: {} takes 200 clients at once and this system refuses the ones past its listen backlog limit", file.display());
         return true;
     }
     // `net_connect_any.sq` needs 127.0.0.2 to be a loopback address (9.269); macOS has to alias it.

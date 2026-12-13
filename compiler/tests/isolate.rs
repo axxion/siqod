@@ -119,6 +119,9 @@ fn get(port: u16, path: &str) -> std::io::Result<String> {
 /// answered, no client is left without an answer, the server's own count and log say how many trapped, and it ends by itself with status 0.
 #[test]
 fn a_flood_of_real_connections_with_traps_among_them() {
+    if common::left_out_here(&dir().join("i08_server_process.sq")) {
+        return;
+    }
     let scratch = common::scratch("isolate-proc");
     std::fs::copy(dir().join("i08_server_process.sq"), scratch.join("i08_server_process.sq")).unwrap();
     let port = {
