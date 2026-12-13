@@ -48,7 +48,7 @@ fn main() {
 - It implements the trait and its supertraits: call the methods, pass it to `[T: Shape]` generics, use `{s}` in text when `Shape: Show`. Default methods run, and the type's own override wins. It is `Send` (a task may return it, a channel may carry it, a `Shared` may hold it) and `Clone`.
 - Effects are the trait's: `fn put(self, s: Str) !io` makes `x.put(..)` perform `!io` in the caller. A method that waits (`!async`) waits like any other.
 - `mut self` changes the value it is called on (`shapes[i].scale(2.0)`, a `var`, a field, a `mut` parameter); `own self` takes it.
-- It is `Eq`, `Ord` or `Hash` when the trait says so (`trait Item: Ord + Hash`): `a == b` is true for the same type and equal values, `a < b` and `sort` order by the type first (the order the program first made each type a `dyn`; do not rely on it) and then by value, and `Set[dyn Item]`, `Map[dyn Item, V]`, `contains` work. Without it `a == b`, `a < b` and a derive that needs them are `E0428`. It is never `Json` or `Default` (nothing says which type to decode or build): give the trait a method (`fn id(self) -> Int`, `fn to_json(self) -> Str`).
+- It is `Eq`, `Ord` or `Hash` when the trait says so (`trait Item: Ord + Hash`): `a == b` is true for the same type and equal values, `a < b` and `sort` order by the type first (the order the program first made each type a `dyn`; do not rely on it) and then by value, and `Set[dyn Item]`, `Map[dyn Item, V]`, `contains` work. Without it `a == b`, `a < b`, a derive and a `Set` or `Map` key are `E0428`. It is never `Json` or `Default` (nothing says which type to decode or build): give the trait a method (`fn id(self) -> Int`, `fn to_json(self) -> Str`).
 
 ## Rules for the trait
 

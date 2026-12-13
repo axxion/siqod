@@ -201,7 +201,8 @@ fn nothing_leaks_from_a_secret_natively() {
     assert!(!got.contains("LEAK"), "{got}");
 }
 
-/// A `Secret` is refused by the encoders, `==`, `<`, a derived `Hash` and the functions that take text: one error each.
+/// A `Secret` is refused by the encoders, `==`, `<`, a derived `Hash`, a `Map` key, the list methods and the functions that take text: one error each
+/// (one for each bound of a library type that is not met: `contains` is `Eq`, `sorted` is `Ord`).
 fn refusals(dir: &Path, std: Option<&Path>) -> String {
     let mut names: Vec<String> = std::fs::read_dir(dir.join("refuse")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".sq")).collect();
     names.sort();
@@ -240,6 +241,31 @@ fn a_secret_is_refused_where_it_would_be_written_or_compared() {
     let dir = package("secret-refuse", "sealed");
     let got = refusals(&dir, None);
     same(&got, "refuse/expected.txt");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// No refusal offers what cannot be done (9.546): `Secret` is a type of the library, so neither a note nor a fix says "derive it" (on it, or on a wrapper
+/// of it), and the one that says why names the type; the bounds of `Map.new` and `contains` are named in a note.
+#[test]
+fn a_refusal_of_a_secret_offers_no_derive() {
+    let dir = package("secret-no-derive", "sealed");
+    let mut names: Vec<String> = std::fs::read_dir(dir.join("refuse")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".sq")).collect();
+    names.sort();
+    for n in names {
+        let rel = format!("refuse/{n}");
+        let o = common::siq_in(&dir, &["check", rel.as_str()]);
+        let text = lines(&o.stdout) + &lines(&o.stderr);
+        assert!(!text.contains("derive it") && !text.contains("= fix"), "{rel} offers a derive:\n{text}");
+        if matches!(n.as_str(), "eq.sq" | "order.sq" | "map_key.sq" | "list_methods.sq" | "derive_eq.sq") {
+            assert!(text.contains("by design"), "{rel} does not say why:\n{text}");
+        }
+        if n == "map_key.sq" {
+            assert!(text.contains("`new` is declared for `Map[K, V]` where `K: Ord`"), "{text}");
+        }
+        if n == "list_methods.sq" {
+            assert!(text.contains("`contains` is declared for `List[T]` where `T: Eq`") && text.contains("`sorted` is declared for `List[T]` where `T: Ord`"), "{text}");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
