@@ -177,6 +177,34 @@ sheet and the diagnostics do not yet cover.
 An `else if` or `elif`; `and`/`or` on the sheet; a documented char code and a working `siq api` for `Char`; `div_euclid`/`rem_euclid`; the sign of `%`; a copy-returning sort; a sheet example of the call site of a `mut` parameter;
 that `Str.find` returns an `Opt`. The eight distinct requests map to items 9.448 to 9.451 below.
 
+## Census of the sheet (item 9.452, part a; no model call)
+
+Tool: `eval/sheet_census.py` (a test in `eval/selftest.py`; run with `python -I`). It reads programs, prints aggregates only (no source text, no names of files or tasks) and counts a name once per program that mentions it. Method names are matched by name, not by receiver type (`len` of a list and of a text are one name), which can only over-count use. Two groups: the 120 final Siqod sources of run 2 (the model's own programs for tasks of one kind: text, parse, algorithms, hashes, simulations, a few files) and 776 programs of the repository that are not run 2 (examples, the 100 reference tasks and the library corpus, the model answers of `bench/gen`, the benchmark programs and `compiler/tests/lib`), so that one run's tasks do not set the cut. The sheet is `spec/core.md` as it was at 013aa517: 1,696 tokens (cl100k_base), 4,383 bytes; it is the only text of the language in the prompt of the harness (`eval/run.py` reads `spec/core.md`; `spec/siqod.llms.md` is the full reference, fetched with `siq topic full`, and is not in the prompt).
+
+Sheet lines by tokens, and how many programs use what they teach (run 2 of 120 / the rest of 776):
+
+| sheet line | tokens | what is counted | run 2 | rest |
+|---|---|---|---|---|
+| in scope and modules | 194 | `arg(i)` / `args()`; the module names | 0 / 0 (the tasks read standard input); modules used: `fs` 8, `env` 3 | 205 / 185; `fs` 73, `task` 57, `time` 49, `net` 27, `env` 26, `math` 24 and 14 more; `tls` none |
+| closures, `_`, `sort_by` | 136 | `\|x\|` / `_` forms / `sort_by` | 1 / 0 / 0 | 226 / 128 / 21 |
+| types and `some none ok err` | 112 | `some`, `none`, `ok`, `err` | 8, 8, 0, 0 | 112, 111, 122, 116 |
+| conversions, `**`, bit operators, interpolation | 104 | `.to[T]()`, `**`, bit operators, `{x}` | 0, 0, 11, 120 | 108, 8, 270, 676 |
+| `match`, `?`, `impl` | 75 | `match`, guard, `?`, `impl` | 0, 0, 4, 0 | 206, 2, 39, 51 |
+| `var xs=[]`, `Map.new`, `xs[i][j]=v` | 68 | | 85, 38, 0 | 225, 71, 0 |
+| tuples, `enumerate` | 67 | | 4, 4 | 51, 21 |
+| effects of a `pub` function | 59 | `pub fn`, a `!effect` | 0, 0 | 256, 77 |
+| loops and `0..=n` | 58 | `for while loop break continue return ..=` | 103, 90, 0, 35, 46, 26, 6 | 487, 150, 32, 42, 28, 132, 48 |
+| `mut p:T` parameters | 55 | `mut` parameter / `mut` at the call | 20 / 20 | 57 / 102 |
+| the struct, enum, match example | 175 | `struct`, `enum`, `impl`, `@derive` | 0, 0, 0, 0 | 146, 54, 51, 30 |
+| `test"name"` | 27 | | 0 | 13 |
+| library rows (6 lines, 100 names) | 305 | names used | 46 of 100 | 96 of 100 |
+
+Findings:
+
+* In the 120 programs 472 of the 1,696 tokens (28 percent: closures, `match`, effects, `test`, the second example) teach constructs that no program used (the closure form once). They are needed: the other 776 programs use every one of them (`match` 206, `struct` 146, closures 226, `pub fn` 256). Run 2's tasks are one kind of program; a cut by their use alone would remove what the next kind needs. No line is cut for this census; the savings come from the wording.
+* Library names: 54 of the 100 names of the rows are not used by any of the 120 programs (62 tokens at one name each); across all 896 programs only 4 are unused (`min_by`, `map_or`, `map_err`, the statement `reverse`; 4 to 5 tokens in all). The names cost about 1 token each, so the rows are cheap; the cost of the sheet is its prose (1,122 of 1,696 tokens) and the two example programs (about 250).
+* Facts the programs of the model need and the sheet lacks: `else if` is used by 115 programs of the repository and by none of the 120 (69 of them have an `else{` that opens with an `if`; the pattern is loose); `and`, `or`, `not` are used by 59, 37 and 30 of the 120 and by 126, 88 and 115 of the rest and appear nowhere on the sheet; the `args`/`arg` entry points are not used by run 2 at all (standard input), `io.read_all()` is (it is in the IO row).
+
 ## Open items opened by this analysis (in `docs/tasks.md`)
 
 9.448 else-if on the sheet and the unclosed-delimiter diagnostics; 9.449 `mut` parameter wording and the E0405 note; 9.450 `let s=xs.sort()`; 9.451 Rust-prior names and silent gaps (`div_euclid`, `rem_euclid`, `and or not`,
