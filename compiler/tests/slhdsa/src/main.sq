@@ -1,0 +1,329 @@
+// The SLH-DSA vectors that live outside the repository (`std.slhdsa`, item 9.482): the files of NIST ACVP (the folder SIQ_ACVP_DIR holds `SLH-DSA-keyGen-FIPS205`, `SLH-DSA-sigGen-FIPS205`,
+// `SLH-DSA-sigVer-FIPS205` and their `-tr1` folders, each with `prompt.json` and `expectedResults.json`). A variable that is not set, or a folder that is not there, is a skip with a message, never a
+// failure and never a download. The program prints one line per kind of test (`ok NAME: N passed, 0 failed`, or `FAIL ...` with the first failing test) and ends with `done`. Besides the files it checks
+// the hash of the lanes against SHAKE256 of the joined bytes, the signatures of the vectors of the repository, and round trips. Build it natively (`siq build src/main.sq`): the interpreter takes days
+// (a signature of the `s` sets is millions of hashes). The SHA-2 sets of the files, the `-24` sets of the `tr1` files (not in FIPS 205) and the pre-hash cases with SHA-224, SHA-512/224 and
+// SHA-512/256 are counted as skipped.
+use std.env
+use std.fs
+use std.json
+use std.mldsa
+use std.sha3
+use std.slhdsa
+use pkg.util
+use pkg.vectors
+struct Tally{
+passed:Map[Str,Int]
+failed:Map[Str,Int]
+first:Map[Str,Str]
+skipped:Map[Str,Int]
+}
+impl Tally{
+fn new()->Tally{
+Tally{passed:Map.new(),failed:Map.new(),first:Map.new(),skipped:Map.new()}
+}
+fn add(mut self,label:Str,ok:Bool,what:Str){
+if ok{
+self.passed[label]+=1
+}else{
+self.failed[label]+=1
+if not self.first.contains(label){
+self.first[label]=what
+}
+}
+}
+fn skip(mut self,label:Str){
+self.skipped[label]+=1
+}
+fn report(self)->Int{
+var bad=0
+var labels=Set.new()
+for l in self.passed.keys(){
+labels.insert(l)
+}
+for l in self.failed.keys(){
+labels.insert(l)
+}
+for l in labels.to_list(){
+let p=self.passed.get(l).unwrap_or(0)
+let f=self.failed.get(l).unwrap_or(0)
+if f==0{
+print("ok {l}: {p} passed, 0 failed")
+}else{
+bad+=f
+print("FAIL {l}: {p} passed, {f} failed, first: {self.first[l]}")
+}
+}
+var sk=Set.new()
+for l in self.skipped.keys(){
+sk.insert(l)
+}
+for l in sk.to_list(){
+print("skipped {l}: {self.skipped[l]} tests")
+}
+bad
+}
+}
+fn load(path:Str)->Opt[json.Value]{
+match fs.read_text(path){
+ok(text)=>match json.parse(text){
+ok(v)=>some(v)
+err(_e)=>{
+print("FAIL {path}: not JSON")
+none
+}
+}
+err(_e)=>{
+print("skipped: {path} cannot be read")
+none
+}
+}
+}
+fn hex_eq(b:Bytes,want:Str)->Bool{
+b.hex()==want.lower()
+}
+fn h(b:Bytes)->Str{
+sha3.sha3_256(b).hex()
+}
+// A number for the checks (a linear congruential generator; the keys of a test need no secrecy).
+fn next(s:Int)->Int{
+s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+}
+fn bytes_of(seed:Int,n:Int)->Bytes{
+var s=seed
+var out:List[Int]=[]
+for _i in 0..n{
+s=next(s)
+out.push((s>>33)&255)
+}
+Bytes.of(out)
+}
+fn params()->List[slhdsa.Param]{
+[slhdsa.Param.Shake128s,slhdsa.Param.Shake128f,slhdsa.Param.Shake192s,slhdsa.Param.Shake192f,slhdsa.Param.Shake256s,slhdsa.Param.Shake256f]
+}
+// ------------------------------------------------------------------ the hash of the lanes against SHAKE256
+fn hash_checks(mut tally:Tally){
+var bad=0
+var total=0
+var seed=100
+for n in[16,24,32]{
+for words in[1,2,3,4,17,35,51,67,70,200]{
+seed+=1
+let pk=bytes_of(seed,n)
+let adrs=bytes_of(seed+1000,32)
+let m=bytes_of(seed+2000,8*words)
+total+=1
+if slhdsa.tweakable_hash(pk,adrs,m)!=sha3.shake256(Bytes.join_all([pk,adrs,m]),n){
+bad+=1
+}
+}
+}
+tally.add("tweakable_hash equals SHAKE256 of PK.seed, ADRS and M ({total} cases, n of 16, 24 and 32, from one lane to 200)",bad==0,"{bad} wrong")
+}
+// ------------------------------------------------------------------ the vectors of the repository (signing, natively)
+fn vectors_of(p:slhdsa.Param)->List[Str]{
+match p{
+Shake128s=>vectors.set_128s()
+Shake128f=>vectors.set_128f()
+Shake192s=>vectors.set_192s()
+Shake192f=>vectors.set_192f()
+Shake256s=>vectors.set_256s()
+Shake256f=>vectors.set_256f()
+}
+}
+fn repository_vectors(mut tally:Tally){
+for p in params(){
+let v=vectors_of(p)
+let label="repository vector {p.name()}"
+let kp=slhdsa.keygen(p,util.unhex(v[0]),util.unhex(v[1]),util.unhex(v[2])).unwrap()
+tally.add("{label} keygen",hex_eq(kp.pk,v[3])and hex_eq(kp.sk,v[4]),"")
+let s1=slhdsa.sign_deterministic(p,util.unhex(v[5]),util.unhex(v[6]),util.unhex(v[7])).unwrap()
+tally.add("{label} sign, deterministic",h(s1)==v[8]and s1.len()==p.sig_size(),"")
+let s2=slhdsa.sign(p,util.unhex(v[9]),util.unhex(v[10]),util.unhex(v[11]),util.unhex(v[12])).unwrap()
+tally.add("{label} sign, hedged",h(s2)==v[13],"")
+let ph=mldsa.Prehash.from_name(v[15]).unwrap()
+let s3=slhdsa.sign_prehash(p,util.unhex(v[14]),util.unhex(v[16]),util.unhex(v[17]),ph,util.unhex(v[18])).unwrap()
+tally.add("{label} sign, pre-hash {v[15]}",h(s3)==v[19],"")
+if v[23]!=""{
+tally.add("{label} verify, a valid signature",slhdsa.verify(p,util.unhex(v[20]),util.unhex(v[21]),util.unhex(v[23]),util.unhex(v[22])),"")
+}
+}
+}
+// ------------------------------------------------------------------ round trips
+fn round_trips(mut tally:Tally){
+for p in params(){
+let rounds=if p==slhdsa.Param.Shake128f{20}else if p==slhdsa.Param.Shake192f or p==slhdsa.Param.Shake256f{6}else{1}
+let label="round trip {p.name()} (keygen, sign, verify, a changed byte in the randomizer, FORS, hypertree and last byte, message and context)"
+let n=p.n()
+for i in 0..rounds{
+let kp=slhdsa.keygen(p,bytes_of(7*i+1,n),bytes_of(7*i+2,n),bytes_of(7*i+3,n)).unwrap()
+let msg=bytes_of(7*i+4,i*37)
+let ctx=bytes_of(7*i+5,i%50)
+let sig=if i%2==0{
+slhdsa.sign_deterministic(p,kp.sk,msg,ctx).unwrap()
+}else{
+slhdsa.sign(p,kp.sk,msg,ctx,bytes_of(7*i+6,n)).unwrap()
+}
+var good=sig.len()==p.sig_size()and slhdsa.verify(p,kp.pk,msg,sig,ctx)
+for at in[0,n-1,n,n+(p.sig_size()/4),p.sig_size()/2,p.sig_size()-1]{
+var l=sig.to_list()
+l[at]=l[at]^(1<<(i%8))
+good=good and not slhdsa.verify(p,kp.pk,msg,Bytes.of(l),ctx)
+}
+var bm=msg.to_list()
+bm.push(1)
+var bc=ctx.to_list()
+bc.push(2)
+good=good and not slhdsa.verify(p,kp.pk,Bytes.of(bm),sig,ctx)and not slhdsa.verify(p,kp.pk,msg,sig,Bytes.of(bc))
+tally.add(label,good,"key {i}")
+}
+}
+}
+// ------------------------------------------------------------------ NIST ACVP
+fn acvp_files(dir:Str,name:Str)->Opt[(json.Value,json.Value)]{
+match load("{dir}/{name}/prompt.json"){
+some(p)=>match load("{dir}/{name}/expectedResults.json"){
+some(e)=>some((p,e))
+none=>none
+}
+none=>none
+}
+}
+fn expected_of(e:json.Value,tg:Int,tc:Int)->Opt[json.Value]{
+for g in util.items(e,"testGroups"){
+if util.num(g,"tgId")==tg{
+for t in util.items(g,"tests"){
+if util.num(t,"tcId")==tc{
+return some(t)
+}
+}
+}
+}
+none
+}
+// SIQ_SLH_SETS names the sets to run (`128s,192f`, the part of the name after `SLH-DSA-SHAKE-`; `skips` runs none and only counts the tests of the sets that are not offered), SIQ_SLH_FILES the parts (`self` for the checks that do not read a file, and the names of the ACVP folders):
+// `tests/slhdsa.rs` starts several processes, each with a share, because a signature of the `s` sets takes seconds and the files hold hundreds. Without them everything is run.
+fn wanted_set(set:Str)->Bool{
+match env.get("SIQ_SLH_SETS"){
+some(list)=>list.split(",").contains(set.replace("SLH-DSA-SHAKE-","")),
+none=>true
+}
+}
+fn wanted_file(name:Str)->Bool{
+match env.get("SIQ_SLH_FILES"){
+some(list)=>list.split(",").contains(name),
+none=>true
+}
+}
+fn acvp_run(dir:Str,name:Str,mut tally:Tally){
+match acvp_files(dir,name){
+some((p,e))=>{
+for g in util.items(p,"testGroups"){
+let set=util.text(g,"parameterSet")
+let iface=util.text(g,"signatureInterface")
+let pre=util.text(g,"preHash")
+let det=util.flag(g,"deterministic")
+let kind=if name.contains("keyGen"){
+"keyGen"
+}else{
+let what=if iface=="internal"{"internal"}else{pre}
+let how=if name.contains("sigVer"){""}else{if det{" deterministic"}else{" hedged"}}
+"{iface} {what}{how}"
+}
+let label="acvp {name} {set} {kind}"
+let param=match slhdsa.Param.from_name(set){
+some(q)=>q
+none=>{
+if env.get("SIQ_SLH_SETS").is_none()or env.get("SIQ_SLH_SETS")==some("skips"){
+for _t in util.items(g,"tests"){
+tally.skip("acvp {name} {set}")
+}
+}
+continue
+}
+}
+if not wanted_set(set){
+continue
+}
+let tg=util.num(g,"tgId")
+for t in util.items(g,"tests"){
+let tc=util.num(t,"tcId")
+let want=match expected_of(e,tg,tc){
+some(w)=>w
+none=>{
+tally.add(label,false,"tcId {tc}: no expected result")
+continue
+}
+}
+if pre=="preHash"and mldsa.Prehash.from_name(util.text(t,"hashAlg")).is_none(){
+tally.skip("acvp {name} {set} preHash with {util.text(t,"hashAlg")}")
+continue
+}
+let ok=acvp_case(name,param,g,t,want)
+tally.add(label,ok,"tcId {tc}")
+}
+}
+}
+none=>{}
+}
+}
+fn acvp_case(name:Str,param:slhdsa.Param,g:json.Value,t:json.Value,want:json.Value)->Bool{
+if name.contains("keyGen"){
+return match slhdsa.keygen(param,util.bytes(t,"skSeed"),util.bytes(t,"skPrf"),util.bytes(t,"pkSeed")){
+ok(kp)=>hex_eq(kp.pk,util.text(want,"pk"))and hex_eq(kp.sk,util.text(want,"sk"))
+err(_)=>false
+}
+}
+let iface=util.text(g,"signatureInterface")
+let pre=util.text(g,"preHash")
+if name.contains("sigVer"){
+let pk=util.bytes(t,"pk")
+let sig=util.bytes(t,"signature")
+let got=if iface=="internal"{
+slhdsa.verify_internal(param,pk,util.bytes(t,"message"),sig)
+}else if pre=="preHash"{
+slhdsa.verify_prehash(param,pk,util.bytes(t,"message"),sig,util.bytes(t,"context"),mldsa.Prehash.from_name(util.text(t,"hashAlg")).unwrap())
+}else{
+slhdsa.verify(param,pk,util.bytes(t,"message"),sig,util.bytes(t,"context"))
+}
+return got==util.flag(want,"testPassed")
+}
+let sk=util.bytes(t,"sk")
+let n=param.n()
+let addrnd=if util.flag(g,"deterministic"){sk.slice(2*n,3*n)}else{util.bytes(t,"additionalRandomness")}
+let res=if iface=="internal"{
+slhdsa.sign_internal(param,sk,util.bytes(t,"message"),addrnd)
+}else if pre=="preHash"{
+slhdsa.sign_prehash(param,sk,util.bytes(t,"message"),util.bytes(t,"context"),mldsa.Prehash.from_name(util.text(t,"hashAlg")).unwrap(),addrnd)
+}else{
+slhdsa.sign(param,sk,util.bytes(t,"message"),util.bytes(t,"context"),addrnd)
+}
+match res{
+ok(sig)=>hex_eq(sig,util.text(want,"signature"))
+err(_)=>false
+}
+}
+fn main(){
+var tally=Tally.new()
+if wanted_file("self"){
+hash_checks(mut tally)
+repository_vectors(mut tally)
+round_trips(mut tally)
+}
+match env.get("SIQ_ACVP_DIR"){
+some(dir)=>{
+if fs.exists(dir){
+for name in["SLH-DSA-keyGen-FIPS205","SLH-DSA-keyGen-FIPS205-tr1","SLH-DSA-sigVer-FIPS205","SLH-DSA-sigVer-FIPS205-tr1","SLH-DSA-sigGen-FIPS205","SLH-DSA-sigGen-FIPS205-tr1"]{
+if wanted_file(name){
+acvp_run(dir,name,mut tally)
+}
+}
+}else{
+print("skipped: SIQ_ACVP_DIR names {dir}, which is not there")
+}
+}
+none=>print("skipped: SIQ_ACVP_DIR is not set (the NIST ACVP files for SLH-DSA are not in the repository)")
+}
+let bad=tally.report()
+print(if bad==0{"done"}else{"failed: {bad}"})
+}

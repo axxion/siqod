@@ -1,6 +1,6 @@
 # Topic: sha3
 
-`std.sha3` (`use std.sha3`): SHA-3 and SHAKE of FIPS 202 in Siqod only: SHA3-224, SHA3-256, SHA3-384, SHA3-512 and the extendable-output functions SHAKE128 and SHAKE256, each as a function of the whole message and as an object that takes the message in pieces. A SHAKE gives as many output bytes as you ask for, and `squeeze` can be called again and again (ML-DSA, SLH-DSA and the samplers of ML-KEM need that). `std.mlkem` and `std.mldsa` are built on it.
+`std.sha3` (`use std.sha3`): SHA-3 and SHAKE of FIPS 202 in Siqod only: SHA3-224, SHA3-256, SHA3-384, SHA3-512 and the extendable-output functions SHAKE128 and SHAKE256, each as a function of the whole message and as an object that takes the message in pieces. A SHAKE gives as many output bytes as you ask for, and `squeeze` can be called again and again (ML-DSA, SLH-DSA and the samplers of ML-KEM need that). `std.mlkem`, `std.mldsa` and `std.slhdsa` are built on it.
 
 ```siqod run
 use std.sha3
@@ -33,7 +33,7 @@ sha3_224(b) sha3_256(b) sha3_384(b) sha3_512(b)  -> Bytes (28 32 48 64 bytes)
 shake128(b, n) shake256(b, n)                    -> the first n bytes (n < 0 is a panic)
 Hasher.new_224() new_256() new_384() new_512()   update(data)   digest()->Bytes   size()
 Xof.shake128() shake256()                        absorb(data)   squeeze(n)->Bytes   (any number of calls)
-absorbed_state(rate, data, suffix)->List[Int]  keccak_f(mut st)   the sponge itself, for std.mlkem and std.mldsa
+absorbed_state(rate, data, suffix)->List[Int]  keccak_f(mut st)   the sponge itself, for std.mlkem, std.mldsa and std.slhdsa
 ```
 
 - **Pieces.** `update` and `absorb` take any split of the message, empty pieces included; the result is the same as for the message in one piece (tested for every split of every length around the rates 72, 104, 136, 144 and 168, and for one byte at a time). `digest` can be taken at any time and the hasher goes on. A copy of an object (`let h2 = h`) is an object of its own.
