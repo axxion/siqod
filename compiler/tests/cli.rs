@@ -293,6 +293,52 @@ fn certificate_paths_of_the_corpus_are_judged_as_expected() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The x509-limbo corpus of C2SP (9.439) through `verify_chain`: `slow/tls_limbo.sq.in` joins a copy of `std/tls.sq`, a program that prints
+/// `tls.lb_main(path, false, "")` is built against it and run natively. The corpus is not in the repository (`limbo.json`, 41 MB, Apache-2.0):
+/// `SIQ_LIMBO_JSON` names it, and the test is skipped with a message when that is not set or the file is not there. Every case of the kind
+/// SERVER that the run covers must agree, or be one of the differences judged in the Log (`lb_known`), and none may be unexpected.
+#[test]
+fn x509_limbo_cases_are_judged_as_in_the_log() {
+    let json = match std::env::var("SIQ_LIMBO_JSON") {
+        Ok(p) if Path::new(&p).is_file() => p,
+        _ => {
+            eprintln!("skipped: SIQ_LIMBO_JSON does not name the x509-limbo limbo.json (it is not in the repository)");
+            return;
+        }
+    };
+    let dir = scratch("limbo");
+    let copy = dir.join("std");
+    std::fs::create_dir_all(&copy).unwrap();
+    for e in std::fs::read_dir(std_dir()).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_file() {
+            std::fs::copy(&p, copy.join(p.file_name().unwrap())).unwrap();
+        }
+    }
+    let mut tls = std::fs::read_to_string(copy.join("tls.sq")).unwrap();
+    tls.push_str(&std::fs::read_to_string(manifest().join("tests/slow/tls_limbo.sq.in")).unwrap());
+    std::fs::write(copy.join("tls.sq"), tls).unwrap();
+    std::fs::write(
+        dir.join("drv.sq"),
+        "use std.env\nuse std.fs\nuse std.json\nuse std.tls\nprint(tls.lb_main(env.get(\"SIQ_LIMBO_JSON\").unwrap_or(\"\"), false, \"\"))\n",
+    )
+    .unwrap();
+    let exe = if cfg!(windows) { "drv.exe" } else { "drv" };
+    let o = siq(&dir, &["build", "drv.sq", "--std", &copy.to_string_lossy(), "-o", exe]);
+    assert!(o.status == 0, "{}{}", o.stdout, o.stderr);
+    let mut cmd = std::process::Command::new(dir.join(exe));
+    cmd.env("SIQ_LIMBO_JSON", &json);
+    let run = cmd.output().unwrap();
+    let stdout = text(&run.stdout);
+    assert_eq!(run.status.code(), Some(0), "{}{}", stdout, text(&run.stderr));
+    let total = stdout.lines().rev().find(|l| l.starts_with("total ")).unwrap_or("");
+    assert!(total.ends_with(", unexpected 0"), "{stdout}");
+    let run_n: usize = total.split("run ").nth(1).and_then(|t| t.split(':').next()).and_then(|t| t.parse().ok()).unwrap_or(0);
+    assert!(run_n >= 5000, "{total}");
+    assert!(!stdout.contains("UNEXPECTED"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn test_prints_what_was_recorded() {
     let mut rec = Recording::open("cli/test");

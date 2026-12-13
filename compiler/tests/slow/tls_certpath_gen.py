@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Generates `tls_certpath.sq.in`: the corpus of certificate paths of 9.275 and the tests that run it.
 
-    python3 tls_certpath_gen.py OUT.sq.in [--openssl] [--only=CAT,CAT]
+    python3 tls_certpath_gen.py OUT.sq.in [--openssl] [--only=CAT,CAT] [--keep=OLD.sq.in]
+
+`--keep` keeps the roots and the chain of every case that OLD has (only the category and the expected answer come from here), so a file changes where a rule did;
+the cases in `REDO` and the new ones are made fresh. The category `limbo` (9.439) holds the cases made after the run of x509-limbo (`tls_limbo.sq.in`).
 
 Needs Python's `cryptography` (41 or later); `--openssl` also runs `openssl verify` on every case and lists the cases where its
 answer differs from the one expected here (the verdicts are derived by hand from RFC 5280 6.1, RFC 8446 4.4.2 and the
@@ -33,6 +36,8 @@ P3 = "1.3.6.1.4.1.99999.3"
 ANY = "2.5.29.32.0"
 
 CASES = []
+# Cases whose chain changed with a rule (see `--keep` in `main`).
+REDO = {"ok: a leaf without a subject and a name is free of directory name constraints"}
 
 
 class C:
@@ -467,6 +472,100 @@ def dup_ext_leaf(issuer):
     return der(0x30, new_tbs + der(0x30, _oid("1.2.840.10045.4.3.2")) + der(3, b"\x00" + sig))
 
 
+def empty_subject_leaf(issuer, critical_san):
+    """A leaf with an empty subject: its only name is the subjectAltName, which RFC 5280 4.1.2.6 wants critical."""
+    e = [(x509.BasicConstraints(ca=False, path_length=None), True), (ku(), True), (x509.ExtendedKeyUsage([EKU.SERVER_AUTH]), False), (x509.SubjectAlternativeName(dns(HOST)), critical_san)]
+    return make(x509.Name([]), issuer, exts=e)
+
+
+def resign(c, issuer, edit, outer_hash=hashes.SHA256(), outer_oid="1.2.840.10045.4.3.2"):
+    """`c` with the parts of its TBSCertificate changed by `edit(parts)` (a list of (tag, whole element, content)), signed again by `issuer` with ECDSA and
+    `outer_hash`, the signature algorithm outside it named `outer_oid` (the one inside is left as it is): the library does not make such certificates."""
+    tbs = elements(elements(c.der)[0][2])[0][2]
+    parts = elements(tbs)
+    edit(parts)
+    new_tbs = der(0x30, b"".join(e for _, e, _ in parts))
+    sig = issuer.key.sign(new_tbs, ec.ECDSA(outer_hash))
+    out = der(0x30, new_tbs + der(0x30, _oid(outer_oid)) + der(3, b"\x00" + sig))
+    return Raw(out, c.key, c.subject)
+
+
+class Raw(C):
+    """A certificate as DER that the library may refuse to load (a version 2 one with extensions)."""
+
+    def __init__(self, der_, key, subject):
+        self.cert = None
+        self.key = key
+        self.der = der_
+        self.subject = subject
+
+
+def limbo():
+    """Cases made after the run of x509-limbo (9.439): each is a rule that the corpus showed to be missing or loose."""
+    cat = "limbo"
+    D = x509.DNSName
+    r = root()
+    i = inter(r)
+    # the common name is no name of the host (RFC 9525 6.1)
+    case("reject: a leaf with no alternative names is not for the host in its common name", cat, "is not for", [r], [leaf(i, sans=[], cn=HOST), i])
+    rc = root(extra=[nc([D("example.test")], None, True)])
+    ic = inter(rc)
+    case("reject: a leaf with no alternative names, the host in its common name, under a permitting constraint", cat, "is not for", [rc], [leaf(ic, sans=[], cn=HOST), ic])
+    # name constraints belong to CA certificates
+    case("reject: a leaf with a critical name constraints extension", cat, "only a certificate authority may have", [r], [leaf(i, extra=[nc([D("example.test")], None, True)]), i])
+    case("reject: a leaf with a name constraints extension that is not critical", cat, "only a certificate authority may have", [r], [leaf(i, extra=[nc(None, [D("evil.test")], False)]), i])
+    # a dNSName is a host name
+    for nm, bad in [("a leading dot", ".example.test"), ("an empty label", "a..example.test"), ("a trailing dot", "host.example.test."), ("an underscore", "my_host.example.test"),
+                    ("a label that starts with a hyphen", "-a.example.test"), ("a label that ends with a hyphen", "a-.example.test"), ("a space", "a b.example.test"), ("a label of 64 characters", "a" * 64 + ".example.test")]:
+        case("reject: an alternative name with %s" % nm, cat, "not a host name", [r], [leaf(i, sans=dns(HOST, bad)), i])
+    case("ok: a punycode name and a wildcard are host names", cat, "ok", [r], [leaf(i, sans=dns("xn--bcher-kva.example.test", "*.example.test", HOST)), i])
+    # an extended key usage lists at least one purpose
+    case("reject: an empty extended key usage is not 'any purpose'", cat, "malformed certificate (extKeyUsage)", [r], [leaf(i, eku=None, extra=[raw_ext("2.5.29.37", der(48, b""), False)]), i])
+    # keyCertSign is for CAs
+    cs = x509.KeyUsage(True, False, False, False, False, True, False, False, False)
+    case("reject: a leaf that is not a CA with keyCertSign", cat, "it is not a certificate authority", [r], [leaf(i, key_usage=cs), i])
+    # no subject: the alternative name is critical
+    case("ok: a leaf with no subject and a critical alternative name", cat, "ok", [r], [empty_subject_leaf(i, True), i])
+    case("reject: a leaf with no subject and an alternative name that is not critical", cat, "its subjectAltName is not critical", [r], [empty_subject_leaf(i, False), i])
+    # a CA has a name
+    en = make(x509.Name([]), r, exts=ca_exts())
+    case("reject: an intermediate with an empty subject", cat, "has no name", [r], [leaf(en), en])
+    er = make(x509.Name([]), None, exts=ca_exts())
+    case("reject: a root with an empty subject", cat, "has no name", [er], [leaf(er)])
+    # a root: its dates, and what it may do
+    k = ec_key()
+    old = make("Twin Root", None, key=k, exts=ca_exts(), na=datetime.datetime(2026, 1, 1))
+    new = make("Twin Root", None, key=k, exts=ca_exts())
+    ti = make("Twin Inter", new, exts=ca_exts())
+    case("reject: the root is expired", cat, "is not valid now", [old], [leaf(ti), ti])
+    case("ok: an expired root and the same root renewed, both trusted (the search goes on)", cat, "ok", [old, new], [leaf(ti), ti])
+    young = make("Young Root", None, exts=ca_exts(), nb=datetime.datetime(2031, 1, 1))
+    case("reject: the root is not valid yet", cat, "is not valid now", [young], [leaf(young)])
+    simple_root = lambda nm, expect, rt: case(nm, cat, expect, [rt], [leaf(rt)])
+    simple_root("reject: a root whose key usage lacks keyCertSign", "is not allowed to sign certificates", make("Root No Sign", None, exts=ca_exts(key_usage=ku(sign=True))))
+    simple_root("reject: a root that is not a CA", "is not allowed to sign certificates", make("Root Not CA", None, exts=ca_exts(ca=False, key_usage=False)))
+    simple_root("reject: a root with keyCertSign and no basic constraints", "is not allowed to sign certificates", make("Root No BC", None, exts=ca_exts(ca=None)))
+    simple_root("ok: an old root with no basic constraints and no key usage", "ok", make("Old Root", None, exts=ca_exts(ca=None, key_usage=False)))
+    simple_root("ok: a root whose basic constraints are not critical", "ok", make("Root Soft BC", None, exts=[(x509.BasicConstraints(ca=True, path_length=None), False), (ku_ca(), True)]))
+    # weak keys
+    weak = rsa.generate_private_key(65537, 1024)
+    wi = make("Weak Inter", r, key=weak, exts=ca_exts())
+    case("reject: an RSA key of 1024 bits in an intermediate", cat, "weak RSA key", [r], [leaf(wi), wi])
+    case("reject: an RSA key of 1024 bits in the leaf", cat, "weak RSA key", [r], [leaf(i, key=rsa.generate_private_key(65537, 1024)), i])
+    wr = make("Weak Root", None, key=weak, exts=ca_exts())
+    case("reject: an RSA key of 1024 bits in the root", cat, "weak RSA key", [wr], [leaf(wr)])
+    # the version and the signature algorithms of a certificate
+    base = leaf(i)
+
+    def v2(parts):
+        k_ = [n for n, (t, _, _) in enumerate(parts) if t == 0xA0][0]
+        parts[k_] = (0xA0, der(0xA0, der(2, b"\x01")), b"")
+
+    case("reject: extensions in a version 2 certificate", cat, "not version 3", [r], [resign(base, i, v2), i])
+    case("reject: the signature algorithm outside is not the one inside (signed under the outside one)", cat, "the two signature algorithms differ", [r], [resign(base, i, lambda parts: None, hashes.SHA384(), "1.2.840.10045.4.3.3"), i])
+    case("ok: the same certificate made again with the two algorithms alike", cat, "ok", [r], [resign(base, i, lambda parts: None), i])
+
+
 def names():
     cat = "names"
 
@@ -494,8 +593,10 @@ def names():
     ]:
         nc_case("%s: permitted example.test, %s" % ("ok" if exp == "ok" else "reject", nm), exp, p, [D(h)], host=h)
     p = ncx(permitted=[D(".example.test")])
-    nc_case("ok: permitted .example.test, a name below it", "ok", p, [D("a.example.test")], host="a.example.test")
-    nc_case("reject: permitted .example.test, the name itself", "permits", p, [D("example.test")], host="example.test")
+    # RFC 5280 4.2.1.10: a leading dot is for e-mail and URI constraints; a DNS constraint is a host name (9.439: x509-limbo says so, and the reading of
+    # ".example.test" differs among verifiers, so it is refused, not read)
+    nc_case("reject: permitted .example.test (a leading dot is not a DNS name), a name below it", "leading dot", p, [D("a.example.test")], host="a.example.test")
+    nc_case("reject: permitted .example.test (a leading dot is not a DNS name), the name itself", "leading dot", p, [D("example.test")], host="example.test")
     e = ncx(excluded=[D("bad.example.test")])
     nc_case("reject: excluded bad.example.test, the name", "is excluded by", e, [D("bad.example.test")], host="bad.example.test")
     nc_case("reject: excluded bad.example.test, a name below it", "is excluded by", e, [D("x.bad.example.test")], host="x.bad.example.test")
@@ -521,13 +622,13 @@ def names():
     nc_case("reject: an empty excluded DNS name excludes every name", "is excluded by", ncx(excluded=[D("")]), [D("a.anything.test")], host="a.anything.test")
     nc_case("ok: not critical but enforced as much (a name inside)", "ok", nc([D("example.test")], None, False), [D("a.example.test")], host="a.example.test")
     nc_case("reject: not critical but enforced (a name outside)", "permits", nc([D("example.test")], None, False), [D("a.evil.test")], host="a.evil.test")
-    # the common name stands for a DNS name when the leaf has none
+    # the common name is not a name of the host (RFC 9525 6.1; 9.439: it stood for a DNS name before)
     r = root()
     ic = make("NC Inter", r, exts=ca_exts(extra=[ncx(permitted=[D("example.test")])]))
     lf = leaf(ic, sans=[x509.IPAddress(ipaddress.ip_address("192.0.2.9"))], cn="host.evil.test")
-    case("reject: the common name taken for the host is outside the permitted subtree", cat, "permits", [r], [lf, ic], "host.evil.test")
+    case("reject: the common name is not taken for the host (addresses only), whatever the permitted subtree", cat, "is not for", [r], [lf, ic], "host.evil.test")
     lf = leaf(ic, sans=[], cn="host.evil.test")
-    case("reject: the common name is outside the permitted subtree (no alternative names)", cat, "permits", [r], [lf, ic], "host.evil.test")
+    case("reject: the common name is not taken for the host (no alternative names), whatever the permitted subtree", cat, "is not for", [r], [lf, ic], "host.evil.test")
     # constraints of the root and of two levels
     r = root(extra=[ncx(permitted=[D("example.test")])])
     ic = inter(r)
@@ -614,7 +715,7 @@ def names():
     case("ok: the same in capitals and with spaces around", cat, "ok", [r], [leaf(ic, subject=name(HOST, (O, "  ACME "))), ic])
     case("reject: permitted directory name O=Acme, another organization", cat, "permits", [r], [leaf(ic, subject=name(HOST, (O, "Evil"))), ic])
     case("reject: permitted directory name O=Acme, a subject that is not under it", cat, "permits", [r], [leaf(ic, subject=name(HOST, (C_, "US"), (O, "Acme"))), ic])
-    case("ok: a leaf without a subject and a name is free of directory name constraints", cat, "ok", [r], [leaf(ic, subject=x509.Name([])), ic])
+    case("ok: a leaf without a subject and a name is free of directory name constraints", cat, "ok", [r], [empty_subject_leaf(ic, True), ic])
     ic2 = make("NC Inter", r, exts=ca_exts(extra=[ncx(excluded=[dirname((O, "Evil"))])]))
     case("reject: excluded directory name O=Evil", cat, "is excluded by", [r], [leaf(ic2, subject=name(HOST, (O, "Evil"))), ic2])
     case("ok: excluded directory name O=Evil, another organization", cat, "ok", [r], [leaf(ic2, subject=name(HOST, (O, "Acme"))), ic2])
@@ -826,15 +927,30 @@ out+"total {total} cases, {bad} wrong\n"
 def main():
     out = sys.argv[1]
     openssl = "--openssl" in sys.argv
-    for f in (basic, validity, chains, algorithms, authority, names, policy):
+    for f in (basic, validity, chains, algorithms, authority, names, policy, limbo):
         f()
     rows = []
     cats = {}
     only = [a[7:].split(",") for a in sys.argv if a.startswith("--only=")]
+    # --keep=OLD: a case that OLD has keeps its roots and chain (so the file does not change where a rule did not), with the category and the expected
+    # answer taken from here; the cases named in REDO, and the new ones, are made fresh. Without it every chain is new.
+    keep = {}
+    for a in sys.argv:
+        if a.startswith("--keep="):
+            for line in open(a[7:], encoding="utf-8"):
+                line = line.strip().rstrip(",")
+                if line.startswith('"') and line.endswith('"') and line.count("|") == 6:
+                    f = line[1:-1].split("|")
+                    keep[f[0]] = f
     for nm, cat, expect, host, now, roots, chain in CASES:
         if only and cat not in only[0]:
             continue
         assert "|" not in nm and "|" not in expect and "{" not in nm and "{" not in expect
+        if nm in keep and nm not in REDO:
+            f = keep[nm]
+            rows.append('"%s|%s|%s|%s|%s|%s|%s"' % (nm, cat, expect, f[3], f[4], f[5], f[6]))
+            cats[cat] = cats.get(cat, 0) + 1
+            continue
         rows.append('"%s|%s|%s|%s|%s|%s|%s"' % (nm, cat, expect, host, now, ",".join(b64(r) for r in roots), ",".join(b64(c) for c in chain)))
         cats[cat] = cats.get(cat, 0) + 1
     with open(out, "w", encoding="utf-8", newline="\n") as fh:

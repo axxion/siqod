@@ -449,6 +449,8 @@ not_before:Str
 not_after:Str
 key:tls.PubKey
 ca:Bool
+// Whether the basicConstraints extension is there.
+basic_seen:Bool
 // The most CA certificates that may follow below this one (-1: no limit).
 path_len:Int
 // The keyUsage bits (bit 0 is digitalSignature, bit 5 keyCertSign), -1 when absent.
@@ -460,6 +462,8 @@ ips:List[Bytes]
 cn:Str
 // Every name of the subjectAltName as (tag, contents), whatever its kind (130 DNS, 129 e-mail, 134 URI, 135 address, 164 directory name).
 names:List[(Int,Bytes)]
+// Whether the subjectAltName is marked critical.
+san_critical:Bool
 // Whether the subject is the issuer.
 self_issued:Bool
 // nameConstraints: the base names (tag, contents) of the permitted and the excluded subtrees.
@@ -503,12 +507,23 @@ return err(bad("signature"))
 let sig=der[ba+1..be]
 // TBSCertificate
 var at=ta
-let(vt,_va,ve)=tls.tlv(der,at,te).ok_or(bad("version"))?
+let(vt,va,ve)=tls.tlv(der,at,te).ok_or(bad("version"))?
+// The version (0, 1 or 2 for 1 to 3): absent is 1; extensions belong to version 3 only (RFC 5280 4.1.2.9).
+var version=0
 if vt==160{
+let(nt,na,ne)=tls.tlv(der,va,ve).ok_or(bad("version"))?
+if nt!=2 or ne!=na+1 or der[na]>2{
+return err(bad("version"))
+}
+version=der[na]
 at=ve
 }
 let(_serial_t,_sa,serial_end)=tls.tlv(der,at,te).ok_or(bad("serial"))?
 let(_at0,_aa0,inner_alg_end)=tls.tlv(der,serial_end,te).ok_or(bad("algorithm"))?
+// RFC 5280 4.1.1.2: the algorithm inside the signed part is the one outside it.
+if der[serial_end..inner_alg_end]!=der[te..se0]{
+return err(bad("the two signature algorithms differ"))
+}
 let(it,_ia,ie)=tls.tlv(der,inner_alg_end,te).ok_or(bad("issuer"))?
 if it!=48{
 return err(bad("issuer"))
@@ -532,13 +547,16 @@ if kt!=48{
 return err(bad("key"))
 }
 let key=tls.parse_key(der,ka,ke).ok_or("an unsupported public key (only RSA, P-256 and P-384 are)")?
-var c=tls.Cert{tbs:tbs,sig_alg:sa,sig_params:sp,sig:sig,issuer:issuer,subject:subject,not_before:not_before,not_after:not_after,key:key,ca:false,path_len:-1,usage:-1,eku:[],dns:[],ips:[],cn:tls.common_name(der[de..je]),names:[],self_issued:issuer==subject,permitted:[],excluded:[],has_policies:false,policies:[],mappings:[],require_explicit:-1,inhibit_mapping:-1,inhibit_any:-1}
+var c=tls.Cert{tbs:tbs,sig_alg:sa,sig_params:sp,sig:sig,issuer:issuer,subject:subject,not_before:not_before,not_after:not_after,key:key,ca:false,basic_seen:false,path_len:-1,usage:-1,eku:[],dns:[],ips:[],cn:tls.common_name(der[de..je]),names:[],san_critical:false,self_issued:issuer==subject,permitted:[],excluded:[],has_policies:false,policies:[],mappings:[],require_explicit:-1,inhibit_mapping:-1,inhibit_any:-1}
 // Extensions: [3] { SEQUENCE OF Extension }
 at=ke
 var seen:List[Str]=[]
 while at<te{
 let(xt,xa,xe)=tls.tlv(der,at,te).ok_or(bad("extensions"))?
 if xt==163{
+if version!=2{
+return err(bad("extensions in a certificate that is not version 3"))
+}
 let(_lt,la,le)=tls.tlv(der,xa,xe).ok_or(bad("extensions"))?
 var p=la
 while p<le{
@@ -565,6 +583,9 @@ return err(bad("extension {oid_hex} twice"))
 }
 seen.push(oid_hex)
 let known=tls.extension(mut c,oid_hex,der[va2..ve2])?
+if oid_hex=="551d11"{
+c.san_critical=critical
+}
 if not known and critical{
 return err("an unknown critical extension {tls.hex(oid)}")
 }
@@ -675,6 +696,7 @@ let(t,a,e)=tls.tlv(v,0,v.len()).ok_or(bad("basicConstraints"))?
 if t!=48{
 return err(bad("basicConstraints"))
 }
+c.basic_seen=true
 var p=a
 match tls.tlv(v,p,e){
 some((1,ba,be))=>{
@@ -715,6 +737,9 @@ let(t,a,e)=tls.tlv(v,0,v.len()).ok_or(bad("extKeyUsage"))?
 if t!=48{
 return err(bad("extKeyUsage"))
 }
+if a==e{
+return err(bad("extKeyUsage"))
+}
 var p=a
 while p<e{
 let(ot,oa,oe)=tls.tlv(v,p,e).ok_or(bad("extKeyUsage"))?
@@ -731,12 +756,19 @@ let(t,a,e)=tls.tlv(v,0,v.len()).ok_or(bad("subjectAltName"))?
 if t!=48{
 return err(bad("subjectAltName"))
 }
+if a==e{
+return err(bad("subjectAltName"))
+}
 var p=a
 while p<e{
 let(gt,ga,ge)=tls.tlv(v,p,e).ok_or(bad("subjectAltName"))?
 c.names.push((gt,v[ga..ge]))
 if gt==130{
-c.dns.push(v[ga..ge].text().unwrap_or("").lower())
+let name=v[ga..ge].text().unwrap_or("").lower()
+if not tls.dns_syntax(name){
+return err(bad("a dNSName of subjectAltName that is not a host name"))
+}
+c.dns.push(name)
 }else if gt==135{
 c.ips.push(v[ga..ge])
 }
@@ -774,6 +806,9 @@ r=me
 }else{
 return err(bad("nameConstraints with a minimum or a maximum"))
 }
+}
+if bt==130 and be>ba and v[ba]==46{
+return err(bad("nameConstraints dNSName with a leading dot"))
 }
 if bt==135 and(be-ba)!=8 and(be-ba)!=32{
 return err(bad("nameConstraints address"))
@@ -883,6 +918,36 @@ n=n*256+v[k]
 some(n)
 }
 const ANY_POLICY:Str="551d2000"
+// Whether `n` (lower case) is a host name as a dNSName may be (RFC 5280 4.2.1.6: the preferred name syntax of RFC 1034 and RFC 1123, and a `*` for a wildcard): labels of
+// 1 to 63 letters, digits and hyphens that do not start or end with a hyphen, a name of at most 253 bytes, no empty label (so no leading or trailing dot), no underscore.
+fn dns_syntax(n:Str)->Bool{
+if n.byte_len()==0 or n.byte_len()>253{
+return false
+}
+var run=0
+var prev=46
+let b=n.to_bytes()
+for k in 0..b.len(){
+let ch=b[k]
+if ch==46{
+if run==0 or prev==45{
+return false
+}
+run=0
+}else{
+let letter=(ch>=97 and ch<=122)or(ch>=48 and ch<=57)or ch==45 or ch==42
+if not letter or(run==0 and ch==45){
+return false
+}
+run+=1
+if run>63{
+return false
+}
+}
+prev=ch
+}
+run>0 and prev!=45
+}
 // Whether `host` (a name or an IP address) is one the certificate names.
 fn names_host(c:tls.Cert,host:Str)->Bool{
 let h=host.lower()
@@ -897,8 +962,8 @@ Bytes.of(h.split(".").ints())
 }
 return c.ips.contains(raw)
 }
-let names=if c.dns.is_empty(){[c.cn.lower()]}else{c.dns}
-for n in names{
+// RFC 9525 6.1: the common name is not a name of the host.
+for n in c.dns{
 if n==h{
 return true
 }
@@ -995,7 +1060,6 @@ ders:List[Bytes]
 parsed:List[Res[tls.Cert,Str]]
 roots:List[Bytes]
 now:Str
-use_cn:Bool
 steps:Int
 }
 // Checks the chain `certs` (the server's, leaf first, the rest in any order: RFC 8446 4.4.2) for `host` at the time `now`, up to a root
@@ -1023,18 +1087,57 @@ return err("the certificate is not for servers")
 if leaf.usage>=0 and(leaf.usage&1)==0{
 return err("the key usage of the certificate does not allow signing")
 }
+// RFC 5280 4.2.1.9: keyCertSign is for a certificate whose cA is asserted.
+if leaf.usage>=0 and(leaf.usage&32)!=0 and not leaf.ca{
+return err("the key usage of the certificate says it signs certificates, and it is not a certificate authority")
+}
 if roots.contains(certs[0]){
 return ok(())
 }
 if leaf.ca{
 return err("the server's certificate is a certificate authority")
 }
+// RFC 5280 4.2.1.10: name constraints are for CA certificates only.
+if not leaf.permitted.is_empty()or not leaf.excluded.is_empty(){
+return err("the server's certificate has name constraints, which only a certificate authority may have")
+}
+// RFC 5280 4.1.2.6 and 4.2.1.6: with no subject name the subjectAltName is the only name and must be critical.
+if leaf.subject.len()<=2 and not leaf.san_critical{
+return err("the certificate has no subject name and its subjectAltName is not critical")
+}
+if tls.key_weak(leaf){
+return err("the key of the server's certificate is a weak RSA key (under 2048 bits)")
+}
 var parsed:List[Res[tls.Cert,Str]]=[ok(leaf)]
 for k in 1..certs.len(){
 parsed.push(tls.parse_cert(certs[k]))
 }
-var w=tls.Walk{ders:certs,parsed:parsed,roots:roots,now:now,use_cn:not net.is_ip(host)and leaf.dns.is_empty(),steps:0}
+var w=tls.Walk{ders:certs,parsed:parsed,roots:roots,now:now,steps:0}
 tls.climb(mut w,[leaf],[0],0)
+}
+// The size of an RSA modulus in bits (0 for a key that is not RSA).
+fn rsa_bits(k:tls.PubKey)->Int{
+if not k.rsa{
+return 0
+}
+var i=0
+while i<k.n.len() and k.n[i]==0{
+i+=1
+}
+if i>=k.n.len(){
+return 0
+}
+var top=k.n[i]
+var bits=0
+while top>0{
+bits+=1
+top=top>>1
+}
+(k.n.len()-i-1)*8+bits
+}
+// A key that is too weak to vouch for a name: an RSA modulus under 2048 bits (the least the CA/Browser Forum's rules allow for a CA or a server).
+fn key_weak(c:tls.Cert)->Bool{
+c.key.rsa and tls.rsa_bits(c.key)<2048
 }
 // The checks of a certificate that signs another one, made where it is found: it is a CA that may sign, the CAs below it are
 // not more than its path length allows (`below`: those that are not self-issued), it is valid now, it is for servers.
@@ -1047,6 +1150,12 @@ return err("the chain below {tls.common_name(up.subject)} is too long")
 }
 if now<up.not_before or now>up.not_after{
 return err("the certificate of {tls.common_name(up.subject)} is not valid now")
+}
+if up.subject.len()<=2{
+return err("a certificate authority has no name (RFC 5280 4.1.2.6)")
+}
+if tls.key_weak(up){
+return err("the key of {tls.who(up)} is a weak RSA key (under 2048 bits)")
 }
 let server_auth=tls.unhex("2b06010505070301")
 let any=tls.unhex("551d2500")
@@ -1149,13 +1258,27 @@ fn finish(w:tls.Walk,path:List[tls.Cert],root:tls.Cert,below:Int)->Res[(),Str]{
 if root.path_len>=0 and below>root.path_len{
 return err("the chain below {tls.common_name(root.subject)} is too long")
 }
+// A root is the user's choice, so it need not be what a CA certificate must be (an old root may have no basicConstraints), but it must not say that it is not allowed to sign
+// certificates (cA false, or a key usage without keyCertSign), it is valid now (an expired root is given up, another path to a root may exist), it has a name and a key that is not weak.
+if(root.basic_seen and not root.ca)or(root.usage>=0 and((root.usage&32)==0 or not root.ca)){
+return err("the root {tls.who(root)} is not allowed to sign certificates")
+}
+if w.now<root.not_before or w.now>root.not_after{
+return err("the root {tls.who(root)} is not valid now (from {root.not_before} to {root.not_after} UTC)")
+}
+if root.subject.len()<=2{
+return err("a root has no name (RFC 5280 4.1.2.6)")
+}
+if tls.key_weak(root){
+return err("the key of the root {tls.who(root)} is a weak RSA key (under 2048 bits)")
+}
 var full=[root]
 var k=path.len()
 while k>0{
 k-=1
 full.push(path[k])
 }
-tls.check_path(full,w.use_cn)
+tls.check_path(full)
 }
 // ------------------------------------------------------------------ name constraints and policies (RFC 5280 4.2.1.10, 6.1)
 // A node of the valid policy tree (RFC 5280 6.1.2): the policy (OID hex), the policies that satisfy it one certificate on, its parent
@@ -1172,9 +1295,8 @@ const POLICY_NODES:Int=2000
 // Checks `path` (the root first, the server's certificate last) from the root down: the name constraints of each CA against the names of the certificates
 // below it, and the certificate policies (RFC 5280 6.1.3 to 6.1.5, with any policy as the user's set and no explicit policy asked for: a path fails
 // when a certificate requires an explicit policy and the policies of the path have nothing in common). The root's own name constraints,
-// policy constraints and inhibitAnyPolicy count as a CA's; its policies and mappings do not. `use_cn`: the server's certificate is
-// taken to name the host by its common name (it has no DNS name), so that name is a DNS name for the constraints.
-fn check_path(path:List[tls.Cert],use_cn:Bool)->Res[(),Str]{
+// policy constraints and inhibitAnyPolicy count as a CA's; its policies and mappings do not.
+fn check_path(path:List[tls.Cert])->Res[(),Str]{
 let n=path.len()-1
 var above:List[tls.Cert]=[]
 var nodes:List[tls.PolNode]=[tls.PolNode{valid:tls.ANY_POLICY,expected:[tls.ANY_POLICY],parent:-1,depth:0,alive:true}]
@@ -1198,7 +1320,7 @@ for i in 1..n+1{
 let c=path[i]
 let last=i==n
 if not(c.self_issued and not last){
-tls.names_ok(c,above,last and use_cn)?
+tls.names_ok(c,above)?
 }
 if nodes[0].alive{
 if c.has_policies{
@@ -1364,9 +1486,12 @@ tls.prune(mut nodes,i-1)
 }
 }
 }
-// RFC 5280 6.1.3 (b) and (c): every name of `c` (the subject, the subjectAltName, the e-mail address of the subject, and the common name when `use_cn`) against the
+// The most comparisons of names against name constraints one CA's constraints may take for one certificate (the names times the subtrees): a certificate of 2,048 names under
+// a CA of 2,048 subtrees takes over a second, and a real certificate is far below this.
+const NAME_CHECKS:Int=1000000
+// RFC 5280 6.1.3 (b) and (c): every name of `c` (the subject, the subjectAltName and the e-mail address of the subject) against the
 // permitted and excluded subtrees of each CA of `above`, each by itself (the intersection of the permitted subtrees is the same as all of them holding).
-fn names_ok(c:tls.Cert,above:List[tls.Cert],use_cn:Bool)->Res[(),Str]{
+fn names_ok(c:tls.Cert,above:List[tls.Cert])->Res[(),Str]{
 if above.is_empty(){
 return ok(())
 }
@@ -1377,10 +1502,10 @@ chk.push((164,c.subject))
 for m in tls.subject_emails(c.subject){
 chk.push((129,m.to_bytes()))
 }
-if use_cn{
-chk.push((130,c.cn.lower().to_bytes()))
-}
 for ca in above{
+if chk.len()*(ca.permitted.len()+ca.excluded.len())>tls.NAME_CHECKS{
+return err("{tls.who(c)} has so many names against the name constraints of {tls.who(ca)} that they are not checked")
+}
 for item in chk{
 let(t,v)=item
 var has_permit=false
