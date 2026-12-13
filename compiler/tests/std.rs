@@ -1176,3 +1176,14 @@ fn csv_lines_say_where_each_record_began() {
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     assert!(o.stdout.contains("4 passed, 0 failed"), "{}", o.stdout);
 }
+
+/// 9.538: `cli.try_parse` tells help from a mistake; a spec that declares `-h` or `--help` lists it once (the blocks of `tests/lib/cli_stop.sq`).
+#[test]
+fn cli_tells_help_from_a_mistake() {
+    let dir = common::scratch("cli-stop");
+    std::fs::copy(common::root().join("compiler/tests/lib/cli_stop.sq"), dir.join("cli_stop.sq")).unwrap();
+    let o = common::siq_in(&dir, &["test", "cli_stop.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("3 passed, 0 failed"), "{}", o.stdout);
+}
