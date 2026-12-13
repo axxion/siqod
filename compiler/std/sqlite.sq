@@ -10249,12 +10249,16 @@ out.to_bytes()
 /// Opens the database file at `path` for writing (made when it is not there) and rolls a hot journal back first. `page_size` 0 reads it from the header of a file
 /// that has one. The pager takes no lock of its own beyond the journal: see the topic `sqlite`.
 pub fn pager_open(path:Str,page_size:Int)->Res[sqlite.Pager,sqlite.Err]!fs{
+sqlite.pager_open_mutant(path,page_size,0)
+}
+/// `pager_open` with a fault of the recovery for the tests (9.242): 1 rolls a hot journal back holding the reserved lock and not the exclusive one.
+pub fn pager_open_mutant(path:Str,page_size:Int,mutant:Int)->Res[sqlite.Pager,sqlite.Err]!fs{
 if page_size!=0 and(page_size<512 or page_size>65536 or(page_size&(page_size-1))!=0){
 return err(sqlite.Err.BadArgument("the page size {page_size} is not a power of two from 512 to 65536"))
 }
 let rw=fs.OpenOptions{read:true,write:true,append:false,create:true,truncate:false,create_new:false,private:false}
 let db=fs.open_with(path,rw).map_err(|e|sqlite.pager_io(e))?
-match sqlite.pager_open_on(db,path,page_size){
+match sqlite.pager_open_on(db,path,page_size,mutant){
 ok(p)=>ok(p)
 err(e)=>{
 let _c=db.close()
@@ -10263,8 +10267,8 @@ err(e)
 }
 }
 // `pager_open` on the file that was opened (the caller closes it when this is an error).
-fn pager_open_on(db:fs.File,path:Str,page_size:Int)->Res[sqlite.Pager,sqlite.Err]!fs{
-sqlite.recover_journal(db,path)?
+fn pager_open_on(db:fs.File,path:Str,page_size:Int,mutant:Int)->Res[sqlite.Pager,sqlite.Err]!fs{
+sqlite.recover_locked(db,path,mutant)?
 let len=db.len().map_err(|e|sqlite.pager_io(e))?
 var ps=page_size
 if ps==0{
@@ -10299,6 +10303,61 @@ err(_)=>{}
 }
 }
 ok(sqlite.Pager{path:path,db:db,page_size:ps,count:len/ps,base:len/ps,dirty:Map.new(),active:false,failed:"",sector:512,mutant:0,stamp:true,serial:0,pending:1073741824,rlog:Map.new(),rlog_on:false,wmut:0,maxp:4294967294,snap:-1,snaplen:0,txn:0,plans:Map.new(),plan_ck:0})
+}
+// `recover_journal` under the file locks (9.242), as SQLite does it: a journal that is there is hot only when nobody holds the reserved lock (a writer in the middle of its
+// transaction does, and its journal is not ours to touch: `Busy`), and the rollback takes the exclusive lock through the pending one (readers that are in make it `Busy`;
+// the file is left as it was). All locks go when it is over.
+fn recover_locked(db:fs.File,path:Str,mutant:Int)->Res[(),sqlite.Err]!fs{
+if not fs.exists("{path}-journal"){
+return ok(())
+}
+var held=false
+match db.try_lock(fs.Lock.Shared){
+ok(true)=>held=true
+ok(false)=>return err(sqlite.Err.Busy)
+err(e)=>{
+if e.kind()!=fs.Kind.Unsupported{
+return err(sqlite.pager_io(e))
+}
+}
+}
+if held{
+// the reserved lock is only looked at (a stock reader that finds it held takes the journal for a writer's and not for a crashed one's, so it must not be ours while
+// the file is being rolled back): taken and let go of at once; the rollback holds the pending and exclusive locks
+match db.try_lock(fs.Lock.Reserved){
+ok(true)=>{
+if mutant!=1{
+let _d=db.unlock(fs.Lock.Shared)
+}
+}
+ok(false)=>{
+let _u=db.unlock(fs.Lock.Unlocked)
+return err(sqlite.Err.Busy)
+}
+err(e)=>{
+let _u=db.unlock(fs.Lock.Unlocked)
+return err(sqlite.pager_io(e))
+}
+}
+if mutant!=1{
+match db.try_lock(fs.Lock.Exclusive){
+ok(true)=>{}
+ok(false)=>{
+let _u=db.unlock(fs.Lock.Unlocked)
+return err(sqlite.Err.Busy)
+}
+err(e)=>{
+let _u=db.unlock(fs.Lock.Unlocked)
+return err(sqlite.pager_io(e))
+}
+}
+}
+}
+let r=sqlite.recover_journal(db,path)
+if held{
+let _u=db.unlock(fs.Lock.Unlocked)
+}
+r
 }
 // Rolls the hot journal of the database at `path` back, if there is one (file format 3.4): the pages of the journal are written back while their checksums hold (a torn
 // tail is the end), the database is cut to the size it had, made durable, and the journal is deleted and the directory made durable. A journal that is not hot (no
@@ -10439,6 +10498,23 @@ self.alive()?
 if self.active{
 return err(sqlite.Err.BadArgument("a transaction is already in progress"))
 }
+// The file locks (9.242): a reader's lock, then the reserved one (the only writer); stock SQLite and another handle of ours that hold either make this `Busy`.
+self.lock_to(fs.Lock.Shared)?
+match self.lock_to(fs.Lock.Reserved){
+ok(_)=>{}
+err(e)=>{
+self.lock_free()
+return err(e)
+}
+}
+let r=self.begin_checked()
+if r.is_err(){
+self.lock_free()
+}
+r
+}
+// `begin_own` once the locks are held.
+fn begin_checked(mut self)->Res[(),sqlite.Err]!fs{
 if fs.exists("{self.path}-journal"){
 return err(sqlite.Err.Busy)
 }
@@ -10453,6 +10529,37 @@ self.snap=counter
 self.snaplen=len
 self.txn+=1
 ok(())
+}
+// The file locks (9.242). `lock_to` takes the level (`Busy` when another handle or process holds a conflicting range; a system without byte-range locks is no
+// locking at all, as the pager was before); `lock_free` lets go of all of them.
+fn lock_to(self,to:fs.Lock)->Res[(),sqlite.Err]!fs{
+match self.db.try_lock(to){
+ok(true)=>ok(())
+ok(false)=>err(sqlite.Err.Busy)
+err(e)=>{
+if e.kind()==fs.Kind.Unsupported{
+ok(())
+}else{
+err(sqlite.pager_io(e))
+}
+}
+}
+}
+fn lock_free(self){
+let _u=self.db.unlock(fs.Lock.Unlocked)
+}
+// Reads outside a transaction hold the reader's lock for the call; `read_begin` says whether it took it.
+fn read_begin(self)->Res[Bool,sqlite.Err]!fs{
+if self.active{
+return ok(false)
+}
+self.lock_to(fs.Lock.Shared)?
+ok(true)
+}
+fn read_end(self,held:Bool){
+if held{
+self.lock_free()
+}
 }
 // The change counter of the file (0 when page 1 has no SQLite header).
 fn file_counter(mut self,len:Int)->Res[Int,sqlite.Err]!fs{
@@ -10538,7 +10645,7 @@ self.count=pages
 ok(())
 }
 /// Drops the changes of the transaction; nothing was written.
-pub fn rollback(mut self)->Res[(),sqlite.Err]{
+pub fn rollback(mut self)->Res[(),sqlite.Err]!fs{
 self.alive()?
 if not self.active{
 return err(sqlite.Err.BadArgument("no transaction in progress"))
@@ -10548,6 +10655,8 @@ self.count=self.base
 self.dirty=Map.new()
 self.snap=-1
 self.plans=Map.new()
+// every way a transaction ends but `commit` passes here, so the file locks go here
+self.lock_free()
 ok(())
 }
 /// Closes the file; a transaction in progress is rolled back.
@@ -10556,12 +10665,25 @@ self.db.close().map_err(|e|sqlite.pager_io(e))
 }
 /// Makes the transaction durable: the order is the journal body, `sync`, `sync_dir`, the page count patched into the header, `sync`, the database pages, `sync`,
 /// the journal deleted, `sync_dir`. A power cut at any point leaves the database as it was before or as it is after (the journal found by the next `open` puts the
-/// old pages back). An error after the journal was made leaves the journal where it is and the pager dead.
+/// old pages back). An error after the journal was made leaves the journal where it is and the pager dead. The file locks (9.242): the exclusive lock (through the
+/// pending one, which keeps new readers out) is taken before any byte is written, so readers that are in make this `Busy` with nothing written and the transaction open
+/// (the pending lock stays until `commit` goes through or the transaction is rolled back); every lock goes when the commit is over, however it ended.
 pub fn commit(mut self)->Res[(),sqlite.Err]!fs{
 self.alive()?
 if not self.active{
 return err(sqlite.Err.BadArgument("no transaction in progress"))
 }
+if not(self.dirty.len()==0 and self.count==self.base){
+self.lock_to(fs.Lock.Exclusive)?
+}
+let r=self.commit_locked()
+match r{
+err(Busy)=>{}
+_=>self.lock_free()
+}
+r
+}
+fn commit_locked(mut self)->Res[(),sqlite.Err]!fs{
 let ps=self.page_size
 if self.dirty.len()==0 and self.count==self.base{
 self.active=false
@@ -10882,6 +11004,7 @@ return err(sqlite.Err.Io("no such database file: {path}"))
 }
 let p=match sqlite.pager_open(path,0){
 ok(p)=>p
+err(Busy)=>return err(sqlite.Err.Busy)
 err(e)=>{
 // no SQLite header (after the roll back of a hot journal, if there was one): an empty file is what a journal that was hot leaves of a database that was being made
 let size=match fs.metadata(path){
@@ -10946,7 +11069,11 @@ self.st.lock(|mut p|p.commit())
 }
 /// Drops the transaction in progress.
 pub fn rollback(self)->Res[(),sqlite.Err]!fs{
-self.st.lock(|mut p|p.rollback())
+self.st.lock(|mut p|{
+let r=p.rollback()
+p.lock_free()
+r
+})
 }
 pub fn in_transaction(self)->Bool{
 self.st.lock(|mut p|p.in_transaction())
@@ -10993,27 +11120,57 @@ self.st.lock(|mut p|p.ddl(sql))
 }
 /// The database as it is now, the transaction in progress included (`Pager.schema`).
 pub fn schema(self)->Res[sqlite.Db,sqlite.Err]!fs{
-self.st.lock(|mut p|p.schema())
+self.st.lock(|mut p|{
+let held=p.read_begin()?
+let r=p.schema()
+p.read_end(held)
+r
+})
 }
 /// `Pager.lookup`.
 pub fn lookup(self,table:Str,rowid:Int)->Res[Opt[List[sqlite.Value]],sqlite.Err]!fs{
-self.st.lock(|mut p|p.lookup(table,rowid))
+self.st.lock(|mut p|{
+let held=p.read_begin()?
+let r=p.lookup(table,rowid)
+p.read_end(held)
+r
+})
 }
 /// `Pager.lookup_key`.
 pub fn lookup_key(self,table:Str,key:List[sqlite.Value])->Res[Opt[List[sqlite.Value]],sqlite.Err]!fs{
-self.st.lock(|mut p|p.lookup_key(table,key))
+self.st.lock(|mut p|{
+let held=p.read_begin()?
+let r=p.lookup_key(table,key)
+p.read_end(held)
+r
+})
 }
 /// `Pager.scan`.
 pub fn scan(self,table:Str)->Res[List[List[sqlite.Value]],sqlite.Err]!fs{
-self.st.lock(|mut p|p.scan(table))
+self.st.lock(|mut p|{
+let held=p.read_begin()?
+let r=p.scan(table)
+p.read_end(held)
+r
+})
 }
 /// `Pager.key_range`.
 pub fn key_range(self,table:Str,lo:List[sqlite.Value],hi:List[sqlite.Value])->Res[List[List[sqlite.Value]],sqlite.Err]!fs{
-self.st.lock(|mut p|p.key_range(table,lo,hi))
+self.st.lock(|mut p|{
+let held=p.read_begin()?
+let r=p.key_range(table,lo,hi)
+p.read_end(held)
+r
+})
 }
 /// `Pager.index_range`.
 pub fn index_range(self,index:Str,lo:List[sqlite.Value],hi:List[sqlite.Value])->Res[List[List[sqlite.Value]],sqlite.Err]!fs{
-self.st.lock(|mut p|p.index_range(index,lo,hi))
+self.st.lock(|mut p|{
+let held=p.read_begin()?
+let r=p.index_range(index,lo,hi)
+p.read_end(held)
+r
+})
 }
 /// Closes the file; a transaction in progress is dropped (nothing of it was written).
 pub fn close(self)->Res[(),sqlite.Err]!fs{
@@ -11047,7 +11204,9 @@ self.st.lock(|mut p|{
 if not p.in_transaction()or p.transactions()!=id{
 return err(sqlite.Err.BadArgument("this transaction is over"))
 }
-p.rollback()
+let r=p.rollback()
+p.lock_free()
+r
 })
 }
 /// Whether the transaction is still open.
@@ -11062,6 +11221,7 @@ let id=self.id
 self.st.lock(|mut p|{
 if p.in_transaction()and p.transactions()==id and p.wmut!=27{
 let _r=p.rollback()
+p.lock_free()
 }
 })
 }

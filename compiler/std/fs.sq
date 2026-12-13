@@ -992,10 +992,20 @@ priv pl:fs.PowerLoss
 // and the number the next temporary name takes.
 priv modes:Map[Str,Int]
 priv seq:Int
+// The byte-range locks held on the files (`try_lock`).
+priv locks:List[fs.Held]
+}
+// A byte-range lock of a memory file system: the file, the handle that holds it (its owner number), the range and whether it is exclusive.
+struct Held{
+file:Str
+owner:Int
+start:Int
+len:Int
+excl:Bool
 }
 /// An empty file system in memory.
 pub fn memory()->fs.Memory{
-fs.Memory{files:Map.new(),dirs:[],pl:fs.no_loss(),modes:Map.new(),seq:0}
+fs.Memory{files:Map.new(),dirs:[],pl:fs.no_loss(),modes:Map.new(),seq:0,locks:[]}
 }
 // ---- The disk that can lose power (9.232): `fs.memory().with_power_loss()` records what the program does to its files and `fs.power_cut_at(k, variant)`
 // computes the disk a restart would find if the power had failed after the first `k` operations. Nothing here changes a memory file system that did
@@ -1382,7 +1392,7 @@ r=res.1
 }
 files.insert(name,bytes)
 }
-fs.Memory{files:files,dirs:dirs,pl:fs.no_loss(),modes:Map.new(),seq:0}
+fs.Memory{files:files,dirs:dirs,pl:fs.no_loss(),modes:Map.new(),seq:0,locks:[]}
 }
 impl fs.Memory{
 /// This file system with the file `path` holding `text` (to prepare what a test reads).
@@ -1701,6 +1711,9 @@ priv path:Str
 priv bits:Int
 priv pos:Shared[Int]
 priv mem:Bool
+// The lock state of this handle (`try_lock`): bits 0 to 2 the level (0 unlocked to 4 exclusive), bit 3 classic locks, bits 8 to 17 the shared byte on Windows
+// (1 to 509, 0 none), bits 20 and up the owner number in a memory file system.
+priv lk:Shared[Int]
 }
 /// Opens an existing file for reading.
 pub fn open(path:Str)->Res[fs.File,fs.Err]!fs{
@@ -1751,6 +1764,8 @@ var m=fs.taken()
 let name=fs.plain(path)
 let there=m.files.contains(name)
 let dir=m.has_dir(name)
+m.seq+=1
+let owner=m.seq
 var failure:Opt[fs.Err]=none
 if dir and not there{
 failure=some(fs.Err.Other(path,"is a directory"))
@@ -1771,7 +1786,7 @@ m.set_perm(name,if o.private{384}else{420})
 fs.put(own m)
 return match failure{
 some(e)=>err(e)
-none=>ok(fs.File{fd:Shared.new(0),path:path,bits:bits,pos:Shared.new(0),mem:true})
+none=>ok(fs.File{fd:Shared.new(0),path:path,bits:bits,pos:Shared.new(0),mem:true,lk:Shared.new(owner<<20)})
 }
 }
 let(status,fd)=fs.sys_fopen(path,bits)
@@ -1796,7 +1811,7 @@ let _c=fs.sys_fclose(fd)
 return err(if probe==1021{fs.Err.Other(path,"is a directory")}else{fs.hfailure(probe,path)})
 }
 }
-ok(fs.File{fd:Shared.new(fd),path:path,bits:bits,pos:Shared.new(0),mem:false})
+ok(fs.File{fd:Shared.new(fd),path:path,bits:bits,pos:Shared.new(0),mem:false,lk:Shared.new(0)})
 }
 /// `count` bytes of the file `path` from `offset` (fewer at the end of the file), without keeping it open.
 pub fn read_range(path:Str,offset:Int,count:Int)->Res[Bytes,fs.Err]!fs{
@@ -2174,10 +2189,295 @@ fs.done(fs.sys_fset_len(fd,size),self.path)
 /// Closes the file (for every copy of it); closing it again does nothing. An error is what the system says when it cannot finish writing.
 pub fn close(self)->Res[(),fs.Err]!fs{
 let fd=self.fd.modify(|f|(-1,f))
-if fd<0 or self.mem{
+if fd<0{
+return ok(())
+}
+if self.mem{
+self.mem_unlock_all()
 return ok(())
 }
 fs.done(fs.sys_fclose(fd),self.path)
+}
+}
+/// The lock levels of a file in SQLite's order: `Unlocked`, `Shared` (a reader), `Reserved` (the one that will write: readers may go on), `Pending` (no new
+/// reader; waits for the old ones) and `Exclusive`. Each level is a lock of a byte range of the file that stock SQLite takes in the same way
+/// (file format 1.4: the pending byte at 1,073,741,824, the reserved byte after it, a shared range of 510 bytes after that), so a writer in Siqod and
+/// the sqlite3 library, Python's included, can share one database file.
+@derive(Eq,Show)
+pub enum Lock{
+Unlocked
+Shared
+Reserved
+Pending
+Exclusive
+}
+impl fs.Lock{
+fn rank(self)->Int{
+match self{
+Unlocked=>0
+Shared=>1
+Reserved=>2
+Pending=>3
+Exclusive=>4
+}
+}
+fn of_rank(n:Int)->fs.Lock{
+match n{
+0=>fs.Lock.Unlocked
+1=>fs.Lock.Shared
+2=>fs.Lock.Reserved
+3=>fs.Lock.Pending
+_=>fs.Lock.Exclusive
+}
+}
+}
+const LOCK_PENDING=1073741824
+const LOCK_RESERVED=1073741825
+const LOCK_SHARED_FIRST=1073741826
+const LOCK_SHARED_SIZE=510
+// `sys_lockrange` returns this for a range that somebody else holds.
+const LOCK_BUSY=5000
+impl fs.File{
+/// The level this handle holds now.
+pub fn lock_state(self)->fs.Lock{
+fs.Lock.of_rank(self.lk.get()&7)
+}
+/// Makes this handle use the classic process locks (`F_SETLK`) and not the open file description locks, which a system that knows them uses by default;
+/// the classic ones end when any descriptor of the process for the file is closed, so a program that opens the same file twice should not use them.
+/// For tests, and for a kernel that has no description locks (the library falls back to these by itself when the system answers `EINVAL`).
+pub fn use_classic_locks(self){
+let _o=self.lk.modify(|v|(v|8,v))
+}
+/// Tries to take the lock level `to` (and the levels below it that this handle has not got yet) without waiting: `ok(true)` when the handle holds
+/// `to` now, `ok(false)` when another handle or process holds a conflicting range (`Busy` of SQLite; the level of this handle is what it was, except
+/// that a refused `Exclusive` leaves `Pending` held so that no new reader comes in: call `unlock(Shared)` or go on trying), an `Err` when the system
+/// failed. A level this handle holds or passed is `ok(true)` and nothing is done. Linux: open file description locks (two handles of one process
+/// conflict, and closing another descriptor of the file does not drop the locks); Windows: `LockFileEx`; macOS and the interpreter have none (`Unsupported`);
+/// a memory file system models the ranges, so that two handles in a `--sim` run conflict as two processes do.
+pub fn try_lock(self,to:fs.Lock)->Res[Bool,fs.Err]!fs{
+let _fd=self.live()?
+let cur=self.lk.get()&7
+let want=to.rank()
+if want<=cur{
+return ok(true)
+}
+if self.mem{
+return self.lock_posix(cur,want)
+}
+if Int.os_macos(){
+return err(fs.Err.Other(self.path,"not supported here: byte-range locks on macOS are not made"))
+}
+if Int.os_windows(){
+return self.lock_windows(cur,want)
+}
+self.lock_posix(cur,want)
+}
+/// Lowers the level to `Shared` or `Unlocked` (the two a handle may go down to; anything else is an `Err`). Nothing happens when the handle is at or below it.
+pub fn unlock(self,to:fs.Lock)->Res[(),fs.Err]!fs{
+let _fd=self.live()?
+let cur=self.lk.get()&7
+let want=to.rank()
+if want>1{
+return err(fs.Err.Other(self.path,"unlock goes down to Shared or Unlocked"))
+}
+if want>=cur{
+return ok(())
+}
+if self.mem{
+return self.unlock_posix(cur,want)
+}
+if Int.os_macos(){
+return err(fs.Err.Other(self.path,"not supported here: byte-range locks on macOS are not made"))
+}
+if Int.os_windows(){
+return self.unlock_windows(cur,want)
+}
+self.unlock_posix(cur,want)
+}
+// One range: `mode` 0 unlock, 1 shared, 2 exclusive. `ok(true)` for a range that is held by another handle, `ok(false)` for done, else an `Err`.
+fn busy(self,mode:Int,start:Int,len:Int)->Res[Bool,fs.Err]!fs{
+if self.mem{
+return ok(self.mem_range(mode,start,len)!=0)
+}
+let fd=self.fd.get()
+let classic=if(self.lk.get()&8)!=0{4}else{0}
+let st=fs.sys_lockrange(fd,mode+classic,start,len)
+if st==0{
+return ok(false)
+}
+if st==fs.LOCK_BUSY{
+return ok(true)
+}
+err(fs.hfailure(st,self.path))
+}
+fn set_level(self,n:Int){
+let _o=self.lk.modify(|v|((v&-8)|n,v))
+}
+// The levels as stock SQLite takes them on POSIX (`unixLock`): a reader takes the pending byte shared for an instant (a writer that waits holds it), then the
+// shared range shared; the reserved byte and the pending byte are exclusive; the exclusive level is the shared range exclusive.
+fn lock_posix(self,cur:Int,want:Int)->Res[Bool,fs.Err]!fs{
+var level=cur
+if level==0{
+if self.busy(1,fs.LOCK_PENDING,1)?{
+return ok(false)
+}
+if self.busy(1,fs.LOCK_SHARED_FIRST,fs.LOCK_SHARED_SIZE)?{
+let _u=self.busy(0,fs.LOCK_PENDING,1)
+return ok(false)
+}
+let _u=self.busy(0,fs.LOCK_PENDING,1)
+level=1
+self.set_level(1)
+}
+if want==2 and level<2{
+if self.busy(2,fs.LOCK_RESERVED,1)?{
+return ok(false)
+}
+self.set_level(2)
+return ok(true)
+}
+if want>=3 and level<3{
+if self.busy(2,fs.LOCK_PENDING,1)?{
+return ok(false)
+}
+level=3
+self.set_level(3)
+}
+if want==4{
+if self.busy(2,fs.LOCK_SHARED_FIRST,fs.LOCK_SHARED_SIZE)?{
+return ok(false)
+}
+self.set_level(4)
+}
+ok(true)
+}
+fn unlock_posix(self,cur:Int,want:Int)->Res[(),fs.Err]!fs{
+if want==1{
+if cur>=3{
+// the exclusive range becomes a shared one in one step, then the pending and reserved bytes go
+let _b=self.busy(1,fs.LOCK_SHARED_FIRST,fs.LOCK_SHARED_SIZE)?
+}
+let _b=self.busy(0,fs.LOCK_PENDING,2)?
+self.set_level(1)
+return ok(())
+}
+let _b=self.busy(0,fs.LOCK_PENDING,2+fs.LOCK_SHARED_SIZE)?
+self.set_level(0)
+ok(())
+}
+// The levels as stock SQLite takes them on Windows (`winLock`): locks are per handle and cannot be raised, a range is unlocked as it was locked, so a reader locks one byte of the shared range
+// (which one is drawn) and the exclusive level gives that byte back and locks the whole range.
+fn shared_byte(self)->Int{
+let have=(self.lk.get()>>8)&1023
+if have>0{
+return have
+}
+let pick=1+((task.sys_now()>>10)&1023)%(fs.LOCK_SHARED_SIZE-1)
+let _o=self.lk.modify(|v|((v&-261889)|(pick<<8),v))
+pick
+}
+fn lock_windows(self,cur:Int,want:Int)->Res[Bool,fs.Err]!fs{
+var level=cur
+if level==0{
+if self.busy(2,fs.LOCK_PENDING,1)?{
+return ok(false)
+}
+let at=fs.LOCK_SHARED_FIRST+self.shared_byte()
+if self.busy(1,at,1)?{
+let _u=self.busy(0,fs.LOCK_PENDING,1)
+return ok(false)
+}
+let _u=self.busy(0,fs.LOCK_PENDING,1)
+level=1
+self.set_level(1)
+}
+if want==2 and level<2{
+if self.busy(2,fs.LOCK_RESERVED,1)?{
+return ok(false)
+}
+self.set_level(2)
+return ok(true)
+}
+if want>=3 and level<3{
+if self.busy(2,fs.LOCK_PENDING,1)?{
+return ok(false)
+}
+level=3
+self.set_level(3)
+}
+if want==4{
+let at=fs.LOCK_SHARED_FIRST+self.shared_byte()
+let _g=self.busy(0,at,1)?
+if self.busy(2,fs.LOCK_SHARED_FIRST,fs.LOCK_SHARED_SIZE)?{
+// the readers that are in keep their place: ours comes back
+let _r=self.busy(1,at,1)
+return ok(false)
+}
+self.set_level(4)
+}
+ok(true)
+}
+fn unlock_windows(self,cur:Int,want:Int)->Res[(),fs.Err]!fs{
+let at=fs.LOCK_SHARED_FIRST+self.shared_byte()
+if cur==4{
+let _b=self.busy(0,fs.LOCK_SHARED_FIRST,fs.LOCK_SHARED_SIZE)?
+if want==1{
+if self.busy(1,at,1)?{
+self.win_marks()?
+self.set_level(0)
+return err(fs.Err.Other(self.path,"the shared lock could not be taken again"))
+}
+}
+}
+if want==0 and cur<4{
+let _b=self.busy(0,at,1)?
+}
+self.win_marks()?
+self.set_level(if want==1{1}else{0})
+ok(())
+}
+// A range is unlocked as it was locked on Windows (a range cannot be cut or joined): the pending and the reserved byte one by one.
+fn win_marks(self)->Res[(),fs.Err]!fs{
+let _p=self.busy(0,fs.LOCK_PENDING,1)?
+let _r=self.busy(0,fs.LOCK_RESERVED,1)?
+ok(())
+}
+// A memory file system's ranges: 0 done, 1 held by another handle. The handle's own entry for the same range is replaced; an unlock drops its entries inside the range.
+fn mem_range(self,mode:Int,start:Int,len:Int)->Int{
+if fs.sys_fake()==0{
+return 0
+}
+let owner=self.lk.get()>>20
+let name=fs.plain(self.path)
+var m=fs.taken()
+var held=m.locks
+var out=0
+if mode==0{
+held=held.filter(|h|not(h.file==name and h.owner==owner and h.start>=start and h.start+h.len<=start+len))
+}else{
+for h in held{
+if h.file==name and h.owner!=owner and h.start<start+len and start<h.start+h.len and(h.excl or mode==2){
+out=1
+}
+}
+if out==0{
+held=held.filter(|h|not(h.file==name and h.owner==owner and h.start==start and h.len==len))
+held.push(fs.Held{file:name,owner:owner,start:start,len:len,excl:mode==2})
+}
+}
+m.locks=held
+fs.put(own m)
+out
+}
+fn mem_unlock_all(self){
+if fs.sys_fake()==0{
+return
+}
+let owner=self.lk.get()>>20
+let name=fs.plain(self.path)
+var m=fs.taken()
+m.locks=m.locks.filter(|h|not(h.file==name and h.owner==owner))
+fs.put(own m)
 }
 }
 impl Scope for fs.File{
@@ -2515,3 +2815,8 @@ assert fs.join_within_real("data","a/missing/c.txt")==ok("data/a/missing/c.txt")
 assert fs.join_within_real("data","../x").is_err()
 }
 }
+// A byte-range lock on the open file `fd` that does not wait (9.242): `mode` 0 unlocks, 1 is a shared lock, 2 an exclusive one, and 4 added asks for the
+// classic process locks where there are two kinds (POSIX: `F_SETLK` instead of the open file description locks `F_OFD_SETLK`; the latter is used when the
+// system knows them and `F_SETLK` when it answers `EINVAL`). The answer is 0, 5000 for a range somebody else holds, or the status of the system.
+@intrinsic
+fn sys_lockrange(fd:Int,mode:Int,start:Int,len:Int)->Int!fs

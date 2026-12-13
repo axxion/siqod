@@ -441,7 +441,7 @@ error: no expression at 146:16
 @@ query type bake_sheet.sq:197:23
 status 0
 -- standard output
-|| -> ?393
+|| -> ?398
   `sheets.small_forge`
 @@ query type bake_sheet.sq:1:105
 status 1
@@ -3172,7 +3172,7 @@ status 0
 @@ query type win_app.sq:278:33
 status 0
 -- standard output
-?500
+?505
   `next`
 @@ query type win_app.sq:247:7
 status 0
@@ -3537,7 +3537,7 @@ Int
 @@ query type walk_sheet.sq:46:22
 status 0
 -- standard output
-?115
+?120
   `w.travel(sk,0.0,w.length)`
 @@ query type walk_sheet.sq:61:49
 status 0
@@ -4501,7 +4501,7 @@ error: no item named `nothing_like_this`
 @@ query type win_app.sq:77:2
 status 0
 -- standard output
-?344
+?349
   `{`
 @@ query type win_app.sq:94:1
 status 0
@@ -4529,7 +4529,7 @@ error: no expression at 17:104
 @@ query type win_app.sq:80:43
 status 0
 -- standard output
-?360
+?365
   `game.SFX_LOSE`
 @@ query type win_app.sq:92:8
 status 0
@@ -5724,7 +5724,7 @@ Str
 @@ query type main.sq:52:18
 status 0
 -- standard output
-?124
+?129
   `s`
 @@ query type main.sq:34:13
 status 0
@@ -5816,12 +5816,12 @@ error: no expression at 9:8
 @@ query type win_main.sq:31:7
 status 0
 -- standard output
-|| -> ?325
+|| -> ?330
   `live.load`
 @@ query type win_main.sq:58:10
 status 0
 -- standard output
-|?372| -> Opt[(Int, Int, Int)]
+|?377| -> Opt[(Int, Int, Int)]
   `app.parse_color`
 @@ query type win_main.sq:71:16
 status 0
@@ -8311,6 +8311,7 @@ pub fn list_dir(path:Str)->Res[List[Str],fs.Err]!fs
 pub struct Memory{
 // The permission bits of a file that has others than 0644 (`private`, `set_mode`; not part of the power model: a disk after a cut has 0644 everywhere),
 // and the number the next temporary name takes.
+// The byte-range locks held on the files (`try_lock`).
 }
 
 /// An empty file system in memory.
@@ -8368,7 +8369,10 @@ End(Int)
 
 /// An open file. Copies are the same open file (one position, one close); the position is for one task at a time: tasks that share a file use `read_at`
 /// and `write_at`, which do not touch it. There is no closing when the last copy goes away: `close()` it, or open it in `with f { }`.
-pub struct File
+pub struct File{
+// The lock state of this handle (`try_lock`): bits 0 to 2 the level (0 unlocked to 4 exclusive), bit 3 classic locks, bits 8 to 17 the shared byte on Windows
+// (1 to 509, 0 none), bits 20 and up the owner number in a memory file system.
+}
 
 /// Opens an existing file for reading.
 pub fn open(path:Str)->Res[fs.File,fs.Err]!fs
@@ -8387,6 +8391,19 @@ pub fn for_each_chunk[e](path:Str,size:Int,f:|Bytes|->()!e)->Res[(),fs.Err]!fs!e
 
 /// Calls `f` with every line of the file `path` (without its `\n` or `\r\n`), reading it in pieces.
 pub fn for_each_line[e](path:Str,f:|Str|->()!e)->Res[(),fs.Err]!fs!e
+
+/// The lock levels of a file in SQLite's order: `Unlocked`, `Shared` (a reader), `Reserved` (the one that will write: readers may go on), `Pending` (no new
+/// reader; waits for the old ones) and `Exclusive`. Each level is a lock of a byte range of the file that stock SQLite takes in the same way
+/// (file format 1.4: the pending byte at 1,073,741,824, the reserved byte after it, a shared range of 510 bytes after that), so a writer in Siqod and
+/// the sqlite3 library, Python's included, can share one database file.
+@derive(Eq,Show)
+pub enum Lock{
+Unlocked
+Shared
+Reserved
+Pending
+Exclusive
+}
 
 /// A reader that takes a file in pieces and gives lines or bytes from them.
 pub struct BufReader
@@ -8505,6 +8522,23 @@ impl fs.File {
     pub fn set_len(self,size:Int)->Res[(),fs.Err]!fs
     /// Closes the file (for every copy of it); closing it again does nothing. An error is what the system says when it cannot finish writing.
     pub fn close(self)->Res[(),fs.Err]!fs
+}
+impl fs.File {
+    /// The level this handle holds now.
+    pub fn lock_state(self)->fs.Lock
+    /// Makes this handle use the classic process locks (`F_SETLK`) and not the open file description locks, which a system that knows them uses by default;
+    /// the classic ones end when any descriptor of the process for the file is closed, so a program that opens the same file twice should not use them.
+    /// For tests, and for a kernel that has no description locks (the library falls back to these by itself when the system answers `EINVAL`).
+    pub fn use_classic_locks(self)
+    /// Tries to take the lock level `to` (and the levels below it that this handle has not got yet) without waiting: `ok(true)` when the handle holds
+    /// `to` now, `ok(false)` when another handle or process holds a conflicting range (`Busy` of SQLite; the level of this handle is what it was, except
+    /// that a refused `Exclusive` leaves `Pending` held so that no new reader comes in: call `unlock(Shared)` or go on trying), an `Err` when the system
+    /// failed. A level this handle holds or passed is `ok(true)` and nothing is done. Linux: open file description locks (two handles of one process
+    /// conflict, and closing another descriptor of the file does not drop the locks); Windows: `LockFileEx`; macOS and the interpreter have none (`Unsupported`);
+    /// a memory file system models the ranges, so that two handles in a `--sim` run conflict as two processes do.
+    pub fn try_lock(self,to:fs.Lock)->Res[Bool,fs.Err]!fs
+    /// Lowers the level to `Shared` or `Unlocked` (the two a handle may go down to; anything else is an `Err`). Nothing happens when the handle is at or below it.
+    pub fn unlock(self,to:fs.Lock)->Res[(),fs.Err]!fs
 }
 impl Scope for fs.File { ... }
 

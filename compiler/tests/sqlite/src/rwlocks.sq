@@ -1,0 +1,162 @@
+// The file locks of the writer (9.242) on a memory file system: two handles of one program conflict as two processes do, so the same protocol runs on the interpreter and
+// deterministically under `siq test --sim`. A reader that is not ours is a plain `fs.File` that takes the shared lock, as stock SQLite does.
+use std.fs
+use std.sqlite
+fn r(x:Res[(),sqlite.Err])->Str{
+match x{
+ok(_)=>"ok"
+err(Busy)=>"busy"
+err(e)=>"err {e}"
+}
+}
+fn lv(x:Res[Bool,fs.Err])->Str{
+match x{
+ok(true)=>"ok"
+ok(false)=>"busy"
+err(e)=>"err {e.text()}"
+}
+}
+fn opened(path:Str)->fs.File!fs{
+let o=fs.OpenOptions{read:true,write:true,append:false,create:false,truncate:false,create_new:false,private:false}
+fs.open_with(path,o).unwrap()
+}
+fn bt(x:Res[sqlite.Tx,sqlite.Err])->Str{
+match x{
+ok(_)=>"ok"
+err(Busy)=>"busy"
+err(e)=>"err {e}"
+}
+}
+fn scan_state(d:sqlite.Rw)->Str!fs{
+match d.scan("t"){
+ok(_)=>"ok"
+err(Busy)=>"busy"
+err(e)=>"err {e}"
+}
+}
+fn opened_rw(path:Str)->Str!fs{
+match sqlite.open_rw(path){
+ok(d)=>{
+let n=d.scan("t").unwrap().len()
+let _c=d.close()
+"ok, {n} rows"
+}
+err(Busy)=>"busy"
+err(e)=>"err {e}"
+}
+}
+// A power cut that leaves a hot journal: opening the file takes the shared lock, finds that nobody holds the reserved one, and takes the exclusive one to roll back.
+fn hot_journal()!io!fs{
+var found=-1
+with fs=fs.memory().with_power_loss(){
+let a=sqlite.create_rw("h.db",4096).unwrap()
+a.create_table("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT)").unwrap()
+let tx=a.begin().unwrap()
+a.insert("t",[sqlite.Value.Null,sqlite.Value.Text("x")]).unwrap()
+tx.commit().unwrap()
+let _c=a.close()
+// the last cut that leaves a journal: that of the commit of the row, with a database that is more than empty
+for k in fs.power_sync_points(){
+let img=fs.power_cut_at(k,0)
+with fs=img{
+if fs.exists("h.db-journal"){
+found=k
+}
+}
+}
+if found>=0{
+let img=fs.power_cut_at(found,0)
+with fs=img{
+print("a journal is there after the cut: {fs.exists("h.db-journal")}")
+let reader=opened("h.db")
+let _s=reader.try_lock(fs.Lock.Shared)
+print("a reader is in: opening is {opened_rw("h.db")}")
+print("the journal is still there: {fs.exists("h.db-journal")}")
+let _u=reader.unlock(fs.Lock.Unlocked)
+let writer=opened("h.db")
+let _w=writer.try_lock(fs.Lock.Shared)
+let _r=writer.try_lock(fs.Lock.Reserved)
+print("a writer is in the middle of its transaction: opening is {opened_rw("h.db")}")
+let _v=writer.unlock(fs.Lock.Unlocked)
+print("nobody is in: opening is {opened_rw("h.db")}")
+print("the journal is gone: {not fs.exists("h.db-journal")}")
+}
+}else{
+print("no cut left a journal")
+}
+}
+}
+// Every power cut that leaves a journal, with a reader that holds the shared lock: the recovery must be Busy and change nothing; the one that rolls back holding only the reserved lock goes through.
+fn recovery_campaign()!io!fs{
+var cuts=0
+var right=0
+var caught=0
+with fs=fs.memory().with_power_loss(){
+let a=sqlite.create_rw("c.db",4096).unwrap()
+a.create_table("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT)").unwrap()
+for n in 0..3{
+let tx=a.begin().unwrap()
+a.insert("t",[sqlite.Value.Null,sqlite.Value.Text("row {n}")]).unwrap()
+tx.commit().unwrap()
+}
+let _c=a.close()
+for k in fs.power_sync_points(){
+for m in 0..2{
+let img=fs.power_cut_at(k,0)
+with fs=img{
+if fs.exists("c.db-journal")and fs.metadata("c.db").unwrap().size>0{
+let reader=opened("c.db")
+let _s=reader.try_lock(fs.Lock.Shared)
+let before=fs.read_bytes("c.db").unwrap()
+let res=sqlite.pager_open_mutant("c.db",0,m)
+let untouched=fs.exists("c.db-journal")and fs.read_bytes("c.db").unwrap()==before
+if m==0{
+cuts+=1
+if res.is_err()and untouched{
+right+=1
+}
+}else if res.is_ok()or not untouched{
+caught+=1
+}
+}
+}
+}
+}
+}
+print("cuts with a journal and a reader: {cuts}; the recovery refused all of them and changed nothing: {right==cuts}")
+print("the recovery that holds only the reserved lock went through in every one: {caught==cuts and cuts>0}")
+}
+fn main()!io!fs{
+recovery_campaign()
+hot_journal()
+with fs=fs.memory(){
+let a=sqlite.create_rw("d.db",4096).unwrap()
+a.create_table("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT)").unwrap()
+let b=sqlite.open_rw("d.db").unwrap()
+// one writer at a time
+let ta=a.begin().unwrap()
+print("B begins while A writes: {bt(b.begin())}")
+print("B reads while A writes: {b.scan("t").is_ok()}")
+a.insert("t",[sqlite.Value.Null,sqlite.Value.Text("x")]).unwrap()
+let stock=opened("d.db")
+print("a stock reader takes shared: {lv(stock.try_lock(fs.Lock.Shared))}")
+print("A commits with a reader in: {r(ta.commit())}")
+print("a new stock reader is kept out: {lv(opened("d.db").try_lock(fs.Lock.Shared))}")
+let _u=stock.unlock(fs.Lock.Unlocked)
+print("the reader left: A commits: {r(ta.commit())}")
+print("B sees the row: {b.scan("t").unwrap().len()}")
+// a stock writer holds the reserved lock
+let w=opened("d.db")
+let _s=w.try_lock(fs.Lock.Shared)
+print("a stock writer reserves: {lv(w.try_lock(fs.Lock.Reserved))}")
+print("A begins: {bt(a.begin())}")
+print("A reads: {a.scan("t").is_ok()}")
+let _x=w.try_lock(fs.Lock.Exclusive)
+print("A reads while a stock writer is exclusive: {scan_state(a)}")
+let _y=w.unlock(fs.Lock.Unlocked)
+print("the stock writer left: A begins: {bt(a.begin())}")
+print("A rolls back: {r(a.rollback())}")
+print("B begins: {bt(b.begin())}")
+let _rb=b.rollback()
+}
+}

@@ -194,25 +194,35 @@ assert same(read_all("a.db"),before)
 r.close().unwrap()
 }
 }
-test"a second handle that committed since the transaction began makes the commit Busy and a journal is another writer"{
+test"a second handle cannot write while a transaction is open, a change that took no lock makes the commit Busy and a journal is another writer"{
 with fs=fs.memory(){
 let a=mk("a.db",512)
 a.insert("t",row("a",1)).unwrap()
 let b=sqlite.open_rw("a.db").unwrap()
 let tx=a.begin().unwrap()
 a.insert("t",row("from a",2)).unwrap()
-// b commits on its own while a's transaction is open
-b.insert("t",row("from b",3)).unwrap()
-let after_b=read_all("a.db")
+// b cannot write while a's transaction holds the reserved lock (9.242), and reads the committed file meanwhile
+let before_b=read_all("a.db")
+assert is_err(b.insert("t",row("from b",3)),sqlite.Err.Busy)
+assert same(read_all("a.db"),before_b)
+assert rows_text(b.scan("t").unwrap())=="1,a,1"
+// something that takes no lock (a tool that does not know them) changes the file under a: the change counter moves, and the commit is Busy with nothing written
+let raw=fs.open_with("a.db",fs.OpenOptions{read:true,write:true,append:false,create:false,truncate:false,create_new:false,private:false}).unwrap()
+let head=raw.read_exact_at(0,100).unwrap()
+let bumped=Bytes.of([head[24],head[25],head[26],(head[27]+1)&255])
+raw.write_at(24,bumped).unwrap()
+raw.close().unwrap()
+let after_raw=read_all("a.db")
 match a.commit(){
 ok(_)=>assert false
 err(e)=>assert e==sqlite.Err.Busy
 }
-assert same(read_all("a.db"),after_b)
+assert same(read_all("a.db"),after_raw)
 assert tx.open()
 assert not fs.exists("a.db-journal")
 tx.rollback().unwrap()
-// a sees what b wrote, and writes after it
+// the locks are gone with the rollback: b writes, and a sees what b wrote and writes after it
+b.insert("t",row("from b",3)).unwrap()
 a.insert("t",row("a again",4)).unwrap()
 assert rows_text(b.scan("t").unwrap())==rows_text(a.scan("t").unwrap())
 assert rows_text(a.scan("t").unwrap())=="1,a,1;2,from b,3;3,a again,4"
