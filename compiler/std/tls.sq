@@ -4,7 +4,8 @@
 // store, else the certificate file of the system) and the host name. The protocol is a `Session`
 // that takes the bytes received and gives the bytes to send, so it is tested without a network;
 // `Conn` runs one over a connection. No session resumption, 0-RTT data, client certificates or
-// TLS 1.2, and no HelloRetryRequest from the server. Written here and not audited by anyone else:
+// TLS 1.2. The hybrid group X25519MLKEM768 (ML-KEM-768 with X25519, draft-ietf-tls-ecdhe-mlkem, item 9.445) is offered first and preferred by default
+// (`tls.Pq`). Written here and not audited by anyone else:
 // the checks are `siq test std.tls` (RFC 8448's trace and the alerts of malformed input), the
 // loopback tests and the fuzzers in `compiler/tests`.
 /// Why a TLS connection failed.
@@ -26,6 +27,19 @@ pub fn text(self)->Str{
 "{self}"
 }
 }
+/// Whether the hybrid post-quantum group `X25519MLKEM768` (ML-KEM-768 and X25519 together, 0x11EC, `siq topic mlkem`) is used in the key exchange: a recorded handshake of today does
+/// not open to a quantum computer of later when it is. The groups the peers use are in `Conn.group()`.
+@derive(Eq,Show)
+pub enum Pq{
+/// Classical groups only (X25519, then P-256): a client does not offer the hybrid group and a server does not take it.
+Off
+/// The default. A client offers the hybrid group first (its share, 1,216 bytes, and an X25519 share in the same ClientHello, which is about 1.2 KB larger than without) and a server takes the
+/// hybrid group first: its share when the client sent one, else (when the client lists the group) a HelloRetryRequest asks for it, one round trip more; a peer that does not have the group gets X25519 or P-256.
+Prefer
+/// The hybrid group or nothing: a client offers no other group, and a server refuses a client that does not offer it (alert 40), asking by a HelloRetryRequest for the share of a client that offered
+/// the group without one.
+Require
+}
 /// What a client checks and offers.
 pub struct Options{
 /// Trusted root certificates (DER); empty: the system's (`tls.system_roots()`).
@@ -39,10 +53,12 @@ pub alpn:List[Str]
 pub timeout:Int
 /// Records sent under one key before the client starts a KeyUpdate (RFC 9846 5.5); 0: the limit of the cipher (about 23.7 million for AES-GCM, 2^24.5), which a test lowers to cross it in a few records.
 pub record_limit:Int
+/// The post-quantum hybrid group: `Prefer` (offered first), `Off` or `Require`.
+pub pq:tls.Pq
 }
-/// The defaults: the system's roots, certificates checked, no ALPN, no time limit, the cipher's record limit.
+/// The defaults: the system's roots, certificates checked, no ALPN, no time limit, the cipher's record limit, the hybrid group offered first.
 pub fn options()->tls.Options{
-tls.Options{roots:[],verify:true,alpn:[],timeout:0,record_limit:0}
+tls.Options{roots:[],verify:true,alpn:[],timeout:0,record_limit:0,pq:tls.Pq.Prefer}
 }
 /// A TLS connection.
 pub struct Conn{
@@ -69,7 +85,8 @@ err(e)
 /// A TLS client over the connection `c` to `host` (its name is checked against the certificate).
 pub fn client(c:net.Conn,host:Str,o:tls.Options)->Res[tls.Conn,tls.Err]!net{
 let roots=if o.verify and o.roots.is_empty(){tls.system_roots()}else{o.roots}
-var s=tls.start_client(host,o.alpn,net.sys_random(64),net.sys_random(32),roots,o.verify,tls.now_text(net.sys_wall()))
+// 128 random bytes: the random of the hello, the X25519 key, and the two seeds of the ML-KEM key (which must not come from the X25519 key: a quantum computer finds that from its share)
+var s=tls.start_client_with(host,o.alpn,net.sys_random(128),net.sys_random(32),roots,o.verify,tls.now_text(net.sys_wall()),tls.pq_level(o.pq),true)
 s.record_limit=o.record_limit
 var t=tls.Conn{c:c,s:s,rest:Bytes.of([])}
 t.handshake()?
@@ -81,6 +98,8 @@ pub chain:List[Bytes]
 priv key:Bytes
 /// Application protocols the server speaks (ALPN), in order of preference.
 pub alpn:List[Str]
+/// The post-quantum hybrid group: `Prefer` (the server's first choice), `Off` or `Require`.
+pub pq:tls.Pq
 }
 /// An identity from PEM text: the certificates (leaf first) and the key (`EC PRIVATE KEY` or
 /// `PRIVATE KEY` of a P-256 key).
@@ -94,13 +113,14 @@ if ders.is_empty(){
 return err(tls.Err.Cert("no EC PRIVATE KEY or PRIVATE KEY in the PEM text"))
 }
 match tls.ec_key(ders[0]){
-some(k)=>ok(tls.Identity{chain:chain,key:k,alpn:[]})
+some(k)=>ok(tls.Identity{chain:chain,key:k,alpn:[],pq:tls.Pq.Prefer})
 none=>err(tls.Err.Cert("the key is not a P-256 key"))
 }
 }
 /// The server side of a TLS connection on the accepted connection `c`.
 pub fn accept(c:net.Conn,id:tls.Identity)->Res[tls.Conn,tls.Err]!net{
-var t=tls.Conn{c:c,s:tls.start_server(id,net.sys_random(64)),rest:Bytes.of([])}
+// 96 random bytes: the random of the hello, the X25519 key and the message of the ML-KEM encapsulation
+var t=tls.Conn{c:c,s:tls.start_server(id,net.sys_random(96)),rest:Bytes.of([])}
 t.handshake()?
 ok(t)
 }
@@ -239,6 +259,14 @@ self.s.epoch
 /// The application protocol agreed (ALPN), or `""`.
 pub fn protocol(self)->Str{
 self.s.protocol
+}
+/// The key exchange group that was agreed: `"X25519MLKEM768"` (the hybrid post-quantum group), `"x25519"` or `"secp256r1"` (`""` before the handshake is done).
+pub fn group(self)->Str{
+tls.group_name(self.s.group)
+}
+/// Whether the key exchange was the hybrid post-quantum group (`group()` is `"X25519MLKEM768"`).
+pub fn post_quantum(self)->Bool{
+self.s.group==0x11EC
 }
 /// The cipher suite in use, as its IANA name.
 pub fn cipher(self)->Str{
@@ -1810,7 +1838,7 @@ struct Session{
 server:Bool
 // Client: 0 waits for ServerHello, 1 EncryptedExtensions, 2 Certificate (or a request for
 // one), 3 CertificateVerify, 4 Finished, 5 connected; server: 10 waits for ClientHello, 11
-// for the client's Finished.
+// for the client's Finished, 12 for the second ClientHello after a HelloRetryRequest.
 state:Int
 inbuf:Bytes
 hsbuf:Bytes
@@ -1834,8 +1862,18 @@ cipher:crypto.Cipher
 random:Bytes
 session:Bytes
 x_key:Bytes
+// The X25519 share made from `x_key`, once (it is in the hybrid share and in the X25519 share of one hello): empty until it is made.
+x_pub:Bytes
 p_key:Bytes
+// The group of the key exchange (the first share the client sent, then the one agreed), the groups it sent a share for (empty: only `group`), the hybrid mode (0 off, 1 prefer,
+// 2 require), the seeds of the ML-KEM key (client: d and z, 64 bytes; server: the message m, 32 bytes) and the decapsulation key (client, while the handshake runs), the group a
+// HelloRetryRequest asked for (server).
 group:Int
+sent:List[Int]
+pq:Int
+kem_seed:Bytes
+kem_dk:Bytes
+hrr_group:Int
 hello:Bytes
 retried:Bool
 host:Str
@@ -1867,11 +1905,15 @@ pub protocol:Str
 fn blank_session(server:Bool,state:Int,random:Bytes)->tls.Session{
 let none_key=crypto.aead(crypto.Cipher.ChaCha20Poly1305,Bytes.of([0]*32))
 let empty=Bytes.of([])
-tls.Session{server:server,state:state,inbuf:empty,hsbuf:empty,out:[],app:[],closed:false,cut:false,record_limit:0,epoch:0,exhausted:false,msgs:[],transcript:crypto.hasher(crypto.Hash.Sha256),suite:0,alg:crypto.Hash.Sha256,cipher:crypto.Cipher.ChaCha20Poly1305,random:random[0..32],session:empty,x_key:random[32..64],p_key:empty,group:0,hello:empty,retried:false,host:"",offer:[],roots:[],verify:false,now:"",certs:[],asked:false,ask_context:empty,chain:[],key:empty,hs_secret:empty,master:empty,c_secret:empty,s_secret:empty,read_key:none_key,read_iv:empty,read_seq:0,reading:false,write_key:none_key,write_iv:empty,write_seq:0,writing:false,protocol:""}
+tls.Session{server:server,state:state,inbuf:empty,hsbuf:empty,out:[],app:[],closed:false,cut:false,record_limit:0,epoch:0,exhausted:false,msgs:[],transcript:crypto.hasher(crypto.Hash.Sha256),suite:0,alg:crypto.Hash.Sha256,cipher:crypto.Cipher.ChaCha20Poly1305,random:random[0..32],session:empty,x_key:random[32..64],x_pub:empty,p_key:empty,group:0,sent:[],pq:0,kem_seed:tls.kem_seed_of(random),kem_dk:empty,hrr_group:0,hello:empty,retried:false,host:"",offer:[],roots:[],verify:false,now:"",certs:[],asked:false,ask_context:empty,chain:[],key:empty,hs_secret:empty,master:empty,c_secret:empty,s_secret:empty,read_key:none_key,read_iv:empty,read_seq:0,reading:false,write_key:none_key,write_iv:empty,write_seq:0,writing:false,protocol:""}
 }
-// A client session for `host`: `secret` gives the random (32 bytes) and the X25519 key (32),
-// `session` the legacy session id; its ClientHello is in `out`.
+// A client session for `host`: `secret` gives the random (32 bytes), the X25519 key (32) and, when there are 128 bytes of it, the seeds of the ML-KEM key (64: not derivable from
+// the X25519 key); `session` the legacy session id; its ClientHello is in `out`. The hybrid group is offered first (`start_client_with` can switch it off or require it).
 fn start_client(host:Str,alpn:List[Str],secret:Bytes,session:Bytes,roots:List[Bytes],verify:Bool,now:Str)->tls.Session{
+tls.start_client_with(host,alpn,secret,session,roots,verify,now,1,true)
+}
+// `pq` is the hybrid mode (0 off, 1 prefer, 2 require); `pq_share` false offers the hybrid group in `supported_groups` without a share of it (the server then asks for it with a HelloRetryRequest if it needs it).
+fn start_client_with(host:Str,alpn:List[Str],secret:Bytes,session:Bytes,roots:List[Bytes],verify:Bool,now:Str,pq:Int,pq_share:Bool)->tls.Session{
 var s=tls.blank_session(false,0,secret)
 s.session=session
 s.host=host
@@ -1879,13 +1921,61 @@ s.offer=alpn
 s.roots=roots
 s.verify=verify
 s.now=now
-s.group=0x1d
-let hello=tls.client_hello(s,crypto.x25519_base(s.x_key),Bytes.of([]))
+s.pq=pq
+var shares:List[(Int,Bytes)]=[]
+if pq!=0 and pq_share{
+shares.push((0x11EC,s.own_share(0x11EC)))
+}
+if pq!=2{
+shares.push((0x1d,s.own_share(0x1d)))
+}
+for(g,_k)in shares{
+s.sent.push(g)
+}
+s.group=if shares.is_empty(){0}else{shares[0].0}
+let hello=tls.client_hello(s,shares,Bytes.of([]))
 s.begin_client(hello)
 s
 }
+// The mode of a `tls.Pq` as the number a session keeps.
+fn pq_level(p:tls.Pq)->Int{
+match p{
+Off=>0
+Prefer=>1
+Require=>2
+}
+}
+// The name of a group.
+fn group_name(g:Int)->Str{
+match g{
+0x11EC=>"X25519MLKEM768"
+0x1d=>"x25519"
+0x17=>"secp256r1"
+_=>""
+}
+}
+// The groups a client with the hybrid mode `pq` lists in `supported_groups`, and a server with it accepts, best first.
+fn groups_of(pq:Int)->List[Int]{
+if pq==2{
+[0x11EC]
+}else if pq==1{
+[0x11EC,0x1d,0x17]
+}else{
+[0x1d,0x17]
+}
+}
+// The seeds of the ML-KEM key: the bytes after the first 64 of the secret when there are some (the client's 64 for d and z, the server's 32 for m), else, for the tests that give 64 bytes, a hash of
+// them (the sessions of `tls.client` and `tls.accept` always have the independent bytes).
+fn kem_seed_of(random:Bytes)->Bytes{
+if random.len()>=96{
+random[64..random.len()]
+}else{
+sha3.shake256(random.plus("siqod tls kem seeds".to_bytes()),64)
+}
+}
 fn start_server(id:tls.Identity,secret:Bytes)->tls.Session{
 var s=tls.blank_session(true,10,secret)
+s.pq=tls.pq_level(id.pq)
 s.chain=id.chain
 s.key=id.key
 s.offer=id.alpn
@@ -1909,16 +1999,16 @@ tls.u16(kind).plus(tls.vec16(body))
 fn message(kind:Int,body:Bytes)->Bytes{
 Bytes.of([kind]).plus(tls.vec24(body))
 }
-// The ClientHello with the key share `share` of `s.group` and the `cookie` of a retry.
-fn client_hello(s:tls.Session,share:Bytes,cookie:Bytes)->Bytes{
+// The ClientHello with the key shares `shares` (group and key exchange value; none is allowed) and the `cookie` of a retry. The groups listed are those of `tls.groups_of(s.pq)`.
+fn client_hello(s:tls.Session,shares:List[(Int,Bytes)],cookie:Bytes)->Bytes{
 var exts:List[Bytes]=[]
 if not net.is_ip(s.host)and s.host!=""{
 exts.push(tls.ext(0,tls.vec16(Bytes.of([0]).plus(tls.vec16(s.host.to_bytes())))))
 }
-exts.push(tls.ext(10,tls.vec16(tls.unhex("001d0017"))))
+exts.push(tls.ext(10,tls.vec16(Bytes.join_all(tls.groups_of(s.pq).map(|g|tls.u16(g))))))
 exts.push(tls.ext(13,tls.vec16(tls.unhex("04030503080408050806040105010601"))))
 exts.push(tls.ext(43,tls.vec8(tls.unhex("0304"))))
-exts.push(tls.ext(51,tls.vec16(tls.u16(s.group).plus(tls.vec16(share)))))
+exts.push(tls.ext(51,tls.vec16(Bytes.join_all(shares.map(|e|tls.u16(e.0).plus(tls.vec16(e.1)))))))
 if not s.offer.is_empty(){
 exts.push(tls.ext(16,tls.vec16(Bytes.join_all(s.offer.map(|p|tls.vec8(p.to_bytes()))))))
 }
@@ -2001,6 +2091,35 @@ impl tls.Session{
 // Adds received bytes.
 fn feed(mut self,data:Bytes){
 self.inbuf=if self.inbuf.is_empty(){data}else{self.inbuf.plus(data)}
+}
+// The key exchange value this client sends for `g`: for the hybrid group the ML-KEM-768 encapsulation key and the X25519 share (1,216 bytes; the key pair is made here, from the seeds, and its
+// decapsulation key is kept until the ServerHello), for P-256 and X25519 the point.
+fn own_share(mut self,g:Int)->Bytes{
+if g==0x11EC{
+let kp=mlkem.keygen(mlkem.Param.Mlkem768,self.kem_seed[0..32],self.kem_seed[32..64]).unwrap()
+self.kem_dk=kp.dk
+kp.ek.plus(self.x_public())
+}else if g==0x17{
+self.p_key=crypto.sha256(self.x_key.plus(Bytes.of([1])))
+crypto.ecdsa_public(crypto.Curve.P256,self.p_key)
+}else{
+self.x_public()
+}
+}
+// The X25519 share of this client, made on the first call.
+fn x_public(mut self)->Bytes{
+if self.x_pub.is_empty(){
+self.x_pub=crypto.x25519_base(self.x_key)
+}
+self.x_pub
+}
+// Whether the client sent a share of group `g` in the hello it is waiting for an answer to (a session that does not list its shares sent one of `group`).
+fn offered(self,g:Int)->Bool{
+if self.sent.is_empty(){
+g==self.group
+}else{
+self.sent.contains(g)
+}
 }
 // The handshake starting with the ClientHello `hello` (sent, and kept for the transcript).
 fn begin_client(mut self,hello:Bytes){
@@ -2404,8 +2523,8 @@ none=>return self.bad(109,"no key_share")
 var sr=tls.reader(share)
 let group=sr.int(2)
 if retry{
-// HelloRetryRequest: hash the first hello into a message_hash, offer the group asked for.
-if self.retried or group!=0x17 or self.group==0x17{
+// HelloRetryRequest: the group must be one the client listed and has not sent a share for (RFC 8446 4.2.8); hash the first hello into a message_hash, send the share of that group alone.
+if self.retried or not tls.groups_of(self.pq).contains(group) or self.offered(group){
 return self.bad(47,"a HelloRetryRequest for group {group}")
 }
 self.retried=true
@@ -2413,13 +2532,14 @@ let first=self.hash()
 self.transcript=crypto.hasher(self.alg)
 self.transcript.update(Bytes.join_all([Bytes.of([254,0,0,first.len()]),first]))
 self.transcript.update(msg)
-self.group=0x17
-self.p_key=crypto.sha256(self.x_key.plus(Bytes.of([1])))
+self.group=group
+self.sent=[group]
 let cookie=match tls.find_ext(exts,44){
 some(c)=>c
 none=>Bytes.of([])
 }
-let hello=tls.client_hello(self,crypto.ecdsa_public(crypto.Curve.P256,self.p_key),cookie)
+let hello=tls.client_hello(self,[(group,self.own_share(group))],cookie)
+self.hello=hello
 self.transcript.update(hello)
 if not self.session.is_empty(){
 self.out.push(tls.unhex("140303000101"))
@@ -2428,10 +2548,26 @@ self.out.push(Bytes.join_all([tls.unhex("160303"),tls.u16(hello.len()),hello]))
 return ok(())
 }
 let key=sr.vec(2)
-if not sr.ok or group!=self.group{
+if not sr.ok or not self.offered(group){
 return self.bad(47,"a key share of group {group}")
 }
-let shared=if group==0x1d{
+self.group=group
+let shared=if group==0x11EC{
+// The server's share is the ML-KEM ciphertext (1,088 bytes) and its X25519 share (32): the length is checked before anything is used (draft-ietf-tls-ecdhe-mlkem 4.2), then the secret
+// is the ML-KEM secret and the X25519 secret, in that order. A ciphertext that was not made for our key does not fail here (implicit rejection): the Finished then does not match.
+if key.len()!=1120{
+return self.bad(47,"a hybrid share of {key.len()} bytes")
+}
+let z=crypto.x25519(self.x_key,key[1088..1120])
+if z==Bytes.of([0]*32){
+return self.bad(47,"an X25519 share")
+}
+let secret=match mlkem.decaps(self.kem_dk,key[0..1088]){
+ok(k)=>k
+err(e)=>return self.bad(80,"ML-KEM decapsulation failed: {e}")
+}
+secret.plus(z)
+}else if group==0x1d{
 if key.len()!=32{
 return self.bad(47,"an X25519 share")
 }
@@ -2446,6 +2582,9 @@ some(z)=>z
 none=>return self.bad(47,"a P-256 share")
 }
 }
+// The ML-KEM key and its seeds are not needed again (a `Bytes` cannot be overwritten, so this lets go of them; the memory is not wiped).
+self.kem_dk=Bytes.of([])
+self.kem_seed=Bytes.of([])
 self.add(msg)
 self.schedule(shared)
 let key_read=self.s_secret
@@ -2472,6 +2611,7 @@ self.master=crypto.hkdf_extract(self.alg,tls.expand(self.alg,hs,"derived",empty_
 fn server_message(mut self,kind:Int,body:Bytes,msg:Bytes)->Res[(),tls.Err]{
 match(self.state,kind){
 (10,1)=>self.client_hello_in(body,msg)
+(12,1)=>self.client_hello_in(body,msg)
 (11,20)=>{
 let want=crypto.hmac(self.alg,tls.expand(self.alg,self.hs_secret,"finished",Bytes.of([]),self.alg.size()),self.hash())
 if not crypto.equal(body,want){
@@ -2487,10 +2627,29 @@ ok(())
 _=>self.bad(10,"handshake message {kind} in state {self.state}")
 }
 }
+// A HelloRetryRequest (RFC 8446 4.1.4) for `group`: the first ClientHello is hashed into a message_hash, the request goes out as a ServerHello with the fixed random, and the second ClientHello
+// is waited for (state 12). `core` (the random, the session id, the suites and the groups of the first hello) is what the second must repeat.
+fn hello_retry(mut self,group:Int,session:Bytes,suite:Int,msg:Bytes,core:Bytes)->Res[(),tls.Err]{
+self.add(msg)
+let first=self.hash()
+self.transcript=crypto.hasher(self.alg)
+self.transcript.update(Bytes.join_all([Bytes.of([254,0,0,first.len()]),first]))
+let request=tls.message(2,Bytes.join_all([tls.unhex("0303cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"),tls.vec8(session),tls.u16(suite),Bytes.of([0]),tls.vec16(tls.ext(51,tls.u16(group)).plus(tls.ext(43,tls.unhex("0304"))))]))
+self.add(request)
+self.send(tls.HANDSHAKE,request)
+if not session.is_empty(){
+self.out.push(tls.unhex("140303000101"))
+}
+self.retried=true
+self.hrr_group=group
+self.hello=core
+self.state=12
+ok(())
+}
 fn client_hello_in(mut self,body:Bytes,msg:Bytes)->Res[(),tls.Err]{
 var r=tls.reader(body)
 let _version=r.int(2)
-let _random=r.take(32)
+let random=r.take(32)
 let session=r.vec(1)
 let suites=r.vec(2)
 let compression=r.vec(1)
@@ -2528,7 +2687,12 @@ suite=s
 }
 k+=2
 }
-if suite==0 or not self.choose_suite(suite){
+if self.retried{
+// The second ClientHello answers our HelloRetryRequest: the suites are the same, so is the choice.
+if suite!=self.suite{
+return self.bad(47,"a second ClientHello with another cipher suite")
+}
+}else if suite==0 or not self.choose_suite(suite){
 return self.bad(40,"no cipher suite in common")
 }
 let algs=match tls.find_ext(exts,13){
@@ -2545,26 +2709,100 @@ has_ecdsa=true
 if not ar.ok or not has_ecdsa{
 return self.bad(40,"a client without ecdsa_secp256r1_sha256")
 }
-// An X25519 share, else a P-256 one.
-let shares=match tls.find_ext(exts,51){
+// The groups the client lists, and the shares it sent (RFC 8446 4.2.7, 4.2.8): the group of the key exchange is the first of ours (the hybrid group, then X25519, then P-256, as the mode allows) that
+// has a share; with no share of a group we take but a listing of one, a HelloRetryRequest asks for it (RFC 8446 4.1.4).
+var listed:List[Int]=[]
+let groups_ext=tls.find_ext(exts,10)
+match groups_ext{
+some(b)=>{
+var gr=tls.reader(tls.reader(b).vec(2))
+while gr.left()>0 and gr.ok{
+listed.push(gr.int(2))
+}
+if not gr.ok{
+return self.bad(50,"the supported_groups of a ClientHello")
+}
+}
+none=>{}
+}
+let shares_ext=match tls.find_ext(exts,51){
 some(s)=>s
 none=>return self.bad(109,"a ClientHello without key_share")
 }
-var sr=tls.reader(tls.reader(shares).vec(2))
-var group=0
-var theirs=Bytes.of([])
+var sr=tls.reader(tls.reader(shares_ext).vec(2))
+var shares:List[(Int,Bytes)]=[]
 while sr.left()>0 and sr.ok{
 let g=sr.int(2)
 let kx=sr.vec(2)
-if g==0x1d and group!=0x1d or g==0x17 and group==0{
-group=g
-theirs=kx
+if sr.ok{
+for(h,_k)in shares{
+if h==g{
+return self.bad(47,"a ClientHello with two key shares of group {g}")
+}
+}
+shares.push((g,kx))
 }
 }
 if not sr.ok{
 return self.bad(50,"the key_share of a ClientHello")
 }
-let(shared,mine)=if group==0x1d{
+let core=Bytes.join_all([random,tls.vec8(session),tls.vec16(suites),groups_ext.unwrap_or(Bytes.of([]))])
+if self.retried{
+if core!=self.hello{
+return self.bad(47,"a second ClientHello that changes more than the key share")
+}
+if shares.len()!=1 or shares[0].0!=self.hrr_group{
+return self.bad(47,"a second ClientHello whose key share is not the group asked for")
+}
+}
+var group=0
+var theirs=Bytes.of([])
+for g in tls.groups_of(self.pq){
+if group==0{
+for(h,k)in shares{
+if h==g{
+group=g
+theirs=k
+}
+}
+}
+}
+// The hybrid group is the server's first choice: a client that lists it without a share of it is asked for the share (one round trip more), not served with a classical group.
+if group!=0x11EC and self.pq!=0 and not self.retried and listed.contains(0x11EC){
+return self.hello_retry(0x11EC,session,suite,msg,core)
+}
+if group==0{
+var ask=0
+for g in tls.groups_of(self.pq){
+if ask==0 and listed.contains(g){
+ask=g
+}
+}
+if ask==0 or self.retried{
+return self.bad(40,if self.pq==2{"no key share for X25519MLKEM768"}else{"no key share for X25519 or P-256"})
+}
+return self.hello_retry(ask,session,suite,msg,core)
+}
+let(shared,mine)=if group==0x11EC{
+// The client's share is the ML-KEM-768 encapsulation key (1,184 bytes) and its X25519 share (32): the length first, then the modulus check of FIPS 203 7.2 on the key, each an illegal_parameter; the
+// secret is the ML-KEM secret and the X25519 secret, in that order, and the share we send is the ciphertext and our X25519 share (draft-ietf-tls-ecdhe-mlkem 4).
+if theirs.len()!=1216{
+return self.bad(47,"a hybrid share of {theirs.len()} bytes")
+}
+let ek=theirs[0..1184]
+match mlkem.check_ek(ek){
+ok(_)=>{}
+err(_)=>return self.bad(47,"an ML-KEM encapsulation key that is not reduced")
+}
+let z=crypto.x25519(self.x_key,theirs[1184..1216])
+if z==Bytes.of([0]*32){
+return self.bad(47,"an X25519 share")
+}
+match mlkem.encaps(ek,self.kem_seed[0..32]){
+ok(e)=>(e.secret.plus(z),e.ct.plus(crypto.x25519_base(self.x_key)))
+err(x)=>return self.bad(80,"ML-KEM encapsulation failed: {x}")
+}
+}else if group==0x1d{
 if theirs.len()!=32{
 return self.bad(47,"an X25519 share")
 }
@@ -2573,15 +2811,16 @@ if z==Bytes.of([0]*32){
 return self.bad(47,"an X25519 share")
 }
 (z,crypto.x25519_base(self.x_key))
-}else if group==0x17{
+}else{
 let pk=crypto.sha256(self.x_key)
 match crypto.ecdh(crypto.Curve.P256,pk,theirs){
 some(z)=>(z,crypto.ecdsa_public(crypto.Curve.P256,pk))
 none=>return self.bad(47,"a P-256 share")
 }
-}else{
-return self.bad(40,"no key share for X25519 or P-256")
 }
+self.group=group
+// The message of the encapsulation is not needed again (see the client: the memory is not wiped).
+self.kem_seed=Bytes.of([])
 // ALPN: the server's first protocol the client offers.
 match tls.find_ext(exts,16){
 some(b)=>{
