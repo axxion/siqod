@@ -5,10 +5,50 @@ pub enum Err{
 NotFound(Str)
 Denied(Str)
 Exists(Str)
-/// Any other failure: the path and the system's description.
+/// Any other failure: the path and the system's description (`system error N (what it means)` where the system gave a number N).
 Other(Str,Str)
 }
+/// What went wrong, the same on Windows, Linux and macOS (`e.kind()`): a program that retries, frees space or reports a full disk matches on this and
+/// not on the text. `Other` is a failure that has no kind of its own here (the text says what it was).
+@derive(Eq,Show)
+pub enum Kind{
+NotFound
+Denied
+Exists
+/// No space left on the device, or the quota of the user is used up (or a file of `fs.memory()` is at its limit).
+NoSpace
+/// A directory that is removed or replaced has entries.
+NotEmpty
+/// `rename` across two volumes or mounts: copy and remove instead.
+CrossDevice
+ReadOnly
+/// The process (or the system) has no file descriptors or handles left.
+TooManyOpen
+NameTooLong
+/// A file operation on a directory.
+IsDir
+/// A directory operation on something that is not one, or a name inside a file.
+NotDir
+/// In use by someone else (a sharing violation, a text file being executed): try again later.
+Busy
+/// A system call was cut off by a signal: try again.
+Interrupted
+/// The system has no such call, or the interpreter has no open files.
+Unsupported
+/// The device failed (input/output error, simulated disk error).
+Io
+Other
+}
 impl fs.Err{
+/// The kind of failure: `NotFound`, `Denied` and `Exists` for the three variants of the same name, else what the system's number or the text of `Other` means.
+pub fn kind(self)->fs.Kind{
+match self{
+NotFound(_)=>fs.Kind.NotFound
+Denied(_)=>fs.Kind.Denied
+Exists(_)=>fs.Kind.Exists
+Other(_,why)=>fs.kind_of_text(why)
+}
+}
 /// The error as one line of text (the `Show` text where no sentence says more): `e.text()`, or `"{e}"`.
 pub fn text(self)->Str{
 match self{
@@ -30,7 +70,7 @@ none=>err(fs.Err.Other(path,"not valid UTF-8"))
 }
 let(status,data)=fs.sys_read(path)
 if status!=0{
-return err(fs.failure(status,path))
+return err(fs.failure_file(status,path))
 }
 match data.text(){
 some(t)=>ok(t)
@@ -42,16 +82,17 @@ pub fn read_bytes(path:Str)->Res[Bytes,fs.Err]!fs{
 if fs.sys_fake()!=0{
 let m=fs.taken()
 let found=m.files.get(fs.plain(path))
+let isdir=m.has_dir(fs.plain(path))
 fs.sys_share(found)
 fs.put(own m)
 return match found{
 // Under `siq test --sim` one read in sixteen is short: the first bytes of the file, up to a point the seed picks.
 some(data)=>if data.len()>0 and sim.chance(16){ok(data[0..sim.pick(data.len())])}else{ok(data)}
-none=>err(fs.Err.NotFound(path))
+none=>err(if isdir{fs.Err.Other(path,fs.kind_words(fs.Kind.IsDir))}else{fs.Err.NotFound(path)})
 }
 }
 let(status,data)=fs.sys_read(path)
-if status==0{ok(data)}else{err(fs.failure(status,path))}
+if status==0{ok(data)}else{err(fs.failure_file(status,path))}
 }
 /// Creates or replaces the file with these bytes.
 pub fn write_bytes(path:Str,data:Bytes)->Res[(),fs.Err]!fs{
@@ -65,6 +106,10 @@ fs.sys_share(name)
 fs.sys_share(data)
 var m=fs.taken()
 let existed=m.files.contains(name)
+if not existed and m.has_dir(name){
+fs.put(own m)
+return err(fs.Err.Other(path,fs.kind_words(fs.Kind.IsDir)))
+}
 if sim.chance(16){
 let part=data[0..sim.pick(data.len())]
 m.files[name]=part
@@ -77,14 +122,14 @@ m.note_replace(name,existed,data)
 fs.put(own m)
 return ok(())
 }
-fs.done(fs.sys_write_bytes(path,data,false),path)
+fs.done_file(fs.sys_write_bytes(path,data,false),path)
 }
 /// Creates or replaces the file.
 pub fn write_text(path:Str,text:Str)->Res[(),fs.Err]!fs{
 if fs.sys_fake()!=0{
 return fs.write_bytes(path,text.to_bytes())
 }
-fs.done(fs.sys_write(path,text,false),path)
+fs.done_file(fs.sys_write(path,text,false),path)
 }
 /// Appends to the file, creating it if needed.
 pub fn append_text(path:Str,text:Str)->Res[(),fs.Err]!fs{
@@ -105,7 +150,7 @@ m.rec(fs.OP_WRITE,name,"",before.len(),text.to_bytes())
 fs.put(own m)
 return ok(())
 }
-fs.done(fs.sys_write(path,text,true),path)
+fs.done_file(fs.sys_write(path,text,true),path)
 }
 /// Whether there is a file or a directory at `path`.
 pub fn exists(path:Str)->Bool!fs{
@@ -124,6 +169,7 @@ if fs.sys_fake()!=0{
 var m=fs.taken()
 let name=fs.plain(path)
 var status=1
+var notempty=false
 if m.files.contains(name){
 let _old=m.files.remove(name)
 status=0
@@ -133,13 +179,16 @@ if m.entries(name).is_empty(){
 m.dirs=m.dirs.filter(|d|d!=name)
 status=0
 }else{
-status=1039
+notempty=true
 }
 }
 if status==0{
 m.rec(fs.OP_REMOVE,name,"",0,Bytes.of([]))
 }
 fs.put(own m)
+if notempty{
+return err(fs.Err.Other(path,fs.kind_words(fs.Kind.NotEmpty)))
+}
 return fs.done(status,path)
 }
 fs.done(fs.sys_remove(path),path)
@@ -307,10 +356,7 @@ let _flushed=fs.sys_sync(if at==0{"."}else{dir})
 ok(())
 }
 err(e)=>{
-let unsupported=match e{
-Other(_,why)=>why=="system error 38"
-_=>false
-}
+let unsupported=e.kind()==fs.Kind.Unsupported
 let _gone=fs.remove(tmp)
 if unsupported{
 return fs.write_bytes(path,data)
@@ -1091,8 +1137,137 @@ match status{
 1=>fs.Err.NotFound(path)
 2=>fs.Err.Denied(path)
 3=>fs.Err.Exists(path)
-_=>fs.Err.Other(path,"system error {status - 1000}")
+_=>fs.Err.Other(path,fs.system_text(status-1000))
 }
+}
+// The words of a kind as they follow a system's number in `Other`, and begin the text of a failure that has no number (`is a directory`).
+fn kind_words(k:fs.Kind)->Str{
+match k{
+NoSpace=>"no space left on device"
+NotEmpty=>"directory not empty"
+CrossDevice=>"cross-device link"
+ReadOnly=>"read-only file system"
+TooManyOpen=>"too many open files"
+NameTooLong=>"file name too long"
+IsDir=>"is a directory"
+NotDir=>"not a directory"
+Busy=>"resource busy"
+Interrupted=>"interrupted"
+Unsupported=>"not supported here"
+Io=>"input/output error"
+_=>""
+}
+}
+// `system error N` and, where N has a kind, its words in parentheses.
+fn system_text(code:Int)->Str{
+let words=fs.kind_words(fs.code_kind(code))
+if words==""{"system error {code}"}else{"system error {code} ({words})"}
+}
+// The kind of the number a system call gave: an errno on Linux and macOS, `GetLastError` on Windows. 38 is the runtime's own mark for a call that is not
+// supported here (the interpreter's, and `ENOSYS` of Linux) on every system.
+fn code_kind(code:Int)->fs.Kind{
+if code==38{
+return fs.Kind.Unsupported
+}
+if Int.os_windows(){
+return match code{
+2|3=>fs.Kind.NotFound
+5=>fs.Kind.Denied
+80|183=>fs.Kind.Exists
+4=>fs.Kind.TooManyOpen
+17=>fs.Kind.CrossDevice
+19=>fs.Kind.ReadOnly
+21|23|1117|1127=>fs.Kind.Io
+32|33|1224=>fs.Kind.Busy
+39|112|1295=>fs.Kind.NoSpace
+50|120=>fs.Kind.Unsupported
+145=>fs.Kind.NotEmpty
+206=>fs.Kind.NameTooLong
+267=>fs.Kind.NotDir
+_=>fs.Kind.Other
+}
+}
+if Int.os_macos(){
+return match code{
+1|13=>fs.Kind.Denied
+2=>fs.Kind.NotFound
+17=>fs.Kind.Exists
+4=>fs.Kind.Interrupted
+5=>fs.Kind.Io
+16|26|35=>fs.Kind.Busy
+18=>fs.Kind.CrossDevice
+20=>fs.Kind.NotDir
+21=>fs.Kind.IsDir
+23|24=>fs.Kind.TooManyOpen
+28|69=>fs.Kind.NoSpace
+30=>fs.Kind.ReadOnly
+63=>fs.Kind.NameTooLong
+66=>fs.Kind.NotEmpty
+45|78|102=>fs.Kind.Unsupported
+_=>fs.Kind.Other
+}
+}
+match code{
+1|13=>fs.Kind.Denied
+2=>fs.Kind.NotFound
+17=>fs.Kind.Exists
+4=>fs.Kind.Interrupted
+5=>fs.Kind.Io
+11|16|26=>fs.Kind.Busy
+18=>fs.Kind.CrossDevice
+20=>fs.Kind.NotDir
+21=>fs.Kind.IsDir
+23|24=>fs.Kind.TooManyOpen
+28|122=>fs.Kind.NoSpace
+30=>fs.Kind.ReadOnly
+36=>fs.Kind.NameTooLong
+39=>fs.Kind.NotEmpty
+95=>fs.Kind.Unsupported
+_=>fs.Kind.Other
+}
+}
+// The kind of the text of an `Other`: `system error N ...` by the number, else by the words that begin it.
+fn kind_of_text(why:Str)->fs.Kind{
+let prefix="system error "
+if why.starts_with(prefix){
+var i=prefix.byte_len()
+var code=0
+var digits=0
+while i<why.byte_len()and why.byte_at(i)>=48 and why.byte_at(i)<=57 and digits<9{
+code=code*10+(why.byte_at(i)-48)
+digits+=1
+i+=1
+}
+return if digits>0{fs.code_kind(code)}else{fs.Kind.Other}
+}
+if why.starts_with("simulated "){
+return fs.Kind.Io
+}
+if why.starts_with("open files are not supported here"){
+return fs.Kind.Unsupported
+}
+let all=[fs.Kind.NoSpace,fs.Kind.NotEmpty,fs.Kind.CrossDevice,fs.Kind.ReadOnly,fs.Kind.TooManyOpen,fs.Kind.NameTooLong,fs.Kind.IsDir,fs.Kind.NotDir,fs.Kind.Busy,fs.Kind.Interrupted,fs.Kind.Unsupported,fs.Kind.Io]
+for k in all{
+if why.starts_with(fs.kind_words(k)){
+return k
+}
+}
+fs.Kind.Other
+}
+// `failure` for a call on a file: Windows says "denied" for a directory, which is `is a directory` as on the other systems.
+fn failure_file(status:Int,path:Str)->fs.Err!fs{
+if status==2{
+if Int.os_windows(){
+let(listed,_names)=fs.sys_list_dir(path)
+if listed==0{
+return fs.Err.Other(path,fs.kind_words(fs.Kind.IsDir))
+}
+}
+}
+fs.failure(status,path)
+}
+fn done_file(status:Int,path:Str)->Res[(),fs.Err]!fs{
+if status==0{ok(())}else{err(fs.failure_file(status,path))}
 }
 fn done(status:Int,path:Str)->Res[(),fs.Err]{
 if status==0{ok(())}else{err(fs.failure(status,path))}
@@ -1338,7 +1513,7 @@ let olen=old.len()
 if(kind==0 and(a>fs.MEMORY_MAX or data.len()>fs.MEMORY_MAX-a))or(kind==2 and a>fs.MEMORY_MAX){
 m.files[name]=old
 fs.put(own m)
-return err(fs.Err.Other(self.path,"a file of the memory file system is limited to 256 MiB"))
+return err(fs.Err.Other(self.path,"no space left on device (a file of the memory file system is limited to 256 MiB)"))
 }
 if m.fails(if kind==2{4}else{1}){
 m.files[name]=old
