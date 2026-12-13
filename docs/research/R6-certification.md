@@ -1,11 +1,11 @@
 # R6: certification, what a language and a compiler need for safety-critical use
 
 Status: a first pass, written 2026-12-13. Input: one deep-research report (about 70,000 characters, 11 sections, an
-appendix of about 200 source entries), kept privately and not in this repository. This file is the audit of that report
-against primary sources, what survives, and the plan that follows. Items are 9.453 to 9.459 in `docs/tasks.md`.
+appendix of about 100 source entries), kept privately and not in this repository. This file is the audit of that report
+against primary sources, what survives, and the plan that follows. Items are 9.463 to 9.469 in `docs/tasks.md`.
 
 Labels used here: VERIFIED (a primary or vendor page says it), WRONG (a primary source says otherwise), OVERSTATED
-(true in part), UNVERIFIABLE (the source is paywalled or I found no page; no guess is made). A claim the report marks
+(true in part), UNVERIFIABLE (the source is paywalled or no public page was found; no guess is made). A claim the report marks
 [Inference] or [Opinion] is judged as that, not as a fact.
 
 ## 1. What is established
@@ -31,20 +31,20 @@ Labels used here: VERIFIED (a primary or vendor page says it), WRONG (a primary 
 ## 2. Audit of the report, claim by claim
 
 Citation markers were not kept in the saved text, so a claim could not be matched to the entry the report meant. Each
-claim below was checked on its own against the best public page I could reach. No source was downloaded or installed.
+claim below was checked on its own against the best public page that could be reached. No package was downloaded or installed.
 
 | # | Claim in the report | Result | Evidence or note |
 |---|---|---|---|
 | 1 | Ferrocene is qualified for ISO 26262 ASIL D, TCL3 | VERIFIED | Vendor home page and the qualification plan page |
 | 2 | Ferrocene: IEC 61508 SIL 3, with support for customer claims to SIL 4 (the repository README says SIL 4) | VERIFIED | The web page and the README differ in wording; the report states both |
 | 3 | Ferrocene: IEC 62304 class C | VERIFIED | Home page lists it; the plan lists no tool class for it |
-| 4 | Ferrocene: EN 50716 class T3 | VERIFIED | Qualification plan page (an unsigned draft from a development branch) |
+| 4 | Ferrocene: EN 50716 class T3 | VERIFIED (as a plan) | The public qualification plan lists EN 50716 class T3; the page is an unsigned draft from a development branch, so this shows the plan, not a held certificate |
 | 5 | A certified subset of the core library at ISO 26262 ASIL B and IEC 61508 SIL 2 | VERIFIED | Home page |
 | 6 | Ferrocene sources are MIT or Apache-2.0 | VERIFIED | README |
-| 7 | The traceability table has 349 reference sections and 54 CLI options at 100% | UNVERIFIABLE | The page is too large for my fetch tool; the page exists |
-| 8 | Individual Ferrocene seat for 25 euro a month (240 a year), 2024 | UNVERIFIABLE | The pricing page I tried gave 404, no search result names it; do not plan on this number |
+| 7 | The traceability table has 349 reference sections and 54 CLI options at 100% | UNVERIFIABLE | The page is too large for the fetch tool used; the page exists |
+| 8 | Individual Ferrocene seat for 25 euro a month (240 a year), 2024 | UNVERIFIABLE | The pricing page tried gave 404 and no search result names the figure; do not plan on this number |
 | 9 | The Ferrocene Language Specification was donated to the Rust Project in March 2025 | VERIFIED | Rust Foundation announcement and the Rust blog of 2025-03-26 |
-| 10 | Rust async runtimes are outside the current qualification | UNVERIFIABLE | Not found in the pages I could read |
+| 10 | Rust async runtimes are outside the current qualification | UNVERIFIABLE | Not found in the pages that could be read |
 | 11 | SAE JA1020 (Rust in critical systems) was published March 2026 | VERIFIED | SAE listing; the report's URL uses a different host than the listing, the title and number match. The consortium site still calls it a members-only draft |
 | 12 | The Safety-Critical Rust Consortium publishes coding guidelines with a deviation process | VERIFIED | The site exists; version 0.1; about 20 topic areas; has a compliance and deviation section |
 | 13 | CompCert: 100,000 lines of Coq, 6 person-years | VERIFIED (vendor) | AbsInt page. Older papers give smaller numbers for smaller scopes (37,000 lines, 2 person-years for the back end), so the figures are not in conflict |
@@ -55,9 +55,9 @@ claim below was checked on its own against the best public page I could reach. N
 | 18 | AdaCore tools certified to DAL A, ISO 26262 ASIL D, EN 50128 SIL 4, IEC 61508 SIL 4 | VERIFIED (with a note) | AdaCore's page says this of its products and toolchains in general, not of one product named GNAT Pro |
 | 19 | GNAT Pro costs about 5,000 dollars a seat | UNVERIFIABLE | A forum guess from 2019; no vendor price exists. Do not use |
 | 20 | Green Hills MULTI and compiler qualified to IEC 61508 SIL 4, EN 50128 SIL 4, ISO 26262 ASIL D | VERIFIED | Vendor page; it names the 2011 edition of ISO 26262 |
-| 21 | Arm Compiler for Embedded FuSa 6.22 LTS: TUV SUD certificate, qualification kit, user-based licence only | VERIFIED | Arm pages. The exact SIL and ASIL wording for 6.22 was not on the pages I read |
+| 21 | Arm Compiler for Embedded FuSa 6.22 LTS: TUV SUD certificate, qualification kit, user-based licence only | VERIFIED | Arm pages. The exact SIL and ASIL wording for 6.22 was not on the pages that could be read |
 | 22 | TI's compiler qualification kit is free, process-based for ASIL A/B and validation-based for ASIL C/D and SIL | VERIFIED | TI page: free for TI customers |
-| 23 | aiT analyses Arm, PowerPC, TriCore and RISC-V binaries | WRONG (partly) | The AbsInt target page lists RISC-V for aiT only as a prototype. StackAnalyzer does list RISC-V. TimeWeaver for RISC-V is a custom project version. This matters for Siqod's RISC-V plans |
+| 23 | aiT analyses Arm, PowerPC, TriCore and RISC-V binaries | WRONG (partly) | The aiT targets page (www.absint.com/ait/targets.htm) lists RISC-V only as "Prototype, not widely advertised for now", on request. StackAnalyzer does list RISC-V. TimeWeaver for RISC-V is a custom project version. This matters for Siqod's RISC-V plans |
 | 24 | TimeWeaver combines static paths with hardware trace (ETM and others) | VERIFIED | AbsInt pages |
 | 25 | OTAWA is open source, uses flow facts (FFX), works with oRange and SWEET | UNVERIFIABLE (licence, FFX, tools) | The toolbox and its flow-fact input exist; the licence was not confirmed here |
 | 26 | RapiTime facts "could not be verified" | Filled in | RapiTime is a hybrid, measurement-based tool with source instrumentation for C, C++ and Ada, sold with qualification kits and said to be usable at DAL A |
@@ -71,7 +71,7 @@ claim below was checked on its own against the best public page I could reach. N
 | 34 | ISO 26262-8 clause 11: TI and TD give TCL; qualification methods 1a to 1d; 1d not highly recommended at TCL2 in 2018 | VERIFIED (substance) | Vendor and tool-maker papers. The sub-clause numbers 11.4.5 and 11.4.6 are UNVERIFIABLE |
 | 35 | ISO 26262-6 clause 5.4.6, Table 1, 9.4.4 and Table 9 numbering | UNVERIFIABLE | Secondary sources disagree on 9.4.4 and 9.4.5 |
 | 36 | MC/DC is highly recommended at ASIL D | VERIFIED | Consensus of the secondary sources |
-| 37 | In section 5 and 9.4: structural coverage is "mandatory at ASIL B to D" and "required" for IEC 62304 class B and C | WRONG | ISO 26262 gives recommendation levels, and a deviation with a rationale is allowed; IEC 62304 asks for unit acceptance criteria, which for class B may be met by static analysis or review. The report contradicts itself, because section 8.1 says class B needs no MC/DC. Source texts are paywalled, so this is from secondary sources and the report's own text |
+| 37 | In section 5 and 9.4: structural coverage is "mandatory at ASIL B to D" and "required" for IEC 62304 class B and C | WRONG | ISO 26262 gives recommendation levels, and a deviation with a rationale is allowed; IEC 62304 asks for unit acceptance criteria, which for class B may be met by static analysis or review. The firm finding is the report's self-contradiction: sections 2.2 and 8.1 say recommended levels and no MC/DC for class B, sections 5 and 9.4 say mandatory or required. For ISO 26262 the secondary sources agree on recommendation levels; for IEC 62304 a search could not confirm what clause 5.5 says about coverage. The standards are paywalled, so treat the flat statement as probable, not proved |
 | 38 | IEC 61508-4 tool classes T1, T2, T3 (T3: compilers, linkers) | VERIFIED | Part 4, 3.2.11 (several sources) |
 | 39 | IEC 61508-3 clause 7.4.4 and Table A.3 for tools and languages | UNVERIFIABLE | Not checked in the text |
 | 40 | IEC 62304 Edition 2 is still a draft, with two rigor levels replacing classes | VERIFIED | The draft reached the final stage in 2026; publication is expected in 2027; Edition 1.1 stays the harmonised one |
@@ -82,7 +82,7 @@ claim below was checked on its own against the best public page I could reach. N
 | 45 | ISO/SAE 21434 clause layout (5, 6, 7, 8, 9, 10, 11, 15) | VERIFIED (layout) | Clause 5.2(h) and the placing of fuzzing in clause 11 are UNVERIFIABLE |
 | 46 | MISRA Dir 4.12 and Rule 21.3 ban dynamic allocation | VERIFIED | Tool maker rule pages |
 | 47 | MISRA C:2023 has 221 guidelines; C:2025 about 225 | VERIFIED (hedged) | Vendors count 223, 224 or 225 for 2025; the report hedges |
-| 48 | MISRA C++:2023 has 179 guidelines | UNVERIFIABLE | Not found in my search |
+| 48 | MISRA C++:2023 has 179 guidelines | UNVERIFIABLE | Not found in the search made |
 | 49 | CERT FLP30-C: no floating-point loop counters | VERIFIED | SEI wiki. FLP02-C, FLP04-C, FLP34-C and MSC23-C were not retrieved |
 | 50 | Ada Ravenscar and Jorvik profiles, a certifiable multicore runtime of about 11 KSLOC | UNVERIFIABLE (size) | The paper exists (sections on AC 20-193); the PDF text could not be read |
 | 51 | Phrack 73: seven CVEs for kernel soundness bugs in Lean 4 and Rocq | VERIFIED | The article lists 2 for Lean and 5 for Rocq (one of them dates from 2020) |
@@ -91,13 +91,21 @@ claim below was checked on its own against the best public page I could reach. N
 | 54 | Cited URLs | See section 3 | |
 
 Counts: 53 claims (row 54 is the citation check); 32 VERIFIED (including the hedged ones), 4 WRONG or OVERSTATED
-(rows 15, 16, 23, 37), 16 UNVERIFIABLE, one filled in (row 26). No row was judged an invented citation.
+(rows 15, 16, 23, 37), 16 UNVERIFIABLE, one filled in (row 26). No row was judged an invented citation, and no cited URL gave 404 (section 3).
 
 ## 3. Citations
 
+- Existence sweep: all 100 distinct URLs of the report's source list were requested once with a plain client (a header
+  request, then a one-byte range request where that failed; no bodies kept), except 5 copies of paywalled standards
+  (see below). Result: 87 answered 200; 11 answered 403 (hosts that refuse automated clients: ResearchGate, UNECE, NRC,
+  Arm support, MathWorks and others), 1 answered 401 (a vendor page that did read in a browser-like fetch), 1 did not
+  answer at all (a BusinessWire release of 2026-11-17, 403 also in the second tool). None answered 404, so no cited
+  page is known not to exist. Existence is not support: the blogs (Kealu, Zyberum, Komainu, Safeguard and others) were
+  not read, so the report's open question about agent-written code and the EASA paper rests on pages that were not
+  checked.
 - Pages that exist and match their title: the Ferrocene home page, the repository and the qualification plan, the
   Rust Foundation announcement, the Safety-Critical Rust guidelines site, the Phrack article, the CompCert page,
-  the AdaCore, Green Hills and TASKING pages, the Arm pages, the TI kit page (the kit exists; my fetch returned no
+  the AdaCore, Green Hills and TASKING pages, the Arm pages, the TI kit page (the kit exists; the fetch returned no
   text), the Dagstuhl paper.
 - One URL whose host differs from the real listing (SAE JA1020). Harmless.
 - Sources of weak standing that carry weight in the report: Reddit and Hacker News threads, blogs of vendors and
@@ -106,8 +114,7 @@ Counts: 53 claims (row 54 is the citation check); 32 VERIFIED (including the hed
 - Two sources are copies of paywalled standards on file-sharing or document-hosting sites (an ISO 26262 part 6 PDF on a
   private host, Scribd copies of EN 50716, EN 50128 and IEC 62304). Do not use them as evidence and do not store them
   in this repository; buy the standards or use the vendor summaries.
-- A few source entries carry dates in the future of the report's own date or "date not stated"; those facts need the
-  vendor's own page before they are quoted.
+- Many entries say "date not stated"; those facts need the vendor's own page before they are quoted.
 
 ## 4. Reliability verdict by section of the report
 
@@ -135,8 +142,8 @@ Counts: 53 claims (row 54 is the citation check); 32 VERIFIED (including the hed
 3. A seat price for Ferrocene and a price for GNAT Pro are not established. No budget line should depend on them.
 4. Some clause numbers (ISO 26262 5.4.6, 9.4.4, Table 9; DO-333 FM.1.6.1; EN 50716 Table A.15; ISO 21434 5.2(h); DO-330
    "76 objectives") are plausible but not confirmed. Buy the texts before any document of ours cites a clause.
-5. The costs in weeks (section 9 of the report) are the model's guesses. The estimates below are mine, from reading the
-   code base, and also need a first measurement.
+5. The costs in weeks (section 9 of the report) are the model's guesses. The estimates below come from reading the
+   code base and also need a first measurement.
 6. DO-332 is a supplement for object-oriented technology and applies in an avionics project only where those techniques
    are used. The report's chain "reference counting means DO-332 Table A-7 verification" is true only for DO-178C work, and
    Siqod's own `!noalloc` already closes the question on the paths that matter.
@@ -161,17 +168,19 @@ Already evidence (each is a measured property, not a claim):
   evidence), not a safety one.
 - A deterministic simulator with faults (`--sim`) and fuzzing. Useful evidence for robustness tests; it does not replace
   tests on the target.
-- `siq test --coverage`: lines and branches (7.20). Branches are counted per block outcome of the SIR, and guarded arms
-  do not count. It is the base for MC/DC, not MC/DC.
+- `siq test --coverage`: lines and branches (7.20). Branches are the outcomes of the SIR branch and switch terminators
+  (a branch has no position of its own, so a marker carries the expression's position). It is the base for MC/DC, not
+  MC/DC.
 - Self-hosting with pinned seed hashes (`bootstrap/seeds.sha256`). Whether two stages of the compiler give identical
-  bytes is not stated in the documents I read; 9.458 first checks that and records it.
+  bytes is not stated in the documents read for this pass; 9.468 first checks that and records it.
 
 Missing, in the order of the evidence they unlock:
 
 1. A numbered normative statement of the language. `spec/core.md` is a model-facing sheet of 73 lines and `design.md`
    is a decision record of 400 KB, neither is a reference with stable paragraph numbers.
-2. A written subset definition for safety use, as a checkable profile. The pieces exist (`!noalloc`, `!nopanic`,
-   bounded loops, `decreases` planned in 9.82) but there is no document and no single switch.
+2. A written subset definition for safety use, as a checkable profile. The pieces that exist are `!noalloc`, `!nopanic` and the
+   effect ceilings. A check that every loop has a bound, and `decreases` for recursion (9.82), do not exist yet (9.32 and
+   9.82 are open), so the termination part of a subset is new work. There is no document and no single switch.
 3. Requirements traceability (requirement, code, test, result) with a file format and a checker.
 4. Condition-level coverage, that is MC/DC, and a statement of how the instrumented and released code relate.
 5. A stack-bound report from the backend for `!noalloc` non-recursive code. WCET exposure comes after it and needs a
@@ -188,32 +197,32 @@ would make it a mistake. "Test or measure" is the acceptance in `docs/tasks.md`.
 
 ### Next 6 months: cheap, high evidence value
 
-1. **A written subset, `docs/subset.md`, and a checkable profile (9.453).** What: a list of rules with stable IDs (no
+1. **A written subset, `docs/subset.md`, and a checkable profile (9.463).** What: a list of rules with stable IDs (no
    recursion without `decreases`, loops with a bound the compiler proves, `!noalloc !nopanic` on the marked functions,
    no float equality, no `!unsafe`, a closed list of library modules); one switch that fails the build on any rule.
    Why: coding-rule evidence is asked for by every standard in section 2 and is the first thing an assessor reads.
    Cost: 4 to 6 weeks. Risk: low; the checks exist. Test: a negative test per rule, a positive program that passes.
    Mistake if: the profile is wider than what the checker can enforce, or it is written without the maintainer's own
    decision on reference counting on non-`!noalloc` paths (stated as a policy, not hidden).
-2. **Requirements traceability as a plain file (9.455).** What: a TOML file that maps requirement IDs to functions and
+2. **Requirements traceability as a plain file (9.465).** What: a TOML file that maps requirement IDs to functions and
    tests, a checker for orphans in both directions, a JSON and CSV export. No new syntax in the first stage.
    Cost: 3 to 4 weeks. Risk: low. Test: one worked example (a small class B style module) with zero manual
    reconciliation. Mistake if: it invents a closed format; export something a requirements tool can read.
-3. **Tool qualification evidence folder and known-problems register (9.458).** What: the folder layout, a register in a
+3. **Tool qualification evidence folder and known-problems register (9.468).** What: the folder layout, a register in a
    machine-readable file filled from the Log (affected versions, flags, workaround), a configuration index per release,
    a bootstrap determinism gate if one does not exist. Cost: 2 to 3 weeks. Risk: low. Test: the register is generated
    and a release produces the index. Mistake if: it is an informal issue list with no severity.
-4. **Stack-bound report from the backend (9.456).** What: per-function frame size and a call-graph bound for non-recursive
+4. **Stack-bound report from the backend (9.466).** What: per-function frame size and a call-graph bound for non-recursive
    code on the three native architectures. Cost: 3 to 5 weeks. Risk: medium (frames change under the optimizer and the
    register allocator; the report must be computed from the final code). Test: a measured high-water mark on real runs
    never exceeds the bound, and the bound is within a stated ratio. Mistake if: it is built before the target with a few
    KiB of RAM exists and answers a question nobody asks; keep it small.
-5. **Condition coverage (MC/DC) on top of 7.20 (9.454).** What: per decision, which conditions were shown to
+5. **Condition coverage (MC/DC) on top of 7.20 (9.464).** What: per decision, which conditions were shown to
    independently change the outcome, masking MC/DC, a JSON report, and a stated relation to the released code (the
    instrumentation is a test build option and changes no release bytes). Cost: 5 to 8 weeks. Risk: medium (short-circuit
    forms and the SIR lowering must keep the source condition identity). Test: a truth-table oracle for compound
    decisions and a mutant that breaks one pair. Mistake if: it is source-only and the claim reaches object code.
-6. **Written semantics of the subset in prose (9.457).** What: numbered rules for the subset only, each cited by tests,
+6. **Written semantics of the subset in prose (9.467).** What: numbered rules for the subset only, each cited by tests,
    linked to the reference evaluator of 9.27 when that exists. Cost: 6 to 10 weeks. Risk: medium (prose drifts; a CI
    check on citations stops that). Test: every rule ID is cited by at least one test and every test of the subset cites
    a rule. Mistake if: it tries to cover the whole language or the experimental surfaces.
@@ -254,7 +263,7 @@ notified body or an assessor and the manufacturer's own risk file; the language 
 - The standards texts. Priority: IEC 62304 (Edition 1.1), IEC 61508-3 and -4, ISO 26262-6 and -8, then EN 50716, then
   DO-178C and DO-330. Until then a clause number is not cited in any Siqod document.
 - A decision on reference counting for non-`!noalloc` code under the profile (policy, written in `docs/subset.md`).
-- A vendor evaluation licence for a stack and WCET tool, when item 9.456 is done.
+- A vendor evaluation licence for a stack and WCET tool, when item 9.466 is done.
 - Deep-research follow-ups worth running (each a narrow question): (a) what an IEC 62304 class B assessor accepted as
   compiler evidence in a real Rust or Ada project; (b) the Ferrocene qualification report, read in full, as a template for
   our evidence folder; (c) assessor treatment of agent-written code and the human-review boundary (the report's open
