@@ -864,6 +864,30 @@ seen.push(i)
 }
 order=seen
 }
+if d.ok and d.without_rowid and d.pk_names.len()==1 and not d.pk_desc{
+// A single PRIMARY KEY column of type INTEGER is the rowid alias for SQLite while the CREATE text is read, and the key of a table WITHOUT ROWID is made only at the end: it takes the
+// last number of the automatic indexes (`t(a INTEGER PRIMARY KEY, u UNIQUE) WITHOUT ROWID` has `sqlite_autoindex_t_1` for `u`).
+let i=sqlite.column_index(d.columns,d.pk_names[0])
+if i>=0 and d.columns[i].decl_type.upper()=="INTEGER"{
+var rest:List[List[Str]]=[]
+var rest_d:List[Bool]=[]
+var at=-1
+for k in 0..uniques.len(){
+if at<0 and uniques[k].len()==1 and uniques[k]==d.pk_names{
+at=k
+}else{
+rest.push(uniques[k])
+rest_d.push(udesc[k])
+}
+}
+if at>=0{
+rest.push(uniques[at])
+rest_d.push(udesc[at])
+uniques=rest
+udesc=rest_d
+}
+}
+}
 if d.ok and rowid_col>=0{
 // An INTEGER PRIMARY KEY makes no automatic index.
 var rest:List[List[Str]]=[]
@@ -3845,84 +3869,8 @@ level-=1
 ok(())
 }
 }
-impl sqlite.Pager{
-// The table `table` with everything the writer must keep in step with it, or why it cannot be written: its indexes (each of them is maintained or the table is refused), the key of a
-// table WITHOUT ROWID. A table is refused when it is virtual or not understood, has a trigger, a CHECK, a foreign key, a generated column, AUTOINCREMENT, an ON CONFLICT clause, a STRICT
-// type, a partial or expression index, an index with a collation the writer does not know (BINARY, NOCASE and RTRIM are), or a DESC key in a constraint.
-fn wplan(mut self,table:Str)->Res[sqlite.WPlan,sqlite.Err]!fs{
-let db=self.schema()?
-let t=db.lookup_table(table)?
-if t.is_virtual or not t.parsed{
-return err(sqlite.Err.Unsupported("`{table}` is virtual or not understood: it cannot be written"))
-}
-let why=sqlite.w_refusal(t.sql)
-if why!=""{
-return err(sqlite.Err.Unsupported("`{table}` has {why}: the writer would not run what SQLite runs"))
-}
-for c in t.columns{
-if c.hidden!=0{
-return err(sqlite.Err.Unsupported("`{table}` has a generated column"))
-}
-if not sqlite.w_coll_ok(c.collation){
-return err(sqlite.Err.Unsupported("`{table}` has the collation {c.collation} on `{c.name}`: only BINARY, NOCASE and RTRIM are written"))
-}
-}
-// a foreign key of another table that names this one: deleting or changing a row here is what SQLite checks there
-for en in db.schema{
-if en.kind!="table"or en.name.lower()==t.name.lower(){
-continue
-}
-let tk=sqlite.tokens(en.sql)
-for i in 0..tk.len(){
-if sqlite.is_word(tk,i,"REFERENCES")and i+1<tk.len()and tk[i+1].text.lower()==t.name.lower(){
-return err(sqlite.Err.Unsupported("`{table}` is named by a foreign key of `{en.name}`: the writer would not run the check"))
-}
-}
-}
-if t.pk_desc and not t.without_rowid{
-// (`PRIMARY KEY(x DESC)` on an INTEGER column is the rowid for SQLite, `x INTEGER PRIMARY KEY DESC` is an index: the reader tells them apart less well than the writer must)
-return err(sqlite.Err.Unsupported("`{table}` has a DESC key in its PRIMARY KEY"))
-}
-var npk=0
-var tkc=sqlite.KeyCmp{coll:[],desc:[]}
-if t.without_rowid{
-for c in t.columns{
-if c.pk>0{
-npk+=1
-}
-}
-if npk==0 or t.order.len()!=t.columns.len(){
-return err(sqlite.Err.Unsupported("`{table}` is WITHOUT ROWID and its key is not understood"))
-}
-if t.pk_desc{
-return err(sqlite.Err.Unsupported("`{table}` has a DESC key in its PRIMARY KEY"))
-}
-var colls:List[Str]=[]
-var descs:List[Bool]=[]
-for j in 0..npk{
-colls.push(t.columns[t.order[j]].collation)
-descs.push(false)
-}
-tkc=sqlite.KeyCmp{coll:colls,desc:descs}
-}
-for j in 0..t.uniques.len(){
-for q in j+1..t.uniques.len(){
-if t.uniques[j]==t.uniques[q]{
-return err(sqlite.Err.Unsupported("`{table}` repeats a constraint on the same columns: SQLite leaves one index out and the writer does not follow it"))
-}
-}
-}
-var ixs:List[sqlite.IxSpec]=[]
-for en in db.schema{
-if en.table.lower()!=t.name.lower(){
-continue
-}
-if en.kind=="trigger"{
-return err(sqlite.Err.Unsupported("`{table}` has a trigger (`{en.name}`): the writer would not run it"))
-}
-if en.kind!="index"{
-continue
-}
+// The index `en` of the table `t` as the writer keeps it, or why it cannot (`table` is the name the caller gave, for the messages; `npk` the number of key columns of a table WITHOUT ROWID).
+fn w_spec(table:Str,db:sqlite.Db,t:sqlite.Table,npk:Int,en:sqlite.Entry)->Res[sqlite.IxSpec,sqlite.Err]{
 var names:List[Str]=[]
 var colls:List[Str]=[]
 var descs:List[Bool]=[]
@@ -4006,7 +3954,87 @@ tail.push(-1)
 kc_coll.push("")
 kc_desc.push(false)
 }
-ixs.push(sqlite.IxSpec{name:en.name,root:en.root,unique:unique,kcols:kcols,nkey:kcols.len(),kc:sqlite.KeyCmp{coll:kc_coll,desc:kc_desc},tail:tail,what:what.join(", ")})
+ok(sqlite.IxSpec{name:en.name,root:en.root,unique:unique,kcols:kcols,nkey:kcols.len(),kc:sqlite.KeyCmp{coll:kc_coll,desc:kc_desc},tail:tail,what:what.join(", ")})
+}
+impl sqlite.Pager{
+// The table `table` with everything the writer must keep in step with it, or why it cannot be written: its indexes (each of them is maintained or the table is refused), the key of a
+// table WITHOUT ROWID. A table is refused when it is virtual or not understood, has a trigger, a CHECK, a foreign key, a generated column, AUTOINCREMENT, an ON CONFLICT clause, a STRICT
+// type, a partial or expression index, an index with a collation the writer does not know (BINARY, NOCASE and RTRIM are), or a DESC key in a constraint.
+fn wplan(mut self,table:Str)->Res[sqlite.WPlan,sqlite.Err]!fs{
+let db=self.schema()?
+let t=db.lookup_table(table)?
+if t.is_virtual or not t.parsed{
+return err(sqlite.Err.Unsupported("`{table}` is virtual or not understood: it cannot be written"))
+}
+let why=sqlite.w_refusal(t.sql)
+if why!=""{
+return err(sqlite.Err.Unsupported("`{table}` has {why}: the writer would not run what SQLite runs"))
+}
+for c in t.columns{
+if c.hidden!=0{
+return err(sqlite.Err.Unsupported("`{table}` has a generated column"))
+}
+if not sqlite.w_coll_ok(c.collation){
+return err(sqlite.Err.Unsupported("`{table}` has the collation {c.collation} on `{c.name}`: only BINARY, NOCASE and RTRIM are written"))
+}
+}
+// a foreign key of another table that names this one: deleting or changing a row here is what SQLite checks there
+for en in db.schema{
+if en.kind!="table"or en.name.lower()==t.name.lower(){
+continue
+}
+let tk=sqlite.tokens(en.sql)
+for i in 0..tk.len(){
+if sqlite.is_word(tk,i,"REFERENCES")and i+1<tk.len()and tk[i+1].text.lower()==t.name.lower(){
+return err(sqlite.Err.Unsupported("`{table}` is named by a foreign key of `{en.name}`: the writer would not run the check"))
+}
+}
+}
+if t.pk_desc and not t.without_rowid{
+// (`PRIMARY KEY(x DESC)` on an INTEGER column is the rowid for SQLite, `x INTEGER PRIMARY KEY DESC` is an index: the reader tells them apart less well than the writer must)
+return err(sqlite.Err.Unsupported("`{table}` has a DESC key in its PRIMARY KEY"))
+}
+var npk=0
+var tkc=sqlite.KeyCmp{coll:[],desc:[]}
+if t.without_rowid{
+for c in t.columns{
+if c.pk>0{
+npk+=1
+}
+}
+if npk==0 or t.order.len()!=t.columns.len(){
+return err(sqlite.Err.Unsupported("`{table}` is WITHOUT ROWID and its key is not understood"))
+}
+if t.pk_desc{
+return err(sqlite.Err.Unsupported("`{table}` has a DESC key in its PRIMARY KEY"))
+}
+var colls:List[Str]=[]
+var descs:List[Bool]=[]
+for j in 0..npk{
+colls.push(t.columns[t.order[j]].collation)
+descs.push(false)
+}
+tkc=sqlite.KeyCmp{coll:colls,desc:descs}
+}
+for j in 0..t.uniques.len(){
+for q in j+1..t.uniques.len(){
+if t.uniques[j]==t.uniques[q]{
+return err(sqlite.Err.Unsupported("`{table}` repeats a constraint on the same columns: SQLite leaves one index out and the writer does not follow it"))
+}
+}
+}
+var ixs:List[sqlite.IxSpec]=[]
+for en in db.schema{
+if en.table.lower()!=t.name.lower(){
+continue
+}
+if en.kind=="trigger"{
+return err(sqlite.Err.Unsupported("`{table}` has a trigger (`{en.name}`): the writer would not run it"))
+}
+if en.kind!="index"{
+continue
+}
+ixs.push(sqlite.w_spec(table,db,t,npk,en)?)
 }
 // every constraint has its automatic index (the key of a table WITHOUT ROWID has none): else a rule would go unkept
 var autos=0
@@ -4038,6 +4066,23 @@ match row[i]{
 Null=>{}
 Int(n)=>{
 rid=some(n)
+}
+Text(_)=>{
+// (text that reads as an integer is one, as for SQLite)
+match sqlite.apply_affinity(row[i],"INTEGER"){
+Int(n)=>{
+rid=some(n)
+}
+_=>return err(sqlite.Err.BadArgument("the INTEGER PRIMARY KEY of `{t.name}` must be an integer or NULL"))
+}
+}
+Real(x)=>{
+match sqlite.apply_affinity(row[i],"INTEGER"){
+Int(n)=>{
+rid=some(n)
+}
+_=>return err(sqlite.Err.BadArgument("the INTEGER PRIMARY KEY of `{t.name}` must be an integer or NULL ({x})"))
+}
 }
 _=>return err(sqlite.Err.BadArgument("the INTEGER PRIMARY KEY of `{t.name}` must be an integer or NULL"))
 }
@@ -4368,6 +4413,7 @@ var p=self
 p.wmut=n
 p
 }
+// Faults 20 to 25 are of the DDL: 20: the schema cookie is not changed. 21: DROP TABLE leaves the index trees (their pages are lost). 22: CREATE TABLE writes no row for the automatic indexes. 23: CREATE INDEX over rows writes no entries. 24: a UNIQUE index is built without the check. 25: the text kept in `sqlite_schema` is the text as given.
 /// For the tests: count the reads of each page (`reads_of`).
 pub fn with_read_log(self,on:Bool)->sqlite.Pager{
 var p=self
@@ -4471,6 +4517,1562 @@ id=1
 self.wflush(mut wx)?
 ok(id)
 }
+}
+// ====================================================================================================
+// DDL (9.239): `create` makes a database file, `create_table`, `create_index`, `drop_table`, `drop_index` and `ddl` change `sqlite_schema` as SQLite does (a root page for the table and for
+// each automatic index, the rows of `sqlite_schema`, the schema cookie at offset 40 plus one). The text is read by a tokenizer and a grammar of the writer's own (a statement that SQLite
+// would refuse, or that the writer cannot judge, never reaches the file: SQLite parses every CREATE text of a file again when it opens it), and everything the call changes is built in the
+// `Wx` of the call and given to the pager at the end, so a refused call changes not a byte.
+// ====================================================================================================
+// A statement as the writer read it: 1 CREATE TABLE, 2 CREATE INDEX, 3 DROP TABLE, 4 DROP INDEX; IF NOT EXISTS or IF EXISTS; the name (without its quotes) and the token it is; the tokens
+// (the closing `;` removed).
+struct DStmt{
+op:Int
+ine:Bool
+unique:Bool
+name:Str
+at:Int
+toks:List[sqlite.Tok]
+// Where the text of the statement ends for the schema: the `;` that ends it, else the end of the text (SQLite keeps what is between the last token and there for an index and for a table with options).
+end:Int
+}
+// What the grammar of a CREATE TABLE found out beyond what `make_table` knows.
+struct DTab{
+autoinc:Bool
+}
+// One key of CREATE INDEX: the column (empty for an expression), the collation, DESC, and the tokens of the expression.
+struct DKey{
+col:Str
+coll:Str
+desc:Bool
+a:Int
+b:Int
+}
+struct DIdx{
+tname:Str
+keys:List[sqlite.DKey]
+wa:Int
+}
+// Rows collected by a walk of a tree: (rowid, payload) for a table, (0, payload) for an index.
+struct DAcc{
+rows:List[(Int,Bytes)]
+}
+// The words SQLite does not take as a name without quotes (those of its keyword list that are not fallback identifiers; found with the SQLite that is installed, for a table, an index, a column).
+fn d_reserved(w:Str)->Bool{
+" ADD ALL ALTER AND AS AUTOINCREMENT BETWEEN CASE CHECK COLLATE COMMIT CONSTRAINT CREATE DEFAULT DEFERRABLE DELETE DISTINCT DROP ELSE ESCAPE EXCEPT EXISTS FOREIGN FROM GROUP HAVING IF IN INDEX INSERT INTERSECT INTO IS ISNULL JOIN LIMIT NOT NOTHING NOTNULL NULL ON OR ORDER PRIMARY REFERENCES RETURNING SELECT SET TABLE THEN TO TRANSACTION UNION UNIQUE UPDATE USING VALUES WHEN WHERE ".contains(" {w} ")
+}
+// The words that cannot be a word of a type name.
+fn d_type_reserved(w:Str)->Bool{
+" ADD ALL ALTER AND AS AUTOINCREMENT BETWEEN CASE CHECK COLLATE COMMIT CONSTRAINT CREATE CROSS DEFAULT DELETE DISTINCT DROP ELSE ESCAPE EXCEPT EXISTS FOREIGN FROM FULL GROUP HAVING IN INDEX INDEXED INNER INSERT INTERSECT INTO IS ISNULL JOIN LEFT LIMIT NATURAL NOT NOTHING NOTNULL ON OR ORDER OUTER PRIMARY REFERENCES RETURNING RIGHT SELECT SET TABLE THEN TO TRANSACTION UNION UPDATE USING VALUES WHEN WHERE ".contains(" {w} ")
+}
+fn d_expr_word(w:Str)->Bool{
+" AND OR NOT IS NULL TRUE FALSE LIKE GLOB BETWEEN IN CASE WHEN THEN ELSE END ISNULL NOTNULL ESCAPE ".contains(" {w} ")
+}
+fn d_w(t:List[sqlite.Tok],i:Int)->Str{
+if i>=0 and i<t.len()and t[i].kind==0{
+t[i].text.upper()
+}else{
+""
+}
+}
+fn d_p(t:List[sqlite.Tok],i:Int,p:Str)->Bool{
+sqlite.is_punct(t,i,p)
+}
+fn d_near(t:List[sqlite.Tok],i:Int)->sqlite.Err{
+if i<0 or i>=t.len(){
+sqlite.Err.Sql("incomplete input")
+}else{
+sqlite.Err.Sql("near \"{t[i].text}\": syntax error")
+}
+}
+// Whether token `i` is a name that can stand without quotes or in quotes.
+fn d_name_ok(t:List[sqlite.Tok],i:Int)->Bool{
+if i<0 or i>=t.len(){
+return false
+}
+if t[i].kind==1{
+return t[i].text!=""
+}
+t[i].kind==0 and not sqlite.d_reserved(t[i].text.upper())
+}
+// Up to ten bytes of `s` from `i`, cut before a byte that continues a character.
+fn d_preview(s:Str,i:Int)->Str{
+let n=s.byte_len()
+var e=sqlite.imin(n,i+10)
+while e<n and e>i+1 and s.byte_at(e)>=128 and s.byte_at(e)<192{
+e-=1
+}
+s.byte_slice(i,e)
+}
+// Whether the error is one SQLite finds by reading the text (before it looks at any table).
+fn d_syntax(e:sqlite.Err)->Bool{
+match e{
+Sql(s)=>s.contains("syntax error")or s.contains("incomplete input")or s.contains("unrecognized token")or s.contains("unterminated")or s.contains("only one statement")
+_=>false
+}
+}
+fn d_digit(b:Int)->Bool{
+b>=48 and b<=57
+}
+// Whether a number token is a number SQLite reads: decimal digits with an optional point and exponent, or 0x and hexadecimal digits.
+fn d_num_ok(s:Str)->Bool{
+let n=s.byte_len()
+if n>2 and s.byte_at(0)==48 and(s.byte_at(1)==120 or s.byte_at(1)==88){
+for i in 2..n{
+let c=s.byte_at(i)
+if not(sqlite.d_digit(c)or(c>=97 and c<=102)or(c>=65 and c<=70)){
+return false
+}
+}
+return true
+}
+var i=0
+var digits=0
+while i<n and sqlite.d_digit(s.byte_at(i)){
+i+=1
+digits+=1
+}
+if i<n and s.byte_at(i)==46{
+i+=1
+while i<n and sqlite.d_digit(s.byte_at(i)){
+i+=1
+digits+=1
+}
+}
+if digits==0{
+return false
+}
+if i<n and(s.byte_at(i)==101 or s.byte_at(i)==69){
+i+=1
+if i<n and(s.byte_at(i)==43 or s.byte_at(i)==45){
+i+=1
+}
+var e=0
+while i<n and sqlite.d_digit(s.byte_at(i)){
+i+=1
+e+=1
+}
+if e==0{
+return false
+}
+}
+i==n
+}
+// The tokens of a statement (quotes closed, every character known, one `;` at the end at most, which is removed).
+fn d_tokens(s:Str)->Res[(List[sqlite.Tok],Int),sqlite.Err]{
+let n=s.byte_len()
+var out:List[sqlite.Tok]=[]
+var i=0
+while i<n{
+let b=s.byte_at(i)
+if b==32 or b==9 or b==10 or b==13 or b==12{
+i+=1
+continue
+}
+if b==45 and i+1<n and s.byte_at(i+1)==45{
+while i<n and s.byte_at(i)!=10{
+i+=1
+}
+continue
+}
+if b==47 and i+1<n and s.byte_at(i+1)==42{
+var j=i+2
+var closed=false
+while j+1<n{
+if s.byte_at(j)==42 and s.byte_at(j+1)==47{
+closed=true
+break
+}
+j+=1
+}
+if not closed{
+return err(sqlite.Err.Sql("unterminated comment"))
+}
+i=j+2
+continue
+}
+if b==34 or b==96 or b==39 or b==91{
+let q=if b==91{93}else{b}
+var j=i+1
+var closed=false
+while j<n{
+if s.byte_at(j)==q{
+if q!=93 and j+1<n and s.byte_at(j+1)==q{
+j+=2
+continue
+}
+closed=true
+break
+}
+j+=1
+}
+if not closed{
+return err(sqlite.Err.Sql("unrecognized token: \"{sqlite.d_preview(s,i)}\""))
+}
+var text=s.byte_slice(i+1,j)
+if q==34{
+text=text.replace("\"\"","\"")
+}else if q==96{
+text=text.replace("``","`")
+}else if q==39{
+text=text.replace("''","'")
+}
+out.push(sqlite.Tok{kind:if b==39{2}else{1},text:text,start:i,end:j+1})
+i=j+1
+continue
+}
+if(b==120 or b==88)and i+1<n and s.byte_at(i+1)==39{
+// a blob literal x'41'
+var j=i+2
+while j<n and s.byte_at(j)!=39{
+let c=s.byte_at(j)
+if not(sqlite.d_digit(c)or(c>=97 and c<=102)or(c>=65 and c<=70)){
+return err(sqlite.Err.Sql("unrecognized token: \"{sqlite.d_preview(s,i)}\""))
+}
+j+=1
+}
+if j>=n or(j-i-2)%2!=0{
+return err(sqlite.Err.Sql("unrecognized token: \"{sqlite.d_preview(s,i)}\""))
+}
+out.push(sqlite.Tok{kind:3,text:s.byte_slice(i,j+1),start:i,end:j+1})
+i=j+1
+continue
+}
+if(b>=65 and b<=90)or(b>=97 and b<=122)or b==95 or b>=128{
+var j=i+1
+while j<n and sqlite.is_word_byte(s.byte_at(j)){
+j+=1
+}
+out.push(sqlite.Tok{kind:0,text:s.byte_slice(i,j),start:i,end:j})
+i=j
+continue
+}
+if sqlite.d_digit(b)or(b==46 and i+1<n and sqlite.d_digit(s.byte_at(i+1))){
+var j=i+1
+let hex=b==48 and j<n and(s.byte_at(j)==120 or s.byte_at(j)==88)
+while j<n{
+let c=s.byte_at(j)
+if sqlite.is_word_byte(c)or c==46{
+j+=1
+}else if(c==43 or c==45)and not hex and(s.byte_at(j-1)==101 or s.byte_at(j-1)==69){
+j+=1
+}else{
+break
+}
+}
+let num=s.byte_slice(i,j)
+if not sqlite.d_num_ok(num){
+return err(sqlite.Err.Sql("unrecognized token: \"{num}\""))
+}
+out.push(sqlite.Tok{kind:3,text:num,start:i,end:j})
+i=j
+continue
+}
+if"(),;.+-*/%<>=!|&~".contains(s.byte_slice(i,i+1)){
+out.push(sqlite.Tok{kind:4,text:s.byte_slice(i,i+1),start:i,end:i+1})
+i+=1
+continue
+}
+return err(sqlite.Err.Sql("unrecognized token: \"{sqlite.d_preview(s,i)}\""))
+}
+var end=n
+if not out.is_empty()and sqlite.is_punct(out,out.len()-1,";"){
+end=out[out.len()-1].start
+out.remove(out.len()-1)
+}
+for tk in out{
+if tk.kind==4 and tk.text==";"{
+return err(sqlite.Err.Sql("only one statement at a time"))
+}
+}
+ok((out,end))
+}
+// `[main.]name` at `k`: the token of the name, or an error (another database is refused, TEMP and its tables live in no file).
+fn d_qname(t:List[sqlite.Tok],k:Int)->Res[Int,sqlite.Err]{
+if sqlite.is_punct(t,k+1,"."){
+if k>=t.len()or(t[k].kind!=0 and t[k].kind!=1){
+return err(sqlite.d_near(t,k))
+}
+let dn=t[k].text.lower()
+if dn=="temp"or dn=="temporary"{
+return err(sqlite.Err.Unsupported("a TEMP object lives in no file"))
+}
+if dn!="main"{
+return err(sqlite.Err.Sql("unknown database {t[k].text}"))
+}
+if not sqlite.d_name_ok(t,k+2){
+return err(sqlite.d_near(t,k+2))
+}
+return ok(k+2)
+}
+if not sqlite.d_name_ok(t,k){
+return err(sqlite.d_near(t,k))
+}
+ok(k)
+}
+// Reads the head of a statement: CREATE TABLE, CREATE [UNIQUE] INDEX, DROP TABLE, DROP INDEX. ALTER, VACUUM, views, triggers, virtual tables and TEMP objects are `Unsupported`; the rest of a
+// CREATE is read by `d_table` and `d_index`.
+fn d_head(text:Str)->Res[sqlite.DStmt,sqlite.Err]{
+// (what the writer does not make is said before the text is read in full: a trigger has `;` inside)
+let t0=sqlite.tokens(text)
+if sqlite.is_word(t0,0,"CREATE")and(sqlite.is_word(t0,1,"TRIGGER")or sqlite.is_word(t0,1,"VIEW")or(sqlite.is_word(t0,1,"TEMP")and(sqlite.is_word(t0,2,"TRIGGER")or sqlite.is_word(t0,2,"VIEW")))){
+return err(sqlite.Err.Unsupported("the writer does not make views or triggers (their text is not checked)"))
+}
+let(t,tend)=sqlite.d_tokens(text)?
+if t.is_empty(){
+return err(sqlite.Err.Sql("no statement"))
+}
+let w=sqlite.d_w(t,0)
+if w=="ALTER"{
+return err(sqlite.Err.Unsupported("ALTER TABLE: the writer makes and drops tables and indexes (make the table again)"))
+}
+if w=="VACUUM"{
+return err(sqlite.Err.Unsupported("VACUUM: the writer does not copy a database"))
+}
+var k=1
+var op=0
+var unique=false
+var ine=false
+if w=="CREATE"{
+let w1=sqlite.d_w(t,1)
+if w1=="TEMP"or w1=="TEMPORARY"{
+return err(sqlite.Err.Unsupported("a TEMP object lives in no file"))
+}
+if w1=="VIRTUAL"{
+return err(sqlite.Err.Unsupported("a virtual table needs its module: the writer makes ordinary tables"))
+}
+if w1=="VIEW"or w1=="TRIGGER"{
+return err(sqlite.Err.Unsupported("the writer does not make views or triggers (their text is not checked)"))
+}
+if w1=="TABLE"{
+op=1
+k=2
+}else if w1=="INDEX"{
+op=2
+k=2
+}else if w1=="UNIQUE"and sqlite.d_w(t,2)=="INDEX"{
+op=2
+unique=true
+k=3
+}else{
+return err(sqlite.d_near(t,1))
+}
+if sqlite.d_w(t,k)=="IF"{
+if sqlite.d_w(t,k+1)=="NOT"and sqlite.d_w(t,k+2)=="EXISTS"{
+ine=true
+k+=3
+}else{
+return err(sqlite.d_near(t,k+1))
+}
+}
+}else if w=="DROP"{
+let w1=sqlite.d_w(t,1)
+if w1=="VIEW"or w1=="TRIGGER"{
+return err(sqlite.Err.Unsupported("the writer does not make views or triggers"))
+}
+if w1=="TABLE"{
+op=3
+}else if w1=="INDEX"{
+op=4
+}else{
+return err(sqlite.d_near(t,1))
+}
+k=2
+if sqlite.d_w(t,k)=="IF"{
+if sqlite.d_w(t,k+1)=="EXISTS"{
+ine=true
+k+=2
+}else{
+return err(sqlite.d_near(t,k+1))
+}
+}
+}else{
+if" PRAGMA INSERT UPDATE DELETE SELECT REPLACE REINDEX ANALYZE ATTACH DETACH BEGIN COMMIT END ROLLBACK SAVEPOINT RELEASE EXPLAIN WITH VALUES ".contains(" {w} "){
+return err(sqlite.Err.Unsupported("{w.lower()}: the writer runs CREATE TABLE, CREATE INDEX, DROP TABLE and DROP INDEX"))
+}
+return err(sqlite.d_near(t,0))
+}
+let at=sqlite.d_qname(t,k)?
+let name=t[at].text
+if op>=3 and at+1!=t.len(){
+return err(sqlite.d_near(t,at+1))
+}
+ok(sqlite.DStmt{op:op,ine:ine,unique:unique,name:name,at:at,toks:t,end:tend})
+}
+// An expression of a CHECK, a generated column, a default or an index in the tokens `a` to `b`: literals, columns of the table (`cols`, in lower case), operators, CASE, IN lists, LIKE and
+// BETWEEN. No function, no subquery, no name that is not a column (SQLite refuses some of what is written and reads the rest again whenever it opens the file: what the writer cannot judge is
+// `Unsupported`), and the text must be an expression the SQL parser of this module reads.
+fn d_expr(text:Str,t:List[sqlite.Tok],a:Int,b:Int,cols:List[Str])->Res[(),sqlite.Err]{
+if a>=b{
+return err(sqlite.d_near(t,a))
+}
+var depth=0
+for i in a..b{
+let tk=t[i]
+if tk.kind==3 or tk.kind==2{
+continue
+}
+if tk.kind==1 or tk.kind==0{
+let low=tk.text.lower()
+if tk.kind==0 and sqlite.d_expr_word(tk.text.upper()){
+continue
+}
+if tk.kind==0 and(low=="x")and i+1<b and t[i+1].kind==2 and t[i+1].start==tk.end{
+// a blob literal x'41'
+continue
+}
+if tk.kind==0 and sqlite.d_reserved(tk.text.upper())and not cols.contains(low)and tk.text.upper()!="SELECT"and tk.text.upper()!="WITH"and tk.text.upper()!="VALUES"{
+return err(sqlite.d_near(t,i))
+}
+if sqlite.d_p(t,i+1,"("){
+return err(sqlite.Err.Unsupported("a function call in an expression: the writer does not check functions"))
+}
+if cols.contains(low){
+continue
+}
+if low=="rowid"or low=="oid"or low=="_rowid_"{
+return err(sqlite.Err.Unsupported("the rowid in an expression is not checked"))
+}
+if tk.kind==1 and text.byte_at(tk.start)==34{
+return err(sqlite.Err.Unsupported("`{tk.text}` in double quotes names no column: SQLite would read it as a string"))
+}
+return err(sqlite.Err.NoColumn(tk.text))
+}
+if tk.text=="("{
+depth+=1
+}else if tk.text==")"{
+depth-=1
+if depth<0{
+return err(sqlite.d_near(t,i))
+}
+}else if tk.text=="."{
+return err(sqlite.Err.Unsupported("a qualified name in an expression"))
+}
+}
+if depth!=0{
+return err(sqlite.d_near(t,b))
+}
+sqlite.d_parse_expr(text,t,a,b)
+}
+// Whether the SQL parser of this module reads the tokens `a` to `b` as one expression.
+fn d_parse_expr(text:Str,t:List[sqlite.Tok],a:Int,b:Int)->Res[(),sqlite.Err]{
+let body=text.byte_slice(t[a].start,t[b-1].end)
+match sqlite.sql_parse("SELECT ({body})"){
+ok(_)=>ok(())
+err(_)=>err(sqlite.d_near(t,a))
+}
+}
+// The collation names SQLite has without being given any.
+fn d_coll_ok(w:Str)->Bool{
+w=="BINARY"or w=="NOCASE"or w=="RTRIM"
+}
+// Reads `ON CONFLICT x` at `k` (nothing: `k`), answers the position after it.
+fn d_onconf(t:List[sqlite.Tok],k:Int)->Res[Int,sqlite.Err]{
+if sqlite.d_w(t,k)!="ON"{
+return ok(k)
+}
+if sqlite.d_w(t,k+1)!="CONFLICT"{
+return err(sqlite.d_near(t,k+1))
+}
+let c=sqlite.d_w(t,k+2)
+if c=="ROLLBACK"or c=="ABORT"or c=="FAIL"or c=="IGNORE"or c=="REPLACE"{
+return ok(k+3)
+}
+err(sqlite.d_near(t,k+2))
+}
+// A REFERENCES clause at `k` (the word REFERENCES is at `k`) up to `b`: the position after it.
+fn d_fk(t:List[sqlite.Tok],k0:Int,b:Int,ncols:Int)->Res[Int,sqlite.Err]{
+var k=k0+1
+if not sqlite.d_name_ok(t,k)or k>=b{
+return err(sqlite.d_near(t,k))
+}
+k+=1
+if sqlite.d_p(t,k,"("){
+let close=sqlite.group_end(t,k)
+if close>=b{
+return err(sqlite.d_near(t,close))
+}
+var j=k+1
+while j<close{
+if not sqlite.d_name_ok(t,j){
+return err(sqlite.d_near(t,j))
+}
+j+=1
+if j<close{
+if not sqlite.d_p(t,j,","){
+return err(sqlite.d_near(t,j))
+}
+j+=1
+}
+}
+if close==k+1{
+return err(sqlite.d_near(t,close))
+}
+if sqlite.split_items(t,k,close).len()!=ncols{
+return err(sqlite.Err.Sql("number of columns in foreign key does not match the number of columns in the referenced table"))
+}
+k=close+1
+}
+while k<b{
+let w=sqlite.d_w(t,k)
+if w=="ON"and(sqlite.d_w(t,k+1)=="DELETE"or sqlite.d_w(t,k+1)=="UPDATE"){
+let a=sqlite.d_w(t,k+2)
+if(a=="SET"and(sqlite.d_w(t,k+3)=="NULL"or sqlite.d_w(t,k+3)=="DEFAULT"))or(a=="NO"and sqlite.d_w(t,k+3)=="ACTION"){
+k+=4
+}else if a=="CASCADE"or a=="RESTRICT"{
+k+=3
+}else{
+return err(sqlite.d_near(t,k+2))
+}
+}else if w=="MATCH"{
+if not sqlite.d_name_ok(t,k+1){
+return err(sqlite.d_near(t,k+1))
+}
+k+=2
+}else if w=="DEFERRABLE"or(w=="NOT"and sqlite.d_w(t,k+1)=="DEFERRABLE"){
+k+=if w=="NOT"{2}else{1}
+if sqlite.d_w(t,k)=="INITIALLY"{
+let i=sqlite.d_w(t,k+1)
+if i!="DEFERRED"and i!="IMMEDIATE"{
+return err(sqlite.d_near(t,k+1))
+}
+k+=2
+}
+}else{
+break
+}
+}
+ok(k)
+}
+// Whether `w` begins a constraint of a column (the type name stops before it).
+fn d_cons_start(t:List[sqlite.Tok],k:Int)->Bool{
+let w=sqlite.d_w(t,k)
+w=="CONSTRAINT"or w=="PRIMARY"or w=="NOT"or w=="NULL"or w=="UNIQUE"or w=="CHECK"or w=="DEFAULT"or w=="COLLATE"or w=="REFERENCES"or w=="AS"or(w=="GENERATED"and sqlite.d_w(t,k+1)=="ALWAYS")
+}
+// The key list of a table constraint at `open`: names of columns (`cols` in lower case), each with COLLATE, ASC or DESC; answers the position after `)` and whether a key is DESC.
+fn d_keylist(t:List[sqlite.Tok],open:Int,cols:List[Str])->Res[(Int,Bool,List[Str]),sqlite.Err]{
+let close=sqlite.group_end(t,open)
+if close>=t.len()or close==open+1{
+return err(sqlite.d_near(t,close))
+}
+var desc=false
+var pending:Opt[sqlite.Err]=none
+var names:List[Str]=[]
+for(a,b)in sqlite.split_items(t,open,close){
+if a>=b or not sqlite.d_name_ok(t,a){
+return err(sqlite.d_near(t,a))
+}
+var k=a+1
+if sqlite.d_w(t,k)=="COLLATE"{
+if not sqlite.d_name_ok(t,k+1)or not sqlite.d_coll_ok(t[k+1].text.upper()){
+return err(sqlite.Err.Sql("no such collation sequence: {if k+1<t.len(){t[k+1].text}else{""}}"))
+}
+k+=2
+}
+if sqlite.d_w(t,k)=="ASC"{
+k+=1
+}else if sqlite.d_w(t,k)=="DESC"{
+desc=true
+k+=1
+}
+if k!=b{
+return err(sqlite.d_near(t,k))
+}
+if not cols.contains(t[a].text.lower()){
+pending=some(sqlite.Err.NoColumn(t[a].text))
+}
+names.push(t[a].text.lower())
+}
+if close-1>open and sqlite.d_p(t,close-1,","){
+return err(sqlite.d_near(t,close-1))
+}
+match pending{
+some(e)=>return err(e)
+none=>{}
+}
+ok((close+1,desc,names))
+}
+// The grammar of CREATE TABLE after the name (`text` is the statement): the columns with their constraints, the table constraints, WITHOUT ROWID and STRICT, and the rules SQLite checks when
+// it makes the table. Anything it cannot judge (a function in an expression) is `Unsupported`.
+fn d_table(st:sqlite.DStmt,text:Str)->Res[sqlite.DTab,sqlite.Err]{
+let t=st.toks
+var k=st.at+1
+if sqlite.d_w(t,k)=="AS"and(sqlite.d_w(t,k+1)=="SELECT"or sqlite.d_w(t,k+1)=="WITH"or sqlite.d_w(t,k+1)=="VALUES"){
+return err(sqlite.Err.Unsupported("CREATE TABLE ... AS SELECT"))
+}
+if not sqlite.d_p(t,k,"("){
+return err(sqlite.d_near(t,k))
+}
+let open=k
+let close=sqlite.group_end(t,open)
+if close>=t.len(){
+return err(sqlite.d_near(t,close))
+}
+if close==open+1 or sqlite.d_p(t,close-1,","){
+return err(sqlite.d_near(t,if close==open+1{close}else{close-1}))
+}
+let items=sqlite.split_items(t,open,close)
+// the names of the columns first (a CHECK may name a column that comes after it)
+var cols:List[Str]=[]
+var in_cons=false
+for(a,b)in items{
+if a>=b{
+return err(sqlite.d_near(t,a))
+}
+let w=sqlite.d_w(t,a)
+if w=="CONSTRAINT"or w=="PRIMARY"or w=="UNIQUE"or w=="CHECK"or w=="FOREIGN"{
+in_cons=true
+continue
+}
+// (a name in single quotes is a column name too, an old habit SQLite keeps)
+if in_cons or not(sqlite.d_name_ok(t,a)or(a<t.len()and t[a].kind==2 and t[a].text!="")){
+return err(sqlite.d_near(t,a))
+}
+if cols.contains(t[a].text.lower()){
+return err(sqlite.Err.Sql("duplicate column name: {t[a].text}"))
+}
+cols.push(t[a].text.lower())
+}
+if cols.is_empty(){
+return err(sqlite.d_near(t,open+1))
+}
+if cols.len()>2000{
+return err(sqlite.Err.Sql("too many columns on {st.name}"))
+}
+// the options after the closing parenthesis
+var without=false
+var strict=false
+k=close+1
+while k<t.len(){
+let w=sqlite.d_w(t,k)
+if w=="WITHOUT"and sqlite.d_w(t,k+1)=="ROWID"and not without{
+without=true
+k+=2
+}else if w=="STRICT"and not strict{
+strict=true
+k+=1
+}else{
+return err(sqlite.d_near(t,k))
+}
+if k<t.len(){
+if not sqlite.d_p(t,k,","){
+return err(sqlite.d_near(t,k))
+}
+k+=1
+if k>=t.len(){
+return err(sqlite.d_near(t,k))
+}
+}
+}
+var pks=0
+var autoinc=false
+var tpk_desc=false
+var tpk:List[Str]=[]
+var gens:List[Str]=[]
+var pkcols:List[Str]=[]
+for(a,b)in items{
+var q=a
+var is_cons=false
+// (table constraints may follow one another without a comma)
+while q<b{
+if sqlite.d_w(t,q)=="CONSTRAINT"{
+if not sqlite.d_name_ok(t,q+1){
+return err(sqlite.d_near(t,q+1))
+}
+q+=2
+is_cons=true
+continue
+}
+let w=sqlite.d_w(t,q)
+if not(w=="PRIMARY"or w=="UNIQUE"or w=="CHECK"or w=="FOREIGN"){
+if is_cons{
+return err(sqlite.d_near(t,q))
+}
+break
+}
+is_cons=true
+if w=="PRIMARY"or w=="UNIQUE"{
+if(w=="PRIMARY"and sqlite.d_w(t,q+1)!="KEY")or(w=="PRIMARY"and not sqlite.d_p(t,q+2,"("))or(w=="UNIQUE"and not sqlite.d_p(t,q+1,"(")){
+return err(sqlite.d_near(t,q+1))
+}
+let(nk,desc,names)=sqlite.d_keylist(t,if w=="PRIMARY"{q+2}else{q+1},cols)?
+q=sqlite.d_onconf(t,nk)?
+if w=="PRIMARY"{
+pks+=1
+tpk_desc=desc
+tpk=names
+for n in names{
+pkcols.push(n)
+}
+}
+}else if w=="CHECK"{
+if not sqlite.d_p(t,q+1,"(")or sqlite.group_end(t,q+1)>=b{
+return err(sqlite.d_near(t,q+1))
+}
+let e=sqlite.group_end(t,q+1)
+sqlite.d_expr(text,t,q+2,e,cols)?
+q=e+1
+}else{
+if sqlite.d_w(t,q+1)!="KEY"or not sqlite.d_p(t,q+2,"("){
+return err(sqlite.d_near(t,q+1))
+}
+let(nk,_d,fkn)=sqlite.d_keylist(t,q+2,cols)?
+if sqlite.d_w(t,nk)!="REFERENCES"{
+return err(sqlite.d_near(t,nk))
+}
+q=sqlite.d_fk(t,nk,b,fkn.len())?
+}
+}
+if is_cons{
+continue
+}
+// a column: name, type, constraints
+var j=a+1
+let ts=j
+while j<b and not sqlite.d_cons_start(t,j){
+if t[j].kind==4 and t[j].text=="("{
+break
+}
+if t[j].kind==0 and sqlite.d_type_reserved(t[j].text.upper()){
+return err(sqlite.d_near(t,j))
+}
+if t[j].kind>=3{
+return err(sqlite.d_near(t,j))
+}
+j+=1
+}
+let te=j
+if j<b and sqlite.d_p(t,j,"(")and te>ts{
+let ce=sqlite.group_end(t,j)
+if ce>=b{
+return err(sqlite.d_near(t,ce))
+}
+var m=j+1
+var nums=0
+while m<ce{
+if sqlite.d_p(t,m,"+")or sqlite.d_p(t,m,"-"){
+m+=1
+}
+if m>=ce or t[m].kind!=3{
+return err(sqlite.d_near(t,m))
+}
+nums+=1
+m+=1
+if m<ce{
+if not sqlite.d_p(t,m,","){
+return err(sqlite.d_near(t,m))
+}
+m+=1
+if m>=ce{
+return err(sqlite.d_near(t,m))
+}
+}
+}
+if nums==0 or nums>2{
+return err(sqlite.d_near(t,ce))
+}
+j=ce+1
+}
+let decl=if te>ts{text.byte_slice(t[ts].start,t[j-1].end)}else{""}
+let declu=decl.upper()
+if strict{
+if declu==""{
+return err(sqlite.Err.Sql("missing datatype for {st.name}.{t[a].text}"))
+}
+if declu!="INT"and declu!="INTEGER"and declu!="REAL"and declu!="TEXT"and declu!="BLOB"and declu!="ANY"{
+return err(sqlite.Err.Sql("unknown datatype for {st.name}.{t[a].text}: \"{decl}\""))
+}
+}
+var is_pk=false
+var pk_desc=false
+var gen=false
+var dflt=false
+while j<b{
+let c=sqlite.d_w(t,j)
+if c=="CONSTRAINT"{
+if not sqlite.d_name_ok(t,j+1){
+return err(sqlite.d_near(t,j+1))
+}
+j+=2
+}else if c=="PRIMARY"{
+if sqlite.d_w(t,j+1)!="KEY"{
+return err(sqlite.d_near(t,j+1))
+}
+j+=2
+if sqlite.d_w(t,j)=="ASC"{
+j+=1
+}else if sqlite.d_w(t,j)=="DESC"{
+pk_desc=true
+j+=1
+}
+j=sqlite.d_onconf(t,j)?
+if sqlite.d_w(t,j)=="AUTOINCREMENT"{
+autoinc=true
+if declu!="INTEGER"or pk_desc or without{
+return err(sqlite.Err.Sql("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY"))
+}
+j+=1
+}
+is_pk=true
+pks+=1
+pkcols.push(t[a].text.lower())
+}else if c=="NOT"{
+if sqlite.d_w(t,j+1)!="NULL"{
+return err(sqlite.d_near(t,j+1))
+}
+j=sqlite.d_onconf(t,j+2)?
+}else if c=="NULL"or c=="UNIQUE"{
+j=sqlite.d_onconf(t,j+1)?
+}else if c=="CHECK"{
+if not sqlite.d_p(t,j+1,"(")or sqlite.group_end(t,j+1)>=b{
+return err(sqlite.d_near(t,j+1))
+}
+let e=sqlite.group_end(t,j+1)
+sqlite.d_expr(text,t,j+2,e,cols)?
+j=e+1
+}else if c=="DEFAULT"{
+dflt=true
+j+=1
+if sqlite.d_p(t,j,"("){
+let e=sqlite.group_end(t,j)
+if e>=b{
+return err(sqlite.d_near(t,e))
+}
+sqlite.d_expr(text,t,j+1,e,[])?
+j=e+1
+}else{
+if sqlite.d_p(t,j,"+")or sqlite.d_p(t,j,"-"){
+j+=1
+if j>=b or t[j].kind!=3{
+return err(sqlite.d_near(t,j))
+}
+j+=1
+}else if j<b and(t[j].kind==3 or t[j].kind==2 or t[j].kind==1){
+j+=1
+}else if j<b and t[j].kind==0 and(t[j].text.upper()=="NULL"or t[j].text.upper()=="TRUE"or t[j].text.upper()=="FALSE"or t[j].text.upper()=="CURRENT_TIME"or t[j].text.upper()=="CURRENT_DATE"or t[j].text.upper()=="CURRENT_TIMESTAMP"){
+j+=1
+}else{
+return err(sqlite.d_near(t,j))
+}
+}
+}else if c=="COLLATE"{
+if not sqlite.d_name_ok(t,j+1){
+return err(sqlite.d_near(t,j+1))
+}
+if not sqlite.d_coll_ok(t[j+1].text.upper()){
+return err(sqlite.Err.Sql("no such collation sequence: {t[j+1].text}"))
+}
+j+=2
+}else if c=="REFERENCES"{
+j=sqlite.d_fk(t,j,b,1)?
+}else if c=="GENERATED"or c=="AS"{
+if c=="GENERATED"{
+if sqlite.d_w(t,j+1)!="ALWAYS"or sqlite.d_w(t,j+2)!="AS"{
+return err(sqlite.d_near(t,j+1))
+}
+j+=3
+}else{
+j+=1
+}
+if not sqlite.d_p(t,j,"(")or sqlite.group_end(t,j)>=b{
+return err(sqlite.d_near(t,j))
+}
+let e=sqlite.group_end(t,j)
+sqlite.d_expr(text,t,j+1,e,cols)?
+for m in j+1..e{
+if(t[m].kind==0 or t[m].kind==1)and gens.contains(t[m].text.lower()){
+return err(sqlite.Err.Unsupported("a generated column that reads another generated column"))
+}
+if(t[m].kind==0 or t[m].kind==1)and t[m].text.lower()==t[a].text.lower(){
+return err(sqlite.Err.Sql("generated column loop on {t[a].text}"))
+}
+}
+gen=true
+gens.push(t[a].text.lower())
+j=e+1
+if sqlite.d_w(t,j)=="STORED"or sqlite.d_w(t,j)=="VIRTUAL"{
+j+=1
+}
+}else{
+return err(sqlite.d_near(t,j))
+}
+}
+if gen and dflt{
+return err(sqlite.Err.Sql("generated columns cannot have a default value"))
+}
+if gen and is_pk{
+return err(sqlite.Err.Sql("generated columns cannot be part of the PRIMARY KEY"))
+}
+}
+if pks>1{
+return err(sqlite.Err.Sql("table \"{st.name}\" has more than one primary key"))
+}
+if without and pks==0{
+return err(sqlite.Err.Sql("PRIMARY KEY missing on table {st.name}"))
+}
+for g in gens{
+if pkcols.contains(g){
+return err(sqlite.Err.Sql("generated columns cannot be part of the PRIMARY KEY"))
+}
+}
+if gens.len()==cols.len(){
+return err(sqlite.Err.Sql("must have at least one non-generated column"))
+}
+if tpk_desc and not without{
+return err(sqlite.Err.Unsupported("a DESC key in the PRIMARY KEY of a table with a rowid: SQLite makes some of these the rowid, which the writer cannot tell"))
+}
+let _n=tpk.len()
+ok(sqlite.DTab{autoinc:autoinc})
+}
+// The grammar of CREATE INDEX after the name: ON table (keys) [WHERE expression]. The keys are checked against the table by the caller.
+fn d_index(st:sqlite.DStmt,text:Str)->Res[sqlite.DIdx,sqlite.Err]{
+let t=st.toks
+var k=st.at+1
+if sqlite.d_w(t,k)!="ON"{
+return err(sqlite.d_near(t,k))
+}
+k+=1
+let tat=sqlite.d_qname(t,k)?
+k=tat+1
+if not sqlite.d_p(t,k,"("){
+return err(sqlite.d_near(t,k))
+}
+let open=k
+let close=sqlite.group_end(t,open)
+if close>=t.len()or close==open+1 or sqlite.d_p(t,close-1,","){
+return err(sqlite.d_near(t,if close>=t.len(){close}else{close-1}))
+}
+var keys:List[sqlite.DKey]=[]
+for(a,b)in sqlite.split_items(t,open,close){
+if a>=b{
+return err(sqlite.d_near(t,a))
+}
+var e=b
+var desc=false
+var coll=""
+if sqlite.d_w(t,e-1)=="ASC"or sqlite.d_w(t,e-1)=="DESC"{
+desc=sqlite.d_w(t,e-1)=="DESC"
+e-=1
+}
+if e-2>=a and sqlite.d_w(t,e-2)=="COLLATE"{
+if not sqlite.d_name_ok(t,e-1){
+return err(sqlite.d_near(t,e-1))
+}
+coll=t[e-1].text.upper()
+if not sqlite.d_coll_ok(coll){
+return err(sqlite.Err.Sql("no such collation sequence: {t[e-1].text}"))
+}
+e-=2
+}
+if e<=a{
+return err(sqlite.d_near(t,a))
+}
+if e==a+1 and sqlite.d_name_ok(t,a){
+keys.push(sqlite.DKey{col:t[a].text,coll:coll,desc:desc,a:a,b:e})
+}else{
+if e==a+1 and t[a].kind==0 and sqlite.d_reserved(t[a].text.upper())and not sqlite.d_expr_word(t[a].text.upper()){
+return err(sqlite.d_near(t,a))
+}
+sqlite.d_parse_expr(text,t,a,e)?
+keys.push(sqlite.DKey{col:"",coll:coll,desc:desc,a:a,b:e})
+}
+}
+var wa=-1
+k=close+1
+if k<t.len(){
+if sqlite.d_w(t,k)!="WHERE"{
+return err(sqlite.d_near(t,k))
+}
+wa=k+1
+if wa>=t.len(){
+return err(sqlite.d_near(t,wa))
+}
+sqlite.d_parse_expr(text,t,wa,t.len())?
+}
+ok(sqlite.DIdx{tname:t[tat].text,keys:keys,wa:wa})
+}
+fn d_lowers(l:List[Str])->List[Str]{
+var out:List[Str]=[]
+for s in l{
+out.push(s.lower())
+}
+out
+}
+// The place in `t.uniques` of the PRIMARY KEY of a table WITHOUT ROWID (its tree is the table's own: no row in `sqlite_schema`), -1 when there is none.
+fn d_pk_pos(t:sqlite.Table)->Int{
+if not t.without_rowid{
+return-1
+}
+var pk:List[Str]=[]
+for j in 0..t.order.len(){
+let c=t.columns[t.order[j]]
+if c.pk>0{
+pk.push(c.name.lower())
+}
+}
+for j in 0..t.uniques.len(){
+if sqlite.d_lowers(t.uniques[j])==pk{
+return j
+}
+}
+-1
+}
+fn d_has_table(db:sqlite.Db,name:Str)->Bool{
+match db.table(name){
+some(_)=>true
+none=>false
+}
+}
+fn d_cookie(mut wx:sqlite.Wx){
+if wx.mu==20{
+return
+}
+wx.head=sqlite.put32_into(wx.head,40,(sqlite.rd32(wx.head,40)+1)&4294967295)
+}
+// The text of a statement as the schema keeps it: the words CREATE TABLE (CREATE [UNIQUE] INDEX) and the text from the name to the last token.
+fn d_stored(st:sqlite.DStmt,text:Str,mu:Int)->Str{
+let head=if st.op==1{"CREATE TABLE "}else if st.unique{"CREATE UNIQUE INDEX "}else{"CREATE INDEX "}
+let from=st.toks[st.at].start
+let last=st.toks[st.toks.len()-1]
+// (a table without options ends at its closing parenthesis; an index, and a table with options, at the `;` or the end of the text)
+var to=last.end
+if st.op==2 or not sqlite.d_p(st.toks,st.toks.len()-1,")"){
+to=st.end
+}
+if mu==25{
+return text
+}
+"{head}{text.byte_slice(from,to)}"
+}
+// The name is free in the schema: tables and views and indexes share their names. `ine`: an object of the same kind is there already, which is no error (`true` in the answer).
+fn dd_free(db:sqlite.Db,name:Str,kind:Str,ine:Bool)->Res[Bool,sqlite.Err]{
+let low=name.lower()
+if low.starts_with("sqlite_"){
+return err(sqlite.Err.Sql("object name reserved for internal use: {name}"))
+}
+for en in db.schema{
+if en.name.lower()==low and en.kind!="trigger"{
+if en.kind==kind and ine{
+return ok(true)
+}
+if en.kind=="index"{
+return err(sqlite.Err.Sql(if kind=="table"{"there is already an index named {name}"}else{"index {name} already exists"}))
+}
+return err(sqlite.Err.Sql(if kind=="table"{"{en.kind} {name} already exists"}else{"there is already a {en.kind} named {name}"}))
+}
+}
+ok(false)
+}
+impl sqlite.Pager{
+// The checks of DDL on top of those of the row writer: a database of schema format 4, no reserved bytes, file format versions 1 and 2.
+fn dopen(mut self)->Res[sqlite.Wx,sqlite.Err]!fs{
+let wx=self.wopen()?
+if wx.fmt<4{
+return err(sqlite.Err.Unsupported("a database of schema format {wx.fmt}: the writer makes schema format 4"))
+}
+if wx.p1[20]!=0{
+return err(sqlite.Err.Unsupported("a database with {wx.p1[20]} reserved bytes in each page"))
+}
+if wx.p1[18]>2 or wx.p1[19]>2{
+return err(sqlite.Err.Unsupported("a database whose file format version is above 2"))
+}
+ok(wx)
+}
+// The rows of the table tree at page `pno` in order: (rowid, payload).
+fn wscan_t(mut self,mut wx:sqlite.Wx,pno:Int,depth:Int,mut acc:sqlite.DAcc)->Res[(),sqlite.Err]!fs{
+if depth>20{
+return err(sqlite.corrupt("a b-tree is deeper than 20 levels"))
+}
+if pno<1 or pno>wx.top or pno==wx.lock{
+return err(sqlite.corrupt("a child page number is outside the database"))
+}
+let pg=sqlite.w_parse(self.wget(mut wx,pno)?,pno,wx.usable)?
+if pg.kind==13{
+for i in 0..pg.cells.len(){
+let pl=self.wpayload(mut wx,pg.cells[i],0,true)?
+acc.rows.push((pg.keys[i],pl))
+}
+return ok(())
+}
+for i in 0..pg.cells.len(){
+self.wscan_t(mut wx,sqlite.rd32(pg.cells[i],0),depth+1,mut acc)?
+}
+self.wscan_t(mut wx,pg.right,depth+1,mut acc)
+}
+// The entries of the index tree at page `pno` in order: (0, payload).
+fn wscan_i(mut self,mut wx:sqlite.Wx,pno:Int,depth:Int,mut acc:sqlite.DAcc)->Res[(),sqlite.Err]!fs{
+if depth>20{
+return err(sqlite.corrupt("a b-tree is deeper than 20 levels"))
+}
+if pno<2 or pno>wx.top or pno==wx.lock{
+return err(sqlite.corrupt("a child page number is outside the database"))
+}
+let pg=sqlite.i_parse(self.wget(mut wx,pno)?,pno,wx.usable)?
+let interior=pg.kind==2
+for i in 0..pg.cells.len(){
+if interior{
+self.wscan_i(mut wx,sqlite.rd32(pg.cells[i],0),depth+1,mut acc)?
+}
+let pl=self.wpayload(mut wx,pg.cells[i],if interior{4}else{0},false)?
+acc.rows.push((0,pl))
+}
+if interior{
+self.wscan_i(mut wx,pg.right,depth+1,mut acc)?
+}
+ok(())
+}
+// Gives every page of the table tree at `pno` (its overflow pages included) to the free list; a page is read before it is freed.
+fn wdrop_t(mut self,mut wx:sqlite.Wx,pno:Int,depth:Int)->Res[(),sqlite.Err]!fs{
+if depth>20{
+return err(sqlite.corrupt("a b-tree is deeper than 20 levels"))
+}
+if pno<2 or pno>wx.top or pno==wx.lock{
+return err(sqlite.corrupt("a child page number is outside the database"))
+}
+let pg=sqlite.w_parse(self.wget(mut wx,pno)?,pno,wx.usable)?
+if pg.kind==13{
+for c in pg.cells{
+self.wfreechain(mut wx,c,[])?
+}
+}else{
+for c in pg.cells{
+self.wdrop_t(mut wx,sqlite.rd32(c,0),depth+1)?
+}
+self.wdrop_t(mut wx,pg.right,depth+1)?
+}
+self.wfree(mut wx,pno)
+}
+fn wdrop_i(mut self,mut wx:sqlite.Wx,pno:Int,depth:Int)->Res[(),sqlite.Err]!fs{
+if depth>20{
+return err(sqlite.corrupt("a b-tree is deeper than 20 levels"))
+}
+if pno<2 or pno>wx.top or pno==wx.lock{
+return err(sqlite.corrupt("a child page number is outside the database"))
+}
+let pg=sqlite.i_parse(self.wget(mut wx,pno)?,pno,wx.usable)?
+let interior=pg.kind==2
+for c in pg.cells{
+self.ifreechain(mut wx,c,interior,[])?
+if interior{
+self.wdrop_i(mut wx,sqlite.rd32(c,0),depth+1)?
+}
+}
+if interior{
+self.wdrop_i(mut wx,pg.right,depth+1)?
+}
+self.wfree(mut wx,pno)
+}
+// A root page for a new tree: from the free list or the end of the file, written as an empty page of `kind` (13 table, 10 index).
+fn dd_newroot(mut self,mut wx:sqlite.Wx,kind:Int)->Res[Int,sqlite.Err]!fs{
+let r=self.walloc(mut wx)?
+wx.ov.insert(r,sqlite.w_lay(Bytes.of([]),kind,[],0,wx.ps,wx.usable))
+ok(r)
+}
+fn dd_addrow(mut self,mut wx:sqlite.Wx,kind:Str,name:Str,tbl:Str,root:Int,sql:Str)->Res[(),sqlite.Err]!fs{
+let s=if sql==""{sqlite.Value.Null}else{sqlite.Value.Text(sql)}
+let _id=self.winsert(mut wx,1,none,sqlite.encode_record([sqlite.Value.Text(kind),sqlite.Value.Text(name),sqlite.Value.Text(tbl),sqlite.Value.Int(root),s],wx.fmt))?
+ok(())
+}
+// The rows of `sqlite_schema` as (rowid, values).
+fn dd_rows(mut self,mut wx:sqlite.Wx)->Res[List[(Int,List[sqlite.Value])],sqlite.Err]!fs{
+var acc=sqlite.DAcc{rows:[]}
+self.wscan_t(mut wx,1,0,mut acc)?
+var out:List[(Int,List[sqlite.Value])]=[]
+for r in acc.rows{
+out.push((r.0,sqlite.decode_record(r.1,1)?))
+}
+ok(out)
+}
+// Whether the tree of the table has no row.
+fn dd_empty(mut self,mut wx:sqlite.Wx,t:sqlite.Table)->Res[Bool,sqlite.Err]!fs{
+let b=self.wget(mut wx,t.root)?
+if t.without_rowid{
+let pg=sqlite.i_parse(b,t.root,wx.usable)?
+return ok(pg.kind==10 and pg.cells.is_empty())
+}
+let pg=sqlite.w_parse(b,t.root,wx.usable)?
+ok(pg.kind==13 and pg.cells.is_empty())
+}
+fn dd_ctable(mut self,mut wx:sqlite.Wx,db:sqlite.Db,st:sqlite.DStmt,text:Str)->Res[(),sqlite.Err]!fs{
+let name=st.name
+// (SQLite reads the whole statement for its syntax; when the table is there and IF NOT EXISTS was written it then does nothing, whatever else is wrong with the text)
+let parsed=sqlite.d_table(st,text)
+let there=sqlite.dd_free(db,name,"table",st.ine)
+match there{
+ok(true)=>{
+match parsed{
+err(e)=>{
+if sqlite.d_syntax(e){
+return err(e)
+}
+}
+ok(_)=>{}
+}
+return ok(())
+}
+err(e)=>return err(e)
+ok(false)=>{}
+}
+let tab=parsed?
+let stored=sqlite.d_stored(st,text,wx.mu)
+let t=sqlite.make_table(name,0,stored)
+if not t.parsed{
+return err(sqlite.Err.Unsupported("its CREATE text is not understood"))
+}
+for j in 0..t.uniques.len(){
+for q in j+1..t.uniques.len(){
+if sqlite.d_lowers(t.uniques[j])==sqlite.d_lowers(t.uniques[q]){
+return err(sqlite.Err.Unsupported("a PRIMARY KEY or UNIQUE constraint repeated on the same columns: SQLite leaves one index out and the writer does not follow it"))
+}
+}
+}
+let pkpos=sqlite.d_pk_pos(t)
+if t.without_rowid and pkpos<0{
+return err(sqlite.Err.Unsupported("the key of a table WITHOUT ROWID is not understood"))
+}
+let troot=self.dd_newroot(mut wx,if t.without_rowid{10}else{13})?
+var autos:List[(Int,Int)]=[]
+for n in 1..t.uniques.len()+1{
+if n-1==pkpos{
+continue
+}
+autos.push((n,self.dd_newroot(mut wx,10)?))
+}
+var seq=-1
+if tab.autoinc and not sqlite.d_has_table(db,"sqlite_sequence"){
+seq=self.dd_newroot(mut wx,13)?
+}
+self.dd_addrow(mut wx,"table",name,name,troot,stored)?
+for a in autos{
+if wx.mu==22{
+continue
+}
+self.dd_addrow(mut wx,"index","sqlite_autoindex_{name}_{a.0}",name,a.1,"")?
+}
+if seq>0{
+self.dd_addrow(mut wx,"table","sqlite_sequence","sqlite_sequence",seq,"CREATE TABLE sqlite_sequence(name,seq)")?
+}
+sqlite.d_cookie(mut wx)
+self.wflush(mut wx)
+}
+fn dd_cindex(mut self,mut wx:sqlite.Wx,db:sqlite.Db,st:sqlite.DStmt,text:Str)->Res[(),sqlite.Err]!fs{
+let name=st.name
+let ix=sqlite.d_index(st,text)?
+for en in db.schema{
+if en.name.lower()==ix.tname.lower()and en.kind=="view"{
+return err(sqlite.Err.Sql("views may not be indexed"))
+}
+}
+let t=db.lookup_table(ix.tname)?
+if t.is_virtual{
+return err(sqlite.Err.Sql("virtual tables may not be indexed"))
+}
+if t.name.lower().starts_with("sqlite_"){
+return err(sqlite.Err.Sql("table {t.name} may not be indexed"))
+}
+if sqlite.dd_free(db,name,"index",st.ine)?{
+return ok(())
+}
+if not t.parsed{
+return err(sqlite.Err.Unsupported("`{t.name}` is not understood"))
+}
+var cols:List[Str]=[]
+var hidden=false
+for c in t.columns{
+cols.push(c.name.lower())
+if c.hidden!=0{
+hidden=true
+}
+}
+var simple=ix.wa<0
+let tk=st.toks
+for k in ix.keys{
+if k.col!=""{
+if sqlite.column_index(t.columns,k.col)<0{
+let l=k.col.lower()
+if l=="rowid"or l=="oid"or l=="_rowid_"{
+return err(sqlite.Err.Unsupported("an index on the rowid by its name"))
+}
+if tk[k.a].kind==1 and text.byte_at(tk[k.a].start)==34{
+return err(sqlite.Err.Unsupported("`{k.col}` in double quotes names no column: SQLite would read it as a string"))
+}
+return err(sqlite.Err.NoColumn(k.col))
+}
+}else{
+simple=false
+sqlite.d_expr(text,tk,k.a,k.b,cols)?
+var refs=false
+for m in k.a..k.b{
+if(tk[m].kind==0 or tk[m].kind==1)and cols.contains(tk[m].text.lower()){
+refs=true
+}
+}
+if not refs{
+return err(sqlite.Err.Unsupported("an index on an expression that reads no column"))
+}
+}
+}
+if ix.wa>=0{
+sqlite.d_expr(text,tk,ix.wa,tk.len(),cols)?
+}
+let stored=sqlite.d_stored(st,text,wx.mu)
+let root=self.dd_newroot(mut wx,10)?
+let empty=self.dd_empty(mut wx,t)?
+if not empty{
+if not simple{
+return err(sqlite.Err.Unsupported("an expression or partial index on a table that has rows: the writer cannot compute its entries"))
+}
+if hidden{
+return err(sqlite.Err.Unsupported("an index on a table with a generated column that has rows: the writer cannot compute its entries"))
+}
+var npk=0
+for c in t.columns{
+if c.pk>0{
+npk+=1
+}
+}
+let spec=sqlite.w_spec(t.name,db,t,npk,sqlite.Entry{kind:"index",name:name,table:t.name,root:root,sql:stored})?
+var acc=sqlite.DAcc{rows:[]}
+if t.without_rowid{
+self.wscan_i(mut wx,t.root,0,mut acc)?
+}else{
+self.wscan_t(mut wx,t.root,0,mut acc)?
+}
+for r in acc.rows{
+if wx.mu==23{
+break
+}
+let rec=sqlite.decode_record(r.1,1)?
+let full=sqlite.w_full(t,r.0,rec)
+var sp=spec
+if wx.mu==24{
+sp.unique=false
+}
+self.iadd(mut wx,sp,sqlite.w_entry(sp,full,r.0))?
+}
+}
+self.dd_addrow(mut wx,"index",name,t.name,root,stored)?
+sqlite.d_cookie(mut wx)
+self.wflush(mut wx)
+}
+// DROP TABLE and DROP INDEX: the trees go to the free list, the rows leave `sqlite_schema`.
+fn dd_drop(mut self,mut wx:sqlite.Wx,db:sqlite.Db,st:sqlite.DStmt)->Res[(),sqlite.Err]!fs{
+let low=st.name.lower()
+let kind=if st.op==3{"table"}else{"index"}
+if kind=="table"and(low=="sqlite_master"or low=="sqlite_schema"or low=="sqlite_temp_master"or low=="sqlite_temp_schema"){
+return err(sqlite.Err.Sql("table {st.name} may not be dropped"))
+}
+var found:Opt[sqlite.Entry]=none
+var other=""
+for en in db.schema{
+if en.name.lower()==low{
+if en.kind==kind{
+found=some(en)
+}else if en.kind!="trigger"{
+other=en.kind
+}
+}
+}
+let en=match found{
+some(e)=>e
+none=>{
+if st.ine and(other!="view"or kind=="index"){
+return ok(())
+}
+if other!=""and other!="index"and kind=="table"{
+return err(sqlite.Err.Sql("use DROP {other.upper()} to delete {other} {st.name}"))
+}
+return err(if kind=="table"{sqlite.Err.NoTable(st.name)}else{sqlite.Err.NoIndex(st.name)})
+}
+}
+if low.starts_with("sqlite_")and kind=="table"{
+return err(sqlite.Err.Sql("table {en.name} may not be dropped"))
+}
+if kind=="index"and en.sql==""{
+return err(sqlite.Err.Sql("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped"))
+}
+let t=sqlite.make_table(en.name,en.root,en.sql)
+if kind=="table"{
+if en.root==0 or t.is_virtual{
+return err(sqlite.Err.Unsupported("a virtual table needs its module"))
+}
+}
+let rows=self.dd_rows(mut wx)?
+var gone:List[Int]=[]
+var trees:List[(Int,Bool)]=[]
+for r in rows{
+if r.1.len()<5{
+return err(sqlite.corrupt("a row of sqlite_schema has {r.1.len()} columns"))
+}
+let ty=r.1[0].as_text().unwrap_or("")
+let nm=r.1[1].as_text().unwrap_or("")
+let tb=r.1[2].as_text().unwrap_or("")
+let rt=r.1[3].as_int().unwrap_or(0)
+let mine=if kind=="table"{tb.lower()==low and(ty=="table"or ty=="index"or ty=="trigger")}else{nm.lower()==low and ty=="index"}
+if not mine{
+continue
+}
+gone.push(r.0)
+if rt>0{
+trees.push((rt,ty=="table"and not t.without_rowid))
+}
+}
+for tr in trees{
+if wx.mu==21 and not tr.1{
+continue
+}
+if tr.1{
+self.wdrop_t(mut wx,tr.0,0)?
+}else{
+self.wdrop_i(mut wx,tr.0,0)?
+}
+}
+for id in gone{
+if not self.wdelete(mut wx,1,id)?{
+return err(sqlite.corrupt("the row {id} of sqlite_schema is gone"))
+}
+}
+if kind=="table"{
+let tk=sqlite.tokens(en.sql)
+var auto=false
+for i in 0..tk.len(){
+if sqlite.is_word(tk,i,"AUTOINCREMENT"){
+auto=true
+}
+}
+match db.table("sqlite_sequence"){
+some(s)=>{
+if auto{
+var acc=sqlite.DAcc{rows:[]}
+self.wscan_t(mut wx,s.root,0,mut acc)?
+for r in acc.rows{
+let rec=sqlite.decode_record(r.1,1)?
+if rec.len()>0 and rec[0].as_text().unwrap_or("").lower()==low{
+let _g=self.wdelete(mut wx,s.root,r.0)?
+}
+}
+}
+}
+none=>{}
+}
+}
+sqlite.d_cookie(mut wx)
+self.wflush(mut wx)
+}
+fn dd_do(mut self,st:sqlite.DStmt,text:Str)->Res[(),sqlite.Err]!fs{
+var wx=self.dopen()?
+let db=self.schema()?
+if st.op==1{
+return self.dd_ctable(mut wx,db,st,text)
+}
+if st.op==2{
+return self.dd_cindex(mut wx,db,st,text)
+}
+self.dd_drop(mut wx,db,st)
+}
+// One DDL statement in a transaction of its own or in the one that is open; `want` is the kind the call is for (0: any).
+fn dd_run(mut self,text:Str,want:Int)->Res[(),sqlite.Err]!fs{
+self.alive()?
+let st=sqlite.d_head(text)?
+if want!=0 and st.op!=want{
+return err(sqlite.Err.BadArgument("this call is for {if want==1{"CREATE TABLE"}else if want==2{"CREATE INDEX"}else if want==3{"DROP TABLE"}else{"DROP INDEX"}}"))
+}
+let mine=not self.active
+if mine{
+self.begin()?
+}
+let r=self.dd_do(st,text)
+if not mine{
+return r
+}
+match r{
+ok(_)=>{
+self.commit()?
+ok(())
+}
+err(e)=>{
+if self.failed==""{
+let _x=self.rollback()
+}
+err(e)
+}
+}
+}
+/// Makes the table in `sql` (`CREATE TABLE name(...)`; IF NOT EXISTS is read, `main.` is the only schema, TEMP, AS SELECT and virtual tables are `Unsupported`): a root page, a row in `sqlite_schema`, one more
+/// root page and row for each automatic index of a PRIMARY KEY or UNIQUE constraint (`sqlite_autoindex_NAME_N`; none for an `INTEGER PRIMARY KEY` or the key of a table WITHOUT ROWID), the schema cookie plus
+/// one, and for AUTOINCREMENT the table `sqlite_sequence`. A statement SQLite would refuse (a name in use or reserved, a column twice, two primary keys, an unknown column or collation, STRICT with a
+/// type it does not know, AUTOINCREMENT on anything but an INTEGER PRIMARY KEY, syntax) is `Err.Sql` or `NoColumn`, and the writer reads a CHECK, a generated column and a default expression only when
+/// they are made of columns, literals and operators (a function is `Unsupported`). A refused call changes not a byte. In a transaction of its own unless inside `begin`.
+pub fn create_table(mut self,sql:Str)->Res[(),sqlite.Err]!fs{
+self.dd_run(sql,1)
+}
+/// Makes the index in `sql` (`CREATE [UNIQUE] INDEX name ON table(key, ...)`, each key a column with COLLATE, ASC or DESC, or an expression of columns, literals and operators; WHERE for a partial index): a
+/// root page, a row in `sqlite_schema`, the schema cookie plus one, and the entries of the rows the table has (a UNIQUE index over equal keys is `Constraint` and nothing changes). An expression or partial
+/// index, or any index of a table with a generated column, is made only while the table has no rows (the writer does not compute those entries; the rows that follow are refused by `insert_row`).
+pub fn create_index(mut self,sql:Str)->Res[(),sqlite.Err]!fs{
+self.dd_run(sql,2)
+}
+/// `DROP TABLE [IF EXISTS] name`: every page of the table and of its indexes (overflow pages included) goes to the free list, the rows of the table, its indexes and its triggers leave `sqlite_schema`
+/// (and its row of `sqlite_sequence`), the schema cookie plus one. `sqlite_` tables and virtual tables are refused.
+pub fn drop_table(mut self,name:Str)->Res[(),sqlite.Err]!fs{
+self.dd_run("DROP TABLE {sqlite.d_quote(name)}",3)
+}
+/// `DROP INDEX [IF EXISTS] name`; an index that a PRIMARY KEY or UNIQUE constraint made is refused (as SQLite does).
+pub fn drop_index(mut self,name:Str)->Res[(),sqlite.Err]!fs{
+self.dd_run("DROP INDEX {sqlite.d_quote(name)}",4)
+}
+/// One statement of CREATE TABLE, CREATE INDEX, DROP TABLE or DROP INDEX. ALTER, VACUUM, views, triggers, virtual tables and TEMP objects are `Unsupported`, other text is `Err.Sql`.
+pub fn ddl(mut self,sql:Str)->Res[(),sqlite.Err]!fs{
+self.dd_run(sql,0)
+}
+}
+fn d_quote(name:Str)->Str{
+"\"{name.replace("\"","\"\"")}\""
+}
+/// Makes a new database file of the page size `page_size` (a power of two from 512 to 65536): the 100-byte header with every field (page size, file format versions 1 and 1, payload fractions 64, 32 and
+/// 32, schema format 4, UTF-8, the version number of the SQLite this format is taken from) and an empty `sqlite_schema` on page 1. The file must not be there or be empty; it is written by one
+/// commit of the pager (a power cut leaves no file or an empty one), and the pager is given back.
+pub fn create(path:Str,page_size:Int)->Res[sqlite.Pager,sqlite.Err]!fs{
+if page_size<512 or page_size>65536 or(page_size&(page_size-1))!=0{
+return err(sqlite.Err.BadArgument("the page size {page_size} is not a power of two from 512 to 65536"))
+}
+if fs.exists(path){
+match fs.metadata(path){
+ok(m)=>{
+if m.size>0{
+return err(sqlite.Err.BadArgument("{path} exists and is not empty"))
+}
+}
+err(e)=>return err(sqlite.pager_io(e))
+}
+}
+var p=sqlite.pager_open(path,page_size)?
+if p.count!=0{
+return err(sqlite.Err.BadArgument("{path} is a database already"))
+}
+var h:Buf[U8]=Buf.new(100)
+let m="SQLite format 3".to_bytes()
+for i in 0..15{
+h[i]=m[i].to[U8]()
+}
+h[16]=((if page_size==65536{1}else{page_size})>>8).to[U8]()
+h[17]=((if page_size==65536{1}else{page_size})&255).to[U8]()
+h[18]=1.to[U8]()
+h[19]=1.to[U8]()
+h[21]=64.to[U8]()
+h[22]=32.to[U8]()
+h[23]=32.to[U8]()
+h[47]=4.to[U8]()
+h[59]=1.to[U8]()
+let ver=3049001
+h[96]=((ver>>24)&255).to[U8]()
+h[97]=((ver>>16)&255).to[U8]()
+h[98]=((ver>>8)&255).to[U8]()
+h[99]=(ver&255).to[U8]()
+p.begin()?
+p.write_page(1,sqlite.w_lay(h.to_bytes(),13,[],0,page_size,page_size))?
+p.commit()?
+ok(p)
 }
 // ====================================================================================================
 // SQL (6.6f1): `sqlite.sql(db, "SELECT ...", params)`. The values, their conversions and their order first; then the text of a statement

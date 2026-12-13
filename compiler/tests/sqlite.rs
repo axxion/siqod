@@ -1180,3 +1180,96 @@ fn damaged_databases_never_trap_the_index_writer() {
     assert!(o.stdout.contains("1 passed, 0 failed"), "{}", o.stdout);
     let _ = std::fs::remove_dir_all(&pkg);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// DDL of the writer (9.239)
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+fn golden_ddl() -> PathBuf {
+    common::root().join("compiler/tests/sqlite/tools/golden_ddl.py")
+}
+
+fn ddl_py(py: &str, args: &[&std::ffi::OsStr]) -> std::process::Output {
+    Command::new(py).arg("-I").arg(golden_ddl()).args(args).env("SIQOD_TEST_TMP", common::tmp_base()).output().unwrap()
+}
+
+/// `src/ddl.sq` on the interpreter: the header of a new database, CREATE TABLE and CREATE INDEX (roots, automatic indexes, the text SQLite keeps, the cookie), what is refused and that a
+/// refused statement changes not a byte (outside `begin` the file, inside it every page the pager sees), an index built over rows, DROP giving every page to the free list, DDL in a
+/// transaction, databases the writer will not change, and damaged files never trapping the DDL calls.
+#[test]
+fn the_ddl_makes_and_drops_tables_and_indexes_and_refuses_the_rest() {
+    let pkg = package("sqlite-ddl");
+    let o = common::siq_in(&pkg, &["test", "src/ddl.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("8 passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// The DDL campaign: scripts of random CREATE and DROP statements (odd and reserved names, every kind of column and constraint, WITHOUT ROWID, STRICT, generated columns, AUTOINCREMENT,
+/// expression and partial indexes, statements damaged by one token), rows and transactions are given to the writer (`src/ddlcamp.sq`, natively, on a memory disk); SQLite replays what the
+/// writer accepted (it must accept it too) and must refuse what the writer refused with an error (the writer says `Unsupported` for what it does not make); the file the writer made equals
+/// the one SQLite makes (the schema text, the cookie, the free list while the schema table is one page, root pages, table_xinfo, index_list, index_xinfo, the foreign keys, the rows) and passes
+/// `integrity_check`; then SQLite writes into it (rows, ALTER TABLE ADD COLUMN, VACUUM, a new table) and it still passes.
+#[test]
+fn the_ddl_campaign_agrees_with_sqlite() {
+    let Some(py) = python() else { return };
+    let pkg = package("sqlite-ddlcamp");
+    let exe = built(&pkg, "src/ddlcamp.sq", "dc.exe");
+    let out = common::scratch("sqlite-ddlcamp-out");
+    let o = ddl_py(&py, &[os("gen"), out.as_os_str(), os("60"), os("1")]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let line = wcamp(&exe, &["run", &out.to_string_lossy()]);
+    assert!(line.starts_with("ddl ran 60 scripts"), "{line}");
+    let o = ddl_py(&py, &[os("check"), out.as_os_str(), os("touch")]);
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(o.status.success(), "{}{}", &text[..text.len().min(3000)], String::from_utf8_lossy(&o.stderr));
+    let last = text.lines().last().unwrap();
+    assert!(last.starts_with("ddl scripts 60 accepted ") && last.ends_with(" failing 0"), "{last}");
+    let field = |name: &str| -> u32 { last.split(&format!(" {name} ")).nth(1).unwrap().split(' ').next().unwrap().parse().unwrap() };
+    assert!(field("accepted") > 600 && field("refused") > 1000 && field("drops") > 50 && field("rows") > 10, "{last}");
+    let _ = std::fs::remove_dir_all(&pkg);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// The faults of the DDL (20 to 25 of `with_writer_mutant`: the cookie is not changed, DROP TABLE leaves the index trees, CREATE TABLE writes no row for the automatic indexes, CREATE INDEX
+/// over rows writes no entries, a UNIQUE index is built without the check, the schema keeps the text as given) are each found by the campaign against SQLite within 100 scripts.
+#[test]
+fn each_fault_of_the_ddl_is_found_by_the_campaign() {
+    let Some(py) = python() else { return };
+    let pkg = package("sqlite-ddlmutants");
+    let exe = built(&pkg, "src/ddlcamp.sq", "dc.exe");
+    let out = common::scratch("sqlite-ddlmut-out");
+    let o = ddl_py(&py, &[os("gen"), out.as_os_str(), os("100"), os("2")]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    for m in 20..26 {
+        let line = wcamp(&exe, &["run", &out.to_string_lossy(), &m.to_string()]);
+        assert!(line.starts_with("ddl ran 100 scripts"), "{line}");
+        let o = ddl_py(&py, &[os("check"), out.as_os_str()]);
+        assert!(!o.status.success(), "fault {m} was not found:\n{}", String::from_utf8_lossy(&o.stdout));
+    }
+    let _ = std::fs::remove_dir_all(&pkg);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// The CREATE texts of the committed corpus (`dbs/`) are given to the writer in order, each in a new file of the page size of its source: `table_xinfo`, `index_list`, `index_xinfo`, the
+/// foreign keys and the text in `sqlite_schema` equal those of the source for every object made, and `integrity_check` passes. What the writer does not make (views and triggers) is `Unsupported`.
+#[test]
+fn the_create_texts_of_the_corpus_make_the_same_tables_and_indexes() {
+    let Some(py) = python() else { return };
+    let pkg = package("sqlite-ddlcorpus");
+    let exe = built(&pkg, "src/ddlcamp.sq", "dc.exe");
+    let out = common::scratch("sqlite-ddlcorpus-out");
+    let dbs = common::root().join("compiler/tests/sqlite/dbs");
+    let o = ddl_py(&py, &[os("corpus"), dbs.as_os_str(), out.as_os_str()]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let line = wcamp(&exe, &["run", &out.to_string_lossy()]);
+    assert!(line.starts_with("ddl ran "), "{line}");
+    let o = ddl_py(&py, &[os("corpuscheck"), dbs.as_os_str(), out.as_os_str()]);
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(o.status.success(), "{text}");
+    let refused: Vec<&str> = text.lines().filter(|l| l.starts_with("refused ")).collect();
+    assert!(refused.iter().all(|l| l.contains("CREATE VIEW") || l.contains("CREATE TRIGGER")), "{text}");
+    assert!(text.lines().last().unwrap().starts_with("corpus objects made "), "{text}");
+    let _ = std::fs::remove_dir_all(&pkg);
+    let _ = std::fs::remove_dir_all(&out);
+}

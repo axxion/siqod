@@ -76,6 +76,8 @@ Index{name table root sql columns unique auto plain}   Entry{kind name table roo
 
 `siq topic sqlite2`: a database kept in its file (`open_file`), the pager and the table writer.
 
+`siq topic sqlite3`: `create`, CREATE and DROP of tables and indexes.
+
 ## Checked
 
 `compiler/tests/sqlite`: Python's `sqlite3` made the databases (page sizes 512 to 65536, trees of up to 6 levels, overflow chains with the payload at exactly each local-size limit, 1-byte to 9-byte varints, all serial types, UTF-16, WITHOUT ROWID, deleted rows and free pages, auto-vacuum, STRICT, generated columns (virtual ones computed), ADD COLUMN defaults, partial and expression indexes, collations, a WAL file) and read them back; `std.sqlite`'s dump of every database (header, schema, every row, lookups, every index entry, range probes) is the same as Python's. The same bytes come out on the interpreter, natively at 1, 2 and 8 threads, on wasm, on linux-arm64 and riscv64 under qemu. The fuzz block `sqlite` of `examples/fuzz/parsers.sq` (`siq fuzz`) and a sweep of single-byte changes and cuts of a database found no trap.
