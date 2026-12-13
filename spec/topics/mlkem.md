@@ -39,7 +39,7 @@ decaps(dk, ct)->Res[Bytes, Err]         the set comes from the size of dk
 check_ek(ek)->Res[Param, Err]  check_dk(dk)->Res[Param, Err]  param_for_ek(ek) param_for_dk(dk)->Opt[Param]
 KeyPair { ek, dk }   Encapsulated { secret, ct }   (no Show and no Eq: a key is not printed or compared by accident)
 Err: SeedLength EkLength EkModulus DkLength DkHash CtLength        (Show, Eq)
-sha3_256(b) sha3_512(b) shake128(b, n) shake256(b, n)              forwards to std.sha3 (`siq topic sha3`)
+SHA-3 and SHAKE are `std.sha3` only (`siq topic sha3`); this module has no copy of them
 ntt inv_ntt mul_ntt compress decompress reduce byte_encode byte_decode sample_ntt sample_cbd   the algorithms of FIPS 203 section 4, for tests
 ```
 
