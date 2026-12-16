@@ -106,11 +106,11 @@ fn a_name_in_a_file_and_a_name_too_long() {
     same("long names", &run(&exe, &work(&pkg, "w"), &["long"]), &format!("create_dir under a file: {a}\na name of 300 bytes: {b}\n"));
 }
 
-/// The interpreter has no open files: `Unsupported`.
+/// The interpreter has no open files: `Unsupported` (`siq run` builds such a program, so the test keeps it on the interpreter with `SIQ_RUN_INTERPRETER`).
 #[test]
 fn the_interpreter_has_no_open_files_and_says_unsupported() {
     let pkg = package("fsk-interp");
-    let o = common::siq_in(&pkg, &["run", "src/main.sq", "--", "unsupported"]);
+    let o = common::siq_in_env(&pkg, &["run", "src/main.sq", "--", "unsupported"], "SIQ_RUN_INTERPRETER", std::ffi::OsStr::new("1"));
     assert_eq!((o.status, o.stderr.as_str()), (0, ""));
     same("the interpreter", &o.stdout, "interpreter: Unsupported Unsupported\n");
 }

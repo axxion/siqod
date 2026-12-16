@@ -101,10 +101,17 @@ fn real_tools_are_read() {
     }
 }
 
-/// The interpreter does not start programs: it answers `Unsupported`, as `run` answers `err`.
+/// The interpreter does not start programs: it answers `Unsupported`, as `run` answers `err` (`siq run` builds such a program, so the test keeps it on the interpreter with
+/// `SIQ_RUN_INTERPRETER`).
 #[test]
 fn the_interpreter_answers_unsupported() {
     let src = "use std.proc\n\nfn main() !proc {\n    match proc.output(\"git\", [\"--version\"]) {\n        ok(_) => print(\"ran\")\n        err(proc.Err.Unsupported(why)) => print(\"unsupported: {why}\")\n        err(e) => print(\"other: {e.message()}\")\n    }\n}\n";
-    let out = common::interp(src).unwrap();
-    assert!(out.starts_with("unsupported: starting a program needs a native build"), "{out}");
+    let dir = common::program("t.sq", src);
+    let o = common::siq_in_env(&dir, &["run", "t.sq"], "SIQ_RUN_INTERPRETER", std::ffi::OsStr::new("1"));
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    assert!(o.stdout.starts_with("unsupported: starting a program needs a native build"), "{}", o.stdout);
+    // Without it `siq run` builds the program and the call is made for real.
+    let o = common::siq_in(&dir, &["run", "t.sq"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    assert!(!o.stdout.starts_with("unsupported"), "{}", o.stdout);
 }
