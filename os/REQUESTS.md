@@ -1,12 +1,12 @@
 # Compiler Requests (`os/` -> Main Siqod Compiler Track)
 
-This file tracks every compiler/stdlib feature required by `os/` (Phases 0–2).
+This file tracks every compiler/stdlib feature required by `os/` (Phases 0–4).
 All compiler implementation is owned by the main Siqod compiler track (`docs/tasks.md` 9.566+); `os/` does not touch `selfhost/`, `compiler/`, `spec/`, or `docs/tasks.md`.
 
 ---
 
 ## REQ-001: `--target uefi-x86_64` PE32+ Application Output
-- **Status:** Accepted / In progress on compiler track (`docs/tasks.md` 9.566+)
+- **Status:** Delivered (`docs/tasks.md` 9.566+)
 - **Why:** Required to produce `\EFI\BOOT\BOOTX64.EFI` for both WSL Ubuntu QEMU+OVMF and real x86-64 UEFI PC boot.
 - **Details:**
   - PE32+ image with `Subsystem = 10` (`IMAGE_SUBSYSTEM_EFI_APPLICATION`), no `.idata` (DLL imports) and no `.rsrc` (Windows manifest).
@@ -73,10 +73,10 @@ fn apic_timer_isr() !noalloc !nopanic !unsafe {
 ---
 
 ## REQ-005: Bare-Metal Function Address (`x86.fn_addr`) & Custom Stack Limit (`uefi.set_stack_limit`)
-- **Status:** Open request (verified on current `bin/siq.exe` / commit `8115d263`)
+- **Status:** Accepted / In progress on compiler track
 - **Why:**
-  1. `x86.enter_user(rip, rsp, rflags, cs, ss)` (`8115d263`) and `IA32_LSTAR` (`syscall` entry) require a `U64` code address of a Siqod function. On `--target uefi-x86_64`, `Ptr.of(f)` is refused with `E0218` (`Ptr.of is for programs with an operating system`), while `x86.handler_addr(f)` only accepts `@interrupt` functions (`E0530`).
-  2. The `uefi-x86_64` prologue compares `rsp` unsigned (`CC_B`) against `D_UEFI_STACK`. Switching `main` permanently onto a lower-address kernel stack (or setting an exact guard-page boundary on a Higher-Half kernel stack) needs `uefi.set_stack_limit(lowest_valid_rsp: U64)`.
+  1. `x86.enter_user(rip, rsp, rflags, cs, ss)` and `IA32_LSTAR` (`syscall` entry) require a `U64` code address of a Siqod function. On `--target uefi-x86_64`, `Ptr.of(f)` is refused with `E0218`, while `x86.handler_addr(f)` only accepts `@interrupt` functions (`E0530`).
+  2. The `uefi-x86_64` prologue compares `rsp` unsigned (`CC_B`) against `D_UEFI_STACK`. Switching `main` or SMP AP cores permanently onto dedicated kernel stacks needs `uefi.set_stack_limit(lowest_valid_rsp: U64)`.
 - **Minimal example:**
 ```siqod
 use std.x86
@@ -85,18 +85,51 @@ unsafe { x86.out8(0xF4, 21) }
 }
 fn main() !ring0 !unsafe {
 unsafe {
-// Currently `Ptr.of(kernel_cont)` fails with E0218 on uefi-x86_64:
 x86.enter_user(x86.fn_addr(kernel_cont), 0xFFFF880000105000, 0x002, 0x08, 0x10)
 }
 }
 ```
-- **Why:** Local APIC registers (`0xFEE00000`), I/O APIC (`0xFEC00000`), and GOP framebuffer writes must not be reordered, coalesced, or elided by the SIR optimizer.
+
+---
+
+## REQ-006: `@naked` (Prologue-Free Entry) Function Attribute
+- **Status:** Open request (Phase 4 preparation)
+- **Why:** `IA32_LSTAR` `syscall` entry, SMP Application Processor (AP) 64-bit entry points after SIPI, and low-level context-switch stubs enter with no valid compiler stack frame (`RSP` is either still the user stack or a freshly loaded per-CPU stack). Without `@naked`, the compiler emits a prologue and stack-limit check (`D_UEFI_STACK`) before `swapgs` and stack switching can run, forcing `os/libs/user_bin` to emit hand-encoded byte trampolines.
 - **Minimal example:**
 ```siqod
-pub fn lapic_eoi(lapic_base: U64) !noalloc !nopanic !unsafe {
+use std.x86
+@naked
+pub fn lstar_entry() !ring0 !unsafe !noalloc !nopanic {
 unsafe {
-let eoi: Ptr[U32] = Ptr.from_addr(lapic_base + 0xB0)
-eoi.write_volatile(0)
+x86.swapgs()
+// Switch to per-CPU kernel stack and dispatch without compiler prologue/epilogue
 }
+}
+```
+
+---
+
+## REQ-007: Freestanding Ring 3 User-Space Target (`--target x86_64-none` / ELF64)
+- **Status:** Open request (Phase 4 preparation)
+- **Why:** Currently `os/kernel` embeds flat x86-64 machine-code programs from `os/libs/user_bin` for Ring 3 services (IPC clients, VirtIO-blk driver, filesystem service). Compiling pure Siqod packages like `os/libs/fs` (`cas_fs`) and `os/libs/hw_model` (`virtio_blk`) directly into freestanding Ring 3 ELF64 binaries (no UEFI boot services, no `std.io` host syscalls, custom syscall runtime) will allow full Siqod user-space services without hand-encoded binaries.
+- **Minimal example:**
+```siqod
+// Compiled with: siq build --target x86_64-none os/services/fs_svc
+use cas_fs.cas_fs
+pub fn _start() -> ! {
+// Ring 3 service loop using `x86.syscall`
+}
+```
+
+---
+
+## REQ-008: Portable SIMD Vector Operations (`std.simd` / SSE4.2 + AVX2)
+- **Status:** Open request (Phase 4 AI runtime preparation)
+- **Why:** Phase 4's built-in local inference runtime (quantized Q4/Q8 matrix-vector multiplication, RMSNorm, softmax, attention scoring) requires 128-bit/256-bit packed `F32` and `I8`/`I32` SIMD operations (`f32x8` FMA, `i8x32` dot-product / `vpmaddubsw`) to approach or exceed Rust/C++ bare-metal throughput without external C libraries.
+- **Minimal example:**
+```siqod
+use std.simd
+pub fn dot_f32x8(a: simd.F32x8, b: simd.F32x8, acc: simd.F32x8) -> simd.F32x8 {
+simd.fma_f32x8(a, b, acc)
 }
 ```

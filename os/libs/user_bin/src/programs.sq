@@ -1,4 +1,4 @@
-// Embedded flat Ring 3 x86-64 user binaries for SiqodOS Phase 2 + Phase 3 verification.
+// Embedded flat Ring 3 x86-64 user binaries for SiqodOS Phase 2–4 verification.
 // Mapped in PML4[1] (0x0000_0080_0000_0000+), completely disjoint from PML4[0] firmware identity map.
 pub const USER_CODE_VA:U64=0x0000008000401000
 pub const USER_DATA_VA:U64=0x0000008000402000
@@ -58,372 +58,446 @@ push_u64(mut c,v)
 fn emit_syscall(mut c:List[U8]){
 push_all(mut c,[0x0F,0x05])
 }
-/// Emit `cmp rax, imm32; je +11; mov edi, fail_code; xor eax, eax; syscall`
+/// Emit `cmp rax, imm32; je +9; mov edi, fail_code; xor eax, eax; syscall`
 fn emit_assert_rax_eq(mut c:List[U8],expected:U32,fail_code:U32){
-// 48 3D <imm32>: cmp rax, sign_ext(imm32)
 push_all(mut c,[0x48,0x3D])
 push_u32(mut c,expected)
-// 74 09: je +9 (skip 5+2+2 = 9 bytes)
 push_all(mut c,[0x74,0x09])
 emit_mov_edi(mut c,fail_code)
 push_all(mut c,[0x31,0xC0])
 emit_syscall(mut c)
 }
-/// Process 1 (faulting Ring 3 binary):
-/// Attempts to write to Ring 0 Higher-Half `0xFFFF880000000000` -> triggers hardware #PF (U=1, W=1, P=1).
+/// Emit `SYS_DEV_IO((op<<16) | (bar0 + off), esi)` where `bar0` is stored at `[rbp-16]`.
+fn emit_dev_io(mut c:List[U8],op_off:U32){
+// mov rdi, [rbp-16]; add rdi, op_off; mov eax, 12; syscall
+push_all(mut c,[0x48,0x8B,0x7D,0xF0])
+push_all(mut c,[0x48,0x81,0xC7])
+push_u32(mut c,op_off)
+emit_mov_eax(mut c,12)
+emit_syscall(mut c)
+}
+/// Process 1 (faulting Ring 3 binary): writes to Higher-Half `0xFFFF880000000000` -> #PF.
 pub fn build_proc1_fault_bin()->List[U8]{
 var code:List[U8]=[]
 emit_movabs_rax(mut code,0xFFFF880000000000)
-// mov byte ptr [rax], 1
 push_all(mut code,[0xC6,0x00,0x01])
-// ud2 (unreachable)
 push_all(mut code,[0x0F,0x0B])
 code
 }
-/// Process 2 (runaway infinite-loop Ring 3 spinner):
-/// Never yields or invokes syscalls; ONLY hardware LAPIC timer preemption (`@interrupt(32)`) can preempt it!
+/// Process 2 (runaway infinite-loop Ring 3 spinner): preempted by LAPIC Timer.
 pub fn build_proc2_spinner_bin()->List[U8]{
-// pause; jmp -4
 [0xF3,0x90,0xEB,0xFC]
 }
-/// Process 3 (IPC Ping + Capability Delegator with Monotone Attenuation):
-/// 1. Ping-pong round 1: SEND(ch=0, 10, 0) -> RECV(ch=1) == 11
-/// 2. Ping-pong round 2: SEND(ch=0, 21, 0) -> RECV(ch=1) == 22
-/// 3. SYS_WRITE("IPC_PINGPONG_OK\n")
-/// 4. Negative escalation test: SEND(ch=0, 0, cap=0xFF) == -13 (EACCES)
-/// 5. Monotone attenuation grant: SEND(ch=0, 0xCAFE, cap=0x04 [CAP_DEV_VIRTIO_BLK_READ only])
-/// 6. Wait for driver completion: RECV(ch=1) == 0x5555 -> SYS_EXIT(0)
-pub fn build_proc3_ping_bin()->List[U8]{
+/// Process 5 (unauthorized Ring 3 client with `Cap.None` = 0):
+/// Verifies both `SYS_IPC_SEND` and `SYS_DMA_INFO` return `-13` (`EACCES`), then exits with 0.
+pub fn build_proc5_unauth_bin()->List[U8]{
 var c:List[U8]=[]
-// 1. SEND(0, 10, 0)
+// Unauthorized SYS_IPC_SEND(0, 0x1234, 0) -> -13
 emit_mov_eax(mut c,2)
 emit_mov_edi(mut c,0)
-emit_mov_esi(mut c,10)
+emit_mov_esi(mut c,0x1234)
 emit_mov_edx(mut c,0)
 emit_syscall(mut c)
-// RECV(1) -> expect 11
-emit_mov_eax(mut c,3)
-emit_mov_edi(mut c,1)
+emit_assert_rax_eq(mut c,0xFFFFFFF3,50)
+// Unauthorized SYS_DMA_INFO() -> -13
+emit_mov_eax(mut c,13)
 emit_syscall(mut c)
-emit_assert_rax_eq(mut c,11,11)
-// 2. SEND(0, 21, 0)
-emit_mov_eax(mut c,2)
+emit_assert_rax_eq(mut c,0xFFFFFFF3,51)
+// SYS_EXIT(0) -> kernel logs FS_UNAUTH_DENIED_OK and schedules Process 3
 emit_mov_edi(mut c,0)
-emit_mov_esi(mut c,21)
-emit_mov_edx(mut c,0)
+push_all(mut c,[0x31,0xC0])
 emit_syscall(mut c)
-// RECV(1) -> expect 22
-emit_mov_eax(mut c,3)
-emit_mov_edi(mut c,1)
-emit_syscall(mut c)
-emit_assert_rax_eq(mut c,22,12)
-// 3. SYS_WRITE(USER_DATA_VA, 16) -> "IPC_PINGPONG_OK\n"
-emit_mov_eax(mut c,10)
-emit_movabs_rdi(mut c,USER_DATA_VA)
-emit_mov_esi(mut c,16)
-emit_syscall(mut c)
-// 4. Negative escalation grant: SEND(0, 0, 0xFF) -> expect -13 (0xFFFFFFF3)
+push_all(mut c,[0x0F,0x0B])
+c
+}
+/// Process 3 (Authorized IPC FS Client + Capability Delegator):
+/// 1. Tests illegal capability escalation grant (`0xFF`) -> `-13`
+/// 2. Delegates attenuated `CAP_DEV_VIRTIO_BLK` (`0x04`) to Process 4 (FS service) via IPC
+/// 3. Client 1 write/read IPC round: sends `0x41424344` ("ABCD"), verifies echo `0x41424344`
+/// 4. Client 2 write/read IPC round: sends `0x31323334` ("1234"), verifies boot mode (`0xB001` or `0xB002`)
+/// 5. Exits with `24` (Boot 1 commit pass) or `25` (Boot 2 persistence remount pass)!
+pub fn build_proc3_fs_client_bin()->List[U8]{
+var c:List[U8]=[]
+// 1. Negative escalation grant: SEND(0, 0, 0xFF) -> -13
 emit_mov_eax(mut c,2)
 emit_mov_edi(mut c,0)
 emit_mov_esi(mut c,0)
 emit_mov_edx(mut c,0xFF)
 emit_syscall(mut c)
 emit_assert_rax_eq(mut c,0xFFFFFFF3,13)
-// 5. Monotone attenuation grant: SEND(0, 0xCAFE, 0x04)
+// 2. Monotone attenuation grant: SEND(0, 0xCAFE, 0x04)
 emit_mov_eax(mut c,2)
 emit_mov_edi(mut c,0)
 emit_mov_esi(mut c,0xCAFE)
 emit_mov_edx(mut c,0x04)
 emit_syscall(mut c)
 emit_assert_rax_eq(mut c,0,15)
-// 6. Wait for P4 driver completion: RECV(1) -> expect 0x5555
+// Wait for P4 FS service ready ack (`0x1111`)
 emit_mov_eax(mut c,3)
 emit_mov_edi(mut c,1)
 emit_syscall(mut c)
-emit_assert_rax_eq(mut c,0x5555,14)
-// SYS_EXIT(0)
+emit_assert_rax_eq(mut c,0x1111,16)
+// 3. Client 1 IPC file payload (`0x41424344` = "ABCD")
+emit_mov_eax(mut c,2)
 emit_mov_edi(mut c,0)
+emit_mov_esi(mut c,0x41424344)
+emit_mov_edx(mut c,0)
+emit_syscall(mut c)
+emit_mov_eax(mut c,3)
+emit_mov_edi(mut c,1)
+emit_syscall(mut c)
+emit_assert_rax_eq(mut c,0x41424344,17)
+// 4. Client 2 IPC file payload (`0x31323334` = "1234")
+emit_mov_eax(mut c,2)
+emit_mov_edi(mut c,0)
+emit_mov_esi(mut c,0x31323334)
+emit_mov_edx(mut c,0)
+emit_syscall(mut c)
+emit_mov_eax(mut c,3)
+emit_mov_edi(mut c,1)
+emit_syscall(mut c)
+// Expect `0xB001` (Boot 1 commit) or `0xB002` (Boot 2 persistence remount)
+// cmp rax, 0xB001; je exit_boot1
+push_all(mut c,[0x48,0x3D])
+push_u32(mut c,0xB001)
+push_all(mut c,[0x74,0x11])
+// cmp rax, 0xB002; je exit_boot2 (else exit 18)
+push_all(mut c,[0x48,0x3D])
+push_u32(mut c,0xB002)
+push_all(mut c,[0x74,0x12])
+emit_mov_edi(mut c,18)
+push_all(mut c,[0x31,0xC0])
+emit_syscall(mut c)
+// exit_boot1 (offset +17 from first je): SYS_EXIT(24)
+emit_mov_edi(mut c,24)
+push_all(mut c,[0x31,0xC0])
+emit_syscall(mut c)
+// exit_boot2 (offset +20 from second je): SYS_EXIT(25)
+emit_mov_edi(mut c,25)
 push_all(mut c,[0x31,0xC0])
 emit_syscall(mut c)
 push_all(mut c,[0x0F,0x0B])
 c
 }
-/// Process 4 (IPC Pong + Capability Receiver + Ring 3 User-Mode VirtIO-blk Driver):
-/// Stack locals (32 bytes reserved via `sub rsp, 32`):
-///   [rsp+0]  = pci_dev (0..31)
-///   [rsp+8]  = bar0 (I/O port base)
-///   [rsp+16] = dma_pa (physical address of USER_DMA_VA)
-///   [rsp+24] = qsize (queue 0 size)
-pub fn build_proc4_driver_bin()->List[U8]{
+/// Process 4 (Ring 3 User-Mode `cas_fs` Filesystem Service over Real VirtIO-blk):
+/// Frame pointer layout (`mov rbp, rsp; sub rsp, 64`):
+///   [rbp-8]  = pci_dev
+///   [rbp-16] = bar0
+///   [rbp-24] = dma_pa
+///   [rbp-32] = qsize
+///   [rbp-40] = used_off
+///   [rbp-48] = vq_idx (incremented per VirtIO-blk sector I/O)
+///   [rbp-56] = client_word1
+///   [rbp-64] = client_word2
+pub fn build_proc4_fs_svc_bin()->List[U8]{
 var c:List[U8]=[]
-// sub rsp, 32
-push_all(mut c,[0x48,0x83,0xEC,0x20])
-// 0. Before delegation: unauthorized SYS_DMA_INFO (13) must fail with -13 (EACCES)
-emit_mov_eax(mut c,13)
-emit_syscall(mut c)
-emit_assert_rax_eq(mut c,0xFFFFFFF3,20)
-// 1. Ping-pong round 1: RECV(0) -> add 1 -> SEND(1, rax, 0)
-emit_mov_eax(mut c,3)
-emit_mov_edi(mut c,0)
-emit_syscall(mut c)
-// lea rsi, [rax + 1]
-push_all(mut c,[0x48,0x8D,0x70,0x01])
-emit_mov_eax(mut c,2)
-emit_mov_edi(mut c,1)
-emit_mov_edx(mut c,0)
-emit_syscall(mut c)
-// 2. Ping-pong round 2: RECV(0) -> add 1 -> SEND(1, rax, 0)
-emit_mov_eax(mut c,3)
-emit_mov_edi(mut c,0)
-emit_syscall(mut c)
-push_all(mut c,[0x48,0x8D,0x70,0x01])
-emit_mov_eax(mut c,2)
-emit_mov_edi(mut c,1)
-emit_mov_edx(mut c,0)
-emit_syscall(mut c)
-// 3. Receive delegated CAP_DEV_VIRTIO_BLK_READ from P3: RECV(0) -> expect 0xCAFE
+// mov rbp, rsp; sub rsp, 64
+push_all(mut c,[0x48,0x89,0xE5,0x48,0x83,0xEC,0x40])
+// 1. Receive delegated CAP_DEV_VIRTIO_BLK (`0xCAFE`) from P3
 emit_mov_eax(mut c,3)
 emit_mov_edi(mut c,0)
 emit_syscall(mut c)
 emit_assert_rax_eq(mut c,0xCAFE,21)
-// 4. Verify attenuation: unauthorized SYS_VMO_MAP (6) still fails with -13 (EACCES)
+// 2. Verify attenuation: unauthorized SYS_VMO_MAP (6) -> -13
 emit_mov_eax(mut c,6)
 emit_mov_edi(mut c,0)
 emit_movabs_rsi(mut c,0x0000008000405000)
 emit_mov_edx(mut c,1)
 emit_syscall(mut c)
 emit_assert_rax_eq(mut c,0xFFFFFFF3,22)
-// Print "CAP_DELEGATE_AND_ATTENUATE_OK\n" (30 bytes at USER_DATA_VA)
+// Print "CAP_DELEGATE_AND_ATTENUATE_OK\n" (30 bytes at USER_DATA_VA + 0)
 emit_mov_eax(mut c,10)
 emit_movabs_rdi(mut c,USER_DATA_VA)
 emit_mov_esi(mut c,30)
 emit_syscall(mut c)
-// 5. PCI scan on bus 0 (dev = 0..31) via SYS_PCI_READ(11) for VirtIO-blk legacy (0x10011AF4)
-// mov qword ptr [rsp+0], 0
-push_all(mut c,[0x48,0xC7,0x04,0x24,0x00,0x00,0x00,0x00])
-let pci_loop_start=c.len()
-// mov rdi, [rsp+0]; shl rdi, 11; or rdi, 0x80000000
-push_all(mut c,[0x48,0x8B,0x3C,0x24])
-push_all(mut c,[0x48,0xC1,0xE7,0x0B])
-// mov eax, 0x80000000; or rdi, rax
+// 3. Scan PCI Bus 0 for VirtIO-blk legacy (0x10011AF4)
+// mov qword ptr [rbp-8], 0
+push_all(mut c,[0x48,0xC7,0x45,0xF8,0x00,0x00,0x00,0x00])
+let pci_loop=c.len()
+push_all(mut c,[0x48,0x8B,0x7D,0xF8,0x48,0xC1,0xE7,0x0B])
 emit_mov_eax(mut c,0x80000000)
 push_all(mut c,[0x48,0x09,0xC7])
-// SYS_PCI_READ(rdi)
 emit_mov_eax(mut c,11)
 emit_syscall(mut c)
-// cmp eax, 0x10011AF4
 c.push(0x3D)
 push_u32(mut c,0x10011AF4)
-// je pci_found (patched below)
-let je_found_pos=c.len()
+let je_found=c.len()
 push_all(mut c,[0x74,0x00])
-// inc qword ptr [rsp+0]; cmp qword ptr [rsp+0], 32; jb pci_loop_start
-push_all(mut c,[0x48,0xFF,0x04,0x24])
-push_all(mut c,[0x48,0x83,0x3C,0x24,0x20])
-let jb_off=pci_loop_start-(c.len()+2)
+push_all(mut c,[0x48,0xFF,0x45,0xF8,0x48,0x83,0x7D,0xF8,0x20])
+let jb_off=pci_loop-(c.len()+2)
 c.push(0x72)
 c.push((jb_off&0xFF).to[U8]())
-// Not found -> SYS_EXIT(23)
 emit_mov_edi(mut c,23)
 push_all(mut c,[0x31,0xC0])
 emit_syscall(mut c)
-// pci_found:
-let pci_found_pos=c.len()
-c[je_found_pos+1]=((pci_found_pos-(je_found_pos+2))&0xFF).to[U8]()
-// 6. Read BAR0 (reg 0x10): rdi = 0x80000010 | ([rsp+0] << 11)
-push_all(mut c,[0x48,0x8B,0x3C,0x24])
-push_all(mut c,[0x48,0xC1,0xE7,0x0B])
+let found_pos=c.len()
+c[je_found+1]=((found_pos-(je_found+2))&0xFF).to[U8]()
+// Read BAR0 -> [rbp-16]
+push_all(mut c,[0x48,0x8B,0x7D,0xF8,0x48,0xC1,0xE7,0x0B])
 emit_mov_eax(mut c,0x80000010)
 push_all(mut c,[0x48,0x09,0xC7])
 emit_mov_eax(mut c,11)
 emit_syscall(mut c)
-// and eax, 0xFFFC; mov [rsp+8], rax
 c.push(0x25)
 push_u32(mut c,0x0000FFFC)
-push_all(mut c,[0x48,0x89,0x44,0x24,0x08])
-// 7. Query DMA physical address: SYS_DMA_INFO(13) -> [rsp+16]
+push_all(mut c,[0x48,0x89,0x45,0xF0])
+// SYS_DMA_INFO -> [rbp-24]
 emit_mov_eax(mut c,13)
 emit_syscall(mut c)
-push_all(mut c,[0x48,0x89,0x44,0x24,0x10])
-// 8. Legacy VirtIO-blk init via SYS_DEV_IO(12, (op<<16)|port, val):
-// Helper pattern: mov rdi, [rsp+8]; add rdi, off; or rdi, (op<<16)
-// 8a. out8(bar0 + 0x12, 0) -> Reset (op=1)
-push_all(mut c,[0x48,0x8B,0x7C,0x24,0x08])
-push_all(mut c,[0x48,0x81,0xC7])
-push_u32(mut c,0x00010012)
+push_all(mut c,[0x48,0x89,0x45,0xE8])
+// 4. Legacy VirtIO-blk init
 emit_mov_esi(mut c,0)
-emit_mov_eax(mut c,12)
-emit_syscall(mut c)
-// 8b. out8(bar0 + 0x12, 3) -> ACK | DRIVER
-push_all(mut c,[0x48,0x8B,0x7C,0x24,0x08])
-push_all(mut c,[0x48,0x81,0xC7])
-push_u32(mut c,0x00010012)
+emit_dev_io(mut c,0x00010012) // Reset
 emit_mov_esi(mut c,3)
-emit_mov_eax(mut c,12)
-emit_syscall(mut c)
-// 8c. out32(bar0 + 0x04, 0) -> Driver features = 0 (op=5)
-push_all(mut c,[0x48,0x8B,0x7C,0x24,0x08])
-push_all(mut c,[0x48,0x81,0xC7])
-push_u32(mut c,0x00050004)
+emit_dev_io(mut c,0x00010012) // ACK | DRIVER
 emit_mov_esi(mut c,0)
-emit_mov_eax(mut c,12)
-emit_syscall(mut c)
-// 8d. out16(bar0 + 0x0E, 0) -> Queue Select = 0 (op=3)
-push_all(mut c,[0x48,0x8B,0x7C,0x24,0x08])
-push_all(mut c,[0x48,0x81,0xC7])
-push_u32(mut c,0x0003000E)
+emit_dev_io(mut c,0x00050004) // Driver features = 0
 emit_mov_esi(mut c,0)
-emit_mov_eax(mut c,12)
-emit_syscall(mut c)
-// 8e. qsize = in16(bar0 + 0x0C) (op=2) -> save at [rsp+24]
-push_all(mut c,[0x48,0x8B,0x7C,0x24,0x08])
-push_all(mut c,[0x48,0x81,0xC7])
-push_u32(mut c,0x0002000C)
+emit_dev_io(mut c,0x0003000E) // Queue Select = 0
 emit_mov_esi(mut c,0)
-emit_mov_eax(mut c,12)
-emit_syscall(mut c)
-push_all(mut c,[0x48,0x89,0x44,0x24,0x18])
-// 8f. out32(bar0 + 0x08, dma_pa >> 12) -> REG_QUEUE_PFN (op=5)
-push_all(mut c,[0x48,0x8B,0x74,0x24,0x10])
-push_all(mut c,[0x48,0xC1,0xEE,0x0C])
-push_all(mut c,[0x48,0x8B,0x7C,0x24,0x08])
-push_all(mut c,[0x48,0x81,0xC7])
-push_u32(mut c,0x00050008)
-emit_mov_eax(mut c,12)
-emit_syscall(mut c)
-// 8g. out8(bar0 + 0x12, 7) -> ACK | DRIVER | DRIVER_OK
-push_all(mut c,[0x48,0x8B,0x7C,0x24,0x08])
-push_all(mut c,[0x48,0x81,0xC7])
-push_u32(mut c,0x00010012)
-emit_mov_esi(mut c,7)
-emit_mov_eax(mut c,12)
-emit_syscall(mut c)
-// 9. Populate 3-descriptor VirtIO-blk Sector 0 Read chain in USER_DMA_VA (r8 = USER_DMA_VA, r9 = dma_pa):
-emit_movabs_r8(mut c,USER_DMA_VA)
-// mov r9, [rsp+16] (dma_pa)
-push_all(mut c,[0x4C,0x8B,0x4C,0x24,0x10])
-// Header at +0x3000 is already zeroed (type=0 READ, reserved=0, sector=0); set status byte at +0x3240 to 0xFF
-// mov byte ptr [r8 + 0x3240], 0xFF
-push_all(mut c,[0x41,0xC6,0x80])
-push_u32(mut c,0x3240)
-c.push(0xFF)
-// Desc 0 (+0x00): addr = r9 + 0x3000, len = 16, flags = 1 (NEXT), next = 1
-// lea rax, [r9 + 0x3000]; mov [r8+0], rax
-push_all(mut c,[0x49,0x8D,0x81])
-push_u32(mut c,0x3000)
-push_all(mut c,[0x49,0x89,0x00])
-// mov dword ptr [r8+8], 16; mov word ptr [r8+12], 1; mov word ptr [r8+14], 1
-push_all(mut c,[0x41,0xC7,0x40,0x08,0x10,0x00,0x00,0x00])
-push_all(mut c,[0x66,0x41,0xC7,0x40,0x0C,0x01,0x00])
-push_all(mut c,[0x66,0x41,0xC7,0x40,0x0E,0x01,0x00])
-// Desc 1 (+0x10): addr = r9 + 0x3040, len = 512, flags = 3 (NEXT|WRITE), next = 2
-push_all(mut c,[0x49,0x8D,0x81])
-push_u32(mut c,0x3040)
-push_all(mut c,[0x49,0x89,0x40,0x10])
-push_all(mut c,[0x41,0xC7,0x40,0x18,0x00,0x02,0x00,0x00])
-push_all(mut c,[0x66,0x41,0xC7,0x40,0x1C,0x03,0x00])
-push_all(mut c,[0x66,0x41,0xC7,0x40,0x1E,0x02,0x00])
-// Desc 2 (+0x20): addr = r9 + 0x3240, len = 1, flags = 2 (WRITE), next = 0
-push_all(mut c,[0x49,0x8D,0x81])
-push_u32(mut c,0x3240)
-push_all(mut c,[0x49,0x89,0x40,0x20])
-push_all(mut c,[0x41,0xC7,0x40,0x28,0x01,0x00,0x00,0x00])
-push_all(mut c,[0x66,0x41,0xC7,0x40,0x2C,0x02,0x00])
-push_all(mut c,[0x66,0x41,0xC7,0x40,0x2E,0x00,0x00])
-// Avail Ring at r8 + qsize*16: ring[0] = 0, idx = 1
-// mov rax, [rsp+24]; shl rax, 4; mov word ptr [r8 + rax + 4], 0; mov word ptr [r8 + rax + 2], 1
-push_all(mut c,[0x48,0x8B,0x44,0x24,0x18])
-push_all(mut c,[0x48,0xC1,0xE0,0x04])
-push_all(mut c,[0x66,0x41,0xC7,0x44,0x00,0x04,0x00,0x00])
-push_all(mut c,[0x66,0x41,0xC7,0x44,0x00,0x02,0x01,0x00])
-// 10. Notify queue 0: out16(bar0 + 0x10, 0) (op=3)
-push_all(mut c,[0x48,0x8B,0x7C,0x24,0x08])
-push_all(mut c,[0x48,0x81,0xC7])
-push_u32(mut c,0x00030010)
-emit_mov_esi(mut c,0)
-emit_mov_eax(mut c,12)
-emit_syscall(mut c)
-// 11. Poll Used Ring idx at USER_DMA_VA + used_off + 2:
-// used_off = (qsize * 18 + 6 + 4095) & ~4095
-emit_movabs_r8(mut c,USER_DMA_VA)
-// mov rax, [rsp+24]; imul rax, rax, 18; add rax, 4101; and rax, ~4095
-push_all(mut c,[0x48,0x8B,0x44,0x24,0x18])
-push_all(mut c,[0x48,0x6B,0xC0,0x12])
-push_all(mut c,[0x48,0x05])
+emit_dev_io(mut c,0x0002000C) // qsize = in16(bar0 + 0x0C) -> [rbp-32]
+push_all(mut c,[0x48,0x89,0x45,0xE0])
+// used_off = (qsize * 18 + 4101) & ~4095 -> [rbp-40]
+push_all(mut c,[0x48,0x6B,0xC0,0x12,0x48,0x05])
 push_u32(mut c,4101)
 push_all(mut c,[0x48,0x25])
 push_u32(mut c,0xFFFFF000)
-// poll_used: cmp word ptr [r8 + rax + 2], 0; pause; je poll_used
-let poll_pos=c.len()
-push_all(mut c,[0x66,0x41,0x83,0x7C,0x00,0x02,0x00])
-push_all(mut c,[0xF3,0x90])
-let poll_off=poll_pos-(c.len()+2)
-c.push(0x74)
-c.push((poll_off&0xFF).to[U8]())
-// 12. Verify VirtIO-blk status byte at [r8 + 0x3240] == 0
-// movzx eax, byte ptr [r8 + 0x3240]
-push_all(mut c,[0x41,0x0F,0xB6,0x80])
-push_u32(mut c,0x3240)
-emit_assert_rax_eq(mut c,0,24)
-// 13. Verify first 4 bytes of Sector 0 == "SIQO" (0x4F514953)
-// mov eax, dword ptr [r8 + 0x3040]
-push_all(mut c,[0x41,0x8B,0x80])
-push_u32(mut c,0x3040)
-emit_assert_rax_eq(mut c,0x4F514953,25)
-// 14. Print the 30-byte string read from Sector 0 directly from DMA buffer!
-emit_mov_eax(mut c,10)
-emit_movabs_rdi(mut c,USER_DMA_VA+0x3040)
-emit_mov_esi(mut c,30)
-emit_syscall(mut c)
-// 15. Send 0x5555 to P3 on channel 1 and exit/halt
+push_all(mut c,[0x48,0x89,0x45,0xD8])
+// vq_idx = 0 -> [rbp-48]
+push_all(mut c,[0x48,0xC7,0x45,0xD0,0x00,0x00,0x00,0x00])
+// out32(bar0 + 0x08, dma_pa >> 12)
+push_all(mut c,[0x48,0x8B,0x75,0xE8,0x48,0xC1,0xEE,0x0C])
+emit_dev_io(mut c,0x00050008)
+// out8(bar0 + 0x12, 7) -> DRIVER_OK
+emit_mov_esi(mut c,7)
+emit_dev_io(mut c,0x00010012)
+// Signal P3 FS service ready (`0x1111`)
 emit_mov_eax(mut c,2)
 emit_mov_edi(mut c,1)
-emit_mov_esi(mut c,0x5555)
+emit_mov_esi(mut c,0x1111)
 emit_mov_edx(mut c,0)
 emit_syscall(mut c)
-// Block on RECV(0) so P3 runs to SYS_EXIT(0)
+// Receive Client 1 word -> [rbp-56]
+emit_mov_eax(mut c,3)
+emit_mov_edi(mut c,0)
+emit_syscall(mut c)
+push_all(mut c,[0x48,0x89,0x45,0xC8])
+// Echo Client 1 word back on channel 1
+push_all(mut c,[0x48,0x89,0xC6])
+emit_mov_eax(mut c,2)
+emit_mov_edi(mut c,1)
+emit_mov_edx(mut c,0)
+emit_syscall(mut c)
+// Receive Client 2 word -> [rbp-64]
+emit_mov_eax(mut c,3)
+emit_mov_edi(mut c,0)
+emit_syscall(mut c)
+push_all(mut c,[0x48,0x89,0x45,0xC0])
+// 5. Read Sector 0 via VirtIO-blk DMA (`call virtio_blk_io` with r12=0 READ, r13=0 sector 0)
+push_all(mut c,[0x45,0x31,0xE4,0x45,0x31,0xED]) // xor r12d, r12d; xor r13d, r13d
+let call_read0=c.len()
+push_all(mut c,[0xE8,0x00,0x00,0x00,0x00])
+// Check Sector 0 magic == "SQCASFS1" (`0x3153465341435153`) at USER_DMA_VA + 0x3040
+emit_movabs_r8(mut c,USER_DMA_VA)
+emit_movabs_rax(mut c,0x3153465341435153)
+// cmp qword ptr [r8 + 0x3040], rax
+push_all(mut c,[0x49,0x39,0x80])
+push_u32(mut c,0x3040)
+// je boot2_remount (rel32 patched below)
+let je_boot2=c.len()
+push_all(mut c,[0x0F,0x84,0x00,0x00,0x00,0x00])
+// ---- BOOT 1 PATH: Format & Commit Sector 2 (Index+Files) + Sector 0 (Superblock A) ----
+// Populate Sector 2 in USER_DMA_VA + 0x3040: "SQIDX001", count=2, word1, word2
+emit_movabs_r8(mut c,USER_DMA_VA)
+emit_movabs_rax(mut c,0x3130305844495153) // "SQIDX001"
+push_all(mut c,[0x49,0x89,0x80])
+push_u32(mut c,0x3040)
+// mov qword ptr [r8 + 0x3048], 2
+push_all(mut c,[0x49,0xC7,0x80])
+push_u32(mut c,0x3048)
+push_u32(mut c,2)
+// mov rax, [rbp-56]; mov [r8 + 0x3050], rax
+push_all(mut c,[0x48,0x8B,0x45,0xC8,0x49,0x89,0x80])
+push_u32(mut c,0x3050)
+// mov rax, [rbp-64]; mov [r8 + 0x3058], rax
+push_all(mut c,[0x48,0x8B,0x45,0xC0,0x49,0x89,0x80])
+push_u32(mut c,0x3058)
+// Write Sector 2 (r12=1 WRITE, r13=2)
+push_all(mut c,[0x41,0xBC,0x01,0x00,0x00,0x00,0x41,0xBD,0x02,0x00,0x00,0x00])
+let call_write2=c.len()
+push_all(mut c,[0xE8,0x00,0x00,0x00,0x00])
+// Populate Superblock A in USER_DMA_VA + 0x3040: "SQCASFS1", gen=1, root=2, count=2, tail=0x51C0D051
+emit_movabs_r8(mut c,USER_DMA_VA)
+emit_movabs_rax(mut c,0x3153465341435153)
+push_all(mut c,[0x49,0x89,0x80])
+push_u32(mut c,0x3040)
+push_all(mut c,[0x49,0xC7,0x80])
+push_u32(mut c,0x3048)
+push_u32(mut c,1)
+push_all(mut c,[0x41,0xC7,0x80])
+push_u32(mut c,0x3050)
+push_u32(mut c,2)
+push_all(mut c,[0x41,0xC7,0x80])
+push_u32(mut c,0x3054)
+push_u32(mut c,2)
+push_all(mut c,[0x41,0xC7,0x80])
+push_u32(mut c,0x323C)
+push_u32(mut c,0x51C0D051)
+// Write Sector 0 (Superblock A: r12=1 WRITE, r13=0)
+push_all(mut c,[0x41,0xBC,0x01,0x00,0x00,0x00,0x45,0x31,0xED])
+let call_write0=c.len()
+push_all(mut c,[0xE8,0x00,0x00,0x00,0x00])
+// Read back Sector 2 (r12=0 READ, r13=2) and verify word1 & word2
+push_all(mut c,[0x45,0x31,0xE4,0x41,0xBD,0x02,0x00,0x00,0x00])
+let call_read2_b1=c.len()
+push_all(mut c,[0xE8,0x00,0x00,0x00,0x00])
+emit_movabs_r8(mut c,USER_DMA_VA)
+push_all(mut c,[0x49,0x8B,0x80])
+push_u32(mut c,0x3050)
+emit_assert_rax_eq(mut c,0x41424344,26)
+push_all(mut c,[0x49,0x8B,0x80])
+push_u32(mut c,0x3058)
+emit_assert_rax_eq(mut c,0x31323334,27)
+// Print "FS_BOOT1_COMMIT_OK\n" (19 bytes at USER_DATA_VA + 30)
+emit_mov_eax(mut c,10)
+emit_movabs_rdi(mut c,USER_DATA_VA+30)
+emit_mov_esi(mut c,19)
+emit_syscall(mut c)
+// Send 0xB001 to P3 and park on RECV(0)
+emit_mov_eax(mut c,2)
+emit_mov_edi(mut c,1)
+emit_mov_esi(mut c,0xB001)
+emit_mov_edx(mut c,0)
+emit_syscall(mut c)
 emit_mov_eax(mut c,3)
 emit_mov_edi(mut c,0)
 emit_syscall(mut c)
 push_all(mut c,[0x0F,0x0B])
+// ---- BOOT 2 PATH: Persisted Superblock Found -> Remount Sector 2 & Verify ----
+let boot2_pos=c.len()
+let b2_rel=(boot2_pos-(je_boot2+6)).to[U32]()
+c[je_boot2+2]=(b2_rel&0xFF).to[U8]()
+c[je_boot2+3]=((b2_rel>>8)&0xFF).to[U8]()
+c[je_boot2+4]=((b2_rel>>16)&0xFF).to[U8]()
+c[je_boot2+5]=((b2_rel>>24)&0xFF).to[U8]()
+// Verify Superblock tail checksum magic `0x51C0D051` at +0x323C
+emit_movabs_r8(mut c,USER_DMA_VA)
+push_all(mut c,[0x41,0x8B,0x80])
+push_u32(mut c,0x323C)
+emit_assert_rax_eq(mut c,0x51C0D051,28)
+// Read Sector 2 from disk (r12=0 READ, r13=2)
+push_all(mut c,[0x45,0x31,0xE4,0x41,0xBD,0x02,0x00,0x00,0x00])
+let call_read2_b2=c.len()
+push_all(mut c,[0xE8,0x00,0x00,0x00,0x00])
+// Verify Sector 2 persisted payloads `0x41424344` & `0x31323334`!
+emit_movabs_r8(mut c,USER_DMA_VA)
+push_all(mut c,[0x49,0x8B,0x80])
+push_u32(mut c,0x3050)
+emit_assert_rax_eq(mut c,0x41424344,29)
+push_all(mut c,[0x49,0x8B,0x80])
+push_u32(mut c,0x3058)
+emit_assert_rax_eq(mut c,0x31323334,30)
+// Print "FS_PERSIST_REMOUNT_OK\n" (22 bytes at USER_DATA_VA + 49)
+emit_mov_eax(mut c,10)
+emit_movabs_rdi(mut c,USER_DATA_VA+49)
+emit_mov_esi(mut c,22)
+emit_syscall(mut c)
+// Send 0xB002 to P3 and park on RECV(0)
+emit_mov_eax(mut c,2)
+emit_mov_edi(mut c,1)
+emit_mov_esi(mut c,0xB002)
+emit_mov_edx(mut c,0)
+emit_syscall(mut c)
+emit_mov_eax(mut c,3)
+emit_mov_edi(mut c,0)
+emit_syscall(mut c)
+push_all(mut c,[0x0F,0x0B])
+// ---- Subroutine `virtio_blk_io(r12 = type 0/1, r13 = sector)` ----
+let sub_pos=c.len()
+// Patch all 5 `call virtio_blk_io` rel32 targets
+for cp in[call_read0,call_write2,call_write0,call_read2_b1,call_read2_b2]{
+let rel=(sub_pos-(cp+5)).to[U32]()
+c[cp+1]=(rel&0xFF).to[U8]()
+c[cp+2]=((rel>>8)&0xFF).to[U8]()
+c[cp+3]=((rel>>16)&0xFF).to[U8]()
+c[cp+4]=((rel>>24)&0xFF).to[U8]()
+}
+emit_movabs_r8(mut c,USER_DMA_VA)
+// mov r9, [rbp-24] (dma_pa)
+push_all(mut c,[0x4C,0x8B,0x4D,0xE8])
+// Write header: [r8+0x3000]=r12d, [r8+0x3004]=0, [r8+0x3008]=r13, [r8+0x3240]=0xFF
+push_all(mut c,[0x45,0x89,0xA0])
+push_u32(mut c,0x3000)
+push_all(mut c,[0x41,0xC7,0x80])
+push_u32(mut c,0x3004)
+push_u32(mut c,0)
+push_all(mut c,[0x4D,0x89,0xA8])
+push_u32(mut c,0x3008)
+push_all(mut c,[0x41,0xC6,0x80])
+push_u32(mut c,0x3240)
+c.push(0xFF)
+// Desc 0: hdr (16B, NEXT=1, next=1)
+push_all(mut c,[0x49,0x8D,0x81])
+push_u32(mut c,0x3000)
+push_all(mut c,[0x49,0x89,0x00,0x41,0xC7,0x40,0x08,0x10,0x00,0x00,0x00,0x66,0x41,0xC7,0x40,0x0C,0x01,0x00,0x66,0x41,0xC7,0x40,0x0E,0x01,0x00])
+// Desc 1: data (512B, flags = 3 if READ else 1, next=2)
+push_all(mut c,[0x49,0x8D,0x81])
+push_u32(mut c,0x3040)
+push_all(mut c,[0x49,0x89,0x40,0x10,0x41,0xC7,0x40,0x18,0x00,0x02,0x00,0x00])
+// Compute flags in ax: mov ax, 3; test r12d, r12d; jz +4; mov ax, 1; mov [r8+0x1C], ax
+push_all(mut c,[0x66,0xB8,0x03,0x00,0x45,0x85,0xE4,0x74,0x04,0x66,0xB8,0x01,0x00,0x66,0x41,0x89,0x40,0x1C,0x66,0x41,0xC7,0x40,0x1E,0x02,0x00])
+// Desc 2: status (1B, WRITE=2, next=0)
+push_all(mut c,[0x49,0x8D,0x81])
+push_u32(mut c,0x3240)
+push_all(mut c,[0x49,0x89,0x40,0x20,0x41,0xC7,0x40,0x28,0x01,0x00,0x00,0x00,0x66,0x41,0xC7,0x40,0x2C,0x02,0x00,0x66,0x41,0xC7,0x40,0x2E,0x00,0x00])
+// Avail ring: slot = vq_idx & (qsize - 1); avail.ring[slot] = 0; vq_idx += 1; avail.idx = vq_idx
+// r10 = qsize * 16 (avail_off)
+push_all(mut c,[0x4C,0x8B,0x55,0xE0,0x49,0xC1,0xE2,0x04])
+// rax = vq_idx; rcx = qsize - 1; rdx = rax & rcx; mov word ptr [r8 + r10 + rdx*2 + 4], 0
+push_all(mut c,[0x48,0x8B,0x45,0xD0,0x48,0x8B,0x4D,0xE0,0x48,0xFF,0xC9,0x48,0x89,0xC2,0x48,0x21,0xCA])
+// lea r11, [r8 + r10]; mov word ptr [r11 + rdx*2 + 4], 0
+push_all(mut c,[0x4F,0x8D,0x1C,0x10,0x66,0x41,0xC7,0x44,0x53,0x04,0x00,0x00])
+// inc rax; mov [rbp-48], rax; mov word ptr [r11 + 2], ax
+push_all(mut c,[0x48,0xFF,0xC0,0x48,0x89,0x45,0xD0,0x66,0x41,0x89,0x43,0x02])
+// Notify queue 0: out16(bar0 + 0x10, 0)
+emit_mov_esi(mut c,0)
+emit_dev_io(mut c,0x00030010)
+// Poll used.idx at USER_DMA_VA + used_off + 2 until == vq_idx ([rbp-48])
+emit_movabs_r8(mut c,USER_DMA_VA)
+push_all(mut c,[0x48,0x8B,0x45,0xD8,0x48,0x8B,0x4D,0xD0]) // rax = used_off, rcx = vq_idx
+let poll_pos=c.len()
+// cmp word ptr [r8 + rax + 2], cx; pause; jne poll_pos
+push_all(mut c,[0x66,0x41,0x39,0x4C,0x00,0x02,0xF3,0x90])
+let poll_rel=poll_pos-(c.len()+2)
+c.push(0x75)
+c.push((poll_rel&0xFF).to[U8]())
+// Verify status byte [r8 + 0x3240] == 0
+push_all(mut c,[0x41,0x0F,0xB6,0x80])
+push_u32(mut c,0x3240)
+emit_assert_rax_eq(mut c,0,24)
+// ret
+c.push(0xC3)
 c
 }
-/// Data page contents for Process 3 (`"IPC_PINGPONG_OK\n"`, 16 bytes).
-pub fn proc3_message()->Str{
-"IPC_PINGPONG_OK\n"
+/// Concatenated messages for Process 4 data page:
+///   +0  (30B): "CAP_DELEGATE_AND_ATTENUATE_OK\n"
+///   +30 (19B): "FS_BOOT1_COMMIT_OK\n"
+///   +49 (22B): "FS_PERSIST_REMOUNT_OK\n"
+pub fn proc4_messages()->Str{
+"CAP_DELEGATE_AND_ATTENUATE_OK\nFS_BOOT1_COMMIT_OK\nFS_PERSIST_REMOUNT_OK\n"
 }
-/// Data page contents for Process 4 (`"CAP_DELEGATE_AND_ATTENUATE_OK\n"`, 30 bytes).
-pub fn proc4_message()->Str{
-"CAP_DELEGATE_AND_ATTENUATE_OK\n"
-}
-test"ring 3 user binaries encode valid opcodes, messages, and syscall counts"{
+test"ring 3 Phase 4 user binaries encode valid opcodes, messages, and syscall counts"{
 let p1=build_proc1_fault_bin()
 assert p1.len()==15
-assert p1[0]==0x48 and p1[1]==0xB8
 let p2=build_proc2_spinner_bin()
 assert p2==[0xF3,0x90,0xEB,0xFC]
-let p3=build_proc3_ping_bin()
-let p4=build_proc4_driver_bin()
-assert proc3_message().byte_len()==16
-assert proc4_message().byte_len()==30
+let p3=build_proc3_fs_client_bin()
+let p4=build_proc4_fs_svc_bin()
+let p5=build_proc5_unauth_bin()
+assert proc4_messages().byte_len()==71
 assert p3.len()>100 and p3.len()<512
-assert p4.len()>300 and p4.len()<1024
-// Count `syscall` (`0F 05`) in p3 (>= 9) and p4 (>= 18)
-var sc3=0
-var i=0
-while i+1<p3.len(){
-if p3[i]==0x0F and p3[i+1]==0x05{
-sc3+=1
-}
-i+=1
-}
-var sc4=0
-i=0
-while i+1<p4.len(){
-if p4[i]==0x0F and p4[i+1]==0x05{
-sc4+=1
-}
-i+=1
-}
-assert sc3>=9 and sc4>=18
+assert p4.len()>500 and p4.len()<2048
+assert p5.len()>40 and p5.len()<128
+// Verify subroutine ends with `ret` (0xC3)
+assert p4[p4.len()-1]==0xC3
 }

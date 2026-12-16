@@ -1,12 +1,14 @@
 # `user_bin`
 
-Pure Siqod builders and byte-level verifiers for SiqodOS Phase 2 + Phase 3 Ring 3 flat user binaries and the Ring 0 `IA32_LSTAR` `syscall`/`sysretq` trampoline:
+Pure Siqod builders and byte-level verifiers for SiqodOS Ring 0 trampolines and Ring 3 flat user binaries:
 
-- `trampoline`: Encodes the Ring 0 `IA32_LSTAR` trampoline (`swapgs`, stack switch via GS per-CPU block, argument save, `int 0x80` dispatch into pure Siqod `@interrupt(128)`, restore, `swapgs`, `sysretq`).
-- `programs`: Encodes four flat Ring 3 x86-64 user binaries embedded into `os/kernel`:
-  - `proc1_fault`: Intentional Ring 3 → Ring 0 Higher-Half write (`0xFFFF880000000000`) to prove MMU fault isolation.
-  - `proc2_spinner`: Infinite Ring 3 spin loop (`pause; jmp -4`) to prove hardware LAPIC timer preemption.
-  - `proc3_ping`: Blocking/waking IPC ping-pong, illegal capability escalation rejection, and monotone capability delegation (`CAP_DEV_VIRTIO_BLK`).
-  - `proc4_driver`: IPC pong, attenuated capability denial check, and full Ring 3 user-mode Legacy VirtIO-blk PCI driver reading Sector 0 via DMA.
+- `trampoline`: Ring 0 `IA32_LSTAR` `syscall`/`sysretq` trampoline (`swapgs`, per-CPU GS stack switch, `int 0x80` dispatch, `swapgs`, `sysretq`).
+- `ap_trampoline`: 512-byte 16-bit Real Mode → 32-bit PAE → 64-bit Long Mode SMP AP startup trampoline at `0x8000` (SIPI vector `0x08`) with per-CPU `swapgs`, `lock xadd`, and `lock cmpxchg` spinlock.
+- `programs`: Flat Ring 3 x86-64 user binaries embedded into `os/kernel`:
+  - `proc1_fault`: Intentional Higher-Half write (`#PF` fault isolation).
+  - `proc2_spinner`: Infinite Ring 3 spin loop (`pause; jmp -4`).
+  - `proc5_unauth`: Unauthorized `Cap.None` client verifying `-13` (`EACCES`) on IPC and DMA syscalls.
+  - `proc3_fs_client`: Capability delegator + authorized IPC filesystem client.
+  - `proc4_fs_svc`: Ring 3 user-mode VirtIO-blk + CoW `cas_fs` filesystem service supporting real DMA reads/writes and reboot persistence.
 
 Zero `unsafe` code, zero capabilities required (`caps.allow = []`).
