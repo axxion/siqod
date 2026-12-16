@@ -10,6 +10,8 @@ fn sys_fixed()->U64
 fn sys_sp()->U64
 @intrinsic
 fn sys_call(f:U64,a:U64,b:U64,c:U64,d:U64,e:U64,g:U64)->U64
+@intrinsic
+fn sys_call10(f:U64,a:U64,b:U64,c:U64,d:U64,e:U64,g:U64,h:U64,i:U64,j:U64,k:U64)->U64
 /// The error bit of an `EFI_STATUS` (the high bit).
 pub const ERROR_BIT:U64=0x8000000000000000
 pub const SUCCESS:U64=0
@@ -45,6 +47,29 @@ pub const PIXEL_RGBX:Int=0
 pub const PIXEL_BGRX:Int=1
 pub const PIXEL_BIT_MASK:Int=2
 pub const PIXEL_BLT_ONLY:Int=3
+/// `EFI_GRAPHICS_OUTPUT_BLT_OPERATION` (12.9).
+pub const BLT_VIDEO_FILL:Int=0
+pub const BLT_VIDEO_TO_BUFFER:Int=1
+pub const BLT_BUFFER_TO_VIDEO:Int=2
+pub const BLT_VIDEO_TO_VIDEO:Int=3
+/// The open modes of `EFI_FILE_PROTOCOL.Open` (13.5): read, read and write, and read and write creating the file when it is not there.
+pub const OPEN_READ:U64=1
+pub const OPEN_WRITE:U64=3
+pub const OPEN_CREATE:U64=0x8000000000000003
+/// The attribute bit of a directory in `FileInfo.attribute`.
+pub const ATTR_DIRECTORY:U64=0x10
+/// `EFI_EVENT` types: a timer (set with `set_timer`).
+pub const EVT_TIMER:U32=0x80000000
+/// `EFI_TIMER_DELAY`: cancel, every `ticks`, once after `ticks` (units of 100 nanoseconds).
+pub const TIMER_CANCEL:Int=0
+pub const TIMER_PERIODIC:Int=1
+pub const TIMER_RELATIVE:Int=2
+/// The attributes of a variable (8.2): kept across reboots, readable by boot services, readable by the runtime services.
+pub const VARIABLE_NON_VOLATILE:U32=1
+pub const VARIABLE_BOOTSERVICE_ACCESS:U32=2
+pub const VARIABLE_RUNTIME_ACCESS:U32=4
+/// The attribute of a memory descriptor that the runtime services need after the exit.
+pub const MEMORY_RUNTIME:U64=0x8000000000000000
 /// `EFI_RESET_TYPE`.
 pub const RESET_COLD:Int=0
 pub const RESET_WARM:Int=1
@@ -173,6 +198,14 @@ uefi.guid("5b1b31a1-9562-11d2-8e3f-00a0c969723b")
 /// `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID`.
 pub fn simple_file_system_guid()->uefi.Guid{
 uefi.guid("964e5b22-6459-11d2-8e39-00a0c969723b")
+}
+/// `EFI_FILE_INFO_ID` (the information type `GetInfo` of a file takes for its name and size).
+pub fn file_info_guid()->uefi.Guid{
+uefi.guid("09576e92-6d3f-11d2-8e39-00a0c969723b")
+}
+/// `EFI_GLOBAL_VARIABLE` (the vendor GUID of `BootOrder`, `SecureBoot`, `PlatformLang` and the like).
+pub fn global_variable_guid()->uefi.Guid{
+uefi.guid("8be4df61-93ca-11d2-aa0d-00e098032b8c")
 }
 /// `EFI_ACPI_20_TABLE_GUID` (a pointer to the RSDP of ACPI 2.0 or later in the configuration table).
 pub fn acpi20_guid()->uefi.Guid{
@@ -356,6 +389,21 @@ pub unload:Ptr[U8]
 pub struct SimpleFileSystem{
 pub revision:U64
 pub open_volume:Ptr[U8]
+}
+/// `EFI_FILE_PROTOCOL` (13.5): the revision and the entries of version 1, in order.
+@layout(c)
+pub struct FileProtocol{
+pub revision:U64
+pub open:Ptr[U8]
+pub close:Ptr[U8]
+pub delete:Ptr[U8]
+pub read:Ptr[U8]
+pub write:Ptr[U8]
+pub get_position:Ptr[U8]
+pub set_position:Ptr[U8]
+pub get_info:Ptr[U8]
+pub set_info:Ptr[U8]
+pub flush:Ptr[U8]
 }
 /// `EFI_CONFIGURATION_TABLE` (4.6).
 @layout(c)
@@ -577,6 +625,35 @@ let p:Ptr[U8]=Ptr.from_addr(self.base)
 p.free()
 }
 }
+/// Writes the virtual address (`virt_start`, offset 16 of the record) of entry `i`: what `set_virtual_address_map` takes from the regions of the runtime services.
+pub fn set_virtual_start(self,i:Int,addr:U64)!unsafe{
+if i<0 or i>=self.len(){
+panic("memory map entry {i} out of range 0..{self.len()}")
+}
+uefi.wr(self.base+(i.to[U64]()*self.desc_size)+16,addr)
+}
+}
+/// `SetVirtualAddressMap` (a runtime service, callable once, after `exit_boot_services` only: `UNSUPPORTED` before, without calling the firmware): tells the firmware where
+/// the OS will map its runtime regions, so that it converts the pointers inside them. `m` is the map `exit_boot_services` gave, with `set_virtual_start` called for every
+/// entry whose attribute has `MEMORY_RUNTIME`; the kernel must have those regions mapped at the new addresses before the call returns the firmware to them. After it
+/// the boot-time addresses of the runtime services are gone: `runtime_services()` (read from the system table) is only good while the old addresses are still mapped.
+pub fn set_virtual_address_map(m:uefi.MemoryMap)->Res[(),uefi.Status]!unsafe{
+if not uefi.exited(){
+return err(uefi.gone())
+}
+let rt=uefi.runtime_services()
+uefi.check(uefi.call(rt.set_virtual_address_map,m.size,m.desc_size,m.desc_version.to[U64](),m.base,0))
+}
+/// `set_virtual_address_map` for a kernel that keeps the firmware's mapping (virtual = physical): the runtime regions of `m` get their physical address as the virtual one, the other
+/// entries are left as they are. This is the simplest valid call and what a kernel that maps physical memory 1:1 can use; a kernel with its own layout sets each address itself.
+pub fn set_virtual_address_map_identity(m:uefi.MemoryMap)->Res[(),uefi.Status]!unsafe{
+for i in 0..m.len(){
+let d=m.get(i)
+if (d.attr&uefi.MEMORY_RUNTIME)!=0{
+m.set_virtual_start(i,d.phys_start)
+}
+}
+uefi.set_virtual_address_map(m)
 }
 /// The name the specification gives a memory type (`BOOT_SERVICES_DATA`).
 pub fn memory_type_name(kind:Int)->Str{
@@ -648,7 +725,7 @@ err(uefi.failed(uefi.BUFFER_TOO_SMALL))
 ///
 /// What the program may do afterwards: run, read and write memory it owns (the heap's pages are `LOADER_DATA`, the image stays where it is), call the runtime
 /// services (`get_time`, `reset_system`, variables), read the framebuffer and the configuration tables. What it may not: any boot service (`allocate_pages`,
-/// `locate_protocol`, `stall`, events), the console (`io.print` writes nothing) and the keyboard; these give `UNSUPPORTED` here and a fault if called raw. A heap
+/// `locate_protocol`, `stall`, events), the console (`io.print` goes to COM1 instead) and the keyboard; these give `UNSUPPORTED` here and a fault if called raw. A heap
 /// that came from `AllocatePages` takes no more pages (`out of memory` when its region is used up: leave room before the call). The firmware's stack is boot
 /// services memory that the OS may take: a kernel switches to a stack of its own soon.
 pub fn exit_boot_services()->Res[uefi.MemoryMap,uefi.Status]!unsafe{
@@ -827,8 +904,8 @@ let _=again
 }
 // ---------------------------------------------------------------- the Graphics Output Protocol
 /// The linear framebuffer of a graphics mode: `width` by `height` pixels of 32 bits, `stride` pixels to a line, `format` a `PIXEL_*` constant. A pixel is written
-/// as `0x00RRGGBB` and put in the byte order the format wants (`RGBX` and `BGRX`; the other two formats have no linear framebuffer this module can write: `put_pixel`
-/// does nothing there). The memory is the card's, not the heap's: it is not a `Buf` (a `Buf` owns its bytes), it is read and written through its address.
+/// as `0x00RRGGBB` and put in the place the format wants (`RGBX`, `BGRX`, or `BIT_MASK` by the masks of the mode; a `BLT_ONLY` mode has no linear framebuffer: `put_pixel`
+/// does nothing there, and `Gop.blt_fill` and the other Blt calls are the way to draw). The memory is the card's, not the heap's: it is not a `Buf` (a `Buf` owns its bytes), it is read and written through its address.
 @derive(Eq,Show)
 pub struct Framebuffer{
 pub base:U64
@@ -841,16 +918,57 @@ pub red_mask:U32
 pub green_mask:U32
 pub blue_mask:U32
 }
+/// The position of the lowest set bit of a color mask (0 for an empty mask).
+fn mask_shift(m:U32)->Int{
+var v=m.to[Int]()
+var n=0
+while v!=0 and (v&1)==0{
+v=v>>1
+n+=1
+}
+n
+}
+/// The number of bits of a color mask (a mask of a pixel format is one run of bits).
+fn mask_bits(m:U32)->Int{
+var v=m.to[Int]()>>uefi.mask_shift(m)
+var n=0
+while v!=0{
+v=v>>1
+n+=1
+}
+n
+}
 impl uefi.Framebuffer{
-/// Whether `put_pixel` can write this format.
+/// Whether `put_pixel` can write this format: `RGBX`, `BGRX` and `BIT_MASK` (the masks of the mode say where each color sits in the 32-bit word; a channel of
+/// fewer than 8 bits holds the high bits of the color, one of more than 8 the color scaled up so that 255 is full scale).
 pub fn linear(self)->Bool{
-self.format==uefi.PIXEL_RGBX or self.format==uefi.PIXEL_BGRX
+self.format==uefi.PIXEL_RGBX or self.format==uefi.PIXEL_BGRX or self.format==uefi.PIXEL_BIT_MASK
+}
+fn put_channel(self,c:Int,mask:U32)->Int{
+let bits=uefi.mask_bits(mask)
+if bits==0{
+return 0
+}
+// Fewer than 8 bits: the high bits of the color. More: the color shifted up, its high bits repeated below so that 255 is the full scale (1023 for ten bits).
+let v=if bits>=16{c<<(bits-8)}else if bits>8{(c<<(bits-8))|(c>>(16-bits))}else{c>>(8-bits)}
+v<<uefi.mask_shift(mask)
+}
+fn get_channel(self,word:Int,mask:U32)->Int{
+let bits=uefi.mask_bits(mask)
+if bits==0{
+return 0
+}
+let v=(word>>uefi.mask_shift(mask))&((1<<bits)-1)
+if bits>=8{v>>(bits-8)}else{v*255/((1<<bits)-1)}
 }
 /// The 32-bit word of a color `0x00RRGGBB` in this format.
 pub fn pack(self,rgb:Int)->U32{
 let r=(rgb>>16)&255
 let g=(rgb>>8)&255
 let b=rgb&255
+if self.format==uefi.PIXEL_BIT_MASK{
+return (self.put_channel(r,self.red_mask)|self.put_channel(g,self.green_mask)|self.put_channel(b,self.blue_mask)).to[U32]()
+}
 if self.format==uefi.PIXEL_RGBX{
 (r|(g<<8)|(b<<16)).to[U32]()
 }else{
@@ -860,6 +978,9 @@ if self.format==uefi.PIXEL_RGBX{
 /// The color `0x00RRGGBB` of a 32-bit word of this format.
 pub fn unpack(self,word:U32)->Int{
 let w=word.to[Int]()
+if self.format==uefi.PIXEL_BIT_MASK{
+return (self.get_channel(w,self.red_mask)<<16)|(self.get_channel(w,self.green_mask)<<8)|self.get_channel(w,self.blue_mask)
+}
 let lo=w&255
 let mid=(w>>8)&255
 let hi=(w>>16)&255
@@ -970,6 +1091,522 @@ let st=uefi.call(gp.read().set_mode,self.interface,n.to[U64](),0,0,0)
 uefi.check(st)?
 ok(uefi.gop_from(self.interface))
 }
+}
+/// `QueryMode`: what mode `n` (0 to `max_mode - 1`) is, without setting it.
+pub fn query_mode(self,n:Int)->Res[uefi.ModeInfo,uefi.Status]!unsafe{
+if uefi.exited(){
+return err(uefi.gone())
+}
+unsafe{
+let gp:Ptr[uefi.GraphicsOutput]=Ptr.from_addr(self.interface)
+let out:Ptr[U64]=Ptr.alloc(2)
+let st=uefi.call(gp.read().query_mode,self.interface,n.to[U64](),out.addr(),out.offset(1).addr(),0)
+let at=out.offset(1).read()
+out.free()
+uefi.check(st)?
+let ip:Ptr[uefi.GopInfo]=Ptr.from_addr(at)
+let i=ip.read()
+// The firmware allocated the information from its pool; it is the caller's to free.
+let bs=uefi.boot_services()
+let _freed=uefi.call(bs.free_pool,at,0,0,0,0)
+ok(uefi.ModeInfo{width:i.horizontal_resolution.to[Int](),height:i.vertical_resolution.to[Int](),stride:i.pixels_per_scan_line.to[Int](),format:i.pixel_format.to[Int](),red_mask:i.red_mask,green_mask:i.green_mask,blue_mask:i.blue_mask})
+}
+}
+fn blt_call(self,buffer:U64,op:Int,sx:Int,sy:Int,dx:Int,dy:Int,w:Int,h:Int,delta:Int)->Res[(),uefi.Status]!unsafe{
+if uefi.exited(){
+return err(uefi.gone())
+}
+unsafe{
+let gp:Ptr[uefi.GraphicsOutput]=Ptr.from_addr(self.interface)
+let f=gp.read().blt.addr()
+uefi.check(uefi.sys_call10(f,self.interface,buffer,op.to[U64](),sx.to[U64](),sy.to[U64](),dx.to[U64](),dy.to[U64](),w.to[U64](),h.to[U64](),delta.to[U64]()))
+}
+}
+/// `Blt` with `EfiBltVideoFill`: the rectangle `w` by `h` at (`x`, `y`) takes the color `0x00RRGGBB`. It works in every mode, `BLT_ONLY` ones too.
+pub fn blt_fill(self,rgb:Int,x:Int,y:Int,w:Int,h:Int)->Res[(),uefi.Status]!unsafe{
+unsafe{
+let px:Ptr[U32]=Ptr.alloc(1)
+px.write(rgb.to[U32]())
+let r=self.blt_call(px.addr(),uefi.BLT_VIDEO_FILL,0,0,x,y,w,h,0)
+px.free()
+r
+}
+}
+/// `Blt` with `EfiBltBufferToVideo`: `pixels` (`w * h` colors `0x00RRGGBB`, row after row) to the screen with its corner at (`x`, `y`).
+pub fn blt_to_video(self,pixels:List[Int],w:Int,h:Int,x:Int,y:Int)->Res[(),uefi.Status]!unsafe{
+if w<=0 or h<=0 or pixels.len()<w*h{
+return err(uefi.failed(uefi.INVALID_PARAMETER))
+}
+unsafe{
+let buf:Ptr[U32]=Ptr.alloc(w*h)
+for k in 0..w*h{
+buf.offset(k).write(pixels[k].to[U32]())
+}
+let r=self.blt_call(buf.addr(),uefi.BLT_BUFFER_TO_VIDEO,0,0,x,y,w,h,w*4)
+buf.free()
+r
+}
+}
+/// `Blt` with `EfiBltVideoToBltBuffer`: the colors `0x00RRGGBB` of the rectangle `w` by `h` at (`x`, `y`), row after row.
+pub fn blt_from_video(self,x:Int,y:Int,w:Int,h:Int)->Res[List[Int],uefi.Status]!unsafe{
+if w<=0 or h<=0{
+return err(uefi.failed(uefi.INVALID_PARAMETER))
+}
+unsafe{
+let buf:Ptr[U32]=Ptr.alloc(w*h)
+let r=self.blt_call(buf.addr(),uefi.BLT_VIDEO_TO_BUFFER,x,y,0,0,w,h,w*4)
+var out:List[Int]=List.with_capacity(w*h)
+for k in 0..w*h{
+out.push(buf.offset(k).read().to[Int]()&16777215)
+}
+buf.free()
+match r{
+ok(_)=>ok(out)
+err(e)=>err(e)
+}
+}
+}
+/// `Blt` with `EfiBltVideoToVideo`: the rectangle `w` by `h` at (`sx`, `sy`) copied to (`dx`, `dy`) (overlapping is fine).
+pub fn blt_video(self,sx:Int,sy:Int,dx:Int,dy:Int,w:Int,h:Int)->Res[(),uefi.Status]!unsafe{
+self.blt_call(0,uefi.BLT_VIDEO_TO_VIDEO,sx,sy,dx,dy,w,h,0)
+}
+}
+/// What `QueryMode` says of a graphics mode (`EFI_GRAPHICS_OUTPUT_MODE_INFORMATION`).
+@derive(Eq,Show)
+pub struct ModeInfo{
+pub width:Int
+pub height:Int
+pub stride:Int
+pub format:Int
+pub red_mask:U32
+pub green_mask:U32
+pub blue_mask:U32
+}
+// ---------------------------------------------------------------- files (the Simple File System Protocol)
+/// An open file or directory of a FAT volume the firmware can read (the EFI system partition the image came from, as a rule): the `EFI_FILE_PROTOCOL` interface
+/// pointer. `close()` it when done (the firmware keeps the handle open until then).
+@derive(Eq,Show)
+pub struct File{
+pub handle:U64
+}
+/// What `GetInfo` says of a file (`EFI_FILE_INFO`): the sizes in bytes, the attribute bits (`ATTR_DIRECTORY`), the name.
+@derive(Eq,Show)
+pub struct FileInfo{
+pub size:U64
+pub file_size:U64
+pub physical_size:U64
+pub attribute:U64
+pub name:Str
+}
+impl uefi.FileInfo{
+pub fn is_directory(self)->Bool{
+(self.attribute&uefi.ATTR_DIRECTORY)!=0
+}
+}
+// The path as the UTF-16 the firmware wants, a NUL after it, in memory from `Ptr.alloc` (the caller frees it). A `/` is written as `\`, the separator of the firmware's paths.
+fn utf16_path(path:Str)->Ptr[U16]!unsafe{
+unsafe{
+var units:List[Int]=[]
+for ch in path.replace("/","\\").chars(){
+let c=ch.code()
+if c>=65536{
+let v=c-65536
+units.push(55296+(v>>10))
+units.push(56320+(v&1023))
+}else{
+units.push(c)
+}
+}
+let p:Ptr[U16]=Ptr.alloc(units.len()+1)
+for k in 0..units.len(){
+p.offset(k).write(units[k].to[U16]())
+}
+p.offset(units.len()).write(0)
+p
+}
+}
+// The text of the NUL-terminated UTF-16 at `addr`.
+fn utf16_text(addr:U64)->Str!unsafe{
+unsafe{
+let p:Ptr[U16]=Ptr.from_addr(addr)
+var parts:List[Str]=[]
+var k=0
+while p.offset(k).read()!=0{
+let u=p.offset(k).read().to[Int]()
+k+=1
+if u>=55296 and u<56320 and p.offset(k).read()>=56320 and p.offset(k).read()<57344{
+let lo=p.offset(k).read().to[Int]()
+k+=1
+parts.push("{Char.from_code(65536+((u-55296)<<10)+(lo-56320))}")
+}else{
+parts.push("{Char.from_code(u)}")
+}
+}
+parts.join("")
+}
+}
+fn file_call(f:uefi.File,pick:Int,a:U64,b:U64,c:U64,d:U64)->U64!unsafe{
+unsafe{
+let fp:Ptr[uefi.FileProtocol]=Ptr.from_addr(f.handle)
+let t=fp.read()
+let entry=match pick{
+0=>t.open
+1=>t.close
+2=>t.read
+3=>t.write
+4=>t.get_position
+5=>t.set_position
+_=>t.get_info
+}
+uefi.sys_call(entry.addr(),f.handle,a,b,c,d,0)
+}
+}
+/// The root directory of the volume on `device` (a handle with the Simple File System Protocol: the `device_handle` of the loaded image, or one of
+/// `LocateHandleBuffer`'s).
+pub fn open_volume_of(device:U64)->Res[uefi.File,uefi.Status]!unsafe{
+let sfs=uefi.handle_protocol(device,uefi.simple_file_system_guid())?
+unsafe{
+let p:Ptr[uefi.SimpleFileSystem]=Ptr.from_addr(sfs)
+let out:Ptr[U64]=Ptr.alloc(1)
+let st=uefi.sys_call(p.read().open_volume.addr(),sfs,out.addr(),0,0,0,0)
+let root=out.read()
+out.free()
+uefi.check(st)?
+ok(uefi.File{handle:root})
+}
+}
+/// The root directory of the volume this application was loaded from (`SimpleFileSystem.OpenVolume` of the loaded image's device).
+pub fn open_volume()->Res[uefi.File,uefi.Status]!unsafe{
+let li=uefi.loaded_image()?
+uefi.open_volume_of(li.device_handle)
+}
+impl uefi.File{
+/// `Open`: the file or directory `path` below this directory (`\EFI\BOOT\kernel.bin` or `EFI/BOOT/kernel.bin`; a leading separator is the volume's root) in mode
+/// `OPEN_READ`, `OPEN_WRITE` (read and write) or `OPEN_CREATE` (the file is made when it is not there).
+pub fn open(self,path:Str,mode:U64)->Res[uefi.File,uefi.Status]!unsafe{
+if uefi.exited(){
+return err(uefi.gone())
+}
+unsafe{
+let name=uefi.utf16_path(path)
+let out:Ptr[U64]=Ptr.alloc(1)
+let st=uefi.file_call(self,0,out.addr(),name.addr(),mode,0)
+let h=out.read()
+out.free()
+name.free()
+uefi.check(st)?
+ok(uefi.File{handle:h})
+}
+}
+/// `Close`.
+pub fn close(self)->Res[(),uefi.Status]!unsafe{
+uefi.check(uefi.file_call(self,1,0,0,0,0))
+}
+/// `GetInfo` with `EFI_FILE_INFO`: sizes, attributes and name.
+pub fn info(self)->Res[uefi.FileInfo,uefi.Status]!unsafe{
+if uefi.exited(){
+return err(uefi.gone())
+}
+unsafe{
+let g=uefi.file_info_guid()
+let mem:Ptr[U64]=Ptr.alloc(3)
+mem.write(g.lo)
+mem.offset(1).write(g.hi)
+mem.offset(2).write(0)
+let first=uefi.failed(uefi.file_call(self,6,mem.addr(),mem.offset(2).addr(),0,0))
+if first.code!=uefi.BUFFER_TOO_SMALL{
+mem.free()
+if first.is_error(){
+return err(first)
+}
+return err(uefi.failed(uefi.DEVICE_ERROR))
+}
+let cap=mem.offset(2).read()
+let buf:Ptr[U8]=Ptr.alloc(cap.to[Int]())
+let st=uefi.failed(uefi.file_call(self,6,mem.addr(),mem.offset(2).addr(),buf.addr(),0))
+mem.free()
+if st.is_error(){
+buf.free()
+return err(st)
+}
+let at=buf.addr()
+let info=uefi.FileInfo{size:uefi.rd(at),file_size:uefi.rd(at+8),physical_size:uefi.rd(at+16),attribute:uefi.rd(at+72),name:uefi.utf16_text(at+80)}
+buf.free()
+ok(info)
+}
+}
+/// The size of the file in bytes.
+pub fn size(self)->Res[Int,uefi.Status]!unsafe{
+let i=self.info()?
+ok(i.file_size.to[Int]())
+}
+/// `GetPosition`: where the next read or write is.
+pub fn position(self)->Res[U64,uefi.Status]!unsafe{
+unsafe{
+let out:Ptr[U64]=Ptr.alloc(1)
+let st=uefi.file_call(self,4,out.addr(),0,0,0)
+let p=out.read()
+out.free()
+uefi.check(st)?
+ok(p)
+}
+}
+/// `SetPosition` (0 is the start; the largest value is the end of the file).
+pub fn set_position(self,at:U64)->Res[(),uefi.Status]!unsafe{
+uefi.check(uefi.file_call(self,5,at,0,0,0))
+}
+/// `Read` into the `n` bytes at `addr` (memory the program owns, such as pages from `allocate_pages`: the way to load a program to the place it will run from):
+/// the number of bytes read, fewer than `n` at the end of the file and 0 past it.
+pub fn read_to(self,addr:U64,n:Int)->Res[Int,uefi.Status]!unsafe{
+if uefi.exited(){
+return err(uefi.gone())
+}
+unsafe{
+let size:Ptr[U64]=Ptr.alloc(1)
+size.write(n.to[U64]())
+let st=uefi.file_call(self,2,size.addr(),addr,0,0)
+let got=size.read()
+size.free()
+uefi.check(st)?
+ok(got.to[Int]())
+}
+}
+/// `Read` of at most `n` bytes from the current position: fewer at the end of the file, an empty list past it.
+pub fn read(self,n:Int)->Res[List[U8],uefi.Status]!unsafe{
+if n<=0{
+return ok([])
+}
+unsafe{
+let buf:Ptr[U8]=Ptr.alloc(n)
+let r=self.read_to(buf.addr(),n)
+var out:List[U8]=[]
+match r{
+ok(got)=>{
+out=List.with_capacity(got)
+for k in 0..got{
+out.push(buf.offset(k).read())
+}
+}
+err(_)=>{}
+}
+buf.free()
+match r{
+ok(_)=>ok(out)
+err(e)=>err(e)
+}
+}
+}
+/// The whole file: it sets the position to 0 and reads until the file ends (64 KiB at a time).
+pub fn read_all(self)->Res[List[U8],uefi.Status]!unsafe{
+self.set_position(0)?
+let total=self.size()?
+var out:List[U8]=List.with_capacity(total)
+while out.len()<total{
+let want=if total-out.len()>65536{65536}else{total-out.len()}
+let chunk=self.read(want)?
+if chunk.len()==0{
+break
+}
+for b in chunk{
+out.push(b)
+}
+}
+ok(out)
+}
+/// `Write` of `data` at the current position (the file must be open with `OPEN_WRITE` or `OPEN_CREATE`; a volume the firmware mounts read-only says `WRITE_PROTECTED`):
+/// the number of bytes written.
+pub fn write(self,data:List[U8])->Res[Int,uefi.Status]!unsafe{
+if uefi.exited(){
+return err(uefi.gone())
+}
+if data.len()==0{
+return ok(0)
+}
+unsafe{
+let buf:Ptr[U8]=Ptr.alloc(data.len())
+for k in 0..data.len(){
+buf.offset(k).write(data[k])
+}
+let size:Ptr[U64]=Ptr.alloc(1)
+size.write(data.len().to[U64]())
+let st=uefi.file_call(self,3,size.addr(),buf.addr(),0,0)
+let done=size.read()
+size.free()
+buf.free()
+uefi.check(st)?
+ok(done.to[Int]())
+}
+}
+}
+/// The whole file `path` of the volume the application came from, in one call: open the volume, open the file, read it, close both.
+pub fn read_file(path:Str)->Res[List[U8],uefi.Status]!unsafe{
+let root=uefi.open_volume()?
+let f=match root.open(path,uefi.OPEN_READ){
+ok(f)=>f
+err(e)=>{
+let _c=root.close()
+return err(e)
+}
+}
+let r=f.read_all()
+let _c1=f.close()
+let _c2=root.close()
+r
+}
+// ---------------------------------------------------------------- events and timers
+/// `CreateEvent` of type `kind` (`EVT_TIMER`) with no notification function: the program asks the event (`check_event`, `wait_for_events`) and the firmware never
+/// calls into it. A notification function would be called by the firmware at a raised task priority, on the firmware's own conventions, which a function of
+/// this language cannot be given as yet; polling and waiting are what a loader needs.
+pub fn create_event(kind:U32)->Res[U64,uefi.Status]!unsafe{
+if uefi.exited(){
+return err(uefi.gone())
+}
+unsafe{
+let out:Ptr[U64]=Ptr.alloc(1)
+let bs=uefi.boot_services()
+let st=uefi.call(bs.create_event,kind.to[U64](),4,0,0,out.addr())
+let ev=out.read()
+out.free()
+uefi.check(st)?
+ok(ev)
+}
+}
+/// `CloseEvent`.
+pub fn close_event(ev:U64)->Res[(),uefi.Status]!unsafe{
+if uefi.exited(){
+return err(uefi.gone())
+}
+let bs=uefi.boot_services()
+uefi.check(uefi.call(bs.close_event,ev,0,0,0,0))
+}
+/// `SignalEvent`.
+pub fn signal_event(ev:U64)->Res[(),uefi.Status]!unsafe{
+if uefi.exited(){
+return err(uefi.gone())
+}
+let bs=uefi.boot_services()
+uefi.check(uefi.call(bs.signal_event,ev,0,0,0,0))
+}
+/// `CheckEvent`: `true` when the event is signaled (a timer's has run out), `false` when not (`NOT_READY`); it does not wait.
+pub fn check_event(ev:U64)->Res[Bool,uefi.Status]!unsafe{
+if uefi.exited(){
+return err(uefi.gone())
+}
+let bs=uefi.boot_services()
+let st=uefi.call(bs.check_event,ev,0,0,0,0)
+if st==uefi.NOT_READY{
+return ok(false)
+}
+match uefi.check(st){
+ok(_)=>ok(true)
+err(e)=>err(e)
+}
+}
+/// `SetTimer` on a timer event: `TIMER_RELATIVE` fires once after `ticks` (units of 100 nanoseconds), `TIMER_PERIODIC` every `ticks`, `TIMER_CANCEL` stops it.
+pub fn set_timer(ev:U64,kind:Int,ticks:U64)->Res[(),uefi.Status]!unsafe{
+if uefi.exited(){
+return err(uefi.gone())
+}
+let bs=uefi.boot_services()
+uefi.check(uefi.call(bs.set_timer,ev,kind.to[U64](),ticks,0,0))
+}
+/// A timer event armed to fire after `milliseconds` (once, or every `milliseconds` when `periodic`).
+pub fn timer_event(milliseconds:Int,periodic:Bool)->Res[U64,uefi.Status]!unsafe{
+let ev=uefi.create_event(uefi.EVT_TIMER)?
+let kind=if periodic{uefi.TIMER_PERIODIC}else{uefi.TIMER_RELATIVE}
+match uefi.set_timer(ev,kind,(milliseconds*10000).to[U64]()){
+ok(_)=>ok(ev)
+err(e)=>{
+let _c=uefi.close_event(ev)
+err(e)
+}
+}
+}
+/// `WaitForEvent` on all of `events` (at most 16): blocks until one is signaled and gives its index in the list.
+pub fn wait_for_events(events:List[U64])->Res[Int,uefi.Status]!unsafe{
+if uefi.exited(){
+return err(uefi.gone())
+}
+if events.len()==0 or events.len()>16{
+return err(uefi.failed(uefi.INVALID_PARAMETER))
+}
+unsafe{
+let ev:Ptr[U64]=Ptr.alloc(events.len()+1)
+for k in 0..events.len(){
+ev.offset(k).write(events[k])
+}
+let bs=uefi.boot_services()
+let st=uefi.call(bs.wait_for_event,events.len().to[U64](),ev.addr(),ev.offset(events.len()).addr(),0,0)
+let at=ev.offset(events.len()).read()
+ev.free()
+uefi.check(st)?
+ok(at.to[Int]())
+}
+}
+// ---------------------------------------------------------------- variables
+/// A variable of the firmware's store: its attributes (`VARIABLE_*`) and its bytes.
+pub struct Variable{
+pub attributes:U32
+pub data:List[U8]
+}
+// The name of a variable and its vendor GUID in the form the runtime services take them: the UTF-16 name (NUL-terminated) and the 16 bytes of the GUID.
+fn guid_words(g:uefi.Guid)->Ptr[U64]!unsafe{
+unsafe{
+let p:Ptr[U64]=Ptr.alloc(2)
+p.write(g.lo)
+p.offset(1).write(g.hi)
+p
+}
+}
+/// `GetVariable`: the variable `name` of the vendor `vendor` (`global_variable_guid()` for `BootOrder`, `SecureBoot`, `PlatformLang`...). A runtime service: it works
+/// after `exit_boot_services` too. `NOT_FOUND` when there is none.
+pub fn get_variable(name:Str,vendor:uefi.Guid)->Res[uefi.Variable,uefi.Status]!unsafe{
+unsafe{
+let n=uefi.utf16_path(name)
+let g=uefi.guid_words(vendor)
+let mem:Ptr[U64]=Ptr.alloc(2)
+mem.write(0)
+let rt=uefi.runtime_services()
+let first=uefi.failed(uefi.call(rt.get_variable,n.addr(),g.addr(),mem.offset(1).addr(),mem.addr(),0))
+var result:Res[uefi.Variable,uefi.Status]=err(first)
+if first.code==uefi.BUFFER_TOO_SMALL or not first.is_error(){
+let cap=mem.read()
+let buf:Ptr[U8]=Ptr.alloc(cap.to[Int]()+1)
+let st=uefi.failed(uefi.call(rt.get_variable,n.addr(),g.addr(),mem.offset(1).addr(),mem.addr(),buf.addr()))
+if st.is_error(){
+result=err(st)
+}else{
+let got=mem.read().to[Int]()
+var data:List[U8]=List.with_capacity(got)
+for k in 0..got{
+data.push(buf.offset(k).read())
+}
+result=ok(uefi.Variable{attributes:mem.offset(1).read().to[U32](),data:data})
+}
+buf.free()
+}
+mem.free()
+g.free()
+n.free()
+result
+}
+}
+/// `SetVariable`: sets `name` of `vendor` to `data` with `attributes` (`VARIABLE_NON_VOLATILE | VARIABLE_BOOTSERVICE_ACCESS | VARIABLE_RUNTIME_ACCESS` ...; a
+/// variable's attributes are fixed when it is made). An empty `data` (or attributes 0) deletes it. A runtime service: it works after `exit_boot_services` too.
+pub fn set_variable(name:Str,vendor:uefi.Guid,attributes:U32,data:List[U8])->Res[(),uefi.Status]!unsafe{
+unsafe{
+let n=uefi.utf16_path(name)
+let g=uefi.guid_words(vendor)
+let buf:Ptr[U8]=Ptr.alloc(data.len()+1)
+for k in 0..data.len(){
+buf.offset(k).write(data[k])
+}
+let rt=uefi.runtime_services()
+let st=uefi.call(rt.set_variable,n.addr(),g.addr(),attributes.to[U64](),data.len().to[U64](),buf.addr())
+buf.free()
+g.free()
+n.free()
+uefi.check(st)
 }
 }
 // ---------------------------------------------------------------- ACPI and the configuration tables

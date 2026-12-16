@@ -20,7 +20,8 @@
 # `SIQ_QEMU_ARGS` adds arguments to QEMU (`-vga std`, `-m 512`). `SIQ_QEMU_MONITOR` sends commands to QEMU's monitor while the application runs: lines of
 # `MARKER::COMMAND` (or joined by `|||`), each sent once, when MARKER has appeared in the serial text (for example `drawn::screendump /tmp/x.ppm`, or
 # `ready::sendkey x`; `@3 ` before the command waits three seconds first); the monitor is on a TCP port of the loopback interface for the length of the run
-# (9.578). `SIQ_QEMU_SHUTDOWN=1` says the application ends the machine itself (`reset_system`): no status line is expected, the text after the command is printed.
+# (9.578). `SIQ_QEMU_DATA=DIR` copies the files of DIR (a path as the script sees it, no sub-directories) to the root of the volume beside `app.efi`, so that an image can read
+# them from the EFI system partition it was loaded from (9.588); they are taken off again at the end. `SIQ_QEMU_SHUTDOWN=1` says the application ends the machine itself (`reset_system`): no status line is expected, the text after the command is printed.
 set -u
 image="${1:-}"
 limit="${2:-90}"
@@ -39,13 +40,22 @@ fi
 work="$(mktemp -d)" || exit 2
 cleanup() {
   [ -z "${watch_pid:-}" ] || kill "$watch_pid" 2>/dev/null
-  rm -f "$work/esp/app.efi" "$work/esp/startup.nsh" "$work/vars.fd" "$work/serial.txt"
+  # The files of the volume: the application, the script, the data, and what the application wrote (all in the one level of the directory this script made).
+  for f in "$work/esp"/*; do
+    [ -f "$f" ] && rm -f "$f"
+  done
+  rm -f "$work/vars.fd" "$work/serial.txt"
   rmdir "$work/esp" 2>/dev/null
   rmdir "$work" 2>/dev/null
 }
 trap cleanup EXIT
 mkdir "$work/esp"
 cp "$image" "$work/esp/app.efi"
+if [ -n "${SIQ_QEMU_DATA:-}" ]; then
+  for f in "$SIQ_QEMU_DATA"/*; do
+    [ -f "$f" ] && cp "$f" "$work/esp/"
+  done
+fi
 printf 'app.efi\r\necho uefi-status: %%lasterror%%\r\nreset -s\r\n' > "$work/esp/startup.nsh"
 cp "$vars" "$work/vars.fd"
 SIQ_QEMU_MONITOR="${SIQ_QEMU_MONITOR:-}"

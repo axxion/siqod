@@ -12,7 +12,7 @@ mod common;
 mod host;
 use host::*;
 use std::arch::naked_asm;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -50,6 +50,9 @@ const GOP_GUID: &str = "9042a9de-23dc-4a38-96fb-7aded080516a";
 const LOADED_IMAGE_GUID: &str = "5b1b31a1-9562-11d2-8e3f-00a0c969723b";
 const ACPI20_GUID: &str = "8868e871-e4f1-11d3-bc22-0080c73c8881";
 const ACPI10_GUID: &str = "eb9d2d30-2d88-11d3-9a16-0090273fc14d";
+const SFS_GUID: &str = "964e5b22-6459-11d2-8e39-00a0c969723b";
+const FILE_INFO_GUID: &str = "09576e92-6d3f-11d2-8e39-00a0c969723b";
+const ACCESS_DENIED: u64 = ERROR_BIT | 15;
 
 #[derive(Default)]
 struct State {
@@ -80,6 +83,38 @@ struct State {
     resets: Vec<(usize, usize)>,
     waits: Vec<(usize, usize)>,
     wait_for_key: usize,
+    /// The volume: the files by path (no leading separator, `/` between components); a directory is a path that is a prefix of one, or the root `""`.
+    files: BTreeMap<String, Vec<u8>>,
+    /// Open handles: the interface address -> (path, position, opened for writing).
+    open: HashMap<usize, (String, usize, bool)>,
+    /// Every call of the file protocol, as text (`open root x mode 1`, `read x 5`, `close x`).
+    fs_log: Vec<String>,
+    sfs: usize,
+    /// (the ten arguments of `Blt` after `This`).
+    blts: Vec<[usize; 9]>,
+    queries: Vec<usize>,
+    pool_frees: Vec<usize>,
+    /// The graphics modes `QueryMode` knows: width, height, pixels per line, format, red, green and blue masks.
+    modes: Vec<[u32; 7]>,
+    /// The screen the fake `Blt` works on, as 0x00RRGGBB words: (address, width, height, stride).
+    screen: (usize, usize, usize, usize),
+    /// (type, notify function, notify context) of every `CreateEvent`; the events are 0xE000 and up.
+    events: Vec<(usize, usize, usize)>,
+    /// (event, type, ticks) of every `SetTimer`.
+    timers: Vec<(usize, usize, usize)>,
+    closed_events: Vec<usize>,
+    signaled: Vec<usize>,
+    /// `CheckEvent` answers `NOT_READY` this many times, then success.
+    check_not_ready: usize,
+    checks: Vec<usize>,
+    wait_lists: Vec<Vec<usize>>,
+    wait_index: usize,
+    /// The variables: (name, vendor GUID) -> (attributes, bytes).
+    vars: BTreeMap<(String, [u8; 16]), (u32, Vec<u8>)>,
+    /// (name, DataSize in, Data pointer) of every `GetVariable`.
+    var_gets: Vec<(String, usize, usize)>,
+    /// (size, descriptor size, version, the descriptors) of every `SetVirtualAddressMap`.
+    vams: Vec<(usize, usize, usize, Vec<[u64; 5]>)>,
 }
 static ST: Mutex<Option<State>> = Mutex::new(None);
 static CUR_SLOT: AtomicUsize = AtomicUsize::new(0);
@@ -102,7 +137,7 @@ unsafe fn bytes_at(p: usize, n: usize) -> Vec<u8> {
 }
 
 /// The fake boot service called through slot `CUR_SLOT` (the stub put it there): the specification's behaviour, as far as the tests need.
-extern "win64" fn service(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> usize {
+extern "win64" fn service(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g: usize, h: usize, i: usize, j: usize) -> usize {
     let slot = CUR_SLOT.load(Ordering::SeqCst);
     st(|s| {
         s.calls.push((slot, [a, b, c, d, e, f]));
@@ -175,11 +210,58 @@ extern "win64" fn service(a: usize, b: usize, c: usize, d: usize, e: usize, f: u
                 w32(e, 1);
                 0
             }
+            // FreePool(Buffer)
+            6 => {
+                st(|s| s.pool_frees.push(a));
+                0
+            }
+            // CreateEvent(Type, NotifyTpl, NotifyFunction, NotifyContext, *Event)
+            7 => {
+                let id = st(|s| {
+                    s.events.push((a, c, d));
+                    0xE000 + s.events.len() - 1
+                });
+                w64(e, id as u64);
+                0
+            }
+            // SetTimer(Event, Type, TriggerTime)
+            8 => {
+                st(|s| s.timers.push((a, b, c)));
+                0
+            }
             // WaitForEvent(NumberOfEvents, *Event, *Index)
             9 => {
-                st(|s| s.waits.push((a, r64(b) as usize)));
-                w64(c, 0);
+                let list: Vec<usize> = (0..a).map(|k| r64(b + 8 * k) as usize).collect();
+                let idx = st(|s| {
+                    s.waits.push((a, r64(b) as usize));
+                    s.wait_lists.push(list);
+                    s.wait_index
+                });
+                w64(c, idx as u64);
                 0
+            }
+            // SignalEvent(Event)
+            10 => {
+                st(|s| s.signaled.push(a));
+                0
+            }
+            // CloseEvent(Event)
+            11 => {
+                st(|s| s.closed_events.push(a));
+                0
+            }
+            // CheckEvent(Event)
+            12 => {
+                let ready = st(|s| {
+                    s.checks.push(a);
+                    if s.check_not_ready > 0 {
+                        s.check_not_ready -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if ready { 0 } else { NOT_READY as usize }
             }
             // HandleProtocol(Handle, *Protocol, **Interface)
             16 => {
@@ -187,6 +269,10 @@ extern "win64" fn service(a: usize, b: usize, c: usize, d: usize, e: usize, f: u
                 if g == guid(LOADED_IMAGE_GUID) {
                     let li = st(|s| s.loaded_image);
                     w64(c, li as u64);
+                    0
+                } else if g == guid(SFS_GUID) && a == 0xD0D0 {
+                    let sfs = st(|s| s.sfs);
+                    w64(c, sfs as u64);
                     0
                 } else {
                     UNSUPPORTED as usize
@@ -268,9 +354,303 @@ extern "win64" fn service(a: usize, b: usize, c: usize, d: usize, e: usize, f: u
                 st(|s| s.resets.push((a, b)));
                 0
             }
+            // GraphicsOutput.QueryMode(This, ModeNumber, *SizeOfInfo, **Info)
+            54 => {
+                let mode = st(|s| s.modes.get(b).copied());
+                match mode {
+                    None => INVALID_PARAMETER as usize,
+                    Some(m) => {
+                        st(|s| s.queries.push(b));
+                        let info = words(5);
+                        let at = info.as_ptr() as usize;
+                        std::mem::forget(info);
+                        // Version, HorizontalResolution, VerticalResolution, PixelFormat, the four masks, PixelsPerScanLine.
+                        for (k, v) in [0, m[0], m[1], m[3], m[4], m[5], m[6], 0, m[2]].iter().enumerate() {
+                            w32(at + 4 * k, *v);
+                        }
+                        w64(c, 36);
+                        w64(d, at as u64);
+                        0
+                    }
+                }
+            }
+            // GraphicsOutput.Blt(This, BltBuffer, BltOperation, SrcX, SrcY, DstX, DstY, Width, Height, Delta)
+            55 => {
+                st(|s| s.blts.push([b, c, d, e, f, g, h, i, j]));
+                blt(b, c, d, e, f, g, h, i, j)
+            }
+            // File.Open(This, **NewHandle, *FileName, OpenMode, Attributes)
+            56 => {
+                let name = utf16_at(c);
+                let (dir, mode) = (a, d as u64);
+                let res = st(|s| {
+                    let base = s.open.get(&dir).map(|o| o.0.clone()).unwrap_or_default();
+                    let norm = name.replace('\\', "/");
+                    let full = if norm.starts_with('/') { norm.trim_matches('/').to_string() } else if base.is_empty() { norm.trim_matches('/').to_string() } else { format!("{base}/{}", norm.trim_matches('/')) };
+                    s.fs_log.push(format!("open {} {} mode {}", if base.is_empty() { "root" } else { &base }, full, mode));
+                    let is_dir = full.is_empty() || s.files.keys().any(|k| k.starts_with(&format!("{full}/")));
+                    if !is_dir && !s.files.contains_key(&full) {
+                        if mode & (1 << 63) != 0 {
+                            s.files.insert(full.clone(), vec![]);
+                        } else {
+                            return Err(NOT_FOUND as usize);
+                        }
+                    }
+                    Ok((full, mode & 2 != 0))
+                });
+                match res {
+                    Err(e) => e,
+                    Ok((full, write)) => {
+                        let h = make_file();
+                        st(|s| s.open.insert(h, (full, 0, write)));
+                        w64(b, h as u64);
+                        0
+                    }
+                }
+            }
+            // File.Close(This)
+            57 => {
+                st(|s| {
+                    let p = s.open.remove(&a).map(|o| o.0).unwrap_or_default();
+                    s.fs_log.push(format!("close {p}"));
+                });
+                0
+            }
+            // File.Read(This, *BufferSize, *Buffer)
+            58 => {
+                let want = r64(b) as usize;
+                let got = st(|s| {
+                    let (path, pos, _) = s.open.get(&a).cloned().unwrap();
+                    let data = s.files.get(&path).cloned().unwrap_or_default();
+                    let n = want.min(data.len().saturating_sub(pos));
+                    std::ptr::copy_nonoverlapping(data[pos.min(data.len())..].as_ptr(), c as *mut u8, n);
+                    s.open.get_mut(&a).unwrap().1 = pos + n;
+                    s.fs_log.push(format!("read {path} {want} -> {n}"));
+                    n
+                });
+                w64(b, got as u64);
+                0
+            }
+            // File.Write(This, *BufferSize, *Buffer)
+            59 => {
+                let want = r64(b) as usize;
+                let res = st(|s| {
+                    let (path, pos, write) = s.open.get(&a).cloned().unwrap();
+                    s.fs_log.push(format!("write {path} {want}"));
+                    if !write {
+                        return Err(ACCESS_DENIED as usize);
+                    }
+                    let data = s.files.get_mut(&path).unwrap();
+                    if data.len() < pos + want {
+                        data.resize(pos + want, 0);
+                    }
+                    std::ptr::copy_nonoverlapping(c as *const u8, data[pos..].as_mut_ptr(), want);
+                    s.open.get_mut(&a).unwrap().1 = pos + want;
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                }
+            }
+            // File.GetPosition(This, *Position)
+            60 => {
+                let pos = st(|s| s.open.get(&a).unwrap().1);
+                w64(b, pos as u64);
+                0
+            }
+            // File.SetPosition(This, Position): all ones is the end of the file
+            61 => {
+                st(|s| {
+                    let path = s.open.get(&a).unwrap().0.clone();
+                    let len = s.files.get(&path).map(|d| d.len()).unwrap_or(0);
+                    s.open.get_mut(&a).unwrap().1 = if b == usize::MAX { len } else { b };
+                    s.fs_log.push(format!("seek {path} {}", if b == usize::MAX { "end".to_string() } else { b.to_string() }));
+                });
+                0
+            }
+            // File.GetInfo(This, *InformationType, *BufferSize, *Buffer)
+            62 => {
+                if bytes_at(b, 16) != guid(FILE_INFO_GUID) {
+                    return UNSUPPORTED as usize;
+                }
+                let (path, len, dir) = st(|s| {
+                    let path = s.open.get(&a).unwrap().0.clone();
+                    let dir = path.is_empty() || s.files.keys().any(|k| k.starts_with(&format!("{path}/")));
+                    let len = s.files.get(&path).map(|d| d.len()).unwrap_or(0);
+                    (path, len, dir)
+                });
+                let leaf = path.rsplit('/').next().unwrap_or("").to_string();
+                let units: Vec<u16> = leaf.encode_utf16().chain(std::iter::once(0)).collect();
+                let need = 80 + 2 * units.len();
+                let have = r64(c) as usize;
+                w64(c, need as u64);
+                if have < need {
+                    return BUFFER_TOO_SMALL as usize;
+                }
+                w64(d, need as u64);
+                w64(d + 8, len as u64);
+                w64(d + 16, len.div_ceil(512) as u64 * 512);
+                for k in 24..72 {
+                    *((d + k) as *mut u8) = 0;
+                }
+                w64(d + 72, if dir { 0x10 } else { 0x20 });
+                for (k, u) in units.iter().enumerate() {
+                    ((d + 80 + 2 * k) as *mut u16).write_unaligned(*u);
+                }
+                0
+            }
+            // SimpleFileSystem.OpenVolume(This, **Root)
+            63 => {
+                let h = make_file();
+                st(|s| {
+                    s.open.insert(h, (String::new(), 0, true));
+                    s.fs_log.push("open_volume".to_string());
+                });
+                w64(b, h as u64);
+                0
+            }
+            // RuntimeServices.GetVariable(*VariableName, *VendorGuid, *Attributes, *DataSize, *Data)
+            64 => {
+                let key = (utf16_at(a), <[u8; 16]>::try_from(bytes_at(b, 16)).unwrap());
+                let have = r64(d) as usize;
+                st(|s| s.var_gets.push((key.0.clone(), have, e)));
+                match st(|s| s.vars.get(&key).cloned()) {
+                    None => NOT_FOUND as usize,
+                    Some((attr, data)) => {
+                        w64(d, data.len() as u64);
+                        if have < data.len() {
+                            return BUFFER_TOO_SMALL as usize;
+                        }
+                        w32(c, attr);
+                        std::ptr::copy_nonoverlapping(data.as_ptr(), e as *mut u8, data.len());
+                        0
+                    }
+                }
+            }
+            // RuntimeServices.SetVariable(*VariableName, *VendorGuid, Attributes, DataSize, *Data)
+            65 => {
+                let key = (utf16_at(a), <[u8; 16]>::try_from(bytes_at(b, 16)).unwrap());
+                let data = bytes_at(e, d);
+                st(|s| {
+                    if d == 0 {
+                        if s.vars.remove(&key).is_none() {
+                            return NOT_FOUND as usize;
+                        }
+                    } else {
+                        s.vars.insert(key, (c as u32, data));
+                    }
+                    0
+                })
+            }
+            // RuntimeServices.SetVirtualAddressMap(MemoryMapSize, DescriptorSize, DescriptorVersion, *VirtualMap)
+            66 => {
+                let n = a / b.max(1);
+                let descs: Vec<[u64; 5]> = (0..n)
+                    .map(|k| {
+                        let at = d + k * b;
+                        [(r64(at) & 0xFFFF_FFFF), r64(at + 8), r64(at + 16), r64(at + 24), r64(at + 32)]
+                    })
+                    .collect();
+                st(|s| s.vams.push((a, b, c, descs)));
+                0
+            }
             _ => 0,
         }
     }
+}
+
+/// The text of the NUL-terminated UTF-16 string at `p`.
+unsafe fn utf16_at(p: usize) -> String {
+    let mut units = vec![];
+    let mut k = 0;
+    loop {
+        let u = unsafe { ((p + 2 * k) as *const u16).read_unaligned() };
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+        k += 1;
+    }
+    String::from_utf16(&units).unwrap()
+}
+
+/// The interface of a new `EFI_FILE_PROTOCOL` of the fake (the entries 56 to 62 of the stubs), at an address that is the handle.
+fn make_file() -> usize {
+    let all = stubs();
+    let mut t = words(11);
+    t[0] = 0x0001_0000;
+    for (k, id) in [56usize, 57, 0, 58, 59, 60, 61, 62].iter().enumerate() {
+        if *id != 0 {
+            t[1 + k] = stub_of(*id, &all) as u64;
+        }
+    }
+    let at = t.as_ptr() as usize;
+    std::mem::forget(t);
+    at
+}
+
+/// The fake graphics device's `Blt`: the screen is 0x00RRGGBB words (blue in the low byte, as the Blt pixel is); a rectangle outside it is `INVALID_PARAMETER`.
+unsafe fn blt(buf: usize, op: usize, sx: usize, sy: usize, dx: usize, dy: usize, w: usize, h: usize, delta: usize) -> usize {
+    let (fb, sw, sh, stride) = st(|s| s.screen);
+    if fb == 0 || w == 0 || h == 0 {
+        return INVALID_PARAMETER as usize;
+    }
+    let scr = |x: usize, y: usize| (fb + 4 * (y * stride + x)) as *mut u32;
+    let row = if delta == 0 { w * 4 } else { delta };
+    unsafe {
+        match op {
+            0 => {
+                if dx + w > sw || dy + h > sh {
+                    return INVALID_PARAMETER as usize;
+                }
+                let px = (buf as *const u32).read_unaligned();
+                for y in 0..h {
+                    for x in 0..w {
+                        scr(dx + x, dy + y).write(px);
+                    }
+                }
+            }
+            1 => {
+                if sx + w > sw || sy + h > sh {
+                    return INVALID_PARAMETER as usize;
+                }
+                for y in 0..h {
+                    for x in 0..w {
+                        ((buf + y * row + 4 * x) as *mut u32).write_unaligned(scr(sx + x, sy + y).read());
+                    }
+                }
+            }
+            2 => {
+                if dx + w > sw || dy + h > sh {
+                    return INVALID_PARAMETER as usize;
+                }
+                for y in 0..h {
+                    for x in 0..w {
+                        scr(dx + x, dy + y).write(((buf + (sy + y) * row + 4 * (sx + x)) as *const u32).read_unaligned());
+                    }
+                }
+            }
+            3 => {
+                if sx + w > sw || sy + h > sh || dx + w > sw || dy + h > sh {
+                    return INVALID_PARAMETER as usize;
+                }
+                let mut tmp = vec![];
+                for y in 0..h {
+                    for x in 0..w {
+                        tmp.push(scr(sx + x, sy + y).read());
+                    }
+                }
+                for y in 0..h {
+                    for x in 0..w {
+                        scr(dx + x, dy + y).write(tmp[y * w + x]);
+                    }
+                }
+            }
+            _ => return INVALID_PARAMETER as usize,
+        }
+    }
+    0
 }
 
 /// Every call goes through here: the slot is in r10 (put there by the stub), the stack must be 16-aligned before the call (rsp % 16 == 8 now).
@@ -302,7 +682,8 @@ macro_rules! stub {
 }
 
 /// The entry points of the fake: 0 to 43 are the slots of `EFI_BOOT_SERVICES` in order (offset 24 + 8 * slot), 50 `ConIn.ReadKeyStroke`, 51 `GOP.SetMode`, 52
-/// `GetTime`, 53 `ResetSystem`.
+/// `GetTime`, 53 `ResetSystem`, 54 `GOP.QueryMode`, 55 `GOP.Blt`, 56 to 62 `File.Open Close Read Write GetPosition SetPosition GetInfo`, 63 `SimpleFileSystem.OpenVolume`,
+/// 64 `GetVariable`, 65 `SetVariable`, 66 `SetVirtualAddressMap`.
 fn stubs() -> Vec<usize> {
     vec![
         stub!(0),
@@ -352,7 +733,20 @@ fn stubs() -> Vec<usize> {
         stub!(50),
         stub!(51),
         stub!(52),
-        stub!(53)
+        stub!(53),
+        stub!(54),
+        stub!(55),
+        stub!(56),
+        stub!(57),
+        stub!(58),
+        stub!(59),
+        stub!(60),
+        stub!(61),
+        stub!(62),
+        stub!(63),
+        stub!(64),
+        stub!(65),
+        stub!(66)
     ]
 }
 
@@ -367,6 +761,8 @@ struct Setup {
     fb: Option<(u32, u32, u32, u32)>,
     /// Configuration tables: (guid, vendor table).
     config: Vec<([u8; 16], u64)>,
+    /// The color masks of the mode (red, green, blue): the RGBX ones unless a test sets a bit-mask format.
+    fb_masks: (u32, u32, u32),
 }
 
 impl Setup {
@@ -375,7 +771,7 @@ impl Setup {
         state.alloc_limit = usize::MAX;
         // A small memory map in the descriptors' own layout (EFI_MEMORY_DESCRIPTOR, 7.2): type, physical start, virtual start, pages, attributes.
         state.map = vec![[3, 0x0, 0, 160, 0xF], [7, 0x100000, 0, 4096, 0xF], [2, 0x2000000, 0, 64, 0xF], [9, 0x3000000, 0, 8, 0xF], [11, 0xFEC00000, 0, 1, 1]];
-        Setup { state, fb: None, config: vec![] }
+        Setup { state, fb: None, config: vec![], fb_masks: (0xFF, 0xFF00, 0xFF0000) }
     }
 }
 
@@ -410,6 +806,9 @@ fn build_machine(setup: &mut Setup) -> Machine {
     let mut rt = words(20);
     rt[0] = 0x56524553544e5552;
     rt[3] = stub_of(52, &all) as u64;
+    rt[3 + 4] = stub_of(66, &all) as u64;
+    rt[3 + 6] = stub_of(64, &all) as u64;
+    rt[3 + 8] = stub_of(65, &all) as u64;
     rt[3 + 10] = stub_of(53, &all) as u64;
     let rt_at = place(rt, &mut keep);
     // Text input: Reset, ReadKeyStroke, WaitForKey.
@@ -436,15 +835,24 @@ fn build_machine(setup: &mut Setup) -> Machine {
     }
     let cfg_at = place(cfg, &mut keep);
     // The loaded image protocol (9.1): the system table pointer at 16, the image base at 64 and size at 72.
-    let li = words(12);
+    let mut li = words(12);
+    // DeviceHandle (offset 24): the handle that has the Simple File System Protocol.
+    li[3] = 0xD0D0;
     let li_at = place(li, &mut keep);
     setup.state.loaded_image = li_at;
+    // The Simple File System Protocol (13.4): the revision and `OpenVolume`.
+    let mut sfs = words(2);
+    sfs[0] = 0x0001_0000;
+    sfs[1] = stub_of(63, &all) as u64;
+    setup.state.sfs = place(sfs, &mut keep);
     // The Graphics Output Protocol (12.9).
     let mut fb: Vec<u32> = vec![];
     if let Some((w, h, stride, fmt)) = setup.fb {
         fb = vec![0u32; (stride * h) as usize];
         let mut gop = words(4);
+        gop[0] = stub_of(54, &all) as u64;
         gop[1] = stub_of(51, &all) as u64;
+        gop[2] = stub_of(55, &all) as u64;
         let mut mode = words(6);
         let mut info = words(5);
         // EFI_GRAPHICS_OUTPUT_MODE_INFORMATION: Version, HorizontalResolution, VerticalResolution, PixelFormat, PixelInformation (4 masks), PixelsPerScanLine.
@@ -453,9 +861,9 @@ fn build_machine(setup: &mut Setup) -> Machine {
         ib[1] = w;
         ib[2] = h;
         ib[3] = fmt;
-        ib[4] = 0xFF;
-        ib[5] = 0xFF00;
-        ib[6] = 0xFF0000;
+        ib[4] = setup.fb_masks.0;
+        ib[5] = setup.fb_masks.1;
+        ib[6] = setup.fb_masks.2;
         ib[7] = 0;
         ib[8] = stride;
         let info_at = place(info, &mut keep);
@@ -470,6 +878,9 @@ fn build_machine(setup: &mut Setup) -> Machine {
         let gop_mode_at = place(mode, &mut keep);
         gop[3] = gop_mode_at as u64;
         setup.state.gop = place(gop, &mut keep);
+        setup.state.screen = (fb.as_ptr() as usize, w as usize, h as usize, stride as usize);
+        // QueryMode: mode 1 is the one set; the others are what a firmware might also offer.
+        setup.state.modes = vec![[640, 480, 640, 1, 0xFF, 0xFF00, 0xFF0000], [w, h, stride, fmt, setup.fb_masks.0, setup.fb_masks.1, setup.fb_masks.2], [800, 600, 800, 0, 0xFF, 0xFF00, 0xFF0000]];
     }
     // EFI_SYSTEM_TABLE (4.3).
     let mut sys = words(16);
@@ -671,6 +1082,20 @@ const LOADED_IMAGE: &[Field] = &[
     ("unload.addr()", 88, 8, false),
 ];
 const SIMPLE_FILE_SYSTEM: &[Field] = &[("revision", 0, 8, false), ("open_volume.addr()", 8, 8, false)];
+/// EFI_FILE_PROTOCOL (13.5): the revision and the eleven entries of version 1 (`Open` to `Flush`).
+const FILE_PROTOCOL: &[Field] = &[
+    ("revision", 0, 8, false),
+    ("open.addr()", 8, 8, false),
+    ("close.addr()", 16, 8, false),
+    ("delete.addr()", 24, 8, false),
+    ("read.addr()", 32, 8, false),
+    ("write.addr()", 40, 8, false),
+    ("get_position.addr()", 48, 8, false),
+    ("set_position.addr()", 56, 8, false),
+    ("get_info.addr()", 64, 8, false),
+    ("set_info.addr()", 72, 8, false),
+    ("flush.addr()", 80, 8, false),
+];
 const CONFIGURATION_TABLE: &[Field] = &[("guid_lo", 0, 8, false), ("guid_hi", 8, 8, false), ("vendor_table", 16, 8, false)];
 const TIME: &[Field] = &[
     ("year", 0, 2, false),
@@ -735,6 +1160,7 @@ fn the_views_read_the_offsets_of_the_specification() {
     check_view("GopInfo", GOP_INFO);
     check_view("LoadedImage", LOADED_IMAGE);
     check_view("SimpleFileSystem", SIMPLE_FILE_SYSTEM);
+    check_view("FileProtocol", FILE_PROTOCOL);
     check_view("ConfigurationTable", CONFIGURATION_TABLE);
     check_view("Time", TIME);
 }
@@ -1306,6 +1732,490 @@ io.print(\"{down(10000000)}\")
     assert_eq!(run.out, "budget 65536 left true true\ndepth 100 leaves true\nbudget 16384 left true true\nbudget 8192\nnow deep\n");
     assert!(run.err.starts_with("error: stack overflow: recursion too deep for the firmware's stack\n"), "{:?}", run.err);
     assert!(run.err.contains("in down"), "{:?}", run.err);
+}
+
+/// A pattern of bytes of `n` that is not periodic in a small number (the sum and the bytes tell a wrong offset or length).
+fn pattern(n: usize, mul: usize, add: usize) -> Vec<u8> {
+    (0..n).map(|i| ((i * mul + add + i / 251) % 256) as u8).collect()
+}
+
+fn log_of(run: &Run) -> Vec<String> {
+    run.state.fs_log.clone()
+}
+
+#[test]
+fn files_of_the_volume_are_opened_read_in_pieces_and_whole_and_written() {
+    let src = r#"use std.uefi
+fn sum(b:List[U8])->Int{
+var s=0
+for x in b{
+s=s+x.to[Int]()
+}
+s
+}
+fn main()!unsafe{
+match uefi.open_volume(){
+err(e)=>io.print("volume {e}")
+ok(root)=>{
+match root.info(){
+ok(i)=>io.print("root dir {i.is_directory()} name [{i.name}]")
+err(e)=>io.print("root info {e}")
+}
+match root.open("kernel.bin",uefi.OPEN_READ){
+err(e)=>io.print("open {e}")
+ok(f)=>{
+match f.info(){
+ok(i)=>io.print("info {i.name} {i.file_size} {i.physical_size} {i.is_directory()} {i.size}")
+err(e)=>io.print("info {e}")
+}
+match f.size(){
+ok(n)=>io.print("size {n}")
+err(e)=>io.print("size {e}")
+}
+match f.read(4){
+ok(b)=>io.print("first {b}")
+err(e)=>io.print("read {e}")
+}
+match f.position(){
+ok(p)=>io.print("pos {p}")
+err(e)=>io.print("pos {e}")
+}
+let _s=f.set_position(3000)
+match f.read(100){
+ok(b)=>io.print("tail {b.len()} sum {sum(b)}")
+err(e)=>io.print("tail {e}")
+}
+match f.read(5){
+ok(b)=>io.print("past the end {b.len()}")
+err(e)=>io.print("past {e}")
+}
+match f.read_all(){
+ok(b)=>io.print("all {b.len()} sum {sum(b)}")
+err(e)=>io.print("all {e}")
+}
+match uefi.allocate_pages(1,uefi.LOADER_DATA){
+ok(a)=>{
+let _p=f.set_position(2)
+match f.read_to(a,6){
+ok(n)=>io.print("read_to {n} {uefi.read_bytes(a,n)}")
+err(e)=>io.print("read_to {e}")
+}
+}
+err(e)=>io.print("pages {e}")
+}
+match f.write([1]){
+ok(_)=>io.print("wrote to a read-only file")
+err(e)=>io.print("write {e}")
+}
+let _c=f.close()
+}
+}
+match root.open("boot/deep/\u{fc}\u{20ac}\u{1d11e}.txt",uefi.OPEN_READ){
+ok(f)=>{
+match f.info(){
+ok(i)=>io.print("name [{i.name}] {i.file_size}")
+err(e)=>io.print("name {e}")
+}
+let _c=f.close()
+}
+err(e)=>io.print("deep {e}")
+}
+match root.open("\\boot\\deep",uefi.OPEN_READ){
+ok(d)=>{
+match d.info(){
+ok(i)=>io.print("dir {i.name} {i.is_directory()}")
+err(e)=>io.print("dir {e}")
+}
+let _c=d.close()
+}
+err(e)=>io.print("dir open {e}")
+}
+match root.open("missing.bin",uefi.OPEN_READ){
+ok(_)=>io.print("found a missing file")
+err(e)=>io.print("missing {e}")
+}
+match root.open("made.txt",uefi.OPEN_CREATE){
+ok(w)=>{
+match w.write([104,105,33]){
+ok(n)=>io.print("wrote {n}")
+err(e)=>io.print("write {e}")
+}
+let _c=w.close()
+}
+err(e)=>io.print("create {e}")
+}
+let _r=root.close()
+}
+}
+match uefi.read_file("made.txt"){
+ok(b)=>io.print("read_file {b}")
+err(e)=>io.print("read_file {e}")
+}
+match uefi.read_file("nothing"){
+ok(_)=>io.print("read a missing file")
+err(e)=>io.print("read_file {e}")
+}
+match uefi.read_file("big.bin"){
+ok(b)=>io.print("big {b.len()} sum {sum(b)}")
+err(e)=>io.print("big {e}")
+}
+}
+"#;
+    let kernel = pattern(3100, 7, 3);
+    let big = pattern(3 * 65536 + 1000, 13, 5);
+    let sum = |b: &[u8]| b.iter().map(|x| *x as u64).sum::<u64>();
+    let mut setup = Setup::new();
+    setup.state.files.insert("kernel.bin".into(), kernel.clone());
+    setup.state.files.insert("big.bin".into(), big.clone());
+    setup.state.files.insert("boot/deep/\u{fc}\u{20ac}\u{1d11e}.txt".into(), b"deep".to_vec());
+    let run = boot_with(src, setup);
+    assert_eq!(run.status, 0, "{}", run.err);
+    let lines: Vec<&str> = run.out.lines().collect();
+    let want = vec![
+        "root dir true name []".to_string(),
+        format!("info kernel.bin 3100 3584 false {}", 80 + 2 * 11),
+        "size 3100".to_string(),
+        format!("first {:?}", &kernel[..4]),
+        "pos 4".to_string(),
+        format!("tail 100 sum {}", sum(&kernel[3000..3100])),
+        "past the end 0".to_string(),
+        format!("all 3100 sum {}", sum(&kernel)),
+        format!("read_to 6 {:?}", &kernel[2..8]),
+        "write EFI_ACCESS_DENIED".to_string(),
+        "name [\u{fc}\u{20ac}\u{1d11e}.txt] 4".to_string(),
+        "dir deep true".to_string(),
+        "missing EFI_NOT_FOUND".to_string(),
+        "wrote 3".to_string(),
+        "read_file [104, 105, 33]".to_string(),
+        "read_file EFI_NOT_FOUND".to_string(),
+        format!("big {} sum {}", big.len(), sum(&big)),
+    ];
+    assert_eq!(lines, want.iter().map(|s| s.as_str()).collect::<Vec<_>>(), "{}", run.out);
+    let log = log_of(&run);
+    // The volume is opened from the loaded image's device; the file is closed; the whole file is read in pieces of at most 64 KiB.
+    assert_eq!(log[0], "open_volume");
+    assert!(log.contains(&"open root kernel.bin mode 1".to_string()), "{log:?}");
+    assert!(log.contains(&"open root boot/deep/\u{fc}\u{20ac}\u{1d11e}.txt mode 1".to_string()), "a / and a astral character in a path: {log:?}");
+    assert!(log.contains(&"open root boot/deep mode 1".to_string()), "a path with the firmware's separator: {log:?}");
+    assert!(log.contains(&"open root made.txt mode 9223372036854775811".to_string()), "OPEN_CREATE is read, write and create: {log:?}");
+    assert!(log.iter().filter(|l| *l == "read big.bin 65536 -> 65536").count() == 3 && log.contains(&"read big.bin 1000 -> 1000".to_string()), "{log:?}");
+    // Every handle that was opened is closed: the volume four times and six files (the two names that are not there give no handle).
+    let handles = log.iter().filter(|l| l.starts_with("open_volume")).count() + log.iter().filter(|l| l.starts_with("open ")).count() - 2;
+    assert_eq!(handles, log.iter().filter(|l| l.starts_with("close")).count(), "{log:?}");
+    assert_eq!(run.state.files["made.txt"], b"hi!");
+    assert!(run.state.open.is_empty());
+}
+
+#[test]
+fn a_file_cannot_be_opened_once_boot_services_have_ended() {
+    let src = r#"use std.uefi
+fn main()!unsafe{
+let root=match uefi.open_volume(){
+ok(r)=>r
+err(_)=>return
+}
+uefi.set_serial_after_exit(false)
+match uefi.exit_boot_services(){
+ok(_)=>{
+match root.open("kernel.bin",uefi.OPEN_READ){
+ok(_)=>io.print("opened")
+err(e)=>io.print("open {e}")
+}
+match uefi.open_volume(){
+ok(_)=>io.print("volume")
+err(e)=>io.print("volume {e}")
+}
+match uefi.read_file("kernel.bin"){
+ok(_)=>io.print("read")
+err(e)=>io.print("read_file {e}")
+}
+}
+err(e)=>io.print("exit {e}")
+}
+}
+"#;
+    let mut setup = Setup::new();
+    setup.state.files.insert("kernel.bin".into(), vec![1, 2, 3]);
+    let run = boot_with(src, setup);
+    assert_eq!(run.status, 0, "{}", run.err);
+    assert_eq!(log_of(&run), vec!["open_volume".to_string()]);
+}
+
+#[test]
+fn blt_fills_copies_and_reads_back_a_screen_that_has_no_linear_framebuffer() {
+    let src = r#"use std.uefi
+fn main()!unsafe{
+match uefi.gop(){
+err(e)=>io.print("no gop {e}")
+ok(g)=>{
+io.print("linear {g.fb.linear()} format {g.fb.format}")
+match g.blt_fill(0x336699,2,1,3,2){
+ok(_)=>io.print("filled")
+err(e)=>io.print("fill {e}")
+}
+match g.blt_to_video([0xFF0000,0x00FF00,0x0000FF,0xFFFFFF],2,2,6,4){
+ok(_)=>io.print("sent")
+err(e)=>io.print("send {e}")
+}
+match g.blt_from_video(4,3,4,3){
+ok(px)=>io.print("read {px}")
+err(e)=>io.print("read {e}")
+}
+match g.blt_video(2,1,0,5,3,2){
+ok(_)=>io.print("copied")
+err(e)=>io.print("copy {e}")
+}
+match g.blt_fill(1,6,6,5,5){
+ok(_)=>io.print("clipped")
+err(e)=>io.print("outside {e}")
+}
+match g.blt_to_video([1,2,3],2,2,0,0){
+ok(_)=>io.print("short buffer accepted")
+err(e)=>io.print("short buffer {e}")
+}
+let n=g.max_mode
+for k in 0..n{
+match g.query_mode(k){
+ok(m)=>io.print("mode {k} {m.width}x{m.height} stride {m.stride} format {m.format}")
+err(e)=>io.print("mode {k} {e}")
+}
+}
+match g.query_mode(n){
+ok(_)=>io.print("a mode past the end")
+err(e)=>io.print("mode {n} {e}")
+}
+}
+}
+}
+"#;
+    let mut setup = Setup::new();
+    setup.fb = Some((8, 8, 8, 3));
+    let run = boot_with(src, setup);
+    assert_eq!(run.status, 0, "{}", run.err);
+    let want = "linear false format 3\nfilled\nsent\nread [0, 0, 0, 0, 0, 0, 16711680, 65280, 0, 0, 255, 16777215]\ncopied\nclipped\n\
+short buffer EFI_INVALID_PARAMETER\nmode 0 640x480 stride 640 format 1\nmode 1 8x8 stride 8 format 3\nmode 2 800x600 stride 800 format 0\nmode 3 EFI_INVALID_PARAMETER\n";
+    // (the screen is 8 by 8; the rectangle at (6, 6) of 5 by 5 does not fit, which the firmware says and the program reports)
+    let want = want.replace("clipped\n", "outside EFI_INVALID_PARAMETER\n");
+    assert_eq!(run.out, want);
+    let blts = &run.state.blts;
+    assert_eq!(blts.len(), 5, "{blts:?}");
+    // [buffer, operation, src x, src y, dst x, dst y, width, height, delta]: fill takes one pixel and delta 0; the buffer calls pass the row length in bytes.
+    assert_eq!(&blts[0][1..], &[0, 0, 0, 2, 1, 3, 2, 0]);
+    assert_eq!(&blts[1][1..], &[2, 0, 0, 6, 4, 2, 2, 8]);
+    assert_eq!(&blts[2][1..], &[1, 4, 3, 0, 0, 4, 3, 16]);
+    assert_eq!(&blts[3][1..], &[3, 2, 1, 0, 5, 3, 2, 0]);
+    // The ten arguments of `Blt` (four in registers, six on the stack) arrive in order, and the stack is aligned for the call.
+    assert_eq!(run.state.queries, vec![0, 1, 2]);
+    assert_eq!(run.state.pool_frees.len(), 3, "the information `QueryMode` allocated is freed");
+    let screen = |x: usize, y: usize| run.fb[y * 8 + x];
+    assert_eq!(screen(2, 1), 0x336699);
+    assert_eq!(screen(4, 2), 0x336699);
+    assert_eq!(screen(6, 4), 0xFF0000);
+    assert_eq!(screen(7, 5), 0xFFFFFF);
+    // `blt_video(2, 1, 0, 5, 3, 2)` copied the 3 by 2 block of 0x336699 to (0, 5).
+    assert_eq!(screen(0, 5), 0x336699);
+    assert_eq!(screen(2, 6), 0x336699);
+    assert_eq!(screen(3, 5), 0);
+}
+
+#[test]
+fn the_bit_mask_pixel_format_puts_each_color_where_the_masks_say() {
+    // Ten bits to a channel and two reserved, the format of a deep-color display: red 0x3FF00000, green 0x000FFC00, blue 0x000003FF.
+    let src = r#"use std.uefi
+fn main()!unsafe{
+match uefi.gop(){
+err(e)=>io.print("no gop {e}")
+ok(g)=>{
+let fb=g.fb
+io.print("linear {fb.linear()} format {fb.format} pack {fb.pack(0xFF8001)} {fb.pack(0)} {fb.pack(0xFFFFFF)}")
+fb.put_pixel(1,0,0xFF8001)
+fb.fill_rect(0,1,3,1,0x102030)
+io.print("pixel {fb.pixel(1,0)} {fb.pixel(2,1)} {fb.pixel(9,9)}")
+io.print("sum {fb.checksum()}")
+}
+}
+}
+"#;
+    let mut setup = Setup::new();
+    setup.fb = Some((4, 2, 4, 2));
+    setup.fb_masks = (0x3FF0_0000, 0x000F_FC00, 0x0000_03FF);
+    let run = boot_with(src, setup);
+    assert_eq!(run.status, 0, "{}", run.err);
+    // A channel of 10 bits is the 8-bit color scaled up with its high bits repeated below (0xFF is 0x3FF).
+    let ch = |c: u32| (c << 2) | (c >> 6);
+    let word = |r: u32, g: u32, b: u32| (ch(r) << 20) | (ch(g) << 10) | ch(b);
+    let (w0, w1) = (word(0xFF, 0x80, 0x01), word(0xFF, 0xFF, 0xFF));
+    assert_eq!(run.out, format!("linear true format 2 pack {w0} 0 {w1}\npixel 16744449 1056816 -1\nsum {}\n", 16744449u64 + 3 * 1056816u64));
+    assert_eq!(run.fb[1], w0);
+    assert_eq!(run.fb[4], word(0x10, 0x20, 0x30));
+    assert_eq!(run.fb[6], word(0x10, 0x20, 0x30));
+    assert_eq!(run.fb[7], 0);
+    // A mask of fewer than 8 bits is the high bits of the color: 5-6-5 in the low 16 bits.
+    let src565 = r#"use std.uefi
+fn main()!unsafe{
+match uefi.gop(){
+ok(g)=>{
+let fb=g.fb
+io.print("pack {fb.pack(0xFF0000)} {fb.pack(0x00FF00)} {fb.pack(0x0000FF)} {fb.pack(0xFFFFFF)} unpack {fb.unpack(63488.to[U32]())} {fb.unpack(2016.to[U32]())}")
+}
+err(e)=>io.print("no gop {e}")
+}
+}
+"#;
+    let mut setup = Setup::new();
+    setup.fb = Some((4, 2, 4, 2));
+    setup.fb_masks = (0xF800, 0x07E0, 0x001F);
+    let run = boot_with(src565, setup);
+    assert_eq!(run.out, "pack 63488 2016 31 65535 unpack 16711680 65280\n");
+}
+
+#[test]
+fn events_and_timers_are_made_armed_checked_waited_for_and_closed() {
+    let src = r#"use std.uefi
+fn main()!unsafe{
+let ev=match uefi.create_event(uefi.EVT_TIMER){
+ok(e)=>e
+err(e)=>{
+io.print("create {e}")
+return
+}
+}
+match uefi.set_timer(ev,uefi.TIMER_RELATIVE,5000000){
+ok(_)=>io.print("armed")
+err(e)=>io.print("arm {e}")
+}
+match uefi.check_event(ev){
+ok(b)=>io.print("first check {b}")
+err(e)=>io.print("check {e}")
+}
+match uefi.check_event(ev){
+ok(b)=>io.print("second check {b}")
+err(e)=>io.print("check {e}")
+}
+match uefi.timer_event(250,true){
+ok(t)=>{
+match uefi.wait_for_events([ev,t]){
+ok(i)=>io.print("woke {i}")
+err(e)=>io.print("wait {e}")
+}
+let _c=uefi.set_timer(t,uefi.TIMER_CANCEL,0)
+let _s=uefi.signal_event(t)
+let _d=uefi.close_event(t)
+}
+err(e)=>io.print("timer {e}")
+}
+match uefi.wait_for_events([]){
+ok(_)=>io.print("waited for nothing")
+err(e)=>io.print("empty {e}")
+}
+let _d=uefi.close_event(ev)
+}
+"#;
+    let mut setup = Setup::new();
+    setup.state.check_not_ready = 1;
+    setup.state.wait_index = 1;
+    let run = boot_with(src, setup);
+    assert_eq!(run.status, 0, "{}", run.err);
+    assert_eq!(run.out, "armed\nfirst check false\nsecond check true\nwoke 1\nempty EFI_INVALID_PARAMETER\n");
+    // CreateEvent(Type = EVT_TIMER, NotifyTpl, no notification function, no context): the firmware never calls back into the program.
+    assert_eq!(run.state.events, vec![(0x80000000, 0, 0), (0x80000000, 0, 0)]);
+    // SetTimer: relative 500 ms in units of 100 ns is 5,000,000; periodic 250 ms is 2,500,000; cancel.
+    assert_eq!(run.state.timers, vec![(0xE000, 2, 5000000), (0xE001, 1, 2500000), (0xE001, 0, 0)]);
+    assert_eq!(run.state.wait_lists, vec![vec![0xE000, 0xE001]]);
+    assert_eq!(run.state.signaled, vec![0xE001]);
+    assert_eq!(run.state.closed_events, vec![0xE001, 0xE000]);
+}
+
+#[test]
+fn variables_are_read_in_two_calls_written_deleted_and_work_after_the_exit() {
+    let src = r#"use std.uefi
+fn show(r:Res[uefi.Variable,uefi.Status])->Str{
+match r{
+ok(v)=>"{v.attributes} {v.data}"
+err(e)=>"{e}"
+}
+}
+fn main()!unsafe{
+let g=uefi.global_variable_guid()
+let nv=uefi.VARIABLE_NON_VOLATILE|uefi.VARIABLE_BOOTSERVICE_ACCESS|uefi.VARIABLE_RUNTIME_ACCESS
+io.print("absent {show(uefi.get_variable("Boot0001",g))}")
+match uefi.set_variable("Boot0001",g,nv,[10,20,30,40,50]){
+ok(_)=>io.print("set")
+err(e)=>io.print("set {e}")
+}
+io.print("read {show(uefi.get_variable("Boot0001",g))}")
+io.print("lang {show(uefi.get_variable("PlatformLang",g))}")
+io.print("other vendor {show(uefi.get_variable("Boot0001",uefi.acpi20_guid()))}")
+match uefi.set_variable("Boot0001",g,0,[]){
+ok(_)=>io.print("deleted")
+err(e)=>io.print("delete {e}")
+}
+io.print("after delete {show(uefi.get_variable("Boot0001",g))}")
+uefi.set_serial_after_exit(false)
+match uefi.exit_boot_services(){
+ok(_)=>{
+let _s=uefi.set_variable("Late",g,nv,[7])
+io.print("after the exit {show(uefi.get_variable("Late",g))}")
+}
+err(e)=>io.print("exit {e}")
+}
+}
+"#;
+    let mut setup = Setup::new();
+    setup.state.vars.insert(("PlatformLang".into(), guid("8be4df61-93ca-11d2-aa0d-00e098032b8c")), (3, b"en-US".to_vec()));
+    let run = boot_with(src, setup);
+    assert_eq!(run.status, 0, "{}", run.err);
+    assert_eq!(
+        run.out,
+        "absent EFI_NOT_FOUND\nset\nread 7 [10, 20, 30, 40, 50]\nlang 3 [101, 110, 45, 85, 83]\nother vendor EFI_NOT_FOUND\ndeleted\nafter delete EFI_NOT_FOUND\n"
+    );
+    // A variable that is there is asked for twice: the first call has no room (size 0, no buffer) and the firmware says how much.
+    let gets: Vec<(String, usize, bool)> = run.state.var_gets.iter().map(|(n, have, data)| (n.clone(), *have, *data != 0)).collect();
+    assert_eq!(&gets[1..3], &[("Boot0001".to_string(), 0, false), ("Boot0001".to_string(), 5, true)]);
+    assert!(run.state.vars.contains_key(&("Late".to_string(), guid("8be4df61-93ca-11d2-aa0d-00e098032b8c"))), "a runtime service works after the exit");
+    assert!(run.state.after_exit.is_empty());
+}
+
+#[test]
+fn set_virtual_address_map_is_given_the_exit_map_with_the_runtime_regions_converted() {
+    let src = r#"use std.uefi
+fn main()!unsafe{
+uefi.set_serial_after_exit(false)
+match uefi.get_memory_map(){
+ok(m)=>{
+match uefi.set_virtual_address_map(m){
+ok(_)=>io.print("before the exit it worked")
+err(e)=>io.print("before the exit {e}")
+}
+}
+err(e)=>io.print("map {e}")
+}
+match uefi.exit_boot_services(){
+ok(m)=>{
+m.set_virtual_start(2,0x1234)
+match uefi.set_virtual_address_map_identity(m){
+ok(_)=>{}
+err(e)=>io.print("vam {e}")
+}
+}
+err(e)=>io.print("exit {e}")
+}
+}
+"#;
+    let mut setup = Setup::new();
+    // Two regions of the runtime services (attribute bit 63): the code and data of the firmware itself.
+    setup.state.map = vec![[3, 0x0, 0, 160, 0xF], [5, 0x100000, 0, 16, 0x8000000000000009], [7, 0x200000, 0, 4096, 0xF], [6, 0x300000, 0, 8, 0x8000000000000009]];
+    let run = boot_with(src, setup);
+    assert_eq!(run.status, 0, "{}", run.err);
+    assert_eq!(run.out, "before the exit EFI_UNSUPPORTED\n");
+    assert_eq!(run.state.vams.len(), 1);
+    let (size, dsz, ver, descs) = &run.state.vams[0];
+    assert_eq!((*size, *dsz, *ver), (4 * 48, 48, 1));
+    // The runtime regions have their virtual start set to the physical one (identity); the others are left as they were.
+    assert_eq!(descs[0], [3, 0, 0, 160, 0xF]);
+    assert_eq!(descs[1], [5, 0x100000, 0x100000, 16, 0x8000000000000009]);
+    assert_eq!(descs[2], [7, 0x200000, 0x1234, 4096, 0xF], "a region that is not the runtime's keeps the address the program gave it");
+    assert_eq!(descs[3], [6, 0x300000, 0x300000, 8, 0x8000000000000009]);
 }
 
 #[test]

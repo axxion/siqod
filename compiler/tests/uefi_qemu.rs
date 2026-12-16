@@ -354,3 +354,231 @@ fn without_the_new_limit_the_first_call_on_a_stack_below_the_old_one_traps() {
     assert!(out.contains("in on_new_stack"), "{out}");
     assert!(out.ends_with("uefi-status: 0x65\n"), "{out}");
 }
+
+/// 64-bit FNV-1a of `bytes` (the program computes the same with `wrap_mul`).
+fn fnv64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    for b in bytes {
+        h = (h ^ *b as u64).wrapping_mul(1099511628211);
+    }
+    h
+}
+
+/// 9.588 on a real firmware: a file of the EFI system partition read and its checksum compared with the host's (a 300,000-byte file made of a pseudo-random sequence, so the
+/// read goes in several pieces, and a small text file read in one call), a file made, written, read back; the volume's own `GetInfo` name and size; the same bytes read
+/// to the address of pages the program allocated; timer events (a short one and a long one, `WaitForEvent` on both says which fired, `CheckEvent` before and after); a
+/// variable set, read in two calls and deleted; `QueryMode` of every mode, a `Blt` fill read back through `Blt` and through the linear framebuffer; then the exit, a
+/// `SetVirtualAddressMap` that keeps the firmware's mapping, the runtime services after it (`get_time`, a variable), the text after the exit on the serial line (9.589)
+/// and a shutdown.
+#[test]
+fn std_uefi_reads_files_waits_for_timers_and_uses_variables_and_blt_on_the_real_firmware() {
+    let src = r#"use std.uefi
+fn fnv(b:List[U8])->U64{
+var h:U64=14695981039346656037
+for x in b{
+h=(h^x.to[U64]()).wrap_mul(1099511628211)
+}
+h
+}
+fn main()!unsafe{
+match uefi.open_volume(){
+err(e)=>io.print("volume failed {e}")
+ok(root)=>{
+match root.open("kernel.bin",uefi.OPEN_READ){
+err(e)=>io.print("open failed {e}")
+ok(f)=>{
+match f.info(){
+ok(i)=>io.print("info {i.name} {i.file_size} {i.is_directory()}")
+err(e)=>io.print("info failed {e}")
+}
+match f.read_all(){
+ok(b)=>io.print("all {b.len()} {fnv(b)}")
+err(e)=>io.print("read failed {e}")
+}
+match uefi.allocate_pages(1,uefi.LOADER_DATA){
+ok(a)=>{
+let _p=f.set_position(1000)
+match f.read_to(a,5000){
+ok(n)=>io.print("to {n} {fnv(uefi.read_bytes(a,n))}")
+err(e)=>io.print("read_to failed {e}")
+}
+}
+err(e)=>io.print("pages failed {e}")
+}
+let _c=f.close()
+}
+}
+match uefi.read_file("hello.txt"){
+ok(b)=>io.print("hello {b}")
+err(e)=>io.print("hello failed {e}")
+}
+match root.open("made.txt",uefi.OPEN_CREATE){
+ok(w)=>{
+match w.write([111,107,10]){
+ok(n)=>io.print("wrote {n}")
+err(e)=>io.print("write failed {e}")
+}
+let _c=w.close()
+}
+err(e)=>io.print("create failed {e}")
+}
+match uefi.read_file("made.txt"){
+ok(b)=>io.print("made {b}")
+err(e)=>io.print("made failed {e}")
+}
+match root.open("nope.bin",uefi.OPEN_READ){
+ok(_)=>io.print("found nope")
+err(e)=>io.print("nope {e}")
+}
+let _r=root.close()
+}
+}
+match uefi.timer_event(60000,false){
+ok(slow)=>{
+match uefi.timer_event(300,false){
+ok(fast)=>{
+match uefi.check_event(fast){
+ok(b)=>io.print("before {b}")
+err(e)=>io.print("check failed {e}")
+}
+match uefi.wait_for_events([slow,fast]){
+ok(i)=>io.print("woke {i}")
+err(e)=>io.print("wait failed {e}")
+}
+let _c1=uefi.close_event(fast)
+}
+err(e)=>io.print("fast failed {e}")
+}
+let _c2=uefi.close_event(slow)
+}
+err(e)=>io.print("slow failed {e}")
+}
+// A vendor of our own: the firmware refuses a name it does not know under the global variable GUID.
+let g=uefi.guid("5a1c0de0-0000-4000-8000-0123456789ab")
+let nv=uefi.VARIABLE_BOOTSERVICE_ACCESS|uefi.VARIABLE_RUNTIME_ACCESS
+match uefi.set_variable("SiqTest",g,nv,[1,2,3,4,5,6,7,8,9]){
+ok(_)=>io.print("var set")
+err(e)=>io.print("var set failed {e}")
+}
+match uefi.get_variable("SiqTest",g){
+ok(v)=>io.print("var {v.attributes} {v.data}")
+err(e)=>io.print("var failed {e}")
+}
+match uefi.get_variable("PlatformLang",uefi.global_variable_guid()){
+ok(v)=>io.print("lang {v.data.len()>0}")
+err(e)=>io.print("lang {e}")
+}
+match uefi.set_variable("SiqGone",g,nv,[5]){
+ok(_)=>{
+match uefi.set_variable("SiqGone",g,0,[]){
+ok(_)=>io.print("var deleted")
+err(e)=>io.print("delete failed {e}")
+}
+}
+err(e)=>io.print("gone set failed {e}")
+}
+match uefi.get_variable("SiqNone",g){
+ok(_)=>io.print("var none found")
+err(e)=>io.print("var none {e}")
+}
+match uefi.gop(){
+err(e)=>io.print("no gop {e}")
+ok(g2)=>{
+var k=0
+while k<g2.max_mode{
+match g2.query_mode(k){
+ok(m)=>io.print("mode {k} {m.width}x{m.height} format {m.format}")
+err(e)=>io.print("mode {k} failed {e}")
+}
+k+=1
+}
+match g2.blt_fill(0x336699,10,10,40,20){
+ok(_)=>{
+io.print("blt filled")
+let _s=uefi.stall(3000000)
+}
+err(e)=>io.print("blt failed {e}")
+}
+match g2.blt_from_video(12,12,2,2){
+ok(px)=>io.print("blt read {px}")
+err(e)=>io.print("blt read failed {e}")
+}
+io.print("linear {g2.fb.pixel(12,12)}")
+}
+}
+match uefi.exit_boot_services(){
+ok(m)=>{
+match uefi.set_virtual_address_map_identity(m){
+ok(_)=>io.print("vam ok")
+err(e)=>io.print("vam failed {e}")
+}
+match uefi.get_time(){
+ok(t)=>io.print("time {t.year>=2024}")
+err(e)=>io.print("time failed {e}")
+}
+match uefi.get_variable("SiqTest",g){
+ok(v)=>io.print("late var {v.data.len()}")
+err(e)=>io.print("late var failed {e}")
+}
+// A write after the exit is the firmware's policy: a non-volatile variable may be written, a volatile one may not (it says so); both are printed, only the read is asserted.
+match uefi.set_variable("SiqLate",g,uefi.VARIABLE_NON_VOLATILE|nv,[1,2]){
+ok(_)=>io.print("late write ok")
+err(e)=>io.print("late write {e}")
+}
+io.print("done")
+}
+err(e)=>io.print("exit failed {e}")
+}
+let _r=uefi.reset_system(uefi.RESET_SHUTDOWN,0)
+}
+"#;
+    // The data: a sequence from a 64-bit LCG (the high bytes), so that no piece of it repeats.
+    let mut x: u64 = 0x1234_5678_9ABC_DEF0;
+    let kernel: Vec<u8> = (0..300_000)
+        .map(|_| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 56) as u8
+        })
+        .collect();
+    let img = image("files", src);
+    let dir = img.parent().unwrap().to_path_buf();
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("kernel.bin"), &kernel).unwrap();
+    std::fs::write(data.join("hello.txt"), b"hello").unwrap();
+    // The monitor's `screendump` after the `Blt` fill: the rectangle is on the screen, not only in what the program reads back.
+    let shot = dir.join("blt.ppm");
+    let env = [
+        ("SIQ_QEMU_ARGS", "-vga std".to_string()),
+        ("SIQ_QEMU_SHUTDOWN", "1".to_string()),
+        ("SIQ_QEMU_DATA", wsl_path(&data)),
+        ("SIQ_QEMU_MONITOR", format!("blt filled::@1 screendump {}", wsl_path(&shot))),
+    ];
+    let Some((code, out, err)) = run_qemu_with(&img, &env) else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    let ppm = std::fs::read(&shot);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code, 0, "{err}\n{out}");
+    let ppm = ppm.expect("the screendump of the monitor");
+    assert_eq!(ppm_pixel(&ppm, 12, 12), (0x33, 0x66, 0x99), "the Blt fill is on the screen");
+    assert_eq!(ppm_pixel(&ppm, 49, 29), (0x33, 0x66, 0x99));
+    assert_ne!(ppm_pixel(&ppm, 50, 30), (0x33, 0x66, 0x99), "the rectangle ends where Blt was told to");
+    let want_all = format!("all {} {}", kernel.len(), fnv64(&kernel));
+    assert!(out.contains(&format!("info KERNEL.BIN {} false", kernel.len())) || out.contains(&format!("info kernel.bin {} false", kernel.len())), "{out}");
+    assert!(out.contains(&want_all), "the checksum the program computed is the host's ({want_all}): {out}");
+    assert!(out.contains(&format!("to 5000 {}", fnv64(&kernel[1000..6000]))), "{out}");
+    assert!(out.contains("hello [104, 101, 108, 108, 111]"), "{out}");
+    assert!(out.contains("wrote 3") && out.contains("made [111, 107, 10]"), "{out}");
+    assert!(out.contains("nope EFI_NOT_FOUND"), "{out}");
+    assert!(out.contains("before false") && out.contains("woke 1"), "{out}");
+    assert!(out.contains("var set\nvar 6 [1, 2, 3, 4, 5, 6, 7, 8, 9]\n"), "{out}");
+    assert!(out.contains("var deleted\nvar none EFI_NOT_FOUND"), "{out}");
+    assert!(out.contains("mode 0 "), "{out}");
+    assert!(out.contains("blt filled\nblt read [3368601, 3368601, 3368601, 3368601]\nlinear 3368601"), "{out}");
+    // After the exit the lines are the program's own on COM1.
+    assert!(out.contains("vam ok\ntime true\nlate var 9\n") && out.contains("\nlate write ") && out.ends_with("done\n"), "{out}");
+    assert!(out.contains("var deleted\n"), "{out}");
+    assert!(!out.contains("failed"), "{out}");
+}
