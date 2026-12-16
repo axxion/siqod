@@ -1,0 +1,139 @@
+// Direct COM1 serial output, live UEFI GOP klog renderer, and distinct QEMU isa-debug-exit codes.
+use std.uefi
+use std.x86
+use klog.ring
+use klog.gop_fb
+pub const COM1:U16=0x3F8
+pub const COM1_LSR:U16=0x3FD
+// Distinct isa-debug-exit codes (`qemu-exit: 2*v + 1`):
+pub const EXIT_PASS_ALL:U8=21
+pub const EXIT_FAIL_BOOT:U8=2
+pub const EXIT_FAIL_GP:U8=3
+pub const EXIT_FAIL_DF_STACK:U8=4
+pub const EXIT_FAIL_PF:U8=5
+pub const EXIT_FAIL_ASSERT:U8=6
+pub fn qemu_exit(code:U8)!ring0!unsafe!noalloc!nopanic{
+unsafe{
+x86.out8(0xF4,code)
+while true{
+x86.hlt()
+}
+}
+}
+pub fn com1_init()!ring0!unsafe!noalloc!nopanic{
+unsafe{
+x86.out8(0x3F9,0x00)
+x86.out8(0x3FB,0x80)
+x86.out8(0x3F8,0x01)
+x86.out8(0x3F9,0x00)
+x86.out8(0x3FB,0x03)
+x86.out8(0x3FA,0xC7)
+x86.out8(0x3FC,0x0B)
+}
+}
+pub fn com1_put_byte(b:U8)!ring0!unsafe!noalloc!nopanic{
+unsafe{
+var spins=0
+while(x86.in8(COM1_LSR)&32)==0 and spins<100000{
+x86.pause()
+spins=spins.wrap_add(1)
+}
+x86.out8(COM1,b)
+}
+}
+pub fn com1_write(s:Str)!ring0!unsafe{
+var i=0
+while i<s.byte_len(){
+com1_put_byte(s.byte_at(i).to[U8]())
+i+=1
+}
+}
+pub fn com1_println(s:Str)!ring0!unsafe{
+com1_write(s)
+com1_put_byte(10)
+}
+/// Write fixed ASCII tag "DF_IST1_OK\n" without any heap allocation (safe inside #DF handler).
+pub fn com1_write_df_ok()!ring0!unsafe!noalloc!nopanic{
+com1_put_byte(68)
+com1_put_byte(70)
+com1_put_byte(95)
+com1_put_byte(73)
+com1_put_byte(83)
+com1_put_byte(84)
+com1_put_byte(49)
+com1_put_byte(95)
+com1_put_byte(79)
+com1_put_byte(75)
+com1_put_byte(10)
+}
+pub struct LiveGop{
+pub fb:Opt[uefi.Framebuffer]
+pub cx:Int
+pub cy:Int
+pub fg:Int
+pub bg:Int
+}
+pub fn new_live_gop(fb_opt:Opt[uefi.Framebuffer])->LiveGop!unsafe{
+match fb_opt{
+some(fb)=>{
+if fb.linear(){
+fb.fill(0x00101828)
+}
+}
+none=>{}
+}
+LiveGop{fb:fb_opt,cx:16,cy:16,fg:0x00E6F1FF,bg:0x00101828}
+}
+fn gop_draw_char(g:LiveGop,ch:Int,x0:Int,y0:Int)!unsafe{
+match g.fb{
+some(fb)=>{
+if fb.linear(){
+let rows=gop_fb.glyph_rows(ch)
+var r=0
+while r<7{
+let bits=rows[r]
+var col=0
+while col<5{
+let on=((bits>>(4-col))&1)!=0
+fb.put_pixel(x0+col,y0+r,if on{g.fg}else{g.bg})
+col+=1
+}
+r+=1
+}
+}
+}
+none=>{}
+}
+}
+pub fn gop_println(mut g:LiveGop,s:Str)!unsafe{
+match g.fb{
+some(fb)=>{
+if not fb.linear(){
+return
+}
+var i=0
+while i<s.byte_len(){
+if g.cx+6>fb.width{
+g.cx=16
+g.cy+=10
+}
+if g.cy+10<=fb.height{
+let cx=g.cx
+let cy=g.cy
+gop_draw_char(g,s.byte_at(i),cx,cy)
+}
+g.cx+=6
+i+=1
+}
+g.cx=16
+g.cy+=10
+}
+none=>{}
+}
+}
+pub fn log_line(mut r:ring.RingLog,mut g:LiveGop,level:ring.LogLevel,msg:Str)!ring0!unsafe{
+let seq=ring.push(mut r,level,msg)
+let line="[{seq} {ring.level_tag(level)}] {msg}"
+com1_println(line)
+gop_println(mut g,line)
+}

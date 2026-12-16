@@ -68,7 +68,28 @@ fn apic_timer_isr() !noalloc !nopanic !unsafe {
 ---
 
 ## REQ-004: Volatile MMIO Read/Write (`Ptr.read_volatile` / `Ptr.write_volatile`)
-- **Status:** Accepted (queued on compiler track after UEFI target)
+- **Status:** Delivered (`std.x86` / `Ptr`)
+
+---
+
+## REQ-005: Bare-Metal Function Address (`x86.fn_addr`) & Custom Stack Limit (`uefi.set_stack_limit`)
+- **Status:** Open request (verified on current `bin/siq.exe` / commit `8115d263`)
+- **Why:**
+  1. `x86.enter_user(rip, rsp, rflags, cs, ss)` (`8115d263`) and `IA32_LSTAR` (`syscall` entry) require a `U64` code address of a Siqod function. On `--target uefi-x86_64`, `Ptr.of(f)` is refused with `E0218` (`Ptr.of is for programs with an operating system`), while `x86.handler_addr(f)` only accepts `@interrupt` functions (`E0530`).
+  2. The `uefi-x86_64` prologue compares `rsp` unsigned (`CC_B`) against `D_UEFI_STACK`. Switching `main` permanently onto a lower-address kernel stack (or setting an exact guard-page boundary on a Higher-Half kernel stack) needs `uefi.set_stack_limit(lowest_valid_rsp: U64)`.
+- **Minimal example:**
+```siqod
+use std.x86
+fn kernel_cont() !ring0 !unsafe {
+unsafe { x86.out8(0xF4, 21) }
+}
+fn main() !ring0 !unsafe {
+unsafe {
+// Currently `Ptr.of(kernel_cont)` fails with E0218 on uefi-x86_64:
+x86.enter_user(x86.fn_addr(kernel_cont), 0xFFFF880000105000, 0x002, 0x08, 0x10)
+}
+}
+```
 - **Why:** Local APIC registers (`0xFEE00000`), I/O APIC (`0xFEC00000`), and GOP framebuffer writes must not be reordered, coalesced, or elided by the SIR optimizer.
 - **Minimal example:**
 ```siqod
