@@ -501,6 +501,8 @@ _=>return false
 "Float.from_bits"=>return true
 "memo.load"=>return true
 "memo.store"=>return true
+"uefi.sys_fixed"=>return true
+"uefi.sys_sp"=>return true
 "List.sum"=>return is_sum_list(t0)
 "List.sum_from"=>return t0==types.Ty.TBuiltin(types.BuiltinTy.List,[types.Ty.TInt(types.IntTy.I64)])
 "Ptr.free"=>return true
@@ -3612,6 +3614,12 @@ steps.push((self.a.pos(),dwarf.Step.SCfa(RSP,cfa+frame)))
 }
 steps.push((self.a.pos(),dwarf.Step.SAlloc(frame)))
 }
+// A UEFI application runs on the firmware's stack, which has no guard page: a function that calls something first checks that its frame did not go
+// below the limit the entry set (`runtime.UEFI_STACK_BUDGET` under the entry's stack pointer; `std.uefi` may move it), and traps instead of writing over the firmware.
+if self.target==TARGET_UEFI_X86_64 and not simple{
+self.a.alu_rm(x64.ALU_CMP,x64.Size.B64,RSP,x64.mem_data(runtime.D_UEFI_STACK))
+self.trap_if(x64.CC_B,"stack overflow: recursion too deep for the firmware's stack")
+}
 // AArch64: x28 takes the frame now, in the lowest push when it can.
 self.a.settle()
 if arm and self.frameless{
@@ -5974,7 +5982,8 @@ fn arena_of(funcs:List[sir.Func],rv:Bool,uefi:Bool)->Int{
 // `main` may have become the function that runs its frame (a `main` that suspends): look at every function.
 for f in funcs{
 for m in f.marks{
-if m.0=="arena"and m.1>=65536{
+if m.0=="arena"and(m.1>=65536 or m.1==0 and uefi){
+// `@arena(0)` on a UEFI application: no arena in the image, the heap comes from `AllocatePages` (9.578).
 return m.1
 }
 }
@@ -8770,6 +8779,17 @@ self.load(RAX,args[0])
 self.load(RCX,args[1])
 self.a.store(B64,x64.mem_base(RAX,0),RCX)
 }
+"uefi.sys_sp"=>{
+// The stack pointer (`std.uefi`'s `stack_left`).
+self.a.mov_rr(B64,RAX,RSP)
+self.store(v,RAX)
+}
+"uefi.sys_fixed"=>{
+// `std.uefi` (9.578): the address of the runtime's fixed words of a UEFI application (the block of the image handle, the system table and the
+// heap and stack words at +0, the stack limit at +`UEFI_STACK_AT-UEFI_WORDS_AT`).
+self.a.lea(RAX,x64.mem_data(runtime.D_UEFI_WORDS))
+self.store(v,RAX)
+}
 _=>{
 if unchecked_k(name)>=0{
 self.index_list(v,args,false,unchecked_k(name))
@@ -10490,7 +10510,7 @@ self.call_agg(x64.mem_base(RAX,0),v,args)
 self.ind=-1
 return
 }
-if self.target==TARGET_WINDOWS{
+if self.target==TARGET_WINDOWS or self.target==TARGET_UEFI_X86_64{
 self.call_win64(x64.mem_base(RAX,0),args,fixed)
 }else if self.target==TARGET_MACOS{
 self.call_aapcs64(x64.mem_base(RAX,0),args,fixed,true,fixed)
@@ -10560,7 +10580,7 @@ return true
 false
 }
 fn agg_abi(self)->Int{
-if self.target==TARGET_WINDOWS{
+if self.target==TARGET_WINDOWS or self.target==TARGET_UEFI_X86_64{
 cabi.ABI_WIN
 }else if self.target==TARGET_MACOS{
 cabi.ABI_DARWIN
@@ -11634,6 +11654,10 @@ pub const TARGET_LINUX_RISCV64=10
 /// entry sets the stack and runs `main`, output to the 16550 UART, the status to the test finisher
 /// (`runtime.emit_freestanding`).
 pub const TARGET_FREESTANDING_RISCV64=11
+/// The refusal of `std.uefi` on a target that is not a UEFI application (9.578).
+fn uefi_only()->Str{
+"error[E0218]: `std.uefi` (the system table, the boot services and the other firmware protocols) exists only on `--target uefi-x86_64`: the program is built for another target (see `siq explain E0218`)"
+}
 /// A UEFI application for x86-64 (`--target uefi-x86_64`): a PE32+ image of subsystem 10 (`pe.link_efi`) whose entry is `efi_main(image_handle, system_table)` in the
 /// Microsoft x64 convention, output through `ConOut`, memory from a static arena (`runtime.emit_freestanding` with the UEFI words).
 pub const TARGET_UEFI_X86_64=12
@@ -11655,7 +11679,7 @@ pub fn freestanding_layout(base:Int,rv:Bool,arena_size:Int,uefi:Bool)->(Int,Int,
 if uefi{
 // Two words (the image handle and the system table), no console buffer: the output goes to the firmware.
 let words=(base+7)/8*8
-return(words,(words+16+4095)/4096*4096,(words+16+4095)/4096*4096+arena_size)
+return(words,(words+runtime.UEFI_WORDS+4095)/4096*4096,(words+runtime.UEFI_WORDS+4095)/4096*4096+arena_size)
 }
 let console=(base+63)/64*64
 let arena=(console+8+runtime.CONSOLE+4095)/4096*4096
@@ -11891,7 +11915,15 @@ for k in needed{
 for blk in funcs[k].blocks{
 for x in blk.insts{
 match funcs[k].values[x].def{
+DInst(ICallExtern(n,_))=>{
+if n=="*uefi_call"and target!=TARGET_UEFI_X86_64{
+return err([uefi_only()])
+}
+}
 DInst(IBuiltin(n,_))=>{
+if n.starts_with("uefi.")and target!=TARGET_UEFI_X86_64{
+return err([uefi_only()])
+}
 // The program asks for the counters (`std.bench`, `siq profile --allocs`); a profiled program is one that has polls.
 if n=="bench.sys_allocs"or n=="bench.sys_alloc_bytes"or n=="prof.sys_count"{
 counting=true

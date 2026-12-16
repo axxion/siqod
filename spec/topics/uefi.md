@@ -1,0 +1,44 @@
+# Topic: uefi (`std.uefi`: the firmware's tables, for `--target uefi-x86_64`)
+
+A loader or a first kernel asks the firmware for memory, the screen, the keyboard and the machine's tables, then leaves it. `use std.uefi` links only into `siq build --target uefi-x86_64` (`siq topic targets`); any other target and `siq run` refuse it with `E0218`. Every call returns the `EFI_STATUS` as a `Res[T, uefi.Status]` (`e.name()`, `e.code`; `Show` is `EFI_NOT_FOUND`). Effect: `!unsafe` (a call through a firmware pointer is that; a ceiling without it refuses the module; no `!uefi` effect, the target already says it). Test: `compiler/tests/uefi_std.rs` (fake firmware in the process) and `uefi_qemu.rs` (QEMU and OVMF).
+
+```siqod
+use std.uefi
+@arena(0)
+fn main()!unsafe{
+match uefi.gop(){
+ok(g)=>{
+g.fb.fill(0x202020)
+g.fb.fill_rect(10,10,100,50,0xFF0000)
+io.print("{g.fb.width}x{g.fb.height} format {g.fb.format}")
+}
+err(e)=>io.print("no screen: {e}")
+}
+match uefi.wait_for_key(){
+ok(k)=>io.print("key {k.unicode}")
+err(e)=>io.print("{e}")
+}
+}
+```
+
+## Views
+
+`@layout(c)` structs copy what the firmware holds (the offsets are the specification's, checked against a transcription of it): `uefi.system_table()` (`SystemTable`: `hdr`, `con_in`, `con_out`, `boot_services`, `runtime_services`, `number_of_table_entries`, `configuration_table`), `boot_services()` (44 function pointers, `Ptr[U8]`, `.addr()` is the address), `runtime_services()`, `TextInput`, `TextOutput`, `GraphicsOutput`, `GopMode`, `GopInfo`, `LoadedImage`, `SimpleFileSystem`, `ConfigurationTable`, `Time`, `InputKey`. Addresses are `U64`. `image_handle()`, `system_table_address()`, `loaded_image()`, `handle_protocol(handle, guid)`, `locate_protocol(guid)` (`uefi.guid("9042a9de-23dc-4a38-96fb-7aded080516a")` makes a `Guid`; `gop_guid()`, `loaded_image_guid()`, `acpi20_guid()` are there). Calls use the Microsoft x64 convention through one compiler primitive (a `@fnptr` call; `uefi.sys_call`).
+
+## Memory
+
+- `allocate_pages(n, kind)`, `allocate_pages_below(limit, n, kind)`, `allocate_pages_at(addr, n, kind)`, `free_pages(addr, n)`; kinds `LOADER_DATA` (kept across the exit) and the rest of `EFI_MEMORY_TYPE`.
+- **The heap.** By default the heap is the 16 MiB arena in the image (`@arena(bytes)` on `main` changes it). `@arena(0)` takes none: the image is small and the heap is taken from `AllocatePages` (`LOADER_DATA`, zeroed by the runtime) in regions of at least 4 MiB when the one in use is full (`heap_is_pool()`, `heap_regions()`: at most sixteen are listed). The pages stay the program's after `exit_boot_services`; the heap then takes no more (`out of memory`), so leave room first.
+- `get_memory_map()` gives a `MemoryMap` (`len`, `get(i)`, `entries()`, `bytes()`, `key`, `desc_size`, `free()`): the records are `desc_size` bytes apart (48 in OVMF, not 40). The buffer is made with room for the allocation itself and made again, larger, on `BUFFER_TOO_SMALL`. The key is good until the next allocation of pages.
+- `exit_boot_services()` is the loop the specification asks for: map, call with its key, on a stale key map again (eight tries), no allocation between a map and its call. It sets the word the runtime checks. **Afterwards**: allowed are running, memory the program owns, the framebuffer, the configuration tables, the runtime services (`get_time`, `reset_system`); not allowed are boot services, the console and the keyboard: the calls here give `UNSUPPORTED`, `io.print` writes nothing. The firmware's stack is memory the OS may take: move to your own soon.
+
+## Screen, keys, tables
+
+- `gop()` finds the Graphics Output Protocol: `g.fb` is a `Framebuffer` (`base`, `size`, `width`, `height`, `stride` in pixels, `format` `PIXEL_RGBX` 0 or `PIXEL_BGRX` 1 (`PIXEL_BIT_MASK`, `PIXEL_BLT_ONLY` have no linear store here), masks). `put_pixel(x,y,0xRRGGBB)`, `pixel`, `fill_rect` (clipped), `fill`, `checksum()`. It is the card's memory read and written by address, not a `Buf`. `g.set_mode(n)` gives a new `Gop`.
+- `read_key()` (`some(key)` or `none`), `wait_for_key()` (`WaitForEvent` on `ConIn`); a `Key` has `scan_code` and `unicode`. `stall(us)`, `set_watchdog(0)`, `get_time()`, `reset_system(RESET_SHUTDOWN, 0)`.
+- `acpi_rsdp()` (the ACPI 2.0 entry, else 1.0), `config_table(guid)`, `read_bytes(addr, n)`.
+- `boot_info()` and `exit_with_boot_info()` give a `BootInfo` of plain data: `map_bytes` (the records as the firmware wrote them, `desc_size` apart: the layout `os/libs/boot_parse` parses), `desc_size`, `desc_version`, `map_key`, `entries` (`kind`, `phys_start`, `virt_start`, `num_pages`, `attr`), `fb: Opt[Framebuffer]`, `rsdp`.
+
+## The stack
+
+The firmware's stack is about 128 KiB with no guard page; the application starts some way into it. Each function that calls something compares `rsp` with a limit set at the entry (`stack_budget()`, 64 KiB below the entry's stack pointer) and traps with `stack overflow: recursion too deep for the firmware's stack` (status 0x65 with the error bit) instead of writing over the firmware. `stack_left()`, `set_stack_budget(bytes)` (at least 8 KiB: the trap needs room). The limit is relative to the entry's stack pointer: after the kernel moves to a stack of its own it must move too (not possible from the language yet). Cost: a `cmp` and a branch per call-making function.

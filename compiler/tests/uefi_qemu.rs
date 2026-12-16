@@ -8,23 +8,26 @@ mod common;
 use std::path::Path;
 use std::process::Command;
 
-/// Run `image` under the script: `None` when the machine is not there, else (script status, standard output, standard error).
-fn run_qemu(image: &Path) -> Option<(i32, String, String)> {
+/// Run `image` under the script with `env` added: `None` when the machine is not there, else (script status, standard output, standard error).
+fn run_qemu_with(image: &Path, env: &[(&str, String)]) -> Option<(i32, String, String)> {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/uefi/run_qemu.sh");
+    // The settings of the host that shares its emulator pass on to the script.
+    let mut vars: Vec<(String, String)> = env.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+    for k in ["SIQ_QEMU_LOCK", "SIQ_QEMU_LOCK_WAIT", "SIQ_OVMF_CODE", "SIQ_OVMF_VARS", "SIQ_QEMU"] {
+        if let Ok(v) = std::env::var(k) {
+            vars.push((k.to_string(), v));
+        }
+    }
     let o = if cfg!(windows) {
         let distro = std::env::var("SIQ_QEMU_WSL").ok().filter(|d| !d.is_empty())?;
-        // `E:\x\y` is `/mnt/e/x/y` inside WSL.
-        let wsl_path = |p: &Path| {
-            let s = p.to_string_lossy().replace('\\', "/");
-            let s = s.trim_start_matches("//?/").to_string();
-            match s.split_once(':') {
-                Some((d, rest)) => format!("/mnt/{}{}", d.to_lowercase(), rest),
-                None => s,
-            }
-        };
-        Command::new("wsl").args(["-d", &distro, "--", "bash", &wsl_path(&script), &wsl_path(image)]).output().ok()?
+        let mut cmd = Command::new("wsl");
+        cmd.args(["-d", &distro, "--", "env"]);
+        for (k, v) in &vars {
+            cmd.arg(format!("{k}={v}"));
+        }
+        cmd.args(["bash", &wsl_path(&script), &wsl_path(image), "150"]).output().ok()?
     } else {
-        Command::new("bash").arg(&script).arg(image).output().ok()?
+        Command::new("bash").envs(vars.iter().map(|(k, v)| (k.as_str(), v.as_str()))).arg(&script).arg(image).arg("150").output().ok()?
     };
     let code = o.status.code().unwrap_or(-1);
     if code == 77 {
@@ -32,6 +35,23 @@ fn run_qemu(image: &Path) -> Option<(i32, String, String)> {
         return None;
     }
     Some((code, String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned()))
+}
+
+/// `E:\x\y` is `/mnt/e/x/y` inside WSL (on Windows); a path elsewhere is itself.
+fn wsl_path(p: &Path) -> String {
+    if !cfg!(windows) {
+        return p.to_string_lossy().into_owned();
+    }
+    let s = p.to_string_lossy().replace('\\', "/");
+    let s = s.trim_start_matches("//?/").to_string();
+    match s.split_once(':') {
+        Some((d, rest)) => format!("/mnt/{}{}", d.to_lowercase(), rest),
+        None => s,
+    }
+}
+
+fn run_qemu(image: &Path) -> Option<(i32, String, String)> {
+    run_qemu_with(image, &[])
 }
 
 fn image(name: &str, src: &str) -> std::path::PathBuf {
@@ -60,4 +80,197 @@ fn firmware_runs_the_image_and_shows_its_text_and_status() {
         assert_eq!(code, 0, "{name}: {err}");
         assert_eq!(out, want, "{name}");
     }
+}
+
+/// The pixel (x, y) of a binary PPM (`P6`, what the monitor's `screendump` writes): (r, g, b).
+fn ppm_pixel(ppm: &[u8], x: usize, y: usize) -> (u8, u8, u8) {
+    // "P6\nW H\n255\n" then the bytes.
+    let mut at = 0;
+    let mut fields: Vec<String> = vec![];
+    while fields.len() < 4 {
+        while ppm[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        let start = at;
+        while !ppm[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        fields.push(String::from_utf8_lossy(&ppm[start..at]).into_owned());
+    }
+    at += 1;
+    let w: usize = fields[1].parse().unwrap();
+    let o = at + (y * w + x) * 3;
+    (ppm[o], ppm[o + 1], ppm[o + 2])
+}
+
+fn number_after(text: &str, key: &str) -> u64 {
+    let at = text.find(key).unwrap_or_else(|| panic!("`{key}` is not in {text:?}"));
+    text[at + key.len()..].split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+}
+
+/// `std.uefi` on a real firmware (OVMF): the system table, the services and the memory map as the firmware has them, the loaded image, the ACPI pointer, a heap taken
+/// from `AllocatePages`, the Graphics Output Protocol drawn into and read back by the monitor's `screendump` (`-vga std`, no window), a key sent over the monitor
+/// (`sendkey`) and read, `exit_boot_services`, the framebuffer written after it, and a shutdown through `reset_system`. The stack's place in the memory map is measured.
+#[test]
+fn std_uefi_on_the_real_firmware() {
+    let src = "use std.uefi
+@arena(0)
+fn main()!unsafe{
+let st=uefi.system_table()
+io.print(\"sig {st.hdr.signature} rev {st.hdr.revision} bs {uefi.boot_services().hdr.signature} rt {uefi.runtime_services().hdr.signature}\")
+io.print(\"stack left {uefi.stack_left()}\")
+var big:List[Int]=[]
+for i in 0..1000000{
+big.push(i)
+}
+io.print(\"heap {big.len()} {big[999999]} regions {uefi.heap_regions().len()} pool {uefi.heap_is_pool()}\")
+match uefi.get_memory_map(){
+ok(m)=>{
+io.print(\"map n {m.len()} dsz {m.desc_size} ver {m.desc_version}\")
+let sp=uefi.stack_pointer()
+for e in m.entries(){
+let end=e.phys_start+e.num_pages*4096
+if sp>=e.phys_start and sp<end{
+io.print(\"stack in {uefi.memory_type_name(e.kind.to[Int]())} pages {e.num_pages} below {sp-e.phys_start} above {end-sp}\")
+}
+}
+}
+err(e)=>io.print(\"map failed {e}\")
+}
+match uefi.loaded_image(){
+ok(li)=>io.print(\"image {li.image_base>0} size {li.image_size} st {li.system_table==uefi.system_table_address()}\")
+err(e)=>io.print(\"image failed {e}\")
+}
+match uefi.get_time(){
+ok(t)=>io.print(\"time {t.year}\")
+err(e)=>io.print(\"time failed {e}\")
+}
+match uefi.acpi_rsdp(){
+some(a)=>io.print(\"rsdp sig {uefi.read_bytes(a,8)}\")
+none=>io.print(\"no rsdp\")
+}
+match uefi.stall(1000){
+ok(_)=>io.print(\"stall ok\")
+err(e)=>io.print(\"stall {e}\")
+}
+match uefi.gop(){
+ok(g)=>{
+let fb=g.fb
+io.print(\"gop {fb.width}x{fb.height} stride {fb.stride} fmt {fb.format} size {fb.size} mode {g.mode}/{g.max_mode} base {fb.base>0}\")
+fb.fill(0x202020)
+fb.fill_rect(10,10,100,50,0xFF0000)
+fb.fill_rect(120,10,100,50,0x00FF00)
+fb.fill_rect(230,10,100,50,0x0000FF)
+io.print(\"sum {fb.checksum()} p {fb.pixel(20,20)} {fb.pixel(130,20)} {fb.pixel(240,20)}\")
+io.print(\"drawn\")
+let _=uefi.stall(4000000)
+}
+err(e)=>io.print(\"no gop {e}\")
+}
+io.print(\"waiting for key\")
+match uefi.wait_for_key(){
+ok(k)=>io.print(\"key {k.unicode} scan {k.scan_code}\")
+err(e)=>io.print(\"key failed {e}\")
+}
+io.print(\"exiting\")
+match uefi.gop(){
+ok(g)=>{
+let f=g.fb
+match uefi.exit_boot_services(){
+ok(_)=>{
+f.fill_rect(400,10,100,50,0xFFFF00)
+var last=-1
+var ticks=0
+while ticks<7{
+match uefi.get_time(){
+ok(u)=>{
+if u.second.to[Int]()!=last{
+last=u.second.to[Int]()
+ticks+=1
+}
+}
+err(_)=>{}
+}
+}
+}
+err(e)=>io.print(\"exit failed {e}\")
+}
+}
+err(e)=>io.print(\"no gop for exit {e}\")
+}
+let _r=uefi.reset_system(uefi.RESET_SHUTDOWN,0)
+}
+";
+    let img = image("std", src);
+    let dir = img.parent().unwrap().to_path_buf();
+    let (shot1, shot2) = (dir.join("shot1.ppm"), dir.join("shot2.ppm"));
+    let monitor = format!("drawn::screendump {}|||waiting for key::@1 sendkey x|||exiting::@2 screendump {}", wsl_path(&shot1), wsl_path(&shot2));
+    let Some((code, out, err)) = run_qemu_with(&img, &[("SIQ_QEMU_ARGS", "-vga std".to_string()), ("SIQ_QEMU_SHUTDOWN", "1".to_string()), ("SIQ_QEMU_MONITOR", monitor)]) else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    let shots = (std::fs::read(&shot1), std::fs::read(&shot2));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code, 0, "{err}\n{out}");
+    // The header of each table is the specification's signature: "IBI SYST", "BOOTSERV", "RUNTSERV".
+    assert!(out.contains("sig 6076298535811760713 rev "), "{out}");
+    assert!(out.contains(" bs 6220110259551162178 rt 6220110259551098194"), "{out}");
+    assert!(number_after(&out, "stack left ") > 60000 && number_after(&out, "stack left ") <= 65536, "{out}");
+    assert!(out.contains("heap 1000000 999999 regions "), "{out}");
+    assert!(number_after(&out, "heap 1000000 999999 regions ") >= 2, "the heap took pages from the firmware more than once: {out}");
+    assert!(out.contains(" pool true"), "{out}");
+    assert!(out.contains(" dsz 48 ver 1"), "{out}");
+    assert!(number_after(&out, "map n ") > 10, "{out}");
+    // The firmware's stack, as the memory map shows it: boot services data with the entry's stack pointer inside, at least the budget below it and a little above.
+    assert!(out.contains("stack in BOOT_SERVICES_DATA"), "{out}");
+    assert!(number_after(&out, " below ") >= 65536 && number_after(&out, " above ") < 16384, "{out}");
+    assert!(out.contains("image true size ") && out.contains(" st true"), "{out}");
+    assert!(number_after(&out, "time ") >= 2024, "{out}");
+    assert!(out.contains("rsdp sig [82, 83, 68, 32, 80, 84, 82, 32]"), "RSD PTR : {out}");
+    assert!(out.contains("stall ok"), "{out}");
+    let (w, h) = (number_after(&out, "gop ") as i128, number_after(&out, &format!("gop {}x", number_after(&out, "gop "))) as i128);
+    assert!(out.contains("fmt 1 ") || out.contains("fmt 0 "), "{out}");
+    let rect = |c: i128| 5000 * (c - 0x202020);
+    let want_sum = 0x202020 * w * h + rect(0xFF0000) + rect(0x00FF00) + rect(0x0000FF);
+    assert!(out.contains(&format!("sum {want_sum} p 16711680 65280 255")), "the checksum the program read back: {out}");
+    assert!(out.contains("key 120 scan 0"), "{out}");
+    // What the monitor's screendump saw: the pattern, and after the exit the rectangle drawn with the framebuffer alone.
+    let (s1, s2) = (shots.0.expect("the first screendump"), shots.1.expect("the second screendump"));
+    for s in [&s1, &s2] {
+        assert_eq!(ppm_pixel(s, 20, 20), (255, 0, 0));
+        assert_eq!(ppm_pixel(s, 130, 20), (0, 255, 0));
+        assert_eq!(ppm_pixel(s, 240, 20), (0, 0, 255));
+        assert_eq!(ppm_pixel(s, 5, 5), (0x20, 0x20, 0x20));
+    }
+    assert_eq!(ppm_pixel(&s1, 410, 20), (0x20, 0x20, 0x20));
+    assert_eq!(ppm_pixel(&s2, 410, 20), (255, 255, 0));
+    assert!(!out.contains("exit failed") && !out.contains("no gop"), "{out}");
+}
+
+#[test]
+fn the_stack_check_stops_a_deep_recursion_on_the_real_firmware() {
+    let src = "use std.uefi
+fn down(n:Int)->Int!unsafe{
+if n==0{
+uefi.stack_left()
+}else{
+1+down(n-1)
+}
+}
+fn main()!unsafe{
+io.print(\"left {uefi.stack_left()}\")
+io.print(\"{down(10000000)}\")
+}
+";
+    let img = image("stack", src);
+    let Some((code, out, err)) = run_qemu(&img) else {
+        let _ = std::fs::remove_dir_all(img.parent().unwrap());
+        return;
+    };
+    let _ = std::fs::remove_dir_all(img.parent().unwrap());
+    assert_eq!(code, 0, "{err}\n{out}");
+    assert!(number_after(&out, "left ") > 60000, "{out}");
+    assert!(out.contains("error: stack overflow: recursion too deep for the firmware's stack"), "{out}");
+    assert!(out.contains("in down at t.sq:"), "{out}");
+    assert!(out.ends_with("uefi-status: 0x65\n"), "{out}");
 }

@@ -17,6 +17,10 @@
 # `SIQ_QEMU_EXIT_DEVICE=1` adds the `isa-debug-exit` device at port 0xF4 (size 4): an image that writes `v` there ends the machine with the QEMU status
 # `2v+1`, and the script prints the serial text from the line after `Shell> app.efi` and a last line `qemu-exit: N` (exit 0); a run that ends any other way (and `v` 0) is exit 1 as before
 # (9.580: the text and the status of an image that does not return to the shell).
+# `SIQ_QEMU_ARGS` adds arguments to QEMU (`-vga std`, `-m 512`). `SIQ_QEMU_MONITOR` sends commands to QEMU's monitor while the application runs: lines of
+# `MARKER::COMMAND` (or joined by `|||`), each sent once, when MARKER has appeared in the serial text (for example `drawn::screendump /tmp/x.ppm`, or
+# `ready::sendkey x`; `@3 ` before the command waits three seconds first); the monitor is on a TCP port of the loopback interface for the length of the run
+# (9.578). `SIQ_QEMU_SHUTDOWN=1` says the application ends the machine itself (`reset_system`): no status line is expected, the text after the command is printed.
 set -u
 image="${1:-}"
 limit="${2:-90}"
@@ -34,6 +38,7 @@ fi
 [ -n "$code" ] && [ -f "$code" ] && [ -n "$vars" ] && [ -f "$vars" ] || { echo "skipped: no OVMF firmware found (set SIQ_OVMF_CODE and SIQ_OVMF_VARS)" >&2; exit 77; }
 work="$(mktemp -d)" || exit 2
 cleanup() {
+  [ -z "${watch_pid:-}" ] || kill "$watch_pid" 2>/dev/null
   rm -f "$work/esp/app.efi" "$work/esp/startup.nsh" "$work/vars.fd" "$work/serial.txt"
   rmdir "$work/esp" 2>/dev/null
   rmdir "$work" 2>/dev/null
@@ -43,12 +48,44 @@ mkdir "$work/esp"
 cp "$image" "$work/esp/app.efi"
 printf 'app.efi\r\necho uefi-status: %%lasterror%%\r\nreset -s\r\n' > "$work/esp/startup.nsh"
 cp "$vars" "$work/vars.fd"
+SIQ_QEMU_MONITOR="${SIQ_QEMU_MONITOR:-}"
+SIQ_QEMU_MONITOR="${SIQ_QEMU_MONITOR//|||/$'\n'}"
+monitor_args=""
+watch_pid=""
+if [ -n "$SIQ_QEMU_MONITOR" ]; then
+  port=$(( 20000 + RANDOM % 20000 ))
+  monitor_args="-monitor tcp:127.0.0.1:$port,server,nowait"
+  (
+    sent=""
+    while :; do
+      n=0
+      while IFS= read -r line; do
+        n=$((n + 1))
+        [ -n "$line" ] || continue
+        marker="${line%%::*}"
+        cmd="${line#*::}"
+        case " $sent " in *" $n "*) continue ;; esac
+        if grep -qF -- "$marker" "$work/serial.txt" 2>/dev/null; then
+          if exec 3<>"/dev/tcp/127.0.0.1/$port" 2>/dev/null; then
+            case "$cmd" in @[0-9]*) delay="${cmd%% *}"; sleep "${delay#@}"; cmd="${cmd#* }" ;; esac
+            printf '%s\n' "$cmd" >&3
+            sleep 2
+            exec 3>&-
+            sent="$sent $n"
+          fi
+        fi
+      done <<< "$SIQ_QEMU_MONITOR"
+      sleep 0.3
+    done
+  ) &
+  watch_pid=$!
+fi
 extra=""
 [ -n "${SIQ_QEMU_EXIT_DEVICE:-}" ] && extra="-device isa-debug-exit,iobase=0xf4,iosize=0x04"
 run() {
   # -net none: no network boot attempt; -no-reboot: a reset ends the machine; the shell waits five seconds for a key before it runs startup.nsh.
   # shellcheck disable=SC2086
-  timeout "$limit" "$qemu" -machine q35 -m 256 -display none -serial stdio -net none -no-reboot $extra \
+  timeout "$limit" "$qemu" -machine q35 -m 256 -display none -serial stdio -net none -no-reboot $extra $monitor_args ${SIQ_QEMU_ARGS:-} \
     -drive "if=pflash,format=raw,readonly=on,file=$code" -drive "if=pflash,format=raw,file=$work/vars.fd" \
     -drive "format=raw,file=fat:rw:$work/esp" < /dev/null > "$work/serial.txt" 2>&1
 }
@@ -61,6 +98,7 @@ else
   run
 fi
 rc=$?
+[ -z "$watch_pid" ] || kill "$watch_pid" 2>/dev/null
 if [ $rc -eq 99 ]; then
   echo "skipped: the lock $SIQ_QEMU_LOCK was not free within ${SIQ_QEMU_LOCK_WAIT:-?} seconds" >&2
   exit 77
@@ -69,6 +107,10 @@ clean=$(sed -e 's/\x1b\[[0-9;=?]*[A-Za-z]//g' "$work/serial.txt" | tr -d '\r')
 if [ -n "${SIQ_QEMU_EXIT_DEVICE:-}" ] && [ $rc -ge 3 ] && [ $rc -ne 124 ] && [ $((rc % 2)) -eq 1 ]; then
   printf '%s\n' "$clean" | awk '/Shell> app.efi/{on=1;next} on{print}'
   echo "qemu-exit: $rc"
+  exit 0
+fi
+if [ -n "${SIQ_QEMU_SHUTDOWN:-}" ] && [ $rc -eq 0 ]; then
+  printf '%s\n' "$clean" | awk '/Shell> app.efi/{on=1;next} on{print}'
   exit 0
 fi
 if [ $rc -ne 0 ] || ! printf '%s\n' "$clean" | grep -q '^uefi-status: '; then

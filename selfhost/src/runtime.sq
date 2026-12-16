@@ -3901,6 +3901,27 @@ pub const UEFI_STDERR=80
 pub const UEFI_OUTPUT_STRING=8
 /// The arena of a UEFI application: the image is loaded whole by the firmware, so a smaller arena than the 256 MiB of `freestanding` (`@arena(bytes)` changes it).
 pub const UEFI_ARENA=16777216
+/// The words of a UEFI application (9.578), a block of `UEFI_WORDS` bytes in the data after the program's own words; its address is in the word at `D_UEFI_WORDS`
+/// and `std.uefi` reads and writes it (the offsets are the ones `compiler/std/uefi.sq` names). `UW_*` are byte offsets.
+/// 0 the image handle, 8 the system table (both from `efi_main`), 16 non-zero once `ExitBootServices` has returned (`uefi_puts` then writes nothing and the
+/// heap takes no more pages), 24 the stack limit's budget in bytes, 32 and 40 the region the heap carves from (next free byte, end), 48 the number of regions
+/// taken from `AllocatePages`, 56 the pages taken, 64 to 319 sixteen regions (base, pages), 320 the stack pointer at the entry.
+pub const UEFI_WORDS=512
+pub const UW_EXITED=16
+pub const UW_BUDGET=24
+pub const UW_CUR=32
+pub const UW_END=40
+pub const UW_COUNT=48
+pub const UW_PAGES=56
+pub const UW_REGIONS=64
+pub const UW_STACK=320
+/// The words of the runtime's own data that a UEFI application uses (the ones macOS and Windows use for a directory and a TLS slot): the address of the words block
+/// and the lowest address the stack may reach (a function whose frame would go below it traps: `stack overflow`).
+pub const D_UEFI_WORDS=144
+pub const D_UEFI_STACK=216
+/// How far below its entry the stack may grow before the check traps, in bytes. The firmware's stack is 128 KiB under EDK2 with no guard page; the application
+/// starts some way into it (measured: `siq topic uefi`), and the trap itself needs a few KiB.
+pub const UEFI_STACK_BUDGET=65536
 // Append the bytes of the string object at `ptr` to the console at data offset `console` (its length,
 // then the bytes; what does not fit is dropped). Keeps rbx, rbp and r12-r15.
 fn console_write(mut a:x64.Asm,console:Int,ptr:Int){
@@ -3964,6 +3985,8 @@ let newline=str_label(mut a,mut strings,"\n")
 let prefix=str_label(mut a,mut strings,"error: ")
 let leaked=str_label(mut a,mut strings,"memory leaked: objects are still alive at exit")
 let oom=str_label(mut a,mut strings,"out of memory")
+// `@arena(0)` on a UEFI application: the heap is taken from `AllocatePages` (the words block's offset), not from an arena in the image.
+let pool=if uefi>=0 and arena_bytes==0{uefi}else{-1}
 let saved=[RBX,RBP,R12,R13,R14,R15]
 // Entry: keep the caller's registers; the stack pointer after them is where traces stop and where a
 // trap returns from.
@@ -3999,6 +4022,13 @@ for k in 0..10{
 a.movdqu_store(x64.mem_base(RSP,16*k),6+k)
 }
 a.store(B64,x64.mem_data(D_START),RSP)
+a.lea(RAX,x64.mem_data(uefi))
+a.store(B64,x64.mem_data(D_UEFI_WORDS),RAX)
+a.store(B64,x64.mem_data(uefi+UW_STACK),RSP)
+a.lea(RAX,x64.mem_base(RSP,-UEFI_STACK_BUDGET))
+a.store(B64,x64.mem_data(D_UEFI_STACK),RAX)
+a.mov_ri(RAX,UEFI_STACK_BUDGET)
+a.store(B64,x64.mem_data(uefi+UW_BUDGET),RAX)
 }else{
 for r in saved{
 a.push(r)
@@ -4231,7 +4261,7 @@ a.store(B64,x64.mem_data(D_CHUNK_PTR),R10)
 a.jmp(have)
 a.bind(refill)
 a.mov_ri(RSI,CHUNK)
-carve(mut a,arena,arena_bytes,fail)
+carve(mut a,arena,arena_bytes,pool,fail)
 a.store(B64,x64.mem_data(D_CHUNK_PTR),RAX)
 a.mov_ri(R9,CHUNK)
 a.alu_rr(x64.ALU_ADD,B64,R9,RAX)
@@ -4245,7 +4275,7 @@ a.ret()
 a.bind(large)
 a.lea(RSI,x64.mem_base(RAX,15))
 a.alu_ri(x64.ALU_AND,B64,RSI,-16)
-carve(mut a,arena,arena_bytes,fail)
+carve(mut a,arena,arena_bytes,pool,fail)
 a.store_imm(B64,x64.mem_base(RAX,0),LARGE)
 a.store(B64,x64.mem_base(RAX,8),RSI)
 bump_live(mut a,1)
@@ -4308,6 +4338,10 @@ a.alu_ri(x64.ALU_SUB,B64,RSP,544)
 a.load(B64,RAX,x64.mem_data(words+8))
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_E,done)
+// After `ExitBootServices` the console is gone: nothing is written (`std.uefi`).
+a.load(B64,RBX,x64.mem_data(words+UW_EXITED))
+a.test_rr(B64,RBX,RBX)
+a.jcc(x64.CC_NE,done)
 a.load(B64,RBX,x64.mem_indexed(RAX,RSI,1,0))
 a.test_rr(B64,RBX,RBX)
 a.jcc(x64.CC_E,done)
@@ -4425,7 +4459,11 @@ a.pop(r)
 a.ret()
 }
 // `rax` = the next `rsi` bytes of the arena at data offset `arena`; jumps to `fail` when it is used up.
-fn carve(mut a:x64.Asm,arena:Int,arena_bytes:Int,fail:Int){
+fn carve(mut a:x64.Asm,arena:Int,arena_bytes:Int,pool:Int,fail:Int){
+if pool>=0{
+carve_pool(mut a,pool,fail)
+return
+}
 a.load(B64,RAX,x64.mem_data(D_HEAP_BYTES))
 a.lea(R11,x64.mem_indexed(RAX,RSI,1,0))
 a.mov_ri(R9,arena_bytes)
@@ -4434,6 +4472,118 @@ a.jcc(x64.CC_A,fail)
 a.store(B64,x64.mem_data(D_HEAP_BYTES),R11)
 a.lea(R9,x64.mem_data(arena))
 a.alu_rr(x64.ALU_ADD,B64,RAX,R9)
+}
+// A UEFI application with `@arena(0)` (9.578): `rax` = the next `rsi` bytes of the region taken from `BootServices.AllocatePages` (EfiLoaderData, zeroed here),
+// or a new region of at least 4 MiB when this one is used up; jumps to `fail` when the firmware refuses or `ExitBootServices` has been called (the pages taken
+// stay where they are and belong to the program: the heap does not move). Keeps every register but rax, r9 and r11 (the firmware may spoil the others
+// and the vector registers: they are saved around the call).
+fn carve_pool(mut a:x64.Asm,words:Int,fail:Int){
+let top=a.new_label()
+let refill=a.new_label()
+let done=a.new_label()
+let bad=a.new_label()
+let clear=a.new_label()
+let skip=a.new_label()
+a.bind(top)
+a.load(B64,RAX,x64.mem_data(words+UW_CUR))
+a.lea(R11,x64.mem_indexed(RAX,RSI,1,0))
+a.load(B64,R9,x64.mem_data(words+UW_END))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,refill)
+a.alu_rr(x64.ALU_CMP,B64,R11,R9)
+a.jcc(x64.CC_A,refill)
+a.store(B64,x64.mem_data(words+UW_CUR),R11)
+a.load(B64,R9,x64.mem_data(D_HEAP_BYTES))
+a.alu_rr(x64.ALU_ADD,B64,R9,RSI)
+a.store(B64,x64.mem_data(D_HEAP_BYTES),R9)
+a.jmp(done)
+a.bind(refill)
+a.load(B64,RAX,x64.mem_data(words+UW_EXITED))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,fail)
+a.load(B64,RAX,x64.mem_data(words+8))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,fail)
+// rsp is 8 mod 16 at the entry of `alloc`: rbp, eight more registers, and 144 bytes (32 of shadow space, 16 for the out words, 96 for xmm0 to xmm5) make it 16-aligned.
+let regs=[RCX,RDX,RSI,RDI,R8,R9,R10,R11]
+a.push(RBP)
+a.mov_rr(B64,RBP,RSP)
+for r in regs{
+a.push(r)
+}
+a.alu_ri(x64.ALU_SUB,B64,RSP,144)
+for k in 0..6{
+a.movdqu_store(x64.mem_base(RSP,48+16*k),k)
+}
+// pages = max(ceil(size / 4096), 1024)
+a.mov_rr(B64,R8,RSI)
+a.alu_ri(x64.ALU_ADD,B64,R8,4095)
+a.shift_ri(x64.SH_SHR,B64,R8,12)
+let enough=a.new_label()
+a.alu_ri(x64.ALU_CMP,B64,R8,1024)
+a.jcc(x64.CC_AE,enough)
+a.mov_ri(R8,1024)
+a.bind(enough)
+a.store(B64,x64.mem_base(RSP,40),R8)
+a.mov_ri(RCX,0)
+a.mov_ri(RDX,2)
+a.lea(R9,x64.mem_base(RSP,32))
+a.load(B64,RAX,x64.mem_data(words+8))
+a.load(B64,RAX,x64.mem_base(RAX,96))
+a.load(B64,RAX,x64.mem_base(RAX,40))
+a.call_r(RAX)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,bad)
+// A region: zero it (the arena of the image is zero; the allocator does not clear what it hands out), then make it the current one.
+a.load(B64,RDI,x64.mem_base(RSP,32))
+a.load(B64,RCX,x64.mem_base(RSP,40))
+a.shift_ri(x64.SH_SHL,B64,RCX,9)
+a.mov_ri(RAX,0)
+a.mov_rr(B64,RDX,RDI)
+a.bind(clear)
+a.store(B64,x64.mem_base(RDX,0),RAX)
+a.alu_ri(x64.ALU_ADD,B64,RDX,8)
+a.alu_ri(x64.ALU_SUB,B64,RCX,1)
+a.jcc(x64.CC_NE,clear)
+// rdx is the end of the region.
+a.store(B64,x64.mem_data(words+UW_CUR),RDI)
+a.store(B64,x64.mem_data(words+UW_END),RDX)
+a.load(B64,RCX,x64.mem_data(words+UW_COUNT))
+a.alu_ri(x64.ALU_CMP,B64,RCX,16)
+a.jcc(x64.CC_AE,skip)
+a.shift_ri(x64.SH_SHL,B64,RCX,4)
+a.lea(RAX,x64.mem_data(words+UW_REGIONS))
+a.alu_rr(x64.ALU_ADD,B64,RAX,RCX)
+a.store(B64,x64.mem_base(RAX,0),RDI)
+a.load(B64,RDX,x64.mem_base(RSP,40))
+a.store(B64,x64.mem_base(RAX,8),RDX)
+a.bind(skip)
+a.load(B64,RCX,x64.mem_data(words+UW_COUNT))
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.store(B64,x64.mem_data(words+UW_COUNT),RCX)
+a.load(B64,RCX,x64.mem_data(words+UW_PAGES))
+a.alu_rm(x64.ALU_ADD,B64,RCX,x64.mem_base(RSP,40))
+a.store(B64,x64.mem_data(words+UW_PAGES),RCX)
+for k in 0..6{
+a.movdqu_load(k,x64.mem_base(RSP,48+16*k))
+}
+a.alu_ri(x64.ALU_ADD,B64,RSP,144)
+for r in regs.reversed(){
+a.pop(r)
+}
+a.pop(RBP)
+a.jmp(top)
+a.bind(bad)
+for k in 0..6{
+a.movdqu_load(k,x64.mem_base(RSP,48+16*k))
+}
+a.alu_ri(x64.ALU_ADD,B64,RSP,144)
+for r in regs.reversed(){
+a.pop(r)
+}
+a.pop(RBP)
+a.jmp(fail)
+a.bind(done)
 }
 pub fn macos_imports()->List[Str]{
 ["read","write","open","close","fstat","mmap","munmap","access","mkdir","rmdir","unlink","nanosleep","clock_gettime","_exit","dup","fdopendir","readdir","closedir","__error","sigaltstack","sigaction","syslog","rename","stat","fsync","readlink","sched_yield","pread","pwrite","ftruncate","fchmod","fcntl"]
