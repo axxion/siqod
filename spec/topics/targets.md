@@ -10,6 +10,7 @@
 | `wasm` | `NAME.wasm` | WASI preview 1; no sockets, files, C, `Ptr` or `asm` (`E0218`); tasks work; `@export(host)` functions are exports (below) |
 | `freestanding` | static ELF (x86-64) | `_start` returns the status in `rax` and the console address in `rdx`; no files, clocks, environment, network or C |
 | `freestanding-riscv64` | ELF kernel for QEMU `virt` | loaded at 0x80000000 (`-bios none -kernel`); output to the UART, the status ends the machine |
+| `uefi-x86_64` | `NAME.efi` (PE32+, subsystem 10) | a UEFI application; `io.print` goes to the firmware's console (below); no files, clocks, network or C (`E0218`) |
 
 ```sh
 siq build app.sq                       # this host
@@ -62,9 +63,13 @@ const arg = put("hello"); const out = take(x.shout(arg)); x.siq_release(arg);   
 
 ## freestanding
 
-`io.print` and traps write to a console buffer in the image (a length word, then 64 KiB); memory comes from a 256 MiB arena. Attributes for kernels: `@interrupt`, `@section`, `@no_mangle`, `@layout(c)`.
+`io.print` and traps write to a console buffer in the image (a length word, then 64 KiB); memory comes from a 256 MiB arena. Attributes for kernels: `@interrupt` (RISC-V only), `@layout(c)`, `@arena(bytes)`; `@section` and `@no_mangle` are accepted and do nothing (9.583).
 
 `freestanding-riscv64` is a kernel image for `qemu-system-riscv64 -machine virt -bios none -kernel NAME -nographic`: `_start` sets the stack and the trap vector, `io.print` and traps write to the 16550 UART, a 64 MiB arena, and the program's status (0, 101 after a trap) ends the emulator with that exit status. A hardware exception is a trap (`invalid memory access`, with the trace).
+
+## uefi-x86_64
+
+`NAME.efi` is the file a firmware starts (`\EFI\BOOT\BOOTX64.EFI` on a FAT volume, or from the UEFI shell). The entry `efi_main(image_handle, system_table)` follows the Microsoft x64 convention and keeps the registers the firmware expects back. `io.print`, `io.write` and `io.eprint` call `ConOut` and `StdErr` (UTF-8 text becomes UTF-16, a line feed a carriage return and a line feed; the firmware may mirror the console to the serial port, so the image writes no port itself). `proc.exit(n)` and a trap (101) return an error status, `n` with the high bit set; 0 is `EFI_SUCCESS`. The arena is 16 MiB in the image (`@arena(bytes)` on `main`), the stack is the firmware's. Test: `compiler/tests/uefi/run_qemu.sh NAME.efi` (QEMU and OVMF; it exits 77 when they are not installed).
 
 ## Reproducible
 

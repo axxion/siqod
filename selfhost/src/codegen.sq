@@ -5950,7 +5950,7 @@ out.push((k,m.1))
 out
 }
 /// The arena of a `freestanding` program in bytes: what `@arena(bytes)` on `main` says, else the target's.
-fn arena_of(funcs:List[sir.Func],rv:Bool)->Int{
+fn arena_of(funcs:List[sir.Func],rv:Bool,uefi:Bool)->Int{
 // `main` may have become the function that runs its frame (a `main` that suspends): look at every function.
 for f in funcs{
 for m in f.marks{
@@ -5959,7 +5959,7 @@ return m.1
 }
 }
 }
-if rv{runtime.RV_ARENA}else{runtime.ARENA}
+if rv{runtime.RV_ARENA}else if uefi{runtime.UEFI_ARENA}else{runtime.ARENA}
 }
 fn reachable_from(funcs:List[sir.Func],roots:List[Int])->List[Int]{
 var seen:List[Bool]=[]
@@ -11433,13 +11433,16 @@ pub const TARGET_LINUX_RISCV64=10
 /// entry sets the stack and runs `main`, output to the 16550 UART, the status to the test finisher
 /// (`runtime.emit_freestanding`).
 pub const TARGET_FREESTANDING_RISCV64=11
+/// A UEFI application for x86-64 (`--target uefi-x86_64`): a PE32+ image of subsystem 10 (`pe.link_efi`) whose entry is `efi_main(image_handle, system_table)` in the
+/// Microsoft x64 convention, output through `ConOut`, memory from a static arena (`runtime.emit_freestanding` with the UEFI words).
+pub const TARGET_UEFI_X86_64=12
 /// Whether `target` is a program without an operating system.
 /// Whether the idle threads of a program for `target` sleep on the wake count (`task.sys_wait`: `WaitOnAddress`, a futex, `__ulock_wait`).
 pub fn waits_for_wake(target:Int)->Bool{
 target==TARGET_WINDOWS or target==TARGET_MACOS or target==TARGET_LINUX or target==TARGET_LINUX_ARM64 or target==TARGET_LINUX_RISCV64
 }
 pub fn is_freestanding(target:Int)->Bool{
-target==TARGET_FREESTANDING or target==TARGET_FREESTANDING_RISCV64
+target==TARGET_FREESTANDING or target==TARGET_FREESTANDING_RISCV64 or target==TARGET_UEFI_X86_64
 }
 /// Where the data of an Android app's runtime (`runtime.ANDROID_DATA` bytes) starts after `base` bytes.
 fn android_area(base:Int)->Int{
@@ -11447,7 +11450,12 @@ fn android_area(base:Int)->Int{
 }
 /// The data area of a `freestanding` program after `base` bytes: the console (its length, then
 /// `runtime.CONSOLE` bytes), then the arena on a page: (console, arena, data size).
-pub fn freestanding_layout(base:Int,rv:Bool,arena_size:Int)->(Int,Int,Int){
+pub fn freestanding_layout(base:Int,rv:Bool,arena_size:Int,uefi:Bool)->(Int,Int,Int){
+if uefi{
+// Two words (the image handle and the system table), no console buffer: the output goes to the firmware.
+let words=(base+7)/8*8
+return(words,(words+16+4095)/4096*4096,(words+16+4095)/4096*4096+arena_size)
+}
 let console=(base+63)/64*64
 let arena=(console+8+runtime.CONSOLE+4095)/4096*4096
 // RISC-V: a smaller arena and the stack after it.
@@ -11767,6 +11775,9 @@ return err(["the profiler's `prof.sample` is not in the program"])
 g.emit_prof_stub(sample)
 }
 // Without an operating system there are no files, clocks, processes, sockets or C library.
+if target==TARGET_UEFI_X86_64 and(g.uses_sys or g.uses_net or not g.imports.is_empty()){
+return err(["error[E0218]: a `uefi-x86_64` program has no operating system: only `core`, `task`, `io.print`, `io.eprint` and `io.write` (to the firmware's console) and `proc.exit` (the status the entry returns) are there, with no standard input, files, network, clock or C library (see `siq explain E0218`)"])
+}
 if is_freestanding(target)and(g.uses_sys or g.uses_net or not g.imports.is_empty()){
 return err(["a `freestanding` program has no operating system: only `core`, `task`, `io.print` and `io.write` (to the console) and `proc.exit` are there, with no standard input"])
 }
@@ -11776,6 +11787,9 @@ none=>{}
 }
 if target==TARGET_LINUX_RISCV64 and(not g.imports.is_empty()or g.uses_callbacks){
 return err(["error[E0218]: a RISC-V program is a static image with no C library: `extern \"c\"` functions and `Ptr.of` are not available there (see `siq explain E0218`)"])
+}
+if target==TARGET_UEFI_X86_64 and g.uses_callbacks{
+return err(["error[E0218]: a `uefi-x86_64` program has no C library to call it back: `Ptr.of` is for programs with an operating system (see `siq explain E0218`)"])
 }
 if is_freestanding(target)and g.uses_callbacks{
 return err(["a `freestanding` program has no C library to call it back: `Ptr.of` is for programs with an operating system"])
@@ -11850,8 +11864,9 @@ base_data=memo_base()
 if g.uses_web_fake and base_data<web_word()+8{
 base_data=web_word()+8
 }
-let arena_size=arena_of(funcs,target==TARGET_FREESTANDING_RISCV64)
-let layout=freestanding_layout(base_data,target==TARGET_FREESTANDING_RISCV64,arena_size)
+let uefi=target==TARGET_UEFI_X86_64
+let arena_size=arena_of(funcs,target==TARGET_FREESTANDING_RISCV64,uefi)
+let layout=freestanding_layout(base_data,target==TARGET_FREESTANDING_RISCV64,arena_size,uefi)
 var formats:List[Int]=[]
 if app{
 formats=[g.a.new_label(),g.a.new_label()]
@@ -11861,7 +11876,7 @@ for h in handlers{
 handler_labels.push((h.1,g.labels[h.0]))
 }
 let entry=if is_freestanding(target){
-runtime.emit_freestanding(mut g.a,g.labels[m],g.rt,mut g.st,opts,layout.0,layout.1,boot,layout.2-16-runtime.RV_TRAP_STACK,handler_labels,arena_size)
+runtime.emit_freestanding(mut g.a,g.labels[m],g.rt,mut g.st,opts,layout.0,layout.1,boot,layout.2-16-runtime.RV_TRAP_STACK,handler_labels,arena_size,if uefi{layout.0}else{-1})
 }else if windows{
 runtime.emit_windows(mut g.a,g.labels[m],g.rt,mut g.st,opts)
 }else if target==TARGET_MACOS{

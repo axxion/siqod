@@ -423,3 +423,148 @@ remap.push(found)
 }
 (table,remap)
 }
+// ------------------------------------------------------------ UEFI application (`--target uefi-x86_64`)
+// The image base a UEFI application names; the firmware loads it where it likes and applies `.reloc` for the difference.
+const EFI_IMAGE_BASE=4194304
+// Subsystem 10: `IMAGE_SUBSYSTEM_EFI_APPLICATION`.
+pub const EFI_SUBSYSTEM=10
+// Offset of the section headers in an image `link_efi` writes, and how many there are (`.text`, `.data`, `.reloc`).
+pub const EFI_SECTIONS_AT=64+4+20+240
+pub const EFI_SECTIONS=3
+// The base relocations of `positions` (RVAs of 64-bit absolute addresses in the image): blocks of one 4 KiB page each, entries of type 10 (`DIR64`), a block
+// padded with an `ABS` entry to a multiple of 4 bytes. With none the directory is one block with no entries, which every loader reads as "nothing to fix".
+pub fn base_relocations(positions:List[Int],page0:Int)->List[Int]{
+var out:List[Int]=[]
+if positions.is_empty(){
+bytes.put32(mut out,page0)
+bytes.put32(mut out,8)
+return out
+}
+var sorted=positions
+sorted.sort()
+var k=0
+while k<sorted.len(){
+let page=sorted[k]/4096*4096
+var entries:List[Int]=[]
+while k<sorted.len()and sorted[k]/4096*4096==page{
+entries.push(40960|(sorted[k]-page))
+k+=1
+}
+if entries.len()%2==1{
+entries.push(0)
+}
+bytes.put32(mut out,page)
+bytes.put32(mut out,8+2*entries.len())
+for e in entries{
+bytes.put16(mut out,e)
+}
+}
+out
+}
+// Link into a PE32+ UEFI application: `.text` (code and read-only data), `.data` (zero-initialized state and the arena: the loader gives the section its
+// zeroes) and `.reloc`. No imports, no resources, no unwind or debug records; the entry is `efi_main` in the Microsoft x64 convention. Timestamps are zero.
+pub fn link_efi(code:List[Int],relocs:List[x64.Reloc],entry:Int,data_bytes:Int)->Res[List[Int],Str]{
+let headers_size=align(64+4+20+240+EFI_SECTIONS*40,FILE_ALIGN)
+let text_rva=SECTION_ALIGN
+let text_size=if code.len()>1{code.len()}else{1}
+let data_rva=align(text_rva+text_size,SECTION_ALIGN)
+let data_size=data_room(data_bytes)
+let reloc_rva=align(data_rva+data_size,SECTION_ALIGN)
+var image=code
+var abs_at:List[Int]=[]
+for r in relocs{
+if r.sym<x64.DATA_SYM{
+return err("a UEFI application has no imports (symbol {r.sym})")
+}
+if r.sym-x64.DATA_SYM>=data_size{
+return err("data offset {r.sym-x64.DATA_SYM} is outside the data section")
+}
+let target=data_rva+(r.sym-x64.DATA_SYM)
+if r.kind==x64.REL32{
+let v=target+r.addend-(text_rva+r.offset)
+if not bytes.fits_i32(v){
+return err("relocation out of range")
+}
+bytes.patch32(mut image,r.offset,v)
+}else if r.kind==x64.ABS64{
+// The address the image would have at its base; the loader adds the difference.
+let v=EFI_IMAGE_BASE+target+r.addend
+for k in 0..8{
+image.set(r.offset+k,(v>>(8*k))&255)
+}
+abs_at.push(text_rva+r.offset)
+}else{
+return err("a relocation of another machine's kind")
+}
+}
+let reloc_data=base_relocations(abs_at,text_rva)
+let text_raw=align(text_size,FILE_ALIGN)
+let reloc_raw=align(reloc_data.len(),FILE_ALIGN)
+let text_ptr=headers_size
+let reloc_ptr=text_ptr+text_raw
+let image_size=align(reloc_rva+reloc_data.len(),SECTION_ALIGN)
+var o:List[Int]=[]
+o.push(77)
+o.push(90)
+bytes.resize(mut o,60)
+bytes.put32(mut o,64)
+bytes.resize(mut o,64)
+o.push(80)
+o.push(69)
+o.push(0)
+o.push(0)
+// COFF header: x86-64, three sections, no symbols, an optional header of 240 bytes, an executable image that may sit above 2 GiB (relocations kept).
+bytes.put16(mut o,34404)
+bytes.put16(mut o,EFI_SECTIONS)
+bytes.put32(mut o,0)
+bytes.put32(mut o,0)
+bytes.put32(mut o,0)
+bytes.put16(mut o,240)
+bytes.put16(mut o,34)
+bytes.put16(mut o,523)
+o.push(0)
+o.push(1)
+bytes.put32(mut o,text_raw)
+bytes.put32(mut o,reloc_raw)
+bytes.put32(mut o,align(data_size,FILE_ALIGN))
+bytes.put32(mut o,text_rva+entry)
+bytes.put32(mut o,text_rva)
+bytes.put64(mut o,EFI_IMAGE_BASE)
+bytes.put32(mut o,SECTION_ALIGN)
+bytes.put32(mut o,FILE_ALIGN)
+// Versions: operating system 0.0, image 0.0, subsystem 0.0 (a UEFI application has no use for them).
+for _k in 0..6{
+bytes.put16(mut o,0)
+}
+bytes.put32(mut o,0)
+bytes.put32(mut o,image_size)
+bytes.put32(mut o,headers_size)
+bytes.put32(mut o,0)
+bytes.put16(mut o,EFI_SUBSYSTEM)
+bytes.put16(mut o,0)
+// The stack and heap sizes are not used by firmware; the loader of a PE needs them present.
+bytes.put64(mut o,1<<20)
+bytes.put64(mut o,4<<10)
+bytes.put64(mut o,1<<20)
+bytes.put64(mut o,4<<10)
+bytes.put32(mut o,0)
+bytes.put32(mut o,16)
+for k in 0..16{
+if k==5{
+bytes.put32(mut o,reloc_rva)
+bytes.put32(mut o,reloc_data.len())
+}else{
+bytes.put32(mut o,0)
+bytes.put32(mut o,0)
+}
+}
+section(mut o,".text",text_size,text_rva,text_raw,text_ptr,0x60000020)
+section(mut o,".data",data_size,data_rva,0,0,0xC0000080)
+section(mut o,".reloc",reloc_data.len(),reloc_rva,reloc_raw,reloc_ptr,0x42000040)
+bytes.resize(mut o,text_ptr)
+bytes.put_all(mut o,image)
+bytes.resize(mut o,reloc_ptr)
+bytes.put_all(mut o,reloc_data)
+bytes.resize(mut o,reloc_ptr+reloc_raw)
+ok(o)
+}

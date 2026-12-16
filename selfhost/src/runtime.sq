@@ -3890,9 +3890,28 @@ pub const UART=268435456
 pub const FINISHER=1048576
 /// The console of a program with a UART: `console_write` takes this instead of the console's data offset.
 pub const CONSOLE_UART=-2
+/// The console of a UEFI application (`--target uefi-x86_64`): every sink number at or below this one is `CONSOLE_UEFI - (2 * label + e)`,
+/// where `label` is the routine `uefi_puts` and `e` is 1 for standard error (`EFI_SYSTEM_TABLE.StdErr`), 0 for `ConOut`.
+pub const CONSOLE_UEFI=-1000
+/// The offsets of `ConOut` and `StdErr` (an `EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL` pointer) in an `EFI_SYSTEM_TABLE` (UEFI 2.x, 4.3: a 24-byte
+/// header, FirmwareVendor, FirmwareRevision and its padding, ConsoleInHandle, ConIn, ConsoleOutHandle, ConOut, StandardErrorHandle, StdErr), and of
+/// `OutputString` in the protocol (after `Reset`).
+pub const UEFI_CONOUT=64
+pub const UEFI_STDERR=80
+pub const UEFI_OUTPUT_STRING=8
+/// The arena of a UEFI application: the image is loaded whole by the firmware, so a smaller arena than the 256 MiB of `freestanding` (`@arena(bytes)` changes it).
+pub const UEFI_ARENA=16777216
 // Append the bytes of the string object at `ptr` to the console at data offset `console` (its length,
 // then the bytes; what does not fit is dropped). Keeps rbx, rbp and r12-r15.
 fn console_write(mut a:x64.Asm,console:Int,ptr:Int){
+if console<=CONSOLE_UEFI{
+// UEFI: the routine `uefi_puts` (its label and the protocol of the system table are in the sink's number).
+let code=CONSOLE_UEFI-console
+a.mov_rr(B64,RDI,ptr)
+a.mov_ri(RSI,if code%2==1{UEFI_STDERR}else{UEFI_CONOUT})
+a.call(code/2)
+return
+}
 if console==CONSOLE_UART{
 uart_write(mut a,ptr)
 return
@@ -3936,9 +3955,11 @@ a.bind(done)
 /// The runtime of the `freestanding` target, as `runtime::emit_freestanding`: the entry is a function
 /// returning the status (0, or 101 after a trap) and the console's address; output goes to the
 /// console, memory comes from the arena. Returns the entry label.
-pub fn emit_freestanding(mut a:x64.Asm,main:Int,rt:Runtime,mut strings:Strings,opts:RuntimeOptions,console:Int,arena:Int,start:Int,stack_top:Int,handlers:List[(Int,Int)],arena_bytes:Int)->Int{
+pub fn emit_freestanding(mut a:x64.Asm,main:Int,rt:Runtime,mut strings:Strings,opts:RuntimeOptions,console:Int,arena:Int,start:Int,stack_top:Int,handlers:List[(Int,Int)],arena_bytes:Int,uefi:Int)->Int{
 let rv=a.rv
-let sink=if rv{CONSOLE_UART}else{console}
+let puts=a.new_label()
+let sink=if rv{CONSOLE_UART}else if uefi>=0{CONSOLE_UEFI-2*puts}else{console}
+let sink_err=if uefi>=0{CONSOLE_UEFI-2*puts-1}else{sink}
 let newline=str_label(mut a,mut strings,"\n")
 let prefix=str_label(mut a,mut strings,"error: ")
 let leaked=str_label(mut a,mut strings,"memory leaked: objects are still alive at exit")
@@ -3965,11 +3986,26 @@ a.mov_ri(RAX,0x888)
 a.word(0x30481073)
 }
 }
+if uefi>=0{
+// UEFI (the Microsoft x64 convention): rcx is the image handle and rdx the system table; the firmware keeps rbx, rbp, rdi, rsi, r12 to r15
+// and xmm6 to xmm15 of its caller, so they are saved here (rsp is 8 mod 16 at the entry; eight pushes keep that, 168 more make it 0 for the call).
+a.store(B64,x64.mem_data(uefi),RCX)
+a.store(B64,x64.mem_data(uefi+8),RDX)
+for r in uefi_saved(){
+a.push(r)
+}
+a.alu_ri(x64.ALU_SUB,B64,RSP,UEFI_FRAME)
+for k in 0..10{
+a.movdqu_store(x64.mem_base(RSP,16*k),6+k)
+}
+a.store(B64,x64.mem_data(D_START),RSP)
+}else{
 for r in saved{
 a.push(r)
 }
 a.store(B64,x64.mem_data(D_START),RSP)
 a.alu_ri(x64.ALU_SUB,B64,RSP,8)
+}
 a.call_fn(main)
 if opts.check_leaks{
 let okl=a.new_label()
@@ -3984,8 +4020,26 @@ a.bind(okl)
 a.mov_ri(RAX,0)
 a.bind(leave)
 a.load(B64,RSP,x64.mem_data(D_START))
+if uefi>=0{
+// The status of `proc.exit(n)` or of a trap becomes an error status (the high bit set); 0 stays EFI_SUCCESS.
+let ok=a.new_label()
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,ok)
+a.mov_ri(RCX,1)
+a.shift_ri(x64.SH_SHL,B64,RCX,63)
+a.alu_rr(x64.ALU_OR,B64,RAX,RCX)
+a.bind(ok)
+for k in 0..10{
+a.movdqu_load(6+k,x64.mem_base(RSP,16*k))
+}
+a.alu_ri(x64.ALU_ADD,B64,RSP,UEFI_FRAME)
+for r in uefi_saved().reversed(){
+a.pop(r)
+}
+}else{
 for r in saved.reversed(){
 a.pop(r)
+}
 }
 if rv{
 // The status ends the machine: 0x5555 for success, else the status in the upper half with 0x3333 (QEMU's test
@@ -4003,14 +4057,19 @@ a.bind(halt)
 // wfi
 a.word(0x10500073)
 a.jmp(halt)
+}else if uefi>=0{
+a.ret()
 }else{
 a.lea(RDX,x64.mem_data(console))
 a.ret()
 }
-// print(rdi: Str) and eprint: both go to the console.
+if uefi>=0{
+emit_uefi_puts(mut a,puts,uefi)
+}
+// print(rdi: Str) and eprint: both go to the console (on UEFI, eprint to `StdErr`).
 a.align(16,0xCC)
 a.bind(rt.print)
-a.bind(rt.eprint)
+if uefi>=0{
 a.push(RBX)
 a.mov_rr(B64,RBX,RDI)
 console_write(mut a,sink,RBX)
@@ -4018,12 +4077,22 @@ a.lea(RBX,x64.Mem.MLabel(newline))
 console_write(mut a,sink,RBX)
 a.pop(RBX)
 a.ret()
+a.align(16,0xCC)
+}
+a.bind(rt.eprint)
+a.push(RBX)
+a.mov_rr(B64,RBX,RDI)
+console_write(mut a,sink_err,RBX)
+a.lea(RBX,x64.Mem.MLabel(newline))
+console_write(mut a,sink_err,RBX)
+a.pop(RBX)
+a.ret()
 // write(rdi: Str): the text on the console, no newline.
 a.align(16,0xCC)
 a.bind(rt.write)
 a.push(RBX)
 a.mov_rr(B64,RBX,RDI)
-console_write(mut a,console,RBX)
+console_write(mut a,if uefi>=0{sink}else{console},RBX)
 a.pop(RBX)
 a.ret()
 // exit(rdi: status): the entry returns the status.
@@ -4050,11 +4119,11 @@ a.alu_ri(x64.ALU_SUB,B64,RSP,128)
 a.mov_rr(B64,RBX,RDI)
 a.mov_rr(B64,RBP,RSI)
 a.lea(R10,x64.Mem.MLabel(prefix))
-console_write(mut a,sink,R10)
-console_write(mut a,sink,RBX)
+console_write(mut a,sink_err,R10)
+console_write(mut a,sink_err,RBX)
 a.lea(R10,x64.Mem.MLabel(newline))
-console_write(mut a,sink,R10)
-emit_trace(mut a,rt,mut strings,newline,false,sink,-1,-1)
+console_write(mut a,sink_err,R10)
+emit_trace(mut a,rt,mut strings,newline,false,sink_err,-1,-1)
 a.mov_rr(B64,RAX,RBP)
 a.jmp(leave)
 if rv{
@@ -4203,6 +4272,157 @@ a.bind(free_large)
 bump_live(mut a,-1)
 a.ret()
 entry
+}
+/// The registers a UEFI application must hand back as it found them (Microsoft x64: rbx, rbp, rdi, rsi, r12 to r15, besides xmm6 to xmm15).
+fn uefi_saved()->List[Int]{
+[RBX,RBP,RDI,RSI,R12,R13,R14,R15]
+}
+/// The frame under those pushes: room for xmm6 to xmm15 (160 bytes) and the 8 that make rsp a multiple of 16.
+const UEFI_FRAME=168
+// `uefi_puts(rdi: Str object, rsi: offset in the system table of a protocol)`: the text, as UTF-16 with each line feed turned into a carriage return and a
+// line feed (a UEFI console is a terminal), through `OutputString` of that protocol, 252 units at a time. A byte that is not UTF-8 is U+FFFD. Nothing happens
+// while the system table is not known. It keeps every register but rdi, rsi, rcx, rdx and r8 (what `console_write` may change), so that the callers of the
+// runtime's output keep their values across it.
+fn emit_uefi_puts(mut a:x64.Asm,puts:Int,words:Int){
+let outer=a.new_label()
+let inner=a.new_label()
+let flush=a.new_label()
+let done=a.new_label()
+let multi=a.new_label()
+let notnl=a.new_label()
+let bad=a.new_label()
+let bad_here=a.new_label()
+let two=a.new_label()
+let three=a.new_label()
+let have=a.new_label()
+let cont=a.new_label()
+let bmp=a.new_label()
+let saved=[RBX,RBP,R12,RAX,R9,R10,R11]
+a.align(16,0xCC)
+a.bind(puts)
+for r in saved{
+a.push(r)
+}
+// Seven pushes make rsp a multiple of 16 again; the 32 bytes of shadow space come first, then the buffer of 256 units (the last one a NUL).
+a.alu_ri(x64.ALU_SUB,B64,RSP,544)
+a.load(B64,RAX,x64.mem_data(words+8))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,done)
+a.load(B64,RBX,x64.mem_indexed(RAX,RSI,1,0))
+a.test_rr(B64,RBX,RBX)
+a.jcc(x64.CC_E,done)
+a.load(B64,R12,x64.mem_base(RDI,8))
+a.lea(RBP,x64.mem_base(RDI,16))
+a.bind(outer)
+a.test_rr(B64,R12,R12)
+a.jcc(x64.CC_E,done)
+a.lea(R8,x64.mem_base(RSP,32))
+a.lea(R9,x64.mem_base(RSP,32+504))
+a.bind(inner)
+a.test_rr(B64,R12,R12)
+a.jcc(x64.CC_E,flush)
+a.alu_rr(x64.ALU_CMP,B64,R8,R9)
+a.jcc(x64.CC_AE,flush)
+a.load(B8,RAX,x64.mem_base(RBP,0))
+a.alu_ri(x64.ALU_CMP,B64,RAX,10)
+a.jcc(x64.CC_NE,notnl)
+a.store_imm(B16,x64.mem_base(R8,0),13)
+a.store_imm(B16,x64.mem_base(R8,2),10)
+a.alu_ri(x64.ALU_ADD,B64,R8,4)
+a.alu_ri(x64.ALU_ADD,B64,RBP,1)
+a.alu_ri(x64.ALU_SUB,B64,R12,1)
+a.jmp(inner)
+a.bind(notnl)
+a.alu_ri(x64.ALU_CMP,B64,RAX,128)
+a.jcc(x64.CC_AE,multi)
+a.store(B16,x64.mem_base(R8,0),RAX)
+a.alu_ri(x64.ALU_ADD,B64,R8,2)
+a.alu_ri(x64.ALU_ADD,B64,RBP,1)
+a.alu_ri(x64.ALU_SUB,B64,R12,1)
+a.jmp(inner)
+// A lead byte: rcx counts the continuation bytes, rdx collects the code point.
+a.bind(multi)
+a.mov_rr(B64,RDX,RAX)
+a.alu_ri(x64.ALU_CMP,B64,RAX,192)
+a.jcc(x64.CC_B,bad)
+a.alu_ri(x64.ALU_CMP,B64,RAX,224)
+a.jcc(x64.CC_B,two)
+a.alu_ri(x64.ALU_CMP,B64,RAX,240)
+a.jcc(x64.CC_B,three)
+a.alu_ri(x64.ALU_CMP,B64,RAX,248)
+a.jcc(x64.CC_AE,bad)
+a.alu_ri(x64.ALU_AND,B64,RDX,7)
+a.mov_ri(RCX,3)
+a.jmp(have)
+a.bind(three)
+a.alu_ri(x64.ALU_AND,B64,RDX,15)
+a.mov_ri(RCX,2)
+a.jmp(have)
+a.bind(two)
+a.alu_ri(x64.ALU_AND,B64,RDX,31)
+a.mov_ri(RCX,1)
+a.bind(have)
+a.lea(R10,x64.mem_base(RCX,1))
+a.alu_rr(x64.ALU_CMP,B64,R12,R10)
+a.jcc(x64.CC_B,bad)
+a.mov_ri(R11,1)
+a.bind(cont)
+a.load(B8,RAX,x64.mem_indexed(RBP,R11,1,0))
+a.mov_rr(B64,R10,RAX)
+a.alu_ri(x64.ALU_AND,B64,R10,192)
+a.alu_ri(x64.ALU_CMP,B64,R10,128)
+a.jcc(x64.CC_NE,bad)
+a.alu_ri(x64.ALU_AND,B64,RAX,63)
+a.shift_ri(x64.SH_SHL,B64,RDX,6)
+a.alu_rr(x64.ALU_OR,B64,RDX,RAX)
+a.alu_ri(x64.ALU_ADD,B64,R11,1)
+a.alu_rr(x64.ALU_CMP,B64,R11,RCX)
+a.jcc(x64.CC_BE,cont)
+a.lea(R10,x64.mem_base(RCX,1))
+a.alu_rr(x64.ALU_ADD,B64,RBP,R10)
+a.alu_rr(x64.ALU_SUB,B64,R12,R10)
+a.mov_ri(R11,1114111)
+a.alu_rr(x64.ALU_CMP,B64,RDX,R11)
+a.jcc(x64.CC_A,bad_here)
+a.alu_ri(x64.ALU_CMP,B64,RDX,65536)
+a.jcc(x64.CC_B,bmp)
+// Outside the plane 0: a surrogate pair.
+a.alu_ri(x64.ALU_SUB,B64,RDX,65536)
+a.mov_rr(B64,RAX,RDX)
+a.shift_ri(x64.SH_SHR,B64,RAX,10)
+a.alu_ri(x64.ALU_ADD,B64,RAX,55296)
+a.store(B16,x64.mem_base(R8,0),RAX)
+a.alu_ri(x64.ALU_AND,B64,RDX,1023)
+a.alu_ri(x64.ALU_ADD,B64,RDX,56320)
+a.store(B16,x64.mem_base(R8,2),RDX)
+a.alu_ri(x64.ALU_ADD,B64,R8,4)
+a.jmp(inner)
+a.bind(bmp)
+a.store(B16,x64.mem_base(R8,0),RDX)
+a.alu_ri(x64.ALU_ADD,B64,R8,2)
+a.jmp(inner)
+// A malformed sequence: U+FFFD for its first byte.
+a.bind(bad)
+a.alu_ri(x64.ALU_ADD,B64,RBP,1)
+a.alu_ri(x64.ALU_SUB,B64,R12,1)
+a.bind(bad_here)
+a.store_imm(B16,x64.mem_base(R8,0),65533)
+a.alu_ri(x64.ALU_ADD,B64,R8,2)
+a.jmp(inner)
+// The buffer is full or the text is: end it with a NUL and give it to the firmware (rsp is 16-aligned here and the shadow space is the lowest 32 bytes).
+a.bind(flush)
+a.store_imm(B16,x64.mem_base(R8,0),0)
+a.lea(RDX,x64.mem_base(RSP,32))
+a.mov_rr(B64,RCX,RBX)
+a.load(B64,RAX,x64.mem_base(RBX,UEFI_OUTPUT_STRING))
+a.call_r(RAX)
+a.jmp(outer)
+a.bind(done)
+a.alu_ri(x64.ALU_ADD,B64,RSP,544)
+for r in saved.reversed(){
+a.pop(r)
+}
+a.ret()
 }
 // `rax` = the next `rsi` bytes of the arena at data offset `arena`; jumps to `fail` when it is used up.
 fn carve(mut a:x64.Asm,arena:Int,arena_bytes:Int,fail:Int){
@@ -4844,7 +5064,7 @@ a.jcc(x64.CC_A,fail)
 fn trace_write(mut a:x64.Asm,windows:Bool,console:Int,log:Int){
 if log>=0{
 log_write(mut a,2,RAX,log)
-}else if console>=0 or console==CONSOLE_UART{
+}else if console>=0 or console==CONSOLE_UART or console<=CONSOLE_UEFI{
 console_write(mut a,console,RAX)
 }else if windows{
 write_str(mut a,RAX)

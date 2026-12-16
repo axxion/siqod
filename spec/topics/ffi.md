@@ -28,7 +28,7 @@ cbrt(x)+sum.to[Float]()
 - `@export(c)` makes a Siqod function callable from C (any number of parameters; `Ptr.of(f)` is its address). `siq bind header.h` writes bindings (`siq topic cheader`). On `--target wasm` an `@export` function is an export of the module for any host (numbers, `Bool`, `Char`, `Str`, `Bytes`; `Ptr` and structs are `E0527`): `siq topic targets`.
 - **The floating-point environment is the default whenever Siqod code runs.** A library or a driver may leave flush-to-zero, denormals-are-zero or another rounding mode set (MXCSR, FPCR); the program checks after every foreign call (and `ffi.open`), at the entry of a callback and at start, and sets the default again if it differs (about 4 ns a call), so subnormals and roundings are the same bits as on the interpreter. What the library set is not given back to it. `wasm` and RISC-V have nothing to guard.
 - Attributes: `@layout(c)`, `@packed`, `@align(N)`, `@inline`, `@cold`, `@no_mangle`, `@section`, `@interrupt`, `@export`.
-- `wasm` and `freestanding` refuse C calls and `Ptr` (`E0218`); an Android app may link only the NDK's public libraries (libc, libm, libdl, liblog, libandroid, libz).
+- `wasm` refuses C calls and `Ptr`, `freestanding` and `uefi-x86_64` refuse C calls and `Ptr.of` (`E0218`; `Ptr.alloc`, `Ptr.from_addr` and the reads and writes work there); an Android app may link only the NDK's public libraries (libc, libm, libdl, liblog, libandroid, libz).
 - Example with a real library: `examples/sqlite.sq` (Windows `@link("winsqlite3")`, Linux `libsqlite3.so.0`).
 
 ## `std.ffi`: libraries found at run time, unions
