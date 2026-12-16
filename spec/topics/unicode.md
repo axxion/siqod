@@ -80,7 +80,7 @@ unicode.digit_value(c) -> Opt[Int]   0 to 9 for a decimal digit of any script
 unicode.version()  "15.0.0"          unicode.grapheme_version()  "17.0"
 ```
 
-`is_upper` and `is_lower` are the categories `Lu` and `Ll` (not the Unicode properties Uppercase and Lowercase, which also hold for `Ⅳ` or `ª`); `is_space` is the property White_Space.
+`is_upper` and `is_lower` are the categories `Lu` and `Ll` (not the Unicode properties Uppercase and Lowercase, which also hold for `Ⅳ` or `ª`); `is_space` is the property White_Space (so is `c.is_whitespace()` of `Char`, without the module; `Char.is_space` is its ASCII part).
 
 ## Exactness
 

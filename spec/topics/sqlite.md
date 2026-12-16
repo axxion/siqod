@@ -1,6 +1,6 @@
 # Topic: sqlite
 
-`std.sqlite`: SQLite 3 database files, read and written (`use std.sqlite`). Pure Siqod, no C and no system library, the same answers on the interpreter, every native target and `wasm`. It reads the file format: header, b-trees of tables and indexes, overflow pages, records with every serial type, `sqlite_schema` and the columns of the CREATE text, UTF-8 and UTF-16 text. SQL on top of it is `sqlite.sql` (`siq topic sql`); here: scan a table, look up a rowid or a key, search an index, or filter with `sqlite.query`. A damaged or hostile file is an `Err`, never a trap or a loop. Writing (`open_rw`, `Tx`, `Kv`): `siq topic sqlite4`.
+`std.sqlite`: SQLite 3 database files, read and written (`use std.sqlite`). Pure Siqod, no C and no system library, the same answers on the interpreter, every native target and `wasm`. It reads the file format: header, b-trees of tables and indexes, overflow pages, records with every serial type, `sqlite_schema` and the columns of the CREATE text, UTF-8 and UTF-16 text. SQL on top of it is `sqlite.sql` (`siq topic sql`); here: scan a table, look up a rowid or a key, search an index, or filter with `sqlite.query`. A damaged or hostile file is an `Err`, never a trap or a loop. Writing is not SQL: `open_rw`, `rw.insert`, `update`, `update_columns`, `delete`, `Tx`, `Kv` (`siq topic sqlite4`).
 
 ```siqod
 use std.sqlite

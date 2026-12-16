@@ -261,7 +261,7 @@ List[T]:  with_capacity(n)  len()  is_empty()  push(x)  pop() -> Opt[T]  get(i) 
 Str:      len()  is_empty()  contains(s)  upper()  lower()  trim()  trim_start()  trim_end()  strip_prefix(p)  strip_suffix(s) -> Opt[Str]  split(sep) -> List[Str]  lines() (no `\r`, no empty last one)
           chars() -> List[Char]  rev()  int() (0 for no number)  parse_int() -> Opt[Int]  int_or(d)  parse_float()  float_or(d)  pad_left(w)  pad_right(w)  zfill(w)
           starts_with(s)  ends_with(s)  replace(from, to)  repeat(n)  find(s) -> Opt[Int]
-Char:     is_digit()  is_alpha()  is_space()  is_upper()  is_lower()  upper()  lower()  swapcase()  digit() -> Int  code() -> Int  Char.from_code(n) -> Char  Char.try_from_code(n) -> Opt[Char]
+Char:     is_digit() is_alpha() is_space() is_whitespace() is_upper() is_lower() upper() lower() swapcase() digit() -> Int code() -> Int Char.from_code(n) -> Char Char.try_from_code(n) -> Opt[Char]
 Map[K,V]: Map.new()  len()  m[k] read (panics if absent, not 0: `get(k).unwrap_or(0)`)  m[k] = v  m[k] += d (starts at 0, "" or [])  get(k) -> Opt[V]  contains(k)  insert(k, v) -> Opt[V]
           remove(k) -> Opt[V]  keys()  values()  entries() -> List[(K, V)]
 Set[T]:   Set.new()  len()  contains(x)  insert(x) -> Bool  remove(x) -> Bool  to_list()

@@ -79,5 +79,6 @@ fn main() {
 - The closure follows the rule of `spawn_thread`: `Send` captures (E0466), no wait (E0488), a trap ends the program with one report. A job may submit to its pool but must not `join` a job queued behind it on a full pool. Copies of a pool are handles to one pool; call `close` after the last `submit`.
 - The interpreter, `--sim` and `wasm` run a job at the `submit`, in program order: results and the draws of a seed repeat. `examples/chunk_queue.sq` queues 100 chunks of about 60 ms under a 16 ms loop (worst frame work about 0.7 ms with 24 workers, the submits included).
 - Not there: stopping a job (`cancel`), priorities, a bound on the queue.
+- Which thread ran a job: `task.worker_id() -> Int` is 0 on the main thread and else the thread's slot (1 to 64; threads that run at once differ, a slot is used again after its thread ended); it works in `spawn_thread`, pool jobs and `par_map` parts. A test that a pool really runs side by side collects the ids its jobs see (jobs of about a millisecond each, so that one worker cannot take them all) and asserts that there are several and none is 0, never which job got which: natively that follows the system's scheduling. The interpreter, `--sim` (the same in every run of a seed), `wasm` and `freestanding` have one thread and always say 0.
 
 See also `siq topic tasks` (tasks, `par_map`), `siq topic sim`.

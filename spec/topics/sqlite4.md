@@ -1,6 +1,6 @@
 # Topic: sqlite4
 
-The writer API of `std.sqlite`: `open_rw`, a transaction scope, reads that see it, `Busy` and `Full`, and `Kv`, an ordered key-value store in an ordinary SQLite file. Under it are the pager (`siq topic sqlite2`) and the DDL (`siq topic sqlite3`); the limits are in `siq topic sqlite`.
+The writer API of `std.sqlite` (`sqlite.sql` only reads a `SELECT`, `siq topic sql`; rows are written by the calls below): `open_rw`, a transaction scope, reads that see it, `Busy` and `Full`, and `Kv`, an ordered key-value store in an ordinary SQLite file. Under it are the pager (`siq topic sqlite2`) and the DDL (`siq topic sqlite3`); the limits are in `siq topic sqlite`.
 
 ```siqod
 use std.fs
