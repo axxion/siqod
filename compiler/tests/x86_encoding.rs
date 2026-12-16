@@ -102,6 +102,18 @@ fn group_c() -> Vec<Row> {
     ]
 }
 
+/// Group (d): `syscall`, `sysretq` (rip in rcx, rflags in r11, the stack set last) and the `iretq` frame `enter_user` builds (ss, rsp, rflags, cs, rip).
+fn group_d() -> Vec<Row> {
+    vec![
+        row("x86.syscall()", &[0x0F, 0x05]),
+        row("x86.sysret(4096, 8192, 514)", &[0xB9, 0x00, 0x10, 0x00, 0x00, 0x41, 0xBB, 0x02, 0x02, 0x00, 0x00, 0xB8, 0x00, 0x20, 0x00, 0x00, 0x48, 0x89, 0xC4, 0x48, 0x0F, 0x07]),
+        row(
+            "x86.enter_user(1, 2, 3, 4, 5)",
+            &[0xB8, 0x05, 0, 0, 0, 0x50, 0xB8, 0x02, 0, 0, 0, 0x50, 0xB8, 0x03, 0, 0, 0, 0x50, 0xB8, 0x04, 0, 0, 0, 0x50, 0xB8, 0x01, 0, 0, 0, 0x50, 0x48, 0xCF],
+        ),
+    ]
+}
+
 /// The program that calls every row in order, in one `unsafe { }` block of one function (a row may use the names an earlier row made).
 fn program(rows: &[Row], extra: &str) -> String {
     let mut s = String::from("use std.x86\n\nfn probe() !ring0 !unsafe {\nunsafe {\n");
@@ -144,6 +156,15 @@ fn image(src: &str, target: &str) -> Vec<u8> {
 #[test]
 fn group_a_bytes_on_freestanding_and_uefi() {
     let rows = group_a();
+    let src = program(&rows, "");
+    for target in ["freestanding", "uefi-x86_64"] {
+        in_order(&image(&src, target), &rows);
+    }
+}
+
+#[test]
+fn group_d_bytes_on_freestanding_and_uefi() {
+    let rows = group_d();
     let src = program(&rows, "");
     for target in ["freestanding", "uefi-x86_64"] {
         in_order(&image(&src, target), &rows);
