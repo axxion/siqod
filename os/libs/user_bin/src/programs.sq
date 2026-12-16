@@ -118,6 +118,27 @@ c
 /// 5. Exits with `24` (Boot 1 commit pass) or `25` (Boot 2 persistence remount pass)!
 pub fn build_proc3_fs_client_bin()->List[U8]{
 var c:List[U8]=[]
+// 0. F-004 live security tests: SYS_WRITE with 0x1000, kernel VA, and USER_ADDR_LIMIT overflow -> -14 (-EFAULT)
+emit_mov_eax(mut c,10)
+emit_mov_edi(mut c,0x1000)
+emit_mov_esi(mut c,64)
+emit_syscall(mut c)
+emit_assert_rax_eq(mut c,0xFFFFFFF2,40)
+emit_mov_eax(mut c,10)
+emit_movabs_rdi(mut c,0xFFFF880000000000)
+emit_mov_esi(mut c,8)
+emit_syscall(mut c)
+emit_assert_rax_eq(mut c,0xFFFFFFF2,41)
+emit_mov_eax(mut c,10)
+emit_movabs_rdi(mut c,0x00007FFFFFFFFFF0)
+emit_mov_esi(mut c,64)
+emit_syscall(mut c)
+emit_assert_rax_eq(mut c,0xFFFFFFF2,42)
+// Print "F004_EFAULT_GUARD_OK\n" (21 bytes at USER_DATA_VA)
+emit_mov_eax(mut c,10)
+emit_movabs_rdi(mut c,USER_DATA_VA)
+emit_mov_esi(mut c,21)
+emit_syscall(mut c)
 // 1. Negative escalation grant: SEND(0, 0, 0xFF) -> -13
 emit_mov_eax(mut c,2)
 emit_mov_edi(mut c,0)
@@ -125,11 +146,11 @@ emit_mov_esi(mut c,0)
 emit_mov_edx(mut c,0xFF)
 emit_syscall(mut c)
 emit_assert_rax_eq(mut c,0xFFFFFFF3,13)
-// 2. Monotone attenuation grant: SEND(0, 0xCAFE, 0x04)
+// 2. Monotone attenuation grant: SEND(0, 0xCAFE, 3 [RIGHT_READ|RIGHT_WRITE, no RIGHT_DERIVE])
 emit_mov_eax(mut c,2)
 emit_mov_edi(mut c,0)
 emit_mov_esi(mut c,0xCAFE)
-emit_mov_edx(mut c,0x04)
+emit_mov_edx(mut c,3)
 emit_syscall(mut c)
 emit_assert_rax_eq(mut c,0,15)
 // Wait for P4 FS service ready ack (`0x1111`)
@@ -210,9 +231,13 @@ emit_mov_eax(mut c,10)
 emit_movabs_rdi(mut c,USER_DATA_VA)
 emit_mov_esi(mut c,30)
 emit_syscall(mut c)
-// 3. Scan PCI Bus 0 for VirtIO-blk legacy (0x10011AF4)
-// mov qword ptr [rbp-8], 0
-push_all(mut c,[0x48,0xC7,0x45,0xF8,0x00,0x00,0x00,0x00])
+// 3a. F-007 live test: unauthorized PCI BDF 0:0.0 (Q35 host bridge) MUST be rejected with -13 (-EACCES)
+emit_mov_eax(mut c,11)
+emit_mov_edi(mut c,0x80000000)
+emit_syscall(mut c)
+emit_assert_rax_eq(mut c,0xFFFFFFF3,43)
+// 3b. Scan PCI Bus 0 (dev = 1..31) for authorized VirtIO-blk legacy BDF (0x10011AF4)
+push_all(mut c,[0x48,0xC7,0x45,0xF8,0x01,0x00,0x00,0x00])
 let pci_loop=c.len()
 push_all(mut c,[0x48,0x8B,0x7D,0xF8,0x48,0xC1,0xE7,0x0B])
 emit_mov_eax(mut c,0x80000000)
@@ -241,6 +266,18 @@ emit_syscall(mut c)
 c.push(0x25)
 push_u32(mut c,0x0000FFFC)
 push_all(mut c,[0x48,0x89,0x45,0xF0])
+// 3c. F-007 live tests: out-of-window & unaligned SYS_DEV_IO MUST be rejected with -13 (-EACCES)
+emit_mov_esi(mut c,0)
+emit_dev_io(mut c,0x0004003E)
+emit_assert_rax_eq(mut c,0xFFFFFFF3,44)
+emit_mov_esi(mut c,0)
+emit_dev_io(mut c,0x0002003F)
+emit_assert_rax_eq(mut c,0xFFFFFFF3,45)
+// Print "F007_BDF_IO_GUARD_OK\n" (21 bytes at USER_DATA_VA + 71)
+emit_mov_eax(mut c,10)
+emit_movabs_rdi(mut c,USER_DATA_VA+71)
+emit_mov_esi(mut c,21)
+emit_syscall(mut c)
 // SYS_DMA_INFO -> [rbp-24]
 emit_mov_eax(mut c,13)
 emit_syscall(mut c)
@@ -479,12 +516,17 @@ emit_assert_rax_eq(mut c,0,24)
 c.push(0xC3)
 c
 }
+/// Message for Process 3 data page (`"F004_EFAULT_GUARD_OK\n"`, 21 bytes).
+pub fn proc3_messages()->Str{
+"F004_EFAULT_GUARD_OK\n"
+}
 /// Concatenated messages for Process 4 data page:
 ///   +0  (30B): "CAP_DELEGATE_AND_ATTENUATE_OK\n"
 ///   +30 (19B): "FS_BOOT1_COMMIT_OK\n"
 ///   +49 (22B): "FS_PERSIST_REMOUNT_OK\n"
+///   +71 (21B): "F007_BDF_IO_GUARD_OK\n"
 pub fn proc4_messages()->Str{
-"CAP_DELEGATE_AND_ATTENUATE_OK\nFS_BOOT1_COMMIT_OK\nFS_PERSIST_REMOUNT_OK\n"
+"CAP_DELEGATE_AND_ATTENUATE_OK\nFS_BOOT1_COMMIT_OK\nFS_PERSIST_REMOUNT_OK\nF007_BDF_IO_GUARD_OK\n"
 }
 test"ring 3 Phase 4 user binaries encode valid opcodes, messages, and syscall counts"{
 let p1=build_proc1_fault_bin()
@@ -494,8 +536,9 @@ assert p2==[0xF3,0x90,0xEB,0xFC]
 let p3=build_proc3_fs_client_bin()
 let p4=build_proc4_fs_svc_bin()
 let p5=build_proc5_unauth_bin()
-assert proc4_messages().byte_len()==71
-assert p3.len()>100 and p3.len()<512
+assert proc3_messages().byte_len()==21
+assert proc4_messages().byte_len()==92
+assert p3.len()>150 and p3.len()<512
 assert p4.len()>500 and p4.len()<2048
 assert p5.len()>40 and p5.len()<128
 // Verify subroutine ends with `ret` (0xC3)
