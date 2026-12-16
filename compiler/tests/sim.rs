@@ -566,7 +566,7 @@ fn a_closed_channel_can_be_asked_and_try_send_says_false() {
     let dir = trace_dir();
     let o = sim(&dir, "broadcast.sq", &[]);
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
-    assert!(o.stdout.contains("2 passed, 0 failed") && o.stdout.contains("(100 seeds,"), "{}", o.stdout);
+    assert!(o.stdout.contains("3 passed, 0 failed") && o.stdout.contains("(100 seeds,"), "{}", o.stdout);
     let want = "true false\nfalse true some(1) none\n";
     let o = siq_in(&dir, &["run", "broadcast.sq"]);
     assert_eq!((o.status, o.stdout.replace("\r\n", "\n")), (0, want.to_string()), "{}", o.stderr);
