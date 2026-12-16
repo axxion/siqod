@@ -598,3 +598,21 @@ fn the_fake_network_gives_every_peer_an_address() {
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     assert!(o.stdout.contains("3 passed, 0 failed"), "{}", o.stdout);
 }
+
+/// 9.553: five replicas of `std.crdt` types gossip over a duplicating, reordering network with a cut that heals (`examples/sim/gossip.sq`): they end equal on
+/// 300 seeds, and the same program with a join that is not commutative on ties (the constant `LOSE_THE_TIE_RULE` flipped) is found within 200 seeds.
+#[test]
+fn gossiping_replicas_converge_and_a_join_that_loses_the_tie_rule_is_found() {
+    let dir = examples();
+    let o = sim(&dir, "gossip.sq", &["--sim-runs", "300"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("(300 seeds,"), "{}", o.stdout);
+    let text = std::fs::read_to_string(dir.join("gossip.sq")).unwrap().replace("\r\n", "\n");
+    assert!(text.contains("const LOSE_THE_TIE_RULE:Bool=false"));
+    let work = common::scratch("gossip-mutant");
+    std::fs::write(work.join("gossip.sq"), text.replace("const LOSE_THE_TIE_RULE:Bool=false", "const LOSE_THE_TIE_RULE:Bool=true")).unwrap();
+    let m = sim(&work, "gossip.sq", &["--sim-runs", "200"]);
+    let _ = std::fs::remove_dir_all(&work);
+    assert_eq!(m.status, 1, "{}{}", m.stdout, m.stderr);
+    assert!(m.stdout.contains("assertion failed: equal(rs)") && m.stdout.contains("simulated with seed"), "{}", m.stdout);
+}

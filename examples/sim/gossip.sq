@@ -1,0 +1,120 @@
+// Five replicas that gossip their whole state, over a network that duplicates, reorders and drops messages and is cut in two for a while, end equal once it heals.
+//
+// The state is three CRDTs (`std.crdt`): a counter of events, a set of ids with adds and removes, and a register that the last write sets. A replica joins every
+// state it receives into its own, so a message that arrives twice, late or out of order changes nothing the join has not already settled. The network is a pool of
+// messages in this program (the seed picks which one arrives, whether it is kept for a second delivery, lost, or stopped by the cut between replicas 0 and 1 and
+// the other three); after the last step the cut is mended and every replica sends its state to every other, a round at a time, with no loss (`sim.heal()` and
+// `sim.settle()` are 9.149(a) and do not exist yet, so the program does it). The clocks of the replicas read the same coarse time, so two replicas often write the
+// register at the same time: the replica name that `LwwRegister` breaks the tie with is what keeps the replicas from ending with different values.
+//
+// `siq test --sim`: the program converges on every seed. `LOSE_THE_TIE_RULE` is the mutant: a join that keeps its own value when the times tie is not commutative,
+// and the replicas diverge on some seed within a few runs (the test of `tests/sim.rs` flips it and looks for the failure).
+use std.crdt
+use std.order
+use std.sim
+const LOSE_THE_TIE_RULE:Bool=false
+@derive(Eq,Show)
+struct State{
+events:crdt.GCounter
+ids:crdt.OrSet[Int]
+note:crdt.LwwRegister[Str]
+}
+fn fresh()->State{
+State{events:crdt.gcounter(),ids:crdt.orset(),note:crdt.lww("",order.hlc(0,0),"")}
+}
+fn join_note(a:crdt.LwwRegister[Str],b:crdt.LwwRegister[Str])->crdt.LwwRegister[Str]{
+if LOSE_THE_TIE_RULE{
+// not commutative when the times tie: whichever state is `self` stays
+if a.at<b.at{b}else{a}
+}else{
+a.join(b)
+}
+}
+impl Join for State{
+fn join(self,other:State)->State{
+State{events:self.events.join(other.events),ids:self.ids.join(other.ids),note:join_note(self.note,other.note)}
+}
+}
+struct Message{
+from:Int
+to:Int
+state:State
+}
+fn side(r:Int)->Int{
+if r<2{0}else{1}
+}
+/// One run: `steps` steps of local writes and gossip over the faulty network, then the mended network. The replicas after it.
+fn run(steps:Int)->List[State]{
+var replicas=[fresh(),fresh(),fresh(),fresh(),fresh()]
+var clocks=[order.hlc(0,0),order.hlc(0,0),order.hlc(0,0),order.hlc(0,0),order.hlc(0,0)]
+var pool:List[Message]=[]
+for step in 0..steps{
+let r=sim.pick(5)
+let cut=step>=steps/4 and step<steps*3/4
+let k=sim.pick(5)
+if k==0{
+let now=step/4
+clocks[r]=clocks[r].send(now)
+let r_name="r{r}"
+let s=replicas[r]
+let e=sim.pick(6)
+let ids=if sim.pick(3)==0{s.ids.remove(r_name,e)}else{s.ids.add(r_name,e)}
+replicas[r]=State{events:s.events.incr(r_name,1),ids:ids,note:s.note.set("{r_name}@{step}",clocks[r],r_name)}
+}else if k<=2{
+pool.push(Message{from:r,to:sim.pick(5),state:replicas[r]})
+}else if pool.len()>0{
+let i=sim.pick(pool.len())
+let m=pool[i]
+let lost=sim.chance(6)or(cut and side(m.from)!=side(m.to))
+if not lost{
+replicas[m.to]=replicas[m.to].join(m.state)
+}
+// a message that is kept is delivered again later (a duplicate); the others are gone
+if not sim.chance(3){
+pool.remove(i)
+}
+}
+}
+// the cut is mended and nothing is lost: every replica sends its state to every other, a round at a time (the arrival order is the seed's)
+for _round in 0..3{
+var order_of=[0,1,2,3,4]
+for i in 0..5{
+let j=sim.pick(5-i)+i
+let t=order_of[i]
+order_of[i]=order_of[j]
+order_of[j]=t
+}
+for from in order_of{
+for to in 0..5{
+replicas[to]=replicas[to].join(replicas[from])
+}
+}
+}
+replicas
+}
+fn equal(rs:List[State])->Bool{
+for r in rs{
+if r!=rs[0]{
+return false
+}
+}
+true
+}
+fn main(){
+let rs=run(300)
+print("equal: {equal(rs)}")
+print("events: {rs[0].events.value()}")
+print("ids: {rs[0].ids.items()}")
+print("note: {rs[0].note.get()}")
+}
+test"five replicas end equal after a duplicating, reordering network with a cut that heals"{
+let rs=run(300)
+assert equal(rs)
+assert rs[0].events.value()>0 or not sim.active()
+}
+test"every replica has every live id of the others"{
+let rs=run(200)
+for r in rs{
+assert r.ids.items()==rs[0].ids.items()
+}
+}

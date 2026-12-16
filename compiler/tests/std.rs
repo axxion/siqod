@@ -1251,6 +1251,18 @@ fn order_follows_the_rules_of_the_hybrid_clock_and_the_version_vector() {
     assert_eq!(s.status, 0, "{}{}", s.stdout, s.stderr);
 }
 
+/// 9.553: the four state-based types of `std.crdt`: the laws of `join` (idempotent, commutative, associative) over generated histories, each type's own law,
+/// `compact`, and the Json and CBOR forms (`tests/lib/crdt_cases.sq`).
+#[test]
+fn crdt_joins_obey_their_laws() {
+    let dir = common::scratch("crdt-cases");
+    std::fs::copy(common::root().join("compiler/tests/lib/crdt_cases.sq"), dir.join("crdt_cases.sq")).unwrap();
+    let o = common::siq_in(&dir, &["test", "crdt_cases.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("0 failed"), "{}", o.stdout);
+}
+
 /// 9.552: `std.order` gives the same lines on a native build as on the interpreter (`tests/lib/order_native.sq`: `pack` and `key` at the top of the range, the
 /// update rules, a version vector).
 #[test]
@@ -1259,6 +1271,18 @@ fn order_prints_the_same_natively_and_on_the_interpreter() {
     let interp = common::interp(&src).unwrap();
     assert!(interp.contains("9223372036854775807"), "{interp}");
     let exe = common::build_exe("order_native", &src, &[]).unwrap();
+    let o = common::run_exe(&exe, &[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n"), interp.replace("\r\n", "\n"));
+}
+
+/// 9.553: `std.crdt` gives the same lines on a native build as on the interpreter (`tests/lib/crdt_native.sq`: a join round of each type).
+#[test]
+fn crdt_prints_the_same_natively_and_on_the_interpreter() {
+    let src = std::fs::read_to_string(common::root().join("compiler/tests/lib/crdt_native.sq")).unwrap().replace("\r\n", "\n");
+    let interp = common::interp(&src).unwrap();
+    assert!(interp.contains("true"), "{interp}");
+    let exe = common::build_exe("crdt_native", &src, &[]).unwrap();
     let o = common::run_exe(&exe, &[]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n"), interp.replace("\r\n", "\n"));
