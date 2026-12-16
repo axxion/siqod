@@ -30,7 +30,7 @@ self.src.byte_slice(self.spans[2*i],self.spans[2*i+1])
 }
 /// Compiles `pattern`; the error says what is wrong and where.
 pub fn compile(pattern:Str)->Res[regex.Regex,Str]{
-var p=regex.Parser{s:pattern.chars().map(_.code()),pos:0,groups:1,classes:[]}
+var p=regex.Parser{s:pattern.chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0}
 let tree=p.alt()?
 if p.pos<p.s.len(){
 return err("unmatched `)` at {p.pos} in `{pattern}`")
@@ -154,39 +154,44 @@ prev=c
 pos+=len
 }
 }
-// Adds the thread at `pc`, following jumps, splits, saves and assertions at `pos`.
-fn add(self,mut list:List[(Int,List[Int])],mut mark:List[Int],gen:Int,pc:Int,caps:List[Int],pos:Int,prev:Int,cur:Int,n:Int){
+// Adds the thread at `pc`, following jumps, splits, saves and assertions at `pos`. The follow is a loop over a stack of the threads still to visit, in the order the
+// recursive reading gave (the first branch of a split before the second), so that a chain of fifteen thousand alternatives does not need fifteen thousand frames.
+fn add(self,mut list:List[(Int,List[Int])],mut mark:List[Int],gen:Int,pc0:Int,caps0:List[Int],pos:Int,prev:Int,cur:Int,n:Int){
+var todo:List[(Int,List[Int])]=[(pc0,caps0)]
+while todo.len()>0{
+let(pc,caps)=todo.pop().unwrap()
 if mark[pc]==gen{
-return
+continue
 }
 mark[pc]=gen
 match self.ops[pc]{
-Jump(x)=>self.add(mut list,mut mark,gen,x,caps,pos,prev,cur,n)
+Jump(x)=>todo.push((x,caps))
 Split(x,y)=>{
-self.add(mut list,mut mark,gen,x,caps,pos,prev,cur,n)
-self.add(mut list,mut mark,gen,y,caps,pos,prev,cur,n)
+todo.push((y,caps))
+todo.push((x,caps))
 }
 Save(k)=>{
 var c2=caps
 c2[k]=pos
-self.add(mut list,mut mark,gen,pc+1,c2,pos,prev,cur,n)
+todo.push((pc+1,c2))
 }
 Begin=>{
 if pos==0{
-self.add(mut list,mut mark,gen,pc+1,caps,pos,prev,cur,n)
+todo.push((pc+1,caps))
 }
 }
 Finish=>{
 if pos==n{
-self.add(mut list,mut mark,gen,pc+1,caps,pos,prev,cur,n)
+todo.push((pc+1,caps))
 }
 }
 Boundary(want)=>{
 if(regex.is_word(prev)!=regex.is_word(cur))==want{
-self.add(mut list,mut mark,gen,pc+1,caps,pos,prev,cur,n)
+todo.push((pc+1,caps))
 }
 }
 _=>list.push((pc,caps))
+}
 }
 }
 fn in_class(self,k:Int,c:Int)->Bool{
@@ -251,6 +256,9 @@ fn is_word(c:Int)->Bool{
 (c>=48 and c<=57)or(c>=65 and c<=90)or(c>=97 and c<=122)or c==95
 }
 const MAX_OPS:Int=100000
+// The nesting of the tree of a pattern: 200 groups inside one another, or 600 quantifiers on one atom, are far beyond a pattern anyone writes, and the recursion stays within the stack of every target.
+const MAX_HEIGHT:Int=600
+const MAX_GROUPS:Int=200
 fn emit(node:regex.Node,mut ops:List[regex.Op])->Res[(),Str]{
 if ops.len()>regex.MAX_OPS{
 return err("the pattern is too large")
@@ -321,6 +329,10 @@ s:List[Int]
 pos:Int
 groups:Int
 classes:List[(Bool,List[(Int,Int)])]
+// The height of the tree of the node read last (a group counts 3, a quantifier 1): the parser and `emit` recurse once for each, so it is bounded by `MAX_HEIGHT`.
+h:Int
+// The groups open at this point, checked on the way in (so that a pattern of a million `(` ends before the recursion does).
+d:Int
 }
 impl regex.Parser{
 fn peek(self)->Int{
@@ -331,17 +343,23 @@ fn fail(self,what:Str)->Str{
 }
 fn alt(mut self)->Res[regex.Node,Str]{
 var items=[self.seq()?]
+var h=self.h
 while self.peek()==124{
 self.pos+=1
 items.push(self.seq()?)
+h=h.max(self.h)
 }
+self.h=h
 ok(if items.len()==1{items[0]}else{regex.Node.Alt(items)})
 }
 fn seq(mut self)->Res[regex.Node,Str]{
 var items:List[regex.Node]=[]
+var h=0
 while self.peek()>=0 and self.peek()!=124 and self.peek()!=41{
 items.push(self.repeat()?)
+h=h.max(self.h)
 }
+self.h=h
 ok(regex.Node.Seq(items))
 }
 fn repeat(mut self)->Res[regex.Node,Str]{
@@ -378,6 +396,10 @@ greedy=false
 self.pos+=1
 }
 node=regex.Node.Rep([node],least,most,greedy)
+self.h+=1
+if self.h>regex.MAX_HEIGHT{
+return err(self.fail("the pattern is nested too deeply"))
+}
 }
 }
 // `{n}`, `{n,}`, `{n,m}` or `{,m}` at the position; `none` (nothing read) when it is not one.
@@ -412,6 +434,7 @@ n
 fn atom(mut self)->Res[regex.Node,Str]{
 let c=self.peek()
 self.pos+=1
+self.h=0
 if c==40{
 var k=-1
 if self.peek()==63{
@@ -424,11 +447,20 @@ return err(self.fail("unsupported group syntax"))
 k=self.groups
 self.groups+=1
 }
+self.d+=1
+if self.d>regex.MAX_GROUPS{
+return err(self.fail("the pattern is nested too deeply"))
+}
 let inner=self.alt()?
+self.d-=1
 if self.peek()!=41{
 return err(self.fail("missing `)`"))
 }
 self.pos+=1
+self.h+=3
+if self.h>regex.MAX_HEIGHT{
+return err(self.fail("the pattern is nested too deeply"))
+}
 return ok(regex.Node.Group([inner],k))
 }
 if c==91{
@@ -579,11 +611,11 @@ return[(9,13),(32,32)]
 }
 // Tests of the private parser (`siq test std.regex`).
 test"counts after an atom"{
-var p=regex.Parser{s:"\{2,5}".chars().map(_.code()),pos:0,groups:1,classes:[]}
+var p=regex.Parser{s:"\{2,5}".chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0}
 assert p.counts()==some((2,5))
-var q=regex.Parser{s:"\{,3}x".chars().map(_.code()),pos:0,groups:1,classes:[]}
+var q=regex.Parser{s:"\{,3}x".chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0}
 assert q.counts()==some((0,3))and q.pos==4
-var r=regex.Parser{s:"\{x}".chars().map(_.code()),pos:0,groups:1,classes:[]}
+var r=regex.Parser{s:"\{x}".chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0}
 assert r.counts()==none and r.pos==0
 }
 test"the groups of a pattern"{
