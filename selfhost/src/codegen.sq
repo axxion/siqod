@@ -2721,6 +2721,8 @@ ok:Int
 fail:Int
 }
 struct Gen{
+// The entry of each `@interrupt` function of an x86-64 image: function -> label of the code that saves the registers, calls it and returns with `iretq` (9.581).
+stubs:Map[Int,Int]
 // The stage timer of `siq build --time-passes` (off: `timing.off()`).
 tm:timing.Timer
 cx:tyctx.Cx
@@ -5976,6 +5978,61 @@ out.push((k,m.1))
 }
 }
 out
+}
+// The vectors of the architecture's exceptions that the processor gives an error code (`ud2` and a plain `int n` give none).
+fn x86_has_code(v:Int)->Bool{
+v==8 or(v>=10 and v<=14)or v==17 or v==21 or v==29 or v==30
+}
+// The names of the exceptions, for the messages (vector 0 to 31).
+fn x86_vector_name(v:Int)->Str{
+let names=["divide error","debug","non-maskable interrupt","breakpoint","overflow","bound range exceeded","invalid opcode","device not available","double fault","coprocessor segment overrun","invalid TSS","segment not present","stack-segment fault","general protection","page fault","reserved","x87 floating-point exception","alignment check","machine check","SIMD floating-point exception","virtualization exception","control protection exception","reserved","reserved","reserved","reserved","reserved","reserved","hypervisor injection","VMM communication","security exception","reserved"]
+if v>=0 and v<32{
+"vector {v}, {names[v]}"
+}else{
+"vector {v}"
+}
+}
+// The checks of the `@interrupt(N)` handlers of an x86-64 image (9.581): the vector is 0 to 255 and has one handler, and the parameters are none, the
+// frame (`Ptr[InterruptFrame]`), or the frame and the error code (`U64`, a vector whose exception pushes one only).
+fn x86_handler_errors(funcs:List[sir.Func],handlers:List[(Int,Int)])->List[Str]{
+var errs:List[Str]=[]
+var seen:List[Int]=[]
+for h in handlers{
+let f=funcs[h.0]
+let v=h.1
+let name=f.name
+if v<0{
+errs.push("error[E0529]: `{name}` is `@interrupt` with no vector: on x86-64 write the vector, `@interrupt(32)` (see `siq explain E0529`)")
+continue
+}
+if v>255{
+errs.push("error[E0529]: `{name}`: `@interrupt({v})` is not a vector (0 to 255) (see `siq explain E0529`)")
+continue
+}
+if seen.contains(v){
+errs.push("error[E0529]: `{name}`: the {x86_vector_name(v)} has another handler already (see `siq explain E0529`)")
+}
+seen.push(v)
+let n=f.params.len()
+var shape_ok=n<=2
+if n>=1{
+match f.params[0]{
+TBuiltin(b,_)=>shape_ok=shape_ok and b==types.BuiltinTy.Ptr
+_=>shape_ok=false
+}
+}
+if n==2{
+shape_ok=shape_ok and f.params[1]==types.Ty.TInt(types.IntTy.U64)
+if not x86_has_code(v){
+errs.push("error[E0529]: `{name}`: the {x86_vector_name(v)} pushes no error code, so its handler takes the frame alone, `fn h(f: Ptr[x86.InterruptFrame])`, or nothing (see `siq explain E0529`)")
+continue
+}
+}
+if not shape_ok{
+errs.push("error[E0529]: `{name}`: the handler of the {x86_vector_name(v)} takes `()`, `(f: Ptr[x86.InterruptFrame])`{if x86_has_code(v){" or `(f: Ptr[x86.InterruptFrame], code: U64)`"}else{""}}, and nothing else (see `siq explain E0529`)")
+}
+}
+errs
 }
 /// The arena of a `freestanding` program in bytes: what `@arena(bytes)` on `main` says, else the target's.
 fn arena_of(funcs:List[sir.Func],rv:Bool,uefi:Bool)->Int{
@@ -9631,7 +9688,28 @@ self.store(v,RAX)
 // The optimizer knows no instruction of them (a builtin it does not list is neither removed, nor moved, nor merged), so each is a barrier for the
 // memory accesses around it.
 fn x86_op(mut self,v:Int,op:Str,args:List[Int]){
+if op.starts_with("handler:"){
+// The entry of the `@interrupt` function whose number follows (`x86.handler_addr(f)`).
+match self.stubs.get(op.byte_slice(8,op.byte_len()).int()){
+some(l)=>self.a.lea(RAX,x64.Mem.MLabel(l))
+none=>self.trap("`x86.handler_addr` names a function that is not an `@interrupt` handler of this image")
+}
+self.store(v,RAX)
+return
+}
 match op{
+"ud2"=>{
+self.a.emit_bytes([15,11])
+self.x86_unit(v)
+}
+"udiv"=>{
+// `rdx` is zero, `div rcx` (48 F7 F1) divides rdx:rax by rcx.
+self.into(RAX,args[0])
+self.into(RCX,args[1])
+self.a.alu_rr(x64.ALU_XOR,B32,RDX,RDX)
+self.a.emit_bytes([72,247,241])
+self.store(v,RAX)
+}
 "in8"|"in16"|"in32"=>{
 let bits=if op=="in8"{8}else if op=="in16"{16}else{32}
 self.a.alu_rr(x64.ALU_XOR,B32,RAX,RAX)
@@ -9797,6 +9875,72 @@ match n{
 "fs"=>4
 _=>5
 }
+}
+// The entry of an `@interrupt(vector)` function `fid` of an x86-64 image (9.581). The processor has pushed `ss rsp rflags cs rip` (and an error code for the vectors
+// that have one) on the stack it was running on: no stack switch happens within ring 0 and the code stores nothing below `rsp` (no red zone), so the frame
+// is on the interrupted code's own stack. The entry (1) clears the direction flag, (2) saves the 15 general registers, and the 16 `xmm` registers when
+// the handler or a function it reaches uses a float or a vector (the others it cannot spoil), (3) gives the handler the address of the frame in `rdi`, and the
+// error code in `rsi` when it takes one, (4) aligns the stack to 16 (the interrupted code may have any `rsp`: `rbp`, which the entry saved, keeps the old one),
+// (5) calls the handler, (6) restores everything, drops the error code and returns with `iretq`.
+fn emit_interrupt_stub(mut self,funcs:List[sir.Func],fid:Int,vector:Int){
+let has_code=x86_has_code(vector)
+let n=funcs[fid].params.len()
+var float_use=false
+for k in reachable_from(funcs,[fid]){
+for v in funcs[k].values{
+match v.ty{
+TFloat(_)=>float_use=true
+TBuiltin(b,_)=>{
+if b==types.BuiltinTy.Vec{
+float_use=true
+}
+}
+_=>{}
+}
+}
+}
+self.a.align(16,204)
+match self.stubs.get(fid){
+some(l)=>self.a.bind(l)
+none=>{}
+}
+self.a.emit_bytes([252])
+let regs=[RAX,RCX,RDX,RBX,5,6,7,8,9,10,11,12,13,14,15]
+for r in regs{
+self.a.push_plain(r)
+}
+self.a.mov_rr(B64,5,RSP)
+if float_use{
+self.a.alu_ri(x64.ALU_SUB,B64,RSP,256)
+for i in 0..16{
+self.a.movdqu_store(x64.mem_base(RSP,16*i),i)
+}
+}
+// 15 saved registers (120 bytes), then the error code when there is one, then `rip`.
+let at=120+if has_code{8}else{0}
+if n>=1{
+self.a.lea(7,x64.mem_base(5,at))
+}
+if n==2 and has_code{
+self.a.load(B64,6,x64.mem_base(5,120))
+}
+self.a.alu_ri(x64.ALU_AND,B64,RSP,-16)
+self.a.call(self.labels[fid])
+if float_use{
+for i in 0..16{
+self.a.movdqu_load(i,x64.mem_base(5,-256+16*i))
+}
+}
+self.a.mov_rr(B64,RSP,5)
+var k=regs.len()
+while k>0{
+k-=1
+self.a.pop_plain(regs[k])
+}
+if has_code{
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,8)
+}
+self.a.ring0("iretq")
 }
 // The unit result of an instruction that gives nothing.
 fn x86_unit(mut self,v:Int){
@@ -11619,7 +11763,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),tm:timing.off()}
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),tm:timing.off(),stubs:Map.new()}
 return g
 }
 // Bit of the `passes` of `siq build` that turns on the register allocation checker (`--verify-regs`); `build.sq` takes it out before the passes see it.
@@ -11866,7 +12010,21 @@ cx.flat_lists=flat and flat_target(wanted)
 // An iOS app is the macOS program with the output of `runtime.emit_ios_log`.
 let app=wanted==TARGET_IOS_APP
 let target=if app{TARGET_MACOS}else{wanted}
-let handlers=if wanted==TARGET_FREESTANDING_RISCV64{interrupt_handlers(funcs)}else{[]}
+let bare_x86=wanted==TARGET_FREESTANDING or wanted==TARGET_UEFI_X86_64
+let handlers=if wanted==TARGET_FREESTANDING_RISCV64 or bare_x86{interrupt_handlers(funcs)}else{[]}
+// An interrupt handler of a program that runs under an operating system would be dead code that looks live (9.581).
+if not(wanted==TARGET_FREESTANDING_RISCV64 or bare_x86){
+let hosted=interrupt_handlers(funcs)
+if not hosted.is_empty(){
+return err(["error[E0218]: `{funcs[hosted[0].0].name}` is an `@interrupt` handler: only `--target freestanding`, `--target uefi-x86_64` and `--target freestanding-riscv64` have interrupts (see `siq explain E0218`)"])
+}
+}
+if bare_x86{
+let he=x86_handler_errors(funcs,handlers)
+if not he.is_empty(){
+return err(he)
+}
+}
 var roots=[m]
 for h in handlers{
 roots.push(h.0)
@@ -11908,6 +12066,13 @@ g.waits=waits_for_wake(wanted)
 for _k in 0..funcs.len(){
 let l=g.a.new_label()
 g.labels.push(l)
+}
+// The entry of each handler of an x86-64 image (9.581): a label for `x86.handler_addr`, bound where `emit_interrupt_stub` writes the code.
+if bare_x86{
+for h in handlers{
+let l=g.a.new_label()
+g.stubs.insert(h.0,l)
+}
 }
 // A program that reads the allocation counters (`std.bench`) has the allocator count in the first memo table.
 var counting=false
@@ -12011,6 +12176,11 @@ let t=g.tr_funcs[g.tr_funcs.len()-1]
 g.tr_funcs.set(g.tr_funcs.len()-1,(t.0,t.1,start,g.a.pos()))
 }
 let funcs_end=g.a.pos()
+if bare_x86{
+for h in handlers{
+g.emit_interrupt_stub(funcs,h.0,h.1)
+}
+}
 tm.lap(timing.CG_EMIT)
 if g.stub>=0{
 var sample=-1
@@ -12122,8 +12292,11 @@ if app{
 formats=[g.a.new_label(),g.a.new_label()]
 }
 var handler_labels:List[(Int,Int)]=[]
+// (the trap vector of RISC-V: an x86-64 handler has its entry code instead, `emit_interrupt_stub`)
+if wanted==TARGET_FREESTANDING_RISCV64{
 for h in handlers{
-handler_labels.push((h.1,g.labels[h.0]))
+handler_labels.push((if h.1<0{7}else{h.1},g.labels[h.0]))
+}
 }
 let entry=if is_freestanding(target){
 runtime.emit_freestanding(mut g.a,g.labels[m],g.rt,mut g.st,opts,layout.0,layout.1,boot,layout.2-16-runtime.RV_TRAP_STACK,handler_labels,arena_size,if uefi{layout.0}else{-1})

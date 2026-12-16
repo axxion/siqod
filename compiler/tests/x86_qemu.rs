@@ -219,3 +219,175 @@ x86.out8(0xF4, 21)
         assert!(text.contains(want), "{want:?} not in {text}");
     }
 }
+
+/// 9.581: `@interrupt(N)` handlers under OVMF. An IDT of four gates is loaded (with `cli`; the firmware's table is put back), then `int3` (vector 3,
+/// no error code, `rip` is the next instruction), a divide by zero (vector 0: `div rcx`, 3 bytes, the handler steps over it), a write to an address
+/// no page table maps (vector 14 with an error code: write bit set, page not present, `cr2` the address; the handler steps over the 2-byte store) and `ud2`
+/// (vector 6, stepped over). Each handler adds to a record in a table the GS base points to (a kernel's per-processor pointer) and the main program
+/// prints the records. Eight values the main program holds across the exceptions (in the registers the allocator gave them, caller-saved and
+/// callee-saved) are intact after all four: the entry saves everything.
+#[test]
+fn interrupts_run_under_qemu() {
+    let src = r#"use std.x86
+
+fn note(slot:Int, f:Ptr[x86.InterruptFrame], code:U64) !ring0 !unsafe !noalloc !nopanic {
+unsafe {
+let t:Ptr[U64] = Ptr.from_addr(x86.rdmsr(0xC0000101))
+let r = t.offset(slot.wrap_mul(4))
+r.write(r.read().wrap_add(1))
+r.offset(1).write(x86.frame_rip(f))
+r.offset(2).write(code)
+r.offset(3).write(x86.read_cr2())
+}
+}
+
+@interrupt(3)
+fn on_breakpoint(f:Ptr[x86.InterruptFrame]) !ring0 !unsafe !noalloc !nopanic {
+note(0, f, 0)
+}
+
+@interrupt(0)
+fn on_divide(f:Ptr[x86.InterruptFrame]) !ring0 !unsafe !noalloc !nopanic {
+note(1, f, 0)
+x86.frame_set_rip(f, x86.frame_rip(f).wrap_add(3))
+}
+
+@interrupt(14)
+fn on_page_fault(f:Ptr[x86.InterruptFrame], code:U64) !ring0 !unsafe !noalloc !nopanic {
+note(2, f, code)
+x86.frame_set_rip(f, x86.frame_rip(f).wrap_add(2))
+}
+
+@interrupt(6)
+fn on_invalid_opcode(f:Ptr[x86.InterruptFrame]) !ring0 !unsafe !noalloc !nopanic {
+note(3, f, 0)
+x86.frame_set_rip(f, x86.frame_rip(f).wrap_add(2))
+}
+
+fn main() !ring0 !unsafe {
+unsafe {
+let t:Ptr[U64] = Ptr.alloc(24)
+let gs = x86.rdmsr(0xC0000101)
+x86.wrmsr(0xC0000101, t.addr())
+let saved:Ptr[x86.Dtr] = Ptr.alloc(1)
+x86.sidt(saved)
+let old = saved.read()
+let idt = x86.Idt.new()
+let cs = x86.read_cs()
+idt.set(3, x86.handler_addr(on_breakpoint), cs, 0, x86.GATE_INTERRUPT, 0)
+idt.set(0, x86.handler_addr(on_divide), cs, 0, x86.GATE_INTERRUPT, 0)
+idt.set(14, x86.handler_addr(on_page_fault), cs, 0, x86.GATE_INTERRUPT, 0)
+idt.set(6, x86.handler_addr(on_invalid_opcode), cs, 0, x86.GATE_INTERRUPT, 0)
+let a = x86.rdtsc()
+let b = a.wrap_mul(3)
+let c = a.wrap_add(12345)
+let d = a.wrap_mul(7).wrap_add(1)
+let e = a.wrap_add(99)
+let f = a.wrap_mul(11)
+let g = a.wrap_add(777)
+let h = a.wrap_mul(13).wrap_add(5)
+t.offset(16).write(a)
+t.offset(17).write(b)
+t.offset(18).write(c)
+t.offset(19).write(d)
+t.offset(20).write(e)
+t.offset(21).write(f)
+t.offset(22).write(g)
+t.offset(23).write(h)
+x86.cli()
+idt.load()
+asm("int3")
+let q = x86.udiv(7, 0)
+let bad:Ptr[U8] = Ptr.from_addr(0x700000000000)
+bad.write_volatile(1)
+x86.ud2()
+x86.lidt(old.base, old.limit)
+x86.wrmsr(0xC0000101, gs)
+x86.sti()
+io.print("int3 {t.read()} rip set {t.offset(1).read() != 0}")
+io.print("divide {t.offset(4).read()} code {t.offset(6).read()}")
+io.print("page fault {t.offset(8).read()} code {t.offset(10).read()} cr2 {t.offset(11).read() == 0x700000000000}")
+io.print("invalid opcode {t.offset(12).read()}")
+let kept = a == t.offset(16).read() and b == t.offset(17).read() and c == t.offset(18).read() and d == t.offset(19).read() and e == t.offset(20).read() and f == t.offset(21).read() and g == t.offset(22).read() and h == t.offset(23).read()
+io.print("registers kept {kept} {q}")
+x86.out8(0xF4, 21)
+}
+}
+"#;
+    let Some((text, status)) = run_image("interrupts", src) else { return };
+    assert_eq!(status, 43, "isa-debug-exit: 2 * 21 + 1: {text}");
+    for want in [
+        "int3 1 rip set true\n",
+        "divide 1 code 0\n",
+        // The error code of the page fault: bit 1 (write) set, bit 0 (present) clear.
+        "page fault 1 code 2 cr2 true\n",
+        "invalid opcode 1\n",
+        // The divide was stepped over, so `rax` came back as it was before it: the dividend, 7.
+        "registers kept true 7\n",
+    ] {
+        assert!(text.contains(want), "{want:?} not in {text}");
+    }
+}
+
+/// 9.581 (d): a timer interrupt. The 8259 pair is given base vector 0x20, all lines but IRQ0 are masked, the PIT (channel 0, mode 2, about 100 Hz)
+/// is the source, and the handler of vector 32 counts and sends the end of interrupt; the main loop `hlt`s until the counter reads 10. The
+/// interrupt flag is clear before the table is loaded and the lines are masked again, and the firmware's table put back, before anything is printed.
+#[test]
+fn a_timer_interrupt_fires_ten_times_under_qemu() {
+    let src = r#"use std.x86
+
+@interrupt(32)
+fn on_tick() !ring0 !unsafe !noalloc !nopanic {
+unsafe {
+let t:Ptr[U64] = Ptr.from_addr(x86.rdmsr(0xC0000101))
+t.write_volatile(t.read_volatile().wrap_add(1))
+x86.out8(0x20, 32)
+}
+}
+
+fn main() !ring0 !unsafe {
+unsafe {
+let t:Ptr[U64] = Ptr.alloc(2)
+let gs = x86.rdmsr(0xC0000101)
+x86.wrmsr(0xC0000101, t.addr())
+let saved:Ptr[x86.Dtr] = Ptr.alloc(1)
+x86.sidt(saved)
+let old = saved.read()
+let idt = x86.Idt.new()
+idt.set(32, x86.handler_addr(on_tick), x86.read_cs(), 0, x86.GATE_INTERRUPT, 0)
+x86.cli()
+idt.load()
+x86.out8(0x20, 17)
+x86.out8(0xA0, 17)
+x86.out8(0x21, 32)
+x86.out8(0xA1, 40)
+x86.out8(0x21, 4)
+x86.out8(0xA1, 2)
+x86.out8(0x21, 1)
+x86.out8(0xA1, 1)
+x86.out8(0x21, 254)
+x86.out8(0xA1, 255)
+x86.out8(0x43, 52)
+x86.out8(0x40, 156)
+x86.out8(0x40, 46)
+x86.sti()
+var waits = 0
+while t.read_volatile() < 10 {
+x86.hlt()
+waits += 1
+}
+x86.cli()
+x86.out8(0x21, 255)
+x86.out8(0xA1, 255)
+x86.lidt(old.base, old.limit)
+x86.wrmsr(0xC0000101, gs)
+x86.sti()
+io.print("ticks counted {t.read() >= 10 and t.read() < 14} woke {waits >= 1}")
+x86.out8(0xF4, 21)
+}
+}
+"#;
+    let Some((text, status)) = run_image("timer", src) else { return };
+    assert_eq!(status, 43, "isa-debug-exit: 2 * 21 + 1: {text}");
+    assert!(text.contains("ticks counted true woke true\n"), "{text}");
+}

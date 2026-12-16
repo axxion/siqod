@@ -260,3 +260,109 @@ fn the_interpreter_stops_at_the_call() {
     let msg = trap.expect("a trap");
     assert!(msg.contains("x86.cli") && msg.contains("bare metal"), "{msg}");
 }
+
+// ---- 9.581: `@interrupt(N)` on x86-64
+
+/// The entry the compiler writes for each handler: `cld`, the 15 general registers saved in a fixed order, `rbp` kept as the old `rsp`, the frame address
+/// in `rdi`; and at the end the registers back, `add rsp, 8` (the error code) for the vectors that have one, and `iretq`.
+const ENTRY_SAVES: [u8; 27] = [
+    0xFC, 0x50, 0x51, 0x52, 0x53, 0x55, 0x56, 0x57, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x89, 0xE5,
+];
+const ENTRY_RESTORES: [u8; 23] = [0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5F, 0x5E, 0x5D, 0x5B, 0x5A, 0x59, 0x58];
+
+const HANDLERS: &str = "use std.x86\n\n@interrupt(3)\nfn on_breakpoint(f:Ptr[x86.InterruptFrame]) !ring0 !unsafe !noalloc !nopanic {\nunsafe {\nx86.out8(0xE9, 66)\n}\n}\n\n@interrupt(14)\nfn on_page_fault(f:Ptr[x86.InterruptFrame], code:U64) !ring0 !unsafe !noalloc !nopanic {\nunsafe {\nx86.out8(0xE9, 67)\n}\n}\n\nfn main() !ring0 !unsafe {\nunsafe {\nlet idt = x86.Idt.new()\nidt.set(3, x86.handler_addr(on_breakpoint), x86.read_cs(), 0, x86.GATE_INTERRUPT, 0)\nidt.set(14, x86.handler_addr(on_page_fault), x86.read_cs(), 0, x86.GATE_INTERRUPT, 0)\nidt.load()\n}\n}\n";
+
+#[test]
+fn the_entry_of_a_handler_saves_every_register_and_ends_in_iretq() {
+    for target in ["freestanding", "uefi-x86_64"] {
+        let img = image(HANDLERS, target);
+        // Two entries, in the order of the source: the vector 3 (no error code) and the vector 14 (an error code).
+        let first = find(&img, &ENTRY_SAVES, 0).unwrap_or_else(|| panic!("{target}: no entry"));
+        let second = find(&img, &ENTRY_SAVES, first + 1).unwrap_or_else(|| panic!("{target}: one entry only"));
+        assert!(find(&img, &ENTRY_SAVES, second + 1).is_none(), "{target}: a third entry");
+        // The frame address: `lea rdi, [rbp+0x78]` (15 registers, then `rip`), and for the error code vector `lea rdi, [rbp+0x80]` and the code in `rsi`.
+        let lea1 = [0x48, 0x8D, 0x7D, 0x78];
+        let lea2 = [0x48, 0x8D, 0xBD, 0x80, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x75, 0x78];
+        assert_eq!(find(&img, &lea1, first), Some(first + ENTRY_SAVES.len()), "{target}");
+        assert_eq!(find(&img, &lea2, second), Some(second + ENTRY_SAVES.len()), "{target}");
+        // After the call (and `and rsp, -16` before it): `mov rsp, rbp`, the registers, then the end.
+        let end1 = find(&img, &ENTRY_RESTORES, first).expect("the restores of the first entry");
+        assert_eq!(&img[end1 + ENTRY_RESTORES.len()..end1 + ENTRY_RESTORES.len() + 2], &[0x48, 0xCF], "{target}: vector 3 ends in iretq at once");
+        assert_eq!(&img[end1 - 3..end1], &[0x48, 0x89, 0xEC], "{target}: mov rsp, rbp before the restores");
+        let end2 = find(&img, &ENTRY_RESTORES, second).expect("the restores of the second entry");
+        assert_eq!(&img[end2 + ENTRY_RESTORES.len()..end2 + ENTRY_RESTORES.len() + 6], &[0x48, 0x83, 0xC4, 0x08, 0x48, 0xCF], "{target}: vector 14 drops the error code, then iretq");
+        // The stack is aligned for the call: `and rsp, -16`.
+        assert!(find(&img, &[0x48, 0x83, 0xE4, 0xF0], first).is_some_and(|i| i < end1));
+    }
+}
+
+#[test]
+fn a_handler_that_uses_floats_saves_the_xmm_registers_and_one_that_does_not_does_not() {
+    let plain = image(HANDLERS, "freestanding");
+    let src = HANDLERS.replace("x86.out8(0xE9, 66)", "let x = 1.5\nlet y = x * 2.0\nif y > 2.0 {\nx86.out8(0xE9, 66)\n}");
+    let img = image(&src, "freestanding");
+    // `sub rsp, 256` and `movdqu [rsp], xmm0` (F3 0F 7F 04 24), then the others: the saves follow the 15 registers at once.
+    let saves = [0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00, 0xF3, 0x0F, 0x7F, 0x04, 0x24];
+    let first = find(&img, &ENTRY_SAVES, 0).expect("an entry");
+    assert!(find(&img, &saves, first).is_some_and(|i| i < first + 80), "the float handler saves xmm0 to xmm15 below the registers");
+    let without = find(&plain, &ENTRY_SAVES, 0).expect("an entry");
+    assert!(find(&plain, &saves, without).is_none_or(|i| i > without + 80), "a handler with no float does not");
+}
+
+#[test]
+fn the_checks_on_a_handler() {
+    // Not declared `!noalloc !nopanic`: E0528 with the fix that adds both.
+    let (ok, err) = common::check("@interrupt(3)\nfn h() !unsafe {\n}\n\nfn main() {\n}\n");
+    assert!(!ok && err.contains("E0528") && err.contains("fix: insert ` !noalloc !nopanic`"), "{err}");
+    // One of the two missing: the fix adds that one.
+    let (ok, err) = common::check("@interrupt(3)\nfn h() !noalloc {\n}\n\nfn main() {\n}\n");
+    assert!(!ok && err.contains("E0528") && err.contains("fix: insert ` !nopanic`"), "{err}");
+    // It allocates, or can panic: the checker's bound, E0513 and E0512.
+    let (ok, err) = common::check("@interrupt(3)\nfn h() !noalloc !nopanic {\nlet xs = [1, 2, 3]\nlet n = xs.len()\nlet m = n + 1\n}\n\nfn main() {\n}\n");
+    assert!(!ok && (err.contains("E0513") || err.contains("E0512")), "{err}");
+    // `handler_addr` of a function that is not a handler: E0530.
+    let (ok, err) = common::check("use std.x86\n\nfn f() {\n}\n\nfn main() !unsafe {\nlet a = x86.handler_addr(f)\n}\n");
+    assert!(!ok && err.contains("E0530"), "{err}");
+    // A well-formed program checks.
+    let (ok, err) = common::check(HANDLERS);
+    assert!(ok, "{err}");
+}
+
+#[test]
+fn the_vector_decides_the_signature_and_the_target_decides_whether_there_are_interrupts() {
+    let build = |attr: &str, sig: &str, target: &str| {
+        let src = format!("use std.x86\n\n{attr}\nfn h{sig} !ring0 !unsafe !noalloc !nopanic {{\n}}\n\nfn main() !ring0 !unsafe {{\n}}\n");
+        match common::build_target("t.sq", &src, target, false) {
+            Some(Err(e)) => e.join("\n"),
+            Some(Ok(_)) => String::new(),
+            None => panic!("did not check: {src}"),
+        }
+    };
+    // Vector 3 pushes no error code: the code parameter is refused, and the message names the vector.
+    let e = build("@interrupt(3)", "(f:Ptr[x86.InterruptFrame], code:U64)", "freestanding");
+    assert!(e.contains("E0529") && e.contains("vector 3, breakpoint") && e.contains("no error code"), "{e}");
+    // Vector 14 takes either.
+    for sig in ["()", "(f:Ptr[x86.InterruptFrame])", "(f:Ptr[x86.InterruptFrame], code:U64)"] {
+        assert_eq!(build("@interrupt(14)", sig, "freestanding"), "", "{sig}");
+        assert_eq!(build("@interrupt(14)", sig, "uefi-x86_64"), "", "{sig}");
+    }
+    // A parameter of another type, three parameters, no vector, a vector out of range, two handlers for one vector.
+    let e = build("@interrupt(14)", "(f:Int)", "freestanding");
+    assert!(e.contains("E0529") && e.contains("vector 14, page fault"), "{e}");
+    let e = build("@interrupt(14)", "(f:Ptr[x86.InterruptFrame], code:U64, more:U64)", "freestanding");
+    assert!(e.contains("E0529"), "{e}");
+    let e = build("@interrupt", "()", "freestanding");
+    assert!(e.contains("E0529") && e.contains("no vector"), "{e}");
+    let e = build("@interrupt(300)", "()", "freestanding");
+    assert!(e.contains("E0529") && e.contains("0 to 255"), "{e}");
+    let twice = "use std.x86\n\n@interrupt(32)\nfn a() !noalloc !nopanic {\n}\n\n@interrupt(32)\nfn b() !noalloc !nopanic {\n}\n\nfn main() {\n}\n";
+    match common::build_target("t.sq", twice, "freestanding", false) {
+        Some(Err(e)) => assert!(e.join("\n").contains("has another handler"), "{e:?}"),
+        other => panic!("{:?}", other.map(|r| r.map(|b| b.len()))),
+    }
+    // A hosted target has no interrupts.
+    for target in ["linux", "windows", "linux-arm64"] {
+        let e = build("@interrupt(3)", "()", target);
+        assert!(e.contains("E0218") && e.contains("@interrupt"), "{target}: {e}");
+    }
+}
