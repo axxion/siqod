@@ -1,4 +1,4 @@
-//! Text keys in `Map`, `Set` and the text routines under them (9.584): `map_text/model.sq` runs a `Map[Str, V]` and a `Set[Str]` against a
+//! Text keys in `Map`, `Set` and the text routines under them (9.585): `map_text/model.sq` runs a `Map[Str, V]` and a `Set[Str]` against a
 //! reference of two sorted lists and a byte-by-byte comparison through both sizes of a map (sorted below `Int.sorted_cap`, hash table
 //! above) and back; `compare.sq` is the order and the equality of text against a byte loop (the runtime compares a word at a time);
 //! `find.sq` is `find`, `contains`, `split` and `replace` against a byte loop (the search looks 16 bytes at a time and ends on an
