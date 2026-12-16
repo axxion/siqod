@@ -75,3 +75,68 @@ fn the_fan_out_runs_on_every_backend() {
         let _ = std::fs::remove_dir_all(exe.parent().unwrap());
     }
 }
+
+/// The programs of 9.632 and how many variants each has (the numbers `0..n` are its argument). `race_supervised` needs `--contain-traps`: x86-64 Windows and Linux only.
+const RACES: [(&str, usize); 2] = [("race_variants", 12), ("race_supervised", 2)];
+
+/// 9.632: the interpreter is the oracle: every variant prints `ok N`.
+#[test]
+fn the_race_variants_pass_on_the_interpreter() {
+    let scratch = common::scratch("cancel-race-interp");
+    for (name, n) in RACES {
+        std::fs::write(scratch.join(format!("{name}.sq")), program(name)).unwrap();
+        for k in 0..n {
+            let o = common::siq_in(&scratch, &["run", &format!("{name}.sq"), "--", &k.to_string()]);
+            assert_eq!((o.status, lf(&o.stdout).as_str(), o.stderr.as_str()), (0, format!("ok {k}\n").as_str(), ""), "{name} variant {k}");
+        }
+    }
+}
+
+/// 9.632: cancellation, deadlines, traps and closes racing the waits of tasks, natively with 2, 4, 8 and 16 threads, `SIQ_RACE_RUNS` runs of every variant at each
+/// (30 at first; the variant of the first report, a task that waits in `recv` and is cancelled by its handle, runs four times as often). Before the fix a task
+/// cancelled while a step of it still ran (or that waited to send) stayed in the list of waiting tasks of its channel and a later wake made the dead task ready
+/// (`invalid memory access`, or its second end counted the scope's task out twice: `deadlock: every task is waiting`), and the frame of a cancelled task was released
+/// outside the scheduler by two threads at once: variants 1, 2 and 6 failed in every run, 0, 8 and 11 in one of ten with 16 threads.
+/// A run is 20 seconds at most; the test stops after five failures.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn cancel_deadline_trap_and_close_racing_waits_never_hang_or_corrupt_with_threads() {
+    let runs: usize = std::env::var("SIQ_RACE_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+    let contain = cfg!(any(windows, all(target_os = "linux", target_arch = "x86_64")));
+    let dir = common::scratch("cancel-race-native");
+    let mut failures = Vec::new();
+    'all: for (name, n) in RACES {
+        if name == "race_supervised" && !contain {
+            continue;
+        }
+        std::fs::write(dir.join(format!("{name}.sq")), program(name)).unwrap();
+        let exe = dir.join(if cfg!(windows) { format!("{name}.exe") } else { format!("{name}.bin") });
+        let exe_s = exe.to_string_lossy().to_string();
+        let file = format!("{name}.sq");
+        let mut build = vec!["build", file.as_str(), "-o", exe_s.as_str()];
+        if contain {
+            build.push("--contain-traps");
+        }
+        let o = common::siq_in(&dir, &build);
+        assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        for k in 0..n {
+            for threads in ["2", "4", "8", "16"] {
+                for run in 0..(if name == "race_variants" && k == 0 { runs * 4 } else { runs }) {
+                    let mut c = Command::new(&exe);
+                    c.arg(k.to_string()).env("SIQ_THREADS", threads).stdin(std::process::Stdio::null());
+                    let o = common::run_limited(c, 20);
+                    if o.status == common::TIMED_OUT {
+                        failures.push(format!("{name} variant {k}, {threads} threads, run {run}: hung"));
+                    } else if o.status != 0 || lf(&o.stdout) != format!("ok {k}\n") || !o.stderr.is_empty() {
+                        failures.push(format!("{name} variant {k}, {threads} threads, run {run}: status {} stdout {:?} stderr {:?}", o.status, o.stdout, o.stderr));
+                    }
+                    if failures.len() >= 5 {
+                        break 'all;
+                    }
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
