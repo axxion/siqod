@@ -1450,3 +1450,36 @@ fn pub_pkg_reaches_its_own_package_only() {
     assert!(text(&out.stderr).contains("`secret` is `pub(pkg)`"), "{}", text(&out.stderr));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// 9.634 (F-004 of round 2 of an independent review): a method written `pub(pkg)` in a `pub` trait is private to its package, whatever
+// the way it is called: on a value, a default method, through a generic bound, through a `dyn`, or as `greet.Open.go(x)`.
+const PKG_TRAIT_LIB: &str = "pub trait Open {\n    pub(pkg) fn go(self) -> Int\n\n    pub(pkg) fn dflt(self) -> Int {\n        1\n    }\n\n    fn plain(self) -> Int\n}\n\npub struct S {\n    pub n: Int\n}\n\nimpl Open for S {\n    fn go(self) -> Int {\n        7\n    }\n\n    fn plain(self) -> Int {\n        2\n    }\n}\n\npub fn mk() -> S {\n    S { n: 1 }\n}\n\npub fn total() -> Int {\n    let s = mk()\n    s.go() + s.dflt() + s.plain()\n}\n";
+
+#[test]
+fn a_pub_pkg_method_of_a_pub_trait_is_private_to_its_package() {
+    let deps = "greet = { path = \"../libs/greet\", version = \"1.4\" }";
+    let ok = "use greet\nfn main() {\n    print(\"{greet.total()} {greet.mk().plain()}\")\n}\n";
+    let pkg = with_dep("pkgtrait-ok", deps, ok, PKG_TRAIT_LIB, "");
+    let out = siq(&pkg, &["run"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "10 2\n");
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+    let bad = [
+        ("fn main() {\n    print(greet.mk().go())\n}\n", "E0211"),
+        ("fn main() {\n    print(greet.mk().dflt())\n}\n", "E0211"),
+        ("fn g[T: greet.Open](x: T) -> Int {\n    x.go()\n}\nfn main() {\n    print(g(greet.mk()))\n}\n", "E0211"),
+        ("fn main() {\n    let d: dyn greet.Open = greet.mk().to[dyn greet.Open]()\n    print(d.go())\n}\n", "E0211"),
+        ("fn main() {\n    print(greet.Open.go(greet.mk()))\n}\n", "E0411"),
+    ];
+    for (body, code) in bad {
+        let app = format!("use greet\n{body}");
+        let pkg = with_dep("pkgtrait-bad", deps, &app, PKG_TRAIT_LIB, "");
+        for args in [&["check", "--brief"][..], &["run"][..]] {
+            let out = siq(&pkg, args);
+            let err = text(&out.stderr);
+            assert!(!out.status.success() && err.contains(code), "{body} ({}): {err}", args[0]);
+            assert!(text(&out.stdout).is_empty(), "{body} ran: {}", text(&out.stdout));
+        }
+        let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+    }
+}

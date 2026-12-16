@@ -546,3 +546,42 @@ fn run_and_build_refuse_what_check_refuses() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// 9.634 (F-008 of round 2 of an independent review): `==`, `!=`, `<`, `contains`, `sorted`, a `Map` key and a `Set` element take the
+/// bounds of the `impl` they use (`impl[T: Eq] Eq for List[T]` is no `Eq` for a list of something with no `Eq`), so a `Secret` (which
+/// nothing compares) is not compared inside a list, an `Opt`, a tuple, a struct or a map either, and a function has no `==`.
+#[test]
+fn comparison_takes_the_bounds_of_the_impl_it_uses() {
+    let prelude = "use std.secret\nstruct P {\n    a: Int\n}\nstruct W {\n    s: secret.Secret[Str]\n}\nfn main() {\n";
+    let bodies = [
+        "let _u = [secret.Secret.new(\"a\")] == [secret.Secret.new(\"b\")]",
+        "let _u = some(secret.Secret.new(\"a\")) == some(secret.Secret.new(\"b\"))",
+        "let _u = (secret.Secret.new(\"a\"), 1) == (secret.Secret.new(\"b\"), 1)",
+        "let _u = W { s: secret.Secret.new(\"a\") } == W { s: secret.Secret.new(\"b\") }",
+        "var m: Map[Str, secret.Secret[Str]] = Map.new()\nvar n: Map[Str, secret.Secret[Str]] = Map.new()\nlet _u = m == n",
+        "let _u = [secret.Secret.new(\"a\")].contains(secret.Secret.new(\"a\"))",
+        "let _u = secret.Secret.new(\"a\") == secret.Secret.new(\"b\")",
+        "let _u = [P { a: 1 }] == [P { a: 1 }]",
+        "let _u = [P { a: 1 }] != [P { a: 1 }]",
+        "let _u = [[P { a: 1 }]] == [[P { a: 1 }]]",
+        "let _u = [P { a: 1 }] < [P { a: 2 }]",
+        "let _u = [P { a: 1 }].contains(P { a: 1 })",
+        "let _u = [P { a: 1 }].sorted()",
+        "let _u = [P { a: 1 }].max()",
+        "let _u = [P { a: 1 }].index_of(P { a: 1 })",
+        "let _u = ok(P { a: 1 }) == ok(P { a: 1 })",
+        "var m: Map[P, Int] = Map.new()\nm.insert(P { a: 1 }, 1)",
+        "var m: Set[P] = Set.new()\nm.insert(P { a: 1 })",
+        "let f = |a: Int| a\nlet _u = f == f",
+        "let f = |a: Int| a\nlet _u = [f] == [f]",
+        "let f = |a: Int| a\nlet _u = some(f) == some(f)",
+    ];
+    let progs: Vec<String> = bodies.iter().map(|b| format!("{prelude}{b}\n}}\n")).collect();
+    let results = common::parallel(&progs, |src| {
+        let dir = common::program("t.sq", src);
+        let errs = error_lines(&dir, "t.sq");
+        let _ = std::fs::remove_dir_all(&dir);
+        if errs.iter().any(|e| e.1 == "E0428") { None } else { Some(format!("ACCEPTED (no E0428): {}", src.lines().nth(8).unwrap_or(""))) }
+    });
+    report(&results.into_iter().flatten().collect::<Vec<_>>());
+}
