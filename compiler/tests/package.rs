@@ -1373,7 +1373,7 @@ fn ctx_takes_a_library_module_and_a_symbol_of_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// `pub(pkg)` reaches the modules of its own package and no other package (9.599): every kind of item, a method, a trait and its
+// `pub(pkg)` reaches the modules of its own package and no other package (9.608): every kind of item, a method, a trait and its
 // implementations, an alias that re-exports, and a package that reaches another through a dependency of its own.
 const PKG_LIB: &str = "use pkg.extra\n\npub struct S {\n    pub n: Int\n}\n\npub(pkg) struct PS {\n    pub n: Int\n}\n\npub(pkg) enum PE {\n    A\n    B\n}\n\npub(pkg) const K: Int = 5\n\npub(pkg) type PA = Int\n\npub(pkg) trait PT {\n    fn go(self) -> Int\n}\n\nimpl PT for S {\n    fn go(self) -> Int {\n        7\n    }\n}\n\npub(pkg) fn internal() -> Int {\n    10\n}\n\nimpl S {\n    pub fn new() -> S {\n        S { n: 1 }\n    }\n\n    pub(pkg) fn pk(self) -> Int {\n        2\n    }\n\n    pub fn open(self) -> Int {\n        self.n\n    }\n}\n\npub type Open = PS\n\npub fn mk() -> Open {\n    PS { n: 3 }\n}\n\npub fn total() -> Int {\n    let s = S.new()\n    let a: PA = K\n    let e = match PE.B {\n        A => 0\n        B => 1\n    }\n    s.pk() + s.go() + internal() + a + e + extra.helper() + extra.Pack { v: 1 }.get()\n}\n";
 const PKG_EXTRA: &str = "pub(pkg) fn helper() -> Int {\n    4\n}\n\npub(pkg) struct Pack {\n    pub v: Int\n}\n\nimpl Pack {\n    pub(pkg) fn get(self) -> Int {\n        self.v\n    }\n}\n";
