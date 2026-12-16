@@ -90,3 +90,71 @@ fn group_a_runs_under_qemu() {
     // The byte written to port 0x3F8 is on the serial line, after the line printed before it.
     assert!(text.contains("cli sti done\nQ\n"), "{text}");
 }
+
+/// Group (b): what `cpuid`, the model-specific registers and the control registers say in long mode under the firmware. `rdmsr` of
+/// `IA32_APIC_BASE` (0x1B: bit 8 `BSP` on the boot processor) and `IA32_EFER` (0xC0000080: bit 10 `LMA`), `read_cr0` (`PE` bit 0, `PG` bit 31),
+/// `read_cr3` non-zero, `cli` then `sti` seen in the flags (`IF` is bit 9), `invlpg` of a page that is mapped and the value read back unchanged,
+/// `wrmsr` of the two gs bases and `swapgs` exchanging them (the bases are put back). `wbinvd` is run (QEMU does nothing for it): its test is its
+/// bytes, as the Log of 9.580 says.
+#[test]
+fn group_b_runs_under_qemu() {
+    let src = r#"use std.x86
+
+fn word_text(v:U32)->Str{
+var s=""
+for i in 0..4{
+let b=((v>>(8*i))&255).to[Int]()
+s=s+"{Char.from_code(b)}"
+}
+s
+}
+
+fn main() !ring0 !unsafe {
+unsafe {
+let c = x86.cpuid(0, 0)
+io.print("vendor {word_text(c.ebx)}{word_text(c.edx)}{word_text(c.ecx)}")
+io.print("leaves {c.eax >= 1}")
+let apic = x86.rdmsr(0x1B)
+io.print("apic bsp {apic & 256 == 256}")
+let efer = x86.rdmsr(0xC0000080)
+io.print("efer lma {efer & 1024 == 1024}")
+let cr0 = x86.read_cr0()
+io.print("cr0 pe {cr0 & 1 == 1} pg {cr0 & 2147483648 == 2147483648}")
+io.print("cr3 set {x86.read_cr3() != 0}")
+io.print("cr8 {x86.read_cr8()}")
+x86.cli()
+let f1 = x86.read_rflags()
+x86.sti()
+let f2 = x86.read_rflags()
+io.print("if after cli {f1 & 512 == 512} after sti {f2 & 512 == 512}")
+let p:Ptr[U64] = Ptr.alloc(1)
+p.write(77)
+x86.invlpg(p.addr())
+io.print("invlpg {p.read()}")
+p.free()
+let g = x86.rdmsr(0xC0000101)
+let k = x86.rdmsr(0xC0000102)
+x86.wrmsr(0xC0000101, 4369)
+x86.wrmsr(0xC0000102, 8738)
+x86.swapgs()
+let g2 = x86.rdmsr(0xC0000101)
+let k2 = x86.rdmsr(0xC0000102)
+x86.swapgs()
+x86.wrmsr(0xC0000101, g)
+x86.wrmsr(0xC0000102, k)
+io.print("swapgs {g2} {k2}")
+x86.wbinvd()
+io.print("wbinvd ran")
+x86.out8(0xF4, 21)
+}
+}
+"#;
+    let Some((text, status)) = run_image("group-b", src) else { return };
+    assert_eq!(status, 43, "isa-debug-exit: 2 * 21 + 1");
+    let vendor = text.lines().find_map(|l| l.strip_prefix("vendor ")).expect("a vendor line");
+    // TCG says `TCGTCGTCGTCG`, KVM the host's.
+    assert!(["TCGTCGTCGTCG", "GenuineIntel", "AuthenticAMD"].contains(&vendor), "{text}");
+    for want in ["leaves true\n", "apic bsp true\n", "efer lma true\n", "cr0 pe true pg true\n", "cr3 set true\n", "if after cli false after sti true\n", "invlpg 77\n", "swapgs 8738 4369\n", "wbinvd ran\n"] {
+        assert!(text.contains(want), "{want:?} not in {text}");
+    }
+}

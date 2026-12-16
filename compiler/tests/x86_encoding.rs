@@ -43,16 +43,43 @@ fn group_a() -> Vec<Row> {
     ]
 }
 
-/// The program that calls every row in order, each in its own `unsafe { }` block of one function.
+/// Group (b): control registers, `invlpg`, model-specific registers, `cpuid`, `swapgs`, the segment bases, `wbinvd`, the flags. The value a write
+/// takes is put in `rax` first (a constant below 2^31 is `mov eax, imm`, so only the instruction is looked for).
+fn group_b() -> Vec<Row> {
+    vec![
+        row("let c0 = x86.read_cr0()", &[0x0F, 0x20, 0xC0]),
+        row("let c2 = x86.read_cr2()", &[0x0F, 0x20, 0xD0]),
+        row("let c3 = x86.read_cr3()", &[0x0F, 0x20, 0xD8]),
+        row("let c4 = x86.read_cr4()", &[0x0F, 0x20, 0xE0]),
+        row("let c8 = x86.read_cr8()", &[0x44, 0x0F, 0x20, 0xC0]),
+        row("x86.write_cr0(c0)", &[0x0F, 0x22, 0xC0]),
+        row("x86.write_cr2(c2)", &[0x0F, 0x22, 0xD0]),
+        row("x86.write_cr3(c3)", &[0x0F, 0x22, 0xD8]),
+        row("x86.write_cr4(c4)", &[0x0F, 0x22, 0xE0]),
+        row("x86.write_cr8(c8)", &[0x44, 0x0F, 0x22, 0xC0]),
+        row("x86.invlpg(c3)", &[0x0F, 0x01, 0x38]),
+        row("let m = x86.rdmsr(0xC0000080)", &[0x0F, 0x32, 0x48, 0xC1, 0xE2, 0x20, 0x48, 0x09, 0xD0]),
+        row("x86.wrmsr(0x1B, m)", &[0x48, 0x89, 0xC2, 0x48, 0xC1, 0xEA, 0x20, 0x0F, 0x30]),
+        // `cpuid` keeps rbx for the caller (in r10), and writes the four words through r11.
+        row("let q:Ptr[U32] = Ptr.from_addr(8192)\nx86.cpuid_at(7, 0, q)", &[0x49, 0x89, 0xDA, 0x0F, 0xA2, 0x41, 0x89, 0x03, 0x41, 0x89, 0x5B, 0x04, 0x41, 0x89, 0x4B, 0x08, 0x41, 0x89, 0x53, 0x0C, 0x4C, 0x89, 0xD3]),
+        row("x86.swapgs()", &[0x0F, 0x01, 0xF8]),
+        row("x86.wbinvd()", &[0x0F, 0x09]),
+        row("let fb = x86.rdfsbase()", &[0xF3, 0x48, 0x0F, 0xAE, 0xC0]),
+        row("let gb = x86.rdgsbase()", &[0xF3, 0x48, 0x0F, 0xAE, 0xC8]),
+        row("x86.wrfsbase(fb)", &[0xF3, 0x48, 0x0F, 0xAE, 0xD0]),
+        row("x86.wrgsbase(gb)", &[0xF3, 0x48, 0x0F, 0xAE, 0xD8]),
+        row("let fl = x86.read_rflags()", &[0x9C, 0x58]),
+    ]
+}
+
+/// The program that calls every row in order, in one `unsafe { }` block of one function (a row may use the names an earlier row made).
 fn program(rows: &[Row], extra: &str) -> String {
-    let mut s = String::from("use std.x86\n\nfn probe() !ring0 !unsafe {\n");
+    let mut s = String::from("use std.x86\n\nfn probe() !ring0 !unsafe {\nunsafe {\n");
     for r in rows {
-        s.push_str("unsafe {\n");
         s.push_str(r.call);
         s.push('\n');
-        s.push_str("}\n");
     }
-    s.push_str("}\n\nfn main() !ring0 !unsafe {\nprobe()\n");
+    s.push_str("}\n}\n\nfn main() !ring0 !unsafe {\nprobe()\n");
     s.push_str(extra);
     s.push_str("}\n");
     s
@@ -93,6 +120,15 @@ fn group_a_bytes_on_freestanding_and_uefi() {
     }
 }
 
+#[test]
+fn group_b_bytes_on_freestanding_and_uefi() {
+    let rows = group_b();
+    let src = program(&rows, "");
+    for target in ["freestanding", "uefi-x86_64"] {
+        in_order(&image(&src, target), &rows);
+    }
+}
+
 /// Each instruction is a barrier: a store before and a store after it stay where they are, on both sides of it, and so does a load (the
 /// stores write markers that cannot be mistaken for other code: 0x5A5A and 0xA5A5).
 #[test]
@@ -113,6 +149,28 @@ fn an_instruction_is_a_barrier_for_memory_accesses() {
         find(&img, &[0xBA, 0x80, 0x03, 0x00, 0x00, 0xEF], hlt).expect("out32 of the loaded value");
         // Between the two stores of the source there is exactly the instruction: the first store's value is before `cli`, the second after.
         assert!(a < cli && cli < b && b < out && out < hlt);
+    }
+}
+
+/// The same for the instructions of group (b): a store of a marker before and after each of them stays on its side (the markers are `mov r32, imm32`
+/// of 0x1111, 0x2222, ... and the instruction is between each pair).
+#[test]
+fn group_b_instructions_are_barriers_too() {
+    let src = "use std.x86\n\nfn probe(p:Ptr[U32]) !ring0 !unsafe {\nunsafe {\np.write(4369)\nx86.write_cr3(0)\np.write(8738)\nx86.invlpg(4096)\np.write(13107)\nx86.wrmsr(27, 0)\np.write(17476)\nlet c = x86.read_cr2()\np.write(21845)\nx86.write_cr4(c)\np.write(26214)\n}\n}\n\nfn main() !ring0 !unsafe {\nunsafe {\nprobe(Ptr.from_addr(4096))\n}\n}\n";
+    let steps: [(u32, &[u8]); 5] = [(0x1111, &[0x0F, 0x22, 0xD8]), (0x2222, &[0x0F, 0x01, 0x38]), (0x3333, &[0x0F, 0x30]), (0x4444, &[0x0F, 0x20, 0xD0]), (0x5555, &[0x0F, 0x22, 0xE0])];
+    for target in ["freestanding", "uefi-x86_64"] {
+        let img = image(src, target);
+        let mov = |imm: u32, from: usize| {
+            let le = imm.to_le_bytes();
+            (from..img.len() - 4).find(|&i| (0xB8..=0xBF).contains(&img[i]) && img[i + 1..i + 5] == le)
+        };
+        let mut at = 0;
+        for (marker, bytes) in steps {
+            let m = mov(marker, at).unwrap_or_else(|| panic!("{target}: the store of {marker:#x} after offset {at}"));
+            let i = find(&img, bytes, m).unwrap_or_else(|| panic!("{target}: {bytes:02X?} after the store of {marker:#x}"));
+            at = i;
+        }
+        mov(0x6666, at).expect("the last store comes after the last instruction");
     }
 }
 
