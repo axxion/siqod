@@ -1,0 +1,336 @@
+// `Map[Str, V]` and `Set[Str]` against a reference made of two sorted lists and a comparison written byte by byte (9.577).
+// A map keeps its keys sorted without a hash table while it has fewer than `Int.sorted_cap` entries (16 for text, 256 for the rest) and
+// indexes them by a hash table above, so the run crosses both sizes in both directions. The keys are of every length from 0 to 40, share
+// prefixes of 7, 8, 9, 15, 16 and 17 bytes (the places a word-at-a-time hash or comparison changes step), carry bytes above 127 and
+// end in a different byte only. Every line printed must be the same on the interpreter and natively.
+
+// The order of two texts, byte by byte: -1, 0 or 1.
+fn naive_cmp(a: Str, b: Str) -> Int {
+    let n = if a.byte_len() < b.byte_len() { a.byte_len() } else { b.byte_len() }
+    var i = 0
+    while i < n {
+        let x = a.byte_at(i)
+        let y = b.byte_at(i)
+        if x != y {
+            return if x < y { -1 } else { 1 }
+        }
+        i += 1
+    }
+    if a.byte_len() == b.byte_len() { 0 } else if a.byte_len() < b.byte_len() { -1 } else { 1 }
+}
+
+fn naive_eq(a: Str, b: Str) -> Bool {
+    a.byte_len() == b.byte_len() and naive_cmp(a, b) == 0
+}
+
+struct Rng {
+    x: Int
+}
+
+impl Rng {
+    fn next(mut self, n: Int) -> Int {
+        self.x = (self.x * 1103515245 + 12345) % 2147483648
+        (self.x >> 8) % n
+    }
+}
+
+// A pool of keys: lengths 0 to 40, long shared prefixes, a different last byte, characters above 127.
+fn pool(count: Int) -> List[Str] {
+    var r = Rng { x: 99 }
+    let alpha = ["a", "b", "c", "é", "日", "z", "\u{10348}", "A", "0"]
+    var out: List[Str] = []
+    var seen: Set[Str] = Set.new()
+    var round = 0
+    while out.len() < count and round < count * 20 {
+        round += 1
+        let kind = r.next(5)
+        var s = ""
+        if kind == 0 {
+            let len = r.next(41)
+            for _i in 0..len {
+                s += "{Char.from_code(97 + r.next(3))}"
+            }
+        } else if kind == 1 {
+            // a shared prefix of p bytes, then a tail
+            let p = [7, 8, 9, 15, 16, 17][r.next(6)]
+            for _i in 0..p {
+                s += "x"
+            }
+            let tail = r.next(5)
+            for _i in 0..tail {
+                s += "{Char.from_code(97 + r.next(4))}"
+            }
+        } else if kind == 2 {
+            for _i in 0..(1 + r.next(12)) {
+                s += alpha[r.next(alpha.len())]
+            }
+        } else if kind == 3 {
+            // the same eight bytes, one of the tails differs in its last byte only
+            s = "abcdefgh{Char.from_code(97 + r.next(26))}"
+        } else {
+            let len = 1 + r.next(40)
+            for _i in 0..len {
+                s += "{Char.from_code(48 + r.next(75))}"
+            }
+        }
+        if not seen.contains(s) {
+            let _a = seen.insert(s)
+            out.push(s)
+        }
+    }
+    out
+}
+
+// Position of `k` in the sorted reference list, or -1 - the place where it belongs.
+fn ref_find(rk: List[Str], k: Str) -> Int {
+    var lo = 0
+    var hi = rk.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if naive_cmp(rk[mid], k) < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < rk.len() and naive_eq(rk[lo], k) { lo } else { -1 - lo }
+}
+
+fn check_map(m: Map[Str, Int], rk: List[Str], rv: List[Int], r: Rng, ks: List[Str]) -> Int {
+    var bad = 0
+    if m.len() != rk.len() {
+        bad += 1
+    }
+    let es = m.entries()
+    let mk = m.keys()
+    let mv = m.values()
+    if es.len() != rk.len() or mk.len() != rk.len() or mv.len() != rk.len() {
+        return bad + 1
+    }
+    for i in 0..rk.len() {
+        if not naive_eq(es[i].0, rk[i]) or es[i].1 != rv[i] or not naive_eq(mk[i], rk[i]) or mv[i] != rv[i] {
+            bad += 1
+        }
+    }
+    // Ordered access: a range, a page, the neighbours of a key.
+    var q = r
+    let a = ks[q.next(ks.len())]
+    let b = ks[q.next(ks.len())]
+    let lo = if naive_cmp(a, b) <= 0 { a } else { b }
+    let hi = if naive_cmp(a, b) <= 0 { b } else { a }
+    let rg = m.range(lo, hi)
+    var want = 0
+    for i in 0..rk.len() {
+        if naive_cmp(rk[i], lo) >= 0 and naive_cmp(rk[i], hi) < 0 {
+            if want >= rg.len() or not naive_eq(rg[want].0, rk[i]) or rg[want].1 != rv[i] {
+                bad += 1
+            }
+            want += 1
+        }
+    }
+    if want != rg.len() {
+        bad += 1
+    }
+    let at = ref_find(rk, a)
+    let first = m.first_at_or_after(a)
+    let from = if at >= 0 { at } else { -1 - at }
+    if from < rk.len() {
+        if first.is_none() or not naive_eq(first.unwrap().0, rk[from]) {
+            bad += 1
+        }
+    } else if first.is_some() {
+        bad += 1
+    }
+    let last = m.last_at_or_before(a)
+    let upto = if at >= 0 { at } else { -2 - at }
+    if upto >= 0 {
+        if last.is_none() or not naive_eq(last.unwrap().0, rk[upto]) {
+            bad += 1
+        }
+    } else if last.is_some() {
+        bad += 1
+    }
+    let pg = m.entries_from(a, 5)
+    for j in 0..pg.len() {
+        if from + j >= rk.len() or not naive_eq(pg[j].0, rk[from + j]) {
+            bad += 1
+        }
+    }
+    if pg.len() != (if rk.len() - from < 5 { rk.len() - from } else { 5 }) {
+        bad += 1
+    }
+    bad
+}
+
+fn model_map(ks: List[Str], steps: Int, grow_to: Int) -> Str {
+    var m: Map[Str, Int] = Map.new()
+    var rk: List[Str] = []
+    var rv: List[Int] = []
+    var r = Rng { x: 4242 }
+    var bad = 0
+    var small = 0
+    var mid = 0
+    var big = 0
+    var crossed_down = 0
+    var was_big = false
+    for step in 0..steps {
+        // The first part fills towards `grow_to`, then the map is emptied, then it is mixed.
+        let phase = step * 3 / steps
+        var op = r.next(8)
+        if phase == 0 and rk.len() < grow_to {
+            op = r.next(4)
+        }
+        if phase == 1 and rk.len() > 0 {
+            op = 4 + r.next(2)
+        }
+        let i = r.next(ks.len())
+        let k = ks[i]
+        let at = ref_find(rk, k)
+        if op == 0 or op == 1 {
+            let old = m.insert(k, step)
+            if (at >= 0) == old.is_none() or (at >= 0 and old.unwrap() != rv[at]) {
+                bad += 1
+            }
+            if at >= 0 {
+                rv.set(at, step)
+            } else {
+                rk.insert(-1 - at, k)
+                rv.insert(-1 - at, step)
+            }
+        } else if op == 2 {
+            m.put(k, step)
+            if at >= 0 {
+                rv.set(at, step)
+            } else {
+                rk.insert(-1 - at, k)
+                rv.insert(-1 - at, step)
+            }
+        } else if op == 3 {
+            m[k] += 3
+            if at >= 0 {
+                rv.set(at, rv[at] + 3)
+            } else {
+                rk.insert(-1 - at, k)
+                rv.insert(-1 - at, 3)
+            }
+        } else if op == 4 or op == 5 {
+            let old = m.remove(k)
+            if (at >= 0) != old.is_some() or (at >= 0 and old.unwrap() != rv[at]) {
+                bad += 1
+            }
+            if at >= 0 {
+                let _x = rk.remove(at)
+                let _y = rv.remove(at)
+            }
+        } else if op == 6 {
+            m.update(k, 10, |v| v * 2 + 1)
+            if at >= 0 {
+                rv.set(at, rv[at] * 2 + 1)
+            } else {
+                rk.insert(-1 - at, k)
+                rv.insert(-1 - at, 21)
+            }
+        } else {
+            let g = m.get(k)
+            if (at >= 0) != g.is_some() or (at >= 0 and g.unwrap() != rv[at]) or m.contains(k) != (at >= 0) {
+                bad += 1
+            }
+            if m.get_or(k, -7) != (if at >= 0 { rv[at] } else { -7 }) {
+                bad += 1
+            }
+        }
+        // every key of the pool is looked up in the end of some steps, present or not
+        if step % 97 == 0 {
+            for j in 0..ks.len() {
+                let p = ref_find(rk, ks[j])
+                if m.contains(ks[j]) != (p >= 0) {
+                    bad += 1
+                }
+            }
+        }
+        if rk.len() < 16 {
+            small += 1
+        } else if rk.len() < 256 {
+            mid += 1
+        } else {
+            big += 1
+        }
+        if rk.len() >= 256 {
+            was_big = true
+        }
+        if was_big and rk.len() < 16 {
+            crossed_down += 1
+        }
+        if step % 53 == 0 {
+            bad += check_map(m, rk, rv, r, ks)
+        }
+    }
+    bad += check_map(m, rk, rv, r, ks)
+    "map steps {steps} bad {bad} small {small > 100} mid {mid > 100} big {big > 100} down {crossed_down > 0} len {m.len()}"
+}
+
+fn model_set(ks: List[Str], steps: Int) -> Str {
+    var s: Set[Str] = Set.new()
+    var rk: List[Str] = []
+    var r = Rng { x: 777 }
+    var bad = 0
+    var mid = 0
+    var big = 0
+    for step in 0..steps {
+        let phase = step * 3 / steps
+        var op = r.next(4)
+        if phase == 0 {
+            op = r.next(2)
+        } else if phase == 1 and rk.len() > 0 {
+            op = 2
+        }
+        let k = ks[r.next(ks.len())]
+        let at = ref_find(rk, k)
+        if op < 2 {
+            let added = s.insert(k)
+            if added == (at >= 0) {
+                bad += 1
+            }
+            if at < 0 {
+                rk.insert(-1 - at, k)
+            }
+        } else if op == 2 {
+            let gone = s.remove(k)
+            if gone != (at >= 0) {
+                bad += 1
+            }
+            if at >= 0 {
+                let _x = rk.remove(at)
+            }
+        } else if s.contains(k) != (at >= 0) {
+            bad += 1
+        }
+        if rk.len() >= 16 and rk.len() < 256 {
+            mid += 1
+        }
+        if rk.len() >= 256 {
+            big += 1
+        }
+        if step % 61 == 0 {
+            let l = s.to_list()
+            if l.len() != rk.len() or s.len() != rk.len() {
+                bad += 1
+            } else {
+                for i in 0..l.len() {
+                    if not naive_eq(l[i], rk[i]) {
+                        bad += 1
+                    }
+                }
+            }
+        }
+    }
+    "set steps {steps} bad {bad} mid {mid > 100} big {big > 100} len {s.len()}"
+}
+
+fn main() {
+    let ks = pool(700)
+    print("pool {ks.len()}")
+    print(model_map(ks, 30000, 600))
+    print(model_map(pool(40), 6000, 30))
+    print(model_set(ks, 24000))
+}
