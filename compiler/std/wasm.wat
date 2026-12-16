@@ -510,21 +510,22 @@
 
 ;; One string of the `n` strings whose addresses are at `parts`.
 (func $concat (param $parts i32) (param $n i64) (result i64)
-  (local $k i32) (local $total i32) (local $s i64) (local $to i32) (local $part i32) (local $len i32)
-  i32.const 0 local.set $total
+  (local $k i32) (local $total i64) (local $s i64) (local $to i32) (local $part i32) (local $len i32)
+  ;; 9.629: the total is summed in 64 bits (a list of parts that are one text shared adds up to more than 32 bits); `alloc` refuses what memory cannot hold.
+  i64.const 0 local.set $total
   i32.const 0 local.set $k
   block $summed
     loop $sum
       local.get $k i64.extend_i32_u local.get $n i64.ge_u br_if $summed
       local.get $total
       local.get $parts local.get $k i32.const 3 i32.shl i32.add i32.load
-      i32.load offset=8 i32.add local.set $total
+      i32.load offset=8 i64.extend_i32_u i64.add local.set $total
       local.get $k i32.const 1 i32.add local.set $k
       br $sum
     end
   end
-  local.get $total i64.extend_i32_u i64.const 16 i64.add call $alloc_obj local.tee $s
-  i32.wrap_i64 local.get $total i64.extend_i32_u i64.store offset=8
+  local.get $total i64.const 16 i64.add call $alloc_obj local.tee $s
+  i32.wrap_i64 local.get $total i64.store offset=8
   local.get $s i32.wrap_i64 i32.const 16 i32.add local.set $to
   i32.const 0 local.set $k
   block $done
@@ -546,16 +547,16 @@
 ;; copied after it and the length grows; otherwise a new string is made (twice the length of a unique first part when
 ;; that is what ran out) and the first part is released after the copies.
 (func $str_append (param $parts i32) (param $n i64) (result i64)
-  (local $k i32) (local $total i32) (local $first i32) (local $len0 i32) (local $size i32) (local $c i32)
-  (local $s i64) (local $to i32) (local $part i32) (local $len i32) (local $req i32) (local $unique i32)
-  local.get $parts i32.load local.tee $first i32.load offset=8 local.tee $len0 local.set $total
+  (local $k i32) (local $total i64) (local $first i32) (local $len0 i32) (local $size i32) (local $c i32)
+  (local $s i64) (local $to i32) (local $part i32) (local $len i32) (local $req i64) (local $unique i32)
+  local.get $parts i32.load local.tee $first i32.load offset=8 local.tee $len0 i64.extend_i32_u local.set $total
   i32.const 1 local.set $k
   block $summed
     loop $sum
       local.get $k i64.extend_i32_u local.get $n i64.ge_u br_if $summed
       local.get $total
       local.get $parts local.get $k i32.const 3 i32.shl i32.add i32.load
-      i32.load offset=8 i32.add local.set $total
+      i32.load offset=8 i64.extend_i32_u i64.add local.set $total
       local.get $k i32.const 1 i32.add local.set $k
       br $sum
     end
@@ -571,7 +572,7 @@
       i32.const 16 local.get $c i32.shl
     end
     local.set $size
-    local.get $total i32.const 32 i32.add local.get $size i32.le_u
+    local.get $total i64.const 32 i64.add local.get $size i64.extend_i32_u i64.le_u
     if
       local.get $first local.get $len0 i32.add i32.const 16 i32.add local.set $to
       i32.const 1 local.set $k
@@ -586,7 +587,7 @@
           br $copy
         end
       end
-      local.get $first local.get $total i64.extend_i32_u i64.store offset=8
+      local.get $first local.get $total i64.store offset=8
       local.get $first i64.extend_i32_u
       return
     end
@@ -594,12 +595,12 @@
   local.get $total local.set $req
   local.get $unique
   if
-    local.get $len0 i32.const 1 i32.shl local.get $total
-    local.get $len0 i32.const 1 i32.shl local.get $total i32.gt_u
+    local.get $len0 i64.extend_i32_u i64.const 1 i64.shl local.get $total
+    local.get $len0 i64.extend_i32_u i64.const 1 i64.shl local.get $total i64.gt_u
     select local.set $req
   end
-  local.get $req i64.extend_i32_u i64.const 16 i64.add call $alloc_obj local.tee $s
-  i32.wrap_i64 local.get $total i64.extend_i32_u i64.store offset=8
+  local.get $req i64.const 16 i64.add call $alloc_obj local.tee $s
+  i32.wrap_i64 local.get $total i64.store offset=8
   local.get $s i32.wrap_i64 i32.const 16 i32.add local.set $to
   i32.const 0 local.set $k
   block $copied
@@ -725,14 +726,19 @@
 ;; `Buf[T]`: `[count | len | elements]`, the elements packed at `size` bytes each, the memory rounded up to
 ;; whole words (so copies go a word at a time).
 (func $buf_new (param $n i64) (param $size i64) (result i64)
-  (local $b i64) (local $a i32) (local $bytes i32) (local $k i32)
-  local.get $n i64.const 268435456 i64.gt_u
+  (local $b i64) (local $a i32) (local $bytes i32) (local $k i32) (local $b64 i64)
+  ;; 9.629: a negative length is `bad buffer length`; a count over the memory of a module is `out of memory` (before it is multiplied), as is a size `alloc` refuses.
+  local.get $n i64.const 0 i64.lt_s
   if
     str "bad buffer length" call $trap
   end
-  local.get $n local.get $size i64.mul i64.const 7 i64.add i64.const 3 i64.shr_u i64.const 3 i64.shl
+  local.get $n i64.const 268435456 i64.gt_u
+  if
+    str "out of memory" call $trap
+  end
+  local.get $n local.get $size i64.mul i64.const 7 i64.add i64.const 3 i64.shr_u i64.const 3 i64.shl local.tee $b64
   i32.wrap_i64 local.set $bytes
-  local.get $bytes i64.extend_i32_u i64.const 16 i64.add call $alloc_obj local.tee $b
+  local.get $b64 i64.const 16 i64.add call $alloc_obj local.tee $b
   i32.wrap_i64 local.tee $a local.get $n i64.store offset=8
   i32.const 0 local.set $k
   block $done
