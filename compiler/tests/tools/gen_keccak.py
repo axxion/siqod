@@ -67,6 +67,10 @@ def generate():
     a("/// The permutation Keccak-f[1600] on the 25 lanes of `st` (lane x + 5 * y, 64 bits each, in an `Int` with the same bits): a round is written out with the lanes in")
     a("/// locals; the same instructions run in every round whatever the lanes hold (no branch, no index by data; the one index is the round counter).")
     a("pub fn keccak_f(mut st:List[Int]){")
+    a("if st.len()==25 and fastk.sys_on(0)==1{")
+    a("st=fastk.sys_run(1,st,[],[],Bytes.of([]),0)")
+    a("return")
+    a("}")
     for i in range(25):
         a("var a%d=st[%d]" % (i, i))
     a("let rcs=sha3.KECCAK_RC")

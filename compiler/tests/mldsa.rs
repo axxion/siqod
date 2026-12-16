@@ -378,7 +378,7 @@ fn the_taint_check_reports_the_mutants() {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("siq.toml"), "[package]\nname = \"mutant\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"io\", \"fs\", \"env\", \"rand\"]\n").unwrap();
         std::fs::write(dir.join("src/main.sq"), main.as_bytes()).unwrap();
-        let module = format!("use std.sha3\nuse std.rand\nuse std.crypto\n{}", mutate(src.clone()));
+        let module = format!("use std.sha3\nuse std.rand\nuse std.crypto\nuse std.fastk\n{}", mutate(src.clone()));
         std::fs::write(dir.join("src/mldsa.sq"), module).unwrap();
         let args = ct_args(Path::new("src/main.sq"), "mutant.mldsa");
         let o = common::siq_in(&dir, &args.iter().map(|s| s.as_str()).collect::<Vec<_>>());

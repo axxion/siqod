@@ -3,6 +3,7 @@
 // operations are the pure ones (effects trap). Integers are held in 64 bits: a value of a
 // `U64` type above the largest `Int` is `RBig`, its two's complement pattern (see `wide`).
 use std.math
+use pkg.hostcrypto
 use pkg.sir
 use pkg.tyctx
 use pkg.types
@@ -870,14 +871,16 @@ pub tally_on:Bool
 pub tally_base:List[Int]
 pub tally:List[Int]
 pub tally_out:Map[Int,Int]
+// The bulk kernels of `hostcrypto.sq` are switched off (`crypto.use_hardware(false)`): the library's portable code runs instead.
+fast_off:Bool
 }
 pub const COV_SIZE=65536
 pub fn new_interp(funcs:List[sir.Func],cx:tyctx.Cx)->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
 }
 /// An interpreter for running a program: effects go to `host`.
 pub fn new_runner(funcs:List[sir.Func],cx:tyctx.Cx,host:|Str,List[Rv]|->Res[Rv,Str])->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),memo:Map.new(),pure:false,host:host,frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),memo:Map.new(),pure:false,host:host,frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
 }
 const MAX_INT_FUEL=9223372036854775807
 fn pure_blocked(head:Str)->Bool{
@@ -1326,6 +1329,83 @@ DParam(_,_)=>{}
 out.push(site)
 }
 out
+}
+// The words of a list of integers.
+fn fast_ints(v:Rv)->Res[List[Int],Str]{
+var out:List[Int]=[]
+for x in rv_items(v)?{
+out.push(int_arg(x)?)
+}
+ok(out)
+}
+fn fast_list(xs:List[Int])->Rv{
+var out:List[Rv]=List.with_capacity(xs.len())
+for x in xs{
+out.push(Rv.RInt(x))
+}
+Rv.RList(out)
+}
+// `fastk.sys_run(op, a, b, c, d, n)`: the kernels of `std/fastk.sq` (the numbers of the operations are listed there). What the library does not allow (a wrong length) it has checked before it calls.
+fn fast_kernel(op:Int,a:Rv,b:Rv,c:Rv,d:Rv,n:Int)->Res[Rv,Str]{
+if op==1{
+let st=fast_ints(a)?
+if st.len()!=25{
+return err("fastk.sys_run: the Keccak state has {st.len()} lanes, not 25")
+}
+return ok(fast_list(hostcrypto.keccak_f(st)))
+}
+if op==2{
+let key=fast_ints(a)?
+let nonce=fast_ints(b)?
+if key.len()!=32 or nonce.len()!=12 or n<0 or n>4294967295{
+return err("fastk.sys_run: the ChaCha20 key, nonce or counter is out of range")
+}
+return ok(fast_list(hostcrypto.chacha20(key,nonce,n,fast_ints(d)?)))
+}
+if op==3{
+let key=fast_ints(a)?
+if key.len()!=32{
+return err("fastk.sys_run: the Poly1305 key has {key.len()} bytes, not 32")
+}
+return ok(fast_list(hostcrypto.poly1305(key,fast_ints(d)?)))
+}
+if op==4{
+let x=fast_ints(a)?
+let y=fast_ints(b)?
+if x.len()!=16 or y.len()!=16{
+return err("fastk.sys_run: a field element has 16 limbs")
+}
+return ok(fast_list(hostcrypto.fe_mul(x,y)))
+}
+if op==5 or op==6{
+let span=fast_ints(b)?
+let bytes=fast_ints(d)?
+let st=fast_ints(a)?
+if st.len()!=8 or span.len()!=2 or span[0]<0 or span[1]>bytes.len() or(span[1]-span[0])%(if op==5{64}else{128})!=0{
+return err("fastk.sys_run: the hash state or the span of blocks is wrong")
+}
+return ok(fast_list(if op==5{hostcrypto.sha256_blocks(st,bytes,span[0],span[1])}else{hostcrypto.sha512_blocks(st,bytes,span[0],span[1])}))
+}
+if op==7 or op==8{
+let f=fast_ints(a)?
+if n<0 or n+256>f.len(){
+return err("fastk.sys_run: the polynomial is out of the list")
+}
+return ok(fast_list(if op==7{hostcrypto.mldsa_ntt(f,n)}else{hostcrypto.mldsa_inv_ntt(f,n)}))
+}
+if op>=9 and op<=11{
+let x=fast_ints(a)?
+let y=fast_ints(b)?
+let m=fast_ints(c)?
+if m.len()<2 or x.len()!=m.len() or y.len()!=m.len(){
+return err("fastk.sys_run: the limbs of a modular operation do not have the modulus's length")
+}
+if op==9{
+return ok(fast_list(hostcrypto.mont_mul(x,y,m,n)))
+}
+return ok(fast_list(if op==10{hostcrypto.mont_add(x,y,m)}else{hostcrypto.mont_sub(x,y,m)}))
+}
+err("fastk.sys_run: no kernel {op}")
 }
 fn blank_frame(n:Int)->List[Rv]{
 var out:List[Rv]=List.with_capacity(n)
@@ -2147,6 +2227,7 @@ self.contained=0
 self.held=[]
 // A test that failed inside `with fs = ...` left the replacement in place.
 self.fakes=[0,0,0,0,0,0,0]
+self.fast_off=false
 }
 /// `--keep-fs` (9.233): the memory file system of `fs` the last run left, as the value the program holds (the empty list: none): the one still installed
 /// when the run failed inside a `with fs = ...` block, else the outermost one that was left while `keep_on`.
@@ -3399,6 +3480,25 @@ return err("`crypto.use_hardware` changes the state of the running program")
 ok(Rv.RInt(0))
 }
 "crypto.sys_sha256_ni"=>err("the SHA-256 instructions are not available in the interpreter")
+// 9.573: the bulk kernels of `hostcrypto.sq`. `fastk.sys_on(0)` says whether the library may call `fastk.sys_run` (1) or must run its portable code (0: compile-time evaluation, `siq fuzz` and `siq test --coverage`, which count the edges of the library's code, and after
+// `crypto.use_hardware(false)`); 1 switches them off and 2 allows them again (a change of the running program's state: not for compile-time evaluation).
+"fastk.sys_on"=>{
+let mode=int_arg(a[0])?
+if mode==0{
+return ok(Rv.RInt(if self.pure or self.cov_on or self.fast_off{0}else{1}))
+}
+if self.pure{
+return err("`crypto.use_hardware` changes the state of the running program")
+}
+self.fast_off=mode==1
+ok(Rv.RInt(if self.fast_off{0}else{1}))
+}
+"fastk.sys_run"=>{
+if self.pure or self.cov_on or self.fast_off{
+return err("`fastk.sys_run` is not available here: call it only when `fastk.sys_on(0)` is 1")
+}
+fast_kernel(int_arg(a[0])?,a[1],a[2],a[3],a[4],int_arg(a[5])?)
+}
 "crypto.sys_aes_hw"=>{
 // As `sys_sha_hw`: the interpreter has no AES instructions, and a switch is a change of the running program's state.
 if self.pure and int_arg(a[0])?!=0{

@@ -53,6 +53,9 @@ def sha256():
     a("}")
     a("// The SHA-256 state after the 64-byte blocks of `data` from `from` to `to`: the words of a block are read big-endian straight into the arguments of `sha256_compress`; with the CPU's SHA-256 instructions (`sys_sha256_ni`) all the whole blocks are done at once.")
     a("fn sha256_blocks(state:List[Int],data:Bytes,from:Int,to:Int)->List[Int]{")
+    a("if to-from>=64 and from>=0 and to<=data.len() and ((to-from)&63)==0 and fastk.sys_on(0)==1{")
+    a("return fastk.sys_run(5,state,[from,to],[],data,0)")
+    a("}")
     a("var h=state")
     a("var at=from")
     a("if to-from>=64 and from>=0 and to<=data.len() and crypto.sys_sha_hw(0)==1{")
@@ -99,6 +102,9 @@ def sha512():
     a("}")
     a("// The SHA-512 state after the 128-byte blocks of `data` from `from` to `to`; words are 64-bit, held in `Int`s with the same bits.")
     a("fn sha512_blocks(state:List[Int],data:Bytes,from:Int,to:Int)->List[Int]{")
+    a("if to-from>=128 and from>=0 and to<=data.len() and ((to-from)&127)==0 and fastk.sys_on(0)==1{")
+    a("return fastk.sys_run(6,state,[from,to],[],data,0)")
+    a("}")
     a("var h=state")
     a("var at=from")
     a("while at<to{")
@@ -198,6 +204,9 @@ def fe25519():
         a("}")
     a("// The product of two field elements of 16 limbs: modulo 2^255 - 19, in 16 limbs below 2^16 (the limbs of the factors may be a few bits larger or negative).")
     a("fn fe_mul(a:List[Int],b:List[Int])->List[Int]{")
+    a("if a.len()==16 and b.len()==16 and fastk.sys_on(0)==1{")
+    a("return fastk.sys_run(4,a,b,[],Bytes.of([]),0)")
+    a("}")
     for i in range(16):
         a("let a%d=a[%d]" % (i, i))
     for i in range(16):
@@ -208,6 +217,9 @@ def fe25519():
     finish()
     a("// The square of a field element (136 products instead of 256).")
     a("fn fe_sqr(a:List[Int])->List[Int]{")
+    a("if a.len()==16 and fastk.sys_on(0)==1{")
+    a("return fastk.sys_run(4,a,a,[],Bytes.of([]),0)")
+    a("}")
     for i in range(16):
         a("let a%d=a[%d]" % (i, i))
     for i in range(15):

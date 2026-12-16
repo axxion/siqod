@@ -582,7 +582,7 @@ fn the_taint_check_reports_a_branch_on_the_seed() {
     std::fs::write(dir.join("siq.toml"), "[package]\nname = \"mutant\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"io\", \"fs\", \"env\", \"rand\"]\n").unwrap();
     std::fs::write(dir.join("src/main.sq"), main.as_bytes()).unwrap();
     let mldsa = std::fs::read_to_string(common::root().join("compiler/std/mldsa.sq")).unwrap().replace("\r\n", "\n");
-    std::fs::write(dir.join("src/mldsa.sq"), format!("use std.sha3\nuse std.rand\nuse std.crypto\n{mldsa}")).unwrap();
+    std::fs::write(dir.join("src/mldsa.sq"), format!("use std.sha3\nuse std.rand\nuse std.crypto\nuse std.fastk\n{mldsa}")).unwrap();
     let anchor = "let ska=[a[0],a[1],a[2],a[3],6,a[5],0,idx]\n";
     assert_eq!(src.matches(anchor).count(), 1);
     let mutant = src.replace(anchor, "var tw=idx\nif skseed[0]==0{\ntw=idx+1\n}\nlet ska=[a[0],a[1],a[2],a[3],6,a[5],0,tw]\n");
