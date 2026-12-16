@@ -562,3 +562,122 @@ fn the_trap_with_no_exit_byte_halts_for_ever() {
     assert!(err.contains("qemu exit 124"), "the time limit ended it, not a reset: {err}");
     assert!(!err.contains("unreachable"), "{err}");
 }
+
+/// 9.637: a `syscall` entry written in Siqod. `lstar_entry` is `@naked` (no prologue: `swapgs`, the stack of the kernel from the per-processor block, the registers saved, a call of
+/// an ordinary handler by the compiler's convention, `sysretq`); `user_main` is the program of Ring 3, also naked: it reads its own `cs` (the privilege level is 3), asks the kernel to add
+/// 40 and 3 less one through a system call, and exits with the sum. The kernel counts both calls in a word of the block through `x86.gs_read` and `x86.gs_write`, and ends the machine with
+/// the status 42 only if the sum is right and the count is two: QEMU's status is `2 * 42 + 1`. The test makes a GDT in the order `IA32_STAR` derives its selectors from, sets
+/// `EFER.SCE`, `STAR`, `LSTAR`, `SFMASK` and `KERNEL_GS_BASE`, takes the supervisor protections (`CR4.SMEP`, `SMAP`, `CR0.WP`) off, and makes the three pages it needs user pages in the
+/// firmware's page tables (the `U/S` bit at every level of the walk).
+#[test]
+fn a_naked_lstar_entry_serves_a_ring_3_program_under_qemu() {
+    let src = r#"use std.x86
+use std.uefi
+
+// The IA32_LSTAR entry: no prologue, no epilogue. On entry rax is the number, rdi rsi rdx r10 the arguments, rcx the user rip and r11 its flags, and rsp is still the user's.
+@naked
+fn lstar_entry() !ring0 !unsafe !noalloc !nopanic {
+  unsafe {
+    x86.swapgs()
+    asm("mov gs:[0xA0], rsp; mov rsp, gs:[0xA8]")
+    asm("push rcx; push r11")
+    asm("mov r8, r10; mov rcx, rdx; mov rdx, rsi; mov rsi, rdi; mov rdi, rax")
+    asm("call on_syscall")
+    asm("pop r11; pop rcx; mov rsp, gs:[0xA0]")
+    x86.swapgs()
+    asm("sysretq")
+  }
+}
+
+fn on_syscall(num: U64, a0: U64, a1: U64, a2: U64, a3: U64) -> U64 !ring0 !unsafe !noalloc !nopanic {
+  unsafe {
+    let n = x86.gs_read(0xB0).wrap_add(1)
+    x86.gs_write(0xB0, n)
+    if num == 7 {
+      return a0.wrap_add(a1).wrap_sub(1)
+    }
+    if num == 0 {
+      if a0 == 42 and n == 2 {
+        x86.out8(0xF4, 42)
+      }
+      x86.out8(0xF4, 1)
+    }
+    0
+  }
+}
+
+// The program of Ring 3: asks the processor for its own privilege level, adds through the kernel, exits with the sum.
+@naked
+fn user_main() !ring0 !unsafe !noalloc !nopanic {
+  unsafe {
+    asm("mov rax, cs; and rax, 3; mov rsi, rax; mov rdi, 40; mov rax, 7; syscall")
+    asm("mov rdi, rax; mov rax, 0; syscall; ud2")
+  }
+}
+
+fn make_user(addr: U64) !ring0 !unsafe {
+  unsafe {
+    var table = x86.read_cr3() & 0x000FFFFFFFFFF000
+    var shift = 39
+    while shift >= 12 {
+      let e: Ptr[U64] = Ptr.from_addr(table + ((addr >> shift) & 511) * 8)
+      let v = e.read()
+      e.write(v | 4)
+      if (v & 1) == 0 or (shift > 12 and (v & 128) != 0) {
+        break
+      }
+      table = v & 0x000FFFFFFFFFF000
+      shift -= 9
+    }
+    x86.invlpg(addr)
+  }
+}
+
+fn main() !ring0 !unsafe {
+  unsafe {
+    uefi.disable_stack_check()
+    x86.cli()
+    // No supervisor-mode protection against the user pages: the test makes pages of the image user pages.
+    x86.write_cr4(x86.read_cr4() & ~(3 << 20))
+    x86.write_cr0(x86.read_cr0() & ~(1 << 16))
+    let user_code = x86.fn_addr(user_main)
+    make_user(user_code)
+    make_user(user_code + 4096)
+    let stack_mem: Ptr[U8] = Ptr.alloc(16384)
+    let stack_top = (stack_mem.addr() + 12288) & ~4095
+    make_user(stack_top - 4096)
+    let kstack: Ptr[U8] = Ptr.alloc(65536)
+    let kstack_top = (kstack.addr() + 65536) & ~15
+    let block: Ptr[U64] = Ptr.alloc(64)
+    for k in 0..64 {
+      block.offset(k).write(0)
+    }
+    block.offset(0xA8 / 8).write(kstack_top)
+    // GDT: null, kernel code, kernel data, a user slot, user data, user code (the order sysret derives its selectors from)
+    let gdt: Ptr[U64] = Ptr.alloc(8)
+    gdt.write(0)
+    gdt.offset(1).write(0x00AF9A000000FFFF)
+    gdt.offset(2).write(0x00CF92000000FFFF)
+    gdt.offset(3).write(0x00CFF2000000FFFF)
+    gdt.offset(4).write(0x00CFF2000000FFFF)
+    gdt.offset(5).write(0x00AFFA000000FFFF)
+    x86.lgdt(gdt.addr(), 47)
+    x86.reload_cs(0x08)
+    x86.load_ds(0x10)
+    x86.load_es(0x10)
+    x86.load_ss(0x10)
+    x86.wrmsr(0xC0000080, x86.rdmsr(0xC0000080) | 1)
+    x86.wrmsr(0xC0000081, (0x18 << 48) | (0x08 << 32))
+    x86.wrmsr(0xC0000082, x86.fn_addr(lstar_entry))
+    x86.wrmsr(0xC0000084, 0x40700)
+    x86.wrmsr(0xC0000101, 0)
+    x86.wrmsr(0xC0000102, block.addr())
+    io.print("entering ring 3")
+    x86.enter_user(user_code, stack_top, 0x002, 0x2B, 0x23)
+  }
+}
+"#;
+    let Some((text, status)) = run_image("lstar", src) else { return };
+    assert_eq!(status, 85, "isa-debug-exit: 2 * 42 + 1 (the sum came back through sysretq and the second call saw the count): {text}");
+    assert!(text.contains("entering ring 3\n"), "{text}");
+}

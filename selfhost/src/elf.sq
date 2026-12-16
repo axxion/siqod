@@ -209,6 +209,97 @@ bytes.resize(mut o,code_off)
 bytes.put_all(mut o,image)
 ok(o)
 }
+/// The address a `--target x86_64-none` image is linked at (9.638): `0x400000`, in the user half; `siq build --base` moves it (`rebase`: the code is relative to itself).
+pub const USER_BASE=4194304
+/// The highest address of the user half of x86-64 (48-bit canonical addresses): no segment of an image reaches it.
+pub const USER_LIMIT=140737488355328
+/// `link_for` for a program that a loader of an operating system maps into Ring 3 (`--target x86_64-none`): ET_EXEC at `USER_BASE`, two `PT_LOAD` that do not overlap and
+/// are never writable and executable at once: the headers, the code and the strings (read, execute: file offset 0 at the base, so address and offset agree modulo a page),
+/// and the zero-filled state and arena (read, write: `memsz` and no bytes in the file), and a `PT_GNU_STACK` (read, write: the program's stack is not executable). The entry is
+/// `_start`. Every reference of the code is relative to itself, so the image is the same at any base.
+pub fn link_user(code:List[Int],entry:Int,relocs:List[x64.Reloc],data_size:Int)->Res[List[Int],Str]{
+let code_off=bytes.next_multiple(HEADER+3*PHDR,16)
+let total=code_off+code.len()
+let data_off=bytes.next_multiple(total,4096)
+var image=code
+for r in relocs{
+let good=r.sym>=x64.DATA_SYM and r.sym-x64.DATA_SYM<data_room(data_size)and r.kind==x64.REL32
+if not good{
+return err("unsupported relocation to symbol {r.sym}")
+}
+let target=data_off+(r.sym-x64.DATA_SYM)
+let p=code_off+r.offset
+let v=target+r.addend-p
+if not bytes.fits_i32(v){
+return err("relocation out of range")
+}
+bytes.patch32(mut image,r.offset,v)
+}
+if USER_BASE+data_off+data_room(data_size)>=USER_LIMIT{
+return err("the image does not fit in the user half")
+}
+var o:List[Int]=[]
+elf_ident(mut o)
+// ET_EXEC
+bytes.put16(mut o,2)
+bytes.put16(mut o,62)
+bytes.put32(mut o,1)
+bytes.put64(mut o,USER_BASE+code_off+entry)
+bytes.put64(mut o,HEADER)
+bytes.put64(mut o,0)
+bytes.put32(mut o,0)
+bytes.put16(mut o,HEADER)
+bytes.put16(mut o,PHDR)
+bytes.put16(mut o,3)
+bytes.put16(mut o,64)
+bytes.put16(mut o,0)
+bytes.put16(mut o,0)
+phdr(mut o,1,5,USER_BASE,total,total,4096)
+phdr(mut o,1,6,USER_BASE+data_off,0,data_room(data_size),4096)
+phdr(mut o,1685382481,6,0,0,0,16)
+bytes.resize(mut o,code_off)
+bytes.put_all(mut o,image)
+ok(o)
+}
+fn get64(o:List[Int],at:Int)->Int{
+var v=0
+for k in 0..8{
+v=v|(o[at+k]<<(8*k))
+}
+v
+}
+fn set64(mut o:List[Int],at:Int,v:Int){
+for k in 0..8{
+o[at+k]=(v>>(8*k))&255
+}
+}
+/// `image` (of `link_user`) linked at `base` instead of `USER_BASE`: the entry and the addresses of the two `PT_LOAD` move by the difference. `base` is a multiple of 4096, at
+/// least 4096 (a segment at 0 is no address a loader maps) and, with the image, in the user half.
+pub fn rebase(image:List[Int],base:Int)->Res[List[Int],Str]{
+let size=user_extent(image)
+var img=image
+if base<4096 or base%4096!=0{
+return err("`--base` is a multiple of 4096 and at least 4096, not {base}")
+}
+if base+size>=USER_LIMIT{
+return err("`--base {base}` leaves no room for the image below the user half (0x7FFFFFFFFFFF)")
+}
+let delta=base-USER_BASE
+set64(mut img,24,get64(img,24)+delta)
+for k in 0..3{
+let at=HEADER+PHDR*k
+if img[at]==1{
+set64(mut img,at+16,get64(img,at+16)+delta)
+set64(mut img,at+24,get64(img,at+24)+delta)
+}
+}
+ok(img)
+}
+/// The highest address an image of `link_user` reaches, from its first byte (the end of the zero-filled segment).
+pub fn user_extent(image:List[Int])->Int{
+let at=HEADER+PHDR
+get64(image,at+16)+get64(image,at+40)-get64(image,HEADER+16)
+}
 /// `e_machine` of RISC-V.
 const EM_RISCV=243
 /// The instruction word `w` at address `p` with the RISC-V relocation (`RV_HI20`: the `auipc`; `RV_LO12_I` and

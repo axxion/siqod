@@ -4214,6 +4214,19 @@ pub const UART=268435456
 pub const FINISHER=1048576
 /// The console of a program with a UART: `console_write` takes this instead of the console's data offset.
 pub const CONSOLE_UART=-2
+/// The console of a user-mode program (`--target x86_64-none`, 9.638): every sink number at or below this one is `CONSOLE_USER - label`, `label` being the routine
+/// `user_puts` that writes a text with the system call `NONE_SYS_WRITE`.
+pub const CONSOLE_USER=-10000000
+/// The system calls of a `--target x86_64-none` program (9.638), the one table the compiler has: the numbers are the ones of `os/libs/kernel_core/src/syscall.sq`
+/// (`SYS_EXIT`, `SYS_YIELD`, `SYS_WRITE`), and `compiler/tests/x86_none.rs` reads that file and compares. The convention is that of `syscall` on x86-64: the number in
+/// `rax`, the arguments in `rdi`, `rsi`, `rdx`, `r10`, the result in `rax`; the processor clobbers `rcx` and `r11`, and the program relies on `rbx`, `rbp` and
+/// `r12` to `r15` being kept. `WRITE(buf, len)` takes 1 to `NONE_WRITE_MAX` bytes (the kernel refuses 0 and more), `EXIT(status)` does not return.
+pub const NONE_SYS_EXIT=0
+pub const NONE_SYS_YIELD=1
+pub const NONE_SYS_WRITE=10
+pub const NONE_WRITE_MAX=256
+/// The arena of a `--target x86_64-none` program when `main` has no `@arena(bytes)`: the loader maps the bytes of the program's `.bss` as zero pages.
+pub const NONE_ARENA=1048576
 /// The console of a UEFI application (`--target uefi-x86_64`): every sink number at or below this one is `CONSOLE_UEFI - (2 * label + e)`,
 /// where `label` is the routine `uefi_puts` and `e` is 1 for standard error (`EFI_SYSTEM_TABLE.StdErr`), 0 for `ConOut`.
 pub const CONSOLE_UEFI=-1000
@@ -4252,6 +4265,12 @@ pub const UEFI_STACK_BUDGET=65536
 // Append the bytes of the string object at `ptr` to the console at data offset `console` (its length,
 // then the bytes; what does not fit is dropped). Keeps rbx, rbp and r12-r15.
 fn console_write(mut a:x64.Asm,console:Int,ptr:Int){
+if console<=CONSOLE_USER{
+// A user-mode program: the routine `user_puts` (its label is in the sink's number).
+a.mov_rr(B64,RDI,ptr)
+a.call(CONSOLE_USER-console)
+return
+}
 if console<=CONSOLE_UEFI{
 // UEFI: the routine `uefi_puts` (its label and the protocol of the system table are in the sink's number).
 let code=CONSOLE_UEFI-console
@@ -4303,10 +4322,10 @@ a.bind(done)
 /// The runtime of the `freestanding` target, as `runtime::emit_freestanding`: the entry is a function
 /// returning the status (0, or 101 after a trap) and the console's address; output goes to the
 /// console, memory comes from the arena. Returns the entry label.
-pub fn emit_freestanding(mut a:x64.Asm,main:Int,rt:Runtime,mut strings:Strings,opts:RuntimeOptions,console:Int,arena:Int,start:Int,stack_top:Int,handlers:List[(Int,Int)],arena_bytes:Int,uefi:Int)->Int{
+pub fn emit_freestanding(mut a:x64.Asm,main:Int,rt:Runtime,mut strings:Strings,opts:RuntimeOptions,console:Int,arena:Int,start:Int,stack_top:Int,handlers:List[(Int,Int)],arena_bytes:Int,uefi:Int,user:Bool)->Int{
 let rv=a.rv
 let puts=a.new_label()
-let sink=if rv{CONSOLE_UART}else if uefi>=0{CONSOLE_UEFI-2*puts}else{console}
+let sink=if rv{CONSOLE_UART}else if user{CONSOLE_USER-puts}else if uefi>=0{CONSOLE_UEFI-2*puts}else{console}
 let sink_err=if uefi>=0{CONSOLE_UEFI-2*puts-1}else{sink}
 let newline=str_label(mut a,mut strings,"\n")
 let prefix=str_label(mut a,mut strings,"error: ")
@@ -4357,6 +4376,12 @@ a.store(B64,x64.mem_data(D_UEFI_STACK),RAX)
 a.mov_ri(RAX,UEFI_STACK_BUDGET)
 a.store(B64,x64.mem_data(uefi+UW_BUDGET),RAX)
 }else{
+if user{
+// A user-mode program is started, not called: the kernel gives it a stack with no return address on it, so the entry makes one (rsp is then 8 mod 16, as after a call).
+a.alu_ri(x64.ALU_AND,B64,RSP,-16)
+a.mov_ri(RAX,0)
+a.push(RAX)
+}
 for r in saved{
 a.push(r)
 }
@@ -4416,12 +4441,21 @@ a.word(0x10500073)
 a.jmp(halt)
 }else if uefi>=0{
 a.ret()
+}else if user{
+// The status leaves with `SYS_EXIT`; it does not return.
+a.mov_rr(B64,RDI,RAX)
+a.mov_ri(RAX,NONE_SYS_EXIT)
+a.syscall()
+a.emit_bytes([15,11])
 }else{
 a.lea(RDX,x64.mem_data(console))
 a.ret()
 }
 if uefi>=0{
 emit_uefi_puts(mut a,puts,uefi)
+}
+if user{
+emit_user_puts(mut a,puts)
 }
 // print(rdi: Str) and eprint: both go to the console (on UEFI, eprint to `StdErr`).
 a.align(16,0xCC)
@@ -4449,7 +4483,7 @@ a.align(16,0xCC)
 a.bind(rt.write)
 a.push(RBX)
 a.mov_rr(B64,RBX,RDI)
-console_write(mut a,if uefi>=0{sink}else{console},RBX)
+console_write(mut a,if uefi>=0 or user{sink}else{console},RBX)
 a.pop(RBX)
 a.ret()
 // exit(rdi: status): the entry returns the status.
@@ -4633,6 +4667,40 @@ a.bind(free_large)
 bump_live(mut a,-1)
 a.ret()
 entry
+}
+/// `user_puts(rdi: string object)` of a `--target x86_64-none` program (9.638): the bytes of the text, at most `NONE_WRITE_MAX` at a time, with `SYS_WRITE(buf, len)`; an empty
+/// text makes no call (the kernel refuses a length of 0). It keeps rbx, rbp and r12 to r15 and changes rdi, rsi, rdx, rcx, r8, rax and r11: what `console_write` may change.
+fn emit_user_puts(mut a:x64.Asm,puts:Int){
+let top=a.new_label()
+let ok=a.new_label()
+let done=a.new_label()
+a.align(16,0xCC)
+a.bind(puts)
+a.push(RBX)
+a.push(R12)
+a.push(R13)
+a.load(B64,RBX,x64.mem_base(RDI,8))
+a.lea(R12,x64.mem_base(RDI,16))
+a.bind(top)
+a.test_rr(B64,RBX,RBX)
+a.jcc(x64.CC_E,done)
+a.mov_rr(B64,R13,RBX)
+a.alu_ri(x64.ALU_CMP,B64,R13,NONE_WRITE_MAX)
+a.jcc(x64.CC_BE,ok)
+a.mov_ri(R13,NONE_WRITE_MAX)
+a.bind(ok)
+a.mov_rr(B64,RDI,R12)
+a.mov_rr(B64,RSI,R13)
+a.mov_ri(RAX,NONE_SYS_WRITE)
+a.syscall()
+a.alu_rr(x64.ALU_ADD,B64,R12,R13)
+a.alu_rr(x64.ALU_SUB,B64,RBX,R13)
+a.jmp(top)
+a.bind(done)
+a.pop(R13)
+a.pop(R12)
+a.pop(RBX)
+a.ret()
 }
 /// The registers a UEFI application must hand back as it found them (Microsoft x64: rbx, rbp, rdi, rsi, r12 to r15, besides xmm6 to xmm15).
 fn uefi_saved()->List[Int]{

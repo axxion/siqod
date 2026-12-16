@@ -7,6 +7,7 @@ use pkg.diag
 use pkg.consteval
 use pkg.exhaust
 use pkg.lexer
+use pkg.nakedasm
 use pkg.parser
 use pkg.resolver
 use pkg.stdlink
@@ -2610,6 +2611,7 @@ _=>{}
 let t=self.call(e,callee,args)
 self.check_ptr_of(callee,args)
 self.check_handler_addr(callee,args)
+self.check_naked_call(callee)
 match callee.kind{
 Ident(n)=>{
 if n=="print"and args.len()==1{
@@ -7670,6 +7672,7 @@ let a=args[0].expr
 var named=false
 let at=self.member_at(a)
 if at>=0{
+self.cx.naked_ok.push(at)
 match self.uses.get(at){
 some(Item(j))=>{
 let it=self.cx.items[j]
@@ -7728,10 +7731,233 @@ _=>why="its argument is not the name of a function"
 _=>why="its argument is not the name of a function"
 }
 }
+if why==""and m>=0{
+self.cx.naked_ok.push(m)
+}
 if why!=""{
 var d=diag.error("E0532",a.span.lo,a.span.hi,"`x86.fn_addr` takes the name of a function with no generics and no parameters: {why}")
 d.note("`x86.fn_addr(f)` is the address of the entry of `f` (for `enter_user`, a gate or a model-specific register); give the function its work with memory it finds itself")
 self.cx.findings.push(d)
+}
+}
+// `@naked` (9.637): the function has no prologue and no epilogue, so its body is the whole code the processor runs at its address. The checker holds it to what
+// the code generator can write with no frame: no parameters, no result, `!ring0 !unsafe !noalloc !nopanic`, and a body of `asm("...")` texts with no operand
+// and of the instructions of `std.x86` that take none (`E0533`); the text itself is read by `nakedasm.sq` and must end by leaving the function (`E0534`); a
+// naked function is never called (`E0535`), its address is taken with `x86.fn_addr`.
+fn naked_misplaced(mut self,item:ast.Item,what:Str){
+for a in item.attrs{
+if a.name.name=="naked"{
+var d=diag.error("E0533",a.span.lo,a.span.hi,"`@naked` is for a function declared at the top of a file, not {what}")
+d.fix(a.span.lo,a.span.hi,"")
+self.cx.findings.push(d)
+}
+}
+}
+// The instructions of `std.x86` a naked function may call: the ones that take nothing and use no register.
+fn naked_calls(self)->List[Str]{
+["swapgs","sti","cli","hlt","pause","wbinvd","ud2"]
+}
+// The elements of a naked body in order: (0 asm text or 1 `x86.NAME`, the text, the span); what is not one goes to `bad` with its span.
+fn naked_walk(self,b:ast.Block,mut out:List[(Int,Str,ast.Span)],mut bad:List[(Str,ast.Span)]){
+for s in b.stmts{
+match s.kind{
+ExprStmt(e)=>{
+match e.kind{
+Unsafe(inner)=>self.naked_walk(inner,mut out,mut bad)
+Call{callee,args}=>{
+match callee.kind{
+Ident(n)=>{
+if n=="asm"and args.len()==1{
+match args[0].expr.kind{
+StrLit(parts)=>{
+var text=""
+var holes=false
+for p in parts{
+match p{
+PartText(t)=>text="{text}{t}"
+PartExpr(_)=>holes=true
+}
+}
+if holes{
+bad.push(("an operand `\{x}` of `asm`: no register is allocated for a function with no frame, write the register in the text",e.span))
+}else{
+out.push((0,text,e.span))
+}
+}
+_=>bad.push(("`asm` takes a string literal",e.span))
+}
+}else{
+bad.push(("a call of `{n}`: the body is `asm(\"...\")` texts and the instructions of `std.x86` with no operand",e.span))
+}
+}
+Field{base,name}=>{
+var ok=false
+match base.kind{
+Ident(m)=>ok=m=="x86"and self.naked_calls().contains(name.name)and args.is_empty()
+_=>{}
+}
+if ok{
+out.push((1,name.name,e.span))
+}else{
+bad.push(("a call that is not `asm(\"...\")` or an instruction of `std.x86` with no operand (`x86.swapgs()`, `x86.ud2()` ...)",e.span))
+}
+}
+_=>bad.push(("a call that is not `asm(\"...\")`",e.span))
+}
+}
+_=>bad.push(("an expression that is not `asm(\"...\")` or an instruction of `std.x86`",e.span))
+}
+}
+_=>bad.push(("a statement that is not `asm(\"...\")`: a `let`, an assignment or an `assert` would need registers or a frame",s.span))
+}
+}
+}
+fn check_naked(mut self,item:ast.Item,f:ast.FnDecl){
+let name=f.name.name
+match f.body{
+some(b)=>self.cx.naked_spans.push((b.span.lo,b.span.hi))
+none=>{}
+}
+var why=""
+if not f.generics.is_empty(){
+why="it is generic: there is no one function to enter"
+}else if not f.params.is_empty(){
+why="it takes parameters: nothing passes them to code the processor enters; read the registers in its `asm` text"
+}else if f.ret.is_some(){
+why="it has a result type: nothing returns from it to a caller; end it with `sysretq`, `iretq`, `ret` or a `jmp`"
+}else if item.attrs.any(|a|a.name.name=="interrupt"or a.name.name=="inline"or a.name.name=="export"){
+why="it is also `@interrupt`, `@inline` or `@export`: each of them wants a frame or a caller of its own"
+}else if f.body.is_none(){
+why="it has no body"
+}
+if why!=""{
+self.cx.findings.push(diag.error("E0533",f.name.span.lo,f.name.span.hi,"`{name}` is `@naked` and {why}"))
+return
+}
+var missing=""
+for e in ["ring0","unsafe","noalloc","nopanic"]{
+if not f.effects.any(|x|x.name==e){
+missing="{missing} !{e}"
+}
+}
+if missing!=""{
+self.cx.findings.push(diag.fixed("E0533",f.name.span.lo,f.name.span.hi,"`{name}` is `@naked` and does not declare{missing}: a package must be granted `ring0` for the instructions it writes, and the code has no frame to allocate or trap from",f.sig_end,f.sig_end,missing))
+}
+var elems:List[(Int,Str,ast.Span)]=[]
+var bad:List[(Str,ast.Span)]=[]
+match f.body{
+some(b)=>self.naked_walk(b,mut elems,mut bad)
+none=>{}
+}
+for b in bad{
+self.cx.findings.push(diag.error("E0533",b.1.lo,b.1.hi,"the body of the `@naked` function `{name}` holds {b.0}"))
+}
+if not bad.is_empty(){
+return
+}
+if elems.is_empty(){
+self.cx.findings.push(diag.error("E0533",f.name.span.lo,f.name.span.hi,"the body of the `@naked` function `{name}` is empty: it is the whole code, and must end by leaving the function"))
+return
+}
+var last_leaves=false
+for k in 0..elems.len(){
+let e=elems[k]
+if e.0==1{
+last_leaves=e.1=="ud2"
+continue
+}
+match nakedasm.parse(e.1){
+ok(ins)=>{
+last_leaves=nakedasm.ends_with_leave(ins)
+for t in nakedasm.targets(ins){
+let why=self.naked_target_problem(t)
+if why!=""{
+self.cx.findings.push(diag.error("E0534",e.2.lo,e.2.hi,"`{t}` cannot be called or jumped to from `{name}`: {why}"))
+}
+}
+}
+err(msg)=>{
+self.cx.findings.push(diag.error("E0534",e.2.lo,e.2.hi,"{msg}"))
+last_leaves=true
+}
+}
+}
+if not last_leaves{
+let e=elems[elems.len()-1]
+self.cx.findings.push(diag.error("E0534",e.2.lo,e.2.hi,"the last instruction of the `@naked` function `{name}` does not leave it (`sysretq`, `iretq`, `retfq`, `ret`, `jmp`, `ud2`): the processor would run on into the next function"))
+}
+}
+// What is wrong with `call NAME` / `jmp NAME` in a naked body, or "": NAME is a function of the program that takes up to six words (integers, `Bool`, `Char`, `Ptr`)
+// and gives one or nothing, so that the compiler's convention (rdi rsi rdx rcx r8 r9, rax) is the one the text follows.
+fn naked_target_problem(self,t:Str)->Str{
+match self.cx.fns.get(t){
+some(sig)=>{
+if not sig.generics.is_empty()or sig.is_extern or sig.self_mode.is_some(){
+return "it is generic, foreign or a method"
+}
+if sig.params.len()>6{
+return "it takes more than six parameters (the seventh would be on the stack)"
+}
+for p in sig.params{
+if not self.naked_word(p.ty){
+return "a parameter is not a word (an integer, `Bool`, `Char` or `Ptr`): any other type is passed by the compiler's own layout"
+}
+}
+if not(sig.ret==types.Ty.TUnit or self.naked_word(sig.ret)){
+return "its result is not a word or nothing"
+}
+""
+}
+none=>"no function of that name is declared"
+}
+}
+fn naked_word(self,t:types.Ty)->Bool{
+match t{
+TInt(_)=>true
+TBool=>true
+TChar=>true
+TBuiltin(b,_)=>b==types.BuiltinTy.Ptr
+_=>false
+}
+}
+// A call of a `@naked` function (`E0535`): nothing returns from it, and the optimizer would inline it.
+fn check_naked_call(mut self,callee:ast.Expr){
+let at=self.member_at(callee)
+if at<0{
+return
+}
+match self.uses.get(at){
+some(Item(j))=>{
+let it=self.cx.items[j]
+if it.attrs.any(|a|a.name.name=="naked"){
+var n=""
+match it.kind{
+Fn(d)=>n=d.name.name
+_=>{}
+}
+self.cx.naked_ok.push(at)
+self.cx.findings.push(diag.error("E0535",callee.span.lo,callee.span.hi,"`{n}` is `@naked`: it has no frame and no return convention, so it is not called; take its address with `x86.fn_addr({n})`"))
+}
+}
+_=>{}
+}
+}
+// Every other place a `@naked` function's name stands (`let f = entry`, a field of a struct, an argument): a value that could be called, which nothing can do (`E0535`). The
+// name is allowed as the argument of `x86.fn_addr` only.
+fn check_naked_uses(mut self){
+for lo in self.uses.keys(){
+match self.uses.get(lo){
+some(Item(j))=>{
+let it=self.cx.items[j]
+if it.attrs.any(|a|a.name.name=="naked")and not self.cx.naked_ok.contains(lo){
+match it.kind{
+Fn(d)=>self.cx.findings.push(diag.error("E0535",lo,lo+d.name.name.byte_len(),"`{d.name.name}` is `@naked`: its name stands only as the argument of `x86.fn_addr`, not as a value that could be called"))
+_=>{}
+}
+}
+}
+_=>{}
+}
 }
 }
 // An `@interrupt` function is called by the processor, when an interrupt may have stopped the code that holds the allocator and that cannot be
@@ -7983,6 +8209,14 @@ self.origin=item.origin
 self.pkg=ast.item_pkg(item)
 self.cx.cur=item.origin
 match item.kind{
+Fn(_)=>{}
+_=>{
+if item.attrs.any(|a|a.name.name=="naked"){
+self.naked_misplaced(item,"a type, a constant, an impl or a test")
+}
+}
+}
+match item.kind{
 Fn(f)=>{
 match self.cx.fns.get(f.name.name){
 some(sig)=>{
@@ -7992,6 +8226,9 @@ self.check_export(item,f,sig)
 }
 if item.attrs.any(|a|a.name.name=="interrupt"){
 self.check_interrupt(item,f)
+}
+if item.attrs.any(|a|a.name.name=="naked"){
+self.check_naked(item,f)
 }
 self.check_fn(f,sig,self.no_env(),none,Map.new())
 self.commit(snap,item.span)
@@ -8067,6 +8304,7 @@ self.commit(snap,item.span)
 _=>{}
 }
 }
+self.check_naked_uses()
 }
 fn check_impl(mut self,idx:Int,im:ast.ImplDecl){
 var impl_bounds:Map[Str,List[Str]]=Map.new()
@@ -8089,6 +8327,9 @@ self.consts_in_scope.push(g.name.name)
 for it in im.items{
 match it.kind{
 Fn(f)=>{
+if it.attrs.any(|a|a.name.name=="naked"){
+self.naked_misplaced(it,"a method")
+}
 let snap=self.snapshot()
 let sig=self.cx.fn_sig(f,env,it.vis!=ast.Vis.Private,false)
 self.check_fn(f,sig,env,some(self_ty),impl_bounds)

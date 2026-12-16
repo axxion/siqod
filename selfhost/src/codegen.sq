@@ -7,6 +7,7 @@
 // `runtime.sq`. Library builtins (printing, strings, lists, conversions, raw memory), system calls
 // (`sys.sq`), what the scheduler of `std.task` needs and foreign calls are compiled here too, for Linux.
 use pkg.asmtext
+use pkg.nakedasm
 use pkg.sir
 use pkg.timing
 use pkg.tyctx
@@ -761,7 +762,11 @@ return some("`{inst_name(i)}` is not supported natively yet")
 }
 }
 IAsm(text,xs)=>{
-if asmtext.parse(text,xs.len()).is_err(){
+if text.starts_with(nakedasm.MARK){
+if nakedasm.parse(text.byte_slice(nakedasm.MARK.byte_len(),text.byte_len())).is_err(){
+return some("the `asm` text of a `@naked` function is not one the compiler can write")
+}
+}else if asmtext.parse(text,xs.len()).is_err(){
 return some("`{inst_name(i)}` is not supported natively yet")
 }
 }
@@ -6042,7 +6047,7 @@ errs.push("error[E0529]: `{name}`: the handler of the {x86_vector_name(v)} takes
 errs
 }
 /// The arena of a `freestanding` program in bytes: what `@arena(bytes)` on `main` says, else the target's.
-fn arena_of(funcs:List[sir.Func],rv:Bool,uefi:Bool)->Int{
+fn arena_of(funcs:List[sir.Func],rv:Bool,uefi:Bool,user:Bool)->Int{
 // `main` may have become the function that runs its frame (a `main` that suspends): look at every function.
 for f in funcs{
 for m in f.marks{
@@ -6052,7 +6057,7 @@ return m.1
 }
 }
 }
-if rv{runtime.RV_ARENA}else if uefi{runtime.UEFI_ARENA}else{runtime.ARENA}
+if rv{runtime.RV_ARENA}else if uefi{runtime.UEFI_ARENA}else if user{runtime.NONE_ARENA}else{runtime.ARENA}
 }
 fn reachable_from(funcs:List[sir.Func],roots:List[Int])->List[Int]{
 var seen:List[Bool]=[]
@@ -6073,6 +6078,11 @@ DInst(inst)=>{
 match inst{
 ICall(g,_)=>stack.push(g)
 IClosure(g,_)=>stack.push(g)
+IAsm(text,_)=>{
+for t in nakedasm.bound_targets(text){
+stack.push(t)
+}
+}
 IBuiltin(n,_)=>{
 if n.starts_with("closure_is:"){
 stack.push(n.split(":")[1].int())
@@ -9887,6 +9897,19 @@ self.x86_unit(v)
 self.a.ring0(op)
 self.x86_unit(v)
 }
+"gs_read"=>{
+// `mov rax, gs:[rax]` (65 48 8B 00): the word at an offset from the `gs` base, for the per-processor block that `swapgs` or `wrgsbase` set.
+self.into(RAX,args[0])
+self.a.gs_load_base(RAX,RAX)
+self.store(v,RAX)
+}
+"gs_write"=>{
+// `mov gs:[rax], rcx` (65 48 89 08).
+self.into(RAX,args[0])
+self.into(RCX,args[1])
+self.a.gs_store_base(RAX,RCX)
+self.x86_unit(v)
+}
 "rdfsbase"|"rdgsbase"=>{
 self.a.seg_base_op(if op=="rdfsbase"{0}else{1},RAX)
 self.store(v,RAX)
@@ -9972,6 +9995,44 @@ match n{
 "ds"=>3
 "fs"=>4
 _=>5
+}
+}
+// A `@naked` function (9.637): the instructions of its `asm` texts and of the `std.x86` calls with no operand, in order, and nothing else: no prologue, no saved register, no
+// frame, no epilogue. The checker has seen that the body is such a list that ends by leaving the function; a value of any other kind here is a bug of the compiler.
+fn emit_naked(mut self,f:sir.Func){
+self.tr_funcs.push((f.name,0,0,0))
+self.tr_frames.push((self.a.pos(),[]))
+for blk in f.blocks{
+for x in blk.insts{
+match f.values[x].def{
+DInst(IAsm(text,_))=>{
+if not text.starts_with(nakedasm.MARK){
+self.rc_errs.push("internal error: `{f.name}` is `@naked` and holds the inline `asm` of an ordinary function")
+continue
+}
+match nakedasm.parse(text.byte_slice(nakedasm.MARK.byte_len(),text.byte_len())){
+ok(ins)=>{
+match nakedasm.emit(mut self.a,ins,self.labels){
+ok(_)=>{}
+err(e)=>self.rc_errs.push("error[E0534]: `{f.name}`: {e}")
+}
+}
+err(e)=>self.rc_errs.push("error[E0534]: `{f.name}`: {e}")
+}
+}
+DInst(IBuiltin(n,_))=>{
+if n=="x86.ud2"{
+self.a.emit_bytes([15,11])
+}else if n.starts_with("x86."){
+self.a.ring0(n.byte_slice(4,n.byte_len()))
+}else{
+self.rc_errs.push("internal error: `{f.name}` is `@naked` and holds `{n}`")
+}
+}
+DInst(IConst(_))=>{}
+_=>self.rc_errs.push("internal error: `{f.name}` is `@naked` and holds an instruction that needs a register")
+}
+}
 }
 }
 // The entry of an `@interrupt(vector)` function `fid` of an x86-64 image (9.581). The processor has pushed `ss rsp rflags cs rip` (and an error code for the vectors
@@ -11912,13 +11973,17 @@ fn uefi_only()->Str{
 /// A UEFI application for x86-64 (`--target uefi-x86_64`): a PE32+ image of subsystem 10 (`pe.link_efi`) whose entry is `efi_main(image_handle, system_table)` in the
 /// Microsoft x64 convention, output through `ConOut`, memory from a static arena (`runtime.emit_freestanding` with the UEFI words).
 pub const TARGET_UEFI_X86_64=12
+/// A program for Ring 3 of an operating system of its own (`--target x86_64-none`, 9.638): a static ELF64 image (`ET_EXEC`, two `PT_LOAD`: code and strings read and execute,
+/// the zero-filled `.bss` read and write) at a base address the loader chooses (`--base`), entered at `_start` with a stack and no return address. Output (`io.print`, `io.eprint`,
+/// `io.write`) is the system call `SYS_WRITE`, `proc.exit` and the end of `main` are `SYS_EXIT`, memory is an arena in the `.bss` (`runtime.NONE_ARENA`, `@arena(bytes)`).
+pub const TARGET_X86_64_NONE=13
 /// Whether `target` is a program without an operating system.
 /// Whether the idle threads of a program for `target` sleep on the wake count (`task.sys_wait`: `WaitOnAddress`, a futex, `__ulock_wait`).
 pub fn waits_for_wake(target:Int)->Bool{
 target==TARGET_WINDOWS or target==TARGET_MACOS or target==TARGET_LINUX or target==TARGET_LINUX_ARM64 or target==TARGET_LINUX_RISCV64
 }
 pub fn is_freestanding(target:Int)->Bool{
-target==TARGET_FREESTANDING or target==TARGET_FREESTANDING_RISCV64 or target==TARGET_UEFI_X86_64
+target==TARGET_FREESTANDING or target==TARGET_FREESTANDING_RISCV64 or target==TARGET_UEFI_X86_64 or target==TARGET_X86_64_NONE
 }
 /// Where the data of an Android app's runtime (`runtime.ANDROID_DATA` bytes) starts after `base` bytes.
 fn android_area(base:Int)->Int{
@@ -11926,6 +11991,12 @@ fn android_area(base:Int)->Int{
 }
 /// The data area of a `freestanding` program after `base` bytes: the console (its length, then
 /// `runtime.CONSOLE` bytes), then the arena on a page: (console, arena, data size).
+/// The data area of a `--target x86_64-none` program: the runtime's words, then the arena on a page, nothing else (the output is a system call): (words, arena, data size).
+fn user_layout(base:Int,arena_size:Int)->(Int,Int,Int){
+let words=(base+7)/8*8
+let arena=(words+4095)/4096*4096
+(words,arena,arena+arena_size)
+}
 pub fn freestanding_layout(base:Int,rv:Bool,arena_size:Int,uefi:Bool)->(Int,Int,Int){
 if uefi{
 // Two words (the image handle and the system table), no console buffer: the output goes to the firmware.
@@ -12126,6 +12197,13 @@ if not hosted.is_empty(){
 return err(["error[E0218]: `{funcs[hosted[0].0].name}` is an `@interrupt` handler: only `--target freestanding`, `--target uefi-x86_64` and `--target freestanding-riscv64` have interrupts (see `siq explain E0218`)"])
 }
 }
+if not bare_x86{
+for f in funcs{
+if f.marks.any(|m|m.0=="naked"){
+return err(["error[E0218]: `{f.name}` is a `@naked` function: only `--target freestanding` and `--target uefi-x86_64` run code that has no prologue (see `siq explain E0218`)"])
+}
+}
+}
 if bare_x86{
 let he=x86_handler_errors(funcs,handlers)
 if not he.is_empty(){
@@ -12277,9 +12355,14 @@ g.a.pad(16*layout_units(cx,funcs[k].name,k),204)
 g.a.bind(g.labels[k])
 let start=g.a.pos()
 starts.push(start)
+if funcs[k].marks.any(|m|m.0=="naked"){
+// A `@naked` function (9.637): its text is the code, with no prologue, no frame and no epilogue.
+g.emit_naked(funcs[k])
+}else{
 g.begin(native_form(funcs[k],k,pairs,cx))
 tm.lap(timing.CG_FRAME)
 g.emit_function()
+}
 tm.lap(timing.CG_EMIT)
 if not g.rc_errs.is_empty(){
 return err(g.rc_errs)
@@ -12309,6 +12392,9 @@ g.emit_prof_stub(sample)
 // Without an operating system there are no files, clocks, processes, sockets or C library.
 if target==TARGET_UEFI_X86_64 and(g.uses_sys or g.uses_net or not g.imports.is_empty()){
 return err(["error[E0218]: a `uefi-x86_64` program has no operating system: only `core`, `task`, `io.print`, `io.eprint` and `io.write` (to the firmware's console) and `proc.exit` (the status the entry returns) are there, with no standard input, files, network, clock or C library (see `siq explain E0218`)"])
+}
+if target==TARGET_X86_64_NONE and(g.uses_sys or g.uses_net or not g.imports.is_empty()){
+return err(["error[E0218]: an `x86_64-none` program has no operating system of its own to ask: only `core`, `task`, `io.print`, `io.eprint` and `io.write` (the system call `SYS_WRITE`) and `proc.exit` (`SYS_EXIT`) are there, with no standard input, files, network, clock or C library (see `siq explain E0218`)"])
 }
 if is_freestanding(target)and(g.uses_sys or g.uses_net or not g.imports.is_empty()){
 return err(["a `freestanding` program has no operating system: only `core`, `task`, `io.print` and `io.write` (to the console) and `proc.exit` are there, with no standard input"])
@@ -12400,8 +12486,9 @@ if g.uses_web_fake and base_data<web_word()+8{
 base_data=web_word()+8
 }
 let uefi=target==TARGET_UEFI_X86_64
-let arena_size=arena_of(funcs,target==TARGET_FREESTANDING_RISCV64,uefi)
-let layout=freestanding_layout(base_data,target==TARGET_FREESTANDING_RISCV64,arena_size,uefi)
+let user=target==TARGET_X86_64_NONE
+let arena_size=arena_of(funcs,target==TARGET_FREESTANDING_RISCV64,uefi,user)
+let layout=if user{user_layout(base_data,arena_size)}else{freestanding_layout(base_data,target==TARGET_FREESTANDING_RISCV64,arena_size,uefi)}
 var formats:List[Int]=[]
 if app{
 formats=[g.a.new_label(),g.a.new_label()]
@@ -12414,7 +12501,7 @@ handler_labels.push((if h.1<0{7}else{h.1},g.labels[h.0]))
 }
 }
 let entry=if is_freestanding(target){
-runtime.emit_freestanding(mut g.a,g.labels[m],g.rt,mut g.st,opts,layout.0,layout.1,boot,layout.2-16-runtime.RV_TRAP_STACK,handler_labels,arena_size,if uefi{layout.0}else{-1})
+runtime.emit_freestanding(mut g.a,g.labels[m],g.rt,mut g.st,opts,layout.0,layout.1,boot,layout.2-16-runtime.RV_TRAP_STACK,handler_labels,arena_size,if uefi{layout.0}else{-1},user)
 }else if windows{
 runtime.emit_windows(mut g.a,g.labels[m],g.rt,mut g.st,opts)
 }else if target==TARGET_MACOS{
