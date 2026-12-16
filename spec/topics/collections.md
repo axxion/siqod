@@ -33,10 +33,10 @@ some((4, 9))
 
 List:
 ```
-with_capacity(n) len() is_empty() push(x) pop()->Opt get(i)->Opt contains(x) insert(i,x) remove(i)->T (the removed element: a statement may drop it) set(i,x) reverse() sort() clear()
+with_capacity(n) (a hint: natively a request that cannot be reserved is `out of memory`; the interpreter reserves nothing) len() is_empty() push(x) pop()->Opt get(i)->Opt contains(x) insert(i,x) remove(i)->T (the removed element: a statement may drop it) set(i,x) reverse() sort() clear()
 map(f) filter(f) any(f) all(f) count(f) fold(init,f) sum() prod() join(sep)->Str xs[i] xs[a..b]
 first() last()->Opt reversed() enumerate()->List[(Int,T)] zip(ys) index_of(x) take(n) drop(n) windows(n) chunks(n) flat_map(f)
-max_by(f) min_by(f)->Opt sort_by(f) (a sorted copy; stable: equal keys keep their order, as in `sort()`; f is a key `|x| x.age` or a comparator `|a, b| a.age - b.age` or `|a, b| b.age.cmp(a.age)` returning a number (negative, zero, positive) an `Order`, or a `Bool` that says a comes first (`|a, b| a.id < b.id`; `a > b` is descending), chosen by its two parameters) min() max()->Opt sorted_by(f) sorted_by_key(f) sort_by_key(f) (the same copy as `sort_by`; as a statement on a variable, `xs.sort_by(f)`, `xs.sorted()` and `xs.reversed()` change `xs` itself) sorted() reversed() unique() counts()->Map[T,Int] runs()->List[(T,Int)]
+max_by(f) min_by(f)->Opt sort_by(f) (a sorted copy, stable; f is a key `|x| x.age` or a comparator `|a, b| a.age - b.age` or `|a, b| b.age.cmp(a.age)` returning a number, an `Order`, or a `Bool` that says a comes first (`|a, b| a.id < b.id`; `a > b` is descending)) min() max()->Opt sorted_by(f) sorted_by_key(f) sort_by_key(f) (the same copy as `sort_by`; as a statement on a variable, `xs.sort_by(f)`, `xs.sorted()` and `xs.reversed()` change `xs` itself) sorted() reversed() unique() counts()->Map[T,Int] runs()->List[(T,Int)]
 List[Str]: ints() concat()
 ```
 `xs.sort()` sorts in place, `sorted()` returns a copy. `sort()` and `reverse()` of a variable (or a field) give `()`: `let s=xs.sort()` is E0400 (use `sorted()`); of a temporary (`m.keys().sort()`) they give the copy. `a..b` and `a..=b` are lists too. A method has the bound of its `impl` (`E0428`): `contains`, `index_of`, `runs` need `Eq` of `T`; `min`, `max`, `sorted`, `sort`, `unique`, `counts` need `Ord`, as a `Map` key does.

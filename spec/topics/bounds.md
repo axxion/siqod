@@ -58,7 +58,7 @@ A private or library function with an effect parameter (`fn fold[U, e](self, ini
 
 - A private function, a method without `pub`, and every function of the library: **inferred** from the body, through recursion. Nothing to write.
 - A `pub` function, a method of a trait, a function value and a method of the library that has no body (an intrinsic): only if the signature or type says it (`E0513`; a fix adds it). Calling a function value takes the bound of its type. `par_map`, tasks, `with` blocks, a `for` over a `Map` or a type of your own, `?` that converts the error through `From` or into text, `print`, text formatting and every `Str`, `List`, `Map` and `Set` method that builds or grows are not bounded.
-- The library says it for the part that serves such code: `Buf` and `Array` (`len`, `get`, `at(i, fallback)`, `put(i, x)`, `fill`), `List.len/get/at`, `Opt` and `Res` (`is_some`, `unwrap_or`), `Char` tests, integer and float arithmetic (`min`, `max`, `clamp`, `abs`, `wrap_add`, `wrap_sub`, `wrap_mul`, `to_int_or`, `sqrt_or`), `math` (`sin`, `exp`, `log`, ...) and the `Float`/`F32` methods that call it. `siq api std.core` lists them (`!noalloc !nopanic` after the signature).
+- The library says it for the part that serves such code: `Buf` and `Array` (`len`, `get`, `at(i, fallback)`, `put(i, x)`, `fill`), `List.len/get/at`, `Bytes.len/get`, `Opt` and `Res` (`is_some`, `unwrap_or`), `Char` tests, integer and float arithmetic (`min`, `max`, `clamp`, `abs`, `wrap_add`, `wrap_sub`, `wrap_mul`, `to_int_or`, `sqrt_or`), `math` (`sin`, `exp`, `log`, ...) and the `Float`/`F32` methods that call it. `siq api std.core` lists them (`!noalloc !nopanic` after the signature).
 
 ## `!noalloc`: what counts
 
@@ -74,7 +74,7 @@ The count is for the native targets (x86-64, AArch64, RISC-V) and the optimizer 
 
 | Instead of | Write |
 |---|---|
-| `xs[i]` | `xs.at(i, d)`, `xs.get(i)`, or a proof: `for i in 0..xs.len()`, `for i in 0..N` over an `Array`, `if i >= 0 and i < xs.len() { xs[i] }`, `if i < 0 or i >= xs.len() { return .. }` (a `Buf`, an `Array`, or a `List` that cannot change); a constant index of an `Array` |
+| `xs[i]` | `xs.at(i, d)`, `xs.get(i)`, or a proof: `for i in 0..xs.len()`, `for i in 0..N` over an `Array`, `if i >= 0 and i < xs.len() { xs[i] }`, `if i < 0 or i >= xs.len() { return .. }` (a `Buf`, an `Array`, `Bytes`, or a `List` that cannot change); a constant index of an `Array` |
 | `xs[i] = x` | `xs.put(i, x)` or the same proofs |
 | `a + b`, `a - b`, `a * b`, `-a` | `a.wrap_add(b)`, `wrap_sub`, `wrap_mul`, `0.wrap_sub(a)`, or a float |
 | `a / b`, `a % b` | a literal divisor, `if b != 0 and b != -1 { a / b }`, `a.checked_div(b)` (an `Opt`) |

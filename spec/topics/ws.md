@@ -10,9 +10,7 @@ c.send_text("hello")?
 let got=match c.recv()?{
 ws.Msg.Text(t)=>t
 ws.Msg.Binary(b)=>"{b.len()} bytes"
-ws.Msg.Ping(_)=>"ping"
-ws.Msg.Pong(_)=>"pong"
-ws.Msg.Close(_,_)=>"close"
+ws.Msg.Ping(_)|ws.Msg.Pong(_)|ws.Msg.Close(_,_)=>"other"
 }
 c.close(1000,"bye")?
 ok(got)
@@ -23,9 +21,6 @@ loop{
 match c.recv(){
 ok(ws.Msg.Text(t))=>{
 let _s=c.send_text(t)
-}
-ok(ws.Msg.Binary(b))=>{
-let _s=c.send_binary(b)
 }
 ok(ws.Msg.Close(_code,_why))=>break
 ok(_)=>{}
@@ -46,17 +41,18 @@ err(_)=>print("cannot listen")
 
 ## Connections
 
-- `ws.connect(url)`, `ws.connect_with(url, o)` with `o=ws.options()` (fields `protocols`, `headers`, `origin`, `timeout`, `max_size`, `fragment`, `tls`, `h2`, and for servers `origins`, `handshake_ms`). The handshake is checked: status 101, `Upgrade`, `Connection`, `Sec-WebSocket-Accept`, no extension (none is offered), a subprotocol only from the list offered; otherwise `Err(Handshake(why))`. `wss` goes over `std.tls` (system roots; `o.tls` for others), opened by `http.open` like `https`.
+- `ws.connect(url)`, `ws.connect_with(url, o)` with `o=ws.options()` (fields `protocols`, `headers`, `origin`, `timeout`, `max_size`, `fragment`, `tls`, `h2`, `origins`, `handshake_ms`). The handshake is checked (status 101, `Upgrade`, `Connection`, `Sec-WebSocket-Accept`, no extension, a subprotocol only from the list offered): else `Err(Handshake(why))`. `wss` goes over `std.tls` (system roots; `o.tls` for others).
+- The client's handshake (connect, TLS, the 101 answer) ends after `o.timeout` ms, or `o.handshake_ms` (10 s) when that is 0, with `Err(Net(Timeout))`: it never waits for ever (`--sim` too). An open connection waits as long as `o.timeout` says (0: no limit); `ws.connect(url)?.with_timeout(ms)` limits only what comes after.
 - A `Conn` changes, so keep it in a `var`; it is for one task at a time. `c.protocol()` is the subprotocol agreed (`""`: none).
-- `c.recv() -> Res[Msg, Err]` waits (other tasks run) for a whole message: fragments are joined, text is UTF-8 (checked fragment by fragment), `Msg` is `Text(Str)`, `Binary(Bytes)`, `Ping(Bytes)` (the pong is already sent), `Pong(Bytes)`, `Close(code, reason)` (the answer is already sent and the socket closed; 1005 when the peer gave no code). Later calls give `Err(Closed)`, which is also what a vanished peer (end of stream, reset) gives.
-- `c.send_text(s)`, `send_binary(b)`, `ping(b)`, `pong(b)` (control data up to 125 bytes), `send_fragments(binary, parts)` (a message in the frames you cut, the first carries the type), `with_fragment_size(n)` (everything sent is cut into frames of at most `n` bytes). A client masks every frame with a random key, a server never does.
-- `c.close(code, reason)` sends the close frame (1000 normal; 1005 sends no code; a reason up to 123 bytes), reads until the peer's close (the time limit, 5 s without one), closes the socket. `c.abort()` closes at once. `c.is_closed()`.
+- `c.recv() -> Res[Msg, Err]` waits (other tasks run) for a whole message: fragments are joined, text is UTF-8 (checked fragment by fragment), `Msg` is `Text(Str)`, `Binary(Bytes)`, `Ping(Bytes)` (the pong is sent), `Pong(Bytes)`, `Close(code, reason)` (answered already, the socket closed; 1005: no code given). Later calls give `Err(Closed)`, which is also what a vanished peer (end of stream, reset) gives.
+- `c.send_text(s)`, `send_binary(b)`, `ping(b)`, `pong(b)` (up to 125 bytes), `send_fragments(binary, parts)` (a message in frames you cut), `with_fragment_size(n)`. A client masks every frame with a random key, a server never does.
+- `c.close(code, reason)` sends the close frame (1000 normal; 1005 sends no code; a reason up to 123 bytes), reads until the peer's close (5 s at most), closes the socket. `c.abort()` closes at once. `c.is_closed()`.
 - `c.with_timeout(ms)`: a read or write fails with `Net(Timeout)`; a read that timed out can be tried again, what came is kept. `with_max_size(n)`.
 
 ## Servers
 
 - `ws.listen(host, port)` or `ws.listen_tls(host, port, identity)` (`wss`); `.with_options(o)` (subprotocols the server speaks, accepted `Origin`s: a request that names another gets 403, one with no `Origin` is let in; `max_size`; `timeout`; `handshake_ms`, 10 s at first, for the request and the TLS handshake of each client).
-- `srv.accept()` gives an upgraded `Conn` (`c.request_path()`, `request_header(name)`, `request_headers()`). A request that is no WebSocket one is answered with an error status and gives `Err(Handshake(why))`: call `accept` again, and stop only on `e.is_fatal()`, never `err(_) => break`. `srv.serve(handler)` runs `handler(conn)` in a task per connection until the listener fails; the handler closes its connection. `srv.port()`, `srv.close()`. Split halves, graceful stop and broadcast: `siq topic ws2`.
+- `srv.accept()` gives an upgraded `Conn` (`c.request_path()`, `request_header(name)`, `request_headers()`). A request that is no WebSocket one is answered with an error status and gives `Err(Handshake(why))`: call `accept` again, and stop only on `e.is_fatal()`. `srv.serve(handler)` runs `handler(conn)` in a task per connection until the listener fails; the handler closes its connection. `srv.port()`, `srv.close()`. Split halves, graceful stop and broadcast: `siq topic ws2`.
 - `ws.accept(net_conn, o)` and `ws.accept_tls(net_conn, id, o)` upgrade a connection you accepted yourself.
 
 ## HTTP and WebSocket on one port
@@ -90,7 +86,6 @@ err(e)=>e
 }
 }
 ```
-
 
 ## WebSocket over HTTP/2 (RFC 8441)
 

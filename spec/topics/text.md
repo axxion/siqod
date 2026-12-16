@@ -25,7 +25,7 @@ SNAKE CASE
 
 ```
 Str:  len() (characters; `byte_len()` is the bytes: `"h\u{e9}llo".len()` is 5, its `byte_len()` 6; `s.chars().len()` also counts characters, `find`, `s[a..b]` and `chars()` too; the offsets of `std.regex` are bytes) is_empty() contains(s) upper() lower() trim() split(sep)->List[Str] lines()->List[Str] chars()->List[Char] rev() swapcase() int() parse_int()->Opt
-      int_or(d) parse_float()->Opt float_or(d) starts_with(s) ends_with(s) replace(from,to) repeat(n) find(s)->Opt[Int] s[a..b] to_bytes()
+      int_or(d) parse_float()->Opt (`"1e999"` gives `some(inf)`; `json.parse` refuses it) float_or(d) starts_with(s) ends_with(s) replace(from,to) repeat(n) find(s)->Opt[Int] s[a..b] to_bytes()
 Char: is_digit() is_alpha() is_space() is_whitespace() is_upper() is_lower() upper() lower() swapcase() digit()->Int code()->Int Char.from_code(n)->Char Char.try_from_code(n)->Opt[Char]
 ```
 
@@ -40,7 +40,7 @@ Char: is_digit() is_alpha() is_space() is_whitespace() is_upper() is_lower() upp
 - `s.parse_int()`, `int()` and `int_or(d)` read decimal digits only; `s.parse_int_prefixed()` reads what a literal spells: a sign, then `0x`, `0o` or `0b` (lowercase) and digits, or decimal digits, with one `_` between two digits (`"-0xFF_FF"`, `"1_000"`); `none` for any other character, a `_` at either end or doubled, a bare prefix, `0X`, spaces and a value outside `Int` (`"0xFFFFFFFFFFFFFFFF"` too). `parse_radix(16)` takes digits with no prefix and no `_`.
 - `std.json` writes a whole `Float` with no fraction (`2.0`) as `2` by design: JSON has one number kind, `json.parse("2")` is an `Integer` and `decode[T]` reads it into a `Float` field as `2.0`. a value above 2^53 prints as the shortest `Float` text (`1e16`).
 - Layout: `s.pad_left(8)`, `s.pad_right(8)` (spaces), `pad_left_with(8,'*')`, `"7".zfill(3)` is `007`; `3.14159.fixed(2)` is `"3.14"` (exact, ties to even); `x.floor() ceil() round()` give a `Float`; `x ** 0.5`, `x.powf(y)`, `x.ln()`, `x.exp()`, `x.sqrt()`, `x.sin()` (`siq topic math`).
-- Input and output: `io.read_line() -> Opt[Str]` (`none` at the end; without its line end), `io.lines() -> List[Str]` (all that is left), `io.read_all() -> Str`, `io.read_bytes() -> Bytes`; `io.write(s)` prints without a newline (`io.flush()` is there and does nothing: output is not buffered). Needs `!io`; `freestanding` has no input. Input read ahead stays buffered for the next call, so a program built with `--check-leaks` that stops before the end of its input reports it as a leak.
+- Input and output: `io.read_line() -> Opt[Str]` (`none` at the end; without its line end), `io.lines() -> List[Str]` (all that is left), `io.read_all() -> Str`, `io.read_bytes() -> Bytes`; `io.write(s)` prints without a newline (`io.flush()` does nothing: output is not buffered). Needs `!io`; `freestanding` has no input. Input read ahead stays buffered, so `--check-leaks` reports a program that stops before the end of its input.
 - Parts: `trim_start() trim_end()`, `s.strip_prefix("v")` and `strip_suffix` give an `Opt[Str]`.
 
 - `@derive(Json)` is not needed: a type whose parts have a JSON form has one.
