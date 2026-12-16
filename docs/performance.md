@@ -2608,3 +2608,132 @@ About 0.55 microseconds for one hash of the lanes (one Keccak permutation: 1,359
 ### 9.445: the hybrid group in `std.tls` (2026-12-13)
 
 What `X25519MLKEM768` costs, measured by `compiler/tests/tls_hybrid.rs` (whole handshakes between a client session and a server session in memory, so the time is the CPU of both ends; native, one core of an x86-64 Windows machine with nothing else running; the best of 5 rounds of 10 handshakes; a self-signed P-256 certificate, which the client does not check). Bytes, exactly: the ClientHello is 187 bytes without the group and 1,409 with it (+1,222: the 1,216-byte share, its 4-byte header and 2 bytes in `supported_groups`; the X25519 share goes with it so that a server that lacks the group needs no retry); the ServerHello record is 127 and 1,215 bytes (+1,088: a share of 1,120 bytes in place of 32); in all a handshake sends 251 and 1,473 bytes to the server and 737 and 1,827 to the client (the signature's length varies by a byte). Time per handshake, both ends (the two modes alternate round by round, so that a change of the machine's load falls on both; the best of 6 rounds of 10, three runs): 15,633, 16,537 and 11,727 microseconds without the group and 16,391, 16,126 and 12,012 with it (+0.8 ms, -0.4 ms and +0.3 ms: 5, -2 and 2 percent; the spread between runs, 4 ms, is the noise of a machine with other work on it). The P-256 signature and its check are what a handshake costs; the hybrid adds one `keygen` of ML-KEM-768 (about 100 microseconds), one `encaps` (70), one `decaps` (100) and the modulus check, and nothing of X25519 (the first measurement, +1.4 to +3.3 ms, found that the client made its X25519 share twice, one X25519 base multiplication of 0.5 ms each, once for each share of the hello; it is made once now). The stated bound, which the test keeps: a hybrid handshake takes at most twice the CPU time of a classical one, and the ClientHello stays under 1,500 bytes (it fits one segment of 1,460; a QUIC Initial of 1,200 bytes does not hold it: 9.157). A program that links `std.tls` is about 111,000 bytes larger (1,150,464 to 1,261,568 for one that only connects: `std.mlkem` and `std.sha3` come with it; the compiler itself grew by 122,000 of 30 million). On the interpreter a handshake takes about 6 seconds with or without the group (the P-256 code dominates; the difference is below the noise of that machine); the loopback test of ten connections takes 35 seconds there and a quarter of a second natively.
+
+
+### 9.183 re-measured with the compiler of main (2026-12-16): the suite after 9.321, 9.322, 9.287, 9.318, `--flat-lists` and the rest
+
+**What this is.** The 9.183 table (above) was measured on 2026-12-11. Since then the library `par_reduce`, `par_map` and `par_filter` lost their per-element closure calls (9.321), list pipelines fuse (9.322), and 9.287, 9.318, `Array[T, N]` indexing (9.351), the direct closure calls and the flat lists (`--flat-lists`, S1b and S1c) landed; nobody had run the suite again. No compiler or library was changed for this section and no benchmark program was edited (`run.py` is as it was): the compiler is main at `947f2f7a` built by `bootstrap/bootstrap.ps1` from the pinned seed (stage 2 = stage 3), `rustc 1.100.1 -O` on Windows x86-64 (Ryzen 9 5900X, 24 threads), `rustc 1.100.0 -O` for the Linux attempt. `python bench/beat-rust/run.py` as it is: 15 interleaved rounds after one untimed round, an A/A copy of the Siqod executable in every round, the expert twins `rust-x` and `siq-x` and the `--flat-lists` build of class 6 built by default.
+
+**Noise, and how a cell was chosen.** The machine was shared with other agents (processor load 4 to 93 percent at the moments I looked; builds, `cargo test` and WSL suites ran all along), so the whole suite was run once (all 8 classes), then the classes that had rows with an A/A difference over 2 percent were run again up to two more times (classes 1, 3, 4, 5, 6, 8 twice; classes 2 and 7 once more, whose second run was noisy). For each row the cell below is the run with an A/A difference within 2 percent that has the smallest Siqod minimum; a row where no run had it is marked `(noisy)`: `maps` (A/A -4.5, -8.2 and -4.8 percent in its three runs; its ratios were 1.36, 1.43 and 1.51 in them) and `particles` (3.29, 3.76, 3.04; A/A -3.0, -5.5, +5.6). They stayed noisy and are a finding only with that spread. The first run was much worse than the others on rows that were disturbed (`hdr_match` 116.7 ms against 38.6, `chain` 75.8 against 33.2, `rows` 398.9 against 193.6) and is the reason for the repeated runs: nothing in the table below is a single unrepeated number except classes 2 and 7 (their repeat run was too noisy to use, A/A 2 to 8 percent; its ratios, 4.9 to 5.1 for `lines` and 1.1 to 1.5 for the reductions, agree in direction).
+
+Columns: minimum wall time of the whole process in ms (data building included), Rust idiomatic and tuned, `before` is the 9.183 first table (same harness, 2026-12-11), `better` is the better of the two Rust twins (the figure that counts), `idiomatic` the idiomatic one. A ratio above 1 means Siqod is slower. `rust-x` and `siq-x` are the expert twins of the audit (`*_x.rs`, `*_x.sq`); `vs best incl. rust-x` is Siqod against the best of all three Rust twins.
+
+**Class 1: static lookup**
+
+| variant | Siqod ms | Rust ms | Rust tuned ms | before: Siqod / better | now: Siqod / better | before: Siqod / idiomatic | now: Siqod / idiomatic | A/A (run of 15) | other forms (ms) |
+|---|---|---|---|---|---|---|---|---|---|
+| hdr_match | 38.6 | 48.7 | 47.5 | 1.14 | 0.81 | 1.11 | 0.79 | +0.9% | - |
+| hdr_map | 258.7 | 104.4 | 40.6 | 7.45 | 6.37 | 2.84 | 2.48 | +0.8% | - |
+| hdr_phash | 105.7 | 30.7 | 30.8 | 4.08 | 3.44 | 4.02 | 3.44 | -0.2% | rust-x 29.4, vs best incl. rust-x 3.60 |
+| tick_match | 46.5 | 35.7 | 35.9 | 2.07 | 1.30 | 2.07 | 1.30 | +0.1% | - |
+| tick_map | 336.3 | 90.0 | 39.0 | 11.12 | 8.62 | 4.54 | 3.74 | -0.0% | - |
+| tick_phash | 82.0 | 28.0 | 27.8 | 3.54 | 2.95 | 3.43 | 2.93 | +1.2% | rust-x 15.7, vs best incl. rust-x 5.24 |
+
+**Class 2: short texts**
+
+| variant | Siqod ms | Rust ms | Rust tuned ms | before: Siqod / better | now: Siqod / better | before: Siqod / idiomatic | now: Siqod / idiomatic | A/A (run of 15) | other forms (ms) |
+|---|---|---|---|---|---|---|---|---|---|
+| lines | 183.1 | 251.0 | 37.5 | 4.87 | 4.88 | 0.73 | 0.73 | +0.9% | siq-x 90.3, rust-x 27.7, vs best incl. rust-x 6.60, siq-x vs best 3.26 |
+| keys | 128.1 | 288.4 | 33.3 | 3.66 | 3.85 | 0.46 | 0.44 | -0.1% | siq-x 87.0, rust-x 29.8, vs best incl. rust-x 4.29, siq-x vs best 2.92 |
+
+**Class 3: dyn and closure dispatch**
+
+| variant | Siqod ms | Rust ms | Rust tuned ms | before: Siqod / better | now: Siqod / better | before: Siqod / idiomatic | now: Siqod / idiomatic | A/A (run of 15) | other forms (ms) |
+|---|---|---|---|---|---|---|---|---|---|
+| dyn3 | 137.0 | 341.6 | 78.7 | 1.55 | 1.74 | 0.36 | 0.40 | +0.4% | rust-x 63.3, vs best incl. rust-x 2.16 |
+| dyn12 | 133.0 | 342.5 | 74.9 | 1.84 | 1.78 | 0.41 | 0.39 | +0.4% | rust-x 62.0, vs best incl. rust-x 2.14 |
+| clos3 | 316.3 | 333.1 | 77.3 | 3.98 | 4.09 | 0.93 | 0.95 | +1.1% | - |
+
+**Class 4: persistent tree and AST rewrite**
+
+| variant | Siqod ms | Rust ms | Rust tuned ms | before: Siqod / better | now: Siqod / better | before: Siqod / idiomatic | now: Siqod / idiomatic | A/A (run of 15) | other forms (ms) |
+|---|---|---|---|---|---|---|---|---|---|
+| bst | 334.0 | 715.4 | 104.6 | 2.99 | 3.19 | 0.43 | 0.47 | -1.2% | siq-x 260.3, rust-x 97.0, vs best incl. rust-x 3.44, siq-x vs best 2.68 |
+| ast | 219.5 | 204.3 | 82.3 | 2.71 | 2.67 | 1.12 | 1.07 | +0.4% | rust-x 74.5, vs best incl. rust-x 2.95 |
+
+**Class 5: multi-pass pipelines (1M elements)**
+
+| variant | Siqod ms | Rust ms | Rust tuned ms | before: Siqod / better | now: Siqod / better | before: Siqod / idiomatic | now: Siqod / idiomatic | A/A (run of 15) | other forms (ms) |
+|---|---|---|---|---|---|---|---|---|---|
+| chain | 33.2 | 22.3 | 24.9 | 6.30 | 1.49 | 6.30 | 1.49 | +1.5% | siq-x 36.2, collect 131.3, rust-x 13.4, vs best incl. rust-x 2.48, siq-x vs best 2.70 |
+| maps | 35.8 | 26.1 | 25.1 | 9.34 | 1.43 | 8.97 | 1.37 | -4.5% (noisy) | siq-x 35.1, collect 210.5, rust-x 23.8, vs best incl. rust-x 1.50, siq-x vs best 1.47 |
+| flat | 167.3 | 128.1 | 126.3 | 5.59 | 1.32 | 5.47 | 1.31 | +0.1% | siq-x 170.5, collect 1287.8, rust-x 131.6, vs best incl. rust-x 1.33, siq-x vs best 1.35 |
+
+**Class 6: cache-bound records**
+
+| variant | Siqod ms | Rust ms | Rust tuned ms | before: Siqod / better | now: Siqod / better | before: Siqod / idiomatic | now: Siqod / idiomatic | A/A (run of 15) | other forms (ms) |
+|---|---|---|---|---|---|---|---|---|---|
+| rows | 193.6 | 109.1 | 53.0 | 3.61 | 3.65 | 1.79 | 1.77 | +1.5% | siq-flat 129.5, siq-x 80.0, siq-x vs best 1.51 |
+| particles | 222.8 | 94.7 | 67.7 | 3.27 | 3.29 | 2.59 | 2.35 | -3.0% (noisy) | siq-flat 132.6, rust-x 60.0, vs best incl. rust-x 3.71 |
+
+**Class 7: deterministic parallel float reduction (10^7)**
+
+| variant | Siqod ms | Rust ms | Rust tuned ms | before: Siqod / better | now: Siqod / better | before: Siqod / idiomatic | now: Siqod / idiomatic | A/A (run of 15) | other forms (ms) |
+|---|---|---|---|---|---|---|---|---|---|
+| 1thr | 187.8 | 174.9 | 167.7 | 5.16 | 1.12 | 4.91 | 1.07 | +1.1% | siq-x 189.0, partials 176.7, rust-x 168.3, vs best incl. rust-x 1.12, siq-x vs best 1.13 |
+| 2thr | 120.2 | 106.2 | 105.5 | 6.29 | 1.14 | 6.11 | 1.13 | -0.4% | siq-x 117.5, partials 106.8, rust-x 99.7, vs best incl. rust-x 1.21, siq-x vs best 1.18 |
+| 4thr | 89.0 | 74.1 | 72.2 | 5.33 | 1.23 | 4.91 | 1.20 | +0.1% | siq-x 86.7, partials 74.8, rust-x 70.0, vs best incl. rust-x 1.27, siq-x vs best 1.24 |
+| 8thr | 79.4 | 69.7 | 66.3 | 4.80 | 1.20 | 4.69 | 1.14 | +1.7% | siq-x 78.2, partials 67.6, rust-x 64.4, vs best incl. rust-x 1.23, siq-x vs best 1.22 |
+| 24thr | 80.1 | 76.0 | 70.7 | 4.30 | 1.13 | 4.10 | 1.05 | -0.7% | siq-x 76.2, partials 70.5, rust-x 67.0, vs best incl. rust-x 1.20, siq-x vs best 1.14 |
+
+**Class 8: control (Siqod should lose)**
+
+| variant | Siqod ms | Rust ms | Rust tuned ms | before: Siqod / better | now: Siqod / better | before: Siqod / idiomatic | now: Siqod / idiomatic | A/A (run of 15) | other forms (ms) |
+|---|---|---|---|---|---|---|---|---|---|
+| matmul_f64 | 99.4 | 28.7 | 28.7 | 3.60 | 3.46 | 3.49 | 3.46 | +0.3% | - |
+| matmul_f64_lib | 25.0 | 28.8 | 27.9 | - | 0.90 | - | 0.87 | +1.4% | - |
+| saxpy | 195.4 | 63.5 | 43.5 | 5.46 | 4.49 | 3.71 | 3.08 | -0.5% | - |
+| dot_f64 | 87.6 | 79.8 | 81.1 | 1.10 | 1.10 | 1.09 | 1.10 | +0.1% | - |
+| dot_i64 | 110.5 | 71.6 | 63.3 | 1.74 | 1.75 | 1.57 | 1.54 | -0.2% | - |
+| fib | 376.8 | 210.5 | 210.4 | 1.77 | 1.79 | 1.77 | 1.79 | -0.1% | - |
+| sha256 | 64.0 | 57.9 | 53.0 | 1.21 | 1.21 | 1.10 | 1.11 | -0.1% | - |
+
+
+**Control programs once, for comparison with the numbers above in this file** (`bench/perf/scaled.py`, medians of 5, the start of an empty program subtracted, NOT interleaved, loaded machine; Rust `-O` twin where there is one; seconds):
+
+| workload | Siqod | Rust | Siqod / Rust | the older figure in this file |
+|---|---|---|---|---|
+| `alloc` (200 M iterations of `p = step(p)`) | 0.582 | 0.521 | 1.1x | 0.566 against 0.521 (P.6) |
+| `counts` (3 M words, 5,003 distinct) | 0.188 | 0.675 (BTreeMap) | 0.3x | 0.538 against 0.270 |
+| `counts_hash` | 0.184 | 0.413 | 0.4x | 0.447 (`counts_hash.rs`) |
+| `fibcalls` | 0.382 | 0.219 | 1.7x | |
+| `find` | 0.770 | 0.091 | 8.5x | 5 to 7x (9.183 text) |
+| `index` (50 M) | 0.116 | 0.084 | 1.4x | 0.035 against 0.031 |
+| `loops` (160 M) | 0.155 | 0.113 | 1.4x | 0.132 against 0.101 |
+| `mapget` (10 M `get`, 5,000 keys) | 0.105 | 0.467 (BTreeMap) | 0.2x | 0.462 against 0.311 |
+| `mapget_hash` | 0.105 | 0.078 | 1.4x | 0.087 (`mapget_hash.rs`) |
+| `push` (20 M) | 0.312 | 0.246 | 1.3x | |
+| `scan` (100,000 sums of 1,000) | 0.011 | 0.010 | 1.1x | 0.04 against 0.003 (P.12b) |
+| `set` (20 M) | 0.021 | 0.017 | 1.3x | |
+| `sort` (3 M) | 0.229 | 0.155 | 1.5x | |
+| `deque_queue` / `deque_bfs` / `deque_str` | 0.193 / 0.051 / 0.105 | 0.035 / 0.034 / 0.310 | 5.5x / 1.5x / 0.3x | |
+| `floattext`, `grid_set`, `hexb64`, `mapbuild`, `parselong` | 0.504, 0.173, 0.175, 0.181, 0.129 | 0.603, 0.135, 0.229, 0.183, 0.131 | 0.8x, 1.3x, 0.8x, 1.0x, 1.0x | |
+| `fib` (`scaled/fib.sq`) | 0.000 | 0.206 | n/a | the compiler now evaluates `fib(40)` of a constant at build time (the executable prints the answer in 34 ms of process start): this program no longer measures a call; `beat-rust/fib` takes the argument at run time (1.79 below) |
+| `dispatch` | 0.400 | no twin | | |
+
+`bench/perf/float/` (own interleaved script, 15 rounds, A/A copy; the first pass, with WSL suites of other agents running, had A/A up to 27 percent and was thrown away): `matmul_f64` 88.3 ms against Rust 28.9 (3.05x), `matmul_f64_lib` 25.5 against 28.6 (0.89x, Siqod faster), `nbody` 295.6 against 262.7 (1.13x), `spectral_norm` 285.2 against 206.9 (1.38x), `fannkuch_redux` 305.5 against 153.9 (1.98x; A/A -6.6 percent, noisy). Checksums equal in all five. For comparison, the audit that opened `bench/perf/float/` had 21x, 2.6x, 2.6x and 2.1x for `matmul_f64`, `spectral_norm`, `nbody` and `fannkuch_redux`.
+
+**Counts, against the better Rust twin (30 variants: the 29 of 9.183 and `matmul_f64_lib`).** Siqod is faster in 2: `hdr_match` (0.81) and `matmul_f64_lib` (0.90, the library matrix product, which uses packed lanes). Faster than the idiomatic twin in 8 (was 6): `hdr_match` 0.79, `lines` 0.73, `keys` 0.44, `dyn3` 0.40, `dyn12` 0.39, `clos3` 0.95, `bst` 0.47 (`Rc`), `matmul_f64_lib` 0.87 (`ast` is 1.07 now: a tie, not a win). Within 1.5x of the better twin in 13 (was 3): `hdr_match`, `tick_match` 1.30, `chain` 1.49, `maps` 1.43 (noisy), `flat` 1.32, the five reductions 1.12 to 1.23, `dot_f64` 1.10, `sha256` 1.21, `matmul_f64_lib`. Slower than 2.5x in 13 (was 21).
+
+**Which gaps closed (the cause in the log of the item that did it).**
+
+| class | 9.183 | now | what did it |
+|---|---|---|---|
+| 7, `par_reduce` at 1, 2, 4, 8, 24 threads | 5.16, 6.29, 5.33, 4.80, 4.30 | 1.12, 1.14, 1.23, 1.20, 1.13 | most likely 9.321 (I did not bisect between the two measurements): no closure call per element; the expert `siq-x` twin (a hand-cut `task.scope`) is now no faster than the library (189 against 188 ms at 1 thread) |
+| 5, `chain`, `maps`, `flat` | 6.29, 9.35, 5.59 | 1.49, 1.51 (noisy), 1.32 | most likely 9.322 fusion, peak memory of `chain` 27 MiB to 11 (Rust 11); `siq-x` (hand-fused loops) equals the library form (36.2, 30.6, 170.5 against 33.2, 32.5, 167.3 ms); against the Rust expert twin (four-way unrolled) the ratios are 2.48, 1.51, 1.33 |
+| 1, `match` on text | 1.14 and 2.07 | 0.81 and 1.30 | the dispatch of 9.61 and 9.67 (the audit's attribution; not bisected) |
+| `saxpy` | 5.47 | 4.49 | 238 to 195 ms: the same as the 197 ms of the build without bounds tests in 9.184, so the tests are gone from that loop; what is left (195 against 43) is fusion and vectorisation |
+| `ast` | 2.71 | 2.67 (1.07 idiomatic) | not closed |
+| `dyn3`, `dyn12` | 1.55, 1.84 | 1.74, 1.78 | not closed (an indirect call against a hand switch; the idiomatic twin is 2.5 times slower: 0.40) |
+
+**Which gaps did not close, and the three largest.** Against the better twin: `tick_map` 8.62 (was 11.12), `hdr_map` 6.37 (7.45), `lines` 4.88 (4.87), `saxpy` 4.49, `clos3` 4.09 (3.98), `keys` 3.85 (3.66), `rows` 3.65 (flat lists 2.6), `matmul_f64` 3.46, `hdr_phash` 3.44, `bst` 3.19, `particles` 3.29 (flat lists 1.95), `tick_phash` 2.95, `ast` 2.67, `dot_i64` 1.75, `fib` 1.79.
+1. **`tick_map` 8.62 and `hdr_map` 6.37 (a `Map[Str, Int]` of 100 and of 20 constant keys, 6 million lookups, half absent).** `siq profile`: 88.4 percent of 1.3 G cycles is `Map.find[Str, Int]` itself, about 215 cycles a lookup, and 11.5 percent the loop. The idiomatic Rust twin (SipHash) is 3.7 and 2.5 times faster, the tuned one (a word-at-a-time hash and a flat table) 8.6 and 6.4 times; the hand perfect hash in Siqod is 2.4 to 4.1 times faster than the library `Map` (106 against 259 and 82 against 336 ms) and still 3 times off Rust's. The `counts` loop of the same `Map` beats Rust (0.3x, above): what is slow is the lookup of a short constant key, not the table. The source of the 215 cycles (hash, probe or the text compare) was not isolated here; it needs the disassembly of `Map.find[Str, Int]`.
+2. **`lines` 4.88 and `keys` 3.85 (43-byte lines, split, join, interpolate; short keys in a map).** `siq profile` of `lines` (717 M cycles): `Str.find_byte` 37.0, `Int.hash_str` 18.8, `Str.split` 17.7 (42.4 with what it calls), `List.join[Str]` 13.9, `Map.slot[Str, Int]` 4.8 percent. The byte-at-a-time search and the hash are 56 percent; the Rust tuned twin reads 8 bytes at a time and has no allocation per piece. The hand-written `siq-x` (packed keys) takes `lines` from 183 to 90 ms and `keys` from 128 to 87 ms, so the representation (an allocation per short text, 9.190) is not all of it: the library's own loops are.
+3. **`saxpy` 4.49 and `matmul_f64` 3.46 (dense float loops written by hand, 9.212 to 9.214).** Not profiled again: 9.184 (without bounds tests `saxpy` is 197 ms against Rust's 44) and the 9.209 to 9.216 experiment record where it goes: Rust vectorises both, Siqod does not; the library form `matmul_f64_lib` beats Rust (0.90) because it uses packed lanes, so the gap is the loop a user writes, not the machine. `clos3` 4.09 is next (a `List` of closures, 316 ms against 77 for the tuned `enum`; against `Vec<Box<dyn Fn>>` it is a tie, 0.95).
+
+**What is NOT a win.** Siqod is slower than the better Rust twin in 28 of 30 variants; it is faster in two: `hdr_match` (0.81, a `match` on 20 texts, noise-level spread of 5 percent) and `matmul_f64_lib` (a library routine that uses lanes a user's loop does not). The 8 wins over the idiomatic twin are wins against `String`, `Box`, `Rc` and SipHash, which the tuned twins show are not the bar. The reductions are within 1.1 to 1.2 of Rust but are not faster than it (the non-reproducible per-thread-partials twin is 74.8 ms at 4 threads, the fixed-cut tuned twin 72.2, Siqod 89.0). Peak memory is unchanged and still higher in every row that allocates (`bst` 157 against 62 MiB, `rows` 87 against 18, `particles` 72 against 34) except `chain` (11 against 11). The class 1 hand perfect hash (`hdr_phash` 3.44, `tick_phash` 2.95; 5.24 against the expert twin that fuses the table) is slower than a `match` in Siqod (`hdr_match` 38.6 against 105.7 ms), so a frozen table (9.188, 9.189) would not beat the `match` already there; what it could do is replace the library `Map` (259 and 336 ms against 106 and 82 for the hand hash).
+
+**The Mac (Apple Silicon, `rustc 1.99.1`, reduced run: classes 1, 5 and 8, 9 rounds).** The Mac was at a load of 10 to 40 on 8 cores (other agents' suites), so almost every cell is marked noisy (A/A up to 20 percent) and none is a finding. Only two rows had an A/A within 2 percent: `hdr_phash` 5.50 and `maps` 1.16. The others, as an indication only: `hdr_match` 4.41 (noisy; the Rust `match` twin there is 21 ms), `hdr_map` 4.57, `tick_match` 1.79, `tick_map` 9.80, `tick_phash` 2.19, `chain` 1.51, `flat` 4.44, `matmul_f64` 3.59, `matmul_f64_lib` 2.04, `saxpy` 5.70, `dot_f64` 1.04, `dot_i64` 2.88, `fib` 1.32, `sha256` 1.11. `matmul_f64_lib` is 2.04 on the Mac against 0.90 on x86-64 (noisy cell, cause not looked at). The checksums were equal in every row. A run on a quiet Mac is open.
+
+
+**Linux (WSL Ubuntu).** The cross-built compiler (`siq build --target linux` of `selfhost/`) and `rustc 1.100.0` are in place and the run was submitted, but the one lock of the Linux slot (`flock /root/linux-slot.lock`) was held for the whole session by another agent's `cargo test` (more than two hours, three more waiters behind it), so no Linux timing table exists yet; running without the lock would have disturbed that agent's tests and been disturbed by them. Open.
