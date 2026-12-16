@@ -117,6 +117,8 @@ pub opaque:List[types.Ty]
 pub checked:List[(Int,Int)]
 // The module of the item being checked (`none`: the program's own file), for field privacy.
 pub origin:Opt[Str]
+// The package of the item being checked (`ast.item_pkg`), for `pub(pkg)`.
+pub pkg:Str
 // Bare variant names the resolver did not find (an E0200 each, by where it is written), those that the expected
 // type made a variant (where -> enum, variant), and the type a call is expected to give, for its callee.
 pub bare:Map[Int,diag.Diag]
@@ -512,7 +514,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),never_vars:[],int_lits:[],neg_lits:Map.new(),src:r.text,lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,verify_proofs:false,proofs_checked:0,proofs_bad:[],at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning),in_test:false}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,pkg:"",bare:r.bare,bare_ok:Map.new(),never_vars:[],int_lits:[],neg_lits:Map.new(),src:r.text,lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,verify_proofs:false,proofs_checked:0,proofs_bad:[],at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning),in_test:false}
 }
 // Whether a value of the type holds a mutable shared cell (`Shared`, `Atomic`, `Ref`, `Arena`, `Pool`) in it.
 fn holds_cell(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
@@ -4975,6 +4977,62 @@ some(i)=>self.cx.items[i].origin!=self.origin
 none=>false
 }
 }
+// E0211 for `pub(pkg)`: the item `i` belongs to another package than the item being checked.
+fn pkg_foreign(self,i:Int)->Bool{
+ast.item_pkg(self.cx.items[i])!=self.pkg
+}
+fn pkg_error(mut self,at:ast.Span,what:Str){
+var d=diag.error("E0211",at.lo,at.hi,"{what} is `pub(pkg)`: private to its package")
+d.note("`pub(pkg)` reaches the modules of the package that declares it; mark it `pub` to use it from other packages")
+self.cx.findings.push(d)
+}
+// A method or associated function written `pub(pkg)` in an `impl` of another package, or a method of a `pub(pkg)` trait.
+fn check_method_pkg(mut self,hit:Hit,at:ast.Span){
+match hit.origin{
+OImpl(i)=>{
+let im=self.cx.impls[i]
+if not self.pkg_foreign(im.item){
+return
+}
+match self.cx.items[im.item].kind{
+Impl(d)=>{
+for it in d.items{
+match it.kind{
+Fn(f)=>{
+if f.name.name==hit.sig.name and it.vis==ast.Vis.PubPkg{
+self.pkg_error(at,"`{hit.sig.name}`")
+return
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+match im.trait_{
+some(tr)=>self.check_trait_pkg(tr,hit.sig.name,at)
+none=>{}
+}
+}
+OTrait(tr)=>self.check_trait_pkg(tr,hit.sig.name,at)
+}
+}
+fn check_trait_pkg(mut self,tr:Str,method:Str,at:ast.Span){
+match self.cx.traits.get(tr){
+some(def)=>{
+match def.item{
+some(ti)=>{
+if self.cx.items[ti].vis==ast.Vis.PubPkg and self.pkg_foreign(ti){
+self.pkg_error(at,"`{method}`, a method of the trait `{tr}`,")
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
 fn struct_lit(mut self,e:ast.Expr,ty:ast.Expr,fields:List[ast.FieldInit])->types.Ty{
 let before=self.cx.findings.len()
 let target=match self.struct_target(ty){
@@ -5910,6 +5968,7 @@ v=self.fresh()
 }
 let _p=map.insert(hit.sig.generics[i].name,v)
 }
+self.check_method_pkg(hit,e.span)
 self.oblige_where(hit.sig,map,e.span)
 self.oblige_impl(hit,map,e.span)
 for g in hit.sig.generics{
@@ -7532,6 +7591,7 @@ let item=self.cx.items[i]
 match item.kind{
 Const(c)=>{
 self.origin=item.origin
+self.pkg=ast.item_pkg(item)
 self.cx.cur=item.origin
 let snap=self.snapshot()
 self.check_const(c,none)
@@ -7543,6 +7603,7 @@ _=>{}
 for idx in 0..nuser{
 let item=self.cx.items[idx]
 self.origin=item.origin
+self.pkg=ast.item_pkg(item)
 self.cx.cur=item.origin
 match item.kind{
 Fn(f)=>{
