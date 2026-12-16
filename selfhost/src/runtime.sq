@@ -201,17 +201,23 @@ a.bind(won)
 // again (a row of a flat list is four times a pointer, so the lists and their doublings are that much bigger) paid for the page faults of fresh mappings every time. A freed
 // large block of at most `LC_MAX` bytes is kept in one of `LC_SLOTS` slots (a full cache gives up the slot the rotor points to), and a request for a block of exactly that
 // size gets it back as it is (not cleared: no allocation of the runtime relies on fresh pages, small blocks come from free lists too). The accounting of the heap limit and
-// of the live blocks is of the program's blocks, not of the cache. Data: the lock word (threads only), then (block, size) for each slot (size 0: the slot is empty), then the rotor.
+// of the live blocks is of the program's blocks, not of the cache. Data: the lock word (threads only), then (block, size) for each slot (size 0: the slot is empty), then the rotor and the bytes held.
 const LC_SLOTS=8
 const LC_MAX=8388608
 // What a block can be and still be kept: `LC_MAX` rounded up (see `lc_round`).
 const LC_KEEP=10485760
-pub const LC_BYTES=144
+// The most the cache holds in all.
+const LC_CAP=16777216
+pub const LC_BYTES=160
 fn lc_slot(at:Int,k:Int)->Int{
 at+8+16*k
 }
 fn lc_rotor(at:Int)->Int{
 at+8+16*LC_SLOTS
+}
+// The bytes of the blocks in the cache.
+fn lc_bytes(at:Int)->Int{
+at+16+16*LC_SLOTS
 }
 // Takes the lock of the cache (threads only): spin on `xchg`. Clobbers rcx.
 fn lc_lock(mut a:x64.Asm,at:Int,threads:Bool){
@@ -266,38 +272,64 @@ a.alu_rr(x64.ALU_CMP,B64,RAX,size)
 a.jcc(x64.CC_NE,next)
 a.load(B64,RAX,x64.mem_data(lc_slot(at,k)))
 a.store_imm(B64,x64.mem_data(lc_slot(at,k)+8),0)
+a.load(B64,RCX,x64.mem_data(lc_bytes(at)))
+a.alu_rr(x64.ALU_SUB,B64,RCX,size)
+a.store(B64,x64.mem_data(lc_bytes(at)),RCX)
 lc_unlock(mut a,at,threads)
 a.jmp(hit)
 a.bind(next)
 }
 lc_unlock(mut a,at,threads)
 }
-// Keeps the block `blk` of `size` bytes (at most `LC_MAX`; registers other than rcx, r10 and r11) in the cache and jumps to `kept`, or, when the cache is full, puts it in the
-// slot of the rotor and falls through with the block that was there in r10 (its mapping is to be released). Clobbers rcx, r10 and r11.
+// Keeps the block `blk` of `size` bytes (at most `LC_KEEP`; registers other than rcx, r10 and r11) in the cache and jumps to `kept`, or falls through with the block whose mapping is
+// to be released in r10: the block that was in the slot of the rotor (the cache is full, or would hold more than `LC_CAP` bytes: the new block takes the place of the oldest) or, when
+// that would not make it fit either, the block itself. Clobbers rcx, r10 and r11.
 fn lc_give(mut a:x64.Asm,at:Int,threads:Bool,blk:Int,size:Int,kept:Int){
+let replace=a.new_label()
+let drop_new=a.new_label()
+let out=a.new_label()
 lc_lock(mut a,at,threads)
+a.load(B64,R10,x64.mem_data(lc_bytes(at)))
+a.alu_rr(x64.ALU_ADD,B64,R10,size)
+a.alu_ri(x64.ALU_CMP,B64,R10,LC_CAP)
+a.jcc(x64.CC_A,replace)
 for k in 0..LC_SLOTS{
 let next=a.new_label()
-a.load(B64,R10,x64.mem_data(lc_slot(at,k)+8))
-a.test_rr(B64,R10,R10)
+a.load(B64,R11,x64.mem_data(lc_slot(at,k)+8))
+a.test_rr(B64,R11,R11)
 a.jcc(x64.CC_NE,next)
 a.store(B64,x64.mem_data(lc_slot(at,k)),blk)
 a.store(B64,x64.mem_data(lc_slot(at,k)+8),size)
+a.store(B64,x64.mem_data(lc_bytes(at)),R10)
 lc_unlock(mut a,at,threads)
 a.jmp(kept)
 a.bind(next)
 }
-a.load(B64,R10,x64.mem_data(lc_rotor(at)))
-a.lea(R11,x64.mem_base(R10,1))
-a.store(B64,x64.mem_data(lc_rotor(at)),R11)
-a.alu_ri(x64.ALU_AND,B64,R10,LC_SLOTS-1)
-a.shift_ri(x64.SH_SHL,B64,R10,4)
-a.lea(R11,x64.mem_data(lc_slot(at,0)))
-a.alu_rr(x64.ALU_ADD,B64,R11,R10)
+a.bind(replace)
+// r10: the bytes with the new block. The slot of the rotor goes (r11 its address, rcx its size).
+a.load(B64,R11,x64.mem_data(lc_rotor(at)))
+a.lea(RCX,x64.mem_base(R11,1))
+a.store(B64,x64.mem_data(lc_rotor(at)),RCX)
+a.alu_ri(x64.ALU_AND,B64,R11,LC_SLOTS-1)
+a.shift_ri(x64.SH_SHL,B64,R11,4)
+a.lea(RCX,x64.mem_data(lc_slot(at,0)))
+a.alu_rr(x64.ALU_ADD,B64,R11,RCX)
+a.load(B64,RCX,x64.mem_base(R11,8))
+a.alu_rr(x64.ALU_SUB,B64,R10,RCX)
+a.alu_ri(x64.ALU_CMP,B64,R10,LC_CAP)
+a.jcc(x64.CC_A,drop_new)
+a.store(B64,x64.mem_data(lc_bytes(at)),R10)
 a.load(B64,R10,x64.mem_base(R11,0))
 a.store(B64,x64.mem_base(R11,0),blk)
 a.store(B64,x64.mem_base(R11,8),size)
 lc_unlock(mut a,at,threads)
+a.test_rr(B64,R10,R10)
+a.jcc(x64.CC_E,kept)
+a.jmp(out)
+a.bind(drop_new)
+a.mov_rr(B64,R10,blk)
+lc_unlock(mut a,at,threads)
+a.bind(out)
 }
 // Runtime entry points the generated code calls.
 pub struct Runtime{
