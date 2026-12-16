@@ -474,3 +474,124 @@ fn main() {
         }
     }
 }
+
+/// The names a module exports (section 7 of the binary format).
+fn export_names(bytes: &[u8]) -> Vec<String> {
+    fn leb(b: &[u8], at: &mut usize) -> usize {
+        let (mut n, mut shift) = (0usize, 0);
+        loop {
+            let x = b[*at];
+            *at += 1;
+            n |= ((x & 0x7F) as usize) << shift;
+            shift += 7;
+            if x & 0x80 == 0 {
+                return n;
+            }
+        }
+    }
+    let mut at = 8;
+    while at < bytes.len() {
+        let id = bytes[at];
+        at += 1;
+        let size = leb(bytes, &mut at);
+        if id == 7 {
+            let mut p = at;
+            let count = leb(bytes, &mut p);
+            let mut names = vec![];
+            for _ in 0..count {
+                let n = leb(bytes, &mut p);
+                names.push(String::from_utf8_lossy(&bytes[p..p + n]).into_owned());
+                p += n + 1;
+                leb(bytes, &mut p);
+            }
+            return names;
+        }
+        at += size;
+    }
+    vec![]
+}
+
+/// 9.565: a function with `@export(host)` (or `@export(c)`) is an export of the module, for any host: integers, `Float`, `Bool`, `Char`
+/// and, through `siq_alloc` and `siq_release`, `Str` and `Bytes`. The module of `tests/wasm_export/kit.sq` is called from a host with no
+/// Siqod library (`tests/wasm_export.mjs`: stubs for WASI, the calls a page would make); the heap is the same after 2,000 calls.
+#[test]
+fn exported_functions_are_called_by_a_host() {
+    let dir = common::scratch("wasm-export");
+    let file = dir.join("kit.wasm");
+    let o = common::siq_in(&common::root(), &["build", "compiler/tests/wasm_export/kit.sq", "--target", "wasm", "-o", &file.to_string_lossy()]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let bytes = std::fs::read(&file).unwrap();
+    assert!(well_formed(&bytes));
+    let mut names = export_names(&bytes);
+    names.sort();
+    let want = ["_start", "add3", "echo_len", "halve_checked", "is_big", "kit_version", "memory", "mix", "next_char", "reverse", "shout", "siq_alloc", "siq_release", "total"];
+    assert_eq!(names, want);
+    // A program that exports nothing keeps `memory` and `_start` only, and one without text has no `siq_alloc`.
+    let plain = module("plain.sq", "fn main() {}\n").unwrap().unwrap();
+    assert_eq!(export_names(&plain), ["memory", "_start"]);
+    let nums = module("nums.sq", "@export(host)\npub fn twice(x: Int) -> Int {\n    x * 2\n}\nfn main() {}\n").unwrap().unwrap();
+    assert_eq!(export_names(&nums), ["memory", "_start", "twice"]);
+    if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wasm_export.mjs");
+        let out = Command::new("node").arg("--no-warnings").arg(script).arg(&file).output().unwrap();
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
+        assert!(out.status.success(), "{stdout}{stderr}");
+        let line = stdout.lines().last().unwrap_or("");
+        for part in [
+            "\"version\":\"b1\"",
+            "\"add3\":[\"b6\",\"b0\",\"b9223372036854775807\",\"b-9223372036854775808\"]",
+            "\"mix\":[8.5,1.5,254.5]",
+            "\"big\":[\"b0\",\"b1\",\"b0\"]",
+            "\"next\":[\"b98\",\"b128513\"]",
+            "\"len\":[\"b0\",\"b5\",\"b7\"]",
+            "\"shout\":[\"!\",\"HELLO!\",\"H\u{e9}LLO \u{1F600}!\"]",
+            "\"total\":\"b256\"",
+            "\"reverse\":[250,3,2,1]",
+            "\"leaked_blocks\":0",
+            "\"trap\":\"trap 101\"",
+            "\"half\":\"b4\"",
+        ] {
+            assert!(line.contains(part), "missing {part} in {line}");
+        }
+    } else {
+        eprintln!("node part skipped: no node on the path");
+    }
+}
+
+/// 9.565: what a module cannot export is refused, never dropped (`E0527`): at `check` for the declaration (a list, a `mut` parameter,
+/// a generic function; recorded in `tests/diag/e0527_export_types.sq`), at the build of the module for what only the target knows (an
+/// `@export(c)` function with a `Ptr`, a name the module already has, two exports of one name).
+#[test]
+fn what_a_module_cannot_export_is_e0527() {
+    let cases = [
+        ("@export(c)\npub fn cmp(a: Ptr[U8], n: Int) -> Int {\n    n\n}\nfn main() {}\n", "parameter of type `Ptr[U8]`"),
+        ("@export(host)\npub fn memory(a: Int) -> Int {\n    a\n}\nfn main() {}\n", "the export name `memory` is taken"),
+        ("@export(host)\npub fn siq_alloc(a: Int) -> Int {\n    a\n}\n@export(host)\npub fn shout(s: Str) -> Str {\n    s\n}\nfn main() {}\n", "the export name `siq_alloc` is taken"),
+    ];
+    for (src, what) in cases {
+        let e = module("t.sq", src).expect("it checks").unwrap_err();
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(e[0].starts_with("error[E0527]: ") && e[0].contains(what) && e[0].contains("siq explain E0527"), "{e:?}");
+    }
+    let text = common::siq_in(&common::root(), &["explain", "E0527"]).stdout;
+    assert!(text.contains("siq_alloc") && text.contains("Fix:"), "{text}");
+    // The same declaration is checked by `siq check` with no target.
+    let dir = common::program("bad.sq", "@export(host)\npub fn f(xs: List[Int]) -> Int {\n    xs.len()\n}\nfn main() {}\n");
+    let o = common::siq_in(&dir, &["check", "bad.sq"]);
+    assert_ne!(o.status, 0);
+    assert!(o.stderr.contains("error[E0527]") && o.stderr.contains("`List[Int]`"), "{}{}", o.stdout, o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 9.565: an exported function keeps its effect rules: `!noalloc` still refuses an allocation, and a program the module cannot hold
+/// (`std.fs`) is still `E0218` when the export reaches it.
+#[test]
+fn exports_keep_the_effect_rules() {
+    let dir = common::program("n.sq", "@export(host)\npub fn f(x: Int) -> Int !noalloc {\n    [x].len()\n}\nfn main() {}\n");
+    let o = common::siq_in(&dir, &["build", "n.sq", "--target", "wasm", "-o", "n.wasm"]);
+    assert_ne!(o.status, 0);
+    assert!(o.stderr.contains("E0511"), "{}", o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+    let e = module("t.sq", "use std.fs\n@export(host)\npub fn has(p: Str) -> Bool !fs {\n    fs.exists(p)\n}\nfn main() {}\n").expect("it checks").unwrap_err();
+    assert!(e.len() == 1 && e[0].starts_with("error[E0218]: "), "{e:?}");
+}

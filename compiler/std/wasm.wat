@@ -350,6 +350,35 @@
   local.get $s
 )
 
+;; The page's side of an exported function that takes or gives a `Str` or `Bytes` (`@export(host)`): a new object of `n` bytes
+;; (`[count 1 | n | bytes]`) whose bytes the page fills at +16, and the page's release of an object it was given or made. Both are
+;; exported as `siq_alloc` and `siq_release` when the program has such an export.
+(func $host_alloc (param $n i64) (result i64)
+  (local $s i64)
+  local.get $n i64.const 0 i64.lt_s local.get $n i64.const 2147483000 i64.gt_s i32.or
+  if
+    unreachable
+  end
+  local.get $n i64.const 16 i64.add call $alloc_obj local.tee $s
+  i32.wrap_i64 local.get $n i64.store offset=8
+  local.get $s
+)
+
+(func $host_release (param $p i64)
+  (local $a i32) (local $n i64)
+  local.get $p i32.wrap_i64 local.tee $a i64.load local.tee $n
+  i64.const 0 i64.le_s
+  if
+    return
+  end
+  local.get $n i64.const 1 i64.eq
+  if
+    local.get $p call $free
+    return
+  end
+  local.get $a local.get $n i64.const 1 i64.sub i64.store
+)
+
 (func $show_int (param $x i64) (param $signed i64) (result i64)
   (local $neg i32) (local $p i32)
   local.get $signed i64.const 0 i64.ne

@@ -7,7 +7,7 @@
 | `windows`, `linux`, `linux-arm64`, `linux-riscv64`, `macos` | executable | `macos` is a signed Mach-O for Apple Silicon; `linux-riscv64` is RV64GC, static, no C library (`E0218`), no SIMD vector unit but `std.simd` works; a `windows` executable embeds a manifest (`asInvoker`: no elevation prompt) |
 | `android-arm64`, `android-x64`, `android` | `.apk` (`android` holds both) | `NativeActivity`, no Java; output in logcat tag `siq`; `--exe` writes an executable for `adb shell`; `--lib` the shared object |
 | `ios-sim`, `ios-arm64` | `NAME.app` bundle | `--exe` writes the executable alone (`xcrun simctl spawn`) |
-| `wasm` | `NAME.wasm` | WASI preview 1; no sockets, files, C, `Ptr` or `asm` (`E0218`); tasks work |
+| `wasm` | `NAME.wasm` | WASI preview 1; no sockets, files, C, `Ptr` or `asm` (`E0218`); tasks work; `@export(host)` functions are exports (below) |
 | `freestanding` | static ELF (x86-64) | `_start` returns the status in `rax` and the console address in `rdx`; no files, clocks, environment, network or C |
 | `freestanding-riscv64` | ELF kernel for QEMU `virt` | loaded at 0x80000000 (`-bios none -kernel`); output to the UART, the status ends the machine |
 
@@ -43,7 +43,22 @@ xcrun devicectl device process launch --console --device UDID dev.me.app
 
 ## wasm
 
-`NAME.wasm` imports only `wasi_snapshot_preview1` and exports `memory` and `_start`. A trap writes `error: message` to standard error and exits 101 (no call trace). Arguments, environment, clocks, sleeping and `std.task` work.
+`NAME.wasm` imports only `wasi_snapshot_preview1` and exports `memory` and `_start`, and the functions marked `@export(host)` (or `@export(c)`, which allows numbers, `Bool` and `Char` only). A trap writes `error: message` to standard error and exits 101 (no call trace). Arguments, environment, clocks, sleeping and `std.task` work.
+
+**A library for any host** (a page, node, wasmtime): a top-level function with `@export(host)` is exported under its own name. Types: integers, `Bool` and `Char` are an i64 (a `BigInt` in JavaScript; the caller keeps a `U8` or `I32` in its range, a `Bool` is 0 or 1), `Float` an f64 (a `Number`), a result may be nothing. `Str` and `Bytes` are the address of an object `[count | length | bytes]`: the module also exports `siq_alloc(n)` (a new object of `n` bytes, count 1: write the bytes at +16) and `siq_release(h)`. A `Str` argument is borrowed (the host releases the objects it made); a `Str` result is the host's to read (length at +8, bytes at +16, UTF-8) and release. Call `_start` once before the first export; memory may grow in a call, so read `memory.buffer` afresh. A trap calls `proc_exit(101)`: make it throw. Refused with `E0527` (at `siq check` when the declaration says so, else at the build): generic, `mut` or `own` parameters, lists, structs, options, `Ptr`, a `@layout(c)` struct, a name already used. `--web` is the other way (the page's functions), see `siq topic web`.
+
+```js
+const wasi = { proc_exit(c) { throw new Error("trap " + c); } };
+const imports = { wasi_snapshot_preview1: new Proxy(wasi, { get: (t, k) => t[k] ?? (() => 0) }) };
+const { instance } = await WebAssembly.instantiate(await (await fetch("kit.wasm")).arrayBuffer(), imports);
+const x = instance.exports; x._start();
+x.add3(1n, 2n, 3n);                               // Int in, Int out: 6n
+const u8 = () => new Uint8Array(x.memory.buffer);
+const put = (s) => { const b = new TextEncoder().encode(s), h = Number(x.siq_alloc(BigInt(b.length))); u8().set(b, h + 16); return BigInt(h); };
+const take = (h) => { const a = Number(h), n = Number(new DataView(x.memory.buffer).getBigInt64(a + 8, true));
+  const s = new TextDecoder().decode(u8().slice(a + 16, a + 16 + n)); x.siq_release(h); return s; };
+const arg = put("hello"); const out = take(x.shout(arg)); x.siq_release(arg);   // fn shout(s: Str) -> Str
+```
 
 ## freestanding
 

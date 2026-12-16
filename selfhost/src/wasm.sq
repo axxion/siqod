@@ -836,43 +836,102 @@ n.byte_slice(at,n.byte_len())
 // The module of the program whose functions are `funcs` and whose `main` is `main`, with the runtime
 // text `runtime`: `_start` runs `main` (and with `check_leaks` exits with 102 when objects are still
 // alive).
-// `@export(host)`: the attribute that makes a function an export of the module for the page.
-fn export_host(a:ast.Attr)->Bool{
+// `@export(host)` and `@export(c)`: the attributes that make a function an export of the module (for the page, or for any host that
+// calls a module: the C convention of a module is its exports).
+fn export_attr(a:ast.Attr)->Bool{
 if a.name.name!="export"or a.args.len()!=1{
 return false
 }
 match a.args[0].kind{
-Ident(n)=>return n=="host"
+Ident(n)=>return n=="host"or n=="c"
 _=>return false
 }
 }
+// Can `t` cross the boundary of the module? Numbers, `Bool` and `Char` are one i64 (a `Float` an f64); a `Str` or `Bytes` is the address
+// of an object the host makes with `siq_alloc` and reads at +8 (length) and +16 (bytes).
+fn crosses(t:types.Ty)->Bool{
+match t{
+TInt(_)=>true
+TFloat(_)=>true
+TBool=>true
+TChar=>true
+TStr=>true
+TBytes=>true
+_=>false
+}
+}
+// A function that waits gives its frame back, not its result.
+fn is_frame(cx:tyctx.Cx,t:types.Ty)->Bool{
+match t{
+TAdt(a,_)=>cx.adts[a].name.ends_with("$frame")
+_=>false
+}
+}
+fn is_text(t:types.Ty)->Bool{
+match t{
+TStr=>true
+TBytes=>true
+_=>false
+}
+}
 pub fn module(cx:tyctx.Cx,funcs:List[sir.Func],main:Int,check_leaks:Bool,rt_text:Str)->Res[List[Int],List[Str]]{
-// The `@export(host)` functions: top-level functions with that attribute, whatever `main` reaches or not.
+// The `@export` functions: top-level functions with that attribute, whatever `main` reaches or not.
 var exported:List[(Str,Int)]=[]
+var texts=false
 for item in cx.items{
-if item.attrs.any(|a|export_host(a)){
+if item.attrs.any(|a|export_attr(a)){
 match item.kind{
 Fn(d)=>{
+var found=false
 if d.generics.is_empty()and d.body.is_some(){
 for k in 0..funcs.len(){
 if funcs[k].name==d.name.name and not exported.any(|e|e.1==k){
 exported.push((last_part(d.name.name),k))
+found=true
+for p in funcs[k].params{
+if not crosses(p)and not is_frame(cx,p){
+return err(["error[E0527]: `{d.name.name}` is exported but its parameter of type `{cx.show(p)}` cannot cross the boundary of a `--target wasm` module: use `Int` or another integer type, `Float`, `Bool`, `Char`, `Str` or `Bytes` (see `siq explain E0527`)"])
+}
+if is_text(p){
+texts=true
 }
 }
+if not funcs[k].mut_params.is_empty(){
+return err(["error[E0527]: `{d.name.name}` is exported but has a `mut` parameter, which a module gives back as a second result; take the value, return the new one (see `siq explain E0527`)"])
+}
+if funcs[k].ret!=types.Ty.TUnit and not crosses(funcs[k].ret)and not is_frame(cx,funcs[k].ret){
+return err(["error[E0527]: `{d.name.name}` is exported but its result of type `{cx.show(funcs[k].ret)}` cannot cross the boundary of a `--target wasm` module: return `Int` or another integer type, `Float`, `Bool`, `Char`, `Str` or `Bytes` (see `siq explain E0527`)"])
+}
+if is_text(funcs[k].ret){
+texts=true
+}
+}
+}
+}
+if not found{
+return err(["error[E0527]: `{d.name.name}` is declared `@export` but the module has no export for it: an export is a plain function of the program, without generic parameters, in the file or package that is built (see `siq explain E0527`)"])
 }
 }
 _=>{}
 }
 }
 }
+for k in 0..exported.len(){
+let n=exported[k].0
+var twice=false
+for j in 0..k{
+if exported[j].0==n{
+twice=true
+}
+}
+if n=="memory"or n=="_start"or n=="siq_alloc"or n=="siq_release"or twice{
+return err(["error[E0527]: the export name `{n}` is taken (the module has `memory`, `_start`, `siq_alloc` and `siq_release` of its own, and an export name is the last part of the function's name: two exports cannot share it); rename the function (see `siq explain E0527`)"])
+}
+}
 // An export that waits (it calls a closure of a shape some task body has: such closures are frames) cannot be
 // called by the page: it would give a frame back and run nothing.
 for e in exported{
-let waits=match funcs[e.1].ret{
-TAdt(a,_)=>cx.adts[a].name.ends_with("$frame")
-_=>false
-}
-if waits{
+if is_frame(cx,funcs[e.1].ret){
 return err(["`{funcs[e.1].name}` is exported with `@export(host)` but waits: it calls a closure of a type that a task body of the program has too (a task body of type `||->()` makes every `||->()` closure a frame, the page's handlers among them); give the task bodies a result (`||->Int`)"])
 }
 }
@@ -950,6 +1009,10 @@ index.set(i,m.reserve())
 }
 for e in exported{
 m.exports.push((e.0,index[e.1]))
+}
+if texts{
+m.exports.push(("siq_alloc",m.rt_index("host_alloc")))
+m.exports.push(("siq_release",m.rt_index("host_release")))
 }
 let start=m.reserve()
 for i in needed{
