@@ -1119,10 +1119,12 @@ use std.uefi
 fn main()!unsafe{
 io.print(\"before exit\")
 var flags=0
+// The text after the exit goes to COM1 (`out` is a ring 0 instruction: tests/uefi_qemu.rs shows that on a machine); in this process there is no serial port, so it is turned off.
+uefi.set_serial_after_exit(false)
 match uefi.exit_boot_services(){
 ok(m)=>{
 flags+=1
-io.print(\"after the exit nothing is written\")
+io.print(\"after the exit nothing is written (serial off)\")
 if uefi.exited(){
 flags+=2
 }

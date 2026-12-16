@@ -4032,7 +4032,8 @@ pub const UEFI_ARENA=16777216
 /// and `std.uefi` reads and writes it (the offsets are the ones `compiler/std/uefi.sq` names). `UW_*` are byte offsets.
 /// 0 the image handle, 8 the system table (both from `efi_main`), 16 non-zero once `ExitBootServices` has returned (`uefi_puts` then writes nothing and the
 /// heap takes no more pages), 24 the stack limit's budget in bytes, 32 and 40 the region the heap carves from (next free byte, end), 48 the number of regions
-/// taken from `AllocatePages`, 56 the pages taken, 64 to 319 sixteen regions (base, pages), 320 the stack pointer at the entry.
+/// taken from `AllocatePages`, 56 the pages taken, 64 to 319 sixteen regions (base, pages), 320 the stack pointer at the entry, 328 non-zero when `io.print` is to
+/// write nothing after the exit (the default, 0, is COM1: 9.589), 336 non-zero once the 16550 has been programmed.
 pub const UEFI_WORDS=512
 pub const UW_EXITED=16
 pub const UW_BUDGET=24
@@ -4042,6 +4043,8 @@ pub const UW_COUNT=48
 pub const UW_PAGES=56
 pub const UW_REGIONS=64
 pub const UW_STACK=320
+pub const UW_QUIET=328
+pub const UW_COMINIT=336
 /// The words of the runtime's own data that a UEFI application uses (the ones macOS and Windows use for a directory and a TLS slot): the address of the words block
 /// and the lowest address the stack may reach (a function whose frame would go below it traps: `stack overflow`).
 pub const D_UEFI_WORDS=144
@@ -4454,6 +4457,13 @@ let three=a.new_label()
 let have=a.new_label()
 let cont=a.new_label()
 let bmp=a.new_label()
+let serial=a.new_label()
+let sready=a.new_label()
+let sloop=a.new_label()
+let splain=a.new_label()
+let send=a.new_label()
+let spin=a.new_label()
+let sgo=a.new_label()
 let saved=[RBX,RBP,R12,RAX,R9,R10,R11]
 a.align(16,0xCC)
 a.bind(puts)
@@ -4465,10 +4475,10 @@ a.alu_ri(x64.ALU_SUB,B64,RSP,544)
 a.load(B64,RAX,x64.mem_data(words+8))
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_E,done)
-// After `ExitBootServices` the console is gone: nothing is written (`std.uefi`).
+// After `ExitBootServices` the console is gone: the text goes to COM1 (9.589) unless the program asked for none.
 a.load(B64,RBX,x64.mem_data(words+UW_EXITED))
 a.test_rr(B64,RBX,RBX)
-a.jcc(x64.CC_NE,done)
+a.jcc(x64.CC_NE,serial)
 a.load(B64,RBX,x64.mem_indexed(RAX,RSI,1,0))
 a.test_rr(B64,RBX,RBX)
 a.jcc(x64.CC_E,done)
@@ -4583,6 +4593,55 @@ a.alu_ri(x64.ALU_ADD,B64,RSP,544)
 for r in saved.reversed(){
 a.pop(r)
 }
+a.ret()
+// After the exit: the bytes of the text to the first serial port, a carriage return before each line feed (a terminal), once the 16550 has been
+// programmed (115200 baud, 8N1, FIFO on, no interrupts). Each byte waits for the transmitter (bit 5 of the line status) at most 65536 polls, so a
+// machine with no such port loses the text and does not stop. `send` takes the byte in r9 and keeps every register but rax, rcx and rdx.
+a.bind(serial)
+a.load(B64,RBX,x64.mem_data(words+UW_QUIET))
+a.test_rr(B64,RBX,RBX)
+a.jcc(x64.CC_NE,done)
+a.load(B64,RBX,x64.mem_data(words+UW_COMINIT))
+a.test_rr(B64,RBX,RBX)
+a.jcc(x64.CC_NE,sready)
+for pv in [(1017,0),(1019,128),(1016,1),(1017,0),(1019,3),(1018,199),(1020,11)]{
+a.mov_ri(RDX,pv.0)
+a.mov_ri(RAX,pv.1)
+a.io_out_dx(8)
+}
+a.mov_ri(RBX,1)
+a.store(B64,x64.mem_data(words+UW_COMINIT),RBX)
+a.bind(sready)
+a.load(B64,R12,x64.mem_base(RDI,8))
+a.lea(RBP,x64.mem_base(RDI,16))
+a.bind(sloop)
+a.test_rr(B64,R12,R12)
+a.jcc(x64.CC_E,done)
+a.load(B8,R9,x64.mem_base(RBP,0))
+a.alu_ri(x64.ALU_ADD,B64,RBP,1)
+a.alu_ri(x64.ALU_SUB,B64,R12,1)
+a.alu_ri(x64.ALU_CMP,B64,R9,10)
+a.jcc(x64.CC_NE,splain)
+a.mov_ri(R9,13)
+a.call(send)
+a.mov_ri(R9,10)
+a.bind(splain)
+a.call(send)
+a.jmp(sloop)
+a.bind(send)
+a.mov_ri(RCX,65536)
+a.bind(spin)
+a.mov_ri(RDX,1021)
+a.io_in_dx(8)
+a.alu_ri(x64.ALU_AND,B64,RAX,32)
+a.jcc(x64.CC_NE,sgo)
+a.alu_ri(x64.ALU_SUB,B64,RCX,1)
+a.jcc(x64.CC_NE,spin)
+a.ret()
+a.bind(sgo)
+a.mov_ri(RDX,1016)
+a.mov_rr(B64,RAX,R9)
+a.io_out_dx(8)
 a.ret()
 }
 // `rax` = the next `rsi` bytes of the arena at data offset `arena`; jumps to `fail` when it is used up.

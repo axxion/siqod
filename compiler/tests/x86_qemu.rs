@@ -391,3 +391,68 @@ x86.out8(0xF4, 21)
     assert_eq!(status, 43, "isa-debug-exit: 2 * 21 + 1: {text}");
     assert!(text.contains("ticks counted true woke true\n"), "{text}");
 }
+
+/// 9.589: text after `exit_boot_services`. The console protocol is gone, and `io.print` writes to COM1 by itself: the line comes with a carriage return before the line feed
+/// (the script removes it), the 16550 is programmed once at the first byte, `uefi.set_serial_after_exit(false)` silences it and `true` brings it back, `std.serial` writes
+/// the same port (a string, one byte, 16 hexadecimal digits, a decimal number, the line status) and a text of several kilobytes arrives whole (the transmitter's
+/// readiness is waited for, byte by byte). The machine ends through `isa-debug-exit`.
+#[test]
+fn text_after_the_exit_goes_to_serial() {
+    let src = r#"use std.uefi
+use std.x86
+use std.serial
+fn main()!unsafe!ring0{
+io.print("before the exit")
+match uefi.exit_boot_services(){
+err(e)=>io.print("exit failed {e}")
+ok(_)=>{
+io.print("first line after the exit")
+io.write("no newline|")
+io.print("accents \u{e9}\u{20ac} and a line\nbreak")
+uefi.set_serial_after_exit(false)
+io.print("this line is silenced")
+uefi.set_serial_after_exit(true)
+io.print("loud again {uefi.serial_after_exit()}")
+unsafe{
+serial.write("serial string\n")
+serial.put(65)
+serial.newline()
+serial.hex(0xDEADBEEF01234567)
+serial.newline()
+serial.dec(18446744073709551615)
+serial.newline()
+serial.dec(0)
+serial.newline()
+serial.dec(1005)
+serial.newline()
+io.print("ready {serial.ready()}")
+}
+var big=""
+for k in 0..400{
+big="{big}0123456789abcdefghijklmnopqrstuvwxyz-{k}\n"
+}
+io.write(big)
+io.print("end of the big text")
+unsafe{
+x86.out8(0xF4,7)
+}
+}
+}
+}
+"#;
+    let Some((text, status)) = run_image("serial-after-exit", src) else { return };
+    assert_eq!(status, 15, "isa-debug-exit: 2 * 7 + 1");
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines.iter().position(|l| *l == "first line after the exit").unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(&lines[at..at + 4], &["first line after the exit", "no newline|accents \u{e9}\u{20ac} and a line", "break", "loud again true"], "{text}");
+    assert!(!text.contains("silenced"), "{text}");
+    assert_eq!(&lines[at + 4..at + 9], &["serial string", "A", "DEADBEEF01234567", "18446744073709551615", "0"], "{text}");
+    assert_eq!(lines[at + 9], "1005");
+    assert_eq!(lines[at + 10], "ready true");
+    for k in 0..400 {
+        assert_eq!(lines[at + 11 + k], format!("0123456789abcdefghijklmnopqrstuvwxyz-{k}"), "line {k}");
+    }
+    assert_eq!(lines[at + 411], "end of the big text");
+    // The text before the exit came through the firmware's console, the same line.
+    assert!(text.contains("before the exit\n"), "{text}");
+}
