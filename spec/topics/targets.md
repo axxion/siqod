@@ -63,7 +63,7 @@ const arg = put("hello"); const out = take(x.shout(arg)); x.siq_release(arg);   
 
 ## freestanding
 
-`io.print` and traps write to a console buffer in the image (a length word, then 64 KiB); memory comes from a 256 MiB arena. Attributes for kernels: `@interrupt(N)` (RISC-V: the cause; x86-64, `freestanding` and `uefi-x86_64`: the vector, with `!noalloc !nopanic`: `siq topic x86`), `@layout(c)`, `@arena(bytes)`; `@section` and `@no_mangle` are accepted and do nothing (9.583).
+`io.print` and traps write to a console buffer in the image (a length word, then 64 KiB); memory comes from a 256 MiB arena. Attributes for kernels: `@interrupt(N)` (RISC-V: the cause; x86-64, `freestanding` and `uefi-x86_64`: the vector, with `!noalloc !nopanic`: `siq topic x86`), `@layout(c)`, `@arena(bytes)`; `@section` and `@no_mangle` are refused (E0531).
 
 `freestanding-riscv64` is a kernel image for `qemu-system-riscv64 -machine virt -bios none -kernel NAME -nographic`: `_start` sets the stack and the trap vector, `io.print` and traps write to the 16550 UART, a 64 MiB arena, and the program's status (0, 101 after a trap) ends the emulator with that exit status. A hardware exception is a trap (`invalid memory access`, with the trace).
 
