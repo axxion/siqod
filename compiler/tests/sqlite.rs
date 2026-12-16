@@ -1295,7 +1295,7 @@ fn the_writer_api_scopes_transactions_reports_busy_and_full_and_keeps_pairs_in_o
     let pkg = package("sqlite-rw");
     let o = common::siq_in(&pkg, &["test", "src/rw.sq"]);
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
-    assert!(o.stdout.contains("8 passed, 0 failed"), "{}", o.stdout);
+    assert!(o.stdout.contains("9 passed, 0 failed"), "{}", o.stdout);
     let _ = std::fs::remove_dir_all(&pkg);
 }
 
