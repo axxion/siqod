@@ -1,0 +1,98 @@
+// Siqod Effect -> Kernel Capability lowering and Meta's Agents Rule of Two policy check.
+use pkg.cspace
+@derive(Eq,Show)
+pub enum EffectSpec{
+FsRead(Str)
+FsWrite(Str)
+Net(Str)
+Secret(Str)
+Device(Int)
+UntrustedInput
+}
+@derive(Eq,Show)
+pub struct RuleOfTwoReport{
+pub private_read:Bool
+pub untrusted_input:Bool
+pub egress_or_mutate:Bool
+pub violated:Bool
+}
+/// Evaluate Meta's Agents Rule of Two on a declared effect list.
+/// Violation occurs when all three legs (private_read, untrusted_input, egress_or_mutate) hold.
+pub fn check_rule_of_two(effects:List[EffectSpec])->RuleOfTwoReport{
+var priv=false
+var untrusted=false
+var egress=false
+for e in effects{
+match e{
+FsRead(_)=>priv=true
+Secret(_)=>priv=true
+UntrustedInput=>untrusted=true
+FsWrite(_)=>egress=true
+Net(_)=>{
+untrusted=true
+egress=true
+}
+Device(_)=>{}
+}
+}
+RuleOfTwoReport{private_read:priv,untrusted_input:untrusted,egress_or_mutate:egress,violated:priv and untrusted and egress}
+}
+/// Lower a validated Siqod effect ceiling into an initial kernel CSpace.
+/// Refuses unattended Rule of Two violations unless `human_approved` is true.
+pub fn lower_effects(effects:List[EffectSpec],human_approved:Bool)->Res[cspace.CSpace,Str]{
+let r=check_rule_of_two(effects)
+if r.violated and not human_approved{
+return err("Rule of Two violation: private read + untrusted input + egress/mutation requires human approval")
+}
+var cs=cspace.new_cspace()
+for e in effects{
+match e{
+FsRead(p)=>{
+let _h=cspace.insert(mut cs,cspace.CapKind.FsRead(p),cspace.RIGHT_READ)
+}
+FsWrite(p)=>{
+let _h=cspace.insert(mut cs,cspace.CapKind.FsWrite(p),cspace.RIGHT_WRITE)
+}
+Net(host)=>{
+let _h=cspace.insert(mut cs,cspace.CapKind.Net(host),cspace.RIGHT_READ|cspace.RIGHT_WRITE)
+}
+Secret(k)=>{
+let _h=cspace.insert(mut cs,cspace.CapKind.Secret(k),cspace.RIGHT_READ)
+}
+Device(bdf)=>{
+let _h=cspace.insert(mut cs,cspace.CapKind.Device(bdf),cspace.RIGHT_READ|cspace.RIGHT_WRITE)
+}
+UntrustedInput=>{
+let _h=cspace.insert(mut cs,cspace.CapKind.UntrustedInput,cspace.RIGHT_READ)
+}
+}
+}
+ok(cs)
+}
+test"rule of two blocks private read + untrusted input + egress without approval"{
+let danger=[EffectSpec.Secret("api_key"),EffectSpec.UntrustedInput,EffectSpec.FsWrite("/out")]
+let rep=check_rule_of_two(danger)
+assert rep.violated
+assert lower_effects(danger,false).is_err()
+// Explicit out-of-band human approval allows lowering
+let cs=lower_effects(danger,true).unwrap()
+assert cs.slots.len()==3
+}
+test"rule of two blocks secret + net without approval (net implies untrusted + egress)"{
+let exfil=[EffectSpec.FsRead("/private"),EffectSpec.Net("example.com")]
+assert check_rule_of_two(exfil).violated
+assert lower_effects(exfil,false).is_err()
+}
+test"rule of two allows any two of three legs"{
+// Private read + local write (no untrusted input) -> allowed
+let a=[EffectSpec.FsRead("/docs"),EffectSpec.FsWrite("/out")]
+assert not check_rule_of_two(a).violated
+assert lower_effects(a,false).is_ok()
+// Untrusted input + private read (no egress/write) -> allowed
+let b=[EffectSpec.FsRead("/docs"),EffectSpec.UntrustedInput]
+assert not check_rule_of_two(b).violated
+assert lower_effects(b,false).is_ok()
+// Pure domain (no effects) -> empty CSpace
+let c=lower_effects([],false).unwrap()
+assert c.slots.is_empty()
+}

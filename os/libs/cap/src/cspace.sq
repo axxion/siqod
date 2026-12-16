@@ -1,0 +1,125 @@
+// Generation-tagged Capability Space (CSpace) with monotone attenuation and revocation.
+pub const RIGHT_READ:U32=1
+pub const RIGHT_WRITE:U32=2
+pub const RIGHT_EXEC:U32=4
+pub const RIGHT_GRANT:U32=8
+pub const RIGHT_DERIVE:U32=16
+pub const RIGHTS_ALL:U32=31
+@derive(Eq,Show)
+pub enum CapKind{
+FsRead(Str)
+FsWrite(Str)
+Net(Str)
+Secret(Str)
+Device(Int)
+Channel(Int)
+Vmo(Int)
+UntrustedInput
+}
+@derive(Eq,Show)
+pub struct CapHandle{
+pub slot:Int
+pub gen:Int
+}
+@derive(Eq,Show)
+pub struct CapEntry{
+pub kind:CapKind
+pub rights:U32
+pub gen:Int
+pub active:Bool
+}
+pub struct CSpace{
+pub slots:List[CapEntry]
+pub next_gen:Int
+}
+pub fn new_cspace()->CSpace{
+CSpace{slots:[],next_gen:1}
+}
+/// Mint a new capability slot with a fresh monotonic generation number.
+pub fn insert(mut cs:CSpace,kind:CapKind,rights:U32)->CapHandle{
+let g=cs.next_gen
+cs.next_gen+=1
+let clean_rights=rights&RIGHTS_ALL
+var i=0
+while i<cs.slots.len(){
+if not cs.slots[i].active{
+cs.slots[i]=CapEntry{kind:kind,rights:clean_rights,gen:g,active:true}
+return CapHandle{slot:i,gen:g}
+}
+i+=1
+}
+let slot=cs.slots.len()
+cs.slots.push(CapEntry{kind:kind,rights:clean_rights,gen:g,active:true})
+CapHandle{slot:slot,gen:g}
+}
+/// Validate handle, generation, active flag, and required rights.
+pub fn lookup(cs:CSpace,h:CapHandle,required:U32)->Res[CapEntry,Str]{
+if h.slot<0 or h.slot>=cs.slots.len(){
+return err("capability slot out of range")
+}
+let e=cs.slots[h.slot]
+if not e.active{
+return err("capability revoked")
+}
+if e.gen!=h.gen{
+return err("stale capability handle generation")
+}
+if(e.rights&required)!=required{
+return err("insufficient capability rights")
+}
+ok(e)
+}
+/// Monotone attenuation: derive a new handle with a subset of rights.
+/// Fails if the parent lacks RIGHT_DERIVE or if `new_rights` attempts escalation.
+pub fn derive(mut cs:CSpace,h:CapHandle,new_rights:U32)->Res[CapHandle,Str]{
+let parent=lookup(cs,h,RIGHT_DERIVE)?
+let requested=new_rights&RIGHTS_ALL
+if(requested&~parent.rights)!=0{
+return err("cannot escalate capability rights")
+}
+ok(insert(mut cs,parent.kind,requested))
+}
+/// Revoke a capability slot; any future lookup with `h` fails, even if the slot is reused.
+pub fn revoke(mut cs:CSpace,h:CapHandle)->Res[(),Str]{
+let e=lookup(cs,h,0)?
+cs.slots[h.slot]=CapEntry{kind:e.kind,rights:0,gen:e.gen,active:false}
+ok(())
+}
+test"cspace insert, lookup, attenuate, escalate-reject, and ABA-safe revoke"{
+var cs=new_cspace()
+let h1=insert(mut cs,CapKind.FsRead("/docs"),RIGHT_READ|RIGHT_DERIVE)
+let e1=lookup(cs,h1,RIGHT_READ).unwrap()
+assert e1.kind==CapKind.FsRead("/docs")
+// Missing WRITE right fails
+assert lookup(cs,h1,RIGHT_WRITE).is_err()
+// Attenuate to read-only (no DERIVE)
+let h2=derive(mut cs,h1,RIGHT_READ).unwrap()
+assert lookup(cs,h2,RIGHT_READ).is_ok()
+// Cannot derive further from h2
+assert derive(mut cs,h2,RIGHT_READ).is_err()
+// Cannot escalate from h1 to WRITE
+assert derive(mut cs,h1,RIGHT_READ|RIGHT_WRITE).is_err()
+// Revoke h1 and reuse slot -> old h1 handle must still fail (ABA protection)
+revoke(mut cs,h1).unwrap()
+assert lookup(cs,h1,0).is_err()
+let h3=insert(mut cs,CapKind.Vmo(7),RIGHT_READ)
+assert h3.slot==h1.slot
+assert h3.gen!=h1.gen
+assert lookup(cs,h1,0).is_err()
+assert lookup(cs,h3,RIGHT_READ).is_ok()
+}
+prop"cspace derive never amplifies rights"(parent_raw:Int,req_raw:Int){
+var cs=new_cspace()
+let p_rights=((parent_raw&31).to[U32]())|RIGHT_DERIVE
+let req=(req_raw&31).to[U32]()
+let h=insert(mut cs,CapKind.Channel(1),p_rights)
+match derive(mut cs,h,req){
+ok(child)=>{
+let ce=lookup(cs,child,0).unwrap()
+assert(ce.rights&~p_rights)==0
+}
+err(_)=>{
+assert(req&~p_rights)!=0
+}
+}
+}

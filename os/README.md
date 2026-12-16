@@ -1,0 +1,25 @@
+# SiqodOS (`os/`)
+
+SiqodOS is a bare-metal x86-64 UEFI capability microkernel written in 100% Siqod.
+
+## Active Scope
+Phases 0–2 are active:
+- Pure, host-testable kernel core libraries under `libs/` (`arch_x86`, `boot_parse`, `mm`, `cap`, `ipc`).
+- UEFI x86-64 boot, PML4 memory management, APIC interrupts, Ring 3 isolation, CSpace capabilities, zero-copy IPC, and SMP.
+- Built-in local LLM runtime and AI-first intent shell (Phases 4–5) are deferred until the language and kernel core mature.
+
+## Documentation
+- [docs/RESEARCH.md](docs/RESEARCH.md) — Literature synthesis and compiler audit
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System and security architecture
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Phased engineering roadmap and verification gates
+- [REQUESTS.md](REQUESTS.md) — Open compiler requests coordinated with the main Siqod compiler track
+
+## Running Host Tests
+Each package under `libs/` is a standalone pure Siqod package with zero `unsafe` code and zero external dependencies:
+
+```sh
+siq check
+siq fmt --check
+siq test
+siq test --sim
+```

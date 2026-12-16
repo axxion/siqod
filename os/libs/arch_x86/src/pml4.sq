@@ -1,0 +1,312 @@
+// x86-64 4-level PML4 page table builder, W^X enforcer, and translation oracle.
+// Pure Siqod: produces exact 64-bit hardware page-table entries and 4096-byte tables.
+use pkg.gdt
+pub const FLAG_PRESENT:U64=0x001
+pub const FLAG_WRITABLE:U64=0x002
+pub const FLAG_USER:U64=0x004
+pub const FLAG_WRITE_THROUGH:U64=0x008
+pub const FLAG_NO_CACHE:U64=0x010
+pub const FLAG_HUGE:U64=0x080
+pub const FLAG_GLOBAL:U64=0x100
+pub const FLAG_NX:U64=0x8000000000000000
+pub const ADDR_MASK:U64=0x000FFFFFFFFFF000
+pub const PAGE_4K:U64=4096
+pub const PAGE_2M:U64=2097152
+@derive(Eq,Show)
+pub struct PagePerms{
+pub writable:Bool
+pub executable:Bool
+pub user:Bool
+pub no_cache:Bool
+pub write_through:Bool
+pub global:Bool
+}
+pub fn kernel_rx()->PagePerms{
+PagePerms{writable:false,executable:true,user:false,no_cache:false,write_through:false,global:true}
+}
+pub fn kernel_rw()->PagePerms{
+PagePerms{writable:true,executable:false,user:false,no_cache:false,write_through:false,global:true}
+}
+pub fn kernel_mmio()->PagePerms{
+PagePerms{writable:true,executable:false,user:false,no_cache:true,write_through:true,global:false}
+}
+pub fn user_rx()->PagePerms{
+PagePerms{writable:false,executable:true,user:true,no_cache:false,write_through:false,global:false}
+}
+pub fn user_rw()->PagePerms{
+PagePerms{writable:true,executable:false,user:true,no_cache:false,write_through:false,global:false}
+}
+/// True iff `va` is a canonical 48-bit x86-64 virtual address.
+pub fn is_canonical(va:U64)->Bool{
+let top=va>>47
+top==0 or top==0x1FFFF
+}
+pub fn pml4_idx(va:U64)->Int{
+((va>>39)&0x1FF).to[Int]()
+}
+pub fn pdpt_idx(va:U64)->Int{
+((va>>30)&0x1FF).to[Int]()
+}
+pub fn pd_idx(va:U64)->Int{
+((va>>21)&0x1FF).to[Int]()
+}
+pub fn pt_idx(va:U64)->Int{
+((va>>12)&0x1FF).to[Int]()
+}
+/// Build a single hardware leaf entry, enforcing W^X and alignment.
+pub fn make_leaf_entry(phys:U64,perms:PagePerms,huge_2m:Bool)->Res[U64,Str]{
+if perms.writable and perms.executable{
+return err("W^X violation: page cannot be both writable and executable")
+}
+let align=if huge_2m{PAGE_2M}else{PAGE_4K}
+if(phys&(align-1))!=0{
+return err("physical address is not aligned to page size")
+}
+if(phys&~ADDR_MASK)!=0{
+return err("physical address exceeds 52-bit hardware limit")
+}
+var e=phys|FLAG_PRESENT
+if perms.writable{
+e=e|FLAG_WRITABLE
+}
+if not perms.executable{
+e=e|FLAG_NX
+}
+if perms.user{
+e=e|FLAG_USER
+}
+if perms.write_through{
+e=e|FLAG_WRITE_THROUGH
+}
+if perms.no_cache{
+e=e|FLAG_NO_CACHE
+}
+if perms.global{
+e=e|FLAG_GLOBAL
+}
+if huge_2m{
+e=e|FLAG_HUGE
+}
+ok(e)
+}
+pub struct PageTables{
+pub tables:List[List[U64]]
+pub base_phys:U64
+}
+fn empty_table()->List[U64]{
+var t:List[U64]=[]
+var i=0
+while i<512{
+t.push(0)
+i+=1
+}
+t
+}
+/// Create a new 4-level page table set whose physical backing frames start at `base_phys`.
+pub fn new_tables(base_phys:U64)->Res[PageTables,Str]{
+if(base_phys&(PAGE_4K-1))!=0{
+return err("base_phys must be 4 KiB aligned")
+}
+ok(PageTables{tables:[empty_table()],base_phys:base_phys})
+}
+fn table_phys(pt:PageTables,id:Int)->U64{
+pt.base_phys+id.to[U64]()*PAGE_4K
+}
+fn table_id_from_phys(pt:PageTables,phys:U64)->Res[Int,Str]{
+if phys<pt.base_phys{
+return err("table physical address below pool base")
+}
+let diff=phys-pt.base_phys
+if(diff&(PAGE_4K-1))!=0{
+return err("unaligned table address")
+}
+let id=(diff>>12).to[Int]()
+if id<0 or id>=pt.tables.len(){
+return err("table id out of range")
+}
+ok(id)
+}
+fn ensure_next_table(mut pt:PageTables,parent_id:Int,idx:Int,user:Bool)->Res[Int,Str]{
+let cur=pt.tables[parent_id][idx]
+if(cur&FLAG_PRESENT)!=0{
+if(cur&FLAG_HUGE)!=0{
+return err("cannot descend into huge page entry")
+}
+if user and(cur&FLAG_USER)==0{
+pt.tables[parent_id][idx]=cur|FLAG_USER
+}
+return table_id_from_phys(pt,cur&ADDR_MASK)
+}
+let new_id=pt.tables.len()
+pt.tables.push(empty_table())
+var entry=table_phys(pt,new_id)|FLAG_PRESENT|FLAG_WRITABLE
+if user{
+entry=entry|FLAG_USER
+}
+pt.tables[parent_id][idx]=entry
+ok(new_id)
+}
+/// Map a 4 KiB page at canonical `va` -> `phys` with W^X enforcement.
+pub fn map_4k(mut pt:PageTables,va:U64,phys:U64,perms:PagePerms)->Res[(),Str]{
+if not is_canonical(va){
+return err("non-canonical virtual address")
+}
+if(va&(PAGE_4K-1))!=0{
+return err("virtual address not 4 KiB aligned")
+}
+let leaf=make_leaf_entry(phys,perms,false)?
+let pdpt_id=ensure_next_table(mut pt,0,pml4_idx(va),perms.user)?
+let pd_id=ensure_next_table(mut pt,pdpt_id,pdpt_idx(va),perms.user)?
+let pt_id=ensure_next_table(mut pt,pd_id,pd_idx(va),perms.user)?
+let i=pt_idx(va)
+if(pt.tables[pt_id][i]&FLAG_PRESENT)!=0{
+return err("virtual address already mapped")
+}
+pt.tables[pt_id][i]=leaf
+ok(())
+}
+/// Map a 2 MiB HugePage at canonical `va` -> `phys` with W^X enforcement.
+pub fn map_2m(mut pt:PageTables,va:U64,phys:U64,perms:PagePerms)->Res[(),Str]{
+if not is_canonical(va){
+return err("non-canonical virtual address")
+}
+if(va&(PAGE_2M-1))!=0{
+return err("virtual address not 2 MiB aligned")
+}
+let leaf=make_leaf_entry(phys,perms,true)?
+let pdpt_id=ensure_next_table(mut pt,0,pml4_idx(va),perms.user)?
+let pd_id=ensure_next_table(mut pt,pdpt_id,pdpt_idx(va),perms.user)?
+let i=pd_idx(va)
+if(pt.tables[pd_id][i]&FLAG_PRESENT)!=0{
+return err("2 MiB virtual range already mapped")
+}
+pt.tables[pd_id][i]=leaf
+ok(())
+}
+/// Unmap a 4 KiB page and return its previously mapped physical frame address.
+pub fn unmap_4k(mut pt:PageTables,va:U64)->Res[U64,Str]{
+if not is_canonical(va)or(va&(PAGE_4K-1))!=0{
+return err("invalid virtual address")
+}
+let e4=pt.tables[0][pml4_idx(va)]
+if(e4&FLAG_PRESENT)==0{
+return err("not mapped")
+}
+let pdpt_id=table_id_from_phys(pt,e4&ADDR_MASK)?
+let e3=pt.tables[pdpt_id][pdpt_idx(va)]
+if(e3&FLAG_PRESENT)==0{
+return err("not mapped")
+}
+let pd_id=table_id_from_phys(pt,e3&ADDR_MASK)?
+let e2=pt.tables[pd_id][pd_idx(va)]
+if(e2&FLAG_PRESENT)==0 or(e2&FLAG_HUGE)!=0{
+return err("not a 4 KiB mapping")
+}
+let pt_id=table_id_from_phys(pt,e2&ADDR_MASK)?
+let i=pt_idx(va)
+let e1=pt.tables[pt_id][i]
+if(e1&FLAG_PRESENT)==0{
+return err("not mapped")
+}
+pt.tables[pt_id][i]=0
+ok(e1&ADDR_MASK)
+}
+/// Independent hardware page-walk oracle: translate `va` -> (phys_addr, raw_leaf_entry).
+pub fn translate(pt:PageTables,va:U64)->Res[(U64,U64),Str]{
+if not is_canonical(va){
+return err("non-canonical address")
+}
+let e4=pt.tables[0][pml4_idx(va)]
+if(e4&FLAG_PRESENT)==0{
+return err("PML4 not present")
+}
+let pdpt_id=table_id_from_phys(pt,e4&ADDR_MASK)?
+let e3=pt.tables[pdpt_id][pdpt_idx(va)]
+if(e3&FLAG_PRESENT)==0{
+return err("PDPT not present")
+}
+let pd_id=table_id_from_phys(pt,e3&ADDR_MASK)?
+let e2=pt.tables[pd_id][pd_idx(va)]
+if(e2&FLAG_PRESENT)==0{
+return err("PD not present")
+}
+if(e2&FLAG_HUGE)!=0{
+let base=e2&ADDR_MASK
+let off=va&(PAGE_2M-1)
+return ok((base+off,e2))
+}
+let pt_id=table_id_from_phys(pt,e2&ADDR_MASK)?
+let e1=pt.tables[pt_id][pt_idx(va)]
+if(e1&FLAG_PRESENT)==0{
+return err("PT not present")
+}
+let base=e1&ADDR_MASK
+let off=va&(PAGE_4K-1)
+ok((base+off,e1))
+}
+/// Serialize one 512-entry hardware page table to 4096 little-endian bytes.
+pub fn table_bytes(pt:PageTables,table_id:Int)->Res[List[U8],Str]{
+if table_id<0 or table_id>=pt.tables.len(){
+return err("invalid table_id")
+}
+var out:List[U8]=[]
+for e in pt.tables[table_id]{
+for b in gdt.encode_u64_le(e){
+out.push(b)
+}
+}
+ok(out)
+}
+test"pml4 W^X and canonical enforcement"{
+let bad=PagePerms{writable:true,executable:true,user:false,no_cache:false,write_through:false,global:false}
+assert make_leaf_entry(0x1000,bad,false).is_err()
+assert not is_canonical(0x0000800000000000)
+assert is_canonical(0x00007FFFFFFFFFFF)
+assert is_canonical(0xFFFF800000000000)
+assert is_canonical(0xFFFFFFFF80000000)
+}
+test"pml4 4k and 2m map, translate, unmap, and 4096-byte serialization"{
+var pt=new_tables(0x100000).unwrap()
+let kva:U64=0xFFFFFFFF80000000
+let kphys:U64=0x200000
+map_4k(mut pt,kva,kphys,kernel_rx()).unwrap()
+let res=translate(pt,kva+0x123).unwrap()
+assert res.0==kphys+0x123
+// Kernel RX must have PRESENT | GLOBAL, and NOT WRITABLE, NOT NX, NOT USER
+assert(res.1&FLAG_PRESENT)!=0
+assert(res.1&FLAG_GLOBAL)!=0
+assert(res.1&FLAG_WRITABLE)==0
+assert(res.1&FLAG_NX)==0
+assert(res.1&FLAG_USER)==0
+// Duplicate mapping rejected
+assert map_4k(mut pt,kva,0x300000,kernel_rw()).is_err()
+// 2 MiB HugePage mapping for tensor / HHDM pool
+let hva:U64=0xFFFF800000400000
+let hphys:U64=0x00400000
+map_2m(mut pt,hva,hphys,kernel_rw()).unwrap()
+let hres=translate(pt,hva+0x12345).unwrap()
+assert hres.0==hphys+0x12345
+assert(hres.1&FLAG_HUGE)!=0
+assert(hres.1&FLAG_NX)!=0
+// Root PML4 serializes to exactly 4096 bytes
+let raw=table_bytes(pt,0).unwrap()
+assert raw.len()==4096
+// Unmap 4K page
+let freed=unmap_4k(mut pt,kva).unwrap()
+assert freed==kphys
+assert translate(pt,kva).is_err()
+}
+prop"pml4 map_4k translate round trip"(page_idx:Int,phys_idx:Int,off:Int,is_user:Bool){
+let vpage=(page_idx&0xFFFF).to[U64]()
+let ppage=((phys_idx&0xFFFF)+16).to[U64]()
+let byte_off=(off&0xFFF).to[U64]()
+let va=if is_user{0x0000000000400000+vpage*PAGE_4K}else{0xFFFFFFFF80000000+vpage*PAGE_4K}
+let phys=ppage*PAGE_4K
+var pt=new_tables(0x100000).unwrap()
+let perms=if is_user{user_rw()}else{kernel_rw()}
+map_4k(mut pt,va,phys,perms).unwrap()
+let got=translate(pt,va+byte_off).unwrap()
+assert got.0==phys+byte_off
+assert(got.1&FLAG_NX)!=0
+assert(got.1&FLAG_WRITABLE)!=0
+}

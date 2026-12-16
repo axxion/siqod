@@ -1,0 +1,215 @@
+// Binary Buddy Physical Frame Allocator with Zero-on-Free scrubbing.
+// Pure Siqod: manages `2^max_order` 4 KiB frames starting at `base_phys`.
+pub const PAGE_SIZE:U64=4096
+// Frame state markers in `frame_state`:
+//   -1 = free
+//   -2 = allocated interior (part of a larger block)
+//  >=0 = allocated block root of that order
+pub struct BuddyPmm{
+pub base_phys:U64
+pub max_order:Int
+pub total_pages:Int
+pub used_pages:Int
+pub free_lists:List[List[Int]]
+pub frame_state:List[Int]
+pub scrubbed_frames:Int
+}
+fn pow2(order:Int)->Int{
+1<<order
+}
+/// Create a buddy allocator covering `2^max_order` frames starting at `base_phys`.
+pub fn new_buddy(base_phys:U64,max_order:Int)->Res[BuddyPmm,Str]{
+if(base_phys&(PAGE_SIZE-1))!=0{
+return err("base_phys must be 4 KiB aligned")
+}
+if max_order<0 or max_order>16{
+return err("max_order must be in 0..=16")
+}
+let total=pow2(max_order)
+var lists:List[List[Int]]=[]
+var o=0
+while o<=max_order{
+lists.push([])
+o+=1
+}
+lists[max_order].push(0)
+var states:List[Int]=[]
+var i=0
+while i<total{
+states.push(-1)
+i+=1
+}
+ok(BuddyPmm{base_phys:base_phys,max_order:max_order,total_pages:total,used_pages:0,free_lists:lists,frame_state:states,scrubbed_frames:0})
+}
+pub fn free_pages(pm:BuddyPmm)->Int{
+pm.total_pages-pm.used_pages
+}
+/// Allocate a contiguous block of `2^order` 4 KiB frames, returning its physical base address.
+pub fn alloc(mut pm:BuddyPmm,order:Int)->Res[U64,Str]{
+if order<0 or order>pm.max_order{
+return err("requested order out of range")
+}
+var cur=order
+while cur<=pm.max_order and pm.free_lists[cur].is_empty(){
+cur+=1
+}
+if cur>pm.max_order{
+return err("out of physical memory")
+}
+let frame=pm.free_lists[cur].pop().unwrap()
+while cur>order{
+cur-=1
+let buddy=frame+pow2(cur)
+pm.free_lists[cur].push(buddy)
+}
+let pages=pow2(order)
+pm.frame_state[frame]=order
+var i=1
+while i<pages{
+pm.frame_state[frame+i]=-2
+i+=1
+}
+pm.used_pages+=pages
+ok(pm.base_phys+frame.to[U64]()*PAGE_SIZE)
+}
+fn remove_from_free_list(mut list:List[Int],target:Int)->Bool{
+var i=0
+while i<list.len(){
+if list[i]==target{
+let _r=list.remove(i)
+return true
+}
+i+=1
+}
+false
+}
+/// Free a previously allocated block, optionally zeroing its simulated backing bytes (Zero-on-Free).
+/// Returns the number of freed 4 KiB pages.
+pub fn free_with_scrub(mut pm:BuddyPmm,phys:U64,mut backing:List[U8],bytes_per_frame:Int)->Res[Int,Str]{
+if phys<pm.base_phys{
+return err("address below allocator base")
+}
+let diff=phys-pm.base_phys
+if(diff&(PAGE_SIZE-1))!=0{
+return err("address not 4 KiB aligned")
+}
+let frame=(diff>>12).to[Int]()
+if frame<0 or frame>=pm.total_pages{
+return err("frame out of allocator range")
+}
+let order=pm.frame_state[frame]
+if order==-1{
+return err("double free detected")
+}
+if order==-2{
+return err("cannot free interior frame of a higher-order block")
+}
+let pages=pow2(order)
+// Zero-on-Free: scrub all released frames before making them available again.
+if bytes_per_frame>0 and backing.len()>=(frame+pages)*bytes_per_frame{
+var bi=frame*bytes_per_frame
+let bend=(frame+pages)*bytes_per_frame
+while bi<bend{
+backing[bi]=0
+bi+=1
+}
+}
+pm.scrubbed_frames+=pages
+var i=0
+while i<pages{
+pm.frame_state[frame+i]=-1
+i+=1
+}
+pm.used_pages-=pages
+// Recursive buddy coalescing.
+var cur_frame=frame
+var cur_order=order
+while cur_order<pm.max_order{
+let buddy=cur_frame^pow2(cur_order)
+var fl=pm.free_lists[cur_order]
+if remove_from_free_list(mut fl,buddy){
+pm.free_lists[cur_order]=fl
+cur_frame=min(cur_frame,buddy)
+cur_order+=1
+}else{
+break
+}
+}
+pm.free_lists[cur_order].push(cur_frame)
+ok(pages)
+}
+/// Free a previously allocated block (no external backing buffer).
+pub fn free(mut pm:BuddyPmm,phys:U64)->Res[Int,Str]{
+var empty:List[U8]=[]
+free_with_scrub(mut pm,phys,mut empty,0)
+}
+test"buddy split, coalesce, double-free, and interior-free"{
+// 16 frames (order 4) starting at 0x100000
+var pm=new_buddy(0x100000,4).unwrap()
+assert free_pages(pm)==16
+let a=alloc(mut pm,0).unwrap()
+let b=alloc(mut pm,0).unwrap()
+let c=alloc(mut pm,2).unwrap()
+assert a!=b and a!=c and b!=c
+assert pm.used_pages==6
+assert free_pages(pm)==10
+// Interior frame of order-2 block c must be rejected
+assert free(mut pm,c+PAGE_SIZE).is_err()
+// Free all blocks -> must coalesce back to one order-4 block
+assert free(mut pm,a).unwrap()==1
+// Double free must fail
+assert free(mut pm,a).is_err()
+assert free(mut pm,b).unwrap()==1
+assert free(mut pm,c).unwrap()==4
+assert pm.used_pages==0
+assert pm.free_lists[4].len()==1
+// Full order-4 allocation must succeed again
+let whole=alloc(mut pm,4).unwrap()
+assert whole==0x100000
+assert alloc(mut pm,0).is_err()
+}
+test"buddy zero-on-free scrubs secret bytes before reuse"{
+var pm=new_buddy(0x200000,2).unwrap()
+// Simulate 4 frames with 16 bytes each
+var ram:List[U8]=[]
+for _i in 0..64{
+ram.push(0)
+}
+let p=alloc(mut pm,0).unwrap()
+let idx=((p-0x200000)>>12).to[Int]()
+for k in 0..16{
+ram[idx*16+k]=0xAB
+}
+assert free_with_scrub(mut pm,p,mut ram,16).unwrap()==1
+assert pm.scrubbed_frames==1
+for k in 0..16{
+assert ram[idx*16+k]==0
+}
+}
+prop"buddy conserves total pages across arbitrary alloc and free sequences"(seed:Int){
+var pm=new_buddy(0x100000,5).unwrap()
+var held:List[U64]=[]
+var s=seed
+for _step in 0..24{
+s=((s&0x7FFFFFFF)*1103515245+12345)&0x7FFFFFFF
+let op=(s>>16)&3
+if op==0 and not held.is_empty(){
+let p=held.pop().unwrap()
+let _n=free(mut pm,p).unwrap()
+}else{
+let ord=(s>>20)&3
+match alloc(mut pm,ord){
+ok(p)=>held.push(p)
+err(_)=>{}
+}
+}
+assert pm.used_pages+free_pages(pm)==pm.total_pages
+assert pm.used_pages>=0 and pm.used_pages<=pm.total_pages
+}
+while not held.is_empty(){
+let p=held.pop().unwrap()
+let _n=free(mut pm,p).unwrap()
+}
+assert pm.used_pages==0
+assert pm.free_lists[5].len()==1
+}
