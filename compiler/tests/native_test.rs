@@ -1,0 +1,298 @@
+//! `siq test --native` (9.574): the plain `test` blocks run as native programs, a child process each, without counters; what cannot
+//! (`prop`, `fuzz`, a refused build) and what fails there goes back to the interpreter. The verdicts must be the interpreter's.
+
+mod common;
+
+use common::{Out, scratch, siq_in};
+use std::path::{Path, PathBuf};
+
+const SRC: &str = "fn fib(n: Int) -> Int {
+    if n < 2 {
+        return n
+    }
+    fib(n - 1) + fib(n - 2)
+}
+
+fn main() {
+    print(fib(10))
+}
+
+test \"fib\" {
+    assert fib(10) == 55
+}
+
+test \"prints\" {
+    print(\"hello from a test\")
+    assert true
+}
+
+test \"memory fs\" {
+    with fs = fs.memory() {
+        let _w = fs.write_text(\"a.txt\", \"hello\")
+        assert fs.read_text(\"a.txt\").unwrap_or(\"\") == \"hello\"
+    }
+}
+
+@sim(once)
+test \"once\" {
+    assert fib(5) == 5
+}
+
+prop \"fib of a small number\" (n: Int) {
+    assert fib(2) == 1 and n == n
+}
+";
+
+fn project(src: &str) -> PathBuf {
+    let dir = scratch("native-test");
+    std::fs::write(dir.join("t.sq"), src).unwrap();
+    dir
+}
+
+fn run(dir: &Path, args: &[&str]) -> Out {
+    let mut a = vec!["test", "t.sq"];
+    a.extend_from_slice(args);
+    siq_in(dir, &a)
+}
+
+/// The verdict lines of a report without their times and marks: `ok    t.sq "name"` and `FAIL  t.sq "name"`.
+fn verdicts(o: &Out) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for l in o.stdout.lines() {
+        if let Some(at) = l.strip_prefix("ok    ") {
+            v.push(format!("ok {}", at.split("\" (").next().unwrap()));
+        } else if let Some(at) = l.strip_prefix("FAIL  ") {
+            v.push(format!("FAIL {}", at.split("\": ").next().unwrap()));
+        }
+    }
+    v
+}
+
+fn counts(o: &Out) -> String {
+    o.stdout.lines().find(|l| l.contains(" passed, ")).unwrap_or("").to_string()
+}
+
+#[test]
+fn the_plain_tests_run_natively_and_agree_with_the_interpreter() {
+    let dir = project(SRC);
+    let a = run(&dir, &[]);
+    let b = run(&dir, &["--native"]);
+    assert_eq!(a.status, 0, "{}{}", a.stdout, a.stderr);
+    assert_eq!(b.status, 0, "{}{}", b.stdout, b.stderr);
+    assert_eq!(verdicts(&a), verdicts(&b));
+    assert_eq!(counts(&a), counts(&b));
+    assert!(counts(&b).starts_with("5 passed, 0 failed"), "{}", b.stdout);
+    // the four plain tests carry the mark, the property does not
+    assert_eq!(b.stdout.matches(", native)").count(), 4, "{}", b.stdout);
+    assert!(!b.stdout.lines().any(|l| l.contains("fib of a small") && l.contains("native")), "{}", b.stdout);
+    assert!(b.stderr.contains("native: 4 of 5 tests ran natively"), "{}", b.stderr);
+    assert!(!a.stdout.contains("native"), "{}", a.stdout);
+    // a single file leaves nothing behind
+    assert!(!dir.join("target").exists(), "target is still there");
+}
+
+#[test]
+fn json_says_which_tests_ran_natively_and_why_the_others_did_not() {
+    let dir = project(SRC);
+    let b = run(&dir, &["--native", "--json"]);
+    assert_eq!(b.status, 0, "{}{}", b.stdout, b.stderr);
+    assert_eq!(b.stdout.matches("\"native\":true").count(), 4, "{}", b.stdout);
+    assert!(b.stdout.contains("\"native\":false,\"why\":\"a `prop` block draws its cases"), "{}", b.stdout);
+    assert!(b.stdout.starts_with("{\"passed\":5,\"failed\":0"), "{}", b.stdout);
+}
+
+#[test]
+fn a_failing_test_is_run_again_on_the_interpreter_for_its_message() {
+    let src = SRC.replace("assert fib(10) == 55", "assert fib(10) == 56");
+    let dir = project(&src);
+    let a = run(&dir, &[]);
+    let b = run(&dir, &["--native"]);
+    assert_eq!(a.status, 1, "{}{}", a.stdout, a.stderr);
+    assert_eq!(b.status, 1, "{}{}", b.stdout, b.stderr);
+    assert_eq!(verdicts(&a), verdicts(&b));
+    let fa = a.stdout.lines().find(|l| l.starts_with("FAIL")).unwrap();
+    let fb = b.stdout.lines().find(|l| l.starts_with("FAIL")).unwrap();
+    assert_eq!(fa, fb, "the message of the failure is the interpreter's");
+    assert!(b.stderr.contains("1 failed natively and ran again"), "{}", b.stderr);
+}
+
+#[test]
+fn a_trap_in_a_native_test_is_a_failure_with_the_interpreters_message() {
+    let src = "fn at(xs: List[Int], i: Int) -> Int {\n    xs[i]\n}\n\ntest \"in range\" {\n    assert at([1, 2, 3], 1) == 2\n}\n\ntest \"out of range\" {\n    assert at([1, 2, 3], 7) == 0\n}\n";
+    let dir = project(src);
+    let a = run(&dir, &[]);
+    let b = run(&dir, &["--native"]);
+    assert_eq!(a.status, 1);
+    assert_eq!(b.status, 1, "{}{}", b.stdout, b.stderr);
+    assert_eq!(verdicts(&a), verdicts(&b));
+    assert!(b.stdout.contains("FAIL  t.sq \"out of range\""), "{}", b.stdout);
+    assert!(b.stdout.contains("ok    t.sq \"in range\"") && b.stdout.contains(", native)"), "{}", b.stdout);
+}
+
+#[test]
+fn what_a_test_prints_is_shown_with_show_output() {
+    let dir = project(SRC);
+    let a = run(&dir, &["--show-output", "--filter", "prints"]);
+    let b = run(&dir, &["--show-output", "--native", "--filter", "prints"]);
+    assert!(a.stdout.contains("    hello from a test"), "{}", a.stdout);
+    assert!(b.stdout.contains("    hello from a test"), "{}", b.stdout);
+    assert_eq!(b.status, 0);
+}
+
+#[test]
+fn filters_and_jobs_work_with_native() {
+    let dir = project(SRC);
+    let o = run(&dir, &["--native", "--filter", "fib", "--jobs", "3"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert_eq!(verdicts(&o).len(), 2, "{}", o.stdout);
+    let o = run(&dir, &["--native", "--filter", "nothing like it"]);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("no test matched"), "{}", o.stdout);
+    // `--quiet`: the count only
+    let o = run(&dir, &["--native", "--quiet"]);
+    assert_eq!(o.status, 0);
+    assert!(o.stdout.contains("5 passed, 0 failed") && !o.stdout.contains("ok    "), "{}", o.stdout);
+}
+
+#[test]
+fn only_a_property_means_no_build_at_all() {
+    let src = "prop \"same\" (a: Int) {\n    assert a == a\n}\n";
+    let dir = project(src);
+    let o = run(&dir, &["--native"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("native: 0 of 1 tests ran natively") && !o.stderr.contains("built in"), "{}", o.stderr);
+}
+
+#[test]
+fn sim_and_changed_are_refused() {
+    let dir = project(SRC);
+    let o = run(&dir, &["--native", "--sim"]);
+    assert_eq!(o.status, 2, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("--native cannot be used with --sim"), "{}", o.stderr);
+    let o = run(&dir, &["--native", "--changed"]);
+    assert_eq!(o.status, 2, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("--native cannot be used with --changed"), "{}", o.stderr);
+}
+
+fn package(src: &str) -> PathBuf {
+    let dir = scratch("native-test-pkg");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("siq.toml"), "[package]\nname = \"nt\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(dir.join("src/main.sq"), src).unwrap();
+    dir
+}
+
+#[test]
+fn a_package_keeps_its_program_and_a_changed_file_builds_it_again() {
+    let dir = package(SRC);
+    let first = siq_in(&dir, &["test", "--native"]);
+    assert_eq!(first.status, 0, "{}{}", first.stdout, first.stderr);
+    assert!(first.stderr.contains("program built in"), "{}", first.stderr);
+    assert!(dir.join("target/native-test").is_dir());
+    let second = siq_in(&dir, &["test", "--native"]);
+    assert_eq!(second.status, 0, "{}{}", second.stdout, second.stderr);
+    assert!(second.stderr.contains("program from the cache"), "{}", second.stderr);
+    assert_eq!(verdicts(&first), verdicts(&second));
+    // a source that changed (a test that fails now) is built again, and the test fails
+    std::fs::write(dir.join("src/main.sq"), SRC.replace("== 55", "== 54")).unwrap();
+    let third = siq_in(&dir, &["test", "--native"]);
+    assert_eq!(third.status, 1, "{}{}", third.stdout, third.stderr);
+    assert!(third.stderr.contains("program built in"), "{}", third.stderr);
+    assert!(third.stdout.contains("FAIL  src/main.sq \"fib\""), "{}", third.stdout);
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if e.file_name() == "target" {
+            continue;
+        }
+        if src.is_dir() {
+            copy_dir(&src, &dst);
+        } else {
+            std::fs::copy(&src, &dst).unwrap();
+        }
+    }
+}
+
+/// Packages that take minutes on the interpreter (118 tests of the software GPU: 349 s there, 26 s natively): the sweep of 9.574 ran them, this test does not.
+const SLOW: &[&str] = &["gpu"];
+
+fn has_tests(text: &str) -> bool {
+    text.lines().any(|l| {
+        let l = l.trim_start();
+        ["test", "prop", "fuzz"].iter().any(|k| l.strip_prefix(k).is_some_and(|r| r.trim_start().starts_with('"')))
+    })
+}
+
+/// Every plain test of the repo's own packages (`examples/*` and `compiler/tests/*` with a `siq.toml`) and of the single files of `examples`
+/// has the same verdict natively and on the interpreter, and a failing test the same message.
+#[test]
+fn every_test_of_the_repos_packages_has_the_interpreters_verdict() {
+    let root = common::root();
+    let mut jobs: Vec<(String, PathBuf, Option<String>)> = Vec::new();
+    for base in ["examples", "compiler/tests"] {
+        let mut names: Vec<_> = std::fs::read_dir(root.join(base)).unwrap().map(|e| e.unwrap().path()).collect();
+        names.sort();
+        for p in names {
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
+            if p.is_dir() && p.join("siq.toml").is_file() && !SLOW.contains(&name.as_str()) {
+                let mut found = false;
+                let mut stack = vec![p.clone()];
+                while let Some(d) = stack.pop() {
+                    for e in std::fs::read_dir(&d).unwrap() {
+                        let e = e.unwrap().path();
+                        if e.is_dir() {
+                            stack.push(e);
+                        } else if e.extension().is_some_and(|x| x == "sq") && has_tests(&std::fs::read_to_string(&e).unwrap_or_default()) {
+                            found = true;
+                        }
+                    }
+                }
+                if found {
+                    jobs.push((format!("{base}/{name}"), p, None));
+                }
+            } else if base == "examples" && p.extension().is_some_and(|x| x == "sq") && has_tests(&std::fs::read_to_string(&p).unwrap_or_default()) {
+                jobs.push((format!("{base}/{name}"), p.clone(), Some(name)));
+            }
+        }
+    }
+    let results = common::parallel(&jobs, |(label, path, file)| {
+        let work = scratch("native-test-repo");
+        let args: Vec<&str> = match file {
+            Some(f) => {
+                std::fs::copy(path, work.join(f)).unwrap();
+                vec!["test", f.as_str(), "--jobs", "4"]
+            }
+            None => {
+                copy_dir(path, &work);
+                vec!["test", "--jobs", "4"]
+            }
+        };
+        let interp = siq_in(&work, &args);
+        let mut native_args = args.clone();
+        native_args.push("--native");
+        let native = siq_in(&work, &native_args);
+        (label.clone(), interp, native)
+    });
+    let mut compared = 0;
+    let mut native_tests = 0;
+    for (label, a, b) in results {
+        // a package that is a fixture of another test (it does not build alone) is not one of `siq test`'s
+        if !a.stdout.contains(" passed, ") || (a.stdout.contains("0 passed, 1 failed") && a.stdout.lines().count() <= 3) {
+            continue;
+        }
+        assert_eq!(a.status, b.status, "{label}:\n{}{}\n---\n{}{}", a.stdout, a.stderr, b.stdout, b.stderr);
+        let (mut va, mut vb) = (verdicts(&a), verdicts(&b));
+        va.sort();
+        vb.sort();
+        assert_eq!(va, vb, "{label}: the verdicts differ");
+        assert_eq!(counts(&a), counts(&b), "{label}");
+        native_tests += b.stdout.matches(", native)").count();
+        compared += 1;
+    }
+    assert!(compared >= 6, "{compared} packages compared");
+    assert!(native_tests >= 40, "{native_tests} tests ran natively");
+}

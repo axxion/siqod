@@ -497,11 +497,12 @@ fn a_test_that_fails_natively_is_run_again_for_its_message() {
 }
 
 #[test]
-fn native_needs_coverage_and_refuses_sim_and_changed() {
+fn native_with_coverage_refuses_sim_and_changed() {
     let dir = project(SRC);
+    // (`--native` alone runs the tests natively without counters: `native_test.rs`)
     let o = cov(&dir, &["--native"]);
-    assert_eq!(o.status, 2, "{}{}", o.stdout, o.stderr);
-    assert!(o.stderr.contains("--native needs --coverage"), "{}", o.stderr);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(!o.stdout.contains("coverage:"), "{}", o.stdout);
     let o = cov(&dir, &["--coverage", "--native", "--sim"]);
     assert_eq!(o.status, 2, "{}{}", o.stdout, o.stderr);
     let o = cov(&dir, &["--lcov"]);

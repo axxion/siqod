@@ -23,6 +23,7 @@ use pkg.package
 use pkg.proc
 use pkg.props
 use pkg.runner
+use pkg.sha256
 use pkg.simhost
 use pkg.sir
 use pkg.tyctx
@@ -43,6 +44,8 @@ hash:Str
 out:Str
 // `--sim` (9.528): what `@sim` made of the run: "" (every seed), "once", "clean", "once, clean" or "off" (not run: a skip, not a pass).
 mode:Str
+// `--native` (9.574): "native" for a test a built program ran, "interpreter: REASON" for one that went back to the interpreter, "" otherwise.
+via:Str
 }
 // The lines of what a test printed, under its result: shown for a failed test, and for the others with `--show-output`.
 fn output_lines(r:Ran,quiet:Bool)->Str{
@@ -105,7 +108,8 @@ cases="{cases},\"output\":{diag.json_str(if quiet{quiet_text(r.out)}else{r.out})
 }
 // The run time is the one field that differs between two runs of the same tests: it is there with `--times` only (9.223).
 let took=if times{",\"micros\":{r.micros}"}else{""}
-"\{\"file\":{diag.json_str(r.file)},\"test\":{diag.json_str(r.name)},\"ok\":{r.failure.is_none()}{took}{cases},\"error\":{error}\}"
+let via=if r.via==""{""}else if r.via=="native"{",\"native\":true"}else{",\"native\":false,\"why\":{diag.json_str(r.via.byte_slice(13,r.via.byte_len()))}"}
+"\{\"file\":{diag.json_str(r.file)},\"test\":{diag.json_str(r.name)},\"ok\":{r.failure.is_none()}{took}{cases}{via},\"error\":{error}\}"
 }
 fn text_line(r:Ran,show:Bool,quiet:Bool)->Str{
 if r.mode=="off"{
@@ -115,7 +119,7 @@ match r.failure{
 none=>{
 let how=if r.mode!=""{" (@sim({r.mode}))"}else{""}
 let cases=if r.cases>=0{"{r.cases} cases, "}else if r.sim>=0{"{r.sim} {if r.sim==1 and r.mode!=""{"seed"}else{"seeds"}}{how}, "}else{""}
-"ok    {r.file} \"{r.name}\" ({cases}{r.micros} us{if r.hash!=""{", trace {r.hash}"}else{""}}){if show{output_lines(r,quiet)}else{""}}"
+"ok    {r.file} \"{r.name}\" ({cases}{r.micros} us{if r.hash!=""{", trace {r.hash}"}else{""}}{if r.via=="native"{", native"}else{""}}){if show{output_lines(r,quiet)}else{""}}"
 }
 some(m)=>"FAIL  {r.file} \"{r.name}\": {m}{output_lines(r,quiet)}"
 }
@@ -190,11 +194,11 @@ let start=time.now()
 if t.is_fuzz{
 // A `fuzz` block runs its saved inputs: the empty one and the files of its directory.
 let r=fuzzer.replay(mut it,t,dir)
-return Ran{file:file,name:t.name,failure:r.failure,micros:time.elapsed(start).nanos()/1000,cases:r.inputs,sim:-1,seed:-1,hash:"",out:"",mode:""}
+return Ran{file:file,name:t.name,failure:r.failure,micros:time.elapsed(start).nanos()/1000,cases:r.inputs,sim:-1,seed:-1,hash:"",out:"",mode:"",via:""}
 }
 if t.is_prop{
 let r=props.run(mut it,t.name,t.fid,t.params)
-return Ran{file:file,name:t.name,failure:r.failure,micros:time.elapsed(start).nanos()/1000,cases:r.cases,sim:-1,seed:-1,hash:"",out:"",mode:""}
+return Ran{file:file,name:t.name,failure:r.failure,micros:time.elapsed(start).nanos()/1000,cases:r.cases,sim:-1,seed:-1,hash:"",out:"",mode:"",via:""}
 }
 it.reset()
 var failure:Opt[Str]=none
@@ -202,7 +206,7 @@ match it.call(t.fid,own[]){
 ok(_)=>{}
 err(m)=>failure=some(m)
 }
-Ran{file:file,name:t.name,failure:failure,micros:time.elapsed(start).nanos()/1000,cases:-1,sim:-1,seed:-1,hash:"",out:"",mode:""}
+Ran{file:file,name:t.name,failure:failure,micros:time.elapsed(start).nanos()/1000,cases:-1,sim:-1,seed:-1,hash:"",out:"",mode:"",via:""}
 }
 // What a worker needs to run its share of the tests: how to build the program (each worker builds its own, so that no two
 // threads count references to the same values: on a program shared between threads every read costs an atomic add, which
@@ -279,7 +283,7 @@ var out:List[Ran]=[]
 for k in 0..ids.len(){
 match by.get(k){
 some(r)=>out.push(r)
-none=>out.push(Ran{file:main_path,name:p.5[ids[k]].name,failure:some("the test did not run: a worker could not build the program"),micros:0,cases:-1,sim:-1,seed:-1,hash:"",out:"",mode:""})
+none=>out.push(Ran{file:main_path,name:p.5[ids[k]].name,failure:some("the test did not run: a worker could not build the program"),micros:0,cases:-1,sim:-1,seed:-1,hash:"",out:"",mode:"",via:""})
 }
 }
 out
@@ -367,7 +371,7 @@ var out:List[Ran]=[]
 for k in 0..ids.len(){
 match by.get(k){
 some(r)=>out.push(r)
-none=>out.push(Ran{file:main_path,name:p.5[ids[k]].name,failure:some("the test did not run: a worker could not build the program"),micros:0,cases:-1,sim:-1,seed:-1,hash:"",out:"",mode:""})
+none=>out.push(Ran{file:main_path,name:p.5[ids[k]].name,failure:some("the test did not run: a worker could not build the program"),micros:0,cases:-1,sim:-1,seed:-1,hash:"",out:"",mode:"",via:""})
 }
 }
 (out,coverage.collect_counts(p.0,p.5,src,it.tally_base,tally,outs))
@@ -468,6 +472,34 @@ out
 fn first_line(s:Str)->Str{
 s.split("\n")[0]
 }
+// Runs the children of `job` (a native program, a test each) `jobs` at a time and gives what each did, by the position of its test.
+fn native_children(job:NJob,total:Int,jobs:Int)->Map[Int,NRun]!io!fs!env!time!net!unsafe!ffi!async{
+var ran_native:Map[Int,NRun]=Map.new()
+var workers=if jobs<total{jobs}else{total}
+if workers<1{
+workers=1
+}
+if workers==1{
+for r in native_work(job){
+let _o=ran_native.insert(r.0,r.1)
+}
+}else{
+task.pool(workers)
+let parts=task.scope(|s|{
+var handles:List[task.Handle[List[(Int,NRun)]]]=[]
+for _w in 0..workers{
+handles.push(s.spawn(||native_work(job)))
+}
+handles.map(|h|h.join())
+})
+for part in parts{
+for r in part{
+let _o=ran_native.insert(r.0,r.1)
+}
+}
+}
+ran_native
+}
 // `run_covered` with the plain tests run by a native program that counts (`covermode.sq`), a child process for each, `jobs` at a time;
 // the tests it cannot run (`prop`, `fuzz`) and the ones that failed there run on the interpreter, which gives the message and counts
 // them too. The counts of both go into one table and one report, so the numbers are the interpreter's whenever the tests agree.
@@ -511,30 +543,7 @@ for id in ids{
 nums.push(number.get(id).unwrap_or(-1))
 }
 let job=NJob{exe:exe,work:scratch,windows:target==codegen.TARGET_WINDOWS,nums:nums,next:Atomic.new(0)}
-var ran_native:Map[Int,NRun]=Map.new()
-var workers=if jobs<ids.len(){jobs}else{ids.len()}
-if workers<1{
-workers=1
-}
-if workers==1{
-for r in native_work(job){
-let _o=ran_native.insert(r.0,r.1)
-}
-}else{
-task.pool(workers)
-let parts=task.scope(|s|{
-var handles:List[task.Handle[List[(Int,NRun)]]]=[]
-for _w in 0..workers{
-handles.push(s.spawn(||native_work(job)))
-}
-handles.map(|h|h.join())
-})
-for part in parts{
-for r in part{
-let _o=ran_native.insert(r.0,r.1)
-}
-}
-}
+let ran_native=native_children(job,ids.len(),jobs)
 var it=interp.new_runner(p.0,p.1,host.capturing(host.make([],false)))
 it.tally_start()
 var out:List[Ran]=[]
@@ -558,7 +567,7 @@ let key=at*4096+(if o>4095{4095}else{o})
 let _o=it.tally_out.insert(key,it.tally_out.get(key).unwrap_or(0)+h.1)
 }
 }
-out.push(Ran{file:main_path,name:t.name,failure:none,micros:r.micros,cases:-1,sim:-1,seed:-1,hash:"",out:r.printed,mode:""})
+out.push(Ran{file:main_path,name:t.name,failure:none,micros:r.micros,cases:-1,sim:-1,seed:-1,hash:"",out:r.printed,mode:"",via:""})
 }else{
 // Failed natively: the interpreter says why, and counts what the test ran before it did.
 var again=run_one(mut it,main_path,t,dirs[k])
@@ -576,6 +585,184 @@ let _gone=fs.remove(exe)
 let _dir=fs.remove(scratch)
 let _target=fs.remove("{base}/target")
 (out,coverage.collect(it,p.5,src))
+}
+// ---------------------------------------------------------------- `--native` (9.574)
+// What identifies the program a cached native build was made from: the functions of the checked program by name and size. A change of the
+// compiler's lowering or optimizer shows here; a change of the code generator alone does not (see `docs/tasks.md` 9.574).
+fn shape(funcs:List[sir.Func])->Int{
+var h=7
+for f in funcs{
+h=(h*1000003+sir.name_hash(f.name)*31+f.blocks.len())&4294967295
+}
+h
+}
+// The key of a cached build: the fingerprints of the package's files (`changed.sq`: each file, what it imports, the library modules, `siq.toml`), the
+// optimizer's passes, the target and the shape of the program; the empty text when the package cannot be read.
+fn cache_key(root:Opt[Str],main_path:Str,whole:Bool,stddir:Str,passes:Int,target:Int,p:lower.Lowered)->Str!fs!net{
+match root{
+some(r)=>{
+match changed.fingerprints(r,main_path,stddir,passes){
+ok(prints)=>{
+var data=sha256.bytes_of("siq-native-test 1\0{passes}\0{stddir}\0{target}\0{main_path}\0{whole}\0{shape(p.0)}\0")
+for k in prints.keys().sorted(){
+for b in sha256.bytes_of("{k}={prints.get(k).unwrap_or("")}\0"){
+data.push(b)
+}
+}
+sha256.hex(sha256.hash(data))
+}
+err(_)=>""
+}
+}
+none=>""
+}
+}
+// Why the test `t` cannot run in the native program, or the empty text when it can: a `prop` and a `fuzz` block need the interpreter's generators and
+// its saved inputs (`bench` blocks do not run under `siq test`).
+fn native_refusal(t:lower.TestInfo)->Str{
+if t.is_prop{
+"a `prop` block draws its cases with the interpreter's generators"
+}else if t.is_fuzz{
+"a `fuzz` block replays its saved inputs on the interpreter"
+}else{
+""
+}
+}
+// `run_all` with the plain tests run by a native program built without counters (`covermode.sq`), a child process for each, `jobs` at a time. The
+// program is kept for the next run when the package is known (`target/native-test`, named by `cache_key`). What the program cannot run (a `prop`, a
+// `fuzz` block), and every test when it cannot be built, runs on the interpreter; so does a test that failed natively, for its message and trace.
+fn run_native_plain(p:lower.Lowered,ids:List[Int],dirs:List[Str],main_path:Str,root:Opt[Str],stddir:Str,passes:Int,whole:Bool,jobs:Int)->List[Ran]!io!fs!env!time!net!unsafe!ffi!async{
+var number:Map[Int,Int]=Map.new()
+var n=0
+for ti in 0..p.5.len(){
+if native_refusal(p.5[ti])==""and not p.5[ti].is_bench{
+number[ti]=n
+n+=1
+}
+}
+var nums:List[Int]=[]
+var via:List[Str]=[]
+var refused=0
+for id in ids{
+let why=native_refusal(p.5[id])
+if why==""{
+nums.push(number.get(id).unwrap_or(-1))
+via.push("")
+}else{
+nums.push(-1)
+via.push("interpreter: {why}")
+refused+=1
+}
+}
+let started=time.now()
+let target=build.host_target()
+let base=benchcli.base_of(main_path)
+let scratch="{base}/target/native-test"
+let exe="{scratch}/siq-test{build.exe_extension(target)}"
+let keyfile="{scratch}/key"
+var ready=false
+var cached=false
+var built_ms=0
+var stop=""
+if refused<ids.len(){
+let key=cache_key(root,main_path,whole,stddir,passes,target,p)
+if key!=""and fs.exists(exe)and fs.read_text(keyfile).unwrap_or("")==key{
+ready=true
+cached=true
+}else{
+let _a=fs.create_dir("{base}/target")
+let _b=fs.create_dir(scratch)
+let t0=time.now()
+match build.executable_in(main_path,build.std_dir(stddir),target,false,false,"",passes|opt.COVN|opt.NATT,whole){
+ok(built)=>{
+if build.write_bytes(exe,built.0)and build.make_executable(exe){
+ready=true
+let _k=fs.write_text(keyfile,key)
+}else{
+stop="cannot write `{exe}`"
+}
+}
+err(errs)=>stop=first_line(errs.join("\n").trim())
+}
+built_ms=time.elapsed(t0).nanos()/1000000
+}
+}
+var ran_native:Map[Int,NRun]=Map.new()
+if ready{
+let job=NJob{exe:exe,work:scratch,windows:target==codegen.TARGET_WINDOWS,nums:nums,next:Atomic.new(0)}
+ran_native=native_children(job,ids.len(),jobs)
+}else if stop!=""{
+io.eprint("native: the program was not built natively ({stop}): every test runs on the interpreter")
+for k in 0..ids.len(){
+if nums[k]>=0{
+via[k]="interpreter: the native build was refused ({stop})"
+}
+}
+}
+// The tests that did not run natively (or failed there) go to the interpreter together, so that `--jobs` shares them.
+var again_ids:List[Int]=[]
+var again_dirs:List[Str]=[]
+var again_at:List[Int]=[]
+var failed_native=0
+for k in 0..ids.len(){
+match ran_native.get(k){
+some(r)=>{
+if not r.ok{
+failed_native+=1
+via[k]="interpreter: the native program failed"
+again_ids.push(ids[k])
+again_dirs.push(dirs[k])
+again_at.push(k)
+}
+}
+none=>{
+again_ids.push(ids[k])
+again_dirs.push(dirs[k])
+again_at.push(k)
+}
+}
+}
+var interpreted:Map[Int,Ran]=Map.new()
+if not again_ids.is_empty(){
+let rs=run_all(p,again_ids,again_dirs,main_path,stddir,passes,whole,jobs)
+for j in 0..rs.len(){
+let _o=interpreted.insert(again_at[j],rs[j])
+}
+}
+var out:List[Ran]=[]
+for k in 0..ids.len(){
+match ran_native.get(k){
+some(r)=>{
+if r.ok{
+out.push(Ran{file:main_path,name:p.5[ids[k]].name,failure:none,micros:r.micros,cases:-1,sim:-1,seed:-1,hash:"",out:r.printed,mode:"",via:"native"})
+}else{
+var again=interpreted.get(k).unwrap()
+again.via=via[k]
+if again.failure.is_none(){
+again.failure=some("the native program failed and the interpreter did not: {first_line(r.err)}")
+}
+out.push(again)
+}
+}
+none=>{
+var again=interpreted.get(k).unwrap()
+again.via=via[k]
+out.push(again)
+}
+}
+}
+let on_native=ids.len()-again_ids.len()
+let how=if not ready{""}else if cached{", program from the cache"}else{", program built in {built_ms} ms"}
+let unbuilt=if stop!=""{again_ids.len()-refused}else{0}
+let parts=["{refused} `prop` or `fuzz`"]+(if unbuilt>0{["{unbuilt} not built natively"]}else{[]})+(if failed_native>0{["{failed_native} failed natively and ran again"]}else{[]})
+io.eprint("native: {on_native} of {ids.len()} tests ran natively ({time.elapsed(started).nanos()/1000000} ms in all{how}); {again_ids.len()} ran on the interpreter ({parts.join(", ")})")
+if root.is_none()and ready{
+let _gone=fs.remove(exe)
+let _k=fs.remove(keyfile)
+let _dir=fs.remove(scratch)
+let _target=fs.remove("{base}/target")
+}
+out
 }
 // `--sim`: what a run of the simulation is asked for beyond the seeds: `verify` (every seed runs twice and the two must agree), `trace` (the file
 // the entries of every run are written to, or empty) and the real effects the tests may use.
@@ -695,7 +882,7 @@ return run_one(mut it,file,t,dir)
 }
 let mode=if t.sim_off{"off"}else if t.sim_once and t.sim_clean{"once, clean"}else if t.sim_once{"once"}else if t.sim_clean{"clean"}else{""}
 if t.sim_off{
-return Ran{file:file,name:t.name,failure:none,micros:0,cases:-1,sim:0,seed:-1,hash:"",out:"",mode:mode}
+return Ran{file:file,name:t.name,failure:none,micros:0,cases:-1,sim:0,seed:-1,hash:"",out:"",mode:mode,via:""}
 }
 // `@sim(once)`: the first seed only (the one `--seed` names, else seed 1).
 let seeds=if t.sim_once and seeds.len()>1{seeds.take(1)}else{seeds}
@@ -734,7 +921,7 @@ let r2=run_one(mut it2,file,t,dir)
 it2.host=base
 let why=not_the_same(w,w2,r,r2)
 if why!=""{
-return Ran{file:file,name:t.name,failure:some("{why}\n  simulated with seed {s}: run it again with `siq test --sim --seed {s}` (generator {simhost.GENERATOR}, trace {hex})"),micros:micros,cases:-1,sim:n,seed:s,hash:hex,out:r.out,mode:mode}
+return Ran{file:file,name:t.name,failure:some("{why}\n  simulated with seed {s}: run it again with `siq test --sim --seed {s}` (generator {simhost.GENERATOR}, trace {hex})"),micros:micros,cases:-1,sim:n,seed:s,hash:hex,out:r.out,mode:mode,via:""}
 }
 }
 match r.failure{
@@ -755,12 +942,12 @@ write_kept(it2.left_fs(),kept)
 }
 }
 let at=if kept!=""{"; the files of its memory file system are in `{kept}`"}else{""}
-return Ran{file:file,name:t.name,failure:some("{m}\n  simulated with seed {s}: run it again with `siq test --sim --seed {s}` (generator {simhost.GENERATOR}, trace {hex}){at}"),micros:micros,cases:-1,sim:n,seed:s,hash:hex,out:r.out,mode:mode}
+return Ran{file:file,name:t.name,failure:some("{m}\n  simulated with seed {s}: run it again with `siq test --sim --seed {s}` (generator {simhost.GENERATOR}, trace {hex}){at}"),micros:micros,cases:-1,sim:n,seed:s,hash:hex,out:r.out,mode:mode,via:""}
 }
 none=>{}
 }
 }
-Ran{file:file,name:t.name,failure:none,micros:micros,cases:-1,sim:n,seed:-1,hash:simhost.hex16(all),out:last,mode:mode}
+Ran{file:file,name:t.name,failure:none,micros:micros,cases:-1,sim:n,seed:-1,hash:simhost.hex16(all),out:last,mode:mode,via:""}
 }
 // `run_all` on one thread under the simulation of `seeds`.
 fn run_simulated(p:lower.Lowered,ids:List[Int],dirs:List[Str],main_path:Str,seeds:List[Int],o:SimOpts)->List[Ran]!io!fs!env!time!net!unsafe!ffi{
@@ -787,14 +974,14 @@ err(_)=>[]
 none=>[]
 }
 }
-/// `test [FILE...] [--filter NAME]... [--allow-empty] [--list] [--json [--times]] [--quiet] [--jobs N] [--changed] [--no-opt|--opt=LIST] [--std DIR] [--coverage [--native]
+/// `test [FILE...] [--filter NAME]... [--allow-empty] [--list] [--json [--times]] [--quiet] [--jobs N] [--changed] [--native] [--no-opt|--opt=LIST] [--std DIR] [--coverage [--native]
 /// [--coverage-min N] [--lcov FILE]]`: run the tests
 /// of each file (of the package around the working directory when none is named). `--filter` keeps the tests whose name has
 /// the text (or matches the glob with `*` and `?`); several filters keep what any of them keeps. `--list` prints the tests
 /// (kind, name, file, line) and runs none. `--jobs N` runs them on N threads (an interpreter each; the report keeps the order of
 /// the program). `--changed` runs only the tests of the files whose fingerprint (`changed.sq`) differs from the last green
 /// run's, and records the files that passed. A filter that keeps no test is status 1 (`no test matched NAME`) unless `--allow-empty`. `--quiet` lists failures only
-/// and counts the passed; `--json` has no run times (`--times` adds them) and the findings of a program that does not compile are `build` records. Only the tests of the package itself run; `--deps` (or `--all`) adds those of its dependencies. Status 1 when one fails.
+/// and counts the passed; `--native` (9.574) runs the plain `test` blocks as native programs, a child process each (`prop`, `fuzz` and a failing test run on the interpreter); `--json` has no run times (`--times` adds them) and the findings of a program that does not compile are `build` records. Only the tests of the package itself run; `--deps` (or `--all`) adds those of its dependencies. Status 1 when one fails.
 pub fn cli(args0:List[Str])!fs!env!io!unsafe!ffi!time!net!async{
 // 9.184: a build that leaves tests out (`SIQ_BENCH_UNCHECKED`, bench only) is never a build that tests run on.
 if env.get("SIQ_BENCH_UNCHECKED").unwrap_or("")!=""{
@@ -1000,12 +1187,9 @@ proc.quit(2)
 }
 // The optimizer moves and drops code: the lines are counted on the program as written, on one thread (one set of counters).
 o.passes=opt.COVER
-}else if with_native{
-io.eprint("error: --native needs --coverage (it runs the tests in a native program that counts)")
-proc.quit(2)
 }
 if with_native and(with_sim or only_changed){
-io.eprint("error: --native cannot be used with --sim or --changed")
+io.eprint("error: --native cannot be used with {if with_sim{"--sim (a built program has no seeded scheduler, clock or fault stream)"}else{"--changed"}}")
 proc.quit(2)
 }
 if with_sim{
@@ -1215,6 +1399,8 @@ allowed.push(e)
 }
 }
 ran=run_simulated(p,ids,dirs,main_path,sim_seeds,SimOpts{verify:sim_verify,trace:sim_trace,allow:allowed,keep_dir:keep_fs,keep_all:keep_all})
+}else if with_native{
+ran=run_native_plain(p,ids,dirs,main_path,roots[mi],o.stddir,o.passes,whole[mi],jobs)
 }else{
 ran=run_all(p,ids,dirs,main_path,o.stddir,o.passes,whole[mi],jobs)
 }
