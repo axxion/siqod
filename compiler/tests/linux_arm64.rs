@@ -197,10 +197,10 @@ fn programs_run_on_linux_arm64_like_on_the_interpreter() {
             assert_eq!(stdout, std::fs::read_to_string(&expected).unwrap().replace("\r\n", "\n"), "{name}: output");
             assert_eq!(native.status.code(), Some(0), "{name}: {stderr}");
         } else {
-            let (out, trap) = common::interp_full(&text, &[]).expect("the interpreter runs it");
+            let (out, trap, status) = common::interp_status(&text, &[]).expect("the interpreter runs it");
             assert_eq!(stdout, out, "{name}: output");
             match trap {
-                None => assert_eq!(native.status.code(), Some(0), "{name}: {stderr}"),
+                None => assert_eq!(native.status.code(), Some(status), "{name}: {stderr}"),
                 Some(msg) => {
                     assert_eq!(native.status.code(), Some(101), "{name}: exit status");
                     let err = stderr.trim_end();

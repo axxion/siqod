@@ -405,16 +405,22 @@ pub fn interp_named(name: &str, src: &str, args: &[&str], flags: &[&str]) -> Res
 /// `siq run t.sq FLAGS` on the interpreter: what `main` printed, and the message of its trap if it ended with one;
 /// `None` for a program that does not compile.
 pub fn interp_full(src: &str, flags: &[&str]) -> Option<(String, Option<String>)> {
+    interp_status(src, flags).map(|(out, trap, _)| (out, trap))
+}
+
+/// As `interp_full`, with the exit status of a program that ends normally: 0, or what `fn main() -> Int` returned (9.531).
+pub fn interp_status(src: &str, flags: &[&str]) -> Option<(String, Option<String>, i32)> {
     let dir = program("t.sq", src);
     let mut all = vec!["run", "t.sq"];
     all.extend_from_slice(flags);
     let o = siq_in(&dir, &all);
     let _ = std::fs::remove_dir_all(&dir);
     match o.status {
-        0 => Some((o.stdout, None)),
-        101 => Some((o.stdout, Some(trap_message(&o.stderr)))),
-        1 | 2 => None,
-        s => panic!("`siq run` ended with status {s}:\n{}{}", o.stdout, o.stderr),
+        0 => Some((o.stdout, None, 0)),
+        101 => Some((o.stdout, Some(trap_message(&o.stderr)), 101)),
+        // A compile error ends with 1 or 2 and says so on the error output; any other status is what `main` returned.
+        1 | 2 if o.stderr.contains("error") => None,
+        s => Some((o.stdout, None, s)),
     }
 }
 

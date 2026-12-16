@@ -130,15 +130,15 @@ fn programs_run_on_macos_like_on_the_interpreter() {
         if String::from_utf8_lossy(&native.stdout).lines().any(|l| l.starts_with("skip: VK")) {
             continue;
         }
-        let (out, trap) = {
+        let (out, trap, status) = {
             let d = common::program("t.sq", &text);
             let o = common::siq_in(&d, &["run", "t.sq"]);
             let _ = std::fs::remove_dir_all(&d);
-            (o.stdout, (o.status != 0).then(|| common::trap_message(&o.stderr)))
+            (o.stdout, (o.status == 101).then(|| common::trap_message(&o.stderr)), o.status)
         };
         assert_eq!(String::from_utf8_lossy(&native.stdout), out, "{name}: output");
         match trap {
-            None => assert_eq!(native.status.code(), Some(0), "{name}: {}", String::from_utf8_lossy(&native.stderr)),
+            None => assert_eq!(native.status.code(), Some(status), "{name}: {}", String::from_utf8_lossy(&native.stderr)),
             Some(msg) => {
                 // The same words as the interpreter's, values included (`index 7 out of bounds for length 3`).
                 assert_eq!(native.status.code(), Some(101), "{name}: exit status");

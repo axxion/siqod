@@ -164,7 +164,7 @@ fn programs_build_for_linux_riscv64_where_they_build_for_linux() {
             }
             // A static image has no C library: `extern "c"` is E0218.
             (Ok(_), Err(e)) if e.iter().any(|m| m.contains("E0218")) => {
-                assert!(text.contains("extern \"c\"") || text.contains("Ptr.of"), "{name}: E0218 without C: {e:?}");
+                assert!(text.contains("extern \"c\"") || text.contains("Ptr.of") || text.contains("std.vulkan") || text.contains("std.ffi"), "{name}: E0218 without C: {e:?}");
                 (0, 1)
             }
             (a, b) => panic!("{name}: linux {:?}, linux-riscv64 {:?}", a.err(), b.err()),
@@ -206,10 +206,10 @@ fn programs_run_on_linux_riscv64_like_on_the_interpreter() {
             assert_eq!(stdout, std::fs::read_to_string(&expected).unwrap().replace("\r\n", "\n"), "{name}: output");
             assert_eq!(native.status.code(), Some(0), "{name}: {stderr}");
         } else {
-            let (out, trap) = common::interp_full(&text, &[]).expect("the interpreter runs it");
+            let (out, trap, status) = common::interp_status(&text, &[]).expect("the interpreter runs it");
             assert_eq!(stdout, out, "{name}: output");
             match trap {
-                None => assert_eq!(native.status.code(), Some(0), "{name}: {stderr}"),
+                None => assert_eq!(native.status.code(), Some(status), "{name}: {stderr}"),
                 Some(msg) => {
                     assert_eq!(native.status.code(), Some(101), "{name}: exit status");
                     let err = stderr.trim_end();
