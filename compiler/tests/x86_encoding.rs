@@ -387,3 +387,99 @@ fn the_vector_decides_the_signature_and_the_target_decides_whether_there_are_int
         assert!(e.contains("E0218") && e.contains("@interrupt"), "{target}: {e}");
     }
 }
+
+// ---- 9.591: `x86.fn_addr(f)`, the entry of an ordinary function
+
+const FN_ADDR: &str = "use std.x86\n\nfn kernel_cont() !ring0 !unsafe {\nunsafe {\nx86.out8(0xE9, 90)\n}\n}\n\nfn main() !ring0 !unsafe {\nunsafe {\nlet a = x86.fn_addr(kernel_cont)\nx86.enter_user(a, 0xFFFF880000105000, 2, 8, 16)\n}\n}\n";
+
+/// The targets of every `lea rax, [rip+disp32]` of the image that fall inside it.
+fn lea_targets(img: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(i) = find(img, &[0x48, 0x8D, 0x05], at) {
+        if i + 7 <= img.len() {
+            let d = i32::from_le_bytes([img[i + 3], img[i + 4], img[i + 5], img[i + 6]]) as i64;
+            let t = i as i64 + 7 + d;
+            if t >= 0 && (t as usize) + 64 <= img.len() {
+                out.push(t as usize);
+            }
+        }
+        at = i + 1;
+    }
+    out
+}
+
+#[test]
+fn fn_addr_is_the_entry_of_the_function_and_keeps_it_in_the_image() {
+    for target in ["freestanding", "uefi-x86_64"] {
+        let img = image(FN_ADDR, target);
+        // The function is reached by its address only, and it is in the image: one of the address loads leads to code that writes the port 0xE9.
+        let hit = lea_targets(&img).into_iter().find(|&t| find(&img[t..t + 64], &[0xE9, 0, 0, 0], 0).is_some() && find(&img[t..t + 64], &[90], 0).is_some());
+        assert!(hit.is_some(), "{target}: no load of the address of kernel_cont");
+        // `enter_user` follows: the frame for `iretq` is built and run (`48 CF`).
+        assert!(find(&img, &[0x48, 0xCF], 0).is_some(), "{target}");
+        // Without the call the function is dead code and is not in the image.
+        let without = FN_ADDR.replace("let a = x86.fn_addr(kernel_cont)\n", "let a:U64 = 4096\n");
+        let img2 = image(&without, target);
+        assert!(lea_targets(&img2).into_iter().all(|t| find(&img2[t..t + 64], &[0xE9, 0, 0, 0], 0).is_none() || find(&img2[t..t + 64], &[90], 0).is_none()), "{target}");
+    }
+    // Two takes of one function lead to the one entry.
+    let twice = FN_ADDR.replace("x86.enter_user(a,", "let b = x86.fn_addr(kernel_cont)\nio.print(\"{a == b}\")\nx86.enter_user(b,");
+    let img = image(&twice, "uefi-x86_64");
+    let hits: Vec<usize> = lea_targets(&img).into_iter().filter(|&t| find(&img[t..t + 64], &[0xE9, 0, 0, 0], 0).is_some() && find(&img[t..t + 64], &[90], 0).is_some()).collect();
+    assert!(hits.len() >= 2 && hits.iter().all(|&t| t == hits[0]), "{hits:?}");
+}
+
+#[test]
+fn fn_addr_takes_the_name_of_a_plain_function_and_nothing_else() {
+    let check = |body: &str| {
+        let src = format!("use std.x86\n\n{body}\n\nfn main() !unsafe {{\nunsafe {{\n}}\n}}\n");
+        common::check(&src)
+    };
+    let take = |decl: &str, arg: &str| check(&format!("{decl}\nfn t() !unsafe {{\nunsafe {{\nlet a = x86.fn_addr({arg})\n}}\n}}"));
+    // A plain function with no parameters and no generics: accepted, with or without a result and an effect.
+    assert!(take("fn f() {\n}", "f").0);
+    assert!(take("fn f() !ring0 !unsafe {\n}", "f").0);
+    assert!(take("fn f()->Int {\n1\n}", "f").0);
+    // Parameters, generics, a handler, something that is not a name: E0532, with the reason.
+    for (decl, arg, why) in [
+        ("fn f(x:Int) {\n}", "f", "takes parameters"),
+        ("fn f[T]() {\n}", "f", "generic"),
+        ("@interrupt(3)\nfn f() !noalloc !nopanic {\n}", "f", "handler_addr"),
+        ("fn f() {\n}", "f()", "not the name of a function"),
+        ("fn f() {\n}", "1", "not the name of a function"),
+        ("fn f() {\n}", "|| 1", "not the name of a function"),
+    ] {
+        let (ok, err) = take(decl, arg);
+        assert!(!ok && err.contains("E0532") && err.contains(why), "{decl} / {arg}: {err}");
+    }
+    // The address is `U64`.
+    let (ok, err) = take("fn f() {\n}", "f");
+    assert!(ok, "{err}");
+    let (ok, err) = check("use std.x86\n\nfn f() {\n}\n\nfn g() !unsafe {\nunsafe {\nlet a:U64 = x86.fn_addr(f)\nlet b:Int = x86.fn_addr(f)\n}\n}");
+    assert!(!ok && err.contains("U64"), "{err}");
+    // It is `!unsafe`: a function that does not say so is refused.
+    let (ok, err) = check("use std.x86\n\nfn f() {\n}\n\npub fn g() {\nunsafe {\nlet a = x86.fn_addr(f)\n}\n}");
+    assert!(!ok && err.contains("unsafe"), "{err}");
+}
+
+#[test]
+fn fn_addr_is_refused_off_bare_metal() {
+    let src = "use std.x86\n\nfn f() {\n}\n\nfn main() !unsafe {\nunsafe {\nlet a = x86.fn_addr(f)\nio.print(\"{a}\")\n}\n}\n";
+    for target in ["linux", "windows", "macos", "wasm", "linux-arm64", "linux-riscv64", "freestanding-riscv64"] {
+        match common::build_target("t.sq", src, target, false) {
+            Some(Err(errs)) => {
+                let all = errs.join("\n");
+                assert!(all.contains("E0218") && (all.contains("fn_addr") || all.contains("std.x86")), "{target}: {all}");
+            }
+            other => panic!("{target}: expected E0218, got {:?}", other.map(|r| r.map(|b| b.len()))),
+        }
+    }
+    for target in ["freestanding", "uefi-x86_64"] {
+        assert!(common::build_target("t.sq", src, target, false).is_some_and(|r| r.is_ok()), "{target}");
+    }
+    let (out, trap) = common::interp_full(src, &[]).expect("the program checks");
+    assert_eq!(out, "");
+    let msg = trap.expect("a trap");
+    assert!(msg.contains("x86.fn_addr") && msg.contains("bare metal"), "{msg}");
+}

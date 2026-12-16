@@ -274,3 +274,83 @@ io.print(\"{down(10000000)}\")
     assert!(out.contains("in down at t.sq:"), "{out}");
     assert!(out.ends_with("uefi-status: 0x65\n"), "{out}");
 }
+
+/// A kernel that leaves the firmware's stack (9.591): pages are taken below the stack limit, the limit is set to their low end plus a margin, the
+/// program enters a function through `x86.fn_addr` and `x86.enter_user` with the top of the pages as `rsp` (the processor loads `ss:rsp` in long mode
+/// at any privilege), and that function recurses until the check traps at the new limit (status 0x65).
+const NEW_STACK: &str = "use std.uefi
+use std.x86
+fn down(n:Int)->Int!unsafe{
+if n==0{
+uefi.stack_left()
+}else{
+1+down(n-1)
+}
+}
+fn on_new_stack()!ring0 !unsafe{
+unsafe{
+let sp=uefi.stack_pointer()
+let lim=uefi.stack_limit()
+io.print(\"on the new stack: sp above limit {sp>lim} left {uefi.stack_left()}\")
+io.print(\"{down(100000000)}\")
+}
+}
+fn main()!ring0 !unsafe{
+unsafe{
+let old=uefi.stack_limit()
+let base=match uefi.allocate_pages_below(old,64,uefi.LOADER_DATA){
+ok(b)=>b
+err(_)=>{
+io.print(\"no pages\")
+return
+}
+}
+let top=base+262144
+io.print(\"stack {base} {top} below the old limit {top<=old}\")
+SETLIMIT
+io.print(\"limit {uefi.stack_limit()-base}\")
+// top-8: a function is entered as if a call had pushed its return address (rsp is 8 mod 16)
+x86.enter_user(x86.fn_addr(on_new_stack),top-8,x86.read_rflags(),x86.read_cs().to[U64](),x86.read_ss().to[U64]())
+}
+}
+";
+
+#[test]
+fn a_kernel_that_moves_to_its_own_stack_sets_the_limit_and_the_check_traps_at_it() {
+    let src = NEW_STACK.replace("SETLIMIT", "uefi.set_stack_limit(base+16384)");
+    let img = image("newstack", &src);
+    let Some((code, out, err)) = run_qemu(&img) else {
+        let _ = std::fs::remove_dir_all(img.parent().unwrap());
+        return;
+    };
+    let _ = std::fs::remove_dir_all(img.parent().unwrap());
+    assert_eq!(code, 0, "{err}\n{out}");
+    assert!(!out.contains("no pages"), "{out}");
+    assert!(out.contains("below the old limit true"), "{out}");
+    assert!(out.contains("limit 16384\n"), "{out}");
+    // On the new stack the first call-making function (`on_new_stack` itself) passes its check: the stack is 240 KiB above the limit it was given.
+    let left = number_after(&out, "sp above limit true left ");
+    assert!(left > 200_000 && left <= 262_144 - 16_384, "{out}");
+    // The recursion goes on until the new limit, not the old one.
+    assert!(out.contains("error: stack overflow: recursion too deep for the firmware's stack"), "{out}");
+    assert!(out.contains("in down at t.sq:"), "{out}");
+    assert!(out.ends_with("uefi-status: 0x65\n"), "{out}");
+}
+
+#[test]
+fn without_the_new_limit_the_first_call_on_a_stack_below_the_old_one_traps() {
+    // The same switch with the limit left where the entry put it: the stack is below it, so the first function that calls something stops the program.
+    let src = NEW_STACK.replace("SETLIMIT", "");
+    let img = image("newstack-old", &src);
+    let Some((code, out, err)) = run_qemu(&img) else {
+        let _ = std::fs::remove_dir_all(img.parent().unwrap());
+        return;
+    };
+    let _ = std::fs::remove_dir_all(img.parent().unwrap());
+    assert_eq!(code, 0, "{err}\n{out}");
+    assert!(out.contains("below the old limit true"), "{out}");
+    assert!(!out.contains("on the new stack"), "{out}");
+    assert!(out.contains("error: stack overflow: recursion too deep for the firmware's stack"), "{out}");
+    assert!(out.contains("in on_new_stack"), "{out}");
+    assert!(out.ends_with("uefi-status: 0x65\n"), "{out}");
+}

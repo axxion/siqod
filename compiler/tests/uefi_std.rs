@@ -1307,6 +1307,80 @@ io.print(\"{down(10000000)}\")
 }
 
 #[test]
+fn set_stack_limit_moves_the_check_and_disable_turns_it_off() {
+    // The limit is read and written as an address: the default is the budget under the entry, a new one is what `stack_left` is measured from.
+    let src = "use std.uefi
+fn down(n:Int)->Int!unsafe{
+if n==0{
+uefi.stack_left()
+}else{
+1+down(n-1)
+}
+}
+fn main()!unsafe{
+let sp=uefi.stack_pointer()
+io.print(\"default {uefi.stack_limit()<sp} {sp-uefi.stack_limit()<=65536+4096} {sp-uefi.stack_limit()>60000}\")
+uefi.set_stack_limit(sp-100000)
+io.print(\"set {sp-uefi.stack_limit()>=99000} {sp-uefi.stack_limit()<=100000} left {uefi.stack_left()>90000} {uefi.stack_left()<=100000}\")
+io.print(\"depth 50 leaves {down(50)>90000}\")
+uefi.set_stack_limit(sp-30000)
+io.print(\"closer {uefi.stack_left()<=30000} {uefi.stack_left()>20000}\")
+uefi.set_stack_limit(sp-100000)
+io.print(\"now deep\")
+io.print(\"{down(10000000)}\")
+}
+";
+    let run = boot_with(src, Setup::new());
+    assert_eq!(run.status, ERROR_BIT | 101, "{}", run.err);
+    assert_eq!(run.out, "default true true true\nset true true left true true\ndepth 50 leaves true\ncloser true true\nnow deep\n");
+    assert!(run.err.starts_with("error: stack overflow: recursion too deep for the firmware's stack\n"), "{:?}", run.err);
+    assert!(run.err.contains("in down"), "{:?}", run.err);
+    // A limit above the stack pointer makes the next call that checks trap.
+    let src = "use std.uefi
+fn down(n:Int)->Int!unsafe{
+if n==0{
+0
+}else{
+1+down(n-1)
+}
+}
+fn main()!unsafe{
+uefi.set_stack_limit(uefi.stack_pointer()+65536)
+io.print(\"set\")
+let n=if uefi.stack_pointer()>0{3}else{0}
+io.print(\"{down(n)}\")
+}
+";
+    let run = boot_with(src, Setup::new());
+    assert_eq!(run.status, ERROR_BIT | 101, "{}", run.err);
+    assert!(run.out.ends_with("set\n") || run.out.is_empty(), "{}", run.out);
+    // Off: 12,000 frames of a recursion go further than the 64 KiB of the default (which stops the same program), the limit reads 0.
+    let off = "use std.uefi
+fn down(n:Int)->Int!unsafe{
+if n==0{
+uefi.stack_left()
+}else{
+1+down(n-1)
+}
+}
+fn main()!unsafe{
+MAYBE
+io.print(\"limit {uefi.stack_limit()} depth {down(12000)>12000}\")
+}
+";
+    let run = boot_with(&off.replace("MAYBE", ""), Setup::new());
+    assert_eq!(run.status, ERROR_BIT | 101, "the default stops 12000 frames: {}{}", run.out, run.err);
+    let run = boot_with(&off.replace("MAYBE", "uefi.disable_stack_check()"), Setup::new());
+    assert_eq!(run.status, 0, "{}", run.err);
+    assert_eq!(run.out, "limit 0 depth true\n");
+    // Set again, the check is back; the budget is measured from the entry as before.
+    let on = off.replace("MAYBE", "uefi.disable_stack_check()\nuefi.set_stack_limit(uefi.stack_pointer()-8192)\nuefi.set_stack_budget(65536)\nio.print(\"budget {uefi.stack_budget()}\")");
+    let run = boot_with(&on, Setup::new());
+    assert_eq!(run.status, ERROR_BIT | 101, "{}{}", run.out, run.err);
+    assert!(run.out.starts_with("budget 65536\n"), "{}", run.out);
+}
+
+#[test]
 fn std_uefi_is_refused_on_every_other_target_and_by_the_interpreter() {
     let src = "use std.uefi\nfn main()!unsafe{\nio.print(\"{uefi.image_handle()}\")\n}\n";
     for target in ["freestanding", "freestanding-riscv64", "linux", "linux-arm64", "windows", "macos", "wasm"] {
