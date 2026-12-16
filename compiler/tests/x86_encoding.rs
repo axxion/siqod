@@ -483,3 +483,64 @@ fn fn_addr_is_refused_off_bare_metal() {
     let msg = trap.expect("a trap");
     assert!(msg.contains("x86.fn_addr") && msg.contains("bare metal"), "{msg}");
 }
+
+// ---- 9.589 and 9.590: `std.serial` and `std.x86_traps`
+
+/// The number of `iretq` (48 CF) in an image: one at the end of every entry the compiler writes for an `@interrupt` function.
+fn iretqs(img: &[u8]) -> usize {
+    img.windows(2).filter(|w| w == &[0x48, 0xCF]).count()
+}
+
+#[test]
+fn the_default_trap_is_in_an_image_only_when_the_program_asks_for_it() {
+    let plain = "use std.x86\n\nfn main() !ring0 !unsafe {\nunsafe {\nlet idt = x86.Idt.new()\nidt.load()\n}\n}\n";
+    let with = "use std.x86\nuse std.x86_traps\n\nfn main() !ring0 !unsafe {\nunsafe {\nlet idt = x86.Idt.new()\nx86_traps.install(idt)\n}\n}\n";
+    // `use std.x86_traps` without a call links no handler: the entries are the roots that `install` names.
+    let unused = "use std.x86\nuse std.x86_traps\n\nfn main() !ring0 !unsafe {\nunsafe {\nlet idt = x86.Idt.new()\nidt.load()\n}\n}\n";
+    for target in ["freestanding", "uefi-x86_64"] {
+        let (a, b, c) = (image(plain, target), image(with, target), image(unused, target));
+        assert_eq!(iretqs(&a), 0, "{target}: a program that does not ask for the traps has no handler entry");
+        assert_eq!(iretqs(&c), 0, "{target}: the module is linked, no entry is");
+        assert_eq!(iretqs(&b), 32, "{target}: one entry for each of the vectors 0 to 31");
+        // The ten vectors with an error code drop it (`add rsp, 8` before `iretq`: 48 83 C4 08 48 CF).
+        let drops = b.windows(6).filter(|w| w == &[0x48, 0x83, 0xC4, 0x08, 0x48, 0xCF]).count();
+        assert_eq!(drops, 10, "{target}: the vectors 8, 10 to 14, 17, 21, 29 and 30 have an error code");
+    }
+}
+
+#[test]
+fn serial_and_the_traps_are_refused_on_every_other_target_and_the_interpreter_stops() {
+    let src = "use std.x86\nuse std.serial\n\nfn main() !ring0 !unsafe {\nunsafe {\nserial.put(65)\n}\n}\n";
+    for target in ["linux", "windows", "macos", "wasm", "linux-arm64", "linux-riscv64", "freestanding-riscv64"] {
+        match common::build_target("t.sq", src, target, false) {
+            Some(Err(errs)) => {
+                let all = errs.join("\n");
+                assert!(all.contains("E0218"), "{target}: {all}");
+            }
+            other => panic!("{target}: expected E0218, got {:?}", other.map(|r| r.map(|b| b.len()))),
+        }
+    }
+    let traps = "use std.x86\nuse std.x86_traps\n\nfn main() !ring0 !unsafe {\nunsafe {\nx86_traps.install(x86.Idt.new())\n}\n}\n";
+    for target in ["linux", "windows", "wasm"] {
+        match common::build_target("t.sq", traps, target, false) {
+            Some(Err(errs)) => assert!(errs.join("\n").contains("E0218"), "{target}: {errs:?}"),
+            other => panic!("{target}: expected E0218, got {:?}", other.map(|r| r.map(|b| b.len()))),
+        }
+    }
+    let (out, trap) = common::interp_full(src, &[]).expect("the program checks");
+    assert_eq!(out, "");
+    assert!(trap.expect("a trap").contains("bare metal"));
+}
+
+/// The bytes of the serial writer in a UEFI image (9.589): the 16550 is programmed with the sequence of `serial.init` (and the runtime's own copy of it), and a byte is
+/// sent with `out dx, al` after the line status has been read (`in al, dx`) from 0x3FD.
+#[test]
+fn the_runtime_programs_the_16550_and_waits_for_the_transmitter() {
+    let img = image("fn main() {\nio.print(\"x\")\n}\n", "uefi-x86_64");
+    // mov edx, 0x3F9; mov eax, 0; out dx, al ... the first three ports of the sequence: 3F9 <- 0, 3FB <- 0x80, 3F8 <- 1.
+    let seq: Vec<u8> = [(0x3F9u32, 0u32), (0x3FB, 0x80), (0x3F8, 1)].iter().flat_map(|(p, v)| [vec![0xBAu8], p.to_le_bytes().to_vec(), vec![0xB8], v.to_le_bytes().to_vec(), vec![0xEE]].concat()).collect();
+    assert!(find(&img, &seq, 0).is_some(), "the 16550 initialisation is not in the image of a program that prints");
+    // The wait: mov edx, 0x3FD; in al, dx; and eax, 32.
+    let wait = [0xBA, 0xFD, 0x03, 0x00, 0x00, 0xEC, 0x48, 0x83, 0xE0, 0x20];
+    assert!(find(&img, &wait, 0).is_some(), "the wait for the transmitter is not in the image");
+}

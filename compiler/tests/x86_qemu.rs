@@ -17,6 +17,11 @@ const FORWARDED: [&str; 6] = ["SIQ_QEMU_LOCK", "SIQ_QEMU_LOCK_WAIT", "SIQ_OVMF_C
 
 /// Run `image` under the script with the exit device: `None` when the machine is not there, else (script status, standard output, standard error).
 fn run_qemu(image: &Path) -> Option<(i32, String, String)> {
+    run_qemu_for(image, None)
+}
+
+/// `run_qemu` with a time limit in seconds for the machine (the script's default is 90): for an image that is meant to stop and never ends the machine itself.
+fn run_qemu_for(image: &Path, limit: Option<&str>) -> Option<(i32, String, String)> {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/uefi/run_qemu.sh");
     let mut vars: Vec<(String, String)> = vec![("SIQ_QEMU_EXIT_DEVICE".into(), "1".into())];
     for k in FORWARDED {
@@ -44,10 +49,12 @@ fn run_qemu(image: &Path) -> Option<(i32, String, String)> {
             args.push(format!("{k}={v}"));
         }
         args.extend(["bash".into(), wsl_path(&script), wsl_path(image)]);
+        args.extend(limit.map(|l| l.to_string()));
         Command::new("wsl").args(args).output().ok()?
     } else {
         let mut c = Command::new("bash");
         c.arg(&script).arg(image);
+        c.args(limit);
         for (k, v) in &vars {
             c.env(k, v);
         }
@@ -455,4 +462,103 @@ x86.out8(0xF4,7)
     assert_eq!(lines[at + 411], "end of the big text");
     // The text before the exit came through the firmware's console, the same line.
     assert!(text.contains("before the exit\n"), "{text}");
+}
+
+/// 9.590: the default trap of the interrupt table. Each image loads an IDT with `x86_traps.install`, asks the trap to end the machine through `isa-debug-exit` after it has
+/// written its line (`exit_on_trap(5)`: status 11), and makes an exception: `int3` (3, no error code, `rip` after it), a divide error (0), `ud2` (6), a store to an address no
+/// page maps (14: the error code says a write to a page not present, `cr2` is the address) and a store to a non-canonical address (13: error code 0). The line has the vector,
+/// its name, the error code where the exception has one, `rip` and `cr2`; `rip` is inside the image. One image sets a handler of its own on vector 3 after `install`: it wins (its
+/// text comes first) and the next exception, `ud2`, still reaches the trap. Interrupts are turned off before the table is loaded (the firmware's own timer would find no gate).
+fn trap_image(name: &str, trigger: &str, extra: &str) -> Option<(String, i32)> {
+    let exit = "x86_traps.exit_on_trap(5)";
+    let src = format!(
+        "use std.x86
+use std.x86_traps
+use std.serial
+{extra}
+fn main()!unsafe!ring0{{
+io.print(\"go\")
+unsafe{{
+let idt=x86.Idt.new()
+x86.cli()
+x86_traps.install(idt)
+{exit}
+{trigger}
+io.print(\"unreachable\")
+}}
+}}
+"
+    );
+    run_image(name, &src)
+}
+
+fn parse_trap(text: &str, vector: u32, name: &str) -> (Option<u64>, u64, u64) {
+    let line = text.lines().find(|l| l.starts_with(&format!("exception {vector} ({name})"))).unwrap_or_else(|| panic!("no trap line for {vector} {name}: {text}"));
+    let hex = |key: &str| -> Option<u64> {
+        let at = line.find(&format!(" {key} 0x"))?;
+        Some(u64::from_str_radix(&line[at + key.len() + 4..at + key.len() + 20], 16).unwrap_or_else(|_| panic!("{line}")))
+    };
+    assert_eq!(line.matches("0x").count(), if hex("code").is_some() { 3 } else { 2 }, "{line}");
+    (hex("code"), hex("rip").unwrap(), hex("cr2").unwrap())
+}
+
+#[test]
+fn the_default_trap_reports_each_exception_and_stops_the_machine() {
+    let cases: [(&str, &str, u32, &str, Option<u64>); 5] = [
+        ("trap-int3", "asm(\"int3\")", 3, "breakpoint", None),
+        ("trap-div", "let q=x86.udiv(7,0)\nio.print(\"{q}\")", 0, "divide error", None),
+        ("trap-ud2", "x86.ud2()", 6, "invalid opcode", None),
+        ("trap-pf", "let p:Ptr[U64]=Ptr.from_addr(0x700000000000)\np.write(1)", 14, "page fault", Some(2)),
+        ("trap-gp", "let p:Ptr[U64]=Ptr.from_addr(0x8000000000000000)\np.write(1)", 13, "general protection", Some(0)),
+    ];
+    for (name, trigger, vector, vname, code) in cases {
+        let Some((text, status)) = trap_image(name, trigger, "") else { return };
+        assert_eq!(status, 11, "{name}: isa-debug-exit 2 * 5 + 1: {text}");
+        let (got_code, rip, cr2) = parse_trap(&text, vector, vname);
+        assert_eq!(got_code, code, "{name}: {text}");
+        assert!(rip > 0x100000 && rip < 0x1_0000_0000, "{name}: rip {rip:#x} is not an address of the image: {text}");
+        if vector == 14 {
+            assert_eq!(cr2, 0x700000000000, "{name}: {text}");
+        }
+        // Nothing is written after the line but the exit: the machine stopped, it did not go on to print.
+        assert!(!text.contains("unreachable"), "{name}: {text}");
+    }
+}
+
+#[test]
+fn a_handler_set_after_install_wins_and_the_traps_stay_for_the_other_vectors() {
+    let extra = r#"@interrupt(3)
+fn mine(f:Ptr[x86.InterruptFrame]) !ring0 !unsafe !noalloc !nopanic {
+serial.hex(0xBEEF)
+serial.newline()
+}
+"#;
+    let trigger = "idt.set(3, x86.handler_addr(mine), x86.read_cs(), 0, x86.GATE_INTERRUPT, 0)\nasm(\"int3\")\nserial.hex(0xCAFE)\nserial.newline()\nx86.ud2()";
+    let Some((text, status)) = trap_image("trap-own", trigger, extra) else { return };
+    assert_eq!(status, 11, "{text}");
+    let own = text.find("000000000000BEEF").unwrap_or_else(|| panic!("{text}"));
+    let back = text.find("000000000000CAFE").unwrap_or_else(|| panic!("the program went on after the handler returned: {text}"));
+    let trap = text.find("exception 6 (invalid opcode)").unwrap_or_else(|| panic!("{text}"));
+    assert!(own < back && back < trap, "{text}");
+    assert!(!text.contains("exception 3"), "the trap of vector 3 was replaced: {text}");
+}
+
+/// 9.590: the shipped default. With no `exit_on_trap` the trap writes its line and stops with `cli; hlt` for ever: the machine does not end, the script's time limit (20 s)
+/// does, and it says so with its status 1 and the serial text on its standard error. The line is there, the statement after the exception was not reached, and the machine is
+/// still stopped (no triple fault: with `-no-reboot` a reset would have ended QEMU at once, with a status that is not the timeout's).
+#[test]
+fn the_trap_with_no_exit_byte_halts_for_ever() {
+    let src = "use std.x86\nuse std.x86_traps\n\nfn main()!unsafe!ring0{\nio.print(\"go\")\nunsafe{\nlet idt=x86.Idt.new()\nx86.cli()\nx86_traps.install(idt)\nx86.ud2()\nio.print(\"unreachable\")\n}\n}\n";
+    let bytes = common::build_target("t.sq", src, "uefi-x86_64", false).expect("the program checks").expect("the program builds");
+    let dir = std::env::temp_dir().join(format!("siq-x86-{}-halt", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("app.efi");
+    std::fs::write(&path, bytes).unwrap();
+    let r = run_qemu_for(&path, Some("25"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let Some((code, out, err)) = r else { return };
+    assert_eq!(code, 1, "the machine does not end by itself: {out} {err}");
+    assert!(err.contains("exception 6 (invalid opcode) rip 0x"), "{err}");
+    assert!(err.contains("qemu exit 124"), "the time limit ended it, not a reset: {err}");
+    assert!(!err.contains("unreachable"), "{err}");
 }
