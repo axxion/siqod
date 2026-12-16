@@ -227,6 +227,23 @@ fn sync_full_issues_the_full_flush_and_falls_back_to_fsync() {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "sync true\ndata true\nfull true\n", "refuse {refuse}");
         assert_eq!(String::from_utf8_lossy(&out.stderr).replace("interposed: ", ""), want, "refuse {refuse}");
     }
+    // 9.547: `write_atomic` flushes the temporary file with the full flush and the directory with `fsync` (a drive's cache is not the disk).
+    let text = "use std.fs\nfn main() {\n    fs.write_atomic(\"a.bin\", Bytes.of([1, 2, 3])).unwrap()\n    print(\"done\")\n}\n";
+    let image = executable(text, Target::MacOS, false).unwrap().unwrap();
+    let exe = dir.join("atomic");
+    std::fs::write(&exe, image).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (refuse, want) in [(false, "fcntl F_FULLFSYNC\nfsync\n"), (true, "fcntl F_FULLFSYNC\nfsync\nfsync\n")] {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.current_dir(&dir).env("DYLD_INSERT_LIBRARIES", &lib);
+        if refuse {
+            cmd.env("SIQ_FAIL_FULLFSYNC", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n", "refuse {refuse}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr).replace("interposed: ", ""), want, "write_atomic, refuse {refuse}");
+        assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), [1, 2, 3]);
+    }
 }
 
 /// `-g`: the functions as symbols and the DWARF sections in a `__DWARF` segment that is not loaded;
