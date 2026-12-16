@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Random operation sequences on `List[Struct]` for the flat layout (9.20 S1b): the interpreter (boxed elements) is the oracle,
-native code built with `--flat-lists` (rows in the list) and without the optimizer must print the same.
+native code built with `--flat-lists` (rows in the list, the default since 9.20 S1e) and without the optimizer, and with `--no-flat-lists` (boxed elements), must print the same.
 
     python flatops.py --siq PATH --work DIR [--seeds FIRST COUNT] [--jobs 4]
 
@@ -201,7 +201,7 @@ def one(siq, work, seed):
     if st == 'timeout' or 'error[' in err:
         return seed, 'bad-program', (out + err)[:500], src
     problems = []
-    for name, flags in [('flat', ['--flat-lists', '--check-leaks']), ('flat-noopt', ['--flat-lists', '--no-opt', '--check-leaks']), ('plain', ['--check-leaks'])]:
+    for name, flags in [('flat', ['--flat-lists', '--check-leaks']), ('flat-noopt', ['--flat-lists', '--no-opt', '--check-leaks']), ('plain', ['--no-flat-lists', '--check-leaks'])]:
         exe = os.path.join(wd, name + ('.exe' if IS_WIN else ''))
         b = sh([siq, 'build', src, '-o', exe] + flags, wd, 300)
         if b[0] != 0:

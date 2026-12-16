@@ -2,7 +2,7 @@
 """Differential driver: generated programs on every backend, compared with the interpreter (see docs/fuzzing.md).
 
     python run.py --siq PATH --work DIR --seeds FIRST COUNT [--batch 20] [--jobs 8]
-                  [--backends interp-noopt,interp-copy,interp-copy-noopt,native,native-noopt,native-flat,native-flat-noopt,native-threads,wasm,arm64,rv64,mac] [--emi | --contracts]
+                  [--backends interp-noopt,interp-copy,interp-copy-noopt,native,native-noopt,native-flat,native-flat-noopt,native-boxed,native-threads,wasm,arm64,rv64,mac] [--emi | --contracts]
 
 Programs are generated in batches (one file, one `main` that runs them in turn and prints `#seed` before each), built
 once per backend and run once. A trap or a crash ends a run: the driver reads the segment of every program it saw, then
@@ -167,6 +167,8 @@ LOCAL = {
     # `--flat-lists` (9.20 S1b, internal): a List of a struct of scalars holds its rows in the list (x86-64 only)
     'native-flat': lambda: Native('native-flat', ['--flat-lists']),
     'native-flat-noopt': lambda: Native('native-flat-noopt', ['--flat-lists', '--no-opt']),
+    # `--no-flat-lists` (9.20 S1e: the flat layout is the default on x86-64 Windows and Linux): the boxed elements of before
+    'native-boxed': lambda: Native('native-boxed', ['--no-flat-lists']),
     # with `--contracts`: every test of a contract kept, also those the prover proved (9.64): same output as the default build
     'interp-keep': lambda: Interp('interp-keep', ['--opt=all,keep_contracts']),
     'native-keep': lambda: Native('native-keep', ['--opt=all,keep_contracts', '--verify']),
