@@ -1,6 +1,6 @@
 //! The library calls of the demo-run items 9.529 to 9.542 print the same lines on the interpreter, natively and on wasm: `lib/std_followups.sq`
 //! has one line for each (`json.pretty`, `csv.parse_lines`, `cli.try_parse`, `crypto.try_argon2` and `try_x25519_base`, `Dec.sqrt`, `decimal.pi`
-//! and `e`, `of_big`, `Channel.try_send` and `is_closed`), and `lib/std_followups.out` is what they print.
+//! and `e`, `of_big`, `Channel.try_send` (also on a full channel, 9.600) and `is_closed`, `date.duration` of `duration_text`, 9.603), and `lib/std_followups.out` is what they print.
 
 mod common;
 
@@ -38,5 +38,17 @@ fn the_lines_are_the_same_on_the_interpreter_natively_and_on_wasm() {
     } else {
         eprintln!("skipped the run on wasm: no node");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 9.603: `date.duration` reads back `date.duration_text` for every count (negative ones, `Int.min_value()+1` and `Int.max_value()` included),
+/// as a property on the interpreter; the same edges print on every back end in `lib/std_followups.sq`.
+#[test]
+fn duration_reads_back_what_duration_text_writes() {
+    let dir = common::scratch("date-duration");
+    std::fs::write(dir.join("d.sq"), include_str!("lib/date_duration.sq").replace("\r\n", "\n")).unwrap();
+    let o = common::siq_in(&dir, &["test", "d.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("2 passed, 0 failed"), "{}", o.stdout);
     let _ = std::fs::remove_dir_all(&dir);
 }
