@@ -126,7 +126,9 @@ os/
 │   ├── cap/             # CSpace capability table, effect->cap mapping, Rule of Two checker
 │   ├── ipc/             # Canonical <=256B IPC message codec, channel & VMO transfer model
 │   ├── hw_model/        # Mockable device drivers (16550 UART, 8259 PIC/APIC, PCI, VirtIO virtqueue)
-│   └── kernel_core/     # 4-QoS tickless scheduler, syscall validator, #PF decoder, ELF64 Ring 3 loader
+│   ├── kernel_core/     # 4-QoS tickless scheduler, syscall validator, #PF decoder, ELF64 Ring 3 loader
+│   ├── klog/            # Fixed ring log, Buf[U8] GOP bitmap font console, dual UART+GOP sink
+│   └── proc_vm/         # AddressSpace VMM (SMEP/SMAP, #PF demand-zero), ProcTable, 24h tickless IPC sim
 └── tools/
     ├── README.md        # QEMU/OVMF WSL Ubuntu runner instructions
     └── run_qemu.sh      # Safe WSL Ubuntu QEMU+OVMF runner draft (awaits .efi output)

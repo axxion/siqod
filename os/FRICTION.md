@@ -1,33 +1,19 @@
 # Siqod Language & Tooling Friction Log (`os/`)
 
-Observations collected while writing hardware-independent OS packages (`arch_x86`, `boot_parse`, `mm`, `cap`, `ipc`, `hw_model`, `kernel_core`).
+Observations collected while writing hardware-independent OS packages under `os/libs/`.
 Classes: `gap` (missing language/stdlib capability), `sheet` (missing/unclear spec sheet info), `diag` (poor diagnostic), `slip` (minor inconsistency), `note` (ergonomic observation).
+Rule: Every new entry must be verified with a minimal probe on the current `bin/siq.exe` before logging.
 
 ---
 
-## F-001 (`gap`): Hex formatting on `U64` above `Int.max`
-- **Where:** `os/libs/kernel_core/src/pf.sq` (`format_diagnostic`)
-- **Observation:** Higher-half x86-64 virtual addresses (`0xFFFFFFFF80000000`) exceed `Int.max` (`2^63 - 1`), so `cr2.to[Int]().hex()` traps. Printing `cr2` in decimal works (`"{cr2}"`), but hex formatting directly on `U64` (`cr2.hex()`) would make kernel `#PF`, GDT/IDT, and PCI diagnostics much clearer.
-- **Minimal example:**
-```siqod
-fn fmt_addr(cr2: U64) -> Str {
-// Cannot use cr2.to[Int]().hex() when cr2 >= 0x8000000000000000
-"cr2={cr2}"
-}
-```
+## F-001 (`gap` -> CLOSED / FALSE REPORT): Hex formatting on `U64`
+- **Status:** Closed (false report).
+- **Resolution:** Verified directly on `bin/siq.exe`: `U64.hex()` works natively for values above `Int.max` (e.g., `(0xFFFFFFFF80000000).to[U64]().hex()` produces `"ffffffff80000000"`). `os/libs/kernel_core/src/pf.sq` has been updated to use `cr2.hex()` directly.
 
-## F-002 (`sheet`): `prop` parameter type support for sized unsigned integers
-- **Where:** `os/libs/*/src/*.sq` property tests (`gdt.sq`, `idt.sq`, `pci.sq`, `pf.sq`)
-- **Observation:** `spec/topics/testing.md` shows `Int`, `Bool`, `Str`, and `Bytes` for `prop` parameters, so OS tests currently take `Int` parameters and mask/cast (`(raw & 0xFFFF).to[U16]()`). Clarifying in `spec/topics/testing.md` whether `U8`/`U16`/`U32`/`U64` are supported directly in `prop` headers (or adding generator support if not) would remove masking boilerplate.
-- **Minimal example:**
-```siqod
-// Current workaround in OS property tests:
-prop "example"(raw: Int) {
-let v = (raw & 0xFFFF).to[U16]()
-assert v <= 0xFFFF
-}
-```
+## F-002 (`sheet` -> CLOSED / FALSE REPORT): `prop` parameter types for `U8`/`U16`/`U32`/`U64`
+- **Status:** Closed (false report).
+- **Resolution:** Verified directly on `bin/siq.exe`: `prop` supports `U8`, `U16`, `U32`, and `U64` parameters natively. `arch_x86`, `boot_parse`, `hw_model`, and `kernel_core` property tests have been updated to take typed unsigned parameters directly without `Int` masking workarounds.
 
-## F-003 (`note`): Repeated little-endian `U16`/`U32`/`U64` slice helpers across binary parsers
-- **Where:** `arch_x86/src/gdt.sq`, `boot_parse/src/uefi_mem.sq`, `ipc/src/msg.sq`, `hw_model/src/virtqueue.sq`, `kernel_core/src/elf_loader.sq`
-- **Observation:** Every binary parser/encoder package had to write small `read_u16_le`/`read_u32_le`/`read_u64_le` and `write_u*_le` helpers over `List[U8]`. Everything compiled and ran cleanly (including `trait` with `mut self` and generic bounds `[P: bus.PortIo]`), with zero compiler errors across `hw_model` and `kernel_core`.
+## F-003 (`note`): `std.bytebuf` and `Buf[U8]` vs `List[U8]` for unsigned 64-bit binary structs
+- **Status:** Open note (adopted `std.bytebuf` / `Buf[U8]` in new packages such as `os/libs/klog`).
+- **Observation:** `std.bytebuf` and `Buf[U8]` provide O(1) 1-byte-per-byte builders and in-place `put_u16_le`/`put_u32_le`/`put_i64_le` + `u16_le`/`u32_le`/`i64_le` readers, which we now use for packed byte buffers (e.g. GOP framebuffer). Existing `arch_x86`/`boot_parse`/`ipc`/`virtqueue`/`elf_loader` modules keep `List[U8]` where APIs directly operate on `U64` addresses above `Int.max` (`>= 2^63`), since `Buf[U8].i64_le` / `put_i64_le` operate on signed `Int` rather than `U64`.
