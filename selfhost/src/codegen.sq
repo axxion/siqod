@@ -385,7 +385,7 @@ _=>false
 // Size of the values a raw-memory operation reads or writes, if supported.
 fn pointee(cx:tyctx.Cx,f:sir.Func,args:List[Int],name:Str)->Opt[Int]{
 var t=types.Ty.TError
-if name=="Ptr.write"{
+if name=="Ptr.write"or name=="Ptr.write_volatile"{
 if args.len()<2{
 return none
 }
@@ -406,6 +406,16 @@ _=>return none
 }
 cx.mem_size(t)
 }
+// The types a volatile access (`Ptr.read_volatile`, 9.584) takes: the ones that are a single load or store.
+fn volatile_ty(t:types.Ty)->Bool{
+match t{
+TInt(_)=>true
+TBool=>true
+TChar=>true
+TBuiltin(b,_)=>b==types.BuiltinTy.Ptr
+_=>false
+}
+}
 // `wrap_add`, `wrap_sub` or `wrap_mul` of an integer type.
 fn is_wrap(n:Str)->Bool{
 n.ends_with(".wrap_add")or n.ends_with(".wrap_sub")or n.ends_with(".wrap_mul")
@@ -423,6 +433,9 @@ if unchecked_k(name)>=0{
 return list0 and is_int_ty(t1)
 }
 if ptr_of_fid(name)>=0{
+return true
+}
+if name.starts_with("x86."){
 return true
 }
 if name=="Buf.new"{
@@ -478,6 +491,9 @@ _=>return false
 "Ptr.offset"=>return pointee(cx,f,args,name)!=none
 "Ptr.read"=>return pointee(cx,f,args,name)!=none
 "Ptr.write"=>return pointee(cx,f,args,name)!=none
+// 9.584: one access of the width of an integer, `Bool`, `Char` or `Ptr` (a struct or a float would be several).
+"Ptr.read_volatile"=>return pointee(cx,f,args,name)!=none and volatile_ty(ret)
+"Ptr.write_volatile"=>return pointee(cx,f,args,name)!=none and args.len()==2 and volatile_ty(f.ty(args[1]))
 "Float.bits"=>return true
 "F32.bits"=>return true
 "F32.round"=>return true
@@ -873,7 +889,11 @@ _=>{}
 if unchecked_k(name)>=0{
 return 0
 }
-for n in["len","List.len","List.is_empty","Str.len","Array.oob","Array.at","index","index_unchecked","math.sqrt","Ptr.null","Ptr.from_addr","Ptr.addr","Ptr.is_null","Ptr.read","Ptr.write","Ptr.offset"]{
+// `std.x86` (9.580): an instruction or a few, in the scratch registers (rax, rcx, rdx, r10, r11) only.
+if name.starts_with("x86."){
+return 0
+}
+for n in["len","List.len","List.is_empty","Str.len","Array.oob","Array.at","index","index_unchecked","math.sqrt","Ptr.null","Ptr.from_addr","Ptr.addr","Ptr.is_null","Ptr.read","Ptr.write","Ptr.read_volatile","Ptr.write_volatile","Ptr.offset"]{
 if name==n{
 return 0
 }
@@ -7699,6 +7719,10 @@ return
 }
 none=>{}
 }
+if name.starts_with("x86."){
+self.x86_op(v,name.byte_slice(4,name.byte_len()),args)
+return
+}
 if name=="index"or name=="index_set"{
 match types.vector_lane(self.f.ty(args[0])){
 some(l)=>{
@@ -8696,8 +8720,8 @@ self.load(RCX,args[0])
 self.a.alu_rr(x64.ALU_ADD,B64,RAX,RCX)
 self.store(v,RAX)
 }
-"Ptr.read"=>self.ptr_read(v,args)
-"Ptr.write"=>self.ptr_write(v,args)
+"Ptr.read"|"Ptr.read_volatile"=>self.ptr_read(v,args)
+"Ptr.write"|"Ptr.write_volatile"=>self.ptr_write(v,args)
 "Str.to_c"=>{
 self.call_rt(h.to_c,slice(args,0,1))
 self.store(v,RAX)
@@ -9579,6 +9603,52 @@ self.load(RAX,args[1])
 self.a.store(byte_size(n),at,RAX)
 }
 }
+self.a.mov_ri(RAX,0)
+self.store(v,RAX)
+}
+// `std.x86` (9.580): the privileged instructions of x86-64 as typed functions. `op` is the name after `x86.`. Each is its instruction with the operands
+// in the registers it names, and no other register but the scratch ones (rax, rcx, rdx, r10, r11) is touched; the result of one that has none is the unit.
+// The optimizer knows no instruction of them (a builtin it does not list is neither removed, nor moved, nor merged), so each is a barrier for the
+// memory accesses around it.
+fn x86_op(mut self,v:Int,op:Str,args:List[Int]){
+match op{
+"in8"|"in16"|"in32"=>{
+let bits=if op=="in8"{8}else if op=="in16"{16}else{32}
+self.a.alu_rr(x64.ALU_XOR,B32,RAX,RAX)
+if self.has_imm[args[0]]and self.imm[args[0]]>=0 and self.imm[args[0]]<=255{
+self.a.io_in_imm(bits,self.imm[args[0]])
+}else{
+self.into(RDX,args[0])
+self.a.io_in_dx(bits)
+}
+self.store(v,RAX)
+}
+"out8"|"out16"|"out32"=>{
+let bits=if op=="out8"{8}else if op=="out16"{16}else{32}
+self.into(RAX,args[1])
+if self.has_imm[args[0]]and self.imm[args[0]]>=0 and self.imm[args[0]]<=255{
+self.a.io_out_imm(bits,self.imm[args[0]])
+}else{
+self.into(RDX,args[0])
+self.a.io_out_dx(bits)
+}
+self.x86_unit(v)
+}
+"hlt"|"cli"|"sti"|"pause"=>{
+self.a.ring0(op)
+self.x86_unit(v)
+}
+"rdtsc"=>{
+self.a.ring0("rdtsc")
+self.a.shift_ri(x64.SH_SHL,B64,RDX,32)
+self.a.alu_rr(x64.ALU_OR,B64,RAX,RDX)
+self.store(v,RAX)
+}
+_=>self.trap("`std.x86.{op}` has no code on this target")
+}
+}
+// The unit result of an instruction that gives nothing.
+fn x86_unit(mut self,v:Int){
 self.a.mov_ri(RAX,0)
 self.store(v,RAX)
 }
@@ -11647,6 +11717,23 @@ for h in handlers{
 roots.push(h.0)
 }
 let needed=reachable_from(funcs,roots)
+// `std.x86` is the instructions of ring 0 on x86-64 (9.580): only the images that run there have them.
+if wanted!=TARGET_FREESTANDING and wanted!=TARGET_UEFI_X86_64{
+for k in needed{
+for blk in funcs[k].blocks{
+for x in blk.insts{
+match funcs[k].values[x].def{
+DInst(IBuiltin(n,_))=>{
+if n.starts_with("x86."){
+return err(["error[E0218]: `{n}` is an instruction of x86-64 ring 0: only `--target freestanding` and `--target uefi-x86_64` run there (see `siq explain E0218`)"])
+}
+}
+_=>{}
+}
+}
+}
+}
+}
 let errs=check_errors(cx,funcs,needed,true)
 if not errs.is_empty(){
 // Each one is a program the interpreter runs and this backend cannot compile: a diagnostic with a code.

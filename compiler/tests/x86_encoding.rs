@@ -1,0 +1,165 @@
+//! `std.x86` (9.580): the privileged instructions of x86-64 as typed functions. No hardware is needed for what is tested here: the code
+//! generator turns each call into the instruction, so the test compiles a program that calls them in a known order for `--target freestanding`
+//! (a static ELF) and `--target uefi-x86_64` (a PE) and looks for the bytes of each instruction in the image, in that order (a pure encoder:
+//! the bytes come from the opcode tables of the Intel manual, written out in `ROWS` below and cross-checked once with GNU `as` and `objdump`,
+//! see the Log of item 9.580). What only a processor shows (what `cpuid` says, a model-specific register) is `tests/x86_qemu.rs`.
+//! Also tested: the refusals (`E0218` on every other target, the missing `unsafe { }` block, the missing `!ring0`), `!noalloc !nopanic`
+//! accepted, the interpreter stopping at the call, and that an instruction is a barrier for the memory accesses around it.
+
+mod common;
+
+/// One instruction: the source of the call (inside `unsafe { }` of a function that declares `!ring0 !unsafe`) and the bytes the image holds for it.
+struct Row {
+    call: &'static str,
+    bytes: &'static [u8],
+}
+
+const fn row(call: &'static str, bytes: &'static [u8]) -> Row {
+    Row { call, bytes }
+}
+
+/// Group (a): port instructions, `hlt cli sti pause`, `rdtsc`. Ports above 255 take the `dx` form (`mov edx, port` before it), below the
+/// `imm8` form; the result of `in` is zero-extended by an `xor eax, eax` before it (so the bytes of a window start with `31 C0`).
+fn group_a() -> Vec<Row> {
+    vec![
+        row("x86.out8(0xF4, 1)", &[0xE6, 0xF4]),
+        row("x86.out16(0x60, 7)", &[0x66, 0xE7, 0x60]),
+        row("x86.out32(0x80, 9)", &[0xE7, 0x80]),
+        row("let a0 = x86.in8(0x60)", &[0x31, 0xC0, 0xE4, 0x60]),
+        row("let a1 = x86.in16(0x61)", &[0x31, 0xC0, 0x66, 0xE5, 0x61]),
+        row("let a2 = x86.in32(0x62)", &[0x31, 0xC0, 0xE5, 0x62]),
+        row("x86.out8(0x3F8, 65)", &[0xBA, 0xF8, 0x03, 0x00, 0x00, 0xEE]),
+        row("x86.out16(0x3F8, 66)", &[0xBA, 0xF8, 0x03, 0x00, 0x00, 0x66, 0xEF]),
+        row("x86.out32(0xCF8, 67)", &[0xBA, 0xF8, 0x0C, 0x00, 0x00, 0xEF]),
+        row("let b0 = x86.in8(0x3FD)", &[0x31, 0xC0, 0xBA, 0xFD, 0x03, 0x00, 0x00, 0xEC]),
+        row("let b1 = x86.in16(0x3FE)", &[0x31, 0xC0, 0xBA, 0xFE, 0x03, 0x00, 0x00, 0x66, 0xED]),
+        row("let b2 = x86.in32(0xCFC)", &[0x31, 0xC0, 0xBA, 0xFC, 0x0C, 0x00, 0x00, 0xED]),
+        row("x86.cli()", &[0xFA]),
+        row("x86.sti()", &[0xFB]),
+        row("x86.pause()", &[0xF3, 0x90]),
+        row("x86.hlt()", &[0xF4]),
+        // `rdtsc` gives edx:eax; the function joins them into the 64-bit value (`shl rdx, 32; or rax, rdx`).
+        row("let t = x86.rdtsc()", &[0x0F, 0x31, 0x48, 0xC1, 0xE2, 0x20, 0x48, 0x09, 0xD0]),
+    ]
+}
+
+/// The program that calls every row in order, each in its own `unsafe { }` block of one function.
+fn program(rows: &[Row], extra: &str) -> String {
+    let mut s = String::from("use std.x86\n\nfn probe() !ring0 !unsafe {\n");
+    for r in rows {
+        s.push_str("unsafe {\n");
+        s.push_str(r.call);
+        s.push('\n');
+        s.push_str("}\n");
+    }
+    s.push_str("}\n\nfn main() !ring0 !unsafe {\nprobe()\n");
+    s.push_str(extra);
+    s.push_str("}\n");
+    s
+}
+
+/// Where `needle` starts in `hay` at or after `from`.
+fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if from > hay.len() || needle.len() > hay.len() {
+        return None;
+    }
+    (from..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
+}
+
+/// The rows' bytes found one after the other in the image, each after the one before.
+fn in_order(image: &[u8], rows: &[Row]) {
+    let mut at = 0;
+    for r in rows {
+        match find(image, r.bytes, at) {
+            Some(i) => at = i + r.bytes.len(),
+            None => panic!("`{}`: the bytes {:02X?} are not in the image after offset {at}", r.call, r.bytes),
+        }
+    }
+}
+
+fn image(src: &str, target: &str) -> Vec<u8> {
+    match common::build_target("t.sq", src, target, false) {
+        Some(Ok(b)) => b,
+        other => panic!("not built for {target}: {:?}\n{src}", other.map(|r| r.err())),
+    }
+}
+
+#[test]
+fn group_a_bytes_on_freestanding_and_uefi() {
+    let rows = group_a();
+    let src = program(&rows, "");
+    for target in ["freestanding", "uefi-x86_64"] {
+        in_order(&image(&src, target), &rows);
+    }
+}
+
+/// Each instruction is a barrier: a store before and a store after it stay where they are, on both sides of it, and so does a load (the
+/// stores write markers that cannot be mistaken for other code: 0x5A5A and 0xA5A5).
+#[test]
+fn an_instruction_is_a_barrier_for_memory_accesses() {
+    let src = "use std.x86\n\nfn probe(p:Ptr[U32]) !ring0 !unsafe {\nunsafe {\np.write(23130)\nx86.cli()\np.write(42405)\nx86.out8(0x3F8, 1)\nlet v = p.read()\nx86.hlt()\nx86.out32(0x380, v)\n}\n}\n\nfn main() !ring0 !unsafe {\nunsafe {\nlet p:Ptr[U32] = Ptr.from_addr(4096)\nprobe(p)\n}\n}\n";
+    for target in ["freestanding", "uefi-x86_64"] {
+        let img = image(src, target);
+        // The two values are `mov r32, imm32` (B8 to BF: the register is the allocator's choice), with `cli`, the port write and `hlt` between.
+        let mov = |imm: u32, from: usize| {
+            let le = imm.to_le_bytes();
+            (from..img.len() - 4).find(|&i| (0xB8..=0xBF).contains(&img[i]) && img[i + 1..i + 5] == le)
+        };
+        let a = mov(0x5A5A, 0).expect("the first store's value");
+        let cli = find(&img, &[0xFA], a).expect("cli");
+        let b = mov(0xA5A5, cli).expect("the second store's value after cli");
+        let out = find(&img, &[0xBA, 0xF8, 0x03, 0x00, 0x00, 0xEE], b).expect("out8");
+        let hlt = find(&img, &[0xF4], out).expect("hlt");
+        find(&img, &[0xBA, 0x80, 0x03, 0x00, 0x00, 0xEF], hlt).expect("out32 of the loaded value");
+        // Between the two stores of the source there is exactly the instruction: the first store's value is before `cli`, the second after.
+        assert!(a < cli && cli < b && b < out && out < hlt);
+    }
+}
+
+#[test]
+fn the_effect_and_the_unsafe_block_are_checked() {
+    // The instruction outside `unsafe { }`: E0441 with the fix that wraps it.
+    let (ok, err) = common::check("use std.x86\n\nfn f() !ring0 !unsafe {\nx86.cli()\n}\n\nfn main() !ring0 !unsafe {\nf()\n}\n");
+    assert!(!ok && err.contains("E0441") && err.contains("x86.cli") && err.contains("fix: insert `unsafe { `"), "{err}");
+    // A public function that performs `!ring0` without naming it: E0440 and the fix that adds it.
+    let (ok, err) = common::check("use std.x86\n\npub fn f() !unsafe {\nunsafe {\nx86.cli()\n}\n}\n\nfn main() !ring0 !unsafe {\nf()\n}\n");
+    assert!(!ok && err.contains("E0440") && err.contains("`!ring0`") && err.contains("fix: insert ` !ring0`"), "{err}");
+    // Both named, and `!noalloc !nopanic` are accepted.
+    let (ok, err) = common::check("use std.x86\n\npub fn f() !ring0 !unsafe !noalloc !nopanic {\nunsafe {\nx86.cli()\nx86.out8(0xE9, 65)\n}\n}\n\nfn main() !ring0 !unsafe {\nf()\n}\n");
+    assert!(ok, "{err}");
+}
+
+#[test]
+fn a_package_that_is_not_granted_ring0_is_refused() {
+    // The effect is a capability: a ceiling without `ring0` refuses the program before it starts, with it the program starts.
+    let dir = common::program("t.sq", "use std.x86\n\nfn main() !ring0 !unsafe {\nunsafe {\nx86.cli()\n}\n}\n");
+    let denied = common::siq_in(&dir, &["run", "t.sq", "--ceiling", "stdio,unsafe"]);
+    let granted = common::siq_in(&dir, &["run", "t.sq", "--ceiling", "stdio,unsafe,ring0"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(denied.status != 0 && denied.stderr.contains("over the ceiling") && denied.stderr.contains("ring0"), "{}", denied.stderr);
+    // Granted, the program starts and stops at the instruction (the interpreter has none).
+    assert!(!granted.stderr.contains("over the ceiling") && granted.stderr.contains("bare metal"), "{}", granted.stderr);
+}
+
+#[test]
+fn every_other_target_refuses_the_instructions() {
+    let src = "use std.x86\n\nfn main() !ring0 !unsafe {\nunsafe {\nx86.out8(0xE9, 65)\n}\n}\n";
+    for target in ["linux", "windows", "macos", "wasm", "linux-arm64", "linux-riscv64", "freestanding-riscv64"] {
+        match common::build_target("t.sq", src, target, false) {
+            Some(Err(errs)) => {
+                let all = errs.join("\n");
+                assert!(all.contains("E0218") && (all.contains("out8") || all.contains("std.x86")), "{target}: {all}");
+            }
+            other => panic!("{target}: expected E0218, got {:?}", other.map(|r| r.map(|b| b.len()))),
+        }
+    }
+}
+
+#[test]
+fn the_interpreter_stops_at_the_call() {
+    let src = "use std.x86\n\nfn main() !ring0 !unsafe {\nio.print(\"before\")\nunsafe {\nx86.cli()\n}\nio.print(\"after\")\n}\n";
+    let (out, trap) = common::interp_full(src, &[]).expect("the program checks");
+    assert_eq!(out, "before\n");
+    let msg = trap.expect("a trap");
+    assert!(msg.contains("x86.cli") && msg.contains("bare metal"), "{msg}");
+}

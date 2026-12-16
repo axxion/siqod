@@ -12,7 +12,11 @@
 #
 # Where OVMF is looked for: `SIQ_OVMF_CODE` and `SIQ_OVMF_VARS` (a pair of files, the code read-only and the variables copied), else the places of
 # Debian and Ubuntu (`/usr/share/OVMF/OVMF_CODE_4M.fd`, `OVMF_CODE.fd`), Fedora (`/usr/share/edk2/ovmf`) and Arch (`/usr/share/edk2/x64`). `SIQ_QEMU` names
-# another `qemu-system-x86_64`; `SIQ_QEMU_LOCK` a lock file taken with `flock` while the machine runs (for a host that shares its emulator).
+# another `qemu-system-x86_64`; `SIQ_QEMU_LOCK` a lock file taken with `flock` while the machine runs (for a host that shares its emulator), and
+# `SIQ_QEMU_LOCK_WAIT` the seconds to wait for it (default: for ever; a run that cannot get the lock in time is skipped, exit 77).
+# `SIQ_QEMU_EXIT_DEVICE=1` adds the `isa-debug-exit` device at port 0xF4 (size 4): an image that writes `v` there ends the machine with the QEMU status
+# `2v+1`, and the script prints the serial text from the line after `Shell> app.efi` and a last line `qemu-exit: N` (exit 0); a run that ends any other way (and `v` 0) is exit 1 as before
+# (9.580: the text and the status of an image that does not return to the shell).
 set -u
 image="${1:-}"
 limit="${2:-90}"
@@ -39,19 +43,34 @@ mkdir "$work/esp"
 cp "$image" "$work/esp/app.efi"
 printf 'app.efi\r\necho uefi-status: %%lasterror%%\r\nreset -s\r\n' > "$work/esp/startup.nsh"
 cp "$vars" "$work/vars.fd"
+extra=""
+[ -n "${SIQ_QEMU_EXIT_DEVICE:-}" ] && extra="-device isa-debug-exit,iobase=0xf4,iosize=0x04"
 run() {
   # -net none: no network boot attempt; -no-reboot: a reset ends the machine; the shell waits five seconds for a key before it runs startup.nsh.
-  timeout "$limit" "$qemu" -machine q35 -m 256 -display none -serial stdio -net none -no-reboot \
+  # shellcheck disable=SC2086
+  timeout "$limit" "$qemu" -machine q35 -m 256 -display none -serial stdio -net none -no-reboot $extra \
     -drive "if=pflash,format=raw,readonly=on,file=$code" -drive "if=pflash,format=raw,file=$work/vars.fd" \
     -drive "format=raw,file=fat:rw:$work/esp" < /dev/null > "$work/serial.txt" 2>&1
 }
 if [ -n "${SIQ_QEMU_LOCK:-}" ]; then
-  ( flock 9; run ) 9>"$SIQ_QEMU_LOCK"
+  waitopt=""
+  [ -n "${SIQ_QEMU_LOCK_WAIT:-}" ] && waitopt="-w $SIQ_QEMU_LOCK_WAIT"
+  # shellcheck disable=SC2086
+  ( flock $waitopt 9 || exit 99; run ) 9>"$SIQ_QEMU_LOCK"
 else
   run
 fi
 rc=$?
+if [ $rc -eq 99 ]; then
+  echo "skipped: the lock $SIQ_QEMU_LOCK was not free within ${SIQ_QEMU_LOCK_WAIT:-?} seconds" >&2
+  exit 77
+fi
 clean=$(sed -e 's/\x1b\[[0-9;=?]*[A-Za-z]//g' "$work/serial.txt" | tr -d '\r')
+if [ -n "${SIQ_QEMU_EXIT_DEVICE:-}" ] && [ $rc -ge 3 ] && [ $rc -ne 124 ] && [ $((rc % 2)) -eq 1 ]; then
+  printf '%s\n' "$clean" | awk '/Shell> app.efi/{on=1;next} on{print}'
+  echo "qemu-exit: $rc"
+  exit 0
+fi
 if [ $rc -ne 0 ] || ! printf '%s\n' "$clean" | grep -q '^uefi-status: '; then
   echo "the machine did not finish (qemu exit $rc); the serial text follows" >&2
   printf '%s\n' "$clean" | tail -40 >&2

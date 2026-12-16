@@ -26,6 +26,8 @@ fn required(kind: &str) -> Option<&'static [&'static str]> {
     Some(match kind {
         "pure" | "instrument" | "state" => &[],
         "memory" => &["unsafe"],
+        // 9.580: the privileged instructions of `std.x86`.
+        "hardware" => &["ring0", "unsafe"],
         "console" => &["stdio"],
         "file" => &["fs"],
         "network" => &["net"],
@@ -141,7 +143,7 @@ fn problems(rows: &BTreeMap<Key, (String, usize)>, prims: &[Prim]) -> Vec<String
             if never_pub(kind) {
                 bad.push(format!("`{} {}` touches `{kind}` and is `pub`: make it `pub(pkg)` (the library only) or private", key.0, key.1));
             }
-            let ok = if kind == "environment" { effects.len() == 1 && want.contains(&effects[0]) } else if want.is_empty() { effects.is_empty() } else { effects.len() == 1 && want.contains(&effects[0]) };
+            let ok = if kind == "hardware" { effects == want } else if kind == "environment" { effects.len() == 1 && want.contains(&effects[0]) } else if want.is_empty() { effects.is_empty() } else { effects.len() == 1 && want.contains(&effects[0]) };
             if !ok {
                 bad.push(format!("`{} {}` is `pub`, touches `{kind}` and declares `{}`: its effect must be {:?}", key.0, key.1, key.3, want));
             }
