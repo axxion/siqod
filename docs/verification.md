@@ -160,7 +160,7 @@ The claim of the language is that the same input gives the same bytes on every b
 | 19 | `Show` of a closure and of a `Shared` | none | `closure.show()` ends the interpreter with an unrelated error (9.360e); identity cannot leak by printing | not testable |
 | 20 | `--sim` seeds twice, with `SIQ_THREADS=7`, `--no-opt`, from another directory | `sim_trace` | same, with the timing masked | stable |
 | 21 | `--sim` of a built program | none | `sim.active()` is false: nothing is simulated | by design |
-| 22 | AArch64, RISC-V, macOS | none | not run for this table | not testable here |
+| 22 | AArch64, RISC-V, macOS | `determinism` and `sim` on the Mac (9.555); none elsewhere | macOS: same as the rest (section 9.555 below); AArch64 and RISC-V: not run | stable on macOS; AArch64 not run; RISC-V not measurable (the compiler does not build for it) |
 | 23 | `task.spawn_thread` jobs: results by `join` and by `poll`, an `Atomic` and a `Shared` the jobs share, a `Str` list result; the same under `--sim` (the job runs at the call, its draws are the seed's) | `spawn_thread`, `spawn_thread_sim` | same everywhere and at every thread count: native runs the jobs on real threads, the interpreter and wasm at the call | stable |
 | 24 | `task.job_pool` jobs: 40 jobs through 1, 3 and 40 workers give the same results (by `join` and by `poll`), the first-in first-out order of one worker, an `Atomic`, a `Shared` and a `Str` list result; the same under `--sim` (the job runs at the submit, its draws are the seed's) | `job_pool`, `job_pool_sim` | same everywhere and at every thread count: native runs the jobs on worker threads, the interpreter and wasm at the call | stable |
 
@@ -187,6 +187,20 @@ The golden hashes are the contract that a stored seed means the same run: they m
 ## A simulated test and the real world (9.357, `compiler/tests/sim.rs`)
 
 Under `siq test --sim` the host of the run answers the clocks, the sleeps, the random bytes and `sim.draw` itself, passes printing and the capture of output, and ends the test at any other host call that reaches the real world: `fs` (`fs.*`, `net.sys_file`), `net` (`net.*`, `task.sys_poll` with sockets), `env` (`env.*`, standard input) and `proc`. The message names the effect, the call, the function of the library it came from and its first argument when that is a text, never a content: `simulated test touched the real fs: fs.sys_read("secret.txt") (from fs.read_text, fs.read_bytes); put it behind fs.memory() ...`. `--sim-allow fs,net,env,proc` or `[sim] allow = ["fs"]` in `siq.toml` lets the calls through (and into the trace hash). Tests: refusal and pass with the allow list, no content in the message, pass without `--sim`, `env` and `net`, a bad list (status 2), the manifest, `--verify` and `--sim-allow` without `--sim` (status 2). `proc` has no test: the interpreter cannot start a program (`std.proc` answers `Unsupported` before the host), so the name is accepted for a host that can, and checked by nothing yet. No `--sim` test of the repository (`compiler/tests/sim`, `examples/sim`, `par`, `rand`, `cli`) touched the real world: none changed.
+
+## The `--sim` goldens and the corpus on other hosts (9.555)
+
+`--sim` is the interpreter, so one seed should give one trace hash on every host. The 12 lines of `compiler/tests/sim/golden_hashes.txt` and the corpus of 9.355 were run on each host that has a compiler (2026-12-16, the tree of this commit; Linux and the Mac ran the tree one commit earlier, which differs only in tests and notes).
+
+| Host | How | Goldens (12) | Corpus (interpreter and the other backends of the host) | Result |
+|---|---|---|---|---|
+| Windows 11 x86-64 | `cargo test --test sim --test determinism`; and every golden line and every corpus program with a golden file run by a script | 12 of 12 equal | 15 of 15 programs with a golden equal, the others pinned | equal |
+| macOS, Apple Silicon | `cargo test --release --test sim --test determinism` with the compiler built on the Mac from a recent seed | 25 tests of `sim.rs` pass, among them the golden test | 6 tests of `determinism.rs` pass (interpreter, native, wasm where the host has them, the four mutants) | equal |
+| Linux x86-64 (WSL) | not run | not run | not run | the Linux slot was held by other suites for hours and the queued job was withdrawn; `compiler/tests/sim/hosts.sh` runs both with a compiler command, and the cross-built compilers take 30 s each (`siq build selfhost/src/main.sq --target linux`) |
+| Linux AArch64 under qemu | not run | not run | not run | same, with `qemu-aarch64-static` and the compiler cross-built for `linux-arm64` (it builds: 35 MB) |
+| Linux RISC-V | none | none | none | not measurable: the compiler itself does not build for `linux-riscv64` (`E0218`: its sources use `extern "c"` and `Ptr.of`, which a RISC-V static image has not), so no interpreter runs there; programs built for it are compared by the fuzz driver only |
+
+What this settles: on Windows and macOS (two operating systems, two instruction sets) the same seed gives the same trace hash and the corpus the same output, no difference. What it does not: Linux x86-64 and AArch64 (not run, see the rows), RISC-V (a gap, not a skip: the compiler would have to be built for it first), and a qemu run would stand for the semantics of AArch64, not for its timing. Item 9.555 stays open for the Linux rows.
 
 ## Cross-platform sweep (2026-12-11)
 
