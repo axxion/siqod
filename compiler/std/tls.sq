@@ -583,7 +583,7 @@ let(kt,ka,ke)=tls.tlv(der,je,te).ok_or(bad("key"))?
 if kt!=48{
 return err(bad("key"))
 }
-let key=tls.parse_key(der,ka,ke).ok_or("an unsupported public key (only RSA, P-256 and P-384 are)")?
+let key=tls.parse_key(der,ka,ke).ok_or("an unsupported public key (only RSA with a modulus of up to 16384 bits and an odd exponent of 3 or more in at most 8 bytes, P-256 and P-384 are)")?
 var c=tls.Cert{tbs:tbs,sig_alg:sa,sig_params:sp,sig:sig,issuer:issuer,subject:subject,not_before:not_before,not_after:not_after,key:key,ca:false,basic_seen:false,path_len:-1,usage:-1,eku:[],dns:[],ips:[],cn:tls.common_name(der[de..je]),names:[],san_critical:false,self_issued:issuer==subject,permitted:[],excluded:[],has_policies:false,policies:[],mappings:[],require_explicit:-1,inhibit_mapping:-1,inhibit_any:-1}
 // Extensions: [3] { SEQUENCE OF Extension }
 at=ke
@@ -700,6 +700,24 @@ p=se
 }
 ""
 }
+// Whether an RSA public key has the shape a verification is bounded for (RFC 8017 3.1; the work of a verification is one squaring for each bit of the exponent, so a key with an
+// exponent of kilobytes is a way to hold a client for minutes): the modulus up to 2,048 bytes (16,384 bits) once its leading zeros are gone, the exponent odd, 3 or more, and in at most 8 bytes.
+// What a modulus must be at the least is `crypto.rsa_verify`'s (64 bytes) and `key_weak`'s (2,048 bits).
+fn rsa_shape_ok(n:Bytes,e:Bytes)->Bool{
+var i=0
+while i<n.len()and n[i]==0{
+i+=1
+}
+var j=0
+while j<e.len()and e[j]==0{
+j+=1
+}
+let el=e.len()-j
+if n.len()-i>2048 or el<1 or el>8 or(e[e.len()-1]&1)==0{
+return false
+}
+el>1 or e[e.len()-1]>=3
+}
 // The public key of a SubjectPublicKeyInfo (contents from `a` to `e`).
 fn parse_key(b:Bytes,a:Int,e:Int)->Opt[tls.PubKey]{
 let(alg,params)=tls.alg_id(b,a,e)?
@@ -717,7 +735,7 @@ return none
 }
 let(nt,na,ne)=tls.tlv(bits,sa,se)?
 let(et,ea,ee)=tls.tlv(bits,ne,se)?
-if nt!=2 or et!=2{
+if nt!=2 or et!=2 or not tls.rsa_shape_ok(bits[na..ne],bits[ea..ee]){
 return none
 }
 return some(tls.PubKey{rsa:true,n:bits[na..ne],e:bits[ea..ee],curve:0,point:Bytes.of([])})
@@ -1299,6 +1317,9 @@ w.steps<=tls.MAX_CHECKS
 }
 // The most signature checks of one search.
 const MAX_CHECKS:Int=40
+// The most certificates in the chain a peer sends (the message of the handshake is at most 65,536 bytes, so a certificate is at most that); the path of a search is at most 10 long and the
+// signature checks of a search are `MAX_CHECKS`, so the work a peer's chain can cost is bounded whatever it holds.
+const MAX_CERTS:Int=16
 // A path that ends at `root` (`path` is the server's certificate first, `below` the CAs under the root that are not self-issued).
 fn finish(w:tls.Walk,path:List[tls.Cert],root:tls.Cert,below:Int)->Res[(),Str]{
 if root.path_len>=0 and below>root.path_len{
@@ -2399,6 +2420,9 @@ var certs:List[Bytes]=[]
 while list.left()>0 and list.ok{
 certs.push(list.vec(3))
 let _exts=list.vec(2)
+if certs.len()>tls.MAX_CERTS{
+return self.bad(50,"a Certificate with more than {tls.MAX_CERTS} certificates")
+}
 }
 if not r.ok or not list.ok or certs.is_empty(){
 return self.bad(50,"Certificate")
@@ -3517,4 +3541,18 @@ assert tls.ss_ipv6("1:2:3:4:5:6:7::").is_some()
 assert tls.ss_ipv6("1:2:3:4:5:6:7:8::").is_none()
 assert tls.ss_ipv6(":::").is_none()and tls.ss_ipv6("1:2").is_none()and tls.ss_ipv6("::g").is_none()
 assert tls.ss_ipv4("1.2.3.4").unwrap()==Bytes.of([1,2,3,4])and tls.ss_ipv4("1.2.3").is_none()and tls.ss_ipv4("1.2.3.256").is_none()
+}
+fn rsa_spki_body(n:Bytes,e:Bytes)->Bytes{
+Bytes.join_all([tls.der_seq([tls.der_oid("2a864886f70d010101"),Bytes.of([5,0])]),tls.der_bits(tls.der_seq([tls.der_tlv(2,n),tls.der_tlv(2,e)]))])
+}
+test"an RSA key with an exponent that is long, even or under 3, or a modulus over 16,384 bits, is not read (the work of a verification is one squaring for each bit of the exponent)"{
+let n=Bytes.of([128]+[0]*254+[1])
+let read=|e:List[Int],m:Bytes|{
+let body=tls.rsa_spki_body(m,Bytes.of(e))
+tls.parse_key(body,0,body.len()).is_some()
+}
+assert read([1,0,1],n)and read([3],n)and read([0,0,3],n)and read([1,0,0,0,0,0,0,1],n)
+assert not read([2],n)and not read([1],n)and not read([0],n)and not read([1,0,0,2],n)
+assert not read([1,0,0,0,0,0,0,0,1],n)and not read([1]+[0]*3998+[1],n)and not read([1]+[0]*300000+[1],n)
+assert read([1,0,1],Bytes.of([128]+[0]*2046+[1]))and not read([1,0,1],Bytes.of([128]+[0]*2047+[1]))
 }

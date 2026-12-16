@@ -242,7 +242,7 @@ fn tests_of_library_modules_run() {
 fn crypto_and_tls_tests_of_the_library_run() {
     let dir = scratch("test-tls-conf");
     let o = siq(&dir, &["test", "std.crypto"]);
-    assert!(o.status == 0 && o.stdout.contains("2 passed, 0 failed"), "{}{}", o.stdout, o.stderr);
+    assert!(o.status == 0 && o.stdout.contains("3 passed, 0 failed"), "{}{}", o.stdout, o.stderr);
     let copy = dir.join("std");
     std::fs::create_dir_all(&copy).unwrap();
     for e in std::fs::read_dir(std_dir()).unwrap() {
@@ -255,7 +255,7 @@ fn crypto_and_tls_tests_of_the_library_run() {
     tls.push_str(&std::fs::read_to_string(manifest().join("tests/slow/tls_conf.sq.in")).unwrap());
     std::fs::write(copy.join("tls.sq"), tls).unwrap();
     let o = siq(&dir, &["test", "std.tls", "--std", &copy.to_string_lossy()]);
-    assert!(o.status == 0 && o.stdout.contains("28 passed, 0 failed"), "{}{}", o.stdout, o.stderr);
+    assert!(o.status == 0 && o.stdout.contains("29 passed, 0 failed"), "{}{}", o.stdout, o.stderr);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

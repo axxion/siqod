@@ -43,7 +43,7 @@ fn std_with(tag: &str, extra: &[&str]) -> (PathBuf, PathBuf) {
 fn the_sessions_in_memory_pass_every_hybrid_test() {
     let (dir, copy) = std_with("tls-hybrid-sessions", &["tls_hybrid_vectors.sq.in", "tls_hybrid.sq.in"]);
     let o = common::siq_in(&dir, &["test", "std.tls", "--std", &copy.to_string_lossy()]);
-    assert!(o.status == 0 && o.stdout.contains("28 passed, 0 failed"), "{}{}", o.stdout, o.stderr);
+    assert!(o.status == 0 && o.stdout.contains("29 passed, 0 failed"), "{}{}", o.stdout, o.stderr);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
