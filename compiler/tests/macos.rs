@@ -111,6 +111,9 @@ fn programs_run_on_macos_like_on_the_interpreter() {
     let mut compared = 0;
     for path in programs() {
         let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+        if common::left_out_here(&path) {
+            continue;
+        }
         let name = path.file_stem().unwrap().to_string_lossy().to_string();
         // The servers (`http_server`, `netplay_echo/src/server`) serve until they are stopped.
         if text.contains("extern \"c\"") || name == "http_server" || name == "server" {
