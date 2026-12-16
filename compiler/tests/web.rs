@@ -250,6 +250,37 @@ fn page_functions_are_for_wasm_only() {
     let _ = std::fs::remove_dir_all(&dir2);
 }
 
+/// 9.531 in a page: `fn main() -> Int` ends with the value modulo 256 as its status (300 is 44), which the page host calls
+/// `failed` when it is not 0, with no trap; a 0 (or 256) is `exited`. The corpus test above states the same for the
+/// programs it takes, this one does not depend on which they are.
+#[test]
+fn main_returning_an_int_ends_a_page_with_that_status() {
+    let Some(browser) = browser() else {
+        eprintln!("skipped: no Chromium-family browser (SIQOD_BROWSER=path)");
+        return;
+    };
+    let site = common::scratch("web-main-int");
+    let port = serve(site.clone());
+    for (i, (value, status)) in [("300", 44), ("-1", 255), ("256", 0)].into_iter().enumerate() {
+        let src = format!("fn main() -> Int {{\n    print(\"ran\")\n    {value}\n}}\n");
+        let dir = common::program("main_int.sq", &src);
+        let stem = format!("main_int_{i}");
+        let built = build_page(&dir, "main_int.sq", &site, &stem, &[]);
+        assert_eq!(built.status, 0, "{}", built.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::write(site.join(format!("{stem}_d.html")), drive(&stem, "")).unwrap();
+        let dom = visit(&browser, &format!("http://127.0.0.1:{port}/{stem}_d.html"), 20000);
+        let (out, err, state) = page_output(&dom);
+        assert_eq!((out.as_str(), err.as_str()), ("ran\n", ""), "main returning {value}");
+        if status == 0 {
+            assert_eq!(state, "exited", "main returning {value}");
+        } else {
+            assert!(state == "failed" && dom.contains(&format!("failed with status {status}")), "main returning {value}: state {state}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&site);
+}
+
 /// Names of the corpus that print in a page what the interpreter prints. One in `STRIDE` runs, `SIQOD_WEB_ALL=1` runs all.
 const STRIDE: usize = 6;
 
@@ -292,6 +323,11 @@ fn programs_print_in_a_browser_what_the_interpreter_prints() {
             (out != want || state != "exited").then(|| format!("state {state}\n--- want\n{want}--- got\n{out}--- stderr\n{err}"))
         } else if run.stderr.contains("stack overflow") {
             (state == "exited").then(|| "the interpreter overflowed its stack and the page did not".to_string())
+        } else if src.lines().any(|l| l.starts_with("fn main(") && l.contains("-> Int")) && common::trap_message(&run.stderr).is_empty() {
+            // `fn main() -> Int` (9.531): the value modulo 256 is the status; a page host calls a non-zero status `failed`
+            // and says it (`failed with status N`), with no message of a trap.
+            let ok = (1..256).contains(&run.status) && state == "failed" && want == out && err.is_empty() && dom.contains(&format!("failed with status {}", run.status));
+            (!ok).then(|| format!("state {state}, main returned status {}\n--- want\n{want}--- got\n{out}--- stderr\n{err}", run.status))
         } else {
             let msg = common::trap_message(&run.stderr);
             // A trap ends the program with status 101 and the runtime's message on standard error; what printed before stays.

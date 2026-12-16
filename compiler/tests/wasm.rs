@@ -29,11 +29,22 @@ fn module(name: &str, src: &str) -> Option<Result<Vec<u8>, Vec<String>>> {
 
 /// The interpreter's output (`siq run`) and the message of its trap, if the program failed.
 fn interpret(name: String, src: String) -> (String, Option<String>) {
+    let (out, failed, _) = interpret_status(name, src);
+    (out, failed)
+}
+
+/// `interpret` with the exit status of the run as well: the value of a `fn main() -> Int` modulo 256 (9.531), 101 after a trap.
+fn interpret_status(name: String, src: String) -> (String, Option<String>, i32) {
     let dir = common::program(&name, &src);
     let o = common::siq_in(&dir, &["run", &name]);
     let _ = std::fs::remove_dir_all(&dir);
     let failed = (o.status != 0).then(|| common::trap_message(&o.stderr));
-    (o.stdout, failed)
+    (o.stdout, failed, o.status)
+}
+
+/// Whether `main` of the source returns an `Int` (9.531: the value is the exit status, modulo 256).
+fn main_returns_int(src: &str) -> bool {
+    src.lines().any(|l| l.starts_with("fn main(") && l.contains("-> Int"))
 }
 
 /// The command that runs a module (the module's path follows it), if there is one: `SIQOD_WASMTIME`,
@@ -154,11 +165,13 @@ fn modules_run_like_the_interpreter() {
         let Some(Ok(bytes)) = module(&name, &src) else { return None };
         let file = dir.join(name.replace(".sq", ".wasm"));
         std::fs::write(&file, &bytes).unwrap();
-        let (want, failed) = interpret(name.clone(), src.clone());
+        let (want, failed, status) = interpret_status(name.clone(), src.clone());
         let out = Command::new(&cmd[0]).args(&cmd[1..]).arg(&file).output().unwrap();
         let (code, got, err) = (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), String::from_utf8_lossy(&out.stderr).into_owned());
         let ok = match &failed {
             None => code == 0 && got == want,
+            // `fn main() -> Int` (9.531): the status of the run is the value modulo 256, and the module ends with the same one (no trap message).
+            Some(e) if e.is_empty() && main_returns_int(&src) => code == status && (1..256).contains(&status) && got == want && err.is_empty(),
             // The runtime stops a recursion that is too deep with its own trap.
             Some(e) if e.contains("stack overflow") => code != 0,
             // Natively and here a failing task ends the program, where the interpreter may print more.
@@ -171,6 +184,29 @@ fn modules_run_like_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(failures.is_empty(), "{} of {ran} differ:\n{}", failures.len(), failures.join("\n"));
     assert!(ran >= 140, "{ran} modules ran");
+}
+
+/// 9.531: `fn main() -> Int` ends the module with the value as the exit status, modulo 256 (300 is 44, -1 is 255), as it does
+/// on the interpreter: what the corpus test compares is not left to the interpreter alone.
+#[test]
+fn main_returning_an_int_is_the_exit_status_of_the_module() {
+    let Some(cmd) = runtime() else {
+        eprintln!("skipped: no WASI runtime (install wasmtime or set SIQOD_WASMTIME)");
+        return;
+    };
+    let dir = common::scratch("main-int-wasm");
+    for (value, status) in [("0", 0), ("7", 7), ("255", 255), ("256", 0), ("300", 44), ("-1", 255), ("1000 * 1000 + 5", 69)] {
+        let src = format!("fn main() -> Int {{\n    print(\"ran\")\n    {value}\n}}\n");
+        let bytes = module("main_int.sq", &src).expect("it has a main").unwrap_or_else(|e| panic!("{e:?}"));
+        let file = dir.join("main_int.wasm");
+        std::fs::write(&file, &bytes).unwrap();
+        let out = Command::new(&cmd[0]).args(&cmd[1..]).arg(&file).output().unwrap();
+        assert_eq!(out.status.code(), Some(status), "main returning {value}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "ran\n");
+        let (_, _, interpreted) = interpret_status("main_int.sq".to_string(), src);
+        assert_eq!(interpreted, status, "the interpreter, main returning {value}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Standard input in a module (WASI `fd_read`): the lines and the rest of the input, `io.write` without a newline, and
