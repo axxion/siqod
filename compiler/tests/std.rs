@@ -1236,3 +1236,30 @@ fn toml_decodes_into_a_struct_and_names_the_path() {
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     assert!(o.stdout.contains("4 passed, 0 failed"), "{}", o.stdout);
 }
+
+/// 9.552: `std.order` (Lamport, hybrid logical clock, version vector): the update rules, the bound, the order of the packed and key forms, the partial order
+/// of `compare`, and three replicas with clocks that jump back under `--sim` (`tests/lib/order_cases.sq`; test and prop blocks).
+#[test]
+fn order_follows_the_rules_of_the_hybrid_clock_and_the_version_vector() {
+    let dir = common::scratch("order-cases");
+    std::fs::copy(common::root().join("compiler/tests/lib/order_cases.sq"), dir.join("order_cases.sq")).unwrap();
+    let o = common::siq_in(&dir, &["test", "order_cases.sq"]);
+    let s = common::siq_in(&dir, &["test", "--sim", "--sim-runs", "300", "order_cases.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("0 failed"), "{}", o.stdout);
+    assert_eq!(s.status, 0, "{}{}", s.stdout, s.stderr);
+}
+
+/// 9.552: `std.order` gives the same lines on a native build as on the interpreter (`tests/lib/order_native.sq`: `pack` and `key` at the top of the range, the
+/// update rules, a version vector).
+#[test]
+fn order_prints_the_same_natively_and_on_the_interpreter() {
+    let src = std::fs::read_to_string(common::root().join("compiler/tests/lib/order_native.sq")).unwrap().replace("\r\n", "\n");
+    let interp = common::interp(&src).unwrap();
+    assert!(interp.contains("9223372036854775807"), "{interp}");
+    let exe = common::build_exe("order_native", &src, &[]).unwrap();
+    let o = common::run_exe(&exe, &[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n"), interp.replace("\r\n", "\n"));
+}
