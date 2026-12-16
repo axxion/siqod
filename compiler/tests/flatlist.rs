@@ -129,16 +129,16 @@ fn a_whole_element_read_is_an_allocation_for_noalloc_with_flat_lists() {
     let exe = dir.join(if cfg!(windows) { "p.exe" } else { "p.out" });
     let exe_s = exe.to_string_lossy().into_owned();
     // (With `SIQ_FLAT_LISTS=1` in the environment every build is a flat one, so there is no plain build to look at.)
-    // The flat layout is the default since 9.20 S1e, and a program that it refuses for `!noalloc` is built with boxed elements instead (the layout is not visible to a program,
-    // a build error would be): the default build and `--no-flat-lists` accept it and print the same line.
+    // The flat layout is not the default yet (9.20 S1e, `FLAT_BY_DEFAULT` of `build.sq`), and `SIQ_FLAT_LISTS=default` builds as it will be: a program that the flat proof refuses for `!noalloc`
+    // is built with boxed elements instead (the layout is not visible to a program, a build error would be). The plain build, `--no-flat-lists` and the default one accept it and print the same line.
     if std::env::var("SIQ_FLAT_LISTS").as_deref() != Ok("1") {
-        for flags in [vec![], vec!["--no-flat-lists"]] {
+        for (flags, default) in [(vec![], false), (vec!["--no-flat-lists"], false), (vec![], true)] {
             let mut args = vec!["build", "noalloc.sq", "-o", exe_s.as_str()];
             args.extend_from_slice(&flags);
-            let plain = common::siq_in(&dir, &args);
-            assert_eq!(plain.status, 0, "{flags:?}: {}", plain.stderr);
+            let plain = if default { common::siq_in_env(&dir, &args, "SIQ_FLAT_LISTS", std::ffi::OsStr::new("default")) } else { common::siq_in(&dir, &args) };
+            assert_eq!(plain.status, 0, "{flags:?} default {default}: {}", plain.stderr);
             let out = common::run_exe(&exe, &[]);
-            assert_eq!(lf(&String::from_utf8_lossy(&out.stdout)).trim(), "5 6 5", "{flags:?}");
+            assert_eq!(lf(&String::from_utf8_lossy(&out.stdout)).trim(), "5 6 5", "{flags:?} default {default}");
         }
     }
     // The proof is of the program: with every pass and with none (`--no-opt` keeps the whole `index` of `xs[0].x`, which is not a finding).

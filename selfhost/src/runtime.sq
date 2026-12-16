@@ -203,7 +203,9 @@ a.bind(won)
 // size gets it back as it is (not cleared: no allocation of the runtime relies on fresh pages, small blocks come from free lists too). The accounting of the heap limit and
 // of the live blocks is of the program's blocks, not of the cache. Data: the lock word (threads only), then (block, size) for each slot (size 0: the slot is empty), then the rotor.
 const LC_SLOTS=8
-const LC_MAX=4194304
+const LC_MAX=8388608
+// What a block can be and still be kept: `LC_MAX` rounded up (see `lc_round`).
+const LC_KEEP=10485760
 pub const LC_BYTES=144
 fn lc_slot(at:Int,k:Int)->Int{
 at+8+16*k
@@ -232,6 +234,27 @@ if threads{
 a.mov_ri(RCX,0)
 a.store_release(x64.mem_data(at),RCX)
 }
+}
+// The size of a large block that the cache serves, in `size` (any register but rcx and r11, which are the scratch): a size of up to `LC_MAX` bytes is rounded up to a quarter of the
+// power of two below it, so that the lists whose capacity follows their length (a copy of a list that grows by one) ask for a few sizes and not for every one: at most a quarter more
+// address space (the pages that nothing writes stay unused). Clobbers rcx and r11.
+fn lc_round(mut a:x64.Asm,size:Int){
+let done=a.new_label()
+a.mov_ri(R11,LC_MAX)
+a.alu_rr(x64.ALU_CMP,B64,size,R11)
+a.jcc(x64.CC_A,done)
+a.lea(RCX,x64.mem_base(size,-1))
+a.shift_ri(x64.SH_SHR,B64,RCX,2)
+for k in [1,2,4,8,16,32]{
+a.mov_rr(B64,R11,RCX)
+a.shift_ri(x64.SH_SHR,B64,R11,k)
+a.alu_rr(x64.ALU_OR,B64,RCX,R11)
+}
+a.shift_ri(x64.SH_SHR,B64,RCX,1)
+a.lea(size,x64.mem_indexed(size,RCX,1,0))
+a.unary(x64.UN_NOT,B64,RCX)
+a.alu_rr(x64.ALU_AND,B64,size,RCX)
+a.bind(done)
 }
 // A block of exactly `size` (a register that is not rax or rcx) from the cache: rax is the block (its header is as it was) and the code goes on at `hit`; else it falls through. Clobbers rax and rcx.
 fn lc_take(mut a:x64.Asm,at:Int,threads:Bool,size:Int,hit:Int){
@@ -2665,6 +2688,33 @@ a.alu_ri(x64.ALU_SUB,B64,RCX,1)
 a.jmp(tail)
 a.bind(done)
 }
+// The same from the end: `dst` and `src` point one past the last word, `rcx` words are copied downward, 32 bytes at a time, for ranges where `dst` is above `src` (rows move up by one).
+fn copy_words_back(mut a:x64.Asm,dst:Int,src:Int){
+let top4=a.new_label()
+let tail=a.new_label()
+let done=a.new_label()
+a.bind(top4)
+a.alu_ri(x64.ALU_CMP,B64,RCX,4)
+a.jcc(x64.CC_B,tail)
+a.alu_ri(x64.ALU_SUB,B64,src,32)
+a.alu_ri(x64.ALU_SUB,B64,dst,32)
+a.movdqu_load(0,x64.mem_base(src,0))
+a.movdqu_load(1,x64.mem_base(src,16))
+a.movdqu_store(x64.mem_base(dst,0),0)
+a.movdqu_store(x64.mem_base(dst,16),1)
+a.alu_ri(x64.ALU_SUB,B64,RCX,4)
+a.jmp(top4)
+a.bind(tail)
+a.test_rr(B64,RCX,RCX)
+a.jcc(x64.CC_E,done)
+a.alu_ri(x64.ALU_SUB,B64,src,8)
+a.alu_ri(x64.ALU_SUB,B64,dst,8)
+a.load(B64,R8,x64.mem_base(src,0))
+a.store(B64,x64.mem_base(dst,0),R8)
+a.alu_ri(x64.ALU_SUB,B64,RCX,1)
+a.jmp(tail)
+a.bind(done)
+}
 pub fn emit_flat_helpers(mut a:x64.Asm,rt:Runtime,h:Helpers,tt:TrapText){
 // fl_unique (rdi: list, rsi: n, rdx: extra rows) -> the list when it is the only owner and has room, else a copy with spare capacity.
 a.align(16,0xCC)
@@ -2782,19 +2832,12 @@ a.load(B64,R8,x64.mem_base(RAX,8))
 a.imul_rr(B64,R8,R9)
 a.load(B64,R10,x64.mem_base(RSP,8))
 a.imul_rr(B64,R10,R9)
-// for j in (start..total).rev(): w[j + n] = w[j]
-let top1=a.new_label()
-let end1=a.new_label()
-a.bind(top1)
-a.alu_rr(x64.ALU_CMP,B64,R8,R10)
-a.jcc(x64.CC_BE,end1)
-a.alu_ri(x64.ALU_SUB,B64,R8,1)
-a.load(B64,R11,x64.mem_indexed(RAX,R8,8,24))
+// for j in (start..total).rev(): w[j + n] = w[j], 32 bytes at a time from the end
 a.mov_rr(B64,RCX,R8)
-a.alu_rr(x64.ALU_ADD,B64,RCX,R9)
-a.store(B64,x64.mem_indexed(RAX,RCX,8,24),R11)
-a.jmp(top1)
-a.bind(end1)
+a.alu_rr(x64.ALU_SUB,B64,RCX,R10)
+a.lea(RSI,x64.mem_indexed(RAX,R8,8,24))
+a.lea(RDX,x64.mem_indexed(RSI,R9,8,0))
+copy_words_back(mut a,RDX,RSI)
 a.load(B64,RSI,x64.mem_base(RSP,16))
 a.lea(RDX,x64.mem_indexed(RAX,R10,8,24))
 let top2=a.new_label()
@@ -2854,18 +2897,13 @@ a.load(B64,R8,x64.mem_base(RSI,8))
 a.alu_ri(x64.ALU_SUB,B64,R8,1)
 a.store(B64,x64.mem_base(RSI,8),R8)
 a.imul_rr(B64,R8,RCX)
-let top2=a.new_label()
-let end2=a.new_label()
-a.bind(top2)
-a.alu_rr(x64.ALU_CMP,B64,RDX,R8)
-a.jcc(x64.CC_AE,end2)
-a.mov_rr(B64,R9,RDX)
-a.alu_rr(x64.ALU_ADD,B64,R9,RCX)
-a.load(B64,R10,x64.mem_indexed(RSI,R9,8,24))
-a.store(B64,x64.mem_indexed(RSI,RDX,8,24),R10)
-a.alu_ri(x64.ALU_ADD,B64,RDX,1)
-a.jmp(top2)
-a.bind(end2)
+// for j in start..total: w[j] = w[j + n], 32 bytes at a time (the rows after the removed one move down)
+a.mov_rr(B64,R9,R8)
+a.alu_rr(x64.ALU_SUB,B64,R9,RDX)
+a.lea(R10,x64.mem_indexed(RSI,RDX,8,24))
+a.lea(R11,x64.mem_indexed(R10,RCX,8,0))
+a.mov_rr(B64,RCX,R9)
+copy_words(mut a,R10,R11)
 result_pair(mut a,rt,x64.mem_base(RSP,16),x64.mem_base(RSP,0))
 a.alu_ri(x64.ALU_ADD,B64,RSP,40)
 a.ret()
@@ -4043,6 +4081,7 @@ a.alu_ri(x64.ALU_AND,B64,RAX,-LARGE_ALIGN)
 a.mov_rr(B64,RSI,RAX)
 let cached=a.new_label()
 if lcache>=0{
+lc_round(mut a,RSI)
 lc_take(mut a,lcache,threads,RSI,cached)
 }
 a.push(RSI)
@@ -4078,7 +4117,7 @@ a.load(B64,RSI,x64.mem_base(RAX,8))
 let unmap=a.new_label()
 let kept=a.new_label()
 if lcache>=0{
-a.alu_ri(x64.ALU_CMP,B64,RSI,LC_MAX)
+a.alu_ri(x64.ALU_CMP,B64,RSI,LC_KEEP)
 a.jcc(x64.CC_A,unmap)
 lc_give(mut a,lcache,threads,RAX,RSI,kept)
 // The cache was full: the block of the rotor's slot is released instead (r10: its address, in its header its size).
@@ -6340,7 +6379,10 @@ a.ret()
 // Large block: its own allocation, the size kept in the header.
 a.bind(large)
 a.mov_rr(B64,RDX,RAX)
-a.mov_rr(B64,R10,RAX)
+if opts.lcache>=0{
+lc_round(mut a,RDX)
+}
+a.mov_rr(B64,R10,RDX)
 heap_grow(mut a,opts.threads,fail)
 let cached=a.new_label()
 if opts.lcache>=0{
@@ -6395,7 +6437,7 @@ let kept=a.new_label()
 if opts.lcache>=0{
 // Keep the block (a freed block of the size of the next request saves its page faults), or give up the block of the rotor's slot.
 a.load(B64,RDX,x64.mem_base(RAX,8))
-a.alu_ri(x64.ALU_CMP,B64,RDX,LC_MAX)
+a.alu_ri(x64.ALU_CMP,B64,RDX,LC_KEEP)
 a.jcc(x64.CC_A,do_free)
 lc_give(mut a,opts.lcache,opts.threads,RAX,RDX,kept)
 a.mov_rr(B64,RAX,R10)
