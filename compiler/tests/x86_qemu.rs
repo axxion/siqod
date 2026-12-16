@@ -158,3 +158,64 @@ x86.out8(0xF4, 21)
         assert!(text.contains(want), "{want:?} not in {text}");
     }
 }
+
+/// Group (c): `sgdt` and `sidt` of the firmware's tables (limits non-zero), `lgdt` of a copy of the firmware's GDT followed by `reload_cs` and the
+/// loads of the data segment registers (`sgdt` then gives the copy's address, and the code goes on), the original table put back, the `lock` forms
+/// over a word. `ltr` (no TSS yet), `lldt` and a different `lidt` have no behaviour to see before an interrupt: their test is the bytes.
+#[test]
+fn group_c_runs_under_qemu() {
+    let src = r#"use std.x86
+
+fn main() !ring0 !unsafe {
+unsafe {
+let d:Ptr[x86.Dtr] = Ptr.alloc(1)
+x86.sgdt(d)
+let g = d.read()
+x86.sidt(d)
+let i = d.read()
+io.print("gdt limit set {g.limit > 0} idt limit set {i.limit > 0}")
+let n = g.limit.to[Int]() + 1
+let copy:Ptr[U8] = Ptr.alloc(n)
+let src:Ptr[U8] = Ptr.from_addr(g.base)
+for k in 0..n {
+copy.offset(k).write(src.offset(k).read())
+}
+let cs = x86.read_cs()
+let ds = x86.read_ds()
+let ss = x86.read_ss()
+x86.lgdt(copy.addr(), g.limit)
+x86.reload_cs(cs)
+x86.load_ds(ds)
+x86.load_es(ds)
+x86.load_ss(ss)
+x86.sgdt(d)
+let moved = d.read()
+io.print("gdt is the copy {moved.base == copy.addr()} limit same {moved.limit == g.limit} cs same {x86.read_cs() == cs}")
+x86.lgdt(g.base, g.limit)
+x86.reload_cs(cs)
+x86.sgdt(d)
+io.print("gdt back {d.read().base == g.base}")
+copy.free()
+d.free()
+let w:Ptr[U64] = Ptr.alloc(1)
+let ok = x86.cas(w, 0, 5)
+let bad = x86.cas(w, 0, 6)
+let o = x86.fetch_add(w, 3)
+let x = x86.xchg(w, 9)
+io.print("cas {ok} {bad} fetch_add {o} xchg {x} now {w.read()}")
+w.free()
+x86.out8(0xF4, 21)
+}
+}
+"#;
+    let Some((text, status)) = run_image("group-c", src) else { return };
+    assert_eq!(status, 43, "isa-debug-exit: 2 * 21 + 1");
+    for want in [
+        "gdt limit set true idt limit set true\n",
+        "gdt is the copy true limit same true cs same true\n",
+        "gdt back true\n",
+        "cas true false fetch_add 5 xchg 8 now 9\n",
+    ] {
+        assert!(text.contains(want), "{want:?} not in {text}");
+    }
+}

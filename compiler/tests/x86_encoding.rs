@@ -72,6 +72,36 @@ fn group_b() -> Vec<Row> {
     ]
 }
 
+/// Group (c): the descriptor table registers (the descriptor of `lgdt` and `lidt` is built on the stack, `sgdt` and `sidt` store through a pointer), `ltr`,
+/// `lldt`, the segment registers, the far return that reloads `cs`, and the `lock` forms over a `Ptr[U64]`.
+fn group_c() -> Vec<Row> {
+    vec![
+        row("let d:Ptr[x86.Dtr] = Ptr.alloc(1)\nx86.sgdt(d)\nlet g = d.read()", &[0x0F, 0x01, 0x00]),
+        row("x86.sidt(d)\nlet i = d.read()", &[0x0F, 0x01, 0x08]),
+        // The 10 bytes on the stack (base at +2, limit at +0), `lgdt [rsp]`, and the stack as it was.
+        row("x86.lgdt(g.base, g.limit)", &[0x48, 0x89, 0x44, 0x24, 0x02, 0x66, 0x89, 0x0C, 0x24, 0x0F, 0x01, 0x14, 0x24, 0x48, 0x83, 0xC4, 0x10]),
+        row("x86.lidt(i.base, i.limit)", &[0x48, 0x89, 0x44, 0x24, 0x02, 0x66, 0x89, 0x0C, 0x24, 0x0F, 0x01, 0x1C, 0x24, 0x48, 0x83, 0xC4, 0x10]),
+        row("x86.ltr(40)", &[0x0F, 0x00, 0xD8]),
+        row("x86.lldt(0)", &[0x0F, 0x00, 0xD0]),
+        row("let cs = x86.read_cs()", &[0x31, 0xC0, 0x66, 0x8C, 0xC8]),
+        // `push rax; lea rcx, [next]; push rcx; retfq`.
+        row("x86.reload_cs(cs)", &[0x50, 0x48, 0x8D, 0x0D, 0x03, 0x00, 0x00, 0x00, 0x51, 0x48, 0xCB]),
+        row("let ds = x86.read_ds()", &[0x31, 0xC0, 0x66, 0x8C, 0xD8]),
+        row("x86.load_ds(ds)", &[0x8E, 0xD8]),
+        row("let es = x86.read_es()", &[0x31, 0xC0, 0x66, 0x8C, 0xC0]),
+        row("x86.load_es(es)", &[0x8E, 0xC0]),
+        row("let ss = x86.read_ss()", &[0x31, 0xC0, 0x66, 0x8C, 0xD0]),
+        row("x86.load_ss(ss)", &[0x8E, 0xD0]),
+        row("let fs = x86.read_fs()", &[0x31, 0xC0, 0x66, 0x8C, 0xE0]),
+        row("x86.load_fs(fs)", &[0x8E, 0xE0]),
+        row("let gs = x86.read_gs()", &[0x31, 0xC0, 0x66, 0x8C, 0xE8]),
+        row("x86.load_gs(gs)", &[0x8E, 0xE8]),
+        row("let w:Ptr[U64] = Ptr.alloc(1)\nlet ok = x86.cas(w, 0, 5)", &[0xF0, 0x48, 0x0F, 0xB1, 0x0A, 0x0F, 0x94, 0xC0, 0x0F, 0xB6, 0xC0]),
+        row("let o = x86.fetch_add(w, 3)", &[0xF0, 0x48, 0x0F, 0xC1, 0x02]),
+        row("let x = x86.xchg(w, 9)", &[0x48, 0x87, 0x02]),
+    ]
+}
+
 /// The program that calls every row in order, in one `unsafe { }` block of one function (a row may use the names an earlier row made).
 fn program(rows: &[Row], extra: &str) -> String {
     let mut s = String::from("use std.x86\n\nfn probe() !ring0 !unsafe {\nunsafe {\n");
@@ -114,6 +144,15 @@ fn image(src: &str, target: &str) -> Vec<u8> {
 #[test]
 fn group_a_bytes_on_freestanding_and_uefi() {
     let rows = group_a();
+    let src = program(&rows, "");
+    for target in ["freestanding", "uefi-x86_64"] {
+        in_order(&image(&src, target), &rows);
+    }
+}
+
+#[test]
+fn group_c_bytes_on_freestanding_and_uefi() {
+    let rows = group_c();
     let src = program(&rows, "");
     for target in ["freestanding", "uefi-x86_64"] {
         in_order(&image(&src, target), &rows);
