@@ -1403,3 +1403,30 @@ fn the_store_example_runs_and_its_files_survive_a_thousand_power_cuts() {
     assert!(o.stdout.contains("1000 seeds") && o.stdout.contains("1 passed, 0 failed"), "{}", o.stdout);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 9.610: `Rw.sql` and `Rw.snapshot` on a file the writer is still holding (a transaction open, rows updated and deleted) answer what Python's
+/// `sqlite3` answers for the same file once the writer has committed it.
+#[test]
+fn rw_sql_agrees_with_python_on_the_file_it_leaves() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3 with sqlite3");
+        return;
+    };
+    let dir = common::scratch("sqlite-rwsql");
+    let db = dir.join("t.db");
+    let src = format!(
+        "use std.sqlite\nfn show(r: sqlite.Rows) -> Str {{\n    r.rows.map(|x| x.map(|v| match v {{\n        Null => \"N\"\n        Int(n) => \"{{n}}\"\n        Real(f) => \"{{f}}\"\n        Text(s) => s\n        Blob(b) => \"x\"\n    }}).join(\",\")).join(\";\")\n}}\nfn main() {{\n    let db = sqlite.create_rw(\"{p}\", 4096).unwrap()\n    db.create_table(\"CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT)\").unwrap()\n    for i in 1..40 {{\n        db.insert(\"t\", [sqlite.Value.Null, sqlite.Value.Text(\"row{{i}}\"), sqlite.Value.Int(i * 7 % 10)]).unwrap()\n    }}\n    db.update_columns(\"t\", 3, [(\"a\", sqlite.Value.Text(\"changed\"))]).unwrap()\n    db.delete(\"t\", 5).unwrap()\n    let tx = db.begin().unwrap()\n    db.insert(\"t\", [sqlite.Value.Null, sqlite.Value.Text(\"in tx\"), sqlite.Value.Int(99)]).unwrap()\n    let q = \"SELECT id, a, b FROM t WHERE b>4 ORDER BY b, id\"\n    print(show(db.sql(q, []).unwrap()))\n    tx.commit().unwrap()\n    print(show(db.sql(q, []).unwrap()))\n}}\n",
+        p = db.to_string_lossy().replace('\\', "/")
+    );
+    std::fs::write(dir.join("w.sq"), src).unwrap();
+    let o = common::siq_in(&dir, &["run", "w.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let lines: Vec<&str> = o.stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", o.stdout);
+    assert!(lines[0].ends_with(";40,in tx,99") && lines[1] == lines[0], "{}", o.stdout);
+    let script = "import sqlite3,sys\nc=sqlite3.connect(sys.argv[1])\nprint(';'.join(','.join('N' if v is None else str(v) for v in r) for r in c.execute('SELECT id, a, b FROM t WHERE b>4 ORDER BY b, id')))\n";
+    let ran = Command::new(&py).args(["-I", "-c", script]).arg(&db).output().unwrap();
+    assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), lines[1]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
