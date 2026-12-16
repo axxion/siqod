@@ -1,7 +1,7 @@
 //! The safety net for flat storage of plain-data structs in `List` (9.20, stage S1a). The layout of the elements of a
 //! `List[Struct]` (a heap object per element today, a row of the list tomorrow) is invisible to the language, so every
 //! program in `tests/flatlist/` prints the same on every back end and under every oracle, before and after any layout change:
-//! `fuse.sq` and `trap_fuse*.sq` (9.20 S1c: row copies and struct fields into rows), `alias.sq` (value semantics under aliasing, copies out of the list, in-place field updates, swaps, growth, closures, narrow
+//! `sink.sq` (9.20 S1e: an element read in one block and put into a list in another), `lcache.sq` (9.20 S1e: the allocator's cache of freed large blocks), `fuse.sq` and `trap_fuse*.sq` (9.20 S1c: row copies and struct fields into rows), `alias.sq` (value semantics under aliasing, copies out of the list, in-place field updates, swaps, growth, closures, narrow
 //! fields, mutation while indexing), `order.sq` (push, pop, insert, remove, reverse, `sort_by` stability, slices, `+`, windows,
 //! chunks, filter, map, zip, `==`, Show, hash, nested lists, a large list), `floats.sq` (NaN and `-0.0` in `==`, hash and sorting,
 //! `F32` fields, closures that capture an element, `match` on an element) and two programs that trap in the middle of an update
@@ -19,7 +19,7 @@ fn lf(s: &str) -> String {
 }
 
 /// name, source, recorded output
-const PROGRAMS: [(&str, &str, &str); 10] = [
+const PROGRAMS: [(&str, &str, &str); 12] = [
     ("alias", include_str!("flatlist/alias.sq"), include_str!("flatlist/alias.out")),
     ("order", include_str!("flatlist/order.sq"), include_str!("flatlist/order.out")),
     ("floats", include_str!("flatlist/floats.sq"), include_str!("flatlist/floats.out")),
@@ -30,6 +30,8 @@ const PROGRAMS: [(&str, &str, &str); 10] = [
     ("fuse", include_str!("flatlist/fuse.sq"), include_str!("flatlist/fuse.out")),
     ("trap_fuse", include_str!("flatlist/trap_fuse.sq"), include_str!("flatlist/trap_fuse.out")),
     ("trap_fuse_set", include_str!("flatlist/trap_fuse_set.sq"), include_str!("flatlist/trap_fuse_set.out")),
+    ("lcache", include_str!("flatlist/lcache.sq"), include_str!("flatlist/lcache.out")),
+    ("sink", include_str!("flatlist/sink.sq"), include_str!("flatlist/sink.out")),
 ];
 
 /// What a run printed: stdout, then `trap: MESSAGE` when it ended with a trap.
@@ -61,6 +63,10 @@ fn the_interpreter_prints_the_recorded_lines() {
 fn the_interpreter_prints_the_same_without_the_optimizer_and_with_every_update_a_copy() {
     for (name, src, want) in PROGRAMS {
         for flags in [vec!["--no-opt"], vec!["--always-copy"], vec!["--always-copy", "--no-opt"]] {
+            // `lcache` makes lists of millions of words: a copy for every update is not a test of anything there.
+            if name == "lcache" && flags.contains(&"--always-copy") {
+                continue;
+            }
             assert_eq!(interp(name, &lf(src), &flags), lf(want), "{name} {flags:?}");
         }
     }
@@ -70,7 +76,7 @@ fn the_interpreter_prints_the_same_without_the_optimizer_and_with_every_update_a
 #[test]
 fn native_code_prints_the_same_with_and_without_the_optimizer() {
     for (name, src, want) in PROGRAMS {
-        for flags in [vec!["--check-leaks", "--verify"], vec!["--no-opt", "--check-leaks"]] {
+        for flags in [vec!["--check-leaks", "--verify"], vec!["--no-opt", "--check-leaks"], vec!["--no-flat-lists", "--check-leaks", "--verify"], vec!["--no-flat-lists", "--no-opt", "--check-leaks"]] {
             let exe = common::build_exe(name, &lf(src), &flags).unwrap_or_else(|e| panic!("{name} {flags:?}: {e}"));
             let out = common::run_exe(&exe, &[]);
             let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -123,9 +129,17 @@ fn a_whole_element_read_is_an_allocation_for_noalloc_with_flat_lists() {
     let exe = dir.join(if cfg!(windows) { "p.exe" } else { "p.out" });
     let exe_s = exe.to_string_lossy().into_owned();
     // (With `SIQ_FLAT_LISTS=1` in the environment every build is a flat one, so there is no plain build to look at.)
+    // The flat layout is the default since 9.20 S1e, and a program that it refuses for `!noalloc` is built with boxed elements instead (the layout is not visible to a program,
+    // a build error would be): the default build and `--no-flat-lists` accept it and print the same line.
     if std::env::var("SIQ_FLAT_LISTS").as_deref() != Ok("1") {
-        let plain = common::siq_in(&dir, &["build", "noalloc.sq", "-o", &exe_s]);
-        assert_eq!(plain.status, 0, "{}", plain.stderr);
+        for flags in [vec![], vec!["--no-flat-lists"]] {
+            let mut args = vec!["build", "noalloc.sq", "-o", exe_s.as_str()];
+            args.extend_from_slice(&flags);
+            let plain = common::siq_in(&dir, &args);
+            assert_eq!(plain.status, 0, "{flags:?}: {}", plain.stderr);
+            let out = common::run_exe(&exe, &[]);
+            assert_eq!(lf(&String::from_utf8_lossy(&out.stdout)).trim(), "5 6 5", "{flags:?}");
+        }
     }
     // The proof is of the program: with every pass and with none (`--no-opt` keeps the whole `index` of `xs[0].x`, which is not a finding).
     for flags in [vec!["--flat-lists"], vec!["--flat-lists", "--no-opt"]] {
