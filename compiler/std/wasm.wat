@@ -653,6 +653,34 @@
   local.get $s i32.wrap_i64 local.get $i i32.wrap_i64 i32.add i64.load8_u offset=16
 )
 
+;; The eight bytes of the string `s` from byte `i` (0 to its length) as a little-endian number; the bytes past the end are zero.
+(func $str_word (param $s i64) (param $i i64) (result i64)
+  (local $a i32) (local $k i32) (local $w i64) (local $j i32)
+  local.get $i local.get $s i32.wrap_i64 i64.load offset=8 i64.gt_u
+  if
+    str "index %1 out of bounds for length %2" local.get $i local.get $s i32.wrap_i64 i64.load offset=8 i64.const 0 call $trap_fmt
+  end
+  local.get $s i32.wrap_i64 local.get $i i32.wrap_i64 i32.add i32.const 16 i32.add local.set $a
+  local.get $s i32.wrap_i64 i32.load offset=8 local.get $i i32.wrap_i64 i32.sub local.set $k
+  local.get $k i32.const 8 i32.ge_u
+  if
+    local.get $a i64.load return
+  end
+  i64.const 0 local.set $w
+  local.get $k local.set $j
+  block $done
+    loop $byte
+      local.get $j i32.eqz br_if $done
+      local.get $j i32.const 1 i32.sub local.set $j
+      local.get $w i64.const 8 i64.shl
+      local.get $a local.get $j i32.add i64.load8_u
+      i64.or local.set $w
+      br $byte
+    end
+  end
+  local.get $w
+)
+
 ;; Is byte `i` of the string `s` a UTF-8 continuation byte?
 (func $continuation (param $s i32) (param $i i32) (result i32)
   local.get $s local.get $i i32.add i32.load8_u offset=16 i32.const 192 i32.and i32.const 128 i32.eq
