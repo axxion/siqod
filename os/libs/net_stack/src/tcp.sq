@@ -1,0 +1,331 @@
+// Minimal TCP codec & connection state machine (RFC 9293):
+// 3-way SYN/SYN-ACK/ACK handshake, sequence/ack tracking, fixed 4096-byte window,
+// retransmission timer on packet loss, and clean 4-way FIN teardown.
+use std.bytebuf
+use pkg.eth_arp
+use pkg.ipv4_icmp
+pub const TCP_MIN_HDR:Int=20
+pub const TCP_FIXED_WIN:U16=4096
+pub const TCP_FIN:U8=0x01
+pub const TCP_SYN:U8=0x02
+pub const TCP_RST:U8=0x04
+pub const TCP_PSH:U8=0x08
+pub const TCP_ACK:U8=0x10
+@derive(Eq,Show)
+pub struct TcpSegment{
+pub src_port:U16
+pub dst_port:U16
+pub seq:U32
+pub ack:U32
+pub flags:U8
+pub window:U16
+pub payload:Bytes
+}
+pub fn encode_tcp(src:eth_arp.Ipv4Addr,dst:eth_arp.Ipv4Addr,s:TcpSegment)->Res[Bytes,Str]{
+if s.payload.len()>1460{
+return err("TCP segment payload exceeds 1460-byte MSS")
+}
+var b=bytebuf.new()
+b.put_u16_be(s.src_port.to[Int]())
+b.put_u16_be(s.dst_port.to[Int]())
+b.put_u32_be(s.seq.to[Int]())
+b.put_u32_be(s.ack.to[Int]())
+b.push(0x50) // data offset = 5 words (20 bytes)
+b.push(s.flags.to[Int]())
+b.put_u16_be(s.window.to[Int]())
+b.put_u16_be(0) // checksum placeholder
+b.put_u16_be(0) // urgent pointer
+b.put_bytes(s.payload)
+let raw=b.finish()
+let cs=ipv4_icmp.pseudo_header_checksum(src,dst,ipv4_icmp.PROTO_TCP,raw)
+var buf=raw.to_buf()
+let _=buf.put_u16_be(16,cs.to[Int]())
+ok(buf.to_bytes())
+}
+pub fn decode_tcp(src:eth_arp.Ipv4Addr,dst:eth_arp.Ipv4Addr,raw:Bytes)->Res[TcpSegment,Str]{
+if raw.len()<TCP_MIN_HDR{
+return err("TCP segment shorter than 20 bytes")
+}
+let data_off=((raw.byte_at(12)>>4)&0xF)*4
+if data_off<TCP_MIN_HDR or data_off>raw.len(){
+return err("invalid TCP data offset")
+}
+if ipv4_icmp.pseudo_header_checksum(src,dst,ipv4_icmp.PROTO_TCP,raw)!=0{
+return err("TCP checksum mismatch")
+}
+let sp=raw.u16_be(0).unwrap().to[U16]()
+let dp=raw.u16_be(2).unwrap().to[U16]()
+let seq=raw.u32_be(4).unwrap().to[U32]()
+let ack=raw.u32_be(8).unwrap().to[U32]()
+let flags=(raw.byte_at(13)&0x3F).to[U8]()
+let win=raw.u16_be(14).unwrap().to[U16]()
+let payload=eth_arp.slice_bytes(raw,data_off,raw.len()-data_off)?
+ok(TcpSegment{src_port:sp,dst_port:dp,seq:seq,ack:ack,flags:flags,window:win,payload:payload})
+}
+@derive(Eq,Show)
+pub enum TcpState{
+Closed
+Listen
+SynSent
+SynReceived
+Established
+FinWait1
+FinWait2
+CloseWait
+LastAck
+TimeWait
+}
+pub struct TcpConn{
+pub state:TcpState
+pub local_port:U16
+pub remote_port:U16
+pub snd_nxt:U32
+pub snd_una:U32
+pub rcv_nxt:U32
+pub rto_ticks:U64
+pub last_tx_tick:U64
+pub pending_tx:Opt[TcpSegment]
+pub recv_buf:Bytes
+pub retransmits:Int
+}
+pub fn new_tcp_client(local_port:U16,remote_port:U16,isn:U32)->TcpConn{
+TcpConn{
+state:TcpState.Closed,
+local_port:local_port,
+remote_port:remote_port,
+snd_nxt:isn,
+snd_una:isn,
+rcv_nxt:0,
+rto_ticks:5,
+last_tx_tick:0,
+pending_tx:none,
+recv_buf:Bytes.of([]),
+retransmits:0
+}
+}
+pub fn new_tcp_server(local_port:U16,isn:U32)->TcpConn{
+TcpConn{
+state:TcpState.Listen,
+local_port:local_port,
+remote_port:0,
+snd_nxt:isn,
+snd_una:isn,
+rcv_nxt:0,
+rto_ticks:5,
+last_tx_tick:0,
+pending_tx:none,
+recv_buf:Bytes.of([]),
+retransmits:0
+}
+}
+/// Active open: send SYN and transition `Closed -> SynSent`.
+pub fn tcp_connect(mut c:TcpConn,now_tick:U64)->Res[TcpSegment,Str]{
+if c.state!=TcpState.Closed{
+return err("tcp_connect requires Closed state")
+}
+let seg=TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:0,flags:TCP_SYN,window:TCP_FIXED_WIN,payload:Bytes.of([])}
+c.snd_nxt=c.snd_nxt.wrap_add(1)
+c.state=TcpState.SynSent
+c.pending_tx=some(seg)
+c.last_tx_tick=now_tick
+ok(seg)
+}
+/// Send application data (one unacked segment in flight at a time for bounded memory).
+pub fn tcp_send_data(mut c:TcpConn,data:Bytes,now_tick:U64)->Res[TcpSegment,Str]{
+if c.state!=TcpState.Established{
+return err("tcp_send_data requires Established state")
+}
+if c.pending_tx.is_some(){
+return err("previous segment still unacknowledged")
+}
+if data.len()==0 or data.len()>1460{
+return err("TCP payload must be 1..=1460 bytes")
+}
+let seg=TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK|TCP_PSH,window:TCP_FIXED_WIN,payload:data}
+c.snd_nxt=c.snd_nxt.wrap_add(data.len().to[U32]())
+c.pending_tx=some(seg)
+c.last_tx_tick=now_tick
+ok(seg)
+}
+/// Initiate graceful close: send FIN+ACK.
+pub fn tcp_close(mut c:TcpConn,now_tick:U64)->Res[TcpSegment,Str]{
+if c.state==TcpState.Established{
+let seg=TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_FIN|TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])}
+c.snd_nxt=c.snd_nxt.wrap_add(1)
+c.state=TcpState.FinWait1
+c.pending_tx=some(seg)
+c.last_tx_tick=now_tick
+return ok(seg)
+}
+if c.state==TcpState.CloseWait{
+let seg=TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_FIN|TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])}
+c.snd_nxt=c.snd_nxt.wrap_add(1)
+c.state=TcpState.LastAck
+c.pending_tx=some(seg)
+c.last_tx_tick=now_tick
+return ok(seg)
+}
+err("tcp_close not valid in current state")
+}
+/// Check retransmission timer; returns `some(seg)` if unacked segment expired `rto_ticks`.
+pub fn tcp_poll_timer(mut c:TcpConn,now_tick:U64)->Opt[TcpSegment]{
+match c.pending_tx{
+some(seg)=>{
+if now_tick>=c.last_tx_tick.wrap_add(c.rto_ticks){
+c.last_tx_tick=now_tick
+c.retransmits+=1
+return some(seg)
+}
+none
+}
+none=>none
+}
+}
+fn append_bytes(a:Bytes,b:Bytes)->Bytes{
+var out=bytebuf.new()
+out.put_bytes(a)
+out.put_bytes(b)
+out.finish()
+}
+/// Process an incoming TCP segment and optionally emit a response segment.
+pub fn tcp_on_segment(mut c:TcpConn,seg:TcpSegment,now_tick:U64)->Opt[TcpSegment]{
+if seg.dst_port!=c.local_port{
+return none
+}
+let is_syn=(seg.flags&TCP_SYN)!=0
+let is_ack=(seg.flags&TCP_ACK)!=0
+let is_fin=(seg.flags&TCP_FIN)!=0
+match c.state{
+Listen=>{
+if is_syn and not is_ack{
+c.remote_port=seg.src_port
+c.rcv_nxt=seg.seq.wrap_add(1)
+let syn_ack=TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_SYN|TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])}
+c.snd_nxt=c.snd_nxt.wrap_add(1)
+c.state=TcpState.SynReceived
+c.pending_tx=some(syn_ack)
+c.last_tx_tick=now_tick
+return some(syn_ack)
+}
+none
+}
+SynSent=>{
+if is_syn and is_ack and seg.ack==c.snd_nxt{
+c.snd_una=seg.ack
+c.pending_tx=none
+c.rcv_nxt=seg.seq.wrap_add(1)
+c.state=TcpState.Established
+return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
+}
+none
+}
+SynReceived=>{
+if is_ack and seg.ack==c.snd_nxt{
+c.snd_una=seg.ack
+c.pending_tx=none
+c.state=TcpState.Established
+}
+// Re-ack if peer retransmitted SYN
+if is_syn and not is_ack{
+return c.pending_tx
+}
+none
+}
+Established=>{
+if is_ack and seg.ack==c.snd_nxt{
+c.snd_una=seg.ack
+c.pending_tx=none
+}
+// In-order data or FIN
+if seg.seq==c.rcv_nxt{
+var need_ack=false
+if seg.payload.len()>0 and c.recv_buf.len()+seg.payload.len()<=TCP_FIXED_WIN.to[Int](){
+c.recv_buf=append_bytes(c.recv_buf,seg.payload)
+c.rcv_nxt=c.rcv_nxt.wrap_add(seg.payload.len().to[U32]())
+need_ack=true
+}
+if is_fin{
+c.rcv_nxt=c.rcv_nxt.wrap_add(1)
+c.state=TcpState.CloseWait
+need_ack=true
+}
+if need_ack{
+return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
+}
+}else if seg.payload.len()>0 or is_fin{
+// Duplicate / out-of-order segment -> re-ACK current rcv_nxt
+return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
+}
+none
+}
+FinWait1=>{
+if is_ack and seg.ack==c.snd_nxt{
+c.snd_una=seg.ack
+c.pending_tx=none
+if is_fin and seg.seq==c.rcv_nxt{
+c.rcv_nxt=c.rcv_nxt.wrap_add(1)
+c.state=TcpState.TimeWait
+return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
+}
+c.state=TcpState.FinWait2
+}
+none
+}
+FinWait2=>{
+if is_fin and seg.seq==c.rcv_nxt{
+c.rcv_nxt=c.rcv_nxt.wrap_add(1)
+c.state=TcpState.TimeWait
+return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
+}
+none
+}
+LastAck=>{
+if is_ack and seg.ack==c.snd_nxt{
+c.snd_una=seg.ack
+c.pending_tx=none
+c.state=TcpState.Closed
+}
+none
+}
+TimeWait=>{
+if is_fin{
+return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
+}
+none
+}
+Closed|CloseWait=>none
+}
+}
+test"TCP codec checksum verification, 3-way handshake, data transfer, and FIN teardown"{
+let c_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
+let s_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
+var cli=new_tcp_client(40000,80,1000)
+var srv=new_tcp_server(80,5000)
+// 1. SYN -> SYN-ACK -> ACK
+let syn=tcp_connect(mut cli,0).unwrap()
+let syn_wire=encode_tcp(c_ip,s_ip,syn).unwrap()
+assert decode_tcp(c_ip,s_ip,syn_wire).unwrap()==syn
+// Corrupt TCP byte -> checksum error
+var bad=syn_wire.to_buf()
+let _=bad.set(13,0xFF)
+assert decode_tcp(c_ip,s_ip,bad.to_bytes()).is_err()
+let syn_ack=tcp_on_segment(mut srv,syn,1).unwrap()
+let ack=tcp_on_segment(mut cli,syn_ack,2).unwrap()
+let _=tcp_on_segment(mut srv,ack,3)
+assert cli.state==TcpState.Established and srv.state==TcpState.Established
+// 2. Data transfer
+let dseg=tcp_send_data(mut cli,"hello-siqod".to_bytes(),4).unwrap()
+let dack=tcp_on_segment(mut srv,dseg,5).unwrap()
+let _=tcp_on_segment(mut cli,dack,6)
+assert srv.recv_buf=="hello-siqod".to_bytes()
+assert cli.pending_tx.is_none()
+// 3. FIN 4-way close
+let fin1=tcp_close(mut cli,7).unwrap()
+let fack1=tcp_on_segment(mut srv,fin1,8).unwrap()
+let _=tcp_on_segment(mut cli,fack1,9)
+assert cli.state==TcpState.FinWait2 and srv.state==TcpState.CloseWait
+let fin2=tcp_close(mut srv,10).unwrap()
+let fack2=tcp_on_segment(mut cli,fin2,11).unwrap()
+let _=tcp_on_segment(mut srv,fack2,12)
+assert cli.state==TcpState.TimeWait and srv.state==TcpState.Closed
+}

@@ -8,5 +8,6 @@ Pure, hardware-independent x86-64 device drivers and register state machines beh
 - `pci`: PCI Configuration Space Mechanism #1 (`0xCF8`/`0xCFC`) scanner, multi-function enumeration, and 32/64-bit BAR size probing against a mock PCI bus.
 - `virtqueue`: VirtIO 1.0 split virtqueue ring (`Descriptor`, `AvailRing`, `UsedRing`) encoded directly over a byte array (`List[U8]`) with scatter-gather chains, mock device consumption, and wrap-around reclamation.
 - `virtio_blk`: VirtIO-blk legacy/modern PCI discovery, 16-byte request header codec, 4096-byte legacy Used Ring layout, 3-descriptor read/write chain builders, and in-memory mock VirtIO-blk device verification.
+- `virtio_net`: VirtIO-net legacy/modern PCI discovery, BAR0 MAC reading, 10/12-byte header codec, dual RX/TX `SplitVirtqueue` driver model, and loopback mock device verification.
 
 Zero `unsafe` code, zero capabilities required (`caps.allow = []`).

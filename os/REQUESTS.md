@@ -133,3 +133,11 @@ pub fn dot_f32x8(a: simd.F32x8, b: simd.F32x8, acc: simd.F32x8) -> simd.F32x8 {
 simd.fma_f32x8(a, b, acc)
 }
 ```
+
+---
+
+## REQ-009: Kernel Syscall Interface for Ring 3 VirtIO-net & Interrupt-Driven Drivers
+- **Status:** Design note / OS-side syscall plan (depends on REQ-007 `--target x86_64-none` for full Siqod Ring 3 drivers)
+- **Why:** Connecting `os/libs/hw_model` (`virtio_net`) + `os/libs/net_stack` as a real Ring 3 user-mode network service over QEMU `-netdev user,id=n0 -device virtio-net-pci,netdev=n0` requires two kernel syscalls beyond the current VirtIO-blk polling subset:
+  1. **`SYS_DMA_ALLOC(pages: U64, hint_va: U64) -> Res[(U64, U64), Errno]`** (requires `Device(bdf)` `RIGHT_WRITE`): allocates physically contiguous zeroed DMA pages (for dual RX + TX virtqueues and ring packet buffers) and maps them RW+NX into the driver's `PML4[1]` user space, returning `(user_va, phys_addr)`.
+  2. **`SYS_IRQ_WAIT(dev_handle: U64, timeout_ns: U64) -> Res[U64, Errno]`** (requires `Device(bdf)` `RIGHT_READ`): blocks the Ring 3 driver until its bound PCI IRQ / MSI-X vector fires (woken from the kernel IOAPIC/LAPIC ISR with EOI + interrupt mask) or `timeout_ns` expires, avoiding busy-polling in RX loops.

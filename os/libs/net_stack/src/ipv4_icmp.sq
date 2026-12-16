@@ -1,0 +1,286 @@
+// RFC 1071 Internet Checksum, IPv4 header codec + bounded fragment reassembler (RFC 791),
+// and ICMP Echo request/reply (RFC 792).
+use std.bytebuf
+use pkg.eth_arp
+pub const IPV4_MIN_HDR:Int=20
+pub const PROTO_ICMP:U8=1
+pub const PROTO_TCP:U8=6
+pub const PROTO_UDP:U8=17
+pub const FLAG_DF:U16=0x4000
+pub const FLAG_MF:U16=0x2000
+pub const MAX_REASM_SLOTS:Int=4
+pub const MAX_REASM_BYTES:Int=2048
+pub const ICMP_ECHO_REPLY:U8=0
+pub const ICMP_ECHO_REQUEST:U8=8
+/// Compute RFC 1071 one's-complement 16-bit Internet checksum over `bs`.
+pub fn internet_checksum(bs:Bytes)->U16{
+var sum:U32=0
+var i=0
+while i+1<bs.len(){
+let w=(bs.byte_at(i).to[U32]()<<8)|bs.byte_at(i+1).to[U32]()
+sum+=w
+i+=2
+}
+if i<bs.len(){
+sum+=bs.byte_at(i).to[U32]()<<8
+}
+while(sum>>16)!=0{
+sum=(sum&0xFFFF)+(sum>>16)
+}
+((~sum)&0xFFFF).to[U16]()
+}
+/// Compute RFC 1071 checksum with an IPv4 pseudo-header (used by UDP and TCP).
+pub fn pseudo_header_checksum(src:eth_arp.Ipv4Addr,dst:eth_arp.Ipv4Addr,proto:U8,payload:Bytes)->U16{
+var b=bytebuf.new()
+b.push(src.a.to[Int]())
+b.push(src.b.to[Int]())
+b.push(src.c.to[Int]())
+b.push(src.d.to[Int]())
+b.push(dst.a.to[Int]())
+b.push(dst.b.to[Int]())
+b.push(dst.c.to[Int]())
+b.push(dst.d.to[Int]())
+b.push(0)
+b.push(proto.to[Int]())
+b.put_u16_be(payload.len())
+b.put_bytes(payload)
+internet_checksum(b.finish())
+}
+@derive(Eq,Show)
+pub struct Ipv4Packet{
+pub id:U16
+pub flags_frag:U16
+pub ttl:U8
+pub proto:U8
+pub src:eth_arp.Ipv4Addr
+pub dst:eth_arp.Ipv4Addr
+pub payload:Bytes
+}
+pub fn encode_ipv4(p:Ipv4Packet)->Res[Bytes,Str]{
+let total=IPV4_MIN_HDR+p.payload.len()
+if total>65535{
+return err("IPv4 packet exceeds 65535 bytes")
+}
+var hdr=bytebuf.new()
+hdr.push(0x45)
+hdr.push(0)
+hdr.put_u16_be(total)
+hdr.put_u16_be(p.id.to[Int]())
+hdr.put_u16_be(p.flags_frag.to[Int]())
+hdr.push(p.ttl.to[Int]())
+hdr.push(p.proto.to[Int]())
+hdr.put_u16_be(0)
+hdr.push(p.src.a.to[Int]())
+hdr.push(p.src.b.to[Int]())
+hdr.push(p.src.c.to[Int]())
+hdr.push(p.src.d.to[Int]())
+hdr.push(p.dst.a.to[Int]())
+hdr.push(p.dst.b.to[Int]())
+hdr.push(p.dst.c.to[Int]())
+hdr.push(p.dst.d.to[Int]())
+let raw_hdr=hdr.finish()
+let csum=internet_checksum(raw_hdr)
+var hb=raw_hdr.to_buf()
+let _=hb.put_u16_be(10,csum.to[Int]())
+var out=bytebuf.new()
+out.put_bytes(hb.to_bytes())
+out.put_bytes(p.payload)
+ok(out.finish())
+}
+pub fn decode_ipv4(raw:Bytes)->Res[Ipv4Packet,Str]{
+if raw.len()<IPV4_MIN_HDR{
+return err("IPv4 packet shorter than 20 bytes")
+}
+let ver_ihl=raw.byte_at(0)
+let ver=(ver_ihl>>4)&0xF
+let ihl=(ver_ihl&0xF)*4
+if ver!=4{
+return err("IPv4 version must be 4")
+}
+if ihl<IPV4_MIN_HDR or ihl>raw.len(){
+return err("invalid IPv4 IHL")
+}
+let total=raw.u16_be(2).unwrap()
+if total<ihl or total>raw.len(){
+return err("invalid IPv4 total length")
+}
+let hdr_bytes=eth_arp.slice_bytes(raw,0,ihl)?
+if internet_checksum(hdr_bytes)!=0{
+return err("IPv4 header checksum mismatch")
+}
+let id=raw.u16_be(4).unwrap().to[U16]()
+let ff=raw.u16_be(6).unwrap().to[U16]()
+let ttl=raw.byte_at(8).to[U8]()
+let proto=raw.byte_at(9).to[U8]()
+let src=eth_arp.Ipv4Addr{a:raw.byte_at(12).to[U8](),b:raw.byte_at(13).to[U8](),c:raw.byte_at(14).to[U8](),d:raw.byte_at(15).to[U8]()}
+let dst=eth_arp.Ipv4Addr{a:raw.byte_at(16).to[U8](),b:raw.byte_at(17).to[U8](),c:raw.byte_at(18).to[U8](),d:raw.byte_at(19).to[U8]()}
+let payload=eth_arp.slice_bytes(raw,ihl,total-ihl)?
+ok(Ipv4Packet{id:id,flags_frag:ff,ttl:ttl,proto:proto,src:src,dst:dst,payload:payload})
+}
+/// Bounded IPv4 fragment reassembler (max 4 concurrent slots, max 2048 bytes per datagram).
+pub struct ReasmSlot{
+pub active:Bool
+pub src:eth_arp.Ipv4Addr
+pub id:U16
+pub proto:U8
+pub total_len:Int
+pub received_len:Int
+pub data:Buf[U8]
+}
+pub struct Ipv4Reassembler{
+pub slots:List[ReasmSlot]
+}
+fn empty_reasm_slot()->ReasmSlot{
+var b=bytebuf.new()
+var i=0
+while i<MAX_REASM_BYTES{
+b.push(0)
+i+=1
+}
+ReasmSlot{active:false,src:eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0},id:0,proto:0,total_len:0,received_len:0,data:b.finish().to_buf()}
+}
+pub fn new_reassembler()->Ipv4Reassembler{
+var s:List[ReasmSlot]=[]
+var i=0
+while i<MAX_REASM_SLOTS{
+s.push(empty_reasm_slot())
+i+=1
+}
+Ipv4Reassembler{slots:s}
+}
+/// Feed an IPv4 packet into the bounded reassembler. Returns `some(complete_payload)` when complete.
+pub fn reasm_feed(mut r:Ipv4Reassembler,pkt:Ipv4Packet)->Res[Opt[Bytes],Str]{
+let mf=(pkt.flags_frag&FLAG_MF)!=0
+let frag_off=((pkt.flags_frag&0x1FFF).to[Int]())*8
+if not mf and frag_off==0{
+return ok(some(pkt.payload))
+}
+let end_off=frag_off+pkt.payload.len()
+if end_off>MAX_REASM_BYTES{
+return err("IPv4 fragment exceeds 2048-byte reassembly cap")
+}
+if mf and(pkt.payload.len()%8)!=0{
+return err("non-final IPv4 fragment length must be multiple of 8")
+}
+// Locate existing slot or allocate a free slot (evicting slot 0 if full)
+var idx=-1
+var i=0
+while i<r.slots.len(){
+if r.slots[i].active and r.slots[i].src==pkt.src and r.slots[i].id==pkt.id and r.slots[i].proto==pkt.proto{
+idx=i
+break
+}
+i+=1
+}
+if idx<0{
+i=0
+while i<r.slots.len(){
+if not r.slots[i].active{
+idx=i
+break
+}
+i+=1
+}
+if idx<0{
+idx=0
+}
+r.slots[idx]=empty_reasm_slot()
+r.slots[idx].active=true
+r.slots[idx].src=pkt.src
+r.slots[idx].id=pkt.id
+r.slots[idx].proto=pkt.proto
+}
+var k=0
+while k<pkt.payload.len(){
+let _=r.slots[idx].data.set(frag_off+k,pkt.payload.byte_at(k).to[U8]())
+k+=1
+}
+r.slots[idx].received_len+=pkt.payload.len()
+if not mf{
+r.slots[idx].total_len=end_off
+}
+if r.slots[idx].total_len>0 and r.slots[idx].received_len>=r.slots[idx].total_len{
+let full=eth_arp.slice_bytes(r.slots[idx].data.to_bytes(),0,r.slots[idx].total_len)?
+r.slots[idx].active=false
+return ok(some(full))
+}
+ok(none)
+}
+@derive(Eq,Show)
+pub struct IcmpEcho{
+pub icmp_type:U8
+pub code:U8
+pub id:U16
+pub seq:U16
+pub data:Bytes
+}
+pub fn encode_icmp_echo(m:IcmpEcho)->Bytes{
+var b=bytebuf.new()
+b.push(m.icmp_type.to[Int]())
+b.push(m.code.to[Int]())
+b.put_u16_be(0)
+b.put_u16_be(m.id.to[Int]())
+b.put_u16_be(m.seq.to[Int]())
+b.put_bytes(m.data)
+let raw=b.finish()
+let csum=internet_checksum(raw)
+var buf=raw.to_buf()
+let _=buf.put_u16_be(2,csum.to[Int]())
+buf.to_bytes()
+}
+pub fn decode_icmp_echo(raw:Bytes)->Res[IcmpEcho,Str]{
+if raw.len()<8{
+return err("ICMP echo shorter than 8 bytes")
+}
+if internet_checksum(raw)!=0{
+return err("ICMP checksum mismatch")
+}
+let t=raw.byte_at(0).to[U8]()
+let code=raw.byte_at(1).to[U8]()
+if t!=ICMP_ECHO_REQUEST and t!=ICMP_ECHO_REPLY{
+return err("unsupported ICMP type")
+}
+let id=raw.u16_be(4).unwrap().to[U16]()
+let seq=raw.u16_be(6).unwrap().to[U16]()
+let data=eth_arp.slice_bytes(raw,8,raw.len()-8)?
+ok(IcmpEcho{icmp_type:t,code:code,id:id,seq:seq,data:data})
+}
+pub fn make_icmp_echo_reply(req:IcmpEcho)->Res[IcmpEcho,Str]{
+if req.icmp_type!=ICMP_ECHO_REQUEST{
+return err("not an ICMP echo request")
+}
+ok(IcmpEcho{icmp_type:ICMP_ECHO_REPLY,code:0,id:req.id,seq:req.seq,data:req.data})
+}
+test"RFC 1071 checksum oracle, IPv4 codec, bounded fragmentation reassembly, and ICMP echo"{
+// RFC 1071 Section 3 canonical example bytes: 00 01 f2 03 f4 f5 f6 f7 -> sum=0xddf2, ~sum=0x220d
+let rfc1071=Bytes.of([0x00,0x01,0xF2,0x03,0xF4,0xF5,0xF6,0xF7])
+assert internet_checksum(rfc1071)==0x220D
+// Hand-coded RFC 791 IPv4 header with exact RFC 1071 checksum 0xB8C0 (src=192.168.0.1, dst=192.168.0.199, total=20)
+let rfc_ip=Bytes.of([
+0x45,0x00,0x00,0x14,0x00,0x00,0x40,0x00,0x40,0x11,0xB8,0xC0,
+192,168,0,1,192,168,0,199
+])
+let parsed_ip=decode_ipv4(rfc_ip).unwrap()
+assert parsed_ip.proto==PROTO_UDP and parsed_ip.src.d==1 and parsed_ip.dst.d==199
+// Corrupt 1 byte -> checksum mismatch
+var bad_ip=rfc_ip.to_buf()
+let _=bad_ip.set(8,0x41)
+assert decode_ipv4(bad_ip.to_bytes()).is_err()
+// Fragmentation reassembly (out-of-order: frag 2 first, then frag 1)
+let s_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
+let d_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
+var reasm=new_reassembler()
+let frag2=Ipv4Packet{id:42,flags_frag:1,ttl:64,proto:PROTO_ICMP,src:s_ip,dst:d_ip,payload:"WORLD!".to_bytes()}
+let frag1=Ipv4Packet{id:42,flags_frag:FLAG_MF,ttl:64,proto:PROTO_ICMP,src:s_ip,dst:d_ip,payload:"HELLO___".to_bytes()}
+assert reasm_feed(mut reasm,frag2).unwrap().is_none()
+let done=reasm_feed(mut reasm,frag1).unwrap().unwrap()
+assert done=="HELLO___WORLD!".to_bytes()
+// Oversized fragment > 2048 rejected cleanly
+let huge_frag=Ipv4Packet{id:99,flags_frag:300,ttl:64,proto:PROTO_UDP,src:s_ip,dst:d_ip,payload:"x".to_bytes()}
+assert reasm_feed(mut reasm,huge_frag).is_err()
+// ICMP Echo round-trip
+let req=IcmpEcho{icmp_type:ICMP_ECHO_REQUEST,code:0,id:0x1234,seq:7,data:"ping".to_bytes()}
+let req_wire=encode_icmp_echo(req)
+let rep=make_icmp_echo_reply(decode_icmp_echo(req_wire).unwrap()).unwrap()
+assert rep.icmp_type==ICMP_ECHO_REPLY and rep.id==0x1234 and rep.seq==7 and rep.data=="ping".to_bytes()
+}

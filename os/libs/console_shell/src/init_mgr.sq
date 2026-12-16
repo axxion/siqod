@@ -1,0 +1,183 @@
+// Init & Service Manager model: DAG dependency resolution with cycle detection,
+// topological startup order, bounded restart policy with backoff, and reverse shutdown.
+@derive(Eq,Show)
+pub enum SvcState{
+Stopped
+Running
+Backoff
+Failed
+}
+@derive(Eq,Show)
+pub struct ServiceSpec{
+pub name:Str
+pub deps:List[Str]
+pub max_restarts:Int
+pub backoff_ticks:U64
+}
+@derive(Eq,Show)
+pub struct ServiceRuntime{
+pub spec:ServiceSpec
+pub state:SvcState
+pub restarts:Int
+pub restart_at_tick:U64
+}
+pub struct InitManager{
+pub services:List[ServiceRuntime]
+pub start_order:List[Str]
+}
+pub fn new_init_manager()->InitManager{
+InitManager{services:[],start_order:[]}
+}
+fn find_svc(mgr:InitManager,name:Str)->Int{
+var i=0
+while i<mgr.services.len(){
+if mgr.services[i].spec.name==name{
+return i
+}
+i+=1
+}
+-1
+}
+pub fn register_service(mut mgr:InitManager,spec:ServiceSpec)->Res[(),Str]{
+if spec.name.byte_len()==0 or spec.max_restarts<0{
+return err("invalid service specification")
+}
+if find_svc(mgr,spec.name)>=0{
+return err("duplicate service name")
+}
+mgr.services.push(ServiceRuntime{spec:spec,state:SvcState.Stopped,restarts:0,restart_at_tick:0})
+ok(())
+}
+/// Compute topological startup order (Kahn's algorithm); rejects missing dependencies and cycles!
+pub fn resolve_start_order(mgr:InitManager)->Res[List[Str],Str]{
+let n=mgr.services.len()
+// Validate all dependency names exist
+for s in mgr.services{
+for dep in s.spec.deps{
+if find_svc(mgr,dep)<0{
+return err("service depends on unknown service")
+}
+}
+}
+var placed:List[Bool]=[]
+var i=0
+while i<n{
+placed.push(false)
+i+=1
+}
+var order:List[Str]=[]
+var round=0
+while order.len()<n and round<n{
+var progress=false
+i=0
+while i<n{
+if not placed[i]{
+var deps_ready=true
+for dep in mgr.services[i].spec.deps{
+let didx=find_svc(mgr,dep)
+if not placed[didx]{
+deps_ready=false
+break
+}
+}
+if deps_ready{
+placed[i]=true
+order.push(mgr.services[i].spec.name)
+progress=true
+}
+}
+i+=1
+}
+if not progress{
+return err("dependency cycle detected among services")
+}
+round+=1
+}
+if order.len()!=n{
+return err("dependency cycle detected among services")
+}
+ok(order)
+}
+/// Start all registered services in dependency-resolved topological order.
+pub fn boot_all(mut mgr:InitManager)->Res[List[Str],Str]{
+let order=resolve_start_order(mgr)?
+for name in order{
+let idx=find_svc(mgr,name)
+mgr.services[idx].state=SvcState.Running
+}
+mgr.start_order=order
+ok(order)
+}
+/// Notify the init manager that `name` crashed at `now_tick`.
+/// Schedules restart with backoff if under `max_restarts`, else marks `Failed`.
+/// Other independent services remain `Running` (fault isolation).
+pub fn on_service_crash(mut mgr:InitManager,name:Str,now_tick:U64)->Res[SvcState,Str]{
+let idx=find_svc(mgr,name)
+if idx<0{
+return err("unknown service")
+}
+if mgr.services[idx].restarts<mgr.services[idx].spec.max_restarts{
+mgr.services[idx].restarts+=1
+mgr.services[idx].state=SvcState.Backoff
+mgr.services[idx].restart_at_tick=now_tick.wrap_add(mgr.services[idx].spec.backoff_ticks)
+return ok(SvcState.Backoff)
+}
+mgr.services[idx].state=SvcState.Failed
+ok(SvcState.Failed)
+}
+/// Advance init manager clock; restarts any `Backoff` services whose deadline has arrived.
+pub fn tick_restarts(mut mgr:InitManager,now_tick:U64)->List[Str]{
+var restarted:List[Str]=[]
+var i=0
+while i<mgr.services.len(){
+if mgr.services[i].state==SvcState.Backoff and now_tick>=mgr.services[i].restart_at_tick{
+mgr.services[i].state=SvcState.Running
+restarted.push(mgr.services[i].spec.name)
+}
+i+=1
+}
+restarted
+}
+/// Stop all services in strict reverse startup order.
+pub fn shutdown_all(mut mgr:InitManager)->List[Str]{
+var stopped:List[Str]=[]
+var i=mgr.start_order.len()-1
+while i>=0{
+let name=mgr.start_order[i]
+let idx=find_svc(mgr,name)
+if idx>=0{
+mgr.services[idx].state=SvcState.Stopped
+stopped.push(name)
+}
+i-=1
+}
+stopped
+}
+test"init manager topological boot, cycle rejection, bounded restart backoff, and reverse shutdown"{
+var mgr=new_init_manager()
+// Register in reverse order: shell -> fs_svc & net_svc -> virtio_blk & virtio_net
+register_service(mut mgr,ServiceSpec{name:"shell",deps:["fs_svc","net_svc"],max_restarts:2,backoff_ticks:10}).unwrap()
+register_service(mut mgr,ServiceSpec{name:"fs_svc",deps:["virtio_blk"],max_restarts:2,backoff_ticks:5}).unwrap()
+register_service(mut mgr,ServiceSpec{name:"net_svc",deps:["virtio_net"],max_restarts:1,backoff_ticks:5}).unwrap()
+register_service(mut mgr,ServiceSpec{name:"virtio_blk",deps:[],max_restarts:3,backoff_ticks:2}).unwrap()
+register_service(mut mgr,ServiceSpec{name:"virtio_net",deps:[],max_restarts:3,backoff_ticks:2}).unwrap()
+let order=boot_all(mut mgr).unwrap()
+assert order.len()==5
+assert order[0]=="virtio_blk"and order[1]=="virtio_net"
+assert order[4]=="shell"
+// Crash `net_svc`: enters Backoff, restarts at tick+5, second crash hits max_restarts=1 -> Failed!
+assert on_service_crash(mut mgr,"net_svc",100).unwrap()==SvcState.Backoff
+assert tick_restarts(mut mgr,104).is_empty()
+assert tick_restarts(mut mgr,105)==["net_svc"]
+assert on_service_crash(mut mgr,"net_svc",110).unwrap()==SvcState.Failed
+// Independent `fs_svc` stayed Running!
+assert mgr.services[find_svc(mgr,"fs_svc")].state==SvcState.Running
+// Reverse shutdown stops `shell` first and `virtio_blk` last
+let shut=shutdown_all(mut mgr)
+assert shut[0]=="shell"and shut[4]=="virtio_blk"
+// Cycle detection rejects A <-> B
+var cyc=new_init_manager()
+register_service(mut cyc,ServiceSpec{name:"a",deps:["b"],max_restarts:0,backoff_ticks:1}).unwrap()
+register_service(mut cyc,ServiceSpec{name:"b",deps:["a"],max_restarts:0,backoff_ticks:1}).unwrap()
+assert boot_all(mut cyc).is_err()
+}
