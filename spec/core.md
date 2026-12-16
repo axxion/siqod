@@ -59,13 +59,13 @@ area(Shape.Rect{w:p.x,h:2})
 - A `pub` function lists all its effects after the return type: `fn f()->Str!fs` (`!stdio !fs !net !env !time !async`; `!io` is the first six; `!panic` is inferred).
 - `test"name"{ assert f(1)==2 }` (`siq test f.sq`).
 
-Library (more: `siq api std.x`, `siq topic collections|text`); methods keep `()` (`xs.len()`), the lists omit it:
+Library (more: `siq api std.x`, `siq topic collections|text`); methods keep `()`, the lists omit it:
 
 ```
 List: len is_empty push pop get contains insert remove sort sorted reversed unique counts runs map filter any all count fold sum prod join(sep) first last enumerate zip index_of take drop chunks flat_map max_by min_by sort_by min max xs[i]
 Str: len chars split(sep) (""=whitespace) lines(drops `\r`) trim trim_start trim_end upper lower rev swapcase int(0 if no number) int_or(d) parse_int (reads a sign, not spaces) parse_float starts_with ends_with strip_prefix strip_suffix(->Opt) replace repeat find(->Opt) contains pad_left(w) pad_right(w) zfill(w)
 Char: is_digit is_alpha is_upper is_lower upper lower digit->Int code to_str Char.from_code(n)->Char try_from_code(n)->Opt[Char]
-Int: digits radix(b<=36) bin hex rem_euclid Float: abs bits fixed(n) floor ceil round powf(y) Map: get insert remove contains keys values entries m[k] m[k]+=1 Set: insert contains remove to_list
+Int: digits radix(b<=36) bin hex rem_euclid Int.min_value() max_value() Float: abs bits fixed(n) floor ceil round powf(y) Map: get insert remove contains keys values entries m[k] m[k]+=1 Set: insert contains remove to_list
 IO: io.write(s) io.read_line()->Opt[Str] io.read_all() io.lines() proc.exit(n); `main` may return Res (an err is printed, status 1)
 Opt/Res (`pop get first last find min max` give `Opt`): unwrap unwrap_or is_some is_none ok_or ok map and_then or_else unwrap_or_else map_err filter(Opt) List[Str]: ints `a..b` is a list: (1..=n).filter(..).sum()
 ```

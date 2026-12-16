@@ -33,6 +33,26 @@ generic code: fn f[W: BitWidth, S: BitSign](x: fixint.Bits[W, S])    W.bits() is
 
 `fixint.U24` is `fixint.Bits[fixint.Bit24, fixint.Un]`, an alias, so the associated functions are called on it (`fixint.U24.of(5)`); free generic functions do the same for a generic `W`, `S`: `fixint.of[W, S](x)`, `zero`, `ones`, `min_value`, `max_value`, `wrap`, `try_of`, `parse`, `from_le_bytes`, `from_be_bytes`.
 
+## Limits of the built-in types
+
+`T.min_value()` and `T.max_value()` (no arguments: `Int.min` is the two-number method) are the smallest and largest value of `Int` (`I64` is the same type), `I8 I16 I32 U8 U16 U32 U64`, and of the types above. `Float` and `F32` also have `min_positive()` (the smallest normal number), `epsilon()` (the gap above 1.0), `infinity()` and `nan()`; their `max_value()` is the largest finite one and `min_value()` is its negative. `Int.MIN`, `Int.MAX_VALUE` and `Float.INF` are E0425, and the fix names these.
+
+```siqod run
+fn main() {
+    print("{Int.min_value()} {Int.max_value()}")
+    print("{I8.min_value()} {I8.max_value()} {U8.max_value()} {I16.min_value()} {U16.max_value()}")
+    print("{I32.min_value()} {U32.max_value()} {U64.max_value()}")
+    print("{Float.max_value()} {Float.min_positive()} {Float.epsilon()} {F32.max_value()} {F32.epsilon()}")
+}
+```
+
+```output
+-9223372036854775808 9223372036854775807
+-128 127 255 -32768 65535
+-2147483648 4294967295 18446744073709551615
+1.7976931348623157e308 2.2250738585072014e-308 2.220446049250313e-16 3.4028235e38 1.1920929e-7
+```
+
 ## Making and reading
 
 ```

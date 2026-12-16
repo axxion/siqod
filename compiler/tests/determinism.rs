@@ -632,8 +632,9 @@ fn mutant_par_reduce_cut_by_the_thread_count_fails_the_corpus() {
 #[test]
 fn mutant_map_in_insertion_order_fails_the_corpus() {
     let std = std_copy("det-mut-map");
-    patch(&std.join("core.sq"), "if not self.table.is_empty(){\nout.sort()\n}\nout\n}", "out\n}");
-    patch(&std.join("core.sq"), "idx.sort_by(|i|self.keys[i])", "idx");
+    patch(&std.join("core.sq"), "out.push(self.keys[order[i]])\n}\nout\n}", "out.push(self.keys[i])\n}\nout\n}");
+    patch(&std.join("core.sq"), "out.push(self.values[order[i]])", "out.push(self.values[i])");
+    patch(&std.join("core.sq"), "let at=order[i]", "let at=i");
     let bad = mutant_run("map_order", &corpus_src("map_order"), Some(&std), &["interp"]);
     assert!(!bad.is_empty(), "a Map that iterates in insertion order passed the corpus");
 }
