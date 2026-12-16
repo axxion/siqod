@@ -191,6 +191,10 @@ fn programs_run_on_linux_arm64_like_on_the_interpreter() {
         let native = output(cmd);
         let stdout = String::from_utf8_lossy(&native.stdout).to_string();
         let stderr = String::from_utf8_lossy(&native.stderr).to_string();
+        // A program that uses the GPU says `skip: VK...` where there is no Vulkan loader, and the interpreter has no GPU to ask: nothing to compare.
+        if stdout.lines().any(|l| l.starts_with("skip: VK")) {
+            continue;
+        }
         let expected = path.with_extension("out");
         if c {
             assert_eq!(native.status.code(), Some(0), "{name}: {stderr}");

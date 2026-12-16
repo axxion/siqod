@@ -343,7 +343,15 @@ fn programs_that_trap_without_a_supervisor_end_the_program_as_before() {
             let b = run_exe(&contained, threads);
             assert_eq!(a.status, 101, "{name}: {}{}", a.stdout, a.stderr);
             assert_eq!(b.status, a.status, "{name} with {threads} threads: {}{}", b.stdout, b.stderr);
-            assert_eq!(first_error(&b.stderr), first_error(&a.stderr), "{name} with {threads} threads");
+            if name == "p09_two_children_trap" && threads == "4" {
+                // Two children trap at once on two threads: either report is right, and two runs may name different ones.
+                for r in [&a, &b] {
+                    let e = first_error(&r.stderr);
+                    assert!(e == "error: index 3 out of bounds for length 3" || e == "error: index 4 out of bounds for length 3", "{name}: {e}");
+                }
+            } else {
+                assert_eq!(first_error(&b.stderr), first_error(&a.stderr), "{name} with {threads} threads");
+            }
             assert_eq!(b.stderr.matches("error: ").count(), 1, "{name}: one report: {}", b.stderr);
         }
     }
