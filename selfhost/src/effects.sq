@@ -68,8 +68,22 @@ direct:List[Int]
 lib:Bool
 }
 // The functions of `std.io` that read standard input (what `with io = io.input(..)` replaces).
-fn input_reader(name:Str)->Bool{
-name=="read_line"or name=="read_all"or name=="read_bytes"or name=="lines"
+// By the function the call resolved to, not by its spelling: an item of `std.io` (its origin), whose name in the program is `io.read_line` (a function of the program or of a package
+// that is called `read_line` is not it, 9.626).
+fn input_reader(origin:Opt[Str],name:Str)->Bool{
+match origin{
+some(o)=>{
+if o!="io"{
+return false
+}
+}
+none=>return false
+}
+let local=match name.strip_prefix("io."){
+some(r)=>r
+none=>name
+}
+local=="read_line"or local=="read_all"or local=="read_bytes"or local=="lines"
 }
 fn new_walker(ck:typeck.Ck,inferred:Map[Str,Bool],lib:Bool)->Walker{
 Walker{scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:lib}
@@ -95,8 +109,28 @@ self.body.sites.push((e,span))
 fn def(self,e:ast.Expr)->Opt[resolver.Def]{
 self.uses.get(e.span.lo)
 }
+// The library module the name `e` stands for (`fs` of `use std.fs`, `files` of `use std.fs as files`), or "": what the name resolved to, never how it is spelled
+// (9.626). A local, a parameter, a module of a package or a dependency that has the spelling of a library module is not that module.
+fn std_module(self,e:ast.Expr)->Str{
+match self.def(e){
+some(Import(i))=>{
+return stdlink.use_module(self.cx.items[i])
+}
+_=>{}
+}
+""
+}
+// The effect that `with NAME = value` replaces (9.626): the one of the library module NAME resolves to, `io` for the input of `std.io`, "" for anything else
+// (that is no handler of an effect, and discharges nothing). The replacement is of the module's own `install` (a name that is no local binding resolves to
+// the library's function), and it is made for every call of the program, so every alias of the module goes through it: the whole effect is discharged.
+fn handler_effect(self,name:ast.Ident)->Str{
+let m=self.std_module(ast.expr(ast.ExprKind.Ident(name.name),name.span.lo,name.span.hi))
+if handler_modules().contains(m){m}else{""}
+}
 // The effects of a function item (declared, or charged later if inferred).
-fn fn_item(mut self,name:Str,span:ast.Span){
+fn fn_item(mut self,name:Str,span:ast.Span,item:Int){
+let origin=self.cx.items[item].origin
+let raw=self.raw_item(item)
 if self.inferred.contains(name){
 if self.handled.contains("async"){
 self.body.quiet.push((name,span))
@@ -108,12 +142,17 @@ match self.cx.fns.get(name){
 some(sig)=>{
 for e in sig.effects{
 if not sig.effect_params.contains(e)or is_effect(e){
-if self.io_input>0 and(e=="stdio"or e=="io")and input_reader(name){
+if self.io_input>0 and(e=="stdio"or e=="io")and input_reader(origin,name){
 // `with io = io.input(..)`: the reading functions of `std.io` read the replaced input and reach nothing outside the program.
 for x in expand([e]){
 if x!="stdio"and not self.handled.contains(x){
 self.body.sites.push((x,span))
 }
+}
+}else if raw and is_effect(e){
+// A call of the system that the replacement does not answer (below): its effect is the program's, whatever block it is in.
+for x in expand([e]){
+self.body.sites.push((x,span))
 }
 }else{
 self.perform(e,span)
@@ -123,6 +162,22 @@ self.perform(e,span)
 }
 none=>{}
 }
+}
+}
+// Whether the function `item` reaches the system without the library module that the replacement of its effect (`with fs = ..`) stands in: a primitive the library marks `pub` with
+// an effect of its own (`net.sys_file` reads any file as the compiler does: `fs.read_text` is the call that the memory file system answers), and the calls of the Steam library
+// (`std.steam` is the game's network, not the program's sockets). A block that replaces the effect does not discharge these (9.626).
+fn raw_item(self,item:Int)->Bool{
+let it=self.cx.items[item]
+if it.origin==some("steam"){
+return true
+}
+if self.lib or not(it.vis==ast.Vis.Pub)or not it.attrs.any(|a|a.name.name=="intrinsic"){
+return false
+}
+match it.origin{
+some(o)=>not o.contains(".")
+none=>false
 }
 }
 // A call of an `@intrinsic` function declared by the program or a package (the library's own marker for a runtime primitive with no listed effect) performs `!unsafe`, so that a ceiling that lacks it refuses (a dependency's is E0214 too).
@@ -365,7 +420,7 @@ kept.push(h)
 self.handled=kept
 self.io_input=0
 }
-self.fn_item(n,e.span)
+self.fn_item(n,e.span,i)
 self.handled=outer_handled
 self.io_input=outer_input
 }
@@ -385,15 +440,36 @@ With{name,value,body}=>{
 self.expr(value)
 let before=self.handled.len()
 // `with io = ..` replaces standard input only: the readers of `std.io` are discharged (`fn_item`), what writes (`print`) and the other effects of the `io` group stay.
-if name.name=="io"{
+// What is replaced is told by the module the name resolves to (9.626), not by its spelling.
+var handler=self.handler_effect(name)
+// The block the parser wrote (`with_rest`): `var w = name.install(value)`, `defer w.exit()`, the body. The value is evaluated, and `install` called, before the replacement is
+// in place: what they perform is the program's own, not the fake's (9.626). A block of another shape is walked with nothing discharged.
+var shaped=false
+if body.stmts.len()==3{
+match body.stmts[0].kind{
+Var{init,..}=>{
+self.expr(init)
+shaped=true
+}
+_=>{}
+}
+}
+if not shaped{
+handler=""
+}
+if handler=="io"{
 self.io_input+=1
-}else{
-for h in expand([name.name]){
+}else if not handler.is_empty(){
+for h in expand([handler]){
 self.handled.push(h)
 }
 }
+if shaped{
+self.block(ast.block([body.stmts[1],body.stmts[2]],body.span.lo,body.span.hi))
+}else{
 self.block(body)
-if name.name=="io"{
+}
+if handler=="io"{
 self.io_input-=1
 }
 while self.handled.len()>before{
@@ -635,8 +711,9 @@ _=>true
 fn hands_on(self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg])->Bool{
 // A call that may run the closure on another task or thread (`spawn`, `start`, `par_map`: they wait, `!async`) runs it outside the fake, which
 // belongs to the thread that made it; `task.scope` runs its body here, and what it spawns is judged at the `spawn`.
+// (`task.scope` is the library's function of that name, as the call resolves it: a method of a program that is called `scope` is not it, 9.626)
 let scope=match callee.kind{
-Field{name,..}=>name.name=="scope"
+Field{base,name}=>name.name=="scope"and self.std_module(base)=="task"
 _=>false
 }
 if not scope{
@@ -778,7 +855,7 @@ some(pair)=>{
 let name=pair.0
 let id=pair.1
 match self.def(id){
-some(Item(_))=>{
+some(Item(ix))=>{
 if self.is_host(id){
 self.perform(if name.starts_with("audio_"){"audio"}else{"web"},e.span)
 }else if self.is_extern(id){
@@ -786,7 +863,7 @@ self.require_unsafe_block(e.span,"the foreign call `{name}`")
 self.perform("ffi",e.span)
 self.perform("unsafe",e.span)
 }else{
-self.fn_item(name,e.span)
+self.fn_item(name,e.span,ix)
 self.own_intrinsic(id,e.span)
 match self.cx.fns.get(name){
 some(sig)=>self.pass_on(sig,args)
@@ -821,7 +898,7 @@ match self.uses.get(name.span.lo){
 some(Item(i))=>{
 match self.cx.items[i].kind{
 Fn(f)=>{
-self.fn_item(f.name.name,e.span)
+self.fn_item(f.name.name,e.span,i)
 self.intrinsic_item(i,e.span)
 self.x86_gate(i,e.span)
 match self.cx.fns.get(f.name.name){
@@ -1079,6 +1156,11 @@ out
 // Whether `x` is an effect (or one of the bounds a list may carry), not the name of an effect variable.
 fn is_effect(x:Str)->Bool{
 known_effects().contains(x)or x=="noalloc"or x=="nopanic"
+}
+// The library modules that have an `install` for `with NAME = value` (the table of `compiler/tests/with_handlers.rs` fails for a module that has one and is not listed
+// here or among its exceptions); the effect of each is its own name.
+fn handler_modules()->List[Str]{
+["fs","net","time","rand","web","io"]
 }
 fn known_effects()->List[Str]{
 ["fs","net","env","env:args","proc","time","rand","stdio","io","alloc","async","panic","unsafe","ffi","ui","web","audio","gpu","ring0"]
