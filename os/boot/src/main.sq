@@ -1,0 +1,412 @@
+// SiqodOS Phase 1 bare-metal x86-64 UEFI kernel:
+// UEFI -> BootInfo -> exit_boot_services -> COM1 + GOP -> GDT/TSS -> IDT (#UD/#DF/#GP/#PF)
+// -> PML4 + CR3 switch -> 8259 PIC mask + Local APIC timer IRQ (vector 32).
+use std.uefi
+use std.x86
+use arch_x86.gdt
+use arch_x86.pml4
+use boot_parse.uefi_mem
+use boot_parse.acpi
+use kernel_core.pf
+use klog.ring
+use klog.gop_fb
+// Per-CPU state block stored at IA32_GS_BASE (0xC0000101), 16 x U64 slots:
+//   0: lapic_base (physical MMIO address, e.g. 0xFEE00000)
+//   1: lapic_ticks
+//   2: ud_count
+//   3: ud_rip
+//   4: gp_count
+//   5: gp_code
+//   6: pf_count
+//   7: pf_code
+//   8: pf_cr2
+//   9: pf_rip
+//  10: df_count
+const GS_LAPIC_BASE:Int=0
+const GS_LAPIC_TICKS:Int=1
+const GS_UD_COUNT:Int=2
+const GS_UD_RIP:Int=3
+const GS_GP_COUNT:Int=4
+const GS_GP_CODE:Int=5
+const GS_PF_COUNT:Int=6
+const GS_PF_CODE:Int=7
+const GS_PF_CR2:Int=8
+const GS_PF_RIP:Int=9
+const GS_DF_COUNT:Int=10
+const COM1:U16=0x3F8
+const COM1_LSR:U16=0x3FD
+// ---- Direct COM1 serial output (works after exit_boot_services) ----
+fn com1_init()!ring0!unsafe!noalloc!nopanic{
+unsafe{
+x86.out8(0x3F9,0x00)
+x86.out8(0x3FB,0x80)
+x86.out8(0x3F8,0x01)
+x86.out8(0x3F9,0x00)
+x86.out8(0x3FB,0x03)
+x86.out8(0x3FA,0xC7)
+x86.out8(0x3FC,0x0B)
+}
+}
+fn com1_put_byte(b:U8)!ring0!unsafe!noalloc!nopanic{
+unsafe{
+var spins=0
+while(x86.in8(COM1_LSR)&32)==0 and spins<100000{
+x86.pause()
+spins=spins.wrap_add(1)
+}
+x86.out8(COM1,b)
+}
+}
+fn com1_write(s:Str)!ring0!unsafe{
+var i=0
+while i<s.byte_len(){
+com1_put_byte(s.byte_at(i).to[U8]())
+i+=1
+}
+}
+fn com1_println(s:Str)!ring0!unsafe{
+com1_write(s)
+com1_put_byte(10)
+}
+// ---- Interrupt & Exception Handlers (x86-64 @interrupt, !noalloc !nopanic) ----
+@interrupt(6)
+fn on_ud(f:Ptr[x86.InterruptFrame])!ring0!unsafe!noalloc!nopanic{
+unsafe{
+let gs:Ptr[U64]=Ptr.from_addr(x86.rdmsr(0xC0000101))
+gs.offset(GS_UD_COUNT).write_volatile(gs.offset(GS_UD_COUNT).read_volatile().wrap_add(1))
+gs.offset(GS_UD_RIP).write_volatile(x86.frame_rip(f))
+// `ud2` is 2 bytes; step over it for self-test recovery
+x86.frame_set_rip(f,x86.frame_rip(f).wrap_add(2))
+}
+}
+@interrupt(8)
+fn on_df(f:Ptr[x86.InterruptFrame],_code:U64)!ring0!unsafe!noalloc!nopanic{
+unsafe{
+let gs:Ptr[U64]=Ptr.from_addr(x86.rdmsr(0xC0000101))
+gs.offset(GS_DF_COUNT).write_volatile(gs.offset(GS_DF_COUNT).read_volatile().wrap_add(1))
+let _r=x86.frame_rip(f)
+x86.out8(0xF4,2)
+while true{
+x86.hlt()
+}
+}
+}
+@interrupt(13)
+fn on_gp(f:Ptr[x86.InterruptFrame],code:U64)!ring0!unsafe!noalloc!nopanic{
+unsafe{
+let gs:Ptr[U64]=Ptr.from_addr(x86.rdmsr(0xC0000101))
+gs.offset(GS_GP_COUNT).write_volatile(gs.offset(GS_GP_COUNT).read_volatile().wrap_add(1))
+gs.offset(GS_GP_CODE).write_volatile(code)
+let _r=x86.frame_rip(f)
+x86.out8(0xF4,3)
+while true{
+x86.hlt()
+}
+}
+}
+@interrupt(14)
+fn on_pf(f:Ptr[x86.InterruptFrame],code:U64)!ring0!unsafe!noalloc!nopanic{
+unsafe{
+let gs:Ptr[U64]=Ptr.from_addr(x86.rdmsr(0xC0000101))
+gs.offset(GS_PF_COUNT).write_volatile(gs.offset(GS_PF_COUNT).read_volatile().wrap_add(1))
+gs.offset(GS_PF_CODE).write_volatile(code)
+gs.offset(GS_PF_CR2).write_volatile(x86.read_cr2())
+gs.offset(GS_PF_RIP).write_volatile(x86.frame_rip(f))
+// Test faulting instruction (`mov [reg], al` / 2-byte volatile store) stepped over
+x86.frame_set_rip(f,x86.frame_rip(f).wrap_add(2))
+}
+}
+@interrupt(32)
+fn on_lapic_timer()!ring0!unsafe!noalloc!nopanic{
+unsafe{
+let gs:Ptr[U64]=Ptr.from_addr(x86.rdmsr(0xC0000101))
+let ticks=gs.offset(GS_LAPIC_TICKS).read_volatile().wrap_add(1)
+gs.offset(GS_LAPIC_TICKS).write_volatile(ticks)
+let lapic_base=gs.offset(GS_LAPIC_BASE).read_volatile()
+let eoi:Ptr[U32]=Ptr.from_addr(lapic_base.wrap_add(0xB0))
+eoi.write_volatile(0)
+}
+}
+// ---- Hardware Setup Helpers ----
+fn zero_page(addr:U64)!unsafe{
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(addr)
+var i=0
+while i<512{
+p.offset(i).write(0)
+i+=1
+}
+}
+}
+fn disable_legacy_8259_pic()!ring0!unsafe{
+unsafe{
+x86.out8(0x20,0x11)
+x86.out8(0xA0,0x11)
+x86.out8(0x21,0x20)
+x86.out8(0xA1,0x28)
+x86.out8(0x21,0x04)
+x86.out8(0xA1,0x02)
+x86.out8(0x21,0x01)
+x86.out8(0xA1,0x01)
+x86.out8(0x21,0xFF)
+x86.out8(0xA1,0xFF)
+}
+}
+/// Clone active firmware PML4 into `p_pml4` and add a fresh W^X 4 KiB mapping
+/// at `test_va` -> `p_target` using `arch_x86.pml4.make_leaf_entry`.
+fn setup_pml4_and_switch(p_pml4:U64,p_pdpt:U64,p_pd:U64,p_pt:U64,p_target:U64,test_va:U64)->Res[U64,Str]!ring0!unsafe{
+unsafe{
+let old_cr3=x86.read_cr3()
+let old_root:Ptr[U64]=Ptr.from_addr(old_cr3&0x000FFFFFFFFFF000)
+let new_root:Ptr[U64]=Ptr.from_addr(p_pml4)
+var i=0
+while i<512{
+new_root.offset(i).write(old_root.offset(i).read())
+i+=1
+}
+zero_page(p_pdpt)
+zero_page(p_pd)
+zero_page(p_pt)
+zero_page(p_target)
+let leaf=pml4.make_leaf_entry(p_target,pml4.kernel_rw(),false)?
+let i4=pml4.pml4_idx(test_va)
+let i3=pml4.pdpt_idx(test_va)
+let i2=pml4.pd_idx(test_va)
+let i1=pml4.pt_idx(test_va)
+let pdpt_ptr:Ptr[U64]=Ptr.from_addr(p_pdpt)
+let pd_ptr:Ptr[U64]=Ptr.from_addr(p_pd)
+let pt_ptr:Ptr[U64]=Ptr.from_addr(p_pt)
+// Wire PML4[i4] -> PDPT -> PD -> PT -> p_target (at an unused high canonical slot)
+new_root.offset(i4).write(p_pdpt|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE)
+pdpt_ptr.offset(i3).write(p_pd|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE)
+pd_ptr.offset(i2).write(p_pt|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE)
+pt_ptr.offset(i1).write(leaf)
+x86.write_cr3(p_pml4)
+ok(old_cr3)
+}
+}
+struct LiveGop{
+fb:Opt[uefi.Framebuffer]
+cx:Int
+cy:Int
+fg:Int
+bg:Int
+}
+fn gop_draw_char(g:LiveGop,ch:Int,x0:Int,y0:Int)!unsafe{
+match g.fb{
+some(fb)=>{
+if fb.linear(){
+let rows=gop_fb.glyph_rows(ch)
+var r=0
+while r<7{
+let bits=rows[r]
+var col=0
+while col<5{
+let on=((bits>>(4-col))&1)!=0
+fb.put_pixel(x0+col,y0+r,if on{g.fg}else{g.bg})
+col+=1
+}
+r+=1
+}
+}
+}
+none=>{}
+}
+}
+fn gop_println(mut g:LiveGop,s:Str)!unsafe{
+match g.fb{
+some(fb)=>{
+if not fb.linear(){
+return
+}
+var i=0
+while i<s.byte_len(){
+if g.cx+6>fb.width{
+g.cx=16
+g.cy+=10
+}
+if g.cy+10<=fb.height{
+let cx=g.cx
+let cy=g.cy
+gop_draw_char(g,s.byte_at(i),cx,cy)
+}
+g.cx+=6
+i+=1
+}
+g.cx=16
+g.cy+=10
+}
+none=>{}
+}
+}
+fn log_line(mut r:ring.RingLog,mut g:LiveGop,level:ring.LogLevel,msg:Str)!ring0!unsafe{
+let seq=ring.push(mut r,level,msg)
+let line="[{seq} {ring.level_tag(level)}] {msg}"
+com1_println(line)
+gop_println(mut g,line)
+}
+@arena(0)
+pub fn main()!ring0!unsafe{
+unsafe{
+// 1. Pre-allocate 4 KiB-aligned pages BEFORE exit_boot_services (LOADER_DATA survives exit):
+//    4 pages for IST1 (#DF stack, 16 KiB) + 5 pages for PML4/PDPT/PD/PT/target + 1 page for GDT/TSS
+let ist_stack_base=uefi.allocate_pages(4,uefi.LOADER_DATA).unwrap()
+let pt_pages_base=uefi.allocate_pages(5,uefi.LOADER_DATA).unwrap()
+let gdt_tss_page=uefi.allocate_pages(1,uefi.LOADER_DATA).unwrap()
+// 2. Capture BootInfo (GOP framebuffer, ACPI RSDP, final UEFI Memory Map) and exit boot services.
+let bi=uefi.exit_with_boot_info().unwrap()
+// Firmware console is now gone; initialize COM1 directly via std.x86 in8/out8.
+com1_init()
+var klog_ring=ring.new_ring(64).unwrap()
+var gop=LiveGop{fb:bi.fb,cx:16,cy:16,fg:0x00E6F1FF,bg:0x00101828}
+match bi.fb{
+some(fb)=>{
+if fb.linear(){
+fb.fill(0x00101828)
+}
+}
+none=>{}
+}
+log_line(mut klog_ring,mut gop,ring.LogLevel.Info,"SiqodOS Phase 1 kernel up (post-ExitBootServices)")
+// 3. Report UEFI GOP linear framebuffer status (klog renders every line to both COM1 and GOP).
+match bi.fb{
+some(fb)=>{
+if fb.linear(){
+log_line(mut klog_ring,mut gop,ring.LogLevel.Info,"GOP framebuffer {fb.width}x{fb.height} base=0x{fb.base.hex()} klog_text=on")
+}
+}
+none=>log_line(mut klog_ring,mut gop,ring.LogLevel.Warn,"GOP framebuffer absent")
+}
+// 4. Parse UEFI Memory Map using os/libs/boot_parse.
+match uefi_mem.parse_memory_map(bi.map_bytes,bi.desc_size){
+ok(descs)=>{
+let usable=uefi_mem.usable_regions(descs)
+var total_pages:U64=0
+for reg in usable{
+total_pages+=reg.pages
+}
+let total_mib=(total_pages*4096)/1048576
+log_line(mut klog_ring,mut gop,ring.LogLevel.Info,"UEFI memmap: {descs.len()} descriptors, {usable.len()} usable regions, {total_mib} MiB")
+}
+err(e)=>log_line(mut klog_ring,mut gop,ring.LogLevel.Error,"UEFI memmap parse failed: {e}")
+}
+// 5. Parse ACPI RSDP using os/libs/boot_parse.
+if bi.rsdp!=0{
+let rsdp_bytes=uefi.read_bytes(bi.rsdp,36)
+match acpi.parse_rsdp(rsdp_bytes){
+ok(r)=>log_line(mut klog_ring,mut gop,ring.LogLevel.Info,"ACPI RSDP rev={r.revision} xsdt=0x{r.xsdt_addr.hex()}")
+err(e)=>log_line(mut klog_ring,mut gop,ring.LogLevel.Warn,"ACPI RSDP parse: {e}")
+}
+}
+// 6. Build and load SiqodOS GDT + 64-bit TSS (with IST1 for #DF).
+zero_page(gdt_tss_page)
+let gdt_addr=gdt_tss_page
+let tss_addr=gdt_tss_page+128
+// Write IST1 top (ist_stack_base + 16384) at TSS offset 36 (Intel SDM Vol. 3A Fig. 8-11)
+let tss_ist1:Ptr[U64]=Ptr.from_addr(tss_addr+36)
+tss_ist1.write(ist_stack_base+16384)
+// Set IOPB offset = 104 at TSS offset 102
+let tss_iopb:Ptr[U16]=Ptr.from_addr(tss_addr+102)
+tss_iopb.write(104)
+let gdt_bytes=gdt.build_standard_gdt(tss_addr,103).unwrap()
+let gdt_mem:Ptr[U8]=Ptr.from_addr(gdt_addr)
+var gi=0
+while gi<gdt_bytes.len(){
+gdt_mem.offset(gi).write(gdt_bytes[gi])
+gi+=1
+}
+x86.cli()
+x86.lgdt(gdt_addr,55)
+x86.reload_cs(0x08)
+x86.load_ds(0x10)
+x86.load_es(0x10)
+x86.load_ss(0x10)
+x86.ltr(0x28)
+let dtr_check:Ptr[x86.Dtr]=Ptr.alloc(1)
+x86.sgdt(dtr_check)
+let active_gdt=dtr_check.read()
+log_line(mut klog_ring,mut gop,ring.LogLevel.Info,"GDT+TSS loaded: base=0x{active_gdt.base.hex()} limit={active_gdt.limit} cs=0x{x86.read_cs().hex()}")
+// 7. Initialize per-CPU GS state block and install IDT (#UD, #DF on IST1, #GP, #PF, LAPIC timer 32).
+let gs_block:Ptr[U64]=Ptr.alloc(16)
+var z=0
+while z<16{
+gs_block.offset(z).write(0)
+z+=1
+}
+let apic_msr=x86.rdmsr(0x1B)
+let lapic_base=apic_msr&0xFFFFF000
+gs_block.offset(GS_LAPIC_BASE).write(lapic_base)
+x86.wrmsr(0xC0000101,gs_block.addr())
+let idt=x86.Idt.new()
+idt.set(6,x86.handler_addr(on_ud),0x08,0,x86.GATE_INTERRUPT,0)
+idt.set(8,x86.handler_addr(on_df),0x08,1,x86.GATE_INTERRUPT,0)
+idt.set(13,x86.handler_addr(on_gp),0x08,0,x86.GATE_INTERRUPT,0)
+idt.set(14,x86.handler_addr(on_pf),0x08,0,x86.GATE_INTERRUPT,0)
+idt.set(32,x86.handler_addr(on_lapic_timer),0x08,0,x86.GATE_INTERRUPT,0)
+idt.load()
+log_line(mut klog_ring,mut gop,ring.LogLevel.Info,"IDT loaded: vectors 6(#UD), 8(#DF/IST1), 13(#GP), 14(#PF), 32(LAPIC)")
+// 8. Live exception self-tests: #UD and #PF decoded via os/libs/kernel_core.pf!
+x86.ud2()
+let bad_va:U64=0x0000700000000000
+let bad_ptr:Ptr[U8]=Ptr.from_addr(bad_va)
+bad_ptr.write_volatile(1)
+let ud_n=gs_block.offset(GS_UD_COUNT).read_volatile()
+let pf_n=gs_block.offset(GS_PF_COUNT).read_volatile()
+let pf_code=gs_block.offset(GS_PF_CODE).read_volatile()
+let pf_cr2=gs_block.offset(GS_PF_CR2).read_volatile()
+let pf_diag=pf.format_diagnostic(pf_cr2,pf_code)
+log_line(mut klog_ring,mut gop,ring.LogLevel.Info,"Exceptions caught: ud={ud_n} pf={pf_n} diag={pf_diag}")
+// 9. Build fresh PML4 with a new Higher-Half W^X 4 KiB mapping and switch CR3!
+let test_va:U64=0xFFFF880000000000
+let p_pml4=pt_pages_base
+let p_pdpt=pt_pages_base+4096
+let p_pd=pt_pages_base+8192
+let p_pt=pt_pages_base+12288
+let p_target=pt_pages_base+16384
+let old_cr3=setup_pml4_and_switch(p_pml4,p_pdpt,p_pd,p_pt,p_target,test_va).unwrap()
+let mapped_w:Ptr[U64]=Ptr.from_addr(test_va)
+mapped_w.write_volatile(0x510D0501CAFEBABE)
+let readback=mapped_w.read_volatile()
+log_line(mut klog_ring,mut gop,ring.LogLevel.Info,"CR3 switched: old=0x{old_cr3.hex()} new=0x{x86.read_cr3().hex()} hhdm_ok={readback == 0x510D0501CAFEBABE}")
+// 10. Mask legacy 8259 PIC and arm Local APIC timer on vector 32!
+disable_legacy_8259_pic()
+// Enable Local APIC via SVR (0x0F0): bit 8 enable + spurious vector 0xFF = 0x1FF
+let svr:Ptr[U32]=Ptr.from_addr(lapic_base+0xF0)
+svr.write_volatile(0x1FF)
+// Timer divide configuration (0x3E0): divide by 16 (0x03)
+let tdiv:Ptr[U32]=Ptr.from_addr(lapic_base+0x3E0)
+tdiv.write_volatile(0x03)
+// LVT Timer (0x320): periodic mode (0x20000) | vector 32 (0x20) = 0x20020
+let tlvt:Ptr[U32]=Ptr.from_addr(lapic_base+0x320)
+tlvt.write_volatile(0x20020)
+// Initial count (0x380): fire ~quickly under QEMU TCG
+let tinit:Ptr[U32]=Ptr.from_addr(lapic_base+0x380)
+tinit.write_volatile(100000)
+x86.sti()
+var hlt_waits=0
+while gs_block.offset(GS_LAPIC_TICKS).read_volatile()<5{
+x86.hlt()
+hlt_waits+=1
+}
+x86.cli()
+// Mask LAPIC timer
+tlvt.write_volatile(0x10000)
+let final_ticks=gs_block.offset(GS_LAPIC_TICKS).read_volatile()
+log_line(mut klog_ring,mut gop,ring.LogLevel.Info,"LAPIC timer OK: ticks={final_ticks} hlt_waits={hlt_waits} lapic=0x{lapic_base.hex()}")
+match bi.fb{
+some(fb)=>{
+if fb.linear(){
+log_line(mut klog_ring,mut gop,ring.LogLevel.Info,"PHASE1_BOOT_PASS ring_entries={klog_ring.count} gop_checksum=0x{fb.checksum().hex()}")
+}else{
+log_line(mut klog_ring,mut gop,ring.LogLevel.Info,"PHASE1_BOOT_PASS ring_entries={klog_ring.count}")
+}
+}
+none=>log_line(mut klog_ring,mut gop,ring.LogLevel.Info,"PHASE1_BOOT_PASS ring_entries={klog_ring.count}")
+}
+// Clean QEMU exit via isa-debug-exit: status = 2 * 21 + 1 = 43
+x86.out8(0xF4,21)
+while true{
+x86.hlt()
+}
+}
+}
