@@ -1,9 +1,11 @@
-// SiqodOS Phase 2 Bare-Metal x86-64 Ring 3 Microkernel:
-// - Real PMM (`os/libs/mm`) from UEFI Memory Map
-// - Two isolated Ring 3 address spaces (Process 1 faults -> isolated; Process 2 runs syscalls -> PASS)
-// - TSS.RSP0 (Higher-Half Kernel Stack), `x86.enter_user` (`iretq` -> Ring 3),
-//   and `IA32_STAR`/`IA32_LSTAR`/`IA32_FMASK` (`syscall`/`sysretq`)
-// - Capability-gated syscalls (`SYS_WRITE`, `SYS_YIELD`, unauthorized `SYS_VMO_MAP` -> -13 EACCES, `SYS_EXIT`)
+// SiqodOS Phase 2 + Phase 3 Bare-Metal x86-64 Ring 3 Microkernel:
+// 1. Real PMM (`os/libs/mm`) from UEFI Memory Map + 4 isolated Ring 3 CR3s under PML4[1]
+// 2. Process 1 (faulting): Ring 3 write to Higher-Half -> #PF isolated (`PROC1_FAULT_ISOLATED`)
+// 3. Process 2 (runaway spinner): infinite Ring 3 loop preempted by hardware LAPIC Timer (`PREEMPT_LAPIC_OK`)
+// 4. Process 3 <-> Process 4: blocking/waking Ring 3 IPC ping-pong (`IPC_PINGPONG_OK`)
+// 5. Monotone capability delegation via IPC (`CAP_DELEGATE_AND_ATTENUATE_OK`)
+// 6. Process 4 as Ring 3 User-Mode VirtIO-blk Driver: PCI scan, capability-confined BAR0 I/O,
+//    real DMA Sector 0 read from QEMU `-drive` (`SIQODOS_VIRTIO_BLK_SECTOR0_OK`) -> `PHASE3_FULL_PASS`
 use std.uefi
 use std.x86
 use arch_x86.gdt
@@ -17,29 +19,39 @@ use kernel_core.syscall
 use user_bin.trampoline
 use user_bin.programs
 // Distinct isa-debug-exit codes (`qemu-exit: 2*v + 1`):
-const EXIT_PASS_PHASE2:U8=22
+const EXIT_PASS_PHASE3:U8=23
 const EXIT_FAIL_BOOT:U8=2
 const EXIT_FAIL_RING0_FAULT:U8=3
 const EXIT_FAIL_RING3_UNEXPECTED:U8=4
-const EXIT_FAIL_PROC2_EXIT:U8=5
-const EXIT_FAIL_ASSERT:U8=6
+const EXIT_FAIL_INVARIANT:U8=5
+const EXIT_FAIL_NO_VIRTIO:U8=6
+const EXIT_FAIL_DF:U8=7
+const EXIT_FAIL_UD:U8=8
 // Higher-Half Ring 0 virtual layout (supervisor-only, USER=0):
 const HHDM_GUARD_TEST_VA:U64=0xFFFF880000000000
 const KSTACK_BASE_VA:U64=0xFFFF880000101000
 const KSTACK_TOP_VA:U64=0xFFFF880000105000
 const LSTAR_VA:U64=0xFFFF880000120000
-// Per-CPU GS block layout (32 x U64 = 256 bytes):
-//   0..15  : kernel tracking counters & process state
-//   20..28 : offsets 0xA0..0xE0 used by `user_bin.trampoline`!
+// Per-CPU GS block layout (96 x U64 = 768 bytes):
+//   0..19  : kernel global state & counters
+//   20..28 : offsets 0xA0..0xE0 FIXED for `user_bin.trampoline`!
+//   32..39 : Process 3 PCB (cr3, rip, rsp, rflags, caps, blocked_chan)
+//   40..47 : Process 4 PCB (cr3, rip, rsp, rflags, caps, blocked_chan)
+//   48..55 : IPC Channel 0 (P3 -> P4: has_msg, word, cap_grant)
+//   56..63 : IPC Channel 1 (P4 -> P3: has_msg, word, cap_grant)
 const GS_CUR_PID:Int=0
-const GS_PROC2_CR3:Int=1
+const GS_LAPIC_BASE:Int=1
 const GS_PROC1_CRASHED:Int=2
 const GS_PROC1_CR2:Int=3
-const GS_PROC1_CODE:Int=4
-const GS_PROC2_CAPS:Int=5
-const GS_PROC2_WROTE:Int=6
-const GS_PROC2_YIELDS:Int=7
-const GS_PROC2_CAP_DENIED:Int=8
+const GS_PROC2_PREEMPTED:Int=4
+const GS_IPC_MSG_COUNT:Int=5
+const GS_CAP_DENIED_COUNT:Int=6
+const GS_CAP_DELEGATED:Int=7
+const GS_VIRTIO_BAR0:Int=8
+const GS_VIRTIO_DMA_PA:Int=9
+const GS_VIRTIO_READ_DONE:Int=10
+const GS_P1_CR3:Int=11
+const GS_P2_CR3:Int=12
 const GS_USER_RSP:Int=20
 const GS_KERN_RSP:Int=21
 const GS_SYS_RAX:Int=22
@@ -47,10 +59,28 @@ const GS_SYS_RDI:Int=23
 const GS_SYS_RSI:Int=24
 const GS_SYS_RDX:Int=25
 const GS_SYS_R10:Int=26
+const GS_SYS_RCX:Int=27
+const GS_SYS_R11:Int=28
+const PCB3_BASE:Int=32
+const PCB4_BASE:Int=40
+const PCB_CR3:Int=0
+const PCB_RIP:Int=1
+const PCB_RSP:Int=2
+const PCB_RFLAGS:Int=3
+const PCB_CAPS:Int=4
+const PCB_BLOCKED_CHAN:Int=5
+const CH0_BASE:Int=48
+const CH1_BASE:Int=56
+const CH_HAS_MSG:Int=0
+const CH_WORD:Int=1
+const CH_CAP_GRANT:Int=2
 const CAP_BIT_CONSOLE_WRITE:U64=1
 const CAP_BIT_VMO_MAP:U64=2
+const CAP_BIT_DEV_VIRTIO_BLK:U64=4
 const EACCES_U64:U64=0xFFFFFFFFFFFFFFF3
-// ---- Direct COM1 (!noalloc !nopanic) ----
+const EINVAL_U64:U64=0xFFFFFFFFFFFFFFEA
+const ENOSYS_U64:U64=0xFFFFFFFFFFFFFFDA
+// ---- Direct COM1 & Debug Exit (!noalloc !nopanic) ----
 fn qemu_exit(code:U8)!ring0!unsafe!noalloc!nopanic{
 unsafe{
 x86.out8(0xF4,code)
@@ -112,91 +142,121 @@ com1_put(69)
 com1_put(68)
 com1_put(10)
 }
-fn com1_tag_phase2_pass()!ring0!unsafe!noalloc!nopanic{
-// "PHASE2_RING3_PASS\n"
+fn com1_tag_preempt_ok()!ring0!unsafe!noalloc!nopanic{
+// "PREEMPT_LAPIC_OK\n"
+com1_put(80)
+com1_put(82)
+com1_put(69)
+com1_put(69)
+com1_put(77)
+com1_put(80)
+com1_put(84)
+com1_put(95)
+com1_put(76)
+com1_put(65)
+com1_put(80)
+com1_put(73)
+com1_put(67)
+com1_put(95)
+com1_put(79)
+com1_put(75)
+com1_put(10)
+}
+fn com1_tag_phase3_pass()!ring0!unsafe!noalloc!nopanic{
+// "PHASE3_FULL_PASS\n"
 com1_put(80)
 com1_put(72)
 com1_put(65)
 com1_put(83)
 com1_put(69)
-com1_put(50)
-com1_put(95)
-com1_put(82)
-com1_put(73)
-com1_put(78)
-com1_put(71)
 com1_put(51)
 com1_put(95)
+com1_put(70)
+com1_put(85)
+com1_put(76)
+com1_put(76)
+com1_put(95)
 com1_put(80)
 com1_put(65)
 com1_put(83)
 com1_put(83)
 com1_put(10)
 }
-fn com1_tag_cap_denied()!ring0!unsafe!noalloc!nopanic{
-// "CAP_DENIED_VMO_MAP\n"
-com1_put(67)
-com1_put(65)
-com1_put(80)
-com1_put(95)
-com1_put(68)
-com1_put(69)
-com1_put(78)
-com1_put(73)
-com1_put(69)
-com1_put(68)
-com1_put(95)
-com1_put(86)
-com1_put(77)
-com1_put(79)
-com1_put(95)
-com1_put(77)
-com1_put(65)
-com1_put(80)
-com1_put(10)
+fn pcb_base_for(pid:U64)->Int!noalloc!nopanic{
+if pid==3{PCB3_BASE}else{PCB4_BASE}
 }
-// ---- Ring 3 Fault & Syscall Handlers ----
-/// #PF handler: isolates crashing Ring 3 Process 1, switches CR3 to Process 2, and resumes Ring 3!
+fn ch_base_for(ch:U64)->Int!noalloc!nopanic{
+if ch==0{CH0_BASE}else{CH1_BASE}
+}
+// ---- Hardware Exception, LAPIC Timer Preemption & Syscall Handlers ----
+/// #PF handler: isolates crashing Ring 3 Process 1, arms LAPIC timer, and switches CR3 to Process 2 (spinner)!
 @interrupt(14)
-fn on_pf(f:Ptr[x86.InterruptFrame],code:U64)!ring0!unsafe!noalloc!nopanic{
+fn on_pf(f:Ptr[x86.InterruptFrame],_code:U64)!ring0!unsafe!noalloc!nopanic{
 unsafe{
 let from_ring3=(x86.frame_cs(f)&3)==3
 if not from_ring3{
 qemu_exit(EXIT_FAIL_RING0_FAULT)
 }
-// Ring 3 runs with GS_BASE=0 and KERNEL_GS_BASE=gs_block
 let gs:Ptr[U64]=Ptr.from_addr(x86.rdmsr(0xC0000102))
 let cur_pid=gs.offset(GS_CUR_PID).read_volatile()
 if cur_pid==1{
 gs.offset(GS_PROC1_CRASHED).write_volatile(1)
 gs.offset(GS_PROC1_CR2).write_volatile(x86.read_cr2())
-gs.offset(GS_PROC1_CODE).write_volatile(code)
 com1_tag_proc1_isolated()
-// Switch CR3 to Process 2's isolated address space and redirect iretq frame to Process 2!
-let p2_cr3=gs.offset(GS_PROC2_CR3).read_volatile()
+// Switch to Process 2 (infinite Ring 3 spinner) and arm LAPIC periodic timer to preempt it!
+let p2_cr3=gs.offset(GS_P2_CR3).read_volatile()
 gs.offset(GS_CUR_PID).write_volatile(2)
 x86.write_cr3(p2_cr3)
 x86.frame_set_rip(f,programs.USER_CODE_VA)
-// frame.rsp is at offset 24 bytes (slot 3 of InterruptFrame)
 let rsp_slot:Ptr[U64]=Ptr.from_addr(f.addr().wrap_add(24))
 rsp_slot.write(programs.USER_STACK_TOP_VA)
+let lapic=gs.offset(GS_LAPIC_BASE).read_volatile()
+let tlvt:Ptr[U32]=Ptr.from_addr(lapic.wrap_add(0x320))
+let tinit:Ptr[U32]=Ptr.from_addr(lapic.wrap_add(0x380))
+tlvt.write_volatile(0x20020)
+tinit.write_volatile(500000)
 return
 }
 qemu_exit(EXIT_FAIL_RING3_UNEXPECTED)
+}
+}
+/// LAPIC Timer IRQ (vector 32): preempts runaway Ring 3 Process 2 and switches CR3 to Process 3!
+@interrupt(32)
+fn on_lapic_timer(f:Ptr[x86.InterruptFrame])!ring0!unsafe!noalloc!nopanic{
+unsafe{
+let gs:Ptr[U64]=Ptr.from_addr(x86.rdmsr(0xC0000102))
+let lapic=gs.offset(GS_LAPIC_BASE).read_volatile()
+let eoi:Ptr[U32]=Ptr.from_addr(lapic.wrap_add(0xB0))
+eoi.write_volatile(0)
+let from_ring3=(x86.frame_cs(f)&3)==3
+let cur_pid=gs.offset(GS_CUR_PID).read_volatile()
+if from_ring3 and cur_pid==2{
+// Mask timer now that Ring 3 preemption is proven, switch CR3 to Process 3!
+let tlvt:Ptr[U32]=Ptr.from_addr(lapic.wrap_add(0x320))
+tlvt.write_volatile(0x10000)
+gs.offset(GS_PROC2_PREEMPTED).write_volatile(1)
+com1_tag_preempt_ok()
+let p3_cr3=gs.offset(PCB3_BASE.wrap_add(PCB_CR3)).read_volatile()
+gs.offset(GS_CUR_PID).write_volatile(3)
+x86.write_cr3(p3_cr3)
+x86.frame_set_rip(f,programs.USER_CODE_VA)
+let rsp_slot:Ptr[U64]=Ptr.from_addr(f.addr().wrap_add(24))
+rsp_slot.write(programs.USER_STACK_TOP_VA)
+}
 }
 }
 @interrupt(6)
 fn on_ud(f:Ptr[x86.InterruptFrame])!ring0!unsafe!noalloc!nopanic{
 unsafe{
 let _r=x86.frame_rip(f)
-qemu_exit(EXIT_FAIL_RING3_UNEXPECTED)
+qemu_exit(EXIT_FAIL_UD)
 }
 }
 @interrupt(8)
 fn on_df(f:Ptr[x86.InterruptFrame],_code:U64)!ring0!unsafe!noalloc!nopanic{
 unsafe{
 let _r=x86.frame_rip(f)
-qemu_exit(7)
+qemu_exit(EXIT_FAIL_DF)
 }
 }
 @interrupt(13)
@@ -210,20 +270,23 @@ qemu_exit(EXIT_FAIL_RING0_FAULT)
 @interrupt(128)
 fn on_syscall()!ring0!unsafe!noalloc!nopanic{
 unsafe{
-// LSTAR trampoline already executed `swapgs`, so IA32_GS_BASE holds gs_block
 let gs:Ptr[U64]=Ptr.from_addr(x86.rdmsr(0xC0000101))
+let cur_pid=gs.offset(GS_CUR_PID).read_volatile()
+let cur_pcb=pcb_base_for(cur_pid)
+let caps=gs.offset(cur_pcb.wrap_add(PCB_CAPS)).read_volatile()
 let num=gs.offset(GS_SYS_RAX).read_volatile()
 let a0=gs.offset(GS_SYS_RDI).read_volatile()
 let a1=gs.offset(GS_SYS_RSI).read_volatile()
-let caps=gs.offset(GS_PROC2_CAPS).read_volatile()
+let a2=gs.offset(GS_SYS_RDX).read_volatile()
+// 1. SYS_WRITE(buf_va, len)
 if num==syscall.SYS_WRITE{
-// Validate capability + canonical user range + length 1..=256
 if(caps&CAP_BIT_CONSOLE_WRITE)==0{
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
 gs.offset(GS_SYS_RAX).write_volatile(EACCES_U64)
 return
 }
 if a0==0 or a0>=0x0000800000000000 or a1==0 or a1>256{
-gs.offset(GS_SYS_RAX).write_volatile(0xFFFFFFFFFFFFFFEA)
+gs.offset(GS_SYS_RAX).write_volatile(EINVAL_U64)
 return
 }
 var i:U64=0
@@ -232,41 +295,202 @@ let bp:Ptr[U8]=Ptr.from_addr(a0.wrap_add(i))
 com1_put(bp.read_volatile())
 i=i.wrap_add(1)
 }
-gs.offset(GS_PROC2_WROTE).write_volatile(1)
 gs.offset(GS_SYS_RAX).write_volatile(a1)
 return
 }
+// 2. SYS_YIELD()
 if num==syscall.SYS_YIELD{
-gs.offset(GS_PROC2_YIELDS).write_volatile(gs.offset(GS_PROC2_YIELDS).read_volatile().wrap_add(1))
 gs.offset(GS_SYS_RAX).write_volatile(0)
 return
 }
+// 3. SYS_IPC_SEND(chan, word, cap_grant_mask)
+if num==syscall.SYS_IPC_SEND{
+if a0>1{
+gs.offset(GS_SYS_RAX).write_volatile(EINVAL_U64)
+return
+}
+// Monotone attenuation: sender can only grant a subset of its own capabilities!
+if(a2&~caps)!=0{
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+gs.offset(GS_SYS_RAX).write_volatile(EACCES_U64)
+return
+}
+if a2!=0{
+gs.offset(GS_CAP_DELEGATED).write_volatile(1)
+}
+let ch=ch_base_for(a0)
+gs.offset(ch.wrap_add(CH_WORD)).write_volatile(a1)
+gs.offset(ch.wrap_add(CH_CAP_GRANT)).write_volatile(a2)
+gs.offset(ch.wrap_add(CH_HAS_MSG)).write_volatile(1)
+gs.offset(GS_IPC_MSG_COUNT).write_volatile(gs.offset(GS_IPC_MSG_COUNT).read_volatile().wrap_add(1))
+if cur_pid==4 and a1==0x5555{
+gs.offset(GS_VIRTIO_READ_DONE).write_volatile(1)
+}
+gs.offset(GS_SYS_RAX).write_volatile(0)
+return
+}
+// 4. SYS_IPC_RECV(chan) — blocks and context-switches CR3 to peer when channel is empty!
+if num==syscall.SYS_IPC_RECV{
+if a0>1{
+gs.offset(GS_SYS_RAX).write_volatile(EINVAL_U64)
+return
+}
+let ch=ch_base_for(a0)
+if gs.offset(ch.wrap_add(CH_HAS_MSG)).read_volatile()!=0{
+let word=gs.offset(ch.wrap_add(CH_WORD)).read_volatile()
+let grant=gs.offset(ch.wrap_add(CH_CAP_GRANT)).read_volatile()
+gs.offset(ch.wrap_add(CH_HAS_MSG)).write_volatile(0)
+gs.offset(ch.wrap_add(CH_CAP_GRANT)).write_volatile(0)
+if grant!=0{
+gs.offset(cur_pcb.wrap_add(PCB_CAPS)).write_volatile(caps|grant)
+}
+gs.offset(GS_SYS_RAX).write_volatile(word)
+return
+}
+// Channel empty -> save current Ring 3 context and block on `a0 + 1`
+gs.offset(cur_pcb.wrap_add(PCB_RIP)).write_volatile(gs.offset(GS_SYS_RCX).read_volatile())
+gs.offset(cur_pcb.wrap_add(PCB_RFLAGS)).write_volatile(gs.offset(GS_SYS_R11).read_volatile())
+gs.offset(cur_pcb.wrap_add(PCB_RSP)).write_volatile(gs.offset(GS_USER_RSP).read_volatile())
+gs.offset(cur_pcb.wrap_add(PCB_BLOCKED_CHAN)).write_volatile(a0.wrap_add(1))
+// Switch to peer (3 <-> 4)
+let peer_pid:U64=if cur_pid==3{4}else{3}
+let peer_pcb=pcb_base_for(peer_pid)
+gs.offset(GS_CUR_PID).write_volatile(peer_pid)
+let peer_blk=gs.offset(peer_pcb.wrap_add(PCB_BLOCKED_CHAN)).read_volatile()
+var ret_rax:U64=0
+if peer_blk!=0{
+let pch=ch_base_for(peer_blk.wrap_sub(1))
+if gs.offset(pch.wrap_add(CH_HAS_MSG)).read_volatile()!=0{
+ret_rax=gs.offset(pch.wrap_add(CH_WORD)).read_volatile()
+let pgrant=gs.offset(pch.wrap_add(CH_CAP_GRANT)).read_volatile()
+gs.offset(pch.wrap_add(CH_HAS_MSG)).write_volatile(0)
+gs.offset(pch.wrap_add(CH_CAP_GRANT)).write_volatile(0)
+if pgrant!=0{
+let pcaps=gs.offset(peer_pcb.wrap_add(PCB_CAPS)).read_volatile()
+gs.offset(peer_pcb.wrap_add(PCB_CAPS)).write_volatile(pcaps|pgrant)
+}
+gs.offset(peer_pcb.wrap_add(PCB_BLOCKED_CHAN)).write_volatile(0)
+}
+}
+gs.offset(GS_SYS_RAX).write_volatile(ret_rax)
+gs.offset(GS_SYS_RCX).write_volatile(gs.offset(peer_pcb.wrap_add(PCB_RIP)).read_volatile())
+gs.offset(GS_SYS_R11).write_volatile(gs.offset(peer_pcb.wrap_add(PCB_RFLAGS)).read_volatile())
+gs.offset(GS_USER_RSP).write_volatile(gs.offset(peer_pcb.wrap_add(PCB_RSP)).read_volatile())
+x86.write_cr3(gs.offset(peer_pcb.wrap_add(PCB_CR3)).read_volatile())
+return
+}
+// 5. SYS_VMO_MAP (requires CAP_BIT_VMO_MAP)
 if num==syscall.SYS_VMO_MAP{
 if(caps&CAP_BIT_VMO_MAP)==0{
-gs.offset(GS_PROC2_CAP_DENIED).write_volatile(gs.offset(GS_PROC2_CAP_DENIED).read_volatile().wrap_add(1))
-com1_tag_cap_denied()
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
 gs.offset(GS_SYS_RAX).write_volatile(EACCES_U64)
 return
 }
 gs.offset(GS_SYS_RAX).write_volatile(0)
 return
 }
+// 6. SYS_PCI_READ(config_addr) — requires CAP_BIT_DEV_VIRTIO_BLK
+if num==syscall.SYS_PCI_READ{
+if(caps&CAP_BIT_DEV_VIRTIO_BLK)==0{
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+gs.offset(GS_SYS_RAX).write_volatile(EACCES_U64)
+return
+}
+let p32_in:Ptr[U32]=Ptr.from_addr(gs.offset(GS_SYS_RDI).addr())
+let addr32:U32=p32_in.read_volatile()&0xFFFFFFFC
+x86.out32(0xCF8,addr32)
+gs.offset(GS_SYS_RAX).write_volatile(0)
+let p32_out:Ptr[U32]=Ptr.from_addr(gs.offset(GS_SYS_RAX).addr())
+p32_out.write_volatile(x86.in32(0xCFC))
+return
+}
+// 7. SYS_DEV_IO((op<<16)|port, val) — capability-confined strictly to VirtIO-blk BAR0..BAR0+0x3F!
+if num==syscall.SYS_DEV_IO{
+if(caps&CAP_BIT_DEV_VIRTIO_BLK)==0{
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+gs.offset(GS_SYS_RAX).write_volatile(EACCES_U64)
+return
+}
+let op=(a0>>16)&0xFF
+let port_u64=a0&0xFFFF
+let bar0=gs.offset(GS_VIRTIO_BAR0).read_volatile()
+if bar0==0 or port_u64<bar0 or port_u64>=bar0.wrap_add(64){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+gs.offset(GS_SYS_RAX).write_volatile(EACCES_U64)
+return
+}
+let p16_in:Ptr[U16]=Ptr.from_addr(gs.offset(GS_SYS_RDI).addr())
+let port:U16=p16_in.read_volatile()
+if op==0{
+gs.offset(GS_SYS_RAX).write_volatile(0)
+let o8:Ptr[U8]=Ptr.from_addr(gs.offset(GS_SYS_RAX).addr())
+o8.write_volatile(x86.in8(port))
+return
+}
+if op==1{
+let v8:Ptr[U8]=Ptr.from_addr(gs.offset(GS_SYS_RSI).addr())
+x86.out8(port,v8.read_volatile())
+gs.offset(GS_SYS_RAX).write_volatile(0)
+return
+}
+if op==2{
+gs.offset(GS_SYS_RAX).write_volatile(0)
+let o16:Ptr[U16]=Ptr.from_addr(gs.offset(GS_SYS_RAX).addr())
+o16.write_volatile(x86.in16(port))
+return
+}
+if op==3{
+let v16:Ptr[U16]=Ptr.from_addr(gs.offset(GS_SYS_RSI).addr())
+x86.out16(port,v16.read_volatile())
+gs.offset(GS_SYS_RAX).write_volatile(0)
+return
+}
+if op==4{
+gs.offset(GS_SYS_RAX).write_volatile(0)
+let o32:Ptr[U32]=Ptr.from_addr(gs.offset(GS_SYS_RAX).addr())
+o32.write_volatile(x86.in32(port))
+return
+}
+if op==5{
+let v32:Ptr[U32]=Ptr.from_addr(gs.offset(GS_SYS_RSI).addr())
+x86.out32(port,v32.read_volatile())
+gs.offset(GS_SYS_RAX).write_volatile(0)
+return
+}
+gs.offset(GS_SYS_RAX).write_volatile(EINVAL_U64)
+return
+}
+// 8. SYS_DMA_INFO() — requires CAP_BIT_DEV_VIRTIO_BLK, returns physical address of P4's 16 KiB DMA buffer
+if num==syscall.SYS_DMA_INFO{
+if(caps&CAP_BIT_DEV_VIRTIO_BLK)==0{
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+gs.offset(GS_SYS_RAX).write_volatile(EACCES_U64)
+return
+}
+gs.offset(GS_SYS_RAX).write_volatile(gs.offset(GS_VIRTIO_DMA_PA).read_volatile())
+return
+}
+// 9. SYS_EXIT(code)
 if num==syscall.SYS_EXIT{
-let p1_ok=gs.offset(GS_PROC1_CRASHED).read_volatile()==1
-let p1_cr2_ok=gs.offset(GS_PROC1_CR2).read_volatile()==HHDM_GUARD_TEST_VA
-let p2_w=gs.offset(GS_PROC2_WROTE).read_volatile()==1
-let p2_y=gs.offset(GS_PROC2_YIELDS).read_volatile()==1
-let p2_d=gs.offset(GS_PROC2_CAP_DENIED).read_volatile()==1
-if p1_ok and p1_cr2_ok and p2_w and p2_y and p2_d and a0==0{
-com1_tag_phase2_pass()
-qemu_exit(EXIT_PASS_PHASE2)
+if a0!=0{
+let code_p:Ptr[U8]=Ptr.from_addr(gs.offset(GS_SYS_RDI).addr())
+qemu_exit(code_p.read_volatile())
 }
-qemu_exit(EXIT_FAIL_PROC2_EXIT)
+let p1_ok=gs.offset(GS_PROC1_CRASHED).read_volatile()==1 and gs.offset(GS_PROC1_CR2).read_volatile()==HHDM_GUARD_TEST_VA
+let p2_ok=gs.offset(GS_PROC2_PREEMPTED).read_volatile()==1
+let ipc_ok=gs.offset(GS_IPC_MSG_COUNT).read_volatile()>=6
+let cap_ok=gs.offset(GS_CAP_DENIED_COUNT).read_volatile()>=3 and gs.offset(GS_CAP_DELEGATED).read_volatile()==1
+let blk_ok=gs.offset(GS_VIRTIO_READ_DONE).read_volatile()==1
+if p1_ok and p2_ok and ipc_ok and cap_ok and blk_ok{
+com1_tag_phase3_pass()
+qemu_exit(EXIT_PASS_PHASE3)
 }
-gs.offset(GS_SYS_RAX).write_volatile(0xFFFFFFFFFFFFFFDA)
+qemu_exit(EXIT_FAIL_INVARIANT)
+}
+gs.offset(GS_SYS_RAX).write_volatile(ENOSYS_U64)
 }
 }
-// ---- Page Table & PMM Setup Helpers ----
+// ---- Page Table, PMM & PCI Helpers ----
 fn zero_page(phys:U64)!unsafe{
 unsafe{
 let p:Ptr[U64]=Ptr.from_addr(phys)
@@ -308,11 +532,9 @@ i+=1
 }
 }
 }
-/// Build an isolated Ring 3 PML4 for one user process:
-/// - Keeps firmware's `PML4[0]` 100% untouched (supervisor-only identity map for kernel code/data).
-/// - Shares the Ring 0 Higher-Half tables (KSTACK, LSTAR trampoline, HHDM_GUARD_TEST_VA — all USER=0!).
-/// - Maps ONLY this process's Ring 3 RX code, RW+NX data, and RW+NX stack under `PML4[1]` (`0x80_0040_0000+`).
-fn build_process_pml4(mut pm:buddy.BuddyPmm,base_pml4:U64,hhdm_pdpt:U64,code_bytes:List[U8],data_msg:Str)->Res[U64,Str]!unsafe{
+/// Build an isolated Ring 3 PML4 under `PML4[1]` (leaving firmware `PML4[0]` untouched).
+/// When `dma_pa != 0`, maps 4 contiguous DMA pages (16 KiB) at `USER_DMA_VA` (RW+NX, USER).
+fn build_process_pml4(mut pm:buddy.BuddyPmm,base_pml4:U64,hhdm_pdpt:U64,code_bytes:List[U8],data_msg:Str,dma_pa:U64)->Res[U64,Str]!unsafe{
 unsafe{
 let proc_pml4=buddy.alloc(mut pm,0)?
 let proc_pdpt_u=buddy.alloc(mut pm,0)?
@@ -329,12 +551,10 @@ zero_page(data_frame)
 zero_page(stack_frame)
 write_bytes_at(code_frame,code_bytes)
 write_str_at(data_frame,data_msg)
-// Copy base firmware PML4 verbatim (PML4[0] untouched!) and attach shared Higher-Half kernel PDPT (USER=0).
 copy_page(proc_pml4,base_pml4)
 let pml4_ptr:Ptr[U64]=Ptr.from_addr(proc_pml4)
 let hi_i4=pml4.pml4_idx(HHDM_GUARD_TEST_VA)
 pml4_ptr.offset(hi_i4).write(hhdm_pdpt|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE)
-// Attach disjoint Ring 3 user hierarchy at PML4[1] -> PDPT[0] -> PD[2] -> PT[1,2,8].
 let u_i4=pml4.pml4_idx(programs.USER_CODE_VA)
 let u_i3=pml4.pdpt_idx(programs.USER_CODE_VA)
 let u_i2=pml4.pd_idx(programs.USER_CODE_VA)
@@ -343,11 +563,19 @@ let pdpt_ptr:Ptr[U64]=Ptr.from_addr(proc_pdpt_u)
 pdpt_ptr.offset(u_i3).write(proc_pd_u|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
 let pd_ptr:Ptr[U64]=Ptr.from_addr(proc_pd_u)
 pd_ptr.offset(u_i2).write(proc_pt_u|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
-// Map User Code (RX), User Data (RW+NX), User Stack (RW+NX) with W^X enforced via `arch_x86.pml4`!
 let pt_ptr:Ptr[U64]=Ptr.from_addr(proc_pt_u)
 pt_ptr.offset(pml4.pt_idx(programs.USER_CODE_VA)).write(pml4.make_leaf_entry(code_frame,pml4.user_rx(),false)?)
 pt_ptr.offset(pml4.pt_idx(programs.USER_DATA_VA)).write(pml4.make_leaf_entry(data_frame,pml4.user_rw(),false)?)
 pt_ptr.offset(pml4.pt_idx(programs.USER_STACK_BASE_VA)).write(pml4.make_leaf_entry(stack_frame,pml4.user_rw(),false)?)
+if dma_pa!=0{
+var dp:U64=0
+while dp<4{
+let va=programs.USER_DMA_VA+dp*4096
+let pa=dma_pa+dp*4096
+pt_ptr.offset(pml4.pt_idx(va)).write(pml4.make_leaf_entry(pa,pml4.user_rw(),false)?)
+dp+=1
+}
+}
 ok(proc_pml4)
 }
 }
@@ -363,11 +591,43 @@ mask=mask|CAP_BIT_CONSOLE_WRITE
 }
 }
 Vmo(_)=>mask=mask|CAP_BIT_VMO_MAP
-FsRead(_)|Net(_)|Secret(_)|Device(_)|Channel(_)|UntrustedInput=>{}
+Device(d)=>{
+if d==0x1001{
+mask=mask|CAP_BIT_DEV_VIRTIO_BLK
+}
+}
+FsRead(_)|Net(_)|Secret(_)|Channel(_)|UntrustedInput=>{}
 }
 }
 }
 mask
+}
+/// Discover VirtIO-blk legacy PCI device (`0x1AF4:0x1001`) on Bus 0 to establish BAR0 I/O confinement
+/// and enable PCI I/O + Bus Master bits so Ring 3 driver DMA succeeds.
+fn discover_virtio_blk_bar0()->U64!ring0!unsafe{
+unsafe{
+var dev:U32=0
+while dev<32{
+let id_addr:U32=0x80000000|(dev<<11)
+x86.out32(0xCF8,id_addr)
+let id_word=x86.in32(0xCFC)
+if id_word==0x10011AF4{
+// Enable I/O Space (bit 0) + Bus Master (bit 2) in PCI Command register (0x04)
+let cmd_addr:U32=0x80000004|(dev<<11)
+x86.out32(0xCF8,cmd_addr)
+let cmd=x86.in32(0xCFC)
+x86.out32(0xCF8,cmd_addr)
+x86.out32(0xCFC,cmd|0x00000005)
+// Read BAR0 (0x10)
+let bar0_addr:U32=0x80000010|(dev<<11)
+x86.out32(0xCF8,bar0_addr)
+let bar0_raw=x86.in32(0xCFC)
+return(bar0_raw&0xFFFC).to[U64]()
+}
+dev+=1
+}
+0
+}
 }
 @arena(0)
 pub fn main()!ring0!unsafe{
@@ -380,7 +640,7 @@ return
 }
 }
 com1_init()
-com1_println("[1 INFO] SiqodOS Phase 2 kernel up (Ring 3 + Syscall + CSpace)")
+com1_println("[1 INFO] SiqodOS Phase 3 kernel up (Preemption + IPC + Cap Delegation + VirtIO-blk)")
 // 1. Initialize real PMM from UEFI Memory Map.
 let descs=uefi_mem.parse_memory_map(bi.map_bytes,bi.desc_size).unwrap()
 let usable=uefi_mem.usable_regions(descs)
@@ -393,8 +653,20 @@ best_pages=r.pages
 }
 }
 var pm=buddy.new_buddy(best_base,11).unwrap()
-com1_println("[2 INFO] PMM ready: base=0x{pm.base_phys.hex()} pages={pm.total_pages}")
-// 2. Build shared Ring 0 Higher-Half PDPT/PD/PT (KSTACK + LSTAR trampoline + HHDM guard test page, all USER=0).
+// 2. Discover VirtIO-blk PCI BAR0 (for capability-scoped I/O port confinement) & allocate 16 KiB DMA buffer.
+let virtio_bar0=discover_virtio_blk_bar0()
+if virtio_bar0==0{
+com1_println("[ERR] VirtIO-blk PCI device (0x1AF4:0x1001) not found!")
+qemu_exit(EXIT_FAIL_NO_VIRTIO)
+}
+let dma_pa=buddy.alloc(mut pm,2).unwrap()
+var zi:U64=0
+while zi<4{
+zero_page(dma_pa+zi*4096)
+zi+=1
+}
+com1_println("[2 INFO] PMM + VirtIO-blk ready: bar0=0x{virtio_bar0.hex()} dma_pa=0x{dma_pa.hex()}")
+// 3. Build shared Ring 0 Higher-Half PDPT/PD/PT (KSTACK + LSTAR trampoline + HHDM guard test page).
 let hhdm_pdpt=buddy.alloc(mut pm,0).unwrap()
 let hhdm_pd=buddy.alloc(mut pm,0).unwrap()
 let hhdm_pt=buddy.alloc(mut pm,0).unwrap()
@@ -421,15 +693,20 @@ let va=KSTACK_BASE_VA+si.to[U64]()*4096
 pt_p.offset(pml4.pt_idx(va)).write(pml4.make_leaf_entry(sf,pml4.kernel_rw(),false).unwrap())
 si+=1
 }
-// 3. Build separate Ring 3 PML4s for Process 1 (faulting) and Process 2 (good syscalls).
+// 4. Build 4 isolated Ring 3 CR3 address spaces under PML4[1].
 let old_cr3=x86.read_cr3()&pml4.ADDR_MASK
-let proc1_cr3=build_process_pml4(mut pm,old_cr3,hhdm_pdpt,programs.build_proc1_fault_bin(),"").unwrap()
-let proc2_cr3=build_process_pml4(mut pm,old_cr3,hhdm_pdpt,programs.build_proc2_good_bin(),programs.proc2_message()).unwrap()
-// 4. Lower Process 2's effect manifest into CSpace via `os/libs/cap` (`FsWrite("/dev/console")` only!).
-let proc2_cspace=policy.lower_effects([policy.EffectSpec.FsWrite("/dev/console")],false).unwrap()
-let proc2_caps_mask=cspace_to_mask(proc2_cspace)
-com1_println("[3 INFO] Two Ring 3 CR3s built: p1=0x{proc1_cr3.hex()} p2=0x{proc2_cr3.hex()} p2_caps=0x{proc2_caps_mask.hex()}")
-// 5. Load GDT + 104-byte TSS (`RSP0 = KSTACK_TOP_VA`).
+let p1_cr3=build_process_pml4(mut pm,old_cr3,hhdm_pdpt,programs.build_proc1_fault_bin(),"",0).unwrap()
+let p2_cr3=build_process_pml4(mut pm,old_cr3,hhdm_pdpt,programs.build_proc2_spinner_bin(),"",0).unwrap()
+let p3_cr3=build_process_pml4(mut pm,old_cr3,hhdm_pdpt,programs.build_proc3_ping_bin(),programs.proc3_message(),0).unwrap()
+let p4_cr3=build_process_pml4(mut pm,old_cr3,hhdm_pdpt,programs.build_proc4_driver_bin(),programs.proc4_message(),dma_pa).unwrap()
+// 5. Lower Process 3 & Process 4 capabilities via `os/libs/cap`:
+//    P3 starts with ConsoleWrite | VmoMap | DevVirtioBlk (0x7); P4 starts with ConsoleWrite (0x1) only!
+let p3_cs=policy.lower_effects([policy.EffectSpec.FsWrite("/dev/console"),policy.EffectSpec.Device(0x1001)],false).unwrap()
+let p3_caps=cspace_to_mask(p3_cs)|CAP_BIT_VMO_MAP
+let p4_cs=policy.lower_effects([policy.EffectSpec.FsWrite("/dev/console")],false).unwrap()
+let p4_caps=cspace_to_mask(p4_cs)
+com1_println("[3 INFO] 4 Ring 3 CR3s built (p3_caps=0x{p3_caps.hex()} p4_caps=0x{p4_caps.hex()})")
+// 6. Load GDT + 104-byte TSS (`RSP0 = KSTACK_TOP_VA`).
 let gdt_tss_page=buddy.alloc(mut pm,0).unwrap()
 zero_page(gdt_tss_page)
 let gdt_addr=gdt_tss_page
@@ -444,20 +721,36 @@ x86.load_ds(0x10)
 x86.load_es(0x10)
 x86.load_ss(0x10)
 x86.ltr(0x28)
-// 6. Initialize per-CPU GS block (set KERNEL_GS_BASE=gs_block, GS_BASE=0 for Ring 3 swapgs!).
-let gs_block:Ptr[U64]=Ptr.alloc(32)
+// 7. Initialize per-CPU GS block (96 x U64) & PCBs for P3 and P4.
+let lapic_base=x86.rdmsr(0x1B)&0xFFFFFFFFFFFFF000
+let gs_block:Ptr[U64]=Ptr.alloc(96)
 var z=0
-while z<32{
+while z<96{
 gs_block.offset(z).write(0)
 z+=1
 }
 gs_block.offset(GS_CUR_PID).write(1)
-gs_block.offset(GS_PROC2_CR3).write(proc2_cr3)
-gs_block.offset(GS_PROC2_CAPS).write(proc2_caps_mask)
+gs_block.offset(GS_LAPIC_BASE).write(lapic_base)
+gs_block.offset(GS_VIRTIO_BAR0).write(virtio_bar0)
+gs_block.offset(GS_VIRTIO_DMA_PA).write(dma_pa)
+gs_block.offset(GS_P1_CR3).write(p1_cr3)
+gs_block.offset(GS_P2_CR3).write(p2_cr3)
 gs_block.offset(GS_KERN_RSP).write(KSTACK_TOP_VA-256)
+// PCB3
+gs_block.offset(PCB3_BASE+PCB_CR3).write(p3_cr3)
+gs_block.offset(PCB3_BASE+PCB_RIP).write(programs.USER_CODE_VA)
+gs_block.offset(PCB3_BASE+PCB_RSP).write(programs.USER_STACK_TOP_VA)
+gs_block.offset(PCB3_BASE+PCB_RFLAGS).write(user_frame.RFLAGS_USER_DEFAULT)
+gs_block.offset(PCB3_BASE+PCB_CAPS).write(p3_caps)
+// PCB4
+gs_block.offset(PCB4_BASE+PCB_CR3).write(p4_cr3)
+gs_block.offset(PCB4_BASE+PCB_RIP).write(programs.USER_CODE_VA)
+gs_block.offset(PCB4_BASE+PCB_RSP).write(programs.USER_STACK_TOP_VA)
+gs_block.offset(PCB4_BASE+PCB_RFLAGS).write(user_frame.RFLAGS_USER_DEFAULT)
+gs_block.offset(PCB4_BASE+PCB_CAPS).write(p4_caps)
 x86.wrmsr(0xC0000101,0)
 x86.wrmsr(0xC0000102,gs_block.addr())
-// 7. Mask legacy 8259 PIC so no spurious IRQ fires when Ring 3 runs with IF=1, and install IDT.
+// 8. Mask legacy 8259 PIC, initialize LAPIC (SVR=0x1FF, Div=16, Timer masked until P2), install IDT.
 x86.out8(0x20,0x11)
 x86.out8(0xA0,0x11)
 x86.out8(0x21,0x20)
@@ -468,24 +761,29 @@ x86.out8(0x21,0x01)
 x86.out8(0xA1,0x01)
 x86.out8(0x21,0xFF)
 x86.out8(0xA1,0xFF)
+let svr:Ptr[U32]=Ptr.from_addr(lapic_base+0xF0)
+svr.write_volatile(0x1FF)
+let tdiv:Ptr[U32]=Ptr.from_addr(lapic_base+0x3E0)
+tdiv.write_volatile(0x03)
+let tlvt:Ptr[U32]=Ptr.from_addr(lapic_base+0x320)
+tlvt.write_volatile(0x10000)
 let idt=x86.Idt.new()
 idt.set(6,x86.handler_addr(on_ud),0x08,0,x86.GATE_INTERRUPT,0)
 idt.set(8,x86.handler_addr(on_df),0x08,1,x86.GATE_INTERRUPT,0)
 idt.set(13,x86.handler_addr(on_gp),0x08,0,x86.GATE_INTERRUPT,0)
 idt.set(14,x86.handler_addr(on_pf),0x08,0,x86.GATE_INTERRUPT,0)
+idt.set(32,x86.handler_addr(on_lapic_timer),0x08,0,x86.GATE_INTERRUPT,0)
 idt.set(128,x86.handler_addr(on_syscall),0x08,0,x86.GATE_INTERRUPT,0)
 idt.load()
-// 8. Configure syscall/sysretq MSRs (IA32_EFER.SCE, IA32_STAR, IA32_LSTAR, IA32_FMASK).
+// 9. Arm syscall/sysretq MSRs and enter Ring 3 Process 1!
 let efer=x86.rdmsr(user_frame.MSR_EFER)
 x86.wrmsr(user_frame.MSR_EFER,efer|user_frame.EFER_SCE)
 x86.wrmsr(user_frame.MSR_STAR,user_frame.encode_star_msr())
 x86.wrmsr(user_frame.MSR_LSTAR,LSTAR_VA)
 x86.wrmsr(user_frame.MSR_FMASK,user_frame.default_sfmask())
-let cr4=x86.read_cr4()
-com1_println("[4 INFO] STAR/LSTAR/FMASK armed (efer=0x{efer.hex()} cr4=0x{cr4.hex()}); entering Ring 3 Process 1...")
-// 9. Switch to Process 1's CR3 and drop into Ring 3 via `x86.enter_user` (validated `IretqFrame`)!
+com1_println("[4 INFO] Entering Ring 3 (P1 fault -> P2 LAPIC preempt -> P3<->P4 IPC + Cap + VirtIO-blk)...")
 let uf=user_frame.make_user_iretq_frame(programs.USER_CODE_VA,programs.USER_STACK_TOP_VA).unwrap()
-x86.write_cr3(proc1_cr3)
+x86.write_cr3(p1_cr3)
 x86.enter_user(uf.rip,uf.rsp,uf.rflags,uf.cs,uf.ss)
 }
 }

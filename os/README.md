@@ -3,10 +3,10 @@
 SiqodOS is a bare-metal x86-64 UEFI capability microkernel written in 100% Siqod.
 
 ## Active Scope
-Phases 0–2 are active:
-- Pure, host-testable kernel core libraries under `libs/` (`arch_x86`, `boot_parse`, `mm`, `cap`, `ipc`, `hw_model`, `kernel_core`, `klog`, `proc_vm`, `user_bin`).
+Phases 0–3 are active:
+- Pure, host-testable kernel core libraries under `libs/` (`arch_x86`, `boot_parse`, `cap`, `fs`, `hw_model`, `ipc`, `kernel_core`, `klog`, `mm`, `proc_vm`, `user_bin`).
 - Phase 1 bare-metal UEFI x86-64 kernel under `boot/` (`siqodos_boot`, `--target uefi-x86_64`, verified live in QEMU+OVMF).
-- Phase 2 bare-metal Ring 3 microkernel under `kernel/` (`siqodos_kernel`, `--target uefi-x86_64`: `TSS.RSP0`, `x86.enter_user`, `syscall`/`sysretq`, two-process fault isolation, `CSpace` capability enforcement, verified live in QEMU+OVMF).
+- Phase 2 + Phase 3 bare-metal Ring 3 microkernel under `kernel/` (`siqodos_kernel`, `--target uefi-x86_64`: `TSS.RSP0`, `x86.enter_user`, `syscall`/`sysretq`, fault isolation, LAPIC timer preemption, blocking/waking Ring 3 IPC ping-pong, monotone capability delegation, and user-mode VirtIO-blk driver reading Sector 0 from QEMU `-drive`).
 - Built-in local LLM runtime and AI-first intent shell (Phases 4–5) are deferred until the language and kernel core mature.
 
 ## Documentation
