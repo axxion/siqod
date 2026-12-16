@@ -21,15 +21,15 @@ print("total: {total}")
 ```
 
 - No semicolons; braces make blocks. `siq fmt` layout: no indentation, no blank lines.
-- `let` binds (a new `let` shadows; a changed one becomes a `var`), `var` can be reassigned.
+- `let` binds (a new `let` shadows; a changed one is a `var`), `var` can be reassigned.
 - In scope: `args()`, `arg(i)` (`""` if none), `print(x)`, `min(a,b)`, `max`, `abs(n)`, `gcd`, `pow(n,e)`. Only these modules need no `use`: `fs env time math json task net http regex csv date cli log url base64 hash compress crypto tls png template`; any other needs `use std.NAME` (`use std.sqlite`). `fs.read_text(p)`, `json.parse(s)`, `json.decode[T](s)`, `date.parse(s)` give a `Res`; `fs.exists(p)`, `json.print(v)`, `json.encode(x)`, `d.iso()`.
 - Reserved: the syntax words here and `const type trait as own requires ensures invariant comptime unsafe extern defer with dyn Self true false`.
 - Types: `Int` (64-bit), `Float`, `Bool`, `Char`, `Str`, `List[T]`, `Map[K,V]`, `Set[T]` (ordered: keys need `Ord`), `Opt[T]` (`some(x)`, `none`), `Res[T,E]` (`ok(x)`, `err(e)`), tuples `(A,B)`, unit `()`.
 - No implicit conversions: `n.to[Float]()`, `2.0` not `2`. `"n={n}"` interpolates (not `"n="+n`); `\{` is a brace. `**` is the power; bit ops `& | ^ << >> ~`; `a+b` joins two `Str` or lists; logic is `and or not`.
 - Overflow, division by zero, bad indexes panic; `-7%3` is `-1`. `var xs=[]`, `Map.new()` take types from use. `xs[i][j]=v`, `xs[i].push(x)` change `xs`; `let b=a` copies.
 - A block's last expression is its value. `for x in xs`, `for i in 0..n` (`0..=n` inclusive), `while`, `loop`, `break`, `continue`, `return`.
-- Tuples: `(a,b)=(b,a+b)`, `for (i,x) in xs.enumerate()`; `|k,v|` or `|(k,v)|` takes a pair apart. Slices `s[a..b]`.
-- Closures `|x| x+1`; `_` makes one: `xs.map(_*2)`, `xs.fold(0,_+_)`. `sort_by`, `min_by`, `max_by` take a key `|x| x.age` or a comparator `|a,b| a.age-b.age`. As statements `xs.sort()`, `xs.sort_by(f)`, `xs.reverse()` change `xs`; copies are `sorted() sorted_by(f) reversed()`.
+- Tuples: `(a,b)=(b,a+b)`, `for (i,x) in xs.enumerate()`; `|k,v|` or `|(k,v)|` splits a pair. Slices `s[a..b]`.
+- Closures `|x| x+1`; `_` in an argument makes one: `xs.map(_*2)`, `xs.fold(0,_+_)`. `sort_by`, `min_by`, `max_by` take a key `|x| x.age` or a comparator `|a,b| a.age-b.age`. As statements `xs.sort()`, `xs.sort_by(f)`, `xs.reverse()` change `xs`; copies are `sorted() sorted_by(f) reversed()`.
 - `mut p:T` parameters change the caller's `var`: `f(mut x)`; a closure's too: `|mut v| v.push(1)`, type `|mut T|->R`.
 
 ```siqod
@@ -55,8 +55,8 @@ area(Shape.Rect{w:p.x,h:2})
 }
 ```
 
-- `match` covers every case (`_` is the rest; guard `x if x>0=>`). `?` returns early on `none`/`err` (a `Str` error takes any error's text). `impl Point{ fn len(self)->Int{..} }`: methods. An enum may name itself: `Node(T,Int,T)`.
-- A `pub` function lists all its effects after the return type: `fn f()->Str!fs` (`!stdio !fs !net !env !time !async`; `!io` is the first six; `!panic` is inferred).
+- `match` covers every case (`_` the rest; guard `x if x>0=>`). `?` returns early on `none`/`err` (a `Str` error takes any error's text). `impl Point{ fn len(self)->Int{..} }`: methods. An enum may name itself: `Node(T,Int,T)`.
+- A `pub` function lists all its effects after the return type: `fn f()->Str!fs` (`!stdio !fs !net !env !time !async`; `!io` is the first six; `!panic` inferred).
 - `test"name"{ assert f(1)==2 }` (`siq test f.sq`).
 
 Library (more: `siq api std.x`, `siq topic collections|text`); methods keep `()`, the lists omit it:

@@ -1375,7 +1375,7 @@ fn ctx_takes_a_library_module_and_a_symbol_of_it() {
 
 // `pub(pkg)` reaches the modules of its own package and no other package (9.608): every kind of item, a method, a trait and its
 // implementations, an alias that re-exports, and a package that reaches another through a dependency of its own.
-const PKG_LIB: &str = "use pkg.extra\n\npub struct S {\n    pub n: Int\n}\n\npub(pkg) struct PS {\n    pub n: Int\n}\n\npub(pkg) enum PE {\n    A\n    B\n}\n\npub(pkg) const K: Int = 5\n\npub(pkg) type PA = Int\n\npub(pkg) trait PT {\n    fn go(self) -> Int\n}\n\nimpl PT for S {\n    fn go(self) -> Int {\n        7\n    }\n}\n\npub(pkg) fn internal() -> Int {\n    10\n}\n\nimpl S {\n    pub fn new() -> S {\n        S { n: 1 }\n    }\n\n    pub(pkg) fn pk(self) -> Int {\n        2\n    }\n\n    pub fn open(self) -> Int {\n        self.n\n    }\n}\n\npub type Open = PS\n\npub fn mk() -> Open {\n    PS { n: 3 }\n}\n\npub fn total() -> Int {\n    let s = S.new()\n    let a: PA = K\n    let e = match PE.B {\n        A => 0\n        B => 1\n    }\n    s.pk() + s.go() + internal() + a + e + extra.helper() + extra.Pack { v: 1 }.get()\n}\n";
+const PKG_LIB: &str = "use pkg.extra\n\npub struct S {\n    pub n: Int\n}\n\npub(pkg) struct PS {\n    pub n: Int\n}\n\npub(pkg) enum PE {\n    A\n    B\n}\n\npub(pkg) const K: Int = 5\n\npub(pkg) type PA = Int\n\npub(pkg) trait PT {\n    fn go(self) -> Int\n}\n\nimpl PT for S {\n    fn go(self) -> Int {\n        7\n    }\n}\n\npub(pkg) fn internal() -> Int {\n    10\n}\n\nimpl S {\n    pub fn new() -> S {\n        S { n: 1 }\n    }\n\n    pub(pkg) fn pk(self) -> Int {\n        2\n    }\n\n    pub(pkg) fn make() -> S {\n        S { n: 9 }\n    }\n\n    fn hid(self) -> Int {\n        3\n    }\n\n    pub fn open(self) -> Int {\n        self.n\n    }\n}\n\npub type Open = PS\n\npub fn mk() -> Open {\n    PS { n: 3 }\n}\n\npub fn total() -> Int {\n    let s = S.new()\n    let a: PA = K\n    let e = match PE.B {\n        A => 0\n        B => 1\n    }\n    s.pk() + s.go() + s.hid() + S.make().n - 9 + internal() + a + e + extra.helper() + extra.Pack { v: 1 }.get()\n}\n";
 const PKG_EXTRA: &str = "pub(pkg) fn helper() -> Int {\n    4\n}\n\npub(pkg) struct Pack {\n    pub v: Int\n}\n\nimpl Pack {\n    pub(pkg) fn get(self) -> Int {\n        self.v\n    }\n}\n";
 
 #[test]
@@ -1386,7 +1386,7 @@ fn pub_pkg_reaches_its_own_package_only() {
     let pkg = with_dep("pkgvis-ok", deps, app, PKG_LIB, PKG_EXTRA);
     let out = siq(&pkg, &["run"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
-    assert_eq!(text(&out.stdout), "30 1 3\n");
+    assert_eq!(text(&out.stdout), "33 1 3\n");
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
     // Each of these names a `pub(pkg)` item of the dependency: a function, a struct, an enum, a constant, an alias, a method, a method of
     // a trait that is `pub(pkg)`, and the items of its other module.
@@ -1397,6 +1397,8 @@ fn pub_pkg_reaches_its_own_package_only() {
         ("let _a = greet.K", "`K`"),
         ("let _a: greet.PA = 1", "`PA`"),
         ("let _a = greet.S.new().pk()", "`pk`"),
+        ("let _a = greet.S.make()", "`make`"),
+        ("let _a = greet.S.new().hid()", "`hid`, "),
         ("let _a = greet.S.new().go()", "`go`, a method of the trait"),
         ("let _a = e.helper()", "`helper`"),
         ("let _a = e.Pack { v: 1 }", "`Pack`"),
@@ -1410,10 +1412,15 @@ fn pub_pkg_reaches_its_own_package_only() {
             let out = siq(&pkg, args);
             let err = text(&out.stderr);
             assert!(!out.status.success(), "{line}: {cmd} was accepted");
-            assert!(err.contains("E0211") && err.contains(what) && err.contains("pub(pkg)"), "{line} ({cmd}): {err}");
+            assert!(err.contains("E0211") && err.contains(what) && (err.contains("pub(pkg)") || err.contains("private to its module")), "{line} ({cmd}): {err}");
         }
         let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
     }
+    // The stamp that names a package is not something a source file can write.
+    let pkg = with_dep("pkgvis-forge", deps, "@pkg:greet\nfn forged() -> Int {\n    1\n}\nfn main() {\n}\n", PKG_LIB, PKG_EXTRA);
+    let out = siq(&pkg, &["check", "--brief"]);
+    assert!(!out.status.success(), "{}", text(&out.stderr));
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
     // A package that is itself a dependency holds the same line: `mid` may not use the `pub(pkg)` items of `leaf`, and the app, which
     // reaches `leaf` through `mid` only, uses what `mid` makes `pub`.
     let dir = scratch("pkgvis-chain");

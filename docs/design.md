@@ -552,7 +552,7 @@ The statement is the scope statement over the module's `install`: `with fs = fil
 ## 8. Modules and packages
 
 - One file is one module; a directory is a namespace. `use std.fs`, `use pkg.net.http as h`.
-- A module's items are named `<package>.<path>.<name>` after loading; `use pkg.x.y` imports `src/x/y.sq`, reached through its alias (`y.f()`, `y.Shape.Rect { .. }`). Only `pub` items are reachable (E0211).
+- A module's items are named `<package>.<path>.<name>` after loading; `use pkg.x.y` imports `src/x/y.sq`, reached through its alias (`y.f()`, `y.Shape.Rect { .. }`). Only `pub` items are reachable (E0211); `pub(pkg)` ones only from the package that declares them, whatever the kind (a function, a type, a constant, a method of an `impl`), and the library is one package (9.608).
 - The package's own name works like `pkg` (6.1r): in a package named `app`, `use app.parse` is `use pkg.parse` (models write the name from `siq.toml`; ten of the ninety Haiku runs of the large set did, and the program checked and then failed to build). A path that names no module is E0212 where the `use` is written: `use std.nothere`, `use pkg` or `use app` alone, `use zzz.x` (not `pkg`, not `std`, not a dependency; in a file outside a package, anything but `std`). Before, such an import was kept as an alias of nothing, `parse.parse_line(..)` checked, and the native backend refused it (`E0481`: a builtin that is none).
 - No import cycles. No glob imports: the origin of every name is visible.
 - Visibility: module-private by default, `pub`, and `pub(pkg)`.

@@ -29,7 +29,8 @@ rw.insert(table,row)->Int  update(table,rowid,row)->Bool  delete(table,rowid)->B
 rw.update_columns(table,rowid,[(name,value)])->Bool   only those columns change, the others keep their values: reads the row and updates it in the
         transaction in progress or one of its own (BadArgument for an unknown column or a WITHOUT ROWID table, nothing changes)
 rw.create_table(sql)  create_index(sql)  drop_table(name)  drop_index(name)  ddl(sql)                         (`sqlite3`)
-rw.schema() -> Db   lookup(table,rowid)  lookup_key(table,key)  scan(table)  key_range(table,lo,hi)  index_range(index,lo,hi)
+rw.schema() -> Db (tables and columns, no pages)   rw.snapshot() -> Db (a copy with the pages: `sqlite.sql` reads it)   rw.sql(text,params) -> Rows (`sql` on a snapshot: costs the size of the database)
+   lookup(table,rowid)  lookup_key(table,key)  scan(table)  key_range(table,lo,hi)  index_range(index,lo,hi)
 sqlite.kv(rw) / sqlite.kv_named(rw, name) -> Res[Kv, Err]   kv.get(k) -> Opt[Bytes]  put(k,v)  put_all(pairs)  delete(k) -> Bool
         range(lo,hi) (lo <= key < hi)  from(lo)  all()  count()        keys compare as bytes, a shorter prefix first, the empty key first
 ```
