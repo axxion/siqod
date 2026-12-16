@@ -1,0 +1,189 @@
+// 16550A UART (COM1) driver state machine over `bus.PortIo` + mock 16550 register model.
+use pkg.bus
+pub const COM1_BASE:U16=0x3F8
+pub const REG_DATA:U16=0
+pub const REG_IER:U16=1
+pub const REG_FCR:U16=2
+pub const REG_LCR:U16=3
+pub const REG_MCR:U16=4
+pub const REG_LSR:U16=5
+pub const LCR_DLAB:U8=0x80
+pub const LCR_8N1:U8=0x03
+pub const FCR_ENABLE_CLEAR:U8=0xC7
+pub const MCR_NORMAL:U8=0x0B
+pub const MCR_LOOPBACK:U8=0x1E
+pub const LSR_DATA_READY:U8=0x01
+pub const LSR_THRE:U8=0x20
+/// Initialize a 16550A UART at `base` with `divisor` (1 = 115200 baud, 3 = 38400 baud)
+/// and run a hardware loopback self-test.
+pub fn init_uart[P:bus.PortIo](mut io:P,base:U16,divisor:U16)->Res[(),Str]{
+if divisor==0{
+return err("UART baud divisor must be non-zero")
+}
+io.out8(base+REG_IER,0x00)
+io.out8(base+REG_LCR,LCR_DLAB)
+io.out8(base+REG_DATA,(divisor&0xFF).to[U8]())
+io.out8(base+REG_IER,((divisor>>8)&0xFF).to[U8]())
+io.out8(base+REG_LCR,LCR_8N1)
+io.out8(base+REG_FCR,FCR_ENABLE_CLEAR)
+// Loopback self-test with probe byte 0xAE
+io.out8(base+REG_MCR,MCR_LOOPBACK)
+io.out8(base+REG_DATA,0xAE)
+if io.in8(base+REG_DATA)!=0xAE{
+return err("UART loopback self-test failed")
+}
+io.out8(base+REG_MCR,MCR_NORMAL)
+ok(())
+}
+/// Transmit one byte with bounded LSR THRE polling.
+pub fn write_byte[P:bus.PortIo](mut io:P,base:U16,b:U8,max_spins:Int)->Res[(),Str]{
+var spins=0
+while(io.in8(base+REG_LSR)&LSR_THRE)==0{
+spins+=1
+if spins>=max_spins{
+return err("UART TX timeout waiting for THRE")
+}
+}
+io.out8(base+REG_DATA,b)
+ok(())
+}
+/// Transmit an ASCII/UTF-8 string byte by byte.
+pub fn write_str[P:bus.PortIo](mut io:P,base:U16,s:Str,max_spins:Int)->Res[(),Str]{
+var i=0
+while i<s.byte_len(){
+write_byte(mut io,base,s.byte_at(i).to[U8](),max_spins)?
+i+=1
+}
+ok(())
+}
+/// Non-blocking receive of one byte if LSR Data Ready is set.
+pub fn try_read_byte[P:bus.PortIo](mut io:P,base:U16)->Opt[U8]{
+if(io.in8(base+REG_LSR)&LSR_DATA_READY)==0{
+return none
+}
+some(io.in8(base+REG_DATA))
+}
+/// Mock 16550A register machine for host verification.
+pub struct MockUart{
+pub base:U16
+pub ier:U8
+pub fcr:U8
+pub lcr:U8
+pub mcr:U8
+pub dll:U8
+pub dlm:U8
+pub tx_busy_reads:Int
+pub tx_log:List[U8]
+pub rx_fifo:List[U8]
+pub fault_loopback:Bool
+}
+pub fn new_mock_uart(base:U16)->MockUart{
+MockUart{base:base,ier:0xFF,fcr:0,lcr:0,mcr:0,dll:0,dlm:0,tx_busy_reads:0,tx_log:[],rx_fifo:[],fault_loopback:false}
+}
+impl bus.PortIo for MockUart{
+fn in8(mut self,port:U16)->U8{
+let off=port-self.base
+if off==REG_DATA{
+if(self.lcr&LCR_DLAB)!=0{
+return self.dll
+}
+if not self.rx_fifo.is_empty(){
+return self.rx_fifo.remove(0)
+}
+return 0
+}
+if off==REG_IER{
+return if(self.lcr&LCR_DLAB)!=0{self.dlm}else{self.ier}
+}
+if off==REG_LCR{
+return self.lcr
+}
+if off==REG_MCR{
+return self.mcr
+}
+if off==REG_LSR{
+var lsr:U8=0
+if not self.rx_fifo.is_empty(){
+lsr=lsr|LSR_DATA_READY
+}
+if self.tx_busy_reads>0{
+self.tx_busy_reads-=1
+}else{
+lsr=lsr|LSR_THRE
+}
+return lsr
+}
+0
+}
+fn out8(mut self,port:U16,val:U8){
+let off=port-self.base
+if off==REG_DATA{
+if(self.lcr&LCR_DLAB)!=0{
+self.dll=val
+}else if(self.mcr&0x10)!=0{
+// Loopback mode routes TX directly to RX
+let echoed=if self.fault_loopback{val^0xFF}else{val}
+self.rx_fifo.push(echoed)
+}else{
+self.tx_log.push(val)
+}
+}else if off==REG_IER{
+if(self.lcr&LCR_DLAB)!=0{
+self.dlm=val
+}else{
+self.ier=val
+}
+}else if off==REG_FCR{
+self.fcr=val
+}else if off==REG_LCR{
+self.lcr=val
+}else if off==REG_MCR{
+self.mcr=val
+}
+}
+fn in32(mut self,_port:U16)->U32{
+0
+}
+fn out32(mut self,_port:U16,_val:U32){
+}
+}
+test"uart16550 init, divisor, tx, rx, and negative fault paths"{
+var dev=new_mock_uart(COM1_BASE)
+init_uart(mut dev,COM1_BASE,3).unwrap()
+assert dev.ier==0
+assert dev.dll==3 and dev.dlm==0
+assert dev.lcr==LCR_8N1
+assert dev.fcr==FCR_ENABLE_CLEAR
+assert dev.mcr==MCR_NORMAL
+// Simulate 2 busy LSR reads before THRE becomes ready
+dev.tx_busy_reads=2
+write_str(mut dev,COM1_BASE,"OK!",10).unwrap()
+assert dev.tx_log==[0x4F,0x4B,0x21]
+// RX path
+assert try_read_byte(mut dev,COM1_BASE).is_none()
+dev.rx_fifo.push(0x5A)
+assert try_read_byte(mut dev,COM1_BASE)==some(0x5A)
+// Negative: zero divisor rejected
+assert init_uart(mut dev,COM1_BASE,0).is_err()
+// Negative: TX timeout when stuck busy
+dev.tx_busy_reads=10
+assert write_byte(mut dev,COM1_BASE,0x41,3).is_err()
+// Negative: broken hardware loopback fails init
+var broken=new_mock_uart(COM1_BASE)
+broken.fault_loopback=true
+assert init_uart(mut broken,COM1_BASE,1).is_err()
+}
+prop"uart16550 transmits arbitrary byte sequence identically"(seed:Int,len_raw:Int){
+let n=len_raw&0x1F
+var dev=new_mock_uart(COM1_BASE)
+init_uart(mut dev,COM1_BASE,1).unwrap()
+var expected:List[U8]=[]
+var i=0
+while i<n{
+let b=((seed+i*37)&0xFF).to[U8]()
+expected.push(b)
+write_byte(mut dev,COM1_BASE,b,4).unwrap()
+i+=1
+}
+assert dev.tx_log==expected
+}

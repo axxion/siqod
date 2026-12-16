@@ -122,9 +122,11 @@ os/
 ├── libs/
 │   ├── arch_x86/        # GDT, TSS, IDT entry encoders & 4-level PML4 page table builder
 │   ├── boot_parse/      # UEFI Memory Map & ACPI RSDP/MADT byte parsers
-│   ├── mm/              # Buddy physical frame allocator with zero-on-free verification
+│   ├── mm/              # Buddy physical frame allocator (4 KiB + 2 MiB HugePages, Zero-on-Free)
 │   ├── cap/             # CSpace capability table, effect->cap mapping, Rule of Two checker
-│   └── ipc/             # Canonical <=256B IPC message codec, channel & VMO transfer model
+│   ├── ipc/             # Canonical <=256B IPC message codec, channel & VMO transfer model
+│   ├── hw_model/        # Mockable device drivers (16550 UART, 8259 PIC/APIC, PCI, VirtIO virtqueue)
+│   └── kernel_core/     # 4-QoS tickless scheduler, syscall validator, #PF decoder, ELF64 Ring 3 loader
 └── tools/
     ├── README.md        # QEMU/OVMF WSL Ubuntu runner instructions
     └── run_qemu.sh      # Safe WSL Ubuntu QEMU+OVMF runner draft (awaits .efi output)

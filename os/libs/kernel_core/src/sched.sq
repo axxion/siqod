@@ -1,0 +1,139 @@
+// 4-QoS priority run queue and tickless timer wakeup calculator for SiqodOS.
+@derive(Eq,Show)
+pub enum QosClass{
+Realtime
+Interactive
+Inference
+Background
+}
+@derive(Eq,Show)
+pub struct SleepEntry{
+pub tid:Int
+pub qos:QosClass
+pub wake_at_ns:U64
+}
+pub struct Scheduler{
+pub rt:List[Int]
+pub interactive:List[Int]
+pub inference:List[Int]
+pub background:List[Int]
+pub sleepers:List[SleepEntry]
+}
+pub fn new_scheduler()->Scheduler{
+Scheduler{rt:[],interactive:[],inference:[],background:[],sleepers:[]}
+}
+pub fn enqueue_ready(mut s:Scheduler,tid:Int,qos:QosClass){
+match qos{
+Realtime=>s.rt.push(tid)
+Interactive=>s.interactive.push(tid)
+Inference=>s.inference.push(tid)
+Background=>s.background.push(tid)
+}
+}
+pub fn sleep_until(mut s:Scheduler,tid:Int,qos:QosClass,wake_at_ns:U64){
+s.sleepers.push(SleepEntry{tid:tid,qos:qos,wake_at_ns:wake_at_ns})
+}
+pub fn ready_count(s:Scheduler)->Int{
+s.rt.len()+s.interactive.len()+s.inference.len()+s.background.len()
+}
+/// Move all sleeping tasks with `wake_at_ns <= now_ns` into their QoS run queues.
+/// Returns the number of woken tasks.
+pub fn advance_time(mut s:Scheduler,now_ns:U64)->Int{
+var remaining:List[SleepEntry]=[]
+var woken=0
+for e in s.sleepers{
+if e.wake_at_ns<=now_ns{
+enqueue_ready(mut s,e.tid,e.qos)
+woken+=1
+}else{
+remaining.push(e)
+}
+}
+s.sleepers=remaining
+woken
+}
+/// Pick the next runnable task by strict QoS priority (FIFO round-robin within each class).
+pub fn pick_next(mut s:Scheduler)->Opt[(Int,QosClass)]{
+if not s.rt.is_empty(){
+return some((s.rt.remove(0),QosClass.Realtime))
+}
+if not s.interactive.is_empty(){
+return some((s.interactive.remove(0),QosClass.Interactive))
+}
+if not s.inference.is_empty(){
+return some((s.inference.remove(0),QosClass.Inference))
+}
+if not s.background.is_empty(){
+return some((s.background.remove(0),QosClass.Background))
+}
+none
+}
+/// Tickless APIC timer helper: compute nanoseconds until next required wakeup.
+/// - `some(0)` if a task is already runnable or a timer is already due
+/// - `some(delta_ns)` if idle until the earliest sleeper
+/// - `none` if completely idle (CPU may halt indefinitely until external IRQ)
+pub fn next_wakeup_ns(s:Scheduler,now_ns:U64)->Opt[U64]{
+if ready_count(s)>0{
+return some(0)
+}
+if s.sleepers.is_empty(){
+return none
+}
+var earliest=s.sleepers[0].wake_at_ns
+var i=1
+while i<s.sleepers.len(){
+if s.sleepers[i].wake_at_ns<earliest{
+earliest=s.sleepers[i].wake_at_ns
+}
+i+=1
+}
+if earliest<=now_ns{
+return some(0)
+}
+some(earliest-now_ns)
+}
+test"scheduler strict 4-QoS priority and FIFO fairness within class"{
+var s=new_scheduler()
+assert pick_next(mut s).is_none()
+assert next_wakeup_ns(s,1000).is_none()
+enqueue_ready(mut s,10,QosClass.Background)
+enqueue_ready(mut s,20,QosClass.Inference)
+enqueue_ready(mut s,30,QosClass.Interactive)
+enqueue_ready(mut s,40,QosClass.Realtime)
+enqueue_ready(mut s,41,QosClass.Realtime)
+assert next_wakeup_ns(s,1000)==some(0)
+assert pick_next(mut s)==some((40,QosClass.Realtime))
+assert pick_next(mut s)==some((41,QosClass.Realtime))
+assert pick_next(mut s)==some((30,QosClass.Interactive))
+assert pick_next(mut s)==some((20,QosClass.Inference))
+assert pick_next(mut s)==some((10,QosClass.Background))
+assert pick_next(mut s).is_none()
+}
+test"scheduler tickless next_wakeup_ns and advance_time"{
+var s=new_scheduler()
+sleep_until(mut s,1,QosClass.Background,5000)
+sleep_until(mut s,2,QosClass.Realtime,2000)
+sleep_until(mut s,3,QosClass.Inference,8000)
+assert next_wakeup_ns(s,500)==some(1500)
+assert advance_time(mut s,1999)==0
+assert next_wakeup_ns(s,2500)==some(0)
+assert advance_time(mut s,2500)==1
+assert pick_next(mut s)==some((2,QosClass.Realtime))
+assert next_wakeup_ns(s,2500)==some(2500)
+assert advance_time(mut s,9000)==2
+assert pick_next(mut s)==some((3,QosClass.Inference))
+assert pick_next(mut s)==some((1,QosClass.Background))
+assert next_wakeup_ns(s,9000).is_none()
+}
+prop"tickless next_wakeup_ns equals exact minimum future deadline"(d1_raw:Int,d2_raw:Int,d3_raw:Int){
+let now:U64=1000
+let t1=now+((d1_raw&0xFFFF)+1).to[U64]()
+let t2=now+((d2_raw&0xFFFF)+1).to[U64]()
+let t3=now+((d3_raw&0xFFFF)+1).to[U64]()
+var s=new_scheduler()
+sleep_until(mut s,1,QosClass.Background,t1)
+sleep_until(mut s,2,QosClass.Interactive,t2)
+sleep_until(mut s,3,QosClass.Realtime,t3)
+let expected_min=if t1<=t2 and t1<=t3{t1}else if t2<=t3{t2}else{t3}
+assert next_wakeup_ns(s,now)==some(expected_min-now)
+}

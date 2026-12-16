@@ -68,7 +68,7 @@ fn apic_timer_isr() !noalloc !nopanic !unsafe {
 ---
 
 ## REQ-004: Volatile MMIO Read/Write (`Ptr.read_volatile` / `Ptr.write_volatile`)
-- **Status:** Open request
+- **Status:** Accepted (queued on compiler track after UEFI target)
 - **Why:** Local APIC registers (`0xFEE00000`), I/O APIC (`0xFEC00000`), and GOP framebuffer writes must not be reordered, coalesced, or elided by the SIR optimizer.
 - **Minimal example:**
 ```siqod

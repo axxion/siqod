@@ -1,0 +1,179 @@
+// Legacy 8259 PIC remap/masking (PortIo) and Local APIC register driver (Mmio32).
+use pkg.bus
+pub const PIC1_CMD:U16=0x20
+pub const PIC1_DATA:U16=0x21
+pub const PIC2_CMD:U16=0xA0
+pub const PIC2_DATA:U16=0xA1
+pub const LAPIC_ID:U32=0x020
+pub const LAPIC_EOI:U32=0x0B0
+pub const LAPIC_SVR:U32=0x0F0
+pub const LAPIC_LVT_TIMER:U32=0x320
+pub const LAPIC_TIMER_INIT:U32=0x380
+pub const LAPIC_TIMER_CUR:U32=0x390
+pub const LAPIC_TIMER_DIV:U32=0x3E0
+pub const SVR_ENABLE:U32=0x100
+pub const LVT_MASKED:U32=0x10000
+pub const LVT_MODE_ONESHOT:U32=0x00000
+pub const LVT_MODE_PERIODIC:U32=0x20000
+/// Remap legacy 8259 PICs to `master_vec` / `slave_vec` (avoiding CPU exceptions 0..31)
+/// and mask all IRQ lines so Local APIC / IOAPIC own interrupts exclusively.
+pub fn disable_legacy_pic[P:bus.PortIo](mut io:P,master_vec:U8,slave_vec:U8)->Res[(),Str]{
+if master_vec<32 or slave_vec<32{
+return err("PIC vectors must be >= 32 to avoid CPU exception collision")
+}
+// ICW1: initialize + ICW4 needed
+io.out8(PIC1_CMD,0x11)
+io.out8(PIC2_CMD,0x11)
+// ICW2: vector offsets
+io.out8(PIC1_DATA,master_vec)
+io.out8(PIC2_DATA,slave_vec)
+// ICW3: cascade wiring
+io.out8(PIC1_DATA,0x04)
+io.out8(PIC2_DATA,0x02)
+// ICW4: 8086 mode
+io.out8(PIC1_DATA,0x01)
+io.out8(PIC2_DATA,0x01)
+// Mask all 16 IRQ lines
+io.out8(PIC1_DATA,0xFF)
+io.out8(PIC2_DATA,0xFF)
+ok(())
+}
+/// Enable Local APIC via Spurious Interrupt Vector Register (`spurious_vec` low 4 bits must be 0xF on older CPUs, >= 32).
+pub fn lapic_enable[M:bus.Mmio32](mut mmio:M,spurious_vec:U8)->Res[(),Str]{
+if spurious_vec<32{
+return err("spurious vector must be >= 32")
+}
+let svr=SVR_ENABLE|spurious_vec.to[U32]()
+mmio.write32(LAPIC_SVR,svr)
+// Mask timer until explicitly armed
+mmio.write32(LAPIC_LVT_TIMER,LVT_MASKED)
+ok(())
+}
+/// Arm Local APIC timer in tickless one-shot mode.
+pub fn lapic_arm_oneshot[M:bus.Mmio32](mut mmio:M,vector:U8,div_code:U32,ticks:U32)->Res[(),Str]{
+if vector<32{
+return err("timer vector must be >= 32")
+}
+if ticks==0{
+return err("one-shot ticks must be > 0")
+}
+mmio.write32(LAPIC_TIMER_DIV,div_code)
+mmio.write32(LAPIC_LVT_TIMER,LVT_MODE_ONESHOT|vector.to[U32]())
+mmio.write32(LAPIC_TIMER_INIT,ticks)
+ok(())
+}
+/// Signal End-Of-Interrupt to Local APIC (hardware requires writing 0).
+pub fn lapic_eoi[M:bus.Mmio32](mut mmio:M){
+mmio.write32(LAPIC_EOI,0)
+}
+pub struct MockPic{
+pub writes:List[(U16,U8)]
+pub master_mask:U8
+pub slave_mask:U8
+}
+pub fn new_mock_pic()->MockPic{
+MockPic{writes:[],master_mask:0,slave_mask:0}
+}
+impl bus.PortIo for MockPic{
+fn in8(mut self,port:U16)->U8{
+if port==PIC1_DATA{self.master_mask}else if port==PIC2_DATA{self.slave_mask}else{0}
+}
+fn out8(mut self,port:U16,val:U8){
+self.writes.push((port,val))
+if port==PIC1_DATA{
+self.master_mask=val
+}else if port==PIC2_DATA{
+self.slave_mask=val
+}
+}
+fn in32(mut self,_port:U16)->U32{
+0
+}
+fn out32(mut self,_port:U16,_val:U32){
+}
+}
+pub struct MockLapic{
+pub svr:U32
+pub lvt_timer:U32
+pub timer_div:U32
+pub timer_init:U32
+pub timer_cur:U32
+pub eoi_count:Int
+pub bad_eoi_write:Bool
+}
+pub fn new_mock_lapic()->MockLapic{
+MockLapic{svr:0,lvt_timer:LVT_MASKED,timer_div:0,timer_init:0,timer_cur:0,eoi_count:0,bad_eoi_write:false}
+}
+impl bus.Mmio32 for MockLapic{
+fn read32(mut self,offset:U32)->U32{
+if offset==LAPIC_SVR{
+self.svr
+}else if offset==LAPIC_LVT_TIMER{
+self.lvt_timer
+}else if offset==LAPIC_TIMER_INIT{
+self.timer_init
+}else if offset==LAPIC_TIMER_CUR{
+self.timer_cur
+}else if offset==LAPIC_TIMER_DIV{
+self.timer_div
+}else{
+0
+}
+}
+fn write32(mut self,offset:U32,val:U32){
+if offset==LAPIC_SVR{
+self.svr=val
+}else if offset==LAPIC_LVT_TIMER{
+self.lvt_timer=val
+}else if offset==LAPIC_TIMER_DIV{
+self.timer_div=val
+}else if offset==LAPIC_TIMER_INIT{
+self.timer_init=val
+self.timer_cur=val
+}else if offset==LAPIC_EOI{
+if val!=0{
+self.bad_eoi_write=true
+}
+self.eoi_count+=1
+}
+}
+}
+test"8259 pic remap and full mask sequence"{
+var pic=new_mock_pic()
+disable_legacy_pic(mut pic,0x20,0x28).unwrap()
+assert pic.master_mask==0xFF
+assert pic.slave_mask==0xFF
+assert pic.writes.len()==10
+assert pic.writes[0]==(PIC1_CMD,0x11)
+assert pic.writes[2]==(PIC1_DATA,0x20)
+assert pic.writes[3]==(PIC2_DATA,0x28)
+// Reject vectors colliding with CPU exceptions
+assert disable_legacy_pic(mut pic,0x10,0x28).is_err()
+}
+test"local apic enable, one-shot timer, and eoi"{
+var lapic=new_mock_lapic()
+lapic_enable(mut lapic,0xFF).unwrap()
+assert lapic.svr==0x1FF
+assert(lapic.lvt_timer&LVT_MASKED)!=0
+lapic_arm_oneshot(mut lapic,32,0x03,50000).unwrap()
+assert lapic.lvt_timer==32
+assert lapic.timer_div==0x03
+assert lapic.timer_init==50000
+assert lapic.timer_cur==50000
+lapic_eoi(mut lapic)
+assert lapic.eoi_count==1 and not lapic.bad_eoi_write
+// Negative checks
+assert lapic_enable(mut lapic,15).is_err()
+assert lapic_arm_oneshot(mut lapic,32,0x03,0).is_err()
+assert lapic_arm_oneshot(mut lapic,31,0x03,100).is_err()
+}
+prop"lapic oneshot preserves valid vector and tick count"(vec_raw:Int,ticks_raw:Int){
+let vec=(32+(vec_raw&0x7F)).to[U8]()
+let ticks=((ticks_raw&0xFFFF)+1).to[U32]()
+var lapic=new_mock_lapic()
+lapic_enable(mut lapic,0xFF).unwrap()
+lapic_arm_oneshot(mut lapic,vec,0x03,ticks).unwrap()
+assert(lapic.lvt_timer&0xFF)==vec.to[U32]()
+assert(lapic.lvt_timer&LVT_MASKED)==0
+assert lapic.timer_init==ticks
+}

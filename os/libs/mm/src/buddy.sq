@@ -1,6 +1,8 @@
 // Binary Buddy Physical Frame Allocator with Zero-on-Free scrubbing.
 // Pure Siqod: manages `2^max_order` 4 KiB frames starting at `base_phys`.
 pub const PAGE_SIZE:U64=4096
+pub const ORDER_2M:Int=9
+pub const PAGE_2M:U64=2097152
 // Frame state markers in `frame_state`:
 //   -1 = free
 //   -2 = allocated interior (part of a larger block)
@@ -138,10 +140,51 @@ break
 pm.free_lists[cur_order].push(cur_frame)
 ok(pages)
 }
+/// Allocate a 2 MiB HugePage (order 9 = 512 x 4 KiB frames), verified 2 MiB aligned.
+pub fn alloc_2m(mut pm:BuddyPmm)->Res[U64,Str]{
+if pm.max_order<ORDER_2M{
+return err("allocator pool smaller than 2 MiB")
+}
+if(pm.base_phys&(PAGE_2M-1))!=0{
+return err("allocator base_phys is not 2 MiB aligned")
+}
+let addr=alloc(mut pm,ORDER_2M)?
+if(addr&(PAGE_2M-1))!=0{
+return err("internal alignment error for 2 MiB HugePage")
+}
+ok(addr)
+}
 /// Free a previously allocated block (no external backing buffer).
 pub fn free(mut pm:BuddyPmm,phys:U64)->Res[Int,Str]{
 var empty:List[U8]=[]
 free_with_scrub(mut pm,phys,mut empty,0)
+}
+test"buddy 2 MiB huge page allocation, alignment, mixed 4 KiB split, and coalesce"{
+// Order 10 = 1024 x 4 KiB = 4 MiB pool starting at 2 MiB-aligned 0x200000
+var pm=new_buddy(0x200000,10).unwrap()
+let h1=alloc_2m(mut pm).unwrap()
+assert(h1&(PAGE_2M-1))==0
+assert pm.used_pages==512
+assert free_pages(pm)==512
+// Allocate one 4 KiB page from the second 2 MiB half -> no more 2 MiB block available
+let small=alloc(mut pm,0).unwrap()
+assert alloc_2m(mut pm).is_err()
+// Interior frame of 2 MiB block must be rejected
+assert free(mut pm,h1+PAGE_SIZE).is_err()
+// Free the 4 KiB page -> second 2 MiB half coalesces back and can be allocated as 2 MiB
+assert free(mut pm,small).unwrap()==1
+let h2=alloc_2m(mut pm).unwrap()
+assert(h2&(PAGE_2M-1))==0 and h2!=h1
+assert pm.used_pages==1024
+// Free both 2 MiB blocks -> scrubbed_frames accounts for all 1024 + 1 frames and full order-10 coalesces
+assert free(mut pm,h1).unwrap()==512
+assert free(mut pm,h2).unwrap()==512
+assert pm.used_pages==0
+assert pm.free_lists[10].len()==1
+assert pm.scrubbed_frames==1025
+// Unaligned base_phys cannot serve 2 MiB huge pages
+var unaligned=new_buddy(0x101000,10).unwrap()
+assert alloc_2m(mut unaligned).is_err()
 }
 test"buddy split, coalesce, double-free, and interior-free"{
 // 16 frames (order 4) starting at 0x100000
