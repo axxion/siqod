@@ -1,14 +1,20 @@
 // `selfhost run`: compile a program to the SIR and run it on the interpreter, as `siq run` does.
 use std.io
 use std.fs
+use std.env
+use std.time
+use std.proc as sproc
 use pkg.build
+use pkg.codegen
 use pkg.ceiling
 use pkg.diag
 use pkg.front
 use pkg.host
 use pkg.interp
 use pkg.opt
+use pkg.package
 use pkg.proc
+use pkg.sir
 /// The directory at or above the working directory that holds a `siq.toml`: `.`, `..`, `../..`, ...
 pub fn find_package()->Opt[Str]!fs{
 var dir="."
@@ -94,10 +100,143 @@ k+=1
 }
 o
 }
+/// What the program needs that the interpreter has not (9.541): `files` when `main` can reach a handle call (`fs.open_with` and what is built on it: the
+/// interpreter has no open file; a memory file system has them, so a program that mixes the two is built too and gives the same lines), `process` when it can reach
+/// `proc.run` or `proc.exec`, else the empty text. The reach is by call, by closure and by function pointer, so a program that only reads text files, or that
+/// installs `fs.memory()` and goes no further than `fs.read_text`, stays on the interpreter.
+pub fn needs_native(funcs:List[sir.Func],root:Int)->Str{
+var seen:List[Bool]=[]
+for _k in 0..funcs.len(){
+seen.push(false)
+}
+var stack:List[Int]=[root]
+var files=false
+var started=false
+loop{
+match stack.pop(){
+some(i)=>{
+if seen[i]{
+continue
+}
+seen.set(i,true)
+let name=funcs[i].name
+// These work without handles (the library copies a file whole, writes the file in place, makes the directory without the mode: the interpreter's answer is the
+// one a person gets), so a program that goes no further than them stays on the interpreter.
+if name=="fs.write_atomic"or name=="fs.copy"or name=="fs.temp_dir"{
+continue
+}
+if name=="proc.exec"or name=="proc.run"{
+started=true
+}
+for v in funcs[i].values{
+match v.def{
+DInst(inst)=>{
+match inst{
+ICall(g,_)=>stack.push(g)
+IClosure(g,_)=>stack.push(g)
+IBuiltin(n,_)=>{
+if n=="fs.sys_fopen"{
+files=true
+}else if n.starts_with("Ptr.of:"){
+let t=n.byte_slice(7,n.byte_len()).parse_int().unwrap_or(-1)
+if t>=0{
+stack.push(t)
+}
+}
+}
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+}
+}
+none=>break
+}
+}
+if started{
+"process"
+}else if files{
+"files"
+}else{
+""
+}
+}
+/// Whether the run may leave the interpreter: not when a tool holds the program to directories (`SIQ_FS_ROOTS` of `siq mcp`: the interpreter is the one that checks
+/// each path) or traces its primitives (`SIQ_EFFECT_TRACE`); there the refusal of the interpreter stays, and it names the build.
+fn may_build()->Bool!env{
+env.get("SIQ_FS_ROOTS").unwrap_or("")==""and env.get("SIQ_EFFECT_TRACE").unwrap_or("")==""
+}
+/// The directory that holds `target/` for the program at `main_path`: the package root, else the directory of the file.
+fn base_dir(main_path:Str)->Str!fs{
+match package.root_of(main_path){
+some(r)=>r
+none=>{
+let cut=main_path.replace("\\","/").split("/")
+if cut.len()<=1{
+"."
+}else{
+cut.take(cut.len()-1).join("/")
+}
+}
+}
+}
+/// Builds the program for this system as `siq build` does, runs it with `args` (the standard streams are the tool's, nothing goes through a shell) and ends with its
+/// status; the executable is removed, and `target/` with it when this run made it and nothing else is in it.
+fn run_built(main_path:Str,std_given:Str,args:List[Str],why:Str)!fs!env!io!unsafe!ffi!time!net!proc{
+build.refuse_unchecked("`siq run` of a program that {why}")
+let target=build.host_target()
+let windows=target==codegen.TARGET_WINDOWS
+let base=base_dir(main_path)
+let made=not fs.exists("{base}/target")
+let _a=fs.create_dir("{base}/target")
+// a name nobody else is using: two `siq run` in the same directory do not meet
+var exe="{base}/target/siq-run-{time.unix_millis()}{build.exe_extension(target)}"
+var n=0
+while fs.exists(exe){
+n+=1
+exe="{base}/target/siq-run-{time.unix_millis()}-{n}{build.exe_extension(target)}"
+}
+match build.executable(main_path,build.std_dir(std_given),target,false,false,"",opt.ALL){
+ok(built)=>{
+// (the warnings of the program were printed by the check that came first)
+let _gone=fs.remove(exe)
+if not build.write_bytes(exe,built.0)or not build.make_executable(exe){
+io.eprint("error: cannot write `{exe}`: this program {why}, so `siq run` builds it, and the directory `{base}/target` is not writable (use `siq build -o FILE` and run FILE)")
+proc.quit(1)
+return
+}
+let status=match sproc.run(if windows{exe.replace("/","\\")}else{exe},args){
+ok(s)=>s
+err(e)=>{
+io.eprint("error: cannot start the built program: {e}")
+-1
+}
+}
+let _rm=fs.remove(exe)
+if windows{
+let _pdb=fs.remove("{exe.byte_slice(0,exe.byte_len()-4)}.pdb")
+}
+if made{
+let _d=fs.remove_dir("{base}/target")
+}
+proc.quit(if status<0{1}else{status})
+}
+err(errs)=>{
+for e in errs{
+io.eprint(build.error_text(e))
+}
+if made{
+let _d=fs.remove_dir("{base}/target")
+}
+proc.quit(1)
+}
+}
+}
 /// `run [FILE|DIR] [ARGS...] [--no-opt|--opt=LIST] [--always-copy] [--ceiling LIST] [--std DIR] [-- ARGS...]`: run `main` on the interpreter; the
 /// words after the file and those after `--` are the program's arguments, as a native program gets them. A trap prints
 /// `error: message` and the functions it passed through and ends with status 101.
-pub fn cli(args:List[Str])!fs!env!io!unsafe!ffi!time{
+pub fn cli(args:List[Str])!fs!env!io!unsafe!ffi!time!net!proc{
 let o=parse_opts(args)
 let main_path=match input_of(o.path){
 ok(p)=>p
@@ -145,6 +284,12 @@ prog_args.push(o.paths[j])
 }
 for a in o.rest{
 prog_args.push(a)
+}
+// A program that opens a file or starts a program is built and run natively (9.541); `--sim` and `siq test` do not come here.
+let why=if may_build(){needs_native(p.0,m)}else{""}
+if why!=""{
+run_built(main_path,o.stddir,prog_args,if why=="files"{"opens files"}else{"starts a program"})
+return
 }
 var it=interp.new_runner(p.0,p.1,host.make(prog_args,true))
 it.copy_all=o.copy

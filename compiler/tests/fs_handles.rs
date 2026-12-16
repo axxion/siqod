@@ -86,11 +86,16 @@ fn every_call_does_the_same_on_the_disk_and_in_memory() {
     assert!(std::fs::read_dir(&mem).unwrap().next().is_none(), "the memory file system wrote to the disk");
 }
 
-/// The interpreter has no open files and says so (`Other(path, why)`), where a test would not.
+/// `siq run` builds a program that opens files and runs it (9.541): `try` gets the real answers of the disk. Held to directories (`siq mcp`), the interpreter keeps
+/// the program, has no open files and says so (`Other(path, why)`), where a test would not.
 #[test]
-fn the_interpreter_says_that_it_has_no_open_files() {
+fn siq_run_has_open_files_and_the_held_interpreter_says_it_has_none() {
     let pkg = package("fsh-interp");
     let o = common::siq_in(&pkg, &["run", "src/main.sq", "--", "try", "nothing.bin"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    assert!(!o.stdout.contains("open files are not supported here"), "{}", o.stdout);
+    let inside = pkg.join("nothing.bin").to_string_lossy().replace('\\', "/");
+    let o = common::siq_in_env(&pkg, &["run", "src/main.sq", "--", "try", &inside], "SIQ_FS_ROOTS", pkg.as_os_str());
     assert_eq!((o.status, o.stderr.as_str()), (0, ""));
     assert!(o.stdout.contains("open files are not supported here"), "{}", o.stdout);
 }
