@@ -69,6 +69,8 @@ pub const KEEPC=2097152
 pub const NOFUSE=16777216
 // Not a pass: the unrolling of loops with a few constant passes (9.324) is off (`--opt=...,nounroll`).
 pub const NOUNROLL=33554432
+// Not a pass: the guarded direct calls of closures (9.186) are off (`--opt=...,noguard`).
+pub const NOGUARD=134217728
 const ROUNDS=16
 // A group of texts of one length is switched on the first byte from this many texts on.
 const TEXT_BYTE=3
@@ -108,6 +110,8 @@ mask=mask|FLAT
 mask=mask|NOFUSE
 }else if name=="nounroll"{
 mask=mask|NOUNROLL
+}else if name=="noguard"{
+mask=mask|NOGUARD
 }else if name=="all"{
 mask=mask|ALL
 }else if name=="none"or name==""{
@@ -144,7 +148,7 @@ run_checked(funcs,cx,passes,roots,mut found)
 }
 /// `run`; with `VERIFY` among the passes, what `verify.check` finds after each pass is added to `found`.
 pub fn run_checked(funcs:List[sir.Func],cx:tyctx.Cx,passes0:Int,roots:List[Int],mut found:List[Str])->List[sir.Func]{
-let passes=passes0&(VERIFY-1|WASM|FLAT|NOFUSE|NOUNROLL)
+let passes=passes0&(VERIFY-1|WASM|FLAT|NOFUSE|NOUNROLL|NOGUARD)
 let checking=passes0&VERIFY!=0
 if passes&(VERIFY-1)==0{
 return funcs
@@ -169,6 +173,7 @@ for g in funcs{
 total+=func_size(g)
 }
 var sp=Spec{keys:Map.new(),budget:SPEC_FLOOR+total/SPEC_SHARE}
+let csets=if passes&NOGUARD==0 and passes&LOOP!=0{closure_sets(funcs)}else{[]}
 for fi in info.order{
 var f=cur[fi]
 if passes&NOFUSE==0 and passes&FOLD!=0{
@@ -187,6 +192,14 @@ optimize_with(mut f,cx,passes,if checking{some(cur)}else{none},mut found)
 if count_indirect(f)<indirect{
 inline_into(mut f,fi,cur,info,scope[fi])
 optimize_with(mut f,cx,passes,if checking{some(cur)}else{none},mut found)
+}
+// 9.186: what is still called through a pointer in a loop and can only be one of a few closure functions is a chain of tests and direct calls.
+if not csets.is_empty()and not scope[fi]and guard_calls(mut f,cur,csets){
+// Twice: the closure's function is inlined first, and what it calls (`|x| t.step(x)`) is then in the loop.
+for _r in 0..2{
+inline_into(mut f,fi,cur,info,scope[fi])
+optimize_with(mut f,cx,passes,if checking{some(cur)}else{none},mut found)
+}
 }
 cur.set(fi,f)
 if passes&PURE!=0{
@@ -2381,7 +2394,7 @@ _=>return false
 }
 true
 }
-IBuiltin(name,_)=>pure_builtins().contains(name)or name.ends_with(".wrap_add")or name.ends_with(".wrap_sub")or name.ends_with(".wrap_mul")
+IBuiltin(name,_)=>pure_builtins().contains(name)or name.starts_with("closure_is:")or name.starts_with("closure_cap:")or name.ends_with(".wrap_add")or name.ends_with(".wrap_sub")or name.ends_with(".wrap_mul")
 _=>false
 }
 }
@@ -4253,7 +4266,9 @@ inside
 // one and a half times its size (and 40 more).
 fn inline_into(mut f:sir.Func,me:Int,funcs:List[sir.Func],info:CallInfo,scoped:Bool){
 let orig=func_size(f)
-let cap=orig+orig/2+40
+// The method of a `dyn` (a switch with one small call to each type's method, 6.3b4a) takes every arm in (9.186): half of them inlined and half
+// left as calls is a function that saves and restores registers for the arms that call.
+let cap=if f.name.starts_with("dyn "){orig*3+40}else{orig+orig/2+40}
 var cur=orig
 let n0=f.blocks.len()
 let in_loop=loop_blocks(f)
@@ -4457,6 +4472,205 @@ _=>{}
 }
 }
 n
+}
+// ---------------------------------------------------------------------------------- guarded closure calls (9.186)
+// A call through a closure value in a loop, where the program makes at most `GUARD_MAX` closure functions of that type (the parameters and the
+// result), is a chain: `closure_is:F` (the closure's function is F: one compare of the code pointer in its header), then the call of F with the
+// captures read from the closure (`closure_cap:K`), which the inliner may take into the loop; the last test falls through to the call
+// through the pointer, so a closure the set missed (one made by a copy the passes made later) is still called right. The compare chain is
+// predicted by the conditional branches, where a call through a pointer that goes to three places in turn is not.
+const GUARD_MAX=4
+pub struct CSet{
+pub ps:List[types.Ty]
+pub ret:types.Ty
+pub fids:List[Int]
+pub caps:List[List[types.Ty]]
+pub ok:Bool
+}
+fn closure_sets(funcs:List[sir.Func])->List[CSet]{
+var sets:List[CSet]=[]
+for g in funcs{
+for blk in g.blocks{
+for v in blk.insts{
+match inst_of(g,v){
+some(IClosure(fid,caps))=>{
+match g.values[v].ty{
+TFn(ps,ret,effs)=>{
+// A closure with effects may wait: `coro.sq` turns its function into a state machine after the optimizer, so it is never called directly here.
+if not effs.is_empty(){
+continue
+}
+var at=-1
+for i in 0..sets.len(){
+if sets[i].ps==ps and sets[i].ret==ret{
+at=i
+}
+}
+var ctys:List[types.Ty]=[]
+for c in caps{
+ctys.push(g.values[c].ty)
+}
+if at<0{
+sets.push(CSet{ps:ps,ret:ret,fids:[fid],caps:[ctys],ok:true})
+}else{
+var s=sets[at]
+var seen=-1
+for i in 0..s.fids.len(){
+if s.fids[i]==fid{
+seen=i
+}
+}
+if seen<0{
+s.fids.push(fid)
+s.caps.push(ctys)
+if s.fids.len()>GUARD_MAX{
+s.ok=false
+}
+}else if s.caps[seen]!=ctys{
+s.ok=false
+}
+sets.set(at,s)
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+}
+}
+sets
+}
+// Guard the calls through a closure in the loops of `f`; whether any was.
+fn guard_calls(mut f:sir.Func,funcs:List[sir.Func],sets:List[CSet])->Bool{
+var inside=loop_blocks(f)
+var skip:List[Bool]=[]
+for _b in 0..f.blocks.len(){
+skip.push(false)
+}
+var changed=false
+var b=0
+while b<f.blocks.len(){
+if inside[b]and not skip[b]{
+var k=0
+while k<f.blocks[b].insts.len(){
+let v=f.blocks[b].insts[k]
+match inst_of(f,v){
+some(ICallIndirect(c,args))=>{
+let before=f.blocks.len()
+if guard_one(mut f,b,k,v,c,args,funcs,sets){
+changed=true
+for nb in before..f.blocks.len(){
+inside.push(inside[b])
+// The second new block holds the call through the pointer: it is not guarded again.
+skip.push(nb==before+1)
+}
+// The rest of the block went to the tail block (`before`), which is looked at in its turn.
+break
+}
+}
+_=>{}
+}
+k+=1
+}
+}
+b+=1
+}
+changed
+}
+// The blocks `guard_one` makes, in order: the tail (it holds what came after the call and has its result as a parameter), the fallback (the
+// call through the pointer), then an arm and the next test for each closure function.
+fn guard_one(mut f:sir.Func,b:Int,k:Int,v:Int,c:Int,args:List[Int],funcs:List[sir.Func],sets:List[CSet])->Bool{
+var ps:List[types.Ty]=[]
+var ret=types.Ty.TUnit
+match f.values[c].ty{
+TFn(p,r,effs)=>{
+if not effs.is_empty(){
+return false
+}
+ps=p
+ret=r
+}
+_=>return false
+}
+var at=-1
+for i in 0..sets.len(){
+if sets[i].ps==ps and sets[i].ret==ret{
+at=i
+}
+}
+if at<0 or not sets[at].ok or args.len()!=ps.len(){
+return false
+}
+for p in ps{
+if types.is_mut_arg(p)or types.is_own_arg(p){
+return false
+}
+}
+let s=sets[at]
+var arg_tys:List[types.Ty]=[]
+for a in args{
+arg_tys.push(f.values[a].ty)
+}
+for i in 0..s.fids.len(){
+let g=funcs[s.fids[i]]
+if g.blocks.is_empty()or g.params.len()!=s.caps[i].len()+args.len()or not g.mut_params.is_empty()or g.ret!=f.values[v].ty{
+return false
+}
+var all=s.caps[i]
+for t in arg_tys{
+all.push(t)
+}
+if not closure_regs(arg_tys,5)or not closure_regs(all,6){
+return false
+}
+}
+let call=f.values[v].at
+let saved=f.pos
+f.pos=call
+let tail=f.new_block()
+let fallback=f.new_block()
+var rest:List[Int]=[]
+var head:List[Int]=[]
+let old=f.blocks[b].insts
+for i in 0..old.len(){
+if i<k{
+head.push(old[i])
+}else if i>k{
+rest.push(old[i])
+}
+}
+f.blocks[b].insts=head
+let term=f.blocks[b].term
+f.blocks[tail].insts=rest
+f.blocks[tail].term=term
+f.blocks[tail].params=[v]
+f.values[v].def=sir.ValueDef.DParam(tail,0)
+let rty=f.values[v].ty
+var test=b
+for i in 0..s.fids.len(){
+let fid=s.fids[i]
+let ncaps=s.caps[i].len()
+let arm=f.new_block()
+let next=if i+1==s.fids.len(){fallback}else{f.new_block()}
+let hit=f.push(test,sir.Inst.IBuiltin("closure_is:{fid}:{ncaps}",[c]),types.Ty.TBool)
+f.blocks[test].term=some(sir.Term.TBranch(hit,arm,[],next,[]))
+var ys:List[Int]=[]
+for j in 0..ncaps{
+ys.push(f.push(arm,sir.Inst.IBuiltin("closure_cap:{j}",[c]),s.caps[i][j]))
+}
+for a in args{
+ys.push(a)
+}
+let r=f.push(arm,sir.Inst.ICall(fid,ys),rty)
+f.blocks[arm].term=some(sir.Term.TJump(tail,[r]))
+test=next
+}
+let r=f.push(fallback,sir.Inst.ICallIndirect(c,args),rty)
+f.blocks[fallback].term=some(sir.Term.TJump(tail,[r]))
+f.pos=saved
+true
 }
 // The copy of `callee` whose parameters `sel` ((index, closure function, captures) triples) are closures: in their place come the
 // captures, in order.
