@@ -1230,9 +1230,13 @@ fn the_root_package_starts_any_program_and_the_interpreter_says_it_cannot() {
     assert!(siq(&pkg, &["build"]).status.success());
     let out = run_with_path(&exe, &helper);
     assert!(text(&out.stdout).starts_with("failed: `run.bat` is a batch or command file"), "{}", text(&out.stdout));
-    // `siq run` runs the program in the interpreter, which starts nothing.
+    // `siq run` builds a program that starts a process natively (9.541) and runs it: with the helper off the path it
+    // answers `err` as the built program does, and with the helper on the path it starts it.
     std::fs::write(pkg.join("src/main.sq"), &main).unwrap();
     let out = siq(&pkg, &["run"]);
+    assert!(text(&out.stdout).starts_with("failed: cannot start `siqhelper`"), "{}{}", text(&out.stdout), text(&out.stderr));
+    // The interpreter itself still starts nothing, and says so.
+    let out = Command::new(common::siq()).current_dir(&pkg).env("SIQ_RUN_INTERPRETER", "1").arg("run").output().unwrap();
     assert!(text(&out.stdout).starts_with("failed: starting a program needs a native build"), "{}{}", text(&out.stdout), text(&out.stderr));
     let _ = std::fs::remove_dir_all(&helper);
     let _ = std::fs::remove_dir_all(&dir);
