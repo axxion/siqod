@@ -178,7 +178,7 @@ fn the_same_lines_on_wasm() {
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn a_fault_in_the_hash_or_the_search_is_found() {
-    let hash = ("var i=0\nwhile i<n{\nh=(h^s.word_at(i))", "var i=0\nwhile i+8<=n{\nh=(h^s.word_at(i))");
+    let hash = ("var i=8\nwhile i<n{\nh=(h^s.word_at(i))", "var i=8\nwhile i+8<=n{\nh=(h^s.word_at(i))");
     let tail = ("mask=mask&((1<<(17-m))-1)", "mask=mask&((1<<(16-m))-1)");
     for (file, want, fault) in [("probe.sq", PROBE, hash), ("find.sq", FIND, tail)] {
         let dir = common::scratch("map-text-mutant");
