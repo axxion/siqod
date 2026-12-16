@@ -47,6 +47,21 @@ PIrrefutable(types.Ty,ast.Pat,Str)
 PInterp(types.Ty,ast.Expr,Bool)
 // A call that gave an array whose length was not known yet (`Array.fill(x)`): it must be by the end (E0486).
 PLength(types.Ty,ast.Span)
+// `-x` where the type of `x` was not known yet: it must turn out to be a signed number or implement `Neg`.
+PNeg(types.Ty,ast.Span)
+// An operation whose operand type was an open variable when it was written: it is checked again when the variable is known (9.632).
+// `v.name` (not called) on `v`: the field or method.
+PField(ast.Expr,ast.Ident,types.Ty)
+// `v[i] = x` on a `v` that was open: only a list or a map is changed by index.
+PIndexStore(types.Ty,ast.Span)
+// `v[i]` or `v[a..b]`: the type of `v`, and of the index when it is one value.
+PIndex(types.Ty,ast.Span,Opt[types.Ty])
+// `v.0`.
+PTupleField(types.Ty,Int,ast.Span)
+// `for x in v`.
+PIter(ast.Expr,types.Ty)
+// `v + w` and the other arithmetic operators: the trait, the operator text and the left type.
+PArith(ast.Expr,Str,Str,types.Ty)
 }
 pub struct MArm{
 pub pat:ast.Pat
@@ -1191,6 +1206,88 @@ d.guess_fix(e.span.lo,e.span.lo,"(")
 d.fix(e.span.hi,e.span.hi,").to[{to}]()")
 }
 }
+// A variable that only a number literal has bound so far (`{integer}`, `{float}`): no call, index, `?` or iteration is possible on it.
+fn num_var(self,t:types.Ty)->Bool{
+match t{
+TVar(v)=>self.kinds[v]==1 or self.kinds[v]==2 or self.kinds[v]==3
+_=>false
+}
+}
+// Whether a value of the now known type `t` has a field or a method `name` (the check of `PField`, for a type that was open when the access was written).
+fn late_member(mut self,t:types.Ty,name:Str)->Bool{
+match t{
+TAdt(id,_)=>{
+match self.cx.adts[id].kind{
+StructKind(fields)=>{
+if field_named(fields,name).is_some(){
+return true
+}
+}
+EnumKind(_)=>{}
+}
+}
+TBuiltin(b,_)=>{
+if not self.closed_builtin(t){
+return true
+}
+}
+TConst(_)=>return true
+_=>{}
+}
+self.lookup_method(t,name).is_some()
+}
+// The check of `PIndex`: a type that was open when `v[i]` was written, and is `t` now.
+fn late_index(mut self,t0:types.Ty,span:ast.Span,argt:Opt[types.Ty]){
+let t=self.zonk(t0)
+var kv:Opt[(types.Ty,types.Ty)]=none
+var builtin=false
+match t{
+TBuiltin(b,a)=>{
+match b{
+List=>kv=some((t_int(),a[0]))
+Array=>kv=some((t_int(),a[0]))
+Slice=>kv=some((t_int(),a[0]))
+Vec=>kv=some((t_int(),a[0]))
+Buf=>kv=some((t_int(),a[0]))
+_=>{}
+}
+builtin=true
+}
+TStr=>{
+kv=some((t_int(),types.Ty.TChar))
+builtin=true
+}
+TBytes=>{
+kv=some((t_int(),t_int()))
+builtin=true
+}
+TAdt(_,_)=>kv=self.index_trait(t)
+TParam(_)=>kv=self.index_trait(t)
+TVar(_)=>return
+TError=>return
+TNever=>return
+_=>{}
+}
+match kv{
+none=>self.err("E0417",span.lo,span.hi,"`{self.show(t)}` cannot be indexed")
+some(p)=>{
+match argt{
+some(a)=>{
+let sa=self.zonk(a)
+let ranged=match sa{
+TBuiltin(b,_)=>b==types.BuiltinTy.Range or b==types.BuiltinTy.List
+_=>false
+}
+if ranged and builtin{
+return
+}
+self.mismatch(span,p.0,a)
+}
+none=>{}
+}
+}
+}
+}
 // Whether `t` is an integer type, or a variable that only an integer literal has bound so far.
 fn int_like(self,t:types.Ty)->Bool{
 match t{
@@ -1859,6 +1956,11 @@ TAdt(_,_)=>bad=true
 TParam(_)=>bad=true
 TStr=>bad=true
 TBytes=>bad=true
+TVar(v)=>{
+if self.kinds[v]==0{
+self.pending.push(Pending.PIndexStore(t,place.span))
+}
+}
 _=>{}
 }
 if bad and not self.is_map(t){
@@ -2432,7 +2534,17 @@ match self.shallow(t){
 TInt(i)=>good=is_signed(i)
 TAdt(_,_)=>good=self.implements(t,"Neg")==some(true)
 TTuple(_)=>good=self.implements(t,"Neg")==some(true)
-_=>good=self.is_numeric(t)
+_=>{
+good=self.is_numeric(t)
+match self.shallow(t){
+TVar(v)=>{
+if self.kinds[v]==0{
+self.pending.push(Pending.PNeg(t,e.span))
+}
+}
+_=>{}
+}
+}
 }
 }
 BitNot=>good=self.is_integer(t)
@@ -2542,7 +2654,20 @@ self.err("E0406",e.span.lo,e.span.hi,"`{sh}` has no field `{index}`")
 types.Ty.TError
 }
 }
-TVar(_)=>self.fresh()
+TVar(_)=>{
+if self.num_var(bt){
+self.err("E0406",e.span.lo,e.span.hi,"`{self.show(bt)}` has no field `{index}`")
+types.Ty.TError
+}else{
+if self.kinds[match bt{
+TVar(v)=>v
+_=>0
+}]==0{
+self.pending.push(Pending.PTupleField(bt,index,e.span))
+}
+self.fresh()
+}
+}
 TError=>self.fresh()
 _=>{
 let sh=self.show(bt)
@@ -2592,8 +2717,13 @@ types.Ty.TError
 }
 }
 TVar(_)=>{
+if self.num_var(t){
+self.err("E0414",e.span.lo,e.span.hi,"`?` needs an `Opt` or `Res` value, found `{self.show(t)}`")
+types.Ty.TError
+}else{
 self.pending.push(Pending.PTry(t,ret,e.span))
 self.fresh()
+}
 }
 TError=>{
 self.pending.push(Pending.PTry(t,ret,e.span))
@@ -3090,7 +3220,7 @@ let st=self.shallow(lt)
 match st{
 TInt(_)=>{}
 TFloat(_)=>{}
-TVar(_)=>{}
+TVar(_)=>self.pending.push(Pending.PArith(e,tr,op_text(op),lt))
 TError=>{}
 TNever=>{}
 _=>self.arith_impl(e,tr,lt,op_text(op))
@@ -3130,7 +3260,11 @@ let st=self.shallow(lt)
 match st{
 TInt(_)=>{}
 TFloat(_)=>{}
-TVar(_)=>{}
+TVar(v)=>{
+if self.kinds[v]==0{
+self.pending.push(Pending.PArith(e,tr,op_text(op),lt))
+}
+}
 TError=>{}
 TNever=>{}
 _=>self.arith_impl(e,tr,lt,op_text(op))
@@ -3624,6 +3758,14 @@ self.float_abs_patch(e,callee,args,params,first_t)
 ret
 }
 TVar(_)=>{
+if self.num_var(ct){
+let sh=self.show(ct)
+self.err("E0416",callee.span.lo,callee.span.hi,"`{sh}` is not a function")
+for a in args{
+let _t=self.check_expr(a.expr,none)
+}
+return types.Ty.TError
+}
 // A callee not known yet (a method of a receiver whose type is decided later, a parameter that is
 // called): it is a function of these arguments, and what it returns is decided with it.
 if args.any(|a|match a.expr.kind{
@@ -3986,7 +4128,17 @@ _=>{}
 }
 TStr=>kv=some((self.fresh_kind(1),types.Ty.TChar))
 TBytes=>kv=some((self.fresh_kind(1),t_int()))
-TVar(_)=>return self.index_open(args)
+TVar(v)=>{
+if not self.num_var(bt){
+let r=self.index_open(args)
+let typed=args.any(|a|expr_as_type(a).is_some()and starts_upper(n_of(a)))
+if self.kinds[v]==0 and not typed and not args.is_empty(){
+let argt=self.expr_types.get(key(args[0].span.lo,args[0].span.hi))
+self.pending.push(Pending.PIndex(bt,e.span,argt))
+}
+return r
+}
+}
 TError=>return self.index_open(args)
 _=>{}
 }
@@ -4014,8 +4166,16 @@ if not args.is_empty(){
 // Slicing with a range: `xs[1..3]` yields the same collection type.
 match args[0].kind{
 Range{..}=>{
+// A type that implements `Index` is not sliced: the range is the key it takes, or a mismatch.
+let by_trait=match bt{
+TAdt(_,_)=>true
+TParam(_)=>true
+_=>false
+}
+if not by_trait{
 let _t=self.check_expr(args[0],none)
 return bt
+}
 }
 _=>{}
 }
@@ -4437,12 +4597,15 @@ _=>true
 _=>true
 }
 match bt{
-TVar(_)=>{
+TVar(v)=>{
 if called and value_like{
 let r=self.fresh()
 let mk=key(e.span.lo,e.span.hi)
 self.pending.push(Pending.PMethod(e,name,bt,r,self.method_generics.filter(|g|g.0==mk)))
 return r
+}
+if not called and value_like and self.kinds[v]==0{
+self.pending.push(Pending.PField(e,name,bt))
 }
 }
 _=>{}
@@ -4555,6 +4718,7 @@ TUnit=>true
 TTuple(_)=>true
 TVar(v)=>self.kinds[v]==1 or self.kinds[v]==2 or self.kinds[v]==3
 TBytes=>true
+TFn(_,_,_)=>true
 TBuiltin(b,_)=>b==types.BuiltinTy.List or b==types.BuiltinTy.Vec or b==types.BuiltinTy.Buf or b==types.BuiltinTy.Array or b==types.BuiltinTy.Slice
 TAdt(id,_)=>id==0 or id==1
 _=>false
@@ -5086,9 +5250,17 @@ some(d)=>ft=subst_map(d.ty,target.map)
 none=>{
 var dg=diag.error("E0403",f.name.span.lo,f.name.span.hi,"`{target.owner}` has no field `{f.name.name}`")
 let names=target.defs.map(|x|x.name)
-match resolver.suggest(f.name.name,names){
+// A field that the literal gives already is not what a misspelled one means (`S{x: 1, y: 2}` is not `S{x: 1, x: 2}`).
+let free=names.filter(|n|not fields.any(|g|g.name.name==n))
+match resolver.suggest(f.name.name,free){
 some(sg)=>dg.guess_fix(f.name.span.lo,f.name.span.hi,sg)
-none=>dg.note("fields: {names.join(", ")}")
+none=>{
+if free.is_empty()or free.len()==names.len(){
+dg.note("fields: {names.join(", ")}")
+}else{
+dg.note("fields: {names.join(", ")}; not given yet: {free.join(", ")}")
+}
+}
 }
 self.cx.findings.push(dg)
 }
@@ -5160,7 +5332,14 @@ _=>{}
 }
 TStr=>return types.Ty.TChar
 TBytes=>return t_int()
-TVar(_)=>return self.fresh()
+TVar(v)=>{
+if not self.num_var(t){
+if self.kinds[v]==0{
+self.pending.push(Pending.PIter(iter,t))
+}
+return self.fresh()
+}
+}
 TError=>return self.fresh()
 _=>{}
 }
@@ -6452,10 +6631,20 @@ var i=0
 var iargs:List[types.Ty]=[]
 match inner{
 TAdt(a,b)=>{
+if a!=0 and a!=1{
+self.err("E0414",span.lo,span.hi,"`?` needs an `Opt` or `Res` value, found `{self.show(inner)}`")
+return
+}
 i=a
 iargs=b
 }
-_=>return
+TVar(_)=>return
+TError=>return
+TNever=>return
+_=>{
+self.err("E0414",span.lo,span.hi,"`?` needs an `Opt` or `Res` value, found `{self.show(inner)}`")
+return
+}
 }
 var r=0
 var rargs:List[types.Ty]=[]
@@ -6857,6 +7046,92 @@ _=>{}
 }
 }
 PMatch(ty0,arms,rt)=>self.check_match(ty0,arms,rt)
+PField(e,name,t0)=>{
+let t=self.zonk(t0)
+match t{
+TVar(_)=>{}
+TError=>{}
+TNever=>{}
+_=>{
+if not self.late_member(t,name.name){
+let sh=self.show(t)
+self.err("E0425",name.span.lo,name.span.hi,"`{sh}` has no field or method `{name.name}`")
+}
+}
+}
+}
+PIndex(t0,span,argt)=>self.late_index(t0,span,argt)
+PIndexStore(t0,span)=>{
+let t=self.zonk(t0)
+var bad=false
+match t{
+TAdt(_,_)=>bad=true
+TParam(_)=>bad=true
+TStr=>bad=true
+TBytes=>bad=true
+_=>{}
+}
+if bad and not self.is_map(t){
+self.err("E0408",span.lo,span.hi,"cannot assign through an index of `{self.show(t)}`: only lists and maps can be changed by index")
+}
+}
+PTupleField(t0,index,span)=>{
+let t=self.zonk(t0)
+match t{
+TVar(_)=>{}
+TError=>{}
+TNever=>{}
+TTuple(ts)=>{
+if index>=ts.len(){
+self.err("E0406",span.lo,span.hi,"`{self.show(t)}` has no field `{index}`")
+}
+}
+_=>self.err("E0406",span.lo,span.hi,"`{self.show(t)}` has no field `{index}`")
+}
+}
+PIter(iter,t0)=>{
+let t=self.zonk(t0)
+match t{
+TVar(_)=>{}
+TError=>{}
+TNever=>{}
+_=>{
+let _x=self.elem_type(iter,t)
+}
+}
+}
+PArith(e,tr,opt,t0)=>{
+let t=self.zonk(t0)
+match t{
+TInt(_)=>{}
+TFloat(_)=>{}
+TVar(_)=>{}
+TError=>{}
+TNever=>{}
+_=>{
+if not(self.is_seq(t)and(tr=="Add"or tr=="Mul")){
+self.arith_impl(e,tr,t,opt)
+}
+}
+}
+}
+PNeg(t0,span)=>{
+let t=self.zonk(t0)
+var good=true
+match t{
+TInt(i)=>good=is_signed(i)
+TAdt(_,_)=>good=self.implements(t,"Neg")==some(true)
+TTuple(_)=>good=self.implements(t,"Neg")==some(true)
+TFloat(_)=>{}
+TVar(_)=>{}
+TError=>{}
+TNever=>{}
+_=>good=false
+}
+if not good{
+self.err("E0401",span.lo,span.hi,"negation needs a signed number or a type implementing `Neg`, found `{self.show(t)}`")
+}
+}
 PLength(t0,span)=>{
 match self.zonk(t0){
 TBuiltin(b,a)=>{

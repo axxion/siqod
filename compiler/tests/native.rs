@@ -1816,3 +1816,14 @@ fn integer_text_in_every_base_reaches_the_smallest_value() {
     let want = "I8 269943420 -80 7f 9 7\nI16 628114577 -8000 7fff 17 15\nI32 1975918754 -80000000 7fffffff 33 31\nU8 1912265597 0 ff 1 8\nU16 1509375384 0 ffff 1 16\nU32 1646608875 0 ffffffff 1 32\nU64 503648673 0 ffffffffffffffff 1 64\nInt 1015478464 -8000000000000000 7fffffffffffffff 65 63\n-9223372036854775808 -1y2p0ij32e8e8 19 -7fffffffffffffff -1000000000000000000000000000000000000000000000000000000000000000\n";
     assert_eq!(out, want);
 }
+
+/// 9.598: a value of a handle type or a function inside text shows as `<Shared>` or `<function>` on both back ends (the native build used to
+/// refuse it with E0481 `builtin show`, which sent a package whose test asserts over a `Res[net.Conn, ...]` wholly to the interpreter).
+#[test]
+fn handles_and_functions_show_as_their_names_on_both_back_ends() {
+    let src = "use std.net\nstruct H {\n    a: Int\n    s: Shared[Bytes]\n}\nfn main() {\n    let h = H { a: 1, s: Shared.new(\"ab\".to_bytes()) }\n    print(\"{h}\")\n    let f = |a: Int| a\n    print(\"{[f]}\")\n    let r = net.connect(\"127.0.0.1\", 1)\n    assert r.is_err()\n}\n";
+    let want = "H { a: 1, s: <Shared> }\n[<function>]\n";
+    assert_eq!(common::interp(src).unwrap().replace("\r\n", "\n"), want);
+    let (code, out, err) = run("show_handles", src);
+    assert_eq!((code, out.replace("\r\n", "\n").as_str()), (0, want), "{err}");
+}
