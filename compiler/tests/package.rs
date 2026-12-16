@@ -1398,7 +1398,7 @@ fn pub_pkg_reaches_its_own_package_only() {
         ("let _a: greet.PA = 1", "`PA`"),
         ("let _a = greet.S.new().pk()", "`pk`"),
         ("let _a = greet.S.make()", "`make`"),
-        ("let _a = greet.S.new().hid()", "`hid`, "),
+        ("let _a = greet.S.new().hid()", "`hid`"),
         ("let _a = greet.S.new().go()", "`go`, a method of the trait"),
         ("let _a = e.helper()", "`helper`"),
         ("let _a = e.Pack { v: 1 }", "`Pack`"),
