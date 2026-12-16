@@ -126,6 +126,11 @@ pub resolve_errors:Bool
 // Inside a `test`, `prop`, `fuzz` or `bench` block (W0015: a `with rand = ..` is wanted there).
 pub in_test:Bool
 never_vars:List[Int]
+// The integer literals of the body (where they stand, their text) and where the operand of a `-` starts: the range of each is checked once its type is known.
+int_lits:List[(Int,Int,Str)]
+neg_lits:Map[Int,Bool]
+// The text of the program (what the spans of its items index).
+src:Str
 // Integer arguments (8.7): equations with an open variable (kept until the function is done: the two sides, where), the bounds
 // of the `where` clauses of the calls (lhs, op, rhs, where), the names of the integer parameters in scope, the bounds the
 // function itself assumes, and the span of the expression last looked at.
@@ -193,6 +198,26 @@ TupleField{base,..}=>is_place_expr(base)
 Index{base,..}=>is_place_expr(base)
 _=>false
 }
+}
+// The largest value of an integer type as text, and the smallest magnitude it cannot hold when negated (the same text for the signed ones).
+fn int_limit(i:types.IntTy)->(Str,Str,Str,Str){
+match i{
+I8=>("127","128","I8","255")
+I16=>("32767","32768","I16","65535")
+I32=>("2147483647","2147483648","I32","4294967295")
+I64=>("9223372036854775807","9223372036854775808","Int","18446744073709551615")
+U8=>("255","","U8","255")
+U16=>("65535","","U16","65535")
+U32=>("4294967295","","U32","4294967295")
+U64=>("18446744073709551615","","U64","18446744073709551615")
+}
+}
+// Whether the decimal text `a` is at most `b`.
+fn dec_le(a:Str,b:Str)->Bool{
+if a.byte_len()!=b.byte_len(){
+return a.byte_len()<b.byte_len()
+}
+a<=b
 }
 pub fn key(lo:Int,hi:Int)->Int{
 lo*4294967296+hi
@@ -487,7 +512,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),never_vars:[],lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,verify_proofs:false,proofs_checked:0,proofs_bad:[],at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning),in_test:false}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),never_vars:[],int_lits:[],neg_lits:Map.new(),src:r.text,lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,verify_proofs:false,proofs_checked:0,proofs_bad:[],at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning),in_test:false}
 }
 // Whether a value of the type holds a mutable shared cell (`Shared`, `Atomic`, `Ref`, `Arena`, `Pool`) in it.
 fn holds_cell(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
@@ -2272,7 +2297,10 @@ self.record(e,t)
 }
 fn infer(mut self,e:ast.Expr,expected:Opt[types.Ty])->types.Ty{
 match e.kind{
-IntLit(_)=>self.fresh_kind(3)
+IntLit(text)=>{
+self.int_lits.push((e.span.lo,e.span.hi,text))
+self.fresh_kind(3)
+}
 FloatLit(_)=>self.fresh_kind(2)
 StrLit(parts)=>{
 for part in parts{
@@ -2392,6 +2420,12 @@ let t=self.check_expr(expr,expected)
 var good=true
 match op{
 Neg=>{
+match expr.kind{
+IntLit(_)=>{
+let _p=self.neg_lits.insert(expr.span.lo,true)
+}
+_=>{}
+}
 match self.shallow(t){
 TInt(i)=>good=is_signed(i)
 TAdt(_,_)=>good=self.implements(t,"Neg")==some(true)
@@ -6895,6 +6929,57 @@ _=>break
 }
 }
 }
+// A literal that its type cannot hold (`let b: I8 = 128`, `let n = 9223372036854775808`): refused where it is written, not wrapped. One
+// that stands behind a `-` may be one more than the largest value (`-128`, the smallest `Int`). A literal written in hexadecimal, binary or
+// octal is a bit pattern for an `Int` and may use its whole width (`0xFFFFFFFFFFFFFFFF` is -1: the value is the 64-bit pattern); for the
+// narrower types it is the number it says, so `0xFF` is no `I8`; the library's literals (beyond the text of the program) are not looked at.
+fn check_int_lits(mut self){
+var seen:Map[Int,Bool]=Map.new()
+let limit=self.src.byte_len()
+for l in self.int_lits{
+if l.1>limit or seen.contains(l.0){
+continue
+}
+let _p=seen.insert(l.0,true)
+let t=match self.expr_types.get(key(l.0,l.1)){
+some(x)=>self.zonk(x)
+none=>continue
+}
+let it=match t{
+TInt(i)=>i
+_=>continue
+}
+let lim=int_limit(it)
+let neg=self.neg_lits.contains(l.0)
+let text=l.2
+if dec_le(text,lim.0){
+continue
+}
+if neg and lim.1!=""and text==lim.1{
+continue
+}
+let radix=self.src.byte_slice(l.0,l.0+2)
+let pattern=radix=="0x"or radix=="0X"or radix=="0b"or radix=="0B"or radix=="0o"or radix=="0O"
+if pattern and not neg and it==types.IntTy.I64 and dec_le(text,lim.3){
+continue
+}
+var d=diag.error("E0004",l.0,l.1,"the number {text} does not fit in {lim.2} (largest {lim.0})")
+if neg and lim.1!=""{
+d.note("a number after `-` may be {lim.1} (the smallest `{lim.2}`)")
+}
+if it==types.IntTy.I64{
+d.note("an `Int` is at most 9223372036854775807; a `U64` goes to 18446744073709551615; `Int.max_value()` and `Int.min_value()` name the limits")
+}else if lim.1!=""{
+d.note("`{lim.2}` holds {if lim.2=="I8"{"-128"}else if lim.2=="I16"{"-32768"}else{"-2147483648"}} to {lim.0}; a wider value is an `Int` made with `.to[{lim.2}]()` (which checks it)")
+}else{
+d.note("`{lim.2}` holds 0 to {lim.0}")
+}
+if it==types.IntTy.I64{
+d.note("a bit pattern is written in hexadecimal, binary or octal: `0xFFFFFFFFFFFFFFFF` is -1 as an `Int`")
+}
+self.cx.findings.push(d)
+}
+}
 pub fn finish(mut self){
 self.flatten_vars()
 // Default literal variables.
@@ -6909,6 +6994,7 @@ self.vars.set(v,some(t_float()))
 }
 self.check_patterns()
 self.resolve_closures()
+self.check_int_lits()
 // A bare variant name where no enum was expected is still the unknown name of the resolver.
 for b in self.bare.entries(){
 if not self.bare_ok.contains(b.0){

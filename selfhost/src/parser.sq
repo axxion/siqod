@@ -508,9 +508,57 @@ return ok(true)
 if self.at("RBrace")or self.at("Eof"){
 return ok(true)
 }
+if self.arrow_lambda(){
+return err("")
+}
 let found=self.describe()
 self.error_here("E0102","expected end of line, found {found}")
 err("")
+}
+// `x => x + 1` and `(x, y) => x + y` (JavaScript, C#, Scala): the closure of Siqod is `|x| x + 1`. At the `=>`; the patch when the
+// parameters are names only.
+fn arrow_lambda(mut self)->Bool{
+if not self.at("FatArrow")or self.pos==0{
+return false
+}
+let arrow=self.toks[self.pos]
+let prev=self.toks[self.pos-1]
+var from=arrow.lo
+var params=""
+var fixable=false
+if prev.kind=="Ident"and not(self.pos>=2 and self.toks[self.pos-2].kind=="Dot"){
+from=prev.lo
+params=prev.text
+fixable=true
+}else if prev.kind=="RParen"{
+var j=self.pos-2
+var names:List[Str]=[]
+fixable=true
+while j>=0 and self.toks[j].kind!="LParen"{
+let t=self.toks[j]
+if t.kind=="Ident"{
+names.push(t.text)
+}else if t.kind!="Comma"{
+fixable=false
+}
+j-=1
+}
+if j<0{
+return false
+}
+from=self.toks[j].lo
+params=names.reversed().join(", ")
+}else{
+return false
+}
+var d=diag.error("E0111",from,arrow.hi,"a closure is written `|x| x + 1`, not `x => x + 1` or `(x) => x + 1`")
+if fixable{
+d.fix(from,arrow.hi,"|{params}|")
+}
+d.note("parameters sit between bars, `|a, b| a + b`; a typed one is `|x: Int| x + 1`, and a body of several lines is a block `|x| \{ ... }`")
+self.diags.push(d)
+let _t=self.bump()
+true
 }
 // Skip to the end of the current line at the current brace depth.
 fn recover_line(mut self){
@@ -742,6 +790,48 @@ return none
 some(out)
 }
 // ------------------------------------------------------------ items
+// `function f(`, `def f(`, `func f(`, `fun f(`, `sub f(` at the start of an item (or after `pub`): the word of another language for `fn`.
+fn foreign_fn_at(self,i:Int)->Bool{
+if self.kind_at(i)!="Ident"or self.kind_at(i+1)!="Ident"{
+return false
+}
+let t=self.toks[self.pos+i].text
+let k=self.kind_at(i+2)
+(t=="function"or t=="def"or t=="func"or t=="fun"or t=="sub")and(k=="LParen"or k=="LBracket"or k=="Lt")
+}
+// The error for it (E0101, the patch `fn`), and the word read as `fn` from here on, so that the rest of the item is checked as it was meant.
+fn foreign_fn_mend(mut self){
+let i=if self.kind()=="Pub"{1}else{0}
+if not self.foreign_fn_at(i){
+return
+}
+let tk=self.toks[self.pos+i]
+var d=diag.error("E0101",tk.lo,tk.hi,"`{tk.text}` is not a keyword in Siqod: a function is declared with `fn`")
+d.note("`fn name(a: Int) -> Int \{ ... }`: `function`, `def`, `func`, `fun` and `sub` of other languages are all written `fn`")
+d.fix(tk.lo,tk.hi,"fn")
+self.diags.push(d)
+self.toks.set(self.pos+i,lexer.Token{kind:"Fn",lo:tk.lo,hi:tk.hi,text:"",pieces:[]})
+}
+// `import x`, `from x import y`, `require`, `package` at the start of an item: a module is brought in with `use`.
+fn foreign_import(mut self)->Bool{
+if self.kind()!="Ident"{
+return false
+}
+let tk=self.toks[self.pos]
+let word=tk.text
+let next=self.kind_at(1)
+let from_import=word=="from"and next=="Ident"and self.pos+2<self.toks.len()and self.toks[self.pos+2].text=="import"
+let plain_import=word=="import"and next!="Newline"and next!="Eof"and next!="Eq"and next!="Dot"and next!="LParen"
+let other=(word=="package"and next=="Ident")or(word=="include"and next=="Str")
+if not(plain_import or from_import or other){
+return false
+}
+var d=diag.error("E0101",tk.lo,tk.hi,"`{word}` is not Siqod: a module is brought in with `use`, a library module as `use std.fs`")
+d.note("`use std.fs` makes `fs.read_text(path)` available; `siq api std.fs` lists a module and `siq topic list` the modules; a module of the package is `use pkg.name`")
+self.diags.push(d)
+self.recover_line()
+true
+}
 fn starts_script_statement(self)->Bool{
 var i=0
 while self.kind_at(i)=="Doc"or self.kind_at(i)=="Newline"{
@@ -763,6 +853,10 @@ self.error_here("E0005","unmatched `\}`")
 let _t=self.bump()
 continue
 }
+if self.foreign_import(){
+continue
+}
+self.foreign_fn_mend()
 // A statement at the top of a file belongs to `main`, as in a script.
 if self.starts_script_statement(){
 while self.at("Doc")or self.at("Newline"){
@@ -871,6 +965,7 @@ let lo=self.lo()
 let attrs=self.attrs()?
 let vis=self.vis()
 let intrinsic=attrs.any(|a|a.name.name=="intrinsic")
+self.foreign_fn_mend()
 let k=self.kind()
 var kind=ast.ItemKind.Use(ast.UseDecl{path:[],alias:none})
 if k=="Use"{
@@ -908,9 +1003,42 @@ path.push(self.ident()?)
 }
 ok(path)
 }
+// `use std::fs` (the path of Rust and C++): the dots of Siqod, with the patch when only names and `::` make the path.
+fn colons_in_use(mut self,path:List[ast.Ident])->Bool{
+if not(self.at("Colon")and self.kind_at(1)=="Colon"and self.toks[self.pos+1].lo==self.hi()){
+return false
+}
+var edits:List[diag.Fix]=[]
+var names=path.map(|p|p.name)
+var last=path[path.len()-1].span.hi
+var i=self.pos
+while i+2<self.toks.len()and self.toks[i].kind=="Colon"and self.toks[i+1].kind=="Colon"and self.toks[i+1].lo==self.toks[i].hi and self.toks[i+2].kind=="Ident"{
+edits.push(diag.Fix{lo:self.toks[i].lo,hi:self.toks[i+1].hi,text:"."})
+names.push(self.toks[i+2].text)
+last=self.toks[i+2].hi
+i+=3
+}
+// only names and `::` make the path (not `use a::{b, c}` or `use a::*`)
+let k=self.toks[i].kind
+let clean=k=="Newline"or k=="Eof"or k=="As"or k=="RBrace"
+let written=self.src.byte_slice(path[0].span.lo,last)
+let right=names.join(".")
+var d=diag.error("E0100",self.lo(),self.toks[self.pos+1].hi,"module paths use dots, not `::`: write `use {if clean{right}else{"std.fs"}}`, not `use {written}`")
+if clean{
+for e in edits{
+d.fix(e.lo,e.hi,e.text)
+}
+}
+d.note("a library module is `use std.fs`, a module of the package `use pkg.name`; `siq topic list` names the modules")
+self.diags.push(d)
+true
+}
 fn use_decl(mut self)->Res[ast.ItemKind,Str]{
 let _kw=self.bump()
 let path=self.path_idents()?
+if self.colons_in_use(path){
+return err("")
+}
 var alias:Opt[ast.Ident]=none
 if self.eat("As"){
 alias=some(self.ident()?)
@@ -971,6 +1099,10 @@ msg="generic {if generics{"parameters"}else{"arguments"}} use square brackets: w
 }
 var d=diag.error("E0110",lo,hi,msg)
 d.note("every generic type takes square brackets, `Res`, `Opt` and `Map` included")
+match builtins.foreign_type(what){
+some(t)=>d.note("Siqod spells `{what}` as `{t}`; `siq fix` writes the brackets and the name")
+none=>{}
+}
 for e in edits{
 d.fix(e.lo,e.hi,e.text)
 }
@@ -1266,6 +1398,7 @@ fn member(mut self,body_optional:Bool,doc:Opt[Str],lo:Int)->Res[ast.Item,Str]{
 let attrs=self.attrs()?
 let vis=self.vis()
 let intrinsic=attrs.any(|a|a.name.name=="intrinsic")
+self.foreign_fn_mend()
 var kind=ast.ItemKind.Use(ast.UseDecl{path:[],alias:none})
 if self.at("Fn"){
 kind=ast.ItemKind.Fn(self.fn_decl(body_optional or intrinsic)?)
@@ -1314,7 +1447,25 @@ supers.push(self.ty()?)
 }
 }
 let items=self.member_items(true)?
+self.refuse_member_consts(items,"trait",self.prev_hi())
 ok(ast.ItemKind.Trait(ast.TraitDecl{name:name,generics:generics,supertraits:supers,items:items}))
+}
+// A `const` inside an `impl` or a `trait` (there are no associated constants: `S.K` would be an unknown name): refused where it is declared.
+// The patch (a guess, `--all`) moves it behind the block as a constant of the file, which the uses then name without the `S.`.
+fn refuse_member_consts(mut self,items:List[ast.Item],what:Str,end:Int){
+for it in items{
+match it.kind{
+Const(c)=>{
+var d=diag.error("E0101",it.span.lo,c.name.span.hi,"a `const` does not go inside `{what}`: Siqod has no associated constants")
+d.note("write it at the top of the file, `const {c.name.name}: ...`, and use it by that name; a value that belongs to a type can be a function of the `impl`: `fn limit() -> Int \{ 5 }`")
+let text=self.src.byte_slice(it.span.lo,it.span.hi)
+d.guess_fix(it.span.lo,it.span.hi,"")
+d.guess_fix(end,end,"\n{text}")
+self.diags.push(d)
+}
+_=>{}
+}
+}
 }
 fn impl_decl(mut self)->Res[ast.ItemKind,Str]{
 let _kw=self.bump()
@@ -1327,6 +1478,7 @@ trait_=some(first)
 target=self.ty()?
 }
 let items=self.member_items(false)?
+self.refuse_member_consts(items,"impl",self.prev_hi())
 ok(ast.ItemKind.Impl(ast.ImplDecl{generics:generics,trait_:trait_,target:target,items:items}))
 }
 fn const_decl(mut self)->Res[ast.ItemKind,Str]{
@@ -1609,6 +1761,21 @@ some(ast.StmtKind.Assign{op:ast.AssignOp.Set,place:ast.expr(ast.ExprKind.TupleLi
 fn stmt(mut self)->Res[ast.Stmt,Str]{
 let lo=self.lo()
 let k=self.kind()
+if k=="Ident"and self.toks[self.pos].text=="try"and self.kind_at(1)=="LBrace"{
+// `try { .. } catch e { .. }`: the whole statement is one mistake.
+let tk=self.toks[self.pos]
+var d=diag.error("E0100",tk.lo,tk.hi,"`try` / `catch` is not Siqod: a call that can fail returns a `Res`, which is handled with `match` or passed on with `?`")
+d.note("`let text = fs.read_text(path)?` returns the error to the caller (the function returns `Res[T, E]`); `match fs.read_text(path) \{ ok(t) => ..., err(e) => ... }` handles it here")
+self.diags.push(d)
+return err("")
+}
+if k=="Ident"and self.toks[self.pos].text=="throw"and(self.kind_at(1)=="Str"or self.kind_at(1)=="Ident"){
+let tk=self.toks[self.pos]
+var d=diag.error("E0100",tk.lo,tk.hi,"`throw` is not Siqod: a function that can fail returns `Res[T, E]` and fails with `return err(e)`; a bug is `panic(\"message\")`")
+d.note("the caller passes the failure on with `?` or handles it with `match`; `siq topic errors` is the sheet")
+self.diags.push(d)
+return err("")
+}
 var kind=ast.StmtKind.Defer(ast.expr(ast.ExprKind.Unit,lo,lo))
 if k=="Let"and self.kind_at(1)=="Mut"and self.kind_at(2)=="Ident"{
 // `let mut x = ...` (other languages): a binding that changes is a `var`; the patch is certain and parsing goes on as `var`.
@@ -1742,6 +1909,18 @@ let e=self.binary_at(min)
 self.depth=before-1
 e
 }
+// Whether the two operator tokens at the current one end the statement: a token that can only follow on another line, or a line break
+// between them and the next token (a line that ends with an operator goes on in the next line, so the lexer drops the break).
+fn step_ends_line(self)->Bool{
+let n=self.kind_at(2)
+if n=="Newline"or n=="Eof"or n=="RBrace"or n=="RParen"{
+return true
+}
+if self.pos+2>=self.toks.len(){
+return true
+}
+self.src.byte_slice(self.toks[self.pos+1].hi,self.toks[self.pos+2].lo).contains("\n")
+}
 fn binary_at(mut self,min:Int)->ast.Expr{
 let lo=self.lo()
 var lhs=ast.expr(ast.ExprKind.Unit,lo,lo)
@@ -1758,6 +1937,32 @@ some(found)=>{
 let op=found.0
 let prec=found.1
 if prec<min{
+break
+}
+if(self.at("Plus")or self.at("Minus"))and self.kind_at(1)==self.kind()and self.toks[self.pos+1].lo==self.hi()and self.step_ends_line(){
+// `x++`, `x--`: a statement of its own in Siqod, `x += 1`.
+let sign=if self.at("Plus"){"+"}else{"-"}
+let name=self.src.byte_slice(lhs.span.lo,lhs.span.hi)
+var d=diag.error("E0100",self.lo(),self.toks[self.pos+1].hi,"`{name}{sign}{sign}` is not Siqod: a counter steps with `{name} {sign}= 1`")
+let target=match lhs.kind{
+Ident(_)=>true
+Field{..}=>true
+Index{..}=>true
+_=>false
+}
+if target{
+d.fix(self.lo(),self.toks[self.pos+1].hi," {sign}= 1")
+}
+d.note("there is no increment or decrement operator; `{sign}=` is a statement, not a value (`let y = x {sign}= 1` is not written)")
+self.diags.push(d)
+let _a=self.bump()
+let _b=self.bump()
+let after=self.kind()
+if after!="Newline"and after!="Eof"and after!="RBrace"and after!="RParen"{
+// the break after the operators was dropped by the lexer: put it back, so that the statement ends where it did
+let at=self.prev_hi()
+self.toks.insert(self.pos,lexer.Token{kind:"Newline",lo:at,hi:at,text:"",pieces:[]})
+}
 break
 }
 let op_span=self.bump()
@@ -1999,6 +2204,10 @@ params.push(ast.ClosureParam{name:n,ty:none,mode:ast.ParamMode.Borrow})
 e=ast.expr(ast.ExprKind.Closure{params:params,ret:none,body:e},at,at)
 }
 args.push(ast.Arg{mode:mode,expr:e})
+if self.at("FatArrow")and self.arrow_lambda(){
+// the body is read so that the one error stands alone
+let _body=self.expr()
+}
 if not self.eat("Comma"){
 break
 }
@@ -2288,7 +2497,63 @@ d.fix(op.lo,next.lo,"")
 }
 self.diags.set(n,d)
 }
+// `for (let i = 0; i < n; i++) {`, `for (x of xs) {`, `for (const x of xs) {`: a header in parentheses that is not a tuple pattern (no `in` follows
+// the closing one). The one error says what the loops of Siqod are, and the errors of the semicolons inside it (consequences) are dropped.
+fn c_style_for(mut self)->Bool{
+if not self.at("LParen"){
+return false
+}
+var depth=0
+var i=self.pos
+while i<self.toks.len(){
+let k=self.toks[i].kind
+if k=="LParen"{
+depth+=1
+}else if k=="RParen"{
+depth-=1
+if depth==0{
+break
+}
+}else if k=="Newline"or k=="Eof"or k=="LBrace"{
+return false
+}
+i+=1
+}
+if i+1>=self.toks.len()or depth!=0 or self.toks[i+1].kind=="In"{
+return false
+}
+let lo=self.lo()
+let hi=self.toks[i].hi
+// a tuple pattern (`for (a, b) in pairs`) has names and commas only
+var sign=false
+for k in self.pos..i{
+let kk=self.toks[k].kind
+if kk=="Let"or kk=="Var"or kk=="Const"or kk=="In"or kk=="Eq"or kk=="Plus"or kk=="Minus"or kk=="Lt"or kk=="Gt"or kk=="Le"or kk=="Ge"or(kk=="Ident"and self.toks[k].text=="of"){
+sign=true
+}
+}
+if not sign{
+return false
+}
+var kept:List[diag.Diag]=[]
+for d in self.diags{
+if not(d.code=="E0103"and d.lo>=lo and d.lo<hi){
+kept.push(d)
+}
+}
+self.diags=kept
+var d=diag.error("E0109",lo,hi,"this is not a loop of Siqod: loops are `for i in 0..n \{ ... }` (`n` is not reached), `for x in xs \{ ... }` over a list, and `while cond \{ ... }`")
+d.note("there is no `for (init; test; step)`, no `for (x of xs)` and no `i++`; a counter that steps by 2 is `for i in 0..n` with `i * 2`, or `var i = 0` with `while i < n` and `i += 2`")
+self.diags.push(d)
+// the header is skipped and the body read, so that the one error stands alone
+self.pos=i+1
+let _body=self.block()
+true
+}
 fn for_rest(mut self)->Res[(ast.Pat,ast.Expr,ast.Block),Str]{
+if self.c_style_for(){
+return err("")
+}
 self.irref=true
 let found=self.pat()
 self.irref=false

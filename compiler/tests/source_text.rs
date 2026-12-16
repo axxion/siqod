@@ -83,13 +83,28 @@ fn the_fix_keeps_the_value_of_a_text() {
 fn in_code_the_character_is_said_by_its_code_point() {
     for (src, want) in [
         ("fn main() {\n    let x = 1 \u{202E}\n}\n", "unexpected character U+202E (bidirectional control)"),
-        ("\u{FEFF}fn main() {\n}\n", "unexpected character U+FEFF (invisible character)"),
+        ("fn main() {\n    let x = 1 \u{FEFF}\n}\n", "unexpected character U+FEFF (invisible character)"),
         ("fn main() {\n    let caf\u{E9} = 1\n}\n", "unexpected character `\u{E9}`; identifiers and operators are ASCII"),
     ] {
         let o = check_brief(src);
         assert_eq!(o.status, 1, "{src:?}");
         assert!(o.stderr.contains(" E0001 ") && o.stderr.contains(want), "{}", o.stderr);
     }
+}
+
+/// A byte order mark at the very start of a file (PowerShell 5 writes one) is skipped: the file checks and runs, a mark anywhere else
+/// is still E0001, and `siq fmt` writes the file without it (9.604).
+#[test]
+fn a_byte_order_mark_at_the_start_of_a_file_is_skipped() {
+    let dir = common::program("t.sq", "\u{FEFF}fn main() {\n    print(\"hi\")\n}\n");
+    assert_eq!(common::siq_in(&dir, &["check", "t.sq"]).status, 0);
+    assert_eq!(common::siq_in(&dir, &["run", "t.sq"]).stdout.trim(), "hi");
+    assert_eq!(common::siq_in(&dir, &["fmt", "--check", "t.sq"]).status, 1, "the mark is what fmt would change");
+    assert_eq!(common::siq_in(&dir, &["fmt", "t.sq"]).status, 0);
+    let after = std::fs::read(dir.join("t.sq")).unwrap();
+    assert!(after.starts_with(b"fn main"), "{:?}", &after[..8]);
+    assert_eq!(common::siq_in(&dir, &["fmt", "--check", "t.sq"]).status, 0);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// What a comment or a text may hold is not touched: accented letters, other scripts, an emoji (with a variation selector),
@@ -252,7 +267,7 @@ fn no_source_of_the_repository_holds_a_hidden_character() {
                     walk(&p, out);
                 }
             } else if name.ends_with(".sq") || name.ends_with(".sq.in") {
-                if p.to_string_lossy().replace('\\', "/").contains("tests/diag/e0") && (name.starts_with("e0008_") || name.starts_with("e0001_")) {
+                if p.to_string_lossy().replace('\\', "/").contains("tests/diag/") && (name.starts_with("e0008_") || name.starts_with("e0001_") || name.starts_with("byte_order_mark")) {
                     continue;
                 }
                 if let Ok(t) = std::fs::read_to_string(&p) {
