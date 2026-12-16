@@ -171,6 +171,8 @@ fn modules_run_like_the_interpreter() {
         let ok = match &failed {
             None => code == 0 && got == want,
             // `fn main() -> Int` (9.531): the status of the run is the value modulo 256, and the module ends with the same one (no trap message).
+            // wasmtime 25 refuses `proc_exit` with 126 or more ("exit with invalid exit status outside of [0..126)", its own status 1): the host cannot show those, the module asked for the right one.
+            Some(e) if e.is_empty() && main_returns_int(&src) && status >= 126 && err.contains("invalid exit status") => code == 1 && got == want,
             Some(e) if e.is_empty() && main_returns_int(&src) => code == status && (1..256).contains(&status) && got == want && err.is_empty(),
             // The runtime stops a recursion that is too deep with its own trap.
             Some(e) if e.contains("stack overflow") => code != 0,
@@ -201,7 +203,8 @@ fn main_returning_an_int_is_the_exit_status_of_the_module() {
         let file = dir.join("main_int.wasm");
         std::fs::write(&file, &bytes).unwrap();
         let out = Command::new(&cmd[0]).args(&cmd[1..]).arg(&file).output().unwrap();
-        assert_eq!(out.status.code(), Some(status), "main returning {value}: {}", String::from_utf8_lossy(&out.stderr));
+        let refused = status >= 126 && String::from_utf8_lossy(&out.stderr).contains("invalid exit status");
+        assert_eq!(out.status.code(), Some(if refused { 1 } else { status }), "main returning {value}: {}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "ran\n");
         let (_, _, interpreted) = interpret_status("main_int.sq".to_string(), src);
         assert_eq!(interpreted, status, "the interpreter, main returning {value}");
