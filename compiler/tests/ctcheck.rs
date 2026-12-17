@@ -32,7 +32,46 @@ fn the_secret_handling_code_of_std_crypto_has_no_finding() {
     }
 }
 
-const LEAKS: [(&str, &str); 10] = [
+/// 9.682: the check runs on what the optimizer leaves, so every setting of it is a build that could differ: the real code has no finding under each list
+/// the optimizer takes (none, all, each pass alone, the two-wide float loops on and off, and all of them with inlining), not only under the default one.
+#[test]
+fn the_secret_handling_code_has_no_finding_under_every_pass_setting() {
+    let lists = [
+        "none", "all", "fold", "params", "branch", "cfg", "dce", "sroa", "inline", "loop", "pure", "memo", "all,vec", "all,novec", "all,nofuse,nounroll,noguard",
+    ];
+    for list in lists {
+        let arg = format!("--opt={list}");
+        let (lines, _) = run("primitives.sq", &[&arg]);
+        let last = lines.last().expect("a summary line");
+        assert!(last.starts_with("0 findings, 0 notes ("), "--opt={list}: {}", lines.join("\n"));
+    }
+}
+
+/// 9.682: the `memo` pass gives a pure function that calls itself twice a cache: a hit test (a branch) and a table index by the arguments. Nothing in the source of
+/// `leak_memo` branches on its key, so only that pass makes the leak: it is reported with the pass on and not with it off. Decision: reported, not refused (the optimizer
+/// cannot know which argument is a secret; the check, which runs after it, can).
+#[test]
+fn the_memo_pass_makes_a_secret_dependent_lookup_and_the_check_reports_it() {
+    let seed = ["--only-seeds", "--seed", "leak_memo:0"];
+    for list in ["all", "memo", "all,novec"] {
+        let arg = format!("--opt={list}");
+        let mut extra = seed.to_vec();
+        extra.push(&arg);
+        let (lines, _) = run("mutants.sq", &extra);
+        assert!(lines.iter().any(|l| l.starts_with("leak_memo ") && l.contains("the memo cache of a pure function")), "--opt={list}:\n{}", lines.join("\n"));
+        assert!(lines.iter().any(|l| l.starts_with("leak_memo ") && l.contains("a branch on a tainted value")), "--opt={list}:\n{}", lines.join("\n"));
+    }
+    for list in ["none", "fold,params,branch,cfg,dce,sroa,inline,loop,pure"] {
+        let arg = format!("--opt={list}");
+        let mut extra = seed.to_vec();
+        extra.push(&arg);
+        let (lines, _) = run("mutants.sq", &extra);
+        assert!(lines.iter().all(|l| !l.contains("memo")), "--opt={list}:\n{}", lines.join("\n"));
+        assert!(lines.last().unwrap().starts_with("0 findings, 0 notes ("), "--opt={list}:\n{}", lines.join("\n"));
+    }
+}
+
+const LEAKS: [(&str, &str); 11] = [
     ("leak_branch", "a branch on a tainted value"),
     ("leak_table", "a list, bytes or buffer index that is tainted"),
     ("leak_checked_sum", "checked arithmetic on a tainted integer"),
@@ -43,6 +82,7 @@ const LEAKS: [(&str, &str); 10] = [
     ("leak_switch", "a switch on a tainted value"),
     ("leak_compare", "the builtin `eq` on a tainted value"),
     ("leak_loop", "a branch on a tainted value"),
+    ("leak_memo", "the memo cache of a pure function"),
 ];
 
 #[test]
