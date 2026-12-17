@@ -82,14 +82,23 @@ spins+=1
 ""
 }
 }
-/// Mount `cas_fs` from VirtIO-blk Sectors 0..31 (formatting fresh disk if no valid superblock exists).
+/// Mount `cas_fs` from VirtIO-blk Sectors 0..31 (or RAM-backed 16 KiB buffer when `bar0 == 0`).
 fn fs_open_disk(bar0:U64,dma_pa:U64)->Res[(block_dev.FaultMemBlockDev,cas_fs.CasFs),Str]!ring0!unsafe{
 var dev=block_dev.new_mem_dev(elf_disk.FS_SECTOR_COUNT)?
 var s=0
+if bar0!=0{
 while s<elf_disk.FS_SECTOR_COUNT{
 let sec=elf_disk.virtio_blk_sector_io(bar0,dma_pa,s.to[U64](),false,Bytes.of([]))?
 dev.blocks[s]=sec
 s+=1
+}
+}else{
+unsafe{
+while s<elf_disk.FS_SECTOR_COUNT{
+dev.blocks[s]=read_bytes_at(dma_pa+s.to[U64]()*512,512)
+s+=1
+}
+}
 }
 match cas_fs.mount(dev){
 ok(fs)=>ok((dev,fs))
@@ -99,19 +108,28 @@ ok((dev,fs))
 }
 }
 }
-/// Flush modified `cas_fs` blocks (Superblock A/B + allocated blocks) back to real VirtIO-blk disk.
+/// Flush modified `cas_fs` blocks back to VirtIO-blk (or RAM-backed 16 KiB buffer when `bar0 == 0`).
 fn fs_flush_disk(dev:block_dev.FaultMemBlockDev,bar0:U64,dma_pa:U64,limit_blk:Int)->Res[(),Str]!ring0!unsafe{
 var s=0
 let n=if limit_blk<elf_disk.FS_SECTOR_COUNT{limit_blk}else{elf_disk.FS_SECTOR_COUNT}
+if bar0!=0{
 while s<n{
 let _=elf_disk.virtio_blk_sector_io(bar0,dma_pa,s.to[U64](),true,dev.blocks[s])?
 s+=1
+}
+}else{
+unsafe{
+while s<n{
+write_bytes_at(dma_pa+s.to[U64]()*512,dev.blocks[s])
+s+=1
+}
+}
 }
 ok(())
 }
 /// Handle synchronous non-exec Ring 3 IPC ops (`1, 2, 3, 5, 6, 7, 8, 9`) directly on `ipc_pa`
 /// (validated supervisor physical address, 100% SMAP-safe!).
-pub fn dispatch_sync_ipc(mut pm:buddy.BuddyPmm,ipc_pa:U64,vblk_bar0:U64,vblk_dma:U64,vnet_bar0:U64)->U64!ring0!unsafe{
+pub fn dispatch_sync_ipc(mut pm:buddy.BuddyPmm,ipc_pa:U64,vblk_bar0:U64,vblk_dma:U64,vnet_bar0:U64,wd_tick:U64)->U64!ring0!unsafe{
 unsafe{
 let h:Ptr[U64]=Ptr.from_addr(ipc_pa)
 let op=h.offset(0).read_volatile()
@@ -231,6 +249,10 @@ return resp.len().to[U64]()
 }
 err(_)=>return IPC_ERR_EINVAL
 }
+}
+// 10. IPC_WATCHDOG_TICK (monotonic kernel watchdog tick counter for S1 supervisor)
+if op==10{
+return wd_tick
 }
 IPC_ERR_ENOSYS
 }

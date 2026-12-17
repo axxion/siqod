@@ -4,11 +4,15 @@
 use std.bytebuf
 use std.x86
 use mm.buddy
+use hw_model.virtqueue
+use hw_model.virtio_pci_cap
+use pkg.pci_live
 use net_stack.eth_arp
 use net_stack.ipv4_icmp
 use net_stack.udp_dhcp
 use net_stack.dns
 use net_stack.tcp
+use net_stack.rng
 fn zero_pages(phys:U64,count:U64)!unsafe{
 unsafe{
 let words=count*512
@@ -20,37 +24,50 @@ i+=1
 }
 }
 }
-/// Discover Legacy VirtIO-net PCI device (`0x1AF4:0x1000`) on Bus 0; returns `(bdf, bar0)`.
+/// Discover Legacy (`0x1000`) or Modern (`0x1041` / `0x1000` with disable-legacy=on) VirtIO-net PCI device.
+/// Returns `(bdf, handle)` where `handle < 0x10000` is Legacy I/O BAR0 and `handle >= 0x10000` is Modern MMIO cfg ptr.
 pub fn discover_virtio_net()->(U64,U64)!ring0!unsafe{
-unsafe{
-var dev:U32=0
+var b=0
+while b<256{
+let bu=b.to[U8]()
+var dev=0
 while dev<32{
-let id_addr:U32=0x80000000|(dev<<11)
-x86.out32(0xCF8,id_addr)
-let id_word=x86.in32(0xCFC)
-if id_word==0x10001AF4{
-let cmd_addr:U32=0x80000004|(dev<<11)
-x86.out32(0xCF8,cmd_addr)
-let cmd=x86.in32(0xCFC)
-x86.out32(0xCF8,cmd_addr)
-x86.out32(0xCFC,cmd|0x00000005)
-let bar0_addr:U32=0x80000010|(dev<<11)
-x86.out32(0xCF8,bar0_addr)
-let bar0_raw=x86.in32(0xCFC)
-return((dev<<3).to[U64](),(bar0_raw&0xFFFC).to[U64]())
+let du=dev.to[U8]()
+let id_word=pci_live.pci_read32(bu,du,0,0x00)
+if id_word==0x10001AF4 or id_word==0x10411AF4{
+let bdf=((bu.to[U64]()<<8)|(du.to[U64]()<<3))
+let bar0_raw=pci_live.pci_read32(bu,du,0,0x10)
+if id_word==0x10001AF4 and(bar0_raw&1)!=0 and(bar0_raw&0xFFFC)!=0{
+pci_live.pci_enable_mmio_bm(bu,du,0)
+return(bdf,(bar0_raw&0xFFFC).to[U64]())
+}
+match pci_live.resolve_virtio_modern(bu,du,0){
+ok(mptr)=>return(bdf,mptr)
+err(_)=>{}
+}
 }
 dev+=1
 }
-(0,0)
+b+=1
 }
+(0,0)
 }
 pub struct LiveVirtioNet{
 pub bar0:U16
+pub is_modern:Bool
+pub modern_common:U64
+pub modern_notify:U64
+pub modern_nmult:U64
+pub modern_rx_noff:U64
+pub modern_tx_noff:U64
+pub hdr_len:Int
 pub mac:eth_arp.MacAddr
 pub rx_vq:U64
 pub tx_vq:U64
 pub rx_qsize:U64
 pub tx_qsize:U64
+pub rx_avail_off:U64
+pub tx_avail_off:U64
 pub rx_used_off:U64
 pub tx_used_off:U64
 pub rx_bufs:U64
@@ -58,6 +75,114 @@ pub tx_buf:U64
 pub rx_avail_idx:U16
 pub rx_last_used:U16
 pub tx_avail_idx:U16
+pub rx_model:virtqueue.SplitVirtqueue
+pub resets:Int
+}
+/// Build a SipHash-2-4 `NetRng` probing CPUID RDRAND/RDSEED, falling back to TSC+timer (N2).
+pub fn init_net_rng()->rng.NetRng!ring0!unsafe{
+unsafe{
+let cp1=x86.cpuid(1,0)
+let cp7=x86.cpuid(7,0)
+let has_rdrand=(cp1.ecx&0x40000000)!=0
+let has_rdseed=(cp7.ebx&0x00040000)!=0
+let t0=x86.rdtsc()
+x86.pause()
+let t1=x86.rdtsc()^(t0<<13)
+rng.new_rng_from_probe(rng.EntropyProbe{has_rdrand:has_rdrand,has_rdseed:has_rdseed,seed0:t0,seed1:t1})
+}
+}
+fn sync_rx_model_used(mut vq:virtqueue.SplitVirtqueue,desc_id:U32,total_len:U32){
+let slot=vq.last_used_idx%vq.qsize
+let u_off=vq.used_off+4+slot*8
+vq.mem[u_off]=(desc_id&0xFF).to[U8]()
+vq.mem[u_off+1]=((desc_id>>8)&0xFF).to[U8]()
+vq.mem[u_off+2]=((desc_id>>16)&0xFF).to[U8]()
+vq.mem[u_off+3]=((desc_id>>24)&0xFF).to[U8]()
+vq.mem[u_off+4]=(total_len&0xFF).to[U8]()
+vq.mem[u_off+5]=((total_len>>8)&0xFF).to[U8]()
+vq.mem[u_off+6]=((total_len>>16)&0xFF).to[U8]()
+vq.mem[u_off+7]=((total_len>>24)&0xFF).to[U8]()
+let next_u=((vq.last_used_idx+1)&0xFFFF).to[U16]()
+vq.mem[vq.used_off+2]=(next_u&0xFF).to[U8]()
+vq.mem[vq.used_off+3]=((next_u>>8)&0xFF).to[U8]()
+}
+fn ring_notify(n:LiveVirtioNet,qidx:U16)!ring0!unsafe{
+unsafe{
+if n.is_modern{
+let noff=if qidx==0{n.modern_rx_noff}else{n.modern_tx_noff}
+let db:Ptr[U16]=Ptr.from_addr(n.modern_notify+noff*n.modern_nmult)
+db.write_volatile(qidx)
+}else{
+x86.out16(n.bar0+0x10,qidx)
+}
+}
+}
+fn reinit_virtio_net_in_place(mut n:LiveVirtioNet)!ring0!unsafe{
+unsafe{
+zero_pages(n.rx_vq,4)
+zero_pages(n.tx_vq,4)
+if n.is_modern{
+let common=n.modern_common
+let p_st:Ptr[U8]=Ptr.from_addr(common+virtio_pci_cap.COMMON_DEV_STATUS)
+let p_ds:Ptr[U32]=Ptr.from_addr(common+virtio_pci_cap.COMMON_DRV_FEAT_SEL)
+let p_df:Ptr[U32]=Ptr.from_addr(common+virtio_pci_cap.COMMON_DRV_FEAT)
+let p_qs:Ptr[U16]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_SELECT)
+let p_qsz:Ptr[U16]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_SIZE)
+let p_qen:Ptr[U16]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_ENABLE)
+let p_qd:Ptr[U64]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_DESC)
+let p_qr:Ptr[U64]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_DRIVER)
+let p_qv:Ptr[U64]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_DEVICE)
+p_st.write_volatile(0)
+p_st.write_volatile(3)
+p_ds.write_volatile(0)
+p_df.write_volatile(0)
+p_ds.write_volatile(1)
+p_df.write_volatile(1)
+p_st.write_volatile(11)
+p_qs.write_volatile(0)
+p_qsz.write_volatile(n.rx_qsize.to[U16]())
+p_qd.write_volatile(n.rx_vq)
+p_qr.write_volatile(n.rx_vq+n.rx_avail_off)
+p_qv.write_volatile(n.rx_vq+n.rx_used_off)
+p_qen.write_volatile(1)
+p_qs.write_volatile(1)
+p_qsz.write_volatile(n.tx_qsize.to[U16]())
+p_qd.write_volatile(n.tx_vq)
+p_qr.write_volatile(n.tx_vq+n.tx_avail_off)
+p_qv.write_volatile(n.tx_vq+n.tx_used_off)
+p_qen.write_volatile(1)
+p_st.write_volatile(15)
+}else{
+let bar0=n.bar0
+x86.out8(bar0+0x12,0)
+x86.out8(bar0+0x12,3)
+let _dev_feat=x86.in32(bar0+0x00)
+x86.out32(bar0+0x04,0)
+x86.out16(bar0+0x0E,0)
+x86.out32(bar0+0x08,(n.rx_vq>>12).to[U32]())
+x86.out16(bar0+0x0E,1)
+x86.out32(bar0+0x08,(n.tx_vq>>12).to[U32]())
+x86.out8(bar0+0x12,7)
+}
+var rx_model=virtqueue.new_virtqueue(4).unwrap()
+let rx_avail=n.rx_vq+n.rx_avail_off
+var i:U64=0
+while i<4{
+let _=virtqueue.submit_chain(mut rx_model,[(n.rx_bufs+i*2048,2048,true)])
+put_desc(n.rx_vq,i,n.rx_bufs+i*2048,2048,2,0)
+let rslot:Ptr[U16]=Ptr.from_addr(rx_avail+4+i*2)
+rslot.write_volatile(i.to[U16]())
+i+=1
+}
+let ra_idx:Ptr[U16]=Ptr.from_addr(rx_avail+2)
+ra_idx.write_volatile(4)
+ring_notify(n,0)
+n.rx_avail_idx=4
+n.rx_last_used=0
+n.tx_avail_idx=0
+n.rx_model=rx_model
+n.resets+=1
+}
 }
 fn put_desc(vq_pa:U64,idx:U64,addr:U64,len:U32,flags:U16,next:U16)!unsafe{
 unsafe{
@@ -74,6 +199,86 @@ p_nxt.write_volatile(next)
 }
 pub fn init_virtio_net(mut pm:buddy.BuddyPmm,bar0_u64:U64)->Res[LiveVirtioNet,Str]!ring0!unsafe{
 unsafe{
+let rx_vq=buddy.alloc(mut pm,2)?
+let tx_vq=buddy.alloc(mut pm,2)?
+let bufs=buddy.alloc(mut pm,2)?
+zero_pages(rx_vq,4)
+zero_pages(tx_vq,4)
+zero_pages(bufs,4)
+if bar0_u64>=0x10000{
+// Modern VirtIO-net 1.2 MMIO initialization (R35-a2)
+let cfg:Ptr[U64]=Ptr.from_addr(bar0_u64)
+let common=cfg.offset(0).read()
+let notify=cfg.offset(1).read()
+let nmult=cfg.offset(2).read()
+let dev_cfg=cfg.offset(3).read()
+let p_st:Ptr[U8]=Ptr.from_addr(common+virtio_pci_cap.COMMON_DEV_STATUS)
+let p_ds:Ptr[U32]=Ptr.from_addr(common+virtio_pci_cap.COMMON_DRV_FEAT_SEL)
+let p_df:Ptr[U32]=Ptr.from_addr(common+virtio_pci_cap.COMMON_DRV_FEAT)
+let p_qs:Ptr[U16]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_SELECT)
+let p_qsz:Ptr[U16]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_SIZE)
+let p_qen:Ptr[U16]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_ENABLE)
+let p_qnoff:Ptr[U16]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_NOTIFY_OFF)
+let p_qd:Ptr[U64]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_DESC)
+let p_qr:Ptr[U64]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_DRIVER)
+let p_qv:Ptr[U64]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_DEVICE)
+p_st.write_volatile(0)
+p_st.write_volatile(3)
+p_ds.write_volatile(0)
+p_df.write_volatile(0)
+p_ds.write_volatile(1)
+p_df.write_volatile(1)
+p_st.write_volatile(11)
+if(p_st.read_volatile()&8)==0{
+return err("virtio-net modern FEATURES_OK rejected")
+}
+let mac=if dev_cfg!=0{
+let mp:Ptr[U8]=Ptr.from_addr(dev_cfg)
+eth_arp.MacAddr{b0:mp.offset(0).read_volatile(),b1:mp.offset(1).read_volatile(),b2:mp.offset(2).read_volatile(),b3:mp.offset(3).read_volatile(),b4:mp.offset(4).read_volatile(),b5:mp.offset(5).read_volatile()}
+}else{
+eth_arp.MacAddr{b0:0x52,b1:0x54,b2:0x00,b3:0x12,b4:0x34,b5:0x56}
+}
+let qsz:U64=16
+let a_off:U64=0x1000
+let u_off:U64=0x2000
+p_qs.write_volatile(0)
+p_qsz.write_volatile(16)
+p_qd.write_volatile(rx_vq)
+p_qr.write_volatile(rx_vq+a_off)
+p_qv.write_volatile(rx_vq+u_off)
+let rx_noff=p_qnoff.read_volatile().to[U64]()
+p_qen.write_volatile(1)
+p_qs.write_volatile(1)
+p_qsz.write_volatile(16)
+p_qd.write_volatile(tx_vq)
+p_qr.write_volatile(tx_vq+a_off)
+p_qv.write_volatile(tx_vq+u_off)
+let tx_noff=p_qnoff.read_volatile().to[U64]()
+p_qen.write_volatile(1)
+p_st.write_volatile(15)
+var rx_model=virtqueue.new_virtqueue(4)?
+let rx_avail=rx_vq+a_off
+var i:U64=0
+while i<4{
+let _=virtqueue.submit_chain(mut rx_model,[(bufs+i*2048,2048,true)])?
+put_desc(rx_vq,i,bufs+i*2048,2048,2,0)
+let rslot:Ptr[U16]=Ptr.from_addr(rx_avail+4+i*2)
+rslot.write_volatile(i.to[U16]())
+i+=1
+}
+let ra_idx:Ptr[U16]=Ptr.from_addr(rx_avail+2)
+ra_idx.write_volatile(4)
+let n=LiveVirtioNet{
+bar0:0,is_modern:true,modern_common:common,modern_notify:notify,modern_nmult:nmult,
+modern_rx_noff:rx_noff,modern_tx_noff:tx_noff,hdr_len:12,mac:mac,
+rx_vq:rx_vq,tx_vq:tx_vq,rx_qsize:qsz,tx_qsize:qsz,
+rx_avail_off:a_off,tx_avail_off:a_off,rx_used_off:u_off,tx_used_off:u_off,
+rx_bufs:bufs,tx_buf:bufs+0x2000,rx_avail_idx:4,rx_last_used:0,tx_avail_idx:0,
+rx_model:rx_model,resets:0
+}
+ring_notify(n,0)
+return ok(n)
+}
 let bar0=bar0_u64.to[U16]()
 // Reset -> ACK | DRIVER -> features = 0
 x86.out8(bar0+0x12,0)
@@ -89,13 +294,6 @@ b3:x86.in8(bar0+0x17),
 b4:x86.in8(bar0+0x18),
 b5:x86.in8(bar0+0x19)
 }
-// Allocate 16 KiB (order 2) for RX queue, 16 KiB for TX queue, 16 KiB for RX+TX buffers
-let rx_vq=buddy.alloc(mut pm,2)?
-let tx_vq=buddy.alloc(mut pm,2)?
-let bufs=buddy.alloc(mut pm,2)?
-zero_pages(rx_vq,4)
-zero_pages(tx_vq,4)
-zero_pages(bufs,4)
 // Queue 0 (RX)
 x86.out16(bar0+0x0E,0)
 let rx_qsize=x86.in16(bar0+0x0C).to[U64]()
@@ -108,10 +306,11 @@ x86.out32(bar0+0x08,(tx_vq>>12).to[U32]())
 let tx_used_off=(tx_qsize*18+6+4095)&~4095
 // DRIVER_OK
 x86.out8(bar0+0x12,7)
-// Pre-post 4 RX buffers (each 2048B: 0x0000, 0x0800, 0x1000, 0x1800; TX buf at 0x2000)
+var rx_model=virtqueue.new_virtqueue(4)?
 let rx_avail=rx_vq+rx_qsize*16
 var i:U64=0
 while i<4{
+let _=virtqueue.submit_chain(mut rx_model,[(bufs+i*2048,2048,true)])?
 put_desc(rx_vq,i,bufs+i*2048,2048,2,0)
 let rslot:Ptr[U16]=Ptr.from_addr(rx_avail+4+i*2)
 rslot.write_volatile(i.to[U16]())
@@ -121,46 +320,41 @@ let ra_idx:Ptr[U16]=Ptr.from_addr(rx_avail+2)
 ra_idx.write_volatile(4)
 x86.out16(bar0+0x10,0)
 ok(LiveVirtioNet{
-bar0:bar0,
-mac:mac,
-rx_vq:rx_vq,
-tx_vq:tx_vq,
-rx_qsize:rx_qsize,
-tx_qsize:tx_qsize,
-rx_used_off:rx_used_off,
-tx_used_off:tx_used_off,
-rx_bufs:bufs,
-tx_buf:bufs+0x2000,
-rx_avail_idx:4,
-rx_last_used:0,
-tx_avail_idx:0
+bar0:bar0,is_modern:false,modern_common:0,modern_notify:0,modern_nmult:0,
+modern_rx_noff:0,modern_tx_noff:0,hdr_len:10,mac:mac,
+rx_vq:rx_vq,tx_vq:tx_vq,rx_qsize:rx_qsize,tx_qsize:tx_qsize,
+rx_avail_off:rx_qsize*16,tx_avail_off:tx_qsize*16,
+rx_used_off:rx_used_off,tx_used_off:tx_used_off,
+rx_bufs:bufs,tx_buf:bufs+0x2000,rx_avail_idx:4,rx_last_used:0,tx_avail_idx:0,
+rx_model:rx_model,resets:0
 })
 }
 }
 pub fn net_tx(mut n:LiveVirtioNet,eth_frame:Bytes)!ring0!unsafe{
 unsafe{
-// Write 10 zero-byte Legacy VirtIO-net header + Ethernet frame into tx_buf
+// Write zero-byte VirtIO-net header (10B legacy / 12B modern) + Ethernet frame into tx_buf
 let dst:Ptr[U8]=Ptr.from_addr(n.tx_buf)
+let hlen=n.hdr_len
 var i=0
-while i<10{
+while i<hlen{
 dst.offset(i).write_volatile(0)
 i+=1
 }
 i=0
 while i<eth_frame.len(){
-dst.offset(10+i).write_volatile(eth_frame.byte_at(i).to[U8]())
+dst.offset(hlen+i).write_volatile(eth_frame.byte_at(i).to[U8]())
 i+=1
 }
-let total_len=(10+eth_frame.len()).to[U32]()
+let total_len=(hlen+eth_frame.len()).to[U32]()
 put_desc(n.tx_vq,0,n.tx_buf,total_len,0,0)
-let tx_avail=n.tx_vq+n.tx_qsize*16
+let tx_avail=n.tx_vq+n.tx_avail_off
 let slot=(n.tx_avail_idx.to[U64]()&(n.tx_qsize-1))
 let rslot:Ptr[U16]=Ptr.from_addr(tx_avail+4+slot*2)
 rslot.write_volatile(0)
 n.tx_avail_idx=n.tx_avail_idx.wrap_add(1)
 let ta_idx:Ptr[U16]=Ptr.from_addr(tx_avail+2)
 ta_idx.write_volatile(n.tx_avail_idx)
-x86.out16(n.bar0+0x10,1)
+ring_notify(n,1)
 let tu_idx:Ptr[U16]=Ptr.from_addr(n.tx_vq+n.tx_used_off+2)
 var spins=0
 while tu_idx.read_volatile()!=n.tx_avail_idx and spins<5000000{
@@ -169,46 +363,69 @@ spins+=1
 }
 }
 }
+/// Hardened RX poll (N9):
+/// - Reads DMA used-ring `id` and `len` exactly once into locals (no double-fetch TOCTOU)
+/// - Validates through `hw_model.virtqueue.pop_used` and clamps `len` to `[10..=2048]`
+/// - Resets and re-initializes the VirtIO-net device cleanly if the ring becomes `broken`
 pub fn net_rx_poll(mut n:LiveVirtioNet,max_spins:Int)->Opt[Bytes]!ring0!unsafe{
 unsafe{
 let ru_idx:Ptr[U16]=Ptr.from_addr(n.rx_vq+n.rx_used_off+2)
 var spins=0
-while ru_idx.read_volatile()==n.rx_last_used and spins<max_spins{
+var cur_used=ru_idx.read_volatile()
+while cur_used==n.rx_last_used and spins<max_spins{
 x86.pause()
+cur_used=ru_idx.read_volatile()
 spins+=1
 }
-if ru_idx.read_volatile()==n.rx_last_used{
+if cur_used==n.rx_last_used{
 return none
 }
 let slot=n.rx_last_used.to[U64]()&(n.rx_qsize-1)
 let u_elem=n.rx_vq+n.rx_used_off+4+slot*8
 let id_p:Ptr[U32]=Ptr.from_addr(u_elem)
 let len_p:Ptr[U32]=Ptr.from_addr(u_elem+4)
-let desc_id=id_p.read_volatile().to[U64]()
-let total_len=len_p.read_volatile().to[Int]()
+// Single volatile read of each DMA field
+let desc_id_u32=id_p.read_volatile()
+let total_len_u32=len_p.read_volatile()
 n.rx_last_used=n.rx_last_used.wrap_add(1)
-if desc_id>=4 or total_len<0 or total_len>2048{
+sync_rx_model_used(mut n.rx_model,desc_id_u32,total_len_u32)
+let pop_res=virtqueue.pop_used(mut n.rx_model)
+if n.rx_model.broken or pop_res.is_err(){
+reinit_virtio_net_in_place(mut n)
+return none
+}
+let desc_id=desc_id_u32.to[U64]()
+let total_len=total_len_u32.to[Int]()
+let hlen=n.hdr_len
+if desc_id>=4 or total_len<hlen or total_len>2048{
+reinit_virtio_net_in_place(mut n)
 return none
 }
 var out=bytebuf.new()
-if total_len>10{
-let src:Ptr[U8]=Ptr.from_addr(n.rx_bufs+desc_id*2048+10)
+let raw_flen=total_len-hlen
+let flen=if raw_flen>1514{1514}else{raw_flen}
+let src:Ptr[U8]=Ptr.from_addr(n.rx_bufs+desc_id*2048+hlen.to[U64]())
 var k=0
-let flen=total_len-10
 while k<flen{
 out.push(src.offset(k).read_volatile().to[Int]())
 k+=1
 }
+// Re-post descriptor to both shadow virtqueue and hardware RX avail ring
+match virtqueue.submit_chain(mut n.rx_model,[(n.rx_bufs+desc_id*2048,2048,true)]){
+ok(_)=>{}
+err(_)=>{
+reinit_virtio_net_in_place(mut n)
+return some(out.finish())
 }
-// Re-post descriptor to RX avail ring
-let rx_avail=n.rx_vq+n.rx_qsize*16
+}
+let rx_avail=n.rx_vq+n.rx_avail_off
 let aslot=n.rx_avail_idx.to[U64]()&(n.rx_qsize-1)
 let rslot:Ptr[U16]=Ptr.from_addr(rx_avail+4+aslot*2)
 rslot.write_volatile(desc_id.to[U16]())
 n.rx_avail_idx=n.rx_avail_idx.wrap_add(1)
 let ra_idx:Ptr[U16]=Ptr.from_addr(rx_avail+2)
 ra_idx.write_volatile(n.rx_avail_idx)
-x86.out16(n.bar0+0x10,0)
+ring_notify(n,0)
 some(out.finish())
 }
 }
@@ -295,9 +512,11 @@ none=>break
 tries+=1
 }
 }
-// 3. DHCP 4-way Discover -> Offer -> Request -> Ack -> Bound 10.0.2.15
+// 3. DHCP 4-way Discover -> Offer -> Request -> Ack -> Bound 10.0.2.15 (N2 keyed DHCP XID)
 var dhcp_ok=false
-var dhcp_cli=udp_dhcp.new_dhcp_client(vnet.mac,0x51C0D055)
+var r_net=init_net_rng()
+let dhcp_xid=rng.dhcp_xid(mut r_net)
+var dhcp_cli=udp_dhcp.new_dhcp_client(vnet.mac,dhcp_xid)
 let disc=udp_dhcp.dhcp_start_discover(mut dhcp_cli)
 let disc_udp=udp_dhcp.encode_udp(zero_ip,bcast_ip,udp_dhcp.UdpPacket{src_port:udp_dhcp.DHCP_CLIENT_PORT,dst_port:udp_dhcp.DHCP_SERVER_PORT,payload:disc}).unwrap()
 let disc_ip=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:2,flags_frag:0,ttl:64,proto:ipv4_icmp.PROTO_UDP,src:zero_ip,dst:bcast_ip,payload:disc_udp}).unwrap()
@@ -397,9 +616,12 @@ t+=1
 if not got_mac{
 return false
 }
-// 2. Send DNS A-record query (`txid=0x51D5`) to QEMU SLIRP DNS `10.0.2.3:53`
-let q=dns.encode_dns_query(0x51D5,"localhost").unwrap()
-let u=udp_dhcp.encode_udp(cli_ip,dns_ip,udp_dhcp.UdpPacket{src_port:53000,dst_port:dns.DNS_PORT,payload:q}).unwrap()
+// 2. Send DNS A-record query with N2 keyed TXID + RFC 6056 ephemeral port to QEMU SLIRP DNS `10.0.2.3:53`
+var r_dns=init_net_rng()
+let txid=rng.dns_txid(mut r_dns)
+let dns_sport=rng.ephemeral_port(mut r_dns,cli_ip,dns_ip,dns.DNS_PORT)
+let q=dns.encode_dns_query(txid,"localhost").unwrap()
+let u=udp_dhcp.encode_udp(cli_ip,dns_ip,udp_dhcp.UdpPacket{src_port:dns_sport,dst_port:dns.DNS_PORT,payload:q}).unwrap()
 let ip_p=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:10,flags_frag:ipv4_icmp.FLAG_DF,ttl:64,proto:ipv4_icmp.PROTO_UDP,src:cli_ip,dst:dns_ip,payload:u}).unwrap()
 net_tx(mut vnet,eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:vnet.mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:ip_p}).unwrap())
 t=0
@@ -414,8 +636,8 @@ ok(ip)=>{
 if ip.proto==ipv4_icmp.PROTO_UDP{
 match udp_dhcp.decode_udp(ip.src,ip.dst,ip.payload){
 ok(up)=>{
-if up.dst_port==53000{
-if dns.decode_dns_response(up.payload,0x51D5).is_ok(){
+if up.dst_port==dns_sport{
+if dns.decode_dns_response(up.payload,txid).is_ok(){
 return true
 }
 }
@@ -476,8 +698,11 @@ t+=1
 if not got_mac{
 return err("ARP resolution failed for TCP gateway")
 }
-// 2. TCP 3-way handshake + data send + echo receive + FIN
-var conn=tcp.new_tcp_client_4tuple(cli_ip,42000,gw_ip,port,1000)
+// 2. TCP 3-way handshake with N2 RFC 6056 ephemeral port + RFC 6528 ISN + data send + echo receive + FIN
+var r_tcp=init_net_rng()
+let local_port=rng.ephemeral_port(mut r_tcp,cli_ip,gw_ip,port)
+let isn=rng.tcp_isn(r_tcp,cli_ip,local_port,gw_ip,port,(unsafe{x86.rdtsc()}&0xFFFFFFFF).to[U32]())
+var conn=tcp.new_tcp_client_4tuple(cli_ip,local_port,gw_ip,port,isn)
 let syn=tcp.tcp_connect(mut conn,0)?
 let syn_t=tcp.encode_tcp(cli_ip,gw_ip,syn)?
 let syn_i=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:20,flags_frag:ipv4_icmp.FLAG_DF,ttl:64,proto:ipv4_icmp.PROTO_TCP,src:cli_ip,dst:gw_ip,payload:syn_t})?

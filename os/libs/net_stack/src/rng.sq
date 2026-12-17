@@ -1,0 +1,220 @@
+// Cryptographically keyed PRNG & PRF (SipHash-2-4) for network protocol identifiers (N2):
+// - Entropy source selection: RDRAND -> RDSEED -> TSC+timer fallback (with explicit warning flag)
+// - RFC 6528 TCP Initial Sequence Number (ISN)
+// - RFC 6056 ephemeral port selection (49152..=65535)
+// - Unpredictable DNS TXID (U16) and DHCP XID (U32)
+// - 100% deterministic under `--sim` when seeded explicitly.
+use std.bytebuf
+use pkg.eth_arp
+pub const EPHEMERAL_MIN:U16=49152
+pub const EPHEMERAL_SPAN:U64=16384 // 49152..=65535
+@derive(Eq,Show)
+pub enum EntropySource{
+Rdrand
+Rdseed
+TscFallback
+}
+@derive(Eq,Show)
+pub struct EntropyProbe{
+pub has_rdrand:Bool
+pub has_rdseed:Bool
+pub seed0:U64
+pub seed1:U64
+}
+pub struct NetRng{
+pub k0:U64
+pub k1:U64
+pub counter:U64
+pub source:EntropySource
+pub warn_fallback:Bool
+}
+fn rotl64(x:U64,b:U64)->U64{
+(x<<b)|(x>>(64-b))
+}
+fn sip_round(v0:U64,v1:U64,v2:U64,v3:U64)->(U64,U64,U64,U64){
+var a=v0.wrap_add(v1)
+var b=rotl64(v1,13)^a
+a=rotl64(a,32)
+var c=v2.wrap_add(v3)
+var d=rotl64(v3,16)^c
+a=a.wrap_add(d)
+d=rotl64(d,21)^a
+c=c.wrap_add(b)
+b=rotl64(b,17)^c
+c=rotl64(c,32)
+(a,b,c,d)
+}
+/// Standard SipHash-2-4 keyed 64-bit PRF over `msg` with 128-bit key `(k0, k1)`.
+pub fn siphash24(k0:U64,k1:U64,msg:Bytes)->U64{
+var v0:U64=0x736f6d6570736575^k0
+var v1:U64=0x646f72616e646f6d^k1
+var v2:U64=0x6c7967656e657261^k0
+var v3:U64=0x7465646279746573^k1
+let n=msg.len()
+let full_blocks=n/8
+var i=0
+while i<full_blocks{
+let off=i*8
+var m:U64=0
+var b=0
+while b<8{
+m=m|(msg.byte_at(off+b).to[U64]()<<(b*8).to[U64]())
+b+=1
+}
+v3=v3^m
+let r1=sip_round(v0,v1,v2,v3)
+let r2=sip_round(r1.0,r1.1,r1.2,r1.3)
+v0=r2.0^m
+v1=r2.1
+v2=r2.2
+v3=r2.3
+i+=1
+}
+var last:U64=(n&0xFF).to[U64]()<<56
+let rem_off=full_blocks*8
+var r=0
+while rem_off+r<n{
+last=last|(msg.byte_at(rem_off+r).to[U64]()<<(r*8).to[U64]())
+r+=1
+}
+v3=v3^last
+let r1=sip_round(v0,v1,v2,v3)
+let r2=sip_round(r1.0,r1.1,r1.2,r1.3)
+v0=r2.0^last
+v1=r2.1
+v2=r2.2^0xFF
+v3=r2.3
+let f1=sip_round(v0,v1,v2,v3)
+let f2=sip_round(f1.0,f1.1,f1.2,f1.3)
+let f3=sip_round(f2.0,f2.1,f2.2,f2.3)
+let f4=sip_round(f3.0,f3.1,f3.2,f3.3)
+f4.0^f4.1^f4.2^f4.3
+}
+/// Select the strongest available entropy source: RDRAND -> RDSEED -> TSC+timer fallback (sets `warn_fallback`).
+pub fn new_rng_from_probe(p:EntropyProbe)->NetRng{
+let src=if p.has_rdrand{
+EntropySource.Rdrand
+}else if p.has_rdseed{
+EntropySource.Rdseed
+}else{
+EntropySource.TscFallback
+}
+let warn=src==EntropySource.TscFallback
+// Mix both raw seeds through SipHash-2-4 to whiten low-entropy TSC fallback bits
+var b=bytebuf.new()
+b.put_u32_le((p.seed0&0xFFFFFFFF).to[Int]())
+b.put_u32_le(((p.seed0>>32)&0xFFFFFFFF).to[Int]())
+b.put_u32_le((p.seed1&0xFFFFFFFF).to[Int]())
+b.put_u32_le(((p.seed1>>32)&0xFFFFFFFF).to[Int]())
+let raw=b.finish()
+let k0=siphash24(p.seed0^0xA5A5A5A5A5A5A5A5,p.seed1,raw)
+let k1=siphash24(p.seed1^0x5A5A5A5A5A5A5A5A,k0,raw)
+NetRng{k0:k0,k1:k1,counter:1,source:src,warn_fallback:warn}
+}
+/// Deterministic seeded RNG for `--sim` and host unit tests.
+pub fn new_seeded_rng(seed0:U64,seed1:U64)->NetRng{
+new_rng_from_probe(EntropyProbe{has_rdrand:false,has_rdseed:false,seed0:seed0,seed1:seed1})
+}
+fn next_u64(mut rng:NetRng,domain:U8)->U64{
+var b=bytebuf.new()
+b.push(domain.to[Int]())
+let c=rng.counter
+rng.counter=c.wrap_add(1)
+var i=0
+while i<8{
+b.push(((c>>(i*8).to[U64]())&0xFF).to[Int]())
+i+=1
+}
+siphash24(rng.k0,rng.k1,b.finish())
+}
+/// RFC 6528 TCP ISN: `M + F(local_ip, local_port, remote_ip, remote_port, secret_key)`.
+pub fn tcp_isn(rng:NetRng,local_ip:eth_arp.Ipv4Addr,local_port:U16,remote_ip:eth_arp.Ipv4Addr,remote_port:U16,clock_ticks:U32)->U32{
+var b=bytebuf.new()
+b.push(0x01)
+b.push(local_ip.a.to[Int]())
+b.push(local_ip.b.to[Int]())
+b.push(local_ip.c.to[Int]())
+b.push(local_ip.d.to[Int]())
+b.put_u16_be(local_port.to[Int]())
+b.push(remote_ip.a.to[Int]())
+b.push(remote_ip.b.to[Int]())
+b.push(remote_ip.c.to[Int]())
+b.push(remote_ip.d.to[Int]())
+b.put_u16_be(remote_port.to[Int]())
+let h=siphash24(rng.k0,rng.k1,b.finish())
+clock_ticks.wrap_add((h&0xFFFFFFFF).to[U32]())
+}
+/// RFC 6056 Algorithm 3 ephemeral port in `49152..=65535`.
+pub fn ephemeral_port(mut rng:NetRng,local_ip:eth_arp.Ipv4Addr,remote_ip:eth_arp.Ipv4Addr,remote_port:U16)->U16{
+var b=bytebuf.new()
+b.push(0x02)
+b.push(local_ip.a.to[Int]())
+b.push(local_ip.b.to[Int]())
+b.push(local_ip.c.to[Int]())
+b.push(local_ip.d.to[Int]())
+b.push(remote_ip.a.to[Int]())
+b.push(remote_ip.b.to[Int]())
+b.push(remote_ip.c.to[Int]())
+b.push(remote_ip.d.to[Int]())
+b.put_u16_be(remote_port.to[Int]())
+let offset=siphash24(rng.k0,rng.k1,b.finish())
+let step=rng.counter
+rng.counter=step.wrap_add(1)
+let idx=(offset.wrap_add(step)%EPHEMERAL_SPAN).to[U16]()
+EPHEMERAL_MIN.wrap_add(idx)
+}
+/// Unpredictable non-zero DNS transaction ID (U16).
+pub fn dns_txid(mut rng:NetRng)->U16{
+let v=(next_u64(mut rng,0x03)&0xFFFF).to[U16]()
+if v==0{1}else{v}
+}
+/// Unpredictable non-zero DHCP transaction ID (U32).
+pub fn dhcp_xid(mut rng:NetRng)->U32{
+let v=(next_u64(mut rng,0x04)&0xFFFFFFFF).to[U32]()
+if v==0{1}else{v}
+}
+test"N2: SipHash-2-4 RFC reference vector, entropy fallback warning, and RFC 6528/6056 generators"{
+// Reference SipHash-2-4 vector from Aumasson & Bernstein (2012):
+// key = 00 01 .. 0f (k0 = 0x0706050403020100, k1 = 0x0f0e0d0c0b0a0908)
+// msg = 00 01 .. 0e (15 bytes) -> 0xa129ca6149be45e5
+let k0:U64=0x0706050403020100
+let k1:U64=0x0F0E0D0C0B0A0908
+let msg15=Bytes.of([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14])
+assert siphash24(k0,k1,msg15)==0xA129CA6149BE45E5
+// Entropy source priority: RDRAND > RDSEED > TSC fallback (with warning)
+let r_rand=new_rng_from_probe(EntropyProbe{has_rdrand:true,has_rdseed:true,seed0:1,seed1:2})
+assert r_rand.source==EntropySource.Rdrand and not r_rand.warn_fallback
+let r_seed=new_rng_from_probe(EntropyProbe{has_rdrand:false,has_rdseed:true,seed0:1,seed1:2})
+assert r_seed.source==EntropySource.Rdseed and not r_seed.warn_fallback
+let r_tsc=new_rng_from_probe(EntropyProbe{has_rdrand:false,has_rdseed:false,seed0:12345,seed1:67890})
+assert r_tsc.source==EntropySource.TscFallback and r_tsc.warn_fallback
+// RFC 6528 TCP ISN depends on 4-tuple and advances monotonically with clock
+let c_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
+let s_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
+let isn1=tcp_isn(r_tsc,c_ip,50001,s_ip,18080,100)
+let isn2=tcp_isn(r_tsc,c_ip,50001,s_ip,18080,105)
+let isn_other=tcp_isn(r_tsc,c_ip,50002,s_ip,18080,100)
+assert isn2.wrap_sub(isn1)==5
+assert isn1!=isn_other and isn1!=1000
+// RFC 6056 ephemeral port in 49152..=65535, DNS TXID != 0x51D5, DHCP XID != 0x51C0D055
+var r1=new_seeded_rng(0x1122334455667788,0x99AABBCCDDEEFF00)
+var r2=new_seeded_rng(0x1122334455667788,0x99AABBCCDDEEFF00)
+let p1=ephemeral_port(mut r1,c_ip,s_ip,18080)
+let p2=ephemeral_port(mut r2,c_ip,s_ip,18080)
+assert p1==p2 and p1>=EPHEMERAL_MIN and p1!=42000 and p1!=53000
+let tx1=dns_txid(mut r1)
+let tx2=dns_txid(mut r2)
+assert tx1==tx2 and tx1!=0 and tx1!=0x51D5
+let xid1=dhcp_xid(mut r1)
+let xid2=dhcp_xid(mut r2)
+assert xid1==xid2 and xid1!=0 and xid1!=0x51C0D055
+}
+prop"N2: ephemeral_port always stays in RFC 6056 range and is deterministic per seed"(s0:U64,s1:U64,rport:U16){
+let c_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
+let s_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
+var a=new_seeded_rng(s0,s1)
+var b=new_seeded_rng(s0,s1)
+let pa=ephemeral_port(mut a,c_ip,s_ip,rport)
+let pb=ephemeral_port(mut b,c_ip,s_ip,rport)
+assert pa==pb and pa>=EPHEMERAL_MIN
+}

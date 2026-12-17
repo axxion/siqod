@@ -35,6 +35,34 @@ pub io_apics:List[IoApic]
 pub isos:List[IsoEntry]
 pub x2apic_ids:List[U32]
 }
+@derive(Eq,Show)
+pub struct XsdtInfo{
+pub entries:List[U64]
+}
+@derive(Eq,Show)
+pub struct FadtInfo{
+pub pm_tmr_blk:U32
+pub pm_tmr_32bit:Bool
+pub reset_reg_addr:U64
+pub reset_value:U8
+}
+@derive(Eq,Show)
+pub struct HpetInfo{
+pub base_addr:U64
+pub hpet_num:U8
+pub min_tick:U16
+}
+@derive(Eq,Show)
+pub struct McfgEntry{
+pub base_addr:U64
+pub seg_group:U16
+pub start_bus:U8
+pub end_bus:U8
+}
+@derive(Eq,Show)
+pub struct McfgInfo{
+pub entries:List[McfgEntry]
+}
 /// ACPI byte sum mod 256 over `bs[off .. off + len]`. Valid tables sum to 0.
 pub fn acpi_checksum(bs:List[U8],off:Int,len:Int)->Res[U8,Str]{
 if off<0 or len<0 or off+len>bs.len(){
@@ -163,6 +191,102 @@ off+=elen
 }
 ok(MadtInfo{local_apic_addr:lapic_addr,has_legacy_pic:has_pic,local_apics:lapics,io_apics:ioapics,isos:isos,x2apic_ids:x2s})
 }
+/// Parse and validate an ACPI XSDT ("XSDT") table returning 64-bit physical pointers to SDTs.
+pub fn parse_xsdt(bs:List[U8])->Res[XsdtInfo,Str]{
+if bs.len()<36{
+return err("XSDT shorter than 36-byte header")
+}
+if not match_ascii(bs,0,"XSDT"){
+return err("invalid XSDT signature")
+}
+let total_len=uefi_mem.read_u32_le(bs,4)?.to[Int]()
+if total_len<36 or total_len>bs.len() or((total_len-36)&7)!=0{
+return err("invalid XSDT length")
+}
+if acpi_checksum(bs,0,total_len)?!=0{
+return err("invalid XSDT checksum")
+}
+var entries:List[U64]=[]
+var off=36
+while off<total_len{
+entries.push(uefi_mem.read_u64_le(bs,off)?)
+off+=8
+}
+ok(XsdtInfo{entries:entries})
+}
+/// Parse and validate an ACPI FADT ("FACP") table for PM Timer I/O port and Reset register.
+pub fn parse_fadt(bs:List[U8])->Res[FadtInfo,Str]{
+if bs.len()<116{
+return err("FADT shorter than 116 bytes")
+}
+if not match_ascii(bs,0,"FACP"){
+return err("invalid FADT signature")
+}
+let total_len=uefi_mem.read_u32_le(bs,4)?.to[Int]()
+if total_len<116 or total_len>bs.len(){
+return err("invalid FADT length")
+}
+if acpi_checksum(bs,0,total_len)?!=0{
+return err("invalid FADT checksum")
+}
+let pm_tmr=uefi_mem.read_u32_le(bs,76)?
+let flags=uefi_mem.read_u32_le(bs,112)?
+let is_32bit=(flags&0x100)!=0
+var rst_addr:U64=0
+var rst_val:U8=0
+if total_len>=129{
+rst_addr=uefi_mem.read_u64_le(bs,120)?
+rst_val=bs[128]
+}
+ok(FadtInfo{pm_tmr_blk:pm_tmr,pm_tmr_32bit:is_32bit,reset_reg_addr:rst_addr,reset_value:rst_val})
+}
+/// Parse and validate an ACPI HPET ("HPET") table for MMIO base address.
+pub fn parse_hpet(bs:List[U8])->Res[HpetInfo,Str]{
+if bs.len()<56{
+return err("HPET shorter than 56 bytes")
+}
+if not match_ascii(bs,0,"HPET"){
+return err("invalid HPET signature")
+}
+let total_len=uefi_mem.read_u32_le(bs,4)?.to[Int]()
+if total_len<56 or total_len>bs.len(){
+return err("invalid HPET length")
+}
+if acpi_checksum(bs,0,total_len)?!=0{
+return err("invalid HPET checksum")
+}
+let base_addr=uefi_mem.read_u64_le(bs,44)?
+let hpet_num=bs[52]
+let min_tick=read_u16_le(bs,53)?
+ok(HpetInfo{base_addr:base_addr,hpet_num:hpet_num,min_tick:min_tick})
+}
+/// Parse and validate an ACPI MCFG ("MCFG") PCIe ECAM table.
+pub fn parse_mcfg(bs:List[U8])->Res[McfgInfo,Str]{
+if bs.len()<44{
+return err("MCFG shorter than 44 bytes")
+}
+if not match_ascii(bs,0,"MCFG"){
+return err("invalid MCFG signature")
+}
+let total_len=uefi_mem.read_u32_le(bs,4)?.to[Int]()
+if total_len<44 or total_len>bs.len() or((total_len-44)&15)!=0{
+return err("invalid MCFG length")
+}
+if acpi_checksum(bs,0,total_len)?!=0{
+return err("invalid MCFG checksum")
+}
+var entries:List[McfgEntry]=[]
+var off=44
+while off<total_len{
+let base=uefi_mem.read_u64_le(bs,off)?
+let seg=read_u16_le(bs,off+8)?
+let sb=bs[off+10]
+let eb=bs[off+11]
+entries.push(McfgEntry{base_addr:base,seg_group:seg,start_bus:sb,end_bus:eb})
+off+=16
+}
+ok(McfgInfo{entries:entries})
+}
 fn fix_checksum(mut bs:List[U8],csum_pos:Int,len:Int){
 bs[csum_pos]=0
 let s=acpi_checksum(bs,0,len).unwrap().to[Int]()
@@ -262,4 +386,69 @@ let raw=make_rsdp_v2(rsdt,xsdt)
 let info=parse_rsdp(raw).unwrap()
 assert info.rsdt_addr==rsdt
 assert info.xsdt_addr==xsdt
+}
+fn make_sdt_header(sig:Str,total_len:Int)->List[U8]{
+var b:List[U8]=[]
+for i in 0..4{
+b.push(sig.byte_at(i).to[U8]())
+}
+uefi_mem.write_u32_le(mut b,total_len.to[U32]())
+while b.len()<total_len{
+b.push(0)
+}
+b
+}
+test"acpi xsdt, fadt, hpet, and mcfg parsers validate tables and reject corruption"{
+// XSDT with 2 entries
+var xsdt=make_sdt_header("XSDT",36+16)
+var p1:List[U8]=[]
+uefi_mem.write_u64_le(mut p1,0x7FE02000)
+uefi_mem.write_u64_le(mut p1,0x7FE03000)
+for i in 0..16{
+xsdt[36+i]=p1[i]
+}
+fix_checksum(mut xsdt,9,xsdt.len())
+let xinfo=parse_xsdt(xsdt).unwrap()
+assert xinfo.entries.len()==2 and xinfo.entries[0]==0x7FE02000 and xinfo.entries[1]==0x7FE03000
+var bad_xsdt=xsdt
+bad_xsdt[40]=bad_xsdt[40]^1
+assert parse_xsdt(bad_xsdt).is_err()
+// FADT with PM_TMR_BLK=0x608, 32-bit=false, reset=0xCF9 val=0x06
+var fadt=make_sdt_header("FACP",132)
+fadt[76]=0x08
+fadt[77]=0x06
+fadt[120]=0xF9
+fadt[121]=0x0C
+fadt[128]=0x06
+fix_checksum(mut fadt,9,fadt.len())
+let finfo=parse_fadt(fadt).unwrap()
+assert finfo.pm_tmr_blk==0x0608 and not finfo.pm_tmr_32bit and finfo.reset_reg_addr==0x0CF9 and finfo.reset_value==0x06
+var bad_fadt=fadt
+bad_fadt[76]=bad_fadt[76]^1
+assert parse_fadt(bad_fadt).is_err()
+// HPET at 0xFED00000
+var hpet=make_sdt_header("HPET",56)
+hpet[44]=0x00
+hpet[45]=0x00
+hpet[46]=0xD0
+hpet[47]=0xFE
+hpet[52]=0
+hpet[53]=0x80
+fix_checksum(mut hpet,9,hpet.len())
+let hinfo=parse_hpet(hpet).unwrap()
+assert hinfo.base_addr==0xFED00000 and hinfo.hpet_num==0 and hinfo.min_tick==0x80
+var bad_hpet=hpet
+bad_hpet[0]=65
+assert parse_hpet(bad_hpet).is_err()
+// MCFG at 0xB0000000 buses 0..255
+var mcfg=make_sdt_header("MCFG",44+16)
+mcfg[47]=0xB0
+mcfg[54]=0
+mcfg[55]=255
+fix_checksum(mut mcfg,9,mcfg.len())
+let minfo=parse_mcfg(mcfg).unwrap()
+assert minfo.entries.len()==1 and minfo.entries[0].base_addr==0xB0000000 and minfo.entries[0].end_bus==255
+var bad_mcfg=mcfg
+bad_mcfg[47]=0xC0
+assert parse_mcfg(bad_mcfg).is_err()
 }

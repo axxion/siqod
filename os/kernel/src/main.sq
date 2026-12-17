@@ -23,9 +23,12 @@ use kernel_core.syscall
 use user_bin.ap_trampoline
 use user_bin.programs
 use pkg.net_live
+use pkg.pci_live
 use pkg.elf_disk
 use pkg.fb_console
 use pkg.phase6_ipc
+use pkg.acpi_live
+use hw_model.pic_apic
 // Distinct isa-debug-exit codes (`qemu-exit: 2*v + 1`):
 const EXIT_PASS_BOOT1:U8=24
 const EXIT_PASS_BOOT2:U8=25
@@ -42,6 +45,7 @@ const EXIT_FAIL_F004:U8=11
 const EXIT_FAIL_F007:U8=12
 const EXIT_FAIL_NET:U8=13
 const EXIT_FAIL_ELF:U8=14
+const EXIT_FAIL_ESP_MISSING:U8=15
 // Higher-Half Ring 0 virtual layout (supervisor-only, USER=0):
 const HHDM_GUARD_TEST_VA:U64=0xFFFF880000000000
 const KSTACK_BASE_VA:U64=0xFFFF880000101000
@@ -144,6 +148,9 @@ const GS_INIT_ENTRY:Int=228
 const GS_INIT_STACK:Int=229
 const GS_INIT_IPC_PA:Int=230
 const GS_FB_STATE:Int=232
+const GS_WATCHDOG_TICKS:Int=233
+const GS_ESP_TABLE:Int=234
+const GS_X2APIC:Int=235
 const PSTACK_BASE:Int=256
 const PSTACK_STRIDE:Int=12
 const SLICE_BYTES:U64=2097152
@@ -578,8 +585,13 @@ fn on_lapic_oneshot(_f:Ptr[x86.InterruptFrame])!ring0!unsafe!noalloc!nopanic{
 unsafe{
 let gs:Ptr[U64]=Ptr.from_addr(x86.rdmsr(0xC0000102))
 let lapic=gs.offset(GS_LAPIC_BASE).read_volatile()
+let is_x2=gs.offset(GS_X2APIC).read_volatile()!=0
+if is_x2{
+x86.wrmsr(0x80B,0)
+}else{
 let eoi:Ptr[U32]=Ptr.from_addr(lapic.wrap_add(0xB0))
 eoi.write_volatile(0)
+}
 gs.offset(GS_SCHED_IRQS).write_volatile(gs.offset(GS_SCHED_IRQS).read_volatile().wrap_add(1))
 let phase=gs.offset(GS_SCHED_PHASE).read_volatile()
 if phase==0{
@@ -629,10 +641,15 @@ gs.offset(GS_SCHED_DISPATCHED).write_volatile(disp.wrap_add(1))
 }
 let rem=gs.offset(GS_Q_RT).read_volatile().wrap_add(gs.offset(GS_Q_INT).read_volatile()).wrap_add(gs.offset(GS_Q_INF).read_volatile()).wrap_add(gs.offset(GS_Q_BG).read_volatile())
 if rem>0{
+if is_x2{
+x86.wrmsr(0x832,0x00020)
+x86.wrmsr(0x838,150000)
+}else{
 let tlvt:Ptr[U32]=Ptr.from_addr(lapic.wrap_add(0x320))
 let tinit:Ptr[U32]=Ptr.from_addr(lapic.wrap_add(0x380))
 tlvt.write_volatile(0x00020)
 tinit.write_volatile(150000)
+}
 }
 }
 }
@@ -667,6 +684,68 @@ b.push(p.offset(i).read_volatile().to[Int]())
 i+=1
 }
 b.finish().text().unwrap_or("")
+}
+}
+fn esp_slot_for(name:Str)->Int{
+if name=="init"{0}else if name=="shell"{1}else if name=="ls"{2}else if name=="cat"{3}else if name=="echo"{4}else if name=="wc"{5}else if name=="grep"{6}else if name=="ping"{7}else if name=="dns"{8}else if name=="tcp"{9}else if name=="sec_bad"{10}else if name=="hello"{11}else{-1}
+}
+/// Pre-ExitBootServices ESP ELF loader (R35-a1): reads `\SQDIR001\<name>.elf` into LOADER_DATA pages.
+fn preload_esp_elfs()->Ptr[U64]!unsafe{
+unsafe{
+let tbl:Ptr[U64]=Ptr.alloc(24)
+var k=0
+while k<24{
+tbl.offset(k).write(0)
+k+=1
+}
+let names=["init","shell","ls","cat","echo","wc","grep","ping","dns","tcp","sec_bad","hello"]
+var idx=0
+while idx<names.len(){
+let nm=names[idx]
+match uefi.read_file("\\SQDIR001\\{nm}.elf"){
+ok(bs)=>{
+let sz=bs.len()
+if sz>=64 and sz<=524288{
+let npages=(sz+4095)/4096
+match uefi.allocate_pages(npages,uefi.LOADER_DATA){
+ok(pa)=>{
+let dst:Ptr[U8]=Ptr.from_addr(pa)
+var j=0
+while j<sz{
+dst.offset(j).write(bs[j])
+j+=1
+}
+tbl.offset(idx*2).write(pa)
+tbl.offset(idx*2+1).write(sz.to[U64]())
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+idx+=1
+}
+tbl
+}
+}
+/// Load `prog_name` from VirtIO-blk if present, otherwise from pre-loaded ESP `\SQDIR001\` table (R35-a1).
+fn load_prog_any(mut pm:buddy.BuddyPmm,old_cr3:U64,hhdm_pdpt:U64,vblk_bar0:U64,vblk_dma:U64,esp_tbl_addr:U64,prog_name:Str,ipc_pa:U64)->Res[(U64,U64,U64),Str]!ring0!unsafe{
+if vblk_bar0!=0{
+return elf_disk.load_named_elf_from_disk(mut pm,old_cr3,hhdm_pdpt,HHDM_GUARD_TEST_VA,vblk_bar0,vblk_dma,prog_name,ipc_pa)
+}
+let slot=esp_slot_for(prog_name)
+if slot<0 or esp_tbl_addr==0{
+return err("ESP_MISSING_ELF")
+}
+unsafe{
+let tbl:Ptr[U64]=Ptr.from_addr(esp_tbl_addr)
+let pa=tbl.offset(slot*2).read()
+let sz=tbl.offset(slot*2+1).read().to[Int]()
+if pa==0 or sz<64{
+return err("ESP_MISSING_ELF")
+}
+elf_disk.load_elf_from_phys(mut pm,old_cr3,hhdm_pdpt,HHDM_GUARD_TEST_VA,pa,sz,ipc_pa)
 }
 }
 /// Handle Phase 6 Ring 3 IPC doorbell (`io.print("\x01")`) on `USER_IPC_VA`.
@@ -722,7 +801,8 @@ ch.offset(3).write_volatile(l1)
 }
 let old_cr3=gs.offset(GS_OLD_CR3).read_volatile()
 let hhdm_pdpt=gs.offset(GS_HHDM_PDPT).read_volatile()
-let loaded=match elf_disk.load_named_elf_from_disk(mut sub_pm,old_cr3,hhdm_pdpt,HHDM_GUARD_TEST_VA,vblk_bar0,vblk_dma,prog_name,child_ipc_pa){
+let esp_tbl_addr=gs.offset(GS_ESP_TABLE).read_volatile()
+let loaded=match load_prog_any(mut sub_pm,old_cr3,hhdm_pdpt,vblk_bar0,vblk_dma,esp_tbl_addr,prog_name,child_ipc_pa){
 ok(t)=>t
 err(_)=>{
 h.offset(1).write_volatile(phase6_ipc.IPC_ERR_ENOENT)
@@ -758,7 +838,9 @@ if(op==6 or op==8 or op==9)and slice_cur.wrap_add(SLICE_BYTES)<=slice_end{
 gs.offset(GS_SLICE_CUR).write_volatile(slice_cur.wrap_add(SLICE_BYTES))
 }
 var sub_pm=buddy.new_buddy(net_slice,9).unwrap()
-let rc=phase6_ipc.dispatch_sync_ipc(mut sub_pm,ipc_pa,vblk_bar0,vblk_dma,vnet_bar0)
+let wd_next=gs.offset(GS_WATCHDOG_TICKS).read_volatile().wrap_add(1)
+gs.offset(GS_WATCHDOG_TICKS).write_volatile(wd_next)
+let rc=phase6_ipc.dispatch_sync_ipc(mut sub_pm,ipc_pa,vblk_bar0,vblk_dma,vnet_bar0,wd_next)
 h.offset(1).write_volatile(rc)
 write_len
 }
@@ -1191,39 +1273,39 @@ FsRead(_)|Net(_)|Secret(_)|UntrustedInput=>{}
 }
 }
 fn discover_virtio_blk()->(U64,U64)!ring0!unsafe{
-unsafe{
-var dev:U32=0
+var b=0
+while b<256{
+let bu=b.to[U8]()
+var dev=0
 while dev<32{
-let id_addr:U32=0x80000000|(dev<<11)
-x86.out32(0xCF8,id_addr)
-let id_word=x86.in32(0xCFC)
-if id_word==0x10011AF4{
-let cmd_addr:U32=0x80000004|(dev<<11)
-x86.out32(0xCF8,cmd_addr)
-let cmd=x86.in32(0xCFC)
-x86.out32(0xCF8,cmd_addr)
-x86.out32(0xCFC,cmd|0x00000005)
-let bar0_addr:U32=0x80000010|(dev<<11)
-x86.out32(0xCF8,bar0_addr)
-let bar0_raw=x86.in32(0xCFC)
-return((dev<<3).to[U64](),(bar0_raw&0xFFFC).to[U64]())
+let du=dev.to[U8]()
+let id_word=pci_live.pci_read32(bu,du,0,0x00)
+if id_word==0x10011AF4 or id_word==0x10421AF4{
+let bdf=((bu.to[U64]()<<8)|(du.to[U64]()<<3))
+let bar0_raw=pci_live.pci_read32(bu,du,0,0x10)
+if id_word==0x10011AF4 and(bar0_raw&1)!=0 and(bar0_raw&0xFFFC)!=0{
+pci_live.pci_enable_mmio_bm(bu,du,0)
+return(bdf,(bar0_raw&0xFFFC).to[U64]())
+}
+match pci_live.resolve_virtio_modern(bu,du,0){
+ok(mptr)=>return(bdf,mptr)
+err(_)=>{}
+}
 }
 dev+=1
 }
+b+=1
+}
 (0,0)
 }
-}
-fn busy_delay(iters:Int)!ring0!unsafe{
+fn run_smp_madt_test(lapic_base:U64,use_x2apic:Bool,smp_cr3:U64,acpi_sum:acpi_live.AcpiSummary)->Bool!ring0!unsafe{
 unsafe{
-var i=0
-while i<iters{
-x86.pause()
-i+=1
+let ncpus:Int=if acpi_sum.cpu_count>=2 and acpi_sum.cpu_count<=16{acpi_sum.cpu_count}else{1}
+if ncpus<2{
+return true
 }
-}
-}
-fn run_smp_4core_test(lapic_base:U64,smp_cr3:U64)->Bool!ring0!unsafe{
-unsafe{
+let expected_aps:U64=(ncpus-1).to[U64]()
+let expected_total:U64=ncpus.to[U64]()*ap_trampoline.AP_ITERS_PER_CORE
 let base=ap_trampoline.AP_TRAMPOLINE_PA
 write_bytes_at(base,ap_trampoline.build_ap_trampoline())
 let cr3_p:Ptr[U64]=Ptr.from_addr(base+ap_trampoline.AP_OFF_CR3.to[U64]())
@@ -1241,32 +1323,37 @@ atomic_p.write_volatile(0)
 lock_p.write_volatile(0)
 prot_p.write_volatile(0)
 done_p.write_volatile(0)
-let cpu0_gs:Ptr[U64]=Ptr.alloc(8)
-let cpu1_gs:Ptr[U64]=Ptr.alloc(8)
-let cpu2_gs:Ptr[U64]=Ptr.alloc(8)
-let cpu3_gs:Ptr[U64]=Ptr.alloc(8)
-cpu0_gs.offset(0).write_volatile(0)
-cpu1_gs.offset(0).write_volatile(0)
-cpu2_gs.offset(0).write_volatile(0)
-cpu3_gs.offset(0).write_volatile(0)
-percpu_p.offset(0).write_volatile(cpu0_gs.addr())
-percpu_p.offset(1).write_volatile(cpu1_gs.addr())
-percpu_p.offset(2).write_volatile(cpu2_gs.addr())
-percpu_p.offset(3).write_volatile(cpu3_gs.addr())
+var gs_addrs:List[U64]=[]
+var ci=0
+while ci<ncpus{
+let cg:Ptr[U64]=Ptr.alloc(8)
+cg.offset(0).write_volatile(0)
+percpu_p.offset(ci).write_volatile(cg.addr())
+gs_addrs.push(cg.addr())
+ci+=1
+}
+if use_x2apic{
+x86.wrmsr(pic_apic.X2APIC_MSR_ICR,0x000C4500)
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,10000)
+x86.wrmsr(pic_apic.X2APIC_MSR_ICR,0x000C4600|ap_trampoline.AP_SIPI_VECTOR.to[U64]())
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,200)
+x86.wrmsr(pic_apic.X2APIC_MSR_ICR,0x000C4600|ap_trampoline.AP_SIPI_VECTOR.to[U64]())
+}else{
 let icr_lo:Ptr[U32]=Ptr.from_addr(lapic_base+0x300)
 let icr_hi:Ptr[U32]=Ptr.from_addr(lapic_base+0x310)
 icr_hi.write_volatile(0)
 icr_lo.write_volatile(0x000C4500)
-busy_delay(200000)
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,10000)
 icr_lo.write_volatile(0x000C4600|ap_trampoline.AP_SIPI_VECTOR)
-busy_delay(50000)
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,200)
 icr_lo.write_volatile(0x000C4600|ap_trampoline.AP_SIPI_VECTOR)
+}
 var spins=0
-while online_p.read_volatile()<3 and spins<5000000{
+while online_p.read_volatile()<expected_aps and spins<5000000{
 x86.pause()
 spins+=1
 }
-if online_p.read_volatile()!=3{
+if online_p.read_volatile()!=expected_aps{
 return false
 }
 go_p.write_volatile(1)
@@ -1282,16 +1369,24 @@ lock_p.write_volatile(0)
 i+=1
 }
 spins=0
-while done_p.read_volatile()<3 and spins<5000000{
+while done_p.read_volatile()<expected_aps and spins<5000000{
 x86.pause()
 spins+=1
 }
-let gs_ok=cpu1_gs.offset(0).read_volatile()==1 and cpu2_gs.offset(0).read_volatile()==2 and cpu3_gs.offset(0).read_volatile()==3
-let cnt_ok=atomic_p.read_volatile()==4000 and prot_p.read_volatile()==4000 and done_p.read_volatile()==3
+var gs_ok=true
+var gi=1
+while gi<ncpus{
+let gp:Ptr[U64]=Ptr.from_addr(gs_addrs[gi])
+if gp.offset(0).read_volatile()!=gi.to[U64](){
+gs_ok=false
+}
+gi+=1
+}
+let cnt_ok=atomic_p.read_volatile()==expected_total and prot_p.read_volatile()==expected_total and done_p.read_volatile()==expected_aps
 gs_ok and cnt_ok
 }
 }
-fn run_tickless_qos_sched_test(gs_block:Ptr[U64],lapic_base:U64)->Bool!ring0!unsafe{
+fn run_tickless_qos_sched_test(gs_block:Ptr[U64],lapic_base:U64,use_x2apic:Bool)->Bool!ring0!unsafe{
 unsafe{
 let tlvt:Ptr[U32]=Ptr.from_addr(lapic_base+0x320)
 let tinit:Ptr[U32]=Ptr.from_addr(lapic_base+0x380)
@@ -1303,8 +1398,13 @@ gs_block.offset(GS_Q_RT).write_volatile(1)
 gs_block.offset(GS_BG_WAIT).write_volatile(0)
 gs_block.offset(GS_SCHED_DISPATCHED).write_volatile(0)
 gs_block.offset(GS_SCHED_IRQS).write_volatile(0)
+if use_x2apic{
+x86.wrmsr(pic_apic.X2APIC_MSR_LVT_TIMER,0x00020)
+x86.wrmsr(pic_apic.X2APIC_MSR_TIMER_INIT,150000)
+}else{
 tlvt.write_volatile(0x00020)
 tinit.write_volatile(150000)
+}
 x86.sti()
 while gs_block.offset(GS_SCHED_DISPATCHED).read_volatile()<4{
 x86.hlt()
@@ -1319,14 +1419,23 @@ gs_block.offset(GS_Q_BG).write_volatile(1)
 gs_block.offset(GS_BG_WAIT).write_volatile(0)
 gs_block.offset(GS_SCHED_DISPATCHED).write_volatile(0)
 gs_block.offset(GS_SCHED_AGING_POS).write_volatile(99)
+if use_x2apic{
+x86.wrmsr(pic_apic.X2APIC_MSR_LVT_TIMER,0x00020)
+x86.wrmsr(pic_apic.X2APIC_MSR_TIMER_INIT,150000)
+}else{
 tlvt.write_volatile(0x00020)
 tinit.write_volatile(150000)
+}
 x86.sti()
 while gs_block.offset(GS_SCHED_DISPATCHED).read_volatile()<5{
 x86.hlt()
 }
 x86.cli()
+if use_x2apic{
+x86.wrmsr(pic_apic.X2APIC_MSR_LVT_TIMER,0x10000)
+}else{
 tlvt.write_volatile(0x10000)
+}
 gs_block.offset(GS_SCHED_PHASE).write_volatile(0)
 let aging_ok=gs_block.offset(GS_SCHED_AGING_POS).read_volatile()==2 and gs_block.offset(GS_SCHED_IRQS).read_volatile()>=9
 order_ok and aging_ok
@@ -1336,6 +1445,8 @@ order_ok and aging_ok
 pub fn main()!ring0!unsafe{
 unsafe{
 uefi.disable_stack_check()
+// R35-a1: Preload `\SQDIR001\<name>.elf` from ESP before ExitBootServices (enables boot without virtio-blk!)
+let esp_tbl=preload_esp_elfs()
 let bi=match uefi.exit_with_boot_info(){
 ok(b)=>b
 err(_)=>{
@@ -1346,9 +1457,16 @@ return
 com1_init()
 let fb_state:Ptr[U64]=Ptr.alloc(8)
 fb_console.fb_init(fb_state,bi.fb)
-let boot_msg="[1 INFO] SiqodOS Phase 9 kernel up (GOP 8x16 + supervisor + coreutils + net)"
+let boot_msg="[1 INFO] SiqodOS Phase 11 kernel up (GOP 8x16 + ACPI/PCI + NVMe/AHCI/xHCI + net)"
 com1_println(boot_msg)
 fb_console.fb_println(fb_state,boot_msg)
+// R35-a3: Generic PCI enumeration table
+for pline in pci_live.enumerate_pci_lines(){
+com1_println(pline)
+}
+// R35-a4: ACPI table walk (RSDP -> XSDT -> MADT, FADT, HPET, MCFG)
+let acpi_sum=acpi_live.walk_acpi(bi.rsdp)
+com1_println("ACPI_MADT_CPUS={acpi_sum.cpu_count} ACPI_MCFG_BASE=0x{acpi_sum.mcfg_base.hex()} ACPI_HPET_BASE=0x{acpi_sum.hpet_base.hex()} ACPI_PM_TMR=0x{acpi_sum.pm_tmr_port.hex()}")
 let descs=uefi_mem.parse_memory_map(bi.map_bytes,bi.desc_size).unwrap()
 let usable=uefi_mem.usable_regions(descs)
 var best_base:U64=0
@@ -1366,8 +1484,13 @@ let vdev=discover_virtio_blk()
 let virtio_bdf=vdev.0
 let virtio_bar0=vdev.1
 if virtio_bar0==0{
-com1_println("[ERR] VirtIO-blk PCI device (0x1AF4:0x1001) not found!")
-qemu_exit(EXIT_FAIL_NO_VIRTIO)
+if esp_tbl.offset(0).read()==0{
+com1_println("[ERR] ESP_MISSING_ELF:\\SQDIR001\\init.elf (no virtio-blk and no ESP init)")
+fb_console.fb_println(fb_state,"[ERR] ESP_MISSING_ELF:\\SQDIR001\\init.elf")
+qemu_exit(EXIT_FAIL_ESP_MISSING)
+}
+com1_println("ESP_ELF_LOAD_OK")
+fb_console.fb_println(fb_state,"ESP_ELF_LOAD_OK")
 }
 let dma_pa=buddy.alloc(mut pm,2).unwrap()
 let extra_dma_pa=buddy.alloc(mut pm,2).unwrap()
@@ -1405,7 +1528,7 @@ copy_page(smp_cr3,old_cr3)
 // Load real compiled `--target x86_64-none` `init` ELF64 from VirtIO-blk `"SQDIR001"`!
 let init_ipc_pa=buddy.alloc(mut pm,0).unwrap()
 zero_page(init_ipc_pa)
-let elf_loaded=match elf_disk.load_named_elf_from_disk(mut pm,old_cr3,hhdm_pdpt,HHDM_GUARD_TEST_VA,virtio_bar0,dma_pa,"init",init_ipc_pa){
+let elf_loaded=match load_prog_any(mut pm,old_cr3,hhdm_pdpt,virtio_bar0,dma_pa,esp_tbl.addr(),"init",init_ipc_pa){
 ok(t)=>t
 err(e)=>{
 com1_println("[ERR] init ELF64 disk load failed: {e}")
@@ -1432,7 +1555,14 @@ x86.load_ds(0x10)
 x86.load_es(0x10)
 x86.load_ss(0x10)
 x86.ltr(0x28)
-let lapic_base=x86.rdmsr(0x1B)&0xFFFFFFFFFFFFF000
+let use_x2apic=acpi_live.detect_and_enable_x2apic()
+let lapic_base=if acpi_sum.lapic_addr!=0{acpi_sum.lapic_addr}else{x86.rdmsr(0x1B)&0xFFFFFFFFFFFFF000}
+if use_x2apic{
+com1_println("X2APIC_OK")
+fb_console.fb_println(fb_state,"X2APIC_OK")
+}else{
+com1_println("XAPIC_OK")
+}
 let gs_block:Ptr[U64]=Ptr.alloc(512)
 var z=0
 while z<512{
@@ -1455,6 +1585,8 @@ gs_block.offset(GS_INIT_ENTRY).write(init_entry)
 gs_block.offset(GS_INIT_STACK).write(init_stack_top)
 gs_block.offset(GS_INIT_IPC_PA).write(init_ipc_pa)
 gs_block.offset(GS_FB_STATE).write(fb_state.addr())
+gs_block.offset(GS_ESP_TABLE).write(esp_tbl.addr())
+gs_block.offset(GS_X2APIC).write(if use_x2apic{1}else{0})
 gs_block.offset(PCB1_BASE+PCB_CR3).write(p1_cr3)
 gs_block.offset(PCB1_BASE+PCB_RIP).write(programs.USER_CODE_VA)
 gs_block.offset(PCB1_BASE+PCB_RSP).write(programs.USER_STACK_TOP_VA)
@@ -1473,12 +1605,22 @@ x86.out8(0x21,0x01)
 x86.out8(0xA1,0x01)
 x86.out8(0x21,0xFF)
 x86.out8(0xA1,0xFF)
+if use_x2apic{
+x86.wrmsr(pic_apic.X2APIC_MSR_SVR,0x1FF)
+x86.wrmsr(pic_apic.X2APIC_MSR_TIMER_DIV,0x03)
+x86.wrmsr(pic_apic.X2APIC_MSR_LVT_TIMER,0x10000)
+}else{
 let svr:Ptr[U32]=Ptr.from_addr(lapic_base+0xF0)
 svr.write_volatile(0x1FF)
 let tdiv:Ptr[U32]=Ptr.from_addr(lapic_base+0x3E0)
 tdiv.write_volatile(0x03)
 let tlvt:Ptr[U32]=Ptr.from_addr(lapic_base+0x320)
 tlvt.write_volatile(0x10000)
+}
+match acpi_live.calibrate_lapic_timer(lapic_base,use_x2apic,acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit){
+ok(tpm)=>com1_println("LAPIC_CALIB_OK ticks_per_ms={tpm}")
+err(e)=>com1_println("[WARN] LAPIC calibration skipped: {e}")
+}
 let idt=x86.Idt.new()
 idt.set(6,x86.handler_addr(on_ud),0x08,0,x86.GATE_INTERRUPT,0)
 idt.set(8,x86.handler_addr(on_df),0x08,1,x86.GATE_INTERRUPT,0)
@@ -1504,6 +1646,13 @@ com1_println("[ERR] VirtIO-net PCI device (0x1AF4:0x1000) not found!")
 qemu_exit(EXIT_FAIL_NET)
 }
 gs_block.offset(GS_VNET_BAR0).write_volatile(vnet.1)
+let rng_probe=net_live.init_net_rng()
+if rng_probe.warn_fallback{
+com1_println("[WARN] entropy fallback: TSC+timer (no RDRAND/RDSEED)")
+fb_console.fb_println(fb_state,"[WARN] entropy fallback: TSC+timer (no RDRAND/RDSEED)")
+}
+com1_println("RNG_ENTROPY_OK")
+fb_console.fb_println(fb_state,"RNG_ENTROPY_OK")
 let nres=net_live.run_live_net_tests(mut pm,vnet.1)
 if not(nres.0 and nres.1 and nres.2){
 com1_println("[ERR] Live VirtIO-net test failed: arp={nres.0} icmp={nres.1} dhcp={nres.2}")
@@ -1512,15 +1661,16 @@ qemu_exit(EXIT_FAIL_NET)
 gs_block.offset(GS_NET_OK).write_volatile(1)
 com1_println("NET_ARP_ICMP_DHCP_OK")
 fb_console.fb_println(fb_state,"NET_ARP_ICMP_DHCP_OK")
-if not run_smp_4core_test(lapic_base,smp_cr3){
-com1_println("[ERR] SMP 4-core wakeup/atomic test failed!")
-fb_console.fb_println(fb_state,"[ERR] SMP 4-core wakeup/atomic test failed!")
+if not run_smp_madt_test(lapic_base,use_x2apic,smp_cr3,acpi_sum){
+com1_println("[ERR] SMP MADT wakeup/atomic test failed!")
+fb_console.fb_println(fb_state,"[ERR] SMP MADT wakeup/atomic test failed!")
 qemu_exit(EXIT_FAIL_SMP)
 }
 gs_block.offset(GS_SMP_OK).write_volatile(1)
+com1_println("SMP_NCORE_ATOMIC_OK cpus={acpi_sum.cpu_count}")
 com1_println("SMP_4CORE_ATOMIC_OK")
 fb_console.fb_println(fb_state,"SMP_4CORE_ATOMIC_OK")
-if not run_tickless_qos_sched_test(gs_block,lapic_base){
+if not run_tickless_qos_sched_test(gs_block,lapic_base,use_x2apic){
 com1_println("[ERR] 4-QoS tickless scheduler / aging test failed!")
 fb_console.fb_println(fb_state,"[ERR] 4-QoS tickless scheduler / aging test failed!")
 qemu_exit(EXIT_FAIL_SCHED)

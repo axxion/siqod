@@ -5,6 +5,7 @@ use std.x86
 use arch_x86.pml4
 use mm.buddy
 use kernel_core.elf_loader
+use hw_model.virtio_pci_cap
 pub const USER_IPC_VA:U64=0x00000080005F0000
 pub const DIR_SECTOR:U64=32
 pub const FS_SECTOR_COUNT:Int=32
@@ -29,8 +30,139 @@ i+=1
 }
 }
 }
-/// Perform one Legacy VirtIO-blk 512-byte sector READ (`is_write=false`) or WRITE (`is_write=true`).
+/// Perform one Modern VirtIO 1.2 (MMIO) 512-byte sector READ or WRITE.
+fn virtio_blk_modern_io(cfg_ptr_addr:U64,dma_pa:U64,sector:U64,is_write:Bool,wdata:Bytes,dst_pa:U64)->Res[Bytes,Str]!unsafe{
+unsafe{
+let cfg:Ptr[U64]=Ptr.from_addr(cfg_ptr_addr)
+let common=cfg.offset(0).read()
+let notify_base=cfg.offset(1).read()
+let notify_mult=cfg.offset(2).read()
+var z:U64=0
+while z<4{
+zero_page(dma_pa+z*4096)
+z+=1
+}
+let p_status:Ptr[U8]=Ptr.from_addr(common+virtio_pci_cap.COMMON_DEV_STATUS)
+let p_df_sel:Ptr[U32]=Ptr.from_addr(common+virtio_pci_cap.COMMON_DRV_FEAT_SEL)
+let p_df:Ptr[U32]=Ptr.from_addr(common+virtio_pci_cap.COMMON_DRV_FEAT)
+let p_qsel:Ptr[U16]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_SELECT)
+let p_qsz:Ptr[U16]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_SIZE)
+let p_qen:Ptr[U16]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_ENABLE)
+let p_qnoff:Ptr[U16]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_NOTIFY_OFF)
+let p_qdesc:Ptr[U64]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_DESC)
+let p_qdrv:Ptr[U64]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_DRIVER)
+let p_qdev:Ptr[U64]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_DEVICE)
+// Reset -> ACK|DRIVER -> negotiate VIRTIO_F_VERSION_1 -> FEATURES_OK
+p_status.write_volatile(0)
+p_status.write_volatile(virtio_pci_cap.VIRTIO_STATUS_ACK|virtio_pci_cap.VIRTIO_STATUS_DRIVER)
+p_df_sel.write_volatile(0)
+p_df.write_volatile(0)
+p_df_sel.write_volatile(1)
+p_df.write_volatile(virtio_pci_cap.VIRTIO_F_VERSION_1_HI)
+p_status.write_volatile(virtio_pci_cap.VIRTIO_STATUS_ACK|virtio_pci_cap.VIRTIO_STATUS_DRIVER|virtio_pci_cap.VIRTIO_STATUS_FEATURES_OK)
+if(p_status.read_volatile()&virtio_pci_cap.VIRTIO_STATUS_FEATURES_OK)==0{
+return err("virtio-blk modern FEATURES_OK rejected")
+}
+p_qsel.write_volatile(0)
+p_qsz.write_volatile(16)
+let avail_pa=dma_pa+0x1000
+let used_pa=dma_pa+0x2000
+let hdr_pa=dma_pa+0x3000
+let dat_pa=dma_pa+0x3040
+let sts_pa=dma_pa+0x3240
+p_qdesc.write_volatile(dma_pa)
+p_qdrv.write_volatile(avail_pa)
+p_qdev.write_volatile(used_pa)
+let qnoff=p_qnoff.read_volatile().to[U64]()
+p_qen.write_volatile(1)
+p_status.write_volatile(virtio_pci_cap.VIRTIO_STATUS_ACK|virtio_pci_cap.VIRTIO_STATUS_DRIVER|virtio_pci_cap.VIRTIO_STATUS_FEATURES_OK|virtio_pci_cap.VIRTIO_STATUS_DRIVER_OK)
+if is_write{
+if wdata.len()!=512{
+return err("write sector requires 512 bytes")
+}
+let dp:Ptr[U8]=Ptr.from_addr(dat_pa)
+var j=0
+while j<512{
+dp.offset(j).write_volatile(wdata.byte_at(j).to[U8]())
+j+=1
+}
+}
+let h_t:Ptr[U32]=Ptr.from_addr(hdr_pa)
+let h_r:Ptr[U32]=Ptr.from_addr(hdr_pa+4)
+let h_s:Ptr[U64]=Ptr.from_addr(hdr_pa+8)
+h_t.write_volatile(if is_write{1}else{0})
+h_r.write_volatile(0)
+h_s.write_volatile(sector)
+let st_p:Ptr[U8]=Ptr.from_addr(sts_pa)
+st_p.write_volatile(0xFF)
+let d0a:Ptr[U64]=Ptr.from_addr(dma_pa)
+let d0l:Ptr[U32]=Ptr.from_addr(dma_pa+8)
+let d0f:Ptr[U16]=Ptr.from_addr(dma_pa+12)
+let d0n:Ptr[U16]=Ptr.from_addr(dma_pa+14)
+d0a.write_volatile(hdr_pa)
+d0l.write_volatile(16)
+d0f.write_volatile(1)
+d0n.write_volatile(1)
+let d1a:Ptr[U64]=Ptr.from_addr(dma_pa+16)
+let d1l:Ptr[U32]=Ptr.from_addr(dma_pa+24)
+let d1f:Ptr[U16]=Ptr.from_addr(dma_pa+28)
+let d1n:Ptr[U16]=Ptr.from_addr(dma_pa+30)
+d1a.write_volatile(dat_pa)
+d1l.write_volatile(512)
+d1f.write_volatile(if is_write{1}else{3})
+d1n.write_volatile(2)
+let d2a:Ptr[U64]=Ptr.from_addr(dma_pa+32)
+let d2l:Ptr[U32]=Ptr.from_addr(dma_pa+40)
+let d2f:Ptr[U16]=Ptr.from_addr(dma_pa+44)
+let d2n:Ptr[U16]=Ptr.from_addr(dma_pa+46)
+d2a.write_volatile(sts_pa)
+d2l.write_volatile(1)
+d2f.write_volatile(2)
+d2n.write_volatile(0)
+let rslot:Ptr[U16]=Ptr.from_addr(avail_pa+4)
+rslot.write_volatile(0)
+let aidx:Ptr[U16]=Ptr.from_addr(avail_pa+2)
+aidx.write_volatile(1)
+let doorbell:Ptr[U16]=Ptr.from_addr(notify_base+qnoff*notify_mult)
+doorbell.write_volatile(0)
+let used_idx_p:Ptr[U16]=Ptr.from_addr(used_pa+2)
+var spins=0
+while used_idx_p.read_volatile()!=1 and spins<5000000{
+x86.pause()
+spins+=1
+}
+let st=st_p.read_volatile()
+p_status.write_volatile(0)
+if st!=0{
+return err("virtio-blk modern sector I/O failed")
+}
+if dst_pa!=0{
+let sp:Ptr[U64]=Ptr.from_addr(dat_pa)
+let dp:Ptr[U64]=Ptr.from_addr(dst_pa)
+var w=0
+while w<64{
+dp.offset(w).write(sp.offset(w).read_volatile())
+w+=1
+}
+return ok(Bytes.of([]))
+}
+var out=bytebuf.new()
+if not is_write{
+let dp:Ptr[U8]=Ptr.from_addr(dat_pa)
+var j=0
+while j<512{
+out.push(dp.offset(j).read_volatile().to[Int]())
+j+=1
+}
+}
+ok(out.finish())
+}
+}
+/// Perform one VirtIO-blk 512-byte sector READ or WRITE (supports both Legacy I/O <0x10000 and Modern MMIO >=0x10000).
 pub fn virtio_blk_sector_io(bar0_u64:U64,dma_pa:U64,sector:U64,is_write:Bool,wdata:Bytes)->Res[Bytes,Str]!ring0!unsafe{
+if bar0_u64>=0x10000{
+return virtio_blk_modern_io(bar0_u64,dma_pa,sector,is_write,wdata,0)
+}
 unsafe{
 let bar0=bar0_u64.to[U16]()
 var z:U64=0
@@ -122,6 +254,10 @@ ok(out.finish())
 }
 }
 fn virtio_blk_read_sector_into(bar0_u64:U64,dma_pa:U64,sector:U64,dst_pa:U64)->Res[(),Str]!ring0!unsafe{
+if bar0_u64>=0x10000{
+let _=virtio_blk_modern_io(bar0_u64,dma_pa,sector,false,Bytes.of([]),dst_pa)?
+return ok(())
+}
 unsafe{
 let bar0=bar0_u64.to[U16]()
 var z:U64=0
@@ -218,6 +354,93 @@ return false
 i+=1
 }
 true
+}
+/// Map an ELF64 already staged in physical memory at `raw_pa` (`elf_len` bytes) into a fresh Ring 3 PML4.
+/// Validates W^X, zero-page, alignment, and non-overlap via `kernel_core.elf_loader.parse_elf64_headers`.
+pub fn load_elf_from_phys(mut pm:buddy.BuddyPmm,base_pml4:U64,hhdm_pdpt:U64,hhdm_va:U64,raw_pa:U64,elf_len:Int,ipc_pa:U64)->Res[(U64,U64,U64),Str]!unsafe{
+unsafe{
+if raw_pa==0 or elf_len<64 or elf_len>524288{
+return err("invalid ELF physical buffer")
+}
+let hdr_len=if elf_len<4096{elf_len}else{4096}
+let raw_ptr:Ptr[U8]=Ptr.from_addr(raw_pa)
+var hdr_bytes:List[U8]=[]
+var hi=0
+while hi<hdr_len{
+hdr_bytes.push(raw_ptr.offset(hi).read())
+hi+=1
+}
+let img=elf_loader.parse_elf64_headers(hdr_bytes,elf_len.to[U64]())?
+let proc_pml4=buddy.alloc(mut pm,0)?
+let proc_pdpt0=buddy.alloc(mut pm,0)?
+let proc_pd0=buddy.alloc(mut pm,0)?
+let proc_pdpt_u=buddy.alloc(mut pm,0)?
+let proc_pd_u=buddy.alloc(mut pm,0)?
+let proc_pt_u=buddy.alloc(mut pm,0)?
+zero_page(proc_pdpt_u)
+zero_page(proc_pd_u)
+zero_page(proc_pt_u)
+copy_page(proc_pml4,base_pml4)
+let pml4_ptr:Ptr[U64]=Ptr.from_addr(proc_pml4)
+let old_pdpt0=pml4_ptr.offset(0).read()&pml4.ADDR_MASK
+copy_page(proc_pdpt0,old_pdpt0)
+let pdpt0_ptr:Ptr[U64]=Ptr.from_addr(proc_pdpt0)
+let pdpt0_e=pdpt0_ptr.offset(0).read()
+let pd0_ptr:Ptr[U64]=Ptr.from_addr(proc_pd0)
+if(pdpt0_e&pml4.FLAG_HUGE)!=0{
+var pi:U64=0
+while pi<512{
+pd0_ptr.offset(pi.to[Int]()).write((pi*pml4.PAGE_2M)|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_HUGE)
+pi+=1
+}
+}else{
+copy_page(proc_pd0,pdpt0_e&pml4.ADDR_MASK)
+}
+pd0_ptr.offset(0).write(0)
+pdpt0_ptr.offset(0).write(proc_pd0|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE)
+pml4_ptr.offset(0).write(proc_pdpt0|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE)
+pml4_ptr.offset(pml4.pml4_idx(hhdm_va)).write(hhdm_pdpt|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE)
+let base_va=img.segments[0].vaddr
+pml4_ptr.offset(pml4.pml4_idx(base_va)).write(proc_pdpt_u|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
+let pdpt_u:Ptr[U64]=Ptr.from_addr(proc_pdpt_u)
+pdpt_u.offset(pml4.pdpt_idx(base_va)).write(proc_pd_u|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
+let pd_u:Ptr[U64]=Ptr.from_addr(proc_pd_u)
+pd_u.offset(pml4.pd_idx(base_va)).write(proc_pt_u|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
+let pt_u:Ptr[U64]=Ptr.from_addr(proc_pt_u)
+for seg in img.segments{
+let perms=if seg.executable{pml4.user_rx()}else{pml4.user_rw()}
+let first_page=seg.vaddr&~4095
+let page_off=seg.vaddr&4095
+let pages=(page_off+seg.memsz+4095)/4096
+var p:U64=0
+while p<pages{
+let frame=buddy.alloc(mut pm,0)?
+zero_page(frame)
+let page_va=first_page+p*4096
+let dst:Ptr[U8]=Ptr.from_addr(frame)
+var j:U64=0
+while j<4096{
+let cur_va=page_va+j
+if cur_va>=seg.vaddr and cur_va-seg.vaddr<seg.filesz{
+dst.offset(j.to[Int]()).write(raw_ptr.offset((seg.offset+(cur_va-seg.vaddr)).to[Int]()).read())
+}
+j+=1
+}
+pt_u.offset(pml4.pt_idx(page_va)).write(pml4.make_leaf_entry(frame,perms,false)?)
+p+=1
+}
+}
+let stack_base:U64=0x0000008000580000
+var sk:U64=0
+while sk<4{
+let sf=buddy.alloc(mut pm,0)?
+zero_page(sf)
+pt_u.offset(pml4.pt_idx(stack_base+sk*4096)).write(pml4.make_leaf_entry(sf,pml4.user_rw(),false)?)
+sk+=1
+}
+pt_u.offset(pml4.pt_idx(USER_IPC_VA)).write(pml4.make_leaf_entry(ipc_pa,pml4.user_rw(),false)?)
+ok((proc_pml4,img.entry,stack_base+16384))
+}
 }
 /// Look up `prog_name` in Sector 32 ("SQDIR001"), load its ELF64 from disk, validate W^X with
 /// `kernel_core.elf_loader.parse_elf64`, and map it + `USER_IPC_VA` into an isolated Ring 3 PML4.

@@ -10,6 +10,7 @@ pub const FLAG_DF:U16=0x4000
 pub const FLAG_MF:U16=0x2000
 pub const MAX_REASM_SLOTS:Int=4
 pub const MAX_REASM_BYTES:Int=2048
+pub const REASM_TIMEOUT_SECS:U64=60
 pub const ICMP_ECHO_REPLY:U8=0
 pub const ICMP_ECHO_REQUEST:U8=8
 /// Compute RFC 1071 one's-complement 16-bit Internet checksum over `bs`.
@@ -129,6 +130,7 @@ pub total_len:Int
 pub has_last:Bool
 pub max_end:Int
 pub covered_count:Int
+pub created_tick:U64
 pub covered:List[Bool]
 pub data:Buf[U8]
 }
@@ -144,7 +146,7 @@ b.push(0)
 cov.push(false)
 i+=1
 }
-ReasmSlot{active:false,src:eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0},dst:eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0},id:0,proto:0,total_len:0,has_last:false,max_end:0,covered_count:0,covered:cov,data:b.finish().to_buf()}
+ReasmSlot{active:false,src:eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0},dst:eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0},id:0,proto:0,total_len:0,has_last:false,max_end:0,covered_count:0,created_tick:0,covered:cov,data:b.finish().to_buf()}
 }
 pub fn new_reassembler()->Ipv4Reassembler{
 var s:List[ReasmSlot]=[]
@@ -155,9 +157,25 @@ i+=1
 }
 Ipv4Reassembler{slots:s}
 }
-/// Feed an IPv4 packet into the bounded reassembler. Returns `some(complete_payload)` when complete.
-/// Rejects overlapping/duplicate fragments (RFC 5722) and inconsistent final lengths.
-pub fn reasm_feed(mut r:Ipv4Reassembler,pkt:Ipv4Packet)->Res[Opt[Bytes],Str]{
+/// Expire any active IPv4 reassembly slot older than `REASM_TIMEOUT_SECS` (RFC 1122: 60s virtual clock).
+pub fn reasm_expire(mut r:Ipv4Reassembler,now_tick:U64)->Int{
+var dropped=0
+var i=0
+while i<r.slots.len(){
+if r.slots[i].active and now_tick>=r.slots[i].created_tick.wrap_add(REASM_TIMEOUT_SECS){
+r.slots[i].active=false
+dropped+=1
+}
+i+=1
+}
+dropped
+}
+/// Feed an IPv4 packet into the bounded reassembler at virtual clock `now_tick` (N1 + F-006):
+/// - Expires stale slots older than `REASM_TIMEOUT_SECS` (RFC 1122).
+/// - Rejects new datagrams when all slots are occupied (never evicts slot 0).
+/// - Rejects overlapping/duplicate fragments (RFC 5722) and inconsistent final lengths.
+pub fn reasm_feed_at(mut r:Ipv4Reassembler,pkt:Ipv4Packet,now_tick:U64)->Res[Opt[Bytes],Str]{
+let _=reasm_expire(mut r,now_tick)
 let mf=(pkt.flags_frag&FLAG_MF)!=0
 let frag_off=((pkt.flags_frag&0x1FFF).to[Int]())*8
 if not mf and frag_off==0{
@@ -173,7 +191,7 @@ return err("IPv4 fragment exceeds 2048-byte reassembly cap")
 if mf and(pkt.payload.len()%8)!=0{
 return err("non-final IPv4 fragment length must be multiple of 8")
 }
-// Locate existing slot or allocate a free slot (evicting slot 0 if full)
+// Locate existing slot or allocate a free slot (reject new datagram if full — never evict slot 0!)
 var idx=-1
 var i=0
 while i<r.slots.len(){
@@ -193,7 +211,7 @@ break
 i+=1
 }
 if idx<0{
-idx=0
+return err("IPv4 reassembly table full")
 }
 r.slots[idx]=empty_reasm_slot()
 r.slots[idx].active=true
@@ -201,6 +219,7 @@ r.slots[idx].src=pkt.src
 r.slots[idx].dst=pkt.dst
 r.slots[idx].id=pkt.id
 r.slots[idx].proto=pkt.proto
+r.slots[idx].created_tick=now_tick
 }
 // Final-length consistency checks
 if r.slots[idx].has_last{
@@ -242,6 +261,10 @@ r.slots[idx].active=false
 return ok(some(full))
 }
 ok(none)
+}
+/// Convenience wrapper for `reasm_feed_at` at virtual clock `0`.
+pub fn reasm_feed(mut r:Ipv4Reassembler,pkt:Ipv4Packet)->Res[Opt[Bytes],Str]{
+reasm_feed_at(mut r,pkt,0)
 }
 @derive(Eq,Show)
 pub struct IcmpEcho{
@@ -391,4 +414,33 @@ let _r=reasm_feed(mut reasm,frag)
 }
 i+=1
 }
+}
+test"N1: IPv4 reassembly rejects new datagram when table is full instead of evicting slot 0"{
+let s_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
+let d_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
+var reasm=new_reassembler()
+// Fill all 4 slots (ids 1..4)
+for id in 1..5{
+let f=Ipv4Packet{id:id.to[U16](),flags_frag:FLAG_MF,ttl:64,proto:PROTO_UDP,src:s_ip,dst:d_ip,payload:Bytes.of([1,2,3,4,5,6,7,8])}
+assert reasm_feed(mut reasm,f).unwrap().is_none()
+}
+// 5th concurrent datagram MUST be rejected (do NOT evict slot 0!)
+let f5=Ipv4Packet{id:5,flags_frag:FLAG_MF,ttl:64,proto:PROTO_UDP,src:s_ip,dst:d_ip,payload:Bytes.of([1,2,3,4,5,6,7,8])}
+assert reasm_feed(mut reasm,f5).is_err()
+// Slot 0 (id=1) MUST still be intact and complete when its final fragment arrives
+let f1_end=Ipv4Packet{id:1,flags_frag:1,ttl:64,proto:PROTO_UDP,src:s_ip,dst:d_ip,payload:Bytes.of([9,10,11,12])}
+assert reasm_feed(mut reasm,f1_end).unwrap().unwrap().len()==12
+// RFC 1122 timeout (60s virtual clock): stale slots expire and free space for new datagrams
+var r_time=new_reassembler()
+for id in 10..14{
+let f=Ipv4Packet{id:id.to[U16](),flags_frag:FLAG_MF,ttl:64,proto:PROTO_UDP,src:s_ip,dst:d_ip,payload:Bytes.of([1,2,3,4,5,6,7,8])}
+assert reasm_feed_at(mut r_time,f,100).unwrap().is_none()
+}
+let f_new=Ipv4Packet{id:20,flags_frag:FLAG_MF,ttl:64,proto:PROTO_UDP,src:s_ip,dst:d_ip,payload:Bytes.of([1,2,3,4,5,6,7,8])}
+assert reasm_feed_at(mut r_time,f_new,159).is_err()
+// At t = 160 (100 + 60), all 4 stale slots expire -> new datagram accepted!
+assert reasm_feed_at(mut r_time,f_new,160).unwrap().is_none()
+// Late final fragment for expired id=10 cannot complete stale datagram
+let f10_late=Ipv4Packet{id:10,flags_frag:1,ttl:64,proto:PROTO_UDP,src:s_ip,dst:d_ip,payload:Bytes.of([9,10,11,12])}
+assert reasm_feed_at(mut r_time,f10_late,161).unwrap().is_none()
 }

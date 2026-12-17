@@ -105,7 +105,21 @@ with open(data_path, "rb") as f:
 if len(data_bytes) > DATA_SECTORS * SECTOR:
     raise SystemExit("ERR: data disk exceeds 4 MiB partition size")
 
-def build_fat32_esp(efi: bytes) -> bytearray:
+def extract_sqdir_elfs(data: bytes):
+    out = []
+    dir_off = 32 * SECTOR
+    if len(data) < dir_off + SECTOR or data[dir_off:dir_off + 8] != b"SQDIR001":
+        return out
+    cnt = struct.unpack_from("<I", data, dir_off + 8)[0]
+    for i in range(min(cnt, 15)):
+        eo = dir_off + 32 + i * 32
+        raw_name = data[eo:eo + 16].split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+        start_sec, byte_len = struct.unpack_from("<II", data, eo + 16)
+        if raw_name and byte_len > 0 and start_sec * SECTOR + byte_len <= len(data):
+            out.append((raw_name.upper()[:8], data[start_sec * SECTOR:start_sec * SECTOR + byte_len]))
+    return out
+
+def build_fat32_esp(efi: bytes, sqdir_elfs) -> bytearray:
     img = bytearray(ESP_SECTORS * SECTOR)
     reserved = 32
     num_fats = 2
@@ -154,23 +168,31 @@ def build_fat32_esp(efi: bytes) -> bytearray:
     fsi[510:512] = b"\x55\xAA"
     img[SECTOR:2 * SECTOR] = fsi
 
-    # Allocate clusters: 2 = /, 3 = /EFI, 4 = /EFI/BOOT, 5..5+n-1 = BOOTX64.EFI
-    efi_clus = max(1, (len(efi) + SECTOR - 1) // SECTOR)
+    # Allocate clusters: 2 = /, 3 = /EFI, 4 = /EFI/BOOT, 5 = /SQDIR001, 6.. = files
     fat = bytearray(fat_sz * SECTOR)
     def set_fat(c: int, v: int):
         struct.pack_into("<I", fat, c * 4, v)
     set_fat(0, 0x0FFFFFF8)
     set_fat(1, 0x0FFFFFFF)
-    set_fat(2, 0x0FFFFFFF)  # root di
-    set_fat(3, 0x0FFFFFFF)  # EFI di
-    set_fat(4, 0x0FFFFFFF)  # BOOT di
-    for idx in range(efi_clus):
-        c = 5 + idx
-        set_fat(c, 0x0FFFFFFF if idx + 1 == efi_clus else c + 1)
+    set_fat(2, 0x0FFFFFFF)  # root dir
+    set_fat(3, 0x0FFFFFFF)  # /EFI
+    set_fat(4, 0x0FFFFFFF)  # /EFI/BOOT
+    set_fat(5, 0x0FFFFFFF)  # /SQDIR001
 
-    for fi in range(num_fats):
-        off = (reserved + fi * fat_sz) * SECTOR
-        img[off:off + len(fat)] = fat
+    next_c = 6
+    def alloc_file(payload: bytes) -> int:
+        nonlocal next_c
+        start = next_c
+        nclus = max(1, (len(payload) + SECTOR - 1) // SECTOR)
+        for idx in range(nclus):
+            c = start + idx
+            set_fat(c, 0x0FFFFFFF if idx + 1 == nclus else c + 1)
+        off = (data_sec0 + (start - 2)) * SECTOR
+        img[off:off + len(payload)] = payload
+        next_c += nclus
+        return start
+
+    efi_start = alloc_file(efi)
 
     def clus_off(c: int) -> int:
         return (data_sec0 + (c - 2)) * SECTOR
@@ -184,8 +206,8 @@ def build_fat32_esp(efi: bytes) -> bytearray:
         struct.pack_into("<I", e, 28, size)
         return bytes(e)
 
-    # Cluster 2: Root directory -> EFI
-    root_dir = dirent(b"EFI        ", 0x10, 3, 0)
+    # Cluster 2: Root directory -> EFI, SQDIR001
+    root_dir = dirent(b"EFI        ", 0x10, 3, 0) + dirent(b"SQDIR001   ", 0x10, 5, 0)
     img[clus_off(2):clus_off(2) + len(root_dir)] = root_dir
 
     # Cluster 3: /EFI -> ., .., BOOT
@@ -200,12 +222,25 @@ def build_fat32_esp(efi: bytes) -> bytearray:
     boot_dir = (
         dirent(b".          ", 0x10, 4, 0)
         + dirent(b"..         ", 0x10, 3, 0)
-        + dirent(b"BOOTX64 EFI", 0x20, 5, len(efi))
+        + dirent(b"BOOTX64 EFI", 0x20, efi_start, len(efi))
     )
     img[clus_off(4):clus_off(4) + len(boot_dir)] = boot_dir
 
-    # Clusters 5..: BOOTX64.EFI payload
-    img[clus_off(5):clus_off(5) + len(efi)] = efi
+    # Cluster 5: /SQDIR001 -> ., .., <NAME>.ELF
+    sq_dir = bytearray(
+        dirent(b".          ", 0x10, 5, 0)
+        + dirent(b"..         ", 0x10, 0, 0)
+    )
+    for uname, payload in sqdir_elfs[:14]:
+        st = alloc_file(payload)
+        n11 = uname.ljust(8, " ").encode("ascii")[:8] + b"ELF"
+        sq_dir += dirent(n11, 0x20, st, len(payload))
+    img[clus_off(5):clus_off(5) + len(sq_dir)] = sq_dir
+
+    for fi in range(num_fats):
+        off = (reserved + fi * fat_sz) * SECTOR
+        img[off:off + len(fat)] = fat
+
     return img
 
 def guid_bytes(s: str) -> bytes:
@@ -251,7 +286,8 @@ mbr[446 + 4] = 0xEE
 struct.pack_into("<II", mbr, 446 + 8, 1, TOTAL_SECTORS - 1)
 mbr[510:512] = b"\x55\xAA"
 
-esp_img = build_fat32_esp(efi_bytes)
+sqdir_elfs = extract_sqdir_elfs(data_bytes)
+esp_img = build_fat32_esp(efi_bytes, sqdir_elfs)
 
 with open(out_path, "wb") as f:
     f.truncate(TOTAL_SECTORS * SECTOR)

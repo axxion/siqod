@@ -6,6 +6,12 @@ use pkg.eth_arp
 use pkg.ipv4_icmp
 pub const TCP_MIN_HDR:Int=20
 pub const TCP_FIXED_WIN:U16=4096
+pub const TCP_BASE_RTO:U64=5
+pub const TCP_MAX_RTO:U64=160
+pub const TCP_MAX_RETRANSMITS:Int=5
+pub const TCP_MSL_TICKS:U64=30
+pub const TCP_PERSIST_TICKS:U64=10
+pub const TCP_CHALLENGE_ACK_LIMIT:Int=3
 pub const TCP_FIN:U8=0x01
 pub const TCP_SYN:U8=0x02
 pub const TCP_RST:U8=0x04
@@ -84,11 +90,20 @@ pub remote_port:U16
 pub snd_nxt:U32
 pub snd_una:U32
 pub rcv_nxt:U32
+pub snd_wnd:U16
 pub rto_ticks:U64
 pub last_tx_tick:U64
 pub pending_tx:Opt[TcpSegment]
 pub recv_buf:Bytes
 pub retransmits:Int
+pub cur_retransmits:Int
+pub max_retransmits:Int
+pub time_wait_since:U64
+pub msl_ticks:U64
+pub persist_active:Bool
+pub persist_tick:U64
+pub challenge_acks_sent:Int
+pub challenge_ack_limit:Int
 }
 fn zero_ip()->eth_arp.Ipv4Addr{
 eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0}
@@ -103,11 +118,20 @@ remote_port:remote_port,
 snd_nxt:isn,
 snd_una:isn,
 rcv_nxt:0,
-rto_ticks:5,
+snd_wnd:TCP_FIXED_WIN,
+rto_ticks:TCP_BASE_RTO,
 last_tx_tick:0,
 pending_tx:none,
 recv_buf:Bytes.of([]),
-retransmits:0
+retransmits:0,
+cur_retransmits:0,
+max_retransmits:TCP_MAX_RETRANSMITS,
+time_wait_since:0,
+msl_ticks:TCP_MSL_TICKS,
+persist_active:false,
+persist_tick:0,
+challenge_acks_sent:0,
+challenge_ack_limit:TCP_CHALLENGE_ACK_LIMIT
 }
 }
 pub fn new_tcp_client_4tuple(local_ip:eth_arp.Ipv4Addr,local_port:U16,remote_ip:eth_arp.Ipv4Addr,remote_port:U16,isn:U32)->TcpConn{
@@ -126,11 +150,20 @@ remote_port:0,
 snd_nxt:isn,
 snd_una:isn,
 rcv_nxt:0,
-rto_ticks:5,
+snd_wnd:TCP_FIXED_WIN,
+rto_ticks:TCP_BASE_RTO,
 last_tx_tick:0,
 pending_tx:none,
 recv_buf:Bytes.of([]),
-retransmits:0
+retransmits:0,
+cur_retransmits:0,
+max_retransmits:TCP_MAX_RETRANSMITS,
+time_wait_since:0,
+msl_ticks:TCP_MSL_TICKS,
+persist_active:false,
+persist_tick:0,
+challenge_acks_sent:0,
+challenge_ack_limit:TCP_CHALLENGE_ACK_LIMIT
 }
 }
 pub fn new_tcp_server_4tuple(local_ip:eth_arp.Ipv4Addr,local_port:U16,isn:U32)->TcpConn{
@@ -161,10 +194,20 @@ return err("previous segment still unacknowledged")
 if data.len()==0 or data.len()>1460{
 return err("TCP payload must be 1..=1460 bytes")
 }
+if c.snd_wnd==0{
+c.persist_active=true
+c.persist_tick=now_tick
+return err("peer receive window is zero; persist timer armed")
+}
+if data.len()>c.snd_wnd.to[Int](){
+return err("TCP payload exceeds peer receive window")
+}
 let seg=TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK|TCP_PSH,window:TCP_FIXED_WIN,payload:data}
 c.snd_nxt=c.snd_nxt.wrap_add(data.len().to[U32]())
 c.pending_tx=some(seg)
 c.last_tx_tick=now_tick
+c.rto_ticks=TCP_BASE_RTO
+c.cur_retransmits=0
 ok(seg)
 }
 /// Initiate graceful close: send FIN+ACK.
@@ -187,19 +230,61 @@ return ok(seg)
 }
 err("tcp_close not valid in current state")
 }
-/// Check retransmission timer; returns `some(seg)` if unacked segment expired `rto_ticks`.
+/// Check retransmission, TimeWait 2MSL, and zero-window persist timers (N3):
+/// - TimeWait expires to Closed after 2*msl_ticks
+/// - Retransmissions use exponential backoff (rto *= 2, capped at TCP_MAX_RTO) and abort after max_retransmits
+///   (SynReceived returns to Listen; other states abort to Closed)
+/// - Zero-window persist timer emits a window probe while snd_wnd == 0
 pub fn tcp_poll_timer(mut c:TcpConn,now_tick:U64)->Opt[TcpSegment]{
+if c.state==TcpState.TimeWait{
+let two_msl=c.msl_ticks.wrap_mul(2)
+if now_tick>=c.time_wait_since.wrap_add(two_msl){
+c.state=TcpState.Closed
+c.pending_tx=none
+}
+return none
+}
 match c.pending_tx{
 some(seg)=>{
 if now_tick>=c.last_tx_tick.wrap_add(c.rto_ticks){
+if c.cur_retransmits>=c.max_retransmits{
+c.pending_tx=none
+c.cur_retransmits=0
+c.rto_ticks=TCP_BASE_RTO
+if c.state==TcpState.SynReceived{
+c.state=TcpState.Listen
+c.remote_ip=zero_ip()
+c.remote_port=0
+}else{
+c.state=TcpState.Closed
+}
+return none
+}
 c.last_tx_tick=now_tick
 c.retransmits+=1
+c.cur_retransmits+=1
+let next_rto=c.rto_ticks.wrap_mul(2)
+c.rto_ticks=if next_rto>TCP_MAX_RTO{TCP_MAX_RTO}else{next_rto}
 return some(seg)
+}
+return none
+}
+none=>{}
+}
+if c.state==TcpState.Established and c.persist_active and c.snd_wnd==0{
+if now_tick>=c.persist_tick.wrap_add(TCP_PERSIST_TICKS){
+c.persist_tick=now_tick
+return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt.wrap_sub(1),ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
+}
 }
 none
 }
-none=>none
+fn maybe_challenge_ack(mut c:TcpConn)->Opt[TcpSegment]{
+if c.challenge_acks_sent>=c.challenge_ack_limit{
+return none
 }
+c.challenge_acks_sent+=1
+some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
 }
 fn append_bytes(a:Bytes,b:Bytes)->Bytes{
 var out=bytebuf.new()
@@ -249,10 +334,14 @@ c.pending_tx=none
 return none
 }
 if seq_in_window(seg.seq,c.rcv_nxt,TCP_FIXED_WIN){
-// RFC 5961 challenge ACK without tearing down connection
-return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
+// RFC 5961 challenge ACK (rate-limited per connection) without tearing down connection
+return maybe_challenge_ack(mut c)
 }
 return none
+}
+// RFC 5961 Section 5.2: SYN in synchronized states triggers a rate-limited challenge ACK
+if is_syn and(c.state==TcpState.Established or c.state==TcpState.FinWait1 or c.state==TcpState.FinWait2 or c.state==TcpState.CloseWait or c.state==TcpState.LastAck or c.state==TcpState.TimeWait){
+return maybe_challenge_ack(mut c)
 }
 match c.state{
 Listen=>{
@@ -297,9 +386,15 @@ if not ack_in_range(seg.ack,c.snd_una,c.snd_nxt){
 // RFC 5961 out-of-window ACK: ignore without advancing snd_una
 return none
 }
+c.snd_wnd=seg.window
+if c.snd_wnd>0{
+c.persist_active=false
+}
 c.snd_una=seg.ack
 if seg.ack==c.snd_nxt{
 c.pending_tx=none
+c.rto_ticks=TCP_BASE_RTO
+c.cur_retransmits=0
 }
 }
 // In-order data or FIN
@@ -335,6 +430,7 @@ c.pending_tx=none
 if is_fin and seg.seq==c.rcv_nxt{
 c.rcv_nxt=c.rcv_nxt.wrap_add(1)
 c.state=TcpState.TimeWait
+c.time_wait_since=now_tick
 return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
 }
 c.state=TcpState.FinWait2
@@ -345,6 +441,7 @@ FinWait2=>{
 if is_fin and seg.seq==c.rcv_nxt{
 c.rcv_nxt=c.rcv_nxt.wrap_add(1)
 c.state=TcpState.TimeWait
+c.time_wait_since=now_tick
 return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
 }
 none
@@ -469,4 +566,70 @@ payload:Bytes.of([])
 let _o=tcp_on_segment_4tuple(mut srv,c_ip,s_ip,fseg,i.to[U64]())
 i+=1
 }
+}
+test"N3: SynReceived timeout to Listen, exponential backoff abort, TimeWait 2MSL, zero-window persist, and SYN challenge ACK rate limit"{
+let c_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
+let s_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
+// 1. SynReceived timeout -> returns to Listen after max retransmits
+var srv1=new_tcp_server_4tuple(s_ip,80,5000)
+let syn1=TcpSegment{src_port:50001,dst_port:80,seq:100,ack:0,flags:TCP_SYN,window:TCP_FIXED_WIN,payload:Bytes.of([])}
+assert tcp_on_segment_4tuple(mut srv1,c_ip,s_ip,syn1,0).is_some()
+assert srv1.state==TcpState.SynReceived
+var t:U64=0
+while t<400 and srv1.state==TcpState.SynReceived{
+t+=5
+let _=tcp_poll_timer(mut srv1,t)
+}
+assert srv1.state==TcpState.Listen
+// 2. Active client exponential backoff + max retransmit abort to Closed
+var cli1=new_tcp_client_4tuple(c_ip,50002,s_ip,80,2000)
+let _s=tcp_connect(mut cli1,0).unwrap()
+// First retransmit at t=5 (rto=5 -> doubles to 10), so at t=10 NOT yet due!
+assert tcp_poll_timer(mut cli1,5).is_some()
+assert tcp_poll_timer(mut cli1,10).is_none()
+assert tcp_poll_timer(mut cli1,15).is_some()
+var tt:U64=20
+while tt<1000 and cli1.state!=TcpState.Closed{
+tt+=20
+let _=tcp_poll_timer(mut cli1,tt)
+}
+assert cli1.state==TcpState.Closed
+// 3. TimeWait 2MSL timer -> transitions to Closed
+var cli2=new_tcp_client_4tuple(c_ip,50003,s_ip,80,3000)
+var srv2=new_tcp_server_4tuple(s_ip,80,6000)
+let s2=tcp_connect(mut cli2,0).unwrap()
+let sa2=tcp_on_segment_4tuple(mut srv2,c_ip,s_ip,s2,1).unwrap()
+let a2=tcp_on_segment_4tuple(mut cli2,s_ip,c_ip,sa2,2).unwrap()
+let _=tcp_on_segment_4tuple(mut srv2,c_ip,s_ip,a2,3)
+let f1=tcp_close(mut cli2,4).unwrap()
+let fa1=tcp_on_segment_4tuple(mut srv2,c_ip,s_ip,f1,5).unwrap()
+let _=tcp_on_segment_4tuple(mut cli2,s_ip,c_ip,fa1,6)
+let f2=tcp_close(mut srv2,7).unwrap()
+let fa2=tcp_on_segment_4tuple(mut cli2,s_ip,c_ip,f2,8).unwrap()
+let _=tcp_on_segment_4tuple(mut srv2,c_ip,s_ip,fa2,9)
+assert cli2.state==TcpState.TimeWait
+let _=tcp_poll_timer(mut cli2,20)
+assert cli2.state==TcpState.TimeWait
+let _=tcp_poll_timer(mut cli2,100)
+assert cli2.state==TcpState.Closed
+// 4. Peer zero window blocks full send + persist timer emits probe; SYN in Established sends rate-limited challenge ACK
+var cli3=new_tcp_client_4tuple(c_ip,50004,s_ip,80,4000)
+var srv3=new_tcp_server_4tuple(s_ip,80,7000)
+let s3=tcp_connect(mut cli3,0).unwrap()
+let sa3=tcp_on_segment_4tuple(mut srv3,c_ip,s_ip,s3,1).unwrap()
+let a3=tcp_on_segment_4tuple(mut cli3,s_ip,c_ip,sa3,2).unwrap()
+let _=tcp_on_segment_4tuple(mut srv3,c_ip,s_ip,a3,3)
+// Peer advertises zero window
+let zw=TcpSegment{src_port:80,dst_port:50004,seq:srv3.snd_nxt,ack:cli3.snd_nxt,flags:TCP_ACK,window:0,payload:Bytes.of([])}
+let _=tcp_on_segment_4tuple(mut cli3,s_ip,c_ip,zw,4)
+assert tcp_send_data(mut cli3,"hello".to_bytes(),5).is_err()
+let probe=tcp_poll_timer(mut cli3,20)
+assert probe.is_some()
+// RFC 5961 5.2: SYN in Established triggers challenge ACK, rate-limited after 3 per connection
+let bad_syn=TcpSegment{src_port:50004,dst_port:80,seq:cli3.snd_nxt,ack:0,flags:TCP_SYN,window:TCP_FIXED_WIN,payload:Bytes.of([])}
+assert tcp_on_segment_4tuple(mut srv3,c_ip,s_ip,bad_syn,10).is_some()
+assert tcp_on_segment_4tuple(mut srv3,c_ip,s_ip,bad_syn,11).is_some()
+assert tcp_on_segment_4tuple(mut srv3,c_ip,s_ip,bad_syn,12).is_some()
+assert tcp_on_segment_4tuple(mut srv3,c_ip,s_ip,bad_syn,13).is_none()
+assert srv3.state==TcpState.Established
 }

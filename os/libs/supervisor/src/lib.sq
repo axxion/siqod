@@ -1,0 +1,293 @@
+// Pure deterministic process supervision state machine (`decide(state, event) -> actions`).
+// Features: sliding-window restart limit, deterministic exponential backoff (no jitter),
+// escalation, dependency ordering, generation counter, and watchdog hang detection.
+@derive(Eq,Show)
+pub enum ServiceState{
+Pending
+Running
+Backoff(U64)
+Done
+Escalated
+}
+@derive(Eq,Show)
+pub struct ServiceSpec{
+pub name:Str
+pub deps:List[Str]
+pub max_restarts:Int
+pub window_ticks:U64
+pub base_backoff:U64
+pub max_backoff:U64
+pub watchdog_ticks:U64
+}
+@derive(Eq,Show)
+pub struct ServiceRuntime{
+pub spec:ServiceSpec
+pub state:ServiceState
+pub gen:U64
+pub restart_ticks:List[U64]
+pub last_heartbeat:U64
+}
+pub struct SupervisorState{
+pub services:List[ServiceRuntime]
+}
+@derive(Eq,Show)
+pub enum Event{
+Boot(U64)
+Heartbeat{name:Str,gen:U64,now:U64}
+Exited{name:Str,gen:U64,code:Int,now:U64}
+Faulted{name:Str,gen:U64,now:U64}
+Tick(U64)
+}
+@derive(Eq,Show)
+pub enum Action{
+Start{name:Str,gen:U64}
+Kill{name:Str,gen:U64,reason:Str}
+Escalate{name:Str,gen:U64,reason:Str}
+}
+pub fn new_supervisor(specs:List[ServiceSpec])->SupervisorState{
+var list:List[ServiceRuntime]=[]
+for s in specs{
+list.push(ServiceRuntime{spec:s,state:ServiceState.Pending,gen:0,restart_ticks:[],last_heartbeat:0})
+}
+SupervisorState{services:list}
+}
+fn find_idx(st:SupervisorState,name:Str)->Opt[Int]{
+var i=0
+while i<st.services.len(){
+if st.services[i].spec.name==name{
+return some(i)
+}
+i+=1
+}
+none
+}
+fn deps_satisfied(st:SupervisorState,deps:List[Str])->Bool{
+for d in deps{
+match find_idx(st,d){
+some(idx)=>{
+let s=st.services[idx].state
+if s!=ServiceState.Running and s!=ServiceState.Done{
+return false
+}
+}
+none=>return false
+}
+}
+true
+}
+fn prune_window(ticks:List[U64],now:U64,window:U64)->List[U64]{
+var out:List[U64]=[]
+for t in ticks{
+if now<t.wrap_add(window){
+out.push(t)
+}
+}
+out
+}
+/// Deterministic exponential backoff: `min(base * 2^attempt, max_backoff)` with zero jitter.
+pub fn compute_backoff(base:U64,max_b:U64,attempt:Int)->U64{
+if base==0{
+return 0
+}
+var shift=attempt
+if shift<0{
+shift=0
+}
+if shift>16{
+shift=16
+}
+var d=base
+var i=0
+while i<shift{
+let next=d.wrap_mul(2)
+if next<d or next>=max_b{
+return max_b
+}
+d=next
+i+=1
+}
+if d>max_b{max_b}else{d}
+}
+fn schedule_ready(mut st:SupervisorState,now:U64,mut actions:List[Action]){
+// Fixed-point loop starts any Pending service whose dependencies are Running/Done
+var progressed=true
+while progressed{
+progressed=false
+var i=0
+while i<st.services.len(){
+if st.services[i].state==ServiceState.Pending and deps_satisfied(st,st.services[i].spec.deps){
+let next_gen=st.services[i].gen.wrap_add(1)
+st.services[i].gen=next_gen
+st.services[i].state=ServiceState.Running
+st.services[i].last_heartbeat=now
+actions.push(Action.Start{name:st.services[i].spec.name,gen:next_gen})
+progressed=true
+}
+i+=1
+}
+}
+}
+fn handle_failure(mut st:SupervisorState,idx:Int,now:U64,reason:Str,mut actions:List[Action]){
+let spec=st.services[idx].spec
+let recent=prune_window(st.services[idx].restart_ticks,now,spec.window_ticks)
+if recent.len()>=spec.max_restarts{
+st.services[idx].restart_ticks=recent
+st.services[idx].state=ServiceState.Escalated
+actions.push(Action.Escalate{name:spec.name,gen:st.services[idx].gen,reason:reason})
+return
+}
+let attempt=recent.len()
+var next_ticks=recent
+next_ticks.push(now)
+st.services[idx].restart_ticks=next_ticks
+let delay=compute_backoff(spec.base_backoff,spec.max_backoff,attempt)
+if delay==0{
+let next_gen=st.services[idx].gen.wrap_add(1)
+st.services[idx].gen=next_gen
+st.services[idx].state=ServiceState.Running
+st.services[idx].last_heartbeat=now
+actions.push(Action.Start{name:spec.name,gen:next_gen})
+}else{
+st.services[idx].state=ServiceState.Backoff(now.wrap_add(delay))
+}
+}
+/// Pure supervision transition function: `decide(state, event) -> actions`.
+pub fn decide(mut st:SupervisorState,ev:Event)->List[Action]{
+var actions:List[Action]=[]
+match ev{
+Boot(now)=>{
+schedule_ready(mut st,now,mut actions)
+}
+Heartbeat{name,gen,now}=>{
+match find_idx(st,name){
+some(idx)=>{
+if st.services[idx].gen==gen and st.services[idx].state==ServiceState.Running{
+st.services[idx].last_heartbeat=now
+}
+}
+none=>{}
+}
+}
+Exited{name,gen,code,now}=>{
+match find_idx(st,name){
+some(idx)=>{
+if st.services[idx].gen!=gen or st.services[idx].state!=ServiceState.Running{
+return actions
+}
+if code==0{
+st.services[idx].state=ServiceState.Done
+schedule_ready(mut st,now,mut actions)
+}else{
+handle_failure(mut st,idx,now,"nonzero exit",mut actions)
+}
+}
+none=>{}
+}
+}
+Faulted{name,gen,now}=>{
+match find_idx(st,name){
+some(idx)=>{
+if st.services[idx].gen!=gen or st.services[idx].state!=ServiceState.Running{
+return actions
+}
+handle_failure(mut st,idx,now,"ring3 fault",mut actions)
+}
+none=>{}
+}
+}
+Tick(now)=>{
+// 1. Wake services whose backoff expired (respecting dependency order)
+var i=0
+while i<st.services.len(){
+match st.services[i].state{
+Backoff(ready_at)=>{
+if now>=ready_at and deps_satisfied(st,st.services[i].spec.deps){
+let next_gen=st.services[i].gen.wrap_add(1)
+st.services[i].gen=next_gen
+st.services[i].state=ServiceState.Running
+st.services[i].last_heartbeat=now
+actions.push(Action.Start{name:st.services[i].spec.name,gen:next_gen})
+}
+}
+Running=>{
+let wd=st.services[i].spec.watchdog_ticks
+if wd>0 and now>=st.services[i].last_heartbeat.wrap_add(wd){
+let g=st.services[i].gen
+actions.push(Action.Kill{name:st.services[i].spec.name,gen:g,reason:"watchdog timeout"})
+handle_failure(mut st,i,now,"watchdog timeout",mut actions)
+}
+}
+Pending|Done|Escalated=>{}
+}
+i+=1
+}
+schedule_ready(mut st,now,mut actions)
+}
+}
+actions
+}
+test"S1: dependency order, exponential backoff, sliding-window escalation, generation check, and watchdog hang"{
+let specs=[
+ServiceSpec{name:"sec_bad",deps:[],max_restarts:2,window_ticks:50,base_backoff:2,max_backoff:16,watchdog_ticks:20},
+ServiceSpec{name:"shell",deps:["sec_bad"],max_restarts:2,window_ticks:50,base_backoff:2,max_backoff:16,watchdog_ticks:0}
+]
+var st=new_supervisor(specs)
+// 1. Boot starts sec_bad (gen 1) and shell (deps on sec_bad which is Running)
+let a0=decide(mut st,Event.Boot(0))
+assert a0.len()==2
+assert a0[0]==Action.Start{name:"sec_bad",gen:1}
+assert a0[1]==Action.Start{name:"shell",gen:1}
+// 2. Stale generation event is ignored
+assert decide(mut st,Event.Faulted{name:"sec_bad",gen:99,now:1}).is_empty()
+// 3. Fault #1 -> backoff = 2 (ready at t=3)
+assert decide(mut st,Event.Faulted{name:"sec_bad",gen:1,now:1}).is_empty()
+assert st.services[0].state==ServiceState.Backoff(3)
+assert decide(mut st,Event.Tick(2)).is_empty()
+let a1=decide(mut st,Event.Tick(3))
+assert a1==[Action.Start{name:"sec_bad",gen:2}]
+// 4. Fault #2 -> backoff = 4 (ready at t=8)
+assert decide(mut st,Event.Faulted{name:"sec_bad",gen:2,now:4}).is_empty()
+assert st.services[0].state==ServiceState.Backoff(8)
+let a2=decide(mut st,Event.Tick(8))
+assert a2==[Action.Start{name:"sec_bad",gen:3}]
+// 5. Watchdog hang at t=28 (8 + 20) -> 3rd failure inside 50-tick window => Kill + Escalate!
+let a3=decide(mut st,Event.Tick(28))
+assert a3==[
+Action.Kill{name:"sec_bad",gen:3,reason:"watchdog timeout"},
+Action.Escalate{name:"sec_bad",gen:3,reason:"watchdog timeout"}
+]
+assert st.services[0].state==ServiceState.Escalated
+}
+prop"S1: decide is 100% deterministic (zero jitter) and backoff is monotonically bounded"(base_raw:U8,attempt_raw:U8){
+let base=((base_raw&0x1F)+1).to[U64]()
+let max_b=base.wrap_mul(16)
+let att=(attempt_raw&0x0F).to[Int]()
+let b1=compute_backoff(base,max_b,att)
+let b2=compute_backoff(base,max_b,att)
+assert b1==b2 and b1>=base and b1<=max_b
+if att>0{
+assert b1>=compute_backoff(base,max_b,att-1)
+}
+}
+prop"S1: faults spaced outside sliding window never escalate while burst faults always escalate"(win_raw:U8){
+let win=((win_raw&0x1F)+10).to[U64]()
+let spec=ServiceSpec{name:"svc",deps:[],max_restarts:2,window_ticks:win,base_backoff:0,max_backoff:0,watchdog_ticks:0}
+// Burst of 3 faults at t=1,2,3 MUST escalate
+var st1=new_supervisor([spec])
+let _=decide(mut st1,Event.Boot(0))
+let _=decide(mut st1,Event.Faulted{name:"svc",gen:1,now:1})
+let _=decide(mut st1,Event.Faulted{name:"svc",gen:2,now:2})
+let esc=decide(mut st1,Event.Faulted{name:"svc",gen:3,now:3})
+assert esc==[Action.Escalate{name:"svc",gen:3,reason:"ring3 fault"}]
+// Spaced faults (each win+1 apart) NEVER escalate
+var st2=new_supervisor([spec])
+let _=decide(mut st2,Event.Boot(0))
+var now:U64=win+1
+var g:U64=1
+for _k in 0..4{
+let acts=decide(mut st2,Event.Faulted{name:"svc",gen:g,now:now})
+g=g.wrap_add(1)
+assert acts==[Action.Start{name:"svc",gen:g}]
+now=now.wrap_add(win+1)
+}
+}

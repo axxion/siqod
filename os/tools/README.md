@@ -2,6 +2,13 @@
 
 Host and WSL build/test helper scripts for SiqodOS.
 
+## `phase10_test.sh` (Single-Command End-to-End Phase 10 Harness)
+Runs the full Phase 10 verification in WSL Ubuntu with one command:
+```sh
+bash os/tools/phase10_test.sh
+```
+Verifies N2 (SipHash-2-4 RNG for RFC 6528 TCP ISN, RFC 6056 ephemeral ports, DNS TXID, DHCP XID, and TSC fallback warning), N3/N1 (hardened TCP & IPv4), S1 (`os/libs/supervisor` in Ring 3 `init_sup` + kernel watchdog tick `WATCHDOG_TICK_OK`, `SUPERVISOR_POLICY_OK`), N9 (live VirtIO-net RX single-read DMA + `virtqueue.pop_used` + reset-on-broken), GOP framebuffer `screendump` pixel verification, single GPT disk image, and Boot 2 persistence.
+
 ## `phase9_test.sh` (Single-Command End-to-End Phase 9 Harness)
 Runs the full Phase 9 verification in WSL Ubuntu with one command:
 ```sh
