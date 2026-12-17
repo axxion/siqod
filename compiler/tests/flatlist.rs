@@ -1,7 +1,7 @@
 //! The safety net for flat storage of plain-data structs in `List` (9.20, stage S1a). The layout of the elements of a
 //! `List[Struct]` (a heap object per element today, a row of the list tomorrow) is invisible to the language, so every
 //! program in `tests/flatlist/` prints the same on every back end and under every oracle, before and after any layout change:
-//! `sink.sq` (9.20 S1e: an element read in one block and put into a list in another), `lcache.sq` (9.20 S1e: the allocator's cache of freed large blocks), `fuse.sq` and `trap_fuse*.sq` (9.20 S1c: row copies and struct fields into rows), `alias.sq` (value semantics under aliasing, copies out of the list, in-place field updates, swaps, growth, closures, narrow
+//! `pairs.sq` (9.20 S2a: a loop over `zip` or `enumerate` reads the source lists and no list of pairs is built), `sink.sq` (9.20 S1e: an element read in one block and put into a list in another), `lcache.sq` (9.20 S1e: the allocator's cache of freed large blocks), `fuse.sq` and `trap_fuse*.sq` (9.20 S1c: row copies and struct fields into rows), `alias.sq` (value semantics under aliasing, copies out of the list, in-place field updates, swaps, growth, closures, narrow
 //! fields, mutation while indexing), `order.sq` (push, pop, insert, remove, reverse, `sort_by` stability, slices, `+`, windows,
 //! chunks, filter, map, zip, `==`, Show, hash, nested lists, a large list), `floats.sq` (NaN and `-0.0` in `==`, hash and sorting,
 //! `F32` fields, closures that capture an element, `match` on an element) and two programs that trap in the middle of an update
@@ -19,7 +19,7 @@ fn lf(s: &str) -> String {
 }
 
 /// name, source, recorded output
-const PROGRAMS: [(&str, &str, &str); 12] = [
+const PROGRAMS: [(&str, &str, &str); 13] = [
     ("alias", include_str!("flatlist/alias.sq"), include_str!("flatlist/alias.out")),
     ("order", include_str!("flatlist/order.sq"), include_str!("flatlist/order.out")),
     ("floats", include_str!("flatlist/floats.sq"), include_str!("flatlist/floats.out")),
@@ -32,6 +32,7 @@ const PROGRAMS: [(&str, &str, &str); 12] = [
     ("trap_fuse_set", include_str!("flatlist/trap_fuse_set.sq"), include_str!("flatlist/trap_fuse_set.out")),
     ("lcache", include_str!("flatlist/lcache.sq"), include_str!("flatlist/lcache.out")),
     ("sink", include_str!("flatlist/sink.sq"), include_str!("flatlist/sink.out")),
+    ("pairs", include_str!("flatlist/pairs.sq"), include_str!("flatlist/pairs.out")),
 ];
 
 /// What a run printed: stdout, then `trap: MESSAGE` when it ended with a trap.
@@ -91,6 +92,23 @@ fn native_code_prints_the_same_with_and_without_the_optimizer() {
             let _ = std::fs::remove_dir_all(exe.parent().unwrap());
         }
     }
+}
+
+/// 9.20 S2a: the call of `List.zip` or `List.enumerate` whose list of pairs only a loop reads is gone from the optimized program (`opt.pair_fuse`), and stays with
+/// `nofuse` and where the list is kept, passed on, or a source is changed while the loop runs; the program prints the same either way.
+#[test]
+fn a_list_of_pairs_that_only_a_loop_reads_is_not_built() {
+    let src = lf(include_str!("flatlist/pairs.sq"));
+    let dir = common::program("pairs.sq", &src);
+    let count = |flag: &str| {
+        let o = common::siq_in(&dir, &["sir", "pairs.sq", flag]);
+        assert_eq!(o.status, 0, "{flag}: {}{}", o.stdout, o.stderr);
+        o.stdout.matches("call List.zip[").count() + o.stdout.matches("call List.enumerate[").count()
+    };
+    let (on, off) = (count("--opt=all"), count("--opt=all,nofuse"));
+    // The five that stay: the pair list that is kept (`z`), `zip(..).enumerate()`, the three loops over a list that the program changes while the loop runs or later.
+    assert_eq!((on, off), (5, 21), "calls left with the pass and without it");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The same programs with `--flat-lists` (9.20 S1b, internal: x86-64 only): a `List` of a struct of scalars keeps its rows in the list. Every

@@ -202,6 +202,10 @@ specialize(mut f,fi,mut cur,mut info,mut sp,cx,passes,scope[fi],0,checking,mut f
 }
 let indirect=count_indirect(f)
 optimize_with(mut f,cx,passes,if checking{some(cur)}else{none},mut found)
+// 9.20 S2a: a list of pairs that only a loop reads is not built (after the first round: the sources are no longer carried around the loop).
+if passes&NOFUSE==0 and passes&FOLD!=0 and pair_fuse(mut f,cur){
+optimize_with(mut f,cx,passes,if checking{some(cur)}else{none},mut found)
+}
 // Calls of closures that are known now are direct calls: the closure's function may be inlined.
 if count_indirect(f)<indirect{
 inline_into(mut f,fi,cur,info,scope[fi])
@@ -5979,6 +5983,271 @@ did=true
 }
 }
 }
+}
+// 9.20 S2a: a list of pairs that only a loop reads, `for (a,b) in xs.zip(ys)` and `for (i,x) in xs.enumerate()`, is not built. The call of `List.zip` or
+// `List.enumerate` whose result is used by `len` and `index_unchecked` only becomes the reads of the source lists: its length is the shorter length (the
+// length of the source), its element `i` is the pair made of `xs[i]` and `ys[i]` (of `i` and `xs[i]`), which `sroa` takes apart where the loop destructures
+// it and `elemfld` and `flatrows` turn into field reads. The pairs were a heap object each, and with flat lists the parts were an object each too (a row
+// read as a whole): the loop was 1.5 to 2.2 times slower than with boxed elements. The source lists must not be consumed anywhere in the function (a push to
+// one of them while the loop runs would copy it, as a read after a consuming use does). Reference counts are not there yet (`rc.insert` runs after the optimizer):
+// the sources are simply read later than the call was.
+// Can a use of `x` that consumes it run after the position `cpos` of block `cb`? (`def` is the block that defines `x`: a path that enters it again makes a new `x`.)
+fn consumed_after(f:sir.Func,def:Int,cb:Int,cpos:Int,uses:List[(Int,Int)])->Bool{
+if uses.is_empty(){
+return false
+}
+var seen:List[Bool]=[]
+for _b in 0..f.blocks.len(){
+seen.push(false)
+}
+var work:List[Int]=[]
+match f.blocks[cb].term{
+some(t)=>{
+for e in edges(t){
+if e.0!=def and not seen[e.0]{
+seen.set(e.0,true)
+work.push(e.0)
+}
+}
+}
+none=>{}
+}
+while not work.is_empty(){
+let b=work.pop().unwrap_or(0)
+match f.blocks[b].term{
+some(t)=>{
+for e in edges(t){
+if e.0!=def and not seen[e.0]{
+seen.set(e.0,true)
+work.push(e.0)
+}
+}
+}
+none=>{}
+}
+}
+for u in uses{
+if(u.0==cb and u.1>cpos)or seen[u.0]{
+return true
+}
+}
+false
+}
+fn pair_fuse(mut f:sir.Func,funcs:List[sir.Func])->Bool{
+let nv=f.values.len()
+// The uses that consume a value (block, position; the end of the block for its terminator).
+var consumed:List[List[(Int,Int)]]=[]
+var zlens:List[List[Int]]=[]
+var zidx:List[List[Int]]=[]
+var zbad:List[Bool]=[]
+for _v in 0..nv{
+consumed.push([])
+zlens.push([])
+zidx.push([])
+zbad.push(false)
+}
+for b in 0..f.blocks.len(){
+let insts=f.blocks[b].insts
+for k in 0..insts.len(){
+let v=insts[k]
+match f.values[v].def{
+DInst(i)=>{
+var read_only=false
+match i{
+IBuiltin(name,args)=>{
+read_only=name=="len"or name=="List.len"or name=="index"or name=="index_unchecked"or name.starts_with("List.fld.")or name.starts_with("List.fldu.")
+if args.len()==2 and name=="index_unchecked"{
+zidx[args[0]].push(v)
+zbad.set(args[1],true)
+}else if args.len()==1 and(name=="len"or name=="List.len"){
+zlens[args[0]].push(v)
+}else{
+for u in args{
+zbad.set(u,true)
+}
+}
+}
+ICall(g,args)=>{
+// A call of which every argument is borrowed reads them all.
+var all=true
+for k in 0..args.len(){
+if not(g<funcs.len()and k<funcs[g].borrowed.len()and funcs[g].borrowed[k]){
+all=false
+}
+}
+read_only=all
+for u in args{
+zbad.set(u,true)
+}
+}
+_=>{
+for u in sir.inst_uses(i){
+zbad.set(u,true)
+}
+}
+}
+if not read_only{
+for u in sir.inst_uses(i){
+consumed[u].push((b,k))
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+match f.blocks[b].term{
+some(t)=>{
+for u in sir.term_uses(t){
+consumed[u].push((b,insts.len()))
+zbad.set(u,true)
+}
+}
+none=>{}
+}
+}
+// Calls to rewrite.
+var calls:List[Int]=[]
+let defs=def_blocks(f)
+for b in 0..f.blocks.len(){
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(ICall(g,args))=>{
+if g>=funcs.len()or zbad[v]{
+continue
+}
+let name=funcs[g].name
+let zip=name.starts_with("List.zip[")
+if not zip and not name.starts_with("List.enumerate["){
+continue
+}
+if args.len()!=(if zip{2}else{1})or not funcs[g].mut_params.is_empty()or funcs[g].borrowed.len()!=args.len(){
+continue
+}
+var ok=true
+for k in 0..args.len(){
+if not funcs[g].borrowed[k]or list_elem(f.ty(args[k])).is_none()or consumed_after(f,defs[args[k]],b,pos_in(f,b,v),consumed[args[k]]){
+ok=false
+}
+}
+if ok{
+calls.push(v)
+}
+}
+_=>{}
+}
+}
+}
+if calls.is_empty(){
+return false
+}
+let int=types.Ty.TInt(types.IntTy.I64)
+// New instructions: before a value, in place of a call.
+var before:Map[Int,List[Int]]=Map.new()
+var replace:Map[Int,List[Int]]=Map.new()
+for z in calls{
+var xs=0
+var ys=-1
+var zip=false
+match f.values[z].def{
+DInst(ICall(_,args))=>{
+xs=args[0]
+if args.len()==2{
+ys=args[1]
+zip=true
+}
+}
+_=>{}
+}
+let at=f.values[z].at
+var made:List[Int]=[]
+var n=-1
+if zip{
+// The shorter length, without a branch: `ly + ((lx - ly) & ((lx - ly) >> 63))`.
+let lx=f.values.len()
+f.values.push(sir.ValueData{ty:int,def:sir.ValueDef.DInst(sir.Inst.IBuiltin("len",[xs])),at:at})
+let ly=f.values.len()
+f.values.push(sir.ValueData{ty:int,def:sir.ValueDef.DInst(sir.Inst.IBuiltin("len",[ys])),at:at})
+let d=f.values.len()
+f.values.push(sir.ValueData{ty:int,def:sir.ValueDef.DInst(sir.Inst.IBuiltin("Int.wrap_sub",[lx,ly])),at:at})
+let c=f.values.len()
+f.values.push(sir.ValueData{ty:int,def:sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KInt(63))),at:at})
+let m=f.values.len()
+f.values.push(sir.ValueData{ty:int,def:sir.ValueDef.DInst(sir.Inst.IBin(sir.SBin.Shr,d,c)),at:at})
+let a=f.values.len()
+f.values.push(sir.ValueData{ty:int,def:sir.ValueDef.DInst(sir.Inst.IBin(sir.SBin.And,d,m)),at:at})
+n=f.values.len()
+f.values.push(sir.ValueData{ty:int,def:sir.ValueDef.DInst(sir.Inst.IBuiltin("Int.wrap_add",[ly,a])),at:at})
+for x in [lx,ly,d,c,m,a,n]{
+made.push(x)
+}
+}
+let _r=replace.insert(z,made)
+for w in zlens[z]{
+if zip{
+f.values[w].def=sir.ValueDef.DInst(sir.Inst.IBin(sir.SBin.Or,n,n))
+}else{
+f.values[w].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("len",[xs]))
+}
+}
+for t in zidx[z]{
+var i=0
+match f.values[t].def{
+DInst(IBuiltin(_,args))=>i=args[1]
+_=>{}
+}
+var pre:List[Int]=[]
+let et=match list_elem(f.ty(xs)){
+some(e)=>e
+none=>types.Ty.TError
+}
+let e1=f.values.len()
+f.values.push(sir.ValueData{ty:et,def:sir.ValueDef.DInst(sir.Inst.IBuiltin("index_unchecked",[xs,i])),at:f.values[t].at})
+pre.push(e1)
+if zip{
+let ut=match list_elem(f.ty(ys)){
+some(e)=>e
+none=>types.Ty.TError
+}
+let e2=f.values.len()
+f.values.push(sir.ValueData{ty:ut,def:sir.ValueDef.DInst(sir.Inst.IBuiltin("index_unchecked",[ys,i])),at:f.values[t].at})
+pre.push(e2)
+f.values[t].def=sir.ValueDef.DInst(sir.Inst.ITuple([e1,e2]))
+}else{
+f.values[t].def=sir.ValueDef.DInst(sir.Inst.ITuple([i,e1]))
+}
+let _b=before.insert(t,pre)
+}
+}
+for b in 0..f.blocks.len(){
+var out:List[Int]=[]
+var touched=false
+for v in f.blocks[b].insts{
+match replace.get(v){
+some(r)=>{
+for x in r{
+out.push(x)
+}
+touched=true
+continue
+}
+none=>{}
+}
+match before.get(v){
+some(r)=>{
+for x in r{
+out.push(x)
+}
+touched=true
+}
+none=>{}
+}
+out.push(v)
+}
+if touched{
+f.blocks[b].insts=out
+}
+}
+true
 }
 // ---------------------------------------------------------------------------------- loops
 // Blocks reachable from the entry without entering `skip`.
