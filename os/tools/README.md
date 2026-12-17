@@ -2,6 +2,13 @@
 
 Host and WSL build/test helper scripts for SiqodOS.
 
+## `phase8_test.sh` (Single-Command End-to-End Phase 8 Harness)
+Runs the full Phase 8 verification in WSL Ubuntu with one command:
+```sh
+bash os/tools/phase8_test.sh
+```
+Verifies Ring 3 child `#PF` isolation (`PROC_FAULT_ISOLATED`), `init` supervisor restart of crashed `sec_bad` and `hello` children (`SUPERVISOR_RESTART_OK`, max 3 attempts), all Phase 7 coreutils (`echo`, `ls`, `cat`, `wc`, `grep`) via `shell` `run`, live networking (`ip`, `ping`, `dns`, `tcp`), and Boot 2 `cas_fs` reboot persistence.
+
 ## `phase7_test.sh` (Single-Command End-to-End Phase 7 Harness)
 Runs the full Phase 7 verification in WSL Ubuntu with one command:
 ```sh

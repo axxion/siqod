@@ -121,8 +121,8 @@ return err("PT_LOAD filesz exceeds memsz")
 if p_offset>file_len or p_filesz>file_len-p_offset{
 return err("PT_LOAD file data exceeds ELF buffer")
 }
-if p_vaddr==0 or p_vaddr>=USER_ADDR_LIMIT or p_memsz>USER_ADDR_LIMIT-p_vaddr{
-return err("PT_LOAD virtual range outside Ring 3 user space")
+if p_vaddr<4096 or p_vaddr>=USER_ADDR_LIMIT or p_memsz>USER_ADDR_LIMIT-p_vaddr{
+return err("PT_LOAD virtual range outside Ring 3 user space or in zero page")
 }
 // F-013: Validate p_align (0, 1, or power-of-two) and vaddr/offset congruence modulo p_align
 if p_align>1{
@@ -243,7 +243,7 @@ assert parse_elf64(ov).is_err()
 let bad_entry=build_test_elf(0x402000,0x401000,PF_R|PF_X,0x402000,PF_R|PF_W)
 assert parse_elf64(bad_entry).is_err()
 }
-test"F-013: ELF64 rejects page-rounded segment overlap and invalid p_align"{
+test"F-013: ELF64 rejects page-rounded segment overlap, invalid p_align, and zero-page mapping"{
 // Two byte-disjoint segments sharing page 0x402000: RX [0x401F00..0x402100) and RW [0x402200..0x402300)
 var b:List[U8]=[0x7F,0x45,0x4C,0x46,2,1,1,0,0,0,0,0,0,0,0,0]
 w16(mut b,ET_EXEC)
@@ -289,6 +289,9 @@ var b3=build_test_elf(0x401000,0x401000,PF_R|PF_X,0x402000,PF_R|PF_W)
 b3[64+48]=0x00
 b3[64+49]=0x10
 assert parse_elf64(b3).is_err()
+// Zero-page mapping (0 < vaddr < 4096, e.g. 0x100) MUST be rejected (null-page protection)
+let b4=build_test_elf(0x100,0x100,PF_R|PF_X,0x402000,PF_R|PF_W)
+assert parse_elf64(b4).is_err()
 }
 prop"fuzz-like arbitrary ELF64 bytes never trap parse_elf64"(seed:U32,len_raw:U8){
 let n=(len_raw&0x7F).to[Int]()
@@ -310,5 +313,32 @@ let img=parse_elf64(raw).unwrap()
 assert img.entry==entry
 for s in img.segments{
 assert not(s.writable and s.executable)
+}
+}
+test"fault injection: 10000 seeded corrupted ELF64 inputs never panic parse_elf64"{
+let tmpl=build_test_elf(0x401000,0x401000,PF_R|PF_X,0x402000,PF_R|PF_W)
+var buf=tmpl
+var s:U64=0x51C0D05F80000002
+var i=0
+while i<10000{
+s=s^(s<<13)
+s=s^(s>>7)
+s=s^(s<<17)
+let pos=(s%tmpl.len().to[U64]()).to[Int]()
+let old=buf[pos]
+buf[pos]=((s>>8)&0xFF).to[U8]()
+match parse_elf64(buf){
+ok(img)=>{
+for seg in img.segments{
+assert not(seg.writable and seg.executable)
+assert seg.vaddr>=4096 and seg.vaddr<USER_ADDR_LIMIT
+}
+}
+err(_)=>{}
+}
+if(i&3)==0{
+buf[pos]=old
+}
+i+=1
 }
 }

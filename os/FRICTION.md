@@ -44,3 +44,19 @@ Rule: Every new entry must be verified with a minimal probe on the current `bin/
   }
   ```
 - **Observation:** The freestanding/`x86_64-none` allocator carves `CHUNK = 1 << 20` (`1 MiB`) on the first small allocation, so any `@arena(N)` with `0 < N < 1048576` compiles without warning but traps with `out of memory` at runtime. Emitting a compile-time warning or error when `0 < arena_bytes < CHUNK` (or clamping `CHUNK` to `arena_bytes`) would prevent silent runtime OOMs in small Ring 3 binaries.
+
+---
+
+## 3. tur bulgulari durumu
+
+| Bulgu | Konu | Durum | Dosya ve Reddetme Testi |
+|---|---|---|---|
+| **F-006** | IPv4 birleştirme boşluk/örtüşme (RFC 5722 + RFC 791 `(src, dst, id, proto)`) | **DUZELTILDI** | `os/libs/net_stack/src/ipv4_icmp.sq` — `"F-006: IPv4 reassembly rejects duplicate/overlapping fragments and never completes with gaps"` |
+| **F-007** | ARP önbellek zehirleme (isteksiz yanıt, hedef IP uyumsuzluğu, statik kayıt koruması) | **DUZELTILDI** | `os/libs/net_stack/src/eth_arp.sq` — `"F-007: ARP cache blocks unsolicited replies, wrong-target packets, and static entry overwrites"` |
+| **F-008** | TCP kaynak port / 4-lü eşleştirme ve RFC 5961 RST/ACK | **DUZELTILDI** | `os/libs/net_stack/src/tcp.sq` & `os/kernel/src/net_live.sq` — `"F-008: TCP enforces 4-tuple matching and RFC 5961 RST/ACK validation"` |
+| **F-009 / F-010** | `cas_fs` format (eski slot B temizliği) ve süperblok A/B (ilk commit tek geçerli süperbloku ezmez; bozuk kök indekste geri dönüş) | **DUZELTILDI** | `os/libs/fs/src/cas_fs.sq` — `"F-009, F-010, U-3: format wipes stale slot B, first commit survives power cut, corrupt root index falls back"` |
+| **F-011** | Virtqueue used-ring doğrulama (sınır dışı head, döngüsel zincir, in-flight olmayan veya zincir başı olmayan iç tanımlayıcı) | **DUZELTILDI** | `os/libs/hw_model/src/virtqueue.sq` — `"F-011: virtqueue pop_used rejects cyclic chains, out-of-range heads, and non-in-flight descriptors"` |
+| **F-013** | ELF64 yükleyici `p_align` kongrüansı, 4 KiB sayfa örtüşmesi ve sıfır sayfa (`0 < vaddr < 4096`) eşleme reddi (sıfır sayfa açığı Faz 8'de kırmızı testle doğrulanıp kapatıldı) | **DUZELTILDI** | `os/libs/kernel_core/src/elf_loader.sq` — `"F-013: ELF64 rejects page-rounded segment overlap, invalid p_align, and zero-page mapping"` |
+| **F-014** | `spawn_from_elf` sayfa hizalı aralık ve sayfa-içi ofset kopyalama | **DUZELTILDI** | `os/libs/proc_vm/src/proc.sq` & `os/kernel/src/elf_disk.sq` — `"F-014: spawn_from_elf copies segment bytes and maps all pages for cross-boundary unaligned segments"` |
+| **F-015** | Tek kaynaklı sistem çağrısı doğrulama tablosu (`validate_raw_syscall` == `decode_syscall`) | **DUZELTILDI** | `os/libs/kernel_core/src/syscall.sq` & `os/kernel/src/main.sq` — `"F-015: validate_raw_syscall and decode_syscall agree on every defined syscall"` |
+| **F-021** | DHCP sunucu kimliği (Option 54/`siaddr`, `yiaddr`, `chaddr`, `op == 2` doğrulaması) | **DUZELTILDI** | `os/libs/net_stack/src/udp_dhcp.sq` — `"F-021: DHCP client rejects ACK from wrong server, wrong address, wrong MAC, or op=1"` |
