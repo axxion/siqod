@@ -461,14 +461,15 @@ fn a_float_at_the_bound_of_an_integer_type_converts_or_traps_alike_on_every_back
 
 /// A recursion 10,000 deep that is not a tail call runs on the interpreter, natively and on wasm, and a runaway one
 /// ends in the same trap on all of them (7.22, red-team F4: the interpreter's budget was 10,000 calls, so a program
-/// 10,000 deep trapped there and ran elsewhere). The interpreter counts calls (12,000), the others run out of stack.
+/// 10,000 deep trapped there and ran elsewhere). The interpreter counts calls (12,000), the others run out of stack. 11,900 is near the
+/// interpreter's limit on purpose: the native frame of `Interp.run` has to stay small enough for 12,000 calls on the 8 MiB stack (9.576).
 #[test]
 fn a_recursion_ten_thousand_deep_runs_on_every_backend_and_a_runaway_one_traps_alike() {
     let wasm = wasm_runtime();
     let arm = qemu_for("aarch64").is_some();
-    let deep = "fn f(n:Int)->Int{\nif n==0{\n0\n}else{\n1+f(n-1)\n}\n}\nfn main(){\nprint(f(10000))\nprint(f(11000))\n}\n";
+    let deep = "fn f(n:Int)->Int{\nif n==0{\n0\n}else{\n1+f(n-1)\n}\n}\nfn main(){\nprint(f(10000))\nprint(f(11000))\nprint(f(11900))\n}\n";
     let o = everywhere("deep-10000", deep, &wasm, arm);
-    assert_eq!((o.status, o.stdout.as_str()), (0, "10000\n11000\n"));
+    assert_eq!((o.status, o.stdout.as_str()), (0, "10000\n11000\n11900\n"));
     // Node ends a wasm module itself with these words (`wasmtime` has its own words and status), so only that host
     // takes part.
     let node = wasm.filter(|rt| rt[0] == "node");

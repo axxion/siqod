@@ -819,6 +819,7 @@ pub max_depth:Int
 pub fuel:Int
 mem:List[MemBlock]
 pub kills:List[Opt[Kills]]
+small:List[Rv]
 // The always-copy oracle (`siq run --always-copy`, docs/fuzzing.md): no value is ever handed over because it is dead, so every
 // update of a list, string, struct or map finds its argument shared and copies it. Uniqueness is then only what it must be, an optimisation:
 // a program that gives another answer here than without it has an update in place of a value that was shared.
@@ -876,11 +877,11 @@ fast_off:Bool
 }
 pub const COV_SIZE=65536
 pub fn new_interp(funcs:List[sir.Func],cx:tyctx.Cx)->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),small:[],memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
 }
 /// An interpreter for running a program: effects go to `host`.
 pub fn new_runner(funcs:List[sir.Func],cx:tyctx.Cx,host:|Str,List[Rv]|->Res[Rv,Str])->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),memo:Map.new(),pure:false,host:host,frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),small:[],memo:Map.new(),pure:false,host:host,frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
 }
 const MAX_INT_FUEL=9223372036854775807
 fn pure_blocked(head:Str)->Bool{
@@ -1142,6 +1143,13 @@ lists:List[List[Int]]
 its:List[types.IntTy]
 // A frame of the function before anything ran: `RUnit` for every value.
 blank:List[Rv]
+// Values shared by every frame: the integers -256 to 1023 at 0 to 1279, then `false` and `true` (`mki`, `mkb`): no allocation for a byte, an index, a flag.
+small:List[Rv]
+// Per block: bit 0 the jump (or the branch's `then` edge) and bit 1 the `else` edge move their arguments one at a time, in order (no argument is a
+// parameter an earlier move wrote), so `run` needs no temporary list for them.
+safe:List[Int]
+// Per value: 1 when the shortcut only reads (`fast_val`) and gives up its first operand at its last use, 2 when it only reads, else 0.
+pv:List[Int]
 }
 // An `IBuiltin` as the interpreter calls it: whether none of the checks `builtin` makes of the name apply (`plain`), the name
 // after `canonical`, and the types of the arguments. All of it depends on the instruction alone, so it is made once.
@@ -1303,7 +1311,7 @@ k-=1
 }
 let sites=sites_of(f)
 let pl=fast_plan(f,sites)
-Kills{insts:insts,terms:terms,sites:sites,kind:pl.kind,oa:pl.oa,ob:pl.ob,oc:pl.oc,lo:pl.lo,hi:pl.hi,bits:pl.bits,consts:pl.consts,lists:pl.lists,its:pl.its,blank:blank_frame(f.values.len())}
+Kills{insts:insts,terms:terms,sites:sites,kind:pl.kind,oa:pl.oa,ob:pl.ob,oc:pl.oc,lo:pl.lo,hi:pl.hi,bits:pl.bits,consts:pl.consts,lists:pl.lists,its:pl.its,blank:blank_frame(f.values.len()),small:[],safe:edge_plan(f),pv:val_plan(pl.kind)}
 }
 /// What `run` keeps of each `IBuiltin` of `f`, by value.
 fn sites_of(f:sir.Func)->List[BSite]{
@@ -1670,6 +1678,165 @@ pl.lists.push(ls)
 }
 pl
 }
+/// The shortcuts that `fast_val` does, by value.
+fn val_plan(kind:List[Int])->List[Int]{
+var out=zeros(kind.len())
+for v in 0..kind.len(){
+let kd=kind[v]
+if kd==4 or kd==5 or kd==9 or kd==11 or kd==13 or kd==14{
+out.set(v,1)
+}else if kd==12 or(kd>=22 and kd<=24){
+out.set(v,2)
+}
+}
+out
+}
+/// The result of the shortcut `kd` of the instruction `v` when it only reads its operands, as `fast_step` computes it; `RUnit` when it does not apply
+/// (`fast_step` and the general code then decide). Apart from `fast_step` so that `run` calls it without `mut` arguments: a call with a `mut`
+/// parameter allocates a tuple to give it back.
+fn fast_val(vals:List[Rv],kl:Kills,v:Int,kd:Int)->Rv{
+if kd>=32{
+return fast_bin(kd-32,vals[kl.oa[v]],vals[kl.ob[v]],kl,v)
+}else if kd==4{
+match vals[kl.oa[v]]{
+RList(xs)=>{
+match vals[kl.ob[v]]{
+RInt(i)=>{
+if i>=0 and i<xs.len(){
+return xs[i]
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}else if kd==5{
+match vals[kl.oa[v]]{
+RList(xs)=>return mki(kl,xs.len())
+_=>{}
+}
+}else if kd==9{
+let a0=vals[kl.oa[v]]
+match a0{
+RInt(x)=>{
+if x>=kl.lo[v]and x<=kl.hi[v]{
+return a0
+}
+}
+_=>{}
+}
+}else if kd==11{
+match vals[kl.oa[v]]{
+RAgg(xs)=>return xs[kl.ob[v]]
+_=>{}
+}
+}else if kd==12{
+match vals[kl.oa[v]]{
+RVariant(t,_)=>return mki(kl,t)
+_=>{}
+}
+}else if kd==13{
+match vals[kl.oa[v]]{
+RStr(t)=>return mki(kl,t.byte_len())
+_=>{}
+}
+}else if kd==14{
+match vals[kl.oa[v]]{
+RStr(t)=>{
+match vals[kl.ob[v]]{
+RInt(i)=>{
+if i>=0 and i<t.byte_len(){
+return mki(kl,t.byte_at(i))
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}else if kd>=22 and kd<=24{
+let x=int_pattern(vals[kl.oa[v]])
+let y=int_pattern(vals[kl.ob[v]])
+let r=if kd==22{wide.wadd(x,y)}else if kd==23{wide.wsub(x,y)}else{wide.mul128(x,y).1}
+return wrap_to(r,kl.its[v])
+}
+Rv.RUnit
+}
+/// The index of the case of a `switch` that matches `k`, or the number of cases.
+fn switch_index(cases:List[(Int,Int)],k:Int)->Int{
+for ci in 0..cases.len(){
+if cases[ci].0==k{
+return ci
+}
+}
+cases.len()
+}
+fn edge_plan(f:sir.Func)->List[Int]{
+var safe=zeros(f.blocks.len())
+for bi in 0..f.blocks.len(){
+match f.blocks[bi].term{
+some(t)=>{
+match t{
+TJump(to,a)=>{
+if edge_inorder(f.blocks[to].params,a){
+safe.set(bi,1)
+}
+}
+TBranch(_,t1,a1,e1,a2)=>{
+var sf=0
+if edge_inorder(f.blocks[t1].params,a1){
+sf=1
+}
+if edge_inorder(f.blocks[e1].params,a2){
+sf=sf|2
+}
+safe.set(bi,sf)
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+safe
+}
+/// Whether a jump's arguments can be moved to its target's parameters one at a time, in order: as many as the parameters, and no argument is a
+/// parameter that an earlier move wrote.
+fn edge_inorder(ps:List[Int],a:List[Int])->Bool{
+if ps.len()!=a.len(){
+return false
+}
+for j in 1..a.len(){
+for k in 0..j{
+if ps[k]==a[j]{
+return false
+}
+}
+}
+true
+}
+fn small_table()->List[Rv]{
+var out:List[Rv]=List.with_capacity(1282)
+for i in 0..1280{
+out.push(Rv.RInt(i-256))
+}
+out.push(Rv.RBool(false))
+out.push(Rv.RBool(true))
+out
+}
+fn mki(kl:Kills,r:Int)->Rv{
+if r>=-256 and r<1024{
+return kl.small[r+256]
+}
+Rv.RInt(r)
+}
+fn mkb(kl:Kills,c:Bool)->Rv{
+if c{
+return kl.small[1281]
+}
+kl.small[1280]
+}
 /// The result of an operator on two values when both are `RInt` (of a type with the range `kl.lo[v]` to `kl.hi[v]`, `kl.bits[v]` wide) or both
 /// `RFloat`, as `bin_op` computes it; `RUnit` (no operator has that result) when the general code has to decide: other values, a result
 /// out of range, an error.
@@ -1680,76 +1847,76 @@ match y{
 RInt(b)=>{
 if op>=10{
 if op==12{
-return Rv.RBool(a<b)
+return mkb(kl,a<b)
 }else if op==10{
-return Rv.RBool(a==b)
+return mkb(kl,a==b)
 }else if op==13{
-return Rv.RBool(a<=b)
+return mkb(kl,a<=b)
 }else if op==14{
-return Rv.RBool(a>b)
+return mkb(kl,a>b)
 }else if op==15{
-return Rv.RBool(a>=b)
+return mkb(kl,a>=b)
 }else{
-return Rv.RBool(a!=b)
+return mkb(kl,a!=b)
 }
 }
 if op==0{
 if half(a)and half(b){
 let r=a+b
 if r>=kl.lo[v]and r<=kl.hi[v]{
-return Rv.RInt(r)
+return mki(kl,r)
 }
 }
 }else if op==1{
 if half(a)and half(b){
 let r=a-b
 if r>=kl.lo[v]and r<=kl.hi[v]{
-return Rv.RInt(r)
+return mki(kl,r)
 }
 }
 }else if op==2{
 if small(a)and small(b){
 let r=a*b
 if r>=kl.lo[v]and r<=kl.hi[v]{
-return Rv.RInt(r)
+return mki(kl,r)
 }
 }
 }else if op==5{
 let r=a&b
 if r>=0 or kl.lo[v]<0{
-return Rv.RInt(r)
+return mki(kl,r)
 }
 }else if op==9{
 if b>=0 and b<kl.bits[v]{
-return Rv.RInt(a>>b)
+return mki(kl,a>>b)
 }
 }else if op==3{
 if b>0{
 let r=a/b
 if r>=kl.lo[v]and r<=kl.hi[v]{
-return Rv.RInt(r)
+return mki(kl,r)
 }
 }
 }else if op==4{
 if b>0{
 let r=a%b
 if r>=kl.lo[v]and r<=kl.hi[v]{
-return Rv.RInt(r)
+return mki(kl,r)
 }
 }
 }else if op==6{
 let r=a|b
 if r>=0 or kl.lo[v]<0{
-return Rv.RInt(r)
+return mki(kl,r)
 }
 }else if op==7{
 let r=a^b
 if r>=0 or kl.lo[v]<0{
-return Rv.RInt(r)
+return mki(kl,r)
 }
 }else if op==8{
 if kl.bits[v]==64 and kl.lo[v]<0 and b>=0 and b<64{
-return Rv.RInt(a<<b)
+return mki(kl,a<<b)
 }
 }
 }
@@ -1766,19 +1933,19 @@ return Rv.RFloat(a*b)
 }else if op==1{
 return Rv.RFloat(a-b)
 }else if op==12{
-return Rv.RBool(a<b)
+return mkb(kl,a<b)
 }else if op==14{
-return Rv.RBool(a>b)
+return mkb(kl,a>b)
 }else if op==3{
 return Rv.RFloat(a/b)
 }else if op==13{
-return Rv.RBool(a<=b)
+return mkb(kl,a<=b)
 }else if op==15{
-return Rv.RBool(a>=b)
+return mkb(kl,a>=b)
 }else if op==10{
-return Rv.RBool(a==b)
+return mkb(kl,a==b)
 }else if op==11{
-return Rv.RBool(a!=b)
+return mkb(kl,a!=b)
 }else if op==4{
 return Rv.RFloat(a%b)
 }
@@ -2169,6 +2336,65 @@ _=>{}
 false
 }
 /// The values `xs` read from `vals`; those in `mask` are moved out instead of copied.
+/// The instructions of `run` that only move values about (fields, tuples, `drop`, `reuse`), out of `run` so that its frame, which every interpreted
+/// call keeps on the stack, stays small.
+fn data_inst(mut vals:List[Rv],kl:Kills,v:Int,inst:sir.Inst)->Res[Rv,Str]{
+let mask=kl.insts[v]
+let r=match inst{
+ITupleGet(x,i)=>{
+let agg=take_one(mut vals,x,(mask&1)==1)
+field_of(agg,i)?
+}
+IField(x,i)=>{
+let agg=take_one(mut vals,x,(mask&1)==1)
+field_of(agg,i)?
+}
+// A dying struct (and value) are handed over, so a unique struct is updated in place.
+ISetField(x,i,y)=>{
+let agg=take_one(mut vals,x,(mask&1)==1)
+let val=take_one(mut vals,y,(mask&2)==2)
+set_field(agg,i,val)?
+}
+IPutField(x,i,y)=>{
+let agg=take_one(mut vals,x,(mask&1)==1)
+let val=take_one(mut vals,y,(mask&2)==2)
+set_field(agg,i,val)?
+}
+// `take_field` takes the reference over (the struct gives the field up until `put_field`), so the
+// field is not shared with it, as natively.
+ITakeField(x,i)=>{
+let agg=take_one(mut vals,x,true)
+match agg{
+RAgg(xs)=>{
+var ys=xs
+let field=ys[i]
+ys.set(i,Rv.RUnit)
+vals.set(x,Rv.RAgg(ys))
+field
+}
+other=>{
+vals.set(x,other)
+field_of(other,i)?
+}
+}
+}
+IDrop(x)=>{
+// Letting go of its last use keeps what it shared unique; a value still read afterwards (the state machines
+// of `coro` `dup` a parameter and `drop` it again before returning it) stays.
+if(mask&1)==1{
+vals.set(x,Rv.RUnit)
+}
+Rv.RUnit
+}
+IReuse(x,_,i,xs)=>{
+let built=Rv.RVariant(i,xs.map(|y|vals[y]))
+vals.set(x,Rv.RUnit)
+built
+}
+_=>Rv.RUnit
+}
+ok(r)
+}
 fn gather(mut vals:List[Rv],xs:List[Int],mask:Int,offset:Int)->List[Rv]{
 var out:List[Rv]=List.with_capacity(xs.len())
 for k in 0..xs.len(){
@@ -2332,12 +2558,22 @@ some(k)=>return k
 none=>{}
 }
 var k=dead_args(self.funcs[fid])
+if self.small.len()==0{
+self.small=small_table()
+}
+k.small=self.small
 if self.copy_all{
 k.insts=zeros(self.funcs[fid].values.len())
 k.terms=zeros(self.funcs[fid].blocks.len())
 }
 self.kills.set(fid,some(k))
 k
+}
+fn builtin_at(mut self,site:BSite,name:Str,own av:List[Rv],ret:types.Ty)->Res[Rv,Str]{
+if site.plain{
+return self.builtin_named(site.name,own av,site.tys,ret)
+}
+self.builtin(site.class,name,own av,site.tys,ret)
 }
 fn run(mut self,fid:Int,own args:List[Rv])->Res[Rv,Str]{
 let f=self.funcs[fid]
@@ -2375,8 +2611,21 @@ if kd==1{
 vals.set(v,kl.consts[v])
 continue
 }
-if kd!=0 and fast_step(mut vals,kl,v,kd){
+if kd!=0{
+let r=fast_val(vals,kl,v,kd)
+match r{
+RUnit=>{}
+_=>{
+if kl.pv[v]==1 and(kl.insts[v]&1)==1{
+vals.set(kl.oa[v],Rv.RUnit)
+}
+vals.set(v,r)
 continue
+}
+}
+if fast_step(mut vals,kl,v,kd){
+continue
+}
 }
 match f.values[v].def{
 DInst(inst)=>{
@@ -2392,63 +2641,15 @@ self.call_closure(vals[c],own av)?
 }
 IBuiltin(name,xs)=>{
 var av=gather(mut vals,xs,mask,0)
-let site=kl.sites[v]
-if site.plain{
-self.builtin_named(site.name,own av,site.tys,f.values[v].ty)?
-}else{
-self.builtin(site.class,name,own av,site.tys,f.values[v].ty)?
+self.builtin_at(kl.sites[v],name,own av,f.values[v].ty)?
 }
-}
-ITupleGet(x,i)=>{
-let agg=take_one(mut vals,x,(mask&1)==1)
-field_of(agg,i)?
-}
-IField(x,i)=>{
-let agg=take_one(mut vals,x,(mask&1)==1)
-field_of(agg,i)?
-}
-// A dying struct (and value) are handed over, so a unique struct is updated in place.
-ISetField(x,i,y)=>{
-let agg=take_one(mut vals,x,(mask&1)==1)
-let val=take_one(mut vals,y,(mask&2)==2)
-set_field(agg,i,val)?
-}
-IPutField(x,i,y)=>{
-let agg=take_one(mut vals,x,(mask&1)==1)
-let val=take_one(mut vals,y,(mask&2)==2)
-set_field(agg,i,val)?
-}
-// `take_field` takes the reference over (the struct gives the field up until `put_field`), so the
-// field is not shared with it, as natively.
-ITakeField(x,i)=>{
-let agg=take_one(mut vals,x,true)
-match agg{
-RAgg(xs)=>{
-var ys=xs
-let field=ys[i]
-ys.set(i,Rv.RUnit)
-vals.set(x,Rv.RAgg(ys))
-field
-}
-other=>{
-vals.set(x,other)
-field_of(other,i)?
-}
-}
-}
-IDrop(x)=>{
-// Letting go of its last use keeps what it shared unique; a value still read afterwards (the state machines
-// of `coro` `dup` a parameter and `drop` it again before returning it) stays.
-if(mask&1)==1{
-vals.set(x,Rv.RUnit)
-}
-Rv.RUnit
-}
-IReuse(x,_,i,xs)=>{
-let built=Rv.RVariant(i,xs.map(|y|vals[y]))
-vals.set(x,Rv.RUnit)
-built
-}
+ITupleGet(_,_)=>data_inst(mut vals,kl,v,inst)?
+IField(_,_)=>data_inst(mut vals,kl,v,inst)?
+ISetField(_,_,_)=>data_inst(mut vals,kl,v,inst)?
+IPutField(_,_,_)=>data_inst(mut vals,kl,v,inst)?
+ITakeField(_,_)=>data_inst(mut vals,kl,v,inst)?
+IDrop(_)=>data_inst(mut vals,kl,v,inst)?
+IReuse(_,_,_,_)=>data_inst(mut vals,kl,v,inst)?
 _=>self.simple(f,inst,v,vals)?
 }
 vals.set(v,r)
@@ -2461,13 +2662,13 @@ some(t)=>t
 none=>return err("block without a terminator")
 }
 let tmask=kl.terms[block]
+var jt=-1
+var jargs:List[Int]=[]
+var jm=1
 match term{
 TJump(t,a)=>{
-transfer(mut vals,f.blocks[t].params,a,tmask,0)
-block=t
-if self.cov_on{
-self.cover(fid,block)
-}
+jt=t
+jargs=a
 }
 TBranch(c,t,ta,e,ea)=>{
 match vals[c]{
@@ -2475,15 +2676,14 @@ RBool(cond)=>{
 if self.tally_on{
 self.count_out(fid,block,if cond{1}else{0})
 }
+jm=5
 if cond{
-transfer(mut vals,f.blocks[t].params,ta,tmask,1)
-block=t
+jt=t
+jargs=ta
 }else{
-transfer(mut vals,f.blocks[e].params,ea,tmask,1+ta.len())
-block=e
-}
-if self.cov_on{
-self.cover(fid,block)
+jt=e
+jargs=ea
+jm=2+4*(1+ta.len())
 }
 }
 _=>return err("branch on a non-boolean")
@@ -2497,13 +2697,7 @@ RBig(n)=>k=n
 RChar(n)=>k=n
 _=>return err("switch on a non-integer")
 }
-var out=cases.len()
-for ci in 0..cases.len(){
-if cases[ci].0==k{
-out=ci
-break
-}
-}
+let out=switch_index(cases,k)
 if self.tally_on{
 self.count_out(fid,block,out)
 }
@@ -2515,6 +2709,27 @@ self.cover(fid,block)
 TReturn(v)=>return ok(vals[v])
 TTrap(m,_)=>return err(m)
 TUnreachable=>return err("entered unreachable code")
+}
+if jt>=0{
+// What the jump passes goes to the parameters of its target (`transfer`); moved one at a time when no argument is a parameter written before it.
+let params=f.blocks[jt].params
+if(kl.safe[block]&jm)!=0{
+let joff=jm>>2
+for k in 0..jargs.len(){
+let x=jargs[k]
+let w=vals[x]
+if joff+k<32 and((tmask>>(joff+k))&1)==1{
+vals.set(x,Rv.RUnit)
+}
+vals.set(params[k],w)
+}
+}else{
+transfer(mut vals,params,jargs,tmask,jm>>2)
+}
+block=jt
+if self.cov_on{
+self.cover(fid,block)
+}
 }
 }
 }
