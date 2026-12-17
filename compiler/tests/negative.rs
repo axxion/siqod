@@ -636,6 +636,46 @@ fn comparison_bounds_hold_through_open_closure_parameters() {
     report(&results.into_iter().flatten().collect::<Vec<_>>());
 }
 
+/// 9.682 (F-005 of the fourth review): the bounds of `==`, `<`, `sorted`, `contains`, `Map.insert` ... applied to the field, the element or the result of a method of an open closure parameter
+/// are judged when the parameter has its type, as they are for the parameter itself (the access was a fresh variable that nothing tied back, and its bounds were dropped at the end of the function).
+/// The matrix of every form, operator and element type is `open_member_bounds.rs`.
+#[test]
+fn comparison_bounds_hold_through_a_field_an_index_and_a_method_of_an_open_parameter() {
+    let prelude = "use std.secret\nstruct P {\n    a: Int\n}\nstruct W {\n    s: secret.Secret[Str]\n    p: P\n    l: List[P]\n}\nimpl W {\n    fn val(self) -> P {\n        self.p\n    }\n}\nfn main() {\n    let a = W { s: secret.Secret.new(\"a\"), p: P { a: 1 }, l: [P { a: 1 }] }\n    let b = W { s: secret.Secret.new(\"b\"), p: P { a: 2 }, l: [P { a: 2 }] }\n";
+    let refused = [
+        "let f = |x, y| x.s == y.s\n    let _u = f(a, b)",
+        "let f = |x, y| x.s < y.s\n    let _u = f(a, b)",
+        "let f = |x, y| x.p == y.p\n    let _u = f(a, b)",
+        "let f = |x, y| x.val() == y.val()\n    let _u = f(a, b)",
+        "let f = |x, y| x.val() < y.val()\n    let _u = f(a, b)",
+        "let f = |x, y| x.l[0] == y.l[0]\n    let _u = f(a, b)",
+        "let f = |x| x[0].p == x[1].p\n    let _u = f([a, b])",
+        "let f = |x| x[0].s == x[1].s\n    let _u = f([a, b])",
+        "let f = |x| [x.p, x.p].sorted()\n    let _u = f(a)",
+        "let f = |x, y| [x.p].contains(y.p)\n    let _u = f(a, b)",
+        "let f = |x, y| [x.val()].index_of(y.val())\n    let _u = f(a, b)",
+        "let f = |x| {\n        var m = Map.new()\n        m.insert(x.p, 1)\n        m.len()\n    }\n    let _u = f(a)",
+        "let f = |x| {\n        var s = Set.new()\n        s.insert(x.l[0])\n        s.len()\n    }\n    let _u = f(a)",
+        "let f = |x| x.0 == x.1\n    let _u = f((|v: Int| v, |v: Int| v + 1))",
+        "let f = |x| x.0.p == x.1.p\n    let _u = f((a, b))",
+    ];
+    let progs: Vec<String> = refused.iter().map(|b| format!("{prelude}    {b}\n}}\n")).collect();
+    let results = common::parallel(&progs, |src| {
+        let dir = common::program("t.sq", src);
+        let errs = error_lines(&dir, "t.sq");
+        let _ = std::fs::remove_dir_all(&dir);
+        if errs.iter().any(|e| e.1 == "E0428") { None } else { Some(format!("ACCEPTED (no E0428): {}", src.lines().skip(16).collect::<Vec<_>>().join(" / "))) }
+    });
+    report(&results.into_iter().flatten().collect::<Vec<_>>());
+}
+
+/// 9.682 (F-006 of the fourth review): `x[0].s` on an open parameter was accepted and then had no type for the lowering (`field:s` is not available yet, E0481 natively).
+#[test]
+fn the_field_of_an_index_of_an_open_parameter_runs() {
+    let src = "struct W {\n    s: Int\n}\nfn main() {\n    let f = |x| x[0].s == x[1].s\n    let g = |x| x[0].s + x[1].s\n    let h = |x| x.0.s + x.1[0]\n    print(\"{f([W { s: 1 }, W { s: 2 }])} {g([W { s: 1 }, W { s: 2 }])} {h((W { s: 3 }, [4]))}\")\n}\n";
+    assert_eq!(common::interp(src).unwrap(), "false 3 7\n");
+}
+
 /// 9.674 (F-016 of the third review): a field or method that a `Shared`, an `Atomic` or a `Ptr` does not have is refused, written directly or through an open closure parameter (it was accepted and trapped at run time).
 #[test]
 fn a_member_that_a_library_type_lacks_is_refused_also_through_an_open_parameter() {

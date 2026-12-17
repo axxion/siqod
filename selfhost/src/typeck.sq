@@ -33,7 +33,7 @@ pub ckey:Int
 pub enum Pending{
 // A method called on a receiver whose type was not known yet: the callee `e`, the method name, the receiver
 // type and the type given to the callee meanwhile. Resolved when the function is done (E0480 if still unknown).
-PMethod(ast.Expr,ast.Ident,types.Ty,types.Ty,List[(Int,List[types.Ty])])
+PMethod(ast.Expr,ast.Ident,types.Ty,types.Ty,List[(Int,List[types.Ty])],Str)
 // `?` on `inner` inside a function returning `ret`.
 PTry(types.Ty,types.Ty,ast.Span)
 // An expression statement whose value is discarded.
@@ -51,14 +51,14 @@ PLength(types.Ty,ast.Span)
 // `-x` where the type of `x` was not known yet: it must turn out to be a signed number or implement `Neg`.
 PNeg(types.Ty,ast.Span)
 // An operation whose operand type was an open variable when it was written: it is checked again when the variable is known (9.632).
-// `v.name` (not called) on `v`: the field or method.
-PField(ast.Expr,ast.Ident,types.Ty)
+// `v.name` (not called) on `v`: the field or method, and the type given to the result meanwhile (9.682).
+PField(ast.Expr,ast.Ident,types.Ty,types.Ty)
 // `v[i] = x` on a `v` that was open: only a list or a map is changed by index.
 PIndexStore(types.Ty,ast.Span)
-// `v[i]` or `v[a..b]`: the type of `v`, and of the index when it is one value.
-PIndex(types.Ty,ast.Span,Opt[types.Ty])
-// `v.0`.
-PTupleField(types.Ty,Int,ast.Span)
+// `v[i]` or `v[a..b]`: the type of `v`, and of the index when it is one value, and the type given to the result meanwhile (9.682).
+PIndex(types.Ty,ast.Span,Opt[types.Ty],types.Ty)
+// `v.0`: the type of `v`, the position, and the type given to the result meanwhile (9.682).
+PTupleField(types.Ty,Int,ast.Span,types.Ty)
 // `for x in v`.
 PIter(ast.Expr,types.Ty)
 // `v + w` and the other arithmetic operators: the trait, the operator text and the left type.
@@ -144,6 +144,9 @@ pub resolve_errors:Bool
 // Inside a `test`, `prop`, `fuzz` or `bench` block (W0015: a `with rand = ..` is wanted there).
 pub in_test:Bool
 never_vars:List[Int]
+// The bounds the outermost function left open, with its generic bounds, judged in `finish` once the deferred checks have fixed the types (9.682).
+late_obl:List[((types.Ty,Str,ast.Span,Str),Map[Str,List[Str]])]
+late_b:Map[Str,List[Str]]
 // The integer literals of the body (where they stand, their text) and where the operand of a `-` starts: the range of each is checked once its type is known.
 int_lits:List[(Int,Int,Str)]
 neg_lits:Map[Int,Bool]
@@ -530,7 +533,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,pkg:"",bare:r.bare,bare_ok:Map.new(),never_vars:[],int_lits:[],neg_lits:Map.new(),src:r.text,lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,verify_proofs:false,proofs_checked:0,proofs_bad:[],at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning),in_test:false}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,pkg:"",bare:r.bare,bare_ok:Map.new(),never_vars:[],late_obl:[],late_b:Map.new(),int_lits:[],neg_lits:Map.new(),src:r.text,lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,verify_proofs:false,proofs_checked:0,proofs_bad:[],at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning),in_test:false}
 }
 // Whether a value of the type holds a mutable shared cell (`Shared`, `Atomic`, `Ref`, `Arena`, `Pool`) in it.
 fn holds_cell(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
@@ -1238,7 +1241,7 @@ _=>{}
 self.lookup_method(t,name).is_some()
 }
 // The check of `PIndex`: a type that was open when `v[i]` was written, and is `t` now.
-fn late_index(mut self,t0:types.Ty,span:ast.Span,argt:Opt[types.Ty]){
+fn late_index(mut self,t0:types.Ty,span:ast.Span,argt:Opt[types.Ty],r:types.Ty){
 let t=self.zonk(t0)
 var kv:Opt[(types.Ty,types.Ty)]=none
 var builtin=false
@@ -1283,8 +1286,10 @@ if ranged and builtin{
 return
 }
 self.mismatch(span,p.0,a)
+// The element is the type of `v[i]` (9.682).
+self.mismatch(span,r,p.1)
 }
-none=>{}
+none=>self.mismatch(span,r,p.1)
 }
 }
 }
@@ -2665,7 +2670,9 @@ if self.kinds[match bt{
 TVar(v)=>v
 _=>0
 }]==0{
-self.pending.push(Pending.PTupleField(bt,index,e.span))
+let r=self.fresh()
+self.pending.push(Pending.PTupleField(bt,index,e.span,r))
+return r
 }
 self.fresh()
 }
@@ -4195,7 +4202,7 @@ let r=self.index_open(args)
 let typed=args.any(|a|expr_as_type(a).is_some()and starts_upper(n_of(a)))
 if self.kinds[v]==0 and not typed and not args.is_empty(){
 let argt=self.expr_types.get(key(args[0].span.lo,args[0].span.hi))
-self.pending.push(Pending.PIndex(bt,e.span,argt))
+self.pending.push(Pending.PIndex(bt,e.span,argt,r))
 }
 return r
 }
@@ -4663,20 +4670,25 @@ _=>true
 _=>true
 }
 match bt{
-TVar(v)=>{
+TVar(_)=>{
 if called and value_like{
 let r=self.fresh()
 let mk=key(e.span.lo,e.span.hi)
-self.pending.push(Pending.PMethod(e,name,bt,r,self.method_generics.filter(|g|g.0==mk)))
+self.pending.push(Pending.PMethod(e,name,bt,r,self.method_generics.filter(|g|g.0==mk),self.pkg))
 return r
-}
-if not called and value_like and self.kinds[v]==0{
-self.pending.push(Pending.PField(e,name,bt))
 }
 }
 _=>{}
 }
 let open=self.fresh()
+match bt{
+TVar(v)=>{
+if not called and value_like and self.kinds[v]==0{
+self.pending.push(Pending.PField(e,name,bt,open))
+}
+}
+_=>{}
+}
 if not value_like{
 self.opaque.push(open)
 }
@@ -5509,12 +5521,23 @@ if c>0 and self.has_open_var(o.0)and self.implements(o.0,o.1)!=some(false){
 self.fcx[c-1].obligations.push(o)
 continue
 }
+if c==0 and self.has_open_var(o.0)and self.implements(o.0,o.1)!=some(false){
+// The outermost function leaves a type open until the deferred member and index checks have run (`x[0].s == x[1].s`): the bound is judged after them (9.682).
+self.late_obl.push((o,self.fcx[c].bounds))
+continue
+}
+self.judge_obl(o)
+}
+let _p=self.fcx.pop()
+}
+// The verdict on one bound: E0428 when the type is known not to implement the trait.
+fn judge_obl(mut self,o:(types.Ty,Str,ast.Span,Str)){
 if self.implements(o.0,o.1)==some(false){
 let sh=self.show(o.0)
 let msg="`{sh}` does not implement `{o.1}`"
 // A bound of an `impl` is one error for the type, not one for each call that needs it.
 if o.3!=""and self.cx.findings.any(|f|f.code=="E0428"and f.msg==msg){
-continue
+return
 }
 var d=diag.error("E0428",o.2.lo,o.2.hi,msg)
 if o.3!=""{
@@ -5551,8 +5574,6 @@ d.note("a `Char` converts to `Str` (`c.to[Str]()`, or `\"\{c\}\"`) and to `Int` 
 }
 self.cx.findings.push(d)
 }
-}
-let _p=self.fcx.pop()
 }
 // Whether the struct or enum `id` is a type of the standard library (`Secret`, `Heap`): a program cannot derive a trait for it.
 pub fn library_adt(self,id:Int)->Bool{
@@ -5746,7 +5767,7 @@ OTrait(_)=>{}
 }
 fn bounds_of(self,param:Str)->List[Str]{
 if self.fcx.is_empty(){
-return[]
+return self.late_b.get(param).unwrap_or([])
 }
 self.fcx[self.cur()].bounds.get(param).unwrap_or([])
 }
@@ -7142,7 +7163,7 @@ self.pending=[]
 for p in pending{
 match p{
 PTry(inner,ret,span)=>self.check_try(inner,ret,span)
-PMethod(e,name,bt,r,explicit)=>{
+PMethod(e,name,bt,r,explicit,pkg)=>{
 let t=self.shallow(bt)
 match t{
 TVar(_)=>{
@@ -7174,7 +7195,11 @@ match self.lookup_method(t,name.name){
 some(hit)=>{
 let saved=self.method_generics
 self.method_generics=explicit
+// The package of the item the call is in, not the last one checked (9.682): a method of the same package is not foreign.
+let saved_pkg=self.pkg
+self.pkg=pkg
 let ft=self.method_type(e,hit)
+self.pkg=saved_pkg
 self.method_generics=saved
 self.mismatch(name.span,r,ft)
 }
@@ -7216,7 +7241,7 @@ _=>{}
 }
 }
 PMatch(ty0,arms,rt)=>self.check_match(ty0,arms,rt)
-PField(e,name,t0)=>{
+PField(e,name,t0,r)=>{
 let t=self.zonk(t0)
 match t{
 TVar(_)=>{}
@@ -7226,11 +7251,27 @@ _=>{
 if not self.late_member(t,name.name){
 let sh=self.show(t)
 self.err("E0425",name.span.lo,name.span.hi,"`{sh}` has no field or method `{name.name}`")
+}else{
+// The field's type is the type of the access (9.682): what a comparison or a call on `x.s` was checked against meanwhile is this type, and the lowering needs it.
+match t{
+TAdt(id,args)=>{
+match self.cx.adts[id].kind{
+StructKind(fields)=>{
+match field_named(fields,name.name){
+some(f)=>self.mismatch(name.span,r,subst_map(f.ty,self.adt_map(id,args)))
+none=>{}
+}
+}
+EnumKind(_)=>{}
+}
+}
+_=>{}
 }
 }
 }
 }
-PIndex(t0,span,argt)=>self.late_index(t0,span,argt)
+}
+PIndex(t0,span,argt,r)=>self.late_index(t0,span,argt,r)
 PIndexStore(t0,span)=>{
 let t=self.zonk(t0)
 var bad=false
@@ -7245,7 +7286,7 @@ if bad and not self.is_map(t){
 self.err("E0408",span.lo,span.hi,"cannot assign through an index of `{self.show(t)}`: only lists and maps can be changed by index")
 }
 }
-PTupleField(t0,index,span)=>{
+PTupleField(t0,index,span,r)=>{
 let t=self.zonk(t0)
 match t{
 TVar(_)=>{}
@@ -7254,6 +7295,8 @@ TNever=>{}
 TTuple(ts)=>{
 if index>=ts.len(){
 self.err("E0406",span.lo,span.hi,"`{self.show(t)}` has no field `{index}`")
+}else{
+self.mismatch(span,r,ts[index])
 }
 }
 _=>self.err("E0406",span.lo,span.hi,"`{self.show(t)}` has no field `{index}`")
@@ -7509,6 +7552,13 @@ self.vars.set(v,some(t_float()))
 }
 }
 self.check_patterns()
+let late=self.late_obl
+self.late_obl=[]
+for lo in late{
+self.late_b=lo.1
+self.judge_obl(lo.0)
+}
+self.late_b=Map.new()
 self.resolve_closures()
 self.check_int_lits()
 // A bare variant name where no enum was expected is still the unknown name of the resolver.
