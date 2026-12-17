@@ -149,7 +149,7 @@ fn wrong_builds_of_the_pair_fusion_and_the_threading_are_caught() {
     for (name, src, want, flag) in [
         ("pairs", include_str!("flatlist/pairs.sq"), include_str!("flatlist/pairs.out"), "--opt=all,pairmut_len"),
         ("pairs", include_str!("flatlist/pairs.sq"), include_str!("flatlist/pairs.out"), "--opt=all,pairmut_idx"),
-        ("pairs", include_str!("flatlist/pairs.sq"), include_str!("flatlist/pairs.out"), "--opt=all,thrmut"),
+        ("pops", include_str!("flatlist/pops.sq"), include_str!("flatlist/pops.out"), "--opt=all,thrmut"),
     ] {
         let dir = common::program(&format!("{name}.sq"), &lf(src));
         let file = format!("{name}.sq");
