@@ -24,6 +24,7 @@ use user_bin.ap_trampoline
 use user_bin.programs
 use pkg.net_live
 use pkg.elf_disk
+use pkg.fb_console
 use pkg.phase6_ipc
 // Distinct isa-debug-exit codes (`qemu-exit: 2*v + 1`):
 const EXIT_PASS_BOOT1:U8=24
@@ -142,6 +143,7 @@ const GS_INIT_CR3:Int=227
 const GS_INIT_ENTRY:Int=228
 const GS_INIT_STACK:Int=229
 const GS_INIT_IPC_PA:Int=230
+const GS_FB_STATE:Int=232
 const PSTACK_BASE:Int=256
 const PSTACK_STRIDE:Int=12
 const SLICE_BYTES:U64=2097152
@@ -437,7 +439,7 @@ return 0
 (e1&pml4.ADDR_MASK).wrap_add(va&4095)
 }
 }
-fn copy_from_user_to_com1(cr3:U64,user_va:U64,len:U64)->U64!ring0!unsafe!noalloc!nopanic{
+fn copy_from_user_to_com1(gs:Ptr[U64],cr3:U64,user_va:U64,len:U64)->U64!ring0!unsafe!noalloc!nopanic{
 unsafe{
 if len==0 or len>256 or not syscall.check_user_range_nopanic(user_va,len){
 return syscall.ERR_EFAULT
@@ -449,11 +451,56 @@ return syscall.ERR_EFAULT
 }
 i=i.wrap_add(1)
 }
+let fb_addr=gs.offset(GS_FB_STATE).read_volatile()
+// Classify line color (!noalloc !nopanic): red if ERR/FAIL, green if _OK/_PASS/READY, else default fg
+var is_err=false
+var is_ok=false
+var prev0:U8=0
+var prev1:U8=0
 i=0
 while i<len{
 let phys=walk_user_page(cr3,user_va.wrap_add(i),false)
 let bp:Ptr[U8]=Ptr.from_addr(phys)
-com1_put(bp.read_volatile())
+let ch=bp.read_volatile()
+if prev1==69 and prev0==82 and ch==82{
+is_err=true
+}
+if prev1==70 and prev0==65 and ch==73{
+is_err=true
+}
+if prev1==95 and prev0==79 and ch==75{
+is_ok=true
+}
+if prev1==80 and prev0==65 and ch==83{
+is_ok=true
+}
+if prev1==65 and prev0==68 and ch==89{
+is_ok=true
+}
+prev1=prev0
+prev0=ch
+i=i.wrap_add(1)
+}
+let fg_rgb=if is_err{fb_console.COLOR_ERR_U32}else if is_ok{fb_console.COLOR_OK_U32}else{fb_console.COLOR_FG_U32}
+i=0
+while i<len{
+let phys=walk_user_page(cr3,user_va.wrap_add(i),false)
+let bp:Ptr[U8]=Ptr.from_addr(phys)
+let b=bp.read_volatile()
+com1_put(b)
+if fb_addr!=0{
+let fb_st:Ptr[U64]=Ptr.from_addr(fb_addr)
+var c_int:Int=0
+if(b&1)!=0{c_int=c_int.wrap_add(1)}
+if(b&2)!=0{c_int=c_int.wrap_add(2)}
+if(b&4)!=0{c_int=c_int.wrap_add(4)}
+if(b&8)!=0{c_int=c_int.wrap_add(8)}
+if(b&16)!=0{c_int=c_int.wrap_add(16)}
+if(b&32)!=0{c_int=c_int.wrap_add(32)}
+if(b&64)!=0{c_int=c_int.wrap_add(64)}
+if(b&128)!=0{c_int=c_int.wrap_add(128)}
+fb_console.fb_put_char_nopanic(fb_st,c_int,fg_rgb)
+}
 i=i.wrap_add(1)
 }
 len
@@ -758,7 +805,7 @@ return handle_phase6_doorbell(gs,cur_cr3,a1)
 }
 }
 }
-let res=copy_from_user_to_com1(cur_cr3,a0,a1)
+let res=copy_from_user_to_com1(gs,cur_cr3,a0,a1)
 if res==syscall.ERR_EFAULT{
 gs.offset(GS_F004_EFAULT_COUNT).write_volatile(gs.offset(GS_F004_EFAULT_COUNT).read_volatile().wrap_add(1))
 }
@@ -1297,7 +1344,11 @@ return
 }
 }
 com1_init()
-com1_println("[1 INFO] SiqodOS Phase 6 kernel up (init + shell + VFS/cas_fs + net + compiled ELF64s)")
+let fb_state:Ptr[U64]=Ptr.alloc(8)
+fb_console.fb_init(fb_state,bi.fb)
+let boot_msg="[1 INFO] SiqodOS Phase 9 kernel up (GOP 8x16 + supervisor + coreutils + net)"
+com1_println(boot_msg)
+fb_console.fb_println(fb_state,boot_msg)
 let descs=uefi_mem.parse_memory_map(bi.map_bytes,bi.desc_size).unwrap()
 let usable=uefi_mem.usable_regions(descs)
 var best_base:U64=0
@@ -1403,6 +1454,7 @@ gs_block.offset(GS_INIT_CR3).write(init_cr3)
 gs_block.offset(GS_INIT_ENTRY).write(init_entry)
 gs_block.offset(GS_INIT_STACK).write(init_stack_top)
 gs_block.offset(GS_INIT_IPC_PA).write(init_ipc_pa)
+gs_block.offset(GS_FB_STATE).write(fb_state.addr())
 gs_block.offset(PCB1_BASE+PCB_CR3).write(p1_cr3)
 gs_block.offset(PCB1_BASE+PCB_RIP).write(programs.USER_CODE_VA)
 gs_block.offset(PCB1_BASE+PCB_RSP).write(programs.USER_STACK_TOP_VA)
@@ -1459,18 +1511,23 @@ qemu_exit(EXIT_FAIL_NET)
 }
 gs_block.offset(GS_NET_OK).write_volatile(1)
 com1_println("NET_ARP_ICMP_DHCP_OK")
+fb_console.fb_println(fb_state,"NET_ARP_ICMP_DHCP_OK")
 if not run_smp_4core_test(lapic_base,smp_cr3){
 com1_println("[ERR] SMP 4-core wakeup/atomic test failed!")
+fb_console.fb_println(fb_state,"[ERR] SMP 4-core wakeup/atomic test failed!")
 qemu_exit(EXIT_FAIL_SMP)
 }
 gs_block.offset(GS_SMP_OK).write_volatile(1)
 com1_println("SMP_4CORE_ATOMIC_OK")
+fb_console.fb_println(fb_state,"SMP_4CORE_ATOMIC_OK")
 if not run_tickless_qos_sched_test(gs_block,lapic_base){
 com1_println("[ERR] 4-QoS tickless scheduler / aging test failed!")
+fb_console.fb_println(fb_state,"[ERR] 4-QoS tickless scheduler / aging test failed!")
 qemu_exit(EXIT_FAIL_SCHED)
 }
 gs_block.offset(GS_SCHED_OK).write_volatile(1)
 com1_println("SCHED_QOS_AGING_OK")
+fb_console.fb_println(fb_state,"SCHED_QOS_AGING_OK")
 // Arm syscall/sysretq with `@naked fn lstar_entry()` and `IA32_FMASK = 0x40700` (clears AC+DF+IF+TF)!
 let efer=x86.rdmsr(user_frame.MSR_EFER)
 x86.wrmsr(user_frame.MSR_EFER,efer|user_frame.EFER_SCE)

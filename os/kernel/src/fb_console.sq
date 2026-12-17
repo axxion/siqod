@@ -1,0 +1,194 @@
+// Live UEFI GOP 8x16 colored framebuffer console backed by `os/libs/klog` (`font8x16` + `gop_fb`).
+// 100% `!noalloc !nopanic` rendering path so both boot logs and Ring 3 `SYS_WRITE` render safely.
+use std.uefi
+use klog.font8x16
+use klog.gop_fb
+pub const FB_BASE:Int=0
+pub const FB_WIDTH:Int=1
+pub const FB_HEIGHT:Int=2
+pub const FB_STRIDE:Int=3
+pub const FB_FORMAT:Int=4
+pub const FB_CX:Int=5
+pub const FB_CY:Int=6
+pub const FB_MARGIN:U64=8
+pub const COLOR_BG_U32:U32=0x00101824
+pub const COLOR_FG_U32:U32=0x00E6EEF8
+pub const COLOR_OK_U32:U32=0x0038D96C
+pub const COLOR_ERR_U32:U32=0x00FF5555
+pub const COLOR_INFO_U32:U32=0x007CC4FF
+fn pack_pixel(rgb:U32,fmt:U64)->U32!noalloc!nopanic{
+if fmt==0{
+// PIXEL_RGBX: memory bytes [R, G, B, 0]
+let r=(rgb>>16)&0xFF
+let g=rgb&0x0000FF00
+let b=(rgb&0xFF)<<16
+return b|g|r
+}
+// PIXEL_BGRX (default OVMF): memory bytes [B, G, R, 0] == 0x00RRGGBB
+rgb
+}
+/// Initialize GOP framebuffer state block and clear screen to `COLOR_BG_U32`.
+pub fn fb_init(state:Ptr[U64],fb_opt:Opt[uefi.Framebuffer])!unsafe{
+unsafe{
+state.offset(FB_BASE).write_volatile(0)
+state.offset(FB_WIDTH).write_volatile(0)
+state.offset(FB_HEIGHT).write_volatile(0)
+state.offset(FB_STRIDE).write_volatile(0)
+state.offset(FB_FORMAT).write_volatile(1)
+state.offset(FB_CX).write_volatile(FB_MARGIN)
+state.offset(FB_CY).write_volatile(FB_MARGIN)
+match fb_opt{
+some(fb)=>{
+if fb.linear()and fb.width>=64 and fb.height>=64{
+let w=fb.width.to[U64]()
+let h=fb.height.to[U64]()
+let stride=fb.stride.to[U64]()
+let fmt=fb.format.to[U64]()
+state.offset(FB_BASE).write_volatile(fb.base)
+state.offset(FB_WIDTH).write_volatile(w)
+state.offset(FB_HEIGHT).write_volatile(h)
+state.offset(FB_STRIDE).write_volatile(stride)
+state.offset(FB_FORMAT).write_volatile(fmt)
+let bg_px=pack_pixel(COLOR_BG_U32,fmt)
+let dst:Ptr[U32]=Ptr.from_addr(fb.base)
+var y:U64=0
+while y<h{
+let row_off=y.wrap_mul(stride)
+var x:U64=0
+while x<w{
+dst.offset(row_off.wrap_add(x).to[Int]()).write_volatile(bg_px)
+x=x.wrap_add(1)
+}
+y=y.wrap_add(1)
+}
+}
+}
+none=>{}
+}
+}
+}
+fn fb_scroll_up_16(state:Ptr[U64])!unsafe!noalloc!nopanic{
+unsafe{
+let base=state.offset(FB_BASE).read_volatile()
+if base==0{
+return
+}
+let w=state.offset(FB_WIDTH).read_volatile()
+let h=state.offset(FB_HEIGHT).read_volatile()
+let stride=state.offset(FB_STRIDE).read_volatile()
+let fmt=state.offset(FB_FORMAT).read_volatile()
+let bg64:U64=if fmt==0{0x0024181000241810}else{0x0010182400101824}
+let stride_bytes=stride.wrap_mul(4)
+let row_qwords=w>>1
+var y:U64=0
+let copy_h=h.wrap_sub(16)
+while y<copy_h{
+let dst_p:Ptr[U64]=Ptr.from_addr(base.wrap_add(y.wrap_mul(stride_bytes)))
+let src_p:Ptr[U64]=Ptr.from_addr(base.wrap_add(y.wrap_add(16).wrap_mul(stride_bytes)))
+var q:U64=0
+while q<row_qwords{
+let qi=q.wrap_mul(8)
+let dp:Ptr[U64]=Ptr.from_addr(dst_p.addr().wrap_add(qi))
+let sp:Ptr[U64]=Ptr.from_addr(src_p.addr().wrap_add(qi))
+dp.write(sp.read())
+q=q.wrap_add(1)
+}
+y=y.wrap_add(1)
+}
+while y<h{
+let dst_p:Ptr[U64]=Ptr.from_addr(base.wrap_add(y.wrap_mul(stride_bytes)))
+var q:U64=0
+while q<row_qwords{
+let dp:Ptr[U64]=Ptr.from_addr(dst_p.addr().wrap_add(q.wrap_mul(8)))
+dp.write(bg64)
+q=q.wrap_add(1)
+}
+y=y.wrap_add(1)
+}
+}
+}
+fn fb_newline_nopanic(state:Ptr[U64])!unsafe!noalloc!nopanic{
+unsafe{
+let h=state.offset(FB_HEIGHT).read_volatile()
+state.offset(FB_CX).write_volatile(FB_MARGIN)
+let ny=state.offset(FB_CY).read_volatile().wrap_add(16)
+if ny.wrap_add(16)>h.wrap_sub(FB_MARGIN){
+fb_scroll_up_16(state)
+let clamped=if h>=32{h.wrap_sub(24)}else{0}
+state.offset(FB_CY).write_volatile(clamped)
+}else{
+state.offset(FB_CY).write_volatile(ny)
+}
+}
+}
+/// Draw one 8x16 glyph (`ch` ASCII code) at current cursor in `fg_rgb` (`!noalloc !nopanic`).
+pub fn fb_put_char_nopanic(state:Ptr[U64],ch:Int,fg_rgb:U32)!unsafe!noalloc!nopanic{
+unsafe{
+let base=state.offset(FB_BASE).read_volatile()
+if base==0{
+return
+}
+if ch==10{
+fb_newline_nopanic(state)
+return
+}
+if ch==13{
+return
+}
+let w=state.offset(FB_WIDTH).read_volatile()
+let stride=state.offset(FB_STRIDE).read_volatile()
+let fmt=state.offset(FB_FORMAT).read_volatile()
+var cx=state.offset(FB_CX).read_volatile()
+if cx.wrap_add(8)>w.wrap_sub(FB_MARGIN){
+fb_newline_nopanic(state)
+cx=state.offset(FB_CX).read_volatile()
+}
+let cy=state.offset(FB_CY).read_volatile()
+let fg_px=pack_pixel(fg_rgb,fmt)
+let bg_px=pack_pixel(COLOR_BG_U32,fmt)
+let stride_bytes=stride.wrap_mul(4)
+var r:Int=0
+while r<16{
+let bits=font8x16.glyph8x16_row(ch,r)
+let y_u64:U64=cy.wrap_add(if r==0{0}else if r==1{1}else if r==2{2}else if r==3{3}else if r==4{4}else if r==5{5}else if r==6{6}else if r==7{7}else if r==8{8}else if r==9{9}else if r==10{10}else if r==11{11}else if r==12{12}else if r==13{13}else if r==14{14}else{15})
+let row_addr=base.wrap_add(y_u64.wrap_mul(stride_bytes)).wrap_add(cx.wrap_mul(4))
+let p0:Ptr[U32]=Ptr.from_addr(row_addr)
+let p1:Ptr[U32]=Ptr.from_addr(row_addr.wrap_add(4))
+let p2:Ptr[U32]=Ptr.from_addr(row_addr.wrap_add(8))
+let p3:Ptr[U32]=Ptr.from_addr(row_addr.wrap_add(12))
+let p4:Ptr[U32]=Ptr.from_addr(row_addr.wrap_add(16))
+let p5:Ptr[U32]=Ptr.from_addr(row_addr.wrap_add(20))
+let p6:Ptr[U32]=Ptr.from_addr(row_addr.wrap_add(24))
+let p7:Ptr[U32]=Ptr.from_addr(row_addr.wrap_add(28))
+p0.write(if((bits>>7)&1)!=0{fg_px}else{bg_px})
+p1.write(if((bits>>6)&1)!=0{fg_px}else{bg_px})
+p2.write(if((bits>>5)&1)!=0{fg_px}else{bg_px})
+p3.write(if((bits>>4)&1)!=0{fg_px}else{bg_px})
+p4.write(if((bits>>3)&1)!=0{fg_px}else{bg_px})
+p5.write(if((bits>>2)&1)!=0{fg_px}else{bg_px})
+p6.write(if((bits>>1)&1)!=0{fg_px}else{bg_px})
+p7.write(if(bits&1)!=0{fg_px}else{bg_px})
+r=r.wrap_add(1)
+}
+state.offset(FB_CX).write_volatile(cx.wrap_add(8))
+}
+}
+/// Print a colored line onto the GOP framebuffer using `klog.gop_fb.classify_line_color`.
+pub fn fb_println(state:Ptr[U64],s:Str)!unsafe{
+let col_int=gop_fb.classify_line_color(s)
+let fg=if col_int==gop_fb.COLOR_ERR{
+COLOR_ERR_U32
+}else if col_int==gop_fb.COLOR_OK{
+COLOR_OK_U32
+}else if col_int==gop_fb.COLOR_INFO{
+COLOR_INFO_U32
+}else{
+COLOR_FG_U32
+}
+var i=0
+while i<s.byte_len(){
+fb_put_char_nopanic(state,s.byte_at(i),fg)
+i+=1
+}
+fb_put_char_nopanic(state,10,fg)
+}

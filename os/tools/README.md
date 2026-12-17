@@ -2,6 +2,23 @@
 
 Host and WSL build/test helper scripts for SiqodOS.
 
+## `phase9_test.sh` (Single-Command End-to-End Phase 9 Harness)
+Runs the full Phase 9 verification in WSL Ubuntu with one command:
+```sh
+bash os/tools/phase9_test.sh
+```
+Builds all 12 Ring 3 ELF64 programs, `KERNELX64.EFI`, `disk.img`, and a single GPT disk image (`mkimage.sh` + `sgdisk -v`), boots QEMU+OVMF with `-vga std`, captures the live 8×16 colored GOP framebuffer via QEMU monitor `screendump`, verifies first-line glyph pixels, background color, and green `COLOR_OK` pixels, plus all supervisor/coreutils/network/persistence checks.
+
+## `run_interactive.sh` & `run_interactive.ps1` (Interactive Graphical QEMU Launchers)
+- **WSLg / Linux (`-display gtk` + `-serial mon:stdio`):** `bash os/tools/run_interactive.sh [--disk persistent.img]`
+- **Windows PowerShell (auto WHPX / TCG fallback):** `.\os\tools\run_interactive.ps1 -QemuBin "C:\Program Files\qemu\qemu-system-x86_64.exe"`
+
+## `mkimage.sh` (Single Reproducible GPT Disk Image)
+Builds a 40 MiB raw GPT disk image (Partition 1: 33 MiB FAT32 ESP with `\EFI\BOOT\BOOTX64.EFI`; Partition 2: 4 MiB `cas_fs` + `SQDIR001` ELF64 partition) and prints `qemu-img convert` commands for `qcow2` and `vhdx` without executing them:
+```sh
+bash os/tools/mkimage.sh siqodos.img
+```
+
 ## `phase8_test.sh` (Single-Command End-to-End Phase 8 Harness)
 Runs the full Phase 8 verification in WSL Ubuntu with one command:
 ```sh
