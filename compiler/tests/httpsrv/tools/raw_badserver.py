@@ -9,6 +9,12 @@ import threading
 
 OKHEAD = b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n'
 TRAILERS = b'X-T: 1\r\n' * 101
+
+
+def fields(size):
+    return b''.join(b'X-T%d: ' % i + b'y' * size + b'\r\n' for i in range(99))
+
+
 CASES = [
     ('a good response', OKHEAD + b'\r\nhi'),
     ('a tab inside a value', OKHEAD + b'X-T: a\tb\r\n\r\nhi'),
@@ -23,6 +29,9 @@ CASES = [
     ('101 trailer lines', b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n' + TRAILERS + b'\r\n'),
     ('a chunk extension of 1,100 bytes', b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;' + b'e' * 1100 + b'\r\nhi\r\n0\r\n\r\n'),
     ('a bare CR in a value, lenient client', OKHEAD + b'X-A: b\rc\r\n\r\nhi'),
+    # 9.663: the 64 KiB of the trailers together (99 lines of 600 bytes are 60,281, of 700 are 70,181).
+    ('99 trailer lines of 600 bytes', b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n' + fields(600) + b'\r\n'),
+    ('99 trailer lines of 700 bytes', b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n' + fields(700) + b'\r\n'),
 ]
 GOOD = b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok'
 

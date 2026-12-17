@@ -45,6 +45,15 @@ class Conn:
         fields = [(':method', method), (':scheme', 'http'), (':path', path), (':authority', 'peer.test')] + list(extra)
         self.send(frame(1, 4 | (1 if end else 0), sid, self.enc.encode(fields)))
 
+    def trailers(self, sid, fields, size=16384):
+        """The trailers of stream `sid`: one HEADERS frame with END_STREAM and as many CONTINUATION frames as the block needs (frames of at most `size` bytes), the last with END_HEADERS."""
+        block = self.enc.encode(fields)
+        parts = [block[i:i + size] for i in range(0, len(block), size)] or [b'']
+        out = frame(1, 1 | (4 if len(parts) == 1 else 0), sid, parts[0])
+        for k, part in enumerate(parts[1:], 1):
+            out += frame(9, 4 if k == len(parts) - 1 else 0, sid, part)
+        self.send(out)
+
     def read_frame(self, wait=3.0):
         """The next frame (kind, flags, stream, payload), or None at the end of the connection or after `wait` seconds of silence."""
         self.s.settimeout(wait)

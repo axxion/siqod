@@ -286,6 +286,15 @@ fn a_request_with_ambiguous_framing_is_refused() {
     check("limits", "raw_smuggle.py", &[], "smuggle.txt");
 }
 
+/// 9.663 (F-017 of the third review): the trailers of a chunked request are limited to 100 lines and 64 KiB together by one function, whichever way the body is read: whole in memory (`serve`, `/echo` of
+/// `limits.sq`: 431) and in pieces (`serve_stream`, `/sink` of `stream.sq`: the handler's read fails), and on HTTP/2 the header block of the trailers (`max_list`, with CONTINUATION frames). 99 lines of 600
+/// bytes are 60,281 bytes and pass, of 700 bytes are 70,181 and do not. The client's side (a response) is cases 13 and 14 of `raw_badserver.py`.
+#[test]
+fn the_trailers_of_a_chunked_request_are_limited_on_every_path() {
+    check("limits", "raw_trailers.py", &["/echo", "/hello"], "trailers_serve.txt");
+    check("stream", "raw_trailers.py", &["/sink", "/whole", "h2"], "trailers_stream.txt");
+}
+
 /// 9.268(c), (d): the client of `std.http` against a raw server of `tools/raw_badserver.py`: a head with a bare LF or CR, a control character in a value, a name that is not a token,
 /// 101 trailer lines and a chunk extension of 1,100 bytes are each an error and the connection is not used again; what is allowed (a tab, 100 trailer lines, 1,000 bytes of extension)
 /// and the bare LF of a `with_lenient_lines(true)` client are answered. The client's lines, then the server's.
