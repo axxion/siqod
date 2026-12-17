@@ -635,3 +635,23 @@ fn comparison_bounds_hold_through_open_closure_parameters() {
     });
     report(&results.into_iter().flatten().collect::<Vec<_>>());
 }
+
+/// 9.674 (F-016 of the third review): a field or method that a `Shared`, an `Atomic` or a `Ptr` does not have is refused, written directly or through an open closure parameter (it was accepted and trapped at run time).
+#[test]
+fn a_member_that_a_library_type_lacks_is_refused_also_through_an_open_parameter() {
+    let types = [("Shared[Int]", "Shared.new(1)"), ("Atomic[Int]", "Atomic.new(1)")];
+    let mut progs = vec![];
+    for (ty, make) in types {
+        progs.push(format!("fn main() {{\n  let s: {ty} = {make}\n  let _v = s.nonexistent_field\n}}\n"));
+        progs.push(format!("fn main() {{\n  let s: {ty} = {make}\n  let _v = s.nonexistent_method()\n}}\n"));
+        progs.push(format!("fn main() {{\n  let f = |x| x.nonexistent_field\n  let s: {ty} = {make}\n  let _v: Int = f(s)\n}}\n"));
+        progs.push(format!("fn main() {{\n  let f = |x| x.nonexistent_method()\n  let s: {ty} = {make}\n  let _v: Int = f(s)\n}}\n"));
+    }
+    let results = common::parallel(&progs, |src| {
+        let dir = common::program("t.sq", src);
+        let errs = error_lines(&dir, "t.sq");
+        let _ = std::fs::remove_dir_all(&dir);
+        if errs.iter().any(|e| e.1 == "E0425") { None } else { Some(format!("ACCEPTED (no E0425): {}", src.replace('\n', " / "))) }
+    });
+    report(&results.into_iter().flatten().collect::<Vec<_>>());
+}
