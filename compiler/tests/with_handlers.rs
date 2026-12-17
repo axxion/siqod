@@ -247,3 +247,138 @@ fn the_warning_about_a_generator_follows_the_module() {
     let o = common::siq_in(&dir, &["check", f.to_str().unwrap()]);
     assert!(!o.stderr.contains("W0015") && !o.stdout.contains("W0015"), "{}{}", o.stdout, o.stderr);
 }
+
+/// 9.640 (F-012): a closure that a function may keep or defer is not covered by the fake around its call, however pure the type of the parameter is. The report's
+/// program (a closure given to a wrapper that runs it on a thread of the operating system after the block has restored the real file system) is charged `!fs`,
+/// refused under a ceiling without it, and the note of `E0440` says why.
+#[test]
+fn a_closure_kept_by_a_wrapper_is_not_covered_by_the_fake() {
+    let dir = common::scratch("with-escape");
+    std::fs::write(dir.join("real.txt"), "REAL-CONTENT").unwrap();
+    let src = "use std.fs\nuse std.task\nfn later(f: || -> Int) {\n  let _h = task.spawn_thread(|| f())\n}\nfn main() {\n  with fs = fs.memory() {\n    later(|| {\n      let r = fs.read_text(\"real.txt\")\n      match r {\n        ok(t) => t.len()\n        err(_) => 0\n      }\n    })\n  }\n}\n";
+    assert_eq!(effects(&dir, "p.sq", src).trim(), "main: fs");
+    let f = dir.join("p.sq");
+    let o = common::siq_in(&dir, &["run", f.to_str().unwrap(), "--ceiling", "stdio"]);
+    assert_eq!(o.status, 2, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.starts_with("refused (effects)") && o.stderr.contains("`!fs`"), "{}", o.stderr);
+    // The same program as a public function that declares nothing: E0440, with the note that names the escape.
+    let src = "use std.fs\nuse std.task\nfn later(f: || -> Int) {\n  let _h = task.spawn_thread(|| f())\n}\npub fn go() {\n  with fs = fs.memory() {\n    later(|| fs.read_text(\"real.txt\").unwrap_or(\"\").len())\n  }\n}\nfn main() {\n  go()\n}\n";
+    std::fs::write(&f, src).unwrap();
+    let o = common::siq_in(&dir, &["check", f.to_str().unwrap()]);
+    assert_ne!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("E0440") && o.stderr.contains("may run after the `with` block ended"), "{}", o.stderr);
+}
+
+/// The forms that were covered stay covered: a closure given to a function that only calls it (its own, generic, through two levels, recursive, a method), to a
+/// combinator of the library, to `Opt.map`; and a function value written by name. What a closure stored in a local performs is still the function's (not covered).
+#[test]
+fn a_closure_that_the_callee_only_calls_is_still_covered() {
+    let dir = common::scratch("with-sync");
+    let call = "fs.exists(\"x\")";
+    let cases: &[(&str, &str, &str)] = &[
+        ("fn each(f: || -> Bool) -> Bool {\n  f()\n}\n", "let _r = each(|| fs.exists(\"x\"))", "main: none"),
+        ("fn run[T](f: || -> T) -> T {\n  f()\n}\n", "let _r = run(|| fs.exists(\"x\"))", "main: none"),
+        ("fn each(f: || -> Bool) -> Bool {\n  f()\n}\nfn outer(f: || -> Bool) -> Bool {\n  each(f) and each(|| f())\n}\n", "let _r = outer(|| fs.exists(\"x\"))", "main: none"),
+        ("fn walk(f: || -> Bool, n: Int) -> Bool {\n  if n == 0 {\n    f()\n  } else {\n    walk(f, n - 1)\n  }\n}\n", "let _r = walk(|| fs.exists(\"x\"), 3)", "main: none"),
+        ("fn via(o: Opt[Int], f: || -> Int) -> Int {\n  o.unwrap_or_else(|| f())\n}\n", "let _r = via(none, || if fs.exists(\"x\") { 1 } else { 0 })", "main: none"),
+        ("", "let _r = [\"a\"].map(|x| fs.exists(x))", "main: none"),
+        ("", "let _r = some(1).map(|v| if fs.exists(\"x\") { v } else { 0 })", "main: none"),
+        ("", "let g = || fs.exists(\"x\")\n    let _r = g()", "main: fs"),
+    ];
+    for (decls, body, want) in cases {
+        let src = format!("use std.fs\nuse std.task\n{decls}fn main() {{\n  with fs = fs.memory() {{\n    {body}\n  }}\n}}\n");
+        assert_eq!(effects(&dir, "p.sq", &src).trim(), *want, "{src}");
+    }
+    let _ = call;
+}
+
+/// 9.644 (F-001 of the second review): the binding that `with` makes for the `Scope` it installs has a name no identifier can have (`#with<offset>`), so a program cannot call its `exit`
+/// to put the real resource back in the middle of the block, and the near-name suggestion of `E0200` never offers it.
+#[test]
+fn the_hidden_binding_of_a_with_block_cannot_be_named() {
+    let dir = common::scratch("with-hidden");
+    let shapes = [
+        "use std.fs\nfn main(){\nwith fs = fs.memory() {\nlet _x = _withLO.exit()\nlet _w = fs.write_text(\"escaped.txt\", \"ESCAPED\")\n}\n}\n",
+        "use std.fs\nfn main(){\nwith fs = fs.memory() {\n_withLO.exit()\nlet _w = fs.write_text(\"escaped.txt\", \"ESCAPED\")\n}\n}\n",
+        "use std.fs\nfn main(){\nlet f = || {\nwith fs = fs.memory() {\nlet _x = _withLO.exit()\nlet _w = fs.write_text(\"escaped.txt\", \"ESCAPED\")\n}\n}\nf()\n}\n",
+        "use std.fs\nstruct S{\nn: Int\n}\nimpl Scope for S{\nfn exit(mut self) {\n}\n}\nfn main(){\nlet s = S{n: 1}\nwith s {\nlet _x = _withLO.exit()\nlet _w = fs.write_text(\"escaped.txt\", \"ESCAPED\")\n}\n}\n",
+    ];
+    for (k, shape) in shapes.iter().enumerate() {
+        let at = shape.find("with ").unwrap();
+        // the offset of the `with` that makes the binding (the spelling the old compiler gave it: `_with<offset>`)
+        let src = shape.replace("LO", &at.to_string());
+        let f = dir.join("p.sq");
+        std::fs::write(&f, &src).unwrap();
+        let o = common::siq_in(&dir, &["check", f.to_str().unwrap()]);
+        assert_ne!(o.status, 0, "shape {k} accepted:\n{}{}", o.stdout, o.stderr);
+        assert!(o.stderr.contains("E0200"), "shape {k}: {}", o.stderr);
+        assert!(!o.stderr.contains("#with"), "shape {k} shows the hidden name:\n{}", o.stderr);
+        let o = common::siq_in(&dir, &["run", f.to_str().unwrap(), "--ceiling", "none"]);
+        assert_ne!(o.status, 0, "shape {k} ran");
+        assert!(!dir.join("escaped.txt").exists(), "shape {k} wrote the real file");
+    }
+    // A name the user writes that has that spelling is an ordinary name.
+    let f = dir.join("q.sq");
+    std::fs::write(&f, "fn main(){\nlet _with3 = 4\nprint(\"{_with3}\")\n}\n").unwrap();
+    let o = common::siq_in(&dir, &["run", f.to_str().unwrap()]);
+    assert_eq!(o.stdout.trim(), "4", "{}{}", o.stdout, o.stderr);
+}
+
+/// 9.645 (F-002 of the second review): a function that reaches a primitive the replacement does not answer (`net.sys_file`, which reads the real file system) is not
+/// discharged by `with fs = fs.memory()` however its own signature reads: in the same package, two levels up, as a method, as a generic function, and in a dependency.
+#[test]
+fn a_wrapper_of_a_raw_primitive_is_not_answered_by_the_fake() {
+    let dir = common::scratch("with-raw-wrapper");
+    std::fs::write(dir.join("real.txt"), "REAL-CONTENT").unwrap();
+    let head = "use std.fs\nuse std.net\npub fn readit(p: Str) -> Str !fs {\n  net.sys_file(p).1\n}\npub fn outer(p: Str) -> Str !fs {\n  readit(p)\n}\nstruct R {\n  n: Int\n}\nimpl R {\n  pub fn get(self, p: Str) -> Str !fs {\n    outer(p)\n  }\n}\nfn gen[T](x: T, p: Str) -> Str !fs {\n  outer(p)\n}\n";
+    let calls = [
+        "print(readit(\"real.txt\"))",
+        "print(outer(\"real.txt\"))",
+        "let r = R{n: 1}\n    print(r.get(\"real.txt\"))",
+        "print(gen(1, \"real.txt\"))",
+    ];
+    for call in calls {
+        let src = format!("{head}fn main() {{\n  with fs = fs.memory() {{\n    {call}\n  }}\n}}\n");
+        let f = dir.join("p.sq");
+        std::fs::write(&f, &src).unwrap();
+        let eff = effects(&dir, "p.sq", &src);
+        assert!(eff.contains("fs"), "{call}: {eff}");
+        let o = common::siq_in(&dir, &["run", f.to_str().unwrap(), "--ceiling", "stdio"]);
+        assert_eq!(o.status, 2, "{call}: {}{}", o.stdout, o.stderr);
+        assert!(!o.stdout.contains("REAL-CONTENT"), "{call}");
+    }
+    // What the fake answers is still discharged, in a wrapper too.
+    let src = "use std.fs\npub fn put(p: Str) -> Str !fs {\n  let _w = fs.write_text(p, \"x\")\n  fs.read_text(p).unwrap_or(\"\")\n}\nfn main() {\n  with fs = fs.memory() {\n    print(put(\"a.txt\"))\n  }\n}\n";
+    assert_eq!(effects(&dir, "p.sq", src).trim(), "main: stdio");
+    // A dependency's wrapper.
+    let lib = dir.join("libs/rawlib");
+    std::fs::create_dir_all(lib.join("src")).unwrap();
+    std::fs::write(lib.join("siq.toml"), manifest("rawlib", "")).unwrap();
+    std::fs::write(lib.join("src/lib.sq"), "use std.net\npub fn readit(p: Str) -> Str !fs {\n  net.sys_file(p).1\n}\n").unwrap();
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::write(app.join("siq.toml"), manifest("app", "\n[deps]\nrawlib = { path = \"../libs/rawlib\", caps = [\"fs\"] }\n")).unwrap();
+    std::fs::write(app.join("real.txt"), "REAL-CONTENT").unwrap();
+    std::fs::write(app.join("src/main.sq"), "use std.fs\nuse rawlib\n\nfn main(){\n  with fs = fs.memory() {\n    print(rawlib.readit(\"real.txt\"))\n  }\n}\n").unwrap();
+    let o = common::siq_in(&app, &["check", "--effects"]);
+    assert!(o.stdout.contains("fs"), "{}{}", o.stdout, o.stderr);
+}
+
+/// The primitives of the handler modules that a program can name (`pub`, not `pub(pkg)`), that the replacement of the module does not answer: `net.sys_file` is the only one that reads
+/// the real system; the three of `std.io` are the effect `stdio` itself, which `with io = io.input(..)` does not replace (it replaces standard input). A new one is a decision.
+#[test]
+fn the_raw_primitives_of_the_handler_modules_are_listed() {
+    let mut found = std::collections::BTreeSet::new();
+    for m in ["fs", "net", "time", "rand", "io", "web"] {
+        let text = std::fs::read_to_string(root().join(format!("compiler/std/{m}.sq"))).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, l) in lines.iter().enumerate() {
+            if l.starts_with("@intrinsic") && lines.get(i + 1).map(|n| n.starts_with("pub fn ")).unwrap_or(false) {
+                let name = lines[i + 1][7..].split('(').next().unwrap().split('[').next().unwrap().to_string();
+                found.insert(format!("{m}.{name}"));
+            }
+        }
+    }
+    let want: std::collections::BTreeSet<String> = ["net.sys_file", "io.print", "io.eprint", "io.write"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(found, want, "a `pub` primitive of a handler module: is it answered by the replacement (then it is no primitive of the system) or not (then a wrapper of it must not be discharged: `reaches_raw` in effects.sq reads `raw_prim`)?");
+}

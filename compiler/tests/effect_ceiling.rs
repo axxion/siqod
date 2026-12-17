@@ -401,3 +401,33 @@ fn a_module_changed_between_the_check_and_the_run_is_refused() {
     assert!(stderr.starts_with("refused (changed)"), "{stderr}");
     assert!(!stdout.contains("NEW") && !stdout.contains("OLD"), "the program ran: {stdout}");
 }
+
+/// 9.641 (F-013): the status that `main -> Int` ends the program with, and the report of an `err` that `main -> Res` ends it with, are the runtime's end of the
+/// program: a program that writes no `proc` or `stdio` is not charged them, so a ceiling of `none` accepts it. What `main` itself performs is charged as ever.
+#[test]
+fn the_end_of_main_is_not_an_effect_of_the_program() {
+    let dir = common::scratch("ceiling-main-end");
+    let f = write(&dir, "p.sq", "fn main() -> Int {\n  7\n}\n");
+    assert_eq!(run(&dir, &["check", f.to_str().unwrap(), "--effects"]).stdout.trim(), "main: none");
+    for ceiling in ["none", "stdio"] {
+        let o = run(&dir, &["run", f.to_str().unwrap(), "--ceiling", ceiling]);
+        assert_eq!(o.status, 7, "ceiling {ceiling}: {}{}", o.stdout, o.stderr);
+    }
+    let f = write(&dir, "r.sq", "fn main() -> Res[(), Str] {\n  err(\"bad\")\n}\n");
+    assert_eq!(run(&dir, &["check", f.to_str().unwrap(), "--effects"]).stdout.trim(), "main: none");
+    for ceiling in ["none", "stdio"] {
+        let o = run(&dir, &["run", f.to_str().unwrap(), "--ceiling", ceiling]);
+        assert_eq!(o.status, 1, "ceiling {ceiling}: {}{}", o.stdout, o.stderr);
+        assert!(o.stderr.contains("error: bad"), "{}", o.stderr);
+    }
+    // What main performs itself is still charged: a print, a `proc.exit`.
+    let f = write(&dir, "q.sq", "fn main() -> Int {\n  print(\"x\")\n  0\n}\n");
+    assert_eq!(run(&dir, &["check", f.to_str().unwrap(), "--effects"]).stdout.trim(), "main: stdio");
+    let f = write(&dir, "x.sq", "fn main() -> Int {\n  proc.exit(3)\n  0\n}\n");
+    assert_eq!(run(&dir, &["check", f.to_str().unwrap(), "--effects"]).stdout.trim(), "main: proc");
+    let o = run(&dir, &["run", f.to_str().unwrap(), "--ceiling", "stdio"]);
+    assert_eq!(o.status, 2, "{}{}", o.stdout, o.stderr);
+    // The wrapper that a program writes itself is not exempt unless it is the compiler's: `main_status` called by the program is a `proc.exit`.
+    let f = write(&dir, "y.sq", "fn main() {\n  main_status(3)\n}\n");
+    assert_eq!(run(&dir, &["check", f.to_str().unwrap(), "--effects"]).stdout.trim(), "main: proc");
+}
