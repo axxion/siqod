@@ -197,7 +197,7 @@ pub fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).replace("\r\n", "\n")
 }
 
-fn out_of(o: Output) -> Out {
+pub fn out_of(o: Output) -> Out {
     Out { status: o.status.code().unwrap_or(-1), stdout: text(&o.stdout), stderr: text(&o.stderr) }
 }
 

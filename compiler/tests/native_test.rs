@@ -201,6 +201,77 @@ fn a_package_keeps_its_program_and_a_changed_file_builds_it_again() {
     assert!(third.stdout.contains("FAIL  src/main.sq \"fib\""), "{}", third.stdout);
 }
 
+/// 9.665 (F-012 of the third review): the key of a kept native program holds everything that reaches the program: the prelude and every module of a library given with `--std` (not only the modules a file of the
+/// package imports: `std.rational` imports `std.bigint`, and `core.sq` and `prelude.sq` are in every program), and the compiler that built it. A library copy is made, the program built, kept (a second run says so),
+/// and then each change of the copy that makes a test fail must build it again and fail.
+const LIB_SRC: &str = "use std.rational
+
+fn main() {
+}
+
+test \"core\" {
+    assert \"x\".is_empty() == false
+}
+
+test \"prelude\" {
+    assert min(2, 3) == 2
+}
+
+test \"a module of a module\" {
+    assert (rational.from_int(2) * rational.from_int(3)).num().show() == \"6\"
+}
+";
+
+fn change(file: &Path, from: &str, to: &str) -> String {
+    let text = std::fs::read_to_string(file).unwrap();
+    assert!(text.contains(from), "{}: `{from}` is not in it", file.display());
+    std::fs::write(file, text.replacen(from, to, 1)).unwrap();
+    text
+}
+
+#[test]
+fn a_changed_library_prelude_or_compiler_builds_the_program_again() {
+    let std = scratch("native-test-std");
+    copy_dir(&common::root().join("compiler/std"), &std);
+    let dir = package(LIB_SRC);
+    let std_arg = std.to_str().unwrap().to_string();
+    let go = |dir: &Path| siq_in(dir, &["test", "--native", "--std", &std_arg]);
+    let first = go(&dir);
+    assert_eq!(first.status, 0, "{}{}", first.stdout, first.stderr);
+    assert!(first.stderr.contains("3 of 3 tests ran natively") && first.stderr.contains("program built in"), "{}", first.stderr);
+    let second = go(&dir);
+    assert!(second.stderr.contains("program from the cache"), "{}", second.stderr);
+    // The prelude, a module the package does not import, and the module a module of the package imports: each, changed, is built again and the test that depends on it fails.
+    for (file, from, to, failing) in [
+        ("core.sq", "pub fn is_empty(self)->Bool!noalloc!nopanic{\nself.byte_len()==0\n}", "pub fn is_empty(self)->Bool!noalloc!nopanic{\ntrue\n}", "core"),
+        ("prelude.sq", "pub fn min[T:Ord](a:T,b:T)->T{\nif b<a{b}else{a}\n}", "pub fn min[T:Ord](a:T,b:T)->T{\nif b<a{a}else{b}\n}", "prelude"),
+        ("bigint.sq", "fn mul(self,other:bigint.Big)->bigint.Big{", "fn mul(self,other:bigint.Big)->bigint.Big{\nif self.mag.len()>0{\nreturn self+other\n}", "a module of a module"),
+    ] {
+        let path = std.join(file);
+        let before = change(&path, from, to);
+        let o = go(&dir);
+        assert!(o.stderr.contains("program built in"), "{file}: the changed library was not built again: {}", o.stderr);
+        assert_eq!(o.status, 1, "{file}: {}{}", o.stdout, o.stderr);
+        assert!(o.stdout.contains(&format!("FAIL  src/main.sq \"{failing}\"")), "{file}: {}", o.stdout);
+        std::fs::write(&path, before).unwrap();
+        let back = go(&dir);
+        assert!(back.stderr.contains("program built in") && back.status == 0, "{file}: the library as it was is built again and passes: {}{}", back.stdout, back.stderr);
+    }
+    // The same library and package under another compiler (a copy of the file: another identity) is built again; under the same one it is not.
+    let exe = common::siq();
+    let copy = dir.join(format!("siq-copy{}", exe.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default()));
+    std::fs::copy(&exe, &copy).unwrap();
+    let mut other = std::process::Command::new(&copy);
+    other.current_dir(&dir).args(["test", "--native", "--std", &std_arg]);
+    let o = common::out_of(common::output_within(&mut other).unwrap());
+    assert!(o.stderr.contains("program built in") && o.status == 0, "{}{}", o.stdout, o.stderr);
+    let mut again = std::process::Command::new(&copy);
+    again.current_dir(&dir).args(["test", "--native", "--std", &std_arg]);
+    let o = common::out_of(common::output_within(&mut again).unwrap());
+    assert!(o.stderr.contains("program from the cache"), "{}{}", o.stdout, o.stderr);
+    let _ = std::fs::remove_dir_all(&std);
+}
+
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
