@@ -176,8 +176,11 @@ fn a_loopback_wait_nobody_will_end_is_a_deadlock() {
 // ---- 9.356: the trace hash, `--verify`, the generator version and the 63-bit seed ----
 
 /// The `"hash"` of the one test line `siq test --sim --seed S --json` prints, and the whole output.
-fn hash_of(dir: &PathBuf, file: &str, filter: &str, seed: &str, std: Option<&std::path::Path>) -> (String, String) {
+fn hash_of(dir: &PathBuf, file: &str, filter: &str, seed: &str, std: Option<&std::path::Path>, race: bool) -> (String, String) {
     let mut args = vec!["test", file, "--sim", "--seed", seed, "--filter", filter, "--json"];
+    if race {
+        args.push("--sim-race");
+    }
     let std_s;
     if let Some(s) = std {
         std_s = s.to_string_lossy().into_owned();
@@ -190,7 +193,7 @@ fn hash_of(dir: &PathBuf, file: &str, filter: &str, seed: &str, std: Option<&std
     (o.stdout[at..at + 16].to_string(), o.stdout.clone())
 }
 
-/// The lines of `golden_hashes.txt` that do not hold: `FILE|FILTER|SEED|HASH` (FILE from the repository root), after a `generator N` line.
+/// The lines of `golden_hashes.txt` that do not hold: `FILE|FILTER|SEED|HASH` (FILE from the repository root; `|race` after the hash: with `--sim-race`), after a `generator N` line.
 fn golden_failures(std: Option<&std::path::Path>, bless: bool) -> Vec<String> {
     let path = trace_dir().join("golden_hashes.txt");
     let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
@@ -204,13 +207,15 @@ fn golden_failures(std: Option<&std::path::Path>, bless: bool) -> Vec<String> {
         }
         let f: Vec<&str> = line.split('|').collect();
         let (file, filter, seed, want) = (f[0], f[1], f[2], f[3]);
+        // An optional fifth field `race` runs the line with `--sim-race` (9.664).
+        let race = f.get(4) == Some(&"race");
         let full = root().join(file);
         let (dir, name) = (full.parent().unwrap().to_path_buf(), full.file_name().unwrap().to_string_lossy().into_owned());
-        let (got, _) = hash_of(&dir, &name, filter, seed, std);
+        let (got, _) = hash_of(&dir, &name, filter, seed, std, race);
         if got != want {
             out.push(format!("{file} `{filter}` seed {seed}: hash {got}, golden {want}"));
         }
-        fresh.push_str(&format!("{file}|{filter}|{seed}|{got}\n"));
+        fresh.push_str(&format!("{file}|{filter}|{seed}|{got}{}\n", if race { "|race" } else { "" }));
     }
     if bless {
         std::fs::write(&path, fresh).unwrap();
@@ -367,10 +372,10 @@ fn the_manifest_can_allow_an_effect_for_the_tests_of_a_package() {
 fn a_seed_is_63_bits_wide_and_the_trace_file_lists_the_decisions() {
     let dir = trace_dir();
     // Seeds that were one run when only 32 bits counted are two now.
-    let (a, _) = hash_of(&dir, "trace.sq", "trace", "1", None);
-    let (b, _) = hash_of(&dir, "trace.sq", "trace", &(1u64 + (1 << 32)).to_string(), None);
+    let (a, _) = hash_of(&dir, "trace.sq", "trace", "1", None, false);
+    let (b, _) = hash_of(&dir, "trace.sq", "trace", &(1u64 + (1 << 32)).to_string(), None, false);
     assert_ne!(a, b, "seeds 1 and 1 + 2^32 are one run");
-    let (c, _) = hash_of(&dir, "trace.sq", "trace", "9223372036854775807", None);
+    let (c, _) = hash_of(&dir, "trace.sq", "trace", "9223372036854775807", None, false);
     assert_ne!(a, c);
     // A seed above 63 bits is refused with the same message as any bad number.
     let o = sim(&dir, "trace.sq", &["--seed", "9223372036854775808"]);
@@ -384,7 +389,7 @@ fn a_seed_is_63_bits_wide_and_the_trace_file_lists_the_decisions() {
     }
     let (x, y) = (std::fs::read_to_string(&t1).unwrap(), std::fs::read_to_string(&t2).unwrap());
     assert_eq!(x, y);
-    let (hash, _) = hash_of(&dir, "trace.sq", "trace", "3", None);
+    let (hash, _) = hash_of(&dir, "trace.sq", "trace", "3", None, false);
     assert!(x.starts_with("# test \"trace\" seed 3 generator ") && x.lines().next().unwrap().contains(&format!("trace {hash} entries ")), "{}", x.lines().next().unwrap());
     assert!(x.lines().any(|l| l.starts_with("draw ")) && x.lines().any(|l| l.starts_with("sleep ")), "{x}");
 }
@@ -615,4 +620,111 @@ fn gossiping_replicas_converge_and_a_join_that_loses_the_tie_rule_is_found() {
     let _ = std::fs::remove_dir_all(&work);
     assert_eq!(m.status, 1, "{}{}", m.stdout, m.stderr);
     assert!(m.stdout.contains("assertion failed: equal(rs)") && m.stdout.contains("simulated with seed"), "{}", m.stdout);
+}
+
+// ---- 9.664: `--sim-race`, steps of tasks that overlap ----
+
+/// The old code of `std.task`, one fault at a time, as edits of its current text (each anchor must be there exactly once, so the test breaks loudly when `task.sq` moves):
+/// the five races found natively (9.632: 1 to 4, 9.650: 5), and the two files before those fixes (`old`: before 9.632 and 9.650, `twohold`: before 9.650).
+fn race_mutations() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
+    let nodetach = ("t=task.sys_detach(own t,next)\nlet drop=t.drop[next]", "let drop=t.drop[next]");
+    let nosenders = ("let sfirst=st.senders[c]\nlet sh=task.sys_unlink(mut st,sfirst,id)\nst.senders[c]=sh\n", "");
+    let gap1 = ("t.result[next]=0\nif r>0{\ndrop(r,task.Turn.Step)", "t.result[next]=0\ntask.sys_put(own t)\nif r>0{\ndrop(r,task.Turn.Step)");
+    let gap2 = ("release(result,task.Turn.Step)\n}\nt=task.sys_finish(own t,next,false)", "release(result,task.Turn.Step)\n}\nt=task.sys_state()\nt=task.sys_finish(own t,next,false)");
+    let twohold = (
+        "if st.count[channel]+st.held[channel]<st.cap[channel]{\nst.held[channel]+=1\ntask.sys_put(own st)\nreturn true\n}",
+        "if st.count[channel]<st.cap[channel]{\ntask.sys_put(own st)\nreturn false\n}",
+    );
+    // The step that ends is no longer counted as running when its frame is released outside the scheduler: no false deadlock, only the shared cancel flag.
+    let flag2 = ("release(result,task.Turn.Step)\n}\nt=task.sys_finish(own t,next,false)", "release(result,task.Turn.Step)\n}\nt=task.sys_state()\nt.running-=1\nt=task.sys_finish(own t,next,false)");
+    let flag3 = ("t.running-=1\nt.active[next]=false", "if not t.cancelled[next]{\nt.running-=1\n}\nt.active[next]=false");
+    // Without the place at the cancel flag only the false deadlock of the release outside the scheduler is left.
+    let norace = (
+        "task.sys_set_cancel_flag(task.sys_worker()+1)\ntask.sys_race_point()\nlet _r=e()\ntask.sys_race_point()\ntask.sys_set_cancel_flag(0)",
+        "task.sys_set_cancel_flag(task.sys_worker()+1)\nlet _r=e()\ntask.sys_set_cancel_flag(0)",
+    );
+    vec![
+        ("a task cancelled in the middle of its step stays in a waiting list (9.632, 1)", vec![nodetach]),
+        ("a deadline leaves its sender in the list of senders (9.632, 2)", vec![nosenders]),
+        ("the end of a cancelled step and its note are two holds: a false deadlock (9.632, 3)", vec![gap1, gap2, norace]),
+        ("two threads release frames at once and share the cancel flag (9.632, 4)", vec![gap1, flag2, flag3]),
+        ("a bounded channel is looked at and filled in two holds (9.650)", vec![twohold]),
+        ("std.task before 9.632 and 9.650", vec![nodetach, nosenders, gap1, gap2, twohold]),
+    ]
+}
+
+fn mutated_std(tag: &str, edits: &[(&str, &str)]) -> PathBuf {
+    let std = std_copy(tag);
+    let file = std.join("task.sq");
+    let mut text = std::fs::read_to_string(&file).unwrap().replace("\r\n", "\n");
+    for (old, new) in edits {
+        assert_eq!(text.matches(old).count(), 1, "the anchor of the mutation is not once in task.sq: {old}");
+        text = text.replacen(old, new, 1);
+    }
+    std::fs::write(&file, text).unwrap();
+    std
+}
+
+fn race_dir() -> PathBuf {
+    let dir = common::scratch("sim-race-tasks");
+    std::fs::copy(trace_dir().join("race_tasks.sq"), dir.join("race_tasks.sq")).unwrap();
+    dir
+}
+
+/// The failing seed and test name of the first `FAIL` of a run, and its whole failure text.
+fn first_failure(o: &Out) -> (String, String) {
+    let at = o.stdout.find("FAIL  race_tasks.sq \"").unwrap_or_else(|| panic!("no FAIL line:\n{}{}", o.stdout, o.stderr));
+    let rest = &o.stdout[at + "FAIL  race_tasks.sq \"".len()..];
+    let name = rest[..rest.find('"').unwrap()].to_string();
+    let end = rest.find("(generator").map(|i| i + rest[i..].find(')').unwrap() + 1).unwrap_or_else(|| panic!("no replay line:\n{}", o.stdout));
+    let block = &rest[..end];
+    let seed = block.split("--seed ").nth(1).unwrap().split('`').next().unwrap().trim().to_string();
+    assert!(block.contains("--sim-race --seed"), "the replay line leaves out --sim-race: {block}");
+    (name, format!("{seed}\n{block}"))
+}
+
+/// 9.664, the acceptance test of the model: the races the native threads found in `std.task` (9.632, 9.650) were not found by `--sim` (it passes on the old code), and
+/// `--sim-race` finds each with a seed that replays; on the code as fixed it passes 300 seeds and `--verify` agrees with itself.
+#[test]
+fn a_simulation_with_overlapping_steps_finds_the_races_native_threads_found() {
+    let dir = race_dir();
+    let current = root().join("compiler/std");
+    let current_s = current.to_string_lossy().into_owned();
+    let o = siq_in(&dir, &["test", "race_tasks.sq", "--sim", "--sim-race", "--sim-runs", "300", "--std", &current_s]);
+    assert_eq!(o.status, 0, "the fixed code fails under --sim-race:\n{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("17 passed, 0 failed") && o.stdout.contains("(300 seeds,"), "{}", o.stdout);
+    let o = siq_in(&dir, &["test", "race_tasks.sq", "--sim", "--sim-race", "--verify", "--sim-runs", "60", "--std", &current_s]);
+    assert_eq!(o.status, 0, "--verify under --sim-race:\n{}{}", o.stdout, o.stderr);
+    assert!(!o.stdout.contains("not reproducible"), "{}", o.stdout);
+    for (n, (what, edits)) in race_mutations().iter().enumerate() {
+        let std = mutated_std(&format!("sim-race-mutant-{n}"), edits);
+        let std_s = std.to_string_lossy().into_owned();
+        // The simulation without overlap runs the old code through 300 seeds and finds nothing.
+        let plain = siq_in(&dir, &["test", "race_tasks.sq", "--sim", "--sim-runs", "300", "--std", &std_s]);
+        assert_eq!(plain.status, 0, "{what}: plain --sim failed (the model was not needed):\n{}{}", plain.stdout, plain.stderr);
+        // With overlap a seed fails, and the same seed fails the same way, with the same trace.
+        let race = siq_in(&dir, &["test", "race_tasks.sq", "--sim", "--sim-race", "--sim-runs", "300", "--std", &std_s]);
+        assert_eq!(race.status, 1, "{what}: --sim-race passed 300 seeds:\n{}{}", race.stdout, race.stderr);
+        let (name, text) = first_failure(&race);
+        let (seed, block) = text.split_once('\n').unwrap();
+        let again = siq_in(&dir, &["test", "race_tasks.sq", "--sim", "--sim-race", "--seed", seed, "--filter", &name, "--std", &std_s]);
+        assert_eq!(again.status, 1, "{what}: seed {seed} did not replay:\n{}{}", again.stdout, again.stderr);
+        let (name2, text2) = first_failure(&again);
+        assert_eq!((name2, text2.split_once('\n').unwrap().1.to_string()), (name, block.to_string()), "{what}: the replay of seed {seed} differs");
+        let _ = std::fs::remove_dir_all(&std);
+    }
+}
+
+/// 9.664: a program that does not ask for `--sim-race` runs as before (the flag needs `--sim`), and the trace of a seed with it is another run, the same on every host.
+#[test]
+fn sim_race_needs_sim_and_changes_the_run_only_when_asked() {
+    let dir = race_dir();
+    let o = siq_in(&dir, &["test", "race_tasks.sq", "--sim-race"]);
+    assert_eq!(o.status, 2, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("--sim-race needs --sim"), "{}", o.stderr);
+    let (plain, _) = hash_of(&dir, "race_tasks.sq", "a cancel races a send", "7", None, false);
+    let (raced, _) = hash_of(&dir, "race_tasks.sq", "a cancel races a send", "7", None, true);
+    let (again, _) = hash_of(&dir, "race_tasks.sq", "a cancel races a send", "7", None, true);
+    assert_ne!(plain, raced);
+    assert_eq!(raced, again);
 }

@@ -960,6 +960,12 @@ externals:Int
 /// Per task: whether a thread runs a step of it now (a wake then only clears `waiting`: the task is
 /// ready again when its step ends).
 active:List[Bool]
+/// `siq test --sim --sim-race` (9.664) only (`race`; 0 and false elsewhere): how many threads are inside `sys_run` (a step and its notes), how many steps of other
+/// tasks the simulation has put inside the running one (the thread number they get), and how many it has put in all.
+race:Bool
+inrun:Int
+nest:Int
+over:Int
 // Per task: its frame (a boxed `||->task.Next[T]`; 0 while it runs or once done), how to
 // run a step of it and how to release its result, the result (boxed), its scope, the next
 // task in the list it waits in, the first task waiting to join it, the next task of its scope.
@@ -1043,7 +1049,7 @@ const FD_TABLE=1048576
 const EP_ENTER=64
 const EP_LEAVE=24
 fn sys_fresh()->task.Sched{
-task.Sched{current:task.sys_zeros(65),running:0,deadlock:false,started:0,helpers:[],everywhere:false,pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],contained:[false],supervised:[],lost:[],trap:[0],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,active:[false],frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],permit:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],held:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],iseq:[],ipos:[-1],iwait:0,fdr:[],fdw:[],fdh:[],inx:[-1],told:[],ep:-2,epmode:false,hu:[],hq:[],ht:[],tpos:[-1],tseq:0,clock:|_k,_ms|0}
+task.Sched{current:task.sys_zeros(65),running:0,deadlock:false,started:0,helpers:[],everywhere:task.sys_race(),pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],contained:[false],supervised:[],lost:[],trap:[0],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,active:[false],race:task.sys_race(),inrun:0,nest:0,over:0,frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],permit:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],held:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],iseq:[],ipos:[-1],iwait:0,fdr:[],fdw:[],fdh:[],inx:[-1],told:[],ep:-2,epmode:false,hu:[],hq:[],ht:[],tpos:[-1],tseq:0,clock:|_k,_ms|0}
 }
 fn sys_zeros(n:Int)->List[Int]{
 var out:List[Int]=[]
@@ -1055,11 +1061,68 @@ out
 /// The scheduler, taken out of its word (a fresh one the first time); no other thread has it until
 /// `sys_put`.
 fn sys_state()->task.Sched{
+let st=task.sys_state_raw()
+// Every place a thread takes the scheduler is a place where another thread may have run since it let go (9.664).
+if st.race and st.inrun>0{
+return task.sys_overlap(own st)
+}
+st
+}
+fn sys_state_raw()->task.Sched{
 let w=task.sys_take_word()
 if w==0{
 return task.sys_fresh()
 }
 task.sys_unbox(w)
+}
+/// Whether the simulation lets steps overlap (`siq test --sim --sim-race`, `sim.draw(-2)`): false natively, in wasm and in a plain `--sim`.
+fn sys_race()->Bool{
+sim.draw(-2)>0
+}
+/// How many steps the simulation puts inside the running one at most (they nest), how many in a run, and the odds (one in) that a place where the
+/// scheduler is taken lets another thread run first.
+const RACE_DEPTH=3
+const RACE_BUDGET=2000
+const RACE_ONE_IN=5
+/// The longest time (nanoseconds) the simulation lets pass inside one step: a timer that falls later is not reached by a slow step.
+const RACE_SLOW=20000000
+/// The model of threads that overlap (9.664, `docs/verification.md`): the scheduler has just been taken inside a step, and the simulation may let
+/// another thread have run since the last time this one let go. That thread is a round of the work loop (`sys_pick`: the same choice, the same
+/// deadlock test) that runs a step of another task to its end, now, on this stack, or a thread that finds the time of the first timer has come
+/// while this step was running (the virtual clock moves to it and the timer's task is made ready). The places are the real ones: every
+/// `sys_state` of a step, and the one that notes its end.
+fn sys_overlap(own from:task.Sched)->task.Sched{
+var st=from
+if st.nest>=task.RACE_DEPTH or st.over>=task.RACE_BUDGET or sim.draw(task.RACE_ONE_IN)!=0{
+return st
+}
+let me=st.nest+1
+var picked=task.sys_pick(me,own st)
+st=picked.0
+var next=picked.1
+// Nothing for another thread to run: time may pass while this step runs, up to the time of the first timer when that is near (a step that takes
+// that long is a slow one, not a stall of every other thread): the timer's task is made ready, and this thread takes it.
+if next<0 and st.hu.len()>0 and sim.draw(2)==0{
+let clock=st.clock
+let now=clock(task.Turn.Step,0)
+let first=st.hu[0]
+if first>now and first-now<=task.RACE_SLOW{
+let _at=clock(task.Turn.Step,(first-now+999999)/1000000)
+st=task.sys_wake_io(own st,false)
+picked=task.sys_pick(me,own st)
+st=picked.0
+next=picked.1
+}
+}
+if next<0{
+return st
+}
+st.over+=1
+st.nest+=1
+task.sys_run(me,own st,next)
+var after=task.sys_state_raw()
+after.nest-=1
+after
 }
 /// Puts the scheduler back.
 fn sys_put(own st:task.Sched){
@@ -1101,7 +1164,7 @@ task.sys_put_word(task.sys_box(st))
 }
 /// The task the running thread steps.
 fn sys_me(st:task.Sched)->Int{
-st.current[task.sys_worker()]
+st.current[task.sys_worker()+st.nest]
 }
 /// Runs the frame `e` of `main` (or of a test) as task 0, with every task it starts, until it
 /// ends: on this thread, and on the threads a pool asks for (`SIQ_THREADS=n`, `task.pool(n)`) or `par_map` and
@@ -1215,53 +1278,9 @@ task.sys_put(own s)
 continue
 }
 }
-var next=-1
-// A thread of a pool takes any task, the others only the tasks of the helpers; task 0 (the `main` of the program) only on the thread
-// it is pinned to: the main thread for its first step (the others of a pool would take it at once), then the thread that made a
-// window (`sys_pin_main`) or any, as a window belongs to its thread.
-let any=me==0 or s.everywhere
-let mine=s.pin<0 or s.pin==me
-var at=s.head
-// Under `siq test --sim` the task is not the first that may run but one the seed picks: `skip` counts the ones passed over (-1: not simulating).
-var skip=-1
-if s.ready.len()-s.head>1 and sim.active(){
-var eligible=0
-var k=s.head
-while k<s.ready.len(){
-let u=s.ready[k]
-if(if u==0{any and mine}else{any or s.pooled[u]}){
-eligible+=1
-}
-k+=1
-}
-if eligible>1{
-skip=sim.draw(eligible)
-}
-}
-while at<s.ready.len(){
-let t=s.ready[at]
-if skip>0 and(if t==0{any and mine}else{any or s.pooled[t]}){
-skip-=1
-}else if(if t==0{any and mine}else{any or s.pooled[t]}){
-next=t
-if at==s.head{
-s.head+=1
-if s.head==s.ready.len(){
-s.ready.clear()
-s.head=0
-}
-}else{
-let _gone=s.ready.remove(at)
-}
-break
-}
-at+=1
-}
-if next<0 and any and mine and s.head>=s.ready.len()and s.running==0{
-// Every task waits: task 0 is resumed to fail.
-s.deadlock=true
-next=0
-}
+let picked=task.sys_pick(me,own s)
+s=picked.0
+let next=picked.1
 if next<0{
 // The tasks that can run run on other threads: wait for one of them to make another ready. The wake count is read while the scheduler
 // is held, so a wake that comes after the word is let go is not missed (`sys_wait` returns at once when the count moved).
@@ -1317,11 +1336,65 @@ s.watcher=-1
 task.sys_run(me,own s,next)
 }
 }
+/// The first task `me` may take off the ready queue (under `--sim`, the one the seed picks), taken off it; -1 when there is none. When every task waits and
+/// none runs, task 0 is resumed to fail (`deadlock`).
+fn sys_pick(me:Int,own from:task.Sched)->(task.Sched,Int){
+var s=from
+var next=-1
+// A thread of a pool takes any task, the others only the tasks of the helpers; task 0 (the `main` of the program) only on the thread
+// it is pinned to: the main thread for its first step (the others of a pool would take it at once), then the thread that made a
+// window (`sys_pin_main`) or any, as a window belongs to its thread.
+let any=me==0 or s.everywhere
+let mine=s.pin<0 or s.pin==me
+var at=s.head
+// Under `siq test --sim` the task is not the first that may run but one the seed picks: `skip` counts the ones passed over (-1: not simulating).
+var skip=-1
+if s.ready.len()-s.head>1 and sim.active(){
+var eligible=0
+var k=s.head
+while k<s.ready.len(){
+let u=s.ready[k]
+if(if u==0{any and mine}else{any or s.pooled[u]}){
+eligible+=1
+}
+k+=1
+}
+if eligible>1{
+skip=sim.draw(eligible)
+}
+}
+while at<s.ready.len(){
+let t=s.ready[at]
+if skip>0 and(if t==0{any and mine}else{any or s.pooled[t]}){
+skip-=1
+}else if(if t==0{any and mine}else{any or s.pooled[t]}){
+next=t
+if at==s.head{
+s.head+=1
+if s.head==s.ready.len(){
+s.ready.clear()
+s.head=0
+}
+}else{
+let _gone=s.ready.remove(at)
+}
+break
+}
+at+=1
+}
+if next<0 and any and mine and s.head>=s.ready.len()and s.running==0{
+// Every task waits: task 0 is resumed to fail.
+s.deadlock=true
+next=0
+}
+(s,next)
+}
 /// Runs a step of task `next` on thread `me` and notes what became of it.
 fn sys_run(me:Int,own from:task.Sched,next:Int){
 var s=from
 s.current[me]=next
 s.running+=1
+s.inrun+=1
 s.active[next]=true
 let w=s.frame[next]
 s.frame[next]=0
@@ -1382,6 +1455,7 @@ t.poked=true
 let waker=t.waker
 waker(task.Turn.Step)
 }
+t.inrun-=1
 task.sys_put(own t)
 }
 /// Notes that task `id` ended (failed, or was cancelled): whoever joins it and whoever waits for its scope
@@ -2039,8 +2113,18 @@ task.sys_spawn(scope,frame,own|w,_k|task.sys_step[T](w),own|w,_k|task.sys_releas
 fn sys_release_frame[T](w:Int){
 let e:||->task.Next[T]=task.sys_unbox(w)
 task.sys_set_cancel_flag(task.sys_worker()+1)
+task.sys_race_point()
 let _r=e()
+task.sys_race_point()
 task.sys_set_cancel_flag(0)
+}
+/// A place where the code touches a word of the program that the scheduler's hold does not guard (the cancel flag above), so another thread may run in between:
+/// under `--sim-race` the simulation may let it (9.664). Nothing when the scheduler is held (no thread runs then), natively and in a plain `--sim`.
+fn sys_race_point(){
+if task.sys_race()and task.sys_global()!=0{
+let st=task.sys_state()
+task.sys_put(own st)
+}
 }
 fn sys_spawn(scope:Int,frame:Int,own step:|Int,task.Turn|->Int,own release:|Int,task.Turn|->(),own drop:|Int,task.Turn|->(),pooled:Bool)->Int{
 var st=task.sys_state()
