@@ -54,7 +54,7 @@ CLASSES = [
      [("partials", True)]),
     (8, "control: dense float loops, fib, SHA-256 (Siqod should lose)",
      [("matmul_f64", "matmul", [], {}), ("matmul_f64_lib", "matmul", [], {}), ("saxpy", "saxpy", [], {}), ("dot_f64", "dot", [], {}),
-      ("dot_i64", "idot", [], {}), ("fib", "fib", [], {}), ("sha256", "sha256", [], {})], False, []),
+      ("dot_f64_tree", "dot_tree", [], {}), ("dot_i64", "idot", [], {}), ("fib", "fib", [], {}), ("sha256", "sha256", [], {})], False, []),
 ]
 
 

@@ -71,6 +71,12 @@ pub const NOFUSE=16777216
 pub const NOUNROLL=33554432
 // Not a pass: the guarded direct calls of closures (9.186) are off (`--opt=...,noguard`).
 pub const NOGUARD=134217728
+// Not a pass: the program is for a native x86-64 or AArch64 target (`build.target_passes`), where the elementwise float loops are made two lanes wide (9.213, `vector_loops`); `--opt=LIST,vec` asks for it in a dump, `novec` refuses it.
+pub const VEC=1<<44
+pub const NOVEC=1<<45
+// Not passes: wrong builds of the vector loops for the corpus to catch (`--opt=LIST,vecmut_tail` skips the element after the vector part, `vecmut_len` leaves out the test of the length of the stored list); never set by a build.
+pub const VMUT_TAIL=1<<46
+pub const VMUT_LEN=1<<47
 const ROUNDS=16
 // A group of texts of one length is switched on the first byte from this many texts on.
 const TEXT_BYTE=3
@@ -112,11 +118,19 @@ mask=mask|NOFUSE
 mask=mask|NOUNROLL
 }else if name=="noguard"{
 mask=mask|NOGUARD
+}else if name=="vec"{
+mask=mask|VEC
+}else if name=="novec"{
+mask=mask|NOVEC
+}else if name=="vecmut_tail"{
+mask=mask|VMUT_TAIL
+}else if name=="vecmut_len"{
+mask=mask|VMUT_LEN
 }else if name=="all"{
 mask=mask|ALL
 }else if name=="none"or name==""{
 }else{
-return err("unknown optimization pass `{name}`; expected fold, params, branch, cfg, dce, sroa, inline, loop, pure, memo, all or none")
+return err("unknown optimization pass `{name}`; expected fold, params, branch, cfg, dce, sroa, inline, loop, pure, memo, all or none (and `vec`, `novec`: the two-wide float loops of a native build on or off)")
 }
 }
 ok(mask)
@@ -148,7 +162,7 @@ run_checked(funcs,cx,passes,roots,mut found)
 }
 /// `run`; with `VERIFY` among the passes, what `verify.check` finds after each pass is added to `found`.
 pub fn run_checked(funcs:List[sir.Func],cx:tyctx.Cx,passes0:Int,roots:List[Int],mut found:List[Str])->List[sir.Func]{
-let passes=passes0&(VERIFY-1|WASM|FLAT|NOFUSE|NOUNROLL|NOGUARD)
+let passes=passes0&(VERIFY-1|WASM|FLAT|NOFUSE|NOUNROLL|NOGUARD|VEC|NOVEC|VMUT_TAIL|VMUT_LEN)
 let checking=passes0&VERIFY!=0
 if passes&(VERIFY-1)==0{
 return funcs
@@ -640,7 +654,10 @@ var stage=0
 // A function that `unroll`, `list_sroa` or `lit_list` changed gets twice the rounds: what they open up is a chain (a loop written out, its list taken
 // apart, the sums folded) that a long function does not finish in the usual number.
 var limit=ROUNDS
-while stage<2{
+// The two-wide loops (9.213) are made after the versioning has run and its result has settled; a third stage cleans up after them.
+let vec_ok=passes&VEC!=0 and passes&NOVEC==0 and passes&LOOP!=0 and passes&WASM==0
+var vdone=false
+while stage<3{
 stage+=1
 round=0
 var settled=false
@@ -776,14 +793,37 @@ break
 }
 }
 // The second stage runs the passes over what the versioning of the loops made (and over the rest of a function that the first stage did not finish).
-if stage==1 and settled and(passes&LOOP==0 or passes&WASM!=0 or not version_loops(mut f)){
+if stage==1{
+var more=not settled
+if settled and passes&LOOP!=0 and passes&WASM==0 and version_loops(mut f,vec_ok){
+more=true
+}
+if not settled and passes&LOOP!=0 and passes&WASM==0{
+let _v=version_loops(mut f,vec_ok)
+}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"version")
+}
+if not more{
+if vec_ok and vector_loops(mut f,passes){
+vdone=true
+stage=2
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"vector")
+}
+}else{
 break
 }
-if stage==1 and not settled and passes&LOOP!=0 and passes&WASM==0{
-let _v=version_loops(mut f)
 }
-if stage==1 and not broken{
-broken=check_pass(mut found,chk,f,cx,"version")
+}else if stage==2{
+if vec_ok and not vdone and vector_loops(mut f,passes){
+vdone=true
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"vector")
+}
+}else{
+break
+}
 }
 }
 compact(mut f)
@@ -7502,7 +7542,7 @@ if more{
 more=false
 match f.values[v].def{
 DInst(IBuiltin(name,a))=>{
-if(fld_op(name).1>=3 or name=="List.set")and not a.is_empty()and defb[v]>=0 and body[defb[v]]{
+if(fld_op(name).1>=3 or name=="List.set"or name=="F64x2.store"or name=="F64x2.store_unchecked")and not a.is_empty()and defb[v]>=0 and body[defb[v]]{
 v=a[0]
 more=true
 }
@@ -7513,7 +7553,7 @@ _=>{}
 }
 v
 }
-fn version_loops(mut f:sir.Func)->Bool{
+fn version_loops(mut f:sir.Func,vec:Bool)->Bool{
 // A function that has a test of the versioning (its subtraction is `Int.wrap_sub`) is not versioned again: the original loops stay
 // as they are, and a second run of the passes must change nothing.
 for b in 0..f.blocks.len(){
@@ -7541,7 +7581,7 @@ if h2!=lp.head and lp.body[h2]{
 inner=false
 }
 }
-if inner and version_loop(mut f,lp){
+if inner and version_loop(mut f,lp,vec){
 changed=true
 }
 }
@@ -7614,7 +7654,7 @@ let noargs:List[Int]=[]
 f.blocks[cur].term=some(sir.Term.TBranch(c,nx,noargs,slow,noargs))
 nx
 }
-fn version_loop(mut f:sir.Func,lp:Loop)->Bool{
+fn version_loop(mut f:sir.Func,lp:Loop,vec:Bool)->Bool{
 let nb=f.blocks.len()
 let h=lp.head
 // Loops found before an earlier versioning added blocks: those are not in the body.
@@ -7754,6 +7794,8 @@ return false
 var pairs:List[(Int,Int,Int)]=[]
 var idx_ops:List[(Int,Int,Int)]=[]
 var vec_ops:List[(Int,Int,Int)]=[]
+// `F64x2.store(xs, e)` (9.212): the same test as a vector load (two elements), and the store keeps its test of the list being shared.
+var st_ops:List[Int]=[]
 var add_ops:List[Int]=[]
 // The sums `inv + p` that the copy makes with `Int.wrap_add` (a sum with a test of overflow in the original): the constants on top of them cost
 // nothing in the copy, they only cost a test of the original, so a loop is not versioned for them (the rotation loop of `fannkuch_redux`, `perm[i] =
@@ -7766,7 +7808,7 @@ continue
 for v in f.blocks[b].insts{
 match f.values[v].def{
 DInst(IBuiltin(name,args))=>{
-if(name!="index"and name!="List.set"and name!="F64x2.load")or args.len()<2{
+if(name!="index"and name!="List.set"and name!="F64x2.load"and name!="F64x2.store")or args.len()<2{
 continue
 }
 // The header also runs once more, with the counter at or past `n`, which the test before the loop does not cover.
@@ -7784,7 +7826,7 @@ let root=entry_list(f,args[0],h,start,body,defb)
 if root<0 or list_elem(f.ty(root)).is_none(){
 continue
 }
-let kend=sh.1+(if name=="F64x2.load"{2}else{1})
+let kend=sh.1+(if name=="F64x2.load"or name=="F64x2.store"{2}else{1})
 var known=false
 for j in 0..pairs.len(){
 if pairs[j].0==root and pairs[j].1==sh.0{
@@ -7801,6 +7843,8 @@ if name=="index"{
 idx_ops.push((v,sh.1,sh.3))
 }else if name=="F64x2.load"{
 vec_ops.push((v,sh.1,sh.3))
+}else if name=="F64x2.store"{
+st_ops.push(v)
 }
 for nd in sh.2{
 if not add_ops.contains(nd){
@@ -7815,12 +7859,13 @@ _=>{}
 }
 }
 }
-if(idx_ops.is_empty()and vec_ops.is_empty())or pairs.len()>4{
+if(idx_ops.is_empty()and vec_ops.is_empty()and st_ops.is_empty())or pairs.len()>4{
 return false
 }
 // The test before the loop costs about as much as the checks of two iterations: a loop that gets rid of one check an iteration (the swap
 // loop of `fannkuch_redux` runs three or four iterations) is left as it is.
-if idx_ops.len()+2*vec_ops.len()+base_sums.len()<2{
+// (A loop that the two-wide pass may take is versioned for its test alone: the vector loop is the gain, 9.213.)
+if idx_ops.len()+2*vec_ops.len()+2*st_ops.len()+base_sums.len()<2 and not(vec and vec_like(f,h,t)){
 return false
 }
 // The values the header defines that the code after the loop uses; a value of the body used there is not ours.
@@ -7955,6 +8000,12 @@ f.values[map[o.0]].def=sir.ValueDef.DInst(sir.Inst.IBuiltin(nm,xs))
 _=>{}
 }
 }
+for o in st_ops{
+match f.values[map[o]].def{
+DInst(IBuiltin(_,args))=>f.values[map[o]].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("F64x2.store_unchecked",args))
+_=>{}
+}
+}
 for o in vec_ops{
 match f.values[map[o.0]].def{
 DInst(IBuiltin(_,args))=>f.values[map[o.0]].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("F64x2.load_unchecked.{o.1}",[args[0],map[o.2]]))
@@ -8071,6 +8122,748 @@ f.values[t3].at=at
 cur=guard_test(mut f,cur,t3,slow)
 }
 f.blocks[cur].term=some(sir.Term.TJump(fast,noargs))
+true
+}
+// ---------------------------------------------------------------------------------- vector_loops (9.213)
+fn is_f64(t:types.Ty)->Bool{
+match t{
+TFloat(ft)=>ft==types.FloatTy.F64
+_=>false
+}
+}
+fn is_f64_list(t:types.Ty)->Bool{
+match list_elem(t){
+some(e)=>is_f64(e)
+none=>false
+}
+}
+// The `K` of `index_unchecked` (0) and `index_unchecked.K`; -1 for any other name.
+fn unchecked_read_k(name:Str)->Int{
+if name=="index_unchecked"{
+return 0
+}
+if name.starts_with("index_unchecked."){
+return name.byte_slice(16,name.byte_len()).int()
+}
+-1
+}
+// 9.213. Elementwise float loops two lanes at a time, for the native x86-64 and AArch64 targets (`VEC`). An innermost counted loop that
+// the versioning (or `unchecked_indexing`) left without tests, whose header is `i < n` with the counter `i` from 0 up and the lists
+// `ys` of `Float`s carried round it, and whose body is nothing but `index_unchecked(xs, i + k)` reads, `+ - * /` of floats, constants
+// and values set outside the loop, and one `List.set(ys, i, v)` for each carried list, gets in front of it a loop that does two
+// elements at a time (`F64x2.load_unchecked.K`, `mulpd` and its kin, `F64x2.store_unchecked`); the loop that was there stays behind it and
+// does the element that is left (and all of them when a test before the vector loop fails). The lanes do not meet, a lane is the one
+// IEEE operation of the scalar loop (no fused operation, no reassociation), so the bits are the scalar ones; a reduction (another
+// carried value) is not of this shape and is not touched. What the test before the vector loop asks (`vpre`): `0 < n`, so that
+// `n - 1` does not wrap, and `n <= len(ys)` for each stored list, which puts both lanes of the store inside the list whatever proved
+// the scalar loop's store. The reads need nothing more: a lane `i + 1` is an iteration of the scalar loop (`i + 1 < n`), under the same guard.
+// Aliasing: a list that is read at `i + k` and stored over by the loop is not vectorised unless the read is of the carried list itself at
+// `k = 0` (the lane reads what its own lane writes); two lists that are one object have a count of two, and `F64x2.store_unchecked` makes
+// the list unique first (the copy is the one the scalar loop's first `List.set` would make), so a read list is never written through.
+// The marker that the function is done: `F64x2.store_unchecked` (a second run of the passes changes nothing).
+// A loop of the shape that `vector_loop` takes, seen before the versioning has taken the tests out: two blocks, a counter and carried lists of
+// `Float`s, a body of reads and stores of a list, `+ - * /` of floats and the sums of indexes. Only a reason to version the loop for a
+// single test.
+// The `inv` of an index `inv + i` that is a constant made in the body (a small one from zero up): its key for comparing two indexes, -1 when it is not one.
+fn formkey(f:sir.Func,inv:Int,t:Int,defb:List[Int])->Int{
+if defb[inv]==t{
+return -10-body_const(f,inv)
+}
+inv
+}
+fn body_const(f:sir.Func,inv:Int)->Int{
+match const_of(f,inv){
+some(KInt(c))=>{
+if c>=0 and c<=1048576{
+return c
+}
+-1
+}
+_=>-1
+}
+}
+fn vec_like(f:sir.Func,h:Int,t:Int)->Bool{
+if f.blocks[h].insts.len()!=1{
+return false
+}
+match f.blocks[h].term{
+some(TBranch(_,t0,ta0,_,_))=>{
+if t0!=t or not ta0.is_empty(){
+return false
+}
+}
+_=>return false
+}
+match f.blocks[t].term{
+some(TJump(tb,_))=>{
+if tb!=h{
+return false
+}
+}
+_=>return false
+}
+var nonfloat=0
+for v in f.blocks[t].insts{
+match f.values[v].def{
+DInst(IConst(_))=>{}
+DInst(IBin(_,_,_))=>{}
+DInst(IBuiltin(_,_))=>{}
+_=>nonfloat+=1
+}
+}
+if nonfloat>0{
+return false
+}
+let preds=f.preds()
+if preds[t].len()!=1 or preds[t][0]!=h{
+return false
+}
+var ints=0
+for p in f.blocks[h].params{
+if is_i64(f,p){
+ints+=1
+}else if not is_f64_list(f.ty(p)){
+return false
+}
+}
+if ints!=1{
+return false
+}
+var sets=0
+for v in f.blocks[t].insts{
+match f.values[v].def{
+DInst(IConst(_))=>{}
+DInst(IBin(op,_,_))=>{
+if not is_f64(f.ty(v))and not(op==sir.SBin.Add and is_i64(f,v)){
+return false
+}
+}
+DInst(IBuiltin(name,_))=>{
+if name=="List.set"{
+sets+=1
+}else if name!="index"and name!="Int.wrap_add"and unchecked_read_k(name)<0{
+return false
+}
+}
+_=>return false
+}
+}
+sets>0
+}
+fn vector_loops(mut f:sir.Func,passes:Int)->Bool{
+for b in 0..f.blocks.len(){
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(IBuiltin(name,_))=>{
+if name=="F64x2.store_unchecked"{
+return false
+}
+}
+_=>{}
+}
+}
+}
+// A loop of two blocks: a header that tests the counter and a body that jumps back to it (the body has no other way in).
+let nb0=f.blocks.len()
+var changed=false
+var preds:List[List[Int]]=[]
+var have=false
+for h in 1..nb0{
+var t=-1
+match f.blocks[h].term{
+some(TBranch(_,t0,_,_,_))=>t=t0
+_=>{}
+}
+if t<0 or t==h or t>=nb0 or f.blocks[h].insts.len()!=1{
+continue
+}
+var jumps_back=false
+match f.blocks[t].term{
+some(TJump(tb,_))=>jumps_back=tb==h
+_=>{}
+}
+if not jumps_back{
+continue
+}
+if not have{
+preds=f.preds()
+have=true
+}
+if vector_loop(mut f,h,t,passes,preds){
+changed=true
+have=false
+}
+}
+changed
+}
+fn vector_loop(mut f:sir.Func,h:Int,t:Int,passes:Int,preds:List[List[Int]])->Bool{
+let nb=f.blocks.len()
+// The body has one way in (the header), the header one more than the body's jump back: the others are the edges that enter the loop.
+if preds[t].len()!=1 or preds[t][0]!=h{
+return false
+}
+var entering:List[Int]=[]
+var latch=false
+for p in preds[h]{
+if p==t{
+latch=true
+}else{
+entering.push(p)
+}
+}
+if not latch or entering.is_empty(){
+return false
+}
+var body:List[Bool]=[]
+for b in 0..nb{
+body.push(b==h or b==t)
+}
+var c=0
+var x=0
+match f.blocks[h].term{
+some(TBranch(c0,t0,ta0,x0,_))=>{
+if not ta0.is_empty()or t0!=t{
+return false
+}
+c=c0
+x=x0
+}
+_=>return false
+}
+if body[x]or x==0{
+return false
+}
+var back:List[Int]=[]
+match f.blocks[t].term{
+some(TJump(tb,a0))=>{
+if tb!=h{
+return false
+}
+back=a0
+}
+_=>return false
+}
+if f.blocks[h].insts.len()!=1 or f.blocks[h].insts[0]!=c{
+return false
+}
+let defb=def_blocks(f)
+var i=0
+var n=0
+match f.values[c].def{
+DInst(IBin(op,a,b))=>{
+if op!=sir.SBin.Lt{
+return false
+}
+i=a
+n=b
+}
+_=>return false
+}
+if not is_i64(f,i)or not is_i64(f,n)or defb[n]<0 or body[defb[n]]{
+return false
+}
+var k=0
+match f.values[i].def{
+DParam(pb,k0)=>{
+if pb!=h{
+return false
+}
+k=k0
+}
+_=>return false
+}
+let hp=f.blocks[h].params
+if hp.len()<2 or back.len()!=hp.len(){
+return false
+}
+// The edges that enter the loop go to a new block (the one the loop gets in front of it) that has the parameters of the header.
+// That block is made after the checks below, so for them `start[k]` is a value of the header's arguments: every entering edge's.
+var fuel=40
+for p in entering{
+match f.blocks[p].term{
+some(term)=>{
+for e in edges(term){
+if e.0==h and not nonneg(f,e.1[k],[],mut fuel){
+return false
+}
+}
+}
+none=>{}
+}
+}
+// The counter adds one on the back edge.
+let cnt=back[k]
+if defb[cnt]!=t{
+return false
+}
+var counts=false
+match f.values[cnt].def{
+DInst(IBuiltin(name,a))=>{
+if name=="Int.wrap_add"and a.len()==2 and a[0]==i{
+match kint(f,a[1]){
+some(s)=>counts=s==1
+none=>{}
+}
+}
+}
+DInst(IBin(op,a,b))=>{
+if op==sir.SBin.Add and a==i{
+match kint(f,b){
+some(s)=>counts=s==1
+none=>{}
+}
+}
+}
+_=>{}
+}
+if not counts{
+return false
+}
+// The carried lists: each has one `List.set(ys, i, v)` in the body whose result goes round the loop.
+var setof:List[Int]=[]
+var nsets=0
+for j in 0..hp.len(){
+setof.push(-1)
+if j==k{
+continue
+}
+if not is_f64_list(f.ty(hp[j])){
+return false
+}
+let r=back[j]
+if defb[r]!=t{
+return false
+}
+match f.values[r].def{
+DInst(IBuiltin(name,a))=>{
+if name!="List.set"or a.len()!=3 or a[0]!=hp[j]{
+return false
+}
+setof.set(j,r)
+nsets+=1
+}
+_=>return false
+}
+}
+// The body: 1 vector value, 2 a scalar that does not change in the loop; 0 not a value of the loop.
+var kind:List[Int]=[]
+for _v in 0..f.values.len(){
+kind.push(0)
+}
+var setseen:List[Bool]=[]
+// The index of the store over each carried list: -1 the counter, or the value `inv` of `inv + i` (-2: none yet); `rinv` the indexes the reads of a carried list used.
+var sinv:List[Int]=[]
+var rread:List[(Int,Int)]=[]
+var invof:List[Int]=[]
+for _v in 0..f.values.len(){
+invof.push(-1)
+}
+var sval:List[Int]=[]
+for _j in 0..hp.len(){
+setseen.push(false)
+sinv.push(-2)
+sval.push(-1)
+}
+for v in f.blocks[t].insts{
+if v==cnt{
+continue
+}
+match f.values[v].def{
+DInst(IConst(cn))=>{
+match cn{
+KFloat(_)=>kind.set(v,2)
+KInt(_)=>{}
+_=>return false
+}
+}
+DInst(IBin(op,a,b))=>{
+if op!=sir.SBin.Add and op!=sir.SBin.Sub and op!=sir.SBin.Mul and op!=sir.SBin.Div{
+return false
+}
+if not is_f64(f.ty(v))or not is_f64(f.ty(a))or not is_f64(f.ty(b)){
+return false
+}
+var ka=2
+var kb=2
+if defb[a]==t{
+ka=kind[a]
+}else if defb[a]<0 or defb[a]==h{
+return false
+}
+if defb[b]==t{
+kb=kind[b]
+}else if defb[b]<0 or defb[b]==h{
+return false
+}
+if ka==0 or kb==0{
+return false
+}
+kind.set(v,if ka==1 or kb==1{1}else{2})
+}
+DInst(IBuiltin(name,a))=>{
+let rk=unchecked_read_k(name)
+if name=="Int.wrap_add"and a.len()==2{
+// An index `inv + i` (`inv` set outside the loop), with no constant added: the versioning put the constants into the name of the read.
+var inv=-1
+if a[0]==i{
+inv=a[1]
+}else if a[1]==i{
+inv=a[0]
+}
+if inv<0 or defb[inv]<0 or not is_i64(f,inv){
+return false
+}
+if body[defb[inv]]and(defb[inv]!=t or body_const(f,inv)<0){
+return false
+}
+kind.set(v,3)
+invof.set(v,inv)
+}else if rk>=0{
+if a.len()!=2 or not is_f64(f.ty(v))or not is_f64_list(f.ty(a[0])){
+return false
+}
+// The index is the counter or `inv + i`.
+var form=-1
+if a[1]!=i{
+if kind[a[1]]!=3 or defb[a[1]]!=t{
+return false
+}
+form=formkey(f,invof[a[1]],t,defb)
+}
+if defb[a[0]]==h{
+// The carried list itself, at the index of its store (checked below), before the store over it.
+var jj=-1
+for j in 0..hp.len(){
+if hp[j]==a[0]{
+jj=j
+}
+}
+if jj<0 or jj==k or setseen[jj]{
+return false
+}
+rread.push((jj,form))
+}else if defb[a[0]]<0 or body[defb[a[0]]]{
+return false
+}
+kind.set(v,1)
+}else if name=="List.set"{
+var jj=-1
+for j in 0..hp.len(){
+if setof[j]==v{
+jj=j
+}
+}
+if jj<0 or a.len()!=3 or setseen[jj]{
+return false
+}
+setseen.set(jj,true)
+if a[1]==i{
+sinv.set(jj,-1)
+}else if defb[a[1]]==t and kind[a[1]]==3{
+sinv.set(jj,formkey(f,invof[a[1]],t,defb))
+sval.set(jj,invof[a[1]])
+}else{
+return false
+}
+var kv=2
+if defb[a[2]]==t{
+kv=kind[a[2]]
+}else if defb[a[2]]<0 or defb[a[2]]==h{
+return false
+}
+if kv==0 or not is_f64(f.ty(a[2])){
+return false
+}
+}else{
+return false
+}
+}
+_=>return false
+}
+}
+if nsets==0{
+return false
+}
+for r in rread{
+if sinv[r.0]!=r.1{
+return false
+}
+}
+// ---- checked: nothing is changed above this line
+let at=f.values[c].at
+let it=f.ty(i)
+let vt=types.vector_ty(types.Lane.Double)
+let noargs:List[Int]=[]
+let vpre=f.new_block()
+let vskip=f.new_block()
+let vjoin=f.new_block()
+let vh=f.new_block()
+let vb=f.new_block()
+let vexit=f.new_block()
+let pre2=f.new_block()
+var start:List[Int]=[]
+for j in 0..hp.len(){
+let a=f.add_param(pre2,f.ty(hp[j]))
+f.values[a].at=f.values[hp[j]].at
+start.push(a)
+}
+for p in entering{
+match f.blocks[p].term{
+some(term)=>{
+match term{
+TJump(tb,ta)=>f.blocks[p].term=some(sir.Term.TJump(if tb==h{pre2}else{tb},ta))
+TBranch(cc,tb,ta,fb,fa)=>f.blocks[p].term=some(sir.Term.TBranch(cc,if tb==h{pre2}else{tb},ta,if fb==h{pre2}else{fb},fa))
+_=>{}
+}
+}
+none=>{}
+}
+}
+f.blocks[pre2].term=some(sir.Term.TJump(vpre,noargs))
+f.blocks[vskip].term=some(sir.Term.TJump(vjoin,start))
+var jp:List[Int]=[]
+var vhp:List[Int]=[]
+for j in 0..hp.len(){
+let a=f.add_param(vjoin,f.ty(hp[j]))
+f.values[a].at=at
+jp.push(a)
+let b=f.add_param(vh,f.ty(hp[j]))
+f.values[b].at=at
+vhp.push(b)
+}
+f.blocks[vjoin].term=some(sir.Term.TJump(h,jp))
+if passes&VMUT_TAIL!=0{
+var skipped=vhp
+let one1=f.push(vexit,sir.Inst.IConst(sir.Const.KInt(1)),it)
+let bumped=f.push(vexit,sir.Inst.IBuiltin("Int.wrap_add",[vhp[k],one1]),it)
+skipped.set(k,bumped)
+f.blocks[vexit].term=some(sir.Term.TJump(vjoin,skipped))
+}else{
+f.blocks[vexit].term=some(sir.Term.TJump(vjoin,vhp))
+}
+// The test: `0 < n`, then `n <= len(ys)` for each list that is stored over.
+var cur=vpre
+let zero=f.push(cur,sir.Inst.IConst(sir.Const.KInt(0)),it)
+f.values[zero].at=at
+let one=f.push(cur,sir.Inst.IConst(sir.Const.KInt(1)),it)
+f.values[one].at=at
+let two=f.push(cur,sir.Inst.IConst(sir.Const.KInt(2)),it)
+f.values[two].at=at
+let c0=f.push(cur,sir.Inst.IBin(sir.SBin.Lt,zero,n),types.Ty.TBool)
+f.values[c0].at=at
+cur=guard_test(mut f,cur,c0,vskip)
+let n1=f.push(cur,sir.Inst.IBuiltin("Int.wrap_sub",[n,one]),it)
+f.values[n1].at=at
+// The constants of the indexes `c + i` that the body makes, once more before the loop.
+var cinv:List[(Int,Int)]=[]
+for v in f.blocks[t].insts{
+if kind[v]==3 and defb[invof[v]]==t{
+var made=false
+for q in cinv{
+if q.0==invof[v]{
+made=true
+}
+}
+if not made{
+let nc=f.push(vpre,sir.Inst.IConst(sir.Const.KInt(body_const(f,invof[v]))),it)
+f.values[nc].at=at
+cinv.push((invof[v],nc))
+}
+}
+}
+for j in 0..hp.len(){
+if setof[j]<0{
+continue
+}
+let l=f.push(cur,sir.Inst.IBuiltin("List.len",[start[j]]),it)
+f.values[l].at=at
+var room=l
+var sv=sval[j]
+for q in cinv{
+if q.0==sv{
+sv=q.1
+}
+}
+if sinv[j]!=-1{
+// `inv + i` for `i` up to `n - 1`: `0 <= inv <= len` and `n <= len - inv` (no difference wraps: `len` is from 0 up and below 2^61).
+let ig=f.push(cur,sir.Inst.IBin(sir.SBin.Ge,sv,zero),types.Ty.TBool)
+f.values[ig].at=at
+cur=guard_test(mut f,cur,ig,vskip)
+let il=f.push(cur,sir.Inst.IBin(sir.SBin.Le,sv,l),types.Ty.TBool)
+f.values[il].at=at
+cur=guard_test(mut f,cur,il,vskip)
+room=f.push(cur,sir.Inst.IBuiltin("Int.wrap_sub",[l,sv]),it)
+f.values[room].at=at
+}
+if passes&VMUT_LEN==0{
+let ok=f.push(cur,sir.Inst.IBin(sir.SBin.Le,n,room),types.Ty.TBool)
+f.values[ok].at=at
+cur=guard_test(mut f,cur,ok,vskip)
+}
+}
+// The scalars of the body that do not change, made once before the loop (a constant, or an operation of such values).
+var invs:List[(Int,Int)]=[]
+var splats:List[(Int,Int)]=[]
+let pre_blk=cur
+var order:List[Int]=[]
+// The values of kind 2 in the order of the body (an operand comes before its use).
+for v in f.blocks[t].insts{
+if kind[v]==2{
+order.push(v)
+}
+}
+for v in order{
+match f.values[v].def{
+DInst(IConst(cn))=>{
+let nv=f.push(pre_blk,sir.Inst.IConst(cn),f.ty(v))
+f.values[nv].at=at
+invs.push((v,nv))
+}
+DInst(IBin(op,a,b))=>{
+var na=a
+var nbb=b
+for p in invs{
+if p.0==a{
+na=p.1
+}
+if p.0==b{
+nbb=p.1
+}
+}
+let nv=f.push(pre_blk,sir.Inst.IBin(op,na,nbb),f.ty(v))
+f.values[nv].at=at
+invs.push((v,nv))
+}
+_=>{}
+}
+}
+// The vector body.
+var vm=identity(f.values.len())
+let vcc=f.push(vh,sir.Inst.IBin(sir.SBin.Lt,vhp[k],n1),types.Ty.TBool)
+f.values[vcc].at=at
+f.blocks[vh].term=some(sir.Term.TBranch(vcc,vb,noargs,vexit,noargs))
+var newlist:List[Int]=[]
+for j in 0..hp.len(){
+newlist.push(vhp[j])
+}
+for v in f.blocks[t].insts{
+if v==cnt or kind[v]==2{
+continue
+}
+match f.values[v].def{
+DInst(IBin(op,a,b))=>{
+var va=a
+var vbb=b
+for q in 0..2{
+let src=if q==0{a}else{b}
+var r=src
+if defb[src]==t and kind[src]==1{
+r=vm[src]
+}else{
+// A scalar: its copy before the loop, spread over two lanes (once for each scalar).
+var sc=src
+for p in invs{
+if p.0==src{
+sc=p.1
+}
+}
+var found=-1
+for p in splats{
+if p.0==sc{
+found=p.1
+}
+}
+if found<0{
+found=f.push(pre_blk,sir.Inst.IBuiltin("F64x2.splat",[sc]),vt)
+f.values[found].at=at
+splats.push((sc,found))
+}
+r=found
+}
+if q==0{
+va=r
+}else{
+vbb=r
+}
+}
+let nm=match op{
+Add=>"F64x2.add"
+Sub=>"F64x2.sub"
+Mul=>"F64x2.mul"
+_=>"F64x2.div"
+}
+let nv=f.push(vb,sir.Inst.IBuiltin(nm,[va,vbb]),vt)
+f.values[nv].at=f.values[v].at
+vm.set(v,nv)
+}
+DInst(IBuiltin(name,a))=>{
+let rk=unchecked_read_k(name)
+if kind[v]==3{
+var iv=invof[v]
+for q in cinv{
+if q.0==iv{
+iv=q.1
+}
+}
+let nv=f.push(vb,sir.Inst.IBuiltin("Int.wrap_add",[iv,vhp[k]]),it)
+f.values[nv].at=f.values[v].at
+vm.set(v,nv)
+}else if rk>=0{
+var l=a[0]
+if defb[l]==h{
+for j in 0..hp.len(){
+if hp[j]==l{
+l=vhp[j]
+}
+}
+}
+let nv=f.push(vb,sir.Inst.IBuiltin("F64x2.load_unchecked.{rk}",[l,if a[1]==i{vhp[k]}else{vm[a[1]]}]),vt)
+f.values[nv].at=f.values[v].at
+vm.set(v,nv)
+}else{
+// the store over a carried list
+var jj=-1
+for j in 0..hp.len(){
+if setof[j]==v{
+jj=j
+}
+}
+var val=a[2]
+if defb[val]==t and kind[val]==1{
+val=vm[val]
+}else{
+var sc=val
+for p in invs{
+if p.0==val{
+sc=p.1
+}
+}
+var found=-1
+for p in splats{
+if p.0==sc{
+found=p.1
+}
+}
+if found<0{
+found=f.push(pre_blk,sir.Inst.IBuiltin("F64x2.splat",[sc]),vt)
+f.values[found].at=at
+splats.push((sc,found))
+}
+val=found
+}
+let nv=f.push(vb,sir.Inst.IBuiltin("F64x2.store_unchecked",[vhp[jj],if a[1]==i{vhp[k]}else{vm[a[1]]},val]),f.ty(hp[jj]))
+f.values[nv].at=f.values[v].at
+newlist.set(jj,nv)
+}
+}
+_=>{}
+}
+}
+let i2=f.push(vb,sir.Inst.IBuiltin("Int.wrap_add",[vhp[k],two]),it)
+f.values[i2].at=at
+newlist.set(k,i2)
+f.blocks[vb].term=some(sir.Term.TJump(vh,newlist))
+f.blocks[pre_blk].term=some(sir.Term.TJump(vh,start))
 true
 }
 fn loop_pass(mut f:sir.Func)->Bool{

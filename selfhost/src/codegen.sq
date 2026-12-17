@@ -116,14 +116,14 @@ types.vector_lane(f.ty(v)).is_some()
 // A vector stored over the elements of a list or buffer (`F32x4.store`, `I32x4.store_buf`): the list is the first operand.
 fn vstore_op(name:Str)->Bool{
 match vector_op(name){
-some(lo)=>lo.1=="store"or lo.1=="store_buf"
+some(lo)=>lo.1=="store"or lo.1=="store_buf"or lo.1=="store_unchecked"
 none=>false
 }
 }
 // A vector operation whose list elements are 8-byte words (stores, and loads of 32-bit lanes), done by `vlist`.
 fn vlist_op(name:Str)->Bool{
 match vector_op(name){
-some(lo)=>lo.1=="store"or lo.1=="store_buf"or lo.1=="load"and(lo.0==types.Lane.Word or lo.0==types.Lane.Single)
+some(lo)=>lo.1=="store"or lo.1=="store_buf"or lo.1=="store_unchecked"or lo.1=="load"and(lo.0==types.Lane.Word or lo.0==types.Lane.Single)
 none=>false
 }
 }
@@ -7233,7 +7233,7 @@ let p=pk(lane)
 let fl=types.lane_float(lane)
 // The register the result is made in: xmm0, or (x86-64, the splat and the loads) the value's own register.
 var rd=0
-if op=="store"or op=="store_buf"or op=="load"and(lane==types.Lane.Word or lane==types.Lane.Single){
+if op=="store"or op=="store_buf"or op=="store_unchecked"or op=="load"and(lane==types.Lane.Word or lane==types.Lane.Single){
 self.vlist(v,lane,op,args)
 return
 }
@@ -7431,7 +7431,9 @@ fn vlist(mut self,v:Int,lane:types.Lane,op:Str,args:List[Int]){
 let n=types.lane_count(lane)
 let packed=op=="store_buf"
 let wide=lane==types.Lane.Long or lane==types.Lane.Double
-let store=op=="store"or op=="store_buf"
+let store=op=="store"or op=="store_buf"or op=="store_unchecked"
+// `store_unchecked` (`opt.vector_loops`): the loop proves both elements are in the list; the list is still made unique here.
+let unchecked=op=="store_unchecked"
 let size=if packed{buf_size(self.f.ty(args[0])).unwrap_or(1)}else{8}
 let off=if packed{16}else{24}
 var l=RCX
@@ -7439,6 +7441,16 @@ if store{
 self.uses_buf=true
 let slow=self.a.new_label()
 let back=self.a.new_label()
+if unchecked and not packed{
+// The list stays in the register it is in: the out-of-line path puts the list it made unique where the result lives, and both paths go on from there.
+self.cold.push((slow,Cold.CoCallKeep(self.h.unique,slice(args,0,1),[RtArg.RtImm(0),RtArg.RtImm(0)],v,back)))
+let lr=self.src(args[0],RCX)
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(lr,0),1)
+self.a.jcc(x64.CC_NE,slow)
+self.store(v,lr)
+self.a.bind(back)
+l=self.src(v,RCX)
+}else{
 if packed{
 self.cold.push((slow,Cold.CoCallKeep(self.h.buf_unique,slice(args,0,1),[RtArg.RtImm(size)],-1,back)))
 }else{
@@ -7449,16 +7461,19 @@ self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RAX,0),1)
 self.a.jcc(x64.CC_NE,slow)
 self.a.bind(back)
 self.a.mov_rr(B64,RCX,RAX)
+}
 }else{
 l=self.src(args[0],RCX)
 }
 let ir=self.src(args[1],RAX)
 var rd=0
+if not unchecked{
 self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(l,8))
 self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(ir),TArg.TaMem(l,8)])
 self.a.lea(RDX,x64.mem_base(ir,n))
 self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(l,8))
 self.trap_vals_if(x64.CC_A,"index %1 out of bounds for length %2",[TArg.TaRegAdd(RDX,-1),TArg.TaMem(l,8)])
+}
 let at=x64.mem_indexed(l,ir,size,off)
 if packed or wide{
 // One 16-byte move.
@@ -7525,7 +7540,9 @@ self.a.movdqu_load(0,base)
 }
 }
 if store{
+if not(unchecked and not packed){
 self.store(v,l)
+}
 }else{
 self.vstore(v,rd)
 }
