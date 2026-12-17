@@ -93,7 +93,7 @@ x86.enter_user(x86.fn_addr(kernel_cont), 0xFFFF880000105000, 0x002, 0x08, 0x10)
 ---
 
 ## REQ-006: `@naked` (Prologue-Free Entry) Function Attribute
-- **Status:** Open request (Phase 4 preparation)
+- **Status:** Delivered (`docs/tasks.md` 9.637; verified in `os/kernel` `lstar_entry`)
 - **Why:** `IA32_LSTAR` `syscall` entry, SMP Application Processor (AP) 64-bit entry points after SIPI, and low-level context-switch stubs enter with no valid compiler stack frame (`RSP` is either still the user stack or a freshly loaded per-CPU stack). Without `@naked`, the compiler emits a prologue and stack-limit check (`D_UEFI_STACK`) before `swapgs` and stack switching can run, forcing `os/libs/user_bin` to emit hand-encoded byte trampolines.
 - **Minimal example:**
 ```siqod
@@ -110,7 +110,7 @@ x86.swapgs()
 ---
 
 ## REQ-007: Freestanding Ring 3 User-Space Target (`--target x86_64-none` / ELF64)
-- **Status:** Open request (Phase 4 preparation)
+- **Status:** Delivered (`docs/tasks.md` 9.638; verified with `os/user/hello_user.sq` and `kernel_core.elf_loader`)
 - **Why:** Currently `os/kernel` embeds flat x86-64 machine-code programs from `os/libs/user_bin` for Ring 3 services (IPC clients, VirtIO-blk driver, filesystem service). Compiling pure Siqod packages like `os/libs/fs` (`cas_fs`) and `os/libs/hw_model` (`virtio_blk`) directly into freestanding Ring 3 ELF64 binaries (no UEFI boot services, no `std.io` host syscalls, custom syscall runtime) will allow full Siqod user-space services without hand-encoded binaries.
 - **Minimal example:**
 ```siqod
@@ -141,3 +141,32 @@ simd.fma_f32x8(a, b, acc)
 - **Why:** Connecting `os/libs/hw_model` (`virtio_net`) + `os/libs/net_stack` as a real Ring 3 user-mode network service over QEMU `-netdev user,id=n0 -device virtio-net-pci,netdev=n0` requires two kernel syscalls beyond the current VirtIO-blk polling subset:
   1. **`SYS_DMA_ALLOC(pages: U64, hint_va: U64) -> Res[(U64, U64), Errno]`** (requires `Device(bdf)` `RIGHT_WRITE`): allocates physically contiguous zeroed DMA pages (for dual RX + TX virtqueues and ring packet buffers) and maps them RW+NX into the driver's `PML4[1]` user space, returning `(user_va, phys_addr)`.
   2. **`SYS_IRQ_WAIT(dev_handle: U64, timeout_ns: U64) -> Res[U64, Errno]`** (requires `Device(bdf)` `RIGHT_READ`): blocks the Ring 3 driver until its bound PCI IRQ / MSI-X vector fires (woken from the kernel IOAPIC/LAPIC ISR with EOI + interrupt mask) or `timeout_ns` expires, avoiding busy-polling in RX loops.
+
+---
+
+## REQ-010: Ring 3 User-Space Raw Syscall Intrinsic (`9.639`)
+- **Status:** Open request (next compiler item for full Siqod Ring 3 services)
+- **Why:** On `--target x86_64-none`, `io.print`/`io.eprint` (`SYS_WRITE=10`) and `proc.exit` (`SYS_EXIT=0`) work out of the box, but `x86.syscall` requires `!ring0`. To replace the remaining hand-encoded Ring 3 IPC / VirtIO-blk / VirtIO-net driver binaries in `os/libs/user_bin` with pure Siqod programs compiled via `--target x86_64-none`, user-space code needs a non-`!ring0` raw syscall intrinsic.
+- **Requested signature (e.g. `std.sys.syscall5` or `std.x86.user_syscall`):**
+```siqod
+// Available on `--target x86_64-none` WITHOUT `!ring0`:
+// Register ABI: rax = num, rdi = a0, rsi = a1, rdx = a2, r10 = a3;
+// Clobbers rcx, r11; returns rax (negative two's-complement errno on error).
+pub fn syscall5(num: U64, a0: U64, a1: U64, a2: U64, a3: U64) -> U64 !unsafe !noalloc !nopanic
+```
+- **Exact SiqodOS syscall numbers (`os/libs/kernel_core/src/syscall.sq`):**
+  - `0`  `SYS_EXIT(code)`
+  - `1`  `SYS_YIELD()`
+  - `2`  `SYS_IPC_SEND(chan, word_or_buf, cap_grant_rights, cap_count)`
+  - `3`  `SYS_IPC_RECV(chan, buf_va, cap_len)`
+  - `4`  `SYS_CAP_DERIVE(slot, new_rights)`
+  - `5`  `SYS_CAP_REVOKE(slot)`
+  - `6`  `SYS_VMO_MAP(vmo_slot, va, prot)`
+  - `7`  `SYS_VMO_UNMAP(va)`
+  - `8`  `SYS_SLEEP_NS(ns)`
+  - `10` `SYS_WRITE(buf_va, len)`
+  - `11` `SYS_PCI_READ(pci_config_addr)`
+  - `12` `SYS_DEV_IO((op << 16) | port, val)`
+  - `13` `SYS_DMA_INFO()`
+  - `14` `SYS_DMA_ALLOC(pages, hint_va)`
+  - `15` `SYS_IRQ_WAIT(dev_bdf, timeout_ticks)`

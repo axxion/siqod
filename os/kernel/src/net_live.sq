@@ -1,0 +1,346 @@
+// Live VirtIO-net PCI Legacy Driver + `os/libs/net_stack` (ARP, ICMP Echo, DHCP 4-way lease)
+// verified against QEMU `-netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-modern=on`
+// (SLIRP router/DHCP server at 10.0.2.2, client lease 10.0.2.15).
+use std.bytebuf
+use std.x86
+use mm.buddy
+use net_stack.eth_arp
+use net_stack.ipv4_icmp
+use net_stack.udp_dhcp
+fn zero_pages(phys:U64,count:U64)!unsafe{
+unsafe{
+let words=count*512
+let p:Ptr[U64]=Ptr.from_addr(phys)
+var i:U64=0
+while i<words{
+p.offset(i.to[Int]()).write_volatile(0)
+i+=1
+}
+}
+}
+/// Discover Legacy VirtIO-net PCI device (`0x1AF4:0x1000`) on Bus 0; returns `(bdf, bar0)`.
+pub fn discover_virtio_net()->(U64,U64)!ring0!unsafe{
+unsafe{
+var dev:U32=0
+while dev<32{
+let id_addr:U32=0x80000000|(dev<<11)
+x86.out32(0xCF8,id_addr)
+let id_word=x86.in32(0xCFC)
+if id_word==0x10001AF4{
+let cmd_addr:U32=0x80000004|(dev<<11)
+x86.out32(0xCF8,cmd_addr)
+let cmd=x86.in32(0xCFC)
+x86.out32(0xCF8,cmd_addr)
+x86.out32(0xCFC,cmd|0x00000005)
+let bar0_addr:U32=0x80000010|(dev<<11)
+x86.out32(0xCF8,bar0_addr)
+let bar0_raw=x86.in32(0xCFC)
+return((dev<<3).to[U64](),(bar0_raw&0xFFFC).to[U64]())
+}
+dev+=1
+}
+(0,0)
+}
+}
+pub struct LiveVirtioNet{
+pub bar0:U16
+pub mac:eth_arp.MacAddr
+pub rx_vq:U64
+pub tx_vq:U64
+pub rx_qsize:U64
+pub tx_qsize:U64
+pub rx_used_off:U64
+pub tx_used_off:U64
+pub rx_bufs:U64
+pub tx_buf:U64
+pub rx_avail_idx:U16
+pub rx_last_used:U16
+pub tx_avail_idx:U16
+}
+fn put_desc(vq_pa:U64,idx:U64,addr:U64,len:U32,flags:U16,next:U16)!unsafe{
+unsafe{
+let base=vq_pa+idx*16
+let p_addr:Ptr[U64]=Ptr.from_addr(base)
+let p_len:Ptr[U32]=Ptr.from_addr(base+8)
+let p_flg:Ptr[U16]=Ptr.from_addr(base+12)
+let p_nxt:Ptr[U16]=Ptr.from_addr(base+14)
+p_addr.write_volatile(addr)
+p_len.write_volatile(len)
+p_flg.write_volatile(flags)
+p_nxt.write_volatile(next)
+}
+}
+pub fn init_virtio_net(mut pm:buddy.BuddyPmm,bar0_u64:U64)->Res[LiveVirtioNet,Str]!ring0!unsafe{
+unsafe{
+let bar0=bar0_u64.to[U16]()
+// Reset -> ACK | DRIVER -> features = 0
+x86.out8(bar0+0x12,0)
+x86.out8(bar0+0x12,3)
+let _dev_feat=x86.in32(bar0+0x00)
+x86.out32(bar0+0x04,0)
+// Read 6-byte MAC from bar0 + 0x14..0x19
+let mac=eth_arp.MacAddr{
+b0:x86.in8(bar0+0x14),
+b1:x86.in8(bar0+0x15),
+b2:x86.in8(bar0+0x16),
+b3:x86.in8(bar0+0x17),
+b4:x86.in8(bar0+0x18),
+b5:x86.in8(bar0+0x19)
+}
+// Allocate 16 KiB (order 2) for RX queue, 16 KiB for TX queue, 16 KiB for RX+TX buffers
+let rx_vq=buddy.alloc(mut pm,2)?
+let tx_vq=buddy.alloc(mut pm,2)?
+let bufs=buddy.alloc(mut pm,2)?
+zero_pages(rx_vq,4)
+zero_pages(tx_vq,4)
+zero_pages(bufs,4)
+// Queue 0 (RX)
+x86.out16(bar0+0x0E,0)
+let rx_qsize=x86.in16(bar0+0x0C).to[U64]()
+x86.out32(bar0+0x08,(rx_vq>>12).to[U32]())
+let rx_used_off=(rx_qsize*18+6+4095)&~4095
+// Queue 1 (TX)
+x86.out16(bar0+0x0E,1)
+let tx_qsize=x86.in16(bar0+0x0C).to[U64]()
+x86.out32(bar0+0x08,(tx_vq>>12).to[U32]())
+let tx_used_off=(tx_qsize*18+6+4095)&~4095
+// DRIVER_OK
+x86.out8(bar0+0x12,7)
+// Pre-post 4 RX buffers (each 2048B: 0x0000, 0x0800, 0x1000, 0x1800; TX buf at 0x2000)
+let rx_avail=rx_vq+rx_qsize*16
+var i:U64=0
+while i<4{
+put_desc(rx_vq,i,bufs+i*2048,2048,2,0)
+let rslot:Ptr[U16]=Ptr.from_addr(rx_avail+4+i*2)
+rslot.write_volatile(i.to[U16]())
+i+=1
+}
+let ra_idx:Ptr[U16]=Ptr.from_addr(rx_avail+2)
+ra_idx.write_volatile(4)
+x86.out16(bar0+0x10,0)
+ok(LiveVirtioNet{
+bar0:bar0,
+mac:mac,
+rx_vq:rx_vq,
+tx_vq:tx_vq,
+rx_qsize:rx_qsize,
+tx_qsize:tx_qsize,
+rx_used_off:rx_used_off,
+tx_used_off:tx_used_off,
+rx_bufs:bufs,
+tx_buf:bufs+0x2000,
+rx_avail_idx:4,
+rx_last_used:0,
+tx_avail_idx:0
+})
+}
+}
+pub fn net_tx(mut n:LiveVirtioNet,eth_frame:Bytes)!ring0!unsafe{
+unsafe{
+// Write 10 zero-byte Legacy VirtIO-net header + Ethernet frame into tx_buf
+let dst:Ptr[U8]=Ptr.from_addr(n.tx_buf)
+var i=0
+while i<10{
+dst.offset(i).write_volatile(0)
+i+=1
+}
+i=0
+while i<eth_frame.len(){
+dst.offset(10+i).write_volatile(eth_frame.byte_at(i).to[U8]())
+i+=1
+}
+let total_len=(10+eth_frame.len()).to[U32]()
+put_desc(n.tx_vq,0,n.tx_buf,total_len,0,0)
+let tx_avail=n.tx_vq+n.tx_qsize*16
+let slot=(n.tx_avail_idx.to[U64]()&(n.tx_qsize-1))
+let rslot:Ptr[U16]=Ptr.from_addr(tx_avail+4+slot*2)
+rslot.write_volatile(0)
+n.tx_avail_idx=n.tx_avail_idx.wrap_add(1)
+let ta_idx:Ptr[U16]=Ptr.from_addr(tx_avail+2)
+ta_idx.write_volatile(n.tx_avail_idx)
+x86.out16(n.bar0+0x10,1)
+let tu_idx:Ptr[U16]=Ptr.from_addr(n.tx_vq+n.tx_used_off+2)
+var spins=0
+while tu_idx.read_volatile()!=n.tx_avail_idx and spins<5000000{
+x86.pause()
+spins+=1
+}
+}
+}
+pub fn net_rx_poll(mut n:LiveVirtioNet,max_spins:Int)->Opt[Bytes]!ring0!unsafe{
+unsafe{
+let ru_idx:Ptr[U16]=Ptr.from_addr(n.rx_vq+n.rx_used_off+2)
+var spins=0
+while ru_idx.read_volatile()==n.rx_last_used and spins<max_spins{
+x86.pause()
+spins+=1
+}
+if ru_idx.read_volatile()==n.rx_last_used{
+return none
+}
+let slot=n.rx_last_used.to[U64]()&(n.rx_qsize-1)
+let u_elem=n.rx_vq+n.rx_used_off+4+slot*8
+let id_p:Ptr[U32]=Ptr.from_addr(u_elem)
+let len_p:Ptr[U32]=Ptr.from_addr(u_elem+4)
+let desc_id=id_p.read_volatile().to[U64]()
+let total_len=len_p.read_volatile().to[Int]()
+n.rx_last_used=n.rx_last_used.wrap_add(1)
+var out=bytebuf.new()
+if total_len>10{
+let src:Ptr[U8]=Ptr.from_addr(n.rx_bufs+desc_id*2048+10)
+var k=0
+let flen=total_len-10
+while k<flen{
+out.push(src.offset(k).read_volatile().to[Int]())
+k+=1
+}
+}
+// Re-post descriptor to RX avail ring
+let rx_avail=n.rx_vq+n.rx_qsize*16
+let aslot=n.rx_avail_idx.to[U64]()&(n.rx_qsize-1)
+let rslot:Ptr[U16]=Ptr.from_addr(rx_avail+4+aslot*2)
+rslot.write_volatile(desc_id.to[U16]())
+n.rx_avail_idx=n.rx_avail_idx.wrap_add(1)
+let ra_idx:Ptr[U16]=Ptr.from_addr(rx_avail+2)
+ra_idx.write_volatile(n.rx_avail_idx)
+x86.out16(n.bar0+0x10,0)
+some(out.finish())
+}
+}
+/// Live QEMU `-netdev user` verification:
+/// 1. ARP Request (10.0.2.15 -> 10.0.2.2) -> real SLIRP ARP Reply (`NET_ARP_OK`)
+/// 2. ICMP Echo Request (10.0.2.15 -> 10.0.2.2) -> real SLIRP ICMP Echo Reply (`NET_ICMP_PING_OK`)
+/// 3. DHCP Discover -> Offer -> Request -> Ack -> Bound `10.0.2.15` from `10.0.2.2` (`NET_DHCP_BOUND_OK`)
+pub fn run_live_net_tests(mut pm:buddy.BuddyPmm,bar0:U64)->(Bool,Bool,Bool)!ring0!unsafe{
+var vnet=match init_virtio_net(mut pm,bar0){
+ok(n)=>n
+err(_)=>return(false,false,false)
+}
+let cli_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
+let gw_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
+let zero_ip=eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0}
+let bcast_ip=eth_arp.Ipv4Addr{a:255,b:255,c:255,d:255}
+// 1. ARP Request -> Reply
+let arp_req=eth_arp.encode_arp(eth_arp.ArpPacket{oper:eth_arp.ARP_OP_REQUEST,sha:vnet.mac,spa:cli_ip,tha:eth_arp.mac_zero(),tpa:gw_ip}).unwrap()
+let arp_eth=eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:vnet.mac,ethertype:eth_arp.ETH_TYPE_ARP,payload:arp_req}).unwrap()
+net_tx(mut vnet,arp_eth)
+var arp_ok=false
+var gw_mac=eth_arp.mac_broadcast()
+var tries=0
+while not arp_ok and tries<8{
+match net_rx_poll(mut vnet,2000000){
+some(raw)=>{
+match eth_arp.decode_eth(raw){
+ok(ef)=>{
+if ef.ethertype==eth_arp.ETH_TYPE_ARP{
+match eth_arp.decode_arp(ef.payload){
+ok(ap)=>{
+if ap.oper==eth_arp.ARP_OP_REPLY and ap.spa==gw_ip{
+gw_mac=ap.sha
+arp_ok=true
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+none=>break
+}
+tries+=1
+}
+// 2. ICMP Echo Ping -> Reply from 10.0.2.2
+var icmp_ok=false
+if arp_ok{
+let icmp_req=ipv4_icmp.encode_icmp_echo(ipv4_icmp.IcmpEcho{icmp_type:ipv4_icmp.ICMP_ECHO_REQUEST,code:0,id:0x510D,seq:1,data:"siqod".to_bytes()})
+let ip_pkt=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:1,flags_frag:ipv4_icmp.FLAG_DF,ttl:64,proto:ipv4_icmp.PROTO_ICMP,src:cli_ip,dst:gw_ip,payload:icmp_req}).unwrap()
+let eth_pkt=eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:vnet.mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:ip_pkt}).unwrap()
+net_tx(mut vnet,eth_pkt)
+tries=0
+while not icmp_ok and tries<8{
+match net_rx_poll(mut vnet,2000000){
+some(raw)=>{
+match eth_arp.decode_eth(raw){
+ok(ef)=>{
+if ef.ethertype==eth_arp.ETH_TYPE_IPV4{
+match ipv4_icmp.decode_ipv4(ef.payload){
+ok(ip)=>{
+if ip.proto==ipv4_icmp.PROTO_ICMP and ip.src==gw_ip{
+match ipv4_icmp.decode_icmp_echo(ip.payload){
+ok(ic)=>{
+if ic.icmp_type==ipv4_icmp.ICMP_ECHO_REPLY and ic.id==0x510D and ic.seq==1 and ic.data=="siqod".to_bytes(){
+icmp_ok=true
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+none=>break
+}
+tries+=1
+}
+}
+// 3. DHCP 4-way Discover -> Offer -> Request -> Ack -> Bound 10.0.2.15
+var dhcp_ok=false
+var dhcp_cli=udp_dhcp.new_dhcp_client(vnet.mac,0x51C0D055)
+let disc=udp_dhcp.dhcp_start_discover(mut dhcp_cli)
+let disc_udp=udp_dhcp.encode_udp(zero_ip,bcast_ip,udp_dhcp.UdpPacket{src_port:udp_dhcp.DHCP_CLIENT_PORT,dst_port:udp_dhcp.DHCP_SERVER_PORT,payload:disc}).unwrap()
+let disc_ip=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:2,flags_frag:0,ttl:64,proto:ipv4_icmp.PROTO_UDP,src:zero_ip,dst:bcast_ip,payload:disc_udp}).unwrap()
+let disc_eth=eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:vnet.mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:disc_ip}).unwrap()
+net_tx(mut vnet,disc_eth)
+tries=0
+while not dhcp_ok and tries<12{
+match net_rx_poll(mut vnet,2000000){
+some(raw)=>{
+match eth_arp.decode_eth(raw){
+ok(ef)=>{
+if ef.ethertype==eth_arp.ETH_TYPE_IPV4{
+match ipv4_icmp.decode_ipv4(ef.payload){
+ok(ip)=>{
+if ip.proto==ipv4_icmp.PROTO_UDP{
+match udp_dhcp.decode_udp(ip.src,ip.dst,ip.payload){
+ok(up)=>{
+if up.dst_port==udp_dhcp.DHCP_CLIENT_PORT{
+match udp_dhcp.dhcp_on_packet(mut dhcp_cli,up.payload){
+ok(some(req_bytes))=>{
+let req_udp=udp_dhcp.encode_udp(zero_ip,bcast_ip,udp_dhcp.UdpPacket{src_port:udp_dhcp.DHCP_CLIENT_PORT,dst_port:udp_dhcp.DHCP_SERVER_PORT,payload:req_bytes}).unwrap()
+let req_ip=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:3,flags_frag:0,ttl:64,proto:ipv4_icmp.PROTO_UDP,src:zero_ip,dst:bcast_ip,payload:req_udp}).unwrap()
+let req_eth=eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:vnet.mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:req_ip}).unwrap()
+net_tx(mut vnet,req_eth)
+}
+ok(none)=>{
+if dhcp_cli.state==udp_dhcp.DhcpState.Bound and dhcp_cli.assigned_ip==some(cli_ip){
+dhcp_ok=true
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+none=>break
+}
+tries+=1
+}
+(arp_ok,icmp_ok,dhcp_ok)
+}
