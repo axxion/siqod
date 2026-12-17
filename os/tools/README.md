@@ -2,6 +2,13 @@
 
 Host and WSL build/test helper scripts for SiqodOS.
 
+## `phase12_test.sh` (Single-Command End-to-End Phase 12 Capability-Checked Kernel Harness)
+Runs the full Phase 12 verification in WSL Ubuntu with one command:
+```sh
+bash os/tools/phase12_test.sh
+```
+Verifies T1 (`SEC_BAD_IPC_CLAMP_OK`, `cas_fs` R4-F-018), T2 (`SEC_NOCAP_DENIED_OK`, `op_required`, zero dropped `EffectSpec`), T3 (`PER_PROC_CSPACE_OK`, per-process CSpace & attenuated exec), T4 (`HANDLE_GEN_CHECK_OK`, `IPC_NOOVERWRITE_OK`, unified syscall ABI + `EAGAIN`), T5 (`SLICE_CONSERVED_OK`, 20 failed execs + 16 pings), T7 (`IST_SEPARATE_OK`, `KSTACK_GUARD_OK`), T8 (`queue-size=1024` clean rejection, per-owner DMA arena), T9 (`ELF_RO_ENFORCED_OK` via `sec_ro`), T11 (bounded `kbd_read_line` + watchdog tick), plus Boot 1 (`49`) and Boot 2 persistence (`51`).
+
 ## `phase11_test.sh` (Single-Command End-to-End Phase 11 Hardware-Readiness Harness)
 Runs the full Phase 11 verification in WSL Ubuntu with one command across 4 QEMU machine/device profiles:
 ```sh

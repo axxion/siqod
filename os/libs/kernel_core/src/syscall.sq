@@ -50,10 +50,43 @@ DmaAlloc{pages:U64,hint_va:U64}
 IrqWait{dev_bdf:U32,timeout_ticks:U64}
 }
 pub const ERR_OK:U64=0
+pub const ERR_EAGAIN:U64=0xFFFFFFFFFFFFFFF5
 pub const ERR_EACCES:U64=0xFFFFFFFFFFFFFFF3
 pub const ERR_EFAULT:U64=0xFFFFFFFFFFFFFFF2
 pub const ERR_EINVAL:U64=0xFFFFFFFFFFFFFFEA
+pub const ERR_ENOSPC:U64=0xFFFFFFFFFFFFFFE4
 pub const ERR_ENOSYS:U64=0xFFFFFFFFFFFFFFDA
+@derive(Eq,Show)
+pub struct SyscallAbiSpec{
+pub num:U64
+pub req_kind:U64
+pub req_rights:U64
+}
+/// Single source-of-truth ABI capability requirement table for every defined syscall (T4 / R4-F-015).
+pub fn syscall_abi_spec(num:U64)->Opt[SyscallAbiSpec]{
+if num==SYS_EXIT or num==SYS_YIELD or num==SYS_SLEEP_NS{
+return some(SyscallAbiSpec{num:num,req_kind:0,req_rights:0})
+}
+if num==SYS_WRITE{
+return some(SyscallAbiSpec{num:num,req_kind:1,req_rights:2})
+}
+if num==SYS_IPC_SEND{
+return some(SyscallAbiSpec{num:num,req_kind:4,req_rights:2})
+}
+if num==SYS_IPC_RECV{
+return some(SyscallAbiSpec{num:num,req_kind:4,req_rights:1})
+}
+if num==SYS_CAP_DERIVE or num==SYS_CAP_REVOKE{
+return some(SyscallAbiSpec{num:num,req_kind:0,req_rights:16})
+}
+if num==SYS_VMO_MAP or num==SYS_VMO_UNMAP{
+return some(SyscallAbiSpec{num:num,req_kind:2,req_rights:1})
+}
+if num==SYS_PCI_READ or num==SYS_DEV_IO or num==SYS_DMA_INFO or num==SYS_DMA_ALLOC or num==SYS_IRQ_WAIT{
+return some(SyscallAbiSpec{num:num,req_kind:3,req_rights:1})
+}
+none
+}
 /// Overflow-safe `!noalloc !nopanic` user pointer range validator shared by `decode_syscall` and Ring 0 `on_syscall`.
 pub fn check_user_range_nopanic(va:U64,len:U64)->Bool!noalloc!nopanic{
 if va==0 or va>=USER_ADDR_LIMIT{
@@ -77,7 +110,10 @@ return ERR_EFAULT
 return ERR_OK
 }
 if num==SYS_IPC_SEND{
-if a0>1 or a2>MAX_IPC_INLINE or a3>MAX_IPC_CAPS{
+let cap_slot=a3&0xFFFFFFFF
+let cap_gen=a3>>32
+let cap_ok=a3==0 or(cap_slot<16 and cap_gen!=0)or a3<=MAX_IPC_CAPS
+if a0>1 or a2>MAX_IPC_INLINE or not cap_ok{
 return ERR_EINVAL
 }
 if a2>0 and not check_user_range_nopanic(a1,a2){
@@ -343,4 +379,37 @@ assert dec.is_err()
 }
 i+=1
 }
+}
+pub const IPC_PAGE_SIZE:Int=4096
+/// Clamp a kernel write into the 4 KiB IPC page at `offset` so it can NEVER overrun the page (R4-F-011).
+pub fn clamp_ipc_out(offset:Int,len:Int)->Int{
+if offset<0 or offset>=IPC_PAGE_SIZE or len<=0{
+return 0
+}
+let avail=IPC_PAGE_SIZE-offset
+if len>avail{avail}else{len}
+}
+prop"R4-F-011: clamp_ipc_out never exceeds the 4096-byte IPC page"(offset:Int,len:Int){
+let n=clamp_ipc_out(offset,len)
+assert n>=0
+if offset>=0 and offset<IPC_PAGE_SIZE{
+assert offset+n<=IPC_PAGE_SIZE
+if len>=0{
+assert n<=len
+}
+}else{
+assert n==0
+}
+}
+test"T4 R4-F-015: unified syscall_abi_spec covers every defined syscall and validates explicit handle in a3"{
+for n in[SYS_EXIT,SYS_YIELD,SYS_IPC_SEND,SYS_IPC_RECV,SYS_CAP_DERIVE,SYS_CAP_REVOKE,SYS_VMO_MAP,SYS_VMO_UNMAP,SYS_SLEEP_NS,SYS_WRITE,SYS_PCI_READ,SYS_DEV_IO,SYS_DMA_INFO,SYS_DMA_ALLOC,SYS_IRQ_WAIT]{
+assert syscall_abi_spec(n).is_some()
+}
+assert syscall_abi_spec(999).is_none()
+// Explicit slot=2, gen=5 handle in a3 is accepted; length a2=128 is payload length only
+let h:U64=(5<<32)|2
+assert validate_raw_syscall(SYS_IPC_SEND,0,0x10000,128,h)==ERR_OK
+// Stale/out-of-range slot 99 with gen=1 rejected
+let bad_h:U64=(1<<32)|99
+assert validate_raw_syscall(SYS_IPC_SEND,0,0x10000,16,bad_h)==ERR_EINVAL
 }

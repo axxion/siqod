@@ -342,3 +342,67 @@ buf[pos]=old
 i+=1
 }
 }
+@derive(Eq,Show)
+pub struct ElfPageMap{
+pub vaddr:U64
+pub pml4_i:Int
+pub pdpt_i:Int
+pub pd_i:Int
+pub pt_i:Int
+pub writable:Bool
+pub executable:Bool
+}
+/// T9 (R4-F-012, R4-F-019b): Pure ELF64 page-mapping planner.
+/// - Refuses any segment touching `pml4[0]` (protects kernel low identity mapping!).
+/// - Refuses any segment spanning outside a single 2 MiB PD window (prevents PT index wrap/aliasing).
+/// - Preserves exact `writable`/`executable` permissions from `p_flags` (so `PF_R`-only is mapped RO, never RW!).
+pub fn plan_elf_mappings(img:Elf64Image)->Res[List[ElfPageMap],Str]{
+if img.segments.is_empty(){
+return err("ELF image has no loadable segments")
+}
+let first_va=img.segments[0].vaddr&~4095
+let win_pml4=((first_va>>39)&0x1FF).to[Int]()
+let win_pdpt=((first_va>>30)&0x1FF).to[Int]()
+let win_pd=((first_va>>21)&0x1FF).to[Int]()
+if win_pml4==0{
+return err("R4-F-012: ELF segment touches pml4[0] kernel low-identity window")
+}
+var pages:List[ElfPageMap]=[]
+for seg in img.segments{
+if seg.writable and seg.executable{
+return err("W^X violation in ELF mapping plan")
+}
+let seg_start=seg.vaddr&~4095
+let seg_end=(seg.vaddr+seg.memsz+4095)&~4095
+var va=seg_start
+while va<seg_end{
+let i4=((va>>39)&0x1FF).to[Int]()
+let i3=((va>>30)&0x1FF).to[Int]()
+let i2=((va>>21)&0x1FF).to[Int]()
+let i1=((va>>12)&0x1FF).to[Int]()
+if i4==0{
+return err("R4-F-012: ELF page touches pml4[0]")
+}
+if i4!=win_pml4 or i3!=win_pdpt or i2!=win_pd{
+return err("R4-F-012: ELF segment crosses 2 MiB page-table window")
+}
+pages.push(ElfPageMap{vaddr:va,pml4_i:i4,pdpt_i:i3,pd_i:i2,pt_i:i1,writable:seg.writable,executable:seg.executable})
+va+=4096
+}
+}
+ok(pages)
+}
+test"T9 R4-F-012 & R4-F-019b: plan_elf_mappings rejects pml4[0] and cross-window ELFs and preserves PF_R read-only"{
+// 1. Low VA 0x401000 touches pml4[0] -> MUST reject!
+let low_img=parse_elf64(build_test_elf(0x401000,0x401000,PF_R|PF_X,0x402000,PF_R|PF_W)).unwrap()
+assert plan_elf_mappings(low_img).is_err()
+// 2. Second segment in next 2 MiB window (0x8000600000 vs 0x8000400000) -> MUST reject!
+let split_img=parse_elf64(build_test_elf(0x8000401000,0x8000401000,PF_R|PF_X,0x8000600000,PF_R|PF_W)).unwrap()
+assert plan_elf_mappings(split_img).is_err()
+// 3. Valid 0x8000400000 image with PF_R-only second segment -> mapped read-only (writable=false, executable=false)!
+let ro_img=parse_elf64(build_test_elf(0x8000401000,0x8000401000,PF_R|PF_X,0x8000402000,PF_R)).unwrap()
+let plan=plan_elf_mappings(ro_img).unwrap()
+assert plan.len()==2
+assert plan[0].pml4_i==1 and plan[0].executable and not plan[0].writable
+assert plan[1].pml4_i==1 and not plan[1].executable and not plan[1].writable
+}

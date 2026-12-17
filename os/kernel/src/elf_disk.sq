@@ -6,6 +6,7 @@ use arch_x86.pml4
 use mm.buddy
 use kernel_core.elf_loader
 use hw_model.virtio_pci_cap
+use hw_model.virtqueue
 pub const USER_IPC_VA:U64=0x00000080005F0000
 pub const DIR_SECTOR:U64=32
 pub const FS_SECTOR_COUNT:Int=32
@@ -175,13 +176,14 @@ x86.out8(bar0+0x12,3)
 x86.out32(bar0+0x04,0)
 x86.out16(bar0+0x0E,0)
 let qsize=x86.in16(bar0+0x0C).to[U64]()
-let used_off=(qsize*18+6+4095)&~4095
+let qlay=virtqueue.virtq_layout(qsize.to[Int](),12288)?
+let used_off=qlay.used_off.to[U64]()
 x86.out32(bar0+0x08,(dma_pa>>12).to[U32]())
 x86.out8(bar0+0x12,7)
 let hdr_pa=dma_pa+0x3000
 let dat_pa=dma_pa+0x3040
 let sts_pa=dma_pa+0x3240
-let avail_pa=dma_pa+qsize*16
+let avail_pa=dma_pa+qlay.avail_off.to[U64]()
 let used_idx_p:Ptr[U16]=Ptr.from_addr(dma_pa+used_off+2)
 if is_write{
 if wdata.len()!=512{
@@ -270,13 +272,14 @@ x86.out8(bar0+0x12,3)
 x86.out32(bar0+0x04,0)
 x86.out16(bar0+0x0E,0)
 let qsize=x86.in16(bar0+0x0C).to[U64]()
-let used_off=(qsize*18+6+4095)&~4095
+let qlay=virtqueue.virtq_layout(qsize.to[Int](),12288)?
+let used_off=qlay.used_off.to[U64]()
 x86.out32(bar0+0x08,(dma_pa>>12).to[U32]())
 x86.out8(bar0+0x12,7)
 let hdr_pa=dma_pa+0x3000
 let dat_pa=dma_pa+0x3040
 let sts_pa=dma_pa+0x3240
-let avail_pa=dma_pa+qsize*16
+let avail_pa=dma_pa+qlay.avail_off.to[U64]()
 let used_idx_p:Ptr[U16]=Ptr.from_addr(dma_pa+used_off+2)
 let h_t:Ptr[U32]=Ptr.from_addr(hdr_pa)
 let h_r:Ptr[U32]=Ptr.from_addr(hdr_pa+4)
@@ -371,6 +374,7 @@ hdr_bytes.push(raw_ptr.offset(hi).read())
 hi+=1
 }
 let img=elf_loader.parse_elf64_headers(hdr_bytes,elf_len.to[U64]())?
+let plan=elf_loader.plan_elf_mappings(img)?
 let proc_pml4=buddy.alloc(mut pm,0)?
 let proc_pdpt0=buddy.alloc(mut pm,0)?
 let proc_pd0=buddy.alloc(mut pm,0)?
@@ -400,15 +404,14 @@ pd0_ptr.offset(0).write(0)
 pdpt0_ptr.offset(0).write(proc_pd0|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE)
 pml4_ptr.offset(0).write(proc_pdpt0|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE)
 pml4_ptr.offset(pml4.pml4_idx(hhdm_va)).write(hhdm_pdpt|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE)
-let base_va=img.segments[0].vaddr
-pml4_ptr.offset(pml4.pml4_idx(base_va)).write(proc_pdpt_u|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
+pml4_ptr.offset(plan[0].pml4_i).write(proc_pdpt_u|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
 let pdpt_u:Ptr[U64]=Ptr.from_addr(proc_pdpt_u)
-pdpt_u.offset(pml4.pdpt_idx(base_va)).write(proc_pd_u|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
+pdpt_u.offset(plan[0].pdpt_i).write(proc_pd_u|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
 let pd_u:Ptr[U64]=Ptr.from_addr(proc_pd_u)
-pd_u.offset(pml4.pd_idx(base_va)).write(proc_pt_u|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
+pd_u.offset(plan[0].pd_i).write(proc_pt_u|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
 let pt_u:Ptr[U64]=Ptr.from_addr(proc_pt_u)
 for seg in img.segments{
-let perms=if seg.executable{pml4.user_rx()}else{pml4.user_rw()}
+let perms=if seg.executable{pml4.user_rx()}else if seg.writable{pml4.user_rw()}else{pml4.user_ro()}
 let first_page=seg.vaddr&~4095
 let page_off=seg.vaddr&4095
 let pages=(page_off+seg.memsz+4095)/4096
@@ -493,6 +496,13 @@ let _=buddy.free(mut pm,raw_pa)
 return err(e)
 }
 }
+let plan=match elf_loader.plan_elf_mappings(img){
+ok(pl)=>pl
+err(e)=>{
+let _=buddy.free(mut pm,raw_pa)
+return err(e)
+}
+}
 let proc_pml4=buddy.alloc(mut pm,0)?
 let proc_pdpt0=buddy.alloc(mut pm,0)?
 let proc_pd0=buddy.alloc(mut pm,0)?
@@ -522,15 +532,14 @@ pd0_ptr.offset(0).write(0)
 pdpt0_ptr.offset(0).write(proc_pd0|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE)
 pml4_ptr.offset(0).write(proc_pdpt0|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE)
 pml4_ptr.offset(pml4.pml4_idx(hhdm_va)).write(hhdm_pdpt|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE)
-let base_va=img.segments[0].vaddr
-pml4_ptr.offset(pml4.pml4_idx(base_va)).write(proc_pdpt_u|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
+pml4_ptr.offset(plan[0].pml4_i).write(proc_pdpt_u|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
 let pdpt_u:Ptr[U64]=Ptr.from_addr(proc_pdpt_u)
-pdpt_u.offset(pml4.pdpt_idx(base_va)).write(proc_pd_u|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
+pdpt_u.offset(plan[0].pdpt_i).write(proc_pd_u|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
 let pd_u:Ptr[U64]=Ptr.from_addr(proc_pd_u)
-pd_u.offset(pml4.pd_idx(base_va)).write(proc_pt_u|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
+pd_u.offset(plan[0].pd_i).write(proc_pt_u|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
 let pt_u:Ptr[U64]=Ptr.from_addr(proc_pt_u)
 for seg in img.segments{
-let perms=if seg.executable{pml4.user_rx()}else{pml4.user_rw()}
+let perms=if seg.executable{pml4.user_rx()}else if seg.writable{pml4.user_rw()}else{pml4.user_ro()}
 // F-014: Match `proc.spawn_from_elf` page-aligned range + intra-page offset copy
 let first_page=seg.vaddr&~4095
 let page_off=seg.vaddr&4095

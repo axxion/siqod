@@ -6,6 +6,7 @@
 use std.bytebuf
 use std.x86
 use mm.buddy
+use kernel_core.syscall
 use cas_fs.block_dev
 use cas_fs.cas_fs
 use cas_fs.vfs
@@ -14,6 +15,7 @@ use console_shell.line_edit
 use pkg.elf_disk
 use pkg.net_live
 pub const IPC_ERR_ENOENT:U64=0xFFFFFFFFFFFFFFFE
+pub const IPC_ERR_EAGAIN:U64=0xFFFFFFFFFFFFFFF5
 pub const IPC_ERR_EACCES:U64=0xFFFFFFFFFFFFFFF3
 pub const IPC_ERR_EINVAL:U64=0xFFFFFFFFFFFFFFEA
 pub const IPC_ERR_ENOSYS:U64=0xFFFFFFFFFFFFFFDA
@@ -51,23 +53,40 @@ i+=1
 }
 }
 }
-/// Poll PS/2 keyboard controller (ports 0x64/0x60) using `console_shell.ps2_kbd` + `line_edit`
-/// until `Enter` is received (handles QEMU monitor `sendkey` input!).
-pub fn kbd_read_line()->Str!ring0!unsafe{
+/// R4-F-011: Write at most `min(bs.len(), 4096 - offset)` bytes into the 4 KiB IPC page.
+fn write_ipc_clamped(ipc_pa:U64,offset:Int,bs:Bytes)->Int!unsafe{
+let n=syscall.clamp_ipc_out(offset,bs.len())
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(ipc_pa+offset.to[U64]())
+var i=0
+while i<n{
+p.offset(i).write_volatile(bs.byte_at(i).to[U8]())
+i+=1
+}
+}
+n
+}
+/// T11: Bounded PS/2 keyboard poll (`IF=0` safe — returns `none` -> `IPC_ERR_EAGAIN` when idle
+/// instead of spinning 800M iterations with interrupts masked).
+pub fn kbd_read_line_bounded()->Opt[Str]!ring0!unsafe{
 unsafe{
 var dec=ps2_kbd.new_ps2_decoder(ps2_kbd.ScanSet.Set1)
 var ed=line_edit.new_line_editor()
 var spins:U64=0
-while spins<800000000{
+var got_any=false
+let idle_limit:U64=1500000
+let line_limit:U64=80000000
+while spins<(if got_any{line_limit}else{idle_limit}){
 let st=x86.in8(0x64)
 if(st&1)!=0{
 let sc=x86.in8(0x60)
 // Ignore AUX/mouse bytes (bit 5 set)
 if(st&0x20)==0{
+got_any=true
 match ps2_kbd.ps2_feed(mut dec,sc){
 some(ev)=>{
 match line_edit.editor_handle_key(mut ed,ev){
-some(line)=>return line
+some(line)=>return some(line)
 none=>{}
 }
 }
@@ -79,7 +98,7 @@ x86.pause()
 }
 spins+=1
 }
-""
+none
 }
 }
 /// Mount `cas_fs` from VirtIO-blk Sectors 0..31 (or RAM-backed 16 KiB buffer when `bar0 == 0`).
@@ -150,8 +169,8 @@ b.put_text(names[i])
 i+=1
 }
 let out=b.finish()
-write_bytes_at(ipc_pa+64,out)
-return out.len().to[U64]()
+let n=write_ipc_clamped(ipc_pa,64,out)
+return n.to[U64]()
 }
 err(_)=>return IPC_ERR_EINVAL
 }
@@ -170,8 +189,7 @@ match fs_open_disk(vblk_bar0,vblk_dma){
 ok(pair)=>{
 match vfs.vfs_read(pair.0,pair.1,"/",norm){
 ok(data)=>{
-let n=if data.len()>192{192}else{data.len()}
-write_bytes_at(ipc_pa+64,data)
+let n=write_ipc_clamped(ipc_pa,64,data)
 return n.to[U64]()
 }
 err(_)=>return IPC_ERR_ENOENT
@@ -208,13 +226,16 @@ err(_)=>return IPC_ERR_EINVAL
 err(_)=>return IPC_ERR_EINVAL
 }
 }
-// 5. IPC_KBD_READ_LINE
+// 5. IPC_KBD_READ_LINE (T11: bounded poll returning EAGAIN when idle)
 if op==5{
-let line=kbd_read_line()
+match kbd_read_line_bounded(){
+some(line)=>{
 let bs=line.to_bytes()
-let n=if bs.len()>192{192}else{bs.len()}
-write_bytes_at(ipc_pa+64,bs)
+let n=write_ipc_clamped(ipc_pa,64,bs)
 return n.to[U64]()
+}
+none=>return IPC_ERR_EAGAIN
+}
 }
 // 6. IPC_NET_PING (10.0.2.2)
 if op==6{
@@ -226,8 +247,8 @@ return if net_live.net_ping_gw(mut pm,vnet_bar0){0}else{IPC_ERR_EINVAL}
 // 7. IPC_NET_IP
 if op==7{
 let s="IP_OK:10.0.2.15/24 gw=10.0.2.2".to_bytes()
-write_bytes_at(ipc_pa+64,s)
-return s.len().to[U64]()
+let n=write_ipc_clamped(ipc_pa,64,s)
+return n.to[U64]()
 }
 // 8. IPC_NET_DNS (UDP 53 -> QEMU SLIRP DNS 10.0.2.3)
 if op==8{
@@ -244,8 +265,8 @@ return IPC_ERR_EINVAL
 let payload=read_bytes_at(ipc_pa+256,l1.to[Int]())
 match net_live.net_tcp_echo_live(mut pm,vnet_bar0,l0.to[U16](),payload){
 ok(resp)=>{
-write_bytes_at(ipc_pa+64,resp)
-return resp.len().to[U64]()
+let n=write_ipc_clamped(ipc_pa,64,resp)
+return n.to[U64]()
 }
 err(_)=>return IPC_ERR_EINVAL
 }

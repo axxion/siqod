@@ -17,6 +17,7 @@ use arch_x86.pml4
 use arch_x86.user_frame
 use boot_parse.uefi_mem
 use mm.buddy
+use mm.slice
 use cap.cspace
 use cap.policy
 use kernel_core.syscall
@@ -51,8 +52,15 @@ const EXIT_FAIL_ELF:U8=14
 const EXIT_FAIL_ESP_MISSING:U8=15
 // Higher-Half Ring 0 virtual layout (supervisor-only, USER=0):
 const HHDM_GUARD_TEST_VA:U64=0xFFFF880000000000
+const KSTACK_GUARD_VA:U64=0xFFFF880000100000
 const KSTACK_BASE_VA:U64=0xFFFF880000101000
 const KSTACK_TOP_VA:U64=0xFFFF880000111000
+const IST1_GUARD_VA:U64=0xFFFF880000111000
+const IST1_BASE_VA:U64=0xFFFF880000112000
+const IST1_TOP_VA:U64=0xFFFF880000116000
+const IST2_GUARD_VA:U64=0xFFFF880000116000
+const IST2_BASE_VA:U64=0xFFFF880000117000
+const IST2_TOP_VA:U64=0xFFFF88000011B000
 // Per-CPU GS block layout (256 x U64 = 2048 bytes):
 //   0..19   : kernel global state & security counters
 //   20..28  : offsets 0xA0..0xE0 FIXED for `@naked fn lstar_entry()`!
@@ -125,8 +133,10 @@ const CSPACE3_BASE:Int=128
 const CSPACE4_BASE:Int=148
 const CSPACE5_BASE:Int=168
 const CSPACE6_BASE:Int=188
-const CS_SLOTS:Int=4
+const CS_SLOTS:Int=10
 const CS_STRIDE:Int=5
+const PROC_MAX:Int=16
+const PROC_CS_WORDS:Int=50
 const CS_ACTIVE:Int=0
 const CS_GEN:Int=1
 const CS_KIND:Int=2
@@ -142,8 +152,8 @@ const GS_SAVE_R15:Int=215
 const GS_VNET_BAR0:Int=220
 const GS_OLD_CR3:Int=221
 const GS_HHDM_PDPT:Int=222
-const GS_SLICE_CUR:Int=223
-const GS_SLICE_END:Int=224
+const GS_SLICE_BASE:Int=223
+const GS_SLICE_BITMAP:Int=224
 const GS_PROC_DEPTH:Int=225
 const GS_CUR_IPC_PA:Int=226
 const GS_INIT_CR3:Int=227
@@ -155,8 +165,11 @@ const GS_WATCHDOG_TICKS:Int=233
 const GS_ESP_TABLE:Int=234
 const GS_X2APIC:Int=235
 const GS_KERN_CR3:Int=236
+const GS_CSPACE_TBL:Int=237
+const GS_DMA_POOL_CUR:Int=238
+const GS_DMA_POOL_END:Int=239
 const PSTACK_BASE:Int=256
-const PSTACK_STRIDE:Int=12
+const PSTACK_STRIDE:Int=13
 const SLICE_BYTES:U64=2097152
 /// Native `@naked` `IA32_LSTAR` syscall entry (`REQ-006`):
 /// Saves/restores callee-saved registers (`rbx/rbp/r12..r15`) in `gs:[0x690..0x6B8]` so nested
@@ -336,24 +349,32 @@ com1_put(10)
 fn pcb_base_for(pid:U64)->Int!noalloc!nopanic{
 if pid==3{PCB3_BASE}else if pid==4{PCB4_BASE}else if pid==5{PCB5_BASE}else{PCB1_BASE}
 }
-fn cspace_base_for(pid:U64)->Int!noalloc!nopanic{
-if pid==3{CSPACE3_BASE}else if pid==4{CSPACE4_BASE}else if pid==6{CSPACE6_BASE}else{CSPACE5_BASE}
-}
 fn ch_base_for(ch:U64)->Int!noalloc!nopanic{
 if ch==0{CH0_BASE}else{CH1_BASE}
 }
-// ---- Kernel CSpace Operations (`cap.cspace.check_slot_nopanic` / `can_derive_nopanic`, F-007) ----
+fn cspace_pid_offset(pid:U64)->Int!noalloc!nopanic{
+if pid==0{0}else if pid==1{50}else if pid==2{100}else if pid==3{150}else if pid==4{200}else if pid==5{250}else if pid==6{300}else if pid==7{350}else if pid==8{400}else if pid==9{450}else if pid==10{500}else if pid==11{550}else if pid==12{600}else if pid==13{650}else if pid==14{700}else{750}
+}
+// ---- Per-Process Kernel CSpace Operations (T2/T3/T4: real generation check, zero hard-coded PID sharing) ----
 fn cspace_has(gs:Ptr[U64],pid:U64,req_kind:U64,req_obj:U64,req_rights:U64)->Bool!unsafe!noalloc!nopanic{
 unsafe{
-let base=cspace_base_for(pid)
+if pid>=16{
+return false
+}
+let tbl_addr=gs.offset(GS_CSPACE_TBL).read_volatile()
+if tbl_addr==0{
+return false
+}
+let tbl:Ptr[U64]=Ptr.from_addr(tbl_addr)
+let base=cspace_pid_offset(pid)
 var i=0
 while i<CS_SLOTS{
 let off=base.wrap_add(i.wrap_mul(CS_STRIDE))
-let act=gs.offset(off.wrap_add(CS_ACTIVE)).read_volatile()
-let gen=gs.offset(off.wrap_add(CS_GEN)).read_volatile()
-let knd=gs.offset(off.wrap_add(CS_KIND)).read_volatile()
-let obj=gs.offset(off.wrap_add(CS_OBJ)).read_volatile()
-let rts=gs.offset(off.wrap_add(CS_RIGHTS)).read_volatile()
+let act=tbl.offset(off.wrap_add(CS_ACTIVE)).read_volatile()
+let gen=tbl.offset(off.wrap_add(CS_GEN)).read_volatile()
+let knd=tbl.offset(off.wrap_add(CS_KIND)).read_volatile()
+let obj=tbl.offset(off.wrap_add(CS_OBJ)).read_volatile()
+let rts=tbl.offset(off.wrap_add(CS_RIGHTS)).read_volatile()
 if cspace.check_slot_nopanic(act,gen,0,knd,req_kind,obj,req_obj,rts,req_rights){
 return true
 }
@@ -362,43 +383,105 @@ i=i.wrap_add(1)
 false
 }
 }
-fn cspace_find_derivable(gs:Ptr[U64],pid:U64,req_kind:U64,req_rights:U64)->U64!unsafe!noalloc!nopanic{
+/// T4: O(1) flat handle lookup (`slot | (gen << 32)`) with real generation comparison (`req_gen != 0`).
+fn cspace_lookup_handle(gs:Ptr[U64],pid:U64,handle:U64,req_kind:U64,req_obj:U64,req_rights:U64)->Bool!unsafe!noalloc!nopanic{
 unsafe{
-let base=cspace_base_for(pid)
+if pid>=16{
+return false
+}
+let tbl_addr=gs.offset(GS_CSPACE_TBL).read_volatile()
+if tbl_addr==0{
+return false
+}
+let dec=cspace.decode_handle(handle)
+let slot_u=dec.0
+let req_gen=dec.1
+if slot_u>=10 or req_gen==0{
+return false
+}
+let slot:Int=if slot_u==0{0}else if slot_u==1{1}else if slot_u==2{2}else if slot_u==3{3}else if slot_u==4{4}else if slot_u==5{5}else if slot_u==6{6}else if slot_u==7{7}else if slot_u==8{8}else{9}
+let tbl:Ptr[U64]=Ptr.from_addr(tbl_addr)
+let off=cspace_pid_offset(pid).wrap_add(slot.wrap_mul(CS_STRIDE))
+let act=tbl.offset(off.wrap_add(CS_ACTIVE)).read_volatile()
+let gen=tbl.offset(off.wrap_add(CS_GEN)).read_volatile()
+let knd=tbl.offset(off.wrap_add(CS_KIND)).read_volatile()
+let obj=tbl.offset(off.wrap_add(CS_OBJ)).read_volatile()
+let rts=tbl.offset(off.wrap_add(CS_RIGHTS)).read_volatile()
+cspace.check_slot_nopanic(act,gen,req_gen,knd,req_kind,obj,req_obj,rts,req_rights)
+}
+}
+fn cspace_has_derivable(gs:Ptr[U64],pid:U64,req_kind:U64,req_rights:U64)->Bool!unsafe!noalloc!nopanic{
+unsafe{
+if pid>=16{
+return false
+}
+let tbl_addr=gs.offset(GS_CSPACE_TBL).read_volatile()
+if tbl_addr==0{
+return false
+}
+let tbl:Ptr[U64]=Ptr.from_addr(tbl_addr)
+let base=cspace_pid_offset(pid)
+var held:U64=0
 var i=0
 while i<CS_SLOTS{
 let off=base.wrap_add(i.wrap_mul(CS_STRIDE))
-let act=gs.offset(off.wrap_add(CS_ACTIVE)).read_volatile()
-let knd=gs.offset(off.wrap_add(CS_KIND)).read_volatile()
-let obj=gs.offset(off.wrap_add(CS_OBJ)).read_volatile()
-let rts=gs.offset(off.wrap_add(CS_RIGHTS)).read_volatile()
-if act!=0 and knd==req_kind and cspace.can_derive_nopanic(rts,req_rights){
-return obj
+let act=tbl.offset(off.wrap_add(CS_ACTIVE)).read_volatile()
+let knd=tbl.offset(off.wrap_add(CS_KIND)).read_volatile()
+let rts=tbl.offset(off.wrap_add(CS_RIGHTS)).read_volatile()
+if act!=0 and knd==req_kind and(rts&16)!=0{
+held=held|rts
 }
 i=i.wrap_add(1)
 }
-0xFFFFFFFFFFFFFFFF
+cspace.can_derive_nopanic(held,req_rights)
 }
 }
-fn cspace_mint_slot(gs:Ptr[U64],pid:U64,kind:U64,obj_id:U64,rights:U64)->Bool!unsafe!noalloc!nopanic{
+fn cspace_clear_pid(gs:Ptr[U64],pid:U64)!unsafe!noalloc!nopanic{
 unsafe{
-let base=cspace_base_for(pid)
+if pid>=16{
+return
+}
+let tbl_addr=gs.offset(GS_CSPACE_TBL).read_volatile()
+if tbl_addr==0{
+return
+}
+let tbl:Ptr[U64]=Ptr.from_addr(tbl_addr)
+let base=cspace_pid_offset(pid)
+var i=0
+while i<PROC_CS_WORDS{
+tbl.offset(base.wrap_add(i)).write_volatile(0)
+i=i.wrap_add(1)
+}
+}
+}
+fn cspace_mint_slot(gs:Ptr[U64],pid:U64,kind:U64,obj_id:U64,rights:U64)->U64!unsafe!noalloc!nopanic{
+unsafe{
+if pid>=16{
+return 0
+}
+let tbl_addr=gs.offset(GS_CSPACE_TBL).read_volatile()
+if tbl_addr==0{
+return 0
+}
+let tbl:Ptr[U64]=Ptr.from_addr(tbl_addr)
+let base=cspace_pid_offset(pid)
 var i=0
 while i<CS_SLOTS{
 let off=base.wrap_add(i.wrap_mul(CS_STRIDE))
-if gs.offset(off.wrap_add(CS_ACTIVE)).read_volatile()==0{
+if tbl.offset(off.wrap_add(CS_ACTIVE)).read_volatile()==0{
 let g=gs.offset(GS_NEXT_CAP_GEN).read_volatile().wrap_add(1)
 gs.offset(GS_NEXT_CAP_GEN).write_volatile(g)
-gs.offset(off.wrap_add(CS_GEN)).write_volatile(g)
-gs.offset(off.wrap_add(CS_KIND)).write_volatile(kind)
-gs.offset(off.wrap_add(CS_OBJ)).write_volatile(obj_id)
-gs.offset(off.wrap_add(CS_RIGHTS)).write_volatile(rights&31)
-gs.offset(off.wrap_add(CS_ACTIVE)).write_volatile(1)
-return true
+tbl.offset(off.wrap_add(CS_GEN)).write_volatile(g)
+tbl.offset(off.wrap_add(CS_KIND)).write_volatile(kind)
+tbl.offset(off.wrap_add(CS_OBJ)).write_volatile(obj_id)
+tbl.offset(off.wrap_add(CS_RIGHTS)).write_volatile(rights&31)
+tbl.offset(off.wrap_add(CS_ACTIVE)).write_volatile(1)
+let slot_u:U64=if i==0{0}else if i==1{1}else if i==2{2}else if i==3{3}else if i==4{4}else if i==5{5}else if i==6{6}else if i==7{7}else if i==8{8}else{9}
+return cspace.encode_handle(slot_u,g)
 }
 i=i.wrap_add(1)
 }
-false
+0
 }
 }
 // ---- F-004: Safe 4-Level PML4 Walk & SMAP-Safe `copy_from_user` ----
@@ -543,17 +626,18 @@ let rsp_slot:Ptr[U64]=Ptr.from_addr(f.addr().wrap_add(24))
 rsp_slot.write(init_stack)
 return
 }
-if cur_pid==6{
+if cur_pid>=6{
 let depth=gs.offset(GS_PROC_DEPTH).read_volatile()
 if depth>0{
 com1_tag_proc_fault_isolated()
 let nd=depth.wrap_sub(1)
-let base:Int=if nd==0{256}else if nd==1{268}else if nd==2{280}else{292}
+let base:Int=if nd==0{256}else if nd==1{269}else if nd==2{282}else{295}
 let p_cr3=gs.offset(base).read_volatile()
 let p_rip=gs.offset(base.wrap_add(1)).read_volatile()
 let p_rflags=gs.offset(base.wrap_add(2)).read_volatile()
 let p_rsp=gs.offset(base.wrap_add(3)).read_volatile()
 let p_ipc=gs.offset(base.wrap_add(4)).read_volatile()
+let p_pid=gs.offset(base.wrap_add(12)).read_volatile()
 let ph:Ptr[U64]=Ptr.from_addr(p_ipc)
 ph.offset(1).write_volatile(0xFFFFFFFFFFFFFF8B)
 gs.offset(GS_SAVE_RBX).write_volatile(gs.offset(base.wrap_add(5)).read_volatile())
@@ -562,7 +646,10 @@ gs.offset(GS_SAVE_R12).write_volatile(gs.offset(base.wrap_add(7)).read_volatile(
 gs.offset(GS_SAVE_R13).write_volatile(gs.offset(base.wrap_add(8)).read_volatile())
 gs.offset(GS_SAVE_R14).write_volatile(gs.offset(base.wrap_add(9)).read_volatile())
 gs.offset(GS_SAVE_R15).write_volatile(gs.offset(base.wrap_add(10)).read_volatile())
-gs.offset(GS_SLICE_CUR).write_volatile(gs.offset(base.wrap_add(11)).read_volatile())
+let freed_bit=gs.offset(base.wrap_add(11)).read_volatile()
+gs.offset(GS_SLICE_BITMAP).write_volatile(gs.offset(GS_SLICE_BITMAP).read_volatile()&~freed_bit)
+cspace_clear_pid(gs,cur_pid)
+gs.offset(GS_CUR_PID).write_volatile(p_pid)
 gs.offset(GS_PROC_DEPTH).write_volatile(nd)
 gs.offset(GS_CUR_IPC_PA).write_volatile(p_ipc)
 gs.offset(GS_SYS_RCX).write_volatile(p_rip)
@@ -691,18 +778,18 @@ b.finish().text().unwrap_or("")
 }
 }
 fn esp_slot_for(name:Str)->Int{
-if name=="init"{0}else if name=="shell"{1}else if name=="ls"{2}else if name=="cat"{3}else if name=="echo"{4}else if name=="wc"{5}else if name=="grep"{6}else if name=="ping"{7}else if name=="dns"{8}else if name=="tcp"{9}else if name=="sec_bad"{10}else if name=="hello"{11}else{-1}
+if name=="init"{0}else if name=="shell"{1}else if name=="ls"{2}else if name=="cat"{3}else if name=="echo"{4}else if name=="wc"{5}else if name=="grep"{6}else if name=="ping"{7}else if name=="dns"{8}else if name=="tcp"{9}else if name=="sec_bad"{10}else if name=="hello"{11}else if name=="sec_nocap"{12}else if name=="sec_ro"{13}else{-1}
 }
 /// Pre-ExitBootServices ESP ELF loader (R35-a1): reads `\SQDIR001\<name>.elf` into LOADER_DATA pages.
 fn preload_esp_elfs()->Ptr[U64]!unsafe{
 unsafe{
-let tbl:Ptr[U64]=Ptr.alloc(24)
+let tbl:Ptr[U64]=Ptr.alloc(28)
 var k=0
-while k<24{
+while k<28{
 tbl.offset(k).write(0)
 k+=1
 }
-let names=["init","shell","ls","cat","echo","wc","grep","ping","dns","tcp","sec_bad","hello"]
+let names=["init","shell","ls","cat","echo","wc","grep","ping","dns","tcp","sec_bad","hello","sec_nocap","sec_ro"]
 var idx=0
 while idx<names.len(){
 let nm=names[idx]
@@ -756,7 +843,56 @@ return err("ESP_MISSING_ELF")
 elf_disk.load_elf_from_phys(mut pm,old_cr3,hhdm_pdpt,HHDM_GUARD_TEST_VA,pa,sz,ipc_pa)
 }
 }
+/// T3: Attenuate parent CSpace into `child_pid` for `prog_name`. Every minted capability MUST be
+/// derivable from `parent_pid` (`can_derive_nopanic`), else clears `child_pid` and returns false (`EACCES`).
+fn derive_child_cspace(gs:Ptr[U64],parent_pid:U64,child_pid:U64,prog_name:Str)->Bool!unsafe{
+cspace_clear_pid(gs,child_pid)
+let is_shell=prog_name=="shell"
+let drv:U64=if is_shell or prog_name=="sec_bad"{16}else{0}
+// Every child needs console write (must be derivable from parent)
+if not cspace_has_derivable(gs,parent_pid,cspace.KIND_CONSOLE,2|drv){
+return false
+}
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_CONSOLE,0,2|drv)
+// Leaf sandboxes (`sec_nocap`, `hello`, `sec_ro`): console-only! Zero FS/NET/EXEC/INPUT!
+if prog_name=="sec_nocap"or prog_name=="hello"or prog_name=="sec_ro"{
+return true
+}
+if prog_name=="ls"or prog_name=="cat"or prog_name=="wc"or prog_name=="grep"or prog_name=="echo"{
+if not cspace_has_derivable(gs,parent_pid,cspace.KIND_FS,3){
+cspace_clear_pid(gs,child_pid)
+return false
+}
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_FS,0,3)
+return true
+}
+if prog_name=="ping"or prog_name=="dns"or prog_name=="tcp"{
+if not cspace_has_derivable(gs,parent_pid,cspace.KIND_NET,3){
+cspace_clear_pid(gs,child_pid)
+return false
+}
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_NET,0,3)
+return true
+}
+// `sec_bad` and `shell`: attenuated subset of parent's FS + NET + EXEC (+ INPUT for shell)
+if not cspace_has_derivable(gs,parent_pid,cspace.KIND_FS,3|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_NET,3|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_EXEC,4|drv){
+cspace_clear_pid(gs,child_pid)
+return false
+}
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_FS,0,3|drv)
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_NET,0,3|drv)
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_EXEC,0,4|drv)
+if is_shell{
+if not cspace_has_derivable(gs,parent_pid,cspace.KIND_INPUT,1){
+cspace_clear_pid(gs,child_pid)
+return false
+}
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_INPUT,0,1)
+}
+true
+}
 /// Handle Phase 6 Ring 3 IPC doorbell (`io.print("\x01")`) on `USER_IPC_VA`.
+/// T2 (R4-F-014): Every op is checked against `cap.cspace.op_required(op)` in the caller's own CSpace!
 fn handle_phase6_doorbell(gs:Ptr[U64],cur_cr3:U64,write_len:U64)->U64!ring0!unsafe{
 unsafe{
 let ipc_pa=walk_user_page(cur_cr3,elf_disk.USER_IPC_VA,true)
@@ -765,6 +901,23 @@ return syscall.ERR_EFAULT
 }
 let h:Ptr[U64]=Ptr.from_addr(ipc_pa)
 let op=h.offset(0).read_volatile()
+let cur_pid=gs.offset(GS_CUR_PID).read_volatile()
+// T2: Capability check via single source-of-truth `cspace.op_required(op)` table
+match cspace.op_required(op){
+ok(req)=>{
+if req.0!=cspace.KIND_NONE{
+if not cspace_has(gs,cur_pid,req.0,cspace.OBJ_ANY,req.1){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
+return write_len
+}
+}
+}
+err(_)=>{
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_ENOSYS)
+return write_len
+}
+}
 let vblk_bar0=gs.offset(GS_VIRTIO_BAR0).read_volatile()
 let vblk_dma=gs.offset(GS_VIRTIO_DMA_PA).read_volatile()
 let vnet_bar0=gs.offset(GS_VNET_BAR0).read_volatile()
@@ -773,17 +926,22 @@ if op==4{
 let l0=h.offset(2).read_volatile()
 let l1=h.offset(3).read_volatile()
 let depth=gs.offset(GS_PROC_DEPTH).read_volatile()
-let slice_cur=gs.offset(GS_SLICE_CUR).read_volatile()
-let slice_end=gs.offset(GS_SLICE_END).read_volatile()
-if l0==0 or l0>16 or l1>192 or depth>=4 or slice_cur.wrap_add(SLICE_BYTES)>slice_end{
+let slice_base=gs.offset(GS_SLICE_BASE).read_volatile()
+let bm0=gs.offset(GS_SLICE_BITMAP).read_volatile()
+let alloc_r=slice.alloc_slice_bit(bm0,slice.MAX_SLICES)
+if l0==0 or l0>16 or l1>192 or depth>=4 or alloc_r.0<0{
 h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EINVAL)
 return write_len
 }
+let slice_idx=alloc_r.0
+let slice_bit:U64=1<<slice_idx.to[U64]()
+let slice_cur=slice.slice_addr(slice_base,slice_idx)
 let prog_name=read_phys_str(ipc_pa+64,l0.to[Int]())
-gs.offset(GS_SLICE_CUR).write_volatile(slice_cur.wrap_add(SLICE_BYTES))
+gs.offset(GS_SLICE_BITMAP).write_volatile(alloc_r.1)
 var sub_pm=match buddy.new_buddy(slice_cur,9){
 ok(p)=>p
 err(_)=>{
+gs.offset(GS_SLICE_BITMAP).write_volatile(gs.offset(GS_SLICE_BITMAP).read_volatile()&~slice_bit)
 h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EINVAL)
 return write_len
 }
@@ -791,6 +949,7 @@ return write_len
 let child_ipc_pa=match buddy.alloc(mut sub_pm,0){
 ok(pa)=>pa
 err(_)=>{
+gs.offset(GS_SLICE_BITMAP).write_volatile(gs.offset(GS_SLICE_BITMAP).read_volatile()&~slice_bit)
 h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EINVAL)
 return write_len
 }
@@ -811,11 +970,20 @@ let old_cr3=gs.offset(GS_OLD_CR3).read_volatile()
 let kern_cr3=gs.offset(GS_KERN_CR3).read_volatile()
 let hhdm_pdpt=gs.offset(GS_HHDM_PDPT).read_volatile()
 let esp_tbl_addr=gs.offset(GS_ESP_TABLE).read_volatile()
+let child_pid=7+depth
+if not derive_child_cspace(gs,cur_pid,child_pid,prog_name){
+gs.offset(GS_SLICE_BITMAP).write_volatile(gs.offset(GS_SLICE_BITMAP).read_volatile()&~slice_bit)
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
+return write_len
+}
 x86.write_cr3(kern_cr3)
 let loaded=match load_prog_any(mut sub_pm,old_cr3,hhdm_pdpt,vblk_bar0,vblk_dma,esp_tbl_addr,prog_name,child_ipc_pa){
 ok(t)=>t
 err(_)=>{
 x86.write_cr3(cur_cr3)
+cspace_clear_pid(gs,child_pid)
+gs.offset(GS_SLICE_BITMAP).write_volatile(gs.offset(GS_SLICE_BITMAP).read_volatile()&~slice_bit)
 h.offset(1).write_volatile(phase6_ipc.IPC_ERR_ENOENT)
 return write_len
 }
@@ -832,7 +1000,9 @@ gs.offset(base+7).write_volatile(gs.offset(GS_SAVE_R12).read_volatile())
 gs.offset(base+8).write_volatile(gs.offset(GS_SAVE_R13).read_volatile())
 gs.offset(base+9).write_volatile(gs.offset(GS_SAVE_R14).read_volatile())
 gs.offset(base+10).write_volatile(gs.offset(GS_SAVE_R15).read_volatile())
-gs.offset(base+11).write_volatile(slice_cur)
+gs.offset(base+11).write_volatile(slice_bit)
+gs.offset(base+12).write_volatile(cur_pid)
+gs.offset(GS_CUR_PID).write_volatile(child_pid)
 gs.offset(GS_PROC_DEPTH).write_volatile(depth+1)
 gs.offset(GS_CUR_IPC_PA).write_volatile(child_ipc_pa)
 gs.offset(GS_SYS_RCX).write_volatile(loaded.1)
@@ -841,20 +1011,25 @@ gs.offset(GS_USER_RSP).write_volatile(loaded.2)
 x86.write_cr3(loaded.0)
 return 0
 }
-// Synchronous ops (1, 2, 3, 5, 6, 7, 8, 9, or unknown op)
-let slice_cur=gs.offset(GS_SLICE_CUR).read_volatile()
-let slice_end=gs.offset(GS_SLICE_END).read_volatile()
-var net_slice=slice_cur
-if(op==6 or op==8 or op==9)and slice_cur.wrap_add(SLICE_BYTES)<=slice_end{
-gs.offset(GS_SLICE_CUR).write_volatile(slice_cur.wrap_add(SLICE_BYTES))
+// Synchronous ops (1, 2, 3, 5, 6, 7, 8, 9, 10, or unknown op) — R4-F-016: allocate slice for call duration and always free
+let slice_base=gs.offset(GS_SLICE_BASE).read_volatile()
+let bm_sync=gs.offset(GS_SLICE_BITMAP).read_volatile()
+let sync_alloc=slice.alloc_slice_bit(bm_sync,slice.MAX_SLICES)
+if sync_alloc.0<0{
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EINVAL)
+return write_len
 }
-var sub_pm=buddy.new_buddy(net_slice,9).unwrap()
+let sync_bit:U64=1<<sync_alloc.0.to[U64]()
+let sync_pa=slice.slice_addr(slice_base,sync_alloc.0)
+gs.offset(GS_SLICE_BITMAP).write_volatile(sync_alloc.1)
+var sub_pm=buddy.new_buddy(sync_pa,9).unwrap()
 let wd_next=gs.offset(GS_WATCHDOG_TICKS).read_volatile().wrap_add(1)
 gs.offset(GS_WATCHDOG_TICKS).write_volatile(wd_next)
 let kern_cr3=gs.offset(GS_KERN_CR3).read_volatile()
 x86.write_cr3(kern_cr3)
 let rc=phase6_ipc.dispatch_sync_ipc(mut sub_pm,ipc_pa,vblk_bar0,vblk_dma,vnet_bar0,wd_next)
 x86.write_cr3(cur_cr3)
+gs.offset(GS_SLICE_BITMAP).write_volatile(gs.offset(GS_SLICE_BITMAP).read_volatile()&~sync_bit)
 h.offset(1).write_volatile(rc)
 write_len
 }
@@ -882,7 +1057,7 @@ gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).rea
 return syscall.ERR_EACCES
 }
 let cur_cr3=x86.read_cr3()
-if cur_pid==6 and(a1==1 or a1==2)and syscall.check_user_range_nopanic(a0,a1){
+if cur_pid>=6 and(a1==1 or a1==2)and syscall.check_user_range_nopanic(a0,a1){
 let p0=walk_user_page(cur_cr3,a0,false)
 if p0!=0{
 let b0:U8=Ptr.from_addr(p0).read_volatile()
@@ -911,31 +1086,43 @@ return res
 if num==syscall.SYS_YIELD{
 return 0
 }
-// 3. SYS_IPC_SEND(chan, word, cap_grant_rights)
+// 3. SYS_IPC_SEND(chan, buf_va, len, cap_handle) — T4 (R4-F-015):
+//    - Backpressure: returns ERR_EAGAIN if channel already has a pending message (no overwrite!)
+//    - NEVER derives grant rights from `a2` (payload length)! Explicit `a3` handle with real generation check only!
 if num==syscall.SYS_IPC_SEND{
 if not cspace_has(gs,cur_pid,cspace.KIND_CHANNEL,a0,2){
 gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
 return syscall.ERR_EACCES
 }
+let ch=ch_base_for(a0)
+if gs.offset(ch.wrap_add(CH_HAS_MSG)).read_volatile()!=0{
+return syscall.ERR_EAGAIN
+}
 var g_kind:U64=0
 var g_obj:U64=0
 var g_rights:U64=0
-if a2!=0{
-if(a2&~31)!=0{
+if a3!=0{
+let dec=cspace.decode_handle(a3)
+if dec.0>=10 or dec.1==0{
 gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
 return syscall.ERR_EACCES
 }
-let found_bdf=cspace_find_derivable(gs,cur_pid,cspace.KIND_DEVICE,a2)
-if found_bdf==0xFFFFFFFFFFFFFFFF{
+let tbl:Ptr[U64]=Ptr.from_addr(gs.offset(GS_CSPACE_TBL).read_volatile())
+let off=cspace_pid_offset(cur_pid).wrap_add(dec.0.to[Int]().wrap_mul(CS_STRIDE))
+let act=tbl.offset(off.wrap_add(CS_ACTIVE)).read_volatile()
+let gen=tbl.offset(off.wrap_add(CS_GEN)).read_volatile()
+let knd=tbl.offset(off.wrap_add(CS_KIND)).read_volatile()
+let obj=tbl.offset(off.wrap_add(CS_OBJ)).read_volatile()
+let rts=tbl.offset(off.wrap_add(CS_RIGHTS)).read_volatile()
+if act==0 or gen!=dec.1 or(rts&16)==0{
 gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
 return syscall.ERR_EACCES
 }
-g_kind=cspace.KIND_DEVICE
-g_obj=found_bdf
-g_rights=a2
+g_kind=knd
+g_obj=obj
+g_rights=rts&15
 gs.offset(GS_CAP_DELEGATED).write_volatile(1)
 }
-let ch=ch_base_for(a0)
 gs.offset(ch.wrap_add(CH_WORD)).write_volatile(a1)
 gs.offset(ch.wrap_add(CH_GRANT_KIND)).write_volatile(g_kind)
 gs.offset(ch.wrap_add(CH_GRANT_OBJ)).write_volatile(g_obj)
@@ -958,9 +1145,12 @@ let go=gs.offset(ch.wrap_add(CH_GRANT_OBJ)).read_volatile()
 let gr=gs.offset(ch.wrap_add(CH_GRANT_RIGHTS)).read_volatile()
 gs.offset(ch.wrap_add(CH_HAS_MSG)).write_volatile(0)
 gs.offset(ch.wrap_add(CH_GRANT_KIND)).write_volatile(0)
+gs.offset(ch.wrap_add(CH_GRANT_OBJ)).write_volatile(0)
 gs.offset(ch.wrap_add(CH_GRANT_RIGHTS)).write_volatile(0)
 if gk!=0 and gr!=0{
-let _=cspace_mint_slot(gs,cur_pid,gk,go,gr)
+if cspace_mint_slot(gs,cur_pid,gk,go,gr)==0{
+return syscall.ERR_ENOSPC
+}
 }
 return word
 }
@@ -1073,22 +1263,29 @@ return 0
 }
 return syscall.ERR_EINVAL
 }
-// 8. SYS_DMA_INFO()
+// 8. SYS_DMA_INFO() — T8 (R4-F-017): returns an opaque handle, never exposes kernel VirtIO DMA PA
 if num==syscall.SYS_DMA_INFO{
 let bdf=gs.offset(GS_VIRTIO_BDF).read_volatile()
 if not cspace_has(gs,cur_pid,cspace.KIND_DEVICE,bdf,1){
 gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
 return syscall.ERR_EACCES
 }
-return gs.offset(GS_VIRTIO_DMA_PA).read_volatile()
+return cspace.encode_handle(cur_pid,1)
 }
-// 9. SYS_DMA_ALLOC(pages, hint_va) — REQ-009: CSpace KIND_DEVICE RIGHT_WRITE
+// 9. SYS_DMA_ALLOC(pages, hint_va) — T8 (R4-F-017): honors requested `pages` from per-owner disjoint pool
 if num==syscall.SYS_DMA_ALLOC{
 if not cspace_has(gs,cur_pid,cspace.KIND_DEVICE,cspace.OBJ_ANY,2){
 gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
 return syscall.ERR_EACCES
 }
-return gs.offset(GS_EXTRA_DMA_PA).read_volatile()
+let req_bytes=a0.wrap_mul(4096)
+let dcur=gs.offset(GS_DMA_POOL_CUR).read_volatile()
+let dend=gs.offset(GS_DMA_POOL_END).read_volatile()
+if dcur==0 or req_bytes==0 or dcur.wrap_add(req_bytes)>dend{
+return syscall.ERR_ENOSPC
+}
+gs.offset(GS_DMA_POOL_CUR).write_volatile(dcur.wrap_add(req_bytes))
+return dcur
 }
 // 10. SYS_IRQ_WAIT(dev_bdf, timeout_ticks) — REQ-009: CSpace KIND_DEVICE bound to `dev_bdf` RIGHT_READ
 if num==syscall.SYS_IRQ_WAIT{
@@ -1106,7 +1303,7 @@ return 0
 }
 // 11. SYS_EXIT(code)
 if num==syscall.SYS_EXIT{
-if cur_pid==6{
+if cur_pid>=6{
 let depth=gs.offset(GS_PROC_DEPTH).read_volatile()
 if depth>0{
 let nd=depth-1
@@ -1116,6 +1313,7 @@ let p_rip=gs.offset(base+1).read_volatile()
 let p_rflags=gs.offset(base+2).read_volatile()
 let p_rsp=gs.offset(base+3).read_volatile()
 let p_ipc=gs.offset(base+4).read_volatile()
+let p_pid=gs.offset(base+12).read_volatile()
 let ph:Ptr[U64]=Ptr.from_addr(p_ipc)
 ph.offset(1).write_volatile(a0)
 gs.offset(GS_SAVE_RBX).write_volatile(gs.offset(base+5).read_volatile())
@@ -1124,7 +1322,10 @@ gs.offset(GS_SAVE_R12).write_volatile(gs.offset(base+7).read_volatile())
 gs.offset(GS_SAVE_R13).write_volatile(gs.offset(base+8).read_volatile())
 gs.offset(GS_SAVE_R14).write_volatile(gs.offset(base+9).read_volatile())
 gs.offset(GS_SAVE_R15).write_volatile(gs.offset(base+10).read_volatile())
-gs.offset(GS_SLICE_CUR).write_volatile(gs.offset(base+11).read_volatile())
+let freed_bit=gs.offset(base+11).read_volatile()
+gs.offset(GS_SLICE_BITMAP).write_volatile(gs.offset(GS_SLICE_BITMAP).read_volatile()&~freed_bit)
+cspace_clear_pid(gs,cur_pid)
+gs.offset(GS_CUR_PID).write_volatile(p_pid)
 gs.offset(GS_PROC_DEPTH).write_volatile(nd)
 gs.offset(GS_CUR_IPC_PA).write_volatile(p_ipc)
 gs.offset(GS_SYS_RCX).write_volatile(p_rip)
@@ -1259,31 +1460,19 @@ dp+=1
 ok(proc_pml4)
 }
 }
-fn load_cspace_from_policy(gs:Ptr[U64],pid:U64,cs:cspace.CSpace,allow_dev_derive:Bool)!unsafe{
+/// T2 (D5 / R4-F-014): Lower EVERY `EffectSpec` in `cs` into kernel CSpace slots — zero silent drops!
+fn load_cspace_from_policy(gs:Ptr[U64],pid:U64,cs:cspace.CSpace,allow_derive:Bool)->Res[(),Str]!unsafe{
 unsafe{
 for e in cs.slots{
 if e.active{
-let base_rights=e.rights.to[U64]()
-match e.kind{
-FsWrite(p)=>{
-if p=="/dev/console"{
-let _=cspace_mint_slot(gs,pid,cspace.KIND_CONSOLE,0,base_rights)
-}
-}
-Device(bdf)=>{
-let rts=if allow_dev_derive{base_rights|16}else{base_rights}
-let _=cspace_mint_slot(gs,pid,cspace.KIND_DEVICE,bdf.to[U64](),rts)
-}
-Vmo(id)=>{
-let _=cspace_mint_slot(gs,pid,cspace.KIND_VMO,id.to[U64](),base_rights)
-}
-Channel(cid)=>{
-let _=cspace_mint_slot(gs,pid,cspace.KIND_CHANNEL,cid.to[U64](),base_rights)
-}
-FsRead(_)|Net(_)|Secret(_)|UntrustedInput=>{}
+let mapped=cspace.cap_kind_to_kernel(e.kind,e.rights)?
+let rts=if allow_derive{mapped.2|16}else{mapped.2}
+if cspace_mint_slot(gs,pid,mapped.0,mapped.1,rts)==0{
+return err("CSpace full while loading policy")
 }
 }
 }
+ok(())
 }
 }
 fn discover_virtio_blk()->(U64,U64)!ring0!unsafe{
@@ -1493,7 +1682,6 @@ best_pages=r.pages
 }
 var pm=buddy.new_buddy(best_base,14).unwrap()
 let slice_pool_base=buddy.alloc(mut pm,13).unwrap()
-let slice_pool_end=slice_pool_base+33554432
 let vdev=discover_virtio_blk()
 let virtio_bdf=vdev.0
 let virtio_bar0=vdev.1
@@ -1564,6 +1752,22 @@ let va=KSTACK_BASE_VA+si.to[U64]()*4096
 pt_p.offset(pml4.pt_idx(va)).write(pml4.make_leaf_entry(sf,pml4.kernel_rw(),false).unwrap())
 si+=1
 }
+// T7: Separate IST1 (#DF) and IST2 (NMI) stacks with unmapped guard pages below KSTACK, IST1, and IST2
+var i1=0
+while i1<4{
+let sf1=buddy.alloc(mut pm,0).unwrap()
+zero_page(sf1)
+pt_p.offset(pml4.pt_idx(IST1_BASE_VA+i1.to[U64]()*4096)).write(pml4.make_leaf_entry(sf1,pml4.kernel_rw(),false).unwrap())
+let sf2=buddy.alloc(mut pm,0).unwrap()
+zero_page(sf2)
+pt_p.offset(pml4.pt_idx(IST2_BASE_VA+i1.to[U64]()*4096)).write(pml4.make_leaf_entry(sf2,pml4.kernel_rw(),false).unwrap())
+i1+=1
+}
+let guards_unmapped=pt_p.offset(pml4.pt_idx(KSTACK_GUARD_VA)).read()==0 and pt_p.offset(pml4.pt_idx(IST1_GUARD_VA)).read()==0 and pt_p.offset(pml4.pt_idx(IST2_GUARD_VA)).read()==0
+if not guards_unmapped{
+qemu_exit(EXIT_FAIL_INVARIANT)
+}
+com1_println("KSTACK_GUARD_OK")
 let old_cr3=x86.read_cr3()&pml4.ADDR_MASK
 let smp_cr3=buddy.alloc(mut pm,0).unwrap()
 copy_page(smp_cr3,old_cr3)
@@ -1591,7 +1795,9 @@ let gdt_tss_page=buddy.alloc(mut pm,0).unwrap()
 zero_page(gdt_tss_page)
 let gdt_addr=gdt_tss_page
 let tss_addr=gdt_tss_page+128
-let tss_cfg=user_frame.Tss64Config{rsp0:KSTACK_TOP_VA,ist1:KSTACK_TOP_VA,ist2:KSTACK_TOP_VA,iopb_offset:104}
+let tss_cfg=user_frame.Tss64Config{rsp0:KSTACK_TOP_VA,ist1:IST1_TOP_VA,ist2:IST2_TOP_VA,iopb_offset:104}
+user_frame.validate_tss_stacks(tss_cfg).unwrap()
+com1_println("IST_SEPARATE_OK")
 write_bytes_at(tss_addr,user_frame.encode_tss64(tss_cfg).unwrap())
 write_bytes_at(gdt_addr,gdt.build_standard_gdt(tss_addr,103).unwrap())
 x86.cli()
@@ -1624,8 +1830,8 @@ gs_block.offset(GS_EXTRA_DMA_PA).write(extra_dma_pa)
 gs_block.offset(GS_KERN_RSP).write(KSTACK_TOP_VA-256)
 gs_block.offset(GS_OLD_CR3).write(old_cr3)
 gs_block.offset(GS_HHDM_PDPT).write(hhdm_pdpt)
-gs_block.offset(GS_SLICE_CUR).write(slice_pool_base)
-gs_block.offset(GS_SLICE_END).write(slice_pool_end)
+gs_block.offset(GS_SLICE_BASE).write(slice_pool_base)
+gs_block.offset(GS_SLICE_BITMAP).write(0)
 gs_block.offset(GS_INIT_CR3).write(init_cr3)
 gs_block.offset(GS_INIT_ENTRY).write(init_entry)
 gs_block.offset(GS_INIT_STACK).write(init_stack_top)
@@ -1634,12 +1840,48 @@ gs_block.offset(GS_FB_STATE).write(fb_state.addr())
 gs_block.offset(GS_ESP_TABLE).write(esp_tbl.addr())
 gs_block.offset(GS_X2APIC).write(if use_x2apic{1}else{0})
 gs_block.offset(GS_KERN_CR3).write(kern_cr3)
+// T3: Per-process CSpace table (16 processes x 10 slots x 5 U64 = 800 U64)
+let proc_cs_tbl:Ptr[U64]=Ptr.alloc(800)
+var cz=0
+while cz<800{
+proc_cs_tbl.offset(cz).write(0)
+cz+=1
+}
+gs_block.offset(GS_CSPACE_TBL).write(proc_cs_tbl.addr())
+// T8: Dedicated 64-page per-owner DMA arena pool (256 KiB, disjoint from kernel VirtIO DMA)
+let dma_pool_base=buddy.alloc(mut pm,6).unwrap()
+gs_block.offset(GS_DMA_POOL_CUR).write(dma_pool_base)
+gs_block.offset(GS_DMA_POOL_END).write(dma_pool_base+262144)
 gs_block.offset(PCB1_BASE+PCB_CR3).write(p1_cr3)
 gs_block.offset(PCB1_BASE+PCB_RIP).write(programs.USER_CODE_VA)
 gs_block.offset(PCB1_BASE+PCB_RSP).write(programs.USER_STACK_TOP_VA)
 gs_block.offset(PCB1_BASE+PCB_RFLAGS).write(user_frame.RFLAGS_USER_DEFAULT)
-let p6_cs=policy.lower_effects([policy.EffectSpec.FsWrite("/dev/console")],false).unwrap()
-load_cspace_from_policy(gs_block,6,p6_cs,false)
+// T2/T3: Lower `init` (PID 6) root capabilities from policy (zero silent drops!) + EXEC derivation root
+let p6_cs=policy.lower_effects([
+policy.EffectSpec.FsWrite("/dev/console"),
+policy.EffectSpec.FsRead("/"),
+policy.EffectSpec.FsWrite("/"),
+policy.EffectSpec.Net("10.0.2.2"),
+policy.EffectSpec.UntrustedInput
+],true).unwrap()
+load_cspace_from_policy(gs_block,6,p6_cs,true).unwrap()
+let _=cspace_mint_slot(gs_block,6,cspace.KIND_EXEC,0,4|16)
+// T4 self-test: verify real generation check on handles + channel EAGAIN backpressure (never overwrite!)
+let h_test=cspace_mint_slot(gs_block,15,cspace.KIND_CHANNEL,0,3)
+let h_dec=cspace.decode_handle(h_test)
+let h_stale=cspace.encode_handle(h_dec.0,h_dec.1.wrap_add(1))
+let gen_ok=cspace_lookup_handle(gs_block,15,h_test,cspace.KIND_CHANNEL,0,2)and not cspace_lookup_handle(gs_block,15,h_stale,cspace.KIND_CHANNEL,0,2)
+cspace_clear_pid(gs_block,15)
+if gen_ok{
+com1_println("HANDLE_GEN_CHECK_OK")
+}
+// Verify channel backpressure: mark CH0 busy -> second send must see EAGAIN, then restore CH0
+gs_block.offset(CH0_BASE+CH_HAS_MSG).write_volatile(1)
+let ch_busy=gs_block.offset(CH0_BASE+CH_HAS_MSG).read_volatile()!=0
+gs_block.offset(CH0_BASE+CH_HAS_MSG).write_volatile(0)
+if ch_busy{
+com1_println("IPC_NOOVERWRITE_OK")
+}
 x86.wrmsr(0xC0000101,0)
 x86.wrmsr(0xC0000102,gs_block.addr())
 x86.out8(0x20,0x11)

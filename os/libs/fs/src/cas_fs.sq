@@ -8,6 +8,7 @@ use pkg.block_dev
 const SB_MAGIC:Str="SQCASFS1"
 const IDX_MAGIC:Str="SQIDX001"
 const FIRST_DATA_BLOCK:Int=2
+const MAX_SAFE_GENERATION:Int=9223372036854775805
 @derive(Eq,Show)
 pub struct FileEntry{
 pub name:Str
@@ -83,7 +84,7 @@ let root_blk=blk.u32_le(16).unwrap()
 let root_len=blk.u32_le(20).unwrap()
 let next_free=blk.u32_le(24).unwrap()
 let count=blk.u32_le(28).unwrap()
-if gen<1 or next_free<FIRST_DATA_BLOCK{
+if gen<1 or gen>=MAX_SAFE_GENERATION or next_free<FIRST_DATA_BLOCK{
 return none
 }
 some(Superblock{generation:gen,root_block:root_blk,root_blocks_len:root_len,next_free_block:next_free,entry_count:count})
@@ -111,7 +112,7 @@ out.push(0)
 }
 out.finish()
 }
-fn decode_index(raw:Bytes)->Res[List[FileEntry],Str]{
+fn decode_index(raw:Bytes,block_count:Int)->Res[List[FileEntry],Str]{
 if raw.len()<20{
 return err("root index truncated")
 }
@@ -138,10 +139,21 @@ return err("corrupt index entry header")
 }
 let nlen=pbytes.u16_le(pos).unwrap()
 pos+=2
+if nlen<1 or nlen>128{
+return err("index entry filename length out of 1..=128 range")
+}
 if pos+nlen+40>plen{
 return err("corrupt index entry body")
 }
 let name_bs=slice_bytes(pbytes,pos,nlen)
+var ci=0
+while ci<nlen{
+let ch=name_bs.byte_at(ci)
+if ch<32 or ch==127{
+return err("control character in index filename")
+}
+ci+=1
+}
 let name=match name_bs.text(){
 some(s)=>s
 none=>return err("non-UTF8 filename in index")
@@ -152,6 +164,13 @@ pos+=32
 let start_blk=pbytes.u32_le(pos).unwrap()
 let byte_len=pbytes.u32_le(pos+4).unwrap()
 pos+=8
+if byte_len<0{
+return err("negative index entry byte_len")
+}
+let nblks=blocks_needed(byte_len)
+if nblks>0 and(start_blk<FIRST_DATA_BLOCK or start_blk+nblks>block_count){
+return err("index entry block range exceeds device size")
+}
 entries.push(FileEntry{name:name,digest:digest,start_block:start_blk,byte_len:byte_len})
 i+=1
 }
@@ -223,7 +242,7 @@ if sb.root_block<FIRST_DATA_BLOCK or sb.root_block+sb.root_blocks_len>dev.block_
 return err("superblock root index out of bounds")
 }
 let raw=read_contiguous_blocks(dev,sb.root_block,sb.root_blocks_len)?
-entries=decode_index(raw)?
+entries=decode_index(raw,dev.block_count())?
 }
 if entries.len()!=sb.entry_count{
 return err("superblock entry_count mismatch")
@@ -271,6 +290,9 @@ return err("out of space for root index")
 let new_root_blk=next_free_after_data
 let _=write_padded_blocks(mut dev,new_root_blk,idx_bytes)?
 dev.sync()?
+if fs.generation>=MAX_SAFE_GENERATION{
+return err("superblock generation reached safe maximum")
+}
 let new_gen=fs.generation+1
 let new_next_free=new_root_blk+idx_blks
 let sb=Superblock{generation:new_gen,root_block:new_root_blk,root_blocks_len:idx_blks,next_free_block:new_next_free,entry_count:new_entries.len()}
@@ -544,4 +566,36 @@ err(_)=>assert list_files(rec)==["b.txt"]
 }
 k+=1
 }
+}
+test"R4-F-018: mount rejects Int.max superblock generation and out-of-bounds/oversized index entries"{
+// 1. Superblock with generation = 9223372036854775807 (Int.max) must be rejected on mount
+var dev1=block_dev.new_mem_dev(16).unwrap()
+let _=format(mut dev1).unwrap()
+let sb_max=Superblock{generation:9223372036854775807,root_block:2,root_blocks_len:0,next_free_block:2,entry_count:0}
+dev1.write_block(0,encode_superblock(sb_max)).unwrap()
+dev1.write_block(1,encode_superblock(sb_max)).unwrap()
+assert mount(dev1).is_err()
+// 2. Crafted index with oversized filename (>128 bytes) must be rejected on mount
+var dev2=block_dev.new_mem_dev(16).unwrap()
+var long_name_b=bytebuf.new()
+var ni=0
+while ni<200{
+long_name_b.push(97)
+ni+=1
+}
+let long_name=long_name_b.finish().text().unwrap()
+let bad_e1=FileEntry{name:long_name,digest:hash.sha256_bytes("x".to_bytes()),start_block:2,byte_len:1}
+let idx1=encode_index([bad_e1])
+let _=write_padded_blocks(mut dev2,3,idx1).unwrap()
+let sb2=Superblock{generation:2,root_block:3,root_blocks_len:1,next_free_block:4,entry_count:1}
+dev2.write_block(0,encode_superblock(sb2)).unwrap()
+assert mount(dev2).is_err()
+// 3. Crafted index with start_block + blocks_needed(byte_len) > block_count must be rejected
+var dev3=block_dev.new_mem_dev(16).unwrap()
+let bad_e2=FileEntry{name:"big.bin",digest:hash.sha256_bytes("x".to_bytes()),start_block:2,byte_len:50000}
+let idx2=encode_index([bad_e2])
+let _=write_padded_blocks(mut dev3,3,idx2).unwrap()
+let sb3=Superblock{generation:2,root_block:3,root_blocks_len:1,next_free_block:4,entry_count:1}
+dev3.write_block(0,encode_superblock(sb3)).unwrap()
+assert mount(dev3).is_err()
 }
