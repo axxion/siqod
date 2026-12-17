@@ -189,10 +189,12 @@ fn fn_item(mut self,name:Str,span:ast.Span,item:Int){
 let origin=self.cx.items[item].origin
 let raw=self.raw_item(item)
 if self.inferred.contains(name){
+// What the blocks around the call replace discharges what the function performs (F-002 of the third review); a raw function is not answered by them.
+let key=self.call_key(name,raw)
 if self.handled.contains("async"){
-self.body.quiet.push((name,span))
+self.body.quiet.push((key,span))
 }else{
-self.body.calls.push((name,span))
+self.body.calls.push((key,span))
 }
 }else{
 match self.cx.fns.get(name){
@@ -220,6 +222,18 @@ self.perform(e,span)
 none=>{}
 }
 }
+}
+// The key under which a call of the inferred function `name` is recorded: the function and, after a `|`, the effects of the enclosing `with` blocks that the call may leave to them
+// (`eff_of`). A raw function is answered by none of them.
+fn call_key(self,name:Str,raw:Bool)->Str{
+if raw{
+return name
+}
+let mask=self.handled.filter(|h|h!="async")
+if mask.is_empty(){
+return name
+}
+"{name}|{mask.join(",")}"
 }
 // Whether the function `item` reaches the system without the library module that the replacement of its effect (`with fs = ..`) stands in: a primitive the library marks `pub` with
 // an effect of its own (`net.sys_file` reads any file as the compiler does: `fs.read_text` is the call that the memory file system answers), and the calls of the Steam library
@@ -1384,10 +1398,11 @@ sig=some(m)
 // A private method of the program: its effects are inferred and charged to the caller.
 let key=member_key(self.cx.impls[i].item,t.name)
 if self.inferred.contains(key){
+let ckey=self.call_key(key,method_raw)
 if self.handled.contains("async"){
-self.body.quiet.push((key,e.span))
+self.body.quiet.push((ckey,e.span))
 }else{
-self.body.calls.push((key,e.span))
+self.body.calls.push((ckey,e.span))
 }
 }
 // The closure of `Shared.read`/`update` runs under the value's lock: it must not wait.
@@ -1688,6 +1703,15 @@ w.ret_los=los
 w.block(b)
 (w.body,w.found)
 }
+// The effects a recorded call adds to its caller: what the function performs, less what the `with` blocks around the call replace (`call_key`).
+fn eff_of(effects:Map[Str,List[Str]],key:Str)->List[Str]{
+let parts=key.split("|")
+if parts.len()<2{
+return effects.get(key).unwrap_or([])
+}
+let hidden=parts[1].split(",")
+effects.get(parts[0]).unwrap_or([]).filter(|x|not hidden.contains(x))
+}
 fn show_eff(e:Str)->Str{
 if e.starts_with("the effects"){e}else{"`!{e}`"}
 }
@@ -1696,7 +1720,7 @@ if not b.sites.is_empty(){
 return some(b.sites[0])
 }
 if not b.calls.is_empty(){
-return some(("the effects of `{b.calls[0].0}`",b.calls[0].1))
+return some(("the effects of `{b.calls[0].0.split("|")[0]}`",b.calls[0].1))
 }
 none
 }
@@ -1746,17 +1770,17 @@ pub chain:List[Str]
 // The functions from the one with the inferred key `key` down to the one whose own body performs `eff`.
 fn chain_of(fns:List[FnInfo],effects:Map[Str,List[Str]],key:Str,eff:Str,depth:Int)->List[Str]{
 for f in fns{
-if f.key==key and key!=""{
+if f.key==key.split("|")[0]and key!=""{
 if depth>12 or f.body.sites.any(|x|x.0==eff)or f.performs.any(|x|x.0==eff){
 return [f.decl.name.name]
 }
 for c in f.body.calls{
-if effects.get(c.0).unwrap_or([]).contains(eff){
+if eff_of(effects,c.0).contains(eff){
 return [f.decl.name.name]+chain_of(fns,effects,c.0,eff,depth+1)
 }
 }
 for c in f.body.quiet{
-if eff!="async"and effects.get(c.0).unwrap_or([]).contains(eff){
+if eff!="async"and eff_of(effects,c.0).contains(eff){
 return [f.decl.name.name]+chain_of(fns,effects,c.0,eff,depth+1)
 }
 }
@@ -1768,7 +1792,7 @@ return [f.decl.name.name]
 // Where the function with the inferred key `key`, or one it calls, performs `eff` itself (the end of the chain).
 fn leaf_span(fns:List[FnInfo],effects:Map[Str,List[Str]],key:Str,eff:Str,depth:Int)->Opt[ast.Span]{
 for f in fns{
-if f.key==key and key!=""{
+if f.key==key.split("|")[0]and key!=""{
 if depth>12{
 return none
 }
@@ -1783,12 +1807,12 @@ return some(pe.1)
 }
 }
 for c in f.body.calls{
-if effects.get(c.0).unwrap_or([]).contains(eff){
+if eff_of(effects,c.0).contains(eff){
 return leaf_span(fns,effects,c.0,eff,depth+1)
 }
 }
 for c in f.body.quiet{
-if eff!="async"and effects.get(c.0).unwrap_or([]).contains(eff){
+if eff!="async"and eff_of(effects,c.0).contains(eff){
 return leaf_span(fns,effects,c.0,eff,depth+1)
 }
 }
@@ -1811,7 +1835,7 @@ out.push(Why{effect:pe.0,lo:pe.1.lo,hi:pe.1.hi,chain:[top]})
 }
 }
 for c in b.calls{
-for x in effects.get(c.0).unwrap_or([]){
+for x in eff_of(effects,c.0){
 if not out.any(|w|w.effect==x){
 let at=leaf_span(fns,effects,c.0,x,0).unwrap_or(c.1)
 out.push(Why{effect:x,lo:at.lo,hi:at.hi,chain:[top]+chain_of(fns,effects,c.0,x,0)})
@@ -1819,7 +1843,7 @@ out.push(Why{effect:x,lo:at.lo,hi:at.hi,chain:[top]+chain_of(fns,effects,c.0,x,0
 }
 }
 for c in b.quiet{
-for x in effects.get(c.0).unwrap_or([]){
+for x in eff_of(effects,c.0){
 if x!="async"and not out.any(|w|w.effect==x){
 let at=leaf_span(fns,effects,c.0,x,0).unwrap_or(c.1)
 out.push(Why{effect:x,lo:at.lo,hi:at.hi,chain:[top]+chain_of(fns,effects,c.0,x,0)})
@@ -2018,12 +2042,12 @@ for pe in f.performs{
 set.push(pe.0)
 }
 for c in f.body.calls{
-for x in effects.get(c.0).unwrap_or([]){
+for x in eff_of(effects,c.0){
 set.push(x)
 }
 }
 for c in f.body.quiet{
-for x in effects.get(c.0).unwrap_or([]){
+for x in eff_of(effects,c.0){
 if x!="async"{
 set.push(x)
 }
@@ -2050,7 +2074,7 @@ for site in f.body.held_sites{
 held.push(site)
 }
 for c in f.body.held_calls{
-let performed=effects.get(c.0).unwrap_or([])
+let performed=eff_of(effects,c.0)
 if performed.contains("async"){
 held.push(("async",c.1))
 }else if performed.contains("net"){
@@ -2077,7 +2101,7 @@ break
 // A function called inside `comptime` must be pure: the effects of the private ones are known now.
 for f in fns{
 for c in f.body.pure_calls{
-for x in effects.get(c.0).unwrap_or([]){
+for x in eff_of(effects,c.0){
 if x!="panic"{
 var d=diag.error("E0443",c.1.lo,c.1.hi,"`comptime` code must be pure, but it performs `!{x}`")
 d.note("move the effect out of the `comptime` expression")
@@ -2110,12 +2134,12 @@ for pe in f.performs{
 performed.push(pe)
 }
 for c in f.body.calls{
-for x in effects.get(c.0).unwrap_or([]){
+for x in eff_of(effects,c.0){
 performed.push((x,c.1))
 }
 }
 for c in f.body.quiet{
-for x in effects.get(c.0).unwrap_or([]){
+for x in eff_of(effects,c.0){
 if x!="async"{
 performed.push((x,c.1))
 }
@@ -2211,7 +2235,7 @@ if not r.0.sites.is_empty(){
 first=some(r.0.sites[0])
 }else{
 for call in r.0.calls{
-let es=effects.get(call.0).unwrap_or([])
+let es=eff_of(effects,call.0)
 if first.is_none()and not es.is_empty(){
 first=some((es[0],call.1))
 }
@@ -2251,12 +2275,12 @@ _=>{}
 for en in entries{
 var performed:List[(Str,ast.Span)]=en.2.sites
 for c in en.2.calls{
-for x in effects.get(c.0).unwrap_or([]){
+for x in eff_of(effects,c.0){
 performed.push((x,c.1))
 }
 }
 for c in en.2.quiet{
-for x in effects.get(c.0).unwrap_or([]){
+for x in eff_of(effects,c.0){
 performed.push((x,c.1))
 }
 }

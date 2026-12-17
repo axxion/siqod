@@ -437,3 +437,37 @@ fn a_trait_method_that_reaches_a_raw_primitive_is_not_answered_by_the_fake() {
     let o = common::siq_in(&app, &["check", "--effects"]);
     assert!(o.stdout.contains("fs"), "{}{}", o.stdout, o.stderr);
 }
+
+/// 9.671 (F-002 of the third review): a call of a private function inside `with fs = fs.memory()` is answered by the fake like the call of a public one (the effects of a private function
+/// are inferred and were charged to its caller whatever block the call was in). A private function that reaches a raw primitive is still not answered.
+#[test]
+fn a_private_helper_is_answered_by_the_fake_like_a_public_one() {
+    let dir = common::scratch("with-private");
+    std::fs::write(dir.join("real.txt"), "REAL-CONTENT").unwrap();
+    let helper = "fn helper() -> Res[Str, fs.Err] !fs {\n  fs.read_text(\"real.txt\")\n}\n";
+    let main = "fn main() {\n  var out = \"\"\n  with fs = fs.memory() {\n    match helper() {\n      ok(s) => out = s\n      err(_) => out = \"fake-miss\"\n    }\n  }\n  print(out)\n}\n";
+    for (k, decl) in [helper.to_string(), helper.replace("fn helper", "pub fn helper"), "fn helper() -> Res[Str, fs.Err] {\n  fs.read_text(\"real.txt\")\n}\n".to_string()].iter().enumerate() {
+        let src = format!("use std.fs\n{decl}{main}");
+        assert_eq!(effects(&dir, "p.sq", &src).trim(), "main: stdio", "shape {k}");
+        let f = dir.join("p.sq");
+        let o = common::siq_in(&dir, &["run", f.to_str().unwrap(), "--ceiling", "stdio"]);
+        assert_eq!(o.status, 0, "shape {k}: {}{}", o.stdout, o.stderr);
+        assert_eq!(o.stdout.trim(), "fake-miss", "shape {k}");
+    }
+    // two levels, a method, a closure around the call, and an effect the block does not replace
+    let cases: &[(&str, &str, &str)] = &[
+        ("fn a() -> Bool {\n  b()\n}\nfn b() -> Bool {\n  fs.exists(\"x\")\n}\n", "let _r = a()", "main: none"),
+        ("struct S {\n  n: Int\n}\nimpl S {\n  fn go(self) -> Bool {\n    fs.exists(\"x\")\n  }\n}\n", "let _r = S{n: 1}.go()", "main: none"),
+        ("fn b() -> Bool {\n  fs.exists(\"x\")\n}\n", "let _r = [1].map(|_v| b())", "main: none"),
+        ("fn b() -> Bool {\n  fs.exists(\"x\")\n}\n", "let f = || b()\n    let _r = f()", "main: fs"),
+        ("fn b() -> Bool {\n  print(\"x\")\n  fs.exists(\"x\")\n}\n", "let _r = b()", "main: stdio"),
+        ("fn b() -> Bool !time {\n  fs.exists(\"x\")\n}\n", "let _r = b()", "main: time"),
+    ];
+    for (decls, body, want) in cases {
+        let src = format!("use std.fs\n{decls}fn main() {{\n  with fs = fs.memory() {{\n    {body}\n  }}\n}}\n");
+        assert_eq!(effects(&dir, "p.sq", &src).trim(), *want, "{src}");
+    }
+    // a private function that reads the real disk is not answered
+    let src = "use std.fs\nuse std.net\nfn helper(p: Str) -> Str {\n  net.sys_file(p).1\n}\nfn outer(p: Str) -> Str {\n  helper(p)\n}\nfn main() {\n  with fs = fs.memory() {\n    print(outer(\"real.txt\"))\n  }\n}\n";
+    assert_eq!(effects(&dir, "p.sq", src).trim(), "main: fs stdio");
+}
