@@ -77,6 +77,10 @@ pub const NOVEC=1<<45
 // Not passes: wrong builds of the vector loops for the corpus to catch (`--opt=LIST,vecmut_tail` skips the element after the vector part, `vecmut_len` leaves out the test of the length of the stored list); never set by a build.
 pub const VMUT_TAIL=1<<46
 pub const VMUT_LEN=1<<47
+// Not passes: wrong builds of the pair fusion and of the threading of a test of constants for the goldens of 9.20 S2 to catch (`--opt=LIST,pairmut_len` makes the pairs as long as the longer list, `pairmut_idx` numbers the pairs of `enumerate` from 1, `thrmut` threads an edge to the wrong target); never set by a build.
+pub const PMUT_LEN=1<<48
+pub const PMUT_CONS=1<<49
+pub const TMUT=1<<50
 const ROUNDS=16
 // A group of texts of one length is switched on the first byte from this many texts on.
 const TEXT_BYTE=3
@@ -126,6 +130,12 @@ mask=mask|NOVEC
 mask=mask|VMUT_TAIL
 }else if name=="vecmut_len"{
 mask=mask|VMUT_LEN
+}else if name=="pairmut_len"{
+mask=mask|PMUT_LEN
+}else if name=="pairmut_idx"{
+mask=mask|PMUT_CONS
+}else if name=="thrmut"{
+mask=mask|TMUT
 }else if name=="all"{
 mask=mask|ALL
 }else if name=="none"or name==""{
@@ -162,7 +172,7 @@ run_checked(funcs,cx,passes,roots,mut found)
 }
 /// `run`; with `VERIFY` among the passes, what `verify.check` finds after each pass is added to `found`.
 pub fn run_checked(funcs:List[sir.Func],cx:tyctx.Cx,passes0:Int,roots:List[Int],mut found:List[Str])->List[sir.Func]{
-let passes=passes0&(VERIFY-1|WASM|FLAT|NOFUSE|NOUNROLL|NOGUARD|VEC|NOVEC|VMUT_TAIL|VMUT_LEN)
+let passes=passes0&(VERIFY-1|WASM|FLAT|NOFUSE|NOUNROLL|NOGUARD|VEC|NOVEC|VMUT_TAIL|VMUT_LEN|PMUT_LEN|PMUT_CONS|TMUT)
 let checking=passes0&VERIFY!=0
 if passes&(VERIFY-1)==0{
 return funcs
@@ -203,7 +213,7 @@ specialize(mut f,fi,mut cur,mut info,mut sp,cx,passes,scope[fi],0,checking,mut f
 let indirect=count_indirect(f)
 optimize_with(mut f,cx,passes,if checking{some(cur)}else{none},mut found)
 // 9.20 S2a: a list of pairs that only a loop reads is not built (after the first round: the sources are no longer carried around the loop).
-if passes&NOFUSE==0 and passes&FOLD!=0 and pair_fuse(mut f,cur){
+if passes&NOFUSE==0 and passes&FOLD!=0 and pair_fuse(mut f,cur,passes){
 optimize_with(mut f,cx,passes,if checking{some(cur)}else{none},mut found)
 }
 // Calls of closures that are known now are direct calls: the closure's function may be inlined.
@@ -739,7 +749,7 @@ changed=true
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"vsplit")
 }
-if thread_cond(mut f){
+if thread_cond(mut f,passes){
 changed=true
 limit=ROUNDS*2
 }
@@ -4302,11 +4312,50 @@ some(KChar(n))=>some(n)
 _=>none
 }
 }
+// A constant of an unsigned 64-bit type is held as the signed number with the same bits: compared as that, a number above 2^63 would be less than every small one (the sign bit flipped puts them in order).
+fn flip_unsigned(f:sir.Func,x:Int,n:Int)->Int{
+match f.values[x].ty{
+TInt(t)=>{
+if not is_signed(t)and types.int_bits(t)==64{
+return n^(0-9223372036854775807-1)
+}
+n
+}
+_=>n
+}
+}
+// Can block `to` be reached from block `from`?
+fn reaches(f:sir.Func,from:Int,to:Int)->Bool{
+var seen:List[Bool]=[]
+for _b in 0..f.blocks.len(){
+seen.push(false)
+}
+seen.set(from,true)
+var stack:List[Int]=[from]
+while not stack.is_empty(){
+let b=stack.pop().unwrap_or(0)
+if b==to{
+return true
+}
+match f.blocks[b].term{
+some(t)=>{
+for s in sir.term_successors(t){
+if not seen[s]{
+seen.set(s,true)
+stack.push(s)
+}
+}
+}
+none=>{}
+}
+}
+false
+}
 // 9.20 S2e: a block whose only work is a test of constants that its predecessors pass (the join of `if empty {none} else {some(x)}` after `vsplit`: a tag and a payload) is skipped by
 // the predecessors that pass them: the edge goes to the branch target that the test picks. The block has only pure instructions, its values are used only by itself and the two
 // targets, and each target that uses them has the block as its only predecessor; such a target gets a parameter for each value of the block it uses (the threaded edge passes the
 // argument it passed the block, a constant of the block is made again in the target). What was an object for the `Opt` that a `match` took apart is two blocks.
-fn thread_cond(mut f:sir.Func)->Bool{
+fn thread_cond(mut f:sir.Func,passes:Int)->Bool{
 let nb=f.blocks.len()
 var count:List[Int]=[]
 for _b in 0..nb{
@@ -4370,6 +4419,8 @@ _=>{}
 if not known{
 continue
 }
+// A block that the test leads back to is on a cycle. The test of a loop (the header) keeps the edge that enters it from outside: the loop passes (`unroll`, versioning, `hoist`, the vector loops) look for it.
+let on_cycle=reaches(f,t1,b)or reaches(f,t2,b)
 // The values of the block and where they are used: in the blocks that only `t1` leads to, or only `t2` (a block that can be reached without either, or through both, makes the block stay as it is).
 var used1:List[Int]=[]
 var used2:List[Int]=[]
@@ -4478,7 +4529,7 @@ DInst(IBin(op,x,y))=>{
 match edge_const(f,b,e.1,x){
 some(l)=>{
 match edge_const(f,b,e.1,y){
-some(r)=>verdict=if compare(op,cmp3(l,r)){1}else{0}
+some(r)=>verdict=if compare(op,cmp3(flip_unsigned(f,x,l),flip_unsigned(f,x,r))){1}else{0}
 none=>{}
 }
 }
@@ -4492,7 +4543,7 @@ none=>{}
 }
 }
 }
-if verdict>=0{
+if verdict>=0 and(not on_cycle or reaches(f,b,p)){
 jobs.push((p,k,verdict==1))
 }
 }
@@ -4581,9 +4632,10 @@ match f.blocks[p].term{
 some(t)=>{
 var es=edges(t)
 let old=es[j.1].1
-let tgt=if j.2{t1}else{t2}
-let targs=if j.2{a1}else{a2}
-let extra=if j.2{extra1}else{extra2}
+let pick=if passes&TMUT!=0{not j.2}else{j.2}
+let tgt=if pick{t1}else{t2}
+let targs=if pick{a1}else{a2}
+let extra=if pick{extra1}else{extra2}
 var args:List[Int]=[]
 let ps=f.blocks[b].params
 var passed=targs
@@ -6560,7 +6612,7 @@ return true
 }
 false
 }
-fn pair_fuse(mut f:sir.Func,funcs:List[sir.Func])->Bool{
+fn pair_fuse(mut f:sir.Func,funcs:List[sir.Func],passes:Int)->Bool{
 let nv=f.values.len()
 // The uses that consume a value (block, position; the end of the block for its terminator).
 var consumed:List[List[(Int,Int)]]=[]
@@ -6701,7 +6753,15 @@ f.values.push(sir.ValueData{ty:int,def:sir.ValueDef.DInst(sir.Inst.IConst(sir.Co
 let m=f.values.len()
 f.values.push(sir.ValueData{ty:int,def:sir.ValueDef.DInst(sir.Inst.IBin(sir.SBin.Shr,d,c)),at:at})
 let a=f.values.len()
-f.values.push(sir.ValueData{ty:int,def:sir.ValueDef.DInst(sir.Inst.IBin(sir.SBin.And,d,m)),at:at})
+let mm=if passes&PMUT_LEN!=0{
+let nm=f.values.len()
+f.values.push(sir.ValueData{ty:int,def:sir.ValueDef.DInst(sir.Inst.IUn(sir.SUn.BitNot,m)),at:at})
+made.push(nm)
+nm
+}else{
+m
+}
+f.values.push(sir.ValueData{ty:int,def:sir.ValueDef.DInst(sir.Inst.IBin(sir.SBin.And,d,mm)),at:at})
 n=f.values.len()
 f.values.push(sir.ValueData{ty:int,def:sir.ValueDef.DInst(sir.Inst.IBuiltin("Int.wrap_add",[ly,a])),at:at})
 for x in [lx,ly,d,c,m,a,n]{
@@ -6740,7 +6800,17 @@ f.values.push(sir.ValueData{ty:ut,def:sir.ValueDef.DInst(sir.Inst.IBuiltin("inde
 pre.push(e2)
 f.values[t].def=sir.ValueDef.DInst(sir.Inst.ITuple([e1,e2]))
 }else{
-f.values[t].def=sir.ValueDef.DInst(sir.Inst.ITuple([i,e1]))
+var first=i
+if passes&PMUT_CONS!=0{
+let one=f.values.len()
+f.values.push(sir.ValueData{ty:int,def:sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KInt(1))),at:f.values[t].at})
+let plus=f.values.len()
+f.values.push(sir.ValueData{ty:int,def:sir.ValueDef.DInst(sir.Inst.IBuiltin("Int.wrap_add",[i,one])),at:f.values[t].at})
+pre.push(one)
+pre.push(plus)
+first=plus
+}
+f.values[t].def=sir.ValueDef.DInst(sir.Inst.ITuple([first,e1]))
 }
 let _b=before.insert(t,pre)
 }

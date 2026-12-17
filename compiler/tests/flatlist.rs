@@ -141,6 +141,50 @@ fn a_pop_loop_makes_no_option_and_no_row_object() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 9.20 S2: deliberately wrong builds of the new passes (refused unless `SIQ_ALLOW_VEC_MUTANT=1`, like the vector-loop mutants of 9.213) change what the goldens print: the pair list as long as
+/// the longer source (`pairmut_len`), the index of `enumerate` from 1 (`pairmut_idx`), and an edge threaded to the wrong target of a test of constants (`thrmut`).
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn wrong_builds_of_the_pair_fusion_and_the_threading_are_caught() {
+    for (name, src, want, flag) in [
+        ("pairs", include_str!("flatlist/pairs.sq"), include_str!("flatlist/pairs.out"), "--opt=all,pairmut_len"),
+        ("pairs", include_str!("flatlist/pairs.sq"), include_str!("flatlist/pairs.out"), "--opt=all,pairmut_idx"),
+        ("pairs", include_str!("flatlist/pairs.sq"), include_str!("flatlist/pairs.out"), "--opt=all,thrmut"),
+    ] {
+        let dir = common::program(&format!("{name}.sq"), &lf(src));
+        let file = format!("{name}.sq");
+        let exe = dir.join(if cfg!(windows) { "m.exe" } else { "m.out" });
+        let exe_s = exe.to_string_lossy().into_owned();
+        let args = ["build", file.as_str(), "-o", exe_s.as_str(), flag];
+        let refused = common::siq_in(&dir, &args);
+        assert_ne!(refused.status, 0, "{flag}: a build with a deliberate fault must be refused without SIQ_ALLOW_VEC_MUTANT");
+        let o = common::siq_in_env(&dir, &args, "SIQ_ALLOW_VEC_MUTANT", std::ffi::OsStr::new("1"));
+        assert_eq!(o.status, 0, "{flag}: {}{}", o.stdout, o.stderr);
+        // A wrong build may loop for ever: it is caught when it is still running after a minute.
+        let mut child = Command::new(&exe).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        let started = std::time::Instant::now();
+        let finished = loop {
+            if child.try_wait().unwrap().is_some() {
+                break true;
+            }
+            if started.elapsed() > std::time::Duration::from_secs(60) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        if finished {
+            let out = child.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let trap = if out.status.code() == Some(0) { None } else { Some(common::trap_message(&stderr)) };
+            let got = record(&String::from_utf8_lossy(&out.stdout), trap);
+            assert_ne!(got, lf(want), "{name} {flag}: the golden did not catch the wrong build");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// The same programs with `--flat-lists` (9.20 S1b, internal: x86-64 only): a `List` of a struct of scalars keeps its rows in the list. Every
 /// program must print what the interpreter printed, with and without the optimizer, with the leak check, and the tasks on 1, 2 and 8 threads.
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
