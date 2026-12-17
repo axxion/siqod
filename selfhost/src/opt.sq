@@ -648,6 +648,20 @@ fn optimize_with(mut f:sir.Func,cx:tyctx.Cx,passes:Int,chk:Opt[List[sir.Func]],m
 if passes==0{
 return
 }
+optimize_core(mut f,cx,passes,chk,mut found)
+// 9.664: what the passes cleaned up can show a branch on a value made outside a loop that was not one when the loop was looked at: unswitch what is left and run the passes
+// again, until nothing is left (at most three times), so that a second run of the optimizer finds nothing to do.
+var again=0
+while again<3 and passes&LOOP!=0 and passes&WASM==0 and unswitch_loops(mut f){
+again+=1
+let _b=check_pass(mut found,chk,f,cx,"unswitch")
+optimize_core(mut f,cx,passes,chk,mut found)
+}
+}
+fn optimize_core(mut f:sir.Func,cx:tyctx.Cx,passes:Int,chk:Opt[List[sir.Func]],mut found:List[Str]){
+if passes==0{
+return
+}
 var broken=false
 var round=0
 var stage=0
@@ -748,6 +762,12 @@ changed=true
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"elemfld")
 }
+if nested_sets(mut f){
+changed=true
+}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"nested_sets")
+}
 if passes&FLAT!=0{
 if flatrows(mut f,cx){
 changed=true
@@ -795,6 +815,15 @@ break
 // The second stage runs the passes over what the versioning of the loops made (and over the rest of a function that the first stage did not finish).
 if stage==1{
 var more=not settled
+if settled and passes&LOOP!=0 and passes&WASM==0 and unswitch_loops(mut f){
+more=true
+}
+if not settled and passes&LOOP!=0 and passes&WASM==0{
+let _u=unswitch_loops(mut f)
+}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"unswitch")
+}
 if settled and passes&LOOP!=0 and passes&WASM==0 and version_loops(mut f,vec_ok){
 more=true
 }
@@ -3259,6 +3288,113 @@ f.blocks[b].insts=out
 }
 changed
 }
+// ---------------------------------------------------------------------------------- nested_sets
+// `xs[i][k] = y` on a list of lists of scalars is lowered as the row taken out of its slot (a placeholder goes in so that the row has one owner), changed and put back:
+// `a = index(xs, i); ph = list(); xs2 = List.set(xs, i, ph); r = List.set(a, k, y); xs3 = List.set(xs2, i, r)`, one after the other. The native code
+// does it with two reference counts and four stores' worth of tests; `xs3 = List.put2(xs, i, k, y)` does it in place when the list and the row have no other owner (and
+// out of line, as the five instructions did, when they have), with the same two bounds tests in the same order.
+fn nested_sets(mut f:sir.Func)->Bool{
+let nb=f.blocks.len()
+let uses=use_counts(f)
+var changed=false
+for b in 0..nb{
+let insts=f.blocks[b].insts
+if insts.len()<5{
+continue
+}
+var gone:List[Int]=[]
+var k=0
+while k+4<insts.len(){
+let a=insts[k]
+let ph=insts[k+1]
+let o2=insts[k+2]
+let s=insts[k+3]
+let t=insts[k+4]
+k+=1
+if uses[a]!=1 or uses[ph]!=1 or uses[o2]!=1 or uses[s]!=1{
+continue
+}
+var xs:List[Int]=[]
+match f.values[a].def{
+DInst(IBuiltin(n,x))=>{
+if n!="index"or x.len()!=2{
+continue
+}
+xs=x
+}
+_=>continue
+}
+match f.values[ph].def{
+DInst(IBuiltin(n,x))=>{
+if n!="list"or not x.is_empty(){
+continue
+}
+}
+_=>continue
+}
+match f.values[o2].def{
+DInst(IBuiltin(n,x))=>{
+if n!="List.set"or x.len()!=3 or x[0]!=xs[0]or x[1]!=xs[1]or x[2]!=ph{
+continue
+}
+}
+_=>continue
+}
+var kk=-1
+var y=-1
+match f.values[s].def{
+DInst(IBuiltin(n,x))=>{
+if n!="List.set"or x.len()!=3 or x[0]!=a{
+continue
+}
+kk=x[1]
+y=x[2]
+}
+_=>continue
+}
+match f.values[t].def{
+DInst(IBuiltin(n,x))=>{
+if n!="List.set"or x.len()!=3 or x[0]!=o2 or x[1]!=xs[1]or x[2]!=s{
+continue
+}
+}
+_=>continue
+}
+// A list of lists of scalars, whose indexes and element are plain numbers.
+match f.ty(xs[0]){
+TBuiltin(lb,la)=>{
+if lb!=types.BuiltinTy.List or la.len()!=1{
+continue
+}
+match list_elem(la[0]){
+some(et)=>{
+if not flat_scalar(et)or f.ty(y)!=et{
+continue
+}
+}
+none=>continue
+}
+}
+_=>continue
+}
+if not is_int_val(f,xs[1])or not is_int_val(f,kk)or xs[0]==y{
+continue
+}
+f.values[t].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("List.put2",[xs[0],xs[1],kk,y]))
+f.values[t].at=f.values[a].at
+gone.push(a)
+gone.push(ph)
+gone.push(o2)
+gone.push(s)
+k+=4
+}
+if not gone.is_empty(){
+changed=true
+f.blocks[b].insts=insts.filter(|v|not gone.contains(v))
+}
+}
+changed
+}
 // `--flat-lists` (9.20 S1c): a whole element read without a bounds check (`index_unchecked`) of a flat list, or the struct made of the fields of one, whose only use
 // is the `List.push` or `List.set` of a later block (`xs.filter(..)`: the element is read, tested by field reads, and pushed on one path only) moves to just before that instruction, where the
 // row copy needs no object (the struct also within a block, past other instructions); left where it was, the read would build an object for every element, also the ones that are dropped. The list read is only read
@@ -5113,7 +5249,7 @@ cid
 // the stages before them must not trap at all. `--opt=...,nofuse` turns it off.
 const FUSE_ROUNDS=1000
 struct Stage{
-// 0 map, 1 filter, 2 sum, 3 count, 4 fold, 5 any, 6 all, 7 flat_map (its closure returns a list written out)
+// 0 map, 1 filter, 2 sum, 3 count, 4 fold, 5 any, 6 all, 7 flat_map (its closure returns a list written out), 8 zip (first stage only: caps = [the second list])
 kind:Int
 call:Int
 h:Int
@@ -5154,6 +5290,26 @@ none
 none=>none
 }
 }
+// `fuse_elem`, and also a pair of scalars: the element of `xs.zip(ys)`, which a fused loop makes from one element of each list.
+fn fuse_elem_or_pair(t:types.Ty)->Opt[types.Ty]{
+match list_elem(t){
+some(e)=>{
+if flat_scalar(e){
+return some(e)
+}
+match e{
+TTuple(ts)=>{
+if ts.len()==2 and flat_scalar(ts[0])and flat_scalar(ts[1]){
+return some(e)
+}
+}
+_=>{}
+}
+none
+}
+none=>none
+}
+}
 // The stage that value `v` is, when it is one.
 fn stage_of(f:sir.Func,funcs:List[sir.Func],v:Int)->Opt[Stage]{
 match inst_of(f,v){
@@ -5187,11 +5343,18 @@ kind=6
 }else if name.starts_with("List.flat_map["){
 kind=7
 }
+if name.starts_with("List.zip[")and args.len()==2{
+// `xs.zip(ys)`: the first stage of a chain; the fused loop makes the pair from one element of each list.
+if fuse_elem(f.values[args[0]].ty).is_some()and fuse_elem(f.values[args[1]].ty).is_some()and fuse_elem_or_pair(f.values[v].ty).is_some(){
+return some(Stage{kind:8,call:v,h:-1,caps:[args[1]],src:args[0],init:-1})
+}
+return none
+}
 if kind<0 or args.len()!=(if kind==4{3}else{2}){
 return none
 }
 var et=types.Ty.TError
-match fuse_elem(f.values[args[0]].ty){
+match fuse_elem_or_pair(f.values[args[0]].ty){
 some(e)=>et=e
 none=>return none
 }
@@ -5315,6 +5478,8 @@ for blk in g.blocks{
 for v in blk.insts{
 match inst_of(g,v){
 some(IConst(_))=>{}
+// A part of a pair (the element of `xs.zip(ys)`): no trap.
+some(ITupleGet(_,_))=>{}
 some(IBuiltin(nm,_))=>{
 if nm!="list"{
 return none
@@ -5385,6 +5550,8 @@ match f.values[s.call].ty{
 TInt(t)=>sets.push(["ovf:{types.int_name(t)}"])
 _=>sets.push([])
 }
+}else if s.kind==8{
+sets.push([])
 }else{
 match closure_traps(funcs,s.h){
 some(t)=>sets.push(t)
@@ -5447,7 +5614,16 @@ match list_elem(ptys[0]){
 some(e)=>elem=e
 none=>{}
 }
-let n=g.push(0,sir.Inst.IBuiltin("len",[ps[0]]),int)
+var n=g.push(0,sir.Inst.IBuiltin("len",[ps[0]]),int)
+if ch[0].kind==8{
+// The shorter of the two lists: `lb + (d & (d >> 63))` with `d = la - lb`.
+let lb=g.push(0,sir.Inst.IBuiltin("len",[ps[1]]),int)
+let d=g.push(0,sir.Inst.IBin(sir.SBin.Sub,n,lb),int)
+let c63=g.push(0,sir.Inst.IConst(sir.Const.KInt(63)),int)
+let sh=g.push(0,sir.Inst.IBin(sir.SBin.Shr,d,c63),int)
+let dm=g.push(0,sir.Inst.IBin(sir.SBin.And,d,sh),int)
+n=g.push(0,sir.Inst.IBin(sir.SBin.Add,lb,dm),int)
+}
 let zero=g.push(0,sir.Inst.IConst(sir.Const.KInt(0)),int)
 // The state that goes round the loop: the list made, the sum or count, the folded value; nothing for `any` and `all`.
 var state_ty=res_ty
@@ -5499,6 +5675,17 @@ g.blocks[eb].term=some(sir.Term.TReturn(r))
 let one=g.push(bb,sir.Inst.IConst(sir.Const.KInt(1)),int)
 let i1=g.push(bb,sir.Inst.IBin(sir.SBin.Add,iv,one),int)
 var x=g.push(bb,sir.Inst.IBuiltin("index",[ps[0],iv]),elem)
+if ch[0].kind==8{
+let y=g.push(bb,sir.Inst.IBuiltin("index",[ps[1],iv]),match list_elem(ptys[1]){
+some(e)=>e
+none=>elem
+})
+elem=match list_elem(f.values[ch[0].call].ty){
+some(e)=>e
+none=>elem
+}
+x=g.push(bb,sir.Inst.ITuple([x,y]),elem)
+}
 var skip=-1
 var cur=bb
 // Where the stages go on to the next element: the loop over the source, or the loop over the list a `flat_map` made.
@@ -5519,7 +5706,9 @@ if s.kind==4{
 args.push(st)
 }
 args.push(x)
-if s.kind==0{
+if s.kind==8{
+// The pair is `x` already.
+}else if s.kind==0{
 elem=funcs[s.h].ret
 x=g.push(cur,sir.Inst.ICall(s.h,args),elem)
 }else if s.kind==7{
@@ -5622,7 +5811,7 @@ while more{
 more=false
 match stage_of(f,funcs,cur.src){
 some(prev)=>{
-if(prev.kind<=1 or prev.kind==7)and pos_in(f,b,prev.call)>=0 and nondrop_uses(f,cur.src)==1{
+if(prev.kind<=1 or prev.kind==7 or prev.kind==8)and pos_in(f,b,prev.call)>=0 and nondrop_uses(f,cur.src)==1{
 rev.push(prev)
 cur=prev
 more=true
@@ -7552,6 +7741,278 @@ _=>{}
 }
 }
 v
+}
+// 9.664: loop unswitching. An innermost loop (one entry, the header's test its only exit) whose body branches on a value made outside the loop (`let a = if trans {..} else {..}`
+// in the inner loop of `mul` of `spectral_norm`, `trans` a parameter) is made twice, one copy for each way of the branch, and a test before the loop picks the copy. The branch
+// is a jump in both: no test, and no join of the two arms, in the loop. The values the header makes that the code after the loop reads go to the exit block as parameters
+// (as in `version_loop`). Not a loop of more than `UNSWITCH_MAX` instructions. The copy has the same instructions as the
+// original, only the branch differs, so the results and the order of every effect are those of the original. A loop with more than `UNSWITCH_BRANCHES` such branches is
+// left alone (the copies would be 2 to the power of their number); one with fewer is made over until none is left, so a second run of the passes finds nothing.
+const UNSWITCH_MAX:Int=120
+const UNSWITCH_BRANCHES:Int=2
+fn unswitch_loops(mut f:sir.Func)->Bool{
+var changed=false
+for _k in 0..64{
+if unswitch_one(mut f){
+changed=true
+}else{
+break
+}
+}
+changed
+}
+fn unswitch_one(mut f:sir.Func)->Bool{
+let ls=find_loops(f)
+var heads:List[Int]=[]
+for lp in ls{
+heads.push(lp.head)
+}
+for lp in ls{
+var inner=true
+for h2 in heads{
+if h2!=lp.head and lp.body[h2]{
+inner=false
+}
+}
+if inner and unswitch_loop(mut f,lp){
+return true
+}
+}
+false
+}
+fn unswitch_loop(mut f:sir.Func,lp:Loop)->Bool{
+let nb=f.blocks.len()
+let h=lp.head
+var body=lp.body
+while body.len()<nb{
+body.push(false)
+}
+var x=0
+var ea:List[Int]=[]
+match f.blocks[h].term{
+some(TBranch(_,t0,ta0,x0,ea0))=>{
+if not ta0.is_empty()or not body[t0]or body[x0]or x0==0{
+return false
+}
+x=x0
+ea=ea0
+}
+_=>return false
+}
+var start:List[Int]=[]
+match f.blocks[lp.pre].term{
+some(TJump(_,a0))=>start=a0
+_=>return false
+}
+// The only edge out of the loop is the header's, and the exit block has no other entry.
+var insts=0
+for b in 0..nb{
+if body[b]{
+insts+=f.blocks[b].insts.len()
+}
+match f.blocks[b].term{
+some(term)=>{
+for s in sir.term_successors(term){
+if body[b]{
+if not body[s]and not(b==h and s==x){
+return false
+}
+}else if s==x{
+return false
+}
+}
+}
+none=>{}
+}
+}
+if insts>UNSWITCH_MAX{
+return false
+}
+// A loop with tests of bounds is left to `version_loops`, which needs the exit block to have no other entry than the header (two copies share it).
+for b in 0..nb{
+if body[b]{
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(IBuiltin(name,_))=>{
+if name=="index"or name=="List.set"or name=="F64x2.load"or name=="F64x2.store"{
+return false
+}
+}
+_=>{}
+}
+}
+}
+}
+let defb=def_blocks(f)
+var bb=-1
+var cond=0
+var n_inv=0
+for b in 0..nb{
+if not body[b]or b==h{
+continue
+}
+match f.blocks[b].term{
+some(TBranch(c0,t0,_,e0,_))=>{
+if t0!=e0 and body[t0]and body[e0]and defb[c0]>=0 and not body[defb[c0]]{
+n_inv+=1
+if bb<0{
+bb=b
+cond=c0
+}
+}
+}
+_=>{}
+}
+}
+if bb<0 or n_inv>UNSWITCH_BRANCHES{
+return false
+}
+// What the code after the loop reads of the loop: header values only.
+var out_used:List[Bool]=[]
+for _v in 0..f.values.len(){
+out_used.push(false)
+}
+for b in 0..nb{
+if body[b]{
+continue
+}
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+out_used.set(u,true)
+}
+}
+DParam(_,_)=>{}
+}
+}
+match f.blocks[b].term{
+some(term)=>{
+for u in sir.term_uses(term){
+out_used.set(u,true)
+}
+}
+none=>{}
+}
+}
+var loopdef:List[Int]=[]
+for p in f.blocks[h].params{
+loopdef.push(p)
+}
+for v in f.blocks[h].insts{
+loopdef.push(v)
+}
+for v in 0..f.values.len(){
+if out_used[v]and defb[v]>=0 and body[defb[v]]and not loopdef.contains(v){
+return false
+}
+}
+var outside_use:List[Int]=[]
+for u in loopdef{
+if out_used[u]{
+outside_use.push(u)
+}
+}
+// ---- the copy
+var map=identity(f.values.len())
+var bmap:List[Int]=[]
+for b in 0..nb{
+if body[b]{
+bmap.push(f.new_block())
+}else{
+bmap.push(b)
+}
+}
+for b in 0..nb{
+if not body[b]{
+continue
+}
+let nbk=bmap[b]
+let ps=f.blocks[b].params
+for j in 0..ps.len(){
+let nv=f.values.len()
+f.values.push(sir.ValueData{ty:f.values[ps[j]].ty,def:sir.ValueDef.DParam(nbk,j),at:f.values[ps[j]].at})
+f.blocks[nbk].params.push(nv)
+map.set(ps[j],nv)
+}
+for v in f.blocks[b].insts{
+let nv=f.values.len()
+f.values.push(sir.ValueData{ty:f.values[v].ty,def:f.values[v].def,at:f.values[v].at})
+f.blocks[nbk].insts.push(nv)
+map.set(v,nv)
+}
+}
+for b in 0..nb{
+if not body[b]{
+continue
+}
+let nbk=bmap[b]
+for nv in f.blocks[nbk].insts{
+match f.values[nv].def{
+DInst(inst)=>f.values[nv].def=sir.ValueDef.DInst(remap_inst(inst,map))
+DParam(_,_)=>{}
+}
+}
+match f.blocks[b].term{
+some(term)=>{
+let mapped=remap_term(term,map)
+var es:List[(Int,List[Int])]=[]
+for e in edges(mapped){
+es.push((bmap[e.0],e.1))
+}
+f.blocks[nbk].term=some(with_edges(mapped,es))
+}
+none=>{}
+}
+}
+// The branch: the original takes its first way, the copy its second.
+match f.blocks[bb].term{
+some(TBranch(_,t0,ta0,_,_))=>f.blocks[bb].term=some(sir.Term.TJump(t0,ta0))
+_=>{}
+}
+match f.blocks[bmap[bb]].term{
+some(TBranch(_,_,_,e1,ea1))=>f.blocks[bmap[bb]].term=some(sir.Term.TJump(e1,ea1))
+_=>{}
+}
+// ---- the exit block takes the header values as parameters
+var m2=identity(f.values.len())
+var eargs_orig=ea
+var eargs_copy=remap_list(ea,map)
+for u in outside_use{
+let q=f.add_param(x,f.values[u].ty)
+f.values[q].at=f.values[u].at
+m2.set(u,q)
+eargs_orig.push(u)
+eargs_copy.push(map[u])
+}
+if not outside_use.is_empty(){
+for b in 0..nb{
+if body[b]{
+continue
+}
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(inst)=>f.values[v].def=sir.ValueDef.DInst(remap_inst(inst,m2))
+DParam(_,_)=>{}
+}
+}
+match f.blocks[b].term{
+some(term)=>f.blocks[b].term=some(remap_term(term,m2))
+none=>{}
+}
+}
+}
+match f.blocks[h].term{
+some(TBranch(c0,t0,ta0,x0,_))=>f.blocks[h].term=some(sir.Term.TBranch(c0,t0,ta0,x0,eargs_orig))
+_=>{}
+}
+match f.blocks[bmap[h]].term{
+some(TBranch(c0,t0,ta0,x0,_))=>f.blocks[bmap[h]].term=some(sir.Term.TBranch(c0,t0,ta0,x0,eargs_copy))
+_=>{}
+}
+// ---- the test before the loop
+f.blocks[lp.pre].term=some(sir.Term.TBranch(cond,h,start,bmap[h],start))
+true
 }
 fn version_loops(mut f:sir.Func,vec:Bool)->Bool{
 // A function that has a test of the versioning (its subtraction is `Int.wrap_sub`) is not versioned again: the original loops stay

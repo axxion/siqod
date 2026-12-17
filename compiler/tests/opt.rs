@@ -801,3 +801,18 @@ fn counted_loops_over_a_window_are_versioned_and_the_original_traps() {
         assert!(with.1.as_deref().is_some_and(|m| m.contains(message)), "{name}: {with:?}");
     }
 }
+
+/// 9.664: a branch on a value made outside an inner loop is decided once before it: the loop of `count_if` has two copies and no branch on `big` in either, and
+/// the results are the same with and without the pass. A loop with a test of bounds is left to the versioning (the exit block of both copies would be shared).
+#[test]
+fn a_branch_on_a_value_made_outside_the_loop_is_decided_before_it() {
+    let src = std::fs::read_to_string(root().join("tests/opt/unswitch.sq")).unwrap();
+    let text = sir(&src, opt::ALL);
+    let f = func(&text, "count_if");
+    // The only branch on the parameter `big` (v1) is the one before the loops.
+    assert_eq!(count(&f, "branch v1,"), 1, "{f}");
+    assert_eq!(count(&f, "= lt "), 2, "{f}");
+    assert_eq!(interpret(&src, opt::ALL), interpret(&src, 0));
+    let without = sir(&src, opt::ALL & !opt::LOOP);
+    assert!(count(&func(&without, "count_if"), "branch v1,") >= 1);
+}

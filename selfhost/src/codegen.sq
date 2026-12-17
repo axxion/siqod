@@ -154,6 +154,8 @@ CoCallKeep(Int,List[Int],List[RtArg],Int,Int)
 // `List.setfld.K` that cannot be done in place (the list or the element is shared): the operands (list, index, field), the field, the
 // number of fields, the result, the drop function of the element and the jump back.
 CoSetFld(List[Int],Int,Int,Int,Int,Int,List[(Int,Int)])
+// `List.put2` that cannot be done in place (the list or the row is shared): the operands (list, row index, index, element), the result and the jump back.
+CoPut2(List[Int],Int,Int)
 // One more reference to an object with a negative count (the register holding it, the jump back): an
 // atomic increment when the object is shared between threads, nothing when it is immortal.
 CoDup(Int,Int)
@@ -455,7 +457,7 @@ return true
 if(name=="index"or name=="index_set")and types.vector_lane(t0).is_some(){
 return true
 }
-if name.starts_with("List.fld")or name.starts_with("List.setfld"){
+if name.starts_with("List.fld")or name.starts_with("List.setfld")or name=="List.put2"{
 return is_list_ty(t0)and not buf0
 }
 match name{
@@ -871,7 +873,7 @@ if name.starts_with("List.fld"){
 return 0
 }
 // Out-of-line paths that keep every register (`save_live`): not calls for the allocator.
-if name.starts_with("List.setfld"){
+if name.starts_with("List.setfld")or name=="List.put2"{
 return 0
 }
 if name=="List.set"{
@@ -1285,7 +1287,7 @@ reuse[v].push(Hint.HReuse(x))
 }
 // A list updated in place stays where it is.
 IBuiltin(name,args)=>{
-if name=="List.push"or name=="List.set"or name=="Buf.set"or name=="Array.set"or name=="Str.append"or name.starts_with("List.setfld")or vstore_op(name){
+if name=="List.push"or name=="List.set"or name=="Buf.set"or name=="Array.set"or name=="Str.append"or name.starts_with("List.setfld")or name=="List.put2"or vstore_op(name){
 reuse[v].push(Hint.HReuse(args[0]))
 }
 // A 64-bit `wrap_add` or `wrap_sub` and the rotates are two-address operations.
@@ -1364,6 +1366,207 @@ out.push(h)
 }
 out
 }
+// 9.663: whether a value is live across a call, exactly. The hull of a value (its first to its last position in the order of the blocks) can hold the call of a
+// block that the value does not live through: `s` of `for j in 0..n { s += .. }` is read by the `push(y, s)` of the block after the loop, which the order puts
+// before the body, so the call sits inside the hull of `s` and `s` was kept in a slot (a float has no callee-saved register) or in a callee-saved register.
+// A call crosses a value when the value is read after it in its block, or is live out of that block (a read that follows on some path without a new definition);
+// a call that is the last read of the value does not cross it. `start_of`/`stop_of` are the hulls; the result is false for a value whose hull holds no call.
+// Work over `EXACT_BUDGET` steps leaves the remaining values as the hull says (crossing).
+const EXACT_BUDGET:Int=30000000
+fn exact_crossing(cx:tyctx.Cx,f:sir.Func,order:List[Int],elided:List[Bool],extra:Map[Int,List[Int]],start_of:List[Int],stop_of:List[Int])->List[Bool]{
+let nv=f.values.len()
+let nb=f.blocks.len()
+var pos_start:List[Int]=[]
+var pos_end:List[Int]=[]
+var preds:List[List[Int]]=[]
+for _b in 0..nb{
+pos_start.push(0)
+pos_end.push(0)
+preds.push([])
+}
+var def_pos:List[Int]=[]
+var def_blk:List[Int]=[]
+var after:List[Int]=[]
+for _v in 0..nv{
+def_pos.push(-1)
+def_blk.push(-1)
+after.push(0)
+}
+var calls:List[Int]=[]
+var call_blk:List[Int]=[]
+var p=0
+for b in order{
+pos_start.set(b,p)
+for v in f.blocks[b].params{
+def_pos.set(v,p)
+def_blk.set(v,b)
+}
+p+=2
+for v in f.blocks[b].insts{
+def_pos.set(v,p)
+def_blk.set(v,b)
+match f.values[v].def{
+DInst(i)=>{
+if inst_is_call(cx,f,i){
+calls.push(p)
+call_blk.push(b)
+}
+if inst_call_inside(cx,f,i){
+after.set(v,1)
+}
+}
+DParam(_,_)=>{}
+}
+p+=2
+}
+pos_end.set(b,p)
+p+=2
+for t in sir.term_successors(f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)){
+preds[t].push(b)
+}
+}
+var res:List[Bool]=[]
+var cand:List[Bool]=[]
+var any=false
+for v in 0..nv{
+var hit=false
+if def_pos[v]>=0 and not elided[v]{
+var lo=0
+var hi=calls.len()
+while lo<hi{
+let mid=(lo+hi)/2
+if calls[mid]<=start_of[v]{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+hit=lo<calls.len()and calls[lo]<stop_of[v]
+}
+cand.push(hit)
+res.push(hit)
+if hit{
+any=true
+}
+}
+if not any{
+return res
+}
+// The reads of the candidates: (block, position); a read at the end of a block is a read of its terminator.
+var uses:List[List[(Int,Int)]]=[]
+for _v in 0..nv{
+uses.push([])
+}
+for b in order{
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(i)=>{
+for u in sir.inst_uses(i){
+if cand[u]{
+uses[u].push((b,def_pos[v]+after[v]))
+}
+}
+match extra.get(v){
+some(xs)=>{
+for u in xs{
+if cand[u]{
+uses[u].push((b,def_pos[v]))
+}
+}
+}
+none=>{}
+}
+}
+DParam(_,_)=>{}
+}
+}
+for u in sir.term_uses(f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)){
+if cand[u]{
+uses[u].push((b,pos_end[b]))
+}
+}
+}
+var in_mark:List[Int]=[]
+var out_mark:List[Int]=[]
+var use_mark:List[Int]=[]
+var use_max:List[Int]=[]
+for _b in 0..nb{
+in_mark.push(-1)
+out_mark.push(-1)
+use_mark.push(-1)
+use_max.push(-1)
+}
+var budget=EXACT_BUDGET
+for v in 0..nv{
+if not cand[v]{
+continue
+}
+if budget<=0{
+continue
+}
+budget-=uses[v].len()+1
+let db=def_blk[v]
+for u in uses[v]{
+if use_mark[u.0]!=v{
+use_mark[u.0]=v
+use_max[u.0]=u.1
+}else if u.1>use_max[u.0]{
+use_max[u.0]=u.1
+}
+}
+var work:List[Int]=[]
+for u in uses[v]{
+if(u.0!=db or def_pos[v]>=u.1)and in_mark[u.0]!=v{
+in_mark.set(u.0,v)
+work.push(u.0)
+}
+}
+while not work.is_empty(){
+let x=work.pop().unwrap_or(0)
+for q in preds[x]{
+budget-=1
+if out_mark[q]!=v{
+out_mark.set(q,v)
+if q!=db and in_mark[q]!=v{
+in_mark.set(q,v)
+work.push(q)
+}
+}
+}
+}
+var lo=0
+var hi=calls.len()
+while lo<hi{
+let mid=(lo+hi)/2
+if calls[mid]<=start_of[v]{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+var across=false
+var k=lo
+while k<calls.len()and calls[k]<stop_of[v]and not across{
+budget-=1
+let c=calls[k]
+let b=call_blk[k]
+if b==db and def_pos[v]>c{
+// Defined after the call in this block: only a read between the two (before the definition, in a loop) is live over it.
+for u in uses[v]{
+if u.0==b and u.1>c and u.1<def_pos[v]{
+across=true
+}
+}
+}else if(use_mark[b]==v and use_max[b]>c)or out_mark[b]==v{
+across=true
+}
+k+=1
+}
+res.set(v,across)
+}
+// What the budget did not reach stays as the hull says.
+res
+}
 // The live intervals, sorted by start, and the positions of calls (9.333: liveness on bit sets, one word of 62 values at a time, now in `live.sq`).
 // `intervals_scan` is the version with a list of `Bool` for each block that this replaced: `--verify-regs` makes both and compares them.
 fn intervals(cx:tyctx.Cx,f:sir.Func,order:List[Int],elided:List[Bool],extra:Map[Int,List[Int]])->(List[Interval],List[Int]){
@@ -1389,6 +1592,7 @@ let start_of=hl.start_of
 let stop_of=hl.stop_of
 let hs=hints(f,order)
 let none_iv=Interval{value:0,start:0,stop:0,is_float:false,wide:false,crosses_call:false,hints:[]}
+let exact=exact_crossing(cx,f,order,elided,extra,start_of,stop_of)
 var made:List[Interval]=[]
 var keys:List[Int]=[]
 for v in 0..nv{
@@ -1409,7 +1613,7 @@ lo=mid+1
 hi=mid
 }
 }
-let crosses=lo<calls.len()and calls[lo]<stop
+let crosses=lo<calls.len()and calls[lo]<stop and exact[v]
 let wide=types.vector_lane(f.values[v].ty).is_some()
 made.push(Interval{value:v,start:start,stop:stop,is_float:is_float_ty(f.values[v].ty)or wide,wide:wide,crosses_call:crosses,hints:hs[v]})
 keys.push(start*4294967296+v)
@@ -1569,12 +1773,12 @@ changed=true
 let hs=hints(f,order)
 var keys:List[Int]=[]
 var made:Map[Int,Interval]=Map.new()
+var starts:List[Int]=[]
+var stops:List[Int]=[]
 for v in 0..nv{
-if def_pos[v]<0 or elided[v]{
-continue
-}
 var start=def_pos[v]
 var stop=start
+if def_pos[v]>=0 and not elided[v]{
 for u in uses[v]{
 if u>stop{
 stop=u
@@ -1592,11 +1796,27 @@ stop=pos_end[b]
 }
 }
 }
+}
+starts.push(start)
+stops.push(stop)
+}
+let exact_scan=exact_crossing(cx,f,order,elided,extra,starts,stops)
+for v in 0..nv{
+if def_pos[v]<0 or elided[v]{
+continue
+}
+let start=starts[v]
+let stop=stops[v]
 var crosses=false
 for c in calls{
 if start<c and c<stop{
 crosses=true
 }
+}
+if crosses and exact_scan[v]{
+crosses=true
+}else{
+crosses=false
 }
 let wide=types.vector_lane(f.values[v].ty).is_some()
 made.insert(v,Interval{value:v,start:start,stop:stop,is_float:is_float_ty(f.values[v].ty)or wide,wide:wide,crosses_call:crosses,hints:hs[v]})
@@ -3847,6 +4067,7 @@ self.store(result,RAX)
 self.a.jmp(back)
 }
 CoSetFld(args,fk,n,result,drop,back,ents)=>self.setfld_slow(args,fk,n,result,drop,back,ents)
+CoPut2(args,result,back)=>self.put2_slow(args,result,back)
 CoDup(r,back)=>{
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(r,0),runtime.IMMORTAL_MIN)
 self.a.jcc(x64.CC_GE,back)
@@ -4205,6 +4426,7 @@ CoCall(_,_,_,_,_)=>{}
 CoDrop(_,_,_)=>{}
 CoCallKeep(_,_,_,_,_)=>{}
 CoSetFld(_,_,_,_,_,_,_)=>{}
+CoPut2(_,_,_)=>{}
 CoDup(_,_)=>{}
 CoFenv(_)=>{}
 CoFused(_,_,_,_,_,_)=>{}
@@ -7866,6 +8088,10 @@ if name.starts_with("List.setfld"){
 self.list_setfld(v,name,args)
 return
 }
+if name=="List.put2"{
+self.list_put2(v,args)
+return
+}
 if is_bit_op(name){
 self.bit_op(v,name,args)
 return
@@ -9266,6 +9492,86 @@ for e in ents{
 let ir=self.src(e.0,R10)
 self.a.load(B64,e.1,x64.mem_indexed(RAX,ir,8,24))
 }
+self.store(result,RAX)
+self.a.jmp(back)
+}
+// `v = xs` with `xs[i][k] = y` (`opt.nested_sets`; a list of lists of scalars): both bounds checks as `index` makes them, then the store
+// in place when the list and the row have no other owner, else `put2_slow` (out of line).
+fn list_put2(mut self,v:Int,args:List[Int]){
+let lr=self.src(args[0],RAX)
+let ir=self.src(args[1],RCX)
+let kr=self.src(args[2],R10)
+let slow=self.a.new_label()
+let back=self.a.new_label()
+self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))
+self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(ir),TArg.TaMem(lr,8)])
+self.a.load(B64,RDX,x64.mem_indexed(lr,ir,8,24))
+self.a.alu_rm(x64.ALU_CMP,B64,kr,x64.mem_base(RDX,8))
+self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(kr),TArg.TaMem(RDX,8)])
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(lr,0),1)
+self.a.jcc(x64.CC_NE,slow)
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RDX,0),1)
+self.a.jcc(x64.CC_NE,slow)
+if self.is_float(args[3]){
+var xr=self.xmm_of(args[3])
+if xr<0{
+self.fload(self.fs(),args[3])
+xr=self.fs()
+}
+self.a.movsd_store(x64.mem_indexed(RDX,kr,8,24),xr)
+}else{
+let er=self.src(args[3],R11)
+self.a.store(B64,x64.mem_indexed(RDX,kr,8,24),er)
+}
+self.store(v,lr)
+self.a.bind(back)
+self.cold.push((slow,Cold.CoPut2(args,v,back)))
+}
+// The out-of-line part of `List.put2`: the row is copied with the element replaced (the helper of `List.set` copies a shared row), and put into the list
+// by the helper of `List.set` (which copies a shared list and releases the old row); the creation reference of the new row is given up because the list took its own.
+fn put2_slow(mut self,args:List[Int],result:Int,back:Int){
+let h=self.h
+let drop=self.drop_label(self.elem_ty(args[0]))
+let kept=self.save_live()
+self.into(RCX,args[0])
+self.into(RDX,args[1])
+self.into(R10,args[2])
+self.into(R11,args[3])
+self.a.push(RCX)
+self.a.push(RDX)
+self.a.push(R10)
+self.a.push(R11)
+self.a.load(B64,RAX,x64.mem_indexed(RCX,RDX,8,24))
+// One more reference to the row, which the list still holds (the count of an immortal row is not changed, of a shared one atomically).
+let plain=self.a.new_label()
+let done=self.a.new_label()
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RAX,0),0)
+self.a.jcc(x64.CC_G,plain)
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RAX,0),runtime.IMMORTAL_MIN)
+self.a.jcc(x64.CC_GE,done)
+self.a.lock_add(x64.mem_base(RAX,0),1)
+self.a.jmp(done)
+self.a.bind(plain)
+self.a.alu_mi(x64.ALU_ADD,B64,x64.mem_base(RAX,0),1)
+self.a.bind(done)
+self.a.mov_rr(B64,RDI,RAX)
+self.a.load(B64,RSI,x64.mem_base(RSP,8))
+self.a.load(B64,RDX,x64.mem_base(RSP,0))
+self.a.mov_ri(RCX,0)
+self.a.mov_ri(R8,0)
+self.a.call(h.set)
+self.a.push(RAX)
+self.a.alu_ri(x64.ALU_SUB,B64,RSP,8)
+self.a.load(B64,RDI,x64.mem_base(RSP,40))
+self.a.load(B64,RSI,x64.mem_base(RSP,32))
+self.a.load(B64,RDX,x64.mem_base(RSP,8))
+self.a.mov_ri(RCX,1)
+self.a.lea(R8,x64.Mem.MLabel(drop))
+self.a.call(h.set)
+self.a.load(B64,RCX,x64.mem_base(RSP,8))
+self.a.alu_mi(x64.ALU_SUB,B64,x64.mem_base(RCX,0),1)
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,48)
+self.restore_live(kept)
 self.store(result,RAX)
 self.a.jmp(back)
 }
