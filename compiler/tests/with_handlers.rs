@@ -471,3 +471,26 @@ fn a_private_helper_is_answered_by_the_fake_like_a_public_one() {
     let src = "use std.fs\nuse std.net\nfn helper(p: Str) -> Str {\n  net.sys_file(p).1\n}\nfn outer(p: Str) -> Str {\n  helper(p)\n}\nfn main() {\n  with fs = fs.memory() {\n    print(outer(\"real.txt\"))\n  }\n}\n";
     assert_eq!(effects(&dir, "p.sq", src).trim(), "main: fs stdio");
 }
+
+/// 9.672 (F-003 of the third review): a primitive of the runtime named as a value is refused (E0536) with the effects it has charged, not accepted and trapped at run time.
+#[test]
+fn a_primitive_of_the_runtime_cannot_be_taken_as_a_value() {
+    let dir = common::scratch("with-intrinsic-value");
+    std::fs::write(dir.join("real.txt"), "REAL-CONTENT").unwrap();
+    for (uses, expr) in [("use std.net\n", "net.sys_file"), ("use std.math\n", "math.sqrt")] {
+        let src = format!("{uses}fn main() {{\n  let f = {expr}\n  let _g = f\n}}\n");
+        let f = dir.join("p.sq");
+        std::fs::write(&f, &src).unwrap();
+        let o = common::siq_in(&dir, &["check", f.to_str().unwrap()]);
+        assert_ne!(o.status, 0, "{expr}: {}{}", o.stdout, o.stderr);
+        assert!(o.stderr.contains("E0536") && o.stderr.contains("taken as a value"), "{expr}: {}", o.stderr);
+        // (called, or wrapped in a closure, it is fine)
+    }
+    let src = "use std.net\nuse std.fs\nfn main() {\n  let f = |p: Str| net.sys_file(p).1\n  with fs = fs.memory() {\n    print(f(\"real.txt\"))\n  }\n}\n";
+    assert_eq!(effects(&dir, "p.sq", src).trim(), "main: fs stdio");
+    let src = "use std.math\nfn main() {\n  let f = |x: Float| math.sqrt(x)\n  print(\"{f(4.0)}\")\n}\n";
+    assert_eq!(effects(&dir, "p.sq", src).trim(), "main: stdio");
+    // a function of the library that is not a primitive is a value like any other, and its effects are charged where it is taken
+    let src = "use std.fs\nfn main() {\n  let g = fs.exists\n  let _r = g(\"x\")\n}\n";
+    assert_eq!(effects(&dir, "p.sq", src).trim(), "main: fs");
+}

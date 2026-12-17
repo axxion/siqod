@@ -135,6 +135,28 @@ fn handler_effect(self,name:ast.Ident)->Str{
 let m=self.std_module(ast.expr(ast.ExprKind.Ident(name.name),name.span.lo,name.span.hi))
 if handler_modules().contains(m){m}else{""}
 }
+// A function named as a value: its effects are charged where it is taken. (A function value that is not the argument of a call that keeps nothing may be called after the block of a `with`
+// fake: not discharged.)
+fn value_item(mut self,n:Str,span:ast.Span,i:Int){
+let outer_handled=self.handled
+let outer_input=self.io_input
+if not self.direct.contains(span.lo){
+var kept:List[Str]=[]
+for h in outer_handled{
+if h=="async"{
+kept.push(h)
+}
+}
+if kept.len()<outer_handled.len()or outer_input>0{
+self.body.outside.push(span)
+}
+self.handled=kept
+self.io_input=0
+}
+self.fn_item(n,span,i)
+self.handled=outer_handled
+self.io_input=outer_input
+}
 // A method named as a value (`a.readit`, not called here): when it may run a primitive that the replacement of an effect does not answer, what it performs is charged where it is
 // taken, whatever block the call of the value is in (the function type of the value says only what the method declares; 9.645, F-001 of the third review).
 fn method_value(mut self,e:ast.Expr){
@@ -182,6 +204,28 @@ self.body.sites.push((x,e.span))
 }
 }
 none=>{}
+}
+}
+// Whether `base.name` names a function of an imported module (a call of it is charged by `call`).
+fn module_fn(self,base:ast.Expr,name:ast.Ident)->Bool{
+match base.kind{
+Ident(_)=>{
+match self.def(base){
+some(Import(_))=>{
+match self.uses.get(name.span.lo){
+some(Item(i))=>{
+match self.cx.items[i].kind{
+Fn(_)=>true
+_=>false
+}
+}
+_=>false
+}
+}
+_=>false
+}
+}
+_=>false
 }
 }
 // The effects of a function item (declared, or charged later if inferred).
@@ -445,12 +489,24 @@ fn expr(mut self,e:ast.Expr){
 match e.kind{
 Call{callee,args}=>{
 self.call(e,callee,args)
-// The callee itself is not a value reference; only walk its sub-expressions.
+// The callee itself is not a value reference; only walk its sub-expressions (a function of a module is named, not taken: `call` charged it).
 match callee.kind{
 Ident(_)=>{}
+Field{base,name}=>{
+if not self.module_fn(base,name){
+self.expr(callee)
+}
+}
 Index{base,args:iargs}=>{
 match base.kind{
 Ident(_)=>self.exprs(iargs)
+Field{base:mb,name:mn}=>{
+if self.module_fn(mb,mn){
+self.exprs(iargs)
+}else{
+self.expr(callee)
+}
+}
 _=>self.expr(callee)
 }
 }
@@ -504,27 +560,7 @@ Ident(n)=>{
 match self.def(e){
 some(Item(i))=>{
 match self.cx.items[i].kind{
-Fn(_)=>{
-// (a function value that is not the argument of a call that keeps nothing may be called after the block of a `with` fake: not discharged)
-let outer_handled=self.handled
-let outer_input=self.io_input
-if not self.direct.contains(e.span.lo){
-var kept:List[Str]=[]
-for h in outer_handled{
-if h=="async"{
-kept.push(h)
-}
-}
-if kept.len()<outer_handled.len()or outer_input>0{
-self.body.outside.push(e.span)
-}
-self.handled=kept
-self.io_input=0
-}
-self.fn_item(n,e.span,i)
-self.handled=outer_handled
-self.io_input=outer_input
-}
+Fn(_)=>self.value_item(n,e.span,i)
 _=>{}
 }
 }
@@ -632,13 +668,27 @@ Try(x)=>self.expr(x)
 Field{base,name}=>{
 self.expr(base)
 self.method_value(e)
-// `module.primitive` taken as a value is the same raw call as writing it (9.365): a primitive the library keeps to itself is `!unsafe` here too.
+// `module.function` taken as a value: what the function performs is charged where it is taken, as for a function of the program. A primitive of the runtime (`@intrinsic`) has no
+// body to call through a value (the run traps with an internal error): it is refused (F-003 of the third review), and still charged, so that the report is whole.
 match base.kind{
 Ident(_)=>{
 match self.def(base){
 some(Import(_))=>{
 match self.uses.get(name.span.lo){
-some(Item(i))=>self.intrinsic_item(i,e.span)
+some(Item(i))=>{
+match self.cx.items[i].kind{
+Fn(f)=>{
+self.value_item(f.name.name,e.span,i)
+if self.cx.items[i].attrs.any(|a|a.name.name=="intrinsic"){
+var d=diag.error("E0536",e.span.lo,e.span.hi,"`{f.name.name}` is a primitive of the runtime: it can be called, not taken as a value")
+d.note("wrap it: `|x| {f.name.name}(x)`")
+self.found.push(d)
+}
+}
+_=>{}
+}
+self.intrinsic_item(i,e.span)
+}
 _=>{}
 }
 }
@@ -1334,8 +1384,12 @@ _=>{}
 }
 none=>{}
 }
-// Function of an imported standard-library module.
-match callee.kind{
+// Function of an imported standard-library module (`json.read_at[T](..)` too: the explicit type arguments are not the call).
+let fcallee=match callee.kind{
+Index{base,..}=>base
+_=>callee
+}
+match fcallee.kind{
 Field{base,name}=>{
 match base.kind{
 Ident(_)=>{
