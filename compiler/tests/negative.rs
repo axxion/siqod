@@ -585,3 +585,53 @@ fn comparison_takes_the_bounds_of_the_impl_it_uses() {
     });
     report(&results.into_iter().flatten().collect::<Vec<_>>());
 }
+
+/// 9.673 (F-019 and F-022 of the third review): a bound written while a type is still open (the parameter of a closure that is called later, the element of `[x]`)
+/// is checked when the type is known, so every context of 9.634 is refused through an open closure parameter too, with `Secret` (no `Eq`, no `Ord`) and a function among the types.
+#[test]
+fn comparison_bounds_hold_through_open_closure_parameters() {
+    let prelude = "use std.secret\nstruct P {\n    a: Int\n}\n@derive(Eq, Ord, Hash)\nstruct Q {\n    a: Int\n}\nfn main() {\n";
+    let refused = [
+        "let f = |x, y| x == y\nlet _u = f(P { a: 1 }, P { a: 1 })",
+        "let f = |x, y| x != y\nlet _u = f(P { a: 1 }, P { a: 1 })",
+        "let f = |x, y| x < y\nlet _u = f(P { a: 1 }, P { a: 2 })",
+        "let f = |x, y| x >= y\nlet _u = f(P { a: 1 }, P { a: 2 })",
+        "let f = |x, y| x == y\nlet _u = f(secret.Secret.new(\"a\"), secret.Secret.new(\"b\"))",
+        "let f = |x, y| x < y\nlet _u = f(secret.Secret.new(\"a\"), secret.Secret.new(\"b\"))",
+        "let a = |v: Int| v\nlet b = |v: Int| v + 1\nlet f = |x, y| x == y\nlet _u = f(a, b)",
+        "let f = |x, y| [x] == [y]\nlet _u = f(P { a: 1 }, P { a: 1 })",
+        "let f = |x| [x].sorted()\nlet _u = f(P { a: 1 })",
+        "let f = |x| [x].max()\nlet _u = f(P { a: 1 })",
+        "let f = |x, y| [x].contains(y)\nlet _u = f(P { a: 1 }, P { a: 1 })",
+        "let f = |x, y| [x].index_of(y)\nlet _u = f(secret.Secret.new(\"a\"), secret.Secret.new(\"b\"))",
+        "let f = |x, y| {\n    var m = Map.new()\n    m.insert(x, 1)\n    m.insert(y, 2)\n    m.len()\n}\nlet _u = f(P { a: 1 }, P { a: 2 })",
+        "let f = |x| {\n    var s = Set.new()\n    s.insert(x)\n    s.len()\n}\nlet _u = f(P { a: 1 })",
+        "let f = |x| some(x) == some(x)\nlet _u = f(P { a: 1 })",
+        "let g = |h| |x, y| h(x) == h(y)\nlet k = g(|v| v)\nlet _u = k(P { a: 1 }, P { a: 1 })",
+    ];
+    let progs: Vec<String> = refused.iter().map(|b| format!("{prelude}{b}\n}}\n")).collect();
+    let results = common::parallel(&progs, |src| {
+        let dir = common::program("t.sq", src);
+        let errs = error_lines(&dir, "t.sq");
+        let _ = std::fs::remove_dir_all(&dir);
+        if errs.iter().any(|e| e.1 == "E0428") { None } else { Some(format!("ACCEPTED (no E0428): {}", src.lines().skip(9).collect::<Vec<_>>().join(" / "))) }
+    });
+    report(&results.into_iter().flatten().collect::<Vec<_>>());
+    // What has the bound is still accepted through an open parameter.
+    let ok = [
+        "let f = |x, y| x == y\nlet _u = f(Q { a: 1 }, Q { a: 1 })",
+        "let f = |x, y| x < y\nlet _u = f(1, 2)",
+        "let f = |x| [x].sorted()\nlet _u = f(Q { a: 1 })",
+        "let f = |x, y| [x].contains(y)\nlet _u = f(\"a\", \"b\")",
+        "let f = |x| {\n    var m = Map.new()\n    m.insert(x, 1)\n    m.len()\n}\nlet _u = f(Q { a: 1 })",
+        "let f = |x| [x]\nlet _u = f(P { a: 1 })",
+    ];
+    let progs: Vec<String> = ok.iter().map(|b| format!("{prelude}{b}\n}}\n")).collect();
+    let results = common::parallel(&progs, |src| {
+        let dir = common::program("t.sq", src);
+        let errs = error_lines(&dir, "t.sq");
+        let _ = std::fs::remove_dir_all(&dir);
+        if errs.is_empty() { None } else { Some(format!("REFUSED {:?}: {}", errs, src.lines().skip(9).collect::<Vec<_>>().join(" / "))) }
+    });
+    report(&results.into_iter().flatten().collect::<Vec<_>>());
+}
