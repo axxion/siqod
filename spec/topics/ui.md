@@ -19,7 +19,7 @@ n+=1
 u.label("{n} added")
 }
 u.finish()
-let img=u.render(2)
+print(u.render(2).width)
 print(u.dump())
 ```
 
