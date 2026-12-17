@@ -24,6 +24,7 @@ pub kernel_rsp0:U64
 pub qos:sched.QosClass
 pub aspace:vmm.AddressSpace
 pub cspace:cspace.CSpace
+pub page_mem:List[(U64,List[U8])]
 }
 pub struct ProcTable{
 pub procs:List[Process]
@@ -41,16 +42,35 @@ let img=elf_loader.parse_elf64(elf_bytes)?
 let cs=policy.lower_effects(effects,human_approved)?
 var aspace=vmm.new_address_space(tbl.next_pt_phys)?
 tbl.next_pt_phys+=0x00100000
+var page_mem:List[(U64,List[U8])]=[]
 for seg in img.segments{
-let pages=(seg.memsz+vmm.PAGE_4K-1)/vmm.PAGE_4K
+// F-014: Compute exact page-aligned start, intra-page offset, and full page count covering [vaddr, vaddr+memsz)
+let first_page=seg.vaddr&~(vmm.PAGE_4K-1)
+let page_off=seg.vaddr&(vmm.PAGE_4K-1)
+let pages=(page_off+seg.memsz+vmm.PAGE_4K-1)/vmm.PAGE_4K
 let perms=pml4.PagePerms{writable:seg.writable,executable:seg.executable,user:true,no_cache:false,write_through:false,global:false}
 var p:U64=0
 while p<pages{
-let va=(seg.vaddr&~(vmm.PAGE_4K-1))+p*vmm.PAGE_4K
+let va=first_page+p*vmm.PAGE_4K
 match buddy.alloc(mut pm,0){
 ok(phys)=>{
 match vmm.map_4k(mut aspace,va,phys,perms){
-ok(_)=>{}
+ok(_)=>{
+// Copy initialized segment bytes [seg.offset .. seg.offset + seg.filesz] into this 4 KiB frame, zero-filling .bss
+var frame_bytes:List[U8]=[]
+var j:U64=0
+while j<vmm.PAGE_4K{
+let cur_va=va+j
+if cur_va>=seg.vaddr and cur_va-seg.vaddr<seg.filesz{
+let file_idx=(seg.offset+(cur_va-seg.vaddr)).to[Int]()
+frame_bytes.push(elf_bytes[file_idx])
+}else{
+frame_bytes.push(0)
+}
+j+=1
+}
+page_mem.push((phys,frame_bytes))
+}
 err(e)=>{
 let _f1=buddy.free(mut pm,phys)
 let _f2=vmm.release_all_frames(mut aspace,mut pm)
@@ -70,9 +90,25 @@ let pid=tbl.next_pid
 tbl.next_pid+=1
 let uframe=user_frame.make_user_iretq_frame(img.entry,DEFAULT_USER_STACK_TOP)?
 let rsp0=DEFAULT_KERNEL_RSP0_BASE+pid.to[U64]()*16384
-tbl.procs.push(Process{pid:pid,state:ProcState.Running,entry:img.entry,entry_frame:uframe,kernel_rsp0:rsp0,qos:qos,aspace:aspace,cspace:cs})
+tbl.procs.push(Process{pid:pid,state:ProcState.Running,entry:img.entry,entry_frame:uframe,kernel_rsp0:rsp0,qos:qos,aspace:aspace,cspace:cs,page_mem:page_mem})
 sched.enqueue_ready(mut tbl.sched,pid,qos)
 ok(pid)
+}
+/// Read a loaded byte from a process's mapped virtual address (verifies real segment loading).
+pub fn read_proc_byte(tbl:ProcTable,pid:Int,va:U64)->Res[U8,Str]{
+let idx=match find_proc_idx(tbl,pid){
+some(i)=>i
+none=>return err("unknown pid")
+}
+let tr=pml4.translate(tbl.procs[idx].aspace.pt,va)?
+let page_pa=tr.0&~(vmm.PAGE_4K-1)
+let off=(va&(vmm.PAGE_4K-1)).to[Int]()
+for entry in tbl.procs[idx].page_mem{
+if entry.0==page_pa{
+return ok(entry.1[off])
+}
+}
+err("physical frame not present in process memory model")
 }
 fn find_proc_idx(tbl:ProcTable,pid:Int)->Opt[Int]{
 var i=0
@@ -151,7 +187,7 @@ w64(mut b,0x401000)
 w64(mut b,0x401000)
 w64(mut b,16)
 w64(mut b,4096)
-w64(mut b,4096)
+w64(mut b,16)
 // Data RW at 0x402000
 w32(mut b,elf_loader.PT_LOAD)
 w32(mut b,elf_loader.PF_R|elf_loader.PF_W)
@@ -160,7 +196,7 @@ w64(mut b,0x402000)
 w64(mut b,0x402000)
 w64(mut b,16)
 w64(mut b,4096)
-w64(mut b,4096)
+w64(mut b,16)
 for _i in 0..32{
 b.push(0x90)
 }
@@ -190,4 +226,56 @@ assert pm.used_pages==2
 assert pm.scrubbed_frames==2
 assert tbl.procs[0].cspace.slots.is_empty()
 assert tbl.procs[1].cspace.slots.len()==1
+}
+test"F-014: spawn_from_elf copies segment bytes and maps all pages for cross-boundary unaligned segments"{
+// Build a valid ELF with 1 RX segment at 0x401F00, filesz=0x110 (crosses into page 0x402000!), memsz=0x200
+var b:List[U8]=[0x7F,0x45,0x4C,0x46,2,1,1,0,0,0,0,0,0,0,0,0]
+w16(mut b,elf_loader.ET_EXEC)
+w16(mut b,elf_loader.EM_X86_64)
+w32(mut b,1)
+w64(mut b,0x401F00)
+w64(mut b,64)
+w64(mut b,0)
+w32(mut b,0)
+w16(mut b,64)
+w16(mut b,56)
+w16(mut b,1)
+w16(mut b,0)
+w16(mut b,0)
+w16(mut b,0)
+// PHDR 0: offset=128 (0x80), vaddr=0x401F00, align=16 (128%16 == 0x401F00%16 == 0), filesz=272, memsz=512
+w32(mut b,elf_loader.PT_LOAD)
+w32(mut b,elf_loader.PF_R|elf_loader.PF_X)
+w64(mut b,128)
+w64(mut b,0x401F00)
+w64(mut b,0x401F00)
+w64(mut b,272)
+w64(mut b,512)
+w64(mut b,16)
+// Pad header to file offset 128 (64 + 56 = 120 -> 8 zero bytes)
+for _i in 0..8{
+b.push(0)
+}
+// 272 bytes of distinct code: byte[0]=0xB8, byte[256]=0xC3 (at 0x402000!), others=0x90
+var k=0
+while k<272{
+if k==0{
+b.push(0xB8)
+}else if k==256{
+b.push(0xC3)
+}else{
+b.push(0x90)
+}
+k+=1
+}
+var pm=buddy.new_buddy(0x200000,6).unwrap()
+var tbl=new_proc_table()
+let pid=spawn_from_elf(mut tbl,mut pm,b,[],false,sched.QosClass.Interactive).unwrap()
+// MUST map 2 pages (0x401000 and 0x402000), NOT 1!
+assert pm.used_pages==2
+assert read_proc_byte(tbl,pid,0x401F00).unwrap()==0xB8
+assert read_proc_byte(tbl,pid,0x401F01).unwrap()==0x90
+assert read_proc_byte(tbl,pid,0x402000).unwrap()==0xC3
+// Bytes beyond filesz (0x402010..0x4020FF) must be zero-filled (.bss)
+assert read_proc_byte(tbl,pid,0x402020).unwrap()==0
 }

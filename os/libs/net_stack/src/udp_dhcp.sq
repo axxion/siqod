@@ -78,10 +78,11 @@ pub state:DhcpState
 pub mac:eth_arp.MacAddr
 pub xid:U32
 pub assigned_ip:Opt[eth_arp.Ipv4Addr]
+pub requested_ip:Opt[eth_arp.Ipv4Addr]
 pub server_ip:Opt[eth_arp.Ipv4Addr]
 }
 pub fn new_dhcp_client(mac:eth_arp.MacAddr,xid:U32)->DhcpClient{
-DhcpClient{state:DhcpState.Init,mac:mac,xid:xid,assigned_ip:none,server_ip:none}
+DhcpClient{state:DhcpState.Init,mac:mac,xid:xid,assigned_ip:none,requested_ip:none,server_ip:none}
 }
 pub fn encode_dhcp(m:DhcpMessage)->Bytes{
 var b=bytebuf.new()
@@ -211,26 +212,35 @@ cli.state=DhcpState.Selecting
 let zero_ip=eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0}
 encode_dhcp(DhcpMessage{op:1,xid:cli.xid,yiaddr:zero_ip,siaddr:zero_ip,chaddr:cli.mac,msg_type:DHCP_DISCOVER,server_id:none,requested_ip:none})
 }
-/// Feed an incoming DHCP Offer or Ack into the client state machine.
-/// Returns `some(DHCPREQUEST bytes)` when transitioning `Selecting -> Requesting`.
+/// Feed an incoming DHCP Offer or Ack into the client state machine (F-021 hardened).
+/// Requires `op == 2` (BOOTREPLY), matching `xid` and `chaddr`, and in `Requesting`
+/// verifies Option 54/`siaddr` matches `server_ip` and `yiaddr` matches `requested_ip`.
 pub fn dhcp_on_packet(mut cli:DhcpClient,raw:Bytes)->Res[Opt[Bytes],Str]{
 let msg=decode_dhcp(raw)?
-if msg.xid!=cli.xid{
+if msg.op!=2 or msg.xid!=cli.xid or msg.chaddr!=cli.mac{
 return ok(none)
 }
+let zero_ip=eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0}
 match cli.state{
 Selecting=>{
 if msg.msg_type==DHCP_OFFER{
 let srv=msg.server_id.unwrap_or(msg.siaddr)
+if srv==zero_ip or not eth_arp.is_valid_unicast_ip(msg.yiaddr){
+return ok(none)
+}
 cli.state=DhcpState.Requesting
 cli.server_ip=some(srv)
-let zero_ip=eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0}
+cli.requested_ip=some(msg.yiaddr)
 let req=encode_dhcp(DhcpMessage{op:1,xid:cli.xid,yiaddr:zero_ip,siaddr:srv,chaddr:cli.mac,msg_type:DHCP_REQUEST,server_id:some(srv),requested_ip:some(msg.yiaddr)})
 return ok(some(req))
 }
 }
 Requesting=>{
 if msg.msg_type==DHCP_ACK{
+let ack_srv=msg.server_id.unwrap_or(msg.siaddr)
+if some(ack_srv)!=cli.server_ip or some(msg.yiaddr)!=cli.requested_ip{
+return ok(none)
+}
 cli.state=DhcpState.Bound
 cli.assigned_ip=some(msg.yiaddr)
 return ok(none)
@@ -265,4 +275,35 @@ assert dhcp_on_packet(mut cli,ack).unwrap().is_none()
 assert cli.state==DhcpState.Bound and cli.assigned_ip==some(s_ip)
 // Malformed DHCP rejected cleanly
 assert decode_dhcp(Bytes.of([1,2,3,4])).is_err()
+}
+test"F-021: DHCP client rejects ACK from wrong server, wrong address, wrong MAC, or op=1"{
+let mac=eth_arp.MacAddr{b0:0x52,b1:0x54,b2:0x00,b3:0x12,b4:0x34,b5:0x56}
+let other_mac=eth_arp.MacAddr{b0:0x02,b1:0x00,b2:0x00,b3:0x00,b4:0x00,b5:0x99}
+let offered_ip=eth_arp.Ipv4Addr{a:10,b:0,c:0,d:5}
+let srv_ip=eth_arp.Ipv4Addr{a:10,b:0,c:0,d:2}
+let rogue_ip=eth_arp.Ipv4Addr{a:10,b:0,c:0,d:66}
+var cli=new_dhcp_client(mac,0x11223344)
+let _=dhcp_start_discover(mut cli)
+let offer=encode_dhcp(DhcpMessage{op:2,xid:0x11223344,yiaddr:offered_ip,siaddr:srv_ip,chaddr:mac,msg_type:DHCP_OFFER,server_id:some(srv_ip),requested_ip:none})
+assert dhcp_on_packet(mut cli,offer).unwrap().is_some()
+assert cli.state==DhcpState.Requesting
+// 1. ACK from rogue server for rogue IP -> rejected
+let rogue_ack=encode_dhcp(DhcpMessage{op:2,xid:0x11223344,yiaddr:rogue_ip,siaddr:rogue_ip,chaddr:mac,msg_type:DHCP_ACK,server_id:some(rogue_ip),requested_ip:none})
+let _=dhcp_on_packet(mut cli,rogue_ack).unwrap()
+assert cli.state==DhcpState.Requesting and cli.assigned_ip.is_none()
+// 2. ACK from right server but wrong yiaddr -> rejected
+let wrong_ip_ack=encode_dhcp(DhcpMessage{op:2,xid:0x11223344,yiaddr:rogue_ip,siaddr:srv_ip,chaddr:mac,msg_type:DHCP_ACK,server_id:some(srv_ip),requested_ip:none})
+let _=dhcp_on_packet(mut cli,wrong_ip_ack).unwrap()
+assert cli.state==DhcpState.Requesting
+// 3. ACK with op=1 or wrong chaddr -> rejected
+let bad_op_ack=encode_dhcp(DhcpMessage{op:1,xid:0x11223344,yiaddr:offered_ip,siaddr:srv_ip,chaddr:mac,msg_type:DHCP_ACK,server_id:some(srv_ip),requested_ip:none})
+let _=dhcp_on_packet(mut cli,bad_op_ack).unwrap()
+assert cli.state==DhcpState.Requesting
+let bad_mac_ack=encode_dhcp(DhcpMessage{op:2,xid:0x11223344,yiaddr:offered_ip,siaddr:srv_ip,chaddr:other_mac,msg_type:DHCP_ACK,server_id:some(srv_ip),requested_ip:none})
+let _=dhcp_on_packet(mut cli,bad_mac_ack).unwrap()
+assert cli.state==DhcpState.Requesting
+// 4. Genuine matching ACK -> Bound
+let good_ack=encode_dhcp(DhcpMessage{op:2,xid:0x11223344,yiaddr:offered_ip,siaddr:srv_ip,chaddr:mac,msg_type:DHCP_ACK,server_id:some(srv_ip),requested_ip:none})
+let _=dhcp_on_packet(mut cli,good_ack).unwrap()
+assert cli.state==DhcpState.Bound and cli.assigned_ip==some(offered_ip)
 }

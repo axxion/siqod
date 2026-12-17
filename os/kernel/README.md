@@ -1,18 +1,33 @@
 # `os/kernel` (`siqodos_kernel`)
 
-Phase 5 bare-metal x86-64 SMP + 4-QoS Tickless + `@naked` LSTAR + Disk ELF64 + VirtIO-net + Ring 3 Microkernel image (`--target uefi-x86_64`) for SiqodOS.
+Phase 6 bare-metal x86-64 microkernel (`--target uefi-x86_64`) for SiqodOS: SMP-4, 4-QoS Tickless LAPIC, `@naked` LSTAR with full callee-saved context save, hardware SMEP/SMAP, VirtIO-blk + `cas_fs`/VFS persistence, VirtIO-net (`ARP`/`ICMP`/`DHCP`/`DNS`/`TCP`), PS/2 keyboard input, and real compiled `--target x86_64-none` Ring 3 userland ELF64s (`init`, `shell`, `ls`, `cat`, `ping`, `dns`, `tcp`, `sec_bad`, `hello`).
 
-## What It Verifies Live in QEMU+OVMF (`-cpu qemu64,+smep,+smap -smp 4` + VirtIO-blk + VirtIO-net `-netdev user`)
-1. **Native `@naked fn lstar_entry()` (`REQ-006`) & Hardware SMEP/SMAP (`F004_EFAULT_GUARD_OK`):** Uses `@naked` + `x86.fn_addr(lstar_entry)` for `IA32_LSTAR` (zero hand-encoded LSTAR trampoline bytes) and `IA32_FMASK = 0x40700` (clears `AC/DF/IF/TF`). Enables `CR4.SMEP` (bit 20) and `CR4.SMAP` (bit 21) (`CR4 = 0x300668`), unmaps the low 2 MiB (`PD[0] = 0`) in user PML4s, routes every syscall through `kernel_core.syscall.validate_raw_syscall`, and validates user pointers via 4-level PML4 `copy_from_user_to_com1`.
-2. **Live VirtIO-net + `os/libs/net_stack` (`NET_ARP_ICMP_DHCP_OK`):** Discovers Legacy VirtIO-net (`0x1AF4:0x1000`), initializes dual RX/TX virtqueues, and completes real ARP (`10.0.2.2`), ICMP Echo Ping/Reply, and 4-way DHCP lease (`10.0.2.15` from `10.0.2.2`) against QEMU `-netdev user`.
-3. **Real Compiled `--target x86_64-none` Siqod ELF64 from Disk (`ELF64_DISK_EXEC_OK`):** Reads `os/user/hello_user.sq` (compiled with `--target x86_64-none --base 0x8000400000`) from VirtIO-blk Sectors 3..19, validates W^X via `kernel_core.elf_loader.parse_elf64`, maps its `PT_LOAD` segments into an isolated Ring 3 `CR3`, executes it in Ring 3 (`io.print` -> `SYS_WRITE`, `proc.exit(0)` -> `SYS_EXIT`).
-4. **F-007 BDF-Bound Device CSpace, `SYS_DMA_ALLOC`/`SYS_IRQ_WAIT`, & Aligned I/O Window (`F007_BDF_IO_GUARD_OK`):** Enforces real per-process Kernel CSpaces via `cap.cspace.check_slot_nopanic` / `can_derive_nopanic`.
-5. **SMP 4-Core Wakeup (`SMP_4CORE_ATOMIC_OK`), 4-QoS Tickless One-Shot Scheduler + Aging (`SCHED_QOS_AGING_OK`), Ring 3 Fault Isolation (`PROC1_FAULT_ISOLATED`), `Cap.None` Denial (`FS_UNAUTH_DENIED_OK`), and VirtIO-blk CoW FS Persistence (`FS_BOOT1_COMMIT_OK` / `qemu-exit: 49`, `FS_PERSIST_REMOUNT_OK` / `qemu-exit: 51`).**
+## Disk Image Layout (`os/tools/mkdisk.sh`)
+The VirtIO-blk raw disk image (`256 KiB` = `512` sectors of `512` bytes) uses a deterministic, non-overlapping layout:
+- **Sectors `0..1`:** `cas_fs` dual copy-on-write superblocks (Superblock A / B, alternating generation).
+- **Sectors `2..31`:** `cas_fs` content-addressed file data and directory index blocks (`30` sectors).
+- **Sector `32` (`SQDIR001`):** Packed ELF64 directory header:
+  - Bytes `0..7`: ASCII magic `"SQDIR001"`
+  - Bytes `8..11`: `U32` little-endian program count (`1..15`)
+  - Bytes `32 + i*32`: up to 15 entries, each `32` bytes (`name[16]` NUL-padded ASCII, `start_sector: U32 LE`, `byte_len: U32 LE`, `reserved[8]`)
+- **Sectors `33..N`:** Contiguous `--target x86_64-none --base 0x8000400000` compiled ELF64 images packed on 512-byte sector boundaries.
 
-## Building & Running in WSL Ubuntu QEMU+OVMF
+Build the disk image from compiled userland ELF64s in WSL:
 ```sh
-siq build os/kernel --target uefi-x86_64 -o KERNELX64.EFI
-SIQ_QEMU_EXIT_DEVICE=1 SIQ_QEMU_LOCK=/root/linux-slot.lock SIQ_QEMU_LOCK_WAIT=600 \
-  SIQ_QEMU_ARGS="-smp 4 -drive file=disk.img,format=raw,if=none,id=d0 -device virtio-blk-pci,drive=d0,disable-modern=on" \
-  bash compiler/tests/uefi/run_qemu.sh KERNELX64.EFI 45
+bash os/tools/mkdisk.sh disk.img \
+  init=init.elf shell=shell.elf ls=ls.elf cat=cat.elf \
+  ping=ping.elf dns=dns.elf tcp=tcp_cli.elf sec_bad=sec_bad.elf hello=hello_user.elf
 ```
+
+## OVMF PXE/HTTP Boot Delay Workaround (`virtio-net-pci`)
+When `virtio-net-pci` is attached, OVMF's built-in `VirtioNetDxe` attempts PXEv4/PXEv6/HTTPv4/HTTPv6 boot (~150s+ delay) before falling back to the UEFI Shell. To boot immediately (~2s):
+1. Pass `romfile=` on the VirtIO-net device (`-device virtio-net-pci,netdev=n0,disable-modern=on,romfile=`) and `-boot menu=off`.
+2. Place `KERNELX64.EFI` at `\EFI\BOOT\BOOTX64.EFI` on the `fat:rw:` ESP drive (or increase the QEMU timeout when booting via the UEFI Shell).
+
+## What Phase 6 Verifies Live in QEMU+OVMF
+1. **Hardened Kernel & Hardware Tests:** `CR4.SMEP | CR4.SMAP` (`0x300668`), `@naked fn lstar_entry()`, `NET_ARP_ICMP_DHCP_OK`, `SMP_4CORE_ATOMIC_OK`, `SCHED_QOS_AGING_OK`, and Ring 3 fault isolation (`PROC1_FAULT_ISOLATED`). Unimplemented syscalls (including `SYS_VMO_MAP`, `SYS_VMO_UNMAP`, `SYS_CAP_DERIVE`, `SYS_CAP_REVOKE`, `SYS_SLEEP_NS`) are validated by the single-source `kernel_core.syscall.validate_raw_syscall` table and explicitly return `ERR_ENOSYS` (no silent no-ops).
+2. **`init` + `sec_bad` Security Negative Suite (`INIT_ELF64_UP`, `SEC_BAD_INPUTS_REJECTED_OK`):** Kernel loads `init.elf` from `SQDIR001`; `init` spawns `sec_bad.elf`, which deliberately sends path traversal (`../../etc/passwd`), oversized paths/payloads, unknown IPC ops, and missing-file reads — all rejected cleanly.
+3. **Interactive PS/2 `sendkey` Shell (`SHELL_READY`, `merhaba`):** `init` spawns `shell.elf`; QEMU monitor sends `"echo merhaba\n"` via `sendkey`, decoded by `console_shell.ps2_kbd` + `line_edit` and echoed as `merhaba`.
+4. **Real Compiled ELF64 Utilities & `cas_fs`/VFS Persistence:**
+   - **Boot 1 (`PHASE6_BOOT1_PASS`, `qemu-exit: 49`):** `echo x > a.txt` (persisted to VirtIO-blk Sectors `0..31`), `ls` (`LS_OK:a.txt`), `cat a.txt` (`CAT_OK:x`), `run hello` (`ELF64_DISK_EXEC_OK`), `ip` (`IP_OK:10.0.2.15/24 gw=10.0.2.2`), `ping` (`PING_ELF_OK`), `dns` (`DNS_ELF_OK`, UDP 53 to `10.0.2.3`), and `tcp` (`TCP_ECHO_ELF_OK`, TCP echo against `os/tools/tcp_echo_srv.sq` at `10.0.2.2:18080`).
+   - **Boot 2 (`PHASE6_BOOT2_PASS`, `qemu-exit: 51`, same `disk.img` after reboot):** Confirms `a.txt` (`"x"`) persisted across reboot via `ls.elf` (`LS_OK:a.txt`) and `cat.elf` (`CAT_OK:x`).

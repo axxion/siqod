@@ -7,6 +7,8 @@ use mm.buddy
 use net_stack.eth_arp
 use net_stack.ipv4_icmp
 use net_stack.udp_dhcp
+use net_stack.dns
+use net_stack.tcp
 fn zero_pages(phys:U64,count:U64)!unsafe{
 unsafe{
 let words=count*512
@@ -185,6 +187,9 @@ let len_p:Ptr[U32]=Ptr.from_addr(u_elem+4)
 let desc_id=id_p.read_volatile().to[U64]()
 let total_len=len_p.read_volatile().to[Int]()
 n.rx_last_used=n.rx_last_used.wrap_add(1)
+if desc_id>=4 or total_len<0 or total_len>2048{
+return none
+}
 var out=bytebuf.new()
 if total_len>10{
 let src:Ptr[U8]=Ptr.from_addr(n.rx_bufs+desc_id*2048+10)
@@ -343,4 +348,198 @@ none=>break
 tries+=1
 }
 (arp_ok,icmp_ok,dhcp_ok)
+}
+/// Send an ICMP Echo Request to `10.0.2.2` and verify Echo Reply over VirtIO-net.
+pub fn net_ping_gw(mut pm:buddy.BuddyPmm,bar0:U64)->Bool!ring0!unsafe{
+let r=run_live_net_tests(mut pm,bar0)
+r.0 and r.1
+}
+/// Resolve gateway MAC (`10.0.2.2`), send an RFC 1035 DNS A-record query to QEMU SLIRP DNS (`10.0.2.3:53`),
+/// and verify a valid DNS response (`QR=1`, matching TXID) arrives over UDP!
+pub fn net_dns_query_live(mut pm:buddy.BuddyPmm,bar0:U64)->Bool!ring0!unsafe{
+var vnet=match init_virtio_net(mut pm,bar0){
+ok(n)=>n
+err(_)=>return false
+}
+let cli_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
+let gw_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
+let dns_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:3}
+// 1. Resolve gateway MAC via ARP
+let arp_req=eth_arp.encode_arp(eth_arp.ArpPacket{oper:eth_arp.ARP_OP_REQUEST,sha:vnet.mac,spa:cli_ip,tha:eth_arp.mac_zero(),tpa:gw_ip}).unwrap()
+net_tx(mut vnet,eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:vnet.mac,ethertype:eth_arp.ETH_TYPE_ARP,payload:arp_req}).unwrap())
+var gw_mac=eth_arp.mac_broadcast()
+var got_mac=false
+var t=0
+while not got_mac and t<8{
+match net_rx_poll(mut vnet,2000000){
+some(raw)=>{
+match eth_arp.decode_eth(raw){
+ok(ef)=>{
+if ef.ethertype==eth_arp.ETH_TYPE_ARP{
+match eth_arp.decode_arp(ef.payload){
+ok(ap)=>{
+if ap.oper==eth_arp.ARP_OP_REPLY and ap.spa==gw_ip{
+gw_mac=ap.sha
+got_mac=true
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+none=>break
+}
+t+=1
+}
+if not got_mac{
+return false
+}
+// 2. Send DNS A-record query (`txid=0x51D5`) to QEMU SLIRP DNS `10.0.2.3:53`
+let q=dns.encode_dns_query(0x51D5,"localhost").unwrap()
+let u=udp_dhcp.encode_udp(cli_ip,dns_ip,udp_dhcp.UdpPacket{src_port:53000,dst_port:dns.DNS_PORT,payload:q}).unwrap()
+let ip_p=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:10,flags_frag:ipv4_icmp.FLAG_DF,ttl:64,proto:ipv4_icmp.PROTO_UDP,src:cli_ip,dst:dns_ip,payload:u}).unwrap()
+net_tx(mut vnet,eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:vnet.mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:ip_p}).unwrap())
+t=0
+while t<12{
+match net_rx_poll(mut vnet,3000000){
+some(raw)=>{
+match eth_arp.decode_eth(raw){
+ok(ef)=>{
+if ef.ethertype==eth_arp.ETH_TYPE_IPV4{
+match ipv4_icmp.decode_ipv4(ef.payload){
+ok(ip)=>{
+if ip.proto==ipv4_icmp.PROTO_UDP{
+match udp_dhcp.decode_udp(ip.src,ip.dst,ip.payload){
+ok(up)=>{
+if up.dst_port==53000{
+if dns.decode_dns_response(up.payload,0x51D5).is_ok(){
+return true
+}
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+none=>break
+}
+t+=1
+}
+false
+}
+/// Real TCP client over VirtIO-net + `net_stack.tcp`:
+/// 3-way handshake -> send `payload` -> receive echoed bytes from `10.0.2.2:<port>` -> FIN close!
+pub fn net_tcp_echo_live(mut pm:buddy.BuddyPmm,bar0:U64,port:U16,payload:Bytes)->Res[Bytes,Str]!ring0!unsafe{
+var vnet=init_virtio_net(mut pm,bar0)?
+let cli_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
+let gw_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
+// 1. Resolve gateway MAC via ARP
+let arp_req=eth_arp.encode_arp(eth_arp.ArpPacket{oper:eth_arp.ARP_OP_REQUEST,sha:vnet.mac,spa:cli_ip,tha:eth_arp.mac_zero(),tpa:gw_ip}).unwrap()
+net_tx(mut vnet,eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:vnet.mac,ethertype:eth_arp.ETH_TYPE_ARP,payload:arp_req}).unwrap())
+var gw_mac=eth_arp.mac_broadcast()
+var got_mac=false
+var t=0
+while not got_mac and t<8{
+match net_rx_poll(mut vnet,2000000){
+some(raw)=>{
+match eth_arp.decode_eth(raw){
+ok(ef)=>{
+if ef.ethertype==eth_arp.ETH_TYPE_ARP{
+match eth_arp.decode_arp(ef.payload){
+ok(ap)=>{
+if ap.oper==eth_arp.ARP_OP_REPLY and ap.spa==gw_ip{
+gw_mac=ap.sha
+got_mac=true
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+none=>break
+}
+t+=1
+}
+if not got_mac{
+return err("ARP resolution failed for TCP gateway")
+}
+// 2. TCP 3-way handshake + data send + echo receive + FIN
+var conn=tcp.new_tcp_client(42000,port,1000)
+let syn=tcp.tcp_connect(mut conn,0)?
+let syn_t=tcp.encode_tcp(cli_ip,gw_ip,syn)?
+let syn_i=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:20,flags_frag:ipv4_icmp.FLAG_DF,ttl:64,proto:ipv4_icmp.PROTO_TCP,src:cli_ip,dst:gw_ip,payload:syn_t})?
+net_tx(mut vnet,eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:vnet.mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:syn_i})?)
+var data_sent=false
+var fin_sent=false
+var tick:U64=1
+while tick<30{
+match net_rx_poll(mut vnet,2000000){
+some(raw)=>{
+match eth_arp.decode_eth(raw){
+ok(ef)=>{
+if ef.ethertype==eth_arp.ETH_TYPE_IPV4{
+match ipv4_icmp.decode_ipv4(ef.payload){
+ok(ip)=>{
+if ip.proto==ipv4_icmp.PROTO_TCP and ip.src==gw_ip{
+match tcp.decode_tcp(ip.src,ip.dst,ip.payload){
+ok(seg)=>{
+match tcp.tcp_on_segment(mut conn,seg,tick){
+some(rep)=>{
+let rt=tcp.encode_tcp(cli_ip,gw_ip,rep).unwrap()
+let ri=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:21,flags_frag:ipv4_icmp.FLAG_DF,ttl:64,proto:ipv4_icmp.PROTO_TCP,src:cli_ip,dst:gw_ip,payload:rt}).unwrap()
+net_tx(mut vnet,eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:vnet.mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:ri}).unwrap())
+}
+none=>{}
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+none=>{}
+}
+if conn.state==tcp.TcpState.Established and not data_sent{
+let ds=tcp.tcp_send_data(mut conn,payload,tick)?
+let dt=tcp.encode_tcp(cli_ip,gw_ip,ds)?
+let di=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:22,flags_frag:ipv4_icmp.FLAG_DF,ttl:64,proto:ipv4_icmp.PROTO_TCP,src:cli_ip,dst:gw_ip,payload:dt})?
+net_tx(mut vnet,eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:vnet.mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:di})?)
+data_sent=true
+}
+if conn.recv_buf.len()>=payload.len(){
+if not fin_sent and conn.state==tcp.TcpState.Established{
+match tcp.tcp_close(mut conn,tick){
+ok(fn_seg)=>{
+let ft=tcp.encode_tcp(cli_ip,gw_ip,fn_seg).unwrap()
+let fi=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:23,flags_frag:ipv4_icmp.FLAG_DF,ttl:64,proto:ipv4_icmp.PROTO_TCP,src:cli_ip,dst:gw_ip,payload:ft}).unwrap()
+net_tx(mut vnet,eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:vnet.mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:fi}).unwrap())
+fin_sent=true
+}
+err(_)=>{}
+}
+}
+return ok(conn.recv_buf)
+}
+tick+=1
+}
+err("TCP echo timed out")
 }

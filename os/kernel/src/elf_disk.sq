@@ -1,10 +1,13 @@
-// Load a real compiled `--target x86_64-none` Siqod ELF64 binary from VirtIO-blk disk
-// (Sector 3 header "SQELF001" + Sectors 4..N payload), validate it with `kernel_core.elf_loader`,
-// and map its W^X `PT_LOAD` segments + user stack into an isolated Ring 3 PML4 (`PML4[1]`, `PD[0]=0`).
+// VirtIO-blk sector read/write driver, `cas_fs.block_dev.BlockDevice` implementation
+// over Sectors 0..31, and named ELF64 program loader from Sector 32 ("SQDIR001").
+use std.bytebuf
 use std.x86
 use arch_x86.pml4
 use mm.buddy
 use kernel_core.elf_loader
+pub const USER_IPC_VA:U64=0x00000080005F0000
+pub const DIR_SECTOR:U64=32
+pub const FS_SECTOR_COUNT:Int=32
 fn zero_page(phys:U64)!unsafe{
 unsafe{
 let p:Ptr[U64]=Ptr.from_addr(phys)
@@ -26,17 +29,15 @@ i+=1
 }
 }
 }
-/// Read `count` 512-byte sectors starting at `start_sector` from Legacy VirtIO-blk BAR0 via DMA.
-fn read_virtio_blk_sectors(bar0_u64:U64,dma_pa:U64,start_sector:U64,count:Int)->Res[List[U8],Str]!ring0!unsafe{
+/// Perform one Legacy VirtIO-blk 512-byte sector READ (`is_write=false`) or WRITE (`is_write=true`).
+pub fn virtio_blk_sector_io(bar0_u64:U64,dma_pa:U64,sector:U64,is_write:Bool,wdata:Bytes)->Res[Bytes,Str]!ring0!unsafe{
 unsafe{
 let bar0=bar0_u64.to[U16]()
-// Zero 4-page DMA buffer
 var z:U64=0
 while z<4{
 zero_page(dma_pa+z*4096)
 z+=1
 }
-// Legacy VirtIO-blk init
 x86.out8(bar0+0x12,0)
 x86.out8(bar0+0x12,3)
 x86.out32(bar0+0x04,0)
@@ -50,20 +51,25 @@ let dat_pa=dma_pa+0x3040
 let sts_pa=dma_pa+0x3240
 let avail_pa=dma_pa+qsize*16
 let used_idx_p:Ptr[U16]=Ptr.from_addr(dma_pa+used_off+2)
-var out:List[U8]=[]
-var vq_idx:U16=0
-var s=0
-while s<count{
-// Header: type=0 (READ), reserved=0, sector=start_sector + s
+if is_write{
+if wdata.len()!=512{
+return err("write sector requires 512 bytes")
+}
+let dp:Ptr[U8]=Ptr.from_addr(dat_pa)
+var j=0
+while j<512{
+dp.offset(j).write_volatile(wdata.byte_at(j).to[U8]())
+j+=1
+}
+}
 let h_t:Ptr[U32]=Ptr.from_addr(hdr_pa)
 let h_r:Ptr[U32]=Ptr.from_addr(hdr_pa+4)
 let h_s:Ptr[U64]=Ptr.from_addr(hdr_pa+8)
-h_t.write_volatile(0)
+h_t.write_volatile(if is_write{1}else{0})
 h_r.write_volatile(0)
-h_s.write_volatile(start_sector+s.to[U64]())
+h_s.write_volatile(sector)
 let st_p:Ptr[U8]=Ptr.from_addr(sts_pa)
 st_p.write_volatile(0xFF)
-// 3-descriptor chain
 let d0a:Ptr[U64]=Ptr.from_addr(dma_pa)
 let d0l:Ptr[U32]=Ptr.from_addr(dma_pa+8)
 let d0f:Ptr[U16]=Ptr.from_addr(dma_pa+12)
@@ -78,7 +84,7 @@ let d1f:Ptr[U16]=Ptr.from_addr(dma_pa+28)
 let d1n:Ptr[U16]=Ptr.from_addr(dma_pa+30)
 d1a.write_volatile(dat_pa)
 d1l.write_volatile(512)
-d1f.write_volatile(3)
+d1f.write_volatile(if is_write{1}else{3})
 d1n.write_volatile(2)
 let d2a:Ptr[U64]=Ptr.from_addr(dma_pa+32)
 let d2l:Ptr[U32]=Ptr.from_addr(dma_pa+40)
@@ -88,59 +94,105 @@ d2a.write_volatile(sts_pa)
 d2l.write_volatile(1)
 d2f.write_volatile(2)
 d2n.write_volatile(0)
-let slot=vq_idx.to[U64]()&(qsize-1)
-let rslot:Ptr[U16]=Ptr.from_addr(avail_pa+4+slot*2)
+let rslot:Ptr[U16]=Ptr.from_addr(avail_pa+4)
 rslot.write_volatile(0)
-vq_idx=vq_idx.wrap_add(1)
 let aidx:Ptr[U16]=Ptr.from_addr(avail_pa+2)
-aidx.write_volatile(vq_idx)
+aidx.write_volatile(1)
 x86.out16(bar0+0x10,0)
 var spins=0
-while used_idx_p.read_volatile()!=vq_idx and spins<5000000{
+while used_idx_p.read_volatile()!=1 and spins<5000000{
 x86.pause()
 spins+=1
 }
-if st_p.read_volatile()!=0{
-return err("virtio-blk sector read failed")
+let st=st_p.read_volatile()
+x86.out8(bar0+0x12,0)
+if st!=0{
+return err("virtio-blk sector I/O failed")
 }
+var out=bytebuf.new()
+if not is_write{
 let dp:Ptr[U8]=Ptr.from_addr(dat_pa)
 var j=0
 while j<512{
-out.push(dp.offset(j).read_volatile())
+out.push(dp.offset(j).read_volatile().to[Int]())
+j+=1
+}
+}
+ok(out.finish())
+}
+}
+fn read_virtio_blk_sectors(bar0_u64:U64,dma_pa:U64,start_sector:U64,count:Int)->Res[List[U8],Str]!ring0!unsafe{
+var out:List[U8]=[]
+var s=0
+while s<count{
+let sec=virtio_blk_sector_io(bar0_u64,dma_pa,start_sector+s.to[U64](),false,Bytes.of([]))?
+var j=0
+while j<512{
+out.push(sec.byte_at(j).to[U8]())
 j+=1
 }
 s+=1
 }
-// Reset device cleanly so Ring 3 FS service can re-initialize it later
-x86.out8(bar0+0x12,0)
 ok(out)
 }
+fn name_matches_entry(sec:Bytes,off:Int,name:Str)->Bool{
+if name.byte_len()==0 or name.byte_len()>16{
+return false
 }
-/// Read the ELF64 binary stored at Disk Sector 3 ("SQELF001" + 4B little-endian byte_len) + Sectors 4..N,
-/// validate it with `kernel_core.elf_loader.parse_elf64`, and build an isolated Ring 3 CR3 (`(cr3, entry, stack_top)`).
-pub fn load_elf64_from_disk(mut pm:buddy.BuddyPmm,base_pml4:U64,hhdm_pdpt:U64,hhdm_va:U64,bar0:U64,dma_pa:U64)->Res[(U64,U64,U64),Str]!ring0!unsafe{
+var i=0
+while i<16{
+let b=sec.byte_at(off+i)
+if i<name.byte_len(){
+if b!=name.byte_at(i){
+return false
+}
+}else{
+if b!=0{
+return false
+}
+}
+i+=1
+}
+true
+}
+/// Look up `prog_name` in Sector 32 ("SQDIR001"), load its ELF64 from disk, validate W^X with
+/// `kernel_core.elf_loader.parse_elf64`, and map it + `USER_IPC_VA` into an isolated Ring 3 PML4.
+pub fn load_named_elf_from_disk(mut pm:buddy.BuddyPmm,base_pml4:U64,hhdm_pdpt:U64,hhdm_va:U64,bar0:U64,dma_pa:U64,prog_name:Str,ipc_pa:U64)->Res[(U64,U64,U64),Str]!ring0!unsafe{
 unsafe{
-// Read Sector 3 descriptor ("SQELF001" + u32_le byte_len at offset 8)
-let hdr_sec=read_virtio_blk_sectors(bar0,dma_pa,3,1)?
-// Verify "SQELF001" (`53 51 45 4C 46 30 30 31`)
-if hdr_sec[0]!=0x53 or hdr_sec[1]!=0x51 or hdr_sec[2]!=0x45 or hdr_sec[3]!=0x4C or hdr_sec[4]!=0x46 or hdr_sec[5]!=0x30 or hdr_sec[6]!=0x30 or hdr_sec[7]!=0x31{
-return err("disk sector 3 missing SQELF001 header")
+let dir_sec=virtio_blk_sector_io(bar0,dma_pa,DIR_SECTOR,false,Bytes.of([]))?
+if dir_sec.byte_at(0)!=0x53 or dir_sec.byte_at(1)!=0x51 or dir_sec.byte_at(2)!=0x44 or dir_sec.byte_at(3)!=0x49 or dir_sec.byte_at(4)!=0x52 or dir_sec.byte_at(5)!=0x30 or dir_sec.byte_at(6)!=0x30 or dir_sec.byte_at(7)!=0x31{
+return err("disk sector 32 missing SQDIR001 directory header")
 }
-let elf_len=hdr_sec[8].to[Int]()|(hdr_sec[9].to[Int]()<<8)|(hdr_sec[10].to[Int]()<<16)|(hdr_sec[11].to[Int]()<<24)
-if elf_len<64 or elf_len>65536{
-return err("disk ELF64 length out of bounds")
+let count=dir_sec.u32_le(8).unwrap()
+if count<=0 or count>15{
+return err("invalid SQDIR001 entry count")
+}
+var start_sec:U64=0
+var elf_len:Int=0
+var found=false
+var e=0
+while e<count{
+let off=32+e*32
+if name_matches_entry(dir_sec,off,prog_name){
+start_sec=dir_sec.u32_le(off+16).unwrap().to[U64]()
+elf_len=dir_sec.u32_le(off+20).unwrap()
+found=true
+break
+}
+e+=1
+}
+if not found or elf_len<64 or elf_len>65536{
+return err("ELF program not found in SQDIR001")
 }
 let nsec=(elf_len+511)/512
-let raw_padded=read_virtio_blk_sectors(bar0,dma_pa,4,nsec)?
+let raw_padded=read_virtio_blk_sectors(bar0,dma_pa,start_sec,nsec)?
 var elf_bytes:List[U8]=[]
 var i=0
 while i<elf_len{
 elf_bytes.push(raw_padded[i])
 i+=1
 }
-// Parse & validate W^X ELF64 via `os/libs/kernel_core.elf_loader`!
 let img=elf_loader.parse_elf64(elf_bytes)?
-// Build isolated Ring 3 PML4 (with PD[0] unmapped + Higher-Half supervisor tables + PML4[1] user PT)
 let proc_pml4=buddy.alloc(mut pm,0)?
 let proc_pdpt0=buddy.alloc(mut pm,0)?
 let proc_pd0=buddy.alloc(mut pm,0)?
@@ -177,28 +229,32 @@ pdpt_u.offset(pml4.pdpt_idx(base_va)).write(proc_pd_u|pml4.FLAG_PRESENT|pml4.FLA
 let pd_u:Ptr[U64]=Ptr.from_addr(proc_pd_u)
 pd_u.offset(pml4.pd_idx(base_va)).write(proc_pt_u|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
 let pt_u:Ptr[U64]=Ptr.from_addr(proc_pt_u)
-// Map every PT_LOAD segment with strict W^X (`user_rx` or `user_rw`)
 for seg in img.segments{
 let perms=if seg.executable{pml4.user_rx()}else{pml4.user_rw()}
-var off:U64=0
-while off<seg.memsz{
+// F-014: Match `proc.spawn_from_elf` page-aligned range + intra-page offset copy
+let first_page=seg.vaddr&~4095
+let page_off=seg.vaddr&4095
+let pages=(page_off+seg.memsz+4095)/4096
+var p:U64=0
+while p<pages{
 let frame=buddy.alloc(mut pm,0)?
 zero_page(frame)
-if off<seg.filesz{
+let page_va=first_page+p*4096
 let dst:Ptr[U8]=Ptr.from_addr(frame)
 var j:U64=0
-while j<4096 and off+j<seg.filesz{
-dst.offset(j.to[Int]()).write(elf_bytes[(seg.offset+off+j).to[Int]()])
+while j<4096{
+let cur_va=page_va+j
+if cur_va>=seg.vaddr and cur_va-seg.vaddr<seg.filesz{
+dst.offset(j.to[Int]()).write(elf_bytes[(seg.offset+(cur_va-seg.vaddr)).to[Int]()])
+}
 j+=1
 }
-}
-let page_va=(seg.vaddr+off)&~4095
 pt_u.offset(pml4.pt_idx(page_va)).write(pml4.make_leaf_entry(frame,perms,false)?)
-off+=4096
+p+=1
 }
 }
-// Map 4-page Ring 3 stack at `0x80_0048_0000 .. 0x80_0048_4000` (inside same PD[2]!)
-let stack_base:U64=0x0000008000480000
+// Map 4-page user stack at `0x80_0058_0000..0x80_0058_4000` + 1-page IPC shared buffer at `0x80_005F_0000`
+let stack_base:U64=0x0000008000580000
 var sk:U64=0
 while sk<4{
 let sf=buddy.alloc(mut pm,0)?
@@ -206,6 +262,7 @@ zero_page(sf)
 pt_u.offset(pml4.pt_idx(stack_base+sk*4096)).write(pml4.make_leaf_entry(sf,pml4.user_rw(),false)?)
 sk+=1
 }
+pt_u.offset(pml4.pt_idx(USER_IPC_VA)).write(pml4.make_leaf_entry(ipc_pa,pml4.user_rw(),false)?)
 ok((proc_pml4,img.entry,stack_base+16384))
 }
 }

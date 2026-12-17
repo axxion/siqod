@@ -3,18 +3,22 @@
 SiqodOS is a bare-metal x86-64 UEFI capability microkernel written in 100% Siqod.
 
 ## Active Scope
-Phases 0–3 are active:
-- Pure, host-testable kernel core libraries under `libs/` (`arch_x86`, `boot_parse`, `cap`, `console_shell`, `fs`, `hw_model`, `ipc`, `kernel_core`, `klog`, `mm`, `net_stack`, `proc_vm`, `user_bin`).
-- Phase 1 bare-metal UEFI x86-64 kernel under `boot/` (`siqodos_boot`, `--target uefi-x86_64`, verified live in QEMU+OVMF).
-- Phase 2 + Phase 3 bare-metal Ring 3 microkernel under `kernel/` (`siqodos_kernel`, `--target uefi-x86_64`: `TSS.RSP0`, `x86.enter_user`, `syscall`/`sysretq`, fault isolation, LAPIC timer preemption, blocking/waking Ring 3 IPC ping-pong, monotone capability delegation, and user-mode VirtIO-blk driver reading Sector 0 from QEMU `-drive`).
-- Built-in local LLM runtime and AI-first intent shell (Phases 4–5) are deferred until the language and kernel core mature.
+Phases 0–6 (kernel core, Ring 3 ELF64 userland, VFS/`cas_fs`, networking, and security hardening) are implemented and verified:
+- Pure, host-testable kernel and service libraries under `libs/` (`arch_x86`, `boot_parse`, `cap`, `console_shell`, `fs`, `hw_model`, `ipc`, `kernel_core`, `klog`, `mm`, `net_stack`, `proc_vm`, `user_bin`).
+- Phase 1 bare-metal UEFI x86-64 boot image under `boot/` (`siqodos_boot`, `--target uefi-x86_64`).
+- Phase 6 bare-metal Ring 3 microkernel under `kernel/` (`siqodos_kernel`, `--target uefi-x86_64`): `@naked` `IA32_LSTAR`, hardware `CR4.SMEP`/`CR4.SMAP`, SMP-4, 4-QoS tickless LAPIC scheduler, VirtIO-blk + `cas_fs`/VFS persistence across reboot, VirtIO-net (`ARP`/`ICMP`/`DHCP`/`DNS`/`TCP`), and PS/2 keyboard input.
+- Real compiled Ring 3 userland ELF64 programs (`--target x86_64-none --base 0x8000400000`) under `user/`: `init.sq`, `shell.sq`, `ls.sq`, `cat.sq`, `ping.sq`, `dns.sq`, `tcp_cli.sq`, `sec_bad.sq`, `hello_user.sq`.
+- Disk builder and pure-Siqod test tools under `tools/`: `mkdisk.sh`, `tcp_echo_srv.sq`, `run_qemu.sh`.
+- Built-in local LLM runtime and AI-first intent shell remain deferred until the language and kernel core mature.
 
 ## Documentation
 - [docs/RESEARCH.md](docs/RESEARCH.md) — Literature synthesis and compiler audit
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System and security architecture
 - [docs/ROADMAP.md](docs/ROADMAP.md) — Phased engineering roadmap and verification gates
+- [kernel/README.md](kernel/README.md) — Phase 6 kernel verification, disk layout, and OVMF PXE workaround
+- [tools/README.md](tools/README.md) — `mkdisk.sh`, `tcp_echo_srv.sq`, and QEMU runner notes
 - [REQUESTS.md](REQUESTS.md) — Open compiler requests coordinated with the main Siqod compiler track
-- [FRICTION.md](FRICTION.md) — Language and tooling friction notes from OS library development
+- [FRICTION.md](FRICTION.md) — Language and tooling friction notes from OS library and kernel development
 
 ## Running Host Tests
 Each package under `libs/` is a standalone pure Siqod package with zero `unsafe` code and zero external dependencies:

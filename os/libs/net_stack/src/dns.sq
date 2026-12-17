@@ -1,0 +1,183 @@
+// RFC 1035 DNS A-record query encoder and response decoder (UDP port 53).
+// Strictly bounds-checked with compression pointer hop limits (never traps on malformed packets).
+use std.bytebuf
+use pkg.eth_arp
+pub const DNS_PORT:U16=53
+pub const DNS_TYPE_A:U16=1
+pub const DNS_CLASS_IN:U16=1
+@derive(Eq,Show)
+pub struct DnsResponse{
+pub txid:U16
+pub rcode:U8
+pub ancount:U16
+pub first_a:Opt[eth_arp.Ipv4Addr]
+}
+/// Encode a standard RFC 1035 recursive A-record DNS query for `hostname` (e.g. `"example.com"`).
+pub fn encode_dns_query(txid:U16,hostname:Str)->Res[Bytes,Str]{
+if hostname.byte_len()==0 or hostname.byte_len()>253{
+return err("invalid DNS hostname length")
+}
+var b=bytebuf.new()
+b.put_u16_be(txid.to[Int]())
+b.put_u16_be(0x0100) // Standard query, RD=1
+b.put_u16_be(1) // QDCOUNT=1
+b.put_u16_be(0) // ANCOUNT=0
+b.put_u16_be(0) // NSCOUNT=0
+b.put_u16_be(0) // ARCOUNT=0
+// Encode QNAME labels
+var start=0
+var i=0
+let n=hostname.byte_len()
+while i<=n{
+if i==n or hostname.byte_at(i)==46{
+let llen=i-start
+if llen==0 or llen>63{
+return err("invalid DNS label length")
+}
+b.push(llen)
+var k=start
+while k<i{
+b.push(hostname.byte_at(k))
+k+=1
+}
+start=i+1
+}
+i+=1
+}
+b.push(0) // Root label terminator
+b.put_u16_be(DNS_TYPE_A.to[Int]())
+b.put_u16_be(DNS_CLASS_IN.to[Int]())
+ok(b.finish())
+}
+/// Skip a DNS domain name (handling RFC 1035 `0xC0` compression pointers safely with bounded steps).
+fn skip_dns_name(raw:Bytes,start:Int)->Res[Int,Str]{
+var pos=start
+var steps=0
+while pos<raw.len()and steps<64{
+let b=raw.byte_at(pos)
+if b==0{
+return ok(pos+1)
+}
+if(b&0xC0)==0xC0{
+if pos+1>=raw.len(){
+return err("truncated DNS compression pointer")
+}
+let ptr_off=((b&0x3F)<<8)|raw.byte_at(pos+1)
+if ptr_off>=pos or ptr_off>=raw.len(){
+return err("invalid forward or out-of-bounds DNS compression pointer")
+}
+return ok(pos+2)
+}
+if(b&0xC0)!=0{
+return err("invalid DNS label prefix")
+}
+pos+=1+b
+steps+=1
+}
+err("unterminated or cyclic DNS name")
+}
+/// Decode an RFC 1035 DNS response packet and extract the first IPv4 A record if present.
+pub fn decode_dns_response(raw:Bytes,expected_txid:U16)->Res[DnsResponse,Str]{
+if raw.len()<12 or raw.len()>512{
+return err("DNS packet length out of 12..=512 range")
+}
+let txid=raw.u16_be(0).unwrap().to[U16]()
+if txid!=expected_txid{
+return err("DNS transaction ID mismatch")
+}
+let flags=raw.u16_be(2).unwrap()
+if(flags&0x8000)==0{
+return err("DNS packet is not a response (QR=0)")
+}
+let rcode=(flags&0x0F).to[U8]()
+let qdcount=raw.u16_be(4).unwrap()
+let ancount=raw.u16_be(6).unwrap()
+if qdcount>8 or ancount>16{
+return err("DNS section count exceeds bound")
+}
+var pos=12
+var q=0
+while q<qdcount{
+pos=skip_dns_name(raw,pos)?
+if pos+4>raw.len(){
+return err("truncated DNS question")
+}
+pos+=4
+q+=1
+}
+var first_a:Opt[eth_arp.Ipv4Addr]=none
+var a=0
+while a<ancount{
+pos=skip_dns_name(raw,pos)?
+if pos+10>raw.len(){
+return err("truncated DNS answer header")
+}
+let rtype=raw.u16_be(pos).unwrap().to[U16]()
+let rclass=raw.u16_be(pos+2).unwrap().to[U16]()
+let rdlen=raw.u16_be(pos+8).unwrap()
+pos+=10
+if pos+rdlen>raw.len(){
+return err("truncated DNS RDATA")
+}
+if rtype==DNS_TYPE_A and rclass==DNS_CLASS_IN and rdlen==4 and first_a.is_none(){
+first_a=some(eth_arp.Ipv4Addr{
+a:raw.byte_at(pos).to[U8](),
+b:raw.byte_at(pos+1).to[U8](),
+c:raw.byte_at(pos+2).to[U8](),
+d:raw.byte_at(pos+3).to[U8]()
+})
+}
+pos+=rdlen
+a+=1
+}
+ok(DnsResponse{txid:txid,rcode:rcode,ancount:ancount.to[U16](),first_a:first_a})
+}
+test"RFC 1035 DNS query encoder and response decoder with compression pointer"{
+let q=encode_dns_query(0x1234,"a.test").unwrap()
+assert q.len()==24
+assert q.u16_be(0)==some(0x1234)and q.byte_at(12)==1 and q.byte_at(14)==4
+// Hand-coded RFC 1035 response for "a.test" -> 93.184.216.34 using pointer 0xC00C
+var rb=bytebuf.new()
+rb.put_u16_be(0x1234)
+rb.put_u16_be(0x8180) // QR=1, RD=1, RA=1, NOERROR
+rb.put_u16_be(1) // QDCOUNT=1
+rb.put_u16_be(1) // ANCOUNT=1
+rb.put_u16_be(0)
+rb.put_u16_be(0)
+// Question: 1 'a' 4 'test' 0, TYPE=1, CLASS=1
+rb.push(1)
+rb.put_text("a")
+rb.push(4)
+rb.put_text("test")
+rb.push(0)
+rb.put_u16_be(1)
+rb.put_u16_be(1)
+// Answer: ptr 0xC00C, TYPE=1, CLASS=1, TTL=60, RDLEN=4, 93.184.216.34
+rb.put_u16_be(0xC00C)
+rb.put_u16_be(1)
+rb.put_u16_be(1)
+rb.put_u32_be(60)
+rb.put_u16_be(4)
+rb.push(93)
+rb.push(184)
+rb.push(216)
+rb.push(34)
+let resp=decode_dns_response(rb.finish(),0x1234).unwrap()
+assert resp.rcode==0 and resp.ancount==1
+assert resp.first_a==some(eth_arp.Ipv4Addr{a:93,b:184,c:216,d:34})
+// Negative checks
+assert encode_dns_query(1,"").is_err()
+assert encode_dns_query(1,"bad..host").is_err()
+assert decode_dns_response(Bytes.of([1,2,3]),1).is_err()
+}
+prop"fuzz-like arbitrary bytes never trap decode_dns_response"(seed:U32,len_raw:U8){
+let n=(len_raw&0x7F).to[Int]()
+var b=bytebuf.new()
+var i=0
+while i<n{
+b.push(((seed.to[Int]()*29+i*13)&0xFF))
+i+=1
+}
+let _=decode_dns_response(b.finish(),(seed&0xFFFF).to[U16]())
+assert true
+}

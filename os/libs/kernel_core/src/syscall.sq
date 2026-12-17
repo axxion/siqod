@@ -61,10 +61,10 @@ return false
 }
 len<=USER_ADDR_LIMIT.wrap_sub(va)
 }
-/// `!noalloc !nopanic` syscall validator called directly from Ring 0 `@interrupt(128)` `on_syscall`.
+/// `!noalloc !nopanic` single-source syscall validator shared by Ring 0 `on_syscall` and `decode_syscall` (F-015).
 /// Returns `ERR_OK (0)` on valid arguments, or `-EFAULT`, `-EINVAL`, `-ENOSYS`.
-pub fn validate_raw_syscall(num:U64,a0:U64,a1:U64,a2:U64,_a3:U64)->U64!noalloc!nopanic{
-if num==SYS_EXIT or num==SYS_YIELD or num==SYS_DMA_INFO{
+pub fn validate_raw_syscall(num:U64,a0:U64,a1:U64,a2:U64,a3:U64)->U64!noalloc!nopanic{
+if num==SYS_EXIT or num==SYS_YIELD or num==SYS_DMA_INFO or num==SYS_CAP_REVOKE{
 return ERR_OK
 }
 if num==SYS_WRITE{
@@ -76,8 +76,29 @@ return ERR_EFAULT
 }
 return ERR_OK
 }
-if num==SYS_IPC_SEND or num==SYS_IPC_RECV{
+if num==SYS_IPC_SEND{
+if a0>1 or a2>MAX_IPC_INLINE or a3>MAX_IPC_CAPS{
+return ERR_EINVAL
+}
+if a2>0 and not check_user_range_nopanic(a1,a2){
+return ERR_EFAULT
+}
+return ERR_OK
+}
+if num==SYS_IPC_RECV{
 if a0>1{
+return ERR_EINVAL
+}
+if a2>MAX_IPC_INLINE{
+return ERR_EINVAL
+}
+if a2>0 and not check_user_range_nopanic(a1,a2){
+return ERR_EFAULT
+}
+return ERR_OK
+}
+if num==SYS_CAP_DERIVE{
+if a1>31{
 return ERR_EINVAL
 }
 return ERR_OK
@@ -87,6 +108,18 @@ if(a1&4095)!=0 or not check_user_range_nopanic(a1,PAGE_4K){
 return ERR_EFAULT
 }
 if(a2&3)==3 or(a2&~3)!=0{
+return ERR_EINVAL
+}
+return ERR_OK
+}
+if num==SYS_VMO_UNMAP{
+if(a0&4095)!=0 or not check_user_range_nopanic(a0,PAGE_4K){
+return ERR_EFAULT
+}
+return ERR_OK
+}
+if num==SYS_SLEEP_NS{
+if a0==0 or a0>MAX_SLEEP_NS{
 return ERR_EINVAL
 }
 return ERR_OK
@@ -133,8 +166,18 @@ return err("user buffer range overflows user address space")
 }
 ok(())
 }
-/// Validate raw x86-64 syscall registers into a typed `Syscall`.
+/// Validate raw x86-64 syscall registers into a typed `Syscall` (backed by `validate_raw_syscall`).
 pub fn decode_syscall(r:RawSyscall)->Res[Syscall,Str]{
+let vrc=validate_raw_syscall(r.num,r.a0,r.a1,r.a2,r.a3)
+if vrc==ERR_ENOSYS{
+return err("unknown syscall number")
+}
+if vrc==ERR_EFAULT{
+return err("invalid or out-of-range user pointer")
+}
+if vrc!=ERR_OK{
+return err("invalid syscall argument")
+}
 if r.num==SYS_EXIT{
 return ok(Syscall.Exit(r.a0))
 }
@@ -142,79 +185,39 @@ if r.num==SYS_YIELD{
 return ok(Syscall.Yield)
 }
 if r.num==SYS_IPC_SEND{
-if r.a2>MAX_IPC_INLINE{
-return err("IPC inline payload exceeds 256 bytes")
-}
-if r.a3>MAX_IPC_CAPS{
-return err("IPC capability transfer count exceeds 4")
-}
-if r.a2>0{
-check_user_range(r.a1,r.a2)?
-}
 return ok(Syscall.IpcSend{chan_slot:(r.a0&0xFFFFFFFF).to[U32](),buf_va:r.a1,len:r.a2.to[U16](),cap_count:r.a3.to[U8]()})
 }
 if r.num==SYS_IPC_RECV{
-if r.a2==0 or r.a2>MAX_IPC_INLINE{
+if r.a2==0{
 return err("IPC recv buffer size must be 1..=256")
 }
-check_user_range(r.a1,r.a2)?
 return ok(Syscall.IpcRecv{chan_slot:(r.a0&0xFFFFFFFF).to[U32](),buf_va:r.a1,cap:r.a2.to[U16]()})
 }
 if r.num==SYS_CAP_DERIVE{
-if r.a1>31{
-return err("invalid capability rights bitmask")
-}
 return ok(Syscall.CapDerive{slot:(r.a0&0xFFFFFFFF).to[U32](),new_rights:r.a1.to[U32]()})
 }
 if r.num==SYS_CAP_REVOKE{
 return ok(Syscall.CapRevoke{slot:(r.a0&0xFFFFFFFF).to[U32]()})
 }
 if r.num==SYS_VMO_MAP{
-if(r.a1&(PAGE_4K-1))!=0{
-return err("VmoMap virtual address must be 4 KiB aligned")
-}
-check_user_range(r.a1,PAGE_4K)?
 let writable=(r.a2&1)!=0
 let executable=(r.a2&2)!=0
-if writable and executable{
-return err("W^X violation in VmoMap syscall")
-}
-if(r.a2&~3)!=0{
-return err("unknown permission bits in VmoMap")
-}
 return ok(Syscall.VmoMap{vmo_slot:(r.a0&0xFFFFFFFF).to[U32](),va:r.a1,writable:writable,executable:executable})
 }
 if r.num==SYS_VMO_UNMAP{
-if(r.a0&(PAGE_4K-1))!=0{
-return err("VmoUnmap virtual address must be 4 KiB aligned")
-}
-check_user_range(r.a0,PAGE_4K)?
 return ok(Syscall.VmoUnmap{va:r.a0})
 }
 if r.num==SYS_SLEEP_NS{
-if r.a0==0 or r.a0>MAX_SLEEP_NS{
-return err("sleep duration out of range")
-}
 return ok(Syscall.SleepNs(r.a0))
 }
 if r.num==SYS_WRITE{
-if r.a1==0 or r.a1>MAX_IPC_INLINE{
-return err("WriteConsole length must be 1..=256")
-}
-check_user_range(r.a0,r.a1)?
 return ok(Syscall.WriteConsole{buf_va:r.a0,len:r.a1.to[U16]()})
 }
 if r.num==SYS_PCI_READ{
-if(r.a0&3)!=0{
-return err("PCI config register offset must be 4-byte aligned")
-}
 return ok(Syscall.PciRead{bdf_reg:(r.a0&0xFFFFFFFF).to[U32]()})
 }
 if r.num==SYS_DEV_IO{
 let op=((r.a0>>16)&0xFF).to[U8]()
-if op>5{
-return err("invalid DevIo op (must be 0..=5)")
-}
 let port=(r.a0&0xFFFF).to[U16]()
 return ok(Syscall.DevIo{op:op,port:port,val:(r.a1&0xFFFFFFFF).to[U32]()})
 }
@@ -222,21 +225,9 @@ if r.num==SYS_DMA_INFO{
 return ok(Syscall.DmaInfo)
 }
 if r.num==SYS_DMA_ALLOC{
-if r.a0==0 or r.a0>64{
-return err("DmaAlloc page count must be 1..=64")
-}
-if r.a1!=0{
-if(r.a1&(PAGE_4K-1))!=0{
-return err("DmaAlloc hint_va must be 4 KiB aligned")
-}
-check_user_range(r.a1,r.a0*PAGE_4K)?
-}
 return ok(Syscall.DmaAlloc{pages:r.a0,hint_va:r.a1})
 }
 if r.num==SYS_IRQ_WAIT{
-if r.a0>0xFFFF{
-return err("IrqWait BDF out of 16-bit range")
-}
 return ok(Syscall.IrqWait{dev_bdf:r.a0.to[U32](),timeout_ticks:r.a1})
 }
 err("unknown syscall number")
@@ -300,6 +291,32 @@ assert validate_raw_syscall(SYS_PCI_READ,0x80000002,0,0,0)==ERR_EINVAL
 assert validate_raw_syscall(SYS_DEV_IO,0x00060000,0,0,0)==ERR_EINVAL
 assert validate_raw_syscall(u64_max,u64_max,u64_max,u64_max,u64_max)==ERR_ENOSYS
 assert decode_syscall(RawSyscall{num:u64_max,a0:u64_max,a1:u64_max,a2:u64_max,a3:u64_max}).is_err()
+}
+test"F-015: validate_raw_syscall and decode_syscall agree on every defined syscall"{
+let valid_calls:List[RawSyscall]=[
+RawSyscall{num:SYS_EXIT,a0:0,a1:0,a2:0,a3:0},
+RawSyscall{num:SYS_YIELD,a0:0,a1:0,a2:0,a3:0},
+RawSyscall{num:SYS_IPC_SEND,a0:0,a1:0x10000,a2:16,a3:1},
+RawSyscall{num:SYS_IPC_RECV,a0:1,a1:0x10000,a2:16,a3:0},
+RawSyscall{num:SYS_CAP_DERIVE,a0:0,a1:3,a2:0,a3:0},
+RawSyscall{num:SYS_CAP_REVOKE,a0:0,a1:0,a2:0,a3:0},
+RawSyscall{num:SYS_VMO_MAP,a0:0,a1:0x400000,a2:1,a3:0},
+RawSyscall{num:SYS_VMO_UNMAP,a0:0x400000,a1:0,a2:0,a3:0},
+RawSyscall{num:SYS_SLEEP_NS,a0:1000000,a1:0,a2:0,a3:0},
+RawSyscall{num:SYS_WRITE,a0:0x10000,a1:8,a2:0,a3:0},
+RawSyscall{num:SYS_PCI_READ,a0:0x80000000,a1:0,a2:0,a3:0},
+RawSyscall{num:SYS_DEV_IO,a0:0x000103F8,a1:0x41,a2:0,a3:0},
+RawSyscall{num:SYS_DMA_INFO,a0:0,a1:0,a2:0,a3:0},
+RawSyscall{num:SYS_DMA_ALLOC,a0:4,a1:0x500000,a2:0,a3:0},
+RawSyscall{num:SYS_IRQ_WAIT,a0:0x0018,a1:100,a2:0,a3:0}
+]
+for r in valid_calls{
+assert validate_raw_syscall(r.num,r.a0,r.a1,r.a2,r.a3)==ERR_OK
+assert decode_syscall(r).is_ok()
+}
+// Unknown syscall rejected by both
+assert validate_raw_syscall(99,0,0,0,0)==ERR_ENOSYS
+assert decode_syscall(RawSyscall{num:99,a0:0,a1:0,a2:0,a3:0}).is_err()
 }
 prop"fuzz-like arbitrary raw syscalls never trap decode_syscall or validate_raw_syscall"(num:U64,a0:U64,a1:U64,a2:U64,a3:U64){
 let _d=decode_syscall(RawSyscall{num:num,a0:a0,a1:a1,a2:a2,a3:a3})

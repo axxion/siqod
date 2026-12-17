@@ -77,6 +77,8 @@ TimeWait
 }
 pub struct TcpConn{
 pub state:TcpState
+pub local_ip:eth_arp.Ipv4Addr
+pub remote_ip:eth_arp.Ipv4Addr
 pub local_port:U16
 pub remote_port:U16
 pub snd_nxt:U32
@@ -88,9 +90,14 @@ pub pending_tx:Opt[TcpSegment]
 pub recv_buf:Bytes
 pub retransmits:Int
 }
+fn zero_ip()->eth_arp.Ipv4Addr{
+eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0}
+}
 pub fn new_tcp_client(local_port:U16,remote_port:U16,isn:U32)->TcpConn{
 TcpConn{
 state:TcpState.Closed,
+local_ip:zero_ip(),
+remote_ip:zero_ip(),
 local_port:local_port,
 remote_port:remote_port,
 snd_nxt:isn,
@@ -103,9 +110,17 @@ recv_buf:Bytes.of([]),
 retransmits:0
 }
 }
+pub fn new_tcp_client_4tuple(local_ip:eth_arp.Ipv4Addr,local_port:U16,remote_ip:eth_arp.Ipv4Addr,remote_port:U16,isn:U32)->TcpConn{
+var c=new_tcp_client(local_port,remote_port,isn)
+c.local_ip=local_ip
+c.remote_ip=remote_ip
+c
+}
 pub fn new_tcp_server(local_port:U16,isn:U32)->TcpConn{
 TcpConn{
 state:TcpState.Listen,
+local_ip:zero_ip(),
+remote_ip:zero_ip(),
 local_port:local_port,
 remote_port:0,
 snd_nxt:isn,
@@ -117,6 +132,11 @@ pending_tx:none,
 recv_buf:Bytes.of([]),
 retransmits:0
 }
+}
+pub fn new_tcp_server_4tuple(local_ip:eth_arp.Ipv4Addr,local_port:U16,isn:U32)->TcpConn{
+var c=new_tcp_server(local_port,isn)
+c.local_ip=local_ip
+c
 }
 /// Active open: send SYN and transition `Closed -> SynSent`.
 pub fn tcp_connect(mut c:TcpConn,now_tick:U64)->Res[TcpSegment,Str]{
@@ -187,17 +207,57 @@ out.put_bytes(a)
 out.put_bytes(b)
 out.finish()
 }
-/// Process an incoming TCP segment and optionally emit a response segment.
-pub fn tcp_on_segment(mut c:TcpConn,seg:TcpSegment,now_tick:U64)->Opt[TcpSegment]{
+fn seq_in_window(seq:U32,rcv_nxt:U32,win:U16)->Bool{
+seq.wrap_sub(rcv_nxt)<win.to[U32]()
+}
+fn ack_in_range(ack:U32,snd_una:U32,snd_nxt:U32)->Bool{
+ack.wrap_sub(snd_una)<=snd_nxt.wrap_sub(snd_una)
+}
+/// Process an incoming TCP segment with full 4-tuple `(src_ip, src_port, dst_ip, dst_port)` validation
+/// and RFC 5961 RST/ACK checks (F-008 + U-4).
+pub fn tcp_on_segment_4tuple(mut c:TcpConn,src_ip:eth_arp.Ipv4Addr,dst_ip:eth_arp.Ipv4Addr,seg:TcpSegment,now_tick:U64)->Opt[TcpSegment]{
 if seg.dst_port!=c.local_port{
 return none
+}
+if c.local_ip!=zero_ip()and dst_ip!=c.local_ip{
+return none
+}
+if c.state!=TcpState.Listen{
+if seg.src_port!=c.remote_port{
+return none
+}
+if c.remote_ip!=zero_ip()and src_ip!=c.remote_ip{
+return none
+}
 }
 let is_syn=(seg.flags&TCP_SYN)!=0
 let is_ack=(seg.flags&TCP_ACK)!=0
 let is_fin=(seg.flags&TCP_FIN)!=0
+let is_rst=(seg.flags&TCP_RST)!=0
+// RFC 5961 RST handling outside Listen/Closed
+if is_rst and c.state!=TcpState.Listen and c.state!=TcpState.Closed{
+if c.state==TcpState.SynSent{
+if is_ack and seg.ack==c.snd_nxt{
+c.state=TcpState.Closed
+c.pending_tx=none
+}
+return none
+}
+if seg.seq==c.rcv_nxt{
+c.state=TcpState.Closed
+c.pending_tx=none
+return none
+}
+if seq_in_window(seg.seq,c.rcv_nxt,TCP_FIXED_WIN){
+// RFC 5961 challenge ACK without tearing down connection
+return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
+}
+return none
+}
 match c.state{
 Listen=>{
-if is_syn and not is_ack{
+if is_syn and not is_ack and not is_rst{
+c.remote_ip=src_ip
 c.remote_port=seg.src_port
 c.rcv_nxt=seg.seq.wrap_add(1)
 let syn_ack=TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_SYN|TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])}
@@ -220,7 +280,7 @@ return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nx
 none
 }
 SynReceived=>{
-if is_ack and seg.ack==c.snd_nxt{
+if is_ack and seg.seq==c.rcv_nxt and seg.ack==c.snd_nxt{
 c.snd_una=seg.ack
 c.pending_tx=none
 c.state=TcpState.Established
@@ -232,14 +292,24 @@ return c.pending_tx
 none
 }
 Established=>{
-if is_ack and seg.ack==c.snd_nxt{
+if is_ack{
+if not ack_in_range(seg.ack,c.snd_una,c.snd_nxt){
+// RFC 5961 out-of-window ACK: ignore without advancing snd_una
+return none
+}
 c.snd_una=seg.ack
+if seg.ack==c.snd_nxt{
 c.pending_tx=none
+}
 }
 // In-order data or FIN
 if seg.seq==c.rcv_nxt{
 var need_ack=false
-if seg.payload.len()>0 and c.recv_buf.len()+seg.payload.len()<=TCP_FIXED_WIN.to[Int](){
+if seg.payload.len()>0{
+if c.recv_buf.len()+seg.payload.len()>TCP_FIXED_WIN.to[Int](){
+// U-4: do not advance rcv_nxt or process FIN when payload does not fit buffer
+return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
+}
 c.recv_buf=append_bytes(c.recv_buf,seg.payload)
 c.rcv_nxt=c.rcv_nxt.wrap_add(seg.payload.len().to[U32]())
 need_ack=true
@@ -259,7 +329,7 @@ return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nx
 none
 }
 FinWait1=>{
-if is_ack and seg.ack==c.snd_nxt{
+if is_ack and ack_in_range(seg.ack,c.snd_una,c.snd_nxt)and seg.ack==c.snd_nxt{
 c.snd_una=seg.ack
 c.pending_tx=none
 if is_fin and seg.seq==c.rcv_nxt{
@@ -280,7 +350,7 @@ return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nx
 none
 }
 LastAck=>{
-if is_ack and seg.ack==c.snd_nxt{
+if is_ack and ack_in_range(seg.ack,c.snd_una,c.snd_nxt)and seg.ack==c.snd_nxt{
 c.snd_una=seg.ack
 c.pending_tx=none
 c.state=TcpState.Closed
@@ -288,13 +358,20 @@ c.state=TcpState.Closed
 none
 }
 TimeWait=>{
-if is_fin{
+// U-4: only re-ACK retransmitted FIN matching expected sequence
+if is_fin and(seg.seq==c.rcv_nxt or seg.seq.wrap_add(1)==c.rcv_nxt){
 return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
 }
 none
 }
 Closed|CloseWait=>none
 }
+}
+/// Process an incoming TCP segment (enforces `src_port == remote_port` and `dst_port == local_port`).
+pub fn tcp_on_segment(mut c:TcpConn,seg:TcpSegment,now_tick:U64)->Opt[TcpSegment]{
+let rip=c.remote_ip
+let lip=c.local_ip
+tcp_on_segment_4tuple(mut c,rip,lip,seg,now_tick)
 }
 test"TCP codec checksum verification, 3-way handshake, data transfer, and FIN teardown"{
 let c_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
@@ -328,4 +405,39 @@ let fin2=tcp_close(mut srv,10).unwrap()
 let fack2=tcp_on_segment(mut cli,fin2,11).unwrap()
 let _=tcp_on_segment(mut srv,fack2,12)
 assert cli.state==TcpState.TimeWait and srv.state==TcpState.Closed
+}
+test"F-008: TCP enforces 4-tuple matching and RFC 5961 RST/ACK validation"{
+let c_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
+let s_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
+let evil_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:66}
+var cli=new_tcp_client_4tuple(c_ip,40000,s_ip,80,1000)
+var srv=new_tcp_server_4tuple(s_ip,80,5000)
+let syn=tcp_connect(mut cli,0).unwrap()
+let syn_ack=tcp_on_segment_4tuple(mut srv,c_ip,s_ip,syn,1).unwrap()
+let ack=tcp_on_segment_4tuple(mut cli,s_ip,c_ip,syn_ack,2).unwrap()
+let _=tcp_on_segment_4tuple(mut srv,c_ip,s_ip,ack,3)
+assert cli.state==TcpState.Established and srv.state==TcpState.Established
+// 1. Wrong source port MUST NOT inject data
+let bad_port=TcpSegment{src_port:9999,dst_port:80,seq:cli.snd_nxt,ack:srv.snd_nxt,flags:TCP_ACK|TCP_PSH,window:TCP_FIXED_WIN,payload:"EVIL".to_bytes()}
+assert tcp_on_segment_4tuple(mut srv,c_ip,s_ip,bad_port,4).is_none()
+assert srv.recv_buf==Bytes.of([])
+// 2. Wrong source IP MUST NOT inject data
+let bad_ip=TcpSegment{src_port:40000,dst_port:80,seq:cli.snd_nxt,ack:srv.snd_nxt,flags:TCP_ACK|TCP_PSH,window:TCP_FIXED_WIN,payload:"EVIL".to_bytes()}
+assert tcp_on_segment_4tuple(mut srv,evil_ip,s_ip,bad_ip,5).is_none()
+assert srv.recv_buf==Bytes.of([])
+// 3. Out-of-window ACK MUST NOT clear pending_tx
+let _d=tcp_send_data(mut cli,"ok".to_bytes(),6).unwrap()
+let bad_ack=TcpSegment{src_port:80,dst_port:40000,seq:srv.snd_nxt,ack:cli.snd_nxt.wrap_add(500),flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])}
+assert tcp_on_segment_4tuple(mut cli,s_ip,c_ip,bad_ack,7).is_none()
+assert cli.pending_tx.is_some()
+// 4. RFC 5961 RST: out-of-window ignored, in-window non-exact sends challenge ACK, exact closes
+let rst_oow=TcpSegment{src_port:40000,dst_port:80,seq:srv.rcv_nxt.wrap_add(9000),ack:0,flags:TCP_RST,window:0,payload:Bytes.of([])}
+assert tcp_on_segment_4tuple(mut srv,c_ip,s_ip,rst_oow,8).is_none()
+assert srv.state==TcpState.Established
+let rst_inw=TcpSegment{src_port:40000,dst_port:80,seq:srv.rcv_nxt.wrap_add(10),ack:0,flags:TCP_RST,window:0,payload:Bytes.of([])}
+let chal=tcp_on_segment_4tuple(mut srv,c_ip,s_ip,rst_inw,9).unwrap()
+assert(chal.flags&TCP_ACK)!=0 and srv.state==TcpState.Established
+let rst_exact=TcpSegment{src_port:40000,dst_port:80,seq:srv.rcv_nxt,ack:0,flags:TCP_RST,window:0,payload:Bytes.of([])}
+assert tcp_on_segment_4tuple(mut srv,c_ip,s_ip,rst_exact,10).is_none()
+assert srv.state==TcpState.Closed
 }

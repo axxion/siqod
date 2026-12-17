@@ -21,6 +21,8 @@ pub avail_off:Int
 pub used_off:Int
 pub mem:List[U8]
 pub free_list:List[Int]
+pub in_flight:List[Bool]
+pub broken:Bool
 pub last_used_idx:Int
 }
 fn put16(mut bs:List[U8],off:Int,v:U16){
@@ -77,12 +79,14 @@ mem.push(0)
 i+=1
 }
 var fl:List[Int]=[]
+var inf:List[Bool]=[]
 var k=qsize-1
 while k>=0{
 fl.push(k)
+inf.push(false)
 k-=1
 }
-ok(SplitVirtqueue{qsize:qsize,avail_off:avail_off,used_off:used_off,mem:mem,free_list:fl,last_used_idx:0})
+ok(SplitVirtqueue{qsize:qsize,avail_off:avail_off,used_off:used_off,mem:mem,free_list:fl,in_flight:inf,broken:false,last_used_idx:0})
 }
 pub fn read_desc(vq:SplitVirtqueue,idx:Int)->Res[VirtDesc,Str]{
 if idx<0 or idx>=vq.qsize{
@@ -107,6 +111,9 @@ get16(vq.mem,vq.used_off+2)
 /// Submit a scatter-gather chain of `(phys_addr, byte_len, device_writable)` buffers to the Avail Ring.
 /// Returns the head descriptor index.
 pub fn submit_chain(mut vq:SplitVirtqueue,bufs:List[(U64,U32,Bool)])->Res[Int,Str]{
+if vq.broken{
+return err("virtqueue is marked broken")
+}
 if bufs.is_empty(){
 return err("buffer chain cannot be empty")
 }
@@ -116,7 +123,9 @@ return err("not enough free descriptors in virtqueue")
 var idxs:List[Int]=[]
 var i=0
 while i<bufs.len(){
-idxs.push(vq.free_list.pop().unwrap())
+let idx=vq.free_list.pop().unwrap()
+vq.in_flight[idx]=true
+idxs.push(idx)
 i+=1
 }
 i=0
@@ -156,29 +165,71 @@ put16(mut vq.mem,vq.used_off+2,((uidx+1)&0xFFFF).to[U16]())
 ok(head)
 }
 /// Driver side: pop one completed entry from UsedRing and return all descriptors in its chain to `free_list`.
-pub fn pop_used(mut vq:SplitVirtqueue)->Opt[UsedElem]{
+/// F-011 hardened: validates `head < qsize`, rejects cycles, rejects descriptors not owned/in-flight,
+/// and never panics on malformed device-written UsedRing data (marks `vq.broken = true` on error).
+pub fn pop_used(mut vq:SplitVirtqueue)->Res[Opt[UsedElem],Str]{
+if vq.broken{
+return err("virtqueue is marked broken")
+}
 let uidx=used_idx(vq).to[Int]()
 if vq.last_used_idx==uidx{
-return none
+return ok(none)
 }
 let slot=vq.last_used_idx%vq.qsize
 let u_off=vq.used_off+4+slot*8
 let head=get32(vq.mem,u_off)
 let len=get32(vq.mem,u_off+4)
-vq.last_used_idx=(vq.last_used_idx+1)&0xFFFF
-// Walk descriptor chain and reclaim every descriptor
+if head>=vq.qsize.to[U32](){
+vq.broken=true
+return err("used-ring head descriptor index out of range")
+}
+var visited:List[Bool]=[]
+var vi=0
+while vi<vq.qsize{
+visited.push(false)
+vi+=1
+}
+var reclaimed:List[Int]=[]
 var cur=head.to[Int]()
 var steps=0
-while steps<vq.qsize{
-let d=read_desc(vq,cur).unwrap()
-vq.free_list.push(cur)
+while true{
+if cur<0 or cur>=vq.qsize{
+vq.broken=true
+return err("descriptor chain next index out of range")
+}
+if visited[cur]{
+vq.broken=true
+return err("cyclic descriptor chain detected in used ring")
+}
+if not vq.in_flight[cur]{
+vq.broken=true
+return err("used ring references descriptor not in flight")
+}
+visited[cur]=true
+reclaimed.push(cur)
+let d=match read_desc(vq,cur){
+ok(desc)=>desc
+err(e)=>{
+vq.broken=true
+return err(e)
+}
+}
 if(d.flags&DESC_F_NEXT)==0{
 break
 }
-cur=d.next.to[Int]()
 steps+=1
+if steps>=vq.qsize{
+vq.broken=true
+return err("descriptor chain exceeds queue size")
 }
-some(UsedElem{id:head,len:len})
+cur=d.next.to[Int]()
+}
+vq.last_used_idx=(vq.last_used_idx+1)&0xFFFF
+for idx in reclaimed{
+vq.in_flight[idx]=false
+vq.free_list.push(idx)
+}
+ok(some(UsedElem{id:head,len:len}))
 }
 test"virtqueue scatter-gather submit, device completion, and descriptor reclamation"{
 var vq=new_virtqueue(8).unwrap()
@@ -195,14 +246,45 @@ assert d1.addr==0x2000 and d1.len==512 and(d1.flags&DESC_F_WRITE)!=0
 assert device_complete_one(mut vq,513).unwrap()==head
 assert used_idx(vq)==1
 // Driver reclaims all 3 descriptors
-let done=pop_used(mut vq).unwrap()
+let done=pop_used(mut vq).unwrap().unwrap()
 assert done==UsedElem{id:head.to[U32](),len:513}
 assert vq.free_list.len()==8
-assert pop_used(mut vq).is_none()
+assert pop_used(mut vq).unwrap().is_none()
 // Negative checks
 assert new_virtqueue(3).is_err()
 assert submit_chain(mut vq,[]).is_err()
 assert device_complete_one(mut vq,0).is_err()
+}
+test"F-011: virtqueue pop_used rejects cyclic chains, out-of-range heads, and non-in-flight descriptors"{
+// 1. Cyclic descriptor chain MUST return Err, mark broken, and NOT duplicate free_list
+var vq1=new_virtqueue(8).unwrap()
+let h1=submit_chain(mut vq1,[(0x1000,16,false),(0x2000,16,true)]).unwrap()
+assert vq1.free_list.len()==6
+// Corrupt descriptor h1 to point back to itself with DESC_F_NEXT
+write_desc(mut vq1,h1,VirtDesc{addr:0x1000,len:16,flags:DESC_F_NEXT,next:h1.to[U16]()})
+let _=device_complete_one(mut vq1,16).unwrap()
+assert pop_used(mut vq1).is_err()
+assert vq1.broken
+assert vq1.free_list.len()==6
+// 2. Out-of-range used-ring head (99 on qsize=8) MUST return Err, NOT trap/panic
+var vq2=new_virtqueue(8).unwrap()
+let _h2=submit_chain(mut vq2,[(0x1000,16,false)]).unwrap()
+let u_off=vq2.used_off+4
+put32(mut vq2.mem,u_off,99)
+put32(mut vq2.mem,u_off+4,16)
+put16(mut vq2.mem,vq2.used_off+2,1)
+assert pop_used(mut vq2).is_err()
+assert vq2.broken
+assert vq2.free_list.len()==7
+// 3. Used-ring referencing an unsubmitted (free) descriptor MUST return Err
+var vq3=new_virtqueue(8).unwrap()
+let u_off3=vq3.used_off+4
+put32(mut vq3.mem,u_off3,0)
+put32(mut vq3.mem,u_off3+4,8)
+put16(mut vq3.mem,vq3.used_off+2,1)
+assert pop_used(mut vq3).is_err()
+assert vq3.broken
+assert vq3.free_list.len()==8
 }
 prop"virtqueue survives ring wrap-around without leaking descriptors"(rounds_raw:Int){
 let rounds=(rounds_raw&0x1F)+1
@@ -211,7 +293,7 @@ var i=0
 while i<rounds{
 let h=submit_chain(mut vq,[(0x10000+i.to[U64]()*64,32,false),(0x20000+i.to[U64]()*64,16,true)]).unwrap()
 assert device_complete_one(mut vq,16).unwrap()==h
-let u=pop_used(mut vq).unwrap()
+let u=pop_used(mut vq).unwrap().unwrap()
 assert u.id==h.to[U32]()and u.len==16
 assert vq.free_list.len()==4
 i+=1

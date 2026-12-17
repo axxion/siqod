@@ -118,13 +118,17 @@ let payload=eth_arp.slice_bytes(raw,ihl,total-ihl)?
 ok(Ipv4Packet{id:id,flags_frag:ff,ttl:ttl,proto:proto,src:src,dst:dst,payload:payload})
 }
 /// Bounded IPv4 fragment reassembler (max 4 concurrent slots, max 2048 bytes per datagram).
+/// Enforces RFC 5722: overlapping or duplicate fragments drop the entire reassembly slot.
 pub struct ReasmSlot{
 pub active:Bool
 pub src:eth_arp.Ipv4Addr
 pub id:U16
 pub proto:U8
 pub total_len:Int
-pub received_len:Int
+pub has_last:Bool
+pub max_end:Int
+pub covered_count:Int
+pub covered:List[Bool]
 pub data:Buf[U8]
 }
 pub struct Ipv4Reassembler{
@@ -132,12 +136,14 @@ pub slots:List[ReasmSlot]
 }
 fn empty_reasm_slot()->ReasmSlot{
 var b=bytebuf.new()
+var cov:List[Bool]=[]
 var i=0
 while i<MAX_REASM_BYTES{
 b.push(0)
+cov.push(false)
 i+=1
 }
-ReasmSlot{active:false,src:eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0},id:0,proto:0,total_len:0,received_len:0,data:b.finish().to_buf()}
+ReasmSlot{active:false,src:eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0},id:0,proto:0,total_len:0,has_last:false,max_end:0,covered_count:0,covered:cov,data:b.finish().to_buf()}
 }
 pub fn new_reassembler()->Ipv4Reassembler{
 var s:List[ReasmSlot]=[]
@@ -149,11 +155,15 @@ i+=1
 Ipv4Reassembler{slots:s}
 }
 /// Feed an IPv4 packet into the bounded reassembler. Returns `some(complete_payload)` when complete.
+/// Rejects overlapping/duplicate fragments (RFC 5722) and inconsistent final lengths.
 pub fn reasm_feed(mut r:Ipv4Reassembler,pkt:Ipv4Packet)->Res[Opt[Bytes],Str]{
 let mf=(pkt.flags_frag&FLAG_MF)!=0
 let frag_off=((pkt.flags_frag&0x1FFF).to[Int]())*8
 if not mf and frag_off==0{
 return ok(some(pkt.payload))
+}
+if pkt.payload.len()==0{
+return err("empty IPv4 fragment rejected")
 }
 let end_off=frag_off+pkt.payload.len()
 if end_off>MAX_REASM_BYTES{
@@ -190,16 +200,41 @@ r.slots[idx].src=pkt.src
 r.slots[idx].id=pkt.id
 r.slots[idx].proto=pkt.proto
 }
+// Final-length consistency checks
+if r.slots[idx].has_last{
+if not mf or end_off>r.slots[idx].total_len{
+r.slots[idx].active=false
+return err("inconsistent IPv4 final fragment length")
+}
+}
+if not mf and end_off<r.slots[idx].max_end{
+r.slots[idx].active=false
+return err("IPv4 final fragment shorter than previously received fragment")
+}
+// RFC 5722: reject any overlap or duplicate byte range and drop the entire slot
 var k=0
 while k<pkt.payload.len(){
-let _=r.slots[idx].data.set(frag_off+k,pkt.payload.byte_at(k).to[U8]())
+if r.slots[idx].covered[frag_off+k]{
+r.slots[idx].active=false
+return err("overlapping or duplicate IPv4 fragment rejected (RFC 5722)")
+}
 k+=1
 }
-r.slots[idx].received_len+=pkt.payload.len()
+k=0
+while k<pkt.payload.len(){
+let _=r.slots[idx].data.set(frag_off+k,pkt.payload.byte_at(k).to[U8]())
+r.slots[idx].covered[frag_off+k]=true
+r.slots[idx].covered_count+=1
+k+=1
+}
+if end_off>r.slots[idx].max_end{
+r.slots[idx].max_end=end_off
+}
 if not mf{
+r.slots[idx].has_last=true
 r.slots[idx].total_len=end_off
 }
-if r.slots[idx].total_len>0 and r.slots[idx].received_len>=r.slots[idx].total_len{
+if r.slots[idx].has_last and r.slots[idx].total_len>0 and r.slots[idx].covered_count==r.slots[idx].total_len and r.slots[idx].max_end==r.slots[idx].total_len{
 let full=eth_arp.slice_bytes(r.slots[idx].data.to_bytes(),0,r.slots[idx].total_len)?
 r.slots[idx].active=false
 return ok(some(full))
@@ -283,4 +318,30 @@ let req=IcmpEcho{icmp_type:ICMP_ECHO_REQUEST,code:0,id:0x1234,seq:7,data:"ping".
 let req_wire=encode_icmp_echo(req)
 let rep=make_icmp_echo_reply(decode_icmp_echo(req_wire).unwrap()).unwrap()
 assert rep.icmp_type==ICMP_ECHO_REPLY and rep.id==0x1234 and rep.seq==7 and rep.data=="ping".to_bytes()
+}
+test"F-006: IPv4 reassembly rejects duplicate/overlapping fragments and never completes with gaps"{
+let s_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
+let d_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
+var reasm=new_reassembler()
+// Duplicate fragment 0..7 + final fragment 16..23 (gap at 8..15) MUST reject & drop slot
+let f0=Ipv4Packet{id:77,flags_frag:FLAG_MF,ttl:64,proto:PROTO_UDP,src:s_ip,dst:d_ip,payload:Bytes.of([1,2,3,4,5,6,7,8])}
+let f2=Ipv4Packet{id:77,flags_frag:2,ttl:64,proto:PROTO_UDP,src:s_ip,dst:d_ip,payload:Bytes.of([9,10,11,12,13,14,15,16])}
+assert reasm_feed(mut reasm,f0).unwrap().is_none()
+assert reasm_feed(mut reasm,f0).is_err()
+// Slot was dropped on duplicate; final fragment alone cannot complete
+assert reasm_feed(mut reasm,f2).unwrap().is_none()
+// Partial overlap (0..15 then 8..23) rejected (RFC 5722)
+var reasm2=new_reassembler()
+let p1=Ipv4Packet{id:88,flags_frag:FLAG_MF,ttl:64,proto:PROTO_UDP,src:s_ip,dst:d_ip,payload:Bytes.of([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16])}
+let p2=Ipv4Packet{id:88,flags_frag:1,ttl:64,proto:PROTO_UDP,src:s_ip,dst:d_ip,payload:Bytes.of([9,10,11,12,13,14,15,16])}
+assert reasm_feed(mut reasm2,p1).unwrap().is_none()
+assert reasm_feed(mut reasm2,p2).is_err()
+// Final fragment shorter than previously received fragment rejected
+var reasm3=new_reassembler()
+let hi=Ipv4Packet{id:89,flags_frag:FLAG_MF|2,ttl:64,proto:PROTO_UDP,src:s_ip,dst:d_ip,payload:Bytes.of([1,2,3,4,5,6,7,8])}
+let bad_last=Ipv4Packet{id:89,flags_frag:0,ttl:64,proto:PROTO_UDP,src:s_ip,dst:d_ip,payload:Bytes.of([1,2,3,4])}
+let bad_last2=Ipv4Packet{id:89,flags_frag:1,ttl:64,proto:PROTO_UDP,src:s_ip,dst:d_ip,payload:Bytes.of([1,2,3,4])}
+assert reasm_feed(mut reasm3,hi).unwrap().is_none()
+assert reasm_feed(mut reasm3,bad_last2).is_err()
+assert reasm_feed(mut reasm3,bad_last).unwrap()==some(Bytes.of([1,2,3,4]))
 }

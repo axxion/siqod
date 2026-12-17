@@ -1,14 +1,15 @@
-// SiqodOS Phase 5 Bare-Metal x86-64 Microkernel:
-// 1. `@naked fn lstar_entry()` (`REQ-006`) + `x86.fn_addr(lstar_entry)` for `IA32_LSTAR` (zero hand-encoded LSTAR bytes!)
+// SiqodOS Phase 6 Bare-Metal x86-64 Microkernel:
+// 1. `@naked fn lstar_entry()` (`REQ-006`) + `x86.fn_addr(lstar_entry)` for `IA32_LSTAR` (with full callee-saved context save)
 // 2. Hardware `CR4.SMEP` + `CR4.SMAP` + `IA32_FMASK = 0x40700` (clears AC/DF/IF/TF on syscall)
 // 3. SMP 4-Core INIT-SIPI-SIPI + per-CPU `swapgs` + parallel `x86.fetch_add`/`x86.cas` (`SMP_4CORE_ATOMIC_OK`)
 // 4. 4-QoS Tickless One-Shot LAPIC Scheduler + Starvation-Preventing Aging (`SCHED_QOS_AGING_OK`)
 // 5. Live VirtIO-net + `os/libs/net_stack` over QEMU `-netdev user` (`10.0.2.2` / `10.0.2.15`):
-//    real ARP (`NET_ARP_OK`), ICMP Echo (`NET_ICMP_PING_OK`), DHCP 4-way lease (`NET_DHCP_BOUND_OK`)
-// 6. Real compiled `--target x86_64-none` Siqod ELF64 loaded from VirtIO-blk disk via `kernel_core.elf_loader`
-//    and executed in Ring 3 (`ELF64_DISK_EXEC_OK`)
-// 7. F-004 (`F004_EFAULT_GUARD_OK`), F-007 (`F007_BDF_IO_GUARD_OK`), `SYS_DMA_ALLOC`/`SYS_IRQ_WAIT`,
-//    and Ring 3 VirtIO-blk CoW FS Service Boot 1 commit (`qemu-exit: 49`) & Boot 2 persistence (`qemu-exit: 51`)
+//    ARP, ICMP Echo, DHCP 4-way lease, UDP 53 DNS (`10.0.2.3`), and TCP echo (`10.0.2.2:18080`)
+// 6. Real compiled `--target x86_64-none` userland ELF64s loaded from VirtIO-blk `"SQDIR001"`:
+//    `init` -> `sec_bad` (security negative suite) -> `shell` (PS/2 `sendkey`, `ls`, `cat`, `hello`, `ip`, `ping`, `dns`, `tcp`)
+// 7. `cas_fs` + VFS persistence over VirtIO-blk Sectors 0..31 verified across QEMU reboot:
+//    Boot 1 (`PHASE6_BOOT1_PASS`, `qemu-exit: 49`) & Boot 2 (`PHASE6_BOOT2_PASS`, `qemu-exit: 51`)
+use std.bytebuf
 use std.uefi
 use std.x86
 use arch_x86.gdt
@@ -23,6 +24,7 @@ use user_bin.ap_trampoline
 use user_bin.programs
 use pkg.net_live
 use pkg.elf_disk
+use pkg.phase6_ipc
 // Distinct isa-debug-exit codes (`qemu-exit: 2*v + 1`):
 const EXIT_PASS_BOOT1:U8=24
 const EXIT_PASS_BOOT2:U8=25
@@ -42,7 +44,7 @@ const EXIT_FAIL_ELF:U8=14
 // Higher-Half Ring 0 virtual layout (supervisor-only, USER=0):
 const HHDM_GUARD_TEST_VA:U64=0xFFFF880000000000
 const KSTACK_BASE_VA:U64=0xFFFF880000101000
-const KSTACK_TOP_VA:U64=0xFFFF880000105000
+const KSTACK_TOP_VA:U64=0xFFFF880000111000
 // Per-CPU GS block layout (256 x U64 = 2048 bytes):
 //   0..19   : kernel global state & security counters
 //   20..28  : offsets 0xA0..0xE0 FIXED for `@naked fn lstar_entry()`!
@@ -122,19 +124,42 @@ const CS_GEN:Int=1
 const CS_KIND:Int=2
 const CS_OBJ:Int=3
 const CS_RIGHTS:Int=4
+// Phase 6 per-CPU callee-saved syscall slots (210..215 = gs:[0x690..0x6B8]) & process stack (256..303):
+const GS_SAVE_RBX:Int=210
+const GS_SAVE_RBP:Int=211
+const GS_SAVE_R12:Int=212
+const GS_SAVE_R13:Int=213
+const GS_SAVE_R14:Int=214
+const GS_SAVE_R15:Int=215
+const GS_VNET_BAR0:Int=220
+const GS_OLD_CR3:Int=221
+const GS_HHDM_PDPT:Int=222
+const GS_SLICE_CUR:Int=223
+const GS_SLICE_END:Int=224
+const GS_PROC_DEPTH:Int=225
+const GS_CUR_IPC_PA:Int=226
+const GS_INIT_CR3:Int=227
+const GS_INIT_ENTRY:Int=228
+const GS_INIT_STACK:Int=229
+const GS_INIT_IPC_PA:Int=230
+const PSTACK_BASE:Int=256
+const PSTACK_STRIDE:Int=12
+const SLICE_BYTES:U64=2097152
 /// Native `@naked` `IA32_LSTAR` syscall entry (`REQ-006`):
-/// Zero hand-encoded trampoline bytes; switches to per-CPU kernel stack, calls `on_syscall`,
-/// restores potentially context-switched `RIP`/`RFLAGS`/`RSP` from `gs:[0xD8/0xE0/0xA0]`, and `sysretq`!
+/// Saves/restores callee-saved registers (`rbx/rbp/r12..r15`) in `gs:[0x690..0x6B8]` so nested
+/// Ring 3 `IPC_EXEC_PROG` spawns return cleanly to their parent process!
 @naked
 fn lstar_entry()!ring0!unsafe!noalloc!nopanic{
 unsafe{
 x86.swapgs()
 asm("mov gs:[0xA0], rsp; mov rsp, gs:[0xA8]")
 asm("mov gs:[0xD8], rcx; mov gs:[0xE0], r11")
+asm("mov gs:[0x690], rbx; mov gs:[0x698], rbp; mov gs:[0x6A0], r12; mov gs:[0x6A8], r13; mov gs:[0x6B0], r14; mov gs:[0x6B8], r15")
 asm("push rdi; push rsi; push rdx; push r10; push r8; push r9")
 asm("mov r8, r10; mov rcx, rdx; mov rdx, rsi; mov rsi, rdi; mov rdi, rax")
 asm("call on_syscall")
 asm("pop r9; pop r8; pop r10; pop rdx; pop rsi; pop rdi")
+asm("mov rbx, gs:[0x690]; mov rbp, gs:[0x698]; mov r12, gs:[0x6A0]; mov r13, gs:[0x6A8]; mov r14, gs:[0x6B0]; mov r15, gs:[0x6B8]")
 asm("mov rcx, gs:[0xD8]; mov r11, gs:[0xE0]; mov rsp, gs:[0xA0]")
 x86.swapgs()
 asm("sysretq")
@@ -229,7 +254,7 @@ com1_put(72)
 com1_put(65)
 com1_put(83)
 com1_put(69)
-com1_put(53)
+com1_put(54)
 com1_put(95)
 com1_put(66)
 com1_put(79)
@@ -249,7 +274,7 @@ com1_put(72)
 com1_put(65)
 com1_put(83)
 com1_put(69)
-com1_put(53)
+com1_put(54)
 com1_put(95)
 com1_put(66)
 com1_put(79)
@@ -416,12 +441,16 @@ if cur_pid==1{
 gs.offset(GS_PROC1_CRASHED).write_volatile(1)
 gs.offset(GS_PROC1_CR2).write_volatile(x86.read_cr2())
 com1_tag_proc1_isolated()
-let p5_cr3=gs.offset(PCB5_BASE.wrap_add(PCB_CR3)).read_volatile()
-gs.offset(GS_CUR_PID).write_volatile(5)
-x86.write_cr3(p5_cr3)
-x86.frame_set_rip(f,programs.USER_CODE_VA)
+let init_cr3=gs.offset(GS_INIT_CR3).read_volatile()
+let init_entry=gs.offset(GS_INIT_ENTRY).read_volatile()
+let init_stack=gs.offset(GS_INIT_STACK).read_volatile()
+let init_ipc=gs.offset(GS_INIT_IPC_PA).read_volatile()
+gs.offset(GS_CUR_PID).write_volatile(6)
+gs.offset(GS_CUR_IPC_PA).write_volatile(init_ipc)
+x86.write_cr3(init_cr3)
+x86.frame_set_rip(f,init_entry)
 let rsp_slot:Ptr[U64]=Ptr.from_addr(f.addr().wrap_add(24))
-rsp_slot.write(programs.USER_STACK_TOP_VA)
+rsp_slot.write(init_stack)
 return
 }
 qemu_exit(EXIT_FAIL_RING3_UNEXPECTED)
@@ -511,8 +540,113 @@ let _r=x86.frame_rip(f)
 qemu_exit(EXIT_FAIL_RING0_FAULT)
 }
 }
+fn read_phys_str(phys:U64,len:Int)->Str!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(phys)
+var b=bytebuf.new()
+var i=0
+while i<len{
+b.push(p.offset(i).read_volatile().to[Int]())
+i+=1
+}
+b.finish().text().unwrap_or("")
+}
+}
+/// Handle Phase 6 Ring 3 IPC doorbell (`io.print("\x01")`) on `USER_IPC_VA`.
+fn handle_phase6_doorbell(gs:Ptr[U64],cur_cr3:U64,write_len:U64)->U64!ring0!unsafe{
+unsafe{
+let ipc_pa=walk_user_page(cur_cr3,elf_disk.USER_IPC_VA,true)
+if ipc_pa==0{
+return syscall.ERR_EFAULT
+}
+let h:Ptr[U64]=Ptr.from_addr(ipc_pa)
+let op=h.offset(0).read_volatile()
+let vblk_bar0=gs.offset(GS_VIRTIO_BAR0).read_volatile()
+let vblk_dma=gs.offset(GS_VIRTIO_DMA_PA).read_volatile()
+let vnet_bar0=gs.offset(GS_VNET_BAR0).read_volatile()
+// op == 4: IPC_EXEC_PROG(name at +64 len +16, child_arg at +256 len +24)
+if op==4{
+let l0=h.offset(2).read_volatile()
+let l1=h.offset(3).read_volatile()
+let depth=gs.offset(GS_PROC_DEPTH).read_volatile()
+let slice_cur=gs.offset(GS_SLICE_CUR).read_volatile()
+let slice_end=gs.offset(GS_SLICE_END).read_volatile()
+if l0==0 or l0>16 or l1>192 or depth>=4 or slice_cur.wrap_add(SLICE_BYTES)>slice_end{
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EINVAL)
+return write_len
+}
+let prog_name=read_phys_str(ipc_pa+64,l0.to[Int]())
+gs.offset(GS_SLICE_CUR).write_volatile(slice_cur.wrap_add(SLICE_BYTES))
+var sub_pm=match buddy.new_buddy(slice_cur,9){
+ok(p)=>p
+err(_)=>{
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EINVAL)
+return write_len
+}
+}
+let child_ipc_pa=match buddy.alloc(mut sub_pm,0){
+ok(pa)=>pa
+err(_)=>{
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EINVAL)
+return write_len
+}
+}
+zero_page(child_ipc_pa)
+if l1>0{
+let src:Ptr[U8]=Ptr.from_addr(ipc_pa+256)
+let dst:Ptr[U8]=Ptr.from_addr(child_ipc_pa+256)
+var ci=0
+while ci<l1.to[Int](){
+dst.offset(ci).write_volatile(src.offset(ci).read_volatile())
+ci+=1
+}
+let ch:Ptr[U64]=Ptr.from_addr(child_ipc_pa)
+ch.offset(3).write_volatile(l1)
+}
+let old_cr3=gs.offset(GS_OLD_CR3).read_volatile()
+let hhdm_pdpt=gs.offset(GS_HHDM_PDPT).read_volatile()
+let loaded=match elf_disk.load_named_elf_from_disk(mut sub_pm,old_cr3,hhdm_pdpt,HHDM_GUARD_TEST_VA,vblk_bar0,vblk_dma,prog_name,child_ipc_pa){
+ok(t)=>t
+err(_)=>{
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_ENOENT)
+return write_len
+}
+}
+let base=PSTACK_BASE+depth.to[Int]()*PSTACK_STRIDE
+gs.offset(base+0).write_volatile(cur_cr3)
+gs.offset(base+1).write_volatile(gs.offset(GS_SYS_RCX).read_volatile())
+gs.offset(base+2).write_volatile(gs.offset(GS_SYS_R11).read_volatile())
+gs.offset(base+3).write_volatile(gs.offset(GS_USER_RSP).read_volatile())
+gs.offset(base+4).write_volatile(ipc_pa)
+gs.offset(base+5).write_volatile(gs.offset(GS_SAVE_RBX).read_volatile())
+gs.offset(base+6).write_volatile(gs.offset(GS_SAVE_RBP).read_volatile())
+gs.offset(base+7).write_volatile(gs.offset(GS_SAVE_R12).read_volatile())
+gs.offset(base+8).write_volatile(gs.offset(GS_SAVE_R13).read_volatile())
+gs.offset(base+9).write_volatile(gs.offset(GS_SAVE_R14).read_volatile())
+gs.offset(base+10).write_volatile(gs.offset(GS_SAVE_R15).read_volatile())
+gs.offset(GS_PROC_DEPTH).write_volatile(depth+1)
+gs.offset(GS_CUR_IPC_PA).write_volatile(child_ipc_pa)
+gs.offset(GS_SYS_RCX).write_volatile(loaded.1)
+gs.offset(GS_SYS_R11).write_volatile(user_frame.RFLAGS_USER_DEFAULT)
+gs.offset(GS_USER_RSP).write_volatile(loaded.2)
+x86.write_cr3(loaded.0)
+return 0
+}
+// Synchronous ops (1, 2, 3, 5, 6, 7, 8, 9, or unknown op)
+let slice_cur=gs.offset(GS_SLICE_CUR).read_volatile()
+let slice_end=gs.offset(GS_SLICE_END).read_volatile()
+var net_slice=slice_cur
+if(op==6 or op==8 or op==9)and slice_cur.wrap_add(SLICE_BYTES)<=slice_end{
+gs.offset(GS_SLICE_CUR).write_volatile(slice_cur.wrap_add(SLICE_BYTES))
+}
+var sub_pm=buddy.new_buddy(net_slice,9).unwrap()
+let rc=phase6_ipc.dispatch_sync_ipc(mut sub_pm,ipc_pa,vblk_bar0,vblk_dma,vnet_bar0)
+h.offset(1).write_volatile(rc)
+write_len
+}
+}
 /// Hardened Siqod syscall dispatcher called directly from `@naked fn lstar_entry()`.
-fn on_syscall(num:U64,a0:U64,a1:U64,a2:U64,a3:U64)->U64!ring0!unsafe!noalloc!nopanic{
+fn on_syscall(num:U64,a0:U64,a1:U64,a2:U64,a3:U64)->U64!ring0!unsafe{
 unsafe{
 let gs:Ptr[U64]=Ptr.from_addr(x86.rdmsr(0xC0000101))
 gs.offset(GS_SYS_RDI).write_volatile(a0)
@@ -527,13 +661,33 @@ gs.offset(GS_F004_EFAULT_COUNT).write_volatile(gs.offset(GS_F004_EFAULT_COUNT).r
 }
 return vrc
 }
-// 1. SYS_WRITE(buf_va, len)
+// 1. SYS_WRITE(buf_va, len) — also intercepts Phase 6 Ring 3 IPC doorbell (`"\x01"` / `"\x01\n"`)
 if num==syscall.SYS_WRITE{
 if not cspace_has(gs,cur_pid,cspace.KIND_CONSOLE,cspace.OBJ_ANY,2){
 gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
 return syscall.ERR_EACCES
 }
-let res=copy_from_user_to_com1(x86.read_cr3(),a0,a1)
+let cur_cr3=x86.read_cr3()
+if cur_pid==6 and(a1==1 or a1==2)and syscall.check_user_range_nopanic(a0,a1){
+let p0=walk_user_page(cur_cr3,a0,false)
+if p0!=0{
+let b0:U8=Ptr.from_addr(p0).read_volatile()
+var is_bell=a1==1 and b0==1
+if not is_bell and a1==2 and b0==1{
+let p1=walk_user_page(cur_cr3,a0.wrap_add(1),false)
+if p1!=0{
+let b1:U8=Ptr.from_addr(p1).read_volatile()
+if b1==10{
+is_bell=true
+}
+}
+}
+if is_bell{
+return handle_phase6_doorbell(gs,cur_cr3,a1)
+}
+}
+}
+let res=copy_from_user_to_com1(cur_cr3,a0,a1)
 if res==syscall.ERR_EFAULT{
 gs.offset(GS_F004_EFAULT_COUNT).write_volatile(gs.offset(GS_F004_EFAULT_COUNT).read_volatile().wrap_add(1))
 }
@@ -630,13 +784,9 @@ gs.offset(GS_USER_RSP).write_volatile(gs.offset(peer_pcb.wrap_add(PCB_RSP)).read
 x86.write_cr3(gs.offset(peer_pcb.wrap_add(PCB_CR3)).read_volatile())
 return ret_rax
 }
-// 5. SYS_VMO_MAP
+// 5. SYS_VMO_MAP — F-015: explicitly return ERR_ENOSYS (no silent no-op!) until live VMO table is implemented
 if num==syscall.SYS_VMO_MAP{
-if not cspace_has(gs,cur_pid,cspace.KIND_VMO,cspace.OBJ_ANY,3){
-gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
-return syscall.ERR_EACCES
-}
-return 0
+return syscall.ERR_ENOSYS
 }
 // 6. SYS_PCI_READ(config_addr) — F-007 BDF-bound CSpace check
 if num==syscall.SYS_PCI_READ{
@@ -742,36 +892,33 @@ return 0
 }
 // 11. SYS_EXIT(code)
 if num==syscall.SYS_EXIT{
-// PID 6 (Real compiled Siqod ELF64 loaded from VirtIO-blk disk!) finished cleanly -> switch to PID 1!
-if cur_pid==6 and a0==0{
-gs.offset(GS_ELF64_OK).write_volatile(1)
-gs.offset(GS_CUR_PID).write_volatile(1)
-gs.offset(GS_SYS_RCX).write_volatile(gs.offset(PCB1_BASE.wrap_add(PCB_RIP)).read_volatile())
-gs.offset(GS_SYS_R11).write_volatile(gs.offset(PCB1_BASE.wrap_add(PCB_RFLAGS)).read_volatile())
-gs.offset(GS_USER_RSP).write_volatile(gs.offset(PCB1_BASE.wrap_add(PCB_RSP)).read_volatile())
-x86.write_cr3(gs.offset(PCB1_BASE.wrap_add(PCB_CR3)).read_volatile())
-return 0
+if cur_pid==6{
+let depth=gs.offset(GS_PROC_DEPTH).read_volatile()
+if depth>0{
+let nd=depth-1
+let base=PSTACK_BASE+nd.to[Int]()*PSTACK_STRIDE
+let p_cr3=gs.offset(base+0).read_volatile()
+let p_rip=gs.offset(base+1).read_volatile()
+let p_rflags=gs.offset(base+2).read_volatile()
+let p_rsp=gs.offset(base+3).read_volatile()
+let p_ipc=gs.offset(base+4).read_volatile()
+let ph:Ptr[U64]=Ptr.from_addr(p_ipc)
+ph.offset(1).write_volatile(a0)
+gs.offset(GS_SAVE_RBX).write_volatile(gs.offset(base+5).read_volatile())
+gs.offset(GS_SAVE_RBP).write_volatile(gs.offset(base+6).read_volatile())
+gs.offset(GS_SAVE_R12).write_volatile(gs.offset(base+7).read_volatile())
+gs.offset(GS_SAVE_R13).write_volatile(gs.offset(base+8).read_volatile())
+gs.offset(GS_SAVE_R14).write_volatile(gs.offset(base+9).read_volatile())
+gs.offset(GS_SAVE_R15).write_volatile(gs.offset(base+10).read_volatile())
+gs.offset(GS_PROC_DEPTH).write_volatile(nd)
+gs.offset(GS_CUR_IPC_PA).write_volatile(p_ipc)
+gs.offset(GS_SYS_RCX).write_volatile(p_rip)
+gs.offset(GS_SYS_R11).write_volatile(p_rflags)
+gs.offset(GS_USER_RSP).write_volatile(p_rsp)
+x86.write_cr3(p_cr3)
+return 2
 }
-// PID 5 (`Cap.None`) finished negative checks -> switch to PID 3!
-if cur_pid==5 and a0==0 and gs.offset(GS_CAP_DENIED_COUNT).read_volatile()>=2{
-gs.offset(GS_UNAUTH_DONE).write_volatile(1)
-com1_tag_unauth_denied()
-gs.offset(GS_CUR_PID).write_volatile(3)
-gs.offset(GS_SYS_RCX).write_volatile(gs.offset(PCB3_BASE.wrap_add(PCB_RIP)).read_volatile())
-gs.offset(GS_SYS_R11).write_volatile(gs.offset(PCB3_BASE.wrap_add(PCB_RFLAGS)).read_volatile())
-gs.offset(GS_USER_RSP).write_volatile(gs.offset(PCB3_BASE.wrap_add(PCB_RSP)).read_volatile())
-x86.write_cr3(gs.offset(PCB3_BASE.wrap_add(PCB_CR3)).read_volatile())
-return 0
-}
-let f004_ok=gs.offset(GS_F004_EFAULT_COUNT).read_volatile()>=3
-let f007_ok=gs.offset(GS_F007_DENIED_COUNT).read_volatile()>=3
-if not f004_ok{
-qemu_exit(EXIT_FAIL_F004)
-}
-if not f007_ok{
-qemu_exit(EXIT_FAIL_F007)
-}
-let all_ok=gs.offset(GS_SMP_OK).read_volatile()==1 and gs.offset(GS_SCHED_OK).read_volatile()==1 and gs.offset(GS_NET_OK).read_volatile()==1 and gs.offset(GS_ELF64_OK).read_volatile()==1 and gs.offset(GS_PROC1_CRASHED).read_volatile()==1 and gs.offset(GS_UNAUTH_DONE).read_volatile()==1 and gs.offset(GS_CAP_DELEGATED).read_volatile()==1
+let all_ok=gs.offset(GS_SMP_OK).read_volatile()==1 and gs.offset(GS_SCHED_OK).read_volatile()==1 and gs.offset(GS_NET_OK).read_volatile()==1 and gs.offset(GS_PROC1_CRASHED).read_volatile()==1
 if all_ok and a0==24{
 com1_tag_boot1_pass()
 qemu_exit(EXIT_PASS_BOOT1)
@@ -780,10 +927,11 @@ if all_ok and a0==25{
 com1_tag_boot2_pass()
 qemu_exit(EXIT_PASS_BOOT2)
 }
-let code_p:Ptr[U8]=Ptr.from_addr(gs.offset(GS_SYS_RDI).addr())
-let ec=code_p.read_volatile()
+let ec=a0.to[U8]()
 if ec!=0{
 qemu_exit(ec)
+}
+qemu_exit(EXIT_FAIL_INVARIANT)
 }
 qemu_exit(EXIT_FAIL_INVARIANT)
 }
@@ -1065,7 +1213,6 @@ let aging_ok=gs_block.offset(GS_SCHED_AGING_POS).read_volatile()==2 and gs_block
 order_ok and aging_ok
 }
 }
-@arena(0)
 pub fn main()!ring0!unsafe{
 unsafe{
 uefi.disable_stack_check()
@@ -1077,18 +1224,20 @@ return
 }
 }
 com1_init()
-com1_println("[1 INFO] SiqodOS Phase 5 kernel up (@naked LSTAR + ELF64 from disk + VirtIO-net + SMP-4)")
+com1_println("[1 INFO] SiqodOS Phase 6 kernel up (init + shell + VFS/cas_fs + net + compiled ELF64s)")
 let descs=uefi_mem.parse_memory_map(bi.map_bytes,bi.desc_size).unwrap()
 let usable=uefi_mem.usable_regions(descs)
 var best_base:U64=0
 var best_pages:U64=0
 for r in usable{
-if r.base>=0x100000 and r.pages>best_pages{
+if r.base>=0x200000 and r.pages>best_pages{
 best_base=r.base
 best_pages=r.pages
 }
 }
-var pm=buddy.new_buddy(best_base,11).unwrap()
+var pm=buddy.new_buddy(best_base,14).unwrap()
+let slice_pool_base=buddy.alloc(mut pm,13).unwrap()
+let slice_pool_end=slice_pool_base+33554432
 let vdev=discover_virtio_blk()
 let virtio_bdf=vdev.0
 let virtio_bar0=vdev.1
@@ -1119,7 +1268,7 @@ pdpt_p.offset(pml4.pdpt_idx(HHDM_GUARD_TEST_VA)).write(hhdm_pd|pml4.FLAG_PRESENT
 pd_p.offset(pml4.pd_idx(HHDM_GUARD_TEST_VA)).write(hhdm_pt|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE)
 pt_p.offset(pml4.pt_idx(HHDM_GUARD_TEST_VA)).write(pml4.make_leaf_entry(hhdm_test_frame,pml4.kernel_rw(),false).unwrap())
 var si=0
-while si<4{
+while si<16{
 let sf=buddy.alloc(mut pm,0).unwrap()
 zero_page(sf)
 let va=KSTACK_BASE_VA+si.to[U64]()*4096
@@ -1129,29 +1278,22 @@ si+=1
 let old_cr3=x86.read_cr3()&pml4.ADDR_MASK
 let smp_cr3=buddy.alloc(mut pm,0).unwrap()
 copy_page(smp_cr3,old_cr3)
-// Load real compiled `--target x86_64-none` Siqod ELF64 from VirtIO-blk disk via `kernel_core.elf_loader`!
-let elf_loaded=match elf_disk.load_elf64_from_disk(mut pm,old_cr3,hhdm_pdpt,HHDM_GUARD_TEST_VA,virtio_bar0,dma_pa){
+// Load real compiled `--target x86_64-none` `init` ELF64 from VirtIO-blk `"SQDIR001"`!
+let init_ipc_pa=buddy.alloc(mut pm,0).unwrap()
+zero_page(init_ipc_pa)
+let elf_loaded=match elf_disk.load_named_elf_from_disk(mut pm,old_cr3,hhdm_pdpt,HHDM_GUARD_TEST_VA,virtio_bar0,dma_pa,"init",init_ipc_pa){
 ok(t)=>t
 err(e)=>{
-com1_println("[ERR] ELF64 disk load failed: {e}")
+com1_println("[ERR] init ELF64 disk load failed: {e}")
 qemu_exit(EXIT_FAIL_ELF)
 return
 }
 }
-let elf_cr3=elf_loaded.0
-let elf_entry=elf_loaded.1
-let elf_stack_top=elf_loaded.2
-com1_println("[2 INFO] Disk ELF64 loaded via kernel_core.elf_loader: entry=0x{elf_entry.hex()}")
-// Zero DMA buffer cleanly before passing to Ring 3 FS service
-zi=0
-while zi<4{
-zero_page(dma_pa+zi*4096)
-zi+=1
-}
+let init_cr3=elf_loaded.0
+let init_entry=elf_loaded.1
+let init_stack_top=elf_loaded.2
+com1_println("[2 INFO] init ELF64 loaded from SQDIR001: entry=0x{init_entry.hex()}")
 let p1_cr3=build_process_pml4(mut pm,old_cr3,hhdm_pdpt,programs.build_proc1_fault_bin(),"",0).unwrap()
-let p3_cr3=build_process_pml4(mut pm,old_cr3,hhdm_pdpt,programs.build_proc3_fs_client_bin(),programs.proc3_messages(),0).unwrap()
-let p4_cr3=build_process_pml4(mut pm,old_cr3,hhdm_pdpt,programs.build_proc4_fs_svc_bin(),programs.proc4_messages(),dma_pa).unwrap()
-let p5_cr3=build_process_pml4(mut pm,old_cr3,hhdm_pdpt,programs.build_proc5_unauth_bin(),"",0).unwrap()
 let gdt_tss_page=buddy.alloc(mut pm,0).unwrap()
 zero_page(gdt_tss_page)
 let gdt_addr=gdt_tss_page
@@ -1167,45 +1309,31 @@ x86.load_es(0x10)
 x86.load_ss(0x10)
 x86.ltr(0x28)
 let lapic_base=x86.rdmsr(0x1B)&0xFFFFFFFFFFFFF000
-let gs_block:Ptr[U64]=Ptr.alloc(256)
+let gs_block:Ptr[U64]=Ptr.alloc(512)
 var z=0
-while z<256{
+while z<512{
 gs_block.offset(z).write(0)
 z+=1
 }
-gs_block.offset(GS_CUR_PID).write(6)
+gs_block.offset(GS_CUR_PID).write(1)
 gs_block.offset(GS_LAPIC_BASE).write(lapic_base)
 gs_block.offset(GS_VIRTIO_BAR0).write(virtio_bar0)
 gs_block.offset(GS_VIRTIO_BDF).write(virtio_bdf)
 gs_block.offset(GS_VIRTIO_DMA_PA).write(dma_pa)
 gs_block.offset(GS_EXTRA_DMA_PA).write(extra_dma_pa)
 gs_block.offset(GS_KERN_RSP).write(KSTACK_TOP_VA-256)
-// PCBs for P1, P3, P4, P5
+gs_block.offset(GS_OLD_CR3).write(old_cr3)
+gs_block.offset(GS_HHDM_PDPT).write(hhdm_pdpt)
+gs_block.offset(GS_SLICE_CUR).write(slice_pool_base)
+gs_block.offset(GS_SLICE_END).write(slice_pool_end)
+gs_block.offset(GS_INIT_CR3).write(init_cr3)
+gs_block.offset(GS_INIT_ENTRY).write(init_entry)
+gs_block.offset(GS_INIT_STACK).write(init_stack_top)
+gs_block.offset(GS_INIT_IPC_PA).write(init_ipc_pa)
 gs_block.offset(PCB1_BASE+PCB_CR3).write(p1_cr3)
 gs_block.offset(PCB1_BASE+PCB_RIP).write(programs.USER_CODE_VA)
 gs_block.offset(PCB1_BASE+PCB_RSP).write(programs.USER_STACK_TOP_VA)
 gs_block.offset(PCB1_BASE+PCB_RFLAGS).write(user_frame.RFLAGS_USER_DEFAULT)
-gs_block.offset(PCB3_BASE+PCB_CR3).write(p3_cr3)
-gs_block.offset(PCB3_BASE+PCB_RIP).write(programs.USER_CODE_VA)
-gs_block.offset(PCB3_BASE+PCB_RSP).write(programs.USER_STACK_TOP_VA)
-gs_block.offset(PCB3_BASE+PCB_RFLAGS).write(user_frame.RFLAGS_USER_DEFAULT)
-gs_block.offset(PCB4_BASE+PCB_CR3).write(p4_cr3)
-gs_block.offset(PCB4_BASE+PCB_RIP).write(programs.USER_CODE_VA)
-gs_block.offset(PCB4_BASE+PCB_RSP).write(programs.USER_STACK_TOP_VA)
-gs_block.offset(PCB4_BASE+PCB_RFLAGS).write(user_frame.RFLAGS_USER_DEFAULT)
-gs_block.offset(PCB5_BASE+PCB_CR3).write(p5_cr3)
-gs_block.offset(PCB5_BASE+PCB_RIP).write(programs.USER_CODE_VA)
-gs_block.offset(PCB5_BASE+PCB_RSP).write(programs.USER_STACK_TOP_VA)
-gs_block.offset(PCB5_BASE+PCB_RFLAGS).write(user_frame.RFLAGS_USER_DEFAULT)
-// Kernel CSpaces from `os/libs/cap.policy.lower_effects`
-let p3_cs=policy.lower_effects([policy.EffectSpec.FsWrite("/dev/console"),policy.EffectSpec.Device(virtio_bdf.to[Int]())],false).unwrap()
-load_cspace_from_policy(gs_block,3,p3_cs,true)
-let _=cspace_mint_slot(gs_block,3,cspace.KIND_CHANNEL,0,2)
-let _=cspace_mint_slot(gs_block,3,cspace.KIND_CHANNEL,1,1)
-let p4_cs=policy.lower_effects([policy.EffectSpec.FsWrite("/dev/console")],false).unwrap()
-load_cspace_from_policy(gs_block,4,p4_cs,false)
-let _=cspace_mint_slot(gs_block,4,cspace.KIND_CHANNEL,0,1)
-let _=cspace_mint_slot(gs_block,4,cspace.KIND_CHANNEL,1,2)
 let p6_cs=policy.lower_effects([policy.EffectSpec.FsWrite("/dev/console")],false).unwrap()
 load_cspace_from_policy(gs_block,6,p6_cs,false)
 x86.wrmsr(0xC0000101,0)
@@ -1250,6 +1378,7 @@ if vnet.1==0{
 com1_println("[ERR] VirtIO-net PCI device (0x1AF4:0x1000) not found!")
 qemu_exit(EXIT_FAIL_NET)
 }
+gs_block.offset(GS_VNET_BAR0).write_volatile(vnet.1)
 let nres=net_live.run_live_net_tests(mut pm,vnet.1)
 if not(nres.0 and nres.1 and nres.2){
 com1_println("[ERR] Live VirtIO-net test failed: arp={nres.0} icmp={nres.1} dhcp={nres.2}")
@@ -1275,9 +1404,9 @@ x86.wrmsr(user_frame.MSR_EFER,efer|user_frame.EFER_SCE)
 x86.wrmsr(user_frame.MSR_STAR,user_frame.encode_star_msr())
 x86.wrmsr(user_frame.MSR_LSTAR,x86.fn_addr(lstar_entry))
 x86.wrmsr(user_frame.MSR_FMASK,0x40700)
-// Enter real compiled Siqod ELF64 (`PID = 6`) loaded from VirtIO-blk disk!
-let uf=user_frame.make_user_iretq_frame(elf_entry,elf_stack_top).unwrap()
-x86.write_cr3(elf_cr3)
+// Enter Ring 3 (`PID = 1` verifies fault isolation -> `#PF` -> `PID = 6` `init.elf` from disk!)
+let uf=user_frame.make_user_iretq_frame(programs.USER_CODE_VA,programs.USER_STACK_TOP_VA).unwrap()
+x86.write_cr3(p1_cr3)
 x86.enter_user(uf.rip,uf.rsp,uf.rflags,uf.cs,uf.ss)
 }
 }

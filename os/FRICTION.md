@@ -32,3 +32,15 @@ Rule: Every new entry must be verified with a minimal probe on the current `bin/
   }
   ```
 - **Observation:** Both lossless widening (`U8/U16/U32 -> U64`) and masked/wrapping narrowing (`U64 -> U8/U16/U32`) fail `E0513` inside `!nopanic` `@interrupt` handlers. Providing `!nopanic` lossless widening or `trunc_u8`/`trunc_u16`/`trunc_u32` (or `wrap_to`) would eliminate the need to reinterpret `Ptr[U16]`/`Ptr[U32]` slots in syscall dispatchers.
+
+## F-005 (`diag`): `@arena(N)` below `1 MiB` on `--target x86_64-none` compiles cleanly but OOMs on the first allocation
+- **Status:** Open (verified on current `bin/siq.exe` during Phase 6 `os/user/shell.sq` QEMU run).
+- **Minimal example:**
+  ```siqod
+  use std.bytebuf
+  @arena(65536)
+  fn main() {
+    let _b = bytebuf.new() // runtime trap: `error: out of memory`
+  }
+  ```
+- **Observation:** The freestanding/`x86_64-none` allocator carves `CHUNK = 1 << 20` (`1 MiB`) on the first small allocation, so any `@arena(N)` with `0 < N < 1048576` compiles without warning but traps with `out of memory` at runtime. Emitting a compile-time warning or error when `0 < arena_bytes < CHUNK` (or clamping `CHUNK` to `arena_bytes`) would prevent silent runtime OOMs in small Ring 3 binaries.

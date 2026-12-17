@@ -25,6 +25,7 @@ pub entry_count:Int
 }
 pub struct CasFs{
 pub generation:Int
+pub active_slot:Int
 pub root_block:Int
 pub root_blocks_len:Int
 pub next_free_block:Int
@@ -186,41 +187,80 @@ i+=1
 }
 ok(out.finish())
 }
-/// Format a block device with a fresh empty CoW content-addressed filesystem (Superblock A, gen=1).
+fn zero_block()->Bytes{
+var b=bytebuf.new()
+var i=0
+while i<block_dev.BLOCK_SIZE{
+b.push(0)
+i+=1
+}
+b.finish()
+}
+/// Format a block device with a fresh empty CoW content-addressed filesystem.
+/// F-009: invalidates BOTH superblock slots (0 and 1) before writing generation 1 into slot 0,
+/// so reused disks can never mount a stale higher-generation superblock from slot B.
 pub fn format[D:block_dev.BlockDevice](mut dev:D)->Res[CasFs,Str]{
 if dev.block_count()<8{
 return err("device too small for CasFs")
 }
+let zb=zero_block()
+dev.write_block(0,zb)?
+dev.write_block(1,zb)?
+dev.sync()?
 let sb=Superblock{generation:1,root_block:0,root_blocks_len:0,next_free_block:FIRST_DATA_BLOCK,entry_count:0}
 let sb_bytes=encode_superblock(sb)
 dev.write_block(0,sb_bytes)?
 dev.sync()?
-ok(CasFs{generation:1,root_block:0,root_blocks_len:0,next_free_block:FIRST_DATA_BLOCK,entries:[]})
+ok(CasFs{generation:1,active_slot:0,root_block:0,root_blocks_len:0,next_free_block:FIRST_DATA_BLOCK,entries:[]})
+}
+fn try_load_superblock[D:block_dev.BlockDevice](dev:D,sb:Superblock,slot:Int)->Res[CasFs,Str]{
+if sb.next_free_block<FIRST_DATA_BLOCK or sb.next_free_block>dev.block_count(){
+return err("superblock next_free_block out of bounds")
+}
+var entries:List[FileEntry]=[]
+if sb.root_block!=0 and sb.root_blocks_len>0{
+if sb.root_block<FIRST_DATA_BLOCK or sb.root_block+sb.root_blocks_len>dev.block_count(){
+return err("superblock root index out of bounds")
+}
+let raw=read_contiguous_blocks(dev,sb.root_block,sb.root_blocks_len)?
+entries=decode_index(raw)?
+}
+if entries.len()!=sb.entry_count{
+return err("superblock entry_count mismatch")
+}
+ok(CasFs{generation:sb.generation,active_slot:slot,root_block:sb.root_block,root_blocks_len:sb.root_blocks_len,next_free_block:sb.next_free_block,entries:entries})
 }
 /// Mount an existing CasFs, selecting the highest-generation valid Superblock (A or B).
+/// U-3: if the newer superblock's root index is corrupt/truncated, falls back to the older valid slot.
 pub fn mount[D:block_dev.BlockDevice](dev:D)->Res[CasFs,Str]{
 let sb_a=decode_superblock(dev.read_block(0)?)
 let sb_b=decode_superblock(dev.read_block(1)?)
-let chosen=match sb_a{
+match sb_a{
 some(a)=>{
 match sb_b{
-some(b)=>if b.generation>a.generation{b}else{a}
-none=>a
+some(b)=>{
+if b.generation>a.generation{
+match try_load_superblock(dev,b,1){
+ok(fs)=>ok(fs)
+err(_)=>try_load_superblock(dev,a,0)
+}
+}else{
+match try_load_superblock(dev,a,0){
+ok(fs)=>ok(fs)
+err(_)=>try_load_superblock(dev,b,1)
+}
+}
+}
+none=>try_load_superblock(dev,a,0)
 }
 }
 none=>{
 match sb_b{
-some(b)=>b
-none=>return err("no valid superblock found on device")
+some(b)=>try_load_superblock(dev,b,1)
+none=>err("no valid superblock found on device")
 }
 }
 }
-var entries:List[FileEntry]=[]
-if chosen.root_block!=0 and chosen.root_blocks_len>0{
-let raw=read_contiguous_blocks(dev,chosen.root_block,chosen.root_blocks_len)?
-entries=decode_index(raw)?
-}
-ok(CasFs{generation:chosen.generation,root_block:chosen.root_block,root_blocks_len:chosen.root_blocks_len,next_free_block:chosen.next_free_block,entries:entries})
 }
 fn commit_entries[D:block_dev.BlockDevice](mut dev:D,mut fs:CasFs,new_entries:List[FileEntry],next_free_after_data:Int)->Res[(),Str]{
 let idx_bytes=encode_index(new_entries)
@@ -234,10 +274,13 @@ dev.sync()?
 let new_gen=fs.generation+1
 let new_next_free=new_root_blk+idx_blks
 let sb=Superblock{generation:new_gen,root_block:new_root_blk,root_blocks_len:idx_blks,next_free_block:new_next_free,entry_count:new_entries.len()}
-let sb_slot=new_gen%2
+// F-010: ALWAYS write to the NON-ACTIVE superblock slot (1 - active_slot), so a torn write
+// never destroys the currently valid superblock (including the very first commit after format!).
+let sb_slot=1-fs.active_slot
 dev.write_block(sb_slot,encode_superblock(sb))?
 dev.sync()?
 fs.generation=new_gen
+fs.active_slot=sb_slot
 fs.root_block=new_root_blk
 fs.root_blocks_len=idx_blks
 fs.next_free_block=new_next_free
@@ -393,7 +436,7 @@ let d2="second committed state".to_bytes()
 let _=put_file(mut dev,mut fs,"state.txt",d1).unwrap()
 let gen_after_1=fs.generation
 let _=put_file(mut dev,mut fs,"state.txt",d2).unwrap()
-let newer_slot=fs.generation%2
+let newer_slot=fs.active_slot
 // 1. Corrupt newer superblock -> mount automatically recovers previous valid generation!
 block_dev.corrupt_bit(mut dev,newer_slot,10).unwrap()
 let recovered=mount(dev).unwrap()
@@ -419,4 +462,40 @@ let digest=put_file(mut dev,mut fs,"blob.dat",data).unwrap()
 assert digest==hash.sha256_bytes(data)
 let m=mount(dev).unwrap()
 assert read_file(dev,m,"blob.dat").unwrap()==data
+}
+test"F-009, F-010, U-3: format wipes stale slot B, first commit survives power cut, corrupt root index falls back"{
+// F-009: Reused device with higher-gen superblock in slot B MUST mount empty after re-format
+var dev=block_dev.new_mem_dev(64).unwrap()
+var fs=format(mut dev).unwrap()
+let _=put_file(mut dev,mut fs,"old1.txt","secret1".to_bytes()).unwrap()
+let _=put_file(mut dev,mut fs,"old2.txt","secret2".to_bytes()).unwrap()
+assert fs.generation==3
+let _=format(mut dev).unwrap()
+let fresh=mount(dev).unwrap()
+assert list_files(fresh).is_empty()and fresh.generation==1
+// F-010: Power cut (clean AND torn) at EVERY write point during the VERY FIRST commit after format
+var base_dev=block_dev.new_mem_dev(32).unwrap()
+let base_fs=format(mut base_dev).unwrap()
+var k=0
+while k<=6{
+for torn in[false,true]{
+var d=block_dev.clone_with_fault(base_dev,some(k),torn)
+var f=base_fs
+let _=put_file(mut d,mut f,"first.txt",Bytes.of([1,2,3,4,5]))
+let rec=mount(d).unwrap()
+match read_file(d,rec,"first.txt"){
+ok(got)=>assert got==Bytes.of([1,2,3,4,5])
+err(_)=>assert list_files(rec).is_empty()
+}
+}
+k+=1
+}
+// U-3: Corrupt root index block of newer superblock -> mount falls back to older valid slot
+var d3=block_dev.new_mem_dev(64).unwrap()
+var f3=format(mut d3).unwrap()
+let _=put_file(mut d3,mut f3,"keep.txt","v1".to_bytes()).unwrap()
+let _=put_file(mut d3,mut f3,"keep.txt","v2".to_bytes()).unwrap()
+block_dev.corrupt_bit(mut d3,f3.root_block,0).unwrap()
+let fallback=mount(d3).unwrap()
+assert read_file(d3,fallback,"keep.txt").unwrap()=="v1".to_bytes()
 }
