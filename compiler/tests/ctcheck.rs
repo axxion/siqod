@@ -112,25 +112,26 @@ fn a_seed_that_is_not_in_the_program_is_said() {
     assert!(lines.iter().any(|l| l.starts_with("note: seed no_such_function:0")), "{}", lines.join("\n"));
 }
 
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let t = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &t);
+        } else {
+            std::fs::copy(e.path(), &t).unwrap();
+        }
+    }
+}
+
 /// 9.443: the elliptic-curve code is checked as the rest is, not just listed. Each mutant puts back a leak that the code had (a branch for a mask in `reduce`, a checked sum in
 /// `Mont.add`, a division in `Mont.sub`, a ladder that adds when the scalar's bit is set, a nonce range test that is not declassified) into a copy of the library, and the
 /// check on that copy must report it in the function that has it.
 #[test]
 fn the_leaks_of_the_elliptic_curve_code_are_reported() {
-    fn copy(from: &std::path::Path, to: &std::path::Path) {
-        std::fs::create_dir_all(to).unwrap();
-        for e in std::fs::read_dir(from).unwrap() {
-            let e = e.unwrap();
-            let t = to.join(e.file_name());
-            if e.file_type().unwrap().is_dir() {
-                copy(&e.path(), &t);
-            } else {
-                std::fs::copy(e.path(), &t).unwrap();
-            }
-        }
-    }
     let dir = common::scratch("ctec");
-    copy(&common::root().join("compiler/std"), &dir);
+    copy_dir(&common::root().join("compiler/std"), &dir);
     let crypto = std::fs::read_to_string(dir.join("crypto.sq")).unwrap().replace("\r\n", "\n");
     let prog = common::root().join("compiler/tests/ct/primitives.sq");
     let mutants: [(&str, &str, &str); 5] = [
@@ -151,4 +152,48 @@ fn the_leaks_of_the_elliptic_curve_code_are_reported() {
         assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
         assert!(o.stdout.lines().any(|l| l.starts_with(func)), "the leak `{to}` was not reported in {func}:\n{}", o.stdout);
     }
+}
+
+/// The functions of `public_by_design` (9.683) that the shipped post-quantum code has findings in: decisions that are public by design (a rejection loop, a check of a public key, the digits and
+/// indices that the signature shows). Each is listed in a `public by design:` line and not counted; a finding in any other function is a finding. With a function missing here the list would have
+/// a stale entry (a decision that is no longer there), with one more here the code has a new one: both fail.
+const BY_DESIGN: [&str; 19] = [
+    "mlkem.check_ek", "mlkem.ek_modulus_ok", "mlkem.sample_ntt_at", "mlkem.check_dk",
+    "mldsa.check_sk", "mldsa.sign_core", "mldsa.rej_bounded_poly_at", "mldsa.rej_ntt_poly_at", "mldsa.sample_in_ball", "mldsa.hint_pack",
+    "slhdsa.chain", "slhdsa.fors_indices", "slhdsa.fors_node", "slhdsa.fors_pk_from_sig", "slhdsa.fors_sign", "slhdsa.wots_digits", "slhdsa.wots_pk_from_sig", "slhdsa.xmss_node", "slhdsa.xmss_pk_from_sig",
+];
+
+/// 9.683 (R31 audit T5): `std.sha3`, `std.mlkem`, `std.mldsa` and `std.slhdsa` are in `default_seeds`, so `siq selfcheck-ct tests/ct/primitives.sq` covers them without a seed of a test of their own: no finding but
+/// the listed decisions that are public by design, and the seeds are all in the program (no note).
+#[test]
+fn the_post_quantum_code_is_in_the_default_seeds_and_has_only_the_decisions_that_are_public_by_design() {
+    let (lines, _) = run("primitives.sq", &[]);
+    let text = lines.join("\n");
+    assert!(lines.last().unwrap().starts_with("0 findings, 0 notes ("), "{text}");
+    let seen: Vec<&str> = lines.iter().filter_map(|l| l.strip_prefix("public by design: ")).map(|l| l.split(' ').next().unwrap()).collect();
+    for f in BY_DESIGN {
+        assert!(seen.contains(&f), "{f} has no finding any more (remove it from `public_by_design` and from this list):\n{text}");
+    }
+    assert_eq!(seen.len(), BY_DESIGN.len(), "a function that is not listed has a decision that is public by design:\n{text}");
+    // the check saw the secrets flow (a check that sees nothing would also report nothing)
+    let tainted: usize = lines.last().unwrap().trim_end_matches(" tainted values)").rsplit(", ").next().unwrap().parse().unwrap();
+    assert!(tainted > 5000, "{tainted}");
+    // `--only-seeds` leaves the list out: the raw findings are there
+    let (raw, _) = run("primitives.sq", &["--only-seeds", "--seed", "mlkem.keygen:1", "--seed", "mlkem.encaps:1"]);
+    assert!(raw.iter().any(|l| l.starts_with("mlkem.check_ek ")), "{}", raw.join("\n"));
+}
+
+/// 9.683: KyberSlash (a division by q of a value made from the secret) put back into a copy of `std.mlkem` is reported with the default seeds alone.
+#[test]
+fn a_division_in_the_mlkem_reduction_is_reported_by_the_default_seeds() {
+    let dir = common::scratch("ctmlkem");
+    copy_dir(&common::root().join("compiler/std"), &dir);
+    let src = std::fs::read_to_string(dir.join("mlkem.sq")).unwrap().replace("\r\n", "\n");
+    let from = "fn div_q(x:Int)->Int{\n(x.wrap_mul(mlkem.DIV_M))>>40\n}";
+    assert_eq!(src.matches(from).count(), 1, "the mutant does not apply: the code changed");
+    std::fs::write(dir.join("mlkem.sq"), src.replace(from, "fn div_q(x:Int)->Int{\nx/3329\n}")).unwrap();
+    let prog = common::root().join("compiler/tests/ct/primitives.sq");
+    let o = common::siq_in(&common::root(), &["selfcheck-ct", &prog.to_string_lossy(), "--std", &dir.to_string_lossy()]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.lines().any(|l| l.starts_with("mlkem.") && l.contains("a division or remainder with a tainted operand")), "{}", o.stdout);
 }

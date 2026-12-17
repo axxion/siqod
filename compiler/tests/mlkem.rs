@@ -38,12 +38,55 @@ fn the_cases_pass_on_the_interpreter() {
     assert!(passed >= 20, "{}", o.stdout);
 }
 
+/// 9.683 (R31 audit T4): the check of the ciphertext in `decaps` reads every byte. The program of the vectors changes one bit at every offset of a ciphertext of each parameter set (natively: about
+/// 3,400 decapsulations take a few seconds, minutes on the interpreter) and must get the key of the implicit rejection each time. The same program on a copy of the library whose comparison leaves
+/// the last byte out (`0..c.len()-1`) must fail, at the offset of that byte and nowhere else.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn a_comparison_that_leaves_out_the_last_byte_of_the_ciphertext_is_caught() {
+    let dir = package("mlkem-offsets");
+    let std_dir = dir.join("std");
+    copy(&common::root().join("compiler/std"), &std_dir);
+    let src = std::fs::read_to_string(std_dir.join("mlkem.sq")).unwrap().replace("\r\n", "\n");
+    let from = "var diff=0\nfor i in 0..c.len(){\ndiff=diff|(c[i]^c2[i])\n}";
+    assert_eq!(src.matches(from).count(), 1, "the mutant does not apply: the code changed");
+    std::fs::write(std_dir.join("mlkem.sq"), src.replace(from, "var diff=0\nfor i in 0..c.len()-1{\ndiff=diff|(c[i]^c2[i])\n}")).unwrap();
+    let run = |std_arg: Option<&Path>| -> String {
+        let exe = dir.join(if cfg!(windows) { "offsets.exe" } else { "offsets" });
+        let _ = std::fs::remove_file(&exe);
+        let mut args = vec!["build".to_string(), "src/main.sq".into(), "-o".into(), exe.to_string_lossy().into_owned()];
+        if let Some(d) = std_arg {
+            args.push("--std".into());
+            args.push(d.to_string_lossy().into_owned());
+        }
+        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let o = common::siq_in(&dir, &refs);
+        assert_eq!(o.status, 0, "{}", o.stderr);
+        let ran = common::output_within(std::process::Command::new(&exe).arg("--offsets-only")).unwrap();
+        common::text(&ran.stdout)
+    };
+    let good = run(None);
+    assert!(good.ends_with("done\n") && !good.contains("FAIL"), "{good}");
+    for (name, n) in EXPECTED.iter().filter(|(n, _)| n.starts_with("every offset")) {
+        assert!(good.contains(&format!("ok {name}: {n} passed, 0 failed\n")), "missing or wrong: {name} ({n})\n{good}");
+    }
+    let bad = run(Some(&std_dir));
+    assert!(!bad.ends_with("done\n"), "{bad}");
+    for (name, n) in EXPECTED.iter().filter(|(n, _)| n.starts_with("every offset")) {
+        assert!(bad.contains(&format!("FAIL {name}: {}", n - 1)) && bad.contains(&format!("1 failed, first: offset {}", n - 1)), "the last byte was not the one that failed: {name}\n{bad}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The lines the program prints for the large files, and how many tests each kind has in them (the numbers of the files of ACVP vsId 42 and of Wycheproof v1).
 const EXPECTED: &[(&str, u32)] = &[
     ("reduce equals x % 3329 for every x below 2^28 (exhaustive)", 1),
     ("round trip ML-KEM-512 (keygen, encaps, decaps, one changed byte)", 1000),
     ("round trip ML-KEM-768 (keygen, encaps, decaps, one changed byte)", 1000),
     ("round trip ML-KEM-1024 (keygen, encaps, decaps, one changed byte)", 1000),
+    ("every offset of a ciphertext ML-KEM-512: one changed bit gives the implicit rejection", 768),
+    ("every offset of a ciphertext ML-KEM-768: one changed bit gives the implicit rejection", 1088),
+    ("every offset of a ciphertext ML-KEM-1024: one changed bit gives the implicit rejection", 1568),
     ("acvp ML-KEM-keyGen-FIPS203 ML-KEM-512 keyGen", 25),
     ("acvp ML-KEM-keyGen-FIPS203 ML-KEM-768 keyGen", 25),
     ("acvp ML-KEM-keyGen-FIPS203 ML-KEM-1024 keyGen", 25),
@@ -110,7 +153,7 @@ fn the_vector_files_pass_natively_or_are_skipped_with_a_message() {
     assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()), "{out}");
     assert!(out.ends_with("done\n"), "{out}");
     assert!(!out.contains("FAIL"), "{out}");
-    for (name, n) in EXPECTED.iter().filter(|(n, _)| n.starts_with("reduce") || n.starts_with("round trip")) {
+    for (name, n) in EXPECTED.iter().filter(|(n, _)| n.starts_with("reduce") || n.starts_with("round trip") || n.starts_with("every offset")) {
         assert!(out.contains(&format!("ok {name}: {n} passed, 0 failed\n")), "missing or wrong: {name} ({n})\n{out}");
     }
     match &acvp {
