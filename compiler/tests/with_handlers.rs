@@ -382,3 +382,58 @@ fn the_raw_primitives_of_the_handler_modules_are_listed() {
     let want: std::collections::BTreeSet<String> = ["net.sys_file", "io.print", "io.eprint", "io.write"].iter().map(|s| s.to_string()).collect();
     assert_eq!(found, want, "a `pub` primitive of a handler module: is it answered by the replacement (then it is no primitive of the system) or not (then a wrapper of it must not be discharged: `reaches_raw` in effects.sq reads `raw_prim`)?");
 }
+
+/// The trait `R` of the third review, with an impl that reads the real disk (`A`), one that uses the faked effect only (`B`), and a default method that reads it too.
+const TRAIT_HEAD: &str = "use std.fs\nuse std.net\ntrait R {\n  fn rd(self, p: Str) -> Str !fs\n  fn rd2(self, p: Str) -> Str !fs {\n    net.sys_file(p).1\n  }\n}\nstruct A {\n  v: Int\n}\nimpl R for A {\n  fn rd(self, p: Str) -> Str !fs {\n    net.sys_file(p).1\n  }\n}\nstruct B {\n  v: Int\n}\nimpl R for B {\n  fn rd(self, p: Str) -> Str !fs {\n    fs.read_text(p).unwrap_or(\"\")\n  }\n}\n";
+
+/// 9.670 (F-001 of the third review, critical): a method called through a trait (a `dyn` value, a generic parameter with a bound, a default method, a method kept as a value, through wrappers,
+/// a trait of a dependency) is raw when any impl of the trait in the program reaches `net.sys_file`; the block `with fs = fs.memory()` does not answer it. The real text is never printed.
+#[test]
+fn a_trait_method_that_reaches_a_raw_primitive_is_not_answered_by_the_fake() {
+    let dir = common::scratch("with-raw-trait");
+    std::fs::write(dir.join("real.txt"), "REAL-CONTENT").unwrap();
+    let cases: &[(&str, &str)] = &[
+        ("", "let a: dyn R = A{v: 1}.to[dyn R]()\n    print(a.rd(\"real.txt\"))"),
+        ("fn usr[T: R](x: T, p: Str) -> Str !fs {\n  x.rd(p)\n}\n", "print(usr(A{v: 1}, \"real.txt\"))"),
+        ("pub fn usr[T: R](x: T, p: Str) -> Str !fs {\n  x.rd(p)\n}\n", "print(usr(A{v: 1}, \"real.txt\"))"),
+        ("fn usr[T: R](x: T, p: Str) -> Str !fs {\n  x.rd2(p)\n}\n", "print(usr(B{v: 1}, \"real.txt\"))"),
+        ("", "let g = A{v: 1}\n    print(g.rd2(\"real.txt\"))"),
+        ("fn apply(f: |Str| -> Str !fs, p: Str) -> Str !fs {\n  f(p)\n}\n", "let a = A{v: 1}\n    print(apply(a.rd, \"real.txt\"))"),
+        ("fn apply(f: |Str| -> Str !fs, p: Str) -> Str !fs {\n  f(p)\n}\nfn keep(r: dyn R) -> |Str| -> Str !fs {\n  r.rd\n}\n", "let a: dyn R = A{v: 1}.to[dyn R]()\n    let f = keep(a)\n    print(apply(f, \"real.txt\"))"),
+        ("fn w1(r: dyn R, p: Str) -> Str !fs {\n  r.rd(p)\n}\nfn w2(r: dyn R, p: Str) -> Str !fs {\n  w1(r, p)\n}\n", "let a: dyn R = A{v: 1}.to[dyn R]()\n    print(w2(a, \"real.txt\"))"),
+        ("fn w1(r: dyn R, p: Str) -> Str !fs {\n  let g = r.rd\n  g(p)\n}\n", "let a: dyn R = A{v: 1}.to[dyn R]()\n    print(w1(a, \"real.txt\"))"),
+    ];
+    for (decls, body) in cases {
+        let src = format!("{TRAIT_HEAD}{decls}fn main() {{\n  with fs = fs.memory() {{\n    {body}\n  }}\n}}\n");
+        let f = dir.join("p.sq");
+        std::fs::write(&f, &src).unwrap();
+        let eff = effects(&dir, "p.sq", &src);
+        assert!(eff.contains("fs"), "{body}: {eff}\n{src}");
+        let o = common::siq_in(&dir, &["run", f.to_str().unwrap(), "--ceiling", "stdio"]);
+        assert_eq!(o.status, 2, "{body}: {}{}\n{src}", o.stdout, o.stderr);
+        assert!(!o.stdout.contains("REAL-CONTENT"), "{body}");
+    }
+    // The forms that are meant: impls that use the faked effect only are discharged and answered by the fake.
+    let pure_head = "use std.fs\ntrait R {\n  fn rd(self, p: Str) -> Str !fs\n}\nstruct B {\n  v: Int\n}\nimpl R for B {\n  fn rd(self, p: Str) -> Str !fs {\n    fs.read_text(p).unwrap_or(\"fake-miss\")\n  }\n}\nfn usr[T: R](x: T, p: Str) -> Str !fs {\n  x.rd(p)\n}\nfn w1(r: dyn R, p: Str) -> Str !fs {\n  r.rd(p)\n}\n";
+    for body in ["let a: dyn R = B{v: 1}.to[dyn R]()\n    print(a.rd(\"real.txt\"))", "print(usr(B{v: 1}, \"real.txt\"))", "let a: dyn R = B{v: 1}.to[dyn R]()\n    print(w1(a, \"real.txt\"))"] {
+        let src = format!("{pure_head}fn main() {{\n  with fs = fs.memory() {{\n    {body}\n  }}\n}}\n");
+        let f = dir.join("q.sq");
+        std::fs::write(&f, &src).unwrap();
+        assert_eq!(effects(&dir, "q.sq", &src).trim(), "main: stdio", "{body}");
+        let o = common::siq_in(&dir, &["run", f.to_str().unwrap(), "--ceiling", "stdio"]);
+        assert_eq!(o.status, 0, "{body}: {}{}", o.stdout, o.stderr);
+        assert_eq!(o.stdout.trim(), "fake-miss", "{body}");
+    }
+    // A trait implemented in a dependency: the impl reaches the primitive, the program calls it through a `dyn`.
+    let lib = dir.join("libs/rawlib");
+    std::fs::create_dir_all(lib.join("src")).unwrap();
+    std::fs::write(lib.join("siq.toml"), manifest("rawlib", "")).unwrap();
+    std::fs::write(lib.join("src/lib.sq"), "use std.net\npub trait Rd {\n  fn rd(self, p: Str) -> Str !fs\n}\npub struct Raw {\n  pub v: Int\n}\nimpl Rd for Raw {\n  fn rd(self, p: Str) -> Str !fs {\n    net.sys_file(p).1\n  }\n}\npub fn make() -> dyn Rd {\n  Raw{v: 1}.to[dyn Rd]()\n}\n").unwrap();
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::write(app.join("siq.toml"), manifest("app", "\n[deps]\nrawlib = { path = \"../libs/rawlib\", caps = [\"fs\"] }\n")).unwrap();
+    std::fs::write(app.join("real.txt"), "REAL-CONTENT").unwrap();
+    std::fs::write(app.join("src/main.sq"), "use std.fs\nuse rawlib\n\nfn main(){\n  let a = rawlib.make()\n  with fs = fs.memory() {\n    print(a.rd(\"real.txt\"))\n  }\n}\n").unwrap();
+    let o = common::siq_in(&app, &["check", "--effects"]);
+    assert!(o.stdout.contains("fs"), "{}{}", o.stdout, o.stderr);
+}

@@ -135,6 +135,55 @@ fn handler_effect(self,name:ast.Ident)->Str{
 let m=self.std_module(ast.expr(ast.ExprKind.Ident(name.name),name.span.lo,name.span.hi))
 if handler_modules().contains(m){m}else{""}
 }
+// A method named as a value (`a.readit`, not called here): when it may run a primitive that the replacement of an effect does not answer, what it performs is charged where it is
+// taken, whatever block the call of the value is in (the function type of the value says only what the method declares; 9.645, F-001 of the third review).
+fn method_value(mut self,e:ast.Expr){
+let t=match self.targets.get(typeck.key(e.span.lo,e.span.hi)){
+some(t)=>t
+none=>return
+}
+if not self.callee_raw(e){
+return
+}
+var sig:Opt[tyctx.FnSig]=none
+match t.origin{
+OImpl(i)=>{
+for m in self.cx.impls[i].methods{
+if sig.is_none()and m.name==t.name{
+sig=some(m)
+}
+}
+let key=member_key(self.cx.impls[i].item,t.name)
+if self.inferred.contains(key){
+self.body.calls.push((key,e.span))
+}
+}
+OTrait(tr)=>{
+match self.cx.traits.get(tr){
+some(d)=>{
+for m in d.methods{
+if sig.is_none()and m.sig.name==t.name{
+sig=some(m.sig)
+}
+}
+}
+none=>{}
+}
+}
+}
+match sig{
+some(s)=>{
+for eff in s.effects{
+if is_effect(eff){
+for x in expand([eff]){
+self.body.sites.push((x,e.span))
+}
+}
+}
+}
+none=>{}
+}
+}
 // The effects of a function item (declared, or charged later if inferred).
 fn fn_item(mut self,name:Str,span:ast.Span,item:Int){
 let origin=self.cx.items[item].origin
@@ -568,6 +617,7 @@ Unary{expr,..}=>self.expr(expr)
 Try(x)=>self.expr(x)
 Field{base,name}=>{
 self.expr(base)
+self.method_value(e)
 // `module.primitive` taken as a value is the same raw call as writing it (9.365): a primitive the library keeps to itself is `!unsafe` here too.
 match base.kind{
 Ident(_)=>{
@@ -917,10 +967,15 @@ some(b)=>b
 none=>continue
 }
 for x in ast.walk_block(body,[]){
+// What a call runs, and what a function or method named as a value may run (a value is called where the call does not name it).
+var targets:List[(Str,ast.FnDecl,Bool,Int)]=[]
 match x.kind{
-Call{callee,..}=>{
-match self.callee_decl(callee){
-some(t)=>{
+Call{callee,..}=>targets=self.callee_set(callee)
+Ident(_)=>targets=self.callee_set(x)
+Field{..}=>targets=self.callee_set(x)
+_=>{}
+}
+for t in targets{
 if not t.2 and self.raw_prim(t.3){
 found=true
 }else if ast.item_pkg(self.cx.items[t.3])!="std"and not seen.contains(t.0){
@@ -933,11 +988,6 @@ stack.push((t.0,t.1))
 }
 }
 }
-}
-none=>{}
-}
-}
-_=>{}
 }
 }
 }
@@ -952,15 +1002,90 @@ found
 }
 // Whether the function a call names is a primitive that the replacement does not answer, or reaches one.
 fn callee_raw(mut self,callee:ast.Expr)->Bool{
-match self.callee_decl(callee){
-some(t)=>{
+for t in self.callee_set(callee){
 if not t.2 and self.raw_prim(t.3){
 return true
 }
-self.reaches_raw(t.0,t.1,t.3)
+if self.reaches_raw(t.0,t.1,t.3){
+return true
 }
-none=>false
 }
+false
+}
+// Every function a call may run: the one it names, or, for a method called through a trait (a `dyn` value, a generic parameter with a bound), the method of every impl of the trait in
+// the program and its packages, and the default body of the trait. The program is whole (nothing is loaded later), so the set is known: the call is raw when any of them is (F-001 of the
+// third review: a `dyn` whose impl reads the real disk was answered by `with fs = fs.memory()`).
+fn callee_set(self,callee:ast.Expr)->List[(Str,ast.FnDecl,Bool,Int)]{
+var out:List[(Str,ast.FnDecl,Bool,Int)]=[]
+match self.callee_decl(callee){
+some(t)=>out.push(t)
+none=>{}
+}
+match self.targets.get(typeck.key(callee.span.lo,callee.span.hi)){
+some(t)=>{
+match t.origin{
+OTrait(tr)=>{
+for x in self.trait_targets(tr,t.name){
+out.push(x)
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+out
+}
+// The method `name` of every impl of the trait `tr`, and the default body the trait gives it.
+fn trait_targets(self,tr:Str,name:Str)->List[(Str,ast.FnDecl,Bool,Int)]{
+var out:List[(Str,ast.FnDecl,Bool,Int)]=[]
+for i in 0..self.cx.impls.len(){
+if self.cx.impls[i].trait_!=some(tr){
+continue
+}
+let it=self.cx.impls[i].item
+match self.cx.items[it].kind{
+Impl(im)=>{
+for m in im.items{
+match m.kind{
+Fn(f)=>{
+if f.name.name==name{
+out.push((member_key(it,name),f,true,it))
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+match self.cx.traits.get(tr){
+some(d)=>{
+match d.item{
+some(ti)=>{
+match self.cx.items[ti].kind{
+Trait(td)=>{
+for m in td.items{
+match m.kind{
+Fn(f)=>{
+if f.name.name==name and f.body.is_some(){
+out.push((member_key(ti,name),f,true,ti))
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+out
 }
 fn keeps_arg(mut self,callee:ast.Expr,at:Int,n:Int)->Bool{
 let target=self.callee_decl(callee)
