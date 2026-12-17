@@ -77,7 +77,7 @@ fn the_fan_out_runs_on_every_backend() {
 }
 
 /// The programs of 9.632 and how many variants each has (the numbers `0..n` are its argument). `race_supervised` needs `--contain-traps`: x86-64 Windows and Linux only.
-const RACES: [(&str, usize); 2] = [("race_variants", 12), ("race_supervised", 2)];
+const RACES: [(&str, usize); 2] = [("race_variants", 15), ("race_supervised", 2)];
 
 /// 9.632: the interpreter is the oracle: every variant prints `ok N`.
 #[test]

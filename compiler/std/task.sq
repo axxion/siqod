@@ -221,14 +221,16 @@ task.Channel{id:task.sys_channel(n)}
 impl[T]task.Channel[T]{
 /// Queues `value`, first waiting while a bounded channel is full. Sending on a closed channel panics.
 pub fn send(self,value:T)!async{
-task.sys_send_wait(self.id)
-task.sys_send(self.id,task.sys_send_box(value))
+// `sys_send_wait` holds a place of a bounded channel for this send (one hold of the scheduler checks that there is room and takes it), so that `sys_send` queues the value
+// into a place that is its own, giving the place up in the hold that queues: two senders on two threads never both see the one free place.
+let held=task.sys_send_wait(self.id)
+task.sys_send(self.id,task.sys_send_box(value),held)
 }
 /// Like `send`, but it never waits and a closed channel is an answer and not a trap: `true` when the value was queued, `false` (the value is dropped) when the channel is closed or, for a bounded channel, full. For a broadcast to members that
 /// may have left or fallen behind.
 pub fn try_send(self,value:T)->Bool{
 let w=task.sys_send_box(value)
-if task.sys_try_send(self.id,w,true){
+if task.sys_try_send(self.id,w,true,false){
 return true
 }
 let _dropped:T=task.sys_unbox(w)
@@ -256,7 +258,7 @@ task.sys_block()
 /// Queues `value` from outside the tasks: a callback of the system, another thread, the host loop. Unlike
 /// `send` it does not wait and may be called anywhere; the host loop is told that a task may be ready.
 pub fn post(self,value:T){
-task.sys_send(self.id,task.sys_send_box(value))
+task.sys_send(self.id,task.sys_send_box(value),false)
 task.sys_notify()
 }
 /// No more values will be sent.
@@ -983,8 +985,9 @@ last:List[Int]
 count:List[Int]
 closed:List[Bool]
 receivers:List[Int]
-// Per channel: its bound (0: none) and the first task waiting to send (the channel is full).
+// Per channel: its bound (0: none), the places taken by senders that have not queued yet (a bounded channel never holds more than `cap` values and places) and the first task waiting to send (the channel is full).
 cap:List[Int]
+held:List[Int]
 senders:List[Int]
 // Queue nodes: a boxed value and the next node; `free` chains the unused ones.
 value:List[Int]
@@ -1040,7 +1043,7 @@ const FD_TABLE=1048576
 const EP_ENTER=64
 const EP_LEAVE=24
 fn sys_fresh()->task.Sched{
-task.Sched{current:task.sys_zeros(65),running:0,deadlock:false,started:0,helpers:[],everywhere:false,pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],contained:[false],supervised:[],lost:[],trap:[0],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,active:[false],frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],permit:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],iseq:[],ipos:[-1],iwait:0,fdr:[],fdw:[],fdh:[],inx:[-1],told:[],ep:-2,epmode:false,hu:[],hq:[],ht:[],tpos:[-1],tseq:0,clock:|_k,_ms|0}
+task.Sched{current:task.sys_zeros(65),running:0,deadlock:false,started:0,helpers:[],everywhere:false,pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],contained:[false],supervised:[],lost:[],trap:[0],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,active:[false],frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],permit:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],held:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],iseq:[],ipos:[-1],iwait:0,fdr:[],fdw:[],fdh:[],inx:[-1],told:[],ep:-2,epmode:false,hu:[],hq:[],ht:[],tpos:[-1],tseq:0,clock:|_k,_ms|0}
 }
 fn sys_zeros(n:Int)->List[Int]{
 var out:List[Int]=[]
@@ -2193,17 +2196,23 @@ st.count.push(0)
 st.closed.push(false)
 st.receivers.push(-1)
 st.cap.push(cap)
+st.held.push(0)
 st.senders.push(-1)
 task.sys_put(own st)
 id
 }
-/// Waits while the channel is bounded and full (and open).
-fn sys_send_wait(channel:Int)!async{
+/// Waits while the channel is bounded and full (and open), then takes a place for the value, in the same hold of the scheduler that saw it free: whether a place was taken (an unbounded or a closed channel has none to take).
+fn sys_send_wait(channel:Int)->Bool!async{
 loop{
 var st=task.sys_state()
-if st.cap[channel]==0 or st.count[channel]<st.cap[channel]or st.closed[channel]{
+if st.cap[channel]==0 or st.closed[channel]{
 task.sys_put(own st)
-return
+return false
+}
+if st.count[channel]+st.held[channel]<st.cap[channel]{
+st.held[channel]+=1
+task.sys_put(own st)
+return true
 }
 let me=task.sys_me(st)
 st.next[me]=st.senders[channel]
@@ -2219,15 +2228,19 @@ let c=st.closed[channel]
 task.sys_put(own st)
 c
 }
-fn sys_send(channel:Int,w:Int){
-if not task.sys_try_send(channel,w,false){
+/// Queues the word `w`; `held`: the sender took a place with `sys_send_wait`, which becomes the value (given up and filled in one hold of the scheduler).
+fn sys_send(channel:Int,w:Int,held:Bool){
+if not task.sys_try_send(channel,w,false,held){
 task.sys_fail("send on a closed channel")
 }
 }
 /// Queues the word `w` unless the channel is closed, or full when `full_is_no` (checked and queued in one hold of the scheduler): whether it was queued.
-fn sys_try_send(channel:Int,w:Int,full_is_no:Bool)->Bool{
+fn sys_try_send(channel:Int,w:Int,full_is_no:Bool,held:Bool)->Bool{
 var st=task.sys_state()
-if st.closed[channel]or(full_is_no and st.cap[channel]>0 and st.count[channel]>=st.cap[channel]){
+if held{
+st.held[channel]-=1
+}
+if st.closed[channel]or(full_is_no and st.cap[channel]>0 and st.count[channel]+st.held[channel]>=st.cap[channel]){
 task.sys_put(own st)
 return false
 }
