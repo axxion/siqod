@@ -15,6 +15,10 @@ priv ascii:List[Bool]
 priv first:List[Bool]
 // No loops: the backtracking matcher decides it (a step budget, and the Pike VM when that is out).
 priv simple:Bool
+// The first op after `Save(0)` is `^`: from a start past 0 nothing can match.
+priv anch:Bool
+// The program and its classes as numbers for the matcher of the interpreter (`fastk.sys_text`, item 9.694); see `selfhost/src/hostregex.sq` for the layout.
+priv kprog:List[Int]
 /// Capture groups, group 0 (the whole match) included.
 pub groups:Int
 }
@@ -136,7 +140,75 @@ ascii.push(hit!=negated)
 }
 }
 }
-ok(regex.Regex{ops:ops,classes:classes,groups:groups,code:code,ascii:ascii,first:regex.first_bytes(ops,classes),simple:simple})
+let first=regex.first_bytes(ops,classes)
+let anch=ops.len()>1 and ops[1]==regex.Op.Begin
+ok(regex.Regex{ops:ops,classes:classes,groups:groups,code:code,ascii:ascii,first:first,simple:simple,anch:anch,kprog:regex.kernel_program(ops,classes,groups,first,anch)})
+}
+// The numbers the matcher of the interpreter reads (`selfhost/src/hostregex.sq`): the header, the first-byte set as four words, four numbers to an op, the classes.
+fn kernel_program(ops:List[regex.Op],classes:List[(Bool,List[(Int,Int)])],groups:Int,first:List[Bool],anch:Bool)->List[Int]{
+var p:List[Int]=[groups,ops.len(),classes.len(),if anch{1}else{0},if first.len()>0{1}else{0}]
+for w in 0..4{
+var m=0
+if first.len()>0{
+for j in 0..32{
+if first[32*w+j]{
+m=m|(1<<j)
+}
+}
+}
+p.push(m)
+}
+for op in ops{
+let(k,x,y,z)=match op{
+One(x)=>(0,x,0,0)
+Any=>(1,0,0,0)
+In(k)=>(2,k,0,0)
+Split(x,y)=>(3,x,y,0)
+Loop(body,out,greedy)=>(4,body,out,if greedy{1}else{0})
+Back(top)=>(5,top,0,0)
+Jump(x)=>(6,x,0,0)
+Save(k)=>(7,k,0,0)
+Begin=>(8,0,0,0)
+Finish=>(9,0,0,0)
+Boundary(want)=>(10,if want{1}else{0},0,0)
+Done=>(11,0,0,0)
+}
+p.push(k)
+p.push(x)
+p.push(y)
+p.push(z)
+}
+var data:List[Int]=[]
+for k in 0..classes.len(){
+p.push(data.len())
+let(negated,ranges)=classes[k]
+var words=[0,0,0,0]
+for c in 0..128{
+var hit=false
+for(lo,hi)in ranges{
+if c>=lo and c<=hi{
+hit=true
+break
+}
+}
+if hit!=negated{
+words[c/32]=words[c/32]|(1<<(c%32))
+}
+}
+for w in words{
+data.push(w)
+}
+data.push(if negated{1}else{0})
+data.push(ranges.len())
+for(lo,hi)in ranges{
+data.push(lo)
+data.push(hi)
+}
+}
+for d in data{
+p.push(d)
+}
+p
 }
 // The bytes below 128 a match can begin with, or an empty list when that is not a restriction: any character, an assertion, or the empty text can come first.
 // Bytes from 128 up are always tried.
@@ -278,6 +350,14 @@ out
 }
 // The spans of the leftmost-first match that starts at byte `from` or later.
 fn run(self,text:Str,from:Int)->Opt[List[Int]]{
+if fastk.sys_on(0)==1{
+// The interpreter: the same VM as the code below, as the interpreter's own native code (9.694).
+let r=fastk.sys_text(1,self.kprog,text,from)
+if r.is_empty(){
+return none
+}
+return some(r)
+}
 let n=text.byte_len()
 if self.simple{
 let r=self.run_back(text,from,n)
@@ -314,6 +394,10 @@ self.add(mut clist,mut mark,gen,0,blank,pos,prev,c,n)
 }
 if clist.is_empty()and found.is_some(){
 return found
+}
+if self.anch and pos>0 and clist.is_empty()and found.is_none(){
+// A pattern that begins with `^` cannot match from a place past the start of the text.
+return none
 }
 let ngen=gen+1
 let next=if pos<n{regex.decode(text,pos+len).0}else{-1}

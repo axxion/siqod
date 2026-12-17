@@ -451,7 +451,7 @@ return buf0
 if name=="Bytes.to_buf"{
 return true
 }
-if name=="Int.trailing_zeros"or name=="Int.rotr32"or name=="Int.rotr64"or name=="crypto.sys_sha_hw"or name=="crypto.sys_sha256_ni"or name=="fastk.sys_on"or name=="fastk.sys_run"or name=="crypto.sys_aes_hw"or name=="crypto.sys_aes_keys"or name=="crypto.sys_gcm_ni"or is_bit_op(name){
+if name=="Int.trailing_zeros"or name=="Int.rotr32"or name=="Int.rotr64"or name=="crypto.sys_sha_hw"or name=="crypto.sys_sha256_ni"or name=="fastk.sys_on"or name=="fastk.sys_run"or name=="fastk.sys_text"or name=="crypto.sys_aes_hw"or name=="crypto.sys_aes_keys"or name=="crypto.sys_gcm_ni"or is_bit_op(name){
 return true
 }
 if(name=="index"or name=="index_set")and types.vector_lane(t0).is_some(){
@@ -481,6 +481,7 @@ match name{
 "List.push"=>return list0
 "List.insert"=>return list0
 "List.remove"=>return list0
+"List.remove_pair"=>return list0
 "List.set"=>return list0
 "Str.len"=>return str0
 "index"=>return list0 and is_int_ty(t1)
@@ -6005,11 +6006,35 @@ if pair_call(f,pairs,v){
 any_call=true
 }
 }
-if not f.borrowed_loads.any(|b|b)and not pairs[me]and not any_call{
+// 9.695: a `List.remove` (what `pop` and `remove` come to) whose pair is only taken apart is not built either: the element comes in rax and the list in rdx.
+var pidx:Opt[PairIdx]=none
+var rm:List[Bool]=[]
+var any_rm=false
+for v in 0..nv{
+var ok=false
+if not cx.flat_lists{
+match f.values[v].def{
+DInst(IBuiltin(name,_))=>{
+if name=="List.remove"and pair_parts(f.values[v].ty).is_some(){
+if pidx.is_none(){
+pidx=some(pair_index(f))
+}
+ok=pair_gets_in(f,pidx.unwrap(),v).is_some()
+}
+}
+DInst(_)=>{}
+DParam(_,_)=>{}
+}
+}
+rm.push(ok)
+if ok{
+any_rm=true
+}
+}
+if not f.borrowed_loads.any(|b|b)and not pairs[me]and not any_call and not any_rm{
 return f
 }
 var g=f
-var pidx:Opt[PairIdx]=none
 var map:List[Int]=[]
 for v in 0..nv{
 map.push(v)
@@ -6022,6 +6047,7 @@ var out:List[Int]=[]
 for v in f.blocks[b].insts{
 let at=f.values[v].at
 var keep=true
+var pair_here=false
 match f.values[v].def{
 DInst(IDrop(x))=>{
 if borrowed_load(f,x){
@@ -6043,8 +6069,30 @@ if pairs[me]and returned(f,v){
 keep=false
 }
 }
+DInst(IBuiltin(_,_))=>{
+if rm[v]{
+pair_here=true
+}
+}
 DInst(ICall(_,_))=>{
 if pair_call(f,pairs,v){
+pair_here=true
+}
+}
+DInst(ITupleGet(r,k))=>{
+if seconds.contains(r){
+keep=false
+if k<pair_lead(f.values[r].ty){
+// the `()` of `((), a, b)`
+g.values[v].def=sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KUnit))
+keep=true
+}
+}
+}
+DInst(_)=>{}
+DParam(_,_)=>{}
+}
+if pair_here{
 keep=false
 let parts=pair_parts(f.values[v].ty).unwrap_or((types.Ty.TUnit,types.Ty.TUnit))
 if pidx.is_none(){
@@ -6052,6 +6100,13 @@ pidx=some(pair_index(f))
 }
 let gets=pair_gets_in(f,pidx.unwrap(),v).unwrap_or((-1,-1,-1))
 g.values[v].ty=parts.0
+if rm[v]{
+match f.values[v].def{
+DInst(IBuiltin(_,xs))=>g.values[v].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("List.remove_pair",xs))
+DInst(_)=>{}
+DParam(_,_)=>{}
+}
+}
 out.push(v)
 let moved0=gets.0>=0 and not borrowed_load(f,gets.0)
 let moved1=gets.1>=0 and not borrowed_load(f,gets.1)
@@ -6068,20 +6123,6 @@ if gets.1>=0 and second>=0{
 map.set(gets.1,second)
 }
 let _s=seconds.insert(v,(second,moved0,moved1))
-}
-}
-DInst(ITupleGet(r,k))=>{
-if seconds.contains(r){
-keep=false
-if k<pair_lead(f.values[r].ty){
-// the `()` of `((), a, b)`
-g.values[v].def=sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KUnit))
-keep=true
-}
-}
-}
-DInst(_)=>{}
-DParam(_,_)=>{}
 }
 if keep{
 out.push(v)
@@ -8120,8 +8161,8 @@ self.a.mov_ri(RAX,0)
 self.store(v,RAX)
 return
 }
-if name=="fastk.sys_run"{
-self.trap("fastk.sys_run is a kernel of the interpreter")
+if name=="fastk.sys_run"or name=="fastk.sys_text"{
+self.trap("{name} is a kernel of the interpreter")
 return
 }
 if name=="crypto.sys_sha256_ni"{
@@ -8547,7 +8588,7 @@ let heap=if self.elem_heap(args[0]){1}else{0}
 self.call_rt_gen(h.insert,slice(args,0,3),[RtArg.RtImm(heap)],true)
 self.store(v,RAX)
 }
-"List.remove"=>{
+"List.remove"|"List.remove_pair"=>{
 let fw=self.elem_flat(args[0])
 if fw>0{
 self.call_rt_imm(h.fl_remove,slice(args,0,2),fw)
@@ -8555,7 +8596,9 @@ self.store(v,RAX)
 return
 }
 let heap=if self.elem_heap(args[0]){1}else{0}
-self.call_rt_imm(h.remove,slice(args,0,2),heap)
+// 9.695: a result that `native_form` made the element alone has its list in rdx (`pair.second`): no pair is built.
+let in_regs=name=="List.remove_pair"
+self.call_rt_imm(h.remove,slice(args,0,2),heap+if in_regs{2}else{0})
 self.store(v,RAX)
 }
 "List.set"=>{
