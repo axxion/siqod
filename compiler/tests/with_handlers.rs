@@ -4,7 +4,7 @@
 //! parameter or a module of the program that was called `fs` (with an `install` of its own) discharged every `!fs` of the block, so a program that
 //! wrote files, a dependency without `caps`, a run under `--ceiling` or under `siq mcp --allow` got past the check (F-001 of the review of 2026-12).
 //! Now the name must resolve to the library module of the effect (`use std.fs`, `use std.fs as files`), and only then the effect is discharged.
-//! The table of the handler modules is `handler_modules` in `selfhost/src/effects.sq`; the first test fails for a library module that has an
+//! The table of the handler modules is `handler_modules` in `selfhost/src/builtins.sq`; the first test fails for a library module that has an
 //! `install` and is neither listed there nor an exception here.
 
 mod common;
@@ -47,10 +47,10 @@ const NOT_HANDLERS: &[(&str, &str)] = &[("x86_traps", "installs the table of int
 #[test]
 fn every_module_with_an_install_is_a_handler_or_an_exception() {
     let have = modules_with_install();
-    let listed: BTreeSet<String> = list_of("selfhost/src/effects.sq", "handler_modules").into_iter().collect();
+    let listed: BTreeSet<String> = list_of("selfhost/src/builtins.sq", "handler_modules").into_iter().collect();
     let exceptions: BTreeSet<String> = NOT_HANDLERS.iter().map(|(m, _)| m.to_string()).collect();
     for m in &have {
-        assert!(listed.contains(m) || exceptions.contains(m), "`std.{m}` has `pub fn install(` and is neither in `handler_modules` (selfhost/src/effects.sq: the effect it replaces) nor in NOT_HANDLERS here (why not)");
+        assert!(listed.contains(m) || exceptions.contains(m), "`std.{m}` has `pub fn install(` and is neither in `handler_modules` (selfhost/src/builtins.sq: the effect it replaces) nor in NOT_HANDLERS here (why not)");
     }
     for m in &listed {
         assert!(have.contains(m), "`handler_modules` lists `{m}`, which has no `pub fn install(` in compiler/std");

@@ -58,6 +58,7 @@ pub const HOSTED: &[(&str, &str)] = &[
     ("task_select_par", include_str!("lib/task_select_par.sq")),
     ("threads_tasks", include_str!("lib/threads_tasks.sq")),
     ("with_scope", include_str!("lib/with_scope.sq")),
+    ("with_named", include_str!("lib/with_named.sq")),
     ("net_echo", include_str!("lib/net_echo.sq")),
     ("net_wait", include_str!("lib/net_wait.sq")),
     ("net_timeouts", include_str!("lib/net_timeouts.sq")),

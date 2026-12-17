@@ -1262,6 +1262,13 @@ fn scopes_leave_on_every_way_out() {
     assert!(out.contains("<loop1>\n</loop1>\n<loop2>\n</loop2>\n<try>\nparsed 12\n</try>\n<try>\n</try>\nok(12) err(\"not a number: x\")\n"), "{out}");
 }
 
+/// `with name = value { }` (9.703): the same on every way out, natively as on the interpreter, with the temporary file and directory of `std.fs`.
+#[test]
+fn named_scopes_leave_on_every_way_out() {
+    let out = same("with-named", include_str!("lib/with_named.sq"));
+    assert_eq!(out, include_str!("lib/with_named.out").replace("\r\n", "\n"));
+}
+
 /// `comptime embed("path")` (5.6c3): the bytes of files next to the source (text, every byte value, an empty
 /// file) are in the program, the same on the interpreter and natively, whatever directory the compiler runs
 /// in. The program is `tests/embed/main.sq`, built where it lies (the paths are relative to it).
