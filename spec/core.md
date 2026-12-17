@@ -1,6 +1,6 @@
 # Siqod core
 
-Typed. `siq run f.sq -- args`, `siq check f.sq` (errors carry fixes: `siq fix`). More: `siq topic list`.
+`siq run f.sq -- args`, `siq check f.sq` (errors carry fixes: `siq fix`), `siq topic list`.
 
 ```siqod
 /// Top level is `main`.
@@ -20,11 +20,12 @@ total+=fib(i)
 print("total: {total}")
 ```
 
-- No semicolons; braces make blocks. `siq fmt` layout: no indentation, no blank lines.
-- `let` binds (a new `let` shadows; a changed one is a `var`), `var` can be reassigned.
+- No semicolons; braces make blocks. `siq fmt` layout: no indentation or blank lines.
+- `let` binds (a new `let` shadows; a changed one is a `var`).
 - In scope: `args()`, `arg(i)` (`""` if none), `print(x)`, `min(a,b)`, `max`, `abs(n)`, `gcd`, `pow(n,e)`. Only these modules need no `use`: `fs env time math json task net http regex csv date cli log url base64 hash compress crypto tls png template`; any other needs `use std.NAME` (`use std.sqlite`). `fs.read_text(p)`, `json.parse(s)`, `json.decode[T](s)`, `date.parse(s)` give a `Res`; `fs.exists(p)`, `json.print(v)`, `json.encode(x)`, `d.iso()`.
+- Names: `snake_case`, types `PascalCase`, unused `_x`.
 - Reserved: the syntax words here and `const type trait as own requires ensures invariant comptime unsafe extern defer with dyn Self true false`.
-- Types: `Int` (64-bit), `Float`, `Bool`, `Char`, `Str`, `List[T]`, `Map[K,V]`, `Set[T]` (ordered: keys need `Ord`), `Opt[T]` (`some(x)`, `none`), `Res[T,E]` (`ok(x)`, `err(e)`), tuples `(A,B)`, unit `()`.
+- Types: `Int` (64-bit), `Float`, `Bool`, `Char`, `Str`, `List[T]`, `Map[K,V]`, `Set[T]` (both ordered: keys need `Ord`), `Opt[T]` (`some(x)`, `none`), `Res[T,E]` (`ok(x)`, `err(e)`), tuples `(A,B)`, unit `()`.
 - No implicit conversions: `n.to[Float]()`, `2.0` not `2`. `"n={n}"` interpolates (not `"n="+n`); `\{` is a brace. `**` is the power; bit ops `& | ^ << >> ~`; `a+b` joins two `Str` or lists; logic is `and or not`.
 - Overflow, division by zero, bad indexes panic; `-7%3` is `-1`. `var xs=[]`, `Map.new()` take types from use. `xs[i][j]=v`, `xs[i].push(x)` change `xs`; `let b=a` copies.
 - A block's last expression is its value. `for x in xs`, `for i in 0..n` (`0..=n` inclusive), `while`, `loop`, `break`, `continue`, `return`.
@@ -62,10 +63,10 @@ area(Shape.Rect{w:p.x,h:2})
 Library (more: `siq api std.x`, `siq topic collections|text`); methods keep `()`, the lists omit it:
 
 ```
-List: len is_empty push pop get contains insert remove sort sorted reversed unique counts runs map filter any all count fold sum prod join(sep) first last enumerate zip index_of take drop chunks flat_map max_by min_by sort_by min max xs[i]
-Str: len chars split(sep) (""=whitespace) lines(drops `\r`) trim trim_start trim_end upper lower rev swapcase int(0 if no number) int_or(d) parse_int (reads a sign, not spaces) parse_float starts_with ends_with strip_prefix strip_suffix(->Opt) replace repeat find(->Opt) contains pad_left(w) pad_right(w) zfill(w)
-Char: is_digit is_alpha is_upper is_lower upper lower digit->Int code to_str Char.from_code(n)->Char try_from_code(n)->Opt[Char]
-Int: digits radix(b<=36) bin hex rem_euclid Int.min_value() max_value() Float: abs bits fixed(n) floor ceil round powf(y) Map: get insert remove contains keys values entries m[k] m[k]+=1 Set: insert contains remove to_list
+List: len is_empty push pop get contains insert remove sort sorted reversed unique counts runs map filter any all count fold sum prod join(sep) first last enumerate zip take drop chunks flat_map max_by min_by sort_by min max xs[i]
+Str: len chars split(sep) (""=whitespace) lines(drops `\r`) trim trim_start trim_end upper lower rev swapcase int(0 if no number) int_or(d) parse_int (reads a sign, not spaces) parse_float starts_with ends_with strip_prefix strip_suffix(->Opt) replace repeat find(->Opt) contains pad_left(w) pad_right(w)
+Char: is_digit is_alpha is_upper is_lower upper lower digit->Int code to_str Char.from_code(n)->Char
+Int: digits radix(b<=36) bin hex rem_euclid Int.min_value() max_value() Float: abs fixed(n) floor ceil round powf(y) Map: get insert remove contains keys values entries m[k] m[k]+=1 Set: insert contains remove to_list
 IO: io.write(s) io.read_line()->Opt[Str] io.read_all() io.lines() proc.exit(n); `main` may return Res (an err is printed, status 1)
-Opt/Res (`pop get first last find min max` give `Opt`): unwrap unwrap_or is_some is_none ok_or ok map and_then or_else unwrap_or_else map_err filter(Opt) List[Str]: ints `a..b` is a list: (1..=n).filter(..).sum()
+Opt/Res (`pop get first last find min max` give `Opt`; `print` needs `.show()`): unwrap unwrap_or is_some is_none ok_or ok map and_then or_else unwrap_or_else map_err filter(Opt) List[Str]: ints `a..b` is a list: (1..=n).filter(..).sum()
 ```

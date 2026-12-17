@@ -370,3 +370,38 @@ fn a_regex_count_is_written_with_an_escaped_brace() {
     assert_eq!(common::interp(&single).unwrap(), "true false\n");
     assert_eq!(common::codes(&single), ["W0010"]);
 }
+
+/// The regression corpus of the first mistakes (`outsider/first_*.sq`, 9.657 to 9.660): where a fixture promises a patch (`// expect: fix`),
+/// `siq fix` (with `--all`, for the patches that are guesses) turns the program into one that checks, in at most three passes.
+#[test]
+fn siq_fix_repairs_the_first_mistakes_of_the_outside_runs() {
+    let mut names: Vec<PathBuf> = std::fs::read_dir(outsider())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "sq") && p.file_name().unwrap().to_string_lossy().starts_with("first_"))
+        .collect();
+    names.sort();
+    assert!(names.len() >= 10, "the corpus of the first mistakes is missing: {names:?}");
+    let mut failures = vec![];
+    let mut repaired = 0;
+    for path in names {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let src = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+        if !src.lines().take_while(|l| l.starts_with("// expect:")).any(|l| l.trim() == "// expect: fix") {
+            continue;
+        }
+        let dir = common::program("t.sq", &src);
+        for _ in 0..3 {
+            let _ = common::siq_in(&dir, &["fix", "--all", "t.sq"]);
+        }
+        let o = common::siq_in(&dir, &["check", "t.sq"]);
+        if o.status != 0 {
+            failures.push(format!("{name}: after `siq fix --all` the program does not check:\n{}\n{}{}", std::fs::read_to_string(dir.join("t.sq")).unwrap(), o.stdout, o.stderr));
+        } else {
+            repaired += 1;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(repaired >= 8, "only {repaired} fixtures were repaired");
+}

@@ -1610,10 +1610,26 @@ fn the_command_line_answers_as_recorded() {
     let mut rec = Recording::open("cli/usage");
     let dir = scratch("usage");
     std::fs::write(dir.join("x.sq"), "print(1)\n").unwrap();
-    for args in [vec![], vec!["version"], vec!["--version"], vec!["-V"], vec!["help"], vec!["--help"], vec!["-h"], vec!["bogus"], vec!["sir"], vec!["lex"], vec!["run", "--opt=nonsense", "x.sq"]] {
+    for args in [vec![], vec!["version"], vec!["--version"], vec!["-V"], vec!["help"], vec!["--help"], vec!["-h"], vec!["bogus"], vec!["sir"], vec!["lex"], vec!["run", "--opt=nonsense", "x.sq"], vec!["run", "--help"], vec!["new", "-h"], vec!["check", "--help"]] {
         rec.check(&format!("{args:?}"), &shown_in(&siq(&dir, &args), &dir));
     }
     rec.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `siq COMMAND --help` and `-h` print the usage of that command and end with status 0 (9.657: a model asks the command it is about to use;
+/// `run --help` was read as a file, `new --help` was an unknown option).
+#[test]
+fn a_command_answers_help_with_its_own_usage() {
+    let dir = scratch("command_help");
+    for (command, line) in [("run", "siq run [file.sq]"), ("new", "siq new [--edition"), ("check", "siq check [--json"), ("test", "siq test [--json"), ("build", "siq build [file.sq]"), ("fmt", "siq fmt"), ("fix", "siq fix")] {
+        for flag in ["--help", "-h"] {
+            let o = siq(&dir, &[command, flag]);
+            assert_eq!(o.status, 0, "{command} {flag}: {}{}", o.stdout, o.stderr);
+            assert!(o.stdout.contains(line), "{command} {flag} does not show `{line}`:\n{}", o.stdout);
+            assert!(!o.stdout.contains("siq lock"), "{command} {flag} shows the usage of other commands");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
