@@ -1722,6 +1722,15 @@ fn http_client_and_server_over_the_loopback_interface() {
     assert_eq!(out, include_str!("lib/http_loopback.out").replace("\r\n", "\n"));
 }
 
+/// F-009 of the second review: a response with two different `Content-Length` values, with `Transfer-Encoding` and `Content-Length`, with a coding other than
+/// exactly `chunked`, a length that is not digits, a chunk extension or trailers past their limits is an error before its body is read; the framing of a
+/// request is the same function. A raw server on the loopback interface answers each case; interpreter and native code print the same lines.
+#[test]
+fn a_response_with_ambiguous_framing_is_an_error() {
+    let out = same("http-resp-framing", include_str!("lib/http_resp_framing.sq"));
+    assert_eq!(out, include_str!("lib/http_resp_framing.out").replace("\r\n", "\n"));
+}
+
 /// `net.Conn.peer_addr`: the client's address as the accepting side sees it, IPv4 and IPv6; none on a network for tests.
 #[test]
 fn a_connection_knows_its_peer() {

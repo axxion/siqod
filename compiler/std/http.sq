@@ -2091,6 +2091,40 @@ return err(http.Err.Bad("the Host `{hosts[0].1}` is not a host"))
 }
 ok(())
 }
+// The framing of a body must be one thing (RFC 9112 6.3), for a request and for a response alike: a message with both Transfer-Encoding and Content-Length, with two Content-Length values that differ, with a Transfer-Encoding that is not exactly `chunked` (or given twice), or with a Content-Length that is not digits, is refused before its body is read, so that no other party in the chain can see a different message than this one. 0: no length (a request has no body, a response goes up to the end of the connection), 1: `len` bytes, 2: chunked.
+fn framing_of(headers:List[(Str,Str)])->Res[(Int,Int),http.Err]{
+let tes=headers.filter(|h|h.0.lower()=="transfer-encoding")
+let cls=headers.filter(|h|h.0.lower()=="content-length")
+if cls.len()>1{
+for h in cls{
+if h.1.trim()!=cls[0].1.trim(){
+return err(http.Err.Bad("Content-Length given twice with different values"))
+}
+}
+}
+if tes.len()>1{
+return err(http.Err.Bad("Transfer-Encoding given twice"))
+}
+if tes.len()==1{
+if cls.len()>0{
+return err(http.Err.Bad("both Transfer-Encoding and Content-Length"))
+}
+let t=tes[0].1
+if t.lower().trim()!="chunked"{
+return err(http.Err.Bad("Transfer-Encoding `{t}`"))
+}
+return ok((2,0))
+}
+if cls.len()>0{
+let len=cls[0].1
+let t=len.trim()
+if t==""or not t.chars().all(_.is_digit())or t.len()>15{
+return err(http.Err.Bad("Content-Length `{len}`"))
+}
+return ok((1,t.int()))
+}
+ok((0,0))
+}
 fn serve_head(mut r:http.Reader,peer:Str,max_body:Int)->Res[(http.Request,Str,Str,http.Framing),http.Err]!net{
 let line=match r.line(){
 ok(l)=>l
@@ -2108,48 +2142,11 @@ return err(http.Err.Bad("request line `{line}`"))
 var headers=r.headers()?
 http.check_host(headers,words[2])?
 var fr=http.Framing{kind:0,len:0,expect:http.find_header(headers,"Expect").unwrap_or("").lower()=="100-continue"}
-// The framing of a body must be one thing (RFC 9112 6.3): a request with both Transfer-Encoding and Content-Length, with two Content-Length values that differ, with a Transfer-Encoding that is not exactly `chunked`, is refused, so that no other server in the chain can see a different request than this one.
-let tes=headers.filter(|h|h.0.lower()=="transfer-encoding")
-let cls=headers.filter(|h|h.0.lower()=="content-length")
-let te=tes.first().map(_.1)
-var cl=cls.first().map(_.1)
-if cls.len()>1{
-for h in cls{
-if h.1.trim()!=cls[0].1.trim(){
-return err(http.Err.Bad("Content-Length given twice with different values"))
-}
-}
-cl=some(cls[0].1.trim())
-}
-if tes.len()>1{
-return err(http.Err.Bad("Transfer-Encoding given twice"))
-}
-match te{
-some(t)=>{
-if cl.is_some(){
-return err(http.Err.Bad("both Transfer-Encoding and Content-Length"))
-}
-if t.lower().trim()!="chunked"{
-return err(http.Err.Bad("Transfer-Encoding `{t}`"))
-}
-fr.kind=2
-}
-none=>{
-match cl{
-some(len)=>{
-let t=len.trim()
-if t==""or not t.chars().all(_.is_digit())or t.len()>15{
-return err(http.Err.Bad("Content-Length `{len}`"))
-}
-fr.kind=1
-fr.len=t.int()
-if max_body>0 and fr.len>max_body{
+let(kind,len)=http.framing_of(headers)?
+fr.kind=kind
+fr.len=len
+if kind==1 and max_body>0 and len>max_body{
 return err(http.Err.Bad(http.E_BODY_BIG))
-}
-}
-none=>{}
-}
-}
 }
 let target=words[1]
 let(path,query)=match target.find("?"){
@@ -2537,29 +2534,18 @@ return err(http.Err.Bad("the connection closed {need} bytes before the end of th
 // The body the headers announce: chunked, sized, or (for a response) up to the end; and whether
 // it was framed (a body up to the end of the stream is not).
 fn body(mut self,headers:List[(Str,Str)],to_end:Bool)->Res[(Bytes,Bool),http.Err]!net{
-match http.find_header(headers,"Transfer-Encoding"){
-some(te)=>{
-if te.lower().contains("chunked"){
+let(kind,len)=http.framing_of(headers)?
+if kind==2{
 if self.limit>0{
 return err(http.Err.Bad("a chunked body is not accepted here"))
 }
 return ok((self.chunked()?,true))
 }
-}
-none=>{}
-}
-match http.find_header(headers,"Content-Length"){
-some(len)=>{
-let t=len.trim()
-if t==""or not t.chars().all(_.is_digit())or t.len()>15{
-return err(http.Err.Bad("Content-Length `{len}`"))
-}
-if self.limit>0 and t.int()>65536{
+if kind==1{
+if self.limit>0 and len>65536{
 return err(http.Err.Bad("a request body longer than 64 KiB is not accepted here"))
 }
-return ok((self.take(t.int())?,true))
-}
-none=>{}
+return ok((self.take(len)?,true))
 }
 if not to_end{
 return ok((Bytes.of([]),true))
@@ -2582,10 +2568,19 @@ let size=http.chunk_len_of(self.line()?)?
 if size==0{
 // Trailer fields, then the empty line.
 var lines=0
-while self.line()?!=""{
+var bytes=0
+loop{
+let t=self.line()?
+if t==""{
+break
+}
 lines+=1
+bytes+=t.byte_len()+2
 if lines>100{
 return err(http.Err.Bad("more than 100 trailer lines"))
+}
+if bytes>65536{
+return err(http.Err.Bad("trailer lines longer than 64 KiB together"))
 }
 }
 return ok(Bytes.join_all(parts))
