@@ -167,3 +167,25 @@ fn a_memory_file_system_with_handles_prints_the_same() {
     assert_eq!((o.status, o.stdout.trim(), o.stderr.as_str()), (0, "[1, 2]", ""));
     assert!(!dir.join("m.bin").exists() && !dir.join("target").exists());
 }
+
+/// 9.675 (F-018 of the third review): whether `siq run` builds the program is told from the program as it is lowered, before the passes, so a pass list that inlines `proc.run` (`--opt=all`) does not
+/// send a program that starts a process to the interpreter (which cannot start one). Every setting gives the answer of the plain run.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_pass_list_does_not_change_whether_a_program_is_built() {
+    let dir = common::scratch("run-opt");
+    let f = dir.join("p.sq");
+    std::fs::write(&f, "use std.proc\nfn main(){\n  match proc.run(\"definitely-not-a-program-xyz\", []){\n    ok(s)=>print(\"ok {s}\")\n    err(e)=>print(\"err {e}\")\n  }\n}\n").unwrap();
+    let g = dir.join("q.sq");
+    std::fs::write(&g, "use std.fs\nfn main(){\n  match fs.open(\"nothing-here.txt\"){\n    ok(_)=>print(\"opened\")\n    err(e)=>print(\"err {e}\")\n  }\n}\n").unwrap();
+    for file in [&f, &g] {
+        let name = file.to_str().unwrap();
+        let plain = common::siq_in(&dir, &["run", name]);
+        assert_eq!(plain.status, 0, "{}{}", plain.stdout, plain.stderr);
+        assert!(!plain.stdout.contains("needs a native build") && !plain.stderr.contains("needs a native build"), "{}{}", plain.stdout, plain.stderr);
+        for opt in ["--no-opt", "--opt=all", "--opt=inline", "--opt=dce,inline", "--opt=fold,params,branch,cfg", "--opt=inline,sroa,loop,pure,memo", "--opt=fold", "--opt=params", "--opt=branch", "--opt=cfg", "--opt=dce", "--opt=sroa", "--opt=loop", "--opt=pure", "--opt=memo"] {
+            let o = common::siq_in(&dir, &["run", opt, name]);
+            assert_eq!((o.status, &o.stdout), (plain.status, &plain.stdout), "{opt} {name}: {}", o.stderr);
+        }
+    }
+}
