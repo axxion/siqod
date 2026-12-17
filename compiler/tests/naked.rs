@@ -128,6 +128,35 @@ fn check(src: &str) -> (bool, String) {
     common::check(src)
 }
 
+/// 9.662 (F-005 of the third review): the text of a naked function is the compiler's input like any source, so a number that is too long or a sum that is too large is a diagnostic and never a trap of the compiler
+/// (twelve terms of 18 digits in `[rax + ...]` overflowed the `Int` of the parser: status 101 and the frames of the compiler), and a number that is valid at the edge of its range is read as the machine reads it.
+#[test]
+fn a_displacement_or_a_number_that_does_not_fit_is_a_plain_error() {
+    let long = vec!["999999999999999999"; 40].join(" + ");
+    let refused = [
+        (format!("mov rax, [rax + {long}]; ret"), "does not fit in 32 bits"),
+        ("mov rax, [rax + 0x7FFFFFFFFFFFFFFF + 0x7FFFFFFFFFFFFFFF]; ret".to_string(), "does not fit in 32 bits"),
+        ("mov rax, [rax - 0x8000000000000000 - 0x8000000000000000]; ret".to_string(), "does not fit in 32 bits"),
+        ("mov rax, [rax + 2147483648]; ret".to_string(), "does not fit in 32 bits"),
+        ("mov rax, [rax - 2147483649]; ret".to_string(), "does not fit in 32 bits"),
+        ("call @99999999999999999999; ret".to_string(), "is not a function number"),
+        ("mov rax, 0x10000000000000000; ret".to_string(), "is not a 64-bit register"),
+        ("mov rax, 9999999999999999999; ret".to_string(), "is not a 64-bit register"),
+        ("mov gs:[0x80000000], rax; ret".to_string(), "must be 0 to 2147483647"),
+        ("shl rax, 64; ret".to_string(), "operands `shl` does not take"),
+        ("mov [rax], 2147483648; ret".to_string(), "operands `mov` does not take"),
+    ];
+    for (t, why) in &refused {
+        let (ok, err) = check(&program(&format!("asm(\"{t}\")")));
+        assert!(!ok && err.contains("E0534") && err.contains(why), "{t}: {err}");
+        assert!(!err.contains("integer overflow") && !err.contains("in siq."), "{t}: the compiler trapped: {err}");
+    }
+    for t in ["mov rax, [rax + 2147483647]; ret", "mov rax, [rax - 2147483648]; ret", "mov rax, 0xFFFFFFFFFFFFFFFF; ret", "mov rax, -0x8000000000000000; ret", "mov rax, [rax + 2147483647 + 2147483647 - 2147483647]; ret", "call entry; ret"] {
+        let (ok, err) = check(&program(&format!("asm(\"{t}\")")));
+        assert!(ok, "{t}: {err}");
+    }
+}
+
 #[test]
 fn a_well_formed_naked_function_checks() {
     let (ok, err) = check(&program("asm(\"swapgs; sysretq\")"));
