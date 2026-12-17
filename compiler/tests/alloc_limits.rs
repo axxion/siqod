@@ -22,6 +22,8 @@ use std.heap
 use std.rand
 use std.png
 use std.slotmap
+use std.bigint
+use std.decimal
 struct P {
     a: Int
     b: Int
@@ -73,6 +75,14 @@ pub fn main() !io !env !rand {
         io.print("{rand.bytes(n).len()}")
     } else if site == "png_new" {
         io.print("{png.Image.new(n, 1).rgba.len()}")
+    } else if site == "list_times" {
+        io.print("{([1, 2] * n).len()}")
+    } else if site == "bigint_shl" {
+        io.print("{bigint.one().shl(n).bits()}")
+    } else if site == "bigint_pow" {
+        io.print("{bigint.of(3).pow(n).bits()}")
+    } else if site == "decimal_pi" {
+        io.print("{decimal.pi(n).scale()}")
     } else if site == "join_shared" {
         let big = "x".repeat(1 << 20)
         var parts: List[Str] = []
@@ -89,10 +99,14 @@ pub fn main() !io !env !rand {
 "#;
 
 /// The `NAME` of each constructor the program above runs (the first argument).
-const SITES: [&str; 14] = [
+const SITES: [&str; 18] = [
     "list_cap", "list_cap_flat", "list_cap_str", "buf_int", "buf_u8", "buf_f32", "str_repeat", "str_repeat2", "pad_left", "deque_cap", "heap_cap", "slotmap_cap",
-    "rand_bytes", "png_new",
+    "rand_bytes", "png_new", "list_times", "bigint_shl", "bigint_pow", "decimal_pi",
 ];
+
+/// 9.661: the sites that are not constructors of a size but loops over a count (`List * n`, the shifts, powers and scales of the numbers of any size): a count of 2^40 or more is refused
+/// before the first element is made, and below it the work is the program's own (a shift by 2^28 bits is 9 million limbs: a wasm memory has them, so no size under the limit is tried there).
+const COUNTED: [&str; 4] = ["list_times", "bigint_shl", "bigint_pow", "decimal_pi"];
 
 const OOM: &str = "out of memory";
 const LIMIT: i64 = 1 << 40;
@@ -262,6 +276,12 @@ fn wasm_says_the_same() {
     for site in SITES {
         // A text may be up to what a block holds (2 GiB); the others are counted in elements, 2^28 at most.
         let mut sizes = fixed_sizes();
+        if COUNTED.contains(&site) {
+            for &n in &sizes {
+                check_huge("wasm", site, n, &wasm(&module, &rt, site, n));
+            }
+            continue;
+        }
         sizes.extend(if text(site) { vec![1i64 << 31, 1 << 32, (1 << 32) + 1, 1 << 35] } else { vec![(1i64 << 28) + 1, 1 << 31, 1 << 32, (1 << 32) + 1, 1 << 35] });
         for &n in &sizes {
             let e = wasm(&module, &rt, site, n);
