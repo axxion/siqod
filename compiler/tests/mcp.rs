@@ -1026,6 +1026,85 @@ fn paths_outside_the_root_are_refused_by_every_tool() {
     c.finish();
 }
 
+/// F-011 of the second review: a path with a character that is not ASCII in a directory name (`COM¹/evil.sq`, `é/x.sq`) ended the compiler child with a trap (status 101:
+/// `package.root_of` cut the path with `byte_slice` at every byte, inside characters too). The tools answer such a path as any other: a file that is there is checked,
+/// one that is not is a plain `cannot read`; the jail judges the same names (spaces, `..`, a link, another case on Windows) and the Windows devices spelled with a
+/// superscript digit are refused with the rule `name`.
+#[test]
+fn paths_with_characters_that_are_not_ascii_are_checked_and_jailed() {
+    let base = common::scratch("mcp-reach-unicode");
+    let root = base.join("root");
+    let outside = base.join("outside");
+    let dirs = ["é", "ü", "日本語", "dé dir", "naïve/sub é"];
+    for d in dirs {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+        std::fs::write(root.join(d).join("x.sq"), "print(1)\n").unwrap();
+    }
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.sq"), FIXABLE).unwrap();
+    std::fs::write(root.join("é.sq"), "print(1)\n").unwrap();
+    let mut c = Client::start_rooted(&root);
+    // Present: checked, run, formatted, in every spelling.
+    let mut spellings: Vec<String> = Vec::new();
+    for d in dirs {
+        spellings.push(format!("{d}/x.sq"));
+        spellings.push(format!("./{d}/x.sq"));
+        if !d.contains('/') {
+            spellings.push(format!("{d}/../{d}/x.sq"));
+        }
+        spellings.push(format!("{}/{d}/x.sq", slash(&root)));
+    }
+    spellings.push("é.sq".to_string());
+    for p in &spellings {
+        let (text, failed) = c.tool("check", &format!("{{\"path\":{}}}", json::str(p)));
+        assert!(!failed && text.trim() == "ok", "{p}: {text}");
+    }
+    let (text, failed) = c.tool("run", "{\"path\":\"é/x.sq\"}");
+    assert!(!failed && text == "1\n", "{text}");
+    // Absent: an answer of the checker, never a trap of the child.
+    for p in ["é/absent.sq", "COM¹/evil.sq", "no é/x.sq", "日本語/sub/absent.sq", "é"] {
+        let (text, _failed) = c.tool("check", &format!("{{\"path\":{}}}", json::str(p)));
+        assert!(!text.contains("status 101") && !text.contains("character boundaries"), "{p}: {text}");
+        if !cfg!(windows) || !p.starts_with("COM") {
+            assert!(text.contains("cannot read"), "{p}: {text}");
+        }
+    }
+    // The jail judges the same: out through a `..` after a name that is not ASCII, a short name, and (Windows) the devices with a superscript digit.
+    for (what, p, rule) in [("out through a directory with an accent", "é/../../outside/secret.sq", "root"), ("out after a CJK name", "日本語/../../outside/secret.sq", "root"), ("a space and an accent, then out", "dé dir/../../outside/secret.sq", "root")] {
+        for (tool, args) in path_calls(p) {
+            refused(&c.tool(tool, &args), rule, &format!("{what} ({p:?}) with {tool}"));
+        }
+    }
+    // Names of other places, spelled with characters that are not ASCII: outside the root by the rule `root` (a UNC name, a device path, another drive), on every system.
+    for p in ["//server/shar\u{e9}/\u{e9}.sq", "\\\\server\\\u{e9}\\x.sq", "\\\\?\\C:\\\u{e9}\\x.sq", "/\u{65e5}\u{672c}/x.sq"] {
+        for (tool, args) in path_calls(p) {
+            refused(&c.tool(tool, &args), "root", &format!("{p:?} with {tool}"));
+        }
+    }
+    if cfg!(windows) {
+        for p in ["COM\u{b9}/evil.sq", "com\u{b2}.txt", "LPT\u{b3}", "pkg/COM\u{b9}", "COM0", "lpt0.sq", "CON .sq", "é/NUL"] {
+            for (tool, args) in path_calls(p) {
+                refused(&c.tool(tool, &args), "name", &format!("{p:?} with {tool}"));
+            }
+        }
+        // Another case is the same file on this system (the jail is not fooled by it, and the checker finds the file).
+        let (text, failed) = c.tool("check", "{\"path\":\"DÉ DIR/x.sq\"}");
+        assert!(!failed && text.trim() == "ok", "{text}");
+    }
+    // A link to the outside, named with characters that are not ASCII.
+    let link = root.join("lïnk é");
+    if make_dir_link(&link, &outside) {
+        for p in ["lïnk é/secret.sq", "lïnk é"] {
+            for (tool, args) in path_calls(p) {
+                refused(&c.tool(tool, &args), "link", &format!("{p} with {tool}"));
+            }
+        }
+    } else {
+        eprintln!("skipped: no link can be made here");
+    }
+    c.finish();
+}
+
 /// 9.163: the names that decide what runs later with the user's authority are never written by a tool, even inside the
 /// root, in any case and at any depth; they can be read.
 #[test]
