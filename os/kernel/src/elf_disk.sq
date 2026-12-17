@@ -121,19 +121,83 @@ j+=1
 ok(out.finish())
 }
 }
-fn read_virtio_blk_sectors(bar0_u64:U64,dma_pa:U64,start_sector:U64,count:Int)->Res[List[U8],Str]!ring0!unsafe{
-var out:List[U8]=[]
-var s=0
-while s<count{
-let sec=virtio_blk_sector_io(bar0_u64,dma_pa,start_sector+s.to[U64](),false,Bytes.of([]))?
-var j=0
-while j<512{
-out.push(sec.byte_at(j).to[U8]())
-j+=1
+fn virtio_blk_read_sector_into(bar0_u64:U64,dma_pa:U64,sector:U64,dst_pa:U64)->Res[(),Str]!ring0!unsafe{
+unsafe{
+let bar0=bar0_u64.to[U16]()
+var z:U64=0
+while z<4{
+zero_page(dma_pa+z*4096)
+z+=1
 }
-s+=1
+x86.out8(bar0+0x12,0)
+x86.out8(bar0+0x12,3)
+x86.out32(bar0+0x04,0)
+x86.out16(bar0+0x0E,0)
+let qsize=x86.in16(bar0+0x0C).to[U64]()
+let used_off=(qsize*18+6+4095)&~4095
+x86.out32(bar0+0x08,(dma_pa>>12).to[U32]())
+x86.out8(bar0+0x12,7)
+let hdr_pa=dma_pa+0x3000
+let dat_pa=dma_pa+0x3040
+let sts_pa=dma_pa+0x3240
+let avail_pa=dma_pa+qsize*16
+let used_idx_p:Ptr[U16]=Ptr.from_addr(dma_pa+used_off+2)
+let h_t:Ptr[U32]=Ptr.from_addr(hdr_pa)
+let h_r:Ptr[U32]=Ptr.from_addr(hdr_pa+4)
+let h_s:Ptr[U64]=Ptr.from_addr(hdr_pa+8)
+h_t.write_volatile(0)
+h_r.write_volatile(0)
+h_s.write_volatile(sector)
+let st_p:Ptr[U8]=Ptr.from_addr(sts_pa)
+st_p.write_volatile(0xFF)
+let d0a:Ptr[U64]=Ptr.from_addr(dma_pa)
+let d0l:Ptr[U32]=Ptr.from_addr(dma_pa+8)
+let d0f:Ptr[U16]=Ptr.from_addr(dma_pa+12)
+let d0n:Ptr[U16]=Ptr.from_addr(dma_pa+14)
+d0a.write_volatile(hdr_pa)
+d0l.write_volatile(16)
+d0f.write_volatile(1)
+d0n.write_volatile(1)
+let d1a:Ptr[U64]=Ptr.from_addr(dma_pa+16)
+let d1l:Ptr[U32]=Ptr.from_addr(dma_pa+24)
+let d1f:Ptr[U16]=Ptr.from_addr(dma_pa+28)
+let d1n:Ptr[U16]=Ptr.from_addr(dma_pa+30)
+d1a.write_volatile(dat_pa)
+d1l.write_volatile(512)
+d1f.write_volatile(3)
+d1n.write_volatile(2)
+let d2a:Ptr[U64]=Ptr.from_addr(dma_pa+32)
+let d2l:Ptr[U32]=Ptr.from_addr(dma_pa+40)
+let d2f:Ptr[U16]=Ptr.from_addr(dma_pa+44)
+let d2n:Ptr[U16]=Ptr.from_addr(dma_pa+46)
+d2a.write_volatile(sts_pa)
+d2l.write_volatile(1)
+d2f.write_volatile(2)
+d2n.write_volatile(0)
+let rslot:Ptr[U16]=Ptr.from_addr(avail_pa+4)
+rslot.write_volatile(0)
+let aidx:Ptr[U16]=Ptr.from_addr(avail_pa+2)
+aidx.write_volatile(1)
+x86.out16(bar0+0x10,0)
+var spins=0
+while used_idx_p.read_volatile()!=1 and spins<5000000{
+x86.pause()
+spins+=1
 }
-ok(out)
+let st=st_p.read_volatile()
+x86.out8(bar0+0x12,0)
+if st!=0{
+return err("virtio-blk sector read failed")
+}
+let sp:Ptr[U64]=Ptr.from_addr(dat_pa)
+let dp:Ptr[U64]=Ptr.from_addr(dst_pa)
+var w=0
+while w<64{
+dp.offset(w).write(sp.offset(w).read_volatile())
+w+=1
+}
+ok(())
+}
 }
 fn name_matches_entry(sec:Bytes,off:Int,name:Str)->Bool{
 if name.byte_len()==0 or name.byte_len()>16{
@@ -181,18 +245,31 @@ break
 }
 e+=1
 }
-if not found or elf_len<64 or elf_len>65536{
+if not found or elf_len<64 or elf_len>524288{
 return err("ELF program not found in SQDIR001")
 }
 let nsec=(elf_len+511)/512
-let raw_padded=read_virtio_blk_sectors(bar0,dma_pa,start_sec,nsec)?
-var elf_bytes:List[U8]=[]
-var i=0
-while i<elf_len{
-elf_bytes.push(raw_padded[i])
-i+=1
+let raw_pa=buddy.alloc(mut pm,7)?
+var rs=0
+while rs<nsec{
+virtio_blk_read_sector_into(bar0,dma_pa,start_sec+rs.to[U64](),raw_pa+rs.to[U64]()*512)?
+rs+=1
 }
-let img=elf_loader.parse_elf64(elf_bytes)?
+let hdr_len=if elf_len<4096{elf_len}else{4096}
+let raw_ptr:Ptr[U8]=Ptr.from_addr(raw_pa)
+var hdr_bytes:List[U8]=[]
+var hi=0
+while hi<hdr_len{
+hdr_bytes.push(raw_ptr.offset(hi).read())
+hi+=1
+}
+let img=match elf_loader.parse_elf64_headers(hdr_bytes,elf_len.to[U64]()){
+ok(im)=>im
+err(e)=>{
+let _=buddy.free(mut pm,raw_pa)
+return err(e)
+}
+}
 let proc_pml4=buddy.alloc(mut pm,0)?
 let proc_pdpt0=buddy.alloc(mut pm,0)?
 let proc_pd0=buddy.alloc(mut pm,0)?
@@ -245,7 +322,7 @@ var j:U64=0
 while j<4096{
 let cur_va=page_va+j
 if cur_va>=seg.vaddr and cur_va-seg.vaddr<seg.filesz{
-dst.offset(j.to[Int]()).write(elf_bytes[(seg.offset+(cur_va-seg.vaddr)).to[Int]()])
+dst.offset(j.to[Int]()).write(raw_ptr.offset((seg.offset+(cur_va-seg.vaddr)).to[Int]()).read())
 }
 j+=1
 }
@@ -253,6 +330,7 @@ pt_u.offset(pml4.pt_idx(page_va)).write(pml4.make_leaf_entry(frame,perms,false)?
 p+=1
 }
 }
+let _=buddy.free(mut pm,raw_pa)
 // Map 4-page user stack at `0x80_0058_0000..0x80_0058_4000` + 1-page IPC shared buffer at `0x80_005F_0000`
 let stack_base:U64=0x0000008000580000
 var sk:U64=0

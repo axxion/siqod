@@ -2,6 +2,13 @@
 
 Host and WSL build/test helper scripts for SiqodOS.
 
+## `phase7_test.sh` (Single-Command End-to-End Phase 7 Harness)
+Runs the full Phase 7 verification in WSL Ubuntu with one command:
+```sh
+bash os/tools/phase7_test.sh
+```
+Builds all 12 Ring 3 ELF64 programs — including `cat`, `ls`, `echo`, `wc`, and `grep` under `os/user/coreutils/` backed by `os/libs/coreutils` + `os/libs/ulib` (`KernelSys` bound to `os/libs/kernel_core`) — packs a 4 MiB `disk.img` via `mkdisk.sh`, starts `tcp_echo_srv.sq`, and runs Boot 1 + Boot 2 interactive `sendkey` checks (`run echo`, `run ls`, `run cat`, `run wc`, `run grep`, `run hello`, `ip`, `ping`, `dns`, `tcp`, and reboot persistence).
+
 ## `phase6_test.sh` (Single-Command End-to-End Phase 6 Harness)
 Runs the full Phase 6 verification in WSL Ubuntu with one command:
 ```sh
@@ -17,7 +24,7 @@ What it automates:
 5. **Boot 2 (`qemu-exit: 51`, same `disk.img`):** Sends `ls`, `cat a.txt`, `exit 25` via `sendkey` and verifies reboot persistence (`LS_OK:a.txt`, `CAT_OK:x`, `PHASE6_BOOT2_PASS`).
 
 ## `mkdisk.sh`
-Builds a `256 KiB` VirtIO-blk raw disk image containing a `SQDIR001` ELF64 directory at Sector `32` and packed `--target x86_64-none` binaries starting at Sector `33` (leaving Sectors `0..31` clean for `cas_fs`):
+Builds a `4 MiB` VirtIO-blk raw disk image containing a `SQDIR001` ELF64 directory at Sector `32` and packed `--target x86_64-none` binaries starting at Sector `33` (leaving Sectors `0..31` clean for `cas_fs`):
 
 ```sh
 bash os/tools/mkdisk.sh disk.img \

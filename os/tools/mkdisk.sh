@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build a 256 KiB VirtIO-blk disk image for SiqodOS with a Sector 32 "SQDIR001"
+# Build a 4 MiB VirtIO-blk disk image for SiqodOS with a Sector 32 "SQDIR001"
 # named ELF64 directory table and packed Ring 3 ELF64 binaries starting at Sector 33.
 #
 # Disk layout (512-byte sectors):
@@ -20,7 +20,7 @@ fi
 out="$1"
 shift
 
-dd if=/dev/zero of="$out" bs=512 count=512 status=none
+dd if=/dev/zero of="$out" bs=512 count=8192 status=none
 
 write_u32_le() {
   local v="$1"
@@ -42,8 +42,8 @@ for pair in "$@"; do
   [ -f "$file" ] || { echo "missing ELF file: $file" >&2; exit 2; }
   sz="$(stat -c%s "$file")"
   nsecs=$(( (sz + 511) / 512 ))
-  if [ $((next_sec + nsecs)) -gt 512 ]; then
-    echo "disk image full (> 512 sectors)" >&2
+  if [ $((next_sec + nsecs)) -gt 8192 ]; then
+    echo "disk image full (> 8192 sectors)" >&2
     exit 1
   fi
   # Write 32-byte directory entry: 16B zero-padded name + u32 start_sec + u32 byte_len + 8B zero
