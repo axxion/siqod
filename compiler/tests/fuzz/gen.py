@@ -15,6 +15,8 @@ Python's `random.Random(seed)` makes a seed the same program on every machine wi
 import random
 import sys
 
+import swarm
+
 INTS = ['Int', 'I8', 'I16', 'I32', 'I64', 'U8', 'U16', 'U32', 'U64']
 FLOATS = ['Float', 'F32']
 BITS = {'Int': 64, 'I64': 64, 'I8': 8, 'I16': 16, 'I32': 32, 'U8': 8, 'U16': 16, 'U32': 32, 'U64': 64}
@@ -72,6 +74,7 @@ class Gen:
         self.feats = set()
         self.uses = set()
         self.emi_r = random.Random(seed ^ 0x5EED)
+        self.swarm = swarm.profile(seed)     # the feature mask and weights of this seed (None: the fixed distribution)
 
     # ---- plumbing ------------------------------------------------------------------------------------------------
     def fresh(self, p='v'):
@@ -102,6 +105,11 @@ class Gen:
         return self.r.random() < p
 
     def pick(self, xs):
+        sw = self.swarm
+        if sw is not None:
+            ws = sw.weights_of(xs)
+            if ws is not None:
+                return self.r.choices(xs, ws)[0]
         return self.r.choice(xs)
 
     # ---- literals ------------------------------------------------------------------------------------------------

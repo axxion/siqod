@@ -28,6 +28,8 @@ literal trip count, recursion has a literal depth, a string that is assigned in 
 | `contracts.py` | the second pass: contracts, effect lists and asserts that hold for each program's run (`run.py --contracts`, below) |
 | `effects.py` | the effect soundness oracle (9.166, below): programs that hide an effect, the interpreter's effect trace against `siq check --effects` |
 | `gencov.py` | grammar coverage of the generator: (parent kind, child kind) pairs made and never made |
+| `swarm.py` | the swarm configuration (9.699): per seed, a feature mask and weights for the blocks and for the kinds the generator picks (below) |
+| `race.py`, `wrong_builds.py` | how many seeds a wrong compiler takes to be found: `wrong_builds.py` builds the compilers with one wrong edit (the mutants of `tools/opt_mutants.py` and four of its own), `race.py` runs the driver on them and says the first seed that found it |
 | `wsl_run.sh`, `mac_run.sh` | the remote halves of the driver: qemu in WSL, and macOS over ssh |
 | `../fuzz_diff.rs` | a `cargo test` that runs seeds 1 to 200 on the interpreter and native code |
 
@@ -140,6 +142,70 @@ picked (`iexp:wadd`, `stmt:for`, `b_enum:block`). It prints how many pairs were 
 kind of a method that was made three times or more and never made a node of a method that this method makes for other kinds. The
 list is an approximation of "possible but missing" (the grammar is in the Python code, not a table), meant for choosing what to add
 to the generator next.
+
+## Swarm configuration (`swarm.py`, 9.699)
+
+A generator that draws every construct from one distribution makes programs that all look alike: a feature that is rare in the
+distribution is rare in every program, and two features that crowd each other out (a block of floats and a block of strings) do so
+every time. Swarm testing (Groce et al., ISSTA 2012; YARPGen does the same with its generation policies) gives each test its own
+configuration: a random subset of the features switched off, the rest at random weights. `swarm.py` makes a `Profile` from the seed
+alone, from a random stream of its own (the generator's stream is not touched), so a seed is still one program on every machine with
+the same Python minor version.
+
+| What the profile draws | How |
+|---|---|
+| the feature blocks (`blocks.py`, `feat*.py`) | 13 groups (`generics`, `closures`, `tasks`, `mutparams` for `mut` parameters and aliasing, `loops`, `match` and enums, `optres` for `Opt`/`Res`, `strings`, `floats`, `structs`, `collections`, `bits`, `lib`); a group is off for about 40 % of the seeds, else its weight is 1 to 5; a block's weight is its group's times the number of times it stood in the fixed list; the number of blocks is 1 to 6 |
+| the kinds picked inside a block or an expression | every `pick` of three or more words (`wadd`, `shl`, `for`, `match`, `strapp`, `shadow`, ..) is weighted by a weight per word for the whole program: off (3 %) for 10, 25 or 40 % of the words, else 1 to 9 |
+| the types | the chance of `Float` (5, 70 or 95 %) and of `F32` (0, 40 or 80 %) |
+| shadowing | the weight of the new statement `shadow` (a new `let` or `var` of a name of the same scope, same type, made from the old value) |
+
+`SIQ_FUZZ_SWARM=0` gives the fixed distribution of before (the programs of a seed from before 9.699); `gencov.py`, `race.py`,
+`metrics.py` and the driver take the variable from the environment. Not in the swarm: effects (the generator has no effect block; `effects.py` is its own generator, and the helper functions of
+`contracts.py` come from `Gen` objects that draw profiles like any other), and the length of a program (a
+swarm program has 50 % more nodes, 57,588 against 37,725 in 2,000 seeds, because the number of blocks is drawn wider).
+
+What it measured (9.699, Windows, a machine with the load of many other jobs, so the times are not given; the counts are):
+
+1. **Coverage of the grammar** (`gencov.py 1 2000`): pairs (parent kind, child kind) produced 2,406 fixed, 2,506 swarm (+4 %); produced
+   fewer than 10 times 1,930 and 1,787; the list of pairs never produced is the same 427 in both (they are the unreachable ones of the
+   approximation, not gaps of the weights). With the same number of nodes (1,310 swarm seeds against 2,000 fixed) swarm has 2,367
+   pairs, 1.6 % fewer: the swarm does not make more kinds of node, it makes more different programs out of the same kinds. So
+   "coverage gaps shrink" is **not** shown by this measure; the other one is.
+2. **Seeds to find a wrong compiler** (`race.py`: 200 seeds on `interp-noopt` and `native` against the compiler built with one edit of
+   `opt_mutants.py`; `first` is the seed number from the start of the range, in brackets the number of the 200 seeds that find it):
+
+   | mutant | seeds 1-200 fixed | swarm | seeds 10001-10200 fixed | swarm |
+   |---|---|---|---|---|
+   | m01 | none | none | - | - |
+   | m03 | 15 (12) | 2 (6) | 14 (6) | 9 (12) |
+   | m04 | 2 (106) | 3 (104) | - | - |
+   | m05 | 83 (2) | none | 29 (3) | none |
+   | m08 | none | none | - | - |
+   | m09 | 1 (190) | 1 (180) | - | - |
+   | m10 | 4 (10) | 9 (17) | 14 (19) | 5 (17) |
+   | m11 | 8 (41) | 2 (37) | 3 (41) | 8 (35) |
+   | m12 | 11 (14) | 24 (12) | 9 (13) | 8 (13) |
+   | m13 | 1 (200) | 1 (200) | - | - |
+   | m14 | none | none | - | - |
+   | m16 | 5 (15) | 8 (18) | 60 (4) | 20 (24) |
+   | m17 | 4 (61) | 3 (86) | 2 (86) | 5 (83) |
+   | m22 | 1 (190) | 1 (179) | - | - |
+   | m23 | 18 (13) | 2 (13) | 7 (6) | 36 (13) |
+   | m24 | none | none | - | - |
+   | m25 | none | 35 (2) | - | - |
+   | m26 | none | none | - | - |
+   | m27 | 4 (9) | 2 (9) | 14 (8) | 5 (6) |
+   | m28 | 68 (6) | 2 (6) | 14 (6) | 33 (9) |
+
+   Not found by either in 200 seeds: m01, m08, m14, m24, m26 (and m02, m06, m07, m15, m18, m20, m21 in 300 seeds, an earlier run): the
+   generator does not make their operands (`x <= x` on floats, a shift by exactly the width folded, ..); the exhaustive checks of
+   `selfcheck-opt` find them. Over the mutants both found, the mean seed of the first find went from 10.9 to 4.6 (range 1, 13 mutants) and from 15.2 to 14.3 (range 2, 9 mutants); the number of seeds that find a bug is the same in range 1 (869 and 869) and 10 % higher with the swarm in range 2 (192 and 212); m05 was found by the fixed distribution only (both ranges), m25 by the swarm only (range 1). So the swarm is no worse and finds earlier, by a margin that one run cannot separate from noise. One run per cell: the noise of a first seed is large (a bug found by 6 seeds in 200 can
+   come at 2 or at 68), so read the means and the counts, not a single cell. The two runs are not the audit's 3 runs of 500 seeds
+   (the machine could not give that); they are 20 and 10 mutants.
+
+The `fuzz_diff` suite (200 seeds, interpreter against native code, and the contracts pass) stays green with the swarm programs. One
+generator fault the swarm exposed was fixed: a bare `U64` literal above `Int` printed in `"{..}"` was an `Int` literal that does not
+fit (`show_stmt` now binds it to a typed `let` first).
 
 ## What is not covered yet
 

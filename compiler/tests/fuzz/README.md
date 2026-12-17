@@ -21,6 +21,9 @@ python gen.py N [COUNT]                                                 # print 
 python run.py --siq PATH/TO/siq --work SCRATCH --seeds 1 200 --backends interp-noopt,native --contracts
 python contracts.py --siq PATH/TO/siq --work SCRATCH N [COUNT] --stats                     # the annotated program(s), statistics on standard error
 python gencov.py 1 200                                                  # grammar coverage of the generator
+SIQ_FUZZ_SWARM=0 python run.py ...                                       # the fixed distribution of the generator (without the per-seed swarm profile of swarm.py, 9.699)
+python wrong_builds.py --seed PINNED_SEED --work SCRATCH m10,m16,d01     # compilers with one wrong edit (opt_mutants.py's, and four of its own)
+python race.py --siq SCRATCH/m10.exe --work SCRATCH/r --max 200 --all     # how many seeds does it take to find it: `first F seeds_run N finding_seeds K`
 
 # the effect soundness oracle (9.166): hidden effects, the interpreter's effect trace against `siq check --effects`
 python effects.py --siq PATH/TO/siq --work SCRATCH --seeds 1 1000 --jobs 8

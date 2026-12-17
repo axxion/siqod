@@ -1,4 +1,5 @@
 """Statements and feature blocks of the generator (gen.py has the expressions). See docs/fuzzing.md."""
+import re
 from gen import *  # noqa: F401,F403
 import gen as G
 
@@ -16,9 +17,10 @@ class Prog(G.Gen):
         r = self.r
         ints = ['Int'] + r.sample([t for t in G.INTS if t != 'Int'], r.randrange(1, 5))
         self.types = ints[:]
-        if self.chance(0.7):
+        sw = self.swarm
+        if self.chance(sw.p_float if sw else 0.7):
             self.types.append('Float')
-        if self.chance(0.4):
+        if self.chance(sw.p_f32 if sw else 0.4):
             self.types.append('F32')
         for t in self.types:
             for _ in range(r.randrange(2, 5)):
@@ -54,6 +56,10 @@ class Prog(G.Gen):
     def show_stmt(self, t=None):
         t = t or self.pick(self.types + ['Bool', 'Str'])
         e = self.expr_of(t, 2)
+        if t in G.INTS and t != 'Int' and re.fullmatch(r'\(?-?\d+\)?', e):   # a bare literal in `{}` is an Int: name its type
+            n = self.fresh('t')
+            self.w(f"let {n}: {t} = {e}")
+            e = n
         self.w(f'print("{{{e}}}")')
 
     def block(self, n, d, in_loop=False):
@@ -66,14 +72,22 @@ class Prog(G.Gen):
 
     def stmt(self, d):
         r = self.r
-        k = self.pick(['let', 'let', 'var', 'assign', 'assign', 'compound', 'print', 'print', 'if', 'for', 'while', 'match', 'strapp'] if d > 0 else
-                      ['let', 'var', 'assign', 'compound', 'print', 'print', 'strapp'])
+        k = self.pick(['let', 'let', 'var', 'assign', 'assign', 'compound', 'print', 'print', 'if', 'for', 'while', 'match', 'strapp', 'shadow'] if d > 0 else
+                      ['let', 'var', 'assign', 'compound', 'print', 'print', 'strapp', 'shadow'])
         if k in ('let', 'var'):
             t = self.pick(self.types + ['Bool', 'Str'])
             n = self.fresh('v')
             e = self.expr_of(t, 3)
             self.w(f"{k} {n}: {t} = {e}")
             self.declare(n, t, k == 'var')
+        elif k == 'shadow':
+            # a new binding of a name of this scope, of the same type and the same mutability, made from the old one
+            here = [(n, ty, m) for n, (ty, m) in self.scopes[-1].items() if ty in self.types or ty in ('Bool', 'Str')]
+            if not here or (self.swarm is None and self.chance(0.5)):
+                return
+            n, t, m = self.pick(here)
+            e = self.expr_of(t, 3)
+            self.w(f"{'var' if m else 'let'} {n}: {t} = {e}")
         elif k == 'assign':
             t = self.pick(self.types + ['Bool', 'Str'])
             vs = self.vars_of(t, True)
@@ -184,6 +198,22 @@ class Prog(G.Gen):
             self.w("  _ => print(\"other\")")
             self.w("}")
 
+    def pick_block(self):
+        """One feature block: from the fixed list, or (swarm) with the weights of this seed's profile (`swarm.py`)."""
+        bs = chosen_blocks()
+        sw = self.swarm
+        if sw is None:
+            return self.pick(bs)
+        base = {}
+        for b in bs:
+            base[b.__name__] = base.get(b.__name__, 0) + 1
+        names = list(base)
+        ws = [sw.block_weight(n, base[n]) for n in names]
+        if not any(ws):
+            return self.pick(bs)
+        want = self.r.choices(names, ws)[0]
+        return next(b for b in bs if b.__name__ == want)
+
     def dead_code(self):
         """EMI: a block that never runs (the seed's text is shorter than 40 characters), made from the other random stream."""
         main_r, self.r = self.r, self.emi_r
@@ -205,8 +235,8 @@ class Prog(G.Gen):
     # ---- the whole program ---------------------------------------------------------------------------------------
     def build(self):
         self.setup()
-        for _ in range(self.r.randrange(2, 5)):
-            kind = self.pick(chosen_blocks())
+        for _ in range(self.swarm.n_blocks if self.swarm else self.r.randrange(2, 5)):
+            kind = self.pick_block()
             kind(self)
             if self.emi and self.emi_r.random() < 0.6:
                 self.dead_code()

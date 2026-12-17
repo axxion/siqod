@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Grammar coverage of the generator (9.64): which (parent kind, child kind) pairs the programs of a range of seeds contain.
 
-    python gencov.py FIRST COUNT [--all] [--json]
+    python gencov.py FIRST COUNT [--all] [--json]     (SIQ_FUZZ_SWARM=0: the fixed distribution, without the swarm profiles of swarm.py)
 
 A *node* is a call of an expression or statement method of the generator (`iexp`, `fexp`, `sexp`, `bexp`, `cmp`, `stmt`,
 `expr_of`) or of one of the feature blocks (`b_list`, `b_enum`, ...); its *kind* is the first alternative its method picked
@@ -96,6 +96,8 @@ def report(cov, show_all=False):
     out = []
     out.append(f"nodes {sum(cov.nodes.values())}, kinds {len(cov.nodes)}, pairs produced {len(cov.pairs)} "
                f"({sum(cov.pairs.values())} in all)")
+    out.append("pairs produced fewer than 10 times: %d, fewer than 100 times: %d (SIQ_FUZZ_SWARM=%s)" % (
+        sum(1 for n in cov.pairs.values() if n < 10), sum(1 for n in cov.pairs.values() if n < 100), os.environ.get('SIQ_FUZZ_SWARM', '1')))
     out.append("most frequent pairs:")
     for (p, c), n in cov.pairs.most_common(12):
         out.append(f"  {n:7d}  {p} -> {c}")
