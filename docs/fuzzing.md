@@ -233,6 +233,33 @@ about the live code from the code around it, and with the interpreter as an orac
 differential run. This differs from `--emi` of `run.py` in the programs (corpus, not generated), the choice of what to delete (the profile,
 not dead-by-construction blocks) and in mutating dead code.
 
+## Coverage-guided fuzzing of the compiler's own front end (`frontend/`, 9.701)
+
+The compiler is a Siqod package, so `siq fuzz` can drive its own lexer, parser and type checker. `fuzz/frontend/` is a package that
+depends on `selfhost/` by path (`caps = ["env", "fs", "net", "io"]`, granted to the dependency) with three `fuzz` blocks over a `Str`:
+`lexer` (`lexer.lex_range`), `parser` (`parser.parse_module`) and `typeck` (`typeck.dump`: parse, link the library, resolve, check; the
+library is `SIQ_STD`). A `fuzz` block builds there without a change to `selfhost/`; `front.check_over` does not (it pulls in `unsafe` and `ffi`
+through the whole driver), hence `typeck.dump`. `python frontend/run.py --siq PATH --work DIR [--blocks ..] [--time S] [--selfhost DIR]` copies the
+package, points it at `--selfhost` (a scratch copy with a planted fault, say), seeds the corpus with the programs of `fuzz.rs`'s
+`program_seeds()` and runs `siq fuzz`; `--inputs DIR --time 0` replays a directory and prints its edges. `frontend/blackbox.py` is the
+baseline, a Python port of `fuzz.rs`'s mutator and loop (batches of 20 to `siq check` and `siq fmt`), keeping its inputs. The edge counters are the
+interpreter's (hashed block-to-block edges of everything `parse_module` runs, lexer and parser).
+
+Measured (Windows, interpreter, a machine shared with many jobs: 8 to 12 executions a second against 120 to 220 when it is quiet):
+
+| | inputs | edges |
+|---|---|---|
+| the 292 seed programs alone | 292 | 3,840 |
+| black box (the port of `fuzz.rs`), 10 minutes, 4 jobs | 1,160 | 6,237 |
+| `siq fuzz parser`, 10 minutes (the seeds, then guided) | 7,328 | 6,542 |
+
+So the guided run reaches 5 percent more edges of the lexer and parser, and the guided run needed one process where the black box used four. The margin
+is small because the black box mutates the same seeds with the same dictionary, and the load cut the guided run to a tenth of its speed. A fault planted
+in a scratch copy of `selfhost/src/parser.sq` (an index one past the end when a function type has three parameters or more, no seed has one) was found at
+execution 131, 15 seconds (8 execs/s), and cut down to 17 bytes (`fn\0g(f:|I,t,t|->I`). Two other plants did not fall within the time: a lookahead past
+the end in `kind_at` (the parser never looks ahead at the end: an equivalent fault) and a `\u` at the end of a string in the lexer (61,344 executions, 2 minutes).
+No real crash was found in 10 minutes of `parser`, nothing was changed in `selfhost/`.
+
 ## What is not covered yet
 
 See the Log entry of this item in `docs/tasks.md` for the numbers of the last run and the list of what the generator does not
