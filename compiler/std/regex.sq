@@ -7,6 +7,14 @@
 pub struct Regex{
 priv ops:List[regex.Op]
 priv classes:List[(Bool,List[(Int,Int)])]
+// The program as numbers, three to an op (kind, first operand, second operand), for the backtracking matcher.
+priv code:List[Int]
+// Whether the class `k` holds the code point `c` below 128, at `128*k+c`; empty when there are too many classes.
+priv ascii:List[Bool]
+// The bytes below 128 a match can begin with; empty when any byte can (or the pattern can match the empty text or begins with an assertion).
+priv first:List[Bool]
+// No loops: the backtracking matcher decides it (a step budget, and the Pike VM when that is out).
+priv simple:Bool
 /// Capture groups, group 0 (the whole match) included.
 pub groups:Int
 }
@@ -39,7 +47,151 @@ var ops:List[regex.Op]=[regex.Op.Save(0)]
 regex.emit(tree,mut ops)?
 ops.push(regex.Op.Save(1))
 ops.push(regex.Op.Done)
-ok(regex.Regex{ops:ops,classes:p.classes,groups:p.groups})
+regex.finish(ops,p.classes,p.groups)
+}
+// The compiled form: the ops, and what the matchers derive from them once.
+fn finish(ops:List[regex.Op],classes:List[(Bool,List[(Int,Int)])],groups:Int)->Res[regex.Regex,Str]{
+var code:List[Int]=List.with_capacity(3*ops.len())
+var simple=true
+for op in ops{
+match op{
+One(x)=>{
+code.push(0)
+code.push(x)
+code.push(0)
+}
+Any=>{
+code.push(1)
+code.push(0)
+code.push(0)
+}
+In(k)=>{
+code.push(2)
+code.push(k)
+code.push(0)
+}
+Split(x,y)=>{
+code.push(3)
+code.push(x)
+code.push(y)
+}
+Loop(body,out,_)=>{
+simple=false
+code.push(4)
+code.push(body)
+code.push(out)
+}
+Back(top)=>{
+simple=false
+code.push(5)
+code.push(top)
+code.push(0)
+}
+Jump(x)=>{
+code.push(6)
+code.push(x)
+code.push(0)
+}
+Save(k)=>{
+code.push(7)
+code.push(k)
+code.push(0)
+}
+Begin=>{
+code.push(8)
+code.push(0)
+code.push(0)
+}
+Finish=>{
+code.push(9)
+code.push(0)
+code.push(0)
+}
+Boundary(want)=>{
+code.push(10)
+code.push(if want{1}else{0})
+code.push(0)
+}
+Done=>{
+code.push(11)
+code.push(0)
+code.push(0)
+}
+}
+}
+var ascii:List[Bool]=[]
+if classes.len()<=64{
+ascii=List.with_capacity(128*classes.len())
+for k in 0..classes.len(){
+let(negated,ranges)=classes[k]
+for c in 0..128{
+var hit=false
+for(lo,hi)in ranges{
+if c>=lo and c<=hi{
+hit=true
+break
+}
+}
+ascii.push(hit!=negated)
+}
+}
+}
+ok(regex.Regex{ops:ops,classes:classes,groups:groups,code:code,ascii:ascii,first:regex.first_bytes(ops,classes),simple:simple})
+}
+// The bytes below 128 a match can begin with, or an empty list when that is not a restriction: any character, an assertion, or the empty text can come first.
+// Bytes from 128 up are always tried.
+fn first_bytes(ops:List[regex.Op],classes:List[(Bool,List[(Int,Int)])])->List[Bool]{
+if ops.len()>4096{
+return[]
+}
+var set:List[Bool]=[false]*128
+var seen:List[Bool]=[false]*ops.len()
+var todo:List[Int]=[0]
+while todo.len()>0{
+let pc=todo.pop().unwrap()
+if seen[pc]{
+continue
+}
+seen[pc]=true
+match ops[pc]{
+One(x)=>{
+if x<128{
+set[x]=true
+}
+}
+In(k)=>{
+let(negated,ranges)=classes[k]
+for c in 0..128{
+var hit=false
+for(lo,hi)in ranges{
+if c>=lo and c<=hi{
+hit=true
+break
+}
+}
+if hit!=negated{
+set[c]=true
+}
+}
+}
+Split(x,y)=>{
+todo.push(y)
+todo.push(x)
+}
+Loop(body,out,_)=>{
+todo.push(out)
+todo.push(body)
+}
+Back(top)=>{
+todo.push(pc+1)
+todo.push(top)
+}
+Jump(x)=>todo.push(x)
+Save(_)=>todo.push(pc+1)
+_=>return[]
+}
+}
+set
 }
 impl regex.Regex{
 /// Whether the pattern matches somewhere in `text`.
@@ -52,6 +204,21 @@ match self.run(text,0){
 some(spans)=>some(regex.Match{start:spans[0],end:spans[1],text:text.byte_slice(spans[0],spans[1]),spans:spans,src:text})
 none=>none
 }
+}
+/// How many matches there are, left to right, not overlapping: the same as `find_all(text).len()`, with no list of matches built.
+pub fn count(self,text:Str)->Int{
+var total=0
+var from=0
+while from<=text.byte_len(){
+match self.run(text,from){
+some(spans)=>{
+total+=1
+from=if spans[1]>spans[0]{spans[1]}else{spans[1]+regex.width(text,spans[1])}
+}
+none=>return total
+}
+}
+total
 }
 /// Every match, left to right, not overlapping.
 pub fn find_all(self,text:Str)->List[regex.Match]{
@@ -112,6 +279,15 @@ out
 // The spans of the leftmost-first match that starts at byte `from` or later.
 fn run(self,text:Str,from:Int)->Opt[List[Int]]{
 let n=text.byte_len()
+if self.simple{
+let r=self.run_back(text,from,n)
+if r.is_empty(){
+return none
+}
+if r[0]!=-2{
+return some(r)
+}
+}
 var mark:List[Int]=[0]*(2*self.ops.len())
 let blank=[-1]*(2*self.groups)
 var clist:List[(Int,List[Int])]=[]
@@ -119,7 +295,19 @@ var found:Opt[List[Int]]=none
 var gen=1
 var pos=from
 var prev=if pos>0{text.byte_at(pos-1)}else{-1}
+let skip=self.first.len()>0
 loop{
+if skip and found.is_none()and clist.is_empty(){
+// No thread alive and none found: the next place a match can begin is the next byte in `first` (every byte from 128 up counts).
+while pos<n{
+let b=text.byte_at(pos)
+if b>=128 or self.first[b]{
+break
+}
+pos+=1
+}
+prev=if pos>0{text.byte_at(pos-1)}else{-1}
+}
 let(c,len)=regex.decode(text,pos)
 if found.is_none(){
 self.add(mut clist,mut mark,gen,0,blank,pos,prev,c,n)
@@ -153,6 +341,152 @@ return found
 prev=c
 pos+=len
 }
+}
+// The leftmost-first match that starts at byte `from` or later, for a program with no loops, by backtracking in the order of priority: the spans, an empty list
+// for no match, or `[-2]` when a start took more steps than the budget (the caller then runs the Pike VM, which has no such limit).
+fn run_back(self,text:Str,from:Int,n:Int)->List[Int]{
+// The steps one start may take: a program of m ops runs along a path of m steps, and the choices may multiply; past this the Pike VM decides.
+let budget=(64+8*self.ops.len()).min(4096)
+var stack:List[Int]=[0]*96
+var caps:List[Int]=[-1]*(2*self.groups)
+let first=self.first
+let skip=first.len()>0
+let code=self.code
+let ascii=self.ascii
+let table=ascii.len()>0
+var start=from
+while start<=n{
+if skip{
+while start<n{
+let b=text.byte_at(start)
+if b>=128 or first[b]{
+break
+}
+start+=1
+}
+if start>=n{
+// A pattern with a first-byte set cannot match the empty text.
+return[]
+}
+}
+// One start: the group mark 0 is set, the op 0 is its `Save`.
+caps[0]=start
+var steps=0
+var sp=0
+var pc=1
+var pos=start
+var state=-1
+while state<0{
+steps+=1
+if steps>budget{
+state=2
+break
+}
+let k=code[3*pc]
+let a=code[3*pc+1]
+var ok=true
+if k<=2{
+if pos>=n{
+ok=false
+}else{
+let b=text.byte_at(pos)
+if b<128{
+let hit=if k==0{b==a}else if k==1{b!=10}else if table{ascii[a*128+b]}else{self.in_class(a,b)}
+if hit{
+pc+=1
+pos+=1
+}else{
+ok=false
+}
+}else{
+let d=regex.decode(text,pos)
+let hit=if k==0{d.0==a}else if k==1{d.0!=10}else{self.in_class(a,d.0)}
+if hit{
+pc+=1
+pos+=d.1
+}else{
+ok=false
+}
+}
+}
+}else if k==3{
+if sp+3>stack.len(){
+stack=stack+[0]*stack.len()
+}
+stack[sp]=0
+stack[sp+1]=code[3*pc+2]
+stack[sp+2]=pos
+sp+=3
+pc=a
+}else if k==6{
+pc=a
+}else if k==7{
+if sp+3>stack.len(){
+stack=stack+[0]*stack.len()
+}
+stack[sp]=1
+stack[sp+1]=a
+stack[sp+2]=caps[a]
+sp+=3
+caps[a]=pos
+pc+=1
+}else if k==8{
+if pos==0{
+pc+=1
+}else{
+ok=false
+}
+}else if k==9{
+if pos==n{
+pc+=1
+}else{
+ok=false
+}
+}else if k==10{
+let prev=if pos>0{text.byte_at(pos-1)}else{-1}
+let cur=if pos<n{regex.decode(text,pos).0}else{-1}
+if(regex.is_word(prev)!=regex.is_word(cur))==(a==1){
+pc+=1
+}else{
+ok=false
+}
+}else if k==11{
+state=1
+}else{
+state=2
+}
+if not ok{
+// Back to the last choice that is left, undoing the group marks made since.
+var again=true
+while again{
+if sp==0{
+state=0
+again=false
+}else{
+sp-=3
+if stack[sp]==1{
+caps[stack[sp+1]]=stack[sp+2]
+}else{
+pc=stack[sp+1]
+pos=stack[sp+2]
+again=false
+}
+}
+}
+}
+}
+if state==1{
+return caps
+}
+if state==2{
+return[-2]
+}
+if start>=n{
+break
+}
+start+=if text.byte_at(start)<128{1}else{regex.width(text,start)}
+}
+[]
 }
 // Adds the thread at `pc`, following jumps, splits, saves and assertions at `pos`. The follow is a loop over a stack of the threads still to visit, in the order the
 // recursive reading gave (the first branch of a split before the second), so that a chain of fifteen thousand alternatives does not need fifteen thousand frames.
