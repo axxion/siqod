@@ -1,0 +1,91 @@
+// Adapter bridging `hw_model.block_iface.HwBlockDev` (VirtIO-blk, NVMe, AHCI) to `cas_fs.block_dev.BlockDevice`.
+use std.bytebuf
+use pkg.block_dev
+use pkg.cas_fs
+use hw_model.block_iface
+use hw_model.nvme
+use hw_model.ahci
+fn list_to_bytes(xs:List[U8])->Bytes{
+var b=bytebuf.new()
+var i=0
+while i<xs.len(){
+b.push(xs[i].to[Int]())
+i+=1
+}
+b.finish()
+}
+fn bytes_to_list(bs:Bytes)->List[U8]{
+var out:List[U8]=[]
+var i=0
+while i<bs.len(){
+out.push(bs.byte_at(i).to[U8]())
+i+=1
+}
+out
+}
+/// Bridges any `hw_model.block_iface.HwBlockDev` (which mutates queue rings on read/write)
+/// to `cas_fs.block_dev.BlockDevice`, writing through to the underlying hardware model on every write/sync.
+pub struct HwBlockAdapter[D:block_iface.HwBlockDev]{
+pub dev:D
+pub mirror:List[Bytes]
+}
+pub fn attach_hw_block[D:block_iface.HwBlockDev](mut dev:D)->Res[HwBlockAdapter[D],Str]{
+let n=dev.sector_count().to[Int]()
+var mirror:List[Bytes]=[]
+var i=0
+while i<n{
+let sec=dev.read_sector(i.to[U64]())?
+mirror.push(list_to_bytes(sec))
+i+=1
+}
+ok(HwBlockAdapter{dev:dev,mirror:mirror})
+}
+impl[D:block_iface.HwBlockDev]block_dev.BlockDevice for HwBlockAdapter[D]{
+fn block_count(self)->Int{
+self.mirror.len()
+}
+fn read_block(self,idx:Int)->Res[Bytes,Str]{
+if idx<0 or idx>=self.mirror.len(){
+return err("HwBlockAdapter read out of range")
+}
+ok(self.mirror[idx])
+}
+fn write_block(mut self,idx:Int,data:Bytes)->Res[(),Str]{
+if idx<0 or idx>=self.mirror.len(){
+return err("HwBlockAdapter write out of range")
+}
+if data.len()!=block_dev.BLOCK_SIZE{
+return err("HwBlockAdapter write requires 512 bytes")
+}
+self.dev.write_sector(idx.to[U64](),bytes_to_list(data))?
+self.mirror[idx]=data
+ok(())
+}
+fn sync(mut self)->Res[(),Str]{
+self.dev.flush()
+}
+}
+fn run_cas_fs_over_hw[D:block_iface.HwBlockDev](mut dev:D,tag:Str)->Res[(),Str]{
+var adapter=attach_hw_block(mut dev)?
+var fs=cas_fs.format(mut adapter)?
+let _=cas_fs.put_file(mut adapter,mut fs,"/etc/driver",tag.to_bytes())?
+let _=cas_fs.put_file(mut adapter,mut fs,"/etc/hello","siqodos-phase11".to_bytes())?
+// Cold re-attach directly from underlying HwBlockDev sectors to prove persistence!
+var hw_back=adapter.dev
+let cold=attach_hw_block(mut hw_back)?
+let mounted=cas_fs.mount(cold)?
+let got_drv=cas_fs.read_file(cold,mounted,"/etc/driver")?
+let got_hi=cas_fs.read_file(cold,mounted,"/etc/hello")?
+if got_drv!=tag.to_bytes()or got_hi!="siqodos-phase11".to_bytes(){
+return err("cas_fs cold mount readback mismatch")
+}
+ok(())
+}
+test"cas_fs works identically over VirtIO-blk, NVMe, and AHCI via HwBlockDev trait"{
+var vblk=block_iface.new_virtio_blk_dev(32).unwrap()
+run_cas_fs_over_hw(mut vblk,"virtio-blk").unwrap()
+var nvme_dev=nvme.new_mock_nvme(32,8).unwrap()
+run_cas_fs_over_hw(mut nvme_dev,"nvme").unwrap()
+var ahci_dev=ahci.new_mock_ahci(32).unwrap()
+run_cas_fs_over_hw(mut ahci_dev,"ahci").unwrap()
+}

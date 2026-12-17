@@ -28,6 +28,9 @@ use pkg.elf_disk
 use pkg.fb_console
 use pkg.phase6_ipc
 use pkg.acpi_live
+use pkg.nvme_live
+use pkg.ahci_live
+use pkg.xhci_live
 use hw_model.pic_apic
 // Distinct isa-debug-exit codes (`qemu-exit: 2*v + 1`):
 const EXIT_PASS_BOOT1:U8=24
@@ -151,6 +154,7 @@ const GS_FB_STATE:Int=232
 const GS_WATCHDOG_TICKS:Int=233
 const GS_ESP_TABLE:Int=234
 const GS_X2APIC:Int=235
+const GS_KERN_CR3:Int=236
 const PSTACK_BASE:Int=256
 const PSTACK_STRIDE:Int=12
 const SLICE_BYTES:U64=2097152
@@ -722,7 +726,11 @@ err(_)=>{}
 }
 }
 }
-err(_)=>{}
+err(_)=>{
+if idx==0{
+return tbl
+}
+}
 }
 idx+=1
 }
@@ -800,11 +808,14 @@ let ch:Ptr[U64]=Ptr.from_addr(child_ipc_pa)
 ch.offset(3).write_volatile(l1)
 }
 let old_cr3=gs.offset(GS_OLD_CR3).read_volatile()
+let kern_cr3=gs.offset(GS_KERN_CR3).read_volatile()
 let hhdm_pdpt=gs.offset(GS_HHDM_PDPT).read_volatile()
 let esp_tbl_addr=gs.offset(GS_ESP_TABLE).read_volatile()
+x86.write_cr3(kern_cr3)
 let loaded=match load_prog_any(mut sub_pm,old_cr3,hhdm_pdpt,vblk_bar0,vblk_dma,esp_tbl_addr,prog_name,child_ipc_pa){
 ok(t)=>t
 err(_)=>{
+x86.write_cr3(cur_cr3)
 h.offset(1).write_volatile(phase6_ipc.IPC_ERR_ENOENT)
 return write_len
 }
@@ -840,7 +851,10 @@ gs.offset(GS_SLICE_CUR).write_volatile(slice_cur.wrap_add(SLICE_BYTES))
 var sub_pm=buddy.new_buddy(net_slice,9).unwrap()
 let wd_next=gs.offset(GS_WATCHDOG_TICKS).read_volatile().wrap_add(1)
 gs.offset(GS_WATCHDOG_TICKS).write_volatile(wd_next)
+let kern_cr3=gs.offset(GS_KERN_CR3).read_volatile()
+x86.write_cr3(kern_cr3)
 let rc=phase6_ipc.dispatch_sync_ipc(mut sub_pm,ipc_pa,vblk_bar0,vblk_dma,vnet_bar0,wd_next)
+x86.write_cr3(cur_cr3)
 h.offset(1).write_volatile(rc)
 write_len
 }
@@ -1441,7 +1455,7 @@ let aging_ok=gs_block.offset(GS_SCHED_AGING_POS).read_volatile()==2 and gs_block
 order_ok and aging_ok
 }
 }
-@arena(16777216)
+@arena(67108864)
 pub fn main()!ring0!unsafe{
 unsafe{
 uefi.disable_stack_check()
@@ -1492,6 +1506,34 @@ qemu_exit(EXIT_FAIL_ESP_MISSING)
 com1_println("ESP_ELF_LOAD_OK")
 fb_console.fb_println(fb_state,"ESP_ELF_LOAD_OK")
 }
+// Phase 11: Probe optional NVMe (01:08:02), AHCI (01:06:01), and xHCI (0C:03:30) hardware
+match nvme_live.probe_and_test_nvme(mut pm){
+ok(true)=>{
+com1_println("NVME_CASFS_OK")
+fb_console.fb_println(fb_state,"NVME_CASFS_OK")
+}
+ok(false)=>{}
+err(e)=>com1_println("[ERR] NVMe live test failed: {e}")
+}
+match ahci_live.probe_and_test_ahci(mut pm){
+ok(true)=>{
+com1_println("AHCI_CASFS_OK")
+fb_console.fb_println(fb_state,"AHCI_CASFS_OK")
+}
+ok(false)=>{}
+err(e)=>com1_println("[ERR] AHCI live test failed: {e}")
+}
+match xhci_live.probe_and_init_xhci(mut pm){
+ok((true,slot,ports))=>{
+com1_println("XHCI_READY_OK slot={slot} ports={ports}")
+fb_console.fb_println(fb_state,"XHCI_READY_OK")
+}
+ok((false,_,_))=>com1_println("KBD_PS2_FALLBACK_OK")
+err(e)=>{
+com1_println("[WARN] xHCI init failed ({e}), falling back to PS/2")
+com1_println("KBD_PS2_FALLBACK_OK")
+}
+}
 let dma_pa=buddy.alloc(mut pm,2).unwrap()
 let extra_dma_pa=buddy.alloc(mut pm,2).unwrap()
 var zi:U64=0
@@ -1525,6 +1567,10 @@ si+=1
 let old_cr3=x86.read_cr3()&pml4.ADDR_MASK
 let smp_cr3=buddy.alloc(mut pm,0).unwrap()
 copy_page(smp_cr3,old_cr3)
+let kern_cr3=buddy.alloc(mut pm,0).unwrap()
+copy_page(kern_cr3,old_cr3)
+let kp_ptr:Ptr[U64]=Ptr.from_addr(kern_cr3)
+kp_ptr.offset(pml4.pml4_idx(HHDM_GUARD_TEST_VA)).write(hhdm_pdpt|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE)
 // Load real compiled `--target x86_64-none` `init` ELF64 from VirtIO-blk `"SQDIR001"`!
 let init_ipc_pa=buddy.alloc(mut pm,0).unwrap()
 zero_page(init_ipc_pa)
@@ -1587,6 +1633,7 @@ gs_block.offset(GS_INIT_IPC_PA).write(init_ipc_pa)
 gs_block.offset(GS_FB_STATE).write(fb_state.addr())
 gs_block.offset(GS_ESP_TABLE).write(esp_tbl.addr())
 gs_block.offset(GS_X2APIC).write(if use_x2apic{1}else{0})
+gs_block.offset(GS_KERN_CR3).write(kern_cr3)
 gs_block.offset(PCB1_BASE+PCB_CR3).write(p1_cr3)
 gs_block.offset(PCB1_BASE+PCB_RIP).write(programs.USER_CODE_VA)
 gs_block.offset(PCB1_BASE+PCB_RSP).write(programs.USER_STACK_TOP_VA)

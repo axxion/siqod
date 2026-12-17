@@ -2,6 +2,13 @@
 
 Host and WSL build/test helper scripts for SiqodOS.
 
+## `phase11_test.sh` (Single-Command End-to-End Phase 11 Hardware-Readiness Harness)
+Runs the full Phase 11 verification in WSL Ubuntu with one command across 4 QEMU machine/device profiles:
+```sh
+bash os/tools/phase11_test.sh
+```
+Verifies R35-a1 (ESP `\SQDIR001\*.elf` boot without `virtio-blk` + missing-ELF forensic exit 31), R35-a2 (modern-only VirtIO-PCI 1.2 `disable-legacy=on` Boot 1 + Boot 2 persistence), R35-a3/a4/a5 (q35 PCI golden table, ACPI XSDT/MADT/FADT/HPET/MCFG, x2APIC/xAPIC detection, LAPIC calibration, PS/2 fallback, and MADT-driven SMP for `-smp 2` and `-smp 8`), and live NVMe (`-device nvme`), AHCI (`-device ich9-ahci`), and xHCI + USB-KBD (`-device qemu-xhci -device usb-kbd`).
+
 ## `phase10_test.sh` (Single-Command End-to-End Phase 10 Harness)
 Runs the full Phase 10 verification in WSL Ubuntu with one command:
 ```sh

@@ -1,0 +1,255 @@
+// NVMe 1.4 Controller model: registers, 64-byte SQE / 16-byte CQE, PRP list builder,
+// Admin/IO queue phase tracking, and `HwBlockDev` implementation.
+use pkg.block_iface
+pub const NVME_REG_CAP:U64=0x00
+pub const NVME_REG_VS:U64=0x08
+pub const NVME_REG_CC:U64=0x14
+pub const NVME_REG_CSTS:U64=0x1C
+pub const NVME_REG_AQA:U64=0x24
+pub const NVME_REG_ASQ:U64=0x28
+pub const NVME_REG_ACQ:U64=0x30
+pub const NVME_REG_SQ0TDBL:U64=0x1000
+pub const NVME_CC_EN:U32=1
+pub const NVME_CC_IOSQES_64:U32=6<<16
+pub const NVME_CC_IOCQES_16:U32=4<<20
+pub const NVME_CSTS_RDY:U32=1
+pub const NVME_ADMIN_CREATE_IO_SQ:U8=0x01
+pub const NVME_ADMIN_CREATE_IO_CQ:U8=0x05
+pub const NVME_ADMIN_IDENTIFY:U8=0x06
+pub const NVME_NVM_FLUSH:U8=0x00
+pub const NVME_NVM_WRITE:U8=0x01
+pub const NVME_NVM_READ:U8=0x02
+@derive(Eq,Show)
+pub struct NvmeSqe{
+pub opcode:U8
+pub cid:U16
+pub nsid:U32
+pub prp1:U64
+pub prp2:U64
+pub cdw10:U32
+pub cdw11:U32
+pub cdw12:U32
+}
+@derive(Eq,Show)
+pub struct NvmeCqe{
+pub dw0:U32
+pub sq_head:U16
+pub sq_id:U16
+pub cid:U16
+pub phase:Bool
+pub status_code:U8
+pub status_type:U8
+}
+/// Encode a 64-byte NVMe Submission Queue Entry into 16 little-endian U32 dwords.
+pub fn encode_sqe(sqe:NvmeSqe)->List[U32]{
+var d:List[U32]=[]
+var i=0
+while i<16{
+d.push(0)
+i+=1
+}
+d[0]=sqe.opcode.to[U32]()|(sqe.cid.to[U32]()<<16)
+d[1]=sqe.nsid
+d[6]=(sqe.prp1&0xFFFFFFFF).to[U32]()
+d[7]=((sqe.prp1>>32)&0xFFFFFFFF).to[U32]()
+d[8]=(sqe.prp2&0xFFFFFFFF).to[U32]()
+d[9]=((sqe.prp2>>32)&0xFFFFFFFF).to[U32]()
+d[10]=sqe.cdw10
+d[11]=sqe.cdw11
+d[12]=sqe.cdw12
+d
+}
+/// Decode a 16-byte NVMe Completion Queue Entry from 4 little-endian U32 dwords.
+pub fn decode_cqe(dw0:U32,dw2:U32,dw3:U32)->NvmeCqe{
+let sq_head=(dw2&0xFFFF).to[U16]()
+let sq_id=((dw2>>16)&0xFFFF).to[U16]()
+let cid=(dw3&0xFFFF).to[U16]()
+let phase=((dw3>>16)&1)!=0
+let sc=((dw3>>17)&0xFF).to[U8]()
+let sct=((dw3>>25)&0x07).to[U8]()
+NvmeCqe{
+dw0:dw0,
+sq_head:sq_head,
+sq_id:sq_id,
+cid:cid,
+phase:phase,
+status_code:sc,
+status_type:sct,
+}
+}
+/// Build a PRP list for transfers spanning > 2 4-KiB pages (page-aligned physical base).
+pub fn build_prp_list(base_pa:U64,byte_len:Int)->Res[List[U64],Str]{
+if(base_pa&0xFFF)!=0{
+return err("NVMe PRP base must be 4-KiB aligned")
+}
+if byte_len<=0{
+return err("NVMe transfer length must be > 0")
+}
+let pages=(byte_len+4095)/4096
+var out:List[U64]=[]
+var i=0
+while i<pages{
+out.push(base_pa+(i.to[U64]()*4096))
+i+=1
+}
+ok(out)
+}
+/// Compute doorbell MMIO offset for queue `qid` (`is_cq`: false = SQ tail, true = CQ head).
+pub fn doorbell_offset(qid:U16,is_cq:Bool,cap_dstrd:U8)->U64{
+let stride:U64=4<<cap_dstrd.to[U64]()
+let idx:U64=qid.to[U64]()*2+(if is_cq{1}else{0})
+NVME_REG_SQ0TDBL+idx*stride
+}
+/// Pure host-testable NVMe block device model implementing `block_iface.HwBlockDev`.
+pub struct MockNvmeDev{
+pub q_depth:Int
+pub sq_tail:Int
+pub cq_head:Int
+pub cq_phase:Bool
+pub next_cid:U16
+pub sectors:U64
+pub storage:List[U8]
+pub flush_count:Int
+pub inject_error_sc:U8
+}
+pub fn new_mock_nvme(num_sectors:U64,q_depth:Int)->Res[MockNvmeDev,Str]{
+if num_sectors==0 or q_depth<2{
+return err("invalid NVMe geometry")
+}
+var storage:List[U8]=[]
+let total=num_sectors.to[Int]()*block_iface.SECTOR_SIZE
+var i=0
+while i<total{
+storage.push(0)
+i+=1
+}
+ok(MockNvmeDev{
+q_depth:q_depth,
+sq_tail:0,
+cq_head:0,
+cq_phase:true,
+next_cid:1,
+sectors:num_sectors,
+storage:storage,
+flush_count:0,
+inject_error_sc:0,
+})
+}
+fn nvme_step_ring(mut dev:MockNvmeDev,sqe:NvmeSqe)->Res[NvmeCqe,Str]{
+let _encoded=encode_sqe(sqe)
+dev.sq_tail=(dev.sq_tail+1)%dev.q_depth
+let phase_bit:U32=if dev.cq_phase{1}else{0}
+let sc:U32=dev.inject_error_sc.to[U32]()
+let dw3:U32=sqe.cid.to[U32]()|(phase_bit<<16)|(sc<<17)
+let cqe=decode_cqe(0,dev.sq_tail.to[U32](),dw3)
+dev.cq_head+=1
+if dev.cq_head>=dev.q_depth{
+dev.cq_head=0
+dev.cq_phase=not dev.cq_phase
+}
+if cqe.status_code!=0 or cqe.status_type!=0{
+return err("NVMe CQE error status")
+}
+ok(cqe)
+}
+impl block_iface.HwBlockDev for MockNvmeDev{
+fn sector_count(self)->U64{
+self.sectors
+}
+fn read_sector(mut self,lba:U64)->Res[List[U8],Str]{
+if lba>=self.sectors{
+return err("NVMe LBA out of bounds")
+}
+let cid=self.next_cid
+self.next_cid=self.next_cid.wrap_add(1)
+let sqe=NvmeSqe{
+opcode:NVME_NVM_READ,
+cid:cid,
+nsid:1,
+prp1:0x100000,
+prp2:0,
+cdw10:(lba&0xFFFFFFFF).to[U32](),
+cdw11:((lba>>32)&0xFFFFFFFF).to[U32](),
+cdw12:0,
+}
+let _=nvme_step_ring(mut self,sqe)?
+var out:List[U8]=[]
+let base=lba.to[Int]()*block_iface.SECTOR_SIZE
+var i=0
+while i<block_iface.SECTOR_SIZE{
+out.push(self.storage[base+i])
+i+=1
+}
+ok(out)
+}
+fn write_sector(mut self,lba:U64,data:List[U8])->Res[(),Str]{
+if lba>=self.sectors{
+return err("NVMe LBA out of bounds")
+}
+if data.len()!=block_iface.SECTOR_SIZE{
+return err("NVMe write requires 512 bytes")
+}
+let cid=self.next_cid
+self.next_cid=self.next_cid.wrap_add(1)
+let sqe=NvmeSqe{
+opcode:NVME_NVM_WRITE,
+cid:cid,
+nsid:1,
+prp1:0x100000,
+prp2:0,
+cdw10:(lba&0xFFFFFFFF).to[U32](),
+cdw11:((lba>>32)&0xFFFFFFFF).to[U32](),
+cdw12:0,
+}
+let _=nvme_step_ring(mut self,sqe)?
+let base=lba.to[Int]()*block_iface.SECTOR_SIZE
+var i=0
+while i<block_iface.SECTOR_SIZE{
+self.storage[base+i]=data[i]
+i+=1
+}
+ok(())
+}
+fn flush(mut self)->Res[(),Str]{
+let cid=self.next_cid
+self.next_cid=self.next_cid.wrap_add(1)
+let sqe=NvmeSqe{
+opcode:NVME_NVM_FLUSH,
+cid:cid,
+nsid:1,
+prp1:0,
+prp2:0,
+cdw10:0,
+cdw11:0,
+cdw12:0,
+}
+let _=nvme_step_ring(mut self,sqe)?
+self.flush_count+=1
+ok(())
+}
+}
+test"nvme sqe/cqe, prp list, doorbell stride, ring phase wrap, and HwBlockDev roundtrip"{
+assert doorbell_offset(0,false,0)==0x1000
+assert doorbell_offset(1,false,0)==0x1008
+assert doorbell_offset(1,true,0)==0x100C
+let prps=build_prp_list(0x200000,12288).unwrap()
+assert prps.len()==3 and prps[0]==0x200000 and prps[2]==0x202000
+assert build_prp_list(0x200001,4096).is_err()
+var dev=new_mock_nvme(16,4).unwrap()
+block_iface.verify_block_dev_roundtrip(mut dev).unwrap()
+// Wrap queue depth (4) twice to exercise phase bit flip
+var i=0
+while i<6{
+let _=dev.read_sector(0).unwrap()
+i+=1
+}
+// Inject CQE error status -> must reject
+dev.inject_error_sc=0x02
+assert dev.read_sector(0).is_err()
+}
+prop"nvme cqe decode preserves cid, phase, and status fields"(cid:U16,sc:U8,phase_b:Bool){
+let p:U32=if phase_b{1}else{0}
+let dw3:U32=cid.to[U32]()|(p<<16)|(sc.to[U32]()<<17)
+let cqe=decode_cqe(0,5,dw3)
+assert cqe.cid==cid and cqe.phase==phase_b and cqe.status_code==sc and cqe.sq_head==5
+}
