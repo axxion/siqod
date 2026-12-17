@@ -540,7 +540,8 @@ The statement is the scope statement over the module's `install`: `with fs = fil
   | operation | x86-64 | AArch64 (no LSE) | RISC-V 64 | wasm, interpreter |
   |---|---|---|---|---|
   | `load` | `mov` | `ldar` | `ld; fence rw,rw` | plain load |
-  | `store`, `swap` | `xchg` (locked by the processor) | `ldaxr`/`stlxr` loop | `amoswap.d.aqrl` | plain |
+  | `store` | `xchg` (locked by the processor) | `stlr` (9.692; the sequentially consistent store of the Arm atomics ABI, ordered with `ldar`) | `amoswap.d.aqrl` | plain |
+  | `swap` | `xchg` | `ldaxr`/`stlxr` loop | `amoswap.d.aqrl` | plain |
   | `compare_exchange` | `lock cmpxchg` | `ldaxr`/`stlxr` loop with a compare | `lr.d.aqrl`/`sc.d.aqrl` loop | plain |
   | `add` | `lock xadd` | `ldaxr`/`stlxr` loop | `amoadd.d.aqrl` | plain |
   | lock of a `Shared` let go | `mov` (plain store) | `stlr` | `fence rw,rw; sd` | plain |
