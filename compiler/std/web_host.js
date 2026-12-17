@@ -230,15 +230,44 @@ function siqWorkerSource() {
     function webImports(getInstance, memory) {
         const dec = new TextDecoder();
         const enc = new TextEncoder();
+        // The handles of elements (5.5f5): a handle is `generation * SLOTS + slot`; `release` frees the slot (a later handle reuses it with the next
+        // generation), so a handle that was released resolves to an inert element and never to another one. A page keeps the DOM node of every live handle.
+        const SLOTS = 1048576;
         const els = [null];
+        const gens = [0];
+        const free = [];
+        let live = 0;
         const ids = new WeakMap();
+        const ghost = document.createElement("div");
         const handle = (e) => {
             if (!e) return 0;
-            if (!ids.has(e)) {
-                ids.set(e, els.length);
-                els.push(e);
+            let h = ids.get(e);
+            if (h === undefined) {
+                let slot = free.pop();
+                if (slot === undefined) {
+                    if (els.length >= SLOTS) throw new Error("std.web: more than " + SLOTS + " element handles are alive (release the ones the program is done with)");
+                    slot = els.length;
+                    els.push(null);
+                    gens.push(0);
+                }
+                gens[slot]++;
+                els[slot] = e;
+                h = gens[slot] * SLOTS + slot;
+                ids.set(e, h);
+                live++;
             }
-            return ids.get(e);
+            return h;
+        };
+        // `window.siq.handles()`: how many element handles are alive (tools and tests that look for a leak).
+        window.siq.handles = () => live;
+        const unhandle = (h) => {
+            const slot = h % SLOTS;
+            if (slot < 1 || slot >= els.length || gens[slot] !== Math.floor(h / SLOTS) || !els[slot]) return 0;
+            ids.delete(els[slot]);
+            els[slot] = null;
+            free.push(slot);
+            live--;
+            return 1;
         };
         const dv = () => new DataView(memory().buffer);
         // A string or buffer is the address of its object `[count | len | bytes]`.
@@ -420,7 +449,11 @@ function siqWorkerSource() {
         const padSnap = [];
         const PAD_BIT = [0, 1, 2, 3, 4, 5, -1, -1, 6, 7, 9, 10, 11, 12, 13, 14, 8];
         const thousandths = (v) => Math.round(Math.max(-1, Math.min(1, v || 0)) * 1000);
-        const e = (n) => els[n];
+        const e = (n) => {
+            if (!n) return null;
+            const slot = n % SLOTS;
+            return (slot < els.length && gens[slot] === Math.floor(n / SLOTS) && els[slot]) || ghost;
+        };
         // ---- requests, observers, sockets, forms and files (`web_x`). Each answer to the program is an event of its own (`reply`, `message`, `intersect`, `progress`, `file`) that the
         // handler reads with `event_int`, `event_str` and `event_bytes`.
         const fire = (id, ev) => {
@@ -489,6 +522,8 @@ function siqWorkerSource() {
                             .then(async (r) => {
                                 const hs = [];
                                 r.headers.forEach((v, k) => hs.push([k, v]));
+                                // c 1: the body as bytes (`event_bytes`), for `std.web_http`.
+                                if (c === 1) return Object.assign(reply(r.status, "", headerText(hs), ""), { bytes: new Uint8Array(await r.arrayBuffer()) });
                                 return reply(r.status, await r.text(), headerText(hs), "");
                             })
                             .catch((x) => reply(0, st.reason || String(x), "", st.reason || "network"))
@@ -535,6 +570,69 @@ function siqWorkerSource() {
                         );
                         observers.push(io);
                         io.observe(el);
+                        return at;
+                    }
+                    case 40:
+                        return unhandle(a);
+                    case 41:
+                        return live;
+                    case 43: {
+                        // A request whose body comes in pieces: handler a gets a `head` event (status, headers) and then a `chunk` event with the bytes of each piece
+                        // (`event_bytes`), and handler c the final reply (no body) when the stream ended, failed or was aborted. b is the time limit.
+                        const m = parseMeta(s);
+                        const rid = nextRequest++;
+                        const ctl = new AbortController();
+                        const st = { reason: "", timer: null, abort: () => ((st.reason = st.reason || "aborted"), ctl.abort()) };
+                        requests.set(rid, st);
+                        const init = { method: m.method, signal: ctl.signal };
+                        if (m.creds) init.credentials = m.creds;
+                        if (m.cache) init.cache = m.cache;
+                        if (m.redirect) init.redirect = m.redirect;
+                        if (m.headers.length) init.headers = m.headers;
+                        if (m.method !== "GET" && m.method !== "HEAD") init.body = str(t);
+                        if (b > 0) st.timer = setTimeout(() => ((st.reason = "timeout"), ctl.abort()), b);
+                        (async () => {
+                            let status = 0;
+                            let hs = "";
+                            try {
+                                const r = await fetch(m.url, init);
+                                const pairs = [];
+                                r.headers.forEach((v, k) => pairs.push([k, v]));
+                                status = r.status;
+                                hs = headerText(pairs);
+                                fire(a, { type: "head", status, ok: status >= 200 && status < 300 ? 1 : 0, headers: hs, bytes: new Uint8Array(0) });
+                                const rd = r.body ? r.body.getReader() : null;
+                                for (;;) {
+                                    const x = rd ? await rd.read() : { done: true };
+                                    if (x.done) break;
+                                    fire(a, { type: "chunk", status, bytes: x.value });
+                                }
+                                return reply(status, "", hs, "");
+                            } catch (x) {
+                                return reply(status, st.reason || String(x), hs, st.reason || "network");
+                            }
+                        })().then((r) => {
+                            clearTimeout(st.timer);
+                            requests.delete(rid);
+                            fire(c, r);
+                        });
+                        return rid;
+                    }
+                    case 44: {
+                        // A MutationObserver on element a (flags c: 1 attributes, 2 child list, 4 text, 8 the whole subtree): handler b runs once per record, after the
+                        // code that changed the page returned, with `kind`, the element (`target`), the attribute's `name` and `value`, and the `added` and `removed` counts.
+                        const el = e(a);
+                        const at = observers.length;
+                        const mo = new MutationObserver((records) => {
+                            for (const r of records) {
+                                const tn = r.target.nodeType === 1 ? r.target : r.target.parentElement;
+                                const name = r.attributeName || "";
+                                const rec = { type: "mutation", kind: r.type, target: tn, name, value: name && tn.hasAttribute(name) ? tn.getAttribute(name) : "", added: r.addedNodes.length, removed: r.removedNodes.length };
+                                if (!fire(b, rec)) break;
+                            }
+                        });
+                        mo.observe(el, { attributes: !!(c & 1), childList: !!(c & 2), characterData: !!(c & 4), subtree: !!(c & 8) });
+                        observers.push(mo);
                         return at;
                     }
                     case 12:
@@ -1042,7 +1140,33 @@ function siqWorkerSource() {
             args,
             out: show,
             env: Object.assign(mine, user),
-            ready: (i) => void (instance = i),
+            ready: (i) => {
+                instance = i;
+                // The module's exports for the page's own code (`@export(host)` functions): `siq.exports` as the module has them (numbers as `BigInt`), and
+                // `siq.call(name, ...args)`, which turns a number into the `BigInt` and a text into an object of the module (`siq_alloc`, released after the call), calls the
+                // export and then lets the scheduler run what the call started (a task, a timer): the module may call the page back through the same imports.
+                window.siq.exports = i.exports;
+                window.siq.call = (name, ...args) => {
+                    const x = i.exports;
+                    const held = [];
+                    const conv = args.map((a) => {
+                        if (typeof a === "string") {
+                            const b = new TextEncoder().encode(a);
+                            const h = x.siq_alloc(b.length);
+                            new Uint8Array(x.memory.buffer, Number(h) + 16, b.length).set(b);
+                            held.push(h);
+                            return h;
+                        }
+                        return typeof a === "number" && Number.isInteger(a) ? BigInt(a) : a;
+                    });
+                    try {
+                        return x[name](...conv);
+                    } finally {
+                        for (const h of held) x.siq_release(h);
+                        pageDrive();
+                    }
+                };
+            },
         });
         if (r.code === 0 && !r.trap) {
             try {

@@ -421,6 +421,7 @@ iOS (needs 5.3): `UIApplicationMain` with a delegate class made before the call;
 Needs 5.5's host. Imports: a canvas (`getContext("2d")`, `putImageData`; later WebGL2 calls), `requestAnimationFrame`, pointer, wheel, key, `compositionstart`/`update`/`end` and `beforeinput` events, `ResizeObserver` with `devicePixelContentBoxSize`, `matchMedia("(prefers-color-scheme: dark)")`, `env(safe-area-inset-*)` read from a probe element, the asynchronous clipboard, `history`, `fetch` behind `std.http`, `localStorage` behind `ui.persist`.
 - Input: a `<textarea>` kept under the caret takes focus when an input is focused, so that the browser's input methods, mobile keyboards and autofill work; `EditContext` is the better API but is in Chromium only [55].
 - Accessibility: §7. Always on, unlike Flutter's [16].
+- Tests in a real browser (5.5e6): `compiler/tests/cdp.mjs` drives a headless Chromium-family browser through the debugging protocol (real clicks and keys, the accessibility tree, screenshots, waiting for a condition instead of a slow answer); the page and the module call each other through `window.siq.call` and `window.siqImports`, and `std.web_http` is `std.http` over `fetch` for a task.
 - Left out with D4: selection of text outside inputs, find-in-page, indexing, the browser's translation.
 
 ### 8.7 Linux

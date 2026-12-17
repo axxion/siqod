@@ -199,6 +199,15 @@ fn each_function_of_requests_the_dom_watches_sockets_streams_forms_and_uploads_w
 }
 
 #[test]
+fn handles_streams_mutations_bytes_and_http_calls_work_on_the_page_for_tests() {
+    // `tests/web_fake/page5.sq` (5.5f5, 5.5e5): element handles given back (the count falls, 2,000 made and released leave none), a body streamed in pieces and cut, a time limit and a
+    // failure, `MutationObserver` records that come after the code that made them, `std.web_http` over the page's `fetch`, and the waits of `std.web_task` for them; the interpreter and the
+    // executable alike. The handler slots are back at where they were.
+    let got = drive("page5", None);
+    assert_eq!(got, read("compiler/tests/web_fake/page5.expected"), "page5 output");
+}
+
+#[test]
 fn pointers_wheel_keys_composition_and_clipboard_carry_their_fields_on_the_page_for_tests() {
     let got = drive("pointer", Some(("pointer.sq", "!web")));
     // The lines `pointers_wheel_keys_composition_and_clipboard_events_carry_their_fields` expects of the browser.

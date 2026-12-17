@@ -64,3 +64,18 @@ pg.event_sources()  source_url(i)  source_closed(i)  sse_send(i, kind, data, id)
 ```
 
 Time passes only in `advance`, `frame`, `settle` and the events the test sends: a request answers after the latency (0 at first: at the next event), a socket opens and an event stream connects after it, an upload reports `n` steps 10 ms apart and then answers. A timeout and an abort cut a request as in a browser. `intersect` reports only a change (a watch starts out of view). Sockets and streams are scripted by index, in the order the program opened them.
+
+## Handles, streamed bodies, mutations, `std.http` on a page, exports
+
+```
+el.release()      web.handle_count() -> Int      (window.siq.handles() in the page)
+let st = web.fetch_stream(req, |piece: Bytes| .., |r| ..)     st.abort()       req.binary() -> r.bytes()
+let w = web.observe_mutations(el, |m| ..)    web.observe_mutations_with(el, attributes, children, text, subtree, f)    w.stop()
+m: m.kind ("attributes", "childList", "characterData")  m.name  m.value  m.added  m.removed      web.event_target() is the element that changed
+web_task.send_with(req) -> Reply     web_task.stream(req) -> Stream: s.next() -> Opt[Bytes], s.reply(), s.abort()     web_task.next_mutation(el) -> Mutation
+web_http.get(url)  post(url, body)  send(method, url, headers, body)  get_within(url, ms)  post_within  send_within     -> Res[http.Response, http.Err] !web !async
+```
+
+The page keeps the element of every handle the program holds, so a loop that makes or finds elements for ever must `release` them (a released handle, and every copy of it, is inert: the calls on it do nothing; a later `query` of the same element is a new handle). Nothing frees a handle by itself (a handle is a plain value that closures copy). Records of a mutation arrive after the code that made them returned, in order; the element is `web.event_target()` (a handle to release). `web_http` has the answers of `std.http` over `fetch` (for the body of a task): the address may be relative, a failure of the network, a refused name and a missing CORS permission are all `Net(Unreachable)` (the browser says no more), a time limit is `Net(Timeout)`, a request body must be UTF-8 (else `Err.Bad`), the headers of the answer are in lower case, and `std.http` itself (`!net`) stays refused on a page. A task that is cancelled while it waits (`Handle.cancel`, `task.with_deadline`) never sees the answer, but the request is not aborted (`defer` does not run on a cancel): give it its own limit with `_within`. `time.sleep` blocks the page (a program with `env` imports runs on its thread): wait with `web_task.wait`.
+
+The page can call the module's `@export(host)` functions: `siq.exports.NAME` (numbers are `BigInt`) or `siq.call("NAME", 21, "text")` (a number becomes an `Int`, a text an object of the module that is released after the call, and the scheduler runs what the call started); the module calls the page through `window.siqImports = { env: { name(n) { .. } } }` set before the host script (`extern "host" { fn name(n: Int) -> Int }`). Both ways run on the same instance, and an export that uses `std.web` needs `!web` as any function.

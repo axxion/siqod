@@ -104,6 +104,7 @@ puts:Int
 cw:Float
 ch:Float
 files:List[Int]
+hd:Bool
 }
 struct Lis{
 target:Int
@@ -163,10 +164,16 @@ pub struct Answer{
 pub status:Int
 pub body:Str
 pub headers:List[(Str,Str)]
+/// The pieces a streamed request (`web.fetch_stream`) is given one by one, 1 ms of the page's time apart; none: the body is the one piece.
+pub chunks:List[Str]
 }
 /// An answer with the status and the text, no headers.
 pub fn reply(status:Int,body:Str)->web_fake.Answer{
-web_fake.Answer{status:status,body:body,headers:[]}
+web_fake.Answer{status:status,body:body,headers:[],chunks:[]}
+}
+/// An answer made of pieces: the status and the pieces of its body (what `web.fetch_stream` hands over one by one; a plain request gets them joined).
+pub fn stream(status:Int,pieces:List[Str])->web_fake.Answer{
+web_fake.Answer{status:status,body:pieces.join(""),headers:[],chunks:pieces}
 }
 impl web_fake.Answer{
 /// The answer with a header.
@@ -212,6 +219,7 @@ el:Int
 handler:Int
 live:Bool
 visible:Bool
+flags:Int
 }
 struct Pad{
 connected:Bool
@@ -274,7 +282,7 @@ e
 }
 }
 fn new_node(tag:Str)->web_fake.Node{
-web_fake.Node{tag:tag,parent:0,kids:[],attrs:[],props:[],styles:[],text:"",w:0,h:0,px:Buf.new(0),puts:0,cw:0.0,ch:0.0,files:[]}
+web_fake.Node{tag:tag,parent:0,kids:[],attrs:[],props:[],styles:[],text:"",w:0,h:0,px:Buf.new(0),puts:0,cw:0.0,ch:0.0,files:[],hd:false}
 }
 fn pair_get(xs:List[(Str,Str)],k:Str)->Opt[Str]{
 for p in xs{
@@ -510,6 +518,33 @@ ks.push(k)
 self.els[p].kids=ks
 }
 self.els[id].parent=0
+}
+// A change the page makes to the document, for the observers of mutations (`web.observe_mutations`): each record comes after the code that made it, like a microtask.
+fn mutated(mut self,kind:Str,target:Int,name:Str,added:Int,removed:Int){
+if kind=="childList" and added==0 and removed==0{
+return
+}
+let want=if kind=="attributes"{1}else if kind=="childList"{2}else{4}
+for o in self.ios{
+if not o.live or o.flags==0 or(o.flags/want)%2==0{
+continue
+}
+var inside=o.el==target
+if not inside and(o.flags/8)%2==1{
+var p=target
+while p>0{
+if p==o.el{
+inside=true
+}
+p=self.els[p].parent
+}
+}
+if inside{
+var e=web_fake.event("mutation").text("kind",kind).text("name",name).text("value",if name==""{""}else{self.attr_of(target,name).unwrap_or("")}).num("added",added.to[Float]()).num("removed",removed.to[Float]())
+e.origin=target
+self.soon(o.handler,e,0)
+}
+}
 }
 fn detach_all(mut self,id:Int){
 for k in self.els[id].kids{
@@ -830,9 +865,18 @@ let g=rt.g
 return g(r)
 }
 }
-web_fake.Answer{status:0,body:"no answer scripted for {r.method} {r.url}",headers:[]}
+web_fake.Answer{status:0,body:"no answer scripted for {r.method} {r.url}",headers:[],chunks:[]}
 }
+// The handles the program holds: a node is handed out by `body`, `query`, `create` and the calls that find elements, and given back by `release`.
 fn exec(mut self,op:Int,i:List[Int],s:List[Str])->(Int,Str){
+let r=self.exec_raw(op,i,s)
+let hands=op==web_fake.BODY or op==web_fake.QUERY or op==web_fake.CREATE or op==104 or op==105 or op==106 or op==110 or op==134
+if hands and r.0>0 and r.0<self.els.len(){
+self.els[r.0].hd=true
+}
+r
+}
+fn exec_raw(mut self,op:Int,i:List[Int],s:List[Str])->(Int,Str){
 if op>=100{
 return self.exec_x(op,i,s)
 }
@@ -849,7 +893,9 @@ return(if found.is_empty(){0}else{found[0]},"")
 return(self.new_el(s[0]),"")
 }else if op==web_fake.SET_TEXT{
 if self.ok(i[0]){
+let removed=self.els[i[0]].kids.len()+(if self.els[i[0]].text!=""{1}else{0})
 self.set_text(i[0],s[0])
+self.mutated("childList",i[0],"",if s[0]==""{0}else{1},removed)
 }
 }else if op==web_fake.TEXT{
 return web_fake.txt(self.text_of(i[0]))
@@ -859,6 +905,7 @@ if name=="style"{
 self.els[i[0]].styles=[]
 }
 self.els[i[0]].attrs=web_fake.pair_put(self.els[i[0]].attrs,name,s[1])
+self.mutated("attributes",i[0],name,0,0)
 }else if op==web_fake.ATTR{
 match self.attr_of(i[0],s[0].lower()){
 some(v)=>{
@@ -893,15 +940,26 @@ none=>{}
 }
 }else if op==web_fake.APPEND{
 if i[0]!=i[1]{
+let old=self.els[i[1]].parent
 self.detach(i[1])
+if old>0{
+self.mutated("childList",old,"",0,1)
+}
 self.els[i[1]].parent=i[0]
 self.els[i[0]].kids.push(i[1])
+self.mutated("childList",i[0],"",1,0)
 }
 }else if op==web_fake.REMOVE{
+let old=self.els[i[0]].parent
 self.detach(i[0])
+if old>0{
+self.mutated("childList",old,"",0,1)
+}
 }else if op==web_fake.CLEAR{
+let removed=self.els[i[0]].kids.len()+(if self.els[i[0]].text!=""{1}else{0})
 self.detach_all(i[0])
 self.els[i[0]].text=""
+self.mutated("childList",i[0],"",0,removed)
 }else if op==web_fake.FOCUS{
 self.active=i[0]
 }else if op==web_fake.ON{
@@ -1259,6 +1317,16 @@ out
 }
 // ---- The functions of `web_x` (numbers 100 and up: requests with headers, the DOM in more detail, observers, sockets, forms, files and uploads).
 // A reply as the page's event: the status, the text, the headers (one `name: value` to a line) and why a request did not end with an answer.
+// A reply that keeps its body as bytes (`Request.binary`): the body is empty and `event_bytes` has the text's bytes.
+fn reply_bin(e:web_fake.Ev,bin:Bool)->web_fake.Ev{
+if not bin{
+return e
+}
+var r=e
+r.strs["hex"]=Bytes.of(e.strs.get("body").unwrap_or("").bytes()).hex()
+r.strs["body"]=""
+r
+}
 fn reply_event(status:Int,body:Str,headers:List[(Str,Str)],reason:Str)->web_fake.Ev{
 var e=web_fake.event("reply")
 e.nums["status"]=status.to[Float]()
@@ -1417,7 +1485,7 @@ self.soon_req(done,web_fake.reply_event(0,"timeout",[],"timeout"),r.timeout*1000
 }else if a.status==0{
 self.soon_req(done,web_fake.reply_event(0,a.body,[],"network"),when,rid)
 }else{
-self.soon_req(done,web_fake.reply_event(a.status,a.body,a.headers,""),when,rid)
+self.soon_req(done,web_fake.reply_bin(web_fake.reply_event(a.status,a.body,a.headers,""),not upload and i[2]==1),when,rid)
 }
 return(rid,"")
 }else if op==2{
@@ -1480,7 +1548,7 @@ return(if e.origin>0{e.origin}else{0},"")
 none=>{}
 }
 }else if op==11{
-self.ios.push(web_fake.FObs{el:i[0],handler:i[1],live:true,visible:false})
+self.ios.push(web_fake.FObs{el:i[0],handler:i[1],live:true,visible:false,flags:0})
 var e=web_fake.event("intersect")
 e.nums["visible"]=0.0
 e.nums["ratio"]=0.0
@@ -1611,6 +1679,63 @@ return web_fake.txt(self.files[i[0]].mime)
 var e=web_fake.event("file")
 e.strs["hex"]=self.files[i[0]].data.hex()
 self.soon(i[1],e,0)
+}else if op==40{
+if self.ok(i[0])and self.els[i[0]].hd{
+self.els[i[0]].hd=false
+return(1,"")
+}
+return(0,"")
+}else if op==41{
+var n=0
+for e in self.els{
+if e.hd{
+n+=1
+}
+}
+return(n,"")
+}else if op==44{
+self.ios.push(web_fake.FObs{el:i[0],handler:i[1],live:true,visible:false,flags:i[2]})
+return(self.ios.len(),"")
+}else if op==43{
+var r=web_fake.parse_meta(s[0])
+r.upload=false
+r.timeout=i[1]
+r.body=if r.method=="GET" or r.method=="HEAD"{""}else{s[1]}
+r.form=self.form_view(0)
+self.reqs.push(r)
+self.requests.push((r.method,r.url,r.body))
+let rid=self.reqs.len()
+let done=i[2]
+self.req_done.push(done)
+let a=self.route_full(r)
+let lat=self.latency*1000
+if a.status==0{
+self.soon_req(done,web_fake.reply_event(0,a.body,[],"network"),lat,rid)
+}else{
+var head=web_fake.reply_event(a.status,"",a.headers,"")
+head.kind="head"
+self.soon_req(i[0],head,lat,rid)
+var pieces=a.chunks
+if pieces.is_empty()and a.body!=""{
+pieces=[a.body]
+}
+var at=lat
+var cut=false
+for p in pieces{
+at+=1000
+if r.timeout>0 and at>r.timeout*1000{
+cut=true
+break
+}
+self.soon_req(i[0],web_fake.event("chunk").num("status",a.status.to[Float]()).text("hex",Bytes.of(p.bytes()).hex()),at,rid)
+}
+if cut{
+self.soon_req(done,web_fake.reply_event(0,"timeout",[],"timeout"),r.timeout*1000,rid)
+}else{
+self.soon_req(done,web_fake.reply_event(a.status,"",a.headers,""),at+1000,rid)
+}
+}
+return(rid,"")
 }else if op==37{
 match self.cur{
 some(e)=>{
@@ -2048,7 +2173,7 @@ self.answer_with(url,|_m,_b|web.Response{status:status,body:body})
 pub fn answer_with(self,url:Str,f:|Str,Str|->web.Response){
 self.answer_request(url,|r|{
 let x=f(r.method,r.body)
-web_fake.Answer{status:x.status,body:x.body,headers:[]}
+web_fake.Answer{status:x.status,body:x.body,headers:[],chunks:[]}
 })
 }
 /// An answer with headers (`web_fake.reply(200, "{}").header("Content-Type", "application/json")`), for `web.fetch_with` and `web.upload_with` (`web.fetch` ignores the headers).

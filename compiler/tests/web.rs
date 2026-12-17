@@ -1401,3 +1401,159 @@ fn copy(from: &Path, to: &Path) {
         }
     }
 }
+
+fn node_present() -> bool {
+    Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success())
+}
+
+/// The page of `tests/web/app5.sq` driven through the debugging protocol (5.5e6, `tests/cdp.mjs`): the page says when it is done, so no slow answer lets its time pass; a real click
+/// and real keys reach the module's handlers; the accessibility tree and a screenshot are read; element handles given back, `@export(host)` functions the page calls and that
+/// call the page, `MutationObserver` records, a streamed body and `std.http` over `fetch` (GET, POST with headers, 404, a refused connection, a request without CORS permission, a time
+/// limit, bytes) run against a real server written in node. Needs a Chromium-family browser and node.
+#[test]
+fn the_app_page_runs_through_the_debugging_protocol() {
+    let Some(browser) = browser() else {
+        eprintln!("skipped: no Chromium-family browser (SIQOD_BROWSER=path)");
+        return;
+    };
+    if !node_present() {
+        eprintln!("skipped: no node on the path");
+        return;
+    }
+    let site = common::scratch("web-app5");
+    let dir = common::program("app5.sq", &example("app5.sq"));
+    let built = build_page(&dir, "app5.sq", &site, "app5", &[]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cdp_app5.mjs");
+    let mut cmd = Command::new("node");
+    cmd.arg("--no-warnings").arg(script).arg(&browser).arg(&site);
+    let out = common::run_limited(cmd, 240);
+    assert_eq!(out.status, 0, "{}{}", out.stdout, out.stderr);
+    for line in [
+        // 100,000 elements made and given back: no handle is left (`web.handle_count()` and the host's own count).
+        "handles=live 0",
+        "live_handles_small=true",
+        // The pieces arrive one by one (100 ms apart on the server) and the answer ends with its status.
+        "stream=a|b|c spread true ended 200",
+        "http=get 200 [\"tea\"] application/json",
+        "http=post 201 {\"added\":\"milk\",\"count\":2} t1",
+        "http=missing 404",
+        "http=closed Net(Unreachable)",
+        // A request to another origin that gives no permission fails as any network error does: the browser tells the page no more.
+        "http=cors Net(Unreachable)",
+        "http=hang Net(Timeout)",
+        "http=png 11 137 71",
+        // The page calls an export, and the module calls the page's own function.
+        "export=42 double 21 notes [21]",
+        "exports_listed=true",
+        "clicks=2",
+        "typed=typed hi!",
+        "mutations=attributes data-a=1 +0 -0;childList = +1 -0;childList = +0 -1;childList = +1 -0",
+        "ax_button=true",
+        "ax_textbox=true",
+        "screenshot_bytes_over_2000=true",
+        "status=exited",
+        "console_errors=[]",
+    ] {
+        assert!(out.stdout.lines().any(|l| l == line), "missing {line:?} in\n{}", out.stdout);
+    }
+    let _ = std::fs::remove_dir_all(&site);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The names a module imports from `env`, read from its import section (the page's functions it can call).
+fn env_imports(wasm: &[u8]) -> Vec<String> {
+    let names = [
+        "web_x", "web_xb", "web_fetch", "web_storage_get", "web_storage_set", "web_clipboard", "web_push_state", "web_query", "web_set_text", "web_create", "web_canvas_new", "web_timeout",
+        "audio_attach",
+    ];
+    names.iter().filter(|n| wasm.windows(n.len() + 1).any(|w| w[0] as usize == n.len() && &w[1..] == n.as_bytes())).map(|n| n.to_string()).collect()
+}
+
+/// A module has the authority of the effects its source declares and no more (5.5, item 4): the host's functions it imports are the ones its code calls, so a page that only
+/// reads and writes the DOM cannot reach `fetch`, storage, history or the clipboard (they are not in its import table), and the numbered host function that carries requests,
+/// sockets and observers (`web_x`) is imported only by a program that calls one of them. A call of a page function needs `!web`.
+#[test]
+fn a_module_imports_only_the_page_functions_its_code_calls() {
+    let site = common::scratch("web-authority");
+    let dom = "use std.web\nfn main() {\n    let b = web.query(\"#app\").unwrap()\n    b.set_text(\"hi\")\n}\n";
+    let dir = common::program("dom_only.sq", dom);
+    let built = build_page(&dir, "dom_only.sq", &site, "dom_only", &[]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    let got = env_imports(&std::fs::read(site.join("dom_only.wasm")).unwrap());
+    assert_eq!(got, ["web_query", "web_set_text"], "a page that only reads and writes the DOM imports only those");
+    // A request adds the number-addressed functions `web_x` and `web_xb` and nothing of storage, history or the clipboard.
+    let net = "use std.web\nfn main() {\n    let _a = web.fetch_with(web.request(\"GET\", \"/x\"), |_r| {})\n}\n";
+    let dir2 = common::program("fetch_only.sq", net);
+    let built = build_page(&dir2, "fetch_only.sq", &site, "fetch_only", &[]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    let got = env_imports(&std::fs::read(site.join("fetch_only.wasm")).unwrap());
+    assert_eq!(got, ["web_x", "web_xb"], "a request is the two numbered functions (`web_xb` reads the bytes of an answer) and nothing of storage, history or the clipboard");
+    // A ceiling is held to: `siq run --ceiling` refuses the program before anything runs, a page that reaches `fetch` through `std.web_http` performs `!web` (not `!net`: the
+    // sockets of `std.http` stay refused on a page), and a ceiling of `net` alone does not let it through.
+    let http_src = "use std.web\nuse std.web_http\nfn main() {\n    let _r = web_http.get(\"/x\")\n}\n";
+    let dir3 = common::program("http_page.sq", http_src);
+    for (file, dirx) in [("dom_only.sq", &dir), ("http_page.sq", &dir3)] {
+        for ceiling in ["stdio", "net", "fs"] {
+            let o = common::siq_in(dirx, &["run", file, "--ceiling", ceiling]);
+            assert_eq!(o.status, 2, "{file} under {ceiling}: {}{}", o.stdout, o.stderr);
+            assert!(format!("{}{}", o.stdout, o.stderr).contains("refused (effects)") && format!("{}{}", o.stdout, o.stderr).contains("`!web`"), "{file} under {ceiling}: {}{}", o.stdout, o.stderr);
+        }
+        let o = common::siq_in(dirx, &["run", file, "--ceiling", "web"]);
+        assert!(!format!("{}{}", o.stdout, o.stderr).contains("refused (effects)"), "{file} under web: {}{}", o.stdout, o.stderr);
+    }
+    for d in [&site, &dir, &dir2, &dir3] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// `examples/todo_web`: a to-do page and the server it talks to, one package. The page is built for the browser and the server for this machine (both with the compiler under
+/// test), the server is started on a free port, and a real browser adds, toggles and removes items with real keys and clicks, reloads and finds the list (it lives on the
+/// server), and reads the controls by name from the accessibility tree. Needs a Chromium-family browser and node.
+#[test]
+fn the_todo_example_works_in_a_browser_with_its_own_server() {
+    let Some(browser) = browser() else {
+        eprintln!("skipped: no Chromium-family browser (SIQOD_BROWSER=path)");
+        return;
+    };
+    if !node_present() {
+        eprintln!("skipped: no node on the path");
+        return;
+    }
+    let pkg = common::scratch("web-todo-pkg");
+    copy(&common::root().join("examples/todo_web"), &pkg);
+    let dist = common::scratch("web-todo-dist");
+    let page = build_page(&pkg, "src/main.sq", &dist, "todo", &[]);
+    assert_eq!(page.status, 0, "{}", page.stderr);
+    let exe = dist.join(if cfg!(windows) { "server.exe" } else { "server" });
+    let server = common::siq_in(&pkg, &["build", "src/server.sq", "-o", exe.to_str().unwrap()]);
+    assert_eq!(server.status, 0, "{}{}", server.stdout, server.stderr);
+    let tested = common::siq_in(&pkg, &["test", "src/model.sq"]);
+    assert_eq!(tested.status, 0, "{}{}", tested.stdout, tested.stderr);
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cdp_todo.mjs");
+    let mut cmd = Command::new("node");
+    cmd.arg("--no-warnings").arg(script).arg(&browser).arg(&exe).arg(&dist);
+    let out = common::run_limited(cmd, 240);
+    assert_eq!(out.status, 0, "{}{}", out.stdout, out.stderr);
+    for line in [
+        "start=0 items",
+        "added=open:milk,open:tea,open:eggs",
+        "status=3 items",
+        "input_cleared=true",
+        "toggled=open:milk,done:tea,open:eggs",
+        "removed=done:tea,open:eggs",
+        "add_button=done:tea,open:eggs,open:bread",
+        "reloaded=done:tea,open:eggs,open:bread",
+        "ax_textbox=true",
+        "ax_add=true",
+        "ax_remove=true",
+        "ax_status=true",
+        "screenshot_bytes_over_2000=true",
+        "handles_small=true",
+        "console_errors=[]",
+    ] {
+        assert!(out.stdout.lines().any(|l| l == line), "missing {line:?} in\n{}", out.stdout);
+    }
+    let _ = std::fs::remove_dir_all(&pkg);
+    let _ = std::fs::remove_dir_all(&dist);
+}

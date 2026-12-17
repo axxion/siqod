@@ -1175,12 +1175,19 @@ priv cache_mode:Str
 priv redirect_mode:Str
 priv ms:Int
 priv form_id:Int
+priv bin:Int
 }
 /// A request with the method (`"GET"`, `"POST"`, `"PATCH"`, `"DELETE"`) and the address, no headers, no body.
 pub fn request(method:Str,url:Str)->web.Request{
-web.Request{method:method.upper(),url:url,payload:"",hdrs:[],creds:"",cache_mode:"",redirect_mode:"",ms:0,form_id:0}
+web.Request{method:method.upper(),url:url,payload:"",hdrs:[],creds:"",cache_mode:"",redirect_mode:"",ms:0,form_id:0,bin:0}
 }
 impl web.Request{
+/// The request whose answer keeps its body as bytes (`Reply.bytes()`; `body` is then empty): for what is not text (an image, a file).
+pub fn binary(self)->web.Request{
+var r=self
+r.bin=1
+r
+}
 /// The request with the header (`"X-CSRF-Token"`): a header of the same name given before is replaced.
 pub fn header(self,name:Str,value:Str)->web.Request{
 var r=self
@@ -1251,8 +1258,13 @@ pub ok:Bool
 pub body:Str
 pub reason:Str
 priv hdrs:List[(Str,Str)]
+priv raw:Bytes
 }
 impl web.Reply{
+/// The body as bytes: what `binary()` kept, else the text of `body` as UTF-8.
+pub fn bytes(self)->Bytes{
+if self.raw.len()>0{self.raw}else{self.body.to_bytes()}
+}
 /// A header of the answer (the name in any case), as far as the page may read it (`Content-Type`; another origin shows only what it lists in `Access-Control-Expose-Headers`).
 pub fn header(self,name:Str)->Opt[Str]{
 let want=name.lower()
@@ -1269,7 +1281,7 @@ self.hdrs
 }
 }
 // The answer the current event holds.
-fn reply_now()->web.Reply!web{
+fn reply_now(bin:Int)->web.Reply!web{
 var hs:List[(Str,Str)]=[]
 for line in web.event_str("headers").split("\n"){
 match line.find(": "){
@@ -1279,7 +1291,7 @@ hs.push((line.byte_slice(0,at).lower(),line.byte_slice(at+2,line.byte_len())))
 none=>{}
 }
 }
-web.Reply{status:web.h_event_int("status"),ok:web.h_event_int("ok")!=0,body:web.event_str("body"),reason:web.event_str("reason"),hdrs:hs}
+web.Reply{status:web.h_event_int("status"),ok:web.h_event_int("ok")!=0,body:web.event_str("body"),reason:web.event_str("reason"),hdrs:hs,raw:if bin==1{web.event_bytes()}else{Bytes.of([])}}
 }
 /// A request in flight: `abort()` ends it (its handler then runs once, with status 0 and reason `"aborted"`); after the answer it does nothing.
 pub struct Abort{
@@ -1293,9 +1305,9 @@ let _r=web.h_x(2,self.id,0,0,0,"","")
 /// Makes the request and runs `done` with its answer, once, whatever the answer is (also for a timeout, an abort and a network error). The handle cancels it.
 pub fn fetch_with[e](req:web.Request,done:|web.Reply|->()!web!e)->web.Abort!web!e{
 let id=web.register_once(||{
-done(web.reply_now())
+done(web.reply_now(req.bin))
 })
-web.Abort{id:web.h_x(1,id,req.ms,0,req.form_id,req.meta(),req.payload)}
+web.Abort{id:web.h_x(1,id,req.ms,req.bin,req.form_id,req.meta(),req.payload)}
 }
 /// A file the person chose in an `<input type="file">`: `read` brings its bytes.
 pub struct File{
@@ -1378,13 +1390,65 @@ on_progress(web.h_event_int("loaded"),web.h_event_int("total"))
 slot.set(p)
 let d=web.register_once(||{
 web.release(slot.get())
-done(web.reply_now())
+done(web.reply_now(0))
 })
 web.Abort{id:web.h_x(36,p,d,req.ms,data.id,req.meta(),"")}
 }
 /// `upload_with` of a `POST` to `url`.
 pub fn upload[e](url:Str,data:web.Form,on_progress:|Int,Int|->()!web!e,done:|web.Reply|->()!web!e)->web.Abort!web!e{
 web.upload_with(web.request("POST",url),data,on_progress,done)
+}
+/// Makes the request and gives `on_chunk` each piece of the answer's body as it arrives (`ReadableStream` of `fetch`), then runs `done` once with the answer
+/// (`status`, `ok`, the headers, no body; `reason` `"network"`, `"timeout"` or `"aborted"` and status 0 when it failed before or between pieces). A stream that
+/// ends is not an error: for an event stream or a long answer, the handle cancels it.
+pub fn fetch_stream[e](req:web.Request,on_chunk:|Bytes|->()!web!e,done:|web.Reply|->()!web!e)->web.Abort!web!e{
+let slot=Shared.new(-1)
+let c=web.register(||{
+if web.event_str("type")=="chunk"{
+on_chunk(web.event_bytes())
+}
+})
+slot.set(c)
+let d=web.register_once(||{
+web.release(slot.get())
+done(web.reply_now(0))
+})
+web.Abort{id:web.h_x(43,c,req.ms,d,0,req.meta(),req.payload)}
+}
+impl web.Element{
+/// Gives the element's handle back to the page (the page keeps the element of every handle the program holds, so a program that makes or finds elements for ever
+/// grows): every copy of the handle is then inert (a call on it does nothing, `text` is empty), and a later `query` of the same element is a new handle. The element
+/// stays in the page; `remove` it first to take it out. `web.handle_count()` says how many are alive.
+pub fn release(self)!web{
+let _r=web.h_x(40,self.id,0,0,0,"","")
+}
+}
+/// How many element handles the program holds (those of `body`, `query`, `create`, `children`, `event_target`... that were not given back with `release`).
+pub fn handle_count()->Int!web{
+web.h_x(41,0,0,0,0,"","")
+}
+/// What changed in the element a `MutationObserver` watches (`observe_mutations`): `kind` is `"attributes"`, `"childList"` or `"characterData"`; for an attribute, `name` and the new
+/// `value`; for a change of children, how many nodes were `added` and `removed`. The element that changed is `web.event_target()` (inside the handler; a handle to release).
+pub struct Mutation{
+pub kind:Str
+pub name:Str
+pub value:Str
+pub added:Int
+pub removed:Int
+}
+/// `observe_mutations_with` for attributes, children and text of the element and everything inside it.
+pub fn observe_mutations[e](el:web.Element,handler:|web.Mutation|->()!web!e)->web.Watch!web!e{
+web.observe_mutations_with(el,true,true,true,true,handler)
+}
+/// Runs `handler` for each change the page makes to the element (and, with `subtree`, to what is inside it) `MutationObserver`: the records come after the code that changed the
+/// page returned (a microtask), in order. `stop()` ends it.
+pub fn observe_mutations_with[e](el:web.Element,attributes:Bool,children:Bool,text:Bool,subtree:Bool,handler:|web.Mutation|->()!web!e)->web.Watch!web!e{
+let slot=web.register(||{
+handler(web.Mutation{kind:web.event_str("kind"),name:web.event_str("name"),value:web.event_str("value"),added:web.h_event_int("added"),removed:web.h_event_int("removed")})
+})
+let flags=(if attributes{1}else{0})+(if children{2}else{0})+(if text{4}else{0})+(if subtree{8}else{0})
+let id=web.h_x(44,el.id,slot,flags,0,"","")
+web.Watch{id:id,slot:slot,live:Shared.new(true)}
 }
 /// A watch on the visibility of an element: `stop()` ends it.
 pub struct Watch{
@@ -1524,4 +1588,8 @@ let _r=web.h_x(17,self.id,0,0,0,"","")
 web.release(self.slot)
 }
 }
+}
+/// An answer that did not come (status 0) with the reason (`"network"`, `"timeout"`, `"aborted"`), for libraries that wait for one and the channel closed.
+pub fn failed_reply(reason:Str)->web.Reply{
+web.Reply{status:0,ok:false,body:reason,reason:reason,hdrs:[],raw:Bytes.of([])}
 }
