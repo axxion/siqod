@@ -1,7 +1,7 @@
 //! The safety net for flat storage of plain-data structs in `List` (9.20, stage S1a). The layout of the elements of a
 //! `List[Struct]` (a heap object per element today, a row of the list tomorrow) is invisible to the language, so every
 //! program in `tests/flatlist/` prints the same on every back end and under every oracle, before and after any layout change:
-//! `sortmut.sq` (9.20 S2d: `sort_by_mut` moves the rows by the cycles of the permutation, in the list itself), `pairs.sq` (9.20 S2a: a loop over `zip` or `enumerate` reads the source lists and no list of pairs is built), `sink.sq` (9.20 S1e: an element read in one block and put into a list in another), `lcache.sq` (9.20 S1e: the allocator's cache of freed large blocks), `fuse.sq` and `trap_fuse*.sq` (9.20 S1c: row copies and struct fields into rows), `alias.sq` (value semantics under aliasing, copies out of the list, in-place field updates, swaps, growth, closures, narrow
+//! `pops.sq` and `trap_remove.sq` (9.20 S2e: the join of an `Opt` that a `match` takes apart is skipped, and a `pop` or `remove` of a flat list whose element is read by fields makes no object), `sortmut.sq` (9.20 S2d: `sort_by_mut` moves the rows by the cycles of the permutation, in the list itself), `pairs.sq` (9.20 S2a: a loop over `zip` or `enumerate` reads the source lists and no list of pairs is built), `sink.sq` (9.20 S1e: an element read in one block and put into a list in another), `lcache.sq` (9.20 S1e: the allocator's cache of freed large blocks), `fuse.sq` and `trap_fuse*.sq` (9.20 S1c: row copies and struct fields into rows), `alias.sq` (value semantics under aliasing, copies out of the list, in-place field updates, swaps, growth, closures, narrow
 //! fields, mutation while indexing), `order.sq` (push, pop, insert, remove, reverse, `sort_by` stability, slices, `+`, windows,
 //! chunks, filter, map, zip, `==`, Show, hash, nested lists, a large list), `floats.sq` (NaN and `-0.0` in `==`, hash and sorting,
 //! `F32` fields, closures that capture an element, `match` on an element) and two programs that trap in the middle of an update
@@ -19,7 +19,7 @@ fn lf(s: &str) -> String {
 }
 
 /// name, source, recorded output
-const PROGRAMS: [(&str, &str, &str); 14] = [
+const PROGRAMS: [(&str, &str, &str); 16] = [
     ("alias", include_str!("flatlist/alias.sq"), include_str!("flatlist/alias.out")),
     ("order", include_str!("flatlist/order.sq"), include_str!("flatlist/order.out")),
     ("floats", include_str!("flatlist/floats.sq"), include_str!("flatlist/floats.out")),
@@ -34,6 +34,8 @@ const PROGRAMS: [(&str, &str, &str); 14] = [
     ("sink", include_str!("flatlist/sink.sq"), include_str!("flatlist/sink.out")),
     ("pairs", include_str!("flatlist/pairs.sq"), include_str!("flatlist/pairs.out")),
     ("sortmut", include_str!("flatlist/sortmut.sq"), include_str!("flatlist/sortmut.out")),
+    ("pops", include_str!("flatlist/pops.sq"), include_str!("flatlist/pops.out")),
+    ("trap_remove", include_str!("flatlist/trap_remove.sq"), include_str!("flatlist/trap_remove.out")),
 ];
 
 /// What a run printed: stdout, then `trap: MESSAGE` when it ended with a trap.
@@ -109,6 +111,33 @@ fn a_list_of_pairs_that_only_a_loop_reads_is_not_built() {
     let (on, off) = (count("--opt=all"), count("--opt=all,nofuse"));
     // The five that stay: the pair list that is kept (`z`), `zip(..).enumerate()`, the three loops over a list that the program changes while the loop runs or later.
     assert_eq!((on, off), (5, 21), "calls left with the pass and without it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 9.20 S2e: a loop that pops a list until it is empty makes no `Opt` (`vsplit` and `thread_cond`), and with `--flat-lists` the row goes by `List.drop_at` with the fields read
+/// before it (no pair, no object); without the flag it stays a `List.remove`.
+#[test]
+fn a_pop_loop_makes_no_option_and_no_row_object() {
+    let src = "struct V {\n    a: Int\n    b: Int\n}\n\nfn main() {\n    var xs: List[V] = []\n    for i in 0..10 {\n        xs.push(V { a: i, b: i * 2 })\n    }\n    var h = 0\n    while true {\n        match xs.pop() {\n            some(v) => h += v.a + v.b\n            none => break\n        }\n    }\n    print(\"{h}\")\n}\n";
+    let dir = common::program("poploop.sq", src);
+    let dump = |flag: &str| {
+        let o = common::siq_in(&dir, &["sir", "poploop.sq", flag]);
+        assert_eq!(o.status, 0, "{flag}: {}{}", o.stdout, o.stderr);
+        o.stdout
+    };
+    // The function `main` of the dump (`List.pop` itself is in it too, as a function nobody calls inlined).
+    let main_of = |text: String| {
+        let at = text.find("fn main").expect("no main");
+        let end = text[at..].find("\n}\n").map_or(text.len(), |e| at + e);
+        text[at..end].to_string()
+    };
+    let boxed = main_of(dump("--opt=all"));
+    let flat = main_of(dump("--opt=all,flat"));
+    for (name, text) in [("boxed", &boxed), ("flat", &flat)] {
+        assert!(!text.contains("variant Opt") && !text.contains(" tag "), "{name}: an Opt is still made:\n{text}");
+    }
+    assert!(flat.contains("List.drop_at") && !flat.contains("List.remove"), "flat:\n{flat}");
+    assert!(boxed.contains("List.remove") && !boxed.contains("List.drop_at"), "boxed:\n{boxed}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

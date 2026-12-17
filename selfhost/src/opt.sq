@@ -733,11 +733,18 @@ changed=true
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"sroa")
 }
-if vsplit(mut f){
+if vsplit(mut f,cx){
 changed=true
 }
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"vsplit")
+}
+if thread_cond(mut f){
+changed=true
+limit=ROUNDS*2
+}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"thread_cond")
 }
 if list_sroa(mut f){
 changed=true
@@ -773,6 +780,12 @@ if not broken{
 broken=check_pass(mut found,chk,f,cx,"nested_sets")
 }
 if passes&FLAT!=0{
+if flat_pops(mut f,cx){
+changed=true
+}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"flat_pops")
+}
 if flatrows(mut f,cx){
 changed=true
 }
@@ -3503,6 +3516,123 @@ f.blocks[user_blk[m.0]].insts=out
 }
 not moves.is_empty()
 }
+// `--flat-lists` (9.20 S2e): `remove` of a flat list (`pop` of a list of structs, `clear`) makes a pair of the element, as an object, and the list; when the element is dropped or only read field by
+// field, it is read before the row goes (`index`, which `elemfld` makes field reads of) and the row goes by `List.drop_at`, which makes neither the pair nor the object. The read comes first, so the
+// trap of an index out of range is the same one; the list is read before it is given on (the optimizer works before the reference counts).
+fn flat_pops(mut f:sir.Func,cx:tyctx.Cx)->Bool{
+let uses=use_counts(f)
+var gets:Map[Int,List[(Int,Int)]]=Map.new()
+var field_uses:List[Int]=[]
+for _v in 0..f.values.len(){
+field_uses.push(0)
+}
+for b in 0..f.blocks.len(){
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(ITupleGet(x,i))=>{
+var cur:List[(Int,Int)]=[]
+match gets.get(x){
+some(c)=>cur=c
+none=>{}
+}
+cur.push((v,i))
+let _g=gets.insert(x,cur)
+}
+DInst(IField(x,_))=>field_uses[x]=field_uses[x]+1
+_=>{}
+}
+}
+}
+var changed=false
+for b in 0..f.blocks.len(){
+let insts=f.blocks[b].insts
+for k in 0..insts.len(){
+let v=insts[k]
+var xs=0
+var at=0
+match f.values[v].def{
+DInst(IBuiltin(name,args))=>{
+if name!="List.remove"or args.len()!=2{
+continue
+}
+xs=args[0]
+at=args[1]
+}
+_=>continue
+}
+match list_elem(f.ty(xs)){
+some(et)=>{
+if cx.flat_words(et)==0{
+continue
+}
+}
+none=>continue
+}
+var e=-1
+var l=-1
+var ok=true
+var seen=0
+match gets.get(v){
+some(g)=>{
+for x in g{
+seen+=1
+if x.1==0{
+e=x.0
+}else if x.1==1{
+l=x.0
+}
+}
+}
+none=>ok=false
+}
+if not ok or l<0 or seen!=uses[v]{
+continue
+}
+// The element: not used, or used by field reads only.
+if e>=0 and uses[e]!=field_uses[e]{
+continue
+}
+let eb=pos_block(f,e)
+let lb=pos_block(f,l)
+var keep:List[Int]=[]
+for w in f.blocks[b].insts{
+if w==v{
+if e>=0 and uses[e]>0{
+f.values[e].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("index",[xs,at]))
+keep.push(e)
+}
+f.values[l].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("List.drop_at",[xs,at]))
+keep.push(l)
+}else if w!=e and w!=l{
+keep.push(w)
+}
+}
+f.blocks[b].insts=keep
+if e>=0 and eb>=0 and eb!=b{
+f.blocks[eb].insts=f.blocks[eb].insts.filter(|w|w!=e)
+}
+if lb>=0 and lb!=b{
+f.blocks[lb].insts=f.blocks[lb].insts.filter(|w|w!=l)
+}
+changed=true
+// The instructions of the block moved: start again on it from the next round of the optimizer.
+break
+}
+}
+changed
+}
+// The block whose instructions hold `v` (-1: none).
+fn pos_block(f:sir.Func,v:Int)->Int{
+if v<0{
+return -1
+}
+for b in 0..f.blocks.len(){
+if f.blocks[b].insts.contains(v){
+return b
+}
+}
+-1
+}
 // `--flat-lists` (9.20 S1c): a whole element read of a flat list (`index`, `index_unchecked`) that `elemfld` could not turn into field reads
 // (its result goes somewhere as a whole) becomes the reads of its fields and a struct built from them. The optimizer then removes the struct
 // where it can (`sroa` follows a struct through a loop and a call that is inlined, `IField` of it is the field itself), and what is left is a
@@ -3840,6 +3970,55 @@ TStr=>some(sir.Const.KStr(""))
 _=>none
 }
 }
+// 9.20 S2e: can a placeholder of type `t` be made where a variant has no such field? A constant, a tuple or a struct of such, an empty list. The placeholder is
+// built on the edge of the variants that lack the field and dropped there at once (`pop`, `get`, `first` and `last` of a list of structs: `none` passes a struct of zeros for the
+// element that `some` carries), so a `match` on the result is two blocks and no object for the `Opt` any more.
+fn buildable(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
+if default_const(t).is_some(){
+return true
+}
+if depth>=3{
+return false
+}
+match t{
+TTuple(ts)=>ts.all(|x|buildable(cx,x,depth+1))
+TAdt(id,_)=>{
+match cx.adts[id].kind{
+StructKind(_)=>{
+let fs=agg_fields(cx,t)
+not fs.is_empty()and fs.all(|x|buildable(cx,x,depth+1))
+}
+EnumKind(_)=>false
+}
+}
+TBuiltin(b,a)=>b==types.BuiltinTy.List and a.len()==1
+_=>false
+}
+}
+// The value `buildable` promised, built at the end of block `b`.
+fn build_default(mut f:sir.Func,cx:tyctx.Cx,b:Int,t:types.Ty)->Int{
+match default_const(t){
+some(c)=>return f.push(b,sir.Inst.IConst(c),t)
+none=>{}
+}
+match t{
+TTuple(ts)=>{
+var xs:List[Int]=[]
+for x in ts{
+xs.push(build_default(mut f,cx,b,x))
+}
+f.push(b,sir.Inst.ITuple(xs),t)
+}
+TAdt(id,_)=>{
+var xs:List[Int]=[]
+for x in agg_fields(cx,t){
+xs.push(build_default(mut f,cx,b,x))
+}
+f.push(b,sir.Inst.IStruct(id,xs),t)
+}
+_=>f.push(b,sir.Inst.IBuiltin("list",[]),t)
+}
+}
 struct VSplit{
 b:Int
 i:Int
@@ -3854,7 +4033,7 @@ field_uses:List[(Int,Int,Int)]
 // A block parameter that holds an enum value built right before every jump to the block, and that is
 // only asked for its variant and the fields of variants (`match`), becomes a parameter for the variant
 // index and one for each field that is read. A variant without such a field passes a constant.
-fn vsplit(mut f:sir.Func)->Bool{
+fn vsplit(mut f:sir.Func,cx:tyctx.Cx)->Bool{
 let nv=f.values.len()
 let nb=f.blocks.len()
 var esc:List[Bool]=[]
@@ -3978,7 +4157,7 @@ if x.0==bt.0{
 if bt.1.len()<=x.1 or f.values[bt.1[x.1]].ty!=x.2{
 good=false
 }
-}else if default_const(x.2).is_none(){
+}else if not buildable(cx,x.2,0){
 good=false
 }
 }
@@ -4062,10 +4241,7 @@ args.push(qs[kk+n])
 }else if vj==x.0{
 args.push(xs[x.1])
 }else{
-match default_const(x.2){
-some(c)=>args.push(f.push(b,sir.Inst.IConst(c),x.2))
-none=>{}
-}
+args.push(build_default(mut f,cx,b,x.2))
 }
 }
 touched=true
@@ -4106,6 +4282,357 @@ strip[sp.b].push(sp.i)
 apply(mut f,rep)
 strip_params(mut f,strip)
 true
+}
+// ---------------------------------------------------------------------------------- thread_cond
+// The integer (or bool, char) that `v` is on the edge into block `b` that passes `args`: a parameter of `b` whose argument is a constant, or a constant of `b`.
+fn edge_const(f:sir.Func,b:Int,args:List[Int],v:Int)->Opt[Int]{
+var c=const_of(f,v)
+if c.is_none(){
+let ps=f.blocks[b].params
+for i in 0..ps.len(){
+if ps[i]==v and i<args.len(){
+c=const_of(f,args[i])
+}
+}
+}
+match c{
+some(KInt(n))=>some(n)
+some(KBool(x))=>some(if x{1}else{0})
+some(KChar(n))=>some(n)
+_=>none
+}
+}
+// 9.20 S2e: a block whose only work is a test of constants that its predecessors pass (the join of `if empty {none} else {some(x)}` after `vsplit`: a tag and a payload) is skipped by
+// the predecessors that pass them: the edge goes to the branch target that the test picks. The block has only pure instructions, its values are used only by itself and the two
+// targets, and each target that uses them has the block as its only predecessor; such a target gets a parameter for each value of the block it uses (the threaded edge passes the
+// argument it passed the block, a constant of the block is made again in the target). What was an object for the `Opt` that a `match` took apart is two blocks.
+fn thread_cond(mut f:sir.Func)->Bool{
+let nb=f.blocks.len()
+var count:List[Int]=[]
+for _b in 0..nb{
+count.push(0)
+}
+for b in 0..nb{
+match f.blocks[b].term{
+some(t)=>{
+for e in edges(t){
+count.set(e.0,count[e.0]+1)
+}
+}
+none=>{}
+}
+}
+var defs=def_blocks(f)
+var changed=false
+for b in 1..nb{
+if count[b]<2{
+continue
+}
+var t1=0
+var a1:List[Int]=[]
+var t2=0
+var a2:List[Int]=[]
+var cond=0
+match f.blocks[b].term{
+some(TBranch(c,x,ax,y,ay))=>{
+t1=x
+a1=ax
+t2=y
+a2=ay
+cond=c
+}
+_=>continue
+}
+if t1==b or t2==b or t1==t2 or f.blocks[b].params.is_empty(){
+continue
+}
+var pure=true
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(i)=>{
+if not is_pure(f,i){
+pure=false
+}
+}
+DParam(_,_)=>{}
+}
+}
+if not pure{
+continue
+}
+// The condition: a comparison of constants of the block, or a parameter.
+var known=false
+match f.values[cond].def{
+DInst(IBin(op,x,y))=>known=is_cmp(op)
+DParam(_,_)=>known=defs[cond]==b
+_=>{}
+}
+if not known{
+continue
+}
+// The values of the block and where they are used: in the blocks that only `t1` leads to, or only `t2` (a block that can be reached without either, or through both, makes the block stay as it is).
+var used1:List[Int]=[]
+var used2:List[Int]=[]
+var bad=false
+let all_reach=reach_without(f,nb)
+let r1=reach_without(f,t1)
+let r2=reach_without(f,t2)
+for blk in 0..nb{
+if blk==b or not all_reach[blk]{
+continue
+}
+var seen:List[Int]=[]
+for v in f.blocks[blk].insts{
+match f.values[v].def{
+DInst(i)=>{
+for u in sir.inst_uses(i){
+if defs[u]==b and not seen.contains(u){
+seen.push(u)
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+match f.blocks[blk].term{
+some(t)=>{
+for u in sir.term_uses(t){
+if defs[u]==b and not seen.contains(u){
+seen.push(u)
+}
+}
+}
+none=>{}
+}
+if seen.is_empty(){
+continue
+}
+let in1=not r1[blk]
+let in2=not r2[blk]
+if in1 and not in2 and count[t1]==1{
+for u in seen{
+if not used1.contains(u){
+used1.push(u)
+}
+}
+}else if in2 and not in1 and count[t2]==1{
+for u in seen{
+if not used2.contains(u){
+used2.push(u)
+}
+}
+}else{
+bad=true
+}
+}
+if bad{
+continue
+}
+// Every value of the block that a target uses or that the block passes on must be a parameter or a constant (made again there).
+for u in a1{
+if defs[u]==b{
+match f.values[u].def{
+DParam(_,_)=>{}
+DInst(IConst(_))=>{}
+_=>bad=true
+}
+}
+}
+for u in a2{
+if defs[u]==b{
+match f.values[u].def{
+DParam(_,_)=>{}
+DInst(IConst(_))=>{}
+_=>bad=true
+}
+}
+}
+var both=used1
+for u in used2{
+both.push(u)
+}
+for u in both{
+match f.values[u].def{
+DParam(_,_)=>{}
+DInst(IConst(_))=>{}
+_=>bad=true
+}
+}
+if bad{
+continue
+}
+// The predecessors whose edge into `b` the test decides.
+var jobs:List[(Int,Int,Bool)]=[]
+for p in 0..nb{
+if p==b{
+continue
+}
+match f.blocks[p].term{
+some(t)=>{
+var k=0
+for e in edges(t){
+if e.0==b{
+var verdict=-1
+match f.values[cond].def{
+DInst(IBin(op,x,y))=>{
+match edge_const(f,b,e.1,x){
+some(l)=>{
+match edge_const(f,b,e.1,y){
+some(r)=>verdict=if compare(op,cmp3(l,r)){1}else{0}
+none=>{}
+}
+}
+none=>{}
+}
+}
+_=>{
+match edge_const(f,b,e.1,cond){
+some(n)=>verdict=if n!=0{1}else{0}
+none=>{}
+}
+}
+}
+if verdict>=0{
+jobs.push((p,k,verdict==1))
+}
+}
+k+=1
+}
+}
+none=>{}
+}
+}
+if jobs.is_empty(){
+continue
+}
+// The parameters of the targets for the values of the block that they use: `b`'s edge passes the values themselves.
+var extra1:List[Int]=[]
+var extra2:List[Int]=[]
+for tt in 0..2{
+let tgt=if tt==0{t1}else{t2}
+let used=if tt==0{used1}else{used2}
+var rep=identity(f.values.len())
+var made:List[Int]=[]
+var pre:List[Int]=[]
+for u in used{
+match f.values[u].def{
+DInst(IConst(c))=>{
+let nv=f.values.len()
+f.values.push(sir.ValueData{ty:f.values[u].ty,def:sir.ValueDef.DInst(sir.Inst.IConst(c)),at:f.values[u].at})
+rep.set(u,nv)
+pre.push(nv)
+}
+_=>{
+let idx=f.blocks[tgt].params.len()
+let q=f.values.len()
+f.values.push(sir.ValueData{ty:f.values[u].ty,def:sir.ValueDef.DParam(tgt,idx),at:f.values[u].at})
+f.blocks[tgt].params.push(q)
+rep.set(u,q)
+made.push(u)
+}
+}
+}
+if not used.is_empty(){
+let away=reach_without(f,tgt)
+for blk in 0..nb{
+if blk==b or away[blk]or not all_reach[blk]{
+continue
+}
+for v in f.blocks[blk].insts{
+match f.values[v].def{
+DInst(i)=>f.values[v].def=sir.ValueDef.DInst(remap_inst(i,rep))
+DParam(_,_)=>{}
+}
+}
+match f.blocks[blk].term{
+some(t)=>f.blocks[blk].term=some(remap_term(t,rep))
+none=>{}
+}
+}
+var withpre:List[Int]=[]
+for v in pre{
+withpre.push(v)
+}
+for v in f.blocks[tgt].insts{
+withpre.push(v)
+}
+f.blocks[tgt].insts=withpre
+}
+if tt==0{
+extra1=made
+}else{
+extra2=made
+}
+}
+// The edge of `b` passes them.
+var bargs1=a1
+for u in extra1{
+bargs1.push(u)
+}
+var bargs2=a2
+for u in extra2{
+bargs2.push(u)
+}
+f.blocks[b].term=some(sir.Term.TBranch(cond,t1,bargs1,t2,bargs2))
+// The threaded edges.
+for j in jobs{
+let p=j.0
+match f.blocks[p].term{
+some(t)=>{
+var es=edges(t)
+let old=es[j.1].1
+let tgt=if j.2{t1}else{t2}
+let targs=if j.2{a1}else{a2}
+let extra=if j.2{extra1}else{extra2}
+var args:List[Int]=[]
+let ps=f.blocks[b].params
+var passed=targs
+for u in extra{
+passed.push(u)
+}
+for u in passed{
+var pos=-1
+for i in 0..ps.len(){
+if ps[i]==u{
+pos=i
+}
+}
+if pos>=0{
+args.push(old[pos])
+}else if defs[u]==b{
+// A constant of the block, made again in the predecessor.
+match f.values[u].def{
+DInst(IConst(c))=>args.push(f.push(p,sir.Inst.IConst(c),f.values[u].ty))
+_=>args.push(u)
+}
+}else{
+args.push(u)
+}
+}
+es.set(j.1,(tgt,args))
+f.blocks[p].term=some(with_edges(t,es))
+}
+none=>{}
+}
+}
+changed=true
+defs=def_blocks(f)
+// The counts changed: the edges of the threaded predecessors left `b`.
+for blk in 0..nb{
+count.set(blk,0)
+}
+for blk in 0..nb{
+match f.blocks[blk].term{
+some(t)=>{
+for e in edges(t){
+count.set(e.0,count[e.0]+1)
+}
+}
+none=>{}
+}
+}
+}
+changed
 }
 // ---------------------------------------------------------------------------------- inline
 // Calls between the functions of a program.
