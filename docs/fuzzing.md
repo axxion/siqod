@@ -207,6 +207,32 @@ The `fuzz_diff` suite (200 seeds, interpreter against native code, and the contr
 generator fault the swarm exposed was fixed: a bare `U64` literal above `Int` printed in `"{..}"` was an `Int` literal that does not
 fit (`show_stmt` now binds it to a typed `let` first).
 
+## EMI over the corpus, driven by the coverage tally (`emi_corpus.py`, 9.700)
+
+`--emi` of `run.py` puts dead-by-construction blocks into GENERATED programs and compares the program with its variant. `emi_corpus.py`
+is Orion (Le, Afshari, Su, 2015) on programs somebody wrote: each program of `compiler/tests/lib` (or of `--dir`, or the generator's
+`--gen FIRST COUNT`) runs once under `siq test --coverage --lcov` (the tally of 7.20; `main` is called by an added test block), the
+lcov file says which lines never ran and which way of a one-branch `if` was never taken, `siq parse` says where the statements and
+blocks are, and a variant deletes some of the statements that did not run, or the body of the arm that was not taken, or changes a
+literal, an operator or a comparison in them. The output cannot change. A variant is run by the compiler under test (`--under`, on its
+interpreter and natively, optimizer on, `--backends`) and must print what the original printed on the oracle (the interpreter without the
+optimizer); when it does not, the oracle runs the variant too, and a variant it prints something else for is `spurious` (the profile
+was not the whole run, or a deleted `let` left a name unbound; about 20 percent), not a finding. Same seed, same variants.
+
+What was run (Windows, loaded machine): of the 184 programs of `compiler/tests/lib`, 44 have something that did not run (400 sites:
+statements and untaken arms); 104 ran entirely (the tests are written for full coverage), 21 have no `main()`, 15 do not run alone.
+The control (`--control`: the 44 unchanged on interpreter with and without optimizer and native code) agrees on all 44, and 100 variants
+on the unchanged compiler gave 0 findings. Seeded wrong builds (`wrong_builds.py`, `--stop`, 300 variants, interpreter and native): found
+`m17` (a 3-way compare says less for equal) at variant 4, `m03` (`0 - x` rewritten to `x`) at variant 2, `m16` (`1 * x` to the wrong operand)
+at variant 176; not found in 150 to 300 variants (interpreter only, the programs that the mutant already breaks left out by `--control`):
+`m09`, `m10`, `m27`, `d01` to `d04` (the code that cleans up after a branch that never runs: jump threading through an empty block, folding
+of a branch with one target). Honest reading: these are the peephole mutants that the plain corpus also shows (the control was not run on them
+without `--control`, so the share that only a variant shows is not measured), and the audit's mutants of dead-code elimination and range analysis
+are NOT found: variants differ from the program only where it does not run, so a wrong rule can show only through what the optimizer concludes
+about the live code from the code around it, and with the interpreter as an oracle everything a program shows is also shown by the plain
+differential run. This differs from `--emi` of `run.py` in the programs (corpus, not generated), the choice of what to delete (the profile,
+not dead-by-construction blocks) and in mutating dead code.
+
 ## What is not covered yet
 
 See the Log entry of this item in `docs/tasks.md` for the numbers of the last run and the list of what the generator does not
