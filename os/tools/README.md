@@ -2,6 +2,20 @@
 
 Host and WSL build/test helper scripts for SiqodOS.
 
+## `phase6_test.sh` (Single-Command End-to-End Phase 6 Harness)
+Runs the full Phase 6 verification in WSL Ubuntu with one command:
+```sh
+bash os/tools/phase6_test.sh
+```
+Optional overrides: `SIQ=/path/to/siq`, `SIQ_QEMU_LOCK`, `SIQ_QEMU_LOCK_WAIT`, `SIQ_QEMU_TIMEOUT`, `SIQ_SKIP_ROOT_CHECK=1`.
+
+What it automates:
+1. Compiles all 9 Ring 3 ELF64 user programs (`os/user/*.sq`, `--target x86_64-none --base 0x8000400000`) and `os/kernel` (`--target uefi-x86_64`), and builds `disk.img` via `os/tools/mkdisk.sh`.
+2. Compiles `os/tools/tcp_echo_srv.sq` (`--target linux`), starts it in the background, and kills only its own PID on exit.
+3. Boots QEMU+OVMF (`flock`, `timeout`, `mktemp -d`, `\EFI\BOOT\BOOTX64.EFI`, `romfile=`, `-boot menu=off`, `-monitor stdio`).
+4. **Boot 1 (`qemu-exit: 49`):** Sends `echo merhaba`, `echo x > a.txt`, `ls`, `cat a.txt`, `run hello`, `ip`, `ping`, `dns`, `tcp`, `exit 24` via QEMU monitor `sendkey` and verifies every expected serial output line (`merhaba`, `WRITE_OK:a.txt`, `LS_OK:a.txt`, `CAT_OK:x`, `ELF64_DISK_EXEC_OK`, `IP_OK:10.0.2.15/24 gw=10.0.2.2`, `PING_ELF_OK`, `DNS_ELF_OK`, `TCP_ECHO_ELF_OK`, `PHASE6_BOOT1_PASS`).
+5. **Boot 2 (`qemu-exit: 51`, same `disk.img`):** Sends `ls`, `cat a.txt`, `exit 25` via `sendkey` and verifies reboot persistence (`LS_OK:a.txt`, `CAT_OK:x`, `PHASE6_BOOT2_PASS`).
+
 ## `mkdisk.sh`
 Builds a `256 KiB` VirtIO-blk raw disk image containing a `SQDIR001` ELF64 directory at Sector `32` and packed `--target x86_64-none` binaries starting at Sector `33` (leaving Sectors `0..31` clean for `cas_fs`):
 

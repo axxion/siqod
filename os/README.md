@@ -8,7 +8,7 @@ Phases 0–6 (kernel core, Ring 3 ELF64 userland, VFS/`cas_fs`, networking, and 
 - Phase 1 bare-metal UEFI x86-64 boot image under `boot/` (`siqodos_boot`, `--target uefi-x86_64`).
 - Phase 6 bare-metal Ring 3 microkernel under `kernel/` (`siqodos_kernel`, `--target uefi-x86_64`): `@naked` `IA32_LSTAR`, hardware `CR4.SMEP`/`CR4.SMAP`, SMP-4, 4-QoS tickless LAPIC scheduler, VirtIO-blk + `cas_fs`/VFS persistence across reboot, VirtIO-net (`ARP`/`ICMP`/`DHCP`/`DNS`/`TCP`), and PS/2 keyboard input.
 - Real compiled Ring 3 userland ELF64 programs (`--target x86_64-none --base 0x8000400000`) under `user/`: `init.sq`, `shell.sq`, `ls.sq`, `cat.sq`, `ping.sq`, `dns.sq`, `tcp_cli.sq`, `sec_bad.sq`, `hello_user.sq`.
-- Disk builder and pure-Siqod test tools under `tools/`: `mkdisk.sh`, `tcp_echo_srv.sq`, `run_qemu.sh`.
+- Disk builder, single-command Phase 6 QEMU harness, and pure-Siqod test tools under `tools/`: `phase6_test.sh`, `mkdisk.sh`, `tcp_echo_srv.sq`, `run_qemu.sh`.
 - Built-in local LLM runtime and AI-first intent shell remain deferred until the language and kernel core mature.
 
 ## Documentation

@@ -19,6 +19,11 @@ bash os/tools/mkdisk.sh disk.img \
   ping=ping.elf dns=dns.elf tcp=tcp_cli.elf sec_bad=sec_bad.elf hello=hello_user.elf
 ```
 
+Or run the complete single-command end-to-end Phase 6 harness (builds all 9 ELF64s, kernel EFI, disk image, pure-Siqod TCP echo server, and runs Boot 1 + Boot 2 interactive `sendkey` verification in QEMU+OVMF):
+```sh
+bash os/tools/phase6_test.sh
+```
+
 ## OVMF PXE/HTTP Boot Delay Workaround (`virtio-net-pci`)
 When `virtio-net-pci` is attached, OVMF's built-in `VirtioNetDxe` attempts PXEv4/PXEv6/HTTPv4/HTTPv6 boot (~150s+ delay) before falling back to the UEFI Shell. To boot immediately (~2s):
 1. Pass `romfile=` on the VirtIO-net device (`-device virtio-net-pci,netdev=n0,disable-modern=on,romfile=`) and `-boot menu=off`.

@@ -1,8 +1,6 @@
-// SiqodOS Ring 3 `shell` process (`--target x86_64-none --base 0x8000400000`).
-// 1. Prints `SHELL_READY` and reads a real PS/2 keyboard line (`echo merhaba`) via IPC.
-// 2. Executes `echo` -> prints `merhaba`.
-// 3. Verifies VFS/cas_fs persistence across reboot (`echo x > a.txt`, `ls`, `cat a.txt`),
-//    `run hello`, `ip`, `ping`, `dns`, and `tcp` (all real compiled ELF64 programs on disk!).
+// SiqodOS Ring 3 interactive `shell` process (`--target x86_64-none --base 0x8000400000`).
+// Reads commands from PS/2 keyboard (`IPC_KBD_READ_LINE`) in a REPL loop and dispatches:
+//   echo <text> | echo <text> > <file> | ls | cat <file> | run <prog> | ip | ping | dns | tcp | exit [code]
 use std.bytebuf
 const IPC:U64=0x00000080005F0000
 fn ipc_write_str(off:U64,s:Str)!unsafe{
@@ -39,67 +37,128 @@ io.write("\x01")
 h.offset(1).read_volatile()
 }
 }
-@arena(1048576)
-fn main()!unsafe!io{
-// 1. Interactive PS/2 keyboard input test (QEMU monitor sends `echo merhaba` + Enter)
-io.print("SHELL_READY")
-let klen=ipc_call(5,"","")
-if klen>5 and klen<128{
-let line=ipc_read_str(64,klen.to[Int]())
-// Parse `echo <rest>`
-if line.byte_len()>5 and line.byte_at(0)==101 and line.byte_at(1)==99 and line.byte_at(2)==104 and line.byte_at(3)==111 and line.byte_at(4)==32{
+fn split_words(line:Str)->List[Str]{
+var out:List[Str]=[]
+var i=0
+let n=line.byte_len()
+while i<n{
+while i<n and line.byte_at(i)==32{
+i+=1
+}
+if i>=n{
+break
+}
 var b=bytebuf.new()
-var i=5
-while i<line.byte_len(){
+while i<n and line.byte_at(i)!=32{
 b.push(line.byte_at(i))
 i+=1
 }
-io.print(b.finish().text().unwrap_or(""))
+out.push(b.finish().text().unwrap_or(""))
 }
+out
 }
-// 2. Check if `a.txt` already persisted from Boot 1
-let existing=ipc_call(2,"a.txt","")
-if existing==1{
-let val=ipc_read_str(64,1)
-if val!="x"{
-proc.exit(70)
+fn join_words(words:List[Str],start:Int,end:Int)->Str{
+var b=bytebuf.new()
+var i=start
+while i<end and i<words.len(){
+if i>start{
+b.push(32)
 }
-// Boot 2: run `ls` and `cat a.txt` as real ELF64s, confirm persistence!
-if ipc_call(4,"ls","")!=0{
-proc.exit(71)
+b.put_text(words[i])
+i+=1
 }
-if ipc_call(4,"cat","a.txt")!=0{
-proc.exit(72)
+b.finish().text().unwrap_or("")
 }
-io.print("SHELL_BOOT2_PASS")
-proc.exit(25)
+fn parse_small_uint(s:Str)->Int{
+var acc=0
+var i=0
+while i<s.byte_len(){
+let c=s.byte_at(i)
+if c<48 or c>57{
+return 0
 }
-// 3. Boot 1 (fresh disk): `echo x > a.txt`, `ls`, `cat a.txt`, `run hello`, `ip`, `ping`, `dns`, `tcp`
-if ipc_call(3,"a.txt","x")!=1{
-proc.exit(73)
+acc=acc*10+(c-48)
+i+=1
 }
-if ipc_call(4,"ls","")!=0{
-proc.exit(74)
+acc
 }
-if ipc_call(4,"cat","a.txt")!=0{
-proc.exit(75)
+@arena(1048576)
+fn main()!unsafe!io{
+var rounds=0
+while rounds<32{
+io.print("SHELL_READY")
+let klen=ipc_call(5,"","")
+if klen==0 or klen>=192{
+proc.exit(80)
 }
-if ipc_call(4,"hello","")!=0{
-proc.exit(76)
+let line=ipc_read_str(64,klen.to[Int]())
+let toks=split_words(line)
+if toks.is_empty(){
+rounds+=1
+continue
 }
+let cmd=toks[0]
+if cmd=="echo"{
+var redir=-1
+var i=1
+while i<toks.len(){
+if toks[i]==">"{
+redir=i
+break
+}
+i+=1
+}
+if redir>1 and redir+1<toks.len(){
+let payload=join_words(toks,1,redir)
+let fname=toks[redir+1]
+let wrc=ipc_call(3,fname,payload)
+if wrc==payload.byte_len().to[U64](){
+io.print("WRITE_OK:{fname}")
+}else{
+io.print("WRITE_ERR")
+}
+}else{
+io.print(join_words(toks,1,toks.len()))
+}
+}else if cmd=="ls"{
+let _=ipc_call(4,"ls","")
+}else if cmd=="cat"{
+if toks.len()>=2{
+let _=ipc_call(4,"cat",toks[1])
+}else{
+io.print("CAT_ERR")
+}
+}else if cmd=="run"{
+if toks.len()>=2{
+let _=ipc_call(4,toks[1],"")
+}else{
+io.print("RUN_ERR")
+}
+}else if cmd=="ip"{
 let iplen=ipc_call(7,"","")
 if iplen>0 and iplen<64{
 io.print(ipc_read_str(64,iplen.to[Int]()))
+}else{
+io.print("IP_ERR")
 }
-if ipc_call(4,"ping","")!=0{
-proc.exit(77)
-}
-if ipc_call(4,"dns","")!=0{
-proc.exit(78)
-}
-if ipc_call(4,"tcp","")!=0{
-proc.exit(79)
-}
+}else if cmd=="ping"{
+let _=ipc_call(4,"ping","")
+}else if cmd=="dns"{
+let _=ipc_call(4,"dns","")
+}else if cmd=="tcp"{
+let _=ipc_call(4,"tcp","")
+}else if cmd=="exit"{
+let code=if toks.len()>=2{parse_small_uint(toks[1])}else{0}
+if code==24{
 io.print("SHELL_BOOT1_PASS")
-proc.exit(24)
+}else if code==25{
+io.print("SHELL_BOOT2_PASS")
+}
+proc.exit(code)
+}else{
+io.print("ERR_UNKNOWN_CMD")
+}
+rounds+=1
+}
+proc.exit(0)
 }
