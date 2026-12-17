@@ -102,7 +102,7 @@ imports.push(("c",name))
 for im in n.imports{
 imports.push(im)
 }
-match macho.link(n.a.code,n.entry,n.a.relocs,n.data_size,imports,debug,n.debug,macho.ios(sim),seal,n.cstrings){
+match macho.link(n.a.code,n.entry,n.a.relocs,n.data_size,imports,debug,n.debug,macho.ios(sim),seal,n.cstrings,none){
 ok(bytes)=>ok((bytes,built.1))
 err(e)=>err([e])
 }
@@ -408,7 +408,7 @@ target
 }
 /// The extension of the executables of `target`.
 pub fn exe_extension(target:Int)->Str{
-extension(target)
+extension(target,false)
 }
 /// Runs `command` in the shell and gives its status as `system` does (the exit code on Windows, a wait status
 /// elsewhere: the code is in its second byte).
@@ -467,7 +467,8 @@ let ub=unchecked_bits(target,check_leaks,regs,passes0)?
 refuse_vec_mutants(passes0)?
 let lay=layout_seeds(target,passes0)?
 let contain=passes0&codegen.CONTAIN!=0
-let fe=flat_env(passes0-(passes0&(codegen.REGCHECK|codegen.TIMEPASSES|codegen.CONTAIN)))
+let lib=passes0&codegen.LIB!=0
+let fe=flat_env(passes0-(passes0&(codegen.REGCHECK|codegen.TIMEPASSES|codegen.CONTAIN|codegen.LIB)))
 var passes=fe.0
 var first=front.program_diag_timed(path,stddir,true,true,target_passes(target,passes),all,tm)
 if fe.1 and codegen.flat_target(target){
@@ -495,7 +496,12 @@ let p=checked.0
 let warnings=if checked.1.is_empty(){""}else{diag.render_human(checked.1,checked.2)}
 let m=match p.2{
 some(x)=>x
-none=>return err(["the program has no `fn main`"])
+none=>{
+if not lib{
+return err(["the program has no `fn main`"])
+}
+0
+}
 }
 var files:List[sir.SrcFile]=[]
 for part in checked.2.parts{
@@ -520,7 +526,9 @@ cx1.layout_stack=lay.1
 cx1.layout_heap=lay.2
 cx1.layout_fn=lay.3
 cx1.layout_hdr=lay.4
-cx1.contain=contain
+// A library contains the traps of its calls where the containment of 9.350 exists (x86-64 Windows and Linux); on macOS (translated code) a trap ends the host as it ends a program.
+cx1.contain=contain or (lib and(target==codegen.TARGET_WINDOWS or target==codegen.TARGET_LINUX))
+cx1.lib=lib
 let n=codegen.compile_native_timed(cx1,p.0,m,p.3,target,check_leaks,files,passes&opt.FLAT!=0 and codegen.flat_target(target),regs,tm)?
 if target==codegen.TARGET_MACOS or target==codegen.TARGET_IOS_APP{
 var imports:List[(Str,Str)]=[]
@@ -530,7 +538,8 @@ imports.push(("c",name))
 for im in n.imports{
 imports.push(im)
 }
-return match macho.link(n.a.code,n.entry,n.a.relocs,n.data_size,imports,debug,n.debug,macho.macos(),none,-1){
+let dylib=if lib{some(macho.Dylib{install:with_extension(pdb_name,"dylib"),exports:n.exports})}else{none}
+return match macho.link(n.a.code,n.entry,n.a.relocs,n.data_size,imports,debug,n.debug,macho.macos(),none,-1,dylib){
 ok(bytes)=>ok((bytes,warnings,[]))
 err(e)=>err([e])
 }
@@ -547,12 +556,12 @@ relocs.push(r)
 }
 }
 let named=if debug{pdb_name}else{""}
-return match pe.link(n.a.code,relocs,n.entry,g.0,n.data_size,named,n.debug){
+return match pe.link(n.a.code,relocs,n.entry,g.0,n.data_size,named,n.debug,if lib{with_extension(pdb_name,"dll")}else{""},n.exports){
 ok(exe)=>{
 var db:List[Int]=[]
 if debug{
 var sections:List[Int]=[]
-for k in pe.SECTIONS_AT..pe.SECTIONS_AT+pe.SECTIONS*40{
+for k in pe.SECTIONS_AT..pe.SECTIONS_AT+(if lib{pe.SECTIONS_DLL}else{pe.SECTIONS})*40{
 sections.push(exe[k])
 }
 db=pdb.msf(pdb.streams(n.debug,n.a.code.len(),sections,pe.guid(n.a.code)))
@@ -575,7 +584,9 @@ err(e)=>err([e])
 }
 }
 let arm=target==codegen.TARGET_LINUX_ARM64
-let linked=if target==codegen.TARGET_LINUX_RISCV64{
+let linked=if lib and target==codegen.TARGET_LINUX{
+elf.link_shared(n.a.code,n.entry,n.fini,n.a.relocs,n.data_size,n.imports,with_extension(pdb_name,"so"),n.exports,debug,n.debug)
+}else if target==codegen.TARGET_LINUX_RISCV64{
 elf.link_riscv(n.a.code,n.entry,n.a.relocs,n.data_size)
 }else if target==codegen.TARGET_FREESTANDING_RISCV64{
 elf.link_riscv_boot(n.a.code,n.entry,n.a.relocs,n.data_size)
@@ -587,7 +598,7 @@ elf.link_dynamic(n.a.code,n.entry,n.a.relocs,n.data_size,n.imports,arm)
 match linked{
 ok(bytes)=>{
 var image=bytes
-if debug{
+if debug and not lib{
 elf.add_debug_for(mut image,n.entry,n.a.code.len(),n.debug,arm,target==codegen.TARGET_LINUX_RISCV64)
 }
 ok((image,warnings,[]))
@@ -670,8 +681,23 @@ return none
 some(v.int())
 }
 // The file extension of an output for `target`.
-fn extension(target:Int)->Str{
-if target==codegen.TARGET_WINDOWS{".exe"}else if target==TARGET_WASM{".wasm"}else if target==codegen.TARGET_UEFI_X86_64{".efi"}else if target==codegen.TARGET_X86_64_NONE{".elf"}else{""}
+// The `lib` that Linux and macOS put before the name of a shared library (`libname.so`, `libname.dylib`); a DLL has none.
+fn lib_prefix(target:Int,lib:Bool)->Str{
+if lib and target!=codegen.TARGET_WINDOWS{"lib"}else{""}
+}
+// `prefix` put before the file name in `path` (after its last `/` or `\`).
+fn in_file_name(path:Str,prefix:Str)->Str{
+var at=0
+for k in 0..path.byte_len(){
+let c=path.byte_at(k)
+if c==47 or c==92{
+at=k+1
+}
+}
+"{path.byte_slice(0,at)}{prefix}{path.byte_slice(at,path.byte_len())}"
+}
+fn extension(target:Int,lib:Bool)->Str{
+if lib and target==codegen.TARGET_WINDOWS{".dll"}else if lib and target==codegen.TARGET_LINUX{".so"}else if lib and target==codegen.TARGET_MACOS{".dylib"}else if target==codegen.TARGET_WINDOWS{".exe"}else if target==TARGET_WASM{".wasm"}else if target==codegen.TARGET_UEFI_X86_64{".efi"}else if target==codegen.TARGET_X86_64_NONE{".elf"}else{""}
 }
 /// A message as printed: diagnostics that carry their own `error[CODE]:` head are shown as they are.
 pub fn error_text(message:Str)->Str{
@@ -1015,8 +1041,19 @@ fail("`{kind_flag}` is for the Android targets; an iOS build writes an app (`NAM
 ios_cli(main_path,root,name,path,out,std_dir(std_given),target,kind==ANDROID_EXE,leaks,debug,passes,(bundle,profile,identity))
 return
 }
-if kind_flag!=""{
-fail("`--exe`, `--lib` and `--apk` are for the Android and iOS targets")
+// 5.12w1: `--lib` on a desktop target writes a shared library (a DLL for `--target windows`) made of the `@export(c)` functions.
+let shared=kind_flag=="--lib"
+if kind_flag!=""and not shared{
+fail("`--exe` and `--apk` are for the Android and iOS targets")
+}
+if shared and target!=codegen.TARGET_WINDOWS and target!=codegen.TARGET_LINUX and target!=codegen.TARGET_MACOS{
+fail("`--lib` writes a shared library for `--target windows` (a DLL), `--target linux` (a shared object) and `--target macos` (a dynamic library) so far; the Android targets also have it (a shared object inside an app), see `siq topic targets`")
+}
+if shared and leaks{
+fail("`--check-leaks` is for programs: a library has no end to check at; ask `siq_live_objects()` of the library (`siq topic ffi`)")
+}
+if shared{
+passes=passes|codegen.LIB
 }
 if base>=0 and target!=codegen.TARGET_X86_64_NONE{
 fail("`--base` is for `--target x86_64-none`: the address its image is linked at, which a loader of your own maps")
@@ -1027,10 +1064,10 @@ fail("`--web` is for `--target wasm`: it writes the page that runs the module")
 if out.is_empty(){
 if not name.is_empty(){
 let _made=fs.create_dir("{root}/target")
-out="{root}/target/{name}{extension(target)}"
+out="{root}/target/{lib_prefix(target,shared)}{name}{extension(target,shared)}"
 }else{
 let stem=if path.ends_with(".sq"){path.byte_slice(0,path.byte_len()-3)}else{path}
-out="{stem}{extension(target)}"
+out=in_file_name(stem,lib_prefix(target,shared))+extension(target,shared)
 }
 }
 // On Windows the debug information is a program database next to the executable.

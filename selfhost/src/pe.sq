@@ -62,6 +62,9 @@ bytes.put16(mut xdata,c)
 // Offset of the section headers in an image `link` writes, and how many there are.
 pub const SECTIONS_AT=64+4+20+240
 pub const SECTIONS=5
+// A DLL (`link` with a name): the sections of an executable but `.rsrc` (a manifest says how a program is started), and `.edata` (the export directory) after `.idata`.
+pub const SECTIONS_DLL=5
+const DLL_IMAGE_BASE=6442450944
 // The application manifest of every image: the program runs as the user who starts it (`asInvoker`), so
 // Windows has no reason to guess, from a name such as `setup` or `update`, that it is an installer and to
 // ask for elevation. Fixed text: the same bytes in every build.
@@ -131,11 +134,50 @@ bytes.put16(mut o,0)
 bytes.put16(mut o,0)
 bytes.put32(mut o,flags)
 }
+// The export directory (`.edata`, at `rva`) of a DLL called `dll_name` that exports `exports` (name, offset of the function from `text_rva`): the table of the
+// functions, the names in byte order with their ordinals (1, 2, ... in the order of the names), the name of the DLL and the names. No forwarders.
+pub fn export_directory(dll_name:Str,exports:List[(Str,Int)],text_rva:Int,rva:Int)->List[Int]{
+let sorted=exports.sort_by(|e|e.0)
+let n=sorted.len()
+let funcs_at=40
+let names_at=funcs_at+4*n
+let ords_at=names_at+4*n
+let dll_at=ords_at+2*n
+var strings:List[Int]=[]
+bytes.put_str(mut strings,dll_name)
+strings.push(0)
+var name_rva:List[Int]=[]
+for e in sorted{
+name_rva.push(rva+dll_at+strings.len())
+bytes.put_str(mut strings,e.0)
+strings.push(0)
+}
+var o:List[Int]=[]
+// characteristics, time stamp, version 0.0, the name, the first ordinal, functions, names, then the three tables
+for x in[0,0,0,rva+dll_at,1,n,n,rva+funcs_at,rva+names_at,rva+ords_at]{
+bytes.put32(mut o,x)
+}
+for e in sorted{
+bytes.put32(mut o,text_rva+e.1)
+}
+for r in name_rva{
+bytes.put32(mut o,r)
+}
+for k in 0..n{
+bytes.put16(mut o,k)
+}
+bytes.put_all(mut o,strings)
+o
+}
 // Link into a PE32+ console executable. `imports` are a DLL name and the functions imported from it;
 // relocation symbol `i` refers to the `i`-th function across all DLLs, in order. `pdb` is the file name
-// of the program database (or empty) and `dbg` the functions it describes.
-pub fn link(code:List[Int],relocs:List[x64.Reloc],entry:Int,imports:List[(Str,List[Str])],data_bytes:Int,pdb:Str,dbg:dwarf.Debug)->Res[List[Int],Str]{
-let headers_size=align(64+4+20+240+SECTIONS*40,FILE_ALIGN)
+// of the program database (or empty) and `dbg` the functions it describes. With a `dll_name` (5.12w1) the image is a DLL of that name: `IMAGE_FILE_DLL`, `entry` is `DllMain`,
+// `exports` are its functions (name, offset in the code), absolute addresses in the code are recorded in `.reloc` (the loader adds the difference of the base), the image base is a DLL's.
+pub fn link(code:List[Int],relocs:List[x64.Reloc],entry:Int,imports:List[(Str,List[Str])],data_bytes:Int,pdb:Str,dbg:dwarf.Debug,dll_name:Str,exports:List[(Str,Int)])->Res[List[Int],Str]{
+let dll=dll_name!=""
+let nsec=if dll{SECTIONS_DLL}else{SECTIONS}
+let base_addr=if dll{DLL_IMAGE_BASE}else{IMAGE_BASE}
+let headers_size=align(64+4+20+240+nsec*40,FILE_ALIGN)
 let text_rva=SECTION_ALIGN
 // The CodeView record: `RSDS`, GUID, age 1, the PDB's name.
 let debug_at=bytes.next_multiple(code.len(),8)
@@ -217,18 +259,14 @@ for k in 0..imports[d].1.len(){
 sym_rva.push(idata_rva+iat_offs[d]+k*8)
 }
 }
-let data_rva=align(idata_rva+idata_size,SECTION_ALIGN)
+let edata_rva=align(idata_rva+idata_size,SECTION_ALIGN)
+let edata=if dll{export_directory(dll_name,exports,text_rva,edata_rva)}else{[]}
+let data_rva=if dll{align(edata_rva+edata.len(),SECTION_ALIGN)}else{edata_rva}
 let data_size=data_room(data_bytes)
 let reloc_rva=align(data_rva+data_size,SECTION_ALIGN)
-// One empty block: valid, and it tells the loader the image is relocatable.
-var reloc_data:List[Int]=[]
-bytes.put32(mut reloc_data,text_rva)
-bytes.put32(mut reloc_data,8)
-let rsrc_rva=align(reloc_rva+reloc_data.len(),SECTION_ALIGN)
-let rsrc=resources(rsrc_rva)
-let image_size=align(rsrc_rva+rsrc.len(),SECTION_ALIGN)
 // Apply code relocations.
 var image=code
+var abs_at:List[Int]=[]
 for r in relocs{
 var target=0
 if r.sym>=x64.DATA_SYM{
@@ -249,19 +287,33 @@ if not bytes.fits_i32(v){
 return err("relocation out of range")
 }
 bytes.patch32(mut image,r.offset,v)
+}else if dll and r.kind==x64.ABS64{
+// The address the image would have at its base; the loader adds the difference and `.reloc` says where.
+let v=base_addr+target+r.addend
+for k in 0..8{
+image.set(r.offset+k,(v>>(8*k))&255)
+}
+abs_at.push(text_rva+r.offset)
 }else{
 return err("absolute relocations need base relocations")
 }
 }
+// One empty block when nothing is recorded: valid, and it tells the loader the image can be moved.
+let reloc_data=base_relocations(abs_at,text_rva)
+let rsrc_rva=align(reloc_rva+reloc_data.len(),SECTION_ALIGN)
+let rsrc=if dll{[]}else{resources(rsrc_rva)}
+let image_size=align(rsrc_rva+rsrc.len(),SECTION_ALIGN)
 let text_raw=align(text_size,FILE_ALIGN)
 let idata_raw=align(idata_size,FILE_ALIGN)
+let edata_raw=align(edata.len(),FILE_ALIGN)
 // Zero-initialized: the loader fills the section, the file holds no bytes for it.
 let data_raw=0
 let reloc_raw=align(reloc_data.len(),FILE_ALIGN)
 let rsrc_raw=align(rsrc.len(),FILE_ALIGN)
 let text_ptr=headers_size
 let idata_ptr=text_ptr+text_raw
-let data_ptr=idata_ptr+idata_raw
+let edata_ptr=idata_ptr+idata_raw
+let data_ptr=edata_ptr+edata_raw
 let reloc_ptr=data_ptr+data_raw
 let rsrc_ptr=reloc_ptr+reloc_raw
 var o:List[Int]=[]
@@ -277,22 +329,23 @@ o.push(69)
 o.push(0)
 o.push(0)
 bytes.put16(mut o,34404)
-bytes.put16(mut o,SECTIONS)
+bytes.put16(mut o,nsec)
 bytes.put32(mut o,0)
 bytes.put32(mut o,0)
 bytes.put32(mut o,0)
 bytes.put16(mut o,240)
-bytes.put16(mut o,34)
+// 34: an executable image with addresses over 2 GiB; a DLL also has 8192 (`IMAGE_FILE_DLL`).
+bytes.put16(mut o,if dll{34+8192}else{34})
 // Optional header (PE32+).
 bytes.put16(mut o,523)
 o.push(0)
 o.push(1)
 bytes.put32(mut o,text_raw)
-bytes.put32(mut o,idata_raw+data_raw+reloc_raw+rsrc_raw)
+bytes.put32(mut o,idata_raw+edata_raw+data_raw+reloc_raw+rsrc_raw)
 bytes.put32(mut o,align(data_size,FILE_ALIGN))
 bytes.put32(mut o,text_rva+entry)
 bytes.put32(mut o,text_rva)
-bytes.put64(mut o,IMAGE_BASE)
+bytes.put64(mut o,base_addr)
 bytes.put32(mut o,SECTION_ALIGN)
 bytes.put32(mut o,FILE_ALIGN)
 bytes.put16(mut o,6)
@@ -306,7 +359,8 @@ bytes.put32(mut o,image_size)
 bytes.put32(mut o,headers_size)
 bytes.put32(mut o,0)
 bytes.put16(mut o,3)
-bytes.put16(mut o,32|64|256|32768)
+// dynamic base, high-entropy addresses, no execute on data, and for a program (not a library) it is terminal-server aware
+bytes.put16(mut o,if dll{32|64|256}else{32|64|256|32768})
 bytes.put64(mut o,8<<20)
 bytes.put64(mut o,64<<10)
 bytes.put64(mut o,1<<20)
@@ -319,10 +373,16 @@ for _k in 0..16{
 dir_rva.push(0)
 dir_size.push(0)
 }
+if dll{
+dir_rva.set(0,edata_rva)
+dir_size.set(0,edata.len())
+}
 dir_rva.set(1,idata_rva)
 dir_size.set(1,idt_size)
+if not dll{
 dir_rva.set(2,rsrc_rva)
 dir_size.set(2,rsrc.len())
+}
 dir_rva.set(5,reloc_rva)
 dir_size.set(5,reloc_data.len())
 if pdb!=""{
@@ -341,9 +401,14 @@ bytes.put32(mut o,dir_size[k])
 // Section headers.
 section(mut o,".text",text_size,text_rva,text_raw,text_ptr,0x60000020)
 section(mut o,".idata",idata_size,idata_rva,idata_raw,idata_ptr,0xC0000040)
+if dll{
+section(mut o,".edata",edata.len(),edata_rva,edata_raw,edata_ptr,0x40000040)
+}
 section(mut o,".data",data_size,data_rva,data_raw,0,0xC0000080)
 section(mut o,".reloc",reloc_data.len(),reloc_rva,reloc_raw,reloc_ptr,0x42000040)
+if not dll{
 section(mut o,".rsrc",rsrc.len(),rsrc_rva,rsrc_raw,rsrc_ptr,0x40000040)
+}
 bytes.resize(mut o,text_ptr)
 bytes.put_all(mut o,image)
 if pdb!=""{
@@ -359,6 +424,10 @@ bytes.put_all(mut o,xdata)
 }
 bytes.resize(mut o,idata_ptr)
 bytes.put_all(mut o,idata)
+if dll{
+bytes.resize(mut o,edata_ptr)
+bytes.put_all(mut o,edata)
+}
 bytes.resize(mut o,data_ptr)
 bytes.resize(mut o,reloc_ptr)
 bytes.put_all(mut o,reloc_data)

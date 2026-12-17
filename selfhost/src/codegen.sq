@@ -7,6 +7,7 @@
 // `runtime.sq`. Library builtins (printing, strings, lists, conversions, raw memory), system calls
 // (`sys.sq`), what the scheduler of `std.task` needs and foreign calls are compiled here too, for Linux.
 use pkg.asmtext
+use pkg.ast
 use pkg.nakedasm
 use pkg.sir
 use pkg.timing
@@ -11406,6 +11407,134 @@ self.a.word(a64.ret(a64.LR))
 self.a.ret()
 }
 }
+// Return to a C caller the value in rax: the result of a function is in rdi for C where the translated code keeps it in rax (AArch64), and the translated stack is not the caller's.
+fn c_return(mut self){
+if self.a.arm{
+self.a.mov_rr(B64,RDI,RAX)
+self.a.settle()
+self.a.word(a64.ret(a64.LR))
+}else{
+self.a.ret()
+}
+}
+// 5.12w1: whether `fid` is one of the functions the library exports.
+fn is_lib_export(self,fid:Int)->Bool{
+match c_exports(self.cx,self.funcs){
+ok(e)=>e.any(|x|x.1==fid)
+err(_)=>false
+}
+}
+// The entry of an exported function of a library takes the owner word of the library (the thread id of the caller, `thread_id`; 0 when nobody is inside): the same thread may enter again
+// (the host called back into the library from a function the library called), another waits, so the allocator and the scheduler have one user at a time. Keeps every register but rax, r10 and r11.
+fn lib_enter(mut self){
+let at=self.memo_table("lib.lock",16)
+let mine=self.a.new_label()
+let spin=self.a.new_label()
+if self.target==TARGET_LINUX{
+// The thread pointer (`mov rax, fs:[0]`: the loader of the host set it): a system call would change rcx.
+self.a.data([0x64,0x48,0x8B,0x04,0x25,0,0,0,0])
+}else{
+self.thread_id()
+}
+self.a.mov_rr(B64,R11,RAX)
+self.a.alu_rm(x64.ALU_CMP,B64,RAX,x64.mem_data(at))
+self.a.jcc(x64.CC_E,mine)
+self.a.bind(spin)
+self.a.mov_ri(RAX,0)
+self.a.lock_cmpxchg(x64.mem_data(at),R11)
+self.a.jcc(x64.CC_E,mine)
+self.a.plain("pause")
+self.a.jmp(spin)
+self.a.bind(mine)
+self.a.lock_add(x64.mem_data(at+8),1)
+if self.target!=TARGET_WINDOWS{
+// The runtime reads arguments and environment from an initial stack: a library has none (three zero words after the head of its chunk chain), set at the first call.
+let lib_at=self.memo_table("lib.chunks",32)
+let set=self.a.new_label()
+self.a.load(B64,R10,x64.mem_data(runtime.D_START))
+self.a.test_rr(B64,R10,R10)
+self.a.jcc(x64.CC_NE,set)
+self.a.lea(R10,x64.mem_data(lib_at+8))
+self.a.store(B64,x64.mem_data(runtime.D_START),R10)
+self.a.bind(set)
+}
+}
+// The record of a step that contains a trap (`contain_step`), for the length of the call of the exported function: a trap that reaches `trap` goes on at `land`
+// (`lib_leave`) with the box of the failure in rax. Builds the record from r8's room (the arguments are in rcx, rdx, r8 and r9): only rax and r10 are used besides `carea`'s.
+fn lib_record(mut self,land:Int){
+let _at=self.memo_table("contain",runtime.C_SLOT)
+self.a.push(R8)
+self.a.call(self.rt.carea)
+self.a.pop(R8)
+self.a.push(RAX)
+self.a.push(RBP)
+self.a.push(RBX)
+self.a.push(R12)
+self.a.push(R13)
+self.a.push(R14)
+self.a.push(R15)
+self.a.load(B64,R10,x64.mem_base(RAX,runtime.C_COUNT))
+self.a.push(R10)
+self.a.load(B64,R10,x64.mem_base(RAX,runtime.C_TOP))
+self.a.push(R10)
+self.a.lea(R10,x64.Mem.MLabel(land))
+self.a.push(R10)
+self.a.store(B64,x64.mem_base(RAX,runtime.C_TOP),RSP)
+}
+// After the call: the record goes (`TOP` is what it was); a trap that was contained arrives at `land` with `-2 - box` in rax: its message goes to the buffer of
+// `siq_trap_message` and the call gives 0 (0.0, false). Then the owner word is let go. Keeps the result (rax, xmm0).
+fn lib_leave(mut self,land:Int){
+let lock=self.memo_table("lib.lock",16)
+let after=self.a.new_label()
+if self.cx.contain{
+let _at=self.memo_table("contain",runtime.C_SLOT)
+let buf=self.memo_table("lib.trap",runtime.LIB_TRAP)
+self.lib_unrecord()
+self.a.jmp(after)
+self.a.bind(land)
+self.lib_unrecord()
+self.a.unary(x64.UN_NEG,B64,RAX)
+self.a.alu_ri(x64.ALU_SUB,B64,RAX,2)
+self.a.load(B64,R10,x64.mem_base(RAX,8))
+self.a.load(B64,R11,x64.mem_base(R10,8))
+let fits=self.a.new_label()
+self.a.alu_ri(x64.ALU_CMP,B64,R11,runtime.LIB_TRAP-9)
+self.a.jcc(x64.CC_BE,fits)
+self.a.mov_ri(R11,runtime.LIB_TRAP-9)
+self.a.bind(fits)
+self.a.lea(RDX,x64.mem_data(buf))
+self.a.lea(R10,x64.mem_base(R10,16))
+let top=self.a.new_label()
+let done=self.a.new_label()
+self.a.bind(top)
+self.a.test_rr(B64,R11,R11)
+self.a.jcc(x64.CC_E,done)
+self.a.load(B8,RCX,x64.mem_base(R10,0))
+self.a.store(B8,x64.mem_base(RDX,0),RCX)
+self.a.alu_ri(x64.ALU_ADD,B64,R10,1)
+self.a.alu_ri(x64.ALU_ADD,B64,RDX,1)
+self.a.alu_ri(x64.ALU_SUB,B64,R11,1)
+self.a.jmp(top)
+self.a.bind(done)
+self.a.store_imm(B8,x64.mem_base(RDX,0),0)
+self.a.mov_ri(RAX,0)
+self.a.movq_xr(0,RAX)
+}
+self.a.bind(after)
+let out=self.a.new_label()
+self.a.load(B64,R10,x64.mem_data(lock+8))
+self.a.alu_ri(x64.ALU_SUB,B64,R10,1)
+self.a.store(B64,x64.mem_data(lock+8),R10)
+self.a.jcc(x64.CC_NE,out)
+self.a.store_imm(B64,x64.mem_data(lock),0)
+self.a.bind(out)
+}
+fn lib_unrecord(mut self){
+self.a.load(B64,R10,x64.mem_base(RSP,runtime.R_AREA))
+self.a.load(B64,R11,x64.mem_base(RSP,runtime.R_OLDTOP))
+self.a.store(B64,x64.mem_base(R10,runtime.C_TOP),R11)
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,runtime.R_SIZE)
+}
 // The C entry of `@export(c)` function `fid`: the callee-saved registers of C are kept (the code of Siqod uses them),
 // the arguments move from where C puts them to where Siqod functions take them, the function runs, and its result
 // is where C looks for it. The stack is the caller's.
@@ -11453,10 +11582,19 @@ self.a.movdqu_store(x64.mem_base(RSP,8+16*k),6+k)
 }
 // A foreign caller may run the callback with its own floating-point environment (9.59).
 self.fenv_guard_here()
-if simple{
+// 5.12w1: the entry of a function a library exports (not the address `Ptr.of` took of a function of a program): one thread at a time (the owner word), and a step that contains a trap.
+let export=self.cx.lib and self.is_lib_export(fid)
+let land=self.a.new_label()
+if export{
+self.lib_enter()
+}
+if simple and not self.cx.lib{
 self.thread_check()
 }
-if self.cx.contain{
+if export and self.cx.contain{
+self.lib_record(land)
+}else if export{
+}else if self.cx.contain{
 // 9.350: a trap in a callback must not jump over the frames of foreign code: no step is open for the time of the callback (r8 and the arguments are kept).
 let _at=self.memo_table("contain",runtime.C_SLOT)
 self.a.push(R8)
@@ -11495,10 +11633,12 @@ if arm{
 self.a.mov_rr(B64,RDI,RAX)
 }
 }else{
-let in_base=if arm{40+160}else{extra+8*saved.len()+8+(if win{32}else{0})+(if self.cx.contain{16}else{0})}
+let in_base=if arm{40+160}else{extra+8*saved.len()+8+(if win{32}else{0})+(if export{runtime.R_SIZE}else if self.cx.contain{16}else{0})}
 self.cthunk_agg(f,fid,in_base)
 }
-if self.cx.contain{
+if export{
+self.lib_leave(land)
+}else if self.cx.contain{
 self.a.pop(R10)
 self.a.pop(R11)
 self.a.store(B64,x64.mem_base(R11,runtime.C_TOP),R10)
@@ -11593,7 +11733,9 @@ self.a.movsd_store(x64.mem_base(RSP,hf+8*k),k)
 if arm{
 self.a.store(B64,x64.mem_base(RSP,hid),RAX)
 }
+if not self.cx.lib{
 self.thread_check()
+}
 // The structs, as C memory in their images.
 for k in 0..f.params.len(){
 if params[k].kind==3{
@@ -11957,6 +12099,8 @@ pub const TIMEPASSES=1<<41
 pub const CONTAIN=1<<42
 // `--no-flat-lists` (9.20 S1e): the elements of a `List` of structs are objects, not rows; `build.sq` takes the bit out before the passes see it.
 pub const NOFLAT=1<<43
+// `--lib` (5.12w1) on a desktop target: the build is a shared library (a DLL); `build.sq` takes the bit out before the passes see it.
+pub const LIB=1<<44
 pub const TARGET_LINUX=0
 pub const TARGET_WINDOWS=1
 // macOS AArch64: the Linux runtime translated to AArch64, its system calls made through libSystem
@@ -12160,6 +12304,10 @@ pub imports:List[(Str,Str)]
 pub debug:dwarf.Debug
 /// Where the C strings that end the code of an iOS app start (-1: there are none).
 pub cstrings:Int
+/// 5.12w1: the functions a library exports, (name, offset of its C entry in the code); empty for a program.
+pub exports:List[(Str,Int)]
+/// 5.12w2: the offset of the function a Linux shared object runs when the last `dlclose` comes (`entry` is the one it runs when loaded); -1 for everything else.
+pub fini:Int
 }
 // Compile what `main` reaches together with the runtime of `target`; the rejections are
 // `name: reason` strings.
@@ -12194,6 +12342,57 @@ h=(((h>>13)^h)*73244475)&2147483647
 h=(h>>16)^h
 (h&2147483647)%n
 }
+// 5.12w1: the `@export(c)` functions of the program as (exported name, function): the name is the last part of the function's name (as for the
+// module of `--target wasm`), so a function of a library module is exported under its own name; two with one name are refused.
+pub fn c_exports(cx:tyctx.Cx,funcs:List[sir.Func])->Res[List[(Str,Int)],Str]{
+var out:List[(Str,Int)]=[]
+for item in cx.items{
+let c=item.attrs.any(|a|a.name.name=="export"and a.args.len()==1 and c_attr_arg(a.args[0]))
+if not c{
+continue
+}
+// The functions of the standard library that are `@export(c)` (the procedure of a window, the callbacks of the system) are for the system that calls them, not exports of the program.
+match item.origin{
+some(o)=>{
+if not o.contains("."){
+continue
+}
+}
+none=>{}
+}
+match item.kind{
+Fn(d)=>{
+if not d.generics.is_empty()or d.body.is_none(){
+continue
+}
+for k in 0..funcs.len(){
+if funcs[k].name==d.name.name and not out.any(|e|e.1==k){
+var at=0
+let n=d.name.name
+for j in 0..n.byte_len(){
+if n.byte_at(j)==46{
+at=j+1
+}
+}
+let short=n.byte_slice(at,n.byte_len())
+if out.any(|e|e.0==short){
+return err("error[E0476]: two `@export(c)` functions are named `{short}`: an exported name is the last part of the function's name; rename one (see `siq explain E0476`)")
+}
+out.push((short,k))
+}
+}
+}
+_=>{}
+}
+}
+ok(out)
+}
+fn c_attr_arg(e:ast.Expr)->Bool{
+match e.kind{
+Ident(n)=>n=="c"
+_=>false
+}
+}
 pub fn compile_native(cx0:tyctx.Cx,funcs:List[sir.Func],m:Int,libs:Map[Str,Str],wanted:Int,check_leaks:Bool,files:List[sir.SrcFile],flat:Bool,regs:Bool)->Res[Native,List[Str]]{
 compile_native_timed(cx0,funcs,m,libs,wanted,check_leaks,files,flat,regs,timing.off())
 }
@@ -12227,7 +12426,33 @@ if not he.is_empty(){
 return err(he)
 }
 }
-var roots=[m]
+// 5.12w1 (`siq build --lib`): a library has no `main`; its roots are the `@export(c)` functions, whose C entries are its exports.
+var lib_exports:List[(Str,Int)]=[]
+if cx.lib{
+if wanted!=TARGET_WINDOWS and wanted!=TARGET_LINUX and wanted!=TARGET_MACOS{
+return err(["error[E0218]: `--lib` writes a shared library for `--target windows` (a DLL), `--target linux` (a shared object) and `--target macos` (a dynamic library) (see `siq explain E0218`)"])
+}
+match c_exports(cx,funcs){
+ok(e)=>lib_exports=e
+err(e)=>return err([e])
+}
+for e in lib_exports{
+if e.0==runtime.LIB_TRAP_COUNT or e.0==runtime.LIB_TRAP_TEXT or e.0==runtime.LIB_LIVE{
+return err(["error[E0476]: `{e.0}` is a name of the runtime of a library (`siq topic ffi`): rename the `@export(c)` function"])
+}
+}
+if lib_exports.is_empty(){
+return err(["error[E0218]: a library has no `@export(c)` function to export: mark the functions the host calls with `@export(c)` (see `siq explain E0218`)"])
+}
+}
+var roots:List[Int]=[]
+if cx.lib{
+for e in lib_exports{
+roots.push(e.1)
+}
+}else{
+roots.push(m)
+}
 for h in handlers{
 roots.push(h.0)
 }
@@ -12260,7 +12485,11 @@ coded.push("error[E0481]: {e}{hint}\n  = note: `siq run` runs it on the interpre
 }
 return err(coded)
 }
-let pairs=pair_returns(funcs,needed,m,closure_target_set(funcs))
+var no_pair=closure_target_set(funcs)
+for e in lib_exports{
+let _new=no_pair.insert(e.1)
+}
+let pairs=pair_returns(funcs,needed,m,no_pair)
 var g=new_gen(cx,funcs,true,libs,target)
 g.tm=tm
 g.rc_on=regs
@@ -12306,7 +12535,7 @@ _=>{}
 }
 }
 var lcache_at=-1
-if flat_target(target){
+if flat_target(target)and not cx.lib{
 lcache_at=g.memo_table("alloc.lcache",runtime.LC_BYTES)
 }
 var count_at=-1
@@ -12332,6 +12561,10 @@ _=>{}
 }
 }
 }
+}
+// 5.12w1: a library has the thread of its host and no other: the pool of threads (`par_map`, `task.thread`) is started by the runtime of a program.
+if cx.lib and g.threads{
+return err(["error[E0218]: a library cannot start threads (`par_map`, `task.thread`, a pool of tasks): the runtime of a library is called on the thread of its host, one caller at a time; start them in the host (see `siq explain E0218`)"])
 }
 // A RISC-V image starts at its first word: a jump to the entry.
 var boot=-1
@@ -12416,6 +12649,44 @@ return err(["error[E0218]: an `x86_64-none` program has no operating system of i
 if is_freestanding(target)and(g.uses_sys or g.uses_net or not g.imports.is_empty()){
 return err(["a `freestanding` program has no operating system: only `core`, `task`, `io.print` and `io.write` (to the console) and `proc.exit` are there, with no standard input"])
 }
+var lib_at=-1
+let lib_fini=g.a.new_label()
+if cx.lib{
+// The head of the chain of the allocator's chunks, then the three zero words of an initial stack with no arguments and no environment.
+lib_at=g.memo_table("lib.chunks",32)
+}
+var lib_labels:List[(Str,Int)]=[]
+for e in lib_exports{
+lib_labels.push((e.0,g.cthunk_label(e.1)))
+}
+if cx.lib{
+// What the host asks after a call that gave 0 because of a trap: how many were contained, and the message of the last (a C string, kept until the next).
+let at=if cx.contain{g.memo_table("contain",runtime.C_SLOT)}else{0}
+let buf=g.memo_table("lib.trap",runtime.LIB_TRAP)
+let count_l=g.a.new_label()
+g.a.align(16,204)
+g.a.bind(count_l)
+if cx.contain{
+g.a.load(B64,RAX,x64.mem_data(at+runtime.C_TRAPS))
+}else{
+// no containment on this target: a trap ends the process, so there is nothing to count
+g.a.mov_ri(RAX,0)
+}
+g.c_return()
+let text_l=g.a.new_label()
+g.a.align(16,204)
+g.a.bind(text_l)
+g.a.lea(RAX,x64.mem_data(buf))
+g.c_return()
+let live_l=g.a.new_label()
+g.a.align(16,204)
+g.a.bind(live_l)
+g.a.load(B64,RAX,x64.mem_data(runtime.D_LIVE))
+g.c_return()
+lib_labels.push((runtime.LIB_LIVE,live_l))
+lib_labels.push((runtime.LIB_TRAP_COUNT,count_l))
+lib_labels.push((runtime.LIB_TRAP_TEXT,text_l))
+}
 match g.heap_emit(){
 some(e)=>return err([e])
 none=>{}
@@ -12494,7 +12765,7 @@ if m.0=="contain"{
 contain_at=m.1
 }
 }
-let opts=runtime.RuntimeOptions{check_leaks:check_leaks,threads:g.threads,count_at:count_at,stack_pad:if cx.layout_stack>0{16*layout_draw(cx.layout_stack-1,1,257)}else{-1},heap_pad:if cx.layout_heap>0{16*layout_draw(cx.layout_heap-1,2,256)}else{0},contain:contain_at,lcache:lcache_at}
+let opts=runtime.RuntimeOptions{check_leaks:check_leaks,threads:g.threads,count_at:count_at,stack_pad:if cx.layout_stack>0{16*layout_draw(cx.layout_stack-1,1,257)}else{-1},heap_pad:if cx.layout_heap>0{16*layout_draw(cx.layout_heap-1,2,256)}else{0},contain:contain_at,lcache:lcache_at,lib:lib_at}
 var base_data=if g.memo_bytes>0{memo_base()+g.memo_bytes}else if g.uses_fakes{fake_word(8)}else if g.uses_tasks{cancel_word()+8}else{runtime.DATA_SIZE}
 if g.uses_callbacks and base_data<memo_base(){
 base_data=memo_base()
@@ -12519,8 +12790,14 @@ handler_labels.push((if h.1<0{7}else{h.1},g.labels[h.0]))
 }
 let entry=if is_freestanding(target){
 runtime.emit_freestanding(mut g.a,g.labels[m],g.rt,mut g.st,opts,layout.0,layout.1,boot,layout.2-16-runtime.RV_TRAP_STACK,handler_labels,arena_size,if uefi{layout.0}else{-1},user)
+}else if windows and cx.lib{
+runtime.emit_windows_dll(mut g.a,g.rt,mut g.st,opts)
+}else if target==TARGET_LINUX and cx.lib{
+runtime.emit_linux_dll(mut g.a,g.rt,mut g.st,opts,lib_fini)
 }else if windows{
 runtime.emit_windows(mut g.a,g.labels[m],g.rt,mut g.st,opts)
+}else if target==TARGET_MACOS and cx.lib{
+runtime.emit_macos_dll(mut g.a,g.rt,mut g.st,opts)
 }else if target==TARGET_MACOS{
 runtime.emit_macos(mut g.a,g.labels[m],g.rt,mut g.st,opts,if app{android_area(base_data)}else{-1},formats)
 }else if target==TARGET_ANDROID_X64 or target==TARGET_ANDROID_ARM64{
@@ -12558,7 +12835,11 @@ for f in g.files{
 fnames.push(f.name.replace("\\","/"))
 }
 let debug=dwarf.Debug{funcs:dfuncs,lines:g.tr_lines,files:fnames}
-ok(Native{a:g.a,traps:g.traps,needed:needed,starts:starts,funcs_end:funcs_end,entry:g.a.label_pos(entry),data_size:data_size,imports:imports,debug:debug,cstrings:cstrings})
+var lib_entries:List[(Str,Int)]=[]
+for e in lib_labels{
+lib_entries.push((e.0,g.a.label_pos(e.1)))
+}
+ok(Native{a:g.a,traps:g.traps,needed:needed,starts:starts,funcs_end:funcs_end,entry:g.a.label_pos(entry),data_size:data_size,imports:imports,debug:debug,cstrings:cstrings,exports:lib_entries,fini:if cx.lib and target==TARGET_LINUX{g.a.label_pos(lib_fini)}else{-1}})
 }
 // The program compiled with the runtime for Linux, in the format of `siq code --rt`: `F name` and the
 // hex of each function `main` reaches, `H` and the hex of everything after them (drop functions,

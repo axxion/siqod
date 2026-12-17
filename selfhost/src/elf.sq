@@ -670,6 +670,234 @@ o.set(60,headers.len())
 o.set(62,shstrndx)
 ok(o)
 }
+// The SysV hash of a symbol name (`DT_HASH`).
+pub fn sysv_hash(name:Str)->Int{
+var h=0
+for k in 0..name.byte_len(){
+h=((h<<4)+name.byte_at(k))&4294967295
+let g=h&4026531840
+if g!=0{
+h=h^(g>>24)
+}
+h=h&(4294967295-g)
+}
+h
+}
+// The `DT_HASH` table of the symbols `names` (the symbol at index `k+1` of the table is `names[k]`, index 0 is the null symbol; `nsym` symbols in all, the first ones undefined and
+// not looked up here): the buckets, then the chains.
+pub fn hash_table(names:List[Str],first:Int,nsym:Int)->List[Int]{
+let nbucket=if nsym<4{1}else{nsym/2}
+var bucket:List[Int]=[]
+var chain:List[Int]=[]
+for _k in 0..nbucket{
+bucket.push(0)
+}
+for _k in 0..nsym{
+chain.push(0)
+}
+for k in first..nsym{
+let b=sysv_hash(names[k-first])%nbucket
+chain.set(k,bucket[b])
+bucket.set(b,k)
+}
+var o:List[Int]=[]
+bytes.put32(mut o,nbucket)
+bytes.put32(mut o,nsym)
+for b in bucket{
+bytes.put32(mut o,b)
+}
+for c in chain{
+bytes.put32(mut o,c)
+}
+o
+}
+/// Link a Linux x86-64 shared object `soname` (`ET_DYN`, 5.12w2): the functions `exports` (name, offset in `code`) are in its `.dynsym` with a `DT_HASH` table that finds them,
+/// `entry` and `fini` (offsets in `code`) are its `DT_INIT` and `DT_FINI`, `imports` (library, function) are bound at load through `GLOB_DAT` slots (`DT_NEEDED` the libraries; the `.so`
+/// of the runtime of the program makes none of its own). The layout is `link_android`'s: one read+execute segment with the headers, tables and code, one read+write segment with the dynamic
+/// section, the global offset table and the zero-filled data; 4 KiB pages; section headers (`.dynsym`, `.dynstr`, `.hash`, `.rela.dyn`, `.text`, `.dynamic`, `.got`, `.bss`) for the tools
+/// that read them (`readelf`, `gdb`; the loader does not). Static: no interpreter, no `PT_PHDR` is needed.
+pub fn link_shared(code:List[Int],entry:Int,fini:Int,relocs:List[x64.Reloc],data_size:Int,imports:List[(Str,Str)],soname:Str,exports:List[(Str,Int)],debug:Bool,d:dwarf.Debug)->Res[List[Int],Str]{
+let phnum=4
+let page=4096
+let n=imports.len()
+let nsym=1+n+exports.len()
+var dynstr:List[Int]=[0]
+var needed:List[Str]=[]
+for imp in imports{
+for so in shared_objects(imp.0){
+if not needed.contains(so){
+needed.push(so)
+}
+}
+}
+var needed_at:List[Int]=[]
+for s in needed{
+needed_at.push(add_str(mut dynstr,s))
+}
+let soname_at=add_str(mut dynstr,soname)
+var names_at:List[Int]=[]
+for imp in imports{
+names_at.push(add_str(mut dynstr,imp.1))
+}
+for ex in exports{
+names_at.push(add_str(mut dynstr,ex.0))
+}
+var export_names:List[Str]=[]
+for ex in exports{
+export_names.push(ex.0)
+}
+let hash=hash_table(export_names,1+n,nsym)
+let dynsym_off=bytes.next_multiple(HEADER+phnum*PHDR,8)
+let dynstr_off=dynsym_off+24*nsym
+let hash_off=bytes.next_multiple(dynstr_off+dynstr.len(),8)
+let rela_off=bytes.next_multiple(hash_off+hash.len(),8)
+let code_off=bytes.next_multiple(rela_off+24*n,16)
+let rx_end=code_off+code.len()
+let rw_off=bytes.next_multiple(rx_end,page)
+// DT_NEEDED each, DT_SONAME, DT_HASH, DT_STRTAB, DT_SYMTAB, DT_STRSZ, DT_SYMENT, DT_INIT, DT_FINI, the three of the relocations, DT_FLAGS, DT_FLAGS_1 and the end (14 more).
+let ndyn=needed.len()+14
+let dynamic_size=16*ndyn
+let got=rw_off+dynamic_size
+let data=bytes.next_multiple(got+8*n,16)
+let rw_filesz=got+8*n-rw_off
+let rw_memsz=data+data_room(data_size)-rw_off
+var image=code
+for r in relocs{
+var target=0
+if r.sym>=x64.DATA_SYM and r.sym-x64.DATA_SYM<data_room(data_size){
+target=data+(r.sym-x64.DATA_SYM)
+}else if r.sym<n{
+target=got+8*r.sym
+}else{
+return err("unsupported relocation to symbol {r.sym}")
+}
+let p=code_off+r.offset
+if r.kind!=x64.REL32{
+return err("only RIP-relative relocations are supported")
+}
+let v=target+r.addend-p
+if not bytes.fits_i32(v){
+return err("relocation out of range")
+}
+bytes.patch32(mut image,r.offset,v)
+}
+var o:List[Int]=[]
+elf_ident(mut o)
+bytes.put16(mut o,3)
+bytes.put16(mut o,62)
+bytes.put32(mut o,1)
+bytes.put64(mut o,0)
+bytes.put64(mut o,HEADER)
+bytes.put64(mut o,0)
+bytes.put32(mut o,0)
+bytes.put16(mut o,HEADER)
+bytes.put16(mut o,PHDR)
+bytes.put16(mut o,phnum)
+bytes.put16(mut o,64)
+bytes.put16(mut o,0)
+bytes.put16(mut o,0)
+dphdr(mut o,1,5,0,rx_end,rx_end,page)
+dphdr(mut o,1,6,rw_off,rw_filesz,rw_memsz,page)
+dphdr(mut o,2,6,rw_off,dynamic_size,dynamic_size,8)
+dphdr(mut o,1685382481,6,0,0,0,16)
+// Symbols: the null symbol, one undefined global function per import, one defined per export (in `.text`, section 5).
+bytes.resize(mut o,dynsym_off+24)
+for k in 0..n{
+undefined_function(mut o,names_at[k])
+}
+for k in 0..exports.len(){
+bytes.put32(mut o,names_at[n+k])
+o.push(18)
+o.push(0)
+bytes.put16(mut o,5)
+bytes.put64(mut o,code_off+exports[k].1)
+bytes.put64(mut o,0)
+}
+bytes.put_all(mut o,dynstr)
+bytes.resize(mut o,hash_off)
+bytes.put_all(mut o,hash)
+// One R_X86_64_GLOB_DAT per slot.
+bytes.resize(mut o,rela_off)
+for i in 0..n{
+bytes.put64(mut o,got+8*i)
+bytes.put64(mut o,((i+1)<<32)|6)
+bytes.put64(mut o,0)
+}
+bytes.resize(mut o,code_off)
+bytes.put_all(mut o,image)
+bytes.resize(mut o,rw_off)
+for at in needed_at{
+dt(mut o,1,at)
+}
+dt(mut o,14,soname_at)
+dt(mut o,4,hash_off)
+dt(mut o,5,dynstr_off)
+dt(mut o,6,dynsym_off)
+dt(mut o,10,dynstr.len())
+dt(mut o,11,24)
+dt(mut o,12,code_off+entry)
+dt(mut o,13,code_off+fini)
+dt(mut o,7,rela_off)
+dt(mut o,8,24*n)
+dt(mut o,9,24)
+// DF_BIND_NOW; DF_1_NOW.
+dt(mut o,30,8)
+dt(mut o,1879048187,1)
+dt(mut o,0,0)
+bytes.resize(mut o,rw_off+rw_filesz)
+var shstr=[0]
+var headers:List[(Int,Int,Int,Int,Int,Int,Int,Int,Int,Int)]=[(0,0,0,0,0,0,0,0,0,0)]
+headers.push((add_str(mut shstr,".dynsym"),11,2,dynsym_off,dynsym_off,24*nsym,2,1,8,24))
+headers.push((add_str(mut shstr,".dynstr"),3,2,dynstr_off,dynstr_off,dynstr.len(),0,0,1,0))
+headers.push((add_str(mut shstr,".hash"),5,2,hash_off,hash_off,hash.len(),1,0,8,4))
+headers.push((add_str(mut shstr,".rela.dyn"),4,2,rela_off,rela_off,24*n,1,0,8,24))
+headers.push((add_str(mut shstr,".text"),1,6,code_off,code_off,code.len(),0,0,16,0))
+headers.push((add_str(mut shstr,".dynamic"),6,3,rw_off,rw_off,dynamic_size,2,0,8,16))
+headers.push((add_str(mut shstr,".got"),1,3,got,got,8*n,0,0,8,8))
+headers.push((add_str(mut shstr,".bss"),8,3,data,data,data_room(data_size),0,0,16,0))
+if debug{
+for sec in dwarf.sections(d,code_off,code.len(),false){
+let at=put_at(mut o,sec.1,8)
+let is_str=sec.0==".debug_str"
+headers.push((add_str(mut shstr,sec.0),1,if is_str{0x30}else{0},0,at,sec.1.len(),0,0,1,if is_str{1}else{0}))
+}
+var strtab=[0]
+var symtab:List[Int]=[]
+bytes.resize(mut symtab,24)
+for f in d.funcs{
+bytes.put32(mut symtab,strtab.len())
+bytes.put_str(mut strtab,f.name)
+strtab.push(0)
+symtab.push(2)
+symtab.push(0)
+bytes.put16(mut symtab,5)
+bytes.put64(mut symtab,code_off+f.start)
+bytes.put64(mut symtab,f.end-f.start)
+}
+let symtab_index=headers.len()
+let sat=put_at(mut o,symtab,8)
+headers.push((add_str(mut shstr,".symtab"),2,0,0,sat,symtab.len(),symtab_index+1,d.funcs.len()+1,8,24))
+let tat=put_at(mut o,strtab,1)
+headers.push((add_str(mut shstr,".strtab"),3,0,0,tat,strtab.len(),0,0,1,0))
+}
+let shstrndx=headers.len()
+let name=add_str(mut shstr,".shstrtab")
+let sat=put_at(mut o,shstr,1)
+headers.push((name,3,0,0,sat,shstr.len(),0,0,1,0))
+while o.len()%8!=0{
+o.push(0)
+}
+let shoff=o.len()
+for h in headers{
+shdr(mut o,h)
+}
+for k in 0..8{
+o.set(40+k,(shoff>>(8*k))&255)
+}
+o.set(60,headers.len())
+o.set(62,shstrndx)
+ok(o)
+}
 // Shared objects providing a library: `c` is the C runtime, including its math part.
 fn shared_objects(lib:Str)->List[Str]{
 if lib=="c"{

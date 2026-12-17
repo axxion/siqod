@@ -108,12 +108,96 @@ pub ident:Str
 pub info:List[Int]
 pub resources:List[Int]
 }
-/// Link code into a Mach-O executable. `imports` are (library, function) per import symbol;
+/// What makes an image a dynamic library: the name it is known by (`LC_ID_DYLIB`) and the functions it exports (name, offset in the code).
+pub struct Dylib{
+pub install:Str
+pub exports:List[(Str,Int)]
+}
+fn uleb(mut o:List[Int],v:Int){
+var x=v
+loop{
+let b=x&127
+x=x>>7
+if x==0{
+o.push(b)
+break
+}
+o.push(b|128)
+}
+}
+// The export trie of the functions `exports` (name, offset in the code; `code_off` is where the code is, so a function is at `code_off + offset` from the image's start): the root has
+// one edge for each name (`_name`), and each edge ends in a node that holds the flags (0: a regular symbol) and the address. dyld reads it for `dlsym`.
+pub fn export_trie(exports:List[(Str,Int)],code_off:Int)->List[Int]{
+let sorted=exports.sort_by(|e|e.0)
+var infos:List[List[Int]]=[]
+for e in sorted{
+var info:List[Int]=[]
+uleb(mut info,0)
+uleb(mut info,code_off+e.1)
+var node:List[Int]=[]
+uleb(mut node,info.len())
+bytes.put_all(mut node,info)
+// no children
+node.push(0)
+infos.push(node)
+}
+// The offsets of the nodes depend on the size of the root, which holds them: repeat until it settles.
+var root_size=2
+var offsets:List[Int]=[]
+for _round in 0..6{
+offsets=[]
+var at=root_size
+for node in infos{
+offsets.push(at)
+at+=node.len()
+}
+var size=2
+for k in 0..sorted.len(){
+size+=sorted[k].0.byte_len()+2
+var tmp:List[Int]=[]
+uleb(mut tmp,offsets[k])
+size+=tmp.len()
+}
+root_size=size
+}
+var o:List[Int]=[]
+// the root: no terminal information, one edge per name
+o.push(0)
+o.push(sorted.len())
+for k in 0..sorted.len(){
+o.push(95)
+bytes.put_str(mut o,sorted[k].0)
+o.push(0)
+uleb(mut o,offsets[k])
+}
+bytes.resize(mut o,root_size)
+for node in infos{
+bytes.put_all(mut o,node)
+}
+while o.len()%8!=0{
+o.push(0)
+}
+o
+}
+/// Link code into a Mach-O executable (or, with `lib`, a dynamic library). `imports` are (library, function) per import symbol;
 /// relocations refer to them or to the data section.
 // With `debug`, the image also has the functions of `dbg` as local symbols and the DWARF sections
 // (`dwarf.sections`, with the AArch64 frames over x28) in a `__DWARF` segment before `__LINKEDIT`,
 // which is not loaded.
-pub fn link(code:List[Int],entry:Int,relocs:List[x64.Reloc],data_size:Int,imports:List[(Str,Str)],debug:Bool,dbg:dwarf.Debug,plat:Platform,seal:Opt[Seal],cstrings:Int)->Res[List[Int],Str]{
+pub fn link(code:List[Int],entry:Int,relocs:List[x64.Reloc],data_size:Int,imports:List[(Str,Str)],debug:Bool,dbg:dwarf.Debug,plat:Platform,seal:Opt[Seal],cstrings:Int,lib:Opt[Dylib])->Res[List[Int],Str]{
+// A dynamic library (5.12w2, `siq build --lib --target macos`): `MH_DYLIB` with no `__PAGEZERO` and no `LC_MAIN`, its address 0, `LC_ID_DYLIB` and the export trie of `exports` (the
+// symbols dyld finds with `dlsym`: the name with an underscore in front, as the C compiler writes it).
+let is_lib=lib.is_some()
+let base=if is_lib{0}else{BASE}
+let install=match lib{
+some(l)=>l.install
+none=>""
+}
+var exports:List[(Str,Int)]=[]
+match lib{
+some(l)=>exports=l.exports
+none=>{}
+}
 var dylibs:List[Str]=[]
 for im in imports{
 let d=dylib(im.0)
@@ -123,7 +207,12 @@ dylibs.push(d)
 }
 let dwarf_names=[".debug_abbrev",".debug_info",".debug_line",".debug_str",".debug_frame"]
 let ncmds=12+dylibs.len()+(if debug{1}else{0})
+// The commands of an executable: `__PAGEZERO`, `__TEXT` with `__text`, `__DATA` with two sections, `__LINKEDIT`, fixups, symbols, the symbol table's second part, the dynamic linker, the build, the
+// UUID, the entry (a library: its name instead of the entry and the trie of exports instead of `__PAGEZERO`), the signature.
 var sizeofcmds=72+152+232+72+16+24+80+32+24+24+24+16
+if is_lib{
+sizeofcmds=sizeofcmds-72-24+cmd_size(install)+16
+}
 if debug{
 sizeofcmds+=72+80*dwarf_names.len()
 }
@@ -141,7 +230,7 @@ let text_size=bytes.next_multiple(code_off+code.len(),PAGE)
 let room=if data_size>8{data_size}else{8}
 let got_size=8*imports.len()
 let data_off=bytes.next_multiple(got_size,64)
-let data_vm=BASE+text_size
+let data_vm=base+text_size
 let data_vmsize=bytes.next_multiple(data_off+room,PAGE)
 let data_filesize=bytes.next_multiple(got_size,PAGE)
 // __DWARF: the sections one after the other, 8-aligned.
@@ -149,7 +238,7 @@ let dwarf_off=text_size+data_filesize
 var dw:List[Int]=[]
 var dwarf_at:List[(Int,Int)]=[]
 if debug{
-for sec in dwarf.sections(dbg,BASE+code_off,code.len(),true){
+for sec in dwarf.sections(dbg,base+code_off,code.len(),true){
 while dw.len()%8!=0{
 dw.push(0)
 }
@@ -174,7 +263,7 @@ target=data_vm+8*r.sym
 return err("unknown import symbol {r.sym}")
 }
 target+=r.addend
-let p=BASE+code_off+r.offset
+let p=base+code_off+r.offset
 let w=image[r.offset]|(image[r.offset+1]<<8)|(image[r.offset+2]<<16)|(image[r.offset+3]<<24)
 var field=0
 if r.kind==x64.PAGE21{
@@ -228,16 +317,19 @@ bytes.put32(mut fixups,imports.len())
 bytes.put32(mut fixups,1)
 bytes.put32(mut fixups,0)
 bytes.resize(mut fixups,starts)
-bytes.put32(mut fixups,4)
-for seg in 0..4{
-bytes.put32(mut fixups,if seg==2 and not imports.is_empty(){seg_starts}else{0})
+// the segments the table lists: pagezero, text, data, linkedit (a library has no pagezero)
+let nseg=if is_lib{3}else{4}
+let data_seg=if is_lib{1}else{2}
+bytes.put32(mut fixups,nseg)
+for seg in 0..nseg{
+bytes.put32(mut fixups,if seg==data_seg and not imports.is_empty(){seg_starts}else{0})
 }
 bytes.resize(mut fixups,starts+seg_starts)
 bytes.put32(mut fixups,seg_size)
 bytes.put16(mut fixups,PAGE)
 // DYLD_CHAINED_PTR_64_OFFSET
 bytes.put16(mut fixups,6)
-bytes.put64(mut fixups,data_vm-BASE)
+bytes.put64(mut fixups,data_vm-base)
 bytes.put32(mut fixups,0)
 bytes.put16(mut fixups,pages)
 for pg in 0..pages{
@@ -259,8 +351,10 @@ bytes.put64(mut got,(1<<63)|(next<<51)|i)
 // __LINKEDIT: fixups, the symbols (with `debug`) and their names, then the signature.
 var nlist:List[Int]=[]
 var strings=[0,0,0,0,0,0,0,0]
-if debug{
+if debug or is_lib{
 strings=[0]
+}
+if debug{
 for f in dbg.funcs{
 bytes.put32(mut nlist,strings.len())
 bytes.put_str(mut strings,f.name)
@@ -269,15 +363,32 @@ strings.push(0)
 nlist.push(14)
 nlist.push(1)
 bytes.put16(mut nlist,0)
-bytes.put64(mut nlist,BASE+code_off+f.start)
+bytes.put64(mut nlist,base+code_off+f.start)
+}
+}
+let nlocal=nlist.len()/16
+// The exports, as global symbols of `__text` (N_EXT | N_SECT, `_name`), after the locals.
+var trie:List[Int]=[]
+if is_lib{
+for e in exports{
+bytes.put32(mut nlist,strings.len())
+strings.push(95)
+bytes.put_str(mut strings,e.0)
+strings.push(0)
+nlist.push(15)
+nlist.push(1)
+bytes.put16(mut nlist,0)
+bytes.put64(mut nlist,base+code_off+e.1)
+}
+trie=export_trie(exports,code_off)
 }
 while strings.len()%8!=0{
 strings.push(0)
 }
-}
 let nsyms=nlist.len()/16
 let fixups_off=link_off
-let symbols_off=fixups_off+fixups.len()
+let trie_off=fixups_off+fixups.len()
+let symbols_off=bytes.next_multiple(trie_off+trie.len(),8)
 let strings_off=symbols_off+nlist.len()
 let sig_off=bytes.next_multiple(strings_off+strings.len(),16)
 let slots=(sig_off+4095)/4096
@@ -285,7 +396,7 @@ let slots=(sig_off+4095)/4096
 let sealed=seal.is_some()
 let ident=match seal{
 some(s)=>s.ident
-none=>IDENT
+none=>if is_lib{install}else{IDENT}
 }
 let specials=if sealed{3}else{0}
 let cd_at=if sealed{28}else{20}
@@ -298,19 +409,21 @@ bytes.put32(mut o,4277009103)
 // CPU_TYPE_ARM64
 bytes.put32(mut o,16777228)
 bytes.put32(mut o,0)
-// MH_EXECUTE
-bytes.put32(mut o,2)
+// MH_EXECUTE, or MH_DYLIB
+bytes.put32(mut o,if is_lib{6}else{2})
 bytes.put32(mut o,ncmds)
 bytes.put32(mut o,sizeofcmds)
-// NOUNDEFS | DYLDLINK | TWOLEVEL | PIE
-bytes.put32(mut o,2097285)
+// NOUNDEFS | DYLDLINK | TWOLEVEL | PIE (a library is not one)
+bytes.put32(mut o,if is_lib{133}else{2097285})
 bytes.put32(mut o,0)
+if not is_lib{
 segment(mut o,"__PAGEZERO",0,BASE,0,0,0,0)
-segment(mut o,"__TEXT",BASE,text_size,0,text_size,5,if cstrings>=0{2}else{1})
-section(mut o,"__text","__TEXT",BASE+code_off,text_end,code_off,4,2147484672)
+}
+segment(mut o,"__TEXT",base,text_size,0,text_size,5,if cstrings>=0{2}else{1})
+section(mut o,"__text","__TEXT",base+code_off,text_end,code_off,4,2147484672)
 if cstrings>=0{
 // S_CSTRING_LITERALS
-section(mut o,"__cstring","__TEXT",BASE+code_off+text_end,code.len()-text_end,code_off+text_end,0,2)
+section(mut o,"__cstring","__TEXT",base+code_off+text_end,code.len()-text_end,code_off+text_end,0,2)
 }
 segment(mut o,"__DATA",data_vm,data_vmsize,text_size,data_filesize,3,2)
 section(mut o,"__got","__DATA",data_vm,got_size,text_size,3,0)
@@ -339,10 +452,10 @@ bytes.put32(mut o,if nsyms>0{symbols_off}else{0})
 bytes.put32(mut o,nsyms)
 bytes.put32(mut o,strings_off)
 bytes.put32(mut o,strings.len())
-// LC_DYSYMTAB: the symbols are local
+// LC_DYSYMTAB: the symbols are local, then the library's exports
 bytes.put32(mut o,11)
 bytes.put32(mut o,80)
-for x in[0,nsyms,nsyms,0,nsyms,0]{
+for x in[0,nlocal,nlocal,nsyms-nlocal,nsyms,0]{
 bytes.put32(mut o,x)
 }
 bytes.resize(mut o,o.len()+48)
@@ -372,11 +485,29 @@ bytes.put32(mut o,24)
 for k in 0..16{
 o.push(uuid[k])
 }
+if is_lib{
+// LC_ID_DYLIB: the name other images would record to load it, version 1.0.0 (timestamp 2 as `ld` writes it)
+bytes.put32(mut o,13)
+bytes.put32(mut o,cmd_size(install))
+bytes.put32(mut o,24)
+bytes.put32(mut o,2)
+bytes.put32(mut o,65536)
+bytes.put32(mut o,65536)
+let end=o.len()+cmd_size(install)-24
+bytes.put_str(mut o,install)
+bytes.resize(mut o,end)
+// LC_DYLD_EXPORTS_TRIE
+bytes.put32(mut o,2147483699)
+bytes.put32(mut o,16)
+bytes.put32(mut o,trie_off)
+bytes.put32(mut o,trie.len())
+}else{
 // LC_MAIN
 bytes.put32(mut o,2147483688)
 bytes.put32(mut o,24)
 bytes.put64(mut o,code_off+entry)
 bytes.put64(mut o,0)
+}
 for d in dylibs{
 // LC_LOAD_DYLIB
 bytes.put32(mut o,12)
@@ -402,6 +533,9 @@ bytes.resize(mut o,dwarf_off)
 bytes.put_all(mut o,dw)
 bytes.resize(mut o,link_off)
 bytes.put_all(mut o,fixups)
+bytes.resize(mut o,trie_off)
+bytes.put_all(mut o,trie)
+bytes.resize(mut o,symbols_off)
 bytes.put_all(mut o,nlist)
 bytes.put_all(mut o,strings)
 bytes.resize(mut o,sig_off)
@@ -434,10 +568,10 @@ bytes.put_all(mut s,[32,2,0,12])
 be32(mut s,0)
 // scatter, team, spare, 64-bit code limit
 bytes.resize(mut s,s.len()+20)
-// executable segment: __TEXT, CS_EXECSEG_MAIN_BINARY
+// executable segment: __TEXT, CS_EXECSEG_MAIN_BINARY (a library is not the main binary)
 be64(mut s,0)
 be64(mut s,text_size)
-be64(mut s,1)
+be64(mut s,if is_lib{0}else{1})
 bytes.put_str(mut s,ident)
 s.push(0)
 match seal{

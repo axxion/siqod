@@ -2931,3 +2931,20 @@ Windows x86-64 (Ryzen 9 5900X, shared with other agents' suites: every cell belo
 **What did not change.** 93 programs of `bench/perf`, `scaled`, `float`, `gaps` and `bench/beat-rust` were built with and without the pass: 87 are byte for byte the same executable (`nbody`, `spectral_norm`, `fannkuch_redux` and every loop that is not on the list), 5 differ and each holds vector stores (`float/matmul_f64`, `matmul_f64_lib`, `matmul_f64_tile`, `beat-rust/matmul`, `saxpy`), 1 does not build on main either. The compile time of the compiler itself (`siq build selfhost/src/main.sq`, wall seconds, shared machine): 41.8, 27.0, 28.9 with the pass and 32.2, 28.3 without it (the third run was lost): within noise; stage 2 and stage 3 of the bootstrap are the same bytes.
 
 **Not done, and why.** 256-bit lanes (a CPU test and a second copy of each loop, and the gain from one to two lanes was 1.5 to 1.7 on an L2-resident loop); `Buf[Float]`, `F32x4`, negation, `sqrt`, `min`, `max` and select loops; the SSE2 form of `dot` and `sum_tree`; the corpus on AArch64 Linux, Android and iOS; `siq fuzz --native` with the pass on (`fuzz_diff` ran). All in 9.648.
+
+## 5.12w1 to 5.12w4: libraries of the program's own, code reload, notices of the system (2026-12-17)
+
+**What a library costs.** The entry of an export is the C entry of `Ptr.of` plus an owner word (a thread id compared, an atomic add, a subtract at the end) and the record of a step that contains traps (nine words pushed, one stored and one restored); not timed apart from the call. What was measured: the 20 rebuilds of `hot_lib.rs` (a build of the logic, then the host loads the new copy and goes on from its state) take 14 to 22 s in all on Windows, 5 to 8 s on the Mac, which is the builds; a library that the host loads and frees 200 times does not grow the process (`unloading_gives_the_memory_back`: the allocator's chunks are chained and given back at detach); the executables of every target are byte for byte what the compiler before wrote (a compiler built from the commit before and this one, on three programs for `windows`, `linux`, `linux-arm64`, `macos` and `android-x64`).
+
+**Polling against the notices of the system** (`compiler/tests/notify/measure.sq`; one run on each machine, the machine idle; the look of a `Watcher` over `dir/*.txt` with the files unchanged, 50 looks; the look of a `Notifier` is `poll_with` with nothing to report, 2,000 looks):
+
+| | 1 file | 100 files | 1,000 files |
+|---|---|---|---|
+| Windows 11, Ryzen 9 5900X: a look by polling | 0.22 ms | 12.6 ms | 101 ms |
+| Windows: a look of the notifier | under 1 us | 10 us | 47 us |
+| Linux (WSL2 Ubuntu, files in /tmp on ext4): a look by polling | 0.04 ms | 5.1 ms | 28 ms |
+| Linux: a look of the notifier | under 1 us | 4 us | 38 us |
+| macOS 27, M1: a look by polling | 0.27 ms | 0.95 ms | 8.6 ms |
+| macOS: a look of the notifier | 13 us | 12 us | (over 256 paths: it polls) |
+
+The 40% below is derived from the time of a look (not a measured CPU time). The look costs about 0.1 ms a file on Windows (`fs.metadata` opens the file), about 9 us on macOS: polled every 250 ms, 1,000 files are 40% of a core on Windows and 3% on macOS; with the notice of the system an idle frame costs a non-blocking call. **Latency** of a change, five edits (a write in place, a file made two directories down, a rename over a file, a removal, a file made again): 0 ms on average and 1 to 2 ms at worst with the notice (the clock has millisecond steps), against 125 to 155 ms on average and 250 to 360 ms at worst polled every 250 ms (half the interval on average, the whole of it at worst), on the three. The notice is opt-in: `poll` is unchanged, since a call into the system is `!ffi !unsafe` and a test with a fake clock means what the numbers say.

@@ -45,3 +45,35 @@ match ffi.open("vulkan-1") {                      // Res[ffi.Lib, Str]: err("can
 
 - `ffi.open(name)` and `lib.symbol(name)` are `!ffi !unsafe`; `lib.close()` unloads (`LoadLibraryA`/`GetProcAddress`, `dlopen`/`dlsym`: a name `"user32"`, `"libvulkan.so.1"`, `"libvulkan.1.dylib"` or a path). A library named by `@link` is static: a missing one fails the start.
 - A C union is a byte image: `let img = ffi.Image.new(16)`, `img.set_f32(0, r)`, `img.set_u32(4, n)`, `img.f32(0)`, `u8 u32 i32 i64 u64 f32 f64` (byte offsets; outside traps), `img.ptr()` is its `Ptr[U8]`, `img.free()`. Inside a `@layout(c)` struct a union is a field of the array type of its widest member (`raw: Array[U32, 4]`) read and written with `F32.bits()` / `F32.from_bits(n)` and `Float.bits()` / `Float.from_bits(n)`.
+
+## A library of your own: `siq build --lib`
+
+`siq build lib.sq --lib` writes a shared library of the `@export(c)` functions: `--target windows` a DLL, `linux` a shared object (`ET_DYN`, `.so`), `macos` a dynamic library (`.dylib`, signed ad hoc as executables are); the host's own by default. A file or package with no `main` is fine (`main` is left out). Any program loads it (`LoadLibrary`, `dlopen`, Python `ctypes`, `ffi.open`) and calls the exports by name with the C convention.
+
+```siqod
+@export(c)
+pub fn scale(x: Float, k: Float) -> Float {
+    x * k
+}
+```
+
+- **What crosses.** What `@export(c)` takes (E0476): numbers, `Bool`, `Char`, `F32`, `Ptr[T]`, `@layout(c)` structs by value; no `Str`, `List`, `Opt` or closure. The name is the last part of the function's name; two with one name, or `siq_trap_count`, `siq_trap_message`, `siq_live_objects`, are errors. The library may call C (`extern "c"`, bound when it loads).
+- **Who allocates, who frees.** A library has its own runtime (allocator, counts, scheduler). Memory it makes (`Ptr.alloc` in an export) is freed by the library, by an export you write (`release(p)`), never by the host's `free`; a buffer of the host is filled through a `Ptr[U8]` and a length, and the library keeps no pointer to it after the call. State that must outlive a reload lives in the host, in a `@layout(c)` struct both import from one file, passed in as `Ptr[State]`. Output (`print`) goes to the host's standard output.
+- **Loading and unloading.** Attach does nothing (the arena is taken when first used); a library has no arguments or environment. Unloading (`FreeLibrary`, the last `dlclose`) gives the allocator's chunks back; blocks over 64 KiB still alive then are not, and macOS gives nothing back yet (not implemented).
+- **A trap does not end the host** (x86-64 Windows and Linux). The entry of each export is a step that contains traps (as `--contain-traps`, always on in a library): an overflow, a division by zero, a failed index or `panic` in the call makes it return 0 (0.0, `false`) and the library records it: `siq_trap_count() -> Int` (since load) and `siq_trap_message() -> const char*` (the last, until the next). Compare the count before and after a call whose 0 is a possible answer. After a trap the library is suspect (its frames were not released): unload it and load it again. A stack overflow, a wild `Ptr` or out of memory still end the process (101 and the message), and on macOS (translated code) every trap does.
+- **Threads.** One caller at a time: the entry takes an owner word (the same thread may enter again from a callback; another waits), so two host threads cannot share the allocator by mistake. A library cannot start threads (`par_map`, a pool: E0218): the thread is the host's. `siq_live_objects() -> Int` counts the heap objects alive (a leak test: equal before and after).
+- **Two copies** load at once under two names, each with its own state. `--check-leaks` is refused (use `siq_live_objects`).
+
+**Code reload without a restart.** The host loads a copy of the library and loads the next copy when the build writes the file again (Windows will not write over a loaded DLL; the build writes the original, nothing holds it). `reload.Plugin` (`std.reload`, effects `!fs !ffi !unsafe`) does it:
+
+```
+var logic = reload.Plugin.new("target/{reload.plugin_file("logic")}", 250)   // logic.dll, liblogic.so, liblogic.dylib
+let _first = logic.load()                              // Res[(), Str]: err if the file is not there yet
+match logic.poll_secs(dt) {                            // each frame: Res[Bool, Str]
+    ok(true) => step = logic.symbol("step")            // a new version: take the addresses again
+    err(e) => title(e)                                 // new file does not load (yet): the old one stays
+    ok(false) => {}
+}
+```
+
+Copies are in `.siq-reload` next to the library, one at a time; `close()` removes the last, and `load()` the ones a crashed host left. The same bytes are not loaded twice, a file half written is `err` and read again at the next look. Call the symbols through `@fnptr` functions; the state is the host's `Ptr[State]`. `examples/hotlib` is a host with the logic as a library; its test builds the logic 20 times while it runs.

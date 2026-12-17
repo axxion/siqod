@@ -361,12 +361,12 @@ fn apks_are_signed_zip_archives() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `--exe`, `--lib` and `--apk` belong to the Android targets; `--target android` makes only APKs; an app may call C
+/// `--exe` and `--apk` belong to the Android and iOS targets (`--lib` also writes a shared library on Windows, Linux and macOS: `tests/dll.rs`); `--target android` makes only APKs; an app may call C
 /// functions of the system's libraries only (E0218).
 #[test]
 fn android_options_are_checked() {
     for (args, want) in [
-        (vec!["--target", "linux", "--exe"], "error: `--exe`, `--lib` and `--apk` are for the Android and iOS targets"),
+        (vec!["--target", "linux", "--exe"], "error: `--exe` and `--apk` are for the Android and iOS targets"),
         (vec!["--target", "android", "--lib"], "error: `--target android` builds an APK for both architectures; `--exe` and `--lib` need `android-arm64` or `android-x64`"),
     ] {
         let dir = common::program("hello.sq", HELLO);

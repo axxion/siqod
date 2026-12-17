@@ -4,30 +4,30 @@
 
 | Target | Output | Notes |
 |---|---|---|
-| `windows`, `linux`, `linux-arm64`, `linux-riscv64`, `macos` | executable | `macos` is a signed Mach-O for Apple Silicon; `linux-riscv64` is RV64GC, static, no C library (`E0218`), `std.simd` works; a `windows` executable embeds an `asInvoker` manifest |
+| `windows`, `linux`, `linux-arm64`, `linux-riscv64`, `macos` | executable | `macos` is a signed Mach-O for Apple Silicon; `linux-riscv64` is RV64GC, static, no C library (`E0218`), `std.simd` works; `windows` has an `asInvoker` manifest; `--lib`: `.dll`, `.so`, `.dylib` of the `@export(c)` functions (`siq topic ffi`) |
 | `android-arm64`, `android-x64`, `android` | `.apk` (`android` holds both) | `NativeActivity`, no Java; logcat tag `siq`; `--exe` for `adb shell`; `--lib` the shared object |
 | `ios-sim`, `ios-arm64` | `NAME.app` bundle | `--exe` writes the executable alone (`xcrun simctl spawn`) |
 | `wasm` | `NAME.wasm` | WASI preview 1; no sockets, files, C, `Ptr` or `asm` (`E0218`); tasks work; `@export(host)` functions are exports (below) |
 | `freestanding` | static ELF (x86-64) | `_start` returns the status in `rax`, the console address in `rdx`; no files, clocks, environment, network or C |
 | `freestanding-riscv64` | ELF kernel for QEMU `virt` | loaded at 0x80000000 (`-bios none -kernel`); output to the UART, the status ends the machine |
-| `uefi-x86_64` | `NAME.efi` (PE32+, subsystem 10) | a UEFI application; `io.print` goes to the firmware's console (below); no files, clocks, network or C (`E0218`) |
+| `uefi-x86_64` | `NAME.efi` (PE32+, subsystem 10) | a UEFI application; `io.print` goes to the firmware console (below); no files, clocks, network or C (`E0218`) |
 | `x86_64-none` | `NAME.elf` (ELF64, `ET_EXEC`) | a program for Ring 3 of your own kernel (below); `io.print` and `proc.exit` are system calls; `--base ADDRESS` |
 
 ```sh
 siq build app.sq                       # this host
 siq build app.sq --target linux-arm64
-siq build app.sq --target android      # signed .apk, run: adb install, output in logcat
-siq build app.sq --target ios-sim      # .app for the simulator, signed ad hoc by siq
+siq build app.sq --target android      # signed .apk: adb install, logcat
+siq build app.sq --target ios-sim      # .app for the simulator, signed ad hoc
 siq build app.sq --target wasm         # run with wasmtime
 ```
 
 ## Android
 
-`siq` makes and signs the APK (scheme v2, minimum SDK 24); the debug key is made once in `~/.siq/android-debug-key` (`SIQ_ANDROID_KEY` names another). Output goes to the system log (standard output info, standard error error, tag `siq`; a final `exit STATUS` under `siq-status`: 0, 101 after a trap, 102 for `--check-leaks`). C only in the NDK's public libraries.
+`siq` signs the APK (scheme v2, minimum SDK 24); the debug key is made once in `~/.siq/android-debug-key` (`SIQ_ANDROID_KEY`: another). Output goes to the system log (standard output info, standard error error, tag `siq`; a final `exit STATUS` under `siq-status`: 0, 101 after a trap, 102 for `--check-leaks`). C only in the NDK's public libraries.
 
 ## iOS
 
-`ios-sim` and `ios-arm64` write a bundle with `Info.plist` and an ad hoc signature `siq` makes. No UIKit: the app runs `main` and ends; output goes to its descriptors and the unified log (`siq-status: exit STATUS`).
+`ios-sim` and `ios-arm64` write a bundle with `Info.plist` and an ad hoc signature. No UIKit: the app runs `main` and ends; output goes to its descriptors and the unified log (`siq-status: exit STATUS`).
 
 A device runs only code signed with a certificate and profile of the user's Apple account, so for `ios-arm64`:
 
@@ -41,7 +41,7 @@ xcrun devicectl device install app --device UDID app.app
 xcrun devicectl device process launch --console --device UDID dev.me.app
 ```
 
-`devicectl` says "exit code 0" for every app: read `siq-status` in the log.
+`devicectl` says "exit code 0" for every app: read `siq-status`.
 
 ## wasm
 

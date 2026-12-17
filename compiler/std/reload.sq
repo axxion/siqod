@@ -1,0 +1,202 @@
+// Code that changes while the host runs (5.12w3, `siq topic ffi`): the logic of a game is a library built with `siq build --lib`; `reload.Plugin` loads a copy of it and loads the next copy when the build
+// writes the file again. Its calls into the system are `ffi.open` and the like, so it is `!fs !ffi !unsafe`: a package that is not granted them cannot load native code.
+/// The file name of a logic library built by `siq build --lib` from the source `stem.sq`: `stem.dll` on Windows, `libstem.so` on Linux, `libstem.dylib` on macOS (the system's own spelling, which is also what `siq build FILE --lib` writes by default: `NAME.dll`, `libNAME.so`, `libNAME.dylib`).
+pub fn plugin_file(stem:Str)->Str{
+if Int.os_windows(){
+"{stem}.dll"
+}else if Int.os_macos(){
+"lib{stem}.dylib"
+}else{
+"lib{stem}.so"
+}
+}
+/// Code that changes while the host runs (5.12w3, `siq topic ffi`): the logic of a game is a library built with `siq build --lib`; the host loads a **copy** of it and, when the build
+/// writes the library again, loads a copy of the new one and lets the old one go. The copy is the answer to Windows, which will not let a loaded DLL be written over (the build writes the
+/// original, which nothing has open; the copies are in a directory of their own, `.siq-reload` next to the library, and a host that ends leaves none behind).
+///
+///     var logic = reload.Plugin.new("target/{reload.plugin_file("logic")}", 250)
+///     let _first = logic.load()
+///     // every frame, with the state in memory the host owns:
+///     match logic.poll_secs(dt) { ok(true) => step = logic.symbol("step"), err(e) => title(e), _ => {} }
+///
+/// `poll` looks at the file every `every_ms` (a `Watcher`: size and time, then the content) and loads the new copy only when it opens: a library that is half written, or damaged, is
+/// `err` and the old one stays loaded, the look is made again at the next interval. After a `true` every address taken from the old library (`symbol`) is gone: take them again. What the
+/// library keeps in its own memory goes with it (the runtime of a library is its own, `siq topic ffi`): the host keeps the state in memory it owns and passes it to each call, in a
+/// `@layout(c)` struct that host and library both import from one file.
+pub struct Plugin{
+pub path:Str
+priv dir:Str
+priv w:asset_fs.Watcher
+priv lib:Opt[ffi.Lib]
+priv copy:Str
+priv digest:Str
+priv gen:Int
+priv pending:Bool
+priv retry_at:Int
+priv ms:Float
+}
+impl reload.Plugin{
+/// A logic library the build writes at `path`, looked at every `every_ms` milliseconds of the caller's clock; nothing is loaded yet (`load`).
+pub fn new(path:Str,every_ms:Int)->reload.Plugin{
+let at=reload.Plugin.slash(path)
+let dir=if at<0{"."}else{path.byte_slice(0,at)}
+reload.Plugin{path:path,dir:"{dir}/.siq-reload",w:asset_fs.Watcher.new(every_ms).watch("lib",path),lib:none,copy:"",digest:"",gen:0,pending:false,retry_at:0,ms:0.0}
+}
+/// This plugin asking the system to say when the library is written (`Watcher.notifier`) instead of looking at the file every interval; where the system cannot, it looks as before.
+pub fn with_notify(self,on:Bool)->reload.Plugin{
+var p=self
+p.w=p.w.with_notify(on)
+p
+}
+/// This plugin keeping its copies in `dir` instead of `.siq-reload` next to the library.
+pub fn with_dir(self,dir:Str)->reload.Plugin{
+var p=self
+p.dir=dir
+p
+}
+// The index of the last path separator, or -1.
+fn slash(path:Str)->Int{
+var at=-1
+for k in 0..path.byte_len(){
+let c=path.byte_at(k)
+if c==47 or c==92{
+at=k
+}
+}
+at
+}
+// The name of the file with its extension split off: (`logic`, `.dll`), (`liblogic`, `.so`).
+fn parts(self)->(Str,Str){
+let name=self.path.byte_slice(reload.Plugin.slash(self.path)+1,self.path.byte_len())
+var dot=-1
+for k in 1..name.byte_len(){
+if name.byte_at(k)==46{
+dot=k
+}
+}
+if dot<0{(name,"")}else{(name.byte_slice(0,dot),name.byte_slice(dot,name.byte_len()))}
+}
+/// Loads the library for the first time: removes the copies a host that crashed left, makes a copy of the file and opens it. `err` when the file is not there yet or does not load; `poll`
+/// loads it as soon as it does.
+pub fn load(mut self)->Res[(),Str]!fs!ffi!unsafe{
+let _made=fs.create_dir(self.dir)
+let (stem,ext)=self.parts()
+match fs.list_dir(self.dir){
+ok(names)=>{
+for n in names{
+if n.starts_with("{stem}.")and n.ends_with(ext){
+let _gone=fs.remove("{self.dir}/{n}")
+}
+}
+}
+err(_)=>{}
+}
+self.w.prime()
+self.pending=false
+match self.open_copy(){
+ok(_)=>ok(())
+err(e)=>err(e)
+}
+}
+// A copy of the file under a name that is free, opened; the library that was loaded is closed and its copy removed. The file is read once: the bytes that are hashed are the bytes that are
+// copied and loaded, so a file read while the build was still writing it, then read again whole, is not loaded twice (`ok(false)`: the same bytes as the loaded library).
+fn open_copy(mut self)->Res[Bool,Str]!fs!ffi!unsafe{
+let (stem,ext)=self.parts()
+var n=self.gen+1
+var target="{self.dir}/{stem}.{n}{ext}"
+while fs.exists(target){
+n+=1
+target="{self.dir}/{stem}.{n}{ext}"
+}
+let bytes=match fs.read_bytes(self.path){
+ok(b)=>b
+err(e)=>return err("cannot read `{self.path}`: {e}")
+}
+let sum=asset_fs.digest(bytes)
+if self.lib.is_some()and sum==self.digest{
+return ok(false)
+}
+match fs.write_bytes(target,bytes){
+ok(_)=>{}
+err(e)=>return err("cannot copy `{self.path}`: {e}")
+}
+let name=if reload.Plugin.slash(target)<0{"./{target}"}else{target}
+match ffi.open(name){
+ok(fresh)=>{
+match self.lib{
+some(old)=>{
+old.close()
+let _gone=fs.remove(self.copy)
+}
+none=>{}
+}
+self.lib=some(fresh)
+self.copy=target
+self.digest=sum
+self.gen=n
+ok(true)
+}
+err(e)=>{
+let _gone=fs.remove(target)
+err(e)
+}
+}
+}
+/// `ok(true)` when a new version was loaded by this call (take the symbols again), `ok(false)` when nothing changed or the interval has not passed, `err` when the library changed and
+/// the new file does not load (yet): the old one stays and the look is made again at the next interval. `now_ms` is the caller's clock in milliseconds.
+pub fn poll(mut self,now_ms:Int)->Res[Bool,Str]!fs!ffi!unsafe{
+if not self.w.poll(now_ms).is_empty(){
+self.pending=true
+self.retry_at=0
+}
+if not self.pending or now_ms<self.retry_at{
+return ok(false)
+}
+// A build that writes the file again leaves it gone for a moment: nothing to load, nothing wrong; wait for it.
+if not fs.exists(self.path){
+return ok(false)
+}
+match self.open_copy(){
+ok(did)=>{
+self.pending=false
+ok(did)
+}
+err(e)=>{
+self.retry_at=now_ms+self.w.every_ms
+err(e)
+}
+}
+}
+/// `poll` with the seconds a frame took (added up on the clock of this value).
+pub fn poll_secs(mut self,dt:Float)->Res[Bool,Str]!fs!ffi!unsafe{
+self.ms=self.ms+dt*1000.0
+self.poll(self.ms.round().to[Int]())
+}
+/// The address of the function `name` of the library now loaded (call it through a `@fnptr` function), `none` when there is none or nothing is loaded.
+pub fn symbol(self,name:Str)->Opt[Ptr[U8]]!ffi!unsafe{
+match self.lib{
+some(l)=>l.symbol(name)
+none=>none
+}
+}
+/// How many libraries were loaded: 0 before the first, 1 after it, one more for each reload (the number in the name of the copy).
+pub fn version(self)->Int{
+self.gen
+}
+/// Whether a library is loaded.
+pub fn loaded(self)->Bool{
+self.lib.is_some()
+}
+/// Unloads the library and removes its copy (a host that ends without it leaves the copy for the next `load` to remove).
+pub fn close(mut self)!fs!ffi!unsafe{
+match self.lib{
+some(l)=>{
+l.close()
+let _gone=fs.remove(self.copy)
+}
+none=>{}
+}
+self.lib=none
+self.w.close()
+}
+}

@@ -131,11 +131,14 @@ priv marks:Map[Str,Str]
 priv armed:Bool
 priv next_ms:Int
 priv last:List[Str]
+priv safe_ms:Int
+priv notify:Bool
+priv note:Opt[asset_fs.Notifier]
 }
 impl asset_fs.Watcher{
 /// A watcher of nothing yet that looks every `every_ms` milliseconds (0: at every poll).
 pub fn new(every_ms:Int)->asset_fs.Watcher{
-asset_fs.Watcher{every_ms:every_ms,deep:false,names:[],paths:[],exts:[],marks:Map.new(),armed:false,next_ms:0,last:[]}
+asset_fs.Watcher{every_ms:every_ms,deep:false,names:[],paths:[],exts:[],marks:Map.new(),armed:false,next_ms:0,last:[],safe_ms:0,notify:false,note:none}
 }
 /// This watcher, also watching the file `path` for the asset `name` (the same name for several files is one asset; a file that is not there yet is watched
 /// for its appearing).
@@ -155,6 +158,78 @@ pub fn with_deep(self,deep:Bool)->asset_fs.Watcher{
 var w=self
 w.deep=deep
 w
+}
+/// This watcher asking the system to say when a watched file changes (`ReadDirectoryChangesW` on Windows, `inotify` on Linux, `kqueue` on macOS; `asset_fs.Notifier`), armed by `prime`. A look
+/// of an idle watcher is then one non-blocking call a `poll`, not a `fs.metadata` a file at each interval: a change is looked at as soon as the system reports it, whatever the interval,
+/// and with no report the files are looked at only every few seconds (in case a report was lost). It is **off by default**: the interval is the contract of `poll` (a test with a clock
+/// of its own means it), and a report comes from the system when it likes. Where there is no call (`fs.memory()`, the interpreter, a path the system cannot watch, over 256 paths on macOS) the
+/// watcher polls as before (`notifying` says which). Nothing else changes: the same `poll`, the same names.
+pub fn with_notify(self,on:Bool)->asset_fs.Watcher{
+var w=self
+w.notify=on
+w
+}
+/// Whether the system is reporting for this watcher (after `prime`).
+pub fn notifying(self)->Bool{
+match self.note{
+some(n)=>n.active()
+none=>false
+}
+}
+/// Gives back what `with_notify` took from the system; the watcher polls afterwards.
+pub fn close(mut self)!fs{
+match self.note{
+some(n)=>{
+var m=n
+m.close()
+}
+none=>{}
+}
+self.note=none
+}
+// The index of the last path separator, or -1.
+fn slash(path:Str)->Int{
+var at=-1
+for k in 0..path.byte_len(){
+let c=path.byte_at(k)
+if c==47 or c==92{
+at=k
+}
+}
+at
+}
+// The directories and files the notifier is asked about: a directory entry is the directories under it (with their subtrees), a file is its parent directory.
+fn arm(self)->asset_fs.Notifier!fs{
+var dirs:List[(Str,Bool)]=[]
+var files:List[Str]=[]
+for i in 0..self.paths.len(){
+let p=self.paths[i]
+match fs.metadata(p){
+ok(m)=>{
+if m.is_dir{
+for d in asset_fs.Notifier.dirs_under(p){
+dirs.push((d,true))
+}
+// kqueue says a directory gained or lost a name, not that a file in it was written: each file is watched too (the limit of the notifier then applies)
+if Int.os_macos(){
+for f in asset_fs.Watcher.walk(p,self.exts[i],true){
+files.push(f)
+}
+}
+}else{
+files.push(p)
+let at=asset_fs.Watcher.slash(p)
+dirs.push((if at<0{"."}else if at==0{"/"}else{p.byte_slice(0,at)},false))
+}
+}
+err(_)=>{
+// not there yet: the directory it will appear in
+let at=asset_fs.Watcher.slash(p)
+dirs.push((if at<0{"."}else if at==0{"/"}else{p.byte_slice(0,at)},false))
+}
+}
+}
+asset_fs.Notifier.open(dirs,files)
 }
 // The files of one entry, in order: a file is itself; a directory is what is under it with the extension.
 fn walk(path:Str,ext:Str,top:Bool)->List[Str]!fs{
@@ -239,12 +314,36 @@ pub fn prime(mut self)!fs{
 self.marks=self.scan()
 self.armed=false
 self.last=[]
+if self.notify{
+self.close()
+let n=self.arm()
+self.note=if n.active(){some(n)}else{none}
+}
 }
 /// The names of the assets with a changed file since the last look, sorted, each once; `[]` when the interval has not passed (nothing is read then) or nothing
 /// changed. `now_ms` is the caller's clock in milliseconds: a frame loop adds up its `dt`, a test passes numbers; a clock that goes backwards by more than
 /// the interval makes the next call look at once.
 pub fn poll(mut self,now_ms:Int)->List[Str]!fs{
-if self.armed and now_ms<self.next_ms and now_ms>=self.next_ms-self.every_ms{
+// With the system's reports (`with_notify`) the interval is not what decides: a report is looked at at once, and without one the files are looked at only every few seconds.
+var reported=false
+var listening=false
+match self.note{
+some(n)=>{
+var m=n
+reported=m.fired()
+self.note=some(m)
+listening=m.active()
+}
+none=>{}
+}
+if listening{
+let wait=asset_fs.Notifier.safety(self.every_ms)
+if not reported and self.armed and now_ms<self.safe_ms and now_ms>=self.safe_ms-wait{
+return []
+}
+self.safe_ms=now_ms+wait
+self.armed=false
+}else if self.armed and now_ms<self.next_ms and now_ms>=self.next_ms-self.every_ms{
 return []
 }
 self.armed=true
@@ -416,6 +515,12 @@ var l=self
 l.w=l.w.with_deep(deep)
 l
 }
+/// This set listening to the system for changes (`Watcher.with_notify`; set it before `load`).
+pub fn with_notify(self,on:Bool)->asset_fs.Live{
+var l=self
+l.w=l.w.with_notify(on)
+l
+}
 /// Reads every file (version 1; a file that is not there has no bytes yet) and takes the state changes are measured against. Call it once, before the first poll.
 pub fn load(mut self)!fs{
 self.w.prime()
@@ -559,6 +664,425 @@ err(_)=>none
 pub fn hand_over[T:Json](self,state:T)!fs!proc{
 let _k=self.keep(state)
 proc.exit(asset_fs.Reload.reload_status())
+}
+}
+// ---- notices of the system in place of polling (5.12w4)
+// The library loader of the system, bound by name at run time (the same calls as `std.ffi`; this module owns its calls into the system as `fs`, `effects.owned_effect`, so a `Watcher` that
+// listens has the effects of one that polls).
+@link("kernel32")
+extern "c" {
+@symbol("LoadLibraryA")
+fn asset_fs_w32_load(name:Ptr[U8])->Ptr[U8]
+@symbol("GetProcAddress")
+fn asset_fs_w32_symbol(lib:Ptr[U8],name:Ptr[U8])->Ptr[U8]
+}
+@link("libdl.so.2")
+extern "c" {
+@symbol("dlopen")
+fn asset_fs_dlopen(name:Ptr[U8],flags:I32)->Ptr[U8]
+@symbol("dlsym")
+fn asset_fs_dlsym(lib:Ptr[U8],name:Ptr[U8])->Ptr[U8]
+}
+extern "c" {
+@fnptr
+fn asset_fs_nf_i(f:Ptr[U8],a:Int,b:Int,c:Int,d:Int,e:Int,g:Int,h:Int,i:Int)->I32
+@fnptr
+fn asset_fs_nf_l(f:Ptr[U8],a:Int,b:Int,c:Int,d:Int,e:Int,g:Int,h:Int,i:Int)->Int
+}
+/// The notice of the system that a file under some directories changed, as a value to ask (`fired`): `ReadDirectoryChangesW` on Windows (one overlapped call a directory, looked at without
+/// waiting), `inotify` on Linux (a non-blocking descriptor), `kqueue` on macOS (a vnode event on each directory and file, `O_EVTONLY`; FSEvents wants a run loop and a callback on a thread that
+/// the runtime owns, and a few hundred descriptors are what a watched project needs; more than 256 paths and the notifier is not active). Calls into the system only, no thread, no new host
+/// call. `Watcher.with_notify` uses it; it can be used alone: `open`, `fired`, `close`.
+pub struct Notifier{
+priv kind:Int
+priv fd:Int
+priv lib:Ptr[U8]
+priv fns:List[Ptr[U8]]
+priv hs:List[Int]
+priv deep:List[Bool]
+priv bufs:List[Ptr[U8]]
+priv ovs:List[Ptr[U8]]
+priv scratch:Opt[Ptr[U8]]
+priv watched:List[Str]
+}
+impl asset_fs.Notifier{
+/// A notifier that watches nothing: `active` is false and `fired` never is.
+pub fn off()->asset_fs.Notifier!fs{
+unsafe{
+asset_fs.Notifier{kind:0,fd:-1,lib:Ptr.null(),fns:[],hs:[],deep:[],bufs:[],ovs:[],scratch:none,watched:[]}
+}
+}
+/// Whether the system is reporting for this notifier.
+pub fn active(self)->Bool{
+self.kind!=0
+}
+/// The milliseconds between two looks of a quiet watcher: eight intervals, and not less than two seconds.
+pub fn safety(every_ms:Int)->Int{
+if every_ms*8>2000{every_ms*8}else{2000}
+}
+/// `dir` and every directory under it (not the hidden ones), as paths.
+pub fn dirs_under(dir:Str)->List[Str]!fs{
+var out=[dir]
+let base=if dir.ends_with("/"){dir.byte_slice(0,dir.byte_len()-1)}else{dir}
+match fs.list_dir(dir){
+ok(names)=>{
+for n in names{
+if not n.starts_with("."){
+let sub="{base}/{n}"
+match fs.metadata(sub){
+ok(m)=>{
+if m.is_dir{
+for d in asset_fs.Notifier.dirs_under(sub){
+out.push(d)
+}
+}
+}
+err(_)=>{}
+}
+}
+}
+}
+err(_)=>{}
+}
+out
+}
+// The text as UTF-16, little endian, with the end mark (Windows paths).
+fn wide(text:Str)->Ptr[U8]!fs{
+unsafe{
+var units:List[Int]=[]
+for c in text.chars(){
+let n=c.code()
+if n>=65536{
+let m=n-65536
+units.push(55296+m/1024)
+units.push(56320+m%1024)
+}else{
+units.push(n)
+}
+}
+let img=asset_fs.Notifier.zeroed(2*units.len()+2)
+for k in 0..units.len(){
+asset_fs.Notifier.put8(img,2*k,units[k]%256)
+asset_fs.Notifier.put8(img,2*k+1,units[k]/256)
+}
+img
+}
+}
+// Memory of our own for what the system reads and writes: zeroed bytes, a byte, a number of 4 or 8 bytes (little endian), and a C string.
+fn zeroed(n:Int)->Ptr[U8]!fs{
+unsafe{
+let p:Ptr[U8]=Ptr.alloc(n)
+p
+}
+}
+fn put8(p:Ptr[U8],at:Int,v:Int)!fs{
+unsafe{
+p.offset(at).write(v.to[U8]())
+}
+}
+fn put_le(p:Ptr[U8],at:Int,v:Int,n:Int)!fs{
+var x=v
+for k in 0..n{
+asset_fs.Notifier.put8(p,at+k,x%256)
+x=x/256
+}
+}
+fn cstr(text:Str)->Ptr[U8]!fs{
+unsafe{
+let n=text.byte_len()
+let p:Ptr[U8]=Ptr.alloc(n+1)
+for k in 0..n{
+p.offset(k).write(text.byte_at(k).to[U8]())
+}
+p
+}
+}
+fn release(p:Ptr[U8])!fs{
+unsafe{
+p.free()
+}
+}
+// A library of the system that is loaded already (kernel32, libc, libSystem): its handle, null when there is none.
+fn load_library(name:Str)->Ptr[U8]!fs{
+unsafe{
+let c=asset_fs.Notifier.cstr(name)
+var h:Ptr[U8]=Ptr.null()
+if Int.os_windows(){
+h=asset_fs_w32_load(c)
+}else{
+h=asset_fs_dlopen(c,2)
+}
+asset_fs.Notifier.release(c)
+h
+}
+}
+fn find_symbol(lib:Ptr[U8],name:Str)->Ptr[U8]!fs{
+unsafe{
+let c=asset_fs.Notifier.cstr(name)
+var p:Ptr[U8]=Ptr.null()
+if Int.os_windows(){
+p=asset_fs_w32_symbol(lib,c)
+}else{
+p=asset_fs_dlsym(lib,c)
+}
+asset_fs.Notifier.release(c)
+p
+}
+}
+// The functions `names` of the library `lib_name`, in order; none when it or one of them is not there.
+fn symbols(lib_name:Str,names:List[Str])->Opt[(Ptr[U8],List[Ptr[U8]])]!fs{
+unsafe{
+let lib=asset_fs.Notifier.load_library(lib_name)
+if lib.is_null(){
+return none
+}
+var out:List[Ptr[U8]]=[]
+for name in names{
+let p=asset_fs.Notifier.find_symbol(lib,name)
+if p.is_null(){
+return none
+}
+out.push(p)
+}
+some((lib,out))
+}
+}
+// A call of a function of the library: integer arguments only (a pointer is its address), a 32-bit result or a 64-bit one.
+fn call_i(self,k:Int,a:Int,b:Int,c:Int,d:Int,e:Int,g:Int,h:Int,i:Int)->Int!fs{
+unsafe{
+asset_fs_nf_i(self.fns[k],a,b,c,d,e,g,h,i).to[Int]()
+}
+}
+fn call_l(self,k:Int,a:Int,b:Int,c:Int,d:Int,e:Int,g:Int,h:Int,i:Int)->Int!fs{
+unsafe{
+asset_fs_nf_l(self.fns[k],a,b,c,d,e,g,h,i)
+}
+}
+fn address(p:Ptr[U8])->Int!fs{
+unsafe{
+p.addr().to[Int]()
+}
+}
+/// Asks the system to report changes in the directories `dirs` (each with whether the directories below it count) and in the files `files`; a notifier that is not active when the
+/// system has no such call here, a path it cannot open or the limit of 256 is reached.
+pub fn open(dirs:List[(Str,Bool)],files:List[Str])->asset_fs.Notifier!fs{
+if dirs.is_empty()and files.is_empty(){
+return asset_fs.Notifier.off()
+}
+if dirs.len()+files.len()>256{
+return asset_fs.Notifier.off()
+}
+if Int.os_windows(){
+return asset_fs.Notifier.open_windows(dirs)
+}
+if Int.os_macos(){
+return asset_fs.Notifier.open_macos(dirs,files)
+}
+asset_fs.Notifier.open_linux(dirs)
+}
+fn open_windows(dirs:List[(Str,Bool)])->asset_fs.Notifier!fs{
+let found=match asset_fs.Notifier.symbols("kernel32",["CreateFileW","ReadDirectoryChangesW","GetOverlappedResult","CloseHandle","CancelIoEx"]){
+some(f)=>f
+none=>return asset_fs.Notifier.off()
+}
+var n=asset_fs.Notifier.off()
+n.kind=1
+n.lib=found.0
+n.fns=found.1
+n.scratch=some(asset_fs.Notifier.zeroed(16))
+for d in dirs{
+let w=asset_fs.Notifier.wide(d.0)
+// FILE_LIST_DIRECTORY, share all, open existing, backup semantics and overlapped
+let h=n.call_l(0,asset_fs.Notifier.address(w),1,7,0,3,1107296256,0,0)
+asset_fs.Notifier.release(w)
+if h==-1 or h==0{
+n.close()
+return asset_fs.Notifier.off()
+}
+n.hs.push(h)
+n.deep.push(d.1)
+n.bufs.push(asset_fs.Notifier.zeroed(65536))
+n.ovs.push(asset_fs.Notifier.zeroed(32))
+n.watched.push(d.0)
+n.ask(n.hs.len()-1)
+}
+n
+}
+// ReadDirectoryChangesW for the directory k: file and directory names, size, last write, creation.
+fn ask(self,k:Int)!fs{
+let ov=self.ovs[k]
+asset_fs.Notifier.put_le(ov,0,0,32)
+let scratch=self.scratch.unwrap()
+let _r=self.call_i(1,self.hs[k],asset_fs.Notifier.address(self.bufs[k]),65536,if self.deep[k]{1}else{0},91,asset_fs.Notifier.address(scratch),asset_fs.Notifier.address(ov),0)
+}
+fn open_linux(dirs:List[(Str,Bool)])->asset_fs.Notifier!fs{
+var found:Opt[(Ptr[U8],List[Ptr[U8]])]=none
+for name in["libc.so.6","libc.so"]{
+if found.is_none(){
+found=asset_fs.Notifier.symbols(name,["inotify_init1","inotify_add_watch","read","close"])
+}
+}
+let c=match found{
+some(f)=>f
+none=>return asset_fs.Notifier.off()
+}
+var n=asset_fs.Notifier.off()
+n.kind=2
+n.lib=c.0
+n.fns=c.1
+n.scratch=some(asset_fs.Notifier.zeroed(4096))
+// IN_NONBLOCK
+n.fd=n.call_i(0,2048,0,0,0,0,0,0,0)
+if n.fd<0{
+return asset_fs.Notifier.off()
+}
+var added=0
+for d in dirs{
+unsafe{
+let path=asset_fs.Notifier.cstr(d.0)
+// IN_MODIFY, ATTRIB, CLOSE_WRITE, MOVED_FROM, MOVED_TO, CREATE, DELETE, DELETE_SELF, MOVE_SELF
+let wd=n.call_i(1,n.fd,asset_fs.Notifier.address(path),4046,0,0,0,0,0)
+asset_fs.Notifier.release(path)
+if wd>=0{
+added+=1
+n.watched.push(d.0)
+}
+}
+}
+if added==0{
+n.close()
+return asset_fs.Notifier.off()
+}
+n
+}
+fn open_macos(dirs:List[(Str,Bool)],files:List[Str])->asset_fs.Notifier!fs{
+let found=match asset_fs.Notifier.symbols("libSystem.B.dylib",["kqueue","open","close","kevent"]){
+some(f)=>f
+none=>return asset_fs.Notifier.off()
+}
+var n=asset_fs.Notifier.off()
+n.kind=3
+n.lib=found.0
+n.fns=found.1
+n.scratch=some(asset_fs.Notifier.zeroed(256))
+n.fd=n.call_i(0,0,0,0,0,0,0,0,0)
+if n.fd<0{
+return asset_fs.Notifier.off()
+}
+for d in dirs{
+n.watched.push(d.0)
+}
+for f in files{
+n.watched.push(f)
+}
+if not n.attach(){
+n.close()
+return asset_fs.Notifier.off()
+}
+n
+}
+// kqueue: a descriptor for each watched path (`O_EVTONLY`) and a vnode filter on it: delete, write, extend, attribute, rename, revoke.
+fn attach(mut self)->Bool!fs{
+let ev=asset_fs.Notifier.zeroed(32)
+var good=true
+for p in self.watched{
+let path=asset_fs.Notifier.cstr(p)
+let fd=self.call_i(1,asset_fs.Notifier.address(path),32768,0,0,0,0,0,0)
+asset_fs.Notifier.release(path)
+if fd<0{
+good=false
+continue
+}
+self.hs.push(fd)
+// struct kevent { ident, filter: i16 = EVFILT_VNODE (-4), flags: u16 = EV_ADD | EV_CLEAR, fflags: u32, data: i64, udata }
+asset_fs.Notifier.put_le(ev,0,fd,8)
+asset_fs.Notifier.put_le(ev,8,65532,2)
+asset_fs.Notifier.put_le(ev,10,33,2)
+asset_fs.Notifier.put_le(ev,12,111,4)
+asset_fs.Notifier.put_le(ev,16,0,16)
+let _r=self.call_i(3,self.fd,asset_fs.Notifier.address(ev),1,0,0,0,0,0)
+}
+asset_fs.Notifier.release(ev)
+good or not self.hs.is_empty()
+}
+fn detach(mut self)!fs{
+for h in self.hs{
+let _c=self.call_i(2,h,0,0,0,0,0,0,0)
+}
+self.hs=[]
+}
+/// Whether the system reported a change in a watched place since the last call, without waiting; false when it is not active. On macOS the descriptors are opened again (a file that was
+/// replaced is another file).
+pub fn fired(mut self)->Bool!fs{
+if self.kind==1{
+var any=false
+let scratch=self.scratch.unwrap()
+for k in 0..self.hs.len(){
+let done=self.call_i(2,self.hs[k],asset_fs.Notifier.address(self.ovs[k]),asset_fs.Notifier.address(scratch),0,0,0,0,0)
+if done!=0{
+any=true
+self.ask(k)
+}
+}
+return any
+}
+if self.kind==2{
+var any=false
+let scratch=self.scratch.unwrap()
+loop{
+let got=self.call_l(2,self.fd,asset_fs.Notifier.address(scratch),4096,0,0,0,0,0)
+if got<=0{
+break
+}
+any=true
+}
+return any
+}
+if self.kind==3{
+let scratch=self.scratch.unwrap()
+// kevent(kq, none, 0, events, 4, a timeout of zero): the events that are there, not waiting
+asset_fs.Notifier.put_le(scratch,200,0,16)
+let got=self.call_i(3,self.fd,0,0,asset_fs.Notifier.address(scratch),4,asset_fs.Notifier.address(scratch)+200,0,0)
+if got>0{
+self.detach()
+let _again=self.attach()
+return true
+}
+return false
+}
+false
+}
+/// Gives the handles back; the notifier is not active afterwards.
+pub fn close(mut self)!fs{
+if self.kind==1{
+// The call that is pending writes into its buffer and its OVERLAPPED when it ends: cancel it and wait for the end before the memory goes back.
+let scratch=self.scratch.unwrap()
+for k in 0..self.hs.len(){
+let _x=self.call_i(4,self.hs[k],asset_fs.Notifier.address(self.ovs[k]),0,0,0,0,0,0)
+let _y=self.call_i(2,self.hs[k],asset_fs.Notifier.address(self.ovs[k]),asset_fs.Notifier.address(scratch),1,0,0,0,0)
+let _c=self.call_i(3,self.hs[k],0,0,0,0,0,0,0)
+}
+for b in self.bufs{
+asset_fs.Notifier.release(b)
+}
+for o in self.ovs{
+asset_fs.Notifier.release(o)
+}
+}else if self.kind==2{
+let _c=self.call_i(3,self.fd,0,0,0,0,0,0,0)
+}else if self.kind==3{
+self.detach()
+let _c=self.call_i(2,self.fd,0,0,0,0,0,0,0)
+}
+match self.scratch{
+some(s)=>asset_fs.Notifier.release(s)
+none=>{}
+}
+self.kind=0
+self.hs=[]
+self.bufs=[]
+self.ovs=[]
+self.scratch=none
 }
 }
 test"live assets are read again under the same name when the file changes"{

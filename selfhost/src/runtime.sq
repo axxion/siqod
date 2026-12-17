@@ -101,6 +101,9 @@ pub heap_pad:Int
 pub contain:Int
 // 9.20 S1e: where the data holds the cache of freed large blocks (`LC_BYTES` bytes, see `lc_lock`), or -1 (no cache: every target but x86-64 Windows and Linux).
 pub lcache:Int
+// 5.12w1 (a shared library): the data offset of the word that heads the chain of the allocator's chunks (the first word of a chunk is the one before it, blocks start 16 bytes in)
+// so that unloading gives them back, or -1 for a program. The two words after it are zero: the initial stack of a library that has no arguments and no environment.
+pub lib:Int
 }
 // The code of 9.314 at the end of an entry (x86-64 Windows and Linux): the stack pointer is rounded down to a page (the system starts a program at a different place in its
 // first page every time) and lowered by `stack_pad` (0 to 4096), with a store at each new top so that a Windows stack grows by its guard page, one page at a time.
@@ -3688,11 +3691,22 @@ emit_linux_shim(mut a)
 }else{
 emit_x64_shim(mut a)
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib)
 entry
 }
 // Emit the Linux entry point and runtime routines; returns the entry label.
 pub fn emit_linux(mut a:x64.Asm,main:Int,rt:Runtime,mut strings:Strings,opts:RuntimeOptions)->Int{
+emit_linux_image(mut a,main,rt,mut strings,opts,-1)
+}
+/// The runtime of a shared object (5.12w2, `siq build --lib --target linux`): the Linux runtime with `init` and `fini` for the loader in place of the start of a program (`fini` is the label
+/// the caller made, bound here). `init` gives the runtime an empty initial stack (no arguments, no environment: a library is not the program that loaded it) and nothing else: no signal
+/// handler is installed (the host's stay), the data is zero and the allocator takes its memory when first asked; `fini`, when the last `dlclose` comes, gives the allocator's chunks back
+/// (`munmap`). Returns the label of `init`.
+pub fn emit_linux_dll(mut a:x64.Asm,rt:Runtime,mut strings:Strings,opts:RuntimeOptions,fini:Int)->Int{
+emit_linux_image(mut a,-1,rt,mut strings,opts,fini)
+}
+fn emit_linux_image(mut a:x64.Asm,main:Int,rt:Runtime,mut strings:Strings,opts:RuntimeOptions,fini:Int)->Int{
+let lib=opts.lib>=0
 let newline=str_label(mut a,mut strings,"\n")
 let prefix=str_label(mut a,mut strings,"error: ")
 let leaked=str_label(mut a,mut strings,"memory leaked: objects are still alive at exit")
@@ -3706,6 +3720,30 @@ let crash=a.new_label()
 a.align(16,0xCC)
 let entry=a.new_label()
 a.bind(entry)
+if lib{
+a.lea(RAX,x64.mem_data(opts.lib+8))
+a.store(B64,x64.mem_data(D_START),RAX)
+a.ret()
+a.align(16,0xCC)
+a.bind(fini)
+a.push(RBX)
+let next=a.new_label()
+let done=a.new_label()
+a.load(B64,RBX,x64.mem_data(opts.lib))
+a.store_imm(B64,x64.mem_data(opts.lib),0)
+a.bind(next)
+a.test_rr(B64,RBX,RBX)
+a.jcc(x64.CC_E,done)
+a.mov_rr(B64,RDI,RBX)
+a.load(B64,RBX,x64.mem_base(RBX,0))
+a.mov_ri(RSI,CHUNK)
+a.mov_ri(RAX,SYS_MUNMAP)
+a.syscall()
+a.jmp(next)
+a.bind(done)
+a.pop(RBX)
+a.ret()
+}else{
 // AArch64 (`linux-arm64`): the translated code's stack pointer x28 starts as `sp`.
 if a.arm{
 a.c_entry()
@@ -3803,10 +3841,11 @@ a.jmp(crash)
 a.bind(other)
 a.lea(RDI,x64.Mem.MLabel(fault))
 a.jmp(crash)
+}
 if a.arm or a.rv{
 emit_linux_shim(mut a)
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib)
 entry
 }
 // x86-64 system calls the Linux runtime makes that keep their arguments on AArch64 Linux: (x86-64 number,
@@ -3978,7 +4017,7 @@ a.ret()
 // `print`, `trap`, `alloc` and `free` over Linux system calls.
 // With `log` (not -1) output goes to the Android log routine at that label and a trap ends at `quit` (rdi: the
 // status) instead of the process.
-fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int,threads:Bool,count_at:Int,heap_pad:Int,contain:Int,lcache:Int){
+fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int,threads:Bool,count_at:Int,heap_pad:Int,contain:Int,lcache:Int,lib:Int){
 // print(rdi: Str)
 a.align(16,0xCC)
 a.bind(rt.print)
@@ -4120,6 +4159,16 @@ a.mov_ri(R9,CHUNK)
 a.alu_rr(x64.ALU_ADD,B64,R9,RAX)
 a.store(B64,x64.mem_base(R8,B_CHUNK_END),R9)
 a.alu_ri(x64.ALU_ADD,B64,RAX,heap_pad)
+a.store(B64,x64.mem_base(R8,B_CHUNK_PTR),RAX)
+}else if lib>=0{
+// A shared object: the chunk joins the chain that `fini` gives back (its first word is the one before it); blocks start 16 bytes in.
+a.mov_rr(B64,R10,RAX)
+a.xchg(x64.mem_data(lib),R10)
+a.store(B64,x64.mem_base(RAX,0),R10)
+a.mov_ri(R9,CHUNK)
+a.alu_rr(x64.ALU_ADD,B64,R9,RAX)
+a.store(B64,x64.mem_base(R8,B_CHUNK_END),R9)
+a.alu_ri(x64.ALU_ADD,B64,RAX,16)
 a.store(B64,x64.mem_base(R8,B_CHUNK_PTR),RAX)
 }else{
 a.store(B64,x64.mem_base(R8,B_CHUNK_PTR),RAX)
@@ -5063,6 +5112,16 @@ const ALT_STACK=65536
 // crash handler are called by C code. With `app` (not -1), the data offset of the `IOS_DATA` bytes, it is the
 // runtime of an iOS app (`emit_ios_log`), whose two format strings are at the labels `formats` (`emit_ios_formats`).
 pub fn emit_macos(mut a:x64.Asm,main:Int,rt:Runtime,mut strings:Strings,opts:RuntimeOptions,app:Int,formats:List[Int])->Int{
+emit_macos_image(mut a,main,rt,mut strings,opts,app,formats)
+}
+/// The runtime of a dynamic library (5.12w2, `siq build --lib --target macos`): the macOS runtime without the start of a program: no code runs when dyld loads the image (the
+/// data is zero, the initial stack of a library with no arguments is made by the first call), no handler of signals is installed (the host's stay), and there is nothing to run
+/// when it is unloaded (the allocator's chunks stay mapped: a `.dylib` has no hook for it here). Returns the label of a `ret`, which nothing calls.
+pub fn emit_macos_dll(mut a:x64.Asm,rt:Runtime,mut strings:Strings,opts:RuntimeOptions)->Int{
+emit_macos_image(mut a,-1,rt,mut strings,opts,-1,[])
+}
+fn emit_macos_image(mut a:x64.Asm,main:Int,rt:Runtime,mut strings:Strings,opts:RuntimeOptions,app:Int,formats:List[Int])->Int{
+let lib=opts.lib>=0
 let newline=str_label(mut a,mut strings,"\n")
 let prefix=str_label(mut a,mut strings,"error: ")
 let leaked=str_label(mut a,mut strings,"memory leaked: objects are still alive at exit")
@@ -5075,6 +5134,11 @@ let crash=a.new_label()
 a.align(16,0xCC)
 let entry=a.new_label()
 a.bind(entry)
+let log=if app>=0{a.new_label()}else{-1}
+let quit=if app>=0{a.new_label()}else{-1}
+if lib{
+a.ret()
+}else{
 a.c_entry()
 a.lea(RAX,x64.mem_base(RSI,-8))
 a.store(B64,x64.mem_data(D_START),RAX)
@@ -5118,8 +5182,6 @@ a.call(rt.trap_code)
 a.bind(okl)
 }
 a.mov_ri(RDI,0)
-let log=if app>=0{a.new_label()}else{-1}
-let quit=if app>=0{a.new_label()}else{-1}
 if app>=0{
 a.jmp(quit)
 }else{
@@ -5150,11 +5212,12 @@ a.jmp(crash)
 a.bind(other)
 a.lea(RDI,x64.Mem.MLabel(fault))
 a.jmp(crash)
+}
 emit_shim(mut a,opts.threads)
 if app>=0{
 emit_ios_log(mut a,log,quit,app,formats[0],formats[1])
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib)
 entry
 }
 // macOS: `r` bytes fewer taken from the system (atomically when threads run). Clobbers `t`.
@@ -5694,6 +5757,11 @@ pub const C_BLOCK=168
 pub const C_OWNER=80
 pub const C_TRAPS=88
 pub const C_SLOT=128
+// A library (5.12w1): the room for the message of the last contained trap (a C string), and the two functions of the runtime a host asks it with.
+pub const LIB_TRAP=264
+pub const LIB_TRAP_COUNT="siq_trap_count"
+pub const LIB_TRAP_TEXT="siq_trap_message"
+pub const LIB_LIVE="siq_live_objects"
 // The record of a step that contains traps, built on the stack by `sys_try_step` (from the lowest address): the address to go on at, the previous `TOP`, the number of locks
 // held before the step, r15, r14, r13, r12, rbx, rbp, and the thread's words.
 pub const R_LAND=0
@@ -6271,6 +6339,16 @@ a.store(B64,x64.mem_base(RSP,48),RAX)
 }
 // Emit the Windows entry point and runtime routines; returns the entry label.
 pub fn emit_windows(mut a:x64.Asm,main:Int,rt:Runtime,mut strings:Strings,opts:RuntimeOptions)->Int{
+emit_windows_image(mut a,main,rt,mut strings,opts)
+}
+/// The runtime of a DLL (5.12w1): the Windows runtime with `DllMain` as its entry in place of the start of a program. Attach does nothing (the data is zero and the
+/// allocator takes its memory when first asked); detach, when the library is unloaded and not when the process ends, gives the allocator's chunks back. No handler of
+/// crashes is installed (the host's own stays), a trap ends the process as in a program (status 101, the message and the trace on standard error). Returns the entry label.
+pub fn emit_windows_dll(mut a:x64.Asm,rt:Runtime,mut strings:Strings,opts:RuntimeOptions)->Int{
+emit_windows_image(mut a,-1,rt,mut strings,opts)
+}
+fn emit_windows_image(mut a:x64.Asm,main:Int,rt:Runtime,mut strings:Strings,opts:RuntimeOptions)->Int{
+let lib=opts.lib>=0
 let newline=str_label(mut a,mut strings,"\n")
 let prefix=str_label(mut a,mut strings,"error: ")
 let leaked=str_label(mut a,mut strings,"memory leaked: objects are still alive at exit")
@@ -6283,6 +6361,35 @@ let crash=a.new_label()
 a.align(16,0xCC)
 let entry=a.new_label()
 a.bind(entry)
+if lib{
+// BOOL DllMain(HINSTANCE rcx, DWORD edx = reason, LPVOID r8 = reserved): only `DLL_PROCESS_DETACH` (0) with a null `reserved` (a library freed, not a process ending) works.
+let done=a.new_label()
+let release=a.new_label()
+let next=a.new_label()
+a.alu_ri(x64.ALU_CMP,B32,RDX,0)
+a.jcc(x64.CC_NE,done)
+a.test_rr(B64,R8,R8)
+a.jcc(x64.CC_NE,done)
+a.push(RBX)
+a.alu_ri(x64.ALU_SUB,B64,RSP,32)
+a.load(B64,RBX,x64.mem_data(opts.lib))
+a.store_imm(B64,x64.mem_data(opts.lib),0)
+a.bind(next)
+a.test_rr(B64,RBX,RBX)
+a.jcc(x64.CC_E,release)
+a.mov_rr(B64,RCX,RBX)
+a.load(B64,RBX,x64.mem_base(RBX,0))
+a.mov_ri(RDX,0)
+a.mov_ri(R8,0x8000)
+a.call_m(x64.Mem.MSym(VIRTUAL_FREE))
+a.jmp(next)
+a.bind(release)
+a.alu_ri(x64.ALU_ADD,B64,RSP,32)
+a.pop(RBX)
+a.bind(done)
+a.mov_ri(RAX,1)
+a.ret()
+}else{
 a.alu_ri(x64.ALU_SUB,B64,RSP,40)
 // A crash (a stack that ran out, a wild pointer) ends in an error message and exit code
 // 101, like any other trap, instead of the operating system crash report.
@@ -6318,6 +6425,7 @@ a.bind(okl)
 a.mov_ri(RCX,0)
 a.call_m(x64.Mem.MSym(EXIT_PROCESS))
 a.int3()
+}
 // The exception handler: rcx = EXCEPTION_POINTERS. Reports through `trap`, which exits, with the
 // trace from the faulting instruction and stack pointer of the context record.
 a.align(16,0xCC)
@@ -6498,6 +6606,16 @@ a.mov_ri(R9,CHUNK)
 a.alu_rr(x64.ALU_ADD,B64,R9,RAX)
 a.store(B64,x64.mem_base(R8,B_CHUNK_END),R9)
 a.alu_ri(x64.ALU_ADD,B64,RAX,opts.heap_pad)
+a.store(B64,x64.mem_base(R8,B_CHUNK_PTR),RAX)
+}else if opts.lib>=0{
+// A DLL: the chunk joins the chain (its first word is the one before it) that `DllMain` frees; blocks start 16 bytes in.
+a.mov_rr(B64,R10,RAX)
+a.xchg(x64.mem_data(opts.lib),R10)
+a.store(B64,x64.mem_base(RAX,0),R10)
+a.mov_ri(R9,CHUNK)
+a.alu_rr(x64.ALU_ADD,B64,R9,RAX)
+a.store(B64,x64.mem_base(R8,B_CHUNK_END),R9)
+a.alu_ri(x64.ALU_ADD,B64,RAX,16)
 a.store(B64,x64.mem_base(R8,B_CHUNK_PTR),RAX)
 }else{
 a.store(B64,x64.mem_base(R8,B_CHUNK_PTR),RAX)
