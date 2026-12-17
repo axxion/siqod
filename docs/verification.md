@@ -442,3 +442,13 @@ A ceiling (`siq run --ceiling`, `siq mcp --allow`, the grants of a dependency) i
 | 2026-12-11 | 9.367 | empty setting | an empty `SIQ_EFFECT_CEILING` read as no ceiling | `a_blank_ceiling_variable_never_opens_the_server` |
 | 2026-12-11 | 9.368 | check and run | the sources read twice, a file changing in between | `a_source_changed_between_the_check_and_the_run_is_refused` |
 | 2026-12-12 | 9.372 | nested server | a second `siq mcp` started from inside a program of the first, asked for a wider `--allow`: the launch ceiling is now in the environment of the programs, where `SIQ_EFFECT_CEILING` only narrows | `a_nested_server_is_held_to_the_ceiling_of_the_first` |
+
+## The weekly fuzz line
+
+`python compiler/tests/fuzz/metrics.py --siq PATH --work DIR [--seeds 200] [--emi 100] [--backends interp-noopt,native,native-noopt]` runs the program generator for N seeds and N EMI variants on every backend and prints one line, to append here by hand:
+
+```
+DATE seeds=N first=F emi=N backends=B findings=K generator_errors=E seconds=S swarm=1
+```
+
+`findings` are the mismatches, build failures and violated laws (a `CHECKFAIL` line); `generator_errors` programs the generator got wrong. One known false alarm: an `emi-mismatch` whose only difference is the number in a variable name in the text of a trap (`assertion failed: z39 == 1` against `z38`, seed 17): the dead code of the variant shifts the names.
