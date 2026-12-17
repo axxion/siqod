@@ -1,0 +1,127 @@
+// The accounting of the HPACK decoder (F-003 of the second independent review), printed so that every back end can be held to the same lines: a field counts the octets it came
+// in, never the length of its text (octets that are not UTF-8 make a text up to twice as long), so the list limit holds and the dynamic table stays between 0 and its limit.
+use std.hpack
+fn literal_block(index:Int,name:Str,n:Int,fill:Int)->List[Int]{
+var out:List[Int]=[]
+if index==0{
+out.push(64)
+out.push(name.byte_len())
+for b in name.bytes(){
+out.push(b)
+}
+}else{
+out.push(64+index)
+}
+out.push(n)
+for _ in 0..n{
+out.push(fill)
+}
+out
+}
+fn lcg(x:Int)->Int{
+(x*1103515245+12345)&2147483647
+}
+fn verdict(r:Res[List[(Str,Str)],hpack.Err])->Str{
+match r{
+ok(fs)=>"ok {fs.len()} fields"
+err(e)=>"{e}"
+}
+}
+fn main(){
+// 1 literal with a new name and 20 that name it by index 62, each value 100 octets of 0xFF: 2,144 octets, the limit is 1,000.
+var block=literal_block(0,"a",100,255)
+for _ in 0..20{
+for x in literal_block(62,"",100,255){
+block.push(x)
+}
+}
+var d=hpack.decoder(4096,1000)
+print("report: {block.len()} octets, {verdict(d.decode(Bytes.of(block)))}, table {d.table_size()} in {d.table_len()}")
+// The same entry named again 200 times in blocks of their own: 133 octets each, so 30 of them fit.
+var e=hpack.decoder(4096,100000)
+print("first: {verdict(e.decode(Bytes.of(literal_block(0,"a",100,255))))}, table {e.table_size()} in {e.table_len()}")
+var lowest=e.table_size()
+var highest=e.table_size()
+for _ in 0..200{
+let r=e.decode(Bytes.of(literal_block(62,"",100,255)))
+if r.is_err(){
+print("refused: {verdict(r)}")
+}
+if e.table_size()<lowest{
+lowest=e.table_size()
+}
+if e.table_size()>highest{
+highest=e.table_size()
+}
+}
+print("chain: table {e.table_size()} in {e.table_len()}, between {lowest} and {highest}")
+// Blocks of random operations over random octets, through decoders that keep their tables.
+var seed=12345
+var taken=0
+var low=0
+var high=0
+var wide=0
+for round in 0..40{
+let limit=if round%3==0{4096}else if round%3==1{300}else{64}
+let max_list=if round%2==0{1000}else{100000}
+var d2=hpack.decoder(limit,max_list)
+for _ in 0..60{
+var out:List[Int]=[]
+let ops=1+(seed>>8)%6
+seed=lcg(seed)
+for _ in 0..ops{
+seed=lcg(seed)
+let kind=(seed>>8)%5
+seed=lcg(seed)
+let idx=(seed>>8)%75
+seed=lcg(seed)
+let n=(seed>>8)%130
+seed=lcg(seed)
+let hi=if(seed>>4)%4==0{(seed>>8)%128}else{128+(seed>>8)%128}
+if kind==0 or kind==1{
+for x in literal_block(0,"n{idx}",n,hi){
+out.push(x)
+}
+}else if kind==2{
+let live=d2.table_len()
+let named=if live>0 and idx%4!=0{62+idx%(if idx%2==0{1}else{live})}else{0}
+for x in literal_block(named,"n{idx}",n,hi){
+out.push(x)
+}
+}else if kind==3{
+out.push(128+1+idx%80)
+}else{
+out.push(idx%16)
+out.push(n)
+for _j in 0..n{
+seed=lcg(seed)
+out.push((seed>>8)%256)
+}
+}
+}
+match d2.decode_marked(Bytes.of(out)){
+ok(fs)=>{
+taken+=1
+var total=0
+for f in fs{
+total+=f.name.byte_len()+f.value.byte_len()+32
+}
+if total>2*max_list{
+wide+=1
+}
+}
+err(_)=>{}
+}
+if d2.table_size()<low{
+low=d2.table_size()
+}
+if d2.table_size()>high{
+high=d2.table_size()
+}
+if d2.table_size()>limit or d2.table_len()*32>limit{
+wide+=1
+}
+}
+}
+print("sweep: {taken} blocks taken, table between {low} and {high}, {wide} limits broken")
+}

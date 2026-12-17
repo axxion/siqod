@@ -337,6 +337,80 @@ assert reset_of(open2.plus(h2.encode_frame(0,1,1,body(5))).plus(h2.encode_frame(
 let open3=headers_frame(1,[(":method","POST"),(":scheme","http"),(":path","/")],4)
 assert reset_of(open3.plus(h2.encode_frame(0,1,1,body(5))).plus(h2.encode_frame(0,0,1,body(1))))==5
 }
+// A hostile peer, row by row: what it sends to a server that is ready, and the code of the connection error it gets (-1: none).
+// The limits a peer can name itself (a table of 2^32-1 bytes, a frame of 2^24, a window of 2^31-1) are never taken as ours.
+test"a hostile peer: settings, windows, stream numbers and floods, in a table"{
+let r=ready(h2.options())
+let settings=|id:Int,v:Int|h2.encode_frame(4,0,0,Bytes.of([0,id,(v>>24)&255,(v>>16)&255,(v>>8)&255,v&255]))
+var rows:List[(Str,Bytes,Int)]=[]
+rows.push(("a frame size of 16383",settings(5,16383),1))
+rows.push(("a frame size of 2^24",settings(5,16777216),1))
+rows.push(("a frame size of 2^24-1",settings(5,16777215),-1))
+rows.push(("a table of 2^32-1",settings(1,4294967295),-1))
+rows.push(("a window of 2^31",settings(4,2147483648),3))
+rows.push(("a push of 2",settings(2,2),1))
+rows.push(("a list of 2^32-1",settings(6,4294967295),-1))
+rows.push(("a stream of an even number",headers_frame(2,req("/"),5),1))
+// A stream number that goes back is a stream that is gone: its frames are dropped and counted (the test of late frames), no state is made.
+rows.push(("a stream number that goes back",headers_frame(5,req("/"),5).plus(headers_frame(3,req("/"),5)),-1))
+rows.push(("a window update of 2^31-1 twice",h2.encode_frame(8,0,0,int32(2147483647)).plus(h2.encode_frame(8,0,0,int32(2147483647))),3))
+rows.push(("a window update of a stream that was never opened",h2.encode_frame(8,0,7,int32(1)),1))
+rows.push(("a stream that depends on itself",h2.encode_frame(2,0,3,Bytes.of([0,0,0,3,1])),-1))
+rows.push(("data on an idle stream",h2.encode_frame(0,0,3,body(5)),1))
+rows.push(("a table size update to 2^32",h2.encode_frame(1,4,1,Bytes.of([63,225,255,255,255,15])),9))
+for(what,bytes,want)in rows{
+let got=code_of(r,bytes)
+if got!=want{
+panic("{what}: connection error {got}, expected {want}")
+}
+}
+// A flood of settings, of pings, of window updates of streams that are gone: the queue of answers is bounded, then the connection ends.
+var o=h2.options()
+o.max_queued=50
+for kind in 0..2{
+var s=ready(o)
+var code=-1
+for _i in 0..200{
+let f=if kind==0{h2.encode_frame(4,0,0,Bytes.of([]))}else{h2.encode_frame(6,0,0,Bytes.of([0,0,0,0,0,0,0,0]))}
+match s.feed(f){
+ok(_)=>{}
+err(e)=>{
+code=e.code
+break
+}
+}
+}
+assert code==11
+}
+// A peer that opens streams up to the limit and holds them (no end of message) gets no more: streams over the limit are refused, never kept.
+var few=h2.options()
+few.max_streams=5
+var t=ready(few)
+for i in 0..300{
+let _e=t.feed(headers_frame(1+2*i,post("/x",10),4))
+}
+assert t.open_streams()<=5
+}
+// The windows are enforced: the core gives a window back as the data goes up to the layer above, so no run of frames of the size the limit allows ever crosses it, and a frame larger than
+// what is left (a peer that raised nothing and sends more than 65,535 bytes in one frame the settings allow) is a connection error; past the window of a stream it is a reset of that stream.
+test"flow control: DATA past the window of the connection or of a stream is refused"{
+var big=h2.options()
+big.max_frame=1048576
+assert code_of(ready(big),headers_frame(1,post("/x",70000),4).plus(h2.encode_frame(0,0,1,body(70000))))==3
+var small=h2.options()
+small.window=1000
+var s=ready(small)
+let _a=s.feed(h2.encode_frame(4,1,0,Bytes.of([])))
+let _o=s.feed(headers_frame(1,post("/x",2000),4))
+let _d=s.feed(h2.encode_frame(0,0,1,body(1001)))
+assert frames(s.take()).any(|f|f.kind==3 and f.stream==1 and f.payload==int32(3))
+// Inside the window the same stream is not reset.
+var t=ready(small)
+let _b=t.feed(h2.encode_frame(4,1,0,Bytes.of([])))
+let _p=t.feed(headers_frame(1,post("/x",2000),4))
+let _q=t.feed(h2.encode_frame(0,0,1,body(1000)))
+assert not frames(t.take()).any(|f|f.kind==3)
+}
 fn ws_fields(path:Str)->List[(Str,Str)]{
 [(":method","CONNECT"),(":protocol","websocket"),(":scheme","https"),(":path",path),(":authority","a.test"),("sec-websocket-version","13")]
 }
@@ -737,6 +811,117 @@ assert(ab.byte_at(0)&240)==16
 var g=hpack.decoder(4096,65536)
 let marked=g.decode_marked(ab).unwrap()
 assert marked[0].never and marked[0].value=="secret"and g.table_len()==0
+}
+// A literal with incremental indexing: the name given (or the index of one), then a value of `n` octets that are all `fill`.
+fn literal_block(index:Int,name:Str,n:Int,fill:Int)->List[Int]{
+var out:List[Int]=[]
+if index==0{
+out.push(64)
+out.push(name.byte_len())
+for b in name.bytes(){
+out.push(b)
+}
+}else{
+out.push(64+index)
+}
+out.push(n)
+for _ in 0..n{
+out.push(fill)
+}
+out
+}
+test"HPACK: octets that are not UTF-8 count as the octets they were (F-003 of the second review)"{
+// One literal with a new name and 20 that name it by index 62, each value 100 octets of 0xFF: 2,144 octets, which the limit of 1,000 refuses.
+var block=literal_block(0,"a",100,255)
+for _ in 0..20{
+for x in literal_block(62,"",100,255){
+block.push(x)
+}
+}
+assert block.len()==2144
+var d=hpack.decoder(4096,1000)
+assert d.decode(Bytes.of(block))==err(hpack.Err.TooBig)
+assert d.table_size()>=0 and d.table_size()<=4096
+// The same fields in blocks of their own: the table holds the octets, never the length of the text, and eviction keeps it under its limit.
+var e=hpack.decoder(4096,100000)
+assert e.decode(Bytes.of(literal_block(0,"a",100,255))).unwrap().len()==1
+assert e.table_size()==1+100+32 and e.table_len()==1
+for _ in 0..200{
+assert e.decode(Bytes.of(literal_block(62,"",100,255))).is_ok()
+assert e.table_size()>=0 and e.table_size()<=4096
+assert e.table_len()<=128
+}
+assert e.table_size()==(1+100+32)*e.table_len()
+// An indexed field counts its octets in the list: 2 x (1+100+32) fits 270, 3 do not.
+var f=hpack.decoder(4096,270)
+assert f.decode(Bytes.of(literal_block(0,"a",100,255))).is_ok()
+assert f.decode(Bytes.of([190,190])).is_ok()
+assert f.decode(Bytes.of([190,190,190]))==err(hpack.Err.TooBig)
+}
+// Blocks of pseudo-random operations over random octets (many of them not UTF-8), through decoders that keep their tables: no trap,
+// the dynamic table never goes negative or past its limit, holds the entries of its length, and a list is never larger than 2 x its limit.
+fn lcg(x:Int)->Int{
+(x*1103515245+12345)&2147483647
+}
+test"HPACK: random octets never break the accounting of the table or the limits"{
+var seed=12345
+var accepted=0
+for round in 0..40{
+let limit=if round%3==0{4096}else if round%3==1{300}else{64}
+let max_list=if round%2==0{1000}else{100000}
+var d=hpack.decoder(limit,max_list)
+for _ in 0..60{
+var out:List[Int]=[]
+let ops=1+(seed>>8)%6
+seed=lcg(seed)
+for _ in 0..ops{
+seed=lcg(seed)
+let kind=(seed>>8)%5
+seed=lcg(seed)
+let idx=(seed>>8)%75
+seed=lcg(seed)
+let n=(seed>>8)%130
+seed=lcg(seed)
+let hi=if(seed>>4)%4==0{(seed>>8)%128}else{128+(seed>>8)%128}
+if kind==0 or kind==1{
+for x in literal_block(0,"n{idx}",n,hi){
+out.push(x)
+}
+}else if kind==2{
+let live=d.table_len()
+let named=if live>0 and idx%4!=0{62+idx%(if idx%2==0{1}else{live})}else{0}
+for x in literal_block(named,"n{idx}",n,hi){
+out.push(x)
+}
+}else if kind==3{
+out.push(128+1+idx%80)
+}else{
+// Without indexing, with a name by index, and a value of random octets.
+out.push(idx%16)
+out.push(n)
+for _j in 0..n{
+seed=lcg(seed)
+out.push((seed>>8)%256)
+}
+}
+}
+match d.decode_marked(Bytes.of(out)){
+ok(fs)=>{
+var total=0
+for f in fs{
+total+=f.name.byte_len()+f.value.byte_len()+32
+}
+assert total<=2*max_list
+accepted+=1
+}
+err(_)=>{}
+}
+assert d.table_size()>=0 and d.table_size()<=limit
+assert d.table_len()*32<=limit
+}
+}
+// Most of the blocks were taken, so the sweep reached the tables.
+assert accepted>1000
 }
 prop"a header list comes back through any encoder"(names:List[Int],values:List[Int],huffman:Bool,index:Bool,table:Int){
 var e=hpack.encoder(table%5000)

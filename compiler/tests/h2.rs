@@ -463,6 +463,38 @@ fn the_framing_and_hpack_are_the_same_natively_for_every_number_of_threads() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// F-003 of the second review: the accounting of the HPACK decoder (`src/accounting.sq`: the block of the report, a chain of blocks that name one entry, a sweep over random
+/// octets) prints the same lines on the interpreter, natively with 1 and 8 threads and on `wasm`; they are in `expected/accounting.txt` (the table never below 0 or over its limit).
+#[test]
+fn the_accounting_of_hpack_is_the_same_on_every_back_end() {
+    let dir = package("h2-accounting");
+    let want = expected("accounting.txt");
+    let o = common::siq_in(&dir, &["run", "src/accounting.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    assert_text(&o.stdout, &want, "interpreter");
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let exe = build(&dir, "accounting", None);
+        for threads in ["1", "8"] {
+            let ran = common::output_within(Command::new(&exe).env("SIQ_THREADS", threads)).unwrap();
+            assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+            assert_text(&common::text(&ran.stdout), &want, &format!("native, {threads} threads"));
+        }
+    }
+    let module = dir.join("accounting.wasm");
+    let b = common::siq_in(&dir, &["build", "src/accounting.sq", "--target", "wasm", "-o", &module.to_string_lossy()]);
+    assert_eq!(b.status, 0, "{}", b.stderr);
+    match runtime() {
+        Some(cmd) => {
+            let ran = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).output().unwrap();
+            assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+            assert_text(&common::text(&ran.stdout), &want, "wasm");
+        }
+        None => eprintln!("the wasm module was not run: no WASI runtime (wasmtime or node)"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The command that runs a `wasm` module (the module's path follows it), if there is one: `SIQOD_WASMTIME`, `wasmtime`, or node's `wasi`.
 fn runtime() -> Option<Vec<String>> {
     if let Ok(cmd) = std::env::var("SIQOD_WASMTIME") {
