@@ -728,3 +728,40 @@ fn sim_race_needs_sim_and_changes_the_run_only_when_asked() {
     assert_ne!(plain, raced);
     assert_eq!(raced, again);
 }
+
+/// 9.690: `task.select` takes the first ready channel in list order natively and in the interpreter without `--sim` (the documented rule), and under
+/// `--sim` the seed picks among the ready channels: a program that trusts the order fails with some seed and the seed replays it; a program
+/// that takes every ready channel passes every seed; with one ready channel there is no draw.
+#[test]
+fn select_is_a_draw_under_sim_only() {
+    let dir = trace_dir();
+    let trusting = "a program that trusts the first ready channel";
+    let plain = siq_in(&dir, &["test", "select_order.sq"]);
+    assert_eq!(plain.status, 0, "{}{}", plain.stdout, plain.stderr);
+    if cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos"))) {
+        let native = siq_in(&dir, &["test", "select_order.sq", "--native"]);
+        assert_eq!(native.status, 0, "{}{}", native.stdout, native.stderr);
+    }
+    let o = sim(&dir, "select_order.sq", &["--filter", trusting]);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    let marker = "simulated with seed ";
+    let at = o.stdout.find(marker).unwrap_or_else(|| panic!("no seed:\n{}{}", o.stdout, o.stderr));
+    let seed: u32 = o.stdout[at + marker.len()..].split(':').next().unwrap().parse().unwrap();
+    let again = sim(&dir, "select_order.sq", &["--filter", trusting, "--seed", &seed.to_string()]);
+    assert_eq!(again.status, 1, "{}{}", again.stdout, again.stderr);
+    assert_eq!(again.stdout, o.stdout);
+    // Both places are reached: some seed passes and some seed fails.
+    let mut seen = [false, false];
+    for s in 1..=24u32 {
+        let r = sim(&dir, "select_order.sq", &["--filter", trusting, "--seed", &s.to_string()]);
+        seen[(r.status == 0) as usize] = true;
+    }
+    assert_eq!(seen, [true, true]);
+    for name in ["a program that takes every ready channel", "one ready channel among empty ones"] {
+        let ok = sim(&dir, "select_order.sq", &["--filter", name, "--sim-runs", "200"]);
+        assert_eq!(ok.status, 0, "{name}:\n{}{}", ok.stdout, ok.stderr);
+        assert!(ok.stdout.contains("(200 seeds,"), "{}", ok.stdout);
+    }
+    let three = sim(&dir, "select_order.sq", &["--filter", "a draw among three ready channels", "--sim-runs", "200"]);
+    assert_eq!(three.status, 1, "{}{}", three.stdout, three.stderr);
+}
