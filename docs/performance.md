@@ -2871,3 +2871,34 @@ Break-even: a test pays when the interpreter needs over about 0.3 s for it, and 
 Neighbours: the six programs of `bench/perf/hof` are the same executables byte for byte; `bench/perf/dyn_calls.sq` (minima of 11): closure 886 to 328 ms, `match` 240 to 166, `dyn` 465 to 503 (noise, the code of `dyn` is the same shape). The compiler built by the new compiler is 0.2 percent bigger (32,174,080 to 32,241,664 bytes) and compiles `selfhost` in the same time (minima of 2: 29.0 s both). Linux (WSL): stage 2 equals stage 3; `closure_guard/shapes.sq` prints the recorded lines on 1 and 4 threads.
 
 **Not reached.** The `dyn` acceptance of 9.186 (1.0 on three types and 1.3 on twelve; `dyn3` 1.70, `dyn12` 1.39): the element of a list of `dyn` values is still read with a reference, the test of `closure_is` is a value before the branch, and the switch is a tree over twelve tags. Item 9.634.
+
+## The cost of an interpreter instruction (9.576, 2026-12-17)
+
+Method: Windows, the compiler of origin main; the program runs under `siq run --no-opt` (the optimizer folds `fib` away) or `siq test`; the measure is the CPU time of the process (wall time on a machine shared with other builds varied by 10 to 25 percent between runs of one binary), best of 3 to 7 with the two binaries interleaved. Where the time goes comes from `siq profile --folded` on the compiler that runs the program.
+
+Where an instruction goes (samples of the interpreter's own functions):
+
+| program | `Interp.run` | `fast_bin` | `fast_step` | `pick` + `transfer` | pure shortcuts | builtins |
+|---|---|---|---|---|---|---|
+| loop of adds, 10 M turns (7 SIR steps a turn, 175 to 240 ns) | 38 % | 19 % | 17 % | 27 % | - | - |
+| `siq test` of md2html (6.7 s CPU) | 37 % | 3 % | 24 % | - | 26 % (`fast_val`) | 3 % + `Str.starts_with` 3 % |
+
+A native micro program shows what a step is made of: a `List` of an enum with an `Int` case, set and matched 50 M times, costs 10 ns an element against 0 for a `List[Int]`, so a box (allocation, free and the matches) is a third of a step; reading four lists out of a struct costs the same as reading one list four times (1 ns), so the plan arrays of `Kills` are not the price; a call with a `mut` parameter returns its parameters in a tuple in the SIR, and taking it out (`fast_val`, the jumps) changed nothing that can be told from the noise.
+
+The limit that decides what can be built: `Interp.run` keeps a native frame of 440 bytes and `call` 40, about 580 bytes for each interpreted call, on the 8 MiB stack of a Windows executable (the Linux and macOS main threads have 8 MiB too). A build whose counter was 2,000,000 overflowed between 14,000 and 15,000 calls, so the counter's 12,000 has 20 percent of margin and any growth of the frame turns the limit into a stack overflow with another message (a variant whose `run` had 904 bytes died below 8,000 calls). `diff.rs` now recurses 11,900 deep on every backend; the frame is measured with `objdump` on a Linux build with `-g` (`sub $0x1a8,%rsp`, 424 bytes).
+
+Built (one commit): the shared boxes of -256 to 1023 and of `true` and `false`; `fast_val` (pure reads for every `IBin`, index, `len`, conversion, field, tag, `Str.byte_len`, `Str.byte_at`, `wrap_*`); jumps that move their arguments one at a time in order; `switch_index`, `data_inst` and `builtin_at` taken out of `run` to pay for them in frame bytes. CPU ms before/after:
+
+| program | before | after |
+|---|---|---|
+| `fib(30)`, no optimizer | 1062 | 1047 (cache alone 984) |
+| 3 passes over 1 M bytes by index | 1438 | 1219 |
+| push and two sums over 2 M elements | 1766 | 1656 |
+| 10 M adds | 1344 | 1312 |
+| md2html / regex_engine / sat_solver / lsm_store / bytecode_vm (`siq test`) | 6719 / 578 / 531 / 2812 / 406 | 6703 / 578 / 516 / 2828 / 469 (noise) |
+
+The gain is 4 to 15 percent on programs made of lists, bytes and calls and none that can be told from the noise on the suites. Equal: the lines printed by the five suites (54 tests), the groups `std` 75, `sim` 25 (trace hashes), `corpus`, `diff` 12, `fuzz_diff`, `bounds`, `determinism`, `cli` 38, the compiler built by the new one is byte for byte itself (stage 2 and 3), and 11,980 calls on Linux (WSL). Not run: the Mac, wasm and the other targets (no code generator was touched: the change is Siqod source of the interpreter, and the frame is the one thing that depends on the host).
+
+Tried, not committed: unboxed integers (a second frame of words for the values of a plain integer type, with kinds for constants, `IBin`, index, `len`, conversions, `wrap_*`, `List.set`, `push` and jumps that move words). 10 M adds 1469 to 1109 ms (-25 percent), a sum over a list -17 percent, `fib(30)` +18 (arguments and result boxed again, a second frame a call), a loop of closures +33, `md2html` 6312 to 6781 (+7), `lsm_store` 2875 to 3062 (+6), `sat_solver` +6, and `Interp.run` grew to 904 bytes. It helps a loop of integers and nothing the suites do; it also needs the frame budget of 9.635.
+
+Not built: (b) flat `Bytes` (builtins are 6 percent of `md2html` at most; 9.636 keeps it for a profile that asks), (d) cheaper call frames (needs 9.635: calls without native recursion). What would move the suites is where the time is: the index, field, set and push shortcuts on lists and structs, that is reference counts and boxes of aggregates, which 9.635 and a measure of kinds executed (a counter in `run`, not built) come before.
