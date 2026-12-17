@@ -42,6 +42,8 @@ pub fn versions()->List[Str]{
 ["2026-07-28","2025-11-25","2025-06-18","2025-03-26","2024-11-05"]
 }
 const DEFAULT_CHARS=8000
+// The longest message the stdio transport reads (one line); a longer one is answered with an error and dropped.
+const MAX_LINE=16777216
 // The time a `run` or `test` may take before it is killed, unless `timeout_secs` says otherwise, and the most it may ask.
 const DEFAULT_SECS=120
 // The most bytes read back from what a child wrote to one stream.
@@ -345,6 +347,10 @@ launch(c,args,dir,0)
 pub fn clip(full:Str,offset:Int,max:Int)->Str{
 let lines=full.split("\n")
 let total=lines.len()
+// Called by `handle` with a validated range; a caller that is not (a library user) gets the whole range, never an index out of it (9.698).
+if offset<0{
+return clip(full,0,max)
+}
 if offset>=total and offset>0{
 return"[nothing at line {offset}: the output has {total} lines]"
 }
@@ -927,15 +933,151 @@ obj([("tools",obj([("listChanged",no)])),("resources",obj([("subscribe",no),("li
 fn version_list()->json.Value{
 json.Value.Items(versions().map(|x|text(x)))
 }
-/// One incoming message: the reply to write, if any.
-fn handle(c:Cx,line:Str)->Opt[Str]!fs!env!net!unsafe!ffi{
+// The kind of a JSON value as the schema of a tool names it (`string`, `integer`, `boolean`, `array`; `object` and `null` too).
+fn kind_of(v:json.Value)->Str{
+match v{
+json.Value.Null=>"null"
+json.Value.Boolean(_)=>"boolean"
+json.Value.Integer(_)=>"integer"
+json.Value.Number(_)=>if v.as_int().is_some(){"integer"}else{"number"}
+json.Value.Text(_)=>"string"
+json.Value.Items(_)=>"array"
+json.Value.Fields(_)=>"object"
+}
+}
+// The range of an integer property: (lowest, highest). A number outside it is refused, never clamped or wrapped; `timeout_secs` is the one
+// that has a documented clamp (1 to 3600), so it takes any integer.
+fn range_of(key:Str)->(Int,Int){
+if key=="offset"{
+(0,2147483647)
+}else if key=="max_chars" or key=="max_diagnostics"{
+(1,2147483647)
+}else{
+(-2147483648,2147483647)
+}
+}
+/// Why the `arguments` of the tool `name` cannot be used, or "": they are an object, and each property the tool declares has the type its schema
+/// names (`null` is the same as leaving it out), an integer is whole and in its range, and the items of `args` are all text (9.698).
+/// A property the tool does not declare is ignored, as a schema does.
+fn misfit(name:Str,a:json.Value)->Str{
+let members=match a{
+json.Value.Fields(ms)=>ms
+_=>return "`arguments` must be an object, found {kind_of(a)}"
+}
+var declared:List[(Str,json.Value)]=[]
+for t in tools(){
+if str_at(t,"name").unwrap_or("")==name{
+let props=t.get("inputSchema").unwrap_or(obj([])).get("properties").unwrap_or(obj([]))
+match props{
+json.Value.Fields(ps)=>declared=ps
+_=>{}
+}
+}
+}
+for m in members{
+var found=false
+var want=""
+var of_text=false
+for d in declared{
+if d.0==m.0{
+found=true
+want=str_at(d.1,"type").unwrap_or("")
+of_text=want=="array"
+}
+}
+if not found or m.1.is_null(){
+continue
+}
+let have=kind_of(m.1)
+if have!=want{
+return "`{m.0}` must be {want}, found {have}"
+}
+if want=="integer"{
+let r=range_of(m.0)
+let n=m.1.as_int().unwrap_or(0)
+if n<r.0 or n>r.1{
+return "`{m.0}` must be an integer from {r.0} to {r.1}, found {n}"
+}
+}
+if of_text{
+for item in m.1.as_items().unwrap_or([]){
+if item.as_text().is_none(){
+return "every item of `{m.0}` must be a string, found {kind_of(item)}"
+}
+}
+}
+}
+""
+}
+// Whether `id` may be the id of a request: a string, a number or null (JSON-RPC 2.0, 4).
+fn id_fits(id:json.Value)->Bool{
+match id{
+json.Value.Text(_)=>true
+json.Value.Integer(_)=>true
+json.Value.Number(_)=>true
+json.Value.Null=>true
+_=>false
+}
+}
+/// One line of input or one POST: a message or a batch of them (JSON-RPC 2.0, 6), the text to write back if any. Text that is not JSON is
+/// `-32700`; an empty batch, or an item that is no object, `-32600`; a batch of notifications has no answer.
+fn dispatch(c:Cx,line:Str)->Opt[Str]!fs!env!net!unsafe!ffi{
 let v=match json.parse(line){
 ok(x)=>x
 err(_)=>return some(error_reply(json.Value.Null,-32700,"parse error",none))
 }
+match v{
+json.Value.Items(items)=>{
+if items.is_empty(){
+return some(error_reply(json.Value.Null,-32600,"invalid request: an empty batch",none))
+}
+var replies:List[Str]=[]
+for item in items{
+match handle_value(c,item){
+some(r)=>replies.push(r)
+none=>{}
+}
+}
+if replies.is_empty(){
+none
+}else{
+some("[{replies.join(",")}]")
+}
+}
+_=>handle_value(c,v)
+}
+}
+/// One incoming message: the reply to write, if any.
+fn handle_value(c:Cx,v:json.Value)->Opt[Str]!fs!env!net!unsafe!ffi{
+match v{
+json.Value.Fields(_)=>{}
+_=>return some(error_reply(json.Value.Null,-32600,"invalid request: a message is an object",none))
+}
 let id=v.get("id")
+// A response (no method, a `result` or an `error`) is nothing to answer, whatever its id.
+let response=str_at(v,"method").is_none()and(v.get("result").is_some()or v.get("error").is_some())
+match id{
+some(i)=>{
+if not response and not id_fits(i){
+return some(error_reply(json.Value.Null,-32600,"invalid request: `id` must be a string, a number or null",none))
+}
+}
+none=>{}
+}
 let method=str_at(v,"method")
-let params=v.get("params").unwrap_or(obj([]))
+let given=v.get("params")
+match given{
+some(p)=>{
+if method.is_some()and kind_of(p)!="object"and kind_of(p)!="array"and not p.is_null(){
+return match id{
+some(i)=>some(error_reply(i,-32602,"invalid params: `params` must be an object or an array, found {kind_of(p)}",none))
+none=>none
+}
+}
+}
+none=>{}
+}
+let params=given.unwrap_or(obj([]))
 let asked=match params.get("_meta"){
 some(m)=>str_at(m,"io.modelcontextprotocol/protocolVersion")
 none=>none
@@ -985,7 +1127,14 @@ known=true
 if not known{
 return some(error_reply(reply_to,-32602,"Unknown tool: {name}",none))
 }
-let a=params.get("arguments").unwrap_or(obj([]))
+let a=match params.get("arguments"){
+some(x)=>if x.is_null(){obj([])}else{x}
+none=>obj([])
+}
+let why=misfit(name,a)
+if not why.is_empty(){
+return some(error_reply(reply_to,-32602,"invalid arguments of `{name}`: {why}",none))
+}
 let answer=call(c,name,a)
 let max=int_at(a,"max_chars").unwrap_or(DEFAULT_CHARS)
 let offset=int_at(a,"offset").unwrap_or(0)
@@ -1109,35 +1258,11 @@ if req.method!="POST"{
 return no_body(405,[("Allow","POST")])
 }
 let body=req.text()
-var batch=false
-var replies:List[Str]=[]
-match json.parse(body){
-ok(v)=>{
-match v.as_items(){
-some(items)=>{
-batch=true
-for item in items{
-match handle(c,json.print(item)){
-some(r)=>replies.push(r)
-none=>{}
+let answer=dispatch(c,body)
+let text_out=match answer{
+some(t)=>t
+none=>return no_body(202,[])
 }
-}
-}
-none=>{}
-}
-}
-err(_)=>{}
-}
-if not batch{
-match handle(c,body){
-some(r)=>replies.push(r)
-none=>{}
-}
-}
-if replies.is_empty(){
-return no_body(202,[])
-}
-let text_out=if batch{"[{replies.join(",")}]"}else{replies[0]}
 http.reply_bytes(200,"application/json",text_out.to_bytes())
 }
 fn serve_http(exe:Str,corpus:Str,base:Str,root:Str,work:Str,token:Str,ceil:Str,host:Str,port:Int)!fs!env!io!net!unsafe!ffi!async{
@@ -1158,28 +1283,21 @@ io.eprint("siq mcp: Streamable HTTP at http://{host}:{server.port()}/mcp")
 let calls:Atomic[Int]=Atomic.new(0)
 let _stopped=server.serve(|req|answer_http(Cx{exe:exe,base:base,corpus:corpus,n:calls.add(1)+1,root:root,work:work,token:token,ceiling:ceil},req))
 }
-// One line of input, without its line break; `none` at the end of the input.
-fn read_message()->Opt[Str]!unsafe!ffi{
-var bytes:List[Int]=[]
-unsafe{
-loop{
-let c=getchar()
-if c<0{
-if bytes.is_empty(){
-return none
-}
-break
-}
-if c==10{
-break
-}
-bytes.push(c.to[Int]())
+// One line of input, without its line break, and whether it was longer than `MAX_LINE` (it is then not looked at: the text is empty); `none` at the
+// end of the input. It is read by `io.read_line`, which reads the bytes as they are: the C library's `getchar`, which this used, reads a Windows pipe as
+// text and ends the input at a byte 0x1A, so a client could end the server with one byte (found by the seeded fuzz of 9.698). Bytes that are not UTF-8
+// are read as Latin-1, so no input is a trap.
+fn read_message()->Opt[(Str,Bool)]!io{
+match io.read_line(){
+some(line)=>{
+if line.byte_len()>MAX_LINE{
+some(("",true))
+}else{
+some((line,false))
 }
 }
-while not bytes.is_empty()and bytes[bytes.len()-1]==13{
-let _gone=bytes.pop()
+none=>none
 }
-some(lsp.text_of(bytes))
 }
 // The absolute path of `given` (the working directory when empty) as the shell resolves it, with `/` and no trailing
 // `/`, or "" when there is no such directory. The shell prints it (`cd` on Windows, `pwd -P` elsewhere, links resolved).
@@ -1351,7 +1469,7 @@ return
 }
 var n=0
 loop{
-let line=match read_message(){
+let got=match read_message(){
 some(l)=>l
 none=>{
 let _gone=fs.remove(base)
@@ -1359,11 +1477,16 @@ proc.quit(0)
 return
 }
 }
+if got.1{
+lsp.write_text("{error_reply(json.Value.Null,-32600,"invalid request: a message of more than {MAX_LINE} bytes",none)}\n")
+continue
+}
+let line=got.0
 if line.trim().is_empty(){
 continue
 }
 n+=1
-match handle(Cx{exe:exe,base:base,corpus:corpus,n:n,root:root,work:work,token:"",ceiling:ceil},line){
+match dispatch(Cx{exe:exe,base:base,corpus:corpus,n:n,root:root,work:work,token:"",ceiling:ceil},line){
 some(reply)=>lsp.write_text("{reply}\n")
 none=>{}
 }

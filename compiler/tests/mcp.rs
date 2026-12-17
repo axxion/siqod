@@ -914,6 +914,9 @@ fn paths_outside_the_root_are_refused_by_every_tool() {
     std::fs::create_dir_all(root.join("pkg")).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(root.join("ok.sq"), "print(1)\n").unwrap();
+    // A file whose directory has no link below it, for the `output` cases after the links are made in the root (a file is held to the links of its whole directory, 9.696).
+    std::fs::create_dir_all(root.join("clean")).unwrap();
+    std::fs::write(root.join("clean/ok.sq"), "print(1)\n").unwrap();
     std::fs::write(root.join("-dash.sq"), "print(1)\n").unwrap();
     std::fs::write(root.join("fixme.sq"), FIXABLE).unwrap();
     let secret = outside.join("secret.sq");
@@ -1002,7 +1005,7 @@ fn paths_outside_the_root_are_refused_by_every_tool() {
             refused(&c.tool(tool, &args), "link", &format!("pkg2 with {tool}"));
         }
         // `output` through the link.
-        let got = c.tool("build", "{\"path\":\"ok.sq\",\"output\":\"lnk/evil.exe\"}");
+        let got = c.tool("build", "{\"path\":\"clean/ok.sq\",\"output\":\"lnk/evil.exe\"}");
         refused(&got, "link", "output through a link");
     } else {
         eprintln!("skipped: no link can be made here");
@@ -1010,7 +1013,7 @@ fn paths_outside_the_root_are_refused_by_every_tool() {
 
     // `output` outside the root.
     for out in [slash(&outside.join("evil.exe")), "../outside/evil.exe".to_string(), "pkg/../../outside/evil.exe".to_string(), "\\\\server\\share\\evil.exe".to_string()] {
-        let got = c.tool("build", &format!("{{\"path\":\"ok.sq\",\"output\":{}}}", json::str(&out)));
+        let got = c.tool("build", &format!("{{\"path\":\"clean/ok.sq\",\"output\":{}}}", json::str(&out)));
         refused(&got, "root", &format!("output {out}"));
     }
     // What is outside is as it was: the file untouched, nothing new beside it.
@@ -1021,7 +1024,7 @@ fn paths_outside_the_root_are_refused_by_every_tool() {
 
     // Inside, `output` works.
     let built = if cfg!(windows) { "pkg/built.exe" } else { "pkg/built_out" };
-    let (text, failed) = c.tool("build", &format!("{{\"path\":\"ok.sq\",\"output\":\"{built}\"}}"));
+    let (text, failed) = c.tool("build", &format!("{{\"path\":\"clean/ok.sq\",\"output\":\"{built}\"}}"));
     assert!(!failed && text.contains("wrote") && root.join(built).exists(), "{text}");
     c.finish();
 }
@@ -2376,4 +2379,625 @@ fn the_tool_answers_are_the_same_bytes_from_another_root_and_environment() {
         }
     }
     assert!(differing.is_empty(), "{}", differing.join("\n"));
+}
+
+// ---------------------------------------------------------------- 4th outside review: 9.696 (links in a package), 9.697 (the depth of a chain), 9.698 (arguments)
+
+/// A package at `dir` named `name` with the dependencies `deps` (a line of the `[deps]` table each) and `src/lib.sq` (or `src/main.sq` when `main` is given).
+fn make_package(dir: &Path, name: &str, deps: &[String], src: &str, main: bool) {
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let deps: String = deps.iter().map(|d| format!("{d}\n")).collect();
+    std::fs::write(dir.join("siq.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[deps]\n{deps}")).unwrap();
+    std::fs::write(dir.join("src").join(if main { "main.sq" } else { "lib.sq" }), src).unwrap();
+}
+
+/// F-001 of the 4th outside review: a link inside a package that leads out of the root was only looked for when the path asked for was a directory; the file
+/// `pkg/src/main.sq` with `comptime embed("dirj/secret.txt")` (`dirj` a link to a directory outside) printed the outside file, even under `--allow stdio`. A package is built
+/// whole, so every tool that is given any file of it (or the package) refuses when a link is anywhere inside the package directory; so is a file with no package whose own
+/// directory has a link; and a package whose directory is not inside the root at all.
+#[test]
+fn a_link_inside_a_package_is_refused_for_a_file_of_it_as_for_the_directory() {
+    let base = common::scratch("mcp-pkglink");
+    let root = base.join("root");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), "TOP SECRET DATA\n").unwrap();
+    let embed = "fn main(){\nlet b=comptime embed(\"dirj/secret.txt\")\nprint(\"{b.len()} {b.text().unwrap_or(\"\")}\")\n}\n";
+    make_package(&root.join("pkg"), "pkg", &[], embed, true);
+    make_package(&root.join("clean"), "clean", &[], "fn main(){\nprint(\"clean\")\n}\n", true);
+    std::fs::create_dir_all(root.join("loose/sub")).unwrap();
+    std::fs::write(root.join("loose/x.sq"), embed).unwrap();
+    if !make_dir_link(&root.join("pkg/src/dirj"), &outside) {
+        eprintln!("skipped (a_link_inside_a_package_is_refused_for_a_file_of_it_as_for_the_directory): no link can be made here (a symbolic link needs privilege on Windows, a junction needs none)");
+        return;
+    }
+    assert!(make_dir_link(&root.join("loose/dirj"), &outside));
+    // A link in a directory of the package that no source names: the package is built whole, so it is refused as well.
+    std::fs::create_dir_all(root.join("clean/assets")).unwrap();
+    assert!(make_dir_link(&root.join("clean/assets/far"), &outside));
+    let mut c = Client::start_rooted_allowing(&root, "stdio");
+    for p in ["pkg/src/main.sq", "pkg/src", "pkg", "loose/x.sq", "loose", "clean/src/main.sq", "clean/assets", "clean"] {
+        for (tool, args) in path_calls(p) {
+            let got = c.tool(tool, &args);
+            assert!(!got.0.contains("TOP SECRET"), "{p} with {tool}: the outside file was read: {:?}", got.0);
+            refused(&got, "link", &format!("{p} with {tool}"));
+        }
+    }
+    // The request of the review, byte for byte.
+    let got = c.tool("run", "{\"path\":\"pkg/src/main.sq\"}");
+    refused(&got, "link", "the request of the review");
+    // The clean package is served once the link is gone.
+    std::fs::remove_dir(root.join("clean/assets/far")).unwrap();
+    let (text, failed) = c.tool("run", "{\"path\":\"clean/src/main.sq\"}");
+    assert!(!failed && text == "clean\n", "{text:?}");
+    c.finish();
+    // A server whose root is a directory inside a package: the package is built whole, outside the root.
+    let mut inner = Client::start_rooted_allowing(&root.join("clean/src"), "stdio");
+    let (text, failed) = inner.tool("run", "{\"path\":\"main.sq\"}");
+    assert!(failed && text.starts_with("refused (package): ") && text.contains("refused (root)"), "a package outside the root: {text:?}");
+    inner.finish();
+}
+
+/// F-002 of the 4th outside review: the walk over the `path` dependencies ended at depth 20 as if nothing was wrong, so a chain of 22 whose last package is outside the
+/// root passed and was built (its `embed` read an outside file). The walk has no limit now (each package once): chains of 1, 5, 20, 21, 22 and 200 that end outside are all
+/// refused with the rule `dependency`, chains that stay inside are all served, a cycle ends and is judged by the packages in it.
+#[test]
+fn a_chain_of_path_dependencies_is_followed_to_its_end() {
+    let base = common::scratch("mcp-depchain");
+    let root = base.join("root");
+    let outside = base.join("outside");
+    make_package(&outside, "outside", &[], "pub fn f()->Int{\nlet b=comptime embed(\"secret.txt\")\nb.len()\n}\n", false);
+    std::fs::write(outside.join("src/secret.txt"), "TOP SECRET DATA\n").unwrap();
+    make_package(&root.join("inside"), "inside", &[], "pub fn f()->Int{\n7\n}\n", false);
+    // `n` packages `{prefix}{n}_0 .. {prefix}{n}_{n-1}`, each depending on the next; the last on the package at `last`.
+    let chain = |prefix: &str, n: usize, last: &str, last_name: &str| {
+        for i in 0..n {
+            let next = format!("{prefix}{n}_{}", i + 1);
+            let (dep, uses) = if i + 1 < n { (format!("{next} = {{ path = \"../{next}\" }}"), next) } else { (format!("{last_name} = {{ path = \"{last}\" }}"), last_name.to_string()) };
+            let src = if i == 0 { format!("use {uses}\nfn main(){{\nprint(\"{{{uses}.f()}}\")\n}}\n") } else { format!("use {uses}\npub fn f()->Int{{\n{uses}.f()\n}}\n") };
+            make_package(&root.join(format!("{prefix}{n}_{i}")), &format!("{prefix}{n}_{i}"), &[dep], &src, i == 0);
+        }
+    };
+    for n in [1usize, 5, 20, 21, 22, 200] {
+        chain("c", n, "../../outside", "outside");
+    }
+    for n in [22usize, 200] {
+        chain("d", n, "../inside", "inside");
+    }
+    // A cycle that stays inside (a -> b -> a), and one that has a way out (x -> y -> x, y -> outside).
+    make_package(&root.join("ca"), "ca", &["cb = { path = \"../cb\" }".into()], "use cb\nfn main(){\nprint(\"cycle\")\n}\n", true);
+    make_package(&root.join("cb"), "cb", &["ca = { path = \"../ca\" }".into()], "pub fn f()->Int{\n1\n}\n", false);
+    make_package(&root.join("cx"), "cx", &["cy = { path = \"../cy\" }".into()], "use cy\nfn main(){\nprint(\"x\")\n}\n", true);
+    make_package(&root.join("cy"), "cy", &["cx = { path = \"../cx\" }".into(), "outside = { path = \"../../outside\" }".into()], "use outside\npub fn f()->Int{\n1\n}\n", false);
+    let mut c = Client::start_rooted_allowing(&root, "stdio");
+    for n in [1usize, 5, 20, 21, 22, 200] {
+        for tool in ["check", "run"] {
+            let (text, failed) = c.tool(tool, &format!("{{\"path\":\"c{n}_0/src/main.sq\"}}"));
+            assert!(failed && text.starts_with("refused (dependency)") && !text.contains("TOP SECRET") && text != "16\n", "{tool} chain of {n}: {text:?}");
+        }
+    }
+    for n in [22usize, 200] {
+        let (text, failed) = c.tool("run", &format!("{{\"path\":\"d{n}_0/src/main.sq\"}}"));
+        assert!(!failed && text == "7\n", "an inside chain of {n}: {text:?}");
+    }
+    // The compiler refuses a cycle itself; the jail's walk ends and does not refuse what is inside the root.
+    let (text, _) = c.tool("check", "{\"path\":\"ca\"}");
+    assert!(!text.starts_with("refused (dependency)") && !text.starts_with("refused (link)") && !text.starts_with("refused (root)"), "a cycle inside: {text:?}");
+    let (text, failed) = c.tool("check", "{\"path\":\"cx\"}");
+    assert!(failed && text.starts_with("refused (dependency)"), "a cycle with a way out: {text:?}");
+    c.finish();
+}
+
+/// A link inside a package that a dependency names, and a link in a package that is a dependency of a dependency, are found as in the package asked for.
+#[test]
+fn a_link_inside_a_dependency_is_refused() {
+    let base = common::scratch("mcp-deplink");
+    let root = base.join("root");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), "TOP SECRET DATA\n").unwrap();
+    make_package(&root.join("lib"), "lib", &[], "pub fn f()->Int{\nlet b=comptime embed(\"dirj/secret.txt\")\nb.len()\n}\n", false);
+    make_package(&root.join("mid"), "mid", &["lib = { path = \"../lib\" }".into()], "use lib\npub fn f()->Int{\nlib.f()\n}\n", false);
+    make_package(&root.join("app"), "app", &["mid = { path = \"../mid\" }".into()], "use mid\nfn main(){\nprint(\"{mid.f()}\")\n}\n", true);
+    if !make_dir_link(&root.join("lib/src/dirj"), &outside) {
+        eprintln!("skipped (a_link_inside_a_dependency_is_refused): no link can be made here");
+        return;
+    }
+    let mut c = Client::start_rooted_allowing(&root, "stdio");
+    for p in ["app/src/main.sq", "app"] {
+        for tool in ["check", "run", "test", "build"] {
+            let (text, failed) = c.tool(tool, &format!("{{\"path\":\"{p}\"}}"));
+            assert!(failed && text.starts_with("refused (dependency)") && text.contains("link") && !text.contains("TOP SECRET"), "{tool} {p}: {text:?}");
+        }
+    }
+    c.finish();
+}
+
+/// The `fs` effect of a program run under a ceiling meets the link too (`embed` is not the only way in): a file read through a link inside the package is refused by the
+/// host (the link is below a root). With `stdio,fs` the tools refuse the package first; the program is run as source in the root to ask the host alone.
+#[test]
+fn a_program_under_a_ceiling_does_not_read_through_a_link_of_its_package() {
+    let base = common::scratch("mcp-pkglink-fs");
+    let root = base.join("root");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), "TOP SECRET DATA\n").unwrap();
+    std::fs::create_dir_all(root.join("pkg/src")).unwrap();
+    if !make_dir_link(&root.join("pkg/src/dirj"), &outside) {
+        eprintln!("skipped (a_program_under_a_ceiling_does_not_read_through_a_link_of_its_package): no link can be made here");
+        return;
+    }
+    let mut c = Client::start_rooted_allowing(&root, "stdio,fs");
+    let body = format!("print(fs.read_text(\"{}/pkg/src/dirj/secret.txt\").unwrap_or(\"?\"))", slash(&root));
+    let (text, _) = c.tool("run", &format!("{{\"source\":{}}}", json::str(&body)));
+    assert!(text.contains("refused (link)") && !text.contains("TOP SECRET"), "{text:?}");
+    c.finish();
+}
+
+/// The replies to `body` (one line): the lines the server writes up to its answer to a `ping` sent after it (id `"end"`); a server that ended fails the test.
+fn answers_to(c: &mut Client, body: &[u8]) -> Vec<String> {
+    let stdin = c.stdin.as_mut().unwrap();
+    stdin.write_all(body).unwrap();
+    stdin.write_all(b"\n{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"ping\"}\n").unwrap();
+    stdin.flush().unwrap();
+    let mut out = vec![];
+    loop {
+        let l = c.read_within(120).unwrap_or_else(|| panic!("the server ended after {:?}", String::from_utf8_lossy(&body[..body.len().min(300)])));
+        if l.contains("\"id\":\"end\"") && l.contains("\"result\"") {
+            return out;
+        }
+        out.push(l);
+    }
+}
+
+/// The code and the id of the error a reply carries.
+fn error_of(reply: &str) -> (i64, json::Value) {
+    let v = json::parse(reply).unwrap_or_else(|| panic!("not JSON: {reply}"));
+    let e = v.get("error").unwrap_or_else(|| panic!("no error: {reply}"));
+    (e.get("code").and_then(|c| c.as_i64()).unwrap(), v.get("id").cloned().unwrap_or(json::Value::Null))
+}
+
+/// F-003 of the 4th outside review: `offset: -1` indexed `lines[-1]` and ended the whole server (status 101, no reply). Every numeric argument is checked for its type and
+/// its range at the door, and the answer is a JSON-RPC error (`-32602`); the server goes on. The same for the other fields of every tool: a string where a number is
+/// expected (and the reverse), a float, a huge number, `null` (read as left out), an array, an object, an item of `args` that is no text.
+#[test]
+fn an_argument_of_the_wrong_type_or_range_is_an_error_and_the_server_goes_on() {
+    let mut c = Client::start(None);
+    let bad = [
+        ("check", "{\"source\":\"fn main(){\\n}\\n\",\"format\":\"human\",\"offset\":-1}"),
+        ("check", "{\"source\":\"x\",\"offset\":-9223372036854775808}"),
+        ("check", "{\"source\":\"x\",\"offset\":9223372036854775807}"),
+        ("check", "{\"source\":\"x\",\"offset\":1e300}"),
+        ("check", "{\"source\":\"x\",\"offset\":1.5}"),
+        ("check", "{\"source\":\"x\",\"offset\":\"1\"}"),
+        ("check", "{\"source\":\"x\",\"offset\":[1]}"),
+        ("check", "{\"source\":\"x\",\"offset\":{\"a\":1}}"),
+        ("check", "{\"source\":\"x\",\"offset\":true}"),
+        ("check", "{\"source\":\"x\",\"max_chars\":0}"),
+        ("check", "{\"source\":\"x\",\"max_chars\":-5}"),
+        ("check", "{\"source\":\"x\",\"max_chars\":99999999999999}"),
+        ("check", "{\"source\":\"x\",\"max_chars\":\"all\"}"),
+        ("check", "{\"source\":\"x\",\"max_diagnostics\":-1}"),
+        ("check", "{\"source\":\"x\",\"max_diagnostics\":0}"),
+        ("check", "{\"source\":\"x\",\"max_diagnostics\":2.5}"),
+        ("topic", "{\"max_chars\":-1}"),
+        ("topic", "{\"offset\":-1}"),
+        ("topic", "{\"name\":5}"),
+        ("topic", "{\"name\":[\"core\"]}"),
+        ("topic", "{\"name\":true}"),
+        ("explain", "{\"code\":7}"),
+        ("run", "{\"source\":\"x\",\"timeout_secs\":\"5\"}"),
+        ("run", "{\"source\":\"x\",\"timeout_secs\":1e300}"),
+        ("run", "{\"source\":\"x\",\"timeout_secs\":99999999999999}"),
+        ("run", "{\"source\":\"x\",\"args\":\"a b\"}"),
+        ("run", "{\"source\":\"x\",\"args\":[1]}"),
+        ("run", "{\"source\":\"x\",\"args\":[\"a\",null]}"),
+        ("run", "{\"source\":\"x\",\"args\":[[\"a\"]]}"),
+        ("run", "{\"source\":5}"),
+        ("run", "{\"path\":[\"a\"]}"),
+        ("test", "{\"source\":\"x\",\"verbose\":\"yes\"}"),
+        ("test", "{\"source\":\"x\",\"coverage\":1}"),
+        ("test", "{\"source\":\"x\",\"filter\":3}"),
+        ("fix", "{\"source\":\"x\",\"all\":\"true\"}"),
+        ("fmt", "{\"source\":\"x\",\"check\":0}"),
+        ("build", "{\"path\":5}"),
+        ("build", "{\"path\":\"a.sq\",\"target\":[\"wasm\"]}"),
+        ("build", "{\"path\":\"a.sq\",\"output\":{}}"),
+        ("ctx", "{\"path\":\"a.sq\",\"symbol\":1}"),
+        ("api", "{\"target\":1}"),
+        ("query", "{\"kind\":7}"),
+        ("query", "{\"kind\":\"type\",\"position\":[]}"),
+    ];
+    for (tool, args) in bad {
+        let r = c.request("tools/call", &format!("{{\"name\":\"{tool}\",\"arguments\":{args}}}"));
+        let (code, _) = error_of(&r);
+        assert_eq!(code, -32602, "{tool} {args}: {r}");
+        assert!(r.contains("invalid arguments"), "{tool} {args}: {r}");
+    }
+    // `arguments` that is not an object, and a name that is not text.
+    for args in ["[]", "5", "\"x\"", "true"] {
+        let r = c.request("tools/call", &format!("{{\"name\":\"topic\",\"arguments\":{args}}}"));
+        assert_eq!(error_of(&r).0, -32602, "{args}: {r}");
+    }
+    for name in ["5", "null", "[]", "{}", "true"] {
+        let r = c.request("tools/call", &format!("{{\"name\":{name},\"arguments\":{{}}}}"));
+        assert_eq!(error_of(&r).0, -32602, "{name}: {r}");
+    }
+    // What is allowed: `null` is left out, a whole float is an integer, the edges of the range, unknown members are ignored.
+    for args in ["{\"offset\":null,\"max_chars\":null}", "{\"offset\":0.0}", "{\"offset\":2147483647}", "{\"max_chars\":2147483647}", "{\"max_chars\":1}", "{\"name\":null}", "{\"unknown\":[1,{}]}", "{\"offset\":1e3}"] {
+        let (text, failed) = c.tool("topic", args);
+        assert!(!failed && !text.is_empty(), "{args}: {text}");
+    }
+    // `arguments` left out or `null`.
+    let r = c.request("tools/call", "{\"name\":\"topic\"}");
+    assert!(r.contains("\"result\""), "{r}");
+    let r = c.request("tools/call", "{\"name\":\"topic\",\"arguments\":null}");
+    assert!(r.contains("\"result\""), "{r}");
+    c.finish();
+}
+
+/// JSON-RPC 2.0 at the edges: the id of a request is text, a number or null (an object, an array or a boolean is an invalid request, answered with id null); a batch is answered
+/// with an array (not at all when it holds notifications alone); an empty batch and a message that is no object are invalid requests; text that is not JSON is `-32700`
+/// (truncated, invalid escapes, a lone surrogate, invalid UTF-8, nesting far beyond what is read); `params` that is neither object nor array is `-32602`; a line of more than
+/// 16 MiB is refused and dropped. Whatever comes, the server is there for the next line.
+#[test]
+fn json_rpc_at_the_edges_never_ends_the_server() {
+    let mut c = Client::start(None);
+    for id in ["\"a\"", "7", "-3", "1.5", "null", "\"\"", "1e300", "12345678901234567890"] {
+        let r = answers_to(&mut c, format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}").as_bytes());
+        assert_eq!(r.len(), 1, "id {id}: {r:?}");
+        assert!(r[0].contains("\"result\"") && !r[0].contains("\"error\""), "id {id}: {r:?}");
+    }
+    for id in ["true", "false", "[]", "[1]", "{}", "{\"a\":1}"] {
+        let r = answers_to(&mut c, format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}").as_bytes());
+        assert_eq!(r.len(), 1, "id {id}: {r:?}");
+        let (code, rid) = error_of(&r[0]);
+        assert!(code == -32600 && matches!(rid, json::Value::Null), "id {id}: {r:?}");
+    }
+    let ping = |id: u32| format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}");
+    let note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}";
+    let r = answers_to(&mut c, format!("[{},{},{note}]", ping(1), ping(2)).as_bytes());
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(json::parse(&r[0]).unwrap().as_array().map(|a| a.len()), Some(2), "{r:?}");
+    let r = answers_to(&mut c, format!("[{note},{note}]").as_bytes());
+    assert!(r.is_empty(), "a batch of notifications has no answer: {r:?}");
+    let r = answers_to(&mut c, b"[]");
+    assert_eq!(r.len(), 1);
+    assert_eq!(error_of(&r[0]).0, -32600, "{r:?}");
+    let r = answers_to(&mut c, format!("[1,{},\"x\",null,[]]", ping(9)).as_bytes());
+    assert_eq!(r.len(), 1);
+    assert_eq!(json::parse(&r[0]).unwrap().as_array().map(|a| a.len()), Some(5), "{r:?}");
+    for m in ["5", "\"x\"", "true", "null", "1.5"] {
+        let r = answers_to(&mut c, m.as_bytes());
+        assert_eq!(r.len(), 1, "{m}: {r:?}");
+        assert_eq!(error_of(&r[0]).0, -32600, "{m}: {r:?}");
+    }
+    for p in ["5", "\"x\"", "true"] {
+        let r = answers_to(&mut c, format!("{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{p}}}").as_bytes());
+        assert_eq!(r.len(), 1, "params {p}: {r:?}");
+        assert_eq!(error_of(&r[0]).0, -32602, "params {p}: {r:?}");
+    }
+    let r = answers_to(&mut c, b"{\"jsonrpc\":\"2.0\",\"id\":4}");
+    assert_eq!(error_of(&r[0]).0, -32600);
+    let r = answers_to(&mut c, b"{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}}");
+    assert!(r.is_empty(), "{r:?}");
+    let r = answers_to(&mut c, b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":5}");
+    assert_eq!(error_of(&r[0]).0, -32600);
+    // Text that is not JSON.
+    let deep_array = format!("{}{}", "[".repeat(200000), "]".repeat(200000));
+    let deep_object = format!("{}1{}", "{\"a\":".repeat(100000), "}".repeat(100000));
+    let long_string = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{}\"}}", "x".repeat(3_000_000));
+    let not_json: Vec<Vec<u8>> = vec![
+        b"{".to_vec(),
+        b"}".to_vec(),
+        b"{\"id\":".to_vec(),
+        b"{\"id\":1,\"method\":\"pi".to_vec(),
+        b"nul".to_vec(),
+        b"\"\\q\"".to_vec(),
+        b"\"\\u12\"".to_vec(),
+        b"{\"a\":\"\\ud800\"}".to_vec(),
+        b"{\"a\":\"\\udc00\\ud800\"}".to_vec(),
+        vec![0xff, 0xfe, b'{', b'}'],
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\xc3\x28\"}".to_vec(),
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\xed\xa0\x80\"}".to_vec(),
+        b"{\"a\":01}".to_vec(),
+        b"{\"a\":1E400}".to_vec(),
+        b"{\"a\":1e}".to_vec(),
+        b"{\"a\":.5}".to_vec(),
+        b"{'a':1}".to_vec(),
+        b"{\"a\":1,}".to_vec(),
+        b"[1,,2]".to_vec(),
+        b"\0".to_vec(),
+        b"{\"a\":\"\0\"}".to_vec(),
+        b"\x1b[31m".to_vec(),
+        b"\x1a".to_vec(),
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x\"}\x1a{\"id\":2}".to_vec(),
+        deep_array.into_bytes(),
+        deep_object.into_bytes(),
+        long_string.into_bytes(),
+    ];
+    for (i, body) in not_json.iter().enumerate() {
+        let r = answers_to(&mut c, body);
+        assert!(r.len() <= 1, "input {i}: {r:?}");
+        for line in &r {
+            let v = json::parse(line).unwrap_or_else(|| panic!("input {i}: the answer is not JSON: {line}"));
+            assert!(v.get("error").is_some() ^ v.get("result").is_some(), "input {i}: {line}");
+        }
+    }
+    // A line of more than 16 MiB: refused and dropped; the next one is read.
+    let mut huge = vec![b' '; 16 * 1024 * 1024 + 10];
+    huge[0] = b'[';
+    let r = answers_to(&mut c, &huge);
+    assert_eq!(r.len(), 1, "{:?}", r.iter().map(|l| l.len()).collect::<Vec<_>>());
+    assert_eq!(error_of(&r[0]).0, -32600, "{}", &r[0][..r[0].len().min(200)]);
+    c.finish();
+}
+
+/// A small xorshift: the same inputs on every run (`SIQ_FUZZ_SEED` changes them; the seed is in the message of a failure).
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+    fn pick<'a>(&mut self, xs: &[&'a str]) -> &'a str {
+        xs[self.below(xs.len())]
+    }
+}
+
+/// A random JSON value (as text) of every kind, `depth` levels at most.
+fn junk(r: &mut Rng, depth: usize) -> String {
+    match r.below(if depth == 0 { 9 } else { 12 }) {
+        0 => "null".into(),
+        1 => "true".into(),
+        2 => "false".into(),
+        3 => format!("{}", r.next() as i64),
+        4 => format!("{}", (r.next() % 2000) as i64 - 1000),
+        5 => r.pick(&["1.5", "-0.0", "1e300", "-1e300", "1e-300", "0.1", "9007199254740993", "-9223372036854775808", "9223372036854775807", "18446744073709551616", "0", "-1"]).into(),
+        6 => json::str(r.pick(&["", "a", "core", "list", "full", "E0430", "-x", "std.json", "x\ny", "\u{202e}", "é", "\\", "/", "..", "a/../../b", "C:/x", "\u{0}", "name"])),
+        7 => json::str(&"x".repeat(r.below(5000))),
+        8 => r.pick(&["[]", "{}", "\"\"", "0"]).into(),
+        9 | 10 => {
+            let n = r.below(4);
+            format!("[{}]", (0..n).map(|_| junk(r, depth - 1)).collect::<Vec<_>>().join(","))
+        }
+        _ => {
+            let n = r.below(4);
+            format!("{{{}}}", (0..n).map(|_| format!("{}:{}", json::str(r.pick(&["a", "path", "offset", "name", "x", "", "id", "arguments"])), junk(r, depth - 1))).collect::<Vec<_>>().join(","))
+        }
+    }
+}
+
+/// The arguments of a tool call: members the tool declares, with the right type, with junk, or left out. The members that would start a child (`source`, `path`, `target`,
+/// `output`, `position`) are never text that names something, so that 10,000 inputs do not start 10,000 compilers; the checks that come first (type, range, root) are what
+/// is tried.
+fn tool_arguments(r: &mut Rng) -> String {
+    let keys = ["path", "source", "format", "max_chars", "offset", "max_diagnostics", "all", "symbol", "target", "kind", "position", "function", "code", "name", "args", "timeout_secs", "filter", "verbose", "coverage", "check", "output", "unknown"];
+    let n = r.below(5);
+    let mut members = vec![];
+    for _ in 0..n {
+        let k = r.pick(&keys);
+        let mut v = match (k, r.below(3)) {
+            ("source", _) | ("path", 0) | ("output", 0) | ("position", 0) => r.pick(&["5", "null", "[]", "{}", "true", "1.5", "[\"a\"]", "\"\"", "\"/etc/x\"", "\"../x\"", "\"C:/x\""]).to_string(),
+            ("offset", 0) | ("max_chars", 0) | ("max_diagnostics", 0) | ("timeout_secs", 0) => r.pick(&["0", "1", "-1", "199", "200", "5000", "2147483647", "2147483648", "-2147483649", "1e3", "1e300", "0.5", "\"7\"", "null", "true"]).to_string(),
+            ("all", 0) | ("verbose", 0) | ("coverage", 0) | ("check", 0) => r.pick(&["true", "false", "null", "1", "\"true\"", "[]"]).to_string(),
+            ("name", 0) => json::str(r.pick(&["core", "list", "full", "bogus", "-x", "", "collections"])),
+            ("code", 0) => json::str(r.pick(&["E0430", "", "-x", "E9999", "W0001"])),
+            ("target", 0) => json::str(r.pick(&["std.json", "std.nope", "std.", "-x", "std.../x", "/etc/x"])),
+            ("args", 0) => r.pick(&["[]", "[\"a\"]", "[1]", "\"a\"", "[null]", "[[\"a\"]]"]).to_string(),
+            _ => junk(r, 2),
+        };
+        if ["path", "source", "output", "position", "target"].contains(&k) && v.starts_with('"') && !v.starts_with("\"std.") && v != "\"\"" && v != "\"/etc/x\"" && v != "\"../x\"" && v != "\"C:/x\"" {
+            v = "\"\"".into();
+        }
+        members.push(format!("{}:{v}", json::str(k)));
+    }
+    format!("{{{}}}", members.join(","))
+}
+
+/// One message as text and whether JSON-RPC 2.0 says it has an answer.
+fn message(r: &mut Rng) -> (String, bool) {
+    let mut members: Vec<(String, String)> = vec![];
+    let mut has_id = false;
+    let mut result_or_error = false;
+    if r.below(10) != 0 {
+        members.push(("jsonrpc".into(), if r.below(8) == 0 { junk(r, 1) } else { "\"2.0\"".into() }));
+    }
+    if r.below(5) != 0 {
+        has_id = true;
+        let id = match r.below(8) {
+            0 => junk(r, 2),
+            1 => "null".into(),
+            2 => json::str(r.pick(&["a", "", "7"])),
+            _ => format!("{}", r.below(1000)),
+        };
+        members.push(("id".into(), id));
+    }
+    let method = match r.below(12) {
+        0 => Some(junk(r, 1)),
+        1 => None,
+        _ => Some(json::str(r.pick(&["initialize", "ping", "tools/list", "tools/call", "tools/call", "tools/call", "tools/call", "resources/list", "resources/read", "resources/templates/list", "prompts/list", "prompts/get", "server/discover", "notifications/initialized", "notifications/cancelled", "", "x", "tools/call\n", "completion/complete"]))),
+    };
+    let mut method_text = false;
+    let mut method_name = String::new();
+    if let Some(m) = &method {
+        method_text = m.starts_with('"');
+        if method_text {
+            method_name = json::parse(m).and_then(|v| v.as_str().map(|s| s.to_string())).unwrap_or_default();
+        }
+        members.push(("method".into(), m.clone()));
+    }
+    if r.below(15) == 0 {
+        members.push(("result".into(), junk(r, 1)));
+        result_or_error = true;
+    }
+    if r.below(15) == 0 {
+        members.push(("error".into(), junk(r, 1)));
+        result_or_error = true;
+    }
+    if r.below(8) != 0 {
+        let params = match method_name.as_str() {
+            "tools/call" if r.below(8) != 0 => {
+                let name = if r.below(6) == 0 { junk(r, 1) } else { json::str(r.pick(&["topic", "topic", "explain", "check", "run", "test", "fmt", "fix", "build", "ctx", "api", "query", "bogus"])) };
+                let arguments = if r.below(10) == 0 { junk(r, 2) } else { tool_arguments(r) };
+                format!("{{\"name\":{name},\"arguments\":{arguments}}}")
+            }
+            "resources/read" => format!("{{\"uri\":{}}}", if r.below(3) == 0 { junk(r, 1) } else { json::str(r.pick(&["siq://topic/core", "siq://topic/nope", "siq://corpus/../x", "siq://corpus/a.sq", "x"])) }),
+            "prompts/get" => format!("{{\"name\":{},\"arguments\":{}}}", json::str(r.pick(&["start-task", "x"])), junk(r, 2)),
+            _ => {
+                if r.below(4) == 0 {
+                    junk(r, 3)
+                } else {
+                    "{}".into()
+                }
+            }
+        };
+        members.push(("params".into(), params));
+    }
+    let mut text = String::from("{");
+    for (i, (k, v)) in members.iter().enumerate() {
+        if i > 0 {
+            text.push(',');
+        }
+        text.push_str(&format!("{}:{v}", json::str(k)));
+    }
+    text.push('}');
+    assert!(json::parse(&text).is_some(), "the generator wrote invalid JSON: {text}");
+    // A message with a method is a request when it has an id (a notification has none: no answer); without a method (or one that is no text) it is a response when it has a
+    // `result` or an `error` (no answer) and an invalid request otherwise (answered when it has an id).
+    let answered = if method_text { has_id } else { has_id && !result_or_error };
+    (text, answered)
+}
+
+/// 9.698: the request parser, fuzzed with a seed. 10,000 inputs (6,000 well-formed JSON messages of random shape, types and values, and 4,000 mutations of valid and invalid
+/// messages at the byte level: flips, cuts, doubled and spliced pieces, invalid UTF-8, control characters, deep nesting) go to one server in groups of 50 followed by a ping:
+/// the server must not exit, every line it writes is a JSON-RPC 2.0 reply (one of `result` and `error`, an error with a code and a message and an id of text, a number or
+/// null), a well-formed message is answered exactly when JSON-RPC 2.0 says it is, and a mutation is answered at most once. It starts no compiler (the generator never gives
+/// a `source` that is text), so it takes seconds; run it alone, as the other tests here that wait for a server (they are timing sensitive under load).
+#[test]
+fn the_request_parser_survives_ten_thousand_seeded_inputs() {
+    let seed: u64 = std::env::var("SIQ_FUZZ_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0x5eed_0685);
+    let mut r = Rng(seed | 1);
+    let mut c = Client::start(None);
+    let valid = [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"topic\",\"arguments\":{\"name\":\"core\",\"max_chars\":300,\"offset\":2}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"explain\",\"arguments\":{\"code\":\"E0430\"}}}",
+        "[{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}]",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"s\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/read\",\"params\":{\"uri\":\"siq://topic/core\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"prompts/get\",\"params\":{\"name\":\"start-task\",\"arguments\":{\"task\":\"x\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"check\",\"arguments\":{\"offset\":-1}}}",
+    ];
+    let mut inputs = 0;
+    let mut answers = 0;
+    let mut group = 0;
+    while inputs < 10_000 {
+        let structured = inputs < 6_000;
+        let mut lines: Vec<Vec<u8>> = vec![];
+        let mut want = 0;
+        let mut at_most = 0;
+        for _ in 0..50 {
+            if structured {
+                if r.below(12) == 0 {
+                    let n = r.below(4);
+                    let items: Vec<(String, bool)> = (0..n).map(|_| message(&mut r)).collect();
+                    let any = items.iter().any(|m| m.1);
+                    lines.push(format!("[{}]", items.iter().map(|m| m.0.clone()).collect::<Vec<_>>().join(",")).into_bytes());
+                    want += if n == 0 || any { 1 } else { 0 };
+                } else {
+                    let (text, a) = message(&mut r);
+                    lines.push(text.into_bytes());
+                    want += a as usize;
+                }
+            } else {
+                let mut b: Vec<u8> = if r.below(6) == 0 { message(&mut r).0.into_bytes() } else { r.pick(&valid).as_bytes().to_vec() };
+                for _ in 0..1 + r.below(4) {
+                    if b.is_empty() {
+                        break;
+                    }
+                    let at = r.below(b.len());
+                    match r.below(8) {
+                        0 => b[at] = r.next() as u8,
+                        1 => b.truncate(at),
+                        2 => {
+                            let piece = b[at..].to_vec();
+                            b.extend(piece);
+                        }
+                        3 => b.insert(at, r.pick(&["\"", "\\", "{", "}", "[", "]", ",", ":", "-", "e", "n", "\t"]).as_bytes()[0]),
+                        4 => drop(b.splice(at..at, "[".repeat(r.below(3000)).into_bytes())),
+                        5 => drop(b.splice(at..at, [0xc3u8, 0x28, 0xff, 0xed, 0xa0, 0x80][..1 + r.below(6)].to_vec())),
+                        6 => {
+                            let _gone = b.remove(at);
+                        }
+                        _ => {
+                            let other = r.pick(&valid).as_bytes().to_vec();
+                            let cut = r.below(other.len());
+                            drop(b.splice(at.., other[cut..].to_vec()));
+                        }
+                    }
+                }
+                // One line only.
+                for x in b.iter_mut() {
+                    if *x == b'\n' {
+                        *x = b' ';
+                    }
+                }
+                at_most += 1;
+                lines.push(b);
+            }
+            inputs += 1;
+        }
+        let shown = |lines: &[Vec<u8>]| lines.iter().map(|l| String::from_utf8_lossy(l).chars().take(300).collect::<String>()).collect::<Vec<_>>().join("\n");
+        let stdin = c.stdin.as_mut().unwrap();
+        for l in &lines {
+            stdin.write_all(l).unwrap();
+            stdin.write_all(b"\n").unwrap();
+        }
+        stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"ping\"}\n").unwrap();
+        stdin.flush().unwrap();
+        let mut got = 0;
+        loop {
+            let l = c.read_within(120).unwrap_or_else(|| {
+                // The inputs of the group, byte for byte, one file each, so that the one that ended the server can be replayed.
+                let dir = common::scratch_kept("mcp-fuzz-crash");
+                for (i, l) in lines.iter().enumerate() {
+                    std::fs::write(dir.join(format!("{i:02}.txt")), l).unwrap();
+                }
+                panic!("seed {seed}, group {group}: the server ended (the inputs are in {}); the inputs were:\n{}", dir.display(), shown(&lines))
+            });
+            let v = json::parse(&l).unwrap_or_else(|| panic!("seed {seed}, group {group}: not JSON: {l}"));
+            if matches!(v.get("id").and_then(|i| i.as_str()), Some("end")) && v.get("result").is_some() {
+                break;
+            }
+            let replies: Vec<&json::Value> = match &v {
+                json::Value::Arr(items) => items.iter().collect(),
+                one => vec![one],
+            };
+            for rep in replies {
+                assert_eq!(rep.get("jsonrpc").and_then(|j| j.as_str()), Some("2.0"), "seed {seed}, group {group}: {l}");
+                assert!(rep.get("result").is_some() ^ rep.get("error").is_some(), "seed {seed}, group {group}: {l}");
+                if let Some(e) = rep.get("error") {
+                    assert!(e.get("code").and_then(|c| c.as_i64()).is_some() && e.get("message").and_then(|m| m.as_str()).is_some(), "seed {seed}, group {group}: {l}");
+                }
+                assert!(matches!(rep.get("id"), Some(json::Value::Str(_)) | Some(json::Value::Num(_)) | Some(json::Value::Null)), "seed {seed}, group {group}: {l}");
+            }
+            got += 1;
+        }
+        answers += got;
+        if structured {
+            assert_eq!(got, want, "seed {seed}, group {group}: JSON-RPC 2.0 answers {want} of these, the server wrote {got}; the inputs were:\n{}", shown(&lines));
+        } else {
+            assert!(got <= at_most, "seed {seed}, group {group}: {got} answers to {at_most} lines:\n{}", shown(&lines));
+        }
+        group += 1;
+    }
+    eprintln!("fuzz: {inputs} inputs, {answers} answers, seed {seed}");
+    c.finish();
 }
