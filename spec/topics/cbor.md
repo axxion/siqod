@@ -44,7 +44,7 @@ The shortest head for every integer, tag and length; definite lengths only; the 
 
 - Integers beyond `Int` are `Wide(negative, n)`: `18446744073709551615` is `Wide(false, -1)`; `Integer` is used whenever the value fits. The bignum tags 2 and 3 are `Tagged(2, Blob(..))`.
 - A float comes back as the same bits, except that every NaN is the one NaN. `Number(1.0)` and `Integer(1)` are different items (`f93c00` and `01`).
-- `Text` is checked to be UTF-8 in both directions (a `Str` always is). A map keeps its pairs in the order of the data when read; compare two items by `encode` when the order of a map must not matter.
+- `Text` is checked to be UTF-8 in both directions (a `Str` always is). A map keeps its pairs in the order of the data when read; `==` of two maps ignores the order of the pairs (`encode` sorts them), and a `nan` equals a `nan`.
 - `from_json` makes an object a map with text keys, in the order written; `to_json` gives `Unfit` for what JSON cannot say (bytes, tags, simple values, non-text keys, `Wide`).
 - `diagnostic(v)` is the RFC's notation (`h'0102'`, `1(1363896240)`, `simple(16)`, `Infinity`), floats as `Float.show` writes them.
 - `siq fuzz` has `fuzz` blocks on `decode` and `decode_strict` in `compiler/tests/cbor/src/cbor_props.sq`: no crash in 700,000 inputs.
