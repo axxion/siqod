@@ -695,3 +695,81 @@ fn a_member_that_a_library_type_lacks_is_refused_also_through_an_open_parameter(
     });
     report(&results.into_iter().flatten().collect::<Vec<_>>());
 }
+
+/// 9.718 (finding 002 of the outside fuzz campaign): the name of a built-in type or of a type of a library module, written where a
+/// value is wanted, is E0411 like the name of a type of the program (it was accepted by `check` and then ended in "value:Int is not
+/// available yet" or E0481). The legal forms that start with a type name stay valid: a variant, an associated function, the type
+/// arguments of an associated call.
+#[test]
+fn a_type_name_where_a_value_is_wanted_is_e0411() {
+    let uses = "use std.json\nuse std.time\nuse std.fixint\n";
+    let bad = [
+        "Int", "Float", "Str", "Char", "Bool", "Bytes", "List", "Opt", "Res", "Buf", "Array", "Shared", "Atomic", "Map", "Order", "Ref", "Range",
+        "U8", "F32", "Buf[U32]", "json.Value", "time.Duration", "fixint.U4",
+    ];
+    let mut progs = vec![];
+    for t in bad {
+        progs.push((format!("let x = {t}\nprint(\"{{x}}\")"), true));
+        progs.push((format!("print({t})"), true));
+        progs.push((format!("let f = |a: Int| a\nlet _y = f({t})"), true));
+    }
+    let good = [
+        "Order.Less", "Buf[U32].new(3)", "List[Int].with_capacity(3)", "Ptr.null()", "time.Duration.from_secs(2)", "json.Value.Null",
+        "Str.from_c(Ptr.null())",
+    ];
+    for t in good {
+        progs.push((format!("let x = {t}\nprint(\"{{x}}\")"), false));
+    }
+    let results = common::parallel(&progs, |(body, refused)| {
+        let src = format!("{uses}fn main() {{\n{body}\n}}\n");
+        let dir = common::program("t.sq", &src);
+        let errs = error_lines(&dir, "t.sq");
+        let _ = std::fs::remove_dir_all(&dir);
+        if *refused {
+            if errs.iter().any(|e| e.1 == "E0411") { None } else { Some(format!("ACCEPTED or another code: {}", body.replace('\n', " / "))) }
+        } else if errs.is_empty() {
+            None
+        } else {
+            Some(format!("REFUSED a valid use: {}: {} {}", body.replace('\n', " / "), errs[0].1, errs[0].2))
+        }
+    });
+    report(&results.into_iter().flatten().collect::<Vec<_>>());
+}
+
+/// 9.719 (finding 001 of the outside fuzz campaign, recorded as by design): a plain `let name = ...` that its own function changes is a
+/// `var` (6.1l; `spec/core.md`: "a changed one is a `var`"), so these are valid. What the rule does not reach stays E0408 or E0426: a
+/// parameter, a `for` variable, a `match` binding and a destructuring `let`.
+#[test]
+fn a_changed_let_is_a_var_and_the_other_bindings_stay_immutable() {
+    let valid = [
+        "let x = 1\nx = 2\nprint(\"{x}\")",
+        "let xs: List[Int] = []\nxs.push(1)\nprint(\"{xs.len()}\")",
+        "let y = 1\nbump(mut y)\nprint(\"{y}\")",
+    ];
+    let refused = [
+        ("a parameter", "fn p(a: Int) {\na = 2\nprint(\"{a}\")\n}\nfn main() {\np(1)\n}"),
+        ("a for variable", "fn main() {\nfor i in 0..3 {\ni = 2\nprint(\"{i}\")\n}\n}"),
+        ("a match binding", "fn main() {\nmatch some(1) {\nsome(v) => {\nv = 2\nprint(\"{v}\")\n}\nnone => {}\n}\n}"),
+        ("a destructured let", "fn main() {\nlet (a, b) = (1, 2)\na = 3\nprint(\"{a}{b}\")\n}"),
+    ];
+    let mut progs = vec![];
+    for b in valid {
+        progs.push(("valid".to_string(), format!("fn bump(mut n: Int) {{\nn += 1\n}}\nfn main() {{\n{b}\n}}\n"), false));
+    }
+    for (w, s) in refused {
+        progs.push((w.to_string(), format!("fn bump(mut n: Int) {{\nn += 1\n}}\n{s}\n"), true));
+    }
+    let results = common::parallel(&progs, |(what, src, refused)| {
+        let dir = common::program("t.sq", src);
+        let errs = error_lines(&dir, "t.sq");
+        let _ = std::fs::remove_dir_all(&dir);
+        if *refused {
+            if errs.iter().any(|e| e.1 == "E0408" || e.1 == "E0426") { None } else { Some(format!("ACCEPTED: {what}")) }
+        } else if errs.is_empty() {
+            None
+        } else {
+            Some(format!("REFUSED a valid use: {}: {} {}", src.replace('\n', " / "), errs[0].1, errs[0].2))
+        }
+    });
+    report(&results.into_iter().flatten().collect::<Vec<_>>());
+}
