@@ -788,3 +788,99 @@ ok(_)=>panic("{text} was taken")
 let o=pg.options_from_url(secret.Secret.new("postgres://me:pa%2Fss%40x%3Fy@h/db")).unwrap()
 assert o.password.reveal()=="pa/ss@x?y"and o.host=="h"and o.database=="db"and o.params.is_empty()
 }
+test"a timestamptz whose offset is out of range stays text, and no offset digit overflows"{
+assert one_value(1184,0,"2024-01-01 00:00:00+00:999999999999999999".to_bytes())=="Text(\"2024-01-01 00:00:00+00:999999999999999999\")"
+assert one_value(1184,0,"2024-01-01 00:00:00+00:00:999999999999999999".to_bytes())=="Text(\"2024-01-01 00:00:00+00:00:999999999999999999\")"
+assert one_value(1184,0,"2024-01-01 00:00:00+99999999999999999999".to_bytes())=="Text(\"2024-01-01 00:00:00+99999999999999999999\")"
+assert one_value(1184,0,"2024-01-01 00:00:00+16".to_bytes())=="Text(\"2024-01-01 00:00:00+16\")"
+assert one_value(1184,0,"2024-01-01 00:00:00+00:60".to_bytes())=="Text(\"2024-01-01 00:00:00+00:60\")"
+assert one_value(1184,0,"2024-01-01 00:00:00+00:00:60".to_bytes())=="Text(\"2024-01-01 00:00:00+00:00:60\")"
+assert one_value(1184,0,"2024-01-01 00:00:00+0:30".to_bytes())=="Text(\"2024-01-01 00:00:00+0:30\")"
+assert one_value(1184,0,"2024-01-01 00:00:00+-1".to_bytes())=="Text(\"2024-01-01 00:00:00+-1\")"
+assert one_value(1184,0,"2024-01-01 00:00:00+00:00:00:00".to_bytes())=="Text(\"2024-01-01 00:00:00+00:00:00:00\")"
+// the widest offsets the server writes are read
+assert one_value(1184,0,"2024-01-01 00:00:00+15:59:59".to_bytes())=="Timestamp({1704067200000000-57599*1000000})"
+assert one_value(1184,0,"2024-01-01 00:00:00-15:59:59".to_bytes())=="Timestamp({1704067200000000+57599*1000000})"
+// a day near the limit of the library with the widest offset does not overflow
+assert one_value(1184,0,"292000-01-01 00:00:00-15:59:59".to_bytes()).starts_with("Timestamp(")
+assert one_value(1184,0,"294000-01-01 00:00:00-15:59:59".to_bytes()).starts_with("Text(")
+}
+test"a timestamp text is read in one pass and a long one is refused at once"{
+var junk="x".repeat(300000)
+assert one_value(1184,0,("2024-01-01 "+junk+"+00").to_bytes())=="Text(\"2024-01-01 {junk}+00\")"
+assert one_value(1114,0,("2024-01-01 "+junk).to_bytes())=="Text(\"2024-01-01 {junk}\")"
+// 64 bytes are the limit; the longest text the server writes is 37
+let pad="0".repeat(50)
+assert one_value(1114,0,"2024-01-01 12:30:00.{pad}".to_bytes())=="Text(\"2024-01-01 12:30:00.{pad}\")"
+assert one_value(1114,0,"2024-01-01 12:30:00.123456".to_bytes())=="Timestamp(1704112200123456)"
+assert one_value(1184,0,"2024-01-01 12:30:00.123456+05:30:15".to_bytes())=="Timestamp({1704112200123456-(5*3600+30*60+15)*1000000})"
+}
+test"a binary timestamp takes every 64-bit value without a trap"{
+let low=-9223372036854775807-1
+// the value that made the remainder of the day leave Int, and its neighbours at both ends
+for t in[low+1,low+2,low+86399999999,low+86400000000,low+86400000001,9223372036854775806,9223372036854775805]{
+for oid in[1114,1184]{
+let got=one_value(oid,1,be64(t))
+assert got.starts_with("Text(")or got.starts_with("Timestamp(")
+}
+}
+assert one_value(1114,1,be64(low+1)).starts_with("Text(\"")
+assert one_value(1114,1,be64(low+1)).ends_with(" BC\")")
+assert pg.timestamp_text(low+1).ends_with(" BC")
+assert pg.timestamp_text(9223372036854775806).starts_with("294")
+}
+test"a numeric of eight bytes cannot become a text of 16 thousand characters"{
+// weight 32767 and dscale 16383 with no digits: kept as the bytes the server sent
+assert one_value(1700,1,Bytes.of([0,0,127,255,0,0,63,255]))=="Raw([0, 0, 127, 255, 0, 0, 63, 255])"
+assert one_value(1700,1,Bytes.of([0,0,127,255,0,0,0,0]))=="Raw([0, 0, 127, 255, 0, 0, 0, 0])"
+assert one_value(1700,1,Bytes.of([0,0,0,0,0,0,63,255]))=="Raw([0, 0, 0, 0, 0, 0, 63, 255])"
+// the text that is within the limit is read as before
+assert one_value(1700,1,numeric(100,0,0,[1])).starts_with("Dec(1")
+assert one_value(1700,1,numeric(0,0,3000,[1])).starts_with("Dec(1.")
+// the limit is 4,096 characters and eight times the bytes of the value more
+assert one_value(1700,1,numeric(1000,0,0,[1])).starts_with("Dec(1")
+assert one_value(1700,1,numeric(1100,0,0,[1]))=="Raw({numeric(1100,0,0,[1]).to_list()})"
+}
+// A core that has been let in with `o`, then fed `reply`; how it ended and the core.
+fn flooded(o:pg.Options,reply:List[Bytes])->Str{
+var c=pg.core(o,o.nonce)
+c.start()
+let _first=c.take()
+c.feed(Bytes.join_all([auth(0,[])]+reply+[m(75,b32(77)+b32(99)),ready()]))
+ended(c)
+}
+fn status(k:Str,v:Str)->Bytes{
+m(83,cs(k)+cs(v))
+}
+test"the server's parameters are limited in number and in bytes"{
+assert pg.options().max_params==1024
+assert pg.options().max_params_bytes==1048576
+var o=opts()
+o.max_params=3
+assert flooded(o,[status("a","1"),status("b","2"),status("c","3")])=="ok 0"
+assert flooded(o,[status("a","1"),status("b","2"),status("c","3"),status("d","4")])=="proto more server parameters than the limit"
+// a parameter the server changes is not a new one
+assert flooded(o,[status("a","1"),status("b","2"),status("c","3"),status("a","4"),status("b","5"),status("c","6")])=="ok 0"
+var p=opts()
+p.max_params_bytes=17
+assert flooded(p,[status("aaaa","bbbb"),status("cccc","dddd")])=="ok 0"
+assert flooded(p,[status("aaaa","bbbb"),status("cccc","dddd"),status("e","f")])=="proto more server parameters than the limit"
+assert flooded(p,[status("aaaa","b".repeat(40))])=="proto more server parameters than the limit"
+// a changed value is counted by its new size only
+assert flooded(p,[status("aaaa","bbbb"),status("aaaa","dddddddd"),status("aaaa","bbbb"),status("cccc","dddd")])=="ok 0"
+// a flood of small ones ends at the limit, not at the end of the data
+var many:List[Bytes]=[]
+for i in 0..3000{
+many.push(status("k{i}","v"))
+}
+assert flooded(opts(),many)=="proto more server parameters than the limit"
+// and a late change is checked too
+var c=idle()
+for i in 0..1100{
+c.feed(status("p{i}","v"))
+if not c.is_idle(){
+break
+}
+}
+assert not c.is_idle()
+}

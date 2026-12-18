@@ -83,6 +83,91 @@ let progressive=files.jpeg_file("prog_c420")
 let p=at_marker(progressive,194)
 io.print("progressive, SOF2 as 12 bits: {outcome(jpeg.decode(patched(progressive, [(p + 4, 12)])))}")
 }
+// Files made here byte by byte: a run of zeros that ends past the block or the band, and the segment that decides the orientation.
+fn segment(m:Int,body:List[Int])->List[Int]{
+let n=body.len()+2
+[255,m,n>>8,n&255]+body
+}
+fn repeated(v:Int,n:Int)->List[Int]{
+var l:List[Int]=[]
+for _ in 0..n{
+l.push(v)
+}
+l
+}
+fn said(r:Res[png.Image,jpeg.Err])->Str{
+match r{
+ok(img)=>"ok {img.width}x{img.height}"
+err(e)=>"{e}"
+}
+}
+fn said_int(r:Res[Int,jpeg.Err])->Str{
+match r{
+ok(v)=>"ok {v}"
+err(e)=>"{e}"
+}
+}
+// A 1 by 1 gray file: a table of one code (symbol 0) for DC, a table of two codes (`0`: the symbol `first`, `1`: the symbol `second`) for AC, then the scans
+// `(kind, ss, se, ah, al, entropy bytes)`; `kind` 0 is baseline, 2 progressive.
+fn gray(kind:Int,first:Int,second:Int,scans:List[(Int,Int,Int,Int,List[Int])])->Bytes{
+var l:List[Int]=[255,216]
+l=l+segment(192+kind,[8,0,1,0,1,1,1,17,0])
+l=l+segment(219,[0]+repeated(1,64))
+l=l+segment(196,[0,1]+repeated(0,15)+[0])
+l=l+segment(196,[16,2]+repeated(0,15)+[first,second])
+for(ss,se,ah,al,data)in scans{
+l=l+segment(218,[1,1,0,ss,se,ah*16+al])+data
+}
+Bytes.of(l+[255,217])
+}
+// Four runs of 16 zeros (code `0`, symbol F0) cannot fit in a block of 63 coefficients; three and the end of the block do.
+fn runs()!io{
+let zrl=240
+io.print("baseline, four ZRL: {said(jpeg.decode(gray(0,zrl,0,[(0,63,0,0,[7])])))}")
+io.print("baseline, three ZRL and the end of the block: {said(jpeg.decode(gray(0,zrl,0,[(0,63,0,0,[15])])))}")
+io.print("progressive first scan, four ZRL: {said(jpeg.decode(gray(2,zrl,0,[(1,63,0,0,[15])])))}")
+io.print("progressive first scan, three ZRL and the end of the band: {said(jpeg.decode(gray(2,zrl,0,[(1,63,0,0,[31])])))}")
+io.print("progressive first scan, bands 1 to 20: two ZRL {said(jpeg.decode(gray(2,zrl,0,[(1,20,0,0,[3])])))}, one {said(jpeg.decode(gray(2,zrl,0,[(1,20,0,0,[127])])))}")
+io.print("progressive first scan, band 1 to 32: two ZRL {said(jpeg.decode(gray(2,zrl,0,[(1,32,0,0,[3])])))}")
+io.print("progressive refinement, four ZRL: {said(jpeg.decode(gray(2,zrl,0,[(1,63,0,1,[127]),(1,63,1,0,[15])])))}")
+io.print("progressive refinement, three ZRL and the end of the band: {said(jpeg.decode(gray(2,zrl,0,[(1,63,0,1,[127]),(1,63,1,0,[31])])))}")
+io.print("progressive refinement, band 1 to 20, two ZRL: {said(jpeg.decode(gray(2,zrl,0,[(1,20,0,1,[127]),(1,20,1,0,[3])])))}")
+io.print("progressive refinement, band 1 to 32, two ZRL: {said(jpeg.decode(gray(2,zrl,0,[(1,32,0,1,[127]),(1,32,1,0,[3])])))}")
+}
+// The APP1 body of a TIFF header and one directory (`(tag, type, count, value)`), little endian, after `Exif` and two zero bytes.
+fn exif(entries:List[(Int,Int,Int,Int)])->List[Int]{
+var l:List[Int]=[69,120,105,102,0,0,73,73,42,0,8,0,0,0,entries.len()&255,entries.len()>>8]
+for(tag,kind,count,value)in entries{
+l=l+[tag&255,tag>>8,kind&255,kind>>8,count&255,count>>8,0,0,value&255,value>>8,0,0]
+}
+l+[0,0,0,0]
+}
+fn app1(body:List[Int])->List[Int]{
+segment(225,body)
+}
+fn with_segments(parts:List[List[Int]])->Bytes{
+var l:List[Int]=[255,216]
+for p in parts{
+l=l+p
+}
+Bytes.of(l+[255,217])
+}
+fn orientations()!io{
+let xmp=app1("http://ns.adobe.com/xap/1.0/".to_bytes().to_list()+[0])
+let o=|v:Int|exif([(274,3,1,v)])
+io.print("one EXIF segment, 6: {said_int(jpeg.orientation(with_segments([app1(o(6))])))}")
+io.print("EXIF 6, then EXIF 8: {said_int(jpeg.orientation(with_segments([app1(o(6)),app1(o(8))])))}")
+io.print("EXIF 1, then EXIF 8: {said_int(jpeg.orientation(with_segments([app1(o(1)),app1(o(8))])))}")
+io.print("EXIF 9, then EXIF 6: {said_int(jpeg.orientation(with_segments([app1(o(9)),app1(o(6))])))}")
+io.print("EXIF 0, then EXIF 6: {said_int(jpeg.orientation(with_segments([app1(o(0)),app1(o(6))])))}")
+io.print("EXIF without the tag, then EXIF 6: {said_int(jpeg.orientation(with_segments([app1(exif([(256,3,1,6)])),app1(o(6))])))}")
+io.print("EXIF with no directory, then EXIF 6: {said_int(jpeg.orientation(with_segments([app1([69,120,105,102,0,0,88,88,0,0]),app1(o(6))])))}")
+io.print("EXIF of six bytes, then EXIF 6: {said_int(jpeg.orientation(with_segments([app1([69,120,105,102,0,0]),app1(o(6))])))}")
+io.print("XMP, then EXIF 7: {said_int(jpeg.orientation(with_segments([xmp,app1(o(7))])))}")
+io.print("XMP, EXIF 1, then EXIF 8: {said_int(jpeg.orientation(with_segments([xmp,app1(o(1)),app1(o(8))])))}")
+io.print("XMP only: {said_int(jpeg.orientation(with_segments([xmp])))}")
+io.print("a comment, EXIF 3, then EXIF 8: {said_int(jpeg.orientation(with_segments([segment(254,[104,105]),app1(o(3)),app1(o(8))])))}")
+}
 fn next(seed:Int)->Int{
 (seed*1103515245+12345)&2147483647
 }
@@ -183,6 +268,8 @@ io.print("decode_all: {answers.len()} files, {same} the same as decode")
 }
 pub fn main()!io!async{
 pixels()
+runs()
+orientations()
 infos()
 refusals()
 bombs()

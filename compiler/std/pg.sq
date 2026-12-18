@@ -322,12 +322,16 @@ pub allow_md5:Bool
 pub max_message:Int
 /// The most rows (and COPY data messages) one operation keeps; one more is a protocol error (10,000,000).
 pub max_rows:Int
+/// The most server parameters (`ParameterStatus`) kept; a message that makes one more is a protocol error (1,024; a server sends about thirty).
+pub max_params:Int
+/// The most bytes the names and values of the server parameters take together; more is a protocol error (1 MiB).
+pub max_params_bytes:Int
 /// The client nonce of SCRAM (at least 12 bytes) for tests that replay a recording; empty: random bytes.
 pub nonce:Bytes
 }
 /// The defaults: `127.0.0.1:5432`, user `postgres`, no password, no TLS, no time limit.
 pub fn options()->pg.Options{
-pg.Options{host:"127.0.0.1",port:5432,user:"postgres",password:secret.Secret.new(""),database:"",ssl:pg.Ssl.Disable,tls:tls.options(),timeout:0,params:[],allow_cleartext:false,allow_md5:true,max_message:67108864,max_rows:10000000,nonce:Bytes.of([])}
+pg.Options{host:"127.0.0.1",port:5432,user:"postgres",password:secret.Secret.new(""),database:"",ssl:pg.Ssl.Disable,tls:tls.options(),timeout:0,params:[],allow_cleartext:false,allow_md5:true,max_message:67108864,max_rows:10000000,max_params:1024,max_params_bytes:1048576,nonce:Bytes.of([])}
 }
 /// Options from `postgres://user:password@host:port/database?sslmode=disable|prefer|require&application_name=x` (`postgresql://` too; user and password percent-decoded; other query keys become startup parameters). The URL is a `Secret` (it holds the password) and no error text quotes it.
 pub fn options_from_url(link:secret.Secret[Str])->Res[pg.Options,pg.Err]{
@@ -611,6 +615,11 @@ fn floor_div(a:Int,b:Int)->Int{
 let q=a/b
 if a%b!=0 and((a<0)!=(b<0)){q-1}else{q}
 }
+// The remainder of `floor_div`, from 0 up to `b-1` for a positive `b`, without the product `q*b` (which leaves `Int` for the smallest values).
+fn floor_mod(a:Int,b:Int)->Int{
+let r=a%b
+if r<0{r+b}else{r}
+}
 // The largest day count the library takes (year 294000), so that no calendar arithmetic overflows.
 const DAY_LIMIT:Int=106000000
 /// A day as `2024-03-01` (`infinity` and `-infinity` for the largest and smallest `Int`; a year before 1 is written as the server does, `0044-03-15 BC`).
@@ -655,7 +664,7 @@ if us==pg.INT_MIN{
 return"-infinity"
 }
 let days=pg.floor_div(us,86400000000)
-pg.parts_text(days,us-days*86400000000)
+pg.parts_text(days,pg.floor_mod(us,86400000000))
 }
 fn pad(n:Int,w:Int)->Str{
 let s="{n}"
@@ -719,26 +728,50 @@ return none
 }
 some(((h*60+m)*60+sec)*1000000+us)
 }
-// An offset `+02`, `-05:30`, `+05:30:15` in seconds.
+// Two ASCII digits as a number, `none` for anything else (no sign, no blank).
+fn two_digits(s:Str)->Opt[Int]{
+if s.byte_len()!=2{
+return none
+}
+let a=s.byte_at(0)
+let b=s.byte_at(1)
+if a<48 or a>57 or b<48 or b>57{
+return none
+}
+some((a-48)*10+b-48)
+}
+// An offset `+02`, `-05:30`, `+05:30:15` in seconds: every part is two digits, the hours 15 at most (PostgreSQL's own limit), the minutes and seconds 59 at most; anything else is `none`.
 fn parse_offset(s:Str)->Opt[Int]{
-if s.len()<3{
+if s.byte_len()<3 or s.byte_len()>9{
 return none
 }
-let sign=if s[0..1]=="-"{-1}else{1}
-let p=s[1..s.len()].split(":")
-if p.len()>3 or p[0].len()!=2{
+let sign=if s.byte_at(0)==45{-1}else{1}
+let p=s.byte_slice(1,s.byte_len()).split(":")
+if p.len()>3{
 return none
 }
-var total=p[0].parse_int()?*3600
+let h=pg.two_digits(p[0])?
+if h>15{
+return none
+}
+var total=h*3600
 if p.len()>1{
-total+=p[1].parse_int()?*60
+let m=pg.two_digits(p[1])?
+if m>59{
+return none
+}
+total+=m*60
 }
 if p.len()>2{
-total+=p[2].parse_int()?
+let sec=pg.two_digits(p[2])?
+if sec>59{
+return none
+}
+total+=sec
 }
 some(sign*total)
 }
-// A timestamp or timestamptz as the server writes it (ISO): microseconds since 1970 in UTC, `none` when it is not that form (BC dates, years over 294000).
+// A timestamp or timestamptz as the server writes it (ISO): microseconds since 1970 in UTC, `none` when it is not that form (BC dates, years over 294000, an offset over 15:59:59, a text longer than 64 bytes: the longest the server writes is 37).
 fn parse_timestamp(s:Str,zoned:Bool)->Opt[Int]{
 if s=="infinity"{
 return some(pg.INT_MAX)
@@ -746,23 +779,33 @@ return some(pg.INT_MAX)
 if s=="-infinity"{
 return some(pg.INT_MIN)
 }
-let sp=s.find(" ")?
-let days=pg.parse_date(s[0..sp])?
-var clock=s[sp+1..s.len()]
+if s.byte_len()>64{
+return none
+}
+let sp=s.find_byte(" ",0)
+if sp<0{
+return none
+}
+let days=pg.parse_date(s.byte_slice(0,sp))?
+var clock=s.byte_slice(sp+1,s.byte_len())
 var off=0
 if zoned{
+// the last `+` or `-`, found once from the end
 var cut=-1
-for i in 0..clock.len(){
-let c=clock[i..i+1]
-if c=="+"or c=="-"{
+var i=clock.byte_len()-1
+while i>=0{
+let c=clock.byte_at(i)
+if c==43 or c==45{
 cut=i
+break
 }
+i-=1
 }
 if cut<0{
 return none
 }
-off=pg.parse_offset(clock[cut..clock.len()])?
-clock=clock[0..cut]
+off=pg.parse_offset(clock.byte_slice(cut,clock.byte_len()))?
+clock=clock.byte_slice(0,cut)
 }
 let us=pg.parse_clock(clock)?
 if days>pg.DAY_LIMIT or days<-pg.DAY_LIMIT{
@@ -861,6 +904,8 @@ none=>ok(pg.Value.Text(s))
 }
 ok(pg.Value.Text(s))
 }
+// The text of a binary numeric may be this long and eight times the bytes of the value more; a longer one is given as `Value.Raw`.
+const NUMERIC_TEXT:Int=4096
 // A numeric in binary: ndigits, weight, sign, dscale, then ndigits base-10000 digits.
 fn decode_numeric(b:Bytes)->Res[pg.Value,pg.Err]{
 var r=pg.Rd{b:b,pos:0,bad:false}
@@ -890,6 +935,11 @@ if d<0 or d>9999{
 return err(pg.bad_value("numeric"))
 }
 digits.push(d)
+}
+// a value whose text would be far longer than the bytes it came in (a large weight or scale with few digits) stays as the bytes the server sent
+let long=if weight>=0{4*(weight+1)}else{0}
+if long+dscale+2>pg.NUMERIC_TEXT+8*b.len(){
+return ok(pg.Value.Raw(b))
 }
 var ip:List[Str]=[]
 var i=0
@@ -1004,7 +1054,7 @@ return ok(pg.Value.Timestamp(t))
 }
 let days=pg.floor_div(t,86400000000)
 if t>pg.INT_MAX-pg.EPOCH_US or days+pg.EPOCH_DAYS<-719162{
-return ok(pg.Value.Text(pg.parts_text(days+pg.EPOCH_DAYS,t-days*86400000000)))
+return ok(pg.Value.Text(pg.parts_text(days+pg.EPOCH_DAYS,pg.floor_mod(t,86400000000))))
 }
 return ok(pg.Value.Timestamp(t+pg.EPOCH_US))
 }
@@ -1299,6 +1349,8 @@ priv cnonce:Str
 priv first_bare:Str
 priv want_sig:Bytes
 priv params:Map[Str,Str]
+// The bytes the names and values of `params` take.
+priv params_bytes:Int
 priv pid:Int
 priv secret:Bytes
 priv tx:Int
@@ -1330,7 +1382,7 @@ priv notes:List[pg.Notification]
 }
 /// A core for the options and the nonce (at least 12 random bytes; SCRAM sends them in base 64). Call `start` next.
 pub fn core(o:pg.Options,nonce:Bytes)->pg.Core{
-pg.Core{o:o,nonce:nonce,buf:Bytes.of([]),pos:0,parts:[],queued:0,need:0,out:[],phase:0,fatal:none,authed:false,sc:0,cnonce:"",first_bare:"",want_sig:Bytes.of([]),params:Map.new(),pid:0,secret:Bytes.of([]),tx:73,stmts:Map.new(),kind:0,stage:0,op_name:"",op_params:[],desc_params:[],desc_cols:[],cols:[],rows:[],sets:[],fail:none,copy_in:none,copy_out:[],tls:false,feeding:0,sink:false,sunk:[],res:none,notices:[],notes:[]}
+pg.Core{o:o,nonce:nonce,buf:Bytes.of([]),pos:0,parts:[],queued:0,need:0,out:[],phase:0,fatal:none,authed:false,sc:0,cnonce:"",first_bare:"",want_sig:Bytes.of([]),params:Map.new(),params_bytes:0,pid:0,secret:Bytes.of([]),tx:73,stmts:Map.new(),kind:0,stage:0,op_name:"",op_params:[],desc_params:[],desc_cols:[],cols:[],rows:[],sets:[],fail:none,copy_in:none,copy_out:[],tls:false,feeding:0,sink:false,sunk:[],res:none,notices:[],notes:[]}
 }
 /// The bytes that ask whether the server speaks TLS (the answer is one byte, `S` or `N`).
 pub fn ssl_request()->Bytes{
@@ -1508,6 +1560,22 @@ if r.bad{
 self.bad_msg(tag)
 return
 }
+let old=self.params.get(k)
+var count=self.params.len()
+var bytes=self.params_bytes+k.byte_len()+v.byte_len()
+match old{
+some(o)=>{
+bytes-=k.byte_len()+o.byte_len()
+}
+none=>{
+count+=1
+}
+}
+if count>self.o.max_params or bytes>self.o.max_params_bytes{
+self.die(pg.Err.Proto("more server parameters than the limit"))
+return
+}
+self.params_bytes=bytes
 self.params.insert(k,v)
 }else if tag==75{
 self.pid=r.i32()

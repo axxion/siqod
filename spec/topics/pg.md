@@ -27,7 +27,7 @@ fn report(url: secret.Secret[Str]) -> Res[Int, pg.Err] !net {
 
 ## Connecting
 
-- `pg.connect(o)` with `o = pg.options()`: `host` (127.0.0.1), `port` (5432), `user`, `password` (a `secret.Secret[Str]`), `database` (`""`: the user's), `ssl`, `tls`, `timeout` (ms for connecting and for each read or write, 0: none), `params` (startup parameters: `application_name`, `search_path`, `TimeZone`, ...; `client_encoding` is UTF8 and `DateStyle` ISO always), `allow_cleartext`, `allow_md5`, `max_message` (64 MiB; a longer message is `Err.Proto`, never read), `max_rows` (10,000,000 rows or COPY pieces kept for one answer). `pg.options_from_url(link)` and `pg.connect_url(link)` take a `Secret[Str]` and read `postgres://user:pw@host:port/db?sslmode=disable|prefer|require&key=value` (user and password percent-decoded, also `?password=` and `?user=`; other keys become `params`; no unix sockets, no host lists); no error text holds the URL or the password.
+- `pg.connect(o)` with `o = pg.options()`: `host` (127.0.0.1), `port` (5432), `user`, `password` (a `secret.Secret[Str]`), `database` (`""`: the user's), `ssl`, `tls`, `timeout` (ms for connecting and for each read or write, 0: none), `params` (startup parameters: `application_name`, `search_path`, `TimeZone`, ...; `client_encoding` is UTF8 and `DateStyle` ISO always), `allow_cleartext`, `allow_md5`, `max_message` (64 MiB; a longer message is `Err.Proto`, never read), `max_rows` (10,000,000 rows or COPY pieces kept for one answer), `max_params` (1,024) and `max_params_bytes` (1 MiB) for the server's parameters (more is `Err.Proto`). `pg.options_from_url(link)` and `pg.connect_url(link)` take a `Secret[Str]` and read `postgres://user:pw@host:port/db?sslmode=disable|prefer|require&key=value` (user and password percent-decoded, also `?password=` and `?user=`; other keys become `params`; no unix sockets, no host lists); no error text holds the URL or the password.
 - A `Conn` changes: keep it in a `var`, one task at a time. Any failure of the socket, a time limit too, closes it (`Err.Net`, `Err.Tls`): the server may be anywhere in an answer. `c.is_open()`, `c.close()` (Terminate and close), `c.backend_pid()`, `c.param("server_version")`.
 - Login: SCRAM-SHA-256 (RFC 5802 and 7677, checked on the RFC's vector: the server's signature is checked, so a server that does not know the password fails with `Err.Auth`; no channel binding, because `std.tls` gives no certificate hash, so `SCRAM-SHA-256-PLUS` alone is refused; at most 1,000,000 iterations; no SASLprep). md5 is answered (a legacy method: the hash is enough to log in, and a server that is not the real one can ask for it in place of SCRAM; `allow_md5 = false` refuses it). A cleartext password is sent only over TLS, or on a plain connection when `allow_cleartext` is set. Trust gives no login at all. An error of the server during login (`28P01` wrong password, `3D000` no database, `28000`) is `Err.Server`.
 - TLS: `ssl` is `pg.Ssl.Disable` (at first), `Prefer` (an SSLRequest; TLS if the server says `S`, plain on `N`) or `Require` (`N` is an error). It is TLS 1.3 as `std.tls` speaks it, the certificate checked against the system roots and the host as `o.tls` says (`o.tls.verify = false` for a self-signed server). The answer to the SSLRequest must be one byte.
@@ -48,7 +48,7 @@ fn report(url: secret.Secret[Str]) -> Res[Int, pg.Err] !net {
 | bool | `Bool` | `Bool` |
 | int2, int4, int8, oid | `Int` | `Int` (a number that does not fit int2, int4 or oid is `Err.Param`) |
 | float4, float8 | `Float` (NaN, inf as the server has them) | `Float` |
-| numeric | `Dec` (`std.decimal`; NaN and infinities: `Text`) | `Dec` |
+| numeric | `Dec` (`std.decimal`; NaN and infinities: `Text`; a binary value whose text would pass 4,096 characters and eight times its bytes: `Raw`) | `Dec` |
 | text, varchar, bpchar, name | `Text` | `Text` |
 | bytea | `Raw` | `Raw` |
 | date | `Date(days since 1970-01-01)` | `Date` |
@@ -56,7 +56,7 @@ fn report(url: secret.Secret[Str]) -> Res[Int, pg.Err] !net {
 | NULL | `Null` | `Null` |
 | anything else (uuid, json, jsonb as `Str`, arrays, intervals, ...) | `Text`, the server's text form | `Text` (the server reads it for any type) |
 
-`Int`, `Float`, `Bool` and `Dec` go to a column of another type in text (`7` to numeric or text); `infinity` is the largest `Int`, `-infinity` the smallest; a date before the year 1 or a timestamp too late for 64 bits is `Text` (`0044-03-15 BC`). `pg.date_text(days)` and `pg.timestamp_text(us)` write them as the server does.
+`Int`, `Float`, `Bool` and `Dec` go to a column of another type in text (`7` to numeric or text); `infinity` is the largest `Int`, `-infinity` the smallest; a date before the year 1 or a timestamp too late for 64 bits, or text of a timestamp that is not of the server's form (over 64 bytes, an offset over 15:59:59) is `Text` (`0044-03-15 BC`). `pg.date_text(days)` and `pg.timestamp_text(us)` write them as the server does.
 
 ## Errors
 
