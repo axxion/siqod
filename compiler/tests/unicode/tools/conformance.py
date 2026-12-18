@@ -8,6 +8,7 @@ reads `auxiliary/{Line,Word,Grapheme,Sentence}BreakTest.txt` and `BidiCharacterT
 
     compiler/tests/unicode/src/conformance_data.sq   the break tests of 16.0.0 and 18.0.0
     compiler/tests/bidi/src/bididata.sq               every 40th line of BidiCharacterTest.txt of 16.0.0 and the number of lines
+    compiler/tests/bidi/src/biditest.sq               a sample of the data lines of BidiTest.txt of 16.0.0 (the class sequences) and the number of tests
 
 With `--check` it writes nothing and exits 1 when a file on disk differs from what the archives give (so that the compacted copies cannot drift).
 
@@ -23,6 +24,11 @@ import zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.normpath(os.path.join(HERE, "..", "src", "conformance_data.sq"))
 BIDI = os.path.normpath(os.path.join(HERE, "..", "..", "bidi", "src", "bididata.sq"))
+BIDITEST = os.path.normpath(os.path.join(HERE, "..", "..", "bidi", "src", "biditest.sq"))
+# Of the data lines of BidiTest.txt (class sequences, 493,506 of them, 770,241 tests with the three paragraph directions): every line of a sequence of
+# one, two, five or more classes (the file is exhaustive up to four classes and the longer ones are the few hand-picked pitfalls), every 8th of three and
+# every 80th of four; the whole file is checked by `full_classes.sq` when the archive is there.
+KEEP = {3: 8, 4: 80}
 STRIDE = 40
 
 
@@ -65,6 +71,38 @@ def bidi_tests(text):
     return out, n
 
 
+def biditest(text):
+    """The sampled data lines as `classes|bits` after a `@levels|order` line for each group of the file, and the number of tests (a line counts once for each bit of its set)."""
+    out = []
+    levels = order = None
+    seen = {}
+    total = 0
+    last = None
+    for line in text.split("\n"):
+        t = line.strip()
+        if not t or t.startswith("#"):
+            continue
+        if t.startswith("@Levels:"):
+            levels = " ".join(t[8:].split())
+            continue
+        if t.startswith("@Reorder:"):
+            order = " ".join(t[9:].split())
+            continue
+        cls, bits = t.split(";")
+        cls = " ".join(cls.split())
+        bits = int(bits)
+        total += bin(bits).count("1")
+        n = len(cls.split())
+        seen[n] = seen.get(n, 0) + 1
+        if n in KEEP and (seen[n] - 1) % KEEP[n] != 0:
+            continue
+        if (levels, order) != last:
+            out.append("@%s|%s" % (levels, order))
+            last = (levels, order)
+        out.append("%s|%d" % (cls, bits))
+    return out, total
+
+
 def literal(lines, width=4000):
     """A Siqod expression for the lines joined by newlines, in chunks."""
     text = "\n".join(lines) + "\n"
@@ -97,7 +135,19 @@ def build(z16, z18):
           "pub fn sample()->Str{",
           literal(bt),
           "}"]
-    return "\n".join(out) + "\n", "\n".join(bd) + "\n"
+    cl, ctotal = biditest(read(a, "BidiTest.txt"))
+    bc = ["// A sample of BidiTest.txt of Unicode 16.0.0, compacted by tools/conformance.py: do not edit; run the script.",
+          "// A line `@levels|order` gives the result of the data lines after it (`x` is a level the algorithm removes); a data line is `classes|bits`,",
+          "// the bits of the paragraph directions it holds for: 1 automatic, 2 left to right, 4 right to left.",
+          "/// The number of tests in the whole official file.",
+          "pub fn total()->Int{",
+          str(ctotal),
+          "}",
+          "/// The sample: %d lines." % len([x for x in cl if not x.startswith("@")]),
+          "pub fn sample()->Str{",
+          literal(cl),
+          "}"]
+    return "\n".join(out) + "\n", "\n".join(bd) + "\n", "\n".join(bc) + "\n"
 
 
 def main():
@@ -105,16 +155,16 @@ def main():
     if len(args) != 2:
         print(__doc__)
         return 2
-    src, bidi = build(args[0], args[1])
+    src, bidi, bt = build(args[0], args[1])
     if "--check" in sys.argv:
         ok = True
-        for path, text in ((SRC, src), (BIDI, bidi)):
+        for path, text in ((SRC, src), (BIDI, bidi), (BIDITEST, bt)):
             have = open(path, encoding="utf-8", newline="").read().replace("\r\n", "\n") if os.path.exists(path) else ""
             if have != text:
                 print("differs:", path)
                 ok = False
         return 0 if ok else 1
-    for path, text in ((SRC, src), (BIDI, bidi)):
+    for path, text in ((SRC, src), (BIDI, bidi), (BIDITEST, bt)):
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
         print("wrote", path, len(text))

@@ -95,3 +95,49 @@ fn spdx_ids_with_cc0_are_valid() {
         }
     }
 }
+
+/// The name records of a TrueType file: (name ID, text) of the `name` table (platform 3 as UTF-16, the others as bytes).
+fn font_names(file: &[u8]) -> Vec<(u16, String)> {
+    let u16_at = |i: usize| u16::from_be_bytes([file[i], file[i + 1]]) as usize;
+    let u32_at = |i: usize| u32::from_be_bytes([file[i], file[i + 1], file[i + 2], file[i + 3]]) as usize;
+    let tables = u16_at(4);
+    let table = (0..tables).map(|k| 12 + 16 * k).find(|&r| &file[r..r + 4] == b"name").expect("a name table");
+    let base = u32_at(table + 8);
+    let count = u16_at(base + 2);
+    let strings = base + u16_at(base + 4);
+    (0..count)
+        .map(|k| {
+            let r = base + 6 + 12 * k;
+            let (platform, id, len, off) = (u16_at(r), u16_at(r + 6) as u16, u16_at(r + 8), u16_at(r + 10));
+            let raw = &file[strings + off..strings + off + len];
+            let text = if platform == 3 || platform == 0 {
+                String::from_utf16_lossy(&raw.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect::<Vec<_>>())
+            } else {
+                String::from_utf8_lossy(raw).into_owned()
+            };
+            (id, text)
+        })
+        .collect()
+}
+
+/// The baked Inter faces (5.6f10, the audit of research #13) are modified versions of the font and are named `OsSans` in their name table: no name of the face (family, full,
+/// PostScript, unique ID) says Inter, the copyright line of the Inter Project Authors and the licence strings stay, the licence text is beside them, and NOTICE says so.
+#[test]
+fn the_baked_inter_faces_carry_their_own_name_and_the_original_copyright() {
+    for (file, style) in [("Inter-Regular-subset.ttf", "Regular"), ("Inter-SemiBold-subset.ttf", "SemiBold")] {
+        let bytes = fs::read(common::root().join("compiler/fonts").join(file)).unwrap();
+        let names = font_names(&bytes);
+        for (id, text) in &names {
+            if *id != 0 && *id != 13 && *id != 14 {
+                assert!(!text.to_lowercase().contains("inter"), "{file}: name {id} is `{text}`");
+            }
+        }
+        let get = |id: u16| names.iter().find(|n| n.0 == id).map(|n| n.1.clone()).unwrap_or_default();
+        assert!(get(0).contains("The Inter Project Authors"), "{file}: the copyright line is `{}`", get(0));
+        assert!(get(13).contains("SIL Open Font License, Version 1.1"), "{file}: the licence string is `{}`", get(13));
+        assert!(get(1).starts_with("OsSans") && get(4) == format!("OsSans {style}") && get(6) == format!("OsSans-{style}"), "{file}: {:?}", names);
+    }
+    let notice = read("NOTICE");
+    assert!(notice.contains("OsSans") && notice.contains("Inter-OFL.txt"), "NOTICE does not say that the Inter subsets are named OsSans");
+    assert!(read("compiler/fonts/Inter-OFL.txt").contains("Copyright 2020 The Inter Project Authors"));
+}

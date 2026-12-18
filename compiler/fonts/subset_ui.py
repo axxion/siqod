@@ -1,6 +1,7 @@
 # Rebuilds the font of `std.ui` (`std.ui_font`), once, by hand (needs fontTools: `pip install fonttools`, 4.69.1 was used):
 #   python -I compiler/fonts/subset_ui.py Inter-Variable.ttf NotoSansHebrew-Variable.ttf
-# The source is Inter 4 (SIL Open Font License 1.1, `Inter-OFL.txt`; the licence names no Reserved Font Name, so the name stays), https://github.com/rsms/inter.
+# The source is Inter 4 (SIL Open Font License 1.1, `Inter-OFL.txt`; the licence header names no Reserved Font Name), https://github.com/rsms/inter. The subsets are modified versions and are
+# named `OsSans` in their `name` table (see `rename` below and the reading in docs/design.md): the name table is not drawn, so no pixel and no metric depends on it; the copyright line (ID 0) and the licence strings (IDs 13, 14) stay.
 # Two static instances are cut from the variable font, at opsz 14 (the text cut) and wght 400 (Regular) and 600 (SemiBold), then
 #   * the tabular digits (`tnum` of `zero` to `nine` only: the punctuation that `tnum` also changes would space prose badly) and
 #   * the disambiguation set `ss02` without its slashed zero (a capital I with serifs and an l with a tail: `cv08` is the I alone) are baked in:
@@ -36,6 +37,15 @@ def single_subst(font, tag):
                 assert lk.LookupType in (1, 7) and type(st).__name__ == 'SingleSubst', (tag, lk.LookupType)
                 out.update(st.mapping)
     return out
+
+
+def rename(font, style):
+    """The name records of a baked Inter face: `OsSans` instead of the name of the source (a modified version does not carry the name of the original, whatever the licence's Reserved Font Name clause says);
+    the family, full and PostScript names and the unique ID are replaced, the copyright (0) and the licence (13, 14) are kept."""
+    names = font['name']
+    full = 'OsSans' if style == 'Regular' else 'OsSans ' + style
+    for nid, text in ((1, full), (2, 'Regular'), (3, '4.001;OsSans-' + style), (4, 'OsSans ' + style), (6, 'OsSans-' + style)):
+        names.setName(text, nid, 3, 1, 0x409)
 
 
 def bake(weight):
@@ -79,6 +89,7 @@ def bake(weight):
     s = subset.Subsetter(opt)
     s.populate(unicodes=u)
     s.subset(inst)
+    rename(inst, 'Regular' if weight == 400 else 'SemiBold')
     name = 'Inter-%s-subset.ttf' % ('Regular' if weight == 400 else 'SemiBold')
     path = os.path.join(here, name)
     inst.save(path)
