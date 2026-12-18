@@ -1,4 +1,4 @@
-//! 9.708: an `F32` in a register is a single (`addss`, `mulss`, ... on x86-64, `fadd s`, ... on AArch64, `fadd.s`, ... on RISC-V), and the results are
+//! 9.716: an `F32` in a register is a single (`addss`, `mulss`, ... on x86-64, `fadd s`, ... on AArch64, `fadd.s`, ... on RISC-V), and the results are
 //! bit for bit those of the double operation rounded once to single. `tests/lib/f32_single.sq` prints a hash of the result bits of every operation over
 //! the edge values and 140,000 random pairs each (`tests/lib/f32_single.out` was recorded by the compiler before the change, which agreed with the
 //! interpreter); the interpreter and the native program must print the same lines, with and without the optimizer.
