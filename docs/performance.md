@@ -3198,3 +3198,52 @@ Checked: `--verify-regs --check-leaks` on the build of the whole compiler; 1,020
 ## The canvas of `std.ui` (9.749, 2026-12-18)
 
 The terminal application of the outside review (200 by 50 cells at 2000x1040 logical pixels, native, Windows, x86-64, the machine busy with other work; `siq bench`, medians, the application's own lists of 10,000 numbers a frame included) built its screen as one `item` a row and drew its own raster: 23.6 ms (minimum 21.1) and 156,700 allocations a frame, 171,800 for a first frame. As a canvas of cells (`Ui.cells`, drawn by `gfx.Canvas.text_cells`) with a full render each frame: 16.9 ms (minimum 15.1) and 17,300 allocations a frame (13.9 MB), 28,800 for a first frame; with `rev` and one row `dirty` and a `repaint` from the damage: about 4 ms and 3,400 allocations a frame. The first version of the cell text, one `Canvas.text` and one `measure` a cell, took 181,000 allocations for the render alone (21 a glyph); `text_cells` takes a row in one pass over the glyph cache and makes one colour source for a run of equal colours: about 3 allocations a glyph. `compiler/tests/ui/src/bench.sq` has the same screen (first frame and render, a frame with one row changed and its repaint, an empty canvas of 2000x1040: 3.6 ms, 438 allocations, 9.5 MB, which is the surface itself).
+
+## The size of a `std.ui` program on `x86_64-none` (9.785)
+
+A program for a kernel of its own (`--target x86_64-none`) is read whole by the loader of SiqodOS (limit 1,048,576 bytes), and a process has a 2 MiB window for the image, the arena and the stack, so the image is a budget. The linker already drops what no one reaches; what is left is what the program reaches. **How to measure**: `siq build --target x86_64-none -g` adds the functions as local symbols of `.text` after the segments (their sizes; the image a loader reads is the first segment's `filesz`); `nm -S --size-sort` (or `readelf -sW`) lists them. The data is not in the symbols: it is behind the last function, the runtime, then the trace table (`codegen.trace_table`: 24 bytes a call site, the names of functions and files) and then the strings in `emit_strings` (a record is `ff ff ff ff ff ff ff ff`, the length, the bytes, padded to 8), so the big texts are found by walking those records. The test `the_image_of_a_lean_ui_program_stays_under_its_budget` (`compiler/tests/x86_none.rs`) builds with `-g` and, past its limit, names the biggest functions.
+
+**Before (the tree of 9.767)**: the lean `std.ui` hello (one label, one `repaint`) 943,648 bytes, `os/user/ui_notepad` 1,091,320. Hello: functions 703,205, runtime 25,900, trace table about 85,000, texts 142,400 (the Inter Regular text in Base64 83,116; the Unicode tables that the field, the wrap and the painter reach: `cat` 20,035, `lb` 13,960, `gcb` 6,855, `bidi` 6,195, `bidi_mirror` 3,424, two small ones 2,168; the messages about 7,000). By module, hello: `ui` 281,530, `gfx` 148,321, `ui_paint` 88,727, `unicode` 52,335, `Map` 46,325, `ui_layout` 40,014, `List` 14,665, `ui_node` 9,652; the notepad adds `ui` +92,710 (the text field), `ui_backend` 13,793, `main` 10,896, `ui_field` +9,185.
+
+**The 30 biggest items of the notepad before and after** (bytes; functions are what `nm` shows, data is the text in the image):
+
+| item | before | after | what it is |
+|---|---:|---:|---|
+| `ui.resolve_events` | 90,165 | 42,657 | the events of a frame, hit tests, actions |
+| `ui.finish_frame` | 74,535 | 72,615 | the end of a frame: layout, the semantic hash, the diff, the agent view |
+| `ui.add` | 58,356 | 56,746 | adding a node to the tree (every widget call) |
+| Inter Regular, Base64 | 83,116 | 39,476 | the face: `regular64` for `Ui.new`; `regular_z` (deflated) for `Ui.lean` |
+| `ui.Ui.field_of.closure` | 33,508 | 28,301 | the text field widget |
+| `unicode.line_scan` | 23,622 | 21,976 | UAX #14 line breaking (the wrap of text and fields) |
+| `ui_paint.paint_node` | 21,272 | 15,678 | the painter's switch over the kinds |
+| table `cat` | 20,035 | 20,035 | general category (the line breaker and the words of a field) |
+| `ui.Ui.button_ex_of.closure` | 14,806 | 14,330 | the buttons |
+| table `lb` | 13,960 | 13,960 | line break classes |
+| `main` (notepad) | 12,535 | 6,800 | |
+| `ui_layout.put` | 12,181 | 11,664 | |
+| `ui.stamp` | 11,762 | 11,847 | the subtree hash of a frame |
+| `unicode.bidi_para` | 11,155 | not linked | the bidirectional algorithm |
+| `gfx.stroke_poly` | 11,306 | 6,249 | |
+| `ui_layout.fit` | 10,934 | 10,813 | |
+| `ui_backend.lib.apply` | 9,587 | 2,120 | |
+| `gfx.Source.make` | 9,523 | 8,392 | |
+| `ui_paint.Pt.icon_at` | 9,099 | 7,685 | |
+| `ui_font.inflate_font` | 0 | 8,612 | the new small inflater of the lean face |
+| `unicode.bidi_seq` | 8,123 | not linked | |
+| `ui_paint.paint_rows` | 8,235 | 6,166 | |
+| table `gcb` | 6,855 | 6,855 | grapheme clusters (the caret of a field) |
+| `ui.begin_frame` | 6,820 | 6,632 | |
+| `ui.mark_untrusted` | 6,004 | 5,804 | every frame |
+| `gfx.Canvas.shadow` | 7,765 | 6,499 | |
+| table `bidi` + `bidi_mirror` + the bracket table | 10,771 | not linked | |
+| `ui_paint.paint_overlays` | 7,318 | 5,379 | |
+| the trace table | about 85,000 | about 85,000 | see "left" below |
+| the runtime | 25,900 | 25,900 | allocator, traps, the output routines |
+
+**The steps and what each gave** (hello / notepad, bytes saved):
+1. *The inliner for size* (`opt.SIZE`, set by `build.target_passes` for `x86_64-none` only): a callee of 4 instructions or fewer is copied at every call site, one that is called from one place only is still copied whole (a callee up to 150 is moved into its caller: the original is then dead and the linker drops it), no callee is copied into a loop because it is small, no leaf float helper is copied, and a function grows by an eighth at most (not by half). Alone: 943,648 to 855,416 and 1,091,320 to 982,960 (88,000 / 108,000), about 10 percent of the image; with no inlining at all the hello is 860,560 (the policy beats it: the single-site inlining removes calls and the original). The price is run time: small helpers of the painter are calls on this target (not measured on the machine: the kernel has no timing gate on the toolkit).
+2. *The deflated Regular face for `Ui.lean`* (`ui_font.regular_lean`, `regular_z`, a private inflater `inflate_font`): the text of the face is 39,476 bytes and not 83,116; `std.compress` (inflate) is 30 KB of code and would have eaten the gain, the private one is 8.6 KB: 855,416 to 825,112 and 982,960 to 952,656 (30,300 / 30,300 net). The bytes are those of `Ui.new`'s face (test `the_deflated_lean_face_is_the_regular_face`: 1,248 letters, same advance and same picture). `Ui.new` is unchanged (no cost at start for the programs that have room).
+3. *The bidirectional algorithm out of `Ui.lean`* (`Ctx.bidi`, `Pt.bidi`: the painter calls a function that the constructor gives; `Ui.new` and `Ui.surface` give `unicode.bidi_reorder_with`, `Ui.lean` gives the identity, so the program has no `bidi_para`, `bidi_seq`, the `bidi` tables and the mirror table): 825,112 to 789,704 and 952,656 to 918,680 (35,400 / 34,000). Documented in `Ui.lean`: a program that wants Hebrew calls `Ui.new` (it has the Hebrew face, too).
+Total: hello 943,648 to 789,704 (-153,944), notepad 1,091,320 to 918,680 (-172,640, 129,000 bytes under the loader's limit).
+
+**Not done, and why.** (a) The line-break (`lb`, `cat`: 34 KB of tables, 22 KB of `line_scan`), grapheme (`gcb`) and word tables are reached from the field and the wrap of a label; to cut them at the root the unicode calls of `ui_field` (12 sites that take no context) would have to go through a function the constructor gives like `bidi`: about 70 KB more for a program with no text field and no wrapped text, and a plain ASCII fallback for `Ui.lean` (a loss of the clusters of the caret). Left for the maintainer, with the figure. (b) The trace table (`codegen.trace_table`, about 85,000 bytes of the image: a trace of a trap names the function, the file and the line) is the biggest block that no program chooses; a `--no-trace` build for this target (a trap prints its message, with no `in NAME at FILE:LINE` lines) would save it: it changes what a panic prints on the kernel's console, so it is the maintainer's decision. (c) `ui.finish_frame` (72 KB), `ui.add` (57 KB) and `ui.resolve_events` (43 KB) are the biggest functions: they hold the agent port (`mark_untrusted`, `stamp`, the handle and the hash) and the semantic diff that every frame runs; splitting them into the part a frame needs and the part that runs only when an agent asked (`Ui.agent_view`, `Ui.handle`) is a change of the toolkit's core with its own tests (9.767 owns it). (d) The Hebrew face (4.9 KB) and the second weight are already out of `Ui.lean`.

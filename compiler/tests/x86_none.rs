@@ -440,3 +440,66 @@ fn a_program_makes_raw_system_calls_in_ring_3_under_qemu() {
     // A yield (1), a write through a pointer (2), an unknown number answered with -ENOSYS (-38), the print (2), the exit (1) = 6.
     assert!(text.contains("\nraw\nyield 0 wrote 4 unknown -38\nkernel: syscalls 6\n"), "{text}");
 }
+
+/// The size of the image of a `std.ui` program for `x86_64-none` (9.785): the SiqodOS loader takes 1,048,576 bytes and a process has a 2 MiB window for the image, the arena and the stack,
+/// so every kilobyte is a budget. `siq build -g` adds the functions as symbols after the segments; the size of the image is where its first segment ends, and the names of the biggest
+/// functions are what a failure shows (what grew).
+fn ui_image(dir: &Path, out: &Path, args: &[&str]) -> (u64, Vec<(u64, String)>) {
+    let elf = out.join("image.elf");
+    let mut a = vec!["build", "--target", "x86_64-none", "-g", "-o"];
+    let out = elf.to_string_lossy().into_owned();
+    a.push(&out);
+    a.extend_from_slice(args);
+    let o = common::siq_in(dir, &a);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let b = std::fs::read(&elf).unwrap();
+    let u16_at = |o: usize| u16::from_le_bytes(b[o..o + 2].try_into().unwrap()) as usize;
+    let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
+    let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) as usize;
+    // The first program header is the segment of the code and the data: its file size is the image a loader reads.
+    let phoff = u64_at(32);
+    let size = u64_at(phoff + 32) as u64;
+    let (shoff, shentsize, shnum) = (u64_at(40), u16_at(58), u16_at(60));
+    let mut names = Vec::new();
+    for i in 0..shnum {
+        let sh = shoff + i * shentsize;
+        if u32_at(sh + 4) == 2 {
+            let (off, len, link) = (u64_at(sh + 24), u64_at(sh + 32), u32_at(sh + 40));
+            let strtab = u64_at(shoff + link * shentsize + 24);
+            for k in 1..len / 24 {
+                let s = off + k * 24;
+                let name_at = strtab + u32_at(s);
+                let end = b[name_at..].iter().position(|&c| c == 0).unwrap();
+                names.push((u64_at(s + 16) as u64, String::from_utf8_lossy(&b[name_at..name_at + end]).into_owned()));
+            }
+        }
+    }
+    names.sort_by(|x, y| y.cmp(x));
+    names.truncate(8);
+    (size, names)
+}
+
+#[test]
+fn the_image_of_a_lean_ui_program_stays_under_its_budget() {
+    // A window with a label, drawn once: what every `std.ui` program for the kernel carries (9.785: 943,648 bytes before, 789,704 after the size policy of the inliner, the deflated Regular face and
+    // the bidirectional algorithm left out of `Ui.lean`).
+    const HELLO_LIMIT: u64 = 800_000;
+    // The SiqodOS client with a text field (`os/user/ui_notepad`): the loader's limit is 1,048,576 and the target is a margin below it.
+    const NOTEPAD_LIMIT: u64 = 930_000;
+    let dir = common::scratch("ui-budget");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("siq.toml"), "[package]\nname = \"ui_budget\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"ui\"]\n").unwrap();
+    std::fs::write(
+        dir.join("src/main.sq"),
+        "use std.ui\nuse std.gfx\n\n@arena(1048576)\nfn main() !ui {\n    let u = ui.Ui.lean(256, 176)\n    var img = gfx.Image.new(256, 176)\n    u.begin()\n    u.label(\"hello\")\n    u.finish()\n    img = u.repaint(img, 1)\n    io.print(\"{img.px[0].to[Int]()}\")\n}\n",
+    )
+    .unwrap();
+    let (hello, biggest) = ui_image(&dir, &dir, &[]);
+    assert!(hello <= HELLO_LIMIT, "the lean std.ui hello is {hello} bytes, over the budget of {HELLO_LIMIT}; the biggest functions: {biggest:?}. Find what grew (docs/performance.md, `siq build -g` and the symbols) before raising the limit");
+    let notepad = common::root().join("os/user/ui_notepad");
+    if notepad.join("siq.toml").exists() {
+        let (n, biggest) = ui_image(&notepad, &dir, &["--base", "0x8000400000"]);
+        assert!(n <= NOTEPAD_LIMIT, "os/user/ui_notepad is {n} bytes, over the budget of {NOTEPAD_LIMIT} (the loader's limit is 1,048,576); the biggest functions: {biggest:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -119,6 +119,7 @@ fn a_lean_ui_carries_one_face() {
     let regular = parts.nth(1).unwrap()[3000..3060].to_string();
     let semibold = parts.nth(1).unwrap()[3000..3060].to_string();
     let hebrew = parts.nth(1).unwrap()[1000..1060].to_string();
+    let deflated = parts.nth(1).unwrap()[3000..3060].to_string();
     let dir = common::scratch("ui-lean-size");
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::write(dir.join("siq.toml"), "[package]\nname = \"lean_size\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"io\", \"ui\"]\n").unwrap();
@@ -131,7 +132,8 @@ fn a_lean_ui_carries_one_face() {
         assert_eq!(o.status, 0, "{name}: {}", o.stderr);
         let bytes = std::fs::read(&exe).unwrap();
         let has = |p: &str| bytes.windows(p.len()).any(|w| w == p.as_bytes());
-        assert!(has(&regular), "{name}: no Regular face");
+        assert_eq!(has(&deflated), !all, "{name}: the Regular face as deflated text");
+        assert_eq!(has(&regular), all, "{name}: Regular face as the full text");
         assert_eq!(has(&semibold), all, "{name}: SemiBold");
         assert_eq!(has(&hebrew), all, "{name}: Hebrew");
     }
@@ -176,5 +178,20 @@ fn the_toolkit_builds_without_an_operating_system() {
     .unwrap();
     let o = common::siq_in(&dir, &["build", "src/main.sq", "--target", "x86_64-none"]);
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Regular face a `ui.Ui.lean` program carries (deflated text, a small inflater of `std.ui_font`: the image of a program for a kernel of its own is about 40 KB smaller than with the Base64 of the
+/// whole face) is the face of `ui.Ui.new`: every letter of the subset has the same advance and the same picture (9.785).
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_deflated_lean_face_is_the_regular_face() {
+    let dir = common::scratch("ui-lean-face");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("siq.toml"), "[package]\nname = \"lean_face\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"io\"]\n").unwrap();
+    let src = "use std.ui_font\nuse std.gfx\nuse std.io\npub fn main() !io {\n    let a = ui_font.regular()\n    let b = ui_font.regular_lean()\n    var bad = 0\n    var n = 0\n    var img_a = gfx.Image.new(40, 24)\n    var img_b = gfx.Image.new(40, 24)\n    for code in 32..1280 {\n        let s = \"{Char.from_code(code)}\"\n        n += 1\n        if a.measure(s, 16.0) != b.measure(s, 16.0) {\n            bad += 1\n        }\n        var ca = gfx.Canvas.on(img_a)\n        let _x = ca.text(a, 18.0, 4.0, 18.0, s, gfx.Color.rgb(0, 0, 0))\n        var cb = gfx.Canvas.on(img_b)\n        let _y = cb.text(b, 18.0, 4.0, 18.0, s, gfx.Color.rgb(0, 0, 0))\n        img_a = ca.image()\n        img_b = cb.image()\n        if img_a.px != img_b.px {\n            bad += 1\n        }\n    }\n    io.print(\"letters {n} different {bad}\")\n}\n";
+    std::fs::write(dir.join("src/main.sq"), src).unwrap();
+    let o = common::siq_in(&dir, &["run", "src/main.sq"]);
+    assert_eq!((o.status, o.stdout.trim()), (0, "letters 1248 different 0"), "{}", o.stderr);
     let _ = std::fs::remove_dir_all(&dir);
 }
