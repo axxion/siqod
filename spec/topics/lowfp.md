@@ -1,6 +1,6 @@
 # Topic: lowfp
 
-`std.fp`: the low-precision floats of AI hardware as a bit-exact golden model, in pure Siqod on integers: FP16 (`fp.Fp16`), BF16 (`Bf16`), OFP8 `Fp8E4M3` and `Fp8E5M2`, OCP MX `Fp6E2M3`, `Fp6E3M2`, `Fp4E2M1`, the scale `E8M0`, the blocks MXFP8, MXFP6, MXFP4 (`MxBlock`) and NVFP4 (`Nvfp4`). A value is a struct with one field, `code`, the bits of the format in an `Int` (sign on top, then exponent, then mantissa). Every finite code is exactly a `Float` and an `F32`; a number goes in by ONE rounding of its exact value (never `Float` to `F32` to the format). Results are the same on every target; none depends on a float operation but the exact `F32` to `Float` widening. Choices of the specifications: `docs/design.md`, "Low-precision floats".
+`std.fp`: the low-precision floats of AI hardware as a bit-exact golden model, in pure Siqod on integers: FP16 (`fp.Fp16`), BF16 (`Bf16`), OFP8 `Fp8E4M3` and `Fp8E5M2`, OCP MX `Fp6E2M3`, `Fp6E3M2`, `Fp4E2M1`, the scale `E8M0`, MXINT8 (`MxInt8`), the blocks MXFP8, MXFP6, MXFP4, MXINT8 (`MxBlock`) and NVFP4 (`Nvfp4`). A value is a struct with one field, `code`, the bits of the format in an `Int` (sign on top, then exponent, then mantissa). Every finite code is exactly a `Float` and an `F32`; a number goes in by ONE rounding of its exact value (never `Float` to `F32` to the format). Results are the same on every target; none depends on a float operation but the exact `F32` to `Float` widening. Choices of the specifications: `docs/design.md`, "Low-precision floats".
 
 ```siqod run
 let a=fp.Fp8E4M3.from_f32(0.3)
@@ -35,6 +35,7 @@ Fp8E5M2          the same, bias 15, 2 mantissa bits, largest 57344
 Fp8E4M3          no infinity; S.1111.111 is NaN; largest 448 (the all-ones exponent holds numbers)
 Fp6E2M3 Fp6E3M2  no infinity, no NaN; largest 7.5 and 28   Fp4E2M1  likewise, largest 6: 0 .5 1 1.5 2 3 4 6
 E8M0             unsigned, 2^(code-127) for 0..254 (no zero), 255 is NaN
+MxInt8           MX INT8: two's complement code c (0..255 as -128..127) is c/64, from -2 to 1 63/64; no Inf, NaN or -0
 ```
 
 ## Every value type (`trait Fmt`; E8M0 has the first four of the next list, `to_bits`, `exponent`)
@@ -56,7 +57,7 @@ no struct T.encode(x, mode, rand)->Int  T.encode_float  T.decode(code)->F32  T.d
 ## Blocks
 
 ```
-MxBlock.quantize(elem, xs, opts)  32 values; elem fp.Elem.E5M2 E4M3 E3M2 E2M3 E2M1; MxOpts.new() .with_round(r) .with_rand(w) .with_spec(s) .with_exp_adj(b)
+MxBlock.quantize(elem, xs, opts)  32 values; elem fp.Elem.E5M2 E4M3 E3M2 E2M3 E2M1 Int8; MxOpts.new() .with_round(r) .with_rand(w) .with_spec(s) .with_exp_adj(b)
           .scale (E8M0) .codes .elem  .value(i) .dequantize()  .dot(other)->F32     fp.mx_quantize(elem, xs, opts)->List  fp.mx_dot(as, bs)  MxBlock.quantize_words(elem, xs, words, opts)
 Nvfp4.quantize(xs)  .dec_scale .len .blocks[.scale (Fp8E4M3), .codes] .dequantize() .dot(o)   Nvfp4.quantize_with(xs, enc_scale)  Nvfp4.encode_scale(amax)
 ```
@@ -78,3 +79,4 @@ fp.mx_dot_exact(as, bs, conv)->F32                 every product and scale exact
 - `Conv` works as for `convert` (five modes, `saturating()`, `with_spec`). `x.add_with(y, c)` is one `F32` sum of the decoded values and then one rounding, so it can differ from the exact sum rounded once; `round_exact` is that second form.
 - `FixAcc` is the model of a matrix engine's fixed-point register: two's complement of `width` bits (a wrap sets `overflow`), a term below the unit is cut toward minus infinity (`inexact`), an infinity, NaN element or NaN scale sets `invalid` (the result is NaN). `exact_for` gives the width and fraction that hold every dot product of `k` terms with any two scales (E4M3 x E4M3, 32 terms: 550 bits, unit 2^-272).
 - Overflow (MX 5.3.1: an implementation MUST support both): `convert` offers `Saturate` (SAT: the largest value, E4M3 +-448, E5M2 +-57344) and `Native` (OVF: NaN for E4M3, infinity for E5M2) for every element format; FP6 and FP4 have neither and clamp under both.
+- MXINT8 (MX 1.0 5.3.4): `MxInt8.from_bits(b) .bits() .to_float() .to_f32() T.convert(x, conv) from_f32 encode decode min_value() max_finite()`. The code 0x80 (-2.0) may be left unused by an implementation: decoding reads it as -2.0; `Saturate` (and every block) clamps to +-1 63/64 and never makes it, `Native` clamps to 1 63/64 and -2.0. A NaN and a zero of either sign are the code 0. Block scale `2^floor(log2 max|V|)` (no `expAdj`); dot and `FixAcc` work as for the others.

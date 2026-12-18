@@ -1080,7 +1080,123 @@ fn show(self)->Str{
 "{self.to_f32()}"
 }
 }
-/// The element formats of the MX block formats: `E5M2` and `E4M3` are MXFP8, `E3M2` and `E2M3` MXFP6, `E2M1` MXFP4.
+// ---- MXINT8 (OCP MX 1.0 section 5.3.4): 8 bits of two's complement with the implicit scale 2^-6 (one sign bit, one integer bit, six fractional bits)
+// the value of a code as a double (exact): the signed integer times 2^-6; the code 0x80 is -2.0
+fn int8_dec(code:Int)->Float!noalloc{
+let c=code&0xFF
+let s=if c>=128{c-256}else{c}
+s.to[Float]()*0.015625
+}
+// the code of the double `x` by the packed mode (the rounding of bits 0 to 2 as `rounded` has it; bit 3 `SAT`; `V1_0` has no meaning here). The value is
+// rounded to a multiple of 2^-6 ONCE; a magnitude beyond the range clamps (an infinity too): to +-127 (+-1 63/64) when `SAT`, otherwise to 127 and
+// -128 (-2.0, the full range of the two's complement). A NaN is the code 0 (the specification leaves it open), and so is a zero of either sign.
+fn int8_enc(x:Float,mode:Int,rnd:Int)->Int!noalloc{
+let rm=mode&7
+let sat=(mode&8)!=0
+let bits=x.bits()
+let neg=bits<0
+let mag=bits&0x7FFFFFFFFFFFFFFF
+if mag>0x7FF0000000000000 or mag==0{
+return 0
+}
+var n=255
+if mag<0x7FF0000000000000 and(mag>>52)<1024{
+let ff=mag&0xFFFFFFFFFFFFF
+var sig=ff
+var q=-1074
+if(mag>>52)!=0{
+sig=ff|(1<<52)
+q=(mag>>52)-1075
+}
+n=fp.rounded(sig,-6-q,rm,neg,rnd)
+}
+let lim=if sat or not neg{127}else{128}
+if n>lim{
+n=lim
+}
+if n==0{
+return 0
+}
+if neg{
+(256-n)&255
+}else{
+n
+}
+}
+/// The MX INT8 element: 8 bits of two's complement with an implicit scale 2^-6, so a code `c` from -128 to 127 (stored as 0 to 255) is the number
+/// `c / 64`: from -2 to 1 63/64 in steps of 1/64. No infinity, no NaN, no negative zero. The code 0x80 (-2.0) is a number here; the specification
+/// allows an implementation to leave it unused for a symmetric range (`convert` with `Saturate`, and every block, never makes it; `Native` does).
+/// A conversion rounds ONCE (nearest even, toward zero, up, down or stochastic as for the other formats); a magnitude beyond the range is clamped
+/// (MX 5.3.4 requires clamping): `Saturate` to +-1 63/64, `Native` to 1 63/64 and -2; an infinity clamps too; a NaN becomes the code 0.
+@derive(Eq,Hash,Clone)
+pub struct MxInt8{
+pub code:Int
+}
+impl fp.MxInt8{
+/// The value with the code `b` (0 up to 255).
+pub fn from_bits(b:Int)->fp.MxInt8{
+assert b>=0 and b<256,"code out of range for INT8"
+fp.MxInt8{code:b}
+}
+/// The code (0 to 255).
+pub fn bits(self)->Int{
+self.code
+}
+/// The code, as `to_bits` of the other formats.
+pub fn to_bits(self)->Int{
+self.code
+}
+/// The value (exact).
+pub fn to_float(self)->Float{
+fp.int8_dec(self.code)
+}
+/// The value as an `F32` (exact).
+pub fn to_f32(self)->F32{
+fp.int8_dec(self.code).to[F32]()
+}
+/// The value nearest to `x` (ties to even), clamped to -2 .. 1 63/64.
+pub fn from_f32(x:F32)->fp.MxInt8{
+fp.MxInt8{code:fp.int8_enc(x.to[Float](),0,0)}
+}
+/// The value of `x` converted as `c` says (one rounding; `Saturate` is the symmetric range).
+pub fn convert(x:F32,c:fp.Conv)->fp.MxInt8{
+fp.MxInt8{code:fp.int8_enc(x.to[Float](),c.mode(),c.rand)}
+}
+/// `convert` of a `Float`.
+pub fn convert_float(x:Float,c:fp.Conv)->fp.MxInt8{
+fp.MxInt8{code:fp.int8_enc(x,c.mode(),c.rand)}
+}
+/// The code of `x` by the packed mode (see `Fmt.encode`), with no struct.
+pub fn encode(x:F32,mode:Int,rand:Int)->Int!noalloc{
+fp.int8_enc(x.to[Float](),mode,rand)
+}
+/// The `F32` of a code (exact), with no struct.
+pub fn decode(code:Int)->F32!noalloc{
+fp.int8_dec(code).to[F32]()
+}
+/// The number of bits of a code (8).
+pub fn width()->Int{
+8
+}
+/// The largest value, 1 63/64 (code 0x7F).
+pub fn max_finite()->fp.MxInt8{
+fp.MxInt8{code:127}
+}
+/// The least value, -2 (code 0x80), the one the specification allows an implementation to leave unused.
+pub fn min_value()->fp.MxInt8{
+fp.MxInt8{code:128}
+}
+/// Whether the value is below zero.
+pub fn is_negative(self)->Bool{
+self.code>=128
+}
+}
+impl Show for fp.MxInt8{
+fn show(self)->Str{
+"{self.to_f32()}"
+}
+}
+/// The element formats of the MX block formats: `E5M2` and `E4M3` are MXFP8, `E3M2` and `E2M3` MXFP6, `E2M1` MXFP4 and `Int8` MXINT8 (`MxInt8`).
 @derive(Eq,Show,Clone)
 pub enum Elem{
 E5M2
@@ -1088,9 +1204,11 @@ E4M3
 E3M2
 E2M3
 E2M1
+Int8
 }
 impl fp.Elem{
-/// The descriptor of the element format (the one `convert` uses).
+/// The descriptor of the element format (the one `convert` uses). `Int8` has none (it is not a sign, exponent and mantissa format): use `value`,
+/// `encode` and `width`.
 pub fn desc(self)->Int{
 match self{
 E5M2=>fp.D_E5M2
@@ -1098,6 +1216,17 @@ E4M3=>fp.D_E4M3
 E3M2=>fp.D_E3M2
 E2M3=>fp.D_E2M3
 E2M1=>fp.D_E2M1
+Int8=>{
+assert false,"the INT8 element has no descriptor"
+0
+}
+}
+}
+/// The code of `x` in this element format by the packed mode (see `Fmt.encode`; for `Int8` the rounding and `fp.SAT` count).
+pub fn encode(self,x:Float,mode:Int,rand:Int)->Int{
+match self{
+Int8=>fp.int8_enc(x,mode,rand)
+_=>fp.enc(self.desc(),x,mode,rand)
 }
 }
 /// The exponent of the largest power of two the element format holds (15, 8, 4, 2, 2): the `maxExp` of MX 1.1 section 6.3.
@@ -1108,11 +1237,32 @@ E4M3=>8
 E3M2=>4
 E2M3=>2
 E2M1=>2
+Int8=>0
+}
+}
+// the bits above the point of the largest magnitude: every magnitude is below 2^mag_bits (2 for INT8, whose -2.0 is 2^1)
+fn mag_bits(self)->Int{
+match self{
+Int8=>2
+_=>self.emax()+1
+}
+}
+// the exponent of the least bit of an element (-6 for INT8)
+fn lsb(self)->Int{
+match self{
+Int8=>-6
+_=>{
+let d=self.desc()
+1-(d>>10)-((d>>4)&15)
+}
 }
 }
 /// The number of bits of an element code.
 pub fn width(self)->Int{
-fp.d_width(self.desc())
+match self{
+Int8=>8
+_=>fp.d_width(self.desc())
+}
 }
 /// The name of the block format: `MXFP8 E5M2` and so on.
 pub fn name(self)->Str{
@@ -1122,11 +1272,15 @@ E4M3=>"MXFP8 E4M3"
 E3M2=>"MXFP6 E3M2"
 E2M3=>"MXFP6 E2M3"
 E2M1=>"MXFP4 E2M1"
+Int8=>"MXINT8"
 }
 }
 /// The value of an element code of this format, exact.
 pub fn value(self,code:Int)->Float{
-fp.dec(self.desc(),code)
+match self{
+Int8=>fp.int8_dec(code)
+_=>fp.dec(self.desc(),code)
+}
 }
 }
 /// How a block is made: the rounding of the elements (the saturating rule of MX applies), the random word of the stochastic rounding (element `i`
@@ -1211,7 +1365,7 @@ return 127
 }
 let e2=fp.exp2_of(amax)
 var adj=0
-if o.spec==fp.Spec.V1_1 and o.exp_adj{
+if o.spec==fp.Spec.V1_1 and o.exp_adj and elem!=fp.Elem.Int8{
 let m=fp.d_m(elem.desc())
 let n1=fp.rounded((amax.bits()&0xFFFFFFFFFFFFF)|(1<<52),52-m,0,false,0)
 if n1==(1<<(m+1)){
@@ -1250,10 +1404,9 @@ codes.push(0)
 }
 }else{
 let k=fp.pow2(127-code)
-let d=elem.desc()
 let mode=o.mode()
 for i in 0..32{
-codes.push(fp.enc(d,xs[i].to[Float]()*k,mode,words[i]))
+codes.push(elem.encode(xs[i].to[Float]()*k,mode,words[i]))
 }
 }
 fp.MxBlock{elem:elem,scale:fp.E8M0{code:code},codes:codes}
@@ -1523,7 +1676,12 @@ assert den.sign()>0,"the denominator is positive"
 F32.from_bits(fp.rx(8,23,0,127,num.is_neg(),num.abs(),den,c.mode(),c.rand))
 }
 // an element code as a signed integer significand and the exponent of its least bit (`none` for an infinity or a NaN): the value is `sig * 2^lsb`
-fn elem_parts(d:Int,code:Int)->Opt[(Int,Int)]{
+fn elem_parts(el:fp.Elem,code:Int)->Opt[(Int,Int)]{
+if el==fp.Elem.Int8{
+let c=code&0xFF
+return some((if c>=128{c-256}else{c},-6))
+}
+let d=el.desc()
 let e=d&15
 let m=(d>>4)&15
 let kind=(d>>8)&3
@@ -1572,17 +1730,13 @@ fp.FixAcc{width:width,frac:frac,sum:bigint.zero(),inexact:false,overflow:false,i
 /// product at the smallest scales, the largest product at the largest scales, `ceil(log2 k)` bits of carry and a sign).
 pub fn exact_for(a:fp.Elem,b:fp.Elem,k:Int)->fp.FixAcc{
 assert k>=1,"a dot product has at least one term"
-let da=a.desc()
-let db=b.desc()
-let lsb_a=1-(da>>10)-((da>>4)&15)
-let lsb_b=1-(db>>10)-((db>>4)&15)
-let frac=254-lsb_a-lsb_b
+let frac=254-a.lsb()-b.lsb()
 var carry=0
 while (1<<carry)<k{
 carry+=1
 }
-// the largest product is below 2^(emax_a + emax_b + 2) at the scale 2^254
-let width=a.emax()+b.emax()+2+254+frac+carry+1
+// every product is below 2^(mag_bits_a + mag_bits_b) at the scale 2^254
+let width=a.mag_bits()+b.mag_bits()+254+frac+carry+1
 fp.FixAcc.new(width,frac)
 }
 // add the signed integer `t` times 2^`exp2`
@@ -1618,8 +1772,8 @@ self.sum=total
 /// Add the product of the element codes `x` of the format `a` and `y` of the format `b`, times 2^`scale_exp` (the sum of the exponents of the two
 /// E8M0 scales, `ea + eb - 254` for codes `ea` and `eb`).
 pub fn add_product(mut self,a:fp.Elem,x:Int,b:fp.Elem,y:Int,scale_exp:Int){
-let px=fp.elem_parts(a.desc(),x)
-let py=fp.elem_parts(b.desc(),y)
+let px=fp.elem_parts(a,x)
+let py=fp.elem_parts(b,y)
 match px{
 some(p)=>match py{
 some(q)=>self.add_term(p.0*q.0,p.1+q.1+scale_exp)

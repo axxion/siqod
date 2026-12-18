@@ -15,6 +15,7 @@ import sys
 import fporacle as o
 import fpmx
 import fpexact
+import fpint8
 import fppair
 
 RANDOM_N = 200000
@@ -148,6 +149,7 @@ def all_lines():
     lines += fpmx.nvfp4_lines()
     lines += fppair.pair_lines()
     lines += fpexact.exact_lines() + fpexact.exactdot_lines()
+    lines += fpint8.int8_lines()
     return lines, dl
 
 
@@ -160,6 +162,8 @@ def main(argv):
                 print(chr(10).join(fpmx.nvfp4_lines()))
             elif name == 'pairs':
                 print(chr(10).join(fppair.pair_lines()))
+            elif name == 'int8':
+                print(chr(10).join(fpint8.int8_lines()))
             elif name == 'exact':
                 print(chr(10).join(fpexact.exact_lines() + fpexact.exactdot_lines()))
             else:
