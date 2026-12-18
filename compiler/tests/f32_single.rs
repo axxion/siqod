@@ -22,7 +22,7 @@ fn the_interpreter_prints_the_recorded_hashes() {
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn the_native_program_prints_the_recorded_hashes() {
-    for flags in [vec![], vec!["--no-opt"], vec!["--check-leaks"]] {
+    for flags in [vec![], vec!["--no-opt"], vec!["--check-leaks"], vec!["--verify-regs"]] {
         let exe = common::build_exe("f32_single", &lf(SRC), &flags).unwrap_or_else(|e| panic!("{e}"));
         let out = common::run_exe(&exe, &[]);
         assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(0), ""), "{flags:?}");
