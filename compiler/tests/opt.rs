@@ -493,6 +493,22 @@ fn an_option_that_is_built_and_matched_is_not_allocated() {
     assert_eq!(interpret(src, opt::ALL), interpret(src, 0));
 }
 
+/// 9.723: the aggregates that stay in one function (a `Res` made, `?`-ed and matched in a loop; a user enum chosen by a branch and matched)
+/// are not allocated: the audit of the std.ui editor found none left in the optimized program, and these keep it so. The mutant is the build
+/// without `sroa`, which has to show the constructors.
+#[test]
+fn a_result_and_an_enum_that_stay_in_one_function_are_not_allocated() {
+    let res = "fn parse(n: Int) -> Res[Int, Str] {\n    if n > 5 { err(\"big\") } else { ok(n + 1) }\n}\nfn twice(n: Int) -> Res[Int, Str] {\n    let a = parse(n)?\n    let b = parse(a)?\n    ok(a + b)\n}\npub fn main() -> Int {\n    var total = 0\n    for i in 0..4 {\n        match twice(i) {\n            ok(v) => total += v\n            err(_) => total += 100\n        }\n    }\n    total\n}\n";
+    let en = "enum Shape {\n    Dot(Int)\n    Pair(Int, Int)\n    Empty\n}\nfn area(s: Shape) -> Int {\n    match s {\n        Shape.Dot(a) => a\n        Shape.Pair(a, b) => a * b\n        Shape.Empty => 0\n    }\n}\npub fn main() -> Int {\n    var total = 0\n    for i in 0..9 {\n        let s = if i % 3 == 0 { Shape.Dot(i) } else if i % 3 == 1 { Shape.Pair(i, 2) } else { Shape.Empty }\n        total += area(s)\n    }\n    total\n}\n";
+    for src in [res, en] {
+        let without = func(&sir(src, opt::ALL & !opt::SROA), "main");
+        assert!(without.contains("variant"), "{without}");
+        let text = func(&sir(src, opt::ALL), "main");
+        assert!(!text.contains("variant") && !text.contains("tuple("), "{text}");
+        assert_eq!(interpret(src, opt::ALL), interpret(src, 0));
+    }
+}
+
 #[test]
 fn a_call_inside_an_in_place_update_keeps_it_in_place() {
     // `s.items.push(pick(x))` must keep updating `items` in place: the receiver is taken after the arguments, so the
