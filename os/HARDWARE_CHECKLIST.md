@@ -1,5 +1,8 @@
 # SiqodOS Real-Hardware & VM Bring-Up Checklist
 
+> **STOP. Read this first.** Phase 11 was proven only under QEMU. On a real PC the NVMe probe writes sectors 0..31 of the first NVMe drive (this destroys a real partition table), the AHCI probe only skips disks whose first sector ends with 55 AA, and a missing virtio network card ends the boot before the shell. **Do not boot this image on any machine that holds data you care about, with any internal disk attached.** Use a machine with no internal disk, or remove every other drive, until the "no destructive default" fix (read-only probing by default) has landed and this notice is removed.
+
+
 Run these steps **only after** `bash os/tools/phase11_test.sh` passes under QEMU+OVMF.
 Do **not** write any image to a system disk; always double-check target device size and model before writing.
 

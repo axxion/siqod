@@ -1,3 +1,0 @@
-Ten classic benchmark programs (n-body, regex-redux, reverse-complement, spectral-norm, k-nucleotide, pidigits, fasta, fannkuch-redux, mandelbrot, binary-trees) as a model that had never tuned Siqod wrote them (`NAME.sq`), each with its idiomatic std-only Rust twin (`NAME.rs`, built with `rustc -O`).
-`python run.py` builds both, runs them interleaved, checks that the output is equal, and prints the minimum of the runs, the peak memory and the ratio Siqod / Rust (`--runs N`, `--div D` for a smaller size, `--only a,b`, `--siq PATH`).
-They are not tuned: a ratio above 1.5 is a cliff of the natural form that the compiler or the library should close; the dated before and after numbers are in `docs/performance.md`.
