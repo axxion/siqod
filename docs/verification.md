@@ -222,6 +222,26 @@ The model does not prove the scheduler race-free: it is a search that finds what
 
 **The mutant.** A copy of the compiler whose `Atomic.store` is a plain store (the `xchg` of x86-64 and the exclusive loop of AArch64 replaced by one `mov` or `str`) was built and the suite run with it: store buffering over `Atomic` appeared 336,524 times (Windows) and 1,470,945 times (the Mac) in 10 million iterations, and message passing 11,418 times on the Mac; the real compiler shows none. So the suite sees a broken lowering of `store` on both architectures. The mutant was not kept.
 
+## The AArch64 and RV64 encoders against the assembler (9.712 to 9.715, `compiler/tests/encoders.rs`, `selfhost/src/enc.sq`, `compiler/tests/regs_probe.rs`)
+
+**What it is.** Both back ends are translations of the x86-64 stream (`x64.sq`) into words built by `a64.sq` and `rv64.sq`. The interpreter knows no encodings, so a wrong field that happens to give the right value on the programs run is invisible to the fuzzer. GNU `as`, `objdump` and `llvm-mc` (WSL Ubuntu or a Linux host) are the second oracle: a row is one call of an encoder and the text of the same instruction; the words must be equal, `objdump` must decode them and its text must assemble to the same word. The golden files keep the words, so `siq test` in `selfhost/` checks the encoders on every machine with no tool.
+
+**Counts, 2026-12-18.**
+
+| check | values | result |
+|---|---|---|
+| AArch64 rows (`a64.golden`) | 3,043 (2,944 words, 99 logical immediates refused by both) | 0 mismatches, 2,768 decoded and assembled again |
+| RV64 rows (`rv64.golden`) | 787 | 0 mismatches, 687 assembled again |
+| translation rows (`x64.golden`) | 332 (542 words, decoded and run) | 0 mismatches |
+| logical immediates, 64 and 32 bit | 100,000 (29,710 accepted, 70,290 refused by both) | 0 |
+| `fmov` immediates | 19,966 (2,195 constants) | 0 |
+| RV64 `li` | 100,000 (412,729 words decoded and run) | 0 |
+| RV64 `hi20`/`lo12` | 25,003 offsets | 0 (finding: no 20-bit high part above 0x7FFFF7FF, `rv64.auipc_reach`) |
+| AArch64 constants | 100,000 (264,536 words) | 0 |
+| AArch64 load, store, `lea` displacements | 20,000 each (46,613, 46,613, 45,512 words) | 0 |
+
+**Not covered.** RV64 memory orderings cannot be observed under qemu (its translation does not reorder as RVWMO allows): they follow the tables of the manual and are checked by reading. Timing and UNPREDICTABLE forms other than `stlxr` are not tested. The register probe of the C calls (`regs_probe`) passes under qemu-aarch64 and on the Mac; RV64 has no C calls.
+
 ## A simulated test and the real world (9.357, `compiler/tests/sim.rs`)
 
 Under `siq test --sim` the host of the run answers the clocks, the sleeps, the random bytes and `sim.draw` itself, passes printing and the capture of output, and ends the test at any other host call that reaches the real world: `fs` (`fs.*`, `net.sys_file`), `net` (`net.*`, `task.sys_poll` with sockets), `env` (`env.*`, standard input) and `proc`. The message names the effect, the call, the function of the library it came from and its first argument when that is a text, never a content: `simulated test touched the real fs: fs.sys_read("secret.txt") (from fs.read_text, fs.read_bytes); put it behind fs.memory() ...`. `--sim-allow fs,net,env,proc` or `[sim] allow = ["fs"]` in `siq.toml` lets the calls through (and into the trace hash). Tests: refusal and pass with the allow list, no content in the message, pass without `--sim`, `env` and `net`, a bad list (status 2), the manifest, `--verify` and `--sim-allow` without `--sim` (status 2). `proc` has no test: the interpreter cannot start a program (`std.proc` answers `Unsupported` before the host), so the name is accepted for a host that can, and checked by nothing yet. No `--sim` test of the repository (`compiler/tests/sim`, `examples/sim`, `par`, `rand`, `cli`) touched the real world: none changed.
