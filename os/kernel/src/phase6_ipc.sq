@@ -10,6 +10,7 @@ use kernel_core.syscall
 use cas_fs.block_dev
 use cas_fs.cas_fs
 use cas_fs.vfs
+use hw_model.partition_gate
 use console_shell.ps2_kbd
 use console_shell.line_edit
 use pkg.elf_disk
@@ -101,15 +102,67 @@ spins+=1
 none
 }
 }
-/// Mount `cas_fs` from VirtIO-blk Sectors 0..31 (or RAM-backed 16 KiB buffer when `bar0 == 0`).
-fn fs_open_disk(bar0:U64,dma_pa:U64)->Res[(block_dev.FaultMemBlockDev,cas_fs.CasFs),Str]!ring0!unsafe{
+pub fn bytes_to_u8_list(b:Bytes)->List[U8]{
+var out:List[U8]=[]
+var i=0
+while i<b.len(){
+out.push(b.byte_at(i).to[U8]())
+i+=1
+}
+out
+}
+/// R53-C: the window of the VirtIO-blk disk the file system may live in and be written to, from `partition_gate` ONLY: the
+/// raw SiqodOS image (program directory `SQDIR001` at sector 32; file system at 0..31) or the one dedicated CASFS GPT
+/// partition of a disk that carries nothing else but the ESP. No model string, no marker file, no guess: anything else is refused.
+pub fn virtio_fs_gate(bar0:U64,dma_pa:U64)->Res[partition_gate.PartitionGate,Str]!ring0!unsafe{
+let dir=bytes_to_u8_list(elf_disk.virtio_blk_sector_io(bar0,dma_pa,elf_disk.DIR_SECTOR,false,Bytes.of([]))?)
+match partition_gate.gate_raw_siqod_image(dir){
+ok(g)=>return ok(g)
+err(_)=>{}
+}
+let sec0=bytes_to_u8_list(elf_disk.virtio_blk_sector_io(bar0,dma_pa,0,false,Bytes.of([]))?)
+let lba1=bytes_to_u8_list(elf_disk.virtio_blk_sector_io(bar0,dma_pa,1,false,Bytes.of([]))?)
+let geo=partition_gate.gpt_entry_geometry(lba1)?
+var entries:List[U8]=[]
+var k=0
+while k<geo.1{
+let sec=bytes_to_u8_list(elf_disk.virtio_blk_sector_io(bar0,dma_pa,geo.0+k.to[U64](),false,Bytes.of([]))?)
+for b in sec{
+entries.push(b)
+}
+k+=1
+}
+let g=partition_gate.gate_from_gpt(sec0,lba1,entries,geo.2)?
+if not partition_gate.gate_holds_fs(g,elf_disk.FS_SECTOR_COUNT.to[U64]()){
+return err("gate: CASFS partition smaller than the file system")
+}
+ok(g)
+}
+const NO_DISK_WINDOW:U64=0xFFFFFFFFFFFFFFFF
+/// Mount `cas_fs` from the gated VirtIO-blk window (or a RAM-backed 16 KiB buffer when `bar0 == 0`: no disk, nothing to protect).
+/// The disk is formatted ONLY when the gate approves the window AND the superblock is genuinely absent (`nofs:`): any other mount
+/// error (a failed read, a corrupt or a dead store) is returned as it is and nothing is overwritten. Returns the window base sector.
+fn fs_open_disk(bar0:U64,dma_pa:U64)->Res[(block_dev.FaultMemBlockDev,cas_fs.CasFs,U64),Str]!ring0!unsafe{
 var dev=block_dev.new_mem_dev(elf_disk.FS_SECTOR_COUNT)?
 var s=0
+var base:U64=0
 if bar0!=0{
+match virtio_fs_gate(bar0,dma_pa){
+ok(gate)=>{
+base=gate.first_lba
 while s<elf_disk.FS_SECTOR_COUNT{
-let sec=elf_disk.virtio_blk_sector_io(bar0,dma_pa,s.to[U64](),false,Bytes.of([]))?
+let sec=elf_disk.virtio_blk_sector_io(bar0,dma_pa,base+s.to[U64](),false,Bytes.of([]))?
 dev.blocks[s]=sec
 s+=1
+}
+}
+err(_)=>{
+// The gate refused this disk (not a SiqodOS image, or it carries another OS or foreign partitions): the disk is neither read as a
+// file system nor written. The service degrades to an empty file system in memory so the system still boots; a write to it
+// is refused at the flush, so nothing of it ever reaches the disk.
+let fs=cas_fs.format(mut dev)?
+return ok((dev,fs,NO_DISK_WINDOW))
+}
 }
 }else{
 unsafe{
@@ -120,20 +173,34 @@ s+=1
 }
 }
 match cas_fs.mount(dev){
-ok(fs)=>ok((dev,fs))
-err(_)=>{
+ok(fs)=>ok((dev,fs,base))
+err(e)=>{
+// `bar0==0` is the RAM buffer (no disk): the gate is the window itself; with a disk the gate approved the window above
+if partition_gate.may_format(e,true){
 let fs=cas_fs.format(mut dev)?
-ok((dev,fs))
+ok((dev,fs,base))
+}else{
+err(e)
 }
 }
 }
-/// Flush modified `cas_fs` blocks back to VirtIO-blk (or RAM-backed 16 KiB buffer when `bar0 == 0`).
-fn fs_flush_disk(dev:block_dev.FaultMemBlockDev,bar0:U64,dma_pa:U64,limit_blk:Int)->Res[(),Str]!ring0!unsafe{
+}
+/// Flush modified `cas_fs` blocks back to the gated VirtIO-blk window (or the RAM buffer when `bar0 == 0`).
+/// Every sector is checked against the window again before it is written.
+fn fs_flush_disk(dev:block_dev.FaultMemBlockDev,bar0:U64,dma_pa:U64,limit_blk:Int,base:U64)->Res[(),Str]!ring0!unsafe{
 var s=0
 let n=if limit_blk<elf_disk.FS_SECTOR_COUNT{limit_blk}else{elf_disk.FS_SECTOR_COUNT}
 if bar0!=0{
+if base==NO_DISK_WINDOW{
+return err("gate: no approved disk window; the write stays in memory and is not stored")
+}
+let win=partition_gate.PartitionGate{first_lba:base,last_lba:base+elf_disk.FS_SECTOR_COUNT.to[U64]()-1,active:true}
 while s<n{
-let _=elf_disk.virtio_blk_sector_io(bar0,dma_pa,s.to[U64](),true,dev.blocks[s])?
+let lba=base+s.to[U64]()
+if not partition_gate.gate_allows_write(win,lba,1){
+return err("gate: write outside the approved window refused")
+}
+let _=elf_disk.virtio_blk_sector_io(bar0,dma_pa,lba,true,dev.blocks[s])?
 s+=1
 }
 }else{
@@ -215,7 +282,7 @@ var dev=pair.0
 var fs=pair.1
 match vfs.vfs_write(mut dev,mut fs,"/",norm,data){
 ok(_)=>{
-match fs_flush_disk(dev,vblk_bar0,vblk_dma,fs.next_free_block){
+match fs_flush_disk(dev,vblk_bar0,vblk_dma,fs.next_free_block,pair.2){
 ok(_)=>return l1
 err(_)=>return IPC_ERR_EINVAL
 }

@@ -66,6 +66,18 @@ let found=match pci_live.find_pci_by_class(0x0C,0x03,0x30){
 some(bdf)=>bdf
 none=>return ok("")
 }
+// The PCI command register is put back on EVERY path: the probe never leaves bus mastering switched on (the controller is halted at the end)
+let saved_cmd=pci_live.pci_cmd_save(found.0,found.1,found.2)
+let r=probe_xhci_found(mut pm,acpi_sum,xhci_opt_in,found)
+let restored=pci_live.pci_cmd_restore(found.0,found.1,found.2,saved_cmd)
+match r{
+ok(m)=>if restored{ok("{m} bm=restored")}else{err("PCI_BM_RESTORE_FAILED")}
+err(e)=>err(e)
+}
+}
+/// Largest MMIO offset the probe touches inside the BAR: a hostile or broken CAPLENGTH/DBOFF/RTSOFF/port count is refused instead of followed.
+const XHCI_MMIO_LIMIT:U64=0x10000
+fn probe_xhci_found(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,xhci_opt_in:Bool,found:(U8,U8,U8))->Res[Str,Str]!ring0!unsafe{
 let id_word=pci_live.pci_read32(found.0,found.1,found.2,0x00)
 let vid=(id_word&0xFFFF).to[U16]()
 let is_qemu_xhci=vid==0x1B36
@@ -94,6 +106,10 @@ let csz64=xhci.xhci_has_csz64(hccparams1)
 let legsup_off=find_usblegsup_off(bar0,hccparams1)
 let op=bar0+cap_len
 let page_sz=xhci.xhci_page_size(r32(op+xhci.XHCI_OP_PAGESIZE))
+// Every register block the probe touches must lie inside the 64 KiB it may address (overflow-safe, host-tested `validate_geometry`)
+let dboff=(r32(bar0+xhci.XHCI_CAP_DBOFF)&0xFFFFFFFC).to[U64]()
+let rtsoff=(r32(bar0+xhci.XHCI_CAP_RTSOFF)&0xFFFFFFE0).to[U64]()
+xhci.validate_geometry(cap_len,max_slots.to[U64](),max_ports.to[U64](),dboff,rtsoff,XHCI_MMIO_LIMIT)?
 // P6 (D3): Strictly READ-ONLY on non-QEMU silicon unless `\SQDIR001\XHCI.ON` is present
 if not xhci_opt_in and not is_qemu_xhci{
 return ok("XHCI_RO_PROBE_OK ports={max_ports} scratch={max_scratch} ac64={ac64} csz64={csz64} legsup=0x{legsup_off.hex()}")
@@ -111,8 +127,6 @@ w32(bar0+legsup_off,r32(bar0+legsup_off)&~xhci.XHCI_LEGSUP_BIOS_OWNED)
 }
 w32(bar0+legsup_off+4,r32(bar0+legsup_off+4)&~xhci.XHCI_LEGCTL_SMI_MASK)
 }
-let dboff=(r32(bar0+xhci.XHCI_CAP_DBOFF)&0xFFFFFFFC).to[U64]()
-let rtsoff=(r32(bar0+xhci.XHCI_CAP_RTSOFF)&0xFFFFFFE0).to[U64]()
 // Halt controller (timed)
 w32(op+xhci.XHCI_OP_USBCMD,r32(op+xhci.XHCI_OP_USBCMD)&~xhci.XHCI_CMD_RS)
 var ms:U64=0
@@ -130,7 +144,15 @@ ms+=1
 if(r32(op+xhci.XHCI_OP_USBSTS)&xhci.XHCI_STS_CNR)!=0{
 return err("XHCI_CNR_TIMEOUT")
 }
+// A controller without 64-bit addressing (HCCPARAMS1.AC64 = 0) cannot reach memory above 4 GiB, and one that asks for
+// scratchpad buffers it cannot be given (a page size other than 4 KiB, or more than 64 buffers) must not be started
+if max_scratch>0 and(max_scratch>64 or page_sz!=4096){
+return err("XHCI_SCRATCHPAD_UNSUPPORTED")
+}
 let dma_base=buddy.alloc(mut pm,2)?
+if not xhci.dma_reachable(ac64,dma_base,0x4000){
+return err("XHCI_DMA_ABOVE_4G_WITHOUT_AC64")
+}
 zero_pages(dma_base,4)
 let dcbaa_pa=dma_base
 let cmd_ring_pa=dma_base+0x1000
@@ -139,10 +161,16 @@ let erst_pa=dma_base+0x3000
 // P6: Allocate Scratchpad Buffer Array in DCBAA[0] when HCSPARAMS2 requests > 0 buffers
 if max_scratch>0 and max_scratch<=64 and page_sz==4096{
 let arr_pa=buddy.alloc(mut pm,0)?
+if not xhci.dma_reachable(ac64,arr_pa,0x1000){
+return err("XHCI_DMA_ABOVE_4G_WITHOUT_AC64")
+}
 zero_pages(arr_pa,1)
 var si=0
 while si<max_scratch{
 let sbuf=buddy.alloc(mut pm,0)?
+if not xhci.dma_reachable(ac64,sbuf,0x1000){
+return err("XHCI_DMA_ABOVE_4G_WITHOUT_AC64")
+}
 zero_pages(sbuf,1)
 w64(arr_pa+(si.to[U64]()*8),sbuf)
 si+=1

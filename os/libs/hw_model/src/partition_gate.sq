@@ -1,0 +1,416 @@
+// R53-C PartitionGate: the ONLY thing that may approve a write to, or a format of, a disk. Pure and host-tested.
+//
+// A disk is written (and a `cas_fs` formatted) only inside a window this module returns, and it returns one only when
+//   (a) the disk is a valid GPT (header and entry array CRC-32 both match, the geometry fits the disk), and
+//   (b) it holds exactly ONE partition of the dedicated SiqodOS type GUID `SIQODOS_CASFS_TYPE_GUID`, and
+//   (c) every other non-empty partition is the EFI System Partition (the one SiqodOS boots from) and does not overlap it,
+//       so a disk that carries another OS or any foreign data partition (Windows, Linux, macOS, a swap, an unknown type)
+//       is never approved, and the ESP is never inside the window.
+// or, for the raw image the SiqodOS tools build (`mkdisk.sh`: file system at sectors 0..31, program directory `SQDIR001`
+// at sector 32), when sector 32 carries the `SQDIR001` header of that image. A model string, a vendor name, an "is it QEMU"
+// guess or a marker file on the ESP never approves anything.
+pub struct PartitionGate{
+pub first_lba:U64,
+pub last_lba:U64,
+pub active:Bool,
+}
+/// Dedicated SiqodOS CASFS GPT PartitionTypeGUID: the 16 ASCII bytes "SIQODOSCASFSPART", exactly as they sit in the entry.
+pub fn casfs_type_guid()->List[U8]{
+[
+0x53.to[U8](),0x49.to[U8](),0x51.to[U8](),0x4F.to[U8](),
+0x44.to[U8](),0x4F.to[U8](),0x53.to[U8](),0x43.to[U8](),
+0x41.to[U8](),0x53.to[U8](),0x46.to[U8](),0x53.to[U8](),
+0x50.to[U8](),0x41.to[U8](),0x52.to[U8](),0x54.to[U8](),
+]
+}
+/// EFI System Partition type GUID C12A7328-F81F-11D2-BA4B-00A0C93EC93B as it sits in an entry (mixed endian).
+pub fn esp_type_guid()->List[U8]{
+[
+0x28.to[U8](),0x73.to[U8](),0x2A.to[U8](),0xC1.to[U8](),
+0x1F.to[U8](),0xF8.to[U8](),0xD2.to[U8](),0x11.to[U8](),
+0xBA.to[U8](),0x4B.to[U8](),0x00.to[U8](),0xA0.to[U8](),
+0xC9.to[U8](),0x3E.to[U8](),0xC9.to[U8](),0x3B.to[U8](),
+]
+}
+fn read_u32_le(b:List[U8],off:Int)->U64{
+b[off].to[U64]()|(b[off+1].to[U64]()<<8)|(b[off+2].to[U64]()<<16)|(b[off+3].to[U64]()<<24)
+}
+fn read_u64_le(b:List[U8],off:Int)->U64{
+read_u32_le(b,off)|(read_u32_le(b,off+4)<<32)
+}
+/// CRC-32 (IEEE 802.3, the one the GPT uses) of `len` bytes of `b` from `off`; the 4 bytes at `skip_off` (when `skip_off>=0`) count as zero.
+pub fn crc32_range(b:List[U8],off:Int,len:Int,skip_off:Int)->U64{
+var crc:U64=0xFFFFFFFF
+var i=0
+while i<len{
+var byte:U64=b[off+i].to[U64]()
+if skip_off>=0 and off+i>=skip_off and off+i<skip_off+4{
+byte=0
+}
+crc=crc^byte
+var k=0
+while k<8{
+if(crc&1)!=0{
+crc=(crc>>1)^0xEDB88320
+}else{
+crc=crc>>1
+}
+k+=1
+}
+i+=1
+}
+crc^0xFFFFFFFF
+}
+fn guid_eq(b:List[U8],off:Int,g:List[U8])->Bool{
+var j=0
+while j<16{
+if b[off+j]!=g[j]{
+return false
+}
+j+=1
+}
+true
+}
+fn guid_is_zero(b:List[U8],off:Int)->Bool{
+var j=0
+while j<16{
+if b[off+j]!=0{
+return false
+}
+j+=1
+}
+true
+}
+/// Decide from the first sectors of a 512-byte-sector disk whether a SiqodOS CASFS GPT partition exists and may be written.
+/// `sec0` = LBA 0, `lba1` = LBA 1 (the GPT header), `entries` = the entry array as the header places it, `disk_sectors` = the
+/// size of the disk. Returns the window (first and last LBA of the CASFS partition) or the reason for the refusal.
+pub fn gate_from_gpt(sec0:List[U8],lba1:List[U8],entries:List[U8],disk_sectors:U64)->Res[PartitionGate,Str]{
+if sec0.len()<512 or lba1.len()<512{
+return err("gpt: short sector")
+}
+// the protective MBR: its first entry is type 0xEE and none of the other three is used; a hybrid or a legacy MBR is another OS' business
+if sec0[510]!=0x55 or sec0[511]!=0xAA or sec0[450]!=0xEE{
+return err("gpt: no protective MBR")
+}
+var pe=1
+while pe<4{
+if sec0[446+pe*16+4]!=0{
+return err("gpt: hybrid or legacy MBR partition present")
+}
+pe+=1
+}
+if lba1[0]!=0x45 or lba1[1]!=0x46 or lba1[2]!=0x49 or lba1[3]!=0x20 or lba1[4]!=0x50 or lba1[5]!=0x41 or lba1[6]!=0x52 or lba1[7]!=0x54{
+return err("gpt: bad signature")
+}
+let hsize=read_u32_le(lba1,12).to[Int]()
+if hsize<92 or hsize>512{
+return err("gpt: bad header size")
+}
+if crc32_range(lba1,0,hsize,16)!=read_u32_le(lba1,16){
+return err("gpt: header CRC mismatch")
+}
+if read_u64_le(lba1,24)!=1{
+return err("gpt: header is not at LBA 1")
+}
+let first_usable=read_u64_le(lba1,40)
+let last_usable=read_u64_le(lba1,48)
+if first_usable<34 or last_usable<first_usable or last_usable>=disk_sectors{
+return err("gpt: usable range outside the disk")
+}
+let num_entries=read_u32_le(lba1,80).to[Int]()
+let entry_size=read_u32_le(lba1,84).to[Int]()
+if entry_size!=128 or num_entries<=0 or num_entries>128{
+return err("gpt: unsupported entry geometry")
+}
+if entries.len()<num_entries*entry_size{
+return err("gpt: entry array shorter than the header says")
+}
+if crc32_range(entries,0,num_entries*entry_size,-1)!=read_u32_le(lba1,88){
+return err("gpt: entry array CRC mismatch")
+}
+let casfs=casfs_type_guid()
+let esp=esp_type_guid()
+var found=false
+var c_first:U64=0
+var c_last:U64=0
+var e_first:List[U64]=[]
+var e_last:List[U64]=[]
+var i=0
+while i<num_entries{
+let off=i*entry_size
+if not guid_is_zero(entries,off){
+let f=read_u64_le(entries,off+32)
+let l=read_u64_le(entries,off+40)
+if f<first_usable or l<f or l>last_usable{
+return err("gpt: partition outside the usable range")
+}
+if guid_eq(entries,off,casfs){
+if found{
+return err("gpt: more than one CASFS partition")
+}
+found=true
+c_first=f
+c_last=l
+}else if guid_eq(entries,off,esp){
+e_first.push(f)
+e_last.push(l)
+}else{
+return err("gpt: foreign partition present (another OS or data): not approved")
+}
+}
+i+=1
+}
+if not found{
+return err("gpt: no SiqodOS CASFS partition")
+}
+var k=0
+while k<e_first.len(){
+if not(c_last<e_first[k]or e_last[k]<c_first){
+return err("gpt: CASFS partition overlaps the ESP")
+}
+k+=1
+}
+ok(PartitionGate{first_lba:c_first,last_lba:c_last,active:true})
+}
+/// The raw SiqodOS image (`mkdisk.sh`): sectors 0..31 are the file system, sector 32 the program directory `SQDIR001`.
+/// Approved only when sector 32 carries that header, and then only the 32 file-system sectors.
+pub fn gate_raw_siqod_image(dir_sector:List[U8])->Res[PartitionGate,Str]{
+if dir_sector.len()<512{
+return err("raw: short directory sector")
+}
+let m=[0x53,0x51,0x44,0x49,0x52,0x30,0x30,0x31]
+var i=0
+while i<8{
+if dir_sector[i].to[Int]()!=m[i]{
+return err("raw: sector 32 has no SQDIR001 header: not a SiqodOS image, not approved")
+}
+i+=1
+}
+ok(PartitionGate{first_lba:0,last_lba:31,active:true})
+}
+/// Where the entry array of the GPT header `lba1` is: `(first sector, number of 512-byte sectors)`, both bounded (at most 32
+/// sectors = 128 entries) so a hostile header cannot make the reader run off, and `(alternate header LBA + 1)` as the disk size
+/// the header itself claims. The sectors read are then judged by `gate_from_gpt`, whose CRCs bind them to the header.
+pub fn gpt_entry_geometry(lba1:List[U8])->Res[(U64,Int,U64),Str]{
+if lba1.len()<512{
+return err("gpt: short header sector")
+}
+let entries_lba=read_u64_le(lba1,72)
+let num=read_u32_le(lba1,80).to[Int]()
+let esz=read_u32_le(lba1,84).to[Int]()
+if entries_lba<2 or esz!=128 or num<=0 or num>128{
+return err("gpt: unsupported entry geometry")
+}
+let alt=read_u64_le(lba1,32)
+if alt<=entries_lba{
+return err("gpt: alternate header inside the entry array")
+}
+ok((entries_lba,(num*esz+511)/512,alt.wrap_add(1)))
+}
+/// The CASFS window must hold the 32 file-system sectors the kernel uses.
+pub fn gate_holds_fs(g:PartitionGate,sectors:U64)->Bool!noalloc!nopanic{
+g.active and g.last_lba>=g.first_lba and g.last_lba.wrap_sub(g.first_lba).wrap_add(1)>=sectors
+}
+/// Strict LBA-window check enforced before any NVMe/AHCI/VirtIO write or format.
+pub fn gate_allows_write(g:PartitionGate,lba:U64,count:U64)->Bool!noalloc!nopanic{
+if not g.active or count==0{
+return false
+}
+if lba<g.first_lba or lba>g.last_lba{
+return false
+}
+let end_lba=lba.wrap_add(count).wrap_sub(1)
+end_lba>=lba and end_lba<=g.last_lba
+}
+/// May the file system be formatted? ONLY when the gate approved a window AND the mount found the superblock genuinely
+/// absent (`nofs:`). A failed read (`io:`), a corrupt or dead store (`corrupt:`, `dead:`), any other error, or no gate: never.
+pub fn may_format(mount_err:Str,gate_active:Bool)->Bool{
+gate_active and mount_err.starts_with("nofs:")
+}
+// ---- tests ----
+fn put_u32(mut b:List[U8],off:Int,v:U64){
+b[off]=(v&0xFF).to[U8]()
+b[off+1]=((v>>8)&0xFF).to[U8]()
+b[off+2]=((v>>16)&0xFF).to[U8]()
+b[off+3]=((v>>24)&0xFF).to[U8]()
+}
+fn put_u64(mut b:List[U8],off:Int,v:U64){
+put_u32(mut b,off,v&0xFFFFFFFF)
+put_u32(mut b,off+4,v>>32)
+}
+fn zeros(n:Int)->List[U8]{
+var b:List[U8]=[]
+var i=0
+while i<n{
+b.push(0.to[U8]())
+i+=1
+}
+b
+}
+fn put_entry(mut entries:List[U8],idx:Int,g:List[U8],first:U64,last:U64){
+var j=0
+while j<16{
+entries[idx*128+j]=g[j]
+j+=1
+}
+put_u64(mut entries,idx*128+32,first)
+put_u64(mut entries,idx*128+40,last)
+}
+fn test_pmbr()->List[U8]{
+var s=zeros(512)
+s[450]=0xEE.to[U8]()
+s[510]=0x55.to[U8]()
+s[511]=0xAA.to[U8]()
+s
+}
+/// A valid header over `entries` (4 entries x 128 bytes) for a disk of `disk` sectors.
+fn test_header(entries:List[U8],disk:U64)->List[U8]{
+var h=zeros(512)
+h[0]=0x45.to[U8]()
+h[1]=0x46.to[U8]()
+h[2]=0x49.to[U8]()
+h[3]=0x20.to[U8]()
+h[4]=0x50.to[U8]()
+h[5]=0x41.to[U8]()
+h[6]=0x52.to[U8]()
+h[7]=0x54.to[U8]()
+put_u32(mut h,12,92)
+put_u64(mut h,24,1)
+put_u64(mut h,32,disk-1)
+put_u64(mut h,72,2)
+put_u64(mut h,40,34)
+put_u64(mut h,48,disk-34)
+put_u32(mut h,80,4)
+put_u32(mut h,84,128)
+put_u32(mut h,88,crc32_range(entries,0,512,-1))
+put_u32(mut h,16,crc32_range(h,0,92,16))
+h
+}
+fn test_disk(entries:List[U8])->PartitionGate{
+gate_from_gpt(test_pmbr(),test_header(entries,81920),entries,81920).unwrap()
+}
+test"R53-C PartitionGate: the entry array location is read from the header and bounded"{
+var e=zeros(512)
+put_entry(mut e,0,casfs_type_guid(),2048,4000)
+let g=gpt_entry_geometry(test_header(e,81920)).unwrap()
+assert g.0==2 and g.1==1 and g.2==81920
+var h=test_header(e,81920)
+put_u32(mut h,80,129)
+assert gpt_entry_geometry(h).is_err()
+var h2=test_header(e,81920)
+put_u64(mut h2,72,1)
+assert gpt_entry_geometry(h2).is_err()
+assert gate_holds_fs(PartitionGate{first_lba:100,last_lba:131,active:true},32)
+assert not gate_holds_fs(PartitionGate{first_lba:100,last_lba:130,active:true},32)
+}
+test"R53-C crc32: the standard check value"{
+let s=[0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38,0x39]
+var b:List[U8]=[]
+for x in s{
+b.push(x.to[U8]())
+}
+assert crc32_range(b,0,9,-1)==0xCBF43926
+}
+test"R53-C PartitionGate: the window is the CASFS partition ONLY; the ESP, the start of the disk and everything past the end are refused"{
+var entries=zeros(512)
+put_entry(mut entries,0,esp_type_guid(),2048,69631)
+put_entry(mut entries,1,casfs_type_guid(),69632,77823)
+let gate=test_disk(entries)
+assert gate.first_lba==69632 and gate.last_lba==77823
+assert gate_allows_write(gate,69632,32)
+assert gate_allows_write(gate,77823,1)
+assert not gate_allows_write(gate,2048,1)
+assert not gate_allows_write(gate,0,1)
+assert not gate_allows_write(gate,1,1)
+assert not gate_allows_write(gate,77823,2)
+assert not gate_allows_write(gate,69631,2)
+assert not gate_allows_write(gate,69632,0)
+assert not gate_allows_write(PartitionGate{first_lba:0,last_lba:0,active:false},69632,1)
+}
+test"R53-C PartitionGate: a disk that carries another OS or any foreign partition is never approved"{
+var entries=zeros(512)
+put_entry(mut entries,0,esp_type_guid(),2048,69631)
+put_entry(mut entries,1,casfs_type_guid(),69632,77823)
+// a Windows basic-data partition (EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, mixed endian) beside it
+let ms=[0xA2,0xA0,0xD0,0xEB,0xE5,0xB9,0x33,0x44,0x87,0xC0,0x68,0xB6,0xB7,0x26,0x99,0xC7]
+var j=0
+while j<16{
+entries[2*128+j]=ms[j].to[U8]()
+j+=1
+}
+put_u64(mut entries,2*128+32,10000)
+put_u64(mut entries,2*128+40,20000)
+assert gate_from_gpt(test_pmbr(),test_header(entries,81920),entries,81920).is_err()
+// the Linux filesystem GUID that the old image builder used for the data partition is not the dedicated GUID
+var e2=zeros(512)
+put_entry(mut e2,0,esp_type_guid(),2048,69631)
+let lin=[0xAF,0x3D,0xC6,0x0F,0x83,0x84,0x72,0x47,0x8E,0x79,0x3D,0x69,0xD8,0x47,0x7D,0xE4]
+var l16:List[U8]=[]
+for x in lin{
+l16.push(x.to[U8]())
+}
+put_entry(mut e2,1,l16,69632,77823)
+assert gate_from_gpt(test_pmbr(),test_header(e2,81920),e2,81920).is_err()
+// an unpartitioned or ESP-only disk has no CASFS partition
+var e3=zeros(512)
+put_entry(mut e3,0,esp_type_guid(),2048,69631)
+assert gate_from_gpt(test_pmbr(),test_header(e3,81920),e3,81920).is_err()
+}
+test"R53-C PartitionGate: overlap, a second CASFS, range errors, a bad CRC and a legacy MBR entry are refused"{
+// CASFS overlapping the ESP
+var e1=zeros(512)
+put_entry(mut e1,0,esp_type_guid(),2048,69631)
+put_entry(mut e1,1,casfs_type_guid(),69000,77823)
+assert gate_from_gpt(test_pmbr(),test_header(e1,81920),e1,81920).is_err()
+// two CASFS partitions: not unique, not approved
+var e2=zeros(512)
+put_entry(mut e2,0,casfs_type_guid(),2048,4000)
+put_entry(mut e2,1,casfs_type_guid(),5000,6000)
+assert gate_from_gpt(test_pmbr(),test_header(e2,81920),e2,81920).is_err()
+// past the end of the disk
+var e3=zeros(512)
+put_entry(mut e3,0,casfs_type_guid(),2048,900000)
+assert gate_from_gpt(test_pmbr(),test_header(e3,81920),e3,81920).is_err()
+// one flipped bit in the entry array and one in the header
+var e4=zeros(512)
+put_entry(mut e4,0,casfs_type_guid(),2048,4000)
+let h4=test_header(e4,81920)
+e4[40]=(e4[40]^1).to[U8]()
+assert gate_from_gpt(test_pmbr(),h4,e4,81920).is_err()
+e4[40]=(e4[40]^1).to[U8]()
+assert gate_from_gpt(test_pmbr(),h4,e4,81920).is_ok()
+var h5=test_header(e4,81920)
+h5[48]=(h5[48]^1).to[U8]()
+assert gate_from_gpt(test_pmbr(),h5,e4,81920).is_err()
+// a legacy MBR partition (type 0x07) next to the protective entry
+var m=test_pmbr()
+m[446+16+4]=7.to[U8]()
+assert gate_from_gpt(m,test_header(e4,81920),e4,81920).is_err()
+// no protective MBR at all
+assert gate_from_gpt(zeros(512),test_header(e4,81920),e4,81920).is_err()
+}
+test"R53-C PartitionGate: the raw SiqodOS image is approved only with its SQDIR001 header, and only for sectors 0..31"{
+var d=zeros(512)
+assert gate_raw_siqod_image(d).is_err()
+let m=[0x53,0x51,0x44,0x49,0x52,0x30,0x30,0x31]
+var i=0
+while i<8{
+d[i]=m[i].to[U8]()
+i+=1
+}
+let g=gate_raw_siqod_image(d).unwrap()
+assert gate_allows_write(g,0,32)
+assert not gate_allows_write(g,32,1)
+assert not gate_allows_write(g,31,2)
+d[7]=0x32.to[U8]()
+assert gate_raw_siqod_image(d).is_err()
+}
+test"R53-C: a disk is formatted only when the superblock is absent AND the gate approves (never on io:, corrupt:, dead: or any other error)"{
+assert may_format("nofs: no superblock",true)
+assert not may_format("nofs: no superblock",false)
+assert not may_format("io: read failed",true)
+assert not may_format("corrupt: index CRC",true)
+assert not may_format("dead: handle after a failed commit",true)
+assert not may_format("arg: bad",true)
+assert not may_format("",true)
+}

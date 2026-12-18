@@ -250,7 +250,7 @@ def guid_bytes(s: str) -> bytes:
 DISK_GUID = guid_bytes("510d0500-0000-4000-8000-000000000001")
 ESP_TYPE  = guid_bytes("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
 ESP_GUID  = guid_bytes("510d0500-0000-4000-8000-000000000002")
-DATA_TYPE = guid_bytes("0FC63DAF-8483-4772-8E79-3D69D8477DE4")
+DATA_TYPE = b"SIQODOSCASFSPART"   # the dedicated SiqodOS CASFS type GUID (os/libs/hw_model partition_gate): 16 raw ASCII bytes, never a Linux/Windows type
 DATA_GUID = guid_bytes("510d0500-0000-4000-8000-000000000003")
 
 def make_part_entry(type_g: bytes, part_g: bytes, first_lba: int, last_lba: int, name: str) -> bytes:

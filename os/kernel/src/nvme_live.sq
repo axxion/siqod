@@ -4,6 +4,7 @@ use std.bytebuf
 use std.x86
 use mm.buddy
 use hw_model.nvme
+use hw_model.partition_gate
 use cas_fs.block_dev
 use cas_fs.cas_fs
 use pkg.pci_live
@@ -201,14 +202,24 @@ ok(out.finish())
 }
 /// P0 + P5: Probe PCI for an NVMe controller (class 01:08:02).
 /// READ-ONLY BY DEFAULT: identifies controller + namespace, validates LBA size, reads sector 0.
-/// Only runs the `cas_fs` write test if `nvme.disk_write_allowed(model, sec0, write_opt_in)` is true!
+/// Only runs the `cas_fs` write test inside the CASFS partition the `partition_gate` approves (dedicated GUID; a disk with another OS or any foreign partition is never approved; no model string).
 /// Returns `ok("")` if no NVMe controller is attached, or `ok("<MARKER_LINE>")` on success.
-pub fn probe_and_test_nvme(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,write_opt_in:Bool)->Res[Str,Str]!ring0!unsafe{
+pub fn probe_and_test_nvme(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary)->Res[Str,Str]!ring0!unsafe{
 let found=match pci_live.find_pci_by_class(0x01,0x08,0x02){
 some(bdf)=>bdf
 none=>return ok("")
 }
+// The PCI command register is put back on EVERY path: a probe never leaves bus mastering switched on
+let saved_cmd=pci_live.pci_cmd_save(found.0,found.1,found.2)
 pci_live.pci_enable_mmio_bm(found.0,found.1,found.2)
+let r=probe_nvme_enabled(mut pm,acpi_sum,found)
+let restored=pci_live.pci_cmd_restore(found.0,found.1,found.2,saved_cmd)
+match r{
+ok(m)=>if restored{ok("{m} bm=restored")}else{err("PCI_BM_RESTORE_FAILED")}
+err(e)=>err(e)
+}
+}
+fn probe_nvme_enabled(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,found:(U8,U8,U8))->Res[Str,Str]!ring0!unsafe{
 let bar0=pci_live.pci_read_bar(found.0,found.1,found.2,0)
 if bar0==0{
 return err("NVME_BAR0_ZERO")
@@ -296,31 +307,82 @@ cdw11:(1<<16)|1,
 cdw12:0,
 },acpi_sum)?
 ctx.next_cid=5
-// 4. Read-only sector 0 probe
+// 4. Read-only: sector 0, then the GPT (LBA 1 and its entry array) to see whether the PartitionGate approves ANY write
 let sec0=nvme_rw_sector(mut ctx,0,false,bytebuf.new().finish(),acpi_sum)?
-var sec0_list:List[U8]=[]
-var si=0
-while si<sec0.len(){
-sec0_list.push(sec0.byte_at(si).to[U8]())
-si+=1
+let sec0_list=bytes_to_list(sec0)
+let lba1_list=bytes_to_list(nvme_rw_sector(mut ctx,1,false,bytebuf.new().finish(),acpi_sum)?)
+var gate=partition_gate.PartitionGate{first_lba:0,last_lba:0,active:false}
+var gate_ok=false
+match partition_gate.gpt_entry_geometry(lba1_list){
+ok(geo)=>{
+if geo.2<=nsze{
+var entries:List[U8]=[]
+var k=0
+var read_ok=true
+while k<geo.1 and read_ok{
+match nvme_rw_sector(mut ctx,geo.0+k.to[U64](),false,bytebuf.new().finish(),acpi_sum){
+ok(sec)=>{
+for b in bytes_to_list(sec){
+entries.push(b)
 }
-if not nvme.disk_write_allowed(model,sec0_list,write_opt_in){
+}
+err(_)=>read_ok=false
+}
+k+=1
+}
+if read_ok{
+match partition_gate.gate_from_gpt(sec0_list,lba1_list,entries,geo.2){
+ok(g)=>{
+if partition_gate.gate_holds_fs(g,32){
+gate=g
+gate_ok=true
+}
+}
+err(_)=>{}
+}
+}
+}
+}
+err(_)=>{}
+}
+if not gate_ok{
 shutdown_nvme(bar0,acpi_sum)
-return ok("NVME_RO_PROBE_OK model={model} nsze={nsze} lba={lba_bytes}")
+return ok("NVME_RO_PROBE_OK model={model} nsze={nsze} lba={lba_bytes} gate=none")
 }
-// 5. Allowed destructive test (blank QEMU NVMe or explicit \SQDIR001\WRITE.OK)
+// The window is a CASFS partition; its file-system sectors must still be blank: a probe never overwrites existing data
+var blank=true
+var bs=0
+while bs<32{
+let sec=bytes_to_list(nvme_rw_sector(mut ctx,gate.first_lba+bs.to[U64](),false,bytebuf.new().finish(),acpi_sum)?)
+for b in sec{
+if b!=0{
+blank=false
+}
+}
+bs+=1
+}
+if not blank{
+shutdown_nvme(bar0,acpi_sum)
+return ok("NVME_RO_PROBE_OK model={model} nsze={nsze} lba={lba_bytes} gate=casfs nonblank")
+}
+// 5. Write test, ONLY inside the approved CASFS window (every sector is checked against it again)
 var mem=block_dev.new_mem_dev(32)?
 var fs=cas_fs.format(mut mem)?
 let _=cas_fs.put_file(mut mem,mut fs,"/etc/nvme","nvme-live-ok".to_bytes())?
 var s=0
 while s<32{
-let _=nvme_rw_sector(mut ctx,s.to[U64](),true,mem.blocks[s],acpi_sum)?
+let lba=gate.first_lba+s.to[U64]()
+if not partition_gate.gate_allows_write(gate,lba,1){
+shutdown_nvme(bar0,acpi_sum)
+return err("NVME_GATE_REFUSED_WRITE")
+}
+let _=nvme_rw_sector(mut ctx,lba,true,mem.blocks[s],acpi_sum)?
 s+=1
 }
 var cold=block_dev.new_mem_dev(32)?
 s=0
 while s<32{
-cold.blocks[s]=nvme_rw_sector(mut ctx,s.to[U64](),false,bytebuf.new().finish(),acpi_sum)?
+cold.blocks[s]=nvme_rw_sector(mut ctx,gate.first_lba+s.to[U64](),false,bytebuf.new().finish(),acpi_sum)?
 s+=1
 }
 shutdown_nvme(bar0,acpi_sum)
@@ -330,4 +392,13 @@ if got!="nvme-live-ok".to_bytes(){
 return err("NVMe live cas_fs readback mismatch")
 }
 ok("NVME_CASFS_OK model={model} nsze={nsze} lba={lba_bytes}")
+}
+fn bytes_to_list(b:Bytes)->List[U8]{
+var out:List[U8]=[]
+var i=0
+while i<b.len(){
+out.push(b.byte_at(i).to[U8]())
+i+=1
+}
+out
 }

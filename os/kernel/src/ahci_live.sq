@@ -4,6 +4,7 @@ use std.bytebuf
 use std.x86
 use mm.buddy
 use hw_model.ahci
+use hw_model.partition_gate
 use cas_fs.block_dev
 use cas_fs.cas_fs
 use pkg.pci_live
@@ -145,12 +146,76 @@ ok(out.finish())
 }
 /// P0 + P5: Probe all PCI AHCI controllers (01:06:01). READ-ONLY by default:
 /// runs BOHC handoff, ATA IDENTIFY, and sector 0 read; only runs `cas_fs` write test on
-/// blank `"QEMU HARDDISK"` or explicit `\SQDIR001\WRITE.OK`.
-pub fn probe_and_test_ahci(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,write_opt_in:Bool)->Res[Str,Str]!ring0!unsafe{
+/// a blank CASFS partition the `partition_gate` approves (dedicated GUID, nothing else on the disk but the ESP).
+pub fn probe_and_test_ahci(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary)->Res[Str,Str]!ring0!unsafe{
 let ctrls=pci_live.find_all_pci_by_class(0x01,0x06,0x01)
 if ctrls.len()==0{
 return ok("")
 }
+// The PCI command register of every controller is put back on EVERY path: a probe never leaves bus mastering switched on
+var saved:List[U32]=[]
+for c in ctrls{
+saved.push(pci_live.pci_cmd_save(c.0,c.1,c.2))
+}
+let r=probe_ahci_ctrls(mut pm,acpi_sum,ctrls)
+var ci=0
+var all_restored=true
+while ci<ctrls.len(){
+if not pci_live.pci_cmd_restore(ctrls[ci].0,ctrls[ci].1,ctrls[ci].2,saved[ci]){
+all_restored=false
+}
+ci+=1
+}
+match r{
+ok(m)=>if m==""{ok(m)}else if all_restored{ok("{m} bm=restored")}else{err("PCI_BM_RESTORE_FAILED")}
+err(e)=>err(e)
+}
+}
+/// The GPT of the disk on `ctx` judged by the `partition_gate`: `some(window)` only when a CASFS partition is approved.
+fn ahci_gate_for_port(ctx:AhciCtx,sec0_list:List[U8],acpi_sum:acpi_live.AcpiSummary)->Opt[partition_gate.PartitionGate]!ring0!unsafe{
+let lba1_b=match ahci_exec_cmd(ctx,ahci.ATA_CMD_READ_DMA_EXT,1,false,bytebuf.new().finish(),acpi_sum){
+ok(b)=>b
+err(_)=>return none
+}
+let lba1=bytes_to_list(lba1_b)
+let geo=match partition_gate.gpt_entry_geometry(lba1){
+ok(g)=>g
+err(_)=>return none
+}
+var entries:List[U8]=[]
+var k=0
+while k<geo.1{
+match ahci_exec_cmd(ctx,ahci.ATA_CMD_READ_DMA_EXT,geo.0+k.to[U64](),false,bytebuf.new().finish(),acpi_sum){
+ok(sec)=>{
+for b in bytes_to_list(sec){
+entries.push(b)
+}
+}
+err(_)=>return none
+}
+k+=1
+}
+match partition_gate.gate_from_gpt(sec0_list,lba1,entries,geo.2){
+ok(g)=>{
+if partition_gate.gate_holds_fs(g,32){
+some(g)
+}else{
+none
+}
+}
+err(_)=>none
+}
+}
+fn bytes_to_list(b:Bytes)->List[U8]{
+var out:List[U8]=[]
+var i=0
+while i<b.len(){
+out.push(b.byte_at(i).to[U8]())
+i+=1
+}
+out
+}
+fn probe_ahci_ctrls(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,ctrls:List[(U8,U8,U8)])->Res[Str,Str]!ring0!unsafe{
 let dma_base=buddy.alloc(mut pm,2)?
 var ro_marker=""
 for found in ctrls{
@@ -218,27 +283,61 @@ while si<sec0.len(){
 sec0_list.push(sec0.byte_at(si).to[U8]())
 si+=1
 }
-if not ahci.ahci_disk_write_allowed(model,sec0_list,write_opt_in){
+let gate=match ahci_gate_for_port(ctx,sec0_list,acpi_sum){
+some(g)=>g
+none=>{
 stop_port_timed(pbase,acpi_sum)
 if ro_marker==""{
-ro_marker="AHCI_RO_PROBE_OK model={model}"
+ro_marker="AHCI_RO_PROBE_OK model={model} gate=none"
 }
 p+=1
 continue
 }
-// 3. Allowed destructive test (blank QEMU HARDDISK or explicit \SQDIR001\WRITE.OK)
+}
+// The window is a CASFS partition; its file-system sectors must still be blank: a probe never overwrites existing data
+var blank=true
+var bs=0
+while bs<32{
+let bsec=match ahci_exec_cmd(ctx,ahci.ATA_CMD_READ_DMA_EXT,gate.first_lba+bs.to[U64](),false,bytebuf.new().finish(),acpi_sum){
+ok(b)=>b
+err(_)=>{
+blank=false
+bytebuf.new().finish()
+}
+}
+for b in bytes_to_list(bsec){
+if b!=0{
+blank=false
+}
+}
+bs+=1
+}
+if not blank{
+stop_port_timed(pbase,acpi_sum)
+if ro_marker==""{
+ro_marker="AHCI_RO_PROBE_OK model={model} gate=casfs nonblank"
+}
+p+=1
+continue
+}
+// 3. Write test, ONLY inside the approved CASFS window (every sector is checked against it again)
 var mem=block_dev.new_mem_dev(32)?
 var fs=cas_fs.format(mut mem)?
 let _=cas_fs.put_file(mut mem,mut fs,"/etc/ahci","ahci-live-ok".to_bytes())?
 var s=0
 while s<32{
-let _=ahci_exec_cmd(ctx,ahci.ATA_CMD_WRITE_DMA_EXT,s.to[U64](),true,mem.blocks[s],acpi_sum)?
+let lba=gate.first_lba+s.to[U64]()
+if not partition_gate.gate_allows_write(gate,lba,1){
+stop_port_timed(pbase,acpi_sum)
+return err("AHCI_GATE_REFUSED_WRITE")
+}
+let _=ahci_exec_cmd(ctx,ahci.ATA_CMD_WRITE_DMA_EXT,lba,true,mem.blocks[s],acpi_sum)?
 s+=1
 }
 var cold=block_dev.new_mem_dev(32)?
 s=0
 while s<32{
-cold.blocks[s]=ahci_exec_cmd(ctx,ahci.ATA_CMD_READ_DMA_EXT,s.to[U64](),false,bytebuf.new().finish(),acpi_sum)?
+cold.blocks[s]=ahci_exec_cmd(ctx,ahci.ATA_CMD_READ_DMA_EXT,gate.first_lba+s.to[U64](),false,bytebuf.new().finish(),acpi_sum)?
 s+=1
 }
 stop_port_timed(pbase,acpi_sum)

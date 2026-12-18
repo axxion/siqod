@@ -2,7 +2,7 @@
 
 > **DUR / STOP — SAFETY NOTICE (READ FIRST):**
 > - Do **not** write `siqodos.img` to any internal/system disk. Always verify the target USB stick's size and model before writing.
-> - **Disk Safety Status (P0 Complete):** Starting with Phase 13, SiqodOS NVMe, AHCI, and xHCI probes are **strictly READ-ONLY by default** on physical hardware (`NVME_RO_PROBE_OK`, `AHCI_RO_PROBE_OK`, `XHCI_RO_PROBE_OK`). Destructive `cas_fs` write tests run **only** on blank QEMU devices (`QEMU` / `QEMU HARDDISK` without a `0x55 0xAA` MBR/GPT signature) or when `\SQDIR001\WRITE.OK` is explicitly placed on the ESP.
+> - **Disk Safety Status (P0 Complete):** Starting with Phase 13, SiqodOS NVMe, AHCI, and xHCI probes are **strictly READ-ONLY by default** on physical hardware (`NVME_RO_PROBE_OK`, `AHCI_RO_PROBE_OK`, `XHCI_RO_PROBE_OK`). A disk is written (and a `cas_fs` formatted) **only** inside a GPT partition of the dedicated SiqodOS CASFS type GUID (`SIQODOSCASFSPART`) on a disk that carries nothing but that partition and the ESP (the `PartitionGate`, `os/libs/hw_model/src/partition_gate.sq`); a disk with any other partition (another OS, data, an unknown type) is never approved, a model string or a marker file on the ESP approves nothing, and a probe never leaves PCI bus mastering switched on. There is no write opt-in file any more (`\SQDIR001\WRITE.OK` was retired).
 > - Even with P0 read-only guards active, **first-contact tests should still be run on a spare PC or with important internal disks unplugged/disabled in BIOS/UEFI** until you confirm `NVME_RO_PROBE_OK` / `AHCI_RO_PROBE_OK` on screen.
 
 Run these steps **only after** `bash os/tools/phase13_test.sh` passes under QEMU+OVMF.
@@ -13,7 +13,7 @@ Run these steps **only after** `bash os/tools/phase13_test.sh` passes under QEMU
 
 ### 1. Safety Block First
 - Confirm the test PC holds **no irreplaceable data** (or unplug/disable internal NVMe/SATA drives in UEFI setup for the very first boot).
-- Verify the build you flashed is Phase 13+ (read-only probes by default; never place `\SQDIR001\WRITE.OK` on the ESP when any disk with real data is attached).
+- Verify the build you flashed is Phase 13+ (read-only probes by default; writes only inside the dedicated CASFS partition of a disk that holds nothing else but the ESP).
 
 ### 2. Pre-Flight UEFI Setup (Before Writing the USB Stick)
 - Enter UEFI/BIOS setup and verify:
@@ -60,7 +60,7 @@ Read the fixed top-right **Stage Banner** and any red/amber `[ERR]` / `[WARN]` l
 2. **Boot B (Keyboard Check):** At `SHELL_READY`, test typing `echo merhaba` and `ls` on the internal/PS/2 or USB keyboard; record which keyboard responds.
 3. **Boot C (Opt-In Probes — Only After A & B Are Recorded):**
    - Add empty file `\SQDIR001\XHCI.ON` to test live xHCI USBLEGSUP handoff + scratchpads + Enable Slot.
-   - **Never** add `\SQDIR001\WRITE.OK` while any disk containing real data is connected.
+   - There is no write opt-in file: a disk with real data on it is never approved by the `PartitionGate`.
 
 ### 7. Hardware Result Matrix (Record One Row Per Machine in `os/HARDWARE_LIST.md`)
 Fill in every field from the screen photos and inventory:

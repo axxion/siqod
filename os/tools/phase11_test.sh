@@ -121,8 +121,9 @@ cp "$TMP/sec_bad.elf" "$TMP/esp_sqdir/SQDIR001/sec_bad.elf"
 cp "$TMP/hello_user.elf" "$TMP/esp_sqdir/SQDIR001/hello.elf"
 
 cp "$OVMF_VARS" "$TMP/ovmf_vars.fd"
-truncate -s 4M "$TMP/nvme.img"
-truncate -s 4M "$TMP/ahci.img"
+# The write tests of NVMe and AHCI run only inside a dedicated CASFS GPT partition (R53-C PartitionGate): a blank disk is no longer written
+bash "$REPO_ROOT/os/tools/mkgpt.sh" "$TMP/nvme.img" 4 casfs || exit 11
+bash "$REPO_ROOT/os/tools/mkgpt.sh" "$TMP/ahci.img" 4 casfs || exit 11
 
 exec 9>"$LOCK_FILE"
 flock -w "$LOCK_WAIT" 9 || { echo "ERR: flock timeout on $LOCK_FILE" >&2; exit 13; }
@@ -354,6 +355,12 @@ cat "$TMP/p4.log"
 check_line "$TMP/p4.log" "NVME_CASFS_OK" 26
 check_line "$TMP/p4.log" "AHCI_CASFS_OK" 26
 check_line "$TMP/p4.log" "XHCI_READY_OK" 26
+# every probe puts the PCI command register (bus mastering) back: the marker says it read the register again and it matched
+check_line "$TMP/p4.log" "NVME_CASFS_OK" 26
+if ! grep -F "NVME_CASFS_OK" "$TMP/p4.log" | grep -Fq "bm=restored" || ! grep -F "AHCI_CASFS_OK" "$TMP/p4.log" | grep -Fq "bm=restored" || ! grep -F "XHCI_READY_OK" "$TMP/p4.log" | grep -Fq "bm=restored"; then
+  echo "FAIL (exit 26): a probe left bus mastering switched on (no bm=restored)" >&2
+  exit 26
+fi
 check_line "$TMP/p4.log" "SHELL_READY" 26
 if [ "$RC4" -ne 0 ]; then
   echo "FAIL (exit 26): Profile 4 expected clean monitor quit (0), got $RC4" >&2
