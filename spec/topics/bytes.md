@@ -39,3 +39,50 @@ print(out.i64_be(2).unwrap_or(-1))
 - The same holds for what is built from a count in the library, said before any loop or work: `xs * n` (`List.times`: an empty list or `n <= 0` is `[]` at once), a `bigint.Big` of 2^40 bits or more (`shl`, `pow`, `*`), and a `decimal.Dec` of a scale of 2^40 or more (`pi`, `e`, `round`, `div`, `sqrt`, `from_int`, `pow`, `*`, `rational` `to_decimal`). A count below the limit that asks for more than the machine has ends as any large request does.
 - Below 2^40 the machine decides, with the same text: the native allocator refuses a block over 2^47 bytes, the system refuses what it cannot give, a wasm module has a 32-bit memory (from 2^28 elements). The interpreter makes lists lazily: a program must not depend on where a request below the limit stops.
 - `Buf.new(n)` with a negative `n` is `bad buffer length`; `with_capacity` of a negative `n` is 0. `Ptr.alloc(n)` (`!unsafe`) is `out of memory` when its bytes pass 2^47. A size computed in the language (`w * h * 4`) that does not fit in `Int` is `integer overflow`, as every product; a constructor of pictures and planes keeps that as its precondition, a function that returns a `Res` (`png.encode`, `plane.from_bytes`) answers `err`, and `pad_left`, `zfill` and the like take any width (below the length: the text).
+
+## Memory images for chip tools (`std.memh`)
+
+`std.memh`: the memory text files of Verilog's `$readmemh` and `$readmemb` (IEEE 1364), which simulators, Verilator and FPGA tools load into a memory: a reader and a writer. A `Mem` is the width of a word in bits and the words in file order, each with its address (`Word{addr, value: Big}`; a word of any width, so a 256-bit vector word is one token). Pure Siqod, no tool needed; the golden file of the test is read by the standard's own rules.
+
+```siqod run
+let text="// image\n@0\n0001 00_ff ABCD /* c */ fffe\n@10\n1234\n"
+let m=memh.read_hex(text,16).unwrap()
+print(m.words.len())
+print(m.get(2).unwrap().hex())
+print(m.size())
+print(m.to_hex(2))
+match memh.read_hex("12 xx",8){
+ok(_)=>print("read")
+err(e)=>print(e.text())
+}
+```
+
+```output
+5
+abcd
+17
+0001 00ff
+abcd fffe
+@10
+1234
+
+line 1: the digit `x` (unknown or high impedance) is refused
+```
+
+### The format (what the reader accepts)
+
+- Words are separated by white space (also CR, tab); each token is the next word, at the next address, from address 0. `@hhhh` sets the address; it is hexadecimal in the binary form too. A later word at an address replaces the earlier one (as a simulator loads the file).
+- Comments: `//` to the end of the line, `/* ... */` (not nested; unclosed is an error). `_` inside a number is ignored. Digits of either case; leading zeros are free.
+- `read_hex(text, width)` and `read_bin(text, width)` give `Res[Mem, Err]` (`Err.line`, `Err.msg`, `e.text()`). A number of more than `width` bits, a digit of another base, a stray `/` and an address beyond 2^62 are errors with the line; a word never gets cut down (a simulator warns and cuts).
+- `x`, `z` and `?` (four-state unknown digits) are refused by default; `read_hex_x(text, width, memh.Xz.Zero)` and `read_bin_x` read them as zero bits. An address never takes them.
+
+### Writing and the shape of the words
+
+```
+Mem.new(width)  Mem.from_words(width, base, [Big])  Mem.from_ints(width, base, [Int])  m.push(addr, value)  m.get(addr)->Opt[Big]  m.size()  m.dense(fill)->List[Big]
+m.to_hex(per_line)   m.to_bin(per_line)    words of ceil(width/4) lower-case hex digits (width binary digits), per_line words a line, "@addr" where an address is not the one after the last word
+memh.pack(words, width, k, little)->List[Big]   memh.unpack(words, width, k, little)    k narrow words into one wide word
+```
+
+- The file has no notion of a line of several words: every token is one word. When a memory is wider than the data (a 32-bit memory loaded with bytes), `pack` joins `k` narrow words into one: `little` puts the first of a group in the low bits (the order of a little-endian memory), otherwise in the high bits (the order a designer writes a vector, leftmost first). `unpack` is its inverse.
+- `read` then `to_hex` then `read` gives the same image, and the text written is the same after a read (`compiler/tests/memh`, 2,000 random images in both forms).

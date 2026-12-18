@@ -1,0 +1,292 @@
+// memh (9.685, topic `bytes`): the memory text files of Verilog's `$readmemh` and `$readmemb` (IEEE 1364, the files that every simulator, Verilator and the FPGA tools
+// load into a memory): words of hexadecimal or binary digits separated by white space, `@address` markers (hexadecimal in both forms), `//` and
+// `/* */` comments, `_` inside a number. `read_hex` and `read_bin` give a `Mem` (the width of a word in bits and the words in file order, each with its
+// address), `Mem.to_hex` and `Mem.to_bin` write one. The words are `bigint.Big`, so a word may be of any width (a 256-bit vector word is one token).
+use std.bigint
+/// What a digit `x`, `z` or `?` (an unknown or high-impedance bit of a four-state simulator) is when reading: refused, or a zero bit.
+@derive(Eq,Show,Clone)
+pub enum Xz{
+Refuse
+Zero
+}
+/// Why a file was not read: the line (from 1) and what is wrong with it.
+@derive(Eq,Show,Clone)
+pub struct Err{
+pub line:Int
+pub msg:Str
+}
+impl memh.Err{
+/// The error as one line of text.
+pub fn text(self)->Str{
+"line {self.line}: {self.msg}"
+}
+}
+/// One word of a memory: its address and value.
+@derive(Eq,Show)
+pub struct Word{
+pub addr:Int
+pub value:bigint.Big
+}
+/// A memory image: the width of a word in bits (1 up) and the words in the order of the file; a later word at the same address replaces an earlier one
+/// (the way a simulator loads the file).
+@derive(Eq,Show)
+pub struct Mem{
+pub width:Int
+pub words:List[memh.Word]
+}
+impl memh.Mem{
+/// An empty image of words of `width` bits.
+pub fn new(width:Int)->memh.Mem{
+assert width>=1,"a word has at least one bit"
+memh.Mem{width:width,words:[]}
+}
+/// The words `values` at the addresses `base`, `base + 1`, and so on.
+pub fn from_words(width:Int,base:Int,values:List[bigint.Big])->memh.Mem{
+var m=memh.Mem.new(width)
+for i in 0..values.len(){
+m.push(base+i,values[i])
+}
+m
+}
+/// The same for words that are small numbers (0 up to 2^62).
+pub fn from_ints(width:Int,base:Int,values:List[Int])->memh.Mem{
+var m=memh.Mem.new(width)
+for i in 0..values.len(){
+m.push(base+i,bigint.of(values[i]))
+}
+m
+}
+/// Add the word `value` at the address `addr`: not negative, and of at most `width` bits.
+pub fn push(mut self,addr:Int,value:bigint.Big){
+assert addr>=0,"an address is not negative"
+assert not value.is_neg() and value.bits()<=self.width,"the word does not fit the width"
+self.words.push(memh.Word{addr:addr,value:value})
+}
+/// The word at `addr` (the last one written there), or `none`.
+pub fn get(self,addr:Int)->Opt[bigint.Big]{
+var i=self.words.len()
+while i>0{
+i-=1
+if self.words[i].addr==addr{
+return some(self.words[i].value)
+}
+}
+none
+}
+/// One more than the highest address written (0 for an empty image).
+pub fn size(self)->Int{
+var n=0
+for w in self.words{
+if w.addr+1>n{
+n=w.addr+1
+}
+}
+n
+}
+/// The words from the address 0 up to `size()`, an address nothing was written to is `fill` (a simulator leaves it unknown).
+pub fn dense(self,fill:bigint.Big)->List[bigint.Big]{
+var out:List[bigint.Big]=[]
+for _ in 0..self.size(){
+out.push(fill)
+}
+for w in self.words{
+out[w.addr]=w.value
+}
+out
+}
+/// The text of the image for `$readmemh`: every word in `ceil(width / 4)` lower-case hexadecimal digits, `per_line` words to a line (1 up) separated by
+/// one space, and an `@address` line (hexadecimal) before the first word and wherever an address is not the one after the word before.
+pub fn to_hex(self,per_line:Int)->Str{
+self.write(per_line,16)
+}
+/// The text of the image for `$readmemb`: every word in `width` binary digits (the `@address` lines are hexadecimal, as in the standard).
+pub fn to_bin(self,per_line:Int)->Str{
+self.write(per_line,2)
+}
+fn write(self,per_line:Int,radix:Int)->Str{
+assert per_line>=1,"a line holds at least one word"
+let digits=if radix==16{(self.width+3)/4}else{self.width}
+var out:List[Str]=[]
+var line:List[Str]=[]
+var next=0
+for w in self.words{
+if w.addr!=next{
+if line.len()>0{
+out.push(line.join(" "))
+line=[]
+}
+out.push("@{w.addr.hex()}")
+}
+line.push(w.value.radix(radix).zfill(digits))
+if line.len()==per_line{
+out.push(line.join(" "))
+line=[]
+}
+next=w.addr+1
+}
+if line.len()>0{
+out.push(line.join(" "))
+}
+if out.len()==0{
+return ""
+}
+"{out.join("\n")}\n"
+}
+}
+// the value of the digit text `s` (no underscores) in `radix`, or the error
+fn digit_value(s:Str,radix:Int)->Opt[bigint.Big]{
+bigint.parse_radix(s,radix)
+}
+// white space of a memory file
+fn is_space(b:Int)->Bool{
+b==32 or b==9 or b==10 or b==13 or b==11 or b==12
+}
+// the digits of a value token as text in `radix` (16 or 2), `x`, `z` and `?` as zero digits when allowed; the error text otherwise
+fn clean_digits(tok:Str,radix:Int,xz:memh.Xz)->Res[Str,Str]{
+var parts:List[Str]=[]
+for i in 0..tok.byte_len(){
+let b=tok.byte_at(i)
+if b==95{
+continue
+}
+let unknown=b==120 or b==88 or b==122 or b==90 or b==63
+if unknown{
+if xz==memh.Xz.Refuse{
+return err("the digit `{tok.byte_slice(i,i+1)}` (unknown or high impedance) is refused")
+}
+parts.push("0")
+continue
+}
+let ok_digit=if radix==16{(b>=48 and b<=57)or(b>=97 and b<=102)or(b>=65 and b<=70)}else{b==48 or b==49}
+if not ok_digit{
+return err("`{tok.byte_slice(i,i+1)}` is not a digit of this base")
+}
+parts.push(tok.byte_slice(i,i+1))
+}
+if parts.len()==0{
+return err("a number with no digit")
+}
+ok(Str.join_all(parts))
+}
+fn parse(text:Str,width:Int,radix:Int,xz:memh.Xz)->Res[memh.Mem,memh.Err]{
+assert width>=1,"a word has at least one bit"
+var mem=memh.Mem.new(width)
+let n=text.byte_len()
+var i=0
+var line=1
+var addr=0
+while i<n{
+let b=text.byte_at(i)
+if b==10{
+line+=1
+i+=1
+}else if memh.is_space(b){
+i+=1
+}else if b==47{
+if i+1<n and text.byte_at(i+1)==47{
+while i<n and text.byte_at(i)!=10{
+i+=1
+}
+}else if i+1<n and text.byte_at(i+1)==42{
+let first=line
+i+=2
+var closed=false
+while i<n{
+if text.byte_at(i)==42 and i+1<n and text.byte_at(i+1)==47{
+i+=2
+closed=true
+break
+}
+if text.byte_at(i)==10{
+line+=1
+}
+i+=1
+}
+if not closed{
+return err(memh.Err{line:first,msg:"a comment `/*` is not closed"})
+}
+}else{
+return err(memh.Err{line:line,msg:"a stray `/`"})
+}
+}else{
+let start=i
+while i<n and not memh.is_space(text.byte_at(i))and text.byte_at(i)!=47{
+i+=1
+}
+let tok=text.byte_slice(start,i)
+if b==64{
+// an address: hexadecimal digits, no unknown digits
+let d=match memh.clean_digits(tok.byte_slice(1,tok.byte_len()),16,memh.Xz.Refuse){
+ok(s)=>s
+err(m)=>return err(memh.Err{line:line,msg:"an address: {m}"})
+}
+let v=memh.digit_value(d,16).unwrap()
+if v.bits()>62{
+return err(memh.Err{line:line,msg:"the address is beyond 2^62"})
+}
+addr=v.to_int().unwrap()
+}else{
+let d=match memh.clean_digits(tok,radix,xz){
+ok(s)=>s
+err(m)=>return err(memh.Err{line:line,msg:m})
+}
+let v=memh.digit_value(d,radix).unwrap()
+if v.bits()>width{
+return err(memh.Err{line:line,msg:"the value has {v.bits()} bits, a word has {width}"})
+}
+mem.push(addr,v)
+addr+=1
+}
+}
+}
+ok(mem)
+}
+/// The words of a `$readmemh` file for words of `width` bits: hexadecimal numbers, `@address` markers, comments and `_` as above; an `x`, `z` or `?`
+/// digit, a digit that is none of 0 to 9, a to f, a number of more than `width` bits and an unclosed comment are errors with the line.
+pub fn read_hex(text:Str,width:Int)->Res[memh.Mem,memh.Err]{
+memh.parse(text,width,16,memh.Xz.Refuse)
+}
+/// `read_hex` with the rule for `x`, `z` and `?` given (`Xz.Zero`: a zero digit).
+pub fn read_hex_x(text:Str,width:Int,xz:memh.Xz)->Res[memh.Mem,memh.Err]{
+memh.parse(text,width,16,xz)
+}
+/// The words of a `$readmemb` file: binary numbers, the markers are still hexadecimal.
+pub fn read_bin(text:Str,width:Int)->Res[memh.Mem,memh.Err]{
+memh.parse(text,width,2,memh.Xz.Refuse)
+}
+/// `read_bin` with the rule for `x`, `z` and `?` given.
+pub fn read_bin_x(text:Str,width:Int,xz:memh.Xz)->Res[memh.Mem,memh.Err]{
+memh.parse(text,width,2,xz)
+}
+/// `k` narrow words packed into one wide word (`k` a divisor of the length of `words`, each of `width` bits): the first of a group is the least
+/// significant when `little` (little-endian, the order of a RISC-V or x86 memory read as wider words) and the most significant otherwise (the
+/// order a hardware designer writes a vector, leftmost first). The result words are `k * width` bits.
+pub fn pack(words:List[bigint.Big],width:Int,k:Int,little:Bool)->List[bigint.Big]{
+assert k>=1 and words.len()%k==0,"the number of words is a multiple of k"
+var out:List[bigint.Big]=[]
+var i=0
+while i<words.len(){
+var w=bigint.zero()
+for j in 0..k{
+let part=words[i+(if little{k-1-j}else{j})]
+w=w.shl(width).bit_or(part)
+}
+out.push(w)
+i+=k
+}
+out
+}
+/// The inverse of `pack`: every wide word of `k * width` bits as `k` narrow words in the same order.
+pub fn unpack(words:List[bigint.Big],width:Int,k:Int,little:Bool)->List[bigint.Big]{
+assert k>=1,"k is at least 1"
+let mask=bigint.one().shl(width)-bigint.one()
+var out:List[bigint.Big]=[]
+for w in words{
+assert w.bits()<=k*width,"the word is wider than k narrow words"
+for j in 0..k{
+let sh=(if little{j}else{k-1-j})*width
+out.push(w.shr(sh).bit_and(mask))
+}
+}
+out
+}
