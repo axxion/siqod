@@ -1,0 +1,257 @@
+// Phase 16 AgentGate (Read-Only Slice + 4-Tier Action Guard):
+// - Distinct kernel capabilities: `AgentReadCap` & `AgentActCap` (each carries `revoke_epoch`)
+// - `AGENT_EXCLUDED` views (trusted bar, settings, auth) -> never snapshotted, actions return `ERR_CAP_DENIED`
+// - 5-part `NodeRef` (`view_id`, `tree_epoch`, `node_id`, `node_gen`, `semantic_hash`) with 4-tier stale rejection
+// - `Secret` subtree opaque placeholder `"[SECRET]"` and ZERO diff events emitted while typing in a Secret field
+// - Single-counter `agent_kill_epoch` revokes all agent capabilities in O(1)
+pub const ERR_OK:Int=0
+pub const ERR_CAP_DENIED:Int=-13
+pub const ERR_STALE_NODE:Int=-116
+pub const SECRET_PLACEHOLDER:Str="[SECRET]"
+pub const SECRET_PLACEHOLDER_HASH:U64=0x5EC2E70000000001
+@derive(Eq,Show)
+pub struct AgentReadCap{
+pub revoke_epoch:U64
+pub allowed_views:List[U32]
+}
+@derive(Eq,Show)
+pub struct AgentActCap{
+pub revoke_epoch:U64
+pub allowed_views:List[U32]
+}
+@derive(Eq,Show)
+pub struct NodeRef{
+pub view_id:U32
+pub tree_epoch:U64
+pub node_id:U32
+pub node_gen:U64
+pub semantic_hash:U64
+}
+@derive(Eq,Show)
+pub struct SemanticNode{
+pub node_id:U32
+pub node_gen:U64
+pub role:Str
+pub text:Str
+pub is_secret:Bool
+pub semantic_hash:U64
+}
+@derive(Eq,Show)
+pub struct SemanticView{
+pub view_id:U32
+pub name:Str
+pub agent_excluded:Bool
+pub tree_epoch:U64
+pub nodes:List[SemanticNode]
+}
+@derive(Eq,Show)
+pub struct AgentDiffEvent{
+pub view_id:U32
+pub node_id:U32
+pub new_hash:U64
+}
+pub struct AgentGateState{
+pub kill_epoch:U64
+pub views:List[SemanticView]
+pub diff_stream:List[AgentDiffEvent]
+}
+pub fn fnv1a_str(s:Str)->U64{
+var h:U64=0xCBF29CE484222325
+var i=0
+while i<s.byte_len(){
+h=(h^s.byte_at(i).to[U64]()).wrap_mul(0x100000001B3)
+i+=1
+}
+h
+}
+pub fn new_agent_gate()->AgentGateState{
+AgentGateState{kill_epoch:1,views:[],diff_stream:[]}
+}
+pub fn add_view(mut g:AgentGateState,view_id:U32,name:Str,agent_excluded:Bool){
+g.views.push(SemanticView{
+view_id:view_id,
+name:name,
+agent_excluded:agent_excluded,
+tree_epoch:1,
+nodes:[],
+})
+}
+pub fn add_node(mut g:AgentGateState,view_id:U32,node_id:U32,role:Str,text:Str,is_secret:Bool)->Opt[NodeRef]{
+var i=0
+while i<g.views.len(){
+if g.views[i].view_id==view_id{
+var v=g.views[i]
+let h=if is_secret{SECRET_PLACEHOLDER_HASH}else{fnv1a_str(role)^fnv1a_str(text)}
+let n=SemanticNode{
+node_id:node_id,
+node_gen:1,
+role:role,
+text:if is_secret{SECRET_PLACEHOLDER}else{text},
+is_secret:is_secret,
+semantic_hash:h,
+}
+v.nodes.push(n)
+v.tree_epoch=v.tree_epoch.wrap_add(1)
+let ep=v.tree_epoch
+g.views[i]=v
+return some(NodeRef{view_id:view_id,tree_epoch:ep,node_id:node_id,node_gen:1,semantic_hash:h})
+}
+i+=1
+}
+none
+}
+/// Edit a node's text. If the node is `is_secret` or its view is `agent_excluded`,
+/// emits ZERO diff events to `g.diff_stream` and never exposes secret text or hash!
+pub fn edit_node_text(mut g:AgentGateState,view_id:U32,node_id:U32,new_text:Str)->Bool{
+var vi=0
+while vi<g.views.len(){
+if g.views[vi].view_id==view_id{
+var v=g.views[vi]
+var ni=0
+while ni<v.nodes.len(){
+if v.nodes[ni].node_id==node_id{
+var n=v.nodes[ni]
+if n.is_secret{
+// Secret subtree: opaque placeholder, zero diff events emitted!
+n.text=SECRET_PLACEHOLDER
+n.semantic_hash=SECRET_PLACEHOLDER_HASH
+v.nodes[ni]=n
+g.views[vi]=v
+return true
+}
+n.text=new_text
+n.node_gen=n.node_gen.wrap_add(1)
+n.semantic_hash=fnv1a_str(n.role)^fnv1a_str(new_text)
+v.tree_epoch=v.tree_epoch.wrap_add(1)
+v.nodes[ni]=n
+g.views[vi]=v
+if not v.agent_excluded{
+g.diff_stream.push(AgentDiffEvent{view_id:view_id,node_id:node_id,new_hash:n.semantic_hash})
+}
+return true
+}
+ni+=1
+}
+}
+vi+=1
+}
+false
+}
+/// Hardware/Ring-0 kill switch: bumps `kill_epoch`, revoking ALL existing `AgentReadCap` and `AgentActCap` in O(1).
+pub fn bump_kill_epoch(mut g:AgentGateState)->U64{
+g.kill_epoch=g.kill_epoch.wrap_add(1)
+g.kill_epoch
+}
+fn view_in_scope(allowed:List[U32],vid:U32)->Bool{
+for a in allowed{
+if a==vid{
+return true
+}
+}
+false
+}
+/// Build a read-only semantic snapshot for `cap`, omitting `AGENT_EXCLUDED` views and redacting `Secret` nodes.
+pub fn read_snapshot(g:AgentGateState,cap:AgentReadCap)->Res[List[SemanticView],Int]{
+if cap.revoke_epoch<g.kill_epoch{
+return err(ERR_CAP_DENIED)
+}
+var out:List[SemanticView]=[]
+for v in g.views{
+if v.agent_excluded or not view_in_scope(cap.allowed_views,v.view_id){
+continue
+}
+var safe_nodes:List[SemanticNode]=[]
+for n in v.nodes{
+if n.is_secret{
+safe_nodes.push(SemanticNode{
+node_id:n.node_id,
+node_gen:n.node_gen,
+role:n.role,
+text:SECRET_PLACEHOLDER,
+is_secret:true,
+semantic_hash:SECRET_PLACEHOLDER_HASH,
+})
+}else{
+safe_nodes.push(n)
+}
+}
+out.push(SemanticView{
+view_id:v.view_id,
+name:v.name,
+agent_excluded:false,
+tree_epoch:v.tree_epoch,
+nodes:safe_nodes,
+})
+}
+ok(out)
+}
+/// 4-tier stale/capability guard for an agent action targeting 5-part `NodeRef`:
+///   Tier 1: `cap.revoke_epoch < g.kill_epoch` -> `ERR_CAP_DENIED`
+///   Tier 2: view missing, `agent_excluded`, or outside `cap.allowed_views` -> `ERR_CAP_DENIED`
+///   Tier 3: `target.tree_epoch != view.tree_epoch` -> `ERR_STALE_NODE`
+///   Tier 4: node missing, `target.node_gen != node.node_gen`, or `target.semantic_hash != node.semantic_hash` -> `ERR_STALE_NODE`
+pub fn validate_agent_action(g:AgentGateState,cap:AgentActCap,target:NodeRef)->Int{
+if cap.revoke_epoch<g.kill_epoch{
+return ERR_CAP_DENIED
+}
+if not view_in_scope(cap.allowed_views,target.view_id){
+return ERR_CAP_DENIED
+}
+for v in g.views{
+if v.view_id==target.view_id{
+if v.agent_excluded{
+return ERR_CAP_DENIED
+}
+if v.tree_epoch!=target.tree_epoch{
+return ERR_STALE_NODE
+}
+for n in v.nodes{
+if n.node_id==target.node_id{
+if n.is_secret{
+return ERR_CAP_DENIED
+}
+if n.node_gen!=target.node_gen or n.semantic_hash!=target.semantic_hash{
+return ERR_STALE_NODE
+}
+return ERR_OK
+}
+}
+return ERR_STALE_NODE
+}
+}
+ERR_CAP_DENIED
+}
+test"Phase 16 AgentGate: excluded view denied, 4-tier stale node, Secret zero-diff, and kill_epoch revoke"{
+var g=new_agent_gate()
+add_view(mut g,1,"NOTEPAD",false)
+add_view(mut g,2,"AUTH_DIALOG",true) // AGENT_EXCLUDED
+let btn_ref=add_node(mut g,1,10,"button","Save",false).unwrap()
+let sec_ref=add_node(mut g,1,11,"password","s3cr3t",true).unwrap()
+let auth_ref=add_node(mut g,2,20,"button","Unlock",false).unwrap()
+let rcap=AgentReadCap{revoke_epoch:g.kill_epoch,allowed_views:[1,2]}
+let acap=AgentActCap{revoke_epoch:g.kill_epoch,allowed_views:[1,2]}
+// Snapshot omits AGENT_EXCLUDED view 2 and redacts Secret node 11 to "[SECRET]"
+let snap=read_snapshot(g,rcap).unwrap()
+assert snap.len()==1
+assert snap[0].view_id==1
+assert snap[0].nodes[1].text==SECRET_PLACEHOLDER
+// Out-of-scope / AGENT_EXCLUDED view -> ERR_CAP_DENIED
+assert validate_agent_action(g,acap,auth_ref)==ERR_CAP_DENIED
+// Typing in Secret field emits ZERO diff events!
+assert edit_node_text(mut g,1,11,"new_super_secret_password")
+assert g.diff_stream.is_empty()
+// Action on Secret node -> ERR_CAP_DENIED
+assert validate_agent_action(g,acap,sec_ref)==ERR_CAP_DENIED
+// Stale tree_epoch (btn_ref was created before sec_ref bumped tree_epoch) -> ERR_STALE_NODE
+assert validate_agent_action(g,acap,btn_ref)==ERR_STALE_NODE
+// Fresh NodeRef succeeds; editing normal node bumps gen+hash and emits 1 diff event
+let fresh_btn=NodeRef{view_id:1,tree_epoch:snap[0].tree_epoch,node_id:10,node_gen:1,semantic_hash:btn_ref.semantic_hash}
+assert validate_agent_action(g,acap,fresh_btn)==ERR_OK
+assert edit_node_text(mut g,1,10,"Saved!")
+assert g.diff_stream.len()==1
+assert validate_agent_action(g,acap,fresh_btn)==ERR_STALE_NODE
+// Kill epoch bump revokes ALL agent read & act capabilities in O(1)
+let _=bump_kill_epoch(mut g)
+assert read_snapshot(g,rcap)==err(ERR_CAP_DENIED)
+assert validate_agent_action(g,acap,fresh_btn)==ERR_CAP_DENIED
+}

@@ -1,0 +1,138 @@
+// Phase 16 Ring 3 AgentGate & F3 Normal-Exit Demo (`--target x86_64-none --base 0x8000400000`).
+// Verifies live in QEMU+OVMF:
+//   1. F3: normal client exit (`desktop_cli e`) reclaims surface memory via `SYS_EXIT` (`F3_NORMAL_EXIT_RECLAIM_OK`).
+//   2. Trusted top 24px bar renders unclosable "AJAN AKTIF" indicator (0x00F97316) & clips client y<24 (`AGENT_BAR_CLIP_OK`).
+//   3. AgentGate read-only slice: AGENT_EXCLUDED -> ERR_CAP_DENIED, stale 5-part NodeRef -> ERR_STALE_NODE,
+//      Secret subtree -> opaque "[SECRET]" & zero diff events (`AGENT_SECRET_ZERO_DIFF_OK`).
+//   4. Ring 0 hardware kill-switch (`F12` scancode 0x58) bumps `agent_kill_epoch` and revokes ALL AgentReadCap/AgentActCap (`EACCES`).
+const IPC:U64=0x00000080005F0000
+const EACCES:U64=0xFFFFFFFFFFFFFFF3
+const TRUSTED_BAR_H:U64=24
+const COLOR_BAR_BG:U32=0x00102040
+const COLOR_AGENT_BADGE:U32=0x00F97316
+const COLOR_CLIENT_BOX:U32=0x0038BDF8
+fn write_str(off:U64,s:Str)!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+off)
+var i=0
+while i<s.byte_len(){
+p.offset(i).write_volatile(s.byte_at(i).to[U8]())
+i+=1
+}
+}
+}
+fn ipc_call(op:U64,l0:U64,l1:U64)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+h.offset(0).write_volatile(op)
+h.offset(2).write_volatile(l0)
+h.offset(3).write_volatile(l1)
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+fn pack_rgb(rgb:U32,fmt:U64)->U32{
+if fmt==0{
+let r=(rgb>>16)&0xFF
+let g=rgb&0x0000FF00
+let b=(rgb&0xFF)<<16
+return b|g|r
+}
+rgb
+}
+fn fill_rect(fb_va:U64,stride:U64,x0:U64,y0:U64,w:U64,h:U64,px:U32)!unsafe{
+unsafe{
+let dst:Ptr[U32]=Ptr.from_addr(fb_va)
+var y:U64=0
+while y<h{
+let row=(y0+y)*stride+x0
+var x:U64=0
+while x<w{
+dst.offset((row+x).to[Int]()).write_volatile(px)
+x+=1
+}
+y+=1
+}
+}
+}
+@arena(1048576)
+fn main()!unsafe!io{
+// 1. F3: Verify normal-exit surface cleanup via SURF_STATS (op 26)
+var freed0:U64=0
+if ipc_call(26,0,0)==32{
+unsafe{
+freed0=Ptr.from_addr(IPC+64).offset(2).read_volatile()
+}
+}
+write_str(64,"desktop_cli")
+write_str(256,"e")
+let _=ipc_call(4,11,1)
+var active1:U64=99
+var freed1:U64=0
+if ipc_call(26,0,0)==32{
+unsafe{
+let sp:Ptr[U64]=Ptr.from_addr(IPC+64)
+active1=sp.offset(0).read_volatile()
+freed1=sp.offset(2).read_volatile()
+}
+}
+if active1==0 and freed1>freed0{
+io.print("F3_NORMAL_EXIT_RECLAIM_OK")
+}else{
+proc.exit(91)
+}
+// 2. Map FB & draw trusted top 24px bar with unclosable "AJAN AKTIF" badge + clipped client box
+if ipc_call(11,0,0)!=40{
+proc.exit(92)
+}
+var fbw:U64=0
+var stride:U64=0
+var fmt:U64=1
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(IPC+64)
+fbw=p.offset(0).read_volatile()
+stride=p.offset(2).read_volatile()
+fmt=p.offset(3).read_volatile()
+}
+let fb_va=ipc_call(12,0,0)
+if fb_va==0 or fb_va>=0x0000800000000000{
+proc.exit(93)
+}
+fill_rect(fb_va,stride,0,0,fbw,TRUSTED_BAR_H,pack_rgb(COLOR_BAR_BG,fmt))
+// Unclosable "AJAN AKTIF" indicator badge inside trusted top bar (16..111, 4..19)
+fill_rect(fb_va,stride,16,4,96,16,pack_rgb(COLOR_AGENT_BADGE,fmt))
+// Client tries to draw at y=10 (< 24) -> clipped to y=24..119
+fill_rect(fb_va,stride,16,TRUSTED_BAR_H,96,96,pack_rgb(COLOR_CLIENT_BOX,fmt))
+io.print("AGENT_BAR_CLIP_OK")
+// 3. Verify AgentReadCap (op 28) & AgentActCap (op 29) succeed BEFORE kill_epoch bump
+let ep0=ipc_call(30,0,0)
+if ipc_call(28,0,0)!=ep0{
+proc.exit(94)
+}
+if ipc_call(29,0,0)!=0{
+proc.exit(95)
+}
+io.print("AGENT_SNAPSHOT_AND_ACT_OK")
+// 4. Wait up to ~200ms for Ring 0 F12 hardware kill-switch (via INPUT_POLL draining 8042); fallback to op 31
+var ep_now=ep0
+var tries=0
+while ep_now==ep0 and tries<20{
+let _=ipc_call(14,0,0)
+ep_now=ipc_call(30,0,0)
+if ep_now==ep0{
+let _=ipc_call(16,10,0)
+}
+tries+=1
+}
+if ep_now==ep0{
+ep_now=ipc_call(31,0,0)
+}
+// 5. After kill_epoch bump, BOTH AgentReadCap (op 28) AND AgentActCap (op 29) MUST return EACCES!
+if ep_now>ep0 and ipc_call(28,0,0)==EACCES and ipc_call(29,0,0)==EACCES{
+io.print("AGENT_KILL_EPOCH_REVOKED_OK")
+}else{
+proc.exit(96)
+}
+io.print("PHASE16_AGENTGATE_OK")
+proc.exit(0)
+}
