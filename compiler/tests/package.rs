@@ -1483,3 +1483,80 @@ fn a_pub_pkg_method_of_a_pub_trait_is_private_to_its_package() {
         let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
     }
 }
+
+/// 9.725 (F-007 of an outside fuzz campaign): a `pub` function (or a public field, a variant, a trait method, a method of a `pub` type) whose
+/// signature names a type the other packages cannot name (`pub(pkg)`; private to its module in a dependency) is E0537 at the definition.
+#[test]
+fn a_public_signature_may_not_name_a_type_that_stays_in_its_package() {
+    let deps = "greet = { path = \"../libs/greet\", version = \"1.4\" }";
+    let app = "use greet\nfn main() {\n}\n";
+    let hidden = "pub(pkg) struct P {\n    pub n: Int\n}\n\npub struct S {\n    pub k: Int\n}\n";
+    // (the rest of the library, what it must say)
+    let bad = [
+        "pub fn mk() -> P {\n    P { n: 1 }\n}\n",
+        "pub fn take(p: P) -> Int {\n    p.n\n}\n",
+        "pub fn opt() -> Opt[P] {\n    none\n}\n",
+        "pub fn all() -> List[P] {\n    []\n}\n",
+        "pub fn pair() -> (Int, P) {\n    (1, P { n: 1 })\n}\n",
+        "pub fn res() -> Res[Int, P] {\n    ok(1)\n}\n",
+        "pub fn fnv() -> |Int| -> P {\n    |x| P { n: x }\n}\n",
+        "pub fn arg(f: |P| -> Int) -> Int {\n    f(P { n: 1 })\n}\n",
+        "pub struct H {\n    pub p: P\n}\n",
+        "pub enum E {\n    A(P)\n    B(Int)\n}\n",
+        "pub enum E2 {\n    A { p: P }\n}\n",
+        "pub trait T {\n    fn m(self) -> P\n}\n",
+        "impl S {\n    pub fn m(self) -> P {\n        P { n: self.k }\n    }\n}\n",
+        "type A = P\n\npub fn viaalias() -> A {\n    P { n: 1 }\n}\n",
+        "type B = Opt[P]\n\npub fn viaalias2() -> B {\n    none\n}\n",
+    ];
+    for lib in bad {
+        let lib_text = format!("{hidden}\n{lib}");
+        let pkg = with_dep("pubpkg-leak", deps, app, &lib_text, "");
+        let out = siq(&pkg, &["check"]);
+        let err = text(&out.stderr);
+        assert!(!out.status.success() && err.contains("E0537") && err.contains("`pub(pkg)`"), "{lib}: {err}");
+        assert!(err.contains("greet/src/lib.sq:"), "{lib}: {err}");
+        // The package itself says so, before anyone depends on it.
+        let own = siq(&pkg.parent().unwrap().join("libs/greet"), &["check"]);
+        assert!(!own.status.success() && text(&own.stderr).contains("E0537"), "{lib}: {}", text(&own.stderr));
+        let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+    }
+    // What a package may do: show the type on purpose under a name, keep it behind `pub(pkg)`, or keep the field private.
+    let good = [
+        "pub type Shown = P\n\npub fn mk() -> Shown {\n    P { n: 1 }\n}\n",
+        "pub type ShownList = List[P]\n\npub fn all() -> ShownList {\n    []\n}\n",
+        "pub(pkg) fn mk() -> P {\n    P { n: 1 }\n}\n",
+        "fn mk() -> P {\n    P { n: 1 }\n}\n",
+        "pub struct H {\n    priv p: P\n}\n\npub fn h() -> Int {\n    let x = H { p: P { n: 1 } }\n    x.p.n\n}\n",
+        "impl P {\n    pub fn again(self) -> P {\n        self\n    }\n}\n",
+        "pub trait T {\n    pub(pkg) fn m(self) -> P\n}\n",
+        "pub fn size(p: Int) -> Int {\n    let q = P { n: p }\n    q.n\n}\n",
+    ];
+    for lib in good {
+        let lib_text = format!("{hidden}\n{lib}");
+        let pkg = with_dep("pubpkg-ok", deps, app, &lib_text, "");
+        let out = siq(&pkg, &["check"]);
+        assert!(out.status.success(), "{lib}: {}", text(&out.stderr));
+        let own = siq(&pkg.parent().unwrap().join("libs/greet"), &["check"]);
+        assert!(own.status.success(), "{lib}: {}", text(&own.stderr));
+        let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+    }
+    // A type private to its module is the same hole across packages: refused when the package is a dependency (nothing depends on a root
+    // program, whose `pub` functions and private types are its own business).
+    let private = "struct P {\n    pub n: Int\n}\n\npub fn mk() -> P {\n    P { n: 1 }\n}\n";
+    let pkg = with_dep("private-leak", deps, app, private, "");
+    let out = siq(&pkg, &["check"]);
+    assert!(!out.status.success() && text(&out.stderr).contains("E0537") && text(&out.stderr).contains("private to its module"), "{}", text(&out.stderr));
+    let own = siq(&pkg.parent().unwrap().join("libs/greet"), &["check"]);
+    assert!(own.status.success(), "{}", text(&own.stderr));
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+    // The fuzz fixture: the application reads a field of a value whose type it cannot name.
+    let leak = "use greet\nfn main() {\n    let s = greet.make()\n    print(\"{s.x}\")\n}\n";
+    let lib = "pub(pkg) struct S {\n    pub x: Int\n}\n\npub fn make() -> S {\n    S { x: 7 }\n}\n";
+    let pkg = with_dep("pubpkg-fixture", deps, leak, lib, "");
+    for args in [&["check"][..], &["run"][..]] {
+        let out = siq(&pkg, args);
+        assert!(!out.status.success() && text(&out.stderr).contains("E0537") && text(&out.stdout).is_empty(), "{}", text(&out.stderr));
+    }
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}

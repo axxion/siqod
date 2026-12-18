@@ -137,6 +137,13 @@ pub contain:Bool
 pub census:Bool
 // 5.12w1 (`siq build --lib`): the program is a shared library: its roots are the `@export(c)` functions, it has no `main`, and its entry is the loader's (`DllMain`).
 pub lib:Bool
+// 9.725 (private in public): while a signature, a public field or a constant of a `pub` item is lowered, a type written in it that the other packages cannot name
+// (`pub(pkg)`, or private to its module) is E0537; `watch_what` names the item for the message, `watch_seen` the places reported.
+watch:Bool
+// Whether a private type is also refused: in a dependency or the library, not in the root package (nothing depends on it).
+watch_priv:Bool
+watch_what:Str
+watch_seen:List[Int]
 }
 pub fn derivable()->List[Str]{
 ["Eq","Ord","Hash","Show","Clone","Default","Json"]
@@ -206,7 +213,7 @@ c_layout:none,
 var by_name:Map[Str,Int]=Map.new()
 by_name.insert("Opt",0)
 by_name.insert("Res",1)
-Cx{adts:[opt,res],adt_by_name:by_name,fns:Map.new(),consts:Map.new(),traits:Map.new(),impls:[],derives:Map.new(),adt_consts:Map.new(),aliases:Map.new(),findings:[],naked_spans:[],naked_ok:[],prelude_findings:[],items:[],dyn_refs:[],dyn_args:Map.new(),prelude_impls:0,cur:none,flat_lists:false,unchecked:0,layout_code:0,layout_stack:0,layout_heap:0,layout_fn:"",layout_hdr:0,contain:false,census:false,lib:false}
+Cx{adts:[opt,res],adt_by_name:by_name,fns:Map.new(),consts:Map.new(),traits:Map.new(),impls:[],derives:Map.new(),adt_consts:Map.new(),aliases:Map.new(),findings:[],naked_spans:[],naked_ok:[],prelude_findings:[],items:[],dyn_refs:[],dyn_args:Map.new(),prelude_impls:0,cur:none,flat_lists:false,unchecked:0,layout_code:0,layout_stack:0,layout_heap:0,layout_fn:"",layout_hdr:0,contain:false,census:false,lib:false,watch:false,watch_priv:false,watch_what:"",watch_seen:[]}
 }
 // ------------------------------------------------------------------ queries
 pub struct CLayout{
@@ -530,10 +537,13 @@ none=>false
 _=>false
 }
 }
-fn lower_fields(mut self,flds:List[ast.Field],env:Env)->List[types.FieldDef]{
+fn lower_fields(mut self,flds:List[ast.Field],env:Env,shown:Bool,owner:Str)->List[types.FieldDef]{
 var out:List[types.FieldDef]=[]
 for f in flds{
+self.watch=shown and f.vis!=ast.Vis.Private
+self.watch_what="the field `{f.name.name}` of `{owner}`"
 out.push(types.FieldDef{name:f.name.name,ty:self.inner(f.ty,env),public:f.vis!=ast.Vis.Private})
+self.watch=false
 }
 out
 }
@@ -543,6 +553,7 @@ for idx in 0..self.items.len(){
 let item=self.items[idx]
 self.cur=item.origin
 let public=item.vis!=ast.Vis.Private
+self.watch_priv=ast.item_pkg(item)!=""
 match item.kind{
 Struct(_)=>self.derive_attrs(item)
 Enum(_)=>self.derive_attrs(item)
@@ -551,7 +562,7 @@ _=>{}
 match item.kind{
 Struct(s)=>{
 let env=env_for(s.generics)
-let fields=self.lower_fields(s.fields,env)
+let fields=self.lower_fields(s.fields,env,item.vis==ast.Vis.Pub,s.name.name)
 let id=self.adt_by_name.get(s.name.name).unwrap_or(0)
 let c=c_layout_attr(item)
 if c.is_some(){
@@ -570,11 +581,14 @@ match v.kind{
 Unit=>{}
 Tuple(tys)=>{
 for t in tys{
+self.watch=item.vis==ast.Vis.Pub
+self.watch_what="the enum `{e.name.name}`"
 fields.push(types.FieldDef{name:"",ty:self.inner(t,env),public:true})
+self.watch=false
 }
 }
 Struct(sf)=>{
-fields=self.lower_fields(sf,env)
+fields=self.lower_fields(sf,env,item.vis==ast.Vis.Pub,e.name.name)
 named=true
 }
 }
@@ -598,7 +612,10 @@ var methods:List[TraitMethod]=[]
 for it in t.items{
 match it.kind{
 Fn(f)=>{
+self.watch=item.vis==ast.Vis.Pub and it.vis!=ast.Vis.PubPkg
+self.watch_what="the method `{f.name.name}` of the trait `{t.name.name}`"
 let sig=self.fn_sig(f,env,true,false)
+self.watch=false
 methods.push(TraitMethod{sig:sig,has_default:f.body.is_some()})
 }
 _=>{}
@@ -616,7 +633,10 @@ TypeAlias(a)=>{
 let _t=self.alias_ty(a.name.name,a.name.span)
 }
 Fn(f)=>{
+self.watch=item.vis==ast.Vis.Pub
+self.watch_what="`{f.name.name}`"
 let sig=self.fn_sig(f,Env{generics:[],consts:[],effect_params:[],self_ty:none},public,false)
+self.watch=false
 let _prev=self.fns.insert(f.name.name,sig)
 }
 Extern(ext)=>{
@@ -645,7 +665,12 @@ _=>{}
 Const(c)=>{
 var ty:Opt[types.Ty]=none
 match c.ty{
-some(t)=>ty=some(self.lower(t,Env{generics:[],consts:[],effect_params:[],self_ty:none}))
+some(t)=>{
+self.watch=item.vis==ast.Vis.Pub
+self.watch_what="the constant `{c.name.name}`"
+ty=some(self.lower(t,Env{generics:[],consts:[],effect_params:[],self_ty:none}))
+self.watch=false
+}
 none=>{}
 }
 let _prev=self.consts.insert(c.name.name,ty)
@@ -747,7 +772,13 @@ none=>{}
 var methods:List[FnSig]=[]
 for it in im.items{
 match it.kind{
-Fn(f)=>methods.push(self.fn_sig(f,env,it.vis!=ast.Vis.Private or trait_.is_some(),false))
+Fn(f)=>{
+// A `pub` method of an `impl` without a trait, of a type that is itself `pub`: what its signature names is shown with it (9.725).
+self.watch=it.vis==ast.Vis.Pub and trait_.is_none()and self.target_is_pub(target)
+self.watch_what="the method `{f.name.name}`"
+methods.push(self.fn_sig(f,env,it.vis!=ast.Vis.Private or trait_.is_some(),false))
+self.watch=false
+}
 _=>{}
 }
 }
@@ -851,6 +882,65 @@ none
 }
 }
 }
+// E0537 (9.725): the adt `id`, named in the signature of a `pub` item, is not visible to the packages that see the item.
+// Whether `t` is a type that every package that sees the `impl` can name: not a user type that is `pub(pkg)` or private.
+fn target_is_pub(self,t:types.Ty)->Bool{
+match t{
+TAdt(id,_)=>{
+match self.adts[id].item{
+some(i)=>self.items[i].vis==ast.Vis.Pub
+none=>true
+}
+}
+_=>true
+}
+}
+fn leak_check(mut self,id:Int,span:ast.Span){
+let item=match self.adts[id].item{
+some(i)=>i
+none=>return
+}
+let vis=self.items[item].vis
+if vis==ast.Vis.Pub or(vis==ast.Vis.Private and not self.watch_priv)or self.watch_seen.contains(span.lo){
+return
+}
+self.watch_seen.push(span.lo)
+let name=self.adts[id].name
+let shown=resolver.plain_name(name)
+let how=if vis==ast.Vis.PubPkg{"`pub(pkg)`: private to its package"}else{"private to its module"}
+var d=diag.error("E0537",span.lo,span.hi,"`{shown}` is {how}, but {self.watch_what} is `pub`: the type would reach other packages without a name")
+d.note("a value of `{shown}` would be handed to code that cannot name it and still reads its fields and calls its methods")
+d.note("make `{shown}` `pub`, make {self.watch_what} `pub(pkg)`, or return a `pub` type (`pub type Name = {shown}` shows it on purpose)")
+self.findings.push(d)
+}
+// The same for a type that an alias that is not `pub` stands for.
+fn leak_ty(mut self,t:types.Ty,span:ast.Span){
+match t{
+TAdt(id,args)=>{
+self.leak_check(id,span)
+for a in args{
+self.leak_ty(a,span)
+}
+}
+TTuple(ts)=>{
+for a in ts{
+self.leak_ty(a,span)
+}
+}
+TBuiltin(_,args)=>{
+for a in args{
+self.leak_ty(a,span)
+}
+}
+TFn(ps,r,_)=>{
+for a in ps{
+self.leak_ty(a,span)
+}
+self.leak_ty(r,span)
+}
+_=>{}
+}
+}
 fn alias_ty(mut self,name:Str,span:ast.Span)->Opt[types.Ty]{
 let def=match self.aliases.get(name){
 some(d)=>d
@@ -867,7 +957,12 @@ return some(types.Ty.TError)
 let _a=self.aliases.insert(name,AliasDef{generics:def.generics,item:def.item,ty:none,lowering:true})
 var ty=types.Ty.TError
 match self.items[def.item].kind{
-TypeAlias(a)=>ty=self.lower(a.ty,Env{generics:def.generics,consts:[],effect_params:[],self_ty:none})
+TypeAlias(a)=>{
+let was=self.watch
+self.watch=false
+ty=self.lower(a.ty,Env{generics:def.generics,consts:[],effect_params:[],self_ty:none})
+self.watch=was
+}
 _=>{}
 }
 let _b=self.aliases.insert(name,AliasDef{generics:def.generics,item:def.item,ty:some(ty),lowering:false})
@@ -1259,6 +1354,9 @@ if args.len()!=self.adts[id].generics.len(){
 self.arity_err(span,name,self.adts[id].generics.len(),args.len())
 return types.Ty.TError
 }
+if self.watch{
+self.leak_check(id,span)
+}
 return types.Ty.TAdt(id,self.lower_args_k(args,env,none,self.adt_consts.get(id).unwrap_or([]),name))
 }
 none=>{}
@@ -1273,6 +1371,10 @@ let lowered=self.lower_args(args,env,none,name)
 let target=match self.alias_ty(name,span){
 some(x)=>x
 none=>types.Ty.TError
+}
+// A `pub` alias is a package showing the type on purpose (9.608); one that is not is looked through.
+if self.watch and self.items[def.item].vis!=ast.Vis.Pub{
+self.leak_ty(target,span)
 }
 return types.subst(target,def.generics,lowered)
 }

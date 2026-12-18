@@ -431,3 +431,56 @@ fn the_end_of_main_is_not_an_effect_of_the_program() {
     let f = write(&dir, "y.sq", "fn main() {\n  main_status(3)\n}\n");
     assert_eq!(run(&dir, &["check", f.to_str().unwrap(), "--effects"]).stdout.trim(), "main: proc");
 }
+
+/// 9.724 (F-004 of an outside fuzz campaign): waiting for tasks is the effect `async`, and a ceiling names it like the other effects, as the
+/// grant of a dependency does (`caps = ["async"]`): `stdio`, `io` (the group does not hold it) and `none` refuse a program that spawns, joins,
+/// yields, sleeps or maps in parallel, however it is reached; `async` (alone or with the rest) lets it run; `panic` and `alloc` stay inside.
+#[test]
+fn waiting_for_tasks_is_an_effect_that_a_ceiling_names() {
+    let dir = common::scratch("ceiling-async");
+    let programs: &[(&str, &str)] = &[
+        ("scope", "fn main(){\nlet x=task.scope(|s|{\nlet h=s.spawn(||1)\nh.join()\n})\nprint(\"{x}\")\n}\n"),
+        ("yield", "fn main(){\ntask.yield_now()\nprint(\"done\")\n}\n"),
+        ("sleep", "fn main(){\ntask.sleep(1)\nprint(\"done\")\n}\n"),
+        ("par_map", "fn main(){\nlet r=task.par_map([1,2],|x|x+1)\nprint(\"{r.len()}\")\n}\n"),
+        ("closure", "fn go(f:||->Int)->Int{\nf()\n}\nfn main(){\nlet f=||{\ntask.yield_now()\n1\n}\nprint(\"{go(f)}\")\n}\n"),
+        ("private", "fn wait(){\ntask.yield_now()\n}\nfn main(){\nwait()\nprint(\"done\")\n}\n"),
+        ("struct_field", "struct H{\nf:||->()\n}\nfn main(){\nlet h=H{f:||task.yield_now()}\nlet f=h.f\nf()\nprint(\"done\")\n}\n"),
+        ("dyn", "trait T{\nfn w(self)!async\n}\nstruct S{\nn:Int\n}\nimpl T for S{\nfn w(self)!async{\ntask.yield_now()\n}\n}\nfn main(){\nlet d=S{n:1}.to[dyn T]()\nd.w()\nprint(\"done\")\n}\n"),
+        ("declared", "fn main()!async!stdio{\ntask.yield_now()\nprint(\"done\")\n}\n"),
+    ];
+    for (name, src) in programs {
+        let f = write(&dir, "p.sq", src);
+        let p = f.to_str().unwrap();
+        let eff = run(&dir, &["check", p, "--effects"]);
+        assert!(eff.stdout.starts_with("main: async"), "{name}: {}{}", eff.stdout, eff.stderr);
+        for ceiling in ["stdio", "io", "stdio,time,rand,fs,net,env,proc", "none"] {
+            let out = run(&dir, &["run", p, "--ceiling", ceiling]);
+            assert_eq!(out.status, 2, "{name} under {ceiling}: not refused:\n{}{}", out.stdout, out.stderr);
+            assert!(out.stdout.is_empty(), "{name} under {ceiling}: ran:\n{}", out.stdout);
+            assert!(out.stderr.starts_with("refused (effects)") && out.stderr.contains("`!async`") && out.stderr.contains("effects over the ceiling: "), "{name} under {ceiling}:\n{}", out.stderr);
+            assert!(out.stderr.lines().last().unwrap().split(' ').any(|w| w == "async"), "{name} under {ceiling}: {}", out.stderr);
+        }
+        for ceiling in ["stdio,async", "async stdio", "io,async", "stdio,async,time"] {
+            let out = run(&dir, &["run", p, "--ceiling", ceiling]);
+            assert_eq!(out.status, 0, "{name} under {ceiling}: refused though it stays inside:\n{}{}", out.stdout, out.stderr);
+        }
+    }
+    // A program that waits and prints under a ceiling that has `async` and not `stdio` is refused for `stdio` only, and the ceiling is shown with `async`.
+    let f = write(&dir, "p.sq", programs[1].1);
+    let out = run(&dir, &["run", f.to_str().unwrap(), "--ceiling", "async"]);
+    assert_eq!(out.status, 2);
+    assert!(out.stderr.contains("`!stdio`") && !out.stderr.contains("`!async`") && out.stderr.contains("the ceiling is `async`"), "{}", out.stderr);
+    // A test block is held to it too (and `main` without a wait is not).
+    let f = write(&dir, "q.sq", "fn main(){\nlet _x=1\n}\ntest \"waits\"{\ntask.yield_now()\nassert 1==1\n}\ntest \"plain\"{\nassert 1==1\n}\n");
+    let p = f.to_str().unwrap();
+    assert_eq!(run(&dir, &["run", p, "--ceiling", "none"]).status, 0);
+    let refused = run(&dir, &["test", p, "--ceiling", "stdio"]);
+    assert_eq!(refused.status, 2, "{}{}", refused.stdout, refused.stderr);
+    assert!(refused.stderr.contains("test \"waits\"") && refused.stderr.contains("`!async`") && !refused.stderr.contains("test \"plain\""), "{}", refused.stderr);
+    assert_eq!(run(&dir, &["test", p, "--filter", "plain", "--ceiling", "none"]).status, 0);
+    assert_eq!(run(&dir, &["test", p, "--ceiling", "async"]).status, 0);
+    // `panic` and `alloc` are still not capabilities.
+    let f = write(&dir, "r.sq", "fn main(){\nlet xs=[1,2,3]\nlet i=xs.len()\nlet _y=xs[i-1]\n}\n");
+    assert_eq!(run(&dir, &["run", f.to_str().unwrap(), "--ceiling", "none"]).status, 0);
+}

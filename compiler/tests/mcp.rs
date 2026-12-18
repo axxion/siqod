@@ -1864,6 +1864,26 @@ fn the_launch_advice_is_the_checkers_words_only() {
     c.finish();
 }
 
+/// 9.724: waiting for tasks is the effect `async`; `--allow` names it like the other effects, the refusal tells the launch flag that would allow it, and
+/// `io` is not the group that holds it.
+#[test]
+fn a_ceiling_names_async_for_programs_that_wait_for_tasks() {
+    let src = "fn main(){\ntask.yield_now()\nprint(\"waited\")\n}\n";
+    for allow in ["stdio", "io"] {
+        let mut c = Client::start_with(None, &["--allow", allow], None);
+        let (text, failed) = c.tool("run", &format!("{{\"source\":{}}}", json::str(src)));
+        assert!(failed && text.starts_with("refused (effects)") && text.contains("`!async`") && !text.contains("waited"), "{allow}: {text}");
+        assert!(text.lines().last().unwrap().contains("--allow") && text.lines().last().unwrap().contains("async"), "{allow}: {text}");
+        let (text, failed) = c.tool("test", &format!("{{\"source\":{}}}", json::str(&format!("{src}test \"t\"{{\ntask.yield_now()\n}}\n"))));
+        assert!(failed && text.starts_with("refused (effects)") && text.contains("`!async`"), "{allow}: {text}");
+        c.finish();
+    }
+    let mut c = Client::start_with(None, &["--allow", "stdio,async"], None);
+    let (text, failed) = c.tool("run", &format!("{{\"source\":{}}}", json::str(src)));
+    assert!(!failed && text.contains("waited"), "{text}");
+    c.finish();
+}
+
 /// 9.372 (d): measured first: the interpreter that `run` and `test` use cannot start a program (`proc` there says it needs a native build), so a program a tool
 /// runs reaches a second `siq mcp` only through `ffi` or `unsafe`, which a ceiling that holds them does not limit. What the server does for that path: the ceiling
 /// of the launch is in the environment of the programs it starts as `SIQ_EFFECT_CEILING`, which can only narrow, so a second server started from there (with

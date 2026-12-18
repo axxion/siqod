@@ -264,8 +264,8 @@ def real_effects(siq, workdir, target):
 
 
 def ceiling_table(a):
-    allowed = expand(a.ceiling.replace(",", " ").split()) | {"panic", "async", "alloc"}
-    print(f"ceiling: {' '.join(sorted(allowed - {'panic', 'async', 'alloc'}))}")
+    allowed = expand(a.ceiling.replace(",", " ").split()) | {"panic", "alloc"}
+    print(f"ceiling: {' '.join(sorted(allowed - {'panic', 'alloc'}))}")
     print("set | programs | left out (no main, or does not check) | refused | by effect")
     print("--- | --- | --- | --- | ---")
     refused_first_attempts = 0
