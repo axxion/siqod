@@ -3320,21 +3320,37 @@ and 2.30 ms in release. The std.ui editor has a floor: `siq check` of ten lines 
 | program | Siqod | Siqod wasm | rustc -O | rustc s+strip | rustc smallest | Siqod / rustc -O |
 |---|---:|---:|---:|---:|---:|---:|
 | hello | 19,456 | 8,503 | 130,560 | 130,048 | 108,544 | 0.15x |
-| regex_redux | 111,104 | 288,028 | 142,336 | 141,312 | 118,272 | 0.78x |
-| nbody | 117,760 | 330,100 | 166,912 | 161,792 | 135,168 | 0.71x |
-| reverse_complement | 31,232 | 219,815 | 140,800 | 138,752 | 116,224 | 0.22x |
-| spectral_norm | 45,568 | 230,502 | 164,864 | 161,792 | 134,656 | 0.28x |
-| k_nucleotide | 33,792 | 221,434 | 140,800 | 139,264 | 116,224 | 0.24x |
-| pidigits | 62,464 | 242,087 | 144,896 | 143,872 | 119,808 | 0.43x |
-| fasta | 35,328 | 222,377 | 142,848 | 141,824 | 118,784 | 0.25x |
-| fannkuch_redux | 32,256 | 219,553 | 139,776 | 139,264 | 116,736 | 0.23x |
-| mandelbrot | 92,672 | 299,234 | 144,896 | 143,872 | 120,832 | 0.64x |
-| binary_trees | 32,768 | 220,059 | 140,288 | 139,776 | 116,736 | 0.23x |
+| regex_redux | 111,104 | 82,055 | 142,336 | 141,312 | 118,272 | 0.78x |
+| nbody | 117,760 | 123,250 | 166,912 | 161,792 | 135,168 | 0.71x |
+| reverse_complement | 31,232 | 13,742 | 140,800 | 138,752 | 116,224 | 0.22x |
+| spectral_norm | 45,568 | 24,543 | 164,864 | 161,792 | 134,656 | 0.28x |
+| k_nucleotide | 33,792 | 15,398 | 140,800 | 139,264 | 116,224 | 0.24x |
+| pidigits | 62,464 | 35,883 | 144,896 | 143,872 | 119,808 | 0.43x |
+| fasta | 35,328 | 16,273 | 142,848 | 141,824 | 118,784 | 0.25x |
+| fannkuch_redux | 32,256 | 13,790 | 139,776 | 139,264 | 116,736 | 0.23x |
+| mandelbrot | 92,672 | 93,544 | 144,896 | 143,872 | 120,832 | 0.64x |
+| binary_trees | 32,768 | 14,033 | 140,288 | 139,776 | 116,736 | 0.23x |
 | std.ui editor | 1,480,192 | | no Rust twin | | | |
 
 "rustc smallest" is `-C opt-level=s -C strip=symbols -C panic=abort -C lto=fat -C codegen-units=1`. Linux ELF: hello 14,269 (gcc -O2 dynamic 15,960; gcc -Os -static -s 706,576; Go 1,893,809,
-1,233,048 with `-s -w`); the ten programs 25,053 to 111,400. **The wasm module of a program that does anything is 220 to 330 KB, of hello 8.5 KB**: a constant piece of about 210 KB joins
-in every program of the ten (the cause is not looked for here: item 9.769).
+1,233,048 with `-s -w`); the ten programs 25,053 to 111,400. **The wasm module of a program was 220 to 330 KB, of hello 8.5 KB, at the first measurement (02b6d0fb)**: a constant piece of about 210 KB joined
+in every program of the ten (the Siqod wasm column of the table is after the fix of item 9.791, found below).
+
+**Wasm size after 9.791** (`siq build --target wasm`, the same ten programs, bytes, the outputs of the old and the new modules equal under node's WASI on every program; native images byte for byte the same). The cause: `task.host_drive`, the page's entry into the scheduler, is an `@export(host)` function of `std.task` and so a root of every module that links `std.task`, which a program that reads its arguments does; the whole scheduler (`task.sys_run`, `sys_wake_io`, `sys_io_del`, the timer and io heaps, about 190 KB of code) came with it, though nothing in the module started it. It is a root now only when `task.sys_page_run` is reachable without it (a `main` that waits on a page). What is left is what the program uses: `nbody` carries the inlined `step` (61 KB) and `energy`, `initial`, `mandelbrot` the SHA-256 and SHA-512 it hashes its output with.
+
+| program | before | after | smaller by |
+|---|---:|---:|---:|
+| hello | 8,492 | 8,492 | 1.0x |
+| regex_redux | 288,028 | 82,055 | 3.5x |
+| nbody | 330,100 | 123,250 | 2.7x |
+| reverse_complement | 219,815 | 13,742 | 16.0x |
+| spectral_norm | 230,502 | 24,543 | 9.4x |
+| k_nucleotide | 221,434 | 15,398 | 14.4x |
+| pidigits | 242,087 | 35,883 | 6.7x |
+| fasta | 222,377 | 16,273 | 13.7x |
+| fannkuch_redux | 219,553 | 13,790 | 15.9x |
+| mandelbrot | 299,234 | 93,544 | 3.2x |
+| binary_trees | 220,059 | 14,033 | 15.7x |
 
 ### 4. Startup (hello world, 20 interleaved runs, process start to exit)
 
@@ -3347,7 +3363,7 @@ Linux (fork, exec, exit, ms): Siqod **0.27** (median 0.315), gcc dynamic 0.55, g
 |---|---|---|
 | Hello world binary under 100 KB | **holds**, five times under | 19.5 KB Windows, 14.3 KB Linux, 8.5 KB wasm; Rust 108 to 131 KB, Go 1.2 MB |
 | Startup equal to C (no runtime) | **holds** | Linux 0.27 ms against 0.41 (static C) and 0.55 (dynamic C); Windows equal to Rust within the noise of process creation; 392 KiB resident against 656 and 1,248 |
-| Binary size (not a row, asked by 5.7) | **holds** for native, **fails** for wasm | native 0.15x to 0.78x of `rustc -O` for all ten programs; wasm 220 to 330 KB (item 9.769) |
+| Binary size (not a row, asked by 5.7) | **holds** for native and wasm | native 0.15x to 0.78x of `rustc -O` for all ten programs; wasm 8.5 to 123 KB, 220 to 330 KB before 9.791 (the table above) |
 | Memory within 10 percent of Rust | **holds on 6 of 10 programs and for hello world, fails on 4** | below 1.0 on nbody, spectral_norm, pidigits, fannkuch_redux, mandelbrot, binary_trees (0.75x to 0.93x); fails on k_nucleotide 1.23x, reverse_complement 1.42x (both about 1 to 1.7 MiB over a 4 MiB base), fasta 1.71x (+28 MiB), regex_redux 13.42x (+164 MiB) (item 9.771) |
 | Incremental dev build, 100k lines in under one second | **does not hold; there is no incremental build** | a full check of 143,771 lines 35 s (37.7 s Linux), a full build 53 s (57.6 s Linux): 100k lines would take about 24 s and 37 s; a one-line edit costs the whole; `siq check` of ten lines has a floor of 90 to 250 ms. Against Rust: 3.2 to 6.2 times faster per line than `cargo build` and `--release`, and about 2 times faster than `rustc` on hello world (items 9.770, 9.772; 9.68 and 9.121 own the fix) |
 | Run time 90 to 100 percent of C and Rust | not measured here (see the sections above and `bench/ai-written`) | |

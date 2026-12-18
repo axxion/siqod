@@ -634,3 +634,18 @@ fn exports_keep_the_effect_rules() {
     let e = module("t.sq", "use std.fs\n@export(host)\npub fn has(p: Str) -> Bool !fs {\n    fs.exists(p)\n}\nfn main() {}\n").expect("it checks").unwrap_err();
     assert!(e.len() == 1 && e[0].starts_with("error[E0218]: "), "{e:?}");
 }
+
+/// 9.791: a module carries what its program reaches. `task.host_drive` (the page's entry into the scheduler) is a root only
+/// for a program that starts `main` through the page's scheduler; it was a root of every program that links `std.task`, and
+/// the whole scheduler (about 200 KB) joined as soon as a program read its arguments. The ceilings sit a little above the
+/// sizes measured (8.5 KB and 13.7 KB); a program that has no use for the scheduler must not export `host_drive`.
+#[test]
+fn a_module_does_not_carry_the_scheduler_it_never_starts() {
+    let hello = "fn main() !stdio {\n    print(\"hi\")\n}\n";
+    let bytes = common::build_target("hello.sq", hello, "wasm", false).expect("it checks").expect("it builds");
+    assert!(bytes.len() < 10_000, "hello is {} bytes", bytes.len());
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../bench/ai-written/reverse_complement.sq")).unwrap().replace("\r\n", "\n");
+    let bytes = common::build_target("reverse_complement.sq", &src, "wasm", false).expect("it checks").expect("it builds");
+    assert!(bytes.len() < 20_000, "reverse_complement is {} bytes (it was 219,815 with the scheduler)", bytes.len());
+    assert!(!export_names(&bytes).iter().any(|n| n == "host_drive"), "{:?}", export_names(&bytes));
+}
