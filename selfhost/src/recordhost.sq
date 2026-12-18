@@ -1,0 +1,846 @@
+// `siq run --record FILE` and `siq run --replay FILE` (9.364 step 1, 9.550): the second and third built-in handlers of the host interface, beside the
+// seeded world of `--sim` (`simhost.sq`). Both wrap the closure the interpreter reaches the world through (`host.Host`): the recorder appends one line
+// to the journal for every call that crosses the border (a read, a clock, a socket, the environment, the random source; pure code is never seen), the
+// replayer serves the answers back in order and checks, for each call, the name and the digest of the arguments, never only the kind of call.
+//
+// The journal is a private text file (`docs/design.md`, "Record and replay"). Version 1 is ASCII, one entry per line, lines end with LF:
+//   SIQ-JOURNAL 1
+//   H compiler=0.0.1 program=<32 hex> line-cap=16777216 file-cap=134217728
+//   C <seq> <name> <k> <digest> R<value>         a call that crossed the border and its answer
+//   C <seq> <name> <k> <digest> E<value>         the same, and the host answered with an error (the value is its text)
+//   S <seq> <k> <n>                              a scheduler decision point: the library asked `sim.draw(n)` (which of `n` ready tasks, how late a timer) and the real host answered -1
+//   Z <entries> <64 hex>                         the end: the number of entries and SHA-256 of every byte before this line
+// `seq` counts from 1 over C and S lines, `k` counts the calls of the same name (the call key is `name#k` and the digest), `digest` is the first 7
+// hexadecimal digits of SHA-256 over the canonical text of the arguments (`-` when there are none). A value has one spelling (`enc`): `u` unit, `T` `F`, `i-5`, `g..` (a big), `c65`, `f<16 hex>` (the bits;
+// every NaN is `7ff8000000000000`), `"text"` (a byte outside 33..126 is `\xHH`), `y<hex>` (a list of bytes), `[a,b]`, `(a,b)`, `V<tag>(a,b)`, `r1..5`, `k`.
+// Answers and arguments are in the clear (9.521): the file is private (mode 0600 where the system has modes), and a secret the program read is in it.
+use std.crypto
+use std.fs
+use std.io
+use pkg.host
+use pkg.interp
+use pkg.proc
+use pkg.simhost
+/// The version of the journal format. A reader refuses any other.
+pub const FORMAT=1
+/// The first bytes of every journal.
+pub const MAGIC="SIQ-JOURNAL"
+/// The most bytes one line may have (without its LF); a longer answer stops the recorded run, a longer line is refused by the replay.
+pub const LINE_CAP=16777216
+/// The most bytes a journal may have.
+pub const FILE_CAP=134217728
+/// The compiler that wrote the journal (the same text as `siq version`); a reader only names it when the program changed.
+pub const COMPILER="0.0.1"
+/// The exit status of a replay that stopped because the run is not the recorded one (101 is a trap, 1 an error of the command).
+pub const DIVERGED=4
+const FLUSH_AT=65536
+const NAN_BITS=9221120237041090560
+// ---- the spelling of a value ----
+fn table()->List[Str]{
+let d=["0","1","2","3","4","5","6","7","8","9","a","b","c","d","e","f"]
+var t:List[Str]=List.with_capacity(256)
+for hi in 0..16{
+for lo in 0..16{
+t.push("{d[hi]}{d[lo]}")
+}
+}
+t
+}
+fn hexval(c:Int)->Int{
+if c>=48 and c<=57{
+c-48
+}else if c>=97 and c<=102{
+c-87
+}else{
+-1
+}
+}
+fn int_of(v:interp.Rv)->Int{
+match v{
+RInt(i)=>i
+_=>0
+}
+}
+fn all_bytes(xs:List[interp.Rv])->Bool{
+for x in xs{
+match x{
+RInt(i)=>{
+if i<0 or i>255{
+return false
+}
+}
+_=>{
+return false
+}
+}
+}
+true
+}
+fn esc(s:Str,tab:List[Str])->Str{
+var parts:List[Str]=[]
+var from=0
+var i=0
+let n=s.byte_len()
+while i<n{
+let b=s.byte_at(i)
+if b<33 or b>126 or b==34 or b==92{
+if i>from{
+parts.push(s.byte_slice(from,i))
+}
+parts.push("\\x{tab[b]}")
+from=i+1
+}
+i+=1
+}
+if n>from{
+parts.push(s.byte_slice(from,n))
+}
+parts.join("")
+}
+/// The one spelling of a value (see the head of the file).
+pub fn enc(v:interp.Rv,tab:List[Str])->Str{
+match v{
+RInt(i)=>"i{i}"
+RBig(i)=>"g{i}"
+RFloat(f)=>"f{simhost.hex16(if f.is_nan(){NAN_BITS}else{f.bits()})}"
+RBool(b)=>if b{"T"}else{"F"}
+RChar(c)=>"c{c}"
+RStr(s)=>"\"{esc(s,tab)}\""
+RUnit=>"u"
+RAgg(xs)=>"({xs.map(|x|enc(x,tab)).join(",")})"
+RVariant(t,xs)=>"V{t}({xs.map(|x|enc(x,tab)).join(",")})"
+RClosure(_,_)=>"k"
+RList(xs)=>{
+if all_bytes(xs){
+var parts:List[Str]=List.with_capacity(xs.len())
+for x in xs{
+parts.push(tab[int_of(x)])
+}
+"y{parts.join("")}"
+}else{
+"[{xs.map(|x|enc(x,tab)).join(",")}]"
+}
+}
+RRange(a,b)=>"r{a}..{b}"
+}
+}
+fn dec_int(s:Str,i:Int)->Opt[(Int,Int)]{
+let n=s.byte_len()
+var j=i
+var neg=false
+if j<n and s.byte_at(j)==45{
+neg=true
+j+=1
+}
+let start=j
+var acc=0
+while j<n{
+let d=s.byte_at(j)-48
+if d<0 or d>9{
+break
+}
+acc=acc.wrap_mul(10).wrap_sub(d)
+j+=1
+}
+if j==start{
+return none
+}
+some((if neg{acc}else{0-acc},j))
+}
+fn dec_str(s:Str,i:Int)->Opt[(Str,Int)]{
+// `i` is just after the opening quote.
+let n=s.byte_len()
+var j=i
+var plain=true
+while j<n and s.byte_at(j)!=34{
+if s.byte_at(j)==92{
+plain=false
+j+=3
+}else{
+j+=1
+}
+}
+if j>=n{
+return none
+}
+if plain{
+return some((s.byte_slice(i,j),j+1))
+}
+var bytes:List[Int]=[]
+var k=i
+while k<j{
+let c=s.byte_at(k)
+if c==92{
+let hi=hexval(s.byte_at(k+2))
+let lo=hexval(s.byte_at(k+3))
+if s.byte_at(k+1)!=120 or hi<0 or lo<0{
+return none
+}
+bytes.push(hi*16+lo)
+k+=4
+}else{
+bytes.push(c)
+k+=1
+}
+}
+match Str.from_bytes(bytes){
+some(t)=>some((t,j+1))
+none=>none
+}
+}
+fn dec_items(s:Str,i:Int,close:Int,depth:Int)->Opt[(List[interp.Rv],Int)]{
+// `i` is just after the opening bracket.
+var out:List[interp.Rv]=[]
+var j=i
+if j<s.byte_len() and s.byte_at(j)==close{
+return some((out,j+1))
+}
+while true{
+match dec(s,j,depth+1){
+some(p)=>{
+out.push(p.0)
+j=p.1
+}
+none=>{
+return none
+}
+}
+if j>=s.byte_len(){
+return none
+}
+let c=s.byte_at(j)
+j+=1
+if c==close{
+return some((out,j))
+}
+if c!=44{
+return none
+}
+}
+none
+}
+/// The value spelled at byte `i` of `s` and the byte after it, or `none` when the text is not a value of version 1.
+pub fn dec(s:Str,i:Int,depth:Int)->Opt[(interp.Rv,Int)]{
+let n=s.byte_len()
+if i>=n or depth>200{
+return none
+}
+let c=s.byte_at(i)
+if c==117{
+return some((interp.Rv.RUnit,i+1))
+}
+if c==84{
+return some((interp.Rv.RBool(true),i+1))
+}
+if c==70{
+return some((interp.Rv.RBool(false),i+1))
+}
+if c==105 or c==103 or c==99{
+match dec_int(s,i+1){
+some(p)=>{
+return some((if c==105{interp.Rv.RInt(p.0)}else if c==103{interp.Rv.RBig(p.0)}else{interp.Rv.RChar(p.0)},p.1))
+}
+none=>{
+return none
+}
+}
+}
+if c==102{
+if i+17>n{
+return none
+}
+var x=0
+for k in 0..16{
+let d=hexval(s.byte_at(i+1+k))
+if d<0{
+return none
+}
+x=(x<<4)|d
+}
+return some((interp.Rv.RFloat(Float.from_bits(x)),i+17))
+}
+if c==34{
+match dec_str(s,i+1){
+some(p)=>{
+return some((interp.Rv.RStr(p.0),p.1))
+}
+none=>{
+return none
+}
+}
+}
+if c==121{
+var out:List[interp.Rv]=[]
+var j=i+1
+while j+1<n and hexval(s.byte_at(j))>=0 and hexval(s.byte_at(j+1))>=0{
+out.push(interp.Rv.RInt(hexval(s.byte_at(j))*16+hexval(s.byte_at(j+1))))
+j+=2
+}
+return some((interp.Rv.RList(out),j))
+}
+if c==91 or c==40{
+match dec_items(s,i+1,if c==91{93}else{41},depth){
+some(p)=>{
+return some((if c==91{interp.Rv.RList(p.0)}else{interp.Rv.RAgg(p.0)},p.1))
+}
+none=>{
+return none
+}
+}
+}
+if c==86{
+match dec_int(s,i+1){
+some(t)=>{
+if t.1<n and s.byte_at(t.1)==40{
+match dec_items(s,t.1+1,41,depth){
+some(p)=>{
+return some((interp.Rv.RVariant(t.0,p.0),p.1))
+}
+none=>{
+return none
+}
+}
+}
+return none
+}
+none=>{
+return none
+}
+}
+}
+if c==107{
+return some((interp.Rv.RClosure(0,[]),i+1))
+}
+if c==114{
+match dec_int(s,i+1){
+some(a)=>{
+if a.1+1<n and s.byte_at(a.1)==46 and s.byte_at(a.1+1)==46{
+match dec_int(s,a.1+2){
+some(b)=>{
+return some((interp.Rv.RRange(a.0,b.0),b.1))
+}
+none=>{
+return none
+}
+}
+}
+return none
+}
+none=>{
+return none
+}
+}
+}
+none
+}
+/// A whole text as one value, or `none`.
+pub fn decode(s:Str)->Opt[interp.Rv]{
+match dec(s,0,0){
+some(p)=>if p.1==s.byte_len(){some(p.0)}else{none}
+none=>none
+}
+}
+// ---- the call key ----
+fn hex_of(bytes:List[Int],tab:List[Str])->Str{
+var parts:List[Str]=List.with_capacity(bytes.len())
+for b in bytes{
+parts.push(tab[b])
+}
+parts.join("")
+}
+/// The digest of the arguments of a call: the first 7 hexadecimal digits (28 bits) of SHA-256 over their spelling (`-` for no arguments); 28 bits keep the journal of 100 requests under a quarter bigger than without them, and the digest finds a changed argument, it is not a seal.
+pub fn args_digest(a:List[interp.Rv],tab:List[Str])->Str{
+if a.is_empty(){
+return"-"
+}
+let d=crypto.sha256(enc(interp.Rv.RAgg(a),tab).to_bytes()).to_list()
+hex_of(d.take(4),tab).byte_slice(0,7)
+}
+/// The digest of a program's text (the header names it, and a replay of another program is refused).
+pub fn program_digest(text:Str)->Str{
+let t=table()
+let d=crypto.sha256(text.to_bytes()).to_list()
+hex_of(d.take(16),t)
+}
+/// The arguments of a call for a message: numbers, and the first one when it is a short text (a path, a name); every other text is only counted, a
+/// list of bytes is not shown (what a call carries may be a secret; the journal itself holds it, a message does not).
+fn show_args(a:List[interp.Rv])->Str{
+var parts:List[Str]=[]
+var first=true
+for x in a{
+parts.push(match x{
+RInt(i)=>"{i}"
+RBool(b)=>"{b}"
+RStr(s)=>if first and s.byte_len()<=60{"\"{esc(s,table())}\""}else{"text of {s.byte_len()} bytes"}
+RList(xs)=>"list of {xs.len()}"
+_=>"a value"
+})
+first=false
+}
+"({parts.join(", ")})"
+}
+fn is_output(name:Str)->Bool{
+name=="io.print"or name=="io.write"or name=="io.eprint"
+}
+// ---- the recorder ----
+/// A run being recorded: the host to give the interpreter, and what `close` needs.
+pub struct Recording{
+pub host:host.Host
+pub file:Str
+// seq, scheduler decisions, bytes written, bytes waiting.
+st:Shared[List[Int]]
+buf:Shared[List[Str]]
+}
+fn header(program:Str)->Str{
+"{MAGIC} {FORMAT}\nH compiler={COMPILER} program={program} line-cap={LINE_CAP} file-cap={FILE_CAP}\n"
+}
+fn write_buf(file:Str,buf:Shared[List[Str]],st:Shared[List[Int]])!fs{
+let text=buf.modify(|v|([],v)).join("")
+if not text.is_empty(){
+let _w=fs.append_text(file,text)
+}
+let _s=st.modify(|s|([s[0],s[1],s[2],0],0))
+}
+fn starts_magic(b:Bytes)->Bool{
+let m=MAGIC.to_bytes()
+for i in 0..m.len(){
+if b[i]!=m[i]{
+return false
+}
+}
+true
+}
+/// Start a journal in `file` for the program whose text digest is `program` (`program_digest`). A file that is there and is not a journal is not
+/// overwritten (a mistyped name must not destroy a source file).
+pub fn record(inner:host.Host,file:Str,program:Str)->Res[Recording,Str]!fs!io!unsafe!ffi{
+if fs.exists(file){
+match fs.read_bytes(file){
+ok(b)=>{
+if b.len()>0 and not(b.len()>=MAGIC.byte_len()and starts_magic(b)){
+return err("`{file}` is there and is not a journal of `--record`; it is not overwritten (name another file)")
+}
+}
+err(e)=>{
+return err("cannot read `{file}`: {e}")
+}
+}
+}
+match fs.write_text(file,""){
+ok(_)=>{}
+err(e)=>{
+return err("cannot write `{file}`: {e}")
+}
+}
+// A private file where the system has modes (the answers are in the clear, 9.521).
+let _m=fs.set_mode(file,384)
+let head=header(program)
+match fs.write_text(file,head){
+ok(_)=>{}
+err(e)=>{
+return err("cannot write `{file}`: {e}")
+}
+}
+let tab=table()
+let st:Shared[List[Int]]=Shared.new([0,0,head.byte_len(),0])
+let buf:Shared[List[Str]]=Shared.new([])
+let counts:Shared[Map[Str,Int]]=Shared.new(Map.new())
+let put=|line:Str|{
+if line.byte_len()>LINE_CAP{
+write_buf(file,buf,st)
+io.eprint("error: record stopped: an entry of {line.byte_len()} bytes is over the cap of a line ({LINE_CAP}); the journal has no end and cannot be replayed")
+proc.quit(1)
+}
+let total=st.modify(|s|([s[0],s[1],s[2]+line.byte_len()+1,s[3]+line.byte_len()+1],s[2]+line.byte_len()+1))
+if total>FILE_CAP{
+write_buf(file,buf,st)
+io.eprint("error: record stopped: the journal is over the cap of a file ({FILE_CAP} bytes); it has no end and cannot be replayed")
+proc.quit(1)
+}
+let waiting=buf.modify(|v|{
+var w=v
+w.push(line)
+w.push("\n")
+(w,w.len())
+})
+if st.read(|s|s[3])>=FLUSH_AT and waiting>0{
+write_buf(file,buf,st)
+}
+}
+let h:host.Host=|name,a|{
+if name=="task.sys_sim_draw"{
+let n=int_of(a[0])
+if n>1{
+let k=st.modify(|s|([s[0]+1,s[1]+1,s[2],s[3]],s[1]+1))
+let seq=st.read(|s|s[0])
+put("S {seq} {k} {n}")
+}
+return inner(name,a)
+}
+if name=="test.take_output"{
+return inner(name,a)
+}
+let digest=args_digest(a,tab)
+let k=counts.modify(|m|{
+var t=m
+let c=t.get(name).unwrap_or(0)+1
+t.insert(name,c)
+(t,c)
+})
+let line=|r:Res[interp.Rv,Str]|->Str{
+let seq=st.modify(|s|([s[0]+1,s[1],s[2],s[3]],s[0]+1))
+let ans=match r{
+ok(v)=>"R{enc(v,tab)}"
+err(m)=>"E{enc(interp.Rv.RStr(m),tab)}"
+}
+"C {seq} {name} {k} {digest} {ans}"
+}
+if name=="proc.exit"{
+put(line(ok(interp.Rv.RUnit)))
+close_parts(file,buf,st)
+return inner(name,a)
+}
+let r=inner(name,a)
+put(line(r))
+r
+}
+ok(Recording{host:h,file:file,st:st,buf:buf})
+}
+fn close_parts(file:Str,buf:Shared[List[Str]],st:Shared[List[Int]])!fs{
+write_buf(file,buf,st)
+let entries=st.read(|s|s[0])
+match fs.read_bytes(file){
+ok(b)=>{
+let sum=hex_of(crypto.sha256(b).to_list(),table())
+let _z=fs.append_text(file,"Z {entries} {sum}\n")
+}
+err(_)=>{}
+}
+}
+/// End the journal: the entries still waiting are written and the end line (the count and the checksum) is added. Call it once, when the run ends.
+pub fn close(r:Recording)!fs{
+close_parts(r.file,r.buf,r.st)
+}
+// ---- the journal as a reader sees it ----
+/// A journal that passed the checks of the file (the header, the size, the checksum): the digest of the program, the compiler that wrote it and the
+/// entries, text still undecoded.
+pub struct Journal{
+pub compiler:Str
+pub program:Str
+pub entries:List[Str]
+}
+fn ascii_clean(text:Str)->Bool{
+for i in 0..text.byte_len(){
+let b=text.byte_at(i)
+if b!=10 and(b<32 or b>126){
+return false
+}
+}
+true
+}
+/// Read and check a journal. Everything about the file is decided before a line of the body is decoded: the size, the magic and the version, that the
+/// bytes are text, the size of every line, the end line and the checksum over everything before it.
+pub fn load(path:Str)->Res[Journal,Str]!fs{
+match fs.metadata(path){
+ok(m)=>{
+if m.size>FILE_CAP{
+return err("`{path}` is {m.size} bytes, over the cap of a journal ({FILE_CAP}); refused")
+}
+}
+err(e)=>{
+return err("cannot read `{path}`: {e}")
+}
+}
+let bytes=match fs.read_bytes(path){
+ok(b)=>b
+err(e)=>{
+return err("cannot read `{path}`: {e}")
+}
+}
+if bytes.len()>FILE_CAP{
+return err("`{path}` is {bytes.len()} bytes, over the cap of a journal ({FILE_CAP}); refused")
+}
+let text=match fs.read_text(path){
+ok(t)=>t
+err(_)=>{
+return err("`{path}` is not a journal: it is not text")
+}
+}
+let head="{MAGIC} "
+if not text.starts_with(head){
+return err("`{path}` is not a journal: it does not begin with `{MAGIC}`")
+}
+let nl=match text.find("\n"){
+some(i)=>i
+none=>{
+return err("`{path}` is not a journal: no end of the first line")
+}
+}
+let version=text.byte_slice(head.byte_len(),nl)
+if version!="{FORMAT}"{
+return err("`{path}` is a journal of format `{version}`; this compiler reads format {FORMAT} only (a journal is read by the compiler that wrote it or a later one of the same format)")
+}
+if not ascii_clean(text){
+return err("`{path}` is not a journal: it holds a byte that no line of format {FORMAT} holds")
+}
+let lines=text.split("\n")
+if lines.len()<4 or not lines[lines.len()-1].is_empty(){
+return err("`{path}` is cut: it does not end with a line end (a run that was killed has no end line)")
+}
+for l in lines{
+if l.byte_len()>LINE_CAP{
+return err("`{path}` has a line of {l.byte_len()} bytes, over the cap of a line ({LINE_CAP}); refused")
+}
+}
+let last=lines[lines.len()-2]
+let z=last.split(" ")
+if z.len()!=3 or z[0]!="Z"{
+return err("`{path}` has no end line (`Z`): the run that wrote it did not end, or the file is cut")
+}
+let cut=text.byte_len()-last.byte_len()-1
+let sum=hex_of(crypto.sha256(bytes.slice(0,cut)).to_list(),table())
+if sum!=z[2]{
+return err("`{path}` was changed after it was written: the checksum of its lines is {sum}, the end line says {z[2]}")
+}
+let body=lines.take(lines.len()-2).drop(2)
+if z[1]!="{body.len()}"{
+return err("`{path}` says {z[1]} entries and holds {body.len()}")
+}
+let h=lines[1].split(" ")
+if h.len()!=5 or h[0]!="H"or not h[1].starts_with("compiler=")or not h[2].starts_with("program="){
+return err("`{path}` has no header line (`H`)")
+}
+ok(Journal{compiler:h[1].byte_slice(9,h[1].byte_len()),program:h[2].byte_slice(8,h[2].byte_len()),entries:body})
+}
+// ---- the replayer ----
+/// A run being replayed: the host to give the interpreter, and what `finish` needs.
+pub struct Replaying{
+pub host:host.Host
+pos:Shared[List[Int]]
+entries:List[Str]
+}
+fn stop(msg:Str)->Res[interp.Rv,Str]!io!unsafe!ffi{
+io.eprint("error: replay stopped: {msg}")
+proc.quit(DIVERGED)
+err(msg)
+}
+fn describe(line:Str)->Str{
+let t=line.split(" ")
+if t.len()>=6 and t[0]=="C"{
+"entry {t[1]}, `{t[2]}` number {t[3]}"
+}else if t.len()>=4 and t[0]=="S"{
+"entry {t[1]}, a scheduler decision point of {t[3]} choices"
+}else{
+"a malformed entry"
+}
+}
+/// Serve a journal that `load` accepted, instead of the world. `inner` still prints (the output of a replay is the program's output) and ends the
+/// process; nothing else of it is called: a write, a connect and a sleep of the recorded run are not made again.
+pub fn replay(inner:host.Host,j:Journal)->Replaying!io!unsafe!ffi{
+let tab=table()
+let pos:Shared[List[Int]]=Shared.new([0])
+let counts:Shared[Map[Str,Int]]=Shared.new(Map.new())
+let sched:Shared[List[Int]]=Shared.new([0])
+let entries=j.entries
+let h:host.Host=|name,a|{
+if name=="task.sys_sim_draw"{
+let n=int_of(a[0])
+if n>1{
+let idx=pos.modify(|s|([s[0]+1],s[0]))
+let k=sched.modify(|s|([s[0]+1],s[0]+1))
+if idx>=entries.len(){
+return stop("the scheduler reached a decision point of {n} choices after the last entry of the record ({entries.len()}): the order in which tasks run changed")
+}
+let t=entries[idx].split(" ")
+if t.len()!=4 or t[0]!="S"{
+return stop("the scheduler reached decision point {k} of {n} choices where the record has {describe(entries[idx])}: the order in which tasks run changed")
+}
+if t[1]!="{idx+1}"{
+return stop("entry {idx+1} has the number {t[1]}: the journal is out of order")
+}
+if t[3]!="{n}"{
+return stop("entry {idx+1}, decision point {k} of the scheduler: {n} choices now, {t[3]} when it was recorded: the order in which tasks run or finish changed")
+}
+}
+return inner(name,a)
+}
+if name=="test.take_output"{
+return inner(name,a)
+}
+let digest=args_digest(a,tab)
+let k=counts.modify(|m|{
+var t=m
+let c=t.get(name).unwrap_or(0)+1
+t.insert(name,c)
+(t,c)
+})
+let idx=pos.modify(|s|([s[0]+1],s[0]))
+if idx>=entries.len(){
+return stop("the program made a call the record does not have: `{name}` number {k}{show_args(a)} after the last entry ({entries.len()}); a call was added")
+}
+let t=entries[idx].split(" ")
+if t.len()!=6 or t[0]!="C"{
+return stop("the program called `{name}` number {k}{show_args(a)} where the record has {describe(entries[idx])}: a call was added, dropped or moved")
+}
+if t[1]!="{idx+1}"{
+return stop("entry {idx+1} has the number {t[1]}: the journal is out of order")
+}
+if t[2]!=name or t[3]!="{k}"{
+return stop("entry {idx+1}: the program called `{name}` number {k}{show_args(a)}, the record has `{t[2]}` number {t[3]}: a call was added, dropped, swapped or moved")
+}
+if t[4]!=digest{
+return stop("entry {idx+1}, `{name}` number {k}: the arguments are not the recorded ones; recorded digest {t[4]}, now {digest}; arguments now {show_args(a)}")
+}
+if t[5].is_empty(){
+return stop("entry {idx+1} is malformed: no answer")
+}
+if name=="proc.exit"and idx+1<entries.len(){
+return stop("the program ended (`proc.exit`) at entry {idx+1}, and the record has {entries.len()-idx-1} entries after it")
+}
+if is_output(name)or name=="proc.exit"{
+return inner(name,a)
+}
+let body=t[5].byte_slice(1,t[5].byte_len())
+match decode(body){
+some(v)=>{
+if t[5].byte_at(0)==82{
+ok(v)
+}else if t[5].byte_at(0)==69{
+match v{
+RStr(m)=>err(m)
+_=>stop("entry {idx+1} is malformed: an error that is not text")
+}
+}else{
+stop("entry {idx+1} is malformed: neither an answer nor an error")
+}
+}
+none=>stop("entry {idx+1} is malformed: its answer is not a value of format {FORMAT}")
+}
+}
+Replaying{host:h,pos:pos,entries:entries}
+}
+/// How many entries of the record the run did not use.
+pub fn unused(r:Replaying)->Int{
+r.entries.len()-r.pos.read(|s|s[0])
+}
+/// The run ended: when it did not use the whole record, say so (a call was dropped or the program ended early) and end with `DIVERGED`.
+pub fn finish(r:Replaying)!io!unsafe!ffi{
+let n=unused(r)
+if n>0{
+let at=r.pos.read(|s|s[0])
+io.eprint("error: replay stopped: the program ended with {n} entries of the record not used; the next is {describe(r.entries[at])}: a call was dropped or the program ended early")
+proc.quit(DIVERGED)
+}
+}
+test"every value has one spelling and reads back"{
+let tab=table()
+let vals=[interp.Rv.RInt(-9223372036854775807),interp.Rv.RInt(0),interp.Rv.RBig(-5),interp.Rv.RBool(true),interp.Rv.RBool(false),interp.Rv.RChar(955),interp.Rv.RUnit,interp.Rv.RStr(""),interp.Rv.RStr("a b\"c\\d\nline \u{3bb}"),interp.Rv.RList([]),interp.Rv.RList([interp.Rv.RInt(0),interp.Rv.RInt(255),interp.Rv.RInt(16)]),interp.Rv.RList([interp.Rv.RInt(256),interp.Rv.RInt(-1)]),interp.Rv.RList([interp.Rv.RStr("x"),interp.Rv.RList([interp.Rv.RUnit])]),interp.Rv.RAgg([interp.Rv.RInt(1),interp.Rv.RStr("p")]),interp.Rv.RVariant(3,[interp.Rv.RInt(1)]),interp.Rv.RRange(-2,9),interp.Rv.RFloat(1.5),interp.Rv.RFloat(-0.0)]
+for v in vals{
+let s=enc(v,tab)
+assert not s.contains(" ")
+assert not s.contains("\n")
+assert enc(decode(s).unwrap(),tab)==s
+}
+assert enc(interp.Rv.RInt(-5),tab)=="i-5"
+assert enc(interp.Rv.RStr("a b"),tab)=="\"a\\x20b\""
+assert enc(interp.Rv.RList([interp.Rv.RInt(1),interp.Rv.RInt(171)]),tab)=="y01ab"
+}
+test"every NaN has one spelling and the sign of zero stays"{
+let tab=table()
+let a=Float.from_bits(9221120237041090560)
+let b=Float.from_bits(9221120237041090561)
+let c=Float.from_bits(-2251799813685248)
+assert a.is_nan()and b.is_nan()and c.is_nan()
+assert enc(interp.Rv.RFloat(a),tab)=="f7ff8000000000000"
+assert enc(interp.Rv.RFloat(b),tab)==enc(interp.Rv.RFloat(a),tab)
+assert enc(interp.Rv.RFloat(c),tab)==enc(interp.Rv.RFloat(a),tab)
+assert enc(interp.Rv.RFloat(-0.0),tab)=="f8000000000000000"
+assert enc(interp.Rv.RFloat(0.0),tab)!=enc(interp.Rv.RFloat(-0.0),tab)
+}
+test"text that is not a value is refused, not guessed"{
+for s in["","i","i-","\"abc","\"a\\x","\"a\\xzz\"","[1]","(i1","y0","fabc","V1","V1(i1","r1..","q","i1x","[i1,]"]{
+assert decode(s).is_none()
+}
+}
+test"the digest depends on every argument and on their kind"{
+let tab=table()
+let a=args_digest([interp.Rv.RInt(5),interp.Rv.RStr("x")],tab)
+assert a.byte_len()==7
+assert args_digest([],tab)=="-"
+assert a==args_digest([interp.Rv.RInt(5),interp.Rv.RStr("x")],tab)
+assert a!=args_digest([interp.Rv.RInt(6),interp.Rv.RStr("x")],tab)
+assert a!=args_digest([interp.Rv.RInt(5),interp.Rv.RStr("y")],tab)
+assert a!=args_digest([interp.Rv.RInt(5)],tab)
+assert args_digest([interp.Rv.RInt(5)],tab)!=args_digest([interp.Rv.RBig(5)],tab)
+assert args_digest([],tab)==args_digest([],tab)
+}
+fn shown(r:Res[interp.Rv,Str])->Str{
+match r{
+ok(v)=>"R{enc(v,table())}"
+err(m)=>"E{enc(interp.Rv.RStr(m),table())}"
+}
+}
+// A world for the tests: a clock that counts and a file that holds a text.
+fn world()->host.Host{
+let clock:Shared[Int]=Shared.new(0)
+|name,a|{
+match name{
+"time.sys_monotonic"=>ok(interp.Rv.RInt(clock.modify(|c|(c+7,c+7))))
+"fs.sys_read"=>ok(interp.Rv.RAgg([interp.Rv.RInt(0),interp.Rv.RList([interp.Rv.RInt(104),interp.Rv.RInt(105)])]))
+"env.sys_get"=>ok(interp.Rv.RAgg([interp.Rv.RBool(true),interp.Rv.RStr("a value")]))
+"net.sys_connect"=>err("refused")
+"task.sys_sim_draw"=>ok(interp.Rv.RInt(-1))
+_=>ok(interp.Rv.RUnit)
+}
+}
+}
+test"a journal that was recorded replays the same answers and a changed argument is named"{
+with fs=fs.memory(){
+let rec=record(world(),"j.rec","p0").unwrap()
+let h=rec.host
+let t1=h("time.sys_monotonic",[])
+let _e=h("env.sys_get",[interp.Rv.RStr("HOME")])
+let t2=h("time.sys_monotonic",[])
+let _f=h("fs.sys_read",[interp.Rv.RStr("f.txt")])
+let _d=h("task.sys_sim_draw",[interp.Rv.RInt(3)])
+let refused=h("net.sys_connect",[interp.Rv.RList([interp.Rv.RInt(1)])])
+close(rec)
+assert shown(t1)=="Ri7"and shown(t2)=="Ri14"
+assert shown(refused)=="E\"refused\""
+let j=load("j.rec").unwrap()
+assert j.program=="p0"and j.entries.len()==6
+assert j.entries[0].starts_with("C 1 time.sys_monotonic 1 ")
+assert j.entries[4].starts_with("S 5 1 3")
+let rep=replay(world(),j)
+let g=rep.host
+assert shown(g("time.sys_monotonic",[]))=="Ri7"
+assert shown(g("env.sys_get",[interp.Rv.RStr("HOME")]))=="R(T,\"a\\x20value\")"
+assert shown(g("time.sys_monotonic",[]))=="Ri14"
+assert unused(rep)==3
+}
+}
+test"a journal is refused before any line of its body is read"{
+with fs=fs.memory(){
+let rec=record(world(),"j.rec","p0").unwrap()
+let _t=rec.host("time.sys_monotonic",[])
+close(rec)
+let good=fs.read_text("j.rec").unwrap()
+assert load("j.rec").is_ok()
+// a header that is not one, an unknown version, a cut file, a changed line, an extra byte
+let _a=fs.write_text("bad1.rec",good.replace("SIQ-JOURNAL 1","SIQ-JOURNAL 2"))
+assert load("bad1.rec").unwrap_err().contains("format `2`")
+let _b=fs.write_text("bad2.rec","hello\n")
+assert load("bad2.rec").unwrap_err().contains("does not begin with")
+let _c=fs.write_text("bad3.rec",good.byte_slice(0,good.byte_len()-20))
+assert load("bad3.rec").is_err()
+let _d=fs.write_text("bad4.rec",good.replace("i7","i8"))
+assert load("bad4.rec").unwrap_err().contains("changed after")
+let _e=fs.write_text("bad5.rec","{good}\u{1}")
+assert load("bad5.rec").is_err()
+let _f=fs.write_text("bad6.rec","")
+assert load("bad6.rec").is_err()
+// a file that is not a journal is not overwritten by a record
+let _g=fs.write_text("src.sq","fn main()\{}\n")
+assert record(world(),"src.sq","p0").is_err()
+assert fs.read_text("src.sq").unwrap()=="fn main()\{}\n"
+}
+}

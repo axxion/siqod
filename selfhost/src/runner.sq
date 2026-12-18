@@ -10,9 +10,11 @@ use pkg.diag
 use pkg.front
 use pkg.host
 use pkg.interp
+use pkg.lower
 use pkg.opt
 use pkg.package
 use pkg.proc
+use pkg.recordhost
 use pkg.sir
 /// The directory at or above the working directory that holds a `siq.toml`: `.`, `..`, `../..`, ...
 pub fn find_package()->Opt[Str]!fs{
@@ -49,9 +51,12 @@ pub json:Bool
 pub copy:Bool
 // `--ceiling LIST` (9.119): the effects the program may perform; empty: no ceiling.
 pub ceiling:Str
+// `--record FILE` / `--replay FILE` (9.364): write the answers of the host to FILE, or serve them from it.
+pub record:Str
+pub replay:Str
 }
 pub fn parse_opts(args:List[Str])->Opts!io!unsafe!ffi{
-var o=Opts{path:"",paths:[],stddir:"",passes:opt.ALL-opt.INLINE,rest:[],json:false,copy:false,ceiling:""}
+var o=Opts{path:"",paths:[],stddir:"",passes:opt.ALL-opt.INLINE,rest:[],json:false,copy:false,ceiling:"",record:"",replay:""}
 var k=1
 while k<args.len(){
 let a=args[k]
@@ -89,6 +94,17 @@ proc.quit(2)
 k+=1
 }else if a.starts_with("--ceiling="){
 o.ceiling=a.byte_slice(10,a.byte_len())
+}else if a=="--record"or a=="--replay"{
+if k+1>=args.len(){
+io.eprint("error: {a} needs the name of a journal file")
+proc.quit(2)
+}
+if a=="--record"{
+o.record=args[k+1]
+}else{
+o.replay=args[k+1]
+}
+k+=1
 }else{
 if o.path.is_empty(){
 o.path=a.replace("\\","/")
@@ -98,6 +114,13 @@ o.paths.push(a.replace("\\","/"))
 k+=1
 }
 o
+}
+/// `--record` and `--replay` belong to `siq run`; a command that takes the other options of a run refuses them (a test has the seed for its record).
+pub fn refuse_journal(o:Opts,command:Str)!io!unsafe!ffi{
+if not o.record.is_empty()or not o.replay.is_empty(){
+io.eprint("error: `--record` and `--replay` are options of `siq run`, not of `siq {command}` (a simulated test has its seed for a record: `siq test --sim --seed N --trace FILE`; siq topic record)")
+proc.quit(2)
+}
 }
 /// What the program needs that the interpreter has not (9.541): `files` when `main` can reach a handle call (`fs.open_with` and what is built on it: the
 /// interpreter has no open file; a memory file system has them, so a program that mixes the two is built too and gives the same lines), `process` when it can reach
@@ -292,10 +315,81 @@ proc.quit(1)
 }
 }
 }
+/// `run --record FILE` and `run --replay FILE` (9.364): the run of `m` over the host of the world, written to a journal or served from one. The
+/// journal is closed when the program ends, by a trap as well; a replay that did not use the whole record, or that was asked something else, ends with 4.
+fn recorded(m:Int,p:lower.Lowered,world:host.Host,o:Opts,text:Str)!fs!env!io!unsafe!ffi!time!net{
+let digest=recordhost.program_digest(text)
+var h=world
+var rec:Opt[recordhost.Recording]=none
+var rep:Opt[recordhost.Replaying]=none
+if not o.record.is_empty(){
+match recordhost.record(world,o.record,digest){
+ok(r)=>{
+h=r.host
+rec=some(r)
+}
+err(e)=>{
+io.eprint("error: {e}")
+proc.quit(2)
+return
+}
+}
+}else{
+match recordhost.load(o.replay){
+ok(j)=>{
+if j.program!=digest{
+io.eprint("error: `{o.replay}` was recorded from another program (digest {j.program}, compiler {j.compiler}); this program has the digest {digest}: a changed program is a new journal (record it again)")
+proc.quit(2)
+return
+}
+let r=recordhost.replay(world,j)
+h=r.host
+rep=some(r)
+}
+err(e)=>{
+io.eprint("error: {e}")
+proc.quit(2)
+return
+}
+}
+}
+var it=interp.new_runner(p.0,p.1,h)
+it.copy_all=o.copy
+let ended=it.call(m,own[])
+match rec{
+some(r)=>recordhost.close(r)
+none=>{}
+}
+match ended{
+ok(_)=>{
+match rep{
+some(r)=>recordhost.finish(r)
+none=>{}
+}
+proc.quit(0)
+}
+err(msg)=>{
+io.eprint("error: {msg}\n  in {it.frames.join("\n  in ")}")
+match rep{
+some(r)=>{
+if recordhost.unused(r)>0{
+recordhost.finish(r)
+}
+}
+none=>{}
+}
+proc.quit(101)
+}
+}
+}
 /// `run [FILE|DIR] [ARGS...] [--no-opt|--opt=LIST] [--always-copy] [--ceiling LIST] [--std DIR] [-- ARGS...]`: run `main` on the interpreter; the
 /// words after the file and those after `--` are the program's arguments, as a native program gets them. A trap prints
 /// `error: message` and the functions it passed through and ends with status 101.
 pub fn cli(args:List[Str])!fs!env!io!unsafe!ffi!time!net{
+if args.contains("--sim"){
+io.eprint("error: `--sim` is a mode of `siq test` (one seed decides the run); `siq run` runs the real world, and `--record FILE` writes what it answered (siq topic record)")
+proc.quit(2)
+}
 let o=parse_opts(args)
 let main_path=match input_of(o.path){
 ok(p)=>p
@@ -362,11 +456,25 @@ err(_)=>{}
 }
 }
 }
+if why!=""and(not o.record.is_empty()or not o.replay.is_empty()){
+io.eprint("error: `--record` and `--replay` work on the interpreter's host calls; this program {if why=="files"{"opens files"}else{"starts a program"}}, so it runs as a native program, which has no host to record (siq topic record)")
+proc.quit(2)
+return
+}
 if why!=""{
 run_built(main_path,o.stddir,prog_args,if why=="files"{"opens files"}else{"starts a program"})
 return
 }
-var it=interp.new_runner(p.0,p.1,host.make(prog_args,true))
+let world=host.make(prog_args,true)
+if not o.record.is_empty()or not o.replay.is_empty(){
+if not o.record.is_empty()and not o.replay.is_empty(){
+io.eprint("error: `--record` and `--replay` do not go together: a run writes a journal or serves one (the replay of a replay is the same journal)")
+proc.quit(2)
+}
+recorded(m,p,world,o,checked.2.text)
+return
+}
+var it=interp.new_runner(p.0,p.1,world)
 it.copy_all=o.copy
 match it.call(m,own[]){
 ok(_)=>proc.quit(0)
