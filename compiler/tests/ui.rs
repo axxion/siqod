@@ -59,6 +59,54 @@ fn the_gallery_is_the_same_natively() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The interface font inside the library (`ui_font.sq`, Base64) is the two font files next to their licence (`compiler/fonts`), and weighs what the budget says.
+#[test]
+fn the_interface_font_is_the_font_files() {
+    let text = std::fs::read_to_string(common::root().join("compiler/std/ui_font.sq")).unwrap();
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (k, file) in ["Inter-Regular-subset.ttf", "Inter-SemiBold-subset.ttf"].into_iter().enumerate() {
+        let ttf = std::fs::read(common::root().join("compiler/fonts").join(file)).unwrap();
+        let quoted = text.split('"').nth(1 + 2 * k).unwrap();
+        let mut want = String::new();
+        for chunk in ttf.chunks(3) {
+            let n = chunk.iter().enumerate().fold(0u32, |a, (i, b)| a | (*b as u32) << (16 - 8 * i));
+            for i in 0..4 {
+                want.push(if i <= chunk.len() { alphabet[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+            }
+        }
+        assert!(quoted == want, "compiler/std/ui_font.sq is not compiler/fonts/{file}; run `python -I compiler/fonts/subset_ui.py Inter-Variable.ttf`");
+        assert!(ttf.len() < 80_000, "{file}: {}", ttf.len());
+    }
+    assert!(std::fs::read_to_string(common::root().join("compiler/fonts/Inter-OFL.txt")).unwrap().contains("SIL OPEN FONT LICENSE Version 1.1"));
+}
+
+/// The interface font is linked into the programs that use `std.ui` and into no other: a program that prints and one that draws with `gfx.Font.default()` do not carry it,
+/// and one that opens a `Ui` does (the data is a function of its module, which a program that does not call it does not link).
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn only_a_program_that_uses_the_ui_carries_the_interface_font() {
+    let text = std::fs::read_to_string(common::root().join("compiler/std/ui_font.sq")).unwrap();
+    let probe = text.split('"').nth(1).unwrap()[3000..3060].to_string();
+    let dir = common::scratch("ui-font-size");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("siq.toml"), "[package]\nname = \"font_size\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"io\", \"ui\"]\n").unwrap();
+    let progs = [
+        ("plain", "use std.io\npub fn main() !io {\n    io.print(\"hi\")\n}\n", false),
+        ("noto", "use std.gfx\nuse std.io\npub fn main() !io {\n    io.print(\"{gfx.Font.default().measure(\"hi\", 16.0)}\")\n}\n", false),
+        ("ui", "use std.ui\nuse std.ui_widgets\nuse std.io\npub fn main() !io !ui {\n    let u = ui.Ui.new(100, 100)\n    u.begin()\n    u.label(\"hi\")\n    u.finish()\n    io.print(u.dump())\n}\n", true),
+    ];
+    for (name, src, carries) in progs {
+        std::fs::write(dir.join(format!("src/{name}.sq")), src).unwrap();
+        let exe = dir.join(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() });
+        let o = common::siq_in(&dir, &["build", &format!("src/{name}.sq"), "-o", &exe.to_string_lossy()]);
+        assert_eq!(o.status, 0, "{name}: {}", o.stderr);
+        let bytes = std::fs::read(&exe).unwrap();
+        let has = bytes.windows(probe.len()).any(|w| w == probe.as_bytes());
+        assert_eq!(has, carries, "{name}: the interface font is {} the program", if has { "in" } else { "not in" });
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The lint (`std.ui_lint`, 5.6f10) finds no error on any scene of the gallery in any theme, and `siq ui check` runs it the way a model does: it builds the program, runs it
 /// with `lint`, prints one line a finding and exits 0 when there is no error (the scenes show every state and so carry warnings: two primary buttons, six type sizes).
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]

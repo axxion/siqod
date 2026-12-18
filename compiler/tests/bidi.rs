@@ -2,8 +2,9 @@
 //! 65536) and of the levels, the visual order and the paragraph levels of pseudo-random texts of every class (six pools, the base direction
 //! automatic, left to right and right to left: 360,000 texts), `expected.txt`; the same on the interpreter (`expected_quick.txt`: 200 texts
 //! a pool and every 16th code point, because the interpreter is slow), natively and on wasm. The Rust crate unicode-bidi 0.3.18 (Unicode 16.0.0,
-//! `tools/oracle`, built offline from the cargo registry) prints the same lines from the other side. The official BidiTest.txt and
-//! BidiCharacterTest.txt were not on the machine. The hand-written cases and the laws (`src/props.sq`, with a `fuzz` block) run on the
+//! `tools/oracle`, built offline from the cargo registry) prints the same lines from the other side. The official BidiCharacterTest.txt of Unicode
+//! 16.0.0 is a CI test (5.6f10): `src/official.sq` runs every 40th of its 91,707 tests, compacted in `src/bididata.sq` by `tools/conformance.py` (the
+//! file is private and not in the repository); `src/full.sq` runs the whole file when the maintainer's archive is there. The hand-written cases and the laws (`src/props.sq`, with a `fuzz` block) run on the
 //! interpreter. The tables are made by `tests/unicode/tools/gen_unicode.py`, which `tests/unicode.rs` runs again.
 
 mod common;
@@ -79,6 +80,37 @@ fn the_known_cases_the_laws_and_the_fuzz_block_hold() {
     let o = common::siq_in(&dir, &["test", "src/props.sq", "--jobs", "4"]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
     assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The official BidiCharacterTest of Unicode 16.0.0: the compacted sample passes in full, on the interpreter.
+#[test]
+fn the_official_bidi_character_test_sample_passes() {
+    let dir = package("bidi-official");
+    let o = common::siq_in(&dir, &["test", "src/official.sq", "--jobs", "4"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The whole official file (91,707 tests), built natively, when the maintainer's archive is in the tree (it is private: skipped otherwise).
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_whole_official_bidi_character_test_passes_when_it_is_there() {
+    let zip = common::root().join("docs/kituplar/serbest5/unicode-16.0.0-ucd.zip");
+    let py = ["python3", "python"].into_iter().find(|p| Command::new(p).arg("--version").output().map(|o| o.status.success()).unwrap_or(false));
+    let Some(py) = py.filter(|_| zip.exists()) else { return eprintln!("skipped: the Unicode archive is private and not in this tree") };
+    let dir = package("bidi-full");
+    let file = dir.join("BidiCharacterTest.txt");
+    let code = "import sys,zipfile;open(sys.argv[2],'wb').write(zipfile.ZipFile(sys.argv[1]).read('BidiCharacterTest.txt'))";
+    let x = Command::new(py).args(["-I", "-c", code]).arg(&zip).arg(&file).output().unwrap();
+    assert!(x.status.success(), "{}", String::from_utf8_lossy(&x.stderr));
+    let exe = dir.join(if cfg!(windows) { "full.exe" } else { "full" });
+    let o = common::siq_in(&dir, &["build", "src/full.sq", "-o", &exe.to_string_lossy()]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let ran = Command::new(&exe).arg(&file).output().unwrap();
+    let out = common::text(&ran.stdout);
+    assert!(ran.status.success() && out.contains("91707 tests 0 failed"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

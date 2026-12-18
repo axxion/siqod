@@ -88,6 +88,30 @@ fn the_laws_and_the_known_cases_hold() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The official break tests of Unicode 16.0.0 and 18.0.0 (`src/conformance.sq`, compacted copies in `src/conformance_data.sq`): the line break test passes in full, the
+/// word and sentence tests of 18.0.0 pass in full, and the tests that differ are the listed ones, which are differences of Unicode version in the data (5.6f10, 6.6c5, 9.160).
+#[test]
+fn the_official_break_tests_agree_except_where_the_version_differs() {
+    let dir = package("unicode-conformance");
+    let o = common::siq_in(&dir, &["test", "src/conformance.sq", "--jobs", "4"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The compacted copies are what `tools/conformance.py` makes of the archives (the archives are private, in `docs/kituplar`: skipped without them or without Python).
+#[test]
+fn the_compacted_conformance_files_are_what_the_archives_give() {
+    let (a, b) = (common::root().join("docs/kituplar/serbest5/unicode-16.0.0-ucd.zip"), common::root().join("docs/kituplar/free3/unicode/UCD-18.0.0.zip"));
+    let Some(py) = python() else { return eprintln!("skipped: no Python") };
+    if !a.exists() || !b.exists() {
+        return eprintln!("skipped: the Unicode archives are private and not in this tree");
+    }
+    let script = common::root().join("compiler/tests/unicode/tools/conformance.py");
+    let o = Command::new(py).args(["-I"]).arg(&script).arg(&a).arg(&b).arg("--check").output().unwrap();
+    assert!(o.status.success(), "the compacted conformance data is not what the archives give; run tools/conformance.py: {}", String::from_utf8_lossy(&o.stdout));
+}
+
 /// Runs a golden script: `None` when the tool is missing or says (status 77) that its data is not the version of the tables.
 fn oracle(cmd: &str, args: &[&str]) -> Option<String> {
     let o = match Command::new(cmd).args(args).output() {
