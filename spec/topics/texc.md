@@ -58,3 +58,7 @@ A BC5 sample is `(x, y, 0, 1)` (the rule of Vulkan); BC1 `(r, g, b, 1)` or alpha
 ## Errors
 
 `VK080` the device cannot use the format, `VK085` a compressed format as a colour target, `VK053` the wrong number of bytes, `GPU085` on `gpu.soft`: a compressed texture as a TARGET, with `generate_mips`, or copied to a buffer; `GPU061` the wrong number of bytes.
+
+## Shrinking an image
+
+`cv.draw_image` reads one point of the source, which aliases above about 2x. `cv.draw_image_box(img, x, y, w, h, alpha)` (also on `gfx.Scene`) averages the covered area first (`img.box_down(w, h)`, exact integers, the same everywhere); `img.mips()` and `img.level_for(w, h)` keep a chain for a picture drawn small and often.

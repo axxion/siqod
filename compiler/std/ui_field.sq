@@ -214,3 +214,357 @@ _=>ui_field.Done{edit:self,clip:none_clip,handled:false,changed:false}
 fn is_word(ch:Char)->Bool{
 ch.is_alpha() or ch.is_digit() or ch=='_'
 }
+
+// ---- the editing model of a multi-line field (`Ui.area`) ----
+// A text of lines (separated by `\n`; `\r\n` and `\r` are line breaks too and are written as `\n` when the field changes the text), a caret and an anchor, each a line and a grapheme offset in it (UAX #29:
+// a letter with its marks, an emoji sequence and `\r\n` are one step), and a goal column in pixels that up and down keep. Pure functions on values, as the one-line model is; what needs the face (the wrapped rows,
+// where a click lands) takes a `Vw`. Word jumps go by the word segments of UAX #29.
+
+/// Most bytes of text a multi-line field takes, most lines, and the most characters in a line: a text over them is refused with a problem (the field then shows and edits nothing, the program's text is kept).
+pub const AREA_BYTES:Int=1048576
+pub const AREA_LINES:Int=100000
+pub const AREA_COLS:Int=16384
+
+/// The text of a multi-line field as lines (at least one).
+pub fn area_split(text:Str)->List[Str]{
+if text.contains("\r"){
+text.replace("\r\n","\n").replace("\r","\n").split("\n")
+}else{
+text.split("\n")
+}
+}
+
+/// A multi-line text being edited: the lines, the caret and the anchor (the selection is between them) and the goal column of a vertical move (-1: none).
+@derive(Eq,Show)
+pub struct Area{
+pub lines:List[Str]
+pub cl:Int
+pub cc:Int
+pub al:Int
+pub ac:Int
+pub want:Int
+}
+
+/// What the face says about the text of a field: its size in pixels per em, the width the rows may have, whether they wrap, and the height of a row.
+pub struct Vw{
+pub font:gfx.Font
+pub px:Float
+pub width:Float
+pub wrap:Bool
+pub lh:Int
+}
+
+/// The byte offset of the grapheme boundary `col` of `s` (the end of the line past the last).
+pub fn col_byte(s:Str,col:Int)->Int{
+if col<=0{
+return 0
+}
+let b=unicode.grapheme_breaks(s)
+b[math.min(col,b.len()-1)]
+}
+/// The grapheme offset of the cluster that holds the byte offset `at` of `s`.
+pub fn byte_col(s:Str,at:Int)->Int{
+let b=unicode.grapheme_breaks(s)
+var k=0
+while k+1<b.len() and b[k+1]<=at{
+k+=1
+}
+k
+}
+/// The number of grapheme clusters of `s`.
+pub fn glen(s:Str)->Int{
+unicode.grapheme_count(s)
+}
+
+impl ui_field.Area{
+/// An edit of `text` with the caret and anchor where they were (kept in range).
+pub fn of(text:Str,cl:Int,cc:Int,al:Int,ac:Int,want:Int)->ui_field.Area{
+let lines=ui_field.area_split(text)
+let n=lines.len()
+let l1=math.min(math.max(cl,0),n-1)
+let l2=math.min(math.max(al,0),n-1)
+ui_field.Area{lines:lines,cl:l1,cc:math.min(math.max(cc,0),ui_field.glen(lines[l1])),al:l2,ac:math.min(math.max(ac,0),ui_field.glen(lines[l2])),want:want}
+}
+/// The whole text.
+pub fn text(self)->Str{
+self.lines.join("\n")
+}
+/// Whether something is selected.
+pub fn has_selection(self)->Bool{
+self.cl!=self.al or self.cc!=self.ac
+}
+/// The selection as `(line, offset, line, offset)` from its start to its end.
+pub fn range(self)->(Int,Int,Int,Int){
+if self.al<self.cl or (self.al==self.cl and self.ac<=self.cc){
+(self.al,self.ac,self.cl,self.cc)
+}else{
+(self.cl,self.cc,self.al,self.ac)
+}
+}
+/// The selected text, lines joined by `\n`.
+pub fn selected(self)->Str{
+let r=self.range()
+if r.0==r.2{
+let b=ui_field.col_byte(self.lines[r.0],r.1)
+let e=ui_field.col_byte(self.lines[r.0],r.3)
+return self.lines[r.0].byte_slice(b,e)
+}
+var out=[self.lines[r.0].byte_slice(ui_field.col_byte(self.lines[r.0],r.1),self.lines[r.0].byte_len())]
+for k in r.0+1..r.2{
+out.push(self.lines[k])
+}
+out.push(self.lines[r.2].byte_slice(0,ui_field.col_byte(self.lines[r.2],r.3)))
+out.join("\n")
+}
+/// The number of characters (code points) before the selection's start in the whole text: where an edit begins, for the log.
+pub fn offset(self)->Int{
+let r=self.range()
+var n=0
+for k in 0..r.0{
+n+=self.lines[k].len()+1
+}
+n+self.lines[r.0].byte_slice(0,ui_field.col_byte(self.lines[r.0],r.1)).len()
+}
+/// The selection replaced by `s` (line breaks of `s` are kept as lines), the caret after it.
+pub fn put(self,s:Str)->ui_field.Area{
+let r=self.range()
+let parts=ui_field.area_split(s)
+let pre=self.lines[r.0].byte_slice(0,ui_field.col_byte(self.lines[r.0],r.1))
+let suf=self.lines[r.2].byte_slice(ui_field.col_byte(self.lines[r.2],r.3),self.lines[r.2].byte_len())
+var out:List[Str]=[]
+for k in 0..r.0{
+out.push(self.lines[k])
+}
+var cl=r.0
+var cc=0
+if parts.len()==1{
+out.push(pre+parts[0]+suf)
+cc=ui_field.glen(pre+parts[0])
+}else{
+out.push(pre+parts[0])
+for k in 1..parts.len()-1{
+out.push(parts[k])
+}
+out.push(parts[parts.len()-1]+suf)
+cl=r.0+parts.len()-1
+cc=ui_field.glen(parts[parts.len()-1])
+}
+for k in r.2+1..self.lines.len(){
+out.push(self.lines[k])
+}
+ui_field.Area{lines:out,cl:cl,cc:cc,al:cl,ac:cc,want:-1}
+}
+/// Moves the caret to `line`, `col` (kept in range); the anchor follows unless `extend`; `want` is the goal column of a vertical move (-1: the next one measures it).
+pub fn go(self,line:Int,col:Int,extend:Bool,want:Int)->ui_field.Area{
+let l=math.min(math.max(line,0),self.lines.len()-1)
+let c=math.min(math.max(col,0),ui_field.glen(self.lines[l]))
+ui_field.Area{lines:self.lines,cl:l,cc:c,al:if extend{self.al}else{l},ac:if extend{self.ac}else{c},want:want}
+}
+/// The caret one grapheme before `(line, col)`: the end of the line before at the start of a line.
+pub fn before(self,line:Int,col:Int)->(Int,Int){
+if col>0{
+(line,col-1)
+}else if line>0{
+(line-1,ui_field.glen(self.lines[line-1]))
+}else{
+(0,0)
+}
+}
+/// The caret one grapheme after `(line, col)`.
+pub fn after(self,line:Int,col:Int)->(Int,Int){
+if col<ui_field.glen(self.lines[line]){
+(line,col+1)
+}else if line+1<self.lines.len(){
+(line+1,0)
+}else{
+(line,col)
+}
+}
+/// The start of the word before `(line, col)` (the segments of UAX #29 that hold a letter or a digit; at the start of a line, the end of the one before).
+pub fn word_before(self,line:Int,col:Int)->(Int,Int){
+if col<=0{
+if line<=0{
+return (0,0)
+}
+return (line-1,ui_field.glen(self.lines[line-1]))
+}
+let s=self.lines[line]
+let b=unicode.word_breaks(s)
+let at=ui_field.col_byte(s,col)
+var k=b.len()-1
+while k>0 and b[k]>=at{
+k-=1
+}
+while k>0 and not ui_field.is_word_seg(s.byte_slice(b[k],b[k+1])){
+k-=1
+}
+(line,ui_field.byte_col(s,b[k]))
+}
+/// The end of the word after `(line, col)` (at the end of a line, the start of the next).
+pub fn word_after(self,line:Int,col:Int)->(Int,Int){
+let s=self.lines[line]
+let n=ui_field.glen(s)
+if col>=n{
+if line+1>=self.lines.len(){
+return (line,n)
+}
+return (line+1,0)
+}
+let b=unicode.word_breaks(s)
+let at=ui_field.col_byte(s,col)
+var k=0
+while k+2<b.len() and b[k+1]<=at{
+k+=1
+}
+while k+2<b.len() and not ui_field.is_word_seg(s.byte_slice(b[k],b[k+1])){
+k+=1
+}
+(line,ui_field.byte_col(s,b[k+1]))
+}
+/// The word (or the run of spaces or marks) around `(line, col)` selected: a double click.
+pub fn select_word(self,line:Int,col:Int)->ui_field.Area{
+let l=math.min(math.max(line,0),self.lines.len()-1)
+let s=self.lines[l]
+let n=ui_field.glen(s)
+if n==0{
+return self.go(l,0,false,-1)
+}
+let b=unicode.word_breaks(s)
+let at=ui_field.col_byte(s,math.min(col,n-1))
+var k=0
+while k+2<b.len() and b[k+1]<=at{
+k+=1
+}
+let a=ui_field.byte_col(s,b[k])
+let e=ui_field.byte_col(s,b[k+1])
+ui_field.Area{lines:self.lines,cl:l,cc:e,al:l,ac:a,want:-1}
+}
+/// Selects everything.
+pub fn select_all(self)->ui_field.Area{
+let last=self.lines.len()-1
+ui_field.Area{lines:self.lines,cl:last,cc:ui_field.glen(self.lines[last]),al:0,ac:0,want:-1}
+}
+}
+
+fn is_word_seg(seg:Str)->Bool{
+for ch in seg.chars(){
+if unicode.is_alphabetic(ch) or unicode.is_number(ch){
+return true
+}
+}
+false
+}
+
+// ---- rows: where the lines break when they wrap, and the places in them ----
+/// The byte offsets where the rows of `line` start (the first is 0): one row when it does not wrap or fits, else the line is cut at the break opportunities of UAX #14 (a word that is wider than a row is cut
+/// between graphemes). The spaces at the end of a row do not count towards its width and stay on it, so every byte of the line is on a row and a caret can be anywhere. The widths of the pieces are added, so a kerning
+/// pair across a space is ignored (a pixel at most).
+pub fn row_starts(v:ui_field.Vw,line:Str)->List[Int]{
+if not v.wrap or line.byte_len()<2 or v.font.measure(line,v.px)<=v.width{
+return [0]
+}
+var starts=[0]
+let br=unicode.line_breaks(line)
+var w=0.0
+for k in 1..br.len(){
+let seg=line.byte_slice(br[k-1],br[k])
+let full=v.font.measure(seg,v.px)
+let vis=v.font.measure(seg.trim_end(),v.px)
+if w+vis<=v.width{
+w+=full
+continue
+}
+if w>0.0{
+starts.push(br[k-1])
+w=0.0
+if vis<=v.width{
+w=full
+continue
+}
+}
+// a piece wider than a row: as many graphemes as fit on each
+let gb=unicode.grapheme_breaks(seg)
+var cur=0.0
+for g in 1..gb.len(){
+let gw=v.font.measure(seg.byte_slice(gb[g-1],gb[g]),v.px)
+if cur+gw>v.width and cur>0.0{
+starts.push(br[k-1]+gb[g-1])
+cur=0.0
+}
+cur+=gw
+}
+w=cur
+}
+starts
+}
+/// The row of the line (its starts) that holds the byte offset `at`: a caret at the start of a row belongs to it.
+pub fn row_of(starts:List[Int],at:Int)->Int{
+var r=0
+while r+1<starts.len() and starts[r+1]<=at{
+r+=1
+}
+r
+}
+/// The end of row `r` of a line `n` bytes long.
+pub fn row_end(starts:List[Int],r:Int,n:Int)->Int{
+if r+1<starts.len(){
+starts[r+1]
+}else{
+n
+}
+}
+/// The pixels from the left of row `r` to the byte offset `at` of `line`.
+pub fn row_x(v:ui_field.Vw,line:Str,starts:List[Int],r:Int,at:Int)->Float{
+let a=starts[r]
+let part=line.byte_slice(a,math.max(a,at))
+v.font.measure(part,v.px)
+}
+/// The byte offset in row `r` of `line` nearest to `x` pixels from its left, on a grapheme boundary and, in a row that is followed by another, not at its end (that place is the start of the next).
+pub fn row_at(v:ui_field.Vw,line:Str,starts:List[Int],r:Int,x:Float)->Int{
+let a=starts[r]
+let e=ui_field.row_end(starts,r,line.byte_len())
+let row=line.byte_slice(a,e)
+let gb=unicode.grapheme_breaks(row)
+var best=0
+var dist=-1.0
+for g in 0..gb.len(){
+if g==gb.len()-1 and r+1<starts.len() and g>0{
+break
+}
+let dx=v.font.measure(row.byte_slice(0,gb[g]),v.px)-x
+let d=if dx<0.0{0.0-dx}else{dx}
+if dist<0.0 or d<dist{
+dist=d
+best=gb[g]
+}
+}
+a+best
+}
+
+impl ui_field.Area{
+/// The caret one row up or down (`dir` -1 or 1): in the same line when it wraps, else in the next one; at the first row to the start of the text, at the last to its end. The goal column is kept.
+pub fn vmove(self,v:ui_field.Vw,dir:Int,extend:Bool)->ui_field.Area{
+let s=self.lines[self.cl]
+let starts=ui_field.row_starts(v,s)
+let at=ui_field.col_byte(s,self.cc)
+let r=ui_field.row_of(starts,at)
+var x=if self.want>=0{self.want.to[Float]()}else{ui_field.row_x(v,s,starts,r,at)}
+let r2=r+dir
+if r2>=0 and r2<starts.len(){
+let p=ui_field.row_at(v,s,starts,r2,x)
+return self.go(self.cl,ui_field.byte_col(s,p),extend,x.to[Int]())
+}
+let l2=self.cl+dir
+if l2<0{
+return self.go(0,0,extend,-1)
+}
+if l2>=self.lines.len(){
+return self.go(self.cl,ui_field.glen(s),extend,-1)
+}
+let t=self.lines[l2]
+let st=ui_field.row_starts(v,t)
+let rr=if dir>0{0}else{st.len()-1}
+let p=ui_field.row_at(v,t,st,rr,x)
+self.go(l2,ui_field.byte_col(t,p),extend,x.to[Int]())
+}
+}

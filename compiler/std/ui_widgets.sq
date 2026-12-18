@@ -365,11 +365,22 @@ changed=true
 e=ui_field.Edit{text:a.s,caret:a.s.len(),anchor:a.s.len()}
 changed=true
 }else if a.kind==10 or a.kind==11{
-let rel=a.n-12+k.scroll
+let rel=math.min(math.max(a.n,-1000000000),1000000000)-12+k.scroll
 let p=c.font.index_at(shown,16.0,rel.to[Float]())
 e=e.go(p,a.kind==11 or a.mods&1!=0)
+}else if a.kind==16{
+// A_SELECT: the caret at the offset `m` (the line is 0), the anchor at the offset after `0:` in the text, if there is one
+let q=math.min(math.max(a.m,0),e.text.len())
+var from=q
+if a.s.starts_with("0:"){
+from=math.min(math.max(match a.s.byte_slice(2,a.s.byte_len()).parse_int(){
+some(v)=>v
+none=>q
+},0),e.text.len())
+}
+e=ui_field.Edit{text:e.text,caret:q,anchor:from}
 }else if a.kind==12{
-e=e.select_word(c.font.index_at(shown,16.0,(a.n-12+k.scroll).to[Float]()))
+e=e.select_word(c.font.index_at(shown,16.0,(math.min(math.max(a.n,-1000000000),1000000000)-12+k.scroll).to[Float]()))
 }else if a.kind==9{
 let d=e.key(a.s,a.mods,c.clipboard)
 e=d.edit
@@ -387,7 +398,11 @@ changed=true
 }
 // keep the caret in view
 let shown=if secret{"•".repeat(e.text.len())}else{e.text}
-let vw=math.max(8,c.cur[i].w-24)
+let pw=match ui.prev_node(c,id){
+some(p)=>p.w
+none=>0
+}
+let vw=if pw>0{math.max(8,pw-24)}else{1000000}
 let cx=c.font.x_at(shown,16.0,e.caret).ceil().to[Int]()
 var sx=k.scroll
 if cx-sx>vw-2{
@@ -429,6 +444,396 @@ pub fn secret(self,label:Str,mut s:Str)->Bool !ui{
 self.field_of(label,mut s,true)
 }
 
+}
+
+// ---- multi-line text fields ----
+/// The row `n` rows after (negative: before) the row `r` of line `l`, kept inside the text.
+fn step_rows(v:ui_field.Vw,lines:List[Str],l:Int,r:Int,n:Int)->(Int,Int){
+var ll=l
+var rr=r
+var m=math.min(math.max(n,-10000),10000)
+while m>0{
+let cnt=ui_field.row_starts(v,lines[ll]).len()
+if rr+1<cnt{
+rr+=1
+}else if ll+1<lines.len(){
+ll+=1
+rr=0
+}else{
+break
+}
+m-=1
+}
+while m<0{
+if rr>0{
+rr-=1
+}else if ll>0{
+ll-=1
+rr=ui_field.row_starts(v,lines[ll]).len()-1
+}else{
+break
+}
+m+=1
+}
+(ll,rr)
+}
+/// The top row that shows the caret `(cl, cc)` when the view starts at `(tl, tr)` and holds `vr` rows.
+fn show_caret(v:ui_field.Vw,lines:List[Str],cl:Int,cc:Int,tl:Int,tr:Int,vr:Int)->(Int,Int){
+let s=lines[cl]
+let r=ui_field.row_of(ui_field.row_starts(v,s),ui_field.col_byte(s,cc))
+if cl<tl or (cl==tl and r<tr){
+return (cl,r)
+}
+if cl-tl>=vr{
+return ui_widgets.step_rows(v,lines,cl,r,-(vr-1))
+}
+var l=tl
+var rr=tr
+var cnt=0
+while (l<cl or (l==cl and rr<r)) and cnt<vr{
+if rr+1<ui_field.row_starts(v,lines[l]).len(){
+rr+=1
+}else{
+l+=1
+rr=0
+}
+cnt+=1
+}
+if cnt>=vr{
+return ui_widgets.step_rows(v,lines,cl,r,-(vr-1))
+}
+(tl,tr)
+}
+/// What an edit of a multi-line field did to the text, for the log.
+fn change_of(ar:ui_field.Area,ins:Str,origin:Int)->ui_node.Change{
+let r=ar.range()
+ui_node.Change{at:ar.offset(),removed:ar.selected(),inserted:ins.replace("\r\n","\n").replace("\r","\n"),line:r.0,col:r.1,aline:ar.al,acol:ar.ac,origin:origin}
+}
+fn pack(line:Int,col:Int)->Int{
+line*65536+col
+}
+
+impl ui.Ui{
+fn area_of(self,label:Str,mut s:Str,secret:Bool,log:Bool)->(Bool,List[ui_node.Change]){
+let r=self.cx.lock(|mut c| {
+let i=ui.add(mut c,16,label,label)
+c.cur[i].flags=c.cur[i].flags|4194304
+if secret{
+c.cur[i].flags=c.cur[i].flags|1024
+}
+let id=c.cur[i].id
+let hint=c.hint
+c.hint=""
+let wrap=c.cur[i].flags&262144!=0
+var k=ui.kept_of(c,id)
+let m=ui.meter(c)
+let sz=ui_theme.scaled(16,c.ts)
+let lh=ui_layout.line(sz)
+let lab=if label.is_empty(){0}else{ui_layout.lab(m)}
+let hint_h=if hint.is_empty(){0}else{ui_layout.lab(m)}
+// the box as the user saw it (the layout of this frame is not known yet); 240 by five lines at the start
+var w=if c.cur[i].sw>=0{c.cur[i].sw}else{240}
+var h=if c.cur[i].sh>=0{c.cur[i].sh}else{lab+lh*5+16+hint_h}
+match ui.prev_node(c,id){
+some(p)=>{
+if p.w>0 and p.h>0{
+w=p.w
+h=p.h
+}
+}
+none=>{}
+}
+let vr=math.max(1,(h-lab-hint_h-16)/lh)
+let v=ui_field.Vw{font:c.font,px:sz.to[Float](),width:math.max(8,w-24).to[Float](),wrap:wrap,lh:lh}
+// a text that is too big is refused with a problem: the field shows and edits nothing, the program's text is kept
+var refused=s.byte_len()>ui_field.AREA_BYTES
+var ar=ui_field.Area.of("",0,0,0,0,-1)
+if not refused{
+ar=ui_field.Area.of(s,k.caret/65536,k.caret%65536,k.anchor/65536,k.anchor%65536,k.aux-1)
+if ar.lines.len()>ui_field.AREA_LINES{
+refused=true
+}else{
+for ln in ar.lines{
+if ln.byte_len()>ui_field.AREA_COLS and ln.len()>ui_field.AREA_COLS{
+refused=true
+break
+}
+}
+}
+if refused{
+ar=ui_field.Area.of("",0,0,0,0,-1)
+}
+}
+if refused{
+c.problems.push("the text of the field \"{ui_node.safe(label,40)}\" is over {ui_field.AREA_BYTES} bytes, {ui_field.AREA_LINES} lines or {ui_field.AREA_COLS} characters in a line: it is shown empty and not edited")
+}
+var total=s.byte_len()
+var tl=k.scroll/65536
+var tr=k.scroll%65536
+var hx=k.open
+let fl=c.cur[i].flags
+var changed=false
+var moved=false
+var changes:List[ui_node.Change]=[]
+if fl&(1|2048)==0 and not refused{
+for a in ui.take_edits(mut c,id){
+moved=true
+let shift=a.mods&1!=0
+let cmd=a.mods&10!=0
+var next=ar
+var ins:Opt[Str]=none
+if a.kind==8{
+ins=some(a.s)
+}else if a.kind==3{
+next=ar.select_all()
+ins=some(a.s)
+}else if a.kind==10 or a.kind==11 or a.kind==12{
+let ay=math.min(math.max(a.m,-1000000000),1000000000)
+let ax=math.min(math.max(a.n,-1000000000),1000000000)
+let lr=ui_widgets.step_rows(v,ar.lines,tl,tr,math.max(0,(ay-lab-8)/lh))
+let ln=ar.lines[lr.0]
+let st=ui_field.row_starts(v,ln)
+let at=ui_field.row_at(v,ln,st,lr.1,math.max(0,ax-12+hx).to[Float]())
+let col=ui_field.byte_col(ln,at)
+if a.kind==12{
+next=ar.select_word(lr.0,col)
+}else{
+next=ar.go(lr.0,col,a.kind==11 or shift,-1)
+}
+}else if a.kind==16{
+let ls=math.min(math.max(a.n,0),ar.lines.len()-1)
+next=ar.go(ls,a.m,false,-1)
+if a.s.contains(":"){
+let parts=a.s.split(":")
+let pl=match parts[0].parse_int(){
+some(q)=>q
+none=>0
+}
+let pc=match parts[1].parse_int(){
+some(q)=>q
+none=>0
+}
+let al=math.min(math.max(pl,0),ar.lines.len()-1)
+let ac=math.min(math.max(pc,0),ui_field.glen(ar.lines[al]))
+next=ui_field.Area{lines:next.lines,cl:next.cl,cc:next.cc,al:al,ac:ac,want:-1}
+}
+}else if a.kind==9{
+match a.s{
+"ArrowLeft"=>{
+if ar.has_selection() and not shift and not cmd{
+let q=ar.range()
+next=ar.go(q.0,q.1,false,-1)
+}else{
+let q=if cmd{ar.word_before(ar.cl,ar.cc)}else{ar.before(ar.cl,ar.cc)}
+next=ar.go(q.0,q.1,shift,-1)
+}
+}
+"ArrowRight"=>{
+if ar.has_selection() and not shift and not cmd{
+let q=ar.range()
+next=ar.go(q.2,q.3,false,-1)
+}else{
+let q=if cmd{ar.word_after(ar.cl,ar.cc)}else{ar.after(ar.cl,ar.cc)}
+next=ar.go(q.0,q.1,shift,-1)
+}
+}
+"ArrowUp"=>{
+next=ar.vmove(v,-1,shift)
+}
+"ArrowDown"=>{
+next=ar.vmove(v,1,shift)
+}
+"PageUp"=>{
+next=ar
+for _q in 0..vr{
+next=next.vmove(v,-1,shift)
+}
+}
+"PageDown"=>{
+next=ar
+for _q in 0..vr{
+next=next.vmove(v,1,shift)
+}
+}
+"Home"=>{
+next=if cmd{ar.go(0,0,shift,-1)}else{ar.go(ar.cl,0,shift,-1)}
+}
+"End"=>{
+let last=ar.lines.len()-1
+next=if cmd{ar.go(last,ui_field.glen(ar.lines[last]),shift,-1)}else{ar.go(ar.cl,ui_field.glen(ar.lines[ar.cl]),shift,-1)}
+}
+"Enter"=>{
+ins=some("\n")
+}
+"NumpadEnter"=>{
+ins=some("\n")
+}
+"Backspace"=>{
+if not ar.has_selection(){
+let q=if cmd{ar.word_before(ar.cl,ar.cc)}else{ar.before(ar.cl,ar.cc)}
+next=ar.go(q.0,q.1,true,-1)
+}
+ins=some("")
+}
+"Delete"=>{
+if not ar.has_selection(){
+let q=if cmd{ar.word_after(ar.cl,ar.cc)}else{ar.after(ar.cl,ar.cc)}
+next=ar.go(q.0,q.1,true,-1)
+}
+ins=some("")
+}
+"KeyA"=>{
+if cmd{
+next=ar.select_all()
+}
+}
+"KeyC"=>{
+if cmd and ar.has_selection(){
+c.clipboard=ar.selected()
+}
+}
+"KeyX"=>{
+if cmd and ar.has_selection(){
+c.clipboard=ar.selected()
+ins=some("")
+}
+}
+"KeyV"=>{
+if cmd{
+ins=some(c.clipboard)
+}
+}
+_=>{}
+}
+}
+match ins{
+some(t)=>{
+let removed=next.selected().byte_len()
+let grown=total-removed+t.byte_len()
+if grown>ui_field.AREA_BYTES or next.lines.len()+t.split("\n").len()>ui_field.AREA_LINES{
+c.problems.push("an edit of the field \"{ui_node.safe(label,40)}\" would make it over its limits: it was refused")
+}else{
+let done=next.put(t)
+if done.lines[done.cl].len()>ui_field.AREA_COLS{
+c.problems.push("an edit of the field \"{ui_node.safe(label,40)}\" would make a line over its limit: it was refused")
+}else{
+if log and not secret and (removed>0 or not t.is_empty()){
+changes.push(ui_widgets.change_of(next,t,a.origin))
+}
+ar=done
+total=grown
+changed=true
+}
+}
+}
+none=>{
+ar=next
+}
+}
+}
+}
+for a in ui.take_all(mut c,id,6){
+let rows=if a.n>0{math.max(1,a.n/lh)}else if a.n<0{math.min(-1,a.n/lh)}else{0}
+let t=ui_widgets.step_rows(v,ar.lines,tl,tr,rows)
+tl=t.0
+tr=t.1
+if not wrap{
+hx=math.max(0,hx+math.min(math.max(a.m,-1000000),1000000))
+}
+}
+// the caret stays in view after what the user did to it
+if moved{
+let top=ui_widgets.show_caret(v,ar.lines,ar.cl,ar.cc,tl,tr,vr)
+tl=top.0
+tr=top.1
+if not wrap{
+let cs=ar.lines[ar.cl]
+let cx=ui_field.row_x(v,cs,[0],0,ui_field.col_byte(cs,ar.cc)).ceil().to[Int]()
+let iw=math.max(8,w-24)
+if cx-hx>iw-2{
+hx=cx-iw+2
+}
+if cx<hx{
+hx=cx
+}
+}
+}
+// the top row is a row of the text
+tl=math.min(math.max(tl,0),ar.lines.len()-1)
+tr=math.min(math.max(tr,0),ui_field.row_starts(v,ar.lines[tl]).len()-1)
+if wrap{
+hx=0
+}
+hx=math.max(0,hx)
+k.caret=ui_widgets.pack(ar.cl,ar.cc)
+k.anchor=ui_widgets.pack(ar.al,ar.ac)
+k.scroll=ui_widgets.pack(tl,tr)
+k.open=hx
+k.aux=if ar.want>=0{ar.want+1}else{0}
+ui.keep(mut c,id,k)
+c.cur[i].num=ar.cl
+c.cur[i].hi=ar.cc
+c.cur[i].lo=ar.al
+c.cur[i].cw=ar.ac
+c.cur[i].variant=ui_widgets.pack(tl,tr)
+c.cur[i].aux=hx
+let text=if changed{ar.text()}else if refused{""}else{s}
+if secret{
+// the text is never in the tree: the shape of it is, as bullets (what is drawn), one per grapheme and the line breaks kept
+var shape:List[Str]=[]
+for ln in ar.lines{
+shape.push("•".repeat(ui_field.glen(ln)))
+}
+let s_shape=ui.str(mut c,shape.join("\n"))
+c.cur[i].icon=s_shape
+}
+let s_value=ui.str(mut c,if secret{""}else{text})
+c.cur[i].value=s_value
+let s_hint=ui.str(mut c,hint)
+c.cur[i].hint=s_hint
+(text,changed,changes)
+})
+if r.1{
+s=r.0
+}
+(r.1,r.2)
+}
+/// A text field of several lines named `label`: Enter starts a new line, the arrows, Home, End, PageUp, PageDown and Ctrl with them move the caret (Shift extends the selection), the pointer places it and a double
+/// click selects a word; a caret and an anchor are a line and a grapheme offset (UAX #29, `Ui.caret`), the view scrolls to keep the caret in sight and by the wheel. `wrap()` before it wraps the rows at the width of the box
+/// (else a row goes on and scrolls sideways). The text is `s` with `\n` between lines (`\r\n` and `\r` count as breaks and are written as `\n` once the field changes the text); it changes as the user types and the result is
+/// true when it did. A text over 1 MiB, 100,000 lines or 16,384 characters in a line is refused with a problem. The box is 240 by five lines unless `w` and `h` say otherwise. Tab moves the focus (paste a tab to insert one).
+/// The tree actions are those of a one-line field (`A_SET`, `A_TEXT`, `A_KEY`, `A_CARET`, `A_DRAG`, `A_DOUBLE`, `Ui.act_at`) and `A_SELECT`, `A_SCROLL`.
+@performs(ui)
+pub fn area(self,label:Str,mut s:Str)->Bool !ui{
+let r=self.area_of(label,mut s,false,false)
+r.0
+}
+/// A multi-line field for a secret (a key, a note): the text is never in the tree, a dump or the picture (bullets are drawn, one per grapheme, the line breaks kept), and it has no log.
+@performs(ui)
+pub fn secret_area(self,label:Str,mut s:Str)->Bool !ui{
+let r=self.area_of(label,mut s,true,false)
+r.0
+}
+/// `area`, and the changes it made to the text this frame, one record each in order (`ui_node.Change`: where, what was removed and what was put, and the caret before): what an undo stack of the program needs.
+@performs(ui)
+pub fn area_log(self,label:Str,mut s:Str)->List[ui_node.Change] !ui{
+let r=self.area_of(label,mut s,false,true)
+r.1
+}
+/// The caret and the anchor of the multi-line field `id` as `(line, offset, line, offset)` (graphemes), as the last frame left them.
+pub fn caret(self,id:Int)->Opt[(Int,Int,Int,Int)]{
+self.cx.read(|c| {
+let k=c.index.get_or(id,-1)
+if k<0 or c.prev[k].kind!=16 or c.prev[k].flags&4194304==0{
+return none
+}
+let n=c.prev[k]
+some((n.num,n.hi,n.lo,n.cw))
+})
+}
+}
+
+impl ui.Ui{
 // ---- select ----
 /// A drop-down: `sel` is the index of the chosen option (-1 for none). Enter or Space opens it, arrows move, Escape closes.
 @performs(ui)
@@ -747,5 +1152,86 @@ self.cx.lock(|mut c| {
 c.pend.flags=c.pend.flags|32768
 let _i=ui.add(mut c,24,msg,msg)
 })
+}
+
+// ---- canvas ----
+/// A rectangle of the layout that the program draws into with `std.gfx`: `draw` is called with a canvas moved to the rectangle's corner and clipped to it, and a `ui_paint.Draw` (size, scale, the colours of the theme,
+/// the faces, the part that will be seen). The box takes `w`, `h` (320 by 200 and the width of its column without them). It has a role `canvas`, a `name`, the text alternative `alt` (what it shows, in words:
+/// `Ui.audit` U0304 and `siq ui check` report a canvas with neither it nor `marks`) and takes the focus, the pointer and the keys: the result is what the user did since the last frame, in order
+/// (`ui_node.CanvasEv`: `A_DOWN`, `A_UP`, `A_MOVE`, `A_DRAG`, `A_DOUBLE`, `A_SCROLL`, `A_KEY`, `A_TEXT`; the same actions arrive from the tree, `Ui.act_at`). Before it in the chain: `rev(n)` (drawn again only when `n`
+/// changes), `dirty(x,y,w,h)` (a part that changed), `marks(list)` (what is in it, as nodes `shape`). The callback must be a function of what it captured: with no `rev` it is called for every full render and every repaint of the box.
+@performs(ui)
+pub fn canvas(self,name:Str,alt:Str,draw:|mut gfx.Canvas,ui_paint.Draw|->())->List[ui_node.CanvasEv] !ui{
+self.cx.lock(|mut c| {
+let ms=c.cv_marks
+let rev=c.cv_rev
+let dirty=c.cv_dirty
+c.cv_marks=[]
+c.cv_rev=-1
+c.cv_dirty=[]
+let i=ui.add(mut c,36,name,"")
+let s_alt=ui.str(mut c,ui_node.cap(alt,4096))
+c.cur[i].value=s_alt
+c.draws.push(draw)
+c.cur[i].cw=c.draws.len()-1
+if rev>=0{
+c.cur[i].num=rev
+c.cur[i].lo=1
+}
+let id=c.cur[i].id
+for d in dirty{
+c.dirty.push((i,d.0,d.1,d.2,d.3))
+}
+c.stack.push(i)
+var k=0
+for m in ms{
+if k>=4096{
+c.problems.push("a canvas was given more than 4096 marks: the rest were not made")
+break
+}
+k+=1
+let j=ui.add(mut c,37,m.name,"")
+let s_val=ui.str(mut c,ui_node.cap(m.value,4096))
+c.cur[j].value=s_val
+c.cur[j].pad_l=m.x
+c.cur[j].pad_t=m.y
+c.cur[j].sw=m.w
+c.cur[j].sh=m.h
+}
+c.stack.pop()
+var evs:List[ui_node.CanvasEv]=[]
+if c.cur[i].flags&3==0{
+for a in ui.take_canvas(mut c,id){
+evs.push(ui_node.CanvasEv{kind:a.kind,x:a.n,y:a.m,s:a.s,mods:a.mods,origin:a.origin})
+}
+}
+evs
+})
+}
+/// A canvas that draws the character cells `g` (a terminal's screen): its size is the grid's (a `w` or `h` before it wins), its marks are one per row that has text (`row N`, the text as value; the cells
+/// themselves are not nodes), and the result and the chain are those of `canvas`.
+@performs(ui)
+pub fn cells(self,name:Str,alt:Str,g:ui_node.Cells)->List[ui_node.CanvasEv] !ui{
+let cw=if g.cw>0{math.min(g.cw,10000)}else{10}
+let ch=if g.ch>0{math.min(g.ch,10000)}else{24}
+let cols=math.min(math.max(g.cols,0),1000)
+let rows=math.min(math.max(g.rows,0),1000)
+var ms:List[ui_node.Mark]=[]
+for r in 0..math.min(rows,g.text.len()){
+if not g.text[r].is_empty(){
+ms.push(ui_node.Mark{name:"row {r+1}",value:g.text[r],x:0,y:r*ch,w:cols*cw,h:ch})
+}
+}
+let _pre=self.cx.lock(|mut c| {
+if c.pend.sw<0{
+c.pend.sw=cols*cw
+}
+if c.pend.sh<0{
+c.pend.sh=rows*ch
+}
+c.cv_marks=ms
+0
+})
+self.canvas(name,alt,|mut cv,v| ui_paint.draw_cells(v,mut cv,g))
 }
 }

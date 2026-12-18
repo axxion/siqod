@@ -34,7 +34,7 @@ fn expected() -> Vec<String> {
 #[test]
 fn the_unit_tests_hold() {
     let dir = package("ui-unit");
-    for file in ["src/theme.sq", "src/core.sq", "src/widgets.sq", "src/lint.sq", "src/robust.sq"] {
+    for file in ["src/theme.sq", "src/core.sq", "src/widgets.sq", "src/lint.sq", "src/robust.sq", "src/canvas.sq", "src/area.sq"] {
         let o = common::siq_in(&dir, &["test", file, "--jobs", "4"]);
         assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{file}: {}", o.stdout);
         assert!(o.stdout.contains(" passed, 0 failed"), "{file}: {}", o.stdout);
@@ -156,9 +156,9 @@ fn the_gallery_passes_the_lint() {
 #[test]
 fn the_gallery_is_the_same_on_the_interpreter() {
     let dir = package("ui-interp");
-    let o = common::siq_in(&dir, &["run", "src/gallery.sq", "--", "check", "1x", "light", "buttons", "fields", "menu"]);
+    let o = common::siq_in(&dir, &["run", "src/gallery.sq", "--", "check", "1x", "light", "buttons", "fields", "menu", "canvas", "area"]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
-    let want: Vec<String> = expected().into_iter().filter(|l| l.contains("_light_1x") && (l.starts_with("buttons") || l.starts_with("fields") || l.starts_with("menu"))).collect();
+    let want: Vec<String> = expected().into_iter().filter(|l| l.contains("_light_1x") && (l.starts_with("buttons") || l.starts_with("fields") || l.starts_with("menu") || l.starts_with("canvas") || l.starts_with("area"))).collect();
     assert_eq!(o.stdout.lines().map(String::from).collect::<Vec<_>>(), want);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -171,7 +171,7 @@ fn the_toolkit_builds_without_an_operating_system() {
     std::fs::write(dir.join("siq.toml"), "[package]\nname = \"ui_none\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"ui\"]\n").unwrap();
     std::fs::write(
         dir.join("src/main.sq"),
-        "use std.ui\nuse std.ui_widgets\nuse std.ui_paint\npub fn main() -> Int !ui {\n    let u = ui.Ui.new(320, 200)\n    var n = 0\n    u.begin()\n    with u.col() {\n        u.title(\"Hi\")\n        if u.button(\"Go\") {\n            n += 1\n        }\n    }\n    u.finish()\n    u.render(1).width + n\n}\n",
+        "use std.ui\nuse std.ui_widgets\nuse std.ui_paint\npub fn main() -> Int !ui {\n    let u = ui.Ui.new(320, 200)\n    var n = 0\n    u.begin()\n    with u.col() {\n        u.title(\"Hi\")\n        if u.button(\"Go\") {\n            n += 1\n        }\n        let _e = u.canvas(\"C\", \"a canvas\", |mut _cv, _v| {})\n        var t = \"a\\nb\"\n        if u.area(\"Body\", mut t) {\n            n += 1\n        }\n    }\n    u.finish()\n    u.render(1).width + n\n}\n",
     )
     .unwrap();
     let o = common::siq_in(&dir, &["build", "src/main.sq", "--target", "x86_64-none"]);

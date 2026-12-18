@@ -76,6 +76,14 @@ pub last_click_ms:Int
 pub last_click_id:Int
 pub motion:Bool
 pub modal_seen:Int
+/// The drawing callbacks of the canvases of the frame being built and of the one on screen (a canvas node's `cw` is its place in the list).
+pub draws:List[|mut gfx.Canvas,ui_paint.Draw|->()]
+pub prev_draws:List[|mut gfx.Canvas,ui_paint.Draw|->()]
+/// What the chain before a canvas set (`rev`, `dirty`, `marks`), taken by the canvas and cleared; and the rectangles of canvases that changed (node index, x, y, w, h from the canvas's corner).
+pub cv_rev:Int
+pub cv_dirty:List[(Int,Int,Int,Int)]
+pub cv_marks:List[ui_node.Mark]
+pub dirty:List[(Int,Int,Int,Int,Int)]
 }
 
 /// A session handle.
@@ -121,7 +129,7 @@ let h=math.min(math.max(h1,0),1000000)
 var root=ui_node.Node.new(0)
 root.origin=origin
 root.id=ui_node.make_id(surface,0,0,"",0)
-let c=ui.Ctx{w:w,h:h,surface:surface,theme:ui_theme.Theme.light(),font:face,bold:bold_face,he:hebrew_face,rtl:false,touch:false,dens:1,ts:100,reduce:false,cur:[],prev:[root],strs:[""],prev_strs:[""],index:Map.new(),stack:[],pend:ui_node.Style.none(),blank:ui_node.Style.none(),hint:"",seen:Map.new(),overlays:[],prev_overlays:[],events:[],acts:[],hover:0,press:0,focus:0,px:-1,py:-1,focus_visible:false,clock:0,snapshot:1,tree_hash:0,kept:Map.new(),clipboard:"",damage:[(0,0,w,h)],frame:0,building:false,problems:[],col_w:[],over:0,return_focus:0,last_click_ms:-10000,last_click_id:0,motion:false,modal_seen:0}
+let c=ui.Ctx{w:w,h:h,surface:surface,theme:ui_theme.Theme.light(),font:face,bold:bold_face,he:hebrew_face,rtl:false,touch:false,dens:1,ts:100,reduce:false,cur:[],prev:[root],strs:[""],prev_strs:[""],index:Map.new(),stack:[],pend:ui_node.Style.none(),blank:ui_node.Style.none(),hint:"",seen:Map.new(),overlays:[],prev_overlays:[],events:[],acts:[],hover:0,press:0,focus:0,px:-1,py:-1,focus_visible:false,clock:0,snapshot:1,tree_hash:0,kept:Map.new(),clipboard:"",damage:[(0,0,w,h)],frame:0,building:false,problems:[],col_w:[],over:0,return_focus:0,last_click_ms:-10000,last_click_id:0,motion:false,modal_seen:0,draws:[],prev_draws:[],cv_rev:-1,cv_dirty:[],cv_marks:[],dirty:[]}
 var d=c
 d.prev[0].w=w
 d.prev[0].h=h
@@ -293,7 +301,12 @@ self.queue(e)
 /// point inside it) does not find the node or a part of it, which is the toolkit's defence against a button covered by something else. Otherwise the action is queued
 /// as the event the widget would have got from the pointer, with the origin of the caller (`ui_node.AGENT` or `SYNTHETIC`).
 pub fn act(self,snapshot:Int,id:Int,action:Int,n:Int,s:Str,origin:Int)->Res[(),ui_node.ActErr]{
-self.cx.lock(|mut c| ui.try_act(mut c,snapshot,id,action,n,s,origin))
+self.cx.lock(|mut c| ui.try_act(mut c,snapshot,id,action,n,0,s,origin))
+}
+/// `act` for the actions that name a place: `A_DOWN`, `A_UP`, `A_MOVE`, `A_DRAG` and `A_DOUBLE` on a canvas (`x`, `y` in logical pixels from its top left corner; a point outside it is `Unsupported`, and one
+/// another node covers is `Obscured`), `A_CARET`, `A_DRAG` and `A_DOUBLE` on a text field (`x`, `y` the pixels from its corner) and `A_SELECT` (`x` the line, `y` the offset in it; `s` is `line:offset` of where the selection starts).
+pub fn act_at(self,snapshot:Int,id:Int,action:Int,x:Int,y:Int,s:Str,origin:Int)->Res[(),ui_node.ActErr]{
+self.cx.lock(|mut c| ui.try_act(mut c,snapshot,id,action,x,y,s,origin))
 }
 /// `act` on the current snapshot (a test or a headless caller that has just looked at the tree).
 pub fn act_now(self,id:Int,action:Int,n:Int,s:Str)->Res[(),ui_node.ActErr]{
@@ -611,6 +624,30 @@ c.pend.flags=c.pend.flags|2048
 })
 self
 }
+/// Before a canvas: what the drawing shows is the same while `n` (0 or more) is: the canvas is drawn again when the number changes (or its box moves or changes size, or the focus does) and not otherwise.
+/// Without it a canvas is drawn again every frame.
+pub fn rev(self,n:Int)->ui.Ui{
+self.cx.lock(|mut c| {
+c.cv_rev=math.max(0,n)
+})
+self
+}
+/// Before a canvas with a `rev`: a part of it (logical pixels from its top left corner) that changed without a new `rev`; only that part is drawn again (`Ui.damage`). Any number of times.
+pub fn dirty(self,x:Int,y:Int,w:Int,h:Int)->ui.Ui{
+self.cx.lock(|mut c| {
+if c.cv_dirty.len()<4096{
+c.cv_dirty.push((x,y,w,h))
+}
+})
+self
+}
+/// Before a canvas: what the application says is in it, for a reader of the tree (a `Mark` is a node of role `shape` with a box inside the canvas). At most 4096 are made.
+pub fn marks(self,ms:List[ui_node.Mark])->ui.Ui{
+self.cx.lock(|mut c| {
+c.cv_marks=ms
+})
+self
+}
 /// Whether the larger touch targets are on.
 pub fn is_touch(self)->Bool{
 self.cx.read(|c| c.touch)
@@ -670,6 +707,9 @@ out.push("U0303 icon has no description")
 }
 if n.kind==9 and n.text==0 and n.icon==0{
 out.push("U0301 button has no name or icon")
+}
+if n.kind==36 and n.value==0 and n.first<0{
+out.push("U0304 canvas \"{nm}\" has no text alternative and no marks: a reader of the tree sees nothing of what it draws")
 }
 }
 out
@@ -764,6 +804,16 @@ c.problems.push("a widget was called outside a frame (`begin` and `finish`): the
 let pi=ui.top(c)
 let st=c.pend
 c.pend=c.blank
+// what `rev`, `dirty` and `marks` set is for the canvas that is next (`canvas` takes it before it adds its node): any other widget drops it
+if c.cv_rev>=0{
+c.cv_rev=-1
+}
+if not c.cv_dirty.is_empty(){
+c.cv_dirty=[]
+}
+if not c.cv_marks.is_empty(){
+c.cv_marks=[]
+}
 var n=ui_node.Node.new(kind)
 let nm=ui_node.cap(name,256)
 n.name=ui.str(mut c,nm)
@@ -888,6 +938,11 @@ c.building=true
 c.cur.clear()
 c.strs.clear()
 c.strs.push("")
+c.draws.clear()
+c.dirty.clear()
+c.cv_rev=-1
+c.cv_dirty=[]
+c.cv_marks=[]
 c.seen=Map.new()
 c.overlays.clear()
 c.acts.clear()
@@ -973,7 +1028,7 @@ fn scroller_at(c:ui.Ctx,i:Int)->Int{
 var k=i
 while k>=0{
 let kd=c.prev[k].kind
-if kd==5 or kd==21 or kd==25 or kd==33{
+if kd==5 or kd==21 or kd==25 or kd==33 or kd==36 or(kd==16 and c.prev[k].flags&4194304!=0){
 return k
 }
 k=c.prev[k].parent
@@ -1011,10 +1066,13 @@ if p>=0{
 let pn=c.prev[p]
 if pn.kind==14{
 ui.push_act(mut c,pn.id,3,ui.slider_value(pn,e.x),0,"",0,e.origin)
-}else if pn.kind==16{
-ui.push_act(mut c,pn.id,11,e.x-pn.x,0,"",0,e.origin)
+}else if pn.kind==16 or pn.kind==36{
+ui.push_act(mut c,pn.id,11,e.x-pn.x,e.y-pn.y,"",e.mods,e.origin)
 }
 }
+}else if t>=0 and c.prev[t].kind==36 and c.prev[t].flags&3==0{
+let pn=c.prev[t]
+ui.push_act(mut c,pn.id,15,e.x-pn.x,e.y-pn.y,"",e.mods,e.origin)
 }
 }
 2=>{
@@ -1045,7 +1103,13 @@ if n.kind==14{
 ui.push_act(mut c,n.id,3,ui.slider_value(n,e.x),0,"",0,e.origin)
 }else if n.kind==16{
 let dbl=c.clock-c.last_click_ms<400 and c.last_click_id==n.id
-ui.push_act(mut c,n.id,if dbl{12}else{10},e.x-n.x,0,"",e.mods,e.origin)
+ui.push_act(mut c,n.id,if dbl{12}else{10},e.x-n.x,e.y-n.y,"",e.mods,e.origin)
+}else if n.kind==36{
+let dbl=c.clock-c.last_click_ms<400 and c.last_click_id==n.id
+ui.push_act(mut c,n.id,13,e.x-n.x,e.y-n.y,"",e.mods,e.origin)
+if dbl{
+ui.push_act(mut c,n.id,12,e.x-n.x,e.y-n.y,"",e.mods,e.origin)
+}
 }
 c.last_click_ms=c.clock
 c.last_click_id=n.id
@@ -1058,7 +1122,12 @@ c.px=e.x
 c.py=e.y
 let h=ui_node.hit(c.prev,c.prev_overlays,e.x,e.y)
 let t=if h>=0{ui.operable_at(c,h)}else{-1}
-if c.press!=0 and t>=0 and c.prev[t].id==c.press{
+let pp=if c.press!=0{ui.prev_index(c,c.press)}else{-1}
+if pp>=0 and c.prev[pp].kind==36{
+// a canvas holds the pointer from the press to the release, wherever it is let go
+let pn=c.prev[pp]
+ui.push_act(mut c,pn.id,14,e.x-pn.x,e.y-pn.y,"",e.mods,e.origin)
+}else if c.press!=0 and t>=0 and c.prev[t].id==c.press{
 let kd=c.prev[t].kind
 if kd!=14 and kd!=16{
 let pid=c.press
@@ -1098,7 +1167,7 @@ break
 let p=ui.prev_index(c,c.focus)
 if p>=0 and c.prev[p].flags&3==0{
 let kd=c.prev[p].kind
-if (code=="Enter" or code=="NumpadEnter" or code=="Space") and kd!=16 and ui_node.operable(kd){
+if (code=="Enter" or code=="NumpadEnter" or code=="Space") and kd!=16 and kd!=36 and ui_node.operable(kd){
 let fid=c.focus
 ui.push_act(mut c,fid,1,0,0,"",e.mods,e.origin)
 }else{
@@ -1124,7 +1193,14 @@ if e.act==1 and pi>=0 and c.prev[pi].flags&4096!=0{
 c.focus=e.id
 c.focus_visible=false
 }
-ui.push_act(mut c,e.id,e.act,e.n,0,e.text,0,e.origin)
+if e.act==1 and pi>=0 and c.prev[pi].kind==36{
+// activating a canvas is a click at its centre: the program sees the same two actions a pointer makes
+let pn=c.prev[pi]
+ui.push_act(mut c,e.id,13,pn.w/2,pn.h/2,"",0,e.origin)
+ui.push_act(mut c,e.id,14,pn.w/2,pn.h/2,"",0,e.origin)
+}else{
+ui.push_act(mut c,e.id,e.act,e.n,e.y,e.text,0,e.origin)
+}
 }
 }
 _=>{}
@@ -1158,12 +1234,12 @@ out.push(c.acts[i])
 }
 out
 }
-/// Every action for `id` of the kinds text, key, caret, drag and double (what an editable text takes), in the order they came, taken.
+/// Every action for `id` of the kinds set, text, key, caret, drag, double and select (what an editable text takes), in the order they came, taken.
 pub fn take_edits(mut c:ui.Ctx,id:Int)->List[ui_node.Act]{
 var out:List[ui_node.Act]=[]
 for i in 0..c.acts.len(){
 let k=c.acts[i].kind
-if c.acts[i].id==id and not c.acts[i].taken and (k==8 or k==9 or k==10 or k==11 or k==12 or k==3){
+if c.acts[i].id==id and not c.acts[i].taken and (k==8 or k==9 or k==10 or k==11 or k==12 or k==3 or k==16){
 c.acts[i].taken=true
 out.push(c.acts[i])
 }
@@ -1171,7 +1247,7 @@ out.push(c.acts[i])
 out
 }
 
-fn try_act(mut c:ui.Ctx,snapshot:Int,id:Int,action:Int,n:Int,s:Str,origin:Int)->Res[(),ui_node.ActErr]{
+fn try_act(mut c:ui.Ctx,snapshot:Int,id:Int,action:Int,n:Int,y:Int,s:Str,origin:Int)->Res[(),ui_node.ActErr]{
 if snapshot!=c.snapshot{
 return err(ui_node.ActErr.Stale)
 }
@@ -1198,14 +1274,40 @@ return err(ui_node.ActErr.Obscured)
 if not ui_node.supports(node,action,n){
 return err(ui_node.ActErr.Unsupported)
 }
+if node.kind==36 and action>=11 and action<=15{
+// a pointer action names a place: inside the canvas, and not covered by another node
+if n<0 or y<0 or n>=node.w or y>=node.h{
+return err(ui_node.ActErr.Unsupported)
+}
+if action==13 or action==15{
+let h=ui_node.hit(c.prev,c.prev_overlays,node.x+n,node.y+y)
+if h<0 or not ui_node.inside(c.prev,h,i){
+return err(ui_node.ActErr.Obscured)
+}
+}
+}
 var e=ui.Ui.ev(8)
 e.id=id
 e.act=action
 e.n=n
+e.y=y
 e.text=s
 e.origin=origin
 c.events.push(e)
 ok(())
+}
+
+/// Every action for `id` that a canvas hands to the program (scroll, text, key, drag, double click, pointer down, up and move), in the order they came, taken.
+pub fn take_canvas(mut c:ui.Ctx,id:Int)->List[ui_node.Act]{
+var out:List[ui_node.Act]=[]
+for i in 0..c.acts.len(){
+let k=c.acts[i].kind
+if c.acts[i].id==id and not c.acts[i].taken and (k==6 or k==8 or k==9 or (k>=11 and k<=15)){
+c.acts[i].taken=true
+out.push(c.acts[i])
+}
+}
+out
 }
 
 // ---- finishing a frame ----
@@ -1229,6 +1331,9 @@ x=ui_node.mix_int(x,n.y)
 x=ui_node.mix_int(x,n.w)
 x=ui_node.mix_int(x,n.h)
 x=ui_node.mix_int(x,n.size)
+if n.kind==16{
+x=ui_node.mix_int(x,n.cw)
+}
 x
 }
 fn add_damage(mut c:ui.Ctx,x0:Int,y0:Int,x1:Int,y1:Int){
@@ -1403,6 +1508,19 @@ if j<0 or c.prev[j].sem!=n.sem{
 changed=true
 }
 }
+for i in 0..c.cur.len(){
+let n=c.cur[i]
+// a canvas that was given no revision is drawn again every frame (its drawing can not be compared)
+if n.kind==36 and n.flags&2==0 and n.lo==0{
+ui.add_damage(mut c,n.x-4,n.y-4,n.x+n.w+4,n.y+n.h+4)
+}
+}
+for d in c.dirty{
+let n=c.cur[d.0]
+if n.flags&2==0{
+ui.add_damage(mut c,n.x+math.max(0,d.1),n.y+math.max(0,d.2),math.min(n.x+n.w,n.x+d.1+d.3),math.min(n.y+n.h,n.y+d.2+d.4))
+}
+}
 for j in 0..had{
 let o=c.prev[j]
 if idx.get_or(o.id,-1)<0{
@@ -1434,6 +1552,9 @@ c.cur=t
 let ts=c.prev_strs
 c.prev_strs=c.strs
 c.strs=ts
+let td=c.prev_draws
+c.prev_draws=c.draws
+c.draws=td
 c.index=idx
 c.prev_overlays=c.overlays
 c.overlays=[]
@@ -1480,6 +1601,9 @@ out.push("modal")
 if f&16384!=0{
 out.push("destructive")
 }
+if f&4194304!=0{
+out.push("multiline")
+}
 out
 }
 fn dump_node(c:ui.Ctx,i:Int,depth:Int,agent:Bool,mut out:List[Str]){
@@ -1499,6 +1623,13 @@ line+=" = \""+ui_node.safe(c.prev_strs[n.value],4096)+"\""
 let st=ui.state_names(n)
 if not st.is_empty(){
 line+=" ["+st.join(" ")+"]"
+}
+if n.kind==16 and n.flags&4194304!=0 and n.flags&1024==0{
+// where the caret is, and where the selection starts when there is one: line and grapheme offset
+line+=" caret {n.num}:{n.hi}"
+if n.lo!=n.num or n.cw!=n.hi{
+line+=" anchor {n.lo}:{n.cw}"
+}
 }
 if n.origin!=1{
 line+=" ["+ui_node.origin_name(n.origin)+"]"
