@@ -81,3 +81,36 @@ fn the_table_of_closed_holes_names_tests_that_exist() {
     }
     assert!(rows >= 8, "the table has {rows} rows");
 }
+
+/// 9.522: `Secret` is explicit secrecy, not noninterference. The word is not used for the language in a claim until a core calculus with a proof or a
+/// machine-checked model exists; a sentence of the public text that has it must deny it. The words of the guarantee stay: what `Secret` is, what it does
+/// not cover, and that a release is counted and never a machine fix.
+#[test]
+fn the_word_noninterference_is_never_a_claim() {
+    let mut files: Vec<String> = vec!["README.md", "SECURITY.md", "llms.txt", "docs/design.md", "docs/verification.md", "spec/core.md", "spec/siqod.llms.md"].into_iter().map(String::from).collect();
+    for e in std::fs::read_dir(root().join("spec/topics")).unwrap() {
+        files.push(format!("spec/topics/{}", e.unwrap().file_name().to_string_lossy()));
+    }
+    let mut seen = 0;
+    for f in &files {
+        let Ok(text) = std::fs::read_to_string(root().join(f)) else { continue };
+        for sentence in text.to_lowercase().split(|c| c == '.' || c == '\n') {
+            if sentence.contains("noninterference") || sentence.contains("non-interference") {
+                seen += 1;
+                let denies = ["not noninterference", "not non-interference", "no proof", "is not used", "not used", "no core calculus", "until one does", "the word"].iter().any(|d| sentence.contains(d));
+                assert!(denies, "{f} uses the word in a claim: {sentence}");
+            }
+        }
+    }
+    assert!(seen >= 2, "the public text no longer says that `Secret` is not noninterference ({seen} sentences)");
+    let security = read("SECURITY.md");
+    for s in ["explicit secrecy", "Schoepe, Balliu, Pierce and Sabelfeld, 2016", "A branch on the value, its length, a trap the value causes and the time a computation takes are not covered", "`siq fix` never writes one"] {
+        assert!(security.contains(s), "SECURITY.md lost `{s}`");
+    }
+    let verification = read("docs/verification.md");
+    for s in ["Explicit secrecy, in the sense of the literature on taint tracking", "A release is counted and is never a machine fix (9.520)", "What a record file may hold (9.521"] {
+        assert!(verification.contains(s), "docs/verification.md lost `{s}`");
+    }
+    assert!(read("spec/topics/start.md").contains("\"releases\":{\"count\":N"));
+    assert!(read("spec/topics/secret.md").contains("\"releases\":{\"count\":N"));
+}

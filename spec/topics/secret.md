@@ -50,7 +50,7 @@ secret.REDACTED                        "<redacted>", what Show writes
 | `==`, `<`, `@derive(Eq)`, `@derive(Ord)`, `@derive(Hash)` | compile error `E0428`: compare with `a.equal(b)` |
 | `log.info(s)`, `fs.write_text(p, s)`, `c.write(s)`, `toml.Value.Text(s)`, `"a" + s` | type error: a `Secret` is not a `Str` |
 
-Built in the same way: the value sits behind a closure, which has no JSON form, no equality and no order, so the compiler's own rules refuse what a library function would otherwise have to remember to refuse. `siq fix` never offers `reveal`; the fix of a refusal is to leave the value in its wrapper.
+Built in the same way: the value sits behind a closure, which has no JSON form, no equality and no order, so the compiler's own rules refuse what a library function would otherwise have to remember to refuse. `siq fix` never offers `reveal` (no fix of any diagnostic writes a name of the table of releases in `selfhost/src/releases.sq`, tested); the fix of a refusal is to leave the value in its wrapper.
 
 ## `reveal`, the count, `--sim`
 
@@ -58,7 +58,8 @@ Built in the same way: the value sits behind a closure, which has no JSON form, 
 
 ```
 siq test --sim --seed 1 --trace run.txt     # a release is a line `draw 2 -> 0`
-grep -n "reveal(" src/*.sq                   # every place a secret leaves its wrapper
+siq check --json                             # `"releases":{"count":N,"files":[..],"sites":[..]}`: every `reveal` and `[[raw x]]` of the program, by file and line
+grep -n "reveal(" src/*.sq                   # the same by text
 ```
 
 ## What it does not promise
@@ -66,5 +67,5 @@ grep -n "reveal(" src/*.sq                   # every place a secret leaves its w
 - **Explicit secrecy only.** The library's formatters, encoders and logs never write the value (the canary table in `compiler/tests/secret` proves each channel, on the interpreter and natively). It is not noninterference: a branch on the revealed value, its length, a trap it causes and timing are not covered, and a program may write `reveal()` into a log itself.
 - **No zeroisation.** The bytes stay in memory until the last owner is gone and are not overwritten, in a register, a copy or a closure. Memory scrubbing is a different feature (`docs/tasks.md` 9.488); constant time is `siq selfcheck-ct` (9.158).
 - **A `Map` or `Set` key** of a type without an order is not checked by the compiler for any type, `Secret` included: do not use one as a key.
-- **A record file.** A value read from `net`, `env` or `rand` and then wrapped is held by the host call that read it; the simulation trace holds decisions and kinds of calls, never what a call carried (tested), and a record of the program's reads is a private file (9.521).
-- **Errors.** The note of `E0428` for a `Secret` is the generic one (`derive it on the type`), which cannot be done for a library type.
+- **A record file.** What a record of the program's reads holds is decided (9.521, for `siq run --record` of 9.364, not built yet): the answers of host calls (`net` reads, `env`, `rand.bytes`, file reads) in the clear, in a private file, because a replay must serve the same bytes and a scrubbed record cannot repeat a failure that depends on them; a `Secret` is made after the answer, so the record holds what the host said, not the wrapper. Sampling is not a privacy control; do not share or commit a record. What exists today is the trace of `siq test --sim`: it holds the order of decisions and the kinds of host calls, and for a call a 64-bit fingerprint of its answer, never the answer (tested for `env`, `net.fake` and `rand`); a fingerprint can confirm a guess of a short value, so the trace is not a place for a PIN either.
+- **Errors.** A refusal (`E0428`) names the safe form: keep the value wrapped, compare with `equal` or `equal_text`, and `reveal` is the one counted release. No fix is offered for it.

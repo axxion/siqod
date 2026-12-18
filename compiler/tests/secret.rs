@@ -231,7 +231,9 @@ fn refusals(dir: &Path, std: Option<&Path>) -> String {
             jargs.push(&s);
         }
         let j = common::siq_in(dir, &jargs);
-        assert!(!j.stdout.contains("reveal") && !j.stderr.contains("reveal"), "a fix of {rel} writes `reveal`: {}", j.stdout);
+        // The notes may name `reveal` (the safe forms come first, 9.520); a fix text never does.
+        let fixes_write_it = j.stdout.split("\"with\":\"").skip(1).any(|t| t.split('"').next().unwrap_or("").contains("reveal"));
+        assert!(!fixes_write_it, "a fix of {rel} writes `reveal`: {}", j.stdout);
     }
     out
 }
@@ -330,4 +332,41 @@ fn the_module_is_small_and_never_writes() {
         let code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
         assert!(!code.contains(bad), "secret.sq uses `{bad}`");
     }
+}
+
+/// 9.521: a secret from each source that a record of the program's reads would hold (`with env`'s variable, a read of `net.fake`, `rand.bytes`) is
+/// wrapped at once; the trace of `siq test --sim --trace` and its output hold none of them. The decision of 9.364 (a record file keeps the answers of
+/// host calls in the clear and is a private file) is checked when `siq run --record` exists; what is checked now is the half that is already built:
+/// the trace and the trace hash never carry what a host call answered. The program prints the bytes of the generator once, on a line that starts
+/// with `hex:` and is written through `reveal`; the test finds them there and looks for them everywhere else.
+#[test]
+fn what_a_host_call_answered_is_not_in_the_simulation_trace() {
+    let dir = package("secret-sources", "sealed");
+    let trace = dir.join("trace.txt");
+    let env_canary = "SQENV-5c1e8a07d3b94f26-LEAKED";
+    let o = common::siq_in_env(&dir, &["test", "src/sources.sq", "--sim", "--sim-allow", "env", "--show-output", "--seed", "1", "--trace", &trace.to_string_lossy()], "SQ_CANARY_ENV", std::ffi::OsStr::new(env_canary));
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let t = std::fs::read_to_string(&trace).unwrap();
+    let hex = o.stdout.lines().find_map(|l| l.trim().strip_prefix("hex:")).expect("the program prints the generator's bytes once").to_string();
+    assert_eq!(hex.len(), 32, "{}", o.stdout);
+    let rest: String = o.stdout.lines().filter(|l| !l.trim().starts_with("hex:")).collect::<Vec<_>>().join("\n");
+    for (name, text) in [("the trace", t.as_str()), ("the output of the run", rest.as_str()), ("the errors of the run", o.stderr.as_str())] {
+        for secret in [env_canary, "SQ-NET-CANARY-9b2d71c4e0a8f635", hex.as_str()] {
+            assert!(!text.contains(secret), "{name} holds `{secret}`:\n{text}");
+        }
+    }
+    // The three reads are in the program (it printed the marker three times) and the release of the bytes is one line of the trace.
+    assert_eq!(rest.matches("<redacted>").count(), 3, "{rest}");
+    assert_eq!(t.matches("draw 2 ->").count(), 1, "{t}");
+    // What the trace holds of an answer is a 64-bit fingerprint of it (`host call env.sys_get -> result 52af85d08a8b9fc1`), so a run that read another
+    // value has the same trace but for that line and the trace hash: a fingerprint that lets a replay notice a changed answer, not the value.
+    let trace2 = dir.join("trace2.txt");
+    let o2 = common::siq_in_env(&dir, &["test", "src/sources.sq", "--sim", "--sim-allow", "env", "--show-output", "--seed", "1", "--trace", &trace2.to_string_lossy()], "SQ_CANARY_ENV", std::ffi::OsStr::new("another value of the same sort"));
+    assert_eq!(o2.status, 0, "{}{}", o2.stdout, o2.stderr);
+    let t2 = std::fs::read_to_string(&trace2).unwrap();
+    let (a, b): (Vec<&str>, Vec<&str>) = (t.lines().collect(), t2.lines().collect());
+    assert_eq!(a.len(), b.len());
+    let differ: Vec<usize> = (0..a.len()).filter(|i| a[*i] != b[*i]).collect();
+    assert!(differ.iter().all(|i| a[*i].starts_with("# test") || a[*i].starts_with("host call env.sys_get")), "{differ:?}");
+    assert!(a.iter().any(|l| l.starts_with("host call env.sys_get -> result ") && l.len() == "host call env.sys_get -> result ".len() + 16));
 }

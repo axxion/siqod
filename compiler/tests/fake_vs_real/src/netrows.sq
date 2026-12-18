@@ -1,0 +1,338 @@
+// The network rows (9.548): the same operations against loopback sockets and against `net.fake` (no faults). Rows print a property and not the
+// segments the real stack happens to use: how many bytes arrived in all, whether an error came and its variant.
+use std.net
+use std.task
+fn variant(e:net.Err)->Str{
+match e{
+Refused=>"Refused"
+Reset=>"Reset"
+InUse=>"InUse"
+NotFound(_)=>"NotFound"
+Unreachable=>"Unreachable"
+Other(_)=>"Other"
+Timeout=>"Timeout"
+BadAddr(_)=>"BadAddr"
+Unsupported=>"Unsupported"
+}
+}
+fn unit(r:Res[(),net.Err])->Str{
+match r{
+ok(_)=>"ok"
+err(e)=>"err {variant(e)}"
+}
+}
+fn text(r:Res[Str,net.Err])->Str{
+match r{
+ok(t)=>"ok {t.byte_len()} `{t}`"
+err(e)=>"err {variant(e)}"
+}
+}
+fn count(r:Res[Bytes,net.Err])->Str{
+match r{
+ok(b)=>"ok {b.len()}"
+err(e)=>"err {variant(e)}"
+}
+}
+fn line(r:Res[Opt[Str],net.Err])->Str{
+match r{
+ok(some(t))=>"ok some `{t}`"
+ok(none)=>"ok none"
+err(e)=>"err {variant(e)}"
+}
+}
+/// A pair (client, server side) of a fresh connection on its own listener, or none.
+fn pair()->Opt[(net.Conn,net.Conn,net.Listener)]!net{
+match net.listen("127.0.0.1",0){
+ok(l)=>{
+let port=l.port()
+match net.connect("127.0.0.1",port){
+ok(c)=>{
+match l.with_timeout(2000).accept(){
+ok(s)=>some((c,s.with_timeout(2000),l))
+err(_)=>none
+}
+}
+err(_)=>none
+}
+}
+err(_)=>none
+}
+}
+/// All the bytes the connection `c` reads until the end of the stream or an error, as a count and how it ended.
+fn drain(c:net.Conn)->(Int,Str)!net{
+var n=0
+loop{
+match c.read_bytes(){
+ok(b)=>{
+if b.len()==0{
+return (n,"end")
+}
+n+=b.len()
+}
+err(e)=>return (n,variant(e))
+}
+}
+}
+pub fn rows()->List[(Str,Str)]!net!async{
+var out:List[(Str,Str)]=[]
+// ---- connect and listen
+let gone=match net.listen("127.0.0.1",0){
+ok(l)=>{
+let p=l.port()
+l.close()
+p
+}
+err(_)=>1
+}
+out.push(("net.connect_to_a_closed_port",match net.connect("127.0.0.1",gone){
+ok(c)=>{
+c.close()
+"ok"
+}
+err(e)=>"err {variant(e)}"
+}))
+out.push(("net.connect_within_to_a_closed_port",match net.connect_within("127.0.0.1",gone,500){
+ok(c)=>{
+c.close()
+"ok"
+}
+err(e)=>"err {variant(e)}"
+}))
+match net.listen("127.0.0.1",0){
+ok(l)=>{
+let p=l.port()
+out.push(("net.listener_port_is_set",if p>0{"ok"}else{"zero"}))
+out.push(("net.bind_a_port_in_use",match net.listen("127.0.0.1",p){
+ok(l2)=>{
+l2.close()
+"ok"
+}
+err(e)=>"err {variant(e)}"
+}))
+l.close()
+out.push(("net.bind_again_after_close",match net.listen("127.0.0.1",p){
+ok(l2)=>{
+l2.close()
+"ok"
+}
+err(e)=>"err {variant(e)}"
+}))
+out.push(("net.accept_on_a_closed_listener",match l.with_timeout(200).accept(){
+ok(_)=>"ok"
+err(e)=>"err {variant(e)}"
+}))
+}
+err(_)=>out.push(("net.listen","unexpected"))
+}
+match net.listen("127.0.0.1",0){
+ok(l)=>{
+out.push(("net.accept_with_nobody_waiting_times_out",match l.with_timeout(100).accept(){
+ok(_)=>"ok"
+err(e)=>"err {variant(e)}"
+}))
+l.close()
+}
+err(_)=>{}
+}
+out.push(("net.listen_on_a_bad_host",match net.listen("not an address",0){
+ok(l)=>{
+l.close()
+"ok"
+}
+err(e)=>"err {variant(e)}"
+}))
+// ---- one write, one read
+match pair(){
+some(p)=>{
+let c=p.0
+let s=p.1
+out.push(("net.write_then_read",unit(c.write("hello"))))
+out.push(("net.read_what_was_written",text(s.read())))
+out.push(("net.zero_length_write",unit(c.write(""))))
+out.push(("net.peer_addr_is_some",match s.peer_addr(){
+some(_)=>"some"
+none=>"none"
+}))
+out.push(("net.read_with_nothing_to_read_times_out",match s.with_timeout(100).read(){
+ok(t)=>"ok {t.byte_len()}"
+err(e)=>"err {variant(e)}"
+}))
+c.close()
+out.push(("net.read_after_the_peer_closed",text(s.read())))
+out.push(("net.read_again_after_the_end",text(s.read())))
+out.push(("net.read_all_after_the_peer_closed",text(s.read_all())))
+out.push(("net.read_line_at_the_end",line(s.read_line())))
+out.push(("net.close_twice_is_quiet","ok"))
+s.close()
+s.close()
+out.push(("net.write_after_local_close",unit(s.write("x"))))
+out.push(("net.read_after_local_close",text(s.read())))
+p.2.close()
+}
+none=>out.push(("net.pair","unexpected"))
+}
+// ---- write to a peer that closed: some write fails within a bounded number of tries, with Reset
+match pair(){
+some(p)=>{
+let c=p.0
+let s=p.1
+s.close()
+var tries=0
+var failed="never"
+while tries<200 and failed=="never"{
+match c.write("0123456789".repeat(100)){
+ok(_)=>{}
+err(e)=>failed=variant(e)
+}
+task.sleep(5)
+tries+=1
+}
+out.push(("net.write_to_a_closed_peer_fails_within_200_tries",failed))
+c.close()
+p.2.close()
+}
+none=>{}
+}
+// ---- half close
+match pair(){
+some(p)=>{
+let c=p.0
+let s=p.1
+let _w=c.write("ask")
+c.shutdown()
+out.push(("net.half_close_peer_reads_the_data",text(s.read())))
+out.push(("net.half_close_peer_then_sees_the_end",text(s.read())))
+out.push(("net.half_close_peer_can_still_write",unit(s.write("answer"))))
+out.push(("net.half_close_closer_reads_the_answer",text(c.with_timeout(2000).read())))
+out.push(("net.write_after_shutdown",unit(c.write("more"))))
+c.close()
+s.close()
+p.2.close()
+}
+none=>{}
+}
+// ---- sizes and splits
+match pair(){
+some(p)=>{
+let c=p.0
+let s=p.1
+let _w=c.write("x".repeat(1000))
+let first=match s.read_bytes(){
+ok(b)=>b.len()
+err(_)=>-1
+}
+var total=first
+let rest=match s.with_timeout(100).read_bytes(){
+ok(b)=>b.len()
+err(_)=>0
+}
+total+=rest
+out.push(("net.one_write_of_1000_bytes_arrives_whole_in_one_or_two_reads",if first>0 and first<=1000 and total<=1000{"ok"}else{"bad {first} {total}"}))
+let more=match s.with_timeout(100).read_bytes(){
+ok(b)=>b.len()
+err(_)=>0
+}
+out.push(("net.one_write_of_1000_bytes_is_1000_bytes_in_all",if total+more==1000{"ok"}else{"bad {total+more}"}))
+c.close()
+s.close()
+p.2.close()
+}
+none=>{}
+}
+match pair(){
+some(p)=>{
+let c=p.0
+let s=p.1
+let big="y".repeat(30000)
+out.push(("net.write_of_30000_bytes",unit(c.write(big))))
+c.close()
+let r=drain(s)
+out.push(("net.30000_bytes_arrive_in_all","{r.0} then {r.1}"))
+s.close()
+p.2.close()
+}
+none=>{}
+}
+match pair(){
+some(p)=>{
+let c=p.0
+let s=p.1
+let _a=c.write("one\ntwo\nth")
+let _b=c.write("ree\n")
+out.push(("net.read_line_first",line(s.read_line())))
+out.push(("net.read_line_second",line(s.read_line())))
+out.push(("net.read_line_joined_across_two_writes",line(s.read_line())))
+out.push(("net.write_line",unit(c.write_line("end"))))
+out.push(("net.read_line_after_write_line",line(s.read_line())))
+c.close()
+out.push(("net.read_line_after_the_peer_closed",line(s.read_line())))
+s.close()
+p.2.close()
+}
+none=>{}
+}
+// ---- UDP
+out.push(("net.udp_bind",match net.udp_bind("127.0.0.1:0"){
+ok(u)=>{
+u.close()
+"ok"
+}
+err(e)=>"err {variant(e)}"
+}))
+match net.udp_bind("127.0.0.1:0"){
+ok(a)=>{
+match net.udp_bind("127.0.0.1:0"){
+ok(b)=>{
+let to=b.local_addr()
+out.push(("net.udp_send_to",unit(a.send_to(to,"ping".to_bytes()))))
+out.push(("net.udp_recv_from",match b.with_timeout(1000).recv_from(){
+ok(r)=>"ok {r.0.len()}"
+err(e)=>"err {variant(e)}"
+}))
+out.push(("net.udp_empty_datagram",unit(a.send_to(to,Bytes.of([])))))
+out.push(("net.udp_empty_datagram_arrives",match b.with_timeout(1000).recv_from(){
+ok(r)=>"ok {r.0.len()}"
+err(e)=>"err {variant(e)}"
+}))
+out.push(("net.udp_try_recv_with_nothing_there",match b.try_recv(){
+ok(some(_))=>"some"
+ok(none)=>"none"
+err(e)=>"err {variant(e)}"
+}))
+out.push(("net.udp_recv_with_nothing_times_out",match b.with_timeout(100).recv(){
+ok(x)=>"ok {x.len()}"
+err(e)=>"err {variant(e)}"
+}))
+out.push(("net.udp_datagram_over_the_limit",unit(a.send_to(to,"u".repeat(70000).to_bytes()))))
+let nobody=match net.udp_bind("127.0.0.1:0"){
+ok(z)=>{
+let at=z.local_addr()
+z.close()
+some(at)
+}
+err(_)=>none
+}
+match nobody{
+some(at)=>out.push(("net.udp_datagram_to_nobody",unit(a.send_to(at,"x".to_bytes()))))
+none=>{}
+}
+out.push(("net.udp_bind_in_use",match net.udp_bind(to.text()){
+ok(z)=>{
+z.close()
+"ok"
+}
+err(e)=>"err {variant(e)}"
+}))
+out.push(("net.udp_send_after_close",{
+b.close()
+unit(a.send_to(to,"y".to_bytes()))
+}))
+}
+err(_)=>{}
+}
+a.close()
+}
+err(_)=>{}
+}
+out
+}

@@ -110,6 +110,10 @@ if not existed and m.has_dir(name){
 fs.put(own m)
 return err(fs.Err.Other(path,fs.kind_words(fs.Kind.IsDir)))
 }
+if not existed and fs.long_name(name){
+fs.put(own m)
+return err(fs.Err.Other(path,fs.kind_words(fs.Kind.NameTooLong)))
+}
 if sim.chance(16){
 let part=data[0..sim.pick(data.len())]
 m.files[name]=part
@@ -141,6 +145,11 @@ let name=fs.plain(path)
 fs.sys_share(name)
 var m=fs.taken()
 let there=m.files.contains(name)
+if not there and(m.has_dir(name)or fs.long_name(name)){
+let dir=m.has_dir(name)
+fs.put(own m)
+return err(if dir{fs.Err.Other(path,fs.kind_words(fs.Kind.IsDir))}else{fs.Err.Other(path,fs.kind_words(fs.Kind.NameTooLong))})
+}
 let before=m.files.get_or(name,Bytes.of([]))
 m.files[name]=before.plus(text.to_bytes())
 if not there{
@@ -201,6 +210,14 @@ if fs.sys_fake()!=0{
 let name=fs.plain(path)
 fs.sys_share(name)
 var m=fs.taken()
+if m.files.contains(name){
+fs.put(own m)
+return err(fs.Err.Exists(path))
+}
+if fs.long_name(name){
+fs.put(own m)
+return err(fs.Err.Other(path,fs.kind_words(fs.Kind.NameTooLong)))
+}
 if not m.dirs.contains(name){
 m.dirs.push(name)
 m.rec(fs.OP_MKDIR,name,"",0,Bytes.of([]))
@@ -208,7 +225,22 @@ m.rec(fs.OP_MKDIR,name,"",0,Bytes.of([]))
 fs.put(own m)
 return ok(())
 }
-fs.done(fs.sys_create_dir(path),path)
+let made=fs.done(fs.sys_create_dir(path),path)
+// A file at the path is not a directory that is there (Linux and macOS answered `ok` for it, Windows `Exists`; found by the table of 9.548).
+match made{
+ok(_)=>{
+match fs.metadata(path){
+ok(m)=>{
+if not m.is_dir{
+return err(fs.Err.Exists(path))
+}
+}
+err(_)=>{}
+}
+}
+err(_)=>{}
+}
+made
 }
 /// Moves a file or directory to `to`, replacing a file that is there. On one volume it is a single step of the
 /// system (`rename(2)`, `MoveFileExW` with write-through): a reader sees the old file or the new one, never half of one.
@@ -224,6 +256,11 @@ fs.put(own m)
 return err(fs.Err.Other(from,"simulated disk error"))
 }
 var status=1
+let refusal=m.rename_refused(a,b)
+if refusal!=""{
+fs.put(own m)
+return err(fs.Err.Other(to,refusal))
+}
 if m.files.contains(a){
 let data=m.files.get_or(a,Bytes.of([]))
 let _old=m.files.remove(a)
@@ -964,9 +1001,13 @@ if fs.sys_fake()!=0{
 let m=fs.taken()
 let name=fs.plain(path)
 let there=m.has_dir(name)
+let isfile=m.files.contains(name)
 let found=m.entries(name)
 fs.sys_share(found)
 fs.put(own m)
+if isfile{
+return err(fs.Err.Other(path,fs.kind_words(fs.Kind.NotDir)))
+}
 return if there{ok(found)}else{err(fs.Err.NotFound(path))}
 }
 let(status,names)=fs.sys_list_dir(path)
@@ -1433,6 +1474,28 @@ fs.write_bytes(path,self.files.get_or(name,Bytes.of([])))?
 ok(())
 }
 // Whether `name` is a directory: the top, one that was made, or one a file or a made directory lies in.
+// Whether `rename` of `a` to `b` would be refused by a disk (9.548): the words of the kind (a file over a directory,
+// a directory over a file, a directory over one that has entries, a name that is too long) or "".
+fn rename_refused(self,a:Str,b:Str)->Str{
+if fs.long_name(b){
+return fs.kind_words(fs.Kind.NameTooLong)
+}
+let src_file=self.files.contains(a)
+let src_dir=not src_file and self.has_dir(a)
+if not src_file and not src_dir{
+return ""
+}
+if src_file and not self.files.contains(b)and self.has_dir(b){
+return fs.kind_words(fs.Kind.IsDir)
+}
+if src_dir and self.files.contains(b){
+return fs.kind_words(fs.Kind.NotDir)
+}
+if src_dir and self.has_dir(b)and not self.entries(b).is_empty()and a!=b{
+return fs.kind_words(fs.Kind.NotEmpty)
+}
+""
+}
 fn has_dir(self,name:Str)->Bool{
 if name==""or self.dirs.contains(name){
 return true
@@ -2873,6 +2936,10 @@ return false
 }
 let parent=name.byte_slice(0,name.byte_len()-cut[cut.len()-1].byte_len()-1)
 not m.has_dir(parent)
+}
+// Whether a part of the path is longer than the 255 bytes a name may have (`NameTooLong`, as on Linux and macOS; Windows has its own limit on the whole path).
+fn long_name(name:Str)->Bool{
+name.split("/").any(|p|p.byte_len()>255)
 }
 // Whether `e` is the answer of a system without open files (see `hfailure`).
 fn no_handles(e:fs.Err)->Bool{
