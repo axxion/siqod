@@ -5,6 +5,8 @@ use pkg.diag
 use pkg.parser
 use pkg.qualify as qual
 use pkg.shaderadapt
+use pkg.stdindex
+use pkg.stdroots
 use pkg.stdsrc
 use std.fs
 /// The library module a `use` item imports (`use std.fs`, `use std.fs as files`: `fs`), or "" for any other item or import: what a name stands for is told by what it was
@@ -432,8 +434,237 @@ _=>{}
 }
 ""
 }
+// Tree shaking of the library (9.805). A function of a module and a method of an inherent `impl` is kept only when the program, a kept
+// part of the library or `stdroots.implicit` (names the compiler calls itself) writes its name as a word: `fs.read_text` keeps the
+// function of `fs` (and any method of that name), a bare `read_text` in the program keeps every one of that name, and one in a module
+// keeps its own function and those of `core` and `prelude`. The words of a string count (an interpolation holds code), those of a
+// line that starts with `//` do not. Everything else (types, traits, trait impls, constants, functions with an attribute but
+// `@inline` and `@performs`, the module `prelude`, the module whose tests run) stays. What is left out is what no call of the program
+// can reach by name: it is neither parsed, resolved nor checked. The result is the text with those functions turned into blanks,
+// the offsets those of `all`.
+fn is_word_byte(b:Int)->Bool{
+(b>=48 and b<=57)or(b>=65 and b<=90)or(b>=97 and b<=122)or b==95
+}
+// The nodes of the library by name, and the state of the search.
+struct Sh{
+// Methods of inherent impls, by name.
+members:Map[Str,List[Int]]
+// Functions of each module, by module and name.
+tops:Map[Str,Map[Str,List[Int]]]
+// Functions of `core` and `prelude`, by name (no prefix needed).
+bare:Map[Str,List[Int]]
+// Every node, by name.
+every:Map[Str,List[Int]]
+// The names the program gives the library modules it imports (`use std.fs as files`): the module.
+aliases:Map[Str,Str]
+kept:List[Bool]
+work:List[Int]
+}
+fn add_to(mut m:Map[Str,List[Int]],name:Str,id:Int){
+match m.get(name){
+some(ids)=>{
+var more=ids
+more.push(id)
+let _p=m.insert(name,more)
+}
+none=>{
+let _p=m.insert(name,[id])
+}
+}
+}
+impl Sh{
+fn take(mut self,found:Opt[List[Int]]){
+match found{
+some(ids)=>{
+for id in ids{
+if not self.kept[id]{
+self.kept.set(id,true)
+self.work.push(id)
+}
+}
+}
+none=>{}
+}
+}
+// The word `w` found in the text of module `cur` ("" for the program), after `qual.` when `qual` is not empty.
+fn mark(mut self,w:Str,cur:Str,qual:Str,mine:Map[Str,List[Int]]){
+if not qual.is_empty(){
+// What is written before the dot is a module, one of the program's names for a module, or a value or a type: then `w` is a method.
+let real=match self.aliases.get(qual){
+some(r)=>r
+none=>qual
+}
+match self.tops.get(real){
+some(m)=>self.take(m.get(w))
+none=>self.take(self.bare.get(w))
+}
+self.take(self.members.get(w))
+return
+}
+self.take(self.members.get(w))
+self.take(self.bare.get(w))
+if cur.is_empty(){
+self.take(self.every.get(w))
+}else{
+self.take(mine.get(w))
+}
+}
+// The words of `text` from `lo` to `hi`, a part of module `cur`. A line that starts with `//` is prose and says nothing about what is called.
+fn scan(mut self,text:Str,lo:Int,hi:Int,cur:Str){
+let mine=match self.tops.get(cur){
+some(m)=>m
+none=>Map.new()
+}
+var i=lo
+var line_start=true
+while i<hi{
+let c=text.byte_at(i)
+if is_word_byte(c){
+line_start=false
+var j=i+1
+while j<hi and is_word_byte(text.byte_at(j)){
+j+=1
+}
+if c<48 or c>57{
+var qual=""
+if i>lo+1 and text.byte_at(i-1)==46 and is_word_byte(text.byte_at(i-2)){
+var q=i-2
+while q>lo and is_word_byte(text.byte_at(q-1)){
+q-=1
+}
+if text.byte_at(q)<48 or text.byte_at(q)>57{
+qual=text.byte_slice(q,i-1)
+}
+}
+self.mark(text.byte_slice(i,j),cur,qual,mine)
+}
+i=j
+}else if c==10{
+line_start=true
+i+=1
+}else if c==32 or c==9 or c==13{
+i+=1
+}else if c==47 and line_start and i+1<hi and text.byte_at(i+1)==47{
+while i<hi and text.byte_at(i)!=10{
+i+=1
+}
+}else{
+line_start=false
+i+=1
+}
+}
+}
+}
+fn shake_text(all:Str,ranges:List[(Str,Int,Int)],scan:Str,tested:Opt[Str],stddir:Str,user:List[ast.Item])->Str{
+// The nodes of every module with the offsets of `all`, the module of each, and where each module's nodes start in that list.
+var nodes:List[stdindex.Node]=[]
+var owner:List[Str]=[]
+var first:List[Int]=[]
+var removable:List[Bool]=[]
+var drop_test:List[Bool]=[]
+var sh=Sh{members:Map.new(),tops:Map.new(),bare:Map.new(),every:Map.new(),aliases:Map.new(),kept:[],work:[]}
+for item in user{
+match item.kind{
+Use(u)=>{
+if u.path.len()==2 and u.path[0].name=="std"{
+match u.alias{
+some(a)=>{
+let _p=sh.aliases.insert(a.name,u.path[1].name)
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+for r in ranges{
+first.push(nodes.len())
+let name=r.0
+let found=if stddir.is_empty()and name!="gpusort"{
+match stdsrc.index("{name}.sq"){
+some(t)=>some(stdindex.decode(t))
+none=>none
+}
+}else{
+none
+}
+let mine=match found{
+some(l)=>l
+none=>stdindex.build(all.byte_slice(r.1,r.2))
+}
+let free=name!="prelude"and tested!=some(name)
+var tops:Map[Str,List[Int]]=Map.new()
+for n in mine{
+let id=nodes.len()
+nodes.push(stdindex.Node{name:n.name,from:n.from+r.1,lo:n.lo+r.1,hi:n.hi+r.1,kind:n.kind})
+owner.push(name)
+let drop=n.kind==1 and tested!=some(name)
+drop_test.push(drop)
+let can=n.kind!=1 and free
+removable.push(can or drop)
+sh.kept.push(n.kind!=1 and not free)
+if can{
+add_to(mut sh.every,n.name,id)
+if n.kind==2{
+add_to(mut sh.members,n.name,id)
+}else{
+add_to(mut tops,n.name,id)
+if name=="core"or name=="prelude"{
+add_to(mut sh.bare,n.name,id)
+}
+}
+}
+}
+let _p=sh.tops.insert(name,tops)
+}
+first.push(nodes.len())
+// The roots: the program, what the compiler calls without a word of the program, and the parts of the library that are not nodes.
+sh.scan(scan,0,scan.byte_len(),"")
+for n in stdroots.implicit(){
+sh.take(sh.every.get(n))
+}
+// The functions the lowering calls by a name it builds: `json.int_to`, `json.list_from`, ... for `json.to_value`, `json.from_at` and `json.read_at`, and `Buf[T].image_u16`, ... for `to_bytes`.
+for id in 0..nodes.len(){
+if removable[id]and((owner[id]=="json"and(nodes[id].name.ends_with("_to")or nodes[id].name.ends_with("_from")or nodes[id].name.ends_with("_read")))or nodes[id].name.starts_with("image_")){
+sh.take(some([id]))
+}
+}
+for k in 0..ranges.len(){
+var at=ranges[k].1
+for id in first[k]..first[k+1]{
+if removable[id]{
+sh.scan(all,at,nodes[id].from,ranges[k].0)
+at=nodes[id].hi
+}
+}
+sh.scan(all,at,ranges[k].2,ranges[k].0)
+}
+while not sh.work.is_empty(){
+let id=sh.work.pop().unwrap_or(0)
+sh.scan(all,nodes[id].lo,nodes[id].hi,owner[id])
+}
+var parts:List[Str]=[]
+var at=0
+for id in 0..nodes.len(){
+if drop_test[id]or(removable[id]and nodes[id].kind!=1 and not sh.kept[id]){
+parts.push(all.byte_slice(at,nodes[id].from))
+parts.push(stdindex.blank_of(all.byte_slice(nodes[id].from,nodes[id].hi)))
+at=nodes[id].hi
+}
+}
+if at==0{
+return all
+}
+parts.push(all.byte_slice(at,all.byte_len()))
+parts.join("")
+}
 /// `link`, and the text the spans of the items index: the user's text followed by each library module.
 pub fn link_text(user:List[ast.Item],text:Str,stddir:Str)->Res[Linked,Str]!fs{
+link_shaken(user,text,stddir,false)
+}
+/// `link_text`, and with `shake` only the library functions the program can reach by name (see `shake_text`). Not for a library directory given with `--std`: its author wants every function checked.
+pub fn link_shaken(user:List[ast.Item],text:Str,stddir:Str,shake:Bool)->Res[Linked,Str]!fs{
 // A type of the program named like a library type is the program's own: it gets the name `main.Order`, so the library
 // (which keeps resolving `Order` to its own) is not touched by it.
 let shadow=qual.shadowing(user)
@@ -462,27 +693,33 @@ origin:none,
 // A `main` that returns a `Res` is started through `entry_main`, which ends the program with the status.
 let entry=main_entry(user)
 let scan="{text}\n{entry}"
-var all=text
 let tested=tested_module(text)
 var ranges:List[(Str,Int,Int)]=[]
 // The functions and constants `core` and `prelude` define at the top level, private helpers included.
 var lib_values:Set[Str]=Set.new()
+// The text of the program and then each module, joined once.
+var parts:List[Str]=[text]
+var at=text.byte_len()
 for name in wanted(user,scan){
 // A library module with typed compute stages (`std.gpusort`) gets the `f_soft` adapters of its stages like the program's own modules do (`siq topic compute`).
 let source=match stdsrc.read(stddir,"{name}.sq"){
 ok(s)=>if name=="gpusort"{shaderadapt.expand_in(s,"gpu"+"sort.")}else{s}
 err(_)=>return err("cannot read the library module {name}")
 }
-all="{all}\n"
-let lo=all.byte_len()
-all="{all}{source}"
-ranges.push((name,lo,all.byte_len()))
+parts.push("\n")
+let lo=at+1
+parts.push(source)
+at=lo+source.byte_len()
+ranges.push((name,lo,at))
 }
+var all=parts.join("")
 let used=prelude_names(user,scan)
 var findings:List[diag.Diag]=[]
+// What the program does not reach is blanked out before the parse (`shake`).
+let source=if shake and stddir.is_empty(){shake_text(all,ranges,scan,tested,stddir,user)}else{all}
 for r in ranges{
 let name=r.0
-let pr=parser.parse_with(all,r.1,r.2,[])
+let pr=parser.parse_with(source,r.1,r.2,[])
 let module_text=all.byte_slice(r.1,r.2)
 for d in pr.1{
 if not d.warning{

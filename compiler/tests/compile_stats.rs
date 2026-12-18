@@ -62,3 +62,30 @@ fn the_effect_check_of_a_program_using_the_crypto_module_is_a_small_part_of_its_
     let pct: f64 = line.split("ms").nth(1).unwrap().trim().split('%').next().unwrap().trim().parse().unwrap();
     assert!(pct < 50.0, "the effect check is {pct} percent of the compile:\n{err}");
 }
+
+/// The MiB a stage row says the process grew by.
+fn grew(stats: &str, stage: &str) -> f64 {
+    let row = stats.lines().find(|l| l.trim_start().starts_with(stage)).unwrap_or_else(|| panic!("no `{stage}` row:\n{stats}"));
+    let at = row.find("MiB grew").unwrap();
+    row[..at].split_whitespace().last().unwrap().parse().unwrap()
+}
+
+/// 9.805: the library functions a program cannot reach by name are not parsed (the library is shaken, `stdlink.sq`), so the library text of a small
+/// program takes 10 MiB where the whole of `core`, `math` and `io` took 14, and a program of a few hundred lines of the library's
+/// `std.hash` and `std.fs` takes 29 MiB where the whole library took 41.
+#[test]
+fn the_library_a_program_does_not_reach_is_not_parsed() {
+    if !cfg!(any(windows, target_os = "linux")) {
+        return;
+    }
+    let small = run("stats-shake-small", SMALL, &["check", "--stats", "m.sq"]);
+    assert!(small.0, "{}", small.2);
+    let g = grew(&small.2, "link library text");
+    assert!(g < 12.0, "hello world: the library text grew by {g} MiB, the gate is under 12:\n{}", small.2);
+    let kv = common::root().join("examples/kvstore");
+    let o = common::output_within(Command::new(common::siq()).current_dir(&kv).args(["check", "--stats"])).unwrap();
+    let err = common::text(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    let g = grew(&err, "link library text");
+    assert!(g < 32.0, "kvstore: the library text grew by {g} MiB (41 MiB with the whole library), the gate is under 32:\n{err}");
+}
