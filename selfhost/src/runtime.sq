@@ -104,6 +104,9 @@ pub lcache:Int
 // 5.12w1 (a shared library): the data offset of the word that heads the chain of the allocator's chunks (the first word of a chunk is the one before it, blocks start 16 bytes in)
 // so that unloading gives them back, or -1 for a program. The two words after it are zero: the initial stack of a library that has no arguments and no environment.
 pub lib:Int
+// 9.732 (`SIQ_ALLOC_CENSUS=1` when building, measurement only, x86-64 Linux): where the data holds the census of the allocator (`CENSUS_BYTES`), or -1 in every normal build
+// (no instruction is added). `alloc` and `free` count by size class and the program writes the table to standard error when `main` returns (`census_dump`).
+pub census:Int
 }
 // The code of 9.314 at the end of an entry (x86-64 Windows and Linux): the stack pointer is rounded down to a page (the system starts a program at a different place in its
 // first page every time) and lowered by `stack_pad` (0 to 4096), with a store at each new top so that a Windows stack grows by its guard page, one page at a time.
@@ -674,6 +677,60 @@ a.alu_ri(x64.ALU_OR,B64,RDX,0x80)
 a.store(B8,x64.mem_base(RAX,off),RDX)
 }
 // Counts an allocation of `size` bytes (in a register) in the words at `count_at`, when the program asks for them. Clobbers r11.
+/// 9.732: the census of the allocator: a first word `CENSUS_MAGIC`, then for each of the 13 small classes (a block of `16 << class` bytes with its 16-byte header) and the
+/// large blocks (class 13) four words: blocks allocated, bytes asked for, blocks live, most blocks live at once.
+pub const CENSUS_BYTES=16+14*32
+pub const CENSUS_MAGIC=827410771
+// Entered at the top of `alloc` with the size in rdi: the class as the loop of `alloc` finds it, counted. Clobbers rax, rcx, rdx and r8 (which `alloc` clobbers too).
+fn census_alloc(mut a:x64.Asm,at:Int){
+let top=a.new_label()
+let found=a.new_label()
+let skip=a.new_label()
+a.lea(RAX,x64.mem_base(RDI,16))
+a.mov_ri(RCX,0)
+a.mov_ri(RDX,16)
+a.bind(top)
+a.alu_rr(x64.ALU_CMP,B64,RDX,RAX)
+a.jcc(x64.CC_AE,found)
+a.shift_ri(x64.SH_SHL,B64,RDX,1)
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.alu_ri(x64.ALU_CMP,B64,RCX,D_CLASSES)
+a.jcc(x64.CC_B,top)
+a.bind(found)
+a.lea(R8,x64.mem_data(at+16))
+a.shift_ri(x64.SH_SHL,B64,RCX,2)
+a.alu_mi(x64.ALU_ADD,B64,x64.mem_indexed(R8,RCX,8,0),1)
+a.load(B64,RAX,x64.mem_indexed(R8,RCX,8,8))
+a.alu_rr(x64.ALU_ADD,B64,RAX,RDI)
+a.store(B64,x64.mem_indexed(R8,RCX,8,8),RAX)
+a.load(B64,RAX,x64.mem_indexed(R8,RCX,8,16))
+a.alu_ri(x64.ALU_ADD,B64,RAX,1)
+a.store(B64,x64.mem_indexed(R8,RCX,8,16),RAX)
+a.load(B64,RDX,x64.mem_indexed(R8,RCX,8,24))
+a.alu_rr(x64.ALU_CMP,B64,RAX,RDX)
+a.jcc(x64.CC_BE,skip)
+a.store(B64,x64.mem_indexed(R8,RCX,8,24),RAX)
+a.bind(skip)
+}
+// Entered at the top of `free` with the block in rdi: one block less live in its class. Clobbers rax, rcx, r8 and r11 (which `free` clobbers too).
+fn census_free(mut a:x64.Asm,at:Int){
+a.load(B64,RCX,x64.mem_base(RDI,-16))
+a.mov_ri(R11,13)
+a.alu_ri(x64.ALU_CMP,B64,RCX,LARGE)
+a.cmov(x64.CC_E,B64,RCX,R11)
+a.lea(R8,x64.mem_data(at+16))
+a.shift_ri(x64.SH_SHL,B64,RCX,2)
+a.alu_mi(x64.ALU_SUB,B64,x64.mem_indexed(R8,RCX,8,16),1)
+}
+// Writes the census to standard error (a Linux `write`), when `main` has returned.
+fn census_dump(mut a:x64.Asm,at:Int){
+a.store_imm(B64,x64.mem_data(at),CENSUS_MAGIC)
+a.mov_ri(RDI,2)
+a.lea(RSI,x64.mem_data(at))
+a.mov_ri(RDX,CENSUS_BYTES)
+a.mov_ri(RAX,SYS_WRITE)
+a.syscall()
+}
 fn count_alloc(mut a:x64.Asm,count_at:Int,size:Int,threads:Bool){
 if count_at<0{
 return
@@ -3798,7 +3855,7 @@ emit_linux_shim(mut a)
 }else{
 emit_x64_shim(mut a)
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,true)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,true,opts.census)
 entry
 }
 // Emit the Linux entry point and runtime routines; returns the entry label.
@@ -3912,6 +3969,9 @@ a.mov_ri(RSI,LEAK_EXIT)
 a.call(rt.trap_code)
 a.bind(okl)
 }
+if opts.census>=0 and not a.arm and not a.rv{
+census_dump(mut a,opts.census)
+}
 a.mov_ri(RDI,0)
 a.mov_ri(RAX,SYS_EXIT_GROUP)
 a.syscall()
@@ -3952,7 +4012,7 @@ a.jmp(crash)
 if a.arm or a.rv{
 emit_linux_shim(mut a)
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,true)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,true,opts.census)
 entry
 }
 // x86-64 system calls the Linux runtime makes that keep their arguments on AArch64 Linux: (x86-64 number,
@@ -4124,7 +4184,7 @@ a.ret()
 // `print`, `trap`, `alloc` and `free` over Linux system calls.
 // With `log` (not -1) output goes to the Android log routine at that label and a trap ends at `quit` (rdi: the
 // status) instead of the process.
-fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int,threads:Bool,count_at:Int,heap_pad:Int,contain:Int,lcache:Int,lib:Int,count_heap:Bool){
+fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int,threads:Bool,count_at:Int,heap_pad:Int,contain:Int,lcache:Int,lib:Int,count_heap:Bool,census:Int){
 // print(rdi: Str)
 a.align(16,0xCC)
 a.bind(rt.print)
@@ -4164,6 +4224,12 @@ a.align(16,0xCC)
 a.bind(rt.exit)
 if quit>=0{
 a.jmp(quit)
+}
+if census>=0 and not a.arm and not a.rv{
+// 9.732: a program that ends with `proc.exit` writes the census too (the status is kept).
+a.push(RDI)
+census_dump(mut a,census)
+a.pop(RDI)
 }
 a.mov_ri(RAX,SYS_EXIT_GROUP)
 a.syscall()
@@ -4215,6 +4281,9 @@ let found=a.new_label()
 let class_loop=a.new_label()
 let bump=a.new_label()
 let have=a.new_label()
+if census>=0{
+census_alloc(mut a,census)
+}
 // 9.629: a size over `MAX_ALLOC` (a count that wrapped on the way is not small any more, see the callers) is out of memory.
 a.mov_ri(RAX,MAX_ALLOC)
 a.alu_rr(x64.ALU_CMP,B64,RDI,RAX)
@@ -4324,6 +4393,9 @@ a.call(rt.fatal)
 a.align(16,0xCC)
 a.bind(rt.free)
 let free_large=a.new_label()
+if census>=0{
+census_free(mut a,census)
+}
 a.lea(RAX,x64.mem_base(RDI,-16))
 a.load(B64,RCX,x64.mem_base(RAX,0))
 a.alu_ri(x64.ALU_CMP,B64,RCX,LARGE)
@@ -5334,7 +5406,7 @@ if app>=0{
 emit_ios_log(mut a,log,quit,app,formats[0],formats[1])
 }
 // The shim counts the bytes of `mmap`, `munmap` and `mremap` against `HEAP_LIMIT` itself.
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,false)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,false,opts.census)
 entry
 }
 // macOS: `r` bytes fewer taken from the system (atomically when threads run). Clobbers `t`.

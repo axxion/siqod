@@ -267,6 +267,49 @@ fn a_program_that_takes_more_than_the_heap_limit_traps_on_every_system() {
     assert_eq!(e.out, "held 1 GiB\nheld 2 GiB\nheld 3 GiB", "{e:?}");
 }
 
+/// 9.732: the allocator census (`SIQ_ALLOC_CENSUS=1 siq build --target linux`, `bench/perf/census.py`). A build without the variable has none of its code; with it the
+/// program writes, when `main` returns, the word `SIQ1` and per size class the blocks allocated, the bytes asked for, the blocks live and the most live at once. Where
+/// the test runs on x86-64 Linux the program is run and the table read: a thousand texts of 20 bytes are about 1,000 blocks of one small class, all of them live at once, and no other count is near it.
+const CENSUS_SOURCE: &str = r#"use std.io
+fn main() !io {
+    var keep: List[Str] = []
+    for i in 0..1000 {
+        keep.push("{i}".pad_left(20))
+    }
+    io.print("{keep.len()}")
+}
+"#;
+
+#[test]
+fn the_allocator_census_counts_blocks_by_size_class_and_costs_nothing_when_off() {
+    let dir = common::scratch("alloc_census");
+    std::fs::write(dir.join("census.sq"), CENSUS_SOURCE).unwrap();
+    let build = |env: bool| -> Vec<u8> {
+        let args = ["build", "--target", "linux", "census.sq", "-o", if env { "on" } else { "off" }];
+        let o = if env { common::siq_in_env(&dir, &args, "SIQ_ALLOC_CENSUS", "1".as_ref()) } else { common::siq_in(&dir, &args) };
+        assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        std::fs::read(dir.join(if env { "on" } else { "off" })).unwrap()
+    };
+    let (off, on) = (build(false), build(true));
+    assert!(on.len() > off.len(), "the census build has no code more than the plain one ({} and {} bytes)", on.len(), off.len());
+    assert!(!off.windows(4).any(|w| w == b"SIQ1"), "a build without the census has its table");
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let exe = dir.join("on");
+        let o = common::run_exe(&exe, &[]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let err = o.stderr;
+        let at = err.windows(8).rposition(|w| w == b"SIQ1\0\0\0\0").expect("the table is not on standard error");
+        let word = |k: usize| i64::from_le_bytes(err[at + 16 + 8 * k..at + 24 + 8 * k].try_into().unwrap());
+        // 14 classes of four words each: blocks, bytes asked for, blocks live, most live at once. The thousand texts are in one small class, all live together.
+        let one = (0..13).find(|c| word(c * 4) >= 1000).expect("no class holds the thousand texts");
+        assert!(word(one * 4 + 3) >= 1000, "class {one}: {} blocks, {} at most live", word(one * 4), word(one * 4 + 3));
+        assert!(word(one * 4 + 1) >= 1000 * 20, "bytes asked for: {}", word(one * 4 + 1));
+        let total: i64 = (0..14).map(|c| word(c * 4)).sum();
+        assert!(total >= 1000 && total < 10000, "{total} blocks in all");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_interpreter_says_the_same() {
     let dir = common::program("alloc_limits_interp.sq", SOURCE);
