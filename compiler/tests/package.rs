@@ -1558,6 +1558,9 @@ fn a_public_signature_may_not_name_a_type_that_stays_in_its_package() {
         let out = siq(&pkg, args);
         assert!(!out.status.success() && text(&out.stderr).contains("E0537") && text(&out.stdout).is_empty(), "{}", text(&out.stderr));
     }
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
 // 9.619: a method of an `impl` that is not `pub` belongs to its module, like a function: another module of the same package gets E0211 too (it was callable).
 #[test]
 fn a_method_without_pub_is_private_to_its_module() {
