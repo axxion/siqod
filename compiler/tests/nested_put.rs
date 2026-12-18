@@ -16,6 +16,7 @@ const TRAP_LOOP: &str = include_str!("lib/nested_put_trap_loop.sq");
 const TRAP_UNROLLED: &str = include_str!("lib/nested_put_trap_unrolled.sq");
 const TRAP_ROW: &str = include_str!("lib/nested_put_trap_row.sq");
 const TRAP_READ: &str = include_str!("lib/nested_put_trap_read.sq");
+const TRAP_CONST: &str = include_str!("lib/nested_put_trap_const.sq");
 
 #[test]
 fn the_nested_stores_answer_alike_on_the_interpreter() {
@@ -43,6 +44,7 @@ fn a_nested_store_out_of_range_traps_with_the_message_of_the_index_that_is_out()
         ("nested_put_trap_unrolled", TRAP_UNROLLED, "index 8 out of bounds for length 8"),
         ("nested_put_trap_row", TRAP_ROW, "index -1 out of bounds for length 2"),
         ("nested_put_trap_read", TRAP_READ, "index 2 out of bounds for length 2"),
+        ("nested_put_trap_const", TRAP_CONST, "index 3 out of bounds for length 3"),
     ] {
         let interp = common::interp_named(&format!("{name}.sq"), &lf(src), &[], &[]).expect_err("a trap");
         assert!(interp.contains(want), "{name}: {interp}");
