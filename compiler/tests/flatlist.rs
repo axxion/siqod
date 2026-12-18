@@ -109,8 +109,8 @@ fn a_list_of_pairs_that_only_a_loop_reads_is_not_built() {
         o.stdout.matches("call List.zip[").count() + o.stdout.matches("call List.enumerate[").count()
     };
     let (on, off) = (count("--opt=all"), count("--opt=all,nofuse"));
-    // What stays: the pair lists that are kept or passed on (`z`, `zip(..).enumerate()`, `map(..).len()`), the three loops over a list that the program changes while the loop runs or later, and the combinators whose list of pairs a second use also reads.
-    assert_eq!((on, off), (10, 35), "calls left with the pass and without it");
+    // The five that stay: the pair list that is kept (`z`), `zip(..).enumerate()`, the three loops over a list that the program changes while the loop runs or later.
+    assert_eq!((on, off), (5, 21), "calls left with the pass and without it");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

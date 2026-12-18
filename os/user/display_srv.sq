@@ -1,0 +1,180 @@
+// Phase 14b Ring 3 Display Server (`--target x86_64-none --base 0x8000400000`).
+// Sole owner of the hardware framebuffer (`KIND_FB`).
+// Composites client shared-memory surfaces in Ring 3 (z-order, damage rects, trusted top 24px bar clipping),
+// draws cursor, routes focus/input, and handles dead-client surface cleanup without crashing.
+const IPC:U64=0x00000080005F0000
+const EACCES:U64=0xFFFFFFFFFFFFFFF3
+const ENOENT:U64=0xFFFFFFFFFFFFFFFE
+const TRUSTED_BAR_H:U64=24
+const COLOR_BAR_BG:U32=0x00102040
+const COLOR_BAR_ACCENT:U32=0x0038D96C
+const COLOR_CURSOR_FILL:U32=0x00FFD700
+const COLOR_CURSOR_BORDER:U32=0x00FFFFFF
+fn write_str(off:U64,s:Str)!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+off)
+var i=0
+while i<s.byte_len(){
+p.offset(i).write_volatile(s.byte_at(i).to[U8]())
+i+=1
+}
+}
+}
+fn ipc_call(op:U64,l0:U64,l1:U64)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+h.offset(0).write_volatile(op)
+h.offset(2).write_volatile(l0)
+h.offset(3).write_volatile(l1)
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+fn spawn_client(arg:Str)->U64!unsafe!io{
+write_str(64,"win_client")
+write_str(256,arg)
+ipc_call(4,10,arg.byte_len().to[U64]())
+}
+fn pack_rgb(rgb:U32,fmt:U64)->U32{
+if fmt==0{
+let r=(rgb>>16)&0xFF
+let g=rgb&0x0000FF00
+let b=(rgb&0xFF)<<16
+return b|g|r
+}
+rgb
+}
+fn fill_rect(fb_va:U64,stride:U64,x0:U64,y0:U64,w:U64,h:U64,px:U32)!unsafe{
+unsafe{
+let dst:Ptr[U32]=Ptr.from_addr(fb_va)
+var y:U64=0
+while y<h{
+let row=(y0+y)*stride+x0
+var x:U64=0
+while x<w{
+dst.offset((row+x).to[Int]()).write_volatile(px)
+x+=1
+}
+y+=1
+}
+}
+}
+/// Composite a client surface into `fb_va`, enforcing strict clipping against the top 24px trusted bar.
+/// Returns `1` if the client attempted to draw inside `y < TRUSTED_BAR_H` (clipped!), else `0`.
+fn blit_surface_clipped(fb_va:U64,fb_stride:U64,surf_va:U64,surf_w:U64,surf_h:U64,dst_x:U64,dst_y:U64)->U64!unsafe{
+var clipped:U64=0
+var src_y0:U64=0
+var out_y0:U64=dst_y
+if out_y0<TRUSTED_BAR_H{
+clipped=1
+src_y0=TRUSTED_BAR_H-out_y0
+out_y0=TRUSTED_BAR_H
+}
+if src_y0>=surf_h{
+return clipped
+}
+let draw_h=surf_h-src_y0
+unsafe{
+let src:Ptr[U32]=Ptr.from_addr(surf_va)
+let dst:Ptr[U32]=Ptr.from_addr(fb_va)
+var row:U64=0
+while row<draw_h{
+let sy=src_y0+row
+let dy=out_y0+row
+let sbase=sy*surf_w
+let dbase=dy*fb_stride+dst_x
+var col:U64=0
+while col<surf_w{
+dst.offset((dbase+col).to[Int]()).write_volatile(src.offset((sbase+col).to[Int]()).read_volatile())
+col+=1
+}
+row+=1
+}
+}
+clipped
+}
+fn draw_trusted_bar(fb_va:U64,fbw:U64,stride:U64,fmt:U64,focus_id:U64)!unsafe{
+let bg=pack_rgb(COLOR_BAR_BG,fmt)
+let acc=pack_rgb(COLOR_BAR_ACCENT,fmt)
+fill_rect(fb_va,stride,0,0,fbw,TRUSTED_BAR_H,bg)
+// Focused-app badge in trusted bar (left for RED_APP=0, right-shifted for BLUE_APP=1)
+let bx:U64=if focus_id==0{16}else{48}
+fill_rect(fb_va,stride,bx,4,24,16,acc)
+}
+@arena(1048576)
+fn main()!unsafe!io{
+// 1. Acquire sole framebuffer info & write-only mapping
+if ipc_call(11,0,0)!=40{
+proc.exit(81)
+}
+var fbw:U64=0
+var fbh:U64=0
+var stride:U64=0
+var fmt:U64=1
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(IPC+64)
+fbw=p.offset(0).read_volatile()
+fbh=p.offset(1).read_volatile()
+stride=p.offset(2).read_volatile()
+fmt=p.offset(3).read_volatile()
+}
+let fb_va=ipc_call(12,0,0)
+if fb_va==0 or fb_va>=0x0000800000000000{
+proc.exit(82)
+}
+// 2. Spawn Client 0 ("red" -> sid=0), Client 1 ("blue" -> sid=1), Unauthorized client, and Crashing client (sid=2)
+let _=spawn_client("red")
+let _=spawn_client("blue")
+let _=spawn_client("unauth")
+let _=spawn_client("crash")
+// 3. Verify dead client's surface (sid=2) was cleaned up by kernel and server does NOT crash
+let dead_rc=ipc_call(18,2,0)
+if dead_rc==ENOENT or dead_rc==EACCES{
+io.print("DEAD_CLIENT_CLEANUP_OK")
+}
+// 4. Verify display server has ONLY read-only access to client surfaces (writable=1 must return EACCES!)
+if ipc_call(18,0,1)==EACCES{
+io.print("SRV_RO_ENFORCED_OK")
+}
+// 5. Map Client 0 (sid=0) and Client 1 (sid=1) READ-ONLY into display server VA space
+let va0=ipc_call(18,0,0)
+let va1=ipc_call(18,1,0)
+if va0==0 or va0>=0x0000800000000000 or va1==0 or va1>=0x0000800000000000{
+proc.exit(83)
+}
+// 6. Focus routing: switch focus to RED_APP (0) then BLUE_APP (1) via server-only FOCUS_SET (op 22)
+if ipc_call(22,0,0)!=0{
+proc.exit(84)
+}
+io.print("FOCUS_ROUTE_RED_OK")
+if ipc_call(22,1,0)!=1{
+proc.exit(85)
+}
+io.print("FOCUS_ROUTE_BLUE_OK")
+// 7. Composite in Ring 3: trusted top bar + z-ordered windows + trusted-bar clipping + cursor
+draw_trusted_bar(fb_va,fbw,stride,fmt,1)
+var trusted_clips:U64=0
+// Window 0 (RED_APP) deliberately placed at y=10 (< 24) -> MUST be clipped to y>=24!
+trusted_clips+=blit_surface_clipped(fb_va,stride,va0,128,128,100,10)
+// Window 1 (BLUE_APP) placed at (160, 80) on top of Window 0 (z=1 > z=0)
+trusted_clips+=blit_surface_clipped(fb_va,stride,va1,128,128,160,80)
+// Draw gold cursor (16x16) at (180, 100) over BLUE_APP
+let c_fill=pack_rgb(COLOR_CURSOR_FILL,fmt)
+let c_bord=pack_rgb(COLOR_CURSOR_BORDER,fmt)
+fill_rect(fb_va,stride,180,100,16,16,c_bord)
+fill_rect(fb_va,stride,181,101,14,14,c_fill)
+// Submit damage rect for composited area
+unsafe{
+let dp:Ptr[U64]=Ptr.from_addr(IPC+64)
+dp.offset(0).write_volatile(0)
+dp.offset(1).write_volatile(0)
+dp.offset(2).write_volatile(fbw)
+dp.offset(3).write_volatile(240)
+}
+let _=ipc_call(13,0,0)
+if trusted_clips==1{
+io.print("DISPLAY_SRV_OK windows=2 trusted_clips=1 focus=BLUE_APP")
+proc.exit(0)
+}
+proc.exit(86)
+}

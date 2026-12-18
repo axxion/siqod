@@ -1,0 +1,188 @@
+// Phase 14c Ring 3 Desktop Client (`--target x86_64-none --base 0x8000400000`).
+// Modes via IPC+256 first byte:
+//   'r' -> 128x128 red surface
+//   'g' -> 128x128 green surface
+//   'b' -> 128x128 blue surface
+//   'z' -> 200x160 resized green surface (response to server ResizeEvent)
+//   'q' -> 1920x1080 surface + quota exhaustion test (second 1920x1080 -> ENOMEM) + destroy
+//   'c' -> clipboard copy "SIQOD_CLIP_14C"
+//   'u' -> clipboard negative: unarmed paste -> EACCES + unauthorized CLIP_ARM_PASTE -> EACCES
+//   'k' -> clipboard negative: background client (sid=1 != focused 0) paste -> EACCES
+//   'p' -> clipboard positive: armed focused client (sid=0) paste -> "SIQOD_CLIP_14C", then 2nd paste -> EACCES
+const IPC:U64=0x00000080005F0000
+const EACCES:U64=0xFFFFFFFFFFFFFFF3
+const ENOMEM:U64=0xFFFFFFFFFFFFFFF4
+fn write_str(off:U64,s:Str)!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+off)
+var i=0
+while i<s.byte_len(){
+p.offset(i).write_volatile(s.byte_at(i).to[U8]())
+i+=1
+}
+}
+}
+fn ipc_call(op:U64,l0:U64,l1:U64)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+h.offset(0).write_volatile(op)
+h.offset(2).write_volatile(l0)
+h.offset(3).write_volatile(l1)
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+fn create_fill_grant(w:U64,h:U64,color:U32)->U64!unsafe!io{
+unsafe{
+let dp:Ptr[U64]=Ptr.from_addr(IPC+64)
+dp.offset(0).write_volatile(w)
+dp.offset(1).write_volatile(h)
+dp.offset(2).write_volatile(w)
+dp.offset(3).write_volatile(1)
+}
+let sid=ipc_call(17,0,0)
+if sid>=32{
+proc.exit(61)
+}
+let va=ipc_call(18,sid,1)
+if va==0 or va>=0x0000800000000000{
+proc.exit(62)
+}
+let total=(w*h).to[Int]()
+unsafe{
+let px:Ptr[U32]=Ptr.from_addr(va)
+var i=0
+while i<total{
+px.offset(i).write_volatile(color)
+i+=1
+}
+}
+if ipc_call(19,sid,0)!=0{
+proc.exit(63)
+}
+unsafe{
+let dp:Ptr[U64]=Ptr.from_addr(IPC+64)
+dp.offset(0).write_volatile(0)
+dp.offset(1).write_volatile(0)
+dp.offset(2).write_volatile(w)
+dp.offset(3).write_volatile(h)
+}
+let _=ipc_call(20,sid,0)
+sid
+}
+@arena(1048576)
+fn main()!unsafe!io{
+var mode:U8=0
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+if h.offset(3).read_volatile()>0{
+let a:Ptr[U8]=Ptr.from_addr(IPC+256)
+mode=a.offset(0).read_volatile()
+}
+}
+if mode==114{
+let _=create_fill_grant(128,128,0x00E03030)
+io.print("DCLI_RED_OK")
+proc.exit(0)
+}
+if mode==103{
+let _=create_fill_grant(128,128,0x0030C050)
+io.print("DCLI_GREEN_OK")
+proc.exit(0)
+}
+if mode==98{
+let _=create_fill_grant(128,128,0x002060E0)
+io.print("DCLI_BLUE_OK")
+proc.exit(0)
+}
+if mode==122{
+let _=create_fill_grant(200,160,0x0030C050)
+io.print("DCLI_RESIZED_OK")
+proc.exit(0)
+}
+// 'q' = 113: 1920x1080 surface + per-PID quota exhaustion (2nd 1920x1080 -> ENOMEM) + destroy
+if mode==113{
+unsafe{
+let dp:Ptr[U64]=Ptr.from_addr(IPC+64)
+dp.offset(0).write_volatile(1920)
+dp.offset(1).write_volatile(1080)
+dp.offset(2).write_volatile(1920)
+dp.offset(3).write_volatile(1)
+}
+let sid1=ipc_call(17,0,0)
+if sid1>=32{
+proc.exit(65)
+}
+let va1=ipc_call(18,sid1,1)
+if va1==0 or va1>=0x0000800000000000{
+proc.exit(66)
+}
+unsafe{
+let p:Ptr[U32]=Ptr.from_addr(va1)
+p.offset(0).write_volatile(0x00ABCDEF)
+}
+io.print("SURF_1080P_OK")
+// Second 1920x1080 exceeds 10 MiB per-PID quota -> MUST return ENOMEM!
+unsafe{
+let dp:Ptr[U64]=Ptr.from_addr(IPC+64)
+dp.offset(0).write_volatile(1920)
+dp.offset(1).write_volatile(1080)
+dp.offset(2).write_volatile(1920)
+dp.offset(3).write_volatile(1)
+}
+let sid2=ipc_call(17,0,0)
+if sid2!=ENOMEM{
+proc.exit(67)
+}
+io.print("QUOTA_EXCEEDED_OK")
+let _=ipc_call(21,sid1,0)
+proc.exit(0)
+}
+// 'c' = 99: copy "SIQOD_CLIP_14C"
+if mode==99{
+write_str(64,"SIQOD_CLIP_14C")
+if ipc_call(23,14,0)!=14{
+proc.exit(68)
+}
+io.print("CLIP_COPY_OK")
+proc.exit(0)
+}
+// 'u' = 117: unarmed paste -> EACCES; unauthorized CLIP_ARM_PASTE -> EACCES
+if mode==117{
+if ipc_call(24,0,64)!=EACCES{
+proc.exit(69)
+}
+if ipc_call(25,0,0)!=EACCES{
+proc.exit(70)
+}
+io.print("CLIP_NO_USER_ACTION_EACCES_OK")
+proc.exit(0)
+}
+// 'k' = 107: background client (sid=1 != focused 0) paste -> EACCES
+if mode==107{
+if ipc_call(24,1,64)!=EACCES{
+proc.exit(71)
+}
+io.print("CLIP_BG_EACCES_OK")
+proc.exit(0)
+}
+// 'p' = 112: armed focused client (sid=0) paste -> 14 bytes ("SIQOD_CLIP_14C"), then 2nd paste -> EACCES
+if mode==112{
+let n=ipc_call(24,0,64)
+if n!=14{
+proc.exit(72)
+}
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+64)
+if p.offset(0).read_volatile()!=83 or p.offset(13).read_volatile()!=67{
+proc.exit(73)
+}
+}
+if ipc_call(24,0,64)!=EACCES{
+proc.exit(74)
+}
+io.print("CLIP_PASTE_OK")
+proc.exit(0)
+}
+proc.exit(60)
+}

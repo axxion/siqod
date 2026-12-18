@@ -1,0 +1,429 @@
+// Phase 14c Ring 0 Scalable Shared-Memory Surface & Clipboard Mechanism:
+// - Up to 32 concurrent surfaces (`SURF_MAX = 32`), dimensions up to 1920x1080 (8.29 MiB)
+// - Backed by a 16 MiB `mm.buddy`-allocated page pool (4096 x 4 KiB pages) with page-granular bitmap reclaim
+// - Per-process surface memory quota tied to `KIND_SURFACE` capability (`ERR_ENOMEM` on quota exceeded)
+// - Capability-gated Clipboard service: paste requires BOTH focused client AND server-armed one-shot user keystroke
+use std.x86
+use arch_x86.pml4
+use pkg.phase6_ipc
+pub const SURF_MAX:Int=32
+pub const MAX_SURF_W:U64=1920
+pub const MAX_SURF_H:U64=1080
+pub const MAX_SURF_BYTES:U64=8294400
+pub const SURF_POOL_PAGES:Int=4096
+pub const SURF_VA_STRIDE:U64=0x01000000
+pub const USER_SURF_VA_BASE:U64=0x0000008080000000
+pub const ERR_ENOMEM:U64=0xFFFFFFFFFFFFFFF4
+pub const DEFAULT_PROC_QUOTA_BYTES:U64=10485760
+// Surface table (`surf_tbl_pa`, 2 pages = 8 KiB = 1024 U64):
+//   [0..511]   : 32 slots x 16 U64 metadata
+//   [512..575] : 64 U64 page bitmap (4096 pages = 16 MiB mm pool)
+//   [576..591] : per-PID used bytes (16 PIDs)
+//   [592..607] : per-PID quota bytes (16 PIDs, 0 => DEFAULT_PROC_QUOTA_BYTES)
+//   [608]      : global active_count
+//   [609]      : global used_bytes
+//   [610]      : global freed_bytes
+const SURF_STRIDE_WORDS:Int=16
+const SF_ACTIVE:Int=0
+const SF_OWNER_EID:Int=1
+const SF_PHYS_PA:Int=2
+const SF_WIDTH:Int=3
+const SF_HEIGHT:Int=4
+const SF_STRIDE:Int=5
+const SF_FORMAT:Int=6
+const SF_DMG_X:Int=7
+const SF_DMG_Y:Int=8
+const SF_DMG_W:Int=9
+const SF_DMG_H:Int=10
+const SF_DMG_SEQ:Int=11
+const SF_RO_PID:Int=12
+const SF_FIRST_PAGE:Int=13
+const SF_NUM_PAGES:Int=14
+const SF_OWNER_PID:Int=15
+const BM_BASE:Int=512
+const PID_USED_BASE:Int=576
+const PID_QUOTA_BASE:Int=592
+const STAT_ACTIVE:Int=608
+const STAT_USED:Int=609
+const STAT_FREED:Int=610
+// Clipboard page (`clip_pa`, 4 KiB):
+const CLIP_LEN:Int=0
+const CLIP_ARMED:Int=1
+const CLIP_ARMED_SURF:Int=2
+const CLIP_DATA_OFF:U64=64
+fn bit_u64_nopanic(b:Int)->U64!noalloc!nopanic{
+var cur:U64=1
+var k:Int=0
+let n=b&63
+while k<n{
+cur=cur<<1
+k=k.wrap_add(1)
+}
+cur
+}
+fn bitmap_is_used(tbl:Ptr[U64],pg:Int)->Bool!unsafe!noalloc!nopanic{
+unsafe{
+let w=tbl.offset(BM_BASE.wrap_add(pg>>6)).read_volatile()
+let bit=bit_u64_nopanic(pg)
+(w&bit)!=0
+}
+}
+fn bitmap_set(tbl:Ptr[U64],pg:Int,used:Bool)!unsafe!noalloc!nopanic{
+unsafe{
+let idx=BM_BASE.wrap_add(pg>>6)
+let bit=bit_u64_nopanic(pg)
+let cur=tbl.offset(idx).read_volatile()
+if used{
+tbl.offset(idx).write_volatile(cur|bit)
+}else{
+tbl.offset(idx).write_volatile(cur&~bit)
+}
+}
+}
+/// Find `npages` contiguous free pages in the 4096-page `mm` surface pool.
+/// When `npages >= 512` (2 MiB+), aligns the physical address `(surf_pool_pa + start*4096)` to 2 MiB for huge-page mapping.
+fn alloc_pool_pages(tbl:Ptr[U64],surf_pool_pa:U64,npages:Int)->Int!unsafe{
+if npages<=0 or npages>SURF_POOL_PAGES{
+return-1
+}
+var start=0
+var step=1
+if npages>=512{
+let rem=(surf_pool_pa&0x1FFFFF)/4096
+if rem!=0{
+start=(512-rem).to[Int]()
+}
+step=512
+}
+while start+npages<=SURF_POOL_PAGES{
+var ok_run=true
+var k=0
+while k<npages{
+if bitmap_is_used(tbl,start+k){
+ok_run=false
+break
+}
+k+=1
+}
+if ok_run{
+var m=0
+while m<npages{
+bitmap_set(tbl,start+m,true)
+m+=1
+}
+return start
+}
+start+=step
+}
+-1
+}
+fn free_pool_pages_nopanic(tbl:Ptr[U64],first_pg:Int,npages:Int)!unsafe!noalloc!nopanic{
+var k:Int=0
+while k<npages{
+let p=first_pg.wrap_add(k)
+if p>=0 and p<SURF_POOL_PAGES{
+bitmap_set(tbl,p,false)
+}
+k=k.wrap_add(1)
+}
+}
+/// Set per-PID surface memory quota (in bytes).
+pub fn set_pid_quota(surf_tbl_pa:U64,pid:U64,quota_bytes:U64)!unsafe{
+if surf_tbl_pa==0 or pid>=16{
+return
+}
+unsafe{
+let tbl:Ptr[U64]=Ptr.from_addr(surf_tbl_pa)
+tbl.offset(PID_QUOTA_BASE+pid.to[Int]()).write_volatile(quota_bytes)
+}
+}
+/// Allocate a new shared-memory surface up to 1920x1080 from the `mm` page pool, enforcing per-PID quota.
+pub fn surf_create(surf_tbl_pa:U64,surf_pool_pa:U64,owner_eid:U64,owner_pid:U64,w:U64,h:U64,stride:U64,fmt:U64)->U64!unsafe{
+if surf_tbl_pa==0 or surf_pool_pa==0 or w==0 or h==0 or w>MAX_SURF_W or h>MAX_SURF_H or stride<w or stride>MAX_SURF_W or fmt>1 or owner_pid>=16{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let bytes=stride.wrap_mul(h).wrap_mul(4)
+if bytes==0 or bytes>MAX_SURF_BYTES{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let npages_u64=(bytes+4095)/4096
+let alloc_bytes=npages_u64.wrap_mul(4096)
+unsafe{
+let tbl:Ptr[U64]=Ptr.from_addr(surf_tbl_pa)
+let pid_i=owner_pid.to[Int]()
+let q_raw=tbl.offset(PID_QUOTA_BASE+pid_i).read_volatile()
+let quota=if q_raw==0{DEFAULT_PROC_QUOTA_BYTES}else{q_raw}
+let cur_used=tbl.offset(PID_USED_BASE+pid_i).read_volatile()
+if cur_used.wrap_add(alloc_bytes)>quota{
+return ERR_ENOMEM
+}
+var sid=0
+while sid<SURF_MAX{
+let off=sid*SURF_STRIDE_WORDS
+if tbl.offset(off+SF_ACTIVE).read_volatile()==0{
+let first_pg=alloc_pool_pages(tbl,surf_pool_pa,npages_u64.to[Int]())
+if first_pg<0{
+return ERR_ENOMEM
+}
+let pa=surf_pool_pa+first_pg.to[U64]()*4096
+tbl.offset(off+SF_ACTIVE).write_volatile(1)
+tbl.offset(off+SF_OWNER_EID).write_volatile(owner_eid)
+tbl.offset(off+SF_PHYS_PA).write_volatile(pa)
+tbl.offset(off+SF_WIDTH).write_volatile(w)
+tbl.offset(off+SF_HEIGHT).write_volatile(h)
+tbl.offset(off+SF_STRIDE).write_volatile(stride)
+tbl.offset(off+SF_FORMAT).write_volatile(fmt)
+tbl.offset(off+SF_DMG_X).write_volatile(0)
+tbl.offset(off+SF_DMG_Y).write_volatile(0)
+tbl.offset(off+SF_DMG_W).write_volatile(w)
+tbl.offset(off+SF_DMG_H).write_volatile(h)
+tbl.offset(off+SF_DMG_SEQ).write_volatile(0)
+tbl.offset(off+SF_RO_PID).write_volatile(0)
+tbl.offset(off+SF_FIRST_PAGE).write_volatile(first_pg.to[U64]())
+tbl.offset(off+SF_NUM_PAGES).write_volatile(npages_u64)
+tbl.offset(off+SF_OWNER_PID).write_volatile(owner_pid)
+tbl.offset(PID_USED_BASE+pid_i).write_volatile(cur_used.wrap_add(alloc_bytes))
+tbl.offset(STAT_ACTIVE).write_volatile(tbl.offset(STAT_ACTIVE).read_volatile().wrap_add(1))
+tbl.offset(STAT_USED).write_volatile(tbl.offset(STAT_USED).read_volatile().wrap_add(alloc_bytes))
+return sid.to[U64]()
+}
+sid+=1
+}
+}
+ERR_ENOMEM
+}
+/// Map surface `sid` into `cur_cr3` at `USER_SURF_VA_BASE + sid * 16 MiB`.
+/// Uses 4 KiB pages for surfaces `<= 2 MiB`, and 2 MiB huge pages for surfaces `> 2 MiB` (e.g. 1920x1080).
+pub fn surf_map(cur_cr3:U64,surf_tbl_pa:U64,surf_pd_pa:U64,surf_pt_pa:U64,sid:U64,writable:Bool)->U64!ring0!unsafe{
+if surf_tbl_pa==0 or surf_pd_pa==0 or surf_pt_pa==0 or sid>=SURF_MAX.to[U64](){
+return phase6_ipc.IPC_ERR_EINVAL
+}
+unsafe{
+let tbl:Ptr[U64]=Ptr.from_addr(surf_tbl_pa)
+let off=sid.to[Int]()*SURF_STRIDE_WORDS
+if tbl.offset(off+SF_ACTIVE).read_volatile()==0{
+return phase6_ipc.IPC_ERR_ENOENT
+}
+let phys_pa=tbl.offset(off+SF_PHYS_PA).read_volatile()
+let npages=tbl.offset(off+SF_NUM_PAGES).read_volatile()
+let perms=if writable{pml4.user_rw()}else{pml4.user_ro()}
+let pd_p:Ptr[U64]=Ptr.from_addr(surf_pd_pa)
+let pd_base=sid.to[Int]()*8
+if npages<=512{
+let pt_p:Ptr[U64]=Ptr.from_addr(surf_pt_pa)
+var pg:U64=0
+while pg<npages{
+let leaf=match pml4.make_leaf_entry(phys_pa+pg*4096,perms,false){
+ok(e)=>e
+err(_)=>return phase6_ipc.IPC_ERR_EINVAL
+}
+pt_p.offset(pg.to[Int]()).write_volatile(leaf)
+pg+=1
+}
+pd_p.offset(pd_base).write_volatile(surf_pt_pa|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
+}else{
+// Large surface (>2 MiB, up to 1920x1080 = 8.29 MiB): map with 2 MiB huge pages
+let n2m=(npages+511)/512
+var m:U64=0
+while m<n2m and m<8{
+let leaf=match pml4.make_leaf_entry(phys_pa+m*pml4.PAGE_2M,perms,true){
+ok(e)=>e
+err(_)=>return phase6_ipc.IPC_ERR_EINVAL
+}
+pd_p.offset(pd_base+m.to[Int]()).write_volatile(leaf)
+m+=1
+}
+}
+let pml4_p:Ptr[U64]=Ptr.from_addr(cur_cr3&pml4.ADDR_MASK)
+let e4=pml4_p.offset(pml4.pml4_idx(USER_SURF_VA_BASE)).read_volatile()
+if(e4&pml4.FLAG_PRESENT)==0{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let pdpt_p:Ptr[U64]=Ptr.from_addr(e4&pml4.ADDR_MASK)
+pdpt_p.offset(pml4.pdpt_idx(USER_SURF_VA_BASE)).write_volatile(surf_pd_pa|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
+x86.write_cr3(cur_cr3)
+USER_SURF_VA_BASE+sid*SURF_VA_STRIDE
+}
+}
+pub fn surf_grant_ro(surf_tbl_pa:U64,sid:U64,target_pid:U64)->U64!unsafe{
+if surf_tbl_pa==0 or sid>=SURF_MAX.to[U64](){
+return phase6_ipc.IPC_ERR_EINVAL
+}
+unsafe{
+let tbl:Ptr[U64]=Ptr.from_addr(surf_tbl_pa)
+let off=sid.to[Int]()*SURF_STRIDE_WORDS
+if tbl.offset(off+SF_ACTIVE).read_volatile()==0{
+return phase6_ipc.IPC_ERR_ENOENT
+}
+tbl.offset(off+SF_RO_PID).write_volatile(target_pid)
+0
+}
+}
+pub fn surf_commit(surf_tbl_pa:U64,sid:U64,x:U64,y:U64,w:U64,h:U64)->U64!unsafe{
+if surf_tbl_pa==0 or sid>=SURF_MAX.to[U64]()or w==0 or h==0{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+unsafe{
+let tbl:Ptr[U64]=Ptr.from_addr(surf_tbl_pa)
+let off=sid.to[Int]()*SURF_STRIDE_WORDS
+if tbl.offset(off+SF_ACTIVE).read_volatile()==0{
+return phase6_ipc.IPC_ERR_ENOENT
+}
+let sw=tbl.offset(off+SF_WIDTH).read_volatile()
+let sh=tbl.offset(off+SF_HEIGHT).read_volatile()
+if x>=sw or y>=sh or w>sw.wrap_sub(x)or h>sh.wrap_sub(y){
+return phase6_ipc.IPC_ERR_EINVAL
+}
+tbl.offset(off+SF_DMG_X).write_volatile(x)
+tbl.offset(off+SF_DMG_Y).write_volatile(y)
+tbl.offset(off+SF_DMG_W).write_volatile(w)
+tbl.offset(off+SF_DMG_H).write_volatile(h)
+let seq=tbl.offset(off+SF_DMG_SEQ).read_volatile().wrap_add(1)
+tbl.offset(off+SF_DMG_SEQ).write_volatile(seq)
+seq
+}
+}
+fn destroy_slot_nopanic(tbl:Ptr[U64],sid:Int)!unsafe!noalloc!nopanic{
+unsafe{
+let off=sid.wrap_mul(SURF_STRIDE_WORDS)
+if tbl.offset(off.wrap_add(SF_ACTIVE)).read_volatile()==0{
+return
+}
+let first_pg_u=tbl.offset(off.wrap_add(SF_FIRST_PAGE)).read_volatile()
+let npages_u=tbl.offset(off.wrap_add(SF_NUM_PAGES)).read_volatile()
+let opid=tbl.offset(off.wrap_add(SF_OWNER_PID)).read_volatile()
+let bytes=npages_u.wrap_mul(4096)
+var fp_i:Int=0
+var np_i:Int=0
+var m:U64=1
+var step_i:Int=1
+var bit_i:Int=0
+while bit_i<16{
+if(first_pg_u&m)!=0{fp_i=fp_i.wrap_add(step_i)}
+if(npages_u&m)!=0{np_i=np_i.wrap_add(step_i)}
+m=m<<1
+step_i=step_i.wrap_mul(2)
+bit_i=bit_i.wrap_add(1)
+}
+free_pool_pages_nopanic(tbl,fp_i,np_i)
+tbl.offset(off.wrap_add(SF_ACTIVE)).write_volatile(0)
+let act=tbl.offset(STAT_ACTIVE).read_volatile()
+if act>0{
+tbl.offset(STAT_ACTIVE).write_volatile(act.wrap_sub(1))
+}
+let used=tbl.offset(STAT_USED).read_volatile()
+tbl.offset(STAT_USED).write_volatile(if used>=bytes{used.wrap_sub(bytes)}else{0})
+tbl.offset(STAT_FREED).write_volatile(tbl.offset(STAT_FREED).read_volatile().wrap_add(bytes))
+if opid<16{
+var pid_i:Int=0
+if(opid&1)!=0{pid_i=pid_i.wrap_add(1)}
+if(opid&2)!=0{pid_i=pid_i.wrap_add(2)}
+if(opid&4)!=0{pid_i=pid_i.wrap_add(4)}
+if(opid&8)!=0{pid_i=pid_i.wrap_add(8)}
+let pu=tbl.offset(PID_USED_BASE.wrap_add(pid_i)).read_volatile()
+tbl.offset(PID_USED_BASE.wrap_add(pid_i)).write_volatile(if pu>=bytes{pu.wrap_sub(bytes)}else{0})
+}
+}
+}
+/// Destroy surface `sid` and reclaim its `mm` pool pages + per-PID quota.
+pub fn surf_destroy(surf_tbl_pa:U64,sid:U64)->U64!unsafe{
+if surf_tbl_pa==0 or sid>=SURF_MAX.to[U64](){
+return phase6_ipc.IPC_ERR_EINVAL
+}
+unsafe{
+let tbl:Ptr[U64]=Ptr.from_addr(surf_tbl_pa)
+destroy_slot_nopanic(tbl,sid.to[Int]())
+0
+}
+}
+/// `!noalloc !nopanic` dead-client cleanup called on Ring 3 `#PF`: frees all surfaces owned by `owner_eid`.
+pub fn cleanup_pid_surfaces_nopanic(surf_tbl_pa:U64,owner_eid:U64)!unsafe!noalloc!nopanic{
+if surf_tbl_pa==0{
+return
+}
+unsafe{
+let tbl:Ptr[U64]=Ptr.from_addr(surf_tbl_pa)
+var sid:Int=0
+while sid<SURF_MAX{
+let off=sid.wrap_mul(SURF_STRIDE_WORDS)
+if tbl.offset(off.wrap_add(SF_ACTIVE)).read_volatile()!=0 and tbl.offset(off.wrap_add(SF_OWNER_EID)).read_volatile()==owner_eid{
+destroy_slot_nopanic(tbl,sid)
+}
+sid=sid.wrap_add(1)
+}
+}
+}
+/// Write 4 x U64 `[active_count, used_bytes, freed_bytes, pid_quota_bytes]` into `dst_pa`.
+pub fn surf_stats_write(surf_tbl_pa:U64,pid:U64,dst_pa:U64)->U64!unsafe{
+if surf_tbl_pa==0 or dst_pa==0 or pid>=16{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+unsafe{
+let tbl:Ptr[U64]=Ptr.from_addr(surf_tbl_pa)
+let out:Ptr[U64]=Ptr.from_addr(dst_pa)
+let q_raw=tbl.offset(PID_QUOTA_BASE+pid.to[Int]()).read_volatile()
+let quota=if q_raw==0{DEFAULT_PROC_QUOTA_BYTES}else{q_raw}
+out.offset(0).write_volatile(tbl.offset(STAT_ACTIVE).read_volatile())
+out.offset(1).write_volatile(tbl.offset(STAT_USED).read_volatile())
+out.offset(2).write_volatile(tbl.offset(STAT_FREED).read_volatile())
+out.offset(3).write_volatile(quota)
+32
+}
+}
+/// Clipboard Copy (op 23 / SYS_CLIP_COPY): stores `len` bytes (1..=256) from `src_pa` into `clip_pa`.
+pub fn clip_copy(clip_pa:U64,src_pa:U64,len:U64)->U64!unsafe{
+if clip_pa==0 or src_pa==0 or len==0 or len>256{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+unsafe{
+let c:Ptr[U64]=Ptr.from_addr(clip_pa)
+let src:Ptr[U8]=Ptr.from_addr(src_pa)
+let dst:Ptr[U8]=Ptr.from_addr(clip_pa+CLIP_DATA_OFF)
+var i=0
+while i<len.to[Int](){
+dst.offset(i).write_volatile(src.offset(i).read_volatile())
+i+=1
+}
+c.offset(CLIP_LEN).write_volatile(len)
+len
+}
+}
+/// Server-only Clipboard Arm Paste (op 25 / SYS_CLIP_ARM_PASTE): arms a one-shot paste on user keyboard action.
+pub fn clip_arm_paste(clip_pa:U64,target_surf:U64)->U64!unsafe{
+if clip_pa==0 or target_surf>=SURF_MAX.to[U64](){
+return phase6_ipc.IPC_ERR_EINVAL
+}
+unsafe{
+let c:Ptr[U64]=Ptr.from_addr(clip_pa)
+c.offset(CLIP_ARMED_SURF).write_volatile(target_surf)
+c.offset(CLIP_ARMED).write_volatile(1)
+0
+}
+}
+/// Clipboard Paste (op 24 / SYS_CLIP_PASTE): succeeds ONLY when `caller_surf == focused_surf` AND
+/// `user_paste_armed == 1` (consumes the one-shot arm immediately). Background or unarmed reads return EACCES!
+pub fn clip_paste(clip_pa:U64,focused_surf:U64,caller_surf:U64,dst_pa:U64,cap:U64)->U64!unsafe{
+if clip_pa==0 or dst_pa==0 or cap==0 or cap>256{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+unsafe{
+let c:Ptr[U64]=Ptr.from_addr(clip_pa)
+let armed=c.offset(CLIP_ARMED).read_volatile()
+let armed_surf=c.offset(CLIP_ARMED_SURF).read_volatile()
+if armed==0 or caller_surf!=focused_surf or caller_surf!=armed_surf{
+return phase6_ipc.IPC_ERR_EACCES
+}
+// One-shot consume: next paste requires a fresh user keyboard action!
+c.offset(CLIP_ARMED).write_volatile(0)
+let len=c.offset(CLIP_LEN).read_volatile()
+let n=if len<cap{len}else{cap}
+let src:Ptr[U8]=Ptr.from_addr(clip_pa+CLIP_DATA_OFF)
+let dst:Ptr[U8]=Ptr.from_addr(dst_pa)
+var i=0
+while i<n.to[Int](){
+dst.offset(i).write_volatile(src.offset(i).read_volatile())
+i+=1
+}
+n
+}
+}

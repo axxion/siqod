@@ -1,0 +1,449 @@
+// Pure Ring 3 Display Server Compositor Model:
+// - Z-ordered damage-rect compositing with strict client-area clipping
+// - Trusted top bar (`y in 0..TRUSTED_BAR_H`) that clients can NEVER draw into (clipped + counter)
+// - Server-only keyboard focus routing & mouse hit-testing
+// - Dead-client surface cleanup with automatic focus fallback
+pub const TRUSTED_BAR_H:Int=24
+@derive(Eq,Show)
+pub struct Rect{
+pub x:Int
+pub y:Int
+pub w:Int
+pub h:Int
+}
+@derive(Eq,Show)
+pub struct BlitOp{
+pub surf_id:Int
+pub src_x:Int
+pub src_y:Int
+pub dst_x:Int
+pub dst_y:Int
+pub w:Int
+pub h:Int
+}
+@derive(Eq,Show)
+pub struct ResizeEvent{
+pub surf_id:Int
+pub new_w:Int
+pub new_h:Int
+}
+@derive(Eq,Show)
+pub struct WindowSurf{
+pub id:Int
+pub name:Str
+pub x:Int
+pub y:Int
+pub w:Int
+pub h:Int
+pub z:Int
+pub alive:Bool
+pub minimized:Bool
+pub has_damage:Bool
+pub dmg_x:Int
+pub dmg_y:Int
+pub dmg_w:Int
+pub dmg_h:Int
+}
+pub struct CompositorState{
+pub screen_w:Int
+pub screen_h:Int
+pub windows:List[WindowSurf]
+pub focused_id:Int
+pub cursor_x:Int
+pub cursor_y:Int
+pub trusted_clip_count:U64
+}
+pub fn new_compositor(screen_w:Int,screen_h:Int)->CompositorState{
+CompositorState{
+screen_w:screen_w,
+screen_h:screen_h,
+windows:[],
+focused_id:-1,
+cursor_x:screen_w/2,
+cursor_y:screen_h/2,
+trusted_clip_count:0,
+}
+}
+pub fn rect_intersect(a:Rect,b:Rect)->Opt[Rect]{
+let x0=if a.x>b.x{a.x}else{b.x}
+let y0=if a.y>b.y{a.y}else{b.y}
+let ax1=a.x+a.w
+let bx1=b.x+b.w
+let x1=if ax1<bx1{ax1}else{bx1}
+let ay1=a.y+a.h
+let by1=b.y+b.h
+let y1=if ay1<by1{ay1}else{by1}
+if x1<=x0 or y1<=y0{
+return none
+}
+some(Rect{x:x0,y:y0,w:x1-x0,h:y1-y0})
+}
+/// Clip a client destination rectangle against the untrusted client region (`y >= TRUSTED_BAR_H`).
+/// Returns `(clipped_rect, clipped_by_trusted_bar)`.
+pub fn clip_to_client_area(screen_w:Int,screen_h:Int,r:Rect)->(Opt[Rect],Bool){
+if r.w<=0 or r.h<=0 or screen_w<=0 or screen_h<=TRUSTED_BAR_H{
+return(none,r.y<TRUSTED_BAR_H and r.w>0 and r.h>0)
+}
+let touched_trusted=r.y<TRUSTED_BAR_H
+let allowed=Rect{x:0,y:TRUSTED_BAR_H,w:screen_w,h:screen_h-TRUSTED_BAR_H}
+(rect_intersect(r,allowed),touched_trusted)
+}
+pub fn add_window(mut st:CompositorState,id:Int,name:Str,x:Int,y:Int,w:Int,h:Int,z:Int){
+st.windows.push(WindowSurf{
+id:id,
+name:name,
+x:x,
+y:y,
+w:w,
+h:h,
+z:z,
+alive:true,
+minimized:false,
+has_damage:true,
+dmg_x:0,
+dmg_y:0,
+dmg_w:w,
+dmg_h:h,
+})
+if st.focused_id<0{
+st.focused_id=id
+}
+}
+pub fn mark_damage(mut st:CompositorState,id:Int,x:Int,y:Int,w:Int,h:Int)->Bool{
+var i=0
+while i<st.windows.len(){
+if st.windows[i].id==id and st.windows[i].alive{
+var win=st.windows[i]
+win.has_damage=true
+win.dmg_x=x
+win.dmg_y=y
+win.dmg_w=w
+win.dmg_h=h
+st.windows[i]=win
+return true
+}
+i+=1
+}
+false
+}
+/// Server-only focus change; returns true if `id` is an alive window.
+pub fn set_focus(mut st:CompositorState,id:Int)->Bool{
+for win in st.windows{
+if win.id==id and win.alive{
+st.focused_id=id
+return true
+}
+}
+false
+}
+/// Return the name of the currently focused window for the trusted top bar.
+pub fn focused_name(st:CompositorState)->Str{
+for win in st.windows{
+if win.id==st.focused_id and win.alive{
+return win.name
+}
+}
+"NONE"
+}
+/// Route keyboard events strictly to the focused alive window.
+pub fn route_keyboard_target(st:CompositorState)->Opt[Int]{
+for win in st.windows{
+if win.id==st.focused_id and win.alive{
+return some(win.id)
+}
+}
+none
+}
+/// Hit-test `(mx, my)` against alive windows in descending z-order.
+/// Coordinates inside the trusted top bar (`my < TRUSTED_BAR_H`) never hit a client window.
+pub fn hit_test_mouse(st:CompositorState,mx:Int,my:Int)->Opt[Int]{
+if my<TRUSTED_BAR_H{
+return none
+}
+var best_id=-1
+var best_z=-2147483647
+for win in st.windows{
+if win.alive and not win.minimized and mx>=win.x and mx<win.x+win.w and my>=win.y and my<win.y+win.h{
+if win.z>=best_z{
+best_z=win.z
+best_id=win.id
+}
+}
+}
+if best_id>=0{some(best_id)}else{none}
+}
+/// Clean up a dead client's surface and transfer focus to the highest-z remaining alive window.
+pub fn remove_dead_surface(mut st:CompositorState,id:Int){
+var i=0
+while i<st.windows.len(){
+if st.windows[i].id==id{
+var w=st.windows[i]
+w.alive=false
+w.has_damage=false
+st.windows[i]=w
+}
+i+=1
+}
+if st.focused_id==id{
+var next_id=-1
+var next_z=-2147483647
+for w in st.windows{
+if w.alive and not w.minimized and w.z>=next_z{
+next_z=w.z
+next_id=w.id
+}
+}
+st.focused_id=next_id
+}
+}
+/// Build z-ordered, trusted-bar-clipped blit operations for all alive damaged windows.
+/// Increments `st.trusted_clip_count` whenever a client attempts to draw into `y < TRUSTED_BAR_H`.
+pub fn build_composite_plan(mut st:CompositorState)->List[BlitOp]{
+// Collect indices of alive damaged windows and sort ascending by z-order (insertion sort)
+var idxs:List[Int]=[]
+var i=0
+while i<st.windows.len(){
+if st.windows[i].alive and not st.windows[i].minimized and st.windows[i].has_damage{
+idxs.push(i)
+}
+i+=1
+}
+var a=1
+while a<idxs.len(){
+let key=idxs[a]
+let kz=st.windows[key].z
+var b=a-1
+while b>=0 and st.windows[idxs[b]].z>kz{
+idxs[b+1]=idxs[b]
+b-=1
+}
+idxs[b+1]=key
+a+=1
+}
+var ops:List[BlitOp]=[]
+for idx in idxs{
+let w=st.windows[idx]
+let dst_raw=Rect{x:w.x+w.dmg_x,y:w.y+w.dmg_y,w:w.dmg_w,h:w.dmg_h}
+let cr=clip_to_client_area(st.screen_w,st.screen_h,dst_raw)
+if cr.1{
+st.trusted_clip_count=st.trusted_clip_count.wrap_add(1)
+}
+match cr.0{
+some(clipped)=>{
+let src_x=w.dmg_x+(clipped.x-dst_raw.x)
+let src_y=w.dmg_y+(clipped.y-dst_raw.y)
+ops.push(BlitOp{
+surf_id:w.id,
+src_x:src_x,
+src_y:src_y,
+dst_x:clipped.x,
+dst_y:clipped.y,
+w:clipped.w,
+h:clipped.h,
+})
+}
+none=>{}
+}
+var wu=st.windows[idx]
+wu.has_damage=false
+st.windows[idx]=wu
+}
+ops
+}
+/// Server-only drag-to-move: moves window `id` by `(dx, dy)`, clamping `y >= TRUSTED_BAR_H`.
+pub fn move_window(mut st:CompositorState,id:Int,dx:Int,dy:Int)->Bool{
+var i=0
+while i<st.windows.len(){
+if st.windows[i].id==id and st.windows[i].alive{
+var w=st.windows[i]
+var nx=w.x+dx
+var ny=w.y+dy
+if nx<0{nx=0}
+if ny<TRUSTED_BAR_H{ny=TRUSTED_BAR_H}
+w.x=nx
+w.y=ny
+w.has_damage=true
+w.dmg_x=0
+w.dmg_y=0
+w.dmg_w=w.w
+w.dmg_h=w.h
+st.windows[i]=w
+return true
+}
+i+=1
+}
+false
+}
+/// Server-only resize: updates window `id` dimensions (clamped to `32..=1920`, `32..=1080`)
+/// and returns a `ResizeEvent` to deliver to the client.
+pub fn resize_window(mut st:CompositorState,id:Int,new_w:Int,new_h:Int)->Opt[ResizeEvent]{
+let cw=if new_w<32{32}else if new_w>1920{1920}else{new_w}
+let ch=if new_h<32{32}else if new_h>1080{1080}else{new_h}
+var i=0
+while i<st.windows.len(){
+if st.windows[i].id==id and st.windows[i].alive{
+var w=st.windows[i]
+w.w=cw
+w.h=ch
+w.has_damage=true
+w.dmg_x=0
+w.dmg_y=0
+w.dmg_w=cw
+w.dmg_h=ch
+st.windows[i]=w
+return some(ResizeEvent{surf_id:id,new_w:cw,new_h:ch})
+}
+i+=1
+}
+none
+}
+/// Server-only raise (bring to front): sets window `id`'s z-order above all other windows and focuses it.
+pub fn raise_window(mut st:CompositorState,id:Int)->Bool{
+var max_z=0
+for w in st.windows{
+if w.alive and w.z>max_z{
+max_z=w.z
+}
+}
+var i=0
+while i<st.windows.len(){
+if st.windows[i].id==id and st.windows[i].alive{
+var w=st.windows[i]
+w.z=max_z+1
+w.minimized=false
+w.has_damage=true
+st.windows[i]=w
+st.focused_id=id
+return true
+}
+i+=1
+}
+false
+}
+/// Server-only minimize: hides window from compositing/hit-test while keeping it in the taskbar.
+pub fn minimize_window(mut st:CompositorState,id:Int)->Bool{
+var found=false
+var i=0
+while i<st.windows.len(){
+if st.windows[i].id==id and st.windows[i].alive{
+var w=st.windows[i]
+w.minimized=true
+w.has_damage=false
+st.windows[i]=w
+found=true
+}
+i+=1
+}
+if not found{
+return false
+}
+if st.focused_id==id{
+var next_id=-1
+var next_z=-2147483647
+for w in st.windows{
+if w.alive and not w.minimized and w.z>=next_z{
+next_z=w.z
+next_id=w.id
+}
+}
+st.focused_id=next_id
+}
+true
+}
+/// Server-only close: marks window dead and transfers focus.
+pub fn close_window(mut st:CompositorState,id:Int){
+remove_dead_surface(mut st,id)
+}
+/// Return open window labels for the trusted top bar taskbar.
+pub fn taskbar_entries(st:CompositorState)->List[Str]{
+var out:List[Str]=[]
+for w in st.windows{
+if w.alive{
+if w.minimized{
+out.push("[min:{w.name}]")
+}else if w.id==st.focused_id{
+out.push("[*{w.name}]")
+}else{
+out.push(w.name)
+}
+}
+}
+out
+}
+test"compositor z-order, trusted top bar clipping, focus routing, and dead-client cleanup"{
+var st=new_compositor(1280,800)
+// Window 0 deliberately overlaps trusted bar (y=10 < 24)
+add_window(mut st,0,"RED_APP",100,10,128,128,0)
+add_window(mut st,1,"BLUE_APP",160,80,128,128,1)
+let plan=build_composite_plan(mut st)
+assert plan.len()==2
+// Z-order: Window 0 (z=0) first, Window 1 (z=1) second
+assert plan[0].surf_id==0
+assert plan[0].dst_y==TRUSTED_BAR_H
+assert plan[0].src_y==14
+assert plan[0].h==114
+assert plan[1].surf_id==1
+assert plan[1].dst_y==80
+assert st.trusted_clip_count==1
+// Focus routing & mouse hit-test
+assert route_keyboard_target(st)==some(0)
+assert focused_name(st)=="RED_APP"
+assert set_focus(mut st,1)
+assert route_keyboard_target(st)==some(1)
+assert focused_name(st)=="BLUE_APP"
+assert hit_test_mouse(st,180,100)==some(1) // overlap -> higher z (BLUE_APP)
+assert hit_test_mouse(st,110,40)==some(0) // RED_APP only
+assert hit_test_mouse(st,110,12).is_none() // trusted bar never hits clients
+// Dead-client cleanup transfers focus cleanly without crashing
+remove_dead_surface(mut st,1)
+assert route_keyboard_target(st)==some(0)
+assert focused_name(st)=="RED_APP"
+assert hit_test_mouse(st,180,100)==some(0)
+}
+test"Phase 14c WM: move, resize event, raise, minimize, close, and trusted taskbar"{
+var st=new_compositor(1920,1080)
+add_window(mut st,0,"RED",100,40,128,128,0)
+add_window(mut st,1,"GREEN",200,80,128,128,1)
+add_window(mut st,2,"BLUE",300,120,128,128,2)
+assert raise_window(mut st,0)
+assert st.focused_id==0
+assert move_window(mut st,0,50,-100)
+// Move clamped to y >= TRUSTED_BAR_H
+let p1=build_composite_plan(mut st)
+assert p1[p1.len()-1].surf_id==0
+assert p1[p1.len()-1].dst_x==150
+assert p1[p1.len()-1].dst_y==TRUSTED_BAR_H
+// Resize emits ResizeEvent
+let rev=resize_window(mut st,1,200,160).unwrap()
+assert rev==ResizeEvent{surf_id:1,new_w:200,new_h:160}
+// Minimize hides window 0 and transfers focus to highest-z visible (2 = BLUE)
+assert minimize_window(mut st,0)
+assert st.focused_id==2
+assert hit_test_mouse(st,160,40).is_none()
+let tb=taskbar_entries(st)
+assert tb.len()==3
+assert tb[0]=="[min:RED]"
+assert tb[2]=="[*BLUE]"
+// Close window 2 -> focus moves to 1 (GREEN)
+close_window(mut st,2)
+assert st.focused_id==1
+assert taskbar_entries(st).len()==2
+}
+prop"compositor never emits any client blit inside the trusted top bar"(wx:Int,wy:Int,ww:Int,wh:Int){
+var st=new_compositor(1280,800)
+let x=(wx&0x3FF)-64
+let y=(wy&0x1FF)-32
+let w=(ww&0xFF)+1
+let h=(wh&0xFF)+1
+add_window(mut st,0,"CLIENT",x,y,w,h,0)
+let plan=build_composite_plan(mut st)
+for op in plan{
+assert op.dst_y>=TRUSTED_BAR_H
+assert op.dst_y+op.h<=800
+assert op.dst_x>=0
+assert op.dst_x+op.w<=1280
+}
+if y<TRUSTED_BAR_H{
+assert st.trusted_clip_count==1
+}
+}

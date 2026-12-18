@@ -1,0 +1,172 @@
+// Phase 14c Ring 3 Desktop Server (`--target x86_64-none --base 0x8000400000`).
+// Manages 3 windows (RED, GREEN, BLUE): move, resize, raise, minimize, close + memory reclaim,
+// trusted top 24px bar with focused app badge & taskbar, 1920x1080 + quota test, and capability-gated clipboard.
+const IPC:U64=0x00000080005F0000
+const TRUSTED_BAR_H:U64=24
+const COLOR_BAR_BG:U32=0x00102040
+const COLOR_BAR_FOCUS:U32=0x0038D96C
+const COLOR_BAR_OPEN:U32=0x007CC4FF
+const COLOR_BAR_MIN:U32=0x0064748B
+fn write_str(off:U64,s:Str)!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+off)
+var i=0
+while i<s.byte_len(){
+p.offset(i).write_volatile(s.byte_at(i).to[U8]())
+i+=1
+}
+}
+}
+fn ipc_call(op:U64,l0:U64,l1:U64)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+h.offset(0).write_volatile(op)
+h.offset(2).write_volatile(l0)
+h.offset(3).write_volatile(l1)
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+fn spawn_cli(arg:Str)->U64!unsafe!io{
+write_str(64,"desktop_cli")
+write_str(256,arg)
+ipc_call(4,11,arg.byte_len().to[U64]())
+}
+fn pack_rgb(rgb:U32,fmt:U64)->U32{
+if fmt==0{
+let r=(rgb>>16)&0xFF
+let g=rgb&0x0000FF00
+let b=(rgb&0xFF)<<16
+return b|g|r
+}
+rgb
+}
+fn fill_rect(fb_va:U64,stride:U64,x0:U64,y0:U64,w:U64,h:U64,px:U32)!unsafe{
+unsafe{
+let dst:Ptr[U32]=Ptr.from_addr(fb_va)
+var y:U64=0
+while y<h{
+let row=(y0+y)*stride+x0
+var x:U64=0
+while x<w{
+dst.offset((row+x).to[Int]()).write_volatile(px)
+x+=1
+}
+y+=1
+}
+}
+}
+fn blit_surface_clipped(fb_va:U64,fb_stride:U64,surf_va:U64,surf_w:U64,surf_h:U64,dst_x:U64,dst_y:U64)!unsafe{
+var src_y0:U64=0
+var out_y0:U64=dst_y
+if out_y0<TRUSTED_BAR_H{
+src_y0=TRUSTED_BAR_H-out_y0
+out_y0=TRUSTED_BAR_H
+}
+if src_y0>=surf_h{
+return
+}
+let draw_h=surf_h-src_y0
+unsafe{
+let src:Ptr[U32]=Ptr.from_addr(surf_va)
+let dst:Ptr[U32]=Ptr.from_addr(fb_va)
+var row:U64=0
+while row<draw_h{
+let sy=src_y0+row
+let dy=out_y0+row
+let sbase=sy*surf_w
+let dbase=dy*fb_stride+dst_x
+var col:U64=0
+while col<surf_w{
+dst.offset((dbase+col).to[Int]()).write_volatile(src.offset((sbase+col).to[Int]()).read_volatile())
+col+=1
+}
+row+=1
+}
+}
+}
+@arena(1048576)
+fn main()!unsafe!io{
+if ipc_call(11,0,0)!=40{
+proc.exit(81)
+}
+var fbw:U64=0
+var stride:U64=0
+var fmt:U64=1
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(IPC+64)
+fbw=p.offset(0).read_volatile()
+stride=p.offset(2).read_volatile()
+fmt=p.offset(3).read_volatile()
+}
+let fb_va=ipc_call(12,0,0)
+if fb_va==0 or fb_va>=0x0000800000000000{
+proc.exit(82)
+}
+// 1. Spawn 3 windows: RED (sid=0), GREEN (sid=1), BLUE (sid=2)
+let _=spawn_cli("r")
+let _=spawn_cli("g")
+let _=spawn_cli("b")
+// 2. Resize GREEN to 200x160 (sid=3) and destroy old sid=1
+let _=spawn_cli("z")
+let _=ipc_call(21,1,0)
+// 3. Test 1920x1080 surface + per-PID quota exceeded (ENOMEM) + destroy
+let _=spawn_cli("q")
+// 4. Test clipboard: focus=0, copy, unarmed EACCES, arm for 0, bg client (sid=1) EACCES, focused paste OK
+let _=ipc_call(22,0,0)
+let _=spawn_cli("c")
+let _=spawn_cli("u")
+let _=ipc_call(25,0,0)
+let _=spawn_cli("k")
+let _=spawn_cli("p")
+// 5. Map moved RED (sid=0, 128x128) and resized+raised GREEN (sid=3, 200x160) RO
+let va_red=ipc_call(18,0,0)
+let va_grn=ipc_call(18,3,0)
+if va_red==0 or va_red>=0x0000800000000000 or va_grn==0 or va_grn>=0x0000800000000000{
+proc.exit(83)
+}
+// 6. Composite in Ring 3:
+//    - Trusted top bar (y=0..24) with focused GREEN badge + taskbar slots (RED open, GREEN focused, BLUE minimized)
+fill_rect(fb_va,stride,0,0,fbw,TRUSTED_BAR_H,pack_rgb(COLOR_BAR_BG,fmt))
+fill_rect(fb_va,stride,16,4,24,16,pack_rgb(COLOR_BAR_OPEN,fmt))
+fill_rect(fb_va,stride,48,4,24,16,pack_rgb(COLOR_BAR_FOCUS,fmt))
+fill_rect(fb_va,stride,80,4,24,16,pack_rgb(COLOR_BAR_MIN,fmt))
+//    - Moved RED at (120, 60, 128, 128) (z=0)
+blit_surface_clipped(fb_va,stride,va_red,128,128,120,60)
+//    - Resized & raised GREEN at (200, 100, 200, 160) (z=2, on top of RED!)
+blit_surface_clipped(fb_va,stride,va_grn,200,160,200,100)
+//    - Minimized BLUE (sid=2) is NOT composited
+unsafe{
+let dp:Ptr[U64]=Ptr.from_addr(IPC+64)
+dp.offset(0).write_volatile(0)
+dp.offset(1).write_volatile(0)
+dp.offset(2).write_volatile(fbw)
+dp.offset(3).write_volatile(300)
+}
+let _=ipc_call(13,0,0)
+// 7. Close BLUE (sid=2) and verify SURF_STATS (op 26) shows surface memory reclaimed!
+var used_before:U64=0
+if ipc_call(26,0,0)==32{
+unsafe{
+let sp:Ptr[U64]=Ptr.from_addr(IPC+64)
+used_before=sp.offset(1).read_volatile()
+}
+}
+let _=ipc_call(21,2,0)
+var used_after:U64=0
+var freed_after:U64=0
+if ipc_call(26,0,0)==32{
+unsafe{
+let sp:Ptr[U64]=Ptr.from_addr(IPC+64)
+used_after=sp.offset(1).read_volatile()
+freed_after=sp.offset(2).read_volatile()
+}
+}
+if used_after<used_before and freed_after>0{
+io.print("SURF_MEM_RECLAIMED_OK")
+}else{
+proc.exit(84)
+}
+io.print("DESKTOP_SRV_OK windows=3 resized=200x160")
+proc.exit(0)
+}

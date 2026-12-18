@@ -33,6 +33,7 @@ use pkg.nvme_live
 use pkg.ahci_live
 use pkg.xhci_live
 use pkg.ui_live
+use pkg.surface_live
 use hw_model.pic_apic
 // Distinct isa-debug-exit codes (`qemu-exit: 2*v + 1`):
 const EXIT_PASS_BOOT1:U8=24
@@ -176,6 +177,15 @@ const GS_PM_TMR_PORT:Int=243
 const GS_PM_TMR_32BIT:Int=244
 const GS_FRAME_SEQ:Int=245
 const GS_TICK_FALLBACK:Int=246
+const GS_SURF_TBL_PA:Int=247
+const GS_SURF_POOL_PA:Int=248
+const GS_SURF_PD_POOL:Int=249
+const GS_SURF_PT_POOL:Int=250
+const GS_FOCUSED_SURF:Int=251
+const GS_DISPLAY_PID:Int=252
+const GS_CUR_EXEC_ID:Int=253
+const GS_NEXT_EXEC_ID:Int=254
+const GS_CLIP_PA:Int=255
 const PSTACK_BASE:Int=256
 const PSTACK_STRIDE:Int=13
 const SLICE_BYTES:U64=2097152
@@ -674,6 +684,7 @@ gs.offset(GS_SAVE_R14).write_volatile(gs.offset(base.wrap_add(9)).read_volatile(
 gs.offset(GS_SAVE_R15).write_volatile(gs.offset(base.wrap_add(10)).read_volatile())
 let freed_bit=gs.offset(base.wrap_add(11)).read_volatile()
 gs.offset(GS_SLICE_BITMAP).write_volatile(gs.offset(GS_SLICE_BITMAP).read_volatile()&~freed_bit)
+surface_live.cleanup_pid_surfaces_nopanic(gs.offset(GS_SURF_TBL_PA).read_volatile(),gs.offset(GS_CUR_EXEC_ID).read_volatile())
 cspace_clear_pid(gs,cur_pid)
 gs.offset(GS_CUR_PID).write_volatile(p_pid)
 gs.offset(GS_PROC_DEPTH).write_volatile(nd)
@@ -804,18 +815,18 @@ b.finish().text().unwrap_or("")
 }
 }
 fn esp_slot_for(name:Str)->Int{
-if name=="init"{0}else if name=="shell"{1}else if name=="ls"{2}else if name=="cat"{3}else if name=="echo"{4}else if name=="wc"{5}else if name=="grep"{6}else if name=="ping"{7}else if name=="dns"{8}else if name=="tcp"{9}else if name=="sec_bad"{10}else if name=="hello"{11}else if name=="sec_nocap"{12}else if name=="sec_ro"{13}else if name=="ui_demo"{14}else{-1}
+if name=="init"{0}else if name=="shell"{1}else if name=="ls"{2}else if name=="cat"{3}else if name=="echo"{4}else if name=="wc"{5}else if name=="grep"{6}else if name=="ping"{7}else if name=="dns"{8}else if name=="tcp"{9}else if name=="sec_bad"{10}else if name=="hello"{11}else if name=="sec_nocap"{12}else if name=="sec_ro"{13}else if name=="ui_demo"{14}else if name=="display_srv"{15}else if name=="win_client"{16}else if name=="desktop_srv"{17}else if name=="desktop_cli"{18}else{-1}
 }
 /// Pre-ExitBootServices ESP ELF loader (R35-a1): reads `\SQDIR001\<name>.elf` into LOADER_DATA pages.
 fn preload_esp_elfs()->Ptr[U64]!unsafe{
 unsafe{
-let tbl:Ptr[U64]=Ptr.alloc(30)
+let tbl:Ptr[U64]=Ptr.alloc(38)
 var k=0
-while k<30{
+while k<38{
 tbl.offset(k).write(0)
 k+=1
 }
-let names=["init","shell","ls","cat","echo","wc","grep","ping","dns","tcp","sec_bad","hello","sec_nocap","sec_ro","ui_demo"]
+let names=["init","shell","ls","cat","echo","wc","grep","ping","dns","tcp","sec_bad","hello","sec_nocap","sec_ro","ui_demo","display_srv","win_client","desktop_srv","desktop_cli"]
 var idx=0
 while idx<names.len(){
 let nm=names[idx]
@@ -874,7 +885,7 @@ elf_disk.load_elf_from_phys(mut pm,old_cr3,hhdm_pdpt,HHDM_GUARD_TEST_VA,pa,sz,ip
 fn derive_child_cspace(gs:Ptr[U64],parent_pid:U64,child_pid:U64,prog_name:Str)->Bool!unsafe{
 cspace_clear_pid(gs,child_pid)
 let is_shell=prog_name=="shell"
-let drv:U64=if is_shell or prog_name=="sec_bad"{16}else{0}
+let drv:U64=if is_shell or prog_name=="sec_bad"or prog_name=="display_srv"or prog_name=="desktop_srv"{16}else{0}
 // Every child needs console write (must be derivable from parent)
 if not cspace_has_derivable(gs,parent_pid,cspace.KIND_CONSOLE,2|drv){
 return false
@@ -892,6 +903,29 @@ return false
 }
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_FB,0,2)
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_INPUT,0,1)
+return true
+}
+// Phase 14b/14c `display_srv` & `desktop_srv`: sole holder of KIND_FB (NO derive to clients!), INPUT, EXEC, surface & clipboard derivation
+if prog_name=="display_srv"or prog_name=="desktop_srv"{
+if not cspace_has_derivable(gs,parent_pid,cspace.KIND_FB,2)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_INPUT,1)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_EXEC,4)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_SURFACE,2|16){
+cspace_clear_pid(gs,child_pid)
+return false
+}
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_FB,0,2)
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_INPUT,0,1)
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_EXEC,0,4)
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_SURFACE,0xFFFFFFFFFFFFFFFE,3|16)
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_CLIPBOARD,0,3|16)
+return true
+}
+// Phase 14b/14c `win_client` & `desktop_cli`: console + surface factory + clipboard ONLY! Zero FB, zero other surfaces!
+if prog_name=="win_client"or prog_name=="desktop_cli"{
+if not cspace_has_derivable(gs,parent_pid,cspace.KIND_SURFACE,2){
+cspace_clear_pid(gs,child_pid)
+return false
+}
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_SURFACE,0xFFFFFFFFFFFFFFFE,3)
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_CLIPBOARD,0,3)
 return true
 }
 if prog_name=="ls"or prog_name=="cat"or prog_name=="wc"or prog_name=="grep"or prog_name=="echo"{
@@ -919,12 +953,13 @@ let _=cspace_mint_slot(gs,child_pid,cspace.KIND_FS,0,3|drv)
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_NET,0,3|drv)
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_EXEC,0,4|drv)
 if is_shell{
-if not cspace_has_derivable(gs,parent_pid,cspace.KIND_INPUT,1|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_FB,2|drv){
+if not cspace_has_derivable(gs,parent_pid,cspace.KIND_INPUT,1|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_FB,2|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_SURFACE,2|drv){
 cspace_clear_pid(gs,child_pid)
 return false
 }
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_INPUT,0,1|drv)
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_FB,0,2|drv)
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_SURFACE,0xFFFFFFFFFFFFFFFE,2|drv)
 }
 true
 }
@@ -1014,6 +1049,9 @@ gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).rea
 h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
 return write_len
 }
+if prog_name=="display_srv"or prog_name=="desktop_srv"{
+gs.offset(GS_DISPLAY_PID).write_volatile(child_pid)
+}
 x86.write_cr3(kern_cr3)
 let loaded=match load_prog_any(mut sub_pm,old_cr3,hhdm_pdpt,vblk_bar0,vblk_dma,esp_tbl_addr,prog_name,child_ipc_pa){
 ok(t)=>t
@@ -1039,6 +1077,9 @@ gs.offset(base+9).write_volatile(gs.offset(GS_SAVE_R14).read_volatile())
 gs.offset(base+10).write_volatile(gs.offset(GS_SAVE_R15).read_volatile())
 gs.offset(base+11).write_volatile(slice_bit)
 gs.offset(base+12).write_volatile(cur_pid)
+let next_eid=gs.offset(GS_NEXT_EXEC_ID).read_volatile().wrap_add(1)
+gs.offset(GS_NEXT_EXEC_ID).write_volatile(next_eid)
+gs.offset(GS_CUR_EXEC_ID).write_volatile(next_eid)
 gs.offset(GS_CUR_PID).write_volatile(child_pid)
 gs.offset(GS_PROC_DEPTH).write_volatile(depth+1)
 gs.offset(GS_CUR_IPC_PA).write_volatile(child_ipc_pa)
@@ -1093,6 +1134,112 @@ let iv=h.offset(2).read_volatile()
 let pm32=gs.offset(GS_PM_TMR_32BIT).read_volatile()!=0
 let fseq=ui_live.wait_next_frame(gs.offset(GS_HPET_BASE).read_volatile(),gs.offset(GS_PM_TMR_PORT).read_volatile(),pm32,gs.offset(GS_FRAME_SEQ),iv)
 h.offset(1).write_volatile(fseq)
+return write_len
+}
+// Phase 14b Surface & Focus doorbell ops (17..22)
+if op==17{
+let dp:Ptr[U64]=Ptr.from_addr(ipc_pa+64)
+let sw=dp.offset(0).read_volatile()
+let sh=dp.offset(1).read_volatile()
+let sstr=dp.offset(2).read_volatile()
+let sfmt=dp.offset(3).read_volatile()
+let sid=surface_live.surf_create(gs.offset(GS_SURF_TBL_PA).read_volatile(),gs.offset(GS_SURF_POOL_PA).read_volatile(),gs.offset(GS_CUR_EXEC_ID).read_volatile(),cur_pid,sw,sh,sstr,sfmt)
+if sid<surface_live.SURF_MAX.to[U64](){
+let _=cspace_mint_slot(gs,cur_pid,cspace.KIND_SURFACE,sid,3)
+}
+h.offset(1).write_volatile(sid)
+return write_len
+}
+if op==18{
+let sid=h.offset(2).read_volatile()
+let writable=h.offset(3).read_volatile()!=0
+let req_r:U64=if writable{2}else{1}
+if not cspace_has(gs,cur_pid,cspace.KIND_SURFACE,sid,req_r){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
+return write_len
+}
+let pd_pool=gs.offset(GS_SURF_PD_POOL).read_volatile()
+let pt_pool=gs.offset(GS_SURF_PT_POOL).read_volatile()
+let spd=if pd_pool!=0 and cur_pid<16{pd_pool+cur_pid*4096}else{0}
+let spt=if pt_pool!=0 and sid<surface_live.SURF_MAX.to[U64](){pt_pool+sid*4096}else{0}
+let rc=surface_live.surf_map(cur_cr3,gs.offset(GS_SURF_TBL_PA).read_volatile(),spd,spt,sid,writable)
+h.offset(1).write_volatile(rc)
+return write_len
+}
+if op==19{
+let sid=h.offset(2).read_volatile()
+let raw_tgt=h.offset(3).read_volatile()
+if not cspace_has(gs,cur_pid,cspace.KIND_SURFACE,sid,2){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
+return write_len
+}
+let tgt=if raw_tgt==0{gs.offset(GS_DISPLAY_PID).read_volatile()}else{raw_tgt}
+if tgt==0 or tgt>=16{
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EINVAL)
+return write_len
+}
+let rc=surface_live.surf_grant_ro(gs.offset(GS_SURF_TBL_PA).read_volatile(),sid,tgt)
+if rc==0{
+let _=cspace_mint_slot(gs,tgt,cspace.KIND_SURFACE,sid,1)
+}
+h.offset(1).write_volatile(rc)
+return write_len
+}
+if op==20{
+let sid=h.offset(2).read_volatile()
+if not cspace_has(gs,cur_pid,cspace.KIND_SURFACE,sid,2){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
+return write_len
+}
+let dp:Ptr[U64]=Ptr.from_addr(ipc_pa+64)
+let rc=surface_live.surf_commit(gs.offset(GS_SURF_TBL_PA).read_volatile(),sid,dp.offset(0).read_volatile(),dp.offset(1).read_volatile(),dp.offset(2).read_volatile(),dp.offset(3).read_volatile())
+h.offset(1).write_volatile(rc)
+return write_len
+}
+if op==21{
+let sid=h.offset(2).read_volatile()
+let can_destroy=cspace_has(gs,cur_pid,cspace.KIND_SURFACE,sid,2)or cspace_has(gs,cur_pid,cspace.KIND_FB,cspace.OBJ_ANY,2)
+if not can_destroy{
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
+return write_len
+}
+let rc=surface_live.surf_destroy(gs.offset(GS_SURF_TBL_PA).read_volatile(),sid)
+h.offset(1).write_volatile(rc)
+return write_len
+}
+if op==22{
+let sid=h.offset(2).read_volatile()
+gs.offset(GS_FOCUSED_SURF).write_volatile(sid)
+h.offset(1).write_volatile(sid)
+return write_len
+}
+// Phase 14c Clipboard (23..25) & Surface Stats (26) doorbell ops
+if op==23{
+let clen=h.offset(2).read_volatile()
+let rc=surface_live.clip_copy(gs.offset(GS_CLIP_PA).read_volatile(),ipc_pa+64,clen)
+h.offset(1).write_volatile(rc)
+return write_len
+}
+if op==24{
+let caller_sid=h.offset(2).read_volatile()
+let cap_len=h.offset(3).read_volatile()
+let rc=surface_live.clip_paste(gs.offset(GS_CLIP_PA).read_volatile(),gs.offset(GS_FOCUSED_SURF).read_volatile(),caller_sid,ipc_pa+64,cap_len)
+h.offset(1).write_volatile(rc)
+return write_len
+}
+if op==25{
+let tgt_sid=h.offset(2).read_volatile()
+let rc=surface_live.clip_arm_paste(gs.offset(GS_CLIP_PA).read_volatile(),tgt_sid)
+h.offset(1).write_volatile(rc)
+return write_len
+}
+if op==26{
+let rc=surface_live.surf_stats_write(gs.offset(GS_SURF_TBL_PA).read_volatile(),cur_pid,ipc_pa+64)
+h.offset(1).write_volatile(rc)
 return write_len
 }
 // Synchronous ops (1, 2, 3, 5, 6, 7, 8, 9, 10, or unknown op) — R4-F-016: allocate slice for call duration and always free
@@ -1438,6 +1585,98 @@ return ui_live.read_clock_tick_ms(gs.offset(GS_HPET_BASE).read_volatile(),gs.off
 if num==syscall.SYS_WAIT_NEXT_FRAME{
 let pm32=gs.offset(GS_PM_TMR_32BIT).read_volatile()!=0
 return ui_live.wait_next_frame(gs.offset(GS_HPET_BASE).read_volatile(),gs.offset(GS_PM_TMR_PORT).read_volatile(),pm32,gs.offset(GS_FRAME_SEQ),a0)
+}
+// Phase 14b direct syscalls (22..27, appended at end of ABI table)
+if num==syscall.SYS_SURF_CREATE{
+if not cspace_has(gs,cur_pid,cspace.KIND_SURFACE,cspace.OBJ_ANY,2){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+return syscall.ERR_EACCES
+}
+let sid=surface_live.surf_create(gs.offset(GS_SURF_TBL_PA).read_volatile(),gs.offset(GS_SURF_POOL_PA).read_volatile(),gs.offset(GS_CUR_EXEC_ID).read_volatile(),cur_pid,a0,a1,a2,a3)
+if sid<surface_live.SURF_MAX.to[U64](){
+let _=cspace_mint_slot(gs,cur_pid,cspace.KIND_SURFACE,sid,3)
+}
+return sid
+}
+if num==syscall.SYS_SURF_MAP{
+let req_r:U64=if a1!=0{2}else{1}
+if not cspace_has(gs,cur_pid,cspace.KIND_SURFACE,a0,req_r){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+return syscall.ERR_EACCES
+}
+let pd_pool=gs.offset(GS_SURF_PD_POOL).read_volatile()
+let pt_pool=gs.offset(GS_SURF_PT_POOL).read_volatile()
+let spd=if pd_pool!=0 and cur_pid<16{pd_pool+cur_pid*4096}else{0}
+let spt=if pt_pool!=0 and a0<surface_live.SURF_MAX.to[U64](){pt_pool+a0*4096}else{0}
+return surface_live.surf_map(x86.read_cr3(),gs.offset(GS_SURF_TBL_PA).read_volatile(),spd,spt,a0,a1!=0)
+}
+if num==syscall.SYS_SURF_GRANT_RO{
+if not cspace_has(gs,cur_pid,cspace.KIND_SURFACE,a0,2){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+return syscall.ERR_EACCES
+}
+let rc=surface_live.surf_grant_ro(gs.offset(GS_SURF_TBL_PA).read_volatile(),a0,a1)
+if rc==0{
+let _=cspace_mint_slot(gs,a1,cspace.KIND_SURFACE,a0,1)
+}
+return rc
+}
+if num==syscall.SYS_SURF_COMMIT{
+if not cspace_has(gs,cur_pid,cspace.KIND_SURFACE,a0,2){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+return syscall.ERR_EACCES
+}
+return surface_live.surf_commit(gs.offset(GS_SURF_TBL_PA).read_volatile(),a0,a1&0xFFFF,(a1>>16)&0xFFFF,a2,a3)
+}
+if num==syscall.SYS_SURF_DESTROY{
+if not cspace_has(gs,cur_pid,cspace.KIND_SURFACE,a0,2){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+return syscall.ERR_EACCES
+}
+return surface_live.surf_destroy(gs.offset(GS_SURF_TBL_PA).read_volatile(),a0)
+}
+if num==syscall.SYS_FOCUS_SET{
+if not cspace_has(gs,cur_pid,cspace.KIND_FB,cspace.OBJ_ANY,2){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+return syscall.ERR_EACCES
+}
+gs.offset(GS_FOCUSED_SURF).write_volatile(a0)
+return a0
+}
+// Phase 14c direct syscalls (28..31, appended at end of ABI table)
+if num==syscall.SYS_CLIP_COPY{
+if not cspace_has(gs,cur_pid,cspace.KIND_CLIPBOARD,cspace.OBJ_ANY,2){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+return syscall.ERR_EACCES
+}
+let src_pa=walk_user_page(x86.read_cr3(),a0,false)
+if src_pa==0{return syscall.ERR_EFAULT}
+return surface_live.clip_copy(gs.offset(GS_CLIP_PA).read_volatile(),src_pa,a1)
+}
+if num==syscall.SYS_CLIP_PASTE{
+if not cspace_has(gs,cur_pid,cspace.KIND_CLIPBOARD,cspace.OBJ_ANY,1){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+return syscall.ERR_EACCES
+}
+let dst_pa=walk_user_page(x86.read_cr3(),a0,true)
+if dst_pa==0{return syscall.ERR_EFAULT}
+return surface_live.clip_paste(gs.offset(GS_CLIP_PA).read_volatile(),gs.offset(GS_FOCUSED_SURF).read_volatile(),a2,dst_pa,a1)
+}
+if num==syscall.SYS_CLIP_ARM_PASTE{
+if not cspace_has(gs,cur_pid,cspace.KIND_FB,cspace.OBJ_ANY,2){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+return syscall.ERR_EACCES
+}
+return surface_live.clip_arm_paste(gs.offset(GS_CLIP_PA).read_volatile(),a0)
+}
+if num==syscall.SYS_SURF_STATS{
+if not cspace_has(gs,cur_pid,cspace.KIND_SURFACE,cspace.OBJ_ANY,1){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+return syscall.ERR_EACCES
+}
+let dst_pa=walk_user_page(x86.read_cr3(),a0,true)
+if dst_pa==0{return syscall.ERR_EFAULT}
+return surface_live.surf_stats_write(gs.offset(GS_SURF_TBL_PA).read_volatile(),cur_pid,dst_pa)
 }
 // 11. SYS_EXIT(code)
 if num==syscall.SYS_EXIT{
@@ -2068,6 +2307,32 @@ gs_block.offset(GS_PM_TMR_PORT).write(acpi_sum.pm_tmr_port.to[U64]())
 gs_block.offset(GS_PM_TMR_32BIT).write(if acpi_sum.pm_tmr_32bit{1}else{0})
 gs_block.offset(GS_FRAME_SEQ).write(0)
 gs_block.offset(GS_TICK_FALLBACK).write(0)
+// Phase 14c: Scalable shared-memory surface table (2 pages), 16 MiB mm pool, per-PID PD & per-surf PT pools, clipboard page
+let surf_tbl_pa=buddy.alloc(mut pm,1).unwrap()
+zero_page(surf_tbl_pa)
+zero_page(surf_tbl_pa+4096)
+let surf_pool_pa=buddy.alloc(mut pm,12).unwrap()
+let surf_pd_pool=buddy.alloc(mut pm,4).unwrap()
+let surf_pt_pool=buddy.alloc(mut pm,5).unwrap()
+var spi:U64=0
+while spi<16{
+zero_page(surf_pd_pool+spi*4096)
+spi+=1
+}
+spi=0
+while spi<32{
+zero_page(surf_pt_pool+spi*4096)
+spi+=1
+}
+let clip_pa=buddy.alloc(mut pm,0).unwrap()
+zero_page(clip_pa)
+gs_block.offset(GS_SURF_TBL_PA).write(surf_tbl_pa)
+gs_block.offset(GS_SURF_POOL_PA).write(surf_pool_pa)
+gs_block.offset(GS_SURF_PD_POOL).write(surf_pd_pool)
+gs_block.offset(GS_SURF_PT_POOL).write(surf_pt_pool)
+gs_block.offset(GS_FOCUSED_SURF).write(0xFFFFFFFF)
+gs_block.offset(GS_DISPLAY_PID).write(0)
+gs_block.offset(GS_CLIP_PA).write(clip_pa)
 let _=ui_live.init_ps2_mouse_safe()
 gs_block.offset(PCB1_BASE+PCB_CR3).write(p1_cr3)
 gs_block.offset(PCB1_BASE+PCB_RIP).write(programs.USER_CODE_VA)
@@ -2080,7 +2345,9 @@ policy.EffectSpec.FsRead("/"),
 policy.EffectSpec.FsWrite("/"),
 policy.EffectSpec.Net("10.0.2.2"),
 policy.EffectSpec.UntrustedInput,
-policy.EffectSpec.Framebuffer
+policy.EffectSpec.Framebuffer,
+policy.EffectSpec.Surface(0),
+policy.EffectSpec.Clipboard
 ],true).unwrap()
 load_cspace_from_policy(gs_block,6,p6_cs,true).unwrap()
 let _=cspace_mint_slot(gs_block,6,cspace.KIND_EXEC,0,4|16)

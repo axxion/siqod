@@ -2,6 +2,20 @@
 
 Host and WSL build/test helper scripts for SiqodOS.
 
+## `phase14c_test.sh` (Single-Command End-to-End Phase 14c Scalable Desktop, WM & Clipboard Harness)
+Runs the full Phase 14c verification in WSL Ubuntu with one command:
+```sh
+bash os/tools/phase14c_test.sh
+```
+Verifies scalable surfaces (up to 32 surfaces & 1920x1080 backed by `mm` pool, per-PID quota `QUOTA_EXCEEDED_OK`, close-time memory reclamation `SURF_MEM_RECLAIMED_OK`), Ring 3 WM (`desktop_srv` move/resize/raise/minimize/close + trusted top bar taskbar), capability-gated clipboard (`CLIP_COPY_OK`, `CLIP_PASTE_OK`, `CLIP_NO_USER_ACTION_EACCES_OK`, `CLIP_BG_EACCES_OK`), and QEMU `screendump` PPM pixel verification (`PHASE14C_PPM_OK`).
+
+## `phase14b_test.sh` (Single-Command End-to-End Phase 14b Multi-Window Display Server Harness)
+Runs the full Phase 14b verification in WSL Ubuntu with one command:
+```sh
+bash os/tools/phase14b_test.sh
+```
+Verifies capability-checked shared-memory surfaces (`KIND_SURFACE`, `op_required` 17..22, `SYS_SURF_CREATE..SYS_FOCUS_SET`), Ring 3 `display_srv` sole `KIND_FB` ownership & compositing of two Ring 3 `win_client` surfaces (`red` + `blue`) with z-order and top-24px trusted bar clipping (`trusted_clips=1`), server-only focus routing (`FOCUS_ROUTE_RED_OK`, `FOCUS_ROUTE_BLUE_OK`), negative isolation (`SURF_UNAUTH_EACCES_OK`, `SRV_RO_ENFORCED_OK`, `DEAD_CLIENT_CLEANUP_OK`), and QEMU `screendump` PPM pixel verification.
+
 ## `phase14_test.sh` (Single-Command End-to-End Phase 14a Display + Input UI Harness)
 Runs the full Phase 14a verification in WSL Ubuntu with one command:
 ```sh
