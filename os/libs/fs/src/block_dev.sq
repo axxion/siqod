@@ -2,11 +2,96 @@
 // for deterministic crash-consistency and torn-write testing.
 use std.bytebuf
 pub const BLOCK_SIZE:Int=512
+/// The device keeps written blocks in a volatile cache until `flush` returns (assume this unless told otherwise).
+pub const FLAG_VOLATILE_CACHE:Int=1
+/// The device refuses writes.
+pub const FLAG_READ_ONLY:Int=2
+/// Kinds of a store error (`err_kind`): every error text of `cas_fs` and of the devices starts with one tag.
+pub const K_OTHER:Int=0
+pub const K_IO:Int=1
+pub const K_CORRUPT:Int=2
+pub const K_NOFS:Int=3
+pub const K_FULL:Int=4
+pub const K_ARG:Int=5
+pub const K_DEAD:Int=6
+pub const TAG_IO:Str="io: "
+pub const TAG_CORRUPT:Str="corrupt: "
+pub const TAG_NOFS:Str="nofs: "
+pub const TAG_FULL:Str="full: "
+pub const TAG_ARG:Str="arg: "
+pub const TAG_DEAD:Str="dead: "
+/// The class of an error text: `io:` (the device failed, nothing is known about the data), `corrupt:` (a checksum, magic or bound
+/// of the stored data failed), `nofs:` (no file system on the device), `full:` (no space), `arg:` (a bad argument),
+/// `dead:` (the handle saw a failed commit and must be mounted again), `K_OTHER` for any other text.
+pub fn err_kind(e:Str)->Int{
+if e.starts_with(TAG_IO){
+return K_IO
+}
+if e.starts_with(TAG_CORRUPT){
+return K_CORRUPT
+}
+if e.starts_with(TAG_NOFS){
+return K_NOFS
+}
+if e.starts_with(TAG_FULL){
+return K_FULL
+}
+if e.starts_with(TAG_ARG){
+return K_ARG
+}
+if e.starts_with(TAG_DEAD){
+return K_DEAD
+}
+K_OTHER
+}
+@derive(Eq,Show)
+pub struct DevInfo{
+pub block_size:Int
+pub block_count:Int
+pub flags:Int
+}
+/// A block device: 512-byte blocks addressed by LBA. `read_block`, `write_block` and `sync` are what a driver implements;
+/// `info`, `read_blocks`, `write_blocks` and `flush` have bodies that use them (a driver with a real flush command, or a
+/// multi-block command, overrides them). A `write_*` may sit in a volatile cache until `flush` (or `sync`, the same
+/// thing) returns `ok`; a power cut loses, reorders or tears the writes made since the last successful flush.
 pub trait BlockDevice{
 fn block_count(self)->Int
 fn read_block(self,idx:Int)->Res[Bytes,Str]
 fn write_block(mut self,idx:Int,data:Bytes)->Res[(),Str]
 fn sync(mut self)->Res[(),Str]
+fn info(self)->DevInfo{
+DevInfo{block_size:BLOCK_SIZE,block_count:self.block_count(),flags:FLAG_VOLATILE_CACHE}
+}
+fn read_blocks(self,lba:Int,n:Int)->Res[Bytes,Str]{
+var out=bytebuf.new()
+var i=0
+while i<n{
+out.put_bytes(self.read_block(lba+i)?)
+i+=1
+}
+ok(out.finish())
+}
+fn write_blocks(mut self,lba:Int,data:Bytes)->Res[(),Str]{
+if data.len()%BLOCK_SIZE!=0{
+return err("arg: write_blocks needs a whole number of 512-byte blocks")
+}
+let n=data.len()/BLOCK_SIZE
+var i=0
+while i<n{
+var b=bytebuf.new()
+var j=0
+while j<BLOCK_SIZE{
+b.push(data.byte_at(i*BLOCK_SIZE+j))
+j+=1
+}
+self.write_block(lba+i,b.finish())?
+i+=1
+}
+ok(())
+}
+fn flush(mut self)->Res[(),Str]{
+self.sync()
+}
 }
 /// In-memory block device with optional power-cut fault injection (`writes_remaining`)
 /// and torn-sector corruption on the failing write.
@@ -27,7 +112,7 @@ b.finish()
 }
 pub fn new_mem_dev(num_blocks:Int)->Res[FaultMemBlockDev,Str]{
 if num_blocks<8 or num_blocks>4096{
-return err("block device size must be in 8..=4096 blocks")
+return err("arg: block device size must be in 8..=4096 blocks")
 }
 let z=zero_block()
 var bs:List[Bytes]=[]
@@ -49,7 +134,7 @@ FaultMemBlockDev{blocks:copy,writes_remaining:limit,torn_on_fail:torn,total_writ
 /// Flip a single bit in block `idx` at byte `byte_off` to simulate silent storage bit-rot.
 pub fn corrupt_bit(mut dev:FaultMemBlockDev,idx:Int,byte_off:Int)->Res[(),Str]{
 if idx<0 or idx>=dev.blocks.len()or byte_off<0 or byte_off>=BLOCK_SIZE{
-return err("corrupt_bit out of range")
+return err("arg: corrupt_bit out of range")
 }
 var buf=dev.blocks[idx].to_buf()
 let old=buf.get(byte_off).unwrap()
@@ -63,16 +148,16 @@ self.blocks.len()
 }
 fn read_block(self,idx:Int)->Res[Bytes,Str]{
 if idx<0 or idx>=self.blocks.len(){
-return err("block read index out of range")
+return err("arg: block read index out of range")
 }
 ok(self.blocks[idx])
 }
 fn write_block(mut self,idx:Int,data:Bytes)->Res[(),Str]{
 if idx<0 or idx>=self.blocks.len(){
-return err("block write index out of range")
+return err("arg: block write index out of range")
 }
 if data.len()!=BLOCK_SIZE{
-return err("block write must be exactly 512 bytes")
+return err("arg: block write must be exactly 512 bytes")
 }
 match self.writes_remaining{
 some(rem)=>{
@@ -91,7 +176,7 @@ i+=1
 }
 self.blocks[idx]=b.finish()
 }
-return err("power cut: block write interrupted")
+return err("io: power cut: block write interrupted")
 }
 self.writes_remaining=some(rem-1)
 }
@@ -124,4 +209,27 @@ assert cut.write_block(5,blk).is_err()
 // Bit-rot flips exactly 1 bit
 corrupt_bit(mut dev,3,10).unwrap()
 assert dev.read_block(3).unwrap()!=blk
+}
+test"err_kind classes the tag of an error text; the default methods of the trait work over write_block and sync"{
+assert err_kind("io: EIO")==K_IO
+assert err_kind("corrupt: crc")==K_CORRUPT
+assert err_kind("nofs: none")==K_NOFS
+assert err_kind("full: x")==K_FULL
+assert err_kind("arg: x")==K_ARG
+assert err_kind("dead: x")==K_DEAD
+assert err_kind("something else")==K_OTHER
+var dev=new_mem_dev(16).unwrap()
+assert dev.info().block_size==512
+assert dev.info().block_count==16
+var b=bytebuf.new()
+var i=0
+while i<1024{
+b.push(i&0xFF)
+i+=1
+}
+let two=b.finish()
+dev.write_blocks(3,two).unwrap()
+assert dev.read_blocks(3,2).unwrap()==two
+assert dev.write_blocks(3,Bytes.of([1,2,3])).is_err()
+assert dev.flush().is_ok()
 }

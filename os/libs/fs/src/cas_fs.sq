@@ -1,7 +1,9 @@
 // Content-addressed, copy-on-write filesystem over `fs.block_dev.BlockDevice`.
 // - SHA-256 content addressing with automatic block deduplication
 // - Dual-slot A/B superblocks (blocks 0 and 1) with monotonic generation + tail CRC-32
-// - Atomic CoW commits: data blocks -> new root index -> sync -> alternate superblock -> sync
+// - Atomic CoW commits: data blocks and root index (one multi-block write each) -> flush -> alternate superblock -> flush
+// - Every error text starts with a tag (`io:`, `corrupt:`, `nofs:`, `full:`, `arg:`, `dead:`; `block_dev.err_kind`)
+// - A commit that fails after its first device write marks the handle `dead`: mount again (see "Persistent store testing" in docs/design.md)
 // - End-to-end integrity verification on every read (detects silent bit-rot)
 use std.bytebuf
 use pkg.block_dev
@@ -9,6 +11,25 @@ const SB_MAGIC:Str="SQCASFS1"
 const IDX_MAGIC:Str="SQIDX001"
 const FIRST_DATA_BLOCK:Int=2
 const MAX_SAFE_GENERATION:Int=9223372036854775805
+/// Mutants: deliberate defects of the protocol, used only by the crash tests (`crash_test`), which must catch every one.
+/// `MUT_NONE` is the real code; the `*_k` functions take a mutant, the plain ones pass `MUT_NONE`.
+pub const MUT_NONE:Int=0
+pub const MUT_NO_FLUSH_BEFORE_ROOT:Int=1
+/// The blob is written and flushed after the superblock that points to it.
+pub const MUT_FLUSH_ORDER_SWAPPED:Int=2
+pub const MUT_TORN_ACCEPTED:Int=3
+pub const MUT_DATA_HASH_UNCHECKED:Int=4
+pub const MUT_INDEX_CRC_UNCHECKED:Int=5
+pub const MUT_STALE_ROOT:Int=6
+pub const MUT_OVERWRITE_ACTIVE:Int=7
+pub const MUT_FLUSH_ERR_IGNORED:Int=8
+/// The behaviour before R53-A: a handle stays usable after a failed commit.
+pub const MUT_NO_POISON:Int=9
+/// The behaviour before R53-A: mount falls back to the older superblock on any error, even a failed read.
+pub const MUT_FALLBACK_ON_IO:Int=10
+/// `mount_rw` without its closing flush: the state it shows may exist only in the device's cache.
+pub const MUT_MOUNT_NO_FLUSH:Int=11
+pub const MUT_LAST:Int=11
 @derive(Eq,Show)
 pub struct FileEntry{
 pub name:Str
@@ -25,6 +46,7 @@ pub next_free_block:Int
 pub entry_count:Int
 }
 pub struct CasFs{
+pub dead:Bool
 pub generation:Int
 pub active_slot:Int
 pub root_block:Int
@@ -65,7 +87,7 @@ full.put_bytes(prefix)
 full.put_u32_le(crc)
 full.finish()
 }
-fn decode_superblock(blk:Bytes)->Opt[Superblock]{
+fn decode_superblock(blk:Bytes,knob:Int)->Opt[Superblock]{
 if blk.len()!=block_dev.BLOCK_SIZE{
 return none
 }
@@ -76,7 +98,7 @@ return none
 let prefix=slice_bytes(blk,0,508)
 let expected_crc=hash.crc32_bytes(prefix)&0xFFFFFFFF
 let stored_crc=blk.u32_le(508).unwrap()&0xFFFFFFFF
-if expected_crc!=stored_crc{
+if expected_crc!=stored_crc and knob!=MUT_TORN_ACCEPTED{
 return none
 }
 let gen=blk.i64_le(8).unwrap()
@@ -112,51 +134,51 @@ out.push(0)
 }
 out.finish()
 }
-fn decode_index(raw:Bytes,block_count:Int)->Res[List[FileEntry],Str]{
+fn decode_index(raw:Bytes,block_count:Int,knob:Int)->Res[List[FileEntry],Str]{
 if raw.len()<20{
-return err("root index truncated")
+return err("corrupt: root index truncated")
 }
 if slice_bytes(raw,0,8)!=IDX_MAGIC.to_bytes(){
-return err("invalid root index magic")
+return err("corrupt: invalid root index magic")
 }
 let count=raw.u32_le(8).unwrap()
 let plen=raw.u32_le(12).unwrap()
 let stored_crc=raw.u32_le(16).unwrap()&0xFFFFFFFF
 if 20+plen>raw.len(){
-return err("root index payload exceeds allocated blocks")
+return err("corrupt: root index payload exceeds allocated blocks")
 }
 let pbytes=slice_bytes(raw,20,plen)
 let calc_crc=hash.crc32_bytes(pbytes)&0xFFFFFFFF
-if calc_crc!=stored_crc{
-return err("root index CRC mismatch")
+if calc_crc!=stored_crc and knob!=MUT_INDEX_CRC_UNCHECKED{
+return err("corrupt: root index CRC mismatch")
 }
 var entries:List[FileEntry]=[]
 var pos=0
 var i=0
 while i<count{
 if pos+2>plen{
-return err("corrupt index entry header")
+return err("corrupt: corrupt index entry header")
 }
 let nlen=pbytes.u16_le(pos).unwrap()
 pos+=2
 if nlen<1 or nlen>128{
-return err("index entry filename length out of 1..=128 range")
+return err("corrupt: index entry filename length out of 1..=128 range")
 }
 if pos+nlen+40>plen{
-return err("corrupt index entry body")
+return err("corrupt: corrupt index entry body")
 }
 let name_bs=slice_bytes(pbytes,pos,nlen)
 var ci=0
 while ci<nlen{
 let ch=name_bs.byte_at(ci)
 if ch<32 or ch==127{
-return err("control character in index filename")
+return err("corrupt: control character in index filename")
 }
 ci+=1
 }
 let name=match name_bs.text(){
 some(s)=>s
-none=>return err("non-UTF8 filename in index")
+none=>return err("corrupt: non-UTF8 filename in index")
 }
 pos+=nlen
 let digest=slice_bytes(pbytes,pos,32)
@@ -165,46 +187,39 @@ let start_blk=pbytes.u32_le(pos).unwrap()
 let byte_len=pbytes.u32_le(pos+4).unwrap()
 pos+=8
 if byte_len<0{
-return err("negative index entry byte_len")
+return err("corrupt: negative index entry byte_len")
 }
 let nblks=blocks_needed(byte_len)
 if nblks>0 and(start_blk<FIRST_DATA_BLOCK or start_blk+nblks>block_count){
-return err("index entry block range exceeds device size")
+return err("corrupt: index entry block range exceeds device size")
 }
 entries.push(FileEntry{name:name,digest:digest,start_block:start_blk,byte_len:byte_len})
 i+=1
 }
 ok(entries)
 }
+/// The bytes of `data` padded with zeros to whole blocks.
+fn padded(data:Bytes)->Bytes{
+var out=bytebuf.new()
+out.put_bytes(data)
+while(out.len()%block_dev.BLOCK_SIZE)!=0{
+out.push(0)
+}
+out.finish()
+}
+/// One multi-block write of `data` at `start_block`; returns the number of blocks.
 fn write_padded_blocks[D:block_dev.BlockDevice](mut dev:D,start_block:Int,data:Bytes)->Res[Int,Str]{
 let nblks=blocks_needed(data.len())
-var i=0
-while i<nblks{
-var blk=bytebuf.new()
-var j=0
-while j<block_dev.BLOCK_SIZE{
-let idx=i*block_dev.BLOCK_SIZE+j
-if idx<data.len(){
-blk.push(data.byte_at(idx))
-}else{
-blk.push(0)
-}
-j+=1
-}
-dev.write_block(start_block+i,blk.finish())?
-i+=1
+if nblks>0{
+dev.write_blocks(start_block,padded(data))?
 }
 ok(nblks)
 }
 fn read_contiguous_blocks[D:block_dev.BlockDevice](dev:D,start_block:Int,nblks:Int)->Res[Bytes,Str]{
-var out=bytebuf.new()
-var i=0
-while i<nblks{
-let blk=dev.read_block(start_block+i)?
-out.put_bytes(blk)
-i+=1
+if nblks==0{
+return ok(Bytes.of([]))
 }
-ok(out.finish())
+dev.read_blocks(start_block,nblks)
 }
 fn zero_block()->Bytes{
 var b=bytebuf.new()
@@ -215,92 +230,134 @@ i+=1
 }
 b.finish()
 }
+fn flush_k[D:block_dev.BlockDevice](mut dev:D,knob:Int)->Res[(),Str]{
+if knob==MUT_FLUSH_ERR_IGNORED{
+let _=dev.flush()
+return ok(())
+}
+dev.flush()
+}
 /// Format a block device with a fresh empty CoW content-addressed filesystem.
 /// F-009: invalidates BOTH superblock slots (0 and 1) before writing generation 1 into slot 0,
 /// so reused disks can never mount a stale higher-generation superblock from slot B.
 pub fn format[D:block_dev.BlockDevice](mut dev:D)->Res[CasFs,Str]{
 if dev.block_count()<8{
-return err("device too small for CasFs")
+return err("arg: device too small for CasFs")
 }
 let zb=zero_block()
-dev.write_block(0,zb)?
-dev.write_block(1,zb)?
-dev.sync()?
+dev.write_blocks(0,zb)?
+dev.write_blocks(1,zb)?
+dev.flush()?
 let sb=Superblock{generation:1,root_block:0,root_blocks_len:0,next_free_block:FIRST_DATA_BLOCK,entry_count:0}
-let sb_bytes=encode_superblock(sb)
-dev.write_block(0,sb_bytes)?
-dev.sync()?
-ok(CasFs{generation:1,active_slot:0,root_block:0,root_blocks_len:0,next_free_block:FIRST_DATA_BLOCK,entries:[]})
+dev.write_blocks(0,encode_superblock(sb))?
+dev.flush()?
+ok(CasFs{dead:false,generation:1,active_slot:0,root_block:0,root_blocks_len:0,next_free_block:FIRST_DATA_BLOCK,entries:[]})
 }
-fn try_load_superblock[D:block_dev.BlockDevice](dev:D,sb:Superblock,slot:Int)->Res[CasFs,Str]{
+fn try_load_superblock[D:block_dev.BlockDevice](dev:D,sb:Superblock,slot:Int,knob:Int)->Res[CasFs,Str]{
 if sb.next_free_block<FIRST_DATA_BLOCK or sb.next_free_block>dev.block_count(){
-return err("superblock next_free_block out of bounds")
+return err("corrupt: superblock next_free_block out of bounds")
 }
 var entries:List[FileEntry]=[]
 if sb.root_block!=0 and sb.root_blocks_len>0{
 if sb.root_block<FIRST_DATA_BLOCK or sb.root_block+sb.root_blocks_len>dev.block_count(){
-return err("superblock root index out of bounds")
+return err("corrupt: superblock root index out of bounds")
 }
 let raw=read_contiguous_blocks(dev,sb.root_block,sb.root_blocks_len)?
-entries=decode_index(raw,dev.block_count())?
+entries=decode_index(raw,dev.block_count(),knob)?
 }
 if entries.len()!=sb.entry_count{
-return err("superblock entry_count mismatch")
+return err("corrupt: superblock entry_count mismatch")
 }
-ok(CasFs{generation:sb.generation,active_slot:slot,root_block:sb.root_block,root_blocks_len:sb.root_blocks_len,next_free_block:sb.next_free_block,entries:entries})
+ok(CasFs{dead:false,generation:sb.generation,active_slot:slot,root_block:sb.root_block,root_blocks_len:sb.root_blocks_len,next_free_block:sb.next_free_block,entries:entries})
 }
 /// Mount an existing CasFs, selecting the highest-generation valid Superblock (A or B).
-/// U-3: if the newer superblock's root index is corrupt/truncated, falls back to the older valid slot.
+/// U-3: if the newer superblock's root index is corrupt (a checksum, magic or bound fails), falls back to the older valid slot.
+/// A failed READ is not corruption: it ends the mount with that `io:` error (falling back on it would choose a stale root
+/// and the next commit would overwrite the newest superblock).
 pub fn mount[D:block_dev.BlockDevice](dev:D)->Res[CasFs,Str]{
-let sb_a=decode_superblock(dev.read_block(0)?)
-let sb_b=decode_superblock(dev.read_block(1)?)
+mount_k(dev,MUT_NONE)
+}
+/// Mount for a writer, after a restart or after a failed commit: `mount`, then a FLUSH, so that the state it shows is on the
+/// media (a failed flush may have left the last commit in the cache only; reading it back proves nothing about the media).
+pub fn mount_rw[D:block_dev.BlockDevice](mut dev:D)->Res[CasFs,Str]{
+mount_rw_k(mut dev,MUT_NONE)
+}
+pub fn mount_rw_k[D:block_dev.BlockDevice](mut dev:D,knob:Int)->Res[CasFs,Str]{
+let fs=mount_k(dev,knob)?
+if knob!=MUT_MOUNT_NO_FLUSH{
+dev.flush()?
+}
+ok(fs)
+}
+pub fn mount_k[D:block_dev.BlockDevice](dev:D,knob:Int)->Res[CasFs,Str]{
+let sb_a=decode_superblock(dev.read_block(0)?,knob)
+let sb_b=decode_superblock(dev.read_block(1)?,knob)
 match sb_a{
 some(a)=>{
 match sb_b{
 some(b)=>{
-if b.generation>a.generation{
-match try_load_superblock(dev,b,1){
-ok(fs)=>ok(fs)
-err(_)=>try_load_superblock(dev,a,0)
+var newer_is_b=b.generation>a.generation
+if knob==MUT_STALE_ROOT{
+newer_is_b=not newer_is_b
 }
+if newer_is_b{
+mount_pair(dev,b,1,a,0,knob)
 }else{
-match try_load_superblock(dev,a,0){
-ok(fs)=>ok(fs)
-err(_)=>try_load_superblock(dev,b,1)
+mount_pair(dev,a,0,b,1,knob)
 }
 }
-}
-none=>try_load_superblock(dev,a,0)
+none=>try_load_superblock(dev,a,0,knob)
 }
 }
 none=>{
 match sb_b{
-some(b)=>try_load_superblock(dev,b,1)
-none=>err("no valid superblock found on device")
+some(b)=>try_load_superblock(dev,b,1,knob)
+none=>err("nofs: no valid superblock found on device")
 }
 }
 }
 }
-fn commit_entries[D:block_dev.BlockDevice](mut dev:D,mut fs:CasFs,new_entries:List[FileEntry],next_free_after_data:Int)->Res[(),Str]{
+fn mount_pair[D:block_dev.BlockDevice](dev:D,first:Superblock,first_slot:Int,second:Superblock,second_slot:Int,knob:Int)->Res[CasFs,Str]{
+match try_load_superblock(dev,first,first_slot,knob){
+ok(fs)=>ok(fs)
+err(e)=>{
+if block_dev.err_kind(e)!=block_dev.K_CORRUPT and knob!=MUT_FALLBACK_ON_IO{
+return err(e)
+}
+try_load_superblock(dev,second,second_slot,knob)
+}
+}
+}
+/// Write the index and the superblock of a new generation. The protocol (every device write sits in a volatile cache
+/// until a flush returns): (1) the data blobs and the new root index are written; (2) FLUSH; (3) the superblock goes to the
+/// slot that is not active; (4) FLUSH. The commit is acknowledged (`ok`) only after (4). A power cut in (1)/(2) leaves the
+/// old superblock chosen; one in (3)/(4) leaves either superblock (a torn one fails its CRC). The slot written in (3) is
+/// never the active one, so no state of the device has no valid superblock.
+fn commit_entries[D:block_dev.BlockDevice](mut dev:D,mut fs:CasFs,new_entries:List[FileEntry],next_free_after_data:Int,knob:Int)->Res[(),Str]{
 let idx_bytes=encode_index(new_entries)
 let idx_blks=idx_bytes.len()/block_dev.BLOCK_SIZE
 if next_free_after_data+idx_blks>dev.block_count(){
-return err("out of space for root index")
+return err("full: out of space for root index")
 }
 let new_root_blk=next_free_after_data
-let _=write_padded_blocks(mut dev,new_root_blk,idx_bytes)?
-dev.sync()?
 if fs.generation>=MAX_SAFE_GENERATION{
-return err("superblock generation reached safe maximum")
+return err("full: superblock generation reached safe maximum")
 }
 let new_gen=fs.generation+1
 let new_next_free=new_root_blk+idx_blks
 let sb=Superblock{generation:new_gen,root_block:new_root_blk,root_blocks_len:idx_blks,next_free_block:new_next_free,entry_count:new_entries.len()}
 // F-010: ALWAYS write to the NON-ACTIVE superblock slot (1 - active_slot), so a torn write
 // never destroys the currently valid superblock (including the very first commit after format!).
-let sb_slot=1-fs.active_slot
-dev.write_block(sb_slot,encode_superblock(sb))?
-dev.sync()?
+var sb_slot=1-fs.active_slot
+if knob==MUT_OVERWRITE_ACTIVE{
+sb_slot=fs.active_slot
+}
+let _=write_padded_blocks(mut dev,new_root_blk,idx_bytes)?
+if knob!=MUT_NO_FLUSH_BEFORE_ROOT{
+flush_k(mut dev,knob)?
+}
+dev.write_blocks(sb_slot,encode_superblock(sb))?
+flush_k(mut dev,knob)?
 fs.generation=new_gen
 fs.active_slot=sb_slot
 fs.root_block=new_root_blk
@@ -309,11 +366,22 @@ fs.next_free_block=new_next_free
 fs.entries=new_entries
 ok(())
 }
+fn dead_err()->Str{
+"dead: a commit failed on this handle; mount the device again"
+}
 /// Store or update `name` with `data`, deduplicating identical SHA-256 blobs and committing atomically.
-/// Returns the 32-byte SHA-256 content digest.
+/// Returns the 32-byte SHA-256 content digest. An `io:` error (or any error after the first device write) leaves the
+/// device in an unknown state between the old and the new generation: the handle is marked `dead` and every later
+/// write on it fails with `dead:` until the device is mounted again.
 pub fn put_file[D:block_dev.BlockDevice](mut dev:D,mut fs:CasFs,name:Str,data:Bytes)->Res[Bytes,Str]{
+put_file_k(mut dev,mut fs,name,data,MUT_NONE)
+}
+pub fn put_file_k[D:block_dev.BlockDevice](mut dev:D,mut fs:CasFs,name:Str,data:Bytes,knob:Int)->Res[Bytes,Str]{
+if fs.dead{
+return err(dead_err())
+}
 if name.byte_len()==0 or name.byte_len()>128{
-return err("filename length must be 1..=128 bytes")
+return err("arg: filename length must be 1..=128 bytes")
 }
 let digest=hash.sha256_bytes(data)
 // Check if an identical content blob is already stored (content-addressed deduplication!)
@@ -330,11 +398,10 @@ var next_free=fs.next_free_block
 if not found_dedup{
 let nblks=blocks_needed(data.len())
 if next_free+nblks>dev.block_count(){
-return err("out of space for content blob")
+return err("full: out of space for content blob")
 }
 if nblks>0{
 blob_start=next_free
-let _=write_padded_blocks(mut dev,blob_start,data)?
 next_free+=nblks
 }
 }
@@ -345,33 +412,66 @@ updated.push(e)
 }
 }
 updated.push(FileEntry{name:name,digest:digest,start_block:blob_start,byte_len:data.len()})
-commit_entries(mut dev,mut fs,updated,next_free)?
-ok(digest)
+let r=put_io(mut dev,mut fs,updated,data,blob_start,found_dedup,next_free,knob)
+match r{
+ok(_)=>ok(digest)
+err(e)=>{
+if block_dev.err_kind(e)!=block_dev.K_FULL and block_dev.err_kind(e)!=block_dev.K_ARG and knob!=MUT_NO_POISON{
+fs.dead=true
+}
+err(e)
+}
+}
+}
+fn put_io[D:block_dev.BlockDevice](mut dev:D,mut fs:CasFs,updated:List[FileEntry],data:Bytes,blob_start:Int,found_dedup:Bool,next_free:Int,knob:Int)->Res[(),Str]{
+let has_blob=not found_dedup and blocks_needed(data.len())>0
+if knob==MUT_FLUSH_ORDER_SWAPPED{
+// the mutant: the root is made durable first, the blob after it
+commit_entries(mut dev,mut fs,updated,next_free,knob)?
+if has_blob{
+let _=write_padded_blocks(mut dev,blob_start,data)?
+flush_k(mut dev,knob)?
+}
+return ok(())
+}
+if has_blob{
+let _=write_padded_blocks(mut dev,blob_start,data)?
+}
+commit_entries(mut dev,mut fs,updated,next_free,knob)
 }
 /// Read `name` and verify its SHA-256 content hash on every read (detects silent bit-rot).
 pub fn read_file[D:block_dev.BlockDevice](dev:D,fs:CasFs,name:Str)->Res[Bytes,Str]{
+read_file_k(dev,fs,name,MUT_NONE)
+}
+pub fn read_file_k[D:block_dev.BlockDevice](dev:D,fs:CasFs,name:Str,knob:Int)->Res[Bytes,Str]{
 for e in fs.entries{
 if e.name==name{
 if e.byte_len==0{
 let empty=Bytes.of([])
-if hash.sha256_bytes(empty)!=e.digest{
-return err("content hash mismatch on empty file")
+if hash.sha256_bytes(empty)!=e.digest and knob!=MUT_DATA_HASH_UNCHECKED{
+return err("corrupt: content hash mismatch on empty file")
 }
 return ok(empty)
 }
 let nblks=blocks_needed(e.byte_len)
 let raw=read_contiguous_blocks(dev,e.start_block,nblks)?
 let data=slice_bytes(raw,0,e.byte_len)
-if hash.sha256_bytes(data)!=e.digest{
-return err("content hash mismatch: storage corruption detected")
+if hash.sha256_bytes(data)!=e.digest and knob!=MUT_DATA_HASH_UNCHECKED{
+return err("corrupt: content hash mismatch: storage corruption detected")
 }
 return ok(data)
 }
 }
-err("file not found")
+err("arg: file not found")
 }
 /// Atomically remove `name` from the root index.
 pub fn delete_file[D:block_dev.BlockDevice](mut dev:D,mut fs:CasFs,name:Str)->Res[(),Str]{
+delete_file_k(mut dev,mut fs,name,MUT_NONE)
+}
+pub fn delete_file_k[D:block_dev.BlockDevice](mut dev:D,mut fs:CasFs,name:Str,knob:Int)->Res[(),Str]{
+if fs.dead{
+return err(dead_err())
+}
 var updated:List[FileEntry]=[]
 var existed=false
 for e in fs.entries{
@@ -382,10 +482,18 @@ updated.push(e)
 }
 }
 if not existed{
-return err("file not found")
+return err("arg: file not found")
 }
 let nf=fs.next_free_block
-commit_entries(mut dev,mut fs,updated,nf)
+match commit_entries(mut dev,mut fs,updated,nf,knob){
+ok(_)=>ok(())
+err(e)=>{
+if block_dev.err_kind(e)!=block_dev.K_FULL and block_dev.err_kind(e)!=block_dev.K_ARG and knob!=MUT_NO_POISON{
+fs.dead=true
+}
+err(e)
+}
+}
 }
 pub fn list_files(fs:CasFs)->List[Str]{
 var names:List[Str]=[]

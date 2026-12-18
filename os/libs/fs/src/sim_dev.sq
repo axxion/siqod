@@ -1,0 +1,581 @@
+// SimBlockDevice: a deterministic block device with the failure model of a real SSD or NVMe disk, for crash-consistency tests.
+// - A volatile write cache: a write is only in the cache (`pending`) until `flush` returns ok; the media (`durable`) has what a flush made safe.
+// - A power cut (`power_cut`, `crash_image`) leaves the media plus ANY subset of the pending writes, applied in ANY order
+//   (reordering), each possibly TORN: only a prefix of the sectors of a multi-block write reaches the media (`tear`), and
+//   the boundary sector can be cut inside (`shorn`: its first 16*k bytes are new, the rest old).
+// - Faults at issue time, drawn from the seed: EIO on read, write and flush (a flush can fail AFTER it made the cache
+//   durable: a false failure), FLYING writes (a write lands at another LBA and the intended one is not written).
+// - Every write, flush, fault and crash is journaled; with `record` on, a snapshot of media and cache after every event is
+//   kept, so a test can cut the power at every point of a run without running it again.
+// - Everything comes from one seed (own xorshift generator, no `std.sim`): the same seed is the same disk anywhere.
+use std.bytebuf
+use pkg.block_dev
+pub const J_WRITE:Int=1
+pub const J_FLUSH:Int=2
+pub const J_FLUSH_FAIL:Int=3
+pub const J_CRASH:Int=4
+pub const J_EIO_WRITE:Int=5
+pub const J_FLYING:Int=6
+pub const J_ROT:Int=7
+@derive(Eq,Show)
+pub struct SimCfg{
+pub seed:Int
+pub fly_pm:Int
+pub eio_write_pm:Int
+pub eio_read_pm:Int
+pub eio_flush_pm:Int
+pub tear:Bool
+pub shorn:Bool
+pub reorder:Bool
+}
+/// No device faults (permille rates 0); a power cut tears, shears and reorders.
+pub fn cfg_cache(seed:Int)->SimCfg{
+SimCfg{seed:seed,fly_pm:0,eio_write_pm:0,eio_read_pm:0,eio_flush_pm:0,tear:true,shorn:true,reorder:true}
+}
+/// A disk with no faults at all and an ordered cache (a power cut keeps a prefix of the writes).
+pub fn cfg_ideal(seed:Int)->SimCfg{
+SimCfg{seed:seed,fly_pm:0,eio_write_pm:0,eio_read_pm:0,eio_flush_pm:0,tear:false,shorn:false,reorder:false}
+}
+@derive(Eq,Show)
+pub struct PendingWrite{
+pub lba:Int
+pub data:Bytes
+pub seq:Int
+}
+@derive(Eq,Show)
+pub struct JEntry{
+pub kind:Int
+pub a:Int
+pub b:Int
+}
+pub struct Snap{
+pub durable:List[Bytes]
+pub pending:List[PendingWrite]
+pub acked:Int
+pub attempt:Int
+pub damaged:Bool
+pub event:Int
+pub extra:Int
+}
+pub struct SimBlockDevice{
+pub nblocks:Int
+pub durable:List[Bytes]
+pub cur:List[Bytes]
+pub pending:List[PendingWrite]
+pub cfg:SimCfg
+pub rng:Int
+pub seq:Int
+pub events:Int
+pub dead:Bool
+pub damaged:Bool
+pub journal:List[JEntry]
+pub record:Bool
+pub snaps:List[Snap]
+pub mark_acked:Int
+pub mark_attempt:Int
+pub mark_extra:Int
+}
+fn xs(x:Int)->Int{
+var s=x&0xFFFFFFFF
+if s==0{
+s=0x9E3779B9
+}
+s=s^((s<<13)&0xFFFFFFFF)
+s=s^(s>>17)
+s=s^((s<<5)&0xFFFFFFFF)
+s
+}
+/// A number below `n` (n > 0) from a generator state.
+fn pk(r:Int,n:Int)->Int{
+((r>>5)&0xFFFFFF)%n
+}
+/// A well mixed number from two numbers (for decisions that must not depend on the number of earlier draws).
+pub fn mix(a:Int,b:Int)->Int{
+var h=xs((a&0xFFFFFFFF)+1)
+h=xs(h^((b*2654435761)&0xFFFFFFFF))
+h=xs(h^(((a>>32)*40503+17)&0xFFFFFFFF))
+xs(h+b)
+}
+fn draw(mut d:SimBlockDevice,n:Int)->Int{
+d.rng=xs(d.rng)
+pk(d.rng,n)
+}
+fn zero_sector()->Bytes{
+var b=bytebuf.new()
+var i=0
+while i<block_dev.BLOCK_SIZE{
+b.push(0)
+i+=1
+}
+b.finish()
+}
+pub fn new_sim(nblocks:Int,cfg:SimCfg)->Res[SimBlockDevice,Str]{
+if nblocks<8 or nblocks>4096{
+return err("arg: block device size must be in 8..=4096 blocks")
+}
+let z=zero_sector()
+var bs:List[Bytes]=[]
+var i=0
+while i<nblocks{
+bs.push(z)
+i+=1
+}
+ok(sim_from_image(bs,cfg))
+}
+/// A device whose media (and cache) is `image`: what a restart finds.
+pub fn sim_from_image(image:List[Bytes],cfg:SimCfg)->SimBlockDevice{
+SimBlockDevice{nblocks:image.len(),durable:image,cur:image,pending:[],cfg:cfg,rng:xs(mix(cfg.seed,image.len())),seq:0,events:0,dead:false,damaged:false,journal:[],record:false,snaps:[],mark_acked:0,mark_attempt:0,mark_extra:-1}
+}
+/// A restart after the power was cut: the media as the crash left it, no cache, no faults, and no recording.
+pub fn restart(image:List[Bytes])->SimBlockDevice{
+sim_from_image(image,cfg_ideal(1))
+}
+fn jot(mut d:SimBlockDevice,kind:Int,a:Int,b:Int){
+d.journal.push(JEntry{kind:kind,a:a,b:b})
+if d.record{
+d.snaps.push(Snap{durable:d.durable,pending:d.pending,acked:d.mark_acked,attempt:d.mark_attempt,damaged:d.damaged,event:d.events,extra:d.mark_extra})
+}
+}
+/// The test says how many commits are acknowledged and how many have been started (snapshots keep these).
+pub fn set_mark(mut d:SimBlockDevice,acked:Int,attempt:Int,extra:Int){
+d.mark_acked=acked
+d.mark_attempt=attempt
+d.mark_extra=extra
+}
+fn sector_of(data:Bytes,i:Int)->Bytes{
+var b=bytebuf.new()
+var j=0
+while j<block_dev.BLOCK_SIZE{
+b.push(data.byte_at(i*block_dev.BLOCK_SIZE+j))
+j+=1
+}
+b.finish()
+}
+/// The write of one block (a kept request) with the sector `i` of `data`.
+fn put_sector(mut img:List[Bytes],lba:Int,data:Bytes,i:Int){
+img[lba+i]=sector_of(data,i)
+}
+/// The first `off` bytes of `new`, the rest of `old`: a sector whose write was cut in the middle.
+fn half_sector(old:Bytes,new:Bytes,off:Int)->Bytes{
+var b=bytebuf.new()
+var j=0
+while j<block_dev.BLOCK_SIZE{
+if j<off{
+b.push(new.byte_at(j))
+}else{
+b.push(old.byte_at(j))
+}
+j+=1
+}
+b.finish()
+}
+fn apply_write(mut img:List[Bytes],w:PendingWrite,sectors:Int,half:Int){
+var i=0
+while i<sectors{
+put_sector(mut img,w.lba,w.data,i)
+i+=1
+}
+if half>0{
+img[w.lba+sectors]=half_sector(img[w.lba+sectors],sector_of(w.data,sectors),half)
+}
+}
+/// One admissible state of the media after a power cut: `base` (the media) plus a seeded choice among the `pend` writes
+/// (still in the cache): none, some or all of them, in issue order or (`cfg.reorder`) in any order, each whole or (`cfg.tear`)
+/// cut to a prefix of its sectors, with (`cfg.shorn`) the next sector half written.
+pub fn crash_image(base:List[Bytes],pend:List[PendingWrite],seed:Int,cfg:SimCfg)->List[Bytes]{
+var img=base
+let m=pend.len()
+if m==0{
+return img
+}
+var r=xs(mix(seed,m+17))
+r=xs(r)
+let mode=pk(r,5)
+var inc:List[Int]=[]
+if cfg.reorder{
+var i=0
+while i<m{
+r=xs(r)
+if mode==4 or(mode>0 and pk(r,4)<mode){
+inc.push(i)
+}
+i+=1
+}
+// Fisher-Yates shuffle of the order
+var j=inc.len()-1
+while j>0{
+r=xs(r)
+let k=pk(r,j+1)
+let t=inc[j]
+inc[j]=inc[k]
+inc[k]=t
+j-=1
+}
+}else{
+r=xs(r)
+let cut=pk(r,m+1)
+var i=0
+while i<cut{
+inc.push(i)
+i+=1
+}
+}
+for idx in inc{
+let w=pend[idx]
+let n=w.data.len()/block_dev.BLOCK_SIZE
+var k=n
+if cfg.tear and n>1{
+r=xs(r)
+if pk(r,3)==0{
+r=xs(r)
+k=pk(r,n)
+}
+}
+var half=0
+if cfg.shorn{
+r=xs(r)
+if pk(r,4)==0{
+r=xs(r)
+half=16*(1+pk(r,31))
+if k>=n{
+k=n-1
+}
+}
+}
+apply_write(mut img,w,k,half)
+}
+img
+}
+/// The number of states `exh_image` enumerates for the last `last` pending writes.
+pub fn exh_count(pend:List[PendingWrite],last:Int)->Int{
+var total=4
+var i=pend.len()-1
+var seen=0
+while i>=0 and seen<last{
+total=total*(pend[i].data.len()/block_dev.BLOCK_SIZE+1)
+i-=1
+seen+=1
+}
+total
+}
+/// State number `idx` (0 .. `exh_count`) of the EXHAUSTIVE enumeration: for each of the last `last` pending writes it was
+/// dropped, written whole, or cut to a prefix of 1..n-1 sectors; the older pending writes are all dropped or all applied;
+/// the writes are applied in issue order or in reverse. Together: every state a cache of that content can leave, up to the
+/// half-sector shear (use `crash_image` with `shorn` for that).
+pub fn exh_image(base:List[Bytes],pend:List[PendingWrite],last:Int,idx:Int)->List[Bytes]{
+var img=base
+let m=pend.len()
+let first=if m-last>0{m-last}else{0}
+let v=idx%4
+var rem=idx/4
+if v%2==1{
+var i=0
+while i<first{
+apply_write(mut img,pend[i],pend[i].data.len()/block_dev.BLOCK_SIZE,0)
+i+=1
+}
+}
+var picks:List[Int]=[]
+var i=first
+while i<m{
+let opts=pend[i].data.len()/block_dev.BLOCK_SIZE+1
+picks.push(rem%opts)
+rem=rem/opts
+i+=1
+}
+var order:List[Int]=[]
+i=first
+while i<m{
+order.push(i)
+i+=1
+}
+if v/2==1{
+order=order.reversed()
+}
+for oi in order{
+let o=picks[oi-first]
+let w=pend[oi]
+let n=w.data.len()/block_dev.BLOCK_SIZE
+if o==1{
+apply_write(mut img,w,n,0)
+}else if o>=2{
+apply_write(mut img,w,o-1,0)
+}
+}
+img
+}
+/// Cut the power now: the media becomes one admissible state (chosen by the seed of the device), the cache is gone, and the
+/// device is usable again as after a restart (reads see the media).
+pub fn power_cut(mut d:SimBlockDevice){
+let r=draw(mut d,1073741824)
+let img=crash_image(d.durable,d.pending,r,d.cfg)
+let lost=d.pending.len()
+d.durable=img
+d.cur=img
+d.pending=[]
+jot(mut d,J_CRASH,lost,0)
+}
+/// Flip one bit of block `lba` (silent bit-rot) in the media and the cache; the device counts as damaged.
+pub fn bit_rot(mut d:SimBlockDevice,lba:Int,byte_off:Int){
+var buf=d.cur[lba].to_buf()
+let old=buf.get(byte_off).unwrap()
+let _=buf.set(byte_off,old^0x01)
+d.cur[lba]=buf.to_bytes()
+var buf2=d.durable[lba].to_buf()
+let old2=buf2.get(byte_off).unwrap()
+let _=buf2.set(byte_off,old2^0x01)
+d.durable[lba]=buf2.to_bytes()
+d.damaged=true
+jot(mut d,J_ROT,lba,byte_off)
+}
+pub fn sim_write(mut d:SimBlockDevice,lba:Int,data:Bytes)->Res[(),Str]{
+if d.dead{
+return err("io: device lost power")
+}
+if data.len()==0 or data.len()%block_dev.BLOCK_SIZE!=0{
+return err("arg: write needs a whole number of 512-byte blocks")
+}
+let n=data.len()/block_dev.BLOCK_SIZE
+if lba<0 or lba+n>d.nblocks{
+return err("arg: block write index out of range")
+}
+d.events+=1
+if draw(mut d,1000)<d.cfg.eio_write_pm{
+jot(mut d,J_EIO_WRITE,lba,n)
+return err("io: EIO on write at {lba}")
+}
+var at=lba
+if d.cfg.fly_pm>0 and draw(mut d,1000)<d.cfg.fly_pm and d.nblocks>n{
+var t=draw(mut d,d.nblocks-n+1)
+if t==lba{
+t=(t+1)%(d.nblocks-n+1)
+}
+at=t
+d.damaged=true
+d.journal.push(JEntry{kind:J_FLYING,a:lba,b:at})
+}
+d.seq+=1
+let w=PendingWrite{lba:at,data:data,seq:d.seq}
+d.pending.push(w)
+var i=0
+while i<n{
+put_sector(mut d.cur,at,data,i)
+i+=1
+}
+jot(mut d,J_WRITE,at,n)
+ok(())
+}
+pub fn sim_flush(mut d:SimBlockDevice)->Res[(),Str]{
+if d.dead{
+return err("io: device lost power")
+}
+d.events+=1
+if d.cfg.eio_flush_pm>0 and draw(mut d,1000)<d.cfg.eio_flush_pm{
+// a false failure (the cache did reach the media) or a plain one (it did not)
+let applied=draw(mut d,2)
+if applied==1{
+d.durable=d.cur
+d.pending=[]
+}
+jot(mut d,J_FLUSH_FAIL,applied,0)
+return err("io: EIO on flush")
+}
+d.durable=d.cur
+d.pending=[]
+jot(mut d,J_FLUSH,0,0)
+ok(())
+}
+impl block_dev.BlockDevice for SimBlockDevice{
+fn block_count(self)->Int{
+self.nblocks
+}
+fn read_block(self,idx:Int)->Res[Bytes,Str]{
+if self.dead{
+return err("io: device lost power")
+}
+if idx<0 or idx>=self.nblocks{
+return err("arg: block read index out of range")
+}
+if self.cfg.eio_read_pm>0 and mix(self.cfg.seed*7+idx,self.events)%1000<self.cfg.eio_read_pm{
+return err("io: EIO on read at {idx}")
+}
+ok(self.cur[idx])
+}
+fn write_block(mut self,idx:Int,data:Bytes)->Res[(),Str]{
+if data.len()!=block_dev.BLOCK_SIZE{
+return err("arg: block write must be exactly 512 bytes")
+}
+sim_write(mut self,idx,data)
+}
+fn write_blocks(mut self,lba:Int,data:Bytes)->Res[(),Str]{
+sim_write(mut self,lba,data)
+}
+fn sync(mut self)->Res[(),Str]{
+sim_flush(mut self)
+}
+fn info(self)->block_dev.DevInfo{
+block_dev.DevInfo{block_size:block_dev.BLOCK_SIZE,block_count:self.nblocks,flags:block_dev.FLAG_VOLATILE_CACHE}
+}
+}
+/// The journal as text, one event a line: `w lba+n`, `f`, `f!` (a failed flush), `x lost`, `eio`, `fly from>to`, `rot`.
+pub fn journal_text(d:SimBlockDevice)->Str{
+var out=""
+for e in d.journal{
+let line=if e.kind==J_WRITE{
+"w {e.a}+{e.b}"
+}else if e.kind==J_FLUSH{
+"f"
+}else if e.kind==J_FLUSH_FAIL{
+"f! applied={e.a}"
+}else if e.kind==J_CRASH{
+"x lost={e.a}"
+}else if e.kind==J_EIO_WRITE{
+"eio {e.a}+{e.b}"
+}else if e.kind==J_FLYING{
+"fly {e.a}>{e.b}"
+}else{
+"rot {e.a}:{e.b}"
+}
+out=out+line+"\n"
+}
+out
+}
+fn filled(n:Int,seed:Int)->Bytes{
+var b=bytebuf.new()
+var i=0
+while i<n*block_dev.BLOCK_SIZE{
+b.push((seed+i*7)&0xFF)
+i+=1
+}
+b.finish()
+}
+@sim(once)
+test"sim: a write stays in the cache until a flush; a power cut keeps only what the flush made safe, plus any subset"{
+var d=new_sim(16,cfg_cache(5)).unwrap()
+let a=filled(1,1)
+let b=filled(3,2)
+d.write_blocks(2,a).unwrap()
+d.write_blocks(4,b).unwrap()
+assert d.read_blocks(2,1).unwrap()==a
+assert d.read_blocks(4,3).unwrap()==b
+assert d.durable[2]!=a
+d.flush().unwrap()
+assert d.durable[2]==a
+assert d.pending.len()==0
+let c=filled(2,9)
+d.write_blocks(8,c).unwrap()
+// across many seeds, the flushed data is always there, and the unflushed 2-block write is whole, absent, or a prefix
+var whole=0
+var nothing=0
+var torn=0
+var s=1
+while s<=200{
+let img=crash_image(d.durable,d.pending,s,cfg_cache(5))
+assert img[2]==a
+assert img[4]==sector_of(b,0)
+assert img[6]==sector_of(b,2)
+let s0=img[8]==sector_of(c,0)
+let s1=img[9]==sector_of(c,1)
+if s0 and s1{
+whole+=1
+}else if not s0 and not s1{
+nothing+=1
+}else{
+torn+=1
+}
+s+=1
+}
+assert whole>0 and nothing>0 and torn>0
+let hist=journal_text(d)
+assert hist=="w 2+1\nw 4+3\nf\nw 8+2\n"
+}
+@sim(once)
+test"sim: reordering, a write of 3 blocks cut to 2, and the exhaustive enumeration"{
+var d=new_sim(16,cfg_cache(3)).unwrap()
+let w1=filled(1,1)
+let w2=filled(3,2)
+d.write_blocks(2,w1).unwrap()
+d.write_blocks(6,w2).unwrap()
+// reordered: some state has the LATER write and not the earlier one
+var later_only=false
+var s=1
+while s<=300{
+let img=crash_image(d.durable,d.pending,s,cfg_cache(3))
+if img[6]==sector_of(w2,0)and img[2]!=w1{
+later_only=true
+}
+s+=1
+}
+assert later_only
+// ordered cache: never the later write without the earlier one
+s=1
+while s<=300{
+let img=crash_image(d.durable,d.pending,s,cfg_ideal(3))
+assert not(img[6]==sector_of(w2,0)and img[2]!=w1)
+s+=1
+}
+// exhaustive: 4 * (1+1) * (3+1) = 32 states, two of the 3-block write's sectors in some of them
+assert exh_count(d.pending,2)==32
+var two_sectors=false
+var i=0
+while i<32{
+let img=exh_image(d.durable,d.pending,2,i)
+if img[6]==sector_of(w2,0)and img[7]==sector_of(w2,1)and img[8]!=sector_of(w2,2){
+two_sectors=true
+}
+i+=1
+}
+assert two_sectors
+}
+@sim(once)
+test"sim: EIO, flying writes, bit-rot, false failure of a flush, power_cut and the journal"{
+// every write fails
+var cfg=cfg_ideal(1)
+cfg=SimCfg{seed:1,fly_pm:0,eio_write_pm:1000,eio_read_pm:0,eio_flush_pm:0,tear:false,shorn:false,reorder:false}
+var d=new_sim(16,cfg).unwrap()
+let e=d.write_blocks(2,filled(1,1)).unwrap_err()
+assert block_dev.err_kind(e)==block_dev.K_IO
+assert d.pending.len()==0
+// every write flies: it lands at another LBA and the device counts as damaged
+cfg=SimCfg{seed:2,fly_pm:1000,eio_write_pm:0,eio_read_pm:0,eio_flush_pm:0,tear:false,shorn:false,reorder:false}
+var f=new_sim(16,cfg).unwrap()
+let a=filled(1,5)
+f.write_blocks(4,a).unwrap()
+assert f.pending[0].lba!=4
+assert f.damaged
+assert f.read_blocks(4,1).unwrap()!=a
+assert journal_text(f).starts_with("fly 4>")
+// a flush that fails: sometimes after the cache reached the media (a false failure), sometimes not
+cfg=SimCfg{seed:3,fly_pm:0,eio_write_pm:0,eio_read_pm:0,eio_flush_pm:1000,tear:false,shorn:false,reorder:false}
+var applied=0
+var lost=0
+var s=1
+while s<=40{
+cfg=SimCfg{seed:s,fly_pm:0,eio_write_pm:0,eio_read_pm:0,eio_flush_pm:1000,tear:false,shorn:false,reorder:false}
+var g=new_sim(16,cfg).unwrap()
+g.write_blocks(3,a).unwrap()
+assert g.flush().is_err()
+if g.durable[3]==a{
+applied+=1
+}else{
+lost+=1
+}
+s+=1
+}
+assert applied>0 and lost>0
+// bit-rot flips one bit of the media
+var h=new_sim(16,cfg_ideal(1)).unwrap()
+h.write_blocks(5,a).unwrap()
+h.flush().unwrap()
+bit_rot(mut h,5,7)
+assert h.durable[5]!=a and h.damaged
+// power_cut makes the device usable again with what the crash left
+var p=new_sim(16,cfg_cache(9)).unwrap()
+p.write_blocks(2,a).unwrap()
+p.flush().unwrap()
+p.write_blocks(3,a).unwrap()
+power_cut(mut p)
+assert p.pending.len()==0
+assert p.read_blocks(2,1).unwrap()==a
+assert journal_text(p).ends_with("x lost=1\n")
+}

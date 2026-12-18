@@ -1,0 +1,581 @@
+// Crash-injection tests of `cas_fs` over `SimBlockDevice` (R53-A). One SEED is one random workload (puts, overwrites,
+// deletes) on a simulated disk; the device keeps a snapshot after every write and flush, so the power can be cut at EVERY
+// point of the run, and at each point several admissible post-crash states (see `sim_dev.crash_image`) are mounted and checked.
+//
+// Properties (`check_image`):
+//  P1 atomicity: a mount fails with a typed error (`block_dev.err_kind` is not `K_OTHER`) or yields a state that is
+//     EXACTLY the last acknowledged state or the state of the commit in flight; never a mix, never a file that does not
+//     read back (a read error is allowed only where the device damaged data: flying writes, bit-rot).
+//  P2 durability: a commit acknowledged by `ok` (its final flush returned) is never lost, unless the device damaged data.
+//  P3 integrity: a read returns the bytes that were written or a `corrupt:` error, never other bytes.
+//  P4 recovery: after an error of the device the handle is either usable and consistent, or reports `dead:`; a mount
+//     after it shows the acknowledged state or the one in flight; a mount through a disk that fails reads is
+//     an `io:` error or the newest acknowledged state (never a stale one).
+// Two tiers of the profile: TIER1 = power loss with torn and reordered writes, EIO on write and flush (also false
+// failures); TIER2 adds flying writes and bit-rot, where no store without redundant copies can promise P2 (the
+// acceptable states then are any state of the history) but P3 must hold.
+use std.bytebuf
+use pkg.block_dev
+use pkg.cas_fs
+use pkg.sim_dev
+pub const P_UNORDERED_OFF:Int=1
+pub const P_EIO:Int=2
+/// After a failed operation: retry it on the same handle, or go on with the next operation on it, or mount again (by seed).
+pub const P_RETRY:Int=4
+pub const P_FLY:Int=8
+pub const P_ROT:Int=16
+pub const P_NO_TEAR:Int=32
+pub const TIER1:Int=6
+pub const TIER2:Int=30
+pub const NBLOCKS:Int=64
+pub const MAX_OPS:Int=8
+@derive(Eq,Show)
+pub struct MFile{
+pub name:Str
+pub data:Bytes
+}
+@derive(Eq,Show)
+pub struct Op{
+pub del:Bool
+pub name:Str
+pub data:Bytes
+}
+pub struct RunStat{
+pub snaps:Int
+pub images:Int
+pub ops:Int
+pub acked:Int
+}
+fn payload(len:Int,cid:Int)->Bytes{
+var b=bytebuf.new()
+var i=0
+while i<len{
+b.push((cid*29+i*7+3)&0xFF)
+i+=1
+}
+b.finish()
+}
+fn state_put(st:List[MFile],name:Str,data:Bytes)->List[MFile]{
+var out:List[MFile]=[]
+var placed=false
+for f in st{
+if f.name==name{
+out.push(MFile{name:name,data:data})
+placed=true
+}else if not placed and f.name>name{
+out.push(MFile{name:name,data:data})
+out.push(f)
+placed=true
+}else{
+out.push(f)
+}
+}
+if not placed{
+out.push(MFile{name:name,data:data})
+}
+out
+}
+fn state_del(st:List[MFile],name:Str)->List[MFile]{
+var out:List[MFile]=[]
+for f in st{
+if f.name!=name{
+out.push(f)
+}
+}
+out
+}
+fn state_has(st:List[MFile],name:Str)->Bool{
+for f in st{
+if f.name==name{
+return true
+}
+}
+false
+}
+/// The workload of a seed: at most `MAX_OPS` operations (`cap` of them are used) on four names.
+pub fn gen_ops(seed:Int,cap:Int)->List[Op]{
+let names=["a","b","c","d"]
+let lens=[0,1,100,511,512,513,1100,1500]
+var r=sim_dev.mix(seed,99)
+var ops:List[Op]=[]
+var st:List[MFile]=[]
+var i=0
+let n=if cap<MAX_OPS{cap}else{MAX_OPS}
+while i<n{
+r=sim_dev.mix(r,i+1)
+let name=names[r%4]
+r=sim_dev.mix(r,7)
+let want_del=(r%5)==0
+r=sim_dev.mix(r,11)
+let len=lens[r%8]
+r=sim_dev.mix(r,13)
+// content ids repeat now and then, so identical blobs deduplicate
+let cid=if(r%4)==0{r%3}else{i+10}
+if want_del and state_has(st,name){
+ops.push(Op{del:true,name:name,data:Bytes.of([])})
+st=state_del(st,name)
+}else{
+let d=payload(len,cid)
+ops.push(Op{del:false,name:name,data:d})
+st=state_put(st,name,d)
+}
+i+=1
+}
+ops
+}
+pub fn describe_ops(ops:List[Op])->Str{
+var out=""
+for o in ops{
+if o.del{
+out=out+"del {o.name}; "
+}else{
+out=out+"put {o.name} {o.data.len()}B; "
+}
+}
+out
+}
+fn run_op[D:block_dev.BlockDevice](mut dev:D,mut fs:cas_fs.CasFs,op:Op,knob:Int)->Res[(),Str]{
+if op.del{
+cas_fs.delete_file_k(mut dev,mut fs,op.name,knob)
+}else{
+let _=cas_fs.put_file_k(mut dev,mut fs,op.name,op.data,knob)?
+ok(())
+}
+}
+fn apply_op(st:List[MFile],op:Op)->List[MFile]{
+if op.del{
+state_del(st,op.name)
+}else{
+state_put(st,op.name,op.data)
+}
+}
+@derive(Eq,Show)
+pub struct Obs{
+pub name:Str
+pub data:Opt[Bytes]
+}
+fn sorted_names(fs:cas_fs.CasFs)->List[Str]{
+var names=cas_fs.list_files(fs)
+names.sort()
+names
+}
+/// Read every file of a mounted store. A read error is a violation unless it is a checksum error on a damaged device (or an
+/// `io:` error on a device that fails reads on purpose).
+fn observe[D:block_dev.BlockDevice](dev:D,fs:cas_fs.CasFs,knob:Int,damaged:Bool,read_faults:Bool)->Res[List[Obs],Str]{
+var out:List[Obs]=[]
+for name in sorted_names(fs){
+match cas_fs.read_file_k(dev,fs,name,knob){
+ok(d)=>out.push(Obs{name:name,data:some(d)})
+err(e)=>{
+let k=block_dev.err_kind(e)
+if(k==block_dev.K_CORRUPT and damaged)or(k==block_dev.K_IO and read_faults){
+out.push(Obs{name:name,data:none})
+}else{
+return err("a file of the mounted state does not read back: {e}")
+}
+}
+}
+}
+ok(out)
+}
+fn obs_matches(o:List[Obs],st:List[MFile])->Bool{
+if o.len()!=st.len(){
+return false
+}
+var i=0
+while i<o.len(){
+if o[i].name!=st[i].name{
+return false
+}
+match o[i].data{
+some(d)=>{
+if d!=st[i].data{
+return false
+}
+}
+none=>{}
+}
+i+=1
+}
+true
+}
+fn show_state(st:List[MFile])->Str{
+var s="["
+for f in st{
+s=s+"{f.name}:{f.data.len()}B "
+}
+s+"]"
+}
+/// Mount `image` and check it against the registry of states: `acked` is the id of the last acknowledged state (-1: the
+/// format is not acknowledged), `attempt` the id of the commit in flight, `extra` the id of an earlier failed commit that
+/// may have persisted (-1: none); each is the id of the last state if there is no such commit.
+fn check_image(image:List[Bytes],states:List[List[MFile]],acked:Int,attempt:Int,extra:Int,damaged:Bool,knob:Int,read_faults:Bool,fseed:Int)->Res[(),Str]{
+var dev=sim_dev.restart(image)
+if read_faults{
+dev=sim_dev.sim_from_image(image,sim_dev.SimCfg{seed:fseed,fly_pm:0,eio_write_pm:0,eio_read_pm:250,eio_flush_pm:0,tear:false,shorn:false,reorder:false})
+}
+match cas_fs.mount_k(dev,knob){
+err(e)=>{
+let k=block_dev.err_kind(e)
+if k==block_dev.K_OTHER{
+return err("mount failed with an untyped error: {e}")
+}
+if read_faults and k==block_dev.K_IO{
+return ok(())
+}
+if acked<0 or damaged{
+return ok(())
+}
+err("P2 mount failed after commit {acked} was acknowledged: {e}")
+}
+ok(fs)=>{
+let obs=observe(dev,fs,knob,damaged,read_faults)?
+if acked<0{
+if obs.len()==0{
+return ok(())
+}
+return err("P1 mounted a non-empty store before the format was acknowledged")
+}
+var ok_state=obs_matches(obs,states[acked])or obs_matches(obs,states[attempt])
+if damaged{
+var k=0
+while k<=attempt{
+if obs_matches(obs,states[k]){
+ok_state=true
+}
+k+=1
+}
+}
+if extra>=0 and obs_matches(obs,states[extra]){
+ok_state=true
+}
+if not ok_state{
+var seen=""
+for o in obs{
+seen=seen+"{o.name}:{o.data.map(|d|d.len()).unwrap_or(-1)}B "
+}
+return err("P1/P2 mounted state [{seen}] is neither the acknowledged state {show_state(states[acked])} nor the one in flight {show_state(states[attempt])}")
+}
+// the mounted store must stay writable: a commit after recovery is itself consistent (a stale root would lose files)
+if not damaged and not read_faults{
+var d2=sim_dev.restart(image)
+var f2=fs
+match cas_fs.put_file_k(mut d2,mut f2,"zz",Bytes.of([1,2,3]),knob){
+ok(_)=>{
+match cas_fs.mount_k(d2,knob){
+ok(f3)=>{
+let o3=observe(d2,f3,knob,false,false)?
+var want:List[MFile]=[]
+for o in obs{
+want.push(MFile{name:o.name,data:o.data.unwrap()})
+}
+want=state_put(want,"zz",Bytes.of([1,2,3]))
+if not obs_matches(o3,want){
+return err("P1 the commit after recovery did not give the recovered state plus the new file")
+}
+}
+err(e)=>return err("P2 mount after a commit on a recovered store failed: {e}")
+}
+}
+err(e)=>{
+if block_dev.err_kind(e)!=block_dev.K_FULL{
+return err("P4 a commit on a freshly recovered store failed: {e}")
+}
+}
+}
+}
+ok(())
+}
+}
+}
+fn cfg_of(seed:Int,profile:Int)->sim_dev.SimCfg{
+let eio=(profile&P_EIO)!=0
+let fly=(profile&P_FLY)!=0
+sim_dev.SimCfg{seed:seed,fly_pm:if fly{40}else{0},eio_write_pm:if eio{25}else{0},eio_read_pm:0,eio_flush_pm:if eio{25}else{0},tear:(profile&P_NO_TEAR)==0,shorn:(profile&P_NO_TEAR)==0,reorder:(profile&P_UNORDERED_OFF)==0}
+}
+/// Mount the live device for a writer (after an error): the state read must be one of the candidates (a failed commit
+/// persisted or it did not); returns the handle and the id of the candidate that matches (`none`: the mount failed with
+/// a typed error, or the device is damaged and shows an older state).
+fn remount[D:block_dev.BlockDevice](mut dev:D,states:List[List[MFile]],cands:List[Int],damaged:Bool,knob:Int)->Res[Opt[(cas_fs.CasFs,Int)],Str]{
+match cas_fs.mount_rw_k(mut dev,knob){
+err(e)=>{
+if block_dev.err_kind(e)==block_dev.K_OTHER{
+return err("mount failed with an untyped error: {e}")
+}
+ok(none)
+}
+ok(fs)=>{
+let obs=observe(dev,fs,knob,damaged,false)?
+var found=-1
+for c in cands{
+if obs_matches(obs,states[c]){
+found=c
+}
+}
+if found>=0{
+return ok(some((fs,found)))
+}
+if damaged{
+return ok(none)
+}
+{
+var sh=""
+for o in obs{
+sh=sh+"{o.name}:{o.data.map(|d|d.len()).unwrap_or(-1)} "
+}
+var cs=""
+for c in cands{
+cs=cs+"{c}={show_state(states[c])} "
+}
+err("P4 a mount after a failed commit shows no acknowledged or in-flight state: saw [{sh}] cands {cs}")
+}
+}
+}
+}
+/// One seed: build the workload, run it on a recording `SimBlockDevice`, cut the power at every event and check
+/// `imgs` post-crash states of each (`imgs` < 0: EXHAUSTIVE, every state of the last `-imgs` pending writes, see `sim_dev.exh_image`). `cap` limits the number of operations (the shrinker lowers it).
+pub fn run_seed(seed:Int,profile:Int,knob:Int,cap:Int,imgs:Int)->Res[RunStat,Str]{
+match run_inner(seed,profile,knob,cap,imgs){
+ok(st)=>ok(st)
+err(e)=>{
+if e.starts_with("seed "){
+err(e)
+}else{
+err("seed {seed} profile {profile} mutant {knob}: {e}")
+}
+}
+}
+}
+fn run_inner(seed:Int,profile:Int,knob:Int,cap:Int,imgs:Int)->Res[RunStat,Str]{
+let ops=gen_ops(seed,cap)
+var dev=sim_dev.new_sim(NBLOCKS,cfg_of(seed,profile)).unwrap()
+dev.record=true
+sim_dev.set_mark(mut dev,-1,0,-1)
+var states:List[List[MFile]]=[[]]
+var acked=0
+var extra=-1
+var done=0
+let mode=sim_dev.mix(seed,3)%3
+match cas_fs.format(mut dev){
+ok(fs0)=>{
+sim_dev.set_mark(mut dev,0,0,-1)
+var fs=fs0
+var live=true
+var i=0
+var redo=false
+let rot_at=sim_dev.mix(seed,5)%(ops.len()+1)
+while i<ops.len()and live{
+let op=ops[i]
+if(profile&P_ROT)!=0 and i==rot_at and not redo{
+let tgt=sim_dev.mix(seed,i+77)
+var lba=2+tgt%(NBLOCKS-2)
+var off=(tgt/64)%512
+if(tgt%3)!=0 and fs.root_blocks_len>0{
+// the root index: its first entry's name or digest
+lba=fs.root_block
+off=20+2+(tgt/64)%40
+}
+sim_dev.bit_rot(mut dev,lba,off)
+}
+redo=false
+let cand=apply_op(states[acked],op)
+states.push(cand)
+let cid=states.len()-1
+sim_dev.set_mark(mut dev,acked,cid,extra)
+var result=run_op(mut dev,mut fs,op,knob)
+var first_dead=result.is_err()and block_dev.err_kind(result.unwrap_err())==block_dev.K_DEAD
+var tries=0
+while result.is_err()and(profile&P_RETRY)!=0 and mode==1 and tries<3{
+let e=result.unwrap_err()
+if block_dev.err_kind(e)==block_dev.K_DEAD or block_dev.err_kind(e)==block_dev.K_FULL or block_dev.err_kind(e)==block_dev.K_ARG{
+break
+}
+result=run_op(mut dev,mut fs,op,knob)
+tries+=1
+}
+match result{
+ok(_)=>{
+acked=cid
+extra=-1
+sim_dev.set_mark(mut dev,acked,acked,-1)
+}
+err(e)=>{
+let kind=block_dev.err_kind(e)
+if kind==block_dev.K_OTHER{
+return err("an operation failed with an untyped error: {e}")
+}
+if kind==block_dev.K_FULL or kind==block_dev.K_ARG{
+// refused before any write: nothing changed
+sim_dev.set_mark(mut dev,acked,acked,extra)
+}else if kind==block_dev.K_IO and(profile&P_RETRY)!=0 and mode==2{
+// go on with the same handle, as a program that logs the error does: the failed commit may have persisted
+extra=cid
+sim_dev.set_mark(mut dev,acked,acked,extra)
+}else{
+// mount again (a `dead:` handle must be, after an error of the device it is the plain way on)
+if kind==block_dev.K_DEAD{
+redo=true
+}
+var cands:List[Int]=[acked]
+if not first_dead{
+cands.push(cid)
+}
+if extra>=0{
+cands.push(extra)
+}
+var mounted=false
+var t=0
+let dmg=dev.damaged
+while t<3 and not mounted{
+match remount(mut dev,states,cands,dmg,knob)?{
+some((nf,which))=>{
+fs=nf
+mounted=true
+acked=which
+extra=-1
+}
+none=>{
+t+=1
+}
+}
+}
+if not mounted{
+live=false
+}
+sim_dev.set_mark(mut dev,acked,acked,-1)
+}
+}
+}
+if not redo{
+done+=1
+i+=1
+}
+}
+}
+err(_)=>{}
+}
+// cut the power after every event
+var checked=0
+var si=0
+let n=dev.snaps.len()
+let cpcfg=cfg_of(seed,profile)
+while si<n{
+let s=dev.snaps[si]
+var j=0
+var count=imgs
+if imgs<0{
+count=sim_dev.exh_count(s.pending,-imgs)
+}
+while j<count{
+var img=s.durable
+if imgs>=0{
+img=sim_dev.crash_image(s.durable,s.pending,sim_dev.mix(seed,s.event*131+j+1000*si),cpcfg)
+}else{
+img=sim_dev.exh_image(s.durable,s.pending,-imgs,j)
+}
+let rf=(profile&P_EIO)!=0 and j==0 and imgs>=0
+match check_image(img,states,s.acked,s.attempt,s.extra,s.damaged,knob,rf,seed+si){
+ok(_)=>{}
+err(e)=>return err("seed {seed} profile {profile} mutant {knob}: {e} (after event {s.event} of {n}, image {j}; ops: {describe_ops(ops)})")
+}
+checked+=1
+j+=1
+}
+si+=1
+}
+ok(RunStat{snaps:n,images:checked,ops:done,acked:acked})
+}
+/// The smallest number of operations (of the same seed) that still violates a property: a shrunken workload.
+pub fn shrink(seed:Int,profile:Int,knob:Int,imgs:Int)->Int{
+var cap=1
+while cap<=MAX_OPS{
+if run_seed(seed,profile,knob,cap,imgs).is_err(){
+return cap
+}
+cap+=1
+}
+MAX_OPS+1
+}
+/// The first seed in `from..from+count` that violates a property under the mutant `knob` (-1: none). Tier 1 first, then tier 2.
+pub fn kill_mutant(knob:Int,from:Int,count:Int,imgs:Int)->Int{
+for profile in[TIER1,TIER2,P_EIO,P_NO_TEAR]{
+var s=from
+while s<from+count{
+if run_seed(s,profile,knob,MAX_OPS,imgs).is_err(){
+return s
+}
+s+=1
+}
+}
+-1
+}
+/// The mutants and what kills each (mutant, profile, seed, number of operations; found by `kill_mutant` and `shrink`).
+/// `crash_mutants_die` fails when one of them survives: a protocol change that makes a test pass for the wrong reason.
+fn kill_table()->List[(Int,Int,Int,Int)]{
+[(1,6,1,2),(2,6,1,1),(3,6,81,5),(4,30,1,5),(5,30,2,2),(6,6,1,1),(7,6,1,2),(8,6,14,7),(9,6,72,4),(10,6,1,2),(11,6,14,7)]
+}
+@sim(once)
+test"crash: the real protocol survives a power cut at every point of seeded workloads (tier 1: cache loss, reordering, torn and half-written sectors, EIO, retry and stale handles)"{
+var s=1
+var images=0
+while s<=3{
+let st=run_seed(s,TIER1,cas_fs.MUT_NONE,MAX_OPS,3).unwrap()
+images+=st.images
+s+=1
+}
+assert images>300
+}
+@sim(once)
+test"crash: tier 2 (flying writes, bit-rot) never returns wrong bytes and never mixes states"{
+var s=1
+while s<=2{
+run_seed(s,TIER2,cas_fs.MUT_NONE,MAX_OPS,3).unwrap()
+s+=1
+}
+}
+@sim(once)
+test"crash: exhaustive, every state of the last 3 pending writes at every point of a 2-operation workload"{
+var s=1
+var images=0
+while s<=3{
+let st=run_seed(s,0,cas_fs.MUT_NONE,2,-3).unwrap()
+images+=st.images
+s+=1
+}
+assert images>300
+// the exhaustive mode alone kills the mutant that skips the flush before the root
+assert run_seed(1,0,cas_fs.MUT_NO_FLUSH_BEFORE_ROOT,2,-3).is_err()
+}
+@sim(once)
+test"crash: every mutant of the protocol is killed (no flush before the root, blob after the root, torn superblock and bad index accepted, data hash unchecked, stale root, active slot overwritten, flush error ignored, handle usable after a failed commit, mount falls back on a failed read, mount without the closing flush)"{
+for row in kill_table(){
+let m=row.0
+let r=run_seed(row.2,row.1,m,row.3,2)
+if r.is_ok(){
+assert false,"mutant {m} survived (seed {row.2} profile {row.1})"
+}
+// the real code passes the same seed and workload
+assert run_seed(row.2,row.1,cas_fs.MUT_NONE,row.3,2).is_ok()
+}
+}
+@sim(once)
+test"R53-A bug 1: after a failed commit the handle was still usable and the next commit overwrote blocks of a generation the device may hold (seed 72, 4 operations)"{
+assert describe_ops(gen_ops(72,4))=="put d 513B; put d 1500B; put c 513B; put b 512B; "
+let e=run_seed(72,TIER1,cas_fs.MUT_NO_POISON,4,2).unwrap_err()
+assert e.contains("does not read back")
+assert run_seed(72,TIER1,cas_fs.MUT_NONE,4,2).is_ok()
+}
+@sim(once)
+test"R53-A bug 2: mount fell back to the older superblock when a READ failed, so a transient error lost the newest commit (seed 1, 2 operations)"{
+assert describe_ops(gen_ops(1,2))=="put a 512B; put d 1100B; "
+let e=run_seed(1,TIER1,cas_fs.MUT_FALLBACK_ON_IO,2,2).unwrap_err()
+assert e.contains("neither the acknowledged state")
+assert run_seed(1,TIER1,cas_fs.MUT_NONE,2,2).is_ok()
+}
+@sim(once)
+test"R53-A bug 3: after a failed flush a mount read the commit back from the device cache and took it for durable (seed 14, 7 operations; `mount_rw` ends with a flush)"{
+assert describe_ops(gen_ops(14,7))=="put d 100B; put c 1100B; del d; put c 512B; put d 1500B; put b 512B; put c 100B; "
+let e=run_seed(14,TIER1,cas_fs.MUT_MOUNT_NO_FLUSH,7,2).unwrap_err()
+assert e.contains("neither the acknowledged state")
+assert run_seed(14,TIER1,cas_fs.MUT_NONE,7,2).is_ok()
+}

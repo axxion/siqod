@@ -127,3 +127,5 @@ Boots a compiled UEFI `.efi` image inside WSL Ubuntu using `/usr/bin/qemu-system
 - Enforces `timeout` on every QEMU invocation.
 - Stages the FAT ESP (`\EFI\BOOT\BOOTX64.EFI`) and writable OVMF vars in `mktemp -d`.
 - **OVMF PXE/HTTP delay note:** When attaching `virtio-net-pci`, pass `-device virtio-net-pci,netdev=n0,disable-modern=on,romfile=` and `-boot menu=off` (and boot via `\EFI\BOOT\BOOTX64.EFI`) to bypass the ~150s+ OVMF PXE/HTTP timeout.
+
+- `crash_nightly.sh FROM COUNT [PROFILE...]`: nightly-sized crash-injection sweep of `cas_fs` over the simulated disk (host only, native; `SIQ`, `JOBS`, `IMGS` in the environment).
