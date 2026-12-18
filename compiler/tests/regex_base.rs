@@ -1,4 +1,4 @@
-//! The measurement and correctness base of the regex engine (`bench/regex`, item 9.796): the driver is built once, and Python 3 (where installed) runs
+//! The measurement and correctness base of the regex engine (`bench/regex`, item 9.799): the driver is built once, and Python 3 (where installed) runs
 //! the harness of the directory against it. What is checked here is the part that does not depend on the speed of the machine: the counts of the
 //! table of the benchmark on the 1 KB haystacks, the cross-check of `std.regex` against the reference matcher (a few thousand random cases by default,
 //! `SIQOD_REGEX_FUZZ=100000` for the full run), and the resource limits. Disagreements that are findings of `docs/regex-findings.md` are listed in

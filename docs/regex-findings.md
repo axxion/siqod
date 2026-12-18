@@ -1,6 +1,6 @@
 # std.regex: findings of the cross-check
 
-The base is in `bench/regex` (item 9.796): a reference backtracking matcher (`refmatch.py`), a seeded generator of patterns and texts, 73 hand-written tricky cases, and the resource tests. The reference was checked against Python's `re` on 79,000 random cases with no difference; that check leaves out the patterns with a loop over a body that can be empty (engines differ there) and an empty text with `\B` (Python never matches it), so those two are checked only against the documented rule. A run of `fuzz.py --cases 100000 --seed 1` printed:
+The base is in `bench/regex` (item 9.799): a reference backtracking matcher (`refmatch.py`), a seeded generator of patterns and texts, 73 hand-written tricky cases, and the resource tests. The reference was checked against Python's `re` on 79,000 random cases with no difference; that check leaves out the patterns with a loop over a body that can be empty (engines differ there) and an empty text with `\B` (Python never matches it), so those two are checked only against the documented rule. A run of `fuzz.py --cases 100000 --seed 1` printed:
 
 ```
 tricky cases: 73, disagreements with the engine: 2, with the reference: 0
@@ -35,7 +35,7 @@ A loop written with a count (`{m,n}`, `n` of 2 or more) whose body can match the
 
 ## F-004: `\w`, `\d`, `\s`, `\b` are ASCII only and nothing says so
 
-`\w+` on `café` matches `caf` (3 bytes), and `\b` sees a boundary between `é` and a following ASCII letter where Unicode word boundaries see none. The head of `std.regex` and `siq topic text` list the classes without saying they are ASCII, and there is no way to ask for the Unicode meaning (no `\p{L}`, no `(?u)`, no `(?i)`). Expected: a sentence in the head and the topic sheet, and an item for the Unicode classes (9.798). Not a code defect; found by the cases `word-mixed` and `boundary-words-mixed` of the benchmark and the tricky cases `\w is ASCII` and `\b between ASCII and accented`.
+`\w+` on `café` matches `caf` (3 bytes), and `\b` sees a boundary between `é` and a following ASCII letter where Unicode word boundaries see none. The head of `std.regex` and `siq topic text` list the classes without saying they are ASCII, and there is no way to ask for the Unicode meaning (no `\p{L}`, no `(?u)`, no `(?i)`). Expected: a sentence in the head and the topic sheet, and an item for the Unicode classes (9.801). Not a code defect; found by the cases `word-mixed` and `boundary-words-mixed` of the benchmark and the tricky cases `\w is ASCII` and `\b between ASCII and accented`.
 
 ## F-005: `[[:alpha:]]` is a class of seven characters and a literal `]`
 
@@ -43,7 +43,7 @@ POSIX classes are not supported and are not refused: `[[:alpha:]]` is read as th
 
 ## What is not a finding
 
-- Missing features, refused with a clear error as documented (`unsupported group syntax`, `unknown escape`): `(?i)` and the other flags (case-insensitive matching is only possible by writing the classes, `[sS][hH]...`; `case-insensitive-by-classes` of the benchmark measures that), `(?m)` (so `^` and `$` are never line anchors: `^b` on `a\nb` finds nothing), `(?s)`, `\p{L}` and other properties, `\A` and `\z`, look-ahead and look-behind, back-references, named groups, `\Q..\E`, `\x{1F600}`. No Unicode case folding (`é` against `É`, `k` against the Kelvin sign: no match). Open as 9.798; the five items above are 9.797.
+- Missing features, refused with a clear error as documented (`unsupported group syntax`, `unknown escape`): `(?i)` and the other flags (case-insensitive matching is only possible by writing the classes, `[sS][hH]...`; `case-insensitive-by-classes` of the benchmark measures that), `(?m)` (so `^` and `$` are never line anchors: `^b` on `a\nb` finds nothing), `(?s)`, `\p{L}` and other properties, `\A` and `\z`, look-ahead and look-behind, back-references, named groups, `\Q..\E`, `\x{1F600}`. No Unicode case folding (`é` against `É`, `k` against the Kelvin sign: no match). Open as 9.801; the five items above are 9.800.
 - A group that took no part and a group that matched the empty text both read `""` (documented); the API cannot tell them apart.
 - Invalid UTF-8 never reaches the engine: a `Str` is valid by construction, `Bytes.text()` is `none` for bytes that are not, and `fs.read_text` is an error for such a file (`limits.py` checks it).
 - Empty matches are as in Python 3.7 and later: `a*` on `baaac` matches empty at 0, `aaa` at 1, empty at 4 (adjacent to the previous match) and empty at 5.
@@ -71,4 +71,4 @@ The budget used by the test: a compile and a first match on a 4-byte text in at 
 | `replace` of every word | 2.1 | 112 |
 | `find_all` of words (about 200,000 matches) | 3.7 | 54 |
 
-A 50 MB haystack costs its own size in memory and about 1 MiB more, whichever pattern. A `Match` costs about 160 bytes with its text and its list of spans. These are the numbers a change to the engine's memory (9.793) or speed (9.799) is judged by.
+A 50 MB haystack costs its own size in memory and about 1 MiB more, whichever pattern. A `Match` costs about 160 bytes with its text and its list of spans. These are the numbers a change to the engine's memory (9.793) or speed (9.802) is judged by.
