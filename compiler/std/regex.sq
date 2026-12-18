@@ -1,9 +1,10 @@
-// Regular expressions matched without backtracking (a Pike VM: time linear in the text for a
-// given pattern). Syntax: literals, `.`, classes `[a-z_]` `[^0-9]` `[[:alpha:]]` (POSIX names: alpha digit alnum upper lower space blank punct word xdigit cntrl graph print ascii),
-// `\d \w \s \D \W \S`, anchors `^ $` (text start and end), `\b \B`, groups `(...)` and `(?:...)`, `|`, and the quantifiers
-// `* + ? {n} {n,} {n,m} {,m}`, lazy with a `?` after them; a quantifier right after a quantifier (`a*+`, `a**`, `a{2}{2}`) is an error. The first match wins as in Perl.
-// `\w \d \s \b` and the POSIX classes are ASCII. A loop whose body can match the empty text ends at the first iteration that did: the group then holds that empty iteration,
-// as in Perl and Python. In a Siqod string the brace of a count is written `\{` (`"a\{2,3}"`): `"a{2}"` would interpolate `2`.
+// Regular expressions matched without backtracking: time linear in the text for a given pattern (a lazy DFA on bytes for a long text, a Pike VM and a backtracking matcher
+// for the rest; `siq topic regex` has the syntax, the flags, the limits and the speed). Syntax: literals, `.`, classes `[a-z_]` `[^0-9]` `[[:alpha:]]`, `\d \w \s \D \W \S`,
+// `\p{L}` `\P{Lu}` `\p{Greek}`, anchors `^ $` (the ends of the text, or of each line after `(?m)`) `\A \z` `\b \B`, groups `(...)` `(?:...)` `(?P<name>...)` `(?<name>...)`,
+// flags `(?i) (?m) (?s) (?u)` `(?i:...)` `(?-i)`, `|`, and the quantifiers `* + ? {n} {n,} {n,m} {,m}`, lazy with a `?` after them (a quantifier right after a quantifier is an error).
+// The first match wins as in Perl. `\w \d \s \b` and the POSIX classes are ASCII until `(?u)`. A loop whose body can match the empty text ends at the first iteration that did once its least
+// count is made: the group then holds that empty iteration, as in Perl (Python goes on after an empty iteration that makes the least count itself). In a Siqod string the brace of a count is written `\{` (`"a\{2,3}"`): `"a{2}"` would interpolate `2`.
+use std.unicode
 /// A compiled pattern.
 pub struct Regex{
 priv ops:List[regex.Op]
@@ -27,6 +28,12 @@ priv limit:Int
 priv least:Int
 // The text every match begins with (the literal characters at the head of the pattern), or `""`: a search jumps to its next occurrence.
 priv lit:Str
+// The names of the groups (`(?P<name>..)`, `(?<name>..)`) and their numbers.
+priv names:List[(Str,Int)]
+// Whether the interpreter's matcher can run the program (it does not know the ops of `(?m)` and `(?u)\\b`).
+priv kern:Bool
+// Whether the lazy DFA can run the program (not with a Unicode `\\b`).
+priv dfa:Bool
 /// Capture groups, group 0 (the whole match) included.
 pub groups:Int
 }
@@ -38,8 +45,18 @@ pub end:Int
 pub text:Str
 priv spans:List[Int]
 priv src:Str
+priv names:List[(Str,Int)]
 }
 impl regex.Match{
+/// The text of the group called `name` (`(?P<name>..)` or `(?<name>..)`); `""` when there is none of that name or it took no part.
+pub fn named(self,name:Str)->Str{
+for(n,i)in self.names{
+if n==name{
+return self.group(i)
+}
+}
+return""
+}
 /// The text of group `i` (0 is the whole match); `""` when it took no part.
 pub fn group(self,i:Int)->Str{
 if i==0{
@@ -53,7 +70,7 @@ self.src.byte_slice(self.spans[2*i],self.spans[2*i+1])
 }
 /// Compiles `pattern`; the error says what is wrong and where.
 pub fn compile(pattern:Str)->Res[regex.Regex,Str]{
-var p=regex.Parser{s:pattern.chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0}
+var p=regex.Parser{s:pattern.chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0,fi:false,fm:false,fs:false,fu:false,names:[],anyc:-1}
 let tree=p.alt()?
 if p.pos<p.s.len(){
 return err("unmatched `)` at {p.pos} in `{pattern}`")
@@ -62,12 +79,19 @@ var ops:List[regex.Op]=[regex.Op.Save(0)]
 regex.emit(tree,mut ops)?
 ops.push(regex.Op.Save(1))
 ops.push(regex.Op.Done)
-regex.finish(ops,p.classes,p.groups)
+regex.finish(ops,p.classes,p.groups,p.names)
 }
 // The compiled form: the ops, and what the matchers derive from them once.
-fn finish(ops:List[regex.Op],classes:List[(Bool,List[(Int,Int)])],groups:Int)->Res[regex.Regex,Str]{
+fn finish(ops:List[regex.Op],classes0:List[(Bool,List[(Int,Int)])],groups:Int,names:List[(Str,Int)])->Res[regex.Regex,Str]{
+// A class of more than 16 ranges is sorted and made disjoint, so that `in_class` can search it.
+var classes:List[(Bool,List[(Int,Int)])]=[]
+for(negated,ranges)in classes0{
+classes.push((negated,if ranges.len()>16{regex.merged(false,ranges)}else{ranges}))
+}
 var code:List[Int]=List.with_capacity(3*ops.len())
 var simple=true
+var kern=true
+var dfa=true
 for op in ops{
 match op{
 One(x)=>{
@@ -138,6 +162,31 @@ code.push(12)
 code.push(x)
 code.push(y)
 }
+Enter=>{
+simple=false
+code.push(16)
+code.push(0)
+code.push(0)
+}
+LineStart=>{
+kern=false
+code.push(13)
+code.push(0)
+code.push(0)
+}
+LineEnd=>{
+kern=false
+code.push(14)
+code.push(0)
+code.push(0)
+}
+UBoundary(want)=>{
+kern=false
+dfa=false
+code.push(15)
+code.push(if want{1}else{0})
+code.push(0)
+}
 }
 }
 var ascii:List[Bool]=[]
@@ -159,7 +208,7 @@ ascii.push(hit!=negated)
 }
 let first=regex.first_bytes(ops,classes)
 let anch=ops.len()>1 and ops[1]==regex.Op.Begin
-ok(regex.Regex{ops:ops,classes:classes,groups:groups,code:code,ascii:ascii,first:first,simple:simple,anch:anch,kprog:regex.kernel_program(ops,classes,groups,first,anch),pool:Shared.new(none),limit:regex.DFA_LIMIT,least:-1,lit:regex.prefix(ops)})
+ok(regex.Regex{ops:ops,classes:classes,groups:groups,code:code,ascii:ascii,first:first,simple:simple,anch:anch,kprog:if kern{regex.kernel_program(ops,classes,groups,first,anch)}else{[]},pool:Shared.new(none),limit:regex.DFA_LIMIT,least:-1,lit:regex.prefix(ops),names:names,kern:kern,dfa:dfa})
 }
 // The numbers the matcher of the interpreter reads (`selfhost/src/hostregex.sq`): the header, the first-byte set as four words, four numbers to an op, the classes.
 fn kernel_program(ops:List[regex.Op],classes:List[(Bool,List[(Int,Int)])],groups:Int,first:List[Bool],anch:Bool)->List[Int]{
@@ -190,6 +239,10 @@ Finish=>(9,0,0,0)
 Boundary(want)=>(10,if want{1}else{0},0,0)
 Done=>(11,0,0,0)
 Skip(x,y)=>(12,x,y,0)
+Enter=>(16,0,0,0)
+LineStart=>(13,0,0,0)
+LineEnd=>(14,0,0,0)
+UBoundary(want)=>(15,if want{1}else{0},0,0)
 }
 p.push(k)
 p.push(x)
@@ -281,6 +334,7 @@ Skip(_,y)=>{
 todo.push(y)
 todo.push(pc+1)
 }
+Enter=>todo.push(pc+1)
 Save(_)=>todo.push(pc+1)
 _=>return[]
 }
@@ -364,7 +418,7 @@ pub fn find_iter(self,text:Str)->regex.Matches{
 let wide=self.dfa_wanted(text.byte_len())
 regex.Matches{re:self,text:text,at:0,d:if wide{self.take()}else{regex.dfa_off()},wide:wide}
 }
-/// `text` with every match replaced by `with`, where `$0`-`$9` stand for groups and `$$` for `$`.
+/// `text` with every match replaced by `with`, where `$0`-`$9` and `$\\{name}` (a named group; `""` for a name that is none) stand for groups and `$$` for `$`.
 pub fn replace(self,text:Str,with_text:Str)->Str{
 let n=text.byte_len()
 let wide=self.dfa_wanted(n)
@@ -385,6 +439,20 @@ var start=0
 while i<w{
 if with_text.byte_at(i)==36 and i+1<w{
 let next=with_text.byte_at(i+1)
+if next==123{
+let close=with_text.find_byte("}",i+2)
+if close>0{
+parts.push(with_text.byte_slice(start,i))
+let name=with_text.byte_slice(i+2,close)
+parts.push(match self.group_index(name){
+some(g)=>self.group_of(text,d,g)
+none=>""
+})
+i=close+1
+start=i
+continue
+}
+}
 if next==36 or(next>=48 and next<=57){
 parts.push(with_text.byte_slice(start,i))
 parts.push(if next==36{"$"}else{self.group_of(text,d,next-48)})
@@ -434,6 +502,23 @@ self.give(d)
 out.push(text.byte_slice(last,n))
 out
 }
+/// The names of the groups, in the order of their numbers.
+pub fn names(self)->List[Str]{
+var out:List[Str]=[]
+for(n,_i)in self.names{
+out.push(n)
+}
+out
+}
+/// The number of the group called `name` (`(?P<name>..)` or `(?<name>..)`).
+pub fn group_index(self,name:Str)->Opt[Int]{
+for(n,i)in self.names{
+if n==name{
+return some(i)
+}
+}
+none
+}
 /// A copy that keeps at most `bytes` of cache for its DFA (2 MiB at first, 1 MiB at least); when the cache fills up it is emptied, and a pattern that fills it again too fast is left to the slower matcher for good.
 pub fn with_cache_limit(self,bytes:Int)->regex.Regex{
 var r=self
@@ -459,11 +544,11 @@ text.byte_slice(d.spans[2*k],d.spans[2*k+1])
 }
 // The match in `d` as a `Match`.
 fn made(self,text:Str,d:regex.Dfa)->regex.Match{
-regex.Match{start:d.ms,end:d.me,text:text.byte_slice(d.ms,d.me),spans:if self.groups>1{d.spans}else{[]},src:text}
+regex.Match{start:d.ms,end:d.me,text:text.byte_slice(d.ms,d.me),spans:if self.groups>1{d.spans}else{[]},src:text,names:self.names}
 }
 // Whether a search of a text of `n` bytes is worth a DFA: the Pike VM and the matcher of the interpreter are fast enough on a short text, and a program with no loop is run by backtracking at 25 MB/s and more.
 fn dfa_wanted(self,n:Int)->Bool{
-if self.ops.len()>regex.DFA_MAX_OPS or n<(if self.least>=0{self.least}else if self.simple{16384}else{96})or fastk.sys_on(0)==1{
+if self.ops.len()>regex.DFA_MAX_OPS or n<(if self.least>=0{self.least}else if self.simple{16384}else{96})or not self.dfa or fastk.sys_on(0)==1{
 return false
 }
 true
@@ -526,7 +611,7 @@ none=>false
 }
 // The spans of the leftmost-first match that starts at byte `from` or later.
 fn run(self,text:Str,from:Int)->Opt[List[Int]]{
-if fastk.sys_on(0)==1{
+if self.kern and fastk.sys_on(0)==1{
 // The interpreter: the same VM as the code below, as the interpreter's own native code (9.694).
 let r=fastk.sys_text(1,self.kprog,text,from)
 if r.is_empty(){
@@ -550,7 +635,7 @@ var clist:List[(Int,List[Int])]=[]
 var found:Opt[List[Int]]=none
 var gen=1
 var pos=from
-var prev=if pos>0{text.byte_at(pos-1)}else{-1}
+var prev=regex.before(text,pos)
 let skip=self.first.len()>0
 loop{
 if skip and found.is_none()and clist.is_empty(){
@@ -562,7 +647,7 @@ break
 }
 pos+=1
 }
-prev=if pos>0{text.byte_at(pos-1)}else{-1}
+prev=regex.before(text,pos)
 }
 let(c,len)=regex.decode(text,pos)
 if found.is_none(){
@@ -710,6 +795,26 @@ pc+=1
 }else{
 ok=false
 }
+}else if k==13{
+if pos==0 or text.byte_at(pos-1)==10{
+pc+=1
+}else{
+ok=false
+}
+}else if k==14{
+if pos==n or text.byte_at(pos)==10{
+pc+=1
+}else{
+ok=false
+}
+}else if k==15{
+let prev=regex.before(text,pos)
+let cur=if pos<n{regex.decode(text,pos).0}else{-1}
+if(regex.is_uword(prev)!=regex.is_uword(cur))==(a==1){
+pc+=1
+}else{
+ok=false
+}
 }else if k==11{
 state=1
 }else{
@@ -786,6 +891,11 @@ todo.push((pc+1,caps,entered.filter(|t|t!=top)))
 todo.push((top,caps,entered))
 }
 }
+Enter=>{
+var inside=entered
+inside.push(pc)
+todo.push((pc+1,caps,inside))
+}
 Skip(head,end)=>{
 if entered.contains(head){
 todo.push((end,caps,entered.filter(|t|t!=head)))
@@ -813,12 +923,44 @@ if(regex.is_word(prev)!=regex.is_word(cur))==want{
 todo.push((pc+1,caps,entered))
 }
 }
+UBoundary(want)=>{
+if(regex.is_uword(prev)!=regex.is_uword(cur))==want{
+todo.push((pc+1,caps,entered))
+}
+}
+LineStart=>{
+if pos==0 or prev==10{
+todo.push((pc+1,caps,entered))
+}
+}
+LineEnd=>{
+if pos==n or cur==10{
+todo.push((pc+1,caps,entered))
+}
+}
 _=>list.push((pc,caps))
 }
 }
 }
 fn in_class(self,k:Int,c:Int)->Bool{
 let(negated,ranges)=self.classes[k]
+if ranges.len()>16{
+// A long class (a Unicode property) was made sorted and disjoint by `finish`.
+var lo=0
+var hi=ranges.len()
+while lo<hi{
+let mid=(lo+hi)/2
+let r=ranges[mid]
+if c<r.0{
+hi=mid
+}else if c>r.1{
+lo=mid+1
+}else{
+return not negated
+}
+}
+return negated
+}
 for(lo,hi)in ranges{
 if c>=lo and c<=hi{
 return not negated
@@ -947,6 +1089,9 @@ anchor:Int
 failed:Bool
 // Whether the matcher the DFA competes with is the fast one (see `miss`).
 fast:Bool
+// Whether `(?m)` anchors are in the program, and for each class whether it is the line feed.
+needn:Bool
+isnl:List[Bool]
 }
 // The code points of a class as sorted, disjoint ranges (the negation applied) up to U+10FFFF.
 fn merged(negated:Bool,ranges:List[(Int,Int)])->List[(Int,Int)]{
@@ -1101,6 +1246,7 @@ let n=ops.len()
 var bl=regex.Bld{kind:[0]*n,a:[0]*n,b:[0]*n,g:[0]*n,tr:[],memo:Map.new()}
 var needs=false
 var needw=false
+var needn=false
 for pc in 0..n{
 match ops[pc]{
 One(c)=>bl.leaf(pc,[(c,c)],pc+1)
@@ -1145,6 +1291,17 @@ bl.kind[pc]=12
 bl.a[pc]=x
 bl.b[pc]=y
 }
+Enter=>bl.kind[pc]=16
+LineStart=>{
+bl.kind[pc]=13
+needs=true
+needn=true
+}
+LineEnd=>{
+bl.kind[pc]=14
+needn=true
+}
+UBoundary(_)=>bl.kind[pc]=0
 }
 }
 var guard=-1
@@ -1168,10 +1325,15 @@ cut[x]=true
 }
 cut[128]=true
 cut[192]=true
+if needn{
+cut[10]=true
+cut[11]=true
+}
 var cls:List[Int]=[0]*256
 var rep:List[Int]=[]
 var isw:List[Bool]=[]
 var cont:List[Bool]=[]
+var isnl:List[Bool]=[]
 var c=-1
 for x in 0..256{
 if x==0 or cut[x]{
@@ -1179,12 +1341,13 @@ c+=1
 rep.push(x)
 isw.push(regex.is_word(x))
 cont.push(x>=128 and x<192)
+isnl.push(x==10)
 }
 cls[x]=c
 }
 let nc=c+1
 let nn=bl.kind.len()
-var au=regex.Auto{rev:false,kind:bl.kind,a:bl.a,b:bl.b,g:bl.g,tr:bl.tr,eoff:[],ekind:[],ea:[],eb:[],eto:[],guard:guard,done:n-1,cls:cls,rep:rep,isw:isw,cont:cont,nc:nc,stride:nc+1,needs:needs,needw:needw,trans:[],kern:[],fl:[],ids:Map.new(),starts:[-1,-1,-1,-1],used:0,budget:budget,mark:[0]*(2*nn),kmark:[0]*nn,gen:0,bytes:0,anchor:0,failed:false,fast:fast}
+var au=regex.Auto{rev:false,kind:bl.kind,a:bl.a,b:bl.b,g:bl.g,tr:bl.tr,eoff:[],ekind:[],ea:[],eb:[],eto:[],guard:guard,done:n-1,cls:cls,rep:rep,isw:isw,cont:cont,nc:nc,stride:nc+1,needs:needs,needw:needw,trans:[],kern:[],fl:[],ids:Map.new(),starts:[-1]*16,used:0,budget:budget,mark:[0]*(2*nn),kmark:[0]*nn,gen:0,bytes:0,anchor:0,failed:false,fast:fast,needn:needn,isnl:isnl}
 au.reset()
 au
 }
@@ -1210,7 +1373,7 @@ regex.redge(mut edges,f.a[u],0,0,0,u)
 if k==3 or k==4 or k==12{
 regex.redge(mut edges,f.b[u],0,0,0,u)
 }
-if k==5 or k==7 or k==12{
+if k==5 or k==7 or k==12 or k==16{
 regex.redge(mut edges,u+1,0,0,0,u)
 }
 if k==8{
@@ -1221,6 +1384,12 @@ regex.redge(mut edges,u+1,1,0,0,u)
 }
 if k==10{
 regex.redge(mut edges,u+1,if f.a[u]==1{3}else{4},0,0,u)
+}
+if k==13{
+regex.redge(mut edges,u+1,6,0,0,u)
+}
+if k==14{
+regex.redge(mut edges,u+1,7,0,0,u)
 }
 if k==20{
 for j in 0..f.b[u]{
@@ -1248,11 +1417,11 @@ eoff.push(ekind.len())
 }
 var has_finish=false
 for u in 0..nn{
-if f.kind[u]==9{
+if f.kind[u]==9 or f.kind[u]==14{
 has_finish=true
 }
 }
-var au=regex.Auto{rev:true,kind:[],a:[],b:[],g:[],tr:[],eoff:eoff,ekind:ekind,ea:ea,eb:eb,eto:eto,guard:-1,done:f.done,cls:f.cls,rep:f.rep,isw:f.isw,cont:f.cont,nc:f.nc,stride:f.stride,needs:has_finish,needw:f.needw,trans:[],kern:[],fl:[],ids:Map.new(),starts:[-1,-1,-1,-1],used:0,budget:budget,mark:[0]*nn,kmark:[0]*nn,gen:0,bytes:0,anchor:0,failed:false,fast:f.fast}
+var au=regex.Auto{rev:true,kind:[],a:[],b:[],g:[],tr:[],eoff:eoff,ekind:ekind,ea:ea,eb:eb,eto:eto,guard:-1,done:f.done,cls:f.cls,rep:f.rep,isw:f.isw,cont:f.cont,nc:f.nc,stride:f.stride,needs:has_finish,needw:f.needw,trans:[],kern:[],fl:[],ids:Map.new(),starts:[-1]*16,used:0,budget:budget,mark:[0]*nn,kmark:[0]*nn,gen:0,bytes:0,anchor:0,failed:false,fast:f.fast,needn:f.needn,isnl:f.isnl}
 au.reset()
 au
 }
@@ -1263,7 +1432,7 @@ self.trans=[-2]*self.stride
 self.kern=[[]]
 self.fl=[0]
 self.ids=Map.new()
-self.starts=[-1,-1,-1,-1]
+self.starts=[-1]*16
 self.used=self.stride*8+128
 }
 // The row of the state of these threads and flags, made when there is none.
@@ -1289,7 +1458,7 @@ id*self.stride
 }
 // The row of the state a scan begins in: flags 2 for the beginning of the text, 1 for a word byte before.
 fn start(mut self,flags:Int,first:Int)->Int{
-let f=(if self.needs{flags&2}else{0})|(if self.needw{flags&1}else{0})
+let f=(if self.needs{flags&2}else{0})|(if self.needw{flags&1}else{0})|(if self.needn{flags&8}else{0})
 if self.starts[f]>=0{
 return self.starts[f]
 }
@@ -1299,12 +1468,13 @@ row
 }
 // The threads of `kernel` followed through the steps that take no byte, as `Regex.add` follows them: the nodes that take a byte, in the order of their priority, and whether a `Done`
 // came first (the threads after it are dropped). `st` is the beginning of the scan, `pw` a word byte before, `sym` the class of the next byte (`nc` for the end of the text).
-fn close_f(mut self,kernel:List[Int],st:Bool,pw:Bool,sym:Int)->(List[Int],Bool){
+fn close_f(mut self,kernel:List[Int],st:Bool,pw:Bool,pn:Bool,sym:Int)->(List[Int],Bool){
 self.gen+=1
 let gen=self.gen
 let atend=sym==self.nc
 let nw=if atend{false}else{self.isw[sym]}
 let ahead_cont=if atend{false}else{self.cont[sym]}
+let nl=if atend{false}else{self.isnl[sym]}
 var leaves:List[Int]=[]
 for k0 in kernel{
 var todo:List[(Int,List[Int])]=[(k0,[])]
@@ -1338,6 +1508,10 @@ todo.push((pc+1,entered.filter(|t|t!=top)))
 }else{
 todo.push((top,entered))
 }
+}else if k==16{
+var inside=entered
+inside.push(pc)
+todo.push((pc+1,inside))
 }else if k==12{
 let head=self.a[pc]
 if entered.contains(head){
@@ -1359,6 +1533,14 @@ todo.push((pc+1,entered))
 if(pw!=nw)==(self.a[pc]==1){
 todo.push((pc+1,entered))
 }
+}else if k==13{
+if st or pn{
+todo.push((pc+1,entered))
+}
+}else if k==14{
+if atend or nl{
+todo.push((pc+1,entered))
+}
 }else if k==21{
 if atend or not ahead_cont{
 todo.push((0,entered))
@@ -1373,11 +1555,12 @@ leaves.push(pc)
 (leaves,false)
 }
 // The nodes of the reversed program reached from `kernel` without taking a byte (the order does not matter here), those that take one, and whether the node 0, the beginning of the pattern, is among them.
-fn close_r(mut self,kernel:List[Int],st:Bool,pw:Bool,sym:Int)->(List[Int],Bool){
+fn close_r(mut self,kernel:List[Int],st:Bool,pw:Bool,pn:Bool,sym:Int)->(List[Int],Bool){
 self.gen+=1
 let gen=self.gen
 let atend=sym==self.nc
 let nw=if atend{false}else{self.isw[sym]}
+let nl=if atend{false}else{self.isnl[sym]}
 var leaves:List[Int]=[]
 var found=false
 var todo:List[Int]=[]
@@ -1414,6 +1597,14 @@ todo.push(self.eto[e])
 if pw==nw{
 todo.push(self.eto[e])
 }
+}else if k==6{
+if atend or nl{
+todo.push(self.eto[e])
+}
+}else if k==7{
+if st or pn{
+todo.push(self.eto[e])
+}
 }else{
 takes=true
 }
@@ -1428,7 +1619,8 @@ leaves.push(w)
 fn step(mut self,kernel:List[Int],flags:Int,sym:Int)->(List[Int],Bool){
 let st=(flags&2)!=0
 let pw=(flags&1)!=0
-let(leaves,m)=if self.rev{self.close_r(kernel,st,pw,sym)}else{self.close_f(kernel,st,pw,sym)}
+let pn=(flags&8)!=0
+let(leaves,m)=if self.rev{self.close_r(kernel,st,pw,pn,sym)}else{self.close_f(kernel,st,pw,pn,sym)}
 var nk:List[Int]=[]
 if sym==self.nc{
 return(nk,m)
@@ -1482,6 +1674,9 @@ var nf=0
 if self.needw and self.isw[sym]{
 nf=1
 }
+if self.needn and self.isnl[sym]{
+nf=nf|8
+}
 // A match was seen (bit 4): no thread starts later than it.
 if self.guard>=0 and(m or(flags&4)!=0){
 nf=nf|4
@@ -1515,7 +1710,7 @@ v
 // The end of the leftmost-first match that begins at `from` or later, -1 for none, -2 when the DFA gave up. `any`: the first end seen is the answer (`matches`).
 fn scan_f(mut self,text:Str,from:Int,any:Bool)->Int{
 let n=text.byte_len()
-let flags=(if from==0{2}else{0})|(if from>0 and regex.is_word(text.byte_at(from-1)){1}else{0})
+let flags=(if from==0{2}else{0})|(if from>0 and regex.is_word(text.byte_at(from-1)){1}else{0})|(if from>0 and text.byte_at(from-1)==10{8}else{0})
 var s=self.start(flags,0)
 var i=from
 var last=-1
@@ -1566,7 +1761,7 @@ last
 // The start of the leftmost match that ends at `e` and begins at `from` or later (the reversed program, read from `e` back), -1 if there is none, -2 when the DFA gave up.
 fn scan_r(mut self,text:Str,from:Int,e:Int)->Int{
 let n=text.byte_len()
-let flags=(if e==n{2}else{0})|(if e<n and regex.is_word(text.byte_at(e)){1}else{0})
+let flags=(if e==n{2}else{0})|(if e<n and regex.is_word(text.byte_at(e)){1}else{0})|(if e<n and text.byte_at(e)==10{8}else{0})
 let done=self.done
 var s=self.start(flags,done)
 var j=e
@@ -1610,7 +1805,7 @@ best
 }
 }
 fn auto_none()->regex.Auto{
-regex.Auto{rev:false,kind:[],a:[],b:[],g:[],tr:[],eoff:[],ekind:[],ea:[],eb:[],eto:[],guard:-1,done:0,cls:[],rep:[],isw:[],cont:[],nc:0,stride:1,needs:false,needw:false,trans:[],kern:[],fl:[],ids:Map.new(),starts:[],used:0,budget:0,mark:[],kmark:[],gen:0,bytes:0,anchor:0,failed:false,fast:false}
+regex.Auto{rev:false,kind:[],a:[],b:[],g:[],tr:[],eoff:[],ekind:[],ea:[],eb:[],eto:[],guard:-1,done:0,cls:[],rep:[],isw:[],cont:[],nc:0,stride:1,needs:false,needw:false,trans:[],kern:[],fl:[],ids:Map.new(),starts:[],used:0,budget:0,mark:[],kmark:[],gen:0,bytes:0,anchor:0,failed:false,fast:false,needn:false,isnl:[]}
 }
 @derive(Eq)
 enum Op{
@@ -1630,6 +1825,14 @@ Boundary(Bool)
 Done
 /// The end of an optional copy of a body that can be empty, in a counted loop (`(a|){,3}`): when the copy matched the empty text (the loop at the given head is still entered), the loop is over and goes to the given op, as in Perl and Python; else the next copy.
 Skip(Int,Int)
+/// The beginning of the last copy of a counted loop that must be made (see `Skip`): marks the copy as entered.
+Enter
+/// `^` with `(?m)`: the start of the text or after a line feed.
+LineStart
+/// `$` with `(?m)`: the end of the text or before a line feed.
+LineEnd
+/// `\\b` or `\\B` with `(?u)`: the edge of a word in the Unicode sense.
+UBoundary(Bool)
 }
 enum Node{
 Lit(Int)
@@ -1644,6 +1847,9 @@ Group(List[regex.Node],Int)
 AtStart
 AtEnd
 AtWord(Bool)
+LineStart
+LineEnd
+UWord(Bool)
 }
 // The code point at byte `pos` and its length in bytes; (-1, 0) at the end.
 fn decode(t:Str,pos:Int)->(Int,Int){
@@ -1665,6 +1871,29 @@ code=code*64+(t.byte_at(pos+k)&63)
 }
 fn width(t:Str,pos:Int)->Int{
 regex.decode(t,pos).1.max(1)
+}
+// The character that ends at byte `pos`, -1 at the start.
+fn before(t:Str,pos:Int)->Int{
+if pos<=0{
+return-1
+}
+var i=pos-1
+while i>0 and(t.byte_at(i)&192)==128{
+i-=1
+}
+regex.decode(t,i).0
+}
+// Whether the character is a word character in the Unicode sense (`(?u)`): a letter, a mark, a decimal digit, a letter number or a connector such as `_`.
+fn is_uword(c:Int)->Bool{
+if c<0{
+return false
+}
+if c<128{
+return regex.is_word(c)
+}
+let cat=unicode.category(Char.from_code(c))
+let k=cat.byte_slice(0,1)
+k=="L"or k=="M"or cat=="Nd"or cat=="Nl"or cat=="Pc"
 }
 fn is_word(c:Int)->Bool{
 (c>=48 and c<=57)or(c>=65 and c<=90)or(c>=97 and c<=122)or c==95
@@ -1700,6 +1929,9 @@ Group(x,_)=>regex.nullable(x[0])
 AtStart=>true
 AtEnd=>true
 AtWord(_)=>true
+LineStart=>true
+LineEnd=>true
+UWord(_)=>true
 }
 }
 fn emit(node:regex.Node,mut ops:List[regex.Op])->Res[(),Str]{
@@ -1731,8 +1963,20 @@ ops[j]=regex.Op.Jump(ops.len())
 }
 }
 Rep(x,least,most,greedy)=>{
-for _k in 0..least{
+// The copy that makes the least count, when it matched the empty text, ends the loop (the optional copies and the loop that follow are skipped): it begins with an `Enter` and ends with a `Skip` to the end of the whole.
+let last_empty=least>=1 and(most<0 or most>least)and regex.nullable(x[0])
+var enter=-1
+var skip=-1
+for k in 0..least{
+if last_empty and k==least-1{
+enter=ops.len()
+ops.push(regex.Op.Enter)
+}
 regex.emit(x[0],mut ops)?
+if last_empty and k==least-1{
+skip=ops.len()
+ops.push(regex.Op.Skip(enter,0))
+}
 }
 if most<0{
 let top=ops.len()
@@ -1764,6 +2008,9 @@ ops[at]=if greedy{regex.Op.Split(at+1,ops.len())}else{regex.Op.Split(ops.len(),a
 }
 }
 }
+if skip>=0{
+ops[skip]=regex.Op.Skip(enter,ops.len())
+}
 }
 Group(x,k)=>{
 if k>=0{
@@ -1777,6 +2024,9 @@ ops.push(regex.Op.Save(2*k+1))
 AtStart=>ops.push(regex.Op.Begin)
 AtEnd=>ops.push(regex.Op.Finish)
 AtWord(b)=>ops.push(regex.Op.Boundary(b))
+LineStart=>ops.push(regex.Op.LineStart)
+LineEnd=>ops.push(regex.Op.LineEnd)
+UWord(b)=>ops.push(regex.Op.UBoundary(b))
 }
 ok(())
 }
@@ -1789,6 +2039,14 @@ classes:List[(Bool,List[(Int,Int)])]
 h:Int
 // The groups open at this point, checked on the way in (so that a pattern of a million `(` ends before the recursion does).
 d:Int
+// The flags in force: `(?i)` case, `(?m)` lines, `(?s)` dot takes a line feed, `(?u)` Unicode classes and word edges.
+fi:Bool
+fm:Bool
+fs:Bool
+fu:Bool
+// The names of groups with their numbers, and the class that holds every character (made when `(?s)` needs it).
+names:List[(Str,Int)]
+anyc:Int
 }
 impl regex.Parser{
 fn peek(self)->Int{
@@ -1906,12 +2164,127 @@ let c=self.peek()
 self.pos+=1
 self.h=0
 if c==40{
+return self.group()
+}
+if c==91{
+return self.class()
+}
+if c==46{
+if self.fs{
+return ok(regex.Node.Cls(self.any_class()))
+}
+return ok(regex.Node.Dot)
+}
+if c==94{
+return ok(if self.fm{regex.Node.LineStart}else{regex.Node.AtStart})
+}
+if c==36{
+return ok(if self.fm{regex.Node.LineEnd}else{regex.Node.AtEnd})
+}
+if c==42 or c==43 or c==63{
+self.pos-=1
+return err(self.fail("nothing to repeat"))
+}
+if c==92{
+let e=self.peek()
+self.pos+=1
+if e==98 or e==66{
+return ok(if self.fu{regex.Node.UWord(e==98)}else{regex.Node.AtWord(e==98)})
+}
+if e==65{
+return ok(regex.Node.AtStart)
+}
+if e==122{
+return ok(regex.Node.AtEnd)
+}
+if e==112 or e==80{
+let ranges=self.property()?
+self.classes.push((e==80,ranges))
+return ok(regex.Node.Cls(self.classes.len()-1))
+}
+match self.named(e){
+some(k)=>return ok(regex.Node.Cls(k))
+none=>{}
+}
+let lit=self.escaped(e)?
+return ok(self.lit(lit))
+}
+ok(self.lit(c))
+}
+// The class that holds every character, made once.
+fn any_class(mut self)->Int{
+if self.anyc<0{
+self.classes.push((true,[]))
+self.anyc=self.classes.len()-1
+}
+self.anyc
+}
+// A literal character: with `(?i)` the class of its cases.
+fn lit(mut self,c:Int)->regex.Node{
+if not self.fi{
+return regex.Node.Lit(c)
+}
+let vs=regex.cases(c)
+if vs.len()==1{
+return regex.Node.Lit(c)
+}
+var rs:List[(Int,Int)]=[]
+for v in vs{
+rs.push((v,v))
+}
+self.classes.push((false,rs))
+regex.Node.Cls(self.classes.len()-1)
+}
+// A group: `(` has been read. Flags set inside a group end with it.
+fn group(mut self)->Res[regex.Node,Str]{
 var k=-1
+let saved=[self.fi,self.fm,self.fs,self.fu]
 if self.peek()==63{
-if self.pos+1<self.s.len()and self.s[self.pos+1]==58{
+let n1=if self.pos+1<self.s.len(){self.s[self.pos+1]}else{-1}
+let n2=if self.pos+2<self.s.len(){self.s[self.pos+2]}else{-1}
+if n1==58{
 self.pos+=2
+}else if n1==80 and n2==60{
+self.pos+=3
+k=self.group_name()?
+}else if n1==60 and n2!=61 and n2!=33{
+self.pos+=2
+k=self.group_name()?
+}else if n1==60{
+return err(self.fail("look-behind is not supported"))
+}else if n1==61 or n1==33{
+return err(self.fail("look-ahead is not supported"))
 }else{
-return err(self.fail("unsupported group syntax"))
+self.pos+=1
+var on=true
+var seen=false
+loop{
+let f=self.peek()
+self.pos+=1
+if f==45 and on{
+on=false
+}else if f==105{
+self.fi=on
+seen=true
+}else if f==109{
+self.fm=on
+seen=true
+}else if f==115{
+self.fs=on
+seen=true
+}else if f==117{
+self.fu=on
+seen=true
+}else if f==41 and seen{
+// `(?i)`: the flags hold to the end of the group this is in.
+return ok(regex.Node.Seq([]))
+}else if f==58 and seen{
+break
+}else{
+self.pos-=1
+return err(self.fail("unsupported group syntax (the flags are i, m, s and u: `(?i)`, `(?s:..)`, `(?-i)`; named groups are `(?P<name>..)` and `(?<name>..)`)"))
+}
+}
 }
 }else{
 k=self.groups
@@ -1927,50 +2300,101 @@ if self.peek()!=41{
 return err(self.fail("missing `)`"))
 }
 self.pos+=1
+self.fi=saved[0]
+self.fm=saved[1]
+self.fs=saved[2]
+self.fu=saved[3]
 self.h+=3
 if self.h>regex.MAX_HEIGHT{
 return err(self.fail("the pattern is nested too deeply"))
 }
-return ok(regex.Node.Group([inner],k))
+ok(regex.Node.Group([inner],k))
 }
-if c==91{
-return self.class()
-}
-if c==46{
-return ok(regex.Node.Dot)
-}
-if c==94{
-return ok(regex.Node.AtStart)
-}
-if c==36{
-return ok(regex.Node.AtEnd)
-}
-if c==42 or c==43 or c==63{
-self.pos-=1
-return err(self.fail("nothing to repeat"))
-}
-if c==92{
-let e=self.peek()
+// The name of a group after `(?P<` or `(?<`, up to `>`: the number of the group made for it.
+fn group_name(mut self)->Res[Int,Str]{
+var name=""
+loop{
+let c=self.peek()
 self.pos+=1
-if e==98 or e==66{
-return ok(regex.Node.AtWord(e==98))
+if c==62 and name.byte_len()>0{
+break
 }
-match self.named(e){
-some(k)=>return ok(regex.Node.Cls(k))
-none=>{}
+let word=(c>=97 and c<=122)or(c>=65 and c<=90)or c==95 or(c>=48 and c<=57 and name.byte_len()>0)
+if not word{
+self.pos-=1
+return err(self.fail("a group name is letters, digits and `_` (not a digit first) and ends with `>`"))
 }
-return ok(regex.Node.Lit(self.escaped(e)?))
+name=name+Char.from_code(c).to_str()
 }
-ok(regex.Node.Lit(c))
+for(n,_i)in self.names{
+if n==name{
+return err(self.fail("the group name `{name}` is used twice"))
+}
+}
+let k=self.groups
+self.groups+=1
+self.names.push((name,k))
+ok(k)
+}
+// The ranges of `\p{..}` (the `p` is read): a one or two letter category (`L`, `Lu`, `Nd`) or the name of a script (`Greek`, `Han`), with an optional `Script=` or `gc=`.
+fn property(mut self)->Res[List[(Int,Int)],Str]{
+var name=""
+if self.peek()==123{
+self.pos+=1
+loop{
+let c=self.peek()
+self.pos+=1
+if c<0{
+return err(self.fail("`\\p\{` is not closed"))
+}
+if c==125{
+break
+}
+name=name+Char.from_code(c).to_str()
+}
+}else{
+let c=self.peek()
+self.pos+=1
+if c<0{
+return err(self.fail("`\\p` needs a property"))
+}
+name=Char.from_code(c).to_str()
+}
+var key=name
+var script=false
+for pre in["Script=","script=","sc=","Script_Extensions=","scx="]{
+if name.starts_with(pre){
+key=name.byte_slice(pre.byte_len(),name.byte_len())
+script=true
+}
+}
+for pre in["General_Category=","gc="]{
+if name.starts_with(pre){
+key=name.byte_slice(pre.byte_len(),name.byte_len())
+}
+}
+let found=if key.byte_len()<=2 and not script{unicode.category_ranges(key)}else{unicode.script_ranges(key)}
+if found.is_empty(){
+return err(self.fail("unknown Unicode property `{name}` (a category such as `L`, `Lu`, `Nd`, or a script such as `Greek`, `Han`, `Latin`)"))
+}
+ok(found)
 }
 // The class of `\d \w \s \D \W \S`, added to the table.
 fn named(mut self,e:Int)->Opt[Int]{
-let ranges=regex.ranges_of(e)
+let ranges=self.class_ranges(e)
 if ranges.is_empty(){
 return none
 }
 self.classes.push((e<97,ranges))
 some(self.classes.len()-1)
+}
+// The ranges of `\d \w \s` (ASCII, or Unicode after `(?u)`).
+fn class_ranges(self,e:Int)->List[(Int,Int)]{
+if self.fu{
+regex.uranges_of(e)
+}else{
+regex.ranges_of(e)
+}
 }
 fn escaped(mut self,e:Int)->Res[Int,Str]{
 if e<0{
@@ -2056,7 +2480,20 @@ var lo=c
 if c==92{
 let e=self.peek()
 self.pos+=1
-let named=regex.ranges_of(e)
+if e==112 or e==80{
+let found=self.property()?
+if e==80{
+for r in regex.merged(true,found){
+ranges.push(r)
+}
+}else{
+for r in found{
+ranges.push(r)
+}
+}
+continue
+}
+let named=self.class_ranges(e)
 if not named.is_empty(){
 if e<97{
 return err(self.fail("`\\D`, `\\W` and `\\S` are not supported inside `[]`"))
@@ -2084,9 +2521,90 @@ return err(self.fail("a range out of order"))
 }
 ranges.push((lo,hi))
 }
+if self.fi{
+ranges=regex.close_case(ranges)
+}
 self.classes.push((negated,ranges))
 ok(regex.Node.Cls(self.classes.len()-1))
 }
+}
+// The characters that are the same letter as `c` in another case (`c` first): the simple upper and lower case mappings of the character and of its case folding, and the Kelvin sign and the long s for `k` and `s`.
+fn cases(c:Int)->List[Int]{
+var out:List[Int]=[c]
+if c>=65 and c<=90{
+out.push(c+32)
+}else if c>=97 and c<=122{
+out.push(c-32)
+}else if c>=128{
+let ch=Char.from_code(c)
+let fo=unicode.fold_char(ch)
+for v in[unicode.lower_char(ch),unicode.upper_char(ch),fo,unicode.upper_char(fo),unicode.lower_char(fo)]{
+if not out.contains(v.code()){
+out.push(v.code())
+}
+}
+}
+if c==75 or c==107{
+out.push(8490)
+}
+if c==83 or c==115{
+out.push(383)
+}
+if c==8490{
+out.push(75)
+out.push(107)
+}
+if c==383{
+out.push(83)
+out.push(115)
+}
+out
+}
+// The ranges with the other cases of their letters added; a range of more than 2,000 characters is closed over the ASCII letters only.
+fn close_case(ranges:List[(Int,Int)])->List[(Int,Int)]{
+var out=ranges
+for(lo,hi)in ranges{
+if hi-lo<=2000{
+for c in lo..hi+1{
+for v in regex.cases(c){
+if v!=c{
+out.push((v,v))
+}
+}
+}
+}else{
+let a=lo.max(65)
+let b=hi.min(90)
+if a<=b{
+out.push((a+32,b+32))
+}
+let a2=lo.max(97)
+let b2=hi.min(122)
+if a2<=b2{
+out.push((a2-32,b2-32))
+}
+}
+}
+out
+}
+// The ranges of `\d`, `\w`, `\s` in the Unicode sense (and of their upper-case negations): decimal digits; letters, marks, decimal digits, letter numbers and connectors; White_Space.
+fn uranges_of(e:Int)->List[(Int,Int)]{
+if e==100 or e==68{
+return unicode.category_ranges("Nd")
+}
+if e==119 or e==87{
+var all:List[(Int,Int)]=[]
+for k in["L","M","Nd","Nl","Pc"]{
+for r in unicode.category_ranges(k){
+all.push(r)
+}
+}
+return regex.merged(false,all)
+}
+if e==115 or e==83{
+return[(9,13),(32,32),(133,133),(160,160),(5760,5760),(8192,8202),(8232,8233),(8239,8239),(8287,8287),(12288,12288)]
+}
+[]
 }
 // The ranges (ASCII) of a POSIX class name, empty for a name that is none.
 fn posix(name:Str)->List[(Int,Int)]{
@@ -2149,11 +2667,11 @@ return[(9,13),(32,32)]
 }
 // Tests of the private parser (`siq test std.regex`).
 test"counts after an atom"{
-var p=regex.Parser{s:"\{2,5}".chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0}
+var p=regex.Parser{s:"\{2,5}".chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0,fi:false,fm:false,fs:false,fu:false,names:[],anyc:-1}
 assert p.counts()==some((2,5))
-var q=regex.Parser{s:"\{,3}x".chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0}
+var q=regex.Parser{s:"\{,3}x".chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0,fi:false,fm:false,fs:false,fu:false,names:[],anyc:-1}
 assert q.counts()==some((0,3))and q.pos==4
-var r=regex.Parser{s:"\{x}".chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0}
+var r=regex.Parser{s:"\{x}".chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0,fi:false,fm:false,fs:false,fu:false,names:[],anyc:-1}
 assert r.counts()==none and r.pos==0
 }
 test"the groups of a pattern"{
@@ -2180,4 +2698,48 @@ assert regex.compile("[[:a]").unwrap().matches("a")
 test"the last iteration of a counted loop over an empty body is empty"{
 let re=regex.compile("(|.)\{,2}$").unwrap()
 assert re.find("b").unwrap().group(1)==""
+}
+test"flags"{
+assert regex.compile("(?i)abc").unwrap().find("xABc").unwrap().start==1
+assert regex.compile("(?i)\u{e9}").unwrap().matches("\u{c9}")
+assert regex.compile("(?i)k").unwrap().matches("\u{212a}")
+assert regex.compile("(?i:a)b").unwrap().matches("Ab")
+assert not regex.compile("(?i:a)b").unwrap().matches("AB")
+assert regex.compile("(a(?i)b)c").unwrap().find("aBc").unwrap().group(1)=="aB"
+assert not regex.compile("(a(?i)b)c").unwrap().matches("aBC")
+assert regex.compile("(?m)^b$").unwrap().find("a\nb\nc").unwrap().start==2
+assert not regex.compile("^b").unwrap().matches("a\nb")
+assert regex.compile("(?s)a.b").unwrap().matches("a\nb")
+assert not regex.compile("a.b").unwrap().matches("a\nb")
+assert regex.compile("\\Aa\\z").unwrap().matches("a")
+assert not regex.compile("(?m)\\Ab").unwrap().matches("a\nb")
+assert regex.compile("(?x)a").is_err()
+assert regex.compile("(?)a").is_err()
+assert regex.compile("a(?=b)").is_err()
+assert regex.compile("(?<=a)b").is_err()
+}
+test"named groups"{
+let re=regex.compile("(?P<y>\\d\{4})-(?<m>\\d\{2})").unwrap()
+let m=re.find("on 2024-05-17").unwrap()
+assert m.named("y")=="2024"and m.named("m")=="05"and m.named("none")==""
+assert re.names()==["y","m"]and re.group_index("m")==some(2)and re.group_index("x")==none
+assert re.replace("2024-05","$\{m}/$\{y}$\{x}")=="05/2024"
+assert regex.compile("(?P<n>a)(?P<n>b)").is_err()
+assert regex.compile("(?P<1>a)").is_err()
+}
+test"unicode classes and properties"{
+assert regex.compile("\\w+").unwrap().find("caf\u{e9}").unwrap().text=="caf"
+assert regex.compile("(?u)\\w+").unwrap().find("caf\u{e9}").unwrap().text=="caf\u{e9}"
+assert regex.compile("(?u)\\d").unwrap().matches("\u{663}")
+assert not regex.compile("\\d").unwrap().matches("\u{663}")
+assert regex.compile("(?u)\\s").unwrap().matches("\u{a0}")
+assert regex.compile("(?u)\\b\u{e9}").unwrap().find("a\u{e9} \u{e9}").unwrap().start==4
+assert regex.compile("\\b\u{e9}").unwrap().find("a\u{e9}").unwrap().start==1
+assert regex.compile("\\p\{L}+").unwrap().find("12ab\u{e9}3").unwrap().text=="ab\u{e9}"
+assert regex.compile("\\pL").unwrap().find("1a").unwrap().start==1
+assert regex.compile("\\P\{L}+").unwrap().find("ab12c").unwrap().text=="12"
+assert regex.compile("[\\p\{Lu}\\d]+").unwrap().find("aB1c").unwrap().text=="B1"
+assert regex.compile("\\p\{Greek}+").unwrap().find("ab\u{3b1}\u{3b2}c").unwrap().text=="\u{3b1}\u{3b2}"
+assert regex.compile("\\p\{Nope}").is_err()
+assert regex.compile("\\p\{Han}").unwrap().matches("\u{4e16}")
 }

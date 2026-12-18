@@ -90,15 +90,43 @@ TRICKY = [
     ("a refused pattern: count out of order", "a{3,2}", "a", None),
     ("a refused pattern: unknown escape", "\\q", "q", None),
     ("a refused pattern: \\W inside a class", "[\\W]", "a", None),
-    ("not supported: case-insensitive flag", "(?i)a", "A", None),
-    ("not supported: multi-line flag", "(?m)^b", "a\nb", None),
-    ("not supported: dot-all flag", "(?s)a.b", "a\nb", None),
     ("not supported: look-ahead", "a(?=b)", "ab", None),
     ("not supported: look-behind", "(?<=a)b", "ab", None),
-    ("not supported: named group", "(?P<n>a)", "a", None),
     ("not supported: back-reference", "(a)\\1", "aa", None),
-    ("not supported: Unicode property", "\\p{L}+", "abc", None),
-    ("not supported: \\A and \\z", "\\Aa\\z", "a", None),
+    ("a flag: case-insensitive ASCII", "(?i)abc", "xABcabC", [(1, 4, []), (4, 7, [])]),
+    ("a flag: case-insensitive non-ASCII", "(?i)\u00e9", "\u00c9 \u00e9", [(0, 2, []), (3, 5, [])]),
+    ("a flag: case-insensitive range", "(?i)[a-c]+", "xAbCd", [(1, 4, [])]),
+    ("a flag: case-insensitive negated class", "(?i)[^a]", "aAb", [(2, 3, [])]),
+    ("a flag: (?-i) ends it", "(?i)a(?-i)b", "AB Ab", [(3, 5, [])]),
+    ("a flag: scoped group", "(?i:a)b", "Ab AB", [(0, 2, [])]),
+    ("a flag: ends with its group", "(a(?i)b)c", "aBc aBC", [(0, 3, ["aB"])]),
+    ("a flag: the Kelvin sign is a k", "(?i)k", "\u212a", [(0, 3, [])]),
+    ("a flag: (?m) lines", "(?m)^b$", "a\nb\nc", [(2, 3, [])]),
+    ("a flag: (?m) $ before a line feed and at the end", "(?m)a$", "a\na", [(0, 1, []), (2, 3, [])]),
+    ("a flag: (?m) ^ after the last line feed", "(?m)^", "a\n", [(0, 0, []), (2, 2, [])]),
+    ("^ is the start of the text without (?m)", "^b", "a\nb", []),
+    ("a flag: (?s) the dot takes a line feed", "(?s)a.b", "a\nb", [(0, 3, [])]),
+    ("the dot does not take a line feed", "a.b", "a\nb", []),
+    ("\\A and \\z", "\\Aa|b\\z", "ab", [(0, 1, []), (1, 2, [])]),
+    ("\\A is not a line start", "(?m)\\Ab", "a\nb", []),
+    ("\\z is the end of the text", "(?m)a\\z", "a\na", [(2, 3, [])]),
+    ("named groups are numbered", "(?P<n>a)(?<m>b)", "ab", [(0, 2, ["a", "b"])]),
+    ("a name used twice is refused", "(?P<n>a)(?P<n>b)", "ab", None),
+    ("a name does not begin with a digit", "(?P<1>a)", "a", None),
+    ("an unknown flag is refused", "(?x)a", "a", None),
+    ("an empty flag group is refused", "(?)a", "a", None),
+    ("\\p{L}", "\\p{L}+", "ab1\u00e9", [(0, 2, []), (3, 5, [])]),
+    ("\\p{Lu}", "\\p{Lu}", "aBc", [(1, 2, [])]),
+    ("\\P{L}", "\\P{L}+", "ab12c", [(2, 4, [])]),
+    ("\\pL, the short form", "\\pL", "1a", [(1, 2, [])]),
+    ("\\p in a class", "[\\p{Nd}x]+", "a1x2b", [(1, 4, [])]),
+    ("an unknown property is refused", "\\p{Nope}", "a", None),
+    ("(?u) \\w", "(?u)\\w+", "caf\u00e9 x", [(0, 5, []), (6, 7, [])]),
+    ("(?u) \\d", "(?u)\\d", "a\u0663", [(1, 3, [])]),
+    ("(?u) \\s", "(?u)\\s", "a\u00a0b", [(1, 3, [])]),
+    ("(?u) \\b", "(?u)\\b\u00e9", "a\u00e9 \u00e9", [(4, 6, [])]),
+    ("\\b is ASCII without (?u)", "\\b\u00e9", "a\u00e9", [(1, 3, [])]),
+    ("(?-u) goes back to ASCII", "(?u)(?-u)\\w", "\u00e9", []),
     ("F-003 a possessive quantifier is refused", "a*+", "aa", None),
     ("F-003 a stacked quantifier is refused", "a**", "aa", None),
     ("F-003 a count after a count is refused", "a{2}{2}", "aaaa", None),
@@ -119,6 +147,8 @@ def judge(pattern, text, line):
         m = R.Matcher(pattern)
     except R.PatternError:
         return None if line == "E" else ("compile", "the reference refuses the pattern, std.regex takes it")
+    except R.SkipScript:
+        return "skip"
     try:
         want = R.find_all(m, text)
     except R.TooHard:
@@ -134,7 +164,10 @@ def judge(pattern, text, line):
     if nullable and m.steps <= 30000:
         # a loop over a body that can be empty has no single answer among engines: Python's `re` breaks a tie. Where it sides with std.regex the
         # difference is the reference's own and is counted apart; where it sides with the reference it is a finding.
-        py = R.python_find_all(m.tree, m.ngroups, text)
+        try:
+            py = R.python_find_all(m.tree, m.ngroups, text)
+        except R.Unsupported:
+            py = None
         if py == got:
             return ("contested", "Python re agrees with std.regex: " + str(got[:3]))
     return (kind, "std.regex gives %s, the reference %s" % (got[:4], want[:4]))
@@ -145,11 +178,14 @@ def self_check(pattern, text):
     try:
         m = R.Matcher(pattern)
         want = R.find_all(m, text)
-    except (R.PatternError, R.TooHard):
+    except (R.PatternError, R.TooHard, R.SkipScript):
         return None
     if m.steps > 30000 or R.has_nullable_loop(m.tree) or (text == "" and "\\B" in pattern):
         return None
-    got = R.python_find_all(m.tree, m.ngroups, text)
+    try:
+        got = R.python_find_all(m.tree, m.ngroups, text)
+    except R.Unsupported:
+        return None
     return None if got == want else "the reference %s, Python re %s" % (want[:3], got[:3])
 
 
@@ -236,10 +272,15 @@ def main():
                 ref = R.find_all(R.Matcher(p), h)
             except R.PatternError:
                 ref = None
+            except R.SkipScript:
+                ref = want  # a script name: the reference has no table of scripts, the hand-written answer stands alone
             if ref != want:
                 bad_ref += 1
                 say("REFERENCE DISAGREES WITH THE HAND-WRITTEN ANSWER:", name, ascii(p), ascii(h), ref, want)
-            ngroups = R.Matcher(p).ngroups if ref is not None else 1
+            try:
+                ngroups = R.Matcher(p).ngroups if ref is not None else 1
+            except R.SkipScript:
+                ngroups = 1
             got = common.parse_line(line, ngroups)
             if got != want:
                 problems.append({"kind": "tricky", "name": name, "pattern": p, "text": h, "got": got, "want": want})

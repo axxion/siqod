@@ -12,6 +12,7 @@ is a literal. `\\n \\t \\r \\f \\v \\0 \\xHH`; any other escaped letter or digit
 """
 import random
 import re
+import unicodedata
 
 
 class PatternError(Exception):
@@ -33,11 +34,123 @@ POSIX = {
 }
 
 
+class Unsupported(Exception):
+    """A node Python's `re` cannot say the same way: the second opinion is skipped for the pattern."""
+
+
+class SkipScript(Exception):
+    """A script property (`\\p{Greek}`): Python has no table of scripts, so the reference cannot judge it."""
+
+
+_CATS = {}
+
+
+def category_ranges(name):
+    """The code points whose general category is `name` (two letters, or one for the group), as sorted ranges; [] for a name that is none."""
+    if name in _CATS:
+        return _CATS[name]
+    out = []
+    start = None
+    for c in range(0x110000):
+        cat = unicodedata.category(chr(c))
+        hit = cat == name if len(name) == 2 else cat[0] == name
+        if hit and start is None:
+            start = c
+        elif not hit and start is not None:
+            out.append((start, c - 1))
+            start = None
+    if start is not None:
+        out.append((start, 0x10FFFF))
+    _CATS[name] = out
+    return out
+
+
+def merged(negated, ranges):
+    out = []
+    for lo, hi in sorted(ranges):
+        hi = min(hi, 0x10FFFF)
+        if lo > hi:
+            continue
+        if out and lo <= out[-1][1] + 1:
+            if hi > out[-1][1]:
+                out[-1] = (out[-1][0], hi)
+        else:
+            out.append((lo, hi))
+    if not negated:
+        return out
+    res = []
+    nxt = 0
+    for lo, hi in out:
+        if lo > nxt:
+            res.append((nxt, lo - 1))
+        nxt = hi + 1
+    if nxt <= 0x10FFFF:
+        res.append((nxt, 0x10FFFF))
+    return res
+
+
+def cases(c):
+    """The other cases of a character as std.regex lists them: simple upper, lower and folded forms, the Kelvin sign and the long s."""
+    out = [c]
+    ch = chr(c)
+
+    def one(t):
+        return ord(t) if len(t) == 1 else c
+
+    if 65 <= c <= 90:
+        out.append(c + 32)
+    elif 97 <= c <= 122:
+        out.append(c - 32)
+    elif c >= 128:
+        fo = one(ch.casefold())
+        for v in (one(ch.lower()), one(ch.upper()), fo, one(chr(fo).upper()), one(chr(fo).lower())):
+            if v not in out:
+                out.append(v)
+    if c in (75, 107):
+        out.append(8490)
+    if c in (83, 115):
+        out.append(383)
+    if c == 8490:
+        out += [75, 107]
+    if c == 383:
+        out += [83, 115]
+    return out
+
+
+def close_case(ranges):
+    out = list(ranges)
+    for lo, hi in ranges:
+        if hi - lo <= 2000:
+            for c in range(lo, hi + 1):
+                for v in cases(c):
+                    if v != c:
+                        out.append((v, v))
+        else:
+            a, b = max(lo, 65), min(hi, 90)
+            if a <= b:
+                out.append((a + 32, b + 32))
+            a, b = max(lo, 97), min(hi, 122)
+            if a <= b:
+                out.append((a - 32, b - 32))
+    return out
+
+
+def uranges(e):
+    """`\\d \\w \\s` in the Unicode sense: decimal digits; letters, marks, decimal digits, letter numbers and connectors; White_Space."""
+    if e == "d":
+        return category_ranges("Nd")
+    if e == "w":
+        return merged(False, category_ranges("L") + category_ranges("M") + category_ranges("Nd") + category_ranges("Nl") + category_ranges("Pc"))
+    return [(9, 13), (32, 32), (133, 133), (160, 160), (5760, 5760), (8192, 8202), (8232, 8233), (8239, 8239), (8287, 8287), (12288, 12288)]
+
+
 class Parser:
     def __init__(self, text):
         self.s = [ord(c) for c in text]
         self.pos = 0
         self.groups = 1
+        self.fi = self.fm = self.fs = self.fu = False
+        self.names = []
 
     def peek(self):
         return self.s[self.pos] if self.pos < len(self.s) else -1
@@ -126,11 +239,45 @@ class Parser:
         self.pos += 1
         if c == 40:
             idx = None
+            saved = (self.fi, self.fm, self.fs, self.fu)
             if self.peek() == 63:
-                if self.pos + 1 < len(self.s) and self.s[self.pos + 1] == 58:
+                n1 = self.s[self.pos + 1] if self.pos + 1 < len(self.s) else -1
+                n2 = self.s[self.pos + 2] if self.pos + 2 < len(self.s) else -1
+                if n1 == 58:
                     self.pos += 2
+                elif n1 == 80 and n2 == 60:
+                    self.pos += 3
+                    idx = self.group_name()
+                elif n1 == 60 and n2 not in (61, 33):
+                    self.pos += 2
+                    idx = self.group_name()
+                elif n1 == 60:
+                    raise PatternError("look-behind")
+                elif n1 in (61, 33):
+                    raise PatternError("look-ahead")
                 else:
-                    raise PatternError("unsupported group syntax")
+                    self.pos += 1
+                    on = True
+                    seen = False
+                    while True:
+                        f = self.peek()
+                        self.pos += 1
+                        if f == 45 and on:
+                            on = False
+                        elif f == 105:
+                            self.fi, seen = on, True
+                        elif f == 109:
+                            self.fm, seen = on, True
+                        elif f == 115:
+                            self.fs, seen = on, True
+                        elif f == 117:
+                            self.fu, seen = on, True
+                        elif f == 41 and seen:
+                            return ("seq", [])
+                        elif f == 58 and seen:
+                            break
+                        else:
+                            raise PatternError("unsupported group syntax")
             else:
                 idx = self.groups
                 self.groups += 1
@@ -138,28 +285,96 @@ class Parser:
             if self.peek() != 41:
                 raise PatternError("missing )")
             self.pos += 1
+            self.fi, self.fm, self.fs, self.fu = saved
             return ("grp", idx, inner)
         if c == 91:
             return self.cls()
         if c == 46:
-            return ("any",)
+            return ("cls", True, []) if self.fs else ("any",)
         if c == 94:
-            return ("bol",)
+            return ("lbol",) if self.fm else ("bol",)
         if c == 36:
-            return ("eol",)
+            return ("leol",) if self.fm else ("eol",)
         if c in (42, 43, 63):
             raise PatternError("nothing to repeat")
         if c == 92:
             e = self.peek()
             self.pos += 1
             if e in (98, 66):
-                return ("wb", e == 98)
+                return ("uwb" if self.fu else "wb", e == 98)
+            if e == 65:
+                return ("bol",)
+            if e == 122:
+                return ("eol",)
+            if e in (112, 80):
+                return ("cls", e == 80, self.prop())
             if e >= 0 and chr(e) in "dws":
-                return ("cls", False, NAMED[chr(e)])
+                return ("cls", False, self.named_ranges(chr(e)))
             if e >= 0 and chr(e) in "DWS":
-                return ("cls", True, NAMED[chr(e).lower()])
-            return ("lit", self.escaped(e))
+                return ("cls", True, self.named_ranges(chr(e).lower()))
+            return self.lit(self.escaped(e))
+        return self.lit(c)
+
+    def named_ranges(self, e):
+        return uranges(e) if self.fu else NAMED[e]
+
+    def lit(self, c):
+        if self.fi:
+            vs = cases(c)
+            if len(vs) > 1:
+                return ("cls", False, [(v, v) for v in vs])
         return ("lit", c)
+
+    def group_name(self):
+        name = ""
+        while True:
+            c = self.peek()
+            self.pos += 1
+            if c == 62 and len(name) > 0:
+                break
+            word = 97 <= c <= 122 or 65 <= c <= 90 or c == 95 or (48 <= c <= 57 and len(name) > 0)
+            if not word:
+                raise PatternError("a group name is letters, digits and _")
+            name += chr(c)
+        if name in [n for n, _ in self.names]:
+            raise PatternError("group name used twice")
+        k = self.groups
+        self.groups += 1
+        self.names.append((name, k))
+        return k
+
+    def prop(self):
+        name = ""
+        if self.peek() == 123:
+            self.pos += 1
+            while True:
+                c = self.peek()
+                self.pos += 1
+                if c < 0:
+                    raise PatternError("\\p{ is not closed")
+                if c == 125:
+                    break
+                name += chr(c)
+        else:
+            c = self.peek()
+            self.pos += 1
+            if c < 0:
+                raise PatternError("\\p needs a property")
+            name = chr(c)
+        key = name
+        script = False
+        for pre in ("Script=", "script=", "sc=", "Script_Extensions=", "scx="):
+            if name.startswith(pre):
+                key, script = name[len(pre):], True
+        for pre in ("General_Category=", "gc="):
+            if name.startswith(pre):
+                key = name[len(pre):]
+        if len(key) > 2 or script:
+            raise SkipScript(name)
+        found = category_ranges(key)
+        if not found:
+            raise PatternError("unknown Unicode property")
+        return found
 
     def escaped(self, e):
         if e < 0:
@@ -217,8 +432,12 @@ class Parser:
             if c == 92:
                 e = self.peek()
                 self.pos += 1
+                if e in (112, 80):
+                    found = self.prop()
+                    ranges.extend(merged(True, found) if e == 80 else found)
+                    continue
                 if e >= 0 and chr(e) in "dws":
-                    ranges.extend(NAMED[chr(e)])
+                    ranges.extend(self.named_ranges(chr(e)))
                     continue
                 if e >= 0 and chr(e) in "DWS":
                     raise PatternError("\\D \\W \\S inside []")
@@ -235,7 +454,14 @@ class Parser:
                 if hi < lo:
                     raise PatternError("range out of order")
             ranges.append((lo, hi))
+        if self.fi:
+            ranges = close_case(ranges)
         return ("cls", negated, ranges)
+
+
+def is_uword(ch):
+    cat = unicodedata.category(ch)
+    return ch == "_" or cat[0] in "LM" or cat in ("Nd", "Nl", "Pc")
 
 
 def is_word(ch):
@@ -300,6 +526,14 @@ class Matcher:
             return k(pos, caps) if pos == 0 else None
         if kind == "eol":
             return k(pos, caps) if pos == len(t) else None
+        if kind == "lbol":
+            return k(pos, caps) if pos == 0 or t[pos - 1] == "\n" else None
+        if kind == "leol":
+            return k(pos, caps) if pos == len(t) or t[pos] == "\n" else None
+        if kind == "uwb":
+            before = is_uword(t[pos - 1]) if pos > 0 else False
+            after = is_uword(t[pos]) if pos < len(t) else False
+            return k(pos, caps) if (before != after) == node[1] else None
         if kind == "wb":
             before = is_word(t[pos - 1]) if pos > 0 else False
             after = is_word(t[pos]) if pos < len(t) else False
@@ -342,7 +576,7 @@ def nullable(node):
     kind = node[0]
     if kind in ("lit", "any", "cls"):
         return False
-    if kind in ("bol", "eol", "wb"):
+    if kind in ("bol", "eol", "wb", "lbol", "leol", "uwb"):
         return True
     if kind == "seq":
         return all(nullable(x) for x in node[1])
@@ -421,6 +655,12 @@ def python_regex(node):
         return "\\Z"
     if kind == "wb":
         return "\\b" if node[1] else "\\B"
+    if kind == "lbol":
+        return "(?m:^)"
+    if kind == "leol":
+        return "(?m:$)"
+    if kind == "uwb":
+        raise Unsupported("a Unicode word edge: Python's definition of a word differs")
     if kind == "rep":
         _, body, lo, hi, greedy = node
         q = "{%d,%s}" % (lo, "" if hi < 0 else hi)
@@ -446,10 +686,10 @@ def python_find_all(tree, ngroups, text):
 
 # ---- the generator ----
 
-ATOMS = list("aaabbbc 1_A") + ["é", "世", "\n"]
-HAY = list("aaabbbc 1_A\n") + ["é", "世", "\n", "é"]
-CLASSES = ["[ab]", "[^a]", "[a-c]", "[^a-c]", "[\\d_]", "[é世]", "[a-é]", "[^\\s]", "[\\w ]", "[b-]", "[]a]", "[^]a]", "[\\n ]", "[a-cA]"]
-ESCAPES = ["\\d", "\\w", "\\s", "\\D", "\\W", "\\S", "\\.", "\\n", "\\x61", "\\*", "\\(", "\\[", "\\\\"]
+ATOMS = list("aaabbbc 1_AB") + ["é", "世", "\n", "É"]
+HAY = list("aaabbbc 1_AB\n") + ["é", "世", "\n", "é", "É", "٣"]
+CLASSES = ["[ab]", "[^a]", "[a-c]", "[^a-c]", "[\\d_]", "[é世]", "[a-é]", "[^\\s]", "[\\w ]", "[b-]", "[]a]", "[^]a]", "[\\n ]", "[a-cA]", "[\\p{L}]", "[^\\p{Lu}]", "[\\pN_]", "[[:alpha:]1]", "[A-C]"]
+ESCAPES = ["\\d", "\\w", "\\s", "\\D", "\\W", "\\S", "\\.", "\\n", "\\x61", "\\*", "\\(", "\\[", "\\\\", "\\p{L}", "\\p{Lu}", "\\P{L}", "\\pN", "\\p{Nd}"]
 
 
 def gen_atom(rng, depth):
@@ -464,10 +704,18 @@ def gen_atom(rng, depth):
     if r < 0.68:
         return rng.choice(ESCAPES)
     if r < 0.74:
-        return rng.choice(["^", "$", "\\b", "\\B"])
+        return rng.choice(["^", "$", "\\b", "\\B", "\\A", "\\z"])
     if depth > 0:
         inner = gen_alt(rng, depth - 1)
-        return ("(" if rng.random() < 0.65 else "(?:") + inner + ")"
+        r2 = rng.random()
+        if r2 < 0.55:
+            return "(" + inner + ")"
+        if r2 < 0.65:
+            NAMES[0] += 1
+            return "(?P<g%d>" % NAMES[0] + inner + ")"
+        if r2 < 0.8:
+            return rng.choice(["(?i:", "(?s:", "(?m:", "(?u:", "(?-i:", "(?-s:"]) + inner + ")"
+        return "(?:" + inner + ")"
     return rng.choice(ATOMS) if ATOMS else "a"
 
 
@@ -483,7 +731,7 @@ def gen_seq(rng, depth):
     parts = []
     for _ in range(rng.choice([0, 1, 1, 2, 2, 3, 3, 4])):
         a = gen_atom(rng, depth)
-        if a in ("^", "$", "\\b", "\\B"):
+        if a in ("^", "$", "\\b", "\\B", "\\A", "\\z"):
             parts.append(a)
             continue
         if rng.random() < 0.45:
@@ -499,8 +747,15 @@ def gen_alt(rng, depth):
     return "|".join(gen_seq(rng, depth) for _ in range(n))
 
 
+NAMES = [0]
+
+
 def gen_pattern(rng, depth=3):
-    return gen_alt(rng, depth)
+    NAMES[0] = 0
+    flags = ""
+    if rng.random() < 0.3:
+        flags = rng.choice(["(?i)", "(?m)", "(?s)", "(?u)", "(?im)", "(?is)", "(?iu)", "(?mu)"])
+    return flags + gen_alt(rng, depth)
 
 
 def gen_haystack(rng):
