@@ -34,7 +34,7 @@ fn expected() -> Vec<String> {
 #[test]
 fn the_unit_tests_hold() {
     let dir = package("ui-unit");
-    for file in ["src/theme.sq", "src/core.sq", "src/widgets.sq"] {
+    for file in ["src/theme.sq", "src/core.sq", "src/widgets.sq", "src/lint.sq"] {
         let o = common::siq_in(&dir, &["test", file, "--jobs", "4"]);
         assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{file}: {}", o.stdout);
         assert!(o.stdout.contains(" passed, 0 failed"), "{file}: {}", o.stdout);
@@ -56,6 +56,20 @@ fn the_gallery_is_the_same_natively() {
     assert_eq!(pics, expected().iter().map(String::as_str).collect::<Vec<_>>(), "the pictures differ from the reference");
     assert!(golden.iter().all(|l| l.ends_with("golden ok")), "{golden:?}");
     assert_eq!(golden.len(), pics.len());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The lint (`std.ui_lint`, 5.6f10) finds no error on any scene of the gallery in any theme, and `siq ui check` runs it the way a model does: it builds the program, runs it
+/// with `lint`, prints one line a finding and exits 0 when there is no error (the scenes show every state and so carry warnings: two primary buttons, six type sizes).
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_gallery_passes_the_lint() {
+    let dir = package("ui-lint");
+    let o = common::siq_in(&dir, &["ui", "check", "src/gallery.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let out = o.stdout.clone();
+    assert!(!out.lines().any(|l| l.contains(" error ")), "{out}");
+    assert!(out.lines().any(|l| l.contains(" U0424 warning ")), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
