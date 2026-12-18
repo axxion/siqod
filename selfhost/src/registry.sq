@@ -1,0 +1,420 @@
+// A registry as a plain directory (9.132 and 9.169, the first slice; `docs/registry.md`): no server, no operator, every operation offline.
+//
+//   registry.toml                   `format = 1` and `kind = "directory"`
+//   index/<first two letters>/<name>   `format 1`, `package NAME`, then one append-only line per release:
+//                                   `release VERSION HASH size=N edition=E caps=a,b uses=x,y deps=name@req,name@req`
+//                                   (`-` for an empty list; a field that is not known is ignored; a format that is not known is refused)
+//   blobs/<HASH>.siqpkg             the archive (`siqpkg.sq`), named by the identity of its stream; written once, never replaced
+//   sbom/<name>/<version>.json      the release's bill of materials, written with the release
+//
+// Publishing only appends: a release that is there with another hash is refused, a blob that is there is compared and never replaced, and what a reader finds in an index is what the writer wrote.
+use std.fs
+use pkg.manifest
+use pkg.lockfile
+use pkg.pkgnames
+use pkg.pkgsolve
+use pkg.siqpkg
+/// The format of the index lines and of `registry.toml`.
+pub const FORMAT=1
+/// A name a registry accepts: lower-case letters, digits and `_`, a letter first, up to 64 bytes (the rule of `siq.toml`, so nothing can climb out of `index/`).
+pub fn valid_name(n:Str)->Bool{
+if n.is_empty()or n.byte_len()>64 or n.byte_at(0)<97 or n.byte_at(0)>122{
+return false
+}
+for i in 0..n.byte_len(){
+let b=n.byte_at(i)
+if not((b>=97 and b<=122)or(b>=48 and b<=57)or b==95){
+return false
+}
+}
+true
+}
+/// 64 lower-case hexadecimal digits.
+pub fn valid_hash(h:Str)->Bool{
+if h.byte_len()!=64{
+return false
+}
+for i in 0..64{
+let b=h.byte_at(i)
+if not((b>=48 and b<=57)or(b>=97 and b<=102)){
+return false
+}
+}
+true
+}
+pub fn index_path(dir:Str,name:Str)->Str{
+let head=if name.byte_len()>=2{name.byte_slice(0,2)}else{name}
+"{dir}/index/{head}/{name}"
+}
+pub fn blob_path(dir:Str,hash:Str)->Str{
+"{dir}/blobs/{hash}.siqpkg"
+}
+pub fn sbom_path(dir:Str,name:Str,version:Str)->Str{
+"{dir}/sbom/{name}/{version}.json"
+}
+fn list_text(items:List[Str])->Str{
+if items.is_empty(){
+"-"
+}else{
+items.join(",")
+}
+}
+/// The line of a release.
+pub fn render_line(r:pkgsolve.Rel)->Str{
+"release {r.version} {r.hash} size={r.size} edition={r.edition} caps={list_text(r.caps)} uses={list_text(r.uses)} deps={list_text(r.deps)}"
+}
+fn items(v:Str)->List[Str]{
+if v=="-"or v==""{
+[]
+}else{
+v.split(",")
+}
+}
+/// Reads the text of an index file: the releases it lists, in the order they were written. Refuses a format it does not know, a name that is not the file's, a line that is not a release it can read, and a version listed twice.
+pub fn parse_index(text:Str,name:Str)->Res[List[pkgsolve.Rel],Str]{
+var out:List[pkgsolve.Rel]=[]
+var format=0
+var n=0
+for raw in text.split("\n"){
+n+=1
+let line=if raw.ends_with("\r"){raw.byte_slice(0,raw.byte_len()-1)}else{raw}
+if line.is_empty()or line.starts_with("#"){
+continue
+}
+let words=line.split(" ")
+if words[0]=="format"{
+if words.len()!=2 or words[1]!="{FORMAT}"{
+return err("index of `{name}` line {n}: the format `{line}` is not one this siq reads (format {FORMAT})")
+}
+format=FORMAT
+}else if format==0{
+return err("index of `{name}` line {n}: the first line must be `format {FORMAT}`")
+}else if words[0]=="package"{
+if words.len()!=2 or words[1]!=name{
+return err("index of `{name}` line {n}: `{line}` is another package's index")
+}
+}else if words[0]=="release"{
+if words.len()<3 or not manifest.valid_version(words[1])or not valid_hash(words[2]){
+return err("index of `{name}` line {n}: expected `release VERSION HASH ...` with a version and 64 hexadecimal digits")
+}
+for r in out{
+if r.version==words[1]{
+return err("index of `{name}` line {n}: version {words[1]} is listed twice")
+}
+}
+var rel=pkgsolve.Rel{name:name,version:words[1],hash:words[2],size:0,edition:"",caps:[],uses:[],deps:[]}
+for w in words.drop(3){
+match w.find("="){
+some(i)=>{
+let k=w.byte_slice(0,i)
+let v=w.byte_slice(i+1,w.byte_len())
+if k=="size"{
+rel.size=v.int()
+}else if k=="edition"{
+rel.edition=v
+}else if k=="caps"{
+rel.caps=items(v)
+}else if k=="uses"{
+rel.uses=items(v)
+}else if k=="deps"{
+rel.deps=items(v)
+}
+}
+none=>{}
+}
+}
+out.push(rel)
+}
+}
+if format==0{
+return err("index of `{name}`: no `format {FORMAT}` line")
+}
+ok(out)
+}
+/// Whether `dir` holds a registry (a `registry.toml`).
+pub fn exists(dir:Str)->Bool!fs{
+fs.exists("{dir}/registry.toml")
+}
+/// Makes an empty registry in `dir` (which may be missing or empty). Refuses a directory that holds anything else.
+pub fn init(dir:Str)->Res[(),Str]!fs{
+if exists(dir){
+return ok(())
+}
+if fs.exists(dir){
+match fs.list_dir(dir){
+ok(names)=>{
+if not names.is_empty(){
+return err("`{dir}` is not empty and holds no registry.toml: a registry is made only in a new or empty directory")
+}
+}
+err(_)=>return err("`{dir}` is a file")
+}
+}
+for sub in["","/index","/blobs","/sbom"]{
+let at="{dir}{sub}"
+if not fs.exists(at){
+match fs.create_dir(at){
+ok(_)=>{}
+err(_)=>return err("cannot create `{at}`")
+}
+}
+}
+match fs.write_text("{dir}/registry.toml","format = {FORMAT}\nkind = \"directory\"\n"){
+ok(_)=>ok(())
+err(_)=>err("cannot write `{dir}/registry.toml`")
+}
+}
+/// Checks that `dir` is a registry this siq reads.
+pub fn open(dir:Str)->Res[(),Str]!fs{
+let file="{dir}/registry.toml"
+let text=match fs.read_text(file){
+ok(t)=>t
+err(_)=>return err("`{dir}` is not a registry (no registry.toml); `siq pkg publish --registry {dir}` makes one in a new directory")
+}
+if not text.contains("format = {FORMAT}\n"){
+return err("`{file}`: the registry's format is not one this siq reads (format {FORMAT})")
+}
+ok(())
+}
+/// The releases of a name, in the order published; empty when the name is not there.
+pub fn releases(dir:Str,name:Str)->Res[List[pkgsolve.Rel],Str]!fs{
+if not valid_name(name){
+return err("`{name}` is not a package name")
+}
+let file=index_path(dir,name)
+if not fs.exists(file){
+return ok([])
+}
+let text=match fs.read_text(file){
+ok(t)=>t
+err(_)=>return err("cannot read `{file}`")
+}
+parse_index(text,name)
+}
+/// Every package name of the registry, sorted.
+pub fn names(dir:Str)->List[Str]!fs{
+var out:List[Str]=[]
+match fs.list_dir("{dir}/index"){
+ok(heads)=>{
+for h in heads{
+match fs.list_dir("{dir}/index/{h}"){
+ok(files)=>{
+for f in files{
+if valid_name(f){
+out.push(f)
+}
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+out.sort()
+out
+}
+/// The archive of a release, read from the registry and checked: the identity of its stream is the name of the blob.
+pub fn blob(dir:Str,hash:Str)->Res[Bytes,Str]!fs{
+if not valid_hash(hash){
+return err("`{hash}` is not a package hash")
+}
+let file=blob_path(dir,hash)
+let data=match fs.read_bytes(file){
+ok(d)=>d
+err(_)=>return err("the registry has no archive {hash} (`{file}`)")
+}
+let found=siqpkg.identity(data)?
+if found!=hash{
+return err("the archive `{file}` is damaged or replaced: its content hashes to {found}, not {hash}")
+}
+ok(data)
+}
+/// What a publish did.
+pub struct Published{
+pub rel:pkgsolve.Rel
+pub fresh:Bool
+pub notes:List[Str]
+}
+fn esc(s:Str)->Str{
+s.replace("\\","\\\\").replace("\"","\\\"")
+}
+fn quoted(items:List[Str])->Str{
+var out:List[Str]=[]
+for i in items{
+out.push("\"{esc(i)}\"")
+}
+out.join(",")
+}
+/// What one package of a bill of materials says: the package, what it declares and was granted, and whom it depends on (`name version`).
+pub struct Comp{
+pub name:Str
+pub version:Str
+pub hash:Str
+pub declared:List[Str]
+pub granted:List[Str]
+pub uses:List[Str]
+pub needs:List[Str]
+}
+fn purl(name:Str,version:Str)->Str{
+"pkg:siqod/{name}@{version}"
+}
+/// A bill of materials as JSON in the shape of CycloneDX 1.6 (a subset: `bomFormat`, `specVersion`, `metadata.component`, `components` with `purl` and SHA-256 `hashes`, `dependencies`; the capabilities
+/// go in `properties`), deterministic: no time, no serial number, the components sorted by name. The hash is the package identity (the SHA-256 of its canonical stream, `docs/registry.md`).
+pub fn sbom(root:Comp,comps:List[Comp])->Str{
+var sorted=comps
+var names:List[Str]=[]
+for c in sorted{
+names.push(c.name)
+}
+names.sort()
+var ordered:List[Comp]=[]
+for n in names{
+for c in sorted{
+if c.name==n{
+ordered.push(c)
+}
+}
+}
+sorted=ordered
+var lines:List[Str]=[]
+lines.push("\{")
+lines.push("\"bomFormat\":\"CycloneDX\",")
+lines.push("\"specVersion\":\"1.6\",")
+lines.push("\"version\":1,")
+lines.push("\"metadata\":\{\"component\":\{\"type\":\"application\",\"bom-ref\":\"{esc(purl(root.name,root.version))}\",\"name\":\"{esc(root.name)}\",\"version\":\"{esc(root.version)}\",\"properties\":[\{\"name\":\"siqod:caps\",\"value\":\"{esc(root.declared.join(" "))}\"}]}},")
+lines.push("\"components\":[")
+for i in 0..sorted.len(){
+let c=sorted[i]
+let comma=if i+1<sorted.len(){","}else{""}
+lines.push("\{\"type\":\"library\",\"bom-ref\":\"{esc(purl(c.name,c.version))}\",\"name\":\"{esc(c.name)}\",\"version\":\"{esc(c.version)}\",\"purl\":\"{esc(purl(c.name,c.version))}\",\"hashes\":[\{\"alg\":\"SHA-256\",\"content\":\"{c.hash}\"}],\"properties\":[\{\"name\":\"siqod:declared\",\"value\":\"{esc(c.declared.join(" "))}\"},\{\"name\":\"siqod:granted\",\"value\":\"{esc(c.granted.join(" "))}\"},\{\"name\":\"siqod:uses\",\"value\":\"{esc(c.uses.join(" "))}\"}]}{comma}")
+}
+lines.push("],")
+lines.push("\"dependencies\":[")
+var all=[root]
+for c in sorted{
+all.push(c)
+}
+for i in 0..all.len(){
+let c=all[i]
+let comma=if i+1<all.len(){","}else{""}
+var refs:List[Str]=[]
+for n in c.needs{
+refs.push("\"{esc(n)}\"")
+}
+lines.push("\{\"ref\":\"{esc(purl(c.name,c.version))}\",\"dependsOn\":[{refs.join(",")}]}{comma}")
+}
+lines.push("]")
+lines.push("}")
+lines.join("\n")+"\n"
+}
+/// The release a package would be: from its manifest and the archive that was packed.
+pub fn release_of(p:manifest.Package,archive:Bytes)->Res[pkgsolve.Rel,Str]!fs!net{
+let u=siqpkg.unpack(archive)?
+var deps:List[Str]=[]
+for d in p.manifest.deps{
+if d.path.is_some(){
+return err("dependency `{d.name}` is a path dependency (`{d.path.unwrap_or("")}`): a published package names its dependencies by version, so that anyone can build it")
+}
+deps.push("{d.name}@{d.version.unwrap_or("0")}")
+}
+deps.sort()
+var caps=p.manifest.allow
+caps.sort()
+var uses=lockfile.used_effects(p)
+uses.sort()
+ok(pkgsolve.Rel{name:p.manifest.name,version:p.manifest.version,hash:u.hash,size:u.stream_len,edition:p.manifest.edition,caps:caps,uses:uses,deps:deps})
+}
+// Writes a file that must not be there: a blob that is already there is compared and left alone.
+fn write_blob(dir:Str,hash:Str,archive:Bytes)->Res[(),Str]!fs{
+let file=blob_path(dir,hash)
+if fs.exists(file){
+let have=match fs.read_bytes(file){
+ok(d)=>d
+err(_)=>return err("cannot read `{file}`")
+}
+if have!=archive{
+return err("`{file}` is there with other bytes than this archive of the same hash: the registry is damaged; nothing was written")
+}
+return ok(())
+}
+match fs.write_atomic(file,archive){
+ok(_)=>ok(())
+err(_)=>err("cannot write `{file}`")
+}
+}
+/// Publishes the package in `p` to the registry in `dir` (made if `dir` is new). Refuses: a name that is reserved or a lookalike of a published one, a path dependency, a packing that is not the same twice, a version that is
+/// published with another hash. A release published again with the same hash changes nothing (`fresh` is false). The index only ever grows by one line.
+pub fn publish(dir:Str,p:manifest.Package)->Res[Published,Str]!fs!net{
+let name=p.manifest.name
+if not valid_name(name){
+return err("`{name}` is not a package name")
+}
+init(dir)?
+open(dir)?
+let first=siqpkg.pack(p)?
+let second=siqpkg.pack(p)?
+if first!=second{
+return err("packing twice gives different bytes: the package cannot be published until it does")
+}
+var rel=release_of(p,first)?
+let there=releases(dir,name)?
+let verdict=pkgnames.check(name,names(dir))
+if not verdict.errors.is_empty(){
+return err(verdict.errors.join("; "))
+}
+for r in there{
+if r.version==rel.version{
+if r.hash==rel.hash{
+return ok(Published{rel:r,fresh:false,notes:verdict.notes})
+}
+return err("{name} {rel.version} is published with hash {r.hash}; this package hashes to {rel.hash}: a version is never reused, raise the version")
+}
+}
+write_blob(dir,rel.hash,first)?
+let file=index_path(dir,name)
+let old=if fs.exists(file){
+match fs.read_text(file){
+ok(t)=>t
+err(_)=>return err("cannot read `{file}`")
+}
+}else{
+"format {FORMAT}\npackage {name}\n"
+}
+let base=if old.ends_with("\n"){old}else{old+"\n"}
+let head=siqpkg.last_slash(index_path(dir,name))
+match head{
+some(i)=>{
+let sub=index_path(dir,name).byte_slice(0,i)
+if not fs.exists(sub){
+match fs.create_dir(sub){
+ok(_)=>{}
+err(_)=>return err("cannot create `{sub}`")
+}
+}
+}
+none=>{}
+}
+match fs.write_atomic(file,"{base}{render_line(rel)}\n".to_bytes()){
+ok(_)=>{}
+err(_)=>return err("cannot write `{file}`")
+}
+var needs:List[Str]=[]
+for d in rel.deps{
+let(dn,dr)=pkgsolve.split_dep(d)
+needs.push("pkg:siqod/{dn}@{dr}")
+}
+let bill=sbom(Comp{name:name,version:rel.version,hash:rel.hash,declared:rel.caps,granted:[],uses:rel.uses,needs:needs},[])
+let sdir="{dir}/sbom/{name}"
+if not fs.exists(sdir){
+match fs.create_dir(sdir){
+ok(_)=>{}
+err(_)=>return err("cannot create `{sdir}`")
+}
+}
+match fs.write_atomic(sbom_path(dir,name,rel.version),bill.to_bytes()){
+ok(_)=>{}
+err(_)=>return err("cannot write the bill of materials of {name} {rel.version}")
+}
+ok(Published{rel:rel,fresh:true,notes:verdict.notes})
+}

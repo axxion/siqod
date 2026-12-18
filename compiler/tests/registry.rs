@@ -1,0 +1,513 @@
+//! The package registry, first slice (9.708): `siq pkg pack|publish|unpack|fetch|verify|audit|sbom|name` and `siq add` against a registry that is a directory.
+//! Offline: every test builds its own registry in a scratch directory.
+
+mod common;
+
+use common::lockpkg::{run, Out};
+use std::path::{Path, PathBuf};
+
+fn siq(dir: &Path, args: &[&str]) -> Out {
+    run(dir, args, false)
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = common::tmp_base().join(format!("siqod-registry-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A library package: `allow` is the list written inside `[caps] allow = [...]` (empty: no table), `deps` the lines of `[deps]`.
+fn lib(dir: &Path, name: &str, version: &str, allow: &str, deps: &str, src: &str) -> PathBuf {
+    let d = dir.join(name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("src")).unwrap();
+    let mut m = format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2027\"\n");
+    if !allow.is_empty() {
+        m.push_str(&format!("\n[caps]\nallow = [{allow}]\n"));
+    }
+    if !deps.is_empty() {
+        m.push_str(&format!("\n[deps]\n{deps}\n"));
+    }
+    std::fs::write(d.join("siq.toml"), m).unwrap();
+    std::fs::write(d.join("src/lib.sq"), src).unwrap();
+    d
+}
+
+const PURE: &str = "pub fn one() -> Int {\n    1\n}\n";
+const WITH_FS: &str = "pub fn one() -> Int {\n    1\n}\n\npub fn there() -> Bool !fs {\n    fs.exists(\"x\")\n}\n";
+
+fn publish(pkg: &Path, reg: &Path) -> Out {
+    siq(pkg, &["pkg", "publish", "--registry", reg.to_str().unwrap()])
+}
+
+fn app(dir: &Path, main: &str) -> PathBuf {
+    let d = dir.join("app");
+    std::fs::create_dir_all(d.join("src")).unwrap();
+    std::fs::write(d.join("siq.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(d.join("src/main.sq"), main).unwrap();
+    d
+}
+
+fn read(p: &Path) -> String {
+    std::fs::read_to_string(p).unwrap().replace("\r\n", "\n")
+}
+
+fn hash_in(text: &str) -> String {
+    text.split_whitespace().find(|w| w.len() == 64 && w.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or("").to_string()
+}
+
+fn done(dir: &Path) {
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn packing_twice_gives_the_same_bytes_wherever_the_package_lies() {
+    let dir = scratch("pack");
+    let p = lib(&dir, "tidy", "0.1.0", "", "", PURE);
+    let a = dir.join("a.siqpkg");
+    let b = dir.join("b.siqpkg");
+    let o = siq(&p, &["pkg", "pack", "-o", a.to_str().unwrap()]);
+    assert_eq!(o.status, 0, "{}{}", o.out, o.err);
+    // From the parent, by path, and with the source written with CRLF line ends: the same archive.
+    std::fs::write(p.join("src/lib.sq"), PURE.replace('\n', "\r\n")).unwrap();
+    let o2 = siq(&dir, &["pkg", "pack", "tidy", "-o", b.to_str().unwrap()]);
+    assert_eq!(o2.status, 0, "{}{}", o2.out, o2.err);
+    assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap(), "pack twice is byte for byte the same");
+    assert_eq!(hash_in(&o.out), hash_in(&o2.out));
+    let bytes = std::fs::read(&a).unwrap();
+    assert_eq!(&bytes[..8], b"SIQPKG\x01\x00", "header: magic, format 1, method 0 (stored)");
+    // The hash is the one the lock gives a path dependency (one definition of a package's identity).
+    let user = app(&dir, "use tidy\nprint(tidy.one())\n");
+    let m = read(&user.join("siq.toml"));
+    std::fs::write(user.join("siq.toml"), format!("{m}\n[deps]\ntidy = {{ path = \"../tidy\" }}\n")).unwrap();
+    assert_eq!(siq(&user, &["lock"]).status, 0);
+    assert!(read(&user.join("siq.lock")).contains(&hash_in(&o.out)), "the lock of a path dependency holds the archive's identity");
+    done(&dir);
+}
+
+#[test]
+fn pack_refuses_secrets_by_name_and_oversized_files() {
+    let dir = scratch("refuse");
+    let p = lib(&dir, "tidy", "0.1.0", "", "", PURE);
+    for name in [".env", "deploy.pem", "id_rsa", "credentials.json", "api.key"] {
+        let f = p.join(name);
+        std::fs::write(&f, "x").unwrap();
+        let o = siq(&p, &["pkg", "pack"]);
+        assert_ne!(o.status, 0, "{name}");
+        assert!(o.err.contains(name) && o.err.contains("looks like a secret"), "{name}: {}", o.err);
+        let o = publish(&p, &dir.join("reg"));
+        assert_ne!(o.status, 0, "{name}");
+        std::fs::remove_file(&f).unwrap();
+    }
+    assert!(!dir.join("reg/index").read_dir().map(|mut d| d.next().is_some()).unwrap_or(false), "nothing was published");
+    // A file over the limit (a source of 5 MiB).
+    std::fs::write(p.join("src/big.sq"), format!("// {}\n", "x".repeat(5 * 1024 * 1024))).unwrap();
+    let o = siq(&p, &["pkg", "pack"]);
+    assert_ne!(o.status, 0);
+    assert!(o.err.contains("declares") && o.err.contains("4194304"), "{}", o.err);
+    std::fs::remove_file(p.join("src/big.sq")).unwrap();
+    assert_eq!(siq(&p, &["pkg", "pack"]).status, 0, "and the clean package packs");
+    done(&dir);
+}
+
+#[test]
+#[ignore = "links are refused once the pinned seed has fs.is_link (7.3b); until then pack follows a link"]
+fn pack_refuses_a_link() {
+    let dir = scratch("link");
+    let p = lib(&dir, "tidy", "0.1.0", "", "", PURE);
+    let outside = dir.join("outside.sq");
+    std::fs::write(&outside, "pub fn leak() -> Int {\n    1\n}\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, p.join("src/leak.sq")).unwrap();
+    #[cfg(windows)]
+    {
+        let _ = std::os::windows::fs::symlink_file(&outside, p.join("src/leak.sq"));
+    }
+    let o = siq(&p, &["pkg", "pack"]);
+    assert_ne!(o.status, 0, "{}", o.out);
+    assert!(o.err.contains("is a link"), "{}", o.err);
+    done(&dir);
+}
+
+#[test]
+fn publish_add_verify_round_trip_and_the_build_runs() {
+    let dir = scratch("round");
+    let reg = dir.join("reg");
+    let base = lib(&dir, "tinybase", "0.1.0", "", "", PURE);
+    assert_eq!(publish(&base, &reg).status, 0);
+    let mid = lib(&dir, "tinymid", "0.1.0", "", "tinybase = \"0.1\"", "use tinybase\n\npub fn two() -> Int {\n    tinybase.one() + 1\n}\n");
+    assert_eq!(publish(&mid, &reg).status, 0);
+    let user = app(&dir, "use tinymid\nprint(tinymid.two())\n");
+    let o = siq(&user, &["add", "tinymid", "--registry", reg.to_str().unwrap()]);
+    assert_eq!(o.status, 0, "{}{}", o.out, o.err);
+    assert!(o.out.contains("added tinymid 0.1.0") && o.out.contains("tinybase 0.1.0"), "{}", o.out);
+    let m = read(&user.join("siq.toml"));
+    assert!(m.contains("tinymid = { version = \"0.1.0\", registry = "), "{m}");
+    let lock = read(&user.join("siq.lock"));
+    for name in ["tinybase", "tinymid"] {
+        assert!(lock.contains(&format!("dep {name} 0.1.0 ")), "{lock}");
+    }
+    // The lock holds the identity the index lists.
+    let index = read(&reg.join("index/ti/tinybase"));
+    assert!(lock.contains(&hash_in(&index)), "lock {lock} index {index}");
+    let o = siq(&user, &["run", "--locked"]);
+    assert_eq!(o.status, 0, "{}{}", o.out, o.err);
+    assert_eq!(o.out, "2\n");
+    let o = siq(&user, &["pkg", "verify"]);
+    assert_eq!(o.status, 0, "{}{}", o.out, o.err);
+    assert!(o.out.contains("ok: 2 registry packages"), "{}", o.out);
+    let o = siq(&user, &["pkg", "verify", "--registry", reg.to_str().unwrap()]);
+    assert_eq!(o.status, 0, "{}{}", o.out, o.err);
+    // Remove the unpacked copies: `fetch` restores them from the cache, offline, and the build is the same.
+    std::fs::remove_dir_all(user.join(".siq/pkg")).unwrap();
+    assert_ne!(siq(&user, &["check", "--locked"]).status, 0, "no copy, no build");
+    let o = siq(&user, &["pkg", "fetch"]);
+    assert_eq!(o.status, 0, "{}{}", o.out, o.err);
+    assert_eq!(siq(&user, &["run", "--locked"]).out, "2\n");
+    // The bill of materials: deterministic, both packages with their hashes.
+    let s1 = siq(&user, &["pkg", "sbom"]);
+    let s2 = siq(&user, &["pkg", "sbom"]);
+    assert_eq!(s1.status, 0, "{}", s1.err);
+    assert_eq!(s1.out, s2.out);
+    assert!(s1.out.contains("\"bomFormat\":\"CycloneDX\"") && s1.out.contains("pkg:siqod/tinybase@0.1.0") && s1.out.contains(&hash_in(&index)), "{}", s1.out);
+    assert!(read(&reg.join("sbom/tinymid/0.1.0.json")).contains("pkg:siqod/tinybase@0.1"), "the release's own bill is in the registry");
+    done(&dir);
+}
+
+#[test]
+fn a_version_is_never_reused_and_the_index_only_grows() {
+    let dir = scratch("append");
+    let reg = dir.join("reg");
+    let p = lib(&dir, "tidy", "0.1.0", "", "", PURE);
+    assert_eq!(publish(&p, &reg).status, 0);
+    let first = read(&reg.join("index/ti/tidy"));
+    let blobs: Vec<_> = std::fs::read_dir(reg.join("blobs")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    // The same bytes again: nothing changes.
+    let o = publish(&p, &reg);
+    assert_eq!(o.status, 0);
+    assert!(o.out.contains("already published"), "{}", o.out);
+    assert_eq!(read(&reg.join("index/ti/tidy")), first);
+    // Other bytes under the same version: refused, nothing written.
+    std::fs::write(p.join("src/lib.sq"), "pub fn one() -> Int {\n    2\n}\n").unwrap();
+    let o = publish(&p, &reg);
+    assert_ne!(o.status, 0);
+    assert!(o.err.contains("tidy 0.1.0 is published with hash") && o.err.contains("never reused"), "{}", o.err);
+    assert_eq!(read(&reg.join("index/ti/tidy")), first);
+    assert_eq!(std::fs::read_dir(reg.join("blobs")).unwrap().count(), blobs.len());
+    // A new version appends one line and keeps the first byte for byte.
+    let m = read(&p.join("siq.toml")).replace("0.1.0", "0.1.1");
+    std::fs::write(p.join("siq.toml"), m).unwrap();
+    assert_eq!(publish(&p, &reg).status, 0);
+    let second = read(&reg.join("index/ti/tidy"));
+    assert!(second.starts_with(&first) && second.lines().count() == first.lines().count() + 1, "{second}");
+    // A registry is made only in a new or empty directory.
+    let other = dir.join("notreg");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("keep.txt"), "x").unwrap();
+    let o = publish(&p, &other);
+    assert_ne!(o.status, 0);
+    assert!(o.err.contains("is not empty"), "{}", o.err);
+    assert_eq!(read(&other.join("keep.txt")), "x");
+    done(&dir);
+}
+
+#[test]
+fn a_tampered_archive_is_refused_with_a_precise_message() {
+    let dir = scratch("tamper");
+    let reg = dir.join("reg");
+    let p = lib(&dir, "tidy", "0.1.0", "", "", PURE);
+    assert_eq!(publish(&p, &reg).status, 0);
+    let user = app(&dir, "use tidy\nprint(tidy.one())\n");
+    let regs = reg.to_str().unwrap().to_string();
+    // 1. The blob in the registry was replaced: `add` refuses before it writes anything.
+    let blob = std::fs::read_dir(reg.join("blobs")).unwrap().next().unwrap().unwrap().path();
+    let good = std::fs::read(&blob).unwrap();
+    let mut bad = good.clone();
+    let at = bad.len() - 3;
+    bad[at] ^= 1;
+    std::fs::write(&blob, &bad).unwrap();
+    let o = siq(&user, &["add", "tidy", "--registry", &regs]);
+    assert_ne!(o.status, 0);
+    assert!(o.err.contains("damaged or replaced") || o.err.contains("declares") || o.err.contains("hashes to"), "{}", o.err);
+    assert!(!user.join(".siq/pkg").exists() && !user.join("siq.lock").exists(), "nothing was written");
+    assert!(!read(&user.join("siq.toml")).contains("tidy"), "the manifest is as it was");
+    std::fs::write(&blob, &good).unwrap();
+    assert_eq!(siq(&user, &["add", "tidy", "--registry", &regs]).status, 0);
+    // 2. The cached archive was replaced: `verify` says which and why.
+    let cached = std::fs::read_dir(user.join(".siq/cache")).unwrap().next().unwrap().unwrap().path();
+    std::fs::write(&cached, &bad).unwrap();
+    let o = siq(&user, &["pkg", "verify"]);
+    assert_eq!(o.status, 1, "{}{}", o.out, o.err);
+    assert!(o.out.contains("`tidy` 0.1.0: the archive in the cache") && o.out.contains("was replaced"), "{}", o.out);
+    std::fs::write(&cached, &good).unwrap();
+    assert_eq!(siq(&user, &["pkg", "verify"]).status, 0);
+    // 3. The unpacked copy was edited: every build refuses, `verify` names the file, `fetch --force` restores it.
+    std::fs::write(user.join(".siq/pkg/tidy/src/lib.sq"), "pub fn one() -> Int {\n    99\n}\n").unwrap();
+    for args in [vec!["check"], vec!["run"], vec!["check", "--locked"], vec!["lock"]] {
+        let o = siq(&user, &args);
+        assert_ne!(o.status, 0, "{args:?}");
+        assert!(o.err.contains("comes from a registry") && o.err.contains("hashes to"), "{args:?}: {}", o.err);
+    }
+    let o = siq(&user, &["pkg", "verify"]);
+    assert_eq!(o.status, 1);
+    assert!(o.out.contains("the copy in") && o.out.contains("`src/lib.sq` differs from the archive"), "{}", o.out);
+    assert_eq!(siq(&user, &["pkg", "fetch", "--force"]).status, 0);
+    assert_eq!(siq(&user, &["run", "--locked"]).out, "1\n");
+    // 4. The registry's index lists another hash for the version than the lock pins.
+    let index = read(&reg.join("index/ti/tidy"));
+    let h = hash_in(&index);
+    std::fs::write(reg.join("index/ti/tidy"), index.replace(&h, &"0".repeat(64))).unwrap();
+    let o = siq(&user, &["pkg", "verify", "--registry", &regs]);
+    assert_eq!(o.status, 1);
+    assert!(o.out.contains("the registry lists hash 000000000000 for this version"), "{}", o.out);
+    // 5. A frozen build refuses a lock that was edited.
+    let lock = read(&user.join("siq.lock"));
+    std::fs::write(user.join("siq.lock"), lock.replace(&h[..8], "deadbeef")).unwrap();
+    let o = siq(&user, &["check", "--locked"]);
+    assert_ne!(o.status, 0);
+    assert!(o.err.contains("pins deadbeef"), "{}", o.err);
+    done(&dir);
+}
+
+#[test]
+fn a_dependency_that_gained_a_capability_is_flagged_and_not_taken_quietly() {
+    let dir = scratch("caps");
+    let reg = dir.join("reg");
+    let regs = reg.to_str().unwrap().to_string();
+    let p = lib(&dir, "tidy", "0.1.0", "", "", PURE);
+    assert_eq!(publish(&p, &reg).status, 0);
+    let user = app(&dir, "use tidy\nprint(tidy.one())\n");
+    assert_eq!(siq(&user, &["add", "tidy@0.1.0", "--registry", &regs]).status, 0);
+    // 0.1.1 asks for `fs`.
+    lib(&dir, "tidy", "0.1.1", "\"fs\"", "", WITH_FS);
+    assert_eq!(publish(&dir.join("tidy"), &reg).status, 0);
+    // The audit shows the release that is not taken and what it gains.
+    let o = siq(&user, &["pkg", "audit", "--registry", &regs]);
+    assert_eq!(o.status, 1, "{}{}", o.out, o.err);
+    assert!(o.out.contains("FLAGGED: 0.1.1 (not taken) gains fs"), "{}", o.out);
+    // Asking for the newer one is stopped until the gain is accepted.
+    let o = siq(&user, &["add", "tidy@0.1", "--registry", &regs]);
+    assert_ne!(o.status, 0);
+    assert!(o.err.contains("`tidy` 0.1.0 -> 0.1.1 gains fs") && o.err.contains("--accept-caps"), "{}", o.err);
+    assert!(read(&user.join("siq.toml")).contains("version = \"0.1.0\""), "the manifest still asks for 0.1.0");
+    let o = siq(&user, &["add", "tidy@0.1", "--registry", &regs, "--accept-caps"]);
+    assert_eq!(o.status, 0, "{}{}", o.out, o.err);
+    assert!(o.out.contains("note: `tidy` uses fs, which it is not granted"), "{}", o.out);
+    // Held at 0.1.1, the audit flags the version held for the step it took.
+    let o = siq(&user, &["pkg", "audit", "--registry", &regs]);
+    assert_eq!(o.status, 1, "{}{}", o.out, o.err);
+    assert!(o.out.contains("FLAGGED: the version held, 0.1.1, gained fs over 0.1.0"), "{}", o.out);
+    // The grant stays the root's: the dependency is not granted `fs` by being added.
+    assert!(read(&user.join("siq.lock")).contains("caps tidy\n"), "{}", read(&user.join("siq.lock")));
+    done(&dir);
+}
+
+#[test]
+fn selection_is_minimal_and_two_breaking_lines_are_an_error_naming_both_paths() {
+    let dir = scratch("solve");
+    let reg = dir.join("reg");
+    let regs = reg.to_str().unwrap().to_string();
+    for v in ["1.0.0", "1.1.0", "1.2.0", "2.0.0"] {
+        let p = lib(&dir, "tiny", v, "", "", PURE);
+        assert_eq!(publish(&p, &reg).status, 0, "{v}");
+    }
+    let a = lib(&dir, "alpha", "0.1.0", "", "tiny = \"1.1\"", "use tiny\n\npub fn a() -> Int {\n    tiny.one()\n}\n");
+    assert_eq!(publish(&a, &reg).status, 0);
+    let b = lib(&dir, "beta", "0.1.0", "", "tiny = \"2\"", "use tiny\n\npub fn b() -> Int {\n    tiny.one()\n}\n");
+    assert_eq!(publish(&b, &reg).status, 0);
+    let user = app(&dir, "use alpha\nprint(alpha.a())\n");
+    // `alpha` asks for tiny 1.1: the build holds 1.1.0, not the newer 1.2.0 that is in the registry.
+    let o = siq(&user, &["add", "alpha", "--registry", &regs]);
+    assert_eq!(o.status, 0, "{}{}", o.out, o.err);
+    assert!(read(&user.join("siq.lock")).contains("dep tiny 1.1.0 "), "{}", read(&user.join("siq.lock")));
+    assert_eq!(siq(&user, &["run", "--locked"]).out, "1\n");
+    // `beta` needs the other line of tiny: an error with both paths, and nothing changes.
+    let before = read(&user.join("siq.toml"));
+    let o = siq(&user, &["add", "beta", "--registry", &regs]);
+    assert_ne!(o.status, 0);
+    assert!(o.err.contains("two breaking lines of `tiny`") && o.err.contains("app -> alpha 0.1.0") && o.err.contains("app -> beta 0.1.0"), "{}", o.err);
+    assert_eq!(read(&user.join("siq.toml")), before);
+    // A minimum no release reaches, and a name that is not there (with the nearest ones).
+    let o = siq(&user, &["add", "tiny@1.9", "--registry", &regs]);
+    assert_ne!(o.status, 0);
+    assert!(o.err.contains("has no release that meets 1.9"), "{}", o.err);
+    let o = siq(&user, &["add", "tinny", "--registry", &regs]);
+    assert_ne!(o.status, 0);
+    assert!(o.err.contains("no package `tinny`") && o.err.contains("nearest names are tiny"), "{}", o.err);
+    // A frozen build refuses a dependency that was dropped from the lock.
+    let lock = read(&user.join("siq.lock"));
+    let cut: String = lock.lines().filter(|l| !l.contains("tiny")).map(|l| format!("{l}\n")).collect();
+    std::fs::write(user.join("siq.lock"), cut).unwrap();
+    let o = siq(&user, &["check", "--locked"]);
+    assert_ne!(o.status, 0, "{}", o.out);
+    assert!(o.err.contains("not in siq.lock"), "{}", o.err);
+    done(&dir);
+}
+
+#[test]
+fn lookalike_names_are_refused_and_near_names_are_noted() {
+    let dir = scratch("names");
+    let reg = dir.join("reg");
+    let regs = reg.to_str().unwrap().to_string();
+    assert_eq!(publish(&lib(&dir, "tinyjson", "0.1.0", "", "", PURE), &reg).status, 0);
+    // `0` for `o`, `1` for `l`, a missing underscore, `rn` for `m`: the same skeleton as a published name.
+    for (name, why) in [("tinyjs0n", "tinyjson"), ("tiny_json", "tinyjson")] {
+        let o = publish(&lib(&dir, name, "0.1.0", "", "", PURE), &reg);
+        assert_ne!(o.status, 0, "{name}");
+        assert!(o.err.contains("lookalike") && o.err.contains(why), "{name}: {}", o.err);
+    }
+    // A near name that is no lookalike is published with a note.
+    let o = publish(&lib(&dir, "tinyjsan", "0.1.0", "", "", PURE), &reg);
+    assert_eq!(o.status, 0, "{}{}", o.out, o.err);
+    assert!(o.err.contains("note:") && o.err.contains("tinyjson"), "{}", o.err);
+    // The command, with and without a registry.
+    let o = siq(&dir, &["pkg", "name", "tinyjs0n", "--registry", &regs]);
+    assert_eq!(o.status, 1);
+    assert!(o.out.contains("refused: `tinyjs0n` is a lookalike of the published `tinyjson` (both read as `tlnyjson`)"), "{}", o.out);
+    assert_eq!(siq(&dir, &["pkg", "name", "fresh_name"]).status, 0);
+    assert_eq!(siq(&dir, &["pkg", "name", "Bad-Name"]).status, 1);
+    // The skeleton is the same for names that differ by case, underscores or the lookalike letters (the rule that `Bad` and `bad` meet is in the grammar: lower case only).
+    for (a, b) in [("rn_ail", "mail"), ("vvork", "work"), ("l1b", "lib"), ("m0d", "mod")] {
+        let o = siq(&dir, &["pkg", "name", a]);
+        assert!(o.out.contains(&format!("skeleton `{}`", skeleton(b))), "{a}: {}", o.out);
+    }
+    done(&dir);
+}
+
+/// The skeleton of `pkgnames.sq`, written again here so that a change of either shows.
+fn skeleton(n: &str) -> String {
+    let s: String = n.chars().filter(|c| *c != '_').map(|c| match c {
+        '0' => 'o',
+        '1' | 'i' => 'l',
+        c => c,
+    }).collect();
+    s.replace("rn", "m").replace("vv", "w")
+}
+
+/// An archive by hand: `SIQPKG`, format 1, a method, then the records `name NUL len NUL body`.
+fn archive(method: u8, records: &[(&str, usize, &[u8])]) -> Vec<u8> {
+    let mut v = b"SIQPKG\x01".to_vec();
+    v.push(method);
+    for (name, len, body) in records {
+        v.extend_from_slice(name.as_bytes());
+        v.push(0);
+        v.extend_from_slice(len.to_string().as_bytes());
+        v.push(0);
+        v.extend_from_slice(body);
+    }
+    v
+}
+
+const TOML: &[u8] = b"[package]\nname = \"x\"\nversion = \"1.0.0\"\nedition = \"2027\"\n";
+
+#[test]
+fn a_malicious_archive_is_refused_at_unpack_and_writes_nothing_outside_the_target() {
+    let dir = scratch("evil");
+    let big = 5_000_000usize;
+    let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+        ("parent", archive(0, &[("siq.toml", TOML.len(), TOML), ("../evil.txt", 1, b"x")]), "a name with the segment `..`"),
+        ("deep parent", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/../../evil.txt", 1, b"x")]), "a name with the segment `..`"),
+        ("absolute", archive(0, &[("siq.toml", TOML.len(), TOML), ("/tmp/evil.txt", 1, b"x")]), "an absolute path"),
+        ("drive", archive(0, &[("siq.toml", TOML.len(), TOML), ("C:/evil.txt", 1, b"x")]), "an absolute path"),
+        ("stream", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/a.sq:evil", 1, b"x")]), "a `:`"),
+        ("backslash", archive(0, &[("siq.toml", TOML.len(), TOML), ("src\\..\\evil.txt", 1, b"x")]), "a `\\`"),
+        ("device", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/nul.sq", 1, b"x")]), "a Windows device"),
+        ("dots", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/.../x", 1, b"x")]), "segment"),
+        ("empty segment", archive(0, &[("siq.toml", TOML.len(), TOML), ("src//x", 1, b"x")]), "empty segment"),
+        ("duplicate", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/a.sq", 1, b"x"), ("src/a.sq", 1, b"y")]), "appears twice"),
+        ("case duplicate", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/a.sq", 1, b"x"), ("src/A.sq", 1, b"y")]), "appears twice"),
+        ("not first", archive(0, &[("src/a.sq", 1, b"x"), ("siq.toml", TOML.len(), TOML)]), "not `siq.toml`"),
+        ("huge declared size", archive(0, &[("siq.toml", 999_999_999, TOML)]), "limit is 4194304"),
+        ("over one file", archive(0, &[("siq.toml", big, TOML)]), "limit is 4194304"),
+        ("lying length", archive(0, &[("siq.toml", TOML.len() + 100, TOML)]), "a cut or a lying length"),
+        ("truncated name", {
+            let mut v = archive(0, &[]);
+            v.extend_from_slice(b"siq.to");
+            v
+        }, "no name end"),
+        ("trailing bytes", {
+            let mut v = archive(0, &[("siq.toml", TOML.len(), TOML)]);
+            v.extend_from_slice(b"junk");
+            v
+        }, "no name end"),
+        ("compressed (ratio bomb)", archive(1, &[("siq.toml", TOML.len(), TOML)]), "not read by this siq"),
+        ("magic", b"PK\x03\x04junkjunkjunk".to_vec(), "no `SIQPKG` header"),
+        ("format", {
+            let mut v = archive(0, &[("siq.toml", TOML.len(), TOML)]);
+            v[6] = 9;
+            v
+        }, "archive format 9"),
+        ("short", b"SIQ".to_vec(), "too short"),
+    ];
+    for (label, bytes, words) in cases {
+        let work = dir.join(label.replace(' ', "_"));
+        std::fs::create_dir_all(work.join("target")).unwrap();
+        let file = work.join("bad.siqpkg");
+        std::fs::write(&file, &bytes).unwrap();
+        let into = work.join("target/pkg");
+        let o = siq(&work, &["pkg", "unpack", file.to_str().unwrap(), "--into", into.to_str().unwrap()]);
+        assert_ne!(o.status, 0, "{label}: {}", o.out);
+        assert!(o.err.contains(words), "{label}: wanted `{words}` in {}", o.err);
+        assert!(!into.exists(), "{label}: nothing is written for an archive that is refused");
+        assert!(!work.join("evil.txt").exists() && !work.join("target/evil.txt").exists() && !dir.join("evil.txt").exists(), "{label}");
+    }
+    // Too many files: 2,001 empty ones.
+    let mut recs: Vec<(String, usize)> = vec![("siq.toml".to_string(), TOML.len())];
+    for i in 0..2001 {
+        recs.push((format!("src/f{i}.sq"), 0));
+    }
+    let mut v = b"SIQPKG\x01\x00".to_vec();
+    for (k, (n, len)) in recs.iter().enumerate() {
+        v.extend_from_slice(format!("{n}\0{len}\0").as_bytes());
+        if k == 0 {
+            v.extend_from_slice(TOML);
+        }
+    }
+    let file = dir.join("many.siqpkg");
+    std::fs::write(&file, v).unwrap();
+    let o = siq(&dir, &["pkg", "unpack", file.to_str().unwrap()]);
+    assert_ne!(o.status, 0);
+    assert!(o.err.contains("more than 2000 files"), "{}", o.err);
+    // A good archive extracts, below the target only.
+    let good = archive(0, &[("siq.toml", TOML.len(), TOML), ("src/lib.sq", 3, b"//\n")]);
+    std::fs::write(dir.join("good.siqpkg"), &good).unwrap();
+    let o = siq(&dir, &["pkg", "unpack", dir.join("good.siqpkg").to_str().unwrap(), "--into", dir.join("out/pkg").to_str().unwrap()]);
+    assert_eq!(o.status, 0, "{}{}", o.out, o.err);
+    assert_eq!(read(&dir.join("out/pkg/src/lib.sq")), "//\n");
+    let o = siq(&dir, &["pkg", "unpack", dir.join("good.siqpkg").to_str().unwrap(), "--into", dir.join("out/pkg").to_str().unwrap()]);
+    assert_ne!(o.status, 0, "an existing, non-empty target is refused");
+    done(&dir);
+}
+
+#[test]
+fn a_malicious_release_in_a_registry_places_nothing_outside_the_package_directory() {
+    let dir = scratch("evilreg");
+    let reg = dir.join("reg");
+    let regs = reg.to_str().unwrap().to_string();
+    assert_eq!(publish(&lib(&dir, "tidy", "0.1.0", "", "", PURE), &reg).status, 0);
+    // A blob whose stream hashes to its name (so the registry's own checks pass) but holds a name that climbs out.
+    let stream = {
+        let mut v = Vec::new();
+        v.extend_from_slice(format!("siq.toml\0{}\0", TOML.len()).as_bytes());
+        v.extend_from_slice(TOML);
+        v.extend_from_slice(b"../../escaped.txt\x001\0x");
+        v
+    };
+    let hash = common::sha256::hex(&common::sha256::sha256(&stream));
+    let mut blob = b"SIQPKG\x01\x00".to_vec();
+    blob.extend_from_slice(&stream);
+    std::fs::write(reg.join("blobs").join(format!("{hash}.siqpkg")), blob).unwrap();
+    std::fs::create_dir_all(reg.join("index/ev")).unwrap();
+    std::fs::write(reg.join("index/ev/evil"), format!("format 1\npackage evil\nrelease 1.0.0 {hash} size={} edition=2027 caps=- uses=- deps=-\n", stream.len())).unwrap();
+    let user = app(&dir, "print(1)\n");
+    let o = siq(&user, &["add", "evil", "--registry", &regs]);
+    assert_ne!(o.status, 0, "{}", o.out);
+    assert!(o.err.contains("a name with the segment `..`"), "{}", o.err);
+    assert!(!user.join(".siq/pkg/evil").exists(), "the copy was not made");
+    for p in [dir.join("escaped.txt"), user.join("escaped.txt"), user.join(".siq/escaped.txt"), user.join(".siq/pkg/escaped.txt")] {
+        assert!(!p.exists(), "{}", p.display());
+    }
+    assert!(!read(&user.join("siq.toml")).contains("evil"));
+    done(&dir);
+}

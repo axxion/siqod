@@ -15,31 +15,30 @@ use pkg.ast
 use pkg.manifest
 use pkg.parser
 use pkg.srcread
-use pkg.sha256
+use std.hash
 pub const LOCK="siq.lock"
-/// The hash of a package: its manifest and sources, by relative path, with line breaks normalized, so the same
-/// content hashes the same on every machine.
-pub fn package_hash(p:manifest.Package)->Str!fs!net{
+/// The canonical stream of a package: its manifest and sources, by relative path, with line breaks normalized, so the same
+/// content gives the same bytes on every machine. Each file is `PATH NUL LENGTH NUL BODY`, an embedded file `embed PATH NUL LENGTH NUL
+/// BYTES` after the source that names it. The hash of a package is the SHA-256 of this stream (`siqpkg.sq` writes it as an archive).
+pub fn canonical_stream(p:manifest.Package)->Str!fs!net{
 var files=[manifest.join(p.root,"siq.toml")]
 for f in manifest.sources(p){
 files.push(f)
 }
-var data:List[Int]=[]
+var parts:List[Str]=[]
 var embedded:List[Str]=[]
 let prefix=if p.root=="."{""}else{"{p.root}/"}
 for f in files{
-let rel=if f.starts_with(prefix){f.byte_slice(prefix.byte_len(),f.byte_len())}else{f}
+let rel0=if f.starts_with(prefix){f.byte_slice(prefix.byte_len(),f.byte_len())}else{f}
+// A package at `.` lists its files as `./src/x.sq`: the stream names them the same as one found at another place.
+let rel=if rel0.starts_with("./"){rel0.byte_slice(2,rel0.byte_len())}else{rel0}
 let raw=match fs.read_text(f){
 ok(t)=>t
 err(_)=>""
 }
 let body=raw.replace("\r\n","\n")
-for b in sha256.bytes_of("{rel}\0{body.byte_len()}\0"){
-data.push(b)
-}
-for b in sha256.bytes_of(body){
-data.push(b)
-}
+parts.push("{rel}\0{body.byte_len()}\0")
+parts.push(body)
 // The files a source embeds (`comptime embed("path")`) are part of the package: their bytes as they are.
 if f.ends_with(".sq"){
 for e in parser.embed_paths(raw,0,raw.byte_len()){
@@ -59,17 +58,18 @@ let bytes=match srcread.raw(path){
 ok(t)=>t
 err(_)=>""
 }
-let erel=if path.starts_with(prefix){path.byte_slice(prefix.byte_len(),path.byte_len())}else{path}
-for b in sha256.bytes_of("embed {erel}\0{bytes.byte_len()}\0"){
-data.push(b)
-}
-for b in sha256.bytes_of(bytes){
-data.push(b)
+let erel0=if path.starts_with(prefix){path.byte_slice(prefix.byte_len(),path.byte_len())}else{path}
+let erel=if erel0.starts_with("./"){erel0.byte_slice(2,erel0.byte_len())}else{erel0}
+parts.push("embed {erel}\0{bytes.byte_len()}\0")
+parts.push(bytes)
 }
 }
 }
+Str.join_all(parts)
 }
-sha256.hex(sha256.hash(data))
+/// The hash of a package: the SHA-256 of its canonical stream, as 64 hexadecimal digits.
+pub fn package_hash(p:manifest.Package)->Str!fs!net{
+hash.hex(hash.sha256_bytes(canonical_stream(p).to_bytes()).to_list())
 }
 pub struct LockDep{
 pub name:Str
@@ -432,6 +432,35 @@ out="{out}{c}"
 }
 out
 }
+/// A package of a registry is pinned by its hash and never re-pinned quietly (`siq add` and `siq pkg fetch` write it): one that is not in the lock, or whose vendored copy no longer hashes to the lock's line, is an error in every mode.
+fn registry_check(resolved:List[manifest.Resolved],current:List[LockDep],lock:Opt[Lock])->Res[(),Str]{
+for r in resolved{
+if not r.registry{
+continue
+}
+let name=r.package.manifest.name
+let now=match find(current,name){
+some(d)=>d
+none=>continue
+}
+let pinned=match lock{
+some(l)=>find(l.deps,name)
+none=>none
+}
+match pinned{
+some(d)=>{
+if d.hash!=now.hash{
+return err("dependency `{name}` comes from a registry: `{r.package.root}` hashes to {short_hash(now.hash)} but {LOCK} pins {short_hash(d.hash)} (the vendored copy or the lock was changed); `siq pkg verify` says which, `siq pkg fetch --force` restores the copy the lock names")
+}
+if d.version!=now.version{
+return err("dependency `{name}` comes from a registry: `{r.package.root}` is version {now.version} but {LOCK} pins {d.version}; `siq pkg fetch --force` restores the locked one, `siq add {name}@{now.version}` moves the lock")
+}
+}
+none=>return err("dependency `{name}` comes from a registry and is not in {LOCK}: `siq add {name} --registry DIR` locks it (a registry package is never pinned by a build)")
+}
+}
+ok(())
+}
 /// The lock after a build: every dependency is a package on disk (`path`, there is no fetching yet), so its hash is not
 /// a promise made by somebody else: an edit of it, a `siq fmt` of it, a new dependency or a removed one is written to
 /// `siq.lock` quietly, with the API baseline of a release kept (a lock that cannot be written, a read-only directory,
@@ -448,7 +477,9 @@ out
 /// difference is the error.
 pub fn verify(p:manifest.Package,resolved:List[manifest.Resolved],policy:Policy)->Res[(),Str]!fs!net!stdio{
 let current=current_deps(resolved)
-let lock=match read(p.root)?{
+let pinned=read(p.root)?
+registry_check(resolved,current,pinned)?
+let lock=match pinned{
 some(l)=>l
 none=>{
 // A package without dependencies needs no lock; one that has dependencies is not yet pinned.

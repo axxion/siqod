@@ -1,0 +1,905 @@
+// `siq pkg pack|publish|fetch|verify|audit|sbom|name` and `siq add`: the local registry (`docs/registry.md`, `siq topic registry`). Everything is offline: a registry is a directory.
+use std.fs
+use std.io
+use std.env
+use pkg.manifest
+use pkg.lockfile
+use pkg.siqpkg
+use pkg.registry
+use pkg.pkgsolve
+use pkg.pkgnames
+use pkg.proc
+// The value after a flag (`--registry DIR`), if the flag is there.
+fn option(args:List[Str],flag:Str)->Opt[Str]{
+for k in 0..args.len(){
+if args[k]==flag and k+1<args.len(){
+return some(args[k+1])
+}
+}
+none
+}
+// The arguments that are neither flags nor the values of flags (`-o FILE`, `--registry DIR`, `--grant LIST`, `--out FILE`).
+fn plain(args:List[Str])->List[Str]{
+var out:List[Str]=[]
+var skip=false
+for a in args{
+if skip{
+skip=false
+continue
+}
+if["--registry","--grant","-o","--out"].contains(a){
+skip=true
+continue
+}
+if a.starts_with("-"){
+continue
+}
+out.push(a)
+}
+out
+}
+fn die(message:Str,code:Int)!io!unsafe!ffi{
+io.eprint("error: {message}")
+proc.quit(code)
+}
+fn the_package(dir:Str)->Res[manifest.Package,Str]!fs{
+match manifest.find(dir){
+ok(found)=>{
+match found{
+some(p)=>ok(p)
+none=>err("no `siq.toml` in `{dir}` or above")
+}
+}
+err(e)=>err(e)
+}
+}
+// The registry directory: `--registry DIR`, else `SIQ_REGISTRY`, else the one the package's own dependencies name.
+fn registry_of(args:List[Str],p:manifest.Package)->Opt[Str]!env{
+match option(args,"--registry"){
+some(d)=>return some(d)
+none=>{}
+}
+match env.get("SIQ_REGISTRY"){
+some(v)=>{
+if v!=""{
+return some(v)
+}
+}
+none=>{}
+}
+for d in p.manifest.deps{
+match d.registry{
+some(r)=>return some(r)
+none=>{}
+}
+}
+none
+}
+fn short(h:Str)->Str{
+h.byte_slice(0,12)
+}
+// `[a, b]` for a list, `none` for an empty one.
+fn shown(items:List[Str])->Str{
+if items.is_empty(){
+"none"
+}else{
+items.join(" ")
+}
+}
+// Whether the capability `c` is covered by `held` (`io` covers `fs`, ...).
+fn held(have:List[Str],c:Str)->Bool{
+have.contains(c)or manifest.covers(have,c)
+}
+fn cache_path(root:Str,hash:Str)->Str{
+manifest.join(root,".siq/cache/{hash}.siqpkg")
+}
+fn vendor_path(root:Str,name:Str)->Str{
+manifest.join(root,".siq/pkg/{name}")
+}
+fn mkdirs(path:Str)->Res[(),Str]!fs{
+if fs.exists(path){
+return ok(())
+}
+match siqpkg.last_slash(path){
+some(i)=>{
+if i>0{
+mkdirs(path.byte_slice(0,i))?
+}
+}
+none=>{}
+}
+match fs.create_dir(path){
+ok(_)=>ok(())
+err(_)=>err("cannot create the directory `{path}`")
+}
+}
+/// `siq pkg SUBCOMMAND ...`.
+pub fn cli(args:List[Str])!fs!net!io!unsafe!ffi!env{
+let sub=if args.len()>1{args[1]}else{""}
+let rest=args.drop(2)
+let result=if sub=="pack"{
+pack_cmd(rest)
+}else if sub=="publish"{
+publish_cmd(rest)
+}else if sub=="fetch"{
+fetch_cmd(rest)
+}else if sub=="verify"{
+verify_cmd(rest)
+}else if sub=="audit"{
+audit_cmd(rest)
+}else if sub=="sbom"{
+sbom_cmd(rest)
+}else if sub=="name"{
+name_cmd(rest)
+}else if sub=="unpack"{
+unpack_cmd(rest)
+}else{
+err("usage: siq pkg pack|publish|unpack|fetch|verify|audit|sbom|name (`siq topic registry`)")
+}
+match result{
+ok(code)=>{
+if code!=0{
+proc.quit(code)
+}
+}
+err(message)=>die(message,if sub==""or not["pack","publish","unpack","fetch","verify","audit","sbom","name"].contains(sub){2}else{1})
+}
+}
+fn pack_cmd(args:List[Str])->Res[Int,Str]!fs!net!io{
+let free=plain(args)
+let p=the_package(if free.is_empty(){"."}else{free[0]})?
+let archive=siqpkg.pack(p)?
+let u=siqpkg.unpack(archive)?
+let out=match option(args,"-o"){
+some(f)=>f
+none=>manifest.join(p.root,"target/{p.manifest.name}-{p.manifest.version}.siqpkg")
+}
+match siqpkg.last_slash(out){
+some(i)=>{
+if i>0{
+mkdirs(out.byte_slice(0,i))?
+}
+}
+none=>{}
+}
+match fs.write_atomic(out,archive){
+ok(_)=>{}
+err(_)=>return err("cannot write `{out}`")
+}
+print("packed {p.manifest.name} {p.manifest.version}: {u.entries.len()} files, {u.stream_len} bytes, hash {u.hash}")
+print("  {out}")
+ok(0)
+}
+// `siq pkg unpack FILE [--into DIR]`: reads an archive under every limit and prints its identity; with `--into` writes the files into a new or empty directory.
+fn unpack_cmd(args:List[Str])->Res[Int,Str]!fs!io{
+let free=plain(args)
+if free.is_empty(){
+return err("usage: siq pkg unpack FILE [--into DIR]")
+}
+let data=match fs.read_bytes(free[0]){
+ok(d)=>d
+err(_)=>return err("cannot read `{free[0]}`")
+}
+let u=siqpkg.unpack(data)?
+print("{u.hash} {u.entries.len()} files, {u.stream_len} bytes")
+match option(args,"--into"){
+some(dir)=>{
+let n=siqpkg.extract(u,dir)?
+print("wrote {n} files into {dir}")
+}
+none=>{}
+}
+ok(0)
+}
+fn publish_cmd(args:List[Str])->Res[Int,Str]!fs!net!io{
+let free=plain(args)
+let p=the_package(if free.is_empty(){"."}else{free[0]})?
+let dir=match registry_of(args,p){
+some(d)=>d
+none=>return err("`siq pkg publish` needs `--registry DIR` (or SIQ_REGISTRY)")
+}
+let done=registry.publish(dir,p)?
+for n in done.notes{
+io.eprint("note: {n}")
+}
+if done.fresh{
+print("published {done.rel.name} {done.rel.version}: hash {done.rel.hash}, {done.rel.size} bytes, edition {done.rel.edition}, caps {shown(done.rel.caps)}")
+}else{
+print("{done.rel.name} {done.rel.version} is already published with this hash ({short(done.rel.hash)}): nothing written")
+}
+ok(0)
+}
+// The pieces of the text of `siq.toml` as lines, with the one line of the dependency `name` set to `entry`: replaced if the table has it, appended to the table, or a new `[deps]` table.
+fn set_dep_line(text:Str,name:Str,entry:Str)->Str{
+var lines=text.split("\n")
+var at=-1
+for i in 0..lines.len(){
+if lines[i].trim()=="[deps]"{
+at=i
+}
+}
+if at<0{
+var body=text
+if not body.ends_with("\n"){
+body=body+"\n"
+}
+return"{body}\n[deps]\n{entry}\n"
+}
+var end=lines.len()
+for i in at+1..lines.len(){
+if end==lines.len()and lines[i].trim().starts_with("["){
+end=i
+}
+}
+for i in at+1..end{
+let t=lines[i].trim()
+if t.starts_with("{name} ")or t.starts_with("{name}=")or t.starts_with("{name}\t"){
+lines.set(i,entry)
+return lines.join("\n")
+}
+}
+var last=at
+for i in at+1..end{
+if not lines[i].trim().is_empty(){
+last=i
+}
+}
+lines.insert(last+1,entry)
+lines.join("\n")
+}
+fn dep_entry(name:Str,version:Str,reg:Str,caps:List[Str])->Str{
+var parts=["version = \"{version}\"","registry = \"{reg}\""]
+if not caps.is_empty(){
+var q:List[Str]=[]
+for c in caps{
+q.push("\"{c}\"")
+}
+parts.push("caps = [{q.join(", ")}]")
+}
+"{name} = \{ {parts.join(", ")} }"
+}
+// The index of every name reachable from `names` through any release, as the solver wants it.
+fn load_index(reg:Str,names:List[Str])->Res[Map[Str,List[pkgsolve.Rel]],Str]!fs{
+var index:Map[Str,List[pkgsolve.Rel]]=Map.new()
+var queue=names
+var head=0
+while head<queue.len(){
+let n=queue[head]
+head+=1
+if index.contains(n){
+continue
+}
+if not registry.valid_name(n){
+continue
+}
+let rels=registry.releases(reg,n)?
+if rels.is_empty(){
+continue
+}
+let _old=index.insert(n,rels)
+for r in rels{
+for d in r.deps{
+queue.push(pkgsolve.split_dep(d).0)
+}
+}
+}
+ok(index)
+}
+// What a dependency may not gain without a word: effects of `now` that `before` did not have.
+fn gained(before:pkgsolve.Rel,now:pkgsolve.Rel)->List[Str]{
+var out:List[Str]=[]
+for c in now.caps{
+if not held(before.caps,c)and not out.contains(c){
+out.push(c)
+}
+}
+for u in now.uses{
+if not held(before.uses,u)and not held(before.caps,u)and not out.contains(u){
+out.push(u)
+}
+}
+out
+}
+// Makes `.siq/pkg/NAME` hold the release: from the cache if it is there, else from the registry. The archive is read back and judged first, the tree is written fresh, and its hash must be the release's.
+fn vendor(root:Str,reg:Opt[Str],name:Str,version:Str,hash:Str,force:Bool)->Res[Str,Str]!fs!net{
+let dir=vendor_path(root,name)
+if fs.exists("{dir}/siq.toml")and not force{
+match manifest.read_package(dir){
+ok(q)=>{
+if q.manifest.version==version and lockfile.package_hash(q)==hash{
+return ok("kept")
+}
+}
+err(_)=>{}
+}
+}
+let cached=cache_path(root,hash)
+var archive:Bytes=Bytes.of([])
+var from_cache=false
+if fs.exists(cached){
+match fs.read_bytes(cached){
+ok(d)=>{
+match siqpkg.identity(d){
+ok(h)=>{
+if h==hash{
+archive=d
+from_cache=true
+}
+}
+err(_)=>{}
+}
+}
+err(_)=>{}
+}
+}
+if not from_cache{
+let r=match reg{
+some(x)=>x
+none=>return err("`{name}` {version} is not in `.siq/cache` and no registry is named (`--registry DIR` or SIQ_REGISTRY)")
+}
+registry.open(r)?
+archive=registry.blob(r,hash)?
+}
+let u=siqpkg.unpack(archive)?
+if u.hash!=hash{
+return err("the archive of `{name}` {version} has hash {u.hash}, not {hash}")
+}
+siqpkg.remove_tree(dir)?
+mkdirs(dir)?
+let _n=siqpkg.extract(u,dir)?
+let q=match manifest.read_package(dir){
+ok(x)=>x
+err(e)=>{
+siqpkg.remove_tree(dir)?
+return err("the archive of `{name}` {version} holds a manifest that cannot be read: {e}")
+}
+}
+if q.manifest.name!=name or q.manifest.version!=version{
+siqpkg.remove_tree(dir)?
+return err("the archive {short(hash)} is `{q.manifest.name}` {q.manifest.version}, not `{name}` {version}")
+}
+let h=lockfile.package_hash(q)
+if h!=hash{
+siqpkg.remove_tree(dir)?
+return err("the files of `{name}` {version} hash to {h} after unpacking, not {hash}: the archive holds something the package hash does not cover; refused")
+}
+if not from_cache{
+mkdirs(manifest.join(root,".siq/cache"))?
+match fs.write_atomic(cached,archive){
+ok(_)=>{}
+err(_)=>return err("cannot write `{cached}`")
+}
+}
+ok("fetched")
+}
+fn add_cmd(args:List[Str])->Res[Int,Str]!fs!net!io!env!stdio{
+let free=plain(args)
+if free.is_empty(){
+return err("usage: siq add NAME[@REQ] --registry DIR [--grant LIST] [--accept-caps]")
+}
+let(name,asked)=match free[0].find("@"){
+some(i)=>(free[0].byte_slice(0,i),free[0].byte_slice(i+1,free[0].byte_len()))
+none=>(free[0],"")
+}
+let p=the_package(".")?
+if not registry.valid_name(name){
+return err("`{name}` is not a package name (lower-case letters, digits and `_`)")
+}
+// A registry is written into `siq.toml` with `/` (a `\` would be an escape there), which every system reads.
+let reg=match registry_of(args,p){
+some(r)=>r.replace("\\","/")
+none=>return err("`siq add` needs `--registry DIR` (or SIQ_REGISTRY)")
+}
+registry.open(reg)?
+let rels=registry.releases(reg,name)?
+if rels.is_empty(){
+let near=pkgnames.nearest(name,registry.names(reg))
+let hint=if near.is_empty(){""}else{"; the nearest names are {near.join(", ")}"}
+return err("the registry has no package `{name}`{hint} (a name is never guessed)")
+}
+if asked!=""{
+var ok_req=true
+for part in asked.split("."){
+if part.is_empty()or part.byte_len()>9{
+ok_req=false
+}
+}
+if not ok_req or asked.split(".").len()>3{
+return err("requirement `{asked}` must look like `1`, `1.2` or `1.2.3`")
+}
+}
+// The newest release that meets the request (the build then holds the smallest that meets the minimum written here).
+let sorted=pkgsolve.newest_first(rels)
+var chosen:Opt[pkgsolve.Rel]=none
+for r in sorted{
+if chosen.is_none()and(asked==""or pkgsolve.meets(r.version,asked)){
+chosen=some(r)
+}
+}
+let pick=match chosen{
+some(r)=>r
+none=>return err("`{name}` has no release that meets {asked}: it has {sorted[sorted.len()-1].version} to {sorted[0].version}")
+}
+let old_text=match fs.read_text(manifest.join(p.root,"siq.toml")){
+ok(t)=>t
+err(_)=>return err("cannot read siq.toml")
+}
+var caps:List[Str]=[]
+for d in p.manifest.deps{
+if d.name==name{
+caps=d.caps
+}
+}
+match option(args,"--grant"){
+some(list)=>{
+for c in list.split(","){
+if c!=""and not caps.contains(c){
+caps.push(c)
+}
+}
+}
+none=>{}
+}
+let accept=args.contains("--accept-caps")
+// The requirements of the root: every dependency by version, the new one as asked.
+var roots:List[(Str,Str)]=[]
+var names:List[Str]=[name]
+for d in p.manifest.deps{
+if d.path.is_none()and d.name!=name{
+roots.push((d.name,d.version.unwrap_or("0")))
+names.push(d.name)
+}
+}
+roots.push((name,pick.version))
+roots.sort()
+let index=load_index(reg,names)?
+let solved=pkgsolve.solve(p.manifest.name,roots,index)?
+// What the lock holds now: a dependency that moves to a release which gained an effect is stopped unless it is accepted.
+let before=lockfile.read(p.root)?.unwrap_or(lockfile.empty())
+var stops:List[Str]=[]
+for r in solved{
+for d in before.deps{
+if d.name==r.name and d.version!=r.version{
+var old=pkgsolve.Rel{name:d.name,version:d.version,hash:d.hash,size:0,edition:"",caps:d.caps,uses:d.uses,deps:[]}
+match index.get(r.name){
+some(all)=>{
+for a in all{
+if a.version==d.version{
+old=a
+}
+}
+}
+none=>{}
+}
+let g=gained(old,r)
+if not g.is_empty(){
+stops.push("`{r.name}` {d.version} -> {r.version} gains {g.join(", ")}")
+}
+}
+}
+}
+if not stops.is_empty()and not accept{
+return err("{stops.join("; ")}: a dependency that asks for more than before is not taken quietly; `siq add {name} --accept-caps` takes it after you have read what it does (`siq pkg audit`)")
+}
+// Write the dependencies: the copies first (nothing in the package changes if one fails), then the manifest, the lock.
+var report:List[Str]=[]
+for r in solved{
+let how=vendor(p.root,some(reg),r.name,r.version,r.hash,false)?
+report.push("{r.name} {r.version} ({how})")
+}
+let entry=dep_entry(name,pick.version,reg,caps)
+let new_text=set_dep_line(old_text,name,entry)
+match fs.write_atomic(manifest.join(p.root,"siq.toml"),new_text.to_bytes()){
+ok(_)=>{}
+err(_)=>return err("cannot write siq.toml")
+}
+let after=match the_package("."){
+ok(q)=>q
+err(e)=>{
+let _undo=fs.write_atomic(manifest.join(p.root,"siq.toml"),old_text.to_bytes())
+return err(e)
+}
+}
+let resolved=match manifest.resolve_deps(after){
+ok(r)=>r
+err(e)=>{
+let _undo=fs.write_atomic(manifest.join(p.root,"siq.toml"),old_text.to_bytes())
+return err("{e} (siq.toml is as it was)")
+}
+}
+let current=lockfile.current_deps(resolved)
+match lockfile.write(p.root,lockfile.Lock{deps:current,api:before.api}){
+ok(_)=>{}
+err(e)=>return err(e)
+}
+print("added {name} {pick.version} (hash {short(pick.hash)}) from {reg}")
+for line in report{
+print("  {line}")
+}
+for d in current{
+var unmet:List[Str]=[]
+for u in d.uses{
+if not held(d.caps,u){
+unmet.push(u)
+}
+}
+if not unmet.is_empty(){
+print("note: `{d.name}` uses {unmet.join(", ")}, which it is not granted: `siq add {name} --grant {unmet.join(",")}` grants it, or leave it denied (E0214 says where it is used)")
+}
+}
+ok(0)
+}
+/// `siq add NAME[@REQ] --registry DIR [--grant LIST] [--accept-caps]`.
+pub fn add_cli(args:List[Str])!fs!net!io!unsafe!ffi!env!stdio{
+match add_cmd(args.drop(1)){
+ok(_)=>{}
+err(message)=>die(message,1)
+}
+}
+fn lock_of(p:manifest.Package)->Res[lockfile.Lock,Str]!fs{
+match lockfile.read(p.root)?{
+some(l)=>ok(l)
+none=>err("no {lockfile.LOCK}: nothing is pinned yet (`siq add NAME --registry DIR` or `siq lock`)")
+}
+}
+fn fetch_cmd(args:List[Str])->Res[Int,Str]!fs!net!io!env{
+let p=the_package(".")?
+let l=lock_of(p)?
+let reg=registry_of(args,p)
+let force=args.contains("--force")
+var n=0
+// A dependency of the lock comes from a registry when the manifest names it by version alone, or when it is reached only through such a package and the cache or the registry has it.
+for d in l.deps{
+var direct=false
+var by_version=false
+for m in p.manifest.deps{
+if m.name==d.name{
+direct=true
+if m.path.is_none(){
+by_version=true
+}
+}
+}
+if direct and not by_version{
+continue
+}
+if not direct{
+var known=fs.exists(cache_path(p.root,d.hash))
+match reg{
+some(dir)=>{
+if registry.open(dir).is_ok(){
+for x in registry.releases(dir,d.name)?{
+if x.version==d.version and x.hash==d.hash{
+known=true
+}
+}
+}
+}
+none=>{}
+}
+if not known{
+continue
+}
+}
+let how=vendor(p.root,reg,d.name,d.version,d.hash,force)?
+print("{d.name} {d.version}: {how}")
+n+=1
+}
+print("{n} registry packages match {lockfile.LOCK}")
+ok(0)
+}
+// Every file below `dir`, relative, sorted.
+fn files_under(dir:Str,rel:Str,mut out:List[Str])!fs{
+match fs.list_dir(dir){
+ok(names)=>{
+for n in names{
+let at="{dir}/{n}"
+let r=if rel==""{n}else{"{rel}/{n}"}
+match fs.list_dir(at){
+ok(_)=>files_under(at,r,mut out)
+err(_)=>out.push(r)
+}
+}
+}
+err(_)=>{}
+}
+}
+fn verify_cmd(args:List[Str])->Res[Int,Str]!fs!net!io!env{
+let p=the_package(".")?
+let l=lock_of(p)?
+let reg=registry_of(args,p)
+let resolved=manifest.resolve_deps(p)?
+var findings:List[Str]=[]
+var checked=0
+for r in resolved{
+if not r.registry{
+continue
+}
+let name=r.package.manifest.name
+var pinned:Opt[lockfile.LockDep]=none
+for d in l.deps{
+if d.name==name{
+pinned=some(d)
+}
+}
+let d=match pinned{
+some(x)=>x
+none=>{
+findings.push("`{name}` is vendored but not in {lockfile.LOCK}")
+continue
+}
+}
+checked+=1
+let tree=lockfile.package_hash(r.package)
+if tree!=d.hash{
+findings.push("`{name}` {d.version}: the copy in `{r.package.root}` hashes to {short(tree)}, the lock pins {short(d.hash)}: the copy was changed (or the lock was)")
+}
+let cached=cache_path(p.root,d.hash)
+if fs.exists(cached){
+match fs.read_bytes(cached){
+ok(data)=>{
+match siqpkg.unpack(data){
+ok(u)=>{
+if u.hash!=d.hash{
+findings.push("`{name}` {d.version}: the archive in the cache hashes to {short(u.hash)}, not {short(d.hash)}: it was replaced")
+}else{
+var on_disk:List[Str]=[]
+files_under(r.package.root,"",mut on_disk)
+var listed:List[Str]=[]
+for e in u.entries{
+if e.embedded{
+listed.push(e.name)
+continue
+}
+listed.push(e.name)
+match fs.read_bytes("{r.package.root}/{e.name}"){
+ok(now)=>{
+if now.len()!=e.data.len()or(not e.name.ends_with(".sq")and not e.name.ends_with(".toml")and now!=e.data){
+findings.push("`{name}` {d.version}: `{e.name}` differs from the archive")
+}else if(e.name.ends_with(".sq")or e.name.ends_with(".toml"))and now.text().unwrap_or("").replace("\r\n","\n").to_bytes()!=e.data{
+findings.push("`{name}` {d.version}: `{e.name}` differs from the archive")
+}
+}
+err(_)=>findings.push("`{name}` {d.version}: `{e.name}` of the archive is missing in the copy")
+}
+}
+for f in on_disk{
+if not listed.contains(f){
+findings.push("`{name}` {d.version}: `{f}` is in the copy but not in the archive")
+}
+}
+}
+}
+err(why)=>findings.push("`{name}` {d.version}: the archive in the cache cannot be read: {why}")
+}
+}
+err(_)=>findings.push("`{name}` {d.version}: the archive in the cache cannot be read")
+}
+}else if reg.is_none(){
+findings.push("`{name}` {d.version}: no archive in `.siq/cache` and no registry to compare with (`--registry DIR`)")
+}
+match reg{
+some(dir)=>{
+match registry.open(dir){
+ok(_)=>{
+let rels=registry.releases(dir,name)?
+var found=false
+for x in rels{
+if x.version==d.version{
+found=true
+if x.hash!=d.hash{
+findings.push("`{name}` {d.version}: the registry lists hash {short(x.hash)} for this version, the lock pins {short(d.hash)}")
+}
+}
+}
+if not found{
+findings.push("`{name}` {d.version}: the registry does not list this version")
+}else{
+match registry.blob(dir,d.hash){
+ok(_)=>{}
+err(why)=>findings.push("`{name}` {d.version}: {why}")
+}
+}
+}
+err(why)=>findings.push(why)
+}
+}
+none=>{}
+}
+}
+for f in findings{
+print("tampered or changed: {f}")
+}
+if findings.is_empty(){
+print("ok: {checked} registry packages match {lockfile.LOCK}")
+return ok(0)
+}
+print("{findings.len()} findings")
+ok(1)
+}
+fn audit_cmd(args:List[Str])->Res[Int,Str]!fs!io!env{
+let p=the_package(".")?
+let l=lock_of(p)?
+let reg=registry_of(args,p)
+let resolved=manifest.resolve_deps(p)?
+var errors=0
+var warnings=0
+for r in resolved{
+let name=r.package.manifest.name
+var pinned:Opt[lockfile.LockDep]=none
+for d in l.deps{
+if d.name==name{
+pinned=some(d)
+}
+}
+let d=match pinned{
+some(x)=>x
+none=>{
+print("error: `{name}` is not in {lockfile.LOCK}")
+errors+=1
+continue
+}
+}
+let declared=r.package.manifest.allow
+print("{name} {d.version}: declares {shown(declared)}, granted {shown(d.caps)}, uses {shown(d.uses)}")
+for u in d.uses{
+if not held(declared,u)and u!="panic"{
+print("  warning: uses {u} but its manifest does not declare it")
+warnings+=1
+}
+}
+for c in declared{
+if not held(d.caps,c)and c!="panic"{
+print("  note: declares {c}, which is not granted: that code is refused (E0214) if it runs")
+}
+}
+for c in d.caps{
+if not held(declared,c)and not held(d.uses,c)and c!="panic"{
+print("  warning: granted {c} but it neither declares nor uses it")
+warnings+=1
+}
+}
+if r.registry{
+match reg{
+some(dir)=>{
+match registry.open(dir){
+ok(_)=>{
+let rels=pkgsolve.newest_first(registry.releases(dir,name)?)
+var asc:List[pkgsolve.Rel]=[]
+for x in rels{
+asc.insert(0,x)
+}
+// The versions in order: the one held, against the one before it; the ones after it, against the one held.
+var held_rel:Opt[pkgsolve.Rel]=none
+for x in asc{
+if x.version==d.version{
+held_rel=some(x)
+}
+}
+match held_rel{
+some(h)=>{
+var prev:Opt[pkgsolve.Rel]=none
+for x in asc{
+if pkgsolve.cmp(pkgsolve.parts(x.version),pkgsolve.parts(h.version))<0 and pkgsolve.line(pkgsolve.parts(x.version))==pkgsolve.line(pkgsolve.parts(h.version)){
+prev=some(x)
+}
+}
+match prev{
+some(pr)=>{
+let g=gained(pr,h)
+if not g.is_empty(){
+print("  FLAGGED: the version held, {h.version}, gained {g.join(", ")} over {pr.version}")
+errors+=1
+}
+}
+none=>{}
+}
+for x in asc{
+if pkgsolve.cmp(pkgsolve.parts(x.version),pkgsolve.parts(h.version))>0{
+let g=gained(h,x)
+if not g.is_empty(){
+print("  FLAGGED: {x.version} (not taken) gains {g.join(", ")} over the {h.version} held; `siq add {name}@{x.version} --accept-caps` would take it")
+errors+=1
+}
+}
+}
+}
+none=>print("  warning: the registry does not list {name} {d.version}")
+}
+}
+err(why)=>print("  warning: {why}")
+}
+}
+none=>{}
+}
+}
+}
+if errors==0{
+print("ok: {l.deps.len()} dependencies, {warnings} warnings")
+return ok(0)
+}
+print("{errors} flagged, {warnings} warnings")
+ok(1)
+}
+fn sbom_cmd(args:List[Str])->Res[Int,Str]!fs!io{
+let p=the_package(".")?
+let l=match lockfile.read(p.root)?{
+some(x)=>x
+none=>lockfile.empty()
+}
+let resolved=manifest.resolve_deps(p)?
+var versions:Map[Str,Str]=Map.new()
+for d in l.deps{
+let _o=versions.insert(d.name,d.version)
+}
+var comps:List[registry.Comp]=[]
+for r in resolved{
+let name=r.package.manifest.name
+var pinned:Opt[lockfile.LockDep]=none
+for d in l.deps{
+if d.name==name{
+pinned=some(d)
+}
+}
+let d=match pinned{
+some(x)=>x
+none=>return err("`{name}` is not in {lockfile.LOCK}: run `siq lock` first, so that the bill holds hashes")
+}
+var needs:List[Str]=[]
+for m in r.package.manifest.deps{
+needs.push("pkg:siqod/{m.name}@{versions.get_or(m.name,"0")}")
+}
+needs.sort()
+comps.push(registry.Comp{name:name,version:d.version,hash:d.hash,declared:r.package.manifest.allow,granted:d.caps,uses:d.uses,needs:needs})
+}
+var top:List[Str]=[]
+for m in p.manifest.deps{
+top.push("pkg:siqod/{m.name}@{versions.get_or(m.name,"0")}")
+}
+top.sort()
+let root=registry.Comp{name:p.manifest.name,version:p.manifest.version,hash:"",declared:p.manifest.allow,granted:[],uses:[],needs:top}
+let text=registry.sbom(root,comps)
+match option(args,"--out"){
+some(f)=>{
+match fs.write_atomic(f,text.to_bytes()){
+ok(_)=>print("wrote {f}: {comps.len()} components")
+err(_)=>return err("cannot write `{f}`")
+}
+}
+none=>print(text.byte_slice(0,text.byte_len()-1))
+}
+ok(0)
+}
+fn name_cmd(args:List[Str])->Res[Int,Str]!fs!io{
+let free=plain(args)
+if free.is_empty(){
+return err("usage: siq pkg name NAME [--registry DIR]")
+}
+let name=free[0]
+var problems=0
+if not registry.valid_name(name){
+print("refused: `{name}` is not a package name: lower-case letters, digits and `_`, a letter first, at most 64 bytes")
+problems+=1
+}
+var existing:List[Str]=[]
+match option(args,"--registry"){
+some(dir)=>{
+registry.open(dir)?
+existing=registry.names(dir)
+}
+none=>{}
+}
+let v=pkgnames.check(name,existing)
+for e in v.errors{
+print("refused: {e}")
+problems+=1
+}
+for n in v.notes{
+print("note: {n}")
+}
+if problems==0{
+print("ok: `{name}` (skeleton `{pkgnames.skeleton(name)}`)")
+return ok(0)
+}
+ok(1)
+}

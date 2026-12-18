@@ -4,6 +4,7 @@
 use std.fs
 use pkg.stdlink
 use pkg.srcread
+use pkg.pkgsolve
 /// The directory of a file's path (`""` for a bare name), with its `/`.
 pub fn dir_of(file:Str)->Str{
 var cut=-1
@@ -378,6 +379,8 @@ pub version:Opt[Str]
 pub path:Opt[Str]
 // Effects the dependency may perform, beyond the always-allowed `panic`.
 pub caps:List[Str]
+// The registry directory a dependency by version comes from (`siq add --registry DIR` writes it; `siq pkg fetch` reads it).
+pub registry:Opt[Str]
 }
 /// A validated `siq.toml`.
 pub struct Manifest{
@@ -595,6 +598,7 @@ return err("[deps] `{dep}` is not a usable dependency name")
 var version_req:Opt[Str]=none
 var path:Opt[Str]=none
 var caps:List[Str]=[]
+var registry:Opt[Str]=none
 match m.1{
 VStr(v)=>version_req=some(v)
 VTable(fields)=>{
@@ -602,8 +606,9 @@ for f in fields{
 match(f.0,f.1){
 ("version",VStr(s))=>version_req=some(s)
 ("path",VStr(s))=>path=some(s)
+("registry",VStr(s))=>registry=some(s)
 ("caps",v)=>caps=grants_of(v,"[deps] {dep} caps")?
-_=>return err("[deps] {dep}: `{f.0}` is not a valid setting (version, path, caps)")
+_=>return err("[deps] {dep}: `{f.0}` is not a valid setting (version, path, caps, registry)")
 }
 }
 }
@@ -628,7 +633,13 @@ return err("[deps] {dep}: version `{v}` must look like `1`, `1.2` or `1.2.3`")
 }
 none=>{}
 }
-deps.push(Dep{name:dep,version:version_req,path:path,caps:caps})
+if registry.is_some()and path.is_some(){
+return err("[deps] {dep}: `registry` and `path` name two sources; a dependency has one")
+}
+if registry.is_some()and version_req.is_none(){
+return err("[deps] {dep}: `registry` needs a `version`")
+}
+deps.push(Dep{name:dep,version:version_req,path:path,caps:caps,registry:registry})
 }
 }
 _=>{}
@@ -892,6 +903,8 @@ out
 pub struct Resolved{
 pub package:Package
 pub caps:List[Str]
+// True for a package of a registry (a dependency by version, vendored under `.siq/pkg`): its hash is never taken quietly, see `lockfile.verify`.
+pub registry:Bool
 }
 /// Whether `version` meets the requirement `req`: the requirement's parts are a prefix.
 pub fn version_satisfies(version:Str,req:Str)->Bool{
@@ -927,6 +940,19 @@ return join(root,path)
 }
 shown(normalize(join(root,path.replace("\\","/"))))
 }
+// The directory of a dependency by version: `.siq/pkg/NAME` below this package's directory or the nearest one above it that has it (a vendored package asks for its own dependencies from the
+// root's `.siq/pkg`, where `siq add` put them all).
+fn vendored(root:Str,name:Str)->Opt[Str]!fs{
+var at=root
+for _k in 0..40{
+let dir=settled(at,".siq/pkg/{name}")
+if fs.exists("{dir}/siq.toml"){
+return some(dir)
+}
+at=join(at,"..")
+}
+none
+}
 /// Every package this one depends on, directly or not, with the effects it is granted. A package's grants cannot
 /// exceed what its dependent holds, and a package reached from several dependents holds the union of their grants.
 pub fn resolve_deps(p:Package)->Res[List[Resolved],Str]!fs{
@@ -938,11 +964,20 @@ ok(out)
 // `held` is what this package may do: `none` for the root, which may do anything.
 fn collect_deps(p:Package,held:Opt[List[Str]],mut stack:List[Str],mut out:List[Resolved])->Res[(),Str]!fs{
 for dep in p.manifest.deps{
-let path=match dep.path{
-some(x)=>x
-none=>return err("dependency `{dep.name}` of `{p.manifest.name}` has no `path`; fetching by version is not available yet")
+var from_registry=false
+var dir=""
+match dep.path{
+some(x)=>dir=settled(p.root,x)
+none=>{
+match vendored(p.root,dep.name){
+some(at)=>{
+dir=at
+from_registry=true
 }
-let dir=settled(p.root,path)
+none=>return err("dependency `{dep.name}` of `{p.manifest.name}` has no `path`, and `.siq/pkg/{dep.name}` is not there; `siq add {dep.name} --registry DIR` fetches it, `siq pkg fetch` fetches what `siq.lock` names")
+}
+}
+}
 let file="{dir}/siq.toml"
 let text=match srcread.text(file){
 ok(t)=>t
@@ -957,7 +992,11 @@ return err("dependency `{dep.name}` of `{p.manifest.name}` is the package `{m.na
 }
 match dep.version{
 some(req)=>{
-if not version_satisfies(m.version,req){
+if from_registry{
+if not pkgsolve.meets(m.version,req){
+return err("dependency `{dep.name}` of `{p.manifest.name}` requires at least {req} of its breaking line, but `{dir}` is {m.version}; `siq add {dep.name}@{req}` fetches one")
+}
+}else if not version_satisfies(m.version,req){
 return err("dependency `{dep.name}` of `{p.manifest.name}` requires version {req}, but `{dir}` is {m.version}")
 }
 }
@@ -1007,10 +1046,10 @@ caps.push(c)
 }
 }
 walk=caps.len()!=before.len()or caps.any(|c|not before.contains(c))
-out.set(known,Resolved{package:out[known].package,caps:caps})
+out.set(known,Resolved{package:out[known].package,caps:caps,registry:out[known].registry})
 grants=caps
 }else{
-out.push(Resolved{package:package,caps:dep.caps})
+out.push(Resolved{package:package,caps:dep.caps,registry:from_registry})
 grants=dep.caps
 }
 if walk{

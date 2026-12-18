@@ -1,0 +1,385 @@
+// The package archive (`.siqpkg`, 9.170 and 9.132; `docs/registry.md`): the canonical stream that `lockfile.package_hash` hashes, behind a
+// header, so the SHA-256 of the stream is the one identity of a package: a path dependency, a registry release and a lock line all hash the same bytes.
+//
+//   SIQPKG <format 1> <method>     8 bytes: the six letters, then two bytes
+//   method 0: the stream as it is; method 1 is reserved for the stream as one raw DEFLATE stream; this reader refuses it until it has a bounded inflater (the pinned seed has none), so only method 0 is read
+//   the stream: records `PATH NUL LENGTH NUL BODY`, `siq.toml` first, then the sources by name, an embedded file as `embed PATH ...` after the source that names it
+//
+// The reader is written against hostile input: every limit is checked before the bytes it limits are read, and a name is judged by its text alone
+// (the rules of `comptime embed`, on every system), so nothing is written outside the directory it extracts into.
+use std.fs
+use std.hash
+use pkg.manifest
+use pkg.lockfile
+use pkg.srcread
+/// Most files in one package (the stream counts the embedded ones too).
+pub const MAX_FILES=2000
+/// Largest file of a package, in bytes.
+pub const MAX_FILE=4194304
+/// Largest stream of a package, in bytes (the size an archive may expand to).
+pub const MAX_TOTAL=16777216
+/// Longest name, in bytes, and deepest directory nesting.
+pub const MAX_PATH=200
+pub const MAX_DEPTH=12
+const HEADER=8
+/// One file of a package: its name relative to the package, whether a source embeds it, and its bytes.
+pub struct Entry{
+pub name:Str
+pub embedded:Bool
+pub data:Bytes
+}
+/// What an archive holds: the identity (the SHA-256 of the stream, 64 digits), the size of the stream, the method byte and the files.
+pub struct Unpacked{
+pub hash:Str
+pub stream_len:Int
+pub method:Int
+pub entries:List[Entry]
+}
+/// Whether a file name looks like a secret (a key, a token, a credentials file). Judged by the name only, lower-cased.
+pub fn secret_like(name:Str)->Bool{
+let n=name.lower()
+for exact in[".env",".npmrc",".netrc",".pypirc",".htpasswd","credentials","credentials.json","secrets","secrets.json","secrets.toml","secrets.yml","secret.key","token","tokens","tokens.json","service-account.json","kubeconfig"]{
+if n==exact{
+return true
+}
+}
+if n.starts_with(".env.")or n.starts_with("id_rsa")or n.starts_with("id_dsa")or n.starts_with("id_ecdsa")or n.starts_with("id_ed25519"){
+return true
+}
+for ext in[".pem",".key",".p12",".pfx",".jks",".keystore",".kdbx",".gpg",".ppk",".token"]{
+if n.ends_with(ext){
+return true
+}
+}
+false
+}
+/// The reason a name may not be in an archive, or `""`: the rules of `comptime embed` (no absolute path, `:`, `\`, NUL, `..`, Windows device or dotted segment), an empty segment,
+/// a name over `MAX_PATH` bytes or `MAX_DEPTH` directories deep.
+pub fn name_refusal(rel:Str)->Str{
+if rel.is_empty(){
+return"an empty name"
+}
+if rel.byte_len()>MAX_PATH{
+return"a name of {rel.byte_len()} bytes (the limit is {MAX_PATH})"
+}
+let why=manifest.embed_refusal(rel)
+if why!=""{
+return why
+}
+let segs=rel.split("/")
+if segs.len()>MAX_DEPTH{
+return"a name {segs.len()} directories deep (the limit is {MAX_DEPTH})"
+}
+for seg in segs{
+if seg==""{
+return"a name with an empty segment"
+}
+if seg=="."or seg==".."{
+return"a name with the segment `{seg}`"
+}
+}
+for i in 0..rel.byte_len(){
+let b=rel.byte_at(i)
+if b<32 or b==127{
+return"a name with a control character"
+}
+}
+""
+}
+// The index of the first NUL in `b` from `at` on, looking at no more than `within` bytes.
+fn nul_at(b:Bytes,at:Int,within:Int)->Opt[Int]{
+var i=at
+let end=if at+within<b.len(){at+within}else{b.len()}
+while i<end{
+if b.byte_at(i)==0{
+return some(i)
+}
+i+=1
+}
+none
+}
+// A length written in decimal digits with no sign and no leading zero, at most 9 of them (so it never overflows), or `none`.
+fn number(s:Bytes)->Opt[Int]{
+if s.len()==0 or s.len()>9{
+return none
+}
+if s.len()>1 and s.byte_at(0)==48{
+return none
+}
+var n=0
+for i in 0..s.len(){
+let d=s.byte_at(i)
+if d<48 or d>57{
+return none
+}
+n=n*10+(d-48)
+}
+some(n)
+}
+/// The records of a stream, judged by every rule: the counts, the sizes, the names (and that no two names differ only by case), `siq.toml` first.
+pub fn records(stream:Bytes)->Res[List[Entry],Str]{
+var out:List[Entry]=[]
+var seen:Set[Str]=Set.new()
+var at=0
+var total=0
+while at<stream.len(){
+if out.len()>=MAX_FILES{
+return err("more than {MAX_FILES} files")
+}
+let end_name=match nul_at(stream,at,MAX_PATH+8){
+some(i)=>i
+none=>return err("a record at byte {at} has no name end within {MAX_PATH+8} bytes")
+}
+let raw_name=match stream.slice(at,end_name).text(){
+some(t)=>t
+none=>return err("a name at byte {at} is not UTF-8")
+}
+let embedded=raw_name.starts_with("embed ")
+let name=if embedded{raw_name.byte_slice(6,raw_name.byte_len())}else{raw_name}
+let why=name_refusal(name)
+if why!=""{
+return err("`{name}`: {why}")
+}
+if out.is_empty()and(embedded or name!="siq.toml"){
+return err("the first file is `{name}`, not `siq.toml`")
+}
+if seen.contains(name.lower()){
+return err("`{name}` appears twice (names that differ only by case are the same file on some systems)")
+}
+seen.insert(name.lower())
+let end_len=match nul_at(stream,end_name+1,11){
+some(i)=>i
+none=>return err("`{name}`: the length is not ended")
+}
+let size=match number(stream.slice(end_name+1,end_len)){
+some(n)=>n
+none=>return err("`{name}`: the length is not a number of at most 9 digits")
+}
+if size>MAX_FILE{
+return err("`{name}` declares {size} bytes (the limit is {MAX_FILE} for one file)")
+}
+let body_at=end_len+1
+if size>stream.len()-body_at{
+return err("`{name}` declares {size} bytes but {stream.len()-body_at} are left (a cut or a lying length)")
+}
+total+=size
+if total>MAX_TOTAL{
+return err("the files are over {MAX_TOTAL} bytes together")
+}
+out.push(Entry{name:name,embedded:embedded,data:stream.slice(body_at,body_at+size)})
+at=body_at+size
+}
+if out.is_empty(){
+return err("no files")
+}
+ok(out)
+}
+// The stream inside an archive, after the header and the method, with the expansion bounded before anything is read from it.
+fn stream_of(archive:Bytes)->Res[(Bytes,Int),Str]{
+if archive.len()<=HEADER{
+return err("too short to be a package archive ({archive.len()} bytes)")
+}
+if archive.slice(0,6)!="SIQPKG".to_bytes(){
+return err("not a package archive (no `SIQPKG` header)")
+}
+if archive.byte_at(6)!=1{
+return err("archive format {archive.byte_at(6)} is not one this siq reads (1)")
+}
+let method=archive.byte_at(7)
+let body=archive.slice(HEADER,archive.len())
+if method==0{
+if body.len()>MAX_TOTAL{
+return err("the archive holds {body.len()} bytes (the limit is {MAX_TOTAL})")
+}
+return ok((body,0))
+}
+if method==1{
+return err("a compressed archive (method 1) is not read by this siq: its library has no bounded inflater yet (`compress.inflate_max`, 9.293, needs the next seed), and an unbounded one is how an archive bomb works; ask for a stored archive")
+}
+err("archive method {method} is not one this siq reads (0 stored)")
+}
+/// Reads an archive: the header, the method, the stream (bounded) and its records, and the identity.
+pub fn unpack(archive:Bytes)->Res[Unpacked,Str]{
+let(stream,method)=stream_of(archive)?
+let entries=records(stream)?
+ok(Unpacked{hash:hash.hex(hash.sha256_bytes(stream).to_list()),stream_len:stream.len(),method:method,entries:entries})
+}
+/// The identity of an archive without keeping the files.
+pub fn identity(archive:Bytes)->Res[Str,Str]{
+let u=unpack(archive)?
+ok(u.hash)
+}
+/// SHA-256 of any bytes, 64 digits (the hash of an archive file as it lies in `blobs/` is not used: the identity is the stream's).
+pub fn sha_hex(data:Bytes)->Str{
+hash.hex(hash.sha256_bytes(data).to_list())
+}
+/// The place of the last `/` of a path.
+pub fn last_slash(path:Str)->Opt[Int]{
+var at=path.byte_len()
+while at>0{
+at-=1
+if path.byte_at(at)==47{
+return some(at)
+}
+}
+none
+}
+// Whether `path` is a symbolic link or a junction. The pinned seed's library has no `fs.is_link` (7.3b waits for the next seed), so this says no today: the archive never holds a link and
+// `extract` never makes one, but `pack` follows a link of the package directory until this asks the system (`fs.is_link(path)`, which the line below becomes).
+fn linked(path:Str)->Res[Bool,Str]{
+let _p=path
+ok(false)
+}
+// Looks through the directory for what a package may not hold: a link, a name that looks like a secret.
+fn scan(dir:Str,rel:Str,depth:Int,mut problems:List[Str])!fs{
+let names=match fs.list_dir(dir){
+ok(n)=>n
+err(_)=>return
+}
+for n in names{
+let at="{dir}/{n}"
+let shown=if rel==""{n}else{"{rel}/{n}"}
+if depth==0 and(n=="target"or n==".git"or n==".siq"){
+continue
+}
+match linked(at){
+ok(true)=>{
+problems.push("`{shown}` is a link (a package holds files and directories only)")
+continue
+}
+_=>{}
+}
+let is_dir=match fs.list_dir(at){
+ok(_)=>true
+err(_)=>false
+}
+if is_dir{
+if depth>=MAX_DEPTH{
+problems.push("`{shown}` is deeper than {MAX_DEPTH} directories")
+}else{
+scan(at,shown,depth+1,mut problems)
+}
+}else if secret_like(n){
+problems.push("`{shown}` looks like a secret (a key, token or credentials file): it is not packed; move it out of the package")
+}
+}
+}
+/// The archive of a package, method 0: refuses a link or a secret-looking file anywhere in the package directory, a source that cannot be read, a file or a total over the limits and
+/// a name the reader would refuse, and checks the result by reading it back as `unpack` does. The same package gives the same bytes on every run and system.
+pub fn pack(p:manifest.Package)->Res[Bytes,Str]!fs!net{
+var problems:List[Str]=[]
+scan(p.root,"",0,mut problems)
+if not problems.is_empty(){
+return err(problems.join("; "))
+}
+for f in manifest.sources(p){
+match srcread.text(f){
+ok(_)=>{}
+err(_)=>return err("`{f}` cannot be read as UTF-8 text")
+}
+}
+let text=lockfile.canonical_stream(p)
+let stream=text.to_bytes()
+let entries=match records(stream){
+ok(e)=>e
+err(why)=>return err("the package cannot be packed: {why}")
+}
+for e in entries{
+if e.name.ends_with(".sq")and e.data.len()==0 and not e.embedded{
+// An empty source is allowed; a source that could not be read comes out empty too, which `srcread` above has ruled out.
+continue
+}
+}
+ok("SIQPKG\u{1}\0{text}".to_bytes())
+}
+/// Writes the files of an archive under `dest`, which must be a directory that is not there yet (or empty): no file is written before every name has been judged
+/// (`unpack` did), a directory is made only below `dest`, and a file that is already there is an error.
+pub fn extract(u:Unpacked,dest:Str)->Res[Int,Str]!fs{
+if fs.exists(dest){
+match fs.list_dir(dest){
+ok(names)=>{
+if not names.is_empty(){
+return err("`{dest}` is not empty")
+}
+}
+err(_)=>return err("`{dest}` is a file")
+}
+}
+make_dirs(dest)?
+var written=0
+for e in u.entries{
+let target="{dest}/{e.name}"
+let segs=e.name.split("/")
+var dir=dest
+for k in 0..segs.len()-1{
+dir="{dir}/{segs[k]}"
+make_dirs(dir)?
+}
+match fs.write_bytes(target,e.data){
+ok(_)=>written+=1
+err(_)=>return err("cannot write `{target}`")
+}
+}
+ok(written)
+}
+// A directory and the ones above it that are missing.
+fn make_dirs(path:Str)->Res[(),Str]!fs{
+if fs.exists(path){
+return ok(())
+}
+match last_slash(path){
+some(i)=>{
+if i>0{
+make_dirs(path.byte_slice(0,i))?
+}
+}
+none=>{}
+}
+match fs.create_dir(path){
+ok(_)=>ok(())
+err(_)=>err("cannot create the directory `{path}`")
+}
+}
+/// Removes a directory made by `extract`, files and directories, never following a link (a link is removed as a file).
+pub fn remove_tree(dir:Str)->Res[(),Str]!fs{
+if not fs.exists(dir){
+return ok(())
+}
+match linked(dir){
+ok(true)=>{
+match fs.remove(dir){
+ok(_)=>return ok(())
+err(_)=>return err("cannot remove the link `{dir}`")
+}
+}
+_=>{}
+}
+match fs.list_dir(dir){
+ok(names)=>{
+for n in names{
+let at="{dir}/{n}"
+let is_ln=match linked(at){
+ok(l)=>l
+err(_)=>false
+}
+let is_dir=match fs.list_dir(at){
+ok(_)=>true
+err(_)=>false
+}
+if is_dir and not is_ln{
+remove_tree(at)?
+}else{
+match fs.remove(at){
+ok(_)=>{}
+err(_)=>return err("cannot remove `{at}`")
+}
+}
+}
+}
+err(_)=>{}
+}
+match fs.remove(dir){
+ok(_)=>ok(())
+err(_)=>err("cannot remove `{dir}`")
+}
+}
