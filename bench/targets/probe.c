@@ -25,6 +25,10 @@ int main(int argc, char **argv) {
     int st; struct rusage ru; wait4(p, &st, 0, &ru);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
-    printf("%.3f %ld %d\n", ms, ru.ru_maxrss, WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
+    long kib = ru.ru_maxrss;
+#ifdef __APPLE__
+    kib /= 1024; /* macOS reports bytes, Linux kibibytes */
+#endif
+    printf("%.3f %ld %d\n", ms, kib, WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
     return 0;
 }
