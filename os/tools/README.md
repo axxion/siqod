@@ -2,6 +2,13 @@
 
 Host and WSL build/test helper scripts for SiqodOS.
 
+## `phase15_test.sh` (Single-Command End-to-End Phase 15 `std.ui` Client Harness)
+Runs the Phase 15 verification in WSL Ubuntu with one command (`SIQ=/path/to/siq` names the compiler):
+```sh
+bash os/tools/phase15_test.sh
+```
+A `std.ui` notepad (`os/user/ui_notepad`, backend `os/libs/ui_backend`) is a client of the Ring 3 display server (`os/user/ui_desk.sq`, the disk name `desktop_srv`; the notepad is `desktop_cli`, the capability profile of a surface client). Verifies that the client holds no framebuffer, input queue or focus call (`UI_NOTEPAD_NOCAP_OK`), that a window without the focus gets no input (`UI_NOTEPAD_BG_EACCES_OK`, op 27), that keys typed through the QEMU monitor reach the text field (`UI_NOTEPAD_TEXT=hi`, a changed frame), the read-only mapping and the inert band of the client's surface, and the screendump (trusted bar, the accent of the primary button, the typed text, the red `win_client` beside it).
+
 ## `phase14c_test.sh` (Single-Command End-to-End Phase 14c Scalable Desktop, WM & Clipboard Harness)
 Runs the full Phase 14c verification in WSL Ubuntu with one command:
 ```sh
