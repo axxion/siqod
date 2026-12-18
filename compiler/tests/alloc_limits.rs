@@ -241,6 +241,32 @@ fn every_constructor_refuses_a_size_over_the_limit_natively() {
     let _ = std::fs::remove_dir_all(&b.dir);
 }
 
+/// 9.731: one heap limit on every system. A native program may take 4 GiB from the system (`runtime.HEAP_LIMIT`) and no more: Windows and macOS counted it, the
+/// Linux runtime did not, so the same program trapped on two systems and went on to 6 GiB on the third. This one keeps a 1 GiB list at a time (the pages are not
+/// touched) and must stop with `error: out of memory`, status 101, after the third, on whichever system the test runs on (the sweep runs it on all three).
+const HEAP_SOURCE: &str = r#"use std.io
+fn main() !io {
+    var keep: List[List[Int]] = []
+    for i in 0..6 {
+        var xs: List[Int] = List.with_capacity(134217728)
+        xs.push(i)
+        keep.push(xs)
+        io.print("held {i + 1} GiB")
+    }
+    io.print("kept {keep.len()}")
+}
+"#;
+
+#[test]
+fn a_program_that_takes_more_than_the_heap_limit_traps_on_every_system() {
+    let exe = common::build_exe("alloc_limits_heap", HEAP_SOURCE, &[]).unwrap_or_else(|e| panic!("{e}"));
+    let o = common::run_exe(&exe, &[]);
+    let e = ended(o.status.code().unwrap_or(-1), &String::from_utf8_lossy(&o.stdout), &String::from_utf8_lossy(&o.stderr));
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    assert_eq!((e.trap.as_deref(), e.status), (Some(OOM), 101), "{e:?}");
+    assert_eq!(e.out, "held 1 GiB\nheld 2 GiB\nheld 3 GiB", "{e:?}");
+}
+
 #[test]
 fn the_interpreter_says_the_same() {
     let dir = common::program("alloc_limits_interp.sq", SOURCE);

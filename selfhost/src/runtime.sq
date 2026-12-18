@@ -858,14 +858,14 @@ a.bind(done)
 // Emit the helpers. Each is entered with rsp 8 mod 16 and keeps its calls aligned.
 // `oob` is the out-of-bounds message.
 // Emit the shared helpers; `remap`: lists grow with `mremap` (Linux and macOS).
-pub fn emit_helpers(mut a:x64.Asm,rt:Runtime,h:Helpers,tt:TrapText,remap:Bool){
+pub fn emit_helpers(mut a:x64.Asm,rt:Runtime,h:Helpers,tt:TrapText,remap:Bool,count_heap:Bool){
 emit_trap_fmt(mut a,rt,h.trap_fmt)
 emit_show_int(mut a,rt,h.show_int)
 emit_show_char(mut a,rt,h.show_char)
 emit_str_eq(mut a,h.str_eq)
 emit_concat(mut a,rt,h.concat)
 emit_str_append(mut a,rt,h.str_append)
-emit_list_push(mut a,rt,h.list_push,remap)
+emit_list_push(mut a,rt,h.list_push,remap,count_heap)
 emit_list_helpers(mut a,rt,h,tt)
 emit_c_helpers(mut a,rt,h)
 emit_slices(mut a,rt,h,tt)
@@ -2587,7 +2587,7 @@ a.ret()
 }
 // Append in place when the list is unique and has spare capacity; otherwise
 // grow into a new list. Returns the list.
-fn emit_list_push(mut a:x64.Asm,rt:Runtime,at:Int,remap:Bool){
+fn emit_list_push(mut a:x64.Asm,rt:Runtime,at:Int,remap:Bool,count_heap:Bool){
 a.align(16,0xCC)
 a.bind(at)
 // Frame: [rsp] list, [rsp+8] element, [rsp+16] heap flag, [rsp+24] result list, [rsp+32] capacity.
@@ -2632,11 +2632,27 @@ a.load(B64,RSI,x64.mem_base(RDI,-8))
 a.alu_ri(x64.ALU_SUB,B64,RDI,16)
 // MREMAP_MAYMOVE
 a.mov_ri(R10,1)
+if count_heap{
+// 9.731: the growth counts against `HEAP_LIMIT` (refused: the copy below asks `alloc`, which traps).
+a.mov_rr(B64,RAX,RDX)
+a.alu_rr(x64.ALU_SUB,B64,RAX,RSI)
+linux_heap_take(mut a,true,RAX,copy_new)
+}
 a.mov_ri(RAX,SYS_MREMAP)
 a.syscall()
 a.mov_ri(R11,-4096)
 a.alu_rr(x64.ALU_CMP,B64,RAX,R11)
+if count_heap{
+let moved=a.new_label()
+a.jcc(x64.CC_BE,moved)
+a.mov_rr(B64,RAX,RDX)
+a.alu_rr(x64.ALU_SUB,B64,RAX,RSI)
+heap_less(mut a,true,RAX,R9)
+a.jmp(copy_new)
+a.bind(moved)
+}else{
 a.jcc(x64.CC_A,copy_new)
+}
 a.store(B64,x64.mem_base(RAX,8),RDX)
 a.lea(RAX,x64.mem_base(RAX,16))
 a.load(B64,RCX,x64.mem_base(RSP,32))
@@ -3470,6 +3486,27 @@ a.mov_ri(R11,-4096)
 a.alu_rr(x64.ALU_CMP,B64,RAX,R11)
 a.jcc(x64.CC_A,fail)
 }
+// 9.731: the register `r` (rsi or rax) more bytes taken from the system, counted against `HEAP_LIMIT` as Windows and macOS count them (atomically when
+// threads run); past it the count is put back and the code jumps to `fail` (out of memory), so a program that needs more than 4 GiB traps on every system.
+// Keeps `r`; clobbers r9 and r11.
+fn linux_heap_take(mut a:x64.Asm,threads:Bool,r:Int,fail:Int){
+let fits=a.new_label()
+if threads{
+a.mov_rr(B64,R9,r)
+a.lock_xadd(x64.mem_data(D_HEAP_BYTES),R9)
+a.alu_rr(x64.ALU_ADD,B64,R9,r)
+}else{
+a.load(B64,R9,x64.mem_data(D_HEAP_BYTES))
+a.alu_rr(x64.ALU_ADD,B64,R9,r)
+a.store(B64,x64.mem_data(D_HEAP_BYTES),R9)
+}
+a.mov_ri(R11,HEAP_LIMIT)
+a.alu_rr(x64.ALU_CMP,B64,R9,R11)
+a.jcc(x64.CC_BE,fits)
+heap_less(mut a,threads,r,R9)
+a.jmp(fail)
+a.bind(fits)
+}
 // Write the string object at `ptr` to file descriptor `fd` (1 or 2): with `write` system calls, or with `log`
 // (not -1) through the Android log routine at that label (`emit_android`), which keeps rbx, rbp and r12-r15.
 fn log_write(mut a:x64.Asm,fd:Int,ptr:Int,log:Int){
@@ -3761,7 +3798,7 @@ emit_linux_shim(mut a)
 }else{
 emit_x64_shim(mut a)
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,true)
 entry
 }
 // Emit the Linux entry point and runtime routines; returns the entry label.
@@ -3915,7 +3952,7 @@ a.jmp(crash)
 if a.arm or a.rv{
 emit_linux_shim(mut a)
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,true)
 entry
 }
 // x86-64 system calls the Linux runtime makes that keep their arguments on AArch64 Linux: (x86-64 number,
@@ -4087,7 +4124,7 @@ a.ret()
 // `print`, `trap`, `alloc` and `free` over Linux system calls.
 // With `log` (not -1) output goes to the Android log routine at that label and a trap ends at `quit` (rdi: the
 // status) instead of the process.
-fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int,threads:Bool,count_at:Int,heap_pad:Int,contain:Int,lcache:Int,lib:Int){
+fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int,threads:Bool,count_at:Int,heap_pad:Int,contain:Int,lcache:Int,lib:Int,count_heap:Bool){
 // print(rdi: Str)
 a.align(16,0xCC)
 a.bind(rt.print)
@@ -4219,6 +4256,9 @@ a.push(RCX)
 a.push(RDX)
 a.push(R8)
 a.mov_ri(RSI,CHUNK)
+if count_heap{
+linux_heap_take(mut a,threads,RSI,fail)
+}
 linux_mmap(mut a,fail)
 a.pop(R8)
 a.pop(RDX)
@@ -4263,6 +4303,9 @@ if lcache>=0{
 lc_round(mut a,RSI)
 lc_take(mut a,lcache,threads,RSI,cached)
 }
+if count_heap{
+linux_heap_take(mut a,threads,RSI,fail)
+}
 a.push(RSI)
 linux_mmap(mut a,fail)
 a.pop(RSI)
@@ -4304,6 +4347,9 @@ a.mov_rr(B64,RAX,R10)
 a.load(B64,RSI,x64.mem_base(RAX,8))
 }
 a.bind(unmap)
+if count_heap{
+heap_less(mut a,threads,RSI,R9)
+}
 a.mov_rr(B64,RDI,RAX)
 a.mov_ri(RAX,SYS_MUNMAP)
 a.syscall()
@@ -5287,7 +5333,8 @@ emit_shim(mut a,opts.threads)
 if app>=0{
 emit_ios_log(mut a,log,quit,app,formats[0],formats[1])
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib)
+// The shim counts the bytes of `mmap`, `munmap` and `mremap` against `HEAP_LIMIT` itself.
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,false)
 entry
 }
 // macOS: `r` bytes fewer taken from the system (atomically when threads run). Clobbers `t`.
