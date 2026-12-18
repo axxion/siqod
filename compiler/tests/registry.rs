@@ -1,4 +1,4 @@
-//! The package registry, first slice (9.720): `siq pkg pack|publish|unpack|fetch|verify|audit|sbom|name` and `siq add` against a registry that is a directory.
+//! The package registry, first slice (9.721): `siq pkg pack|publish|unpack|fetch|verify|audit|sbom|name` and `siq add` against a registry that is a directory.
 //! Offline: every test builds its own registry in a scratch directory.
 
 mod common;
