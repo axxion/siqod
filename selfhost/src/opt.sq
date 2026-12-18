@@ -851,6 +851,12 @@ let _u=unswitch_loops(mut f)
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"unswitch")
 }
+if settled and passes&LOOP!=0 and passes&WASM==0 and version_blocks(mut f){
+more=true
+}
+if not settled and passes&LOOP!=0 and passes&WASM==0{
+let _b=version_blocks(mut f)
+}
 if settled and passes&LOOP!=0 and passes&WASM==0 and version_loops(mut f,vec_ok){
 more=true
 }
@@ -4512,7 +4518,9 @@ _=>bad=true
 if bad{
 continue
 }
-// The predecessors whose edge into `b` the test decides.
+// The predecessors whose edge into `b` the test decides. A predecessor that can be reached without passing `b` enters the block from outside (the entry of a loop, also when the
+// loop is inside another, which is why `b` reaching the predecessor again does not make it a back edge: 9.735, the entry of `for k in 0..3` inside `for i`).
+let enters=reach_without(f,b)
 var jobs:List[(Int,Int,Bool)]=[]
 for p in 0..nb{
 if p==b{
@@ -4543,7 +4551,7 @@ none=>{}
 }
 }
 }
-if verdict>=0 and(not on_cycle or reaches(f,b,p)){
+if verdict>=0 and(not on_cycle or not enters[p]){
 jobs.push((p,k,verdict==1))
 }
 }
@@ -4821,6 +4829,14 @@ blocked=true
 for v in blk.insts{
 match inst_of(f,v){
 some(IAsm(_,_))=>blocked=true
+// A function that has been versioned for the stores into its rows (9.736) tested the list and its rows before they were given to the code that follows, as the call
+// has made them its own (the caller's count was taken before the call): copied into a caller that still holds the list (`let h = g` before the call), the count is taken
+// after the test. It stays a function.
+some(IBuiltin(n,_))=>{
+if n=="List.put2u"or n=="List.row_ok"{
+blocked=true
+}
+}
 _=>{}
 }
 }
@@ -7523,7 +7539,7 @@ _=>false
 // The builtins that a loop that is written out may hold: reads and writes of lists, arrays and buffers at an index, lengths, the square root, the
 // numbers of the library (`Int.rotr64`, `Float.bits`).
 fn compute_builtin(name:Str)->Bool{
-name=="index"or name=="index_unchecked"or name=="len"or name=="List.len"or name=="List.set"or name=="list"or name=="Buf.set"or name=="Buf.len"or name=="Array.at"or name=="Array.set"or name.starts_with("math.")or name.starts_with("Float.")or name.starts_with("Int.")
+name=="index"or name=="index_unchecked"or name=="len"or name=="List.len"or name=="List.set"or name=="List.put2"or name=="list"or name=="Buf.set"or name=="Buf.len"or name=="Array.at"or name=="Array.set"or name.starts_with("math.")or name.starts_with("Float.")or name.starts_with("Int.")
 }
 // Does the loop do arithmetic and move scalars, lists and fields only: no call, no text, no allocation but a list written out? What is written out of a loop
 // that calls a function or builds a text is the same calls again with another code layout (`beat-rust/lines`: the 8 passes that build a word, 3 percent
@@ -8597,7 +8613,7 @@ if more{
 more=false
 match f.values[v].def{
 DInst(IBuiltin(name,a))=>{
-if(fld_op(name).1>=3 or name=="List.set"or name=="F64x2.store"or name=="F64x2.store_unchecked")and not a.is_empty()and defb[v]>=0 and body[defb[v]]{
+if(fld_op(name).1>=3 or name=="List.set"or name=="List.put2"or name=="List.put2u"or name=="F64x2.store"or name=="F64x2.store_unchecked")and not a.is_empty()and defb[v]>=0 and body[defb[v]]{
 v=a[0]
 more=true
 }
@@ -8879,6 +8895,915 @@ _=>{}
 // ---- the test before the loop
 f.blocks[lp.pre].term=some(sir.Term.TBranch(cond,h,start,bmap[h],start))
 true
+}
+// ---------------------------------------------------------------------------------- nested loops (9.735)
+// What `version_loop` finds in a counted loop whose body is one block that reads and stores `xs[r][k]` of a list of lists of numbers with `r` set outside the loop
+// (`b[i][k] -= a * b[j][6]`, `List.put2`): the row loads and the reads of a row (`index`), the stores (`List.put2`), the sums of the indexes, the (list, row, `inv`,
+// end) tests of the lengths of the rows that the guard makes (`inv` -3 for a constant index, -1 for the counter alone), and the (list, row) pairs that are stored over,
+// which the guard asks to be unique (`List.row_ok`: the list and the row have no other owner). In the copy that the guard lets through the stores are
+// `List.put2u` (no tests, in place) and the loads and reads have none.
+struct Nest{
+ok:Bool
+loads:List[Int]
+idx:List[(Int,Int,Int)]
+cidx:List[Int]
+puts:List[Int]
+adds:List[Int]
+pairs:List[(Int,Int,Int,Int)]
+uniq:List[(Int,Int)]
+}
+fn no_nest()->Nest{
+Nest{ok:false,loads:[],idx:[],cidx:[],puts:[],adds:[],pairs:[],uniq:[]}
+}
+fn list2_ty(t:types.Ty)->Bool{
+match list_elem(t){
+some(rt)=>{
+match list_elem(rt){
+some(et)=>flat_scalar(et)
+none=>false
+}
+}
+none=>false
+}
+}
+fn nest_pair(mut n:Nest,root:Int,r:Int,inv:Int,kend:Int){
+for j in 0..n.pairs.len(){
+let p=n.pairs[j]
+if p.0==root and p.1==r and p.2==inv{
+if kend>p.3{
+n.pairs.set(j,(root,r,inv,kend))
+}
+return
+}
+}
+n.pairs.push((root,r,inv,kend))
+}
+// Is `root` used by the loop whose header is `h`, or by anything that runs after it, before it is made again? The list that the loop is given is moved into it
+// (the count that the guard reads is the one the loop's first store will find) only when nothing else holds it then.
+fn root_live_after(f:sir.Func,h:Int,root:Int,defb:List[Int])->Bool{
+let nb=f.blocks.len()
+var seen:List[Bool]=[]
+for _b in 0..nb{
+seen.push(false)
+}
+var work:List[Int]=[h]
+seen.set(h,true)
+while not work.is_empty(){
+let b=work.pop().unwrap_or(0)
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+if u==root{
+return true
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+match f.blocks[b].term{
+some(term)=>{
+for u in sir.term_uses(term){
+if u==root{
+return true
+}
+}
+for s in sir.term_successors(term){
+if s!=defb[root]and not seen[s]{
+seen.set(s,true)
+work.push(s)
+}
+}
+}
+none=>{}
+}
+}
+false
+}
+fn nested_scan(f:sir.Func,body:List[Bool],h:Int,t:Int,i:Int,start:List[Int],defb:List[Int])->Nest{
+var nbody=0
+for b in 0..body.len(){
+if body[b]{
+nbody+=1
+}
+}
+if nbody!=2 or not body[t]or not body[h]{
+return no_nest()
+}
+match f.blocks[t].term{
+some(TJump(tb,_))=>{
+if tb!=h{
+return no_nest()
+}
+}
+_=>return no_nest()
+}
+let insts=f.blocks[t].insts
+var has_put=false
+var has_nested=false
+for v in insts{
+match f.values[v].def{
+DInst(IBuiltin(name,a))=>{
+if name=="List.put2"{
+has_put=true
+}
+if name=="index"and a.len()==2 and list2_ty(f.ty(a[0])){
+has_nested=true
+}
+}
+_=>{}
+}
+}
+if not has_nested and not has_put{
+return no_nest()
+}
+var nest=no_nest()
+var rowv:List[Int]=[]
+var rowroot:List[Int]=[]
+var rowr:List[Int]=[]
+var written:List[Int]=[]
+for v in insts{
+match f.values[v].def{
+DInst(IConst(_))=>{}
+DInst(IBin(_,_,_))=>{}
+DInst(IUn(_,_))=>{}
+DInst(IBuiltin(name,a))=>{
+if name=="index"and a.len()==2{
+if list2_ty(f.ty(a[0])){
+// A row load: the row index is set outside the loop.
+let r=a[1]
+var root=-1
+if defb[r]>=0 and not body[defb[r]]and is_i64(f,r){
+root=entry_list(f,a[0],h,start,body,defb)
+}
+if root>=0 and list2_ty(f.ty(root)){
+rowv.push(v)
+rowroot.push(root)
+rowr.push(r)
+nest.loads.push(v)
+// The row must exist, whatever is read from it.
+nest_pair(mut nest,root,r,-3,0)
+}else if has_put{
+return no_nest()
+}
+continue
+}
+var ri=-1
+for j in 0..rowv.len(){
+if rowv[j]==a[0]{
+ri=j
+}
+}
+if ri<0{
+continue
+}
+let kk=a[1]
+let sh=access_shape(f,kk,i,body,defb)
+if sh.0!=-2{
+nest.idx.push((v,sh.1,sh.3))
+nest_pair(mut nest,rowroot[ri],rowr[ri],sh.0,sh.1+1)
+for nd in sh.2{
+if not nest.adds.contains(nd){
+nest.adds.push(nd)
+}
+}
+}else{
+match kint(f,kk){
+some(c)=>{
+if c<0 or c>1048576{
+return no_nest()
+}
+nest.cidx.push(v)
+nest_pair(mut nest,rowroot[ri],rowr[ri],-3,c+1)
+}
+none=>return no_nest()
+}
+}
+}else if name=="List.put2"and a.len()==4{
+let r=a[1]
+if not list2_ty(f.ty(a[0]))or not flat_scalar(f.ty(a[3]))or defb[r]<0 or body[defb[r]]or not is_i64(f,r){
+return no_nest()
+}
+let root=entry_list(f,a[0],h,start,body,defb)
+if root<0 or not list2_ty(f.ty(root)){
+return no_nest()
+}
+let kk=a[2]
+let sh=access_shape(f,kk,i,body,defb)
+if sh.0!=-2{
+nest_pair(mut nest,root,r,sh.0,sh.1+1)
+for nd in sh.2{
+if not nest.adds.contains(nd){
+nest.adds.push(nd)
+}
+}
+}else{
+match kint(f,kk){
+some(c)=>{
+if c<0 or c>1048576{
+return no_nest()
+}
+nest_pair(mut nest,root,r,-3,c+1)
+}
+none=>return no_nest()
+}
+}
+nest.puts.push(v)
+if not nest.uniq.contains((root,r)){
+nest.uniq.push((root,r))
+}
+if not written.contains(root){
+written.push(root)
+}
+}else if not(name.starts_with("math.")or name.starts_with("Float.")or name.starts_with("Int.")){
+return no_nest()
+}
+}
+_=>return no_nest()
+}
+}
+if not has_put{
+if nest.pairs.is_empty()or nest.pairs.len()>6{
+return no_nest()
+}
+nest.ok=true
+return nest
+}
+// Stores. The list is changed in place, so nothing may see an earlier version of it or of a row: each version of the list is used by its reads, then once by the
+// store (or the jump back) that takes it over; a row is read before the next store; the header, the jump and the code after the loop use nothing else of them.
+let nv=f.values.len()
+var cons_n:List[Int]=[]
+var cons_at:List[Int]=[]
+var last_read:List[Int]=[]
+var row_last:List[Int]=[]
+for _v in 0..nv{
+cons_n.push(0)
+cons_at.push(-1)
+last_read.push(-1)
+row_last.push(-1)
+}
+for hv in f.blocks[h].insts{
+match f.values[hv].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+if list2_ty(f.ty(u))or rowv.contains(u){
+return no_nest()
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+var last_put=-1
+for p in 0..insts.len(){
+let v=insts[p]
+match f.values[v].def{
+DInst(IBuiltin(name,a))=>{
+if name=="index"and a.len()==2{
+if list2_ty(f.ty(a[0])){
+last_read.set(a[0],p)
+}else if rowv.contains(a[0]){
+row_last.set(a[0],p)
+}
+}else if name=="List.put2"{
+cons_n.set(a[0],cons_n[a[0]]+1)
+cons_at.set(a[0],p)
+last_put=p
+}
+for u in a{
+if rowv.contains(u)and not(name=="index"and a[0]==u and a.len()==2){
+return no_nest()
+}
+}
+}
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+if list2_ty(f.ty(u))or rowv.contains(u){
+return no_nest()
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+match f.blocks[t].term{
+some(TJump(_,args))=>{
+for u in args{
+if rowv.contains(u){
+return no_nest()
+}
+if list2_ty(f.ty(u)){
+cons_n.set(u,cons_n[u]+1)
+cons_at.set(u,insts.len())
+}
+}
+}
+_=>return no_nest()
+}
+for v in 0..nv{
+if cons_n[v]>1{
+return no_nest()
+}
+if cons_n[v]==1 and last_read[v]>cons_at[v]{
+return no_nest()
+}
+}
+// A row that is read after a store has been made is a row that the store may have changed.
+for j in 0..rowv.len(){
+var dpos=-1
+for p in 0..insts.len(){
+if insts[p]==rowv[j]{
+dpos=p
+}
+}
+if row_last[rowv[j]]>=0 and last_put>=0{
+for p in dpos+1..row_last[rowv[j]]+1{
+match f.values[insts[p]].def{
+DInst(IBuiltin(name,_))=>{
+if name=="List.put2"{
+return no_nest()
+}
+}
+_=>{}
+}
+}
+}
+}
+// The lists that are stored over are not used by the loop (or after it) except through the carried version.
+for root in written{
+var n=0
+for s in start{
+if s==root{
+n+=1
+}
+}
+if n!=1 or root_live_after(f,h,root,defb){
+return no_nest()
+}
+}
+if nest.pairs.is_empty()or nest.pairs.len()>6 or nest.uniq.len()>4{
+return no_nest()
+}
+nest.ok=true
+nest
+}
+// The tests before a versioned loop or block that reads and stores rows, from the block `cur0` on (`slow` when one fails); the block that goes on is returned. `last` is the
+// last value of the counter, -1 in a block without one.
+fn nest_guards(mut f:sir.Func,nest:Nest,cur0:Int,slow:Int,zero:Int,last:Int,it:types.Ty,at:Int)->Int{
+var cur=cur0
+// One test for each row (list, index): it exists, nobody else holds the list and the row when they are stored over (`row_ok`; `row_fits` when they are only read),
+// and it is as long as the counter and the constant indexes need (`last + end`: `last` is below 2^61 first, so the sum does not wrap). A row that is read at `inv + i` has the
+// length of the row asked for, as the lists of `pairs` are.
+var capped=false
+var seen:List[(Int,Int)]=[]
+for p0 in nest.pairs{
+let key=(p0.0,p0.1)
+if seen.contains(key){
+continue
+}
+seen.push(key)
+var ka=0
+var kb=0
+for pr in nest.pairs{
+if pr.0==p0.0 and pr.1==p0.1{
+if pr.2==-1 and pr.3>ka{
+ka=pr.3
+}
+if pr.2==-3 and pr.3>kb{
+kb=pr.3
+}
+}
+}
+var av=zero
+if ka>0{
+if not capped{
+capped=true
+let capv=f.push(cur,sir.Inst.IConst(sir.Const.KInt(2305843009213693952)),it)
+f.values[capv].at=at
+let tc=f.push(cur,sir.Inst.IBin(sir.SBin.Le,last,capv),types.Ty.TBool)
+f.values[tc].at=at
+cur=guard_test(mut f,cur,tc,slow)
+}
+let kcv=f.push(cur,sir.Inst.IConst(sir.Const.KInt(ka)),it)
+f.values[kcv].at=at
+av=f.push(cur,sir.Inst.IBuiltin("Int.wrap_add",[last,kcv]),it)
+f.values[av].at=at
+}
+var bv=zero
+if kb>0{
+bv=f.push(cur,sir.Inst.IConst(sir.Const.KInt(kb)),it)
+f.values[bv].at=at
+}
+let c=f.push(cur,sir.Inst.IBuiltin(if nest.uniq.contains(key){"List.row_ok"}else{"List.row_fits"},[p0.0,p0.1,av,bv]),types.Ty.TBool)
+f.values[c].at=at
+cur=guard_test(mut f,cur,c,slow)
+var l=-1
+for pr in nest.pairs{
+if pr.0!=p0.0 or pr.1!=p0.1 or pr.2<0{
+continue
+}
+if l<0{
+l=f.push(cur,sir.Inst.IBuiltin("List.row_len",[p0.0,p0.1]),it)
+f.values[l].at=at
+}
+let kc=f.push(cur,sir.Inst.IConst(sir.Const.KInt(pr.3)),it)
+f.values[kc].at=at
+let e=f.push(cur,sir.Inst.IBuiltin("Int.wrap_sub",[l,kc]),it)
+f.values[e].at=at
+let t1=f.push(cur,sir.Inst.IBin(sir.SBin.Ge,pr.2,zero),types.Ty.TBool)
+f.values[t1].at=at
+cur=guard_test(mut f,cur,t1,slow)
+let t2=f.push(cur,sir.Inst.IBin(sir.SBin.Le,pr.2,e),types.Ty.TBool)
+f.values[t2].at=at
+cur=guard_test(mut f,cur,t2,slow)
+let room=f.push(cur,sir.Inst.IBuiltin("Int.wrap_sub",[e,pr.2]),it)
+f.values[room].at=at
+let t3=f.push(cur,sir.Inst.IBin(sir.SBin.Le,last,room),types.Ty.TBool)
+f.values[t3].at=at
+cur=guard_test(mut f,cur,t3,slow)
+}
+}
+cur
+}
+// 9.736, straight-line code: a block (a loop that was written out by `unroll`, a function that stores to a few rows by constant indexes) that reads and stores `xs[r][k]` of a list of
+// lists of numbers with `r` and `k` constants (or `r` set before the block) gets the same test as a counted loop: one `List.row_ok` or `List.row_fits` for each row, before the
+// block, and a copy of the block that has no test of its own, `index_unchecked` for the reads of the rows and of their elements and `List.put2u` for the stores. The block
+// itself stays as the way for a test that fails. The scan is that of `nested_scan` with no counter: an index that is not a constant is left as it is.
+// A constant row index is the first value of that constant that the block has (two rows `b[1]` of one block are one row for the test).
+fn canon_r(f:sir.Func,r:Int,mut cm:List[(Int,Int)])->Int{
+match kint(f,r){
+some(c)=>{
+for e in cm{
+if e.0==c{
+return e.1
+}
+}
+cm.push((c,r))
+r
+}
+none=>r
+}
+}
+// `v` is known before the block runs: a parameter of it, a value of another block, or a constant (the test makes it again).
+fn known_before(f:sir.Func,pos:List[Int],v:Int)->Bool{
+pos[v]<0 or kint(f,v).is_some()
+}
+fn block_nest(f:sir.Func,b:Int,defb:List[Int])->Nest{
+let insts=f.blocks[b].insts
+var has_put=false
+var loads=0
+for v in insts{
+match f.values[v].def{
+DInst(IBuiltin(name,a))=>{
+if name=="List.put2"{
+has_put=true
+}
+if name=="index"and a.len()==2 and list2_ty(f.ty(a[0])){
+loads+=1
+}
+}
+_=>{}
+}
+}
+if loads<4 or loads>400 or insts.len()>6000{
+return no_nest()
+}
+var nest=no_nest()
+var pos:List[Int]=[]
+for _v in 0..f.values.len(){
+pos.push(-1)
+}
+for p in 0..insts.len(){
+pos.set(insts[p],p)
+}
+// `v` is known before the block runs: a parameter of it, or a value of another block (a constant made in the block is made again by the test).
+var cm:List[(Int,Int)]=[]
+var chain:List[Bool]=[]
+var rowv:List[Int]=[]
+var rowroot:List[Int]=[]
+var rowr:List[Int]=[]
+var written:List[Int]=[]
+var root_of:List[Int]=[]
+for _v in 0..f.values.len(){
+chain.push(false)
+root_of.push(-1)
+}
+for p in 0..insts.len(){
+let v=insts[p]
+match f.values[v].def{
+DInst(IBuiltin(name,a))=>{
+if name=="index"and a.len()==2 and list2_ty(f.ty(a[0])){
+let r=a[1]
+var root=-1
+if is_i64(f,r)and known_before(f,pos,r){
+if pos[a[0]]<0{
+root=a[0]
+}else if root_of[a[0]]>=0{
+root=root_of[a[0]]
+}
+}
+if root>=0{
+rowv.push(v)
+rowroot.push(root)
+rowr.push(canon_r(f,r,mut cm))
+nest.loads.push(v)
+// The row must exist, whatever is read from it.
+nest_pair(mut nest,root,rowr[rowr.len()-1],-3,0)
+}else if has_put{
+return no_nest()
+}
+}else if name=="index"and a.len()==2 and rowv.contains(a[0]){
+var ri=-1
+for j in 0..rowv.len(){
+if rowv[j]==a[0]{
+ri=j
+}
+}
+match kint(f,a[1]){
+some(c)=>{
+if c<0 or c>1048576{
+return no_nest()
+}
+nest.cidx.push(v)
+nest_pair(mut nest,rowroot[ri],rowr[ri],-3,c+1)
+}
+none=>{}
+}
+}else if name=="List.put2"and a.len()==4{
+let r=a[1]
+if not list2_ty(f.ty(a[0]))or not flat_scalar(f.ty(a[3]))or not is_i64(f,r)or not known_before(f,pos,r){
+return no_nest()
+}
+var root=-1
+if pos[a[0]]<0{
+root=a[0]
+}else if root_of[a[0]]>=0{
+root=root_of[a[0]]
+}
+if root<0{
+return no_nest()
+}
+match kint(f,a[2]){
+some(c)=>{
+if c<0 or c>1048576{
+return no_nest()
+}
+let cr=canon_r(f,r,mut cm)
+nest_pair(mut nest,root,cr,-3,c+1)
+if not nest.uniq.contains((root,cr)){
+nest.uniq.push((root,cr))
+}
+}
+none=>return no_nest()
+}
+nest.puts.push(v)
+chain.set(v,true)
+root_of.set(v,root)
+if not written.contains(root){
+written.push(root)
+}
+}
+}
+_=>{}
+}
+}
+if nest.pairs.is_empty()or nest.pairs.len()>8 or nest.uniq.len()>8{
+return no_nest()
+}
+// Saved: the two tests of a load or a read, six of a store; the cost: one test of about twelve instructions for each row.
+if 2*nest.loads.len()+2*nest.cidx.len()+6*nest.puts.len()<12*nest.pairs.len()+8{
+return no_nest()
+}
+if has_put{
+// Stores: the lists change in place, so each version of a list is read, then used once; a row is read before the next store; the rows are not used but to be read.
+let nv=f.values.len()
+var cons_n:List[Int]=[]
+var cons_at:List[Int]=[]
+var last_read:List[Int]=[]
+for _v in 0..nv{
+cons_n.push(0)
+cons_at.push(-1)
+last_read.push(-1)
+}
+for r in written{
+chain.set(r,true)
+}
+for p in 0..insts.len(){
+let v=insts[p]
+var uses:List[Int]=[]
+var is_index=false
+match f.values[v].def{
+DInst(inst)=>{
+uses=sir.inst_uses(inst)
+match inst{
+IBuiltin(name,a)=>is_index=name=="index"and a.len()==2
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+for k in 0..uses.len(){
+let u=uses[k]
+if rowv.contains(u){
+if not(is_index and k==0){
+return no_nest()
+}
+continue
+}
+if chain[u]{
+if is_index and k==0{
+last_read.set(u,p)
+}else{
+cons_n.set(u,cons_n[u]+1)
+cons_at.set(u,p)
+}
+}
+}
+}
+match f.blocks[b].term{
+some(term)=>{
+for u in sir.term_uses(term){
+if rowv.contains(u){
+return no_nest()
+}
+if chain[u]{
+cons_n.set(u,cons_n[u]+1)
+cons_at.set(u,insts.len())
+}
+}
+}
+none=>return no_nest()
+}
+for v in 0..nv{
+if chain[v]and cons_n[v]>1{
+return no_nest()
+}
+if chain[v]and cons_n[v]==1 and last_read[v]>cons_at[v]{
+return no_nest()
+}
+}
+// A row is read before the next store.
+for j in 0..rowv.len(){
+var last=-1
+var dpos=pos[rowv[j]]
+for p in 0..insts.len(){
+match f.values[insts[p]].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+if u==rowv[j]{
+last=p
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+if last>dpos{
+for p in dpos+1..last{
+match f.values[insts[p]].def{
+DInst(IBuiltin(name,_))=>{
+if name=="List.put2"{
+return no_nest()
+}
+}
+_=>{}
+}
+}
+}
+}
+// The list that is stored over is not used after the block but through the version that the block makes.
+for root in written{
+if root_live_after_block(f,b,root,defb){
+return no_nest()
+}
+}
+}
+nest.ok=true
+nest
+}
+// Is `root` used by a block that runs after `b`, before it is made again?
+fn root_live_after_block(f:sir.Func,b:Int,root:Int,defb:List[Int])->Bool{
+let nb=f.blocks.len()
+var seen:List[Bool]=[]
+for _b in 0..nb{
+seen.push(false)
+}
+var work:List[Int]=[]
+match f.blocks[b].term{
+some(term)=>{
+for s in sir.term_successors(term){
+if s!=defb[root]and not seen[s]{
+seen.set(s,true)
+work.push(s)
+}
+}
+}
+none=>{}
+}
+while not work.is_empty(){
+let c=work.pop().unwrap_or(0)
+for v in f.blocks[c].insts{
+match f.values[v].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+if u==root{
+return true
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+match f.blocks[c].term{
+some(term)=>{
+for u in sir.term_uses(term){
+if u==root{
+return true
+}
+}
+for s in sir.term_successors(term){
+if s!=defb[root]and not seen[s]{
+seen.set(s,true)
+work.push(s)
+}
+}
+}
+none=>{}
+}
+}
+false
+}
+fn version_block(mut f:sir.Func,b:Int,nest0:Nest){
+let nb0=f.blocks.len()
+let nv0=f.values.len()
+let orig=f.blocks[b].insts
+let term=f.blocks[b].term
+var in_b:List[Bool]=[]
+for _v in 0..nv0{
+in_b.push(false)
+}
+for v in orig{
+in_b.set(v,true)
+}
+// The values of the block that other blocks (or its jump) use.
+var outs:List[Int]=[]
+for blk in 0..nb0{
+var us:List[Int]=[]
+if blk!=b{
+for v in f.blocks[blk].insts{
+match f.values[v].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+us.push(u)
+}
+}
+DParam(_,_)=>{}
+}
+}
+}
+match f.blocks[blk].term{
+some(t)=>{
+for u in sir.term_uses(t){
+us.push(u)
+}
+}
+none=>{}
+}
+for u in us{
+if in_b[u]and not outs.contains(u){
+outs.push(u)
+}
+}
+}
+let slow=f.new_block()
+let fast=f.new_block()
+let join=f.new_block()
+f.blocks[slow].insts=orig
+f.blocks[slow].term=some(sir.Term.TJump(join,outs))
+// The copy.
+var map=identity(nv0)
+for v in orig{
+let nv=f.values.len()
+f.values.push(sir.ValueData{ty:f.values[v].ty,def:f.values[v].def,at:f.values[v].at})
+f.blocks[fast].insts.push(nv)
+map.set(v,nv)
+}
+for nv in f.blocks[fast].insts{
+match f.values[nv].def{
+DInst(inst)=>f.values[nv].def=sir.ValueDef.DInst(remap_inst(inst,map))
+DParam(_,_)=>{}
+}
+}
+f.blocks[fast].term=some(sir.Term.TJump(join,remap_list(outs,map)))
+// The block that goes on takes the values of the block as parameters.
+var m2=identity(nv0)
+for u in outs{
+let q=f.add_param(join,f.values[u].ty)
+f.values[q].at=f.values[u].at
+m2.set(u,q)
+}
+match term{
+some(t)=>f.blocks[join].term=some(remap_term(t,m2))
+none=>{}
+}
+for blk in 0..nb0{
+if blk==b{
+continue
+}
+for v in f.blocks[blk].insts{
+match f.values[v].def{
+DInst(inst)=>f.values[v].def=sir.ValueDef.DInst(remap_inst(inst,m2))
+DParam(_,_)=>{}
+}
+}
+match f.blocks[blk].term{
+some(t)=>f.blocks[blk].term=some(remap_term(t,m2))
+none=>{}
+}
+}
+// The changes in the copy.
+var plain=nest0.loads
+for o in nest0.cidx{
+plain.push(o)
+}
+for o in plain{
+match f.values[map[o]].def{
+DInst(IBuiltin(_,args))=>f.values[map[o]].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("index_unchecked",args))
+_=>{}
+}
+}
+for o in nest0.puts{
+match f.values[map[o]].def{
+DInst(IBuiltin(_,args))=>f.values[map[o]].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("List.put2u",args))
+_=>{}
+}
+}
+// The tests, in the block that came first. A row index that is a constant of the block is made again there.
+f.blocks[b].insts=[]
+var nest=nest0
+let it=f.ty(nest0.pairs[0].1)
+let at=f.values[nest0.loads[0]].at
+var made:List[(Int,Int)]=[]
+for k in 0..nest.pairs.len(){
+let p=nest.pairs[k]
+nest.pairs.set(k,(p.0,remade(mut f,b,mut made,p.1,in_b),p.2,p.3))
+}
+for k in 0..nest.uniq.len(){
+let u=nest.uniq[k]
+nest.uniq.set(k,(u.0,remade(mut f,b,mut made,u.1,in_b)))
+}
+let zero=f.push(b,sir.Inst.IConst(sir.Const.KInt(0)),it)
+f.values[zero].at=at
+let cur=nest_guards(mut f,nest,b,slow,zero,-1,it,at)
+f.blocks[cur].term=some(sir.Term.TJump(fast,[]))
+}
+fn remade(mut f:sir.Func,b:Int,mut made:List[(Int,Int)],r:Int,in_b:List[Bool])->Int{
+if not in_b[r]{
+return r
+}
+for e in made{
+if e.0==r{
+return e.1
+}
+}
+var c=0
+match kint(f,r){
+some(k)=>c=k
+none=>{}
+}
+let nr=f.push(b,sir.Inst.IConst(sir.Const.KInt(c)),f.ty(r))
+f.values[nr].at=f.values[r].at
+made.push((r,nr))
+nr
+}
+fn version_blocks(mut f:sir.Func)->Bool{
+for b in 0..f.blocks.len(){
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(IBuiltin(name,_))=>{
+if name=="List.row_ok"or name=="List.row_fits"or name=="List.put2u"{
+return false
+}
+}
+_=>{}
+}
+}
+}
+var changed=false
+let nb=f.blocks.len()
+for b in 0..nb{
+if f.blocks[b].insts.len()<12{
+continue
+}
+let defb=def_blocks(f)
+let nest=block_nest(f,b,defb)
+if nest.ok{
+version_block(mut f,b,nest)
+changed=true
+}
+}
+changed
 }
 fn version_loops(mut f:sir.Func,vec:Bool)->Bool{
 // A function that has a test of the versioning (its subtraction is `Int.wrap_sub`) is not versioned again: the original loops stay
@@ -9186,13 +10111,25 @@ _=>{}
 }
 }
 }
-if(idx_ops.is_empty()and vec_ops.is_empty()and st_ops.is_empty())or pairs.len()>4{
+// 9.735: the stores and reads of rows of a list of lists, in a loop of one block.
+let nest=nested_scan(f,body,h,t,i,start,defb)
+if nest.ok{
+for o in nest.idx{
+idx_ops.push(o)
+}
+for nd in nest.adds{
+if not add_ops.contains(nd){
+add_ops.push(nd)
+}
+}
+}
+if(idx_ops.is_empty()and vec_ops.is_empty()and st_ops.is_empty()and not nest.ok)or pairs.len()>4{
 return false
 }
 // The test before the loop costs about as much as the checks of two iterations: a loop that gets rid of one check an iteration (the swap
 // loop of `fannkuch_redux` runs three or four iterations) is left as it is.
 // (A loop that the two-wide pass may take is versioned for its test alone: the vector loop is the gain, 9.213.)
-if idx_ops.len()+2*vec_ops.len()+2*st_ops.len()+base_sums.len()<2 and not(vec and vec_like(f,h,t)){
+if idx_ops.len()+2*vec_ops.len()+2*st_ops.len()+base_sums.len()+nest.cidx.len()+2*nest.puts.len()<2 and not(vec and vec_like(f,h,t)){
 return false
 }
 // The values the header defines that the code after the loop uses; a value of the body used there is not ours.
@@ -9333,6 +10270,23 @@ DInst(IBuiltin(_,args))=>f.values[map[o]].def=sir.ValueDef.DInst(sir.Inst.IBuilt
 _=>{}
 }
 }
+// The rows of the lists of lists: the loads and the reads of a constant index lose their tests, the stores are done in place (the guard has shown that the lists and rows are unique).
+var plain_ops=nest.loads
+for o in nest.cidx{
+plain_ops.push(o)
+}
+for o in plain_ops{
+match f.values[map[o]].def{
+DInst(IBuiltin(_,args))=>f.values[map[o]].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("index_unchecked",args))
+_=>{}
+}
+}
+for o in nest.puts{
+match f.values[map[o]].def{
+DInst(IBuiltin(_,args))=>f.values[map[o]].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("List.put2u",args))
+_=>{}
+}
+}
 for o in vec_ops{
 match f.values[map[o.0]].def{
 DInst(IBuiltin(_,args))=>f.values[map[o.0]].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("F64x2.load_unchecked.{o.1}",[args[0],map[o.2]]))
@@ -9447,6 +10401,9 @@ f.values[room].at=at
 let t3=f.push(cur,sir.Inst.IBin(sir.SBin.Le,last,room),types.Ty.TBool)
 f.values[t3].at=at
 cur=guard_test(mut f,cur,t3,slow)
+}
+if nest.ok{
+cur=nest_guards(mut f,nest,cur,slow,zero,last,it,at)
 }
 f.blocks[cur].term=some(sir.Term.TJump(fast,noargs))
 true

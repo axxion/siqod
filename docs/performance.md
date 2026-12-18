@@ -3110,3 +3110,45 @@ Method. `SIQ_ALLOC_CENSUS=1 siq build --target linux` (hidden; x86-64 Linux; no 
 The compiler building itself, by class (blocks, bytes asked for, most blocks live, padding): 64 B 400,243,473 blocks, 10.8 GB, 13,452,831 live, 32.9%; 128 B 41,476,742, 2.6 GB, 1,408,726, 37.8%; 256 B 7,700,986, 63,988, 29.3%; 512 B 4,766,029, 26,458, 32.4%; 1 KiB to 64 KiB 16 million blocks, 31 to 32% each; 105,691 large blocks, at most 83 live. Eighty-five percent of its allocations are of 64 B or less and the 64 B class alone holds 821 MiB of the 1.1 GiB small heap at its peak.
 
 Reading. Twelve rows. Padding is a third of the small heap in the programs that allocate objects (the compiler 33.5%, `tree` 33.5%, `text` 41.5%, `binary_trees` 25.0%, `fasta` 26.5%), and 25% or more of it in eleven of the twelve rows (`rows` keeps its data in large blocks and has none); six of those eleven (`k_nucleotide`, `regex_redux`, `reverse_complement`, `pidigits`, `lookup`, `compress`) have a small heap under half a MiB, so they say little. The headers cost as much again (a 32-byte payload is 50% header and padding in a 64 B block; a 48 B block would hold it exactly). The gate of the audit is "25 percent or more of the heap in two programs"; it can be read two ways, and both are given. As a share of the small heap, the memory the size classes hand out: met by the five programs with a small heap of 2 MiB or more (the compiler, `tree`, `text`, `binary_trees`, `fasta`). As a share of the peak resident set, everything the process holds: met by `tree` (33.5%), and `binary_trees` is at the line (24.9%), the compiler is at 19.4%, `text` 21.6%, `fasta` 9.7% (`lookup` and `pidigits` end before the sampler looks, so their RSS is a floor and their share is not to be trusted). The first reading is the one the question asks (what finer classes could change is the padding inside the classes), so finer classes (9.734) are justified; the second says what the user would see: a quarter of the memory of an object-heavy program, about a fifth of the compiler's 1.9 GiB (some 370 MiB of padding of its 1.1 GiB small heap, of which a table under 10% padding would give back about 270 MiB). What the census does not say: the speed effect (denser objects, more classes to find), and how the peak resident set of the compiler (1.9 GiB) divides between the small heap, the large blocks and the pages the system has not taken back.
+## `nbody`, the second round: the tests of a row out of the loop (9.735 to 9.737, 2026-12-18)
+
+The first round (9.677, above) left `nbody` with a list of lists read without a count and stored by `List.put2`, which asks the list and the row for their owners at every
+store and loads the pointer of the row again for every access. Read with objdump (the Linux build): a pass of the inner loops `for k in 0..3 { b[i][k+3] -= a * b[j][6] .. }`
+was 60 instructions, 16 of them tests (the bounds of the list, of the row, and for a store the count of the list and of the row), and the 12 reads that come before the loops
+had their tests too.
+
+Method: Windows x86-64, 4.75 million steps of `bench/ai-written/nbody`, the minimum of 9 runs, the compiler of origin main (before) and of this tree (after) and the Rust twin in
+the same rounds, A B R A B R; the machine was shared with other suites (single figures moved by 30 to 50 percent between rounds, the ratios inside a round did not). The output
+is equal in every run. Builds: `before` is origin main, `loops` is the guard before the counted loop only (9.735), `+ blocks` adds the unrolling of the loops that store into rows and the
+guard before the straight-line block (9.736), `after` adds the constant index of the code generator (9.737).
+
+| build | ms | of Rust |
+|---|---:|---:|
+| before (origin main) | 1,508 | 6.0x |
+| loops only (9.735) | 1,350 | 5.4x |
+| + loops written out and the block tested (9.736) | 1,331 | 5.3x |
+| after (+ constant index, 9.737, and `thread_cond`) | 770 | 3.1x |
+| Rust | 252 | 1.0x |
+
+Two more interleaved runs of 9 on the same builds gave before 1,820 and 1,698 ms against Rust 352 and 352 (5.2x and 4.8x) and after 1,024 and 926 ms (2.9x and 2.6x): the ratio moved with the load of the machine, the order of the builds did not. The three first builds are those of the tree before its last rebase on main (the optimizer passes of the three items, without `thread_cond`'s fix, which the tree needs to keep its loops).
+
+What each part did. (1) 9.735: `version_loop` (P.13c, 9.212) follows `List.put2`, and `opt.nested_scan` reads a loop of one body block whose row indexes are set outside it: one
+`List.row_ok(xs, r, a, b)` for each pair of list and row that is stored over (the list and the row have one owner each, the row is as long as the counter and the constants need)
+or `List.row_fits` for a row that is only read, before the loop, then a copy of the loop with `index_unchecked` and `List.put2u` (the store in place, no test); the loop that was
+there is the way for a test that fails, so a trap keeps its place and its text. The inner loop is 30 instructions. (2) 9.736: the loops of `step` have a count of 3 and
+were not written out (`List.put2` was not in `compute_builtin`); written out, the whole `step` is one block of 2,900 instructions, which alone is slower than the loops (every access
+keeps its tests: 1.2 to 1.4 times), and `opt.version_blocks` gives that block the same guard: five `row_ok` before it and no test in it. A function that has such a guard is not
+inlined (see below). (3) 9.737: of the 2,020 instructions of the block that the guard lets through 1,274 were `mov`, most of them `mov eax, 6` before an access and the constant itself
+in a register; a constant index is now the displacement of the access (`mov r, [list + 24 + 8c]`, `cmp [list + 8], c; jbe` for the test) and a constant that only indexes a list is
+not made in a register: 63 percent of the instructions were work that was not the program's. `nbody`'s row pointer is still loaded for every access in that block (one `mov` from the
+list, with an address that is a constant): the cache of the code generator (`elem_ptr`) keys the pointer by the list value, and a chain of `put2u` is a new value for the same list.
+
+Two findings on the way. A function that was versioned and then copied into a caller (inlining takes the optimized body of the callee) has its test before the count that
+the call made: `let g1 = g0; let g2 = double_row(own g0, 1)` printed the changed row in `g1`, because the `dup` that `rc` inserts for the call comes after the test and the store went
+through the copy (the program is `compiler/tests/places/row_loops.sq`, it found it in the first full run, and the 160 programs of `fuzz/rows.py` that were run on the build that had the fault did not: the shape needs the callee small
+enough to be inlined and the caller large enough for the loops not to be written out). A function that holds `List.put2u` or `List.row_ok` is now `blocked` for the inliner and the
+specializer (`opt.record`), and `rc.downgrade_unique_stores` turns the stores of a function back into `List.put2` if one is still given a list that is wanted after it (the safety
+net; with the block taken out, `row_loops.sq` is still right and its function has `put2` where it had `put2u`). And the last change of main before this one, `opt.thread_cond` (9.20 S2e), took the entry edge of the
+header of every loop that is inside another loop (`reaches(b, p)` is true for the entry of an inner loop, through the outer loop), so `for k in 0..3` was rotated and neither written out nor
+versioned: `nbody` of origin main did not have its loops written out any more. The test is now that the predecessor cannot be reached without passing the block (`reach_without`), which is what
+the comment of the pass says. Not done: three levels (`b[i][j][k]`), the cache of the row pointer, the loops of more than one body block, a row index that is not set outside the loop.

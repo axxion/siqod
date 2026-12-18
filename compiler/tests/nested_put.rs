@@ -12,6 +12,10 @@ const SRC: &str = include_str!("lib/nested_put.sq");
 const WANT: &str = include_str!("lib/nested_put.out");
 const TRAP_I: &str = include_str!("lib/nested_put_trap_i.sq");
 const TRAP_K: &str = include_str!("lib/nested_put_trap_k.sq");
+const TRAP_LOOP: &str = include_str!("lib/nested_put_trap_loop.sq");
+const TRAP_UNROLLED: &str = include_str!("lib/nested_put_trap_unrolled.sq");
+const TRAP_ROW: &str = include_str!("lib/nested_put_trap_row.sq");
+const TRAP_READ: &str = include_str!("lib/nested_put_trap_read.sq");
 
 #[test]
 fn the_nested_stores_answer_alike_on_the_interpreter() {
@@ -34,7 +38,12 @@ fn the_nested_stores_answer_alike_natively() {
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn a_nested_store_out_of_range_traps_with_the_message_of_the_index_that_is_out() {
-    for (name, src, want) in [("nested_put_trap_i", TRAP_I, "index 5 out of bounds for length 2"), ("nested_put_trap_k", TRAP_K, "index 7 out of bounds for length 2")] {
+    for (name, src, want) in [("nested_put_trap_i", TRAP_I, "index 5 out of bounds for length 2"), ("nested_put_trap_k", TRAP_K, "index 7 out of bounds for length 2"),
+        ("nested_put_trap_loop", TRAP_LOOP, "index 14 out of bounds for length 14"),
+        ("nested_put_trap_unrolled", TRAP_UNROLLED, "index 8 out of bounds for length 8"),
+        ("nested_put_trap_row", TRAP_ROW, "index -1 out of bounds for length 2"),
+        ("nested_put_trap_read", TRAP_READ, "index 2 out of bounds for length 2"),
+    ] {
         let interp = common::interp_named(&format!("{name}.sq"), &lf(src), &[], &[]).expect_err("a trap");
         assert!(interp.contains(want), "{name}: {interp}");
         let exe = common::build_exe(name, &lf(src), &[]).unwrap_or_else(|e| panic!("{e}"));

@@ -29,6 +29,7 @@ literal trip count, recursion has a literal depth, a string that is assigned in 
 | `effects.py` | the effect soundness oracle (9.166, below): programs that hide an effect, the interpreter's effect trace against `siq check --effects` |
 | `gencov.py` | grammar coverage of the generator: (parent kind, child kind) pairs made and never made |
 | `swarm.py` | the swarm configuration (9.699): per seed, a feature mask and weights for the blocks and for the kinds the generator picks (below) |
+| `rows.py` | (9.735) random programs of counted loops that read and store the rows of a list of lists, between names that hold the list, a row or a closure of a row, and calls with row indexes that are out of the list (`rows.py --siq PATH --work DIR --seeds FIRST COUNT`): the interpreter without the optimizer is the oracle for the interpreter with it, `--always-copy` and native code with and without the optimizer and with the leak check |
 | `race.py`, `wrong_builds.py` | how many seeds a wrong compiler takes to be found: `wrong_builds.py` builds the compilers with one wrong edit (the mutants of `tools/opt_mutants.py` and four of its own), `race.py` runs the driver on them and says the first seed that found it |
 | `wsl_run.sh`, `mac_run.sh` | the remote halves of the driver: qemu in WSL, and macOS over ssh |
 | `../fuzz_diff.rs` | a `cargo test` that runs seeds 1 to 200 on the interpreter and native code |

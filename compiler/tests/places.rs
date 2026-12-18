@@ -300,6 +300,15 @@ fn all_backends(name: &str, src: &str, want: &str) {
     }
 }
 
+/// Rows of a list of lists stored over by counted loops (9.735: `opt.version_loop` tests the list and the rows once before the loop, `opt.version_blocks` once before a block
+/// that a loop was written out into): what another name holds is copied first (a copy kept before, a row held by a closure, a row in two slots of the list, the same row
+/// twice, an `own` parameter whose caller keeps the list, rows pushed to another list between the runs), and a copy made before keeps its numbers. The recorded
+/// output is that of the compiler before the change (no loop versioned).
+#[test]
+fn rows_stored_in_loops_keep_value_semantics() {
+    all_backends("places_row_loops", include_str!("places/row_loops.sq"), include_str!("places/row_loops.out"));
+}
+
 /// `a | b` patterns (7.29): the name bound in a later alternative is the name of the body, in every alternative, also
 /// when the body changes a list declared before the match (the later alternative's binding used to be no local: the
 /// value of the first alternative's slot was whatever was there, `push on a non-list`). Struct shorthand, nested

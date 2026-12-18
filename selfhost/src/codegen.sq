@@ -460,7 +460,7 @@ return true
 if(name=="index"or name=="index_set")and types.vector_lane(t0).is_some(){
 return true
 }
-if name.starts_with("List.fld")or name.starts_with("List.setfld")or name=="List.put2"{
+if name.starts_with("List.fld")or name.starts_with("List.setfld")or name=="List.put2"or name=="List.put2u"or name=="List.row_ok"or name=="List.row_fits"or name=="List.row_len"{
 return is_list_ty(t0)and not buf0
 }
 match name{
@@ -877,7 +877,7 @@ if name.starts_with("List.fld"){
 return 0
 }
 // Out-of-line paths that keep every register (`save_live`): not calls for the allocator.
-if name.starts_with("List.setfld")or name=="List.put2"{
+if name.starts_with("List.setfld")or name=="List.put2"or name=="List.put2u"or name=="List.row_ok"or name=="List.row_fits"or name=="List.row_len"{
 return 0
 }
 if name=="List.set"{
@@ -1291,7 +1291,7 @@ reuse[v].push(Hint.HReuse(x))
 }
 // A list updated in place stays where it is.
 IBuiltin(name,args)=>{
-if name=="List.push"or name=="List.set"or name=="Buf.set"or name=="Array.set"or name=="Str.append"or name.starts_with("List.setfld")or name=="List.put2"or vstore_op(name){
+if name=="List.push"or name=="List.set"or name=="Buf.set"or name=="Array.set"or name=="Str.append"or name.starts_with("List.setfld")or name=="List.put2"or name=="List.put2u"or vstore_op(name){
 reuse[v].push(Hint.HReuse(args[0]))
 }
 // 9.720: the rounding of an `F32` that is a single already is a copy: in the register of its operand it is none.
@@ -2561,8 +2561,12 @@ var operand=false
 match i{
 IBin(_,_,_)=>operand=true
 // The count of a rotate is an immediate when it is a constant.
-IBuiltin(n,_)=>{
+IBuiltin(n,xs)=>{
 if n=="Int.rotr32"or n=="Int.rotr64"or is_wrap(n){
+operand=true
+}
+// A constant index of a list is the displacement of the access (`index_list`, `list_put2u`).
+if(n=="index"or n=="index_unchecked"or n=="List.put2u")and xs.len()>=2 and is_list_ty(f.ty(xs[0])){
 operand=true
 }
 }
@@ -8348,6 +8352,18 @@ if name=="List.put2"{
 self.list_put2(v,args)
 return
 }
+if name=="List.put2u"{
+self.list_put2u(v,args)
+return
+}
+if name=="List.row_ok"or name=="List.row_fits"{
+self.list_row_ok(v,name=="List.row_ok",args)
+return
+}
+if name=="List.row_len"{
+self.list_row_len(v,args)
+return
+}
 if is_bit_op(name){
 self.bit_op(v,name,args)
 return
@@ -9775,6 +9791,83 @@ self.store(v,lr)
 self.a.bind(back)
 self.cold.push((slow,Cold.CoPut2(args,v,back)))
 }
+// `v = xs` with `xs[i][k] = y` where `opt.version_loop` has proved both indexes in range and the list and the row unique (`List.put2u`): the store, no test.
+fn list_put2u(mut self,v:Int,args:List[Int]){
+let lr=self.src(args[0],RAX)
+if self.has_imm[args[1]]and self.imm[args[1]]>=0 and self.imm[args[1]]<512{
+self.a.load(B64,RDX,x64.mem_base(lr,24+8*self.imm[args[1]]))
+}else{
+let ir=self.src(args[1],RCX)
+self.a.load(B64,RDX,x64.mem_indexed(lr,ir,8,24))
+}
+var at=x64.mem_base(RDX,0)
+if self.has_imm[args[2]]and self.imm[args[2]]>=0 and self.imm[args[2]]<512{
+at=x64.mem_base(RDX,24+8*self.imm[args[2]])
+}else{
+let kr=self.src(args[2],R10)
+at=x64.mem_indexed(RDX,kr,8,24)
+}
+if self.is_float(args[3]){
+var xr=self.xmm_of(args[3])
+if xr<0{
+self.fload(self.fs(),args[3])
+xr=self.fs()
+}
+self.a.movsd_store(at,xr)
+}else{
+let er=self.src(args[3],R11)
+self.a.store(B64,at,er)
+}
+self.store(v,lr)
+}
+// The tests before a versioned loop that reads and stores rows (`opt.version_loop`). `List.row_ok(xs, i, a, b)`: `i` is an index of `xs`, the list has no other owner
+// and neither has its row `xs[i]`, and the row has at least `a` and at least `b` elements; `List.row_fits` leaves the owners out (rows that are only read). Neither
+// changes a count or traps.
+fn list_row_ok(mut self,v:Int,unique:Bool,args:List[Int]){
+let lr=self.src(args[0],RAX)
+let ir=self.src(args[1],RCX)
+let ar=self.src(args[2],R11)
+let br=self.src(args[3],R10)
+let fail=self.a.new_label()
+let done=self.a.new_label()
+if unique{
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(lr,0),1)
+self.a.jcc(x64.CC_NE,fail)
+}
+self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))
+self.a.jcc(x64.CC_AE,fail)
+self.a.load(B64,RDX,x64.mem_indexed(lr,ir,8,24))
+if unique{
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RDX,0),1)
+self.a.jcc(x64.CC_NE,fail)
+}
+self.a.alu_rm(x64.ALU_CMP,B64,ar,x64.mem_base(RDX,8))
+self.a.jcc(x64.CC_G,fail)
+self.a.alu_rm(x64.ALU_CMP,B64,br,x64.mem_base(RDX,8))
+self.a.jcc(x64.CC_G,fail)
+self.a.mov_ri(RDX,1)
+self.a.jmp(done)
+self.a.bind(fail)
+self.a.mov_ri(RDX,0)
+self.a.bind(done)
+self.store(v,RDX)
+}
+// `List.row_len(xs, i)`: the length of the row `xs[i]`, or -1 when `i` is not an index of `xs`.
+fn list_row_len(mut self,v:Int,args:List[Int]){
+let lr=self.src(args[0],RAX)
+let ir=self.src(args[1],RCX)
+let fail=self.a.new_label()
+let done=self.a.new_label()
+self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))
+self.a.jcc(x64.CC_AE,fail)
+self.a.load(B64,RDX,x64.mem_indexed(lr,ir,8,24))
+self.a.load(B64,R10,x64.mem_base(RDX,8))
+self.a.jmp(done)
+self.a.bind(fail)
+self.a.mov_ri(R10,-1)
+self.a.bind(done)
+self.store(v,R10)
+}
 // The out-of-line part of `List.put2`: the row is copied with the element replaced (the helper of `List.set` copies a shared row), and put into the list
 // by the helper of `List.set` (which copies a shared list and releases the old row); the creation reference of the new row is given up because the list took its own.
 fn put2_slow(mut self,args:List[Int],result:Int,back:Int){
@@ -10086,6 +10179,26 @@ if types.buf_elem(self.f.ty(args[0])).is_none()and is_list_ty(self.f.ty(args[0])
 self.checked.push((args[0],args[1]))
 }
 let lr=self.src(args[0],RCX)
+// A constant index of a list is part of the address (and the test of it is a comparison with an immediate).
+if self.has_imm[args[1]]and self.imm[args[1]]>=0 and self.imm[args[1]]<512 and types.buf_elem(self.f.ty(args[0])).is_none()and self.elem_flat(args[0])==0{
+let c=self.imm[args[1]]
+if check{
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(lr,8),c)
+self.trap_vals_if(x64.CC_BE,"index %1 out of bounds for length %2",[TArg.TaImm(c),TArg.TaMem(lr,8)])
+}
+let at=x64.mem_base(lr,24+8*(c+disp))
+if self.is_float(v){
+self.float_from_mem(v,at)
+return
+}
+let w=self.dest(v)
+self.a.load(B64,w,at)
+if self.is_heap(self.f.ty(v))and not borrowed_load(self.f,v){
+self.dup_inline(w)
+}
+self.store(v,w)
+return
+}
 let ir=self.src(args[1],RAX)
 if check{
 self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))

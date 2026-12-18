@@ -54,7 +54,7 @@ if i!=0{
 return false
 }
 // `xs[i].f = y` in place (`opt.elemfld`): the list is taken over and given back.
-if name.starts_with("List.setfld")or name=="List.put2"{
+if name.starts_with("List.setfld")or name=="List.put2"or name=="List.put2u"{
 return true
 }
 if name=="index_set"or name=="Buf.copy_from"or name=="Buf.store16"or vector_store(name)or name=="task.sys_box"or name=="task.sys_send_box"or name=="task.sys_thread"{
@@ -568,6 +568,88 @@ TBuiltin(b,_)=>b==types.BuiltinTy.List
 _=>false
 }
 }
+// `List.put2u` (`opt.version_loop`, `opt.version_blocks`) stores into a row that the test before the loop or block has shown to be held by this list alone, and
+// tests nothing itself. The test was made where the list was whole and ours; if the list is still wanted after a store (a reference that the
+// optimizer did not see: a function copied into a caller that keeps the list, a path that the passes of the optimizer do not know), the store is wrong.
+// Then every `List.put2u` of the function is `List.put2` again, which looks at the counts itself (and the loads without a test, whose tests
+// were made before, stay: copying a row changes no length).
+fn downgrade_unique_stores(mut f:sir.Func,heap:List[Bool],not_owned:Set[Int],live_out:List[Set[Int]]){
+var any=false
+for blk in f.blocks{
+for v in blk.insts{
+match inst_of(f,v){
+some(IBuiltin(name,_))=>{
+if name=="List.put2u"{
+any=true
+}
+}
+_=>{}
+}
+}
+}
+if not any{
+return
+}
+var bad=false
+for b in 0..f.blocks.len(){
+var live=live_out[b]
+match f.blocks[b].term{
+some(t)=>{
+for u in sir.term_uses(t){
+if heap[u]{
+let _p=live.insert(u)
+}
+}
+}
+none=>{}
+}
+var ii=f.blocks[b].insts.len()
+while ii>0{
+ii-=1
+let r=f.blocks[b].insts[ii]
+let inst=match inst_of(f,r){
+some(x)=>x
+none=>continue
+}
+match inst{
+IBuiltin(name,xs)=>{
+if name=="List.put2u"and(live.contains(xs[0])or not_owned.contains(xs[0])){
+bad=true
+}
+}
+_=>{}
+}
+let _rm=live.remove(r)
+for u in sir.inst_uses(inst){
+if heap[u]{
+let _p=live.insert(u)
+}
+}
+}
+}
+if not bad{
+return
+}
+for b in 0..f.blocks.len(){
+for r in f.blocks[b].insts{
+match inst_of(f,r){
+some(IBuiltin(name,xs))=>{
+if name=="List.put2u"{
+f.values[r].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("List.put2",xs))
+}
+}
+_=>{}
+}
+}
+}
+}
+// A row of a list of lists.
+fn is_row_ty(t:types.Ty)->Bool{
+match t{
+TBuiltin(b,_)=>b==types.BuiltinTy.List
+_=>false
+}
+}
 // The loads (`field`, `tuple_get`, `variant_field`) whose value the native code reads without a reference
 // of its own (`Func.borrowed_loads`): the value is never consumed, and the aggregate it comes from holds
 // it wherever it is used. That is, at each use the aggregate is a borrowed parameter, is used later or is
@@ -600,7 +682,7 @@ DInst(IBuiltin(name,bargs))=>{
 if name.starts_with("closure_cap:")and bargs.len()==1{
 p=bargs[0]
 }
-if name=="index"and bargs.len()==2 and f.values[bargs[0]].ty==types.Ty.TBuiltin(types.BuiltinTy.List,[f.values[x].ty])and borrowable_element(f.values[x].ty){
+if(name=="index"or(name=="index_unchecked"and is_row_ty(f.values[x].ty)))and bargs.len()==2 and f.values[bargs[0]].ty==types.Ty.TBuiltin(types.BuiltinTy.List,[f.values[x].ty])and borrowable_element(f.values[x].ty){
 p=bargs[0]
 }
 }
@@ -839,6 +921,7 @@ changed=true
 }
 }
 }
+downgrade_unique_stores(mut f,heap,not_owned,live_out)
 f.borrowed_loads=borrowed_loads(f,heap,not_owned,live_out,borrowed)
 let preds=f.preds()
 let unit=types.Ty.TUnit
