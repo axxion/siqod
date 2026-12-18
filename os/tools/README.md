@@ -2,6 +2,23 @@
 
 Host and WSL build/test helper scripts for SiqodOS.
 
+## `phase17_host_model_test.sh` (Host Model Harness; NOT a kernel scheduler test)
+Runs `siq test` of `os/libs/sched` (the scheduler and IPC STATE MACHINE, item 9.775, on a virtual clock) and then the Phase 14b display-server QEMU harness as a regression run:
+```sh
+bash os/tools/phase17_host_model_test.sh
+```
+SiqodOS has no preemptive kernel scheduler or context switch yet (item 9.776 is open); a pass of this script says nothing about kernel scheduling.
+
+## `mkgpt.sh` (Small GPT Test Disks for the PartitionGate)
+`bash os/tools/mkgpt.sh OUT.img SIZE_MIB casfs|foreign` builds a raw GPT image (never a device path): an ESP plus a blank partition of the dedicated SiqodOS CASFS type GUID (the 16 ASCII bytes `SIQODOSCASFSPART`); `foreign` adds a Windows basic-data partition, i.e. a disk that carries another OS. `phase11_test.sh` uses `casfs` images (the NVMe and AHCI write tests run only inside that partition); `phase13_test.sh` uses `foreign` (the gate must refuse, the image must stay byte-identical) and a foreign VirtIO disk (never formatted, never written).
+
+## `phase16_test.sh` (Single-Command End-to-End Phase 16 F3 Normal-Exit Cleanup & AgentGate Harness)
+Runs the full Phase 16 verification in WSL Ubuntu with one command:
+```sh
+bash os/tools/phase16_test.sh
+```
+Verifies F3 single-PID surface ownership & normal `SYS_EXIT` memory reclamation (`F3_NORMAL_EXIT_RECLAIM_OK`), `AgentReadCap`/`AgentActCap` (`op 28..31`, `SYS_AGENT_SNAPSHOT..SYS_AGENT_KILL_EPOCH`), Ring 0 `F12` hardware kill-switch (`AGENT_KILL_EPOCH_REVOKED_OK`), and QEMU `screendump` PPM verification of the unclosable `"AJAN AKTIF"` badge in the top 24px trusted bar (`PHASE16_PPM_OK`).
+
 ## `phase15_test.sh` (Single-Command End-to-End Phase 15 `std.ui` Client Harness)
 Runs the Phase 15 verification in WSL Ubuntu with one command (`SIQ=/path/to/siq` names the compiler):
 ```sh
