@@ -61,7 +61,7 @@ pub ms:Int
 /// runs it; with `SIQ_THREADS` above 1, or `task.pool(n)`, the timer's task runs on another thread, but `f` is still cancelled at its next
 /// wait, not in the middle of a step). `ms` of 0 or less: `err` at the first wait of `f`.
 pub fn with_deadline[T:Send,e](ms:Int,f:||->T!e)->Res[T,task.TimedOut]!e!async{
-let until=task.sys_now()+ms*1000000
+let until=task.now()+ms*1000000
 task.scope(|s|{
 let work=s.spawn(f)
 let id=work.id
@@ -645,7 +645,7 @@ return
 // Under `siq test --sim` a wait lasts a little longer than asked, by an amount the seed picks: the latency that makes two tasks
 // whose waits are close to each other meet in different orders from one seed to the next.
 let late=sim.draw(ms/2+1)
-task.sys_wait_until(task.sys_now()+(ms+if late>0{late}else{0})*1000000)
+task.sys_wait_until(task.now()+(ms+if late>0{late}else{0})*1000000)
 task.sys_suspend()
 }
 // ---------------------------------------------------------------- a job on a thread of its own
@@ -1537,7 +1537,9 @@ if ep>=0{
 // Epoll: the sockets are the system's; the tasks that wait for them are looked for after the wait, by socket.
 st.running+=1
 task.sys_put(own st)
+let w0=task.wait_start()
 events=task.sys_epoll_drain(ep,limit)
+task.waited(w0)
 st=task.sys_state()
 st.running-=1
 }else{
@@ -1554,12 +1556,14 @@ task.sys_put(own st)
 var ready_tasks:List[Int]=[]
 var ready_socks:List[Int]=[]
 if tasks.len()>0{
+let w0=task.wait_start()
 for i in task.sys_poll(sockets,limit){
 ready_tasks.push(tasks[i])
 ready_socks.push(sockets[i])
 }
+task.waited(w0)
 }else if ms>0{
-task.sys_pause(ms*1000000)
+task.pause(ms*1000000)
 }
 st=task.sys_state()
 st.running-=1
@@ -1985,9 +1989,36 @@ st
 /// Sleeps `ms` milliseconds (when above 0), then reads the clock.
 fn sys_clock(ms:Int)->Int{
 if ms>0{
-task.sys_pause(ms*1000000)
+task.pause(ms*1000000)
 }
-task.sys_now()
+task.now()
+}
+/// The clock the timers of the scheduler and the time limits of the library count by, in nanoseconds: the monotonic clock (the virtual one under `siq test --sim`), or the milliseconds of the clock a test installed (`with time = time.fixed(ms) { }`), so a test sees one clock.
+pub(pkg) fn now()->Int{
+match time.faked(){
+some(ms)=>ms*1000000
+none=>task.sys_now()
+}
+}
+/// The real time a wait for sockets begins at (`task.sys_now`) while a clock is installed (`with time = time.fixed(ms) { }`), else -1: such a wait takes real time, which `waited` then adds to the installed clock, so that a time limit that sits beside a socket wait (a `net` timeout) still comes due after the time it names.
+fn wait_start()->Int{
+match time.faked(){
+some(_)=>task.sys_now()
+none=>-1
+}
+}
+/// Moves the installed clock on by the whole milliseconds of real time since `started` (the value of `wait_start`; nothing when -1).
+fn waited(started:Int){
+if started>=0{
+time.advance((task.sys_now()-started)/1000000*1000000)
+}
+}
+/// Waits `nanos` nanoseconds for a timer: the program stops for that long, or, under an installed clock, the clock moves on by that much and nothing waits.
+pub(pkg) fn pause(nanos:Int){
+match time.faked(){
+some(_)=>time.advance(nanos)
+none=>task.sys_pause(nanos)
+}
 }
 /// Makes the tasks of the list starting at `first` ready, in the order of their numbers. The
 /// helpers that update the scheduler take it and give it back (`own`), as a `mut` parameter
@@ -2830,7 +2861,7 @@ return 0
 if d.deadline<0{
 return -1
 }
-let now=task.sys_now()
+let now=task.now()
 if d.deadline<=now{0}else{(d.deadline-now+999999)/1000000}
 }
 /// The wait of a host loop written in Siqod (the tests', `run_hosted`): until a socket is ready, the time comes
@@ -2855,9 +2886,21 @@ return
 }
 let slice=if ms<0 or ms>5{5}else{ms}
 if d.sockets.is_empty(){
+if others>0 or d.busy{
+// Another thread is what is waited for: that takes real time.
+let w0=task.wait_start()
 task.sys_pause(slice*1000000)
-}else if not task.sys_poll(d.sockets,slice).is_empty(){
+task.waited(w0)
+}else{
+task.pause(slice*1000000)
+}
+}else{
+let w0=task.wait_start()
+let told=task.sys_poll(d.sockets,slice)
+task.waited(w0)
+if not told.is_empty(){
 return
+}
 }
 }
 }
@@ -3349,7 +3392,7 @@ return(3,none)
 }
 /// The next line of standard input as `io.read_line` gives it, but waiting at most `ms` milliseconds for it (0: only what is there now): `ok(some(line))`, `ok(none)` when no whole line came in time (the part that came is kept for the next call), `err(Eof)` once the input has ended (a last line with no newline is returned first). The wait lets the other tasks run (a task that waits here does not stop one that reads a socket) and looks at the input every 10 ms or less (`task.stdin_ready` is the check), so a chat client is `loop { match task.read_line_within(50) { ok(some(l)) => send(l), ok(none) => {}, err(_) => break } }` next to a task that shows what arrives. It works on a pipe, a file and a terminal on Windows, Linux and macOS; on a Windows console what is typed is not shown until Enter is pressed (the console echoes inside a read); the interpreter and wasm cannot ask, so there the call waits like `read_line`. Call it from one task at a time.
 pub fn read_line_within(ms:Int)->Res[Opt[Str],io.Err]!stdio!async{
-let until=task.sys_now()+ms*1000000
+let until=task.now()+ms*1000000
 loop{
 let(code,line)=task.input_step()
 if code==1{
@@ -3361,7 +3404,7 @@ return err(io.Err.Eof)
 if code==3{
 continue
 }
-let left=(until-task.sys_now())/1000000
+let left=(until-task.now())/1000000
 if left<=0{
 return ok(none)
 }
