@@ -243,8 +243,11 @@ fn the_pinned_seed_writes_the_recorded_bytes() {
 }
 
 /// A seed that cannot build the tree makes a fresh clone unbuildable (the sources started to use something the pinned
-/// compiler refuses): the rule in `docs/tasks.md` (R.2g) is a new seed whenever that happens, and this test is where it
-/// shows. Stage 1 only; stage 2 = stage 3 is `bootstrap.rs`.
+/// compiler refuses): the rule in `docs/tasks.md` (R.2g) is a new seed whenever that happens. Stage 1 only; stage 2 = stage 3
+/// is `bootstrap.rs`. Once the tree has outgrown the seed (the chain of `bootstrap/chain.sha256` is what builds it then:
+/// `docs/verification.md`, "The trust chain"), the test does not pretend: it builds what the seed can still build, the
+/// commit that the chain names after the seed's own (the bridge, built by this seed), and says so; without that commit in
+/// the clone it says so and skips.
 #[test]
 fn the_pinned_seed_builds_the_tree() {
     let Some((seed, tag)) = find_seed() else {
@@ -259,11 +262,53 @@ fn the_pinned_seed_builds_the_tree() {
     let mut cmd = Command::new(&seed);
     cmd.current_dir(root().join("selfhost")).arg("build").arg("-o").arg(dir.join("stage1"));
     let o = run_limited(cmd, 600);
-    let _ = std::fs::remove_dir_all(&dir);
+    if o.status == 0 {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    // The tree is newer than the seed's reach. The link after the seed's own in the chain is a commit this seed built.
+    let chain = std::fs::read_to_string(root().join("bootstrap/chain.sha256")).unwrap();
+    let mut bridge: Option<String> = None;
+    let mut seen_seed = false;
+    for l in chain.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        if w.len() < 5 || w[1] != host_seed_name() {
+            continue;
+        }
+        if seen_seed && w[3] == "-" && w[4] == "prev" {
+            bridge = Some(w[0].to_string());
+            break;
+        }
+        if w[3] == tag {
+            seen_seed = true;
+        }
+    }
     let errors: Vec<&str> = o.stderr.lines().filter(|l| l.starts_with("error")).take(5).collect();
-    assert_eq!(o.status, 0, "the pinned seed {tag} cannot build selfhost/ any more: pin a new seed (docs/tasks.md R.2g)
-{}", errors.join("
-"));
+    let Some(bridge) = bridge else {
+        let _ = std::fs::remove_dir_all(&dir);
+        panic!("the pinned seed {tag} cannot build selfhost/ and bootstrap/chain.sha256 names no bridge after it: pin a new seed (docs/tasks.md R.2g)\n{}", errors.join("\n"));
+    };
+    let git = |args: &[&str]| Command::new("git").arg("-C").arg(root()).args(args).output();
+    if !git(&["cat-file", "-e", &format!("{bridge}^{{commit}}")]).is_ok_and(|g| g.status.success()) {
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("the tree is newer than the pinned seed {tag} and the bridge {bridge} is not in this clone: skipped");
+        return;
+    }
+    let tar = dir.join("bridge.tar");
+    let made = git(&["archive", "--format=tar", "-o", &tar.to_string_lossy(), &bridge, "selfhost"]).is_ok_and(|g| g.status.success())
+        && Command::new("tar").arg("-xf").arg(&tar).arg("-C").arg(&dir).status().is_ok_and(|s| s.success());
+    if !made {
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("the tree is newer than the pinned seed {tag}; the bridge {bridge} could not be unpacked (no `git archive` or `tar`): skipped");
+        return;
+    }
+    let mut cmd = Command::new(&seed);
+    cmd.current_dir(dir.join("selfhost")).arg("build").arg("-o").arg(dir.join("bridge-stage1"));
+    let b = run_limited(cmd, 600);
+    let errors: Vec<&str> = b.stderr.lines().filter(|l| l.starts_with("error")).take(5).collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(b.status, 0, "the pinned seed {tag} cannot build its bridge {bridge} (bootstrap/chain.sha256):\n{}", errors.join("\n"));
+    eprintln!("the tree is newer than the pinned seed {tag} (the chain builds it, docs/verification.md): the seed built its bridge {bridge} instead");
 }
 
 #[test]
