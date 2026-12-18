@@ -1251,6 +1251,21 @@ fn order_follows_the_rules_of_the_hybrid_clock_and_the_version_vector() {
     assert_eq!(s.status, 0, "{}{}", s.stdout, s.stderr);
 }
 
+/// 9.733: `time.Instant` and `time.Duration` compare in the order of time and `Instant.plus` and `minus` undo `since` (`tests/lib/time_instant.sq`: three tests and two
+/// `prop` blocks, on the interpreter and, for the tests, natively).
+#[test]
+fn instants_add_spans_and_compare_in_the_order_of_time() {
+    let dir = common::scratch("time-instant");
+    std::fs::copy(common::root().join("compiler/tests/lib/time_instant.sq"), dir.join("time_instant.sq")).unwrap();
+    let i = common::siq_in(&dir, &["test", "time_instant.sq"]);
+    let n = common::siq_in(&dir, &["test", "--native", "time_instant.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    for o in [&i, &n] {
+        assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        assert!(o.stdout.contains("5 passed, 0 failed"), "{}", o.stdout);
+    }
+}
+
 /// 9.553: the four state-based types of `std.crdt`: the laws of `join` (idempotent, commutative, associative) over generated histories, each type's own law,
 /// `compact`, and the Json and CBOR forms (`tests/lib/crdt_cases.sq`).
 #[test]

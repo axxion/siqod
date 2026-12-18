@@ -154,6 +154,18 @@ fn the_core_names_every_reserved_word() {
     }
 }
 
+/// 9.733: the `time` sheet says what a program can ask of time (four clocks), what a fake clock reaches (the scheduler's timers too, not a socket wait), and what
+/// `--sim` does, and it is listed where the other sheets are (`llms.txt`).
+#[test]
+fn the_time_sheet_states_the_four_clocks_and_what_a_fake_one_reaches() {
+    let t = spec("topics/time.md");
+    for want in ["**Monotonic**", "**Wall**", "**Logical**", "**Simulated**", "`time.fixed`", "`task.sleep`", "`task.with_deadline`", "A wait for a socket is the system's", "## Under `--sim`", "`plus(d)`"] {
+        assert!(t.contains(want), "time.md lacks {want}");
+    }
+    let llms = std::fs::read_to_string(common::root().join("llms.txt")).unwrap();
+    assert!(llms.contains("(spec/topics/time.md): `siq topic time`"), "llms.txt does not list the time sheet");
+}
+
 /// The core and the full reference point at the sheets that exist, and at no other.
 #[test]
 fn the_layers_point_at_each_other() {
