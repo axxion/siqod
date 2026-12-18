@@ -132,6 +132,9 @@ none=>false
 enum Loc{
 LocReg(Int)
 LocXmm(Int)
+// An `F32` held as a single in the low 32 bits of this xmm register (9.708). Every other place a float lives in (a frame slot, a general
+// register, an argument register, a field or list element) holds the double that is always a single, and a move between the two converts.
+LocXmmS(Int)
 // Spill slot index (8 bytes each, below the saved registers).
 LocStack(Int)
 }
@@ -1289,6 +1292,10 @@ reuse[v].push(Hint.HReuse(x))
 // A list updated in place stays where it is.
 IBuiltin(name,args)=>{
 if name=="List.push"or name=="List.set"or name=="Buf.set"or name=="Array.set"or name=="Str.append"or name.starts_with("List.setfld")or name=="List.put2"or vstore_op(name){
+reuse[v].push(Hint.HReuse(args[0]))
+}
+// 9.708: the rounding of an `F32` that is a single already is a copy: in the register of its operand it is none.
+if name=="F32.round"{
 reuse[v].push(Hint.HReuse(args[0]))
 }
 // A 64-bit `wrap_add` or `wrap_sub` and the rotates are two-address operations.
@@ -2635,7 +2642,16 @@ fn rc_kind(l:Loc)->(Int,Int){
 match l{
 LocReg(r)=>(0,r)
 LocXmm(x)=>(1,x)
+LocXmmS(x)=>(1,x)
 LocStack(i)=>(2,i)
+}
+}
+// Are the two locations the same register (an `F32` in an xmm register is a single there, any other float a double)?
+fn same_reg(a:Loc,b:Loc)->Bool{
+match a{
+LocXmmS(x)=>b==Loc.LocXmm(x)or b==a
+LocXmm(x)=>b==Loc.LocXmmS(x)or b==a
+_=>a==b
 }
 }
 fn free_index(free:List[Int],r:Int)->Int{
@@ -2749,6 +2765,7 @@ free_f.push(x)
 }
 }
 LocStack(_)=>{}
+LocXmmS(_)=>{}
 }
 }else{
 kept.push(a)
@@ -2898,6 +2915,7 @@ match a.2{
 LocReg(r)=>ok_=not iv.is_float and(not iv.crosses_call or callee.contains(r))
 LocXmm(x)=>ok_=iv.is_float and(not iv.crosses_call or(x>=16 and not iv.wide))
 LocStack(_)=>ok_=false
+LocXmmS(_)=>ok_=false
 }
 }
 // The last of equal ends wins, as `Iterator::max_by_key` does.
@@ -3403,6 +3421,7 @@ self.a.movaps_rr(x,s)
 }
 LocStack(i)=>self.a.movdqu_load(x,self.vmem(i))
 LocReg(_)=>{}
+LocXmmS(_)=>{}
 }
 }
 fn vstore(mut self,v:Int,x:Int){
@@ -3414,6 +3433,7 @@ self.a.movaps_rr(d,x)
 }
 LocStack(i)=>self.a.movdqu_store(self.vmem(i),x)
 LocReg(_)=>{}
+LocXmmS(_)=>{}
 }
 }
 fn mem(self,slot:Int)->x64.Mem{
@@ -3671,7 +3691,17 @@ nof.set(v,true)
 self.no_overflow=nof
 var loc:List[Loc]=[]
 for v in 0..nv{
+// 9.708: an `F32` in an xmm register is a single there (the register check above and the save of live registers read `al.loc`, which does not say so).
+match al.loc[v]{
+LocXmm(x)=>{
+if f.ty(v)==types.Ty.TFloat(types.FloatTy.F32){
+loc.push(Loc.LocXmmS(x))
+}else{
 loc.push(al.loc[v])
+}
+}
+_=>loc.push(al.loc[v])
+}
 }
 self.loc=loc
 var keep_g:List[Int]=[]
@@ -3696,6 +3726,7 @@ _=>{}
 }
 }
 }
+LocXmmS(_)=>{}
 LocStack(_)=>{}
 }
 }
@@ -4123,6 +4154,10 @@ self.a.mov_rr(x64.Size.B64,r,s)
 }
 LocStack(i)=>self.a.load(x64.Size.B64,r,self.mem(i))
 LocXmm(x)=>self.a.movq_rx(r,x)
+LocXmmS(x)=>{
+self.cvt_d(14,x)
+self.a.movq_rx(r,14)
+}
 }
 }
 fn store(mut self,v:Int,r:Int){
@@ -4134,6 +4169,10 @@ self.a.mov_rr(x64.Size.B64,d,r)
 }
 LocStack(i)=>self.a.store(x64.Size.B64,self.mem(i),r)
 LocXmm(x)=>self.a.movq_xr(x,r)
+LocXmmS(x)=>{
+self.a.movq_xr(14,r)
+self.cvt_s(x,14)
+}
 }
 }
 // 9.424: the xmm register the code uses as its scratch for floats (a float in memory on its way to somewhere, a stack argument, the temporary of a cycle of
@@ -4155,6 +4194,20 @@ self.a.movsd_rr(d,s)
 self.a.movaps_rr(d,s)
 }
 }
+// 9.708: `cvtsd2ss` and `cvtss2sd` keep the upper part of their destination, so each would wait for the last write of it (the loop-carried
+// product of a dot product would wait for the last conversion in that register): the destination is zeroed first (`xorps`, no dependency).
+fn cvt_s(mut self,d:Int,s:Int){
+if d!=s and not self.a.arm and not self.a.rv{
+self.a.xorps_zero(d)
+}
+self.a.cvtsd2ss(d,s)
+}
+fn cvt_d(mut self,d:Int,s:Int){
+if d!=s and not self.a.arm and not self.a.rv{
+self.a.xorps_zero(d)
+}
+self.a.cvtss2sd(d,s)
+}
 fn fload(mut self,x:Int,v:Int){
 match self.loc[v]{
 LocXmm(s)=>{
@@ -4164,6 +4217,7 @@ self.fmov(x,s)
 }
 LocStack(i)=>self.a.movsd_load(x,self.mem(i))
 LocReg(r)=>self.a.movq_xr(x,r)
+LocXmmS(s)=>self.cvt_d(x,s)
 }
 }
 fn fstore(mut self,v:Int,x:Int){
@@ -4175,6 +4229,33 @@ self.fmov(d,x)
 }
 LocStack(i)=>self.a.movsd_store(self.mem(i),x)
 LocReg(r)=>self.a.movq_rx(r,x)
+LocXmmS(d)=>self.cvt_s(d,x)
+}
+}
+// 9.708: the single-precision form of the `F32` value `v` in `x` (a register of its own is `x` itself, else the value is converted into `x`).
+fn sload(mut self,x:Int,v:Int)->Int{
+match self.loc[v]{
+LocXmmS(s)=>s
+_=>{
+self.fload(x,v)
+self.a.cvtsd2ss(x,x)
+x
+}
+}
+}
+// The `F32` value `v` made from the single in `x` (rounded once already: no conversion when it lives in a register).
+fn sstore(mut self,v:Int,x:Int){
+match self.loc[v]{
+LocXmmS(d)=>{
+if d!=x{
+self.fmov(d,x)
+}
+}
+_=>{
+// Widened in the scratch register: `x` may be the register of an operand that is still live.
+self.cvt_d(self.fs(),x)
+self.fstore(v,self.fs())
+}
 }
 }
 fn mov_loc(mut self,dst:Loc,src:Loc,float:Bool){
@@ -4184,6 +4265,10 @@ match src{
 LocReg(s)=>self.a.mov_rr(x64.Size.B64,d,s)
 LocStack(i)=>self.a.load(x64.Size.B64,d,self.mem(i))
 LocXmm(s)=>self.a.movq_rx(d,s)
+LocXmmS(s)=>{
+self.cvt_d(14,s)
+self.a.movq_rx(d,14)
+}
 }
 }
 LocStack(i)=>{
@@ -4199,6 +4284,10 @@ self.a.store(x64.Size.B64,self.mem(i),RAX)
 }
 }
 LocXmm(s)=>self.a.movsd_store(self.mem(i),s)
+LocXmmS(s)=>{
+self.cvt_d(14,s)
+self.a.movsd_store(self.mem(i),14)
+}
 }
 }
 LocXmm(d)=>{
@@ -4206,6 +4295,21 @@ match src{
 LocXmm(s)=>self.fmov(d,s)
 LocStack(i)=>self.a.movsd_load(d,self.mem(i))
 LocReg(s)=>self.a.movq_xr(d,s)
+LocXmmS(s)=>self.cvt_d(d,s)
+}
+}
+LocXmmS(d)=>{
+match src{
+LocXmmS(s)=>self.fmov(d,s)
+LocXmm(s)=>self.cvt_s(d,s)
+LocStack(i)=>{
+self.a.movsd_load(d,self.mem(i))
+self.a.cvtsd2ss(d,d)
+}
+LocReg(s)=>{
+self.a.movq_xr(d,s)
+self.a.cvtsd2ss(d,d)
+}
 }
 }
 }
@@ -4229,6 +4333,7 @@ match src{
 LocXmm(s)=>self.a.movaps_rr(d,s)
 LocStack(i)=>self.a.movdqu_load(d,self.vmem(i))
 LocReg(_)=>{}
+LocXmmS(_)=>{}
 }
 }
 LocStack(i)=>{
@@ -4239,9 +4344,11 @@ self.a.movdqu_load(14,self.vmem(j))
 self.a.movdqu_store(self.vmem(i),14)
 }
 LocReg(_)=>{}
+LocXmmS(_)=>{}
 }
 }
 LocReg(_)=>{}
+LocXmmS(_)=>{}
 }
 }
 // Perform simultaneous moves `dst <- src`. With the register allocation checker on, the moves `mov_kind` made are replayed against the ones asked for.
@@ -4279,7 +4386,7 @@ for i in 0..pending.len(){
 if ready<0{
 var blocked=false
 for m in pending{
-if m.1==pending[i].0{
+if same_reg(m.1,pending[i].0){
 blocked=true
 }
 }
@@ -4296,10 +4403,17 @@ self.mov_kind(m.0,m.1,m.2)
 let d=pending[0].0
 let kind=pending[0].2
 let tmp=if kind==Mv.MvI{Loc.LocReg(SCRATCH)}else{Loc.LocXmm(self.fs())}
-self.mov_kind(tmp,d,kind)
+// What the register holds now is what its readers say it holds (a single, for an `F32`), not what the move into it will put there.
+var held=d
+for i in 0..pending.len(){
+if same_reg(pending[i].1,d){
+held=pending[i].1
+}
+}
+self.mov_kind(tmp,held,kind)
 for i in 0..pending.len(){
 let m=pending[i]
-if m.1==d{
+if same_reg(m.1,d){
 pending.set(i,(m.0,tmp,m.2))
 }
 }
@@ -5043,6 +5157,7 @@ fn dest(self,v:Int)->Int{
 match self.loc[v]{
 LocReg(r)=>r
 LocXmm(_)=>RAX
+LocXmmS(_)=>RAX
 LocStack(_)=>RAX
 }
 }
@@ -5062,6 +5177,7 @@ LocReg(r)=>{
 return r
 }
 LocXmm(_)=>{}
+LocXmmS(_)=>{}
 LocStack(_)=>{}
 }
 }
@@ -5102,6 +5218,10 @@ match self.loc[y]{
 LocReg(r)=>Opd.OpR(r)
 LocStack(i)=>Opd.OpM(self.mem(i))
 LocXmm(_)=>{
+self.load(scratch,y)
+Opd.OpR(scratch)
+}
+LocXmmS(_)=>{
 self.load(scratch,y)
 Opd.OpR(scratch)
 }
@@ -5610,43 +5730,97 @@ self.a.alu_rr(x64.ALU_AND,x64.Size.B64,r,SCRATCH)
 }
 }
 // The xmm register a float value lives in, or -1.
+// (An `F32` in a register is not in one for the callers of this: they read a double there. `sxmm_of` is the register of one.)
 fn xmm_of(self,v:Int)->Int{
 match self.loc[v]{
 LocXmm(r)=>r
 _=>-1
 }
 }
+// The xmm register that holds the single of an `F32` value, or -1.
+fn sxmm_of(self,v:Int)->Int{
+match self.loc[v]{
+LocXmmS(r)=>r
+_=>-1
+}
+}
 // The flags of the comparison of two floats for a branch (`<`, `<=`, `>`, `>=`): the condition that holds when the
 // comparison is true and fails when an operand is NaN. `a < b` is `b > a` in `ucomisd`'s terms.
 fn fcompare(mut self,op:sir.SBin,x:Int,y:Int)->Int{
-var xr=self.xmm_of(x)
+// 9.708: two `F32` values one of which is in a register are compared as singles (`ucomiss` gives the flags `ucomisd` gives of the widened values).
+let single=self.is_f32(x)and(self.sxmm_of(x)>=0 or self.sxmm_of(y)>=0)
+var xr=0
+var yr=1
+if single{
+xr=self.sload(0,x)
+yr=self.sload(1,y)
+}else{
+xr=self.xmm_of(x)
 if xr<0{
 self.fload(0,x)
 xr=0
 }
-var yr=self.xmm_of(y)
+yr=self.xmm_of(y)
 if yr<0{
 self.fload(1,y)
 yr=1
 }
+}
 match op{
 Lt=>{
-self.a.ucomisd(yr,xr)
+self.ucomi(single,yr,xr)
 x64.CC_A
 }
 Le=>{
-self.a.ucomisd(yr,xr)
+self.ucomi(single,yr,xr)
 x64.CC_AE
 }
 Gt=>{
-self.a.ucomisd(xr,yr)
+self.ucomi(single,xr,yr)
 x64.CC_A
 }
 _=>{
-self.a.ucomisd(xr,yr)
+self.ucomi(single,xr,yr)
 x64.CC_AE
 }
 }
+}
+fn ucomi(mut self,single:Bool,a:Int,b:Int){
+if single{
+self.a.ucomiss(a,b)
+}else{
+self.a.ucomisd(a,b)
+}
+}
+// 9.708: `v = x op y` of two `F32` values in single precision: the operation is rounded once to single (what the double operation rounded once to single
+// was), in the register of the result when it is one.
+fn fbin32(mut self,v:Int,arith:Int,x:Int,y:Int){
+var w=self.sxmm_of(v)
+let xr=self.sxmm_of(x)
+let yr=self.sxmm_of(y)
+if self.a.arm and w>=0 and xr>=0 and yr>=0{
+self.a.sse_ss3(arith,w,xr,yr)
+return
+}
+if w<0 or(w==yr and w!=xr){
+w=0
+}
+if xr>=0{
+if xr!=w{
+self.fmov(w,xr)
+}
+}else{
+self.fload(w,x)
+self.a.cvtsd2ss(w,w)
+}
+var s=yr
+if s<0{
+self.fload(1,y)
+self.a.cvtsd2ss(1,1)
+s=1
+}
+self.a.sse_ss(arith,w,s)
+self.sstore(v,w)
 }
 fn fbin(mut self,v:Int,op:sir.SBin,x:Int,y:Int){
 var arith=-1
@@ -5656,6 +5830,10 @@ Sub=>arith=x64.SSE_SUB
 Mul=>arith=x64.SSE_MUL
 Div=>arith=x64.SSE_DIV
 _=>{}
+}
+if arith>=0 and self.is_f32(v){
+self.fbin32(v,arith,x,y)
+return
 }
 if arith>=0 and not self.a.arm and not self.a.rv{
 // x86-64: compute in the result's own register (`op d, y` after `d = x`), so that an operation in registers is one or
@@ -5697,8 +5875,18 @@ self.a.sse_sd3(arith,w,xr,yr)
 return
 }
 }
+var single=false
+var ra=0
+var rb=1
+if arith<0 and op!=sir.SBin.Rem and self.is_f32(x)and(self.sxmm_of(x)>=0 or self.sxmm_of(y)>=0){
+// 9.708: a comparison of two `F32` values one of which is in a register is made on the singles.
+single=true
+ra=self.sload(0,x)
+rb=self.sload(1,y)
+}else{
 self.fload(0,x)
 self.fload(1,y)
+}
 if arith>=0{
 self.a.sse_sd(arith,0,1)
 self.fstore(v,0)
@@ -5717,30 +5905,30 @@ return
 }
 // Comparisons; unordered (NaN) compares false except `!=`.
 match op{
-Eq=>self.fcmp_eq(true)
-Ne=>self.fcmp_eq(false)
+Eq=>self.fcmp_eq(true,single,ra,rb)
+Ne=>self.fcmp_eq(false,single,ra,rb)
 Lt=>{
-self.a.ucomisd(1,0)
+self.ucomi(single,rb,ra)
 self.a.setcc(x64.CC_A,RAX)
 }
 Le=>{
-self.a.ucomisd(1,0)
+self.ucomi(single,rb,ra)
 self.a.setcc(x64.CC_AE,RAX)
 }
 Gt=>{
-self.a.ucomisd(0,1)
+self.ucomi(single,ra,rb)
 self.a.setcc(x64.CC_A,RAX)
 }
 _=>{
-self.a.ucomisd(0,1)
+self.ucomi(single,ra,rb)
 self.a.setcc(x64.CC_AE,RAX)
 }
 }
 self.a.movzx_rr(x64.Size.B8,RAX,RAX)
 self.store(v,RAX)
 }
-fn fcmp_eq(mut self,eq:Bool){
-self.a.ucomisd(0,1)
+fn fcmp_eq(mut self,eq:Bool,single:Bool,a:Int,b:Int){
+self.ucomi(single,a,b)
 self.a.setcc(if eq{x64.CC_E}else{x64.CC_NE},RAX)
 self.a.setcc(if eq{x64.CC_NP}else{x64.CC_P},RCX)
 self.a.alu_rr(if eq{x64.ALU_AND}else{x64.ALU_OR},x64.Size.B8,RAX,RCX)
@@ -6780,6 +6968,7 @@ let m=x64.mem_base(R10,24+8*k)
 match targets[k]{
 LocReg(r)=>self.a.load(B64,r,m)
 LocXmm(x)=>self.a.movsd_load(x,m)
+LocXmmS(_)=>{}
 LocStack(_)=>{}
 }
 }
@@ -6837,6 +7026,23 @@ self.a.mov_ri(RDI,size)
 self.a.call(self.rt.alloc)
 self.a.store_imm(B64,x64.mem_base(RAX,0),1)
 }
+// The float `v` from the 8-byte cell at `at` (a double; an `F32` is held as one in memory): in its register when it has one, an `F32` one
+// converted as it is loaded (x86-64: from the memory operand, after the register is cleared: no wait for its last write).
+fn float_from_mem(mut self,v:Int,at:x64.Mem){
+let xr=self.xmm_of(v)
+if xr>=0{
+self.a.movsd_load(xr,at)
+return
+}
+let sr=self.sxmm_of(v)
+if sr>=0 and not self.a.arm and not self.a.rv{
+self.a.xorps_zero(sr)
+self.a.cvtsd2ss_m(sr,at)
+return
+}
+self.a.movsd_load(self.fs(),at)
+self.fstore(v,self.fs())
+}
 // `[rax + off] = x`. Clobbers rcx.
 fn store_field(mut self,off:Int,x:Int){
 self.load(RCX,x)
@@ -6854,6 +7060,11 @@ return
 }
 LocXmm(r)=>{
 self.a.movsd_load(r,x64.mem_base(base,off))
+return
+}
+LocXmmS(r)=>{
+self.a.movsd_load(r,x64.mem_base(base,off))
+self.a.cvtsd2ss(r,r)
 return
 }
 LocStack(_)=>{}
@@ -7503,6 +7714,10 @@ return
 }
 if op=="splat"and fl{
 var src=1
+if lane==types.Lane.Single and self.is_f32(args[0]){
+// An `F32` is a single where it lives in a register, and is made one when it does not.
+src=self.sload(1,args[0])
+}else{
 if lane!=types.Lane.Single and not self.a.arm and not self.a.rv{
 // x86-64: the splat reads the scalar where it is.
 src=self.xmm_of(args[0])
@@ -7513,6 +7728,7 @@ self.fload(1,args[0])
 }
 if lane==types.Lane.Single{
 self.a.cvtsd2ss(1,1)
+}
 }
 if not self.a.arm and not self.a.rv{
 rd=self.vdst(v)
@@ -7919,8 +8135,7 @@ return
 }
 if lane==types.Lane.Single{
 self.a.movss_load(0,at)
-self.a.cvtss2sd(0,0)
-self.fstore(v,0)
+self.sstore(v,0)
 }else if lane==types.Lane.Double{
 self.a.movsd_load(0,at)
 self.fstore(v,0)
@@ -9001,15 +9216,12 @@ self.fstore(v,0)
 self.load(RAX,args[0])
 self.a.mov_rr(B32,RAX,RAX)
 self.a.movd_xr(0,RAX)
-self.a.cvtss2sd(0,0)
-self.fstore(v,0)
+self.sstore(v,0)
 }
 "F32.round"=>{
-// An `F32` is held as a double that is always a single: round to single and widen again.
-self.fload(0,args[0])
-self.a.cvtsd2ss(0,0)
-self.a.cvtss2sd(0,0)
-self.fstore(v,0)
+// An `F32` in a register is a single there: the operation that made it has rounded it already. Else round to single and widen again.
+let r=self.sload(0,args[0])
+self.sstore(v,r)
 }
 "Float.bits"=>{
 // A NaN reads as the canonical quiet NaN whatever its sign and payload (7.1).
@@ -9024,11 +9236,10 @@ self.store(v,RAX)
 }
 "F32.bits"=>{
 // F32 values are held as F64; narrow, then keep the low 32 bits (a NaN as 0x7FC00000).
-self.fload(0,args[0])
-self.a.cvtsd2ss(0,0)
-self.a.movq_rx(RAX,0)
+let s=self.sload(0,args[0])
+self.a.movq_rx(RAX,s)
 self.a.mov_rr(B32,RAX,RAX)
-self.a.ucomiss(0,0)
+self.a.ucomiss(s,s)
 let ok=self.a.new_label()
 self.a.jcc(x64.CC_NP,ok)
 self.a.mov_ri(RAX,CANON_NAN32)
@@ -9325,13 +9536,7 @@ self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(i
 let pr=self.elem_ptr(args[0],args[1],lr,ir)
 let at=x64.mem_base(pr,self.fld_disp(args[0],k))
 if self.is_float(v){
-let r=self.xmm_of(v)
-if r>=0{
-self.a.movsd_load(r,at)
-}else{
-self.a.movsd_load(self.fs(),at)
-self.fstore(v,self.fs())
-}
+self.float_from_mem(v,at)
 }else{
 let w=self.dest(v)
 self.a.load(B64,w,at)
@@ -9812,13 +10017,7 @@ let l=self.trap_vals_label("index %1 out of bounds for length %2",[TArg.TaReg(ir
 self.a.jcc(x64.CC_AE,l)
 let at=x64.mem_indexed(lr,ir,8,8)
 if self.is_float(v){
-let xr=self.xmm_of(v)
-if xr>=0{
-self.a.movsd_load(xr,at)
-}else{
-self.a.movsd_load(self.fs(),at)
-self.fstore(v,self.fs())
-}
+self.float_from_mem(v,at)
 return
 }
 let w=self.dest(v)
@@ -9898,7 +10097,10 @@ some(et)=>{
 let at=x64.mem_indexed(lr,ir,types.buf_elem_size(et).unwrap_or(8),16)
 if is_float_ty(et){
 let xr=self.xmm_of(v)
-if xr>=0{
+if et==types.Ty.TFloat(types.FloatTy.F32)and self.sxmm_of(v)>=0{
+// A packed single goes into the register of its value as it is.
+self.a.movss_load(self.sxmm_of(v),at)
+}else if xr>=0{
 self.load_scalar(et,at,RAX,xr)
 }else{
 self.load_scalar(et,at,RAX,self.fs())
@@ -9930,13 +10132,7 @@ return
 if self.is_float(v){
 // A float element goes straight into an xmm register.
 let at=x64.mem_indexed(lr,ir,8,24+8*disp)
-let xr=self.xmm_of(v)
-if xr>=0{
-self.a.movsd_load(xr,at)
-}else{
-self.a.movsd_load(self.fs(),at)
-self.fstore(v,self.fs())
-}
+self.float_from_mem(v,at)
 return
 }
 let w=self.dest(v)
@@ -10486,15 +10682,17 @@ _=>{}
 TFloat(_)=>{
 match self.f.ty(v){
 TFloat(dst)=>{
+if dst==types.FloatTy.F32{
+// To single: an `F32` that is in a register is one already.
+let r=self.sload(0,x)
+self.sstore(v,r)
+return
+}
 var w=0
 if not self.a.arm and not self.a.rv and self.xmm_of(v)>=0{
 w=self.xmm_of(v)
 }
 self.fload(w,x)
-if dst==types.FloatTy.F32{
-self.a.cvtsd2ss(w,w)
-self.a.cvtss2sd(w,w)
-}
 self.fstore(v,w)
 }
 TInt(dst)=>self.convert_float_int(v,x,dst)
@@ -10576,7 +10774,8 @@ self.a.cvtsi2sd(0,RAX)
 }
 if dst==types.FloatTy.F32{
 self.a.cvtsd2ss(0,0)
-self.a.cvtss2sd(0,0)
+self.sstore(v,0)
+return
 }
 self.fstore(v,0)
 }
