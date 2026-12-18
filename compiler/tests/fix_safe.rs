@@ -42,7 +42,9 @@ fn the_fix_of_an_always_true_contract_removes_the_clause() {
         let fixed = common::siq_in(&dir, &["fix", "p.sq"]);
         assert_eq!(fixed.status, 0, "{}{}", fixed.stdout, fixed.stderr);
         let after = std::fs::read_to_string(dir.join("p.sq")).unwrap().replace("\r\n", "\n");
-        assert_eq!(&after, want);
+        // (`siq fix` writes the file in its compact form: compare without the white space)
+        let squeeze = |t: &str| t.split_whitespace().collect::<Vec<_>>().join("");
+        assert_eq!(squeeze(&after), squeeze(want), "{after}");
         assert_eq!(run(&dir, "p.sq"), before);
         let again = common::siq_in(&dir, &["check", "--json", "p.sq"]);
         assert!(!codes_of(&again.stdout).contains(&"W0005".to_string()), "{}", again.stdout);
