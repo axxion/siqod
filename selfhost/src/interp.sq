@@ -820,6 +820,8 @@ pub max_depth:Int
 pub fuel:Int
 mem:List[MemBlock]
 pub kills:List[Opt[Kills]]
+// Per function, once it has run: the function with every operand, block parameter and terminator argument written as a slot (`slot_func`; 9.722).
+rfs:List[sir.Func]
 small:List[Rv]
 // The always-copy oracle (`siq run --always-copy`, docs/fuzzing.md): no value is ever handed over because it is dead, so every
 // update of a list, string, struct or map finds its argument shared and copies it. Uniqueness is then only what it must be, an optimisation:
@@ -878,11 +880,11 @@ fast_off:Bool
 }
 pub const COV_SIZE=65536
 pub fn new_interp(funcs:List[sir.Func],cx:tyctx.Cx)->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),small:[],memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),rfs:funcs,small:[],memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
 }
 /// An interpreter for running a program: effects go to `host`.
 pub fn new_runner(funcs:List[sir.Func],cx:tyctx.Cx,host:|Str,List[Rv]|->Res[Rv,Str])->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),small:[],memo:Map.new(),pure:false,host:host,frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),rfs:funcs,small:[],memo:Map.new(),pure:false,host:host,frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
 }
 const MAX_INT_FUEL=9223372036854775807
 fn pure_blocked(head:Str)->Bool{
@@ -1130,7 +1132,8 @@ insts:List[Int]
 terms:List[Int]
 // Per value: what `builtin` needs of an `IBuiltin` (the others hold `NO_SITE`).
 sites:List[BSite]
-// Per value, the shortcut `run` takes for it (0: none, the general code runs; see `fast_kind`), its operands, the range of the
+// Per value, the shortcut `run` takes for it in the low 8 bits (0: none, the general code runs; see `fast_kind`) and above them the slot its result
+// is written to (9.722: `color_slots`; `blank` has one entry for each slot, not for each value), its operands (slots too), the range of the
 // integer type of a first operand (`lo`, `hi`), the width of that type and the value of a constant.
 kind:List[Int]
 oa:List[Int]
@@ -1210,7 +1213,7 @@ none=>{}
 }
 live
 }
-fn dead_args(f:sir.Func)->Kills{
+fn dead_args(f:sir.Func)->(Kills,sir.Func){
 let n=f.values.len()
 let words=n/WORD+1
 let nb=f.blocks.len()
@@ -1311,8 +1314,259 @@ k-=1
 }
 }
 let sites=sites_of(f)
-let pl=fast_plan(f,sites)
-Kills{insts:insts,terms:terms,sites:sites,kind:pl.kind,oa:pl.oa,ob:pl.ob,oc:pl.oc,lo:pl.lo,hi:pl.hi,bits:pl.bits,consts:pl.consts,lists:pl.lists,its:pl.its,blank:blank_frame(f.values.len()),small:[],safe:edge_plan(f),pv:val_plan(pl.kind)}
+let sl=color_slots(f,live_in,words)
+let pl=fast_plan(f,sites,sl.slot,used_values(f))
+let rf=slot_func(f,sl.slot)
+let pv=val_plan(pl.kind)
+var packed:List[Int]=List.with_capacity(n)
+for v in 0..n{
+packed.push(pl.kind[v]|(sl.slot[v]<<8))
+}
+(Kills{insts:insts,terms:terms,sites:sites,kind:packed,oa:pl.oa,ob:pl.ob,oc:pl.oc,lo:pl.lo,hi:pl.hi,bits:pl.bits,consts:pl.consts,lists:pl.lists,its:pl.its,blank:blank_frame(sl.count),small:[],safe:edge_plan(rf),pv:pv},rf)
+}
+// ------------------------------------------------------------------ frame slots (9.722)
+// A frame has one slot for each group of values that are never alive at the same time, not one for each value: a call copies `blank`, so a
+// smaller frame is a cheaper call (a call wrote 15.6 of the 64.8 slots it copied, R29). `color_slots` gives every value its slot; `slot_func`
+// is the function with every operand, block parameter and terminator argument written as a slot, so that `run` reads `vals[x]` as before.
+struct Slots{
+slot:List[Int]
+count:Int
+}
+/// The numbers of the bits set in `s`.
+fn bits_of(s:List[Int],words:Int)->List[Int]{
+var out:List[Int]=[]
+for w in 0..words{
+let x=s[w]
+if x!=0{
+for k in 0..WORD{
+if((x>>k)&1)==1{
+out.push(w*WORD+k)
+}
+}
+}
+}
+out
+}
+/// The lowest slot that no live value holds (a new one at the end when all are held).
+fn first_free(mut occ:List[Bool])->Int{
+var s=0
+while s<occ.len() and occ[s]{
+s+=1
+}
+if s==occ.len(){
+occ.push(false)
+}
+s
+}
+/// A slot for every value. The blocks go in reverse postorder, so every value alive at a point was given its slot before the point is reached
+/// (a definition dominates its uses); a value takes the lowest slot no live value holds, and the operands that die at its instruction still hold
+/// theirs (the result never shares a slot with an operand of its own instruction, so `run` may clear an operand and write the result in any order).
+/// The parameters of a block are written together by the jump that enters it: they differ from each other and from everything alive at the
+/// entry. A value that is never read (a result nobody uses, an unused parameter) is written all the same, so it takes a slot while its
+/// instruction runs, then gives it back.
+fn color_slots(f:sir.Func,live_in:List[List[Int]],words:Int)->Slots{
+let n=f.values.len()
+let nb=f.blocks.len()
+var slot:List[Int]=[-1]*n
+var occ:List[Bool]=[]
+var order:List[Int]=[]
+if nb>0{
+order=f.rpo()
+}
+var seen:List[Bool]=[false]*nb
+for b in order{
+seen.set(b,true)
+}
+for b in 0..nb{
+if not seen[b]{
+order.push(b)
+}
+}
+for b in order{
+let blk=f.blocks[b]
+let ni=blk.insts.len()
+var live=live_out(f,b,live_in,words)
+match blk.term{
+some(t)=>{
+for u in sir.term_uses(t){
+bit_set(mut live,u)
+}
+}
+none=>{}
+}
+// Backwards: the operands that die at each instruction and the results nobody reads.
+var dying:List[List[Int]]=[]
+var dead:List[Bool]=[false]*ni
+for _i in 0..ni{
+dying.push([])
+}
+var i=ni-1
+while i>=0{
+let v=blk.insts[i]
+if not bit_has(live,v){
+dead.set(i,true)
+}
+bit_clear(mut live,v)
+match f.values[v].def{
+DInst(inst)=>{
+var d:List[Int]=[]
+for u in sir.inst_uses(inst){
+if not bit_has(live,u){
+d.push(u)
+bit_set(mut live,u)
+}
+}
+dying.set(i,d)
+}
+DParam(_,_)=>{}
+}
+i-=1
+}
+var pdead:List[Bool]=[]
+for p in blk.params{
+pdead.push(not bit_has(live,p))
+}
+// Forwards: what is alive at the entry holds its slot.
+for k in 0..occ.len(){
+occ.set(k,false)
+}
+for x in bits_of(live_in[b],words){
+if slot[x]>=0{
+occ.set(slot[x],true)
+}
+}
+for p in blk.params{
+let s=first_free(mut occ)
+slot.set(p,s)
+occ.set(s,true)
+}
+for k in 0..blk.params.len(){
+if pdead[k]{
+occ.set(slot[blk.params[k]],false)
+}
+}
+for k in 0..ni{
+let v=blk.insts[k]
+match f.values[v].def{
+DInst(_)=>{
+let s=first_free(mut occ)
+slot.set(v,s)
+occ.set(s,true)
+for u in dying[k]{
+if slot[u]>=0{
+occ.set(slot[u],false)
+}
+}
+if dead[k]{
+occ.set(s,false)
+}
+}
+DParam(_,_)=>{}
+}
+}
+}
+// A value no block defined (it is never read either) gets a slot of its own.
+var count=occ.len()
+for v in 0..n{
+if slot[v]<0{
+slot.set(v,count)
+count+=1
+}
+}
+Slots{slot:slot,count:count}
+}
+fn map_slots(xs:List[Int],s:List[Int])->List[Int]{
+var out:List[Int]=List.with_capacity(xs.len())
+for x in xs{
+out.push(s[x])
+}
+out
+}
+fn slot_inst(i:sir.Inst,s:List[Int])->sir.Inst{
+match i{
+IBin(op,a,b)=>sir.Inst.IBin(op,s[a],s[b])
+ISetField(a,k,b)=>sir.Inst.ISetField(s[a],k,s[b])
+IPutField(a,k,b)=>sir.Inst.IPutField(s[a],k,s[b])
+IDup(a)=>sir.Inst.IDup(s[a])
+IDrop(a)=>sir.Inst.IDrop(s[a])
+IUn(op,a)=>sir.Inst.IUn(op,s[a])
+ITupleGet(a,k)=>sir.Inst.ITupleGet(s[a],k)
+IField(a,k)=>sir.Inst.IField(s[a],k)
+ITag(a)=>sir.Inst.ITag(s[a])
+IVariantField(a,x,y)=>sir.Inst.IVariantField(s[a],x,y)
+ITakeVariantField(a,x,y)=>sir.Inst.ITakeVariantField(s[a],x,y)
+ITakeField(a,k)=>sir.Inst.ITakeField(s[a],k)
+ICall(g,xs)=>sir.Inst.ICall(g,map_slots(xs,s))
+ICallExtern(n,xs)=>sir.Inst.ICallExtern(n,map_slots(xs,s))
+IBuiltin(n,xs)=>sir.Inst.IBuiltin(n,map_slots(xs,s))
+ITuple(xs)=>sir.Inst.ITuple(map_slots(xs,s))
+IStruct(id,xs)=>sir.Inst.IStruct(id,map_slots(xs,s))
+IVariant(id,k,xs)=>sir.Inst.IVariant(id,k,map_slots(xs,s))
+IClosure(g,xs)=>sir.Inst.IClosure(g,map_slots(xs,s))
+IAsm(t,xs)=>sir.Inst.IAsm(t,map_slots(xs,s))
+ICallIndirect(c,xs)=>sir.Inst.ICallIndirect(s[c],map_slots(xs,s))
+IReuse(o,id,k,xs)=>sir.Inst.IReuse(s[o],id,k,map_slots(xs,s))
+IConst(_)=>i
+}
+}
+fn slot_term(t:sir.Term,s:List[Int])->sir.Term{
+match t{
+TJump(b,a)=>sir.Term.TJump(b,map_slots(a,s))
+TBranch(c,x,xa,y,ya)=>sir.Term.TBranch(s[c],x,map_slots(xa,s),y,map_slots(ya,s))
+TSwitch(v,cases,d)=>sir.Term.TSwitch(s[v],cases,d)
+TReturn(v)=>sir.Term.TReturn(s[v])
+TTrap(_,_)=>t
+TUnreachable=>t
+}
+}
+/// `f` with every value that an instruction or a terminator reads, and every block parameter, named by its slot. The values stay where they
+/// are (`insts` of a block lists the values it defines; a value's `ty` and `def` are read at its own number).
+fn slot_func(f:sir.Func,s:List[Int])->sir.Func{
+var vs:List[sir.ValueData]=List.with_capacity(f.values.len())
+for d in f.values{
+match d.def{
+DInst(inst)=>vs.push(sir.ValueData{ty:d.ty,def:sir.ValueDef.DInst(slot_inst(inst,s)),at:d.at})
+DParam(_,_)=>vs.push(d)
+}
+}
+var bs:List[sir.Blk]=List.with_capacity(f.blocks.len())
+for b in f.blocks{
+var term:Opt[sir.Term]=none
+match b.term{
+some(t)=>term=some(slot_term(t,s))
+none=>{}
+}
+bs.push(sir.Blk{params:map_slots(b.params,s),insts:b.insts,term:term})
+}
+var g=f
+g.values=vs
+g.blocks=bs
+g
+}
+/// Per value: whether anything reads it.
+fn used_values(f:sir.Func)->List[Bool]{
+var used:List[Bool]=[false]*f.values.len()
+for d in f.values{
+match d.def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+used.set(u,true)
+}
+}
+DParam(_,_)=>{}
+}
+}
+for b in f.blocks{
+match b.term{
+some(t)=>{
+for u in sir.term_uses(t){
+used.set(u,true)
+}
+}
+none=>{}
+}
+}
+used
 }
 /// What `run` keeps of each `IBuiltin` of `f`, by value.
 fn sites_of(f:sir.Func)->List[BSite]{
@@ -1509,7 +1763,7 @@ U32=>4294967295
 _=>wide.MAX_INT
 }
 }
-fn fast_plan(f:sir.Func,sites:List[BSite])->Fast{
+fn fast_plan(f:sir.Func,sites:List[BSite],slot:List[Int],used:List[Bool])->Fast{
 let n=f.values.len()
 var its:List[types.IntTy]=List.with_capacity(n)
 for _i in 0..n{
@@ -1539,64 +1793,77 @@ KStr(s)=>c=Rv.RStr(s)
 KUnit=>c=Rv.RUnit
 }
 }
-IDup(_)=>pl.kind.set(v,2)
+IDup(_)=>{
+// Nothing is written for it: a slot may hold another value's leftovers, so a result that is read goes the general way.
+if not used[v]{
+pl.kind.set(v,2)
+}
+}
 IDrop(x)=>{
+if not used[v]{
 pl.kind.set(v,3)
-pl.oa.set(v,x)
+pl.oa.set(v,slot[x])
+}
 }
 IBin(op,a,b)=>{
 pl.kind.set(v,32+bin_code(op))
-pl.oa.set(v,a)
-pl.ob.set(v,b)
-let it=int_ty_of(f.values[a].ty).unwrap_or(types.IntTy.I64)
+pl.oa.set(v,slot[a])
+pl.ob.set(v,slot[b])
+// The integer type of the first operand, for the general code (`simple`), which cannot look it up by the operand's number any more.
+let ito=int_ty_of(f.values[a].ty)
+let it=ito.unwrap_or(types.IntTy.I64)
+if ito.is_some(){
+pl.oc.set(v,1)
+pl.its.set(v,it)
+}
 pl.lo.set(v,int_lo(it))
 pl.hi.set(v,int_hi(it))
 pl.bits.set(v,types.int_bits(it))
 }
 ITupleGet(x,i)=>{
 pl.kind.set(v,11)
-pl.oa.set(v,x)
+pl.oa.set(v,slot[x])
 pl.ob.set(v,i)
 }
 IField(x,i)=>{
 pl.kind.set(v,11)
-pl.oa.set(v,x)
+pl.oa.set(v,slot[x])
 pl.ob.set(v,i)
 }
 ITag(x)=>{
 pl.kind.set(v,12)
-pl.oa.set(v,x)
+pl.oa.set(v,slot[x])
 }
 ITakeField(x,i)=>{
 pl.kind.set(v,28)
-pl.oa.set(v,x)
+pl.oa.set(v,slot[x])
 pl.ob.set(v,i)
 }
 ISetField(x,i,y)=>{
 pl.kind.set(v,29)
-pl.oa.set(v,x)
+pl.oa.set(v,slot[x])
 pl.ob.set(v,i)
-pl.oc.set(v,y)
+pl.oc.set(v,slot[y])
 }
 IPutField(x,i,y)=>{
 pl.kind.set(v,29)
-pl.oa.set(v,x)
+pl.oa.set(v,slot[x])
 pl.ob.set(v,i)
-pl.oc.set(v,y)
+pl.oc.set(v,slot[y])
 }
 IVariantField(x,_,i)=>{
 pl.kind.set(v,30)
-pl.oa.set(v,x)
+pl.oa.set(v,slot[x])
 pl.ob.set(v,i)
 }
 ITakeVariantField(x,_,i)=>{
 pl.kind.set(v,30)
-pl.oa.set(v,x)
+pl.oa.set(v,slot[x])
 pl.ob.set(v,i)
 }
 IUn(op,x)=>{
 pl.kind.set(v,15)
-pl.oa.set(v,x)
+pl.oa.set(v,slot[x])
 pl.ob.set(v,match op{
 Neg=>0
 Not=>1
@@ -1608,16 +1875,16 @@ pl.hi.set(v,int_hi(it))
 }
 ITuple(xs)=>{
 pl.kind.set(v,16)
-ls=xs
+ls=map_slots(xs,slot)
 }
 IStruct(_,xs)=>{
 pl.kind.set(v,16)
-ls=xs
+ls=map_slots(xs,slot)
 }
 IVariant(_,i,xs)=>{
 pl.kind.set(v,17)
 pl.ob.set(v,i)
-ls=xs
+ls=map_slots(xs,slot)
 }
 IBuiltin(_,xs)=>{
 let site=sites[v]
@@ -1673,12 +1940,12 @@ _=>{}
 }
 if kd!=0{
 pl.kind.set(v,kd)
-pl.oa.set(v,xs[0])
+pl.oa.set(v,slot[xs[0]])
 if xs.len()>1{
-pl.ob.set(v,xs[1])
+pl.ob.set(v,slot[xs[1]])
 }
 if xs.len()>2{
-pl.oc.set(v,xs[2])
+pl.oc.set(v,slot[xs[2]])
 }
 }
 }
@@ -2012,6 +2279,7 @@ Rv.RUnit
 /// The shortcut of the instruction `v` (code `kd` of the plan `kl`), when it applies: whether it did the instruction (its result is in
 /// `vals`). Out of `run` so that the frame of `run`, which every interpreted call keeps on the stack, is not made larger by it.
 fn fast_step(mut vals:List[Rv],kl:Kills,v:Int,kd:Int)->Bool{
+let d=kl.kind[v]>>8
 if kd>=32{
 let fr=fast_bin(kd-32,vals[kl.oa[v]],vals[kl.ob[v]],kl,v)
 match fr{
@@ -2021,14 +2289,14 @@ let wr=fast_wide(kd-32,vals[kl.oa[v]],vals[kl.ob[v]])
 match wr{
 RUnit=>{}
 _=>{
-vals.set(v,wr)
+vals.set(d,wr)
 return true
 }
 }
 }
 }
 _=>{
-vals.set(v,fr)
+vals.set(d,fr)
 return true
 }
 }
@@ -2049,7 +2317,7 @@ let r=xs[i]
 if(kl.insts[v]&1)==1{
 vals.set(kl.oa[v],Rv.RUnit)
 }
-vals.set(v,r)
+vals.set(d,r)
 return true
 }
 }
@@ -2065,7 +2333,7 @@ let n=xs.len()
 if(kl.insts[v]&1)==1{
 vals.set(kl.oa[v],Rv.RUnit)
 }
-vals.set(v,Rv.RInt(n))
+vals.set(d,Rv.RInt(n))
 return true
 }
 _=>{}
@@ -2082,7 +2350,7 @@ if i>=0 and i<xs.len(){
 let nv=take_one(mut vals,kl.oc[v],(kl.insts[v]&4)==4)
 var ys=xs
 ys.set(i,nv)
-vals.set(v,Rv.RList(ys))
+vals.set(d,Rv.RList(ys))
 return true
 }
 vals.set(at,Rv.RList(xs))
@@ -2105,7 +2373,7 @@ let r=fs[kl.bits[v]]
 if(kl.insts[v]&1)==1{
 vals.set(kl.oa[v],Rv.RUnit)
 }
-vals.set(v,r)
+vals.set(d,r)
 return true
 }
 _=>{}
@@ -2133,7 +2401,7 @@ var es=fs
 es.set(kl.bits[v],nv)
 var ys=xs
 ys.set(i,Rv.RAgg(es))
-vals.set(v,Rv.RList(ys))
+vals.set(d,Rv.RList(ys))
 return true
 }
 _=>{}
@@ -2154,7 +2422,7 @@ RList(xs)=>{
 let nv=take_one(mut vals,kl.ob[v],(kl.insts[v]&2)==2)
 var ys=xs
 ys.push(nv)
-vals.set(v,Rv.RList(ys))
+vals.set(d,Rv.RList(ys))
 return true
 }
 other=>vals.set(at,other)
@@ -2167,7 +2435,7 @@ if x>=kl.lo[v]and x<=kl.hi[v]{
 if(kl.insts[v]&1)==1{
 vals.set(kl.oa[v],Rv.RUnit)
 }
-vals.set(v,a0)
+vals.set(d,a0)
 return true
 }
 }
@@ -2180,14 +2448,14 @@ RInt(x)=>{
 if(kl.insts[v]&1)==1{
 vals.set(kl.oa[v],Rv.RUnit)
 }
-vals.set(v,Rv.RFloat(x.to[Float]()))
+vals.set(d,Rv.RFloat(x.to[Float]()))
 return true
 }
 RFloat(_)=>{
 if(kl.insts[v]&1)==1{
 vals.set(kl.oa[v],Rv.RUnit)
 }
-vals.set(v,a0)
+vals.set(d,a0)
 return true
 }
 _=>{}
@@ -2199,7 +2467,7 @@ let r=xs[kl.ob[v]]
 if(kl.insts[v]&1)==1{
 vals.set(kl.oa[v],Rv.RUnit)
 }
-vals.set(v,r)
+vals.set(d,r)
 return true
 }
 _=>{}
@@ -2207,7 +2475,7 @@ _=>{}
 }else if kd==12{
 match vals[kl.oa[v]]{
 RVariant(t,_)=>{
-vals.set(v,Rv.RInt(t))
+vals.set(d,Rv.RInt(t))
 return true
 }
 _=>{}
@@ -2216,13 +2484,13 @@ _=>{}
 match vals[kl.oa[v]]{
 RBool(t)=>{
 if kl.ob[v]==1{
-vals.set(v,Rv.RBool(not t))
+vals.set(d,Rv.RBool(not t))
 return true
 }
 }
 RFloat(t)=>{
 if kl.ob[v]==0{
-vals.set(v,Rv.RFloat(-t))
+vals.set(d,Rv.RFloat(-t))
 return true
 }
 }
@@ -2230,7 +2498,7 @@ RInt(t)=>{
 if kl.ob[v]==0 and t!=wide.MIN_INT{
 let r=-t
 if r>=kl.lo[v]and r<=kl.hi[v]{
-vals.set(v,Rv.RInt(r))
+vals.set(d,Rv.RInt(r))
 return true
 }
 }
@@ -2244,32 +2512,32 @@ for x in xs{
 parts.push(vals[x])
 }
 if kd==16{
-vals.set(v,Rv.RAgg(parts))
+vals.set(d,Rv.RAgg(parts))
 }else{
-vals.set(v,Rv.RVariant(kl.ob[v],parts))
+vals.set(d,Rv.RVariant(kl.ob[v],parts))
 }
 return true
 }else if kd>=22 and kd<=24{
 let x=int_pattern(vals[kl.oa[v]])
 let y=int_pattern(vals[kl.ob[v]])
 let r=if kd==22{wide.wadd(x,y)}else if kd==23{wide.wsub(x,y)}else{wide.mul128(x,y).1}
-vals.set(v,wrap_to(r,kl.its[v]))
+vals.set(d,wrap_to(r,kl.its[v]))
 return true
 }else if kd==25{
 match vals[kl.oa[v]]{
 RFloat(t)=>{
-vals.set(v,Rv.RInt(t.bits()))
+vals.set(d,Rv.RInt(t.bits()))
 return true
 }
 _=>{}
 }
 }else if kd==26{
-vals.set(v,Rv.RFloat(Float.from_bits(int_pattern(vals[kl.oa[v]]))))
+vals.set(d,Rv.RFloat(Float.from_bits(int_pattern(vals[kl.oa[v]]))))
 return true
 }else if kd==27{
 match vals[kl.oa[v]]{
 RFloat(t)=>{
-vals.set(v,Rv.RFloat(math.sqrt(t)))
+vals.set(d,Rv.RFloat(math.sqrt(t)))
 return true
 }
 _=>{}
@@ -2278,7 +2546,7 @@ _=>{}
 match vals[kl.oa[v]]{
 RVariant(_,xs)=>{
 let r=xs[kl.ob[v]]
-vals.set(v,r)
+vals.set(d,r)
 return true
 }
 _=>{}
@@ -2293,7 +2561,7 @@ var ys=xs
 let field=ys[kl.ob[v]]
 ys.set(kl.ob[v],Rv.RUnit)
 vals.set(at,Rv.RAgg(ys))
-vals.set(v,field)
+vals.set(d,field)
 return true
 }
 other=>vals.set(at,other)
@@ -2312,7 +2580,7 @@ match agg{
 RAgg(xs)=>{
 var ys=xs
 ys.set(kl.ob[v],val)
-vals.set(v,Rv.RAgg(ys))
+vals.set(d,Rv.RAgg(ys))
 return true
 }
 _=>{}
@@ -2324,7 +2592,7 @@ RStr(t)=>{
 if(kl.insts[v]&1)==1{
 vals.set(kl.oa[v],Rv.RUnit)
 }
-vals.set(v,Rv.RInt(t.byte_len()))
+vals.set(d,Rv.RInt(t.byte_len()))
 return true
 }
 _=>{}
@@ -2338,7 +2606,7 @@ if i>=0 and i<t.byte_len(){
 if(kl.insts[v]&1)==1{
 vals.set(kl.oa[v],Rv.RUnit)
 }
-vals.set(v,Rv.RInt(t.byte_at(i)))
+vals.set(d,Rv.RInt(t.byte_at(i)))
 return true
 }
 }
@@ -2572,7 +2840,9 @@ match self.kills[fid]{
 some(k)=>return k
 none=>{}
 }
-var k=dead_args(self.funcs[fid])
+let made=dead_args(self.funcs[fid])
+var k=made.0
+self.rfs.set(fid,made.1)
 if self.small.len()==0{
 self.small=small_table()
 }
@@ -2591,12 +2861,11 @@ return self.builtin_named(site.name,own av,site.tys,ret)
 self.builtin(site.class,name,own av,site.tys,ret)
 }
 fn run(mut self,fid:Int,own args:List[Rv])->Res[Rv,Str]{
-let f=self.funcs[fid]
 let kl=self.kills_of(fid)
+let f=self.rfs[fid]
 var vals:List[Rv]=kl.blank
 var block=0
 var incoming=args
-let no_args:List[Rv]=[]
 if self.cov_on{
 self.cover(fid,0)
 }
@@ -2614,16 +2883,18 @@ vals.set(b.params[k],incoming[k])
 incoming.set(k,Rv.RUnit)
 }
 }
-incoming=no_args
+incoming=[]
 }
 for v in b.insts{
 if self.fuel==0{
 return err("evaluation budget exhausted")
 }
 self.fuel-=1
-let kd=kl.kind[v]
+let kc=kl.kind[v]
+let kd=kc&255
+let d=kc>>8
 if kd==1{
-vals.set(v,kl.consts[v])
+vals.set(d,kl.consts[v])
 continue
 }
 if kd!=0{
@@ -2634,7 +2905,7 @@ _=>{
 if kl.pv[v]==1 and(kl.insts[v]&1)==1{
 vals.set(kl.oa[v],Rv.RUnit)
 }
-vals.set(v,r)
+vals.set(d,r)
 continue
 }
 }
@@ -2665,9 +2936,9 @@ IPutField(_,_,_)=>data_inst(mut vals,kl,v,inst)?
 ITakeField(_,_)=>data_inst(mut vals,kl,v,inst)?
 IDrop(_)=>data_inst(mut vals,kl,v,inst)?
 IReuse(_,_,_,_)=>data_inst(mut vals,kl,v,inst)?
-_=>self.simple(f,inst,v,vals)?
+_=>self.simple(f,kl,inst,v,vals)?
 }
-vals.set(v,r)
+vals.set(d,r)
 }
 DParam(_,_)=>{}
 }
@@ -3023,7 +3294,7 @@ self.call(fid,own all)
 _=>err("call of a non-function value")
 }
 }
-fn simple(mut self,f:sir.Func,inst:sir.Inst,me:Int,vals:List[Rv])->Res[Rv,Str]{
+fn simple(mut self,f:sir.Func,kl:Kills,inst:sir.Inst,me:Int,vals:List[Rv])->Res[Rv,Str]{
 let ty=f.values[me].ty
 match inst{
 IConst(c)=>{
@@ -3042,7 +3313,7 @@ KStr(s)=>ok(Rv.RStr(s))
 KUnit=>ok(Rv.RUnit)
 }
 }
-IBin(op,a,b)=>bin_op(op,vals[a],vals[b],int_ty_of(f.values[a].ty))
+IBin(op,a,b)=>bin_op(op,vals[a],vals[b],if kl.oc[me]==1{some(kl.its[me])}else{none})
 IUn(op,a)=>un_op(op,vals[a],ty)
 ICallExtern(n,_)=>if n.starts_with("host:"){err("`{n.byte_slice(5,n.byte_len())}` is a function of the page (`extern \"host\"`): it runs only on `--target wasm`, in a browser")}else{err("foreign function `{n}` cannot run in the interpreter")}
 IAsm(_,_)=>err("inline `asm` runs only in native code (`siq build`)")
