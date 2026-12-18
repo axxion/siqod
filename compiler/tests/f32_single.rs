@@ -12,6 +12,7 @@ fn lf(s: &str) -> String {
 const SRC: &str = include_str!("lib/f32_single.sq");
 const WANT: &str = include_str!("lib/f32_single.out");
 const CHAIN: &str = include_str!("lib/f32_chain.sq");
+const SQRT_TINY: &str = include_str!("lib/f32_sqrt_tiny.sq");
 
 #[test]
 fn the_interpreter_prints_the_recorded_hashes() {
@@ -68,4 +69,32 @@ fn the_chain_prints_what_the_interpreter_prints() {
         let _ = std::fs::remove_dir_all(exe.parent().unwrap());
     }
     assert!(!want.is_empty());
+}
+
+/// `F3 [REX] 0F 51` is `sqrtss`, `F2 [REX] 0F 51` is `sqrtsd`.
+fn has_sqrt(image: &[u8], prefix: u8) -> bool {
+    image.windows(4).any(|w| w[0] == prefix && ((w[1] == 0x0F && w[2] == 0x51) || (w[1] & 0xF0 == 0x40 && w[2] == 0x0F && w[3] == 0x51)))
+}
+
+/// The root of an `F32` is the single instruction on the three native back ends, not the double one and two conversions (the review of 9.720's loop found `fsqrt d`, `fcvt`
+/// and `fsqrt.d` in the AArch64 and RISC-V images); a `Float` root is still the double one.
+#[test]
+fn the_root_of_a_single_is_the_single_instruction() {
+    let double_src = SQRT_TINY.replace("let x = (i * 3 + 1).to[F32]()", "let x = (i * 3 + 1).to[Float]()").replace("fn root(x: F32) -> F32", "fn root(x: Float) -> Float");
+    if let Some(Ok(img)) = common::build_target("f32_sqrt", SQRT_TINY, "linux", false) {
+        assert!(has_sqrt(&img, 0xF3), "x86-64: no sqrtss");
+    }
+    if let Some(Ok(img)) = common::build_target("f64_sqrt", &double_src, "linux", false) {
+        assert!(has_sqrt(&img, 0xF2), "x86-64: a Float root is sqrtsd");
+    }
+    if let Some(Ok(img)) = common::build_target("f32_sqrt", SQRT_TINY, "linux-arm64", false) {
+        // fsqrt s: 0x1E21C000, fsqrt d: 0x1E61C000 (register fields masked).
+        assert!(words(&img).any(|w| w & 0xFFFFFC00 == 0x1E21C000), "AArch64: no fsqrt of a single");
+        assert!(!words(&img).any(|w| w & 0xFFFFFC00 == 0x1E61C000), "AArch64: a double root in the program of a single");
+    }
+    if let Some(Ok(img)) = common::build_target("f32_sqrt", SQRT_TINY, "linux-riscv64", false) {
+        // fsqrt.s: funct7 0b0101100, rs2 0; fsqrt.d: funct7 0b0101101 (opcode 0x53, rounding mode and registers masked).
+        assert!(words(&img).any(|w| w & 0xFFF0007F == 0x58000053), "RISC-V: no fsqrt.s");
+        assert!(!words(&img).any(|w| w & 0xFFF0007F == 0x5A000053), "RISC-V: a double root in the program of a single");
+    }
 }

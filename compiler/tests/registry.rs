@@ -303,6 +303,65 @@ fn a_dependency_that_gained_a_capability_is_flagged_and_not_taken_quietly() {
     done(&dir);
 }
 
+const WITH_NET: &str = "pub fn one() -> Int {\n    1\n}\n\npub fn there() -> Bool !fs {\n    fs.exists(\"x\")\n}\n\npub fn far() -> Int !net {\n    1\n}\n";
+
+#[test]
+fn a_gain_is_judged_against_the_release_held_in_the_lock_whichever_registry_it_came_from() {
+    // 9.761 (review 5, finding 4): the held release is in registry OLD only; registry NEW has the next one, which gains `net`.
+    // The dependency is granted the group `io`, which covers `net`: a comparison against the grant would see no gain.
+    let dir = scratch("tworeg");
+    let old = dir.join("reg_old");
+    let new = dir.join("reg_new");
+    let (olds, news) = (old.to_str().unwrap().to_string(), new.to_str().unwrap().to_string());
+    assert_eq!(publish(&lib(&dir, "tidy", "0.1.0", "\"fs\"", "", WITH_FS), &old).status, 0);
+    let user = app(&dir, "use tidy\nprint(tidy.one())\n");
+    let o = siq(&user, &["add", "tidy@0.1.0", "--registry", &olds, "--grant", "io"]);
+    assert_eq!(o.status, 0, "{}{}", o.out, o.err);
+    assert_eq!(publish(&lib(&dir, "tidy", "0.1.1", "\"fs\", \"net\"", "", WITH_NET), &new).status, 0);
+    let manifest = read(&user.join("siq.toml"));
+    let lock = read(&user.join("siq.lock"));
+    // The audit against the other registry compares the held release with the newest there.
+    let o = siq(&user, &["pkg", "audit", "--registry", &news]);
+    assert_eq!(o.status, 1, "{}{}", o.out, o.err);
+    assert!(o.out.contains("FLAGGED: 0.1.1 (not taken) gains net over the 0.1.0 held"), "{}", o.out);
+    assert!(o.out.contains("not the registry `siq.toml` records for `tidy`"), "{}", o.out);
+    // Adding from it is stopped: the gain, and the change of registry, each by its own flag.
+    let o = siq(&user, &["add", "tidy", "--registry", &news]);
+    assert_ne!(o.status, 0, "{}", o.out);
+    assert!(o.err.contains("`tidy` 0.1.0 -> 0.1.1 gains net") && o.err.contains("--accept-caps"), "{}", o.err);
+    assert!(o.err.contains("`tidy` is held from the registry") && o.err.contains("--accept-registry"), "{}", o.err);
+    let o = siq(&user, &["add", "tidy", "--registry", &news, "--accept-caps"]);
+    assert_ne!(o.status, 0, "{}", o.out);
+    assert!(o.err.contains("--accept-registry") && !o.err.contains("gains net"), "{}", o.err);
+    let o = siq(&user, &["add", "tidy", "--registry", &news, "--accept-registry"]);
+    assert_ne!(o.status, 0, "{}", o.out);
+    assert!(o.err.contains("gains net") && !o.err.contains("--accept-registry"), "{}", o.err);
+    assert_eq!(read(&user.join("siq.toml")), manifest, "the manifest is as it was");
+    assert_eq!(read(&user.join("siq.lock")), lock, "the lock is as it was");
+    let o = siq(&user, &["add", "tidy", "--registry", &news, "--accept-caps", "--accept-registry"]);
+    assert_eq!(o.status, 0, "{}{}", o.out, o.err);
+    assert!(read(&user.join("siq.lock")).contains("dep tidy 0.1.1 "), "{}", read(&user.join("siq.lock")));
+    done(&dir);
+}
+
+#[test]
+fn audit_reads_the_registry_of_a_dependency_that_a_dependency_brought() {
+    // `tiny` is held for `alpha` and has no line of its own in `siq.toml`: the audit with no `--registry` still compares it with the newer releases.
+    let dir = scratch("audtrans");
+    let reg = dir.join("reg");
+    let regs = reg.to_str().unwrap().to_string();
+    assert_eq!(publish(&lib(&dir, "tiny", "1.1.0", "", "", PURE), &reg).status, 0);
+    let a = lib(&dir, "alpha", "0.1.0", "", "tiny = \"1.1\"", "use tiny\n\npub fn a() -> Int {\n    tiny.one()\n}\n");
+    assert_eq!(publish(&a, &reg).status, 0);
+    let user = app(&dir, "use alpha\nprint(alpha.a())\n");
+    assert_eq!(siq(&user, &["add", "alpha", "--registry", &regs]).status, 0);
+    assert_eq!(publish(&lib(&dir, "tiny", "1.2.0", "\"fs\"", "", WITH_FS), &reg).status, 0);
+    let o = siq(&user, &["pkg", "audit"]);
+    assert_eq!(o.status, 1, "{}{}", o.out, o.err);
+    assert!(o.out.contains("FLAGGED: 1.2.0 (not taken) gains fs over the 1.1.0 held"), "{}", o.out);
+    done(&dir);
+}
+
 #[test]
 fn selection_is_minimal_and_two_breaking_lines_are_an_error_naming_both_paths() {
     let dir = scratch("solve");
@@ -414,6 +473,17 @@ fn a_malicious_archive_is_refused_at_unpack_and_writes_nothing_outside_the_targe
         ("backslash", archive(0, &[("siq.toml", TOML.len(), TOML), ("src\\..\\evil.txt", 1, b"x")]), "a `\\`"),
         ("device", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/nul.sq", 1, b"x")]), "a Windows device"),
         ("dots", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/.../x", 1, b"x")]), "segment"),
+        // Review 5, finding 8: Windows drops a trailing dot or space (`a.sq.` is the file `a.sq`: three files declared, two written), reads `PROGRA~1` as a short form, and refuses `* ?`.
+        ("trailing dot", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/a.sq", 1, b"x"), ("src/a.sq.", 1, b"y")]), "ends in a dot or a space"),
+        ("trailing space", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/a.sq ", 1, b"y")]), "ends in a dot or a space"),
+        ("short name", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/PROGRA~1.sq", 1, b"y")]), "short form of a name"),
+        ("wildcard", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/a*.sq", 1, b"y")]), "does not allow in a name"),
+        ("device with dot", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/com1.txt", 1, b"y")]), "a Windows device"),
+        ("device with space", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/aux .sq", 1, b"y")]), "a Windows device"),
+        ("stream data", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/a.sq::$DATA", 1, b"y")]), "a `:`"),
+        // Review 5, finding 12: `pack` refuses a source that is not UTF-8, so a reader does too (a `Str` is valid UTF-8).
+        ("source not utf8", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/lib.sq", 3, b"\xff\xfe\x00")]), "is not valid UTF-8"),
+        ("manifest not utf8", archive(0, &[("siq.toml", 2, b"\xc3\x28")]), "is not valid UTF-8"),
         ("empty segment", archive(0, &[("siq.toml", TOML.len(), TOML), ("src//x", 1, b"x")]), "empty segment"),
         ("duplicate", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/a.sq", 1, b"x"), ("src/a.sq", 1, b"y")]), "appears twice"),
         ("case duplicate", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/a.sq", 1, b"x"), ("src/A.sq", 1, b"y")]), "appears twice"),
@@ -469,6 +539,16 @@ fn a_malicious_archive_is_refused_at_unpack_and_writes_nothing_outside_the_targe
     let o = siq(&dir, &["pkg", "unpack", file.to_str().unwrap()]);
     assert_ne!(o.status, 0);
     assert!(o.err.contains("more than 2000 files"), "{}", o.err);
+    // An embedded file is bytes, whatever they are; and the same names are refused by `pack` on every host (the short form is a name any system can write).
+    let bin = archive(0, &[("siq.toml", TOML.len(), TOML), ("src/lib.sq", 3, b"//\n"), ("embed data.bin", 3, b"\xff\xfe\x00")]);
+    std::fs::write(dir.join("bin.siqpkg"), &bin).unwrap();
+    let o = siq(&dir, &["pkg", "unpack", dir.join("bin.siqpkg").to_str().unwrap(), "--into", dir.join("out/bin").to_str().unwrap()]);
+    assert_eq!(o.status, 0, "{}{}", o.out, o.err);
+    let p = lib(&dir, "tidy", "0.1.0", "", "", PURE);
+    std::fs::write(p.join("src/PROGRA~1.sq"), "pub fn two() -> Int {\n    2\n}\n").unwrap();
+    let o = siq(&p, &["pkg", "pack"]);
+    assert_ne!(o.status, 0, "{}", o.out);
+    assert!(o.err.contains("PROGRA~1.sq") && o.err.contains("short form of a name"), "{}", o.err);
     // A good archive extracts, below the target only.
     let good = archive(0, &[("siq.toml", TOML.len(), TOML), ("src/lib.sq", 3, b"//\n")]);
     std::fs::write(dir.join("good.siqpkg"), &good).unwrap();

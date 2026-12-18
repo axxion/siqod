@@ -402,6 +402,23 @@ fn the_raw_system_call_is_refused_on_every_other_target_and_the_interpreter_stop
     assert!(trap.expect("a trap").contains("x86_64-none"));
 }
 
+/// Review 5, finding 11: the refusal is of the program, not of the code that is reached: a function that nothing calls is refused too (`siq check` has no target, so the build is where the target is known).
+const SYSC_DEAD_SRC: &str = "use std.sysc\n\nfn unused_call() -> Int !unsafe {\nunsafe {\nsysc.syscall0(39)\n}\n}\n\nfn main() {\nio.print(\"hi\")\n}\n";
+
+#[test]
+fn the_raw_system_call_in_a_function_nobody_calls_is_refused_on_every_other_target() {
+    for target in ["linux", "windows", "macos", "linux-arm64", "linux-riscv64", "freestanding", "uefi-x86_64"] {
+        match common::build_target("t.sq", SYSC_DEAD_SRC, target, false) {
+            Some(Err(errs)) => {
+                let all = errs.join("\n");
+                assert!(all.contains("E0218") && all.contains("x86_64-none"), "{target}: {all}");
+            }
+            other => panic!("{target}: expected E0218, got {:?}", other.map(|r| r.map(|b| b.len()))),
+        }
+    }
+    assert!(matches!(common::build_target("t.sq", SYSC_DEAD_SRC, "x86_64-none", false), Some(Ok(_))), "the target it is for builds it");
+}
+
 #[test]
 fn the_raw_system_call_needs_an_unsafe_block_and_the_instruction_stays_ring_0() {
     // Outside `unsafe { }` the call is refused by the checker (no build: the program does not check).

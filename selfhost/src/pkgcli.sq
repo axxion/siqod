@@ -75,6 +75,22 @@ none=>{}
 }
 none
 }
+// The registry named on the command line or in SIQ_REGISTRY, if either is.
+fn explicit_registry(args:List[Str])->Opt[Str]!env{
+match option(args,"--registry"){
+some(d)=>return some(d)
+none=>{}
+}
+match env.get("SIQ_REGISTRY"){
+some(v)=>{
+if v!=""{
+return some(v)
+}
+}
+none=>{}
+}
+none
+}
 fn short(h:Str)->Str{
 h.byte_slice(0,12)
 }
@@ -286,6 +302,54 @@ queue.push(pkgsolve.split_dep(d).0)
 ok(index)
 }
 // What a dependency may not gain without a word: effects of `now` that `before` did not have.
+// A registry directory as `siq add` writes it into `siq.toml`: `/` for `\`, no closing `/`.
+fn norm_registry(r:Str)->Str{
+var t=r.replace("\\","/")
+while t.byte_len()>1 and t.ends_with("/"){
+t=t.byte_slice(0,t.byte_len()-1)
+}
+t
+}
+fn same_registry(a:Str,b:Str)->Bool{
+norm_registry(a)==norm_registry(b)
+}
+// The registry `siq.toml` records for the dependency `name`, if it has one.
+fn recorded_registry(p:manifest.Package,name:Str)->Opt[Str]{
+for d in p.manifest.deps{
+if d.name==name{
+return d.registry
+}
+}
+none
+}
+// The release the lock holds for `d`, judged by what it declares and not by what the root granted: the copy under `.siq/pkg` when it is the one
+// the lock pins (which registry it came from does not matter), else the release as one of the registries lists it, else (nothing to read) the lock's own line.
+fn held_release(root:Str,d:lockfile.LockDep,regs:List[Str])->pkgsolve.Rel!fs{
+let dir=vendor_path(root,d.name)
+if fs.exists("{dir}/siq.toml"){
+match manifest.read_package(dir){
+ok(q)=>{
+if q.manifest.version==d.version and lockfile.package_hash(q)==d.hash{
+return pkgsolve.Rel{name:d.name,version:d.version,hash:d.hash,size:0,edition:"",caps:q.manifest.allow,uses:d.uses,deps:[]}
+}
+}
+err(_)=>{}
+}
+}
+for reg in regs{
+match registry.releases(reg,d.name){
+ok(all)=>{
+for a in all{
+if a.version==d.version and a.hash==d.hash{
+return a
+}
+}
+}
+err(_)=>{}
+}
+}
+pkgsolve.Rel{name:d.name,version:d.version,hash:d.hash,size:0,edition:"",caps:d.caps,uses:d.uses,deps:[]}
+}
 fn gained(before:pkgsolve.Rel,now:pkgsolve.Rel)->List[Str]{
 var out:List[Str]=[]
 for c in now.caps{
@@ -375,7 +439,7 @@ ok("fetched")
 fn add_cmd(args:List[Str])->Res[Int,Str]!fs!net!io!env!stdio{
 let free=plain(args)
 if free.is_empty(){
-return err("usage: siq add NAME[@REQ] --registry DIR [--grant LIST] [--accept-caps]")
+return err("usage: siq add NAME[@REQ] --registry DIR [--grant LIST] [--accept-caps] [--accept-registry]")
 }
 let(name,asked)=match free[0].find("@"){
 some(i)=>(free[0].byte_slice(0,i),free[0].byte_slice(i+1,free[0].byte_len()))
@@ -441,6 +505,7 @@ caps.push(c)
 none=>{}
 }
 let accept=args.contains("--accept-caps")
+let accept_registry=args.contains("--accept-registry")
 // The requirements of the root: every dependency by version, the new one as asked.
 var roots:List[(Str,Str)]=[]
 var names:List[Str]=[name]
@@ -460,17 +525,12 @@ var stops:List[Str]=[]
 for r in solved{
 for d in before.deps{
 if d.name==r.name and d.version!=r.version{
-var old=pkgsolve.Rel{name:d.name,version:d.version,hash:d.hash,size:0,edition:"",caps:d.caps,uses:d.uses,deps:[]}
-match index.get(r.name){
-some(all)=>{
-for a in all{
-if a.version==d.version{
-old=a
-}
-}
-}
+var regs:List[Str]=[reg]
+match recorded_registry(p,d.name){
+some(rr)=>regs.push(rr)
 none=>{}
 }
+let old=held_release(p.root,d,regs)
 let g=gained(old,r)
 if not g.is_empty(){
 stops.push("`{r.name}` {d.version} -> {r.version} gains {g.join(", ")}")
@@ -478,8 +538,30 @@ stops.push("`{r.name}` {d.version} -> {r.version} gains {g.join(", ")}")
 }
 }
 }
+// Where the dependency comes from is part of what was trusted: another registry than the one `siq.toml` records is confirmed on its own.
+var moves:List[Str]=[]
+match recorded_registry(p,name){
+some(rr)=>{
+if not same_registry(rr,reg){
+moves.push("`{name}` is held from the registry {rr}, and {reg} is another one")
+}
+}
+none=>{}
+}
+for r in solved{
+for d in before.deps{
+if d.name==r.name and d.version==r.version and d.hash!=r.hash{
+moves.push("`{r.name}` {r.version} is another archive in {reg} ({short(r.hash)}) than the one the lock holds ({short(d.hash)})")
+}
+}
+}
 if not stops.is_empty()and not accept{
-return err("{stops.join("; ")}: a dependency that asks for more than before is not taken quietly; `siq add {name} --accept-caps` takes it after you have read what it does (`siq pkg audit`)")
+let also=if not moves.is_empty()and not accept_registry{"; and "}else{""}
+let more=if also!=""{"{moves.join("; ")}: `siq add {name} --accept-registry` takes the change of registry"}else{""}
+return err("{stops.join("; ")}: a dependency that asks for more than before is not taken quietly; `siq add {name} --accept-caps` takes it after you have read what it does (`siq pkg audit`){also}{more}")
+}
+if not moves.is_empty()and not accept_registry{
+return err("{moves.join("; ")}: a dependency is not moved to another registry quietly; `siq add {name} --accept-registry` takes it after you have read what that registry holds (`siq pkg audit --registry {reg}`)")
 }
 // Write the dependencies: the copies first (nothing in the package changes if one fails), then the manifest, the lock.
 var report:List[Str]=[]
@@ -529,7 +611,7 @@ print("note: `{d.name}` uses {unmet.join(", ")}, which it is not granted: `siq a
 }
 ok(0)
 }
-/// `siq add NAME[@REQ] --registry DIR [--grant LIST] [--accept-caps]`.
+/// `siq add NAME[@REQ] --registry DIR [--grant LIST] [--accept-caps] [--accept-registry]`.
 pub fn add_cli(args:List[Str])!fs!net!io!unsafe!ffi!env!stdio{
 match add_cmd(args.drop(1)){
 ok(_)=>{}
@@ -720,7 +802,7 @@ ok(1)
 fn audit_cmd(args:List[Str])->Res[Int,Str]!fs!io!env{
 let p=the_package(".")?
 let l=lock_of(p)?
-let reg=registry_of(args,p)
+let given=explicit_registry(args)
 let resolved=manifest.resolve_deps(p)?
 var errors=0
 var warnings=0
@@ -760,6 +842,14 @@ warnings+=1
 }
 }
 if r.registry{
+// The registry named, else the one `siq.toml` records for this dependency, else the first one it records (a dependency reached through another has none of its own).
+let reg=match given{
+some(x)=>some(x)
+none=>match recorded_registry(p,name){
+some(x)=>some(x)
+none=>registry_of(args,p)
+}
+}
 match reg{
 some(dir)=>{
 match registry.open(dir){
@@ -776,8 +866,22 @@ if x.version==d.version{
 held_rel=some(x)
 }
 }
-match held_rel{
-some(h)=>{
+// The release held, as the registry lists it; a registry that does not list it (another one than it came from) leaves the copy under `.siq/pkg`, which is what the lock pins.
+let h=match held_rel{
+some(x)=>x
+none=>{
+print("  warning: the registry does not list {name} {d.version}: the copy held is compared instead")
+pkgsolve.Rel{name:name,version:d.version,hash:d.hash,size:0,edition:"",caps:declared,uses:d.uses,deps:[]}
+}
+}
+let recorded=recorded_registry(p,name)
+let moved=match recorded{
+some(rr)=>not same_registry(rr,dir)
+none=>false
+}
+if moved{
+print("  note: {dir} is not the registry `siq.toml` records for `{name}` ({recorded.unwrap_or("")}): taking a release from it changes where `{name}` comes from")
+}
 var prev:Opt[pkgsolve.Rel]=none
 for x in asc{
 if pkgsolve.cmp(pkgsolve.parts(x.version),pkgsolve.parts(h.version))<0 and pkgsolve.line(pkgsolve.parts(x.version))==pkgsolve.line(pkgsolve.parts(h.version)){
@@ -798,13 +902,11 @@ for x in asc{
 if pkgsolve.cmp(pkgsolve.parts(x.version),pkgsolve.parts(h.version))>0{
 let g=gained(h,x)
 if not g.is_empty(){
-print("  FLAGGED: {x.version} (not taken) gains {g.join(", ")} over the {h.version} held; `siq add {name}@{x.version} --accept-caps` would take it")
+let also=if moved{" --accept-registry"}else{""}
+print("  FLAGGED: {x.version} (not taken) gains {g.join(", ")} over the {h.version} held; `siq add {name}@{x.version} --accept-caps{also}` would take it")
 errors+=1
 }
 }
-}
-}
-none=>print("  warning: the registry does not list {name} {d.version}")
 }
 }
 err(why)=>print("  warning: {why}")
