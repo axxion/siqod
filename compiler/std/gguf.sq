@@ -113,11 +113,13 @@ Truncated(Str)
 Magic
 /// A version other than 2 and 3.
 Version(Int)
-/// More tensors or metadata pairs than `COUNT_MAX` (what, how many).
-Count(Str,Int)
-HeaderTooLarge(Int)
-/// A text that is not UTF-8 or too long: where.
-BadString(Str)
+/// A count that is negative or over its limit: what is counted (`tensors`, `metadata pairs`, `array elements`), the count (for the arrays, the elements of all of them so far) and the most there may be
+/// (`COUNT_MAX` for tensors and pairs, `ELEMS_MAX` for array elements).
+Count(Str,Int,Int)
+/// The header is at least this many bytes long, and `HEADER_MAX` is the most allowed (the second number).
+HeaderTooLarge(Int,Int)
+/// A text that cannot be read: where (`a key`, `a tensor name`, the key of a value) and why (a negative length, a length over the limit of that kind of text, bytes that are not UTF-8).
+BadString(Str,Str)
 DuplicateKey(Str)
 /// A value type code that does not exist: the key and the code.
 BadValueType(Str,Int)
@@ -149,9 +151,9 @@ NeedMore=>"the header goes on past the bytes given"
 Truncated(w)=>"the file ends inside the header, in {w}"
 Magic=>"not a GGUF file (the first four bytes are not `GGUF`)"
 Version(v)=>"GGUF version {v} is not supported (2 and 3 are)"
-Count(w,n)=>"{n} {w}: too many (at most {gguf.COUNT_MAX})"
-HeaderTooLarge(n)=>"the header is more than {n} bytes (at most {gguf.HEADER_MAX})"
-BadString(w)=>"bad text in {w} (not UTF-8, or longer than the file)"
+Count(w,n,limit)=>if n<0{"{w}: the count {n} is negative (it must be 0 to {limit})"}else{"{n} {w}: too many (at most {limit})"}
+HeaderTooLarge(n,limit)=>"the header is {n} bytes or more (at most {limit} are allowed)"
+BadString(w,why)=>"bad text in {w}: {why}"
 DuplicateKey(k)=>"the key `{k}` is there twice"
 BadValueType(k,c)=>"`{k}`: unknown value type {c}"
 TooDeep(k)=>"`{k}`: arrays nested too deep"
@@ -260,25 +262,20 @@ ok(x)
 none=>err(gguf.Err.NeedMore)
 }
 }
-// a length or count: below 2^63
-fn len(mut self,what:Str)->Res[Int,gguf.Err]{
+fn string(mut self,what:Str,max:Int)->Res[Str,gguf.Err]{
 let n=self.i64()?
 if n<0{
-return err(gguf.Err.BadString(what))
+return err(gguf.Err.BadString(what,"its length {n} is negative"))
 }
-ok(n)
-}
-fn string(mut self,what:Str,max:Int)->Res[Str,gguf.Err]{
-let n=self.len(what)?
 if n>max{
-return err(gguf.Err.BadString(what))
+return err(gguf.Err.BadString(what,"it is {n} bytes long, over the {max} bytes allowed for it"))
 }
 if n>self.left(){
 return err(gguf.Err.NeedMore)
 }
 let s=match self.b.slice(self.pos,self.pos+n).text(){
 some(t)=>t
-none=>return err(gguf.Err.BadString(what))
+none=>return err(gguf.Err.BadString(what,"its {n} bytes are not UTF-8"))
 }
 self.pos+=n
 ok(s)
@@ -328,11 +325,15 @@ if depth>=4{
 return err(gguf.Err.TooDeep(key))
 }
 let et=self.u32()?
-let n=self.len(key)?
-self.elems+=if n>gguf.ELEMS_MAX{gguf.ELEMS_MAX+1}else{n}
-if self.elems>gguf.ELEMS_MAX{
-return err(gguf.Err.Count("array elements",self.elems))
+let n=self.i64()?
+if n<0{
+return err(gguf.Err.Count("array elements",n,gguf.ELEMS_MAX))
 }
+// the total so far and this array: a length near 2^63 is not added (the sum would wrap)
+if n>gguf.ELEMS_MAX or self.elems+n>gguf.ELEMS_MAX{
+return err(gguf.Err.Count("array elements",if n>gguf.ELEMS_MAX{n}else{self.elems+n},gguf.ELEMS_MAX))
+}
+self.elems+=n
 if et>12{
 return err(gguf.Err.BadValueType(key,et))
 }
@@ -375,10 +376,10 @@ return err(gguf.Err.Version(version))
 let ntensors=r.i64()?
 let nkv=r.i64()?
 if ntensors<0 or ntensors>gguf.COUNT_MAX{
-return err(gguf.Err.Count("tensors",ntensors))
+return err(gguf.Err.Count("tensors",ntensors,gguf.COUNT_MAX))
 }
 if nkv<0 or nkv>gguf.COUNT_MAX{
-return err(gguf.Err.Count("metadata pairs",nkv))
+return err(gguf.Err.Count("metadata pairs",nkv,gguf.COUNT_MAX))
 }
 var meta:List[(Str,gguf.Val)]=[]
 var keys:Set[Str]=Set.new()
@@ -446,7 +447,7 @@ tensors.push(gguf.Tensor{name:name,dims:dims,ggml:code,offset:off,nbytes:blocks*
 }
 let header_end=r.pos
 if header_end>gguf.HEADER_MAX{
-return err(gguf.Err.HeaderTooLarge(header_end))
+return err(gguf.Err.HeaderTooLarge(header_end,gguf.HEADER_MAX))
 }
 let data_start=gguf.align_up(header_end,alignment)
 // a file with no tensor bytes (a vocabulary, a list of keys) may end where the keys do, with no padding
@@ -525,7 +526,7 @@ match gguf.parse(head,m.len()){
 ok(h)=>return ok(gguf.Gguf{header:h,file:m})
 err(NeedMore)=>{
 if size>=gguf.HEADER_MAX{
-return err(gguf.Err.HeaderTooLarge(size))
+return err(gguf.Err.HeaderTooLarge(size,gguf.HEADER_MAX))
 }
 size=size*2
 }

@@ -60,7 +60,7 @@ fn the_cases_are_the_oracles_lines_on_the_interpreter() {
 #[test]
 fn the_laws_and_the_hand_made_cases_hold() {
     let dir = package("models-props");
-    let o = common::siq_in(&dir, &["test", "src/models_props.sq", "src/maps_check.sq", "--jobs", "4"]);
+    let o = common::siq_in(&dir, &["test", "src/models_props.sq", "src/maps_check.sq", "src/gguf_text.sq", "--jobs", "4"]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
     assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
     let _ = std::fs::remove_dir_all(&dir);
@@ -70,7 +70,7 @@ fn the_laws_and_the_hand_made_cases_hold() {
 #[test]
 fn the_tests_pass_as_native_programs_too() {
     let dir = package("models-native-tests");
-    let o = common::siq_in(&dir, &["test", "src/models_props.sq", "src/models_cases.sq", "src/maps_check.sq", "--native", "--jobs", "4"]);
+    let o = common::siq_in(&dir, &["test", "src/models_props.sq", "src/models_cases.sq", "src/maps_check.sq", "src/gguf_text.sq", "--native", "--jobs", "4"]);
     assert_eq!(o.status, 0, "{}\n{}", o.stdout, o.stderr);
     assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
     assert!(o.stderr.contains("ran natively"), "{}", o.stderr);
@@ -102,7 +102,7 @@ fn the_map_checks_run_as_a_native_program() {
     assert_eq!(o.status, 0, "{}", o.stderr);
     let ran = common::output_within(Command::new(&exe).current_dir(&dir)).unwrap();
     assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()));
-    assert_eq!(common::text(&ran.stdout).replace("\r\n", "\n").lines().count(), 10);
+    assert_eq!(common::text(&ran.stdout).replace("\r\n", "\n").lines().count(), 11);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -150,6 +150,66 @@ print("{m.u8(0).is_none()}")
         data[n - 4..].iter().map(|b| format!("{b:02x}")).collect::<String>()
     );
     assert_eq!(out.replace("\r\n", "\n"), want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file that another process cuts short while it is mapped (Linux): the map's next read of a page past the new end is a fault, which ends the program the way every wild access does (`error: invalid memory access`,
+/// status 101: not wrong data, not a hang), and `mmap.read_copy` of the same file survives it and reads the old bytes. The program (built for Linux, run on Linux, or in WSL `Ubuntu` where the host is Windows:
+/// the guard, the slot lock of the machine) tells on standard error when it has read the first page and waits for a line on standard input; the script cuts the file to nothing, then sends the line. Skipped
+/// where there is no Linux to run it.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_map_of_a_file_cut_by_another_process_aborts_cleanly_and_a_copy_does_not() {
+    let dir = common::scratch("models-cut");
+    let src = r#"use std.mmap
+use std.io
+fn main()!fs!env!io{
+let m=if arg(1)=="map"{mmap.map(arg(0)).unwrap()}else{mmap.read_copy(arg(0)).unwrap()}
+io.eprint("ready {m.u8(0).unwrap()} {m.is_os_map()}")
+let _go=io.read_line()
+print("after {m.u8(40000).unwrap_or(-1)} {m.len()}")
+}
+"#;
+    std::fs::write(dir.join("cut.sq"), src).unwrap();
+    let elf = dir.join("cut.elf");
+    let o = common::siq_in(&dir, &["build", "cut.sq", "--target", "linux", "-o", &elf.to_string_lossy()]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let script = |elf: &str, out: &str| {
+        format!(
+            "#!/bin/bash\n{guard}W=$(mktemp -d {base}/siq-cut.XXXXXX)\ncp {elf} $W/cut && chmod +x $W/cut\nfor mode in map copy; do\nhead -c 65536 /dev/zero | tr '\\0' 'x' > $W/data.bin\nrm -f $W/ctl; mkfifo $W/ctl\n$W/cut $W/data.bin $mode < $W/ctl > {out}/$mode.out 2> {out}/$mode.err &\npid=$!\nexec 3> $W/ctl\nn=0\nuntil grep -q ready {out}/$mode.err; do sleep 0.1; n=$((n+1)); if [ $n -gt 200 ]; then kill $pid; echo timeout > {out}/$mode.st; break; fi; done\ntruncate -s 0 $W/data.bin\necho go >&3\nexec 3>&-\nwait $pid; echo $? > {out}/$mode.st\ndone\nrm -rf $W\n",
+            guard = if cfg!(windows) { "test -d /root/.siq || { echo NOT-OUR-UBUNTU; exit 9; }\nexec 8>/root/linux-slot.lock\nflock -w 3000 8 || exit 8\n" } else { "" },
+            base = if cfg!(windows) { "/root" } else { "/tmp" },
+        )
+    };
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let run = if cfg!(windows) {
+        let wsl = |p: &Path| {
+            let s = p.to_string_lossy().replace('\\', "/");
+            format!("/mnt/{}{}", s[..1].to_ascii_lowercase(), &s[2..])
+        };
+        let probe = Command::new("wsl").args(["-d", "Ubuntu", "--", "test", "-d", "/root/.siq"]).output();
+        if !probe.is_ok_and(|o| o.status.success()) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        std::fs::write(dir.join("run.sh"), script(&wsl(&elf), &wsl(&out))).unwrap();
+        common::output_within(Command::new("wsl").args(["-d", "Ubuntu", "--", "bash", &wsl(&dir.join("run.sh"))]))
+    } else {
+        std::fs::write(dir.join("run.sh"), script(&elf.to_string_lossy(), &out.to_string_lossy())).unwrap();
+        common::output_within(Command::new("bash").arg(dir.join("run.sh")))
+    };
+    let ran = run.unwrap();
+    assert!(ran.status.success(), "{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+    let read = |name: &str| std::fs::read_to_string(out.join(name)).unwrap_or_default().replace("\r\n", "\n");
+    // The map: the fault is the documented clean abort.
+    assert_eq!(read("map.st").trim(), "101", "{}", read("map.err"));
+    assert!(read("map.err").contains("ready 120 true") && read("map.err").contains("error: invalid memory access"), "{}", read("map.err"));
+    assert!(!read("map.out").contains("after"), "{}", read("map.out"));
+    // The copy: the old bytes, a clean end.
+    assert_eq!(read("copy.st").trim(), "0", "{}", read("copy.err"));
+    assert!(read("copy.err").contains("ready 120 false") && !read("copy.err").contains("error"), "{}", read("copy.err"));
+    assert_eq!(read("copy.out").trim(), "after 120 65536");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

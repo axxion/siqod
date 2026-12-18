@@ -31,6 +31,7 @@ let m = mmap.map(path)?                // Res[Mapped, fs.Err] !fs; with m = mmap
 m.len()  m.u8(i)  m.u16_le(i)  m.u32_le(i)  m.i64_le(i)  m.f32_le(i)  m.f64_le(i)    // Opt: none out of range, never a trap
 m.bytes(lo, hi) -> Opt[Bytes] (a copy)   m.region(off, n) -> Opt[Region]   m.all()   m.close()
 mmap.from_bytes(b)                     // the same type over bytes in memory (no copy): parsers and tests take either
+mmap.read_copy(path)?                  // the file read whole: the same type, safe against a file that changes
 ```
 
 - `Region` is a part of a map with the same reads, relative to itself and checked against its own size: the tensors of a model are regions, never copies. Copies of a `Mapped` and its regions are the same map.
@@ -38,7 +39,7 @@ mmap.from_bytes(b)                     // the same type over bytes in memory (no
 - No destructor runs when the last copy goes: `close()` it (or `with`); an unclosed map lives until the program ends. After `close` every read is `none` (also for the copies, regions and a `Mapped` over bytes); close when no task is reading.
 - The interpreter and `fs.memory()` have no system file to map: the file is read into memory (at most `mmap.COPY_LIMIT`, 256 MiB, else `Other(path, "file too big ...")`); `is_os_map()` tells. Android, iOS and RISC-V Linux do the same for now. WebAssembly has no files: `map` answers `Other(path, "not supported here ...")`, kind `Unsupported`; the parsers over `Bytes` build there and for `x86_64-none`.
 - A Linux program that uses this module is a dynamic executable (it binds `open`, `mmap`); other programs stay static.
-- **A file that changes while mapped** is yours to prevent; the system promises nothing (what follows was measured, not promised). Windows: another handle's write shows in the map, the file cannot be truncated while mapped (`set_len` fails with `system error 1224`), a delete waits for the unmap. Linux: the write shows, and a read of a page beyond a truncated end ends the program with `error: invalid memory access` (SIGBUS, status 101). macOS (arm64): the write of another handle did not show in the private map and a page already touched did not fault. Replace a model by writing a new file and renaming it over (`fs.write_atomic`): a map keeps the old file.
+- **A file that changes while mapped** is yours to prevent (measured, not promised). Windows: another handle's write shows, a truncate is refused (`system error 1224`), a delete waits for the unmap. Linux: the write shows, and a read past the end of a file another process cut short is a fault (SIGBUS) that ends the program like any wild access: `error: invalid memory access`, status 101, never wrong data nor a hang. macOS (arm64): another handle's write did not show in the private map. **Map a trusted private model file; for a file others may change or cut (shared, downloaded, untrusted) use `mmap.read_copy(path)`**: the same reads over a copy (`is_os_map()` is false, the whole file in memory, no `COPY_LIMIT`). Replace a model by writing a new file and renaming it over (`fs.write_atomic`): a map keeps the old file.
 
 ## `std.safetensors`
 

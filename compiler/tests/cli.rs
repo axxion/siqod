@@ -1800,7 +1800,7 @@ fn build_makes_the_missing_directories_of_the_output() {
     assert_eq!(o.status, 1, "{}", o.stderr);
     assert!(o.stderr.contains("`blocker` is a file, not a directory"), "{}", o.stderr);
     assert!(dir.join("blocker").is_file());
-    // The output itself is a directory with something in it (an empty one is replaced, as before).
+    // The output itself is a directory with something in it.
     std::fs::create_dir_all(dir.join("adir")).unwrap();
     std::fs::write(dir.join("adir/keep"), "x").unwrap();
     let o = siq(&dir, &["build", "main.sq", "-o", "adir"]);
@@ -1809,6 +1809,107 @@ fn build_makes_the_missing_directories_of_the_output() {
     // A cross build too.
     let o = siq(&dir, &["build", "main.sq", "--target", "linux", "-o", "cross/p.elf"]);
     assert!(o.status == 0 && dir.join("cross/p.elf").is_file(), "{}", o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The output is written beside the old file and renamed over it: a directory there (empty too) is kept and named, the old file is replaced whole, and no temporary file stays.
+#[test]
+fn build_keeps_a_directory_and_replaces_a_file_whole() {
+    let dir = scratch("out-kinds");
+    write(&dir, "main.sq", "fn main() {\n    print(\"hi\")\n}\n");
+    let names = |d: &Path| {
+        let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| name_of(&e.unwrap().path())).collect();
+        v.sort();
+        v
+    };
+    std::fs::create_dir_all(dir.join("emptyd")).unwrap();
+    let o = siq(&dir, &["build", "main.sq", "-o", "emptyd"]);
+    assert_eq!(o.status, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("`emptyd`: it is a directory") && !o.stderr.contains("wrote"), "{}", o.stderr);
+    assert!(dir.join("emptyd").is_dir());
+    // An old file is replaced by the new bytes, and nothing else is left in the directory.
+    std::fs::write(dir.join("old.bin"), "OLD").unwrap();
+    let o = siq(&dir, &["build", "main.sq", "-o", "old.bin"]);
+    assert!(o.status == 0 && std::fs::metadata(dir.join("old.bin")).unwrap().len() > 1000, "{}", o.stderr);
+    assert_eq!(names(&dir), ["emptyd", "main.sq", "old.bin"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// On Windows a name that ends in a dot or a space is another file (`victim.exe.` is `victim.exe`), a device name is no file, and `C:x` is the current directory of the drive C: each is refused before anything is
+/// made, written or removed (the old files and their directories are as they were); a path past the limit is refused before a directory is made. The paths are all in the scratch directory.
+#[cfg(windows)]
+#[test]
+fn build_refuses_windows_names_that_name_another_file_and_touches_nothing() {
+    let dir = scratch("out-names");
+    write(&dir, "main.sq", "fn main() {\n    print(\"hi\")\n}\n");
+    std::fs::write(dir.join("victim.exe"), "SENTINEL").unwrap();
+    std::fs::write(dir.join("victim2.exe"), "SENTINEL").unwrap();
+    std::fs::create_dir_all(dir.join("dir1")).unwrap();
+    std::fs::write(dir.join("dir1/in.exe"), "SENTINEL").unwrap();
+    let snapshot = |d: &Path| {
+        let mut v: Vec<String> = vec![];
+        fn walk(d: &Path, v: &mut Vec<String>) {
+            for e in std::fs::read_dir(d).unwrap() {
+                let p = e.unwrap().path();
+                v.push(format!("{} {}", p.display(), std::fs::metadata(&p).map(|m| if m.is_dir() { 0 } else { m.len() }).unwrap_or(0)));
+                if p.is_dir() {
+                    walk(&p, v);
+                }
+            }
+        }
+        walk(d, &mut v);
+        v.sort();
+        v
+    };
+    let before = snapshot(&dir);
+    let drive = dir.to_string_lossy().chars().next().unwrap();
+    let long = format!("{}\\p.exe", "a".repeat(30) + &("\\".to_string() + &"b".repeat(30)).repeat(9));
+    let cases: Vec<(String, &str)> = vec![
+        ("victim.exe.".into(), "ends in a dot or a space"),
+        ("victim2.exe ".into(), "ends in a dot or a space"),
+        ("dir1.\\in.exe".into(), "ends in a dot or a space"),
+        ("new\\deep.\\p.exe".into(), "ends in a dot or a space"),
+        ("NUL".into(), "name of a Windows device"),
+        ("sub\\con.exe".into(), "name of a Windows device"),
+        ("made\\COM1".into(), "name of a Windows device"),
+        (format!("{drive}:x.exe"), "relative to the current directory of the drive"),
+        (format!("{drive}:"), "relative to the current directory of the drive"),
+        ("a<b.exe".into(), "character that Windows does not allow"),
+        (long, "too long"),
+    ];
+    for (out, why) in &cases {
+        let o = siq(&dir, &["build", "main.sq", "-o", out]);
+        assert_eq!(o.status, 1, "{out}: {}", o.stderr);
+        assert!(o.stderr.contains(why) && !o.stderr.contains("wrote"), "{out}: {}", o.stderr);
+        assert_eq!(snapshot(&dir), before, "{out} changed the scratch directory");
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("victim.exe")).unwrap(), "SENTINEL");
+    // The names that are fine still work: `..`, `.`, a rooted path on this drive (no `x:`), the verbatim form.
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let rooted = format!("\\{}", dir.to_string_lossy()[3..].replace('/', "\\"));
+    for out in ["sub\\..\\p1.exe", ".\\sub\\.\\p2.exe", &format!("{rooted}\\p3.exe")] {
+        let o = siq(&dir, &["build", "main.sq", "-o", out]);
+        assert!(o.status == 0, "{out}: {}", o.stderr);
+    }
+    assert!(dir.join("p1.exe").is_file() && dir.join("sub/p2.exe").is_file() && dir.join("p3.exe").is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Elsewhere a trailing dot is a name like any other, and a path past the limit of the system is refused before a directory is made.
+#[cfg(unix)]
+#[test]
+fn build_takes_a_trailing_dot_and_refuses_a_path_past_the_limit_on_unix() {
+    let dir = scratch("out-unix");
+    write(&dir, "main.sq", "fn main() {\n    print(\"hi\")\n}\n");
+    let o = siq(&dir, &["build", "main.sq", "-o", "p.exe."]);
+    assert!(o.status == 0 && dir.join("p.exe.").is_file(), "{}", o.stderr);
+    let long = format!("{}/p", vec!["d".repeat(200); 21].join("/"));
+    let o = siq(&dir, &["build", "main.sq", "-o", &long]);
+    assert_eq!(o.status, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("too long") && !dir.join("d".repeat(200)).exists(), "{}", o.stderr);
+    let o = siq(&dir, &["build", "main.sq", "-o", &format!("x/{}", "n".repeat(250))]);
+    assert_eq!(o.status, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("needs 10 of them") && !dir.join("x").exists(), "{}", o.stderr);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

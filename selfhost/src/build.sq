@@ -436,8 +436,11 @@ c.free()
 status
 }
 }
-/// Write `bytes` (values 0 to 255) to the file `path`.
+/// Write `bytes` (values 0 to 255) to the file `path`. A directory at `path` is never removed (`false`); the output of `siq build` goes through `write_output`.
 pub fn write_bytes(path:Str,bytes:List[Int])->Bool!unsafe!ffi!fs{
+if fs.exists(path)and not is_file_at(path){
+return false
+}
 // A new file: macOS keeps the code signature of a file it has run and kills the process when the
 // file is rewritten in place.
 let _gone=fs.remove(path)
@@ -522,34 +525,62 @@ return 1
 }
 /// Makes the missing parent directories of the output `path` (below its root, never more than the path names): "" when they are there, else why not.
 pub fn make_parents(path:Str)->Str!fs{
+make_parents_made(path).0
+}
+// `make_parents` and the directories this call made (the shallowest first): a build that then writes nothing takes them away again (`remove_made`).
+fn make_parents_made(path:Str)->(Str,List[Str])!fs{
 let root=root_len(path)
 let at=last_sep(path)
 if at<=0 or at<=root{
-return ""
+return("",[])
 }
 let dir=path.byte_slice(0,at)
 if dir.byte_len()<=root{
-return ""
+return("",[])
 }
 if fs.exists(dir){
 if is_file_at(dir){
-return "cannot write `{path}`: `{dir}` is a file, not a directory"
+return("cannot write `{path}`: `{dir}` is a file, not a directory",[])
 }
-return ""
+return("",[])
 }
 var i=root+1
 while i<=dir.byte_len(){
 if i==dir.byte_len()or is_sep(dir,i){
 let pre=dir.byte_slice(0,i)
 if pre.byte_len()>root and is_file_at(pre){
-return "cannot write `{path}`: `{pre}` is a file, not a directory"
+return("cannot write `{path}`: `{pre}` is a file, not a directory",[])
+}
+}
+i+=1
+}
+var made:List[Str]=[]
+i=root+1
+while i<=dir.byte_len(){
+if i==dir.byte_len()or is_sep(dir,i){
+let pre=dir.byte_slice(0,i)
+if pre.byte_len()>root and not fs.exists(pre){
+made.push(pre)
 }
 }
 i+=1
 }
 match fs.create_dir(dir){
-ok(_)=>""
-err(_)=>"cannot write `{path}`: cannot create the directory `{dir}` (permission denied or a read-only place)"
+ok(_)=>("",made)
+err(_)=>{
+remove_made(made)
+("cannot write `{path}`: cannot create the directory `{dir}` (permission denied or a read-only place)",[])
+}
+}
+}
+// Takes away the directories `make_parents_made` made, the deepest first, each only when it is a directory and empty (`fs.remove` refuses one that is not).
+fn remove_made(made:List[Str])!fs{
+var k=made.len()
+while k>0{
+k-=1
+if fs.exists(made[k])and not is_file_at(made[k]){
+let _gone=fs.remove(made[k])
+}
 }
 }
 test"roots of output paths"{
@@ -563,6 +594,93 @@ assert root_len("\\\\?\\C:\\x\\y")==7
 assert root_len("\\\\.\\C:")==6
 assert root_len("\\\\?\\UNC\\srv\\share\\d\\f")=="\\\\?\\UNC\\srv\\share".byte_len()
 }
+test"names Windows would read as another file are refused before anything is touched"{
+// A trailing dot or space: `victim.exe.` is `victim.exe` there (and was removed first).
+for p in["victim.exe.","victim2.exe ","dir1.\\in.exe","a/b./c.exe","out/p.exe."]{
+assert check_output(p,true).contains("ends in a dot or a space")
+}
+assert check_output("victim.exe.",false)==""
+assert check_output("..\\out.exe",true)==""
+assert check_output("./x/.\\p.exe",true)==""
+// Drive-relative forms: `C:x` and `C:` are the current directory of the drive.
+assert check_output("C:x.exe",true).contains("relative to the current directory of the drive C")
+assert check_output("c:",true).contains("relative to the current directory of the drive c")
+assert check_output("C:\\x\\p.exe",true)==""
+assert check_output("\\\\?\\C:\\x\\p.exe",true)==""
+assert check_output("\\\\srv\\share\\x\\p.exe",true)==""
+assert check_output("\\x\\p.exe",true)==""
+assert check_output("C:x.exe",false)==""
+// Devices, with or without an extension, in any name, in any case.
+for p in["NUL","nul.exe","dir\\con.exe","COM1","lpt9.txt","a/Aux.x/p.exe","CONOUT$"]{
+assert check_output(p,true).contains("name of a Windows device")
+}
+assert check_output("NUL",false)==""
+assert check_output("null.exe",true)==""
+assert check_output("com10.exe",true)==""
+assert check_output("\\\\.\\C:\\x.exe",true).contains("names devices")
+assert check_output("a:b/p.exe",true)!=""
+assert check_output("p<q.exe",true).contains("character that Windows does not allow")
+}
+test"the limits of a path and of a name"{
+var long=""
+for _i in 0..300{
+long="{long}a"
+}
+assert check_output("{long}.exe",true).contains("too long")
+assert check_output("{long}.exe",false).contains("too long")
+assert check_output("x/{long}/p.exe",false).contains("too long")
+var name=""
+for _i in 0..245{
+name="{name}b"
+}
+assert check_output(name,false)==""
+assert check_output("{name}c",false).contains("the file made beside the output needs")
+var deep=""
+for _i in 0..30{
+deep="{deep}abcdefgh/"
+}
+assert check_output("{deep}p.exe",true).contains("too long")
+assert check_output("{deep}p.exe",false)==""
+assert check_output("\\\\?\\C:\\{deep}p.exe",true)==""
+}
+test"an output is written beside the old file and renamed over it; a directory is kept"{
+with fs=fs.memory(){
+let _d=fs.create_dir("adir")
+assert write_output_on("adir",[1,2],false,false)=="cannot write `adir`: it is a directory"
+assert fs.exists("adir")
+assert write_output_on("out/deep/p.bin",[1,2,3],false,false)==""
+assert fs.read_bytes("out/deep/p.bin").unwrap().to_list()==[1,2,3]
+assert write_output_on("out/deep/p.bin",[9],false,false)==""
+assert fs.read_bytes("out/deep/p.bin").unwrap().to_list()==[9]
+assert fs.list_dir("out/deep").unwrap()==["p.bin"]
+assert write_output_on("victim.exe.",[1],false,true).contains("ends in a dot or a space")
+assert not fs.exists("victim.exe.")and not fs.exists("victim.exe")
+assert write_output_on("new/dir/NUL",[1],false,true)!=""
+assert not fs.exists("new")
+}
+}
+test"the directories a failed write made are taken away again, those that were there stay"{
+with fs=fs.memory(){
+let _d=fs.create_dir("keep")
+var long=""
+for _i in 0..256{
+long="{long}z"
+}
+let path="keep/a/b/{long}"
+let parents=make_parents_made(path)
+assert parents.0==""and parents.1==["keep/a","keep/a/b"]
+assert write_beside(path,[1],false)!=""
+remove_made(parents.1)
+assert fs.exists("keep")and not fs.exists("keep/a")
+assert fs.list_dir("keep").unwrap().is_empty()
+// A directory that is not empty stays.
+let more=make_parents_made("keep/c/d/f.bin")
+assert more.1==["keep/c","keep/c/d"]
+assert write_beside("keep/c/other.bin",[1],false)==""
+remove_made(more.1)
+assert fs.exists("keep/c")and not fs.exists("keep/c/d")
+}
+}
 test"the root of a path is not a parent to make"{
 // Existing directories at any depth and a root alone make nothing and are no error.
 assert make_parents("\\\\wsl.localhost\\Ubuntu\\init.elf")==""
@@ -570,6 +688,171 @@ assert make_parents("\\\\srv\\share\\init.elf")==""
 assert make_parents("/init.elf")==""
 assert make_parents("C:\\init.elf")==""
 assert make_parents("init.elf")==""
+}
+// What the temporary file beside an output adds to its last name (`.NAME.N.tmp`, N below 100).
+const TMP_EXTRA=10
+// The length of the text in UTF-16 units, which Windows counts.
+fn utf16_len(s:Str)->Int{
+var n=0
+for c in s.chars(){
+n+=if c.code>=65536{2}else{1}
+}
+n
+}
+// Whether the name is a Windows device (`NUL`, `con.txt`, `COM1`, `LPT9`, also with the superscripts 1 to 3): its base name up to the first dot, spaces at its end dropped, in capitals.
+fn is_device_name(seg:Str)->Bool{
+var base:List[Int]=[]
+for b in seg.to_bytes().to_list(){
+if b==46{
+break
+}
+base.push(if b>=97 and b<=122{b-32}else{b})
+}
+while base.len()>0 and base[base.len()-1]==32{
+let _gone=base.pop()
+}
+let name=Bytes.of(base)
+for d in["CON","PRN","AUX","NUL","CONIN$","CONOUT$"]{
+if name==d.to_bytes(){
+return true
+}
+}
+if base.len()==4 and(base[0..3]==[67,79,77]or base[0..3]==[76,80,84])and base[3]>=48 and base[3]<=57{
+return true
+}
+base.len()==5 and(base[0..3]==[67,79,77]or base[0..3]==[76,80,84])and base[3]==194 and(base[4]==185 or base[4]==178 or base[4]==179)
+}
+// Why one name of an output path (below its root) cannot be used, or "".
+fn check_name(path:Str,seg:Str,last:Bool,windows:Bool)->Str{
+if seg.byte_len()+(if last{TMP_EXTRA}else{0})>255{
+let beside=if last{", and the file made beside the output needs {TMP_EXTRA} of them"}else{""}
+return "cannot write `{path}`: the name `{seg}` is too long (a name has at most 255 bytes{beside})"
+}
+if not windows or seg=="."or seg==".."{
+return ""
+}
+for b in seg.to_bytes().to_list(){
+if b<32 or b==58 or b==60 or b==62 or b==34 or b==124 or b==63 or b==42{
+return "cannot write `{path}`: the name `{seg}` has a character that Windows does not allow in a name (a control character, or one of `< > : | ? *` or a double quote)"
+}
+}
+let end=seg.byte_at(seg.byte_len()-1)
+if end==46 or end==32{
+return "cannot write `{path}`: the name `{seg}` ends in a dot or a space, which Windows drops (it would write another file); name it without"
+}
+if is_device_name(seg){
+return "cannot write `{path}`: `{seg}` is the name of a Windows device, not of a file"
+}
+""
+}
+/// Why `path` cannot be the output of a build, or "": the platform's rules for names and length, judged from the text alone (nothing is looked at nor touched), so that a build refuses
+/// before it compiles. `windows` is the system the file is written on. Refused: a name that ends in a dot or a space (Windows drops them, so `-o p.exe.` was `p.exe`), a device name (`NUL`,
+/// `con.exe`), a character no Windows name has, a drive-relative path (`C:x`: the current directory of the drive C), the `\\.\` device namespace, a name or a whole path past the limit
+/// (the file made beside the output counts: it is written whole and renamed). Elsewhere only the limits apply.
+pub fn check_output(path:Str,windows:Bool)->Str{
+if path.is_empty(){
+return "cannot write an empty path"
+}
+let root=root_len(path)
+if windows{
+let n=path.byte_len()
+if n>=4 and is_sep(path,0)and is_sep(path,1)and path.byte_at(2)==46 and is_sep(path,3){
+return "cannot write `{path}`: `\\\\.\\` names devices, not files"
+}
+if root==2 and path.byte_at(1)==58 and not is_sep(path,2){
+let letter=path.byte_slice(0,1)
+return "cannot write `{path}`: a path that starts `{letter}:` without a separator is relative to the current directory of the drive {letter}, which is not a place this names; write `{letter}:\\...` or a path relative to the current directory"
+}
+}
+let verbatim=windows and path.starts_with("\\\\?\\")
+let limit=if windows and not verbatim{259}else if windows{32767}else{4095}
+if utf16_len(path)+TMP_EXTRA>limit{
+return "cannot write `{path}`: the path is too long (at most {limit-TMP_EXTRA} characters here, the file made beside it included)"
+}
+let at=last_sep(path)
+if windows and not verbatim and at>root and utf16_len(path.byte_slice(0,at))>247{
+return "cannot write `{path}`: the directory is too long (a directory path has at most 247 characters on Windows)"
+}
+var i=root
+while i<path.byte_len(){
+if is_sep(path,i){
+i+=1
+}else{
+let end=component_end(path,i)
+let why=check_name(path,path.byte_slice(i,end),end>=path.byte_len(),windows)
+if why!=""{
+return why
+}
+i=end
+}
+}
+""
+}
+// A name beside `path` that is not used, made and written whole, made executable when `exec`, and renamed over `path`: the file that is there is replaced in one step, and it stays whole
+// when anything fails on the way. A new file in either case, as macOS needs (it keeps the code signature of a file it has run and kills the process when the file is rewritten in place).
+// "" when it went well, else why not.
+fn write_beside(path:Str,bytes:List[Int],exec:Bool)->Str!unsafe!ffi!fs!env{
+let cut=last_sep(path)
+let dir=if cut<0{""}else{path.byte_slice(0,cut+1)}
+let base=path.byte_slice(dir.byte_len(),path.byte_len())
+let failed="cannot write `{path}`: permission denied or a read-only place"
+let data=Bytes.of(bytes)
+var tries=0
+while tries<100{
+let tmp="{dir}.{base}.{tries}.tmp"
+tries+=1
+let o=fs.OpenOptions{read:false,write:true,append:false,create:false,truncate:false,create_new:true,private:false}
+match fs.open_with(tmp,o){
+ok(f)=>{
+var good=true
+if data.len()>0{
+good=f.write_at(0,data).is_ok()
+}
+good=f.close().is_ok()and good
+if good and exec{
+good=make_executable(tmp)
+}
+if good{
+good=fs.rename(tmp,path).is_ok()
+}
+if not good{
+let _gone=fs.remove(tmp)
+return failed
+}
+return ""
+}
+err(e)=>{
+if e.kind()!=fs.Kind.Exists{
+return failed
+}
+}
+}
+}
+"cannot write `{path}`: no unused temporary name beside it after 100 tries"
+}
+/// Writes the output of a build: `path` is judged (`check_output`) before anything is touched, a directory there is kept (`it is a directory`), the missing directories it names are made,
+/// and the bytes go to a file beside it that is renamed over it, so that the file that was there is replaced whole or stays; when nothing was written the directories this call made are
+/// taken away again (each only if empty). "" when written, else the message.
+pub fn write_output(path:Str,bytes:List[Int],exec:Bool)->Str!unsafe!ffi!fs!env{
+write_output_on(path,bytes,exec,host_windows())
+}
+fn write_output_on(path:Str,bytes:List[Int],exec:Bool,windows:Bool)->Str!unsafe!ffi!fs!env{
+let why=check_output(path,windows)
+if why!=""{
+return why
+}
+if fs.exists(path)and not is_file_at(path){
+return "cannot write `{path}`: it is a directory"
+}
+let parents=make_parents_made(path)
+if parents.0!=""{
+return parents.0
+}
+let wrote=write_beside(path,bytes,exec)
+if wrote!=""{
+remove_made(parents.1)
+}
+wrote
 }
 /// The message for an output `path` that could not be written, with the cause where it is known.
 pub fn write_failure(path:Str)->Str!fs{
@@ -581,6 +864,20 @@ if fs.exists(path)and not is_file_at(path){
 return "cannot write `{path}`: it is a directory"
 }
 "cannot write `{path}`: permission denied or a read-only place"
+}
+// Whether the system this program was built for is Windows (known when the compiler is built: the interpreter does not tell).
+fn host_windows()->Bool{
+if Int.os_windows(){
+return true
+}
+false
+}
+// The build stops at once, before it compiles, when `check_output` refuses the output.
+fn refuse_output(out:Str)!unsafe!ffi!io{
+let why=check_output(out,host_windows())
+if why!=""{
+fail(why)
+}
 }
 /// The executable for the program that starts at `path` (a file, possibly of a package), for `target`
 /// (`codegen.TARGET_LINUX`, `TARGET_WINDOWS`, `TARGET_MACOS`, `TARGET_FREESTANDING`, a static ELF image, or
@@ -880,6 +1177,7 @@ dir="{dir}{cut[k]}/"
 }
 let file=if kind==ANDROID_APK{"{app}.apk"}else if kind==ANDROID_LIB{"lib{app}.so"}else{app}
 let out=if given.is_empty(){"{dir}{file}"}else{given}
+refuse_output(out)
 let built=if kind==ANDROID_APK{
 let targets=if target==TARGET_ANDROID{[codegen.TARGET_ANDROID_ARM64,codegen.TARGET_ANDROID_X64]}else{[target]}
 android_apk(main_path,stddir,targets,leaks,debug,passes,app)
@@ -892,15 +1190,11 @@ if b.1!=""{
 io.eprint(b.1.trim())
 }
 let mode=kind==ANDROID_EXE
-let made=make_parents(out)
-if made!=""{
-fail(made)
+let why=write_output(out,b.0,mode)
+if why!=""{
+fail(why)
 }
-if write_bytes(out,b.0)and(not mode or make_executable(out)){
 io.eprint("wrote {out} ({b.0.len()} bytes)")
-}else{
-fail(write_failure(out))
-}
 }
 err(errs)=>{
 for e in errs{
@@ -931,6 +1225,7 @@ dir="{dir}{cut[k]}/"
 }
 }
 let out=if not given.is_empty(){given}else if exe{"{dir}{app}"}else{"{dir}{app}.app"}
+refuse_output(out)
 let id=if sign.0.is_empty(){ios.bundle_id(app)}else{sign.0}
 let info=ios.info_plist(app,id,sim)
 var profile:List[Int]=[]
@@ -959,12 +1254,9 @@ if b.1!=""{
 io.eprint(b.1.trim())
 }
 if exe{
-let made=make_parents(out)
-if made!=""{
-fail(made)
-}
-if not(write_bytes(out,b.0)and make_executable(out)){
-fail(write_failure(out))
+let why=write_output(out,b.0,true)
+if why!=""{
+fail(why)
 }
 }else{
 let _made=fs.create_dir(out)
@@ -1227,6 +1519,7 @@ let stem=if path.ends_with(".sq"){path.byte_slice(0,path.byte_len()-3)}else{path
 out=in_file_name(stem,lib_prefix(target,shared))+extension(target,shared)
 }
 }
+refuse_output(out)
 // On Windows the debug information is a program database next to the executable.
 let pdb_path=with_extension(out,"pdb")
 let pdb_file=pdb_path.replace("\\","/").split("/")
@@ -1245,15 +1538,11 @@ ok(moved)=>bytes=moved
 err(e)=>fail(e)
 }
 }
-let made=make_parents(out)
-if made!=""{
-fail(made)
+let why=write_output(out,bytes,true)
+if why!=""{
+fail(why)
 }
-if write_bytes(out,bytes)and make_executable(out){
 io.eprint("wrote {out} ({bytes.len()} bytes)")
-}else{
-fail(write_failure(out))
-}
 if timed{
 ts.0.lap(timing.OTHER)
 io.eprint(timing.table(ts.1).trim())
@@ -1262,11 +1551,11 @@ if web{
 web_files(out,std_dir(std_given))
 }
 if target==codegen.TARGET_WINDOWS and debug{
-if write_bytes(pdb_path,built.2){
-io.eprint("wrote {pdb_path} ({built.2.len()} bytes)")
-}else{
-fail("cannot write `{pdb_path}`")
+let why=write_output(pdb_path,built.2,false)
+if why!=""{
+fail(why)
 }
+io.eprint("wrote {pdb_path} ({built.2.len()} bytes)")
 }
 }
 err(errs)=>{
