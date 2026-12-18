@@ -10,6 +10,12 @@
 //! - `the_pinned_seed_builds_the_tree`: the same seed builds `selfhost/` (stage 1), so a seed that the sources outgrew is noticed.
 //! - `the_compiler_under_test_builds_the_same_bytes_every_time`: the compiler under test builds the programs twice, in
 //!   directories of different names: nothing may depend on the place, the time or the order of a hash table.
+//! - `the_build_does_not_depend_on_the_directory_the_clock_or_the_environment`: the same, the second time in a deep directory
+//!   of a long name, with an old source file, another time zone, user, locale, `PATH` order, home and temporary directory
+//!   and thread count, more than two seconds later (6.3, "Trust in the compiler").
+//! - `the_chain_manifest_agrees_with_the_pins_and_the_history`: `bootstrap/chain.sha256` (what `bootstrap/verify-chain.ps1`
+//!   rebuilds from the frozen Rust compiler) names every pinned seed with its hash, in the order of the history, with its
+//!   bridge patches in place, and `docs/seed-release.md` lists the hashes of the newest release.
 //!
 //! The seed is `SIQ_SEED`, or the one the bootstrap script downloaded into `selfhost/target/bootstrap`, when either is
 //! the pinned executable of this host; without it the first test says so and passes.
@@ -79,12 +85,38 @@ fn files_under(dir: &Path, skip: &str) -> Vec<(String, Vec<u8>)> {
 /// `PROGRAM` built for `label` by `compiler`, in a directory of its own: the size and SHA-256 of everything written, or
 /// `refused CODE` when the compiler refuses the program for that target.
 fn build(compiler: &Path, program: &str, label: &str, flags: &[&str]) -> String {
-    let dir = scratch(&format!("repro-{program}"));
+    build_in(compiler, program, label, flags, false)
+}
+
+/// `build`, and with `hostile` in the worst place the host can offer: a deep directory of a long name, another working
+/// directory than the program's, an old modification time on the source, other time zone, user name, locale, `PATH` order and
+/// temporary and home directories, a thread count of its own.
+fn build_in(compiler: &Path, program: &str, label: &str, flags: &[&str], hostile: bool) -> String {
+    let base = scratch(&format!("repro-{program}"));
+    let dir = if hostile { base.join("a-deep").join("directory-of-a-much-longer-name-than-the-other-has").join("x") } else { base.clone() };
+    std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(root().join("compiler/tests/repro").join(format!("{program}.sq")), dir.join("p.sq")).unwrap();
     let mut cmd = Command::new(compiler);
+    // The debug information (`-g`) names the source as it was given on the command line, so a build with `-g` is the same everywhere only for a
+    // relative name; without `-g` the place of the source is in no byte, and the worst case gives it as an absolute path.
+    let debug_info = args_of(label, flags).iter().any(|a| a == "-g");
+    let source = if hostile && !debug_info { dir.join("p.sq") } else { PathBuf::from("p.sq") };
+    if hostile {
+        let other = base.join("other-home");
+        std::fs::create_dir_all(&other).unwrap();
+        // 2001-09-09, long before the compiler was written
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options().write(true).open(dir.join("p.sq")).unwrap().set_modified(old).unwrap();
+        let mut path: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+        path.reverse();
+        cmd.env("TZ", "Pacific/Kiritimati").env("LANG", "tr_TR.UTF-8").env("LC_ALL", "tr_TR.UTF-8").env("SOURCE_DATE_EPOCH", "1");
+        cmd.env("USER", "someone-else").env("USERNAME", "someone-else").env("LOGNAME", "someone-else").env("COMPUTERNAME", "ANOTHER").env("HOSTNAME", "another");
+        cmd.env("TMPDIR", &other).env("TEMP", &other).env("TMP", &other).env("HOME", &other).env("USERPROFILE", &other).env("SIQ_THREADS", "3");
+        cmd.env("PATH", std::env::join_paths(path).unwrap());
+    }
     // An APK is signed by the debug key of the user (made from random numbers on each machine and kept in `~/.siq`):
     // the key of the tests makes the bytes the same everywhere.
-    cmd.current_dir(&dir).env("SIQ_ANDROID_KEY", root().join("compiler/tests/android/debug-key")).arg("build").arg("p.sq").args(args_of(label, flags)).arg("-o").arg("out");
+    cmd.current_dir(&dir).env("SIQ_ANDROID_KEY", root().join("compiler/tests/android/debug-key")).arg("build").arg(source).args(args_of(label, flags)).arg("-o").arg("out");
     let o = run_limited(cmd, 300);
     let result = if o.status == 0 {
         let files = files_under(&dir, "p.sq");
@@ -102,13 +134,17 @@ fn build(compiler: &Path, program: &str, label: &str, flags: &[&str]) -> String 
         let code = o.stderr.lines().find_map(|l| l.strip_prefix("error[").and_then(|r| r.split(']').next())).unwrap_or("failed");
         format!("refused {code}")
     };
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&base);
     result
 }
 
 fn build_all(compiler: &Path, programs: &[&str]) -> BTreeMap<String, String> {
+    build_all_in(compiler, programs, false)
+}
+
+fn build_all_in(compiler: &Path, programs: &[&str], hostile: bool) -> BTreeMap<String, String> {
     let jobs: Vec<(&str, &str, &[&str])> = programs.iter().flat_map(|p| BUILDS.iter().map(move |(l, f)| (*p, *l, *f))).collect();
-    let results = parallel(&jobs, |(p, l, f)| build(compiler, p, l, f));
+    let results = parallel(&jobs, |(p, l, f)| build_in(compiler, p, l, f, hostile));
     jobs.iter().zip(results).map(|((p, l, _), r)| (format!("{p} {l}"), r)).collect()
 }
 
@@ -245,4 +281,80 @@ fn the_compiler_under_test_builds_the_same_bytes_every_time() {
     let diffs: Vec<String> = a.iter().filter(|(k, v)| b.get(*k) != Some(v)).map(|(k, v)| format!("{k}: {v} then {}", b[k])).collect();
     assert!(diffs.is_empty(), "the same program built twice gave different bytes:\n{}", diffs.join("\n"));
     assert!(a.values().filter(|v| !v.starts_with("refused")).count() > 30, "{a:?}");
+}
+
+/// The bytes depend on the source and the compiler and on nothing else the host has (6.3 on "Trust in the compiler"): the
+/// programs are built for every target in a quiet place, and again, more than two seconds later (the resolution of a time in
+/// a zip), in the place `build_in` makes for the worst case. Nothing in an executable, an image, a bundle or the debug information
+/// of `-g` may say where, when, by whom or under which locale it was made. (The one thing a build does take from its user is
+/// the signing key of an APK, which `SIQ_ANDROID_KEY` fixes here: `docs/verification.md`, "Reproducible builds".)
+#[test]
+fn the_build_does_not_depend_on_the_directory_the_clock_or_the_environment() {
+    let compiler = siq();
+    let programs = ["hello", "shapes", "tasks"];
+    let quiet = build_all_in(&compiler, &programs, false);
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    let worst = build_all_in(&compiler, &programs, true);
+    let diffs: Vec<String> = quiet.iter().filter(|(k, v)| worst.get(*k) != Some(v)).map(|(k, v)| format!("{k}: {v} in a quiet place, {} in the worst", worst[k])).collect();
+    assert!(diffs.is_empty(), "a build depends on its place, its time or its environment:\n{}", diffs.join("\n"));
+    assert!(quiet.values().filter(|v| !v.starts_with("refused")).count() > 30, "{quiet:?}");
+}
+
+/// The manifest of the trust chain is read by the scripts and by people: it must say what `seeds.sha256` says and be in the order of
+/// the history, or the scripts' first divergence would be a mistake of the files. (The rebuild itself is `bootstrap/verify-chain`, which
+/// takes tens of minutes and needs the history and cargo; `docs/verification.md`, "The trust chain".)
+#[test]
+fn the_chain_manifest_agrees_with_the_pins_and_the_history() {
+    let read = |name: &str| std::fs::read_to_string(root().join(name)).unwrap().replace("\r\n", "\n");
+    let assets = ["siq-windows-x64.exe", "siq-linux-x64", "siq-linux-arm64", "siq-macos-arm64"];
+    // (commit, asset, hash, tag, from, patch)
+    let rows: Vec<Vec<String>> = read("bootstrap/chain.sha256").lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).map(|l| l.split_whitespace().map(String::from).collect()).collect();
+    assert!(rows.iter().all(|r| r.len() >= 4 && r[0].len() == 40 && r[2].len() == 64), "a line of chain.sha256 is not `COMMIT ASSET SHA-256 TAG [FROM [PATCH]]`");
+    let mut commits: Vec<&str> = vec![];
+    for r in &rows {
+        if commits.last() != Some(&r[0].as_str()) {
+            assert!(!commits.contains(&r[0].as_str()), "{} is split in chain.sha256", r[0]);
+            commits.push(&r[0]);
+        }
+    }
+    for c in &commits {
+        let of: Vec<&Vec<String>> = rows.iter().filter(|r| r[0] == *c).collect();
+        let names: Vec<&str> = of.iter().map(|r| r[1].as_str()).collect();
+        assert_eq!(names, assets, "link {c}: the four assets, in this order");
+        assert!(of.iter().all(|r| r[3..] == of[0][3..]), "link {c}: the tag, builder and patch must be the same on its four lines");
+        let from = of[0].get(4).map_or("prev", |s| s.as_str());
+        assert!(from == "rust" || from == "prev", "link {c}: the builder is `rust` or `prev`");
+        if let Some(p) = of[0].get(5).filter(|p| *p != "-") {
+            assert!(root().join("bootstrap/bridge").join(p).is_file(), "link {c}: the bridge patch bootstrap/bridge/{p} is missing");
+        }
+    }
+    assert_eq!(rows.iter().find(|r| r[0] == commits[0]).map(|r| r[4..].first().map_or("rust", |s| s.as_str())), Some("rust"), "link 0 is built by the Rust compiler");
+    // The pins: every line of seeds.sha256 is a line of the chain with the same hash (the commit of the tag is looked up where git has the tag).
+    for l in read("bootstrap/seeds.sha256").lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        let r = rows.iter().find(|r| r[1] == f[1] && r[2] == f[0]).unwrap_or_else(|| panic!("{} {} ({}) is pinned in seeds.sha256 and is not a link of chain.sha256", f[1], f[0], f[2]));
+        assert_eq!(r[3], f[2], "{}: the tag in chain.sha256 and in seeds.sha256", f[1]);
+        if let Ok(o) = Command::new("git").current_dir(root()).args(["rev-parse", "--verify", "--quiet", &format!("{}^{{commit}}", f[2])]).output() {
+            if o.status.success() {
+                assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), r[0], "the tag {} names another commit than chain.sha256 does", f[2]);
+            }
+        }
+    }
+    // The order of the history: each link is a descendant of the one before (where git has the commits).
+    for w in commits.windows(2) {
+        let o = Command::new("git").current_dir(root()).args(["merge-base", "--is-ancestor", w[0], w[1]]).output();
+        if let Ok(o) = o {
+            if o.status.code() == Some(1) {
+                panic!("{} is not an ancestor of {}: chain.sha256 is out of the order of the history", w[0], w[1]);
+            }
+        }
+    }
+    // The document lists the hashes of the newest pinned release.
+    let pins = read("bootstrap/seeds.sha256");
+    let newest = pins.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_whitespace().nth(2)).last().unwrap().to_string();
+    let doc = read("docs/seed-release.md");
+    for l in pins.lines().filter(|l| !l.starts_with('#') && l.split_whitespace().nth(2) == Some(&newest)) {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        assert!(doc.contains(f[0]), "docs/seed-release.md does not list {} of {newest} ({})", f[1], f[0]);
+    }
 }

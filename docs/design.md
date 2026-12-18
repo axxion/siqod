@@ -31,7 +31,7 @@ Markers: **[open]** not yet decided, **[measure]** to be validated by benchmarks
 
 Target: 70–85% of C at first release, 90–100% as the optimizer matures. **[measure]**
 
-**Bootstrap.** The compiler was first written in Rust, then rewritten in Siqod once the language could carry it. The compiler in Siqod (`selfhost/`) is the compiler of record and builds itself; new features go into it alone. The Rust compiler is frozen in `bootstrap/rust/`: no longer developed, it stays only as a from-scratch seed and for a final verification. Day to day the bootstrap starts from a published seed executable of the Siqod compiler, pinned by its SHA-256 in `bootstrap/seeds.sha256`.
+**Bootstrap.** The compiler was first written in Rust, then rewritten in Siqod once the language could carry it. The compiler in Siqod (`selfhost/`) is the compiler of record and builds itself; new features go into it alone. The Rust compiler is frozen in `bootstrap/rust/`: no longer developed, it stays only as a from-scratch seed and for a final verification. Day to day the bootstrap starts from a published seed executable of the Siqod compiler, pinned by its SHA-256 in `bootstrap/seeds.sha256`. The seeds are tied back to source by a chain that `bootstrap/verify-chain.ps1` (`.sh`) rebuilds from the frozen Rust compiler and compares with `bootstrap/chain.sha256`; what that proves and what it does not is in `docs/verification.md` ("The trust chain"), and the release check list is `docs/seed-release.md`.
 
 ---
 
