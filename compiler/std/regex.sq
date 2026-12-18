@@ -1,8 +1,9 @@
 // Regular expressions matched without backtracking (a Pike VM: time linear in the text for a
-// given pattern). Syntax: literals, `.`, classes `[a-z_]` `[^0-9]`, `\d \w \s \D \W \S`, anchors
-// `^ $` (text start and end), `\b \B`, groups `(...)` and `(?:...)`, `|`, and the quantifiers
-// `* + ? {n} {n,} {n,m} {,m}`, lazy with a `?` after them. The first match wins as in Perl. In a
-// Siqod string the brace of a count is written `\{` (`"a\{2,3}"`): `"a{2}"` would interpolate `2`.
+// given pattern). Syntax: literals, `.`, classes `[a-z_]` `[^0-9]` `[[:alpha:]]` (POSIX names: alpha digit alnum upper lower space blank punct word xdigit cntrl graph print ascii),
+// `\d \w \s \D \W \S`, anchors `^ $` (text start and end), `\b \B`, groups `(...)` and `(?:...)`, `|`, and the quantifiers
+// `* + ? {n} {n,} {n,m} {,m}`, lazy with a `?` after them; a quantifier right after a quantifier (`a*+`, `a**`, `a{2}{2}`) is an error. The first match wins as in Perl.
+// `\w \d \s \b` and the POSIX classes are ASCII. A loop whose body can match the empty text ends at the first iteration that did: the group then holds that empty iteration,
+// as in Perl and Python. In a Siqod string the brace of a count is written `\{` (`"a\{2,3}"`): `"a{2}"` would interpolate `2`.
 /// A compiled pattern.
 pub struct Regex{
 priv ops:List[regex.Op]
@@ -121,6 +122,12 @@ code.push(11)
 code.push(0)
 code.push(0)
 }
+Skip(x,y)=>{
+simple=false
+code.push(12)
+code.push(x)
+code.push(y)
+}
 }
 }
 var ascii:List[Bool]=[]
@@ -172,6 +179,7 @@ Begin=>(8,0,0,0)
 Finish=>(9,0,0,0)
 Boundary(want)=>(10,if want{1}else{0},0,0)
 Done=>(11,0,0,0)
+Skip(x,y)=>(12,x,y,0)
 }
 p.push(k)
 p.push(x)
@@ -259,6 +267,10 @@ todo.push(pc+1)
 todo.push(top)
 }
 Jump(x)=>todo.push(x)
+Skip(_,y)=>{
+todo.push(y)
+todo.push(pc+1)
+}
 Save(_)=>todo.push(pc+1)
 _=>return[]
 }
@@ -610,6 +622,13 @@ todo.push((pc+1,caps,entered.filter(|t|t!=top)))
 todo.push((top,caps,entered))
 }
 }
+Skip(head,end)=>{
+if entered.contains(head){
+todo.push((end,caps,entered.filter(|t|t!=head)))
+}else{
+todo.push((pc+1,caps,entered))
+}
+}
 Save(k)=>{
 var c2=caps
 c2[k]=pos
@@ -660,6 +679,8 @@ Begin
 Finish
 Boundary(Bool)
 Done
+/// The end of an optional copy of a body that can be empty, in a counted loop (`(a|){,3}`): when the copy matched the empty text (the loop at the given head is still entered), the loop is over and goes to the given op, as in Perl and Python; else the next copy.
+Skip(Int,Int)
 }
 enum Node{
 Lit(Int)
@@ -703,6 +724,35 @@ const MAX_OPS:Int=100000
 // The nesting of the tree of a pattern: 200 groups inside one another, or 600 quantifiers on one atom, are far beyond a pattern anyone writes, and the recursion stays within the stack of every target.
 const MAX_HEIGHT:Int=600
 const MAX_GROUPS:Int=200
+// Whether the node can match the empty text.
+fn nullable(node:regex.Node)->Bool{
+match node{
+Lit(_)=>false
+Dot=>false
+Cls(_)=>false
+Seq(items)=>{
+for x in items{
+if not regex.nullable(x){
+return false
+}
+}
+true
+}
+Alt(items)=>{
+for x in items{
+if regex.nullable(x){
+return true
+}
+}
+false
+}
+Rep(x,least,_,_)=>least==0 or regex.nullable(x[0])
+Group(x,_)=>regex.nullable(x[0])
+AtStart=>true
+AtEnd=>true
+AtWord(_)=>true
+}
+}
 fn emit(node:regex.Node,mut ops:List[regex.Op])->Res[(),Str]{
 if ops.len()>regex.MAX_OPS{
 return err("the pattern is too large")
@@ -742,14 +792,27 @@ regex.emit(x[0],mut ops)?
 ops.push(regex.Op.Back(top))
 ops[top]=regex.Op.Loop(top+1,ops.len(),greedy)
 }else{
+// A body that can be empty: a copy that matched the empty text is the last one (the rule of `Back`), so each copy but the last ends with a `Skip` and begins with a `Loop` head, which marks it as entered.
+let guarded=most-least>1 and regex.nullable(x[0])
 var splits:List[Int]=[]
-for _k in least..most{
+var skips:List[Int]=[]
+for k in least..most{
 splits.push(ops.len())
 ops.push(regex.Op.Split(0,0))
 regex.emit(x[0],mut ops)?
+if guarded and k+1<most{
+skips.push(ops.len())
+ops.push(regex.Op.Skip(0,0))
 }
-for at in splits{
+}
+for j in 0..splits.len(){
+let at=splits[j]
+if guarded and j<skips.len(){
+ops[at]=regex.Op.Loop(at+1,ops.len(),greedy)
+ops[skips[j]]=regex.Op.Skip(at,ops.len())
+}else{
 ops[at]=if greedy{regex.Op.Split(at+1,ops.len())}else{regex.Op.Split(ops.len(),at+1)}
+}
 }
 }
 }
@@ -807,8 +870,7 @@ self.h=h
 ok(regex.Node.Seq(items))
 }
 fn repeat(mut self)->Res[regex.Node,Str]{
-var node=self.atom()?
-loop{
+let node=self.atom()?
 let c=self.peek()
 var least=0
 var most=-1
@@ -839,12 +901,24 @@ if self.peek()==63{
 greedy=false
 self.pos+=1
 }
-node=regex.Node.Rep([node],least,most,greedy)
+// A quantifier after a quantifier (`a*+` possessive in Perl, `a**`, `a{2}{3}`) is refused: group the first one, `(?:a*)+`.
+let d=self.peek()
+if d==42 or d==43 or d==63{
+return err(self.fail("a quantifier after a quantifier (possessive `a*+` and stacked `a**` are not supported: write `(?:a*)+`)"))
+}
+if d==123{
+let at=self.pos
+let again=self.counts()
+self.pos=at
+if again.is_some(){
+return err(self.fail("a quantifier after a quantifier (write `(?:a\{2})\{3}`)"))
+}
+}
 self.h+=1
 if self.h>regex.MAX_HEIGHT{
 return err(self.fail("the pattern is nested too deeply"))
 }
-}
+ok(regex.Node.Rep([node],least,most,greedy))
 }
 // `{n}`, `{n,}`, `{n,m}` or `{,m}` at the position; `none` (nothing read) when it is not one.
 fn counts(mut self)->Opt[(Int,Int)]{
@@ -869,8 +943,11 @@ some((a,b))
 }
 fn number(mut self)->Int{
 var n=-1
-while self.peek()>=48 and self.peek()<=57 and n<100000{
+while self.peek()>=48 and self.peek()<=57{
+// Digits past 100,000 are read and ignored: the count is then too large and `repeat` refuses it.
+if n<100000{
 n=(if n<0{0}else{n})*10+self.peek()-48
+}
 self.pos+=1
 }
 n
@@ -1004,6 +1081,28 @@ if c==93 and not first{
 break
 }
 first=false
+if c==91 and self.peek()==58{
+// `[:alpha:]`: a named class, only in the full form (`[:a]` is a class of the characters `:` and `a`).
+var j=self.pos+1
+while j<self.s.len()and((self.s[j]>=97 and self.s[j]<=122)or self.s[j]==94){
+j+=1
+}
+if j+1<self.s.len()and self.s[j]==58 and self.s[j+1]==93 and j>self.pos+1{
+var name=""
+for k in self.pos+1..j{
+name=name+Char.from_code(self.s[k]).to_str()
+}
+let found=regex.posix(name)
+if found.is_empty(){
+return err(self.fail("unknown POSIX class `[:{name}:]` (alpha, digit, alnum, upper, lower, space, blank, punct, word, xdigit, cntrl, graph, print, ascii; negation `[:^x:]` is not supported)"))
+}
+for r in found{
+ranges.push(r)
+}
+self.pos=j+2
+continue
+}
+}
 var lo=c
 if c==92{
 let e=self.peek()
@@ -1040,6 +1139,52 @@ self.classes.push((negated,ranges))
 ok(regex.Node.Cls(self.classes.len()-1))
 }
 }
+// The ranges (ASCII) of a POSIX class name, empty for a name that is none.
+fn posix(name:Str)->List[(Int,Int)]{
+if name=="alpha"{
+return[(65,90),(97,122)]
+}
+if name=="digit"{
+return[(48,57)]
+}
+if name=="alnum"{
+return[(48,57),(65,90),(97,122)]
+}
+if name=="upper"{
+return[(65,90)]
+}
+if name=="lower"{
+return[(97,122)]
+}
+if name=="space"{
+return[(9,13),(32,32)]
+}
+if name=="blank"{
+return[(9,9),(32,32)]
+}
+if name=="punct"{
+return[(33,47),(58,64),(91,96),(123,126)]
+}
+if name=="word"{
+return[(48,57),(65,90),(95,95),(97,122)]
+}
+if name=="xdigit"{
+return[(48,57),(65,70),(97,102)]
+}
+if name=="cntrl"{
+return[(0,31),(127,127)]
+}
+if name=="graph"{
+return[(33,126)]
+}
+if name=="print"{
+return[(32,126)]
+}
+if name=="ascii"{
+return[(0,127)]
+}
+[]
+}
 // The ranges of `\d`, `\w`, `\s` (and of their upper-case negations); empty for other letters.
 fn ranges_of(e:Int)->List[(Int,Int)]{
 if e==100 or e==68{
@@ -1064,4 +1209,26 @@ assert r.counts()==none and r.pos==0
 }
 test"the groups of a pattern"{
 assert regex.compile("(a)(?:b)(c)").unwrap().groups==3
+}
+test"a quantifier after a quantifier is refused"{
+assert regex.compile("a*+").is_err()
+assert regex.compile("a**").is_err()
+assert regex.compile("a\{2}\{3}").is_err()
+assert regex.compile("a*?").is_ok()
+assert regex.compile("a\{x}").is_ok()
+}
+test"a count with too many digits is refused"{
+assert regex.compile("a\{99999999999}").is_err()
+assert regex.compile("a\{1000000}").is_err()
+assert regex.compile("a\{1000}").is_ok()
+}
+test"POSIX classes"{
+let re=regex.compile("[[:alpha:]]+").unwrap()
+assert re.find("12ab3").unwrap().text=="ab"
+assert regex.compile("[[:nope:]]").is_err()
+assert regex.compile("[[:a]").unwrap().matches("a")
+}
+test"the last iteration of a counted loop over an empty body is empty"{
+let re=regex.compile("(|.)\{,2}$").unwrap()
+assert re.find("b").unwrap().group(1)==""
 }

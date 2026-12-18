@@ -26,6 +26,11 @@ WORD = [(48, 57), (65, 90), (95, 95), (97, 122)]
 SPACE = [(9, 13), (32, 32)]
 DIGIT = [(48, 57)]
 NAMED = {"d": DIGIT, "w": WORD, "s": SPACE}
+POSIX = {
+    "alpha": [(65, 90), (97, 122)], "digit": [(48, 57)], "alnum": [(48, 57), (65, 90), (97, 122)], "upper": [(65, 90)], "lower": [(97, 122)],
+    "space": [(9, 13), (32, 32)], "blank": [(9, 9), (32, 32)], "punct": [(33, 47), (58, 64), (91, 96), (123, 126)], "word": WORD,
+    "xdigit": [(48, 57), (65, 70), (97, 102)], "cntrl": [(0, 31), (127, 127)], "graph": [(33, 126)], "print": [(32, 126)], "ascii": [(0, 127)],
+}
 
 
 class Parser:
@@ -58,31 +63,40 @@ class Parser:
 
     def repeat(self):
         node = self.atom()
-        while True:
-            c = self.peek()
-            lo, hi = 0, -1
-            if c == 42:
-                self.pos += 1
-            elif c == 43:
-                lo = 1
-                self.pos += 1
-            elif c == 63:
-                hi = 1
-                self.pos += 1
-            elif c == 123:
-                counts = self.counts()
-                if counts is None:
-                    return node
-                lo, hi = counts
-            else:
+        c = self.peek()
+        lo, hi = 0, -1
+        if c == 42:
+            self.pos += 1
+        elif c == 43:
+            lo = 1
+            self.pos += 1
+        elif c == 63:
+            hi = 1
+            self.pos += 1
+        elif c == 123:
+            counts = self.counts()
+            if counts is None:
                 return node
-            if (hi >= 0 and hi < lo) or lo > 1000 or hi > 1000:
-                raise PatternError("bad repetition count")
-            greedy = True
-            if self.peek() == 63:
-                greedy = False
-                self.pos += 1
-            node = ("rep", node, lo, hi, greedy)
+            lo, hi = counts
+        else:
+            return node
+        if (hi >= 0 and hi < lo) or lo > 1000 or hi > 1000:
+            raise PatternError("bad repetition count")
+        greedy = True
+        if self.peek() == 63:
+            greedy = False
+            self.pos += 1
+        # a quantifier after a quantifier (`a*+`, `a**`, `a{2}{3}`) is refused
+        d = self.peek()
+        if d in (42, 43, 63):
+            raise PatternError("a quantifier after a quantifier")
+        if d == 123:
+            at = self.pos
+            again = self.counts()
+            self.pos = at
+            if again is not None:
+                raise PatternError("a quantifier after a quantifier")
+        return ("rep", node, lo, hi, greedy)
 
     def number(self):
         n = -1
@@ -188,6 +202,17 @@ class Parser:
             if c == 93 and not first:
                 break
             first = False
+            if c == 91 and self.peek() == 58:
+                j = self.pos + 1
+                while j < len(self.s) and (97 <= self.s[j] <= 122 or self.s[j] == 94):
+                    j += 1
+                if j + 1 < len(self.s) and self.s[j] == 58 and self.s[j + 1] == 93 and j > self.pos + 1:
+                    name = "".join(chr(x) for x in self.s[self.pos + 1:j])
+                    if name not in POSIX:
+                        raise PatternError("unknown POSIX class")
+                    ranges.extend(POSIX[name])
+                    self.pos = j + 2
+                    continue
             lo = c
             if c == 92:
                 e = self.peek()

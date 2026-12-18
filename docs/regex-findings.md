@@ -1,5 +1,7 @@
 # std.regex: findings of the cross-check
 
+Status (item 9.800): F-001 to F-005 are fixed; `known_findings.json` is empty. What each one became: F-001 a loop with a count over a body that can be empty ends at the first iteration that matched the empty text, and the group holds that empty iteration (as Perl and Python); F-002 a count of seven or more digits is `bad repetition count`; F-003 a quantifier right after a quantifier (`a*+`, `a**`, `a{2}{2}`) is an error, as in Rust's `regex`, and not possessive; F-004 the head of `std.regex` and the topic sheet say `\w \d \s \b` are ASCII; F-005 `[[:alpha:]]` and the 13 other POSIX names are classes (ASCII), an unknown name or a negated one (`[[:^alpha:]]`) is an error. The text below is the record of the findings as they were found.
+
 The base is in `bench/regex` (item 9.799): a reference backtracking matcher (`refmatch.py`), a seeded generator of patterns and texts, 73 hand-written tricky cases, and the resource tests. The reference was checked against Python's `re` on 79,000 random cases with no difference; that check leaves out the patterns with a loop over a body that can be empty (engines differ there) and an empty text with `\B` (Python never matches it), so those two are checked only against the documented rule. A run of `fuzz.py --cases 100000 --seed 1` printed:
 
 ```

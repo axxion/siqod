@@ -80,7 +80,9 @@ TRICKY = [
     ("repeated group keeps the last text", "(\\w)+", "abc", [(0, 3, ["c"])]),
     ("a group inside a counted loop", "(a|b){2}", "abab", [(0, 2, ["b"]), (2, 4, ["b"])]),
     ("F-001 a counted loop over a body that can be empty: the last iteration is empty, so is the group", "(|.){,2}$", "b", [(0, 1, [""]), (1, 1, [""])]),
-    ("F-002 a count with too many digits is read as text, not refused", "a{99999999999}", "a", None),
+    ("F-002 a count with too many digits is refused like a count over 1000", "a{99999999999}", "a", None),
+    ("F-002 seven digits", "a{1000000}", "a", None),
+    ("a brace that is no count is a literal", "a{x}", "a{x}", [(0, 4, [])]),
     ("a refused pattern: unclosed group", "(a", "a", None),
     ("a refused pattern: unmatched close", "a)", "a", None),
     ("a refused pattern: nothing to repeat", "*a", "a", None),
@@ -97,7 +99,15 @@ TRICKY = [
     ("not supported: back-reference", "(a)\\1", "aa", None),
     ("not supported: Unicode property", "\\p{L}+", "abc", None),
     ("not supported: \\A and \\z", "\\Aa\\z", "a", None),
-    ("stacked quantifiers nest, `a*+` is (?:a*)+ and not possessive", "a*+", "aa", [(0, 2, []), (2, 2, [])]),
+    ("F-003 a possessive quantifier is refused", "a*+", "aa", None),
+    ("F-003 a stacked quantifier is refused", "a**", "aa", None),
+    ("F-003 a count after a count is refused", "a{2}{2}", "aaaa", None),
+    ("F-003 a lazy mark is not a stacked quantifier", "a*?", "aa", [(0, 0, []), (1, 1, []), (2, 2, [])]),
+    ("F-003 a lazy mark twice is refused", "a*??", "aa", None),
+    ("F-005 a POSIX class", "[[:alpha:]]+", "ab1", [(0, 2, [])]),
+    ("F-005 a POSIX class beside a range", "[[:digit:]a-c]+", "a1d", [(0, 2, [])]),
+    ("F-005 an unknown POSIX class is refused", "[[:nope:]]", "a", None),
+    ("F-005 a half-written POSIX class is a plain class", "[[:a]", "a", [(0, 1, [])]),
 ]
 
 # Patterns that are not refused for being unsupported but for a documented limit: they are checked by limits.py.
