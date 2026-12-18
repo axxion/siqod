@@ -1779,6 +1779,39 @@ fn build_refuses_programs_with_errors_and_prints_warnings() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `-o` names a path whose directories need not exist (as `go build` and `cargo` do): a missing parent is made, only
+/// the ones the path names; a parent that is a file is refused naming it; a directory that is there is used as before.
+#[test]
+fn build_makes_the_missing_directories_of_the_output() {
+    let dir = scratch("out-dirs");
+    write(&dir, "main.sq", "fn main() {\n    print(\"hi\")\n}\n");
+    // Missing directory, nested directories, a directory that exists.
+    for out in ["target/p.bin", "out/sub/deeper/p.bin"] {
+        let o = siq(&dir, &["build", "main.sq", "-o", out]);
+        assert!(o.status == 0 && dir.join(out).is_file(), "{out}: {}", o.stderr);
+    }
+    assert!(dir.join("out/sub").is_dir() && !dir.join("out/sub/deeper/p.bin/x").exists());
+    let o = siq(&dir, &["build", "main.sq", "-o", "target/q.bin"]);
+    assert!(o.status == 0 && dir.join("target/q.bin").is_file(), "{}", o.stderr);
+    // Nothing is made beside the path: an error leaves no stray directory.
+    // A parent that is a file is named.
+    std::fs::write(dir.join("blocker"), "x").unwrap();
+    let o = siq(&dir, &["build", "main.sq", "-o", "blocker/sub/p.bin"]);
+    assert_eq!(o.status, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("`blocker` is a file, not a directory"), "{}", o.stderr);
+    assert!(dir.join("blocker").is_file());
+    // The output itself is a directory with something in it (an empty one is replaced, as before).
+    std::fs::create_dir_all(dir.join("adir")).unwrap();
+    std::fs::write(dir.join("adir/keep"), "x").unwrap();
+    let o = siq(&dir, &["build", "main.sq", "-o", "adir"]);
+    assert_eq!(o.status, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("`adir`: it is a directory"), "{}", o.stderr);
+    // A cross build too.
+    let o = siq(&dir, &["build", "main.sq", "--target", "linux", "-o", "cross/p.elf"]);
+    assert!(o.status == 0 && dir.join("cross/p.elf").is_file(), "{}", o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A package with modules in directories, a dependency by path with a module of its own, an import alias and
 /// qualified names builds into an executable named after it, which runs.
 #[test]
