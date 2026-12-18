@@ -1,0 +1,787 @@
+// Round 8, part C: the attacks of an outside review of `cas_fs2`, as regression tests (public API only), and the documented limits
+// of the store (what a sealed uberblock written by someone who can write the device does, and a device that lies). A test that
+// says "limit" asserts what `docs/design.md` "what the store does and does not protect against" says, so that the text stays true.
+use std.bytebuf
+use pkg.block_dev
+use pkg.cas_fs
+use pkg.cas_fs2
+use pkg.sim_dev
+use pkg.crash_test
+use pkg.crash_test2
+fn fill(n:Int,seed:Int)->Bytes{
+var b=bytebuf.new()
+var i=0
+while i<n{
+b.push((seed*31+i*7+1)&0xFF)
+i+=1
+}
+b.finish()
+}
+/// `n` times a two byte character.
+fn sh(n:Int)->Str{
+var b=bytebuf.new()
+var i=0
+while i<n{
+b.push(0xC5)
+b.push(0x9F)
+i+=1
+}
+b.finish().text().unwrap()
+}
+fn copy_blocks(src:List[Bytes])->List[Bytes]{
+var out:List[Bytes]=[]
+for b in src{
+out.push(b)
+}
+out
+}
+fn zeros_t(n:Int)->Bytes{
+var b=bytebuf.new()
+var i=0
+while i<n{
+b.push(0)
+i+=1
+}
+b.finish()
+}
+fn flip_bit(mut dev:block_dev.FaultMemBlockDev,lba:Int){
+block_dev.corrupt_bit(mut dev,lba,40).unwrap()
+}
+/// The SHA-256 over the first 480 bytes of an uberblock sector, recomputed (what whoever can write the device can do).
+fn reseal(blk:Bytes)->Bytes{
+let body=blk.slice(0,480)
+Bytes.join_all([body,hash.sha256_bytes(body)])
+}
+fn patch_bytes(blk:Bytes,off:Int,data:Bytes)->Bytes{
+var b=blk.to_buf()
+var j=0
+while j<data.len(){
+let _=b.set(off+j,data.byte_at(j).to[U8]())
+j+=1
+}
+b.to_bytes()
+}
+fn patch_i64(blk:Bytes,off:Int,v:Int)->Bytes{
+var raw=bytebuf.new()
+raw.put_i64_le(v)
+patch_bytes(blk,off,raw.finish())
+}
+fn patch_u32(blk:Bytes,off:Int,v:Int)->Bytes{
+var raw=bytebuf.new()
+raw.put_u32_le(v)
+patch_bytes(blk,off,raw.finish())
+}
+fn files_of(dev:block_dev.FaultMemBlockDev)->List[Str]{
+var names=cas_fs2.list_files(cas_fs2.mount(dev).unwrap())
+names.sort()
+names
+}
+/// A store with files a, b, c over `nb` blocks: generations 1 (empty) to 4.
+fn abc(nb:Int,ring:Int)->(block_dev.FaultMemBlockDev,cas_fs2.Fs2){
+var dev=block_dev.new_mem_dev(nb).unwrap()
+var fs=cas_fs2.format_with(mut dev,ring,5).unwrap()
+cas_fs2.put_file(mut dev,mut fs,"a",fill(100,1)).unwrap()
+cas_fs2.put_file(mut dev,mut fs,"b",fill(300,2)).unwrap()
+cas_fs2.put_file(mut dev,mut fs,"c",fill(50,3)).unwrap()
+(dev,fs)
+}
+// ---------------------------------------------------------------- #8 names
+test"cas_fs2 names: put_file and the mount agree on every name; a refused name writes nothing"{
+var base=block_dev.new_mem_dev(128).unwrap()
+let f0=cas_fs2.format(mut base).unwrap()
+let basecopy=copy_blocks(base.blocks)
+var b=0
+var refused=0
+while b<256{
+let nm=Bytes.of([97,b,98]).text()
+match nm{
+some(name)=>{
+var d=block_dev.clone_with_fault(base,none,false)
+var fs=cas_fs2.mount_rw(mut d).unwrap()
+let want=cas_fs2.name_ok(name.to_bytes())
+let r=cas_fs2.put_file(mut d,mut fs,name,fill(10,b))
+if want{
+assert r.is_ok(),"byte {b}: {r.unwrap_err()}"
+assert cas_fs2.mount(d).unwrap().generation==f0.generation+1
+assert cas_fs2.list_files(cas_fs2.mount(d).unwrap())==[name]
+}else{
+refused+=1
+assert block_dev.err_kind(r.unwrap_err())==block_dev.K_ARG,"byte {b}"
+assert not fs.dead and fs.generation==f0.generation
+assert d.blocks==basecopy,"byte {b}: a refused name wrote to the device"
+}
+}
+none=>{}
+}
+b+=1
+}
+// 32 control bytes and 127
+assert refused==33
+// length and shape
+var d=block_dev.clone_with_fault(base,none,false)
+var fs=cas_fs2.mount_rw(mut d).unwrap()
+assert block_dev.err_kind(cas_fs2.put_file(mut d,mut fs,"",fill(1,1)).unwrap_err())==block_dev.K_ARG
+assert block_dev.err_kind(cas_fs2.put_file(mut d,mut fs,"x".repeat(129),fill(1,1)).unwrap_err())==block_dev.K_ARG
+assert block_dev.err_kind(cas_fs2.put_file(mut d,mut fs,sh(65),fill(1,1)).unwrap_err())==block_dev.K_ARG
+cas_fs2.put_file(mut d,mut fs,"x".repeat(128),fill(1,1)).unwrap()
+cas_fs2.put_file(mut d,mut fs,sh(64),fill(1,2)).unwrap()
+cas_fs2.put_file(mut d,mut fs,"dir/sub/../file",fill(1,3)).unwrap()
+assert cas_fs2.list_files(cas_fs2.mount(d).unwrap()).len()==3
+}
+test"cas_fs2 names (round 8 #8): the acknowledged commit with a control character in the name no longer exists, so the ring can wrap and the store mounts"{
+var dev=block_dev.new_mem_dev(128).unwrap()
+var fs=cas_fs2.format_with(mut dev,4,5).unwrap()
+assert cas_fs2.put_file(mut dev,mut fs,"bad\tname",fill(100,1)).is_err()
+assert cas_fs2.put_file(mut dev,mut fs,"bad\nname",fill(100,1)).is_err()
+var i=0
+while i<8{
+cas_fs2.put_file(mut dev,mut fs,"f{i}",fill(100,i)).unwrap()
+i+=1
+}
+let m=cas_fs2.mount(dev).unwrap()
+assert m.generation==fs.generation and cas_fs2.list_files(m).len()==8
+}
+test"cas_fs (v1) names: a name with a control character is refused before any write"{
+var dev=block_dev.new_mem_dev(64).unwrap()
+var fs=cas_fs.format(mut dev).unwrap()
+let before=copy_blocks(dev.blocks)
+assert block_dev.err_kind(cas_fs.put_file(mut dev,mut fs,"bad\nname",fill(10,1)).unwrap_err())==block_dev.K_ARG
+assert dev.blocks==before and not fs.dead
+cas_fs.put_file(mut dev,mut fs,"good",fill(10,1)).unwrap()
+assert cas_fs.list_files(cas_fs.mount(dev).unwrap())==["good"]
+}
+// ---------------------------------------------------------------- #9 the reserve
+test"cas_fs2 reserve (round 8 #9): zero-length files fill the store to a typed full: and every file can still be deleted"{
+var dev=block_dev.new_mem_dev(128).unwrap()
+var fs=cas_fs2.format(mut dev).unwrap()
+let long="x".repeat(120)
+var i=0
+var stop=false
+while i<200 and not stop{
+match cas_fs2.put_file(mut dev,mut fs,"{long}{i}",Bytes.of([])){
+ok(_)=>{}
+err(e)=>{
+assert block_dev.err_kind(e)==block_dev.K_FULL
+stop=true
+}
+}
+i+=1
+}
+assert stop and i>5
+assert cas_fs2.free_blocks(fs)>=cas_fs2.delete_reserve(fs.entries)
+var k=0
+while k<i-1{
+cas_fs2.delete_file(mut dev,mut fs,"{long}{k}").unwrap()
+k+=1
+}
+assert cas_fs2.list_files(cas_fs2.mount(dev).unwrap()).len()==0
+}
+test"cas_fs2 reserve (round 8 #9): rewriting one file with the same content (a dedup put) stops with full: while the delete still commits"{
+var dev=block_dev.new_mem_dev(128).unwrap()
+var fs=cas_fs2.format(mut dev).unwrap()
+let data=fill(100,1)
+cas_fs2.put_file(mut dev,mut fs,"a",data).unwrap()
+var n=0
+var stop=false
+while n<200 and not stop{
+match cas_fs2.put_file(mut dev,mut fs,"a",data){
+ok(_)=>{}
+err(e)=>{
+assert block_dev.err_kind(e)==block_dev.K_FULL
+stop=true
+}
+}
+n+=1
+}
+assert stop
+cas_fs2.delete_file(mut dev,mut fs,"a").unwrap()
+assert cas_fs2.list_files(cas_fs2.mount(dev).unwrap()).len()==0
+}
+/// One seeded workload of puts (new blobs, dedup, zero length, replacements, long names) and deletes on a small device: every delete
+/// commits, a put that does not is `full:` and leaves the handle usable, after every step what is free pays for deleting all files,
+/// and in the end every file goes. True when all of that holds.
+pub fn reserve_property(seed:Int,knob:Int)->Bool{
+let nb=60+sim_dev.mix(seed,1)%60
+let ring=if sim_dev.mix(seed,2)%2==0{4}else{8}
+var dev=block_dev.new_mem_dev(nb).unwrap()
+var fs=cas_fs2.format_with(mut dev,ring,5).unwrap()
+var i=0
+while i<90{
+let r=sim_dev.mix(seed,100+i)
+let names=cas_fs2.list_files(fs)
+if r%10<3 and names.len()>0{
+let victim=names[(r/10)%names.len()]
+if cas_fs2.delete_file_k(mut dev,mut fs,victim,knob).is_err(){
+return false
+}
+}else{
+let k=(r/7)%4
+let sz=[0,1,100,700,1500][(r/29)%5]
+var name="n{(r/101)%7}"
+let longname=(r/13)%5
+if longname==0{
+let pad="y".repeat(100)
+name="{pad}{(r/101)%9}"
+}
+match cas_fs2.put_file_k(mut dev,mut fs,name,fill(sz,k),knob){
+ok(_)=>{}
+err(e)=>{
+if block_dev.err_kind(e)!=block_dev.K_FULL or fs.dead{
+return false
+}
+}
+}
+}
+if knob==cas_fs2.MUT_NONE and cas_fs2.free_blocks(fs)<cas_fs2.delete_reserve(fs.entries){
+return false
+}
+i+=1
+}
+let m=cas_fs2.mount(dev).unwrap()
+if m.generation!=fs.generation{
+return false
+}
+for nm in cas_fs2.list_files(fs){
+if cas_fs2.delete_file_k(mut dev,mut fs,nm,knob).is_err(){
+return false
+}
+}
+cas_fs2.list_files(cas_fs2.mount(dev).unwrap()).len()==0
+}
+test"cas_fs2 reserve (round 8 #9): after any sequence of puts and deletes on a small device a delete commits (300 seeds); without the reserve it does not"{
+var seed=1
+while seed<=300{
+assert reserve_property(seed,cas_fs2.MUT_NONE),"seed {seed}"
+seed+=1
+}
+var broken=0
+seed=1
+while seed<=300{
+if not reserve_property(seed,cas_fs2.MUT_RESERVE_ZERO){
+broken+=1
+}
+seed+=1
+}
+assert broken>0
+}
+// ---------------------------------------------------------------- #10 the header
+test"cas_fs2 header (round 8 #10): on a device larger than the formatted size any one valid header copy mounts"{
+var small=block_dev.new_mem_dev(128).unwrap()
+var f=cas_fs2.format(mut small).unwrap()
+cas_fs2.put_file(mut small,mut f,"a",fill(300,1)).unwrap()
+for extra in[12,100,700]{
+var big=block_dev.new_mem_dev(128+extra).unwrap()
+var i=0
+while i<128{
+big.write_block(i,small.read_block(i).unwrap()).unwrap()
+i+=1
+}
+var mask=0
+while mask<16{
+var d=block_dev.clone_with_fault(big,none,false)
+var c=0
+var left=0
+while c<4{
+if(mask>>c)&1==1{
+flip_bit(mut d,cas_fs2.label_start(16,128,c))
+}else{
+left+=1
+}
+c+=1
+}
+match cas_fs2.mount(d){
+ok(m)=>{
+assert mask!=15 and m.hdr_copies==left and cas_fs2.list_files(m)==["a"],"extra {extra} mask {mask}"
+}
+err(e)=>{
+assert mask==15 and block_dev.err_kind(e)==block_dev.K_NOFS,"extra {extra} mask {mask}: {e}"
+}
+}
+mask+=1
+}
+}
+// the same for a ring of 4 and a ring of 64
+for ring in[4,64]{
+var sm=block_dev.new_mem_dev(300).unwrap()
+var sf=cas_fs2.format_with(mut sm,ring,5).unwrap()
+cas_fs2.put_file(mut sm,mut sf,"a",fill(300,1)).unwrap()
+var big=block_dev.new_mem_dev(320).unwrap()
+var i=0
+while i<300{
+big.write_block(i,sm.read_block(i).unwrap()).unwrap()
+i+=1
+}
+flip_bit(mut big,cas_fs2.label_start(ring,300,0))
+flip_bit(mut big,cas_fs2.label_start(ring,300,1))
+assert cas_fs2.list_files(cas_fs2.mount(big).unwrap())==["a"],"ring {ring}"
+}
+}
+test"cas_fs2 header: a device smaller than the formatted size is refused with compat: even when L0 is lost"{
+var base=block_dev.new_mem_dev(128).unwrap()
+var fs=cas_fs2.format(mut base).unwrap()
+cas_fs2.put_file(mut base,mut fs,"a",fill(300,1)).unwrap()
+var small=block_dev.new_mem_dev(100).unwrap()
+var i=0
+while i<100{
+small.write_block(i,base.read_block(i).unwrap()).unwrap()
+i+=1
+}
+flip_bit(mut small,2)
+assert block_dev.err_kind(cas_fs2.mount(small).unwrap_err())==block_dev.K_COMPAT
+}
+// ---------------------------------------------------------------- #14 sealed uberblocks with wild pointers
+test"cas_fs2 mount (round 8 #14): a sealed uberblock with a huge or negative pointer is a typed fall back, never an overflow"{
+let base=abc(128,16)
+let top=base.1.generation
+// root_a, root_b, root_len, data_next, meta_low
+for off in[64,72,80,96,104]{
+for v in[9223372036854775807,-9223372036854775807-1,-1,0,129,4611686018427387904,-4611686018427387904]{
+var d=block_dev.clone_with_fault(base.0,none,false)
+var c=0
+while c<4{
+let lba=cas_fs2.slot_lba(16,128,c,base.1.live_slot)
+let blk=d.read_block(lba).unwrap()
+d.write_block(lba,reseal(patch_i64(blk,off,v))).unwrap()
+c+=1
+}
+match cas_fs2.mount(d){
+ok(m)=>{
+assert m.generation==top-1 and m.fb_depth==1 and m.fb_reason==cas_fs2.FB_ROOT,"field {off} value {v}: gen {m.generation}"
+assert cas_fs2.list_files(m)==["a","b"]
+}
+err(e)=>assert false,"field {off} value {v}: {e}"
+}
+}
+}
+// the forged pointer on the only generation: a typed error
+var one=block_dev.new_mem_dev(128).unwrap()
+let f1=cas_fs2.format(mut one).unwrap()
+var c=0
+while c<4{
+let lba=cas_fs2.slot_lba(16,128,c,f1.live_slot)
+one.write_block(lba,reseal(patch_i64(one.read_block(lba).unwrap(),64,9223372036854775807))).unwrap()
+c+=1
+}
+let e=cas_fs2.mount(one).unwrap_err()
+assert block_dev.err_kind(e)==block_dev.K_CORRUPT
+}
+// ---------------------------------------------------------------- #11 the hash chain
+/// Four copies of the uberblock of generation `from_gen` (a slot to read it from), sealed again as generation `gen` in slot `slot`.
+fn forge(mut d:block_dev.FaultMemBlockDev,ring:Int,nb:Int,src_slot:Int,gen:Int,slot:Int){
+var c=0
+while c<4{
+let blk=d.read_block(cas_fs2.slot_lba(ring,nb,c,src_slot)).unwrap()
+let lba=cas_fs2.slot_lba(ring,nb,c,slot)
+d.write_block(lba,reseal(patch_i64(patch_i64(blk,16,gen),112,lba))).unwrap()
+c+=1
+}
+}
+test"cas_fs2 limit (round 8 #11): a well formed uberblock with a higher generation and an old root is mounted (a fork of the hash chain is reported, not refused)"{
+let base=abc(128,16)
+let top=base.1.generation
+var d=block_dev.clone_with_fault(base.0,none,false)
+// the uberblock of generation 2 (slot 1), sealed as generation top+1 in slot 6
+forge(mut d,16,128,1,top+1,6)
+let m=cas_fs2.mount(d).unwrap()
+assert m.generation==top+1 and cas_fs2.list_files(m)==["a"] and m.chain_fork
+// an honest store shows no fork
+assert not cas_fs2.mount(base.0).unwrap().chain_fork
+}
+test"cas_fs2 hash chain: an honest history shows no fork (a fall back and a commit above it, a predecessor with every copy lost, a wrapped ring)"{
+// a fall back of two generations (roots lost), then commits above the damaged ones
+let base=abc(128,8)
+var d=block_dev.clone_with_fault(base.0,none,false)
+let r4=(base.1.root_a,base.1.root_b)
+flip_bit(mut d,r4.0)
+flip_bit(mut d,r4.1)
+var w=cas_fs2.mount_rw(mut d).unwrap()
+assert w.generation==base.1.generation-1 and w.fb_depth==1
+cas_fs2.put_file(mut d,mut w,"z",fill(5,9)).unwrap()
+cas_fs2.put_file(mut d,mut w,"y",fill(5,8)).unwrap()
+let m=cas_fs2.mount(d).unwrap()
+var mnames=cas_fs2.list_files(m)
+mnames.sort()
+assert m.generation==w.generation and m.fb_depth==0 and not m.chain_fork and mnames==["a","b","y","z"]
+// the predecessor of the newest generation lost in all four copies: the newest is not judged and is mounted
+var e=block_dev.clone_with_fault(base.0,none,false)
+var c=0
+while c<4{
+flip_bit(mut e,cas_fs2.slot_lba(8,128,c,(base.1.live_slot+7)%8))
+c+=1
+}
+let m2=cas_fs2.mount(e).unwrap()
+assert m2.generation==base.1.generation and m2.fb_depth==0
+// a ring that wrapped many times
+var ring=block_dev.new_mem_dev(300).unwrap()
+var rf=cas_fs2.format_with(mut ring,4,5).unwrap()
+var i=0
+while i<30{
+cas_fs2.put_file(mut ring,mut rf,"f",fill(10+i,i)).unwrap()
+i+=1
+}
+let m3=cas_fs2.mount(ring).unwrap()
+assert m3.generation==rf.generation and m3.fb_depth==0
+}
+// ---------------------------------------------------------------- #12, #13, #17: what the store does not protect against
+test"cas_fs2 limit (round 8 #12): an old valid uberblock copied back over the newest slot is an older state, not detected (SHA-256 is not authentication)"{
+var dev=block_dev.new_mem_dev(128).unwrap()
+var fs=cas_fs2.format_with(mut dev,4,5).unwrap()
+var saved:List[Bytes]=[]
+var c=0
+while c<4{
+saved.push(dev.read_block(cas_fs2.slot_lba(4,128,c,0)).unwrap())
+c+=1
+}
+cas_fs2.put_file(mut dev,mut fs,"a",fill(100,1)).unwrap()
+cas_fs2.put_file(mut dev,mut fs,"b",fill(100,2)).unwrap()
+cas_fs2.put_file(mut dev,mut fs,"c",fill(100,3)).unwrap()
+cas_fs2.put_file(mut dev,mut fs,"d",fill(100,4)).unwrap()
+assert fs.generation==5 and fs.live_slot==0
+c=0
+while c<4{
+dev.write_block(cas_fs2.slot_lba(4,128,c,0),saved[c]).unwrap()
+c+=1
+}
+let m=cas_fs2.mount(dev).unwrap()
+assert m.generation==4 and cas_fs2.list_files(m)==["a","b","c"]
+}
+test"cas_fs2 limit (round 8 #13): a copy moved to another slot with its own LBA field edited and resealed is a copy, not detected; a moved one without it is refused"{
+let base=abc(128,16)
+let live=base.1.live_slot
+var d=block_dev.clone_with_fault(base.0,none,false)
+let src=cas_fs2.slot_lba(16,128,0,live)
+let blk=d.read_block(src).unwrap()
+let dst=cas_fs2.slot_lba(16,128,0,(live+5)%16)
+// moved as it is: refused (self_lba), the real copies still give the generation
+d.write_block(dst,blk).unwrap()
+let m0=cas_fs2.mount(d).unwrap()
+assert m0.copies==4 and m0.damaged>=1
+// the four real copies lost: the moved one is not taken
+var e=block_dev.clone_with_fault(d,none,false)
+var c=0
+while c<4{
+flip_bit(mut e,cas_fs2.slot_lba(16,128,c,live))
+c+=1
+}
+assert cas_fs2.mount(e).unwrap().generation==base.1.generation-1
+// moved with the field edited and the sum recomputed: whoever does that can write any uberblock, and it is accepted
+e.write_block(dst,reseal(patch_i64(blk,112,dst))).unwrap()
+let m=cas_fs2.mount(e).unwrap()
+assert m.generation==base.1.generation and m.live_slot==(live+5)%16
+}
+/// A device that lies: `half` keeps only the first 256 bytes of every sector it writes, `lie_flush` says a flush succeeded and
+/// keeps nothing durable. `durable` is what a power cut leaves.
+pub struct LieDev{
+pub blocks:List[Bytes]
+pub durable:List[Bytes]
+pub half:Bool
+pub lie_flush:Bool
+}
+impl block_dev.BlockDevice for LieDev{
+fn block_count(self)->Int{
+self.blocks.len()
+}
+fn read_block(self,idx:Int)->Res[Bytes,Str]{
+if idx<0 or idx>=self.blocks.len(){
+return err("arg: block read index out of range")
+}
+ok(self.blocks[idx])
+}
+fn write_block(mut self,idx:Int,data:Bytes)->Res[(),Str]{
+if idx<0 or idx>=self.blocks.len(){
+return err("arg: block write index out of range")
+}
+if self.half{
+self.blocks[idx]=Bytes.join_all([data.slice(0,256),self.blocks[idx].slice(256,512)])
+}else{
+self.blocks[idx]=data
+}
+ok(())
+}
+fn sync(mut self)->Res[(),Str]{
+if not self.lie_flush{
+var cp:List[Bytes]=[]
+for b in self.blocks{
+cp.push(b)
+}
+self.durable=cp
+}
+ok(())
+}
+}
+test"cas_fs2 limit (round 8 #17): on a device whose FLUSH lies or whose writes are cut in half the commit is lost, and the mount shows the last generation that really is there"{
+let base=abc(128,16)
+for mode in[0,1]{
+var dev=LieDev{blocks:copy_blocks(base.0.blocks),durable:copy_blocks(base.0.blocks),half:mode==1,lie_flush:mode==0}
+var fs=cas_fs2.mount_rw(mut dev).unwrap()
+cas_fs2.put_file(mut dev,mut fs,"d",fill(100,4)).unwrap()
+// the cache shows it (not on the device that keeps half of every sector)
+if mode==0{
+assert cas_fs2.list_files(cas_fs2.mount(dev).unwrap()).len()==4
+}
+// a power cut: what is durable. Never other bytes: the generation before, whole.
+let after=sim_dev.restart(dev.durable)
+let m=cas_fs2.mount(after).unwrap()
+assert m.generation==base.1.generation and cas_fs2.list_files(m)==["a","b","c"],"mode {mode}"
+}
+}
+// ---------------------------------------------------------------- #16 the root index is canonical, and heal says what a read back shows
+test"cas_fs2 root index (round 8 #16): a root copy with bytes the decoder does not use is not accepted, whatever its hash"{
+var dev=block_dev.new_mem_dev(128).unwrap()
+var fs=cas_fs2.format(mut dev).unwrap()
+cas_fs2.put_file(mut dev,mut fs,"a",fill(100,1)).unwrap()
+cas_fs2.put_file(mut dev,mut fs,"b",fill(100,2)).unwrap()
+let top=fs.generation
+let live=fs.live_slot
+let raw=dev.read_blocks(fs.root_b,fs.root_len).unwrap()
+let plen=raw.u32_le(12).unwrap()
+// four zero bytes counted in the payload, then sealed in the uberblock copies and in both root copies
+let raw2=patch_u32(raw,12,plen+4)
+dev.write_blocks(fs.root_a,raw2).unwrap()
+dev.write_blocks(fs.root_b,raw2).unwrap()
+var c=0
+while c<4{
+let lba=cas_fs2.slot_lba(16,128,c,live)
+dev.write_block(lba,reseal(patch_bytes(dev.read_block(lba).unwrap(),128,hash.sha256_bytes(raw2)))).unwrap()
+c+=1
+}
+let m=cas_fs2.mount(dev).unwrap()
+assert m.generation==top-1 and m.fb_depth==1 and m.fb_reason==cas_fs2.FB_ROOT and cas_fs2.list_files(m)==["a"]
+// trailing garbage after the payload, inside the last block
+var dev2=block_dev.new_mem_dev(128).unwrap()
+var f2=cas_fs2.format(mut dev2).unwrap()
+cas_fs2.put_file(mut dev2,mut f2,"a",fill(100,1)).unwrap()
+let raw3=dev2.read_blocks(f2.root_a,f2.root_len).unwrap()
+let raw4=patch_bytes(raw3,raw3.len()-1,Bytes.of([1]))
+dev2.write_blocks(f2.root_a,raw4).unwrap()
+dev2.write_blocks(f2.root_b,raw4).unwrap()
+c=0
+while c<4{
+let lba=cas_fs2.slot_lba(16,128,c,f2.live_slot)
+dev2.write_block(lba,reseal(patch_bytes(dev2.read_block(lba).unwrap(),128,hash.sha256_bytes(raw4)))).unwrap()
+c+=1
+}
+assert cas_fs2.mount(dev2).unwrap().generation==f2.generation-1
+}
+/// A device that drops every write into `lo..hi` and says it succeeded (a sector that cannot be repaired).
+pub struct StuckDev{
+pub inner:block_dev.FaultMemBlockDev
+pub lo:Int
+pub hi:Int
+}
+impl block_dev.BlockDevice for StuckDev{
+fn block_count(self)->Int{
+self.inner.block_count()
+}
+fn read_block(self,idx:Int)->Res[Bytes,Str]{
+self.inner.read_block(idx)
+}
+fn write_block(mut self,idx:Int,data:Bytes)->Res[(),Str]{
+if idx>=self.lo and idx<self.hi{
+return ok(())
+}
+self.inner.write_block(idx,data)
+}
+fn sync(mut self)->Res[(),Str]{
+self.inner.sync()
+}
+}
+test"cas_fs2 heal (round 8 #16): mount_rw repairs a lost root copy A and says so only after a read back; a copy that cannot be repaired stays reported"{
+let base=abc(128,16)
+// a normal device: repaired and verified
+var d=block_dev.clone_with_fault(base.0,none,false)
+flip_bit(mut d,base.1.root_a)
+let m=cas_fs2.mount(d).unwrap()
+assert m.root_copy==1 and cas_fs2.degraded(m)
+let w=cas_fs2.mount_rw(mut d).unwrap()
+assert w.root_copy==0 and w.copies==4 and not cas_fs2.degraded(w)
+assert hash.sha256_bytes(d.read_blocks(w.root_a,w.root_len).unwrap())==w.live.root_hash
+assert cas_fs2.mount(d).unwrap().root_copy==0
+// root A cannot be written: it stays reported
+var sinner=block_dev.clone_with_fault(base.0,none,false)
+flip_bit(mut sinner,base.1.root_a)
+var s=StuckDev{inner:sinner,lo:base.1.root_a,hi:base.1.root_a+base.1.root_len}
+let ws=cas_fs2.mount_rw(mut s).unwrap()
+assert ws.root_copy==1 and cas_fs2.degraded(ws)
+// an uberblock copy that cannot be written: the copies are counted from a read back
+let live=base.1.live_slot
+var uinner=block_dev.clone_with_fault(base.0,none,false)
+flip_bit(mut uinner,cas_fs2.slot_lba(16,128,1,live))
+flip_bit(mut uinner,cas_fs2.slot_lba(16,128,2,live))
+var u=StuckDev{inner:uinner,lo:cas_fs2.slot_lba(16,128,1,live),hi:cas_fs2.slot_lba(16,128,1,live)+1}
+let wu=cas_fs2.mount_rw(mut u).unwrap()
+assert wu.copies==3 and wu.copy_mask==13 and cas_fs2.degraded(wu)
+}
+// ---------------------------------------------------------------- byte corruption fuzz
+fn exp_names(gen:Int)->List[Str]{
+if gen<=1{
+return []
+}
+if gen==2{
+return ["a"]
+}
+if gen==3{
+return ["a","b"]
+}
+if gen==4{
+return ["a","b","c"]
+}
+["a","b","c","d"]
+}
+fn exp_data(name:Str)->Bytes{
+if name=="a"{
+fill(100,1)
+}else if name=="b"{
+fill(300,2)
+}else if name=="c"{
+fill(50,3)
+}else{
+fill(500,4)
+}
+}
+fn set_byte(blk:Bytes,off:Int,v:Int)->Bytes{
+patch_bytes(blk,off,Bytes.of([v]))
+}
+fn corrupt_one(img:List[Bytes],lba:Int,off:Int,bit:Int,val:Int)->List[Bytes]{
+var out:List[Bytes]=[]
+var i=0
+while i<img.len(){
+if i==lba{
+let nv=(img[i].byte_at(off)^(1<<bit))&0xFF
+out.push(set_byte(img[i],off,if val%2==0{nv}else{val&0xFF}))
+}else{
+out.push(img[i])
+}
+i+=1
+}
+out
+}
+fn check_corrupt(img:List[Bytes])->Str{
+let dev=sim_dev.restart(img)
+match cas_fs2.mount(dev){
+ok(m)=>{
+let gen=m.generation
+if gen<1 or gen>5{
+return "mounted an impossible generation {gen}"
+}
+var names=cas_fs2.list_files(m)
+names.sort()
+if names!=exp_names(gen){
+return "gen {gen}: names {names} differ from expected {exp_names(gen)}"
+}
+for name in names{
+match cas_fs2.read_file(dev,m,name){
+ok(d)=>{
+if d!=exp_data(name){
+return "gen {gen}: file {name} returned wrong bytes"
+}
+}
+err(e)=>{
+if block_dev.err_kind(e)!=block_dev.K_CORRUPT{
+return "gen {gen}: file {name} read error not typed: {e}"
+}
+}
+}
+}
+}
+err(e)=>{
+if block_dev.err_kind(e)==block_dev.K_OTHER{
+return "untyped mount error: {e}"
+}
+}
+}
+""
+}
+/// `count` seeds from `from`: one to three flipped or overwritten bytes anywhere on a 128 block image with four generations; a mount
+/// gives a generation of the history with its files, or a typed error, and a read gives the bytes written or `corrupt:`. "" when clean.
+pub fn corruption_fuzz(from:Int,count:Int)->Str{
+var bdev=block_dev.new_mem_dev(128).unwrap()
+var bfs=cas_fs2.format_with(mut bdev,16,5).unwrap()
+cas_fs2.put_file(mut bdev,mut bfs,"a",exp_data("a")).unwrap()
+cas_fs2.put_file(mut bdev,mut bfs,"b",exp_data("b")).unwrap()
+cas_fs2.put_file(mut bdev,mut bfs,"c",exp_data("c")).unwrap()
+cas_fs2.put_file(mut bdev,mut bfs,"d",exp_data("d")).unwrap()
+let base=bdev.blocks
+var seed=from
+while seed<from+count{
+var img=base
+let ncor=1+sim_dev.mix(seed,1)%3
+var k=0
+while k<ncor{
+let pos=sim_dev.mix(seed,k*13+2)%(128*512)
+img=corrupt_one(img,pos/512,pos%512,sim_dev.mix(seed,k*13+3)%8,sim_dev.mix(seed,k*13+4)%256)
+k+=1
+}
+let msg=check_corrupt(img)
+if msg!=""{
+return "seed {seed}: {msg}"
+}
+seed+=1
+}
+""
+}
+test"cas_fs2 fuzz: 2000 seeds of byte corruption give a generation of the history or a typed error, never wrong bytes (100,000 in the nightly)"{
+assert corruption_fuzz(0,2000)==""
+}
+// ---------------------------------------------------------------- #15 the upgrade fence
+fn v1_names(dev:sim_dev.SimBlockDevice)->List[Str]{
+var n=cas_fs.list_files(cas_fs.mount(dev).unwrap())
+n.sort()
+n
+}
+fn want_names(want:List[crash_test.MFile])->List[Str]{
+var n:List[Str]=[]
+for f in want{
+n.push(f.name)
+}
+n.sort()
+n
+}
+test"cas_fs2 upgrade fence (round 8 #15): at every event of an upgrade a v1 mount is refused exactly when the v2 mount works (the commit point), before it v1 mounts with the files"{
+var seed=1
+var past=0
+var before=0
+while seed<=3{
+let base=crash_test2.upgrade_image(seed)
+let names=want_names(base.1)
+var dev=sim_dev.sim_from_image(base.0,crash_test2.cfg_of(seed,crash_test.TIER1))
+dev.record=true
+// a fault of the profile may fail the upgrade itself: the images of the run are what is checked
+let _=cas_fs2.upgrade(mut dev)
+let n=dev.snaps.len()
+var si=0
+while si<n{
+let s=dev.snaps[si]
+var j=0
+while j<4{
+let img=sim_dev.crash_image(s.durable,s.pending,sim_dev.mix(seed,s.event*131+j+1000*si),crash_test2.cfg_of(seed,crash_test.TIER1))
+let v2=cas_fs2.mount(sim_dev.restart(img))
+let v1=cas_fs.mount(sim_dev.restart(img))
+assert not(v2.is_ok() and v1.is_ok()),"seed {seed} snapshot {si} image {j}: both drivers mount"
+if v2.is_ok(){
+past+=1
+assert block_dev.err_kind(v1.unwrap_err())==block_dev.K_COMPAT
+}else if v1.is_ok(){
+before+=1
+assert v1_names(sim_dev.restart(img))==names,"seed {seed} snapshot {si} image {j}: v1 files"
+}
+j+=1
+}
+si+=1
+}
+seed+=1
+}
+assert past>0 and before>0
+}
+test"cas_fs2 upgrade fence: a v1 file whose bytes look like a header does not stop a v1 mount"{
+var dev=block_dev.new_mem_dev(128).unwrap()
+let _=cas_fs2.format(mut dev).unwrap()
+// the first 512 bytes of a v2 store (header at L0), the first uberblock slot behind it, as the content of a file of a v1 store
+let hdr=dev.read_block(2).unwrap()
+let ub=dev.read_block(3).unwrap()
+var v1=block_dev.new_mem_dev(128).unwrap()
+var f=cas_fs.format(mut v1).unwrap()
+cas_fs.put_file(mut v1,mut f,"look",Bytes.join_all([hdr,ub,ub])).unwrap()
+assert v1.read_block(2).unwrap()==hdr
+assert cas_fs.mount(v1).is_ok()
+}

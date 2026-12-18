@@ -292,6 +292,70 @@ dev.flush()?
 ok(fs)
 }
 pub fn mount_k[D:block_dev.BlockDevice](dev:D,knob:Int)->Res[CasFs,Str]{
+let fs=mount_v1(dev,knob)?
+if v2_committed(dev){
+return err("compat: this device holds a committed cas_fs v2 store (an upgrade past its commit point); this driver reads v1 only")
+}
+ok(fs)
+}
+fn hdr_block_ok(b:Bytes)->Bool{
+b.len()==block_dev.BLOCK_SIZE and slice_bytes(b,0,8)=="SQCAS2HD".to_bytes()and hash.sha256_bytes(slice_bytes(b,0,480))==slice_bytes(b,480,32)
+}
+/// True when the device carries a `cas_fs2` store with a verified uberblock: the header block at L0 and a copy of it at L2 (the
+/// place its recorded size gives; the bytes of a file cannot be at both ends), and one uberblock sector of the ring that holds its
+/// SHA-256, its own LBA and the uuid of the header. From the first such sector on the v2 store is THE commit of an `upgrade`
+/// (`cas_fs2`): a v1 mount, and so a v1 write the v2 store would lose, is refused, at every cut of the upgrade. Layouts are
+/// those of `cas_fs2` (which uses this module, so they are repeated here). A read that fails counts as "not seen".
+fn v2_committed[D:block_dev.BlockDevice](dev:D)->Bool{
+let nb=dev.block_count()
+if nb<3{
+return false
+}
+let h0=match dev.read_block(2){
+ok(x)=>x
+err(_)=>return false
+}
+if not hdr_block_ok(h0){
+return false
+}
+let nblocks=h0.i64_le(16).unwrap()
+let ring=h0.u32_le(24).unwrap()
+if not(ring==4 or ring==8 or ring==16 or ring==32 or ring==64){
+return false
+}
+let ls=1+ring
+if nblocks<6+4*ls+16 or nblocks>nb{
+return false
+}
+let h2=match dev.read_block(nblocks-2*ls){
+ok(x)=>x
+err(_)=>return false
+}
+if h2!=h0{
+return false
+}
+let uuid=slice_bytes(h0,64,16)
+var c=0
+while c<4{
+let start=if c==0{2}else if c==1{2+ls}else if c==2{nblocks-2*ls}else{nblocks-ls}
+var s=0
+while s<ring{
+let lba=start+1+s
+match dev.read_block(lba){
+ok(b)=>{
+if b.len()==block_dev.BLOCK_SIZE and slice_bytes(b,0,8)=="SQUBERB2".to_bytes()and b.i64_le(112).unwrap()==lba and b.i64_le(16).unwrap()>=1 and slice_bytes(b,48,16)==uuid and hash.sha256_bytes(slice_bytes(b,0,480))==slice_bytes(b,480,32){
+return true
+}
+}
+err(_)=>{}
+}
+s+=1
+}
+c+=1
+}
+false
+}
+fn mount_v1[D:block_dev.BlockDevice](dev:D,knob:Int)->Res[CasFs,Str]{
 let sb_a=decode_superblock(dev.read_block(0)?,knob)
 let sb_b=decode_superblock(dev.read_block(1)?,knob)
 match sb_a{
@@ -401,6 +465,15 @@ return err(dead_err())
 }
 if name.byte_len()==0 or name.byte_len()>128{
 return err("arg: filename length must be 1..=128 bytes")
+}
+// the rule `decode_index` applies on a mount: a name with a control character would be acknowledged and then not mount
+let name_bs=name.to_bytes()
+var ci=0
+while ci<name_bs.len(){
+if name_bs.byte_at(ci)<32 or name_bs.byte_at(ci)==127{
+return err("arg: a file name has no control character")
+}
+ci+=1
 }
 let digest=hash.sha256_bytes(data)
 // Check if an identical content blob is already stored (content-addressed deduplication!)

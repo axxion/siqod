@@ -153,6 +153,8 @@ pub damaged:Int
 /// Bit c is set when copy c (0 to 3) of the live uberblock is valid.
 pub copy_mask:Int
 pub legacy_pending:Bool
+/// The generation mounted follows a predecessor that is older than a good generation (see `chain_ok`): a fork of the hash chain. Information only: it does not change what is mounted.
+pub chain_fork:Bool
 }
 fn zeros(n:Int)->Bytes{
 var b=bytebuf.new()
@@ -320,7 +322,49 @@ out.push(0)
 }
 out.finish()
 }
-/// Entries of a root index whose hash was checked: every blob must lie in [`dstart`, `dnext`).
+/// The rule for a file name, one function for `put_file` and `decode_index`: 1 to 128 bytes, no control character (below 32, or 127);
+/// a name is text, so it is also valid UTF-8 (a `Str` always is, the index is checked in `decode_index`). `/` is an ordinary byte here (paths are `vfs`).
+pub fn name_ok(bs:Bytes)->Bool{
+if bs.len()<1 or bs.len()>128{
+return false
+}
+var i=0
+while i<bs.len(){
+let ch=bs.byte_at(i)
+if ch<32 or ch==127{
+return false
+}
+i+=1
+}
+true
+}
+/// The blocks of a root index whose payload has `plen` bytes (at least one).
+fn index_blocks(plen:Int)->Int{
+blocks_needed(20+plen)
+}
+/// The space a store must keep so that every file can be deleted, one after the other, in any order: a delete commit writes two
+/// copies of the smaller index and nothing is ever reclaimed (no GC yet), so deleting the files from the smallest entry up (which
+/// keeps the index the largest at each step, the worst order) costs `2 * sum of index_blocks`. `put_file` leaves at least this much free.
+pub fn delete_reserve(entries:List[cas_fs.FileEntry])->Int{
+var sizes:List[Int]=[]
+var total=0
+for e in entries{
+let sz=2+e.name.byte_len()+40
+sizes.push(sz)
+total+=sz
+}
+sizes.sort()
+var rem=total
+var sum=0
+for sz in sizes{
+rem-=sz
+sum+=2*index_blocks(rem)
+}
+sum
+}
+/// Entries of a root index whose hash was checked: every blob must lie in [`dstart`, `dnext`). The index must be exactly what
+/// `encode_index` writes for those entries (no trailing bytes in the payload, none after it, zero padding): two readers of one
+/// hash then see one index, and `mount_rw` can rewrite a lost copy from the entries.
 fn decode_index(raw:Bytes,dstart:Int,dnext:Int,want:Int)->Res[List[cas_fs.FileEntry],Str]{
 if raw.len()<20{
 return err("corrupt: root index truncated")
@@ -353,13 +397,8 @@ if pos+nlen+40>plen{
 return err("corrupt: index entry body")
 }
 let name_bs=pbytes.slice(pos,pos+nlen)
-var ci=0
-while ci<nlen{
-let ch=name_bs.byte_at(ci)
-if ch<32 or ch==127{
+if not name_ok(name_bs){
 return err("corrupt: control character in an index name")
-}
-ci+=1
 }
 let name=match name_bs.text(){
 some(s)=>s
@@ -377,6 +416,12 @@ return err("corrupt: index entry blocks outside the data region")
 }
 entries.push(cas_fs.FileEntry{name:name,digest:digest,start_block:start_blk,byte_len:byte_len})
 i+=1
+}
+if pos!=plen{
+return err("corrupt: root index payload has trailing bytes")
+}
+if encode_index(entries)!=raw{
+return err("corrupt: root index is not in canonical form (length, padding or header field)")
 }
 ok(entries)
 }
@@ -404,7 +449,7 @@ b.put_bytes(u.root_hash)
 hash.sha256_bytes(b.finish())
 }
 fn empty_fs(h:Hdr)->Fs2{
-Fs2{dead:false,ro:false,uuid:h.uuid,ring:h.ring,nblocks:h.nblocks,reserve_pct:h.reserve_pct,generation:0,max_seen:0,live_slot:h.ring-1,compat:h.compat,ro_compat:h.ro_compat,incompat:h.incompat,root_a:0,root_b:0,root_len:0,data_next:data_start(h.ring),meta_low:meta_top(h.ring,h.nblocks),live:dummy_uber(),entries:[],fb_depth:0,fb_reason:FB_NONE,copies:0,root_copy:0,hdr_copies:0,damaged:0,copy_mask:0,legacy_pending:false}
+Fs2{dead:false,ro:false,uuid:h.uuid,ring:h.ring,nblocks:h.nblocks,reserve_pct:h.reserve_pct,generation:0,max_seen:0,live_slot:h.ring-1,compat:h.compat,ro_compat:h.ro_compat,incompat:h.incompat,root_a:0,root_b:0,root_len:0,data_next:data_start(h.ring),meta_low:meta_top(h.ring,h.nblocks),live:dummy_uber(),entries:[],fb_depth:0,fb_reason:FB_NONE,copies:0,root_copy:0,hdr_copies:0,damaged:0,copy_mask:0,legacy_pending:false,chain_fork:false}
 }
 /// Write one generation: the root index (both copies), the uberblock to the next slot in two label phases, three barriers.
 /// `blob_end` is the end of the data written for this commit (the root index copy A goes there).
@@ -527,8 +572,17 @@ dev.write_blocks(label_start(h.ring,h.nblocks,1),hb)?
 dev.write_blocks(label_start(h.ring,h.nblocks,3),hb)?
 dev.flush()
 }
-/// The header of a device: `(header, number of valid copies)`. L0 first; if it is bad, the ring size is not known, so the other
-/// copies are probed for each allowed ring size. A read error with no valid copy is `io:`.
+/// How many blocks at the end of a device are searched for a header copy when L0 and L1 are lost (a device that grew keeps its
+/// labels where the formatted size put them).
+const HDR_SCAN_WINDOW:Int=8192
+fn has_hdr_magic(blk:Bytes)->Bool{
+blk.len()==block_dev.BLOCK_SIZE and blk.slice(0,8)==HDR_MAGIC.to_bytes()
+}
+/// The header of a device: `(header, number of valid copies)`. L0 first. If it is bad the ring size and the formatted size are
+/// not known, and the other copies are looked for in turn: L1 (its place does not depend on the size of the device), L2 and L3
+/// at the size the device has now, and, for a device that grew since the format, the last `HDR_SCAN_WINDOW` blocks (a block that is
+/// a valid header AND lies where that header says a label is). The recorded size of the header found rules, whatever the device has now.
+/// A read error with no valid copy is `io:`.
 fn read_header[D:block_dev.BlockDevice](dev:D,knob:Int)->Res[(Hdr,Int),Str]{
 var io_seen=false
 var found:Opt[Hdr]=none
@@ -543,15 +597,17 @@ return err(e)
 io_seen=true
 }
 }
+let nbc=dev.block_count()
 if found.is_none(){
+var phase=0
+while phase<2 and found.is_none(){
 for n in[16,8,4,32,64]{
-let nb=dev.block_count()
-if found.is_some()or nb<min_blocks(n){
-continue
-}
 var c=1
 while c<4 and found.is_none(){
-match dev.read_block(label_start(n,nb,c)){
+let take=if phase==0{c==1}else{c>1}
+let lba=label_start(n,nbc,c)
+if take and nbc>=min_blocks(n)and lba>=0 and lba<nbc{
+match dev.read_block(lba){
 ok(blk)=>{
 match decode_hdr(blk){
 some(h)=>{
@@ -569,8 +625,38 @@ return err(e)
 io_seen=true
 }
 }
+}
 c+=1
 }
+}
+phase+=1
+}
+}
+if found.is_none(){
+var p=nbc-1
+let lowest=if nbc>HDR_SCAN_WINDOW{nbc-HDR_SCAN_WINDOW}else{0}
+while p>=lowest and found.is_none(){
+match dev.read_block(p){
+ok(blk)=>{
+if has_hdr_magic(blk){
+match decode_hdr(blk){
+some(h)=>{
+if ring_ok(h.ring)and h.nblocks>=min_blocks(h.ring)and(p==label_start(h.ring,h.nblocks,1)or p==label_start(h.ring,h.nblocks,2)or p==label_start(h.ring,h.nblocks,3)){
+found=some(h)
+}
+}
+none=>{}
+}
+}
+}
+err(e)=>{
+if block_dev.err_kind(e)!=block_dev.K_IO{
+return err(e)
+}
+io_seen=true
+}
+}
+p-=1
 }
 }
 match found{
@@ -690,7 +776,12 @@ decode_index(raw,dstart,u.data_next,u.entry_count)
 pub fn load_root[D:block_dev.BlockDevice](dev:D,h:Hdr,u:Uber,knob:Int)->Res[(List[cas_fs.FileEntry],Int),Str]{
 let ds=data_start(h.ring)
 let mt=meta_top(h.ring,h.nblocks)
-if u.root_len<1 or u.root_a<ds or u.root_a+u.root_len>u.data_next or u.data_next>u.meta_low or u.meta_low>mt or u.root_b<u.meta_low or u.root_b+u.root_len>mt{
+let nb=h.nblocks
+// every field is compared with the device size BEFORE any sum is formed (a sealed uberblock may carry any 64-bit value)
+if u.root_len<1 or u.root_len>nb or u.root_a<ds or u.root_a>nb or u.root_b<0 or u.root_b>nb or u.data_next<0 or u.data_next>nb or u.meta_low<0 or u.meta_low>nb{
+return err("corrupt: uberblock pointers outside the device")
+}
+if u.root_a+u.root_len>u.data_next or u.data_next>u.meta_low or u.meta_low>mt or u.root_b<u.meta_low or u.root_b+u.root_len>mt{
 return err("corrupt: uberblock pointers outside the regions")
 }
 var io_msg=""
@@ -774,9 +865,38 @@ if wrote or pair[0]==0{
 dev.flush()?
 }
 }
-fs.copies=4
-fs.copy_mask=15
+// say only what a read back shows: the root copy A against the root hash, each uberblock copy as the mount would take it
+if fs.root_copy==1{
+match dev.read_blocks(fs.root_a,fs.root_len){
+ok(raw)=>{
+if hash.sha256_bytes(raw)==fs.live.root_hash{
 fs.root_copy=0
+}
+}
+err(_)=>{}
+}
+}
+var mask=0
+var c=0
+while c<4{
+let lba=slot_lba(fs.ring,fs.nblocks,c,fs.live_slot)
+match dev.read_block(lba){
+ok(blk)=>{
+match decode_uber(blk,lba,MUT_NONE){
+some(x)=>{
+if x.gen==fs.live.gen and x.root_hash==fs.live.root_hash and x.uuid==fs.uuid{
+mask=mask|(1<<c)
+}
+}
+none=>{}
+}
+}
+err(_)=>{}
+}
+c+=1
+}
+fs.copy_mask=mask
+fs.copies=popcount4(mask)
 ok(())
 }
 fn legacy_pending_of[D:block_dev.BlockDevice](dev:D)->Bool{
@@ -793,6 +913,63 @@ mount_impl(dev,knob,false)
 /// on it fails with `compat:`. The normal mount fails with `io:` instead: it cannot know that an unreadable copy is not the newest.
 pub fn mount_salvage[D:block_dev.BlockDevice](dev:D)->Res[Fs2,Str]{
 mount_impl(dev,MUT_NONE,true)
+}
+/// The hash chain: a commit stores the link (`link_of`) of the generation that was live when it was written. `chain_ok` is false
+/// for a candidate whose predecessor (the candidate whose link it carries) is in the ring while a generation between the two is
+/// good (its own chain holds and its root verifies): a FORK of the chain. The mount reports it (`Fs2.chain_fork`) and does NOT
+/// skip the candidate: an honest history forks too (a commit cut in flight, never acknowledged, and the commit of the next writer
+/// both follow the same predecessor), and skipping the newest would lose an acknowledged commit, which the seeded tests showed.
+/// Nor is it a defence against a forger: SHA-256 here detects damage, it does not authenticate, and whoever can write the
+/// device can seal a chain too. A predecessor that is not in the ring leaves the candidate unjudged. Verdicts are kept in `cm`
+/// (chain) and `rm` (root).
+fn pred_gen(cands:List[Cand],links:List[Bytes],i:Int)->Int{
+var pred=-1
+var j=0
+while j<cands.len(){
+if cands[j].u.gen<cands[i].u.gen and links[j]==cands[i].u.prev_sum and cands[j].u.gen>pred{
+pred=cands[j].u.gen
+}
+j+=1
+}
+pred
+}
+fn root_good[D:block_dev.BlockDevice](dev:D,h:Hdr,cands:List[Cand],i:Int,mut rm:List[Int],knob:Int)->Res[Bool,Str]{
+if rm[i]>=0{
+return ok(rm[i]==1)
+}
+var good=true
+match load_root(dev,h,cands[i].u,knob){
+ok(_)=>{}
+err(e)=>{
+if block_dev.err_kind(e)==block_dev.K_IO{
+return err(e)
+}
+good=false
+}
+}
+rm[i]=if good{1}else{0}
+ok(good)
+}
+fn chain_ok[D:block_dev.BlockDevice](dev:D,h:Hdr,cands:List[Cand],links:List[Bytes],i:Int,mut cm:List[Int],mut rm:List[Int],knob:Int)->Res[Bool,Str]{
+if cm[i]>=0{
+return ok(cm[i]==1)
+}
+var res=true
+let pred=pred_gen(cands,links,i)
+if pred>=0{
+var j=0
+while j<cands.len() and res{
+let g=cands[j].u.gen
+if g>pred and g<cands[i].u.gen{
+if chain_ok(dev,h,cands,links,j,mut cm,mut rm,knob)? and root_good(dev,h,cands,j,mut rm,knob)?{
+res=false
+}
+}
+j+=1
+}
+}
+cm[i]=if res{1}else{0}
+ok(res)
 }
 fn mount_impl[D:block_dev.BlockDevice](dev:D,knob:Int,tolerant:Bool)->Res[Fs2,Str]{
 let info=dev.info()
@@ -845,6 +1022,14 @@ max_seen=c.u.gen
 }
 }
 var remaining:List[Cand]=sc.cands
+var links:List[Bytes]=[]
+var cm:List[Int]=[]
+var rm:List[Int]=[]
+for c in sc.cands{
+links.push(link_of(c.u))
+cm.push(-1)
+rm.push(-1)
+}
 var tried=0
 var reason=FB_NONE
 var skip_next=false
@@ -898,6 +1083,11 @@ fs.root_copy=r.1
 fs.hdr_copies=hh.1
 fs.damaged=sc.damaged
 fs.legacy_pending=legacy_pending_of(dev)
+var ci=0
+while ci<sc.cands.len() and not(sc.cands[ci].u.gen==u.gen and sc.cands[ci].u.root_hash==u.root_hash){
+ci+=1
+}
+fs.chain_fork=not chain_ok(dev,h,sc.cands,links,ci,mut cm,mut rm,knob)?
 return ok(fs)
 }
 err(e)=>{
@@ -949,8 +1139,8 @@ return err(dead_err())
 if fs.ro{
 return err("compat: read-only mount")
 }
-if name.byte_len()==0 or name.byte_len()>128{
-return err("arg: filename length must be 1..=128 bytes")
+if not name_ok(name.to_bytes()){
+return err("arg: a file name is 1 to 128 bytes with no control character")
 }
 let digest=hash.sha256_bytes(data)
 var blob_start=0
@@ -984,6 +1174,17 @@ updated.push(e)
 }
 }
 updated.push(cas_fs.FileEntry{name:name,digest:digest,start_block:blob_start,byte_len:data.len()})
+// EVERY commit eats two copies of the root index and nothing is given back: a commit may leave the store only if what stays
+// free still pays for deleting all its files one by one (`delete_reserve`); a blob, a dedup put, a zero-length file all count
+if knob!=MUT_RESERVE_ZERO{
+var plen=0
+for e in updated{
+plen+=2+e.name.byte_len()+40
+}
+if fs.meta_low-next_free-2*index_blocks(plen)<delete_reserve(updated){
+return err("full: out of space: the commit would leave less room than deleting the files needs (the reserve)")
+}
+}
 match put_io(mut dev,mut fs,updated,data,blob_start,found_dedup,next_free,knob){
 ok(_)=>ok(digest)
 err(e)=>{
@@ -1428,7 +1629,9 @@ assert block_dev.err_kind(format(mut tiny).unwrap_err())==block_dev.K_ARG
 assert format_with(mut tiny,4,5).is_ok()
 assert block_dev.err_kind(format_with(mut tiny,5,5).unwrap_err())==block_dev.K_ARG
 }
-/// Fill a store to the reserve with 3-block files, then try the commits that need no data: true when they work.
+/// Fill a store to the reserve with 3-block files, then try the commits that need no data: true when they work. Every commit eats
+/// two copies of the root index, so what a full store promises is the way out: a put of new data is refused with `full:`, and every
+/// file can then be deleted, one after the other, whatever the order.
 pub fn reserve_probe(knob:Int)->Bool{
 var dev=block_dev.new_mem_dev(128).unwrap()
 var fs=format(mut dev).unwrap()
@@ -1437,9 +1640,9 @@ var full=false
 while i<40 and not full{
 match put_file_k(mut dev,mut fs,"f{i}",fill(1400,i),knob){
 ok(_)=>{}
-err(_)=>{
+err(e)=>{
 full=true
-if fs.dead{
+if fs.dead or block_dev.err_kind(e)!=block_dev.K_FULL{
 return false
 }
 }
@@ -1449,20 +1652,22 @@ i+=1
 if not full or i<5{
 return false
 }
-// a put of new data is refused, a rename-like put (same content) and a delete still commit
 if put_file_k(mut dev,mut fs,"big",fill(1400,99),knob).is_ok(){
 return false
 }
-if put_file_k(mut dev,mut fs,"copy",fill(1400,0),knob).is_err(){
+let n=i-1
+// the order that hurts most is the one that keeps the index large: the newest names first
+var k=n-1
+while k>=0{
+if delete_file_k(mut dev,mut fs,"f{k}",knob).is_err(){
 return false
 }
-if delete_file_k(mut dev,mut fs,"f1",knob).is_err(){
-return false
+k-=1
 }
 let m=mount(dev).unwrap()
-list_files(m).len()==i-1 and read_file(dev,m,"copy").unwrap()==fill(1400,0)
+list_files(m).len()==0 and m.generation==fs.generation
 }
-test"cas_fs2 reserve: a full device refuses data but still commits a delete and a dedup put; without the reserve it cannot"{
+test"cas_fs2 reserve: a full device refuses data but every file can still be deleted, one by one; without the reserve it cannot"{
 assert reserve_probe(MUT_NONE)
 assert not reserve_probe(MUT_RESERVE_ZERO)
 }
