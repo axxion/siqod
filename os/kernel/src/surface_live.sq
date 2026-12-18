@@ -5,6 +5,7 @@
 // - Capability-gated Clipboard service: paste requires BOTH focused client AND server-armed one-shot user keystroke
 use std.x86
 use arch_x86.pml4
+use kernel_core.surface_map
 use pkg.phase6_ipc
 pub const SURF_MAX:Int=32
 pub const MAX_SURF_W:U64=1920
@@ -51,7 +52,7 @@ const CLIP_LEN:Int=0
 const CLIP_ARMED:Int=1
 const CLIP_ARMED_SURF:Int=2
 const CLIP_DATA_OFF:U64=64
-fn bit_u64_nopanic(b:Int)->U64!noalloc!nopanic{
+pub fn bit_u64_nopanic(b:Int)->U64!noalloc!nopanic{
 var cur:U64=1
 var k:Int=0
 let n=b&63
@@ -60,6 +61,15 @@ cur=cur<<1
 k=k.wrap_add(1)
 }
 cur
+}
+/// A pid below 16 as an `Int`, without a checked conversion (`!nopanic` code may not call `to`).
+fn pid_to_int_nopanic(v:U64)->Int!noalloc!nopanic{
+var r:Int=0
+if(v&1)!=0{r=r.wrap_add(1)}
+if(v&2)!=0{r=r.wrap_add(2)}
+if(v&4)!=0{r=r.wrap_add(4)}
+if(v&8)!=0{r=r.wrap_add(8)}
+r
 }
 fn bitmap_is_used(tbl:Ptr[U64],pg:Int)->Bool!unsafe!noalloc!nopanic{
 unsafe{
@@ -138,7 +148,8 @@ tbl.offset(PID_QUOTA_BASE+pid.to[Int]()).write_volatile(quota_bytes)
 }
 }
 /// Allocate a new shared-memory surface up to 1920x1080 from the `mm` page pool, enforcing per-PID quota.
-pub fn surf_create(surf_tbl_pa:U64,surf_pool_pa:U64,owner_eid:U64,owner_pid:U64,w:U64,h:U64,stride:U64,fmt:U64)->U64!unsafe{
+/// F3: Single-ID ownership (`owner_pid` only).
+pub fn surf_create(surf_tbl_pa:U64,surf_pool_pa:U64,owner_pid:U64,w:U64,h:U64,stride:U64,fmt:U64)->U64!unsafe{
 if surf_tbl_pa==0 or surf_pool_pa==0 or w==0 or h==0 or w>MAX_SURF_W or h>MAX_SURF_H or stride<w or stride>MAX_SURF_W or fmt>1 or owner_pid>=16{
 return phase6_ipc.IPC_ERR_EINVAL
 }
@@ -167,7 +178,7 @@ return ERR_ENOMEM
 }
 let pa=surf_pool_pa+first_pg.to[U64]()*4096
 tbl.offset(off+SF_ACTIVE).write_volatile(1)
-tbl.offset(off+SF_OWNER_EID).write_volatile(owner_eid)
+tbl.offset(off+SF_OWNER_EID).write_volatile(owner_pid)
 tbl.offset(off+SF_PHYS_PA).write_volatile(pa)
 tbl.offset(off+SF_WIDTH).write_volatile(w)
 tbl.offset(off+SF_HEIGHT).write_volatile(h)
@@ -209,7 +220,21 @@ let npages=tbl.offset(off+SF_NUM_PAGES).read_volatile()
 let perms=if writable{pml4.user_rw()}else{pml4.user_ro()}
 let pd_p:Ptr[U64]=Ptr.from_addr(surf_pd_pa)
 let pd_base=sid.to[Int]()*8
-if npages<=512{
+// This caller's own page-table page for this surface (one per process and surface: a RW and a RO mapper never share
+// leaf entries): cleared whole, then filled, so no entry of an earlier surface of the same slot stays mapped
+var ci=0
+while ci<8{
+pd_p.offset(pd_base+ci).write_volatile(0)
+ci+=1
+}
+let pt_clr:Ptr[U64]=Ptr.from_addr(surf_pt_pa)
+var zi0=0
+while zi0<512{
+pt_clr.offset(zi0).write_volatile(0)
+zi0+=1
+}
+let plan=surface_map.plan_surface_map(npages)
+if plan.huge_2m==0{
 let pt_p:Ptr[U64]=Ptr.from_addr(surf_pt_pa)
 var pg:U64=0
 while pg<npages{
@@ -222,16 +247,30 @@ pg+=1
 }
 pd_p.offset(pd_base).write_volatile(surf_pt_pa|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
 }else{
-// Large surface (>2 MiB, up to 1920x1080 = 8.29 MiB): map with 2 MiB huge pages
-let n2m=(npages+511)/512
+// Large surface (>2 MiB): map full 2 MiB chunks as 2 MiB pages, and the tail (<512 pages) as 4 KiB pages (never over-map!)
+let full_2m=plan.huge_2m
+let tail_4k=plan.small_4k
 var m:U64=0
-while m<n2m and m<8{
+while m<full_2m and m<8{
 let leaf=match pml4.make_leaf_entry(phys_pa+m*pml4.PAGE_2M,perms,true){
 ok(e)=>e
 err(_)=>return phase6_ipc.IPC_ERR_EINVAL
 }
 pd_p.offset(pd_base+m.to[Int]()).write_volatile(leaf)
 m+=1
+}
+if tail_4k>0 and m<8{
+let pt_p:Ptr[U64]=Ptr.from_addr(surf_pt_pa)
+var pg:U64=0
+while pg<tail_4k{
+let leaf=match pml4.make_leaf_entry(phys_pa+m*pml4.PAGE_2M+pg*4096,perms,false){
+ok(e)=>e
+err(_)=>return phase6_ipc.IPC_ERR_EINVAL
+}
+pt_p.offset(pg.to[Int]()).write_volatile(leaf)
+pg+=1
+}
+pd_p.offset(pd_base+m.to[Int]()).write_volatile(surf_pt_pa|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
 }
 }
 let pml4_p:Ptr[U64]=Ptr.from_addr(cur_cr3&pml4.ADDR_MASK)
@@ -325,33 +364,91 @@ tbl.offset(PID_USED_BASE.wrap_add(pid_i)).write_volatile(if pu>=bytes{pu.wrap_su
 }
 }
 }
-/// Destroy surface `sid` and reclaim its `mm` pool pages + per-PID quota.
-pub fn surf_destroy(surf_tbl_pa:U64,sid:U64)->U64!unsafe{
+/// Unmap surface `sid` from every process: clears its 8 page-directory entries in each of the 16 per-process directories and
+/// reloads CR3 so the running process drops its translations. Without this a destroyed surface stays readable through the
+/// mapping of a process that held it (the display server), after its pool pages were handed to another surface.
+fn unmap_sid_everywhere(surf_pd_pool_pa:U64,sid:Int)!unsafe!ring0!noalloc!nopanic{
+unsafe{
+if surf_pd_pool_pa!=0 and sid>=0 and sid<SURF_MAX{
+var pid:U64=0
+while pid<16{
+let pd:Ptr[U64]=Ptr.from_addr(surf_pd_pool_pa.wrap_add(pid.wrap_mul(4096)))
+var m:Int=0
+while m<8{
+pd.offset(sid.wrap_mul(8).wrap_add(m)).write_volatile(0)
+m=m.wrap_add(1)
+}
+pid=pid.wrap_add(1)
+}
+x86.write_cr3(x86.read_cr3())
+}
+}
+}
+/// The ONE release path of a surface (explicit destroy, `#PF` of the owner, normal `SYS_EXIT` of the owner): unmap it from
+/// every process, then free its pool pages and its quota. The caller revokes the capabilities bound to `sid`.
+fn release_surface_nopanic(tbl:Ptr[U64],surf_pd_pool_pa:U64,sid:Int)!unsafe!ring0!noalloc!nopanic{
+unmap_sid_everywhere(surf_pd_pool_pa,sid)
+destroy_slot_nopanic(tbl,sid)
+}
+/// Destroy surface `sid` and reclaim its `mm` pool pages + per-PID quota (same release path as the owner's exit).
+pub fn surf_destroy(surf_tbl_pa:U64,surf_pd_pool_pa:U64,sid:U64)->U64!unsafe!ring0{
 if surf_tbl_pa==0 or sid>=SURF_MAX.to[U64](){
 return phase6_ipc.IPC_ERR_EINVAL
 }
 unsafe{
 let tbl:Ptr[U64]=Ptr.from_addr(surf_tbl_pa)
-destroy_slot_nopanic(tbl,sid.to[Int]())
+release_surface_nopanic(tbl,surf_pd_pool_pa,sid.to[Int]())
 0
 }
 }
-/// `!noalloc !nopanic` dead-client cleanup called on Ring 3 `#PF`: frees all surfaces owned by `owner_eid`.
-pub fn cleanup_pid_surfaces_nopanic(surf_tbl_pa:U64,owner_eid:U64)!unsafe!noalloc!nopanic{
+/// Release the surfaces owned by `owner_pid` through the same release path as `surf_destroy`; used on the `#PF` of the owner
+/// (`handover=false`: everything goes) and on its normal `SYS_EXIT` (`handover=true`). A program that creates a window and exits
+/// leaves the picture to the display server it granted the surface to (the exec is synchronous: the client is gone before the
+/// server composites), so on a normal exit a surface granted read-only to a live display server is HANDED OVER to it (it
+/// becomes the owner, its mapping and its capability stay, the quota bytes move with it); everything else is released.
+/// Returns a bit set (bit `sid`) of the released surfaces so the caller can revoke the capabilities bound to them.
+pub fn cleanup_pid_surfaces_nopanic(surf_tbl_pa:U64,surf_pd_pool_pa:U64,owner_pid:U64,handover:Bool)->U64!unsafe!ring0!noalloc!nopanic{
+var released:U64=0
 if surf_tbl_pa==0{
-return
+return 0
 }
 unsafe{
 let tbl:Ptr[U64]=Ptr.from_addr(surf_tbl_pa)
 var sid:Int=0
 while sid<SURF_MAX{
 let off=sid.wrap_mul(SURF_STRIDE_WORDS)
-if tbl.offset(off.wrap_add(SF_ACTIVE)).read_volatile()!=0 and tbl.offset(off.wrap_add(SF_OWNER_EID)).read_volatile()==owner_eid{
-destroy_slot_nopanic(tbl,sid)
+if tbl.offset(off.wrap_add(SF_ACTIVE)).read_volatile()!=0 and tbl.offset(off.wrap_add(SF_OWNER_PID)).read_volatile()==owner_pid{
+let ro=tbl.offset(off.wrap_add(SF_RO_PID)).read_volatile()
+if handover and ro!=0 and ro<16 and ro!=owner_pid{
+let bytes=tbl.offset(off.wrap_add(SF_NUM_PAGES)).read_volatile().wrap_mul(4096)
+let oi=pid_to_int_nopanic(owner_pid)
+let ni=pid_to_int_nopanic(ro)
+if oi<16{
+let ou=tbl.offset(PID_USED_BASE.wrap_add(oi)).read_volatile()
+tbl.offset(PID_USED_BASE.wrap_add(oi)).write_volatile(if ou>=bytes{ou.wrap_sub(bytes)}else{0})
+}
+tbl.offset(PID_USED_BASE.wrap_add(ni)).write_volatile(tbl.offset(PID_USED_BASE.wrap_add(ni)).read_volatile().wrap_add(bytes))
+tbl.offset(off.wrap_add(SF_OWNER_PID)).write_volatile(ro)
+}else{
+release_surface_nopanic(tbl,surf_pd_pool_pa,sid)
+released=released|bit_u64_nopanic(sid)
+}
 }
 sid=sid.wrap_add(1)
 }
+// The exiting process leaves nothing mapped: its whole directory page (also the read-only mappings of other
+// processes' surfaces) is cleared, so a later process that gets this pid sees none of them
+if surf_pd_pool_pa!=0 and owner_pid<16{
+let pd:Ptr[U64]=Ptr.from_addr(surf_pd_pool_pa.wrap_add(owner_pid.wrap_mul(4096)))
+var zi:Int=0
+while zi<512{
+pd.offset(zi).write_volatile(0)
+zi=zi.wrap_add(1)
 }
+x86.write_cr3(x86.read_cr3())
+}
+}
+released
 }
 /// Write 4 x U64 `[active_count, used_bytes, freed_bytes, pid_quota_bytes]` into `dst_pa`.
 pub fn surf_stats_write(surf_tbl_pa:U64,pid:U64,dst_pa:U64)->U64!unsafe{

@@ -7,7 +7,7 @@
 #   3. Surface close -> `mm` pool memory reclamation verified via `SURF_STATS` (`SURF_MEM_RECLAIMED_OK`).
 #   4. Clipboard positive (`CLIP_COPY_OK`, `CLIP_PASTE_OK`) and negative tests:
 #      - unarmed paste & unauthorized `CLIP_ARM_PASTE` -> EACCES (`CLIP_NO_USER_ACTION_EACCES_OK`)
-#      - background/unfocused client paste -> EACCES (`CLIP_BG_EACCES_OK`)
+#      - background/unfocused client paste -> EACCES (`CLIP_BG_EACCES_OK`), a client naming the focused surface it does not own -> EACCES (`CLIP_FOREIGN_SID_EACCES_OK`)
 #   5. QEMU monitor `screendump` PPM pixel verification after move & resize:
 #      - Trusted top bar (y=0..23) intact with 3 taskbar badges & 0 client pixels.
 #      - Moved RED pixels at (120..199, 60..99).
@@ -199,6 +199,7 @@ check_line "$LOG" "QUOTA_EXCEEDED_OK" 26
 check_line "$LOG" "CLIP_COPY_OK" 27
 check_line "$LOG" "CLIP_NO_USER_ACTION_EACCES_OK" 28
 check_line "$LOG" "CLIP_BG_EACCES_OK" 29
+check_line "$LOG" "CLIP_FOREIGN_SID_EACCES_OK" 29
 check_line "$LOG" "CLIP_PASTE_OK" 30
 check_line "$LOG" "SURF_MEM_RECLAIMED_OK" 31
 check_line "$LOG" "DESKTOP_SRV_OK windows=3 resized=200x160" 32

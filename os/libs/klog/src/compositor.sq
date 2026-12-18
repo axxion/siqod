@@ -64,19 +64,32 @@ cursor_y:screen_h/2,
 trusted_clip_count:0,
 }
 }
+/// `a + b` that saturates instead of overflowing: a window origin or size an untrusted client chose can be any `Int`.
+pub fn sat_add(a:Int,b:Int)->Int{
+if b>0 and a>Int.max_value()-b{
+return Int.max_value()
+}
+if b<0 and a<Int.min_value()-b{
+return Int.min_value()
+}
+a+b
+}
 pub fn rect_intersect(a:Rect,b:Rect)->Opt[Rect]{
 let x0=if a.x>b.x{a.x}else{b.x}
 let y0=if a.y>b.y{a.y}else{b.y}
-let ax1=a.x+a.w
-let bx1=b.x+b.w
+let ax1=sat_add(a.x,a.w)
+let bx1=sat_add(b.x,b.w)
 let x1=if ax1<bx1{ax1}else{bx1}
-let ay1=a.y+a.h
-let by1=b.y+b.h
+let ay1=sat_add(a.y,a.h)
+let by1=sat_add(b.y,b.h)
 let y1=if ay1<by1{ay1}else{by1}
 if x1<=x0 or y1<=y0{
 return none
 }
-some(Rect{x:x0,y:y0,w:x1-x0,h:y1-y0})
+// the edges are ordered here (x1>x0, y1>y0), but x1-x0 can still exceed `Int` for a rectangle that spans the whole range: clamp
+let w=if x0<0 and x1>Int.max_value()+x0{Int.max_value()}else{x1-x0}
+let h=if y0<0 and y1>Int.max_value()+y0{Int.max_value()}else{y1-y0}
+some(Rect{x:x0,y:y0,w:w,h:h})
 }
 /// Clip a client destination rectangle against the untrusted client region (`y >= TRUSTED_BAR_H`).
 /// Returns `(clipped_rect, clipped_by_trusted_bar)`.
@@ -88,7 +101,15 @@ let touched_trusted=r.y<TRUSTED_BAR_H
 let allowed=Rect{x:0,y:TRUSTED_BAR_H,w:screen_w,h:screen_h-TRUSTED_BAR_H}
 (rect_intersect(r,allowed),touched_trusted)
 }
-pub fn add_window(mut st:CompositorState,id:Int,name:Str,x:Int,y:Int,w:Int,h:Int,z:Int){
+fn clamp_int(v:Int,lo:Int,hi:Int)->Int{
+if v<lo{lo}else if v>hi{hi}else{v}
+}
+pub fn add_window(mut st:CompositorState,id:Int,name:Str,x_in:Int,y_in:Int,w_in:Int,h_in:Int,z:Int){
+// origin and size come from an untrusted client: bounded so that no later sum or difference can overflow (the edges are clipped to the screen when drawn)
+let x=clamp_int(x_in,-65536,65536)
+let y=clamp_int(y_in,-65536,65536)
+let w=clamp_int(w_in,0,65536)
+let h=clamp_int(h_in,0,65536)
 st.windows.push(WindowSurf{
 id:id,
 name:name,
@@ -169,7 +190,7 @@ return none
 var best_id=-1
 var best_z=-2147483647
 for win in st.windows{
-if win.alive and not win.minimized and mx>=win.x and mx<win.x+win.w and my>=win.y and my<win.y+win.h{
+if win.alive and not win.minimized and mx>=win.x and my>=win.y and mx-win.x<win.w and my-win.y<win.h{
 if win.z>=best_z{
 best_z=win.z
 best_id=win.id
@@ -231,7 +252,7 @@ for idx in idxs{
 let w=st.windows[idx]
 match rect_intersect(Rect{x:w.dmg_x,y:w.dmg_y,w:w.dmg_w,h:w.dmg_h},Rect{x:0,y:0,w:w.w,h:w.h}){
 some(sd)=>{
-let dst_raw=Rect{x:w.x+sd.x,y:w.y+sd.y,w:sd.w,h:sd.h}
+let dst_raw=Rect{x:sat_add(w.x,sd.x),y:sat_add(w.y,sd.y),w:sd.w,h:sd.h}
 let cr=clip_to_client_area(st.screen_w,st.screen_h,dst_raw)
 if cr.1{
 st.trusted_clip_count=st.trusted_clip_count.wrap_add(1)
@@ -267,10 +288,13 @@ var i=0
 while i<st.windows.len(){
 if st.windows[i].id==id and st.windows[i].alive{
 var w=st.windows[i]
-var nx=w.x+dx
-var ny=w.y+dy
+var nx=sat_add(w.x,dx)
+var ny=sat_add(w.y,dy)
 if nx<0{nx=0}
 if ny<TRUSTED_BAR_H{ny=TRUSTED_BAR_H}
+// a window can be moved to the screen edge but never so far that its own far edge leaves the representable range
+if nx>st.screen_w{nx=st.screen_w}
+if ny>st.screen_h{ny=st.screen_h}
 w.x=nx
 w.y=ny
 w.has_damage=true
@@ -471,4 +495,22 @@ assert op.dst_x+op.w<=1280
 if y<TRUSTED_BAR_H{
 assert st.trusted_clip_count==1
 }
+}
+test"compositor: extreme window origins, sizes and moves never overflow and never draw outside the screen or the trusted bar"{
+var st=new_compositor(1280,800)
+add_window(mut st,1,"w",Int.max_value(),Int.min_value(),Int.max_value(),Int.max_value(),0)
+add_window(mut st,2,"v",Int.min_value(),Int.max_value(),Int.max_value(),Int.max_value(),1)
+add_window(mut st,3,"u",-10,10,200,100,2)
+let _m=move_window(mut st,1,Int.max_value(),Int.min_value())
+let _n=move_window(mut st,3,Int.min_value(),Int.max_value())
+let _d=mark_damage(mut st,2,Int.min_value(),Int.min_value(),Int.max_value(),Int.max_value())
+let plan=build_composite_plan(mut st)
+for op in plan{
+assert op.dst_x>=0 and op.dst_y>=TRUSTED_BAR_H and op.w>0 and op.h>0
+assert op.dst_x<1280 and op.dst_y<800 and op.dst_x+op.w<=1280 and op.dst_y+op.h<=800
+assert op.src_x>=0 and op.src_y>=0
+}
+assert sat_add(Int.max_value(),1)==Int.max_value()and sat_add(Int.min_value(),-1)==Int.min_value()and sat_add(3,4)==7
+assert rect_intersect(Rect{x:-5,y:-5,w:Int.max_value(),h:Int.max_value()},Rect{x:0,y:0,w:10,h:10}).is_some()
+assert hit_test_mouse(st,Int.max_value(),Int.min_value()).is_none()
 }

@@ -463,7 +463,9 @@ let off=base.wrap_add(i.wrap_mul(CS_STRIDE))
 let act=tbl.offset(off.wrap_add(CS_ACTIVE)).read_volatile()
 let knd=tbl.offset(off.wrap_add(CS_KIND)).read_volatile()
 let rts=tbl.offset(off.wrap_add(CS_RIGHTS)).read_volatile()
-if act!=0 and knd==req_kind and(rts&16)!=0{
+let obj=tbl.offset(off.wrap_add(CS_OBJ)).read_volatile()
+// Scope is never widened: a slot bound to one object (a path, a host, a surface) cannot seed an unscoped child slot
+if act!=0 and knd==req_kind and(rts&16)!=0 and(cspace.slot_obj_unscoped(obj)or(knd==cspace.KIND_SURFACE and obj==cspace.OBJ_SURF_CREATE)){
 held=held|rts
 }
 i=i.wrap_add(1)
@@ -511,6 +513,20 @@ i=i.wrap_add(1)
 }
 pid=pid.wrap_add(1)
 }
+}
+}
+/// The release of every surface of `pid` (its `#PF` and its normal exit): the one path of `surface_live`, then the
+/// capabilities bound to each released surface id are revoked in every process (no id reuse under a stale capability).
+fn release_pid_surfaces(gs:Ptr[U64],pid:U64,handover:Bool)!unsafe!ring0!noalloc!nopanic{
+let released=surface_live.cleanup_pid_surfaces_nopanic(gs.offset(GS_SURF_TBL_PA).read_volatile(),gs.offset(GS_SURF_PD_POOL).read_volatile(),pid,handover)
+var sid:Int=0
+var sid_u:U64=0
+while sid<surface_live.SURF_MAX{
+if(released&surface_live.bit_u64_nopanic(sid))!=0{
+cspace_revoke_obj_all_nopanic(gs,cspace.KIND_SURFACE,sid_u)
+}
+sid=sid.wrap_add(1)
+sid_u=sid_u.wrap_add(1)
 }
 }
 fn cspace_mint_slot(gs:Ptr[U64],pid:U64,kind:U64,obj_id:U64,rights:U64)->U64!unsafe!noalloc!nopanic{
@@ -721,7 +737,7 @@ gs.offset(GS_SAVE_R14).write_volatile(gs.offset(base.wrap_add(9)).read_volatile(
 gs.offset(GS_SAVE_R15).write_volatile(gs.offset(base.wrap_add(10)).read_volatile())
 let freed_bit=gs.offset(base.wrap_add(11)).read_volatile()
 gs.offset(GS_SLICE_BITMAP).write_volatile(gs.offset(GS_SLICE_BITMAP).read_volatile()&~freed_bit)
-surface_live.cleanup_pid_surfaces_nopanic(gs.offset(GS_SURF_TBL_PA).read_volatile(),gs.offset(GS_CUR_EXEC_ID).read_volatile())
+release_pid_surfaces(gs,cur_pid,false)
 cspace_clear_pid(gs,cur_pid)
 gs.offset(GS_CUR_PID).write_volatile(p_pid)
 gs.offset(GS_CUR_EXEC_ID).write_volatile(gs.offset(base.wrap_add(13)).read_volatile())
@@ -952,7 +968,7 @@ return false
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_FB,0,2)
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_INPUT,0,1)
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_EXEC,0,4)
-let _=cspace_mint_slot(gs,child_pid,cspace.KIND_SURFACE,0xFFFFFFFFFFFFFFFE,3|16)
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_SURFACE,cspace.OBJ_SURF_CREATE,3|16)
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_CLIPBOARD,0,3|16)
 return true
 }
@@ -991,13 +1007,15 @@ let _=cspace_mint_slot(gs,child_pid,cspace.KIND_FS,0,3|drv)
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_NET,0,3|drv)
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_EXEC,0,4|drv)
 if is_shell{
-if not cspace_has_derivable(gs,parent_pid,cspace.KIND_INPUT,1|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_FB,2|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_SURFACE,2|drv){
+if not cspace_has_derivable(gs,parent_pid,cspace.KIND_INPUT,1|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_FB,2|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_SURFACE,3|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_CLIPBOARD,3|drv){
 cspace_clear_pid(gs,child_pid)
 return false
 }
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_INPUT,0,1|drv)
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_FB,0,2|drv)
-let _=cspace_mint_slot(gs,child_pid,cspace.KIND_SURFACE,0xFFFFFFFFFFFFFFFE,2|drv)
+// The shell is the user's launcher of the desktop: it holds the surface factory and the clipboard (with derive) so the servers it starts can be handed them
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_SURFACE,cspace.OBJ_SURF_CREATE,3|drv)
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_CLIPBOARD,0,3|drv)
 }
 true
 }
@@ -1182,7 +1200,7 @@ let sw=dp.offset(0).read_volatile()
 let sh=dp.offset(1).read_volatile()
 let sstr=dp.offset(2).read_volatile()
 let sfmt=dp.offset(3).read_volatile()
-let sid=surface_live.surf_create(gs.offset(GS_SURF_TBL_PA).read_volatile(),gs.offset(GS_SURF_POOL_PA).read_volatile(),gs.offset(GS_CUR_EXEC_ID).read_volatile(),cur_pid,sw,sh,sstr,sfmt)
+let sid=surface_live.surf_create(gs.offset(GS_SURF_TBL_PA).read_volatile(),gs.offset(GS_SURF_POOL_PA).read_volatile(),cur_pid,sw,sh,sstr,sfmt)
 if sid<surface_live.SURF_MAX.to[U64](){
 let _=cspace_mint_slot(gs,cur_pid,cspace.KIND_SURFACE,sid,3)
 }
@@ -1201,7 +1219,7 @@ return write_len
 let pd_pool=gs.offset(GS_SURF_PD_POOL).read_volatile()
 let pt_pool=gs.offset(GS_SURF_PT_POOL).read_volatile()
 let spd=if pd_pool!=0 and cur_pid<16{pd_pool+cur_pid*4096}else{0}
-let spt=if pt_pool!=0 and sid<surface_live.SURF_MAX.to[U64](){pt_pool+sid*4096}else{0}
+let spt=if pt_pool!=0 and sid<surface_live.SURF_MAX.to[U64]()and cur_pid<16{pt_pool+(cur_pid*32+sid)*4096}else{0}
 let rc=surface_live.surf_map(cur_cr3,gs.offset(GS_SURF_TBL_PA).read_volatile(),spd,spt,sid,writable)
 h.offset(1).write_volatile(rc)
 return write_len
@@ -1249,13 +1267,9 @@ gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).rea
 h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
 return write_len
 }
-let rc=surface_live.surf_destroy(gs.offset(GS_SURF_TBL_PA).read_volatile(),sid)
+let rc=surface_live.surf_destroy(gs.offset(GS_SURF_TBL_PA).read_volatile(),gs.offset(GS_SURF_PD_POOL).read_volatile(),sid)
 if rc==0{
 cspace_revoke_obj_all_nopanic(gs,cspace.KIND_SURFACE,sid)
-let pt_pool=gs.offset(GS_SURF_PT_POOL).read_volatile()
-if pt_pool!=0 and sid<surface_live.SURF_MAX.to[U64](){
-zero_page(pt_pool+sid*4096)
-}
 }
 h.offset(1).write_volatile(rc)
 return write_len
@@ -1276,6 +1290,11 @@ return write_len
 if op==24{
 let caller_sid=h.offset(2).read_volatile()
 let cap_len=h.offset(3).read_volatile()
+if not cspace_has(gs,cur_pid,cspace.KIND_SURFACE,caller_sid,2){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
+return write_len
+}
 let rc=surface_live.clip_paste(gs.offset(GS_CLIP_PA).read_volatile(),gs.offset(GS_FOCUSED_SURF).read_volatile(),caller_sid,ipc_pa+64,cap_len)
 h.offset(1).write_volatile(rc)
 return write_len
@@ -1573,7 +1592,7 @@ return cspace.encode_handle(cur_pid,1)
 }
 // 9. SYS_DMA_ALLOC(pages, hint_va) — T8 (R4-F-017): honors requested `pages` from per-owner disjoint pool
 if num==syscall.SYS_DMA_ALLOC{
-if not cspace_has(gs,cur_pid,cspace.KIND_DEVICE,cspace.OBJ_ANY,2){
+if not cspace_has(gs,cur_pid,cspace.KIND_DEVICE,gs.offset(GS_VIRTIO_BDF).read_volatile(),2){
 gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
 return syscall.ERR_EACCES
 }
@@ -1656,11 +1675,11 @@ return ui_live.wait_next_frame(gs.offset(GS_HPET_BASE).read_volatile(),gs.offset
 }
 // Phase 14b direct syscalls (22..27, appended at end of ABI table)
 if num==syscall.SYS_SURF_CREATE{
-if not cspace_has(gs,cur_pid,cspace.KIND_SURFACE,cspace.OBJ_ANY,2){
+if not cspace_has(gs,cur_pid,cspace.KIND_SURFACE,cspace.OBJ_SURF_CREATE,2){
 gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
 return syscall.ERR_EACCES
 }
-let sid=surface_live.surf_create(gs.offset(GS_SURF_TBL_PA).read_volatile(),gs.offset(GS_SURF_POOL_PA).read_volatile(),gs.offset(GS_CUR_EXEC_ID).read_volatile(),cur_pid,a0,a1,a2,a3)
+let sid=surface_live.surf_create(gs.offset(GS_SURF_TBL_PA).read_volatile(),gs.offset(GS_SURF_POOL_PA).read_volatile(),cur_pid,a0,a1,a2,a3)
 if sid<surface_live.SURF_MAX.to[U64](){
 let _=cspace_mint_slot(gs,cur_pid,cspace.KIND_SURFACE,sid,3)
 }
@@ -1675,11 +1694,12 @@ return syscall.ERR_EACCES
 let pd_pool=gs.offset(GS_SURF_PD_POOL).read_volatile()
 let pt_pool=gs.offset(GS_SURF_PT_POOL).read_volatile()
 let spd=if pd_pool!=0 and cur_pid<16{pd_pool+cur_pid*4096}else{0}
-let spt=if pt_pool!=0 and a0<surface_live.SURF_MAX.to[U64](){pt_pool+a0*4096}else{0}
+let spt=if pt_pool!=0 and a0<surface_live.SURF_MAX.to[U64]()and cur_pid<16{pt_pool+(cur_pid*32+a0)*4096}else{0}
 return surface_live.surf_map(x86.read_cr3(),gs.offset(GS_SURF_TBL_PA).read_volatile(),spd,spt,a0,a1!=0)
 }
 if num==syscall.SYS_SURF_GRANT_RO{
-if not cspace_has(gs,cur_pid,cspace.KIND_SURFACE,a0,2){
+let disp_pid=gs.offset(GS_DISPLAY_PID).read_volatile()
+if disp_pid==0 or a1!=disp_pid or not cspace_has(gs,cur_pid,cspace.KIND_SURFACE,a0,2){
 gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
 return syscall.ERR_EACCES
 }
@@ -1701,7 +1721,11 @@ if not cspace_has(gs,cur_pid,cspace.KIND_SURFACE,a0,2){
 gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
 return syscall.ERR_EACCES
 }
-return surface_live.surf_destroy(gs.offset(GS_SURF_TBL_PA).read_volatile(),a0)
+let rc_d=surface_live.surf_destroy(gs.offset(GS_SURF_TBL_PA).read_volatile(),gs.offset(GS_SURF_PD_POOL).read_volatile(),a0)
+if rc_d==0{
+cspace_revoke_obj_all_nopanic(gs,cspace.KIND_SURFACE,a0)
+}
+return rc_d
 }
 if num==syscall.SYS_FOCUS_SET{
 if not cspace_has(gs,cur_pid,cspace.KIND_FB,cspace.OBJ_ANY,2){
@@ -1722,7 +1746,7 @@ if src_pa==0{return syscall.ERR_EFAULT}
 return surface_live.clip_copy(gs.offset(GS_CLIP_PA).read_volatile(),src_pa,a1)
 }
 if num==syscall.SYS_CLIP_PASTE{
-if not cspace_has(gs,cur_pid,cspace.KIND_CLIPBOARD,cspace.OBJ_ANY,1){
+if not cspace_has(gs,cur_pid,cspace.KIND_CLIPBOARD,cspace.OBJ_ANY,1)or not cspace_has(gs,cur_pid,cspace.KIND_SURFACE,a2,2){
 gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
 return syscall.ERR_EACCES
 }
@@ -1738,7 +1762,7 @@ return syscall.ERR_EACCES
 return surface_live.clip_arm_paste(gs.offset(GS_CLIP_PA).read_volatile(),a0)
 }
 if num==syscall.SYS_SURF_STATS{
-if not cspace_has(gs,cur_pid,cspace.KIND_SURFACE,cspace.OBJ_ANY,1){
+if not cspace_holds_kind(gs,cur_pid,cspace.KIND_SURFACE,1){
 gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
 return syscall.ERR_EACCES
 }
@@ -1769,6 +1793,7 @@ gs.offset(GS_SAVE_R14).write_volatile(gs.offset(base+9).read_volatile())
 gs.offset(GS_SAVE_R15).write_volatile(gs.offset(base+10).read_volatile())
 let freed_bit=gs.offset(base+11).read_volatile()
 gs.offset(GS_SLICE_BITMAP).write_volatile(gs.offset(GS_SLICE_BITMAP).read_volatile()&~freed_bit)
+release_pid_surfaces(gs,cur_pid,true)
 cspace_clear_pid(gs,cur_pid)
 gs.offset(GS_CUR_PID).write_volatile(p_pid)
 gs.offset(GS_CUR_EXEC_ID).write_volatile(gs.offset(base.wrap_add(13)).read_volatile())
@@ -2382,14 +2407,14 @@ zero_page(surf_tbl_pa)
 zero_page(surf_tbl_pa+4096)
 let surf_pool_pa=buddy.alloc(mut pm,12).unwrap()
 let surf_pd_pool=buddy.alloc(mut pm,4).unwrap()
-let surf_pt_pool=buddy.alloc(mut pm,5).unwrap()
+let surf_pt_pool=buddy.alloc(mut pm,9).unwrap()
 var spi:U64=0
 while spi<16{
 zero_page(surf_pd_pool+spi*4096)
 spi+=1
 }
 spi=0
-while spi<32{
+while spi<512{
 zero_page(surf_pt_pool+spi*4096)
 spi+=1
 }
@@ -2412,14 +2437,15 @@ let p6_cs=policy.lower_effects([
 policy.EffectSpec.FsWrite("/dev/console"),
 policy.EffectSpec.FsRead("/"),
 policy.EffectSpec.FsWrite("/"),
-policy.EffectSpec.Net("10.0.2.2"),
+policy.EffectSpec.Net("*"),
 policy.EffectSpec.UntrustedInput,
 policy.EffectSpec.Framebuffer,
-policy.EffectSpec.Surface(0),
 policy.EffectSpec.Clipboard
 ],true).unwrap()
 load_cspace_from_policy(gs_block,6,p6_cs,true).unwrap()
 let _=cspace_mint_slot(gs_block,6,cspace.KIND_EXEC,0,4|16)
+// The surface-creation authority of the root (derivable to the display server and its clients); bound to no surface id, so destroying surface 0 never revokes it
+let _=cspace_mint_slot(gs_block,6,cspace.KIND_SURFACE,cspace.OBJ_SURF_CREATE,3|16)
 // T4 self-test: verify real generation check on handles + channel EAGAIN backpressure (never overwrite!)
 let h_test=cspace_mint_slot(gs_block,15,cspace.KIND_CHANNEL,0,3)
 let h_dec=cspace.decode_handle(h_test)
@@ -2428,6 +2454,17 @@ let gen_ok=cspace_lookup_handle(gs_block,15,h_test,cspace.KIND_CHANNEL,0,2)and n
 cspace_clear_pid(gs_block,15)
 if gen_ok{
 com1_println("HANDLE_GEN_CHECK_OK")
+}
+// Scope self-test: a slot bound to one host satisfies neither an unscoped request nor a derivation to an unscoped child
+let scoped_net=cspace.obj_tag_for_str("10.0.2.2")
+let _=cspace_mint_slot(gs_block,15,cspace.KIND_NET,scoped_net,3|16)
+let sc_exact=cspace_has(gs_block,15,cspace.KIND_NET,scoped_net,1)
+let sc_any=cspace_has(gs_block,15,cspace.KIND_NET,cspace.OBJ_ANY,1)
+let sc_other=cspace_has(gs_block,15,cspace.KIND_NET,cspace.obj_tag_for_str("10.0.2.3"),1)
+let sc_derive=cspace_has_derivable(gs_block,15,cspace.KIND_NET,3)
+cspace_clear_pid(gs_block,15)
+if sc_exact and not sc_any and not sc_other and not sc_derive{
+com1_println("SCOPED_CAP_ENFORCED_OK")
 }
 // Verify channel backpressure: mark CH0 busy -> second send must see EAGAIN, then restore CH0
 gs_block.offset(CH0_BASE+CH_HAS_MSG).write_volatile(1)

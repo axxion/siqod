@@ -198,6 +198,7 @@ cat "$TMP/boot1.log"
 check_line "$TMP/boot1.log" "KSTACK_GUARD_OK" 21
 check_line "$TMP/boot1.log" "IST_SEPARATE_OK" 21
 check_line "$TMP/boot1.log" "HANDLE_GEN_CHECK_OK" 21
+check_line "$TMP/boot1.log" "SCOPED_CAP_ENFORCED_OK" 21
 check_line "$TMP/boot1.log" "IPC_NOOVERWRITE_OK" 21
 check_line "$TMP/boot1.log" "NET_ARP_ICMP_DHCP_OK" 22
 check_line "$TMP/boot1.log" "SMP_4CORE_ATOMIC_OK" 22
