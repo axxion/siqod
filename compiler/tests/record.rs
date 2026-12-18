@@ -358,6 +358,13 @@ fn record_and_replay_do_not_go_together_and_not_with_sim_or_a_native_run() {
     let o = run(&dir, &["run", "sleeper.sq", "--sim", "--record", "a.rec"], &[]);
     assert_eq!(o.status, 2, "{}", o.stderr);
     assert!(o.stderr.contains("`--sim` is a mode of `siq test`"), "{}", o.stderr);
+    // `--sim` after `--`, or without a journal, is the program's own argument as it was before.
+    put(&dir, "args.sq", "use std.env\nfn main() {\n    print(env.args().join(\" \"))\n}\n");
+    for a in [vec!["run", "args.sq", "--", "--sim", "x"], vec!["run", "args.sq", "--sim", "x"], vec!["run", "args.sq", "--record", "p.rec", "--", "--sim"]] {
+        let o = run(&dir, &a, &[]);
+        assert_eq!(o.status, 0, "{a:?}: {}{}", o.stdout, o.stderr);
+        assert!(o.stdout.contains("--sim"), "{a:?}: {}", o.stdout);
+    }
     let o = run(&dir, &["test", "sleeper.sq", "--sim", "--record", "a.rec"], &[]);
     assert_ne!(o.status, 0, "{}{}", o.stdout, o.stderr);
     assert!(o.stderr.contains("`--record`") && o.stderr.contains("siq run"), "{}", o.stderr);
@@ -575,4 +582,32 @@ fn every_program_of_the_determinism_corpus_replays_and_every_mutant_of_its_journ
     }
     eprintln!("corpus: {replayed} programs recorded and replayed, {skipped} skipped, {mutants} mutants caught");
     assert!(replayed >= 15 && mutants >= 30, "{replayed} replayed, {mutants} mutants");
+}
+
+#[test]
+fn a_different_file_name_and_an_answer_of_the_wrong_shape_stop_cleanly() {
+    let dir = scratch("record-name");
+    put(&dir, "name.sq", "use std.env\nuse std.fs\nfn main() {\n    let name = env.args()[0]\n    print(\"{name} {fs.exists(name)} {fs.read_text(name).is_ok()}\")\n}\n");
+    put(&dir, "here.txt", "x");
+    let rec = run(&dir, &["run", "name.sq", "--record", "n.rec", "--", "here.txt"], &[]);
+    assert_eq!(rec.stdout, "here.txt true true\n", "{}", rec.stderr);
+    let j = journal(&dir, "n.rec");
+    // The answer of `env.args` is edited (another file name): the next call has other arguments, and the replay names the call and the name.
+    let other = resealed(&j, |b| b[0] = b[0].replace("\"here.txt\"", "\"there.txt\""));
+    put(&dir, "other.rec", &other);
+    let o = run(&dir, &["run", "name.sq", "--replay", "other.rec"], &[]);
+    assert_eq!(o.status, 4, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("`fs.exists` number 1: the arguments are not the recorded ones") && o.stderr.contains("arguments now (\"there.txt\")"), "{}", o.stderr);
+    // An answer that is well formed and of the wrong shape (a number for a pair): the program that asked ends as it would for any odd answer of a
+    // host, with an error and no crash of the compiler; the replay does not hang.
+    let shaped = resealed(&j, |b| {
+        let at = b.iter().position(|l| l.contains(" fs.sys_read ")).unwrap();
+        let mut t: Vec<String> = b[at].split(' ').map(|s| s.to_string()).collect();
+        t[5] = "Ri5".to_string();
+        b[at] = t.join(" ");
+    });
+    put(&dir, "shaped.rec", &shaped);
+    let o = run(&dir, &["run", "name.sq", "--replay", "shaped.rec"], &[]);
+    assert!(o.status == 101 || o.status == 4, "{}{}", o.stdout, o.stderr);
+    assert!(!o.stderr.contains("panicked") && !o.stderr.contains("internal error"), "{}", o.stderr);
 }

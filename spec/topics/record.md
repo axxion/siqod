@@ -46,6 +46,6 @@ The message gives the entry, the call, both digests and the arguments of the pro
 ## What it does not do
 
 - The journal is **private**: answers are in the clear (a file read, an environment variable, a key read from a socket, random bytes). A replay must serve the same bytes, and the host cannot know which bytes a program will wrap in a `Secret` (the wrapper is made after the answer). Sampling is not a privacy control. Do not share it, commit it or put it in a bug report; the file is made with mode 0600 where the system has modes. `Secret` still hides the value from output, logs and traps in both runs.
-- It records the interpreter's host calls. A program that opens file handles or starts a program runs as a native program under `siq run`, which has no host to record: `--record` refuses it. Native builds and `--target wasm` have no journal yet (item 9.751 of `docs/tasks.md`).
+- It records the interpreter's host calls. A program that opens file handles or starts a program runs as a native program under `siq run`, which has no host to record: `--record` refuses it. Native builds and `--target wasm` have no journal yet (a later item of `docs/tasks.md`).
 - No snapshot of suspended tasks; a replay runs from the start (O(n) in the entries).
 - `--record` and `--replay` do not go together and are not options of `siq test` (a simulated test has its seed). The file is not signed: a checksum finds damage, not forgery.
