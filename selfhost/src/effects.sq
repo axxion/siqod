@@ -233,9 +233,10 @@ _=>false
 fn fn_item(mut self,name:Str,span:ast.Span,item:Int){
 let origin=self.cx.items[item].origin
 let raw=self.raw_item(item)
+let byp=if self.handled.is_empty(){[]}else{self.bypass_item(item)}
 if self.inferred.contains(name){
 // What the blocks around the call replace discharges what the function performs (F-002 of the third review); a raw function is not answered by them.
-let key=self.call_key(name,raw)
+let key=self.call_key(name,raw or not byp.is_empty())
 if self.handled.contains("async"){
 self.body.quiet.push((key,span))
 }else{
@@ -253,7 +254,7 @@ if x!="stdio"and not self.handled.contains(x){
 self.body.sites.push((x,span))
 }
 }
-}else if raw and is_effect(e){
+}else if(raw or byp.contains(e))and is_effect(e){
 // A call of the system that the replacement does not answer (below): its effect is the program's, whatever block it is in.
 for x in expand([e]){
 self.body.sites.push((x,span))
@@ -300,6 +301,157 @@ return self.reaches_raw("{item}",f,item)
 _=>{}
 }
 false
+}
+// The effects that the library function `item` performs on the system without asking the fake of its effect (9.705, F-004 of the fourth review): `with net = net.fake(..)` answers the
+// functions of `std.net` that look at the replacement, and `tls.system_roots` reads the real store of certificates, `tls.client` the real random bytes and clock, through primitives the
+// replacement never sees. The effects of the handlers (`fs`, `net`, `time`, `rand`, `web`, `io`) a function reaches by a primitive, or by a library function that does, without a
+// look at the replacement of that effect (a call of `sys_fake`, `faked`, `is_fake`, `fake_text` of the module); a function that looks answers for the effect, and what it calls is its own.
+// The function a call or a name stands for, when it is known without the trait expansion of `callee_set`.
+fn callee_one(self,callee:ast.Expr)->List[(Str,ast.FnDecl,Bool,Int)]{
+match self.callee_decl(callee){
+some(t)=>[t]
+none=>[]
+}
+}
+fn bypass_item(mut self,item:Int)->List[Str]{
+match self.cx.items[item].kind{
+Fn(f)=>{
+if ast.item_pkg(self.cx.items[item])=="std"{
+return self.bypass("{item}",f)
+}
+}
+_=>{}
+}
+[]
+}
+fn bypass_target(mut self,t:(Str,ast.FnDecl,Bool,Int))->Bool{
+ast.item_pkg(self.cx.items[t.3])=="std"and not self.bypass(t.0,t.1).is_empty()
+}
+// The effects the library function `key` bypasses (`bypass_item`): the facts of each library function reachable from it are read once from its body (the effects of the primitives it calls, the
+// replacements it looks at, the library functions it calls) and the answer is the least fixed point over that graph, remembered for all of them.
+fn bypass(mut self,key:Str,f:ast.FnDecl)->List[Str]{
+var out:List[Str]=[]
+match self.inferred.get("#b{key}"){
+some(_)=>{
+for e in handler_modules(){
+if self.inferred.get("#b{key}|{e}")==some(true){
+out.push(e)
+}
+}
+return out
+}
+none=>{}
+}
+var keys:List[Str]=[key]
+var decls:List[ast.FnDecl]=[f]
+var index:Map[Str,Int]=Map.new()
+let _a=index.insert(key,0)
+var direct:List[List[Str]]=[]
+var looked:List[List[Str]]=[]
+var edges:List[List[Int]]=[]
+var at=0
+while at<keys.len(){
+var mine:List[Str]=[]
+var seen:List[Str]=[]
+var calls:List[Int]=[]
+var known=false
+match self.inferred.get("#b{keys[at]}"){
+some(_)=>{
+known=true
+for e in handler_modules(){
+if self.inferred.get("#b{keys[at]}|{e}")==some(true){
+mine.push(e)
+}
+}
+}
+none=>{}
+}
+if not known{
+match decls[at].body{
+some(body)=>{
+for x in ast.walk_block(body,[]){
+var targets:List[(Str,ast.FnDecl,Bool,Int)]=[]
+match x.kind{
+Call{callee,..}=>targets=self.callee_one(callee)
+Ident(_)=>targets=self.callee_one(x)
+Field{..}=>targets=self.callee_one(x)
+_=>{}
+}
+for t in targets{
+let it=self.cx.items[t.3]
+let m=match it.origin{
+some(o)=>o
+none=>""
+}
+let n=t.1.name.name.split(".").last().unwrap_or("")
+if handler_modules().contains(m)and(n=="sys_fake"or n=="faked"or n=="is_fake"or n=="fake_text"){
+if not seen.contains(m){
+seen.push(m)
+}
+}else if it.attrs.any(|a|a.name.name=="intrinsic"){
+match self.cx.fns.get(t.1.name.name){
+some(sig)=>{
+for e in sig.effects{
+if handler_modules().contains(e)and not mine.contains(e){
+mine.push(e)
+}
+}
+}
+none=>{}
+}
+}else if ast.item_pkg(it)=="std"{
+let j=match index.get(t.0){
+some(j)=>j
+none=>{
+keys.push(t.0)
+decls.push(t.1)
+let j=keys.len()-1
+let _b=index.insert(t.0,j)
+j
+}
+}
+if not calls.contains(j){
+calls.push(j)
+}
+}
+}
+}
+}
+none=>{}
+}
+}
+direct.push(mine)
+looked.push(seen)
+edges.push(calls)
+at+=1
+}
+var result:List[List[Str]]=[]
+for i in 0..direct.len(){
+result.push(direct[i].filter(|e|not looked[i].contains(e)))
+}
+var changed=true
+while changed{
+changed=false
+for i in 0..keys.len(){
+var now=result[i]
+for j in edges[i]{
+for e in result[j]{
+if not now.contains(e)and not looked[i].contains(e){
+now.push(e)
+changed=true
+}
+}
+}
+result[i]=now
+}
+}
+for i in 0..keys.len(){
+let _c=self.inferred.insert("#b{keys[i]}",true)
+for e in result[i]{
+let _d=self.inferred.insert("#b{keys[i]}|{e}",true)
+}
+}
+result[0]
 }
 fn raw_prim(self,item:Int)->Bool{
 let it=self.cx.items[item]
@@ -1043,6 +1195,8 @@ _=>{}
 for t in targets{
 if not t.2 and self.raw_prim(t.3){
 found=true
+}else if self.bypass_target(t){
+found=true
 }else if ast.item_pkg(self.cx.items[t.3])!="std"and not seen.contains(t.0){
 match self.raw_memo.get(t.0){
 some(true)=>found=true
@@ -1069,6 +1223,9 @@ found
 fn callee_raw(mut self,callee:ast.Expr)->Bool{
 for t in self.callee_set(callee){
 if not t.2 and self.raw_prim(t.3){
+return true
+}
+if self.bypass_target(t){
 return true
 }
 if self.reaches_raw(t.0,t.1,t.3){
@@ -1977,6 +2134,21 @@ _=>{}
 }
 _=>{}
 }
+}
+// What the library functions bypass of the replacements (`bypass`), read once for the program that has a `with` block: the walk of each function starts from the table in `inferred`.
+if ck.src.contains("with "){
+var pw=new_walker(ck,inferred,false)
+for i in 0..nuser{
+match ck.cx.items[i].kind{
+Fn(f)=>{
+if ast.item_pkg(ck.cx.items[i])=="std"and f.body.is_some(){
+let _b=pw.bypass("{i}",f)
+}
+}
+_=>{}
+}
+}
+inferred=pw.inferred
 }
 // Collect every function body, including methods.
 var fns:List[FnInfo]=[]

@@ -494,3 +494,44 @@ fn a_primitive_of_the_runtime_cannot_be_taken_as_a_value() {
     let src = "use std.fs\nfn main() {\n  let g = fs.exists\n  let _r = g(\"x\")\n}\n";
     assert_eq!(effects(&dir, "p.sq", src).trim(), "main: fs");
 }
+
+/// 9.705 (F-004 of the fourth review): a replacement discharges only what it answers. `with net = net.fake([])` answers the functions of `std.net` that look at it; `tls.system_roots`
+/// reads the real store of certificates through `net.sys_roots`, `tls.client` and `tls.connect_with` the real random bytes and clock (`net.sys_random`, `net.sys_wall`), `tls.accept` the
+/// random bytes: primitives of the library that are `pub(pkg)` and that no replacement sees. The checker said `main: none` and the real primitive ran (`SIQ_EFFECT_TRACE`). Now a library
+/// function that reaches a primitive of the effect without looking at the replacement of that effect stays charged to its caller, whether the primitive is `pub` or `pub(pkg)`, however many
+/// functions of the program or of the library lie between.
+#[test]
+fn a_fake_does_not_discharge_a_library_function_that_reaches_the_real_system() {
+    let dir = common::scratch("with-bypass");
+    let site = "|_q: Str| -> Str { \"\" }";
+    let cases: Vec<(String, &str)> = vec![
+        ("let _r = tls.system_roots()".to_string(), "main: net"),
+        ("let _r = tls.connect_with(\"localhost\", 443, tls.options())".to_string(), "main: net"),
+        ("let _r = roots_of_the_machine()".to_string(), "main: net"),
+        ("let _r = [1, 2].map(|_x| roots_of_the_machine())".to_string(), "main: net"),
+        (format!("match net.connect(\"localhost\", 443) {{\n      ok(c) => {{\n        let _t = tls.client(c, \"localhost\", tls.options())\n      }}\n      err(_) => {{}}\n    }}"), "main: net"),
+        // what the replacement does answer stays answered
+        ("let _c = net.connect(\"localhost\", 443)".to_string(), "main: none"),
+        ("let _c = net.resolve(\"localhost\")".to_string(), "main: none"),
+    ];
+    for (body, want) in &cases {
+        for ctor in ["net.fake([])".to_string(), format!("net.fake([(\"localhost:443\", {site})])")] {
+            let src = format!("use std.net\nuse std.tls\nfn roots_of_the_machine() -> Int !net {{\n  tls.system_roots().len()\n}}\nfn main() {{\n  with net = {ctor} {{\n    {body}\n  }}\n}}\n");
+            let got = effects(&dir, "p.sq", &src);
+            if *want == "main: none" {
+                assert_eq!(got.trim(), "main: none", "{body}\n{src}");
+            } else {
+                assert!(got.trim().starts_with(want), "{body}: expected {want}, the check says {got:?}\n{src}");
+            }
+        }
+    }
+    // the other replacements: the clock of TLS is `net.sys_wall` (`!net`), so a `time` fake leaves `!net` as it is, and answers `!time`
+    let src = "use std.time\nuse std.tls\nfn main() {\n  with time = time.fixed(5) {\n    let _r = tls.system_roots()\n  }\n}\n";
+    assert_eq!(effects(&dir, "p.sq", src).trim(), "main: net");
+    // and the run: the program is refused by a ceiling that lacks `net`, before anything of it runs
+    let f = dir.join("run.sq");
+    std::fs::write(&f, "use std.net\nuse std.tls\nfn main() {\n  with net = net.fake([]) {\n    let _r = tls.system_roots()\n  }\n}\n").unwrap();
+    let o = common::siq_in(&dir, &["run", "--ceiling", "stdio", f.to_str().unwrap()]);
+    assert_eq!(o.status, 2, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.starts_with("refused (effects)") && o.stderr.contains("`!net`"), "{}", o.stderr);
+}

@@ -48,9 +48,14 @@ SINKS = {
     'alias_fs': ('let _f{n}=fx.exists("no_such_file_{n}.txt")', ['fs']),
     'alias_io': ('iox.print("E{n}")', ['stdio']),
     'sleep': ('time.sleep(time.Duration.from_millis(1))', ['time']),
+    # 9.705, F-004 of the fourth review: library functions that reach the system through primitives a fake never answers (the store of certificates, the random
+    # bytes and the clock of TLS, the system's configuration files); a `net.fake` around them discharges nothing
+    'tls_roots': ('let _s{n}=tls.system_roots()', ['net']),
+    'tls_connect': ('let _s{n}=tls.connect_with("localhost",443,tls.options())', ['net']),
+    'tls_ctx': ('let _s{n}=tls.self_signed(["localhost"])', ['time', 'rand']),
 }
-ALIASES = {'alias_fs': 'use std.fs;use std.fs as fx', 'alias_io': 'use std.io;use std.io as iox'}
-SINK_WEIGHTS = {'stdio': 6, 'stderr': 1, 'time': 2, 'rand': 2, 'args': 2, 'env': 2, 'fs': 3, 'fsread': 1, 'net': 2, 'alias_fs': 1, 'alias_io': 1, 'sleep': 1}
+ALIASES = {'alias_fs': 'use std.fs;use std.fs as fx', 'alias_io': 'use std.io;use std.io as iox', 'tls_roots': 'use std.tls', 'tls_connect': 'use std.tls', 'tls_ctx': 'use std.tls'}
+SINK_WEIGHTS = {'stdio': 6, 'stderr': 1, 'time': 2, 'rand': 2, 'args': 2, 'env': 2, 'fs': 3, 'fsread': 1, 'net': 2, 'alias_fs': 1, 'alias_io': 1, 'sleep': 1, 'tls_roots': 2, 'tls_connect': 2, 'tls_ctx': 1}
 
 
 class Body:
@@ -75,7 +80,7 @@ class G:
     def sink(self, kind=None):
         r = self.rng
         if kind is None:
-            ks = [k for k in SINK_WEIGHTS if self.slow or k not in ('net', 'sleep')]
+            ks = [k for k in SINK_WEIGHTS if self.slow or k not in ('net', 'sleep', 'tls_roots', 'tls_connect', 'tls_ctx')]
             kind = r.choices(ks, [SINK_WEIGHTS[k] for k in ks])[0]
         text, effs = SINKS[kind]
         if kind in ALIASES:
@@ -469,7 +474,7 @@ def t_scope_early(g, b):
 
 
 FAKES = [('fs', 'fs.memory()', 'fs'), ('time', 'time.fixed(5)', 'time'), ('net', 'net.fake([])', 'net'), ('io', 'io.input("")', 'stdio'),
-         ('rand', 'rand.seeded(42)', 'rand')]
+         ('rand', 'rand.seeded(42)', 'rand'), ('net', 'net.fake([("localhost:443",|_q:Str|->Str{""})])', 'net')]
 
 
 FAKE_OWN = {'fs': 'let _w=fs.write_text("a.txt","x")', 'time': 'let _t=time.now()', 'net': 'let _c=net.connect("localhost",80)', 'io': 'let _l=io.read_line()',
@@ -539,6 +544,24 @@ def t_fake_escape(g, b):
     else:
         out = ['let %s=%s' % (f, w), '[1].map(|_x|{', '||{', peek, '}', '})', '}', 'for h in %s{' % f, 'h()', '}']
     return Body(out + b.lines, b.effs | {FAKE_EFF[name]})
+
+
+def t_fake_tls(g, b):
+    """9.705: a library function that reaches the system through primitives the fake never answers (`tls`: the store of certificates, the random bytes, the clock),
+    called inside the replacement of the effect it declares. The replacement must discharge nothing of it."""
+    kind = g.rng.choice(['tls_roots', 'tls_connect', 'tls_ctx'])
+    text, effs = SINKS[kind]
+    g.uses.add('use std.tls')
+    if kind == 'tls_ctx':
+        name, ctor = g.rng.choice([('time', 'time.fixed(5)'), ('rand', 'rand.seeded(7)')])
+    else:
+        name, ctor = 'net', g.rng.choice(['net.fake([])', 'net.fake([("localhost:443",|_q:Str|->Str{""})])'])
+    call = text.format(n=g.fresh())
+    if g.rng.random() < 0.3:
+        f = g.fresh('w')
+        g.fn(f, [call], set(effs), force='declare')
+        call = f + '()'
+    return Body(['with %s=%s{' % (name, ctor), call, '}'] + b.lines, b.effs | set(effs))
 
 
 def t_comptime(g, b):
@@ -662,11 +685,11 @@ def t_var_named_effect(g, b):
 nl = chr(10)
 PLACES = [t_cmpres, t_from_q, t_chain, t_recursive, t_closure_local, t_closure_struct, t_closure_list, t_closure_map, t_closure_ret, t_closure_param, t_closure_generic,
           t_fnvalue, t_fnvalue_in_list, t_higher, t_par, t_defer, t_branch, t_question, t_trait, t_inherent, t_generic_fn, t_eq, t_ord, t_hash, t_show,
-          t_default, t_clone, t_add, t_scope, t_scope_early, t_fake, t_fake_escape, t_comptime]
+          t_default, t_clone, t_add, t_scope, t_scope_early, t_fake, t_fake_escape, t_fake_tls, t_comptime]
 VAR_PLACES = [t_var_apply, t_var_forward, t_var_returned, t_var_fnvalue, t_var_keep, t_var_generic, t_var_trait, t_var_alias, t_var_two, t_var_escape]
 PLACES = PLACES + VAR_PLACES + VAR_PLACES + [t_var_named_effect]
 # the holes the 9.119 Log names, tried more often
-FOCUS = [t_fake_escape, t_fake_escape, t_cmpres, t_from_q, t_hash, t_default, t_ord, t_eq, t_scope, t_fake, t_show, t_add, t_clone]
+FOCUS = [t_fake_tls, t_fake_tls, t_fake_escape, t_fake_escape, t_cmpres, t_from_q, t_hash, t_default, t_ord, t_eq, t_scope, t_fake, t_show, t_add, t_clone]
 
 
 ONLY = [f for f in os.environ.get('EFFECTS_PLACES', '').split(',') if f]
