@@ -1,0 +1,334 @@
+// The patch of a naming rule (E0210, W0009) is a rename, and a rename is safe only where it is the same program afterwards (9.706, F-008 and F-009 of the fourth review).
+// The resolver gives the patch for the declared name alone; here it is widened to the names that the resolver bound to THAT declaration (not every name spelled alike: a type
+// `myType` and a local `myType` are two declarations), and it is a guess, with the reason in its notes, when a name outside the file may refer to it (`pub`, `pub(pkg)`, `@export`)
+// or when the new spelling is already a name of the file. `siq check --json` and `siq fix` read the same diagnostic, so what the one calls safe the other applies.
+use pkg.ast
+use pkg.diag
+use pkg.lexer
+use pkg.resolver
+use pkg.typeck
+/// Where the identifier `name` stands in `text[lo..hi]`, also inside the interpolations of strings.
+pub fn ident_spans(text:Str,lo:Int,hi:Int,name:Str,mut out:List[(Int,Int)]){
+for t in lexer.lex_range(text,lo,hi).toks{
+if t.kind=="Ident"and t.text==name{
+out.push((t.lo,t.hi))
+}
+for p in t.pieces{
+if not p.lit{
+ident_spans(text,p.lo,p.hi,name,mut out)
+}
+}
+}
+}
+fn same_def(a:resolver.Def,b:resolver.Def)->Bool{
+match a{
+Local(x)=>match b{
+Local(y)=>x==y
+_=>false
+}
+Item(x)=>match b{
+Item(y)=>x==y
+_=>false
+}
+Import(x)=>match b{
+Import(y)=>x==y
+_=>false
+}
+Generic=>match b{
+Generic=>true
+_=>false
+}
+Builtin=>match b{
+Builtin=>true
+_=>false
+}
+}
+}
+/// The start of the name that the item declares (-1: it declares none).
+fn item_name_lo(it:ast.Item)->Int{
+match it.kind{
+Fn(f)=>f.name.span.lo
+Struct(s)=>s.name.span.lo
+Enum(e)=>e.name.span.lo
+Trait(t)=>t.name.span.lo
+Const(c)=>c.name.span.lo
+TypeAlias(a)=>a.name.span.lo
+Use(u)=>match u.alias{
+some(a)=>a.span.lo
+none=>-1
+}
+_=>-1
+}
+}
+/// What the name declared at `lo` is for the resolver: a local or parameter, an item of the file, an alias of a module; none for a field, a variant, a method or a type parameter
+/// (the resolver does not bind their uses: the type checker finds them).
+fn decl_def(ck:typeck.Ck,items:List[ast.Item],lo:Int,name:Str)->Opt[resolver.Def]{
+for i in 0..ck.rlocals.len(){
+if ck.rlocals[i].lo==lo and ck.rlocals[i].name==name{
+return some(resolver.Def.Local(i))
+}
+}
+for ix in 0..items.len(){
+if item_name_lo(items[ix])==lo and items[ix].span.lo<=lo{
+return match items[ix].kind{
+Use(_)=>some(resolver.Def.Import(ix))
+_=>some(resolver.Def.Item(ix))
+}
+}
+}
+none
+}
+/// The starts of the names that fields, variants, methods and type parameters declare in the program's own items: declarations that the resolver binds no uses to.
+fn member_sites(items:List[ast.Item],limit:Int)->List[Int]{
+var out:List[Int]=[]
+for it in items{
+if it.span.lo>=limit{
+continue
+}
+match it.kind{
+Struct(s)=>{
+for f in s.fields{
+out.push(f.name.span.lo)
+}
+for g in s.generics{
+out.push(g.name.span.lo)
+}
+}
+Enum(e)=>{
+for v in e.variants{
+out.push(v.name.span.lo)
+}
+for g in e.generics{
+out.push(g.name.span.lo)
+}
+}
+Trait(t)=>{
+for m in t.items{
+match m.kind{
+Fn(f)=>out.push(f.name.span.lo)
+_=>{}
+}
+}
+for g in t.generics{
+out.push(g.name.span.lo)
+}
+}
+Impl(im)=>{
+for m in im.items{
+match m.kind{
+Fn(f)=>out.push(f.name.span.lo)
+_=>{}
+}
+}
+for g in im.generics{
+out.push(g.name.span.lo)
+}
+}
+Fn(f)=>{
+for g in f.generics{
+out.push(g.name.span.lo)
+}
+}
+TypeAlias(a)=>{
+for g in a.generics{
+out.push(g.name.span.lo)
+}
+}
+_=>{}
+}
+}
+out
+}
+/// Whether the name before `lo` is written after a dot (a field or a method of a value, never a binding of the resolver).
+fn after_dot(text:Str,lo:Int)->Bool{
+var at=lo
+while at>0 and(text.byte_at(at-1)==32 or text.byte_at(at-1)==10 or text.byte_at(at-1)==9){
+at-=1
+}
+at>0 and text.byte_at(at-1)==46
+}
+/// The text of the line that holds `lo`, up to `lo`, and the attribute lines above it (a line that starts with `@`, or the lines of one attribute list).
+fn line_before(text:Str,lo:Int)->Str{
+var at=lo
+while at>0 and text.byte_at(at-1)!=10{
+at-=1
+}
+text.byte_slice(at,lo).trim()
+}
+fn exported_near(text:Str,lo:Int)->Bool{
+var at=lo
+while at>0 and text.byte_at(at-1)!=10{
+at-=1
+}
+if text.byte_slice(at,lo).contains("@export"){
+return true
+}
+// the attribute lines just above
+while at>0{
+var prev=at-1
+while prev>0 and text.byte_at(prev-1)!=10{
+prev-=1
+}
+let line=text.byte_slice(prev,at-1).trim()
+if not line.starts_with("@"){
+break
+}
+if line.starts_with("@export"){
+return true
+}
+at=prev
+}
+false
+}
+/// Whether the declaration at `lo` may be named from outside the file: the item says so (`pub`, `pub(pkg)`), or the type or trait it belongs to does (a variant, a method of a trait),
+/// or the field says so on its line. "": no; else the reason.
+fn outside_reason(items:List[ast.Item],text:Str,lo:Int,def:Opt[resolver.Def])->Str{
+match def{
+some(Item(ix))=>{
+let it=items[ix]
+if it.attrs.any(|a|a.name.name=="export"){
+return "it is exported (`@export`): its name is a symbol of the program that other code looks up"
+}
+if it.vis==ast.Vis.Pub{
+return "it is `pub`: rename it in the files and packages that use it too"
+}
+if it.vis==ast.Vis.PubPkg{
+return "it is `pub(pkg)`: rename it in the files of the package that use it too"
+}
+return ""
+}
+_=>{}
+}
+if exported_near(text,lo){
+return "it is exported (`@export`): its name is a symbol of the program that other code looks up"
+}
+let head=line_before(text,lo)
+if "{head} ".starts_with("pub "){
+return "it is `pub`: rename it in the files and packages that use it too"
+}
+if head.starts_with("pub("){
+return "it is `pub(pkg)`: rename it in the files of the package that use it too"
+}
+// a variant of a public enum, a method of a public trait: the item that holds the name
+for it in items{
+if it.span.lo<=lo and lo<it.span.hi and it.vis!=ast.Vis.Private{
+match it.kind{
+Enum(_)=>return "it is a variant of a `pub` enum: rename it where the enum is used too"
+Trait(_)=>return "it belongs to a `pub` trait: rename it where the trait is used too"
+_=>{}
+}
+}
+}
+""
+}
+/// The diagnostics with the renames of the naming rules widened to the names bound to the declaration, and judged (see the top of the file). `text` is the text of the program's own files.
+pub fn refine(ck:typeck.Ck,items:List[ast.Item],text:Str,found:List[diag.Diag])->List[diag.Diag]{
+var out:List[diag.Diag]=[]
+for d in found{
+if d.fixes.len()==1 and(d.code=="E0210"or d.code=="W0009"){
+out.push(widen(ck,items,text,d))
+}else{
+out.push(d)
+}
+}
+out
+}
+fn widen(ck:typeck.Ck,items:List[ast.Item],text:Str,d:diag.Diag)->diag.Diag{
+let f=d.fixes[0]
+if f.lo<0 or f.hi>text.byte_len()or f.hi<=f.lo{
+return d
+}
+let old=text.byte_slice(f.lo,f.hi)
+let sites=member_sites(items,text.byte_len())
+// A field, a variant, a method or a type parameter has no binding of its own for its uses (a field is a local of the invariants of its struct: that one is the declaration's too).
+let member=sites.contains(f.lo)
+let found=decl_def(ck,items,f.lo,old)
+let def=if member{none}else{found}
+var spans:List[(Int,Int)]=[]
+ident_spans(text,0,text.byte_len(),old,mut spans)
+var fixes:List[diag.Fix]=[]
+var others=0
+for sp in spans{
+if sp.0==f.lo{
+fixes.push(diag.Fix{lo:sp.0,hi:sp.1,text:f.text})
+continue
+}
+match ck.uses.get(sp.0){
+some(u)=>{
+// bound by the resolver: the same declaration, or another one that has the same spelling (left as it is)
+match def{
+some(want)=>{
+if same_def(want,u){
+fixes.push(diag.Fix{lo:sp.0,hi:sp.1,text:f.text})
+}else{
+others+=1
+}
+}
+none=>{
+// a field, a variant, a method or a type parameter has no binding of the resolver: a name bound to a local, an item or a module is another declaration
+let mine=match found{
+some(w)=>member and same_def(w,u)
+none=>false
+}
+match u{
+Generic=>fixes.push(diag.Fix{lo:sp.0,hi:sp.1,text:f.text})
+_=>{
+if mine{
+fixes.push(diag.Fix{lo:sp.0,hi:sp.1,text:f.text})
+}else{
+others+=1
+}
+}
+}
+}
+}
+}
+none=>{
+// Not bound by the resolver: the declaration of another name (a local, an item, a field, a variant, a method), a field or a method after a dot, or a name in a type or a pattern.
+// A local or an alias of a module is bound at every use, so what is not bound is not it; an item is not a name after a dot or the declaration of another one.
+let bound_decl=decl_def(ck,items,sp.0,old).is_some()
+let local_like=match def{
+some(Local(_))=>true
+some(Import(_))=>true
+_=>false
+}
+if bound_decl or(def.is_some()and(sites.contains(sp.0)or local_like or after_dot(text,sp.0))){
+others+=1
+}else{
+fixes.push(diag.Fix{lo:sp.0,hi:sp.1,text:f.text})
+}
+}
+}
+}
+// Another field, variant or method spelled alike: its uses are found by the type checker by spelling, so the rename cannot tell whose they are.
+var twin=false
+if member{
+for at in sites{
+if at!=f.lo and at+old.byte_len()<=text.byte_len()and text.byte_slice(at,at+old.byte_len())==old{
+twin=true
+}
+}
+}
+var out=d
+out.fixes=fixes
+if others>0{
+out.notes.push("{others} other place{if others==1 { "" } else { "s" }} spelled `{old}` {if others==1 { "is" } else { "are" }} another declaration or its use, and {if others==1 { "is" } else { "are" }} left as written")
+}
+// The new spelling is already a name in the file (a parameter `MyPoint` beside a type `my_point`): it could join two names or shadow one (9.644).
+var taken:List[(Int,Int)]=[]
+ident_spans(text,0,text.byte_len(),f.text,mut taken)
+if not taken.is_empty(){
+out.guess=true
+out.notes.push("`{f.text}` is already a name in this file: the rename could join it with another or hide it, check the uses")
+}
+if twin{
+out.guess=true
+out.notes.push("another field, variant or method is spelled `{old}` too: the rename changes the uses of both, check them")
+}
+let reason=outside_reason(items,text,f.lo,def)
+if reason!=""{
+out.guess=true
+out.notes.push(reason)
+}
+out
+}

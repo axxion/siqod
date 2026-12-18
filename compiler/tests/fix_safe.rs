@@ -180,3 +180,93 @@ fn a_rename_that_meets_another_name_is_a_guess() {
         assert_eq!((before.status, before.stdout), (after.status, after.stdout), "{code}");
     }
 }
+
+/// The `(line, column)` of every edit of the patch of each diagnostic of `check --json`, with `safe`, for the diagnostics of the code `code`.
+fn patches_of(json: &str, code: &str) -> Vec<(bool, Vec<(i64, i64)>, String)> {
+    let v: Vec<&str> = json.split("{\"code\":\"").skip(1).filter(|d| d.starts_with(code)).collect();
+    v.iter()
+        .map(|d| {
+            let safe = d.contains("\"safe\":true");
+            let fix = &d[d.find("\"fix\":[").unwrap_or(0)..];
+            let fix = &fix[..fix.find("],\"safe\"").unwrap_or(fix.len())];
+            let mut at = vec![];
+            for part in fix.split("{\"line\":").skip(1) {
+                let line: i64 = part[..part.find(',').unwrap()].parse().unwrap();
+                let col = &part[part.find("\"col\":").unwrap() + 6..];
+                at.push((line, col[..col.find(',').unwrap()].parse().unwrap()));
+            }
+            let notes = &d[d.find("\"notes\":[").unwrap_or(0)..];
+            (safe, at, notes[..notes.find("],\"explain\"").unwrap_or(notes.len())].to_string())
+        })
+        .collect()
+}
+
+/// 9.706 (F-008 of the fourth review): the rename of a naming rule follows the resolution, not the spelling. A type `myType` and a local `myType` are two declarations: the patch of the
+/// type renames the type and every use that the resolver bound to it, and leaves the local (the old patch renamed both and left `let MyType = 1` where a type stands: E0409, E0411
+/// in a phase that the check of the patch did not look at). `siq check --json` gives the whole patch and says `safe`, and `siq fix` does what it says.
+#[test]
+fn a_rename_follows_the_resolution_and_not_the_spelling() {
+    let dir = common::scratch("fix-resolve");
+    let src = "struct myType{\nx:Int\n}\nfn f()->Int{\nlet myType=1\nmyType+2\n}\nfn main(){\nprint(\"{f()}\")\n}\n";
+    std::fs::write(dir.join("p.sq"), src).unwrap();
+    // (a name that breaks the naming rule is an error: the program runs only after the fix, and must print what it means)
+    let check = common::siq_in(&dir, &["check", "--json", "p.sq"]);
+    let e = patches_of(&check.stdout, "E0210");
+    assert_eq!(e.len(), 1, "{}", check.stdout);
+    assert!(e[0].0 && e[0].1 == vec![(1, 8)], "the patch of the type is safe and renames the type only: {:?}", e);
+    let w = patches_of(&check.stdout, "W0009");
+    assert!(!w[0].0 && w[0].1 == vec![(5, 5), (6, 1)], "the patch of the local is a guess and renames the local and its use only: {:?}", w);
+    let fixed = common::siq_in(&dir, &["fix", "p.sq"]);
+    assert_eq!(fixed.status, 0, "{}{}", fixed.stdout, fixed.stderr);
+    let text = std::fs::read_to_string(dir.join("p.sq")).unwrap();
+    assert_eq!(text, src.replace("struct myType", "struct MyType"), "{text}");
+    let after = common::siq_in(&dir, &["run", "p.sq"]);
+    assert_eq!((after.status, after.stdout.as_str()), (0, "3\n"), "{}", after.stderr);
+    // every kind of declaration, with its uses in types, patterns and values: the program prints the same after the fix
+    let src = "@derive(Default)\nstruct myType{\npub myField:Int\nother:Int\n}\nimpl myType{\nfn get(self)->Int{\nself.myField+self.other\n}\n}\nenum myEnum{\nAa\nBb(myType)\n}\nfn take(a:myType,b:List[myType])->myType{\na\n}\nfn make()->myType{\nmyType.default()\n}\nfn en()->Int{\nlet e=myEnum.Bb(make())\nmatch e{\nmyEnum.Aa=>0\nmyEnum.Bb(t)=>t.get()\n}\n}\nconst maxVal=5\nfn useit()->Int{\nmaxVal+1\n}\nfn main(){\nlet myLocal:myType=make()\nprint(\"{take(myLocal,[]).get()} {en()} {useit()} {myLocal.myField}\")\n}\n";
+    std::fs::write(dir.join("q.sq"), src).unwrap();
+    let fixed = common::siq_in(&dir, &["fix", "--all", "q.sq"]);
+    assert_eq!(fixed.status, 0, "{}{}", fixed.stdout, fixed.stderr);
+    let after = common::siq_in(&dir, &["run", "q.sq"]);
+    assert_eq!((after.status, after.stdout.as_str()), (0, "0 0 6 0\n"), "{}", after.stderr);
+    let text = std::fs::read_to_string(dir.join("q.sq")).unwrap();
+    for gone in ["myType", "myEnum", "maxVal", "myField", "myLocal"] {
+        assert!(!text.contains(gone), "`{gone}` is still there:\n{text}");
+    }
+}
+
+/// 9.706 (F-009): `pub`, `pub(pkg)` and `@export` names are named from outside the file (another module, a package that uses it, a C symbol): their rename is a guess with the reason in its
+/// notes, in `check --json` and in `siq fix`, and a package whose module uses the name is not broken by `siq fix`.
+#[test]
+fn the_rename_of_a_name_that_is_named_from_outside_is_a_guess() {
+    let dir = common::scratch("fix-outside");
+    let src = "@export(c)\nfn exportedFn(x:Int)->Int{\nx+1\n}\npub fn pubFn(x:Int)->Int{\nx\n}\npub(pkg) fn pkgFn(x:Int)->Int{\nx\n}\nstruct P{\npub pubField:Int\n}\nfn main(){\nlet p=P{pubField:1}\nprint(\"{exportedFn(1)} {pubFn(1)} {pkgFn(2)} {p.pubField}\")\n}\n";
+    std::fs::write(dir.join("p.sq"), src).unwrap();
+    let check = common::siq_in(&dir, &["check", "--json", "p.sq"]);
+    let e = patches_of(&check.stdout, "E0210");
+    assert_eq!(e.len(), 4, "{}", check.stdout);
+    for (safe, at, notes) in &e {
+        assert!(!safe, "{at:?} {notes}");
+    }
+    assert!(e[0].2.contains("@export") && e[1].2.contains("`pub`") && e[2].2.contains("`pub(pkg)`") && e[3].2.contains("`pub`"), "{e:?}");
+    let fixed = common::siq_in(&dir, &["fix", "p.sq"]);
+    assert_eq!(std::fs::read_to_string(dir.join("p.sq")).unwrap(), src, "{}{}", fixed.stdout, fixed.stderr);
+    // a package: the module that is used by another one is not renamed by `siq fix`, and the package still checks
+    let pkg = dir.join("pkg");
+    std::fs::create_dir_all(pkg.join("src")).unwrap();
+    std::fs::write(pkg.join("siq.toml"), "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(pkg.join("src/other.sq"), "pub(pkg) fn fooBar(x:Int)->Int{\nx+1\n}\n").unwrap();
+    std::fs::write(pkg.join("src/main.sq"), "use pkg.other\nfn main(){\nprint(\"{other.fooBar(1)}\")\n}\n").unwrap();
+    let fixed = common::siq_in(&pkg, &["fix"]);
+    assert_eq!(std::fs::read_to_string(pkg.join("src/other.sq")).unwrap(), "pub(pkg) fn fooBar(x:Int)->Int{\nx+1\n}\n", "{}{}", fixed.stdout, fixed.stderr);
+    let check = common::siq_in(&pkg, &["check"]);
+    assert!(!check.stderr.contains("E0209"), "{}", check.stderr);
+    // a name nobody names from outside is still renamed, safely
+    std::fs::write(pkg.join("src/other.sq"), "fn fooBar(x:Int)->Int{\nx+1\n}\npub fn go(x:Int)->Int{\nfooBar(x)\n}\n").unwrap();
+    std::fs::write(pkg.join("src/main.sq"), "use pkg.other\nfn main(){\nprint(\"{other.go(1)}\")\n}\n").unwrap();
+    let fixed = common::siq_in(&pkg, &["fix"]);
+    assert_eq!(fixed.status, 0, "{}{}", fixed.stdout, fixed.stderr);
+    assert!(std::fs::read_to_string(pkg.join("src/other.sq")).unwrap().contains("fn foo_bar(x:Int)->Int{") );
+    let after = common::siq_in(&pkg, &["run"]);
+    assert_eq!((after.status, after.stdout.as_str()), (0, "2\n"), "{}", after.stderr);
+}
