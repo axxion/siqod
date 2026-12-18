@@ -1,7 +1,7 @@
 // ui_lint: the checks of `std.ui` that are computed from the boxes of the tree and from what the painter draws (5.6f10, rules D1 to D12 and M1 to M12 of
 // `docs/ui-design.md` section 13), so that a model that cannot look at a window still finds what a person sees. Codes: `U04nn` for the rule Dn (U0401 near-miss
 // alignment, U0402 text overlap, U0403 touching text, U0405 clipping, U0406 contrast, U0407 target size, U0410 occlusion, U0411 no visible focus, U0412 reflow at 320 pixels)
-// and `U042n` and `U043n` for the rule Mn (U0421 type sizes, U0424 accents, U0425 radii, U0426 alignment, U0432 grid). Errors (they fail a build): D2, D5, D6, D7, D10, D11, and U0304 (a canvas with no text alternative, the code `Ui.audit` uses too).
+// and `U042n` and `U043n` for the rule Mn (U0421 type sizes, U0424 accents, U0425 radii, U0426 alignment, U0432 grid). Errors (they fail a build): D2, D5, D6, D7, D10, D11, and U0304 (a canvas with no text alternative, the code `Ui.audit` uses too), U0305 (an accessible name that contradicts the text shown) and U0306 (a node an agent would trust that a person cannot see as it is), and U0307 (a confirmation surface that is translucent): the accessibility family U03nn.
 // Warnings: the rest. Every finding is one line: `code severity #ref role "name": what is wrong. fix: what to do`.
 //
 // What is not measured: ink. A text's box is its advance width by its line height (the font module does not give the bounds of the drawn glyphs), so D2 and D3
@@ -163,6 +163,83 @@ for i in 1..e.nodes.len(){
 let n=e.nodes[i]
 if e.live[i] and n.kind==36 and n.value==0 and n.first<0{
 out.push(ui_lint.make("U0304",true,e,i,"it has no text alternative and no marks: a reader of the tree sees nothing of what it draws","pass `alt` (what the canvas shows, in words) or `marks(...)` before it"))
+}
+}
+out
+}
+
+// ---- the agent port: what an agent would trust and a person cannot see as it is ----
+/// The share of the pixels of every node that show (its own opacity times its parents'), in percent.
+fn effective_opacity(e:ui_lint.Env)->List[Int]{
+var eff:List[Int]=[]
+for i in 0..e.nodes.len(){
+let n=e.nodes[i]
+var o=math.min(100,math.max(0,n.op))
+if n.parent>=0 and n.parent<i{
+o=o*eff[n.parent]/100
+}
+eff.push(o)
+}
+eff
+}
+/// U0305: the accessible name says something other than the text the node shows (neither contains the other once case, punctuation and the toolkit's own additions are put aside): what a person reads and what an agent is told differ,
+/// the shape of a hidden instruction. U0306: a node with actions or a name is off the surface, has no area or is drawn at less than 90 percent opacity: the toolkit flags it `UNTRUSTED_VISUAL` and the agent's views leave it out. Both are errors.
+fn mismatches(e:ui_lint.Env)->List[ui_lint.Finding]{
+var out:List[ui_lint.Finding]=[]
+let eff=ui_lint.effective_opacity(e)
+var scrolls:List[Bool]=[]
+for i in 0..e.nodes.len(){
+let p=e.nodes[i].parent
+scrolls.push(p>=0 and p<i and(scrolls[p]or ui_node.clips(e.nodes[p].kind)))
+}
+for i in 1..e.nodes.len(){
+let n=e.nodes[i]
+if not e.live[i] or n.flags&8388608==0{
+continue
+}
+let nm=e.strs[n.name]
+let tx=e.strs[n.text]
+if n.kind!=31 and n.kind!=17 and ui_node.contradicts(nm,tx){
+out.push(ui_lint.make("U0305",true,e,i,"its accessible name does not match the text it shows (\"{ui_node.safe(tx,30)}\")","give the node the name it shows: a name and a text that say different things are an instruction hidden from the person"))
+}
+var why=""
+if not scrolls[i] and ui_node.off_surface(n,e.w){
+why="it is off the surface"
+}else if n.w<=0 or n.h<=0{
+why="it has no area"
+}else if eff[i]<90{
+why="it is drawn at {eff[i]} percent opacity"
+}
+if not why.is_empty(){
+out.push(ui_lint.make("U0306",true,e,i,"{why} but it has {if ui_node.operable(n.kind){"actions"}else{"a name"}}: an agent is not shown it","show it (give it a box on the surface, opaque) or remove it from the tree"))
+}
+}
+out
+}
+/// U0307: a surface with a confirmation button (`Ui.confirm_safe`) must be opaque (`Ui.set_opaque`): no scrim or node that lets what is behind show through. Without the mode the dialog's scrim is translucent.
+fn translucency(e:ui_lint.Env,rec:List[ui_paint.Rec])->List[ui_lint.Finding]{
+var out:List[ui_lint.Finding]=[]
+var confirm=-1
+for i in 1..e.nodes.len(){
+if e.live[i] and e.nodes[i].flags&16777216!=0{
+confirm=i
+break
+}
+}
+if confirm<0{
+return out
+}
+for r in rec{
+if r.k==1 and r.n==0 and r.c.a<255 and r.w>=e.w{
+out.push(ui_lint.make("U0307",true,e,confirm,"the surface has a confirmation button and a translucent scrim (alpha {r.c.a} of 255)","call `Ui.set_opaque(true)` on the surface: a confirmation is drawn opaque, with no motion"))
+break
+}
+}
+let eff=ui_lint.effective_opacity(e)
+for i in 1..e.nodes.len(){
+if e.live[i] and eff[i]<100 and ui_node.bears_content(e.nodes[i]){
+out.push(ui_lint.make("U0307",true,e,i,"it is drawn at {eff[i]} percent opacity on a surface with a confirmation button","draw everything on a confirmation surface at full opacity"))
+break
 }
 }
 out
@@ -722,10 +799,16 @@ all.push(f)
 for f in ui_lint.targets(e){
 all.push(f)
 }
+for f in ui_lint.mismatches(e){
+all.push(f)
+}
 for f in ui_lint.occlusion(e,skip){
 all.push(f)
 }
 let rec=u.trace(false)
+for f in ui_lint.translucency(e,rec){
+all.push(f)
+}
 for f in ui_lint.contrast(e,rec){
 all.push(f)
 }
