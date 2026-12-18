@@ -3152,3 +3152,15 @@ net; with the block taken out, `row_loops.sq` is still right and its function ha
 header of every loop that is inside another loop (`reaches(b, p)` is true for the entry of an inner loop, through the outer loop), so `for k in 0..3` was rotated and neither written out nor
 versioned: `nbody` of origin main did not have its loops written out any more. The test is now that the predecessor cannot be reached without passing the block (`reach_without`), which is what
 the comment of the pass says. Not done: three levels (`b[i][j][k]`), the cache of the row pointer, the loops of more than one body block, a row index that is not set outside the loop.
+
+## 9.738: scalar replacement of local aggregates, audit (2026-12-18)
+
+The R48 report puts flat-slot scalar replacement of tuples and small variants first. Measured on the optimized SIR (`siq sir`; every `tuple`, `struct` and `variant` and the uses of its value): no aggregate that stays in one function is left in the std.ui editor (397 tuples, 217 structs, 153 variants, all escaping) or in the ten programs of `bench/ai-written`; `sroa`, `vsplit` and `fold` of P.6 already do the work. Allocations of the editor (setup plus one frame, native, `siq bench`):
+
+| compiler | allocations |
+|---|---|
+| before 9.735 (a debugger count by call site: 20,100 in the `(Float, Float)` of `Transform.apply`, about half of the rest in runtime list growth and copies) | 54,441 |
+| current origin main (`Transform.apply` inlined) | 36,716 (26,310 for the setup alone) |
+| with a rule that inlines small callees returning an aggregate that is taken apart (dropped) | 36,716 |
+
+Nothing was built, so there are no time tables; the golden `a_result_and_an_enum_that_stay_in_one_function_are_not_allocated` (`compiler/tests/opt.rs`) keeps a local `Res` with `?` and a local enum free of allocation. What would remove more is a register return for float pairs, triples and variants (the ABI step of the report).
