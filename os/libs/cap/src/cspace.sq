@@ -194,7 +194,21 @@ return ok((KIND_SURFACE,1))
 }
 err("ENOSYS")
 }
-/// Map EVERY `CapKind` to a concrete kernel `(kind, obj_id, rights)` tuple — zero silent drops (D5 / R4-F-014).
+/// Deterministic 64-bit object tag for FS paths, Net hosts, and Secret keys (DeepSeek F4).
+/// `"/"` maps to `OBJ_ANY` (root wildcard); all other strings produce a non-zero FNV-1a 64-bit tag.
+pub fn obj_tag_for_str(s:Str)->U64{
+if s=="/"{
+return OBJ_ANY
+}
+var h:U64=0xCBF29CE484222325
+var i=0
+while i<s.byte_len(){
+h=(h^s.byte_at(i).to[U64]()).wrap_mul(0x100000001B3)
+i+=1
+}
+if h==0 or h==OBJ_ANY{1}else{h}
+}
+/// Map EVERY `CapKind` to a concrete kernel `(kind, obj_id, rights)` tuple — zero silent drops (D5 / R4-F-014 / DeepSeek F4).
 pub fn cap_kind_to_kernel(kind:CapKind,rights:U32)->Res[(U64,U64,U64),Str]{
 let r=rights.to[U64]()&31
 match kind{
@@ -202,12 +216,12 @@ FsWrite(p)=>{
 if p=="/dev/console"{
 ok((KIND_CONSOLE,0,r))
 }else{
-ok((KIND_FS,0,r))
+ok((KIND_FS,obj_tag_for_str(p),r))
 }
 }
-FsRead(_)=>ok((KIND_FS,0,r))
-Net(_)=>ok((KIND_NET,0,r))
-Secret(_)=>ok((KIND_SECRET,0,r))
+FsRead(p)=>ok((KIND_FS,obj_tag_for_str(p),r))
+Net(h)=>ok((KIND_NET,obj_tag_for_str(h),r))
+Secret(k)=>ok((KIND_SECRET,obj_tag_for_str(k),r))
 Device(bdf)=>ok((KIND_DEVICE,bdf.to[U64](),r))
 Channel(cid)=>ok((KIND_CHANNEL,cid.to[U64](),r))
 Vmo(id)=>ok((KIND_VMO,id.to[U64](),r))
@@ -216,6 +230,30 @@ Framebuffer=>ok((KIND_FB,0,r&~1))
 Surface(sid)=>ok((KIND_SURFACE,sid.to[U64](),r))
 Clipboard=>ok((KIND_CLIPBOARD,0,r))
 }
+}
+/// Object-aware attenuation check (DeepSeek F4): never merges rights across distinct `obj_id`s.
+pub fn derive_child_caps_scoped(parent_caps:List[(U64,U64,U64)],requested:List[(U64,U64,U64)])->Res[List[(U64,U64,U64)],Str]{
+var out:List[(U64,U64,U64)]=[]
+for req in requested{
+let rk=req.0
+let ro=req.1
+let rr=req.2&31
+if rk==KIND_NONE or rr==0{
+continue
+}
+var ok_match=false
+for pc in parent_caps{
+if pc.0==rk and(pc.1==ro or pc.1==OBJ_ANY)and(rr&~pc.2)==0{
+ok_match=true
+break
+}
+}
+if not ok_match{
+return err("EACCES: child requested capability object or rights exceeding parent")
+}
+out.push((rk,ro,rr))
+}
+ok(out)
 }
 /// Pure T3 attenuation check: derive a child's `(kind, rights)` list from `parent_caps`.
 /// Fails if any requested `(kind, req_rights)` is not a subset of a capability held by `parent_caps`.

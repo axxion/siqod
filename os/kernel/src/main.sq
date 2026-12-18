@@ -187,7 +187,7 @@ const GS_CUR_EXEC_ID:Int=253
 const GS_NEXT_EXEC_ID:Int=254
 const GS_CLIP_PA:Int=255
 const PSTACK_BASE:Int=256
-const PSTACK_STRIDE:Int=13
+const PSTACK_STRIDE:Int=14
 const SLICE_BYTES:U64=2097152
 /// Native `@naked` `IA32_LSTAR` syscall entry (`REQ-006`):
 /// Saves/restores callee-saved registers (`rbx/rbp/r12..r15`) in `gs:[0x690..0x6B8]` so nested
@@ -489,6 +489,30 @@ i=i.wrap_add(1)
 }
 }
 }
+/// DeepSeek F2: Revoke every CSpace slot across all PIDs bound to `(kind, obj_id)` (prevents surface sid ABA).
+fn cspace_revoke_obj_all_nopanic(gs:Ptr[U64],kind:U64,obj_id:U64)!unsafe!noalloc!nopanic{
+unsafe{
+let tbl_addr=gs.offset(GS_CSPACE_TBL).read_volatile()
+if tbl_addr==0{
+return
+}
+let tbl:Ptr[U64]=Ptr.from_addr(tbl_addr)
+var pid:U64=0
+while pid<16{
+let base=cspace_pid_offset(pid)
+var i:Int=0
+while i<CS_SLOTS{
+let off=base.wrap_add(i.wrap_mul(CS_STRIDE))
+if tbl.offset(off.wrap_add(CS_ACTIVE)).read_volatile()!=0 and tbl.offset(off.wrap_add(CS_KIND)).read_volatile()==kind and tbl.offset(off.wrap_add(CS_OBJ)).read_volatile()==obj_id{
+tbl.offset(off.wrap_add(CS_ACTIVE)).write_volatile(0)
+tbl.offset(off.wrap_add(CS_RIGHTS)).write_volatile(0)
+}
+i=i.wrap_add(1)
+}
+pid=pid.wrap_add(1)
+}
+}
+}
 fn cspace_mint_slot(gs:Ptr[U64],pid:U64,kind:U64,obj_id:U64,rights:U64)->U64!unsafe!noalloc!nopanic{
 unsafe{
 if pid>=16{
@@ -500,6 +524,19 @@ return 0
 }
 let tbl:Ptr[U64]=Ptr.from_addr(tbl_addr)
 let base=cspace_pid_offset(pid)
+// DeepSeek F5: Deduplicate existing active slot for `(pid, kind, obj_id)` to prevent CSpace slot-flooding DoS
+var d:Int=0
+while d<CS_SLOTS{
+let off=base.wrap_add(d.wrap_mul(CS_STRIDE))
+if tbl.offset(off.wrap_add(CS_ACTIVE)).read_volatile()!=0 and tbl.offset(off.wrap_add(CS_KIND)).read_volatile()==kind and tbl.offset(off.wrap_add(CS_OBJ)).read_volatile()==obj_id{
+let cur_r=tbl.offset(off.wrap_add(CS_RIGHTS)).read_volatile()
+tbl.offset(off.wrap_add(CS_RIGHTS)).write_volatile(cur_r|(rights&31))
+let g=tbl.offset(off.wrap_add(CS_GEN)).read_volatile()
+let slot_u:U64=if d==0{0}else if d==1{1}else if d==2{2}else if d==3{3}else if d==4{4}else if d==5{5}else if d==6{6}else if d==7{7}else if d==8{8}else{9}
+return cspace.encode_handle(slot_u,g)
+}
+d=d.wrap_add(1)
+}
 var i=0
 while i<CS_SLOTS{
 let off=base.wrap_add(i.wrap_mul(CS_STRIDE))
@@ -667,7 +704,7 @@ let depth=gs.offset(GS_PROC_DEPTH).read_volatile()
 if depth>0{
 com1_tag_proc_fault_isolated()
 let nd=depth.wrap_sub(1)
-let base:Int=if nd==0{256}else if nd==1{269}else if nd==2{282}else{295}
+let base:Int=if nd==0{256}else if nd==1{270}else if nd==2{284}else{298}
 let p_cr3=gs.offset(base).read_volatile()
 let p_rip=gs.offset(base.wrap_add(1)).read_volatile()
 let p_rflags=gs.offset(base.wrap_add(2)).read_volatile()
@@ -687,6 +724,7 @@ gs.offset(GS_SLICE_BITMAP).write_volatile(gs.offset(GS_SLICE_BITMAP).read_volati
 surface_live.cleanup_pid_surfaces_nopanic(gs.offset(GS_SURF_TBL_PA).read_volatile(),gs.offset(GS_CUR_EXEC_ID).read_volatile())
 cspace_clear_pid(gs,cur_pid)
 gs.offset(GS_CUR_PID).write_volatile(p_pid)
+gs.offset(GS_CUR_EXEC_ID).write_volatile(gs.offset(base.wrap_add(13)).read_volatile())
 gs.offset(GS_PROC_DEPTH).write_volatile(nd)
 gs.offset(GS_CUR_IPC_PA).write_volatile(p_ipc)
 gs.offset(GS_SYS_RCX).write_volatile(p_rip)
@@ -1077,6 +1115,7 @@ gs.offset(base+9).write_volatile(gs.offset(GS_SAVE_R14).read_volatile())
 gs.offset(base+10).write_volatile(gs.offset(GS_SAVE_R15).read_volatile())
 gs.offset(base+11).write_volatile(slice_bit)
 gs.offset(base+12).write_volatile(cur_pid)
+gs.offset(base+13).write_volatile(gs.offset(GS_CUR_EXEC_ID).read_volatile())
 let next_eid=gs.offset(GS_NEXT_EXEC_ID).read_volatile().wrap_add(1)
 gs.offset(GS_NEXT_EXEC_ID).write_volatile(next_eid)
 gs.offset(GS_CUR_EXEC_ID).write_volatile(next_eid)
@@ -1175,9 +1214,12 @@ gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).rea
 h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
 return write_len
 }
-let tgt=if raw_tgt==0{gs.offset(GS_DISPLAY_PID).read_volatile()}else{raw_tgt}
-if tgt==0 or tgt>=16{
-h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EINVAL)
+// DeepSeek F5: Restrict SURF_GRANT_RO strictly to the registered display server (`GS_DISPLAY_PID`)
+let disp_pid=gs.offset(GS_DISPLAY_PID).read_volatile()
+let tgt=if raw_tgt==0{disp_pid}else{raw_tgt}
+if disp_pid==0 or tgt!=disp_pid or tgt>=16{
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
 return write_len
 }
 let rc=surface_live.surf_grant_ro(gs.offset(GS_SURF_TBL_PA).read_volatile(),sid,tgt)
@@ -1208,6 +1250,13 @@ h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
 return write_len
 }
 let rc=surface_live.surf_destroy(gs.offset(GS_SURF_TBL_PA).read_volatile(),sid)
+if rc==0{
+cspace_revoke_obj_all_nopanic(gs,cspace.KIND_SURFACE,sid)
+let pt_pool=gs.offset(GS_SURF_PT_POOL).read_volatile()
+if pt_pool!=0 and sid<surface_live.SURF_MAX.to[U64](){
+zero_page(pt_pool+sid*4096)
+}
+}
 h.offset(1).write_volatile(rc)
 return write_len
 }
@@ -1703,6 +1752,7 @@ let freed_bit=gs.offset(base+11).read_volatile()
 gs.offset(GS_SLICE_BITMAP).write_volatile(gs.offset(GS_SLICE_BITMAP).read_volatile()&~freed_bit)
 cspace_clear_pid(gs,cur_pid)
 gs.offset(GS_CUR_PID).write_volatile(p_pid)
+gs.offset(GS_CUR_EXEC_ID).write_volatile(gs.offset(base.wrap_add(13)).read_volatile())
 gs.offset(GS_PROC_DEPTH).write_volatile(nd)
 gs.offset(GS_CUR_IPC_PA).write_volatile(p_ipc)
 gs.offset(GS_SYS_RCX).write_volatile(p_rip)
