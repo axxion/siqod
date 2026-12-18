@@ -53,11 +53,16 @@ def run_once(exe, arg):
         out, _ = p.communicate()
         ms = (time.perf_counter() - t0) * 1000
         return ms, peak_mib(p, None), out
-    import resource
-    p = subprocess.Popen([exe, arg], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    out, _ = p.communicate()
+    # One child, one `wait4`: the rusage that it returns is that of this child alone. `getrusage(RUSAGE_CHILDREN)` is the largest of
+    # every child waited for so far, so from the second program on it showed the peak of the biggest one before it (163.9 MiB for all ten).
+    # On Linux the figure has a floor of the harness's own image (about 10 MiB), which the child holds until it executes.
+    p = subprocess.Popen([exe, arg], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    out = p.stdout.read()
+    _, status, ru = os.wait4(p.pid, 0)
     ms = (time.perf_counter() - t0) * 1000
-    return ms, peak_mib(p, resource.getrusage(resource.RUSAGE_CHILDREN)), out
+    p.stdout.close()
+    p.returncode = os.waitstatus_to_exitcode(status)
+    return ms, peak_mib(p, ru), out
 
 
 def main():
