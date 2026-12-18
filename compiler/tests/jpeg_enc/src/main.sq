@@ -1,0 +1,391 @@
+// Tests of `std.jpeg` with files made here by the test-only encoder `src/enc.sq` (no file from outside is used: none was at hand). Each line
+// printed is in `expected.txt`: the same on the interpreter, natively and on wasm. `siq run src/main.sq -- bench` times the decoder instead.
+//   1. the pixels against an independent computation (a float DCT and the JFIF colour formulas), at most `tol` apart in a sample;
+//   2. a baseline file and the progressive files of the same coefficients (spectral selection, successive approximation, restart
+//      intervals) decode to the same bytes;
+//   3. the EXIF orientation (`jpeg.orientation`), both byte orders, damaged segments, every cut of one;
+//   4. malformed input (a cut at every byte, bad tables, sizes, marker order) and a fuzz loop with a seeded generator: never a trap.
+use std.io
+use std.env
+use std.time
+use std.jpeg
+use pkg.enc
+
+fn next(seed:Int)->Int{
+(seed*1103515245+12345)&2147483647
+}
+
+// A plane of `w*h` samples: 0 smooth with noise, 1 a checkerboard of single pixels, 2 a checkerboard of 8 by 8 blocks, 3 one value.
+fn plane(w:Int,h:Int,kind:Int,seed:Int)->Buf[Int]{
+var p:Buf[Int]=Buf.new(w*h)
+var s=seed
+for y in 0..h{
+for x in 0..w{
+var v=0
+if kind==0{
+s=next(s)
+v=(x*255/(w+1)+y*60/(h+1)+(s>>10)%23)%256
+}else if kind==1{
+v=if (x+y)%2==0{255}else{0}
+}else if kind==2{
+v=if (x/8+y/8)%2==0{230}else{25}
+}else{
+v=seed
+}
+p[y*w+x]=v
+}
+}
+p
+}
+
+fn outcome(r:Res[png.Image,jpeg.Err])->Str{
+match r{
+ok(_)=>"ok"
+err(jpeg.Err.Bad(_))=>"bad"
+err(jpeg.Err.Truncated)=>"truncated"
+err(jpeg.Err.Unsupported(_))=>"unsupported"
+}
+}
+
+fn must(r:Res[png.Image,jpeg.Err])->png.Image{
+match r{
+ok(i)=>i
+err(_)=>{
+assert false
+png.Image{width:0,height:0,rgba:Buf.new(0)}
+}
+}
+}
+
+fn same(a:png.Image,b:png.Image)->Bool{
+a.width==b.width and a.height==b.height and a.rgba==b.rgba
+}
+
+fn clamp(x:Float)->Int{
+let v=(x+0.5).floor().to[Int]()
+if v<0{0}else if v>255{255}else{v}
+}
+
+// The largest difference in a sample between the image and what the float computation says (gray, or YCbCr by the JFIF formulas).
+fn max_diff(c:enc.Coded,img:png.Image)->Int{
+var refs:List[Buf[Int]]=[]
+for ci in 0..c.ncomp{
+refs.push(enc.reference(c,ci))
+}
+let hmax=c.hs[0]
+let vmax=c.vs[0]
+var worst=0
+for y in 0..c.h{
+for x in 0..c.w{
+var rgb:List[Int]=[]
+if c.ncomp==1{
+let v=refs[0][y*c.bw[0]*8+x]
+rgb=[v,v,v]
+}else{
+var s:List[Float]=[]
+for ci in 0..3{
+let fx=hmax/c.hs[ci]
+let fy=vmax/c.vs[ci]
+s.push(refs[ci][(y/fy)*c.bw[ci]*8+x/fx].to[Float]())
+}
+rgb=[clamp(s[0]+1.402*(s[2]-128.0)),clamp(s[0]-0.344136*(s[1]-128.0)-0.714136*(s[2]-128.0)),clamp(s[0]+1.772*(s[1]-128.0))]
+}
+for k in 0..3{
+var d=img.rgba[(y*c.w+x)*4+k].to[Int]()-rgb[k]
+if d<0{
+d=-d
+}
+if d>worst{
+worst=d
+}
+}
+}
+}
+worst
+}
+
+// One image: float check of the baseline file, the same pixels from the progressive files, and a line.
+fn case(name:Str,w:Int,h:Int,planes:List[Buf[Int]],hs:List[Int],vs:List[Int],ri:Int,tol:Int,q:Int)!io{
+let c=enc.build(w,h,planes,hs,vs,enc.table(q),enc.table(q+1))
+let base=enc.baseline(c,ri,false)
+let img=must(jpeg.decode(base))
+assert img.width==w and img.height==h
+let d=max_diff(c,img)
+assert d<=tol
+let p0=enc.progressive(c,ri,0)
+let p1=enc.progressive(c,ri,1)
+let a=must(jpeg.decode(p0))
+let b=must(jpeg.decode(p1))
+assert same(img,a)
+assert same(img,b)
+let i1=must_info(jpeg.info(p1))
+assert i1.progressive
+assert not must_info(jpeg.info(base)).progressive
+io.print("{name}: {w}x{h} {hs} {vs} restart {ri}: largest difference from the float computation {d} (allowed {tol}); baseline {base.len()} bytes, progressive {p0.len()} and {p1.len()}: same pixels")
+}
+
+fn must_info(r:Res[jpeg.Info,jpeg.Err])->jpeg.Info{
+match r{
+ok(i)=>i
+err(_)=>{
+assert false
+jpeg.Info{width:0,height:0,components:0,progressive:false,subsampling:""}
+}
+}
+}
+
+fn images()!io{
+let g1=plane(8,8,3,100)
+case("gray flat",8,8,[g1],[1],[1],0,0,1)
+case("gray checker 1px",16,16,[plane(16,16,1,0)],[1],[1],0,1,2)
+case("gray checker 8px",24,16,[plane(24,16,2,0)],[1],[1],0,1,3)
+case("gray smooth",21,13,[plane(21,13,0,7)],[1],[1],0,1,4)
+case("gray smooth q1",21,13,[plane(21,13,0,8)],[1],[1],0,1,1)
+case("gray smooth restart 1",33,17,[plane(33,17,0,9)],[1],[1],1,1,5)
+case("gray smooth restart 3",33,17,[plane(33,17,0,10)],[1],[1],3,1,5)
+case("gray 1x1",1,1,[plane(1,1,3,77)],[1],[1],0,1,2)
+case("gray 3x200",3,200,[plane(3,200,0,11)],[1],[1],0,1,6)
+case("color 4:4:4",17,19,[plane(17,19,0,1),plane(17,19,0,2),plane(17,19,0,3)],[1,1,1],[1,1,1],0,2,3)
+case("color 4:4:4 restart",17,19,[plane(17,19,0,4),plane(17,19,0,5),plane(17,19,0,6)],[1,1,1],[1,1,1],2,2,3)
+let cb=plane(40,24,3,90)
+let cr=plane(40,24,3,170)
+case("color 4:2:0 flat chroma",40,24,[plane(40,24,0,12),cb,cr],[2,1,1],[2,1,1],0,2,3)
+case("color 4:2:0 restart 2",37,29,[plane(37,29,0,13),plane(37,29,3,90),plane(37,29,3,170)],[2,1,1],[2,1,1],2,2,4)
+case("color 4:2:2 flat chroma",35,18,[plane(35,18,0,14),plane(35,18,3,100),plane(35,18,3,150)],[2,1,1],[1,1,1],0,2,3)
+case("color 4:4:0 flat chroma",18,35,[plane(18,35,0,15),plane(18,35,3,100),plane(18,35,3,150)],[1,1,1],[2,1,1],0,2,3)
+case("color 4:1:1 flat chroma",41,10,[plane(41,10,0,16),plane(41,10,3,60),plane(41,10,3,200)],[4,1,1],[1,1,1],0,2,3)
+case("color 4:2:0 1x1",1,1,[plane(1,1,3,50),plane(1,1,3,120),plane(1,1,3,130)],[2,1,1],[2,1,1],0,2,2)
+}
+
+// ---- the EXIF orientation
+fn le_or_be(le:Bool,v:Int,n:Int)->List[Int]{
+var l:List[Int]=[]
+for i in 0..n{
+let shift=if le{8*i}else{8*(n-1-i)}
+l.push((v>>shift)&255)
+}
+l
+}
+
+// An APP1 segment: `Exif`, the TIFF header and an image directory with the entries `(tag, type, count, value)`.
+fn exif(le:Bool,entries:List[(Int,Int,Int,Int)])->List[Int]{
+var t:List[Int]=[]
+t.push(if le{73}else{77})
+t.push(if le{73}else{77})
+t=t+le_or_be(le,42,2)+le_or_be(le,8,4)+le_or_be(le,entries.len(),2)
+for(tag,ty,cnt,val)in entries{
+t=t+le_or_be(le,tag,2)+le_or_be(le,ty,2)+le_or_be(le,cnt,4)+le_or_be(le,val,2)+[0,0]
+}
+t=t+[0,0,0,0]
+let body=[69,120,105,102,0,0]+t
+[255,225]+le_or_be(false,body.len()+2,2)+body
+}
+
+fn with_exif(jpg:Bytes,seg:List[Int])->Bytes{
+Bytes.of([255,216]+seg+jpg[2..jpg.len()].to_list())
+}
+
+fn orient(b:Bytes)->Str{
+match jpeg.orientation(b){
+ok(v)=>"{v}"
+err(jpeg.Err.Bad(_))=>"bad"
+err(jpeg.Err.Truncated)=>"truncated"
+err(jpeg.Err.Unsupported(_))=>"unsupported"
+}
+}
+
+fn orientation()!io{
+let c=enc.build(9,7,[plane(9,7,0,3)],[1],[1],enc.table(4),enc.table(4))
+let jpg=enc.baseline(c,0,true)
+let pixels=must(jpeg.decode(jpg))
+var got:List[Str]=[]
+for le in[true,false]{
+for o in 1..9{
+let f=with_exif(jpg,exif(le,[(274,3,1,o)]))
+got.push(orient(f))
+assert same(must(jpeg.decode(f)),pixels)
+}
+}
+io.print("orientation 1 to 8, little then big endian: {got}")
+io.print("none: {orient(jpg)}; tag 0 and 9: {orient(with_exif(jpg,exif(true,[(274,3,1,0)])))} {orient(with_exif(jpg,exif(false,[(274,3,1,9)])))}")
+io.print("tag after another entry: {orient(with_exif(jpg,exif(true,[(271,3,1,5),(274,3,1,8)])))}; wrong type or count: {orient(with_exif(jpg,exif(true,[(274,4,1,6)])))} {orient(with_exif(jpg,exif(true,[(274,3,2,6)])))}")
+let seg=exif(false,[(274,3,1,6)])
+let f=with_exif(jpg,seg)
+var res:Map[Str,Int]=Map.new()
+for k in 0..seg.len()+3{
+res[orient(f[0..k])]+=1
+}
+io.print("every cut of the file up to the end of the segment and a little more: {res}")
+// A segment that lies about its directory: an offset and a count that run past the end, an offset into the header.
+var bad:List[Int]=exif(true,[(274,3,1,6)])
+var shown:List[Str]=[]
+for(at,v)in[(14,255),(15,255),(16,255),(17,255),(18,0),(19,255),(20,255),(14,4),(14,0),(10,1),(10,200),(12,0),(13,0),(24,2)]{
+var l=bad
+l[at]=v
+shown.push(orient(with_exif(jpg,l)))
+}
+io.print("damaged directories: {shown}")
+let two=Bytes.of([255,216]+exif(true,[(274,3,1,3)])+exif(true,[(274,3,1,6)])+jpg[2..jpg.len()].to_list())
+io.print("two EXIF segments, the first counts: {orient(two)}; not a JPEG: {orient("hello".to_bytes())}; empty: {orient(Bytes.of([]))}")
+io.print("orientation does not read the scan: {orient(Bytes.of([255,216,255,218,0,2]+exif(true,[(274,3,1,6)])))}")
+}
+
+// ---- malformed files
+// The offset of the first segment with marker `m` (the `FF`), or -1; segments are walked by their lengths up to the scan.
+fn find_seg(d:Bytes,m:Int)->Int{
+var i=2
+while i+3<d.len(){
+if d[i]!=255{
+return -1
+}
+if d[i+1]==m{
+return i
+}
+if d[i+1]==218{
+return -1
+}
+i+=2+d[i+2]*256+d[i+3]
+}
+-1
+}
+
+fn without(d:Bytes,m:Int)->Bytes{
+let at=find_seg(d,m)
+let len=d[at+2]*256+d[at+3]
+Bytes.of(d[0..at].to_list()+d[at+2+len..d.len()].to_list())
+}
+
+fn patch(d:Bytes,at:Int,vals:List[Int])->Bytes{
+var l=d.to_list()
+for i in 0..vals.len(){
+l[at+i]=vals[i]
+}
+Bytes.of(l)
+}
+
+fn fixtures()->List[Bytes]{
+let q=enc.table(5)
+let a=enc.build(16,16,[plane(16,16,0,21)],[1],[1],q,q)
+let b=enc.build(20,12,[plane(20,12,0,22),plane(20,12,3,80),plane(20,12,3,140)],[2,1,1],[2,1,1],q,q)
+let d=enc.build(11,9,[plane(11,9,0,23),plane(11,9,0,24),plane(11,9,0,25)],[1,1,1],[1,1,1],q,q)
+[enc.baseline(a,0,true),enc.baseline(b,2,false),enc.progressive(b,1,1),enc.progressive(d,0,1),enc.progressive(a,3,0),enc.baseline(d,0,false)]
+}
+
+fn malformed()!io{
+let fx=fixtures()
+// A cut at every byte of three files: an image only for the whole file (a baseline file may lack the end marker and still be read).
+for(name,k)in[("gray baseline",0),("4:2:0 progressive with restarts",2),("4:4:4 progressive",3)]{
+let d=fx[k]
+var res:Map[Str,Int]=Map.new()
+for n in 0..d.len(){
+let part=d[0..n]
+res[outcome(jpeg.decode(part))]+=1
+let _=jpeg.info(part)
+let _=jpeg.orientation(part)
+}
+io.print("{name}: {d.len()} bytes, a cut at every byte (decode): {res}; whole: {outcome(jpeg.decode(d))}")
+}
+let g=fx[0]
+let sof=find_seg(g,192)
+let dht=find_seg(g,196)
+io.print("zero width, zero height, both: {outcome(jpeg.decode(patch(g,sof+7,[0,0])))} {outcome(jpeg.decode(patch(g,sof+5,[0,0])))} {outcome(jpeg.decode(patch(patch(g,sof+7,[0,0]),sof+5,[0,0])))}")
+io.print("65535x65535 in {g.len()} bytes: {outcome(jpeg.decode(patch(g,sof+5,[255,255,255,255])))}; 8193x8193: {outcome(jpeg.decode(patch(g,sof+5,[32,1,32,1])))}; 8192x8192: {outcome(jpeg.decode(patch(g,sof+5,[32,0,32,0])))}; info of the first: {jpeg.size(patch(g,sof+5,[255,255,255,255])).show()}")
+io.print("Huffman counts oversubscribed: {outcome(jpeg.decode(patch(g,dht+5,[200])))}; a table with no codes: {outcome(jpeg.decode(patch(patch(g,dht+5,[0]),dht+12,[0])))}; counts say 300 symbols: {outcome(jpeg.decode(patch(g,dht+5,[0,0,0,0,0,0,0,255,0,255])))}")
+io.print("no frame header: {outcome(jpeg.decode(without(g,192)))}; no quantization table: {outcome(jpeg.decode(without(g,219)))}; no Huffman table: {outcome(jpeg.decode(without(g,196)))}")
+let doubled=Bytes.of(g[0..sof].to_list()+g[sof..sof+19].to_list()+g[sof..g.len()].to_list())
+io.print("frame header twice: {outcome(jpeg.decode(doubled))}")
+let early=Bytes.of([255,216]+g[find_seg(g,218)..g.len()].to_list())
+io.print("a scan first: {outcome(jpeg.decode(early))}; only SOI: {outcome(jpeg.decode(Bytes.of([255,216])))}; table index 7: {outcome(jpeg.decode(patch(g,sof+11,[7])))}; 5 components: {outcome(jpeg.decode(patch(g,sof+9,[5])))}; 16 bits: {outcome(jpeg.decode(patch(g,sof+4,[16])))}")
+io.print("segment lengths 0, 1, 2 and beyond the end in the quantization header: {outcome(jpeg.decode(patch(g,find_seg(g,219)+2,[0,0])))} {outcome(jpeg.decode(patch(g,find_seg(g,219)+2,[0,1])))} {outcome(jpeg.decode(patch(g,find_seg(g,219)+2,[0,2])))} {outcome(jpeg.decode(patch(g,find_seg(g,219)+2,[255,255])))}")
+}
+
+fn fuzz()!io{
+let fx=fixtures()
+var seed=12345
+var res:Map[Str,Int]=Map.new()
+for _ in 0..60{
+for d in fx{
+var l=d.to_list()
+seed=next(seed)
+let kind=seed%4
+let count=1+(seed>>4)%4
+for _ in 0..count{
+seed=next(seed)
+let at=seed%l.len()
+seed=next(seed)
+if kind==0{
+l[at]=(seed>>8)&255
+}else if kind==1{
+l[at]=l[at]^(1<<((seed>>8)%8))
+}else if kind==2{
+l[at]=255
+}else{
+l[at]=(seed>>8)%3
+}
+}
+seed=next(seed)
+if seed%7==0{
+l=l[0..(seed>>3)%l.len()]
+}
+let b=Bytes.of(l)
+let r=jpeg.decode(b)
+res[outcome(r)]+=1
+match r{
+ok(img)=>{
+assert img.rgba.len()==img.width*img.height*4
+}
+err(_)=>{}
+}
+let _=jpeg.info(b)
+let _=jpeg.orientation(b)
+}
+}
+io.print("fuzz, {60*fx.len()} changed or cut files: never a trap; counted: {res.len()>0}")
+}
+
+// ---- speed
+fn smooth(w:Int,h:Int,seed:Int)->Buf[Int]{
+plane(w,h,0,seed)
+}
+
+fn timed(name:Str,data:Bytes,px:Int)!io!time{
+var best=-1
+for _ in 0..5{
+let t=time.now()
+let r=jpeg.decode(data)
+let ns=time.elapsed(t).nanos()
+assert r.is_ok()
+if best<0 or ns<best{
+best=ns
+}
+}
+let ms=best/10000
+io.print("{name}: {data.len()} bytes, {ms/100}.{if ms%100<10{"0"}else{""}}{ms%100} ms, {px*1000/(best/1000+1)/1000} Mpixel/s, {data.len()*1000/(best/1000+1)/1000} MB/s of JPEG, {px*4*1000/(best/1000+1)/1000} MB/s of RGBA")
+}
+
+fn bench()!io!time{
+let w=1024
+let h=768
+let q=enc.table(3)
+let gray=enc.build(w,h,[smooth(w,h,1)],[1],[1],q,q)
+let c444=enc.build(w,h,[smooth(w,h,2),smooth(w,h,3),smooth(w,h,4)],[1,1,1],[1,1,1],q,q)
+let c420=enc.build(w,h,[smooth(w,h,2),smooth(w,h,3),smooth(w,h,4)],[2,1,1],[2,1,1],q,q)
+timed("gray baseline",enc.baseline(gray,0,false),w*h)
+timed("4:4:4 baseline",enc.baseline(c444,0,false),w*h)
+timed("4:2:0 baseline",enc.baseline(c420,0,false),w*h)
+timed("4:2:0 baseline, restart every 16 MCUs",enc.baseline(c420,16,false),w*h)
+timed("4:4:4 progressive, spectral selection",enc.progressive(c444,0,0),w*h)
+timed("4:2:0 progressive, successive approximation",enc.progressive(c420,0,1),w*h)
+}
+
+pub fn main()!io!env!time{
+let a=env.args()
+if a.len()>0 and a[a.len()-1]=="bench"{
+bench()
+return
+}
+images()
+orientation()
+malformed()
+fuzz()
+}

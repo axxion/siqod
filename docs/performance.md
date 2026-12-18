@@ -3373,3 +3373,17 @@ VM); AArch64 and the Mac (this item ran on Windows and WSL); a compile-time comp
 (The k_nucleotide and fasta time differences are inside the noise of a shared machine, 3 to 5 percent between the two sets of rounds; the code those two run is the same but the join and the runtime growth path.) Digests, ciphertexts and the program outputs are the same bytes (`crypto_speed` prints them; the three Rust-equal outputs are compared in the run). Regression tests: `compiler/tests/memory_natural.rs` (the bytes `chacha20` asks the allocator for, 165 KB against 821 KB for 64 KiB of data, as a ceiling; `join` equal to a hand-built text at every length around the chunk).
 
 **What stays, and why.** `regex_redux` 120 MiB: the program's own list of 10 million `Str` is 80 MB; Rust's twin holds a `Vec<u8>` of 10 MB. No library change can make a `List[Str]` smaller than a pointer a slot; the rest is the join (10 MB of pieces and 10 MB of result) and the cached large blocks (up to 16 MiB). The target of under 3x is reachable only by a representation change (a text of one byte is a pointer to a static now; a list of one-byte texts would need a packed list), recorded in 9.793. `fasta` 65 MiB: the freed lines stay in the small heap (returning whole free chunks of a size class to the system, and 80 or 96-byte classes, 9.734, are the two ways down; the 60-byte line costs a 128-byte block). `reverse_complement` and `k_nucleotide`: 8-byte `Char` slots, structural. `cbor`: five live trees by design of the program.
+### C22: `std.jpeg` decode speed (6.6g1)
+
+`siq run src/main.sq -- bench` (or the built program with the argument `bench`) in `compiler/tests/jpeg_enc` makes 1024 by 768 images with the test-only encoder (smooth gradient with noise, quantization table of steps 3 to 5 growing with the frequency, no tuning: the files are far larger than a camera's, 0.6 to 1.7 MB, so the MB/s of JPEG is not comparable with other decoders) and decodes each 5 times; the best time is reported. Windows x64, one thread, native (`siq build`), the machine otherwise idle, two runs:
+
+| file | bytes | decode ms | Mpixel/s | MB/s of RGBA |
+|---|---|---|---|---|
+| gray baseline | 574,731 | 17.3 to 18.0 | 43 to 45 | 175 to 181 |
+| 4:4:4 baseline | 1,724,558 | 52.4 to 53.4 | 14 to 15 | 58 to 60 |
+| 4:2:0 baseline | 744,293 | 34.4 to 34.8 | 22 | 90 to 91 |
+| 4:2:0 baseline, restart every 16 MCUs | 745,008 | 34.0 to 36.5 | 21 to 23 | 86 to 92 |
+| 4:4:4 progressive, spectral selection | 1,732,699 | 55.3 to 62.4 | 12 to 14 | 50 to 56 |
+| 4:2:0 progressive, successive approximation | 777,391 | 47.9 to 50.5 | 15 to 16 | 62 to 65 |
+
+The decoder is the one of 6.6g (integer arithmetic in libjpeg's order, the same bytes on every target); nothing was changed for speed here. libjpeg-turbo with SIMD is five to ten times faster (not measured here: nothing may be downloaded). Not measured: Linux and the Mac, wasm.
