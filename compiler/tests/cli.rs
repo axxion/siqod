@@ -1812,6 +1812,34 @@ fn build_makes_the_missing_directories_of_the_output() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A verbatim path (`\\?\C:\...`) to an existing directory is accepted as it is: its root is not made nor taken for a file
+/// (the harnesses of the OS give the compiler for Windows a UNC path of a WSL directory, whose root is `\\server\share`).
+#[cfg(windows)]
+#[test]
+fn build_accepts_output_paths_with_a_windows_root() {
+    let dir = scratch("out-verbatim");
+    write(&dir, "main.sq", "fn main() {\n    print(\"hi\")\n}\n");
+    std::fs::create_dir_all(dir.join("there/deep")).unwrap();
+    let abs = std::fs::canonicalize(&dir).unwrap();
+    let verbatim = abs.to_string_lossy().to_string();
+    assert!(verbatim.starts_with("\\\\?\\"), "{verbatim}");
+    for rel in ["there\\p.exe", "there\\deep\\p.exe", "there\\new\\p.exe"] {
+        let out = format!("{verbatim}\\{rel}");
+        let o = siq(&dir, &["build", "main.sq", "-o", &out]);
+        assert!(o.status == 0 && abs.join(rel).is_file(), "{out}: {}", o.stderr);
+    }
+    // The same through the `\\localhost\C$` share of the machine: a UNC root.
+    let drive = &verbatim["\\\\?\\".len()..];
+    let (letter, tail) = (&drive[..1], &drive[2..]);
+    let unc = format!("\\\\localhost\\{letter}$\\{}", tail.trim_start_matches('\\'));
+    if Path::new(&unc).is_dir() {
+        let out = format!("{unc}\\there\\u.exe");
+        let o = siq(&dir, &["build", "main.sq", "-o", &out]);
+        assert!(o.status == 0 && abs.join("there/u.exe").is_file(), "{out}: {}", o.stderr);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A package with modules in directories, a dependency by path with a module of its own, an import alias and
 /// qualified names builds into an executable named after it, which runs.
 #[test]
