@@ -1,0 +1,352 @@
+// Where the C convention of a platform puts the arguments and the result of a call (5.6c5d): `@layout(c)` structs by value
+// as well as numbers. The plan is a list of pieces per argument; the code generator (`codegen.sq`) moves each piece between
+// registers, the stack and the C memory image of a struct, for a call of C (`call_agg`) and for the entry of an
+// `@export(c)` function (`emit_cthunk`).
+//   Win64            an aggregate of 1, 2, 4 or 8 bytes is an integer, any other is passed by a pointer to a copy; the
+//                    result of any other size goes through a hidden first pointer.
+//   System V x86-64  an aggregate of up to 16 bytes goes by eightbytes, in integer or vector registers by the kinds of its
+//                    fields, or in memory when no registers are left, when it is larger or when a field is unaligned.
+//   AAPCS64          a homogeneous float aggregate (up to four floats or doubles) in as many vector registers, other
+//                    aggregates of up to 16 bytes in integer registers, larger ones by a pointer to a copy; the result
+//                    through `x8`. `ABI_DARWIN` packs the scalars on the stack at their own size.
+use pkg.types
+use pkg.tyctx
+pub const ABI_WIN=0
+pub const ABI_SYSV=1
+pub const ABI_AAPCS=2
+pub const ABI_DARWIN=3
+// A scalar of an aggregate: its offset in the C memory, its size, and whether it is a float.
+pub struct Leaf{
+pub off:Int
+pub size:Int
+pub float:Bool
+}
+// An aggregate: size, alignment and its scalars in order of offset (nested structs flattened).
+pub struct Shape{
+pub size:Int
+pub align:Int
+pub leaves:List[Leaf]
+}
+// A parameter or result: `kind` 0 integer scalar, 1 `F64`, 2 `F32`, 3 aggregate (with its `shape`). `size` is the size of a scalar.
+pub struct Param{
+pub kind:Int
+pub size:Int
+pub shape:Shape
+}
+// A place an argument or a part of it goes. `cls`: 0 integer register `reg` (loading `size` bytes of the image, or the
+// scalar), 1 vector register `reg` (8 bytes of the image, or an `F64`), 2 vector register holding a single float (a member
+// of a float aggregate, or an `F32`), 3 stack at offset `reg` (the `size` bytes of the image at `off`), 4 integer register `reg`
+// holding the address of the image, 5 the address of the image on the stack at offset `reg`, 6 stack at `reg`: an integer
+// scalar of `size` bytes, 7 stack at `reg`: a float scalar of `size` bytes, 8 the register `x8` (the address of the result).
+// `off` is the offset in the image, -1 for a scalar.
+pub struct Piece{
+pub cls:Int
+pub reg:Int
+pub off:Int
+pub size:Int
+}
+// The plan of a call: the pieces of each argument, those of the result, the address of the result's memory when it goes
+// there (`indirect`; `hidden` says where that address is passed, a piece of class 4 or 8), and the bytes of the stack
+// area for arguments (without the shadow space of Win64).
+pub struct Plan{
+pub args:List[List[Piece]]
+pub ret:List[Piece]
+pub indirect:Bool
+pub hidden:Piece
+pub stack:Int
+}
+pub fn empty_shape()->Shape{
+Shape{size:0,align:1,leaves:[]}
+}
+pub fn scalar_param(t:types.Ty,cx:tyctx.Cx)->Opt[Param]{
+match t{
+TFloat(f)=>{
+if f==types.FloatTy.F32{
+some(Param{kind:2,size:4,shape:empty_shape()})
+}else{
+some(Param{kind:1,size:8,shape:empty_shape()})
+}
+}
+_=>{
+match cx.scalar_size(t){
+some(n)=>some(Param{kind:0,size:n,shape:empty_shape()})
+none=>none
+}
+}
+}
+}
+// The scalars of the `@layout(c)` struct `t`, flattened at their offsets from `base`.
+fn leaves_of(cx:tyctx.Cx,t:types.Ty,base:Int,out:List[Leaf])->List[Leaf]{
+var acc=out
+match cx.c_layout(t){
+some(l)=>{
+for f in l.fields{
+match cx.scalar_size(f.1){
+some(n)=>{
+acc.push(Leaf{off:base+f.0,size:n,float:is_float(f.1)})
+}
+none=>acc=leaves_of(cx,f.1,base+f.0,acc)
+}
+}
+}
+none=>{}
+}
+acc
+}
+// The aggregate `t` as a parameter, or `none` when it is not a `@layout(c)` struct.
+pub fn shape_of(cx:tyctx.Cx,t:types.Ty)->Opt[Param]{
+match cx.c_layout(t){
+some(l)=>some(Param{kind:3,size:l.size,shape:Shape{size:l.size,align:l.align,leaves:leaves_of(cx,t,0,[])}})
+none=>none
+}
+}
+// A parameter of any kind of the type `t`.
+pub fn param_of(cx:tyctx.Cx,t:types.Ty)->Opt[Param]{
+match shape_of(cx,t){
+some(p)=>some(p)
+none=>scalar_param(t,cx)
+}
+}
+fn is_float(t:types.Ty)->Bool{
+match t{
+TFloat(_)=>true
+_=>false
+}
+}
+fn round8(n:Int)->Int{
+(n+7)/8*8
+}
+// The float aggregate of one to four members of one size: the size of a member (`0` when it is not one).
+pub fn hfa_size(s:Shape)->Int{
+if s.leaves.is_empty()or s.leaves.len()>4{
+return 0
+}
+let m=s.leaves[0].size
+for l in s.leaves{
+if not l.float or l.size!=m{
+return 0
+}
+}
+m
+}
+// System V: the class of each eightbyte (0 integer, 1 vector), or `none` for memory.
+pub fn sysv_classes(s:Shape)->Opt[List[Int]]{
+if s.size>16 or s.size==0{
+return none
+}
+for l in s.leaves{
+if l.off%l.size!=0{
+return none
+}
+}
+var out:List[Int]=[]
+for j in 0..(s.size+7)/8{
+var all_float=true
+for l in s.leaves{
+if l.off/8==j and not l.float{
+all_float=false
+}
+}
+out.push(if all_float{1}else{0})
+}
+some(out)
+}
+fn stack_piece(so:Int,p:Param)->(Piece,Int){
+let at=(so+7)/8*8
+(Piece{cls:3,reg:at,off:0,size:p.size},at+round8(p.size))
+}
+pub fn plan(abi:Int,params:List[Param],ret:Opt[Param])->Plan{
+var args:List[List[Piece]]=[]
+var rets:List[Piece]=[]
+var indirect=false
+var hidden=Piece{cls:0,reg:0,off:-1,size:8}
+// Counters: integer registers, vector registers, the stack offset, and for Win64 the position.
+var ni=0
+var nf=0
+var so=0
+let win=abi==ABI_WIN
+let limit_i=if win{4}else if abi==ABI_SYSV{6}else{8}
+let limit_f=if win{4}else{8}
+match ret{
+some(r)=>{
+if r.kind==3{
+let s=r.shape
+if win{
+if s.size==1 or s.size==2 or s.size==4 or s.size==8{
+rets.push(Piece{cls:0,reg:0,off:0,size:s.size})
+}else{
+indirect=true
+}
+}else if abi==ABI_SYSV{
+match sysv_classes(s){
+some(cl)=>{
+var i=0
+var f=0
+for j in 0..cl.len(){
+if cl[j]==0{
+rets.push(Piece{cls:0,reg:i,off:8*j,size:8})
+i+=1
+}else{
+rets.push(Piece{cls:1,reg:f,off:8*j,size:8})
+f+=1
+}
+}
+}
+none=>indirect=true
+}
+}else{
+let m=hfa_size(s)
+if m>0{
+for k in 0..s.leaves.len(){
+rets.push(Piece{cls:if m==4{2}else{1},reg:k,off:s.leaves[k].off,size:m})
+}
+}else if s.size<=16{
+for j in 0..(s.size+7)/8{
+rets.push(Piece{cls:0,reg:j,off:8*j,size:8})
+}
+}else{
+indirect=true
+}
+}
+}
+}
+none=>{}
+}
+if indirect{
+if abi==ABI_AAPCS or abi==ABI_DARWIN{
+hidden=Piece{cls:8,reg:8,off:-1,size:8}
+}else{
+hidden=Piece{cls:4,reg:0,off:-1,size:8}
+ni=1
+}
+}
+for p in params{
+var pieces:List[Piece]=[]
+if p.kind!=3{
+let fl=p.kind!=0
+if win{
+// One position for every argument, in a register while there are four.
+if ni<4{
+pieces.push(Piece{cls:p.kind,reg:ni,off:-1,size:p.size})
+}else{
+pieces.push(Piece{cls:if fl{7}else{6},reg:so,off:-1,size:if fl and p.kind==2{4}else{8}})
+so+=8
+}
+ni+=1
+}else if fl and nf<limit_f{
+pieces.push(Piece{cls:p.kind,reg:nf,off:-1,size:p.size})
+nf+=1
+}else if not fl and ni<limit_i{
+pieces.push(Piece{cls:0,reg:ni,off:-1,size:p.size})
+ni+=1
+}else{
+// On the stack: a slot of 8 bytes, or on Darwin the scalar's own size at its own alignment.
+var size=8
+if abi==ABI_DARWIN{
+size=p.size
+}
+so=(so+size-1)/size*size
+pieces.push(Piece{cls:if fl{7}else{6},reg:so,off:-1,size:if fl and p.kind==2{4}else{size}})
+so+=size
+}
+}else{
+let s=p.shape
+if win{
+if s.size==1 or s.size==2 or s.size==4 or s.size==8{
+if ni<4{
+pieces.push(Piece{cls:0,reg:ni,off:0,size:s.size})
+}else{
+pieces.push(Piece{cls:3,reg:so,off:0,size:s.size})
+so+=8
+}
+}else{
+if ni<4{
+pieces.push(Piece{cls:4,reg:ni,off:-1,size:8})
+}else{
+pieces.push(Piece{cls:5,reg:so,off:-1,size:8})
+so+=8
+}
+}
+ni+=1
+}else if abi==ABI_SYSV{
+var done=false
+match sysv_classes(s){
+some(cl)=>{
+var need_i=0
+var need_f=0
+for c in cl{
+if c==0{
+need_i+=1
+}else{
+need_f+=1
+}
+}
+if ni+need_i<=6 and nf+need_f<=8{
+for j in 0..cl.len(){
+if cl[j]==0{
+pieces.push(Piece{cls:0,reg:ni,off:8*j,size:8})
+ni+=1
+}else{
+pieces.push(Piece{cls:1,reg:nf,off:8*j,size:8})
+nf+=1
+}
+}
+done=true
+}
+}
+none=>{}
+}
+if not done{
+let r=stack_piece(so,p)
+pieces.push(r.0)
+so=r.1
+}
+}else{
+let m=hfa_size(s)
+if m>0{
+if nf+s.leaves.len()<=8{
+for k in 0..s.leaves.len(){
+pieces.push(Piece{cls:if m==4{2}else{1},reg:nf+k,off:s.leaves[k].off,size:m})
+}
+nf+=s.leaves.len()
+}else if abi==ABI_DARWIN{
+// Darwin packs a float aggregate that does not fit the registers by its member size, as it does scalars.
+nf=8
+so=(so+m-1)/m*m
+pieces.push(Piece{cls:3,reg:so,off:0,size:s.size})
+so+=s.size
+}else{
+nf=8
+let r=stack_piece(so,p)
+pieces.push(r.0)
+so=r.1
+}
+}else if s.size>16{
+if ni<8{
+pieces.push(Piece{cls:4,reg:ni,off:-1,size:8})
+ni+=1
+}else{
+so=(so+7)/8*8
+pieces.push(Piece{cls:5,reg:so,off:-1,size:8})
+so+=8
+}
+}else{
+let n=(s.size+7)/8
+if ni+n<=8{
+for j in 0..n{
+pieces.push(Piece{cls:0,reg:ni+j,off:8*j,size:8})
+}
+ni+=n
+}else{
+ni=8
+let r=stack_piece(so,p)
+pieces.push(r.0)
+so=r.1
+}
+}
+}
+}
+args.push(pieces)
+}
+Plan{args:args,ret:rets,indirect:indirect,hidden:hidden,stack:(so+7)/8*8}
+}

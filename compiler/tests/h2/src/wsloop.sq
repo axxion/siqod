@@ -1,0 +1,139 @@
+// WebSocket over HTTP/2 inside one program: servers and clients on loopback in tasks (`siq run src/wsloop.sq CERT KEY ROOT`), the same lines on the
+// interpreter and natively. What `ws.connect_with` does with `o.h2` (`Only`, `Auto`, `Off`) against a server that speaks HTTP/2 and allows extended
+// CONNECT, one that speaks it and does not, and one that speaks HTTP/1.1 only; `wss` with ALPN; a WebSocket that owns its connection, and one that
+// shares the connection of a client with ordinary requests; a server that is told to stop.
+use std.env
+use std.fs
+use std.http
+use std.proc
+use std.task
+use std.tls
+use std.ws
+fn route(req:http.Request)->http.Response{
+if req.path=="/hello"{
+return http.reply(200,"hello")
+}
+if req.path=="/trailers"{
+return http.reply(200,"body").with_trailers([("x-sum","4")])
+}
+http.reply(404,"no")
+}
+fn echo(conn:ws.Conn)!net{
+var w=conn
+loop{
+match w.recv(){
+ok(ws.Msg.Text(t))=>{
+let _s=w.send_text("echo {t}")
+}
+ok(ws.Msg.Binary(b))=>{
+let _s=w.send_binary(b)
+}
+ok(ws.Msg.Close(_c,_r))=>break
+ok(_)=>{}
+err(_)=>break
+}
+}
+w.abort()
+}
+fn describe(r:Res[ws.Conn,ws.Err])->Str!net{
+match r{
+ok(conn)=>{
+var w=conn
+let _p=w.send_text("ping")
+let got=match w.recv(){
+ok(ws.Msg.Text(t))=>t
+x=>"unexpected {x.show()}"
+}
+let _c=w.close(1000,"")
+"h2 {w.over_h2()}: {got}"
+}
+err(e)=>"error {e}"
+}
+}
+fn attempt(url:Str,mode:http.H2Mode,roots:List[Bytes])->Str!net{
+var o=ws.options()
+o.h2=mode
+o.timeout=10000
+o.tls.roots=roots
+describe(ws.connect_with(url,o))
+}
+fn main()!io!net!env!fs!async!proc{
+let a=env.args()
+let id=tls.identity(fs.read_text(a[0]).unwrap(),fs.read_text(a[1]).unwrap()).unwrap()
+let roots=tls.pem(fs.read_text(a[2]).unwrap(),"CERTIFICATE")
+// A server that speaks HTTP/2 with extended CONNECT, a TLS one, one with HTTP/2 and no WebSocket support for it (a plain `serve`), and an HTTP/1.1 one.
+let full=http.listen("127.0.0.1",0).unwrap().h2()
+let secure=http.listen_tls("127.0.0.1",0,id).unwrap().h2()
+let plain=http.listen("127.0.0.1",0).unwrap().h2()
+let old=http.listen("127.0.0.1",0).unwrap()
+let ports=(full.port(),secure.port(),plain.port(),old.port())
+task.scope(|s|{
+s.spawn(||{
+let _e=ws.serve_http(full,ws.options(),|req|route(req),|c|echo(c))
+})
+s.spawn(||{
+let _e=ws.serve_http(secure,ws.options(),|req|route(req),|c|echo(c))
+})
+s.spawn(||{
+let _e=plain.serve(|req|route(req))
+})
+s.spawn(||{
+let _e=ws.serve_http(old,ws.options(),|req|route(req),|c|echo(c))
+})
+let url_full="ws://127.0.0.1:{ports.0}/chat"
+print("full, Only: {attempt(url_full,http.H2Mode.Only,[])}")
+print("full, Auto (ws is HTTP/1.1 on a plain port): {attempt(url_full,http.H2Mode.Auto,[])}")
+print("full, Off: {attempt(url_full,http.H2Mode.Off,[])}")
+let url_secure="wss://localhost:{ports.1}/chat"
+print("secure, Only: {attempt(url_secure,http.H2Mode.Only,roots)}")
+print("secure, Auto: {attempt(url_secure,http.H2Mode.Auto,roots)}")
+print("secure, Off: {attempt(url_secure,http.H2Mode.Off,roots)}")
+let url_plain="ws://127.0.0.1:{ports.2}/chat"
+print("plain (h2, no extended CONNECT), Only: {attempt(url_plain,http.H2Mode.Only,[])}")
+let url_old="ws://127.0.0.1:{ports.3}/chat"
+print("old (HTTP/1.1 only), Only: {attempt(url_old,http.H2Mode.Only,[])}")
+print("old (HTTP/1.1 only), Auto: {attempt(url_old,http.H2Mode.Auto,[])}")
+// A WebSocket and ordinary requests on a connection of one client: before, while it is open, and after.
+var c=http.client()
+c.h2=http.H2Mode.Only
+let base="http://127.0.0.1:{ports.0}"
+let first=c.get("{base}/hello")
+print("before: {first.unwrap().status} {c.protocol(base)}")
+var o=ws.options()
+o.timeout=10000
+match ws.connect_on(mut c,"ws://127.0.0.1:{ports.0}/chat",o){
+ok(conn)=>{
+var w=conn
+w.send_text("one").unwrap()
+print("open: {w.recv().show()}")
+let during=w.send_all([http.call_get("{base}/hello"),http.call_get("{base}/missing")])
+print("during: {during[0].unwrap().status} {during[1].unwrap().status}")
+w.send_text("two").unwrap()
+print("still: {w.recv().show()}")
+let _c=w.close(1000,"")
+w.release(mut c)
+}
+err(e)=>print("open: error {e}")
+}
+print("after: {c.get("{base}/hello").unwrap().status} {c.protocol(base)}")
+// The same client, a server that does not allow extended CONNECT: the connection stays good for ordinary requests.
+let other="http://127.0.0.1:{ports.2}"
+match ws.connect_on(mut c,"ws://127.0.0.1:{ports.2}/chat",o){
+ok(_w)=>print("plain: it was accepted")
+err(e)=>print("plain: {e}")
+}
+print("plain after: {c.get("{other}/hello").unwrap().status} {c.protocol(other)}")
+// An HTTP/1.1 server: no tunnel.
+match ws.connect_on(mut c,"ws://127.0.0.1:{ports.3}/chat",o){
+ok(_w)=>print("old: it was accepted")
+err(e)=>print("old: {e}")
+}
+// Trailers a handler sends (they are not given to the client: its answer is the head and the body).
+let tr=c.get("{base}/trailers").unwrap()
+print("trailers: {tr.status} {tr.text()} {tr.headers.any(|h|h.0.starts_with("x-sum"))}")
+c.close()
+print("done")
+// The servers are still accepting: a listener closed while another task waits in `accept` is not what this program is about, so it ends here.
+proc.exit(0)
+})
+}

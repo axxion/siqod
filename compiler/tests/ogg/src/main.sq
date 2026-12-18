@@ -1,0 +1,240 @@
+// Checks `std.ogg` (5.12g) and prints one line for each check; the lines are `expected.txt`, the same on the interpreter, natively (any number
+// of threads) and on wasm. For each fixture: the frames and the CRC-32 of the 16-bit samples, and the comparison with libvorbis's samples
+// (`data/ref`): the largest difference (it is at most 1: libvorbis computes in single precision, `std.ogg` in double) and how many differ.
+// Then: reading in blocks of any size gives the same samples, loops, rewind, a stream on a mixer is the sound on a mixer, damaged files.
+use std.io
+use std.ogg
+use std.audio
+use std.hash
+use pkg.files
+
+fn le16(b: Bytes, i: Int) -> Int {
+    let v = b[2 * i] | (b[2 * i + 1] << 8)
+    if v >= 32768 { v - 65536 } else { v }
+}
+
+fn crc_of(s: Buf[I16]) -> Int {
+    hash.crc32_bytes(audio.pcm_bytes(s))
+}
+
+fn fixtures() !io {
+    for name in files.names() {
+        let data = files.ogg_file(name)
+        let reference = files.reference(name)
+        match ogg.decode_pcm(data) {
+            ok(p) => {
+                var maxd = 0
+                var differ = 0
+                let n = reference.len() / 2
+                for i in 0..n {
+                    let d = abs(p.samples[i].to[Int]() - le16(reference, i))
+                    if d > 0 {
+                        differ += 1
+                    }
+                    if d > maxd {
+                        maxd = d
+                    }
+                }
+                let frames = p.samples.len() / p.channels
+                io.print("{name} {p.channels}ch {p.rate}Hz {frames} frames crc {crc_of(p.samples)} ref {n} samples maxdiff {maxd} differ {differ}")
+            }
+            err(e) => io.print("{name} error {e.show()}")
+        }
+    }
+}
+
+fn read_all(data: Bytes, chunk: Int) -> Buf[I16] {
+    var s = ogg.open(data).unwrap()
+    var parts: List[Buf[I16]] = []
+    var total = 0
+    loop {
+        let b = s.read(chunk).unwrap()
+        if b.len() == 0 {
+            break
+        }
+        total += b.len()
+        parts.push(b)
+    }
+    var all: Buf[I16] = Buf.new(total)
+    var at = 0
+    for p in parts {
+        for i in 0..p.len() {
+            all[at + i] = p[i]
+        }
+        at += p.len()
+    }
+    all
+}
+
+fn chunks() !io {
+    for (name, sizes) in [("loop", [7, 333, 4096, 100000]), ("six", [4096])] {
+        let data = files.ogg_file(name)
+        let whole = crc_of(ogg.decode_pcm(data).unwrap().samples)
+        var same = true
+        for c in sizes {
+            if crc_of(read_all(data, c)) != whole {
+                same = false
+            }
+        }
+        io.print("{name} in blocks of {sizes.map(|c| "{c}").join(", ")} frames: {if same { "same samples" } else { "DIFFERENT" }}")
+    }
+}
+
+fn info() !io {
+    let s = ogg.open(files.ogg_file("loop")).unwrap()
+    let i = s.info()
+    io.print("loop: {i.channels} channel, {i.rate} Hz, {i.frames} frames, loop {i.loop_start} to {i.loop_end}, {i.comments.len()} comments")
+    for (k, v) in i.comments {
+        io.print("  {k}={v}")
+    }
+    let m = ogg.open(files.ogg_file("mono")).unwrap().info()
+    io.print("mono: loop {m.loop_start} to {m.loop_end}, frames {m.frames}")
+}
+
+fn loops() !io {
+    let data = files.ogg_file("loop")
+    let full = ogg.decode_pcm(data).unwrap().samples
+    var s = ogg.open(data).unwrap().with_loop_tags()
+    let out = s.read(14000).unwrap()
+    var good = out.len() == 14000
+    let start = 1500
+    let end = 4500
+    for i in 0..out.len() {
+        var p = i
+        while p >= end {
+            p -= end - start
+        }
+        if out[i] != full[p] {
+            good = false
+        }
+    }
+    io.print("loop 1500 to 4500: 14000 frames, {if good { "the samples wrap" } else { "WRONG" }}, position {s.position()}, crc {crc_of(out)}")
+    // the same in small blocks
+    var t = ogg.open(data).unwrap().with_loop(start, end)
+    var small: List[Int] = []
+    for _i in 0..140 {
+        for x in t.read(100).unwrap().to_list() {
+            small.push(x.to[Int]())
+        }
+    }
+    var same = small.len() == out.len()
+    if same {
+        for i in 0..out.len() {
+            if small[i] != out[i].to[Int]() {
+                same = false
+            }
+        }
+    }
+    io.print("the same loop in blocks of 100: {if same { "same samples" } else { "DIFFERENT" }}")
+    // a loop that ends where the stream ends, and a rewind
+    var r = ogg.open(data).unwrap()
+    let a = r.read(200).unwrap()
+    r.rewind().unwrap()
+    let b = r.read(200).unwrap()
+    io.print("rewind: {if crc_of(a) == crc_of(b) { "same samples" } else { "DIFFERENT" }}, position {r.position()}, finished {r.finished()}")
+    let rest = r.read(100000).unwrap()
+    io.print("to the end: {rest.len() + 200} samples, finished {r.finished()}, more {r.read(10).unwrap().len()}")
+}
+
+fn mixes() !io {
+    for name in ["loop", "six"] {
+        let data = files.ogg_file(name)
+        let sound = ogg.decode(data).unwrap()
+        let a = audio.Mixer.new(audio.RATE)
+        let b = audio.Mixer.new(audio.RATE)
+        let _va = a.play_with(sound, 0.8, -0.3, false)
+        let vb = ogg.play(b, ogg.open(data).unwrap(), 0.8, -0.3)
+        var ca = 0
+        var same = true
+        var frames = 0
+        for blk in [333, 1024, 77, 4000, 5000, 5000, 300, 2000] {
+            let x = a.render(blk)
+            let y = b.render(blk)
+            frames += blk
+            if x != y {
+                same = false
+            }
+            ca = hash.crc32_bytes(audio.pcm_bytes(x)) ^ ca
+        }
+        io.print("{name} on a mixer, {sound.rate} Hz {sound.channels}ch: the stream is the sound {if same { "bit for bit" } else { "DIFFERENT" }}, {frames} frames, still playing {vb.is_playing()}, crc {ca}")
+    }
+}
+
+fn lcg(s: Int) -> Int {
+    (s * 1103515245 + 12345) % 2147483648
+}
+
+fn outcome(r: Res[Buf[I16], ogg.Err]) -> Str {
+    match r {
+        ok(_b) => "ok"
+        err(ogg.Err.Bad(_)) => "bad"
+        err(ogg.Err.NotVorbis) => "notvorbis"
+        err(ogg.Err.Unsupported(_)) => "unsupported"
+        err(ogg.Err.Truncated) => "truncated"
+        err(ogg.Err.Checksum(_)) => "checksum"
+        err(ogg.Err.Setup(_)) => "setup"
+        err(ogg.Err.Audio(_)) => "audio"
+    }
+}
+
+fn try_decode(data: Bytes, crc: Bool) -> Str {
+    match ogg.open_with(data, crc) {
+        err(e) => outcome(err(e))
+        ok(s0) => {
+            var s = s0
+            var total = 0
+            loop {
+                match s.read(2048) {
+                    ok(b) => {
+                        if b.len() == 0 {
+                            break
+                        }
+                        total += b.len()
+                    }
+                    err(e) => return outcome(err(e))
+                }
+            }
+            "ok"
+        }
+    }
+}
+
+fn mutate(data: Bytes, lo: Int, hi: Int, count: Int, crc: Bool, seed0: Int) -> Map[Str, Int] {
+    var counts: Map[Str, Int] = Map.new()
+    var seed = seed0
+    for _i in 0..count {
+        seed = lcg(seed)
+        let at = lo + (seed >> 4) % (hi - lo)
+        seed = lcg(seed)
+        var l = data.to_list()
+        l[at] = (l[at] + 1 + (seed >> 8) % 255) % 256
+        counts[try_decode(Bytes.of(l), crc)] += 1
+    }
+    counts
+}
+
+// `loop.ogg`: the two header pages end at byte 2687, the audio page follows.
+fn damage() !io {
+    let data = files.ogg_file("loop")
+    io.print("not an Ogg file: {outcome(ogg.decode_pcm("hello, this is not an ogg file at all".to_bytes()).map(|p| p.samples))}, empty: {outcome(ogg.decode_pcm(Bytes.of([])).map(|p| p.samples))}")
+    io.print("an Opus file: {outcome(ogg.decode_pcm(files.ogg_file("opus")).map(|p| p.samples))}")
+    // A changed byte in a page: the checksum refuses it (or the page header does); with the checks off, nothing traps.
+    io.print("30 changed bytes in the headers, checksums on: {mutate(data, 0, 2687, 30, true, 7)}")
+    io.print("40 changed bytes in the headers, checksums off: {mutate(data, 0, 2687, 40, false, 11)}")
+    io.print("10 changed bytes in the audio, checksums on: {mutate(data, 2687, data.len(), 10, true, 13)}")
+    io.print("15 changed bytes in the audio, checksums off: {mutate(data, 2687, data.len(), 15, false, 17)}")
+    var cuts: Map[Str, Int] = Map.new()
+    for k in 0..12 {
+        cuts[try_decode(data[0..k * data.len() / 12], true)] += 1
+    }
+    io.print("12 cuts: {cuts}")
+}
+
+pub fn main() !io {
+    fixtures()
+    chunks()
+    info()
+    loops()
+    mixes()
+    damage()
+}

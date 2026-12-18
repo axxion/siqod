@@ -1,0 +1,101 @@
+use std.http
+use std.net
+use std.task
+// 9.534: over `net.fake` every connection between two tasks has a peer address: `remote_addr()` of a request and `peer_addr()` of both ends.
+// Each client has its own, the same on every run of a seed. The limit of one request a client is the program's own (a map by address).
+fn serve(srv:http.Server,n:Int)!net{
+for _i in 0..n{
+let _r=srv.next(|req:http.Request|http.reply(200,req.remote_addr()))
+}
+}
+fn ask(port:Int)->Str!net{
+match http.get("http://127.0.0.1:{port}/"){
+ok(r)=>r.text()
+err(e)=>"error {e}"
+}
+}
+// Three clients in turn; the answers are the addresses the server saw.
+fn three()->List[Str]!net!async{
+var seen:List[Str]=[]
+with net=net.fake([]){
+let srv=http.listen("127.0.0.1",0).unwrap()
+let port=srv.port()
+task.scope(|s|{
+let _h=s.spawn(||serve(srv,3))
+for _i in 0..3{
+seen.push(ask(port))
+}
+})
+}
+seen
+}
+@sim(clean)
+test"each client has its own address"{
+let a=three()
+let b=three()
+assert a==b
+var ok_count=0
+var distinct:List[Str]=[]
+for x in a{
+if x.starts_with("127.0.0.1:"){
+ok_count+=1
+if not distinct.contains(x){
+distinct.push(x)
+}
+}
+}
+assert distinct.len()==ok_count
+assert ok_count==3
+assert a==["127.0.0.1:32768","127.0.0.1:32770","127.0.0.1:32772"]
+}
+// A limit of one request for each client (what a rate limiter keyed by `remote_addr()` does) over `net.fake`: the first client keeps its connection
+// and asks twice (the second answer is 429), two others ask once (200); each of the three has an address of its own.
+@sim(clean)
+test"a limit per client"{
+let count:Shared[Map[Str,Int]]=Shared.new(Map.new())
+var codes:List[Int]=[]
+with net=net.fake([]){
+let srv=http.listen("127.0.0.1",0).unwrap()
+let port=srv.port()
+task.scope(|s|{
+let h=s.spawn(||srv.serve(|req:http.Request|{
+let who=req.remote_addr()
+let n=count.modify(|m|{
+var x=m
+let k=x.get(who).unwrap_or(0)+1
+x.insert(who,k)
+(x,k)
+})
+if n>1{http.reply(429,"slow down")}else{http.reply(200,"ok")}
+}))
+var kept=http.client()
+codes.push(kept.get("http://127.0.0.1:{port}/").unwrap().status)
+codes.push(kept.get("http://127.0.0.1:{port}/").unwrap().status)
+codes.push(http.get("http://127.0.0.1:{port}/").unwrap().status)
+codes.push(http.get("http://127.0.0.1:{port}/").unwrap().status)
+srv.shutdown(50)
+let _e=h.join()
+})
+}
+assert codes==[200,429,200,200]
+assert count.modify(|m|(m,m.len()))==3
+}
+@sim(clean)
+test"peer_addr of both ends of a pair"{
+with net=net.fake([]){
+let l=net.listen("127.0.0.1",0).unwrap()
+let port=l.port()
+task.scope(|s|{
+let h=s.spawn(||{
+let c=l.accept().unwrap()
+c.peer_addr()
+})
+let c=net.connect("127.0.0.1",port).unwrap()
+let theirs=h.join()
+assert c.peer_addr()==some(net.Addr{host:"127.0.0.1",port:port})
+assert theirs.is_some()
+assert theirs.unwrap().host=="127.0.0.1"
+assert theirs.unwrap().port>=32768
+})
+}
+}

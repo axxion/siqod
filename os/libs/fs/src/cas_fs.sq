@@ -1,0 +1,601 @@
+// Content-addressed, copy-on-write filesystem over `fs.block_dev.BlockDevice`.
+// - SHA-256 content addressing with automatic block deduplication
+// - Dual-slot A/B superblocks (blocks 0 and 1) with monotonic generation + tail CRC-32
+// - Atomic CoW commits: data blocks -> new root index -> sync -> alternate superblock -> sync
+// - End-to-end integrity verification on every read (detects silent bit-rot)
+use std.bytebuf
+use pkg.block_dev
+const SB_MAGIC:Str="SQCASFS1"
+const IDX_MAGIC:Str="SQIDX001"
+const FIRST_DATA_BLOCK:Int=2
+const MAX_SAFE_GENERATION:Int=9223372036854775805
+@derive(Eq,Show)
+pub struct FileEntry{
+pub name:Str
+pub digest:Bytes
+pub start_block:Int
+pub byte_len:Int
+}
+@derive(Eq,Show)
+pub struct Superblock{
+pub generation:Int
+pub root_block:Int
+pub root_blocks_len:Int
+pub next_free_block:Int
+pub entry_count:Int
+}
+pub struct CasFs{
+pub generation:Int
+pub active_slot:Int
+pub root_block:Int
+pub root_blocks_len:Int
+pub next_free_block:Int
+pub entries:List[FileEntry]
+}
+fn slice_bytes(bs:Bytes,start:Int,len:Int)->Bytes{
+var b=bytebuf.new()
+var i=0
+while i<len{
+b.push(bs.byte_at(start+i))
+i+=1
+}
+b.finish()
+}
+fn blocks_needed(byte_len:Int)->Int{
+if byte_len<=0{
+return 0
+}
+(byte_len+block_dev.BLOCK_SIZE-1)/block_dev.BLOCK_SIZE
+}
+fn encode_superblock(sb:Superblock)->Bytes{
+var body=bytebuf.new()
+body.put_text(SB_MAGIC)
+body.put_i64_le(sb.generation)
+body.put_u32_le(sb.root_block)
+body.put_u32_le(sb.root_blocks_len)
+body.put_u32_le(sb.next_free_block)
+body.put_u32_le(sb.entry_count)
+while body.len()<508{
+body.push(0)
+}
+let prefix=body.finish()
+let crc=hash.crc32_bytes(prefix)
+var full=bytebuf.new()
+full.put_bytes(prefix)
+full.put_u32_le(crc)
+full.finish()
+}
+fn decode_superblock(blk:Bytes)->Opt[Superblock]{
+if blk.len()!=block_dev.BLOCK_SIZE{
+return none
+}
+let magic=slice_bytes(blk,0,8)
+if magic!=SB_MAGIC.to_bytes(){
+return none
+}
+let prefix=slice_bytes(blk,0,508)
+let expected_crc=hash.crc32_bytes(prefix)&0xFFFFFFFF
+let stored_crc=blk.u32_le(508).unwrap()&0xFFFFFFFF
+if expected_crc!=stored_crc{
+return none
+}
+let gen=blk.i64_le(8).unwrap()
+let root_blk=blk.u32_le(16).unwrap()
+let root_len=blk.u32_le(20).unwrap()
+let next_free=blk.u32_le(24).unwrap()
+let count=blk.u32_le(28).unwrap()
+if gen<1 or gen>=MAX_SAFE_GENERATION or next_free<FIRST_DATA_BLOCK{
+return none
+}
+some(Superblock{generation:gen,root_block:root_blk,root_blocks_len:root_len,next_free_block:next_free,entry_count:count})
+}
+fn encode_index(entries:List[FileEntry])->Bytes{
+var payload=bytebuf.new()
+for e in entries{
+let nb=e.name.to_bytes()
+payload.put_u16_le(nb.len())
+payload.put_bytes(nb)
+payload.put_bytes(e.digest)
+payload.put_u32_le(e.start_block)
+payload.put_u32_le(e.byte_len)
+}
+let pbytes=payload.finish()
+let crc=hash.crc32_bytes(pbytes)
+var out=bytebuf.new()
+out.put_text(IDX_MAGIC)
+out.put_u32_le(entries.len())
+out.put_u32_le(pbytes.len())
+out.put_u32_le(crc)
+out.put_bytes(pbytes)
+while(out.len()%block_dev.BLOCK_SIZE)!=0{
+out.push(0)
+}
+out.finish()
+}
+fn decode_index(raw:Bytes,block_count:Int)->Res[List[FileEntry],Str]{
+if raw.len()<20{
+return err("root index truncated")
+}
+if slice_bytes(raw,0,8)!=IDX_MAGIC.to_bytes(){
+return err("invalid root index magic")
+}
+let count=raw.u32_le(8).unwrap()
+let plen=raw.u32_le(12).unwrap()
+let stored_crc=raw.u32_le(16).unwrap()&0xFFFFFFFF
+if 20+plen>raw.len(){
+return err("root index payload exceeds allocated blocks")
+}
+let pbytes=slice_bytes(raw,20,plen)
+let calc_crc=hash.crc32_bytes(pbytes)&0xFFFFFFFF
+if calc_crc!=stored_crc{
+return err("root index CRC mismatch")
+}
+var entries:List[FileEntry]=[]
+var pos=0
+var i=0
+while i<count{
+if pos+2>plen{
+return err("corrupt index entry header")
+}
+let nlen=pbytes.u16_le(pos).unwrap()
+pos+=2
+if nlen<1 or nlen>128{
+return err("index entry filename length out of 1..=128 range")
+}
+if pos+nlen+40>plen{
+return err("corrupt index entry body")
+}
+let name_bs=slice_bytes(pbytes,pos,nlen)
+var ci=0
+while ci<nlen{
+let ch=name_bs.byte_at(ci)
+if ch<32 or ch==127{
+return err("control character in index filename")
+}
+ci+=1
+}
+let name=match name_bs.text(){
+some(s)=>s
+none=>return err("non-UTF8 filename in index")
+}
+pos+=nlen
+let digest=slice_bytes(pbytes,pos,32)
+pos+=32
+let start_blk=pbytes.u32_le(pos).unwrap()
+let byte_len=pbytes.u32_le(pos+4).unwrap()
+pos+=8
+if byte_len<0{
+return err("negative index entry byte_len")
+}
+let nblks=blocks_needed(byte_len)
+if nblks>0 and(start_blk<FIRST_DATA_BLOCK or start_blk+nblks>block_count){
+return err("index entry block range exceeds device size")
+}
+entries.push(FileEntry{name:name,digest:digest,start_block:start_blk,byte_len:byte_len})
+i+=1
+}
+ok(entries)
+}
+fn write_padded_blocks[D:block_dev.BlockDevice](mut dev:D,start_block:Int,data:Bytes)->Res[Int,Str]{
+let nblks=blocks_needed(data.len())
+var i=0
+while i<nblks{
+var blk=bytebuf.new()
+var j=0
+while j<block_dev.BLOCK_SIZE{
+let idx=i*block_dev.BLOCK_SIZE+j
+if idx<data.len(){
+blk.push(data.byte_at(idx))
+}else{
+blk.push(0)
+}
+j+=1
+}
+dev.write_block(start_block+i,blk.finish())?
+i+=1
+}
+ok(nblks)
+}
+fn read_contiguous_blocks[D:block_dev.BlockDevice](dev:D,start_block:Int,nblks:Int)->Res[Bytes,Str]{
+var out=bytebuf.new()
+var i=0
+while i<nblks{
+let blk=dev.read_block(start_block+i)?
+out.put_bytes(blk)
+i+=1
+}
+ok(out.finish())
+}
+fn zero_block()->Bytes{
+var b=bytebuf.new()
+var i=0
+while i<block_dev.BLOCK_SIZE{
+b.push(0)
+i+=1
+}
+b.finish()
+}
+/// Format a block device with a fresh empty CoW content-addressed filesystem.
+/// F-009: invalidates BOTH superblock slots (0 and 1) before writing generation 1 into slot 0,
+/// so reused disks can never mount a stale higher-generation superblock from slot B.
+pub fn format[D:block_dev.BlockDevice](mut dev:D)->Res[CasFs,Str]{
+if dev.block_count()<8{
+return err("device too small for CasFs")
+}
+let zb=zero_block()
+dev.write_block(0,zb)?
+dev.write_block(1,zb)?
+dev.sync()?
+let sb=Superblock{generation:1,root_block:0,root_blocks_len:0,next_free_block:FIRST_DATA_BLOCK,entry_count:0}
+let sb_bytes=encode_superblock(sb)
+dev.write_block(0,sb_bytes)?
+dev.sync()?
+ok(CasFs{generation:1,active_slot:0,root_block:0,root_blocks_len:0,next_free_block:FIRST_DATA_BLOCK,entries:[]})
+}
+fn try_load_superblock[D:block_dev.BlockDevice](dev:D,sb:Superblock,slot:Int)->Res[CasFs,Str]{
+if sb.next_free_block<FIRST_DATA_BLOCK or sb.next_free_block>dev.block_count(){
+return err("superblock next_free_block out of bounds")
+}
+var entries:List[FileEntry]=[]
+if sb.root_block!=0 and sb.root_blocks_len>0{
+if sb.root_block<FIRST_DATA_BLOCK or sb.root_block+sb.root_blocks_len>dev.block_count(){
+return err("superblock root index out of bounds")
+}
+let raw=read_contiguous_blocks(dev,sb.root_block,sb.root_blocks_len)?
+entries=decode_index(raw,dev.block_count())?
+}
+if entries.len()!=sb.entry_count{
+return err("superblock entry_count mismatch")
+}
+ok(CasFs{generation:sb.generation,active_slot:slot,root_block:sb.root_block,root_blocks_len:sb.root_blocks_len,next_free_block:sb.next_free_block,entries:entries})
+}
+/// Mount an existing CasFs, selecting the highest-generation valid Superblock (A or B).
+/// U-3: if the newer superblock's root index is corrupt/truncated, falls back to the older valid slot.
+pub fn mount[D:block_dev.BlockDevice](dev:D)->Res[CasFs,Str]{
+let sb_a=decode_superblock(dev.read_block(0)?)
+let sb_b=decode_superblock(dev.read_block(1)?)
+match sb_a{
+some(a)=>{
+match sb_b{
+some(b)=>{
+if b.generation>a.generation{
+match try_load_superblock(dev,b,1){
+ok(fs)=>ok(fs)
+err(_)=>try_load_superblock(dev,a,0)
+}
+}else{
+match try_load_superblock(dev,a,0){
+ok(fs)=>ok(fs)
+err(_)=>try_load_superblock(dev,b,1)
+}
+}
+}
+none=>try_load_superblock(dev,a,0)
+}
+}
+none=>{
+match sb_b{
+some(b)=>try_load_superblock(dev,b,1)
+none=>err("no valid superblock found on device")
+}
+}
+}
+}
+fn commit_entries[D:block_dev.BlockDevice](mut dev:D,mut fs:CasFs,new_entries:List[FileEntry],next_free_after_data:Int)->Res[(),Str]{
+let idx_bytes=encode_index(new_entries)
+let idx_blks=idx_bytes.len()/block_dev.BLOCK_SIZE
+if next_free_after_data+idx_blks>dev.block_count(){
+return err("out of space for root index")
+}
+let new_root_blk=next_free_after_data
+let _=write_padded_blocks(mut dev,new_root_blk,idx_bytes)?
+dev.sync()?
+if fs.generation>=MAX_SAFE_GENERATION{
+return err("superblock generation reached safe maximum")
+}
+let new_gen=fs.generation+1
+let new_next_free=new_root_blk+idx_blks
+let sb=Superblock{generation:new_gen,root_block:new_root_blk,root_blocks_len:idx_blks,next_free_block:new_next_free,entry_count:new_entries.len()}
+// F-010: ALWAYS write to the NON-ACTIVE superblock slot (1 - active_slot), so a torn write
+// never destroys the currently valid superblock (including the very first commit after format!).
+let sb_slot=1-fs.active_slot
+dev.write_block(sb_slot,encode_superblock(sb))?
+dev.sync()?
+fs.generation=new_gen
+fs.active_slot=sb_slot
+fs.root_block=new_root_blk
+fs.root_blocks_len=idx_blks
+fs.next_free_block=new_next_free
+fs.entries=new_entries
+ok(())
+}
+/// Store or update `name` with `data`, deduplicating identical SHA-256 blobs and committing atomically.
+/// Returns the 32-byte SHA-256 content digest.
+pub fn put_file[D:block_dev.BlockDevice](mut dev:D,mut fs:CasFs,name:Str,data:Bytes)->Res[Bytes,Str]{
+if name.byte_len()==0 or name.byte_len()>128{
+return err("filename length must be 1..=128 bytes")
+}
+let digest=hash.sha256_bytes(data)
+// Check if an identical content blob is already stored (content-addressed deduplication!)
+var blob_start=0
+var found_dedup=false
+for e in fs.entries{
+if e.digest==digest and e.byte_len==data.len(){
+blob_start=e.start_block
+found_dedup=true
+break
+}
+}
+var next_free=fs.next_free_block
+if not found_dedup{
+let nblks=blocks_needed(data.len())
+if next_free+nblks>dev.block_count(){
+return err("out of space for content blob")
+}
+if nblks>0{
+blob_start=next_free
+let _=write_padded_blocks(mut dev,blob_start,data)?
+next_free+=nblks
+}
+}
+var updated:List[FileEntry]=[]
+for e in fs.entries{
+if e.name!=name{
+updated.push(e)
+}
+}
+updated.push(FileEntry{name:name,digest:digest,start_block:blob_start,byte_len:data.len()})
+commit_entries(mut dev,mut fs,updated,next_free)?
+ok(digest)
+}
+/// Read `name` and verify its SHA-256 content hash on every read (detects silent bit-rot).
+pub fn read_file[D:block_dev.BlockDevice](dev:D,fs:CasFs,name:Str)->Res[Bytes,Str]{
+for e in fs.entries{
+if e.name==name{
+if e.byte_len==0{
+let empty=Bytes.of([])
+if hash.sha256_bytes(empty)!=e.digest{
+return err("content hash mismatch on empty file")
+}
+return ok(empty)
+}
+let nblks=blocks_needed(e.byte_len)
+let raw=read_contiguous_blocks(dev,e.start_block,nblks)?
+let data=slice_bytes(raw,0,e.byte_len)
+if hash.sha256_bytes(data)!=e.digest{
+return err("content hash mismatch: storage corruption detected")
+}
+return ok(data)
+}
+}
+err("file not found")
+}
+/// Atomically remove `name` from the root index.
+pub fn delete_file[D:block_dev.BlockDevice](mut dev:D,mut fs:CasFs,name:Str)->Res[(),Str]{
+var updated:List[FileEntry]=[]
+var existed=false
+for e in fs.entries{
+if e.name==name{
+existed=true
+}else{
+updated.push(e)
+}
+}
+if not existed{
+return err("file not found")
+}
+let nf=fs.next_free_block
+commit_entries(mut dev,mut fs,updated,nf)
+}
+pub fn list_files(fs:CasFs)->List[Str]{
+var names:List[Str]=[]
+for e in fs.entries{
+names.push(e.name)
+}
+names
+}
+test"cas_fs format, put, deduplication, read, delete, and remount persistence"{
+var dev=block_dev.new_mem_dev(64).unwrap()
+var fs=format(mut dev).unwrap()
+let payload="SiqodOS immutable content blob v1".to_bytes()
+let h1=put_file(mut dev,mut fs,"a.txt",payload).unwrap()
+let blocks_after_a=fs.next_free_block
+// Storing identical content under "b.txt" deduplicates data blocks (only +1 index block)
+let h2=put_file(mut dev,mut fs,"b.txt",payload).unwrap()
+assert h1==h2
+assert fs.next_free_block==blocks_after_a+1
+assert read_file(dev,fs,"a.txt").unwrap()==payload
+assert read_file(dev,fs,"b.txt").unwrap()==payload
+// Remount from raw block device preserves both files
+let remounted=mount(dev).unwrap()
+assert list_files(remounted).len()==2
+assert read_file(dev,remounted,"b.txt").unwrap()==payload
+// Delete "a.txt"
+delete_file(mut dev,mut fs,"a.txt").unwrap()
+assert read_file(dev,fs,"a.txt").is_err()
+assert read_file(dev,fs,"b.txt").unwrap()==payload
+}
+test"cas_fs exhaustive crash-consistency across every power-cut write point (clean + torn)"{
+var base_dev=block_dev.new_mem_dev(24).unwrap()
+var base_fs=format(mut base_dev).unwrap()
+let v1="boot_config=v1".to_bytes()
+let pubkey="ed25519:siqodos_root_key".to_bytes()
+let _=put_file(mut base_dev,mut base_fs,"boot.cfg",v1).unwrap()
+let _=put_file(mut base_dev,mut base_fs,"root.pub",pubkey).unwrap()
+// Build a multi-block 700-byte payload (2 blocks) to commit on top of base_dev
+var big_b=bytebuf.new()
+var i=0
+while i<700{
+big_b.push((i*31+7)&0xFF)
+i+=1
+}
+let big_blob=big_b.finish()
+// Replay the commit with a sudden power cut at EVERY k = 0..=4 writes, both clean and torn!
+var k=0
+while k<=4{
+for torn in[false,true]{
+var d=block_dev.clone_with_fault(base_dev,some(k),torn)
+var f=mount(d).unwrap()
+let _=put_file(mut d,mut f,"model.bin",big_blob)
+// Regardless of whether the commit succeeded or was interrupted mid-write,
+// remounting MUST succeed and present an atomic all-or-nothing state!
+let rec=mount(d).unwrap()
+assert read_file(d,rec,"boot.cfg").unwrap()==v1
+assert read_file(d,rec,"root.pub").unwrap()==pubkey
+match read_file(d,rec,"model.bin"){
+ok(got)=>assert got==big_blob
+err(_)=>assert list_files(rec).len()==2
+}
+}
+k+=1
+}
+}
+test"cas_fs detects data bit-rot and falls back on corrupted newer superblock"{
+var dev=block_dev.new_mem_dev(64).unwrap()
+var fs=format(mut dev).unwrap()
+let d1="first committed state".to_bytes()
+let d2="second committed state".to_bytes()
+let _=put_file(mut dev,mut fs,"state.txt",d1).unwrap()
+let gen_after_1=fs.generation
+let _=put_file(mut dev,mut fs,"state.txt",d2).unwrap()
+let newer_slot=fs.active_slot
+// 1. Corrupt newer superblock -> mount automatically recovers previous valid generation!
+block_dev.corrupt_bit(mut dev,newer_slot,10).unwrap()
+let recovered=mount(dev).unwrap()
+assert recovered.generation==gen_after_1
+assert read_file(dev,recovered,"state.txt").unwrap()==d1
+// 2. Flip 1 bit in the data block -> SHA-256 verification catches silent bit-rot!
+let data_blk=recovered.entries[0].start_block
+block_dev.corrupt_bit(mut dev,data_blk,0).unwrap()
+assert read_file(dev,recovered,"state.txt").is_err()
+}
+prop"cas_fs round trips arbitrary byte payloads with SHA-256 integrity across remount"(seed:U32,len_raw:U8){
+let n=(len_raw&0x7F).to[Int]()
+var b=bytebuf.new()
+var i=0
+while i<n{
+b.push(((seed.to[Int]()+i*17)&0xFF))
+i+=1
+}
+let data=b.finish()
+var dev=block_dev.new_mem_dev(12).unwrap()
+var fs=format(mut dev).unwrap()
+let digest=put_file(mut dev,mut fs,"blob.dat",data).unwrap()
+assert digest==hash.sha256_bytes(data)
+let m=mount(dev).unwrap()
+assert read_file(dev,m,"blob.dat").unwrap()==data
+}
+test"F-009, F-010, U-3: format wipes stale slot B, first commit survives power cut, corrupt root index falls back"{
+// F-009: Reused device with higher-gen superblock in slot B MUST mount empty after re-format
+var dev=block_dev.new_mem_dev(64).unwrap()
+var fs=format(mut dev).unwrap()
+let _=put_file(mut dev,mut fs,"old1.txt","secret1".to_bytes()).unwrap()
+let _=put_file(mut dev,mut fs,"old2.txt","secret2".to_bytes()).unwrap()
+assert fs.generation==3
+let _=format(mut dev).unwrap()
+let fresh=mount(dev).unwrap()
+assert list_files(fresh).is_empty()and fresh.generation==1
+// F-010: Power cut (clean AND torn) at EVERY write point during the VERY FIRST commit after format
+var base_dev=block_dev.new_mem_dev(32).unwrap()
+let base_fs=format(mut base_dev).unwrap()
+var k=0
+while k<=6{
+for torn in[false,true]{
+var d=block_dev.clone_with_fault(base_dev,some(k),torn)
+var f=base_fs
+let _=put_file(mut d,mut f,"first.txt",Bytes.of([1,2,3,4,5]))
+let rec=mount(d).unwrap()
+match read_file(d,rec,"first.txt"){
+ok(got)=>assert got==Bytes.of([1,2,3,4,5])
+err(_)=>assert list_files(rec).is_empty()
+}
+}
+k+=1
+}
+// U-3: Corrupt root index block of newer superblock -> mount falls back to older valid slot
+var d3=block_dev.new_mem_dev(64).unwrap()
+var f3=format(mut d3).unwrap()
+let _=put_file(mut d3,mut f3,"keep.txt","v1".to_bytes()).unwrap()
+let _=put_file(mut d3,mut f3,"keep.txt","v2".to_bytes()).unwrap()
+block_dev.corrupt_bit(mut d3,f3.root_block,0).unwrap()
+let fallback=mount(d3).unwrap()
+assert read_file(d3,fallback,"keep.txt").unwrap()=="v1".to_bytes()
+}
+test"fault injection: crash after every single block write (put, overwrite, delete) always mounts old or new state"{
+var base_dev=block_dev.new_mem_dev(48).unwrap()
+var base_fs=format(mut base_dev).unwrap()
+let old_a="old-version-a".to_bytes()
+let keep_b="untouched-file-b".to_bytes()
+let _=put_file(mut base_dev,mut base_fs,"a.txt",old_a).unwrap()
+let _=put_file(mut base_dev,mut base_fs,"b.txt",keep_b).unwrap()
+// Build a 1100-byte (3-block) replacement payload for a.txt
+var nb=bytebuf.new()
+var j=0
+while j<1100{
+nb.push((j*19+5)&0xFF)
+j+=1
+}
+let new_a=nb.finish()
+// 1. Overwrite a.txt with crash after EVERY block write k = 0..=7 (both clean and torn)
+var k=0
+while k<=7{
+for torn in[false,true]{
+var d=block_dev.clone_with_fault(base_dev,some(k),torn)
+var f=mount(d).unwrap()
+let _=put_file(mut d,mut f,"a.txt",new_a)
+let rec=mount(d).unwrap()
+assert read_file(d,rec,"b.txt").unwrap()==keep_b
+let got_a=read_file(d,rec,"a.txt").unwrap()
+assert got_a==old_a or got_a==new_a
+}
+k+=1
+}
+// 2. Delete a.txt with crash after EVERY block write k = 0..=5 (both clean and torn)
+k=0
+while k<=5{
+for torn in[false,true]{
+var d=block_dev.clone_with_fault(base_dev,some(k),torn)
+var f=mount(d).unwrap()
+let _=delete_file(mut d,mut f,"a.txt")
+let rec=mount(d).unwrap()
+assert read_file(d,rec,"b.txt").unwrap()==keep_b
+match read_file(d,rec,"a.txt"){
+ok(got)=>assert got==old_a
+err(_)=>assert list_files(rec)==["b.txt"]
+}
+}
+k+=1
+}
+}
+test"R4-F-018: mount rejects Int.max superblock generation and out-of-bounds/oversized index entries"{
+// 1. Superblock with generation = 9223372036854775807 (Int.max) must be rejected on mount
+var dev1=block_dev.new_mem_dev(16).unwrap()
+let _=format(mut dev1).unwrap()
+let sb_max=Superblock{generation:9223372036854775807,root_block:2,root_blocks_len:0,next_free_block:2,entry_count:0}
+dev1.write_block(0,encode_superblock(sb_max)).unwrap()
+dev1.write_block(1,encode_superblock(sb_max)).unwrap()
+assert mount(dev1).is_err()
+// 2. Crafted index with oversized filename (>128 bytes) must be rejected on mount
+var dev2=block_dev.new_mem_dev(16).unwrap()
+var long_name_b=bytebuf.new()
+var ni=0
+while ni<200{
+long_name_b.push(97)
+ni+=1
+}
+let long_name=long_name_b.finish().text().unwrap()
+let bad_e1=FileEntry{name:long_name,digest:hash.sha256_bytes("x".to_bytes()),start_block:2,byte_len:1}
+let idx1=encode_index([bad_e1])
+let _=write_padded_blocks(mut dev2,3,idx1).unwrap()
+let sb2=Superblock{generation:2,root_block:3,root_blocks_len:1,next_free_block:4,entry_count:1}
+dev2.write_block(0,encode_superblock(sb2)).unwrap()
+assert mount(dev2).is_err()
+// 3. Crafted index with start_block + blocks_needed(byte_len) > block_count must be rejected
+var dev3=block_dev.new_mem_dev(16).unwrap()
+let bad_e2=FileEntry{name:"big.bin",digest:hash.sha256_bytes("x".to_bytes()),start_block:2,byte_len:50000}
+let idx2=encode_index([bad_e2])
+let _=write_padded_blocks(mut dev3,3,idx2).unwrap()
+let sb3=Superblock{generation:2,root_block:3,root_blocks_len:1,next_free_block:4,entry_count:1}
+dev3.write_block(0,encode_superblock(sb3)).unwrap()
+assert mount(dev3).is_err()
+}

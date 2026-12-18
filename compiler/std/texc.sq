@@ -1,0 +1,1572 @@
+// texc: block-compressed textures. Decoders and encoders for BC1 (8 bytes a 4 by 4 block, colour with no or one-bit alpha), BC5 (16 bytes, two channels: a normal's x and y)
+// and BC7 (16 bytes, colour with alpha), the formats `gpu.Format.Bc1`, `Bc5` and `Bc7` hold. Everything is integer arithmetic on bytes (the encoders' fitting uses `Float`, which
+// is the same bits on every target), so the blocks are the same on every target and for any number of threads: an encoder cuts the work by rows of blocks and joins the rows in order.
+// The BC7 decoder follows the format's block layout (the eight modes, their endpoint and index fields, the partition and anchor tables, the weights of 2, 3 and 4 bits, the
+// rotations). The 64 partitions of two and of three subsets and the anchor texels were read off a conforming decoder with probe blocks (mode 1 and mode 2 blocks whose subsets have
+// distinct endpoints show which subset each texel is in, the same blocks with every index bit set show the anchors) and are checked in `compiler/tests/vulkan/src/bc.sq`, which
+// decodes random blocks of every mode on the card and compares them with this decoder bit for bit. BC1's two middle colours and BC4's interpolated values are rounded (`(2a+b+1)/3`),
+// which is within a few units of what cards do.
+// ---- tables ----
+const BC7_WEIGHTS2:List[Int]=[0,21,43,64]
+const BC7_WEIGHTS3:List[Int]=[0,9,18,27,37,46,55,64]
+const BC7_WEIGHTS4:List[Int]=[0,4,9,13,17,21,26,30,34,38,43,47,51,55,60,64]
+// Per mode 0 to 7: subsets, partition bits, colour bits of an endpoint channel, alpha bits, p-bits (0 none, 1 one for each endpoint, 2 one for each subset), bits of the index (set 0, set 1).
+const BC7_NSUB:List[Int]=[3,2,3,2,1,1,1,2]
+const BC7_PBITS:List[Int]=[4,6,6,6,0,0,0,6]
+const BC7_CB:List[Int]=[4,6,5,7,5,7,7,5]
+const BC7_AB:List[Int]=[0,0,0,0,6,8,7,5]
+const BC7_PMODE:List[Int]=[1,2,0,1,0,0,1,1]
+const BC7_IB0:List[Int]=[3,3,2,2,2,2,4,2]
+const BC7_IB1:List[Int]=[0,0,0,0,3,2,0,0]
+// The subset (2 bits a pixel for three subsets, 1 bit for two) of each pixel of a partition, packed in a word, and the pixels whose index lacks its top bit.
+const BC7_PART2:List[Int]=[52428,34952,61166,60616,51328,65260,65224,60544,51200,65516,65152,59392,65512,65280,65520,61440,63248,142,28928,2254,140,29456,12544,36046,2188,12560,26214,13932,6120,4080,29070,14748,43690,61680,23130,13260,15420,21930,38550,42330,29646,5064,12876,15324,27030,49980,39270,1632,626,1252,20032,10016,51510,37740,14790,25500,37686,40134,33150,59160,52464,4044,30532,60962]
+const BC7_ANCHOR2:List[Int]=[15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,2,8,2,2,8,8,15,2,8,2,2,8,8,2,2,15,15,6,8,2,8,15,15,2,8,2,2,2,15,15,6,6,2,6,8,15,15,2,2,15,15,15,15,15,2,2,15]
+const BC7_PART3:List[Int]=[2858963024,1784303680,1515864576,1414570152,2779054080,2694860880,1431675040,1515868240,2857697280,2857719040,2863289600,2425393296,2492765332,2762253476,2846200912,705315408,2777960512,172118100,2779096320,1436590240,2829603924,1785348160,2762231808,437912832,5285028,2862977168,342452500,1768494080,2693105056,2860651540,1352967248,1784283648,2846195712,1351655592,2829094992,606348324,11162880,613566756,608801316,1352993360,1342874960,2863285316,1717960704,2778768800,1352683680,1764256040,1152035396,1717986816,2856600644,1420317864,2508232064,2526451200,2824098984,2157286784,2853442580,2526412800,2863272980,2689618080,2695210400,2516582400,1082146944,2846402984,2863311428,709513812]
+const BC7_ANCHOR3A:List[Int]=[3,3,15,15,8,3,15,15,8,8,6,6,6,5,3,3,3,3,8,15,3,3,6,10,5,8,8,6,8,5,15,15,8,15,3,5,6,10,8,15,15,3,15,5,15,15,15,15,3,15,5,5,5,8,5,10,5,10,8,13,15,12,3,3]
+const BC7_ANCHOR3B:List[Int]=[15,8,8,3,15,15,3,8,15,15,15,15,15,15,15,8,15,8,15,3,15,8,15,8,3,15,6,10,15,15,10,8,15,3,15,10,10,8,9,10,6,15,8,15,3,6,6,8,15,3,15,15,15,15,15,15,15,15,15,15,3,15,15,8]
+// ---- decoders ----
+// `n` bits (at most 8) of the block at `at` from bit `pos` on, the first bit of the block being bit 0 of its first byte.
+fn bits_at(src:Bytes,at:Int,pos:Int,n:Int)->Int{
+if n==0{
+return 0
+}
+let i=at+(pos>>3)
+var v=src[i]
+if(pos>>3)<15{
+v=v|(src[i+1]<<8)
+}
+(v>>(pos&7))&((1<<n)-1)
+}
+fn bc7_subset(nsub:Int,part:Int,k:Int)->Int{
+if nsub==1{
+0
+}else if nsub==2{
+(texc.BC7_PART2[part]>>k)&1
+}else{
+(texc.BC7_PART3[part]>>(2*k))&3
+}
+}
+fn bc7_anchor(nsub:Int,part:Int,k:Int)->Bool{
+k==0 or(nsub==2 and k==texc.BC7_ANCHOR2[part])or(nsub==3 and(k==texc.BC7_ANCHOR3A[part]or k==texc.BC7_ANCHOR3B[part]))
+}
+fn bc7_weight(bits:Int,i:Int)->Int{
+if bits==2{
+texc.BC7_WEIGHTS2[i]
+}else if bits==3{
+texc.BC7_WEIGHTS3[i]
+}else{
+texc.BC7_WEIGHTS4[i]
+}
+}
+fn bc7_lerp(a:Int,b:Int,w:Int)->Int{
+((64-w)*a+w*b+32)>>6
+}
+/// The 16 texels (RGBA, 64 bytes, row by row from the top left) of the BC7 block at byte `at` of `src` (16 bytes). A block of the reserved mode 8 (a first byte of 0) is all zeros.
+pub fn decode_bc7_block(src:Bytes,at:Int)->Bytes{
+var px:Buf[U8]=Buf.new(64)
+if at>=0 and at+16<=src.len(){
+texc.bc7_block(src,at,mut px)
+}
+px.to_bytes()
+}
+fn bc7_block(src:Bytes,at:Int,px:mut Buf[U8]){
+let b0=src[at]
+if b0==0{
+for i in 0..64{
+px[i]=0.to[U8]()
+}
+return
+}
+var mode=0
+while((b0>>mode)&1)==0{
+mode+=1
+}
+var pos=mode+1
+let nsub=texc.BC7_NSUB[mode]
+let part=texc.bits_at(src,at,pos,texc.BC7_PBITS[mode])
+pos+=texc.BC7_PBITS[mode]
+var rot=0
+var isel=0
+if mode==4 or mode==5{
+rot=texc.bits_at(src,at,pos,2)
+pos+=2
+}
+if mode==4{
+isel=texc.bits_at(src,at,pos,1)
+pos+=1
+}
+let cb=texc.BC7_CB[mode]
+let ab=texc.BC7_AB[mode]
+let ne=nsub*2
+var e:Buf[Int]=Buf.new(24)
+for ch in 0..3{
+for i in 0..ne{
+e[ch*6+i]=texc.bits_at(src,at,pos,cb)
+pos+=cb
+}
+}
+if ab>0{
+for i in 0..ne{
+e[18+i]=texc.bits_at(src,at,pos,ab)
+pos+=ab
+}
+}
+var cbe=cb
+var abe=ab
+let pm=texc.BC7_PMODE[mode]
+if pm==1{
+for i in 0..ne{
+let p=texc.bits_at(src,at,pos,1)
+pos+=1
+for ch in 0..3{
+e[ch*6+i]=(e[ch*6+i]<<1)|p
+}
+if ab>0{
+e[18+i]=(e[18+i]<<1)|p
+}
+}
+cbe=cb+1
+if ab>0{
+abe=ab+1
+}
+}else if pm==2{
+for s in 0..nsub{
+let p=texc.bits_at(src,at,pos,1)
+pos+=1
+for i in 2*s..2*s+2{
+for ch in 0..3{
+e[ch*6+i]=(e[ch*6+i]<<1)|p
+}
+}
+}
+cbe=cb+1
+}
+// To 8 bits: the top bits repeated into the low ones.
+for ch in 0..3{
+for i in 0..ne{
+let v=e[ch*6+i]
+e[ch*6+i]=(v<<(8-cbe))|(v>>(2*cbe-8))
+}
+}
+for i in 0..ne{
+if ab>0{
+let v=e[18+i]
+e[18+i]=(v<<(8-abe))|(v>>(2*abe-8))
+}else{
+e[18+i]=255
+}
+}
+let ib0=texc.BC7_IB0[mode]
+let ib1=texc.BC7_IB1[mode]
+var idx0:Buf[Int]=Buf.new(16)
+var idx1:Buf[Int]=Buf.new(16)
+for k in 0..16{
+let n=if texc.bc7_anchor(nsub,part,k){ib0-1}else{ib0}
+idx0[k]=texc.bits_at(src,at,pos,n)
+pos+=n
+}
+if ib1>0{
+for k in 0..16{
+let n=if texc.bc7_anchor(nsub,part,k){ib1-1}else{ib1}
+idx1[k]=texc.bits_at(src,at,pos,n)
+pos+=n
+}
+}
+for k in 0..16{
+let s=texc.bc7_subset(nsub,part,k)
+var ci=idx0[k]
+var cn=ib0
+var ai=idx0[k]
+var an=ib0
+if mode==4{
+if isel==0{
+ai=idx1[k]
+an=ib1
+}else{
+ci=idx1[k]
+cn=ib1
+ai=idx0[k]
+an=ib0
+}
+}else if mode==5{
+ai=idx1[k]
+an=ib1
+}
+let wc=texc.bc7_weight(cn,ci)
+let wa=texc.bc7_weight(an,ai)
+var r=texc.bc7_lerp(e[2*s],e[2*s+1],wc)
+var g=texc.bc7_lerp(e[6+2*s],e[6+2*s+1],wc)
+var b=texc.bc7_lerp(e[12+2*s],e[12+2*s+1],wc)
+var a=texc.bc7_lerp(e[18+2*s],e[18+2*s+1],wa)
+if rot==1{
+let t=r
+r=a
+a=t
+}else if rot==2{
+let t=g
+g=a
+a=t
+}else if rot==3{
+let t=b
+b=a
+a=t
+}
+px[4*k]=r.to[U8]()
+px[4*k+1]=g.to[U8]()
+px[4*k+2]=b.to[U8]()
+px[4*k+3]=a.to[U8]()
+}
+}
+fn bc1_expand(c:Int)->(Int,Int,Int){
+let r=(c>>11)&31
+let g=(c>>5)&63
+let b=c&31
+((r<<3)|(r>>2),(g<<2)|(g>>4),(b<<3)|(b>>2))
+}
+/// The 16 texels (RGBA, 64 bytes) of the BC1 block at byte `at` of `src` (8 bytes): two RGB565 colours, then two bits a texel. With the first colour above the second, the middle colours are
+/// the thirds and alpha is 255; otherwise index 2 is the mean, and index 3 is transparent black.
+pub fn decode_bc1_block(src:Bytes,at:Int)->Bytes{
+var px:Buf[U8]=Buf.new(64)
+if at>=0 and at+8<=src.len(){
+texc.bc1_block(src,at,mut px)
+}
+px.to_bytes()
+}
+fn bc1_block(src:Bytes,at:Int,px:mut Buf[U8]){
+let c0=src[at]|(src[at+1]<<8)
+let c1=src[at+2]|(src[at+3]<<8)
+let a=texc.bc1_expand(c0)
+let b=texc.bc1_expand(c1)
+var pal:Buf[Int]=Buf.new(16)
+pal[0]=a.0
+pal[1]=a.1
+pal[2]=a.2
+pal[3]=255
+pal[4]=b.0
+pal[5]=b.1
+pal[6]=b.2
+pal[7]=255
+if c0>c1{
+pal[8]=(2*a.0+b.0+1)/3
+pal[9]=(2*a.1+b.1+1)/3
+pal[10]=(2*a.2+b.2+1)/3
+pal[11]=255
+pal[12]=(a.0+2*b.0+1)/3
+pal[13]=(a.1+2*b.1+1)/3
+pal[14]=(a.2+2*b.2+1)/3
+pal[15]=255
+}else{
+pal[8]=(a.0+b.0+1)/2
+pal[9]=(a.1+b.1+1)/2
+pal[10]=(a.2+b.2+1)/2
+pal[11]=255
+}
+let word=src[at+4]|(src[at+5]<<8)|(src[at+6]<<16)|(src[at+7]<<24)
+for k in 0..16{
+let i=(word>>(2*k))&3
+for c in 0..4{
+px[4*k+c]=pal[4*i+c].to[U8]()
+}
+}
+}
+// The 16 values of the BC4 block at `at` (8 bytes: two endpoints, 3 bits a texel) into `px[off + k * stride]`.
+fn bc4_block(src:Bytes,at:Int,px:mut Buf[U8],stride:Int,off:Int){
+let a0=src[at]
+let a1=src[at+1]
+var pal:Buf[Int]=Buf.new(8)
+pal[0]=a0
+pal[1]=a1
+if a0>a1{
+for i in 0..6{
+pal[2+i]=((6-i)*a0+(1+i)*a1+3)/7
+}
+}else{
+for i in 0..4{
+pal[2+i]=((4-i)*a0+(1+i)*a1+2)/5
+}
+pal[6]=0
+pal[7]=255
+}
+var lo=src[at+2]|(src[at+3]<<8)|(src[at+4]<<16)
+var hi=src[at+5]|(src[at+6]<<8)|(src[at+7]<<16)
+for k in 0..8{
+px[off+k*stride]=pal[(lo>>(3*k))&7].to[U8]()
+px[off+(k+8)*stride]=pal[(hi>>(3*k))&7].to[U8]()
+}
+}
+/// The 16 texels (two channels, 32 bytes, x then y) of the BC5 block at byte `at` of `src` (16 bytes: a BC4 block for x, one for y).
+pub fn decode_bc5_block(src:Bytes,at:Int)->Bytes{
+var px:Buf[U8]=Buf.new(32)
+if at>=0 and at+16<=src.len(){
+texc.bc4_block(src,at,mut px,2,0)
+texc.bc4_block(src,at+8,mut px,2,1)
+}
+px.to_bytes()
+}
+// The texels of a whole image from its blocks (rows of `(w + 3) / 4` blocks from the top): `bytes` of a block, `ch` channels of the result, `kind` 1, 5 or 7. Too few blocks give zeros.
+fn decode_image(kind:Int,src:Bytes,w:Int,h:Int)->Bytes{
+let bw=(w+3)/4
+let bh=(h+3)/4
+let bb=if kind==1{8}else{16}
+let ch=if kind==5{2}else{4}
+var out:Buf[U8]=Buf.new(w*h*ch)
+if w<1 or h<1 or src.len()<bw*bh*bb{
+return out.to_bytes()
+}
+var px:Buf[U8]=Buf.new(16*ch)
+for by in 0..bh{
+for bx in 0..bw{
+let at=(by*bw+bx)*bb
+if kind==1{
+texc.bc1_block(src,at,mut px)
+}else if kind==5{
+texc.bc4_block(src,at,mut px,2,0)
+texc.bc4_block(src,at+8,mut px,2,1)
+}else{
+texc.bc7_block(src,at,mut px)
+}
+let ny=if by*4+4<=h{4}else{h-by*4}
+let nx=if bx*4+4<=w{4}else{w-bx*4}
+for y in 0..ny{
+for x in 0..nx{
+for c in 0..ch{
+out[((by*4+y)*w+bx*4+x)*ch+c]=px[(y*4+x)*ch+c]
+}
+}
+}
+}
+}
+out.to_bytes()
+}
+/// The RGBA texels (`w * h * 4` bytes, rows from the top) of BC1 blocks (`((w + 3) / 4) * ((h + 3) / 4)` of 8 bytes): the part of the last blocks beyond the edge is dropped. Fewer blocks than that give zeros.
+pub fn decode_bc1(blocks:Bytes,w:Int,h:Int)->Bytes{
+texc.decode_image(1,blocks,w,h)
+}
+/// The two-channel texels (`w * h * 2` bytes, x then y) of BC5 blocks (16 bytes each). On a card a BC5 texel reads as (x, y, 0, 1).
+pub fn decode_bc5(blocks:Bytes,w:Int,h:Int)->Bytes{
+texc.decode_image(5,blocks,w,h)
+}
+/// The RGBA texels (`w * h * 4` bytes) of BC7 blocks (16 bytes each): every mode of the format; a block of the reserved mode 8 is zeros.
+pub fn decode_bc7(blocks:Bytes,w:Int,h:Int)->Bytes{
+texc.decode_image(7,blocks,w,h)
+}
+// ---- BC7 encoder ----
+// One block at a time on a scratch `Buf[Int]` (`s`) and a `Buf[Float]` (`f`) the row of blocks keeps, so that no block allocates. Layout of `s`: 16 texels of RGBA (0), the texels
+// of the subset being fitted (64), three states of a fit (96, 136, then one for each subset kept to be written: 176, 216, 256), the palette (300), the sums that rank partitions (380)
+// and their scores (420). A state: the two endpoints' field values (0 to 7), their p-bits (8, 9), the index of each of the 16 texels (10 to 25), the endpoints as 8 bits (26 to 33) and the error (34).
+const S_PX:Int=0
+const S_SEL:Int=64
+const S_A:Int=96
+const S_B:Int=136
+const S_C:Int=176
+const S_PAL:Int=300
+const S_ACC:Int=380
+const S_SCORE:Int=420
+const S_W:Int=484
+const S_SIZE:Int=500
+const ST_SIZE:Int=40
+fn expand_bits(v:Int,n:Int)->Int{
+(v<<(8-n))|(v>>(2*n-8))
+}
+// The value an endpoint channel field `v` decodes to (`cb` bits, with the p-bit `p` when `hasp`).
+fn q_dec(v:Int,cb:Int,hasp:Bool,p:Int)->Int{
+if hasp{
+texc.expand_bits(2*v+p,cb+1)
+}else{
+texc.expand_bits(v,cb)
+}
+}
+// The field value (of at most `cb` bits) whose decoded value is nearest to `t` (0 to 255).
+fn q_field(t:Float,cb:Int,hasp:Bool,p:Int)->Int{
+let top=(1<<cb)-1
+let ce=if hasp{cb+1}else{cb}
+let scaled=t*(((1<<ce)-1).to[Float]())/255.0
+// floor, without a call: the value plus 1 is never negative
+let guess=if hasp{((scaled-p.to[Float]())*0.5+1.0).to[Int]()-1}else{(scaled+1.0).to[Int]()-1}
+let ti=(t+0.5).to[Int]()
+var best=0
+var be=1000000
+for d in 0..2{
+var v=guess+d
+if v<0{
+v=0
+}
+if v>top{
+v=top
+}
+var e=texc.q_dec(v,cb,hasp,p)-ti
+if e<0{
+e=-e
+}
+if e<be{
+be=e
+best=v
+}
+}
+best
+}
+// The squared error of the endpoint `e` (0 or 1) of the float endpoints in `f` for p-bit `p`.
+fn end_err(f:Buf[Float],e:Int,ncode:Int,cb:Int,ab:Int,hasp:Bool,p:Int)->Float{
+var err=0.0
+for c in 0..ncode{
+let bits=if c==3{ab}else{cb}
+let t=f[e*4+c]
+let v=texc.q_field(t,bits,hasp,p)
+let d=(texc.q_dec(v,bits,hasp,p)).to[Float]()-t
+err+=d*d
+}
+err
+}
+// Quantizes the endpoints in `f[0..8]` to fields, p-bits and 8-bit values in the state at `st`. `pm` 0: no p-bits, 1: one for each endpoint, 2: one for each subset (shared by its endpoints).
+fn quantize_ends(s:mut Buf[Int],f:Buf[Float],ncode:Int,cb:Int,ab:Int,pm:Int,force1:Bool,st:Int){
+let hasp=pm!=0
+var p0=0
+var p1=0
+if pm==1{
+var e0=0.0
+var e1=0.0
+if force1{
+p0=1
+p1=1
+}else{
+e0=texc.end_err(f,0,ncode,cb,ab,true,0)
+let e0b=texc.end_err(f,0,ncode,cb,ab,true,1)
+if e0b<e0{
+p0=1
+}
+e1=texc.end_err(f,1,ncode,cb,ab,true,0)
+let e1b=texc.end_err(f,1,ncode,cb,ab,true,1)
+if e1b<e1{
+p1=1
+}
+}
+}else if pm==2{
+let a=texc.end_err(f,0,ncode,cb,ab,true,0)+texc.end_err(f,1,ncode,cb,ab,true,0)
+let b=texc.end_err(f,0,ncode,cb,ab,true,1)+texc.end_err(f,1,ncode,cb,ab,true,1)
+if b<a{
+p0=1
+p1=1
+}
+}
+s[st+8]=p0
+s[st+9]=p1
+for c in 0..4{
+let bits=if c==3{ab}else{cb}
+if c<ncode{
+let v0=texc.q_field(f[c],bits,hasp,p0)
+let v1=texc.q_field(f[4+c],bits,hasp,p1)
+s[st+c]=v0
+s[st+4+c]=v1
+s[st+26+c]=texc.q_dec(v0,bits,hasp,p0)
+s[st+30+c]=texc.q_dec(v1,bits,hasp,p1)
+}else{
+s[st+c]=0
+s[st+4+c]=0
+s[st+26+c]=255
+s[st+30+c]=255
+}
+}
+}
+// Gives every selected texel (`n` of them, in `s[S_SEL..]`) the index of the nearest palette colour between the endpoints of the state at `st`, writes the indices into the state and returns the error
+// (squared differences over `nch` channels). The weights of the index size are in `s[S_W..]`.
+fn assign_indices(s:mut Buf[Int],n:Int,nch:Int,ib:Int,st:Int)->Int{
+let cnt=1<<ib
+let r0=s[st+26]
+let g0=s[st+27]
+let b0=s[st+28]
+let a0=s[st+29]
+let r1=s[st+30]
+let g1=s[st+31]
+let b1=s[st+32]
+let a1=s[st+33]
+for i in 0..cnt{
+let w=s[texc.S_W+i]
+let o=texc.S_PAL+4*i
+s[o]=((64-w)*r0+w*r1+32)>>6
+s[o+1]=((64-w)*g0+w*g1+32)>>6
+s[o+2]=((64-w)*b0+w*b1+32)>>6
+s[o+3]=((64-w)*a0+w*a1+32)>>6
+}
+let aw=if nch==4{1}else{0}
+let dr=r1-r0
+let dg=g1-g0
+let db=b1-b0
+let da=(a1-a0)*aw
+let den=dr*dr+dg*dg+db*db+da*da
+var total=0
+for j in 0..n{
+let px=s[texc.S_SEL+j]
+let o=texc.S_PX+4*px
+let pr=s[o]
+let pg=s[o+1]
+let pb=s[o+2]
+let pa=s[o+3]
+var g=0
+if den>0{
+let num=(pr-r0)*dr+(pg-g0)*dg+(pb-b0)*db+(pa-a0)*da
+if num>0{
+g=(num*(cnt-1)*2+den)/(2*den)
+if g>cnt-1{
+g=cnt-1
+}
+}
+}
+var best=g
+var be=1000000000
+let lo=if g>0{g-1}else{0}
+let hi=if g<cnt-1{g+1}else{cnt-1}
+for i in lo..hi+1{
+let q=texc.S_PAL+4*i
+let er=pr-s[q]
+let eg=pg-s[q+1]
+let eb=pb-s[q+2]
+let ea=(pa-s[q+3])*aw
+let e=er*er+eg*eg+eb*eb+ea*ea
+if e<be{
+be=e
+best=i
+}
+}
+s[st+10+px]=best
+total+=be
+}
+s[st+34]=total
+total
+}
+// The endpoints (in `f[0..8]`) that fit the texels of the selection best for their current indices (least squares); false when the indices do not tell them apart.
+fn refine_ends(s:Buf[Int],f:mut Buf[Float],n:Int,ncode:Int,ib:Int,st:Int)->Bool{
+var a2=0.0
+var b2=0.0
+var ab=0.0
+for j in 0..n{
+let px=s[texc.S_SEL+j]
+let w=s[texc.S_W+s[st+10+px]].to[Float]()/64.0
+a2+=(1.0-w)*(1.0-w)
+b2+=w*w
+ab+=w*(1.0-w)
+}
+let det=a2*b2-ab*ab
+if det<0.0001{
+return false
+}
+for c in 0..ncode{
+var p1=0.0
+var p2=0.0
+for j in 0..n{
+let px=s[texc.S_SEL+j]
+let w=s[texc.S_W+s[st+10+px]].to[Float]()/64.0
+let v=s[texc.S_PX+4*px+c].to[Float]()
+p1+=(1.0-w)*v
+p2+=w*v
+}
+var e0=(b2*p1-ab*p2)/det
+var e1=(a2*p2-ab*p1)/det
+if e0<0.0{
+e0=0.0
+}
+if e0>255.0{
+e0=255.0
+}
+if e1<0.0{
+e1=0.0
+}
+if e1>255.0{
+e1=255.0
+}
+f[c]=e0
+f[4+c]=e1
+}
+true
+}
+fn copy_state(s:mut Buf[Int],from:Int,to:Int){
+for i in 0..texc.ST_SIZE{
+s[to+i]=s[from+i]
+}
+}
+// The float endpoints in `f[0..8]` (the alpha 255 where `nch` is 3) of the line through the principal direction of the selection's texels, from the smallest to the largest projection.
+fn pca_ends(s:Buf[Int],f:mut Buf[Float],n:Int,nch:Int){
+let aw=if nch==4{1.0}else{0.0}
+var sr=0
+var sg=0
+var sb=0
+var sa=0
+var lr=255
+var lg=255
+var lb=255
+var la=255
+var hr=0
+var hg=0
+var hb=0
+var ha=0
+for j in 0..n{
+let o=texc.S_PX+4*s[texc.S_SEL+j]
+let r=s[o]
+let g=s[o+1]
+let b=s[o+2]
+let a=s[o+3]
+sr+=r
+sg+=g
+sb+=b
+sa+=a
+if r<lr{
+lr=r
+}
+if r>hr{
+hr=r
+}
+if g<lg{
+lg=g
+}
+if g>hg{
+hg=g
+}
+if b<lb{
+lb=b
+}
+if b>hb{
+hb=b
+}
+if a<la{
+la=a
+}
+if a>ha{
+ha=a
+}
+}
+let nf=n.to[Float]()
+let mr=sr.to[Float]()/nf
+let mg=sg.to[Float]()/nf
+let mb=sb.to[Float]()/nf
+let ma=if nch==4{sa.to[Float]()/nf}else{255.0}
+var crr=0.0
+var crg=0.0
+var crb=0.0
+var cra=0.0
+var cgg=0.0
+var cgb=0.0
+var cga=0.0
+var cbb=0.0
+var cba=0.0
+var caa=0.0
+for j in 0..n{
+let o=texc.S_PX+4*s[texc.S_SEL+j]
+let r=s[o].to[Float]()-mr
+let g=s[o+1].to[Float]()-mg
+let b=s[o+2].to[Float]()-mb
+let a=(s[o+3].to[Float]()-ma)*aw
+crr+=r*r
+crg+=r*g
+crb+=r*b
+cra+=r*a
+cgg+=g*g
+cgb+=g*b
+cga+=g*a
+cbb+=b*b
+cba+=b*a
+caa+=a*a
+}
+var vr=(hr-lr).to[Float]()
+var vg=(hg-lg).to[Float]()
+var vb=(hb-lb).to[Float]()
+var va=(ha-la).to[Float]()*aw
+for _it in 0..4{
+let nr=crr*vr+crg*vg+crb*vb+cra*va
+let ng=crg*vr+cgg*vg+cgb*vb+cga*va
+let nb=crb*vr+cgb*vg+cbb*vb+cba*va
+let na=cra*vr+cga*vg+cba*vb+caa*va
+var big=nr.abs()
+if ng.abs()>big{
+big=ng.abs()
+}
+if nb.abs()>big{
+big=nb.abs()
+}
+if na.abs()>big{
+big=na.abs()
+}
+if big>0.0{
+vr=nr/big
+vg=ng/big
+vb=nb/big
+va=na/big
+}
+}
+let dd=vr*vr+vg*vg+vb*vb+va*va
+var tmin=0.0
+var tmax=0.0
+if dd>0.0{
+for j in 0..n{
+let o=texc.S_PX+4*s[texc.S_SEL+j]
+let t=(s[o].to[Float]()-mr)*vr+(s[o+1].to[Float]()-mg)*vg+(s[o+2].to[Float]()-mb)*vb+(s[o+3].to[Float]()-ma)*va
+if j==0 or t<tmin{
+tmin=t
+}
+if j==0 or t>tmax{
+tmax=t
+}
+}
+tmin=tmin/dd
+tmax=tmax/dd
+}
+f[0]=texc.clamp255(mr+vr*tmin)
+f[1]=texc.clamp255(mg+vg*tmin)
+f[2]=texc.clamp255(mb+vb*tmin)
+f[3]=if nch==4{texc.clamp255(ma+va*tmin)}else{255.0}
+f[4]=texc.clamp255(mr+vr*tmax)
+f[5]=texc.clamp255(mg+vg*tmax)
+f[6]=texc.clamp255(mb+vb*tmax)
+f[7]=if nch==4{texc.clamp255(ma+va*tmax)}else{255.0}
+}
+fn clamp255(v:Float)->Float{
+if v<0.0{
+0.0
+}else if v>255.0{
+255.0
+}else{
+v
+}
+}
+// Fits the `n` texels in `s[S_SEL..]` with one pair of endpoints of a mode (`cb`, `ab`, `pm` as in the tables, `ib` index bits; `nch` 3 or 4: the channels that count in the error, alpha is 255 when 3).
+// The result is the state at `out` and the returned error. `passes` rounds of least squares follow the first fit.
+fn fit(s:mut Buf[Int],f:mut Buf[Float],n:Int,nch:Int,cb:Int,ab:Int,pm:Int,ib:Int,passes:Int,out:Int)->Int{
+for i in 0..(1<<ib){
+s[texc.S_W+i]=texc.bc7_weight(ib,i)
+}
+let ncode=if ab>0{4}else{3}
+let force1=nch==3 and ab>0 and pm==1
+texc.pca_ends(s,mut f,n,nch)
+texc.quantize_ends(mut s,f,ncode,cb,ab,pm,force1,texc.S_A)
+var best=texc.assign_indices(mut s,n,nch,ib,texc.S_A)
+texc.copy_state(mut s,texc.S_A,out)
+var round=0
+while round<passes and best>0{
+if not texc.refine_ends(s,mut f,n,nch,ib,out){
+break
+}
+if nch==3 and ab>0{
+f[3]=255.0
+f[7]=255.0
+}
+texc.quantize_ends(mut s,f,ncode,cb,ab,pm,force1,texc.S_A)
+let e=texc.assign_indices(mut s,n,nch,ib,texc.S_A)
+if e<best{
+best=e
+texc.copy_state(mut s,texc.S_A,out)
+}else{
+break
+}
+round+=1
+}
+best
+}
+// Writes the `n` low bits of `v` at bit `pos` of the block at `at` (the bytes were cleared) and gives the next position.
+fn put_bits(out:mut Buf[U8],at:Int,pos:Int,v:Int,n:Int)->Int{
+var left=n
+var p=pos
+var val=v
+while left>0{
+let off=p&7
+let take=if 8-off<left{8-off}else{left}
+let bi=at+(p>>3)
+out[bi]=(out[bi].to[Int]()|((val&((1<<take)-1))<<off)).to[U8]()
+val=val>>take
+p+=take
+left-=take
+}
+pos+n
+}
+// Writes the block of `mode` and `part` made of the `nsub` states kept at `S_C`; the anchor texel of each subset gets an index with a top bit of 0 by swapping the endpoints.
+fn write_block(s:mut Buf[Int],out:mut Buf[U8],at:Int,mode:Int,part:Int){
+let nsub=texc.BC7_NSUB[mode]
+let cb=texc.BC7_CB[mode]
+let ab=texc.BC7_AB[mode]
+let pm=texc.BC7_PMODE[mode]
+let ib=texc.BC7_IB0[mode]
+for i in 0..16{
+out[at+i]=0.to[U8]()
+}
+for k in 0..nsub{
+let st=texc.S_C+k*texc.ST_SIZE
+let anchor=if k==0{0}else if nsub==2{texc.BC7_ANCHOR2[part]}else if k==1{texc.BC7_ANCHOR3A[part]}else{texc.BC7_ANCHOR3B[part]}
+if s[st+10+anchor]>=(1<<(ib-1)){
+for c in 0..4{
+let t=s[st+c]
+s[st+c]=s[st+4+c]
+s[st+4+c]=t
+}
+if pm==1{
+let t=s[st+8]
+s[st+8]=s[st+9]
+s[st+9]=t
+}
+for px in 0..16{
+if texc.bc7_subset(nsub,part,px)==k{
+s[st+10+px]=(1<<ib)-1-s[st+10+px]
+}
+}
+}
+}
+var pos=mode
+pos=texc.put_bits(mut out,at,pos,1,1)
+pos=texc.put_bits(mut out,at,pos,part,texc.BC7_PBITS[mode])
+for c in 0..3{
+for k in 0..nsub{
+let st=texc.S_C+k*texc.ST_SIZE
+pos=texc.put_bits(mut out,at,pos,s[st+c],cb)
+pos=texc.put_bits(mut out,at,pos,s[st+4+c],cb)
+}
+}
+if ab>0{
+for k in 0..nsub{
+let st=texc.S_C+k*texc.ST_SIZE
+pos=texc.put_bits(mut out,at,pos,s[st+3],ab)
+pos=texc.put_bits(mut out,at,pos,s[st+7],ab)
+}
+}
+if pm==1{
+for k in 0..nsub{
+let st=texc.S_C+k*texc.ST_SIZE
+pos=texc.put_bits(mut out,at,pos,s[st+8],1)
+pos=texc.put_bits(mut out,at,pos,s[st+9],1)
+}
+}else if pm==2{
+for k in 0..nsub{
+let st=texc.S_C+k*texc.ST_SIZE
+pos=texc.put_bits(mut out,at,pos,s[st+8],1)
+}
+}
+for px in 0..16{
+let k=texc.bc7_subset(nsub,part,px)
+let st=texc.S_C+k*texc.ST_SIZE
+let n=if texc.bc7_anchor(nsub,part,px){ib-1}else{ib}
+pos=texc.put_bits(mut out,at,pos,s[st+10+px],n)
+}
+}
+// Fits all the subsets of a partition for a mode; the states are left at `S_C` and the summed error returned.
+fn fit_mode(s:mut Buf[Int],f:mut Buf[Float],mode:Int,part:Int,nch:Int,passes:Int)->Int{
+let nsub=texc.BC7_NSUB[mode]
+var total=0
+for k in 0..nsub{
+var n=0
+for px in 0..16{
+if texc.bc7_subset(nsub,part,px)==k{
+s[texc.S_SEL+n]=px
+n+=1
+}
+}
+if n==0{
+return 1000000000
+}
+total+=texc.fit(mut s,mut f,n,nch,texc.BC7_CB[mode],texc.BC7_AB[mode],texc.BC7_PMODE[mode],texc.BC7_IB0[mode],passes,texc.S_C+k*texc.ST_SIZE)
+}
+total
+}
+// Encodes the 16 texels in `s[0..64]` into the block at `at`. `q`: 0 fast (mode 6 alone), 1 good (also the two-subset modes 1, 3 and 7 on the best two partitions), 2 best (also the three-subset modes 0 and 2, eight partitions, more rounds).
+fn encode_block7(s:mut Buf[Int],f:mut Buf[Float],out:mut Buf[U8],at:Int,q:Int){
+var opaque=true
+for k in 0..16{
+if s[texc.S_PX+4*k+3]!=255{
+opaque=false
+}
+}
+let nch=if opaque{3}else{4}
+let passes=if q==0{1}else if q==1{2}else{3}
+for k in 0..16{
+s[texc.S_SEL+k]=k
+}
+var best=texc.fit(mut s,mut f,16,nch,7,7,1,4,passes,texc.S_C)
+texc.write_block(mut s,mut out,at,6,0)
+if q==0 or best<=24{
+return
+}
+// Rank the partitions by how well the texels of each subset cluster around their mean (cheap), then fit the best few.
+var tr=0
+var tg=0
+var tb=0
+var ta=0
+var sq=0
+for k in 0..16{
+let o=texc.S_PX+4*k
+let r=s[o]
+let g=s[o+1]
+let b=s[o+2]
+let a=s[o+3]
+tr+=r
+tg+=g
+tb+=b
+sq+=r*r+g*g+b*b
+if nch==4{
+ta+=a
+sq+=a*a
+}
+}
+let aw=if nch==4{1}else{0}
+for nsub in 2..4{
+if nsub==3 and q<2{
+break
+}
+for part in 0..64{
+var score=sq
+if nsub==2{
+let m=texc.BC7_PART2[part]
+var n1=0
+var r1=0
+var g1=0
+var b1=0
+var a1=0
+for k in 0..16{
+if((m>>k)&1)==1{
+let o=texc.S_PX+4*k
+n1+=1
+r1+=s[o]
+g1+=s[o+1]
+b1+=s[o+2]
+a1+=s[o+3]*aw
+}
+}
+if n1>0{
+score-=(r1*r1+g1*g1+b1*b1+a1*a1)/n1
+}
+let n0=16-n1
+if n0>0{
+let r0=tr-r1
+let g0=tg-g1
+let b0=tb-b1
+let a0=ta-a1
+score-=(r0*r0+g0*g0+b0*b0+a0*a0)/n0
+}
+}else{
+let m=texc.BC7_PART3[part]
+for i in 0..18{
+s[texc.S_ACC+i]=0
+}
+for k in 0..16{
+let o=texc.S_PX+4*k
+let c=(m>>(2*k))&3
+let x=texc.S_ACC+6*c
+s[x]+=s[o]
+s[x+1]+=s[o+1]
+s[x+2]+=s[o+2]
+s[x+3]+=s[o+3]*aw
+s[x+4]+=1
+}
+for c in 0..3{
+let x=texc.S_ACC+6*c
+let n=s[x+4]
+if n>0{
+score-=(s[x]*s[x]+s[x+1]*s[x+1]+s[x+2]*s[x+2]+s[x+3]*s[x+3])/n
+}
+}
+}
+s[texc.S_SCORE+part]=score
+}
+let keep=if q==1{2}else{8}
+for _r in 0..keep{
+var bp=-1
+var bs=2000000000
+for part in 0..64{
+if s[texc.S_SCORE+part]<bs{
+bs=s[texc.S_SCORE+part]
+bp=part
+}
+}
+if bp<0{
+break
+}
+s[texc.S_SCORE+bp]=2000000001
+if nsub==2{
+for mode in[1,3,7]{
+if(mode==1 or mode==3)and not opaque{
+continue
+}
+let e=texc.fit_mode(mut s,mut f,mode,bp,nch,passes)
+if e<best{
+best=e
+texc.write_block(mut s,mut out,at,mode,bp)
+}
+}
+}else{
+for mode in[0,2]{
+if not opaque or(mode==0 and bp>=16){
+continue
+}
+let e=texc.fit_mode(mut s,mut f,mode,bp,nch,passes)
+if e<best{
+best=e
+texc.write_block(mut s,mut out,at,mode,bp)
+}
+}
+}
+if best<=24{
+return
+}
+}
+}
+}
+fn gather7(rgba:Bytes,w:Int,h:Int,bx:Int,by:Int,s:mut Buf[Int]){
+for y in 0..4{
+let yy=if by*4+y<h{by*4+y}else{h-1}
+for x in 0..4{
+let xx=if bx*4+x<w{bx*4+x}else{w-1}
+let o=(yy*w+xx)*4
+let d=texc.S_PX+4*(y*4+x)
+s[d]=rgba[o]
+s[d+1]=rgba[o+1]
+s[d+2]=rgba[o+2]
+s[d+3]=rgba[o+3]
+}
+}
+}
+fn bc7_row(rgba:Bytes,w:Int,h:Int,by:Int,q:Int)->Buf[U8]{
+let bw=(w+3)/4
+var s:Buf[Int]=Buf.new(texc.S_SIZE)
+var f:Buf[Float]=Buf.new(40)
+var out:Buf[U8]=Buf.new(bw*16)
+for bx in 0..bw{
+texc.gather7(rgba,w,h,bx,by,mut s)
+texc.encode_block7(mut s,mut f,mut out,bx*16,q)
+}
+out
+}
+// The blocks of the rows joined in order.
+fn join_rows(rows:List[Buf[U8]],total:Int)->Bytes{
+var out:Buf[U8]=Buf.new(total)
+var at=0
+for r in rows{
+out.copy_from(at,r,0,r.len())
+at+=r.len()
+}
+out.to_bytes()
+}
+fn level_bytes7(w:Int,h:Int,bb:Int)->Int{
+(w+3)/4*((h+3)/4)*bb
+}
+fn bc7_rows(rgba:Bytes,w:Int,h:Int,q:Int)->List[Buf[U8]]!async{
+task.parallel_map_range(0,(h+3)/4,|by|texc.bc7_row(rgba,w,h,by,q))
+}
+fn bc5_rows(rg:Bytes,w:Int,h:Int,q:Int)->List[Buf[U8]]!async{
+task.parallel_map_range(0,(h+3)/4,|by|texc.bc5_row(rg,w,h,by,q))
+}
+fn bc1_rows(rgba:Bytes,w:Int,h:Int,q:Int)->List[Buf[U8]]!async{
+task.parallel_map_range(0,(h+3)/4,|by|texc.bc1_row(rgba,w,h,by,q))
+}
+/// BC7 blocks (16 bytes each, rows of `(w + 3) / 4` blocks from the top, `((w + 3) / 4) * ((h + 3) / 4) * 16` bytes) of `rgba` (`w * h * 4` bytes, red first, rows from the top). The texels
+/// beyond the edge of a partial block repeat the last column and row. `quality`: 0 fast (mode 6, about 2.7 microseconds a block on a core: load time), 1 good (adds the two-subset
+/// modes), 2 best (adds the three-subset modes; for a cache made offline). The same bytes for any `SIQ_THREADS`.
+pub fn bc7(rgba:Bytes,w:Int,h:Int,quality:Int)->Bytes!async{
+let q=if quality<0{0}else if quality>2{2}else{quality}
+texc.join_rows(texc.bc7_rows(rgba,w,h,q),texc.level_bytes7(w,h,16))
+}
+// ---- BC5 and BC4 ----
+// The palette of a BC4 block of endpoints `a0`, `a1` as `decode_bc5` reads it, into `pal` (8 values).
+fn bc4_palette(a0:Int,a1:Int,pal:mut Buf[Int]){
+pal[0]=a0
+pal[1]=a1
+if a0>a1{
+for i in 0..6{
+pal[2+i]=((6-i)*a0+(1+i)*a1+3)/7
+}
+}else{
+for i in 0..4{
+pal[2+i]=((4-i)*a0+(1+i)*a1+2)/5
+}
+pal[6]=0
+pal[7]=255
+}
+}
+// The error of the best indices of the 16 values at `s[base..]` against the palette `pal`; the indices go to `s[base+16..]`.
+fn bc4_assign(s:mut Buf[Int],base:Int,pal:Buf[Int])->Int{
+var total=0
+for k in 0..16{
+let v=s[base+k]
+var best=0
+var be=1000000
+for i in 0..8{
+let d=v-pal[i]
+let e=d*d
+if e<be{
+be=e
+best=i
+}
+}
+s[base+16+k]=best
+total+=be
+}
+total
+}
+// Writes a BC4 block: the endpoints and the indices at `s[base+16..]`.
+fn bc4_write(s:Buf[Int],base:Int,a0:Int,a1:Int,out:mut Buf[U8],at:Int){
+for i in 0..8{
+out[at+i]=0.to[U8]()
+}
+out[at]=a0.to[U8]()
+out[at+1]=a1.to[U8]()
+var pos=16
+for k in 0..16{
+pos=texc.put_bits(mut out,at,pos,s[base+16+k],3)
+}
+}
+// The BC4 block of the 16 values at `s[base..base+16]` (`s[base+16..base+32]` and the 8 of `s[base+32..]` are scratch). The 8-value mode (first endpoint the larger) and the 6-value
+// mode with 0 and 255 (first the smaller) are both tried; `q` above 0 adds a least-squares round to each.
+fn encode_bc4(s:mut Buf[Int],base:Int,q:Int,out:mut Buf[U8],at:Int){
+var lo=255
+var hi=0
+for k in 0..16{
+let v=s[base+k]
+if v<lo{
+lo=v
+}
+if v>hi{
+hi=v
+}
+}
+var pal:Buf[Int]=Buf.new(8)
+var best=1000000000
+var ba0=lo
+var ba1=hi
+var bmode=0
+for mode in 0..2{
+var a0=if mode==0{hi}else{lo}
+var a1=if mode==0{lo}else{hi}
+if mode==0 and hi==lo{
+continue
+}
+texc.bc4_palette(a0,a1,mut pal)
+var e=texc.bc4_assign(mut s,base,pal)
+if q>0{
+for _r in 0..2{
+// least squares for the two endpoints from the weights of the current indices
+var a2=0.0
+var b2=0.0
+var ab=0.0
+var p1=0.0
+var p2=0.0
+for k in 0..16{
+let i=s[base+16+k]
+if mode==1 and i>=6{
+// 0 and 255 do not depend on the endpoints
+continue
+}
+var w=0.0
+if i==1{
+w=1.0
+}else if i>=2{
+w=(i-1).to[Float]()/(if mode==0{7.0}else{5.0})
+}
+let v=s[base+k].to[Float]()
+a2+=(1.0-w)*(1.0-w)
+b2+=w*w
+ab+=w*(1.0-w)
+p1+=(1.0-w)*v
+p2+=w*v
+}
+let det=a2*b2-ab*ab
+if det<0.0001{
+break
+}
+var n0=((b2*p1-ab*p2)/det).round().to[Int]()
+var n1=((a2*p2-ab*p1)/det).round().to[Int]()
+if n0<0{
+n0=0
+}
+if n0>255{
+n0=255
+}
+if n1<0{
+n1=0
+}
+if n1>255{
+n1=255
+}
+if mode==0{
+if n0<=n1{
+break
+}
+}else{
+if n0>=n1{
+break
+}
+}
+var pal2:Buf[Int]=Buf.new(8)
+texc.bc4_palette(n0,n1,mut pal2)
+var save:Buf[Int]=Buf.new(16)
+for k in 0..16{
+save[k]=s[base+16+k]
+}
+let e2=texc.bc4_assign(mut s,base,pal2)
+if e2<e{
+e=e2
+a0=n0
+a1=n1
+}else{
+for k in 0..16{
+s[base+16+k]=save[k]
+}
+break
+}
+}
+}
+if e<best{
+best=e
+ba0=a0
+ba1=a1
+bmode=mode
+// keep these indices: recompute at the end for the winner
+}
+if best==0{
+break
+}
+}
+texc.bc4_palette(ba0,ba1,mut pal)
+let _e=texc.bc4_assign(mut s,base,pal)
+texc.bc4_write(s,base,ba0,ba1,mut out,at)
+}
+fn bc5_row(rg:Bytes,w:Int,h:Int,by:Int,q:Int)->Buf[U8]{
+let bw=(w+3)/4
+var s:Buf[Int]=Buf.new(64)
+var out:Buf[U8]=Buf.new(bw*16)
+for bx in 0..bw{
+for y in 0..4{
+let yy=if by*4+y<h{by*4+y}else{h-1}
+for x in 0..4{
+let xx=if bx*4+x<w{bx*4+x}else{w-1}
+s[y*4+x]=rg[(yy*w+xx)*2]
+s[32+y*4+x]=rg[(yy*w+xx)*2+1]
+}
+}
+texc.encode_bc4(mut s,0,q,mut out,bx*16)
+texc.encode_bc4(mut s,32,q,mut out,bx*16+8)
+}
+out
+}
+/// BC5 blocks (16 bytes each: a BC4 block for x, one for y) of `rg` (`w * h * 2` bytes, x then y, rows from the top): the blocks of a tangent-space normal map (reconstruct z in the shader).
+/// `quality` 0 or more (the same bytes for every value above 0 for now: the endpoints are refined by least squares). The same bytes for any `SIQ_THREADS`.
+pub fn bc5(rg:Bytes,w:Int,h:Int,quality:Int)->Bytes!async{
+let q=if quality<1{0}else{1}
+texc.join_rows(texc.bc5_rows(rg,w,h,q),texc.level_bytes7(w,h,16))
+}
+// ---- BC1 ----
+fn pack565(r:Int,g:Int,b:Int)->Int{
+(r<<11)|(g<<5)|b
+}
+// The BC1 colour (565 fields) nearest the float colour in `f[at..at+3]`.
+fn q565(f:Buf[Float],at:Int)->Int{
+var r=(f[at]*31.0/255.0).round().to[Int]()
+var g=(f[at+1]*63.0/255.0).round().to[Int]()
+var b=(f[at+2]*31.0/255.0).round().to[Int]()
+if r<0{
+r=0
+}
+if r>31{
+r=31
+}
+if g<0{
+g=0
+}
+if g>63{
+g=63
+}
+if b<0{
+b=0
+}
+if b>31{
+b=31
+}
+texc.pack565(r,g,b)
+}
+// The four colours of a BC1 block into `s[S_PAL..]` (RGBA each), as `decode_bc1` makes them. `three`: the mode with a mean and a transparent colour.
+fn bc1_palette(s:mut Buf[Int],c0:Int,c1:Int,three:Bool){
+let a=texc.bc1_expand(c0)
+let b=texc.bc1_expand(c1)
+s[texc.S_PAL]=a.0
+s[texc.S_PAL+1]=a.1
+s[texc.S_PAL+2]=a.2
+s[texc.S_PAL+4]=b.0
+s[texc.S_PAL+5]=b.1
+s[texc.S_PAL+6]=b.2
+if three{
+s[texc.S_PAL+8]=(a.0+b.0+1)/2
+s[texc.S_PAL+9]=(a.1+b.1+1)/2
+s[texc.S_PAL+10]=(a.2+b.2+1)/2
+s[texc.S_PAL+12]=0
+s[texc.S_PAL+13]=0
+s[texc.S_PAL+14]=0
+}else{
+s[texc.S_PAL+8]=(2*a.0+b.0+1)/3
+s[texc.S_PAL+9]=(2*a.1+b.1+1)/3
+s[texc.S_PAL+10]=(2*a.2+b.2+1)/3
+s[texc.S_PAL+12]=(a.0+2*b.0+1)/3
+s[texc.S_PAL+13]=(a.1+2*b.1+1)/3
+s[texc.S_PAL+14]=(a.2+2*b.2+1)/3
+}
+}
+// The indices of the 16 texels (`s[S_A+10..]`) for the palette in `s[S_PAL..]`, and the error. In the mode with three colours, a texel with alpha under 128 is index 3; elsewhere alpha does not count.
+fn bc1_assign(s:mut Buf[Int],three:Bool)->Int{
+var total=0
+for k in 0..16{
+if three and s[texc.S_PX+4*k+3]<128{
+s[texc.S_A+10+k]=3
+continue
+}
+var best=0
+var be=1000000000
+let n=if three{3}else{4}
+for i in 0..n{
+var e=0
+for c in 0..3{
+let d=s[texc.S_PX+4*k+c]-s[texc.S_PAL+4*i+c]
+e+=d*d
+}
+if e<be{
+be=e
+best=i
+}
+}
+s[texc.S_A+10+k]=best
+total+=be
+}
+total
+}
+// Writes the block: the colours and the indices of `s[S_A+10..]`.
+fn bc1_write(s:Buf[Int],c0:Int,c1:Int,out:mut Buf[U8],at:Int){
+out[at]=(c0&255).to[U8]()
+out[at+1]=(c0>>8).to[U8]()
+out[at+2]=(c1&255).to[U8]()
+out[at+3]=(c1>>8).to[U8]()
+var word=0
+for k in 0..16{
+word=word|(s[texc.S_A+10+k]<<(2*k))
+}
+out[at+4]=(word&255).to[U8]()
+out[at+5]=((word>>8)&255).to[U8]()
+out[at+6]=((word>>16)&255).to[U8]()
+out[at+7]=((word>>24)&255).to[U8]()
+}
+// The least-squares colours (565 fields) for the indices in `s[S_A+10..]`; none (-1) when the indices do not tell the endpoints apart.
+fn bc1_refine(s:Buf[Int],f:mut Buf[Float],three:Bool)->Bool{
+var a2=0.0
+var b2=0.0
+var ab=0.0
+var p1:Buf[Float]=Buf.new(3)
+var p2:Buf[Float]=Buf.new(3)
+for k in 0..16{
+let i=s[texc.S_A+10+k]
+if three and i==3{
+continue
+}
+var w=0.0
+if i==1{
+w=1.0
+}else if i==2{
+w=if three{0.5}else{1.0/3.0}
+}else if i==3{
+w=2.0/3.0
+}
+a2+=(1.0-w)*(1.0-w)
+b2+=w*w
+ab+=w*(1.0-w)
+for c in 0..3{
+let v=s[texc.S_PX+4*k+c].to[Float]()
+p1[c]+=(1.0-w)*v
+p2[c]+=w*v
+}
+}
+let det=a2*b2-ab*ab
+if det<0.0001{
+return false
+}
+for c in 0..3{
+f[c]=(b2*p1[c]-ab*p2[c])/det
+f[4+c]=(a2*p2[c]-ab*p1[c])/det
+}
+true
+}
+fn encode_block1(s:mut Buf[Int],f:mut Buf[Float],out:mut Buf[U8],at:Int,q:Int){
+var opaque=true
+var n=0
+for k in 0..16{
+if s[texc.S_PX+4*k+3]<128{
+opaque=false
+}else{
+s[texc.S_SEL+n]=k
+n+=1
+}
+}
+if n==0{
+// every texel transparent: the three-colour mode, all index 3
+for k in 0..16{
+s[texc.S_A+10+k]=3
+}
+texc.bc1_write(s,0,0,mut out,at)
+return
+}
+texc.pca_ends(s,mut f,n,3)
+var c0=texc.q565(f,0)
+var c1=texc.q565(f,4)
+var bestc0=0
+var bestc1=0
+var best=2000000000
+var best_idx:Buf[Int]=Buf.new(16)
+let modes=if opaque{if q>0{2}else{1}}else{1}
+for m in 0..modes{
+let three=not opaque or m==1
+var x0=c0
+var x1=c1
+for pass_i in 0..(if q>0{3}else{1}){
+// order the colours for the mode: the first above the second for four colours, not below for three
+if three{
+if x0>x1{
+let t=x0
+x0=x1
+x1=t
+}
+}else{
+if x0<x1{
+let t=x0
+x0=x1
+x1=t
+}
+}
+// equal colours select the three-colour mode in the decoder
+let use3=three or x0==x1
+texc.bc1_palette(mut s,x0,x1,use3)
+let e=texc.bc1_assign(mut s,use3)
+if e<best{
+best=e
+bestc0=x0
+bestc1=x1
+for k in 0..16{
+best_idx[k]=s[texc.S_A+10+k]
+}
+}
+if e==0 or pass_i==2 or q==0{
+break
+}
+if not texc.bc1_refine(s,mut f,use3){
+break
+}
+x0=texc.q565(f,0)
+x1=texc.q565(f,4)
+}
+}
+for k in 0..16{
+s[texc.S_A+10+k]=best_idx[k]
+}
+texc.bc1_write(s,bestc0,bestc1,mut out,at)
+}
+fn bc1_row(rgba:Bytes,w:Int,h:Int,by:Int,q:Int)->Buf[U8]{
+let bw=(w+3)/4
+var s:Buf[Int]=Buf.new(texc.S_SIZE)
+var f:Buf[Float]=Buf.new(40)
+var out:Buf[U8]=Buf.new(bw*8)
+for bx in 0..bw{
+texc.gather7(rgba,w,h,bx,by,mut s)
+texc.encode_block1(mut s,mut f,mut out,bx*8,q)
+}
+out
+}
+/// BC1 blocks (8 bytes each) of `rgba` (`w * h * 4` bytes): two RGB565 colours and two bits a texel. A texel with alpha under 128 is transparent black (only in the mode with three colours, which
+/// a block with such a texel uses); alpha is otherwise dropped. `quality` 0 fast (a principal-axis fit), 1 or more (least-squares rounds, and the three-colour mode tried for opaque blocks too).
+pub fn bc1(rgba:Bytes,w:Int,h:Int,quality:Int)->Bytes!async{
+let q=if quality<1{0}else{1}
+texc.join_rows(texc.bc1_rows(rgba,w,h,q),texc.level_bytes7(w,h,8))
+}
+// ---- mip chains and PSNR ----
+// Row `y` of the level below an image `cw` by `chh` of `ch` bytes a texel: the means of 2 by 2 texels.
+fn mip_row(cur:Bytes,cw:Int,chh:Int,ch:Int,nw:Int,y:Int)->Buf[U8]{
+var row:Buf[U8]=Buf.new(nw*ch)
+let y0=if 2*y<chh-1{2*y}else{chh-1}
+let y1=if 2*y+1<chh-1{2*y+1}else{chh-1}
+for x in 0..nw{
+let x0=if 2*x<cw-1{2*x}else{cw-1}
+let x1=if 2*x+1<cw-1{2*x+1}else{cw-1}
+let a=(y0*cw+x0)*ch
+let b=(y0*cw+x1)*ch
+let c=(y1*cw+x0)*ch
+let d=(y1*cw+x1)*ch
+for k in 0..ch{
+row[x*ch+k]=((cur[a+k]+cur[b+k]+cur[c+k]+cur[d+k]+2)/4).to[U8]()
+}
+}
+row
+}
+/// The levels of a mip chain of an image of `ch` bytes a texel (`w * h * ch` bytes), `levels` of them (1 to `gpu.mip_count(w, h)`), level 0 first: each texel of a level is the mean of the 2 by 2
+/// texels above it, rounded (`(a + b + c + d + 2) / 4` per byte; the last row or column is used twice where a level above is odd, as `gpu`'s `generate_mips`). The rows of a level are made on all the cores.
+pub fn mips(src:Bytes,w:Int,h:Int,ch:Int,levels:Int)->List[Bytes]!async{
+var out:List[Bytes]=[src]
+var cur=src
+var cw=w
+var chh=h
+for _l in 1..levels{
+let nw=if cw>1{cw/2}else{1}
+let nh=if chh>1{chh/2}else{1}
+let rows=task.parallel_map_range(0,nh,|y|texc.mip_row(cur,cw,chh,ch,nw,y))
+cur=texc.join_rows(rows,nw*nh*ch)
+out.push(cur)
+cw=nw
+chh=nh
+}
+out
+}
+/// The BC7 blocks of every level of the chain of `rgba` (`levels`, 1 to `gpu.mip_count(w, h)`): the levels made by `texc.mips`, each encoded, joined level 0 first. These are the bytes
+/// `write_image_mips` takes for a `Bc7` image of that many levels.
+pub fn mips_bc7(rgba:Bytes,w:Int,h:Int,levels:Int,quality:Int)->Bytes!async{
+let q=if quality<0{0}else if quality>2{2}else{quality}
+var rows:List[Buf[U8]]=[]
+var total=0
+var lw=w
+var lh=h
+for l in texc.mips(rgba,w,h,4,levels){
+rows=rows+texc.bc7_rows(l,lw,lh,q)
+total+=texc.level_bytes7(lw,lh,16)
+lw=if lw>1{lw/2}else{1}
+lh=if lh>1{lh/2}else{1}
+}
+texc.join_rows(rows,total)
+}
+/// The BC1 blocks of every level of the chain of `rgba`, level 0 first (see `mips_bc7`).
+pub fn mips_bc1(rgba:Bytes,w:Int,h:Int,levels:Int,quality:Int)->Bytes!async{
+let q=if quality<0{0}else if quality>2{2}else{quality}
+var rows:List[Buf[U8]]=[]
+var total=0
+var lw=w
+var lh=h
+for l in texc.mips(rgba,w,h,4,levels){
+rows=rows+texc.bc1_rows(l,lw,lh,q)
+total+=texc.level_bytes7(lw,lh,8)
+lw=if lw>1{lw/2}else{1}
+lh=if lh>1{lh/2}else{1}
+}
+texc.join_rows(rows,total)
+}
+/// The BC5 blocks of every level of the chain of `rg` (two bytes a texel), level 0 first (see `mips_bc7`).
+pub fn mips_bc5(rg:Bytes,w:Int,h:Int,levels:Int,quality:Int)->Bytes!async{
+let q=if quality<0{0}else if quality>2{2}else{quality}
+var rows:List[Buf[U8]]=[]
+var total=0
+var lw=w
+var lh=h
+for l in texc.mips(rg,w,h,2,levels){
+rows=rows+texc.bc5_rows(l,lw,lh,q)
+total+=texc.level_bytes7(lw,lh,16)
+lw=if lw>1{lw/2}else{1}
+lh=if lh>1{lh/2}else{1}
+}
+texc.join_rows(rows,total)
+}
+/// The peak signal-to-noise ratio in dB of `b` against `a` over every byte of both (equal lengths; alpha counts when the bytes are RGBA): `10 * log10(255^2 / mse)`, 99.0 when they are equal.
+pub fn psnr(a:Bytes,b:Bytes)->Float{
+if a.len()!=b.len()or a.len()==0{
+return 0.0
+}
+var sq=0
+for i in 0..a.len(){
+let d=a[i]-b[i]
+sq+=d*d
+}
+if sq==0{
+return 99.0
+}
+let mse=sq.to[Float]()/a.len().to[Float]()
+10.0*math.log10(65025.0/mse)
+}

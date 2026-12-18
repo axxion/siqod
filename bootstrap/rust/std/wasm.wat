@@ -1,0 +1,1022 @@
+;; The runtime of `--target wasm`, in a subset of the WebAssembly text format that both compilers
+;; assemble (`compiler/src/wasm.rs`, `selfhost/src/wasm.sq`): the module's imports from WASI preview 1,
+;; output, traps, the allocator, and the helpers of strings and lists that the native runtime
+;; (`runtime.rs`) has in machine code, with the same semantics and messages.
+;;
+;; The subset: `(import "module" "name" (func $id (param i32 ...) (result i32)))`, then functions
+;; `(func $id (param $name type) ... (result type) (local $name type) ... instructions)`. Instructions
+;; are written flat, one or more per line: `block`, `loop` and `if` take an optional `$label` and an
+;; optional `(result type)` and close with `end`; `br`, `br_if` name a label; memory accesses take an
+;; optional `offset=N`; `str "text"` pushes the address (an i64) of a static string object, laid out
+;; like every string: `[rc = -1 | length | bytes]`. Values the generated code passes are i64 (integers,
+;; booleans, characters, addresses) or f64; addresses inside are i32.
+;;
+;; Memory: 0-511 the runtime's words and scratch space, 512-2559 the parts of a `concat`, then the memo
+;; tables of the program, its static data, and the heap, which grows with `memory.grow`.
+;;   8 live blocks (i64)      16 free lists of the 13 size classes (16 to 65536 bytes, i32 each in 8)
+;;   120 chunk pointer        128 chunk end            136 free large blocks (i32)
+;;   144 the scheduler's word (`task.sys_global`)      152 the element `list_set` replaced
+;;   160 iovec  168 count  176, 180 sizes  184 a clock  200-232 digits  256 a poll subscription
+;;   320 its event  352 the number of events
+;; A block is `[size class, or 99 for a large block | next free block, or the size of a large block |
+;; the object]`; a free large block keeps the next one at +16.
+
+(import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+(import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+(import "wasi_snapshot_preview1" "args_sizes_get" (func $args_sizes_get (param i32 i32) (result i32)))
+(import "wasi_snapshot_preview1" "args_get" (func $args_get (param i32 i32) (result i32)))
+(import "wasi_snapshot_preview1" "environ_sizes_get" (func $environ_sizes_get (param i32 i32) (result i32)))
+(import "wasi_snapshot_preview1" "environ_get" (func $environ_get (param i32 i32) (result i32)))
+(import "wasi_snapshot_preview1" "clock_time_get" (func $clock_time_get (param i32 i64 i32) (result i32)))
+(import "wasi_snapshot_preview1" "poll_oneoff" (func $poll_oneoff (param i32 i32 i32 i32) (result i32)))
+
+;; Write `n` bytes from `p` to the file descriptor `fd`, all of them (a failure gives up).
+(func $write_bytes (param $fd i32) (param $p i32) (param $n i32)
+  (local $done i32)
+  block $out
+    loop $again
+      local.get $n
+      i32.eqz
+      br_if $out
+      i32.const 160 local.get $p i32.store
+      i32.const 164 local.get $n i32.store
+      local.get $fd i32.const 160 i32.const 1 i32.const 168 call $fd_write
+      br_if $out
+      i32.const 168 i32.load local.set $done
+      local.get $done i32.eqz br_if $out
+      local.get $p local.get $done i32.add local.set $p
+      local.get $n local.get $done i32.sub local.set $n
+      br $again
+    end
+  end
+)
+
+;; The bytes of the string object `s`.
+(func $write_str (param $fd i32) (param $s i64)
+  local.get $fd
+  local.get $s i32.wrap_i64 i32.const 16 i32.add
+  local.get $s i32.wrap_i64 i64.load offset=8 i32.wrap_i64
+  call $write_bytes
+)
+
+(func $print (param $s i64)
+  i32.const 1 local.get $s call $write_str
+  i32.const 1 str "\n" call $write_str
+)
+
+(func $eprint (param $s i64)
+  i32.const 2 local.get $s call $write_str
+  i32.const 2 str "\n" call $write_str
+)
+
+;; `error: message` on standard error, then the exit status `code`.
+(func $trap_code (param $msg i64) (param $code i64)
+  i32.const 2 str "error: " call $write_str
+  i32.const 2 local.get $msg call $write_str
+  i32.const 2 str "\n" call $write_str
+  local.get $code i32.wrap_i64 call $proc_exit
+  unreachable
+)
+
+(func $trap (param $msg i64)
+  local.get $msg i64.const 101 call $trap_code
+)
+
+;; `bytes` (a multiple of 64 KiB) more memory: the address of the first new byte.
+(func $grow (param $bytes i32) (result i32)
+  (local $old i32)
+  local.get $bytes i32.const 16 i32.shr_u
+  memory.grow
+  local.tee $old
+  i32.const -1 i32.eq
+  if
+    str "out of memory" call $trap
+  end
+  local.get $old i32.const 16 i32.shl
+)
+
+;; A block of `size` bytes (its header written, not its count).
+(func $alloc (param $size i64) (result i64)
+  (local $need i32) (local $c i32) (local $cs i32) (local $b i32) (local $slot i32)
+  (local $best i32) (local $bestp i32) (local $prev i32) (local $n i32)
+  local.get $size i64.const 2147483647 i64.gt_u
+  if
+    str "out of memory" call $trap
+  end
+  i32.const 8 i32.const 8 i64.load i64.const 1 i64.add i64.store
+  local.get $size i32.wrap_i64 i32.const 16 i32.add local.set $need
+  i32.const 0 local.set $c
+  i32.const 16 local.set $cs
+  block $small
+    block $large
+      loop $class
+        local.get $cs local.get $need i32.ge_u br_if $small
+        local.get $cs i32.const 1 i32.shl local.set $cs
+        local.get $c i32.const 1 i32.add local.tee $c
+        i32.const 13 i32.lt_u br_if $class
+      end
+    end
+    ;; A large block: the best fitting free one, or new memory.
+    local.get $need i32.const 65535 i32.add i32.const -65536 i32.and local.set $need
+    i32.const 0 local.set $best
+    i32.const 136 local.set $prev
+    block $searched
+      loop $search
+        local.get $prev i32.load local.tee $b
+        i32.eqz br_if $searched
+        local.get $b i32.load offset=8 local.tee $n
+        local.get $need i32.ge_u
+        if
+          local.get $best i32.eqz
+          local.get $n local.get $best i32.load offset=8 i32.lt_u
+          i32.or
+          if
+            local.get $b local.set $best
+            local.get $prev local.set $bestp
+          end
+        end
+        local.get $b i32.const 16 i32.add local.set $prev
+        br $search
+      end
+    end
+    local.get $best
+    if
+      local.get $bestp local.get $best i32.load offset=16 i32.store
+      local.get $best local.set $b
+    else
+      local.get $need call $grow local.tee $b
+      local.get $need i32.store offset=8
+    end
+    local.get $b i64.const 99 i64.store
+    local.get $b i32.const 16 i32.add i64.extend_i32_u
+    return
+  end
+  ;; A small block of class c: the free list, or the current chunk.
+  local.get $c i32.const 3 i32.shl i32.const 16 i32.add local.tee $slot
+  i32.load local.tee $b
+  if
+    local.get $slot local.get $b i32.load offset=8 i32.store
+  else
+    i32.const 120 i32.load local.tee $b
+    i32.eqz
+    local.get $b local.get $cs i32.add i32.const 128 i32.load i32.gt_u
+    i32.or
+    if
+      ;; The rest of the old chunk is abandoned; small blocks never span chunks.
+      i32.const 1048576 call $grow local.set $b
+      i32.const 128 local.get $b i32.const 1048576 i32.add i32.store
+    end
+    i32.const 120 local.get $b local.get $cs i32.add i32.store
+  end
+  local.get $b local.get $c i64.extend_i32_u i64.store
+  local.get $b i32.const 16 i32.add i64.extend_i32_u
+)
+
+;; A new object of `size` bytes with a count of 1.
+(func $alloc_obj (param $size i64) (result i64)
+  (local $p i64)
+  local.get $size call $alloc local.tee $p
+  i32.wrap_i64 i64.const 1 i64.store
+  local.get $p
+)
+
+(func $free (param $p i64)
+  (local $b i32) (local $c i32) (local $slot i32)
+  local.get $p i32.wrap_i64 i32.const 16 i32.sub local.tee $b
+  i64.load i32.wrap_i64 local.set $c
+  i32.const 8 i32.const 8 i64.load i64.const 1 i64.sub i64.store
+  local.get $c i32.const 99 i32.eq
+  if
+    local.get $b i32.const 136 i32.load i32.store offset=16
+    i32.const 136 local.get $b i32.store
+    return
+  end
+  local.get $c i32.const 3 i32.shl i32.const 16 i32.add local.set $slot
+  local.get $b local.get $slot i32.load i32.store offset=8
+  local.get $slot local.get $b i32.store
+)
+
+;; One more reference (immortal objects keep their negative count).
+(func $dup (param $p i64)
+  (local $a i32) (local $n i64)
+  local.get $p i32.wrap_i64 local.tee $a i64.load local.tee $n
+  i64.const 0 i64.ge_s
+  if
+    local.get $a local.get $n i64.const 1 i64.add i64.store
+  end
+)
+
+(func $copy (param $dst i32) (param $src i32) (param $n i32)
+  block $done
+    loop $top
+      local.get $n i32.const 8 i32.lt_u br_if $done
+      local.get $dst local.get $src i64.load i64.store
+      local.get $dst i32.const 8 i32.add local.set $dst
+      local.get $src i32.const 8 i32.add local.set $src
+      local.get $n i32.const 8 i32.sub local.set $n
+      br $top
+    end
+  end
+  block $end
+    loop $byte
+      local.get $n i32.eqz br_if $end
+      local.get $dst local.get $src i32.load8_u i32.store8
+      local.get $dst i32.const 1 i32.add local.set $dst
+      local.get $src i32.const 1 i32.add local.set $src
+      local.get $n i32.const 1 i32.sub local.set $n
+      br $byte
+    end
+  end
+)
+
+;; A new string of `n` bytes copied from `src`.
+(func $new_str (param $src i32) (param $n i32) (result i64)
+  (local $s i64)
+  local.get $n i64.extend_i32_u i64.const 16 i64.add call $alloc_obj local.tee $s
+  i32.wrap_i64 local.get $n i64.extend_i32_u i64.store offset=8
+  local.get $s i32.wrap_i64 i32.const 16 i32.add local.get $src local.get $n call $copy
+  local.get $s
+)
+
+(func $show_int (param $x i64) (param $signed i64) (result i64)
+  (local $neg i32) (local $p i32)
+  local.get $signed i64.const 0 i64.ne
+  local.get $x i64.const 0 i64.lt_s
+  i32.and local.tee $neg
+  if
+    ;; i64::MIN negates to itself, which is the right magnitude when divided unsigned.
+    i64.const 0 local.get $x i64.sub local.set $x
+  end
+  i32.const 232 local.set $p
+  loop $digit
+    local.get $p i32.const 1 i32.sub local.tee $p
+    local.get $x i64.const 10 i64.rem_u i64.const 48 i64.add i64.store8
+    local.get $x i64.const 10 i64.div_u local.tee $x
+    i64.const 0 i64.ne br_if $digit
+  end
+  local.get $neg
+  if
+    local.get $p i32.const 1 i32.sub local.tee $p
+    i32.const 45 i32.store8
+  end
+  local.get $p i32.const 232 local.get $p i32.sub call $new_str
+)
+
+;; The UTF-8 encoding of one code point.
+(func $show_char (param $c i64) (result i64)
+  (local $s i64) (local $a i32) (local $x i32)
+  i64.const 20 call $alloc_obj local.tee $s i32.wrap_i64 local.set $a
+  local.get $c i32.wrap_i64 local.set $x
+  local.get $x i32.const 128 i32.lt_u
+  if
+    local.get $a local.get $x i32.store8 offset=16
+    local.get $a i64.const 1 i64.store offset=8
+    local.get $s return
+  end
+  local.get $x i32.const 2048 i32.lt_u
+  if
+    local.get $a local.get $x i32.const 6 i32.shr_u i32.const 192 i32.or i32.store8 offset=16
+    local.get $a local.get $x i32.const 63 i32.and i32.const 128 i32.or i32.store8 offset=17
+    local.get $a i64.const 2 i64.store offset=8
+    local.get $s return
+  end
+  local.get $x i32.const 65536 i32.lt_u
+  if
+    local.get $a local.get $x i32.const 12 i32.shr_u i32.const 224 i32.or i32.store8 offset=16
+    local.get $a local.get $x i32.const 6 i32.shr_u i32.const 63 i32.and i32.const 128 i32.or i32.store8 offset=17
+    local.get $a local.get $x i32.const 63 i32.and i32.const 128 i32.or i32.store8 offset=18
+    local.get $a i64.const 3 i64.store offset=8
+    local.get $s return
+  end
+  local.get $a local.get $x i32.const 18 i32.shr_u i32.const 240 i32.or i32.store8 offset=16
+  local.get $a local.get $x i32.const 12 i32.shr_u i32.const 63 i32.and i32.const 128 i32.or i32.store8 offset=17
+  local.get $a local.get $x i32.const 6 i32.shr_u i32.const 63 i32.and i32.const 128 i32.or i32.store8 offset=18
+  local.get $a local.get $x i32.const 63 i32.and i32.const 128 i32.or i32.store8 offset=19
+  local.get $a i64.const 4 i64.store offset=8
+  local.get $s
+)
+
+;; Same length and same bytes: 1, else 0.
+(func $str_eq (param $x i64) (param $y i64) (result i64)
+  (local $a i32) (local $b i32) (local $n i32)
+  local.get $x i32.wrap_i64 local.tee $a i64.load offset=8
+  local.get $y i32.wrap_i64 local.tee $b i64.load offset=8
+  i64.ne
+  if
+    i64.const 0 return
+  end
+  local.get $a i32.load offset=8 local.set $n
+  local.get $a i32.const 16 i32.add local.set $a
+  local.get $b i32.const 16 i32.add local.set $b
+  block $tail
+    loop $word
+      local.get $n i32.const 8 i32.lt_u br_if $tail
+      local.get $a i64.load local.get $b i64.load i64.ne
+      if
+        i64.const 0 return
+      end
+      local.get $a i32.const 8 i32.add local.set $a
+      local.get $b i32.const 8 i32.add local.set $b
+      local.get $n i32.const 8 i32.sub local.set $n
+      br $word
+    end
+  end
+  block $same
+    loop $byte
+      local.get $n i32.eqz br_if $same
+      local.get $a i32.load8_u local.get $b i32.load8_u i32.ne
+      if
+        i64.const 0 return
+      end
+      local.get $a i32.const 1 i32.add local.set $a
+      local.get $b i32.const 1 i32.add local.set $b
+      local.get $n i32.const 1 i32.sub local.set $n
+      br $byte
+    end
+  end
+  i64.const 1
+)
+
+;; Bytewise, then by length: 0 less, 1 equal, 2 greater.
+(func $str_cmp (param $x i64) (param $y i64) (result i64)
+  (local $a i32) (local $b i32) (local $la i32) (local $lb i32) (local $n i32) (local $ca i32) (local $cb i32)
+  local.get $x i32.wrap_i64 local.tee $a i32.load offset=8 local.set $la
+  local.get $y i32.wrap_i64 local.tee $b i32.load offset=8 local.set $lb
+  local.get $la local.get $lb local.get $la local.get $lb i32.lt_u select local.set $n
+  local.get $a i32.const 16 i32.add local.set $a
+  local.get $b i32.const 16 i32.add local.set $b
+  block $tail
+    loop $byte
+      local.get $n i32.eqz br_if $tail
+      local.get $a i32.load8_u local.tee $ca
+      local.get $b i32.load8_u local.tee $cb
+      i32.ne
+      if
+        i64.const 0 i64.const 2 local.get $ca local.get $cb i32.lt_u select return
+      end
+      local.get $a i32.const 1 i32.add local.set $a
+      local.get $b i32.const 1 i32.add local.set $b
+      local.get $n i32.const 1 i32.sub local.set $n
+      br $byte
+    end
+  end
+  local.get $la local.get $lb i32.eq
+  if
+    i64.const 1 return
+  end
+  i64.const 0 i64.const 2 local.get $la local.get $lb i32.lt_u select
+)
+
+;; One string of the `n` strings whose addresses are at `parts`.
+(func $concat (param $parts i32) (param $n i64) (result i64)
+  (local $k i32) (local $total i32) (local $s i64) (local $to i32) (local $part i32) (local $len i32)
+  i32.const 0 local.set $total
+  i32.const 0 local.set $k
+  block $summed
+    loop $sum
+      local.get $k i64.extend_i32_u local.get $n i64.ge_u br_if $summed
+      local.get $total
+      local.get $parts local.get $k i32.const 3 i32.shl i32.add i32.load
+      i32.load offset=8 i32.add local.set $total
+      local.get $k i32.const 1 i32.add local.set $k
+      br $sum
+    end
+  end
+  local.get $total i64.extend_i32_u i64.const 16 i64.add call $alloc_obj local.tee $s
+  i32.wrap_i64 local.get $total i64.extend_i32_u i64.store offset=8
+  local.get $s i32.wrap_i64 i32.const 16 i32.add local.set $to
+  i32.const 0 local.set $k
+  block $done
+    loop $copy
+      local.get $k i64.extend_i32_u local.get $n i64.ge_u br_if $done
+      local.get $parts local.get $k i32.const 3 i32.shl i32.add i32.load local.tee $part
+      i32.load offset=8 local.set $len
+      local.get $to local.get $part i32.const 16 i32.add local.get $len call $copy
+      local.get $to local.get $len i32.add local.set $to
+      local.get $k i32.const 1 i32.add local.set $k
+      br $copy
+    end
+  end
+  local.get $s
+)
+
+;; Code points: every byte that is not a UTF-8 continuation byte.
+(func $str_len (param $s i64) (result i64)
+  (local $a i32) (local $end i32) (local $n i64)
+  local.get $s i32.wrap_i64 local.tee $a i32.load offset=8
+  local.get $a i32.const 16 i32.add local.tee $a i32.add local.set $end
+  i64.const 0 local.set $n
+  block $done
+    loop $top
+      local.get $a local.get $end i32.ge_u br_if $done
+      local.get $a i32.load8_u i32.const 192 i32.and i32.const 128 i32.ne
+      if
+        local.get $n i64.const 1 i64.add local.set $n
+      end
+      local.get $a i32.const 1 i32.add local.set $a
+      br $top
+    end
+  end
+  local.get $n
+)
+
+(func $byte_at (param $s i64) (param $i i64) (result i64)
+  local.get $i local.get $s i32.wrap_i64 i64.load offset=8 i64.ge_u
+  if
+    str "index out of bounds" call $trap
+  end
+  local.get $s i32.wrap_i64 local.get $i i32.wrap_i64 i32.add i64.load8_u offset=16
+)
+
+;; Is byte `i` of the string `s` a UTF-8 continuation byte?
+(func $continuation (param $s i32) (param $i i32) (result i32)
+  local.get $s local.get $i i32.add i32.load8_u offset=16 i32.const 192 i32.and i32.const 128 i32.eq
+)
+
+;; Bytes lo..hi, both on character boundaries.
+(func $byte_slice (param $s i64) (param $lo i64) (param $hi i64) (result i64)
+  (local $a i32) (local $len i64)
+  local.get $s i32.wrap_i64 local.tee $a i64.load offset=8 local.set $len
+  block $bad
+    local.get $lo local.get $hi i64.gt_u br_if $bad
+    local.get $hi local.get $len i64.gt_u br_if $bad
+    local.get $lo local.get $len i64.ne
+    if
+      local.get $a local.get $lo i32.wrap_i64 call $continuation br_if $bad
+    end
+    local.get $hi local.get $len i64.ne
+    if
+      local.get $a local.get $hi i32.wrap_i64 call $continuation br_if $bad
+    end
+    local.get $a i32.const 16 i32.add local.get $lo i32.wrap_i64 i32.add
+    local.get $hi local.get $lo i64.sub i32.wrap_i64
+    call $new_str return
+  end
+  str "index out of bounds" call $trap
+  unreachable
+)
+
+(func $bytes_slice (param $s i64) (param $lo i64) (param $hi i64) (result i64)
+  (local $a i32)
+  local.get $lo local.get $hi i64.gt_u
+  local.get $hi local.get $s i32.wrap_i64 local.tee $a i64.load offset=8 i64.gt_u
+  i32.or
+  if
+    str "index out of bounds" call $trap
+  end
+  local.get $a i32.const 16 i32.add local.get $lo i32.wrap_i64 i32.add
+  local.get $hi local.get $lo i64.sub i32.wrap_i64
+  call $new_str
+)
+
+;; Bytes of the low 8 bits of the elements of a `List[Int]`.
+(func $bytes_of (param $l i64) (result i64)
+  (local $a i32) (local $n i32) (local $s i64) (local $b i32) (local $k i32)
+  local.get $l i32.wrap_i64 local.tee $a i32.load offset=8 local.set $n
+  local.get $n i64.extend_i32_u i64.const 16 i64.add call $alloc_obj local.tee $s
+  i32.wrap_i64 local.tee $b local.get $n i64.extend_i32_u i64.store offset=8
+  i32.const 0 local.set $k
+  block $done
+    loop $top
+      local.get $k local.get $n i32.ge_u br_if $done
+      local.get $b local.get $k i32.add
+      local.get $a local.get $k i32.const 3 i32.shl i32.add i64.load offset=24
+      i64.store8 offset=16
+      local.get $k i32.const 1 i32.add local.set $k
+      br $top
+    end
+  end
+  local.get $s
+)
+
+;; Code points lo..hi.
+(func $str_slice (param $s i64) (param $lo i64) (param $hi i64) (result i64)
+  (local $a i32) (local $len i32) (local $cur i32) (local $seen i64) (local $start i32)
+  local.get $s i32.wrap_i64 local.tee $a i32.load offset=8 local.set $len
+  block $bad
+    local.get $lo i64.const 0 i64.lt_s br_if $bad
+    local.get $lo local.get $hi i64.gt_s br_if $bad
+    i32.const 0 local.set $cur
+    i64.const 0 local.set $seen
+    i32.const -1 local.set $start
+    block $found
+      loop $walk
+        local.get $seen local.get $lo i64.eq
+        local.get $start i32.const 0 i32.lt_s
+        i32.and
+        if
+          local.get $cur local.set $start
+        end
+        local.get $seen local.get $hi i64.eq br_if $found
+        local.get $cur local.get $len i32.ge_u br_if $bad
+        local.get $cur i32.const 1 i32.add local.set $cur
+        block $next
+          loop $skip
+            local.get $cur local.get $len i32.ge_u br_if $next
+            local.get $a local.get $cur call $continuation i32.eqz br_if $next
+            local.get $cur i32.const 1 i32.add local.set $cur
+            br $skip
+          end
+        end
+        local.get $seen i64.const 1 i64.add local.set $seen
+        br $walk
+      end
+    end
+    local.get $a i32.const 16 i32.add local.get $start i32.add
+    local.get $cur local.get $start i32.sub
+    call $new_str return
+  end
+  str "index out of bounds" call $trap
+  unreachable
+)
+
+;; A new list holding new references (with `heap`) to elements lo..hi.
+(func $list_slice (param $l i64) (param $lo i64) (param $hi i64) (param $heap i64) (result i64)
+  (local $a i32) (local $n i32) (local $r i64) (local $b i32) (local $k i32) (local $e i64)
+  local.get $l i32.wrap_i64 local.set $a
+  local.get $lo i64.const 0 i64.lt_s
+  local.get $lo local.get $hi i64.gt_s
+  i32.or
+  local.get $hi local.get $a i64.load offset=8 i64.gt_u
+  i32.or
+  if
+    str "index out of bounds" call $trap
+  end
+  local.get $hi local.get $lo i64.sub i32.wrap_i64 local.set $n
+  local.get $n i64.extend_i32_u i64.const 3 i64.shl i64.const 24 i64.add call $alloc_obj local.tee $r
+  i32.wrap_i64 local.tee $b local.get $n i64.extend_i32_u i64.store offset=8
+  local.get $b local.get $n i64.extend_i32_u i64.store offset=16
+  local.get $a local.get $lo i32.wrap_i64 i32.const 3 i32.shl i32.add local.set $a
+  i32.const 0 local.set $k
+  block $done
+    loop $top
+      local.get $k local.get $n i32.ge_u br_if $done
+      local.get $b local.get $k i32.const 3 i32.shl i32.add
+      local.get $a local.get $k i32.const 3 i32.shl i32.add i64.load offset=24 local.tee $e
+      i64.store offset=24
+      local.get $heap i32.wrap_i64
+      if
+        local.get $e call $dup
+      end
+      local.get $k i32.const 1 i32.add local.set $k
+      br $top
+    end
+  end
+  local.get $r
+)
+
+;; `List.with_capacity(n)`, or with `zeros` `List.zeros(n)`: capacity max(n, 0).
+(func $list_new (param $n i64) (param $zeros i64) (result i64)
+  (local $l i64) (local $a i32) (local $k i32)
+  local.get $n i64.const 0 i64.lt_s
+  if
+    i64.const 0 local.set $n
+  end
+  local.get $n i64.const 268435456 i64.gt_u
+  if
+    str "out of memory" call $trap
+  end
+  local.get $n i64.const 3 i64.shl i64.const 24 i64.add call $alloc_obj local.tee $l
+  i32.wrap_i64 local.tee $a local.get $n i64.store offset=16
+  local.get $a i64.const 0 i64.store offset=8
+  local.get $zeros i32.wrap_i64
+  if
+    local.get $a local.get $n i64.store offset=8
+    i32.const 0 local.set $k
+    block $done
+      loop $top
+        local.get $k i64.extend_i32_u local.get $n i64.ge_u br_if $done
+        local.get $a local.get $k i32.const 3 i32.shl i32.add i64.const 0 i64.store offset=24
+        local.get $k i32.const 1 i32.add local.set $k
+        br $top
+      end
+    end
+  end
+  local.get $l
+)
+
+;; A list with room for `cap` elements holding the elements of `l` (new references when `heap` and
+;; `l` is shared), `l` released: freed when unique (its elements moved), otherwise one reference less.
+(func $regrow (param $l i64) (param $heap i64) (param $cap i64) (result i64)
+  (local $a i32) (local $r i64) (local $b i32) (local $n i32) (local $k i32) (local $dup i32) (local $e i64)
+  local.get $cap i64.const 3 i64.shl i64.const 24 i64.add call $alloc_obj local.tee $r
+  i32.wrap_i64 local.tee $b local.get $cap i64.store offset=16
+  local.get $b local.get $l i32.wrap_i64 local.tee $a i64.load offset=8 i64.store offset=8
+  local.get $a i32.load offset=8 local.set $n
+  local.get $heap i32.wrap_i64
+  local.get $a i64.load i64.const 1 i64.ne
+  i32.and local.set $dup
+  i32.const 0 local.set $k
+  block $done
+    loop $top
+      local.get $k local.get $n i32.ge_u br_if $done
+      local.get $b local.get $k i32.const 3 i32.shl i32.add
+      local.get $a local.get $k i32.const 3 i32.shl i32.add i64.load offset=24 local.tee $e
+      i64.store offset=24
+      local.get $dup
+      if
+        local.get $e call $dup
+      end
+      local.get $k i32.const 1 i32.add local.set $k
+      br $top
+    end
+  end
+  local.get $a i64.load i64.const 1 i64.eq
+  if
+    local.get $l call $free
+  else
+    local.get $a local.get $a i64.load i64.const 1 i64.sub i64.store
+  end
+  local.get $r
+)
+
+;; Append `e` (borrowed: the list keeps a new reference with `heap`); in place when the list is
+;; unique and has room, otherwise into a new list with capacity max(4, 2 * len).
+(func $list_push (param $l i64) (param $e i64) (param $heap i64) (result i64)
+  (local $a i32) (local $n i64)
+  local.get $l i32.wrap_i64 local.tee $a i64.load i64.const 1 i64.ne
+  local.get $a i64.load offset=8 local.get $a i64.load offset=16 i64.ge_u
+  i32.or
+  if
+    local.get $l local.get $heap
+    local.get $a i64.load offset=8 i64.const 1 i64.shl local.tee $n
+    i64.const 4 local.get $n i64.const 4 i64.gt_u select
+    call $regrow local.tee $l i32.wrap_i64 local.set $a
+  end
+  local.get $heap i32.wrap_i64
+  if
+    local.get $e call $dup
+  end
+  local.get $a local.get $a i64.load offset=8 local.tee $n i32.wrap_i64 i32.const 3 i32.shl i32.add
+  local.get $e i64.store offset=24
+  local.get $a local.get $n i64.const 1 i64.add i64.store offset=8
+  local.get $l
+)
+
+;; A unique list with room for `extra` more elements: `l` itself, or a copy with capacity
+;; max(4, 2 * (len + extra)).
+(func $unique (param $l i64) (param $heap i64) (param $extra i64) (result i64)
+  (local $a i32) (local $n i64)
+  local.get $l i32.wrap_i64 local.tee $a i64.load i64.const 1 i64.eq
+  local.get $a i64.load offset=8 local.get $extra i64.add local.get $a i64.load offset=16 i64.le_u
+  i32.and
+  if
+    local.get $l return
+  end
+  local.get $l local.get $heap
+  local.get $a i64.load offset=8 local.get $extra i64.add i64.const 1 i64.shl local.tee $n
+  i64.const 4 local.get $n i64.const 4 i64.gt_u select
+  call $regrow
+)
+
+;; The pair `(first, second)` as a new tuple.
+(func $pair (param $first i64) (param $second i64) (result i64)
+  (local $t i64)
+  i64.const 24 call $alloc_obj local.tee $t
+  i32.wrap_i64 local.get $first i64.store offset=8
+  local.get $t i32.wrap_i64 local.get $second i64.store offset=16
+  local.get $t
+)
+
+;; Insert `e` (borrowed) at `i`: `((), list)`.
+(func $list_insert (param $l i64) (param $i i64) (param $e i64) (param $heap i64) (result i64)
+  (local $a i32) (local $k i32) (local $at i32)
+  local.get $i local.get $l i32.wrap_i64 i64.load offset=8 i64.gt_u
+  if
+    str "index out of bounds" call $trap
+  end
+  local.get $l local.get $heap i64.const 1 call $unique local.tee $l
+  i32.wrap_i64 local.tee $a i32.load offset=8 local.set $k
+  local.get $i i32.wrap_i64 local.set $at
+  block $done
+    loop $top
+      local.get $k local.get $at i32.le_u br_if $done
+      local.get $a local.get $k i32.const 3 i32.shl i32.add
+      local.get $a local.get $k i32.const 3 i32.shl i32.add i64.load offset=16
+      i64.store offset=24
+      local.get $k i32.const 1 i32.sub local.set $k
+      br $top
+    end
+  end
+  local.get $a local.get $at i32.const 3 i32.shl i32.add local.get $e i64.store offset=24
+  local.get $heap i32.wrap_i64
+  if
+    local.get $e call $dup
+  end
+  local.get $a local.get $a i64.load offset=8 i64.const 1 i64.add i64.store offset=8
+  i64.const 0 local.get $l call $pair
+)
+
+;; Take the element at `i` out: `(element, list)`.
+(func $list_remove (param $l i64) (param $i i64) (param $heap i64) (result i64)
+  (local $a i32) (local $k i32) (local $n i32) (local $e i64)
+  local.get $i local.get $l i32.wrap_i64 i64.load offset=8 i64.ge_u
+  if
+    str "index out of bounds" call $trap
+  end
+  local.get $l local.get $heap i64.const 0 call $unique local.tee $l
+  i32.wrap_i64 local.tee $a local.get $i i32.wrap_i64 local.tee $k i32.const 3 i32.shl i32.add i64.load offset=24 local.set $e
+  local.get $a local.get $a i32.load offset=8 i32.const 1 i32.sub local.tee $n i64.extend_i32_u i64.store offset=8
+  block $done
+    loop $top
+      local.get $k local.get $n i32.ge_u br_if $done
+      local.get $a local.get $k i32.const 3 i32.shl i32.add
+      local.get $a local.get $k i32.const 3 i32.shl i32.add i64.load offset=32
+      i64.store offset=24
+      local.get $k i32.const 1 i32.add local.set $k
+      br $top
+    end
+  end
+  local.get $e local.get $l call $pair
+)
+
+;; Replace the element at `i` by `e` (borrowed); the replaced one is left at 152 for the caller to
+;; release when `heap`.
+(func $list_set (param $l i64) (param $i i64) (param $e i64) (param $heap i64) (result i64)
+  (local $a i32)
+  local.get $i local.get $l i32.wrap_i64 local.tee $a i64.load offset=8 i64.ge_u
+  if
+    str "index out of bounds" call $trap
+  end
+  local.get $a i64.load i64.const 1 i64.ne
+  if
+    local.get $l local.get $heap i64.const 0 call $unique local.tee $l i32.wrap_i64 local.set $a
+  end
+  local.get $a local.get $i i32.wrap_i64 i32.const 3 i32.shl i32.add local.tee $a
+  i64.load offset=24 local.set $i
+  i32.const 152 local.get $i i64.store
+  local.get $a local.get $e i64.store offset=24
+  local.get $heap i32.wrap_i64
+  if
+    local.get $e call $dup
+  end
+  local.get $l
+)
+
+;; Element-wise equality: words, or strings with `strings`.
+(func $list_eq (param $x i64) (param $y i64) (param $strings i64) (result i64)
+  (local $a i32) (local $b i32) (local $n i32) (local $k i32) (local $p i32)
+  local.get $x i32.wrap_i64 local.tee $a i64.load offset=8
+  local.get $y i32.wrap_i64 local.tee $b i64.load offset=8
+  i64.ne
+  if
+    i64.const 0 return
+  end
+  local.get $a i32.load offset=8 local.set $n
+  i32.const 0 local.set $k
+  block $done
+    loop $top
+      local.get $k local.get $n i32.ge_u br_if $done
+      local.get $k i32.const 3 i32.shl local.set $p
+      local.get $strings i32.wrap_i64
+      if
+        local.get $a local.get $p i32.add i64.load offset=24
+        local.get $b local.get $p i32.add i64.load offset=24
+        call $str_eq i64.eqz
+        if
+          i64.const 0 return
+        end
+      else
+        local.get $a local.get $p i32.add i64.load offset=24
+        local.get $b local.get $p i32.add i64.load offset=24
+        i64.ne
+        if
+          i64.const 0 return
+        end
+      end
+      local.get $k i32.const 1 i32.add local.set $k
+      br $top
+    end
+  end
+  i64.const 1
+)
+
+(func $sum_int (param $l i64) (result i64)
+  (local $a i32) (local $end i32) (local $s i64) (local $x i64) (local $r i64)
+  local.get $l i32.wrap_i64 local.tee $a i32.load offset=8 i32.const 3 i32.shl local.get $a i32.add local.set $end
+  i64.const 0 local.set $s
+  block $done
+    loop $top
+      local.get $a local.get $end i32.ge_u br_if $done
+      local.get $s local.get $a i64.load offset=24 local.tee $x i64.add local.set $r
+      local.get $s local.get $r i64.xor local.get $x local.get $r i64.xor i64.and i64.const 0 i64.lt_s
+      if
+        str "integer overflow" call $trap
+      end
+      local.get $r local.set $s
+      local.get $a i32.const 8 i32.add local.set $a
+      br $top
+    end
+  end
+  local.get $s
+)
+
+;; `t + xs[lo] + ... + xs[len - 1]` (a summing loop the optimizer replaced), trapping where one addition overflows.
+(func $sum_from (param $l i64) (param $lo i64) (param $t i64) (result i64)
+  (local $a i32) (local $end i32) (local $s i64) (local $x i64) (local $r i64)
+  local.get $l i32.wrap_i64 local.tee $a i32.load offset=8 i32.const 3 i32.shl local.get $a i32.add local.set $end
+  local.get $lo i64.const 0 i64.gt_s
+  if
+    local.get $a local.get $lo i32.wrap_i64 i32.const 3 i32.shl i32.add local.set $a
+  end
+  local.get $t local.set $s
+  block $done
+    loop $top
+      local.get $a local.get $end i32.ge_u br_if $done
+      local.get $s local.get $a i64.load offset=24 local.tee $x i64.add local.set $r
+      local.get $s local.get $r i64.xor local.get $x local.get $r i64.xor i64.and i64.const 0 i64.lt_s
+      if
+        str "integer overflow" call $trap
+      end
+      local.get $r local.set $s
+      local.get $a i32.const 8 i32.add local.set $a
+      br $top
+    end
+  end
+  local.get $s
+)
+
+(func $sum_float (param $l i64) (result f64)
+  (local $a i32) (local $end i32) (local $s f64)
+  local.get $l i32.wrap_i64 local.tee $a i32.load offset=8 i32.const 3 i32.shl local.get $a i32.add local.set $end
+  block $done
+    loop $top
+      local.get $a local.get $end i32.ge_u br_if $done
+      local.get $s local.get $a f64.load offset=24 f64.add local.set $s
+      local.get $a i32.const 8 i32.add local.set $a
+      br $top
+    end
+  end
+  local.get $s
+)
+
+;; 64-bit products that trap on overflow, signed and unsigned.
+(func $mul_s (param $x i64) (param $y i64) (result i64)
+  (local $r i64)
+  local.get $x local.get $y i64.mul local.set $r
+  ;; Both within 32 bits: the product fits.
+  local.get $x i64.const 2147483648 i64.add i64.const 4294967296 i64.lt_u
+  local.get $y i64.const 2147483648 i64.add i64.const 4294967296 i64.lt_u
+  i32.and
+  if
+    local.get $r return
+  end
+  local.get $x i64.const -1 i64.eq
+  if
+    local.get $y i64.const -9223372036854775808 i64.eq
+    if
+      str "integer overflow" call $trap
+    end
+    local.get $r return
+  end
+  local.get $x i64.eqz
+  if
+    local.get $r return
+  end
+  local.get $r local.get $x i64.div_s local.get $y i64.ne
+  if
+    str "integer overflow" call $trap
+  end
+  local.get $r
+)
+
+(func $mul_u (param $x i64) (param $y i64) (result i64)
+  (local $r i64)
+  local.get $x local.get $y i64.mul local.set $r
+  local.get $x i64.eqz
+  if
+    local.get $r return
+  end
+  local.get $r local.get $x i64.div_u local.get $y i64.ne
+  if
+    str "integer overflow" call $trap
+  end
+  local.get $r
+)
+
+;; Length of the NUL-terminated bytes at `p`.
+(func $c_len (param $p i32) (result i32)
+  (local $n i32)
+  block $done
+    loop $top
+      local.get $p local.get $n i32.add i32.load8_u i32.eqz br_if $done
+      local.get $n i32.const 1 i32.add local.set $n
+      br $top
+    end
+  end
+  local.get $n
+)
+
+;; The command-line arguments without the program name, as a `List[Str]`.
+(func $args (result i64)
+  (local $argc i32) (local $argv i64) (local $buf i64) (local $l i64) (local $n i32) (local $k i32) (local $p i32)
+  i32.const 176 i32.const 180 call $args_sizes_get drop
+  i32.const 176 i32.load local.set $argc
+  local.get $argc i64.extend_i32_u i64.const 2 i64.shl i64.const 8 i64.add call $alloc local.set $argv
+  i32.const 180 i32.load i64.extend_i32_u i64.const 8 i64.add call $alloc local.set $buf
+  local.get $argv i32.wrap_i64 local.get $buf i32.wrap_i64 call $args_get drop
+  local.get $argc i32.const 1 i32.sub i32.const 0 local.get $argc i32.const 0 i32.gt_u select local.set $n
+  local.get $n i64.extend_i32_u i64.const 0 call $list_new local.set $l
+  i32.const 0 local.set $k
+  block $done
+    loop $top
+      local.get $k local.get $n i32.ge_u br_if $done
+      local.get $l i32.wrap_i64 local.get $k i32.const 3 i32.shl i32.add
+      local.get $argv i32.wrap_i64 local.get $k i32.const 2 i32.shl i32.add i32.load offset=4 local.tee $p
+      local.get $p call $c_len call $new_str
+      i64.store offset=24
+      local.get $k i32.const 1 i32.add local.set $k
+      br $top
+    end
+  end
+  local.get $l i32.wrap_i64 local.get $n i64.extend_i32_u i64.store offset=8
+  local.get $argv call $free
+  local.get $buf call $free
+  local.get $l
+)
+
+;; `(found, value)` of the environment variable `name`.
+(func $env_get (param $name i64) (result i64)
+  (local $count i32) (local $envp i64) (local $buf i64) (local $k i32) (local $p i32) (local $na i32) (local $nl i32) (local $j i32) (local $r i64)
+  i32.const 176 i32.const 180 call $environ_sizes_get drop
+  i32.const 176 i32.load local.set $count
+  local.get $count i64.extend_i32_u i64.const 2 i64.shl i64.const 8 i64.add call $alloc local.set $envp
+  i32.const 180 i32.load i64.extend_i32_u i64.const 8 i64.add call $alloc local.set $buf
+  local.get $envp i32.wrap_i64 local.get $buf i32.wrap_i64 call $environ_get drop
+  local.get $name i32.wrap_i64 local.tee $na i32.load offset=8 local.set $nl
+  local.get $na i32.const 16 i32.add local.set $na
+  i64.const 0 local.set $r
+  i32.const 0 local.set $k
+  block $done
+    loop $entry
+      local.get $k local.get $count i32.ge_u br_if $done
+      local.get $envp i32.wrap_i64 local.get $k i32.const 2 i32.shl i32.add i32.load local.set $p
+      local.get $k i32.const 1 i32.add local.set $k
+      i32.const 0 local.set $j
+      block $differ
+        loop $byte
+          local.get $j local.get $nl i32.ge_u
+          if
+            local.get $p local.get $j i32.add i32.load8_u i32.const 61 i32.ne br_if $differ
+            local.get $p local.get $j i32.add i32.const 1 i32.add local.tee $p
+            local.get $p call $c_len call $new_str local.set $r
+            br $done
+          end
+          local.get $p local.get $j i32.add i32.load8_u
+          local.get $na local.get $j i32.add i32.load8_u
+          i32.ne br_if $differ
+          local.get $j i32.const 1 i32.add local.set $j
+          br $byte
+        end
+      end
+      br $entry
+    end
+  end
+  local.get $envp call $free
+  local.get $buf call $free
+  local.get $r i64.eqz
+  if
+    i64.const 0 i32.const 0 i32.const 0 call $new_str call $pair return
+  end
+  i64.const 1 local.get $r call $pair
+)
+
+(func $clock (param $id i32) (result i64)
+  local.get $id i64.const 1 i32.const 184 call $clock_time_get drop
+  i32.const 184 i64.load
+)
+
+(func $monotonic (result i64)
+  i32.const 1 call $clock
+)
+
+(func $wall (result i64)
+  i32.const 0 call $clock
+)
+
+;; Wait `nanos` nanoseconds (a relative clock subscription of `poll_oneoff`).
+(func $sleep (param $nanos i64)
+  local.get $nanos i64.const 0 i64.le_s
+  if
+    return
+  end
+  i32.const 256 i64.const 0 i64.store
+  i32.const 264 i64.const 0 i64.store
+  i32.const 272 i64.const 1 i64.store
+  i32.const 280 local.get $nanos i64.store
+  i32.const 288 i64.const 0 i64.store
+  i32.const 296 i64.const 0 i64.store
+  i32.const 256 i32.const 320 i32.const 1 i32.const 352 call $poll_oneoff drop
+)
+
+;; `task.sys_poll` without sockets: nothing is ready.
+(func $poll_none (param $sockets i64) (param $ms i64) (result i64)
+  i64.const 0 i64.const 0 call $list_new
+)
+
+(func $leaks
+  i32.const 8 i64.load i64.const 0 i64.ne
+  if
+    str "memory leaked: objects are still alive at exit" i64.const 102 call $trap_code
+  end
+)

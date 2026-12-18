@@ -1,0 +1,132 @@
+// Breakout in a browser page: `siq build . --target wasm --web -o dist/breakout.wasm` writes breakout.wasm, breakout.js and
+// breakout.html. The rules are in `game.sq` (plain Siqod, tested headless with `siq test src/game.sq`), the drawing and the controls in
+// `play.sq` (also plain Siqod, shared with `win_main.sq`, which plays the same game in a window on Windows); this file is the page:
+// keys on the window, the pointer and touches on the canvas (pixels of the field, whatever size the page shows it), a frame
+// loop with the seconds since the last frame, the sounds and the best score.
+// Move: mouse, finger, or arrows / A and D. Launch: Space, Enter, a click or a tap. P pauses, F is fullscreen, M mutes. The sounds are
+// synthesized (`std.audio`, no asset files) and start with the first key or click (a browser keeps a page silent until then).
+use std.web
+use std.gfx
+use std.audio_web
+use std.input
+use std.input_web
+use pkg.game
+use pkg.play
+use pkg.sfx
+
+// Every pad shakes (or stops shaking); the browser takes it at the next poll.
+fn rumble(pads: Shared[input.Pads], low: Float, high: Float) {
+    pads.update(|v| {
+        var p = v
+        for i in 0..input.MAX_PADS {
+            p.rumble(i, low, high)
+        }
+        p
+    })
+}
+
+// One frame: what the keys and pointer left, the game, the sparks, the picture on the canvas.
+fn frame(app: Shared[play.App], keys: Shared[play.Input], el: web.Element, shown: Shared[Str], lost: Shared[Bool], au: audio_web.Audio, fx: sfx.Sfx, steps: Int) !web !audio {
+    let c = play.take(keys)
+    app.update(|v| {
+        var a = v
+        let ev = a.advance_steps(c, 1.0 / play.RULES_HZ, steps)
+        sfx.play_events(fx, ev.sfx, ev.rows, |s| { let _v = au.play(s) })
+        lost.set(ev.sfx.contains(game.SFX_LOSE))
+        if ev.best >= 0 {
+            web.storage_set(play.BEST_KEY, "{ev.best}")
+        }
+        el.put_pixels(a.cv.pixels(), play.PX_W, play.PX_H, 0, 0)
+        // The state, for tests and for tools that read the page: the canvas has no text of its own.
+        let state = a.state_text()
+        if state != shown.get() {
+            el.set_attr("data-state", state)
+            el.set_attr("aria-label", "Breakout. Score {a.game.score}, lives {a.game.lives}, level {a.game.level}")
+            shown.set(state)
+        }
+        a
+    })
+}
+
+pub fn main() !web !audio {
+    let body = web.body()
+    body.set_style("margin", "0")
+    body.set_style("max-width", "none")
+    body.set_style("padding", "0")
+    body.set_style("background", "#0e101b")
+    body.set_style("overflow", "hidden")
+    web.query("#siq-status").unwrap().set_style("display", "none")
+    web.set_title("Siqod Breakout")
+    let page = web.query("#app").unwrap()
+    page.set_style("display", "flex")
+    page.set_style("justify-content", "center")
+    page.set_style("align-items", "center")
+    page.set_style("height", "100vh")
+    let canvas = web.canvas(play.PX_W, play.PX_H)
+    canvas.set_attr("id", "game")
+    canvas.set_attr("role", "img")
+    canvas.set_style("width", "min(100vw, 133.33vh)")
+    canvas.set_style("touch-action", "none")
+    canvas.set_style("cursor", "none")
+    page.append(canvas)
+    let best = web.storage_get(play.BEST_KEY).unwrap_or("0").int_or(0)
+    let au = audio_web.start()
+    let fx = sfx.make()
+    let muted: Shared[Bool] = Shared.new(false)
+    let keys = play.new_input()
+    web.window_on("keydown", || {
+        let act = play.on_key_down(keys, web.event_key(), web.event_repeat())
+        if act == play.KEY_USED {
+            web.prevent_default()
+        } else if act == play.KEY_MUTE {
+            let now = muted.modify(|v| (not v, not v))
+            au.set_volume(if now { 0.0 } else { 1.0 })
+        } else if act == play.KEY_FULLSCREEN {
+            if web.is_fullscreen() {
+                web.exit_fullscreen()
+            } else {
+                canvas.request_fullscreen()
+            }
+        }
+    })
+    web.window_on("keyup", || play.on_key_up(keys, web.event_key()))
+    web.window_on("blur", || play.on_blur(keys))
+    // Mouse, pen and finger are pointers: a move steers (x is in the pixels of the field), a press launches.
+    canvas.on("pointermove", || play.on_pointer_move(keys, web.event_x()))
+    canvas.on("pointerdown", || {
+        let x = web.event_x()
+        canvas.capture_pointer(web.event_pointer_id())
+        play.on_pointer_down(keys, x)
+    })
+    let state: Shared[play.App] = Shared.new(play.App.new(best, 20241118 + web.now()))
+    let shown: Shared[Str] = Shared.new("")
+    // The rules step at `play.RULES_HZ` whatever the display does (`web.fixed_step`); the picture is drawn once a frame from the
+    // state after the steps (not interpolated between the last two: the ball moves under 2 pixels a step at this rate).
+    let pending: Shared[Int] = Shared.new(0)
+    // A game controller of the standard mapping (the Gamepad API), polled once a frame: the d-pad or the left stick moves, A launches, Start starts and
+    // pauses, and a pad rumbles for a moment when a life is lost.
+    let pads: Shared[input.Pads] = Shared.new(input.pads())
+    let maps: Shared[input_web.Mapped] = Shared.new(input_web.mapped())
+    let lost: Shared[Bool] = Shared.new(false)
+    let shake: Shared[Int] = Shared.new(0)
+    let _loop = web.fixed_step(play.RULES_HZ, |_step| pending.update(|n| n + 1), |_alpha| {
+        let steps = pending.modify(|n| (0, n))
+        // `poll_mapped`: pads of the standard mapping as `poll` reads them, and pads of other layouts through the mapping lines (`maps.add_database`).
+        var p = pads.get()
+        var m = maps.get()
+        input_web.poll_mapped(mut p, mut m)
+        pads.set(p)
+        maps.set(m)
+        play.pad_input(pads.get(), keys, state.get().game.phase)
+        frame(state, keys, canvas, shown, lost, au, fx, steps)
+        if lost.get() {
+            shake.set(20)
+            rumble(pads, 0.8, 0.4)
+        } else if shake.get() > 0 {
+            shake.update(|n| n - 1)
+            if shake.get() == 0 {
+                rumble(pads, 0.0, 0.0)
+            }
+        }
+    })
+}

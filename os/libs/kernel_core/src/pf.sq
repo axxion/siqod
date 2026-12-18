@@ -1,0 +1,113 @@
+// x86-64 Page Fault (#PF, vector 14) error code decoder and diagnostic formatter.
+// Follows Intel SDM Vol. 3A, Section 4.7 (Page-Fault Exceptions).
+pub const PF_PRESENT:U64=1<<0
+pub const PF_WRITE:U64=1<<1
+pub const PF_USER:U64=1<<2
+pub const PF_RESERVED:U64=1<<3
+pub const PF_INSTR_FETCH:U64=1<<4
+pub const PF_PROT_KEY:U64=1<<5
+pub const PF_SHADOW_STACK:U64=1<<6
+pub const PF_SGX:U64=1<<15
+pub const USER_ADDR_LIMIT:U64=0x0000800000000000
+@derive(Eq,Show)
+pub struct PageFaultBits{
+pub present:Bool
+pub write:Bool
+pub user:Bool
+pub reserved_bit:Bool
+pub instr_fetch:Bool
+pub prot_key:Bool
+pub shadow_stack:Bool
+pub sgx:Bool
+}
+@derive(Eq,Show)
+pub enum FaultKind{
+ReservedBitCorruption
+ShadowStackFault
+NxExecutionFault
+NullDereference
+UserKernelAccess
+WriteProtectionFault
+NotPresentPage
+ProtectionViolation
+}
+pub fn decode_error_code(err_code:U64)->PageFaultBits{
+PageFaultBits{present:(err_code&PF_PRESENT)!=0,write:(err_code&PF_WRITE)!=0,user:(err_code&PF_USER)!=0,reserved_bit:(err_code&PF_RESERVED)!=0,instr_fetch:(err_code&PF_INSTR_FETCH)!=0,prot_key:(err_code&PF_PROT_KEY)!=0,shadow_stack:(err_code&PF_SHADOW_STACK)!=0,sgx:(err_code&PF_SGX)!=0}
+}
+pub fn classify_fault(cr2:U64,b:PageFaultBits)->FaultKind{
+if b.reserved_bit{
+return FaultKind.ReservedBitCorruption
+}
+if b.shadow_stack{
+return FaultKind.ShadowStackFault
+}
+if b.instr_fetch and b.present{
+return FaultKind.NxExecutionFault
+}
+if cr2<4096{
+return FaultKind.NullDereference
+}
+if b.user and cr2>=USER_ADDR_LIMIT{
+return FaultKind.UserKernelAccess
+}
+if b.present and b.write{
+return FaultKind.WriteProtectionFault
+}
+if not b.present{
+return FaultKind.NotPresentPage
+}
+FaultKind.ProtectionViolation
+}
+fn kind_label(k:FaultKind)->Str{
+match k{
+ReservedBitCorruption=>"reserved-bit-corruption"
+ShadowStackFault=>"shadow-stack-fault"
+NxExecutionFault=>"nx-execution-fault"
+NullDereference=>"null-dereference"
+UserKernelAccess=>"user-kernel-access"
+WriteProtectionFault=>"write-protection-fault"
+NotPresentPage=>"not-present-page"
+ProtectionViolation=>"protection-violation"
+}
+}
+/// Produce a deterministic, single-line diagnostic for kernel panic / Ring 3 trap logs.
+pub fn format_diagnostic(cr2:U64,err_code:U64)->Str{
+let b=decode_error_code(err_code)
+let k=classify_fault(cr2,b)
+let ring=if b.user{"ring3"}else{"ring0"}
+let op=if b.instr_fetch{"exec"}else if b.write{"write"}else{"read"}
+let cause=if b.present{"prot"}else{"unmapped"}
+"#PF {kind_label(k)} ({ring} {op} {cause}) cr2=0x{cr2.hex()} err={err_code}"
+}
+test"page fault Intel SDM error code bits and classifications"{
+// User-mode instruction fetch on present NX page -> P(1) | U(4) | I/D(16) = 21
+let nx=decode_error_code(21)
+assert nx.present and nx.user and nx.instr_fetch and not nx.write
+assert classify_fault(0x00401000,nx)==FaultKind.NxExecutionFault
+assert format_diagnostic(0x00401000,21)=="#PF nx-execution-fault (ring3 exec prot) cr2=0x401000 err=21"
+// Kernel null dereference read -> err_code = 0, cr2 = 16
+let null_b=decode_error_code(0)
+assert classify_fault(16,null_b)==FaultKind.NullDereference
+// Ring 3 reading kernel higher-half -> P(1) | U(4) = 5 (verify U64.hex() above Int.max)
+let uk=decode_error_code(5)
+assert classify_fault(0xFFFFFFFF80000000,uk)==FaultKind.UserKernelAccess
+assert format_diagnostic(0xFFFFFFFF80000000,5)=="#PF user-kernel-access (ring3 read prot) cr2=0xffffffff80000000 err=5"
+// Reserved bit corruption -> RSVD(8)
+assert classify_fault(0x10000,decode_error_code(9))==FaultKind.ReservedBitCorruption
+// CET Shadow Stack fault -> SS(64) | W(2) | P(1) = 67
+assert classify_fault(0x20000,decode_error_code(67))==FaultKind.ShadowStackFault
+// Write to read-only page -> P(1) | W(2) = 3
+assert classify_fault(0x30000,decode_error_code(3))==FaultKind.WriteProtectionFault
+}
+prop"page fault bit decoder matches individual Intel SDM bit masks"(code16:U16){
+let code=code16.to[U64]()
+let b=decode_error_code(code)
+assert b.present==((code&1)!=0)
+assert b.write==((code&2)!=0)
+assert b.user==((code&4)!=0)
+assert b.reserved_bit==((code&8)!=0)
+assert b.instr_fetch==((code&16)!=0)
+assert b.prot_key==((code&32)!=0)
+assert b.shadow_stack==((code&64)!=0)
+assert b.sgx==((code&32768)!=0)
+}

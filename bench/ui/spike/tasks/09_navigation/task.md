@@ -1,0 +1,1 @@
+Two screens. The list screen has the text `Contacts` and a button for each of Ada, Grace and Linus (the label is the name). Pressing one opens the detail screen: a back control titled `Contacts`, an image with the name `Avatar`, and the text `Name: X`. The back control returns to the list screen.

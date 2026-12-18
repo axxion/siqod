@@ -1,0 +1,162 @@
+// `siq fuzz --native`: runs the inputs of a `fuzz` block in the native program `fuzzmode.sq` and `std/fuzzrt.sq` make, a batch to a
+// child process (the inputs in a file, what each counted in another), and tells the engine (`fuzzer.sq`) what it learns from an
+// interpreter run: whether the input crashed and which edges it counted. A trap ends the child, so the input that did it is found by
+// running prefixes of the batch again (the first prefix that fails ends in it); an input that leaves objects alive (`--check-leaks`) is
+// flagged by the child itself, which compares the allocator's count of live objects before and after each.
+use std.fs
+use std.io
+use pkg.build
+/// What one input did: how it crashed (a trap's message, or a leak), and the edges it counted as `index * 256 + count`.
+pub struct Outcome{
+pub crash:Opt[Str]
+pub hits:List[Int]
+}
+/// A native fuzzing program and where its files go.
+pub struct Native{
+pub exe:Str
+pub work:Str
+pub block:Int
+pub leaks:Bool
+pub fuel:Int
+pub windows:Bool
+// Child processes started.
+pub spawns:Int
+}
+pub const LEAK_MESSAGE="memory leak: the input left objects alive"
+fn le32(n:Int)->List[Int]{
+[n&255,(n>>8)&255,(n>>16)&255,(n>>24)&255]
+}
+// The batch file: the number of inputs, then each as its length and bytes.
+fn batch_bytes(inputs:List[List[Int]])->Bytes{
+var out:List[Int]=le32(inputs.len())
+for d in inputs{
+for b in le32(d.len()){
+out.push(b)
+}
+for b in d{
+out.push(b)
+}
+}
+Bytes.of(out)
+}
+fn word(b:Bytes,at:Int)->Int{
+b.byte_at(at)|(b.byte_at(at+1)<<8)|(b.byte_at(at+2)<<16)|(b.byte_at(at+3)<<24)
+}
+/// The result of one child: its exit status, what it wrote to the error stream and the outcomes of the inputs it counted (all of
+/// them when it ended well).
+struct Ran{
+status:Int
+err:Str
+outs:List[Outcome]
+}
+fn quoted(s:Str)->Str{
+"\"{s}\""
+}
+// Runs the child on `inputs`.
+fn child(mut n:Native,inputs:List[List[Int]])->Ran!fs!unsafe!ffi{
+n.spawns+=1
+let inp="{n.work}/in.bin"
+let out="{n.work}/out.bin"
+let sout="{n.work}/stdout.txt"
+let serr="{n.work}/stderr.txt"
+let _w=fs.write_bytes(inp,batch_bytes(inputs))
+let _r=fs.remove(out)
+let _gone=fs.remove(out)
+var line="{quoted(n.exe)} --block {n.block} --in {quoted(inp)} --out {quoted(out)} --fuel {n.fuel}{if n.leaks{" --leaks"}else{""}} < {if n.windows{"NUL"}else{"/dev/null"}} > {quoted(sout)} 2> {quoted(serr)}"
+if n.windows{
+line="\"{line}\""
+}
+let raw=build.shell(line)
+// A process that was killed by a signal has a wait status that is no exit code.
+let status=if raw==0{0}else if n.windows{raw}else if raw/256==0{-1}else{raw/256}
+let text=match fs.read_text(serr){
+ok(t)=>t.trim()
+err(_)=>""
+}
+var outs:List[Outcome]=[]
+if status==0{
+match fs.read_bytes(out){
+ok(b)=>{
+var at=0
+for _i in 0..inputs.len(){
+if at+5>b.len(){
+break
+}
+let flag=b.byte_at(at)
+let k=word(b,at+1)
+at+=5
+var hits:List[Int]=[]
+for _j in 0..k{
+let idx=b.byte_at(at)|(b.byte_at(at+1)<<8)
+hits.push(idx*256+b.byte_at(at+2))
+at+=3
+}
+outs.push(Outcome{crash:if flag!=0{some(LEAK_MESSAGE)}else{none},hits:hits})
+}
+}
+err(_)=>{}
+}
+}
+Ran{status:status,err:text,outs:outs}
+}
+/// Removes the files of a run.
+pub fn clean(n:Native)!fs{
+for f in ["in.bin","out.bin","stdout.txt","stderr.txt"]{
+let _r=fs.remove("{n.work}/{f}")
+}
+}
+// The first outcome of `outs` that is a crash.
+fn first_crash(outs:List[Outcome])->Int{
+for i in 0..outs.len(){
+if outs[i].crash.is_some(){
+return i
+}
+}
+-1
+}
+/// Runs `inputs` and returns the outcomes of those that ran: every input when none crashed, else up to and including the first that
+/// did (a trap or a leak), whose outcome holds the message.
+pub fn run(mut n:Native,inputs:List[List[Int]])->List[Outcome]!fs!unsafe!ffi{
+if inputs.is_empty(){
+return[]
+}
+let whole=child(mut n,inputs)
+if whole.status==0 and whole.outs.len()==inputs.len(){
+let c=first_crash(whole.outs)
+if c<0{
+return whole.outs
+}
+return whole.outs.take(c+1)
+}
+// A trap: the shortest prefix of the batch that ends in one.
+var lo=1
+var hi=inputs.len()
+while lo<hi{
+let mid=(lo+hi)/2
+let r=child(mut n,inputs.take(mid))
+if r.status==0{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+let j=lo-1
+var prior:List[Outcome]=[]
+if j>0{
+let r=child(mut n,inputs.take(j))
+if r.status==0{
+prior=r.outs
+}
+}
+let c=first_crash(prior)
+if c>=0{
+return prior.take(c+1)
+}
+while prior.len()<j{
+prior.push(Outcome{crash:none,hits:[]})
+}
+let last=child(mut n,inputs.take(j+1))
+let message=if last.err==""{"the native program stopped with status {last.status}"}else{last.err}
+prior.push(Outcome{crash:some(message),hits:[]})
+prior
+}

@@ -1,0 +1,245 @@
+// `std.input_map` (5.9b3): the mapping lines of SDL's database, their application to the state of a pad, the decoder of Linux `input_event`
+// records, the choice of a mapping for a node, remapping and its text. Pure: the same lines on the interpreter and natively (`input.rs`);
+// `map_expected.txt` holds them.
+use std.io
+use std.input
+use std.input_map
+use std.input_evdev
+use std.fs
+use std.save
+
+fn milli(v: Float) -> Int {
+    (v * 1000.0).round().to[Int]()
+}
+
+fn raw_line(r: input.Raw) -> Str {
+    var names: List[Str] = []
+    for b in 0..input.BUTTONS {
+        if (r.buttons >> b) & 1 == 1 {
+            names.push(input.button_name(b))
+        }
+    }
+    let down = if names.is_empty() { "-" } else { names.join("+") }
+    "{down} L({milli(r.lx)},{milli(r.ly)}) R({milli(r.rx)},{milli(r.ry)}) LT {milli(r.lt)} RT {milli(r.rt)}"
+}
+
+fn absinfo(code: Int, lo: Int, hi: Int) -> input_map.AbsInfo {
+    input_map.AbsInfo { code: code, min: lo, max: hi, value: 0 }
+}
+
+// A node as the xpad driver shows an Xbox 360 pad: its keys, X and Y and the sticks 16 bits, the triggers 8 bits, a hat.
+fn xbox_caps() -> input_map.Caps {
+    input_map.Caps {
+        name: "Microsoft X-Box 360 pad",
+        bus: 3,
+        vendor: 1118,
+        product: 654,
+        version: 276,
+        keys: [304, 305, 307, 308, 310, 311, 314, 315, 316, 317, 318],
+        abs: [absinfo(0, -32768, 32767), absinfo(1, -32768, 32767), absinfo(2, 0, 255), absinfo(3, -32768, 32767), absinfo(4, -32768, 32767), absinfo(5, 0, 255), absinfo(16, -1, 1), absinfo(17, -1, 1)],
+        rumble: true,
+    }
+}
+
+// A pad that no table knows: the keys and axes of the kernel's gamepad documentation, the d-pad on keys, digital triggers.
+fn plain_caps() -> input_map.Caps {
+    input_map.Caps {
+        name: "Some Pad",
+        bus: 3,
+        vendor: 4660,
+        product: 22136,
+        version: 1,
+        keys: [304, 305, 307, 308, 310, 311, 312, 313, 314, 315, 316, 317, 318, 544, 545, 546, 547],
+        abs: [absinfo(0, 0, 255), absinfo(1, 0, 255), absinfo(3, 0, 255), absinfo(4, 0, 255)],
+        rumble: false,
+    }
+}
+
+fn events(items: List[(Int, Int, Int)]) -> Bytes {
+    var parts: List[Bytes] = []
+    for e in items {
+        parts.push(input_map.event_bytes(e.0, e.1, e.2))
+    }
+    parts.push(input_map.event_bytes(0, 0, 0))
+    Bytes.join_all(parts)
+}
+
+pub fn main() !io !fs {
+    // The line of the Xbox 360 pad as SDL's database has it.
+    let line = "030000005e0400008e02000014010000,Xbox 360 Controller,a:b0,b:b1,back:b6,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b8,leftshoulder:b4,leftstick:b9,lefttrigger:a2,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b10,righttrigger:a5,rightx:a3,righty:a4,start:b7,x:b2,y:b3,platform:Linux,"
+    let parsed = input_map.parse_line(line).unwrap()
+    io.print("parsed: {parsed.name}, a is {parsed.get(input.A).text()}, leftx {parsed.get(input_map.OUT_LX).text()}, dpup {parsed.get(input.UP).text()}, platform {parsed.platform}")
+    let again_line = input_map.parse_line(parsed.to_line()).unwrap().to_line()
+    io.print("the line comes back the same: {again_line == parsed.to_line()}, {parsed.to_line().len()} bytes")
+    io.print("guid of the node: {xbox_caps().guid()}")
+    match input_map.parse_line("x,y,a:q9") {
+        ok(_m) => io.print("bad source: parsed")
+        err(e) => io.print("bad source: {e}")
+    }
+    match input_map.parse_line("onlyguid") {
+        ok(_m) => io.print("no name: parsed")
+        err(e) => io.print("no name: {e}")
+    }
+    var texts: List[Str] = []
+    for t in ["b3", "+a2", "-a2", "a1~", "+a4~", "h0.4", "k130", "e2", "e15"] {
+        match input_map.parse_bind(t) {
+            some(b) => texts.push("{t}={b.text()}")
+            none => texts.push("{t}=none")
+        }
+    }
+    io.print(texts.join(" "))
+    var bad: List[Str] = []
+    for t in ["", "b", "bx", "a", "h1", "k", "kzz", "q1"] {
+        if input_map.parse_bind(t).is_none() {
+            bad.push("`{t}`")
+        }
+    }
+    io.print("not sources: {bad.join(" ")}")
+
+    // A pad given as a list of controls (the browser's non-standard pads): the state goes through the mapping.
+    var d = input_map.dev(14, 6, 1)
+    d.axes[2] = -1.0
+    d.axes[5] = -1.0
+    io.print("rest: {raw_line(parsed.apply(d))}")
+    d.buttons[0] = 1.0
+    d.buttons[4] = 1.0
+    d.axes[0] = 0.5
+    d.axes[1] = -1.0
+    d.axes[2] = 0.0
+    d.axes[5] = 1.0
+    d.hats[0] = 1 | 2
+    io.print("pushed: {raw_line(parsed.apply(d))}")
+    io.print("controls the pad lacks read as rest: {raw_line(parsed.apply(input_map.dev(1, 1, 0)))}")
+
+    // The decoder: the records the kernel writes for the node, 24 bytes each.
+    let caps = xbox_caps()
+    let lay = input_map.layout(caps)
+    io.print("layout: buttons {lay.buttons.len()} (first {lay.buttons[0]}, last {lay.buttons[10]}), axes {lay.plain} plus {lay.axes.len() - lay.plain} hat codes, hats {lay.hats.len()}")
+    var db = input_map.db()
+    let pick = db.pick(caps).unwrap()
+    io.print("pick: {pick.1}, {pick.0.name}, a is {pick.0.get(input.A).text()}, leftx {pick.0.get(input_map.OUT_LX).text()}, lefttrigger {pick.0.get(input_map.OUT_LT).text()}")
+    var node = input_map.evdev(caps, pick.0, pick.1)
+    var pads = input.pads()
+    let n = node.feed_bytes(events([(1, 304, 1), (1, 310, 1), (3, 0, 32767), (3, 1, -32768), (3, 2, 255), (3, 16, -1), (3, 17, 1)]))
+    pads.begin()
+    pads.feed(0, node.raw())
+    io.print("{n} records: {raw_line(node.raw())}")
+    var ev_names: List[Str] = []
+    for e in pads.events() {
+        ev_names.push("{e.kind}:{input.button_name(e.button)}")
+    }
+    io.print("events: {ev_names.join(" ")}")
+    let m = node.feed_bytes(events([(1, 304, 0), (3, 0, 0), (3, 2, 0), (3, 16, 0), (3, 17, 0), (1, 999, 1), (4, 4, 90001)]))
+    io.print("{m} records: {raw_line(node.raw())}")
+    // The kernel hands over whole records; the decoder ignores a part of one at the end.
+    let whole = input_map.event_bytes(1, 305, 1)
+    let cut = node.feed_bytes(whole.slice(0, 20))
+    io.print("a cut record: {cut} records, B down {node.raw().buttons & 2 == 2}")
+    let rest = node.feed_bytes(whole)
+    io.print("the whole one: {rest} records, B down {node.raw().buttons & 2 == 2}")
+    // The kernel dropped events: nothing counts until the next sync, then the state is read again.
+    node.feed(0, 3, 0)
+    node.feed(1, 305, 0)
+    io.print("dropped: needs resync {node.needs_resync()}, B still down {node.raw().buttons & 2 == 2}")
+    node.feed(0, 0, 0)
+    node.reset()
+    node.feed(1, 307, 1)
+    node.resynced()
+    io.print("resynced: {node.needs_resync()} {raw_line(node.raw())}")
+    // A signed value, and the bytes of a record.
+    let neg = input_map.event_bytes(3, 1, -5)
+    io.print("record bytes: {neg.slice(16, 24).hex()}")
+    node.reset()
+    let _k = node.feed_bytes(neg)
+    io.print("Y axis after -5 of -32768..32767: {milli(node.raw().ly)}")
+
+    // The other pads.
+    var ps = input_map.Caps {
+        name: "Wireless Controller",
+        bus: 3,
+        vendor: 1356,
+        product: 3302,
+        version: 33041,
+        keys: [304, 305, 307, 308, 310, 311, 314, 315, 316, 317, 318],
+        abs: [absinfo(0, 0, 255), absinfo(1, 0, 255), absinfo(2, 0, 255), absinfo(3, 0, 255), absinfo(4, 0, 255), absinfo(5, 0, 255), absinfo(16, -1, 1), absinfo(17, -1, 1)],
+        rumble: true,
+    }
+    let ds = db.pick(ps).unwrap()
+    io.print("DualSense: {ds.1}, {ds.0.name}, x is {ds.0.get(input.X).text()}, y is {ds.0.get(input.Y).text()}, rightx {ds.0.get(input_map.OUT_RX).text()}, righttrigger {ds.0.get(input_map.OUT_RT).text()}")
+    ps.product = 1476
+    ps.keys = [288, 289, 290, 291, 292, 293, 294, 295, 296, 297, 298, 299, 300, 301]
+    let ds4 = db.pick(ps).unwrap()
+    io.print("old DualShock 4 keys: {ds4.1}, {ds4.0.name}, a is {ds4.0.get(input.A).text()}, x is {ds4.0.get(input.X).text()}")
+    ps.keys = [304, 305, 307, 308, 310, 311, 314, 315, 316, 317, 318]
+    let ds4b = db.pick(ps).unwrap()
+    io.print("new DualShock 4 keys: {ds4b.1}, a is {ds4b.0.get(input.A).text()}, x is {ds4b.0.get(input.X).text()}, y is {ds4b.0.get(input.Y).text()}")
+    let plain = db.pick(plain_caps()).unwrap()
+    io.print("generic: {plain.1}, {plain.0.name}, a {plain.0.get(input.A).text()}, dpup {plain.0.get(input.UP).text()}, leftx {plain.0.get(input_map.OUT_LX).text()}, righty {plain.0.get(input_map.OUT_RY).text()}, lefttrigger {plain.0.get(input_map.OUT_LT).text()}")
+    var no_pad = plain_caps()
+    no_pad.keys = [272, 273]
+    io.print("a mouse is no pad: {not no_pad.is_pad()}, pick {db.pick(no_pad).is_none()}")
+    io.print("the pad is: {xbox_caps().is_pad()}")
+    var no_south = plain_caps()
+    no_south.keys = [288, 289]
+    io.print("a joystick with no table: {db.pick(no_south).is_none()}")
+
+    // Lines of SDL's database added by text: a user's line wins; a line for another system is left out.
+    var mine = input_map.empty_db()
+    let added = mine.add_text("# a comment\n\n03000000341200007856000001000000,Some Pad,a:b2,b:b3,leftx:a0,lefty:a1,platform:Linux,\nbad line\n03000000341200007856000001000000,Some Pad,a:b0,platform:Windows,", "Linux")
+    io.print("added {added}")
+    let some_pad = mine.pick(plain_caps()).unwrap()
+    io.print("by guid: {some_pad.1}, a is {some_pad.0.get(input.A).text()}")
+    mine.set_user(input_map.parse_line("03000000341200007856000001000000,Some Pad,a:b7,platform:Linux,").unwrap())
+    let user = mine.pick(plain_caps()).unwrap()
+    io.print("a user line: {user.1}, a is {user.0.get(input.A).text()}")
+    var other = plain_caps()
+    other.version = 9
+    io.print("the version is not looked at: {mine.pick(other).is_some()}")
+
+    // Remapping: the A button of the Xbox pad goes to key 0x131, and a press finds the control for Jump.
+    node = input_map.evdev(caps, pick.0, pick.1)
+    node.rebind(input.A, input_map.button(node.lay.buttons.index_of(305).unwrap()))
+    node.rebind(input.GUIDE, input_map.unbound())
+    let _p = node.feed_bytes(events([(1, 305, 1), (1, 316, 1)]))
+    io.print("remapped: {raw_line(node.raw())}")
+    let before = node.dev
+    let _q = node.feed_bytes(events([(1, 308, 1)]))
+    io.print("detected: {input_map.detect(before, node.dev).unwrap().text()}")
+    let before2 = node.dev
+    let _r = node.feed_bytes(events([(3, 3, 32767)]))
+    io.print("detected: {input_map.detect(before2, node.dev).unwrap().text()}")
+    let before3 = node.dev
+    let _s = node.feed_bytes(events([(3, 16, 1)]))
+    io.print("detected: {input_map.detect(before3, node.dev).unwrap().text()}")
+    io.print("nothing to detect: {input_map.detect(node.dev, node.dev).is_none()}")
+    var keep = input_map.db()
+    keep.set_user(node.map)
+    let saved = keep.user_text()
+    io.print("saved: {saved.lines().len()} line, {saved.len() > 100}")
+    var again = input_map.db()
+    io.print("loaded {again.add_user_text(saved)}")
+    let back = again.pick(caps).unwrap()
+    io.print("the user's: {back.1}, a is {back.0.get(input.A).text()}, guide {back.0.get(input.GUIDE).text() == ""}, same line {back.0.to_line() == node.map.to_line()}")
+
+    // The user's mappings in a save slot (`std.save`), here in a file system in memory; the backend's data side needs no device.
+    with fs = fs.memory() {
+        let store = save.Store.at("/saves", 1)
+        var one = input_evdev.new()
+        let _a = one.add_mappings(saved)
+        match input_evdev.save_mappings(store, one) {
+            ok(_u) => io.print("saved to a slot: {store.exists("pad_mappings")}")
+            err(_e) => io.print("save failed")
+        }
+        var two = input_evdev.new()
+        io.print("slot not there yet in a fresh store: {input_evdev.load_mappings(save.Store.at("/other", 1), mut two).unwrap()}")
+        match input_evdev.load_mappings(store, mut two) {
+            ok(n) => io.print("loaded {n}, same text {two.mappings() == one.mappings()}")
+            err(_e) => io.print("load failed")
+        }
+    }
+
+    // Rumble, for the kernel: the bytes of `struct ff_effect` and of the record that plays it.
+    let ff = input_map.ff_rumble(-1, 1.0, 0.5)
+    io.print("ff_effect {ff.len()} bytes: type {ff.slice(0, 2).hex()} id {ff.slice(2, 4).hex()} strong {ff.slice(16, 18).hex()} weak {ff.slice(18, 20).hex()}")
+    io.print("play: {input_map.ff_play(3, true).slice(16, 24).hex()} stop: {input_map.ff_play(3, false).slice(16, 24).hex()}")
+}

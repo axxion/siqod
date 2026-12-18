@@ -1,0 +1,319 @@
+// Linear 32-bpp UEFI GOP framebuffer pixel, 5x7 legacy and 8x16 embedded bitmap font text renderer.
+// Backed by packed `Buf[U8]` (1 byte per byte, in-place `put_u32_le`).
+use std.bytebuf
+use pkg.font8x16
+pub const CELL_W:Int=6
+pub const CELL_H:Int=8
+pub const CELL8X16_W:Int=8
+pub const CELL8X16_H:Int=16
+pub const COLOR_BG:Int=0x00101824
+pub const COLOR_FG:Int=0x00E6EEF8
+pub const COLOR_OK:Int=0x0038D96C
+pub const COLOR_ERR:Int=0x00FF5555
+pub const COLOR_INFO:Int=0x007CC4FF
+pub struct GopConsole{
+pub width:Int
+pub height:Int
+pub stride_px:Int
+pub cursor_x:Int
+pub cursor_y:Int
+pub fg:Int
+pub bg:Int
+pub pixels:Buf[U8]
+}
+/// Create a packed 32-bpp framebuffer console cleared to `bg` (`0x00RRGGBB`).
+pub fn new_console(width:Int,height:Int,fg:Int,bg:Int)->Res[GopConsole,Str]{
+if width<CELL_W or height<CELL_H or width>1024 or height>1024{
+return err("framebuffer dimensions out of supported range")
+}
+var b=bytebuf.new()
+let total_px=width*height
+var i=0
+while i<total_px{
+b.put_u32_le(bg)
+i+=1
+}
+let buf=b.finish().to_buf()
+ok(GopConsole{width:width,height:height,stride_px:width,cursor_x:0,cursor_y:0,fg:fg,bg:bg,pixels:buf})
+}
+pub fn put_pixel(mut c:GopConsole,x:Int,y:Int,color:Int)->Bool{
+if x<0 or y<0 or x>=c.width or y>=c.height{
+return false
+}
+let off=(y*c.stride_px+x)*4
+c.pixels.put_u32_le(off,color)
+}
+pub fn get_pixel(c:GopConsole,x:Int,y:Int)->Opt[Int]{
+if x<0 or y<0 or x>=c.width or y>=c.height{
+return none
+}
+c.pixels.u32_le((y*c.stride_px+x)*4)
+}
+/// 5x7 bitmap glyph rows (7 rows, 5 bits each, bit 4 = leftmost pixel).
+pub fn glyph_rows(ch:Int)->List[Int]{
+// Fold lowercase ASCII a..z to uppercase A..Z
+let u=if ch>=97 and ch<=122{ch-32}else{ch}
+if u==32{
+[0,0,0,0,0,0,0]
+}else if u==33{
+[4,4,4,4,4,0,4]
+}else if u==45{
+[0,0,0,31,0,0,0]
+}else if u==46{
+[0,0,0,0,0,12,12]
+}else if u==48{
+[14,17,19,21,25,17,14]
+}else if u==49{
+[4,12,4,4,4,4,14]
+}else if u==50{
+[14,17,1,2,4,8,31]
+}else if u==58{
+[0,12,12,0,12,12,0]
+}else if u==65{
+[14,17,17,31,17,17,17]
+}else if u==66{
+[30,17,17,30,17,17,30]
+}else if u==67{
+[14,17,16,16,16,17,14]
+}else if u==68{
+[28,18,17,17,17,18,28]
+}else if u==69{
+[31,16,16,30,16,16,31]
+}else if u==70{
+[31,16,16,30,16,16,16]
+}else if u==73{
+[14,4,4,4,4,4,14]
+}else if u==75{
+[17,18,20,24,20,18,17]
+}else if u==76{
+[16,16,16,16,16,16,31]
+}else if u==78{
+[17,25,21,19,17,17,17]
+}else if u==79{
+[14,17,17,17,17,17,14]
+}else if u==80{
+[30,17,17,30,16,16,16]
+}else if u==81{
+[14,17,17,17,21,18,13]
+}else if u==82{
+[30,17,17,30,20,18,17]
+}else if u==83{
+[15,16,16,14,1,1,30]
+}else if u==84{
+[31,4,4,4,4,4,4]
+}else if u==87{
+[17,17,17,21,21,27,17]
+}else if u==91{
+[14,8,8,8,8,8,14]
+}else if u==93{
+[14,2,2,2,2,2,14]
+}else{
+// Fallback glyph: solid box
+[31,17,17,17,17,17,31]
+}
+}
+pub fn draw_char(mut c:GopConsole,ch:Int,x0:Int,y0:Int){
+let rows=glyph_rows(ch)
+let fg=c.fg
+let bg=c.bg
+var r=0
+while r<7{
+let bits=rows[r]
+var col=0
+while col<5{
+let on=((bits>>(4-col))&1)!=0
+let _ok=put_pixel(mut c,x0+col,y0+r,if on{fg}else{bg})
+col+=1
+}
+r+=1
+}
+}
+fn scroll_up_one_row(mut c:GopConsole){
+let bg=c.bg
+let w=c.width
+let h=c.height
+var y=0
+while y<h-CELL_H{
+var x=0
+while x<w{
+let px=get_pixel(c,x,y+CELL_H).unwrap_or(bg)
+let _ok=put_pixel(mut c,x,y,px)
+x+=1
+}
+y+=1
+}
+while y<h{
+var x=0
+while x<w{
+let _ok=put_pixel(mut c,x,y,bg)
+x+=1
+}
+y+=1
+}
+}
+fn newline(mut c:GopConsole){
+c.cursor_x=0
+c.cursor_y+=CELL_H
+if c.cursor_y+CELL_H>c.height{
+scroll_up_one_row(mut c)
+c.cursor_y=c.height-CELL_H
+}
+}
+/// Write ASCII text to the GOP framebuffer console with wrapping and vertical scrolling.
+pub fn write_text(mut c:GopConsole,text:Str){
+var i=0
+while i<text.byte_len(){
+let b=text.byte_at(i)
+if b==10{
+newline(mut c)
+}else{
+if c.cursor_x+CELL_W>c.width{
+newline(mut c)
+}
+let cx=c.cursor_x
+let cy=c.cursor_y
+draw_char(mut c,b,cx,cy)
+c.cursor_x+=CELL_W
+}
+i+=1
+}
+}
+/// Classify a log/console line color: red for errors, green for success/ready, cyan for info, default fg otherwise.
+pub fn classify_line_color(line:Str)->Int{
+if line.contains("[ERR]")or line.contains("ERR_")or line.contains("FAIL")or line.contains("error:"){
+return COLOR_ERR
+}
+if line.contains("_OK")or line.contains("_PASS")or line.contains("SHELL_READY"){
+return COLOR_OK
+}
+if line.starts_with("["){
+return COLOR_INFO
+}
+COLOR_FG
+}
+/// Draw one 8x16 bitmap character at `(x0, y0)` with explicit foreground `fg` and background `bg`.
+pub fn draw_char_8x16(mut c:GopConsole,ch:Int,x0:Int,y0:Int,fg:Int,bg:Int){
+var r=0
+while r<CELL8X16_H{
+let bits=font8x16.glyph8x16_row(ch,r)
+var col=0
+while col<CELL8X16_W{
+let shift=(7-col).to[U64]()
+let on=((bits>>shift)&1)!=0
+let _ok=put_pixel(mut c,x0+col,y0+r,if on{fg}else{bg})
+col+=1
+}
+r+=1
+}
+}
+fn scroll_up_rows(mut c:GopConsole,rows:Int){
+let bg=c.bg
+let w=c.width
+let h=c.height
+var y=0
+while y<h-rows{
+var x=0
+while x<w{
+let px=get_pixel(c,x,y+rows).unwrap_or(bg)
+let _ok=put_pixel(mut c,x,y,px)
+x+=1
+}
+y+=1
+}
+while y<h{
+var x=0
+while x<w{
+let _ok=put_pixel(mut c,x,y,bg)
+x+=1
+}
+y+=1
+}
+}
+fn newline_8x16(mut c:GopConsole){
+c.cursor_x=0
+c.cursor_y+=CELL8X16_H
+if c.cursor_y+CELL8X16_H>c.height{
+scroll_up_rows(mut c,CELL8X16_H)
+c.cursor_y=c.height-CELL8X16_H
+}
+}
+/// Write a colored line using the 8x16 embedded bitmap font with wrapping and vertical scrolling.
+pub fn write_line_8x16(mut c:GopConsole,line:Str){
+let col=classify_line_color(line)
+let bg=c.bg
+var i=0
+while i<line.byte_len(){
+let b=line.byte_at(i)
+if b==10{
+newline_8x16(mut c)
+}else{
+if c.cursor_x+CELL8X16_W>c.width{
+newline_8x16(mut c)
+}
+let cx=c.cursor_x
+let cy=c.cursor_y
+draw_char_8x16(mut c,b,cx,cy,col,bg)
+c.cursor_x+=CELL8X16_W
+}
+i+=1
+}
+newline_8x16(mut c)
+}
+/// Compute SHA-256 32-byte digest of the entire framebuffer byte image.
+pub fn frame_sha256(c:GopConsole)->Bytes{
+hash.sha256_bytes(c.pixels.to_bytes())
+}
+/// Compute CRC-32 of the entire framebuffer byte image (compact golden checksum).
+pub fn frame_crc32(c:GopConsole)->Int{
+hash.crc32_bytes(c.pixels.to_bytes())
+}
+test"gop framebuffer pixel oracle, text rendering, scrolling, and golden sha256"{
+var c=new_console(96,24,0x00FFFFFF,0x00102030).unwrap()
+assert new_console(2,2,0,0).is_err()
+assert get_pixel(c,0,0)==some(0x00102030)
+assert not put_pixel(mut c,-1,0,0)
+assert not put_pixel(mut c,96,0,0)
+write_text(mut c,"SIQOD OS 0.1\nBOOT OK!")
+// Verify 'S' top row (bits = 15 = 01111): col 0 is bg, col 1..4 are fg
+assert get_pixel(c,0,0)==some(0x00102030)
+assert get_pixel(c,1,0)==some(0x00FFFFFF)
+assert get_pixel(c,4,0)==some(0x00FFFFFF)
+// Deterministic golden hash check: re-rendering identical text must produce identical SHA-256 & CRC-32
+let digest1=frame_sha256(c)
+let crc1=frame_crc32(c)
+assert digest1.len()==32
+var c2=new_console(96,24,0x00FFFFFF,0x00102030).unwrap()
+write_text(mut c2,"SIQOD OS 0.1\nBOOT OK!")
+assert frame_sha256(c2)==digest1
+assert frame_crc32(c2)==crc1
+// Scroll test: writing extra lines shifts framebuffer cleanly without out-of-bounds
+write_text(mut c,"\nLINE3\nLINE4")
+assert frame_sha256(c)!=digest1
+assert c.cursor_y==24-CELL_H
+}
+prop"gop put_pixel and get_pixel round trip inside bounds"(x_raw:U8,y_raw:U8,col_raw:U32){
+let x=(x_raw&15).to[Int]()
+let y=(y_raw&15).to[Int]()
+let col=(col_raw&0x00FFFFFF).to[Int]()
+var c=new_console(16,16,0x00FFFFFF,0).unwrap()
+assert put_pixel(mut c,x,y,col)
+assert get_pixel(c,x,y)==some(col)
+}
+test"gop 8x16 colored line console renders green ok, red err, and scrolls cleanly"{
+var c=new_console(128,48,COLOR_FG,COLOR_BG).unwrap()
+assert classify_line_color("NET_ARP_ICMP_DHCP_OK")==COLOR_OK
+assert classify_line_color("[ERR] disk missing")==COLOR_ERR
+assert classify_line_color("[1 INFO] boot")==COLOR_INFO
+assert classify_line_color("merhaba")==COLOR_FG
+write_line_8x16(mut c,"A_OK")
+// 'A' row 7 is 0xFF (all 8 pixels lit) in COLOR_OK (green)
+assert get_pixel(c,0,7)==some(COLOR_OK)
+assert get_pixel(c,7,7)==some(COLOR_OK)
+write_line_8x16(mut c,"[ERR]")
+// '[' row 2 is 0x3C (cols 2..5 lit) in COLOR_ERR (red) on second row y=16+2=18
+assert get_pixel(c,2,18)==some(COLOR_ERR)
+assert get_pixel(c,0,18)==some(COLOR_BG)
+// Third line triggers 16-pixel vertical scroll: previous row 1 ('[ERR]') moves to row 0 (y=2)
+write_line_8x16(mut c,"NEXT")
+assert get_pixel(c,2,2)==some(COLOR_ERR)
+}

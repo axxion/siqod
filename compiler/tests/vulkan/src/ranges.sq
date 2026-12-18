@@ -1,0 +1,451 @@
+// Writing a range of a buffer (C53): `d.write_range(buf, offset, bytes)`, its background twin `write_range_async` and `d.copy_buffer(src, dst, src_off, dst_off, n)` on the card, against `gpu.soft`'s `queue.write_buffer` and
+// `encoder.copy_buffer_to_buffer`. The scene is the one the game asked for: the middle 1 MiB of a 64 MiB storage buffer is written, a draw reads 64 places of the buffer (8 just before the range, 48 inside it, 8 just after) and
+// shows them as 64 cells, and the whole buffer is read back and compared window by window (1 MiB each, by CRC) with what it must hold: zeros everywhere but in the middle. The two devices must agree with each other and with the
+// picture worked out on the CPU. Then the refusals (a range outside the buffer, offsets and sizes that are not multiples of 4, a buffer without COPY_DST, a copy inside one buffer that overlaps), the copy, and the background write:
+// chunks, `done` and `take`, two disjoint writes on their way together, an overlapping one refused, a read that meets a write on its way, a buffer destroyed before `take`.
+use std.fs
+use std.hash
+use std.io
+use std.time
+use std.vulkan
+// The vec4 index of the start of the middle megabyte: 32 MiB / 16.
+const MID:Int=2097152
+fn same(a:Bytes,b:Bytes)->Bool{
+ranges.differ0(a,b)==0
+}
+// The number of bytes that differ at all.
+fn differ0(a:Bytes,b:Bytes)->Int{
+if a.len()!=b.len(){
+return a.len()+b.len()+1
+}
+var n=0
+for i in 0..a.len(){
+if a.byte_at(i)!=b.byte_at(i){
+n+=1
+}
+}
+n
+}
+@shader(vertex)
+fn rng_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+let k=v.instance_index
+var idx=2097152-8+k
+if k>=8{
+idx=2097152+(k-8)*1365
+}
+if k>=56{
+idx=2097152+65536+(k-56)
+}
+let vi=v.vertex_index
+let cx=(k%8).to[F32]()
+let cy=(k/8).to[F32]()
+let qx=(vi%2).to[F32]()
+let qy=(vi/2).to[F32]()
+gpu.VertexOut{pos:gpu.v4(-1.0+(cx+qx)*0.25,-1.0+(cy+qy)*0.25,0.5,1.0),v:[b.vec4(0,0,idx)]}
+}
+@shader(fragment)
+fn rng_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+gpu.color(f.v[0])
+}
+fn layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage}]
+}
+fn clear_grey()->gpu.Vec4{
+gpu.v4(0.5,0.5,0.5,1.0)
+}
+// The four floats of the vec4 `j` of the written range: `(r, g, b, 1)`, each a multiple of 1/250.
+fn element(j:Int)->List[F32]{
+[((j*7+1)%251).to[F32]()/250.0,((j*13+5)%251).to[F32]()/250.0,((j*29+9)%251).to[F32]()/250.0,1.0]
+}
+// The megabyte written: 65,536 vec4s.
+fn megabyte()->Bytes{
+var fl:List[F32]=[]
+for j in 0..65536{
+for x in ranges.element(j){
+fl.push(x)
+}
+}
+gpu.f32s(fl)
+}
+fn zeros(n:Int)->Bytes{
+let b:Buf[U8]=Buf.new(n)
+b.to_bytes()
+}
+// The vec4 index cell `k` reads.
+fn probe(k:Int)->Int{
+if k<8{
+MID-8+k
+}else if k<56{
+MID+(k-8)*1365
+}else{
+MID+65536+(k-56)
+}
+}
+// The pixel (8 by 8 cells of 8 by 8 texels, the cell `k` at column `k % 8`, the row `7 - k / 8` from the top) the cell `k` should have: its element, or transparent black outside the range.
+fn expected_pixel(k:Int)->List[Int]{
+let idx=ranges.probe(k)
+if idx<MID or idx>=MID+65536{
+return[0,0,0,0]
+}
+var out:List[Int]=[]
+for x in ranges.element(idx-MID){
+out.push((x*255.0+0.5).floor().to[Int]())
+}
+out
+}
+fn centre(pic:Bytes,k:Int)->List[Int]{
+let x=(k%8)*8+4
+let y=(7-k/8)*8+4
+let o=(y*64+x)*4
+[pic.byte_at(o),pic.byte_at(o+1),pic.byte_at(o+2),pic.byte_at(o+3)]
+}
+fn near(a:List[Int],b:List[Int],tol:Int)->Bool{
+for i in 0..a.len(){
+let d=a[i]-b[i]
+if d>tol or d<-tol{
+return false
+}
+}
+true
+}
+fn differ(a:Bytes,b:Bytes)->Int{
+if a.len()!=b.len(){
+return a.len()+b.len()+1
+}
+var n=0
+for i in 0..a.len(){
+let d=a.byte_at(i)-b.byte_at(i)
+if d>2 or d<-2{
+n+=1
+}
+}
+n
+}
+fn code[T](r:Res[T,gpu.Err])->Str{
+match r{
+ok(_)=>"ok"
+err(e)=>e.code
+}
+}
+fn spv(dir:Str,name:Str)->Bytes!fs{
+fs.read_bytes("{dir}/vulkan_tests.ranges.{name}.spv").unwrap()
+}
+// The CRC of each of the 64 megabytes of the big buffer: what it must be is the CRC of a megabyte of zeros, and of the written one for the 33rd.
+fn want_crcs()->List[Int]{
+let z=hash.crc32_bytes(ranges.zeros(1048576))
+let w=hash.crc32_bytes(ranges.megabyte())
+var out:List[Int]=[]
+for m in 0..64{
+out.push(if m==32{w}else{z})
+}
+out
+}
+// What `gpu.soft` shows: the picture and the CRCs of the megabytes of the buffer after the write (`how` 0: one `write_buffer`; 1: sixteen pieces of 64 KiB, in the order of their offsets reversed).
+fn soft_run(how:Int)->(Bytes,List[Int])!gpu{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let buf=dev.create_buffer(67108864,gpu.STORAGE|gpu.COPY_SRC|gpu.COPY_DST,"big").unwrap()
+let mb=ranges.megabyte()
+if how==0{
+q.write_buffer(buf,33554432,mb).unwrap()
+}else{
+var p=15
+while p>=0{
+q.write_buffer(buf,33554432+p*65536,mb.slice(p*65536,p*65536+65536)).unwrap()
+p-=1
+}
+}
+let lay=ranges.layout()
+let bg=dev.create_bind_group(lay,[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(buf)}]).unwrap()
+let pl=dev.create_render_pipeline(gpu.RenderPipelineDesc{label:"ranges",vertex:rng_vs,fragment:some(rng_fs),buffers:[],varyings:1,topology:gpu.Topology.TriangleStrip,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:none,layouts:[lay],derivs:false,frag_depth:false}).unwrap()
+let t=dev.create_texture(64,64,gpu.Format.Rgba8,gpu.TARGET|gpu.COPY_SRC,"rt").unwrap()
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"ranges",colors:[gpu.ColorAttach.clear(t,ranges.clear_grey())],depth:none})
+p.set_pipeline(pl)
+p.set_bind_group(0,bg)
+p.draw(4,64,0,0)
+e.end_pass(own p)
+q.submit([e.finish().unwrap()]).unwrap()
+var crcs:List[Int]=[]
+for m in 0..64{
+crcs.push(hash.crc32_bytes(q.read_buffer(buf,m*1048576,1048576).unwrap()))
+}
+(q.read_texture(t).unwrap(),crcs)
+}
+// The same on the card: the buffer is zeroed by 64 `write_range` calls of a megabyte of zeros (the bytes of a new device-local buffer are not defined), then written as `how` says (2: a piece of 256 KiB at a time in
+// the order of their offsets, each by `write_range_async` taken at once).
+fn card_run(d:vulkan.Device,dir:Str,how:Int)->Res[(Bytes,List[Int]),gpu.Err]!gpu!fs{
+let buf=d.create_buffer(67108864,gpu.STORAGE|gpu.COPY_SRC|gpu.COPY_DST,false)?
+let z=ranges.zeros(1048576)
+for m in 0..64{
+d.write_range(buf,m*1048576,z)?
+}
+let mb=ranges.megabyte()
+if how==0{
+d.write_range(buf,33554432,mb)?
+}else if how==1{
+var p=15
+while p>=0{
+d.write_range(buf,33554432+p*65536,mb.slice(p*65536,p*65536+65536))?
+p-=1
+}
+}else{
+d.set_transfer_chunk(65536)
+for p in 0..4{
+let pend=d.write_range_async(buf,33554432+p*262144,mb.slice(p*262144,p*262144+262144))?
+pend.take()?
+}
+}
+let lay=ranges.layout()
+let bg=d.create_bind_group(lay,[vulkan.Bound.Buf(buf)])?
+let pl=d.create_pipeline(vulkan.PipelineDesc{vertex:ranges.spv(dir,"rng_vs"),fragment:some(ranges.spv(dir,"rng_fs")),buffers:[],topology:gpu.Topology.TriangleStrip,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:none,layouts:[lay],frag_depth:false})?
+let t=d.create_image(64,64,gpu.Format.Rgba8)?
+let draw=vulkan.Draw{pipeline:pl,vertex:[],index:none,index32:false,count:4,instances:64,first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[bg],scissor:none}
+d.render([vulkan.ColorAtt{target:t,clear:some(ranges.clear_grey())}],none,[draw])?
+let pic=d.read_image(t)?
+let whole=d.read_buffer(buf)?
+var crcs:List[Int]=[]
+for m in 0..64{
+crcs.push(hash.crc32_bytes(whole.slice(m*1048576,m*1048576+1048576)))
+}
+d.destroy_image(t)
+d.destroy_pipeline(pl)
+d.destroy_bind_group(bg)
+d.destroy_buffer(buf)
+ok((pic,crcs))
+}
+// A small buffer of `n` bytes on the card: zeros when it has COPY_DST (`upload` adds that bit, so a buffer without it is made empty).
+fn small(d:vulkan.Device,n:Int,usage:Int)->Res[vulkan.Buffer,gpu.Err]!gpu{
+if(usage&gpu.COPY_DST)!=0{
+d.upload(ranges.zeros(n),usage)
+}else{
+d.create_buffer(n,usage,false)
+}
+}
+fn pattern(n:Int,seed:Int)->Bytes{
+let b:Buf[U8]=Buf.new(n)
+for i in 0..n{
+b[i]=((i*7+3+seed)&255).to[U8]()
+}
+b.to_bytes()
+}
+// The failures (each a line), empty when every check holds.
+pub fn checks(d:vulkan.Device,dir:Str)->List[Str]!gpu!fs!io!time{
+var bad:List[Str]=[]
+let want=ranges.want_crcs()
+let soft0=ranges.soft_run(0)
+let soft1=ranges.soft_run(1)
+for k in 0..64{
+if not ranges.near(ranges.centre(soft0.0,k),ranges.expected_pixel(k),1){
+bad.push("soft: cell {k} is {ranges.centre(soft0.0,k)}, wanted {ranges.expected_pixel(k)}")
+}
+}
+if soft0.1!=want or soft1.1!=want{
+bad.push("soft: the megabytes of the buffer are not zeros but the 33rd")
+}
+if ranges.differ(soft0.0,soft1.0)>0{
+bad.push("soft: a write in pieces draws another picture than the whole write")
+}
+for how in 0..3{
+match ranges.card_run(d,dir,how){
+err(e)=>bad.push("card ({how}): {e.text()}")
+ok(r)=>{
+let n=ranges.differ(r.0,soft0.0)
+if n>0{
+bad.push("card ({how}): {n} bytes of the picture differ from gpu.soft's")
+}
+for k in 0..64{
+if not ranges.near(ranges.centre(r.0,k),ranges.expected_pixel(k),1){
+bad.push("card ({how}): cell {k} is {ranges.centre(r.0,k)}, wanted {ranges.expected_pixel(k)}")
+}
+}
+if r.1!=want{
+var first=-1
+for m in 0..64{
+if first<0 and r.1[m]!=want[m]{
+first=m
+}
+}
+bad.push("card ({how}): the megabyte {first} of the buffer differs from what it must hold (the rest must be unchanged)")
+}
+}
+}
+}
+io.print("ranges: the middle 1 MiB of a 64 MiB buffer written whole, in 16 pieces of 64 KiB and in 4 background pieces of 256 KiB: the card draws the picture gpu.soft draws ({ranges.differ(soft0.0,soft1.0)} bytes differ between the soft ways), 64 of 64 megabytes of the buffer as they must be on both")
+ranges.timing(d,mut bad)
+ranges.refusals(d,mut bad)
+ranges.copies(d,mut bad)
+ranges.background(d,mut bad)
+bad
+}
+// A range outside the buffer, offsets and sizes that are not multiples of 4, a buffer without COPY_DST, a copy inside one buffer that overlaps: errors, and the buffer is not touched.
+fn refusals(d:vulkan.Device,bad:mut List[Str])!gpu{
+let b=ranges.small(d,64,gpu.STORAGE|gpu.COPY_SRC|gpu.COPY_DST).unwrap()
+let nodst=ranges.small(d,64,gpu.STORAGE|gpu.COPY_SRC).unwrap()
+let nosrc=ranges.small(d,64,gpu.STORAGE|gpu.COPY_DST).unwrap()
+let one=ranges.pattern(16,1)
+let cases=[("past the end",ranges.code(d.write_range(b,56,one)),"VK090"),("at the end",ranges.code(d.write_range(b,48,one)),"ok"),("offset not a multiple of 4",ranges.code(d.write_range(b,2,one)),"VK090"),("size not a multiple of 4",ranges.code(d.write_range(b,0,ranges.pattern(6,1))),"VK090"),("negative offset",ranges.code(d.write_range(b,-4,one)),"VK090"),("no COPY_DST",ranges.code(d.write_range(nodst,0,one)),"VK091"),("empty",ranges.code(d.write_range(b,64,ranges.pattern(0,1))),"ok"),("async past the end",ranges.code(d.write_range_async(b,60,one)),"VK090"),("async no COPY_DST",ranges.code(d.write_range_async(nodst,0,one)),"VK091"),("copy past the end of the destination",ranges.code(d.copy_buffer(b,nosrc,0,56,16)),"VK090"),("copy past the end of the source",ranges.code(d.copy_buffer(b,nosrc,56,0,16)),"VK090"),("copy without COPY_SRC",ranges.code(d.copy_buffer(nosrc,b,0,0,16)),"VK091"),("copy without COPY_DST",ranges.code(d.copy_buffer(b,nodst,0,0,16)),"VK091"),("copy overlapping",ranges.code(d.copy_buffer(b,b,0,8,16)),"VK092"),("copy adjacent",ranges.code(d.copy_buffer(b,b,0,16,16)),"ok"),("copy odd size",ranges.code(d.copy_buffer(b,nosrc,0,0,6)),"VK090")]
+for c in cases{
+if c.1!=c.2{
+bad.push("refusal `{c.0}`: {c.1}, wanted {c.2}")
+}
+}
+// The one write that went through (at the end) is there, the refused ones left nothing.
+let back=d.read_buffer(b).unwrap()
+var want=ranges.zeros(64)
+var l:List[Int]=[]
+for i in 0..64{
+l.push(if i>=48{one.byte_at(i-48)}else{0})
+}
+want=Bytes.of(l)
+// (the adjacent copy moved bytes 0..16 to 16..32: zeros onto zeros)
+if not ranges.same(back,want){
+bad.push("refusals: the buffer holds bytes the refused calls should not have written")
+}
+// The same refusals on gpu.soft, by category (an error either way).
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let sb=dev.create_buffer(64,gpu.STORAGE|gpu.COPY_SRC|gpu.COPY_DST,"s").unwrap()
+if q.write_buffer(sb,56,one).is_ok()or q.write_buffer(sb,2,one).is_ok()or q.write_buffer(sb,0,ranges.pattern(6,1)).is_ok(){
+bad.push("soft: write_buffer took a range outside the buffer or a size that is not a multiple of 4")
+}
+var e=dev.encoder()
+e.copy_buffer_to_buffer(sb,0,sb,8,16)
+match e.finish(){
+ok(_)=>bad.push("soft: a copy inside one buffer that overlaps was taken")
+err(_)=>{}
+}
+d.destroy_buffer(b)
+d.destroy_buffer(nodst)
+d.destroy_buffer(nosrc)
+}
+// `copy_buffer`: a range to another buffer, a range of a buffer to another place of itself, a host buffer in and out, and the same copy on gpu.soft.
+fn copies(d:vulkan.Device,bad:mut List[Str])!gpu{
+let a=ranges.small(d,4096,gpu.STORAGE|gpu.COPY_SRC|gpu.COPY_DST).unwrap()
+let b=ranges.small(d,4096,gpu.STORAGE|gpu.COPY_SRC|gpu.COPY_DST).unwrap()
+let pat=ranges.pattern(1000,5)
+d.write_range(a,100,pat).unwrap()
+d.copy_buffer(a,b,100,2000,1000).unwrap()
+d.copy_buffer(b,b,2000,0,512).unwrap()
+let rb=d.read_buffer(b).unwrap()
+var l:List[Int]=[]
+for i in 0..4096{
+if i<512{
+l.push(pat.byte_at(i))
+}else if i>=2000 and i<3000{
+l.push(pat.byte_at(i-2000))
+}else{
+l.push(0)
+}
+}
+if not ranges.same(rb,Bytes.of(l)){
+bad.push("copy_buffer: the destination is not the source range moved (and the copy inside one buffer)")
+}
+// A host buffer as the source and as the destination.
+let h=d.create_buffer(256,gpu.COPY_SRC|gpu.COPY_DST,true).unwrap()
+d.write_range(h,0,ranges.pattern(256,9)).unwrap()
+d.copy_buffer(h,a,64,1024,128).unwrap()
+d.copy_buffer(a,h,100,0,64).unwrap()
+let ra=d.read_buffer(a).unwrap()
+if not ranges.same(ra.slice(1024,1152),ranges.pattern(256,9).slice(64,192)){
+bad.push("copy_buffer: a host buffer as the source")
+}
+d.destroy_buffer(h)
+// The same on gpu.soft.
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let sa=dev.create_buffer(4096,gpu.STORAGE|gpu.COPY_SRC|gpu.COPY_DST,"a").unwrap()
+let sb=dev.create_buffer(4096,gpu.STORAGE|gpu.COPY_SRC|gpu.COPY_DST,"b").unwrap()
+q.write_buffer(sa,100,pat).unwrap()
+var e=dev.encoder()
+e.copy_buffer_to_buffer(sa,100,sb,2000,1000)
+e.copy_buffer_to_buffer(sb,2000,sb,0,512)
+q.submit([e.finish().unwrap()]).unwrap()
+if not ranges.same(q.read_buffer(sb,0,4096).unwrap(),rb){
+bad.push("copy_buffer: the card and gpu.soft disagree")
+}
+d.destroy_buffer(a)
+d.destroy_buffer(b)
+}
+// `write_range_async` in chunks of 4 KiB: two disjoint ranges on their way together, an overlapping one refused (`VK089`), `done` and `take`, a read that meets a write on its way, a buffer destroyed before `take`.
+fn background(d:vulkan.Device,bad:mut List[Str])!gpu{
+d.set_transfer_chunk(4096)
+let b=ranges.small(d,1048576,gpu.STORAGE|gpu.COPY_SRC|gpu.COPY_DST).unwrap()
+let p1=ranges.pattern(262144,1)
+let p2=ranges.pattern(262144,2)
+let pa=d.write_range_async(b,0,p1).unwrap()
+let pb=d.write_range_async(b,524288,p2).unwrap()
+let over=ranges.code(d.write_range_async(b,131072,ranges.pattern(262144,3)))
+if over!="VK089"{
+bad.push("background: a range that overlaps one on its way gave {over}, wanted VK089")
+}
+// Not taken yet: poll `done` a number of frames' worth (each poll moves the transfers on).
+var polls=0
+while not pa.done()and polls<100000{
+polls+=1
+}
+pa.take().unwrap()
+pb.take().unwrap()
+let rb=d.read_buffer(b).unwrap()
+if not(ranges.same(rb.slice(0,262144),p1)and ranges.same(rb.slice(524288,786432),p2)and ranges.same(rb.slice(262144,524288),ranges.zeros(262144))and ranges.same(rb.slice(786432,1048576),ranges.zeros(262144))){
+bad.push("background: the two writes did not land where they belong, or touched what lies between")
+}
+// A read that meets a write on its way finishes it first.
+let p3=ranges.pattern(65536,4)
+let pc=d.write_range_async(b,262144,p3).unwrap()
+let early=d.read_buffer(b).unwrap()
+if not ranges.same(early.slice(262144,327680),p3){
+bad.push("background: a read before `take` did not see the write")
+}
+pc.take().unwrap()
+// A second `take`, a destroyed buffer, a host buffer (written at once).
+let again=ranges.code(pc.take())
+if again!="VK080"{
+bad.push("background: a second take gave {again}, wanted VK080")
+}
+let doomed=ranges.small(d,65536,gpu.STORAGE|gpu.COPY_SRC|gpu.COPY_DST).unwrap()
+let pd=d.write_range_async(doomed,0,ranges.pattern(32768,7)).unwrap()
+d.destroy_buffer(doomed)
+let gone=ranges.code(pd.take())
+if gone!="VK083"{
+bad.push("background: take after destroy_buffer gave {gone}, wanted VK083")
+}
+let h=d.create_buffer(64,gpu.COPY_SRC|gpu.COPY_DST,true).unwrap()
+let ph=d.write_range_async(h,8,ranges.pattern(16,2)).unwrap()
+if not ph.done(){
+bad.push("background: the write to a host buffer should be done at once")
+}
+ph.take().unwrap()
+d.destroy_buffer(h)
+d.destroy_buffer(b)
+d.set_transfer_chunk(2097152)
+}
+// What a range costs on the card: 1 MiB into a device-local buffer of 64 MiB (staging, copy, submit, wait), best of 8, and the same by `write_range_async` to `take`; a copy of 1 MiB inside the buffer.
+fn timing(d:vulkan.Device,bad:mut List[Str])!gpu!io!time{
+let buf=d.create_buffer(67108864,gpu.STORAGE|gpu.COPY_SRC|gpu.COPY_DST,false).unwrap()
+let mb=ranges.megabyte()
+var best_w=1000000000
+var best_a=1000000000
+var best_c=1000000000
+for _i in 0..8{
+let t0=time.now()
+d.write_range(buf,33554432,mb).unwrap()
+let t1=time.now()
+let p=d.write_range_async(buf,16777216,mb).unwrap()
+p.take().unwrap()
+let t2=time.now()
+d.copy_buffer(buf,buf,33554432,50331648,1048576).unwrap()
+let t3=time.now()
+let w=t1.since(t0).nanos()/1000
+let a=t2.since(t1).nanos()/1000
+let c=t3.since(t2).nanos()/1000
+if w<best_w{best_w=w}
+if a<best_a{best_a=a}
+if c<best_c{best_c=c}
+}
+if not ranges.same(d.read_buffer(buf).unwrap().slice(50331648,51380224),mb){
+bad.push("timing: the copy of the megabyte is not the megabyte")
+}
+io.print("ranges: 1 MiB into a 64 MiB buffer, best of 8: write_range {best_w} us, write_range_async to take {best_a} us, copy_buffer {best_c} us")
+d.destroy_buffer(buf)
+}

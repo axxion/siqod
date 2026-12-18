@@ -1,0 +1,517 @@
+// Fuzzing the standard library's readers (7.5): `siq fuzz examples/fuzz/parsers.sq` feeds each block mutated inputs, steered by
+// the code they reach. A reader may refuse its input with an error; it may never trap, hang, or give back what its writer
+// cannot read again. What the fuzzer saves in `testdata/fuzz/NAME/` is what `siq test` replays, so a bug that was found stays fixed.
+use std.base64
+use std.cheader
+use std.compress
+use std.crypto
+use std.fs
+use std.csv
+use std.date
+use std.gltf
+use std.jpeg
+use std.json
+use std.net
+use std.pg
+use std.png
+use std.rational
+use std.regex
+use std.sqlite
+use std.template
+use std.texc
+use std.toml
+use std.tz
+use std.url
+fuzz"json"(text:Str){
+match json.parse(text){
+ok(v)=>{
+// What `print` writes reads back as the same value.
+let printed=json.print(v)
+match json.parse(printed){
+ok(w)=>{assert json.print(w)==printed}
+err(_)=>panic("json.print wrote text json.parse refuses: {printed}")
+}
+}
+err(_)=>{}
+}
+}
+fuzz"csv"(text:Str){
+match csv.parse(text){
+ok(rows)=>{assert rows.len()<=text.byte_len()+1}
+err(_)=>{}
+}
+}
+fuzz"png"(data:Bytes){
+match png.decode(data){
+ok(img)=>{assert img.rgba.len()==img.width*img.height*4}
+err(_)=>{}
+}
+}
+fuzz"jpeg"(data:Bytes){
+match jpeg.decode(data){
+ok(img)=>{assert img.rgba.len()==img.width*img.height*4}
+err(_)=>{}
+}
+// What the headers say is what a decoded image has.
+match jpeg.info(data){
+ok(i)=>{assert i.width>0 and i.height>0}
+err(_)=>{}
+}
+}
+fuzz"cheader"(text:Str){
+// Any text is a header that is read: the declarations come back as text and every note has a line.
+let o=cheader.bindings(text,cheader.options("linux"))
+assert o.text.ends_with("\n")
+for n in o.notes{
+assert n.line>=0
+}
+// The same text with the other data model, and the preprocessor alone.
+let w=cheader.bindings(text,cheader.options("windows"))
+assert w.text.ends_with("\n")
+let _p=cheader.preprocess(text,cheader.options("macos"))
+let _v=cheader.eval(text,"linux")
+let _i=cheader.includes_of(text)
+}
+fuzz"url"(text:Str){
+match url.parse(text){
+ok(u)=>{
+// No host and no request target of a parsed URL holds a control byte or a space (they go into the lines of a protocol).
+for part in[u.host,u.target()]{
+for i in 0..part.byte_len(){
+let b=part.byte_at(i)
+assert b>32 and b!=127
+}
+}
+// The text of a URL is a URL with the same parts.
+match url.parse(u.text()){
+ok(v)=>{assert v.text()==u.text()}
+err(_)=>panic("url.text wrote a URL url.parse refuses: {u.text()}")
+}
+}
+err(_)=>{}
+}
+}
+fuzz"regex"(pattern:Str,text:Str){
+match regex.compile(pattern){
+ok(re)=>{
+let found=re.find(text)
+assert re.matches(text)==found.is_some()
+let n=re.find_all(text).len()
+assert n<=text.byte_len()+1
+}
+err(_)=>{}
+}
+}
+fuzz"tz"(text:Str){
+let _a=tz.parse_offset(text)
+let _b=tz.parse(text)
+}
+fuzz"base64"(text:Str){
+match base64.decode_bytes(text){
+ok(b)=>{
+// Decoding what was encoded gives the bytes back.
+match base64.decode_bytes(base64.encode_bytes(b,false)){
+ok(c)=>{assert c==b}
+err(e)=>panic("base64.encode_bytes wrote text base64.decode_bytes refuses: {e}")
+}
+}
+err(_)=>{}
+}
+}
+fuzz"date"(text:Str){
+match date.parse(text){
+ok(d)=>{assert date.parse(d.iso()).is_ok()}
+err(_)=>{}
+}
+}
+fuzz"template"(text:Str){
+match template.compile(text){
+ok(_)=>{}
+err(_)=>{}
+}
+}
+fuzz"toml"(text:Str){
+match toml.parse(text){
+ok(v)=>{
+// What `write` makes is TOML that reads back and writes the same text.
+match toml.write(v){
+ok(w)=>{
+match toml.parse(w){
+ok(u)=>{assert toml.write(u)==ok(w)}
+err(e)=>panic("toml.write wrote text toml.parse refuses: {e.text()}: {w}")
+}
+}
+err(e)=>panic("toml.write refuses what toml.parse read: {e}")
+}
+}
+err(e)=>{assert e.line>=1 and e.col>=1}
+}
+}
+fuzz"tzif"(data:Bytes){
+match tz.from_tzif("f",data){
+ok(z)=>{
+let _a=z.offset_at(0)
+let _b=z.abbrev_at(-5000000000)
+let _c=z.is_dst_at(5000000000)
+let _d=z.transitions(0,400000000)
+}
+err(_)=>{}
+}
+}
+// A database file, damaged: every table is read whole, every index searched, rows looked up, and nothing may trap or loop.
+fuzz"sqlite"(data:Bytes){
+match sqlite.from_bytes(data){
+ok(db)=>{
+let _s=db.scan("sqlite_schema")
+for t in db.tables{
+let _r=db.scan_with_rowid(t.name)
+let _a=db.lookup(t.name,1)
+let _b=db.lookup(t.name,-4611686018427387904)
+let _k=db.lookup_key(t.name,[sqlite.Value.Int(1),sqlite.Value.Text("k1")])
+let _q=sqlite.query(db,t.name,"rowid",">=",sqlite.Value.Int(3))
+var seen=0
+let _e1=db.scan_each(t.name,|_row|{
+seen+=1
+seen<50
+})
+let _e2=db.scan_each_with_rowid(t.name,|_rid,_row|true)
+}
+for ix in db.indexes{
+let _e=db.index_range(ix.name,[],[])
+let _f=db.index_range(ix.name,[sqlite.Value.Int(3)],[sqlite.Value.Text("s09")])
+let _g=db.index_rows(ix.name,[sqlite.Value.Int(-5)],[sqlite.Value.Int(100)])
+}
+}
+err(_)=>{}
+}
+}
+// A database file, damaged, written to (9.236, 9.237): the pager opens it (a hot journal rolled back), rows go into its tables by `insert_record` and `insert_row` and out and changed by `delete_record`, `update_record`, `delete_row` and `update_row`, in a transaction
+// and out of one; each call gives an Ok or an Err, never a trap or a loop, a refused insert leaves the open transaction as it was, and the reader never traps on the result.
+fuzz"sqlite_write"(data:Bytes){
+with fs=fs.memory(){
+match fs.write_bytes("f.db",data){
+ok(_)=>{}
+err(_)=>return
+}
+let text=sqlite.Value.Text("w".repeat(700))
+let small=sqlite.Value.Text("ab")
+match sqlite.pager_open("f.db",0){
+ok(p0)=>{
+var p=p0
+let _a=p.insert_record(2,none,[sqlite.Value.Null,small,sqlite.Value.Int(7)])
+let _b=p.insert_record(2,some(-3),[sqlite.Value.Null,text,sqlite.Value.Real(1.5)])
+let _c=p.insert_record(1,none,[small,small,small,sqlite.Value.Int(2),small])
+let _d=p.insert_record(3,some(9),[text,text])
+let _d1=p.delete_record(2,3)
+let _d2=p.update_record(2,4,some(11),[sqlite.Value.Null,text,sqlite.Value.Null])
+let _d3=p.delete_record(1,2)
+match p.begin(){
+ok(_)=>{
+let n=p.page_count()
+let r1=p.insert_record(2,some(4),[sqlite.Value.Null,text,sqlite.Value.Null])
+match p.insert_record(2,some(4),[sqlite.Value.Null,small,sqlite.Value.Null]){
+ok(_)=>assert r1.is_ok()
+err(_)=>{
+// a refused insert changed nothing
+assert p.page_count()>=n
+}
+}
+let _e=p.insert_row("t",[sqlite.Value.Int(40),small,sqlite.Value.Null])
+let n2=p.page_count()
+let r2=p.update_record(2,40,none,[sqlite.Value.Null,text,sqlite.Value.Null])
+let r3=p.delete_record(2,4)
+let r4=p.update_record(2,5,some(4),[sqlite.Value.Null,small,sqlite.Value.Null])
+if r2.is_err()or r3.is_err()or r4.is_err(){
+// a refused change changed nothing of the transaction
+assert p.page_count()>=n2 or p.page_count()>=n
+}
+let _e1=p.delete_row("t",40)
+let _e2=p.update_row("t",4,[sqlite.Value.Int(4),text,sqlite.Value.Real(2.5)])
+let _e2a=p.insert_row("t",[sqlite.Value.Null,small,sqlite.Value.Int(3)])
+let _e2b=p.insert_row("u",[small,text])
+let _e2c=p.delete_key("t",[small])
+let _e2d=p.update_key("t",[small],[small,text,small])
+let _e3=p.update_record(3,9,none,[small,text])
+let _e4=p.delete_record(3,9)
+let _f=p.schema()
+let _g=p.commit()
+}
+err(_)=>{}
+}
+let _h=p.close()
+let back=fs.read_bytes("f.db")
+match back{
+ok(b)=>{
+match sqlite.from_bytes(b){
+ok(db)=>{
+for t in db.tables{
+let _r=db.scan_with_rowid(t.name)
+let _l=db.lookup(t.name,4)
+var seen=0
+let _s=db.scan_each(t.name,|_row|{
+seen+=1
+seen<50
+})
+}
+}
+err(_)=>{}
+}
+}
+err(_)=>{}
+}
+}
+err(_)=>{}
+}
+}
+}
+// SQL text, any text: parsed, planned and run on a small database (tables, a view, indexes, a generated column) with a budget of 2,000 steps, with parameters; an Err is fine, a trap or a loop is not.
+// The database (3,072 bytes: `tools/golden_sql.py fuzzdb` of the sqlite tests writes it): tables t and u, a view, two indexes, a generated column.
+fn sql_db()->sqlite.Db{
+let h="53514c69746520666f726d61742033000200010100402020000000060000000600000000000000000000000500000004000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000006002e86290d019b0006008c0001a30124017800fa00cd008c00000000000000000000000000000000000000003f0606151111086f766965777674767443524541544520564945572076742041532053454c4543542069642c20622046524f4d20742057484552452063203e20312b050617130f0143696e646578745f62740643524541544520494e44455820745f62204f4e207428622c20632928040617130f013d696e646578745f61740543524541544520494e44455820745f61204f4e2074286129520207170f0f0181137461626c65757503435245415445205441424c452075286b2054455854205052494d415259204b45592c207620494e54454745522c206720494e5445474552204153202876202a2032292921030617350f0100696e64657873716c6974655f6175746f696e6465785f755f31750400000008000000005b0107170f0f0181257461626c65747402435245415445205441424c45207428696420494e5445474552205052494d415259204b45592c20612c206220544558542c206320494e54454745522c2064205245414c2c206520424c4f42290d0000000601830001ec01d801ce01af01930183000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000e0607001313010800616263616263031a050700010d060710ff7fffffffffffffff7e37e43c8800759c7a7a1d040700071301071040040000000000005a6564f93fb999999999999a000108030700000f00000078120207000f0f01070c357902400400000000000012010700010f09070e05783ff8000000000000410d0000000301ed0001fa01f401ed00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000503030f0163030402030f00620401030f09610a0000000301ef0001fb01f501ef0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005030f01630305030f01620204030f09610a0000000601d50001f001dd01e301fb01f501d50000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000070313016162630605030101ff050c030701400400000000000004040300010305030f01350204030109050a0000000601c90001d301e101c901eb01fa01f20000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000090413010161626303060d040d06017fffffffffffffff0509041301015a6564f90406040f0001780307040f010179020205040f090978"
+var xs:List[Int]=[]
+var i=0
+while i+1<h.byte_len(){
+xs.push(h.byte_slice(i,i+2).parse_radix(16).unwrap_or(0))
+i+=2
+}
+sqlite.from_bytes(Bytes.of(xs)).unwrap()
+}
+fuzz"sql_select"(text:Str){
+let db=sql_db()
+let params=[sqlite.Value.Int(2),sqlite.Value.Text("x"),sqlite.Value.Null]
+let _a=sqlite.sql_budget(db,text,params,2000)
+let _b=sqlite.sql_budget(db,"SELECT * FROM t WHERE "+text,params,2000)
+let _c=sqlite.sql_budget(db,"SELECT "+text+" FROM t ORDER BY 1",params,2000)
+let _d=sqlite.sql_indexes(db,"SELECT * FROM t WHERE "+text)
+}
+// The protocol core of a PostgreSQL client, fed any bytes by a server that is broken or hostile: it may end the connection, never trap.
+fn pg_core()->pg.Core{
+var o=pg.options()
+o.user="u"
+o.password="p"
+pg.core(o,Bytes.of([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18]))
+}
+fn pg_idle()->pg.Core{
+var c=pg_core()
+c.start()
+let _a=c.take()
+c.feed(Bytes.of([82,0,0,0,8,0,0,0,0,90,0,0,0,5,73]))
+c
+}
+fuzz"pg_start"(data:Bytes){
+var c=pg_core()
+c.start()
+let _a=c.take()
+c.feed(data)
+let _b=c.take()
+match c.finish(){
+some(_)=>{}
+none=>{assert not c.is_dead()}
+}
+}
+fuzz"pg_simple"(data:Bytes){
+var c=pg_idle()
+let _q=c.query("select 1; select 2")
+let _a=c.take()
+c.feed(data)
+let _b=c.take()
+match c.finish(){
+some(ok(sets))=>{
+for r in sets{
+assert r.affected>=0
+for row in r.rows{
+assert row.len()==r.cols.len()
+}
+}
+}
+some(err(_))=>{}
+none=>{assert not c.is_dead()}
+}
+}
+fuzz"pg_ext"(data:Bytes){
+var c=pg_idle()
+let _q=c.exec("select $1::int4, $2::text",[pg.Value.Int(1),pg.Value.Text("x")])
+let _a=c.take()
+// ParseComplete, ParameterDescription (int4, text), RowDescription (two columns), then what the fuzzer makes.
+c.feed(Bytes.of([49,0,0,0,4,116,0,0,0,14,0,2,0,0,0,23,0,0,0,25,84,0,0,0,46,0,2,97,0,0,0,0,0,0,0,0,0,0,23,0,4,255,255,255,255,0,0,98,0,0,0,0,0,0,0,0,0,0,25,255,255,255,255,255,255,0,0]))
+let _b=c.take()
+c.feed(data)
+let _c=c.take()
+match c.finish(){
+some(_)=>{}
+none=>{assert not c.is_dead()}
+}
+}
+fn main(){
+print("fuzz blocks: siq fuzz examples/fuzz/parsers.sq")
+}
+// A stored password hash that someone else wrote (a database, a request): `password_check` and `password_needs_rehash` read the text, never trap, and with these limits a
+// hash that parses costs a few KiB and a few milliseconds. A hash that verifies never asks to be made again with its own settings.
+fn tiny_limits()->crypto.PasswordLimits{
+crypto.PasswordLimits{max_memory_kib:64,max_passes:2,max_lanes:2,max_iterations:50}
+}
+fuzz"password_phc"(text:Str){
+let _a=crypto.password_check("password",text,tiny_limits())
+let _b=crypto.password_needs_rehash(text,crypto.password_defaults())
+}
+// What `password_hash_with_salt` writes is read back by `password_verify` for any password and salt, and not for another password.
+fuzz"password_roundtrip"(pw:Str,salt:Bytes){
+if salt.len()>=8 and salt.len()<=64{
+for params in[crypto.PasswordParams.Argon2id{memory_kib:16,passes:1,lanes:2},crypto.PasswordParams.Scrypt{log_n:2,r:1,p:1},crypto.PasswordParams.Pbkdf2{hash:crypto.Hash.Sha256,iterations:2}]{
+let h=crypto.password_hash_with_salt(pw,params,salt)
+assert crypto.password_check(pw,h,tiny_limits())==ok(true)
+assert crypto.password_check(pw+"x",h,tiny_limits())==ok(false)
+assert not crypto.password_needs_rehash(h,params)
+}
+}
+}
+// A fraction in text: anything `rational.parse` accepts is a fraction in lowest terms that is written and read back, rounds to the whole
+// numbers on either side of it, and converts to a `Float` without a trap; the rest is `none`.
+fuzz"rational_parse"(text:Str){
+match rational.parse(text){
+some(x)=>{
+assert rational.parse(x.show())==some(x)
+assert x.den().sign()==1
+assert rational.from_big(x.floor())<=x
+assert rational.from_big(x.ceil())>=x
+let _f=x.to_float()
+}
+none=>{}
+}
+}
+// Any 64 bits are a `Float`: a finite one is a fraction that converts back to the same bits (the zeros to 0.0), the others are `none`.
+fuzz"rational_float"(bits:Int){
+let x=Float.from_bits(bits)
+match rational.from_float(x){
+some(f)=>{
+assert f.to_float().bits()==x.bits()or f.is_zero()
+assert rational.parse(f.show())==some(f)
+}
+none=>{
+assert x!=x or x>1.7976931348623157e308 or x<-1.7976931348623157e308
+}
+}
+}
+// A glTF file: any bytes are a model or an error, and a model has the sizes it says (seeds: a triangle, a skinned arm, materials with images).
+fuzz"gltf"(data:Bytes){
+match gltf.parse(data){
+ok(d)=>{
+assert d.order.len()==d.nodes.len()
+for m in d.meshes{
+for p in m.prims{
+assert p.positions.len()==p.count*3
+assert p.indices.len()%3==0
+for k in 0..p.indices.len(){
+assert p.indices[k].to[Int]()<p.count
+}
+}
+}
+for s in 0..d.skins.len(){
+match gltf.rig(d,s){
+ok(r)=>{
+assert r.skeleton.len()==d.skins[s].joints.len()
+let _c=gltf.clips(d,r,false)
+}
+err(_e)=>{}
+}
+}
+}
+err(e)=>assert e.text().len()>0
+}
+}
+// Block-compressed texture data (C43): any bytes are blocks of any size, the decoders give exactly the texels of the size asked for and never trap (seeds: BC7 blocks of every mode, the reserved one,
+// BC1 and BC5 blocks, a size that is not a multiple of 4). The first two bytes make the size, 1 to 16 by 1 to 16.
+fuzz"texc"(data:Bytes){
+if data.len()<2{
+return
+}
+let w=data[0]%16+1
+let h=data[1]%16+1
+let rest=data[2..data.len()]
+assert texc.decode_bc7(rest,w,h).len()==w*h*4
+assert texc.decode_bc1(rest,w,h).len()==w*h*4
+assert texc.decode_bc5(rest,w,h).len()==w*h*2
+if rest.len()>=16{
+assert texc.decode_bc7_block(rest,0).len()==64
+assert texc.decode_bc5_block(rest,0).len()==32
+}
+if rest.len()>=8{
+assert texc.decode_bc1_block(rest,0).len()==64
+}
+}
+// DEFLATE, gzip and zlib: whatever the bytes, a reader never writes past the limit it was given, and the limit is exact (the length of
+// the answer is enough, one less is `TooBig`).
+fuzz"compress"(data:Bytes){
+for cap in[0,300]{
+match compress.inflate_max(data,cap){
+ok(b)=>{assert b.len()<=cap}
+err(_)=>{}
+}
+match compress.gunzip_max(data,cap){
+ok(b)=>{assert b.len()<=cap}
+err(_)=>{}
+}
+match compress.unzlib_max(data,cap){
+ok(b)=>{assert b.len()<=cap}
+err(_)=>{}
+}
+}
+match compress.inflate_max(data,65536){
+ok(b)=>{
+assert compress.inflate_max(data,b.len())==ok(b)
+if b.len()>0{
+assert compress.inflate_max(data,b.len()-1)==err(compress.Err.TooBig)
+}
+}
+err(_)=>{}
+}
+}
+// A DNS reply to a query for `example.com` (the first byte says A or AAAA, the rest is the reply): an answer holds the addresses of the
+// asked name and nothing more, and the reply of the same bytes to a query for another name is never an answer.
+fuzz"dns"(data:Bytes){
+if data.len()<1{
+return
+}
+let kind=if data[0]%2==0{1}else{28}
+let reply=data[1..data.len()]
+let name=[7,101,120,97,109,112,108,101,3,99,111,109,0]
+let query=Bytes.of([18,52,1,0,0,1,0,0,0,0,0,0]+name+[0,kind,0,1])
+match net.dns_reply_addresses(query,reply){
+some(ips)=>{
+assert ips.len()<=reply.len()/10
+for ip in ips{
+assert net.is_ip(ip)
+}
+// the same reply is no answer to a query for another name, another type or another identifier
+let other=Bytes.of([18,52,1,0,0,1,0,0,0,0,0,0,7,101,120,97,109,112,108,102,3,99,111,109,0,0,kind,0,1])
+assert net.dns_reply_addresses(other,reply).is_none()
+let wrong_id=Bytes.of([18,53,1,0,0,1,0,0,0,0,0,0]+name+[0,kind,0,1])
+assert net.dns_reply_addresses(wrong_id,reply).is_none()
+}
+none=>{}
+}
+}
+// The name of a request below a directory: whatever the text, a name that is accepted is the root and segments of plain names, and
+// never has a byte, a segment or a device that the rules refuse; the same name asked again is the same answer.
+fuzz"fs_join_within"(rel:Str){
+match fs.join_within("/srv/data",rel){
+ok(path)=>{
+assert path=="/srv/data"or path.starts_with("/srv/data/")
+let tail=if path.byte_len()>9{path.byte_slice(10,path.byte_len())}else{""}
+for i in 0..tail.byte_len(){
+let b=tail.byte_at(i)
+assert b>=32 and b!=127 and b!=92 and b!=58 and b!=60 and b!=62 and b!=34 and b!=124 and b!=63 and b!=42
+}
+if tail!=""{
+for seg in tail.split("/"){
+assert seg!=""and seg!="."and seg!=".."and not seg.ends_with(".")and not seg.ends_with(" ")
+assert seg.byte_len()<=255
+}
+}
+assert fs.join_within("/srv/data",rel)==ok(path)
+// a name is accepted in a directory of any root alike
+assert fs.join_within("/",rel).is_ok()
+}
+err(e)=>{assert e.text().len()>0}
+}
+}

@@ -1,0 +1,232 @@
+// `siq test src/gltf_tests.sq`: loading from files (in a memory file system), a model written and read back (properties), and the parser under random damage: a valid model with
+// bytes changed in its binary part, with digits changed in its JSON (offsets, counts, strides, indices), and raw bytes (`siq fuzz src/gltf_tests.sq`).
+use std.gltf
+use std.fs
+use std.anim
+use std.json
+use pkg.fixtures
+use pkg.writer
+fn must(data:Bytes)->gltf.Doc{
+match gltf.parse(data){
+ok(d)=>d
+err(e)=>panic(e.text())
+}
+}
+test"load reads the model and the files beside it"{
+let m=fixtures.external()
+with fs=fs.memory(){
+let _a=fs.write_bytes("models/car.gltf",m.0)
+for f in m.1{
+let _b=fs.write_bytes("models/{f.0}",f.1)
+}
+let d=gltf.load("models/car.gltf").unwrap()
+assert d.meshes[0].prims[0].count==3
+assert d.images[0].decoded
+assert d.images[0].width==2
+// a file the model names that is not there
+let _c=fs.remove("models/sub/model.bin")
+match gltf.load("models/car.gltf"){
+ok(_d)=>assert false
+err(e)=>assert e==gltf.Err.Missing("sub/model.bin")
+}
+match gltf.load("models/nothing.gltf"){
+ok(_d)=>assert false
+err(e)=>assert e.text().contains("cannot read")
+}
+}
+}
+test"load never leaves the directory of the model"{
+with fs=fs.memory(){
+let _a=fs.write_bytes("secret.bin",Bytes.of([0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]))
+for uri in ["../secret.bin","%2e%2e/secret.bin","/secret.bin","sub/../../secret.bin","a\\..\\..\\secret.bin"]{
+let _b=fs.write_bytes("models/m.gltf",fixtures.with_uri(uri))
+match gltf.load("models/m.gltf"){
+ok(_d)=>assert false,"read {uri}"
+err(e)=>assert e.text().contains("directory")or e.text().contains("plain relative")or e.text().contains("absolute"),"{uri}: {e.text()}"
+}
+}
+}
+}
+test"a glb is read from a file"{
+with fs=fs.memory(){
+let _a=fs.write_bytes("a.glb",fixtures.arm())
+let d=gltf.load("a.glb").unwrap()
+assert d.skins.len()==1 and d.animations.len()==2
+}
+}
+// A model written from numbers and read back is the same model: positions, indices, and the node and the animation that use them.
+prop"what the writer writes the reader reads back"(xs:List[Int]){
+var vals:List[Float]=[]
+for x in xs{
+vals.push((x%2000).to[Float]()/8.0)
+}
+let n=vals.len()/9
+if n>=1 and n<=40{
+var coords:List[Float]=[]
+for k in 0..n*9{
+coords.push(vals[k])
+}
+var ixs:List[Int]=[]
+for k in 0..n*3{
+ixs.push((k*7+(xs[0]%1000).abs())%(n*3))
+}
+var b=writer.Bin.new()
+let p=b.f32s(coords,"VEC3")
+let ix=b.uints(ixs,4,"SCALAR")
+let doc=writer.document(b,none,[("meshes",writer.a([writer.o([("primitives",writer.a([writer.o([("attributes",writer.o([("POSITION",writer.i(p))])),("indices",writer.i(ix))])]))])])),("nodes",writer.a([writer.o([("mesh",writer.i(0)),("translation",writer.floats([1.0,2.0,3.0]))])]))])
+let d=must(writer.glb(doc,b.bytes))
+let pr=d.meshes[0].prims[0]
+assert pr.count==n*3
+for k in 0..n*9{
+assert pr.positions[k].to[Float]()==coords[k].to[F32]().to[Float]()
+}
+assert pr.indices.len()==n*3
+for k in 0..n*3{
+assert pr.indices[k].to[Int]()==ixs[k]
+}
+assert d.world[0][12]==1.0 and d.world[0][13]==2.0 and d.world[0][14]==3.0
+// and as a .gltf with a data URI
+let t=must(writer.text(writer.document(b,some(writer.data_uri(b.bytes)),[("meshes",writer.a([writer.o([("primitives",writer.a([writer.o([("attributes",writer.o([("POSITION",writer.i(p))])),("indices",writer.i(ix))])]))])]))])))
+assert t.meshes[0].prims[0].positions==pr.positions
+}
+}
+// An animation written with n keys: the clip holds the keys, whatever the interpolation.
+prop"a written animation is the clip that is read"(xs:List[Int]){
+let n=xs.len()
+if n>=2 and n<=30{
+var times:List[Float]=[]
+var vals:List[Float]=[]
+var t=0.0
+for k in 0..n{
+t=t+0.25+(xs[k]%4).abs().to[Float]()*0.125
+times.push(t)
+vals.push((xs[k]%100).to[Float]())
+vals.push(0.0)
+vals.push((xs[(k+1)%n]%100).to[Float]())
+}
+var b=writer.Bin.new()
+let ti=b.f32s(times,"SCALAR")
+let vi=b.f32s(vals,"VEC3")
+let doc=writer.document(b,none,[("nodes",writer.a([writer.o([("name",writer.s("a"))]),writer.o([("name",writer.s("b"))])])),("skins",writer.a([writer.o([("joints",writer.ints([0,1]))])])),("animations",writer.a([writer.o([("samplers",writer.a([writer.o([("input",writer.i(ti)),("output",writer.i(vi))])])),("channels",writer.a([writer.o([("sampler",writer.i(0)),("target",writer.o([("node",writer.i(1)),("path",writer.s("translation"))]))])]))])]))])
+let d=must(writer.glb(doc,b.bytes))
+assert d.animations[0].channels[0].times.len()==n
+assert d.animations[0].length==times[n-1].to[F32]().to[Float]()
+let r=gltf.rig(d,0).unwrap()
+let c=gltf.clips(d,r,false)[0]
+assert c.tracks[0].times.len()==n
+for k in 0..n{
+assert c.tracks[0].pos[k].x==vals[k*3].to[F32]().to[Float]()
+}
+}
+}
+// Whatever came out of a parse is walked: every output the conversions give has the sizes it should.
+fn walk(d:gltf.Doc){
+for m in d.meshes{
+for p in m.prims{
+assert p.positions.len()==p.count*3
+assert p.normals.len()==0 or p.normals.len()==p.count*3
+assert p.uvs.len()==0 or p.uvs.len()==p.count*2
+assert p.indices.len()%3==0
+for k in 0..p.indices.len(){
+assert p.indices[k].to[Int]()<p.count
+}
+}
+}
+for i in 0..d.nodes.len(){
+assert d.world[i].len()==16
+}
+assert d.order.len()==d.nodes.len()
+for s in 0..d.skins.len(){
+match gltf.rig(d,s){
+ok(r)=>{
+assert r.skeleton.len()==d.skins[s].joints.len()
+let cs=gltf.clips(d,r,true)
+assert cs.len()==d.animations.len()
+for c in cs{
+for t in c.tracks{
+assert t.times.len()>0
+let pose=c.sample_at(r.skeleton,t.times[0])
+assert pose.len()==r.skeleton.len()
+}
+}
+for n in 0..d.nodes.len(){
+if d.nodes[n].skin==s{
+match gltf.binding(d,n,r){
+ok(b)=>{
+assert b.w.len()==b.n*4
+match gltf.surf_mesh(d,n,0.1){
+ok(m)=>{
+assert m.n==b.n
+let mats=anim.skin_mats(r.skeleton,anim.fk(r.skeleton,r.skeleton.pose()))
+let moved=anim.skin_mesh(m,b,mats)
+assert moved.n==m.n
+}
+err(_e)=>{}
+}
+}
+err(_e)=>{}
+}
+}
+}
+}
+err(_e)=>{}
+}
+}
+for n in 0..d.nodes.len(){
+if d.nodes[n].mesh>=0 and d.nodes[n].skin<0{
+match gltf.surf_mesh(d,n,0.1){
+ok(m)=>{
+assert m.data.len()==m.n*20
+}
+err(_e)=>{}
+}
+}
+}
+}
+fn glb_of_arm(bin:List[Int])->Bytes{
+let d=fixtures.arm_doc(none)
+writer.glb(d.0,bin)
+}
+// A valid model whose binary part has some bytes changed: three bytes an edit (where, what).
+fuzz"a valid glTF with a damaged binary part"(edits:Bytes){
+let base=fixtures.arm_doc(none).1
+var bin=base
+var k=0
+while k+2<edits.len(){
+let at=(edits.byte_at(k)*256+edits.byte_at(k+1))%bin.len()
+bin.set(at,edits.byte_at(k+2))
+k+=3
+}
+match gltf.parse(glb_of_arm(bin)){
+ok(d)=>walk(d)
+err(_e)=>{}
+}
+}
+// A valid model whose JSON has digits changed: where the number is (the digits are numbered in the order they come), and what digit it becomes. These are offsets, counts,
+// strides, indices, joints and node references.
+fuzz"a valid glTF with digits of its JSON changed"(edits:Bytes){
+let d=fixtures.arm_doc(none)
+let text=json.print(d.0).to_bytes().to_list()
+var digits:List[Int]=[]
+for i in 0..text.len(){
+if text[i]>=48 and text[i]<=57{
+digits.push(i)
+}
+}
+var t=text
+var k=0
+while k+1<edits.len(){
+t.set(digits[(edits.byte_at(k)*256+edits.byte_at(k+1))%digits.len()],48+edits.byte_at(k)%10)
+k+=2
+}
+match gltf.parse(writer.glb_raw(t,d.1)){
+ok(m)=>walk(m)
+err(_e)=>{}
+}
+}
+fuzz"any bytes are a glTF file or an error"(data:Bytes){
+match gltf.parse(data){
+ok(d)=>walk(d)
+err(e)=>assert e.text().len()>0
+}
+}

@@ -1,0 +1,967 @@
+// The animation runtime of code-made art (5.11j, A10 of `docs/art-design.md`): a skeleton of bones with parents, poses (a position and a
+// rotation for every bone), clips of keys with step, linear and smooth interpolation, forward kinematics, blending of poses (a mix, a layer
+// under a mask of bones, an additive layer), root motion, a small state machine with cross fades, two-bone and FABRIK inverse kinematics, a
+// pattern search that lands a tool on a target, and the skinning of baked surfels and meshes (`std.surf`) by bone matrices, so that
+// `std.art` can bake each frame of a clip into a sprite sheet.
+// Only `+ - * /`, `sqrt`, comparisons, integers and `std.math` (`sin`, `cos`): the same bits on every target and for any number of threads. A
+// transform is a unit quaternion and a position (`Xf`, no scale); the products are written out in a fixed order and a rotation is
+// normalized where the text says so, so the Python mirror `compiler/tests/art/tools/golden_anim.py` repeats them to the bit. Every
+// search runs a fixed number of rounds. Y is up; a bone points along the offsets of its children.
+/// How the segment that starts at a key is passed through: held until the next key, a straight line, or smoothstep.
+pub const STEP:Int=0
+pub const LINEAR:Int=1
+pub const SMOOTH:Int=2
+const EPS:Float=1.0e-12
+// ---- vectors and quaternions (written out, so that the order of every operation is known)
+fn v3(x:Float,y:Float,z:Float)->vec.Vec3{
+vec.Vec3{x:x,y:y,z:z}
+}
+fn qd(x:Float,y:Float,z:Float,w:Float)->vec.Quat{
+vec.Quat{x:x,y:y,z:z,w:w}
+}
+fn vadd(a:vec.Vec3,b:vec.Vec3)->vec.Vec3{
+anim.v3(a.x+b.x,a.y+b.y,a.z+b.z)
+}
+fn vsub(a:vec.Vec3,b:vec.Vec3)->vec.Vec3{
+anim.v3(a.x-b.x,a.y-b.y,a.z-b.z)
+}
+fn vmul(a:vec.Vec3,s:Float)->vec.Vec3{
+anim.v3(a.x*s,a.y*s,a.z*s)
+}
+fn vdot(a:vec.Vec3,b:vec.Vec3)->Float{
+a.x*b.x+a.y*b.y+a.z*b.z
+}
+fn vcross(a:vec.Vec3,b:vec.Vec3)->vec.Vec3{
+anim.v3(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x)
+}
+fn vlen(a:vec.Vec3)->Float{
+math.sqrt(a.x*a.x+a.y*a.y+a.z*a.z)
+}
+// The unit vector, or the zero vector for one shorter than 1e-12.
+fn vunit(a:vec.Vec3)->vec.Vec3{
+let l=anim.vlen(a)
+if l>anim.EPS{
+anim.v3(a.x/l,a.y/l,a.z/l)
+}else{
+anim.v3(0.0,0.0,0.0)
+}
+}
+fn vlerp(a:vec.Vec3,b:vec.Vec3,u:Float)->vec.Vec3{
+let s=1.0-u
+anim.v3(a.x*s+b.x*u,a.y*s+b.y*u,a.z*s+b.z*u)
+}
+fn fmin(a:Float,b:Float)->Float{
+if a<b{a}else{b}
+}
+fn fmax(a:Float,b:Float)->Float{
+if a>b{a}else{b}
+}
+fn fclamp(x:Float,lo:Float,hi:Float)->Float{
+if x<lo{lo}else if x>hi{hi}else{x}
+}
+/// No rotation.
+pub fn qid()->vec.Quat{
+anim.qd(0.0,0.0,0.0,1.0)
+}
+/// The rotation by `a` radians about the x axis (and `rot_y`, `rot_z`).
+pub fn rot_x(a:Float)->vec.Quat{
+let h=a*0.5
+anim.qd(math.sin(h),0.0,0.0,math.cos(h))
+}
+pub fn rot_y(a:Float)->vec.Quat{
+let h=a*0.5
+anim.qd(0.0,math.sin(h),0.0,math.cos(h))
+}
+pub fn rot_z(a:Float)->vec.Quat{
+let h=a*0.5
+anim.qd(0.0,0.0,math.sin(h),math.cos(h))
+}
+/// The product `a * b` (apply `b`, then `a`).
+pub fn qmul(a:vec.Quat,b:vec.Quat)->vec.Quat{
+anim.qd(a.w*b.x+a.x*b.w+a.y*b.z-a.z*b.y,a.w*b.y-a.x*b.z+a.y*b.w+a.z*b.x,a.w*b.z+a.x*b.y-a.y*b.x+a.z*b.w,a.w*b.w-a.x*b.x-a.y*b.y-a.z*b.z)
+}
+/// The rotation by `x` about x, then by `y` about y, then by `z` about z (all about the fixed axes).
+pub fn euler(x:Float,y:Float,z:Float)->vec.Quat{
+anim.qmul(anim.qmul(anim.rot_z(z),anim.rot_y(y)),anim.rot_x(x))
+}
+/// The rotation by `angle` about the axis `(x, y, z)` (made a unit vector first).
+pub fn axis_angle(x:Float,y:Float,z:Float,angle:Float)->vec.Quat{
+let u=anim.vunit(anim.v3(x,y,z))
+let h=angle*0.5
+let s=math.sin(h)
+anim.qd(u.x*s,u.y*s,u.z*s,math.cos(h))
+}
+fn conj(q:vec.Quat)->vec.Quat{
+anim.qd(-q.x,-q.y,-q.z,q.w)
+}
+// The unit quaternion of the same rotation (the identity for one shorter than 1e-12).
+fn qnorm(q:vec.Quat)->vec.Quat{
+let l=math.sqrt(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w)
+if l>anim.EPS{
+anim.qd(q.x/l,q.y/l,q.z/l,q.w/l)
+}else{
+anim.qid()
+}
+}
+// `q` turns `v`: `v + w t + q x t` with `t = 2 q x v`.
+fn qrot(q:vec.Quat,v:vec.Vec3)->vec.Vec3{
+let tx=2.0*(q.y*v.z-q.z*v.y)
+let ty=2.0*(q.z*v.x-q.x*v.z)
+let tz=2.0*(q.x*v.y-q.y*v.x)
+anim.v3(v.x+q.w*tx+(q.y*tz-q.z*ty),v.y+q.w*ty+(q.z*tx-q.x*tz),v.z+q.w*tz+(q.x*ty-q.y*tx))
+}
+// The normalized blend of two rotations along the shorter way.
+fn nlerp(a:vec.Quat,b:vec.Quat,u:Float)->vec.Quat{
+let d=a.x*b.x+a.y*b.y+a.z*b.z+a.w*b.w
+let s=if d<0.0{-1.0}else{1.0}
+let k=1.0-u
+anim.qnorm(anim.qd(a.x*k+s*b.x*u,a.y*k+s*b.y*u,a.z*k+s*b.z*u,a.w*k+s*b.w*u))
+}
+// The shortest rotation that turns the unit vector `a` into the unit vector `b`.
+fn from_to(a:vec.Vec3,b:vec.Vec3)->vec.Quat{
+let d=anim.vdot(a,b)
+if d<-0.999999{
+let rf=if a.x<0.9 and a.x>-0.9{anim.v3(1.0,0.0,0.0)}else{anim.v3(0.0,1.0,0.0)}
+let ax=anim.vunit(anim.vcross(a,rf))
+return anim.qd(ax.x,ax.y,ax.z,0.0)
+}
+let c=anim.vcross(a,b)
+anim.qnorm(anim.qd(c.x,c.y,c.z,1.0+d))
+}
+// ---- transforms
+/// A rigid transform: a unit quaternion `rot` and then a translation `pos`.
+pub struct Xf{
+pub pos:vec.Vec3
+pub rot:vec.Quat
+}
+impl anim.Xf{
+pub fn identity()->anim.Xf{
+anim.Xf{pos:anim.v3(0.0,0.0,0.0),rot:anim.qid()}
+}
+/// `self` applied after `o`: a point goes through `o`, then through `self`.
+pub fn mul(self,o:anim.Xf)->anim.Xf{
+anim.Xf{pos:anim.vadd(self.pos,anim.qrot(self.rot,o.pos)),rot:anim.qmul(self.rot,o.rot)}
+}
+/// The point `p` turned and moved.
+pub fn apply(self,p:vec.Vec3)->vec.Vec3{
+anim.vadd(self.pos,anim.qrot(self.rot,p))
+}
+/// The direction `d` turned (not moved).
+pub fn turn(self,d:vec.Vec3)->vec.Vec3{
+anim.qrot(self.rot,d)
+}
+pub fn inverse(self)->anim.Xf{
+let c=anim.conj(self.rot)
+let p=anim.qrot(c,self.pos)
+anim.Xf{pos:anim.v3(-p.x,-p.y,-p.z),rot:c}
+}
+/// The 3 by 4 matrix, 12 numbers by rows (the last column is the position).
+pub fn to_list(self)->List[Float]{
+let r=self.rot
+let p=self.pos
+let xx=r.x*r.x
+let yy=r.y*r.y
+let zz=r.z*r.z
+let xy=r.x*r.y
+let xz=r.x*r.z
+let yz=r.y*r.z
+let wx=r.w*r.x
+let wy=r.w*r.y
+let wz=r.w*r.z
+[1.0-2.0*(yy+zz),2.0*(xy-wz),2.0*(xz+wy),p.x,2.0*(xy+wz),1.0-2.0*(xx+zz),2.0*(yz-wx),p.y,2.0*(xz-wy),2.0*(yz+wx),1.0-2.0*(xx+yy),p.z]
+}
+}
+// ---- the skeleton
+/// A bone: its parent (-1 for a root), and its offset and rotation in the parent's frame in the rest pose.
+pub struct Bone{
+pub name:Str
+pub parent:Int
+pub pos:vec.Vec3
+pub rot:vec.Quat
+}
+/// Bones in an order where every parent comes before its children, with the rest pose in the world (`rest`) and its inverse (`inv`).
+pub struct Skeleton{
+pub bones:List[anim.Bone]
+pub rest:List[anim.Xf]
+pub inv:List[anim.Xf]
+}
+impl anim.Skeleton{
+/// No bones yet.
+pub fn new()->anim.Skeleton{
+anim.Skeleton{bones:[],rest:[],inv:[]}
+}
+/// The skeleton and one more bone `name` under bone `parent` (-1 for none), at `(x, y, z)` from its parent in the rest pose.
+pub fn bone(self,name:Str,parent:Int,x:Float,y:Float,z:Float)->anim.Skeleton{
+self.bone_rot(name,parent,x,y,z,anim.qid())
+}
+/// The same with a rest rotation (a unit quaternion).
+pub fn bone_rot(self,name:Str,parent:Int,x:Float,y:Float,z:Float,rot:vec.Quat)->anim.Skeleton
+requires parent>=-1 and parent<self.bones.len()
+{
+let local=anim.Xf{pos:anim.v3(x,y,z),rot:rot}
+let world=if parent<0{local}else{self.rest[parent].mul(local)}
+var bs=self.bones
+bs.push(anim.Bone{name:name,parent:parent,pos:local.pos,rot:local.rot})
+var rs=self.rest
+rs.push(world)
+var ivs=self.inv
+ivs.push(world.inverse())
+anim.Skeleton{bones:bs,rest:rs,inv:ivs}
+}
+pub fn len(self)->Int{
+self.bones.len()
+}
+/// The index of the bone called `name`, or -1.
+pub fn find(self,name:Str)->Int{
+for i in 0..self.bones.len(){
+if self.bones[i].name==name{
+return i
+}
+}
+-1
+}
+/// The rest pose.
+pub fn pose(self)->anim.Pose{
+var ps:List[vec.Vec3]=[]
+var rs:List[vec.Quat]=[]
+for b in self.bones{
+ps.push(b.pos)
+rs.push(b.rot)
+}
+anim.Pose{pos:ps,rot:rs}
+}
+/// 1.0 for `bone` and the bones under it, 0.0 for the rest: a mask for `layer`.
+pub fn mask(self,bone:Int)->List[Float]{
+var m:List[Float]=[]
+for i in 0..self.bones.len(){
+let p=self.bones[i].parent
+if i==bone or(p>=0 and m[p]>0.0){
+m.push(1.0)
+}else{
+m.push(0.0)
+}
+}
+m
+}
+}
+// ---- poses and forward kinematics
+/// A pose: the position and rotation of every bone in its parent's frame.
+pub struct Pose{
+pub pos:List[vec.Vec3]
+pub rot:List[vec.Quat]
+}
+impl anim.Pose{
+pub fn len(self)->Int{
+self.pos.len()
+}
+/// The pose with bone `i` rotated to `q` (in its parent's frame).
+pub fn with_rot(self,i:Int,q:vec.Quat)->anim.Pose{
+var r=self.rot
+r.set(i,q)
+anim.Pose{pos:self.pos,rot:r}
+}
+/// The pose with bone `i` at `(x, y, z)` from its parent.
+pub fn with_pos(self,i:Int,x:Float,y:Float,z:Float)->anim.Pose{
+var p=self.pos
+p.set(i,anim.v3(x,y,z))
+anim.Pose{pos:p,rot:self.rot}
+}
+}
+/// The transform of every bone in the world: its parent's times its own.
+pub fn fk(sk:anim.Skeleton,p:anim.Pose)->List[anim.Xf]{
+var w:List[anim.Xf]=[]
+for i in 0..sk.bones.len(){
+let l=anim.Xf{pos:p.pos[i],rot:p.rot[i]}
+let par=sk.bones[i].parent
+if par<0{
+w.push(l)
+}else{
+w.push(w[par].mul(l))
+}
+}
+w
+}
+/// The matrices that carry the rest pose to a pose: `world[i]` times the inverse of the rest transform of bone `i`.
+pub fn skin_mats(sk:anim.Skeleton,world:List[anim.Xf])->List[anim.Xf]{
+var out:List[anim.Xf]=[]
+for i in 0..sk.bones.len(){
+out.push(world[i].mul(sk.inv[i]))
+}
+out
+}
+/// A point `(x, y, z)` in the frame of bone `bone` in the world (where a hand holds a tool, a shoulder carries a quiver).
+pub fn anchor(world:List[anim.Xf],bone:Int,x:Float,y:Float,z:Float)->vec.Vec3{
+world[bone].apply(anim.v3(x,y,z))
+}
+// ---- clips
+/// The keys of one bone: times in ascending order, and the position or rotation at each (a position track has `rot == false`), and how the
+/// segment starting at each key is passed.
+pub struct Track{
+pub bone:Int
+pub rot:Bool
+pub times:List[Float]
+pub pos:List[vec.Vec3]
+pub quat:List[vec.Quat]
+pub ease:List[Int]
+}
+/// A clip of `length` seconds; `looped` clips wrap, others stop at the last key. `root` is the bone whose position track is the root motion.
+pub struct Clip{
+pub name:Str
+pub length:Float
+pub looped:Bool
+pub root:Int
+pub tracks:List[anim.Track]
+}
+// Where `t` falls among the key times: the segment's first key and how far into it (0 to 1).
+fn locate(times:List[Float],t:Float)->(Int,Float){
+let n=times.len()
+if n==1 or t<=times[0]{
+return (0,0.0)
+}
+if t>=times[n-1]{
+return (n-2,1.0)
+}
+var i=0
+while i+2<n and times[i+1]<=t{
+i+=1
+}
+(i,(t-times[i])/(times[i+1]-times[i]))
+}
+fn shape(ease:Int,u:Float)->Float{
+if ease==0{
+if u<1.0{0.0}else{1.0}
+}else if ease==2{
+u*u*(3.0-2.0*u)
+}else{
+u
+}
+}
+impl anim.Clip{
+/// An empty clip (the bones stay in the rest pose); the root is bone 0.
+pub fn new(name:Str,length:Float,looped:Bool)->anim.Clip{
+anim.Clip{name:name,length:length,looped:looped,root:0,tracks:[]}
+}
+pub fn with_root(self,bone:Int)->anim.Clip{
+anim.Clip{name:self.name,length:self.length,looped:self.looped,root:bone,tracks:self.tracks}
+}
+fn track_of(self,bone:Int,rot:Bool)->Int{
+for i in 0..self.tracks.len(){
+if self.tracks[i].bone==bone and self.tracks[i].rot==rot{
+return i
+}
+}
+-1
+}
+/// The clip with a rotation key: bone `bone` has rotation `q` (a unit quaternion) at time `t` (keys of a bone come in ascending time), and the
+/// segment from here to the next key is passed as `ease` (`STEP`, `LINEAR`, `SMOOTH`).
+pub fn rot_key(self,bone:Int,t:Float,q:vec.Quat,ease:Int)->anim.Clip{
+var ts=self.tracks
+var i=self.track_of(bone,true)
+if i<0{
+ts.push(anim.Track{bone:bone,rot:true,times:[],pos:[],quat:[],ease:[]})
+i=ts.len()-1
+}
+let k=ts[i]
+var times=k.times
+times.push(t)
+var qs=k.quat
+qs.push(q)
+var es=k.ease
+es.push(ease)
+ts.set(i,anim.Track{bone:bone,rot:true,times:times,pos:[],quat:qs,ease:es})
+anim.Clip{name:self.name,length:self.length,looped:self.looped,root:self.root,tracks:ts}
+}
+/// The clip with a position key (the position in the parent's frame).
+pub fn pos_key(self,bone:Int,t:Float,x:Float,y:Float,z:Float,ease:Int)->anim.Clip{
+var ts=self.tracks
+var i=self.track_of(bone,false)
+if i<0{
+ts.push(anim.Track{bone:bone,rot:false,times:[],pos:[],quat:[],ease:[]})
+i=ts.len()-1
+}
+let k=ts[i]
+var times=k.times
+times.push(t)
+var ps=k.pos
+ps.push(anim.v3(x,y,z))
+var es=k.ease
+es.push(ease)
+ts.set(i,anim.Track{bone:bone,rot:false,times:times,pos:ps,quat:[],ease:es})
+anim.Clip{name:self.name,length:self.length,looped:self.looped,root:self.root,tracks:ts}
+}
+/// The time inside the clip: wrapped into `[0, length)` for a looped clip, else held between 0 and `length`.
+pub fn wrap(self,t:Float)->Float{
+if self.looped and self.length>0.0{
+t-(t/self.length).floor()*self.length
+}else{
+anim.fclamp(t,0.0,self.length)
+}
+}
+/// The pose at `t` seconds (wrapped by `wrap`): the rest pose with every keyed channel set.
+pub fn sample(self,sk:anim.Skeleton,t:Float)->anim.Pose{
+self.sample_at(sk,self.wrap(t))
+}
+/// The pose at exactly `t`, with the keys held before the first and after the last.
+pub fn sample_at(self,sk:anim.Skeleton,t:Float)->anim.Pose{
+let base=sk.pose()
+var ps=base.pos
+var rs=base.rot
+for k in self.tracks{
+let n=k.times.len()
+if n==0{
+continue
+}
+let at=anim.locate(k.times,t)
+let i=at.0
+if k.rot{
+if n==1{
+rs.set(k.bone,k.quat[0])
+}else{
+rs.set(k.bone,anim.nlerp(k.quat[i],k.quat[i+1],anim.shape(k.ease[i],at.1)))
+}
+}else{
+if n==1{
+ps.set(k.bone,k.pos[0])
+}else{
+ps.set(k.bone,anim.vlerp(k.pos[i],k.pos[i+1],anim.shape(k.ease[i],at.1)))
+}
+}
+}
+anim.Pose{pos:ps,rot:rs}
+}
+// The root bone's position at `t` with the loops before it added: what the root has travelled since the start of the clip.
+fn root_unwrapped(self,sk:anim.Skeleton,t:Float)->vec.Vec3{
+if self.looped and self.length>0.0{
+let n=(t/self.length).floor()
+let w=t-n*self.length
+let a=self.sample_at(sk,w).pos[self.root]
+let first=self.sample_at(sk,0.0).pos[self.root]
+let last=self.sample_at(sk,self.length).pos[self.root]
+anim.vadd(a,anim.vmul(anim.vsub(last,first),n))
+}else{
+self.sample_at(sk,anim.fclamp(t,0.0,self.length)).pos[self.root]
+}
+}
+/// Root motion: how far the root bone moved on the ground (x and z of its position track, y is 0) from time `t0` to `t1` (`t1 >= t0`, any
+/// number of loops apart). A walk plays in place (`in_place`) and a game moves the character by this.
+pub fn travel(self,sk:anim.Skeleton,t0:Float,t1:Float)->vec.Vec3{
+let d=anim.vsub(self.root_unwrapped(sk,t1),self.root_unwrapped(sk,t0))
+anim.v3(d.x,0.0,d.z)
+}
+}
+/// The pose with the root bone's ground position (x and z) of the rest pose: the travel of the clip is left out, the height stays.
+pub fn in_place(sk:anim.Skeleton,p:anim.Pose,root:Int)->anim.Pose{
+let r=sk.bones[root].pos
+var ps=p.pos
+let q=ps[root]
+ps.set(root,anim.v3(r.x,q.y,r.z))
+anim.Pose{pos:ps,rot:p.rot}
+}
+// ---- blending
+/// The mix of two poses: positions on a line, rotations along the shorter way; `w` 0 is `a`, 1 is `b`.
+pub fn blend(a:anim.Pose,b:anim.Pose,w:Float)->anim.Pose{
+var ps:List[vec.Vec3]=[]
+var rs:List[vec.Quat]=[]
+for i in 0..a.pos.len(){
+ps.push(anim.vlerp(a.pos[i],b.pos[i],w))
+rs.push(anim.nlerp(a.rot[i],b.rot[i],w))
+}
+anim.Pose{pos:ps,rot:rs}
+}
+/// A layer: bone `i` goes from `base` toward `over` by `mask[i] * w` (a mask from `Skeleton.mask`: the arm swings on top of the walk).
+pub fn layer(base:anim.Pose,over:anim.Pose,mask:List[Float],w:Float)->anim.Pose{
+var ps:List[vec.Vec3]=[]
+var rs:List[vec.Quat]=[]
+for i in 0..base.pos.len(){
+let u=mask[i]*w
+ps.push(anim.vlerp(base.pos[i],over.pos[i],u))
+rs.push(anim.nlerp(base.rot[i],over.rot[i],u))
+}
+anim.Pose{pos:ps,rot:rs}
+}
+/// An additive layer: what `delta` changed from `reference` (a clip's first frame) is added to `base` by `w`.
+pub fn additive(base:anim.Pose,delta:anim.Pose,reference:anim.Pose,w:Float)->anim.Pose{
+var ps:List[vec.Vec3]=[]
+var rs:List[vec.Quat]=[]
+let id=anim.qid()
+for i in 0..base.pos.len(){
+let d=anim.qmul(anim.conj(reference.rot[i]),delta.rot[i])
+rs.push(anim.qnorm(anim.qmul(base.rot[i],anim.nlerp(id,d,w))))
+let dp=anim.vsub(delta.pos[i],reference.pos[i])
+ps.push(anim.vadd(base.pos[i],anim.vmul(dp,w)))
+}
+anim.Pose{pos:ps,rot:rs}
+}
+// ---- a small state machine
+/// A state: a name, the clip it plays and the speed of its clock.
+pub struct State{
+pub name:Str
+pub clip:anim.Clip
+pub speed:Float
+}
+/// States with a clock each, a current one and, while a change fades, the one it came from.
+pub struct Machine{
+pub sk:anim.Skeleton
+pub states:List[anim.State]
+pub cur:Int
+pub prev:Int
+pub t:Float
+pub pt:Float
+pub fade:Float
+pub el:Float
+}
+impl anim.Machine{
+/// No states (add them with `state`).
+pub fn new(sk:anim.Skeleton)->anim.Machine{
+anim.Machine{sk:sk,states:[],cur:-1,prev:-1,t:0.0,pt:0.0,fade:0.0,el:0.0}
+}
+/// The machine with one more state; the first state added is the current one.
+pub fn state(self,name:Str,clip:anim.Clip,speed:Float)->anim.Machine{
+var ss=self.states
+ss.push(anim.State{name:name,clip:clip,speed:speed})
+anim.Machine{sk:self.sk,states:ss,cur:if self.cur<0{0}else{self.cur},prev:self.prev,t:self.t,pt:self.pt,fade:self.fade,el:self.el}
+}
+fn index(self,name:Str)->Int{
+for i in 0..self.states.len(){
+if self.states[i].name==name{
+return i
+}
+}
+-1
+}
+/// Goes to the state `name`, cross fading over `fade` seconds (0 for a cut); the new state starts at time 0. Nothing happens for the current
+/// state or a name that is not one.
+pub fn go(mut self,name:Str,fade:Float){
+let i=self.index(name)
+if i<0 or i==self.cur{
+return
+}
+if fade>0.0 and self.cur>=0{
+self.prev=self.cur
+self.pt=self.t
+self.fade=fade
+self.el=0.0
+}else{
+self.prev=-1
+}
+self.cur=i
+self.t=0.0
+}
+/// Advances the clocks by `dt` seconds.
+pub fn update(mut self,dt:Float){
+if self.cur<0{
+return
+}
+self.t=self.t+dt*self.states[self.cur].speed
+if self.prev>=0{
+self.pt=self.pt+dt*self.states[self.prev].speed
+self.el=self.el+dt
+if self.el>=self.fade{
+self.prev=-1
+}
+}
+}
+/// The pose now: the current clip, mixed with the one it came from while a change fades (smoothstep).
+pub fn pose(self)->anim.Pose{
+let p=self.states[self.cur].clip.sample(self.sk,self.t)
+if self.prev>=0{
+let q=self.states[self.prev].clip.sample(self.sk,self.pt)
+let u=self.el/self.fade
+return anim.blend(q,p,u*u*(3.0-2.0*u))
+}
+p
+}
+pub fn current(self)->Str{
+self.states[self.cur].name
+}
+pub fn fading(self)->Bool{
+self.prev>=0
+}
+/// Whether the current clip is not looped and has reached its end.
+pub fn done(self)->Bool{
+let c=self.states[self.cur].clip
+not c.looped and self.t>=c.length
+}
+}
+// ---- inverse kinematics
+// Turns bone `bone` (about its own origin) so that its child `child` points at `want`, and gives the pose: the rotation is the shortest
+// one, taken in the world and put back in the parent's frame.
+fn aim(sk:anim.Skeleton,p:anim.Pose,bone:Int,child:Int,want:vec.Vec3)->anim.Pose{
+let w=anim.fk(sk,p)
+let a=w[bone].pos
+let cur=anim.vunit(anim.vsub(w[child].pos,a))
+let tgt=anim.vunit(anim.vsub(want,a))
+if anim.vlen(cur)==0.0 or anim.vlen(tgt)==0.0{
+return p
+}
+let nw=anim.qmul(anim.from_to(cur,tgt),w[bone].rot)
+let par=sk.bones[bone].parent
+let loc=if par<0{nw}else{anim.qmul(anim.conj(w[par].rot),nw)}
+p.with_rot(bone,anim.qnorm(loc))
+}
+/// Analytic two-bone IK: the pose in which the chain `root` (a shoulder or hip), `mid` (a child of it: the elbow or knee) and `end` (a child of
+/// that: the wrist or ankle) puts `end` at `target` (the world), bending toward `pole` (a point in the world: the knee points to it). A target
+/// out of reach straightens the chain toward it. The lengths of the bones are the ones of the pose given.
+pub fn two_bone(sk:anim.Skeleton,p:anim.Pose,root:Int,mid:Int,end:Int,target:vec.Vec3,pole:vec.Vec3)->anim.Pose{
+let w=anim.fk(sk,p)
+let a=w[root].pos
+let b=w[mid].pos
+let c=w[end].pos
+let l1=anim.vlen(anim.vsub(b,a))
+let l2=anim.vlen(anim.vsub(c,b))
+let to=anim.vsub(target,a)
+var u=anim.vunit(to)
+if anim.vlen(u)==0.0{
+u=anim.vunit(anim.vsub(c,a))
+}
+let df=if l1>l2{l1-l2}else{l2-l1}
+let lo=df+0.000001
+let d=anim.fclamp(anim.vlen(to),lo,l1+l2-0.000001)
+let x=(d*d+l1*l1-l2*l2)/(2.0*d)
+let h=math.sqrt(anim.fmax(l1*l1-x*x,0.0))
+var pv=anim.vsub(pole,a)
+var v=anim.vsub(pv,anim.vmul(u,anim.vdot(pv,u)))
+if anim.vlen(v)<0.000000001{
+pv=anim.vsub(b,a)
+v=anim.vsub(pv,anim.vmul(u,anim.vdot(pv,u)))
+}
+if anim.vlen(v)<0.000000001{
+v=anim.vcross(u,anim.v3(1.0,0.0,0.0))
+}
+let vn=anim.vunit(v)
+let mid_to=anim.vadd(anim.vadd(a,anim.vmul(u,x)),anim.vmul(vn,h))
+let end_to=anim.vadd(a,anim.vmul(u,d))
+let q=anim.aim(sk,p,root,mid,mid_to)
+anim.aim(sk,q,mid,end,end_to)
+}
+/// FABRIK on points: a chain of joints `pts` (the first is fixed) reaches for `target` with the lengths of its segments kept, backward from the
+/// target then forward from the base, at most `iters` times, stopping when the last joint is within `tol` of it. A target out of reach gives
+/// the chain stretched straight toward it.
+pub fn fabrik(pts:List[vec.Vec3],target:vec.Vec3,iters:Int,tol:Float)->List[vec.Vec3]{
+let n=pts.len()-1
+var p=pts
+var seg:List[Float]=[]
+var total=0.0
+for i in 0..n{
+let l=anim.vlen(anim.vsub(pts[i+1],pts[i]))
+seg.push(l)
+total=total+l
+}
+let base=pts[0]
+if anim.vlen(anim.vsub(target,base))>total{
+for i in 0..n{
+let u=anim.vunit(anim.vsub(target,p[i]))
+p.set(i+1,anim.vadd(p[i],anim.vmul(u,seg[i])))
+}
+return p
+}
+for _ in 0..iters{
+if anim.vlen(anim.vsub(p[n],target))<tol{
+break
+}
+p.set(n,target)
+var i=n-1
+while i>=0{
+let r=anim.fmax(anim.vlen(anim.vsub(p[i+1],p[i])),anim.EPS)
+let k=seg[i]/r
+p.set(i,anim.vadd(anim.vmul(p[i+1],1.0-k),anim.vmul(p[i],k)))
+i-=1
+}
+p.set(0,base)
+for j in 0..n{
+let r=anim.fmax(anim.vlen(anim.vsub(p[j+1],p[j])),anim.EPS)
+let k=seg[j]/r
+p.set(j+1,anim.vadd(anim.vmul(p[j],1.0-k),anim.vmul(p[j+1],k)))
+}
+}
+p
+}
+/// FABRIK IK on a chain of bones (`chain[i+1]` is a child of `chain[i]`, at least two): the pose in which the last bone's origin reaches `target`
+/// (as near as the chain's length allows), each bone turned by the shortest rotation to where `fabrik` put its child.
+pub fn ik_chain(sk:anim.Skeleton,p:anim.Pose,chain:List[Int],target:vec.Vec3,iters:Int,tol:Float)->anim.Pose{
+let w=anim.fk(sk,p)
+var pts:List[vec.Vec3]=[]
+for b in chain{
+pts.push(w[b].pos)
+}
+let np=anim.fabrik(pts,target,iters,tol)
+var q=p
+for i in 0..chain.len()-1{
+q=anim.aim(sk,q,chain[i],chain[i+1],np[i+1])
+}
+q
+}
+/// A joint a search may turn: bone `bone` about `axis` (in the bone's own frame), by an angle between `lo` and `hi` radians.
+pub struct Dof{
+pub bone:Int
+pub axis:vec.Vec3
+pub lo:Float
+pub hi:Float
+}
+// The pose with the joints of `dofs` turned by `angles` more than in `p`.
+fn turned(p:anim.Pose,dofs:List[anim.Dof],angles:List[Float])->anim.Pose{
+var rs=p.rot
+for i in 0..dofs.len(){
+let d=dofs[i]
+let a=anim.axis_angle(d.axis.x,d.axis.y,d.axis.z,angles[i])
+rs.set(d.bone,anim.qnorm(anim.qmul(rs[d.bone],a)))
+}
+anim.Pose{pos:p.pos,rot:rs}
+}
+// How far the point `off` of bone `tip` is from `target`, squared, and a small price on every angle.
+fn miss(sk:anim.Skeleton,p:anim.Pose,dofs:List[anim.Dof],angles:List[Float],tip:Int,off:vec.Vec3,target:vec.Vec3)->Float{
+let q=anim.turned(p,dofs,angles)
+let w=anim.fk(sk,q)
+let d=anim.vsub(w[tip].apply(off),target)
+var c=anim.vdot(d,d)
+for a in angles{
+c=c+0.0001*a*a
+}
+c
+}
+/// A placement by search: the pose in which the point `off` of bone `tip` (the head of a hammer in the hand) lies on `target`, found by turning
+/// the joints `dofs` (from `p`, which has the rest of the body): `rounds` rounds of a pattern search, each trying every joint a step more and
+/// a step less, keeping a change only when the miss is less, and sweeping the joints again (up to 8 times) while a sweep helped; the step
+/// starts at 0.4 radians and halves every round. The angles stay within the limits of each joint. Gives the pose and the distance left.
+pub fn place(sk:anim.Skeleton,p:anim.Pose,dofs:List[anim.Dof],tip:Int,off:vec.Vec3,target:vec.Vec3,rounds:Int)->(anim.Pose,Float){
+var angles:List[Float]=[]
+for _ in dofs{
+angles.push(0.0)
+}
+var best=anim.miss(sk,p,dofs,angles,tip,off,target)
+var step=0.4
+for _ in 0..rounds{
+for _ in 0..8{
+let before=best
+for i in 0..dofs.len(){
+let d=dofs[i]
+let up=anim.fclamp(angles[i]+step,d.lo,d.hi)
+var t1=angles
+t1.set(i,up)
+let c1=anim.miss(sk,p,dofs,t1,tip,off,target)
+let dn=anim.fclamp(angles[i]-step,d.lo,d.hi)
+var t2=angles
+t2.set(i,dn)
+let c2=anim.miss(sk,p,dofs,t2,tip,off,target)
+if c1<best and c1<=c2{
+angles=t1
+best=c1
+}else if c2<best{
+angles=t2
+best=c2
+}
+}
+if best>=before{
+break
+}
+}
+step=step*0.5
+}
+let q=anim.turned(p,dofs,angles)
+let w=anim.fk(sk,q)
+(q,anim.vlen(anim.vsub(w[tip].apply(off),target)))
+}
+// ---- skinning
+/// The influences of the bones on each element of a surfel set or mesh: up to four bones and their weights (summing to 1) for each; a bone
+/// index of -1 is no bone.
+pub struct Binding{
+pub n:Int
+pub idx:List[Int]
+pub w:List[Float]
+}
+// The distance from the point `p` to the segment `a`, `b`.
+fn seg_dist(p:vec.Vec3,a:vec.Vec3,b:vec.Vec3)->Float{
+let ab=anim.vsub(b,a)
+let ap=anim.vsub(p,a)
+let l2=anim.vdot(ab,ab)
+let u=if l2>anim.EPS{anim.fclamp(anim.vdot(ap,ab)/l2,0.0,1.0)}else{0.0}
+let c=anim.vadd(a,anim.vmul(ab,u))
+anim.vlen(anim.vsub(p,c))
+}
+/// Binds the `n` records of `data` (the 20 numbers of `surf.STRIDE`: surfels or mesh vertices, in the rest pose that `sk` has) to the bones: each
+/// bone is the segment from its origin to its first child's (a bone without a child is its origin alone), an element takes the (at most four)
+/// nearest bones, a bone with the weight `t * t` where `t = 1 - (distance - nearest distance) / falloff` (metres; 0 when negative), so that a
+/// joint bends smoothly over `falloff` and the nearest bone alone rules far from joints. Ties go to the lower bone.
+pub fn bind_data(sk:anim.Skeleton,data:Buf[F64],n:Int,falloff:Float)->anim.Binding
+requires falloff>0.0 and sk.bones.len()>0
+{
+let nb=sk.bones.len()
+var heads:List[vec.Vec3]=[]
+var tails:List[vec.Vec3]=[]
+for i in 0..nb{
+heads.push(sk.rest[i].pos)
+tails.push(sk.rest[i].pos)
+}
+for i in 0..nb{
+let par=sk.bones[i].parent
+if par>=0 and tails[par].x==heads[par].x and tails[par].y==heads[par].y and tails[par].z==heads[par].z{
+tails.set(par,heads[i])
+}
+}
+var idx:List[Int]=[]
+var wt:List[Float]=[]
+for e in 0..n{
+let p=anim.v3(data[e*20],data[e*20+1],data[e*20+2])
+var bi:List[Int]=[-1,-1,-1,-1]
+var bd:List[Float]=[1.0e30,1.0e30,1.0e30,1.0e30]
+for i in 0..nb{
+let d=anim.seg_dist(p,heads[i],tails[i])
+var k=4
+while k>0 and d<bd[k-1]{
+k-=1
+}
+if k<4{
+var j=3
+while j>k{
+bi.set(j,bi[j-1])
+bd.set(j,bd[j-1])
+j-=1
+}
+bi.set(k,i)
+bd.set(k,d)
+}
+}
+var ws=[0.0,0.0,0.0,0.0]
+var sum=0.0
+for k in 0..4{
+if bi[k]>=0{
+let t=anim.fclamp((bd[0]+falloff-bd[k])/falloff,0.0,1.0)
+ws.set(k,t*t)
+sum=sum+t*t
+}
+}
+for k in 0..4{
+idx.push(bi[k])
+wt.push(ws[k]/sum)
+}
+}
+anim.Binding{n:n,idx:idx,w:wt}
+}
+/// `bind_data` for surfels.
+pub fn bind(sk:anim.Skeleton,s:surf.Surfels,falloff:Float)->anim.Binding{
+anim.bind_data(sk,s.data,s.n,falloff)
+}
+/// `bind_data` for the vertices of a mesh.
+pub fn bind_mesh(sk:anim.Skeleton,m:surf.Mesh,falloff:Float)->anim.Binding{
+anim.bind_data(sk,m.data,m.n,falloff)
+}
+/// The records of `data` with the position and the normal of each carried by its bones' matrices (`skin_mats`) and blended by the weights (the
+/// normal is made a unit vector again); every other number (the material, the light baked in the rest pose) is kept.
+pub fn skin_data(data:Buf[F64],n:Int,b:anim.Binding,mats:List[anim.Xf])->Buf[F64]
+requires b.n==n
+{
+var d:Buf[F64]=Buf.new(n*20)
+for k in 0..n*20{
+d[k]=data[k]
+}
+for e in 0..n{
+let p=anim.v3(data[e*20],data[e*20+1],data[e*20+2])
+let nr=anim.v3(data[e*20+3],data[e*20+4],data[e*20+5])
+var ax=0.0
+var ay=0.0
+var az=0.0
+var nx=0.0
+var ny=0.0
+var nz=0.0
+for k in 0..4{
+let wk=b.w[e*4+k]
+if wk>0.0{
+let m=mats[b.idx[e*4+k]]
+let q=m.apply(p)
+ax=ax+q.x*wk
+ay=ay+q.y*wk
+az=az+q.z*wk
+let r=m.turn(nr)
+nx=nx+r.x*wk
+ny=ny+r.y*wk
+nz=nz+r.z*wk
+}
+}
+d[e*20]=ax
+d[e*20+1]=ay
+d[e*20+2]=az
+let l=math.sqrt(nx*nx+ny*ny+nz*nz)
+if l>anim.EPS{
+d[e*20+3]=nx/l
+d[e*20+4]=ny/l
+d[e*20+5]=nz/l
+}
+}
+d
+}
+/// The surfels carried by the bone matrices `mats`.
+pub fn skin(s:surf.Surfels,b:anim.Binding,mats:List[anim.Xf])->surf.Surfels{
+surf.Surfels{n:s.n,cell:s.cell,data:anim.skin_data(s.data,s.n,b,mats)}
+}
+/// The mesh carried by the bone matrices `mats` (the triangles are the same).
+pub fn skin_mesh(m:surf.Mesh,b:anim.Binding,mats:List[anim.Xf])->surf.Mesh{
+surf.Mesh{n:m.n,cell:m.cell,data:anim.skin_data(m.data,m.n,b,mats),tris:m.tris}
+}
+// ---- from a clip to a sheet
+/// The bone matrices of `frames` poses of `clip`, evenly spread over one run of it (frame `k` is at `length * k / frames`: a looped clip does
+/// not repeat its first frame at the end); `stay` takes the root's travel out (`in_place`), as a sheet needs.
+pub fn clip_mats(sk:anim.Skeleton,clip:anim.Clip,frames:Int,stay:Bool)->List[List[anim.Xf]]{
+var out:List[List[anim.Xf]]=[]
+for k in 0..frames{
+let t=clip.length*k.to[Float]()/frames.to[Float]()
+var p=clip.sample(sk,t)
+if stay{
+p=anim.in_place(sk,p,clip.root)
+}
+out.push(anim.skin_mats(sk,anim.fk(sk,p)))
+}
+out
+}
+// The box that holds every record of every posed set.
+fn bounds_of(sets:List[surf.Surfels])->sdf.Aabb{
+var lo=anim.v3(1.0e30,1.0e30,1.0e30)
+var hi=anim.v3(-1.0e30,-1.0e30,-1.0e30)
+for s in sets{
+for e in 0..s.n{
+let r=s.data[e*20+7]
+let x=s.data[e*20]
+let y=s.data[e*20+1]
+let z=s.data[e*20+2]
+lo=anim.v3(anim.fmin(lo.x,x-r),anim.fmin(lo.y,y-r),anim.fmin(lo.z,z-r))
+hi=anim.v3(anim.fmax(hi.x,x+r),anim.fmax(hi.y,y+r),anim.fmax(hi.z,z+r))
+}
+}
+sdf.Aabb.new(lo,hi)
+}
+/// The sprites of a skinned character: `rest` (surfels in the rest pose of `sk`, light baked there: `Scene.surfels(...).bake(...)`) bound by
+/// `b`, posed by every list of bone matrices of `poses` (`clip_mats`) and baked from every direction of `cam` as `art.sheet` does: frame
+/// `pose * dirs + dir`, all the frames the size of the one that holds every pose from every direction. The light baked at the rest pose
+/// stays on the surfels (ambient occlusion and the sky do not follow the limbs).
+pub fn sheet(rest:surf.Surfels,b:anim.Binding,poses:List[List[anim.Xf]],cam:art.Camera,look:art.Look,mats:art.Materials)->art.Sheet!async
+requires not poses.is_empty()
+{
+var posed:List[surf.Surfels]=[]
+for m in poses{
+posed.push(anim.skin(rest,b,m))
+}
+let fc=art.fit(cam,anim.bounds_of(posed),2)
+var frames:List[art.Sprite]=[]
+for s in posed{
+for d in 0..cam.dirs{
+frames.push(art.bake(fc.facing(d),s,mats,look))
+}
+}
+art.Sheet{dirs:cam.dirs,poses:poses.len(),w:fc.w,h:fc.h,frames:frames}
+}
+/// `sheet` on one thread, the same bytes.
+pub fn sheet_serial(rest:surf.Surfels,b:anim.Binding,poses:List[List[anim.Xf]],cam:art.Camera,look:art.Look,mats:art.Materials)->art.Sheet
+requires not poses.is_empty()
+{
+var posed:List[surf.Surfels]=[]
+for m in poses{
+posed.push(anim.skin(rest,b,m))
+}
+let fc=art.fit(cam,anim.bounds_of(posed),2)
+var frames:List[art.Sprite]=[]
+for s in posed{
+for d in 0..cam.dirs{
+frames.push(art.bake_serial(fc.facing(d),s,mats,look))
+}
+}
+art.Sheet{dirs:cam.dirs,poses:poses.len(),w:fc.w,h:fc.h,frames:frames}
+}

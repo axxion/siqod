@@ -1,0 +1,145 @@
+// Transfers between the host and the card (5.9g3, C37): `write_image`, `read_image`, `write_host`, `upload` and `read_buffer` move patterned bytes and get the same bytes back, at sizes that are not a multiple of
+// 8 or 16 bytes or of the 1 KiB block the readback works in; an image that was never written or drawn to reads as zeros; the time of 2 MiB each way is printed.
+use std.vulkan
+use std.time
+use std.io
+
+fn pattern(n:Int,seed:Int)->Bytes{
+var b:Buf[U8]=Buf.new(n)
+for i in 0..n{
+b[i]=((i*7+3+seed)&255).to[U8]()
+}
+b.to_bytes()
+}
+fn first_diff(a:Bytes,b:Bytes)->Int{
+if a.len()!=b.len(){
+return -2
+}
+for i in 0..a.len(){
+if a.byte_at(i)!=b.byte_at(i){
+return i
+}
+}
+-1
+}
+fn zeros(b:Bytes)->Bool{
+for i in 0..b.len(){
+if b.byte_at(i)!=0{
+return false
+}
+}
+true
+}
+// The failures (each a line), empty when every transfer is exact.
+pub fn checks(d:vulkan.Device)->List[Str]!gpu!io!time{
+var bad:List[Str]=[]
+// write then read, a pattern, texel sizes 1, 2, 4 and sizes around the 1 KiB block and the 16 byte chunk
+let fmts=[(gpu.Format.R8,1,"R8"),(gpu.Format.Rg8,2,"Rg8"),(gpu.Format.Rgba8,4,"Rgba8")]
+let sizes=[(1,1),(3,5),(7,3),(33,31),(129,7),(256,4),(257,5),(300,201)]
+for f in fmts{
+for s in sizes{
+let img=d.create_image(s.0,s.1,f.0).unwrap()
+let data=pattern(s.0*s.1*f.1,s.0)
+d.write_image(img,data).unwrap()
+let back=d.read_image(img).unwrap()
+let at=first_diff(data,back)
+if at!=-1{
+bad.push("round trip {f.2} {s.0}x{s.1}: first difference at {at}, {back.len()} bytes back of {data.len()}")
+}
+// read again (the image is in the layout of a read now) and after a new write
+let again=d.read_image(img).unwrap()
+if first_diff(data,again)!=-1{
+bad.push("second read {f.2} {s.0}x{s.1} differs")
+}
+d.destroy_image(img)
+}
+}
+// a float depth image: the bytes of floats go in and come out as they are
+let dimg=d.create_image(19,11,gpu.Format.Depth32F).unwrap()
+var fl:List[F32]=[]
+for i in 0..19*11{
+fl.push((i.to[Float]()/256.0).to[F32]())
+}
+let fb=gpu.f32s(fl)
+d.write_image(dimg,fb).unwrap()
+let fback=d.read_image(dimg).unwrap()
+if first_diff(fb,fback)!=-1{
+bad.push("round trip Depth32F 19x11: first difference at {first_diff(fb,fback)}")
+}
+d.destroy_image(dimg)
+// never written: zeros
+let blank=d.create_image(37,9,gpu.Format.Rgba8).unwrap()
+let z=d.read_image(blank).unwrap()
+if z.len()!=37*9*4 or not zeros(z){
+bad.push("an Rgba8 image never written does not read as zeros ({z.len()} bytes)")
+}
+d.destroy_image(blank)
+let blank_d=d.create_image(21,5,gpu.Format.Depth32F).unwrap()
+let zd=d.read_image(blank_d).unwrap()
+if zd.len()!=21*5*4 or not zeros(zd){
+bad.push("a Depth32F image never written does not read as zeros ({zd.len()} bytes)")
+}
+d.destroy_image(blank_d)
+// the mip levels of a never written chain read as zeros too
+let chain=d.create_image_mips(16,8,gpu.Format.Rgba8,4).unwrap()
+let z2=d.read_image_level(chain,2).unwrap()
+if z2.len()!=4*2*4 or not zeros(z2){
+bad.push("level 2 of a chain never written does not read as zeros")
+}
+d.destroy_image(chain)
+// a host buffer: written at an odd place, a device-local buffer made by `upload` of an odd length, both read back
+let hb=d.create_buffer(1000,gpu.COPY_SRC,true).unwrap()
+let hd=pattern(333,5)
+d.write_host(hb,5,hd).unwrap()
+let hr=d.read_buffer(hb).unwrap()
+if first_diff(hd,hr.slice(5,5+333))!=-1{
+bad.push("write_host at 5, read_buffer: the 333 bytes differ")
+}
+d.destroy_buffer(hb)
+for n in [1,15,16,17,1023,1024,1025,5000]{
+let data=pattern(n,n)
+let ub=d.upload(data,gpu.STORAGE|gpu.COPY_SRC).unwrap()
+let r=d.read_buffer(ub).unwrap()
+let padded=(n+3)/4*4
+if r.len()!=padded or first_diff(data,r.slice(0,n))!=-1{
+bad.push("upload then read_buffer of {n} bytes: {r.len()} back, first difference at {first_diff(data,r.slice(0,n))}")
+}
+d.destroy_buffer(ub)
+}
+// the time of 960 by 540 Rgba8 (2 MiB) and Depth32F each way, the best of 8
+let img=d.create_image(960,540,gpu.Format.Rgba8).unwrap()
+let dep=d.create_image(960,540,gpu.Format.Depth32F).unwrap()
+let big=pattern(960*540*4,1)
+var best_w=1000000000
+var best_r=1000000000
+var best_d=1000000000
+for _i in 0..8{
+let t0=time.now()
+d.write_image(img,big).unwrap()
+let t1=time.now()
+let back=d.read_image(img).unwrap()
+let t2=time.now()
+let db=d.read_image(dep).unwrap()
+let t3=time.now()
+let w=t1.since(t0).nanos()/1000
+let r=t2.since(t1).nanos()/1000
+let dd=t3.since(t2).nanos()/1000
+if w<best_w{best_w=w}
+if r<best_r{best_r=r}
+if dd<best_d{best_d=dd}
+if back.len()!=big.len() or db.len()!=big.len(){
+bad.push("960x540 sizes: {back.len()}, {db.len()}")
+}
+}
+if first_diff(big,d.read_image(img).unwrap())!=-1{
+bad.push("960x540 Rgba8 round trip differs")
+}
+io.print("transfer 960x540 (2073600 bytes), best of 8: write_image {best_w} us, read_image Rgba8 {best_r} us, read_image Depth32F {best_d} us")
+// a regression to the byte loops (245 ms) is caught on a real card with a wide margin
+if d.kind==2 and (best_r>40000 or best_w>40000 or best_d>40000){
+bad.push("2 MiB took more than 40 ms on a discrete GPU: write {best_w} us, read {best_r} us, depth {best_d} us")
+}
+d.destroy_image(img)
+d.destroy_image(dep)
+bad
+}

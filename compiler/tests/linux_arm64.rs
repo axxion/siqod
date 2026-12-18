@@ -1,0 +1,472 @@
+//! The Linux AArch64 target (`--target linux-arm64`): every program that builds for Linux x86-64
+//! builds for AArch64, into a static ELF image of the same runtime translated to AArch64. Where an
+//! AArch64 Linux can run it (an AArch64 Linux host, or `qemu-aarch64` on a Linux host), the programs
+//! run and print what the interpreter prints, and on an x86-64 Linux host the same standard output,
+//! standard error (traces included) and status as the x86-64 executables. Without a way to run them
+//! the run tests say so and pass.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    entries.sort();
+    for p in entries {
+        if p.is_dir() {
+            sources(&p, out);
+        } else if p.extension().is_some_and(|e| e == "sq") {
+            out.push(p);
+        }
+    }
+}
+
+/// The examples and the test programs of the repository.
+fn programs() -> Vec<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = vec![];
+    for dir in ["../examples", "tests/opt", "tests/opt_traps", "tests/heap", "tests/lib", "tests/slow", "tests/comptime"] {
+        sources(&root.join(dir), &mut files);
+    }
+    files.retain(|p| !p.ends_with("errors.sq") && !p.ends_with("concurrency.sq"));
+    files
+}
+
+/// `siq build NAME --target TARGET` (with `--check-leaks`, `-g`): the image, the backend's errors, or `None` for a
+/// program that does not check.
+fn executable(text: &str, name: &str, target: &str, check_leaks: bool, debug: bool) -> Option<Result<Vec<u8>, Vec<String>>> {
+    let mut flags = vec![];
+    if check_leaks {
+        flags.push("--check-leaks");
+    }
+    if debug {
+        flags.push("-g");
+    }
+    common::build_target_with(name, text, target, &flags)
+}
+
+fn u16_at(b: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes(b[at..at + 2].try_into().unwrap())
+}
+
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+/// Check the ELF header and program headers of an AArch64 image: segments on 64 KiB pages, the code
+/// on a 4 KiB page.
+fn check_image(name: &str, b: &[u8]) {
+    assert_eq!(&b[..4], b"\x7fELF", "{name}: not ELF");
+    assert_eq!(u16_at(b, 18), 183, "{name}: not AArch64");
+    let (phoff, phnum) = (u64_at(b, 32) as usize, u16_at(b, 56) as usize);
+    for k in 0..phnum {
+        let at = phoff + 56 * k;
+        if u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) == 1 {
+            assert_eq!(u64_at(b, at + 48), 0x1_0000, "{name}: segment {k} alignment");
+            assert_eq!(u64_at(b, at + 16) % 0x1_0000, u64_at(b, at + 8) % 0x1_0000, "{name}: segment {k} offset");
+        }
+    }
+    assert_eq!(u64_at(b, 24) >= 0x1000, true, "{name}: entry before the code");
+}
+
+/// The AArch64 C library of a cross toolchain (Debian's `libc6-arm64-cross`), for qemu to load
+/// dynamically linked programs from.
+const SYSROOT: &str = "/usr/aarch64-linux-gnu";
+
+/// How to run an AArch64 Linux executable here: directly on an AArch64 Linux host, through
+/// `qemu-aarch64` (or `qemu-aarch64-static`) on another Linux host, or not at all.
+fn runner() -> Option<Vec<String>> {
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        return Some(vec![]);
+    }
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    for q in ["qemu-aarch64-static", "qemu-aarch64"] {
+        if Command::new(q).arg("--version").output().is_ok_and(|o| o.status.success()) {
+            let mut r = vec![q.to_string()];
+            if Path::new(SYSROOT).join("lib/ld-linux-aarch64.so.1").exists() {
+                r.extend(["-L".to_string(), SYSROOT.to_string()]);
+            }
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// Whether `runner` runs programs that call C (a C library for AArch64 is there).
+fn runs_c(runner: &[String]) -> bool {
+    runner.is_empty() || runner.iter().any(|a| a == "-L")
+}
+
+fn command(runner: &[String], exe: &Path) -> Command {
+    match runner.split_first() {
+        Some((q, rest)) => {
+            let mut c = Command::new(q);
+            c.args(rest).arg(exe);
+            c
+        }
+        None => Command::new(exe),
+    }
+}
+
+fn write_exe(path: &Path, image: &[u8]) {
+    std::fs::write(path, image).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn output(mut c: Command) -> std::process::Output {
+    // Linux refuses to run a file another test's child still holds open for writing.
+    for _ in 0..50 {
+        match c.output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => std::thread::sleep(std::time::Duration::from_millis(20)),
+            r => return r.unwrap(),
+        }
+    }
+    c.output().unwrap()
+}
+
+#[test]
+fn programs_build_for_linux_arm64_where_they_build_for_linux() {
+    // The programs are independent: eight at a time.
+    let built: usize = common::parallel(&programs(), |path| {
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let (Some(linux), Some(arm)) = (executable(&text, "t.sq", "linux", false, false), executable(&text, "t.sq", "linux-arm64", false, false)) else { return 0 };
+        match (linux, arm) {
+            (Ok(_), Ok(image)) => {
+                check_image(&name, &image);
+                1
+            }
+            (Err(a), Err(b)) => {
+                assert_eq!(a, b, "{name}: the errors differ");
+                0
+            }
+            (a, b) => panic!("{name}: linux {:?}, linux-arm64 {:?}", a.err(), b.err()),
+        }
+    })
+    .into_iter()
+    .sum();
+    assert!(built >= 100, "{built} programs built");
+}
+
+/// Run every program natively with leak checks: the output of the interpreter (or the `.out` file
+/// of programs too slow for it), a trap (an `error:` line and its trace, exit code 101) where the
+/// interpreter traps; on an x86-64 Linux host also exactly what the x86-64 executable prints. Programs
+/// that call C (dynamically linked) run where there is an AArch64 C library and are compared with
+/// the x86-64 executables only.
+#[test]
+fn programs_run_on_linux_arm64_like_on_the_interpreter() {
+    let Some(runner) = runner() else {
+        eprintln!("skipped: no AArch64 Linux host and no qemu-aarch64");
+        return;
+    };
+    let dir = common::tmp_base().join(format!("siqod-arm64-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let x86 = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+    let mut compared = 0;
+    for path in programs() {
+        let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+        let name = path.file_stem().unwrap().to_string_lossy().to_string();
+        // The servers (`http_server`, `netplay_echo/src/server`) serve until they are stopped; `ffi_many_args` needs a library of its
+        // own (`c_calls_pass_arguments_like_c`), `sqlite` the SQLite library.
+        let c = text.contains("extern \"c\"");
+        // These print measured frame times, so two runs differ (`opt.rs` and `macos.rs` leave them out for the same reason).
+        if name == "background_worker" || name == "chunk_queue" || name == "http_server" || name == "server" || name == "ffi_many_args" || name == "sqlite" || c && !runs_c(&runner) {
+            continue;
+        }
+        let Some(Ok(image)) = executable(&text, &format!("{name}.sq"), "linux-arm64", true, false) else { continue };
+        let exe = dir.join(&name);
+        write_exe(&exe, &image);
+        let mut cmd = command(&runner, &exe);
+        cmd.current_dir(&dir);
+        // One thread (what the test configuration of cargo used to say for every test): AArch64 under qemu loses a few runs of
+        // the programs on 24 threads to a race that is older than this test (the pool of 5.1; `docs/tasks.md`, 5.1a3).
+        cmd.env("SIQ_THREADS", "1");
+        let native = output(cmd);
+        let stdout = String::from_utf8_lossy(&native.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&native.stderr).to_string();
+        // A program that uses the GPU says `skip: VK...` where there is no Vulkan loader, and the interpreter has no GPU to ask: nothing to compare.
+        if stdout.lines().any(|l| l.starts_with("skip: VK")) {
+            continue;
+        }
+        let expected = path.with_extension("out");
+        if c {
+            assert_eq!(native.status.code(), Some(0), "{name}: {stderr}");
+        } else if expected.exists() {
+            assert_eq!(stdout, std::fs::read_to_string(&expected).unwrap().replace("\r\n", "\n"), "{name}: output");
+            assert_eq!(native.status.code(), Some(0), "{name}: {stderr}");
+        } else {
+            let (out, trap, status) = common::interp_status(&text, &[]).expect("the interpreter runs it");
+            assert_eq!(stdout, out, "{name}: output");
+            match trap {
+                None => assert_eq!(native.status.code(), Some(status), "{name}: {stderr}"),
+                Some(msg) => {
+                    assert_eq!(native.status.code(), Some(101), "{name}: exit status");
+                    let err = stderr.trim_end();
+                    assert!(err.starts_with("error: ") && err.lines().skip(1).all(|l| l.starts_with("  in ")), "{name}: trap `{err}`, interpreter `{msg}`");
+                }
+            }
+        }
+        // The x86-64 executable of the same program: the same bytes out, the same trace.
+        if x86 && path.parent().is_some_and(|p| !p.ends_with("slow")) {
+            let image = executable(&text, &format!("{name}.sq"), "linux", true, false).unwrap().unwrap();
+            let exe86 = dir.join(format!("{name}-x86"));
+            write_exe(&exe86, &image);
+            let mut cmd = Command::new(&exe86);
+            cmd.current_dir(&dir);
+            let other = output(cmd);
+            // Clocks, random numbers and ports differ from run to run; `ffi_libc` makes the x86-64 system
+            // call 39 (`getpid`) through C.
+            if !["time_clock", "net_random", "bench_alloc", "ffi_libc"].contains(&name.as_str()) && !text.contains("time.") {
+                assert_eq!(stdout, String::from_utf8_lossy(&other.stdout), "{name}: x86-64 output");
+                assert_eq!(stderr, String::from_utf8_lossy(&other.stderr), "{name}: x86-64 standard error");
+            }
+            assert_eq!(native.status.code(), other.status.code(), "{name}: x86-64 status");
+        }
+        compared += 1;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(compared >= 100, "{compared} programs compared");
+}
+
+/// The crash handler (`sigaltstack` and `rt_sigaction` with the AArch64 machine context): a stack
+/// overflow and a wild pointer stop with a message, the trace and exit code 101, and so does a
+/// program that asks for more memory than there is.
+#[test]
+fn crashes_end_with_a_message_and_a_trace() {
+    let Some(runner) = runner() else {
+        eprintln!("skipped: no AArch64 Linux host and no qemu-aarch64");
+        return;
+    };
+    let cases = [
+        ("fn depth(n: Int) -> Int {\n    if n == 0 { 0 } else { 1 + depth(n - 1) }\n}\npub fn main() {\n    let _x = depth(100000000)\n}\n", "error: stack overflow: recursion too deep", "  in depth"),
+        ("use std.io\nfn peek(n: Int) -> Int !io !unsafe {\n    if n > 0 {\n        return peek(n - 1) + 1\n    }\n    unsafe {\n        let p: Ptr[Int] = Ptr.from_addr(16)\n        p.read()\n    }\n}\npub fn main() !io !unsafe {\n    io.print(\"{peek(3)}\")\n}\n", "error: invalid memory access", "  in peek"),
+        // 2^45 words: more than the 48-bit address space.
+        ("use std.io\npub fn main() !io {\n    let xs: List[Int] = List.with_capacity(1 << 45)\n    io.print(\"{xs.len()}\")\n}\n", "error: out of memory", ""),
+    ];
+    let dir = common::tmp_base().join(format!("siqod-arm64-crash-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (text, want, frame)) in cases.iter().enumerate() {
+        let image = executable(text, "c.sq", "linux-arm64", false, false).unwrap().unwrap();
+        let exe = dir.join(format!("c{i}"));
+        write_exe(&exe, &image);
+        let out = output(command(&runner, &exe));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(101), "{want}: {err}");
+        assert_eq!(err.lines().next(), Some(*want));
+        assert!(err.lines().nth(1).unwrap_or("").starts_with(frame), "{want}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `-g`: section headers with the functions as symbols and the DWARF sections (`.debug_frame` with the
+/// rules over x28), after an image that is otherwise the one without `-g`.
+#[test]
+fn debug_information_follows_the_image() {
+    let text = "use std.io\nfn down(n: Int) -> Int !io {\n    io.print(\"{n}\")\n    if n == 0 { 0 } else { down(n - 1) + 1 }\n}\npub fn main() !io {\n    io.print(\"{down(2)}\")\n}\n";
+    let plain = executable(text, "g.sq", "linux-arm64", false, false).unwrap().unwrap();
+    let image = executable(text, "g.sq", "linux-arm64", false, true).unwrap().unwrap();
+    check_image("debug", &image);
+    assert_eq!(&image[64..plain.len()], &plain[64..], "the image itself is the same");
+    let (shoff, shnum, shstrndx) = (u64_at(&image, 40) as usize, u16_at(&image, 60) as usize, u16_at(&image, 62) as usize);
+    let strtab = u64_at(&image, shoff + 64 * shstrndx + 24) as usize;
+    let names: Vec<String> = (0..shnum)
+        .map(|k| {
+            let at = strtab + u32::from_le_bytes(image[shoff + 64 * k..shoff + 64 * k + 4].try_into().unwrap()) as usize;
+            let end = at + image[at..].iter().position(|&c| c == 0).unwrap();
+            String::from_utf8_lossy(&image[at..end]).to_string()
+        })
+        .collect();
+    for n in [".text", ".debug_info", ".debug_line", ".debug_frame", ".symtab"] {
+        assert!(names.iter().any(|x| x == n), "{n} in {names:?}");
+    }
+    if let Some(runner) = runner() {
+        let dir = common::tmp_base().join(format!("siqod-arm64-debug-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("down");
+        write_exe(&exe, &image);
+        let out = output(command(&runner, &exe));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "2\n1\n0\n2\n");
+    }
+}
+
+/// C functions with more arguments than registers (the ninth integer and the ninth and tenth floats
+/// in 8-byte stack slots, as AAPCS64 has them on Linux, not packed as on Darwin), narrow arguments
+/// and results, from a library built by the C compiler for AArch64 when there is one; and a
+/// dynamically linked image with its interpreter and `R_AARCH64_GLOB_DAT` relocations.
+#[test]
+fn c_calls_pass_arguments_like_c() {
+    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/lib/ffi_many_args.sq")).unwrap().replace("\r\n", "\n");
+    let image = executable(&text, "ffi_many_args.sq", "linux-arm64", true, false).unwrap().unwrap();
+    check_image("ffi_many_args", &image);
+    let interp = b"/lib/ld-linux-aarch64.so.1\0";
+    assert!(image.windows(interp.len()).any(|w| w == interp), "no AArch64 interpreter");
+    let Some(runner) = runner().filter(|r| runs_c(r)) else {
+        eprintln!("skipped: no AArch64 Linux host and no qemu-aarch64 with an AArch64 C library");
+        return;
+    };
+    let cc = if runner.is_empty() { "cc" } else { "aarch64-linux-gnu-gcc" };
+    let dir = common::tmp_base().join(format!("siqod-arm64-ffi-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("many.c"),
+        "#include <stdint.h>\n#include <stdbool.h>\nint64_t many_ints(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h, int32_t i) { return a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h + 9 * i; }\ndouble many_floats(double a, double b, double c, double d, double e, double f, double g, double h, double i, double j) { return a + b * c - d + e * f - g + h * i - j; }\nuint8_t mixed(int64_t a, double x, uint8_t b, double y, bool c, int16_t d) { return (uint8_t)(a + (int64_t)x + b + (int64_t)y + c + d); }\nint8_t small_ret(void) { return -5; }\nbool flag_ret(void) { return true; }\nuint16_t word_ret(void) { return 65000; }\nvoid nothing(int32_t a) { (void)a; }\n",
+    )
+    .unwrap();
+    let lib = dir.join("libmany.so");
+    let Ok(built) = Command::new(cc).args(["-shared", "-fPIC", "-o"]).arg(&lib).arg(dir.join("many.c")).output() else {
+        eprintln!("skipped: no `{cc}`");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let exe = dir.join("many");
+    write_exe(&exe, &image);
+    // The library comes in by `LD_PRELOAD`: the program names no library but the C one.
+    let mut c = match runner.split_first() {
+        None => {
+            let mut c = Command::new(&exe);
+            c.env("LD_PRELOAD", &lib);
+            c
+        }
+        Some((q, rest)) => {
+            let mut c = Command::new(q);
+            c.args(rest).arg("-E").arg(format!("LD_PRELOAD={}", lib.display())).arg(&exe);
+            c
+        }
+    };
+    c.current_dir(&dir);
+    let out = output(c);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "285 true 9 -5 true 65000\n", "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// Callbacks (5.6c4) on AArch64 Linux: the programs of `tests/standalone/callbacks_*.sq` built for the target and run
+/// where it runs (`qemu-aarch64` with the C library of the cross toolchain): `qsort` and `bsearch` with Siqod
+/// comparisons, a callback on a thread of the C library refused, and a C library built for AArch64 (user data, floats,
+/// the most registers, nesting) loaded with `LD_PRELOAD`.
+#[test]
+fn c_callbacks_on_linux_arm64() {
+    let Some(runner) = runner().filter(|r| runs_c(r)) else {
+        eprintln!("skipped: no AArch64 Linux host and no qemu-aarch64 with an AArch64 C library");
+        return;
+    };
+    let dir = common::tmp_base().join(format!("siqod-arm64-callbacks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/standalone");
+    let build = |name: &str| {
+        let text = std::fs::read_to_string(root.join(format!("{name}.sq"))).unwrap().replace("\r\n", "\n");
+        let image = executable(&text, &format!("{name}.sq"), "linux-arm64", true, false).unwrap().unwrap();
+        check_image(name, &image);
+        let exe = dir.join(name);
+        write_exe(&exe, &image);
+        exe
+    };
+    let out = output(command(&runner, &build("callbacks_qsort")));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), std::fs::read_to_string(root.join("callbacks_qsort.out")).unwrap().replace("\r\n", "\n"), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = output(command(&runner, &build("callbacks_thread_posix")));
+    assert_eq!(out.status.code(), Some(101));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("a C callback arrived on a thread that Siqod did not start"), "{}", String::from_utf8_lossy(&out.stderr));
+    let cc = if runner.is_empty() { "cc" } else { "aarch64-linux-gnu-gcc" };
+    if Command::new(cc).arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let lib = dir.join("libcbprobe.so");
+        let built = Command::new(cc).args(["-shared", "-fPIC", "-O1", "-o"]).arg(&lib).arg(root.join("callbacks_probe.c")).output().unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let exe = build("callbacks_probe");
+        let mut c = match runner.split_first() {
+            None => {
+                let mut c = Command::new(&exe);
+                c.env("LD_PRELOAD", &lib);
+                c
+            }
+            Some((q, rest)) => {
+                let mut c = Command::new(q);
+                c.args(rest).arg("-E").arg(format!("LD_PRELOAD={}", lib.display())).arg(&exe);
+                c
+            }
+        };
+        let out = output(c);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), std::fs::read_to_string(root.join("callbacks_probe.out")).unwrap(), "{}", String::from_utf8_lossy(&out.stderr));
+    } else {
+        eprintln!("skipped the C library: no `{cc}`");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `@layout(c)` structs by value (5.6c5d) under AAPCS64 (Linux): the sample of `tests/ffi_abi` (40 shapes, calls into a C
+/// library and callbacks from it, see `ffi_abi.rs`) built for the target, with the C library built for AArch64, and run where
+/// the target runs (`qemu-aarch64` with the C library of the cross toolchain).
+#[test]
+fn structs_by_value_on_linux_arm64() {
+    let Some(runner) = runner().filter(|r| runs_c(r)) else {
+        eprintln!("skipped: no AArch64 Linux host and no qemu-aarch64 with an AArch64 C library");
+        return;
+    };
+    let cc = if runner.is_empty() { "cc" } else { "aarch64-linux-gnu-gcc" };
+    if !Command::new(cc).arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no `{cc}`");
+        return;
+    }
+    let dir = common::tmp_base().join(format!("siqod-arm64-abi-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ffi_abi");
+    let lib = dir.join("libabi.so");
+    let built = Command::new(cc).args(["-shared", "-fPIC", "-O1", "-w", "-o"]).arg(&lib).arg(root.join("sample_posix.c")).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let text = std::fs::read_to_string(root.join("sample_posix.sq")).unwrap().replace("
+", "
+");
+    let image = executable(&text, "ffi-abi.sq", "linux-arm64", true, false).unwrap().unwrap();
+    check_image("ffi-abi", &image);
+    let exe = dir.join("ffi-abi");
+    write_exe(&exe, &image);
+    let mut c = match runner.split_first() {
+        None => {
+            let mut c = Command::new(&exe);
+            c.env("SIQ_ABI_LIB", &lib);
+            c
+        }
+        Some((q, rest)) => {
+            let mut c = Command::new(q);
+            c.args(rest).arg("-E").arg(format!("SIQ_ABI_LIB={}", lib.display())).arg(&exe);
+            c
+        }
+    };
+    c.current_dir(&dir);
+    let out = output(c);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ok 40
+", "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// The Siqod compiler built for AArch64 Linux (it calls C for `lsp`, so the image is dynamically
+/// linked) compiles itself there into the bytes it was made of (the compiler under test's build of it for
+/// the target). About two minutes under qemu-user.
+#[test]
+fn the_siqod_compiler_compiles_itself_on_linux_arm64() {
+    let Some(runner) = runner().filter(|r| runs_c(r)) else {
+        eprintln!("skipped: no AArch64 Linux host and no qemu-aarch64 with an AArch64 C library");
+        return;
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = common::tmp_base().join(format!("siqod-arm64-self-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let reference = dir.join("built");
+    let out = Command::new(common::siq()).current_dir(root.join("../selfhost")).args(["build", "--target", "linux-arm64", "-o"]).arg(&reference).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ours = dir.join("ours");
+    let mut c = command(&runner, &reference);
+    c.arg("build").arg(root.join("../selfhost")).args(["--target", "linux-arm64", "-o"]).arg(&ours);
+    let run = output(c);
+    assert!(run.status.success(), "{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+    let (want, got) = (std::fs::read(&reference).unwrap(), std::fs::read(&ours).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(want == got, "the AArch64 Siqod compiler wrote another executable (lengths {} and {})", want.len(), got.len());
+}

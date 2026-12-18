@@ -1,0 +1,471 @@
+// The rules of the platformer, with no page or window in it: a tile map, gravity, a jump with a coyote time and a buffered press, coins,
+// spikes, an exit flag and a scrolling camera. All of it is whole numbers (positions in 1/256 pixel, one `tick` is 1/60 s), so the
+// interpreter, a native program and a page play the same run to the last bit. `siq test src/game.sq` plays it headless.
+
+pub const FP = 256
+pub const TILE = 16
+pub const COLS = 96
+pub const ROWS = 12
+/// The size of the view and of the player's box, in pixels.
+pub const VIEW_W = 320
+pub const VIEW_H = 192
+pub const PW = 10
+pub const PH = 14
+
+pub const EMPTY = 0
+pub const SOLID = 1
+pub const COIN = 2
+pub const SPIKE = 3
+pub const EXIT = 4
+
+const ACCEL = 28
+const FRICTION = 36
+const MAX_RUN = 420
+const GRAVITY = 64
+const MAX_FALL = 1536
+const JUMP = 1130
+const JUMP_CUT = 384
+const COYOTE = 6
+const BUFFER = 6
+const START_X = 3
+const START_ROW = 9
+
+/// What the player holds in a frame (a key or a pad: `play.controls`).
+pub struct Controls {
+    pub left: Bool
+    pub right: Bool
+    pub jump: Bool
+}
+
+pub struct Game {
+    pub tiles: List[Int]
+    /// The top left of the player's box, in 1/256 pixel.
+    pub x: Int
+    pub y: Int
+    pub vx: Int
+    pub vy: Int
+    pub on_ground: Bool
+    pub facing: Int
+    pub coyote: Int
+    pub buffer: Int
+    pub prev_jump: Bool
+    /// The camera's left edge, in 1/256 pixel.
+    pub cam: Int
+    pub coins: Int
+    pub deaths: Int
+    pub jumps: Int
+    pub won: Bool
+    pub frame: Int
+    /// What happened in the last tick, for sounds: `EV_JUMP`, `EV_COIN`, `EV_DIE`, `EV_WIN`, in order.
+    pub events: List[Int]
+}
+
+pub const EV_JUMP = 1
+pub const EV_COIN = 2
+pub const EV_DIE = 3
+pub const EV_WIN = 4
+
+fn put(mut t: List[Int], col: Int, row: Int, v: Int) {
+    if col >= 0 and col < COLS and row >= 0 and row < ROWS {
+        t[row * COLS + col] = v
+    }
+}
+
+fn platform(mut t: List[Int], col: Int, row: Int, len: Int) {
+    for i in 0..len {
+        put(mut t, col + i, row, SOLID)
+    }
+}
+
+/// The level: two rows of ground with gaps, walls of one and two tiles, floating platforms, spikes, coins on the way and the flag at the end.
+pub fn level() -> List[Int] {
+    var t: List[Int] = []
+    for _i in 0..COLS * ROWS {
+        t.push(EMPTY)
+    }
+    for c in 0..COLS {
+        put(mut t, c, 10, SOLID)
+        put(mut t, c, 11, SOLID)
+    }
+    for gap in [20, 21, 40, 41, 70, 71] {
+        put(mut t, gap, 10, EMPTY)
+        put(mut t, gap, 11, EMPTY)
+    }
+    put(mut t, 32, 9, SOLID)
+    put(mut t, 52, 9, SOLID)
+    put(mut t, 52, 8, SOLID)
+    put(mut t, 60, 9, SPIKE)
+    put(mut t, 82, 9, SOLID)
+    put(mut t, 83, 9, SOLID)
+    put(mut t, 83, 8, SOLID)
+    platform(mut t, 24, 7, 4)
+    platform(mut t, 64, 7, 3)
+    platform(mut t, 86, 6, 3)
+    for c in [10, 12, 14, 36, 38, 46, 48, 74, 76] {
+        put(mut t, c, 9, COIN)
+    }
+    for c in [25, 26, 65, 66] {
+        put(mut t, c, 6, COIN)
+    }
+    for c in [88, 89] {
+        put(mut t, c, 5, COIN)
+    }
+    put(mut t, 92, 9, EXIT)
+    t
+}
+
+/// The tile a pixel is in (`>> 4` floors, also below zero).
+fn floor_tile(px: Int) -> Int {
+    px >> 4
+}
+
+impl Game {
+    pub fn new() -> Game {
+        var g = Game { tiles: level(), x: 0, y: 0, vx: 0, vy: 0, on_ground: false, facing: 1, coyote: 0, buffer: 0, prev_jump: false, cam: 0, coins: 0, deaths: 0, jumps: 0, won: false, frame: 0, events: [] }
+        g.respawn()
+        g.cam = g.cam_target()
+        g
+    }
+
+    /// The tile at a column and a row: the sides are walls, above is empty and below is the pit.
+    pub fn tile(self, col: Int, row: Int) -> Int {
+        if col < 0 or col >= COLS {
+            SOLID
+        } else if row < 0 or row >= ROWS {
+            EMPTY
+        } else {
+            self.tiles[row * COLS + col]
+        }
+    }
+
+    fn respawn(mut self) {
+        self.x = START_X * TILE * FP
+        self.y = (START_ROW * TILE + TILE - PH) * FP
+        self.vx = 0
+        self.vy = 0
+        self.on_ground = true
+        self.coyote = 0
+        self.buffer = 0
+    }
+
+    /// Whether the box at (x, y) (1/256 pixel) is in a solid tile.
+    pub fn blocked(self, x: Int, y: Int) -> Bool {
+        let c0 = floor_tile(x >> 8)
+        let c1 = floor_tile((x + PW * FP - 1) >> 8)
+        let r0 = floor_tile(y >> 8)
+        let r1 = floor_tile((y + PH * FP - 1) >> 8)
+        var hit = false
+        for r in r0..r1 + 1 {
+            for c in c0..c1 + 1 {
+                if self.tile(c, r) == SOLID {
+                    hit = true
+                }
+            }
+        }
+        hit
+    }
+
+    fn move_x(mut self) {
+        let nx = self.x + self.vx
+        if self.blocked(nx, self.y) {
+            // Up to the wall, a 1/256 pixel at a time.
+            let step = if self.vx > 0 { 1 } else { -1 }
+            var x = self.x
+            while not self.blocked(x + step, self.y) {
+                x += step
+            }
+            self.x = x
+            self.vx = 0
+        } else {
+            self.x = nx
+        }
+    }
+
+    fn move_y(mut self) {
+        self.on_ground = false
+        let ny = self.y + self.vy
+        if self.blocked(self.x, ny) {
+            let step = if self.vy > 0 { 1 } else { -1 }
+            var y = self.y
+            while not self.blocked(self.x, y + step) {
+                y += step
+            }
+            self.y = y
+            if self.vy > 0 {
+                self.on_ground = true
+            }
+            self.vy = 0
+        } else {
+            self.y = ny
+        }
+    }
+
+    fn cam_target(self) -> Int {
+        let want = (self.x >> 8) + PW / 2 - VIEW_W / 2 + self.facing * 24
+        let hi = COLS * TILE - VIEW_W
+        let t = if want < 0 { 0 } else if want > hi { hi } else { want }
+        t * FP
+    }
+
+    /// A tile of a kind the box touches: its column and row, or (-1, -1).
+    fn touching(self, kind: Int) -> (Int, Int) {
+        let c0 = floor_tile(self.x >> 8)
+        let c1 = floor_tile((self.x + PW * FP - 1) >> 8)
+        let r0 = floor_tile(self.y >> 8)
+        let r1 = floor_tile((self.y + PH * FP - 1) >> 8)
+        var found = (-1, -1)
+        for r in r0..r1 + 1 {
+            for c in c0..c1 + 1 {
+                if self.tile(c, r) == kind {
+                    // Spikes fill the lower half of their tile.
+                    if kind != SPIKE or (self.y + PH * FP) > (r * TILE + 8) * FP {
+                        found = (c, r)
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// One 1/60 s of play.
+    pub fn tick(mut self, c: Controls) {
+        self.events = []
+        if self.won {
+            return
+        }
+        self.frame += 1
+        let dir = (if c.right { 1 } else { 0 }) - (if c.left { 1 } else { 0 })
+        if dir != 0 {
+            self.facing = dir
+            let a = if self.on_ground { ACCEL } else { ACCEL * 3 / 4 }
+            // Turning round is quicker than speeding up.
+            let turn = if (dir > 0 and self.vx < 0) or (dir < 0 and self.vx > 0) { 2 } else { 1 }
+            self.vx += dir * a * turn
+            if self.vx > MAX_RUN {
+                self.vx = MAX_RUN
+            } else if self.vx < -MAX_RUN {
+                self.vx = -MAX_RUN
+            }
+        } else if self.vx > 0 {
+            self.vx = max(0, self.vx - FRICTION)
+        } else if self.vx < 0 {
+            self.vx = min(0, self.vx + FRICTION)
+        }
+        if c.jump and not self.prev_jump {
+            self.buffer = BUFFER
+        } else if self.buffer > 0 {
+            self.buffer -= 1
+        }
+        self.prev_jump = c.jump
+        if self.on_ground {
+            self.coyote = COYOTE
+        } else if self.coyote > 0 {
+            self.coyote -= 1
+        }
+        if self.buffer > 0 and self.coyote > 0 {
+            self.vy = -JUMP
+            self.buffer = 0
+            self.coyote = 0
+            self.on_ground = false
+            self.jumps += 1
+            self.events.push(EV_JUMP)
+        }
+        // Letting go early cuts the jump short.
+        if not c.jump and self.vy < -JUMP_CUT {
+            self.vy = -JUMP_CUT
+        }
+        self.vy = min(self.vy + GRAVITY, MAX_FALL)
+        self.move_x()
+        self.move_y()
+        let coin = self.touching(COIN)
+        if coin.0 >= 0 {
+            self.tiles[coin.1 * COLS + coin.0] = EMPTY
+            self.coins += 1
+            self.events.push(EV_COIN)
+        }
+        let spike = self.touching(SPIKE)
+        if spike.0 >= 0 or (self.y >> 8) > ROWS * TILE + 32 {
+            self.deaths += 1
+            self.events.push(EV_DIE)
+            self.respawn()
+            self.cam = self.cam_target()
+            return
+        }
+        if self.touching(EXIT).0 >= 0 {
+            self.won = true
+            self.events.push(EV_WIN)
+        }
+        let target = self.cam_target()
+        self.cam += (target - self.cam) / 8
+    }
+
+    /// A line of what matters, for logs.
+    pub fn summary(self) -> Str {
+        "frame {self.frame} x {self.x} y {self.y} vx {self.vx} vy {self.vy} ground {self.on_ground} cam {self.cam} coins {self.coins} deaths {self.deaths} jumps {self.jumps} won {self.won}"
+    }
+}
+
+/// A player who runs right and jumps at walls, spikes and gaps, holding the jump while it rises. It is the test that the level can be
+/// finished, and the script of the headless run.
+pub fn bot(g: Game) -> Controls {
+    let right = (g.x >> 8) + PW
+    let feet = floor_tile((g.y >> 8) + PH - 1)
+    var jump = false
+    if g.on_ground {
+        let near = g.tile(floor_tile(right + 20), feet)
+        let step = g.tile(floor_tile(right + 20), feet - 1)
+        if near == SOLID or g.tile(floor_tile(right + 10), feet) == SPIKE or step == SOLID or g.tile(floor_tile(right + 6), feet + 1) != SOLID {
+            jump = true
+        }
+    } else if g.vy < 0 {
+        jump = true
+    }
+    Controls { left: false, right: true, jump: jump }
+}
+
+fn idle() -> Controls {
+    Controls { left: false, right: false, jump: false }
+}
+
+test "the level has its ground, coins, spikes and one flag" {
+    let g = Game.new()
+    var counts = [0, 0, 0, 0, 0]
+    for t in g.tiles {
+        counts[t] += 1
+    }
+    assert g.tiles.len() == COLS * ROWS
+    assert counts[COIN] == 15 and counts[SPIKE] == 1 and counts[EXIT] == 1
+    assert g.tile(-1, 5) == SOLID and g.tile(COLS, 5) == SOLID and g.tile(5, -1) == EMPTY and g.tile(5, ROWS) == EMPTY
+}
+
+test "the player stands on the ground and stays there" {
+    var g = Game.new()
+    let y = g.y
+    for _i in 0..30 {
+        g.tick(idle())
+    }
+    assert g.on_ground and g.y == y and g.vy == 0 and g.vx == 0
+}
+
+test "running speeds up to a limit, stops with friction and stops at a wall" {
+    var g = Game.new()
+    for _i in 0..30 {
+        g.tick(Controls { left: false, right: true, jump: false })
+    }
+    assert g.vx == 420 and g.facing == 1
+    for _i in 0..20 {
+        g.tick(idle())
+    }
+    assert g.vx == 0
+    var h = Game.new()
+    for _i in 0..60 {
+        h.tick(Controls { left: true, right: false, jump: false })
+    }
+    // The left wall of the map: the box rests against it and never goes inside.
+    assert h.x == 0 and h.vx == 0
+}
+
+test "a jump rises about two and a half tiles, a short press less, and it lands" {
+    var g = Game.new()
+    let y0 = g.y
+    var top = y0
+    for _i in 0..60 {
+        g.tick(Controls { left: false, right: false, jump: true })
+        top = min(top, g.y)
+    }
+    let high = (y0 - top) / FP
+    assert high >= 36 and high <= 40
+    assert g.on_ground and g.y == y0
+    var s = Game.new()
+    var low = s.y
+    s.tick(Controls { left: false, right: false, jump: true })
+    for _i in 0..60 {
+        s.tick(idle())
+        low = min(low, s.y)
+    }
+    assert (y0 - low) / FP < high - 12 and (y0 - low) / FP > 4
+}
+
+test "a jump pressed just before landing, and just after leaving an edge, still happens" {
+    var g = Game.new()
+    g.tick(Controls { left: false, right: false, jump: true })
+    g.tick(idle())
+    var pressed = false
+    var n = 0
+    while n < 100 and not pressed {
+        // Press a few ticks before the landing: the buffer holds it.
+        if g.vy > 0 and g.y + 3 * g.vy + 1 >= (START_ROW * TILE + TILE - PH) * FP {
+            g.tick(Controls { left: false, right: false, jump: true })
+            pressed = true
+        } else {
+            g.tick(idle())
+        }
+        n += 1
+    }
+    for _i in 0..8 {
+        g.tick(idle())
+    }
+    assert pressed and g.jumps == 2
+    // Run off the edge of the first gap and jump 3 ticks later: the coyote time lets it.
+    var e = Game.new()
+    e.x = 19 * TILE * FP + 6 * FP
+    e.vx = 420
+    while e.on_ground {
+        e.tick(Controls { left: false, right: true, jump: false })
+    }
+    for _i in 0..3 {
+        e.tick(Controls { left: false, right: true, jump: false })
+    }
+    e.tick(Controls { left: false, right: true, jump: true })
+    assert e.jumps == 1 and e.vy < 0
+}
+
+test "coins are taken once, spikes send the player back and a pit too" {
+    var g = Game.new()
+    g.x = 10 * TILE * FP
+    g.tick(idle())
+    assert g.coins == 1 and g.events == [EV_COIN]
+    g.tick(idle())
+    assert g.coins == 1
+    var s = Game.new()
+    s.x = 60 * TILE * FP
+    s.y = (9 * TILE + 2) * FP
+    s.tick(idle())
+    assert s.deaths == 1 and s.events == [EV_DIE] and s.x == START_X * TILE * FP and s.on_ground
+    var p = Game.new()
+    p.x = 20 * TILE * FP
+    for _i in 0..120 {
+        p.tick(idle())
+    }
+    assert p.deaths == 1 and p.x == START_X * TILE * FP
+}
+
+test "the camera follows, looks ahead and stays inside the map" {
+    var g = Game.new()
+    assert g.cam == 0
+    for _i in 0..200 {
+        g.tick(bot(g))
+        assert g.cam >= 0 and g.cam <= (COLS * TILE - VIEW_W) * FP
+        let px = (g.x >> 8) - (g.cam >> 8)
+        assert px >= 0 and px < VIEW_W
+    }
+    assert g.cam > 0
+}
+
+test "the bot finishes the level, never goes through a wall and takes coins on the way" {
+    var g = Game.new()
+    var n = 0
+    while not g.won and n < 3000 {
+        g.tick(bot(g))
+        n += 1
+        assert g.x >= 0 and g.x <= (COLS * TILE - PW) * FP
+        assert not g.blocked(g.x, g.y)
+    }
+    assert g.won and g.deaths == 0
+    assert n > 700 and n < 1400
+    assert g.coins >= 8
+    // A finished game takes no more input.
+    let f = g.frame
+    g.tick(bot(g))
+    assert g.frame == f and g.events.is_empty()
+}

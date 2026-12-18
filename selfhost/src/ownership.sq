@@ -1,0 +1,936 @@
+// Ownership checks for mutable value semantics, written in Siqod: `bootstrap/rust/src/ownership.rs`
+// over the typed tree. Values are copied logically, so the only way to lose a value is to pass a
+// local with `own`, which moves it.
+use std.fs
+use pkg.ast
+use pkg.diag
+use pkg.lexer
+use pkg.parser
+use pkg.resolver
+use pkg.stdlink
+use pkg.tyctx
+use pkg.typeck
+use pkg.types
+// A place: a local (`root` >= 0) or `self` (-1) followed by field accesses (`a.b.c`).
+// An index step of a path is `[3]` for a literal and `[]` for anything computed (two computed ones may be equal);
+// `idx` holds the roots (locals, `self` as -1) that the index expressions read.
+struct Place{
+root:Int
+path:List[Str]
+span:ast.Span
+name:Str
+idx:List[Int]
+}
+struct Checker{
+uses:Map[Int,resolver.Def]
+rlocals:List[resolver.Local]
+etypes:Map[Int,types.Ty]
+self_modes:Map[Int,ast.ParamMode]
+// Moved locals and where they were moved.
+moved:Map[Int,ast.Span]
+// Locals declared outside each closure being checked, innermost last.
+closure_outer:List[Int]
+// Locals declared so far (to compute closure boundaries), each with the number of locals declared before it; a
+// closure remembers how many there were when it began (`ndeclared`), so that "declared outside it" is a lookup.
+declared:Map[Int,Int]
+ndeclared:Int
+self_mutable:Bool
+reported:List[Int]
+// Parameters taken by borrow or `mut`: they belong to the caller and cannot be moved.
+borrowed:List[Int]
+found:List[diag.Diag]
+cx:tyctx.Cx
+// The locals outside each closure that runs on another task (`spawn`, `task.sys_thread`, `task.par_map`, ...),
+// outermost first: what it captures of them crosses (`E0466`); and whether the next closure is one.
+crossing:List[Int]
+next_crossing:Bool
+unsent:List[Int]
+// Inside the second walk of the body of a loop: a loop in it is walked once (the state already holds what its first walk would add).
+second_walk:Bool
+}
+// Whether values of `t` may move to another task: not `Ref`, `Weak`, `Ptr` or what holds them (`Shared` and
+// `Atomic` are made to cross).
+fn is_send(cx:tyctx.Cx,t:types.Ty,depth:Int,seen:List[Int])->Bool{
+if depth>8{
+return true
+}
+match t{
+TBuiltin(b,ts)=>{
+match b{
+Ref=>false
+Weak=>false
+Ptr=>false
+Arena=>false
+Pool=>false
+Shared=>true
+Atomic=>true
+_=>ts.all(|x|is_send(cx,x,depth+1,seen))
+}
+}
+TTuple(ts)=>ts.all(|x|is_send(cx,x,depth+1,seen))
+TAdt(id,ts)=>{
+if not ts.all(|x|is_send(cx,x,depth+1,seen)){
+return false
+}
+// a type met again on the way down (a recursive enum) is being checked already; without this, an enum of many
+// variants that each hold the type again is walked in every order down to the depth limit (it never ended)
+if seen.contains(id){
+return true
+}
+var inner=seen
+inner.push(id)
+match cx.adts[id].kind{
+StructKind(fields)=>fields.all(|f|is_send(cx,f.ty,depth+1,inner))
+EnumKind(vs)=>vs.all(|v|v.fields.all(|f|is_send(cx,f.ty,depth+1,inner)))
+}
+}
+_=>true
+}
+}
+fn extend(base:Map[Int,ast.Span],more:Map[Int,ast.Span])->Map[Int,ast.Span]{
+var out=base
+for e in more.entries(){
+let _p=out.insert(e.0,e.1)
+}
+out
+}
+// Merge branch states; diverging branches do not reach the join point.
+fn merge(outs:List[(Map[Int,ast.Span],Bool)])->Map[Int,ast.Span]{
+var live:List[Map[Int,ast.Span]]=[]
+for o in outs{
+if not o.1{
+live.push(o.0)
+}
+}
+var sources:List[Map[Int,ast.Span]]=live
+if live.is_empty(){
+sources=outs.map(|o|o.0)
+}
+var merged:Map[Int,ast.Span]=Map.new()
+for m in sources{
+for e in m.entries(){
+if not merged.contains(e.0){
+let _p=merged.insert(e.0,e.1)
+}
+}
+}
+merged
+}
+// Two steps of paths that may name the same part: equal, or two indexes of which one is computed.
+fn same_step(a:Str,b:Str)->Bool{
+a==b or(a.starts_with("[")and b.starts_with("[")and(a=="[]"or b=="[]"))
+}
+fn has_step(p:Place)->Bool{
+p.path.any(|x|x.starts_with("["))
+}
+fn overlaps(a:Place,b:Place)->Bool{
+if a.root!=b.root{
+return false
+}
+let n=if a.path.len()<b.path.len(){a.path.len()}else{b.path.len()}
+for i in 0..n{
+if not same_step(a.path[i],b.path[i]){
+return false
+}
+}
+true
+}
+fn plain_tail(name:Str)->Str{
+var at=name.byte_len()
+while at>0 and name.byte_at(at-1)!=46{
+at-=1
+}
+name.byte_slice(at,name.byte_len())
+}
+impl Checker{
+fn err(mut self,code:Str,span:ast.Span,msg:Str){
+self.found.push(diag.error(code,span.lo,span.hi,msg))
+}
+fn local(self,lo:Int)->Opt[Int]{
+match self.uses.get(lo){
+some(Local(l))=>some(l)
+_=>none
+}
+}
+fn add_declared(mut self,l:Int){
+if not self.declared.contains(l){
+let _p=self.declared.insert(l,self.ndeclared)
+self.ndeclared+=1
+}
+}
+// Whether `l` was declared before the moment when `n` locals had been (the start of a closure).
+fn declared_before(self,l:Int,n:Int)->Bool{
+match self.declared.get(l){
+some(t)=>t<n
+none=>false
+}
+}
+fn declare(mut self,span:ast.Span){
+match self.local(span.lo){
+some(l)=>{
+self.add_declared(l)
+let _p=self.moved.remove(l)
+}
+none=>{}
+}
+}
+// The target of an assignment: plain assignment re-initializes a moved local, also inside `(a, b) = ...`.
+fn assign_target(mut self,place:ast.Expr,op:ast.AssignOp){
+var plain=false
+match op{
+Set=>plain=true
+_=>{}
+}
+match place.kind{
+Ident(_)=>{
+if plain{
+match self.local(place.span.lo){
+some(l)=>{
+let _p=self.moved.remove(l)
+self.reported=self.reported.filter(|x|x!=l)
+}
+none=>{}
+}
+}else{
+self.expr(place)
+}
+}
+TupleLit(es)=>{
+if plain{
+for x in es{
+self.assign_target(x,op)
+}
+}else{
+self.expr(place)
+}
+}
+_=>self.expr(place)
+}
+}
+fn declare_pat(mut self,p:ast.Pat){
+match p.kind{
+Bind(id)=>self.declare(id.span)
+Tuple(ps)=>{
+for x in ps{
+self.declare_pat(x)
+}
+}
+Variant{args,..}=>{
+for x in args{
+self.declare_pat(x)
+}
+}
+Or(ps)=>{
+for x in ps{
+self.declare_pat(x)
+}
+}
+Struct{fields,..}=>{
+for f in fields{
+match f.1{
+some(x)=>self.declare_pat(x)
+none=>self.declare(f.0.span)
+}
+}
+}
+_=>{}
+}
+}
+fn place(self,e:ast.Expr)->Opt[Place]{
+self.place_in(e,false)
+}
+// The roots read by an index expression that is evaluated twice (to read the element and to store it back): a
+// variable, a literal, a field of one, and arithmetic on them; none for anything else (a call).
+fn has_index(self,e:ast.Expr)->Bool{
+match e.kind{
+Index{..}=>true
+Field{base,..}=>self.has_index(base)
+TupleField{base,..}=>self.has_index(base)
+_=>false
+}
+}
+fn index_roots(self,e:ast.Expr)->Opt[List[Int]]{
+match e.kind{
+IntLit(_)=>some([])
+CharLit(_)=>some([])
+// A text with no interpolation: a key of a map (7.19).
+StrLit(parts)=>{
+for p in parts{
+match p{
+PartExpr(_)=>return none
+PartText(_)=>{}
+}
+}
+some([])
+}
+Ident(_)=>{
+match self.local(e.span.lo){
+some(l)=>some([l])
+none=>some([])
+}
+}
+SelfValue=>some([-1])
+Field{base,..}=>self.index_roots(base)
+TupleField{base,..}=>self.index_roots(base)
+Unary{expr,..}=>self.index_roots(expr)
+Binary{lhs,rhs,..}=>{
+match self.index_roots(lhs){
+some(a)=>{
+match self.index_roots(rhs){
+some(b)=>{
+var out=a
+for x in b{
+out.push(x)
+}
+some(out)
+}
+none=>none
+}
+}
+none=>none
+}
+}
+_=>none
+}
+}
+// With `indexes`, a place may also go through an element of a list or a buffer: `xs[i].f`.
+fn place_in(self,e:ast.Expr,indexes:Bool)->Opt[Place]{
+match e.kind{
+Ident(n)=>{
+match self.local(e.span.lo){
+some(l)=>some(Place{root:l,path:[],span:e.span,name:n,idx:[]})
+none=>none
+}
+}
+SelfValue=>some(Place{root:-1,path:[],span:e.span,name:"self",idx:[]})
+Field{base,name}=>{
+match self.place_in(base,indexes){
+some(p)=>{
+var path=p.path
+path.push(name.name)
+some(Place{root:p.root,path:path,span:e.span,name:"{p.name}.{name.name}",idx:p.idx})
+}
+none=>none
+}
+}
+TupleField{base,index}=>{
+match self.place_in(base,indexes){
+some(p)=>{
+var path=p.path
+path.push("{index}")
+some(Place{root:p.root,path:path,span:e.span,name:"{p.name}.{index}",idx:p.idx})
+}
+none=>none
+}
+}
+Index{base,args}=>{
+if not indexes or args.len()!=1{
+return none
+}
+let on_elements=match self.etypes.get(typeck.key(base.span.lo,base.span.hi)){
+some(TBuiltin(b,_))=>b==types.BuiltinTy.List or b==types.BuiltinTy.Buf
+// A `Map` or `OrdMap` of the library: `mut m[k]` is the value of a key that is there (7.19).
+some(TAdt(id,a))=>(self.cx.adts[id].name=="Map"or self.cx.adts[id].name=="OrdMap")and self.cx.adts[id].item.is_some()and a.len()==2
+_=>false
+}
+if not on_elements{
+return none
+}
+match self.index_roots(args[0]){
+some(roots)=>{
+match self.place_in(base,indexes){
+some(p)=>{
+var path=p.path
+let key=match args[0].kind{
+IntLit(t)=>"[{t}]"
+_=>"[]"
+}
+path.push(key)
+var idx=p.idx
+for r in roots{
+idx.push(r)
+}
+let shown=match args[0].kind{
+IntLit(t)=>t
+Ident(n)=>n
+_=>".."
+}
+some(Place{root:p.root,path:path,span:e.span,name:"{p.name}[{shown}]",idx:idx})
+}
+none=>none
+}
+}
+none=>none
+}
+}
+_=>none
+}
+}
+fn use_local(mut self,l:Int,span:ast.Span){
+if self.moved.contains(l)and not self.reported.contains(l){
+self.reported.push(l)
+let at=self.moved.get(l).unwrap_or(span)
+var d=diag.error("E0450",span.lo,span.hi,"`{self.rlocals[l].name}` is used after it was moved")
+d.fix(at.hi,at.hi,".clone()")
+d.note("`own` hands the value over; pass a copy with `own x.clone()` to keep using it")
+self.found.push(d)
+}
+}
+fn mov(mut self,arg:ast.Expr){
+var n=""
+match arg.kind{
+Ident(x)=>n=x
+_=>return
+}
+let l=match self.local(arg.span.lo){
+some(x)=>x
+none=>return
+}
+if not self.closure_outer.is_empty()and self.declared_before(l,self.closure_outer[self.closure_outer.len()-1]){
+self.found.push(diag.fixed("E0454",arg.span.lo,arg.span.hi,"`{n}` is captured by this closure and cannot be moved out of it",arg.span.hi,arg.span.hi,".clone()"))
+return
+}
+if self.borrowed.contains(l){
+var d=diag.fixed("E0453",arg.span.lo,arg.span.hi,"`{n}` is borrowed from the caller and cannot be moved",arg.span.hi,arg.span.hi,".clone()")
+d.note("move a copy, or take the parameter as `own {n}: T`")
+self.found.push(d)
+return
+}
+let _p=self.moved.insert(l,arg.span)
+}
+fn mutable(self,p:Place)->Bool{
+if p.root>=0{
+self.rlocals[p.root].mutable
+}else{
+self.self_mutable
+}
+}
+fn is_never(self,e:ast.Expr)->Bool{
+match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){
+some(TNever)=>true
+_=>false
+}
+}
+fn diverges(self,b:ast.Block)->Bool{
+for s in b.stmts{
+match s.kind{
+ExprStmt(e)=>{
+if self.is_never(e){
+return true
+}
+}
+_=>{}
+}
+}
+false
+}
+fn block(mut self,b:ast.Block){
+for s in b.stmts{
+match s.kind{
+Let{pat,init,..}=>{
+self.expr(init)
+self.declare_pat(pat)
+}
+Var{name,init,..}=>{
+self.expr(init)
+self.declare(name.span)
+}
+Assign{op,place,value}=>{
+self.expr(value)
+self.assign_target(place,op)
+}
+Defer(e)=>self.expr(e)
+ExprStmt(e)=>self.expr(e)
+Assert{cond,msg}=>{
+self.expr(cond)
+match msg{
+some(m)=>self.expr(m)
+none=>{}
+}
+}
+}
+}
+}
+fn exprs(mut self,es:List[ast.Expr]){
+for x in es{
+self.expr(x)
+}
+}
+// Run the block from the current state and return the resulting state, restoring the current one.
+fn branch_block(mut self,b:ast.Block)->Map[Int,ast.Span]{
+let saved=self.moved
+self.block(b)
+let out=self.moved
+self.moved=saved
+out
+}
+fn branch_expr(mut self,e:Opt[ast.Expr])->Map[Int,ast.Span]{
+let saved=self.moved
+match e{
+some(x)=>self.expr(x)
+none=>{}
+}
+let out=self.moved
+self.moved=saved
+out
+}
+fn expr(mut self,e:ast.Expr){
+match e.kind{
+Ident(n)=>{
+match self.local(e.span.lo){
+some(l)=>{
+let vector=match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){
+some(t)=>types.vector_lane(t).is_some()
+none=>false
+}
+if not self.crossing.is_empty()and self.declared_before(l,self.crossing[0])and not self.unsent.contains(l){
+match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){
+some(t)=>{
+if not is_send(self.cx,t,0,[]){
+self.unsent.push(l)
+var d=diag.error("E0466",e.span.lo,e.span.hi,"`{n}` is not `Send`, but the closure that captures it runs on another task")
+d.note("`{types.show(self.cx.adts,t)}` belongs to one thread; pass a `Send` copy, or share it through `Shared[T]`")
+self.found.push(d)
+}
+}
+none=>{}
+}
+}
+if not self.closure_outer.is_empty()and self.declared_before(l,self.closure_outer[self.closure_outer.len()-1])and vector{
+var d=diag.error("E0456",e.span.lo,e.span.hi,"`{n}` is a SIMD vector and cannot be captured by a closure")
+d.note("vectors live in registers: pass it to the closure as an argument, or capture its lanes (`v.to_list()`)")
+self.found.push(d)
+}
+self.use_local(l,e.span)
+}
+none=>{}
+}
+}
+Call{callee,args}=>self.call(callee,args)
+If{cond,then,else_}=>{
+self.expr(cond)
+let a=self.branch_block(then)
+let a_div=self.diverges(then)
+let b=self.branch_expr(else_)
+var b_div=false
+match else_{
+some(x)=>{
+match x.kind{
+BlockExpr(bl)=>b_div=self.diverges(bl)
+_=>{}
+}
+}
+none=>{}
+}
+self.moved=merge([(a,a_div),(b,b_div)])
+}
+Match{scrutinee,arms}=>{
+self.expr(scrutinee)
+var outs:List[(Map[Int,ast.Span],Bool)]=[]
+for arm in arms{
+let saved=self.moved
+self.declare_pat(arm.pat)
+match arm.guard{
+some(g)=>self.expr(g)
+none=>{}
+}
+self.expr(arm.body)
+let out=self.moved
+self.moved=saved
+outs.push((out,self.is_never(arm.body)))
+}
+if not outs.is_empty(){
+self.moved=merge(outs)
+}
+}
+For{pat,iter,body}=>{
+self.expr(iter)
+self.declare_pat(pat)
+self.looped(body)
+}
+While{cond,body}=>{
+self.expr(cond)
+self.looped(body)
+}
+Loop(body)=>self.looped(body)
+BlockExpr(b)=>self.block(b)
+Unsafe(b)=>self.block(b)
+With{value,body,..}=>{
+self.expr(value)
+self.block(body)
+}
+Closure{params,body,..}=>{
+let outer=self.ndeclared
+let crossing=self.next_crossing
+self.next_crossing=false
+let nborrowed=self.borrowed.len()
+for p in params{
+self.declare(p.name.span)
+// A closure's parameter belongs to the caller unless it says `own`, as a function's does (7.18a).
+if p.mode!=ast.ParamMode.Own{
+match self.local(p.name.span.lo){
+some(l)=>self.borrowed.push(l)
+none=>{}
+}
+}
+}
+self.closure_outer.push(outer)
+if crossing{
+self.crossing.push(outer)
+}
+self.expr(body)
+if crossing{
+let _c=self.crossing.pop()
+}
+let _p=self.closure_outer.pop()
+while self.borrowed.len()>nborrowed{
+let _b=self.borrowed.pop()
+}
+}
+StrLit(parts)=>{
+for p in parts{
+match p{
+PartExpr(x)=>self.expr(x)
+PartText(_)=>{}
+}
+}
+}
+TupleLit(es)=>self.exprs(es)
+ListLit(es)=>self.exprs(es)
+StructLit{fields,..}=>{
+for f in fields{
+match f.value{
+some(v)=>self.expr(v)
+none=>{
+match self.local(f.name.span.lo){
+some(l)=>self.use_local(l,f.name.span)
+none=>{}
+}
+}
+}
+}
+}
+Unary{expr,..}=>self.expr(expr)
+Try(x)=>self.expr(x)
+Comptime(x)=>self.expr(x)
+Field{base,..}=>self.expr(base)
+TupleField{base,..}=>self.expr(base)
+Binary{lhs,rhs,..}=>{
+self.expr(lhs)
+self.expr(rhs)
+}
+Range{lo,hi,..}=>{
+match lo{
+some(x)=>self.expr(x)
+none=>{}
+}
+match hi{
+some(x)=>self.expr(x)
+none=>{}
+}
+}
+Index{base,args}=>{
+self.expr(base)
+self.exprs(args)
+}
+Return(v)=>{
+match v{
+some(x)=>self.expr(x)
+none=>{}
+}
+}
+Break(v)=>{
+match v{
+some(x)=>self.expr(x)
+none=>{}
+}
+}
+_=>{}
+}
+}
+// A loop body runs zero or more times: check it twice so that a move in one iteration is
+// seen by the next, then merge with the zero-iteration state.
+fn looped(mut self,body:ast.Block){
+if self.second_walk{
+// Walking each loop twice inside a loop that is walked twice is 2^depth walks of the innermost body.
+self.block(body)
+return
+}
+let entry=self.moved
+self.block(body)
+let once=self.moved
+self.moved=extend(entry,once)
+self.second_walk=true
+self.block(body)
+self.second_walk=false
+self.moved=extend(extend(entry,once),self.moved)
+}
+fn call(mut self,callee:ast.Expr,args:List[ast.Arg]){
+// Receiver of a method call, with the method's `self` mode.
+var has_receiver=false
+var recv=callee
+var recv_mode=ast.ParamMode.Borrow
+match callee.kind{
+Field{base,..}=>{
+match self.self_modes.get(typeck.key(callee.span.lo,callee.span.hi)){
+some(m)=>{
+has_receiver=true
+recv=base
+recv_mode=m
+}
+none=>{}
+}
+}
+_=>{}
+}
+if has_receiver{
+self.expr(recv)
+}else{
+match callee.kind{
+Ident(_)=>{}
+_=>self.expr(callee)
+}
+}
+// Evaluate arguments left to right; moves take effect when the call happens. A closure written as the
+// argument of a call that runs it on another task crosses with what it captures.
+let crossing=self.crossing_call(callee)
+for a in args{
+match a.expr.kind{
+Closure{..}=>self.next_crossing=crossing
+_=>{}
+}
+self.expr(a.expr)
+self.next_crossing=false
+}
+// `mut` arguments must be mutable places.
+for a in args{
+if a.mode==ast.ParamMode.Mut{
+match self.place_in(a.expr,true){
+some(p)=>{
+if not self.mutable(p){
+var root=p.name
+match p.name.find("."){
+some(dot)=>root=p.name.byte_slice(0,dot)
+none=>{}
+}
+let note=if root=="self"{"take `mut self` in this method"}else{"declare it with `var {root} = ...`"}
+var d=diag.error("E0451",a.expr.span.lo,a.expr.span.hi,"`{p.name}` is passed as `mut` but is immutable")
+d.note(note)
+self.found.push(d)
+}
+}
+none=>{
+var through_index=false
+match a.expr.kind{
+Index{..}=>through_index=true
+Field{..}=>through_index=true
+TupleField{..}=>through_index=true
+_=>{}
+}
+if through_index and self.has_index(a.expr){
+self.err("E0451",a.expr.span,"a `mut` argument may go through the index of a list or buffer, written as a variable, a literal or arithmetic on them (`xs[i].done`, `xs[i + 1]`); anything else is evaluated twice")
+}else{
+self.err("E0451",a.expr.span,"a `mut` argument must be a variable, a field of one or an element of a list; a temporary would be discarded")
+}
+}
+}
+}
+}
+// Exclusivity among place arguments.
+var places:List[(Place,ast.ParamMode)]=[]
+if has_receiver{
+match self.place(recv){
+some(p)=>places.push((p,recv_mode))
+none=>{}
+}
+}
+for a in args{
+match self.place_in(a.expr,true){
+some(p)=>places.push((p,a.mode))
+none=>{}
+}
+}
+var done=false
+for i in 0..places.len(){
+for j in i+1..places.len(){
+if done{
+continue
+}
+let a=places[i].0
+let am=places[i].1
+let b=places[j].0
+let bm=places[j].1
+let exclusive=am!=ast.ParamMode.Borrow or bm!=ast.ParamMode.Borrow
+// Reading an element of what the call changes (`v.set(i, v[j])`) was always accepted: the element is copied
+// into the argument first. Two places through indexes are compared (`f(mut xs[i], xs[j])` can alias).
+let read_of_base=(am==ast.ParamMode.Borrow and has_step(a)and not has_step(b))or(bm==ast.ParamMode.Borrow and has_step(b)and not has_step(a))
+if exclusive and not read_of_base and overlaps(a,b){
+let other=if am!=ast.ParamMode.Borrow{b}else{a}
+let strong=if am!=ast.ParamMode.Borrow{a}else{b}
+let mode=if am!=ast.ParamMode.Borrow{am}else{bm}
+let kw=if mode==ast.ParamMode.Mut{"mut"}else{"own"}
+var d=diag.error("E0452",other.span.lo,other.span.hi,"`{other.name}` is also passed as `{kw} {strong.name}` in the same call")
+d.note("a value lent as `mut` or moved with `own` cannot be accessed any other way during the call; pass a copy with `.clone()`")
+// The usual case, a field read as an argument of a call that changes its owner (`self.fetch(self.pc)`): the exact patch.
+if other.name.contains(".")and other.name!=strong.name and not other.name.contains("[")and not other.name.contains("("){
+var last=other.name
+match other.name.find("."){
+some(_)=>last=plain_tail(other.name)
+none=>{}
+}
+d.note("read it into a local before the call, and pass the local: `let {last} = {other.name}`, then `{last}` in place of `{other.name}`")
+}
+self.found.push(d)
+done=true
+}
+}
+}
+// The index of a place that is stored back after the call must not read what the call changes.
+if not done{
+for i in 0..places.len(){
+if places[i].1==ast.ParamMode.Borrow{
+continue
+}
+for j in 0..places.len(){
+if not done and places[j].0.idx.contains(places[i].0.root){
+let a=places[i].0
+let b=places[j].0
+var d=diag.error("E0452",b.span.lo,b.span.hi,"the index of `{b.name}` reads `{a.name}`, which the same call changes")
+d.note("the index is evaluated again to store the result back; copy it first: `let k = i`")
+self.found.push(d)
+done=true
+}
+}
+}
+}
+// Moves.
+if has_receiver and recv_mode==ast.ParamMode.Own{
+self.mov(recv)
+}
+for a in args{
+if a.mode==ast.ParamMode.Own{
+self.mov(a.expr)
+}
+}
+}
+// Calls whose closures run on other tasks: `s.spawn` of a `task.Scope`, and the functions of `std.task` that
+// hand a closure to tasks or threads.
+fn crossing_call(self,callee:ast.Expr)->Bool{
+match callee.kind{
+Field{base,name}=>{
+if name.name=="spawn"{
+match self.etypes.get(typeck.key(base.span.lo,base.span.hi)){
+some(TAdt(id,_))=>return self.cx.adts[id].name=="task.Scope"
+_=>{}
+}
+}
+if name.name=="submit"{
+match self.etypes.get(typeck.key(base.span.lo,base.span.hi)){
+some(TAdt(id,_))=>return self.cx.adts[id].name=="task.JobPool"
+_=>{}
+}
+}
+match self.uses.get(name.span.lo){
+some(Item(i))=>{
+match self.cx.items[i].kind{
+Fn(f)=>return["task.sys_thread","task.spawn_thread","task.par_map","task.par_filter","task.par_reduce"].contains(f.name.name)
+_=>{}
+}
+}
+_=>{}
+}
+false
+}
+_=>false
+}
+}
+fn func(mut self,f:ast.FnDecl){
+let b=match f.body{
+some(x)=>x
+none=>return
+}
+self.moved=Map.new()
+self.self_mutable=false
+self.borrowed=[]
+self.declared=Map.new()
+self.ndeclared=0
+for p in f.params{
+match p.ty{
+none=>{
+if p.mode==ast.ParamMode.Mut or p.mode==ast.ParamMode.Own{
+self.self_mutable=true
+}
+}
+some(_)=>{
+if p.mode!=ast.ParamMode.Own{
+match self.local(p.name.span.lo){
+some(l)=>self.borrowed.push(l)
+none=>{}
+}
+}
+}
+}
+match self.local(p.name.span.lo){
+some(l)=>self.add_declared(l)
+none=>{}
+}
+}
+self.block(b)
+}
+}
+/// The findings of ownership checking over the first `nuser` items of the program.
+pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
+var c=Checker{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,moved:Map.new(),closure_outer:[],declared:Map.new(),ndeclared:0,self_mutable:false,reported:[],borrowed:[],found:[],cx:ck.cx,crossing:[],next_crossing:false,unsent:[],second_walk:false}
+for i in 0..nuser{
+match ck.cx.items[i].kind{
+Fn(f)=>c.func(f)
+Impl(im)=>{
+for it in im.items{
+match it.kind{
+Fn(f)=>c.func(f)
+_=>{}
+}
+}
+}
+Trait(t)=>{
+for it in t.items{
+match it.kind{
+Fn(f)=>c.func(f)
+_=>{}
+}
+}
+}
+Test(t)=>{
+c.moved=Map.new()
+c.self_mutable=false
+c.block(t.body)
+}
+_=>{}
+}
+}
+c.found
+}
+/// The findings of ownership checking for a file, in the line format of `siq ownership`.
+pub fn dump(src:Str,stddir:Str)->Res[Str,Str]!fs{
+if not lexer.lex_range(src,0,src.byte_len()).diags.is_empty(){
+return err("syntax errors")
+}
+let user=parser.parse_module(src)?
+let items=stdlink.link(user.items,src,stddir)?
+let prelude_text=tyctx.read_prelude(stddir)?
+let prelude=parser.parse_module(prelude_text)?
+let r=resolver.resolve_items(items,user.items.len(),src)
+let cx=tyctx.collect(prelude.items,items)
+var ck=typeck.new_ck(cx,r)
+ck.run(user.items.len())
+ck.finish()
+let limit=src.byte_len()
+var out:List[Str]=[]
+for f in check(ck,user.items.len()){
+if f.lo<limit{
+out.push("X {f.code} {f.lo} {f.hi}")
+}
+}
+out.push("")
+ok(out.join("\n"))
+}

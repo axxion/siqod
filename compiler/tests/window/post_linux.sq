@@ -1,0 +1,278 @@
+// What a person would do to the window, for the drivers of the examples on Linux (X11): events the program sends to its own window with
+// `SendEvent` on the window's connection (`window.native_display()` is the socket), so they come back through the same reading and the
+// same queue as the keyboard's and the mouse's. `tests/window.rs` copies it into the package as `src/post.sq`; `post_windows.sq` and
+// `post_mac.sq` are the same for the other systems. Keys are given as the virtual key and the scan code of Windows, as there, and turned
+// into X keycodes (the evdev number plus 8).
+use std.window
+
+extern "c" {
+    @symbol("send")
+    fn px_send(fd: I32, buf: Ptr[U8], n: U64, flags: I32) -> I64
+    @symbol("read")
+    fn px_read(fd: I32, buf: Ptr[U8], n: U64) -> I64
+}
+
+fn put8(p: Ptr[U8], at: Int, v: Int) !unsafe {
+    unsafe {
+        p.offset(at).write((v & 255).to[U8]())
+    }
+}
+
+fn put16(p: Ptr[U8], at: Int, v: Int) !unsafe {
+    put8(p, at, v)
+    put8(p, at + 1, v >> 8)
+}
+
+fn put32(p: Ptr[U8], at: Int, v: Int) !unsafe {
+    put16(p, at, v)
+    put16(p, at + 2, v >> 16)
+}
+
+fn get8(p: Ptr[U8], at: Int) -> Int !unsafe {
+    unsafe {
+        p.offset(at).read().to[Int]()
+    }
+}
+
+fn get32(p: Ptr[U8], at: Int) -> Int !unsafe {
+    get8(p, at) | (get8(p, at + 1) << 8) | (get8(p, at + 2) << 16) | (get8(p, at + 3) << 24)
+}
+
+fn write_all(p: Ptr[U8], n: Int) !ui !unsafe !ffi {
+    let fd = window.native_display()
+    var done = 0
+    unsafe {
+        while done < n {
+            let w = px_send(fd.to[I32](), p.offset(done), (n - done).to[U64](), 16384).to[Int]()
+            if w <= 0 {
+                return
+            }
+            done += w
+        }
+    }
+}
+
+// `SendEvent` of the 32-byte event `e` (filled by the caller) to the window; the event mask is empty, so it goes to the client that made it.
+fn send_event(e: Ptr[U8]) !ui !unsafe !ffi {
+    unsafe {
+        let r: Ptr[U8] = Ptr.alloc(44)
+        put8(r, 0, 25)
+        put16(r, 2, 11)
+        put32(r, 4, window.native_handle())
+        for i in 0..32 {
+            put8(r, 12 + i, get8(e, i))
+        }
+        write_all(r, 44)
+        r.free()
+        e.free()
+    }
+}
+
+// A key, button or motion event of type `kind`: `detail` is the keycode or button, `time` its time stamp, `state` the modifier and button mask.
+fn pointer_event(kind: Int, detail: Int, time: Int, x: Int, y: Int, state: Int) !ui !unsafe !ffi {
+    unsafe {
+        let e: Ptr[U8] = Ptr.alloc(32)
+        put8(e, 0, kind)
+        put8(e, 1, detail)
+        put32(e, 4, time)
+        put32(e, 12, window.native_handle())
+        put16(e, 24, x)
+        put16(e, 26, y)
+        put16(e, 28, state)
+        put8(e, 30, 1)
+        send_event(e)
+    }
+}
+
+// The keycode of a key given as Windows names it: the scan code, 256 above it when it is an extended key.
+fn keycode_of(vk: Int, scan: Int) -> Int {
+    if vk == 19 {
+        return 119 + 8
+    }
+    let ev = match scan {
+        284 => 96
+        285 => 97
+        309 => 98
+        311 => 99
+        312 => 100
+        327 => 102
+        328 => 103
+        329 => 104
+        331 => 105
+        333 => 106
+        335 => 107
+        336 => 108
+        337 => 109
+        338 => 110
+        339 => 111
+        347 => 125
+        348 => 126
+        349 => 127
+        _ => scan
+    }
+    ev + 8
+}
+
+pub fn key_down(vk: Int, scan: Int) !ui !unsafe !ffi {
+    pointer_event(2, keycode_of(vk, scan), 1, 0, 0, 0)
+}
+
+pub fn key_up(vk: Int, scan: Int) !ui !unsafe !ffi {
+    pointer_event(3, keycode_of(vk, scan), 1, 0, 0, 0)
+}
+
+pub fn key(vk: Int, scan: Int) !ui !unsafe !ffi {
+    key_down(vk, scan)
+    key_up(vk, scan)
+}
+
+// A key by keycode with the modifier mask the server would give it, and the time stamp that joins a release to the press after it as a repeat.
+pub fn raw_key(code: Int, down: Bool, state: Int, time: Int) !ui !unsafe !ffi {
+    pointer_event(if down { 2 } else { 3 }, code, time, 0, 0, state)
+}
+
+// The pointer moves to a place of the client area, in device pixels from the top left.
+pub fn mouse_move(x: Int, y: Int) !ui !unsafe !ffi {
+    pointer_event(6, 0, 1, x, y, 0)
+}
+
+pub fn motion(x: Int, y: Int, state: Int) !ui !unsafe !ffi {
+    pointer_event(6, 0, 1, x, y, state)
+}
+
+// Button 1 main, 2 middle, 3 secondary, 4 to 7 the wheel, 8 and 9 back and forward; `state` is what was held before.
+pub fn button(n: Int, down: Bool, x: Int, y: Int, state: Int) !ui !unsafe !ffi {
+    pointer_event(if down { 4 } else { 5 }, n, 1, x, y, state)
+}
+
+pub fn focus(inside: Bool) !ui !unsafe !ffi {
+    unsafe {
+        let e: Ptr[U8] = Ptr.alloc(32)
+        put8(e, 0, if inside { 9 } else { 10 })
+        put32(e, 4, window.native_handle())
+        send_event(e)
+    }
+}
+
+// The next reply from the display, read from the socket itself (events before it are dropped): the program must have read what is there
+// (a frame has run) and asks one thing at a time. Its 32 bytes and the data after them, or null.
+fn reply() -> Ptr[U8] !ui !unsafe !ffi {
+    let fd = window.native_display()
+    unsafe {
+        loop {
+            let head: Ptr[U8] = Ptr.alloc(32)
+            var got = 0
+            while got < 32 {
+                let n = px_read(fd.to[I32](), head.offset(got), (32 - got).to[U64]()).to[Int]()
+                if n <= 0 {
+                    head.free()
+                    return Ptr.null()
+                }
+                got += n
+            }
+            let t = get8(head, 0) & 127
+            if t == 1 {
+                let extra = 4 * get32(head, 4)
+                if extra == 0 {
+                    return head
+                }
+                let all: Ptr[U8] = Ptr.alloc(32 + extra)
+                for i in 0..32 {
+                    put8(all, i, get8(head, i))
+                }
+                head.free()
+                var have = 0
+                while have < extra {
+                    let n = px_read(fd.to[I32](), all.offset(32 + have), (extra - have).to[U64]()).to[Int]()
+                    if n <= 0 {
+                        all.free()
+                        return Ptr.null()
+                    }
+                    have += n
+                }
+                return all
+            }
+            head.free()
+            if t == 0 {
+                return Ptr.null()
+            }
+        }
+    }
+    Ptr.null()
+}
+
+// The atom of `name` (asks the server).
+pub fn atom(name: Str) -> Int !ui !unsafe !ffi {
+    let n = name.byte_len()
+    let units = 2 + (n + 3) / 4
+    unsafe {
+        let r: Ptr[U8] = Ptr.alloc(units * 4)
+        put8(r, 0, 16)
+        put16(r, 2, units)
+        put16(r, 4, n)
+        for i in 0..n {
+            put8(r, 8 + i, name.byte_at(i))
+        }
+        write_all(r, units * 4)
+        r.free()
+        let a = reply()
+        if a.is_null() {
+            return 0
+        }
+        let v = get32(a, 8)
+        a.free()
+        v
+    }
+}
+
+// The window manager's close button: `WM_DELETE_WINDOW` sent as a client message.
+pub fn request_close() !ui !unsafe !ffi {
+    let proto = atom("WM_PROTOCOLS")
+    let delete = atom("WM_DELETE_WINDOW")
+    unsafe {
+        let e: Ptr[U8] = Ptr.alloc(32)
+        put8(e, 0, 33)
+        put8(e, 1, 32)
+        put32(e, 4, window.native_handle())
+        put32(e, 8, proto)
+        put32(e, 12, delete)
+        send_event(e)
+    }
+}
+
+// The title the window's `_NET_WM_NAME` holds, read back from the server.
+pub fn title() -> Str !ui !unsafe !ffi {
+    let prop = atom("_NET_WM_NAME")
+    let utf8 = atom("UTF8_STRING")
+    unsafe {
+        let r: Ptr[U8] = Ptr.alloc(24)
+        put8(r, 0, 20)
+        put16(r, 2, 6)
+        put32(r, 4, window.native_handle())
+        put32(r, 8, prop)
+        put32(r, 12, utf8)
+        put32(r, 20, 64)
+        write_all(r, 24)
+        r.free()
+        let a = reply()
+        if a.is_null() {
+            return ""
+        }
+        let n = get32(a, 16)
+        var text = ""
+        if n > 0 {
+            var bytes: List[Int] = []
+            for i in 0..n {
+                bytes.push(get8(a, 32 + i))
+            }
+            match Str.from_bytes(bytes) {
+                some(s) => {
+                    text = s
+                }
+                none => {}
+            }
+        }
+        a.free()
+        text
+    }
+}

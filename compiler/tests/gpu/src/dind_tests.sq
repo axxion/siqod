@@ -1,0 +1,46 @@
+use pkg.dind
+// What `mark` writes for the workgroups 0 to x-1, 0 to y-1, 0 to z-1: cell `z * 32 + y * 8 + x` holds 100 + x + 10 y + 1000 z; every other cell is 0.
+fn want(x: Int, y: Int, z: Int) -> List[Int] {
+    var out: List[Int] = []
+    for k in 0..64 {
+        let cx = k % 8
+        let cy = (k / 8) % 4
+        let cz = k / 32
+        out.push(if cx < x and cy < y and cz < z { 100 + cx + cy * 10 + cz * 1000 } else { 0 })
+    }
+    out
+}
+test "an indirect dispatch runs the workgroups the buffer says, 3 by 2 by 1, 1 by 1 by 2 and 0" {
+    assert dind.run([3, 2, 1], false, (8, 4, 2), none).unwrap() == want(3, 2, 1)
+    assert dind.run([1, 1, 2], false, (8, 4, 2), none).unwrap() == want(1, 1, 2)
+    assert dind.run([0, 2, 1], false, (8, 4, 2), none).unwrap() == want(0, 0, 0)
+}
+test "the counts a dispatch before it wrote in the same pass are the ones it runs" {
+    assert dind.run([5, 3, 1], true, (8, 4, 2), none).unwrap() == want(5, 3, 1)
+}
+test "the counts are read when the dispatch runs, not when it is recorded" {
+    assert dind.run([1, 1, 1], false, (8, 4, 2), some([4, 2, 2, 0])).unwrap() == want(4, 2, 2)
+}
+test "a count above its cap runs the cap: 2^31, 2^32 - 1, and a count only one axis too large" {
+    assert dind.run([2147483648, 2, 1], false, (6, 4, 2), none).unwrap() == want(6, 2, 1)
+    assert dind.run([4294967295, 4294967295, 4294967295], false, (3, 2, 2), none).unwrap() == want(3, 2, 2)
+    assert dind.run([7, 2, 1], true, (4, 4, 2), none).unwrap() == want(4, 2, 1)
+}
+test "dispatch_indirect refuses a buffer without STORAGE, a bad offset, too few bytes and caps above 65535" {
+    let dev = gpu.soft().unwrap()
+    let lay = dind.layout()
+    let bad = dev.create_buffer_with(gpu.COPY_DST, gpu.u32s([1, 2, 3, 4]), "plain").unwrap()
+    let ok_buf = dev.create_buffer_with(gpu.STORAGE | gpu.COPY_DST, gpu.u32s([1, 2, 3, 4]), "args").unwrap()
+    let marker = dev.create_typed_compute_pipeline(gpu.TypedComputeDesc { label: "mark", shader: dind.mark_soft, workgroup: (4, 1, 1), layouts: [lay] }).unwrap()
+    for(buf, at, cx, code) in [(bad, 0, 1, "GPU120"), (ok_buf, 2, 1, "GPU120"), (ok_buf, 8, 1, "GPU120"), (ok_buf, 0, 65536, "GPU095"), (ok_buf, 0, -1, "GPU095")] {
+        var e = dev.encoder()
+        var c = e.begin_compute_pass()
+        c.set_pipeline(marker)
+        c.dispatch_indirect(buf, at, cx, 1, 1)
+        e.end_compute_pass(own c)
+        match e.finish() {
+            ok(_) => assert false
+            err(x) => assert x.code == code
+        }
+    }
+}

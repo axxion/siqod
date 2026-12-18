@@ -1,0 +1,410 @@
+// 9.691: litmus tests of `Atomic` on real threads. `litmus.sq TEST MODE ITERATIONS` runs one shape (`sb` store buffering, `mp` message passing,
+// `lb` load buffering, `iriw` independent reads of independent writes) over `Atomic` (MODE `atomic`: every operation is sequentially
+// consistent, so the forbidden outcome must never be seen) or over plain loads and stores of raw memory (MODE `plain`, the control: the same
+// accesses with no ordering, where a weak machine MAY show the outcome, so the test can fail). It prints
+// `litmus TEST MODE iterations N forbidden F outcomes ...` and nothing else. Native only: the interpreter runs a thread to its end at
+// the call, and the barrier below would wait for ever. Run by `compiler/tests/litmus.rs`.
+use std.env
+use std.io
+use std.task
+
+// All `n` threads call this with the same `k` (0, 1, 2, ..): none leaves before every one has arrived.
+fn sync(go:Atomic[Int],k:Int,n:Int){
+    let _a=go.add(1)
+    let want=n*(k+1)
+    while go.load()<want{
+    }
+}
+// Two cells that do not share a cache line (padding between them).
+fn two_cells()->(Atomic[Int],Atomic[Int],List[Atomic[Int]]){
+    let x=Atomic.new(0)
+    var pad:List[Atomic[Int]]=[]
+    for _ in 0..24{
+        pad.push(Atomic.new(0))
+    }
+    let y=Atomic.new(0)
+    (x,y,pad)
+}
+fn tally(a:List[Int],b:List[Int])->List[Int]{
+    var t=[0,0,0,0]
+    for i in 0..a.len(){
+        t[a[i]*2+b[i]]+=1
+    }
+    t
+}
+// ---- store buffering: T0 `x=1; r1=y`, T1 `y=1; r2=x`. Forbidden under sequential consistency: r1=0 and r2=0.
+fn sb_atomic(iters:Int)->List[Int]{
+    let(x,y,pad)=two_cells()
+    let go=Atomic.new(0)
+    let t0=task.spawn_thread(||{
+        var r:List[Int]=List.with_capacity(iters)
+        for i in 0..iters{
+            sync(go,2*i,2)
+            x.store(0)
+            y.store(0)
+            sync(go,2*i+1,2)
+            x.store(1)
+            r.push(y.load())
+        }
+        r
+    })
+    let t1=task.spawn_thread(||{
+        var r:List[Int]=List.with_capacity(iters)
+        for i in 0..iters{
+            sync(go,2*i,2)
+            sync(go,2*i+1,2)
+            y.store(1)
+            r.push(x.load())
+        }
+        r
+    })
+    let _p=pad.len()
+    tally(t0.join(),t1.join())
+}
+fn sb_plain(iters:Int)->List[Int]!unsafe{
+    let mem:Ptr[Int]=unsafe{Ptr.alloc(64)}
+    let base=mem.addr()
+    let go=Atomic.new(0)
+    let t0=task.spawn_thread(||{
+        let m:Ptr[Int]=unsafe{Ptr.from_addr(base)}
+        var r:List[Int]=List.with_capacity(iters)
+        for i in 0..iters{
+            sync(go,2*i,2)
+            unsafe{
+                m.write_volatile(0)
+                m.offset(32).write_volatile(0)
+            }
+            sync(go,2*i+1,2)
+            unsafe{
+                m.write_volatile(1)
+                r.push(m.offset(32).read_volatile())
+            }
+        }
+        r
+    })
+    let t1=task.spawn_thread(||{
+        let m:Ptr[Int]=unsafe{Ptr.from_addr(base)}
+        var r:List[Int]=List.with_capacity(iters)
+        for i in 0..iters{
+            sync(go,2*i,2)
+            sync(go,2*i+1,2)
+            unsafe{
+                m.offset(32).write_volatile(1)
+                r.push(m.read_volatile())
+            }
+        }
+        r
+    })
+    let out=tally(t0.join(),t1.join())
+    unsafe{mem.free()}
+    out
+}
+// ---- message passing: T0 `x=1; y=1`, T1 `r1=y; r2=x`. Forbidden: r1=1 and r2=0 (the flag seen, the data not).
+fn mp_atomic(iters:Int)->List[Int]{
+    let(x,y,pad)=two_cells()
+    let go=Atomic.new(0)
+    let t0=task.spawn_thread(||{
+        var r:List[Int]=List.with_capacity(iters)
+        for i in 0..iters{
+            sync(go,2*i,2)
+            x.store(0)
+            y.store(0)
+            sync(go,2*i+1,2)
+            x.store(1)
+            y.store(1)
+            r.push(0)
+        }
+        r
+    })
+    let t1=task.spawn_thread(||{
+        var r:List[Int]=List.with_capacity(iters)
+        for i in 0..iters{
+            sync(go,2*i,2)
+            sync(go,2*i+1,2)
+            let flag=y.load()
+            let data=x.load()
+            r.push(flag*2+data)
+        }
+        r
+    })
+    let _p=pad.len()
+    let a=t0.join()
+    let b=t1.join()
+    var t=[0,0,0,0]
+    for i in 0..a.len(){
+        t[b[i]]+=1
+    }
+    t
+}
+fn mp_plain(iters:Int)->List[Int]!unsafe{
+    let mem:Ptr[Int]=unsafe{Ptr.alloc(64)}
+    let base=mem.addr()
+    let go=Atomic.new(0)
+    let t0=task.spawn_thread(||{
+        let m:Ptr[Int]=unsafe{Ptr.from_addr(base)}
+        var r:List[Int]=List.with_capacity(iters)
+        for i in 0..iters{
+            sync(go,2*i,2)
+            unsafe{
+                m.write_volatile(0)
+                m.offset(32).write_volatile(0)
+            }
+            sync(go,2*i+1,2)
+            unsafe{
+                m.write_volatile(1)
+                m.offset(32).write_volatile(1)
+            }
+            r.push(0)
+        }
+        r
+    })
+    let t1=task.spawn_thread(||{
+        let m:Ptr[Int]=unsafe{Ptr.from_addr(base)}
+        var r:List[Int]=List.with_capacity(iters)
+        for i in 0..iters{
+            sync(go,2*i,2)
+            sync(go,2*i+1,2)
+            var flag=0
+            var data=0
+            unsafe{
+                flag=m.offset(32).read_volatile()
+                data=m.read_volatile()
+            }
+            r.push(flag*2+data)
+        }
+        r
+    })
+    let _a=t0.join()
+    let b=t1.join()
+    var t=[0,0,0,0]
+    for v in b{
+        t[v]+=1
+    }
+    unsafe{mem.free()}
+    t
+}
+// ---- load buffering: T0 `r1=y; x=1`, T1 `r2=x; y=1`. Forbidden: r1=1 and r2=1 (each load saw the other thread's later store).
+fn lb_atomic(iters:Int)->List[Int]{
+    let(x,y,pad)=two_cells()
+    let go=Atomic.new(0)
+    let t0=task.spawn_thread(||{
+        var r:List[Int]=List.with_capacity(iters)
+        for i in 0..iters{
+            sync(go,2*i,2)
+            x.store(0)
+            y.store(0)
+            sync(go,2*i+1,2)
+            r.push(y.load())
+            x.store(1)
+        }
+        r
+    })
+    let t1=task.spawn_thread(||{
+        var r:List[Int]=List.with_capacity(iters)
+        for i in 0..iters{
+            sync(go,2*i,2)
+            sync(go,2*i+1,2)
+            r.push(x.load())
+            y.store(1)
+        }
+        r
+    })
+    let _p=pad.len()
+    tally(t0.join(),t1.join())
+}
+fn lb_plain(iters:Int)->List[Int]!unsafe{
+    let mem:Ptr[Int]=unsafe{Ptr.alloc(64)}
+    let base=mem.addr()
+    let go=Atomic.new(0)
+    let t0=task.spawn_thread(||{
+        let m:Ptr[Int]=unsafe{Ptr.from_addr(base)}
+        var r:List[Int]=List.with_capacity(iters)
+        for i in 0..iters{
+            sync(go,2*i,2)
+            unsafe{
+                m.write_volatile(0)
+                m.offset(32).write_volatile(0)
+            }
+            sync(go,2*i+1,2)
+            unsafe{
+                r.push(m.offset(32).read_volatile())
+                m.write_volatile(1)
+            }
+        }
+        r
+    })
+    let t1=task.spawn_thread(||{
+        let m:Ptr[Int]=unsafe{Ptr.from_addr(base)}
+        var r:List[Int]=List.with_capacity(iters)
+        for i in 0..iters{
+            sync(go,2*i,2)
+            sync(go,2*i+1,2)
+            unsafe{
+                r.push(m.read_volatile())
+                m.offset(32).write_volatile(1)
+            }
+        }
+        r
+    })
+    let out=tally(t0.join(),t1.join())
+    unsafe{mem.free()}
+    out
+}
+// ---- independent reads of independent writes: T0 `x=1`, T1 `y=1`, T2 `r1=x; r2=y`, T3 `r3=y; r4=x`. Forbidden: r1=1, r2=0, r3=1, r4=0 (the two
+// readers disagree about which write came first). The outcome is counted in `t[0]`; the other places hold the readers' pairs (T2 then T3: 4 values each).
+fn iriw_atomic(iters:Int)->List[Int]{
+    let(x,y,pad)=two_cells()
+    let go=Atomic.new(0)
+    let w0=task.spawn_thread(||{
+        for i in 0..iters{
+            sync(go,2*i,4)
+            sync(go,2*i+1,4)
+            x.store(1)
+        }
+        0
+    })
+    let w1=task.spawn_thread(||{
+        for i in 0..iters{
+            sync(go,2*i,4)
+            sync(go,2*i+1,4)
+            y.store(1)
+        }
+        0
+    })
+    let r0=task.spawn_thread(||{
+        var r:List[Int]=List.with_capacity(iters)
+        for i in 0..iters{
+            sync(go,2*i,4)
+            sync(go,2*i+1,4)
+            let a=x.load()
+            let b=y.load()
+            r.push(a*2+b)
+        }
+        r
+    })
+    let r1=task.spawn_thread(||{
+        var r:List[Int]=List.with_capacity(iters)
+        for i in 0..iters{
+            // The cells are cleared by this thread, between the two barriers.
+            sync(go,2*i,4)
+            x.store(0)
+            y.store(0)
+            sync(go,2*i+1,4)
+            let a=y.load()
+            let b=x.load()
+            r.push(a*2+b)
+        }
+        r
+    })
+    let _p=pad.len()
+    let _a=w0.join()
+    let _b=w1.join()
+    iriw_count(r0.join(),r1.join())
+}
+fn iriw_count(a:List[Int],b:List[Int])->List[Int]{
+    // a: x*2+y seen by T2 (3 means both writes seen... in the order x then y: x=1,y=0 is 2). b: y*2+x seen by T3 (y=1,x=0 is 2).
+    var t=[0,0,0,0]
+    for i in 0..a.len(){
+        if a[i]==2 and b[i]==2{
+            t[0]+=1
+        }else{
+            t[1]+=1
+        }
+    }
+    t
+}
+fn iriw_plain(iters:Int)->List[Int]!unsafe{
+    let mem:Ptr[Int]=unsafe{Ptr.alloc(64)}
+    let base=mem.addr()
+    let go=Atomic.new(0)
+    let w0=task.spawn_thread(||{
+        let m:Ptr[Int]=unsafe{Ptr.from_addr(base)}
+        for i in 0..iters{
+            sync(go,2*i,4)
+            sync(go,2*i+1,4)
+            unsafe{m.write_volatile(1)}
+        }
+        0
+    })
+    let w1=task.spawn_thread(||{
+        let m:Ptr[Int]=unsafe{Ptr.from_addr(base)}
+        for i in 0..iters{
+            sync(go,2*i,4)
+            sync(go,2*i+1,4)
+            unsafe{m.offset(32).write_volatile(1)}
+        }
+        0
+    })
+    let r0=task.spawn_thread(||{
+        let m:Ptr[Int]=unsafe{Ptr.from_addr(base)}
+        var r:List[Int]=List.with_capacity(iters)
+        for i in 0..iters{
+            sync(go,2*i,4)
+            sync(go,2*i+1,4)
+            var a=0
+            var b=0
+            unsafe{
+                a=m.read_volatile()
+                b=m.offset(32).read_volatile()
+            }
+            r.push(a*2+b)
+        }
+        r
+    })
+    let r1=task.spawn_thread(||{
+        let m:Ptr[Int]=unsafe{Ptr.from_addr(base)}
+        var r:List[Int]=List.with_capacity(iters)
+        for i in 0..iters{
+            sync(go,2*i,4)
+            unsafe{
+                m.write_volatile(0)
+                m.offset(32).write_volatile(0)
+            }
+            sync(go,2*i+1,4)
+            var a=0
+            var b=0
+            unsafe{
+                a=m.offset(32).read_volatile()
+                b=m.read_volatile()
+            }
+            r.push(a*2+b)
+        }
+        r
+    })
+    let _a=w0.join()
+    let _b=w1.join()
+    let out=iriw_count(r0.join(),r1.join())
+    unsafe{mem.free()}
+    out
+}
+// The count of the forbidden outcome, from the table each test returns.
+fn forbidden(test:Str,t:List[Int])->Int{
+    match test{
+        "sb"=>t[0]
+        "mp"=>t[2]
+        "lb"=>t[3]
+        _=>t[0]
+    }
+}
+pub fn main()!io!env:args!unsafe{
+    let a=env.args()
+    if a.len()<3{
+        io.print("usage: litmus TEST(sb|mp|lb|iriw) MODE(atomic|plain) ITERATIONS")
+        return
+    }
+    let test=a[0]
+    let mode=a[1]
+    let iters=a[2].parse_int().unwrap_or(0)
+    let t=match(test,mode){
+        ("sb","atomic")=>sb_atomic(iters)
+        ("sb","plain")=>sb_plain(iters)
+        ("mp","atomic")=>mp_atomic(iters)
+        ("mp","plain")=>mp_plain(iters)
+        ("lb","atomic")=>lb_atomic(iters)
+        ("lb","plain")=>lb_plain(iters)
+        ("iriw","atomic")=>iriw_atomic(iters)
+        ("iriw","plain")=>iriw_plain(iters)
+        _=>[-1,-1,-1,-1]
+    }
+    io.print("litmus {test} {mode} iterations {iters} forbidden {forbidden(test,t)} outcomes {t[0]} {t[1]} {t[2]} {t[3]}")
+}

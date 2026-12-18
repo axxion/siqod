@@ -1,0 +1,3733 @@
+// HTTP/1.1 over std.net: a client that keeps connections open between requests (`http.client()`)
+// and a server that answers each connection in its own task. Bodies are bytes; `text()` reads
+// them as text. `https` URLs go over TLS 1.3 (std.tls), checked against the system's roots
+// unless the client says otherwise; `listen_tls` serves HTTPS.
+/// A request, as a server handler receives it.
+pub struct Request{
+pub method:Str
+/// The path, still percent-encoded, without the query.
+pub path:Str
+/// The query string without `?`; `url.query(req.query)` splits it.
+pub query:Str
+pub headers:List[(Str,Str)]
+pub body:Bytes
+}
+/// A response, as the client receives it and a handler returns it.
+pub struct Response{
+pub status:Int
+pub headers:List[(Str,Str)]
+pub body:Bytes
+}
+/// Why an exchange failed.
+@derive(Eq,Show)
+pub enum Err{
+Net(net.Err)
+/// TLS failed (`https`): the server's certificate is not trusted, or the protocol failed.
+Tls(tls.Err)
+/// The URL cannot be fetched: why.
+Url(Str)
+/// The peer did not speak HTTP/1.x: what was wrong.
+Bad(Str)
+}
+impl http.Err{
+/// The error as one line of text (the `Show` text where no sentence says more): `e.text()`, or `"{e}"`.
+pub fn text(self)->Str{
+"{self}"
+}
+/// Whether the failure of `Server.next` or `serve` is the listener's, so that a loop that calls `next` again stops: a socket failure that `net.Err.is_fatal` says is fatal. A request that was not HTTP (`Bad`), a TLS failure or a URL are one connection's and the loop goes on. Not exact for `next`: it also reads the request, so a `Net(Other)` from that read says true too; `serve` is the loop that has no such case.
+pub fn is_fatal(self)->Bool{
+match self{
+Net(e)=>e.is_fatal()
+_=>false
+}
+}
+}
+impl http.Request{
+/// The first header called `name`, in any case.
+pub fn header(self,name:Str)->Opt[Str]{
+http.find_header(self.headers,name)
+}
+/// The address the request came from, `"1.2.3.4:5678"` or `"[::1]:5678"`: the server sets it on every request it reads (HTTP/1.1, HTTP/2, the request a WebSocket starts from) from the socket, so it is the peer of the connection (a proxy's, behind one), not what a header says. `""` for a request nobody read from a connection (one made by hand, or over a network for tests). It is kept as the pseudo header `:remote-addr` of `headers` (no peer can send one), which a client never sends on.
+pub fn remote_addr(self)->Str{
+http.find_header(self.headers,":remote-addr").unwrap_or("")
+}
+/// The body as text (U+FFFD for bytes that are not UTF-8).
+pub fn text(self)->Str{
+http.text_of(self.body)
+}
+}
+impl http.Response{
+/// The first header called `name`, in any case.
+pub fn header(self,name:Str)->Opt[Str]{
+http.find_header(self.headers,name)
+}
+/// The body as text (U+FFFD for bytes that are not UTF-8).
+pub fn text(self)->Str{
+http.text_of(self.body)
+}
+/// The response with trailers: fields sent after the body (HTTP/2 only: an HTTP/1.1 connection sends none). A server's handler returns it; `Content-Length` and the body are not affected.
+pub fn with_trailers(self,fields:List[(Str,Str)])->http.Response{
+http.Response{status:self.status,headers:self.headers+fields.map(|f|(http.TRAILER_PREFIX+f.0,f.1)),body:self.body}
+}
+/// The response with the header `name` set to `value` (replacing one of that name).
+pub fn set(self,name:Str,value:Str)->http.Response{
+let want=name.lower()
+http.Response{status:self.status,headers:self.headers.filter(_.0.lower()!=want)+[(name,value)],body:self.body}
+}
+}
+/// A response with a text body (`text/plain`, or `application/json` when it looks like JSON).
+pub fn reply(status:Int,body:Str)->http.Response{
+http.Response{status:status,headers:[("Content-Type",http.kind_of(body))],body:body.to_bytes()}
+}
+/// A response with a body of bytes of the given `Content-Type`.
+pub fn reply_bytes(status:Int,kind:Str,body:Bytes)->http.Response{
+http.Response{status:status,headers:[("Content-Type",kind)],body:body}
+}
+/// `GET url`, on a connection of its own.
+pub fn get(target:Str)->Res[http.Response,http.Err]!net{
+http.once("GET",target,[],Bytes.of([]))
+}
+/// `POST url` with `body` (`application/json` when it looks like JSON, else `text/plain`).
+pub fn post(target:Str,body:Str)->Res[http.Response,http.Err]!net{
+http.once("POST",target,[("Content-Type",http.kind_of(body))],body.to_bytes())
+}
+/// Any request, on a connection of its own; `Host`, `Content-Length` (or, when `headers` ask for
+/// it, chunked framing) and `Connection` are added.
+pub fn send(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes)->Res[http.Response,http.Err]!net{
+http.once(method,target,headers,body)
+}
+/// `get` with a time limit: the milliseconds connecting, or waiting for each read or write, may take (`Err(Net(Timeout))`; `get` allows `http.TIMEOUT`).
+pub fn get_within(target:Str,ms:Int)->Res[http.Response,http.Err]!net{
+http.once_within("GET",target,[],Bytes.of([]),ms)
+}
+/// `post` with a time limit, as `get_within`.
+pub fn post_within(target:Str,body:Str,ms:Int)->Res[http.Response,http.Err]!net{
+http.once_within("POST",target,[("Content-Type",http.kind_of(body))],body.to_bytes(),ms)
+}
+/// `send` with a time limit, as `get_within`.
+pub fn send_within(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes,ms:Int)->Res[http.Response,http.Err]!net{
+http.once_within(method,target,headers,body,ms)
+}
+/// The time a client waits by default for a connection or for each read or write, in milliseconds (`Client.timeout`; 0 there means no limit).
+pub const TIMEOUT:Int=30000
+fn once(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes)->Res[http.Response,http.Err]!net{
+http.once_within(method,target,headers,body,http.TIMEOUT)
+}
+fn once_within(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes,ms:Int)->Res[http.Response,http.Err]!net{
+var c=http.Client{idle:[],keep:false,timeout:ms,tls_options:tls.options(),h2:http.H2Mode.Auto,h2_options:h2.options(),lenient_lines:false,conns:[],max_idle_per_host:0,max_idle:0,idle_ms:0,retried:0}
+c.send(method,target,headers,body)
+}
+/// A client that keeps a connection open to each server it talks to (HTTP keep-alive), so that
+/// later requests to it skip connecting.
+pub struct Client{
+priv idle:List[http.Idle]
+priv keep:Bool
+/// The most kept connections to one server (HTTP/1.1 and HTTP/2 together; the oldest of them is closed past it): `http.POOL_PER_HOST` at first, 0 is no limit.
+pub max_idle_per_host:Int
+/// The most kept connections in all (the oldest is closed past it): `http.POOL_IDLE` at first, 0 is no limit.
+pub max_idle:Int
+/// Milliseconds a kept connection may wait: one that waited longer is closed when the pool is next looked at (a request, or a connection being kept) instead of being tried, by the monotonic clock `task.sys_now` (so `siq test --sim` drives it). `http.POOL_IDLE_MS` at first, 0 is no limit.
+pub idle_ms:Int
+/// How many requests went again on a new connection because the kept one they were first sent on was dead (a count for measuring; the rule is on `Client.send`).
+pub retried:Int
+/// Milliseconds connecting, or waiting for each read or write, may take: 30000 at first (`http.TIMEOUT`), 0 is no limit.
+pub timeout:Int
+/// How `https` servers are checked (`tls.options()`: against the system's roots, read once).
+pub tls_options:tls.Options
+/// Whether `https` servers that speak HTTP/2 are asked for it (`Auto`, at first), never (`Off`), or always (`Only`; `http` then is HTTP/2 with prior knowledge).
+pub h2:http.H2Mode
+/// The limits and settings of HTTP/2 connections.
+pub h2_options:h2.Options
+/// Whether a response head may end its lines with a bare LF (RFC 9112 2.2 allows it to a reader that is willing); off at first: a bare LF or a bare CR in a head is an error.
+pub lenient_lines:Bool
+priv conns:List[(Str,http.H2Conn)]
+}
+/// What `client()` starts with for `Client.max_idle_per_host`, `max_idle` and `idle_ms`. Each is the smallest value that loses nothing in the
+/// measurement of 9.270 (docs/tasks.md): one kept connection per server is the most any request path produced once `send_all` stopped dialing past a
+/// kept one; 32 kept connections open as many connections as no limit does over 200 servers (16 open 1.6 percent more, 8 open 4 percent more); 3000 ms is where the connections
+/// opened plus the attempts wasted on dead ones are least, in a model where servers close after 0.5 to 6 s.
+pub const POOL_PER_HOST:Int=1
+pub const POOL_IDLE:Int=32
+pub const POOL_IDLE_MS:Int=3000
+// A kept HTTP/1.1 connection: the server it is for, the connection and when it was parked (`task.sys_now`).
+struct Idle{
+key:Str
+st:http.Stream
+at:Int
+}
+/// A client with no connection open yet.
+pub fn client()->http.Client{
+http.Client{idle:[],keep:true,timeout:http.TIMEOUT,tls_options:tls.options(),h2:http.H2Mode.Auto,h2_options:h2.options(),lenient_lines:false,conns:[],max_idle_per_host:http.POOL_PER_HOST,max_idle:http.POOL_IDLE,idle_ms:http.POOL_IDLE_MS,retried:0}
+}
+impl http.Client{
+/// The client that accepts (`true`) or refuses (`false`, at first) a response head whose lines end with a bare LF; a bare CR in a head is refused either way.
+pub fn with_lenient_lines(self,on:Bool)->http.Client{
+var c=self
+c.lenient_lines=on
+c
+}
+/// `GET url`.
+pub fn get(mut self,target:Str)->Res[http.Response,http.Err]!net{
+self.send("GET",target,[],Bytes.of([]))
+}
+/// `POST url` with a text body, as `http.post`.
+pub fn post(mut self,target:Str,body:Str)->Res[http.Response,http.Err]!net{
+self.send("POST",target,[("Content-Type",http.kind_of(body))],body.to_bytes())
+}
+/// Any request, as `http.send`, on an open connection to the server when there is one.
+pub fn send(mut self,method:Str,target:Str,headers:List[(Str,Str)],body:Bytes)->Res[http.Response,http.Err]!net{
+let u=match url.parse(target){
+ok(u)=>u
+err(why)=>return err(http.Err.Url(why))
+}
+let secure=u.scheme=="https"
+if u.scheme!="http"and not secure{
+return err(http.Err.Url("only http and https are supported, not {u.scheme}"))
+}
+match http.check_request(method,headers){
+ok(_)=>{}
+err(why)=>return err(http.Err.Bad(why))
+}
+let host=if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"}
+// Kept connections are found by scheme and host.
+let key="{u.scheme}://{host}"
+// An HTTP/2 connection kept for this server carries the request.
+if self.h2!=http.H2Mode.Off{
+self.expire()
+let k=self.conn_at(key)
+if k>=0{
+var hc=self.conns.remove(k).1
+let got=http.h2_run(mut hc,[http.Call{method:method,url:target,headers:headers,body:body}])
+self.keep_h2(key,hc,got)
+// A connection the server closed meanwhile: the request goes again on a new one, once, if its method is idempotent (RFC 9110 9.2.2).
+let stale=match got[0]{
+ok(_)=>false
+err(e)=>e==http.Err.Net(net.Err.Reset)
+}
+if not stale or not http.idempotent(method){
+let call=http.Call{method:method,url:target,headers:headers,body:body}
+return self.retry_h2(u,secure,key,[call],got)[0]
+}
+self.retried+=1
+}
+}
+var head=["{method} {u.target()} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: siqod\r\n"]
+if not self.keep{
+head.push("Connection: close\r\n")
+}
+let sized=body.len()>0 or method=="POST"or method=="PUT"or method=="PATCH"
+let message=http.encode(head,headers,body,sized,false)
+let head_only=method=="HEAD"
+// A kept connection may have been closed by the server meanwhile. The request goes again, once, on a new connection, when all of this holds
+// (RFC 9110 9.3.1, 9.2.2): the connection was a kept one (a new one is never tried again), the error is the peer's close or reset, no byte of the
+// response had arrived, and the method is idempotent (`POST` and `PATCH` are not: the server may have acted on them, so the caller gets the error).
+let idem=http.idempotent(method)
+self.expire()
+match self.take_idle(key){
+some(conn)=>{
+var c=conn
+let(res,seen)=http.exchange(mut c,message,head_only,self.lenient_lines)
+match res{
+ok((resp,again))=>{
+self.done(key,c,again)
+return ok(resp)
+}
+err(e)=>{
+c.close()
+if e!=http.Err.Net(net.Err.Reset)or seen or not idem{
+return err(e)
+}
+self.retried+=1
+}
+}
+}
+none=>{}
+}
+let(conn,is_h2)=self.dial(u,secure)?
+var c=conn
+if is_h2{
+var hc=http.h2_client_conn(c,self.h2_options)
+let call=http.Call{method:method,url:target,headers:headers,body:body}
+let got=http.h2_run(mut hc,[call])
+self.keep_h2(key,hc,got)
+return self.retry_h2(u,secure,key,[call],got)[0]
+}
+let(res,_seen)=http.exchange(mut c,message,head_only,self.lenient_lines)
+match res{
+ok((resp,again))=>{
+self.done(key,c,again)
+ok(resp)
+}
+err(e)=>{
+c.close()
+err(e)
+}
+}
+}
+/// Opens a tunnel on an HTTP/2 connection (RFC 8441): a request `CONNECT` with `:protocol` (`"websocket"`) for the `http` or `https` URL `target`, with `headers` (names in any case), once the server's settings say that it allows extended CONNECT. The connection is the kept one to that server when there is one (a kept connection the server has closed meanwhile is replaced by a new one), else a new one (this client's `h2` mode: `Off` is an error, `Auto` takes HTTP/2 where ALPN agrees on it, `Only` is h2c with prior knowledge on `http`). `Err(Bad(http.NO_H2))` when the server speaks no HTTP/2, `Err(Bad(http.NO_CONNECT))` when it does not allow extended CONNECT (the connection is kept for ordinary requests), another `Bad` when it answered with a status outside 2xx. The tunnel has the connection to itself until `release` gives it back.
+pub fn tunnel(mut self,target:Str,protocol:Str,headers:List[(Str,Str)])->Res[http.H2Tunnel,http.Err]!net{
+let u=match url.parse(target){
+ok(u)=>u
+err(why)=>return err(http.Err.Url(why))
+}
+let secure=u.scheme=="https"
+if u.scheme!="http"and not secure{
+return err(http.Err.Url("only http and https are supported, not {u.scheme}"))
+}
+if self.h2==http.H2Mode.Off{
+return err(http.Err.Bad(http.NO_H2))
+}
+match http.check_headers(headers){
+ok(_)=>{}
+err(why)=>return err(http.Err.Bad(why))
+}
+let host=if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"}
+let key="{u.scheme}://{host}"
+self.expire()
+let k=self.conn_at(key)
+if k>=0{
+let kept=self.conns.remove(k).1
+match self.open_tunnel(u,key,kept,protocol,headers){
+ok(t)=>return ok(t)
+err(http.Err.Net(net.Err.Timeout))=>return err(http.Err.Net(net.Err.Timeout))
+// The server closed the kept connection meanwhile: once more, on a new one.
+err(http.Err.Net(_))=>{}
+err(e)=>return err(e)
+}
+}
+let(st,is_h2)=self.dial(u,secure)?
+if not is_h2{
+var s=st
+s.close()
+return err(http.Err.Bad(http.NO_H2))
+}
+self.open_tunnel(u,key,http.h2_client_conn(st,self.h2_options),protocol,headers)
+}
+// The request for a tunnel on `hc` (a connection of this client): its settings first, then the stream and the answer head; the connection is closed when it fails and kept for ordinary requests when the server refuses.
+fn open_tunnel(mut self,u:url.Url,key:Str,conn:http.H2Conn,protocol:Str,headers:List[(Str,Str)])->Res[http.H2Tunnel,http.Err]!net{
+var hc=conn
+while not hc.core.has_peer_settings(){
+match hc.pump_in(){
+ok(_)=>{}
+err(e)=>{
+hc.close()
+return err(e)
+}
+}
+}
+if not hc.core.peer_connect(){
+self.keep_h2(key,hc,[])
+return err(http.Err.Bad(http.NO_CONNECT))
+}
+var f=[(":method","CONNECT"),(":protocol",protocol),(":scheme",u.scheme),(":path",u.target()),(":authority",key[u.scheme.len()+3..key.len()])]
+for(n,v)in headers{
+let l=n.lower()
+if http.h1_only(l){
+continue
+}
+f.push((l,v))
+}
+let sid=match hc.core.open(f,false){
+ok(i)=>i
+err(e)=>{
+self.keep_h2(key,hc,[])
+return err(http.Err.Bad("HTTP/2: {e.why}"))
+}
+}
+hc.tuns.insert(sid,http.new_tunbuf())
+loop{
+match hc.tuns.get(sid){
+some(b)=>{
+if b.headed or b.end{
+break
+}
+}
+none=>break
+}
+match hc.pump_in(){
+ok(_)=>{}
+err(e)=>{
+hc.close()
+return err(e)
+}
+}
+}
+let b=hc.tuns.get(sid).unwrap_or(http.new_tunbuf())
+if not b.headed or b.status<200 or b.status>299{
+hc.tuns.remove(sid)
+hc.core.reset(sid,h2.CANCEL)
+let _f=hc.flush()
+self.keep_h2(key,hc,[])
+if not b.headed{
+return err(http.Err.Bad("HTTP/2: the stream was reset before the server answered"))
+}
+return err(http.Err.Bad("the server answered {b.status}, not 200"))
+}
+ok(http.H2Tunnel{cell:Shared.new(some(hc)),sid:sid,solo:false,key:key,status:b.status,fields:b.fields,sock:hc.st.c,stop:none,stop_at:0})
+}
+// The calls whose answers say the server did not handle them are sent again, up to twice, each time on a new connection (an unsent one whatever its method, a refused one when its method is idempotent): the answers in the order of `calls`, with the new ones in place of the old.
+fn retry_h2(mut self,u:url.Url,secure:Bool,key:Str,calls:List[http.Call],got:List[Res[http.Response,http.Err]])->List[Res[http.Response,http.Err]]!net{
+var results=got
+for _round in 0..2{
+var idx:List[Int]=[]
+for i in 0..calls.len(){
+match results[i]{
+err(http.Err.Bad(w))=>{
+if w==http.H2_UNSENT or(w==http.H2_REFUSED and http.idempotent(calls[i].method)){
+idx.push(i)
+}
+}
+_=>{}
+}
+}
+if idx.is_empty(){
+break
+}
+match self.dial(u,secure){
+ok((st,true))=>{
+var h=http.h2_client_conn(st,self.h2_options)
+let again=http.h2_run(mut h,idx.map(|j|calls[j]))
+for(n,j)in idx.enumerate(){
+results[j]=again[n]
+}
+self.keep_h2(key,h,again)
+}
+ok((st,false))=>{
+var s=st
+s.close()
+break
+}
+err(_)=>break
+}
+}
+results
+}
+// A new connection to the server of `u`: TLS for `https`, and whether the talk on it is HTTP/2 (agreed by ALPN, or prior knowledge on `http` with `Only`).
+fn dial(mut self,u:url.Url,secure:Bool)->Res[(http.Stream,Bool),http.Err]!net{
+let alpn=match self.h2{
+http.H2Mode.Off=>["http/1.1"]
+http.H2Mode.Only=>["h2"]
+http.H2Mode.Auto=>["h2","http/1.1"]
+}
+let up=http.open(u.host,u.port,secure,self.timeout,mut self.tls_options,alpn)?
+let conn=up.conn()
+let t=up.tls()
+let c=http.Stream{c:conn,t:t}
+match t{
+some(x)=>{
+if x.protocol()=="h2"{
+return ok((c,true))
+}
+if self.h2==http.H2Mode.Only{
+conn.close()
+return err(http.Err.Bad("the server did not choose h2"))
+}
+ok((c,false))
+}
+none=>ok((c,self.h2==http.H2Mode.Only and not secure))
+}
+}
+fn conn_at(self,key:Str)->Int{
+for i in 0..self.conns.len(){
+if self.conns[i].0==key{
+return i
+}
+}
+-1
+}
+// Keeps an HTTP/2 connection that is still good for later requests.
+fn keep_h2(mut self,key:Str,hc:http.H2Conn,results:List[Res[http.Response,http.Err]])!net{
+var h=hc
+if self.keep and not h.core.is_dead()and not h.core.peer_gone()and results.all(_.is_ok()){
+self.park_h2(key,h)
+}else{
+h.st.close()
+}
+}
+// Keeps an HTTP/2 connection: the pool's limits are applied first (the oldest connections are closed to make room).
+fn park_h2(mut self,key:Str,hc:http.H2Conn)!net{
+var h=hc
+self.make_room(key)
+h.idle_at=task.sys_now()
+self.conns.push((key,h))
+}
+// Keeps an HTTP/1.1 connection.
+fn park(mut self,key:Str,s:http.Stream)!net{
+self.make_room(key)
+self.idle.push(http.Idle{key:key,st:s,at:task.sys_now()})
+}
+// Closes the kept connections that waited longer than `idle_ms` (both lists are in the order they were kept, the oldest first).
+fn expire(mut self)!net{
+if self.idle_ms<=0{
+return
+}
+let now=task.sys_now()
+let ns=self.idle_ms*1000000
+while not self.idle.is_empty()and now-self.idle[0].at>ns{
+var s=self.idle.remove(0).st
+s.close()
+}
+while not self.conns.is_empty()and now-self.conns[0].1.idle_at>ns{
+var h=self.conns.remove(0).1
+h.close()
+}
+}
+// Whether an HTTP/1.1 connection to `key` is kept.
+fn has_idle(self,key:Str)->Bool{
+for e in self.idle{
+if e.key==key{
+return true
+}
+}
+false
+}
+// The newest kept HTTP/1.1 connection to `key`, taken out of the pool (the newest is the one the server is least likely to have closed).
+fn take_idle(mut self,key:Str)->Opt[http.Stream]{
+var i=self.idle.len()
+while i>0{
+i-=1
+if self.idle[i].key==key{
+return some(self.idle.remove(i).st)
+}
+}
+none
+}
+// Room for one more kept connection to `key`: while the server has `max_idle_per_host` of them or the pool `max_idle`, the oldest is closed.
+fn make_room(mut self,key:Str)!net{
+self.expire()
+if self.max_idle_per_host>0{
+while self.kept_at(key)>=self.max_idle_per_host and self.drop_oldest(key){
+}
+}
+if self.max_idle>0{
+while self.idle.len()+self.conns.len()>=self.max_idle and self.drop_oldest(""){
+}
+}
+}
+// How many connections are kept for `key`.
+fn kept_at(self,key:Str)->Int{
+var n=0
+for e in self.idle{
+if e.key==key{
+n+=1
+}
+}
+for(k,_h)in self.conns{
+if k==key{
+n+=1
+}
+}
+n
+}
+// Closes the oldest kept connection (of `key`; any when it is `""`): false when there is none.
+fn drop_oldest(mut self,key:Str)->Bool!net{
+var a=-1
+for i in 0..self.idle.len(){
+if a<0 and(key==""or self.idle[i].key==key){
+a=i
+}
+}
+var b=-1
+for i in 0..self.conns.len(){
+if b<0 and(key==""or self.conns[i].0==key){
+b=i
+}
+}
+if a<0 and b<0{
+return false
+}
+if b<0 or(a>=0 and self.idle[a].at<=self.conns[b].1.idle_at){
+var s=self.idle.remove(a).st
+s.close()
+}else{
+var h=self.conns.remove(b).1
+h.close()
+}
+true
+}
+/// How many connections the client keeps now (HTTP/1.1 and HTTP/2): a number from 0 to `max_idle` between requests.
+pub fn kept(self)->Int{
+self.idle.len()+self.conns.len()
+}
+/// Several requests, answered in the order given. Requests to the same server go on one connection and, when it speaks HTTP/2, are in flight together (a stream each); else one after the other.
+pub fn send_all(mut self,calls:List[http.Call])->List[Res[http.Response,http.Err]]!net{
+var results:List[Res[http.Response,http.Err]]=[]
+var done:List[Bool]=[]
+for _c in calls{
+results.push(err(http.Err.Bad("not sent")))
+done.push(false)
+}
+for first in 0..calls.len(){
+if done[first]{
+continue
+}
+let u=match url.parse(calls[first].url){
+ok(u)=>u
+err(why)=>{
+results[first]=err(http.Err.Url(why))
+done[first]=true
+continue
+}
+}
+let secure=u.scheme=="https"
+let hkey="{u.scheme}://{if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"}}"
+// The calls for this server.
+var idx:List[Int]=[]
+for j in first..calls.len(){
+if not done[j]{
+match url.parse(calls[j].url){
+ok(v)=>{
+if v.scheme==u.scheme and v.host==u.host and v.port==u.port{
+idx.push(j)
+done[j]=true
+}
+}
+err(_)=>{}
+}
+}
+}
+var group:Opt[http.H2Conn]=none
+if self.h2!=http.H2Mode.Off and(u.scheme=="http"or secure){
+self.expire()
+let k=self.conn_at(hkey)
+if k>=0{
+group=some(self.conns.remove(k).1)
+}else if self.has_idle(hkey){
+// A kept HTTP/1.1 connection says what the server speaks: no new connection (a second one would sit in the pool beside it).
+}else{
+match self.dial(u,secure){
+ok((st,true))=>{
+group=some(http.h2_client_conn(st,self.h2_options))
+}
+ok((st,false))=>{
+// Not HTTP/2: the connection waits for the requests, one after the other.
+self.park(hkey,st)
+}
+err(e)=>{
+for j in idx{
+results[j]=err(e)
+}
+continue
+}
+}
+}
+match group{
+some(hc)=>{
+var h=hc
+let sent=idx.map(|j|calls[j])
+let got=http.h2_run(mut h,sent)
+self.keep_h2(hkey,h,got)
+let final=self.retry_h2(u,secure,hkey,sent,got)
+for(n,j)in idx.enumerate(){
+results[j]=final[n]
+}
+continue
+}
+none=>{}
+}
+}
+for j in idx{
+results[j]=self.send(calls[j].method,calls[j].url,calls[j].headers,calls[j].body)
+}
+}
+results
+}
+// Keeps `c` for later requests to `host` when the response allows it, else closes it.
+fn done(mut self,key:Str,c:http.Stream,again:Bool)!net{
+var s=c
+if again and self.keep{
+self.park(key,s)
+}else{
+s.close()
+}
+}
+/// Closes the open connections.
+pub fn close(mut self)!net{
+for e in self.idle{
+var s=e.st
+s.close()
+}
+self.idle.clear()
+for(_h,c)in self.conns{
+var s=c
+s.close()
+}
+self.conns.clear()
+}
+/// The protocol of the kept connection to the server of `target` (`"h2"` or `"http/1.1"`), or `""` when none is open.
+pub fn protocol(self,target:Str)->Str{
+match url.parse(target){
+ok(u)=>{
+let secure=u.scheme=="https"
+let host=if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"}
+let key="{u.scheme}://{host}"
+if self.conn_at(key)>=0{
+return"h2"
+}
+for e in self.idle{
+if e.key==key{
+return"http/1.1"
+}
+}
+""
+}
+err(_)=>""
+}
+}
+}
+// A message: the start line and headers in `head`, then `headers`, the framing of `body` (chunked when
+// the headers ask for it, else its length when `sized`) and the body.
+// The framing of the message is the library's (9.286): a `Content-Length` of the caller is not written (the library writes the length of the
+// body, or, for the answer to a HEAD request, the caller's number: the length the body would have), and `Host` and `Connection` are not
+// written a second time when `head` has them. The caller has run `http.check_headers` on `headers`.
+fn encode(head:List[Str],headers:List[(Str,Str)],body:Bytes,sized:Bool,head_only:Bool)->Bytes{
+var lines=head
+var chunked=false
+var mine:List[Str]=[]
+for part in head{
+for line in part.split("\r\n"){
+match line.find(":"){
+some(i)=>mine.push(line[0..i].lower())
+none=>{}
+}
+}
+}
+var length=body.len()
+for(k,v)in headers{
+if k.starts_with(":"){
+continue
+}
+let l=k.lower()
+if l=="content-length"{
+let n=v.trim().int_or(-1)
+if head_only and n>=0{
+length=n
+}
+continue
+}
+if(l=="host"or l=="connection")and mine.contains(l){
+continue
+}
+lines.push("{k}: {v}\r\n")
+if l=="transfer-encoding"and v.lower().contains("chunked"){
+chunked=true
+}
+}
+if not chunked and(sized or body.len()>0){
+lines.push("Content-Length: {length}\r\n")
+}
+lines.push("\r\n")
+let start=Str.join_all(lines).to_bytes()
+if head_only{
+return start
+}
+if not chunked{
+return start.plus(body)
+}
+if body.is_empty(){
+return start.plus("0\r\n\r\n".to_bytes())
+}
+Bytes.join_all([start,"{body.len().hex()}\r\n".to_bytes(),body,"\r\n0\r\n\r\n".to_bytes()])
+}
+// Sends a request and reads the response: the response, and whether the connection may carry
+// another request.
+// The result, and whether a byte of the response had arrived when it ended (a request that failed before that may be sent again).
+fn exchange(mut c:http.Stream,message:Bytes,head_only:Bool,lenient:Bool)->(Res[(http.Response,Bool),http.Err],Bool)!net{
+match c.write_bytes(message){
+ok(_)=>{}
+err(e)=>return(err(e),false)
+}
+var r=http.reader(c)
+r.crlf=not lenient
+let res=http.response(mut r,head_only)
+c=r.c
+(res,r.seen)
+}
+// Reads a response: it, and whether the connection may carry another request.
+fn response(mut r:http.Reader,head_only:Bool)->Res[(http.Response,Bool),http.Err]!net{
+// A kept connection the server closed ends before the response starts.
+if not r.more()?{
+return err(http.Err.Net(net.Err.Reset))
+}
+let(_line,version,status,headers)=r.status_head()?
+let bodiless=head_only or status==204 or status==304 or(status>=100 and status<200)
+let(body,framed)=if bodiless{(Bytes.of([]),true)}else{r.body(headers,true)?}
+let again=framed and version=="HTTP/1.1"and not http.says_close(headers)
+ok((http.Response{status:status,headers:headers,body:body},again))
+}
+fn says_close(headers:List[(Str,Str)])->Bool{
+http.find_header(headers,"Connection").unwrap_or("").lower().contains("close")
+}
+// Whether a byte may be in a header name or a method (an RFC 9110 `tchar`): letters, digits and the characters of `http.check_headers`.
+fn token_byte(b:Int)->Bool{
+(b>=48 and b<=57)or(b>=65 and b<=90)or(b>=97 and b<=122)or b==33 or(b>=35 and b<=39)or b==42 or b==43 or b==45 or b==46 or b==94 or b==95 or b==96 or b==124 or b==126
+}
+fn is_token(s:Str)->Bool{
+if s.byte_len()==0{
+return false
+}
+for i in 0..s.byte_len(){
+if not http.token_byte(s.byte_at(i)){
+return false
+}
+}
+true
+}
+// `s` for a message about it: a control byte is a `?`, so that the message is one line whatever `s` holds.
+fn shown(s:Str)->Str{
+var parts:List[Str]=[]
+for ch in s.chars(){
+let c=ch.code()
+parts.push(if c<32 or c==127{"?"}else{"{ch}"})
+}
+Str.join_all(parts)
+}
+/// Whether `headers` can be written to a message: every name is a token (RFC 9110: letters, digits and `!#$%&'*+-.^_|~` and the backquote), no value
+/// has a CR, LF or NUL (RFC 9113 8.2.1 for HTTP/2; in HTTP/1.1 a CR LF in a value is how a header is added by whoever controls the value), and
+/// `Transfer-Encoding` is `chunked` or not given. Names that start with `:` are the library's own (pseudo header fields) and are not written. A value
+/// with bytes above 127 is written as the UTF-8 it is (RFC 9110 `obs-text`). The `Err` names the header and says what is wrong, and never repeats
+/// the value; `std.http` calls this before it writes a request (`Err(Bad)` to the caller) or an answer (the server answers 500 instead).
+pub fn check_headers(headers:List[(Str,Str)])->Res[(),Str]{
+for(k,v)in headers{
+var name=k
+if k.starts_with(http.TRAILER_PREFIX){
+name=k[http.TRAILER_PREFIX.len()..k.len()]
+}else if k.starts_with(":"){
+continue
+}
+if not http.is_token(name){
+return err("the header name `{http.shown(name)}` is not a token")
+}
+for i in 0..v.byte_len(){
+let b=v.byte_at(i)
+if b==0 or b==10 or b==13{
+return err("the value of the header `{name}` has a CR, LF or NUL")
+}
+}
+if name.lower()=="transfer-encoding"and v.trim().lower()!="chunked"{
+return err("Transfer-Encoding is `chunked` or not given")
+}
+}
+ok(())
+}
+// The same for a request: its method too.
+fn check_request(method:Str,headers:List[(Str,Str)])->Res[(),Str]{
+if not http.is_token(method){
+return err("the method `{http.shown(method)}` is not a token")
+}
+http.check_headers(headers)
+}
+// What a server sends for `resp`: itself, or when its headers cannot be written a 500 that says nothing of them (the library cannot log; a handler that
+// wants to know calls `http.check_headers` itself).
+fn answer_or_500(resp:http.Response)->http.Response{
+match http.check_headers(resp.headers){
+ok(_)=>resp
+err(_)=>http.reply(500,"internal server error")
+}
+}
+/// A listening server; see `serve` and `next`.
+pub struct Server{
+priv l:net.Listener
+priv id:Opt[tls.Identity]
+priv h2on:Bool
+priv h2o:h2.Options
+priv lim:http.Limits
+priv ctl:http.Ctl
+}
+/// What a server limits (`Server.with_limits`; `http.limits()` has the defaults, which are the numbers after each field); 0 is no limit, for any of them. A client that goes past a limit gets a status and the connection is closed: the head limits and `max_body` apply to HTTP/1.1, over HTTP/2 `max_head` and `max_body` are the header list and the body size of `h2.Options` (a stream past them is reset), and `idle_ms`, `max_requests` and `max_conns` apply to both.
+pub struct Limits{
+/// The bytes of a request line and its headers together: 65536 (431 past it, 414 when the request line alone is).
+pub max_head:Int
+/// The headers of a request: 100 (431).
+pub max_headers:Int
+/// The bytes of a request body, the sum of the chunks of a chunked one too: 8388608 (8 MiB; 413 past it, at once when `Content-Length` says so, without reading a byte of the body; a handler of `serve_stream` that reads the body in pieces may raise it with `Exchange.limit`, and `Limits.max_body` 0 is no limit).
+pub max_body:Int
+/// The milliseconds a client has to send the whole head of a request, from its first byte, and to finish the TLS handshake: 10000 (408; a client that sends a byte a minute is no longer waited for).
+pub head_ms:Int
+/// The milliseconds a connection may be silent between two requests (it is closed without a word), and a request body may wait for its next bytes (408): 30000.
+pub idle_ms:Int
+/// The requests one connection answers: 1000. The last answer says `Connection: close` (HTTP/2: GOAWAY).
+pub max_requests:Int
+/// The connections open at once: 0. One more is answered with 503 and closed (a TLS one is closed, no handshake).
+pub max_conns:Int
+}
+/// The default limits of a server (see `Limits`).
+pub fn limits()->http.Limits{
+http.Limits{max_head:65536,max_headers:100,max_body:8388608,head_ms:10000,idle_ms:30000,max_requests:1000,max_conns:0}
+}
+// What a server and its connections share: the connections open now, and the mode (0 serving, 1 draining: `Server.shutdown` was called, 2 the grace is over).
+struct Ctl{
+conns:Atomic[Int]
+mode:Atomic[Int]
+}
+fn new_ctl()->http.Ctl{
+http.Ctl{conns:Atomic.new(0),mode:Atomic.new(0)}
+}
+// How long after the first GOAWAY of a shutdown the second goes at the latest, when the peer does not answer the PING that asks for a round trip.
+const NOTICE_NS:Int=1000000000
+// A mode that no flag of `Conn.with_stop` stops at (the modes are 0 to 2).
+const STOP_OFF:Int=1000000
+impl http.Ctl{
+// Waits until no connection is left or `until` (`task.sys_now`). Where threads run, a connection that began to wait just as the mode changed on another thread can have missed the wake: it is woken again every 50 ms.
+fn wait_ended(self,until:Int)!net!async{
+var again=task.sys_now()+50000000
+while self.conns.load()>0 and task.sys_now()<until{
+task.sleep(10)
+if task.sys_threads()>1 and task.sys_now()>=again{
+net.wake_all()
+again=task.sys_now()+50000000
+}
+}
+}
+// Changes the mode and wakes the tasks that wait for sockets, so that the connections that wait for their next request (or, at 2, for any bytes) look at it at once.
+fn set_mode(self,m:Int)!net{
+self.mode.store(m)
+net.wake_all()
+}
+}
+/// Listens on `host` (`""` for every interface) and `port` (0: any free port).
+pub fn listen(host:Str,port:Int)->Res[http.Server,http.Err]!net{
+ok(http.Server{l:net.listen(host,port)?,id:none,h2on:false,h2o:h2.options(),lim:http.limits(),ctl:http.new_ctl()})
+}
+/// `listen` for HTTPS: each connection is TLS with the certificate and key of `id`.
+pub fn listen_tls(host:Str,port:Int,id:tls.Identity)->Res[http.Server,http.Err]!net{
+ok(http.Server{l:net.listen(host,port)?,id:some(id),h2on:false,h2o:h2.options(),lim:http.limits(),ctl:http.new_ctl()})
+}
+/// How long a kept connection may stay silent before the server closes it, in milliseconds.
+const IDLE=30000
+impl http.Server{
+pub fn port(self)->Int!net{
+self.l.port()
+}
+/// The server, accepting failing with `Net(Timeout)` after `ms` milliseconds without a new
+/// connection (0: no limit): `serve` then returns.
+pub fn with_timeout(self,ms:Int)->http.Server{
+http.Server{l:self.l.with_timeout(ms),id:self.id,h2on:self.h2on,h2o:self.h2o,lim:self.lim,ctl:self.ctl}
+}
+/// The server speaking HTTP/2 as well: an `https` server (`listen_tls`) offers `h2` by ALPN next to `http/1.1` and serves a connection that chose it with HTTP/2; a plain one serves a connection that starts with the HTTP/2 preface (h2c with prior knowledge) with HTTP/2, any other with HTTP/1.1.
+pub fn h2(self)->http.Server{
+var id=self.id
+match id{
+some(i)=>{
+var j=i
+j.alpn=["h2","http/1.1"]
+id=some(j)
+}
+none=>{}
+}
+http.Server{l:self.l,id:id,h2on:true,h2o:self.h2o,lim:self.lim,ctl:self.ctl}
+}
+/// The server with these limits and settings for its HTTP/2 connections.
+pub fn with_h2_options(self,o:h2.Options)->http.Server{
+http.Server{l:self.l,id:self.id,h2on:self.h2on,h2o:o,lim:self.lim,ctl:self.ctl}
+}
+/// The server with these limits (see `Limits`; `var l=http.limits()` and change what you need).
+pub fn with_limits(self,lim:http.Limits)->http.Server{
+http.Server{l:self.l,id:self.id,h2on:self.h2on,h2o:self.h2o,lim:lim,ctl:self.ctl}
+}
+/// The limits of the server.
+pub fn limits(self)->http.Limits{
+self.lim
+}
+/// The connections open now (those being answered and the kept ones).
+pub fn connections(self)->Int{
+self.ctl.conns.load()
+}
+/// Stops the server gracefully, from another task than the one in `serve` (the one that waits for `proc.signals()`, say): it stops accepting at once (a connection that arrives is answered with 503), then tells the connections, and wakes the ones that wait, so none is polled and a thousand idle ones end at once: a connection that is waiting for its next request is closed; HTTP/2 gets a first GOAWAY (last stream 2^31-1, NO_ERROR) with a PING and, when the PING is back (a round trip: what the client sent before it saw the first GOAWAY has arrived, and is answered), the true last stream (RFC 9113 6.8); the request being answered is finished and its answer says `Connection: close`; a WebSocket that `ws.serve_http` took over (on HTTP/1.1 or a stream of HTTP/2) is sent the close frame 1001 by its next `recv`, which goes on reading until the peer's close frame. It waits until no connection is left or `grace_ms` milliseconds have passed, then ends what is left (a read that waits fails, `ws.Conn.recv` ends with `Closed`, a connection waiting for bytes ends at once; a handler that is running is not interrupted), for at most two seconds more. `serve` returns when the last connection has ended, with the error of the listener that was closed. Several calls are the same as one.
+pub fn shutdown(self,grace_ms:Int)!net!async{
+self.ctl.set_mode(1)
+self.l.close()
+let until=task.sys_now()+grace_ms*1000000
+self.ctl.wait_ended(until)
+if self.ctl.conns.load()>0{
+self.ctl.set_mode(2)
+self.ctl.wait_ended(task.sys_now()+2000000000)
+}
+}
+/// Answers the requests of each connection, in a task per connection, until accepting a
+/// connection fails; then waits for the connections being answered. Connections stay open between
+/// requests unless the client asks otherwise.
+pub fn serve[e](self,handler:|http.Request|->http.Response!e)->http.Err!net!async!e{
+self.serve_with(handler,|_r,u|{
+var x=u
+x.close()
+},none,self.h2o)
+}
+/// `serve` for handlers that read a request body as it arrives and write a response as they make it (large files, uploads, server-sent events): `handler(req, x)` is called when the head of a request is read, with `req.body` empty; the body is `x.read()` (a chunk at a time, up to 64 KiB, `x.read_all(max)`: all of it) and the answer is `x.send(response)`, or `x.start(status, headers)` with a `Writer` that writes it in pieces (`x.stream(status, headers, |w| ...)` ends it for you). Memory stays small: HTTP/1.1 reads the socket when the handler asks, HTTP/2 does as well (what the peer sent meanwhile on other streams waits for the handler to return), a write returns when the bytes are out (HTTP/2: as the flow-control windows allow). A handler that returns without answering gets 413, 408 or 400 when reading failed for that reason, else 500. Limits, drain and the rest are those of `serve`.
+pub fn serve_stream[e](self,handler:|http.Request,http.Exchange|->()!e)->http.Err!net!async!e{
+self.serve_with(|_r|http.reply(500,"no handler"),|_r,u|{
+var x=u
+x.close()
+},some(handler),self.h2o)
+}
+/// `serve`, where a handler may also hand its connection over: a handler that returns a response with status 101 (`http.switching`) has the response sent as its head (no body) and then `takeover` is called with the request and the connection, in the task of the connection; it must close it (`Upgraded.close`). That is how a WebSocket (`ws.serve_http`) is served on the port of an HTTP server, over TLS as well, after any number of requests on the connection. Bytes the client sent after the request are in `Upgraded.pending`. A 101 on an HTTP/1.0 request is answered with 400. With `h2()`, the server also announces extended CONNECT (RFC 8441, SETTINGS_ENABLE_CONNECT_PROTOCOL): a request for a tunnel (`CONNECT` with a `:protocol`, which the handler sees as method `CONNECT` and the header `:protocol`) that the handler answers with 101 is granted with status 200 and `takeover` gets its stream as `Upgraded.tunnel`, in the task of the connection; the connection's other requests wait while `takeover` reads it, unless it reads with `H2Tunnel.read_with(serve)` and `write_with`, which answer them with `serve` (`ws.serve_http` does, through `ws.Conn.serving`); a second tunnel waits until `takeover` returns. A 101 on any other HTTP/2 stream is answered with 500.
+pub fn serve_upgrade[e](self,handler:|http.Request|->http.Response!e,takeover:|http.Request,http.Upgraded|->()!e)->http.Err!net!async!e{
+var o=self.h2o
+o.connect_protocol=true
+self.serve_with(handler,takeover,none,o)
+}
+fn serve_with[e](self,handler:|http.Request|->http.Response!e,takeover:|http.Request,http.Upgraded|->()!e,sh:Opt[|http.Request,http.Exchange|->()!e],o:h2.Options)->http.Err!net!async!e{
+task.scope(|s|{
+loop{
+match self.l.accept(){
+ok(c)=>{
+s.spawn(||http.serve_conn(c,self.id,self.h2on,o,self.lim,self.ctl,handler,takeover,sh))
+}
+err(e)=>return http.Err.Net(e)
+}
+}
+})
+}
+/// Answers one request on the next connection, then closes it.
+pub fn next[e](self,handler:|http.Request|->http.Response!e)->Res[(),http.Err]!net!e{
+let c=self.l.accept()?
+let st=match http.stream_in(c,self.id){
+ok(st)=>st
+err(e)=>{
+c.close()
+return err(e)
+}
+}
+var r=http.reader(st)
+let peer=http.peer_text(c)
+if self.h2on{
+let chose=match st.t{
+some(t)=>t.protocol()=="h2"
+none=>match http.sniff_h2(mut r){
+ok(yes)=>yes
+err(_)=>false
+}
+}
+if chose{
+http.h2_serve(r.c,r.buf[r.pos..r.buf.len()],self.h2o,handler,|_r,u|{
+var x=u
+x.close()
+},none,1,peer,self.lim,self.ctl)
+return ok(())
+}
+}
+let res=http.answer(mut r,handler,|_r,u|{
+var x=u
+x.close()
+},none,false,peer,self.lim,self.ctl)
+match res{
+ok(2)=>{}
+_=>r.c.finish()
+}
+match res{
+ok(_)=>ok(())
+err(e)=>err(e)
+}
+}
+pub fn close(self)!net{
+self.l.close()
+}
+/// The server with isolation: a handler (and a `takeover`) that traps does not end the program and does not touch the other connections; see `Isolated`. The interpreter and `siq test --sim` only: a native, freestanding or `wasm` build of a program that calls it is refused (`E0526`).
+pub fn isolate(self)->http.Isolated{
+http.Isolated{srv:self,budget:1000,traps:Atomic.new(0),seq:Atomic.new(0)}
+}
+// What a server stops accepting and answering: the first half of `shutdown`, which does not wait.
+fn drain_now(self)!net{
+self.ctl.set_mode(1)
+self.l.close()
+}
+}
+/// A server that runs each handler call as a child task under a supervisor (`Server.isolate`), so that a trap in a handler is contained: the client of that request gets a `500` with the fixed body `internal server error` and the number of the request (nothing of the message, the path or the trace), or, when the answer had been started already (`serve_stream`: `x.start`; a `takeover` after its `101`), its connection is closed (HTTP/2: its stream is reset) and the client sees a body that is not complete, never a `200` with an error text in it. The message, the function and the number go to standard error, one line each (`http: request N trapped: ... (in f); contained trap K`; the trace is not kept). Every other connection, and the next request on the same connection, go on. What is contained is a trap of the handler and of what it started in `task.scope`; a trap in the server's own code (the reading of a head, a limit) is not, it ends the program as before, and so are the cases that always do (`siq topic tasks`: a stack overflow, out of memory, a change in place of a `Shared` value). A handler that traps leaks what its locals held at that moment, so the server keeps a budget: after `with_budget` contained traps (1,000 by default) it stops accepting, answers the connections it has and ends with a trap of its own (status 101), so that a supervisor of the system starts a clean process; a budget of 0 is no isolation. Interpreter and `--sim` only (`E0526` natively).
+pub struct Isolated{
+priv srv:http.Server
+priv budget:Int
+priv traps:Atomic[Int]
+priv seq:Atomic[Int]
+}
+impl http.Isolated{
+/// The server with this budget of contained traps (see `Isolated`; 0: a handler that traps ends the program, as without `isolate`).
+pub fn with_budget(self,n:Int)->http.Isolated{
+http.Isolated{srv:self.srv,budget:n,traps:self.traps,seq:self.seq}
+}
+/// How many traps were contained so far (what a metrics endpoint reads).
+pub fn traps(self)->Int{
+self.traps.load()
+}
+/// The server underneath (`port`, `shutdown`, `connections`, the limits).
+pub fn server(self)->http.Server{
+self.srv
+}
+/// The port the server listens on.
+pub fn port(self)->Int!net{
+self.srv.port()
+}
+/// `Server.serve`, with each handler call contained.
+pub fn serve[e](self,handler:|http.Request|->http.Response!e)->http.Err!net!async!stdio!e{
+if self.budget==0{
+return self.srv.serve(handler)
+}
+let me=self
+let e=self.srv.serve(|req|me.guarded(req,handler))
+self.ended(e)
+}
+/// `Server.serve_stream`, with each handler call contained.
+pub fn serve_stream[e](self,handler:|http.Request,http.Exchange|->()!e)->http.Err!net!async!stdio!e{
+if self.budget==0{
+return self.srv.serve_stream(handler)
+}
+let me=self
+let e=self.srv.serve_stream(|req,x|me.guarded_stream(req,x,handler))
+self.ended(e)
+}
+/// `Server.serve_upgrade`, with each handler call and each `takeover` contained (a `takeover` that traps has its connection closed).
+pub fn serve_upgrade[e](self,handler:|http.Request|->http.Response!e,takeover:|http.Request,http.Upgraded|->()!e)->http.Err!net!async!stdio!e{
+if self.budget==0{
+return self.srv.serve_upgrade(handler,takeover)
+}
+let me=self
+let e=self.srv.serve_upgrade(|req|me.guarded(req,handler),|req,u|me.guarded_takeover(req,u,takeover))
+self.ended(e)
+}
+// What `serve` returns: with the budget used up the server has drained, and ends with a trap, which is the status 101 of a program that a supervisor of the system restarts.
+fn ended(self,e:http.Err)->http.Err{
+if self.budget>0 and self.traps.load()>=self.budget{
+panic("http server: {self.traps.load()} contained traps used up the budget of {self.budget}; the server drained and ends so that a clean process takes over")
+}
+e
+}
+// One trap kept: counted, logged, and when it was the last one of the budget the server stops accepting.
+fn lost(self,n:Int,t:task.Trap)!net!stdio{
+let k=self.traps.add(1)+1
+io.eprint("http: request {n} trapped: {http.shown(t.message)} (in {http.shown(t.where)}); contained trap {k}")
+if self.budget>0 and k>=self.budget{
+self.srv.drain_now()
+}
+}
+fn guarded[e](self,req:http.Request,handler:|http.Request|->http.Response!e)->http.Response!async!stdio!net!e{
+let n=self.seq.add(1)+1
+match task.supervise(|s|s.spawn(||handler(req)).try_join()){
+ok(r)=>r
+err(t)=>{
+self.lost(n,t)
+http.reply(500,"internal server error (request {n})")
+}
+}
+}
+fn guarded_stream[e](self,req:http.Request,x:http.Exchange,handler:|http.Request,http.Exchange|->()!e)->()!async!stdio!net!e{
+let n=self.seq.add(1)+1
+match task.supervise(|s|s.spawn(||handler(req,x)).try_join()){
+ok(_)=>{}
+err(t)=>{
+self.lost(n,t)
+x.after_trap(n)
+}
+}
+}
+fn guarded_takeover[e](self,req:http.Request,u:http.Upgraded,takeover:|http.Request,http.Upgraded|->()!e)->()!async!stdio!net!e{
+let n=self.seq.add(1)+1
+match task.supervise(|s|s.spawn(||takeover(req,u)).try_join()){
+ok(_)=>{}
+err(t)=>{
+self.lost(n,t)
+u.abandon()
+}
+}
+}
+}
+impl http.Exchange{
+// A handler of `Isolated.serve_stream` trapped: nothing sent yet, the answer is a 500; the head sent, the exchange is cut short (the connection is closed, the stream is reset) so that the client sees a body that is not complete; the response over, nothing.
+fn after_trap(self,n:Int)!net{
+let state=self.st.load()
+if state==0{
+let _s=self.send(http.reply(500,"internal server error (request {n})"))
+}else if state==1{
+self.st.store(2)
+match self.tun{
+some(t)=>t.cancel()
+none=>{
+match self.lend(){
+some(h)=>{
+var x=h
+x.dead=true
+x.keep=false
+self.give(x)
+}
+none=>{}
+}
+}
+}
+}
+}
+}
+impl http.Upgraded{
+// A `takeover` that trapped: the connection is closed as it is (no goodbye over TLS), a tunnel's stream is reset.
+fn abandon(self)!net{
+match self.tun{
+some(t)=>t.cancel()
+none=>self.st.c.close()
+}
+}
+}
+/// A response that switches protocols (status 101) with these headers: what a handler of `serve_upgrade` returns to take its connection over.
+pub fn switching(headers:List[(Str,Str)])->http.Response{
+http.Response{status:101,headers:headers,body:Bytes.of([])}
+}
+/// A connection that was taken out of HTTP: for a protocol that goes on over it (WebSocket). `serve_upgrade` hands one to its `takeover` closure after sending the 101; `read_request` returns one at once. The task that has it reads and writes it, and closes it.
+pub struct Upgraded{
+priv st:http.Stream
+priv rest:Bytes
+priv version:Str
+priv line:Str
+priv tun:Opt[http.H2Tunnel]
+// The mode of the server that took the connection over (`none`: no server): above 0 the server is going away.
+priv stop:Opt[Atomic[Int]]
+}
+impl http.Upgraded{
+/// For `ws.take`: the flag that says the server is going away (1) or is done waiting (2), so that a WebSocket sends the close frame 1001 and ends.
+pub(pkg) fn going(self)->Opt[Atomic[Int]]{
+self.stop
+}
+/// The stream, when this is a request for a tunnel of an HTTP/2 connection (extended CONNECT, RFC 8441) that was granted: read and write that, and not the socket (which the connection's other streams use).
+pub fn tunnel(self)->Opt[http.H2Tunnel]{
+self.tun
+}
+/// The socket.
+pub fn conn(self)->net.Conn{
+self.st.c
+}
+/// The TLS connection over the socket (`none` on a plain one): read and write it, and not the socket.
+pub fn tls(self)->Opt[tls.Conn]{
+self.st.t
+}
+/// The bytes the client sent after the request that were read already (a first frame, or a pipelined request): they come before anything read from the connection now.
+pub fn pending(self)->Bytes{
+self.rest
+}
+/// The HTTP version of the request (`HTTP/1.1`).
+pub fn version(self)->Str{
+self.version
+}
+/// The request line as it was sent.
+pub fn request_line(self)->Str{
+self.line
+}
+/// Sends a response (head, then the body unless the status has none) as a server would, without closing.
+pub fn send(mut self,resp:http.Response)->Res[(),http.Err]!net{
+match http.check_headers(resp.headers){
+ok(_)=>{}
+err(why)=>return err(http.Err.Bad(why))
+}
+let bodiless=resp.status==204 or resp.status==304 or(resp.status>=100 and resp.status<200)
+self.st.write_bytes(http.encode(["HTTP/1.1 {resp.status} {http.reason(resp.status)}\r\n"],resp.headers,if bodiless{Bytes.of([])}else{resp.body},not bodiless,false))
+}
+/// Closes the connection (a tunnel of an HTTP/2 connection: resets its stream, the connection goes on).
+pub fn close(mut self)!net{
+match self.tun{
+some(t)=>t.cancel()
+none=>self.st.close()
+}
+}
+}
+/// Reads the first request off an accepted connection (TLS with the certificate of `id` when there is one) and keeps the connection, for a server that answers it itself (`ws.accept`). The head may be 16 KiB, with 100 headers, a body 64 KiB (not chunked), and the whole request has `head_ms` milliseconds to arrive (0: no limit). A head that is not a request is answered with 400 and the connection is closed (every error closes it).
+pub fn read_request(c:net.Conn,id:Opt[tls.Identity],head_ms:Int)->Res[(http.Request,http.Upgraded),http.Err]!net{
+let st=match http.stream_in(c,id){
+ok(st)=>st
+err(e)=>{
+c.close()
+return err(e)
+}
+}
+var r=http.reader(st)
+r.limit=16388
+r.maxh=100
+if head_ms>0{
+r.by=task.sys_now()+head_ms*1000000
+}
+match http.request(mut r,http.peer_text(c)){
+ok((req,version,line))=>ok((req,http.Upgraded{st:r.c,rest:r.buf[r.pos..r.buf.len()],version:version,line:line,tun:none,stop:none}))
+err(e)=>{
+match e{
+http.Err.Bad(why)=>{
+let body=why+"\n"
+let _w=r.c.write("HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {body.byte_len()}\r\nConnection: close\r\n\r\n{body}")
+}
+_=>{}
+}
+r.c.finish()
+err(e)
+}
+}
+}
+/// The head of a response.
+pub struct Head{
+/// The status line as it was sent.
+pub line:Str
+/// `HTTP/1.1` or another `HTTP/1.x`.
+pub version:Str
+pub status:Int
+pub headers:List[(Str,Str)]
+}
+impl http.Upgraded{
+/// Sends bytes (a request head the caller wrote, as a client does).
+pub fn write_bytes(mut self,data:Bytes)->Res[(),http.Err]!net{
+self.st.write_bytes(data)
+}
+/// Reads the head of the next response: 16 KiB at most, 100 headers; interim responses are skipped. What was read after it is `pending`. For a client that goes on over the connection after a 101 (`ws.connect`).
+pub fn read_head(mut self)->Res[http.Head,http.Err]!net{
+var r=http.reader(self.st)
+r.crlf=true
+r.buf=self.rest
+r.limit=16388
+r.maxh=100
+let got=r.status_head()
+self.st=r.c
+self.rest=r.buf[r.pos..r.buf.len()]
+let(line,version,status,headers)=got?
+ok(http.Head{line:line,version:version,status:status,headers:headers})
+}
+}
+/// A connection to `host:port` for a client that talks over it itself (`ws.connect`): TLS for `secure` (ALPN `alpn` unless `o` names some; `o` gets the system's roots when it checks certificates and names none, so later calls need not read them again). Connecting and reading take `timeout` milliseconds at most (0: no limit). `write_bytes` and `read_head` of the result send a request and read the answer.
+pub fn open(host:Str,port:Int,secure:Bool,timeout:Int,mut o:tls.Options,alpn:List[Str])->Res[http.Upgraded,http.Err]!net{
+let conn=net.connect_within(host,port,timeout)?.with_timeout(timeout)
+// A connection of a network for tests (`net.fake`) carries plain text.
+if secure and not conn.faked(){
+if o.verify and o.roots.is_empty(){
+o.roots=tls.system_roots()
+}
+var x=o
+if x.alpn.is_empty(){
+x.alpn=alpn
+}
+match tls.client(conn,host,x){
+ok(t)=>return ok(http.Upgraded{st:http.Stream{c:conn,t:some(t)},rest:Bytes.of([]),version:"",line:"",tun:none,stop:none})
+err(e)=>{
+conn.close()
+return err(http.Err.Tls(e))
+}
+}
+}
+ok(http.Upgraded{st:http.Stream{c:conn,t:none},rest:Bytes.of([]),version:"",line:"",tun:none,stop:none})
+}
+// The requests of one connection, answered until the client closes it or asks to.
+fn serve_conn[e](c:net.Conn,id:Opt[tls.Identity],h2on:Bool,h2o:h2.Options,lim:http.Limits,ctl:http.Ctl,handler:|http.Request|->http.Response!e,takeover:|http.Request,http.Upgraded|->()!e,sh:Opt[|http.Request,http.Exchange|->()!e])!net!e{
+let n=ctl.conns.add(1)+1
+if ctl.mode.load()>0 or(lim.max_conns>0 and n>lim.max_conns){
+// Over the limit, or going away: a plain connection is told why (and what it sent is read and dropped, so that it can read the answer), a TLS one is closed without a handshake.
+if id.is_none(){
+var st=http.Stream{c:c,t:none}
+let _w=st.write("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+st.finish()
+}else{
+c.close()
+}
+let _n=ctl.conns.add(-1)
+return
+}
+http.answer_all(c,id,h2on,h2o,lim,ctl,handler,takeover,sh)
+let _n=ctl.conns.add(-1)
+}
+fn answer_all[e](c:net.Conn,id:Opt[tls.Identity],h2on:Bool,h2o:h2.Options,lim:http.Limits,ctl:http.Ctl,handler:|http.Request|->http.Response!e,takeover:|http.Request,http.Upgraded|->()!e,sh:Opt[|http.Request,http.Exchange|->()!e])!net!e{
+let st=match http.stream_in(c.with_timeout(if lim.head_ms>0{lim.head_ms}else{http.IDLE}),id){
+ok(st)=>st
+err(_)=>{
+c.close()
+return
+}
+}
+var r=http.reader(st)
+let peer=http.peer_text(c)
+if h2on{
+let chose=match st.t{
+some(t)=>t.protocol()=="h2"
+none=>match http.sniff_h2(mut r){
+ok(yes)=>yes
+err(_)=>false
+}
+}
+if chose{
+http.h2_serve(r.c,r.buf[r.pos..r.buf.len()],h2o,handler,takeover,sh,0,peer,lim,ctl)
+return
+}
+}
+var served=0
+loop{
+if not http.wait_next(mut r,lim,ctl){
+break
+}
+served+=1
+match http.answer(mut r,handler,takeover,sh,lim.max_requests==0 or served<lim.max_requests,peer,lim,ctl){
+ok(1)=>{}
+ok(2)=>return
+_=>break
+}
+}
+r.c.finish()
+}
+// Waits for the first byte of the next request of a kept connection: false when the client closed it, when it was silent for `idle_ms`, or when the server is going away.
+fn wait_next(mut r:http.Reader,lim:http.Limits,ctl:http.Ctl)->Bool!net{
+if r.pos<r.buf.len(){
+return true
+}
+r.strict=true
+r.stop=some(ctl.mode)
+r.by=0
+r.idle=lim.idle_ms
+match r.fill_strict(true){
+ok(yes)=>yes
+err(_)=>false
+}
+}
+// The address of the peer of a connection as text (`Request.remote_addr`), `""` when the system does not say.
+fn peer_text(c:net.Conn)->Str!net{
+match c.peer_addr(){
+some(a)=>a.text()
+none=>""
+}
+}
+// The stream of an accepted connection: TLS with `id` when there is one.
+fn stream_in(c:net.Conn,id:Opt[tls.Identity])->Res[http.Stream,http.Err]!net{
+match id{
+some(i)=>ok(http.Stream{c:c,t:some(tls.accept(c,i)?)})
+none=>ok(http.Stream{c:c,t:none})
+}
+}
+// A connection: plain, or TLS for `https`.
+struct Stream{
+c:net.Conn
+t:Opt[tls.Conn]
+}
+impl http.Stream{
+// The next bytes; empty when the peer ended the connection, TLS cut short by the transport (no `close_notify`) included: a head, a sized or a chunked body that is not complete is an error where it is read, and a connection that ends between two messages is a quiet end.
+fn read_bytes(mut self)->Res[Bytes,http.Err]!net{
+match self.read_bytes_end(){
+ok(b)=>ok(b)
+err(http.Err.Tls(tls.Err.Truncated))=>ok(Bytes.of([]))
+err(e)=>err(e)
+}
+}
+// `read_bytes`, but a TLS connection that the transport closed without `close_notify` is `Err.Tls(Truncated)`, not an end: for a body that is framed by the end of the connection (RFC 9112 6.3), which anyone on the path could cut.
+fn read_bytes_end(mut self)->Res[Bytes,http.Err]!net{
+match self.t{
+some(t)=>{
+var x=t
+let got=x.read_bytes()
+self.t=some(x)
+match got{
+ok(b)=>ok(b)
+err(e)=>err(http.Err.Tls(e))
+}
+}
+none=>ok(self.c.read_bytes()?)
+}
+}
+fn write_bytes(mut self,data:Bytes)->Res[(),http.Err]!net{
+match self.t{
+some(t)=>{
+var x=t
+let done=x.write_bytes(data)
+self.t=some(x)
+ok(done?)
+}
+none=>ok(self.c.write_bytes(data)?)
+}
+}
+fn write(mut self,text:Str)->Res[(),http.Err]!net{
+self.write_bytes(text.to_bytes())
+}
+// The same connection, a read that has to wait failing with `Timeout` once `flag` is at least `at` (`STOP_OFF`: never).
+fn with_stop(self,flag:Atomic[Int],at:Int)->http.Stream{
+let t=match self.t{
+some(x)=>some(x.with_stop(flag,at))
+none=>none
+}
+http.Stream{c:self.c.with_stop(flag,at),t:t}
+}
+// `read_bytes` that is cut when `flag` reaches `at` (a server going away: the tasks that wait are woken by `Ctl.set_mode`); the flag is off again afterwards, so the reads of a body and of a handler are not cut.
+fn read_bytes_stop(mut self,flag:Atomic[Int],at:Int)->Res[Bytes,http.Err]!net{
+var on=self.with_stop(flag,at)
+let got=on.read_bytes()
+let off=on.with_stop(flag,http.STOP_OFF)
+self.c=off.c
+self.t=off.t
+got
+}
+// The same connection, reads and writes failing with `Timeout` after `ms` milliseconds.
+fn with_timeout(self,ms:Int)->http.Stream{
+let t=match self.t{
+some(x)=>some(x.with_timeout(ms))
+none=>none
+}
+http.Stream{c:self.c.with_timeout(ms),t:t}
+}
+fn close(mut self)!net{
+match self.t{
+some(t)=>{
+var x=t
+x.close()
+}
+none=>self.c.close()
+}
+}
+// Ends a connection a server is done with, after its last bytes (an error status, a GOAWAY) were written: no more is sent, what the peer still sends is read and dropped (until the line is quiet for 100 ms, 1 s at most), then it is closed. Closing a socket that has unread input makes the kernel reset the connection, and the peer loses what it had not read yet, the last bytes among them.
+fn finish(mut self)!net{
+let until=task.sys_now()+1000000000
+match self.t{
+some(t)=>{
+var x=t.with_timeout(100)
+loop{
+match x.read_bytes(){
+ok(b)=>{
+if b.is_empty()or task.sys_now()>until{
+break
+}
+}
+err(_)=>break
+}
+}
+x.close()
+}
+none=>{
+self.c.shutdown()
+let quick=self.c.with_timeout(100)
+loop{
+match quick.read_bytes(){
+ok(b)=>{
+if b.is_empty()or task.sys_now()>until{
+break
+}
+}
+err(_)=>break
+}
+}
+self.c.close()
+}
+}
+}
+}
+// Reads a request and answers it: whether the connection stays open (only when `keep`).
+// 0: the connection ends, 1: it stays open for the next request, 2: the handler took it over.
+fn answer[e](mut r:http.Reader,handler:|http.Request|->http.Response!e,takeover:|http.Request,http.Upgraded|->()!e,sh:Opt[|http.Request,http.Exchange|->()!e],keep:Bool,peer:Str,lim:http.Limits,ctl:http.Ctl)->Res[Int,http.Err]!net!e{
+r.strict=true
+r.stop=some(ctl.mode)
+r.limit=lim.max_head
+r.maxh=lim.max_headers
+r.used=0
+r.idle=lim.idle_ms
+r.by=if lim.head_ms>0{task.sys_now()+lim.head_ms*1000000}else{0}
+let head=http.serve_head(mut r,peer,lim.max_body)
+r.by=0
+r.limit=0
+r.maxh=0
+let(req0,version,line,fr)=match head{
+ok(got)=>got
+err(e)=>{
+http.refuse(mut r,e)
+return err(e)
+}
+}
+match sh{
+some(f)=>return http.answer_stream(mut r,req0,version,fr,f,keep,lim,ctl)
+none=>{}
+}
+if fr.expect and fr.kind>0{
+r.c.write("HTTP/1.1 100 Continue\r\n\r\n")?
+}
+var bst=http.BodyState{kind:fr.kind,left:fr.len,total:0,done:false}
+let body=match r.body_all(mut bst,lim.max_body){
+ok(b)=>b
+err(e)=>{
+http.refuse(mut r,e)
+return err(e)
+}
+}
+let req=http.Request{method:req0.method,path:req0.path,query:req0.query,headers:req0.headers,body:body}
+let resp=http.answer_or_500(handler(req))
+if resp.status==101{
+if version!="HTTP/1.1"{
+let _=r.c.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+return ok(0)
+}
+r.c.write_bytes(http.encode(["HTTP/1.1 101 Switching Protocols\r\n"],resp.headers,Bytes.of([]),false,false))?
+takeover(req,http.Upgraded{st:r.c,rest:r.buf[r.pos..r.buf.len()],version:version,line:line,tun:none,stop:some(ctl.mode)})
+return ok(2)
+}
+let open=keep and version=="HTTP/1.1"and not http.says_close(req.headers)and not http.says_close(resp.headers)and ctl.mode.load()==0
+var head=["HTTP/1.1 {resp.status} {http.reason(resp.status)}\r\n"]
+if not open{
+head.push("Connection: close\r\n")
+}
+let bodiless=resp.status==204 or resp.status==304 or(resp.status>=100 and resp.status<200)
+r.c.write_bytes(http.encode(head,resp.headers,resp.body,not bodiless,req.method=="HEAD"))?
+ok(if open{1}else{0})
+}
+// The next request, its HTTP version and its request line.
+fn request(mut r:http.Reader,peer:Str)->Res[(http.Request,Str,Str),http.Err]!net{
+let line=r.line()?
+let words=line.split(" ")
+if words.len()!=3 or not words[2].starts_with("HTTP/1."){
+return err(http.Err.Bad("request line `{line}`"))
+}
+var headers=r.headers()?
+http.check_host(headers,words[2])?
+if http.find_header(headers,"Expect").unwrap_or("").lower()=="100-continue"{
+r.c.write("HTTP/1.1 100 Continue\r\n\r\n")?
+}
+let(body,_framed)=r.body(headers,false)?
+let target=words[1]
+let(path,query)=match target.find("?"){
+some(i)=>(target[0..i],target[i+1..target.len()])
+none=>(target,"")
+}
+if peer!=""{
+headers.push((":remote-addr",peer))
+}
+ok((http.Request{method:words[0],path:path,query:query,headers:headers,body:body},words[2],line))
+}
+/// A request being answered by a handler of `Server.serve_stream`: its body to read in pieces, and the response to send whole or to write in pieces. A copy is another handle to the same exchange; the handler's task uses it.
+pub struct Exchange{
+priv h1:Shared[Opt[http.H1X]]
+priv tun:Opt[http.H2Tunnel]
+// 0 nothing sent, 1 the head sent (the body is being written), 2 the response is over.
+priv st:Atomic[Int]
+priv got:Atomic[Int]
+priv cap:Atomic[Int]
+// The status to answer with when the handler returns without answering: what went wrong while reading (0: none, 500).
+priv why:Atomic[Int]
+priv head_only:Bool
+}
+/// The response of an exchange being written in pieces (`Exchange.start`); a copy is another handle to the same response.
+pub struct Writer{
+priv x:http.Exchange
+}
+// An HTTP/1.1 exchange: the connection's reader while the handler has it.
+struct H1X{
+r:http.Reader
+body:http.BodyState
+// `100 Continue` is still to be sent when the body is first read.
+expect:Bool
+version:Str
+// Whether the connection may carry another request after this one.
+keep:Bool
+// The response is chunked / has this many bytes still to write (-1: no `Content-Length`).
+chunked:Bool
+left:Int
+dead:Bool
+head_only:Bool
+mode:Atomic[Int]
+}
+impl http.H1X{
+fn read_step(mut self,cap:Int)->Res[Bytes,http.Err]!net{
+if cap>0 and self.body.kind==1 and self.body.total+self.body.left>cap{
+return err(http.Err.Bad(http.E_BODY_BIG))
+}
+if self.expect{
+self.expect=false
+self.r.c.write("HTTP/1.1 100 Continue\r\n\r\n")?
+}
+var b=self.body
+let got=self.r.body_step(mut b,cap)
+self.body=b
+got
+}
+// A response that is sent whole.
+fn send_all(mut self,resp:http.Response)->Res[(),http.Err]!net{
+if resp.status==101{
+return err(http.Err.Bad("a streaming handler cannot switch protocols"))
+}
+match http.check_headers(resp.headers){
+ok(_)=>{}
+err(why)=>return err(http.Err.Bad(why))
+}
+let open=self.keep and not http.says_close(resp.headers)and self.mode.load()==0
+var head=["HTTP/1.1 {resp.status} {http.reason(resp.status)}\r\n"]
+if not open{
+head.push("Connection: close\r\n")
+}
+let bodiless=resp.status==204 or resp.status==304 or(resp.status>=100 and resp.status<200)
+self.keep=open
+self.r.c.write_bytes(http.encode(head,resp.headers,resp.body,not bodiless,self.head_only))
+}
+// The head of a response that is written in pieces: chunked, or sized by a `Content-Length` of the handler's, or (HTTP/1.0) up to the end of the connection.
+fn start_head(mut self,status:Int,headers:List[(Str,Str)])->Res[(),http.Err]!net{
+if status<200 or status==101{
+return err(http.Err.Bad("a response that is written in pieces has a final status"))
+}
+match http.check_headers(headers){
+ok(_)=>{}
+err(why)=>return err(http.Err.Bad(why))
+}
+var lines=["HTTP/1.1 {status} {http.reason(status)}\r\n"]
+var sized=false
+var close=false
+var said=false
+for(k,v)in headers{
+if k.starts_with(":"){
+continue
+}
+let l=k.lower()
+if l=="transfer-encoding"{
+continue
+}
+if l=="content-length"{
+sized=true
+self.left=v.trim().int_or(-1)
+if self.left<0{
+return err(http.Err.Bad("Content-Length `{v}`"))
+}
+}
+if l=="connection"and v.lower().contains("close"){
+close=true
+said=true
+}
+lines.push("{k}: {v}\r\n")
+}
+let bodiless=status==204 or status==304
+if not sized and not bodiless{
+if self.version=="HTTP/1.1"{
+self.chunked=true
+lines.push("Transfer-Encoding: chunked\r\n")
+}else{
+close=true
+}
+}
+let open=self.keep and not close and self.mode.load()==0
+if not open and not said{
+lines.push("Connection: close\r\n")
+}
+self.keep=open
+lines.push("\r\n")
+self.r.c.write(Str.join_all(lines))
+}
+fn write_body(mut self,data:Bytes)->Res[(),http.Err]!net{
+if self.dead{
+return err(http.Err.Net(net.Err.Reset))
+}
+if self.head_only{
+return ok(())
+}
+var out=data
+if self.chunked{
+out=Bytes.join_all(["{data.len().hex()}\r\n".to_bytes(),data,"\r\n".to_bytes()])
+}else if self.left>=0{
+if data.len()>self.left{
+return err(http.Err.Bad("more bytes than the Content-Length says"))
+}
+self.left-=data.len()
+}
+match self.r.c.write_bytes(out){
+ok(_)=>ok(())
+err(e)=>{
+self.dead=true
+err(e)
+}
+}
+}
+fn end_body(mut self,trailers:List[(Str,Str)])->Res[(),http.Err]!net{
+if self.dead or self.head_only{
+return ok(())
+}
+if self.chunked{
+var lines=["0\r\n"]
+for(k,v)in trailers{
+if not k.starts_with(":"){
+lines.push("{k}: {v}\r\n")
+}
+}
+lines.push("\r\n")
+match self.r.c.write(Str.join_all(lines)){
+ok(_)=>{}
+err(e)=>{
+self.dead=true
+return err(e)
+}
+}
+}else if self.left>0{
+self.keep=false
+}
+ok(())
+}
+// What the handler left of the request body is read and dropped, a little of it (1 MiB): whether the connection can go on.
+fn drain(mut self)->Bool!net{
+var spent=0
+// A client that has stopped sending is not waited for.
+self.r.idle=250
+while not self.body.done{
+if spent>1048576{
+return false
+}
+var b=self.body
+let got=self.r.body_step(mut b,0)
+self.body=b
+match got{
+ok(x)=>spent+=x.len()
+err(_)=>return false
+}
+}
+true
+}
+}
+impl http.Exchange{
+fn lend(self)->Opt[http.H1X]{
+self.h1.modify(|v|(none,v))
+}
+fn give(self,h:http.H1X){
+self.h1.set(some(h))
+}
+// What went wrong, for the answer a handler that returns without one gets.
+fn note(self,e:http.Err){
+let status=http.error_status(e)
+if status>0{
+self.why.store(status)
+}
+}
+/// The next piece of the request body, up to 64 KiB, waiting for it; empty at its end. `Err(Bad)` when the body is longer than the limit (`Limits.max_body`, or `limit`), the framing is wrong or the client stops sending (408); `Err(Net)` when the connection or the stream is gone. A client that waits for `100 Continue` is told to go on at the first call.
+pub fn read(self)->Res[Bytes,http.Err]!net{
+let got=match self.tun{
+some(t)=>{
+match t.read(){
+ok(b)=>{
+if b.is_empty()and t.reset_seen(){
+return err(http.Err.Net(net.Err.Reset))
+}
+b
+}
+err(e)=>return err(e)
+}
+}
+none=>{
+var h=match self.lend(){
+some(x)=>x
+none=>return err(http.Err.Net(net.Err.Reset))
+}
+let r=h.read_step(self.cap.load())
+self.give(h)
+match r{
+ok(b)=>b
+err(e)=>{
+self.note(e)
+return err(e)
+}
+}
+}
+}
+let total=self.got.add(got.len())+got.len()
+let cap=self.cap.load()
+if cap>0 and total>cap{
+self.why.store(413)
+return err(http.Err.Bad(http.E_BODY_BIG))
+}
+ok(got)
+}
+/// The whole rest of the request body in memory, `Err(Bad)` when it is longer than `max` bytes (0: the limit of the server only).
+pub fn read_all(self,max:Int)->Res[Bytes,http.Err]!net{
+var parts:List[Bytes]=[]
+var n=0
+loop{
+let b=self.read()?
+if b.is_empty(){
+return ok(Bytes.join_all(parts))
+}
+n+=b.len()
+if max>0 and n>max{
+self.why.store(413)
+return err(http.Err.Bad(http.E_BODY_BIG))
+}
+parts.push(b)
+}
+}
+/// The most bytes of the request body this handler takes (the server's `max_body` at first); 0: no limit.
+pub fn limit(self,max:Int){
+self.cap.store(max)
+}
+/// How many bytes of the request body were read.
+pub fn body_bytes(self)->Int{
+self.got.load()
+}
+/// Sends a whole response (as returning it from a handler of `serve` does) and ends the exchange.
+pub fn send(self,resp:http.Response)->Res[(),http.Err]!net{
+if self.st.load()!=0{
+return err(http.Err.Bad("the response was started already"))
+}
+self.st.store(2)
+match self.tun{
+some(t)=>t.reply_all(resp,self.head_only)
+none=>{
+var h=match self.lend(){
+some(x)=>x
+none=>return err(http.Err.Net(net.Err.Reset))
+}
+let r=h.send_all(resp)
+self.give(h)
+r
+}
+}
+}
+/// Sends the head of a response that has no body yet: a final status (not 1xx), with headers. A `Content-Length` among them makes the body exactly that long; without one HTTP/1.1 sends it chunked (an HTTP/1.0 client gets it up to the end of the connection) and HTTP/2 in DATA frames. The `Writer` writes the body.
+pub fn start(self,status:Int,headers:List[(Str,Str)])->Res[http.Writer,http.Err]!net{
+if self.st.load()!=0{
+return err(http.Err.Bad("the response was started already"))
+}
+match self.tun{
+some(t)=>t.reply_head(status,headers)?
+none=>{
+var h=match self.lend(){
+some(x)=>x
+none=>return err(http.Err.Net(net.Err.Reset))
+}
+let r=h.start_head(status,headers)
+self.give(h)
+r?
+}
+}
+self.st.store(1)
+ok(http.Writer{x:self})
+}
+/// `start`, then `f` writes the body, then the response ends (with the trailers that `w.trailers` was given: none here, use `start` and `end_with`).
+pub fn stream(self,status:Int,headers:List[(Str,Str)],f:|http.Writer|->()!net)->Res[(),http.Err]!net{
+let w=self.start(status,headers)?
+f(w)
+w.end()
+}
+}
+impl http.Writer{
+/// Writes `data` as part of the body and returns when it is out (HTTP/2: when the windows have let it go; the connection is read meanwhile). `Err` when the peer has gone: the handler stops (see `cancelled`).
+pub fn write(self,data:Bytes)->Res[(),http.Err]!net{
+if data.is_empty(){
+return ok(())
+}
+if self.x.st.load()!=1{
+return err(http.Err.Bad("the response is not open"))
+}
+match self.x.tun{
+some(t)=>t.write(data)
+none=>{
+var h=match self.x.lend(){
+some(v)=>v
+none=>return err(http.Err.Net(net.Err.Reset))
+}
+let r=h.write_body(data)
+self.x.give(h)
+r
+}
+}
+}
+/// `write` of text.
+pub fn write_text(self,text:Str)->Res[(),http.Err]!net{
+self.write(text.to_bytes())
+}
+/// Nothing is held back: `write` has sent what it was given when it returns. (It is here for the code of a writer that buffers.)
+pub fn flush(self)->Res[(),http.Err]!net{
+ok(())
+}
+/// Ends the response.
+pub fn end(self)->Res[(),http.Err]!net{
+self.end_with([])
+}
+/// Ends the response with trailers (fields after the body: HTTP/1.1 only when chunked, which is when the handler gave no `Content-Length`; HTTP/2 always).
+pub fn end_with(self,trailers:List[(Str,Str)])->Res[(),http.Err]!net{
+if self.x.st.load()!=1{
+return ok(())
+}
+self.x.st.store(2)
+match self.x.tun{
+some(t)=>t.end_with(trailers)
+none=>{
+var h=match self.x.lend(){
+some(v)=>v
+none=>return err(http.Err.Net(net.Err.Reset))
+}
+let r=h.end_body(trailers)
+self.x.give(h)
+r
+}
+}
+}
+/// Whether the peer has gone (the connection closed, the stream reset): looks at the connection for a moment. A handler that waits between writes (server-sent events) asks before it makes the next one.
+pub fn cancelled(self)->Bool!net{
+match self.x.tun{
+some(t)=>t.poll()
+none=>{
+var h=match self.x.lend(){
+some(v)=>v
+none=>return true
+}
+var gone=h.dead
+if not gone and h.body.done and h.r.pos>=h.r.buf.len(){
+gone=h.r.peer_gone()
+}
+if gone{
+h.dead=true
+}
+self.x.give(h)
+gone
+}
+}
+}
+}
+// The answer of a handler of `serve_stream` to a request of HTTP/1.1: it is given the connection's reader until it returns. 0: the connection ends, 1: it stays open for the next request.
+fn answer_stream[e](mut r:http.Reader,req:http.Request,version:Str,fr:http.Framing,f:|http.Request,http.Exchange|->()!e,keep:Bool,lim:http.Limits,ctl:http.Ctl)->Res[Int,http.Err]!net!e{
+let head_only=req.method=="HEAD"
+let hx=http.H1X{r:r,body:http.BodyState{kind:fr.kind,left:fr.len,total:0,done:false},expect:fr.expect and fr.kind>0,version:version,keep:keep and version=="HTTP/1.1"and not http.says_close(req.headers),chunked:false,left:-1,dead:false,head_only:head_only,mode:ctl.mode}
+let cell=Shared.new(some(hx))
+let x=http.Exchange{h1:cell,tun:none,st:Atomic.new(0),got:Atomic.new(0),cap:Atomic.new(lim.max_body),why:Atomic.new(0),head_only:head_only}
+f(req,x)
+var h=match cell.modify(|v|(none,v)){
+some(v)=>v
+none=>return ok(0)
+}
+let state=x.st.load()
+if state==0{
+// The handler returned without answering.
+let status=if x.why.load()>0{x.why.load()}else{500}
+let _w=h.r.c.write("HTTP/1.1 {status} {http.reason(status)}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+r=h.r
+return ok(0)
+}
+if state==1{
+let _e=h.end_body([])
+}
+let drained=h.drain()
+r=h.r
+ok(if h.keep and not h.dead and drained{1}else{0})
+}
+// Whether a read failed because its time limit passed (over TLS the error is the TLS one that holds it).
+fn timed_out(e:http.Err)->Bool{
+e==http.Err.Net(net.Err.Timeout)or e==http.Err.Tls(tls.Err.Net(net.Err.Timeout))
+}
+// What a server's reader says when a limit is passed (`error_status` turns each into the status of the answer).
+const E_HEAD_TIME:Str="the HTTP request did not arrive in time"
+const E_BODY_TIME:Str="the request body stopped arriving"
+const E_HEAD_BIG:Str="the request head is too large"
+const E_URI_BIG:Str="the request line is too long"
+const E_BODY_BIG:Str="the request body is too large"
+const E_STOP:Str="the server is stopping"
+// The status of the answer to a request that failed with `e`, 0 for no answer (the client is gone, or the server stops).
+fn error_status(e:http.Err)->Int{
+match e{
+http.Err.Bad(why)=>{
+if why==http.E_HEAD_TIME or why==http.E_BODY_TIME{
+408
+}else if why==http.E_BODY_BIG{
+413
+}else if why==http.E_URI_BIG{
+414
+}else if why==http.E_HEAD_BIG{
+431
+}else if why==http.E_STOP{
+0
+}else{
+400
+}
+}
+_=>0
+}
+}
+// Answers a request that failed, if it is worth one.
+fn refuse(mut r:http.Reader,e:http.Err)!net{
+let status=http.error_status(e)
+if status>0{
+let _w=r.c.write("HTTP/1.1 {status} {http.reason(status)}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+}
+}
+// How the body of a request is framed: 0 none, 1 `len` bytes, 2 chunked; and whether the client waits for `100 Continue`.
+struct Framing{
+kind:Int
+len:Int
+expect:Bool
+}
+// Where a body being read is.
+struct BodyState{
+kind:Int
+// Bytes of the body (kind 1) or of the chunk (kind 2) not read yet.
+left:Int
+total:Int
+done:Bool
+}
+// The head of the next request of a server: the request without its body, its version and request line, and the framing of its body (checked against `max_body` at once).
+// A field value has no control character but the tab (RFC 9110 5.5: NUL, CR, LF and the rest are how one reader sees what another does not).
+fn hdr_value_ok(v:Str)->Bool{
+for b in v.bytes(){
+if(b<32 and b!=9)or b==127{
+return false
+}
+}
+true
+}
+// A `Host` value is a host and an optional port (RFC 9110 7.2): no space, no `/`, `@`, `?`, `#` or `,` (a `,` is how two values merge into one).
+fn host_value_ok(v:Str)->Bool{
+for b in v.bytes(){
+let good=(b>=48 and b<=57)or(b>=65 and b<=90)or(b>=97 and b<=122)or b==45 or b==46 or b==95 or b==126 or b==37 or b==58 or b==91 or b==93 or b==33 or b==36 or b==38 or b==39 or b==40 or b==41 or b==42 or b==43 or b==59 or b==61
+if not good{
+return false
+}
+}
+true
+}
+// The size of a chunk from its line (hexadecimal digits, then an extension of at most 1,024 bytes that is ignored).
+fn chunk_len_of(line:Str)->Res[Int,http.Err]{
+let first=line.split(";")[0]
+let digits=first.trim()
+var size=0
+if digits==""{
+return err(http.Err.Bad("chunk size `{line}`"))
+}
+if line.byte_len()-first.byte_len()>1025{
+return err(http.Err.Bad("a chunk extension longer than 1,024 bytes"))
+}
+for c in digits.bytes(){
+let d=if c>=48 and c<=57{c-48}else if c>=97 and c<=102{c-87}else if c>=65 and c<=70{c-55}else{-1}
+if d<0 or size>1<<40{
+return err(http.Err.Bad("chunk size `{line}`"))
+}
+size=size*16+d
+}
+ok(size)
+}
+// RFC 9112 3.2: a request of HTTP/1.1 has exactly one `Host`, with a value that is a host (a client that sends two lets a proxy and this server read two different ones). Every reader of a request head (`serve_head`, `request` for `ws.serve_http`) asks it.
+fn check_host(headers:List[(Str,Str)],version:Str)->Res[(),http.Err]{
+if version=="HTTP/1.1"{
+let hosts=headers.filter(|h|h.0.lower()=="host")
+if hosts.len()!=1{
+return err(http.Err.Bad(if hosts.len()==0{"a request of HTTP/1.1 with no Host"}else{"Host given twice"}))
+}
+if not http.host_value_ok(hosts[0].1){
+return err(http.Err.Bad("the Host `{hosts[0].1}` is not a host"))
+}
+}
+ok(())
+}
+// The framing of a body must be one thing (RFC 9112 6.3), for a request and for a response alike: a message with both Transfer-Encoding and Content-Length, with two Content-Length values that differ, with a Transfer-Encoding that is not exactly `chunked` (or given twice), or with a Content-Length that is not digits, is refused before its body is read, so that no other party in the chain can see a different message than this one. 0: no length (a request has no body, a response goes up to the end of the connection), 1: `len` bytes, 2: chunked.
+fn framing_of(headers:List[(Str,Str)])->Res[(Int,Int),http.Err]{
+let tes=headers.filter(|h|h.0.lower()=="transfer-encoding")
+let cls=headers.filter(|h|h.0.lower()=="content-length")
+if cls.len()>1{
+for h in cls{
+if h.1.trim()!=cls[0].1.trim(){
+return err(http.Err.Bad("Content-Length given twice with different values"))
+}
+}
+}
+if tes.len()>1{
+return err(http.Err.Bad("Transfer-Encoding given twice"))
+}
+if tes.len()==1{
+if cls.len()>0{
+return err(http.Err.Bad("both Transfer-Encoding and Content-Length"))
+}
+let t=tes[0].1
+if t.lower().trim()!="chunked"{
+return err(http.Err.Bad("Transfer-Encoding `{t}`"))
+}
+return ok((2,0))
+}
+if cls.len()>0{
+let len=cls[0].1
+let t=len.trim()
+if t==""or not t.chars().all(_.is_digit())or t.len()>15{
+return err(http.Err.Bad("Content-Length `{len}`"))
+}
+return ok((1,t.int()))
+}
+ok((0,0))
+}
+fn serve_head(mut r:http.Reader,peer:Str,max_body:Int)->Res[(http.Request,Str,Str,http.Framing),http.Err]!net{
+let line=match r.line(){
+ok(l)=>l
+err(e)=>{
+if e==http.Err.Bad(http.E_HEAD_BIG){
+return err(http.Err.Bad(http.E_URI_BIG))
+}
+return err(e)
+}
+}
+let words=line.split(" ")
+if words.len()!=3 or(words[2]!="HTTP/1.1"and words[2]!="HTTP/1.0")or words[0]==""or words[1]==""{
+return err(http.Err.Bad("request line `{line}`"))
+}
+var headers=r.headers()?
+http.check_host(headers,words[2])?
+var fr=http.Framing{kind:0,len:0,expect:http.find_header(headers,"Expect").unwrap_or("").lower()=="100-continue"}
+let(kind,len)=http.framing_of(headers)?
+fr.kind=kind
+fr.len=len
+if kind==1 and max_body>0 and len>max_body{
+return err(http.Err.Bad(http.E_BODY_BIG))
+}
+let target=words[1]
+let(path,query)=match target.find("?"){
+some(i)=>(target[0..i],target[i+1..target.len()])
+none=>(target,"")
+}
+if peer!=""{
+headers.push((":remote-addr",peer))
+}
+ok((http.Request{method:words[0],path:path,query:query,headers:headers,body:Bytes.of([])},words[2],line,fr))
+}
+/// The first header called `name` in a list of headers, in any case.
+pub fn find_header(headers:List[(Str,Str)],name:Str)->Opt[Str]{
+let want=name.lower()
+for(k,v)in headers{
+if k.lower()==want{
+return some(v)
+}
+}
+none
+}
+fn kind_of(body:Str)->Str{
+let t=body.trim()
+if t.starts_with("\{")or t.starts_with("["){"application/json"}else{"text/plain; charset=utf-8"}
+}
+// Text of bytes, each invalid sequence replaced by U+FFFD.
+fn text_of(b:Bytes)->Str{
+match b.text(){
+some(t)=>t
+none=>{
+var parts:List[Str]=[]
+var from=0
+var i=0
+let n=b.len()
+while i<n{
+let len=http.utf8_len(b,i)
+if len==0{
+parts.push(b[from..i].text().unwrap_or(""))
+parts.push("�")
+i+=1
+from=i
+}else{
+i+=len
+}
+}
+parts.push(b[from..n].text().unwrap_or(""))
+Str.join_all(parts)
+}
+}
+}
+// The length of the UTF-8 sequence at `i`, 0 when it is not one.
+fn utf8_len(b:Bytes,i:Int)->Int{
+let c=b[i]
+let len=if c<128{1}else if c>=194 and c<224{2}else if c>=224 and c<240{3}else if c>=240 and c<245{4}else{0}
+if len==0 or i+len>b.len(){
+return 0
+}
+if b[i..i+len].text().is_some(){len}else{0}
+}
+fn reason(status:Int)->Str{
+match status{
+408=>"Request Timeout"
+413=>"Content Too Large"
+414=>"URI Too Long"
+431=>"Request Header Fields Too Large"
+100=>"Continue"
+101=>"Switching Protocols"
+200=>"OK"
+201=>"Created"
+204=>"No Content"
+301=>"Moved Permanently"
+302=>"Found"
+304=>"Not Modified"
+400=>"Bad Request"
+401=>"Unauthorized"
+403=>"Forbidden"
+404=>"Not Found"
+405=>"Method Not Allowed"
+426=>"Upgrade Required"
+500=>"Internal Server Error"
+501=>"Not Implemented"
+503=>"Service Unavailable"
+_=>"Status"
+}
+}
+// Buffered reading of messages from a connection.
+struct Reader{
+c:http.Stream
+// Whether any byte has been read (a client's: a response that began).
+seen:Bool
+buf:Bytes
+pos:Int
+// A limit on the bytes of a head (0: none), on its headers (0: 200), and when it must have arrived (`task.sys_now` nanoseconds, 0: no limit); `used` counts the bytes of the head so far.
+limit:Int
+maxh:Int
+by:Int
+used:Int
+// A server's reader: the limits are `E_*` errors, a read that waits is cut when `stop` (the mode of the server, 2: end now) changes (`Ctl.set_mode` wakes it), and `idle` is how long a read may wait for the next bytes (0: no limit).
+strict:Bool
+idle:Int
+stop:Opt[Atomic[Int]]
+// A reader that is not a server's also wants CR LF at the end of a line (`crlf`): the client's, unless it is told to be lenient.
+crlf:Bool
+}
+fn reader(c:http.Stream)->http.Reader{
+http.Reader{c:c,seen:false,buf:Bytes.of([]),pos:0,limit:0,maxh:0,by:0,used:0,strict:false,idle:0,stop:none,crlf:false}
+}
+impl http.Reader{
+// Reads more into the buffer; false at the end of the stream.
+fn fill(mut self)->Res[Bool,http.Err]!net{
+if self.strict{
+return self.fill_strict(false)
+}
+if self.by>0 and task.sys_now()>self.by{
+return err(http.Err.Bad("the HTTP request did not arrive in time"))
+}
+let more=self.c.read_bytes()?
+if more.is_empty(){
+return ok(false)
+}
+self.seen=true
+self.buf=if self.pos==self.buf.len(){more}else{self.buf[self.pos..self.buf.len()].plus(more)}
+self.pos=0
+ok(true)
+}
+// `fill` for a server. `waiting`: the connection is between two requests, and a server that is going away (mode 1) ends the wait (false). The head must arrive by `by`, and a read waits `idle` milliseconds at most for bytes; a read that waits is cut when the server's mode is 2.
+fn fill_strict(mut self,waiting:Bool)->Res[Bool,http.Err]!net{
+let until=if self.by>0{self.by}else if self.idle>0{task.sys_now()+self.idle*1000000}else{0}
+var first=true
+loop{
+match self.stop{
+some(a)=>{
+let m=a.load()
+if m==2 or(waiting and m==1 and not first){
+if waiting{
+return ok(false)
+}
+return err(http.Err.Bad(http.E_STOP))
+}
+}
+none=>{}
+}
+first=false
+// A wait that has the server's mode to look at is woken when it changes (`Ctl.set_mode`), so it lasts as long as its limit; without one it looks every quarter of a second.
+var wait=if self.stop.is_some(){0}else{250}
+if until>0{
+let left=(until-task.sys_now())/1000000
+if left<=0{
+return err(http.Err.Bad(if self.by>0{http.E_HEAD_TIME}else{http.E_BODY_TIME}))
+}
+if wait==0 or left<wait{
+wait=left
+}
+}
+self.c=self.c.with_timeout(wait)
+let got=match self.stop{
+some(a)=>self.c.read_bytes_stop(a,if waiting{1}else{2})
+none=>self.c.read_bytes()
+}
+match got{
+ok(more)=>{
+if more.is_empty(){
+return ok(false)
+}
+self.buf=if self.pos==self.buf.len(){more}else{self.buf[self.pos..self.buf.len()].plus(more)}
+self.pos=0
+return ok(true)
+}
+err(e)=>{
+if not http.timed_out(e){
+return err(e)
+}
+}
+}
+}
+}
+// Whether anything is left to read (waiting for it); false once the peer has closed.
+fn more(mut self)->Res[Bool,http.Err]!net{
+if self.pos<self.buf.len(){
+return ok(true)
+}
+self.fill()
+}
+// The next line without its `\r\n` (or `\n`).
+fn line(mut self)->Res[Str,http.Err]!net{
+var from=self.pos
+loop{
+var i=from
+let n=self.buf.len()
+while i<n{
+if self.buf[i]==10{
+let end=if i>self.pos and self.buf[i-1]==13{i-1}else{i}
+if self.strict or self.crlf{
+// A line ends with CR LF; a bare LF or a CR inside a line is how one server sees two lines where another sees one.
+if end==i{
+return err(http.Err.Bad("a line that ends with a bare LF"))
+}
+var k=self.pos
+while k<end{
+if self.buf[k]==13{
+return err(http.Err.Bad("a CR inside a line"))
+}
+k+=1
+}
+}
+let line=match self.buf[self.pos..end].text(){
+some(t)=>t
+none=>return err(http.Err.Bad("a line that is not UTF-8"))
+}
+self.used+=i+1-self.pos
+if self.limit>0 and self.used>self.limit{
+return err(http.Err.Bad(if self.strict{http.E_HEAD_BIG}else{"the HTTP head is longer than 16 KiB"}))
+}
+self.pos=i+1
+return ok(line)
+}
+i+=1
+}
+if n-self.pos>65536{
+return err(http.Err.Bad("a line longer than 64 KiB"))
+}
+if self.limit>0 and self.used+n-self.pos>self.limit{
+return err(http.Err.Bad(if self.strict{http.E_HEAD_BIG}else{"the HTTP head is longer than 16 KiB"}))
+}
+from=n-self.pos
+if not self.fill()?{
+return err(http.Err.Bad(if self.limit>0{"the connection closed inside the HTTP head"}else{"the connection closed in the middle of a line"}))
+}
+}
+}
+// The status line, its version, its status and the headers of the next response; interim responses (`100 Continue`) come before it and are skipped.
+fn status_head(mut self)->Res[(Str,Str,Int,List[(Str,Str)]),http.Err]!net{
+loop{
+let line=self.line()?
+let words=line.split(" ")
+if words.len()<2 or not words[0].starts_with("HTTP/1.")or words[1].len()!=3 or not words[1].chars().all(_.is_digit()){
+return err(http.Err.Bad("status line `{line}`"))
+}
+let status=words[1].int()
+let headers=self.headers()?
+if status>=100 and status<200 and status!=101{
+continue
+}
+return ok((line,words[0],status,headers))
+}
+}
+fn headers(mut self)->Res[List[(Str,Str)],http.Err]!net{
+var out:List[(Str,Str)]=[]
+loop{
+let line=self.line()?
+if line==""{
+self.used=0
+return ok(out)
+}
+match line.find(":"){
+some(i)=>{
+let name=line[0..i]
+if not http.is_token(name){
+return err(http.Err.Bad("the header name `{name}` is not a name"))
+}
+let raw=line[i+1..line.len()]
+if not http.hdr_value_ok(raw){
+return err(http.Err.Bad("the value of the header `{name}` has a control character"))
+}
+out.push((name,raw.trim()))
+}
+none=>return err(http.Err.Bad("the header `{line}` has no colon"))
+}
+let cap=if self.maxh>0{self.maxh}else{200}
+if out.len()>cap{
+return err(http.Err.Bad(if self.strict{http.E_HEAD_BIG}else{"more than {cap} headers"}))
+}
+}
+}
+// The next piece of a body of `n` bytes still to come: what is buffered or what arrives, at most 64 KiB and at most `n`, waiting for it.
+fn piece(mut self,n:Int)->Res[Bytes,http.Err]!net{
+if self.pos>=self.buf.len(){
+if not self.fill()?{
+return err(http.Err.Bad("the connection closed {n} bytes before the end of the body"))
+}
+}
+let have=self.buf.len()-self.pos
+var k=if have<n{have}else{n}
+if k>65536{
+k=65536
+}
+let out=self.buf[self.pos..self.pos+k]
+self.pos+=k
+ok(out)
+}
+// The next piece of the body of a request (up to 64 KiB), empty at its end. `max` (0: none) is the most the body may have (E_BODY_BIG past it; a chunked one is only known as it comes).
+fn body_step(mut self,mut b:http.BodyState,max:Int)->Res[Bytes,http.Err]!net{
+if b.done{
+return ok(Bytes.of([]))
+}
+if b.kind==0{
+b.done=true
+return ok(Bytes.of([]))
+}
+if b.kind==1{
+if b.left==0{
+b.done=true
+return ok(Bytes.of([]))
+}
+let got=self.piece(b.left)?
+b.left-=got.len()
+b.total+=got.len()
+return ok(got)
+}
+if b.left==0{
+let size=http.chunk_len_of(self.line()?)?
+if size==0{
+self.trailers()?
+b.done=true
+return ok(Bytes.of([]))
+}
+if max>0 and b.total+size>max{
+return err(http.Err.Bad(http.E_BODY_BIG))
+}
+b.left=size
+}
+let got=self.piece(b.left)?
+b.left-=got.len()
+b.total+=got.len()
+if b.left==0 and self.line()?!=""{
+return err(http.Err.Bad("no line end after a chunk"))
+}
+ok(got)
+}
+// The whole body in memory.
+fn body_all(mut self,mut b:http.BodyState,max:Int)->Res[Bytes,http.Err]!net{
+var parts:List[Bytes]=[]
+loop{
+let got=self.body_step(mut b,max)?
+if got.is_empty(){
+return ok(Bytes.join_all(parts))
+}
+parts.push(got)
+}
+}
+// Looks at the connection for a moment: whether the peer closed it or it failed (what arrives, a pipelined request, is kept).
+fn peer_gone(mut self)->Bool!net{
+self.c=self.c.with_timeout(1)
+let got=self.c.read_bytes()
+self.c=self.c.with_timeout(0)
+match got{
+ok(more)=>{
+if more.is_empty(){
+return true
+}
+self.buf=if self.pos==self.buf.len(){more}else{self.buf[self.pos..self.buf.len()].plus(more)}
+self.pos=0
+false
+}
+err(e)=>not http.timed_out(e)
+}
+}
+// Exactly `n` bytes.
+fn take(mut self,n:Int)->Res[Bytes,http.Err]!net{
+var parts:List[Bytes]=[]
+var need=n
+loop{
+let have=self.buf.len()-self.pos
+if have>=need{
+parts.push(self.buf[self.pos..self.pos+need])
+self.pos+=need
+return ok(Bytes.join_all(parts))
+}
+parts.push(self.buf[self.pos..self.buf.len()])
+need-=have
+self.buf=Bytes.of([])
+self.pos=0
+if not self.fill()?{
+return err(http.Err.Bad("the connection closed {need} bytes before the end of the body"))
+}
+}
+}
+// The body the headers announce: chunked, sized, or (for a response) up to the end; and whether
+// it was framed (a body up to the end of the stream is not).
+fn body(mut self,headers:List[(Str,Str)],to_end:Bool)->Res[(Bytes,Bool),http.Err]!net{
+let(kind,len)=http.framing_of(headers)?
+if kind==2{
+if self.limit>0{
+return err(http.Err.Bad("a chunked body is not accepted here"))
+}
+return ok((self.chunked()?,true))
+}
+if kind==1{
+if self.limit>0 and len>65536{
+return err(http.Err.Bad("a request body longer than 64 KiB is not accepted here"))
+}
+return ok((self.take(len)?,true))
+}
+if not to_end{
+return ok((Bytes.of([]),true))
+}
+var parts=[self.buf[self.pos..self.buf.len()]]
+self.buf=Bytes.of([])
+self.pos=0
+loop{
+let more=self.c.read_bytes_end()?
+if more.is_empty(){
+return ok((Bytes.join_all(parts),false))
+}
+parts.push(more)
+}
+}
+// The trailer fields of a chunked body and the empty line after them: at most 100 lines and 64 KiB together (9.651, 9.663: RFC 9112 leaves the bound to the recipient). The one place that reads them: the body of a
+// request in pieces (`body_step`, for `serve` and `serve_stream`) and the whole body of a response or of a request (`chunked`) both call it, so that the rule cannot differ between them again. A server's
+// reader answers with the error of a head that is too large (431), a client's with its own text.
+fn trailers(mut self)->Res[(),http.Err]!net{
+var lines=0
+var bytes=0
+loop{
+let t=self.line()?
+if t==""{
+return ok(())
+}
+lines+=1
+bytes+=t.byte_len()+2
+if lines>100{
+return err(http.Err.Bad(if self.strict{http.E_HEAD_BIG}else{"more than 100 trailer lines"}))
+}
+if bytes>65536{
+return err(http.Err.Bad(if self.strict{http.E_HEAD_BIG}else{"trailer lines longer than 64 KiB together"}))
+}
+}
+}
+fn chunked(mut self)->Res[Bytes,http.Err]!net{
+var parts:List[Bytes]=[]
+loop{
+let size=http.chunk_len_of(self.line()?)?
+if size==0{
+self.trailers()?
+return ok(Bytes.join_all(parts))
+}
+parts.push(self.take(size)?)
+if self.line()?!=""{
+return err(http.Err.Bad("no line end after a chunk"))
+}
+}
+}
+}
+// ------------------------------------------------------------------ HTTP/2 (RFC 9113, over std.h2)
+/// Whether a client speaks HTTP/2.
+@derive(Eq,Show)
+pub enum H2Mode{
+/// `https` offers `h2` and `http/1.1` and goes on with what the server picks; `http` is HTTP/1.1 (the default).
+Auto
+/// HTTP/1.1 only.
+Off
+/// HTTP/2 only: `https` offers `h2` alone, `http` is HTTP/2 with prior knowledge (h2c); a server that does not speak it is an error.
+Only
+}
+/// A request for `Client.send_all` and `get_all`.
+pub struct Call{
+pub method:Str
+pub url:Str
+pub headers:List[(Str,Str)]
+pub body:Bytes
+}
+/// A `GET` for `send_all`.
+pub fn call_get(target:Str)->http.Call{
+http.Call{method:"GET",url:target,headers:[],body:Bytes.of([])}
+}
+/// `GET` of each URL in turn on one connection per server (HTTP/2 when the server speaks it: all in flight at once), the answers in the order of the URLs.
+pub fn get_all(targets:List[Str])->List[Res[http.Response,http.Err]]!net{
+var c=http.client()
+let got=c.send_all(targets.map(|t|http.call_get(t)))
+c.close()
+got
+}
+/// `GET url` on a connection of its own over HTTP/2 only: `https` offers `h2` alone, `http` is h2c with prior knowledge.
+pub fn get_h2(target:Str)->Res[http.Response,http.Err]!net{
+http.send_h2("GET",target,[],Bytes.of([]))
+}
+/// `POST url` with `body` over HTTP/2 only.
+pub fn post_h2(target:Str,body:Str)->Res[http.Response,http.Err]!net{
+http.send_h2("POST",target,[("Content-Type",http.kind_of(body))],body.to_bytes())
+}
+/// Any request over HTTP/2 only, on a connection of its own.
+pub fn send_h2(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes)->Res[http.Response,http.Err]!net{
+var c=http.Client{idle:[],keep:false,timeout:0,tls_options:tls.options(),h2:http.H2Mode.Only,h2_options:h2.options(),lenient_lines:false,conns:[],max_idle_per_host:0,max_idle:0,idle_ms:0,retried:0}
+let got=c.send(method,target,headers,body)
+c.close()
+got
+}
+// An HTTP/2 connection, of a client or of a server: the socket, the state machine, and what the tunnels (extended CONNECT streams) on it have received.
+struct H2Conn{
+// A client's: when the connection was kept (`task.sys_now`).
+idle_at:Int
+// A server: the address of the client (`Request.remote_addr`), and whether its handler reads bodies as they arrive (`serve_stream`).
+peer:Str
+streaming:Bool
+st:http.Stream
+core:h2.Core
+server:Bool
+// The tunnels open on the connection and what came for each of them.
+tuns:Map[Int,http.TunBuf]
+// A server: the requests being read, and those that are whole and wait to be answered.
+open:Map[Int,http.H2Req]
+ready:List[http.H2Ready]
+}
+// What a tunnel (a stream of extended CONNECT) has received and not handed out yet.
+struct TunBuf{
+chunks:List[Bytes]
+total:Int
+// The peer ended its side, or the stream was reset (`reset`), or the connection is gone.
+end:Bool
+reset:Bool
+// A client: the answer's head arrived (the status of the final answer and its fields).
+headed:Bool
+status:Int
+fields:List[(Str,Str)]
+}
+// A request that is whole: a tunnel request (extended CONNECT with `:protocol`, whose stream stays open) or an ordinary one.
+struct H2Ready{
+id:Int
+req:http.Request
+tunnel:Bool
+// A request for a handler of `serve_stream`: its body is read from the stream while the handler runs.
+stream:Bool
+}
+fn new_tunbuf()->http.TunBuf{
+http.TunBuf{chunks:[],total:0,end:false,reset:false,headed:false,status:0,fields:[]}
+}
+fn h2_client_conn(st:http.Stream,o:h2.Options)->http.H2Conn{
+http.H2Conn{idle_at:0,peer:"",streaming:false,st:st,core:h2.client(o),server:false,tuns:Map.new(),open:Map.new(),ready:[]}
+}
+// The most a tunnel may hold that its reader has not taken: past it the stream is reset (the peer's flow control windows are given back as data arrives).
+const TUN_LIMIT:Int=33554432
+impl http.H2Conn{
+// Writes what the state machine has queued.
+fn flush(mut self)->Res[(),http.Err]!net{
+let b=self.core.take()
+if b.is_empty(){
+return ok(())
+}
+self.st.write_bytes(b)
+}
+fn close(mut self)!net{
+self.core.goaway(0,"")
+let _=self.flush()
+self.st.close()
+}
+// Gives an event that belongs to a tunnel to its buffer: whether it did.
+fn tun_event(mut self,ev:h2.Event)->Bool{
+match ev{
+h2.Event.Headers(id,fs,end)=>{
+match self.tuns.get(id){
+some(b)=>{
+var t=b
+let st=http.status_field(fs)
+if not t.headed and st>=200{
+t.headed=true
+t.status=st
+t.fields=fs.filter(|f|not f.0.starts_with(":"))
+}
+if end{
+t.end=true
+}
+self.tuns.insert(id,t)
+true
+}
+none=>false
+}
+}
+h2.Event.Data(id,d,end)=>{
+match self.tuns.get(id){
+some(b)=>{
+var t=b
+if d.len()>0{
+t.chunks.push(d)
+t.total+=d.len()
+}
+if end{
+t.end=true
+}
+if t.total>http.TUN_LIMIT{
+self.core.reset(id,h2.ENHANCE_YOUR_CALM)
+t.chunks=[]
+t.total=0
+t.end=true
+t.reset=true
+}
+self.tuns.insert(id,t)
+true
+}
+none=>false
+}
+}
+h2.Event.Reset(id,_c)=>{
+match self.tuns.get(id){
+some(b)=>{
+var t=b
+t.end=true
+t.reset=true
+self.tuns.insert(id,t)
+true
+}
+none=>false
+}
+}
+_=>false
+}
+}
+fn end_tunnel(mut self,sid:Int){
+match self.tuns.get(sid){
+some(b)=>{
+var t=b
+t.end=true
+self.tuns.insert(sid,t)
+}
+none=>{}
+}
+}
+// A server: an event of a stream that is not a tunnel. A request that is whole is put in `ready`.
+fn serve_event(mut self,ev:h2.Event){
+if not self.server{
+return
+}
+match ev{
+h2.Event.Headers(id,fs,end)=>{
+if not self.core.is_open(id){
+return
+}
+if self.streaming and not http.h2_is_tunnel(fs){
+var b=http.new_tunbuf()
+b.end=end
+self.tuns.insert(id,b)
+self.ready.push(http.H2Ready{id:id,req:http.h2_request(fs,Bytes.of([]),self.peer),tunnel:false,stream:true})
+}else if end{
+self.ready.push(http.H2Ready{id:id,req:http.h2_request(fs,Bytes.of([]),self.peer),tunnel:false,stream:false})
+}else if http.h2_is_tunnel(fs){
+self.tuns.insert(id,http.new_tunbuf())
+self.ready.push(http.H2Ready{id:id,req:http.h2_request(fs,Bytes.of([]),self.peer),tunnel:true,stream:false})
+}else{
+self.open.insert(id,http.H2Req{fields:fs,parts:[]})
+}
+}
+h2.Event.Data(id,d,end)=>{
+if not self.core.is_open(id){
+self.open.remove(id)
+return
+}
+match self.open.get(id){
+some(r)=>{
+var q=r
+q.parts.push(d)
+if end{
+self.open.remove(id)
+self.ready.push(http.H2Ready{id:id,req:http.h2_request(q.fields,Bytes.join_all(q.parts),self.peer),tunnel:false,stream:false})
+}else{
+self.open.insert(id,q)
+}
+}
+none=>{}
+}
+}
+h2.Event.Reset(id,_c)=>{
+self.open.remove(id)
+}
+_=>{}
+}
+}
+// Reads from the socket once and takes it in: what was written first, the events to the tunnels and, on a server, to `serve_event`. An error is the connection's (a read that timed out can be tried again).
+fn pump_in(mut self)->Res[(),http.Err]!net{
+self.pump_in_stop(none,0)
+}
+// `pump_in`, a read that has to wait cut when `flag` reaches `at` (`Timeout`).
+fn pump_in_stop(mut self,flag:Opt[Atomic[Int]],at:Int)->Res[(),http.Err]!net{
+self.flush()?
+if self.core.is_dead(){
+return err(http.Err.Net(net.Err.Reset))
+}
+let got=match flag{
+some(a)=>self.st.read_bytes_stop(a,at)?
+none=>self.st.read_bytes()?
+}
+if got.is_empty(){
+return err(http.Err.Net(net.Err.Reset))
+}
+self.core.tick(task.sys_now()/1000000)
+match self.core.feed(got){
+ok(evs)=>{
+for ev in evs{
+if not self.tun_event(ev){
+self.serve_event(ev)
+}
+}
+let _g=self.flush()
+ok(())
+}
+err(_)=>{
+let _f=self.flush()
+err(http.Err.Net(net.Err.Reset))
+}
+}
+}
+}
+// The prefix of the names of trailers in `Response.headers`: `with_trailers` puts them there, `h2_reply` sends them after the body (a name that starts with `:` is no field of a message, so none can clash with a real header).
+const TRAILER_PREFIX:Str=":trailer-"
+/// What `Err.Bad` says when a server does not speak HTTP/2 (for a call that needs it).
+pub const NO_H2:Str="the server does not speak HTTP/2"
+/// What `Err.Bad` says when an HTTP/2 server has not enabled extended CONNECT (SETTINGS_ENABLE_CONNECT_PROTOCOL, RFC 8441).
+pub const NO_CONNECT:Str="HTTP/2: the server does not allow extended CONNECT (RFC 8441)"
+/// A stream of an HTTP/2 connection that carries bytes both ways, the way a socket does: what a request of extended CONNECT (RFC 8441: `:method CONNECT`, a `:protocol`) opens once the server has answered 2xx. A client gets one from `Client.tunnel`, a server from `Upgraded.tunnel` (in the `takeover` of `serve_upgrade`), and `ws` speaks WebSocket over it. A copy is another handle to the same stream and connection; the task that has it reads and writes it, as with a socket. The connection is shared: its other streams go on while the tunnel is read (a client's answers through `send_all`; a server's requests are answered by `read_with` and `write_with`, and wait with `read` and `write`).
+pub struct H2Tunnel{
+priv cell:Shared[Opt[http.H2Conn]]
+priv sid:Int
+priv solo:Bool
+priv key:Str
+priv status:Int
+priv fields:List[(Str,Str)]
+priv sock:net.Conn
+// A server's flag (`with_stop`): a read of the tunnel that has to wait fails with `Timeout` once it is at least `stop_at`.
+priv stop:Opt[Atomic[Int]]
+priv stop_at:Int
+}
+impl http.H2Tunnel{
+// The tunnel whose reads that have to wait are cut once `flag` is at least `at` (the server is going away); a write is not.
+pub(pkg) fn with_stop(self,flag:Atomic[Int],at:Int)->http.H2Tunnel{
+http.H2Tunnel{cell:self.cell,sid:self.sid,solo:self.solo,key:self.key,status:self.status,fields:self.fields,sock:self.sock,stop:some(flag),stop_at:at}
+}
+fn lend(self)->Opt[http.H2Conn]{
+self.cell.modify(|v|(none,v))
+}
+fn give(self,hc:http.H2Conn){
+self.cell.set(some(hc))
+}
+// The head of a response of a streaming handler: the fields now, the body to follow.
+fn reply_head(self,status:Int,headers:List[(Str,Str)])->Res[(),http.Err]!net{
+var hc=match self.lend(){
+some(h)=>h
+none=>return err(http.Err.Net(net.Err.Reset))
+}
+let(fields,_tr,_sized)=http.h2_head(status,headers)
+let queued=hc.core.headers(self.sid,fields,false)
+let r=match queued{
+ok(_)=>hc.flush()
+err(_)=>err(http.Err.Net(net.Err.Reset))
+}
+self.give(hc)
+r
+}
+// A whole response, queued and written as the windows let it go.
+fn reply_all(self,resp:http.Response,head_only:Bool)->Res[(),http.Err]!net{
+var hc=match self.lend(){
+some(h)=>h
+none=>return err(http.Err.Net(net.Err.Reset))
+}
+http.h2_reply(mut hc.core,self.sid,resp,head_only)
+let r=self.settle(mut hc,none)
+self.give(hc)
+r
+}
+// Ends the stream's response, with trailers when there are some.
+fn end_with(self,trailers:List[(Str,Str)])->Res[(),http.Err]!net{
+var hc=match self.lend(){
+some(h)=>h
+none=>return err(http.Err.Net(net.Err.Reset))
+}
+let fields=trailers.filter(|f|not f.0.starts_with(":")).map(|f|(f.0.lower(),f.1))
+let queued=if fields.is_empty(){hc.core.data(self.sid,Bytes.of([]),true)}else{hc.core.trailers(self.sid,fields)}
+let r=match queued{
+ok(_)=>self.settle(mut hc,none)
+err(_)=>err(http.Err.Net(net.Err.Reset))
+}
+hc.tuns.remove(self.sid)
+self.give(hc)
+r
+}
+// Whether the stream was reset (or the connection is gone) and `read` ended for that reason.
+fn reset_seen(self)->Bool{
+match self.lend(){
+some(h)=>{
+let r=match h.tuns.get(self.sid){
+some(b)=>b.reset
+none=>false
+}
+self.give(h)
+r
+}
+none=>true
+}
+}
+// Looks at the connection for a moment; whether the stream is over for the peer (reset, or the connection ended).
+fn poll(self)->Bool!net{
+var hc=match self.lend(){
+some(h)=>h
+none=>return true
+}
+let keep=hc.st
+hc.st=hc.st.with_timeout(1)
+let r=hc.pump_in()
+hc.st=keep
+var gone=false
+match r{
+ok(_)=>{}
+err(e)=>{
+if not http.timed_out(e){
+gone=true
+hc.end_tunnel(self.sid)
+}
+}
+}
+match hc.tuns.get(self.sid){
+some(b)=>{
+if b.reset{
+gone=true
+}
+}
+none=>gone=true
+}
+self.give(hc)
+gone
+}
+/// The status the server answered the request with (a client's tunnel; 200 on a server's).
+pub fn status(self)->Int{
+self.status
+}
+/// The fields of the answer (a client's tunnel), in lowercase, without the pseudo-headers.
+pub fn headers(self)->List[(Str,Str)]{
+self.fields
+}
+/// The socket of the connection the tunnel is on (to name or time it; read and write the tunnel and not it).
+pub fn conn(self)->net.Conn{
+self.sock
+}
+/// The tunnel that closes the connection too when it ends (`finish`, `cancel`): for one whose connection nobody else uses.
+pub fn owning(self)->http.H2Tunnel{
+http.H2Tunnel{cell:self.cell,sid:self.sid,solo:true,key:self.key,status:self.status,fields:self.fields,sock:self.sock,stop:self.stop,stop_at:self.stop_at}
+}
+/// The next bytes the peer sent on the stream, waiting for them; empty once the peer ended its side, reset the stream or the connection is gone. A timeout (`set_timeout`) fails with `Net(Timeout)` and what came is kept. The connection's other streams go on meanwhile (a client's answers are kept for `send_all`); a server's requests wait: `read_with` answers them.
+pub fn read(self)->Res[Bytes,http.Err]!net{
+self.read_inner(none)
+}
+/// `read`, and the requests that arrive on the other streams of a server's connection meanwhile are answered with `serve`.
+pub fn read_with(self,serve:|http.Request|->http.Response!net)->Res[Bytes,http.Err]!net{
+self.read_inner(some(serve))
+}
+fn read_inner(self,serve:Opt[|http.Request|->http.Response!net])->Res[Bytes,http.Err]!net{
+var hc=match self.lend(){
+some(h)=>h
+none=>return err(http.Err.Net(net.Err.Reset))
+}
+loop{
+match hc.tuns.get(self.sid){
+some(b)=>{
+if not b.chunks.is_empty(){
+var t=b
+let c=t.chunks.remove(0)
+t.total-=c.len()
+hc.tuns.insert(self.sid,t)
+self.give(hc)
+return ok(c)
+}
+if b.end{
+self.give(hc)
+return ok(Bytes.of([]))
+}
+}
+none=>{
+self.give(hc)
+return ok(Bytes.of([]))
+}
+}
+match hc.pump_in_stop(self.stop,self.stop_at){
+ok(_)=>{}
+err(e)=>{
+if not http.timed_out(e){
+hc.end_tunnel(self.sid)
+}
+self.give(hc)
+return err(e)
+}
+}
+match serve{
+some(f)=>http.h2_answer_ready(mut hc,f)
+none=>{}
+}
+}
+}
+// Writes what is queued and, while the windows hold some of it back, takes in what the peer sends (the connection's other streams too).
+fn settle(self,mut hc:http.H2Conn,serve:Opt[|http.Request|->http.Response!net])->Res[(),http.Err]!net{
+loop{
+hc.flush()?
+if not hc.core.pending_on(self.sid){
+return ok(())
+}
+match hc.tuns.get(self.sid){
+some(b)=>{
+if b.reset{
+return err(http.Err.Net(net.Err.Reset))
+}
+}
+none=>return err(http.Err.Net(net.Err.Reset))
+}
+hc.pump_in()?
+match serve{
+some(f)=>http.h2_answer_ready(mut hc,f)
+none=>{}
+}
+}
+}
+/// Sends `data` on the stream; it returns when the windows have let all of it go (the connection is read meanwhile).
+pub fn write(self,data:Bytes)->Res[(),http.Err]!net{
+self.write_inner(data,none)
+}
+/// `write`, answering a server's other requests with `serve` while it waits for the windows.
+pub fn write_with(self,data:Bytes,serve:|http.Request|->http.Response!net)->Res[(),http.Err]!net{
+self.write_inner(data,some(serve))
+}
+fn write_inner(self,data:Bytes,serve:Opt[|http.Request|->http.Response!net])->Res[(),http.Err]!net{
+var hc=match self.lend(){
+some(h)=>h
+none=>return err(http.Err.Net(net.Err.Reset))
+}
+if data.is_empty(){
+self.give(hc)
+return ok(())
+}
+let live=match hc.tuns.get(self.sid){
+some(b)=>not b.reset
+none=>false
+}
+if not live{
+self.give(hc)
+return err(http.Err.Net(net.Err.Reset))
+}
+match hc.core.data(self.sid,data,false){
+ok(_)=>{}
+err(_)=>{
+self.give(hc)
+return err(http.Err.Net(net.Err.Reset))
+}
+}
+let r=self.settle(mut hc,serve)
+self.give(hc)
+r
+}
+/// Ends the sending side of the stream (END_STREAM); the peer may go on sending. The stream is no longer read.
+pub fn end(self)->Res[(),http.Err]!net{
+var hc=match self.lend(){
+some(h)=>h
+none=>return err(http.Err.Net(net.Err.Reset))
+}
+let queued=hc.core.data(self.sid,Bytes.of([]),true)
+let r=match queued{
+ok(_)=>self.settle(mut hc,none)
+err(_)=>ok(())
+}
+hc.tuns.remove(self.sid)
+self.give(hc)
+r
+}
+/// Ends the stream for good: END_STREAM, and when this tunnel owns its connection, GOAWAY and closing it.
+pub fn finish(self)!net{
+let _e=self.end()
+self.drop_connection()
+}
+/// Resets the stream (RST_STREAM, CANCEL), and closes the connection when this tunnel owns it.
+pub fn cancel(self)!net{
+match self.lend(){
+some(h)=>{
+var hc=h
+hc.core.reset(self.sid,h2.CANCEL)
+let _f=hc.flush()
+hc.tuns.remove(self.sid)
+self.give(hc)
+}
+none=>{}
+}
+self.drop_connection()
+}
+fn drop_connection(self)!net{
+if not self.solo{
+return
+}
+match self.lend(){
+some(h)=>{
+var hc=h
+hc.core.goaway(0,"")
+let _f=hc.flush()
+hc.st.finish()
+}
+none=>{}
+}
+}
+/// The reads and writes of the connection fail with `Net(Timeout)` after `ms` milliseconds (0: no limit).
+pub fn set_timeout(self,ms:Int){
+match self.lend(){
+some(h)=>{
+var hc=h
+hc.st=hc.st.with_timeout(ms)
+self.give(hc)
+}
+none=>{}
+}
+}
+/// Ordinary requests on the connection the tunnel is on, as `Client.send_all` does (a client's tunnel): they are answered while the tunnel stays open, and what arrives for the tunnel meanwhile is kept for `read`.
+pub fn send_all(self,calls:List[http.Call])->List[Res[http.Response,http.Err]]!net{
+var hc=match self.lend(){
+some(h)=>h
+none=>return calls.map(|_c|err(http.Err.Net(net.Err.Reset)))
+}
+let got=http.h2_run(mut hc,calls)
+self.give(hc)
+got
+}
+/// Gives the connection back to `client` for later requests (when it is still good and no other tunnel is on it; else it is closed). Call it when the tunnel has ended; the tunnel is not usable after it.
+pub fn release(self,mut client:http.Client)!net{
+match self.lend(){
+some(h)=>{
+var hc=h
+hc.tuns.remove(self.sid)
+// The limit of the WebSocket (`set_timeout`) was the connection's while it lasted.
+hc.st=hc.st.with_timeout(client.timeout)
+if self.key!=""and client.keep and not hc.core.is_dead()and not hc.core.peer_gone()and hc.tuns.is_empty(){
+client.park_h2(self.key,hc)
+}else{
+hc.close()
+}
+}
+none=>{}
+}
+}
+}
+// The `:status` of a response head (0 when there is none).
+fn status_field(fields:List[(Str,Str)])->Int{
+for(k,v)in fields{
+if k==":status"{
+return v.int_or(0)
+}
+}
+0
+}
+// Whether the fields are those of a request for a tunnel: extended CONNECT (`:method CONNECT` with a `:protocol`, RFC 8441).
+fn h2_is_tunnel(fields:List[(Str,Str)])->Bool{
+var connect=false
+var protocol=false
+for(k,v)in fields{
+if k==":method"and v=="CONNECT"{
+connect=true
+}
+if k==":protocol"{
+protocol=true
+}
+}
+connect and protocol
+}
+// Fields that belong to one HTTP/1 connection and may not be sent in HTTP/2.
+fn h1_only(lower:Str)->Bool{
+lower=="connection"or lower=="keep-alive"or lower=="proxy-connection"or lower=="transfer-encoding"or lower=="upgrade"or lower=="host"
+}
+// The fields of a request in HTTP/2: the pseudo-headers, then the headers in lowercase.
+fn h2_fields(method:Str,u:url.Url,headers:List[(Str,Str)],body:Bytes)->List[(Str,Str)]{
+let secure=u.scheme=="https"
+var f=[(":method",method),(":scheme",u.scheme),(":path",u.target()),(":authority",if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"})]
+var seen_agent=false
+var sized=false
+for(k,v)in headers{
+let l=k.lower()
+if http.h1_only(l)or l.starts_with(":"){
+continue
+}
+if l=="user-agent"{
+seen_agent=true
+}
+if l=="content-length"{
+sized=true
+}
+f.push((l,v))
+}
+if not seen_agent{
+f.push(("user-agent","siqod"))
+}
+if not sized and(body.len()>0 or method=="POST"or method=="PUT"or method=="PATCH"){
+f.push(("content-length","{body.len()}"))
+}
+f
+}
+/// What `Err.Bad` says of a request that was never written to an HTTP/2 connection because it ended first (the server went away, or ran out of streams for good): `send` and `send_all` send it again on a new connection, whatever its method.
+pub const H2_UNSENT:Str="HTTP/2: the request was not sent: the connection ended first"
+/// What `Err.Bad` says of a request the HTTP/2 server did not process: it refused the stream (REFUSED_STREAM), or its GOAWAY named a last stream below this one (RFC 9113 6.8). `send` and `send_all` send it again once on a new connection when its method is idempotent (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`, `TRACE`).
+pub const H2_REFUSED:Str="HTTP/2: the server did not process the request (it refused the stream or went away)"
+fn idempotent(method:Str)->Bool{
+let m=method.upper()
+m=="GET"or m=="HEAD"or m=="OPTIONS"or m=="PUT"or m=="DELETE"or m=="TRACE"
+}
+// The requests in flight on one connection, answered in the order given: they are opened as the peer's limit on streams allows, and the connection is read until each has an answer.
+fn h2_run(mut hc:http.H2Conn,calls:List[http.Call])->List[Res[http.Response,http.Err]]!net{
+let n=calls.len()
+var results:List[Res[http.Response,http.Err]]=[]
+// 0 waits for a stream, 1 is in flight, 2 is answered.
+var state:List[Int]=[]
+var sid:List[Int]=[]
+var status:List[Int]=[]
+var heads:List[List[(Str,Str)]]=[]
+var bodies:List[List[Bytes]]=[]
+var fields:List[List[(Str,Str)]]=[]
+for i in 0..n{
+results.push(err(http.Err.Bad("no answer")))
+state.push(0)
+sid.push(0)
+status.push(0)
+heads.push([])
+bodies.push([])
+match url.parse(calls[i].url){
+ok(u)=>{
+match http.check_request(calls[i].method,calls[i].headers){
+ok(_)=>{
+fields.push(http.h2_fields(calls[i].method,u,calls[i].headers,calls[i].body))
+}
+err(why)=>{
+results[i]=err(http.Err.Bad(why))
+state[i]=2
+fields.push([])
+}
+}
+}
+err(why)=>{
+results[i]=err(http.Err.Url(why))
+state[i]=2
+fields.push([])
+}
+}
+}
+var left=0
+for i in 0..n{
+if state[i]!=2{
+left+=1
+}
+}
+var failure:Opt[http.Err]=none
+while left>0 and failure.is_none(){
+// Streams are opened while the peer lets them.
+for i in 0..n{
+if state[i]==0 and hc.core.can_open(){
+let body=calls[i].body
+match hc.core.open(fields[i],body.is_empty()){
+ok(id)=>{
+sid[i]=id
+state[i]=1
+if not body.is_empty(){
+let _q=hc.core.data(id,body,true)
+}
+}
+err(e)=>{
+results[i]=err(http.Err.Bad("HTTP/2: {e.why}"))
+state[i]=2
+left-=1
+}
+}
+}
+}
+match hc.flush(){
+ok(_)=>{}
+err(e)=>{
+failure=some(e)
+}
+}
+if failure.is_some()or left==0{
+break
+}
+var in_flight=0
+for i in 0..n{
+if state[i]==1{
+in_flight+=1
+}
+}
+if in_flight==0 and(hc.core.peer_gone()or hc.core.is_dead()){
+failure=some(http.Err.Bad("HTTP/2: the server is going away"))
+break
+}
+if in_flight==0 and not hc.core.can_open()and hc.core.open_streams()==0 and hc.core.has_peer_settings(){
+failure=some(http.Err.Bad("HTTP/2: no stream can be opened"))
+break
+}
+let got=match hc.st.read_bytes(){
+ok(b)=>b
+err(e)=>{
+failure=some(e)
+break
+}
+}
+if got.is_empty(){
+failure=some(http.Err.Net(net.Err.Reset))
+break
+}
+hc.core.tick(task.sys_now()/1000000)
+match hc.core.feed(got){
+ok(evs)=>{
+for ev in evs{
+if hc.tun_event(ev){
+continue
+}
+match ev{
+h2.Event.Headers(id,fs,end)=>{
+let i=sid.index_of(id).unwrap_or(-1)
+if i>=0 and state[i]==1{
+var st=0
+var plain:List[(Str,Str)]=[]
+for(k,v)in fs{
+if k==":status"{
+st=v.int_or(0)
+}else if not k.starts_with(":"){
+plain.push((k,v))
+}
+}
+if st>=200 and status[i]==0{
+status[i]=st
+heads[i]=plain
+}
+if end and status[i]>0{
+results[i]=ok(http.Response{status:status[i],headers:heads[i],body:Bytes.join_all(bodies[i])})
+state[i]=2
+left-=1
+}
+}
+}
+h2.Event.Data(id,d,end)=>{
+let i=sid.index_of(id).unwrap_or(-1)
+if i>=0 and state[i]==1{
+bodies[i].push(d)
+if end{
+results[i]=ok(http.Response{status:status[i],headers:heads[i],body:Bytes.join_all(bodies[i])})
+state[i]=2
+left-=1
+}
+}
+}
+h2.Event.Reset(id,code)=>{
+let i=sid.index_of(id).unwrap_or(-1)
+if i>=0 and state[i]==1{
+results[i]=err(http.Err.Bad(if code==h2.REFUSED_STREAM{http.H2_REFUSED}else{"HTTP/2: the stream was reset ({code})"}))
+state[i]=2
+left-=1
+}
+}
+_=>{}
+}
+}
+}
+err(e)=>{
+let _f=hc.flush()
+failure=some(http.Err.Bad("HTTP/2: {e.why}"))
+}
+}
+let _g=hc.flush()
+}
+match failure{
+some(e)=>{
+for i in 0..n{
+if state[i]==0{
+// Never written: nothing of it reached the server.
+results[i]=err(http.Err.Bad(http.H2_UNSENT))
+}else if state[i]!=2{
+results[i]=err(e)
+}
+}
+}
+none=>{}
+}
+results
+}
+// A request of an HTTP/2 connection of a server, until it is whole.
+struct H2Req{
+fields:List[(Str,Str)]
+parts:List[Bytes]
+}
+// The request made of the fields and body of a stream.
+fn h2_request(fields:List[(Str,Str)],body:Bytes,peer:Str)->http.Request{
+var method=""
+var target="/"
+var headers:List[(Str,Str)]=[]
+for(k,v)in fields{
+if k==":method"{
+method=v
+}else if k==":path"{
+target=v
+}else if k==":authority"{
+headers.push(("host",v))
+}else if k==":protocol"{
+headers.push((k,v))
+}else if not k.starts_with(":"){
+headers.push((k,v))
+}
+}
+let(path,query)=match target.find("?"){
+some(i)=>(target[0..i],target[i+1..target.len()])
+none=>(target,"")
+}
+if peer!=""{
+headers.push((":remote-addr",peer))
+}
+http.Request{method:method,path:path,query:query,headers:headers,body:body}
+}
+// The fields of the head of a response in HTTP/2: `:status` and the headers in lowercase (without those of one HTTP/1 connection), the trailers that `with_trailers` put among them, and whether there is a `content-length`.
+fn h2_head(status:Int,headers:List[(Str,Str)])->(List[(Str,Str)],List[(Str,Str)],Bool){
+var fields=[(":status","{status}")]
+var tr:List[(Str,Str)]=[]
+var sized=false
+for(k,v)in headers{
+if k.starts_with(http.TRAILER_PREFIX){
+tr.push((k[http.TRAILER_PREFIX.len()..k.len()].lower(),v))
+continue
+}
+let l=k.lower()
+if http.h1_only(l){
+continue
+}
+if l=="content-length"{
+sized=true
+}
+fields.push((l,v))
+}
+(fields,tr,sized)
+}
+// Queues the answer for a stream.
+fn h2_reply(mut core:h2.Core,sid:Int,answer:http.Response,head_only:Bool){
+// HTTP/2 has no 101: a handler that switches protocols gets an error here (a request for a tunnel is answered by `h2_grant`).
+let resp=if answer.status==101{http.reply(500,"HTTP/2 cannot switch protocols")}else{http.answer_or_500(answer)}
+let(fields0,tr,sized)=http.h2_head(resp.status,resp.headers)
+var fields=fields0
+let bodiless=resp.status==204 or resp.status==304 or(resp.status>=100 and resp.status<200)
+if not sized and not bodiless{
+fields.push(("content-length","{resp.body.len()}"))
+}
+let send_body=not head_only and not bodiless and resp.body.len()>0
+let with_tr=not tr.is_empty()and not head_only and not bodiless
+if with_tr{
+let _h=core.headers(sid,fields,false)
+if send_body{
+let _d=core.data(sid,resp.body,false)
+}
+let _t=core.trailers(sid,tr)
+return
+}
+let _h=core.headers(sid,fields,not send_body)
+if send_body{
+let _d=core.data(sid,resp.body,true)
+}
+}
+// The answer that grants a tunnel: status 200 with the fields of the handler's 101 that HTTP/2 has (the stream stays open both ways).
+fn h2_grant(mut core:h2.Core,sid:Int,resp:http.Response){
+var fields=[(":status","200")]
+for(k,v)in resp.headers{
+let l=k.lower()
+if http.h1_only(l)or l=="content-length"or k.starts_with(":"){
+continue
+}
+// A field that cannot be written is left out (`http.check_headers` says which).
+match http.check_headers([(k,v)]){
+ok(_)=>fields.push((l,v))
+err(_)=>{}
+}
+}
+let _h=core.headers(sid,fields,false)
+}
+// A server: answers the ordinary requests that are whole, with `serve` (those for a tunnel wait).
+fn h2_answer_ready(mut hc:http.H2Conn,serve:|http.Request|->http.Response!net)!net{
+var keep:List[http.H2Ready]=[]
+for r in hc.ready{
+if r.tunnel{
+keep.push(r)
+}else if hc.core.is_open(r.id){
+let resp=serve(r.req)
+http.h2_reply(mut hc.core,r.id,resp,r.req.method=="HEAD")
+}
+}
+hc.ready=keep
+}
+// Serves HTTP/2 on a connection until the client is done: the requests come in as the streams complete, each is answered by `handler` at once (a slow handler holds up the other streams of this connection, not other connections). A request for a tunnel (extended CONNECT, `:protocol`) that `handler` answers with 101 is granted and `takeover` runs with its stream (`Upgraded.tunnel`): the other requests of the connection wait while it reads the stream with `read` and are answered with the closure of its `read_with`; a second tunnel waits until `takeover` returns. `first` is what was read already; `limit` ends the connection after that many answers (0: none).
+fn h2_serve[e](stream:http.Stream,first:Bytes,o0:h2.Options,handler:|http.Request|->http.Response!e,takeover:|http.Request,http.Upgraded|->()!e,sh:Opt[|http.Request,http.Exchange|->()!e],limit0:Int,peer:Str,lim:http.Limits,ctl:http.Ctl)!net!e{
+var o=o0
+if lim.max_body>0 and lim.max_body<o.max_body{
+o.max_body=lim.max_body
+}
+if lim.max_head>0 and lim.max_head<o.max_list{
+o.max_list=lim.max_head
+}
+let limit=if limit0>0{limit0}else{lim.max_requests}
+var hc=http.H2Conn{idle_at:0,peer:peer,streaming:sh.is_some(),st:stream.with_timeout(250),core:h2.server(o),server:true,tuns:Map.new(),open:Map.new(),ready:[]}
+var served=0
+var input=first
+var live=true
+var last=task.sys_now()
+// The shutdown, RFC 9113 6.8: `draining` once the first GOAWAY (last stream 2^31-1, which takes nothing away) and a PING went out at `noticed`; `final` once the true last stream was said, after the PING came back (a round trip: a request the peer sent before it saw the first one has arrived) or after a second.
+var draining=false
+var noticed=0
+var ponged=false
+var final=false
+while live{
+while not hc.ready.is_empty(){
+let r=hc.ready.remove(0)
+if not hc.core.is_open(r.id){
+hc.tuns.remove(r.id)
+continue
+}
+if r.stream{
+match sh{
+some(f)=>{
+// While the handler runs the connection's reads wait as long as the idle time (not the quarter of a second of the loop): a pause of the peer is not an error for `read` or `write`, a stall of the idle time is.
+hc.st=hc.st.with_timeout(lim.idle_ms)
+let cell=Shared.new(some(hc))
+let tun=http.H2Tunnel{cell:cell,sid:r.id,solo:false,key:"",status:0,fields:[],sock:stream.c,stop:none,stop_at:0}
+let x=http.Exchange{h1:Shared.new(none),tun:some(tun),st:Atomic.new(0),got:Atomic.new(0),cap:Atomic.new(lim.max_body),why:Atomic.new(0),head_only:r.req.method=="HEAD"}
+f(r.req,x)
+match cell.modify(|v|(none,v)){
+some(h)=>{
+hc=h
+hc.st=hc.st.with_timeout(250)
+last=task.sys_now()
+}
+none=>{
+live=false
+break
+}
+}
+let state=x.st.load()
+if state==0{
+let status=if x.why.load()>0{x.why.load()}else{500}
+http.h2_reply(mut hc.core,r.id,http.reply(status,""),false)
+}else if state==1{
+let _d=hc.core.data(r.id,Bytes.of([]),true)
+}
+// A request body the handler left unread: the client is told to stop sending it.
+match hc.tuns.get(r.id){
+some(b)=>{
+if not b.end and hc.core.is_open(r.id){
+hc.core.reset(r.id,h2.NO_ERROR)
+}
+}
+none=>{}
+}
+hc.tuns.remove(r.id)
+served+=1
+}
+none=>{}
+}
+continue
+}
+let resp=handler(r.req)
+if r.tunnel and resp.status==101{
+http.h2_grant(mut hc.core,r.id,resp)
+let cell=Shared.new(some(hc))
+let tun=http.H2Tunnel{cell:cell,sid:r.id,solo:false,key:"",status:200,fields:[],sock:stream.c,stop:none,stop_at:0}
+takeover(r.req,http.Upgraded{st:stream,rest:Bytes.of([]),version:"HTTP/2",line:"",tun:some(tun),stop:some(ctl.mode)})
+match cell.modify(|v|(none,v)){
+some(h)=>{
+hc=h
+// The connection's own limit again (the tunnel may have set another).
+hc.st=hc.st.with_timeout(250)
+last=task.sys_now()
+}
+none=>{
+live=false
+break
+}
+}
+hc.tuns.remove(r.id)
+}else{
+if r.tunnel{
+hc.tuns.remove(r.id)
+}
+http.h2_reply(mut hc.core,r.id,resp,r.req.method=="HEAD")
+served+=1
+}
+}
+if not live{
+break
+}
+let out=hc.core.take()
+if not out.is_empty(){
+match hc.st.write_bytes(out){
+ok(_)=>{}
+err(_)=>break
+}
+}
+if hc.core.is_dead(){
+break
+}
+if limit>0 and served>=limit and not hc.core.has_pending(){
+hc.core.goaway(0,"")
+let last=hc.core.take()
+let _w=hc.st.write_bytes(last)
+break
+}
+if ctl.mode.load()==2{
+break
+}
+if ctl.mode.load()>0 and not draining{
+// The server is going away: the peer is told so and is asked a PING, requests it has sent meanwhile are still answered; no new stream is taken after the second GOAWAY, those that are open finish.
+draining=true
+noticed=task.sys_now()
+hc.core.goaway_notice()
+hc.core.ping(Bytes.of([]))
+continue
+}
+if draining and not final and(ponged or task.sys_now()-noticed>http.NOTICE_NS){
+final=true
+hc.core.goaway(0,"")
+continue
+}
+if final and hc.ready.is_empty()and hc.open.is_empty()and hc.core.open_streams()==0 and not hc.core.has_pending(){
+break
+}
+if input.is_empty(){
+// The read waits as long as the idle time (or the second GOAWAY) allows and is woken when the server's mode changes.
+var wait=0
+if lim.idle_ms>0{
+wait=lim.idle_ms-(task.sys_now()-last)/1000000
+if wait<1{
+wait=1
+}
+}
+if draining and not final{
+let w=(http.NOTICE_NS-(task.sys_now()-noticed))/1000000
+if wait==0 or w<wait{
+wait=if w<1{1}else{w}
+}
+}
+hc.st=hc.st.with_timeout(wait)
+match hc.st.read_bytes_stop(ctl.mode,if draining{2}else{1}){
+ok(b)=>{
+if b.is_empty(){
+break
+}
+input=b
+last=task.sys_now()
+}
+err(e)=>{
+if not http.timed_out(e){
+break
+}
+if lim.idle_ms>0 and task.sys_now()-last>lim.idle_ms*1000000{
+break
+}
+continue
+}
+}
+}
+let b=input
+input=Bytes.of([])
+hc.core.tick(task.sys_now()/1000000)
+match hc.core.feed(b){
+ok(evs)=>{
+for ev in evs{
+match ev{
+h2.Event.Pong(_)=>{
+ponged=true
+}
+_=>{}
+}
+if not hc.tun_event(ev){
+hc.serve_event(ev)
+}
+}
+}
+err(_)=>{
+let last=hc.core.take()
+let _w=hc.st.write_bytes(last)
+break
+}
+}
+}
+// The client is told the connection ends (it may have ended already).
+hc.core.goaway(0,"")
+let tail=hc.core.take()
+if not tail.is_empty(){
+let _w=hc.st.write_bytes(tail)
+}
+hc.st.finish()
+}
+// Whether a connection that has just been accepted starts with the HTTP/2 preface (`PRI * HTTP/2.0`): waits for the first bytes.
+fn sniff_h2(mut r:http.Reader)->Res[Bool,http.Err]!net{
+while r.buf.len()-r.pos<4{
+if not r.fill()?{
+return ok(false)
+}
+}
+ok(r.buf[r.pos..r.pos+4]=="PRI ".to_bytes())
+}

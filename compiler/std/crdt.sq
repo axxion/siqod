@@ -1,0 +1,245 @@
+// State-based CRDTs (9.553): four types whose `join` is idempotent, commutative and associative, so replicas that exchange states in any order, any number of times,
+// and any of them lost and sent again, end equal once every state has reached every replica. Nothing here reads a clock or the network: a time is an `order.Hlc` the
+// caller made (`std.order`), a replica is a name. No delta-state, no operation-based and no text or JSON document type.
+use std.order
+/// A state that has a least upper bound with another state of its type. `a.join(b)` must be idempotent (`a.join(a)==a`), commutative and associative; a replica
+/// keeps `state = state.join(received)`.
+pub trait Join{
+fn join(self,other:Self)->Self
+}
+fn imax(a:Int,b:Int)->Int{
+if a>b{a}else{b}
+}
+/// A counter that only grows: one count for each replica, the value is the sum. A replica increments its own count only.
+@derive(Eq,Show,Json)
+pub struct GCounter{
+pub counts:Map[Str,Int]
+}
+/// A counter with no events.
+pub fn gcounter()->crdt.GCounter{
+crdt.GCounter{counts:Map.new()}
+}
+impl crdt.GCounter{
+/// `replica` counts `by` more (0 or more).
+pub fn incr(self,replica:Str,by:Int)->crdt.GCounter
+requires by>=0
+{
+var m=self.counts
+m.insert(replica,m.get_or(replica,0)+by)
+crdt.GCounter{counts:m}
+}
+/// The sum of the counts.
+pub fn value(self)->Int{
+var sum=0
+for k in self.counts.keys(){
+sum+=self.counts.get_or(k,0)
+}
+sum
+}
+}
+impl Join for crdt.GCounter{
+fn join(self,other:crdt.GCounter)->crdt.GCounter{
+var m=self.counts
+for k in other.counts.keys(){
+m.insert(k,crdt.imax(m.get_or(k,0),other.counts.get_or(k,0)))
+}
+crdt.GCounter{counts:m}
+}
+}
+/// A counter that goes up and down: two `GCounter`s, one for what was added and one for what was taken.
+@derive(Eq,Show,Json)
+pub struct PNCounter{
+pub up:crdt.GCounter
+pub down:crdt.GCounter
+}
+/// A counter with no events.
+pub fn pncounter()->crdt.PNCounter{
+crdt.PNCounter{up:crdt.gcounter(),down:crdt.gcounter()}
+}
+impl crdt.PNCounter{
+/// `replica` adds `delta` (negative to take).
+pub fn add(self,replica:Str,delta:Int)->crdt.PNCounter{
+if delta>=0{
+crdt.PNCounter{up:self.up.incr(replica,delta),down:self.down}
+}else{
+crdt.PNCounter{up:self.up,down:self.down.incr(replica,0-delta)}
+}
+}
+/// What was added minus what was taken.
+pub fn value(self)->Int{
+self.up.value()-self.down.value()
+}
+}
+impl Join for crdt.PNCounter{
+fn join(self,other:crdt.PNCounter)->crdt.PNCounter{
+crdt.PNCounter{up:self.up.join(other.up),down:self.down.join(other.down)}
+}
+}
+/// A register where the write with the larger `(time, replica)` wins; a write that is concurrent with a larger one is lost (the replica name only breaks a tie of
+/// times, it does not make the loser's value survive). A replica whose clock runs ahead wins every race until the others catch up.
+@derive(Eq,Show,Json)
+pub struct LwwRegister[T]{
+pub value:T
+pub at:order.Hlc
+pub replica:Str
+}
+/// A register holding `value`, written by `replica` at the time `at`.
+pub fn lww[T](value:T,at:order.Hlc,replica:Str)->crdt.LwwRegister[T]{
+crdt.LwwRegister{value:value,at:at,replica:replica}
+}
+impl[T]crdt.LwwRegister[T]{
+/// The value of the winning write.
+pub fn get(self)->T{
+self.value
+}
+/// The register after a write: the write wins when its `(at, replica)` is above the one held.
+pub fn set(self,value:T,at:order.Hlc,replica:Str)->crdt.LwwRegister[T]{
+self.join(crdt.lww(value,at,replica))
+}
+// Whether `other` is above `self` in `(at, replica)`.
+fn below(self,other:crdt.LwwRegister[T])->Bool{
+if self.at<other.at{
+return true
+}
+if self.at==other.at{
+return self.replica<other.replica
+}
+false
+}
+}
+impl[T]Join for crdt.LwwRegister[T]{
+fn join(self,other:crdt.LwwRegister[T])->crdt.LwwRegister[T]{
+if self.below(other){other}else{self}
+}
+}
+/// What `OrSet` keeps of one add: the element and the event (a replica and its count) that added it.
+@derive(Eq,Show,Json)
+pub struct Tagged[T]{
+pub value:T
+pub replica:Str
+pub n:Int
+}
+/// The event (a replica and its count) that removed one add.
+@derive(Eq,Show,Json)
+pub struct Removal{
+pub replica:Str
+pub n:Int
+}
+/// A set where an add wins over a remove that did not see it: every add has a tag of its own (the replica and its count), a `remove` marks the tags it saw, and a
+/// state that has an add the other has marked removed shows it removed. An element removed on one replica and added again on another stays. Marks (tombstones)
+/// only grow until `compact`. `T` is anything with `==` and `Json` (the tags are in the keys of two maps).
+@derive(Eq,Show,Json)
+pub struct OrSet[T]{
+pub adds:Map[Str,crdt.Tagged[T]]
+pub gone:Map[Str,crdt.Removal]
+pub seen:order.VersionVector
+}
+/// A set with nothing in it.
+pub fn orset[T]()->crdt.OrSet[T]{
+crdt.OrSet{adds:Map.new(),gone:Map.new(),seen:order.version_vector()}
+}
+fn tag(replica:Str,n:Int)->Str{
+"{replica}/{n}"
+}
+fn removal_below(a:crdt.Removal,b:crdt.Removal)->Bool{
+if a.n!=b.n{
+return a.n<b.n
+}
+a.replica<b.replica
+}
+impl[T:Eq]crdt.OrSet[T]{
+/// `replica` adds `x` (a new tag, so a remove that has not seen it does not take it away).
+pub fn add(self,replica:Str,x:T)->crdt.OrSet[T]{
+let n=self.seen.get(replica)+1
+var adds=self.adds
+adds.insert(crdt.tag(replica,n),crdt.Tagged{value:x,replica:replica,n:n})
+crdt.OrSet{adds:adds,gone:self.gone,seen:self.seen.merge(order.version_vector_of([(replica,n)]))}
+}
+/// `replica` removes `x`: every add of it that this state has and has not removed. Nothing changes when it has none.
+pub fn remove(self,replica:Str,x:T)->crdt.OrSet[T]{
+let n=self.seen.get(replica)+1
+var gone=self.gone
+var any=false
+for k in self.adds.keys(){
+let t=self.adds.get_or(k,crdt.Tagged{value:x,replica:replica,n:0})
+if t.value==x and not gone.contains(k){
+gone.insert(k,crdt.Removal{replica:replica,n:n})
+any=true
+}
+}
+if not any{
+return self
+}
+crdt.OrSet{adds:self.adds,gone:gone,seen:self.seen.merge(order.version_vector_of([(replica,n)]))}
+}
+/// Whether `x` is in the set: some add of it is not marked removed.
+pub fn contains(self,x:T)->Bool{
+for k in self.adds.keys(){
+let t=self.adds.get_or(k,crdt.Tagged{value:x,replica:"",n:0})
+if t.value==x and not self.gone.contains(k){
+return true
+}
+}
+false
+}
+/// The elements in the set, one for each live add (an element added twice by two replicas shows twice), in the order of the tags.
+pub fn items(self)->List[T]{
+var out:List[T]=[]
+for k in self.adds.keys(){
+if not self.gone.contains(k){
+out.push(self.adds.get_or(k,self.adds.get(k).unwrap()).value)
+}
+}
+out
+}
+/// The number of live adds.
+pub fn len(self)->Int{
+self.items().len()
+}
+/// Drops the marks of removals that every replica has seen (`stable` is the smallest `seen` of all replicas, counts included), and the adds they marked. Safe only
+/// when no older state can still be joined in: an add that arrives after its mark is gone comes back. A replica that is not in `stable` counts as 0, so nothing
+/// of it is dropped.
+pub fn compact(self,stable:order.VersionVector)->crdt.OrSet[T]{
+var adds=self.adds
+var gone=self.gone
+for k in self.gone.keys(){
+let r=self.gone.get_or(k,self.gone.get(k).unwrap())
+if r.n<=stable.get(r.replica){
+gone.remove(k)
+adds.remove(k)
+}
+}
+crdt.OrSet{adds:adds,gone:gone,seen:self.seen}
+}
+}
+impl[T]crdt.OrSet[T]{
+/// The events this state has seen, for each replica: what a `compact` of another replica waits for.
+pub fn seen_events(self)->order.VersionVector{
+self.seen
+}
+}
+impl[T]Join for crdt.OrSet[T]{
+fn join(self,other:crdt.OrSet[T])->crdt.OrSet[T]{
+var adds=self.adds
+for k in other.adds.keys(){
+if not adds.contains(k){
+adds.insert(k,other.adds.get(k).unwrap())
+}
+}
+var gone=self.gone
+for k in other.gone.keys(){
+let r=other.gone.get(k).unwrap()
+match gone.get(k){
+some(mine)=>{
+if crdt.removal_below(r,mine){
+gone.insert(k,r)
+}
+}
+none=>{
+gone.insert(k,r)
+}
+}
+}
+crdt.OrSet{adds:adds,gone:gone,seen:self.seen.merge(other.seen)}
+}
+}

@@ -1,0 +1,108 @@
+// Prints the container checks of `std.save` (pure: it runs on wasm too): for each case (a payload and a format) the length and the CRC-32 of the file, plus the hex of the
+// small ones (`tools/golden_save.py` rebuilds or decodes them with Python's hashlib, zlib and cryptography); the refusal of every damaged copy.
+// The lines are `expected.txt`, on every target; `store.sq` does the same for the stores of files.
+use std.io
+use std.hash
+use std.save
+
+fn lcg_bytes(n: Int, seed: Int) -> Bytes {
+    var s = seed
+    var out: List[Int] = []
+    for _i in 0..n {
+        s = (s * 1103515245 + 12345) % 2147483648
+        out.push((s >> 16) & 255)
+    }
+    Bytes.of(out)
+}
+
+fn text_payload() -> Bytes {
+    "the quick brown fox jumps over the lazy dog. ".repeat(5).to_bytes()
+}
+
+fn big_payload() -> Bytes {
+    let noise = lcg_bytes(20000, 11).to_list()
+    Bytes.of(noise.map(|v| v % 7))
+}
+
+fn hex(b: Bytes) -> Str {
+    hash.hex(b.to_list())
+}
+
+fn cases() -> List[(Str, Int, Bytes, Bool, Opt[Bytes])] {
+    let key = save.key("secret", "mygame")
+    [
+        ("empty", 1, Bytes.of([]), false, none),
+        ("tiny", 7, "hello".to_bytes(), false, none),
+        ("tiny_z", 7, "hello".to_bytes(), true, none),
+        ("fox", 3, text_payload(), false, none),
+        ("fox_z", 3, text_payload(), true, none),
+        ("noise_z", 2, lcg_bytes(120, 5), true, none),
+        ("a_z", 4294967295, Bytes.of([97] * 200), true, none),
+        ("tiny_k", 1, "hello".to_bytes(), false, some(key)),
+        ("a_zk", 9, Bytes.of([97] * 200), true, some(key)),
+        ("fox_zk", 3, text_payload(), true, some(key)),
+        ("big_z", 6, big_payload(), true, none),
+    ]
+}
+
+fn fmt_of(z: Bool, k: Opt[Bytes]) -> save.Format {
+    var f = save.Format.new().with_compress(z)
+    match k {
+        some(key) => {
+            f = f.with_key(key)
+        }
+        none => {}
+    }
+    f
+}
+
+fn container() !io {
+    io.print("key {hex(save.key("secret", "mygame"))}")
+    for (name, ver, payload, z, k) in cases() {
+        let f = fmt_of(z, k)
+        let b = save.encode(f, ver, payload).unwrap()
+        let again = save.encode(f, ver, payload).unwrap()
+        let back = save.decode(f, b).unwrap()
+        let good = back.version == ver and back.payload == payload and again == b
+        io.print("{name} {b.len()} {hash.crc32_bytes(b)} {if good { "round" } else { "BROKEN" }}")
+        if name != "big_z" {
+            io.print("hex {name} {ver} {hex(b)}")
+        }
+    }
+}
+
+// Every damaged copy of a file must be refused: each byte changed, each cut.
+fn damage() !io {
+    let f = fmt_of(true, some(save.key("secret", "mygame")))
+    let b = save.encode(f, 5, text_payload()).unwrap()
+    var accepted = 0
+    var refused = 0
+    for i in 0..b.len() {
+        var l = b.to_list()
+        l.set(i, (l[i] + 1) % 256)
+        if save.decode(f, Bytes.of(l)).is_ok() {
+            accepted += 1
+        } else {
+            refused += 1
+        }
+    }
+    var cut_ok = 0
+    for i in 0..b.len() {
+        if save.decode(f, b[0..i]).is_ok() {
+            cut_ok += 1
+        }
+    }
+    let plain = save.encode(save.Format.new(), 5, text_payload()).unwrap()
+    let wrong = save.decode(save.Format.new().with_key(save.key("other", "mygame")), b)
+    let none_given = save.decode(save.Format.new(), b)
+    let plain_with_key = save.decode(f, plain)
+    io.print("flips accepted {accepted} refused {refused}, cuts accepted {cut_ok}")
+    io.print("wrong key {wrong.err().unwrap().show()}, no key {none_given.err().unwrap().show()}, plain with key {plain_with_key.is_ok()}")
+    io.print("short key {save.encode(save.Format.new().with_key(Bytes.of([1, 2, 3])), 1, Bytes.of([])).err().unwrap().show()}")
+    io.print("version {save.encode(save.Format.new(), -1, Bytes.of([])).err().unwrap().show()}")
+}
+
+pub fn main() !io {
+    container()
+    damage()
+}

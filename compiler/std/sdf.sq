@@ -1,0 +1,889 @@
+// Signed distance fields for code-made game art (5.11c): objects are written as a few lines of Siqod and evaluated
+// as a distance to the surface (negative inside). One `Sdf` value is a tree of primitives and operations built by a
+// chain of methods (`sdf.sphere(1.0).at(0.0,1.0,0.0).union(sdf.cube(1.0,0.2,1.0))`) and evaluated by one recursive
+// function. Only `+ - * /`, `sqrt` and comparisons (and `std.math`, `std.vec` and `std.noise`, which are deterministic
+// too): the same bits on every target. Y is up, sizes are measured from the centre, angles are radians.
+// ---- scalars
+fn mn(a:Float,b:Float)->Float{
+if a<b{a}else{b}
+}
+fn mx(a:Float,b:Float)->Float{
+if a>b{a}else{b}
+}
+fn ab(x:Float)->Float{
+if x<0.0{-x}else{x}
+}
+fn cl(x:Float,lo:Float,hi:Float)->Float{
+if x<lo{lo}else if x>hi{hi}else{x}
+}
+// The square root, `NaN` for what has none (`math.sqrt` has a contract).
+fn rt(x:Float)->Float{
+if x>=0.0{math.sqrt(x)}else{math.nan()}
+}
+fn len2(x:Float,y:Float)->Float{
+sdf.rt(x*x+y*y)
+}
+fn len3(x:Float,y:Float,z:Float)->Float{
+sdf.rt(x*x+y*y+z*z)
+}
+fn sgn(x:Float)->Float{
+if x>0.0{1.0}else if x<0.0{-1.0}else{0.0}
+}
+fn v3(x:Float,y:Float,z:Float)->vec.Vec3{
+vec.Vec3{x:x,y:y,z:z}
+}
+/// The polynomial smooth minimum of `a` and `b` with blend width `k` (the result is up to `k / 4` below the smaller
+/// one); a hard minimum for `k <= 0`.
+pub fn smooth_min(a:Float,b:Float,k:Float)->Float{
+if k<=0.0{
+return sdf.mn(a,b)
+}
+let h=sdf.cl(0.5+0.5*(b-a)/k,0.0,1.0)
+b+(a-b)*h-k*h*(1.0-h)
+}
+/// The smooth maximum (up to `k / 4` above the larger one).
+pub fn smooth_max(a:Float,b:Float,k:Float)->Float{
+-sdf.smooth_min(-a,-b,k)
+}
+// ---- primitives as functions of a point (the object's own frame); the scalar forms `d_*` are what evaluation uses
+fn d_sphere(x:Float,y:Float,z:Float,r:Float)->Float{
+sdf.len3(x,y,z)-r
+}
+/// The distance from the point `p` to a sphere of radius `r` at the origin.
+pub fn sphere_dist(p:vec.Vec3,r:Float)->Float{
+sdf.d_sphere(p.x,p.y,p.z,r)
+}
+fn d_ellipsoid(x:Float,y:Float,z:Float,radii:vec.Vec3)->Float{
+let k0=sdf.len3(x/radii.x,y/radii.y,z/radii.z)
+let k1=sdf.len3(x/(radii.x*radii.x),y/(radii.y*radii.y),z/(radii.z*radii.z))
+if k1<1e-9{
+-sdf.mn(radii.x,sdf.mn(radii.y,radii.z))
+}else{
+k0*(k0-1.0)/k1
+}
+}
+/// The distance to an ellipsoid with semi-axes `radii` (an approximation, exact on the axes and close to the
+/// surface; inside, at the centre, minus the smallest semi-axis).
+pub fn ellipsoid_dist(p:vec.Vec3,radii:vec.Vec3)->Float{
+sdf.d_ellipsoid(p.x,p.y,p.z,radii)
+}
+fn d_box(x:Float,y:Float,z:Float,h:vec.Vec3,r:Float)->Float{
+let qx=sdf.ab(x)-h.x+r
+let qy=sdf.ab(y)-h.y+r
+let qz=sdf.ab(z)-h.z+r
+sdf.len3(sdf.mx(qx,0.0),sdf.mx(qy,0.0),sdf.mx(qz,0.0))+sdf.mn(sdf.mx(qx,sdf.mx(qy,qz)),0.0)-r
+}
+/// The distance to a box with half sizes `h` whose edges are rounded by `r` (`h` includes the rounding).
+pub fn box_dist(p:vec.Vec3,h:vec.Vec3,r:Float)->Float{
+sdf.d_box(p.x,p.y,p.z,h,r)
+}
+fn d_capsule(x:Float,y:Float,z:Float,a:vec.Vec3,b:vec.Vec3,ra:Float,rb:Float)->Float{
+let px=x-a.x
+let py=y-a.y
+let pz=z-a.z
+let dx=b.x-a.x
+let dy=b.y-a.y
+let dz=b.z-a.z
+let dd=dx*dx+dy*dy+dz*dz
+let t=if dd<1e-18{0.0}else{(px*dx+py*dy+pz*dz)/dd}
+let h=sdf.cl(t,0.0,1.0)
+sdf.len3(px-dx*h,py-dy*h,pz-dz*h)-(ra+(rb-ra)*h)
+}
+/// The distance to the capsule from `a` (radius `ra`) to `b` (radius `rb`; the radius changes along the way).
+pub fn capsule_dist(p:vec.Vec3,a:vec.Vec3,b:vec.Vec3,ra:Float,rb:Float)->Float{
+sdf.d_capsule(p.x,p.y,p.z,a,b,ra,rb)
+}
+fn d_cylinder(x:Float,y:Float,z:Float,r:Float,hh:Float)->Float{
+let dx=sdf.len2(x,z)-r
+let dy=sdf.ab(y)-hh
+sdf.mn(sdf.mx(dx,dy),0.0)+sdf.len2(sdf.mx(dx,0.0),sdf.mx(dy,0.0))
+}
+/// The distance to a cylinder along the y axis with radius `r` and half height `hh`.
+pub fn cylinder_dist(p:vec.Vec3,r:Float,hh:Float)->Float{
+sdf.d_cylinder(p.x,p.y,p.z,r,hh)
+}
+fn d_cone(x:Float,y:Float,z:Float,r1:Float,r2:Float,hh:Float)->Float{
+let qx=sdf.len2(x,z)
+let qy=y
+let k2x=r2-r1
+let k2y=2.0*hh
+let ca_x=qx-sdf.mn(qx,if qy<0.0{r1}else{r2})
+let ca_y=sdf.ab(qy)-hh
+let kk=k2x*k2x+k2y*k2y
+let t=sdf.cl(((r2-qx)*k2x+(hh-qy)*k2y)/kk,0.0,1.0)
+let cb_x=qx-r2+k2x*t
+let cb_y=qy-hh+k2y*t
+let s=if cb_x<0.0 and ca_y<0.0{-1.0}else{1.0}
+s*sdf.rt(sdf.mn(ca_x*ca_x+ca_y*ca_y,cb_x*cb_x+cb_y*cb_y))
+}
+/// The distance to a cone frustum along the y axis, radius `r1` at `y = -hh` and `r2` at `y = hh` (a cone has `r2 = 0`).
+pub fn cone_dist(p:vec.Vec3,r1:Float,r2:Float,hh:Float)->Float{
+sdf.d_cone(p.x,p.y,p.z,r1,r2,hh)
+}
+fn d_torus(x:Float,y:Float,z:Float,major:Float,minor:Float)->Float{
+let q=sdf.len2(x,z)-major
+sdf.rt(q*q+y*y)-minor
+}
+/// The distance to a torus in the xz plane: `major` the radius of the ring, `minor` the radius of the tube.
+pub fn torus_dist(p:vec.Vec3,major:Float,minor:Float)->Float{
+sdf.d_torus(p.x,p.y,p.z,major,minor)
+}
+fn d_hex_prism(x:Float,y:Float,z:Float,r:Float,hh:Float)->Float{
+let kx=-0.8660254037844386
+let ky=0.5
+let kz=0.5773502691896258
+var px=sdf.ab(x)
+var py=sdf.ab(z)
+let pz=sdf.ab(y)
+let m=sdf.mn(kx*px+ky*py,0.0)
+px=px-2.0*m*kx
+py=py-2.0*m*ky
+let d1=sdf.len2(px-sdf.cl(px,-kz*r,kz*r),py-r)*(if py>r{1.0}else{-1.0})
+let d2=pz-hh
+sdf.mn(sdf.mx(d1,d2),0.0)+sdf.len2(sdf.mx(d1,0.0),sdf.mx(d2,0.0))
+}
+/// The distance to a hexagonal prism along the y axis: `r` the distance from the axis to a flat side, `hh` the half height.
+pub fn hex_prism_dist(p:vec.Vec3,r:Float,hh:Float)->Float{
+sdf.d_hex_prism(p.x,p.y,p.z,r,hh)
+}
+fn d_plane(x:Float,y:Float,z:Float,n:vec.Vec3,offset:Float)->Float{
+x*n.x+y*n.y+z*n.z-offset
+}
+/// The signed distance to the plane through `n * offset` with unit normal `n` (positive on the side `n` points to).
+pub fn plane_dist(p:vec.Vec3,n:vec.Vec3,offset:Float)->Float{
+sdf.d_plane(p.x,p.y,p.z,n,offset)
+}
+fn unit(v:vec.Vec3)->vec.Vec3{
+let l=sdf.len3(v.x,v.y,v.z)
+if l>0.0 and l-l==0.0{
+sdf.v3(v.x/l,v.y/l,v.z/l)
+}else{
+sdf.v3(0.0,1.0,0.0)
+}
+}
+// A rotation matrix from the columns, as the matrix that takes a point to the object's frame.
+fn mat(c0:vec.Vec3,c1:vec.Vec3,c2:vec.Vec3)->vec.Mat3{
+vec.Mat3.from_cols(c0,c1,c2)
+}
+// The largest extent standing for "no bound".
+const BIG:Float=1000000000.0
+/// An axis-aligned box: `lo` the smallest corner, `hi` the largest.
+@derive(Eq,Show)
+pub struct Aabb{
+pub lo:vec.Vec3
+pub hi:vec.Vec3
+}
+impl sdf.Aabb{
+/// The box from two corners.
+pub fn new(lo:vec.Vec3,hi:vec.Vec3)->sdf.Aabb{
+sdf.Aabb{lo:lo,hi:hi}
+}
+/// The size along each axis.
+pub fn size(self)->vec.Vec3{
+sdf.v3(self.hi.x-self.lo.x,self.hi.y-self.lo.y,self.hi.z-self.lo.z)
+}
+/// The middle.
+pub fn center(self)->vec.Vec3{
+sdf.v3((self.lo.x+self.hi.x)*0.5,(self.lo.y+self.hi.y)*0.5,(self.lo.z+self.hi.z)*0.5)
+}
+/// Whether `p` is inside or on the border.
+pub fn contains(self,p:vec.Vec3)->Bool{
+p.x>=self.lo.x and p.x<=self.hi.x and p.y>=self.lo.y and p.y<=self.hi.y and p.z>=self.lo.z and p.z<=self.hi.z
+}
+/// The smallest box that holds both.
+pub fn merge(self,o:sdf.Aabb)->sdf.Aabb{
+sdf.Aabb{lo:sdf.v3(sdf.mn(self.lo.x,o.lo.x),sdf.mn(self.lo.y,o.lo.y),sdf.mn(self.lo.z,o.lo.z)),hi:sdf.v3(sdf.mx(self.hi.x,o.hi.x),sdf.mx(self.hi.y,o.hi.y),sdf.mx(self.hi.z,o.hi.z))}
+}
+/// The part both boxes share (empty, `lo > hi` on some axis, when they do not meet).
+pub fn overlap(self,o:sdf.Aabb)->sdf.Aabb{
+sdf.Aabb{lo:sdf.v3(sdf.mx(self.lo.x,o.lo.x),sdf.mx(self.lo.y,o.lo.y),sdf.mx(self.lo.z,o.lo.z)),hi:sdf.v3(sdf.mn(self.hi.x,o.hi.x),sdf.mn(self.hi.y,o.hi.y),sdf.mn(self.hi.z,o.hi.z))}
+}
+/// The box grown by `r` on every side.
+pub fn grow(self,r:Float)->sdf.Aabb{
+sdf.Aabb{lo:sdf.v3(self.lo.x-r,self.lo.y-r,self.lo.z-r),hi:sdf.v3(self.hi.x+r,self.hi.y+r,self.hi.z+r)}
+}
+}
+/// What an evaluation says about a point: the signed distance `d`, the material `mat` of the nearest surface, and where
+/// materials blend (a smooth union near the seam): the other material `other` and its weight `blend` (0 to 0.5).
+@derive(Eq,Show)
+pub struct Hit{
+pub d:Float
+pub mat:Int
+pub other:Int
+pub blend:Float
+}
+/// The distance and its gradient (unit length for a true distance field) at a point.
+@derive(Eq,Show)
+pub struct Grad{
+pub d:Float
+pub g:vec.Vec3
+}
+/// A solid: a tree of primitives and operations. Build one with `sdf.sphere(1.0)` and the methods below; evaluate it
+/// with `dist`, `hit`, `normal`.
+pub enum Sdf{
+Sphere(Float)
+Ellipsoid(vec.Vec3)
+Cube(vec.Vec3,Float)
+Capsule(vec.Vec3,vec.Vec3,Float,Float)
+Cylinder(Float,Float)
+Cone(Float,Float,Float)
+Torus(Float,Float)
+HexPrism(Float,Float)
+Plane(vec.Vec3,Float)
+Func(|vec.Vec3|->Float,sdf.Aabb)
+Move(vec.Vec3,sdf.Sdf)
+Turn(vec.Mat3,sdf.Sdf)
+Scale(Float,sdf.Sdf)
+Stretch(vec.Vec3,sdf.Sdf)
+Mat(Int,sdf.Sdf)
+Union(sdf.Sdf,sdf.Sdf)
+Inter(sdf.Sdf,sdf.Sdf)
+Cut(sdf.Sdf,sdf.Sdf)
+SUnion(sdf.Sdf,sdf.Sdf,Float)
+SInter(sdf.Sdf,sdf.Sdf,Float)
+SCut(sdf.Sdf,sdf.Sdf,Float)
+Onion(Float,sdf.Sdf)
+Round(Float,sdf.Sdf)
+Noise(Float,Float,Int,sdf.Sdf)
+Warp(|vec.Vec3|->Float,Float,sdf.Sdf)
+Repeat(vec.Vec3,sdf.Sdf)
+RepeatN(vec.Vec3,vec.Vec3,sdf.Sdf)
+Fold(Int,sdf.Sdf)
+}
+// ---- constructors
+/// A sphere of radius `r` at the origin.
+pub fn sphere(r:Float)->sdf.Sdf{
+sdf.Sdf.Sphere(r)
+}
+/// An ellipsoid with semi-axes `rx ry rz` (a distance estimate, see `ellipsoid_dist`).
+pub fn ellipsoid(rx:Float,ry:Float,rz:Float)->sdf.Sdf{
+sdf.Sdf.Ellipsoid(sdf.v3(rx,ry,rz))
+}
+/// A box with HALF sizes `hx hy hz` (it spans `-hx..hx`, ...).
+pub fn cube(hx:Float,hy:Float,hz:Float)->sdf.Sdf{
+sdf.Sdf.Cube(sdf.v3(hx,hy,hz),0.0)
+}
+/// The same as `cube`.
+pub fn box(hx:Float,hy:Float,hz:Float)->sdf.Sdf{
+sdf.Sdf.Cube(sdf.v3(hx,hy,hz),0.0)
+}
+/// A box with half sizes `hx hy hz` and edges rounded by radius `r` (the half sizes include the rounding; `r` at most the smallest).
+pub fn round_box(hx:Float,hy:Float,hz:Float,r:Float)->sdf.Sdf{
+sdf.Sdf.Cube(sdf.v3(hx,hy,hz),r)
+}
+/// A capsule from the point `a` to `b`, the same radius `r` at both ends.
+pub fn capsule(a:vec.Vec3,b:vec.Vec3,r:Float)->sdf.Sdf{
+sdf.Sdf.Capsule(a,b,r,r)
+}
+/// A capsule from `a` (radius `ra`) to `b` (radius `rb`): the radius changes linearly (a limb, a tapering horn).
+pub fn capsule2(a:vec.Vec3,b:vec.Vec3,ra:Float,rb:Float)->sdf.Sdf{
+sdf.Sdf.Capsule(a,b,ra,rb)
+}
+/// A cylinder along the y axis with radius `r` and HALF height `hh`.
+pub fn cylinder(r:Float,hh:Float)->sdf.Sdf{
+sdf.Sdf.Cylinder(r,hh)
+}
+/// A cone along the y axis: base radius `r` at `y = -hh`, the tip at `y = hh`.
+pub fn cone(r:Float,hh:Float)->sdf.Sdf{
+sdf.Sdf.Cone(r,0.0,hh)
+}
+/// A cone frustum along the y axis: radius `r_bottom` at `y = -hh`, `r_top` at `y = hh`.
+pub fn frustum(r_bottom:Float,r_top:Float,hh:Float)->sdf.Sdf{
+sdf.Sdf.Cone(r_bottom,r_top,hh)
+}
+/// A torus in the xz plane: ring radius `major`, tube radius `minor`.
+pub fn torus(major:Float,minor:Float)->sdf.Sdf{
+sdf.Sdf.Torus(major,minor)
+}
+/// A hexagonal prism along the y axis: `r` the distance from the axis to a flat side, `hh` the half height.
+pub fn hex_prism(r:Float,hh:Float)->sdf.Sdf{
+sdf.Sdf.HexPrism(r,hh)
+}
+/// The half space `dot(p, normal) < offset` (a floor is `sdf.plane(Vec3.new(0.0,1.0,0.0),0.0)`; solid below).
+pub fn plane(normal:vec.Vec3,offset:Float)->sdf.Sdf{
+sdf.Sdf.Plane(sdf.unit(normal),offset)
+}
+/// Your own distance function as an object; `bounds` must hold its surface.
+pub fn from_fn(f:|vec.Vec3|->Float,bounds:sdf.Aabb)->sdf.Sdf{
+sdf.Sdf.Func(f,bounds)
+}
+/// The union of all the objects (the empty space for none).
+pub fn union_all(parts:List[sdf.Sdf])->sdf.Sdf{
+var out=sdf.sphere(-1.0)
+var first=true
+for p in parts{
+if first{
+out=p
+first=false
+}else{
+out=sdf.Sdf.Union(out,p)
+}
+}
+out
+}
+// The unit step of a repeat: the cell number of `x` for a period `s`.
+fn cell(x:Float,s:Float)->Float{
+(x/s+0.5).floor()
+}
+// `x` moved to the middle cell of the repeat of period `s`; an axis with no period stays.
+fn rep(x:Float,s:Float)->Float{
+if s>0.0{x-s*sdf.cell(x,s)}else{x}
+}
+// The same for `n` cells on each side of the middle one.
+fn rep_n(x:Float,s:Float,n:Float)->Float{
+if s>0.0{x-s*sdf.cl(sdf.cell(x,s),-n,n)}else{x}
+}
+fn nudge(p:vec.Vec3,axis:Int)->vec.Vec3{
+if axis==0{sdf.v3(sdf.ab(p.x),p.y,p.z)}else if axis==1{sdf.v3(p.x,sdf.ab(p.y),p.z)}else{sdf.v3(p.x,p.y,sdf.ab(p.z))}
+}
+impl sdf.Sdf{
+// ---- transforms
+/// The object moved by `v`.
+pub fn translate(self,v:vec.Vec3)->sdf.Sdf{
+sdf.Sdf.Move(v,self)
+}
+/// The object moved to `(x, y, z)`.
+pub fn at(self,x:Float,y:Float,z:Float)->sdf.Sdf{
+sdf.Sdf.Move(sdf.v3(x,y,z),self)
+}
+/// The object turned by the unit quaternion `q` (about the origin).
+pub fn rotate(self,q:vec.Quat)->sdf.Sdf{
+sdf.Sdf.Turn(vec.Mat3.from_quat(q.normalize()).transpose(),self)
+}
+/// The object turned about the x axis by `a` radians (counterclockwise seen from +x).
+pub fn rotate_x(self,a:Float)->sdf.Sdf{
+let c=math.cos(a)
+let s=math.sin(a)
+sdf.Sdf.Turn(sdf.mat(sdf.v3(1.0,0.0,0.0),sdf.v3(0.0,c,-s),sdf.v3(0.0,s,c)),self)
+}
+/// The object turned about the y axis by `a` radians.
+pub fn rotate_y(self,a:Float)->sdf.Sdf{
+let c=math.cos(a)
+let s=math.sin(a)
+sdf.Sdf.Turn(sdf.mat(sdf.v3(c,0.0,s),sdf.v3(0.0,1.0,0.0),sdf.v3(-s,0.0,c)),self)
+}
+/// The object turned about the z axis by `a` radians.
+pub fn rotate_z(self,a:Float)->sdf.Sdf{
+let c=math.cos(a)
+let s=math.sin(a)
+sdf.Sdf.Turn(sdf.mat(sdf.v3(c,-s,0.0),sdf.v3(s,c,0.0),sdf.v3(0.0,0.0,1.0)),self)
+}
+/// The object scaled by `s` (`s > 0`) about the origin; distances stay true distances.
+pub fn scale(self,s:Float)->sdf.Sdf{
+sdf.Sdf.Scale(s,self)
+}
+/// The object stretched by `x y z` (each `> 0`) along the axes. The distance is a lower bound (smallest factor), good for
+/// sphere tracing and for the sign, not exact.
+pub fn scale_xyz(self,x:Float,y:Float,z:Float)->sdf.Sdf{
+sdf.Sdf.Stretch(sdf.v3(x,y,z),self)
+}
+/// The object and its mirror image across the plane `x = 0` (also `mirror_y`, `mirror_z`): build one half.
+pub fn mirror_x(self)->sdf.Sdf{
+sdf.Sdf.Fold(0,self)
+}
+pub fn mirror_y(self)->sdf.Sdf{
+sdf.Sdf.Fold(1,self)
+}
+pub fn mirror_z(self)->sdf.Sdf{
+sdf.Sdf.Fold(2,self)
+}
+/// Endless copies every `period` (`Vec3`; 0 on an axis leaves that axis alone), the object inside one cell.
+pub fn repeat(self,period:vec.Vec3)->sdf.Sdf{
+sdf.Sdf.Repeat(period,self)
+}
+/// `n` copies on each side of the middle one on every axis with a period (`counts` of 2.0 give 5 copies): a row of
+/// pillars, a fence.
+pub fn repeat_n(self,period:vec.Vec3,counts:vec.Vec3)->sdf.Sdf{
+sdf.Sdf.RepeatN(period,counts,self)
+}
+// ---- materials and surface operations
+/// The object made of material `id` (any `Int`; the default is 0).
+pub fn material(self,id:Int)->sdf.Sdf{
+sdf.Sdf.Mat(id,self)
+}
+/// The object thickened by `r` (rounded convex edges); negative `r` shrinks it.
+pub fn inflate(self,r:Float)->sdf.Sdf{
+sdf.Sdf.Round(r,self)
+}
+/// A hollow shell of thickness `2 t` around the surface (cut it open with `subtract`).
+pub fn onion(self,t:Float)->sdf.Sdf{
+sdf.Sdf.Onion(t,self)
+}
+/// The surface pushed in and out by `amp` times Perlin noise at the frequency `freq` (features of size `1 / freq`), with
+/// `seed`. The distance is no longer exact (keep `amp` small against the size of the object).
+pub fn displace(self,amp:Float,freq:Float,seed:Int)->sdf.Sdf{
+sdf.Sdf.Noise(amp,freq,seed,self)
+}
+/// The surface displaced by your function of the point (a number in `-amp..amp`).
+pub fn displace_by(self,f:|vec.Vec3|->Float,amp:Float)->sdf.Sdf{
+sdf.Sdf.Warp(f,amp,self)
+}
+// ---- combining
+/// Both objects together.
+pub fn union(self,o:sdf.Sdf)->sdf.Sdf{
+sdf.Sdf.Union(self,o)
+}
+/// Only what is in both.
+pub fn intersect(self,o:sdf.Sdf)->sdf.Sdf{
+sdf.Sdf.Inter(self,o)
+}
+/// This object with `o` cut out (the cut surface has the material of `o`).
+pub fn subtract(self,o:sdf.Sdf)->sdf.Sdf{
+sdf.Sdf.Cut(self,o)
+}
+/// A union with the seam blended over a width `k` (the smooth minimum); the nearer material wins and `Hit` says how much of the other mixes in.
+pub fn smooth_union(self,o:sdf.Sdf,k:Float)->sdf.Sdf{
+sdf.Sdf.SUnion(self,o,k)
+}
+/// An intersection with a rounded crease of width `k`.
+pub fn smooth_intersect(self,o:sdf.Sdf,k:Float)->sdf.Sdf{
+sdf.Sdf.SInter(self,o,k)
+}
+/// A cut with a rounded edge of width `k`.
+pub fn smooth_subtract(self,o:sdf.Sdf,k:Float)->sdf.Sdf{
+sdf.Sdf.SCut(self,o,k)
+}
+// ---- evaluation
+/// The signed distance from `p` to the surface: negative inside, 0 on it, positive outside.
+pub fn dist(self,p:vec.Vec3)->Float{
+self.d3(p.x,p.y,p.z)
+}
+// The distance at `(x, y, z)`: the recursion works on the three numbers so that no point is built on the way down.
+fn d3(self,x:Float,y:Float,z:Float)->Float{
+match self{
+Sphere(r)=>sdf.len3(x,y,z)-r
+Ellipsoid(r)=>sdf.d_ellipsoid(x,y,z,r)
+Cube(h,r)=>sdf.d_box(x,y,z,h,r)
+Capsule(a,b,ra,rb)=>sdf.d_capsule(x,y,z,a,b,ra,rb)
+Cylinder(r,hh)=>sdf.d_cylinder(x,y,z,r,hh)
+Cone(r1,r2,hh)=>sdf.d_cone(x,y,z,r1,r2,hh)
+Torus(a,b)=>sdf.d_torus(x,y,z,a,b)
+HexPrism(r,hh)=>sdf.d_hex_prism(x,y,z,r,hh)
+Plane(n,o)=>sdf.d_plane(x,y,z,n,o)
+Func(f,_)=>f(sdf.v3(x,y,z))
+Move(v,c)=>c.d3(x-v.x,y-v.y,z-v.z)
+Turn(m,c)=>{
+let a=m.m
+c.d3(a[0]*x+a[3]*y+a[6]*z,a[1]*x+a[4]*y+a[7]*z,a[2]*x+a[5]*y+a[8]*z)
+}
+Scale(s,c)=>c.d3(x/s,y/s,z/s)*s
+Stretch(v,c)=>c.d3(x/v.x,y/v.y,z/v.z)*sdf.mn(v.x,sdf.mn(v.y,v.z))
+Mat(_,c)=>c.d3(x,y,z)
+Union(a,b)=>sdf.mn(a.d3(x,y,z),b.d3(x,y,z))
+Inter(a,b)=>sdf.mx(a.d3(x,y,z),b.d3(x,y,z))
+Cut(a,b)=>sdf.mx(a.d3(x,y,z),-b.d3(x,y,z))
+SUnion(a,b,k)=>sdf.smooth_min(a.d3(x,y,z),b.d3(x,y,z),k)
+SInter(a,b,k)=>sdf.smooth_max(a.d3(x,y,z),b.d3(x,y,z),k)
+SCut(a,b,k)=>sdf.smooth_max(a.d3(x,y,z),-b.d3(x,y,z),k)
+Onion(t,c)=>sdf.ab(c.d3(x,y,z))-t
+Round(r,c)=>c.d3(x,y,z)-r
+Noise(amp,freq,seed,c)=>c.d3(x,y,z)+amp*noise.perlin3(x*freq,y*freq,z*freq,seed)
+Warp(f,_,c)=>c.d3(x,y,z)+f(sdf.v3(x,y,z))
+Repeat(s,c)=>c.d3(sdf.rep(x,s.x),sdf.rep(y,s.y),sdf.rep(z,s.z))
+RepeatN(s,n,c)=>c.d3(sdf.rep_n(x,s.x,n.x),sdf.rep_n(y,s.y,n.y),sdf.rep_n(z,s.z,n.z))
+Fold(a,c)=>if a==0{c.d3(sdf.ab(x),y,z)}else if a==1{c.d3(x,sdf.ab(y),z)}else{c.d3(x,y,sdf.ab(z))}
+}
+}
+/// Whether `p` is inside (`dist < 0`).
+pub fn inside(self,p:vec.Vec3)->Bool{
+self.dist(p)<0.0
+}
+/// The distance and the material at `p`: the nearest surface's material (`material(id)`; 0 when none is set) and
+/// the blend of a smooth operation (`Hit`).
+pub fn hit(self,p:vec.Vec3)->sdf.Hit{
+match self{
+Move(v,c)=>c.hit(sdf.v3(p.x-v.x,p.y-v.y,p.z-v.z))
+Turn(m,c)=>c.hit(m.transform(p))
+Scale(s,c)=>sdf.scaled(c.hit(sdf.v3(p.x/s,p.y/s,p.z/s)),s)
+Stretch(v,c)=>sdf.scaled(c.hit(sdf.v3(p.x/v.x,p.y/v.y,p.z/v.z)),sdf.mn(v.x,sdf.mn(v.y,v.z)))
+Mat(id,c)=>sdf.Hit{d:c.dist(p),mat:id,other:id,blend:0.0}
+Union(a,b)=>{
+let x=a.hit(p)
+let y=b.hit(p)
+if x.d<=y.d{x}else{y}
+}
+Inter(a,b)=>{
+let x=a.hit(p)
+let y=b.hit(p)
+if x.d>=y.d{x}else{y}
+}
+Cut(a,b)=>{
+let x=a.hit(p)
+let y=b.hit(p)
+if -y.d>x.d{sdf.Hit{d:-y.d,mat:y.mat,other:y.other,blend:y.blend}}else{x}
+}
+SUnion(a,b,k)=>sdf.blend(a.hit(p),b.hit(p),k,false,false)
+SInter(a,b,k)=>sdf.blend(a.hit(p),b.hit(p),k,true,false)
+SCut(a,b,k)=>sdf.blend(a.hit(p),b.hit(p),k,true,true)
+Onion(t,c)=>{
+let h=c.hit(p)
+sdf.shifted(h,sdf.ab(h.d)-t)
+}
+Round(r,c)=>{
+let h=c.hit(p)
+sdf.shifted(h,h.d-r)
+}
+Noise(amp,freq,seed,c)=>{
+let h=c.hit(p)
+sdf.shifted(h,h.d+amp*noise.perlin3(p.x*freq,p.y*freq,p.z*freq,seed))
+}
+Warp(f,_,c)=>{
+let h=c.hit(p)
+sdf.shifted(h,h.d+f(p))
+}
+Repeat(s,c)=>c.hit(sdf.v3(sdf.rep(p.x,s.x),sdf.rep(p.y,s.y),sdf.rep(p.z,s.z)))
+RepeatN(s,n,c)=>c.hit(sdf.v3(sdf.rep_n(p.x,s.x,n.x),sdf.rep_n(p.y,s.y,n.y),sdf.rep_n(p.z,s.z,n.z)))
+Fold(a,c)=>c.hit(sdf.nudge(p,a))
+_=>sdf.Hit{d:self.dist(p),mat:0,other:0,blend:0.0}
+}
+}
+/// The unit normal at `p` by central differences with step `eps` (6 evaluations).
+pub fn normal_with(self,p:vec.Vec3,eps:Float)->vec.Vec3{
+let gx=self.dist(sdf.v3(p.x+eps,p.y,p.z))-self.dist(sdf.v3(p.x-eps,p.y,p.z))
+let gy=self.dist(sdf.v3(p.x,p.y+eps,p.z))-self.dist(sdf.v3(p.x,p.y-eps,p.z))
+let gz=self.dist(sdf.v3(p.x,p.y,p.z+eps))-self.dist(sdf.v3(p.x,p.y,p.z-eps))
+sdf.unit(sdf.v3(gx,gy,gz))
+}
+/// The unit normal at `p` (central differences, step 0.001).
+pub fn normal(self,p:vec.Vec3)->vec.Vec3{
+self.normal_with(p,0.001)
+}
+/// The distance and the gradient at `p`, analytic where the primitive allows it (sphere, box, plane and every
+/// operation on them), central differences for the rest. Unit length for a true distance.
+pub fn grad(self,p:vec.Vec3)->sdf.Grad{
+match self{
+Sphere(r)=>{
+let l=sdf.len3(p.x,p.y,p.z)
+let g=if l>1e-12{sdf.v3(p.x/l,p.y/l,p.z/l)}else{sdf.v3(0.0,1.0,0.0)}
+sdf.Grad{d:l-r,g:g}
+}
+Plane(n,o)=>sdf.Grad{d:sdf.plane_dist(p,n,o),g:n}
+Cube(h,r)=>sdf.box_grad(p,h,r)
+Move(v,c)=>c.grad(sdf.v3(p.x-v.x,p.y-v.y,p.z-v.z))
+Turn(m,c)=>{
+let q=c.grad(m.transform(p))
+sdf.Grad{d:q.d,g:m.transpose().transform(q.g)}
+}
+Scale(s,c)=>{
+let q=c.grad(sdf.v3(p.x/s,p.y/s,p.z/s))
+sdf.Grad{d:q.d*s,g:q.g}
+}
+Mat(_,c)=>c.grad(p)
+Union(a,b)=>{
+let x=a.grad(p)
+let y=b.grad(p)
+if x.d<=y.d{x}else{y}
+}
+Inter(a,b)=>{
+let x=a.grad(p)
+let y=b.grad(p)
+if x.d>=y.d{x}else{y}
+}
+Cut(a,b)=>{
+let x=a.grad(p)
+let y=b.grad(p)
+if -y.d>x.d{sdf.Grad{d:-y.d,g:sdf.v3(-y.g.x,-y.g.y,-y.g.z)}}else{x}
+}
+SUnion(a,b,k)=>sdf.smooth_grad(a.grad(p),b.grad(p),k,false)
+SInter(a,b,k)=>sdf.smooth_grad(a.grad(p),b.grad(p),k,true)
+SCut(a,b,k)=>{
+let y=b.grad(p)
+sdf.smooth_grad(a.grad(p),sdf.Grad{d:-y.d,g:sdf.v3(-y.g.x,-y.g.y,-y.g.z)},k,true)
+}
+Round(r,c)=>{
+let q=c.grad(p)
+sdf.Grad{d:q.d-r,g:q.g}
+}
+Onion(t,c)=>{
+let q=c.grad(p)
+if q.d<0.0{sdf.Grad{d:-q.d-t,g:sdf.v3(-q.g.x,-q.g.y,-q.g.z)}}else{sdf.Grad{d:q.d-t,g:q.g}}
+}
+Repeat(s,c)=>c.grad(sdf.v3(sdf.rep(p.x,s.x),sdf.rep(p.y,s.y),sdf.rep(p.z,s.z)))
+RepeatN(s,n,c)=>c.grad(sdf.v3(sdf.rep_n(p.x,s.x,n.x),sdf.rep_n(p.y,s.y,n.y),sdf.rep_n(p.z,s.z,n.z)))
+Fold(a,c)=>{
+let q=c.grad(sdf.nudge(p,a))
+if a==0 and p.x<0.0{sdf.Grad{d:q.d,g:sdf.v3(-q.g.x,q.g.y,q.g.z)}}else if a==1 and p.y<0.0{sdf.Grad{d:q.d,g:sdf.v3(q.g.x,-q.g.y,q.g.z)}}else if a==2 and p.z<0.0{sdf.Grad{d:q.d,g:sdf.v3(q.g.x,q.g.y,-q.g.z)}}else{q}
+}
+_=>{
+let e=0.0001
+sdf.Grad{d:self.dist(p),g:sdf.v3((self.dist(sdf.v3(p.x+e,p.y,p.z))-self.dist(sdf.v3(p.x-e,p.y,p.z)))/(2.0*e),(self.dist(sdf.v3(p.x,p.y+e,p.z))-self.dist(sdf.v3(p.x,p.y-e,p.z)))/(2.0*e),(self.dist(sdf.v3(p.x,p.y,p.z+e))-self.dist(sdf.v3(p.x,p.y,p.z-e)))/(2.0*e))}
+}
+}
+}
+/// The Laplacian of the distance at `p`: the sum of the second derivatives, by the 7-point stencil with step `eps`.
+/// For a true distance it is about `2 / r` near a sphere of radius `r`, positive on convex surface and negative in a
+/// groove: wear on edges, grime in creases.
+pub fn laplacian(self,p:vec.Vec3,eps:Float)->Float{
+let c=self.dist(p)
+(self.dist(sdf.v3(p.x+eps,p.y,p.z))+self.dist(sdf.v3(p.x-eps,p.y,p.z))+self.dist(sdf.v3(p.x,p.y+eps,p.z))+self.dist(sdf.v3(p.x,p.y-eps,p.z))+self.dist(sdf.v3(p.x,p.y,p.z+eps))+self.dist(sdf.v3(p.x,p.y,p.z-eps))-6.0*c)/(eps*eps)
+}
+/// A box that holds the whole surface (the bound of an object with a `plane`, an unbounded `repeat` or a `from_fn` that
+/// lies is not tight; a plane or an endless repeat gives +-1e9 on its axes).
+pub fn bounds(self)->sdf.Aabb{
+match self{
+Sphere(r)=>sdf.Aabb{lo:sdf.v3(-r,-r,-r),hi:sdf.v3(r,r,r)}
+Ellipsoid(r)=>sdf.Aabb{lo:sdf.v3(-r.x,-r.y,-r.z),hi:r}
+Cube(h,_)=>sdf.Aabb{lo:sdf.v3(-h.x,-h.y,-h.z),hi:h}
+Capsule(a,b,ra,rb)=>{
+let r=sdf.mx(ra,rb)
+sdf.Aabb{lo:sdf.v3(sdf.mn(a.x,b.x)-r,sdf.mn(a.y,b.y)-r,sdf.mn(a.z,b.z)-r),hi:sdf.v3(sdf.mx(a.x,b.x)+r,sdf.mx(a.y,b.y)+r,sdf.mx(a.z,b.z)+r)}
+}
+Cylinder(r,hh)=>sdf.Aabb{lo:sdf.v3(-r,-hh,-r),hi:sdf.v3(r,hh,r)}
+Cone(r1,r2,hh)=>{
+let r=sdf.mx(r1,r2)
+sdf.Aabb{lo:sdf.v3(-r,-hh,-r),hi:sdf.v3(r,hh,r)}
+}
+Torus(a,b)=>{
+let r=a+b
+sdf.Aabb{lo:sdf.v3(-r,-b,-r),hi:sdf.v3(r,b,r)}
+}
+HexPrism(r,hh)=>{
+let c=r*1.1547005383792517
+sdf.Aabb{lo:sdf.v3(-c,-hh,-c),hi:sdf.v3(c,hh,c)}
+}
+Plane(_,_)=>sdf.Aabb{lo:sdf.v3(-sdf.BIG,-sdf.BIG,-sdf.BIG),hi:sdf.v3(sdf.BIG,sdf.BIG,sdf.BIG)}
+Func(_,b)=>b
+Move(v,c)=>{
+let b=c.bounds()
+sdf.Aabb{lo:sdf.v3(b.lo.x+v.x,b.lo.y+v.y,b.lo.z+v.z),hi:sdf.v3(b.hi.x+v.x,b.hi.y+v.y,b.hi.z+v.z)}
+}
+Turn(m,c)=>sdf.turned_bounds(m.transpose(),c.bounds())
+Scale(s,c)=>{
+let b=c.bounds()
+sdf.Aabb{lo:sdf.v3(b.lo.x*s,b.lo.y*s,b.lo.z*s),hi:sdf.v3(b.hi.x*s,b.hi.y*s,b.hi.z*s)}
+}
+Stretch(v,c)=>{
+let b=c.bounds()
+sdf.Aabb{lo:sdf.v3(b.lo.x*v.x,b.lo.y*v.y,b.lo.z*v.z),hi:sdf.v3(b.hi.x*v.x,b.hi.y*v.y,b.hi.z*v.z)}
+}
+Mat(_,c)=>c.bounds()
+Union(a,b)=>a.bounds().merge(b.bounds())
+Inter(a,b)=>a.bounds().overlap(b.bounds())
+Cut(a,_)=>a.bounds()
+SUnion(a,b,k)=>a.bounds().merge(b.bounds()).grow(sdf.mx(k,0.0)*0.25)
+SInter(a,b,_)=>a.bounds().overlap(b.bounds())
+SCut(a,_,_)=>a.bounds()
+Onion(t,c)=>c.bounds().grow(t)
+Round(r,c)=>c.bounds().grow(r)
+Noise(amp,_,_,c)=>c.bounds().grow(sdf.ab(amp))
+Warp(_,amp,c)=>c.bounds().grow(sdf.ab(amp))
+Repeat(s,c)=>{
+let b=c.bounds()
+sdf.Aabb{lo:sdf.v3(if s.x>0.0{-sdf.BIG}else{b.lo.x},if s.y>0.0{-sdf.BIG}else{b.lo.y},if s.z>0.0{-sdf.BIG}else{b.lo.z}),hi:sdf.v3(if s.x>0.0{sdf.BIG}else{b.hi.x},if s.y>0.0{sdf.BIG}else{b.hi.y},if s.z>0.0{sdf.BIG}else{b.hi.z})}
+}
+RepeatN(s,n,c)=>{
+let b=c.bounds()
+let ex=if s.x>0.0{s.x*n.x}else{0.0}
+let ey=if s.y>0.0{s.y*n.y}else{0.0}
+let ez=if s.z>0.0{s.z*n.z}else{0.0}
+sdf.Aabb{lo:sdf.v3(b.lo.x-ex,b.lo.y-ey,b.lo.z-ez),hi:sdf.v3(b.hi.x+ex,b.hi.y+ey,b.hi.z+ez)}
+}
+Fold(a,c)=>{
+let b=c.bounds()
+let mxx=sdf.mx(sdf.ab(b.lo.x),sdf.ab(b.hi.x))
+let mxy=sdf.mx(sdf.ab(b.lo.y),sdf.ab(b.hi.y))
+let mxz=sdf.mx(sdf.ab(b.lo.z),sdf.ab(b.hi.z))
+sdf.Aabb{lo:sdf.v3(if a==0{-mxx}else{b.lo.x},if a==1{-mxy}else{b.lo.y},if a==2{-mxz}else{b.lo.z}),hi:sdf.v3(if a==0{mxx}else{b.hi.x},if a==1{mxy}else{b.hi.y},if a==2{mxz}else{b.hi.z})}
+}
+}
+}
+}
+// The hit of `h` with its distance times `s`.
+fn scaled(h:sdf.Hit,s:Float)->sdf.Hit{
+sdf.Hit{d:h.d*s,mat:h.mat,other:h.other,blend:h.blend}
+}
+// The hit of `h` with another distance.
+fn shifted(h:sdf.Hit,d:Float)->sdf.Hit{
+sdf.Hit{d:d,mat:h.mat,other:h.other,blend:h.blend}
+}
+// A smooth union (or, with `max`, a smooth intersection; `neg_b` makes it a smooth cut) of two hits: the distance of
+// the smooth minimum (maximum), the material of the one that is nearer, and the weight of the other.
+fn blend(x:sdf.Hit,y:sdf.Hit,k:Float,max:Bool,neg_b:Bool)->sdf.Hit{
+let by=if neg_b{-y.d}else{y.d}
+let my=y.mat
+if k<=0.0{
+let take_x=if max{x.d>=by}else{x.d<=by}
+return if take_x{x}else{sdf.Hit{d:by,mat:my,other:y.other,blend:y.blend}}
+}
+let d=if max{sdf.smooth_max(x.d,by,k)}else{sdf.smooth_min(x.d,by,k)}
+// the weight of `x`
+let hx=if max{sdf.cl(0.5+0.5*(x.d-by)/k,0.0,1.0)}else{sdf.cl(0.5+0.5*(by-x.d)/k,0.0,1.0)}
+if hx>=0.5{
+sdf.Hit{d:d,mat:x.mat,other:my,blend:1.0-hx}
+}else{
+sdf.Hit{d:d,mat:my,other:x.mat,blend:hx}
+}
+}
+// The gradient of a smooth union (or intersection): the gradients mixed by the weight of the smooth minimum.
+fn smooth_grad(x:sdf.Grad,y:sdf.Grad,k:Float,max:Bool)->sdf.Grad{
+if k<=0.0{
+let take_x=if max{x.d>=y.d}else{x.d<=y.d}
+return if take_x{x}else{y}
+}
+let d=if max{sdf.smooth_max(x.d,y.d,k)}else{sdf.smooth_min(x.d,y.d,k)}
+let h=if max{sdf.cl(0.5+0.5*(x.d-y.d)/k,0.0,1.0)}else{sdf.cl(0.5+0.5*(y.d-x.d)/k,0.0,1.0)}
+sdf.Grad{d:d,g:sdf.v3(x.g.x*h+y.g.x*(1.0-h),x.g.y*h+y.g.y*(1.0-h),x.g.z*h+y.g.z*(1.0-h))}
+}
+// The gradient of the rounded box.
+fn box_grad(p:vec.Vec3,h:vec.Vec3,r:Float)->sdf.Grad{
+let qx=sdf.ab(p.x)-h.x+r
+let qy=sdf.ab(p.y)-h.y+r
+let qz=sdf.ab(p.z)-h.z+r
+let wx=sdf.mx(qx,0.0)
+let wy=sdf.mx(qy,0.0)
+let wz=sdf.mx(qz,0.0)
+let l=sdf.len3(wx,wy,wz)
+let sx=if p.x<0.0{-1.0}else{1.0}
+let sy=if p.y<0.0{-1.0}else{1.0}
+let sz=if p.z<0.0{-1.0}else{1.0}
+let d=l+sdf.mn(sdf.mx(qx,sdf.mx(qy,qz)),0.0)-r
+if l>0.0{
+sdf.Grad{d:d,g:sdf.v3(sx*wx/l,sy*wy/l,sz*wz/l)}
+}else if qx>=qy and qx>=qz{
+sdf.Grad{d:d,g:sdf.v3(sx,0.0,0.0)}
+}else if qy>=qz{
+sdf.Grad{d:d,g:sdf.v3(0.0,sy,0.0)}
+}else{
+sdf.Grad{d:d,g:sdf.v3(0.0,0.0,sz)}
+}
+}
+// The box of a child's box `b` after the rotation `m` (a matrix of the corners to the world).
+fn turned_bounds(m:vec.Mat3,b:sdf.Aabb)->sdf.Aabb{
+var lo=sdf.v3(sdf.BIG,sdf.BIG,sdf.BIG)
+var hi=sdf.v3(-sdf.BIG,-sdf.BIG,-sdf.BIG)
+for i in 0..8{
+let c=m.transform(sdf.v3(if i%2==0{b.lo.x}else{b.hi.x},if (i/2)%2==0{b.lo.y}else{b.hi.y},if i/4==0{b.lo.z}else{b.hi.z}))
+lo=sdf.v3(sdf.mn(lo.x,c.x),sdf.mn(lo.y,c.y),sdf.mn(lo.z,c.z))
+hi=sdf.v3(sdf.mx(hi.x,c.x),sdf.mx(hi.y,c.y),sdf.mx(hi.z,c.z))
+}
+sdf.Aabb{lo:lo,hi:hi}
+}
+// ---- fields on a grid
+/// Distances on a regular grid: `nx * ny * nz` samples, the sample `(ix, iy, iz)` at `origin + cell * (ix, iy, iz)`.
+/// `data` is in x-fastest order. In a block of 4x4x4 samples that the surface does not reach, every sample holds the
+/// distance at the middle of the block (its sign is right, its size within the block's radius); `skipped` counts those blocks.
+pub struct Field{
+pub origin:vec.Vec3
+pub cell:Float
+pub nx:Int
+pub ny:Int
+pub nz:Int
+pub data:List[Float]
+pub blocks:Int
+pub skipped:Int
+}
+impl sdf.Field{
+/// The sample at the grid index.
+pub fn at(self,ix:Int,iy:Int,iz:Int)->Float{
+self.data[(iz*self.ny+iy)*self.nx+ix]
+}
+/// The world position of the sample.
+pub fn point(self,ix:Int,iy:Int,iz:Int)->vec.Vec3{
+sdf.v3(self.origin.x+self.cell*ix.to[Float](),self.origin.y+self.cell*iy.to[Float](),self.origin.z+self.cell*iz.to[Float]())
+}
+/// The number of samples inside (negative).
+pub fn inside_count(self)->Int{
+var n=0
+for d in self.data{
+if d<0.0{
+n+=1
+}
+}
+n
+}
+}
+// The samples of the block layer `bz` and how many blocks it had and skipped.
+struct Slab{
+data:List[Float]
+blocks:Int
+skipped:Int
+}
+// The slab of blocks with block z index `bz`: the samples of its (up to four) planes of z, x fastest.
+fn slab(s:sdf.Sdf,o:vec.Vec3,cell:Float,nx:Int,ny:Int,nz:Int,bz:Int)->sdf.Slab{
+let z0=bz*4
+let z1=if z0+4<nz{z0+4}else{nz}
+let zl=z1-z0
+var data:List[Float]=List.with_capacity(nx*ny*zl)
+for _ in 0..nx*ny*zl{
+data.push(0.0)
+}
+var blocks=0
+var skipped=0
+var by=0
+while by*4<ny{
+let y0=by*4
+let y1=if y0+4<ny{y0+4}else{ny}
+var bx=0
+while bx*4<nx{
+let x0=bx*4
+let x1=if x0+4<nx{x0+4}else{nx}
+blocks+=1
+let cx=(x0+x1-1).to[Float]()*0.5
+let cy=(y0+y1-1).to[Float]()*0.5
+let cz=(z0+z1-1).to[Float]()*0.5
+let dc=s.dist(sdf.v3(o.x+cell*cx,o.y+cell*cy,o.z+cell*cz))
+let ex=(x1-x0-1).to[Float]()
+let ey=(y1-y0-1).to[Float]()
+let ez=(zl-1).to[Float]()
+let r=0.5*cell*sdf.rt(ex*ex+ey*ey+ez*ez)
+let skip=sdf.ab(dc)>r*1.25
+if skip{
+skipped+=1
+}
+for z in z0..z1{
+for y in y0..y1{
+for x in x0..x1{
+let v=if skip{dc}else{s.dist(sdf.v3(o.x+cell*x.to[Float](),o.y+cell*y.to[Float](),o.z+cell*z.to[Float]()))}
+data.set(((z-z0)*ny+y)*nx+x,v)
+}
+}
+}
+bx+=1
+}
+by+=1
+}
+sdf.Slab{data:data,blocks:blocks,skipped:skipped}
+}
+fn assemble(o:vec.Vec3,cell:Float,nx:Int,ny:Int,nz:Int,slabs:List[sdf.Slab])->sdf.Field{
+var data:List[Float]=List.with_capacity(nx*ny*nz)
+var blocks=0
+var skipped=0
+for sl in slabs{
+for v in sl.data{
+data.push(v)
+}
+blocks+=sl.blocks
+skipped+=sl.skipped
+}
+sdf.Field{origin:o,cell:cell,nx:nx,ny:ny,nz:nz,data:data,blocks:blocks,skipped:skipped}
+}
+fn count(lo:Float,hi:Float,cell:Float)->Int{
+((hi-lo)/cell).ceil().to[Int]()+1
+}
+impl sdf.Sdf{
+/// The field of `nx * ny * nz` samples with spacing `cell` from `origin`, one thread: a block of 4x4x4 samples is
+/// skipped when the distance at its middle is larger than its radius times 1.25. `nx ny nz` are at least 1.
+pub fn sample_serial(self,origin:vec.Vec3,cell:Float,nx:Int,ny:Int,nz:Int)->sdf.Field{
+var slabs:List[sdf.Slab]=[]
+for bz in 0..(nz+3)/4{
+slabs.push(sdf.slab(self,origin,cell,nx,ny,nz,bz))
+}
+sdf.assemble(origin,cell,nx,ny,nz,slabs)
+}
+/// The same field on all the cores: the layers of blocks run as tasks and are put together in order, so the bytes are
+/// those of `sample_serial` whatever the number of threads.
+pub fn sample(self,origin:vec.Vec3,cell:Float,nx:Int,ny:Int,nz:Int)->sdf.Field!async{
+let layers=(nz+3)/4
+var ids:List[Int]=[]
+for bz in 0..layers{
+ids.push(bz)
+}
+let slabs=task.par_map(ids,|bz|sdf.slab(self,origin,cell,nx,ny,nz,bz))
+sdf.assemble(origin,cell,nx,ny,nz,slabs)
+}
+/// The field over the bounds of the object grown by `margin`, with spacing `cell`.
+pub fn sample_bounds(self,cell:Float,margin:Float)->sdf.Field!async{
+let b=self.bounds().grow(margin)
+self.sample(b.lo,cell,sdf.count(b.lo.x,b.hi.x,cell),sdf.count(b.lo.y,b.hi.y,cell),sdf.count(b.lo.z,b.hi.z,cell))
+}
+}

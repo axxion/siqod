@@ -1,0 +1,1418 @@
+// fp (8.2): the low-precision floats of AI hardware as a bit-exact golden model, in pure Siqod on integer operations: FP16 (IEEE binary16), BF16,
+// the OCP 8-bit formats E4M3 and E5M2, the OCP MX formats FP6 (E2M3, E3M2) and FP4 (E2M1), the scale E8M0, the block formats MXFP8, MXFP6 and MXFP4
+// (32 elements and one E8M0 scale) and NVFP4 (16 elements, an E4M3 scale per block and an F32 scale per tensor). A value is a struct that holds its
+// code in one `Int` (`code`: sign, exponent and mantissa fields as the format has them, the sign bit on top); the conversions work on the code and
+// on the bits of the double, with integers only (a conversion into a format needs no float operation but the exact widening `F32` to `Float`; decoding
+// multiplies a small integer by a power of two, which is exact; the block formats name the `F32` operations they use).
+// Every finite code is exactly a `Float` and an `F32` (`to_float`, `to_f32`). A number goes into a format by ONE rounding of its exact value
+// (`convert`, `Conv`: round to nearest even, toward zero, up, down, or stochastically with the random word given by the caller; overflow native or
+// saturating; subnormals exact; `-0.0` kept; a NaN becomes the format's quiet NaN code, because the sign and payload of a NaN are not visible in
+// `F32` and `Float`). No hidden generator, no global state: every function is a function of its arguments. `docs/design.md`, "Low-precision floats",
+// lists what the specifications leave open and the choices made here; `siq topic lowfp` is the short form.
+// descriptor of a format, packed in one Int: exponent bits, mantissa bits << 4, kind << 8, bias << 10. Kind 0 has an infinity and NaNs on the
+// all-ones exponent (IEEE: FP16, BF16, E5M2), kind 1 has one NaN code and no infinity (E4M3, the all-ones exponent holds numbers), kind 2 has neither.
+const D_FP16:Int=15525
+const D_BF16:Int=130168
+const D_E5M2:Int=15397
+const D_E4M3:Int=7476
+const D_E3M2:Int=3619
+const D_E2M3:Int=1586
+const D_E2M1:Int=1554
+fn d_e(d:Int)->Int!noalloc{
+d&15
+}
+fn d_m(d:Int)->Int!noalloc{
+(d>>4)&15
+}
+fn d_kind(d:Int)->Int!noalloc{
+(d>>8)&3
+}
+fn d_bias(d:Int)->Int!noalloc{
+d>>10
+}
+// the number of bits of a code
+fn d_width(d:Int)->Int!noalloc{
+1+(d&15)+((d>>4)&15)
+}
+// the code of the largest finite magnitude
+fn d_maxc(d:Int)->Int!noalloc{
+let e=d&15
+let m=(d>>4)&15
+let kind=(d>>8)&3
+if kind==0{
+(((1<<e)-2)<<m)|((1<<m)-1)
+}else if kind==1{
+(1<<(e+m))-2
+}else{
+(1<<(e+m))-1
+}
+}
+// the magnitude code that overflow makes (the infinity of kind 0, the NaN of kind 1), -1 for kind 2
+fn d_ovfc(d:Int)->Int!noalloc{
+let e=d&15
+let m=(d>>4)&15
+let kind=(d>>8)&3
+if kind==0{
+((1<<e)-1)<<m
+}else if kind==1{
+(1<<(e+m))-1
+}else{
+-1
+}
+}
+// the magnitude code of the quiet NaN (the infinity with the top mantissa bit set; E4M3: all ones), -1 for kind 2
+fn d_nanc(d:Int)->Int!noalloc{
+let e=d&15
+let m=(d>>4)&15
+let kind=(d>>8)&3
+if kind==0{
+(((1<<e)-1)<<m)|(1<<(m-1))
+}else if kind==1{
+(1<<(e+m))-1
+}else{
+-1
+}
+}
+// 2 to the power k, exact for k from -1022 to 1023
+fn pow2(k:Int)->Float!noalloc{
+Float.from_bits((k+1023)<<52)
+}
+// the value of a code as a double (exact), NaN and the infinities included
+fn dec(d:Int,code:Int)->Float!noalloc{
+let e=d&15
+let m=(d>>4)&15
+let kind=(d>>8)&3
+let bias=d>>10
+let ef=(code>>m)&((1<<e)-1)
+let mf=code&((1<<m)-1)
+var v=0.0
+if ef==0{
+v=mf.to[Float]()*fp.pow2(1-bias-m)
+}else if kind==0 and ef==(1<<e)-1{
+v=if mf==0{Float.from_bits(0x7FF0000000000000)}else{Float.from_bits(0x7FF8000000000000)}
+}else if kind==1 and ef==(1<<e)-1 and mf==(1<<m)-1{
+v=Float.from_bits(0x7FF8000000000000)
+}else{
+v=((1<<m)+mf).to[Float]()*fp.pow2(ef-bias-m)
+}
+if((code>>(e+m))&1)==1{
+-v
+}else{
+v
+}
+}
+// The integer N after rounding `sig` (a non-negative integer below 2^53) to a multiple of 2^k (k from 1 up), by mode `rm` (0 nearest even, 1 toward
+// zero, 2 up, 3 down, 4 stochastic with the 32-bit word `rnd`) for a value that is negative if `neg`: N = sig >> k, plus one if the mode rounds up.
+// Stochastic: f is the discarded part as a 32-bit fraction (truncated) and the carry is made when f + rnd reaches 2^32, so a value that is exactly a
+// multiple moves in no mode and a discarded part of less than 2^-32 never rounds up.
+fn rounded(sig:Int,k:Int,rm:Int,neg:Bool,rnd:Int)->Int!noalloc{
+var n=0
+var rem=sig
+var cmp=-1
+if k<63{
+n=sig>>k
+rem=sig&((1<<k)-1)
+let half=1<<(k-1)
+cmp=if rem>half{1}else if rem==half{0}else{-1}
+}
+var up=false
+if rm==0{
+up=cmp>0 or(cmp==0 and(n&1)==1)
+}else if rm==2{
+up=rem!=0 and not neg
+}else if rm==3{
+up=rem!=0 and neg
+}else if rm==4{
+var f=0
+if k<=32{
+f=rem<<(32-k)
+}else if k<85{
+f=rem>>(k-32)
+}
+up=f+(rnd&0xFFFFFFFF)>=0x100000000
+}
+if up{
+n+1
+}else{
+n
+}
+}
+// The code of the double `x` in the format `d`. `mode`: bits 0 to 2 the rounding (see `rounded`), bit 3 saturate, bit 4 the literal two-step reading
+// of OFP8 1.0 and MX 1.0 (round to the mantissa width with an unbounded exponent first, flush to zero below the least subnormal, then to the grid).
+fn enc(d:Int,x:Float,mode:Int,rnd:Int)->Int!noalloc{
+let e=d&15
+let m=(d>>4)&15
+let kind=(d>>8)&3
+let bias=d>>10
+let rm=mode&7
+let sat=(mode&8)!=0
+let v10=(mode&16)!=0
+let maxc=fp.d_maxc(d)
+let bits=x.bits()
+let neg=bits<0
+let sgn=if neg{1<<(e+m)}else{0}
+let mag=bits&0x7FFFFFFFFFFFFFFF
+if mag>0x7FF0000000000000{
+return fp.d_nanc(d).max(0)
+}
+if mag==0x7FF0000000000000{
+if sat or kind==2{
+return sgn|maxc
+}
+return sgn|fp.d_ovfc(d)
+}
+if mag==0{
+return sgn
+}
+let ef=mag>>52
+let ff=mag&0xFFFFFFFFFFFFF
+if ef==0 and v10{
+return sgn
+}
+var sig=ff
+var q=-1074
+var e2=-1023
+if ef!=0{
+sig=ff|(1<<52)
+q=ef-1075
+e2=ef-1023
+}
+let emin=1-bias
+let u=(if e2>emin{e2}else{emin})-m
+var nn=0
+if v10 and e2<emin{
+let n1=fp.rounded(sig,52-m,rm,neg,rnd)
+let top=if n1==(1<<(m+1)){1}else{0}
+if e2+top<emin-m{
+return sgn
+}
+nn=fp.rounded(n1,emin-e2,rm,neg,rnd)
+}else{
+nn=fp.rounded(sig,u-q,rm,neg,rnd)
+}
+let eb=if e2+bias>1{e2+bias}else{1}
+let code=((eb-1)<<m)+nn
+if code>maxc{
+if sat or kind==2{
+return sgn|maxc
+}
+let o=fp.d_ovfc(d)
+var r=o
+if rm==1{
+r=maxc
+}else if rm==2{
+r=if neg{maxc}else{o}
+}else if rm==3{
+r=if neg{o}else{maxc}
+}
+return sgn|r
+}
+sgn|code
+}
+// the code of the scale E8M0 for the double `x` (code 255 is NaN, there is no zero and no sign): positive values go to a power of two by mode `rm`
+// (nearest: the tie of 1.5 * 2^k goes to the even code), below 2^-127 to the code 0, above 2^127 to 254 (saturating) or to NaN; 0 is the code 0, a
+// negative number and a NaN are the code 255
+fn enc_e8(x:Float,mode:Int,rnd:Int)->Int!noalloc{
+let rm=mode&7
+let sat=(mode&8)!=0
+let bits=x.bits()
+let mag=bits&0x7FFFFFFFFFFFFFFF
+if mag>0x7FF0000000000000{
+return 255
+}
+if mag==0{
+return 0
+}
+if bits<0{
+return 255
+}
+if mag==0x7FF0000000000000{
+return if sat{254}else{255}
+}
+let ef=mag>>52
+if ef==0{
+return 0
+}
+let ff=mag&0xFFFFFFFFFFFFF
+let c0=ef-1023+127
+var up=false
+if rm==0{
+up=ff>(1<<51)or(ff==(1<<51)and(c0&1)==1)
+}else if rm==2{
+up=ff!=0
+}else if rm==4{
+up=(ff>>20)+(rnd&0xFFFFFFFF)>=0x100000000
+}
+let c=if up{c0+1}else{c0}
+if c<0{
+return 0
+}
+if c>254{
+return if sat{254}else{255}
+}
+c
+}
+// The floor of log2 of the positive finite double `x` (-1023 for a subnormal one).
+fn exp2_of(x:Float)->Int!noalloc{
+((x.bits()>>52)&2047)-1023
+}
+/// How a number is rounded when it does not fit the format: to the nearest value, ties to the even code (`Rne`), toward zero (`Rz`), toward plus
+/// infinity (`Ru`), toward minus infinity (`Rd`), or up with the probability of the discarded fraction (`Stochastic`, with the random word of `Conv.rand`).
+@derive(Eq,Show,Clone)
+pub enum Round{
+Rne
+Rz
+Ru
+Rd
+Stochastic
+}
+/// What a number beyond the largest finite value becomes: `Native` is the format's own rule (infinity for FP16, BF16 and E5M2, NaN for E4M3 as
+/// OFP8's NONSAT, the largest value for FP6 and FP4 which have neither), by the rounding mode as IEEE 754 says (toward zero gives the largest
+/// value); `Saturate` is the largest finite value with the sign (OFP8's SAT, and the rule the MX formats require).
+@derive(Eq,Show,Clone)
+pub enum Overflow{
+Native
+Saturate
+}
+/// Which reading of the OCP texts: `V1_1` is OFP8 1.1 and MX 1.1 (one rounding of the exact value to the format, whatever the range), `V1_0` the
+/// literal order of OFP8 1.0 and MX 1.0 (round to the mantissa width with an unbounded exponent, then compare with the range, then place the value: below
+/// the least subnormal after that first rounding it is zero). They differ only for values below the smallest normal number of an 8-bit, 6-bit or 4-bit
+/// format (`docs/design.md`).
+@derive(Eq,Show,Clone)
+pub enum Spec{
+V1_1
+V1_0
+}
+/// The packed mode of the integer forms (`encode`): the rounding in bits 0 to 2 ...
+pub const RNE:Int=0
+/// ... toward zero ...
+pub const RZ:Int=1
+/// ... toward plus infinity ...
+pub const RU:Int=2
+/// ... toward minus infinity ...
+pub const RD:Int=3
+/// ... stochastic (the random word is the argument `rand`); add `SAT` for saturating overflow and `V1_0` for the 1.0 reading.
+pub const STOCHASTIC:Int=4
+/// Overflow saturates to the largest finite value.
+pub const SAT:Int=8
+/// The literal order of OFP8 1.0 and MX 1.0 (see `Spec`).
+pub const V1_0:Int=16
+/// How a conversion is done: the rounding, the overflow rule, the reading of the specification, and the random word of the stochastic rounding (its low
+/// 32 bits; the other modes ignore it).
+@derive(Eq,Show,Clone)
+pub struct Conv{
+pub round:fp.Round
+pub overflow:fp.Overflow
+pub spec:fp.Spec
+pub rand:Int
+}
+impl fp.Conv{
+/// Round to nearest even, native overflow, OFP8 1.1 and MX 1.1.
+pub fn rne()->fp.Conv{
+fp.Conv{round:fp.Round.Rne,overflow:fp.Overflow.Native,spec:fp.Spec.V1_1,rand:0}
+}
+/// Toward zero.
+pub fn rz()->fp.Conv{
+fp.Conv{round:fp.Round.Rz,overflow:fp.Overflow.Native,spec:fp.Spec.V1_1,rand:0}
+}
+/// Toward plus infinity.
+pub fn ru()->fp.Conv{
+fp.Conv{round:fp.Round.Ru,overflow:fp.Overflow.Native,spec:fp.Spec.V1_1,rand:0}
+}
+/// Toward minus infinity.
+pub fn rd()->fp.Conv{
+fp.Conv{round:fp.Round.Rd,overflow:fp.Overflow.Native,spec:fp.Spec.V1_1,rand:0}
+}
+/// Stochastic rounding with the random word `rand` (32 bits): the carry out of `fraction + rand`, so the same inputs give the same output.
+pub fn stochastic(rand:Int)->fp.Conv{
+fp.Conv{round:fp.Round.Stochastic,overflow:fp.Overflow.Native,spec:fp.Spec.V1_1,rand:rand}
+}
+/// The same conversion with overflow saturating.
+pub fn saturating(self)->fp.Conv{
+fp.Conv{round:self.round,overflow:fp.Overflow.Saturate,spec:self.spec,rand:self.rand}
+}
+/// The same conversion with the native overflow rule.
+pub fn native(self)->fp.Conv{
+fp.Conv{round:self.round,overflow:fp.Overflow.Native,spec:self.spec,rand:self.rand}
+}
+/// The same conversion in the given reading of the specification.
+pub fn with_spec(self,spec:fp.Spec)->fp.Conv{
+fp.Conv{round:self.round,overflow:self.overflow,spec:spec,rand:self.rand}
+}
+/// The same conversion with another random word.
+pub fn with_rand(self,rand:Int)->fp.Conv{
+fp.Conv{round:self.round,overflow:self.overflow,spec:self.spec,rand:rand}
+}
+/// The packed mode of the conversion kernel: rounding in bits 0 to 2, saturate 8, the 1.0 reading 16.
+pub fn mode(self)->Int{
+let r=match self.round{
+Rne=>0
+Rz=>1
+Ru=>2
+Rd=>3
+Stochastic=>4
+}
+let s=match self.overflow{
+Native=>0
+Saturate=>8
+}
+let p=match self.spec{
+V1_1=>0
+V1_0=>16
+}
+r|s|p
+}
+}
+/// The common part of the formats that have a sign, an exponent and a mantissa: `Fp16`, `Bf16`, `Fp8E4M3`, `Fp8E5M2`, `Fp6E2M3`, `Fp6E3M2` and
+/// `Fp4E2M1`. A value is a struct with one field, `code`, the bits of the format in the low bits of an `Int` (sign on top, then the exponent, then the
+/// mantissa: 16, 16, 8, 8, 6, 6 and 4 bits). `==` and `Hash` compare the codes (so `-0.0` and `0.0` differ, and two NaN codes differ); `equals` and
+/// `lt` are the numbers' comparison, `total_cmp` the IEEE total order.
+pub trait Fmt{
+/// The code.
+fn bits(self)->Int!noalloc
+/// The value with the code `b` (no check).
+fn make(b:Int)->Self!noalloc
+/// The descriptor of the format.
+fn desc()->Int!noalloc
+/// The code, as `to_bits` (the name of the hardware descriptions).
+fn to_bits(self)->Int!noalloc{
+self.bits()
+}
+/// The value with the code `b`, 0 up to 2^width - 1.
+fn from_bits(b:Int)->Self!noalloc{
+assert b>=0 and b<(1<<fp.d_width(Self.desc())),"code out of range for the format"
+Self.make(b)
+}
+/// The code of `x` rounded by the packed mode `mode` (the sum of one rounding `fp.RNE`, `fp.RZ`, `fp.RU`, `fp.RD` or `fp.STOCHASTIC`, `fp.SAT` for
+/// saturating overflow and `fp.V1_0` for the 1.0 reading of the specifications) and the random word `rand`: the whole conversion in integers and
+/// numbers, with no struct (`!noalloc`: it never uses the allocator).
+fn encode(x:F32,mode:Int,rand:Int)->Int!noalloc{
+fp.enc(Self.desc(),x.to[Float](),mode,rand)
+}
+/// `encode` of a `Float`.
+fn encode_float(x:Float,mode:Int,rand:Int)->Int!noalloc{
+fp.enc(Self.desc(),x,mode,rand)
+}
+/// The `F32` of a code (exact), with no struct.
+fn decode(code:Int)->F32!noalloc{
+fp.dec(Self.desc(),code).to[F32]()
+}
+/// The `Float` of a code (exact), with no struct.
+fn decode_float(code:Int)->Float!noalloc{
+fp.dec(Self.desc(),code)
+}
+/// The number of bits of a code.
+fn width()->Int!noalloc{
+fp.d_width(Self.desc())
+}
+/// The number of exponent bits.
+fn exponent_bits()->Int!noalloc{
+fp.d_e(Self.desc())
+}
+/// The number of mantissa bits.
+fn mantissa_bits()->Int!noalloc{
+fp.d_m(Self.desc())
+}
+/// The exponent bias.
+fn exponent_bias()->Int!noalloc{
+fp.d_bias(Self.desc())
+}
+/// The value as an `F32`: exact for every finite code, infinities as infinities and every NaN code as a NaN.
+fn to_f32(self)->F32!noalloc{
+fp.dec(Self.desc(),self.bits()).to[F32]()
+}
+/// The value as a `Float` (exact).
+fn to_float(self)->Float!noalloc{
+fp.dec(Self.desc(),self.bits())
+}
+/// The value nearest to `x` (ties to even), overflow as the format says: infinity (FP16, BF16, E5M2), NaN (E4M3) or the largest value (FP6, FP4).
+fn from_f32(x:F32)->Self!noalloc{
+Self.make(fp.enc(Self.desc(),x.to[Float](),0,0))
+}
+/// `from_f32` of a `Float`, rounded once from the double.
+fn from_float(x:Float)->Self!noalloc{
+Self.make(fp.enc(Self.desc(),x,0,0))
+}
+/// The value of `x` converted as `c` says (one rounding of the exact value).
+fn convert(x:F32,c:fp.Conv)->Self!noalloc{
+Self.make(fp.enc(Self.desc(),x.to[Float](),c.mode(),c.rand))
+}
+/// `convert` of a `Float`.
+fn convert_float(x:Float,c:fp.Conv)->Self!noalloc{
+Self.make(fp.enc(Self.desc(),x,c.mode(),c.rand))
+}
+/// The quiet NaN code of the format (E4M3: all ones; FP6 and FP4 have none: the zero code).
+fn nan()->Self!noalloc{
+Self.make(fp.d_nanc(Self.desc()).max(0))
+}
+/// Plus zero.
+fn zero()->Self!noalloc{
+Self.make(0)
+}
+/// The largest finite value.
+fn max_finite()->Self!noalloc{
+Self.make(fp.d_maxc(Self.desc()))
+}
+/// The least positive subnormal value.
+fn min_subnormal()->Self!noalloc{
+Self.make(1)
+}
+/// The least positive normal value.
+fn min_normal()->Self!noalloc{
+Self.make(1<<fp.d_m(Self.desc()))
+}
+/// Plus infinity for the formats that have one (FP16, BF16, E5M2), `none` for the others.
+fn infinity()->Opt[Self]!noalloc{
+if fp.d_kind(Self.desc())==0{
+some(Self.make(fp.d_ovfc(Self.desc())))
+}else{
+none
+}
+}
+/// Whether the sign bit is set (also for a zero and a NaN).
+fn is_negative(self)->Bool!noalloc{
+((self.bits()>>(fp.d_width(Self.desc())-1))&1)==1
+}
+// the magnitude code
+fn mag(self)->Int!noalloc{
+self.bits()&((1<<(fp.d_width(Self.desc())-1))-1)
+}
+/// Whether the code is a NaN.
+fn is_nan(self)->Bool!noalloc{
+let d=Self.desc()
+let k=fp.d_kind(d)
+let mg=self.mag()
+if k==0{
+mg>fp.d_ovfc(d)
+}else if k==1{
+mg==fp.d_ovfc(d)
+}else{
+false
+}
+}
+/// Whether the code is an infinity (FP16, BF16, E5M2 only).
+fn is_inf(self)->Bool!noalloc{
+fp.d_kind(Self.desc())==0 and self.mag()==fp.d_ovfc(Self.desc())
+}
+/// Whether the value is a zero (either sign).
+fn is_zero(self)->Bool!noalloc{
+self.mag()==0
+}
+/// Whether the value is finite (neither an infinity nor a NaN).
+fn is_finite(self)->Bool!noalloc{
+self.mag()<=fp.d_maxc(Self.desc())
+}
+/// Whether the value is a non-zero number below the least normal one.
+fn is_subnormal(self)->Bool!noalloc{
+let mg=self.mag()
+mg>0 and mg<(1<<fp.d_m(Self.desc()))
+}
+/// Whether the value is a finite number at or above the least normal one.
+fn is_normal(self)->Bool!noalloc{
+let mg=self.mag()
+mg>=(1<<fp.d_m(Self.desc()))and mg<=fp.d_maxc(Self.desc())
+}
+/// The value with the sign flipped (a NaN too: the code changes).
+fn neg(self)->Self!noalloc{
+Self.make(self.bits()^(1<<(fp.d_width(Self.desc())-1)))
+}
+/// The value with the sign cleared.
+fn abs(self)->Self!noalloc{
+Self.make(self.mag())
+}
+/// The key of the IEEE total order: `a.total_key() < b.total_key()` when `a` comes before `b` (negative NaNs, minus infinity, finite numbers
+/// from the most negative, minus zero, plus zero, finite numbers up, plus infinity, positive NaNs).
+fn total_key(self)->Int!noalloc{
+if self.is_negative(){
+-1-self.mag()
+}else{
+self.mag()
+}
+}
+/// The IEEE total order of two values.
+fn total_cmp(self,other:Self)->Order!noalloc{
+self.total_key().cmp(other.total_key())
+}
+/// Whether the two values are equal as numbers: `-0.0` equals `0.0`, a NaN equals nothing.
+fn equals(self,other:Self)->Bool!noalloc{
+self.to_float()==other.to_float()
+}
+/// Whether `self` is less than `other` as numbers (false when either is a NaN).
+fn lt(self,other:Self)->Bool!noalloc{
+self.to_float()<other.to_float()
+}
+/// Whether `self` is less than or equal to `other` as numbers.
+fn le(self,other:Self)->Bool!noalloc{
+self.to_float()<=other.to_float()
+}
+/// The sum, computed in `F32` and rounded back to the format by `c` (not an operation of the hardware format: it is the rounding of an `F32` sum).
+fn add_with(self,other:Self,c:fp.Conv)->Self!noalloc{
+Self.convert(self.to_f32()+other.to_f32(),c)
+}
+/// The difference, computed in `F32` and rounded back by `c`.
+fn sub_with(self,other:Self,c:fp.Conv)->Self!noalloc{
+Self.convert(self.to_f32()-other.to_f32(),c)
+}
+/// The product, computed in `F32` and rounded back by `c`.
+fn mul_with(self,other:Self,c:fp.Conv)->Self!noalloc{
+Self.convert(self.to_f32()*other.to_f32(),c)
+}
+/// The quotient, computed in `F32` and rounded back by `c`.
+fn div_with(self,other:Self,c:fp.Conv)->Self!noalloc{
+Self.convert(self.to_f32()/other.to_f32(),c)
+}
+/// The sum computed in `F32` and rounded back to nearest even (native overflow).
+fn add(self,other:Self)->Self!noalloc{
+Self.from_f32(self.to_f32()+other.to_f32())
+}
+/// The difference computed in `F32` and rounded back to nearest even.
+fn sub(self,other:Self)->Self!noalloc{
+Self.from_f32(self.to_f32()-other.to_f32())
+}
+/// The product computed in `F32` and rounded back to nearest even.
+fn mul(self,other:Self)->Self!noalloc{
+Self.from_f32(self.to_f32()*other.to_f32())
+}
+/// The quotient computed in `F32` and rounded back to nearest even.
+fn div(self,other:Self)->Self!noalloc{
+Self.from_f32(self.to_f32()/other.to_f32())
+}
+}
+/// IEEE 754 binary16: 1 sign, 5 exponent (bias 15), 10 mantissa bits; infinities and NaNs on the exponent 31. Code 0x3C00 is 1.0.
+@derive(Eq,Hash,Clone)
+pub struct Fp16{
+pub code:Int
+}
+impl Fmt for fp.Fp16{
+fn bits(self)->Int!noalloc{
+self.code
+}
+fn make(b:Int)->fp.Fp16!noalloc{
+fp.Fp16{code:b}
+}
+fn desc()->Int!noalloc{
+fp.D_FP16
+}
+}
+impl fp.Fp16{
+/// The number of bits of a code (16).
+pub fn width()->Int!noalloc{
+16
+}
+/// The number of exponent bits (5).
+pub fn exponent_bits()->Int!noalloc{
+5
+}
+/// The number of mantissa bits (10).
+pub fn mantissa_bits()->Int!noalloc{
+10
+}
+/// The exponent bias (15).
+pub fn exponent_bias()->Int!noalloc{
+15
+}
+/// The code of `x` by the packed mode (see `Fmt.encode`), with no struct.
+pub fn encode(x:F32,mode:Int,rand:Int)->Int!noalloc{
+fp.enc(fp.D_FP16,x.to[Float](),mode,rand)
+}
+/// `encode` of a `Float`.
+pub fn encode_float(x:Float,mode:Int,rand:Int)->Int!noalloc{
+fp.enc(fp.D_FP16,x,mode,rand)
+}
+/// The `F32` of a code (exact), with no struct.
+pub fn decode(code:Int)->F32!noalloc{
+fp.dec(fp.D_FP16,code).to[F32]()
+}
+/// The `Float` of a code (exact), with no struct.
+pub fn decode_float(code:Int)->Float!noalloc{
+fp.dec(fp.D_FP16,code)
+}
+/// The infinity, for the formats that have one.
+pub fn infinity()->Opt[fp.Fp16]{
+some(fp.Fp16{code:31744})
+}
+}
+impl Show for fp.Fp16{
+fn show(self)->Str{
+"{self.to_f32()}"
+}
+}
+/// bfloat16: 1 sign, 8 exponent (bias 127), 7 mantissa bits, the top half of an `F32`; infinities and NaNs on the exponent 255. Code 0x3F80 is 1.0.
+@derive(Eq,Hash,Clone)
+pub struct Bf16{
+pub code:Int
+}
+impl Fmt for fp.Bf16{
+fn bits(self)->Int!noalloc{
+self.code
+}
+fn make(b:Int)->fp.Bf16!noalloc{
+fp.Bf16{code:b}
+}
+fn desc()->Int!noalloc{
+fp.D_BF16
+}
+}
+impl fp.Bf16{
+/// The number of bits of a code (16).
+pub fn width()->Int!noalloc{
+16
+}
+/// The number of exponent bits (8).
+pub fn exponent_bits()->Int!noalloc{
+8
+}
+/// The number of mantissa bits (7).
+pub fn mantissa_bits()->Int!noalloc{
+7
+}
+/// The exponent bias (127).
+pub fn exponent_bias()->Int!noalloc{
+127
+}
+/// The code of `x` by the packed mode (see `Fmt.encode`), with no struct.
+pub fn encode(x:F32,mode:Int,rand:Int)->Int!noalloc{
+fp.enc(fp.D_BF16,x.to[Float](),mode,rand)
+}
+/// `encode` of a `Float`.
+pub fn encode_float(x:Float,mode:Int,rand:Int)->Int!noalloc{
+fp.enc(fp.D_BF16,x,mode,rand)
+}
+/// The `F32` of a code (exact), with no struct.
+pub fn decode(code:Int)->F32!noalloc{
+fp.dec(fp.D_BF16,code).to[F32]()
+}
+/// The `Float` of a code (exact), with no struct.
+pub fn decode_float(code:Int)->Float!noalloc{
+fp.dec(fp.D_BF16,code)
+}
+/// The infinity, for the formats that have one.
+pub fn infinity()->Opt[fp.Bf16]{
+some(fp.Bf16{code:32640})
+}
+}
+impl Show for fp.Bf16{
+fn show(self)->Str{
+"{self.to_f32()}"
+}
+}
+/// OFP8 E4M3: 1 sign, 4 exponent (bias 7), 3 mantissa bits; no infinity, the codes S.1111.111 are NaN, the largest value is 448 (S.1111.110).
+@derive(Eq,Hash,Clone)
+pub struct Fp8E4M3{
+pub code:Int
+}
+impl Fmt for fp.Fp8E4M3{
+fn bits(self)->Int!noalloc{
+self.code
+}
+fn make(b:Int)->fp.Fp8E4M3!noalloc{
+fp.Fp8E4M3{code:b}
+}
+fn desc()->Int!noalloc{
+fp.D_E4M3
+}
+}
+impl fp.Fp8E4M3{
+/// The number of bits of a code (8).
+pub fn width()->Int!noalloc{
+8
+}
+/// The number of exponent bits (4).
+pub fn exponent_bits()->Int!noalloc{
+4
+}
+/// The number of mantissa bits (3).
+pub fn mantissa_bits()->Int!noalloc{
+3
+}
+/// The exponent bias (7).
+pub fn exponent_bias()->Int!noalloc{
+7
+}
+/// The code of `x` by the packed mode (see `Fmt.encode`), with no struct.
+pub fn encode(x:F32,mode:Int,rand:Int)->Int!noalloc{
+fp.enc(fp.D_E4M3,x.to[Float](),mode,rand)
+}
+/// `encode` of a `Float`.
+pub fn encode_float(x:Float,mode:Int,rand:Int)->Int!noalloc{
+fp.enc(fp.D_E4M3,x,mode,rand)
+}
+/// The `F32` of a code (exact), with no struct.
+pub fn decode(code:Int)->F32!noalloc{
+fp.dec(fp.D_E4M3,code).to[F32]()
+}
+/// The `Float` of a code (exact), with no struct.
+pub fn decode_float(code:Int)->Float!noalloc{
+fp.dec(fp.D_E4M3,code)
+}
+/// The infinity, for the formats that have one.
+pub fn infinity()->Opt[fp.Fp8E4M3]{
+none
+}
+}
+impl Show for fp.Fp8E4M3{
+fn show(self)->Str{
+"{self.to_f32()}"
+}
+}
+/// OFP8 E5M2: 1 sign, 5 exponent (bias 15), 2 mantissa bits; infinity S.11111.00, NaN S.11111.{01,10,11}, the largest value is 57344.
+@derive(Eq,Hash,Clone)
+pub struct Fp8E5M2{
+pub code:Int
+}
+impl Fmt for fp.Fp8E5M2{
+fn bits(self)->Int!noalloc{
+self.code
+}
+fn make(b:Int)->fp.Fp8E5M2!noalloc{
+fp.Fp8E5M2{code:b}
+}
+fn desc()->Int!noalloc{
+fp.D_E5M2
+}
+}
+impl fp.Fp8E5M2{
+/// The number of bits of a code (8).
+pub fn width()->Int!noalloc{
+8
+}
+/// The number of exponent bits (5).
+pub fn exponent_bits()->Int!noalloc{
+5
+}
+/// The number of mantissa bits (2).
+pub fn mantissa_bits()->Int!noalloc{
+2
+}
+/// The exponent bias (15).
+pub fn exponent_bias()->Int!noalloc{
+15
+}
+/// The code of `x` by the packed mode (see `Fmt.encode`), with no struct.
+pub fn encode(x:F32,mode:Int,rand:Int)->Int!noalloc{
+fp.enc(fp.D_E5M2,x.to[Float](),mode,rand)
+}
+/// `encode` of a `Float`.
+pub fn encode_float(x:Float,mode:Int,rand:Int)->Int!noalloc{
+fp.enc(fp.D_E5M2,x,mode,rand)
+}
+/// The `F32` of a code (exact), with no struct.
+pub fn decode(code:Int)->F32!noalloc{
+fp.dec(fp.D_E5M2,code).to[F32]()
+}
+/// The `Float` of a code (exact), with no struct.
+pub fn decode_float(code:Int)->Float!noalloc{
+fp.dec(fp.D_E5M2,code)
+}
+/// The infinity, for the formats that have one.
+pub fn infinity()->Opt[fp.Fp8E5M2]{
+some(fp.Fp8E5M2{code:124})
+}
+}
+impl Show for fp.Fp8E5M2{
+fn show(self)->Str{
+"{self.to_f32()}"
+}
+}
+/// OCP MX FP6 E2M3: 1 sign, 2 exponent (bias 1), 3 mantissa bits; no infinity and no NaN, the largest value is 7.5. The code is 6 bits.
+@derive(Eq,Hash,Clone)
+pub struct Fp6E2M3{
+pub code:Int
+}
+impl Fmt for fp.Fp6E2M3{
+fn bits(self)->Int!noalloc{
+self.code
+}
+fn make(b:Int)->fp.Fp6E2M3!noalloc{
+fp.Fp6E2M3{code:b}
+}
+fn desc()->Int!noalloc{
+fp.D_E2M3
+}
+}
+impl fp.Fp6E2M3{
+/// The number of bits of a code (6).
+pub fn width()->Int!noalloc{
+6
+}
+/// The number of exponent bits (2).
+pub fn exponent_bits()->Int!noalloc{
+2
+}
+/// The number of mantissa bits (3).
+pub fn mantissa_bits()->Int!noalloc{
+3
+}
+/// The exponent bias (1).
+pub fn exponent_bias()->Int!noalloc{
+1
+}
+/// The code of `x` by the packed mode (see `Fmt.encode`), with no struct.
+pub fn encode(x:F32,mode:Int,rand:Int)->Int!noalloc{
+fp.enc(fp.D_E2M3,x.to[Float](),mode,rand)
+}
+/// `encode` of a `Float`.
+pub fn encode_float(x:Float,mode:Int,rand:Int)->Int!noalloc{
+fp.enc(fp.D_E2M3,x,mode,rand)
+}
+/// The `F32` of a code (exact), with no struct.
+pub fn decode(code:Int)->F32!noalloc{
+fp.dec(fp.D_E2M3,code).to[F32]()
+}
+/// The `Float` of a code (exact), with no struct.
+pub fn decode_float(code:Int)->Float!noalloc{
+fp.dec(fp.D_E2M3,code)
+}
+/// The infinity, for the formats that have one.
+pub fn infinity()->Opt[fp.Fp6E2M3]{
+none
+}
+}
+impl Show for fp.Fp6E2M3{
+fn show(self)->Str{
+"{self.to_f32()}"
+}
+}
+/// OCP MX FP6 E3M2: 1 sign, 3 exponent (bias 3), 2 mantissa bits; no infinity and no NaN, the largest value is 28. The code is 6 bits.
+@derive(Eq,Hash,Clone)
+pub struct Fp6E3M2{
+pub code:Int
+}
+impl Fmt for fp.Fp6E3M2{
+fn bits(self)->Int!noalloc{
+self.code
+}
+fn make(b:Int)->fp.Fp6E3M2!noalloc{
+fp.Fp6E3M2{code:b}
+}
+fn desc()->Int!noalloc{
+fp.D_E3M2
+}
+}
+impl fp.Fp6E3M2{
+/// The number of bits of a code (6).
+pub fn width()->Int!noalloc{
+6
+}
+/// The number of exponent bits (3).
+pub fn exponent_bits()->Int!noalloc{
+3
+}
+/// The number of mantissa bits (2).
+pub fn mantissa_bits()->Int!noalloc{
+2
+}
+/// The exponent bias (3).
+pub fn exponent_bias()->Int!noalloc{
+3
+}
+/// The code of `x` by the packed mode (see `Fmt.encode`), with no struct.
+pub fn encode(x:F32,mode:Int,rand:Int)->Int!noalloc{
+fp.enc(fp.D_E3M2,x.to[Float](),mode,rand)
+}
+/// `encode` of a `Float`.
+pub fn encode_float(x:Float,mode:Int,rand:Int)->Int!noalloc{
+fp.enc(fp.D_E3M2,x,mode,rand)
+}
+/// The `F32` of a code (exact), with no struct.
+pub fn decode(code:Int)->F32!noalloc{
+fp.dec(fp.D_E3M2,code).to[F32]()
+}
+/// The `Float` of a code (exact), with no struct.
+pub fn decode_float(code:Int)->Float!noalloc{
+fp.dec(fp.D_E3M2,code)
+}
+/// The infinity, for the formats that have one.
+pub fn infinity()->Opt[fp.Fp6E3M2]{
+none
+}
+}
+impl Show for fp.Fp6E3M2{
+fn show(self)->Str{
+"{self.to_f32()}"
+}
+}
+/// OCP MX FP4 E2M1: 1 sign, 2 exponent (bias 1), 1 mantissa bit; no infinity and no NaN; the values are 0, 0.5, 1, 1.5, 2, 3, 4, 6 and their
+/// negatives. The code is 4 bits.
+@derive(Eq,Hash,Clone)
+pub struct Fp4E2M1{
+pub code:Int
+}
+impl Fmt for fp.Fp4E2M1{
+fn bits(self)->Int!noalloc{
+self.code
+}
+fn make(b:Int)->fp.Fp4E2M1!noalloc{
+fp.Fp4E2M1{code:b}
+}
+fn desc()->Int!noalloc{
+fp.D_E2M1
+}
+}
+impl fp.Fp4E2M1{
+/// The number of bits of a code (4).
+pub fn width()->Int!noalloc{
+4
+}
+/// The number of exponent bits (2).
+pub fn exponent_bits()->Int!noalloc{
+2
+}
+/// The number of mantissa bits (1).
+pub fn mantissa_bits()->Int!noalloc{
+1
+}
+/// The exponent bias (1).
+pub fn exponent_bias()->Int!noalloc{
+1
+}
+/// The code of `x` by the packed mode (see `Fmt.encode`), with no struct.
+pub fn encode(x:F32,mode:Int,rand:Int)->Int!noalloc{
+fp.enc(fp.D_E2M1,x.to[Float](),mode,rand)
+}
+/// `encode` of a `Float`.
+pub fn encode_float(x:Float,mode:Int,rand:Int)->Int!noalloc{
+fp.enc(fp.D_E2M1,x,mode,rand)
+}
+/// The `F32` of a code (exact), with no struct.
+pub fn decode(code:Int)->F32!noalloc{
+fp.dec(fp.D_E2M1,code).to[F32]()
+}
+/// The `Float` of a code (exact), with no struct.
+pub fn decode_float(code:Int)->Float!noalloc{
+fp.dec(fp.D_E2M1,code)
+}
+/// The infinity, for the formats that have one.
+pub fn infinity()->Opt[fp.Fp4E2M1]{
+none
+}
+}
+impl Show for fp.Fp4E2M1{
+fn show(self)->Str{
+"{self.to_f32()}"
+}
+}
+/// The OCP MX scale E8M0 (UE8M0 in MX 1.1): an unsigned exponent, the value of the code `c` from 0 to 254 is 2^(c - 127) (the code 0 is 2^-127, not a
+/// zero), the code 255 is the NaN; no sign, no infinity, no zero. The code is 8 bits.
+@derive(Eq,Hash,Clone)
+pub struct E8M0{
+pub code:Int
+}
+impl fp.E8M0{
+/// The scale with the code `b` (0 to 255).
+pub fn from_bits(b:Int)->fp.E8M0{
+assert b>=0 and b<256,"code out of range for E8M0"
+fp.E8M0{code:b}
+}
+/// The code.
+pub fn to_bits(self)->Int{
+self.code
+}
+/// The scale 2^e for e from -127 to 127.
+pub fn from_exponent(e:Int)->fp.E8M0{
+assert e>=-127 and e<=127,"exponent out of range for E8M0"
+fp.E8M0{code:e+127}
+}
+/// The exponent of the scale, `none` for the NaN.
+pub fn exponent(self)->Opt[Int]{
+if self.code==255{
+none
+}else{
+some(self.code-127)
+}
+}
+/// Whether the code is the NaN.
+pub fn is_nan(self)->Bool{
+self.code==255
+}
+/// The value (exact), NaN for the code 255.
+pub fn to_float(self)->Float{
+if self.code==255{
+Float.from_bits(0x7FF8000000000000)
+}else{
+fp.pow2(self.code-127)
+}
+}
+/// The value as an `F32` (exact: the code 0 is a subnormal single).
+pub fn to_f32(self)->F32{
+self.to_float().to[F32]()
+}
+/// The code of the scale for `x` by the packed mode (as `Fmt.encode`), with no struct.
+pub fn encode(x:F32,mode:Int,rand:Int)->Int!noalloc{
+fp.enc_e8(x.to[Float](),mode,rand)
+}
+/// The `F32` of a scale code (exact; the NaN for 255), with no struct.
+pub fn decode(code:Int)->F32!noalloc{
+if code==255{
+Float.from_bits(0x7FF8000000000000).to[F32]()
+}else{
+fp.pow2(code-127).to[F32]()
+}
+}
+/// The scale nearest to `x` in the rounding of `Conv.round` (a power of two; ties of the nearest mode go to the even code), a number below 2^-127 is the
+/// code 0 and above 2^127 the code 254 when saturating and the NaN code when not; zero is the code 0; a negative number and a NaN are the NaN code.
+pub fn convert(x:F32,c:fp.Conv)->fp.E8M0{
+fp.E8M0{code:fp.enc_e8(x.to[Float](),c.mode(),c.rand)}
+}
+/// `convert` of a `Float`.
+pub fn convert_float(x:Float,c:fp.Conv)->fp.E8M0{
+fp.E8M0{code:fp.enc_e8(x,c.mode(),c.rand)}
+}
+/// The nearest power of two (ties to the even code), native overflow.
+pub fn from_f32(x:F32)->fp.E8M0{
+fp.E8M0{code:fp.enc_e8(x.to[Float](),0,0)}
+}
+}
+impl Show for fp.E8M0{
+fn show(self)->Str{
+"{self.to_f32()}"
+}
+}
+/// The element formats of the MX block formats: `E5M2` and `E4M3` are MXFP8, `E3M2` and `E2M3` MXFP6, `E2M1` MXFP4.
+@derive(Eq,Show,Clone)
+pub enum Elem{
+E5M2
+E4M3
+E3M2
+E2M3
+E2M1
+}
+impl fp.Elem{
+/// The descriptor of the element format (the one `convert` uses).
+pub fn desc(self)->Int{
+match self{
+E5M2=>fp.D_E5M2
+E4M3=>fp.D_E4M3
+E3M2=>fp.D_E3M2
+E2M3=>fp.D_E2M3
+E2M1=>fp.D_E2M1
+}
+}
+/// The exponent of the largest power of two the element format holds (15, 8, 4, 2, 2): the `maxExp` of MX 1.1 section 6.3.
+pub fn emax(self)->Int{
+match self{
+E5M2=>15
+E4M3=>8
+E3M2=>4
+E2M3=>2
+E2M1=>2
+}
+}
+/// The number of bits of an element code.
+pub fn width(self)->Int{
+fp.d_width(self.desc())
+}
+/// The name of the block format: `MXFP8 E5M2` and so on.
+pub fn name(self)->Str{
+match self{
+E5M2=>"MXFP8 E5M2"
+E4M3=>"MXFP8 E4M3"
+E3M2=>"MXFP6 E3M2"
+E2M3=>"MXFP6 E2M3"
+E2M1=>"MXFP4 E2M1"
+}
+}
+/// The value of an element code of this format, exact.
+pub fn value(self,code:Int)->Float{
+fp.dec(self.desc(),code)
+}
+}
+/// How a block is made: the rounding of the elements (the saturating rule of MX applies), the random word of the stochastic rounding (element `i`
+/// gets the word `(rand + 2654435761 i)` modulo 2^32, or give the words yourself with `MxBlock.quantize_words`), the reading of the specification
+/// (`V1_1`: MX 1.1 and OFP8 1.1; `V1_0`: MX 1.0, whose element conversion is the literal two-step order) and the optional `expAdj` of MX 1.1
+/// equation 4, which raises the scale by one when the largest value would round into the next binade (and for E4M3 when it rounds to 1.875 * 2^n)
+/// and so would saturate; it is ignored in `V1_0`.
+@derive(Eq,Show,Clone)
+pub struct MxOpts{
+pub round:fp.Round
+pub rand:Int
+pub spec:fp.Spec
+pub exp_adj:Bool
+}
+impl fp.MxOpts{
+/// Round to nearest even, MX 1.1, no `expAdj`.
+pub fn new()->fp.MxOpts{
+fp.MxOpts{round:fp.Round.Rne,rand:0,spec:fp.Spec.V1_1,exp_adj:false}
+}
+/// The same with the rounding `r`.
+pub fn with_round(self,r:fp.Round)->fp.MxOpts{
+fp.MxOpts{round:r,rand:self.rand,spec:self.spec,exp_adj:self.exp_adj}
+}
+/// The same with the random word `rand`.
+pub fn with_rand(self,rand:Int)->fp.MxOpts{
+fp.MxOpts{round:self.round,rand:rand,spec:self.spec,exp_adj:self.exp_adj}
+}
+/// The same in the reading `spec`.
+pub fn with_spec(self,spec:fp.Spec)->fp.MxOpts{
+fp.MxOpts{round:self.round,rand:self.rand,spec:spec,exp_adj:self.exp_adj}
+}
+/// The same with `expAdj` on or off.
+pub fn with_exp_adj(self,on:Bool)->fp.MxOpts{
+fp.MxOpts{round:self.round,rand:self.rand,spec:self.spec,exp_adj:on}
+}
+/// The packed mode of the conversion kernel (saturating).
+pub fn mode(self)->Int{
+let r=match self.round{
+Rne=>0
+Rz=>1
+Ru=>2
+Rd=>3
+Stochastic=>4
+}
+let p=match self.spec{
+V1_1=>0
+V1_0=>16
+}
+r|8|p
+}
+}
+/// The word of the stochastic rounding of element `i` when only `rand` is given.
+pub fn mx_word(rand:Int,i:Int)->Int{
+(rand+i*2654435761)&0xFFFFFFFF
+}
+/// A block of the MX formats: 32 element codes of the format `elem` and one E8M0 scale. The values are `scale * element`. When the scale is the
+/// NaN every value is a NaN and the codes (which the specification leaves open) are zero.
+@derive(Eq,Show,Clone)
+pub struct MxBlock{
+pub elem:fp.Elem
+pub scale:fp.E8M0
+pub codes:List[Int]
+}
+/// The number of elements of an MX block.
+pub const MX_K:Int=32
+// the code of the scale of a block of `xs` (MX 1.1 section 6.3): 2^(floor(log2 max|x|) - maxExp + expAdj) clamped to 2^-127 .. 2^127; the NaN
+// code when a value is a NaN or an infinity; 127 (the scale 1) when all are zero (the text leaves that open).
+fn mx_scale_code(elem:fp.Elem,xs:List[F32],o:fp.MxOpts)->Int{
+var amax=0.0
+for x in xs{
+let f=x.to[Float]()
+if f-f!=0.0{
+return 255
+}
+let a=if f<0.0{-f}else{f}
+if a>amax{
+amax=a
+}
+}
+if amax==0.0{
+return 127
+}
+let e2=fp.exp2_of(amax)
+var adj=0
+if o.spec==fp.Spec.V1_1 and o.exp_adj{
+let m=fp.d_m(elem.desc())
+let n1=fp.rounded((amax.bits()&0xFFFFFFFFFFFFF)|(1<<52),52-m,0,false,0)
+if n1==(1<<(m+1)){
+adj=1
+}else if elem==fp.Elem.E4M3 and n1==15{
+adj=1
+}
+}
+var s=e2-elem.emax()+adj
+if s<-127{
+s=-127
+}
+if s>127{
+s=127
+}
+s+127
+}
+impl fp.MxBlock{
+/// The block of the 32 values `xs` by the rule of MX 1.1 section 6.3 (or 1.0, see `MxOpts`): the scale is 2^(floor(log2 max|x|) - emax of the
+/// element), each `x / scale` is converted to the element with the rounding of `o`, saturating. A block that holds a NaN or an infinity gets the NaN scale.
+pub fn quantize(elem:fp.Elem,xs:List[F32],o:fp.MxOpts)->fp.MxBlock{
+var words:List[Int]=[]
+for i in 0..xs.len(){
+words.push(fp.mx_word(o.rand,i))
+}
+fp.MxBlock.quantize_words(elem,xs,words,o)
+}
+/// `quantize` with the random word of each element given (used by the stochastic rounding only).
+pub fn quantize_words(elem:fp.Elem,xs:List[F32],words:List[Int],o:fp.MxOpts)->fp.MxBlock{
+assert xs.len()==32 and words.len()==32,"an MX block holds 32 elements"
+let code=fp.mx_scale_code(elem,xs,o)
+var codes:List[Int]=[]
+if code==255{
+for _ in 0..32{
+codes.push(0)
+}
+}else{
+let k=fp.pow2(127-code)
+let d=elem.desc()
+let mode=o.mode()
+for i in 0..32{
+codes.push(fp.enc(d,xs[i].to[Float]()*k,mode,words[i]))
+}
+}
+fp.MxBlock{elem:elem,scale:fp.E8M0{code:code},codes:codes}
+}
+/// The value of element `i`: the scale times the element, rounded once to `F32` (an element that is an infinity or a NaN is that; the NaN scale
+/// makes a NaN).
+pub fn value(self,i:Int)->F32{
+if self.scale.code==255{
+return Float.from_bits(0x7FF8000000000000).to[F32]()
+}
+(self.elem.value(self.codes[i])*fp.pow2(self.scale.code-127)).to[F32]()
+}
+/// The 32 values.
+pub fn dequantize(self)->List[F32]{
+var out:List[F32]=[]
+for i in 0..self.codes.len(){
+out.push(self.value(i))
+}
+out
+}
+/// `Dot(A, B)` of MX 1.1 section 6.1: the sum of the products of the elements, then the product of the scales. The products are exact, the sum is
+/// made in `F32` in index order from +0.0 (each addition rounded), and the scales are applied once (2^(ea + eb - 254), one rounding of the result).
+/// A NaN scale gives NaN. The two blocks may have different element formats.
+pub fn dot(self,other:fp.MxBlock)->F32{
+assert self.codes.len()==other.codes.len(),"the blocks differ in length"
+if self.scale.code==255 or other.scale.code==255{
+return Float.from_bits(0x7FF8000000000000).to[F32]()
+}
+var acc:F32=0.0
+for i in 0..self.codes.len(){
+acc=acc+(self.elem.value(self.codes[i])*other.elem.value(other.codes[i])).to[F32]()
+}
+(acc.to[Float]()*fp.pow2(self.scale.code+other.scale.code-254)).to[F32]()
+}
+}
+/// The blocks of a list of values (the last one is padded with zeros to 32), by `MxBlock.quantize` with the same options for every block.
+pub fn mx_quantize(elem:fp.Elem,xs:List[F32],o:fp.MxOpts)->List[fp.MxBlock]{
+var out:List[fp.MxBlock]=[]
+var i=0
+while i<xs.len(){
+var part:List[F32]=[]
+for j in 0..32{
+part.push(if i+j<xs.len(){xs[i+j]}else{0.0})
+}
+out.push(fp.MxBlock.quantize(elem,part,o))
+i+=32
+}
+out
+}
+/// `DotGeneral` of MX 1.1 section 6.2: the sum in `F32`, in block order, of the block dot products.
+pub fn mx_dot(a:List[fp.MxBlock],b:List[fp.MxBlock])->F32{
+assert a.len()==b.len(),"the lists differ in length"
+var acc:F32=0.0
+for i in 0..a.len(){
+acc=acc+a[i].dot(b[i])
+}
+acc
+}
+/// A block of NVFP4: 16 FP4 E2M1 codes and one E4M3 scale. A value is `element * scale * tensor decode scale` (see `Nvfp4`).
+@derive(Eq,Show,Clone)
+pub struct Nvfp4Block{
+pub scale:fp.Fp8E4M3
+pub codes:List[Int]
+}
+/// A tensor in NVFP4 (NVIDIA's two-level format, as the paper "Pretraining Large Language Models with NVFP4" appendix B describes it; it is not an
+/// OCP text): blocks of 16 elements, each with an E4M3 scale, and one `F32` decode scale for the whole tensor (`dec_scale`, the reciprocal of the
+/// encode scale `6 * 448 / amax`); `len` is the number of values (the last block is padded with zeros).
+@derive(Eq,Show,Clone)
+pub struct Nvfp4{
+pub dec_scale:F32
+pub len:Int
+pub blocks:List[fp.Nvfp4Block]
+}
+// the F32 quantization of one block of 16 (`xs` from `at`), every step rounded to single as the paper's formulas read:
+// s_dec_b = amax_b / 6, scale = e4m3(s_dec_b * s_enc), s_enc_b = 1 / (scale * s_dec), element = e2m1(x * s_enc_b). The elements are rounded to
+// nearest even and saturate; a block whose scale is zero (all zero, or too small for E4M3) has all codes 0.
+fn nvfp4_block(xs:List[F32],at:Int,s_enc:F32,s_dec:F32)->fp.Nvfp4Block{
+let zero:F32=0.0
+var amax:Float=0.0
+for j in 0..16{
+let f=if at+j<xs.len(){xs[at+j].to[Float]()}else{0.0}
+if f-f==0.0{
+let a=if f<0.0{-f}else{f}
+if a>amax{
+amax=a
+}
+}
+}
+let six:F32=6.0
+let sdb=amax.to[F32]()/six
+let sc=fp.Fp8E4M3.convert(sdb*s_enc,fp.Conv.rne().saturating())
+let scale=sc.to_f32()
+let den=scale*s_dec
+var codes:List[Int]=[]
+if scale==zero or den==zero or den-den!=zero{
+for _ in 0..16{
+codes.push(0)
+}
+}else{
+let one:F32=1.0
+let s_enc_b=one/den
+for j in 0..16{
+let x=if at+j<xs.len(){xs[at+j]}else{zero}
+codes.push(fp.Fp4E2M1.convert(x*s_enc_b,fp.Conv.rne().saturating()).code)
+}
+}
+fp.Nvfp4Block{scale:sc,codes:codes}
+}
+impl fp.Nvfp4{
+/// The per-tensor encode scale `6 * 448 / amax` in `F32` (1.0 for an all-zero tensor or when it is not finite).
+pub fn encode_scale(amax:F32)->F32{
+let top:F32=2688.0
+let zero:F32=0.0
+let s=top/amax
+if amax==zero or s-s!=zero{
+1.0
+}else{
+s
+}
+}
+/// The tensor `xs` in NVFP4: the encode scale from the largest finite magnitude, then `quantize_with`.
+pub fn quantize(xs:List[F32])->fp.Nvfp4{
+var amax:Float=0.0
+for x in xs{
+let f=x.to[Float]()
+if f-f==0.0{
+let a=if f<0.0{-f}else{f}
+if a>amax{
+amax=a
+}
+}
+}
+fp.Nvfp4.quantize_with(xs,fp.Nvfp4.encode_scale(amax.to[F32]()))
+}
+/// The tensor `xs` in NVFP4 with the encode scale `s_enc` given (the decode scale is `1 / s_enc` in `F32`).
+pub fn quantize_with(xs:List[F32],s_enc:F32)->fp.Nvfp4{
+let one:F32=1.0
+let s_dec=one/s_enc
+var blocks:List[fp.Nvfp4Block]=[]
+var at=0
+while at<xs.len(){
+blocks.push(fp.nvfp4_block(xs,at,s_enc,s_dec))
+at+=16
+}
+fp.Nvfp4{dec_scale:s_dec,len:xs.len(),blocks:blocks}
+}
+/// The values: `(element * block scale) * tensor decode scale`, each product rounded to `F32`.
+pub fn dequantize(self)->List[F32]{
+var out:List[F32]=[]
+for b in self.blocks{
+let scale=b.scale.to_f32()
+for j in 0..16{
+if out.len()<self.len{
+out.push(fp.Fp4E2M1{code:b.codes[j]}.to_f32()*scale*self.dec_scale)
+}
+}
+}
+out
+}
+/// The dot product of two tensors of the same length: per block the products of the elements summed in `F32` in index order from +0.0, times the
+/// product of the two block scales (`F32`); the blocks summed in order; then times the product of the two tensor decode scales (`F32`).
+pub fn dot(self,other:fp.Nvfp4)->F32{
+assert self.len==other.len,"the tensors differ in length"
+var total:F32=0.0
+for i in 0..self.blocks.len(){
+var acc:F32=0.0
+for j in 0..16{
+acc=acc+fp.Fp4E2M1{code:self.blocks[i].codes[j]}.to_f32()*fp.Fp4E2M1{code:other.blocks[i].codes[j]}.to_f32()
+}
+total=total+acc*(self.blocks[i].scale.to_f32()*other.blocks[i].scale.to_f32())
+}
+total*(self.dec_scale*other.dec_scale)
+}
+}

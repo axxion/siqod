@@ -1,0 +1,778 @@
+// Loading a package program, as `bootstrap/rust/src/program.rs`, `manifest.rs` and `qualify::wire_imports`: the
+// file it starts from and the modules it imports, joined into one list of items.
+//
+// Imports are followed from the starting file: `use pkg.net.http` is the file `src/net/http.sq` of the
+// same package, and `use http.client` the file `src/client.sq` of the dependency `http` (`use http` alone is
+// its `src/lib.sq`). A missing file is left for the compiler to report where it is imported. Dependencies
+// are found by `path`; fetching by version is not available, as in the Rust compiler.
+use std.fs
+use pkg.ast
+use pkg.diag
+use pkg.editions
+use pkg.lexer
+use pkg.lockfile
+use pkg.manifest
+use pkg.parser
+use pkg.qualify
+use pkg.shaderadapt
+use pkg.srcread
+use pkg.stdlink
+/// A package of the program: its directory, name and the names it can import.
+pub struct Pkg{
+pub name:Str
+pub dir:Str
+pub deps:List[Str]
+// The effects its dependents grant it (empty for the root).
+pub caps:List[Str]
+// The edition its files are read in (6.7): each package has its own.
+pub edition:Str
+}
+/// The program: its items (the root file's, then each module's, qualified), the text they were parsed
+/// from (spans are offsets into it) and the package name.
+pub struct Program{
+pub items:List[ast.Item]
+pub text:Str
+pub package:Str
+// The files the text is made of, as diagnostics name them.
+pub parts:List[diag.Part]
+// What the parser found in them.
+pub diags:List[diag.Diag]
+}
+/// The files `comptime embed("path")` names in `lo..hi` of `text`, read relative to the directory of `file`
+/// (the source file that part is): (where the path's literal starts, the contents) of those that could be read. A path that
+/// leaves the package is not read: its entry is at `parser.REFUSED` more than the place of the literal, and its text is why (E0467).
+pub fn embeds(text:Str,lo:Int,hi:Int,file:Str)->List[(Int,Str)]!fs!net{
+var out:List[(Int,Str)]=[]
+for e in parser.embed_paths(text,lo,hi){
+if e.1==""{
+continue
+}
+match manifest.embed_target(file,e.1){
+ok(path)=>{
+match srcread.raw(path){
+ok(data)=>out.push((e.0,data))
+err(_)=>{}
+}
+}
+err(why)=>out.push((e.0+parser.REFUSED,why))
+}
+}
+out
+}
+/// Every `use` path of a file.
+pub fn imports(text:Str)->List[List[Str]]{
+var out:List[List[Str]]=[]
+match parser.parse_module(text){
+ok(m)=>{
+for item in m.items{
+match item.kind{
+Use(u)=>out.push(u.path.map(|p|p.name))
+_=>{}
+}
+}
+}
+err(_)=>{}
+}
+out
+}
+/// The file a module path names inside a package.
+pub fn module_file(root:Str,path:List[Str])->Str{
+"{root}/src/{path.join("/")}.sq"
+}
+fn tail(path:List[Str])->List[Str]{
+var out:List[Str]=[]
+for k in 1..path.len(){
+out.push(path[k])
+}
+out
+}
+/// The module id an import path of package `from` names: (package, path inside it).
+pub fn target(owner:Str,deps:List[Str],path:List[Str])->Opt[(Str,List[Str])]{
+if path.is_empty(){
+return none
+}
+let first=path[0]
+if first=="pkg"or(first==owner and not deps.contains(first)){
+if path.len()>1{
+return some((owner,tail(path)))
+}
+return none
+}
+if deps.contains(first){
+if path.len()>1{
+return some((first,tail(path)))
+}
+return some((first,["lib"]))
+}
+none
+}
+// A module file as diagnostics show it: relative to its package root, a dependency's with its directory name.
+fn shown_name(dir:Str,root:Str,file:Str)->Str{
+var rel=file
+if file.starts_with("{dir}/"){
+rel=file.byte_slice(dir.byte_len()+1,file.byte_len())
+}
+if dir==root{
+return rel
+}
+let cut=dir.replace("\\","/").split("/")
+"{cut[cut.len()-1]}/{rel}"
+}
+/// Load the program that starts at `main_path`, a file of the package in `root`.
+pub fn load(root:Str,main_path:Str)->Res[Program,Str]!fs!net!env!stdio{
+load_with(root,main_path,false)
+}
+// The modules of the package's own `src/` (not `main` and not `lib`), as the paths `use pkg.a.b` names them.
+fn own_modules(root:Str,main_path:Str)->List[List[Str]]!fs{
+var out:List[List[Str]]=[]
+collect_modules("{root}/src",[],main_path,mut out)
+out
+}
+fn collect_modules(dir:Str,prefix:List[Str],main_path:Str,mut out:List[List[Str]])!fs{
+match fs.list_dir(dir){
+ok(names)=>{
+for n in names{
+let at="{dir}/{n}"
+if n.ends_with(".sq"){
+let stem=n.byte_slice(0,n.byte_len()-3)
+let root_file=prefix.is_empty()and(main_path==n or main_path.ends_with("/{n}"))
+if stem!="main"and stem!="lib"and not root_file{
+out.push(prefix+[stem])
+}
+}else if fs.list_dir(at).is_ok(){
+collect_modules(at,prefix+[n],main_path,mut out)
+}
+}
+}
+err(_)=>{}
+}
+}
+/// `load`, and with `all` every module of the package's `src/` too, imported by the root or not: what a check of the whole
+/// package needs (a `test` in a module nothing imports is checked as much as one in `main`).
+pub fn load_with(root:Str,main_path:Str,all:Bool)->Res[Program,Str]!fs!net!env!stdio{
+load_over(root,main_path,all,[],"")
+}
+// A path as two spellings of it compare: no leading `./`, `/` for `\`.
+fn plain(path:Str)->Str{
+var p=path.replace("\\","/")
+while p.starts_with("./"){
+p=p.byte_slice(2,p.byte_len())
+}
+p
+}
+// The text of a source file: the one in `over` when it names the file, else the file.
+fn read_over(over:List[(Str,Str)],path:Str)->Res[Str,fs.Err]!fs{
+let want=plain(path)
+for o in over{
+if plain(o.0)==want{
+return ok(o.1)
+}
+}
+srcread.text(path)
+}
+/// `load_with` for a package as it would be after a rewrite (`siq migrate`, 6.7b): the files named in `over` (path, text) are read
+/// from there instead of from disk, and `edition` (when not empty) is the edition of the root package instead of the manifest's.
+pub fn load_over(root:Str,main_path:Str,all:Bool,over:List[(Str,Str)],edition:Str)->Res[Program,Str]!fs!net!env!stdio{
+load_over_as(root,main_path,all,over,edition,[])
+}
+// `load_over`. When a module of the package imports the root file itself (`use pkg.lib` in a library whose root is `src/lib.sq`), that file
+// is one module however it is reached: the program is loaded again with the root as the module `pkg.lib` (`root_mod` is its path, which is
+// empty otherwise) and an empty root text, so its items are one set, its tests run once and its types are one type (7.35g).
+fn load_over_as(root:Str,main_path:Str,all:Bool,over:List[(Str,Str)],edition:Str,root_mod:List[Str])->Res[Program,Str]!fs!net{
+let pk=manifest.read_package(root)?
+let root_edition=if edition==""{pk.manifest.edition}else{edition}
+let resolved=manifest.resolve_deps(pk)?
+lockfile.verify(pk,resolved,lockfile.policy())?
+let manifest_name=pk.manifest.name
+let root_deps=pk.manifest.deps.map(|d|d.name)
+var infos:List[Pkg]=[Pkg{name:manifest_name,dir:root,deps:root_deps,caps:[],edition:root_edition}]
+for r in resolved{
+infos.push(Pkg{name:r.package.manifest.name,dir:r.package.root,deps:r.package.manifest.deps.map(|d|d.name),caps:r.caps,edition:r.package.manifest.edition})
+}
+var root_text=match read_over(over,main_path){
+ok(t)=>shaderadapt.expand(t)
+err(_)=>return err("cannot read `{main_path}`")
+}
+if not root_mod.is_empty(){
+// The root file is read as a module below.
+root_text=""
+}
+// The modules the root imports, then theirs, in order of first import.
+var modules:List[(Str,Str,Str)]=[]
+// The embedded files of each module, by their places in its own text.
+var mod_embeds:List[List[(Int,Str)]]=[]
+var seen:Set[Str]=Set.new()
+var queue:List[(Str,List[Str])]=[]
+if not root_mod.is_empty(){
+queue.push((manifest_name,root_mod))
+}
+for p in imports(root_text){
+match target(manifest_name,root_deps,p){
+some(t)=>queue.push(t)
+none=>{}
+}
+}
+if all{
+for m in own_modules(root,main_path){
+queue.push((manifest_name,m))
+}
+}
+var head=0
+while head<queue.len(){
+let item=queue[head]
+head+=1
+let id="{item.0}.{item.1.join(".")}"
+if seen.contains(id){
+continue
+}
+let _new=seen.insert(id)
+var dir=""
+var deps:List[Str]=[]
+for p in infos{
+if p.name==item.0{
+dir=p.dir
+deps=p.deps
+}
+}
+// The root file imported as a module: it is one module, so the program is read again with the file as that module.
+if root_mod.is_empty()and item.0==manifest_name and plain(module_file(dir,item.1))==plain(main_path)and item.1.last()!=some("main"){
+return load_over_as(root,main_path,all,over,edition,item.1)
+}
+let body=match read_over(over,module_file(dir,item.1)){
+ok(t)=>shaderadapt.expand(t)
+err(_)=>continue
+}
+for p in imports(body){
+match target(item.0,deps,p){
+some(t)=>queue.push(t)
+none=>{}
+}
+}
+mod_embeds.push(embeds(body,0,body.byte_len(),module_file(dir,item.1)))
+modules.push((id,body,shown_name(dir,root,module_file(dir,item.1))))
+}
+// The files joined into one text, so spans are plain offsets.
+var text=root_text
+let root_len=root_text.byte_len()
+var parts:List[(Str,Int,Int)]=[]
+var shown:List[diag.Part]=[diag.Part{name:main_path,lo:0,hi:root_len}]
+for m in modules{
+text="{text}\n"
+let lo=text.byte_len()
+text="{text}{m.1}"
+parts.push((m.0,lo,text.byte_len()))
+shown.push(diag.Part{name:m.2,lo:lo,hi:text.byte_len()})
+}
+let first=parser.parse_embedding(text,0,root_len,[],embeds(text,0,root_len,main_path))
+var found=first.1
+var items=first.0.items
+for pi in 0..parts.len(){
+let part=parts[pi]
+// The places of a module's embedded files count from where its text starts.
+var here:List[(Int,Str)]=[]
+for e in mod_embeds[pi]{
+here.push((e.0+part.1,e.1))
+}
+let parsed=parser.parse_embedding(text,part.1,part.2,found,here)
+found=parsed.1
+let q=qualify.qualify_module(parsed.0.items,part.0)
+for d in q.1{
+found.push(d)
+}
+for it in q.0{
+items.push(it)
+}
+}
+// What an edition turns from a warning into an error is judged by the package a file belongs to (6.7).
+found=editions.promote(found,0,root_len,root_edition)
+for part in parts{
+var ed=root_edition
+for p in infos{
+if p.name==part.0.split(".")[0]{
+ed=p.edition
+}
+}
+found=editions.promote(found,part.1,part.2,ed)
+}
+if diag.has_syntax_errors(found){
+return ok(Program{items:[],text:text,package:manifest_name,parts:shown,diags:found})
+}
+let wired=wire_imports(items,manifest_name,infos)
+for d in wired.1{
+found.push(d)
+}
+for d in check_caps(wired.0,manifest_name,infos){
+found.push(d)
+}
+ok(Program{items:stamp_grants(wired.0,manifest_name,infos),text:text,package:manifest_name,parts:shown,diags:found})
+}
+/// What is wrong with an import that names no module (6.1r): `use std.nothere`, `use pkg`, `use zzz.x`; none for a library module
+/// that exists. Left alone, `nothere.f(1)` would check and then build as a call of a function nothing defines. `in_package` is false
+/// for a file with no `siq.toml`, which has no modules of its own.
+pub fn bad_import(path:List[Str],owner:Str,in_package:Bool,lo:Int,hi:Int)->Opt[diag.Diag]{
+let first=path[0]
+if first=="std"{
+if path.len()>=2 and stdlink.modules_known().contains(path[1]){
+return none
+}
+let named=if path.len()<2{"std"}else{"std.{path[1]}"}
+var d=diag.error("E0212",lo,hi,"`{named}` is not a module of the library")
+d.note("`use std.X` names a module of the library (`siq topic` lists them); `use pkg.x` a module of this package")
+return some(d)
+}
+if path.len()==1 and stdlink.modules_known().contains(first){
+return none
+}
+if first=="pkg"or(in_package and first==owner and path.len()==1){
+if not in_package{
+var d=diag.error("E0212",lo,hi,"`use pkg.x` imports a module of a package, and this file is not in one")
+d.note("a package has a `siq.toml`; `siq new NAME` makes one")
+return some(d)
+}
+var d=diag.error("E0212",lo,hi,"`use {first}` names no module of the package")
+d.note("a module of this package is `use pkg.x`, the file `src/x.sq`; its own root `src/lib.sq` is `use pkg.lib`")
+return some(d)
+}
+var d=diag.error("E0212",lo,hi,if in_package{"`{first}` is neither `pkg`, `std` nor a dependency of the package"}else{"`{first}` names no module: a file that is not in a package imports only the library"})
+if in_package{
+d.note("`use pkg.x` imports the file `src/x.sq` of this package; a dependency is named in `[deps]` of `siq.toml`")
+}else{
+d.note("this file is not in a package: it can use the library (`use std.x`)")
+}
+some(d)
+}
+/// The bad imports of a file that is not in a package.
+pub fn bad_imports(items:List[ast.Item])->List[diag.Diag]{
+var out:List[diag.Diag]=[]
+for item in items{
+match item.kind{
+Use(u)=>{
+if not u.path.is_empty(){
+match bad_import(u.path.map(|p|p.name),"",false,item.span.lo,item.span.hi){
+some(d)=>out.push(d)
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+out
+}
+/// Point `use pkg.x.y` and `use dep.x.y` at the modules `<package>.x.y`, and report imports of modules that
+/// do not exist.
+fn wire_imports(items:List[ast.Item],root:Str,infos:List[Pkg])->(List[ast.Item],List[diag.Diag]){
+var problems:List[diag.Diag]=[]
+var known:Set[Str]=Set.new()
+for item in items{
+match item.origin{
+some(o)=>{
+let _new=known.insert(o)
+}
+none=>{}
+}
+}
+var out:List[ast.Item]=[]
+// (importer module, imported module, where) for each import of a package module.
+var edges:List[(Str,Str,Int,Int)]=[]
+for item in items{
+var next=item
+let in_std=match item.origin{
+some(o)=>not o.contains(".")
+none=>false
+}
+if not in_std{
+match item.kind{
+Use(u)=>{
+let owner=match item.origin{
+some(o)=>o.split(".")[0]
+none=>root
+}
+var deps:List[Str]=[]
+for p in infos{
+if p.name==owner{
+deps=p.deps
+}
+}
+match target(owner,deps,u.path.map(|p|p.name)){
+some(t)=>{
+let first=u.path[0]
+var alias=u.alias
+if u.path.len()==1 and u.alias.is_none(){
+alias=some(first)
+}
+var path=[ast.Ident{name:t.0,span:first.span}]
+for k in 0..t.1.len(){
+let at=if k+1<u.path.len(){u.path[k+1].span}else{first.span}
+path.push(ast.Ident{name:t.1[k],span:at})
+}
+let id=path.map(|p|p.name).join(".")
+if not known.contains(id){
+var d=diag.error("E0212",item.span.lo,item.span.hi,"the package has no module `{id}`")
+d.note("it would be the file `{module_file("",t.1).byte_slice(1,module_file("",t.1).byte_len())}`")
+problems.push(d)
+}else{
+match item.origin{
+some(from)=>edges.push((from,id,item.span.lo,item.span.hi))
+none=>{}
+}
+}
+next=ast.Item{doc:item.doc,attrs:item.attrs,vis:item.vis,kind:ast.ItemKind.Use(ast.UseDecl{path:path,alias:alias}),span:item.span,origin:item.origin}
+}
+none=>{
+match bad_import(u.path.map(|p|p.name),owner,true,item.span.lo,item.span.hi){
+some(d)=>problems.push(d)
+none=>{}
+}
+}
+}
+}
+_=>{}
+}
+}
+out.push(next)
+}
+// A depth-first walk; an edge back to a module on the current path closes a cycle.
+var done:Set[Str]=Set.new()
+for e in edges{
+visit(e.0,edges,[],mut done,mut problems)
+}
+(out,problems)
+}
+fn visit(at:Str,edges:List[(Str,Str,Int,Int)],path:List[Str],mut done:Set[Str],mut problems:List[diag.Diag]){
+if done.contains(at){
+return
+}
+var here=path
+here.push(at)
+for e in edges{
+if e.0!=at{
+continue
+}
+match here.index_of(e.1){
+some(i)=>{
+var cycle:List[Str]=[]
+for k in i..here.len(){
+cycle.push(here[k])
+}
+cycle.push(e.1)
+var d=diag.error("E0213",e.2,e.3,"modules import each other: {cycle.join(" -> ")}")
+d.note("`{e.0}` imports `{e.1}`")
+problems.push(d)
+}
+none=>visit(e.1,edges,here,mut done,mut problems)
+}
+}
+let _new=done.insert(at)
+}
+/// The effects a dependency may perform are those its dependents grant it in `[deps]` (`panic` is always allowed).
+/// Every function states its effects in its signature, so reading the declared effects of a dependency's functions
+/// bounds everything it can do.
+fn check_caps(items:List[ast.Item],root:Str,infos:List[Pkg])->List[diag.Diag]{
+var out:List[diag.Diag]=[]
+for item in items{
+let id=match item.origin{
+some(o)=>o
+none=>continue
+}
+if not id.contains("."){
+continue
+}
+let owner=id.split(".")[0]
+if owner==root{
+continue
+}
+var granted:List[Str]=[]
+for p in infos{
+if p.name==owner{
+granted=p.caps
+}
+}
+cap_walk(item,owner,granted,[],mut out)
+}
+for d in check_programs(items,root,infos){
+out.push(d)
+}
+out
+}
+/// The programs a dependency may start (7.4): `proc.run(program, args)`, `proc.command(program)` and `proc.output(program, args)` in code of a package that is not the root must name
+/// its program as a string literal that the package is granted (`caps = [{ proc = ["git"] }]`, held as `proc:git`): another
+/// name is E0219, a name that is computed and any use of `run` that is not a call (a function value) is E0220. A module is
+/// known by `proc` (the module is reached with or without `use`) and by the name a `use std.proc as x` gives it; `proc.exit`
+/// is the one other thing it may be asked for. What the program does once it runs is the program's own: see `design.md`.
+fn check_programs(items:List[ast.Item],root:Str,infos:List[Pkg])->List[diag.Diag]{
+var out:List[diag.Diag]=[]
+// The names of the module `std.proc` in each module of the dependencies.
+var aliases:Map[Str,List[Str]]=Map.new()
+for item in items{
+let id=match item.origin{
+some(o)=>o
+none=>continue
+}
+match item.kind{
+Use(u)=>{
+if u.path.len()==2 and u.path[0].name=="std"and u.path[1].name=="proc"{
+var names=aliases.get(id).unwrap_or(["proc"])
+match u.alias{
+some(a)=>names.push(a.name)
+none=>{}
+}
+aliases.insert(id,names)
+}
+}
+_=>{}
+}
+}
+for item in items{
+let id=match item.origin{
+some(o)=>o
+none=>continue
+}
+if not id.contains("."){
+continue
+}
+let owner=id.split(".")[0]
+if owner==root{
+continue
+}
+var granted:List[Str]=[]
+for p in infos{
+if p.name==owner{
+granted=p.caps
+}
+}
+let names=aliases.get(id).unwrap_or(["proc"])
+var exprs:List[ast.Expr]=[]
+item_exprs(item,mut exprs)
+var allowed:List[Int]=[]
+for e in exprs{
+match e.kind{
+Call{callee,args}=>{
+match callee.kind{
+ast.ExprKind.Field{base,name}=>{
+match base.kind{
+Ident(n)=>{
+if names.contains(n)and(name.name=="run"or name.name=="command"or name.name=="output"){
+allowed.push(base.span.lo)
+check_program_arg(owner,granted,args,mut out)
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+ast.ExprKind.Field{base,name}=>{
+match base.kind{
+Ident(n)=>{
+if names.contains(n)and name.name=="exit"{
+allowed.push(base.span.lo)
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+for e in exprs{
+match e.kind{
+Ident(n)=>{
+if names.contains(n)and not allowed.contains(e.span.lo){
+let shown=n.split(".")
+let at=shown[shown.len()-1]
+var d=diag.error("E0220",e.span.lo,e.span.hi,"package `{owner}` may only call `{at}.run`, `{at}.command` or `{at}.output` directly, with the program as a string literal")
+d.note("a function value or any other use of `{at}` would hide which program starts")
+out.push(d)
+}
+}
+_=>{}
+}
+}
+}
+out
+}
+fn check_program_arg(owner:Str,granted:List[Str],args:List[ast.Arg],mut out:List[diag.Diag]){
+if args.is_empty(){
+return
+}
+match ast.plain_text(args[0].expr){
+some(program)=>{
+if not granted.contains("proc:{program}"){
+var d=diag.error("E0219",args[0].expr.span.lo,args[0].expr.span.hi,"package `{owner}` is not granted the program `{program}`")
+d.note("grant it where the package is declared: `{owner} = \{ path = \"..\", caps = [\{ proc = [\"{program}\"] }] }` in [deps]")
+out.push(d)
+}
+}
+none=>{
+var d=diag.error("E0220",args[0].expr.span.lo,args[0].expr.span.hi,"package `{owner}` must name the program it starts as a string literal")
+d.note("a computed name cannot be checked against the grant; write the program out, one call for each")
+out.push(d)
+}
+}
+}
+/// Every expression an item holds, in order: bodies, contracts, constants, tests.
+fn item_exprs(item:ast.Item,mut out:List[ast.Expr]){
+match item.kind{
+Fn(f)=>{
+for r in f.reqs{
+out=ast.walk(r,out)
+}
+for en in f.ens{
+out=ast.walk(en.cond,out)
+}
+match f.body{
+some(b)=>out=ast.walk_block(b,out)
+none=>{}
+}
+}
+Impl(i)=>{
+for x in i.items{
+item_exprs(x,mut out)
+}
+}
+Trait(t)=>{
+for x in t.items{
+item_exprs(x,mut out)
+}
+}
+Const(c)=>out=ast.walk(c.value,out)
+Test(t)=>out=ast.walk_block(t.body,out)
+_=>{}
+}
+}
+fn cap_walk(item:ast.Item,owner:Str,granted:List[Str],outer:List[Str],mut out:List[diag.Diag]){
+match item.kind{
+Fn(f)=>{
+// A compiler intrinsic is the library's own (it names a primitive of the runtime and lists no effect): a dependency may not declare one.
+if item.attrs.any(|a|a.name.name=="intrinsic")and not granted.contains("unsafe"){
+out.push(denied(owner,"unsafe",item.span.lo,item.span.hi))
+}
+// `io` stands for fs, net, env, proc, time, rand and stdio on both sides: a grant of `io` covers `!fs`, a grant
+// of `fs` does not cover `!io`.
+// A variable of the signature (`[e]` and `!e`) is not an effect, so there is nothing to grant (9.279).
+let mine=outer+ast.effect_vars(f.generics)
+for e in f.effects{
+if e.name!="panic"and not manifest.is_bound(e.name)and not manifest.is_var(mine,e.name)and not manifest.covers(granted,e.name){
+out.push(denied(owner,e.name,e.span.lo,e.span.hi))
+}
+}
+}
+Impl(i)=>{
+for x in i.items{
+cap_walk(x,owner,granted,outer+ast.effect_vars(i.generics),mut out)
+}
+}
+Trait(t)=>{
+for x in t.items{
+cap_walk(x,owner,granted,outer+ast.effect_vars(t.generics),mut out)
+}
+}
+Extern(_)=>{
+for e in["ffi","unsafe"]{
+if not granted.contains(e){
+out.push(denied(owner,e,item.span.lo,item.span.hi))
+}
+}
+}
+_=>{}
+}
+}
+/// (Every item of a dependency also gets `pkg:NAME`, above.) The entry points of a dependency that run without a call from its public functions (a `test`, `bench`, `prop` or `fuzz` block,
+/// an `@interrupt` or `@export` function) get the grants of their package as attributes named `grant:` and `grant:CAP`; the
+/// effect checker holds what such an entry point performs, inferred through private functions, to them (E0214, 9.112).
+/// No source can write such a name (the resolver skips them only here), so a program cannot forge or hide a grant.
+fn stamp_grants(items:List[ast.Item],root:Str,infos:List[Pkg])->List[ast.Item]{
+var out:List[ast.Item]=[]
+for item in items{
+let id=match item.origin{
+some(o)=>o
+none=>""
+}
+var entry=false
+match item.kind{
+Test(_)=>entry=true
+Fn(_)=>{
+entry=item.attrs.any(|a|a.name.name=="interrupt"or a.name.name=="export")
+}
+_=>{}
+}
+if not id.contains("."){
+out.push(item)
+continue
+}
+let owner=id.split(".")[0]
+if owner==root{
+out.push(item)
+continue
+}
+// Every item of a dependency names its package (`pkg:NAME`, as `ast.item_pkg` reads it): `pub(pkg)` reaches the items of the same package only (9.608).
+if not entry{
+var tagged=item
+var tags=item.attrs
+tags.push(ast.Attr{name:ast.Ident{name:"pkg:{owner}",span:item.span},args:[],span:item.span})
+tagged.attrs=tags
+out.push(tagged)
+continue
+}
+var granted:List[Str]=[]
+for p in infos{
+if p.name==owner{
+granted=p.caps
+}
+}
+var stamped=item
+var attrs=item.attrs
+attrs.push(ast.Attr{name:ast.Ident{name:"pkg:{owner}",span:item.span},args:[],span:item.span})
+attrs.push(ast.Attr{name:ast.Ident{name:"grant:",span:item.span},args:[],span:item.span})
+for g in granted{
+attrs.push(ast.Attr{name:ast.Ident{name:"grant:{g}",span:item.span},args:[],span:item.span})
+}
+stamped.attrs=attrs
+out.push(stamped)
+}
+out
+}
+fn denied(owner:Str,effect:Str,lo:Int,hi:Int)->diag.Diag{
+var d=diag.error("E0214",lo,hi,"package `{owner}` is not granted the capability `{effect}`")
+d.note("grant it where the package is declared: `{owner} = \{ path = \"..\", caps = [\"{effect}\"] \}` in [deps]")
+d
+}
+/// The root of the package that `path` (a file under its `src` directory) belongs to, if any: the nearest
+/// directory above it that holds a `siq.toml`.
+pub fn root_of(path:Str)->Opt[Str]!fs{
+let p=path.replace("\\","/")
+var at=-1
+var found:Opt[Str]=none
+let marker="/src/"
+let spec="/{p}"
+var pos=0
+var cuts:List[Int]=[]
+while pos+marker.byte_len()<=spec.byte_len(){
+// Byte by byte: a slice of `spec` that starts or ends inside a multi-byte character is a trap, and `pos` runs over every byte (a path with an `é` in a directory name).
+var same=true
+for j in 0..marker.byte_len(){
+if spec.byte_at(pos+j)!=marker.byte_at(j){
+same=false
+break
+}
+}
+if same{
+cuts.push(pos)
+}
+pos+=1
+}
+for k in 0..cuts.len(){
+let i=cuts[cuts.len()-1-k]
+if found.is_none(){
+// `spec` has one extra leading `/`: the root is what precedes the marker, minus that.
+let prefix=if i==0{"."}else{spec.byte_slice(1,i)}
+if fs.exists("{prefix}/siq.toml"){
+found=some(prefix)
+at=i
+}
+}
+}
+found
+}

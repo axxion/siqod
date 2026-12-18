@@ -1,0 +1,294 @@
+// Hardware counters of the processor for `siq bench` and `siq profile` (9.65): instructions retired, cycles, branch misses and
+// cache misses of the program, read before and after a piece of code. Not for programs to call: the harnesses of `std.bench` and
+// `std.prof` use it, and `siq topic bench` says what they print. Where the system gives no counters the readings are -1 ("n/a"),
+// never an error: `Counters.note` says why.
+//
+// Linux (x86-64 and AArch64): `perf_event_open` (a raw system call, `perf.sys_call`: no C library) for the calling thread and the threads it starts afterwards, user space only
+// (`exclude_kernel`, so `kernel.perf_event_paranoid=2` is enough), one counter each, scaled by the time the counter was on the
+// processor when the kernel had to share it. macOS: `proc_pid_rusage` (instructions and cycles of the process, no rights needed;
+// no misses). Windows: `QueryProcessCycleTime` (cycles only: the processor's counters of retired instructions are not reachable
+// without a driver). Elsewhere, and where the system refuses (a virtual machine without a counter unit, a locked-down kernel), n/a.
+// The system call of Linux (x86-64 numbers; the shim of AArch64 Linux changes them) with up to five arguments, the number last: its result, a
+// negated error code when it failed, -38 (ENOSYS) on every other system. No C library takes part: a Linux program that calls C runs on one
+// thread, and a benchmark of code that uses several must still do.
+@intrinsic
+fn sys_call(a:Int,b:Int,c:Int,d:Int,e:Int,nr:Int)->Int
+@link("c")
+extern"c"{
+@symbol("getpid")
+fn perf_getpid()->I32
+@symbol("proc_pid_rusage")
+fn perf_rusage(pid:I32,flavor:I32,buf:Ptr[U8])->I32
+}
+@link("kernel32")
+extern"c"{
+@symbol("GetCurrentProcess")
+fn perf_process()->Ptr[U8]
+@symbol("QueryProcessCycleTime")
+fn perf_cycle_time(process:Ptr[U8],out:Ptr[U64])->I32
+}
+/// The counters of the processor between two points: -1 for one the system does not give.
+pub struct Reading{
+pub instructions:Int
+pub cycles:Int
+pub branch_misses:Int
+pub cache_misses:Int
+}
+/// What is open: how the readings are made (0 none, 1 `perf_event_open`, 2 `proc_pid_rusage`, 3 `QueryProcessCycleTime`), the
+/// descriptors of the four events (Linux; -1 for one that could not be opened) and, when something is missing, why.
+pub struct Counters{
+pub mode:Int
+pub fds:List[Int]
+pub note:Str
+}
+const MODE_NONE:Int=0
+const MODE_PERF:Int=1
+const MODE_RUSAGE:Int=2
+const MODE_CYCLES:Int=3
+/// A reading with nothing in it.
+pub fn nothing()->perf.Reading{
+perf.Reading{instructions:-1,cycles:-1,branch_misses:-1,cache_misses:-1}
+}
+/// What the counters were told, as the program had them from the start: the counters of a reading minus another's (-1 where either
+/// has none).
+pub fn between(a:perf.Reading,b:perf.Reading)->perf.Reading{
+perf.Reading{instructions:perf.minus(b.instructions,a.instructions),cycles:perf.minus(b.cycles,a.cycles),branch_misses:perf.minus(b.branch_misses,a.branch_misses),cache_misses:perf.minus(b.cache_misses,a.cache_misses)}
+}
+fn lowest(x:Int,y:Int)->Int{
+if x<0 or y<0{
+return -1
+}
+x.min(y)
+}
+fn minus(x:Int,y:Int)->Int{
+if x<0 or y<0{
+return -1
+}
+(x-y).max(0)
+}
+/// Whether the readings have retired instructions (the number a comparison goes by).
+pub fn has_instructions(r:perf.Reading)->Bool{
+r.instructions>=0
+}
+/// A set of counters that gives nothing, for the reason `note`.
+pub fn unavailable(note:Str)->perf.Counters{
+perf.Counters{mode:perf.MODE_NONE,fds:[-1,-1,-1,-1],note:note}
+}
+/// The counters of a mode and descriptors an earlier `open` made (the profiler keeps them in the program's words between `start` and `stop`).
+pub fn attach(mode:Int,fds:List[Int])->perf.Counters{
+perf.Counters{mode:mode,fds:fds,note:""}
+}
+/// Opens what the system has: the counters count from here on.
+pub fn open()->perf.Counters!ffi!unsafe{
+if Int.os_linux(){
+return perf.open_linux()
+}
+if Int.os_macos(){
+let r=perf.rusage_reading()
+if r.instructions<0{
+return perf.unavailable("proc_pid_rusage gave no counters")
+}
+return perf.Counters{mode:perf.MODE_RUSAGE,fds:[-1,-1,-1,-1],note:"branch and cache misses are not available on this system"}
+}
+if Int.os_windows(){
+return perf.Counters{mode:perf.MODE_CYCLES,fds:[-1,-1,-1,-1],note:"instructions, branch and cache misses are not available on Windows (cycles only)"}
+}
+perf.unavailable("no counters on this target")
+}
+// The event of `kind` and `config` for the calling thread and its children, in user space: the descriptor, or the negative of the error
+// (`perf_event_open(attr, pid 0, cpu -1, group -1, close on exec)`, number 298).
+fn linux_event(kind:Int,config:Int)->Int!unsafe{
+let attr:Ptr[U64]=Ptr.alloc(8)
+for i in 0..8{
+attr.offset(i).write(0)
+}
+// type, size (64: the first version of the structure), config, period, sample type, read format (value, time enabled, time running),
+// the flags (inherit, exclude_kernel, exclude_hv), and the fields that follow.
+attr.offset(0).write((kind+64*4294967296).to[U64]())
+attr.offset(1).write(config.to[U64]())
+attr.offset(4).write(3)
+attr.offset(5).write(98)
+let fd=perf.sys_call(attr.addr().to[Int](),0,-1,-1,8,298)
+attr.free()
+fd
+}
+fn open_linux()->perf.Counters!unsafe{
+// Instructions, cycles, branch misses, cache misses: PERF_TYPE_HARDWARE (0) with the generic events 1, 0, 5 and 3.
+let configs=[1,0,5,3]
+var fds:List[Int]=[]
+var failed=0
+var worst=0
+for c in configs{
+let fd=perf.linux_event(0,c)
+if fd<0{
+failed+=1
+worst=-fd
+fds.push(-1)
+}else{
+fds.push(fd)
+}
+}
+if failed==4{
+let why=if worst==13 or worst==1{"perf_event_open is not allowed (kernel.perf_event_paranoid, or a container without CAP_PERFMON)"}else if worst==2 or worst==19 or worst==95{"the processor's counters are not there (a virtual machine without a counter unit)"}else if worst==38{"the kernel has no perf_event_open"}else{"perf_event_open failed (errno {worst})"}
+return perf.unavailable(why)
+}
+var note=""
+if failed>0{
+note="{failed} of 4 counters are not available on this processor"
+}
+perf.Counters{mode:perf.MODE_PERF,fds:fds,note:note}
+}
+// The 64-bit word at `at` bytes of a buffer.
+fn word(buf:Ptr[U8],at:Int)->Int!unsafe{
+var x=0
+var k=7
+while k>=0{
+x=x*256+buf.offset(at+k).read().to[Int]()
+k-=1
+}
+x
+}
+// The instructions and cycles of the process, from `proc_pid_rusage` (`rusage_info_v4`: `ri_instructions` at 248, `ri_cycles` at 256).
+fn rusage_reading()->perf.Reading!ffi!unsafe{
+let buf:Ptr[U8]=Ptr.alloc(296)
+for i in 0..296{
+buf.offset(i).write(0)
+}
+var r=perf.nothing()
+var rc=-1
+unsafe{
+rc=perf_rusage(perf_getpid(),4,buf).to[Int]()
+}
+if rc==0{
+let ins=perf.word(buf,248)
+let cyc=perf.word(buf,256)
+if ins>0 or cyc>0{
+r=perf.Reading{instructions:ins,cycles:cyc,branch_misses:-1,cache_misses:-1}
+}
+}
+buf.free()
+r
+}
+fn event_value(fd:Int)->Int!ffi!unsafe{
+if fd<0{
+return -1
+}
+let buf:Ptr[U8]=Ptr.alloc(24)
+for i in 0..24{
+buf.offset(i).write(0)
+}
+var out=-1
+let got=perf.sys_call(fd,buf.addr().to[Int](),24,0,0,0)
+if got==24{
+let value=perf.word(buf,0)
+let enabled=perf.word(buf,8)
+let running=perf.word(buf,16)
+if running>0 and running<enabled{
+// The kernel shared the counter with others: what it saw, scaled to the time it was asked to count.
+out=(value.to[Float]()*enabled.to[Float]()/running.to[Float]()).round().to[Int]()
+}else if running>0{
+out=value
+}
+}
+buf.free()
+out
+}
+impl perf.Counters{
+/// The counters now: the count since the program started (or since they were opened); take two and subtract (`perf.between`).
+pub fn read(self)->perf.Reading!ffi!unsafe{
+// Only the code of this system is compiled: a function of the system's libraries the others lack must not be reached from here.
+if Int.os_linux(){
+if self.mode==perf.MODE_PERF{
+return perf.Reading{instructions:perf.event_value(self.fds[0]),cycles:perf.event_value(self.fds[1]),branch_misses:perf.event_value(self.fds[2]),cache_misses:perf.event_value(self.fds[3])}
+}
+}
+if Int.os_macos(){
+if self.mode==perf.MODE_RUSAGE{
+return perf.rusage_reading()
+}
+}
+if Int.os_windows(){
+if self.mode==perf.MODE_CYCLES{
+let out:Ptr[U64]=Ptr.alloc(1)
+out.write(0)
+var r=perf.nothing()
+var okc=0
+unsafe{
+okc=perf_cycle_time(perf_process(),out).to[Int]()
+}
+if okc!=0{
+r=perf.Reading{instructions:-1,cycles:out.read().to[Int](),branch_misses:-1,cache_misses:-1}
+}
+out.free()
+return r
+}
+}
+perf.nothing()
+}
+/// Whether any counter is there.
+pub fn any(self)->Bool{
+self.mode!=perf.MODE_NONE
+}
+/// The cost of one reading in each counter: the least of a few pairs of readings back to back, to take off a measured stretch.
+pub fn overhead(self)->perf.Reading!ffi!unsafe{
+var best=perf.Reading{instructions:1<<60,cycles:1<<60,branch_misses:1<<60,cache_misses:1<<60}
+for _ in 0..5{
+let a=self.read()
+let b=self.read()
+let d=perf.between(a,b)
+best=perf.Reading{instructions:perf.lowest(best.instructions,d.instructions),cycles:perf.lowest(best.cycles,d.cycles),branch_misses:perf.lowest(best.branch_misses,d.branch_misses),cache_misses:perf.lowest(best.cache_misses,d.cache_misses)}
+}
+best
+}
+/// Closes the descriptors.
+pub fn close(self)!ffi!unsafe{
+if Int.os_linux(){
+if self.mode==perf.MODE_PERF{
+for fd in self.fds{
+if fd>=0{
+let _r=perf.sys_call(fd,0,0,0,0,3)
+}
+}
+}
+}
+}
+}
+test"the change between two readings"{
+let a=perf.Reading{instructions:100,cycles:50,branch_misses:-1,cache_misses:3}
+let b=perf.Reading{instructions:400,cycles:150,branch_misses:7,cache_misses:2}
+let d=perf.between(a,b)
+assert d.instructions==300
+assert d.cycles==100
+assert d.branch_misses==-1
+assert d.cache_misses==0
+assert perf.has_instructions(d)
+assert not perf.has_instructions(perf.nothing())
+assert perf.lowest(5,3)==3
+assert perf.lowest(-1,3)==-1
+}
+test"counters count, or say that they cannot"{
+let c=perf.open()
+let a=c.read()
+var s=0
+for i in 0..1000000{
+s+=i%7
+}
+let b=c.read()
+let d=perf.between(a,b)
+if d.instructions>=0{
+assert d.instructions>1000000
+}
+if d.cycles>=0{
+assert d.cycles>0
+}
+assert s>0
+if not c.any(){
+assert c.note!=""
+assert d.instructions==-1 and d.cycles==-1
+}
+let over=c.overhead()
+if over.instructions>=0{
+assert over.instructions<100000
+}
+c.close()
+}

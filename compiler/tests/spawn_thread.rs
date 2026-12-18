@@ -1,0 +1,189 @@
+//! C52: `task.spawn_thread(|| T) -> task.Thread[T]` with `poll` (never waits), `join` and `is_done`: a job on a thread of the operating system
+//! while the caller goes on (a frame loop). `compiler/tests/spawn_thread/*.sq` are the programs. The result is the same on the interpreter
+//! (the job runs at the call), natively with any number of threads and on wasm (`compiler/tests/determinism/spawn_thread.sq`, and
+//! `spawn_thread_sim.sq` under `--sim`); here are what only a real thread shows: `poll` of a job that cannot end yet, a trap in the job reported
+//! once, the result given once, jobs spread over cores, the frame loop of `examples/background_worker.sq`.
+
+mod common;
+
+use std::process::Command;
+
+fn source(name: &str) -> String {
+    std::fs::read_to_string(common::root().join(format!("compiler/tests/spawn_thread/{name}.sq"))).unwrap()
+}
+
+fn lines(s: &str) -> String {
+    s.replace("\r\n", "\n")
+}
+
+/// The program `name` built natively (with the leak check): its path.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+fn native(name: &str, src: &str) -> std::path::PathBuf {
+    match common::build_exe(name, src, &["--check-leaks"]) {
+        Ok(p) => p,
+        Err(e) => panic!("{name} did not build:\n{e}"),
+    }
+}
+
+/// `poll` of a job that is still running (it waits for a flag only the caller sets) gives `none` a hundred thousand times at once; then the job ends and
+/// `join` gives its result. With `SIQ_THREADS=1` ("no threads at all" for the tasks) the job still has a thread of its own.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn poll_never_waits_for_a_running_job() {
+    let exe = native("poll", &source("poll"));
+    for threads in [None, Some("1"), Some("4")] {
+        let mut c = Command::new(&exe);
+        if let Some(t) = threads {
+            c.env("SIQ_THREADS", t);
+        }
+        let o = common::run_limited(c, 60);
+        assert_eq!((o.status, lines(&o.stdout).as_str(), o.stderr.as_str()), (0, "none 100000, done false\ntrue\n42\n", ""), "threads {threads:?}");
+    }
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+}
+
+/// Two jobs trap: one `error:` report, the first trap's message, status 101, on the interpreter (the job runs at the call: the first trap
+/// ends the program there) and natively (whichever job traps first).
+#[test]
+fn a_trap_in_a_job_is_reported_once() {
+    let dir = common::program("trap.sq", &source("trap"));
+    let o = common::siq_in(&dir, &["run", "trap.sq"]);
+    assert_eq!(o.status, 101, "{}{}", o.stdout, o.stderr);
+    assert_eq!(o.stderr.matches("error: ").count(), 1, "{}", o.stderr);
+    assert!(o.stderr.contains("index 5 out of bounds for length 2"), "{}", o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let exe = native("trap", &source("trap"));
+        for threads in ["1", "4", "8"] {
+            for _ in 0..5 {
+                let mut c = Command::new(&exe);
+                c.env("SIQ_THREADS", threads);
+                let o = common::run_limited(c, 60);
+                assert_eq!(o.status, 101, "{threads} threads: {}{}", o.stdout, o.stderr);
+                assert_eq!(o.stderr.matches("error: ").count(), 1, "{threads} threads: {}", o.stderr);
+                assert!(o.stderr.contains("index 5 out of bounds for length 2") || o.stderr.contains("index 7 out of bounds for length 2"), "{}", o.stderr);
+                assert!(!o.stderr.contains("invalid memory access"), "{}", o.stderr);
+            }
+        }
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+}
+
+/// The result is given once, whichever copy of the handle asks: a second `poll` or `join` stops the program with a message.
+#[test]
+fn the_result_is_given_once() {
+    let dir = common::program("twice.sq", &source("twice"));
+    let o = common::siq_in(&dir, &["run", "twice.sq"]);
+    assert_eq!(o.status, 101, "{}{}", o.stdout, o.stderr);
+    assert_eq!(lines(&o.stdout), "5\n");
+    assert!(o.stderr.contains("error: thread: the result was taken already"), "{}", o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let exe = native("twice", &source("twice"));
+        let o = common::run_limited(Command::new(&exe), 60);
+        assert_eq!(o.status, 101, "{}{}", o.stdout, o.stderr);
+        assert_eq!(lines(&o.stdout), "5\n");
+        assert!(o.stderr.contains("error: thread: the result was taken already"), "{}", o.stderr);
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+}
+
+/// Four jobs at once take about the time of one on a machine with four cores or more (one thread each), not four times it.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn jobs_spread_over_the_cores() {
+    let exe = native("spread", &source("spread"));
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut seen = Vec::new();
+    let mut ok = false;
+    for _ in 0..5 {
+        let o = common::run_limited(Command::new(&exe), 60);
+        assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+        let text = lines(&o.stdout);
+        let parts: Vec<&str> = text.split_whitespace().collect();
+        assert_eq!(parts.len(), 3, "{text}");
+        assert_eq!(parts[2], "true", "the four results are four times the one: {text}");
+        let (alone, four): (u64, u64) = (parts[0].parse().unwrap(), parts[1].parse().unwrap());
+        seen.push((alone, four));
+        // Four cores: about 1x (3x allows for a busy machine); fewer: the jobs only have to be right.
+        if cores < 4 || four * 10 < alone * 30 {
+            ok = true;
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    assert!(ok, "four jobs took more than three times one on {cores} cores (alone ms, four ms): {seen:?}");
+}
+
+/// The example: while four jobs of about 60 ms run, the work of every frame of the loop stays under 16 ms (up to three tries: a machine
+/// that is busy with other tests may take a frame away), and the chunks are the same as on any target.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_frame_loop_of_the_example_stays_under_a_frame() {
+    let src = std::fs::read_to_string(common::root().join("examples/background_worker.sq")).unwrap();
+    let exe = native("background_worker", &src);
+    let mut last = String::new();
+    let mut ok = false;
+    for _ in 0..3 {
+        let o = common::run_limited(Command::new(&exe), 60);
+        assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+        last = lines(&o.stdout);
+        let mut it = last.lines();
+        let chunks = it.next().unwrap();
+        assert!(chunks.starts_with("chunks [") && chunks.matches(", ").count() == 3, "{last}");
+        if last.contains("under 16 ms: true") {
+            ok = true;
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    assert!(ok, "a frame took 16 ms or more:\n{last}");
+}
+
+/// Past the 64 threads a program may run at once (the `par_*` pool's included) a new job ends the program with one message: no hang, no
+/// `invalid memory access`.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn too_many_jobs_end_the_program_with_one_message() {
+    let exe = native("many", &source("many"));
+    for _ in 0..3 {
+        let o = common::run_limited(Command::new(&exe), 60);
+        assert_eq!(o.status, 101, "{}{}", o.stdout, o.stderr);
+        assert_eq!(o.stderr.matches("error: ").count(), 1, "{}", o.stderr);
+        assert!(o.stderr.contains("too many threads: at most 64 run at once"), "{}", o.stderr);
+    }
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+}
+
+/// The same jobs on the interpreter: a job runs at the call, `poll` finds the result at once, and the chunks are the native ones.
+#[test]
+fn the_interpreter_runs_the_jobs_at_the_call() {
+    let src = "use std.task\nfn square(k: Int) -> Int {\n    k * k\n}\npub fn main() {\n    let a = task.spawn_thread(|| square(6))\n    print(a.is_done())\n    print(a.poll().unwrap())\n    let b = task.spawn_thread(|| \"done\")\n    print(b.join())\n}\n";
+    assert_eq!(common::interp(src).unwrap(), "true\n36\ndone\n");
+}
+
+/// A job of the shape `||->()` in a program that also has a task of that shape that waits: the job runs, on the interpreter and natively (before, the
+/// thread called it as a frame: `tag of Closure`, `entered unreachable code`).
+#[test]
+fn a_job_runs_next_to_a_waiting_task_of_the_same_closure_type() {
+    let want = "[10, 11, 12]\n";
+    let dir = common::program("with_tasks.sq", &source("with_tasks"));
+    let o = common::siq_in(&dir, &["run", "with_tasks.sq"]);
+    assert_eq!((o.status, lines(&o.stdout).as_str()), (0, want), "{}", o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let exe = native("with_tasks", &source("with_tasks"));
+        for threads in [None, Some("1"), Some("4")] {
+            let mut c = Command::new(&exe);
+            if let Some(t) = threads {
+                c.env("SIQ_THREADS", t);
+            }
+            let o = common::run_limited(c, 60);
+            assert_eq!((o.status, lines(&o.stdout).as_str(), o.stderr.as_str()), (0, want, ""), "threads {threads:?}");
+        }
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+}

@@ -1,0 +1,150 @@
+// task.hub: bounded queues per subscriber, a slow subscriber costs at most `cap` values, the others keep their order, publish never waits;
+// and ws.forward closes a cut-off connection with 1008. Under net.fake for the WebSocket part.
+use std.task
+use std.net
+use std.ws
+fn policies()!async{
+for pol in [task.Slow.DropOldest,task.Slow.Disconnect]{
+let h:task.Hub[Str]=task.hub(3,pol)
+let fast=h.subscribe()
+let lazy=h.subscribe()
+let out=task.scope(|s|{
+let r=s.spawn(||{
+var got:List[Str]=[]
+loop{
+match fast.recv(){
+some(x)=>got.push(x)
+none=>break
+}
+}
+got
+})
+for i in 0..10{
+let cut=h.publish("m{i}")
+if cut>0{
+print("cut {cut} at {i}")
+}
+// The fast subscriber keeps up: the next value goes out once it has taken this one.
+var waited=0
+while fast.queued()>0 and waited<1000{
+task.sleep(1)
+waited+=1
+}
+}
+h.close()
+r.join()
+})
+print("{pol} fast {out}")
+var rest:List[Str]=[]
+loop{
+match lazy.recv(){
+some(x)=>rest.push(x)
+none=>break
+}
+}
+print("lazy {rest} dropped {lazy.dropped()} slow {lazy.was_slow()} subs {h.subscribers()}")
+}
+}
+// Memory: a subscriber that never reads, a hundred thousand publishes.
+fn bounded(){
+let h:task.Hub[Int]=task.hub(16,task.Slow.DropOldest)
+let never=h.subscribe()
+let other=h.subscribe()
+var total=0
+for i in 0..100000{
+let _c=h.publish(i)
+if i%1000==0 and other.queued()>0{
+total+=1
+}
+}
+print("queued {never.queued()} dropped {never.dropped()} other queued {other.queued()}")
+let d:task.Hub[Int]=task.hub(16,task.Slow.Disconnect)
+let s1=d.subscribe()
+var cut=0
+for i in 0..100000{
+cut+=d.publish(i)
+}
+print("disconnect: cut {cut} subscribers {d.subscribers()} queued {s1.queued()} slow {s1.was_slow()} {total>=0}")
+}
+fn reader(c:ws.Conn)!net{
+var w=c
+// Reads nothing for a while: the hub must not wait for it.
+let _m=w.recv()
+w.abort()
+}
+fn push(hub:task.Hub[Str],c:ws.Conn)!net!async{
+let mine=c
+match mine.split(){
+ok((r,w))=>{
+let sub=hub.subscribe()
+task.scope(|s|{
+s.spawn(||{
+let stopped=ws.forward(sub,w)
+print("forward stopped: send failed {stopped}")
+})
+var y=r
+loop{
+match y.recv(){
+ok(ws.Msg.Close(_a,_b))=>break
+ok(_)=>{}
+err(_)=>break
+}
+}
+sub.leave()
+})
+}
+err(_)=>{}
+}
+}
+fn socket_case()!net!async!stdio{
+let hub:task.Hub[Str]=task.hub(2,task.Slow.Disconnect)
+let srv=ws.listen("127.0.0.1",0).unwrap()
+let port=srv.port()
+let out=task.scope(|s|{
+let sv=s.spawn(||srv.serve(|c|push(hub,c)))
+// A client that connects and reads nothing until the end: it will be cut off.
+let slow=ws.connect("ws://127.0.0.1:{port}/").unwrap()
+var w=slow.with_timeout(2000)
+var waited=0
+while hub.subscribers()<1 and waited<1000{
+task.sleep(5)
+waited+=1
+}
+for i in 0..6{
+let _c=hub.publish("line {i}")
+}
+var got:List[Str]=[]
+loop{
+match w.recv(){
+ok(ws.Msg.Text(t))=>got.push(t)
+ok(ws.Msg.Close(code,why))=>{
+got.push("close {code} {why}")
+break
+}
+ok(_)=>{}
+err(e)=>{
+got.push("err {e.text()}")
+break
+}
+}
+}
+let _l=srv.shutdown(2000)
+let _e=sv.join()
+got
+})
+// A line or two may get out before the queue overflows (the forwarding task runs beside the publisher on several threads); the end is the close.
+var texts=0
+for m in out{
+if m.starts_with("line "){
+texts+=1
+}
+}
+print("slow client: at most 2 lines {texts<=2}, then {out[out.len()-1]}")
+}
+fn main()!net!async!stdio{
+policies()
+bounded()
+with net=net.fake([]){
+socket_case()
+}
+}

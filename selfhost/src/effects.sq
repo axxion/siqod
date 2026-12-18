@@ -1,0 +1,2658 @@
+// Effect checking, written in Siqod: `bootstrap/rust/src/effects.rs` over the typed tree. A function
+// may only perform the effects its signature declares; private functions without a declaration
+// have theirs inferred to a fixpoint and exposed to their callers.
+use std.fs
+use pkg.asmtext
+use pkg.ast
+use pkg.builtins
+use pkg.diag
+use pkg.lexer
+use pkg.manifest
+use pkg.parser
+use pkg.resolver
+use pkg.stdlink
+use pkg.tyctx
+use pkg.typeck
+use pkg.types
+// Effects covered by the `!io` shorthand.
+fn io_group()->List[Str]{
+manifest.io_group()
+}
+// Expand `io` and drop `alloc` (only enforced on `freestanding` targets); sorted, no repeats.
+fn expand(es:List[Str])->List[Str]{
+manifest.expand_effects(es)
+}
+// Effects performed by one function body.
+struct Body{
+// Effect and the first place it happens.
+sites:List[(Str,ast.Span)]
+// The effect variables (`e` of `f: ||->Int !e`) the body calls or hands on, and where: not effects, never part of what a function or an entry performs;
+// only a function that declares the variable itself (`[e]`) is asked to list it (`!e`, E0440).
+vars:List[(Str,ast.Span)]
+// Calls to private functions whose effects are inferred.
+calls:List[(Str,ast.Span)]
+// The same, in a closure the scheduler runs (`task.start`): their `!async` is not charged.
+quiet:List[(Str,ast.Span)]
+// Calls inside `comptime`, whose inferred effects are known only when the fixpoint is done: they must be none.
+pure_calls:List[(Str,ast.Span)]
+// What the closures that change an outer variable for the tasks of a scope perform (E0485): directly, and through
+// private functions (their effects are known after the fixpoint).
+held_sites:List[(Str,ast.Span)]
+held_calls:List[(Str,ast.Span)]
+// Calls of private functions inside a closure written for a parameter whose function type lists its effects (E0488): the effects the type allows, the function, the place; checked once the effects of private functions are known.
+bounded:List[(List[Str],Str,ast.Span)]
+// The closures written inside a `with` fake that it does not cover, because the callee may keep them past the block (F-012, 9.640): the effects they perform are the function's.
+outside:List[ast.Span]
+}
+struct Walker{
+// Bodies of closures that change an outer variable for the tasks of a scope: they must not wait.
+scoped:List[Int]
+uses:Map[Int,resolver.Def]
+cx:tyctx.Cx
+etypes:Map[Int,types.Ty]
+targets:Map[Int,typeck.MTarget]
+// Private functions without declared effects.
+inferred:Map[Str,Bool]
+body:Body
+unsafe_depth:Int
+// Effects discharged by enclosing `with` handlers.
+handled:List[Str]
+found:List[diag.Diag]
+// The effects that the function type returned by the function being walked lists (empty: none, or not a plain list), and where
+// the closures stand that the function returns (their `lo`): such a closure is bounded by the list, not charged to the function.
+ret_effects:List[Str]
+ret_los:List[Int]
+// How many `with io = ..` blocks (standard input replaced) the walk is inside: they discharge the reading functions of `std.io`, not the writing ones.
+io_input:Int
+// The start (`lo`) of the closures and function values written as the argument of a call that cannot hand them on (`hands_on`): only these are
+// discharged by a `with` fake around them; any other closure may run after the block that wrote it has ended.
+direct:List[Int]
+// Whether the function walked is the library's own (an item of a standard-library module): it may call the primitives the library keeps to itself (`pub(pkg)`, 9.365).
+lib:Bool
+// Which parameters of a function it may keep (`keeps`), by the key of the function; the functions being judged now and the ones a cycle came back to (9.640).
+kept:Map[Str,List[Bool]]
+busy:List[Str]
+hit:List[Str]
+// Whether a function reaches a raw primitive (`reaches_raw`), by key.
+raw_memo:Map[Str,Bool]
+}
+// The functions of `std.io` that read standard input (what `with io = io.input(..)` replaces).
+// By the function the call resolved to, not by its spelling: an item of `std.io` (its origin), whose name in the program is `io.read_line` (a function of the program or of a package
+// that is called `read_line` is not it, 9.626).
+fn input_reader(origin:Opt[Str],name:Str)->Bool{
+match origin{
+some(o)=>{
+if o!="io"{
+return false
+}
+}
+none=>return false
+}
+let local=match name.strip_prefix("io."){
+some(r)=>r
+none=>name
+}
+local=="read_line"or local=="read_all"or local=="read_bytes"or local=="lines"
+}
+fn new_walker(ck:typeck.Ck,inferred:Map[Str,Bool],lib:Bool)->Walker{
+Walker{scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:lib,kept:Map.new(),busy:[],hit:[],raw_memo:Map.new()}
+}
+impl Walker{
+fn err(mut self,code:Str,span:ast.Span,msg:Str){
+self.found.push(diag.error(code,span.lo,span.hi,msg))
+}
+fn perform(mut self,effect:Str,span:ast.Span){
+// A name that is not an effect is an effect variable of a signature (the type of a function value says `!e`): it stays apart from the effects and is never
+// charged to a caller. What the value performs was charged where it was written or taken, and an argument's effects are charged at the call (9.279).
+if not is_effect(effect){
+self.body.vars.push((effect,span))
+return
+}
+// `!noalloc` and `!nopanic` are promises, not effects (`bounds.sq`).
+for e in expand([effect]){
+if not self.handled.contains(e){
+self.body.sites.push((e,span))
+}
+}
+}
+fn def(self,e:ast.Expr)->Opt[resolver.Def]{
+self.uses.get(e.span.lo)
+}
+// The library module the name `e` stands for (`fs` of `use std.fs`, `files` of `use std.fs as files`), or "": what the name resolved to, never how it is spelled
+// (9.626). A local, a parameter, a module of a package or a dependency that has the spelling of a library module is not that module.
+fn std_module(self,e:ast.Expr)->Str{
+match self.def(e){
+some(Import(i))=>{
+return stdlink.use_module(self.cx.items[i])
+}
+_=>{}
+}
+""
+}
+// The effect that `with NAME = value` replaces (9.626): the one of the library module NAME resolves to, `io` for the input of `std.io`, "" for anything else
+// (that is no handler of an effect, and discharges nothing). The replacement is of the module's own `install` (a name that is no local binding resolves to
+// the library's function), and it is made for every call of the program, so every alias of the module goes through it: the whole effect is discharged.
+fn handler_effect(self,name:ast.Ident)->Str{
+let m=self.std_module(ast.expr(ast.ExprKind.Ident(name.name),name.span.lo,name.span.hi))
+if handler_modules().contains(m){m}else{""}
+}
+// A function named as a value: its effects are charged where it is taken. (A function value that is not the argument of a call that keeps nothing may be called after the block of a `with`
+// fake: not discharged.)
+fn value_item(mut self,n:Str,span:ast.Span,i:Int){
+let outer_handled=self.handled
+let outer_input=self.io_input
+if not self.direct.contains(span.lo){
+var kept:List[Str]=[]
+for h in outer_handled{
+if h=="async"{
+kept.push(h)
+}
+}
+if kept.len()<outer_handled.len()or outer_input>0{
+self.body.outside.push(span)
+}
+self.handled=kept
+self.io_input=0
+}
+self.fn_item(n,span,i)
+self.handled=outer_handled
+self.io_input=outer_input
+}
+// A method named as a value (`a.readit`, not called here): when it may run a primitive that the replacement of an effect does not answer, what it performs is charged where it is
+// taken, whatever block the call of the value is in (the function type of the value says only what the method declares; 9.645, F-001 of the third review).
+fn method_value(mut self,e:ast.Expr){
+let t=match self.targets.get(typeck.key(e.span.lo,e.span.hi)){
+some(t)=>t
+none=>return
+}
+if not self.callee_raw(e){
+return
+}
+var sig:Opt[tyctx.FnSig]=none
+match t.origin{
+OImpl(i)=>{
+for m in self.cx.impls[i].methods{
+if sig.is_none()and m.name==t.name{
+sig=some(m)
+}
+}
+let key=member_key(self.cx.impls[i].item,t.name)
+if self.inferred.contains(key){
+self.body.calls.push((key,e.span))
+}
+}
+OTrait(tr)=>{
+match self.cx.traits.get(tr){
+some(d)=>{
+for m in d.methods{
+if sig.is_none()and m.sig.name==t.name{
+sig=some(m.sig)
+}
+}
+}
+none=>{}
+}
+}
+}
+match sig{
+some(s)=>{
+for eff in s.effects{
+if is_effect(eff){
+for x in expand([eff]){
+self.body.sites.push((x,e.span))
+}
+}
+}
+}
+none=>{}
+}
+}
+// Whether `base.name` names a function of an imported module (a call of it is charged by `call`).
+fn module_fn(self,base:ast.Expr,name:ast.Ident)->Bool{
+match base.kind{
+Ident(_)=>{
+match self.def(base){
+some(Import(_))=>{
+match self.uses.get(name.span.lo){
+some(Item(i))=>{
+match self.cx.items[i].kind{
+Fn(_)=>true
+_=>false
+}
+}
+_=>false
+}
+}
+_=>false
+}
+}
+_=>false
+}
+}
+// The effects of a function item (declared, or charged later if inferred).
+fn fn_item(mut self,name:Str,span:ast.Span,item:Int){
+let origin=self.cx.items[item].origin
+let raw=self.raw_item(item)
+let byp=if self.handled.is_empty(){[]}else{self.bypass_item(item)}
+if self.inferred.contains(name){
+// What the blocks around the call replace discharges what the function performs (F-002 of the third review); a raw function is not answered by them.
+let key=self.call_key(name,raw or not byp.is_empty())
+if self.handled.contains("async"){
+self.body.quiet.push((key,span))
+}else{
+self.body.calls.push((key,span))
+}
+}else{
+match self.cx.fns.get(name){
+some(sig)=>{
+for e in sig.effects{
+if not sig.effect_params.contains(e)or is_effect(e){
+if self.io_input>0 and(e=="stdio"or e=="io")and input_reader(origin,name){
+// `with io = io.input(..)`: the reading functions of `std.io` read the replaced input and reach nothing outside the program.
+for x in expand([e]){
+if x!="stdio"and not self.handled.contains(x){
+self.body.sites.push((x,span))
+}
+}
+}else if(raw or byp.contains(e))and is_effect(e){
+// A call of the system that the replacement does not answer (below): its effect is the program's, whatever block it is in.
+for x in expand([e]){
+self.body.sites.push((x,span))
+}
+}else{
+self.perform(e,span)
+}
+}
+}
+}
+none=>{}
+}
+}
+}
+// The key under which a call of the inferred function `name` is recorded: the function and, after a `|`, the effects of the enclosing `with` blocks that the call may leave to them
+// (`eff_of`). A raw function is answered by none of them.
+fn call_key(self,name:Str,raw:Bool)->Str{
+if raw{
+return name
+}
+let mask=self.handled.filter(|h|h!="async")
+if mask.is_empty(){
+return name
+}
+"{name}|{mask.join(",")}"
+}
+// Whether the function `item` reaches the system without the library module that the replacement of its effect (`with fs = ..`) stands in: a primitive the library marks `pub` with
+// an effect of its own (`net.sys_file` reads any file as the compiler does: `fs.read_text` is the call that the memory file system answers), and the calls of the Steam library
+// (`std.steam` is the game's network, not the program's sockets). A block that replaces the effect does not discharge these (9.626).
+fn raw_item(mut self,item:Int)->Bool{
+if self.lib{
+return self.cx.items[item].origin==some("steam")
+}
+if self.raw_prim(item){
+return true
+}
+// a function of the program that reaches one (9.645)
+match self.cx.items[item].kind{
+Fn(f)=>{
+if ast.item_pkg(self.cx.items[item])!="std"{
+return self.reaches_raw("{item}",f,item)
+}
+}
+_=>{}
+}
+false
+}
+// The effects that the library function `item` performs on the system without asking the fake of its effect (9.705, F-004 of the fourth review): `with net = net.fake(..)` answers the
+// functions of `std.net` that look at the replacement, and `tls.system_roots` reads the real store of certificates, `tls.client` the real random bytes and clock, through primitives the
+// replacement never sees. The effects of the handlers (`fs`, `net`, `time`, `rand`, `web`, `io`) a function reaches by a primitive, or by a library function that does, without a
+// look at the replacement of that effect (a call of `sys_fake`, `faked`, `is_fake`, `fake_text` of the module); a function that looks answers for the effect, and what it calls is its own.
+// The function a call or a name stands for, when it is known without the trait expansion of `callee_set`.
+fn callee_one(self,callee:ast.Expr)->List[(Str,ast.FnDecl,Bool,Int)]{
+match self.callee_decl(callee){
+some(t)=>[t]
+none=>[]
+}
+}
+fn bypass_item(mut self,item:Int)->List[Str]{
+match self.cx.items[item].kind{
+Fn(f)=>{
+if ast.item_pkg(self.cx.items[item])=="std"{
+return self.bypass("{item}",f)
+}
+}
+_=>{}
+}
+[]
+}
+fn bypass_target(mut self,t:(Str,ast.FnDecl,Bool,Int))->Bool{
+ast.item_pkg(self.cx.items[t.3])=="std"and not self.bypass(t.0,t.1).is_empty()
+}
+// The effects the library function `key` bypasses (`bypass_item`): the facts of each library function reachable from it are read once from its body (the effects of the primitives it calls, the
+// replacements it looks at, the library functions it calls) and the answer is the least fixed point over that graph, remembered for all of them.
+fn bypass(mut self,key:Str,f:ast.FnDecl)->List[Str]{
+var out:List[Str]=[]
+match self.inferred.get("#b{key}"){
+some(_)=>{
+for e in handler_modules(){
+if self.inferred.get("#b{key}|{e}")==some(true){
+out.push(e)
+}
+}
+return out
+}
+none=>{}
+}
+var keys:List[Str]=[key]
+var decls:List[ast.FnDecl]=[f]
+var index:Map[Str,Int]=Map.new()
+let _a=index.insert(key,0)
+var direct:List[List[Str]]=[]
+var looked:List[List[Str]]=[]
+var edges:List[List[Int]]=[]
+var at=0
+while at<keys.len(){
+var mine:List[Str]=[]
+var seen:List[Str]=[]
+var calls:List[Int]=[]
+var known=false
+match self.inferred.get("#b{keys[at]}"){
+some(_)=>{
+known=true
+for e in handler_modules(){
+if self.inferred.get("#b{keys[at]}|{e}")==some(true){
+mine.push(e)
+}
+}
+}
+none=>{}
+}
+if not known{
+match decls[at].body{
+some(body)=>{
+for x in ast.walk_block(body,[]){
+var targets:List[(Str,ast.FnDecl,Bool,Int)]=[]
+match x.kind{
+Call{callee,..}=>targets=self.callee_one(callee)
+Ident(_)=>targets=self.callee_one(x)
+Field{..}=>targets=self.callee_one(x)
+_=>{}
+}
+for t in targets{
+let it=self.cx.items[t.3]
+let m=match it.origin{
+some(o)=>o
+none=>""
+}
+let n=t.1.name.name.split(".").last().unwrap_or("")
+if handler_modules().contains(m)and(n=="sys_fake"or n=="faked"or n=="is_fake"or n=="fake_text"){
+if not seen.contains(m){
+seen.push(m)
+}
+}else if it.attrs.any(|a|a.name.name=="intrinsic"){
+match self.cx.fns.get(t.1.name.name){
+some(sig)=>{
+for e in sig.effects{
+if handler_modules().contains(e)and not mine.contains(e){
+mine.push(e)
+}
+}
+}
+none=>{}
+}
+}else if ast.item_pkg(it)=="std"{
+let j=match index.get(t.0){
+some(j)=>j
+none=>{
+keys.push(t.0)
+decls.push(t.1)
+let j=keys.len()-1
+let _b=index.insert(t.0,j)
+j
+}
+}
+if not calls.contains(j){
+calls.push(j)
+}
+}
+}
+}
+}
+none=>{}
+}
+}
+direct.push(mine)
+looked.push(seen)
+edges.push(calls)
+at+=1
+}
+var result:List[List[Str]]=[]
+for i in 0..direct.len(){
+result.push(direct[i].filter(|e|not looked[i].contains(e)))
+}
+var changed=true
+while changed{
+changed=false
+for i in 0..keys.len(){
+var now=result[i]
+for j in edges[i]{
+for e in result[j]{
+if not now.contains(e)and not looked[i].contains(e){
+now.push(e)
+changed=true
+}
+}
+}
+result[i]=now
+}
+}
+for i in 0..keys.len(){
+let _c=self.inferred.insert("#b{keys[i]}",true)
+for e in result[i]{
+let _d=self.inferred.insert("#b{keys[i]}|{e}",true)
+}
+}
+result[0]
+}
+fn raw_prim(self,item:Int)->Bool{
+let it=self.cx.items[item]
+if it.origin==some("steam"){
+return true
+}
+if not(it.vis==ast.Vis.Pub)or not it.attrs.any(|a|a.name.name=="intrinsic"){
+return false
+}
+match it.origin{
+some(o)=>not o.contains(".")
+none=>false
+}
+}
+// A call of an `@intrinsic` function declared by the program or a package (the library's own marker for a runtime primitive with no listed effect) performs `!unsafe`, so that a ceiling that lacks it refuses (a dependency's is E0214 too).
+fn own_intrinsic(mut self,e:ast.Expr,span:ast.Span){
+match self.def(e){
+some(Item(i))=>self.intrinsic_item(i,span)
+_=>{}
+}
+}
+// An instruction of ring 0 (`std.x86`, 9.580) is written inside `unsafe { }`, as `asm` is.
+fn x86_gate(mut self,i:Int,span:ast.Span){
+if self.cx.items[i].origin==some("x86")and self.cx.items[i].attrs.any(|a|a.name.name=="intrinsic"){
+match self.cx.items[i].kind{
+Fn(f)=>self.require_unsafe_block(span,"the instruction `x86.{f.name.name.split(".").last().unwrap_or("")}`")
+_=>{}
+}
+}
+}
+fn intrinsic_item(mut self,i:Int,span:ast.Span){
+if self.cx.items[i].attrs.any(|a|a.name.name=="intrinsic"){
+let library=match self.cx.items[i].origin{
+some(o)=>not o.contains(".")
+none=>false
+}
+if not library{
+self.perform("unsafe",span)
+}else if self.cx.items[i].vis==ast.Vis.PubPkg and not self.lib{
+// A primitive the library keeps to itself (`pub(pkg)`, 9.365: a file, the network, a clock, a thread). The library's wrappers carry the effect that
+// names the resource and their fakes (`with net = net.fake(..)`) cover them; named directly from a program, a dependency or a test it is a raw call
+// of the system, `!unsafe`, which a handler of the resource does not discharge and a ceiling or a grant that lacks `unsafe` refuses.
+self.perform("unsafe",span)
+}
+}
+}
+// A function of an `extern "host"` block: the page's, performing `web` (`audio` for a function named `audio_...`: the sound of the page) and needing no `unsafe`.
+fn is_host(self,e:ast.Expr)->Bool{
+match self.def(e){
+some(Item(i))=>{
+match self.cx.items[i].kind{
+Extern(b)=>b.abi=="host"
+_=>false
+}
+}
+_=>false
+}
+}
+fn is_extern(self,e:ast.Expr)->Bool{
+match self.def(e){
+some(Item(i))=>{
+match self.cx.items[i].kind{
+Extern(_)=>true
+_=>false
+}
+}
+_=>false
+}
+}
+// The text of `asm`: a string literal of instructions it knows, over 64-bit scalar operands.
+fn check_asm(mut self,args:List[ast.Arg]){
+if args.is_empty(){
+return
+}
+let a=args[0]
+// The text of a `@naked` function is the naked assembler's, which the checker of that function reads (9.637).
+if self.cx.naked_spans.any(|s|a.expr.span.lo>=s.0 and a.expr.span.hi<=s.1){
+return
+}
+var text=""
+var n=0
+match a.expr.kind{
+StrLit(parts)=>{
+for p in parts{
+match p{
+PartText(s)=>text="{text}{s}"
+PartExpr(x)=>{
+text="{text}\{{n}}"
+n+=1
+let scalar=match self.etypes.get(typeck.key(x.span.lo,x.span.hi)){
+some(t)=>{
+match t{
+TInt(_)=>true
+TBool=>true
+TChar=>true
+TBuiltin(b,_)=>b==types.BuiltinTy.Ptr
+_=>false
+}
+}
+none=>false
+}
+if not scalar{
+self.err("E0457",x.span,"an operand of `asm` is an integer, `Bool`, `Char` or `Ptr`")
+}
+}
+}
+}
+}
+_=>{
+self.err("E0457",a.expr.span,"`asm` takes a string literal")
+return
+}
+}
+match asmtext.parse(text,n){
+ok(_)=>{}
+err(msg)=>self.err("E0457",a.expr.span,msg)
+}
+}
+fn require_unsafe_block(mut self,span:ast.Span,what:Str){
+if self.unsafe_depth==0{
+var d=diag.error("E0441",span.lo,span.hi,"{what} must be inside an `unsafe \{ \}` block")
+d.fix(span.lo,span.lo,"unsafe \{ ")
+d.fix(span.hi,span.hi," \}")
+self.found.push(d)
+}
+}
+// A call through an imported `std` module that has no shipped signatures, named after an
+// effect, performs that effect.
+fn module_effect(mut self,callee:ast.Expr,span:ast.Span){
+var root=callee
+loop{
+match root.kind{
+Field{base,..}=>root=base
+Index{base,..}=>root=base
+_=>break
+}
+}
+match self.def(root){
+some(Import(i))=>{
+match self.cx.items[i].kind{
+Use(u)=>{
+// Shipped library modules declare their effects in their signatures.
+if u.path.is_empty()or u.path[0].name!="std"or(u.path.len()==2 and stdlink.modules_known().contains(u.path[1].name)){
+return
+}
+for seg in u.path{
+if["fs","net","env","proc","time","rand","io"].contains(seg.name){
+self.perform(seg.name,span)
+}else if seg.name=="task"{
+self.perform("async",span)
+}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+fn block(mut self,b:ast.Block){
+for s in b.stmts{
+match s.kind{
+Let{init,..}=>self.expr(init)
+Var{init,..}=>self.expr(init)
+Assign{place,value,..}=>{
+self.expr(place)
+self.expr(value)
+}
+Defer(e)=>self.expr(e)
+ExprStmt(e)=>self.expr(e)
+Assert{cond,msg}=>{
+self.expr(cond)
+match msg{
+some(m)=>self.expr(m)
+none=>{}
+}
+self.perform("panic",s.span)
+}
+}
+}
+}
+fn exprs(mut self,es:List[ast.Expr]){
+for x in es{
+self.expr(x)
+}
+}
+fn expr(mut self,e:ast.Expr){
+match e.kind{
+Call{callee,args}=>{
+self.call(e,callee,args)
+// The callee itself is not a value reference; only walk its sub-expressions (a function of a module is named, not taken: `call` charged it).
+match callee.kind{
+Ident(_)=>{}
+Field{base,name}=>{
+if not self.module_fn(base,name){
+self.expr(callee)
+}
+}
+Index{base,args:iargs}=>{
+match base.kind{
+Ident(_)=>self.exprs(iargs)
+Field{base:mb,name:mn}=>{
+if self.module_fn(mb,mn){
+self.exprs(iargs)
+}else{
+self.expr(callee)
+}
+}
+_=>self.expr(callee)
+}
+}
+_=>self.expr(callee)
+}
+// A closure written as the argument of a function that takes a closure declared `!async` and does not wait
+// itself (`task.start`): the closure's waits are the scheduler's, not the caller's.
+let sig=self.callee_sig(callee)
+if not self.handled.is_empty()or self.io_input>0{
+if not self.hands_on(e,callee,args){
+// (and the function must not keep it either: what its body does with the parameter, `keeps_arg`, 9.640)
+var at_arg=0
+for a in args{
+if not self.keeps_arg(callee,at_arg,args.len()){
+self.direct.push(a.expr.span.lo)
+}
+at_arg+=1
+}
+}
+}
+var at=0
+for a in args{
+var scheduler=false
+match sig{
+some(sg)=>{
+if at<sg.params.len()and not sg.effects.contains("async"){
+match sg.params[at].ty{
+TFn(_,_,effs)=>scheduler=effs.contains("async")
+_=>{}
+}
+}
+}
+none=>{}
+}
+let closure=match a.expr.kind{
+Closure{..}=>true
+_=>false
+}
+if scheduler and closure{
+self.handled.push("async")
+self.expr(a.expr)
+let _p=self.handled.pop()
+}else{
+self.expr(a.expr)
+}
+at+=1
+}
+}
+Ident(n)=>{
+// A function used as a value: charge its effects where it is taken.
+match self.def(e){
+some(Item(i))=>{
+match self.cx.items[i].kind{
+Fn(_)=>self.value_item(n,e.span,i)
+_=>{}
+}
+}
+_=>{}
+}
+}
+Unsafe(b)=>{
+self.perform("unsafe",e.span)
+self.unsafe_depth+=1
+self.block(b)
+self.unsafe_depth-=1
+}
+With{name,value,body}=>{
+self.expr(value)
+let before=self.handled.len()
+// `with io = ..` replaces standard input only: the readers of `std.io` are discharged (`fn_item`), what writes (`print`) and the other effects of the `io` group stay.
+// What is replaced is told by the module the name resolves to (9.626), not by its spelling.
+var handler=self.handler_effect(name)
+// The block the parser wrote (`with_rest`): `var w = name.install(value)`, `defer w.exit()`, the body. The value is evaluated, and `install` called, before the replacement is
+// in place: what they perform is the program's own, not the fake's (9.626). A block of another shape is walked with nothing discharged.
+var shaped=false
+if body.stmts.len()==3{
+match body.stmts[0].kind{
+Var{init,..}=>{
+self.expr(init)
+shaped=true
+}
+_=>{}
+}
+}
+if not shaped{
+handler=""
+}
+if handler=="io"{
+self.io_input+=1
+}else if not handler.is_empty(){
+for h in expand([handler]){
+self.handled.push(h)
+}
+}
+if shaped{
+self.block(ast.block([body.stmts[1],body.stmts[2]],body.span.lo,body.span.hi))
+}else{
+self.block(body)
+}
+if handler=="io"{
+self.io_input-=1
+}
+while self.handled.len()>before{
+let _p=self.handled.pop()
+}
+}
+StrLit(parts)=>{
+for p in parts{
+match p{
+PartExpr(x)=>self.expr(x)
+PartText(_)=>{}
+}
+}
+}
+TupleLit(es)=>self.exprs(es)
+ListLit(es)=>self.exprs(es)
+StructLit{fields,..}=>{
+for f in fields{
+match f.value{
+some(v)=>self.expr(v)
+none=>{}
+}
+}
+}
+Comptime(inner)=>{
+// A loop over fields or variants runs in the program.
+if ast.reflect_loop(inner).is_some(){
+self.expr(inner)
+return
+}
+// Compile-time code must be pure, so builds stay reproducible.
+let before=self.body.sites.len()
+let before_calls=self.body.calls.len()
+self.expr(inner)
+while self.body.calls.len()>before_calls{
+match self.body.calls.pop(){
+some(c)=>self.body.pure_calls.push(c)
+none=>{}
+}
+}
+var fresh:List[(Str,ast.Span)]=[]
+while self.body.sites.len()>before{
+match self.body.sites.pop(){
+some(s)=>fresh.insert(0,s)
+none=>{}
+}
+}
+for s in fresh{
+if s.0!="panic"{
+var d=diag.error("E0443",s.1.lo,s.1.hi,"`comptime` code must be pure, but it performs `!{s.0}`")
+d.note("move the effect out of the `comptime` expression")
+self.found.push(d)
+break
+}
+}
+}
+Unary{expr,..}=>self.expr(expr)
+Try(x)=>self.expr(x)
+Field{base,name}=>{
+self.expr(base)
+self.method_value(e)
+// `module.function` taken as a value: what the function performs is charged where it is taken, as for a function of the program. A primitive of the runtime (`@intrinsic`) has no
+// body to call through a value (the run traps with an internal error): it is refused (F-003 of the third review), and still charged, so that the report is whole.
+match base.kind{
+Ident(_)=>{
+match self.def(base){
+some(Import(_))=>{
+match self.uses.get(name.span.lo){
+some(Item(i))=>{
+match self.cx.items[i].kind{
+Fn(f)=>{
+self.value_item(f.name.name,e.span,i)
+if self.cx.items[i].attrs.any(|a|a.name.name=="intrinsic"){
+var d=diag.error("E0536",e.span.lo,e.span.hi,"`{f.name.name}` is a primitive of the runtime: it can be called, not taken as a value")
+d.note("wrap it: `|x| {f.name.name}(x)`")
+self.found.push(d)
+}
+}
+_=>{}
+}
+self.intrinsic_item(i,e.span)
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+TupleField{base,..}=>self.expr(base)
+Binary{lhs,rhs,..}=>{
+self.expr(lhs)
+self.expr(rhs)
+}
+Range{lo,hi,..}=>{
+match lo{
+some(x)=>self.expr(x)
+none=>{}
+}
+match hi{
+some(x)=>self.expr(x)
+none=>{}
+}
+}
+Index{base,args}=>{
+self.expr(base)
+self.exprs(args)
+}
+If{cond,then,else_}=>{
+self.expr(cond)
+self.block(then)
+match else_{
+some(x)=>self.expr(x)
+none=>{}
+}
+}
+Match{scrutinee,arms}=>{
+self.expr(scrutinee)
+for a in arms{
+match a.guard{
+some(g)=>self.expr(g)
+none=>{}
+}
+self.expr(a.body)
+}
+}
+For{iter,body,..}=>{
+self.expr(iter)
+self.block(body)
+}
+While{cond,body}=>{
+self.expr(cond)
+self.block(body)
+}
+Loop(b)=>self.block(b)
+BlockExpr(b)=>self.block(b)
+Closure{body,..}=>{
+// A closure that is not the argument of a call that keeps nothing may run after the `with` block that wrote it has ended (assigned, returned, in a
+// struct or a list): the fake does not cover it, so what it performs is charged to the function.
+let outer_handled=self.handled
+let outer_input=self.io_input
+if not self.direct.contains(e.span.lo){
+var kept:List[Str]=[]
+for h in outer_handled{
+if h=="async"{
+kept.push(h)
+}
+}
+if kept.len()<outer_handled.len()or outer_input>0{
+self.body.outside.push(e.span)
+}
+self.handled=kept
+self.io_input=0
+}
+if self.ret_los.contains(e.span.lo)and not self.ret_effects.is_empty(){
+// A closure that the function returns: what it performs is the effect of its type (`-> (|A| -> R !io)`), not of the function that makes it.
+let allowed=self.ret_effects
+self.limit_closure(e,allowed)
+}else{
+// A `return` inside a closure leaves the closure, not the function.
+let saved=self.ret_effects
+self.ret_effects=[]
+self.expr(body)
+self.ret_effects=saved
+}
+self.handled=outer_handled
+self.io_input=outer_input
+}
+Return(v)=>{
+match v{
+some(x)=>{
+match x.kind{
+Closure{..}=>self.ret_los.push(x.span.lo)
+_=>{}
+}
+self.expr(x)
+}
+none=>{}
+}
+}
+Break(v)=>{
+match v{
+some(x)=>self.expr(x)
+none=>{}
+}
+}
+_=>{}
+}
+}
+// The signature of the function a call names: `name(...)` or `module.name(...)`.
+// Whether a value of type `t` may hold a function value (a closure): a function type, a `dyn`, an unresolved type, or a struct or enum with such a
+// field. A type parameter does not (a closure written in this body is never of a parameter's type).
+fn holds_fn(self,t:types.Ty,depth:Int)->Bool{
+if depth>4{
+return true
+}
+match t{
+TInt(_)=>false
+TFloat(_)=>false
+TBool=>false
+TChar=>false
+TStr=>false
+TBytes=>false
+TUnit=>false
+TNever=>false
+TConst(_)=>false
+TParam(_)=>false
+TTuple(xs)=>{
+for x in xs{
+if self.holds_fn(x,depth+1){
+return true
+}
+}
+false
+}
+TBuiltin(_,xs)=>{
+for x in xs{
+if self.holds_fn(x,depth+1){
+return true
+}
+}
+false
+}
+TAdt(i,xs)=>{
+for x in xs{
+if self.holds_fn(x,depth+1){
+return true
+}
+}
+match self.cx.adts[i].kind{
+StructKind(fields)=>{
+for f in fields{
+if self.holds_fn(f.ty,depth+1){
+return true
+}
+}
+}
+EnumKind(variants)=>{
+for v in variants{
+for f in v.fields{
+if self.holds_fn(f.ty,depth+1){
+return true
+}
+}
+}
+}
+}
+false
+}
+_=>true
+}
+}
+// Whether the call `e` may keep a closure given to it beyond the call: its result, its receiver or another argument holds a function (`list.push(||..)`,
+// `id(||..)`, `keep(mut holder, ||..)`). Where the types are not known the answer is yes.
+fn hands_on(self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg])->Bool{
+// A call that may run the closure on another task or thread (`spawn`, `start`, `par_map`: they wait, `!async`) runs it outside the fake, which
+// belongs to the thread that made it; `task.scope` runs its body here, and what it spawns is judged at the `spawn`.
+// (`task.scope` is the library's function of that name, as the call resolves it: a method of a program that is called `scope` is not it, 9.626)
+let scope=match callee.kind{
+Field{base,name}=>name.name=="scope"and self.std_module(base)=="task"
+_=>false
+}
+if not scope{
+match self.etypes.get(typeck.key(callee.span.lo,callee.span.hi)){
+some(TFn(ps,_,effs))=>{
+if effs.contains("async"){
+return true
+}
+// (`task.start` does not wait itself, but its closure may: the parameter is `||->T !async`)
+for q in ps{
+match q{
+TFn(_,_,inner)=>{
+if inner.contains("async"){
+return true
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){
+some(t)=>{
+if self.holds_fn(t,0){
+return true
+}
+}
+none=>return true
+}
+match callee.kind{
+Field{base,..}=>{
+let module=match self.def(base){
+some(Import(_))=>true
+_=>false
+}
+if not module{
+match self.etypes.get(typeck.key(base.span.lo,base.span.hi)){
+some(t)=>{
+if self.holds_fn(t,0){
+return true
+}
+}
+none=>return true
+}
+}
+}
+_=>{}
+}
+for a in args{
+let fnarg=match a.expr.kind{
+Closure{..}=>true
+_=>false
+}
+if not fnarg{
+match self.etypes.get(typeck.key(a.expr.span.lo,a.expr.span.hi)){
+some(TFn(_,_,_))=>{}
+some(t)=>{
+if self.holds_fn(t,0){
+return true
+}
+}
+none=>return true
+}
+}
+}
+false
+}
+// Whether the function a call names may keep its argument number `at` (of `n`) beyond the call: store it, return it, put it in a closure that is kept, or hand it to a function
+// that does (9.640, F-012). A closure written as that argument is not covered by the `with` fake around the call then, however pure the type of the parameter says it is
+// (`fn later(f: ||->Int){ task.spawn_thread(|| f()) }` runs `f` on a thread after the block ended). The answer is "keeps" wherever the function is not known: a closure
+// variable, a `dyn` or a generic receiver (a trait method), an `extern`, an `@intrinsic`, a function without a body.
+// The function a call names, with its key, whether it is a method and its item (the impl's for a method): a free function, a function of an imported module, a method that resolved to an impl.
+fn callee_decl(self,callee:ast.Expr)->Opt[(Str,ast.FnDecl,Bool,Int)]{
+var target:Opt[(Str,ast.FnDecl,Bool,Int)]=none
+match callee.kind{
+Ident(_)=>{
+match self.def(callee){
+some(Item(ix))=>{
+match self.cx.items[ix].kind{
+Fn(f)=>target=some(("{ix}",f,false,ix))
+_=>{}
+}
+}
+_=>{}
+}
+}
+Field{base,name}=>{
+match self.def(base){
+some(Import(_))=>{
+match self.uses.get(name.span.lo){
+some(Item(ix))=>{
+match self.cx.items[ix].kind{
+Fn(f)=>target=some(("{ix}",f,false,ix))
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{
+match self.targets.get(typeck.key(callee.span.lo,callee.span.hi)){
+some(t)=>{
+match t.origin{
+OImpl(i)=>{
+let it=self.cx.impls[i].item
+match self.cx.items[it].kind{
+Impl(im)=>{
+for m in im.items{
+match m.kind{
+Fn(f)=>{
+if f.name.name==t.name{
+target=some((member_key(it,t.name),f,true,it))
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+}
+}
+_=>{}
+}
+target
+}
+// Whether a function of the program or of a package reaches a primitive of the system that the replacement of an effect does not answer (`net.sys_file`), through its own body or through
+// the functions it calls (9.645, F-002 of the second review): `pub fn readit(p:Str)->Str !fs { net.sys_file(p).1 }` is `!fs` in its signature and reads the real disk inside `with fs = fs.memory()`.
+// The library's own functions are not entered (the handler answers them: `fs.read_text`); a function whose body is not known (a trait method, a closure variable) is not raw here, as its
+// effects are what its type says. A call back to a function being judged adds nothing.
+fn reaches_raw(mut self,key:Str,f:ast.FnDecl,item:Int)->Bool{
+if item>=0 and ast.item_pkg(self.cx.items[item])=="std"{
+return false
+}
+match self.raw_memo.get(key){
+some(v)=>return v
+none=>{}
+}
+// A search over the calls from this function with one list of the functions seen: when it finds no primitive, none of what it saw reaches one (remembered for all of them); when it does,
+// the function it started from does.
+var seen:List[Str]=[key]
+var stack:List[(Str,ast.FnDecl)]=[(key,f)]
+var found=false
+while not found{
+let cur=match stack.pop(){
+some(c)=>c
+none=>break
+}
+let body=match cur.1.body{
+some(b)=>b
+none=>continue
+}
+for x in ast.walk_block(body,[]){
+// What a call runs, and what a function or method named as a value may run (a value is called where the call does not name it).
+var targets:List[(Str,ast.FnDecl,Bool,Int)]=[]
+match x.kind{
+Call{callee,..}=>targets=self.callee_set(callee)
+Ident(_)=>targets=self.callee_set(x)
+Field{..}=>targets=self.callee_set(x)
+_=>{}
+}
+for t in targets{
+if not t.2 and self.raw_prim(t.3){
+found=true
+}else if self.bypass_target(t){
+found=true
+}else if ast.item_pkg(self.cx.items[t.3])!="std"and not seen.contains(t.0){
+match self.raw_memo.get(t.0){
+some(true)=>found=true
+some(false)=>{}
+none=>{
+seen.push(t.0)
+stack.push((t.0,t.1))
+}
+}
+}
+}
+}
+}
+if found{
+let _q=self.raw_memo.insert(key,true)
+}else{
+for k in seen{
+let _q=self.raw_memo.insert(k,false)
+}
+}
+found
+}
+// Whether the function a call names is a primitive that the replacement does not answer, or reaches one.
+fn callee_raw(mut self,callee:ast.Expr)->Bool{
+for t in self.callee_set(callee){
+if not t.2 and self.raw_prim(t.3){
+return true
+}
+if self.bypass_target(t){
+return true
+}
+if self.reaches_raw(t.0,t.1,t.3){
+return true
+}
+}
+false
+}
+// Every function a call may run: the one it names, or, for a method called through a trait (a `dyn` value, a generic parameter with a bound), the method of every impl of the trait in
+// the program and its packages, and the default body of the trait. The program is whole (nothing is loaded later), so the set is known: the call is raw when any of them is (F-001 of the
+// third review: a `dyn` whose impl reads the real disk was answered by `with fs = fs.memory()`).
+fn callee_set(self,callee:ast.Expr)->List[(Str,ast.FnDecl,Bool,Int)]{
+var out:List[(Str,ast.FnDecl,Bool,Int)]=[]
+match self.callee_decl(callee){
+some(t)=>out.push(t)
+none=>{}
+}
+match self.targets.get(typeck.key(callee.span.lo,callee.span.hi)){
+some(t)=>{
+match t.origin{
+OTrait(tr)=>{
+for x in self.trait_targets(tr,t.name){
+out.push(x)
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+out
+}
+// The method `name` of every impl of the trait `tr`, and the default body the trait gives it.
+fn trait_targets(self,tr:Str,name:Str)->List[(Str,ast.FnDecl,Bool,Int)]{
+var out:List[(Str,ast.FnDecl,Bool,Int)]=[]
+for i in 0..self.cx.impls.len(){
+if self.cx.impls[i].trait_!=some(tr){
+continue
+}
+let it=self.cx.impls[i].item
+match self.cx.items[it].kind{
+Impl(im)=>{
+for m in im.items{
+match m.kind{
+Fn(f)=>{
+if f.name.name==name{
+out.push((member_key(it,name),f,true,it))
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+match self.cx.traits.get(tr){
+some(d)=>{
+match d.item{
+some(ti)=>{
+match self.cx.items[ti].kind{
+Trait(td)=>{
+for m in td.items{
+match m.kind{
+Fn(f)=>{
+if f.name.name==name and f.body.is_some(){
+out.push((member_key(ti,name),f,true,ti))
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+out
+}
+fn keeps_arg(mut self,callee:ast.Expr,at:Int,n:Int)->Bool{
+let target=self.callee_decl(callee)
+match target{
+some(t)=>{
+let f=t.1
+let has_self=not f.params.is_empty()and f.params[0].name.name=="self"
+if has_self!=t.2{
+return true
+}
+let ks=self.keeps(t.0,f)
+if ks.len()!=n or at>=n{
+return true
+}
+ks[at]
+}
+none=>true
+}
+}
+// For each parameter of `f` (the receiver left out): whether the body may keep it past the call. A parameter is not kept when each place that names it calls it (`f()`) or
+// hands it to a call that does not keep it (`keeps_arg`, not `hands_on`), and no closure that names it is itself kept (a closure that is not an argument of such a call).
+// Judged once per function and remembered; a call back to a function being judged keeps nothing by itself (the least answer: what else the function does with the parameter decides), and a function without a body keeps everything.
+fn keeps(mut self,key:Str,f:ast.FnDecl)->List[Bool]{
+match self.kept.get(key){
+some(v)=>return v
+none=>{}
+}
+var names:List[Str]=[]
+for p in f.params{
+if p.name.name!="self"{
+names.push(p.name.name)
+}
+}
+var all:List[Bool]=[]
+var none_kept:List[Bool]=[]
+for _p in names{
+all.push(true)
+none_kept.push(false)
+}
+if self.busy.contains(key){
+// A call that comes back to a function being judged: it keeps nothing by itself (what else the function does with the parameter is judged in its own body); the answer of
+// whatever depends on it is not remembered until the function is done.
+if not self.hit.contains(key){
+self.hit.push(key)
+}
+return none_kept
+}
+let body=match f.body{
+some(b)=>b
+none=>return all
+}
+self.busy.push(key)
+let exprs=ast.walk_block(body,[])
+var occ:List[(Str,ast.Expr)]=[]
+var callee_los:List[Int]=[]
+var closures:List[ast.Expr]=[]
+for x in exprs{
+match x.kind{
+Ident(nm)=>{
+if names.contains(nm){
+occ.push((nm,x))
+}
+}
+Closure{..}=>closures.push(x)
+Call{callee,..}=>{
+match callee.kind{
+Ident(_)=>callee_los.push(callee.span.lo)
+_=>{}
+}
+}
+_=>{}
+}
+}
+// The arguments (by `lo`) of calls that neither keep nor hand on what they are given: only those can hold a parameter, or a closure that names one, without keeping it.
+var ok:List[Int]=[]
+if not occ.is_empty(){
+for x in exprs{
+match x.kind{
+Call{callee,args}=>{
+var j=0
+var judged=false
+var hands=false
+for a in args{
+let relevant=match a.expr.kind{
+Ident(nm)=>names.contains(nm)
+Closure{..}=>occ.any(|o|o.1.span.lo>=a.expr.span.lo and o.1.span.hi<=a.expr.span.hi)
+_=>false
+}
+if relevant{
+if not judged{
+hands=self.hands_on(x,callee,args)
+judged=true
+}
+if not hands and not self.keeps_arg(callee,j,args.len()){
+ok.push(a.expr.span.lo)
+}
+}
+j+=1
+}
+}
+_=>{}
+}
+}
+}
+var out:List[Bool]=[]
+for nm in names{
+var keeps=false
+for oc in occ{
+if oc.0!=nm{
+continue
+}
+let o=oc.1
+if not callee_los.contains(o.span.lo)and not ok.contains(o.span.lo){
+keeps=true
+}
+for c in closures{
+if c.span.lo<=o.span.lo and o.span.hi<=c.span.hi and not ok.contains(c.span.lo){
+keeps=true
+}
+}
+}
+out.push(keeps)
+}
+let _p=self.busy.pop()
+self.hit=self.hit.filter(|k|k!=key)
+if self.hit.is_empty(){
+let _q=self.kept.insert(key,out)
+}
+out
+}
+fn callee_sig(self,callee:ast.Expr)->Opt[tyctx.FnSig]{
+match callee.kind{
+Ident(n)=>{
+match self.def(callee){
+some(Item(_))=>return self.cx.fns.get(n)
+_=>return none
+}
+}
+Field{base,name}=>{
+match base.kind{
+Ident(_)=>{
+match self.def(base){
+some(Import(_))=>{
+match self.uses.get(name.span.lo){
+some(Item(i))=>{
+match self.cx.items[i].kind{
+Fn(f)=>return self.cx.fns.get(f.name.name)
+_=>return none
+}
+}
+_=>return none
+}
+}
+_=>return none
+}
+}
+_=>return none
+}
+}
+_=>return none
+}
+}
+fn call(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg]){
+// A closure that changes a variable for the tasks of a scope holds it while it runs: another task would find it taken.
+for a in args{
+match a.expr.kind{
+Closure{body,..}=>{
+if self.scoped.contains(body.span.lo){
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:self.lib,kept:Map.new(),busy:[],hit:[],raw_memo:Map.new()}
+w.expr(a.expr)
+for site in w.body.sites{
+if site.0=="async"or site.0=="net"{
+self.body.held_sites.push(site)
+}
+}
+for c in w.body.calls{
+self.body.held_calls.push(c)
+}
+for c in w.body.quiet{
+self.body.held_calls.push(c)
+}
+}
+}
+_=>{}
+}
+}
+var named:Opt[(Str,ast.Expr)]=none
+match callee.kind{
+Ident(n)=>named=some((n,callee))
+Index{base,..}=>{
+match base.kind{
+Ident(n)=>named=some((n,base))
+_=>{}
+}
+}
+_=>{}
+}
+match named{
+some(pair)=>{
+let name=pair.0
+let id=pair.1
+match self.def(id){
+some(Item(ix))=>{
+if self.is_host(id){
+self.perform(if name.starts_with("audio_"){"audio"}else{"web"},e.span)
+}else if self.is_extern(id){
+self.require_unsafe_block(e.span,"the foreign call `{name}`")
+self.perform("ffi",e.span)
+self.perform("unsafe",e.span)
+}else{
+self.fn_item(name,e.span,ix)
+self.own_intrinsic(id,e.span)
+match self.cx.fns.get(name){
+some(sig)=>self.pass_on(sig,args)
+none=>{}
+}
+}
+return
+}
+some(Builtin)=>{
+if name=="panic"or name=="todo"or name=="unreachable"{
+self.perform("panic",e.span)
+}else if name=="asm"{
+self.require_unsafe_block(e.span,"`asm`")
+self.perform("unsafe",e.span)
+self.check_asm(args)
+}
+return
+}
+_=>{}
+}
+}
+none=>{}
+}
+// Function of an imported standard-library module (`json.read_at[T](..)` too: the explicit type arguments are not the call).
+let fcallee=match callee.kind{
+Index{base,..}=>base
+_=>callee
+}
+match fcallee.kind{
+Field{base,name}=>{
+match base.kind{
+Ident(_)=>{
+match self.def(base){
+some(Import(_))=>{
+match self.uses.get(name.span.lo){
+some(Item(i))=>{
+match self.cx.items[i].kind{
+Fn(f)=>{
+self.fn_item(f.name.name,e.span,i)
+self.intrinsic_item(i,e.span)
+self.x86_gate(i,e.span)
+match self.cx.fns.get(f.name.name){
+some(sig)=>self.pass_on(sig,args)
+none=>{}
+}
+return
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+// Methods and function values: the effects of the callee's type.
+let method_raw=self.callee_raw(callee)
+match self.etypes.get(typeck.key(callee.span.lo,callee.span.hi)){
+some(TFn(_,_,effects))=>{
+for eff in effects{
+if method_raw and is_effect(eff){
+// a method that reaches a primitive the replacement does not answer: not discharged (9.645)
+for x in expand([eff]){
+self.body.sites.push((x,e.span))
+}
+}else{
+self.perform(eff,e.span)
+}
+}
+}
+_=>{}
+}
+match self.targets.get(typeck.key(callee.span.lo,callee.span.hi)){
+some(t)=>{
+var sig:Opt[tyctx.FnSig]=none
+match t.origin{
+OImpl(i)=>{
+for m in self.cx.impls[i].methods{
+if sig.is_none()and m.name==t.name{
+sig=some(m)
+}
+}
+// A private method of the program: its effects are inferred and charged to the caller.
+let key=member_key(self.cx.impls[i].item,t.name)
+if self.inferred.contains(key){
+let ckey=self.call_key(key,method_raw)
+if self.handled.contains("async"){
+self.body.quiet.push((ckey,e.span))
+}else{
+self.body.calls.push((ckey,e.span))
+}
+}
+// The closure of `Shared.read`/`update` runs under the value's lock: it must not wait.
+let locked=match self.cx.impls[i].target{
+TBuiltin(b,_)=>b==types.BuiltinTy.Shared and(t.name=="read"or t.name=="update"or t.name=="lock"or t.name=="update_owned")
+_=>false
+}
+let submits=match self.cx.impls[i].target{
+TAdt(id,_)=>self.cx.adts[id].name=="task.JobPool"and t.name=="submit"
+_=>false
+}
+if submits and not args.is_empty(){
+self.no_wait(args[0].expr,"JobPool.submit")
+}
+if locked{
+for a in args{
+match a.expr.kind{
+Closure{..}=>{
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:self.lib,kept:Map.new(),busy:[],hit:[],raw_memo:Map.new()}
+w.expr(a.expr)
+for site in w.body.sites{
+if site.0=="async"{
+var d=diag.error("E0465",site.1.lo,site.1.hi,"this waits while the lock of a `Shared` value is held")
+d.note("the closure of `read`, `update` and `lock` runs under the lock: take what it needs out, wait, then lock again")
+self.found.push(d)
+break
+}
+}
+}
+_=>{}
+}
+}
+}
+}
+OTrait(tr)=>{
+// `exit` of a value known only as a `Scope` (a generic parameter, a `dyn`): which impl runs is not known here, so what it performs would not be seen.
+if tr=="Scope"and t.name=="exit"{
+self.err("E0524",e.span,"`exit` is called through the trait `Scope` here (a generic parameter or a `dyn` value), so what the impl's `exit` performs would not be seen: use a value of a type the program names")
+}
+match self.cx.traits.get(tr){
+some(d)=>{
+for m in d.methods{
+if sig.is_none()and m.sig.name==t.name{
+sig=some(m.sig)
+}
+}
+}
+none=>{}
+}
+}
+}
+match sig{
+some(s)=>self.pass_on(s,args)
+none=>{}
+}
+}
+none=>{}
+}
+self.module_effect(callee,e.span)
+}
+// A closure written as the argument of a parameter whose function type lists its effects (`||->()!web`, no effect variable among them)
+// may perform those and `!panic`, no more (E0488): the callee, and the page that calls a handler, rely on the list. A call of a private
+// function is judged when its effects are known. A function type with no list takes any closure; the closure's effects are charged to
+// the function that writes it either way.
+fn limit_closure(mut self,f:ast.Expr,allowed:List[Str]){
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:self.unsafe_depth,handled:self.handled,found:[],ret_effects:[],ret_los:[],io_input:self.io_input,direct:self.direct,lib:self.lib,kept:Map.new(),busy:[],hit:[],raw_memo:Map.new()}
+w.expr(f)
+var shown:List[Str]=[]
+for site in w.body.sites{
+if site.0!="panic"and known_effects().contains(site.0)and not allowed.contains(site.0)and not shown.contains(site.0){
+shown.push(site.0)
+self.found.push(over_limit(site.1,"this performs `!{site.0}`",allowed))
+}
+}
+for c in w.body.calls{
+self.body.bounded.push((allowed,c.0,c.1))
+}
+for c in w.body.quiet{
+self.body.bounded.push((allowed+["async"],c.0,c.1))
+}
+}
+// The closure of `task.spawn_thread` runs on a thread of its own, where no scheduler waits for it: it must not wait (`!async`).
+fn no_wait(mut self,f:ast.Expr,what:Str){
+let note="the closure runs on a thread of the operating system and cannot wait for other tasks: wait outside it, or hand its result over with `poll` and `join`"
+match f.kind{
+Closure{..}=>{
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:self.unsafe_depth,handled:self.handled,found:[],ret_effects:[],ret_los:[],io_input:self.io_input,direct:self.direct,lib:self.lib,kept:Map.new(),busy:[],hit:[],raw_memo:Map.new()}
+w.expr(f)
+for site in w.body.sites{
+if site.0=="async"{
+var d=diag.error("E0488",site.1.lo,site.1.hi,"this waits (`!async`), but the closure of `{what}` runs on a thread of its own")
+d.note(note)
+self.found.push(d)
+break
+}
+}
+var allowed:List[Str]=[]
+for x in known_effects(){
+if x!="async"{
+allowed.push(x)
+}
+}
+for c in w.body.calls{
+self.body.bounded.push((allowed,c.0,c.1))
+}
+}
+_=>{
+match self.etypes.get(typeck.key(f.span.lo,f.span.hi)){
+some(TFn(_,_,effects))=>{
+if effects.contains("async"){
+var d=diag.error("E0488",f.span.lo,f.span.hi,"this function waits (`!async`), but `{what}` runs it on a thread of its own")
+d.note(note)
+self.found.push(d)
+}else if effects.any(|x|not known_effects().contains(x)and x!="noalloc"and x!="nopanic"){
+// A function whose effects are a parameter (`f:||->T!e` of a wrapper): which effects it has is not known here, and one of them may be a wait.
+var d=diag.error("E0488",f.span.lo,f.span.hi,"the effects of this function are not known here (an effect parameter), and one of them may be a wait (`!async`), which `{what}` cannot run on a thread of its own")
+d.note("pass a closure or a function whose effects are written out (`||->T !io`), not one that the caller of this function chooses")
+self.found.push(d)
+}
+}
+_=>{}
+}
+}
+}
+}
+// A function value passed on to a callee that calls it (a parameter whose function type names an effect
+// parameter the callee performs): the call performs the effects of the value's type there. Closures written
+// at the call are charged where they are written.
+fn pass_on(mut self,sig:tyctx.FnSig,args:List[ast.Arg]){
+if sig.name=="task.spawn_thread"and not args.is_empty(){
+self.no_wait(args[0].expr,"task.spawn_thread")
+}
+let n=if sig.params.len()<args.len(){sig.params.len()}else{args.len()}
+for i in 0..n{
+let a=args[i]
+let named=match sig.params[i].ty{
+TFn(_,_,effects)=>effects.any(|x|sig.effect_params.contains(x)and sig.effects.contains(x))
+_=>false
+}
+let closure=match a.expr.kind{
+Closure{..}=>true
+_=>false
+}
+if closure{
+match sig.params[i].ty{
+TFn(_,_,listed)=>{
+// (`!noalloc` and `!nopanic` are not effects: a type that lists only those takes any closure.)
+if not expand(listed).is_empty()and not listed.any(|x|sig.effect_params.contains(x)){
+self.limit_closure(a.expr,expand(listed))
+}
+}
+_=>{}
+}
+}
+if named and not closure{
+match self.etypes.get(typeck.key(a.expr.span.lo,a.expr.span.hi)){
+some(TFn(_,_,effects))=>{
+// A parameter declared `!async` of a function that does not wait itself (`task.start`) takes
+// the closure's waits.
+let scheduler=match sig.params[i].ty{
+TFn(_,_,declared)=>declared.contains("async")and not sig.effects.contains("async")
+_=>false
+}
+for eff in effects{
+if not(scheduler and eff=="async"){
+self.perform(eff,a.expr.span)
+}
+}
+}
+_=>{}
+}
+}
+}
+}
+}
+// One function body to check.
+struct FnInfo{
+decl:ast.FnDecl
+public:Bool
+is_member:Bool
+body:Body
+// Effects the function stands for by `@performs`, at its name.
+performs:List[(Str,ast.Span)]
+// Its key in the inferred effects, or "" for a function whose list is checked as written.
+key:Str
+// Whether it is an item of the program's own root file (`item.origin` none): where `main` and `entry_main` of a run are.
+root:Bool
+// The effect variables it declares: its own generic parameters and those of the impl or trait it stands in.
+vars:List[Str]
+}
+fn over_limit(span:ast.Span,what:Str,allowed:List[Str])->diag.Diag{
+let shown=allowed.map(|e|"`!{e}`").join(" ")
+var d=diag.error("E0488",span.lo,span.hi,"{what}, but the closure is passed where the function type allows only {shown}")
+d.note("add the effect to the function type that takes the closure (`||->() !web !audio`), or call it outside the closure")
+d
+}
+// The names of the effect variables (lowercase generic parameters) a function declares, with those of the impl or trait around it.
+fn own_vars(item:ast.Item,decl:ast.FnDecl)->List[Str]{
+var out=ast.effect_vars(decl.generics)
+match item.kind{
+Impl(im)=>out=out+ast.effect_vars(im.generics)
+Trait(t)=>out=out+ast.effect_vars(t.generics)
+_=>{}
+}
+out
+}
+// Whether `x` is an effect (or one of the bounds a list may carry), not the name of an effect variable.
+fn is_effect(x:Str)->Bool{
+known_effects().contains(x)or x=="noalloc"or x=="nopanic"
+}
+// The library modules that have an `install` for `with NAME = value` (the table of `compiler/tests/with_handlers.rs` fails for a module that has one and is not listed
+// here or among its exceptions); the effect of each is its own name.
+fn handler_modules()->List[Str]{
+builtins.handler_modules()
+}
+fn known_effects()->List[Str]{
+["fs","net","env","env:args","proc","time","rand","stdio","io","alloc","async","panic","unsafe","ffi","ui","web","audio","gpu","ring0"]
+}
+// The effect a library module of the system's own backends stands for, or "": the window and the gamepads (`ui`: XInput, evdev), Windows sound output (`audio`), `proc` (starting a program), `tz` and `asset_fs` (`fs`: the zone files; the notices of the system that a file changed, 5.12w4). Their code calls the system's libraries.
+fn owned_effect(item:ast.Item,name:Str)->Str{
+match item.origin{
+some(o)=>if o=="window"or o=="input_win"or o=="input_evdev"or o=="input_mac"{"ui"}else if o=="audio_win"{"audio"}else if o=="gpu"or o=="vulkan"{"gpu"}else if o=="steam"{"net"}else if o=="proc"{"proc"}else if o=="tz"or o=="asset_fs"{"fs"}else if o=="task"{task_owned(name)}else{""}
+none=>""
+}
+}
+// The functions of `std.task` that call the system's libraries, by their qualified name (`task.input_ready`: library items are named with their module; an allow list: the stdin check behind `read_line_within`, `PeekNamedPipe` and `poll`; their effect is `stdio`). A new function of `task` that calls the system is not charged as `stdio` until it is named here (`compiler/tests/externs.rs` lists every extern of the library with its class and fails for one with no row).
+fn task_owned(name:Str)->Str{
+if name=="task.input_ready"or name=="task.poll_fd0"{"stdio"}else{""}
+}
+// The calls into the system that code of those modules makes (`ffi`, `unsafe`) are their effect to its callers: `!ui` is all a program declares to open a window or poll a pad, `!audio` to play a sound. In `gpu` the wait of the bands of a pass for its tasks (`async`) is `!gpu` too: `queue.submit` says `!gpu` only.
+fn ui_owned(b:Body,eff:Str)->Body{
+var sites:List[(Str,ast.Span)]=[]
+for s in b.sites{
+if s.0=="ffi"or s.0=="unsafe"or(eff=="gpu"and s.0=="async"){
+sites.push((eff,s.1))
+}else{
+sites.push(s)
+}
+}
+Body{sites:sites,vars:b.vars,calls:b.calls,quiet:b.quiet,pure_calls:b.pure_calls,held_sites:b.held_sites,held_calls:b.held_calls,bounded:b.bounded,outside:b.outside}
+}
+// Whether an item belongs to a module of the standard library (its origin is a module name, not a package path).
+fn library_item(item:ast.Item)->Bool{
+match item.origin{
+some(o)=>not o.contains(".")
+none=>false
+}
+}
+fn walk_expr(ck:typeck.Ck,inferred:Map[Str,Bool],e:ast.Expr,found:List[diag.Diag],lib:Bool)->(Body,List[diag.Diag]){
+var w=new_walker(ck,inferred,lib)
+w.found=found
+w.expr(e)
+(w.body,w.found)
+}
+fn walk_block(ck:typeck.Ck,inferred:Map[Str,Bool],b:ast.Block,found:List[diag.Diag],lib:Bool)->(Body,List[diag.Diag]){
+walk_fn_block(ck,inferred,b,found,[],lib)
+}
+/// The closures in tail position of a block (the value it returns), by `lo`: through `if`, `match` and nested blocks.
+fn tail_closures(b:ast.Block,mut out:List[Int]){
+if b.stmts.is_empty(){
+return
+}
+match b.stmts[b.stmts.len()-1].kind{
+ExprStmt(e)=>tail_closures_expr(e,mut out)
+_=>{}
+}
+}
+fn tail_closures_expr(e:ast.Expr,mut out:List[Int]){
+match e.kind{
+Closure{..}=>out.push(e.span.lo)
+If{then,else_,..}=>{
+tail_closures(then,mut out)
+match else_{
+some(x)=>tail_closures_expr(x,mut out)
+none=>{}
+}
+}
+Match{arms,..}=>{
+for a in arms{
+tail_closures_expr(a.body,mut out)
+}
+}
+BlockExpr(b)=>tail_closures(b,mut out)
+_=>{}
+}
+}
+/// A body walked with the function type its function returns: when that type lists effects (`-> (|A| -> R !io)`), the closures
+/// the function returns are held to the list and not charged to the function, whose own effects are what it performs itself.
+fn walk_fn_block(ck:typeck.Ck,inferred:Map[Str,Bool],b:ast.Block,found:List[diag.Diag],ret_effects:List[Str],lib:Bool)->(Body,List[diag.Diag]){
+var w=new_walker(ck,inferred,lib)
+w.found=found
+if not ret_effects.is_empty(){
+w.ret_effects=ret_effects
+var los:List[Int]=[]
+tail_closures(b,mut los)
+w.ret_los=los
+}
+w.block(b)
+(w.body,w.found)
+}
+// The effects a recorded call adds to its caller: what the function performs, less what the `with` blocks around the call replace (`call_key`).
+fn eff_of(effects:Map[Str,List[Str]],key:Str)->List[Str]{
+let parts=key.split("|")
+if parts.len()<2{
+return effects.get(key).unwrap_or([])
+}
+let hidden=parts[1].split(",")
+effects.get(parts[0]).unwrap_or([]).filter(|x|not hidden.contains(x))
+}
+fn show_eff(e:Str)->Str{
+if e.starts_with("the effects"){e}else{"`!{e}`"}
+}
+fn show_first(b:Body)->Opt[(Str,ast.Span)]{
+if not b.sites.is_empty(){
+return some(b.sites[0])
+}
+if not b.calls.is_empty(){
+return some(("the effects of `{b.calls[0].0.split("|")[0]}`",b.calls[0].1))
+}
+none
+}
+// The key of an inherent method in the inferred effects: its impl's item and its name.
+fn member_key(item:Int,name:Str)->Str{
+"{item}.{name}"
+}
+// Whether a private function's effects are inferred: it has no effect parameter (`![e]`).
+fn inferable(ck:typeck.Ck,name:Str,f:ast.FnDecl)->Bool{
+if f.effects.is_empty(){
+return true
+}
+match ck.cx.fns.get(name){
+some(sig)=>sig.effect_params.is_empty()
+none=>false
+}
+}
+/// The findings of effect checking over the first `nuser` items of the program.
+pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
+analyze(ck,nuser,false,0).found
+}
+/// What `main` and each test block of the program's own files (the text up to `limit`) perform, inferred as the checker infers it (9.119): for a ceiling that a host
+/// holds a program to before it runs anything.
+pub fn entries(ck:typeck.Ck,nuser:Int,limit:Int)->List[Entry]{
+analyze(ck,nuser,true,limit).entries
+}
+/// The findings of effect checking, and with `want` the effects of the entry points.
+pub struct Report{
+pub found:List[diag.Diag]
+pub entries:List[Entry]
+}
+/// One entry point of a run: `main` (`kind` `main`) or a `test`, `prop`, `bench` or `fuzz` block (`kind` `test`; `dep-test` for one of a dependency), and the effects it performs.
+pub struct Entry{
+pub kind:Str
+pub name:Str
+pub lo:Int
+pub effects:List[Why]
+}
+/// An effect an entry point performs, the first place it happens (`lo`, `hi`: in the combined text) and the functions between the
+/// entry point and that place (the first is the function that holds the entry point's body, the last the one that performs it).
+pub struct Why{
+pub effect:Str
+pub lo:Int
+pub hi:Int
+pub chain:List[Str]
+}
+// The functions from the one with the inferred key `key` down to the one whose own body performs `eff`.
+fn chain_of(fns:List[FnInfo],effects:Map[Str,List[Str]],key:Str,eff:Str,depth:Int)->List[Str]{
+for f in fns{
+if f.key==key.split("|")[0]and key!=""{
+if depth>12 or f.body.sites.any(|x|x.0==eff)or f.performs.any(|x|x.0==eff){
+return [f.decl.name.name]
+}
+for c in f.body.calls{
+if eff_of(effects,c.0).contains(eff){
+return [f.decl.name.name]+chain_of(fns,effects,c.0,eff,depth+1)
+}
+}
+for c in f.body.quiet{
+if eff!="async"and eff_of(effects,c.0).contains(eff){
+return [f.decl.name.name]+chain_of(fns,effects,c.0,eff,depth+1)
+}
+}
+return [f.decl.name.name]
+}
+}
+[]
+}
+// Where the function with the inferred key `key`, or one it calls, performs `eff` itself (the end of the chain).
+fn leaf_span(fns:List[FnInfo],effects:Map[Str,List[Str]],key:Str,eff:Str,depth:Int)->Opt[ast.Span]{
+for f in fns{
+if f.key==key.split("|")[0]and key!=""{
+if depth>12{
+return none
+}
+for st in f.body.sites{
+if st.0==eff{
+return some(st.1)
+}
+}
+for pe in f.performs{
+if pe.0==eff{
+return some(pe.1)
+}
+}
+for c in f.body.calls{
+if eff_of(effects,c.0).contains(eff){
+return leaf_span(fns,effects,c.0,eff,depth+1)
+}
+}
+for c in f.body.quiet{
+if eff!="async"and eff_of(effects,c.0).contains(eff){
+return leaf_span(fns,effects,c.0,eff,depth+1)
+}
+}
+return none
+}
+}
+none
+}
+// The effects of one body (what it does, not what a list on it says), each once with its first place.
+fn why_of(fns:List[FnInfo],effects:Map[Str,List[Str]],b:Body,performs:List[(Str,ast.Span)],top:Str)->List[Why]{
+var out:List[Why]=[]
+for s in b.sites{
+if not out.any(|w|w.effect==s.0){
+out.push(Why{effect:s.0,lo:s.1.lo,hi:s.1.hi,chain:[top]})
+}
+}
+for pe in performs{
+if not out.any(|w|w.effect==pe.0){
+out.push(Why{effect:pe.0,lo:pe.1.lo,hi:pe.1.hi,chain:[top]})
+}
+}
+for c in b.calls{
+for x in eff_of(effects,c.0){
+if not out.any(|w|w.effect==x){
+let at=leaf_span(fns,effects,c.0,x,0).unwrap_or(c.1)
+out.push(Why{effect:x,lo:at.lo,hi:at.hi,chain:[top]+chain_of(fns,effects,c.0,x,0)})
+}
+}
+}
+for c in b.quiet{
+for x in eff_of(effects,c.0){
+if x!="async"and not out.any(|w|w.effect==x){
+let at=leaf_span(fns,effects,c.0,x,0).unwrap_or(c.1)
+out.push(Why{effect:x,lo:at.lo,hi:at.hi,chain:[top]+chain_of(fns,effects,c.0,x,0)})
+}
+}
+}
+// `env` stands for `env:args` too: one entry says it. A panic is a bug, not a capability.
+let has_env=out.any(|w|w.effect=="env")
+out.filter(|w|w.effect!="panic"and not(has_env and w.effect=="env:args"))
+}
+fn analyze(ck:typeck.Ck,nuser:Int,want:Bool,limit:Int)->Report{
+var found:List[diag.Diag]=[]
+// A method of a trait impl names no effect that the trait's method does not (E0524): a call through the trait is checked against the
+// trait's signature, so the effect would run without a caller seeing it (an operator, string interpolation, `for`, generic code, a `dyn` value).
+for im in ck.cx.impls{
+if im.item>=nuser{
+continue
+}
+// `Scope` is the one exception: `with value { }` is `value.exit()` written out, on a value whose type the program names, so the effects of the impl's `exit`
+// are the ones the call shows (`fs.File` closes a file, a guard that prints says `!stdio`); a call through the trait itself is E0524 where it is made.
+match im.trait_{
+some(tn)=>{
+if tn=="Scope"{
+continue
+}
+match ck.cx.traits.get(tn){
+some(td)=>{
+for m in im.methods{
+if not m.effect_params.is_empty(){
+continue
+}
+for tm in td.methods{
+if tm.sig.name==m.name and tm.sig.effect_params.is_empty(){
+let allowed=expand(tm.sig.effects)
+for e in expand(m.effects){
+if e!="panic"and not allowed.contains(e){
+found.push(diag.error("E0524",m.lo,m.hi,"`{m.name}` of this impl declares `!{e}`, but `{tn}` does not declare it for `{m.name}`: a call through the trait (an operator, string interpolation, `for`, generic code, a `dyn` value) would run it with no caller seeing it"))
+break
+}
+}
+}
+}
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+var tests:List[Entry]=[]
+// Private functions and private inherent methods are inferred: an effect list written on one is a lower bound
+// (what it performs is the union of the list and what the body does). One with an effect parameter keeps its list.
+var inferred:Map[Str,Bool]=Map.new()
+for i in 0..nuser{
+let item=ck.cx.items[i]
+match item.kind{
+Fn(f)=>{
+if item.vis==ast.Vis.Private and inferable(ck,f.name.name,f){
+let _p=inferred.insert(f.name.name,true)
+}
+}
+Impl(im)=>{
+if im.trait_.is_none(){
+for it in im.items{
+match it.kind{
+Fn(f)=>{
+if it.vis==ast.Vis.Private and f.effects.is_empty(){
+let _p=inferred.insert(member_key(i,f.name.name),true)
+}
+}
+_=>{}
+}
+}
+}
+}
+_=>{}
+}
+}
+// What the library functions bypass of the replacements (`bypass`), read once for the program that has a `with` block: the walk of each function starts from the table in `inferred`.
+if ck.src.contains("with "){
+var pw=new_walker(ck,inferred,false)
+for i in 0..nuser{
+match ck.cx.items[i].kind{
+Fn(f)=>{
+if ast.item_pkg(ck.cx.items[i])=="std"and f.body.is_some(){
+let _b=pw.bypass("{i}",f)
+}
+}
+_=>{}
+}
+}
+inferred=pw.inferred
+}
+// Collect every function body, including methods.
+var fns:List[FnInfo]=[]
+// Entry points of dependencies (tests, interrupt handlers, exports): (package, its grants, the body, where).
+var entries:List[(Str,List[Str],Body,ast.Span)]=[]
+for i in 0..nuser{
+let item=ck.cx.items[i]
+var members:List[(ast.FnDecl,Bool,Bool,List[ast.Attr],Str)]=[]
+match item.kind{
+Fn(f)=>members.push((f,item.vis!=ast.Vis.Private,false,item.attrs,f.name.name))
+Impl(im)=>{
+for it in im.items{
+match it.kind{
+Fn(f)=>members.push((f,it.vis!=ast.Vis.Private or im.trait_.is_some(),true,it.attrs,member_key(i,f.name.name)))
+_=>{}
+}
+}
+}
+Trait(t)=>{
+for it in t.items{
+match it.kind{
+Fn(f)=>members.push((f,true,true,it.attrs,""))
+_=>{}
+}
+}
+}
+_=>{}
+}
+for m in members{
+let decl=m.0
+let b=match decl.body{
+some(x)=>x
+none=>continue
+}
+// Contracts must be pure.
+var conds:List[ast.Expr]=decl.reqs
+for en in decl.ens{
+conds.push(en.cond)
+}
+for c in conds{
+let r=walk_expr(ck,inferred,c,found,library_item(item))
+found=r.1
+match show_first(r.0){
+some(s)=>found.push(diag.error("E0442",s.1.lo,s.1.hi,"contracts must be pure, but this performs {show_eff(s.0)}"))
+none=>{}
+}
+}
+// The effects of the function type this function returns, when they are a plain list of known effects.
+var ret_effects:List[Str]=[]
+match decl.ret{
+some(rt)=>{
+match rt.kind{
+Fn{effects,..}=>{
+var plain=true
+for x in effects{
+if not known_effects().contains(x.name)and x.name!="io"and x.name!="noalloc"and x.name!="nopanic"{
+plain=false
+}
+}
+if plain{
+ret_effects=expand(effects.map(|x|x.name))
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+var r=walk_fn_block(ck,inferred,b,found,ret_effects,library_item(item))
+found=r.1
+let owned=owned_effect(item,decl.name.name)
+if owned!=""{
+r=(ui_owned(r.0,owned),r.1)
+}
+// `@performs(ui)`: the function stands for the effect, which nothing in a body of Siqod can perform.
+var performs:List[(Str,ast.Span)]=[]
+for a in m.3{
+if a.name.name!="performs"{
+continue
+}
+if a.args.is_empty(){
+found.push(diag.error("E0478",a.span.lo,a.span.hi,"`@performs` names the effects the function stands for: `@performs(ui)`"))
+}
+for arg in a.args{
+match arg.kind{
+Ident(n)=>{
+if known_effects().contains(n)and n!="io"{
+performs.push((n,decl.name.span))
+}else{
+found.push(diag.error("E0478",arg.span.lo,arg.span.hi,"`{n}` is not an effect that `@performs` can name"))
+}
+}
+_=>found.push(diag.error("E0478",arg.span.lo,arg.span.hi,"`@performs` takes effect names: `@performs(ui)`"))
+}
+}
+}
+fns.push(FnInfo{decl:decl,public:m.1,is_member:m.2,body:r.0,performs:performs,key:if inferred.contains(m.4){m.4}else{""},root:item.origin.is_none(),vars:own_vars(item,decl)})
+// An `@interrupt` or `@export` function of a dependency runs without a call from its public functions: held to the grant (9.112).
+match grants_of(m.3){
+some(g)=>entries.push((owner_of(item),g,r.0,decl.name.span))
+none=>{}
+}
+}
+}
+// Fixpoint over inferred private functions.
+var effects:Map[Str,List[Str]]=Map.new()
+loop{
+var changed=false
+for f in fns{
+if f.key==""{
+continue
+}
+var set:List[Str]=expand(f.decl.effects.map(|e|e.name))
+for s in f.body.sites{
+set.push(s.0)
+}
+for pe in f.performs{
+set.push(pe.0)
+}
+for c in f.body.calls{
+for x in eff_of(effects,c.0){
+set.push(x)
+}
+}
+for c in f.body.quiet{
+for x in eff_of(effects,c.0){
+if x!="async"{
+set.push(x)
+}
+}
+}
+// Two functions with one name (an error reported elsewhere) must not undo each other forever.
+for x in effects.get(f.key).unwrap_or([]){
+set.push(x)
+}
+let sorted_set=set.sorted().unique()
+if effects.get(f.key).unwrap_or([])!=sorted_set or not effects.contains(f.key){
+let _p=effects.insert(f.key,sorted_set)
+changed=true
+}
+}
+if not changed{
+break
+}
+}
+// A closure that changes a variable for the tasks of a scope must not wait, directly or through a private function.
+for f in fns{
+var held:List[(Str,ast.Span)]=[]
+for site in f.body.held_sites{
+held.push(site)
+}
+for c in f.body.held_calls{
+let performed=eff_of(effects,c.0)
+if performed.contains("async"){
+held.push(("async",c.1))
+}else if performed.contains("net"){
+held.push(("net",c.1))
+}
+}
+for site in held{
+var d=diag.error("E0485",site.1.lo,site.1.hi,"this waits inside a closure that changes a variable of the function around it for the tasks of a scope")
+d.note("while the closure waits, the next task that calls it would find the variable taken: take what it needs out, wait outside the closure, or keep the state in a `Shared` (`s.update(|v| ...)`)")
+found.push(d)
+}
+}
+// A private function called in a closure written for a function type that lists its effects must stay inside the list.
+for f in fns{
+for b in f.body.bounded{
+for x in effects.get(b.1).unwrap_or([]){
+if x!="panic"and not b.0.contains(x){
+found.push(over_limit(b.2,"`{b.1}` performs `!{x}`",b.0))
+break
+}
+}
+}
+}
+// A function called inside `comptime` must be pure: the effects of the private ones are known now.
+for f in fns{
+for c in f.body.pure_calls{
+for x in eff_of(effects,c.0){
+if x!="panic"{
+var d=diag.error("E0443",c.1.lo,c.1.hi,"`comptime` code must be pure, but it performs `!{x}`")
+d.note("move the effect out of the `comptime` expression")
+found.push(d)
+break
+}
+}
+}
+}
+// Declared functions: performed is a subset of declared.
+for f in fns{
+// `main` has its effects inferred, `pub` or not.
+if not f.is_member and f.decl.name.name=="main"{
+continue
+}
+// An inferred function keeps only the warning for a listed effect it never performs.
+let lower_bound=f.key!=""
+if lower_bound and f.decl.effects.is_empty(){
+continue
+}
+let declared=expand(f.decl.effects.map(|e|e.name))
+var performed:List[(Str,ast.Span)]=f.body.sites
+// The effect variables this function declares (`[e]`) are listed like effects (`!e`); a variable of another signature is not its business (9.279).
+for v in f.body.vars{
+if f.vars.contains(v.0){
+performed.push(v)
+}
+}
+for pe in f.performs{
+performed.push(pe)
+}
+for c in f.body.calls{
+for x in eff_of(effects,c.0){
+performed.push((x,c.1))
+}
+}
+for c in f.body.quiet{
+for x in eff_of(effects,c.0){
+if x!="async"{
+performed.push((x,c.1))
+}
+}
+}
+var missing:List[(Str,ast.Span)]=[]
+for p in performed{
+// `!panic` is inferred and never required in a signature: a panic is a bug, not a capability.
+// (the arguments alone are not asked for once `env` is: `!env` covers them, one effect, one report)
+if not lower_bound and p.0!="panic"and not declared.contains(p.0)and not missing.any(|m|m.0==p.0)and not(p.0=="env:args"and missing.any(|m|m.0=="env")){
+missing.push(p)
+}
+}
+// A whole `!io` group missing at one place is one problem, not six.
+var spans:List[ast.Span]=[]
+for m in missing{
+if spans.is_empty()or spans[spans.len()-1]!=m.1{
+spans.push(m.1)
+}
+}
+// (a call that performs the whole group, as `print` does, needs `!io` even when part of it is declared)
+for sp in spans{
+var all=true
+for g in io_group(){
+if not performed.any(|m|m.0==g and m.1==sp){
+all=false
+}
+}
+if all{
+missing=missing.filter(|m|not(m.1==sp and(io_group().contains(m.0)or m.0=="env:args")))
+missing.push(("io",sp))
+}
+}
+for m in missing{
+let what=if f.public{"declare"}else{"declare (or remove the effect list to have it inferred)"}
+var d=diag.fixed("E0440",m.1.lo,m.1.hi,"`{f.decl.name.name}` performs `!{m.0}` here, but its signature does not {what} it",f.decl.sig_end,f.decl.sig_end," !{m.0}")
+if f.body.outside.any(|o|o.lo<=m.1.lo and m.1.hi<=o.hi){
+d.note("this is inside a closure that may run after the `with` block ended (it is kept, returned or handed to a function that keeps or defers it, such as a thread or a task), so the fake does not cover it: finish the work inside the block (join the thread or the task before it ends), or declare the effect")
+}
+if m.0=="env:args"{
+d.note("`!env:args` is reading the program's arguments (`args()`, `arg(n)`); `!env` covers it and the environment variables too")
+}
+if m.0=="panic"{
+d.note("`unwrap`, `expect`, `panic` and `assert` can stop the program, which is the effect `!panic`; to avoid it handle the failure (`match`, `?`, `unwrap_or`)")
+}
+found.push(d)
+}
+if f.is_member{
+// Trait signatures may declare more than one implementation uses.
+continue
+}
+for d in f.decl.effects{
+let covered=expand([d.name])
+// A `@naked` function (9.637) writes privileged instructions in the text of `asm`, which no call performs: `!ring0` is how it asks the package for them.
+let naked=d.name=="ring0"and(match f.decl.body{
+some(b)=>ck.cx.naked_spans.any(|s|b.span.lo>=s.0 and b.span.hi<=s.1)
+none=>false
+})
+let used=naked or d.name=="alloc"or manifest.is_bound(d.name)or performed.any(|p|covered.contains(p.0))
+if not used{
+var w=diag.warning("W0006",d.span.lo,d.span.hi,"`{f.decl.name.name}` declares `!{d.name}` but never performs it")
+w.fix(if d.span.lo>0{d.span.lo-1}else{0},d.span.hi,"")
+w.note("precise effect lists let callers and the optimizer rely on them")
+// What the body performs that no declared effect covers: a call is often another effect than its name suggests (`task.sleep` is
+// `!async`, not `!time`).
+var instead:List[Str]=[]
+for p in performed{
+var named=p.0=="panic"or instead.contains(p.0)
+for other in f.decl.effects{
+if expand([other.name]).contains(p.0){
+named=true
+}
+}
+if not named{
+instead.push(p.0)
+}
+}
+if not instead.is_empty(){
+w.note("the body performs {instead.map(|e|"`!{e}`").join(", ")}, which the list does not name: the effect of a call is not always the one its name suggests (`siq topic errors` has a table of the common calls)")
+}
+found.push(w)
+}
+}
+}
+// Constants are evaluated at compile time and must be pure.
+for i in 0..nuser{
+match ck.cx.items[i].kind{
+Const(c)=>{
+let r=walk_expr(ck,inferred,c.value,found,library_item(ck.cx.items[i]))
+found=r.1
+var first:Opt[(Str,ast.Span)]=none
+if not r.0.sites.is_empty(){
+first=some(r.0.sites[0])
+}else{
+for call in r.0.calls{
+let es=eff_of(effects,call.0)
+if first.is_none()and not es.is_empty(){
+first=some((es[0],call.1))
+}
+}
+}
+match first{
+some(s)=>found.push(diag.error("E0442",s.1.lo,s.1.hi,"constant `{c.name.name}` must be pure, but this performs {show_eff(s.0)}"))
+none=>{}
+}
+}
+_=>{}
+}
+}
+// Tests may perform any effect, but the `unsafe` block rules still apply.
+var tests_bodies:List[Body]=[]
+for i in 0..nuser{
+match ck.cx.items[i].kind{
+Test(t)=>{
+let r=walk_block(ck,inferred,t.body,found,library_item(ck.cx.items[i]))
+found=r.1
+// The program's own blocks (in the text of the files, not the library's) run under `siq test`; those of a dependency under `--deps`.
+let dep_test=grants_of(ck.cx.items[i].attrs).is_some()
+if want and(dep_test or ck.cx.items[i].span.lo<limit){
+tests.push(Entry{kind:if dep_test{"dep-test"}else if t.is_bench{"bench"}else{"test"},name:t.name,lo:ck.cx.items[i].span.lo,effects:[]})
+tests_bodies.push(r.0)
+}
+match grants_of(ck.cx.items[i].attrs){
+some(g)=>entries.push((owner_of(ck.cx.items[i]),g,r.0,ck.cx.items[i].span))
+none=>{}
+}
+}
+_=>{}
+}
+}
+// What a dependency's entry points perform, through private functions, must be granted to its package (E0214, 9.112): a
+// test block runs under `siq test --deps` with the authority of whoever typed it, a handler runs when the system calls it.
+for en in entries{
+var performed:List[(Str,ast.Span)]=en.2.sites
+for c in en.2.calls{
+for x in eff_of(effects,c.0){
+performed.push((x,c.1))
+}
+}
+for c in en.2.quiet{
+for x in eff_of(effects,c.0){
+performed.push((x,c.1))
+}
+}
+var seen:List[Str]=[]
+for p in performed{
+// `panic` is a bug, not a capability; `async` waits for tasks and reaches nothing outside the program.
+if p.0=="panic"or p.0=="async"or manifest.is_bound(p.0)or seen.contains(p.0)or manifest.covers(en.1,p.0)or(p.0=="env:args"and seen.contains("env")){
+continue
+}
+seen.push(p.0)
+var d=diag.error("E0214",p.1.lo,p.1.hi,"package `{en.0}` is not granted the capability `{p.0}`")
+d.note("this code of the package runs without a call from its public functions (a test block under `siq test --deps`, an interrupt handler, an export), so its effects are held to the grant too")
+d.note("grant it where the package is declared: `{en.0} = \{ path = \"..\", caps = [\"{p.0}\"] \}` in [deps]")
+found.push(d)
+}
+}
+var entries:List[Entry]=[]
+if want{
+// `main` (and `entry_main`, which a `main` that returns a `Res` is started through) of the program's own root file: what they do, not
+// what a list on `main` says (`fn main()!io` of a program that only prints performs `stdio`).
+var mains:List[Why]=[]
+var main_lo=-1
+for f in fns{
+if f.root and not f.is_member and(f.decl.name.name=="main"or f.decl.name.name=="entry_main"){
+if status_wrapper(f.decl){
+// What the wrapper itself does (`proc.exit` of the status, the report of an `err` on standard error) is the runtime's end of the program, like the report of a trap, not the program's: it is no
+// `!proc` or `!stdio` of the program (9.641). What `main` performs is charged as it is.
+continue
+}
+for w in why_of(fns,effects,f.body,f.performs,f.decl.name.name){
+if not mains.any(|x|x.effect==w.effect){
+mains.push(w)
+}
+}
+if main_lo<0{
+main_lo=f.decl.name.span.lo
+}
+}
+}
+if main_lo>=0{
+entries.push(Entry{kind:"main",name:"main",lo:main_lo,effects:mains})
+}
+for k in 0..tests.len(){
+var t=tests[k]
+t.effects=why_of(fns,effects,tests_bodies[k],[],"test \"{t.name}\"")
+entries.push(t)
+}
+// What an entry performs is a list of effects: a name that is not one (an effect variable that got through) would be read as a capability by a ceiling
+// and a lock, so it is an error here and not a word in the list (9.279).
+for en in entries{
+for w in en.effects{
+if not is_effect(w.effect){
+found.push(diag.error("E0440",w.lo,w.hi,"internal error: `{w.effect}` is not an effect but reached what `{en.name}` performs; this is a bug of the checker, please report it"))
+}
+}
+}
+}
+Report{found:found,entries:entries}
+}
+/// Whether `f` is the `entry_main` that `stdlink.main_entry` writes for a `main` that returns an `Int` or a `Res`: `main_status(main())` or `main_exit(main())` and nothing else.
+fn status_wrapper(f:ast.FnDecl)->Bool{
+if f.name.name!="entry_main"or not f.params.is_empty(){
+return false
+}
+let b=match f.body{
+some(x)=>x
+none=>return false
+}
+if b.stmts.len()!=1{
+return false
+}
+match b.stmts[0].kind{
+ExprStmt(x)=>{
+match x.kind{
+Call{callee,args}=>{
+let ends=match callee.kind{
+Ident(n)=>n=="main_status"or n=="main_exit"
+_=>false
+}
+if not ends or args.len()!=1{
+return false
+}
+match args[0].expr.kind{
+Call{callee:c,args:rest}=>{
+match c.kind{
+Ident(n)=>n=="main"and rest.is_empty()
+_=>false
+}
+}
+_=>false
+}
+}
+_=>false
+}
+}
+_=>false
+}
+}
+/// The grants stamped on an entry point of a dependency by `package.stamp_grants` (`grant:` marks it, `grant:CAP` one grant), none for any other item.
+fn grants_of(attrs:List[ast.Attr])->Opt[List[Str]]{
+var marked=false
+var out:List[Str]=[]
+for a in attrs{
+let n=a.name.name
+if n.starts_with("grant:"){
+marked=true
+if n.byte_len()>6{
+out.push(n.byte_slice(6,n.byte_len()))
+}
+}
+}
+var r:Opt[List[Str]]=none
+if marked{
+r=some(out)
+}
+r
+}
+/// The package of an item: the first part of its module path.
+fn owner_of(item:ast.Item)->Str{
+match item.origin{
+some(o)=>o.split(".")[0]
+none=>""
+}
+}
+/// The findings of effect checking for a file, in the line format of `siq effects`.
+pub fn dump(src:Str,stddir:Str)->Res[Str,Str]!fs{
+if not lexer.lex_range(src,0,src.byte_len()).diags.is_empty(){
+return err("syntax errors")
+}
+let user=parser.parse_module(src)?
+let items=stdlink.link(user.items,src,stddir)?
+let prelude_text=tyctx.read_prelude(stddir)?
+let prelude=parser.parse_module(prelude_text)?
+let r=resolver.resolve_items(items,user.items.len(),src)
+let cx=tyctx.collect(prelude.items,items)
+var ck=typeck.new_ck(cx,r)
+ck.run(user.items.len())
+ck.finish()
+let limit=src.byte_len()
+var out:List[Str]=[]
+for f in check(ck,user.items.len()){
+if f.lo<limit{
+out.push("X {f.code} {f.lo} {f.hi}")
+}
+}
+out.push("")
+ok(out.join("\n"))
+}

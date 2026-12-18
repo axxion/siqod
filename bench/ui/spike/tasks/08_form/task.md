@@ -1,0 +1,1 @@
+A form with inputs `Name` and `Email` and a button `Submit`. Pressing `Submit` checks, in this order: a blank name (after trimming) gives the text `Name required`; an email without `@` gives `Invalid email`; otherwise it gives `Thanks, NAME` (trimmed name) and clears both inputs. The message text appears only after a Submit and stays until the next Submit.

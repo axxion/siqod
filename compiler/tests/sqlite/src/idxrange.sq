@@ -1,0 +1,206 @@
+// Range deletes in index trees (9.238): the shapes of delete that thin an index tree from one side or from the middle, which random deletes hardly make. The table
+// t(id INTEGER PRIMARY KEY, a TEXT, b INT, c INT) has a UNIQUE index on `a` (which grows with the id), an index on `b` (the id scrambled) and an index on `c` (which falls with the id),
+// so one order of deletes by id is ascending, scattered and descending in the three trees. N rows (page size 512 or 1024, three levels or more) go in (ascending or shuffled) and
+// then out in ascending order, descending order, from the middle outwards and in blocks of 25, each time to the empty table; after every EVERY-th delete the whole file is audited
+// (`wlib.audit_counts`: every page in one place, leaves at one depth, no interior page below the root with no cell, one entry per row in every tree) and every STEP-th state is
+// written to DIR for SQLite's `integrity_check`. LONG: the keys of `a` are long enough to overflow.
+//   idxrange DIR N STEP [WMUT [EVERY [PAGESIZES [shuffled [long]]]]]
+use std.fs
+use std.sqlite
+use std.io
+use std.env
+use pkg.wlib
+
+fn vi(n:Int)->sqlite.Value{
+sqlite.Value.Int(n)
+}
+fn key_a(id:Int,long:Bool)->Str{
+let pad=if long{"p".repeat(150+(id*13)%200)}else{"p".repeat(20+(id*7)%30)}
+"k{1000000+id}-{pad}"
+}
+// The ids of one shape: 0 ascending, 1 descending, 2 from the middle outwards, 3 in blocks of 25 taken from the end.
+fn order(shape:Int,n:Int)->List[Int]{
+var ids:List[Int]=[]
+if shape==0{
+for i in 1..n+1{
+ids.push(i)
+}
+}else if shape==1{
+var i=n
+while i>=1{
+ids.push(i)
+i-=1
+}
+}else if shape==2{
+var lo=n/2
+var hi=n/2+1
+while lo>=1 or hi<=n{
+if lo>=1{
+ids.push(lo)
+lo-=1
+}
+if hi<=n{
+ids.push(hi)
+hi+=1
+}
+}
+}else{
+var top=n
+while top>=1{
+var i=top
+while i>top-25 and i>=1{
+ids.push(i)
+i-=1
+}
+top-=25
+}
+}
+ids
+}
+fn read_all(path:Str)->Bytes!fs{
+let f=fs.open(path).unwrap()
+let n=f.len().unwrap()
+let b=f.read_exact_at(0,n).unwrap()
+f.close().unwrap()
+b
+}
+// The entries of the three indexes as the model says: (key, id) sorted.
+fn expect(live:Map[Int,Bool],long:Bool)->List[Str]{
+var a:List[(Str,Int)]=[]
+var b:List[(Int,Int)]=[]
+var c:List[(Int,Int)]=[]
+for id in live.keys(){
+a.push((key_a(id,long),id))
+b.push(((id*7919)%1000,id))
+c.push((100000-id,id))
+}
+let sa=a.sorted_by(|x,y|if x.0<y.0{-1}else if x.0>y.0{1}else{x.1-y.1})
+let sb=b.sorted_by(|x,y|if x.0!=y.0{x.0-y.0}else{x.1-y.1})
+let sc=c.sorted_by(|x,y|if x.0!=y.0{x.0-y.0}else{x.1-y.1})
+var out:List[Str]=[]
+out.push(sa.map(|e|"{e.0}|{e.1}").join(","))
+out.push(sb.map(|e|"{e.0}|{e.1}").join(","))
+out.push(sc.map(|e|"{e.0}|{e.1}").join(","))
+out
+}
+fn entries(db:sqlite.Db,name:Str)->Str{
+match db.index_range(name,[],[]){
+ok(rows)=>rows.map(|r|{
+match r[0]{
+Text(s)=>"{s}|{wlib.row_text([r[1]]).replace("Int(","").replace(")","")}"
+Int(n)=>"{n}|{wlib.row_text([r[1]]).replace("Int(","").replace(")","")}"
+_=>"?"
+}
+}).join(",")
+err(_)=>"ERR"
+}
+}
+fn run(ps:Int,n:Int,shape:Int,step:Int,wmut:Int,every:Int,shuffled:Bool,long:Bool)->(List[(Str,Bytes)],Str)!fs{
+var snaps:List[(Str,Bytes)]=[]
+var failure=""
+with fs=fs.memory(){
+var p=wlib.make_schema_db("w.db",ps,[wlib.srow("table","t","t","CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c INT)"),wlib.srow("index","ua","t","CREATE UNIQUE INDEX ua ON t(a)"),wlib.srow("index","ib","t","CREATE INDEX ib ON t(b)"),wlib.srow("index","ic","t","CREATE INDEX ic ON t(c)")]).unwrap().with_writer_mutant(wmut)
+var seq:List[Int]=[]
+for k in 1..n+1{
+seq.push(k)
+}
+if shuffled{
+var r=wlib.Rng{s:n*31+shape}
+var k=n-1
+while k>0{
+let j=r.below(k+1)
+let t=seq[k]
+seq.set(k,seq[j])
+seq.set(j,t)
+k-=1
+}
+}
+var i=0
+while i<n{
+p.begin().unwrap()
+for _k in 0..100{
+if i>=n{
+break
+}
+let id=seq[i]
+let _x=p.insert_row("t",[vi(id),sqlite.Value.Text(key_a(id,long)),vi((id*7919)%1000),vi(100000-id)]).unwrap()
+i+=1
+}
+p.commit().unwrap()
+}
+var live:Map[Int,Bool]=Map.new()
+for k in 1..n+1{
+live.insert(k,true)
+}
+let ids=order(shape,n)
+var done=0
+for id in ids{
+if not p.delete_row("t",id).unwrap(){
+failure="shape {shape}: row {id} was not there"
+break
+}
+live.remove(id)
+done+=1
+if done%every!=0 and done!=n and done%step!=0{
+continue
+}
+let b=read_all("w.db")
+let(why,counts)=wlib.audit_counts(b,ps,0,[1,2,3,4,5])
+if why!=""{
+failure="shape {shape} ps {ps} after {done} deletes: {why}"
+snaps.push(("bad-{ps}-{shape}-{done}.db",b))
+break
+}
+if counts[1]!=live.len() or counts[2]!=live.len() or counts[3]!=live.len() or counts[4]!=live.len(){
+failure="shape {shape} ps {ps} after {done} deletes: the trees hold {counts[1]}, {counts[2]}, {counts[3]}, {counts[4]} entries, the model {live.len()} rows"
+break
+}
+if done%step==0 or done==n{
+snaps.push(("r{ps}-s{shape}{if shuffled{"x"}else{""}}{if long{"l"}else{""}}-{done}.db",b))
+let db=sqlite.from_bytes(b).unwrap()
+let want=expect(live,long)
+if entries(db,"ua")!=want[0] or entries(db,"ib")!=want[1] or entries(db,"ic")!=want[2]{
+failure="shape {shape} ps {ps} after {done} deletes: an index is not the model's"
+break
+}
+}
+}
+}
+(snaps,failure)
+}
+fn main()->Res[(),Str]!fs!io!env{
+let dir=arg(0)
+let n=arg(1).parse_int().unwrap_or(600)
+let step=arg(2).parse_int().unwrap_or(40)
+let wmut=if env.args().len()>3{arg(3).parse_int().unwrap_or(0)}else{0}
+let every=if env.args().len()>4{arg(4).parse_int().unwrap_or(1)}else{1}
+let only=if env.args().len()>5{arg(5).parse_int().unwrap_or(0)}else{0}
+let shuffled=env.args().len()>6 and arg(6)=="shuffled"
+let long=env.args().len()>7 and arg(7)=="long"
+var written=0
+var failures=0
+for ps in [512,1024]{
+if only!=0 and only!=ps{
+continue
+}
+for shape in 0..4{
+let(snaps,failure)=run(ps,n,shape,step,wmut,every,shuffled,long)
+for(name,b)in snaps{
+fs.write_bytes("{dir}/{name}",b).map_err(|e|"{e}")?
+written+=1
+}
+if failure!=""{
+print("FAIL {failure}")
+failures+=1
+}
+}
+}
+print("idxrange: {written} files, {failures} failures")
+ok(())
+}
+test"every shape of range delete leaves index trees that audit clean and hold the model's entries"{
+for shape in 0..4{
+let(_s,failure)=run(512,300,shape,1000,0,1,shape%2==1,shape>=2)
+assert failure==""
+}
+}

@@ -1,0 +1,521 @@
+// `std.mlkem` (item 9.444; `siq test src/mlkem_cases.sq`): the known answers of NIST ACVP (a few per parameter set, `src/vectors.sq`) and of hashlib for SHA-3 and SHAKE, the
+// building blocks of FIPS 203 against plain definitions (the number theoretic transform as the remainder modulo each X^2 - g, the product as the school-book product
+// modulo X^256 + 1, compression as exact rational rounding over every input, the samplers bit by bit), round trips over many keys, implicit rejection, and every
+// way an input can be wrong (an error value each time, never a trap). The large files of ACVP and Wycheproof are run by `src/main.sq`.
+use std.mlkem
+use std.sha3
+use std.rand
+use pkg.util
+use pkg.vectors
+// ------------------------------------------------------------------ helpers
+// A generator of numbers for the tests (a linear congruential generator of 64 bits; not for anything else).
+struct Gen{
+s:Int
+}
+impl Gen{
+fn new(seed:Int)->Gen{
+Gen{s:seed}
+}
+fn next(mut self)->Int{
+self.s=self.s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+(self.s>>33)&2147483647
+}
+fn below(mut self,n:Int)->Int{
+self.next()%n
+}
+fn bytes(mut self,n:Int)->Bytes{
+var out:List[Int]=[]
+for _i in 0..n{
+out.push(self.below(256))
+}
+Bytes.of(out)
+}
+fn poly(mut self)->List[Int]{
+var f:List[Int]=[]
+for _i in 0..256{
+f.push(self.below(3329))
+}
+f
+}
+}
+fn modq(x:Int)->Int{
+((x%3329)+3329)%3329
+}
+fn params()->List[mlkem.Param]{
+[mlkem.Param.Mlkem512,mlkem.Param.Mlkem768,mlkem.Param.Mlkem1024]
+}
+fn vectors_of(p:mlkem.Param)->List[Str]{
+match p{
+Mlkem512=>vectors.set_512()
+Mlkem768=>vectors.set_768()
+Mlkem1024=>vectors.set_1024()
+}
+}
+fn same(a:Bytes,b:Bytes)->Bool{
+a.hex()==b.hex()
+}
+// ------------------------------------------------------------------ SHA-3 and SHAKE
+test"SHA3-256, SHA3-512, SHAKE128 and SHAKE256 give hashlib's bytes around the block sizes"{
+let c=vectors.sha_cases()
+var i=0
+while i<c.len(){
+let n=c[i+1].int()
+var msg:List[Int]=[]
+for k in 0..n{
+msg.push((7*k+3)%256)
+}
+let m=Bytes.of(msg)
+let len=c[i+2].int()
+let got=match c[i]{
+"sha3_256"=>sha3.sha3_256(m)
+"sha3_512"=>sha3.sha3_512(m)
+"shake128"=>sha3.shake128(m,len)
+_=>sha3.shake256(m,len)
+}
+assert got.hex()==c[i+3]
+i+=4
+}
+}
+test"SHAKE gives a prefix of itself for every length"{
+let m=Bytes.of([1,2,3])
+let long=sha3.shake128(m,500).hex()
+for n in[0,1,7,8,9,167,168,169,335,336,337,500]{
+assert long.starts_with(sha3.shake128(m,n).hex())
+}
+let long2=sha3.shake256(m,500).hex()
+for n in[0,1,135,136,137,272,273]{
+assert long2.starts_with(sha3.shake256(m,n).hex())
+}
+}
+// ------------------------------------------------------------------ the known answers of ACVP
+test"keygen gives the encapsulation and decapsulation keys of ACVP for the seeds"{
+for p in params(){
+let v=vectors_of(p)
+let kp=mlkem.keygen(p,util.unhex(v[0]),util.unhex(v[1])).unwrap()
+assert kp.dk.hex()==v[2]
+assert kp.ek.hex()==v[2][2*384*p.k()..2*(768*p.k()+32)]
+assert kp.ek.len()==p.ek_size()
+assert kp.dk.len()==p.dk_size()
+}
+}
+test"encaps gives the ciphertext and the key of ACVP for the message"{
+for p in params(){
+let v=vectors_of(p)
+let r=mlkem.encaps(util.unhex(v[4]),util.unhex(v[3])).unwrap()
+assert r.ct.hex()==v[5]
+assert r.secret.hex()==v[6]
+assert r.ct.len()==p.ct_size()
+}
+}
+test"decaps gives the key of ACVP for a good ciphertext, and the key of the implicit rejection for a modified one"{
+for p in params(){
+let v=vectors_of(p)
+assert mlkem.decaps(util.unhex(v[7]),util.unhex(v[8])).unwrap().hex()==v[9]
+assert mlkem.decaps(util.unhex(v[10]),util.unhex(v[11])).unwrap().hex()==v[12]
+// the decryption passes and the re-encryption fails (the tr1 cases)
+let kp=mlkem.keygen(p,util.unhex(v[13]),util.unhex(v[14])).unwrap()
+assert mlkem.decaps(kp.dk,util.unhex(v[15])).unwrap().hex()==v[16]
+}
+}
+test"the key checks of ACVP refuse a coefficient of 3329 or more and a wrong hash"{
+for p in params(){
+let v=vectors_of(p)
+assert mlkem.check_ek(util.unhex(v[17]))==err(mlkem.Err.EkModulus)
+assert mlkem.check_dk(util.unhex(v[18]))==err(mlkem.Err.DkHash)
+assert mlkem.check_ek(util.unhex(v[4]))==ok(p)
+assert mlkem.check_dk(util.unhex(v[2]))==ok(p)
+}
+}
+// ------------------------------------------------------------------ arithmetic
+test"reduce is the remainder modulo 3329, and compress and decompress are the rounding of FIPS 203, for every input"{
+for x in 0..300000{
+assert mlkem.reduce(x)==x%3329
+}
+var x=268435455
+while x>268435455-300000{
+assert mlkem.reduce(x)==x%3329
+x-=1
+}
+var g=Gen.new(5)
+for _i in 0..20000{
+let y=g.next()*2+g.below(2)
+let z=y%268435456
+assert mlkem.reduce(z)==z%3329
+}
+for d in 1..12{
+for x in 0..3329{
+// round(2^d x / q) mod 2^d with the half rounded up: (2 * 2^d x + q) / (2 q)
+let want=((2*(x<<d)+3329)/(2*3329))%(1<<d)
+assert mlkem.compress(x,d)==want
+}
+for y in 0..(1<<d){
+// round(q y / 2^d): (2 q y + 2^d) / 2^(d+1)
+assert mlkem.decompress(y,d)==(2*3329*y+(1<<d))/(2<<d)
+}
+}
+}
+test"decompress then compress is the identity, and compress then decompress is within the rounding error"{
+for d in 1..12{
+for y in 0..(1<<d){
+assert mlkem.compress(mlkem.decompress(y,d),d)==y
+}
+for x in 0..3329{
+let back=mlkem.decompress(mlkem.compress(x,d),d)
+var diff=abs(back-x)
+if diff>1664{
+diff=3329-diff
+}
+assert diff<=(3329+(1<<d))/(2<<d)
+}
+}
+}
+fn bitrev7(i:Int)->Int{
+var r=0
+for b in 0..7{
+if(i>>b)&1==1{
+r=r|(1<<(6-b))
+}
+}
+r
+}
+fn powmod(b:Int,e:Int)->Int{
+var r=1
+for _i in 0..e{
+r=r*b%3329
+}
+r
+}
+// The NTT by its definition (FIPS 203, section 4.3): the pair 2i and 2i+1 holds the remainder of f modulo X^2 - g, g = 17^(2 BitRev7(i) + 1), as a0 + a1 X
+// (X^(2m) is g^m and X^(2m+1) is g^m X).
+fn ntt_ref(f:List[Int])->List[Int]{
+var out:List[Int]=[]
+for i in 0..128{
+let g=powmod(17,2*bitrev7(i)+1)
+var a0=0
+var a1=0
+var gm=1
+for m in 0..128{
+a0=(a0+f[2*m]*gm)%3329
+a1=(a1+f[2*m+1]*gm)%3329
+gm=gm*g%3329
+}
+out.push(a0)
+out.push(a1)
+}
+out
+}
+// The product of two polynomials modulo X^256 + 1 and 3329 (school-book).
+fn mul_ref(f:List[Int],g:List[Int])->List[Int]{
+var out:List[Int]=[]
+for _i in 0..256{
+out.push(0)
+}
+for i in 0..256{
+for j in 0..256{
+let k=i+j
+if k<256{
+out[k]=(out[k]+f[i]*g[j])%3329
+}else{
+out[k-256]=modq(out[k-256]-f[i]*g[j])
+}
+}
+}
+out
+}
+fn polys()->List[List[Int]]{
+var g=Gen.new(11)
+var out:List[List[Int]]=[]
+out.push(g.poly())
+out.push(g.poly())
+out.push(g.poly())
+var zero:List[Int]=[]
+var top:List[Int]=[]
+var one:List[Int]=[]
+for i in 0..256{
+zero.push(0)
+top.push(3328)
+one.push(if i==1{1}else{0})
+}
+out.push(zero)
+out.push(top)
+out.push(one)
+out
+}
+test"ntt is the remainder of the polynomial modulo each X^2 - g, and inv_ntt undoes it"{
+for f in polys(){
+let h=mlkem.ntt(f)
+assert h==ntt_ref(f)
+assert mlkem.inv_ntt(h)==f
+}
+}
+test"mul_ntt is the product modulo X^256 + 1"{
+let ps=polys()
+for a in 0..ps.len(){
+for b in 0..ps.len(){
+if a<=b{
+let want=mlkem.ntt(mul_ref(ps[a],ps[b]))
+assert mlkem.mul_ntt(mlkem.ntt(ps[a]),mlkem.ntt(ps[b]))==want
+}
+}
+}
+}
+test"ntt and inv_ntt are inverse for random polynomials"{
+var g=Gen.new(21)
+for _i in 0..30{
+let f=g.poly()
+assert mlkem.inv_ntt(mlkem.ntt(f))==f
+assert mlkem.ntt(mlkem.inv_ntt(f))==f
+}
+}
+// ------------------------------------------------------------------ encoding and sampling
+test"byte_encode and byte_decode are inverse for every d, and decode of 12 bits reduces modulo 3329"{
+var g=Gen.new(31)
+for d in 1..13{
+var f:List[Int]=[]
+for _i in 0..256{
+f.push(if d==12{g.below(3329)}else{g.below(1<<d)})
+}
+let b=mlkem.byte_encode(f,d)
+assert b.len()==32*d
+assert mlkem.byte_decode(b,d)==f
+}
+// all 4096 numbers of 12 bits, 256 at a time
+var base=0
+while base<4096{
+var raw:List[Int]=[]
+for i in 0..256{
+raw.push((base+i)%4096)
+}
+var bits:List[Int]=[]
+for v in raw{
+for k in 0..12{
+bits.push((v>>k)&1)
+}
+}
+var bytes:List[Int]=[]
+for i in 0..384{
+var x=0
+for k in 0..8{
+x=x|(bits[8*i+k]<<k)
+}
+bytes.push(x)
+}
+let got=mlkem.byte_decode(Bytes.of(bytes),12)
+for i in 0..256{
+assert got[i]==raw[i]%3329
+}
+base+=256
+}
+}
+// SampleNTT by Algorithm 7 on the SHAKE128 stream, written straight from the text.
+fn sample_ref(rho:Bytes,j:Int,i:Int)->List[Int]{
+let s=sha3.shake128(Bytes.join_all([rho,Bytes.of([j,i])]),3*1000)
+var out:List[Int]=[]
+var at=0
+while out.len()<256{
+let d1=s[at]+256*(s[at+1]%16)
+let d2=s[at+1]/16+16*s[at+2]
+if d1<3329{
+out.push(d1)
+}
+if d2<3329 and out.len()<256{
+out.push(d2)
+}
+at+=3
+}
+out
+}
+test"sample_ntt follows Algorithm 7"{
+var g=Gen.new(41)
+for _i in 0..12{
+let rho=g.bytes(32)
+let j=g.below(4)
+let i=g.below(4)
+assert mlkem.sample_ntt(rho,j,i)==sample_ref(rho,j,i)
+}
+for x in mlkem.sample_ntt(Bytes.of([0]*32),0,0){
+assert x>=0 and x<3329
+}
+}
+// SamplePolyCBD by Algorithm 8: the bits of the bytes one by one.
+fn cbd_ref(b:Bytes,eta:Int)->List[Int]{
+var bits:List[Int]=[]
+for i in 0..b.len(){
+for k in 0..8{
+bits.push((b[i]>>k)&1)
+}
+}
+var f:List[Int]=[]
+for i in 0..256{
+var x=0
+var y=0
+for j in 0..eta{
+x+=bits[2*i*eta+j]
+y+=bits[2*i*eta+eta+j]
+}
+f.push(modq(x-y))
+}
+f
+}
+test"sample_cbd follows Algorithm 8 for eta 2 and 3, and the extreme inputs"{
+var g=Gen.new(51)
+for eta in[2,3]{
+for _i in 0..10{
+let b=g.bytes(64*eta)
+assert mlkem.sample_cbd(b,eta)==cbd_ref(b,eta)
+}
+assert mlkem.sample_cbd(Bytes.of([0]*(64*eta)),eta)==cbd_ref(Bytes.of([0]*(64*eta)),eta)
+assert mlkem.sample_cbd(Bytes.of([255]*(64*eta)),eta)==cbd_ref(Bytes.of([255]*(64*eta)),eta)
+}
+}
+// ------------------------------------------------------------------ whole runs
+test"every parameter set: keys, encapsulation and decapsulation agree for many seeds"{
+var g=Gen.new(61)
+for p in params(){
+for _i in 0..8{
+let kp=mlkem.keygen(p,g.bytes(32),g.bytes(32)).unwrap()
+assert mlkem.check_ek(kp.ek)==ok(p)
+assert mlkem.check_dk(kp.dk)==ok(p)
+let r=mlkem.encaps(kp.ek,g.bytes(32)).unwrap()
+assert r.secret.len()==32
+assert r.ct.len()==p.ct_size()
+assert same(mlkem.decaps(kp.dk,r.ct).unwrap(),r.secret)
+let r2=mlkem.encaps(kp.ek,g.bytes(32)).unwrap()
+assert not same(r2.secret,r.secret)
+assert not same(r2.ct,r.ct)
+}
+}
+}
+test"a ciphertext that was changed gives the key of the implicit rejection: SHAKE256 of z and the ciphertext, and not an error"{
+var g=Gen.new(71)
+for p in params(){
+let kp=mlkem.keygen(p,g.bytes(32),g.bytes(32)).unwrap()
+let z=kp.dk.slice(p.dk_size()-32,p.dk_size())
+let r=mlkem.encaps(kp.ek,g.bytes(32)).unwrap()
+let n=r.ct.len()
+for pos in[0,1,31,n/2,n-2,n-1]{
+var bad=r.ct.to_list()
+bad[pos]=bad[pos]^(1<<g.below(8))
+let c=Bytes.of(bad)
+let k=mlkem.decaps(kp.dk,c).unwrap()
+assert not same(k,r.secret)
+assert same(k,sha3.shake256(Bytes.join_all([z,c]),32))
+}
+// a random ciphertext
+let junk=g.bytes(n)
+assert same(mlkem.decaps(kp.dk,junk).unwrap(),sha3.shake256(Bytes.join_all([z,junk]),32))
+// every byte of the ciphertext is compared (a changed byte anywhere is rejected): every 37th offset here, EVERY offset in the native program of the vectors (`src/main.sq`, 9.683), which is fast enough to do all of them
+for pos in 0..n{
+if pos%37==0{
+var bad=r.ct.to_list()
+bad[pos]=bad[pos]^128
+assert not same(mlkem.decaps(kp.dk,Bytes.of(bad)).unwrap(),r.secret)
+}
+}
+}
+}
+test"the keys of another parameter set and of another size are refused with an error, never a trap"{
+var g=Gen.new(81)
+let p=mlkem.Param.Mlkem768
+let kp=mlkem.keygen(p,g.bytes(32),g.bytes(32)).unwrap()
+let r=mlkem.encaps(kp.ek,g.bytes(32)).unwrap()
+assert mlkem.keygen(p,g.bytes(31),g.bytes(32)).is_err()
+assert mlkem.keygen(p,g.bytes(32),g.bytes(33)).err()==some(mlkem.Err.SeedLength)
+assert mlkem.keygen(p,Bytes.of([]),Bytes.of([])).err()==some(mlkem.Err.SeedLength)
+assert mlkem.encaps(kp.ek,g.bytes(31)).err()==some(mlkem.Err.SeedLength)
+assert mlkem.encaps(kp.ek,g.bytes(0)).err()==some(mlkem.Err.SeedLength)
+for n in[0,1,32,799,801,1183,1185,1567,1569,2000]{
+assert mlkem.encaps(g.bytes(n),g.bytes(32)).err()==some(mlkem.Err.EkLength)
+assert mlkem.check_ek(g.bytes(n)).err()==some(mlkem.Err.EkLength)
+}
+for n in[0,1,32,1631,1633,2399,2401,3167,3169,4000]{
+assert mlkem.decaps(g.bytes(n),r.ct).err()==some(mlkem.Err.DkLength)
+assert mlkem.check_dk(g.bytes(n)).err()==some(mlkem.Err.DkLength)
+}
+for n in[0,1,767,768,1087,1089,1568,1569]{
+assert mlkem.decaps(kp.dk,g.bytes(n)).err()==some(mlkem.Err.CtLength)
+}
+// the key of another set is a good key of its own set and the ciphertext of this one does not fit it
+let kp2=mlkem.keygen(mlkem.Param.Mlkem512,g.bytes(32),g.bytes(32)).unwrap()
+assert mlkem.decaps(kp2.dk,r.ct).err()==some(mlkem.Err.CtLength)
+assert mlkem.param_for_ek(kp2.ek)==some(mlkem.Param.Mlkem512)
+assert mlkem.param_for_dk(kp2.dk)==some(mlkem.Param.Mlkem512)
+assert mlkem.param_for_ek(kp.dk).is_none()
+}
+test"a key with a changed hash, a changed embedded key or a coefficient of 3329 is refused"{
+var g=Gen.new(91)
+for p in params(){
+let kp=mlkem.keygen(p,g.bytes(32),g.bytes(32)).unwrap()
+let r=mlkem.encaps(kp.ek,g.bytes(32)).unwrap()
+let k=p.k()
+// a byte of the hash
+var d=kp.dk.to_list()
+d[768*k+32+5]=d[768*k+32+5]^1
+assert mlkem.decaps(Bytes.of(d),r.ct).err()==some(mlkem.Err.DkHash)
+// a byte of the embedded encapsulation key
+d=kp.dk.to_list()
+d[384*k+100]=d[384*k+100]^1
+assert mlkem.decaps(Bytes.of(d),r.ct).err()==some(mlkem.Err.DkHash)
+// the z at the end is not covered by the hash: the key stays good
+d=kp.dk.to_list()
+d[p.dk_size()-1]=d[p.dk_size()-1]^1
+assert mlkem.decaps(Bytes.of(d),r.ct).is_ok()
+// the first coefficient of t set to 3329 (0xD01): bytes 0x01 and 0x0D
+var e=kp.ek.to_list()
+e[0]=1
+e[1]=(e[1]&240)|13
+assert mlkem.encaps(Bytes.of(e),g.bytes(32)).err()==some(mlkem.Err.EkModulus)
+// the last coefficient set to 4095
+e=kp.ek.to_list()
+e[384*k-2]=(e[384*k-2]&15)|240
+e[384*k-1]=255
+assert mlkem.check_ek(Bytes.of(e)).err()==some(mlkem.Err.EkModulus)
+// the largest allowed coefficient, 3328 (0xD00), is good
+e=kp.ek.to_list()
+e[0]=0
+e[1]=(e[1]&240)|13
+assert mlkem.check_ek(Bytes.of(e))==ok(p)
+// rho is any 32 bytes: changing it keeps the key good
+e=kp.ek.to_list()
+e[384*k]=e[384*k]^255
+assert mlkem.check_ek(Bytes.of(e))==ok(p)
+}
+}
+test"the random forms round trip, a seeded source repeats and the system's source does not"{
+for p in params(){
+let(ek1,ct1)=with rand=rand.seeded(3){
+let a=mlkem.keygen_random(p)
+let r=mlkem.encaps_random(a.ek).unwrap()
+assert same(mlkem.decaps(a.dk,r.ct).unwrap(),r.secret)
+(a.ek,r.ct)
+}
+let(ek2,ct2)=with rand=rand.seeded(3){
+let a=mlkem.keygen_random(p)
+let r=mlkem.encaps_random(a.ek).unwrap()
+(a.ek,r.ct)
+}
+assert same(ek1,ek2)
+assert same(ct1,ct2)
+}
+let a=mlkem.keygen_random(mlkem.Param.Mlkem768)
+let b=mlkem.keygen_random(mlkem.Param.Mlkem768)
+assert not same(a.ek,b.ek)
+let r=mlkem.encaps_random(a.ek).unwrap()
+let r2=mlkem.encaps_random(a.ek).unwrap()
+assert not same(r.secret,r2.secret)
+assert same(mlkem.decaps(a.dk,r.ct).unwrap(),r.secret)
+}
+test"the names and sizes of the parameter sets"{
+assert mlkem.Param.Mlkem512.name()=="ML-KEM-512"
+assert mlkem.Param.from_name("ML-KEM-1024")==some(mlkem.Param.Mlkem1024)
+assert mlkem.Param.from_name("ML-KEM-2048").is_none()
+assert mlkem.Param.Mlkem512.ek_size()==800
+assert mlkem.Param.Mlkem768.ek_size()==1184
+assert mlkem.Param.Mlkem1024.ek_size()==1568
+assert mlkem.Param.Mlkem512.dk_size()==1632
+assert mlkem.Param.Mlkem768.dk_size()==2400
+assert mlkem.Param.Mlkem1024.dk_size()==3168
+assert mlkem.Param.Mlkem512.ct_size()==768
+assert mlkem.Param.Mlkem768.ct_size()==1088
+assert mlkem.Param.Mlkem1024.ct_size()==1568
+}

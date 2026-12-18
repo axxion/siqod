@@ -1,0 +1,535 @@
+// 5.12e: std.netplay over the deterministic network simulator: the same output on the interpreter, natively and in wasm.
+type Cl=netplay.Client[netplay.SimTransport]
+type Sv=netplay.Server[netplay.SimTransport]
+struct Rig{
+sim:netplay.SimNet
+c:Cl
+s:Sv
+cev:List[netplay.Event]
+sev:List[netplay.Event]
+}
+fn addr(text:Str)->net.Addr{
+net.addr(text).unwrap()
+}
+fn rig(sc:netplay.SimConfig,cc:netplay.Config,sc2:netplay.Config)->Rig!net{
+let sim=netplay.sim(sc)
+let s=netplay.listen(sim.endpoint(addr("10.0.0.2:7777")),sc2)
+let c=netplay.connect(sim.endpoint(addr("10.0.0.1:5000")),addr("10.0.0.2:7777"),cc)
+Rig{sim:sim,c:c,s:s,cev:[],sev:[]}
+}
+fn clean()->netplay.SimConfig{
+var c=netplay.sim_config()
+c.latency_ms=20
+c
+}
+fn lossy(seed:Int)->netplay.SimConfig{
+var c=netplay.sim_config()
+c.latency_ms=40
+c.jitter_ms=100
+c.loss_permille=100
+c.seed=seed
+c
+}
+impl Rig{
+// `n` steps of `dt` milliseconds: both peers poll, then the clock moves.
+fn run(mut self,n:Int,dt:Int)!net{
+for _i in 0..n{
+let now=self.sim.now()
+for e in self.c.poll(now){
+self.cev.push(e)
+}
+for e in self.s.poll(now){
+self.sev.push(e)
+}
+self.sim.advance(dt)
+}
+}
+fn messages(self,from_server:Bool,ch:Int)->List[Bytes]{
+var out:List[Bytes]=[]
+for e in if from_server{self.cev}else{self.sev}{
+match e{
+Message(_,c,d)=>{
+if c==ch{
+out.push(d)
+}
+}
+Connected(_)|Reconnected(_)|Disconnected(_,_)=>{}
+}
+}
+out
+}
+}
+fn msg(i:Int,pad:Int)->Bytes{
+Bytes.of([i&255,(i>>8)&255,(i>>16)&255,0]+[i%251]*pad)
+}
+fn idof(b:Bytes)->Int{
+b[0]|(b[1]<<8)|(b[2]<<16)
+}
+fn has(events:List[netplay.Event],what:netplay.Event)->Bool{
+events.any(|e|e==what)
+}
+fn big(n:Int,seed:Int)->Bytes{
+var v:List[Int]=[]
+for i in 0..n{
+v.push((i*7+seed+i/251)%256)
+}
+Bytes.of(v)
+}
+fn connects()!net!io{
+var r=rig(clean(),netplay.config(),netplay.config())
+r.run(100,2)
+print("connects: client {r.c.is_connected()} id {r.c.id()}; client events {r.cev.show()}; server events {r.sev.show()}")
+let _a=r.c.send(0,"hello".to_bytes())
+let _b=r.s.send(0,1,"world".to_bytes())
+let _d=r.c.send(5,"x".to_bytes())
+r.run(100,2)
+print("connects: {r.messages(false,0).show()} {r.messages(true,1).show()} bad channel {r.c.send(5,"x".to_bytes()).show()}")
+let st=r.c.stats()
+print("connects: rtt {st.rtt_ms} sent {st.packets_sent} lost {st.packets_lost} queued {st.queued}")
+r.c.disconnect()
+r.run(50,2)
+print("connects: after disconnect server {r.sev.show()} clients {r.s.clients().show()}")
+}
+fn ten_thousand()!net!io{
+var r=rig(lossy(7),netplay.config(),netplay.config())
+let total=10000
+var sent=0
+var ticks=0
+var got_s:List[Int]=[]
+var got_c:List[Int]=[]
+var uns:Set[Int]=Set.new()
+var seq_last=-1
+var seq_back=0
+var seq_n=0
+while ticks<100000 and(got_s.len()<total or got_c.len()<total or uns.len()<total){
+if r.c.is_connected()and sent<total{
+for _k in 0..5{
+if sent<total{
+let _r=r.c.send(0,msg(sent,sent%20))
+let _u=r.c.send(1,msg(sent,3))
+let _q=r.c.send(2,msg(sent,1))
+let _t=r.s.send(0,0,msg(sent,sent%7))
+sent+=1
+}
+}
+}
+r.run(1,2)
+for e in r.sev{
+match e{
+Message(_,ch,d)=>{
+if ch==0{
+got_s.push(idof(d))
+}else if ch==1{
+uns.insert(idof(d))
+}else{
+seq_n+=1
+if idof(d)<seq_last{
+seq_back+=1
+}
+seq_last=idof(d)
+}
+}
+Connected(_)|Reconnected(_)|Disconnected(_,_)=>{}
+}
+}
+for e in r.cev{
+match e{
+Message(_,ch,d)=>{
+if ch==0{
+got_c.push(idof(d))
+}
+}
+Connected(_)|Reconnected(_)|Disconnected(_,_)=>{}
+}
+}
+r.sev=[]
+r.cev=[]
+ticks+=1
+}
+var ordered=got_s.len()==total
+var ordered_c=got_c.len()==total
+for i in 0..total{
+if i<got_s.len()and got_s[i]!=i{
+ordered=false
+}
+if i<got_c.len()and got_c[i]!=i{
+ordered_c=false
+}
+}
+print("10000: server {got_s.len()} in order {ordered}; client {got_c.len()} in order {ordered_c}; unordered {uns.len()}; sequenced {seq_n>0} never older {seq_back==0}")
+let a=r.sim.counts()
+print("10000: datagrams sent {a.0} dropped {a.1>0} delivered {a.2>0}; trace {r.sim.trace()}; lost seen {r.c.stats().packets_lost>0}")
+}
+fn fragments()!net!io{
+var r=rig(lossy(3),netplay.config(),netplay.config())
+r.run(200,2)
+let a=big(100000,1)
+let b=big(150001,2)
+let u=big(5000,3)
+let _x=r.c.send(0,a)
+let _y=r.s.send(0,0,b)
+let _z=r.c.send(1,u)
+var t=0
+while t<20000 and(r.messages(false,0).is_empty()or r.messages(true,0).is_empty()or r.messages(false,1).is_empty()){
+r.run(1,2)
+t+=1
+}
+print("fragments: 100000 bytes whole {r.messages(false,0).first()==some(a)}; 150001 bytes whole {r.messages(true,0).first()==some(b)}; unordered 5000 bytes whole {r.messages(false,1).first()==some(u)}; once {r.messages(false,0).len()+r.messages(true,0).len()+r.messages(false,1).len()}")
+print("fragments: too big {r.c.send(0,big(2000000,0)).show()}; sequenced too big {r.c.send(2,big(5000,0)).show()}; sequenced fits {r.c.send(2,big(1000,0)).is_ok()}")
+}
+// The time of the first event of `who` satisfying `want`, polling in steps of 10 ms up to `limit`; -1 when none came.
+fn until(mut r:Rig,server:Bool,want:|netplay.Event|->Bool,limit:Int)->Int!net{
+var t=0
+while t<=limit{
+let seen=if server{r.sev}else{r.cev}
+if seen.any(want){
+return r.sim.now()
+}
+r.run(1,10)
+t+=10
+}
+-1
+}
+fn timeouts()!net!io{
+var dead=clean()
+dead.loss_permille=1000
+var r=rig(dead,netplay.config(),netplay.config())
+let t=until(mut r,false,|e|e==netplay.Event.Disconnected(0,netplay.Reason.ConnectFailed),10000)
+print("timeouts: connect to nobody fails at {t}")
+var r2=rig(clean(),netplay.config(),netplay.config())
+r2.run(50,10)
+r2.sim.set_config(dead)
+let t1=until(mut r2,false,|e|e==netplay.Event.Disconnected(0,netplay.Reason.Timeout),10000)
+let t2=until(mut r2,true,|e|e==netplay.Event.Disconnected(0,netplay.Reason.Timeout),10000)
+print("timeouts: client lost the server at {t1}, server lost the client at {t2}, connected {r2.c.is_connected()}")
+var r3=rig(clean(),netplay.config(),netplay.config())
+r3.run(2000,10)
+let st=r3.c.stats()
+print("timeouts: idle for 20 s, still connected {r3.c.is_connected()} and {r3.s.clients().show()}, keep-alives {st.packets_sent>=60 and st.packets_sent<=120}")
+}
+fn spoofing()!net!io{
+let atk=addr("10.0.0.9:6666")
+let sa=addr("10.0.0.2:7777")
+let ca=addr("10.0.0.1:5000")
+var r=rig(clean(),netplay.config(),netplay.config())
+r.sim.record(true)
+// Garbage, another protocol, a flipped byte: nothing answers.
+let before=r.sim.counts().0
+r.sim.inject(atk,sa,Bytes.of([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]))
+r.sim.inject(atk,sa,big(1200,5))
+r.sim.inject(atk,sa,Bytes.of([]))
+r.run(20,2)
+var answers=0
+for d in r.sim.recorded(){
+if d.1==atk{
+answers+=1
+}
+}
+print("spoofing: garbage gets {answers} answers, {before} datagrams were sent before it")
+r.run(100,2)
+let log=r.sim.recorded()
+// The client's first datagram is a request, as big as 400 bytes of padding make it; sent again from another address, the answer is small.
+var req=Bytes.of([])
+for d in log{
+if d.0==ca and req.is_empty(){
+req=d.2
+}
+}
+let n0=r.sim.recorded().len()
+r.sim.inject(atk,sa,req)
+r.run(20,2)
+var answer=0
+for d in r.sim.recorded().drop(n0+1){
+if d.1==atk{
+answer=d.2.len()
+}
+}
+print("spoofing: request {req.len()} bytes, answer to the forged address {answer} bytes, clients {r.s.clients().show()}")
+// The response of the real client, replayed from another address: the cookie is for the first, so nobody joins.
+var resp=Bytes.of([])
+for d in log{
+if d.0==ca and d.2.len()<200 and resp.is_empty()and d.2[4]==3{
+resp=d.2
+}
+}
+r.sim.inject(atk,sa,resp)
+r.run(20,2)
+print("spoofing: response of {resp.len()} bytes replayed by another address: clients {r.s.clients().show()} addr {r.s.addr_of(0).unwrap()==ca}")
+// Damaged copies of a data packet, one from a stranger, and the packet itself twice.
+let _m=r.c.send(0,"once".to_bytes())
+r.run(30,2)
+var data=Bytes.of([])
+for d in r.sim.recorded(){
+if d.0==ca and d.2.len()>20 and d.2[4]==5 and data.is_empty()and d.2.len()<100{
+data=d.2
+}
+}
+let seen0=r.messages(false,0).len()
+var flipped=data.to_list()
+flipped[data.len()-6]=(flipped[data.len()-6]+1)%256
+r.sim.inject(ca,sa,Bytes.of(flipped))
+r.sim.inject(atk,sa,data)
+r.sim.inject(ca,sa,data)
+r.sim.inject(ca,sa,data)
+r.run(30,2)
+print("spoofing: data packet {data.len()} bytes, delivered once: {seen0==1 and r.messages(false,0).len()==1}")
+r.sim.inject(ca,sa,Bytes.of([data[0],data[1],data[2],data[3],5]+[9]*12))
+r.run(10,2)
+print("spoofing: still connected {r.c.is_connected()} clients {r.s.clients().show()} events {r.sev.len()}")
+}
+fn encryption()!net!io{
+var pc=netplay.config()
+pc.encrypt=true
+var r=rig(clean(),pc,netplay.config())
+r.sim.record(true)
+r.run(100,2)
+let secret="SECRET-SECRET-SECRET-SECRET".to_bytes()
+let _a=r.c.send(0,secret)
+let _b=r.s.send(0,0,big(4000,9))
+r.run(100,2)
+var leaks=0
+for d in r.sim.recorded(){
+if d.2.find(secret,0).is_some(){
+leaks+=1
+}
+}
+print("encryption: connected {r.c.is_connected()}; server got {r.messages(false,0).first()==some(secret)}; client got 4000 bytes {r.messages(true,0).first()==some(big(4000,9))}; datagrams with the plain text {leaks}")
+var plain=rig(clean(),netplay.config(),netplay.config())
+plain.sim.record(true)
+plain.run(100,2)
+let _c=plain.c.send(0,secret)
+plain.run(50,2)
+var seen=0
+for d in plain.sim.recorded(){
+if d.2.find(secret,0).is_some(){
+seen+=1
+}
+}
+print("encryption: without it the text is seen in {seen} datagram")
+// A flipped byte, and a datagram sent again.
+var data=Bytes.of([])
+for d in r.sim.recorded(){
+if d.0==addr("10.0.0.1:5000")and d.2[4]==5 and d.2.len()>40 and data.is_empty(){
+data=d.2
+}
+}
+let n=r.messages(false,0).len()
+var flipped=data.to_list()
+flipped[data.len()-3]=(flipped[data.len()-3]+1)%256
+r.sim.inject(addr("10.0.0.1:5000"),addr("10.0.0.2:7777"),Bytes.of(flipped))
+r.sim.inject(addr("10.0.0.1:5000"),addr("10.0.0.2:7777"),data)
+r.run(30,2)
+print("encryption: flipped byte and replay deliver {r.messages(false,0).len()-n} messages")
+let _d=r.c.send(0,"after".to_bytes())
+r.run(30,2)
+print("encryption: still works {r.messages(false,0).len()-n==1}")
+// A shared secret that differs: no connection.
+var a=netplay.config()
+a.encrypt=true
+a.psk="one".to_bytes()
+var b=netplay.config()
+b.psk="two".to_bytes()
+var w=rig(clean(),a,b)
+let t=until(mut w,false,|e|e==netplay.Event.Disconnected(0,netplay.Reason.ConnectFailed),10000)
+print("encryption: other secret: client gives up at {t}, connected {w.c.is_connected()}")
+// A server that wants encryption, and one that is full.
+var strict=netplay.config()
+strict.require_encrypt=true
+var x=rig(clean(),netplay.config(),strict)
+x.run(100,2)
+print("encryption: plain client of a strict server: {x.cev.show()}")
+var one=netplay.config()
+one.max_clients=1
+var y=rig(clean(),netplay.config(),one)
+y.run(100,2)
+var o=netplay.connect(y.sim.endpoint(addr("10.0.0.7:1")),addr("10.0.0.2:7777"),netplay.config())
+var oev:List[netplay.Event]=[]
+for _i in 0..100{
+let now=y.sim.now()
+for e in o.poll(now){
+oev.push(e)
+}
+for _e in y.c.poll(now){
+}
+for _e in y.s.poll(now){
+}
+y.sim.advance(2)
+}
+print("encryption: second client of a full server: {oev.show()}")
+}
+fn comings_and_goings()!net!io{
+var r=rig(clean(),netplay.config(),netplay.config())
+r.run(100,2)
+let token=r.c.token()
+print("coming: id {r.c.id()} token known {token!=0}")
+let _a=r.c.send(0,"one".to_bytes())
+r.run(50,2)
+// The client's program ends without a word; another address with the token is the same player.
+var cfg=netplay.config()
+cfg.token=token
+var back=netplay.connect(r.sim.endpoint(addr("10.0.0.3:5001")),addr("10.0.0.2:7777"),cfg)
+var bev:List[netplay.Event]=[]
+for _i in 0..100{
+let now=r.sim.now()
+for e in back.poll(now){
+bev.push(e)
+}
+for e in r.s.poll(now){
+r.sev.push(e)
+}
+r.sim.advance(2)
+}
+let _b=back.send(0,"two".to_bytes())
+for _i in 0..50{
+let now=r.sim.now()
+for _e in back.poll(now){
+}
+for e in r.s.poll(now){
+r.sev.push(e)
+}
+r.sim.advance(2)
+}
+print("coming: server {r.sev.show()}; new client id {back.id()} events {bev.show()} token same {back.token()==token}")
+back.disconnect()
+for _i in 0..20{
+for e in r.s.poll(r.sim.now()){
+r.sev.push(e)
+}
+r.sim.advance(2)
+}
+print("coming: goodbye: {r.sev.drop(4).show()} clients {r.s.clients().show()}")
+}
+fn crowd()!net!io{
+let sim=netplay.sim(clean())
+let sa=addr("10.0.0.2:7777")
+var s=netplay.listen(sim.endpoint(sa),netplay.config())
+var cs:List[Cl]=[]
+for i in 0..6{
+cs.push(netplay.connect(sim.endpoint(addr("10.0.1.{i}:4000")),sa,netplay.config()))
+}
+var got:List[List[Str]]=[]
+for _i in 0..6{
+got.push([])
+}
+var ids:Set[Int]=Set.new()
+for step in 0..200{
+let now=sim.now()
+for i in 0..6{
+for e in cs[i].poll(now){
+match e{
+Connected(id)=>{
+let _r=cs[i].send(0,"hi from {id}".to_bytes())
+}
+Message(_,_,d)=>got[i].push(d.text().unwrap_or("?"))
+Reconnected(_)|Disconnected(_,_)=>{}
+}
+}
+}
+for e in s.poll(now){
+match e{
+Connected(id)=>{
+ids.insert(id)
+}
+Message(id,_,d)=>{
+if d.text().unwrap_or("")=="hi from {id}"{
+let _n=s.broadcast(1,"tick {step}".to_bytes())
+}
+}
+Reconnected(_)|Disconnected(_,_)=>{}
+}
+}
+sim.advance(5)
+}
+print("crowd: ids {ids.to_list().show()} clients {s.clients().len()}; each got {got.map(_.len()).show()}")
+}
+fn bad_networks()!net!io{
+var cfg=netplay.sim_config()
+cfg.latency_ms=30
+cfg.jitter_ms=40
+cfg.loss_permille=50
+cfg.dup_permille=200
+cfg.reorder_permille=300
+cfg.reorder_ms=200
+cfg.seed=21
+var r=rig(cfg,netplay.config(),netplay.config())
+r.run(300,2)
+for i in 0..400{
+let _a=r.c.send(0,msg(i,2))
+let _b=r.c.send(1,msg(i,2))
+let _c=r.c.send(2,msg(i,2))
+r.run(2,2)
+}
+r.run(3000,2)
+var ordered=true
+let o=r.messages(false,0)
+for i in 0..o.len(){
+if idof(o[i])!=i{
+ordered=false
+}
+}
+var seen:Set[Int]=Set.new()
+var dup=0
+for d in r.messages(false,1){
+if not seen.insert(idof(d)){
+dup+=1
+}
+}
+var last=-1
+var older=0
+for d in r.messages(false,2){
+if idof(d)<=last{
+older+=1
+}
+last=idof(d)
+}
+print("bad network: ordered {o.len()} in order {ordered}; unordered {seen.len()} duplicates {dup}; sequenced never older {older==0}")
+// A cap on the bandwidth.
+var slow=clean()
+slow.bandwidth=50000
+var s=rig(slow,netplay.config(),netplay.config())
+s.run(100,2)
+let t0=s.sim.now()
+let _x=s.c.send(0,big(100000,4))
+var t=0
+while s.messages(false,0).is_empty()and t<20000{
+s.run(1,5)
+t+=1
+}
+let took=s.sim.now()-t0
+print("bad network: 100000 bytes through 50000 bytes a second took {took>=2000 and took<6000} {s.messages(false,0).first()==some(big(100000,4))}")
+}
+fn deterministic()!net!io{
+var traces:List[Int]=[]
+for seed in[11,11,12]{
+var r=rig(lossy(seed),netplay.config(),netplay.config())
+r.run(200,2)
+for i in 0..300{
+let _a=r.c.send(0,msg(i,4))
+let _b=r.s.send(0,1,msg(i,4))
+r.run(1,4)
+}
+r.run(2000,2)
+traces.push(r.sim.trace())
+}
+print("deterministic: same seed same trace {traces[0]==traces[1]}, other seed other trace {traces[0]!=traces[2]}; {traces[0]}")
+}
+pub fn main()!net!io{
+let only=args()
+let names=["connects","ten_thousand","fragments","timeouts","spoofing","encryption","coming","crowd","bad_networks","deterministic"]
+for(k,name)in names.enumerate(){
+if only.is_empty()or only.contains(name){
+match k{
+0=>connects()
+1=>ten_thousand()
+2=>fragments()
+3=>timeouts()
+4=>spoofing()
+5=>encryption()
+6=>comings_and_goings()
+7=>crowd()
+8=>bad_networks()
+_=>deterministic()
+}
+}
+}
+}

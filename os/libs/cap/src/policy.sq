@@ -1,0 +1,137 @@
+// Siqod Effect -> Kernel Capability lowering and Meta's Agents Rule of Two policy check.
+use pkg.cspace
+@derive(Eq,Show)
+pub enum EffectSpec{
+FsRead(Str)
+FsWrite(Str)
+Net(Str)
+Secret(Str)
+Device(Int)
+UntrustedInput
+}
+@derive(Eq,Show)
+pub struct RuleOfTwoReport{
+pub private_read:Bool
+pub untrusted_input:Bool
+pub egress_or_mutate:Bool
+pub violated:Bool
+}
+/// Evaluate Meta's Agents Rule of Two on a declared effect list.
+/// Violation occurs when all three legs (private_read, untrusted_input, egress_or_mutate) hold.
+pub fn check_rule_of_two(effects:List[EffectSpec])->RuleOfTwoReport{
+var priv=false
+var untrusted=false
+var egress=false
+for e in effects{
+match e{
+FsRead(_)=>priv=true
+Secret(_)=>priv=true
+UntrustedInput=>untrusted=true
+FsWrite(_)=>egress=true
+Net(_)=>{
+untrusted=true
+egress=true
+}
+Device(_)=>egress=true
+}
+}
+RuleOfTwoReport{private_read:priv,untrusted_input:untrusted,egress_or_mutate:egress,violated:priv and untrusted and egress}
+}
+/// Lower a validated Siqod effect ceiling into an initial kernel CSpace.
+/// Refuses unattended Rule of Two violations unless `human_approved` is true.
+pub fn lower_effects(effects:List[EffectSpec],human_approved:Bool)->Res[cspace.CSpace,Str]{
+let r=check_rule_of_two(effects)
+if r.violated and not human_approved{
+return err("Rule of Two violation: private read + untrusted input + egress/mutation requires human approval")
+}
+var cs=cspace.new_cspace()
+for e in effects{
+match e{
+FsRead(p)=>{
+let _h=cspace.insert(mut cs,cspace.CapKind.FsRead(p),cspace.RIGHT_READ)
+}
+FsWrite(p)=>{
+let _h=cspace.insert(mut cs,cspace.CapKind.FsWrite(p),cspace.RIGHT_WRITE)
+}
+Net(host)=>{
+let _h=cspace.insert(mut cs,cspace.CapKind.Net(host),cspace.RIGHT_READ|cspace.RIGHT_WRITE)
+}
+Secret(k)=>{
+let _h=cspace.insert(mut cs,cspace.CapKind.Secret(k),cspace.RIGHT_READ)
+}
+Device(bdf)=>{
+let _h=cspace.insert(mut cs,cspace.CapKind.Device(bdf),cspace.RIGHT_READ|cspace.RIGHT_WRITE)
+}
+UntrustedInput=>{
+let _h=cspace.insert(mut cs,cspace.CapKind.UntrustedInput,cspace.RIGHT_READ)
+}
+}
+}
+ok(cs)
+}
+test"rule of two blocks private read + untrusted input + egress without approval"{
+let danger=[EffectSpec.Secret("api_key"),EffectSpec.UntrustedInput,EffectSpec.FsWrite("/out")]
+let rep=check_rule_of_two(danger)
+assert rep.violated
+assert lower_effects(danger,false).is_err()
+// Explicit out-of-band human approval allows lowering
+let cs=lower_effects(danger,true).unwrap()
+assert cs.slots.len()==3
+}
+test"rule of two blocks secret + net without approval (net implies untrusted + egress)"{
+let exfil=[EffectSpec.FsRead("/private"),EffectSpec.Net("example.com")]
+assert check_rule_of_two(exfil).violated
+assert lower_effects(exfil,false).is_err()
+}
+test"rule of two blocks secret + untrusted input + device without approval (F-008)"{
+let dev_danger=[EffectSpec.Secret("api_key"),EffectSpec.UntrustedInput,EffectSpec.Device(0x1001)]
+let rep=check_rule_of_two(dev_danger)
+assert rep.private_read and rep.untrusted_input and rep.egress_or_mutate and rep.violated
+assert lower_effects(dev_danger,false).is_err()
+// Explicit human approval still permits lowering
+assert lower_effects(dev_danger,true).is_ok()
+}
+test"rule of two allows any two of three legs"{
+// Private read + local write (no untrusted input) -> allowed
+let a=[EffectSpec.FsRead("/docs"),EffectSpec.FsWrite("/out")]
+assert not check_rule_of_two(a).violated
+assert lower_effects(a,false).is_ok()
+// Untrusted input + private read (no egress/write) -> allowed
+let b=[EffectSpec.FsRead("/docs"),EffectSpec.UntrustedInput]
+assert not check_rule_of_two(b).violated
+assert lower_effects(b,false).is_ok()
+// Pure domain (no effects) -> empty CSpace
+let c=lower_effects([],false).unwrap()
+assert c.slots.is_empty()
+}
+test"T2 R4-F-014: every op 1..10 has a capability requirement and lower_effects loses no effect"{
+var op:U64=1
+while op<=10{
+assert cspace.op_required(op).is_ok()
+op+=1
+}
+assert cspace.op_required(0).is_err()
+assert cspace.op_required(11).is_err()
+assert cspace.op_required(999).is_err()
+let all_effects=[EffectSpec.FsRead("/a"),EffectSpec.FsWrite("/b"),EffectSpec.FsWrite("/dev/console"),EffectSpec.Net("10.0.2.2"),EffectSpec.Secret("k"),EffectSpec.Device(0x10),EffectSpec.UntrustedInput]
+let cs=lower_effects(all_effects,true).unwrap()
+assert cs.slots.len()==all_effects.len()
+var mapped=0
+for e in cs.slots{
+let k=cspace.cap_kind_to_kernel(e.kind,e.rights).unwrap()
+assert k.0!=cspace.KIND_NONE
+mapped+=1
+}
+assert mapped==all_effects.len()
+}
+prop"T3: derive_child_caps never exceeds parent rights"(p_fs:U8,p_net:U8,r_fs:U8,r_net:U8){
+let pf=(p_fs&31).to[U64]()
+let pn=(p_net&31).to[U64]()
+let rf=(r_fs&31).to[U64]()
+let rn=(r_net&31).to[U64]()
+let parent=[(cspace.KIND_FS,pf),(cspace.KIND_NET,pn)]
+let req=[(cspace.KIND_FS,rf),(cspace.KIND_NET,rn)]
+let res=cspace.derive_child_caps(parent,req)
+let allowed=((rf&~pf)==0)and((rn&~pn)==0)
+assert res.is_ok()==allowed
+}

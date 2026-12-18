@@ -1,0 +1,80 @@
+// Runs a script (src/script.sq) over a connection to a server: `siq run src/run.sq -- PORT SCRIPT [fixed|random] [TLS [PASSWORD]]`.
+// `fixed`: the SCRAM nonce is fixed, so that a recording of the exchange can be replayed. TLS: `prefer` or `require`, TLS 1.3 with
+// the certificate not checked, or `require-verify`, checked. Prints what came back, for the file in `expected`.
+use pkg.script
+use std.pg
+fn options(port:Int,fixed:Bool,tlsmode:Str,password:Str)->pg.Options{
+var o=pg.options()
+o.port=port
+o.user="siq"
+o.password=if password==""{"siqtestpw"}else{password}
+o.database="postgres"
+o.timeout=20000
+o.params=[("TimeZone","UTC"),("application_name","siq")]
+if fixed{
+o.nonce=Bytes.of([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18])
+}
+if tlsmode=="prefer"{
+o.ssl=pg.Ssl.Prefer
+o.tls.verify=false
+}else if tlsmode=="require-verify"{
+o.ssl=pg.Ssl.Require
+}else if tlsmode=="require"{
+o.ssl=pg.Ssl.Require
+o.tls.verify=false
+}
+o
+}
+fn main()->Res[(),Str]!io{
+let port=arg(0).int()
+let text=fs.read_text(arg(1)).map_err(|e|"{e}")?
+let fixed=arg(2)=="fixed"
+let tlsmode=arg(3)
+let password=arg(4)
+var c=match pg.connect(options(port,fixed,tlsmode,password)){
+ok(c)=>c
+err(e)=>return err("connect: {script.show_err(e)}")
+}
+let printed=script.play(text,|op|{
+match op{
+script.Op.Query(s)=>match c.query(s){
+ok(sets)=>ok(script.Out.Sets(sets))
+err(e)=>err(e)
+}
+script.Op.Exec(s,vs)=>match c.exec(s,vs){
+ok(r)=>ok(script.Out.One(r))
+err(e)=>err(e)
+}
+script.Op.Prepare(n,s)=>match c.prepare(n,s){
+ok(st)=>ok(script.Out.Stm(st))
+err(e)=>err(e)
+}
+script.Op.Run(n,vs)=>match c.run(n,vs){
+ok(r)=>ok(script.Out.One(r))
+err(e)=>err(e)
+}
+script.Op.CloseStmt(n)=>match c.close_statement(n){
+ok(_)=>ok(script.Out.Done)
+err(e)=>err(e)
+}
+script.Op.CopyIn(s,d)=>match c.copy_in(s,d){
+ok(r)=>ok(script.Out.One(r))
+err(e)=>err(e)
+}
+script.Op.Notices=>ok(script.Out.Text("notices {c.take_notices().map(|n|"{n.severity}/{n.code}").join(",")}"))
+script.Op.Notifications=>ok(script.Out.Text("notifications {c.take_notifications().map(|n|"{n.channel}:{n.payload}").join(",")}"))
+script.Op.Status=>ok(script.Out.Text("status in_transaction={c.in_transaction()} failed={c.transaction_failed()}"))
+script.Op.Wait=>match c.wait_notification(){
+ok(n)=>ok(script.Out.Text("notification {n.channel}:{n.payload}"))
+err(e)=>err(e)
+}
+script.Op.Close=>{
+c.close()
+ok(script.Out.Done)
+}
+}
+})
+io.write(printed)
+c.close()
+ok(())
+}

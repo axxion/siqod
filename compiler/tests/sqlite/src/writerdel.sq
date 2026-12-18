@@ -1,0 +1,414 @@
+// The table b-tree writer, delete and update side (9.237), on a memory disk: rows go out and change as a model says, overflow chains and emptied pages go to the free list and are
+// used again, a rowid moves, a refused change leaves a transaction as it was, damaged files never trap the writer.
+// The same operations on real files are checked by Python in `writerio.sq`; the model and crash campaigns with deletes and updates are `writercamp.sq`.
+use std.fs
+use std.sqlite
+use pkg.wlib
+use pkg.dump
+
+fn read_all(path:Str)->Bytes!fs{
+let f=fs.open(path).unwrap()
+let n=f.len().unwrap()
+let b=f.read_exact_at(0,n).unwrap()
+f.close().unwrap()
+b
+}
+fn rows_of(path:Str)->List[(Int,List[sqlite.Value])]!fs{
+let db=sqlite.from_bytes(read_all(path)).unwrap()
+db.scan_with_rowid("t").unwrap()
+}
+fn model_rows(model:Map[Int,List[sqlite.Value]])->List[(Int,List[sqlite.Value])]{
+var want:List[(Int,List[sqlite.Value])]=[]
+for k in model.keys().sorted(){
+want.push((k,model.get(k).unwrap()))
+}
+want
+}
+fn same_rows(got:List[(Int,List[sqlite.Value])],want:List[(Int,List[sqlite.Value])])->Bool{
+if got.len()!=want.len(){
+return false
+}
+for i in 0..got.len(){
+if got[i].0!=want[i].0 or wlib.row_text(got[i].1)!=wlib.row_text(want[i].1){
+return false
+}
+}
+true
+}
+fn row(id:Int,a:sqlite.Value,b:sqlite.Value)->List[sqlite.Value]{
+[sqlite.Value.Int(id),a,b]
+}
+// The free list is as long as the header says and no page is in it twice: `free_listed` follows the trunks.
+fn check_free(path:Str,ps:Int)->Int!fs{
+let bytes=read_all(path)
+let listed=wlib.free_listed(bytes,ps)
+assert listed==wlib.be32(bytes,36)
+assert bytes.len()%ps==0
+assert wlib.audit(bytes,ps,0,[1,2,3])==""
+assert wlib.be32(bytes,28)==bytes.len()/ps
+listed
+}
+test"every row of a table goes out in a random order, in transactions and out of them, and the pages come back to the free list"{
+for ps in [512,1024,4096]{
+with fs=fs.memory(){
+var p=wlib.make_db("w.db",ps,512).unwrap()
+var model:Map[Int,List[sqlite.Value]]=Map.new()
+var r=wlib.Rng{s:ps+3}
+let n=if ps==512{700}else if ps==1024{500}else{600}
+for i in 1..n+1{
+let a=sqlite.Value.Text(wlib.text_of(i,30+r.below(150)))
+let b=sqlite.Value.Int(i*7)
+let id=p.insert_record(2,some(i),[sqlite.Value.Null,a,b]).unwrap()
+model.insert(id,row(id,a,b))
+}
+let before=read_all("w.db").len()/ps
+assert before>10
+// the order: a shuffle of the rowids
+var ids:List[Int]=model.keys().sorted()
+var k=ids.len()-1
+while k>0{
+let j=r.below(k+1)
+let t=ids[k]
+ids.set(k,ids[j])
+ids.set(j,t)
+k-=1
+}
+var gone=0
+for id in ids{
+if gone%5==0{
+p.begin().unwrap()
+}
+assert p.delete_record(2,id).unwrap()
+// a second delete of the same row finds nothing
+assert not p.delete_record(2,id).unwrap()
+model.remove(id)
+gone+=1
+if gone%5==0 or gone==ids.len(){
+p.commit().unwrap()
+}
+if gone%60==0{
+assert same_rows(rows_of("w.db"),model_rows(model))
+}
+}
+assert model.len()==0
+assert rows_of("w.db").len()==0
+let bytes=read_all("w.db")
+// the file did not shrink; the table is an empty leaf on page 2 and every other page but the three of the schema is on the free list
+assert bytes.len()/ps==before
+assert bytes[(2-1)*ps]==13
+assert wlib.be32(bytes,28)==before
+let listed=check_free("w.db",ps)
+assert listed==before-3
+// and they are used again: the same rows go in without the file growing
+for i in 1..n+1{
+let _x=p.insert_record(2,some(i),[sqlite.Value.Null,sqlite.Value.Text(wlib.text_of(i,30+r.below(150))),sqlite.Value.Null]).unwrap()
+}
+assert read_all("w.db").len()/ps<=before+2
+let _l=check_free("w.db",ps)
+}
+}
+}
+test"a table that lost nine rows of ten gives back most of its pages: neighbouring leaves are merged"{
+for ps in [512,1024,4096]{
+var in_use:List[Int]=[]
+for merge in [true,false]{
+with fs=fs.memory(){
+var p=wlib.make_db("w.db",ps,512).unwrap()
+if not merge{
+p=p.with_writer_mutant(10)
+}
+let n=if ps==512{3000}else{4000}
+var i=1
+while i<=n{
+p.begin().unwrap()
+for _k in 0..500{
+if i>n{
+break
+}
+let _x=p.insert_record(2,some(i),[sqlite.Value.Null,sqlite.Value.Text("r{i}-"+"x".repeat((i*37)%100)),sqlite.Value.Int(i)]).unwrap()
+i+=1
+}
+p.commit().unwrap()
+}
+let full=read_all("w.db").len()/ps
+var model:Map[Int,List[sqlite.Value]]=Map.new()
+i=1
+while i<=n{
+p.begin().unwrap()
+for _k in 0..500{
+if i>n{
+break
+}
+if(((i*2654435761)&4294967295)>>16)%100<10{
+model.insert(i,row(i,sqlite.Value.Text("r{i}-"+"x".repeat((i*37)%100)),sqlite.Value.Int(i)))
+}else{
+assert p.delete_record(2,i).unwrap()
+}
+i+=1
+}
+p.commit().unwrap()
+}
+assert same_rows(rows_of("w.db"),model_rows(model))
+let bytes=read_all("w.db")
+assert bytes.len()/ps==full
+assert wlib.audit(bytes,ps,0,[1,2,3])==""
+in_use.push(full-wlib.be32(bytes,36))
+}
+}
+// with the merge, less than half of the pages that stay in use without it
+assert in_use[0]*2<in_use[1]
+}
+}
+test"a row with an overflow chain gives its pages back, an update frees the old chain and takes the new one"{
+for ps in [512,4096]{
+with fs=fs.memory(){
+var p=wlib.make_db("w.db",ps,512).unwrap()
+let u=ps
+let big=sqlite.Value.Text(wlib.text_of(1,3*u))
+let _a=p.insert_record(2,some(1),[sqlite.Value.Null,sqlite.Value.Text("small"),sqlite.Value.Null]).unwrap()
+let _b=p.insert_record(2,some(2),[sqlite.Value.Null,big,sqlite.Value.Null]).unwrap()
+let _c=p.insert_record(2,some(3),[sqlite.Value.Null,sqlite.Value.Text("small"),sqlite.Value.Null]).unwrap()
+let pages=read_all("w.db").len()/ps
+assert pages>=6
+assert check_free("w.db",ps)==0
+// the chain of row 2 is on the free list after the delete
+assert p.delete_record(2,2).unwrap()
+let freed=check_free("w.db",ps)
+assert freed>=3
+assert read_all("w.db").len()/ps==pages
+// a row of the same size takes them again, the file does not grow
+let _d=p.insert_record(2,some(2),[sqlite.Value.Null,big,sqlite.Value.Null]).unwrap()
+assert read_all("w.db").len()/ps==pages
+assert check_free("w.db",ps)==0
+// update: to a shorter text (fewer pages), to a longer one, to a small one and back
+let mid=sqlite.Value.Text(wlib.text_of(2,u+u/2))
+assert p.update_record(2,2,none,[sqlite.Value.Null,mid,sqlite.Value.Int(5)]).unwrap()
+let f1=check_free("w.db",ps)
+assert f1>=1
+assert read_all("w.db").len()/ps==pages
+let huge=sqlite.Value.Text(wlib.text_of(3,6*u))
+assert p.update_record(2,2,none,[sqlite.Value.Null,huge,sqlite.Value.Int(6)]).unwrap()
+assert check_free("w.db",ps)<f1
+assert p.update_record(2,2,none,[sqlite.Value.Null,sqlite.Value.Text("tiny"),sqlite.Value.Int(7)]).unwrap()
+assert check_free("w.db",ps)>=5
+var model:Map[Int,List[sqlite.Value]]=Map.new()
+model.insert(1,row(1,sqlite.Value.Text("small"),sqlite.Value.Null))
+model.insert(2,row(2,sqlite.Value.Text("tiny"),sqlite.Value.Int(7)))
+model.insert(3,row(3,sqlite.Value.Text("small"),sqlite.Value.Null))
+assert same_rows(rows_of("w.db"),model_rows(model))
+// the update of a row that is not there
+assert not p.update_record(2,99,none,[sqlite.Value.Null,sqlite.Value.Text("x"),sqlite.Value.Null]).unwrap()
+assert same_rows(rows_of("w.db"),model_rows(model))
+}
+}
+}
+test"an update can change the rowid, a rowid in use is refused and nothing changes"{
+with fs=fs.memory(){
+var p=wlib.make_db("w.db",512,512).unwrap()
+var model:Map[Int,List[sqlite.Value]]=Map.new()
+for i in 1..200{
+let a=sqlite.Value.Text(wlib.text_of(i,50))
+let _x=p.insert_record(2,some(i*10),[sqlite.Value.Null,a,sqlite.Value.Int(i)]).unwrap()
+model.insert(i*10,row(i*10,a,sqlite.Value.Int(i)))
+}
+// 50 -> 55 (between two rows), 10 -> 5000 (past the end), 1990 -> -4 (before the first)
+for(old,new)in [(50,55),(10,5000),(1990,-4)]{
+let r=model.get(old).unwrap()
+assert p.update_record(2,old,some(new),[sqlite.Value.Null,r[1],r[2]]).unwrap()
+model.remove(old)
+model.insert(new,row(new,r[1],r[2]))
+assert same_rows(rows_of("w.db"),model_rows(model))
+}
+let before=read_all("w.db")
+match p.update_record(2,60,some(70),[sqlite.Value.Null,sqlite.Value.Text("x"),sqlite.Value.Null]){
+ok(_)=>assert false
+err(e)=>{
+match e{
+Constraint(_)=>{}
+_=>assert false
+}
+}
+}
+assert read_all("w.db").to_list()==before.to_list()
+assert same_rows(rows_of("w.db"),model_rows(model))
+// inside a transaction a refused update changes nothing of it, a later one goes through
+p.begin().unwrap()
+assert p.delete_record(2,80).unwrap()
+model.remove(80)
+assert p.update_record(2,60,some(70),[sqlite.Value.Null,sqlite.Value.Text("x"),sqlite.Value.Null]).is_err()
+assert p.update_record(2,60,some(80),[sqlite.Value.Null,sqlite.Value.Text("moved"),sqlite.Value.Null]).unwrap()
+model.remove(60)
+model.insert(80,row(80,sqlite.Value.Text("moved"),sqlite.Value.Null))
+p.commit().unwrap()
+assert same_rows(rows_of("w.db"),model_rows(model))
+// a rollback undoes deletes and updates
+p.begin().unwrap()
+for i in 1..60{
+let _g=p.delete_record(2,i*10)
+}
+p.rollback().unwrap()
+assert same_rows(rows_of("w.db"),model_rows(model))
+let _l=check_free("w.db",512)
+}
+}
+test"a row that grows past its page splits the page, one that shrinks stays"{
+with fs=fs.memory(){
+var p=wlib.make_db("w.db",512,512).unwrap()
+var model:Map[Int,List[sqlite.Value]]=Map.new()
+var r=wlib.Rng{s:99}
+for i in 1..300{
+let a=sqlite.Value.Text(wlib.text_of(i,20))
+let _x=p.insert_record(2,some(i),[sqlite.Value.Null,a,sqlite.Value.Null]).unwrap()
+model.insert(i,row(i,a,sqlite.Value.Null))
+}
+let pages=read_all("w.db").len()/512
+for _k in 0..400{
+let id=1+r.below(299)
+let n=if r.below(3)==0{400}else{r.below(40)}
+let a=sqlite.Value.Text(wlib.text_of(r.next(),n))
+assert p.update_record(2,id,none,[sqlite.Value.Null,a,sqlite.Value.Int(id)]).unwrap()
+model.insert(id,row(id,a,sqlite.Value.Int(id)))
+}
+assert same_rows(rows_of("w.db"),model_rows(model))
+assert read_all("w.db").len()/512>pages
+let _l=check_free("w.db",512)
+}
+}
+test"delete_row and update_row know the table; the integer primary key gives the rowid"{
+with fs=fs.memory(){
+var p=wlib.make_db("w.db",1024,512).unwrap()
+let s=sqlite.Value.Text("a")
+let _a=p.insert_row("t",[sqlite.Value.Int(5),s,sqlite.Value.Null]).unwrap()
+let _b=p.insert_row("t",[sqlite.Value.Int(6),s,sqlite.Value.Null]).unwrap()
+assert p.update_row("t",5,[sqlite.Value.Int(9),sqlite.Value.Text("b"),sqlite.Value.Int(1)]).unwrap()
+assert p.update_row("t",6,[sqlite.Value.Null,sqlite.Value.Text("c"),sqlite.Value.Int(2)]).unwrap()
+assert not p.update_row("t",5,[sqlite.Value.Null,s,s]).unwrap()
+assert p.update_row("t",9,[sqlite.Value.Int(6),s,s]).is_err()
+assert p.delete_row("t",6).unwrap()
+assert not p.delete_row("t",6).unwrap()
+var model:Map[Int,List[sqlite.Value]]=Map.new()
+model.insert(9,row(9,sqlite.Value.Text("b"),sqlite.Value.Int(1)))
+assert same_rows(rows_of("w.db"),model_rows(model))
+// wrong arguments
+assert p.delete_row("nope",1).is_err()
+assert p.update_row("t",9,[sqlite.Value.Text("x"),s,s]).is_err()
+assert p.update_row("t",9,[sqlite.Value.Null]).is_err()
+assert p.update_record(2,9,none,[]).is_err()
+assert p.delete_record(1000,1).is_err()
+assert p.delete_record(0,1).is_err()
+assert same_rows(rows_of("w.db"),model_rows(model))
+// the rowid 2^63-1 and the smallest
+let big=9223372036854775807
+let small=-9223372036854775807-1
+let _c=p.insert_record(2,some(big),[sqlite.Value.Null,s,s]).unwrap()
+let _d=p.insert_record(2,some(small),[sqlite.Value.Null,s,s]).unwrap()
+assert p.update_record(2,big,some(0),[sqlite.Value.Null,s,s]).unwrap()
+assert p.delete_record(2,small).unwrap()
+assert p.delete_record(2,0).unwrap()
+assert same_rows(rows_of("w.db"),model_rows(model))
+}
+}
+test"a delete reads the pages of its way and the trunk, never a free leaf; a freed page is used before the file grows"{
+with fs=fs.memory(){
+var p=wlib.make_db_free("w.db",512,512,5).unwrap().with_read_log(true)
+for i in 1..60{
+let _x=p.insert_record(2,some(i),[sqlite.Value.Null,sqlite.Value.Text(wlib.text_of(i,60)),sqlite.Value.Null]).unwrap()
+}
+let pages=read_all("w.db").len()/512
+for i in 1..60{
+let _x=p.delete_record(2,i).unwrap()
+}
+assert read_all("w.db").len()/512==pages
+assert check_free("w.db",512)==pages-3
+}
+}
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+fn report_bytes(b:Bytes)->Str{
+match sqlite.from_bytes(b){
+ok(db)=>{
+var out:List[Str]=[]
+for t in db.tables{
+match db.scan_with_rowid(t.name){
+ok(rows)=>{
+out.push("{t.name}:{rows.len()}")
+}
+err(e)=>out.push("{t.name} ERR "+dump.variant(e))
+}
+}
+out.join(" ## ")
+}
+err(e)=>"open ERR "+dump.variant(e)
+}
+}
+// A damaged copy gets deletes and updates in a transaction: an Ok or an Err of a kind a damaged file has, a refused change leaves the transaction as it was.
+fn try_change(path:Str,ps:Int)->Bool!fs{
+match sqlite.pager_open(path,ps){
+ok(p0)=>{
+var p=p0
+let nul=sqlite.Value.Null
+let big=sqlite.Value.Text(wlib.text_of(5,900))
+match p.begin(){
+ok(_)=>{
+let n=p.page_count()
+for id in [1,7,20,39,40,41,3]{
+match p.delete_record(2,id){
+ok(_)=>{}
+err(_)=>{
+if p.page_count()!=n or p.failure()!=""{
+return false
+}
+}
+}
+}
+let _a=p.update_record(2,5,none,[nul,big,nul])
+let _b=p.update_record(2,6,some(1000),[nul,big,nul])
+let _c=p.update_record(2,8,some(9),[nul,nul,nul])
+let _d=p.delete_row("t",12)
+let _e=p.update_row("t",13,[nul,big,nul])
+let _f=p.delete_record(1,2)
+let _g=p.commit()
+}
+err(_)=>{}
+}
+true
+}
+err(_)=>true
+}
+}
+test"damaged databases: deletes and updates never trap the writer and the file reader says what the bytes reader says"{
+let base:Bytes=with fs=fs.memory(){
+var p=wlib.make_db_free("b.db",512,512,3).unwrap()
+for i in 1..40{
+let _r=p.insert_record(2,none,[sqlite.Value.Null,sqlite.Value.Text(wlib.text_of(i,40+i%7)),sqlite.Value.Int(i)]).unwrap()
+}
+let _o=p.insert_record(2,none,[sqlite.Value.Null,sqlite.Value.Text(wlib.text_of(77,1300)),sqlite.Value.Null]).unwrap()
+p.close().unwrap()
+read_all("b.db")
+}
+assert base.len()>2000
+var tried=0
+var at=0
+while at<=base.len(){
+for v in [0,255,129]{
+var damaged=base
+if at==base.len(){
+damaged=base.slice(0,base.len()-37)
+}else{
+var b=base.to_buf()
+b[at]=(if v==129{(base[at]+129)%256}else{v}).to[U8]()
+damaged=b.to_bytes()
+}
+let got=with fs=fs.memory(){
+fs.write_bytes("d.db",damaged).unwrap()
+let ok=try_change("d.db",512)
+assert ok
+report_bytes(read_all("d.db"))
+}
+// the result is a file the reader can still say something about (an Err is a fine thing to say)
+assert got.byte_len()>0
+tried+=1
+}
+at+=if at<200{3}else{23}
+}
+assert tried>150
+}

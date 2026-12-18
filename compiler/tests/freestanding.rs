@@ -1,0 +1,118 @@
+//! The `freestanding` target (4.1d): programs, tasks included, run without an operating system. The
+//! image is loaded into this process as a boot loader would load it (its segments at their offsets
+//! from each other; the code reaches its data relative to itself) and its entry called; the status
+//! comes back with the address of the console the program wrote to.
+
+#![cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+
+// The images are built by the compiler under test (`siq build --target freestanding`).
+mod common;
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn VirtualAlloc(addr: *mut u8, size: usize, kind: u32, protect: u32) -> *mut u8;
+    fn VirtualFree(addr: *mut u8, size: usize, kind: u32) -> i32;
+}
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
+}
+
+#[repr(C)]
+struct Exit {
+    status: i64,
+    console: *const u8,
+}
+
+fn word(b: &[u8], at: usize, n: usize) -> u64 {
+    let mut w = [0u8; 8];
+    w[..n].copy_from_slice(&b[at..at + n]);
+    u64::from_le_bytes(w)
+}
+
+/// Load the `PT_LOAD` segments of `image` and call its entry: the status and the console's text.
+fn boot(image: &[u8]) -> (i64, String) {
+    let entry = word(image, 0x18, 8);
+    let (phoff, phsize, phnum) = (word(image, 0x20, 8) as usize, word(image, 0x36, 2) as usize, word(image, 0x38, 2) as usize);
+    let mut loads = vec![];
+    for k in 0..phnum {
+        let p = phoff + k * phsize;
+        if word(image, p, 4) == 1 {
+            loads.push((word(image, p + 8, 8) as usize, word(image, p + 16, 8), word(image, p + 32, 8) as usize, word(image, p + 40, 8) as usize));
+        }
+    }
+    let lo = loads.iter().map(|l| l.1).min().unwrap();
+    let hi = loads.iter().map(|l| l.1 + l.3 as u64).max().unwrap();
+    let size = (hi - lo) as usize;
+    unsafe {
+        #[cfg(windows)]
+        let mem = VirtualAlloc(std::ptr::null_mut(), size, 0x3000, 0x40);
+        #[cfg(target_os = "linux")]
+        let mem = mmap(std::ptr::null_mut(), size, 7, 0x22, -1, 0);
+        assert!(!mem.is_null() && mem as isize != -1, "no memory for the image");
+        for &(off, vaddr, filesz, _) in &loads {
+            std::ptr::copy_nonoverlapping(image.as_ptr().add(off), mem.add((vaddr - lo) as usize), filesz);
+        }
+        let start: extern "sysv64" fn() -> Exit = std::mem::transmute(mem.add((entry - lo) as usize));
+        let exit = start();
+        let len = (exit.console as *const u64).read() as usize;
+        let text = String::from_utf8_lossy(std::slice::from_raw_parts(exit.console.add(8), len)).into_owned();
+        #[cfg(windows)]
+        VirtualFree(mem, 0, 0x8000);
+        #[cfg(target_os = "linux")]
+        munmap(mem, size);
+        (exit.status, text)
+    }
+}
+
+fn build(src: &str, leaks: bool) -> Vec<u8> {
+    match common::build_target("t.sq", src, "freestanding", leaks) {
+        Some(Ok(image)) => image,
+        other => panic!("not built: {:?}", other.map(|r| r.err())),
+    }
+}
+
+fn interpret(src: &'static str) -> String {
+    common::interp(src).unwrap()
+}
+
+/// The task programs give the interpreter's output on the console, without leaks.
+#[test]
+fn task_programs_run_freestanding() {
+    for src in [include_str!("cli/run/task_order.sq"), include_str!("cli/run/task_pingpong.sq"), include_str!("lib/task_channels.sq"), include_str!("lib/task_select_par.sq"), include_str!("lib/task_heap_results.sq"), include_str!("lib/task_float_result.sq")] {
+        let (status, out) = boot(&build(src, true));
+        assert_eq!((status, out), (0, interpret(src)));
+    }
+}
+
+/// A hundred thousand tasks in a ring fit the arena; a trap returns 101 with the message and the trace
+/// on the console, a deadlock too; files and the network are refused.
+#[test]
+fn freestanding_limits_and_failures() {
+    let ring = "use std.task\nlet n=100000\nlet first:task.Channel[Int]=task.channel()\nlet total=task.scope(|s|{\nvar link=first\nfor _i in 0..n{\nlet from=link\nlet to:task.Channel[Int]=task.channel()\nlet _h=s.spawn(||{\nmatch from.recv(){\nsome(v)=>to.send(v+1)\nnone=>to.close()\n}\n})\nlink=to\n}\nfirst.send(0)\nlink.recv().unwrap_or(-1)\n})\nprint(total)\n";
+    assert_eq!(boot(&build(ring, true)), (0, "100000\n".to_string()));
+    assert_eq!(boot(&build("print(1)\nio.eprint(\"two\")\nprint(3)\n", true)), (0, "1\ntwo\n3\n".to_string()));
+    let (status, out) = boot(&build(include_str!("cli/run/task_scope_error.sq"), false));
+    assert_eq!(status, 101);
+    // The numbers of the closures count those of the library before them (they change when the library's do).
+    let named = out.lines().nth(2).unwrap_or("");
+    assert!(out.starts_with("spawned\nerror: index 3 out of bounds for length 0\n  in main.closure") && named.starts_with("  in main.closure") && named.ends_with(" at t.sq:5") && named.matches(".closure").count() == 2, "{out}");
+    let (status, out) = boot(&build(include_str!("cli/run/task_deadlock.sq"), false));
+    assert_eq!((status, out.as_str()), (101, "waiting\nerror: deadlock: every task is waiting\n  in task.Channel.recv[Int]\n  in main at t.sq:4\n"));
+    // `io.write` has no newline and `proc.exit` ends the entry with its status; standard input is refused.
+    assert_eq!(boot(&build("use std.proc\nio.write(\"a\")\nio.write(\"b\")\nproc.exit(5)\nprint(\"not reached\")\n", true)), (5, "ab".to_string()));
+    let errs = common::build_target("t.sq", "use std.fs\nprint(fs.exists(\"x\"))\n", "freestanding", false).unwrap().unwrap_err();
+    assert!(errs[0].contains("no operating system"), "{errs:?}");
+    let errs = common::build_target("t.sq", "print(io.read_line().unwrap_or(\"\"))\n", "freestanding", false).unwrap().unwrap_err();
+    assert!(errs[0].contains("no standard input"), "{errs:?}");
+}
+
+/// 7.9: the callbacks of `tests/bounds/ok_callbacks.sq` (bounded, so they neither allocate nor stop) print the same console on a
+/// machine without an operating system as on the interpreter.
+#[test]
+fn bounded_callbacks_run_freestanding() {
+    let src = include_str!("bounds/ok_callbacks.sq");
+    let (status, out) = boot(&build(src, true));
+    assert_eq!((status, out), (0, interpret(src)));
+}

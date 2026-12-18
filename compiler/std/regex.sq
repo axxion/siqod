@@ -1,0 +1,1067 @@
+// Regular expressions matched without backtracking (a Pike VM: time linear in the text for a
+// given pattern). Syntax: literals, `.`, classes `[a-z_]` `[^0-9]`, `\d \w \s \D \W \S`, anchors
+// `^ $` (text start and end), `\b \B`, groups `(...)` and `(?:...)`, `|`, and the quantifiers
+// `* + ? {n} {n,} {n,m} {,m}`, lazy with a `?` after them. The first match wins as in Perl. In a
+// Siqod string the brace of a count is written `\{` (`"a\{2,3}"`): `"a{2}"` would interpolate `2`.
+/// A compiled pattern.
+pub struct Regex{
+priv ops:List[regex.Op]
+priv classes:List[(Bool,List[(Int,Int)])]
+// The program as numbers, three to an op (kind, first operand, second operand), for the backtracking matcher.
+priv code:List[Int]
+// Whether the class `k` holds the code point `c` below 128, at `128*k+c`; empty when there are too many classes.
+priv ascii:List[Bool]
+// The bytes below 128 a match can begin with; empty when any byte can (or the pattern can match the empty text or begins with an assertion).
+priv first:List[Bool]
+// No loops: the backtracking matcher decides it (a step budget, and the Pike VM when that is out).
+priv simple:Bool
+// The first op after `Save(0)` is `^`: from a start past 0 nothing can match.
+priv anch:Bool
+// The program and its classes as numbers for the matcher of the interpreter (`fastk.sys_text`, item 9.694); see `selfhost/src/hostregex.sq` for the layout.
+priv kprog:List[Int]
+/// Capture groups, group 0 (the whole match) included.
+pub groups:Int
+}
+/// A match. Offsets count bytes of the UTF-8 text.
+pub struct Match{
+pub start:Int
+pub end:Int
+/// The matched text.
+pub text:Str
+priv spans:List[Int]
+priv src:Str
+}
+impl regex.Match{
+/// The text of group `i` (0 is the whole match); `""` when it took no part.
+pub fn group(self,i:Int)->Str{
+if i<0 or 2*i+1>=self.spans.len()or self.spans[2*i]<0{
+return""
+}
+self.src.byte_slice(self.spans[2*i],self.spans[2*i+1])
+}
+}
+/// Compiles `pattern`; the error says what is wrong and where.
+pub fn compile(pattern:Str)->Res[regex.Regex,Str]{
+var p=regex.Parser{s:pattern.chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0}
+let tree=p.alt()?
+if p.pos<p.s.len(){
+return err("unmatched `)` at {p.pos} in `{pattern}`")
+}
+var ops:List[regex.Op]=[regex.Op.Save(0)]
+regex.emit(tree,mut ops)?
+ops.push(regex.Op.Save(1))
+ops.push(regex.Op.Done)
+regex.finish(ops,p.classes,p.groups)
+}
+// The compiled form: the ops, and what the matchers derive from them once.
+fn finish(ops:List[regex.Op],classes:List[(Bool,List[(Int,Int)])],groups:Int)->Res[regex.Regex,Str]{
+var code:List[Int]=List.with_capacity(3*ops.len())
+var simple=true
+for op in ops{
+match op{
+One(x)=>{
+code.push(0)
+code.push(x)
+code.push(0)
+}
+Any=>{
+code.push(1)
+code.push(0)
+code.push(0)
+}
+In(k)=>{
+code.push(2)
+code.push(k)
+code.push(0)
+}
+Split(x,y)=>{
+code.push(3)
+code.push(x)
+code.push(y)
+}
+Loop(body,out,_)=>{
+simple=false
+code.push(4)
+code.push(body)
+code.push(out)
+}
+Back(top)=>{
+simple=false
+code.push(5)
+code.push(top)
+code.push(0)
+}
+Jump(x)=>{
+code.push(6)
+code.push(x)
+code.push(0)
+}
+Save(k)=>{
+code.push(7)
+code.push(k)
+code.push(0)
+}
+Begin=>{
+code.push(8)
+code.push(0)
+code.push(0)
+}
+Finish=>{
+code.push(9)
+code.push(0)
+code.push(0)
+}
+Boundary(want)=>{
+code.push(10)
+code.push(if want{1}else{0})
+code.push(0)
+}
+Done=>{
+code.push(11)
+code.push(0)
+code.push(0)
+}
+}
+}
+var ascii:List[Bool]=[]
+if classes.len()<=64{
+ascii=List.with_capacity(128*classes.len())
+for k in 0..classes.len(){
+let(negated,ranges)=classes[k]
+for c in 0..128{
+var hit=false
+for(lo,hi)in ranges{
+if c>=lo and c<=hi{
+hit=true
+break
+}
+}
+ascii.push(hit!=negated)
+}
+}
+}
+let first=regex.first_bytes(ops,classes)
+let anch=ops.len()>1 and ops[1]==regex.Op.Begin
+ok(regex.Regex{ops:ops,classes:classes,groups:groups,code:code,ascii:ascii,first:first,simple:simple,anch:anch,kprog:regex.kernel_program(ops,classes,groups,first,anch)})
+}
+// The numbers the matcher of the interpreter reads (`selfhost/src/hostregex.sq`): the header, the first-byte set as four words, four numbers to an op, the classes.
+fn kernel_program(ops:List[regex.Op],classes:List[(Bool,List[(Int,Int)])],groups:Int,first:List[Bool],anch:Bool)->List[Int]{
+var p:List[Int]=[groups,ops.len(),classes.len(),if anch{1}else{0},if first.len()>0{1}else{0}]
+for w in 0..4{
+var m=0
+if first.len()>0{
+for j in 0..32{
+if first[32*w+j]{
+m=m|(1<<j)
+}
+}
+}
+p.push(m)
+}
+for op in ops{
+let(k,x,y,z)=match op{
+One(x)=>(0,x,0,0)
+Any=>(1,0,0,0)
+In(k)=>(2,k,0,0)
+Split(x,y)=>(3,x,y,0)
+Loop(body,out,greedy)=>(4,body,out,if greedy{1}else{0})
+Back(top)=>(5,top,0,0)
+Jump(x)=>(6,x,0,0)
+Save(k)=>(7,k,0,0)
+Begin=>(8,0,0,0)
+Finish=>(9,0,0,0)
+Boundary(want)=>(10,if want{1}else{0},0,0)
+Done=>(11,0,0,0)
+}
+p.push(k)
+p.push(x)
+p.push(y)
+p.push(z)
+}
+var data:List[Int]=[]
+for k in 0..classes.len(){
+p.push(data.len())
+let(negated,ranges)=classes[k]
+var words=[0,0,0,0]
+for c in 0..128{
+var hit=false
+for(lo,hi)in ranges{
+if c>=lo and c<=hi{
+hit=true
+break
+}
+}
+if hit!=negated{
+words[c/32]=words[c/32]|(1<<(c%32))
+}
+}
+for w in words{
+data.push(w)
+}
+data.push(if negated{1}else{0})
+data.push(ranges.len())
+for(lo,hi)in ranges{
+data.push(lo)
+data.push(hi)
+}
+}
+for d in data{
+p.push(d)
+}
+p
+}
+// The bytes below 128 a match can begin with, or an empty list when that is not a restriction: any character, an assertion, or the empty text can come first.
+// Bytes from 128 up are always tried.
+fn first_bytes(ops:List[regex.Op],classes:List[(Bool,List[(Int,Int)])])->List[Bool]{
+if ops.len()>4096{
+return[]
+}
+var set:List[Bool]=[false]*128
+var seen:List[Bool]=[false]*ops.len()
+var todo:List[Int]=[0]
+while todo.len()>0{
+let pc=todo.pop().unwrap()
+if seen[pc]{
+continue
+}
+seen[pc]=true
+match ops[pc]{
+One(x)=>{
+if x<128{
+set[x]=true
+}
+}
+In(k)=>{
+let(negated,ranges)=classes[k]
+for c in 0..128{
+var hit=false
+for(lo,hi)in ranges{
+if c>=lo and c<=hi{
+hit=true
+break
+}
+}
+if hit!=negated{
+set[c]=true
+}
+}
+}
+Split(x,y)=>{
+todo.push(y)
+todo.push(x)
+}
+Loop(body,out,_)=>{
+todo.push(out)
+todo.push(body)
+}
+Back(top)=>{
+todo.push(pc+1)
+todo.push(top)
+}
+Jump(x)=>todo.push(x)
+Save(_)=>todo.push(pc+1)
+_=>return[]
+}
+}
+set
+}
+impl regex.Regex{
+/// Whether the pattern matches somewhere in `text`.
+pub fn matches(self,text:Str)->Bool{
+self.run(text,0).is_some()
+}
+/// The first match.
+pub fn find(self,text:Str)->Opt[regex.Match]{
+match self.run(text,0){
+some(spans)=>some(regex.Match{start:spans[0],end:spans[1],text:text.byte_slice(spans[0],spans[1]),spans:spans,src:text})
+none=>none
+}
+}
+/// How many matches there are, left to right, not overlapping: the same as `find_all(text).len()`, with no list of matches built.
+pub fn count(self,text:Str)->Int{
+var total=0
+var from=0
+while from<=text.byte_len(){
+match self.run(text,from){
+some(spans)=>{
+total+=1
+from=if spans[1]>spans[0]{spans[1]}else{spans[1]+regex.width(text,spans[1])}
+}
+none=>return total
+}
+}
+total
+}
+/// Every match, left to right, not overlapping.
+pub fn find_all(self,text:Str)->List[regex.Match]{
+var out:List[regex.Match]=[]
+var from=0
+while from<=text.byte_len(){
+match self.run(text,from){
+some(spans)=>{
+out.push(regex.Match{start:spans[0],end:spans[1],text:text.byte_slice(spans[0],spans[1]),spans:spans,src:text})
+from=if spans[1]>spans[0]{spans[1]}else{spans[1]+regex.width(text,spans[1])}
+}
+none=>return out
+}
+}
+out
+}
+/// `text` with every match replaced by `with`, where `$0`-`$9` stand for groups and `$$` for `$`.
+pub fn replace(self,text:Str,with_text:Str)->Str{
+var parts:List[Str]=[]
+var last=0
+for m in self.find_all(text){
+parts.push(text.byte_slice(last,m.start))
+var i=0
+let n=with_text.byte_len()
+var start=0
+while i<n{
+if with_text.byte_at(i)==36 and i+1<n{
+let next=with_text.byte_at(i+1)
+if next==36 or(next>=48 and next<=57){
+parts.push(with_text.byte_slice(start,i))
+parts.push(if next==36{"$"}else{m.group(next-48)})
+i+=2
+start=i
+continue
+}
+}
+i+=1
+}
+parts.push(with_text.byte_slice(start,n))
+last=m.end
+}
+parts.push(text.byte_slice(last,text.byte_len()))
+Str.join_all(parts)
+}
+/// The pieces of `text` between matches.
+pub fn split(self,text:Str)->List[Str]{
+var out:List[Str]=[]
+var last=0
+for m in self.find_all(text){
+if m.end>m.start{
+out.push(text.byte_slice(last,m.start))
+last=m.end
+}
+}
+out.push(text.byte_slice(last,text.byte_len()))
+out
+}
+// The spans of the leftmost-first match that starts at byte `from` or later.
+fn run(self,text:Str,from:Int)->Opt[List[Int]]{
+if fastk.sys_on(0)==1{
+// The interpreter: the same VM as the code below, as the interpreter's own native code (9.694).
+let r=fastk.sys_text(1,self.kprog,text,from)
+if r.is_empty(){
+return none
+}
+return some(r)
+}
+let n=text.byte_len()
+if self.simple{
+let r=self.run_back(text,from,n)
+if r.is_empty(){
+return none
+}
+if r[0]!=-2{
+return some(r)
+}
+}
+var mark:List[Int]=[0]*(2*self.ops.len())
+let blank=[-1]*(2*self.groups)
+var clist:List[(Int,List[Int])]=[]
+var found:Opt[List[Int]]=none
+var gen=1
+var pos=from
+var prev=if pos>0{text.byte_at(pos-1)}else{-1}
+let skip=self.first.len()>0
+loop{
+if skip and found.is_none()and clist.is_empty(){
+// No thread alive and none found: the next place a match can begin is the next byte in `first` (every byte from 128 up counts).
+while pos<n{
+let b=text.byte_at(pos)
+if b>=128 or self.first[b]{
+break
+}
+pos+=1
+}
+prev=if pos>0{text.byte_at(pos-1)}else{-1}
+}
+let(c,len)=regex.decode(text,pos)
+if found.is_none(){
+self.add(mut clist,mut mark,gen,0,blank,pos,prev,c,n)
+}
+if clist.is_empty()and found.is_some(){
+return found
+}
+if self.anch and pos>0 and clist.is_empty()and found.is_none(){
+// A pattern that begins with `^` cannot match from a place past the start of the text.
+return none
+}
+let ngen=gen+1
+let next=if pos<n{regex.decode(text,pos+len).0}else{-1}
+var nlist:List[(Int,List[Int])]=[]
+for(pc,caps)in clist{
+if self.ops[pc]==regex.Op.Done{
+found=some(caps)
+break
+}
+let take=match self.ops[pc]{
+One(x)=>c==x
+Any=>c>=0 and c!=10
+In(k)=>c>=0 and self.in_class(k,c)
+_=>false
+}
+if take{
+self.add(mut nlist,mut mark,ngen,pc+1,caps,pos+len,c,next,n)
+}
+}
+clist=nlist
+gen=ngen
+if pos>=n{
+return found
+}
+prev=c
+pos+=len
+}
+}
+// The leftmost-first match that starts at byte `from` or later, for a program with no loops, by backtracking in the order of priority: the spans, an empty list
+// for no match, or `[-2]` when a start took more steps than the budget (the caller then runs the Pike VM, which has no such limit).
+fn run_back(self,text:Str,from:Int,n:Int)->List[Int]{
+// The steps one start may take: a program of m ops runs along a path of m steps, and the choices may multiply; past this the Pike VM decides.
+let budget=(64+8*self.ops.len()).min(4096)
+var stack:List[Int]=[0]*96
+var caps:List[Int]=[-1]*(2*self.groups)
+let first=self.first
+let skip=first.len()>0
+let code=self.code
+let ascii=self.ascii
+let table=ascii.len()>0
+var start=from
+while start<=n{
+if skip{
+while start<n{
+let b=text.byte_at(start)
+if b>=128 or first[b]{
+break
+}
+start+=1
+}
+if start>=n{
+// A pattern with a first-byte set cannot match the empty text.
+return[]
+}
+}
+// One start: the group mark 0 is set, the op 0 is its `Save`.
+caps[0]=start
+var steps=0
+var sp=0
+var pc=1
+var pos=start
+var state=-1
+while state<0{
+steps+=1
+if steps>budget{
+state=2
+break
+}
+let k=code[3*pc]
+let a=code[3*pc+1]
+var ok=true
+if k<=2{
+if pos>=n{
+ok=false
+}else{
+let b=text.byte_at(pos)
+if b<128{
+let hit=if k==0{b==a}else if k==1{b!=10}else if table{ascii[a*128+b]}else{self.in_class(a,b)}
+if hit{
+pc+=1
+pos+=1
+}else{
+ok=false
+}
+}else{
+let d=regex.decode(text,pos)
+let hit=if k==0{d.0==a}else if k==1{d.0!=10}else{self.in_class(a,d.0)}
+if hit{
+pc+=1
+pos+=d.1
+}else{
+ok=false
+}
+}
+}
+}else if k==3{
+if sp+3>stack.len(){
+stack=stack+[0]*stack.len()
+}
+stack[sp]=0
+stack[sp+1]=code[3*pc+2]
+stack[sp+2]=pos
+sp+=3
+pc=a
+}else if k==6{
+pc=a
+}else if k==7{
+if sp+3>stack.len(){
+stack=stack+[0]*stack.len()
+}
+stack[sp]=1
+stack[sp+1]=a
+stack[sp+2]=caps[a]
+sp+=3
+caps[a]=pos
+pc+=1
+}else if k==8{
+if pos==0{
+pc+=1
+}else{
+ok=false
+}
+}else if k==9{
+if pos==n{
+pc+=1
+}else{
+ok=false
+}
+}else if k==10{
+let prev=if pos>0{text.byte_at(pos-1)}else{-1}
+let cur=if pos<n{regex.decode(text,pos).0}else{-1}
+if(regex.is_word(prev)!=regex.is_word(cur))==(a==1){
+pc+=1
+}else{
+ok=false
+}
+}else if k==11{
+state=1
+}else{
+state=2
+}
+if not ok{
+// Back to the last choice that is left, undoing the group marks made since.
+var again=true
+while again{
+if sp==0{
+state=0
+again=false
+}else{
+sp-=3
+if stack[sp]==1{
+caps[stack[sp+1]]=stack[sp+2]
+}else{
+pc=stack[sp+1]
+pos=stack[sp+2]
+again=false
+}
+}
+}
+}
+}
+if state==1{
+return caps
+}
+if state==2{
+return[-2]
+}
+if start>=n{
+break
+}
+start+=if text.byte_at(start)<128{1}else{regex.width(text,start)}
+}
+[]
+}
+// Adds the thread at `pc`, following jumps, splits, saves and assertions at `pos`. The follow is a loop over a stack of the threads still to visit, in the order the
+// recursive reading gave (the first branch of a split before the second), so that a chain of fifteen thousand alternatives does not need fifteen thousand frames.
+fn add(self,mut list:List[(Int,List[Int])],mut mark:List[Int],gen:Int,pc0:Int,caps0:List[Int],pos:Int,prev:Int,cur:Int,n:Int){
+// `entered`: the loops whose body this thread began in this very step without consuming anything since (an iteration that ends with its loop still in the list matched
+// the empty text, and as in Perl and Python the loop ends there instead of going round again). A thread that began a loop body is another thread than one that is
+// in the same place and did not, so the marks tell them apart (the second half of `mark`).
+var todo:List[(Int,List[Int],List[Int])]=[(pc0,caps0,[])]
+while todo.len()>0{
+let(pc,caps,entered)=todo.pop().unwrap()
+let key=2*pc+if entered.is_empty(){0}else{1}
+if mark[key]==gen{
+continue
+}
+mark[key]=gen
+match self.ops[pc]{
+Jump(x)=>todo.push((x,caps,entered))
+Split(x,y)=>{
+todo.push((y,caps,entered))
+todo.push((x,caps,entered))
+}
+Loop(body,out,greedy)=>{
+var inside=entered
+inside.push(pc)
+if greedy{
+todo.push((out,caps,entered))
+todo.push((body,caps,inside))
+}else{
+todo.push((body,caps,inside))
+todo.push((out,caps,entered))
+}
+}
+Back(top)=>{
+if entered.contains(top){
+todo.push((pc+1,caps,entered.filter(|t|t!=top)))
+}else{
+todo.push((top,caps,entered))
+}
+}
+Save(k)=>{
+var c2=caps
+c2[k]=pos
+todo.push((pc+1,c2,entered))
+}
+Begin=>{
+if pos==0{
+todo.push((pc+1,caps,entered))
+}
+}
+Finish=>{
+if pos==n{
+todo.push((pc+1,caps,entered))
+}
+}
+Boundary(want)=>{
+if(regex.is_word(prev)!=regex.is_word(cur))==want{
+todo.push((pc+1,caps,entered))
+}
+}
+_=>list.push((pc,caps))
+}
+}
+}
+fn in_class(self,k:Int,c:Int)->Bool{
+let(negated,ranges)=self.classes[k]
+for(lo,hi)in ranges{
+if c>=lo and c<=hi{
+return not negated
+}
+}
+negated
+}
+}
+@derive(Eq)
+enum Op{
+One(Int)
+Any
+In(Int)
+Split(Int,Int)
+/// The head of a loop (`x*`): the body, what follows the loop, and whether the body comes first.
+Loop(Int,Int,Bool)
+/// The end of the body of the loop at the given head: round again, or, when the iteration matched the empty text, out.
+Back(Int)
+Jump(Int)
+Save(Int)
+Begin
+Finish
+Boundary(Bool)
+Done
+}
+enum Node{
+Lit(Int)
+Dot
+Cls(Int)
+Seq(List[regex.Node])
+Alt(List[regex.Node])
+/// One node, the least and most counts (-1: no limit), greedy.
+Rep(List[regex.Node],Int,Int,Bool)
+/// One node and its group number (-1: not capturing).
+Group(List[regex.Node],Int)
+AtStart
+AtEnd
+AtWord(Bool)
+}
+// The code point at byte `pos` and its length in bytes; (-1, 0) at the end.
+fn decode(t:Str,pos:Int)->(Int,Int){
+if pos>=t.byte_len(){
+return(-1,0)
+}
+let b=t.byte_at(pos)
+if b<128{
+return(b,1)
+}
+let(extra,first)=if b<224{(1,b&31)}else if b<240{(2,b&15)}else{(3,b&7)}
+var code=first
+for k in 1..extra+1{
+if pos+k<t.byte_len(){
+code=code*64+(t.byte_at(pos+k)&63)
+}
+}
+(code,extra+1)
+}
+fn width(t:Str,pos:Int)->Int{
+regex.decode(t,pos).1.max(1)
+}
+fn is_word(c:Int)->Bool{
+(c>=48 and c<=57)or(c>=65 and c<=90)or(c>=97 and c<=122)or c==95
+}
+const MAX_OPS:Int=100000
+// The nesting of the tree of a pattern: 200 groups inside one another, or 600 quantifiers on one atom, are far beyond a pattern anyone writes, and the recursion stays within the stack of every target.
+const MAX_HEIGHT:Int=600
+const MAX_GROUPS:Int=200
+fn emit(node:regex.Node,mut ops:List[regex.Op])->Res[(),Str]{
+if ops.len()>regex.MAX_OPS{
+return err("the pattern is too large")
+}
+match node{
+Lit(c)=>ops.push(regex.Op.One(c))
+Dot=>ops.push(regex.Op.Any)
+Cls(k)=>ops.push(regex.Op.In(k))
+Seq(items)=>{
+for x in items{
+regex.emit(x,mut ops)?
+}
+}
+Alt(items)=>{
+var jumps:List[Int]=[]
+for k in 0..items.len()-1{
+let at=ops.len()
+ops.push(regex.Op.Split(0,0))
+regex.emit(items[k],mut ops)?
+jumps.push(ops.len())
+ops.push(regex.Op.Jump(0))
+ops[at]=regex.Op.Split(at+1,ops.len())
+}
+regex.emit(items[items.len()-1],mut ops)?
+for j in jumps{
+ops[j]=regex.Op.Jump(ops.len())
+}
+}
+Rep(x,least,most,greedy)=>{
+for _k in 0..least{
+regex.emit(x[0],mut ops)?
+}
+if most<0{
+let top=ops.len()
+ops.push(regex.Op.Split(0,0))
+regex.emit(x[0],mut ops)?
+ops.push(regex.Op.Back(top))
+ops[top]=regex.Op.Loop(top+1,ops.len(),greedy)
+}else{
+var splits:List[Int]=[]
+for _k in least..most{
+splits.push(ops.len())
+ops.push(regex.Op.Split(0,0))
+regex.emit(x[0],mut ops)?
+}
+for at in splits{
+ops[at]=if greedy{regex.Op.Split(at+1,ops.len())}else{regex.Op.Split(ops.len(),at+1)}
+}
+}
+}
+Group(x,k)=>{
+if k>=0{
+ops.push(regex.Op.Save(2*k))
+}
+regex.emit(x[0],mut ops)?
+if k>=0{
+ops.push(regex.Op.Save(2*k+1))
+}
+}
+AtStart=>ops.push(regex.Op.Begin)
+AtEnd=>ops.push(regex.Op.Finish)
+AtWord(b)=>ops.push(regex.Op.Boundary(b))
+}
+ok(())
+}
+struct Parser{
+s:List[Int]
+pos:Int
+groups:Int
+classes:List[(Bool,List[(Int,Int)])]
+// The height of the tree of the node read last (a group counts 3, a quantifier 1): the parser and `emit` recurse once for each, so it is bounded by `MAX_HEIGHT`.
+h:Int
+// The groups open at this point, checked on the way in (so that a pattern of a million `(` ends before the recursion does).
+d:Int
+}
+impl regex.Parser{
+fn peek(self)->Int{
+if self.pos<self.s.len(){self.s[self.pos]}else{-1}
+}
+fn fail(self,what:Str)->Str{
+"{what} at {self.pos}"
+}
+fn alt(mut self)->Res[regex.Node,Str]{
+var items=[self.seq()?]
+var h=self.h
+while self.peek()==124{
+self.pos+=1
+items.push(self.seq()?)
+h=h.max(self.h)
+}
+self.h=h
+ok(if items.len()==1{items[0]}else{regex.Node.Alt(items)})
+}
+fn seq(mut self)->Res[regex.Node,Str]{
+var items:List[regex.Node]=[]
+var h=0
+while self.peek()>=0 and self.peek()!=124 and self.peek()!=41{
+items.push(self.repeat()?)
+h=h.max(self.h)
+}
+self.h=h
+ok(regex.Node.Seq(items))
+}
+fn repeat(mut self)->Res[regex.Node,Str]{
+var node=self.atom()?
+loop{
+let c=self.peek()
+var least=0
+var most=-1
+if c==42{
+self.pos+=1
+}else if c==43{
+least=1
+self.pos+=1
+}else if c==63{
+most=1
+self.pos+=1
+}else if c==123{
+match self.counts(){
+some((a,b))=>{
+least=a
+most=b
+}
+none=>return ok(node)
+}
+}else{
+return ok(node)
+}
+if most>=0 and most<least or least>1000 or most>1000{
+return err(self.fail("bad repetition count"))
+}
+var greedy=true
+if self.peek()==63{
+greedy=false
+self.pos+=1
+}
+node=regex.Node.Rep([node],least,most,greedy)
+self.h+=1
+if self.h>regex.MAX_HEIGHT{
+return err(self.fail("the pattern is nested too deeply"))
+}
+}
+}
+// `{n}`, `{n,}`, `{n,m}` or `{,m}` at the position; `none` (nothing read) when it is not one.
+fn counts(mut self)->Opt[(Int,Int)]{
+let start=self.pos
+self.pos+=1
+var a=self.number()
+var b=a
+if self.peek()==44{
+self.pos+=1
+b=self.number()
+// `{,m}`: at most m.
+if a<0 and b>=0{
+a=0
+}
+}
+if a<0 or self.peek()!=125{
+self.pos=start
+return none
+}
+self.pos+=1
+some((a,b))
+}
+fn number(mut self)->Int{
+var n=-1
+while self.peek()>=48 and self.peek()<=57 and n<100000{
+n=(if n<0{0}else{n})*10+self.peek()-48
+self.pos+=1
+}
+n
+}
+fn atom(mut self)->Res[regex.Node,Str]{
+let c=self.peek()
+self.pos+=1
+self.h=0
+if c==40{
+var k=-1
+if self.peek()==63{
+if self.pos+1<self.s.len()and self.s[self.pos+1]==58{
+self.pos+=2
+}else{
+return err(self.fail("unsupported group syntax"))
+}
+}else{
+k=self.groups
+self.groups+=1
+}
+self.d+=1
+if self.d>regex.MAX_GROUPS{
+return err(self.fail("the pattern is nested too deeply"))
+}
+let inner=self.alt()?
+self.d-=1
+if self.peek()!=41{
+return err(self.fail("missing `)`"))
+}
+self.pos+=1
+self.h+=3
+if self.h>regex.MAX_HEIGHT{
+return err(self.fail("the pattern is nested too deeply"))
+}
+return ok(regex.Node.Group([inner],k))
+}
+if c==91{
+return self.class()
+}
+if c==46{
+return ok(regex.Node.Dot)
+}
+if c==94{
+return ok(regex.Node.AtStart)
+}
+if c==36{
+return ok(regex.Node.AtEnd)
+}
+if c==42 or c==43 or c==63{
+self.pos-=1
+return err(self.fail("nothing to repeat"))
+}
+if c==92{
+let e=self.peek()
+self.pos+=1
+if e==98 or e==66{
+return ok(regex.Node.AtWord(e==98))
+}
+match self.named(e){
+some(k)=>return ok(regex.Node.Cls(k))
+none=>{}
+}
+return ok(regex.Node.Lit(self.escaped(e)?))
+}
+ok(regex.Node.Lit(c))
+}
+// The class of `\d \w \s \D \W \S`, added to the table.
+fn named(mut self,e:Int)->Opt[Int]{
+let ranges=regex.ranges_of(e)
+if ranges.is_empty(){
+return none
+}
+self.classes.push((e<97,ranges))
+some(self.classes.len()-1)
+}
+fn escaped(mut self,e:Int)->Res[Int,Str]{
+if e<0{
+return err(self.fail("`\\` at the end"))
+}
+if e==110{
+return ok(10)
+}
+if e==116{
+return ok(9)
+}
+if e==114{
+return ok(13)
+}
+if e==102{
+return ok(12)
+}
+if e==118{
+return ok(11)
+}
+if e==48{
+return ok(0)
+}
+if e==120{
+var v=0
+for _k in 0..2{
+let h=self.peek()
+let d=if h>=48 and h<=57{h-48}else if h>=97 and h<=102{h-87}else if h>=65 and h<=70{h-55}else{-1}
+if d<0{
+return err(self.fail("two hexadecimal digits after `\\x`"))
+}
+v=v*16+d
+self.pos+=1
+}
+return ok(v)
+}
+if(e>=48 and e<=57)or(e>=65 and e<=90)or(e>=97 and e<=122){
+return err(self.fail("unknown escape"))
+}
+ok(e)
+}
+fn class(mut self)->Res[regex.Node,Str]{
+var negated=false
+if self.peek()==94{
+negated=true
+self.pos+=1
+}
+var ranges:List[(Int,Int)]=[]
+var first=true
+loop{
+let c=self.peek()
+if c<0{
+return err(self.fail("missing `]`"))
+}
+self.pos+=1
+if c==93 and not first{
+break
+}
+first=false
+var lo=c
+if c==92{
+let e=self.peek()
+self.pos+=1
+let named=regex.ranges_of(e)
+if not named.is_empty(){
+if e<97{
+return err(self.fail("`\\D`, `\\W` and `\\S` are not supported inside `[]`"))
+}
+for r in named{
+ranges.push(r)
+}
+continue
+}
+lo=self.escaped(e)?
+}
+var hi=lo
+if self.peek()==45 and self.pos+1<self.s.len()and self.s[self.pos+1]!=93{
+self.pos+=1
+hi=self.peek()
+self.pos+=1
+if hi==92{
+let e2=self.peek()
+self.pos+=1
+hi=self.escaped(e2)?
+}
+if hi<lo{
+return err(self.fail("a range out of order"))
+}
+}
+ranges.push((lo,hi))
+}
+self.classes.push((negated,ranges))
+ok(regex.Node.Cls(self.classes.len()-1))
+}
+}
+// The ranges of `\d`, `\w`, `\s` (and of their upper-case negations); empty for other letters.
+fn ranges_of(e:Int)->List[(Int,Int)]{
+if e==100 or e==68{
+return[(48,57)]
+}
+if e==119 or e==87{
+return[(48,57),(65,90),(95,95),(97,122)]
+}
+if e==115 or e==83{
+return[(9,13),(32,32)]
+}
+[]
+}
+// Tests of the private parser (`siq test std.regex`).
+test"counts after an atom"{
+var p=regex.Parser{s:"\{2,5}".chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0}
+assert p.counts()==some((2,5))
+var q=regex.Parser{s:"\{,3}x".chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0}
+assert q.counts()==some((0,3))and q.pos==4
+var r=regex.Parser{s:"\{x}".chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0}
+assert r.counts()==none and r.pos==0
+}
+test"the groups of a pattern"{
+assert regex.compile("(a)(?:b)(c)").unwrap().groups==3
+}

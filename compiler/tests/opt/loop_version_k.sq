@@ -1,0 +1,147 @@
+// 9.437: counted loops with a step above one, offsets added to the index (`base + p + 3`, `p + 2`) and two-element vector loads are versioned
+// too: one guard before the loop (`start < n`, then per list `inv >= 0`, `inv <= len - K`, `last <= len - K - inv` with `last` the value of
+// the counter in the last iteration and `K` the end of the highest element read), a copy of the loop that reads at displacements and has no
+// bounds or overflow test, and the original loop, which runs when the guard fails and traps where and how it always did. Every case prints
+// what it computes; the interpreter with and without the optimizer and the native code must agree. The cases that trap are in
+// `tests/opt_traps/loop_version_*.sq`.
+
+fn fill(n: Int, salt: Int) -> List[Float] {
+    var xs: List[Float] = []
+    for i in 0..n {
+        xs.push(((i * 7 + salt) % 13).to[Float]() * 0.25 - 1.0)
+    }
+    xs
+}
+
+fn ints(n: Int) -> List[Int] {
+    var xs: List[Int] = []
+    for i in 0..n {
+        xs.push(i * i - 5 * i)
+    }
+    xs
+}
+
+fn digest(xs: List[Float]) -> Int {
+    var h = 1469598103934665603
+    for i in 0..xs.len() {
+        h = (h ^ xs[i].bits()).wrap_mul(1099511628211)
+    }
+    h
+}
+
+fn bits(v: F64x2) -> Int {
+    (v.extract(0).bits() ^ (v.extract(1).bits() << 1)) & 9223372036854775807
+}
+
+// The loop of the packed tile (9.437): step 4, `pa[base + p + r]` for r in 0..4 and two vectors of `pb` at `p` and `p + 2`.
+fn tile(pa: List[Float], base: Int, pb: List[Float], len: Int) -> Int {
+    var c0 = F64x2.splat(0.0)
+    var c1 = F64x2.splat(0.0)
+    var c2 = F64x2.splat(0.0)
+    var c3 = F64x2.splat(0.0)
+    var p = 0
+    let end = len * 4
+    while p < end {
+        let b0 = F64x2.load(pb, p)
+        let b1 = F64x2.load(pb, p + 2)
+        let s0 = F64x2.splat(pa[base + p])
+        c0 = c0 + s0 * b0
+        c1 = c1 + s0 * b1
+        let s1 = F64x2.splat(pa[base + p + 1])
+        c2 = c2 + s1 * b0
+        c3 = c3 + s1 * b1
+        let s2 = F64x2.splat(pa[base + p + 2])
+        c0 = c0 - s2 * b0
+        c1 = c1 - s2 * b1
+        let s3 = F64x2.splat(pa[base + p + 3])
+        c2 = c2 - s3 * b0
+        c3 = c3 - s3 * b1
+        p += 4
+    }
+    bits(c0) ^ bits(c1) ^ (bits(c2) << 3) ^ (bits(c3) << 5)
+}
+
+// A step of three, a start above zero, an end that the step does not reach, and reads at `+ 1` and `+ 2`.
+fn stride3(xs: List[Int], base: Int, end: Int) -> Int {
+    var t = 0
+    var p = 1
+    while p < end {
+        t = t * 5 + xs[base + p] + xs[base + p + 1] * 2 + xs[p + 2]
+        p += 3
+    }
+    t
+}
+
+// Vector loads only, with the offset in the load.
+fn sum_pairs(xs: List[Float], n: Int) -> Int {
+    var acc = F64x2.splat(0.0)
+    var j = 0
+    while j < n {
+        acc = acc + F64x2.load(xs, j) + F64x2.load(xs, j + 2) * F64x2.splat(0.5)
+        j += 4
+    }
+    bits(acc)
+}
+
+// Two lists and two offsets, one list read at `+ 1`.
+fn two(a: List[Int], b: List[Int], oa: Int, ob: Int, n: Int) -> Int {
+    var t = 0
+    for j in 0..n {
+        t = t * 3 + a[oa + j] - b[ob + j + 1]
+    }
+    t
+}
+
+// The list is written in the loop: its reads are not made at displacements, the loop is as it was (and the answer the same).
+fn store_loop(mut xs: List[Float], n: Int) -> Int {
+    var j = 0
+    while j + 4 <= n {
+        let v = F64x2.load(xs, j) + F64x2.load(xs, j + 2)
+        v.store(mut xs, j + 2)
+        j += 4
+    }
+    digest(xs)
+}
+
+// The counter is used after the loop, and the steps differ (a `continue` that adds two).
+fn after(xs: List[Int], base: Int, n: Int) -> Int {
+    var t = 0
+    var p = 0
+    while p < n {
+        if xs[base + p] % 2 == 0 {
+            p += 2
+            continue
+        }
+        t += xs[base + p + 1]
+        p += 1
+    }
+    t * 100 + p
+}
+
+// The loop does not run (the start is at or above the end): nothing is read, nothing is tested.
+fn zero_trips(xs: List[Int], base: Int, from: Int, end: Int) -> Int {
+    var t = 7
+    var p = from
+    while p < end {
+        t += xs[base + p + 3]
+        p += 4
+    }
+    t
+}
+
+fn main() {
+    // The tile on panels that fit exactly (the last element read is the last of the list), on longer ones, and on a zero length.
+    let pa = fill(64, 3)
+    let pb = fill(32, 5)
+    print("tile {tile(pa, 0, pb, 8)} {tile(pa, 32, pb, 8)} {tile(pa, 40, pb, 4)} {tile(pa, 0, pb, 0)} {tile(pa, 60, pb, 0)}")
+    let xs = ints(40)
+    print("stride3 {stride3(xs, 0, 36)} {stride3(xs, 2, 34)} {stride3(xs, 3, 35)} {stride3(xs, 0, 0)} {stride3(xs, 0, 1)} {stride3(xs, 0, 2)}")
+    let fs = fill(40, 1)
+    print("pairs {sum_pairs(fs, 36)} {sum_pairs(fs, 37)} {sum_pairs(fs, 1)} {sum_pairs(fs, 0)}")
+    print("two {two(xs, xs, 0, 0, 30)} {two(xs, xs, 5, 9, 30)} {two(xs, xs, 10, 0, 0)}")
+    var s1 = fill(36, 2)
+    var s2 = fill(8, 4)
+    print("store {store_loop(mut s1, 36)} {store_loop(mut s2, 8)}")
+    print("after {after(xs, 0, 20)} {after(xs, 10, 25)} {after(xs, 0, 0)}")
+    print("zero {zero_trips(xs, 0, 4, 4)} {zero_trips(xs, 999, 8, 3)} {zero_trips(xs, 9223372036854775807, 0, 0)}")
+}

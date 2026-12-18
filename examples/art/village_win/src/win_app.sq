@@ -1,0 +1,359 @@
+// The village in a window on Windows: the villagers of `village.sq` (baked once at the start: a few seconds, with no light in their albedo), drawn by the
+// runtime compositor of `std.sprite` into an art frame of 320 by 180 at the display's rate, lit by `std.light` (the sun of the hour, shadows, the forge's
+// fire, rain, snow, the look) and put on the window's surface, every art pixel three device pixels wide (1:1, no system stretch). Arrow keys, or W A D and the down arrow, walk the
+// villager in blue (the screen's up is away from you); she is cut by the yurt, the hearth and the anvil where they are nearer than she is, and she hides them
+// where she is nearer, pixel by pixel.
+//
+//     [ and ]   the hour of the day, a quarter of an hour at a time (hold to run through the day)
+//     N         night or day at once      R   rain on or off      S   snow on or off
+//     L         the forge's light on or off      G   gouache or pixel look      P   pause (no frames are made, the window waits)
+//     F         fullscreen      Escape   quit
+//
+// Hot reload: `palette.txt` (the colours of the buildings, see `palette.sq`) is watched with `asset_fs.Watcher` four times a second; save it while the window runs and
+// only the building whose colour changed is baked again (the yurt, the anvil or the hearth), the villagers and the other buildings stay. A bad file is named in the title and
+// the old colours stay. `--palette FILE` names another file, `--palette none` turns the watching off.
+//
+// The title shows the hour, the milliseconds the frame took to light (`std.light`, on all cores), to compose (`std.sprite`) and in all, and the keys.
+//
+// The frame loop (5.11i): the rules (walking, the clock of the weather) run in steps of 1/60 s from a `time.Stepper`, whatever the display's rate; the frame time the window measured
+// (`window.frame_cpu_us` and `window.frame_us`, kept by `time.FrameStats`) is on screen when T is pressed (`--hud`: from the start) and in the last line the program prints.
+// With `--auto` the steps are fed 1/60 s each frame, so the state at the end (where the villager is, the CRC of the last picture before the readout) is the same on every run and machine.
+use std.window
+use std.fs
+use std.asset_fs
+use std.io
+use std.gfx
+use std.glyph
+use std.time
+use std.hash
+use std.vec
+use std.math
+use std.art
+use std.sprite
+use std.light
+use pkg.village
+use pkg.palette
+
+// The keys held.
+struct Keys {
+    left: Bool
+    right: Bool
+    up: Bool
+    down: Bool
+}
+
+// What the keys of the light have set.
+struct Sky {
+    hour: Float
+    rain: Bool
+    snow: Bool
+    forge: Bool
+    gouache: Bool
+}
+
+// What is not walkable: the yurt, the anvil and the hearth, as circles (x, z, radius in metres); she is 0.3 m wide.
+fn blocked() -> List[(Float, Float, Float)] {
+    [(-5.0, -0.5, 3.4), (2.4, 1.6, 1.0), (5.2, -2.4, 1.2)]
+}
+
+fn clampf(v: Float, lo: Float, hi: Float) -> Float {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// The place after moving by (dx, dz): inside the ground, and out of the buildings (pushed to the edge of the circle).
+fn settle(x: Float, z: Float) -> (Float, Float) {
+    var px = clampf(x, -9.4, 9.4)
+    var pz = clampf(z, -6.0, 6.2)
+    for c in blocked() {
+        let dx = px - c.0
+        let dz = pz - c.1
+        let d = math.sqrt(dx * dx + dz * dz)
+        if d < c.2 + 0.3 {
+            if d < 0.0001 {
+                px = c.0 + c.2 + 0.3
+            } else {
+                px = c.0 + dx / d * (c.2 + 0.3)
+                pz = c.1 + dz / d * (c.2 + 0.3)
+            }
+        }
+    }
+    (px, pz)
+}
+
+fn ms_of(t0: time.Instant) -> Float !time {
+    time.elapsed(t0).nanos().to[Float]() / 1000000.0
+}
+
+fn round2(x: Float) -> Float {
+    (x * 100.0).round() / 100.0
+}
+
+// The weather the keys ask for: both together are sleet.
+fn weather_of(s: Sky) -> light.Weather {
+    if s.rain and s.snow {
+        light.Weather.raining(0.6).with_wet(0.5)
+    } else if s.rain {
+        light.Weather.raining(0.8)
+    } else if s.snow {
+        light.Weather.snowing(0.9)
+    } else {
+        light.Weather.clear()
+    }
+}
+
+// The hour as text: 14.5 is 14:30.
+fn clock_of(hour: Float) -> Str {
+    var h = hour - (hour / 24.0).floor() * 24.0
+    let whole = h.floor().to[Int]()
+    let minutes = ((h - whole.to[Float]()) * 60.0).floor().to[Int]()
+    "{whole}:{if minutes < 10 { "0" } else { "" }}{minutes}"
+}
+
+// What the display holds of the window against the picture put on it (`--verify`, a test): the same pixels where the window shows the picture 1:1, as the
+// server keeps them (`window.capture_system()`; Linux asks the X server, Windows `PrintWindow`).
+fn server_check() -> Str !ui {
+    let held = window.capture_system()
+    let (cw, ch) = window.client_size()
+    let (sw, sh) = window.surface_size()
+    if held.len() == 0 {
+        "; the system has no picture of the window"
+    } else if cw != sw or ch != sh {
+        "; the window is not at 1:1"
+    } else if held == window.surface() {
+        "; the system's picture matches the surface"
+    } else {
+        "; the system's picture DIFFERS from the surface"
+    }
+}
+
+// Opens the window and plays until it is closed: `frames` above 0 closes it after that many frames (the paused ones count), `pause_after` above 0 pauses after that
+// many frames made (a test of what the window costs while it waits), and `auto` walks the villager along a script
+// in place of the keys and runs through the hours and the weather (a test does both), `visible` false keeps the window hidden. Gives what the run took,
+// as a line, or `none` when no window could be made.
+pub fn run(visible: Bool, frames: Int, auto: Bool, gouache: Bool, pause_after: Int, verify: Bool, palette_path: Str, edit_test: Bool, zoom_arg: Int, fine: Bool, hud_on: Bool) -> Opt[Str] !ui !time !async !fs !io {
+    let cfg = village.flat_of(if fine { village.gouache_cfg() } else { village.pixel_cfg() })
+    let opened = window.open_with("Siqod village: baking", cfg.w * 3, cfg.h * 3, visible)
+    match opened {
+        err(_) => return none
+        ok(_) => {}
+    }
+    // 1:1 (5.6h1, 5.11i): the picture is `zoom` device pixels to an art pixel, the client area is made exactly that size in device pixels and the surface follows it, so the
+    // system never stretches the picture (on a display at 300% the old surface of 960 x 540 was shown over 2880 x 1620). `--zoom N` names the zoom; with none, a window is 3 per art pixel
+    // times the display's scale (rounded), and a scripted run (`--auto`) 3, so its picture and its state line are the same on every machine.
+    let scale = window.scale_factor().round().to[Int]()
+    let zoom = if zoom_arg > 0 { zoom_arg } else if auto { 3 } else { 3 * (if scale < 1 { 1 } else { scale }) }
+    window.set_client_size(cfg.w * zoom, cfg.h * zoom)
+    window.follow_client_size(true)
+    var colours = match palette.load(palette_path) {
+        ok(c) => c
+        err(e) => {
+            io.eprint("palette `{palette_path}`: {e}; the built-in colours are used")
+            palette.defaults()
+        }
+    }
+    var v = village.build_with(cfg, palette.materials(colours))
+    // The hot reload: the palette file is looked at every 250 ms of frame time (every frame in the test, which edits the file itself at frame 10).
+    var watcher = asset_fs.Watcher.new(if edit_test { 0 } else { 250 }).with_deep(true)
+    if palette_path != "none" {
+        watcher = watcher.watch("palette", palette_path)
+    }
+    watcher.prime()
+    var watch_ms = 0.0
+    var reloads: List[Str] = []
+    var rebaked = 0
+    var note = ""
+    // The clock in the corner: a glyph atlas of the digits, built once (`std.glyph`), drawn on the lit pixels before they are shown.
+    let hud = glyph.Atlas.build(gfx.Font.default(), glyph.Opts.new(24).with_outline(2).with_chars(glyph.chars_of("0123456789: "))).unwrap()
+    let hud_style = glyph.Style.new(gfx.Color.rgb(255, 244, 214)).with_outline(gfx.Color.rgba(20, 16, 12, 255)).with_shadow(2, 2, gfx.Color.rgba(0, 0, 0, 90))
+    let small = glyph.Atlas.build(gfx.Font.default(), glyph.Opts.new(14).with_outline(1).with_chars(glyph.chars_of("0123456789:.,() abcdefghijklmnopqrstuvwxyz"))).unwrap()
+    let small_style = glyph.Style.new(gfx.Color.rgb(214, 255, 220)).with_outline(gfx.Color.rgba(10, 16, 12, 255))
+    let show_hud: Shared[Bool] = Shared.new(hud_on)
+    var fstats = time.frame_stats(if frames > 0 { frames } else { 240 })
+    var stp = time.stepper(60.0)
+    var final_crc = 0
+    let pixel_scene = village.light_base(cfg).with_zoom(zoom)
+    let gouache_scene = pixel_scene.with_look(art.gouache())
+    let fire = village.fire()
+    let keys: Shared[Keys] = Shared.new(Keys { left: false, right: false, up: false, down: false })
+    let paused: Shared[Bool] = Shared.new(false)
+    let sky: Shared[Sky] = Shared.new(Sky { hour: 12.0, rain: false, snow: false, forge: true, gouache: gouache })
+    window.on("keydown", || {
+        let c = window.event_code()
+        if c == "Escape" {
+            window.close()
+        } else if c == "KeyF" {
+            window.toggle_fullscreen()
+        } else if c == "BracketLeft" {
+            sky.update(|s| Sky { hour: s.hour - 0.25, rain: s.rain, snow: s.snow, forge: s.forge, gouache: s.gouache })
+        } else if c == "BracketRight" {
+            sky.update(|s| Sky { hour: s.hour + 0.25, rain: s.rain, snow: s.snow, forge: s.forge, gouache: s.gouache })
+        } else if c == "KeyN" {
+            sky.update(|s| {
+                let h = s.hour - (s.hour / 24.0).floor() * 24.0
+                Sky { hour: if h >= 6.0 and h < 18.0 { 23.0 } else { 12.0 }, rain: s.rain, snow: s.snow, forge: s.forge, gouache: s.gouache }
+            })
+        } else if c == "KeyR" {
+            sky.update(|s| Sky { hour: s.hour, rain: not s.rain, snow: s.snow, forge: s.forge, gouache: s.gouache })
+        } else if c == "KeyS" {
+            sky.update(|s| Sky { hour: s.hour, rain: s.rain, snow: not s.snow, forge: s.forge, gouache: s.gouache })
+        } else if c == "KeyL" {
+            sky.update(|s| Sky { hour: s.hour, rain: s.rain, snow: s.snow, forge: not s.forge, gouache: s.gouache })
+        } else if c == "KeyT" {
+            show_hud.update(|h| not h)
+        } else if c == "KeyP" {
+            paused.update(|p| not p)
+        } else if c == "KeyG" {
+            sky.update(|s| Sky { hour: s.hour, rain: s.rain, snow: s.snow, forge: s.forge, gouache: not s.gouache })
+        } else {
+            keys.update(|k| Keys {
+                left: k.left or c == "ArrowLeft" or c == "KeyA",
+                right: k.right or c == "ArrowRight" or c == "KeyD",
+                up: k.up or c == "ArrowUp" or c == "KeyW",
+                down: k.down or c == "ArrowDown"
+            })
+        }
+    })
+    window.on("keyup", || {
+        let c = window.event_code()
+        keys.update(|k| Keys {
+            left: k.left and not (c == "ArrowLeft" or c == "KeyA"),
+            right: k.right and not (c == "ArrowRight" or c == "KeyD"),
+            up: k.up and not (c == "ArrowUp" or c == "KeyW"),
+            down: k.down and not (c == "ArrowDown")
+        })
+    })
+    window.on("blur", || keys.set(Keys { left: false, right: false, up: false, down: false }))
+    var x = 0.5
+    var z = 3.6
+    var dir = 0
+    var clock = 0.0
+    var seconds = 0.0
+    var moving = false
+    var n = 0
+    var compose_ms = 0.0
+    var light_ms = 0.0
+    var frame_ms = 0.0
+    var worst = 0.0
+    var made = 0
+    var shown = ""
+    let _loop = window.frame_loop(|dt| {
+        if paused.get() or (pause_after > 0 and made >= pause_after) {
+            // nothing to draw: the loop only waits for the next frame
+            n += 1
+            if frames > 0 and n >= frames {
+                window.close()
+            }
+            return
+        }
+        made += 1
+        let t0 = time.now()
+        // what the window measured of the frame before: its work, and its time from start to start
+        if window.frame_us() > 0 {
+            fstats = fstats.push(window.frame_cpu_us(), window.frame_us())
+        }
+        // hot reload: the test edits the anvil's colour in the file once; the watcher sees any change of the file
+        if edit_test and made == 10 {
+            let edited = palette.parse(fs.read_text(palette_path).unwrap_or("")).unwrap_or(palette.defaults())
+            var text = ""
+            for e in edited {
+                text = "{text}{e.id} {if e.id == 18 { "0.8 0.2 0.2" } else { "{e.r} {e.g} {e.b}" }}\n"
+            }
+            let _w = fs.write_text_atomic(palette_path, text)
+        }
+        watch_ms += dt * 1000.0
+        if not watcher.poll(watch_ms.round().to[Int]()).is_empty() {
+            match palette.load(palette_path) {
+                err(e) => {
+                    note = " (palette: {e})"
+                    window.set_title("Siqod village: palette: {e}")
+                }
+                ok(next) => {
+                    let which = palette.changed(colours, next)
+                    let mats = palette.materials(next)
+                    for k in which {
+                        v.rebake_prop(k, mats)
+                        reloads.push(palette.name_of(k))
+                        rebaked += 1
+                    }
+                    colours = next
+                    note = ""
+                }
+            }
+        }
+        var k = keys.get()
+        if auto {
+            // right for a second, then down, then left, then up, again and again; the hours run, the weather changes, the forge goes out
+            let phase = (n / 45) % 4
+            k = Keys { right: phase == 0, down: phase == 1, left: phase == 2, up: phase == 3 }
+            sky.set(Sky { hour: 8.0 + n.to[Float]() * 0.2, rain: (n / 20) % 4 == 1, snow: (n / 20) % 4 == 2, forge: (n / 30) % 3 != 2, gouache: (n / 25) % 2 == 1 })
+        }
+        let st = sky.get()
+        let ax = (if k.right { 1.0 } else { 0.0 }) - (if k.left { 1.0 } else { 0.0 })
+        let az = (if k.down { 1.0 } else { 0.0 }) - (if k.up { 1.0 } else { 0.0 })
+        moving = ax != 0.0 or az != 0.0
+        // the rules in steps of 1/60 s (a script feeds exactly one step a frame)
+        stp = stp.advance(if auto { stp.step } else { dt })
+        for _ in 0..stp.due {
+            if moving {
+                let len = math.sqrt(ax * ax + az * az)
+                let s = settle(x + ax / len * 3.0 * stp.step, z + az / len * 3.0 * stp.step)
+                x = s.0
+                z = s.1
+                dir = sprite.heading(ax, az, 8)
+                clock += stp.step
+            } else {
+                clock = 0.0
+            }
+            seconds += stp.step
+        }
+        let actors = [
+            village.Actor { x: x, z: z, dir: dir, clip: if moving { "walk" } else { "idle" }, t: clock, clothes: 0 },
+            village.Actor { x: 2.4, z: 3.2, dir: 5, clip: "idle", t: 0.0, clothes: 1 },
+            village.Actor { x: 6.5, z: -0.4, dir: 2, clip: "idle", t: 0.0, clothes: 3 }
+        ]
+        let f = v.frame(actors)
+        let c = ms_of(t0)
+        var sc = (if st.gouache { gouache_scene } else { pixel_scene }).at_hour(st.hour).at_time(seconds).with_weather(weather_of(st))
+        if st.forge {
+            sc = sc.add(fire)
+        }
+        let t1 = time.now()
+        let px = light.render(f, v.cam, sc)
+        let l = ms_of(t1)
+        var shot = gfx.Canvas.on(gfx.Image { width: cfg.w * zoom, height: cfg.h * zoom, px: px })
+        let _clock = glyph.draw_with(mut shot, hud, 12, 8, clock_of(st.hour), hud_style)
+        if frames > 0 and n + 1 >= frames {
+            // the picture before the readout (whose numbers are the machine's): the same on every run of a script
+            final_crc = hash.crc32_bytes(gfx.Image { width: cfg.w * zoom, height: cfg.h * zoom, px: shot.pixels() }.to_rgba().to_bytes())
+        }
+        if show_hud.get() and fstats.held() > 0 {
+            let _readout = glyph.draw_with(mut shot, small, 12, 40, fstats.line(), small_style)
+        }
+        // centred on the surface (which is the picture's size unless the window was resized or is fullscreen)
+        let (sw, sh) = window.surface_size()
+        window.put_pixels(shot.pixels(), cfg.w * zoom, cfg.h * zoom, if sw > cfg.w * zoom { (sw - cfg.w * zoom) / 2 } else { 0 }, if sh > cfg.h * zoom { (sh - cfg.h * zoom) / 2 } else { 0 })
+        let all = ms_of(t0)
+        n += 1
+        compose_ms += c
+        light_ms += l
+        frame_ms += all
+        if all > worst {
+            worst = all
+        }
+        if n % 20 == 1 {
+            window.set_title("Siqod village {clock_of(st.hour)}: light {round2(l)} ms, compose {round2(c)} ms, frame {round2(all)} ms  ([ ] hour, N night, R rain, S snow, L forge, G gouache, P pause, arrows walk, Esc quits)")
+        }
+        if frames > 0 and n >= frames {
+            if verify {
+                shown = server_check()
+            }
+            window.close()
+        }
+    })
+    if n == 0 {
+        return some("no frames")
+    }
+    let nf = n.to[Float]()
+    let reloaded = if reloads.is_empty() { "" } else { "; palette reloaded {rebaked} building(s): {reloads.join(", ")}" }
+    some("{n} frames, {round2(light_ms / nf)} ms to light, {round2(compose_ms / nf)} ms to compose and {round2(frame_ms / nf)} ms to compose, light and show on average, worst {round2(worst)} ms; the villager ended at {round2(x)}, {round2(z)}{shown}{reloaded}{note}\nstate: {n} frames, {cfg.w * zoom} x {cfg.h * zoom}, villager {round2(x)} {round2(z)} dir {dir}, {round2(seconds)} s, crc {final_crc}\nframe time ({fstats.held()} frames): {fstats.line()}; cpu mean {round2(fstats.cpu_mean())} ms, frame mean {round2(fstats.total_mean())} ms, worst cpu {round2(fstats.cpu_worst())} ms")
+}

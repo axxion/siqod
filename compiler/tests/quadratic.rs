@@ -1,0 +1,118 @@
+//! Time that grows like the square of the input (6.3c2): the compiler is fed long inputs of the kinds a program writes
+//! (a `match` of tens of thousands of arms, a block of tens of thousands of statements, a list of tens of thousands of
+//! elements, a very long line, a long chain) and must answer within a bound. Each size is chosen so that the compiler
+//! before the fix needed several times the bound and the compiler now needs a small part of it; the bounds are generous
+//! (they guard against the growth, not against a slow machine). What was found, and what it was:
+//!
+//! * `fmt` parsed the file and printed the whole syntax tree (indented by depth) only to learn that the file parses;
+//! * a diagnostic was rendered on a copy of the source whose table of line starts was built again for each one;
+//! * two inference variables met in the unification always pointed the older to the newer, so the arms of a `match`
+//!   or the elements of a list on a literal made a chain as long as the run, followed at each step;
+//! * the arms of a `match` were each compared with all the arms before them (usefulness against the whole matrix);
+//! * a column was counted from the start of its line, for each diagnostic;
+//! * the resolver searched all the locals of a function for a name, the ownership pass searched all the locals
+//!   declared so far at each use, the checker searched lists of expression offsets for each expression.
+
+mod common;
+
+use common::{Out, TIMED_OUT, run_limited, scratch, siq};
+use std::process::Command;
+
+/// `siq ARGS FILE` on a file with the text `src`, killed after `secs`.
+fn run(tag: &str, cmd: &[&str], src: &str, secs: u64) -> Out {
+    let dir = scratch(tag);
+    let file = dir.join("m.sq");
+    std::fs::write(&file, src).unwrap();
+    let mut c = Command::new(siq());
+    c.args(cmd).arg(&file);
+    run_limited(c, secs)
+}
+
+/// The compiler answered (0: fine, 1: diagnostics) in time.
+fn answers(what: &str, o: &Out, secs: u64) {
+    assert_ne!(o.status, TIMED_OUT, "{what}: no answer in {secs} s");
+    assert!(o.status == 0 || o.status == 1, "{what}: status {}: {}", o.status, o.stderr.lines().rev().take(3).collect::<Vec<_>>().join(" | "));
+}
+
+#[test]
+fn a_match_of_many_arms_takes_linear_time() {
+    // Integer arms (the matrix has a row for each), alternatives (`a | b | c`), and a match on a literal, whose type is
+    // a variable that every arm meets.
+    let n = 40000;
+    let ints: String = (0..n).map(|i| format!("{i}=>{i}\n")).collect();
+    let src = format!("fn f(a:Int)->Int{{\nmatch a{{\n{ints}_=>0\n}}\n}}\n");
+    answers("int arms", &run("quad-arms", &["check", "--brief"], &src, 10), 10);
+    let ors: String = (0..n).map(|i| format!("{}|{}|{}=>{i}\n", 3 * i, 3 * i + 1, 3 * i + 2)).collect();
+    let src = format!("fn f(a:Int)->Int{{\nmatch a{{\n{ors}_=>0\n}}\n}}\n");
+    answers("alternative arms", &run("quad-ors", &["check", "--brief"], &src, 10), 10);
+    let src = format!("fn main(){{\nmatch 1{{\n{}}}\n}}\n", "1=>1\n".repeat(n));
+    let o = run("quad-lit", &["check", "--brief"], &src, 10);
+    answers("arms on a literal", &o, 10);
+    assert!(o.stderr.contains("E0430"), "a match without `_` is not exhaustive: {}", o.stderr);
+}
+
+#[test]
+fn a_match_on_a_big_enum_takes_linear_time() {
+    // Every variant has its arm: the exhaustiveness check asks, for each variant, which rows start with it.
+    let n = 16000;
+    let vs: String = (0..n).map(|i| format!("V{i}\n")).collect();
+    let arms: String = (0..n).map(|i| format!("E.V{i}=>{i}\n")).collect();
+    let src = format!("enum E{{\n{vs}}}\nfn f(e:E)->Int{{\nmatch e{{\n{arms}}}\n}}\n");
+    answers("enum arms", &run("quad-enum", &["check", "--brief"], &src, 10), 10);
+}
+
+#[test]
+fn a_long_block_takes_linear_time() {
+    // Many statements; many bindings that nothing uses (a warning each, rendered); a late use of an early local.
+    let n = 40000;
+    let lets: String = (0..n).map(|i| format!("let a{i}={i}\n")).collect();
+    let src = format!("fn main(){{\n{lets}}}\n");
+    let o = run("quad-lets", &["check", "--brief"], &src, 10);
+    answers("many unused bindings", &o, 10);
+    assert!(o.stderr.lines().filter(|l| l.contains("W0001")).count() == n, "one warning for each binding");
+    let uses: String = "t=t+1\n".repeat(n);
+    let src = format!("fn main(){{\nvar t=0\n{uses}print(t)\n}}\n");
+    let o = run("quad-uses", &["check", "--brief"], &src, 10);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let closures: String = (0..n / 2).map(|i| format!("let f{i}=|x:Int| x+{i}\n")).collect();
+    let src = format!("fn main(){{\n{closures}}}\n");
+    answers("many closures", &run("quad-closures", &["check", "--brief"], &src, 10), 10);
+}
+
+#[test]
+fn a_long_list_takes_linear_time() {
+    let n = 60000;
+    let items: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+    let src = format!("fn main(){{\nlet x=[{}]\nprint(x.len())\n}}\n", items.join(","));
+    let o = run("quad-list", &["check", "--brief"], &src, 10);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+}
+
+#[test]
+fn a_very_long_line_with_many_diagnostics_takes_linear_time() {
+    // `|x||x|...` is `||` many times: a diagnostic each, all on one line, and the column of each is counted from its start.
+    let src = format!("fn main(){{\nlet f={}1\n}}\n", "|x|".repeat(40000));
+    let o = run("quad-line", &["check", "--brief"], &src, 10);
+    answers("one long line", &o, 10);
+    assert!(o.stderr.lines().count() > 1000, "diagnostics expected");
+}
+
+#[test]
+fn fmt_takes_linear_time() {
+    // A long chain of `else if`, a long sum, nested blocks, and nesting up to the limit.
+    let n = 6000;
+    let chain: String = (1..n).map(|i| format!(" else if x=={i}{{\n}}")).collect();
+    let src = format!("fn main(){{\nlet x=1\nif x==0{{\n}}{chain}\n}}\n");
+    answers("else-if chain", &run("quad-fmt-else", &["fmt"], &src, 10), 10);
+    let src = format!("fn main(){{\nlet x=1{}\n}}\n", "+1".repeat(1400));
+    answers("sum", &run("quad-fmt-sum", &["fmt"], &src, 10), 10);
+    let lets: String = (0..40000).map(|i| format!("let a{i}={i}\n")).collect();
+    let src = format!("fn main(){{\n{lets}}}\n");
+    answers("statements", &run("quad-fmt-lets", &["fmt"], &src, 10), 10);
+    // Below the limit of nesting (E0114 stops the deeper ones): the tree of the file is not printed to learn that it parses.
+    let src = format!("fn main(){{\n{}1{}\n}}\n", "if true{".repeat(440), "}else{2}".repeat(440));
+    let o = run("quad-fmt-ifs", &["fmt"], &src, 10);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let src = format!("fn main(){{\nlet x=\"a\"{}\n}}\n", " + \"b\"".repeat(1400));
+    answers("a long concatenation", &run("quad-fmt-cat", &["fmt"], &src, 10), 10);
+}

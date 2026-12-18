@@ -1,0 +1,283 @@
+// 6.4e: the vectors of Project Wycheproof (v1) for the other primitives of `std.crypto`: AES-GCM and GMAC, ChaCha20-Poly1305, HMAC, HKDF, PBKDF2, X25519, Ed25519 and the RSA verifiers (PKCS #1
+// v1.5 and PSS), run when the files are at hand. They are not in the repository: the directory `testvectors_v1` is named by the environment variable `SIQ_WYCHEPROOF`, and without it
+// this program says so and ends (the test that runs it skips too). A line for each file: cases run, the valid ones accepted, the invalid ones refused, the `acceptable` ones (and how many of
+// them were accepted), the wrong ones, and the cases outside the API of `std.crypto` (an IV that is not 12 bytes, a key of 192 bits, a hash that is not SHA-256/384/512, a salt length or a
+// mask function other than the one `rsa_verify` takes), which are not run.
+use std.crypto
+use std.env
+use std.fs
+use std.json
+fn hexb(s:Str)->Bytes{
+var h=s
+if h.len()%2==1{
+h="0{h}"
+}
+var out:List[Int]=[]
+var i=0
+while i+1<h.len(){
+out.push(("0123456789abcdef".find(h[i..i+1]).unwrap_or(0))*16+"0123456789abcdef".find(h[i+1..i+2]).unwrap_or(0))
+i+=2
+}
+Bytes.of(out)
+}
+fn text(v:json.Value,key:Str)->Str{
+match v.get(key){
+some(x)=>x.as_text().unwrap_or("")
+none=>""
+}
+}
+// a number that the file writes as a number or as a string
+fn num(v:json.Value,key:Str)->Int{
+match v.get(key){
+some(x)=>match x.as_int(){
+some(n)=>n
+none=>x.as_text().unwrap_or("").parse_int().unwrap_or(0)
+}
+none=>0
+}
+}
+fn items(v:json.Value,key:Str)->List[json.Value]{
+match v.get(key){
+some(x)=>x.as_items().unwrap_or([])
+none=>[]
+}
+}
+fn load(path:Str)->json.Value{
+json.parse(fs.read_text(path).unwrap_or("\{}")).unwrap_or(json.Value.Null)
+}
+// the counters of a file: run, valid accepted, invalid refused, acceptable, acceptable accepted, wrong, outside the API
+fn fresh()->List[Int]{
+[0,0,0,0,0,0,0]
+}
+fn rec(mut c:List[Int],path:Str,t:json.Value,accepted:Bool){
+let result=text(t,"result")
+c[0]+=1
+if result=="valid"{
+if accepted{
+c[1]+=1
+}else{
+c[5]+=1
+print("{path} tcId {num(t,"tcId")} ({text(t,"comment")}) valid: refused")
+}
+}else if result=="invalid"{
+if accepted{
+c[5]+=1
+print("{path} tcId {num(t,"tcId")} ({text(t,"comment")}) invalid: accepted")
+}else{
+c[2]+=1
+}
+}else{
+c[3]+=1
+if accepted{
+c[4]+=1
+}
+}
+}
+fn show(f:Str,c:List[Int])->Int{
+print("{f}: run {c[0]}, accepted-valid {c[1]}, refused-invalid {c[2]}, acceptable {c[3]} ({c[4]} accepted), wrong {c[5]}, outside the API {c[6]}")
+c[5]
+}
+fn alg_of(name:Str)->Opt[crypto.Hash]{
+match name{
+"SHA-256"=>some(crypto.Hash.Sha256)
+"SHA-384"=>some(crypto.Hash.Sha384)
+"SHA-512"=>some(crypto.Hash.Sha512)
+_=>none
+}
+}
+// `gcm`: AES-GCM with the cipher of the key's length (192-bit keys are outside the API); else ChaCha20-Poly1305
+fn aead_file(path:Str,gcm:Bool)->List[Int]{
+var c=fresh()
+for g in items(load(path),"testGroups"){
+for t in items(g,"tests"){
+let key=hexb(text(t,"key"))
+let iv=hexb(text(t,"iv"))
+let alg=if not gcm{
+crypto.Cipher.ChaCha20Poly1305
+}else if key.len()==16{
+crypto.Cipher.Aes128Gcm
+}else{
+crypto.Cipher.Aes256Gcm
+}
+if iv.len()!=12 or key.len()!=alg.key_size(){
+c[6]+=1
+continue
+}
+let a=crypto.aead(alg,key)
+let aad=hexb(text(t,"aad"))
+let ct=hexb(text(t,"ct"))
+let tag=hexb(text(t,"tag"))
+let msg=hexb(text(t,"msg"))
+let opened=a.open(iv,aad,ct.plus(tag))
+var good=match opened{
+some(p)=>p==msg
+none=>false
+}
+if text(t,"result")=="valid"{
+good=good and a.seal(iv,aad,msg)==ct.plus(tag)
+}else{
+good=opened.is_some()
+}
+rec(mut c,path,t,good)
+}
+}
+c
+}
+// GMAC is GCM of an empty text with the message as the associated data
+fn gmac_file(path:Str)->List[Int]{
+var c=fresh()
+for g in items(load(path),"testGroups"){
+for t in items(g,"tests"){
+let key=hexb(text(t,"key"))
+let iv=hexb(text(t,"iv"))
+if iv.len()!=12 or(key.len()!=16 and key.len()!=32){
+c[6]+=1
+continue
+}
+let a=crypto.aead(if key.len()==16{crypto.Cipher.Aes128Gcm}else{crypto.Cipher.Aes256Gcm},key)
+rec(mut c,path,t,a.seal(iv,hexb(text(t,"msg")),Bytes.of([]))==hexb(text(t,"tag")))
+}
+}
+c
+}
+fn hmac_file(path:Str,alg:crypto.Hash)->List[Int]{
+var c=fresh()
+for g in items(load(path),"testGroups"){
+for t in items(g,"tests"){
+let full=crypto.hmac(alg,hexb(text(t,"key")),hexb(text(t,"msg")))
+let tag=hexb(text(t,"tag"))
+rec(mut c,path,t,tag.len()<=full.len() and full[0..tag.len()]==tag)
+}
+}
+c
+}
+fn hkdf_file(path:Str,alg:crypto.Hash)->List[Int]{
+var c=fresh()
+for g in items(load(path),"testGroups"){
+for t in items(g,"tests"){
+let n=num(t,"size")
+if n>255*alg.size(){
+// the documented panic of `hkdf_expand`: a length above 255 digests is refused by the API
+c[0]+=1
+if text(t,"result")=="invalid"{
+c[2]+=1
+}else{
+c[5]+=1
+print("{path} tcId {num(t,"tcId")} ({text(t,"comment")}): a valid length above 255 digests")
+}
+continue
+}
+let prk=crypto.hkdf_extract(alg,hexb(text(t,"salt")),hexb(text(t,"ikm")))
+rec(mut c,path,t,crypto.hkdf_expand(alg,prk,hexb(text(t,"info")),n)==hexb(text(t,"okm")))
+}
+}
+c
+}
+fn pbkdf2_file(path:Str,alg:crypto.Hash)->List[Int]{
+var c=fresh()
+for g in items(load(path),"testGroups"){
+for t in items(g,"tests"){
+let dk=crypto.pbkdf2(alg,hexb(text(t,"password")),hexb(text(t,"salt")),num(t,"iterationCount"),num(t,"dkLen"))
+rec(mut c,path,t,dk==hexb(text(t,"dk")))
+}
+}
+c
+}
+fn x25519_file(path:Str)->List[Int]{
+var c=fresh()
+for g in items(load(path),"testGroups"){
+for t in items(g,"tests"){
+let z=crypto.x25519(hexb(text(t,"private")),hexb(text(t,"public")))
+rec(mut c,path,t,z==hexb(text(t,"shared")))
+}
+}
+c
+}
+fn ed25519_file(path:Str)->List[Int]{
+var c=fresh()
+for g in items(load(path),"testGroups"){
+let pk=match g.get("publicKey"){
+some(k)=>hexb(text(k,"pk"))
+none=>continue
+}
+for t in items(g,"tests"){
+rec(mut c,path,t,crypto.ed25519_verify(pk,hexb(text(t,"msg")),hexb(text(t,"sig"))))
+}
+}
+c
+}
+// PKCS #1 v1.5 (`pss` false) and PSS verification: only the hashes of `crypto.Hash`, and for PSS the mask function of the same hash (`rsa_verify` takes a salt of any length)
+fn rsa_file(path:Str,pss:Bool)->List[Int]{
+var c=fresh()
+for g in items(load(path),"testGroups"){
+let key=match g.get("publicKey"){
+some(k)=>k
+none=>match g.get("privateKey"){
+some(k)=>k
+none=>continue
+}
+}
+let alg=match alg_of(text(g,"sha")){
+some(a)=>a
+none=>{
+c[6]+=items(g,"tests").len()
+continue
+}
+}
+if pss and text(g,"mgfSha")!=text(g,"sha"){
+c[6]+=items(g,"tests").len()
+continue
+}
+let n=hexb(text(key,"modulus"))
+let e=hexb(text(key,"publicExponent"))
+for t in items(g,"tests"){
+// `rsa_verify` takes a salt of any length (documented), so the cases that differ only in the salt length are not run
+if pss and text(t,"comment").starts_with("s_len changed"){
+c[6]+=1
+continue
+}
+let h=crypto.digest(alg,hexb(text(t,"msg")))
+rec(mut c,path,t,crypto.rsa_verify(n,e,alg,pss,h,hexb(text(t,"sig"))))
+}
+}
+c
+}
+fn main(){
+let dir=match env.get("SIQ_WYCHEPROOF"){
+some(d)=>d
+none=>{
+print("SIQ_WYCHEPROOF is not set: skipped")
+return
+}
+}
+var wrong=0
+var run=0
+var files=0
+let sizes=[("sha256",crypto.Hash.Sha256),("sha384",crypto.Hash.Sha384),("sha512",crypto.Hash.Sha512)]
+var jobs:List[(Str,List[Int])]=[]
+jobs.push(("aes_gcm_test.json",aead_file("{dir}/aes_gcm_test.json",true)))
+jobs.push(("aes_gmac_test.json",gmac_file("{dir}/aes_gmac_test.json")))
+jobs.push(("chacha20_poly1305_test.json",aead_file("{dir}/chacha20_poly1305_test.json",false)))
+for(n,h) in sizes{
+jobs.push(("hmac_{n}_test.json",hmac_file("{dir}/hmac_{n}_test.json",h)))
+jobs.push(("hkdf_{n}_test.json",hkdf_file("{dir}/hkdf_{n}_test.json",h)))
+jobs.push(("pbkdf2_hmac{n}_test.json",pbkdf2_file("{dir}/pbkdf2_hmac{n}_test.json",h)))
+}
+jobs.push(("x25519_test.json",x25519_file("{dir}/x25519_test.json")))
+jobs.push(("ed25519_test.json",ed25519_file("{dir}/ed25519_test.json")))
+for f in ["rsa_signature_2048_sha256_test.json","rsa_signature_2048_sha384_test.json","rsa_signature_2048_sha512_test.json","rsa_signature_3072_sha256_test.json","rsa_signature_3072_sha384_test.json","rsa_signature_3072_sha512_test.json","rsa_signature_4096_sha256_test.json","rsa_signature_4096_sha384_test.json","rsa_signature_4096_sha512_test.json","rsa_signature_8192_sha256_test.json","rsa_signature_8192_sha384_test.json","rsa_signature_8192_sha512_test.json","rsa_signature_2048_sha224_test.json","rsa_signature_2048_sha512_256_test.json","rsa_signature_2048_sha3_256_test.json"]{
+jobs.push((f,rsa_file("{dir}/{f}",false)))
+}
+for f in ["rsa_pkcs1_3072_sig_gen_test.json","rsa_pkcs1_4096_sig_gen_test.json","rsa_pkcs1_2048_sig_gen_test.json","rsa_pkcs1_1536_sig_gen_test.json"]{
+jobs.push((f,rsa_file("{dir}/{f}",false)))
+}
+for f in ["rsa_pss_2048_sha256_mgf1_0_test.json","rsa_pss_2048_sha256_mgf1_32_test.json","rsa_pss_2048_sha384_mgf1_48_test.json","rsa_pss_3072_sha256_mgf1_32_test.json","rsa_pss_4096_sha256_mgf1_32_test.json","rsa_pss_4096_sha384_mgf1_48_test.json","rsa_pss_4096_sha512_mgf1_32_test.json","rsa_pss_4096_sha512_mgf1_64_test.json","rsa_pss_2048_sha256_mgf1sha1_20_test.json","rsa_pss_2048_sha1_mgf1_20_test.json","rsa_pss_2048_sha512_mgf1sha256_32_params_test.json"]{
+jobs.push((f,rsa_file("{dir}/{f}",true)))
+}
+for(f,c) in jobs{
+wrong+=show(f,c)
+run+=c[0]
+files+=1
+}
+print("wycheproof-prim: {files} files, {run} run, {wrong} wrong")
+}

@@ -1,0 +1,3145 @@
+// Fixed-width integers of 1 to 256 bits, `fixint.U24`, `fixint.I4`, ... (task 8.1): the bit-exact values of a hardware model.
+// A type is `fixint.Bits[W, S]`: `W` is a width marker (`fixint.Bit24`, one per width, generated) and `S` the sign (`fixint.Un` or
+// `fixint.Sg`), so the width is part of the type and `U4 + U24` is a type error. `fixint.U24` is `Bits[Bit24, Un]`.
+// Representation. Up to 64 bits a value is one `Int` (field `a`) kept canonical after every operation: an unsigned value of
+// fewer than 64 bits is zero-extended (0 <= a < 2^n), a signed one sign-extended (-2^(n-1) <= a < 2^(n-1)), a 64-bit value holds
+// the 64 bits as they are (an unsigned one above 2^63 is a negative `Int`), and `w` is `none`. No allocation is needed for the
+// value itself. From 65 bits the exact value is a `bigint.Big` in `w` (and `a` is 0): the slow path, exact by construction.
+// Every operation produces the exact result and then either traps (`+ - * / %`, `neg`), wraps modulo 2^n (`*_wrap`), saturates
+// (`*_sat`) or answers `none` (`*_checked`), the same on every backend.
+const M32:Int=0xffffffff
+/// The width of a type: one marker type `Bit1` to `Bit256` for each (generated at the end of this file).
+pub trait BitWidth{
+fn bits()->Int
+}
+/// The sign of a type: `Un` (unsigned) or `Sg` (signed, two's complement).
+pub trait BitSign{
+fn signed()->Bool
+}
+pub struct Un{}
+pub struct Sg{}
+impl BitSign for fixint.Un{
+fn signed()->Bool{
+false
+}
+}
+impl BitSign for fixint.Sg{
+fn signed()->Bool{
+true
+}
+}
+/// A whole number of `W` bits, unsigned (`Un`) or signed (`Sg`): `fixint.U24`, `fixint.I4`. `+ - * / %` and `-x` trap on
+/// overflow (and `/ %` on zero), `==` and `<` compare; `add_wrap`, `add_sat`, `add_checked` and the others choose.
+pub struct Bits[W:BitWidth,S:BitSign]{
+priv a:Int
+priv w:Opt[bigint.Big]
+}
+// ------------------------------------------------------------------ Words
+@inline
+fn imin()->Int{
+(-9223372036854775807)-1
+}
+// The low `n` bits set, 1 <= n <= 64.
+@inline
+fn mask(n:Int)->Int{
+if n==64{-1}else{~(-1<<n)}
+}
+// `x` shifted right by `k` (0 <= k <= 63) with zeros coming in.
+@inline
+fn lsr(x:Int,k:Int)->Int{
+if k==0{x}else{(x>>k)&~(fixint.imin()>>(k-1))}
+}
+// Whether `a < b` when both are the 64 bits of unsigned numbers.
+@inline
+fn ult(a:Int,b:Int)->Bool{
+(a^fixint.imin())<(b^fixint.imin())
+}
+// The canonical `Int` of a word: the low `n` bits of `x` as an unsigned or as a signed number.
+@inline
+fn nrm(x:Int,n:Int,sg:Bool)->Int{
+if n==64{
+x
+}else if sg{
+(x<<(64-n))>>(64-n)
+}else{
+x&~(-1<<n)
+}
+}
+// The 128-bit product of two unsigned 64-bit words, high and low.
+fn mulu(a:Int,b:Int)->(Int,Int){
+let a0=a&fixint.M32
+let a1=(a>>32)&fixint.M32
+let b0=b&fixint.M32
+let b1=(b>>32)&fixint.M32
+let p00=a0.wrap_mul(b0)
+let p01=a0.wrap_mul(b1)
+let p10=a1.wrap_mul(b0)
+let p11=a1.wrap_mul(b1)
+let mid=((p00>>32)&fixint.M32)+(p01&fixint.M32)+(p10&fixint.M32)
+let lo=(p00&fixint.M32)|(mid<<32)
+let hi=p11.wrap_add((p01>>32)&fixint.M32).wrap_add((p10>>32)&fixint.M32).wrap_add((mid>>32)&fixint.M32)
+(hi,lo)
+}
+// The quotient and the remainder of unsigned 64-bit words, `b != 0`.
+fn udivrem(a:Int,b:Int)->(Int,Int){
+if b<0{
+if fixint.ult(a,b){
+return (0,a)
+}
+return (1,a.wrap_sub(b))
+}
+if a>=0{
+return (a/b,a%b)
+}
+var q=((fixint.lsr(a,1))/b)<<1
+var r=a.wrap_sub(q.wrap_mul(b))
+if not fixint.ult(r,b){
+q+=1
+r=r.wrap_sub(b)
+}
+(q,r)
+}
+fn pow2(n:Int)->bigint.Big{
+bigint.one().shl(n)
+}
+// Narrow values from an `Int` that holds the right bits.
+@inline
+fn mkn[W:BitWidth,S:BitSign](x:Int)->fixint.Bits[W,S]{
+fixint.Bits{a:fixint.nrm(x,W.bits(),S.signed()),w:none}
+}
+// The number of the `n`-bit pattern `p` (any whole number: its low `n` bits are used) as a value of the type.
+fn from_pat[W:BitWidth,S:BitSign](p:bigint.Big)->fixint.Bits[W,S]{
+let n=W.bits()
+let q=p.mod_floor(fixint.pow2(n))
+if n<=64{
+let r=if n==64 and q.bit(63){q-fixint.pow2(64)}else{q}
+return fixint.mkn(r.to_int().unwrap())
+}
+let v=if S.signed() and q.bit(n-1){q-fixint.pow2(n)}else{q}
+fixint.Bits{a:0,w:some(v)}
+}
+/// The value 0.
+@inline
+pub fn zero[W:BitWidth,S:BitSign]()->fixint.Bits[W,S]{
+fixint.Bits{a:0,w:if W.bits()>64{some(bigint.zero())}else{none}}
+}
+/// Every bit one: the largest unsigned value, -1 when signed.
+@inline
+pub fn ones[W:BitWidth,S:BitSign]()->fixint.Bits[W,S]{
+if W.bits()<=64{
+return fixint.mkn(-1)
+}
+fixint.from_pat(fixint.pow2(W.bits())-bigint.one())
+}
+/// The smallest value: 0, or -2^(n-1) when signed.
+pub fn min_value[W:BitWidth,S:BitSign]()->fixint.Bits[W,S]{
+if W.bits()<=64{
+return fixint.mkn(if S.signed(){fixint.imin()>>(64-W.bits())}else{0})
+}
+if S.signed(){
+fixint.from_pat(fixint.pow2(W.bits()-1))
+}else{
+fixint.Bits{a:0,w:if W.bits()>64{some(bigint.zero())}else{none}}
+}
+}
+/// The largest value: 2^n - 1, or 2^(n-1) - 1 when signed.
+pub fn max_value[W:BitWidth,S:BitSign]()->fixint.Bits[W,S]{
+if W.bits()<=64{
+return fixint.mkn(if S.signed(){~(fixint.imin()>>(64-W.bits()))}else{-1})
+}
+if S.signed(){
+fixint.from_pat(fixint.pow2(W.bits()-1)-bigint.one())
+}else{
+fixint.from_pat(fixint.pow2(W.bits())-bigint.one())
+}
+}
+/// The type's number `x`, or `none` when it does not fit.
+@inline
+pub fn try_of[W:BitWidth,S:BitSign](x:Int)->Opt[fixint.Bits[W,S]]{
+let n=W.bits()
+if n<=64{
+let ok=if S.signed(){
+n==64 or(x>=-(1<<(n-1))and x<(1<<(n-1)))
+}else{
+x>=0 and(n>=63 or x<=fixint.mask(n))
+}
+if ok{
+return some(fixint.Bits{a:x,w:none})
+}
+return none
+}
+fixint.try_of_big[W,S](bigint.of(x))
+}
+/// The type's number `x`; a value that does not fit traps.
+@inline
+pub fn of[W:BitWidth,S:BitSign](x:Int)->fixint.Bits[W,S]{
+match fixint.try_of[W,S](x){
+some(v)=>v
+none=>panic("fixint: {x} does not fit {fixint.kind(S.signed())}{W.bits()}")
+}
+}
+/// The low `n` bits of `x` (two's complement): `x` wraps around.
+@inline
+pub fn wrap[W:BitWidth,S:BitSign](x:Int)->fixint.Bits[W,S]{
+if W.bits()<=64{
+fixint.mkn(x)
+}else{
+fixint.from_pat(bigint.of(x))
+}
+}
+/// The number `v`, or `none` when it does not fit.
+pub fn try_of_big[W:BitWidth,S:BitSign](v:bigint.Big)->Opt[fixint.Bits[W,S]]{
+let n=W.bits()
+let ok=if S.signed(){
+v>=fixint.pow2(n-1).neg()and v<fixint.pow2(n-1)
+}else{
+not v.is_neg()and v<fixint.pow2(n)
+}
+if ok{
+some(fixint.from_pat(v))
+}else{
+none
+}
+}
+/// The low `n` bits of `v` (modulo 2^n).
+pub fn wrap_big[W:BitWidth,S:BitSign](v:bigint.Big)->fixint.Bits[W,S]{
+fixint.from_pat(v)
+}
+// The bound an overflowing result saturates to: `up` is whether the exact result is above the range.
+fn bound[W:BitWidth,S:BitSign](up:Bool)->fixint.Bits[W,S]{
+if up{fixint.max_value[W,S]()}else{fixint.min_value[W,S]()}
+}
+fn check_divisor[W:BitWidth,S:BitSign](o:fixint.Bits[W,S]){
+if o.is_zero(){
+panic("fixint: division by zero")
+}
+}
+/// The `n` bits given as `ceil(n / 8)` bytes, least significant first (more bytes are ignored).
+pub fn from_le_bytes[W:BitWidth,S:BitSign](b:Bytes)->fixint.Bits[W,S]{
+if W.bits()<=64{
+var acc=0
+var i=if b.len()<(W.bits()+7)/8{b.len()}else{(W.bits()+7)/8}
+while i>0{
+i-=1
+acc=(acc<<8)|b[i]
+}
+return fixint.mkn(acc)
+}
+var p=bigint.zero()
+let k=(W.bits()+7)/8
+var i=if b.len()<k{b.len()}else{k}
+while i>0{
+i-=1
+p=p.shl(8)+bigint.of(b[i])
+}
+fixint.from_pat(p)
+}
+/// The `n` bits given as `ceil(n / 8)` bytes, most significant first.
+pub fn from_be_bytes[W:BitWidth,S:BitSign](b:Bytes)->fixint.Bits[W,S]{
+if W.bits()<=64{
+var acc=0
+let k=(W.bits()+7)/8
+let m=if b.len()<k{b.len()}else{k}
+for i in 0..m{
+acc=(acc<<8)|b[i]
+}
+return fixint.mkn(acc)
+}
+var p=bigint.zero()
+let k=(W.bits()+7)/8
+let m=if b.len()<k{b.len()}else{k}
+for i in 0..m{
+p=p.shl(8)+bigint.of(b[i])
+}
+fixint.from_pat(p)
+}
+/// The number in the text `s`: decimal digits with an optional sign (the value must fit), or `0x`, `0b`, `0o` and the digits of
+/// the bits (no sign; the bits must fit `n` bits and are read as the type's number); `_` between digits is ignored.
+pub fn parse[W:BitWidth,S:BitSign](s:Str)->Opt[fixint.Bits[W,S]]{
+let t=s.replace("_","")
+if t.is_empty(){
+return none
+}
+var radix=10
+var digits=t
+var neg=false
+if t.starts_with("0x"){
+radix=16
+digits=t[2..t.len()]
+}else if t.starts_with("0b"){
+radix=2
+digits=t[2..t.len()]
+}else if t.starts_with("0o"){
+radix=8
+digits=t[2..t.len()]
+}else if t.starts_with("-"){
+neg=true
+digits=t[1..t.len()]
+}else if t.starts_with("+"){
+digits=t[1..t.len()]
+}
+if digits.is_empty()or digits.starts_with("-")or digits.starts_with("+"){
+return none
+}
+match bigint.parse_radix(digits,radix){
+some(v)=>{
+if radix==10{
+fixint.try_of_big[W,S](if neg{v.neg()}else{v})
+}else if v<fixint.pow2(W.bits()){
+some(fixint.from_pat(v))
+}else{
+none
+}
+}
+none=>none
+}
+}
+fn kind(sg:Bool)->Str{
+if sg{"I"}else{"U"}
+}
+impl[W:BitWidth,S:BitSign]fixint.Bits[W,S]{
+@inline
+fn name(self)->Str{
+"{fixint.kind(S.signed())}{W.bits()}"
+}
+// The exact value.
+fn exact(self)->bigint.Big{
+match self.w{
+some(b)=>b
+none=>{
+if S.signed()or self.a>=0{
+bigint.of(self.a)
+}else{
+bigint.of(self.a)+fixint.pow2(64)
+}
+}
+}
+}
+// The bits as a number from 0 to 2^n - 1.
+fn pat(self)->bigint.Big{
+let e=self.exact()
+if e.is_neg(){
+e+fixint.pow2(W.bits())
+}else{
+e
+}
+}
+// The bits of a narrow value, as the `Int` with those bits (zeros above `n` when n < 64).
+fn patn(self)->Int{
+let n=W.bits()
+if n==64{self.a}else{self.a&fixint.mask(n)}
+}
+// The value of the bits read as a signed number, as an `Int` (narrow).
+fn sxn(self)->Int{
+fixint.nrm(self.a,W.bits(),true)
+}
+@inline
+fn overflow(self,what:Str)->Never{
+panic("fixint: {what} overflows {self.name()}")
+}
+// ---------------------------------------------------------------- Constructors
+/// The value 0.
+@inline
+pub fn zero()->fixint.Bits[W,S]{
+fixint.zero[W,S]()
+}
+/// Every bit one: the largest unsigned value, -1 when signed.
+@inline
+pub fn ones()->fixint.Bits[W,S]{
+fixint.ones[W,S]()
+}
+/// The smallest value: 0, or -2^(n-1) when signed.
+pub fn min_value()->fixint.Bits[W,S]{
+fixint.min_value[W,S]()
+}
+/// The largest value: 2^n - 1, or 2^(n-1) - 1 when signed.
+pub fn max_value()->fixint.Bits[W,S]{
+fixint.max_value[W,S]()
+}
+/// The type's number `x`, or `none` when it does not fit.
+@inline
+pub fn try_of(x:Int)->Opt[fixint.Bits[W,S]]{
+fixint.try_of[W,S](x)
+}
+/// The type's number `x`; a value that does not fit traps.
+@inline
+pub fn of(x:Int)->fixint.Bits[W,S]{
+fixint.of[W,S](x)
+}
+/// The low `n` bits of `x` (two's complement): `x` wraps around.
+@inline
+pub fn wrap(x:Int)->fixint.Bits[W,S]{
+fixint.wrap[W,S](x)
+}
+/// The number `v`, or `none` when it does not fit.
+pub fn try_of_big(v:bigint.Big)->Opt[fixint.Bits[W,S]]{
+fixint.try_of_big[W,S](v)
+}
+/// The low `n` bits of `v` (modulo 2^n).
+pub fn wrap_big(v:bigint.Big)->fixint.Bits[W,S]{
+fixint.wrap_big[W,S](v)
+}
+/// The `n` bits given as `ceil(n / 8)` bytes, least significant first (more bytes are ignored).
+pub fn from_le_bytes(b:Bytes)->fixint.Bits[W,S]{
+fixint.from_le_bytes[W,S](b)
+}
+/// The `n` bits given as `ceil(n / 8)` bytes, most significant first.
+pub fn from_be_bytes(b:Bytes)->fixint.Bits[W,S]{
+fixint.from_be_bytes[W,S](b)
+}
+/// The number in the text `s` (see `fixint.parse`).
+pub fn parse(s:Str)->Opt[fixint.Bits[W,S]]{
+fixint.parse[W,S](s)
+}
+// ---------------------------------------------------------------- Conversions
+/// The width in bits.
+pub fn width(self)->Int{
+W.bits()
+}
+/// Whether the type is signed.
+pub fn is_signed(self)->Bool{
+S.signed()
+}
+/// The value as a `Big`.
+pub fn to_big(self)->bigint.Big{
+self.exact()
+}
+/// The value as an `Int`, or `none` when it does not fit.
+pub fn to_int_opt(self)->Opt[Int]{
+match self.w{
+some(b)=>b.to_int()
+none=>{
+if not S.signed()and self.a<0{
+none
+}else{
+some(self.a)
+}
+}
+}
+}
+/// The value as an `Int`; a value that does not fit traps.
+pub fn to_int(self)->Int{
+match self.to_int_opt(){
+some(v)=>v
+none=>panic("fixint: {self} does not fit an Int")
+}
+}
+/// The low 64 bits (two's complement) as an `Int`.
+pub fn raw(self)->Int{
+if W.bits()<=64{
+self.a
+}else{
+fixint.from_pat[fixint.Bit64,fixint.Sg](self.pat()).a
+}
+}
+/// The bits as an unsigned number of the same width.
+pub fn as_unsigned(self)->fixint.Bits[W,fixint.Un]{
+if W.bits()<=64{
+fixint.mkn(self.a)
+}else{
+fixint.from_pat(self.pat())
+}
+}
+/// The bits as a signed number of the same width.
+pub fn as_signed(self)->fixint.Bits[W,fixint.Sg]{
+if W.bits()<=64{
+fixint.mkn(self.a)
+}else{
+fixint.from_pat(self.pat())
+}
+}
+/// The bits as a number of `V` bits with zeros added above: `V >= n` (a narrower target traps; `trunc` cuts).
+@inline
+pub fn zext[V:BitWidth](self)->fixint.Bits[V,S]{
+if V.bits()<W.bits(){
+panic("fixint: zext from {self.name()} to {V.bits()} bits is narrower, use trunc")
+}
+if W.bits()<=64 and V.bits()<=64{
+return fixint.mkn(self.patn())
+}
+fixint.from_pat(self.pat())
+}
+/// The bits as a number of `V` bits with the sign bit copied above: `V >= n`.
+@inline
+pub fn sext[V:BitWidth](self)->fixint.Bits[V,S]{
+let n=W.bits()
+if V.bits()<n{
+panic("fixint: sext from {self.name()} to {V.bits()} bits is narrower, use trunc")
+}
+if n<=64 and V.bits()<=64{
+return fixint.mkn(self.sxn())
+}
+let p=self.pat()
+fixint.from_pat(if p.bit(n-1){p-fixint.pow2(n)}else{p})
+}
+/// The same number in `V >= n` bits (a signed value is sign-extended, an unsigned one zero-extended).
+@inline
+pub fn ext[V:BitWidth](self)->fixint.Bits[V,S]{
+if S.signed(){
+self.sext[V]()
+}else{
+self.zext[V]()
+}
+}
+/// The low `V` bits: `V <= n`.
+@inline
+pub fn trunc[V:BitWidth](self)->fixint.Bits[V,S]{
+if V.bits()>W.bits(){
+panic("fixint: trunc from {self.name()} to {V.bits()} bits is wider, use zext or sext")
+}
+if W.bits()<=64{
+return fixint.mkn(self.a)
+}
+fixint.from_pat(self.pat())
+}
+/// Bits `hi` down to `lo` (both inclusive, `hi >= lo`) as an unsigned number of `V = hi - lo + 1` bits.
+@inline
+pub fn slice[V:BitWidth](self,hi:Int,lo:Int)->fixint.Bits[V,fixint.Un]{
+let n=W.bits()
+if lo<0 or hi<lo or hi>=n or hi-lo+1!=V.bits(){
+panic("fixint: the slice [{hi}:{lo}] of {self.name()} is not {V.bits()} bits")
+}
+if n<=64{
+return fixint.mkn(fixint.lsr(self.patn(),lo)&fixint.mask(V.bits()))
+}
+fixint.from_pat(self.pat().shr(lo))
+}
+/// Bit `i` (0 is the least significant).
+@inline
+pub fn bit(self,i:Int)->Bool{
+if i<0 or i>=W.bits(){
+panic("fixint: bit {i} of {self.name()}")
+}
+if W.bits()<=64{
+return (fixint.lsr(self.a,i)&1)==1
+}
+self.pat().bit(i)
+}
+/// The value with bit `i` set to `v`.
+@inline
+pub fn with_bit(self,i:Int,v:Bool)->fixint.Bits[W,S]{
+if i<0 or i>=W.bits(){
+panic("fixint: bit {i} of {self.name()}")
+}
+if W.bits()<=64{
+let one=1<<i
+return fixint.mkn(if v{self.a|one}else{self.a&~one})
+}
+let p=self.pat()
+let one=fixint.pow2(i)
+fixint.from_pat(if v{p.bit_or(one)}else{p.bit_and(fixint.pow2(W.bits())-one-bigint.one())})
+}
+/// The bits of `self` above `v`'s bits replaced: bits `hi` down to `lo` take the value of `v`.
+pub fn with_slice[V:BitWidth,T:BitSign](self,hi:Int,lo:Int,v:fixint.Bits[V,T])->fixint.Bits[W,S]{
+let n=W.bits()
+if lo<0 or hi<lo or hi>=n or hi-lo+1!=V.bits(){
+panic("fixint: the slice [{hi}:{lo}] of {self.name()} is not {V.bits()} bits")
+}
+if n<=64{
+let m=fixint.mask(V.bits())<<lo
+return fixint.mkn((self.patn()&~m)|((v.patn()<<lo)&m))
+}
+let m=(fixint.pow2(V.bits())-bigint.one()).shl(lo)
+let p=self.pat().bit_and(fixint.pow2(n)-bigint.one()-m).bit_or(v.pat().shl(lo))
+fixint.from_pat(p)
+}
+/// `self` above and `low` below as one unsigned number of `R = n + m` bits: `a.cat[fixint.Bit12](b)`.
+@inline
+pub fn cat[R:BitWidth,V:BitWidth,T:BitSign](self,low:fixint.Bits[V,T])->fixint.Bits[R,fixint.Un]{
+if W.bits()+V.bits()!=R.bits(){
+panic("fixint: {self.name()} and {fixint.kind(T.signed())}{V.bits()} make {W.bits()+V.bits()} bits, not {R.bits()}")
+}
+if R.bits()<=64{
+return fixint.mkn((self.patn()<<V.bits())|low.patn())
+}
+fixint.from_pat(self.pat().shl(V.bits()).bit_or(low.pat()))
+}
+// ---------------------------------------------------------------- Arithmetic
+@inline
+fn narrow_add(self,o:fixint.Bits[W,S])->(Int,Bool){
+let n=W.bits()
+let a=self.a
+let b=o.a
+let r=a.wrap_add(b)
+if n==64{
+if S.signed(){
+return (r,((a^r)&(b^r))<0)
+}
+return (r,fixint.ult(r,a))
+}
+let m=fixint.nrm(r,n,S.signed())
+(m,m!=r)
+}
+@inline
+fn narrow_sub(self,o:fixint.Bits[W,S])->(Int,Bool){
+let n=W.bits()
+let a=self.a
+let b=o.a
+let r=a.wrap_sub(b)
+if n==64{
+if S.signed(){
+return (r,((a^b)&(a^r))<0)
+}
+return (r,fixint.ult(a,b))
+}
+let m=fixint.nrm(r,n,S.signed())
+(m,m!=r)
+}
+@inline
+fn narrow_mul(self,o:fixint.Bits[W,S])->(Int,Bool){
+let n=W.bits()
+let sg=S.signed()
+let a=self.a
+let b=o.a
+if n<=31{
+let p=a*b
+let m=fixint.nrm(p,n,sg)
+return (m,m!=p)
+}
+let neg=sg and((a<0)!=(b<0))
+let ma=if sg and a<0{0.wrap_sub(a)}else{a}
+let mb=if sg and b<0{0.wrap_sub(b)}else{b}
+let(hi,lo)=fixint.mulu(ma,mb)
+var limit=-1
+if sg{
+limit=if n==64{if neg{fixint.imin()}else{~fixint.imin()}}else{if neg{1<<(n-1)}else{(1<<(n-1))-1}}
+}else if n<64{
+limit=fixint.mask(n)
+}
+let fits=hi==0 and not fixint.ult(limit,lo)
+let low=if neg{0.wrap_sub(lo)}else{lo}
+(fixint.nrm(low,n,sg),not fits)
+}
+// The exact result of a wide operation (`op`: 0 add, 1 sub, 2 mul) wrapped, and whether it did wrap.
+fn wide(self,o:fixint.Bits[W,S],op:Int)->(fixint.Bits[W,S],Bool){
+let x=self.exact()
+let y=o.exact()
+let v=if op==0{x+y}else if op==1{x-y}else{x*y}
+let r=fixint.from_pat[W,S](v)
+(r,r.exact()!=v)
+}
+// The wrapped result and the overflow of `op` (0 add, 1 sub, 2 mul).
+@inline
+fn arith(self,o:fixint.Bits[W,S],op:Int)->(fixint.Bits[W,S],Bool){
+if W.bits()>64{
+return self.wide(o,op)
+}
+let(m,ovf)=if op==0{self.narrow_add(o)}else if op==1{self.narrow_sub(o)}else{self.narrow_mul(o)}
+(fixint.Bits{a:m,w:none},ovf)
+}
+/// `self + other` modulo 2^n.
+@inline
+pub fn add_wrap(self,o:fixint.Bits[W,S])->fixint.Bits[W,S]{
+let(r,_o)=self.arith(o,0)
+r
+}
+/// `self - other` modulo 2^n.
+@inline
+pub fn sub_wrap(self,o:fixint.Bits[W,S])->fixint.Bits[W,S]{
+let(r,_o)=self.arith(o,1)
+r
+}
+/// `self * other` modulo 2^n (the low `n` bits of the product).
+@inline
+pub fn mul_wrap(self,o:fixint.Bits[W,S])->fixint.Bits[W,S]{
+let(r,_o)=self.arith(o,2)
+r
+}
+/// `self + other`, or `none` when it does not fit.
+@inline
+pub fn add_checked(self,o:fixint.Bits[W,S])->Opt[fixint.Bits[W,S]]{
+let(r,ovf)=self.arith(o,0)
+if ovf{none}else{some(r)}
+}
+/// `self - other`, or `none` when it does not fit.
+@inline
+pub fn sub_checked(self,o:fixint.Bits[W,S])->Opt[fixint.Bits[W,S]]{
+let(r,ovf)=self.arith(o,1)
+if ovf{none}else{some(r)}
+}
+/// `self * other`, or `none` when it does not fit.
+@inline
+pub fn mul_checked(self,o:fixint.Bits[W,S])->Opt[fixint.Bits[W,S]]{
+let(r,ovf)=self.arith(o,2)
+if ovf{none}else{some(r)}
+}
+@inline
+fn negative(self)->Bool{
+if W.bits()<=64{
+return S.signed()and self.a<0
+}
+S.signed()and self.exact().is_neg()
+}
+/// `self + other`, or the nearest value of the type when it does not fit.
+@inline
+pub fn add_sat(self,o:fixint.Bits[W,S])->fixint.Bits[W,S]{
+let(r,ovf)=self.arith(o,0)
+if not ovf{
+return r
+}
+fixint.bound[W,S](not self.negative())
+}
+/// `self - other`, or the nearest value of the type when it does not fit.
+@inline
+pub fn sub_sat(self,o:fixint.Bits[W,S])->fixint.Bits[W,S]{
+let(r,ovf)=self.arith(o,1)
+if not ovf{
+return r
+}
+fixint.bound[W,S](S.signed()and o.negative())
+}
+/// `self * other`, or the nearest value of the type when it does not fit.
+@inline
+pub fn mul_sat(self,o:fixint.Bits[W,S])->fixint.Bits[W,S]{
+let(r,ovf)=self.arith(o,2)
+if not ovf{
+return r
+}
+fixint.bound[W,S](self.negative()==o.negative())
+}
+/// The exact product as a number of `R` bits (the product of an `a`-bit and a `b`-bit number needs `a + b`); traps if it does not fit.
+@inline
+pub fn mul_wide[R:BitWidth](self,o:fixint.Bits[W,S])->fixint.Bits[R,S]{
+if W.bits()<=31{
+match fixint.try_of[R,S](self.a*o.a){
+some(v)=>return v
+none=>panic("fixint: the product of two {self.name()} does not fit {fixint.kind(S.signed())}{R.bits()}")
+}
+}
+match fixint.try_of_big[R,S](self.exact()*o.exact()){
+some(v)=>v
+none=>panic("fixint: the product of two {self.name()} does not fit {fixint.kind(S.signed())}{R.bits()}")
+}
+}
+/// The quotient and the remainder (rounded toward zero, the remainder has the sign of `self`); `o` is not 0. The one
+/// quotient that does not fit (the smallest signed value over -1) wraps to itself, its remainder is 0.
+fn divrem_wrap(self,o:fixint.Bits[W,S])->(fixint.Bits[W,S],fixint.Bits[W,S],Bool){
+let n=W.bits()
+if n<=64{
+let a=self.a
+let b=o.a
+if S.signed(){
+if b==-1{
+return (fixint.Bits{a:fixint.nrm(0.wrap_sub(a),n,true),w:none},fixint.Bits{a:0,w:none},a==(fixint.imin()>>(64-n)))
+}
+return (fixint.Bits{a:a/b,w:none},fixint.Bits{a:a%b,w:none},false)
+}
+if n==64{
+let(q,r)=fixint.udivrem(a,b)
+return (fixint.Bits{a:q,w:none},fixint.Bits{a:r,w:none},false)
+}
+return (fixint.Bits{a:a/b,w:none},fixint.Bits{a:a%b,w:none},false)
+}
+let(q,r)=self.exact().divmod(o.exact())
+let w=fixint.from_pat[W,S](q)
+(w,fixint.from_pat(r),w.exact()!=q)
+}
+/// Whether the value is 0.
+@inline
+pub fn is_zero(self)->Bool{
+match self.w{
+some(b)=>b.is_zero()
+none=>self.a==0
+}
+}
+/// `self / other` (rounded toward zero), or `none` for a zero divisor and for the one quotient that does not fit.
+pub fn div_checked(self,o:fixint.Bits[W,S])->Opt[fixint.Bits[W,S]]{
+if o.is_zero(){
+return none
+}
+let(q,_r,ovf)=self.divrem_wrap(o)
+if ovf{none}else{some(q)}
+}
+/// `self % other` (the sign of `self`), or `none` for a zero divisor.
+pub fn rem_checked(self,o:fixint.Bits[W,S])->Opt[fixint.Bits[W,S]]{
+if o.is_zero(){
+return none
+}
+let(_q,r,_o)=self.divrem_wrap(o)
+some(r)
+}
+/// `self / other` rounded toward zero, wrapping the one quotient that does not fit (the smallest signed value over -1); a zero divisor traps.
+pub fn div_wrap(self,o:fixint.Bits[W,S])->fixint.Bits[W,S]{
+fixint.check_divisor(o)
+let(q,_r,_o)=self.divrem_wrap(o)
+q
+}
+/// `-self` modulo 2^n.
+@inline
+pub fn neg_wrap(self)->fixint.Bits[W,S]{
+fixint.zero[W,S]().sub_wrap(self)
+}
+/// `-self`, or `none` when it does not fit (the smallest signed value, or any unsigned value but 0).
+pub fn neg_checked(self)->Opt[fixint.Bits[W,S]]{
+fixint.zero[W,S]().sub_checked(self)
+}
+/// The distance between the two values as an unsigned number of the same width.
+pub fn abs_diff(self,o:fixint.Bits[W,S])->fixint.Bits[W,fixint.Un]{
+if W.bits()<=64{
+return fixint.mkn(if self<o{o.a.wrap_sub(self.a)}else{self.a.wrap_sub(o.a)})
+}
+let d=if self<o{o.exact()-self.exact()}else{self.exact()-o.exact()}
+fixint.from_pat(d)
+}
+// ---------------------------------------------------------------- Bits
+/// Bitwise and.
+@inline
+pub fn bit_and(self,o:fixint.Bits[W,S])->fixint.Bits[W,S]{
+match self.w{
+some(x)=>fixint.from_pat(x.bit_and(o.exact()))
+none=>fixint.Bits{a:self.a&o.a,w:none}
+}
+}
+/// Bitwise or.
+@inline
+pub fn bit_or(self,o:fixint.Bits[W,S])->fixint.Bits[W,S]{
+match self.w{
+some(x)=>fixint.from_pat(x.bit_or(o.exact()))
+none=>fixint.Bits{a:self.a|o.a,w:none}
+}
+}
+/// Bitwise exclusive or.
+@inline
+pub fn bit_xor(self,o:fixint.Bits[W,S])->fixint.Bits[W,S]{
+match self.w{
+some(x)=>fixint.from_pat(x.bit_xor(o.exact()))
+none=>fixint.Bits{a:self.a^o.a,w:none}
+}
+}
+/// Every bit flipped.
+@inline
+pub fn bit_not(self)->fixint.Bits[W,S]{
+match self.w{
+some(x)=>fixint.from_pat(x.bit_not())
+none=>fixint.mkn(~self.a)
+}
+}
+/// The bits shifted left by `k` (0 or more) with zeros coming in; the bits shifted out are lost, `k >= n` gives 0.
+@inline
+pub fn shl(self,k:Int)->fixint.Bits[W,S]{
+if k<0{
+panic("fixint: shift by {k}")
+}
+let n=W.bits()
+if k>=n{
+return fixint.zero[W,S]()
+}
+if n<=64{
+return fixint.mkn(self.a<<k)
+}
+fixint.from_pat(self.exact().shl(k))
+}
+/// The bits shifted right by `k` (0 or more): an unsigned number gets zeros, a signed one copies its sign bit (an arithmetic shift,
+/// rounding toward minus infinity); `k >= n` gives 0, or -1 for a negative signed number.
+@inline
+pub fn shr(self,k:Int)->fixint.Bits[W,S]{
+if k<0{
+panic("fixint: shift by {k}")
+}
+let n=W.bits()
+let c=if k>n{n}else{k}
+if n<=64{
+if S.signed(){
+return fixint.mkn(if c>=64{self.a>>63}else{self.a>>c})
+}
+if c>=n{
+return fixint.zero[W,S]()
+}
+return fixint.mkn(fixint.lsr(self.a,c))
+}
+fixint.from_pat(self.exact().shr(c))
+}
+/// The bits shifted right by `k` with zeros coming in, also for a signed number.
+@inline
+pub fn shr_logical(self,k:Int)->fixint.Bits[W,S]{
+if k<0{
+panic("fixint: shift by {k}")
+}
+let n=W.bits()
+if k>=n{
+return fixint.zero[W,S]()
+}
+if n<=64{
+return fixint.mkn(fixint.lsr(self.patn(),k))
+}
+fixint.from_pat(self.pat().shr(k))
+}
+/// The bits rotated left by `k` (taken modulo `n`).
+@inline
+pub fn rotl(self,k:Int)->fixint.Bits[W,S]{
+let n=W.bits()
+let c=((k%n)+n)%n
+if c==0{
+return self
+}
+if n<=64{
+let p=self.patn()
+return fixint.mkn((p<<c)|fixint.lsr(p,n-c))
+}
+let p=self.pat()
+fixint.from_pat(p.shl(c).bit_or(p.shr(n-c)))
+}
+/// The bits rotated right by `k` (taken modulo `n`).
+@inline
+pub fn rotr(self,k:Int)->fixint.Bits[W,S]{
+self.rotl(W.bits()-(((k%W.bits())+W.bits())%W.bits()))
+}
+/// The `ceil(n / 8)` bytes of the bits, least significant first.
+pub fn to_le_bytes(self)->Bytes{
+let k=(W.bits()+7)/8
+var out:List[Int]=[]
+if W.bits()<=64{
+var x=self.patn()
+for _i in 0..k{
+out.push(x&255)
+x=fixint.lsr(x,8)
+}
+}else{
+var p=self.pat()
+for _i in 0..k{
+out.push(p.bit_and(bigint.of(255)).to_int().unwrap())
+p=p.shr(8)
+}
+}
+Bytes.of(out)
+}
+/// The `ceil(n / 8)` bytes of the bits, most significant first.
+pub fn to_be_bytes(self)->Bytes{
+let le=self.to_le_bytes()
+var out:List[Int]=[]
+var i=le.len()
+while i>0{
+i-=1
+out.push(le[i])
+}
+Bytes.of(out)
+}
+/// The number of one bits.
+pub fn count_ones(self)->Int{
+if W.bits()<=64{
+var x=self.patn()
+var c=0
+while x!=0{
+x=x&x.wrap_sub(1)
+c+=1
+}
+return c
+}
+self.pat().count_ones()
+}
+/// The number of zero bits above the highest one bit (`n` for 0).
+pub fn leading_zeros(self)->Int{
+if W.bits()<=64{
+var x=self.patn()
+var l=0
+while x!=0{
+x=fixint.lsr(x,1)
+l+=1
+}
+return W.bits()-l
+}
+W.bits()-self.pat().bits()
+}
+/// The number of zero bits below the lowest one bit (`n` for 0).
+pub fn trailing_zeros(self)->Int{
+if W.bits()<=64{
+var x=self.patn()
+if x==0{
+return W.bits()
+}
+var t=0
+while (x&1)==0{
+x=fixint.lsr(x,1)
+t+=1
+}
+return t
+}
+let p=self.pat()
+if p.is_zero(){
+W.bits()
+}else{
+p.trailing_zeros()
+}
+}
+/// The smaller of two values.
+pub fn min(self,o:fixint.Bits[W,S])->fixint.Bits[W,S]{
+if o<self{o}else{self}
+}
+/// The larger of two values.
+pub fn max(self,o:fixint.Bits[W,S])->fixint.Bits[W,S]{
+if self<o{o}else{self}
+}
+// ---------------------------------------------------------------- Text
+/// All `n` bits in binary, with zeros in front: `4'b0101` is `"0101"`.
+pub fn bin(self)->Str{
+self.pat().radix(2).zfill(W.bits())
+}
+/// All bits in hexadecimal (lower case), `ceil(n / 4)` digits with zeros in front.
+pub fn hex(self)->Str{
+self.pat().radix(16).zfill((W.bits()+3)/4)
+}
+/// The value in decimal (a negative signed value has a minus sign).
+pub fn dec(self)->Str{
+match self.w{
+some(b)=>b.radix(10)
+none=>{
+if S.signed()or self.a>=0{
+"{self.a}"
+}else{
+self.exact().radix(10)
+}
+}
+}
+}
+}
+// ------------------------------------------------------------------ Traits
+impl[W:BitWidth,S:BitSign]Eq for fixint.Bits[W,S]{
+fn eq(self,o:fixint.Bits[W,S])->Bool{
+self.a==o.a and self.w==o.w
+}
+}
+impl[W:BitWidth,S:BitSign]Ord for fixint.Bits[W,S]{
+fn cmp(self,o:fixint.Bits[W,S])->Order{
+if W.bits()<=64{
+let less=if S.signed()or W.bits()<64{self.a<o.a}else{fixint.ult(self.a,o.a)}
+if less{
+return Order.Less
+}
+if self.a==o.a{
+return Order.Equal
+}
+return Order.Greater
+}
+let x=self.exact()
+let y=o.exact()
+if x<y{
+Order.Less
+}else if y<x{
+Order.Greater
+}else{
+Order.Equal
+}
+}
+}
+impl[W:BitWidth,S:BitSign]Hash for fixint.Bits[W,S]{
+fn hash(self)->U64{
+if W.bits()<=64{
+let a=self.a
+return ((a^fixint.lsr(a,32)).wrap_mul(-7046029254386353131)&0x7fffffffffffffff).to[U64]()
+}
+var h=-3750763034362895579
+for c in self.hex().bytes(){
+h=(h^c).wrap_mul(1099511628211)
+}
+(h&0x7fffffffffffffff).to[U64]()
+}
+}
+impl[W:BitWidth,S:BitSign]Show for fixint.Bits[W,S]{
+fn show(self)->Str{
+self.dec()
+}
+}
+impl[W:BitWidth,S:BitSign]Default for fixint.Bits[W,S]{
+fn default()->fixint.Bits[W,S]{
+fixint.zero[W,S]()
+}
+}
+impl[W:BitWidth,S:BitSign]Clone for fixint.Bits[W,S]{
+fn clone(self)->fixint.Bits[W,S]{
+self
+}
+}
+impl[W:BitWidth,S:BitSign]Add for fixint.Bits[W,S]{
+fn add(self,o:fixint.Bits[W,S])->fixint.Bits[W,S]{
+let(r,ovf)=self.arith(o,0)
+if ovf{
+self.overflow("add")
+}
+r
+}
+}
+impl[W:BitWidth,S:BitSign]Sub for fixint.Bits[W,S]{
+fn sub(self,o:fixint.Bits[W,S])->fixint.Bits[W,S]{
+let(r,ovf)=self.arith(o,1)
+if ovf{
+self.overflow("sub")
+}
+r
+}
+}
+impl[W:BitWidth,S:BitSign]Mul for fixint.Bits[W,S]{
+fn mul(self,o:fixint.Bits[W,S])->fixint.Bits[W,S]{
+let(r,ovf)=self.arith(o,2)
+if ovf{
+self.overflow("mul")
+}
+r
+}
+}
+impl[W:BitWidth,S:BitSign]Div for fixint.Bits[W,S]{
+fn div(self,o:fixint.Bits[W,S])->fixint.Bits[W,S]{
+fixint.check_divisor(o)
+let(q,_r,ovf)=self.divrem_wrap(o)
+if ovf{
+self.overflow("div")
+}
+q
+}
+}
+impl[W:BitWidth,S:BitSign]Rem for fixint.Bits[W,S]{
+fn rem(self,o:fixint.Bits[W,S])->fixint.Bits[W,S]{
+fixint.check_divisor(o)
+let(_q,r,_o)=self.divrem_wrap(o)
+r
+}
+}
+impl[W:BitWidth,S:BitSign]Neg for fixint.Bits[W,S]{
+fn neg(self)->fixint.Bits[W,S]{
+match self.neg_checked(){
+some(v)=>v
+none=>self.overflow("neg")
+}
+}
+}
+// BEGIN GENERATED (compiler/tests/fixint/tools/gen_fixint.py)
+pub struct Bit1{}
+impl BitWidth for fixint.Bit1{
+fn bits()->Int{
+1
+}
+}
+pub struct Bit2{}
+impl BitWidth for fixint.Bit2{
+fn bits()->Int{
+2
+}
+}
+pub struct Bit3{}
+impl BitWidth for fixint.Bit3{
+fn bits()->Int{
+3
+}
+}
+pub struct Bit4{}
+impl BitWidth for fixint.Bit4{
+fn bits()->Int{
+4
+}
+}
+pub struct Bit5{}
+impl BitWidth for fixint.Bit5{
+fn bits()->Int{
+5
+}
+}
+pub struct Bit6{}
+impl BitWidth for fixint.Bit6{
+fn bits()->Int{
+6
+}
+}
+pub struct Bit7{}
+impl BitWidth for fixint.Bit7{
+fn bits()->Int{
+7
+}
+}
+pub struct Bit8{}
+impl BitWidth for fixint.Bit8{
+fn bits()->Int{
+8
+}
+}
+pub struct Bit9{}
+impl BitWidth for fixint.Bit9{
+fn bits()->Int{
+9
+}
+}
+pub struct Bit10{}
+impl BitWidth for fixint.Bit10{
+fn bits()->Int{
+10
+}
+}
+pub struct Bit11{}
+impl BitWidth for fixint.Bit11{
+fn bits()->Int{
+11
+}
+}
+pub struct Bit12{}
+impl BitWidth for fixint.Bit12{
+fn bits()->Int{
+12
+}
+}
+pub struct Bit13{}
+impl BitWidth for fixint.Bit13{
+fn bits()->Int{
+13
+}
+}
+pub struct Bit14{}
+impl BitWidth for fixint.Bit14{
+fn bits()->Int{
+14
+}
+}
+pub struct Bit15{}
+impl BitWidth for fixint.Bit15{
+fn bits()->Int{
+15
+}
+}
+pub struct Bit16{}
+impl BitWidth for fixint.Bit16{
+fn bits()->Int{
+16
+}
+}
+pub struct Bit17{}
+impl BitWidth for fixint.Bit17{
+fn bits()->Int{
+17
+}
+}
+pub struct Bit18{}
+impl BitWidth for fixint.Bit18{
+fn bits()->Int{
+18
+}
+}
+pub struct Bit19{}
+impl BitWidth for fixint.Bit19{
+fn bits()->Int{
+19
+}
+}
+pub struct Bit20{}
+impl BitWidth for fixint.Bit20{
+fn bits()->Int{
+20
+}
+}
+pub struct Bit21{}
+impl BitWidth for fixint.Bit21{
+fn bits()->Int{
+21
+}
+}
+pub struct Bit22{}
+impl BitWidth for fixint.Bit22{
+fn bits()->Int{
+22
+}
+}
+pub struct Bit23{}
+impl BitWidth for fixint.Bit23{
+fn bits()->Int{
+23
+}
+}
+pub struct Bit24{}
+impl BitWidth for fixint.Bit24{
+fn bits()->Int{
+24
+}
+}
+pub struct Bit25{}
+impl BitWidth for fixint.Bit25{
+fn bits()->Int{
+25
+}
+}
+pub struct Bit26{}
+impl BitWidth for fixint.Bit26{
+fn bits()->Int{
+26
+}
+}
+pub struct Bit27{}
+impl BitWidth for fixint.Bit27{
+fn bits()->Int{
+27
+}
+}
+pub struct Bit28{}
+impl BitWidth for fixint.Bit28{
+fn bits()->Int{
+28
+}
+}
+pub struct Bit29{}
+impl BitWidth for fixint.Bit29{
+fn bits()->Int{
+29
+}
+}
+pub struct Bit30{}
+impl BitWidth for fixint.Bit30{
+fn bits()->Int{
+30
+}
+}
+pub struct Bit31{}
+impl BitWidth for fixint.Bit31{
+fn bits()->Int{
+31
+}
+}
+pub struct Bit32{}
+impl BitWidth for fixint.Bit32{
+fn bits()->Int{
+32
+}
+}
+pub struct Bit33{}
+impl BitWidth for fixint.Bit33{
+fn bits()->Int{
+33
+}
+}
+pub struct Bit34{}
+impl BitWidth for fixint.Bit34{
+fn bits()->Int{
+34
+}
+}
+pub struct Bit35{}
+impl BitWidth for fixint.Bit35{
+fn bits()->Int{
+35
+}
+}
+pub struct Bit36{}
+impl BitWidth for fixint.Bit36{
+fn bits()->Int{
+36
+}
+}
+pub struct Bit37{}
+impl BitWidth for fixint.Bit37{
+fn bits()->Int{
+37
+}
+}
+pub struct Bit38{}
+impl BitWidth for fixint.Bit38{
+fn bits()->Int{
+38
+}
+}
+pub struct Bit39{}
+impl BitWidth for fixint.Bit39{
+fn bits()->Int{
+39
+}
+}
+pub struct Bit40{}
+impl BitWidth for fixint.Bit40{
+fn bits()->Int{
+40
+}
+}
+pub struct Bit41{}
+impl BitWidth for fixint.Bit41{
+fn bits()->Int{
+41
+}
+}
+pub struct Bit42{}
+impl BitWidth for fixint.Bit42{
+fn bits()->Int{
+42
+}
+}
+pub struct Bit43{}
+impl BitWidth for fixint.Bit43{
+fn bits()->Int{
+43
+}
+}
+pub struct Bit44{}
+impl BitWidth for fixint.Bit44{
+fn bits()->Int{
+44
+}
+}
+pub struct Bit45{}
+impl BitWidth for fixint.Bit45{
+fn bits()->Int{
+45
+}
+}
+pub struct Bit46{}
+impl BitWidth for fixint.Bit46{
+fn bits()->Int{
+46
+}
+}
+pub struct Bit47{}
+impl BitWidth for fixint.Bit47{
+fn bits()->Int{
+47
+}
+}
+pub struct Bit48{}
+impl BitWidth for fixint.Bit48{
+fn bits()->Int{
+48
+}
+}
+pub struct Bit49{}
+impl BitWidth for fixint.Bit49{
+fn bits()->Int{
+49
+}
+}
+pub struct Bit50{}
+impl BitWidth for fixint.Bit50{
+fn bits()->Int{
+50
+}
+}
+pub struct Bit51{}
+impl BitWidth for fixint.Bit51{
+fn bits()->Int{
+51
+}
+}
+pub struct Bit52{}
+impl BitWidth for fixint.Bit52{
+fn bits()->Int{
+52
+}
+}
+pub struct Bit53{}
+impl BitWidth for fixint.Bit53{
+fn bits()->Int{
+53
+}
+}
+pub struct Bit54{}
+impl BitWidth for fixint.Bit54{
+fn bits()->Int{
+54
+}
+}
+pub struct Bit55{}
+impl BitWidth for fixint.Bit55{
+fn bits()->Int{
+55
+}
+}
+pub struct Bit56{}
+impl BitWidth for fixint.Bit56{
+fn bits()->Int{
+56
+}
+}
+pub struct Bit57{}
+impl BitWidth for fixint.Bit57{
+fn bits()->Int{
+57
+}
+}
+pub struct Bit58{}
+impl BitWidth for fixint.Bit58{
+fn bits()->Int{
+58
+}
+}
+pub struct Bit59{}
+impl BitWidth for fixint.Bit59{
+fn bits()->Int{
+59
+}
+}
+pub struct Bit60{}
+impl BitWidth for fixint.Bit60{
+fn bits()->Int{
+60
+}
+}
+pub struct Bit61{}
+impl BitWidth for fixint.Bit61{
+fn bits()->Int{
+61
+}
+}
+pub struct Bit62{}
+impl BitWidth for fixint.Bit62{
+fn bits()->Int{
+62
+}
+}
+pub struct Bit63{}
+impl BitWidth for fixint.Bit63{
+fn bits()->Int{
+63
+}
+}
+pub struct Bit64{}
+impl BitWidth for fixint.Bit64{
+fn bits()->Int{
+64
+}
+}
+pub struct Bit65{}
+impl BitWidth for fixint.Bit65{
+fn bits()->Int{
+65
+}
+}
+pub struct Bit66{}
+impl BitWidth for fixint.Bit66{
+fn bits()->Int{
+66
+}
+}
+pub struct Bit67{}
+impl BitWidth for fixint.Bit67{
+fn bits()->Int{
+67
+}
+}
+pub struct Bit68{}
+impl BitWidth for fixint.Bit68{
+fn bits()->Int{
+68
+}
+}
+pub struct Bit69{}
+impl BitWidth for fixint.Bit69{
+fn bits()->Int{
+69
+}
+}
+pub struct Bit70{}
+impl BitWidth for fixint.Bit70{
+fn bits()->Int{
+70
+}
+}
+pub struct Bit71{}
+impl BitWidth for fixint.Bit71{
+fn bits()->Int{
+71
+}
+}
+pub struct Bit72{}
+impl BitWidth for fixint.Bit72{
+fn bits()->Int{
+72
+}
+}
+pub struct Bit73{}
+impl BitWidth for fixint.Bit73{
+fn bits()->Int{
+73
+}
+}
+pub struct Bit74{}
+impl BitWidth for fixint.Bit74{
+fn bits()->Int{
+74
+}
+}
+pub struct Bit75{}
+impl BitWidth for fixint.Bit75{
+fn bits()->Int{
+75
+}
+}
+pub struct Bit76{}
+impl BitWidth for fixint.Bit76{
+fn bits()->Int{
+76
+}
+}
+pub struct Bit77{}
+impl BitWidth for fixint.Bit77{
+fn bits()->Int{
+77
+}
+}
+pub struct Bit78{}
+impl BitWidth for fixint.Bit78{
+fn bits()->Int{
+78
+}
+}
+pub struct Bit79{}
+impl BitWidth for fixint.Bit79{
+fn bits()->Int{
+79
+}
+}
+pub struct Bit80{}
+impl BitWidth for fixint.Bit80{
+fn bits()->Int{
+80
+}
+}
+pub struct Bit81{}
+impl BitWidth for fixint.Bit81{
+fn bits()->Int{
+81
+}
+}
+pub struct Bit82{}
+impl BitWidth for fixint.Bit82{
+fn bits()->Int{
+82
+}
+}
+pub struct Bit83{}
+impl BitWidth for fixint.Bit83{
+fn bits()->Int{
+83
+}
+}
+pub struct Bit84{}
+impl BitWidth for fixint.Bit84{
+fn bits()->Int{
+84
+}
+}
+pub struct Bit85{}
+impl BitWidth for fixint.Bit85{
+fn bits()->Int{
+85
+}
+}
+pub struct Bit86{}
+impl BitWidth for fixint.Bit86{
+fn bits()->Int{
+86
+}
+}
+pub struct Bit87{}
+impl BitWidth for fixint.Bit87{
+fn bits()->Int{
+87
+}
+}
+pub struct Bit88{}
+impl BitWidth for fixint.Bit88{
+fn bits()->Int{
+88
+}
+}
+pub struct Bit89{}
+impl BitWidth for fixint.Bit89{
+fn bits()->Int{
+89
+}
+}
+pub struct Bit90{}
+impl BitWidth for fixint.Bit90{
+fn bits()->Int{
+90
+}
+}
+pub struct Bit91{}
+impl BitWidth for fixint.Bit91{
+fn bits()->Int{
+91
+}
+}
+pub struct Bit92{}
+impl BitWidth for fixint.Bit92{
+fn bits()->Int{
+92
+}
+}
+pub struct Bit93{}
+impl BitWidth for fixint.Bit93{
+fn bits()->Int{
+93
+}
+}
+pub struct Bit94{}
+impl BitWidth for fixint.Bit94{
+fn bits()->Int{
+94
+}
+}
+pub struct Bit95{}
+impl BitWidth for fixint.Bit95{
+fn bits()->Int{
+95
+}
+}
+pub struct Bit96{}
+impl BitWidth for fixint.Bit96{
+fn bits()->Int{
+96
+}
+}
+pub struct Bit97{}
+impl BitWidth for fixint.Bit97{
+fn bits()->Int{
+97
+}
+}
+pub struct Bit98{}
+impl BitWidth for fixint.Bit98{
+fn bits()->Int{
+98
+}
+}
+pub struct Bit99{}
+impl BitWidth for fixint.Bit99{
+fn bits()->Int{
+99
+}
+}
+pub struct Bit100{}
+impl BitWidth for fixint.Bit100{
+fn bits()->Int{
+100
+}
+}
+pub struct Bit101{}
+impl BitWidth for fixint.Bit101{
+fn bits()->Int{
+101
+}
+}
+pub struct Bit102{}
+impl BitWidth for fixint.Bit102{
+fn bits()->Int{
+102
+}
+}
+pub struct Bit103{}
+impl BitWidth for fixint.Bit103{
+fn bits()->Int{
+103
+}
+}
+pub struct Bit104{}
+impl BitWidth for fixint.Bit104{
+fn bits()->Int{
+104
+}
+}
+pub struct Bit105{}
+impl BitWidth for fixint.Bit105{
+fn bits()->Int{
+105
+}
+}
+pub struct Bit106{}
+impl BitWidth for fixint.Bit106{
+fn bits()->Int{
+106
+}
+}
+pub struct Bit107{}
+impl BitWidth for fixint.Bit107{
+fn bits()->Int{
+107
+}
+}
+pub struct Bit108{}
+impl BitWidth for fixint.Bit108{
+fn bits()->Int{
+108
+}
+}
+pub struct Bit109{}
+impl BitWidth for fixint.Bit109{
+fn bits()->Int{
+109
+}
+}
+pub struct Bit110{}
+impl BitWidth for fixint.Bit110{
+fn bits()->Int{
+110
+}
+}
+pub struct Bit111{}
+impl BitWidth for fixint.Bit111{
+fn bits()->Int{
+111
+}
+}
+pub struct Bit112{}
+impl BitWidth for fixint.Bit112{
+fn bits()->Int{
+112
+}
+}
+pub struct Bit113{}
+impl BitWidth for fixint.Bit113{
+fn bits()->Int{
+113
+}
+}
+pub struct Bit114{}
+impl BitWidth for fixint.Bit114{
+fn bits()->Int{
+114
+}
+}
+pub struct Bit115{}
+impl BitWidth for fixint.Bit115{
+fn bits()->Int{
+115
+}
+}
+pub struct Bit116{}
+impl BitWidth for fixint.Bit116{
+fn bits()->Int{
+116
+}
+}
+pub struct Bit117{}
+impl BitWidth for fixint.Bit117{
+fn bits()->Int{
+117
+}
+}
+pub struct Bit118{}
+impl BitWidth for fixint.Bit118{
+fn bits()->Int{
+118
+}
+}
+pub struct Bit119{}
+impl BitWidth for fixint.Bit119{
+fn bits()->Int{
+119
+}
+}
+pub struct Bit120{}
+impl BitWidth for fixint.Bit120{
+fn bits()->Int{
+120
+}
+}
+pub struct Bit121{}
+impl BitWidth for fixint.Bit121{
+fn bits()->Int{
+121
+}
+}
+pub struct Bit122{}
+impl BitWidth for fixint.Bit122{
+fn bits()->Int{
+122
+}
+}
+pub struct Bit123{}
+impl BitWidth for fixint.Bit123{
+fn bits()->Int{
+123
+}
+}
+pub struct Bit124{}
+impl BitWidth for fixint.Bit124{
+fn bits()->Int{
+124
+}
+}
+pub struct Bit125{}
+impl BitWidth for fixint.Bit125{
+fn bits()->Int{
+125
+}
+}
+pub struct Bit126{}
+impl BitWidth for fixint.Bit126{
+fn bits()->Int{
+126
+}
+}
+pub struct Bit127{}
+impl BitWidth for fixint.Bit127{
+fn bits()->Int{
+127
+}
+}
+pub struct Bit128{}
+impl BitWidth for fixint.Bit128{
+fn bits()->Int{
+128
+}
+}
+pub struct Bit129{}
+impl BitWidth for fixint.Bit129{
+fn bits()->Int{
+129
+}
+}
+pub struct Bit130{}
+impl BitWidth for fixint.Bit130{
+fn bits()->Int{
+130
+}
+}
+pub struct Bit131{}
+impl BitWidth for fixint.Bit131{
+fn bits()->Int{
+131
+}
+}
+pub struct Bit132{}
+impl BitWidth for fixint.Bit132{
+fn bits()->Int{
+132
+}
+}
+pub struct Bit133{}
+impl BitWidth for fixint.Bit133{
+fn bits()->Int{
+133
+}
+}
+pub struct Bit134{}
+impl BitWidth for fixint.Bit134{
+fn bits()->Int{
+134
+}
+}
+pub struct Bit135{}
+impl BitWidth for fixint.Bit135{
+fn bits()->Int{
+135
+}
+}
+pub struct Bit136{}
+impl BitWidth for fixint.Bit136{
+fn bits()->Int{
+136
+}
+}
+pub struct Bit137{}
+impl BitWidth for fixint.Bit137{
+fn bits()->Int{
+137
+}
+}
+pub struct Bit138{}
+impl BitWidth for fixint.Bit138{
+fn bits()->Int{
+138
+}
+}
+pub struct Bit139{}
+impl BitWidth for fixint.Bit139{
+fn bits()->Int{
+139
+}
+}
+pub struct Bit140{}
+impl BitWidth for fixint.Bit140{
+fn bits()->Int{
+140
+}
+}
+pub struct Bit141{}
+impl BitWidth for fixint.Bit141{
+fn bits()->Int{
+141
+}
+}
+pub struct Bit142{}
+impl BitWidth for fixint.Bit142{
+fn bits()->Int{
+142
+}
+}
+pub struct Bit143{}
+impl BitWidth for fixint.Bit143{
+fn bits()->Int{
+143
+}
+}
+pub struct Bit144{}
+impl BitWidth for fixint.Bit144{
+fn bits()->Int{
+144
+}
+}
+pub struct Bit145{}
+impl BitWidth for fixint.Bit145{
+fn bits()->Int{
+145
+}
+}
+pub struct Bit146{}
+impl BitWidth for fixint.Bit146{
+fn bits()->Int{
+146
+}
+}
+pub struct Bit147{}
+impl BitWidth for fixint.Bit147{
+fn bits()->Int{
+147
+}
+}
+pub struct Bit148{}
+impl BitWidth for fixint.Bit148{
+fn bits()->Int{
+148
+}
+}
+pub struct Bit149{}
+impl BitWidth for fixint.Bit149{
+fn bits()->Int{
+149
+}
+}
+pub struct Bit150{}
+impl BitWidth for fixint.Bit150{
+fn bits()->Int{
+150
+}
+}
+pub struct Bit151{}
+impl BitWidth for fixint.Bit151{
+fn bits()->Int{
+151
+}
+}
+pub struct Bit152{}
+impl BitWidth for fixint.Bit152{
+fn bits()->Int{
+152
+}
+}
+pub struct Bit153{}
+impl BitWidth for fixint.Bit153{
+fn bits()->Int{
+153
+}
+}
+pub struct Bit154{}
+impl BitWidth for fixint.Bit154{
+fn bits()->Int{
+154
+}
+}
+pub struct Bit155{}
+impl BitWidth for fixint.Bit155{
+fn bits()->Int{
+155
+}
+}
+pub struct Bit156{}
+impl BitWidth for fixint.Bit156{
+fn bits()->Int{
+156
+}
+}
+pub struct Bit157{}
+impl BitWidth for fixint.Bit157{
+fn bits()->Int{
+157
+}
+}
+pub struct Bit158{}
+impl BitWidth for fixint.Bit158{
+fn bits()->Int{
+158
+}
+}
+pub struct Bit159{}
+impl BitWidth for fixint.Bit159{
+fn bits()->Int{
+159
+}
+}
+pub struct Bit160{}
+impl BitWidth for fixint.Bit160{
+fn bits()->Int{
+160
+}
+}
+pub struct Bit161{}
+impl BitWidth for fixint.Bit161{
+fn bits()->Int{
+161
+}
+}
+pub struct Bit162{}
+impl BitWidth for fixint.Bit162{
+fn bits()->Int{
+162
+}
+}
+pub struct Bit163{}
+impl BitWidth for fixint.Bit163{
+fn bits()->Int{
+163
+}
+}
+pub struct Bit164{}
+impl BitWidth for fixint.Bit164{
+fn bits()->Int{
+164
+}
+}
+pub struct Bit165{}
+impl BitWidth for fixint.Bit165{
+fn bits()->Int{
+165
+}
+}
+pub struct Bit166{}
+impl BitWidth for fixint.Bit166{
+fn bits()->Int{
+166
+}
+}
+pub struct Bit167{}
+impl BitWidth for fixint.Bit167{
+fn bits()->Int{
+167
+}
+}
+pub struct Bit168{}
+impl BitWidth for fixint.Bit168{
+fn bits()->Int{
+168
+}
+}
+pub struct Bit169{}
+impl BitWidth for fixint.Bit169{
+fn bits()->Int{
+169
+}
+}
+pub struct Bit170{}
+impl BitWidth for fixint.Bit170{
+fn bits()->Int{
+170
+}
+}
+pub struct Bit171{}
+impl BitWidth for fixint.Bit171{
+fn bits()->Int{
+171
+}
+}
+pub struct Bit172{}
+impl BitWidth for fixint.Bit172{
+fn bits()->Int{
+172
+}
+}
+pub struct Bit173{}
+impl BitWidth for fixint.Bit173{
+fn bits()->Int{
+173
+}
+}
+pub struct Bit174{}
+impl BitWidth for fixint.Bit174{
+fn bits()->Int{
+174
+}
+}
+pub struct Bit175{}
+impl BitWidth for fixint.Bit175{
+fn bits()->Int{
+175
+}
+}
+pub struct Bit176{}
+impl BitWidth for fixint.Bit176{
+fn bits()->Int{
+176
+}
+}
+pub struct Bit177{}
+impl BitWidth for fixint.Bit177{
+fn bits()->Int{
+177
+}
+}
+pub struct Bit178{}
+impl BitWidth for fixint.Bit178{
+fn bits()->Int{
+178
+}
+}
+pub struct Bit179{}
+impl BitWidth for fixint.Bit179{
+fn bits()->Int{
+179
+}
+}
+pub struct Bit180{}
+impl BitWidth for fixint.Bit180{
+fn bits()->Int{
+180
+}
+}
+pub struct Bit181{}
+impl BitWidth for fixint.Bit181{
+fn bits()->Int{
+181
+}
+}
+pub struct Bit182{}
+impl BitWidth for fixint.Bit182{
+fn bits()->Int{
+182
+}
+}
+pub struct Bit183{}
+impl BitWidth for fixint.Bit183{
+fn bits()->Int{
+183
+}
+}
+pub struct Bit184{}
+impl BitWidth for fixint.Bit184{
+fn bits()->Int{
+184
+}
+}
+pub struct Bit185{}
+impl BitWidth for fixint.Bit185{
+fn bits()->Int{
+185
+}
+}
+pub struct Bit186{}
+impl BitWidth for fixint.Bit186{
+fn bits()->Int{
+186
+}
+}
+pub struct Bit187{}
+impl BitWidth for fixint.Bit187{
+fn bits()->Int{
+187
+}
+}
+pub struct Bit188{}
+impl BitWidth for fixint.Bit188{
+fn bits()->Int{
+188
+}
+}
+pub struct Bit189{}
+impl BitWidth for fixint.Bit189{
+fn bits()->Int{
+189
+}
+}
+pub struct Bit190{}
+impl BitWidth for fixint.Bit190{
+fn bits()->Int{
+190
+}
+}
+pub struct Bit191{}
+impl BitWidth for fixint.Bit191{
+fn bits()->Int{
+191
+}
+}
+pub struct Bit192{}
+impl BitWidth for fixint.Bit192{
+fn bits()->Int{
+192
+}
+}
+pub struct Bit193{}
+impl BitWidth for fixint.Bit193{
+fn bits()->Int{
+193
+}
+}
+pub struct Bit194{}
+impl BitWidth for fixint.Bit194{
+fn bits()->Int{
+194
+}
+}
+pub struct Bit195{}
+impl BitWidth for fixint.Bit195{
+fn bits()->Int{
+195
+}
+}
+pub struct Bit196{}
+impl BitWidth for fixint.Bit196{
+fn bits()->Int{
+196
+}
+}
+pub struct Bit197{}
+impl BitWidth for fixint.Bit197{
+fn bits()->Int{
+197
+}
+}
+pub struct Bit198{}
+impl BitWidth for fixint.Bit198{
+fn bits()->Int{
+198
+}
+}
+pub struct Bit199{}
+impl BitWidth for fixint.Bit199{
+fn bits()->Int{
+199
+}
+}
+pub struct Bit200{}
+impl BitWidth for fixint.Bit200{
+fn bits()->Int{
+200
+}
+}
+pub struct Bit201{}
+impl BitWidth for fixint.Bit201{
+fn bits()->Int{
+201
+}
+}
+pub struct Bit202{}
+impl BitWidth for fixint.Bit202{
+fn bits()->Int{
+202
+}
+}
+pub struct Bit203{}
+impl BitWidth for fixint.Bit203{
+fn bits()->Int{
+203
+}
+}
+pub struct Bit204{}
+impl BitWidth for fixint.Bit204{
+fn bits()->Int{
+204
+}
+}
+pub struct Bit205{}
+impl BitWidth for fixint.Bit205{
+fn bits()->Int{
+205
+}
+}
+pub struct Bit206{}
+impl BitWidth for fixint.Bit206{
+fn bits()->Int{
+206
+}
+}
+pub struct Bit207{}
+impl BitWidth for fixint.Bit207{
+fn bits()->Int{
+207
+}
+}
+pub struct Bit208{}
+impl BitWidth for fixint.Bit208{
+fn bits()->Int{
+208
+}
+}
+pub struct Bit209{}
+impl BitWidth for fixint.Bit209{
+fn bits()->Int{
+209
+}
+}
+pub struct Bit210{}
+impl BitWidth for fixint.Bit210{
+fn bits()->Int{
+210
+}
+}
+pub struct Bit211{}
+impl BitWidth for fixint.Bit211{
+fn bits()->Int{
+211
+}
+}
+pub struct Bit212{}
+impl BitWidth for fixint.Bit212{
+fn bits()->Int{
+212
+}
+}
+pub struct Bit213{}
+impl BitWidth for fixint.Bit213{
+fn bits()->Int{
+213
+}
+}
+pub struct Bit214{}
+impl BitWidth for fixint.Bit214{
+fn bits()->Int{
+214
+}
+}
+pub struct Bit215{}
+impl BitWidth for fixint.Bit215{
+fn bits()->Int{
+215
+}
+}
+pub struct Bit216{}
+impl BitWidth for fixint.Bit216{
+fn bits()->Int{
+216
+}
+}
+pub struct Bit217{}
+impl BitWidth for fixint.Bit217{
+fn bits()->Int{
+217
+}
+}
+pub struct Bit218{}
+impl BitWidth for fixint.Bit218{
+fn bits()->Int{
+218
+}
+}
+pub struct Bit219{}
+impl BitWidth for fixint.Bit219{
+fn bits()->Int{
+219
+}
+}
+pub struct Bit220{}
+impl BitWidth for fixint.Bit220{
+fn bits()->Int{
+220
+}
+}
+pub struct Bit221{}
+impl BitWidth for fixint.Bit221{
+fn bits()->Int{
+221
+}
+}
+pub struct Bit222{}
+impl BitWidth for fixint.Bit222{
+fn bits()->Int{
+222
+}
+}
+pub struct Bit223{}
+impl BitWidth for fixint.Bit223{
+fn bits()->Int{
+223
+}
+}
+pub struct Bit224{}
+impl BitWidth for fixint.Bit224{
+fn bits()->Int{
+224
+}
+}
+pub struct Bit225{}
+impl BitWidth for fixint.Bit225{
+fn bits()->Int{
+225
+}
+}
+pub struct Bit226{}
+impl BitWidth for fixint.Bit226{
+fn bits()->Int{
+226
+}
+}
+pub struct Bit227{}
+impl BitWidth for fixint.Bit227{
+fn bits()->Int{
+227
+}
+}
+pub struct Bit228{}
+impl BitWidth for fixint.Bit228{
+fn bits()->Int{
+228
+}
+}
+pub struct Bit229{}
+impl BitWidth for fixint.Bit229{
+fn bits()->Int{
+229
+}
+}
+pub struct Bit230{}
+impl BitWidth for fixint.Bit230{
+fn bits()->Int{
+230
+}
+}
+pub struct Bit231{}
+impl BitWidth for fixint.Bit231{
+fn bits()->Int{
+231
+}
+}
+pub struct Bit232{}
+impl BitWidth for fixint.Bit232{
+fn bits()->Int{
+232
+}
+}
+pub struct Bit233{}
+impl BitWidth for fixint.Bit233{
+fn bits()->Int{
+233
+}
+}
+pub struct Bit234{}
+impl BitWidth for fixint.Bit234{
+fn bits()->Int{
+234
+}
+}
+pub struct Bit235{}
+impl BitWidth for fixint.Bit235{
+fn bits()->Int{
+235
+}
+}
+pub struct Bit236{}
+impl BitWidth for fixint.Bit236{
+fn bits()->Int{
+236
+}
+}
+pub struct Bit237{}
+impl BitWidth for fixint.Bit237{
+fn bits()->Int{
+237
+}
+}
+pub struct Bit238{}
+impl BitWidth for fixint.Bit238{
+fn bits()->Int{
+238
+}
+}
+pub struct Bit239{}
+impl BitWidth for fixint.Bit239{
+fn bits()->Int{
+239
+}
+}
+pub struct Bit240{}
+impl BitWidth for fixint.Bit240{
+fn bits()->Int{
+240
+}
+}
+pub struct Bit241{}
+impl BitWidth for fixint.Bit241{
+fn bits()->Int{
+241
+}
+}
+pub struct Bit242{}
+impl BitWidth for fixint.Bit242{
+fn bits()->Int{
+242
+}
+}
+pub struct Bit243{}
+impl BitWidth for fixint.Bit243{
+fn bits()->Int{
+243
+}
+}
+pub struct Bit244{}
+impl BitWidth for fixint.Bit244{
+fn bits()->Int{
+244
+}
+}
+pub struct Bit245{}
+impl BitWidth for fixint.Bit245{
+fn bits()->Int{
+245
+}
+}
+pub struct Bit246{}
+impl BitWidth for fixint.Bit246{
+fn bits()->Int{
+246
+}
+}
+pub struct Bit247{}
+impl BitWidth for fixint.Bit247{
+fn bits()->Int{
+247
+}
+}
+pub struct Bit248{}
+impl BitWidth for fixint.Bit248{
+fn bits()->Int{
+248
+}
+}
+pub struct Bit249{}
+impl BitWidth for fixint.Bit249{
+fn bits()->Int{
+249
+}
+}
+pub struct Bit250{}
+impl BitWidth for fixint.Bit250{
+fn bits()->Int{
+250
+}
+}
+pub struct Bit251{}
+impl BitWidth for fixint.Bit251{
+fn bits()->Int{
+251
+}
+}
+pub struct Bit252{}
+impl BitWidth for fixint.Bit252{
+fn bits()->Int{
+252
+}
+}
+pub struct Bit253{}
+impl BitWidth for fixint.Bit253{
+fn bits()->Int{
+253
+}
+}
+pub struct Bit254{}
+impl BitWidth for fixint.Bit254{
+fn bits()->Int{
+254
+}
+}
+pub struct Bit255{}
+impl BitWidth for fixint.Bit255{
+fn bits()->Int{
+255
+}
+}
+pub struct Bit256{}
+impl BitWidth for fixint.Bit256{
+fn bits()->Int{
+256
+}
+}
+pub type U1=fixint.Bits[fixint.Bit1,fixint.Un]
+pub type I1=fixint.Bits[fixint.Bit1,fixint.Sg]
+pub type U2=fixint.Bits[fixint.Bit2,fixint.Un]
+pub type I2=fixint.Bits[fixint.Bit2,fixint.Sg]
+pub type U3=fixint.Bits[fixint.Bit3,fixint.Un]
+pub type I3=fixint.Bits[fixint.Bit3,fixint.Sg]
+pub type U4=fixint.Bits[fixint.Bit4,fixint.Un]
+pub type I4=fixint.Bits[fixint.Bit4,fixint.Sg]
+pub type U5=fixint.Bits[fixint.Bit5,fixint.Un]
+pub type I5=fixint.Bits[fixint.Bit5,fixint.Sg]
+pub type U6=fixint.Bits[fixint.Bit6,fixint.Un]
+pub type I6=fixint.Bits[fixint.Bit6,fixint.Sg]
+pub type U7=fixint.Bits[fixint.Bit7,fixint.Un]
+pub type I7=fixint.Bits[fixint.Bit7,fixint.Sg]
+pub type U9=fixint.Bits[fixint.Bit9,fixint.Un]
+pub type I9=fixint.Bits[fixint.Bit9,fixint.Sg]
+pub type U10=fixint.Bits[fixint.Bit10,fixint.Un]
+pub type I10=fixint.Bits[fixint.Bit10,fixint.Sg]
+pub type U11=fixint.Bits[fixint.Bit11,fixint.Un]
+pub type I11=fixint.Bits[fixint.Bit11,fixint.Sg]
+pub type U12=fixint.Bits[fixint.Bit12,fixint.Un]
+pub type I12=fixint.Bits[fixint.Bit12,fixint.Sg]
+pub type U13=fixint.Bits[fixint.Bit13,fixint.Un]
+pub type I13=fixint.Bits[fixint.Bit13,fixint.Sg]
+pub type U14=fixint.Bits[fixint.Bit14,fixint.Un]
+pub type I14=fixint.Bits[fixint.Bit14,fixint.Sg]
+pub type U15=fixint.Bits[fixint.Bit15,fixint.Un]
+pub type I15=fixint.Bits[fixint.Bit15,fixint.Sg]
+pub type U17=fixint.Bits[fixint.Bit17,fixint.Un]
+pub type I17=fixint.Bits[fixint.Bit17,fixint.Sg]
+pub type U18=fixint.Bits[fixint.Bit18,fixint.Un]
+pub type I18=fixint.Bits[fixint.Bit18,fixint.Sg]
+pub type U19=fixint.Bits[fixint.Bit19,fixint.Un]
+pub type I19=fixint.Bits[fixint.Bit19,fixint.Sg]
+pub type U20=fixint.Bits[fixint.Bit20,fixint.Un]
+pub type I20=fixint.Bits[fixint.Bit20,fixint.Sg]
+pub type U21=fixint.Bits[fixint.Bit21,fixint.Un]
+pub type I21=fixint.Bits[fixint.Bit21,fixint.Sg]
+pub type U22=fixint.Bits[fixint.Bit22,fixint.Un]
+pub type I22=fixint.Bits[fixint.Bit22,fixint.Sg]
+pub type U23=fixint.Bits[fixint.Bit23,fixint.Un]
+pub type I23=fixint.Bits[fixint.Bit23,fixint.Sg]
+pub type U24=fixint.Bits[fixint.Bit24,fixint.Un]
+pub type I24=fixint.Bits[fixint.Bit24,fixint.Sg]
+pub type U25=fixint.Bits[fixint.Bit25,fixint.Un]
+pub type I25=fixint.Bits[fixint.Bit25,fixint.Sg]
+pub type U26=fixint.Bits[fixint.Bit26,fixint.Un]
+pub type I26=fixint.Bits[fixint.Bit26,fixint.Sg]
+pub type U27=fixint.Bits[fixint.Bit27,fixint.Un]
+pub type I27=fixint.Bits[fixint.Bit27,fixint.Sg]
+pub type U28=fixint.Bits[fixint.Bit28,fixint.Un]
+pub type I28=fixint.Bits[fixint.Bit28,fixint.Sg]
+pub type U29=fixint.Bits[fixint.Bit29,fixint.Un]
+pub type I29=fixint.Bits[fixint.Bit29,fixint.Sg]
+pub type U30=fixint.Bits[fixint.Bit30,fixint.Un]
+pub type I30=fixint.Bits[fixint.Bit30,fixint.Sg]
+pub type U31=fixint.Bits[fixint.Bit31,fixint.Un]
+pub type I31=fixint.Bits[fixint.Bit31,fixint.Sg]
+pub type U33=fixint.Bits[fixint.Bit33,fixint.Un]
+pub type I33=fixint.Bits[fixint.Bit33,fixint.Sg]
+pub type U34=fixint.Bits[fixint.Bit34,fixint.Un]
+pub type I34=fixint.Bits[fixint.Bit34,fixint.Sg]
+pub type U35=fixint.Bits[fixint.Bit35,fixint.Un]
+pub type I35=fixint.Bits[fixint.Bit35,fixint.Sg]
+pub type U36=fixint.Bits[fixint.Bit36,fixint.Un]
+pub type I36=fixint.Bits[fixint.Bit36,fixint.Sg]
+pub type U37=fixint.Bits[fixint.Bit37,fixint.Un]
+pub type I37=fixint.Bits[fixint.Bit37,fixint.Sg]
+pub type U38=fixint.Bits[fixint.Bit38,fixint.Un]
+pub type I38=fixint.Bits[fixint.Bit38,fixint.Sg]
+pub type U39=fixint.Bits[fixint.Bit39,fixint.Un]
+pub type I39=fixint.Bits[fixint.Bit39,fixint.Sg]
+pub type U40=fixint.Bits[fixint.Bit40,fixint.Un]
+pub type I40=fixint.Bits[fixint.Bit40,fixint.Sg]
+pub type U41=fixint.Bits[fixint.Bit41,fixint.Un]
+pub type I41=fixint.Bits[fixint.Bit41,fixint.Sg]
+pub type U42=fixint.Bits[fixint.Bit42,fixint.Un]
+pub type I42=fixint.Bits[fixint.Bit42,fixint.Sg]
+pub type U43=fixint.Bits[fixint.Bit43,fixint.Un]
+pub type I43=fixint.Bits[fixint.Bit43,fixint.Sg]
+pub type U44=fixint.Bits[fixint.Bit44,fixint.Un]
+pub type I44=fixint.Bits[fixint.Bit44,fixint.Sg]
+pub type U45=fixint.Bits[fixint.Bit45,fixint.Un]
+pub type I45=fixint.Bits[fixint.Bit45,fixint.Sg]
+pub type U46=fixint.Bits[fixint.Bit46,fixint.Un]
+pub type I46=fixint.Bits[fixint.Bit46,fixint.Sg]
+pub type U47=fixint.Bits[fixint.Bit47,fixint.Un]
+pub type I47=fixint.Bits[fixint.Bit47,fixint.Sg]
+pub type U48=fixint.Bits[fixint.Bit48,fixint.Un]
+pub type I48=fixint.Bits[fixint.Bit48,fixint.Sg]
+pub type U49=fixint.Bits[fixint.Bit49,fixint.Un]
+pub type I49=fixint.Bits[fixint.Bit49,fixint.Sg]
+pub type U50=fixint.Bits[fixint.Bit50,fixint.Un]
+pub type I50=fixint.Bits[fixint.Bit50,fixint.Sg]
+pub type U51=fixint.Bits[fixint.Bit51,fixint.Un]
+pub type I51=fixint.Bits[fixint.Bit51,fixint.Sg]
+pub type U52=fixint.Bits[fixint.Bit52,fixint.Un]
+pub type I52=fixint.Bits[fixint.Bit52,fixint.Sg]
+pub type U53=fixint.Bits[fixint.Bit53,fixint.Un]
+pub type I53=fixint.Bits[fixint.Bit53,fixint.Sg]
+pub type U54=fixint.Bits[fixint.Bit54,fixint.Un]
+pub type I54=fixint.Bits[fixint.Bit54,fixint.Sg]
+pub type U55=fixint.Bits[fixint.Bit55,fixint.Un]
+pub type I55=fixint.Bits[fixint.Bit55,fixint.Sg]
+pub type U56=fixint.Bits[fixint.Bit56,fixint.Un]
+pub type I56=fixint.Bits[fixint.Bit56,fixint.Sg]
+pub type U57=fixint.Bits[fixint.Bit57,fixint.Un]
+pub type I57=fixint.Bits[fixint.Bit57,fixint.Sg]
+pub type U58=fixint.Bits[fixint.Bit58,fixint.Un]
+pub type I58=fixint.Bits[fixint.Bit58,fixint.Sg]
+pub type U59=fixint.Bits[fixint.Bit59,fixint.Un]
+pub type I59=fixint.Bits[fixint.Bit59,fixint.Sg]
+pub type U60=fixint.Bits[fixint.Bit60,fixint.Un]
+pub type I60=fixint.Bits[fixint.Bit60,fixint.Sg]
+pub type U61=fixint.Bits[fixint.Bit61,fixint.Un]
+pub type I61=fixint.Bits[fixint.Bit61,fixint.Sg]
+pub type U62=fixint.Bits[fixint.Bit62,fixint.Un]
+pub type I62=fixint.Bits[fixint.Bit62,fixint.Sg]
+pub type U63=fixint.Bits[fixint.Bit63,fixint.Un]
+pub type I63=fixint.Bits[fixint.Bit63,fixint.Sg]
+pub type U65=fixint.Bits[fixint.Bit65,fixint.Un]
+pub type I65=fixint.Bits[fixint.Bit65,fixint.Sg]
+pub type U66=fixint.Bits[fixint.Bit66,fixint.Un]
+pub type I66=fixint.Bits[fixint.Bit66,fixint.Sg]
+pub type U67=fixint.Bits[fixint.Bit67,fixint.Un]
+pub type I67=fixint.Bits[fixint.Bit67,fixint.Sg]
+pub type U68=fixint.Bits[fixint.Bit68,fixint.Un]
+pub type I68=fixint.Bits[fixint.Bit68,fixint.Sg]
+pub type U69=fixint.Bits[fixint.Bit69,fixint.Un]
+pub type I69=fixint.Bits[fixint.Bit69,fixint.Sg]
+pub type U70=fixint.Bits[fixint.Bit70,fixint.Un]
+pub type I70=fixint.Bits[fixint.Bit70,fixint.Sg]
+pub type U71=fixint.Bits[fixint.Bit71,fixint.Un]
+pub type I71=fixint.Bits[fixint.Bit71,fixint.Sg]
+pub type U72=fixint.Bits[fixint.Bit72,fixint.Un]
+pub type I72=fixint.Bits[fixint.Bit72,fixint.Sg]
+pub type U73=fixint.Bits[fixint.Bit73,fixint.Un]
+pub type I73=fixint.Bits[fixint.Bit73,fixint.Sg]
+pub type U74=fixint.Bits[fixint.Bit74,fixint.Un]
+pub type I74=fixint.Bits[fixint.Bit74,fixint.Sg]
+pub type U75=fixint.Bits[fixint.Bit75,fixint.Un]
+pub type I75=fixint.Bits[fixint.Bit75,fixint.Sg]
+pub type U76=fixint.Bits[fixint.Bit76,fixint.Un]
+pub type I76=fixint.Bits[fixint.Bit76,fixint.Sg]
+pub type U77=fixint.Bits[fixint.Bit77,fixint.Un]
+pub type I77=fixint.Bits[fixint.Bit77,fixint.Sg]
+pub type U78=fixint.Bits[fixint.Bit78,fixint.Un]
+pub type I78=fixint.Bits[fixint.Bit78,fixint.Sg]
+pub type U79=fixint.Bits[fixint.Bit79,fixint.Un]
+pub type I79=fixint.Bits[fixint.Bit79,fixint.Sg]
+pub type U80=fixint.Bits[fixint.Bit80,fixint.Un]
+pub type I80=fixint.Bits[fixint.Bit80,fixint.Sg]
+pub type U81=fixint.Bits[fixint.Bit81,fixint.Un]
+pub type I81=fixint.Bits[fixint.Bit81,fixint.Sg]
+pub type U82=fixint.Bits[fixint.Bit82,fixint.Un]
+pub type I82=fixint.Bits[fixint.Bit82,fixint.Sg]
+pub type U83=fixint.Bits[fixint.Bit83,fixint.Un]
+pub type I83=fixint.Bits[fixint.Bit83,fixint.Sg]
+pub type U84=fixint.Bits[fixint.Bit84,fixint.Un]
+pub type I84=fixint.Bits[fixint.Bit84,fixint.Sg]
+pub type U85=fixint.Bits[fixint.Bit85,fixint.Un]
+pub type I85=fixint.Bits[fixint.Bit85,fixint.Sg]
+pub type U86=fixint.Bits[fixint.Bit86,fixint.Un]
+pub type I86=fixint.Bits[fixint.Bit86,fixint.Sg]
+pub type U87=fixint.Bits[fixint.Bit87,fixint.Un]
+pub type I87=fixint.Bits[fixint.Bit87,fixint.Sg]
+pub type U88=fixint.Bits[fixint.Bit88,fixint.Un]
+pub type I88=fixint.Bits[fixint.Bit88,fixint.Sg]
+pub type U89=fixint.Bits[fixint.Bit89,fixint.Un]
+pub type I89=fixint.Bits[fixint.Bit89,fixint.Sg]
+pub type U90=fixint.Bits[fixint.Bit90,fixint.Un]
+pub type I90=fixint.Bits[fixint.Bit90,fixint.Sg]
+pub type U91=fixint.Bits[fixint.Bit91,fixint.Un]
+pub type I91=fixint.Bits[fixint.Bit91,fixint.Sg]
+pub type U92=fixint.Bits[fixint.Bit92,fixint.Un]
+pub type I92=fixint.Bits[fixint.Bit92,fixint.Sg]
+pub type U93=fixint.Bits[fixint.Bit93,fixint.Un]
+pub type I93=fixint.Bits[fixint.Bit93,fixint.Sg]
+pub type U94=fixint.Bits[fixint.Bit94,fixint.Un]
+pub type I94=fixint.Bits[fixint.Bit94,fixint.Sg]
+pub type U95=fixint.Bits[fixint.Bit95,fixint.Un]
+pub type I95=fixint.Bits[fixint.Bit95,fixint.Sg]
+pub type U96=fixint.Bits[fixint.Bit96,fixint.Un]
+pub type I96=fixint.Bits[fixint.Bit96,fixint.Sg]
+pub type U97=fixint.Bits[fixint.Bit97,fixint.Un]
+pub type I97=fixint.Bits[fixint.Bit97,fixint.Sg]
+pub type U98=fixint.Bits[fixint.Bit98,fixint.Un]
+pub type I98=fixint.Bits[fixint.Bit98,fixint.Sg]
+pub type U99=fixint.Bits[fixint.Bit99,fixint.Un]
+pub type I99=fixint.Bits[fixint.Bit99,fixint.Sg]
+pub type U100=fixint.Bits[fixint.Bit100,fixint.Un]
+pub type I100=fixint.Bits[fixint.Bit100,fixint.Sg]
+pub type U101=fixint.Bits[fixint.Bit101,fixint.Un]
+pub type I101=fixint.Bits[fixint.Bit101,fixint.Sg]
+pub type U102=fixint.Bits[fixint.Bit102,fixint.Un]
+pub type I102=fixint.Bits[fixint.Bit102,fixint.Sg]
+pub type U103=fixint.Bits[fixint.Bit103,fixint.Un]
+pub type I103=fixint.Bits[fixint.Bit103,fixint.Sg]
+pub type U104=fixint.Bits[fixint.Bit104,fixint.Un]
+pub type I104=fixint.Bits[fixint.Bit104,fixint.Sg]
+pub type U105=fixint.Bits[fixint.Bit105,fixint.Un]
+pub type I105=fixint.Bits[fixint.Bit105,fixint.Sg]
+pub type U106=fixint.Bits[fixint.Bit106,fixint.Un]
+pub type I106=fixint.Bits[fixint.Bit106,fixint.Sg]
+pub type U107=fixint.Bits[fixint.Bit107,fixint.Un]
+pub type I107=fixint.Bits[fixint.Bit107,fixint.Sg]
+pub type U108=fixint.Bits[fixint.Bit108,fixint.Un]
+pub type I108=fixint.Bits[fixint.Bit108,fixint.Sg]
+pub type U109=fixint.Bits[fixint.Bit109,fixint.Un]
+pub type I109=fixint.Bits[fixint.Bit109,fixint.Sg]
+pub type U110=fixint.Bits[fixint.Bit110,fixint.Un]
+pub type I110=fixint.Bits[fixint.Bit110,fixint.Sg]
+pub type U111=fixint.Bits[fixint.Bit111,fixint.Un]
+pub type I111=fixint.Bits[fixint.Bit111,fixint.Sg]
+pub type U112=fixint.Bits[fixint.Bit112,fixint.Un]
+pub type I112=fixint.Bits[fixint.Bit112,fixint.Sg]
+pub type U113=fixint.Bits[fixint.Bit113,fixint.Un]
+pub type I113=fixint.Bits[fixint.Bit113,fixint.Sg]
+pub type U114=fixint.Bits[fixint.Bit114,fixint.Un]
+pub type I114=fixint.Bits[fixint.Bit114,fixint.Sg]
+pub type U115=fixint.Bits[fixint.Bit115,fixint.Un]
+pub type I115=fixint.Bits[fixint.Bit115,fixint.Sg]
+pub type U116=fixint.Bits[fixint.Bit116,fixint.Un]
+pub type I116=fixint.Bits[fixint.Bit116,fixint.Sg]
+pub type U117=fixint.Bits[fixint.Bit117,fixint.Un]
+pub type I117=fixint.Bits[fixint.Bit117,fixint.Sg]
+pub type U118=fixint.Bits[fixint.Bit118,fixint.Un]
+pub type I118=fixint.Bits[fixint.Bit118,fixint.Sg]
+pub type U119=fixint.Bits[fixint.Bit119,fixint.Un]
+pub type I119=fixint.Bits[fixint.Bit119,fixint.Sg]
+pub type U120=fixint.Bits[fixint.Bit120,fixint.Un]
+pub type I120=fixint.Bits[fixint.Bit120,fixint.Sg]
+pub type U121=fixint.Bits[fixint.Bit121,fixint.Un]
+pub type I121=fixint.Bits[fixint.Bit121,fixint.Sg]
+pub type U122=fixint.Bits[fixint.Bit122,fixint.Un]
+pub type I122=fixint.Bits[fixint.Bit122,fixint.Sg]
+pub type U123=fixint.Bits[fixint.Bit123,fixint.Un]
+pub type I123=fixint.Bits[fixint.Bit123,fixint.Sg]
+pub type U124=fixint.Bits[fixint.Bit124,fixint.Un]
+pub type I124=fixint.Bits[fixint.Bit124,fixint.Sg]
+pub type U125=fixint.Bits[fixint.Bit125,fixint.Un]
+pub type I125=fixint.Bits[fixint.Bit125,fixint.Sg]
+pub type U126=fixint.Bits[fixint.Bit126,fixint.Un]
+pub type I126=fixint.Bits[fixint.Bit126,fixint.Sg]
+pub type U127=fixint.Bits[fixint.Bit127,fixint.Un]
+pub type I127=fixint.Bits[fixint.Bit127,fixint.Sg]
+pub type U128=fixint.Bits[fixint.Bit128,fixint.Un]
+pub type I128=fixint.Bits[fixint.Bit128,fixint.Sg]
+pub type U129=fixint.Bits[fixint.Bit129,fixint.Un]
+pub type I129=fixint.Bits[fixint.Bit129,fixint.Sg]
+pub type U130=fixint.Bits[fixint.Bit130,fixint.Un]
+pub type I130=fixint.Bits[fixint.Bit130,fixint.Sg]
+pub type U131=fixint.Bits[fixint.Bit131,fixint.Un]
+pub type I131=fixint.Bits[fixint.Bit131,fixint.Sg]
+pub type U132=fixint.Bits[fixint.Bit132,fixint.Un]
+pub type I132=fixint.Bits[fixint.Bit132,fixint.Sg]
+pub type U133=fixint.Bits[fixint.Bit133,fixint.Un]
+pub type I133=fixint.Bits[fixint.Bit133,fixint.Sg]
+pub type U134=fixint.Bits[fixint.Bit134,fixint.Un]
+pub type I134=fixint.Bits[fixint.Bit134,fixint.Sg]
+pub type U135=fixint.Bits[fixint.Bit135,fixint.Un]
+pub type I135=fixint.Bits[fixint.Bit135,fixint.Sg]
+pub type U136=fixint.Bits[fixint.Bit136,fixint.Un]
+pub type I136=fixint.Bits[fixint.Bit136,fixint.Sg]
+pub type U137=fixint.Bits[fixint.Bit137,fixint.Un]
+pub type I137=fixint.Bits[fixint.Bit137,fixint.Sg]
+pub type U138=fixint.Bits[fixint.Bit138,fixint.Un]
+pub type I138=fixint.Bits[fixint.Bit138,fixint.Sg]
+pub type U139=fixint.Bits[fixint.Bit139,fixint.Un]
+pub type I139=fixint.Bits[fixint.Bit139,fixint.Sg]
+pub type U140=fixint.Bits[fixint.Bit140,fixint.Un]
+pub type I140=fixint.Bits[fixint.Bit140,fixint.Sg]
+pub type U141=fixint.Bits[fixint.Bit141,fixint.Un]
+pub type I141=fixint.Bits[fixint.Bit141,fixint.Sg]
+pub type U142=fixint.Bits[fixint.Bit142,fixint.Un]
+pub type I142=fixint.Bits[fixint.Bit142,fixint.Sg]
+pub type U143=fixint.Bits[fixint.Bit143,fixint.Un]
+pub type I143=fixint.Bits[fixint.Bit143,fixint.Sg]
+pub type U144=fixint.Bits[fixint.Bit144,fixint.Un]
+pub type I144=fixint.Bits[fixint.Bit144,fixint.Sg]
+pub type U145=fixint.Bits[fixint.Bit145,fixint.Un]
+pub type I145=fixint.Bits[fixint.Bit145,fixint.Sg]
+pub type U146=fixint.Bits[fixint.Bit146,fixint.Un]
+pub type I146=fixint.Bits[fixint.Bit146,fixint.Sg]
+pub type U147=fixint.Bits[fixint.Bit147,fixint.Un]
+pub type I147=fixint.Bits[fixint.Bit147,fixint.Sg]
+pub type U148=fixint.Bits[fixint.Bit148,fixint.Un]
+pub type I148=fixint.Bits[fixint.Bit148,fixint.Sg]
+pub type U149=fixint.Bits[fixint.Bit149,fixint.Un]
+pub type I149=fixint.Bits[fixint.Bit149,fixint.Sg]
+pub type U150=fixint.Bits[fixint.Bit150,fixint.Un]
+pub type I150=fixint.Bits[fixint.Bit150,fixint.Sg]
+pub type U151=fixint.Bits[fixint.Bit151,fixint.Un]
+pub type I151=fixint.Bits[fixint.Bit151,fixint.Sg]
+pub type U152=fixint.Bits[fixint.Bit152,fixint.Un]
+pub type I152=fixint.Bits[fixint.Bit152,fixint.Sg]
+pub type U153=fixint.Bits[fixint.Bit153,fixint.Un]
+pub type I153=fixint.Bits[fixint.Bit153,fixint.Sg]
+pub type U154=fixint.Bits[fixint.Bit154,fixint.Un]
+pub type I154=fixint.Bits[fixint.Bit154,fixint.Sg]
+pub type U155=fixint.Bits[fixint.Bit155,fixint.Un]
+pub type I155=fixint.Bits[fixint.Bit155,fixint.Sg]
+pub type U156=fixint.Bits[fixint.Bit156,fixint.Un]
+pub type I156=fixint.Bits[fixint.Bit156,fixint.Sg]
+pub type U157=fixint.Bits[fixint.Bit157,fixint.Un]
+pub type I157=fixint.Bits[fixint.Bit157,fixint.Sg]
+pub type U158=fixint.Bits[fixint.Bit158,fixint.Un]
+pub type I158=fixint.Bits[fixint.Bit158,fixint.Sg]
+pub type U159=fixint.Bits[fixint.Bit159,fixint.Un]
+pub type I159=fixint.Bits[fixint.Bit159,fixint.Sg]
+pub type U160=fixint.Bits[fixint.Bit160,fixint.Un]
+pub type I160=fixint.Bits[fixint.Bit160,fixint.Sg]
+pub type U161=fixint.Bits[fixint.Bit161,fixint.Un]
+pub type I161=fixint.Bits[fixint.Bit161,fixint.Sg]
+pub type U162=fixint.Bits[fixint.Bit162,fixint.Un]
+pub type I162=fixint.Bits[fixint.Bit162,fixint.Sg]
+pub type U163=fixint.Bits[fixint.Bit163,fixint.Un]
+pub type I163=fixint.Bits[fixint.Bit163,fixint.Sg]
+pub type U164=fixint.Bits[fixint.Bit164,fixint.Un]
+pub type I164=fixint.Bits[fixint.Bit164,fixint.Sg]
+pub type U165=fixint.Bits[fixint.Bit165,fixint.Un]
+pub type I165=fixint.Bits[fixint.Bit165,fixint.Sg]
+pub type U166=fixint.Bits[fixint.Bit166,fixint.Un]
+pub type I166=fixint.Bits[fixint.Bit166,fixint.Sg]
+pub type U167=fixint.Bits[fixint.Bit167,fixint.Un]
+pub type I167=fixint.Bits[fixint.Bit167,fixint.Sg]
+pub type U168=fixint.Bits[fixint.Bit168,fixint.Un]
+pub type I168=fixint.Bits[fixint.Bit168,fixint.Sg]
+pub type U169=fixint.Bits[fixint.Bit169,fixint.Un]
+pub type I169=fixint.Bits[fixint.Bit169,fixint.Sg]
+pub type U170=fixint.Bits[fixint.Bit170,fixint.Un]
+pub type I170=fixint.Bits[fixint.Bit170,fixint.Sg]
+pub type U171=fixint.Bits[fixint.Bit171,fixint.Un]
+pub type I171=fixint.Bits[fixint.Bit171,fixint.Sg]
+pub type U172=fixint.Bits[fixint.Bit172,fixint.Un]
+pub type I172=fixint.Bits[fixint.Bit172,fixint.Sg]
+pub type U173=fixint.Bits[fixint.Bit173,fixint.Un]
+pub type I173=fixint.Bits[fixint.Bit173,fixint.Sg]
+pub type U174=fixint.Bits[fixint.Bit174,fixint.Un]
+pub type I174=fixint.Bits[fixint.Bit174,fixint.Sg]
+pub type U175=fixint.Bits[fixint.Bit175,fixint.Un]
+pub type I175=fixint.Bits[fixint.Bit175,fixint.Sg]
+pub type U176=fixint.Bits[fixint.Bit176,fixint.Un]
+pub type I176=fixint.Bits[fixint.Bit176,fixint.Sg]
+pub type U177=fixint.Bits[fixint.Bit177,fixint.Un]
+pub type I177=fixint.Bits[fixint.Bit177,fixint.Sg]
+pub type U178=fixint.Bits[fixint.Bit178,fixint.Un]
+pub type I178=fixint.Bits[fixint.Bit178,fixint.Sg]
+pub type U179=fixint.Bits[fixint.Bit179,fixint.Un]
+pub type I179=fixint.Bits[fixint.Bit179,fixint.Sg]
+pub type U180=fixint.Bits[fixint.Bit180,fixint.Un]
+pub type I180=fixint.Bits[fixint.Bit180,fixint.Sg]
+pub type U181=fixint.Bits[fixint.Bit181,fixint.Un]
+pub type I181=fixint.Bits[fixint.Bit181,fixint.Sg]
+pub type U182=fixint.Bits[fixint.Bit182,fixint.Un]
+pub type I182=fixint.Bits[fixint.Bit182,fixint.Sg]
+pub type U183=fixint.Bits[fixint.Bit183,fixint.Un]
+pub type I183=fixint.Bits[fixint.Bit183,fixint.Sg]
+pub type U184=fixint.Bits[fixint.Bit184,fixint.Un]
+pub type I184=fixint.Bits[fixint.Bit184,fixint.Sg]
+pub type U185=fixint.Bits[fixint.Bit185,fixint.Un]
+pub type I185=fixint.Bits[fixint.Bit185,fixint.Sg]
+pub type U186=fixint.Bits[fixint.Bit186,fixint.Un]
+pub type I186=fixint.Bits[fixint.Bit186,fixint.Sg]
+pub type U187=fixint.Bits[fixint.Bit187,fixint.Un]
+pub type I187=fixint.Bits[fixint.Bit187,fixint.Sg]
+pub type U188=fixint.Bits[fixint.Bit188,fixint.Un]
+pub type I188=fixint.Bits[fixint.Bit188,fixint.Sg]
+pub type U189=fixint.Bits[fixint.Bit189,fixint.Un]
+pub type I189=fixint.Bits[fixint.Bit189,fixint.Sg]
+pub type U190=fixint.Bits[fixint.Bit190,fixint.Un]
+pub type I190=fixint.Bits[fixint.Bit190,fixint.Sg]
+pub type U191=fixint.Bits[fixint.Bit191,fixint.Un]
+pub type I191=fixint.Bits[fixint.Bit191,fixint.Sg]
+pub type U192=fixint.Bits[fixint.Bit192,fixint.Un]
+pub type I192=fixint.Bits[fixint.Bit192,fixint.Sg]
+pub type U193=fixint.Bits[fixint.Bit193,fixint.Un]
+pub type I193=fixint.Bits[fixint.Bit193,fixint.Sg]
+pub type U194=fixint.Bits[fixint.Bit194,fixint.Un]
+pub type I194=fixint.Bits[fixint.Bit194,fixint.Sg]
+pub type U195=fixint.Bits[fixint.Bit195,fixint.Un]
+pub type I195=fixint.Bits[fixint.Bit195,fixint.Sg]
+pub type U196=fixint.Bits[fixint.Bit196,fixint.Un]
+pub type I196=fixint.Bits[fixint.Bit196,fixint.Sg]
+pub type U197=fixint.Bits[fixint.Bit197,fixint.Un]
+pub type I197=fixint.Bits[fixint.Bit197,fixint.Sg]
+pub type U198=fixint.Bits[fixint.Bit198,fixint.Un]
+pub type I198=fixint.Bits[fixint.Bit198,fixint.Sg]
+pub type U199=fixint.Bits[fixint.Bit199,fixint.Un]
+pub type I199=fixint.Bits[fixint.Bit199,fixint.Sg]
+pub type U200=fixint.Bits[fixint.Bit200,fixint.Un]
+pub type I200=fixint.Bits[fixint.Bit200,fixint.Sg]
+pub type U201=fixint.Bits[fixint.Bit201,fixint.Un]
+pub type I201=fixint.Bits[fixint.Bit201,fixint.Sg]
+pub type U202=fixint.Bits[fixint.Bit202,fixint.Un]
+pub type I202=fixint.Bits[fixint.Bit202,fixint.Sg]
+pub type U203=fixint.Bits[fixint.Bit203,fixint.Un]
+pub type I203=fixint.Bits[fixint.Bit203,fixint.Sg]
+pub type U204=fixint.Bits[fixint.Bit204,fixint.Un]
+pub type I204=fixint.Bits[fixint.Bit204,fixint.Sg]
+pub type U205=fixint.Bits[fixint.Bit205,fixint.Un]
+pub type I205=fixint.Bits[fixint.Bit205,fixint.Sg]
+pub type U206=fixint.Bits[fixint.Bit206,fixint.Un]
+pub type I206=fixint.Bits[fixint.Bit206,fixint.Sg]
+pub type U207=fixint.Bits[fixint.Bit207,fixint.Un]
+pub type I207=fixint.Bits[fixint.Bit207,fixint.Sg]
+pub type U208=fixint.Bits[fixint.Bit208,fixint.Un]
+pub type I208=fixint.Bits[fixint.Bit208,fixint.Sg]
+pub type U209=fixint.Bits[fixint.Bit209,fixint.Un]
+pub type I209=fixint.Bits[fixint.Bit209,fixint.Sg]
+pub type U210=fixint.Bits[fixint.Bit210,fixint.Un]
+pub type I210=fixint.Bits[fixint.Bit210,fixint.Sg]
+pub type U211=fixint.Bits[fixint.Bit211,fixint.Un]
+pub type I211=fixint.Bits[fixint.Bit211,fixint.Sg]
+pub type U212=fixint.Bits[fixint.Bit212,fixint.Un]
+pub type I212=fixint.Bits[fixint.Bit212,fixint.Sg]
+pub type U213=fixint.Bits[fixint.Bit213,fixint.Un]
+pub type I213=fixint.Bits[fixint.Bit213,fixint.Sg]
+pub type U214=fixint.Bits[fixint.Bit214,fixint.Un]
+pub type I214=fixint.Bits[fixint.Bit214,fixint.Sg]
+pub type U215=fixint.Bits[fixint.Bit215,fixint.Un]
+pub type I215=fixint.Bits[fixint.Bit215,fixint.Sg]
+pub type U216=fixint.Bits[fixint.Bit216,fixint.Un]
+pub type I216=fixint.Bits[fixint.Bit216,fixint.Sg]
+pub type U217=fixint.Bits[fixint.Bit217,fixint.Un]
+pub type I217=fixint.Bits[fixint.Bit217,fixint.Sg]
+pub type U218=fixint.Bits[fixint.Bit218,fixint.Un]
+pub type I218=fixint.Bits[fixint.Bit218,fixint.Sg]
+pub type U219=fixint.Bits[fixint.Bit219,fixint.Un]
+pub type I219=fixint.Bits[fixint.Bit219,fixint.Sg]
+pub type U220=fixint.Bits[fixint.Bit220,fixint.Un]
+pub type I220=fixint.Bits[fixint.Bit220,fixint.Sg]
+pub type U221=fixint.Bits[fixint.Bit221,fixint.Un]
+pub type I221=fixint.Bits[fixint.Bit221,fixint.Sg]
+pub type U222=fixint.Bits[fixint.Bit222,fixint.Un]
+pub type I222=fixint.Bits[fixint.Bit222,fixint.Sg]
+pub type U223=fixint.Bits[fixint.Bit223,fixint.Un]
+pub type I223=fixint.Bits[fixint.Bit223,fixint.Sg]
+pub type U224=fixint.Bits[fixint.Bit224,fixint.Un]
+pub type I224=fixint.Bits[fixint.Bit224,fixint.Sg]
+pub type U225=fixint.Bits[fixint.Bit225,fixint.Un]
+pub type I225=fixint.Bits[fixint.Bit225,fixint.Sg]
+pub type U226=fixint.Bits[fixint.Bit226,fixint.Un]
+pub type I226=fixint.Bits[fixint.Bit226,fixint.Sg]
+pub type U227=fixint.Bits[fixint.Bit227,fixint.Un]
+pub type I227=fixint.Bits[fixint.Bit227,fixint.Sg]
+pub type U228=fixint.Bits[fixint.Bit228,fixint.Un]
+pub type I228=fixint.Bits[fixint.Bit228,fixint.Sg]
+pub type U229=fixint.Bits[fixint.Bit229,fixint.Un]
+pub type I229=fixint.Bits[fixint.Bit229,fixint.Sg]
+pub type U230=fixint.Bits[fixint.Bit230,fixint.Un]
+pub type I230=fixint.Bits[fixint.Bit230,fixint.Sg]
+pub type U231=fixint.Bits[fixint.Bit231,fixint.Un]
+pub type I231=fixint.Bits[fixint.Bit231,fixint.Sg]
+pub type U232=fixint.Bits[fixint.Bit232,fixint.Un]
+pub type I232=fixint.Bits[fixint.Bit232,fixint.Sg]
+pub type U233=fixint.Bits[fixint.Bit233,fixint.Un]
+pub type I233=fixint.Bits[fixint.Bit233,fixint.Sg]
+pub type U234=fixint.Bits[fixint.Bit234,fixint.Un]
+pub type I234=fixint.Bits[fixint.Bit234,fixint.Sg]
+pub type U235=fixint.Bits[fixint.Bit235,fixint.Un]
+pub type I235=fixint.Bits[fixint.Bit235,fixint.Sg]
+pub type U236=fixint.Bits[fixint.Bit236,fixint.Un]
+pub type I236=fixint.Bits[fixint.Bit236,fixint.Sg]
+pub type U237=fixint.Bits[fixint.Bit237,fixint.Un]
+pub type I237=fixint.Bits[fixint.Bit237,fixint.Sg]
+pub type U238=fixint.Bits[fixint.Bit238,fixint.Un]
+pub type I238=fixint.Bits[fixint.Bit238,fixint.Sg]
+pub type U239=fixint.Bits[fixint.Bit239,fixint.Un]
+pub type I239=fixint.Bits[fixint.Bit239,fixint.Sg]
+pub type U240=fixint.Bits[fixint.Bit240,fixint.Un]
+pub type I240=fixint.Bits[fixint.Bit240,fixint.Sg]
+pub type U241=fixint.Bits[fixint.Bit241,fixint.Un]
+pub type I241=fixint.Bits[fixint.Bit241,fixint.Sg]
+pub type U242=fixint.Bits[fixint.Bit242,fixint.Un]
+pub type I242=fixint.Bits[fixint.Bit242,fixint.Sg]
+pub type U243=fixint.Bits[fixint.Bit243,fixint.Un]
+pub type I243=fixint.Bits[fixint.Bit243,fixint.Sg]
+pub type U244=fixint.Bits[fixint.Bit244,fixint.Un]
+pub type I244=fixint.Bits[fixint.Bit244,fixint.Sg]
+pub type U245=fixint.Bits[fixint.Bit245,fixint.Un]
+pub type I245=fixint.Bits[fixint.Bit245,fixint.Sg]
+pub type U246=fixint.Bits[fixint.Bit246,fixint.Un]
+pub type I246=fixint.Bits[fixint.Bit246,fixint.Sg]
+pub type U247=fixint.Bits[fixint.Bit247,fixint.Un]
+pub type I247=fixint.Bits[fixint.Bit247,fixint.Sg]
+pub type U248=fixint.Bits[fixint.Bit248,fixint.Un]
+pub type I248=fixint.Bits[fixint.Bit248,fixint.Sg]
+pub type U249=fixint.Bits[fixint.Bit249,fixint.Un]
+pub type I249=fixint.Bits[fixint.Bit249,fixint.Sg]
+pub type U250=fixint.Bits[fixint.Bit250,fixint.Un]
+pub type I250=fixint.Bits[fixint.Bit250,fixint.Sg]
+pub type U251=fixint.Bits[fixint.Bit251,fixint.Un]
+pub type I251=fixint.Bits[fixint.Bit251,fixint.Sg]
+pub type U252=fixint.Bits[fixint.Bit252,fixint.Un]
+pub type I252=fixint.Bits[fixint.Bit252,fixint.Sg]
+pub type U253=fixint.Bits[fixint.Bit253,fixint.Un]
+pub type I253=fixint.Bits[fixint.Bit253,fixint.Sg]
+pub type U254=fixint.Bits[fixint.Bit254,fixint.Un]
+pub type I254=fixint.Bits[fixint.Bit254,fixint.Sg]
+pub type U255=fixint.Bits[fixint.Bit255,fixint.Un]
+pub type I255=fixint.Bits[fixint.Bit255,fixint.Sg]
+pub type U256=fixint.Bits[fixint.Bit256,fixint.Un]
+pub type I256=fixint.Bits[fixint.Bit256,fixint.Sg]
+// END GENERATED

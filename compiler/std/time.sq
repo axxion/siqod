@@ -1,0 +1,293 @@
+// Clocks and durations.
+/// A span of time, in nanoseconds.
+pub struct Duration{
+priv nanos:Int
+}
+impl time.Duration{
+pub fn from_nanos(n:Int)->time.Duration{
+time.Duration{nanos:n}
+}
+pub fn from_millis(n:Int)->time.Duration{
+time.Duration{nanos:n*1000000}
+}
+pub fn from_secs(n:Int)->time.Duration{
+time.Duration{nanos:n*1000000000}
+}
+pub fn nanos(self)->Int{
+self.nanos
+}
+/// Whole milliseconds, rounded toward zero.
+pub fn millis(self)->Int{
+self.nanos/1000000
+}
+/// Whole seconds, rounded toward zero.
+pub fn secs(self)->Int{
+self.nanos/1000000000
+}
+pub fn plus(self,other:time.Duration)->time.Duration{
+time.Duration{nanos:self.nanos+other.nanos}
+}
+pub fn minus(self,other:time.Duration)->time.Duration{
+time.Duration{nanos:self.nanos-other.nanos}
+}
+}
+/// A reading of the monotonic clock. Only differences between readings mean something.
+pub struct Instant{
+priv nanos:Int
+}
+impl time.Instant{
+/// The time from `earlier` to this reading.
+pub fn since(self,earlier:time.Instant)->time.Duration{
+time.Duration.from_nanos(self.nanos-earlier.nanos)
+}
+}
+/// The monotonic clock now.
+pub fn now()->time.Instant!time{
+match time.faked(){
+some(ms)=>time.Instant{nanos:ms*1000000}
+none=>time.Instant{nanos:time.sys_monotonic()}
+}
+}
+/// The time since `start`.
+pub fn elapsed(start:time.Instant)->time.Duration!time{
+time.now().since(start)
+}
+/// Milliseconds since 1970-01-01 00:00 UTC, from the wall clock.
+pub fn unix_millis()->Int!time{
+match time.faked(){
+some(ms)=>ms
+none=>time.sys_wall()/1000000
+}
+}
+/// Pauses the program for at least `d`.
+pub fn sleep(d:time.Duration)!time{
+if time.sys_fake()!=0{
+// The clock in the word is taken out, and the later one put in, with no other thread's sleep between the two.
+let w=time.sys_take_fake()
+let c:time.Fixed=time.sys_unbox(w)
+time.sys_put_fake(time.sys_box(time.Fixed{millis:c.millis+(d.nanos+999999)/1000000}))
+}else{
+time.sys_sleep(d.nanos)
+}
+}
+/// A clock for tests, in milliseconds since 1970: `with time = time.fixed(ms) { ... }` makes `now` and
+/// `unix_millis` read it inside the block (in everything the block calls), and `sleep` moves it on without
+/// waiting.
+@derive(Eq,Show)
+pub struct Fixed{
+pub millis:Int
+}
+/// A clock that stands at `unix_millis` until something sleeps.
+pub fn fixed(unix_millis:Int)->time.Fixed{
+time.Fixed{millis:unix_millis}
+}
+/// What `with time = clock { }` holds while its block runs: the clock that was there before.
+pub struct Installed{
+priv old:Int
+}
+/// Puts `clock` in the place of the system's clocks until the scope it gives is left (`with time = clock { }`
+/// calls this).
+pub fn install(clock:time.Fixed)->time.Installed{
+time.sys_share(clock)
+let old=time.sys_take_fake()
+time.sys_put_fake(time.sys_box(clock))
+time.Installed{old:old}
+}
+impl Scope for time.Installed{
+fn exit(mut self){
+let w=time.sys_take_fake()
+time.sys_put_fake(self.old)
+if w!=0{
+let _gone:time.Fixed=time.sys_unbox(w)
+}
+}
+}
+/// The milliseconds of the clock in place of the system's, if one is (`with time = time.fixed(ms)`), for the library's own users of the date (the validity of certificates in `std.tls`). Read under the word's lock: the number is all that leaves it.
+pub(pkg) fn faked()->Opt[Int]{
+if time.sys_fake()==0{
+return none
+}
+let w=time.sys_take_fake()
+let c:time.Fixed=time.sys_unbox(w)
+let ms=c.millis
+time.sys_put_fake(time.sys_box(c))
+some(ms)
+}
+// What replaces the clocks (0: nothing), and values moved into such a word and back.
+@intrinsic
+fn sys_fake()->Int
+@intrinsic
+fn sys_set_fake(w:Int)
+// Once threads run, the value and all it holds become shared (atomic counts): `task.sys_share_all`.
+@intrinsic
+fn sys_share[T](value:T)
+@intrinsic
+fn sys_take_fake()->Int
+@intrinsic
+fn sys_put_fake(w:Int)
+@intrinsic
+fn sys_box[T](value:T)->Int
+@intrinsic
+fn sys_unbox[T](w:Int)->T
+/// The clock of a fixed-step game loop (`window.fixed_step`, `web.fixed_step`): the rules advance in equal steps of
+/// `1 / hz` seconds however long the frames take, and drawing gets `alpha`, how far the clock is into the next step
+/// (0.0 up to, not including, 1.0), to interpolate between the last two states. A long frame would make the loop run many
+/// steps to catch up and fall further behind (the spiral of death), so at most `max_steps` run per frame (5 with
+/// `stepper`) and the time beyond them is dropped. A value: `advance` gives the next one.
+@derive(Eq,Show,Clone)
+pub struct Stepper{
+/// The length of a step in seconds.
+pub step:Float
+/// The steps due after the last `advance` (or `frame`).
+pub due:Int
+priv acc:Float
+priv cap:Int
+}
+/// A stepper for `hz` steps a second (60 when `hz` is not positive), at most 5 steps a frame.
+pub fn stepper(hz:Float)->time.Stepper{
+time.Stepper.with_cap(hz,5)
+}
+impl time.Stepper{
+/// A stepper for `hz` steps a second and at most `max_steps` (at least 1) a frame.
+pub fn with_cap(hz:Float,max_steps:Int)->time.Stepper{
+let rate=if hz>0.0{hz}else{60.0}
+time.Stepper{step:1.0/rate,due:0,acc:0.0,cap:if max_steps>0{max_steps}else{1}}
+}
+/// Adds a frame of `dt` seconds (a negative one counts as 0): `due` of the result is the number of steps to run.
+pub fn advance(self,dt:Float)->time.Stepper{
+var s=self
+var acc=s.acc+(if dt>0.0{dt}else{0.0})
+var n=0
+while acc>=s.step and n<s.cap{
+acc-=s.step
+n+=1
+}
+if acc>=s.step{
+acc=0.0
+}
+s.acc=acc
+s.due=n
+s
+}
+/// How far the clock is into the next step, 0.0 up to 1.0.
+pub fn alpha(self)->Float{
+self.acc/self.step
+}
+/// One frame of the loop: `advance(dt)`, then `update(step)` once for each step due and `draw(alpha)` once, in that order.
+/// The loops of `std.window` and `std.web` call this; it is also what a test drives with scripted frame times.
+pub fn frame[e](self,dt:Float,update:|Float|->()!e,draw:|Float|->()!e)->time.Stepper!e{
+let next=self.advance(dt)
+for _ in 0..next.due{
+update(next.step)
+}
+draw(next.alpha())
+next
+}
+}
+/// What a frame loop measured about its last frames (the last `cap` of them), in microseconds: for each frame the time its work took (`cpu`: from the
+/// start of the frame to the end of the callback, before the wait for the display) and the time it took in all (`total`: from the start of the frame to the
+/// start of the next, which is the display's interval when the work is shorter). A value: `push` gives the next one. Pure arithmetic, so a test feeds it
+/// scripted times. `window.frame_cpu_us()` and `window.frame_us()` are what a window loop gives to push.
+@derive(Clone)
+pub struct FrameStats{
+priv cap:Int
+priv cpu:List[Int]
+priv total:List[Int]
+priv at:Int
+priv seen:Int
+}
+/// Statistics over the last `cap` frames (at least 1).
+pub fn frame_stats(cap:Int)->time.FrameStats{
+time.FrameStats{cap:if cap>0{cap}else{1},cpu:[],total:[],at:0,seen:0}
+}
+fn pick(xs:List[Int],permille:Int)->Int{
+if xs.len()==0{
+return 0
+}
+let s=xs.sorted()
+let i=(s.len()-1)*permille/1000
+s[i]
+}
+fn mean_of(xs:List[Int])->Int{
+if xs.len()==0{
+return 0
+}
+var sum=0
+for x in xs{
+sum+=x
+}
+sum/xs.len()
+}
+fn ms_of(us:Int)->Float{
+us.to[Float]()/1000.0
+}
+impl time.FrameStats{
+/// Adds a frame: the microseconds of work and the microseconds in all (negative ones count as 0).
+pub fn push(self,cpu_us:Int,total_us:Int)->time.FrameStats{
+var s=self
+let c=if cpu_us>0{cpu_us}else{0}
+let t=if total_us>0{total_us}else{0}
+if s.cpu.len()<s.cap{
+s.cpu.push(c)
+s.total.push(t)
+}else{
+s.cpu[s.at]=c
+s.total[s.at]=t
+}
+s.at=(s.at+1)%s.cap
+s.seen+=1
+s
+}
+/// The frames pushed in all, and those still held (at most `cap`).
+pub fn seen(self)->Int{
+self.seen
+}
+pub fn held(self)->Int{
+self.cpu.len()
+}
+/// Milliseconds of work: the mean, the median, the 95th percentile and the worst of the frames held (0.0 when none).
+pub fn cpu_mean(self)->Float{
+time.ms_of(time.mean_of(self.cpu))
+}
+pub fn cpu_median(self)->Float{
+time.ms_of(time.pick(self.cpu,500))
+}
+pub fn cpu_p95(self)->Float{
+time.ms_of(time.pick(self.cpu,950))
+}
+pub fn cpu_worst(self)->Float{
+time.ms_of(time.pick(self.cpu,1000))
+}
+/// Milliseconds a frame took in all: the same four.
+pub fn total_mean(self)->Float{
+time.ms_of(time.mean_of(self.total))
+}
+pub fn total_median(self)->Float{
+time.ms_of(time.pick(self.total,500))
+}
+pub fn total_p95(self)->Float{
+time.ms_of(time.pick(self.total,950))
+}
+pub fn total_worst(self)->Float{
+time.ms_of(time.pick(self.total,1000))
+}
+/// Frames a second at the mean frame time (0.0 when none).
+pub fn fps(self)->Float{
+let m=time.mean_of(self.total)
+if m<=0{
+return 0.0
+}
+1000000.0/m.to[Float]()
+}
+/// One line: `cpu 3.2 ms (p95 4.1) frame 16.7 ms (p95 17.0, worst 18.2) 60 fps`.
+pub fn line(self)->Str{
+"cpu {self.cpu_median().fixed(1)} ms (p95 {self.cpu_p95().fixed(1)}) frame {self.total_median().fixed(1)} ms (p95 {self.total_p95().fixed(1)}, worst {self.total_worst().fixed(1)}) {self.fps().fixed(0)} fps"
+}
+}
+// System interface, in nanoseconds.
+@intrinsic
+fn sys_monotonic()->Int!time
+@intrinsic
+fn sys_wall()->Int!time
+@intrinsic
+fn sys_sleep(nanos:Int)!time

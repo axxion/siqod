@@ -1,0 +1,921 @@
+// Game controllers with other layouts (5.9b3): the mapping tables of SDL's `gamecontrollerdb` and what applies them, pure Siqod, the same on the
+// interpreter and natively. A system that shows a pad as a list of buttons, axes and hats (the Linux evdev nodes, the browser's non-standard
+// pads) does not say which button is the A button; a mapping line says it:
+//
+//     030000005e0400008e02000014010000,Xbox 360 Controller,a:b0,b:b1,leftx:a0,lefty:a1,lefttrigger:a2,dpup:h0.1,platform:Linux,
+//
+// `guid,name,` and then `output:source` pairs. The outputs are SDL's names (a b x y leftshoulder rightshoulder back start guide leftstick rightstick
+// dpup dpdown dpleft dpright leftx lefty rightx righty lefttrigger righttrigger); a source is `b3` (button 3), `a2` (axis 2; `+a2` its upper half,
+// `-a2` the lower, `a2~` inverted), `h0.4` (hat 0, direction mask 1 up, 2 right, 4 down, 8 left), or, for the Linux backend, `k130` (the evdev key
+// code 0x130, hex) and `e2` (the evdev absolute axis 0x2): the code the kernel driver sends, which does not depend on how many other buttons the
+// pad has. `Map.apply` turns the state of a pad (`Dev`: buttons 0.0 to 1.0, axes -1.0 to 1.0, hats) into `input.Raw` for `Pads.feed`.
+//
+// The evdev side (`EvDev`) is the decoder of Linux's `struct input_event` records (24 bytes on 64-bit systems) into a `Dev`, with the numbering SDL
+// gives (buttons by key code from `BTN_JOYSTICK` up, then the keys below it; axes by code without the hats; hats in pairs), so the lines of SDL's
+// database apply as they are; `Db.pick` finds the mapping of a pad by its guid or its vendor and product, a built-in line for the popular pads
+// (kept only when every button and axis it names exists on the pad) or one made from the codes the kernel documents for gamepads. `std.input_evdev`
+// reads the device files; the decoding is here, so that it runs everywhere. A user's remapping is a `Map` changed with `Map.set` and kept as text.
+//
+//     var db = input_map.db()
+//     match db.pick(caps) { some(p) => ..., none => ... }
+pub const NONE:Int=0
+pub const BUTTON:Int=1
+pub const AXIS:Int=2
+pub const HAT:Int=3
+pub const KEY:Int=4
+pub const ABS:Int=5
+/// The outputs of a mapping: 0 to 14 are the buttons of `std.input` (`input.A` ...), then the sticks and the triggers.
+pub const OUT_LX:Int=15
+pub const OUT_LY:Int=16
+pub const OUT_RX:Int=17
+pub const OUT_RY:Int=18
+pub const OUT_LT:Int=19
+pub const OUT_RT:Int=20
+pub const OUTPUTS:Int=21
+// The hat's directions.
+pub const HAT_UP:Int=1
+pub const HAT_RIGHT:Int=2
+pub const HAT_DOWN:Int=4
+pub const HAT_LEFT:Int=8
+/// Where an output reads from: `kind` is `input_map.BUTTON`, `AXIS`, `HAT`, `KEY` (an evdev key code in `index`), `ABS` (an evdev axis code) or `NONE`; `half` is 1 or -1
+/// for one half of an axis; `invert` flips it; `mask` is the directions of a hat.
+pub struct Bind{
+kind:Int
+index:Int
+mask:Int
+half:Int
+invert:Bool
+}
+/// An output that reads nothing.
+pub fn unbound()->input_map.Bind{
+input_map.Bind{kind:0,index:0,mask:0,half:0,invert:false}
+}
+/// Button `i` of the device.
+pub fn button(i:Int)->input_map.Bind{
+input_map.Bind{kind:1,index:i,mask:0,half:0,invert:false}
+}
+/// Axis `i` of the device: `half` 0 is all of it, 1 its upper half, -1 its lower half; `invert` flips the sign.
+pub fn axis(i:Int,half:Int,invert:Bool)->input_map.Bind{
+input_map.Bind{kind:2,index:i,mask:0,half:half,invert:invert}
+}
+/// Hat `i` of the device, the directions in `mask` (`HAT_UP`, ...).
+pub fn hat(i:Int,mask:Int)->input_map.Bind{
+input_map.Bind{kind:3,index:i,mask:mask,half:0,invert:false}
+}
+/// The evdev key code `code` (Linux).
+pub fn key(code:Int)->input_map.Bind{
+input_map.Bind{kind:4,index:code,mask:0,half:0,invert:false}
+}
+/// The evdev absolute axis `code` (Linux).
+pub fn abs(code:Int)->input_map.Bind{
+input_map.Bind{kind:5,index:code,mask:0,half:0,invert:false}
+}
+/// SDL's name of output `o` ("a", "leftshoulder", "leftx", ...; "" out of range).
+pub fn output_name(o:Int)->Str{
+match o{
+0=>"a"
+1=>"b"
+2=>"x"
+3=>"y"
+4=>"leftshoulder"
+5=>"rightshoulder"
+6=>"back"
+7=>"start"
+8=>"guide"
+9=>"leftstick"
+10=>"rightstick"
+11=>"dpup"
+12=>"dpdown"
+13=>"dpleft"
+14=>"dpright"
+15=>"leftx"
+16=>"lefty"
+17=>"rightx"
+18=>"righty"
+19=>"lefttrigger"
+20=>"righttrigger"
+_=>""
+}
+}
+/// The output SDL calls `name`, or -1.
+pub fn output_of(name:Str)->Int{
+for o in 0..input_map.OUTPUTS{
+if input_map.output_name(o)==name{
+return o
+}
+}
+-1
+}
+fn hex_of(s:Str)->Opt[Int]{
+if s.is_empty(){
+return none
+}
+var n=0
+for c in s.chars(){
+let k=c.code()
+var d=-1
+if k>=48 and k<=57{
+d=k-48
+}else if k>=97 and k<=102{
+d=k-87
+}else if k>=65 and k<=70{
+d=k-55
+}
+if d<0{
+return none
+}
+n=n*16+d
+}
+some(n)
+}
+/// A source as the line writes it ("b3", "+a2", "a1~", "h0.4", "k130", "e2"), or `none` when it is not one.
+pub fn parse_bind(text:Str)->Opt[input_map.Bind]{
+var s=text.trim()
+var half=0
+var invert=false
+if s.starts_with("+"){
+half=1
+s=s[1..s.len()]
+}else if s.starts_with("-"){
+half=-1
+s=s[1..s.len()]
+}
+if s.ends_with("~"){
+invert=true
+s=s[0..s.len()-1]
+}
+if s.len()<2{
+return none
+}
+let head=s[0..1]
+let rest=s[1..s.len()]
+if head=="b"{
+return some(input_map.Bind{kind:1,index:rest.parse_int()?,mask:0,half:0,invert:false})
+}
+if head=="a"{
+return some(input_map.axis(rest.parse_int()?,half,invert))
+}
+if head=="h"{
+let parts=rest.split(".")
+if parts.len()!=2{
+return none
+}
+return some(input_map.hat(parts[0].parse_int()?,parts[1].parse_int()?))
+}
+if head=="k"{
+return some(input_map.key(input_map.hex_of(rest)?))
+}
+if head=="e"{
+let b=input_map.abs(input_map.hex_of(rest)?)
+return some(input_map.Bind{kind:5,index:b.index,mask:0,half:half,invert:invert})
+}
+none
+}
+impl input_map.Bind{
+/// The source as a line writes it.
+pub fn text(self)->Str{
+var body=""
+if self.kind==1{
+body="b{self.index}"
+}else if self.kind==2{
+body="a{self.index}"
+}else if self.kind==3{
+body="h{self.index}.{self.mask}"
+}else if self.kind==4{
+body="k{self.index.radix(16)}"
+}else if self.kind==5{
+body="e{self.index.radix(16)}"
+}
+if self.kind!=2 and self.kind!=5{
+return body
+}
+let lead=if self.half>0{"+"}else if self.half<0{"-"}else{""}
+let tail=if self.invert{"~"}else{""}
+"{lead}{body}{tail}"
+}
+}
+/// What a mapping makes of a pad: `binds` has one source per output (`input_map.output_name`).
+pub struct Map{
+guid:Str
+name:Str
+platform:Str
+binds:List[input_map.Bind]
+}
+/// A mapping with nothing bound.
+pub fn map(guid:Str,name:Str)->input_map.Map{
+var binds:List[input_map.Bind]=[]
+for _o in 0..input_map.OUTPUTS{
+binds.push(input_map.unbound())
+}
+input_map.Map{guid:guid,name:name,platform:"",binds:binds}
+}
+/// One line of a database: `guid,name,output:source,...`. Outputs this library does not know (touchpad, paddles) are skipped; a source that does not parse is an error.
+pub fn parse_line(line:Str)->Res[input_map.Map,Str]{
+let parts=line.trim().split(",")
+if parts.len()<2 or parts[0].trim().is_empty(){
+return err("a mapping starts with a guid and a name")
+}
+var m=input_map.map(parts[0].trim(),parts[1].trim())
+for i in 2..parts.len(){
+let f=parts[i].trim()
+if f.is_empty(){
+continue
+}
+match f.find(":"){
+none=>{
+return err("`{f}` is not output:source")
+}
+some(at)=>{
+let name=f[0..at]
+let val=f[(at+1)..f.len()]
+if name=="platform"{
+m.platform=val
+}else{
+let o=input_map.output_of(name)
+if o>=0{
+match input_map.parse_bind(val){
+some(b)=>{
+m.binds[o]=b
+}
+none=>{
+return err("`{f}` is not a source (b3, a2, +a2, a2~, h0.1, k130, e2)")
+}
+}
+}
+}
+}
+}
+}
+ok(m)
+}
+impl input_map.Map{
+/// The line of this mapping (as a database has it).
+pub fn to_line(self)->Str{
+var out="{self.guid},{self.name},"
+for o in 0..input_map.OUTPUTS{
+let b=self.binds[o]
+if b.kind!=0{
+out="{out}{input_map.output_name(o)}:{b.text()},"
+}
+}
+if self.platform.is_empty(){
+return out
+}
+"{out}platform:{self.platform},"
+}
+/// What output `o` reads from.
+pub fn get(self,o:Int)->input_map.Bind{
+if o<0 or o>=input_map.OUTPUTS{
+return input_map.unbound()
+}
+self.binds[o]
+}
+/// Remaps output `o` (a button of `std.input` or `input_map.OUT_LX`, ...) to `b`.
+pub fn set(mut self,o:Int,b:input_map.Bind){
+if o>=0 and o<input_map.OUTPUTS{
+self.binds[o]=b
+}
+}
+/// Leaves output `o` with nothing.
+pub fn clear(mut self,o:Int){
+self.set(o,input_map.unbound())
+}
+}
+/// The state of a pad as a list of controls (the browser's `Gamepad`, an evdev node): each button 0.0 to 1.0, each axis -1.0 to 1.0, each hat a mask of directions.
+pub struct Dev{
+buttons:List[Float]
+axes:List[Float]
+hats:List[Int]
+}
+/// A pad with `nb` buttons, `na` axes and `nh` hats, all at rest.
+pub fn dev(nb:Int,na:Int,nh:Int)->input_map.Dev{
+var b:List[Float]=[]
+var a:List[Float]=[]
+var h:List[Int]=[]
+for _i in 0..nb{
+b.push(0.0)
+}
+for _i in 0..na{
+a.push(0.0)
+}
+for _i in 0..nh{
+h.push(0)
+}
+input_map.Dev{buttons:b,axes:a,hats:h}
+}
+// What a source reads now: 0.0 to 1.0 for a button, a hat or a half axis, -1.0 to 1.0 for a whole axis.
+fn read(b:input_map.Bind,d:input_map.Dev)->Float{
+if b.kind==1{
+if b.index>=0 and b.index<d.buttons.len(){
+return d.buttons[b.index]
+}
+return 0.0
+}
+if b.kind==2{
+if b.index<0 or b.index>=d.axes.len(){
+return 0.0
+}
+let raw=d.axes[b.index]
+let v=if b.invert{-raw}else{raw}
+if b.half>0{
+return if v>0.0{v}else{0.0}
+}
+if b.half<0{
+return if v<0.0{-v}else{0.0}
+}
+return v
+}
+if b.kind==3{
+if b.index>=0 and b.index<d.hats.len()and(d.hats[b.index]&b.mask)!=0{
+return 1.0
+}
+return 0.0
+}
+0.0
+}
+impl input_map.Map{
+/// The state of `d` through this mapping, for `Pads.feed`: the buttons that are 0.5 or more, the sticks, the triggers 0.0 to 1.0 (a whole axis at rest at -1.0 is made 0.0 to 1.0).
+pub fn apply(self,d:input_map.Dev)->input.Raw{
+var mask=0
+for o in 0..input.BUTTONS{
+let b=self.binds[o]
+if b.kind!=0 and input_map.read(b,d)>=0.5{
+mask=mask|(1<<o)
+}
+}
+input.Raw{connected:true,buttons:mask,lx:self.stick(15,d),ly:self.stick(16,d),rx:self.stick(17,d),ry:self.stick(18,d),lt:self.trigger(19,d),rt:self.trigger(20,d)}
+}
+fn stick(self,o:Int,d:input_map.Dev)->Float{
+let b=self.binds[o]
+if b.kind==0{
+return 0.0
+}
+let v=input_map.read(b,d)
+if v<-1.0{-1.0}else if v>1.0{1.0}else{v}
+}
+fn trigger(self,o:Int,d:input_map.Dev)->Float{
+let b=self.binds[o]
+if b.kind==0{
+return 0.0
+}
+var v=input_map.read(b,d)
+if b.kind==2 and b.half==0{
+if b.index<0 or b.index>=d.axes.len(){
+return 0.0
+}
+v=(v+1.0)/2.0
+}
+if v<0.0{0.0}else if v>1.0{1.0}else{v}
+}
+}
+/// What a user did to a pad: the first control that went from rest to pressed or pushed between `before` and `after` (a button that crossed 0.5, a hat that gained a direction, an axis that moved by more than 0.6), as a source, else `none`: the way a "press the button for Jump" screen finds out.
+pub fn detect(before:input_map.Dev,after:input_map.Dev)->Opt[input_map.Bind]{
+for i in 0..after.buttons.len(){
+let was=if i<before.buttons.len(){before.buttons[i]}else{0.0}
+if was<0.5 and after.buttons[i]>=0.5{
+return some(input_map.button(i))
+}
+}
+for i in 0..after.hats.len(){
+let was=if i<before.hats.len(){before.hats[i]}else{0}
+let gained=after.hats[i]&(0-1-was)
+if gained!=0{
+return some(input_map.hat(i,gained))
+}
+}
+for i in 0..after.axes.len(){
+let was=if i<before.axes.len(){before.axes[i]}else{0.0}
+let moved=after.axes[i]-was
+if moved>0.6 or moved<-0.6{
+return some(input_map.axis(i,0,false))
+}
+}
+none
+}
+// The numbers a controller of the Linux input subsystem is described with (linux/input-event-codes.h).
+pub const FF_RUMBLE:Int=80
+/// What the kernel says of an absolute axis: its code, range and value.
+pub struct AbsInfo{
+code:Int
+min:Int
+max:Int
+value:Int
+}
+/// What an evdev node says of itself (`EVIOCGNAME`, `EVIOCGID`, `EVIOCGBIT`, `EVIOCGABS`): the name, the bus, vendor, product and version, the key codes it can send (ascending), its absolute axes (ascending by code), and whether it takes `FF_RUMBLE`.
+pub struct Caps{
+name:Str
+bus:Int
+vendor:Int
+product:Int
+version:Int
+keys:List[Int]
+abs:List[input_map.AbsInfo]
+rumble:Bool
+}
+impl input_map.Caps{
+/// Whether the node can send key `code`.
+pub fn has_key(self,code:Int)->Bool{
+self.keys.contains(code)
+}
+/// Whether the node has absolute axis `code`.
+pub fn has_abs(self,code:Int)->Bool{
+self.abs.any(|a|a.code==code)
+}
+/// SDL's guid of the node on Linux: bus, vendor, product and version as little-endian words with zeros between (32 hex digits).
+pub fn guid(self)->Str{
+let w=|n:Int|input_map.le16(n)
+"{w(self.bus)}0000{w(self.vendor)}0000{w(self.product)}0000{w(self.version)}0000"
+}
+/// Whether this looks like a gamepad or a joystick: some button of the joystick range and an X and Y axis.
+pub fn is_pad(self)->Bool{
+self.has_abs(0)and self.has_abs(1)and self.keys.any(|k|k>=288 and k<320)
+}
+}
+fn le16(n:Int)->Str{
+let lo=(n&255).radix(16).zfill(2)
+let hi=((n>>8)&255).radix(16).zfill(2)
+"{lo}{hi}"
+}
+/// How SDL numbers the controls of a node: `buttons` are the key codes in the order of button 0, 1, 2 ... (from `BTN_JOYSTICK` up, then the keys below it, as the newer SDL 2 does), `axes` the absolute codes without the hats (`a0`, `a1` ...) followed by the hat codes themselves (so that a mapping can name them with `e`), `hats` the first code of each hat pair present (`h0`, `h1` ...).
+pub struct Layout{
+buttons:List[Int]
+axes:List[Int]
+hats:List[Int]
+plain:Int
+}
+/// The numbering of `caps`.
+pub fn layout(caps:input_map.Caps)->input_map.Layout{
+var buttons:List[Int]=[]
+for c in caps.keys{
+if c>=288 and c<768{
+buttons.push(c)
+}
+}
+for c in caps.keys{
+if c<288{
+buttons.push(c)
+}
+}
+var axes:List[Int]=[]
+var extra:List[Int]=[]
+var hats:List[Int]=[]
+for a in caps.abs{
+if a.code>=16 and a.code<=23{
+extra.push(a.code)
+}else{
+axes.push(a.code)
+}
+}
+for h in 0..4{
+let base=16+h*2
+if caps.has_abs(base)or caps.has_abs(base+1){
+hats.push(base)
+}
+}
+let plain=axes.len()
+for c in extra{
+axes.push(c)
+}
+input_map.Layout{buttons:buttons,axes:axes,hats:hats,plain:plain}
+}
+// A bind as the device's own numbers: `none` when the device does not have it.
+fn resolve_bind(b:input_map.Bind,lay:input_map.Layout)->Opt[input_map.Bind]{
+if b.kind==4{
+let i=lay.buttons.index_of(b.index)?
+return some(input_map.button(i))
+}
+if b.kind==5{
+let i=lay.axes.index_of(b.index)?
+return some(input_map.axis(i,b.half,b.invert))
+}
+if b.kind==1{
+if b.index<lay.buttons.len(){
+return some(b)
+}
+return none
+}
+if b.kind==2{
+if b.index<lay.plain{
+return some(b)
+}
+return none
+}
+if b.kind==3{
+if b.index<lay.hats.len(){
+return some(b)
+}
+return none
+}
+some(b)
+}
+impl input_map.Map{
+/// The mapping in the numbers of the node `lay` describes (`k` and `e` sources become buttons and axes), and how many sources the node does not have: a mapping with none missing fits.
+pub fn resolve(self,lay:input_map.Layout)->(input_map.Map,Int){
+var m=self
+var missing=0
+for o in 0..input_map.OUTPUTS{
+let b=self.binds[o]
+if b.kind!=0{
+match input_map.resolve_bind(b,lay){
+some(r)=>{
+m.binds[o]=r
+}
+none=>{
+m.binds[o]=input_map.unbound()
+missing+=1
+}
+}
+}
+}
+(m,missing)
+}
+}
+fn hat_mask(x:Int,y:Int)->Int{
+var m=0
+if x<0{
+m=m|8
+}else if x>0{
+m=m|2
+}
+if y<0{
+m=m|1
+}else if y>0{
+m=m|4
+}
+m
+}
+/// The state of one evdev node, built from its events: `feed` takes a record's type, code and value (or `feed_bytes` the raw records), `raw()` gives the pad through its mapping.
+pub struct EvDev{
+caps:input_map.Caps
+lay:input_map.Layout
+dev:input_map.Dev
+map:input_map.Map
+source:Str
+lo:List[Int]
+hi:List[Int]
+hx:List[Int]
+hy:List[Int]
+dropped:Bool
+skipping:Bool
+}
+/// The state of the node `caps` describes, read through `map` (made by `Db.pick`, `source` says where it came from), every control at rest; `set_abs`-style initial values come from `feed(3, code, value)`.
+pub fn evdev(caps:input_map.Caps,map:input_map.Map,source:Str)->input_map.EvDev{
+let lay=input_map.layout(caps)
+var lo:List[Int]=[]
+var hi:List[Int]=[]
+for c in lay.axes{
+var l=0
+var h=0
+for a in caps.abs{
+if a.code==c{
+l=a.min
+h=a.max
+}
+}
+lo.push(l)
+hi.push(h)
+}
+var hx:List[Int]=[]
+var hy:List[Int]=[]
+for _h in lay.hats{
+hx.push(0)
+hy.push(0)
+}
+var node=input_map.EvDev{caps:caps,lay:lay,dev:input_map.dev(lay.buttons.len(),lay.axes.len(),lay.hats.len()),map:map,source:source,lo:lo,hi:hi,hx:hx,hy:hy,dropped:false,skipping:false}
+node.reset()
+node
+}
+impl input_map.EvDev{
+/// One event of the node: `etype` 1 is a key (`value` 0 up, 1 down, 2 repeat), 3 an absolute axis, 0 a sync (`SYN_DROPPED` makes the state doubtful: `needs_resync`).
+pub fn feed(mut self,etype:Int,code:Int,value:Int){
+if etype==0{
+if code==3{
+self.dropped=true
+self.skipping=true
+}else if code==0{
+self.skipping=false
+}
+return
+}
+if self.skipping{
+return
+}
+if etype==1{
+match self.lay.buttons.index_of(code){
+some(i)=>{
+self.dev.buttons[i]=if value!=0{1.0}else{0.0}
+}
+none=>{}
+}
+return
+}
+if etype!=3{
+return
+}
+if code>=16 and code<=23{
+let base=16+((code-16)/2)*2
+match self.lay.hats.index_of(base){
+some(h)=>{
+if(code-16)%2==0{
+self.hx[h]=value
+}else{
+self.hy[h]=value
+}
+self.dev.hats[h]=input_map.hat_mask(self.hx[h],self.hy[h])
+}
+none=>{}
+}
+}
+match self.lay.axes.index_of(code){
+some(i)=>{
+let l=self.lo[i]
+let h=self.hi[i]
+var v=0.0
+if h>l{
+v=(value-l).to[Float]()*2.0/(h-l).to[Float]()-1.0
+}
+self.dev.axes[i]=if v<-1.0{-1.0}else if v>1.0{1.0}else{v}
+}
+none=>{}
+}
+}
+/// Decodes `Bytes` of `input_event` records (24 bytes each: seconds and microseconds as two 64-bit words, type, code (16 bits), value (32 bits, signed), little-endian) into the state; a part of a record at the end is ignored. Returns how many records it held.
+pub fn feed_bytes(mut self,b:Bytes)->Int{
+var n=0
+var at=0
+while at+24<=b.len(){
+let t=b[at+16]+b[at+17]*256
+let c=b[at+18]+b[at+19]*256
+var v=b[at+20]+b[at+21]*256+b[at+22]*65536+b[at+23]*16777216
+if v>=2147483648{
+v-=4294967296
+}
+self.feed(t,c,v)
+n+=1
+at+=24
+}
+n
+}
+/// Whether the kernel dropped events (`SYN_DROPPED`): the state is doubtful until the keys and axes are read again with `feed(1, ...)` and `feed(3, ...)` and `resynced()` is called.
+pub fn needs_resync(self)->Bool{
+self.dropped
+}
+/// Called after the state was read again.
+pub fn resynced(mut self){
+self.dropped=false
+self.skipping=false
+}
+/// Every control at rest, the axes at the values `caps` gave (the keys are read again by the backend).
+pub fn reset(mut self){
+self.dev=input_map.dev(self.lay.buttons.len(),self.lay.axes.len(),self.lay.hats.len())
+for h in 0..self.hx.len(){
+self.hx[h]=0
+self.hy[h]=0
+}
+self.skipping=false
+for a in self.caps.abs{
+self.feed(3,a.code,a.value)
+}
+}
+/// The pad through its mapping.
+pub fn raw(self)->input.Raw{
+self.map.apply(self.dev)
+}
+/// Remaps output `o` to `b` (in the node's own numbers: a `detect` of the node's `dev`).
+pub fn rebind(mut self,o:Int,b:input_map.Bind){
+self.map.set(o,b)
+}
+}
+/// The bytes of one `input_event` record (type, code, value; time zero).
+pub fn event_bytes(etype:Int,code:Int,value:Int)->Bytes{
+let v=if value<0{value+4294967296}else{value}
+Bytes.of([0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,etype&255,(etype>>8)&255,code&255,(code>>8)&255,v&255,(v>>8)&255,(v>>16)&255,(v>>24)&255])
+}
+/// The bytes of a rumble effect for `EVIOCSFF` (`struct ff_effect` of 64-bit Linux: 48 bytes): `id` -1 asks the kernel for a new one, `low` is the heavy motor and `high` the light one (0.0 to 1.0), the duration 0 is "until stopped".
+pub fn ff_rumble(id:Int,low:Float,high:Float)->Bytes{
+let strong=(input_map.unit(low)*65535.0).round().to[Int]()
+let weak=(input_map.unit(high)*65535.0).round().to[Int]()
+let i=if id<0{id+65536}else{id}
+var b:List[Int]=[]
+for _k in 0..48{
+b.push(0)
+}
+b[0]=80
+b[2]=i&255
+b[3]=(i>>8)&255
+b[16]=strong&255
+b[17]=(strong>>8)&255
+b[18]=weak&255
+b[19]=(weak>>8)&255
+Bytes.of(b)
+}
+/// The record that starts (`on`) or stops effect `id`.
+pub fn ff_play(id:Int,on:Bool)->Bytes{
+input_map.event_bytes(21,id,if on{1}else{0})
+}
+fn unit(v:Float)->Float{
+if v<0.0{0.0}else if v>1.0{1.0}else{v}
+}
+/// Mappings: the lines of a database (`add_text`), the user's own (`set_user`, saved with `user_text`) and the built-in ones for the popular pads.
+pub struct Db{
+maps:List[input_map.Map]
+user:List[input_map.Map]
+}
+// The built-in lines: the Xbox 360 pad as SDL's database has it, and the pads the Linux drivers describe with the codes of the gamepad documentation: the
+// Xbox One and Series pads (X is the key the kernel calls BTN_NORTH, as the Xbox pads' driver sends it), DualShock 4 and DualSense, the Switch Pro
+// controller (the face keys are by position), the Steam Deck. A line is used only when the pad has every code it names. They follow the drivers'
+// documentation and SDL's database; they have not been tried on a pad.
+fn builtin_text()->Str{
+let xbox="a:k130,b:k131,x:k133,y:k134,back:k13a,start:k13b,guide:k13c,leftstick:k13d,rightstick:k13e,leftshoulder:k136,rightshoulder:k137,leftx:e0,lefty:e1,rightx:e3,righty:e4,lefttrigger:e2,righttrigger:e5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,platform:Linux,"
+let ps="a:k130,b:k131,x:k134,y:k133,back:k13a,start:k13b,guide:k13c,leftstick:k13d,rightstick:k13e,leftshoulder:k136,rightshoulder:k137,lefttrigger:e2,righttrigger:e5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,platform:Linux,"
+let lines=[
+"030000005e0400008e02000014010000,Xbox 360 Controller,a:b0,b:b1,back:b6,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b8,leftshoulder:b4,leftstick:b9,lefttrigger:a2,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b10,righttrigger:a5,rightx:a3,righty:a4,start:b7,x:b2,y:b3,platform:Linux,",
+"030000005e040000d102000000000000,Xbox One Controller,{xbox}",
+"030000005e040000dd02000000000000,Xbox One Controller,{xbox}",
+"030000005e040000ea02000000000000,Xbox One S Controller,{xbox}",
+"030000005e0400000b12000000000000,Xbox Series Controller,{xbox}",
+"030000005e0400000b13000000000000,Xbox Series Controller,{xbox}",
+"030000004c050000c405000000000000,DualShock 4,{ps}leftx:e0,lefty:e1,rightx:e2,righty:e5,",
+"030000004c050000cc09000000000000,DualShock 4,{ps}leftx:e0,lefty:e1,rightx:e2,righty:e5,",
+"030000004c050000c405000000000000,DualShock 4,a:b1,b:b2,back:b8,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b4,leftstick:b10,lefttrigger:a3,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b11,righttrigger:a4,rightx:a2,righty:a5,start:b9,x:b0,y:b3,platform:Linux,",
+"030000004c050000cc09000000000000,DualShock 4,a:b1,b:b2,back:b8,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b4,leftstick:b10,lefttrigger:a3,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b11,righttrigger:a4,rightx:a2,righty:a5,start:b9,x:b0,y:b3,platform:Linux,",
+"030000004c050000e60c000000000000,DualSense,{ps}leftx:e0,lefty:e1,rightx:e3,righty:e4,",
+"030000004c050000f20d000000000000,DualSense Edge,{ps}leftx:e0,lefty:e1,rightx:e3,righty:e4,",
+"030000007e0500000920000000000000,Nintendo Switch Pro Controller,a:k130,b:k131,x:k134,y:k133,back:k13a,start:k13b,guide:k13c,leftstick:k13d,rightstick:k13e,leftshoulder:k136,rightshoulder:k137,lefttrigger:k138,righttrigger:k139,dpup:k220,dpdown:k221,dpleft:k222,dpright:k223,leftx:e0,lefty:e1,rightx:e3,righty:e4,platform:Linux,",
+"03000000de2800000512000000000000,Steam Deck,a:k130,b:k131,x:k133,y:k134,back:k13a,start:k13b,guide:k13c,leftstick:k13d,rightstick:k13e,leftshoulder:k136,rightshoulder:k137,lefttrigger:k138,righttrigger:k139,dpup:k220,dpdown:k221,dpleft:k222,dpright:k223,leftx:e0,lefty:e1,rightx:e3,righty:e4,platform:Linux,",
+"03000000de2800000512000000000000,Steam Deck,a:k130,b:k131,x:k133,y:k134,back:k13a,start:k13b,guide:k13c,leftstick:k13d,rightstick:k13e,leftshoulder:k136,rightshoulder:k137,lefttrigger:e15,righttrigger:e14,dpup:k220,dpdown:k221,dpleft:k222,dpright:k223,leftx:e0,lefty:e1,rightx:e3,righty:e4,platform:Linux,"
+]
+lines.join("\n")
+}
+/// The built-in mappings only.
+pub fn db()->input_map.Db{
+var d=input_map.Db{maps:[],user:[]}
+let _n=d.add_text(input_map.builtin_text(),"")
+d
+}
+/// A database with no mappings at all.
+pub fn empty_db()->input_map.Db{
+input_map.Db{maps:[],user:[]}
+}
+impl input_map.Db{
+/// Adds the lines of `text` (SDL's database format: one mapping per line, `#` starts a comment line); only those for `platform` ("Linux", ... ; "" takes every line, a line with no `platform:` always counts). A line that does not parse is skipped. Returns how many were added.
+pub fn add_text(mut self,text:Str,platform:Str)->Int{
+var n=0
+for line in text.lines(){
+let t=line.trim()
+if t.is_empty()or t.starts_with("#"){
+continue
+}
+match input_map.parse_line(t){
+ok(m)=>{
+if platform.is_empty()or m.platform.is_empty()or m.platform==platform{
+self.maps.push(m)
+n+=1
+}
+}
+err(_e)=>{}
+}
+}
+n
+}
+/// Keeps the mapping `m` as the user's (it replaces one with the same guid): it is found before the built-in ones.
+pub fn set_user(mut self,m:input_map.Map){
+for i in 0..self.user.len(){
+if self.user[i].guid==m.guid{
+self.user[i]=m
+return
+}
+}
+self.user.push(m)
+}
+/// The user's mappings as text, a line each, to keep and give back to `add_user_text`.
+pub fn user_text(self)->Str{
+self.user.map(|m|m.to_line()).join("\n")
+}
+/// Reads what `user_text` wrote. Returns how many mappings it held.
+pub fn add_user_text(mut self,text:Str)->Int{
+var n=0
+for line in text.lines(){
+let t=line.trim()
+if t.is_empty()or t.starts_with("#"){
+continue
+}
+match input_map.parse_line(t){
+ok(m)=>{
+self.set_user(m)
+n+=1
+}
+err(_e)=>{}
+}
+}
+n
+}
+/// The mapping for the node `caps`: the user's, then the database's (its guid, then its vendor and product, the version ignored), each only if the node has every control it names, then one made from the codes of the kernel's gamepad documentation. Returns the mapping in the node's numbers and where it came from ("user", "db" or "generic").
+pub fn pick(self,caps:input_map.Caps)->Opt[(input_map.Map,Str)]{
+let lay=input_map.layout(caps)
+match self.find(caps.guid(),lay){
+some(r)=>{
+return some(r)
+}
+none=>{}
+}
+match input_map.generic(caps,lay){
+some(m)=>some((m,"generic"))
+none=>none
+}
+}
+/// The mapping for the pad `guid` whose controls are numbered as `lay` says (`input_map.counts` for a plain list of controls): the user's, then the database's (the guid, then the vendor and product with the version ignored), each only if the pad has every control it names. Returns it in the pad's numbers and where it came from ("user" or "db").
+pub fn find(self,guid:Str,lay:input_map.Layout)->Opt[(input_map.Map,Str)]{
+for pass in 0..2{
+let list=if pass==0{self.user}else{self.maps}
+let label=if pass==0{"user"}else{"db"}
+for step in 0..2{
+for m in list{
+let same=if step==0{m.guid==guid}else{input_map.same_pad(m.guid,guid)}
+if same{
+let r=m.resolve(lay)
+if r.1==0 and input_map.bound(r.0)>0{
+return some((r.0,label))
+}
+}
+}
+}
+}
+none
+}
+}
+/// The numbering of a pad that is a plain list of `nb` buttons, `na` axes and `nh` hats (what the browser shows of a pad that has no standard mapping).
+pub fn counts(nb:Int,na:Int,nh:Int)->input_map.Layout{
+var buttons:List[Int]=[]
+var axes:List[Int]=[]
+var hats:List[Int]=[]
+for i in 0..nb{
+buttons.push(i)
+}
+for i in 0..na{
+axes.push(i)
+}
+for h in 0..nh{
+hats.push(16+h*2)
+}
+input_map.Layout{buttons:buttons,axes:axes,hats:hats,plain:na}
+}
+/// SDL's guid of a pad of the vendor and product a browser reports (the bus is USB, the version is not known).
+pub fn web_guid(vendor:Int,product:Int)->Str{
+"03000000{input_map.le16(vendor)}0000{input_map.le16(product)}000000000000"
+}
+// The vendor and product of two guids are the same (the version, the bus and the checksum are not looked at).
+fn same_pad(a:Str,b:Str)->Bool{
+if a.len()<32 or b.len()<32{
+return false
+}
+a[8..12]==b[8..12]and a[16..20]==b[16..20]
+}
+fn bound(m:input_map.Map)->Int{
+m.binds.count(|b|b.kind!=0)
+}
+/// A mapping from the codes the kernel documents for gamepads (BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST, the shoulders, select, start, mode, the stick clicks; the d-pad as a hat or `BTN_DPAD_*`; the sticks on X, Y and RX, RY or Z, RZ; the triggers on Z and RZ or the keys BTN_TL2 and BTN_TR2), or `none` when the node has no south key or no X and Y.
+pub fn generic(caps:input_map.Caps,lay:input_map.Layout)->Opt[input_map.Map]{
+if not caps.has_key(304)or not caps.has_abs(0)or not caps.has_abs(1){
+return none
+}
+var m=input_map.map(caps.guid(),caps.name)
+m.platform="Linux"
+let faces=[(0,304),(1,305),(2,307),(3,308),(4,310),(5,311),(6,314),(7,315),(8,316),(9,317),(10,318)]
+for f in faces{
+if caps.has_key(f.1){
+m.set(f.0,input_map.key(f.1))
+}
+}
+if caps.has_abs(16)and caps.has_abs(17){
+let h=lay.hats.index_of(16).unwrap_or(0)
+m.set(11,input_map.hat(h,1))
+m.set(12,input_map.hat(h,4))
+m.set(13,input_map.hat(h,8))
+m.set(14,input_map.hat(h,2))
+}else if caps.has_key(544)and caps.has_key(545)and caps.has_key(546)and caps.has_key(547){
+for i in 0..4{
+m.set(11+i,input_map.key(544+i))
+}
+}
+m.set(15,input_map.abs(0))
+m.set(16,input_map.abs(1))
+let z=caps.has_abs(2)and caps.has_abs(5)
+if caps.has_abs(3)and caps.has_abs(4){
+m.set(17,input_map.abs(3))
+m.set(18,input_map.abs(4))
+if z{
+m.set(19,input_map.abs(2))
+m.set(20,input_map.abs(5))
+}
+}else if z{
+m.set(17,input_map.abs(2))
+m.set(18,input_map.abs(5))
+}
+if m.binds[19].kind==0 and caps.has_key(312)and caps.has_key(313){
+m.set(19,input_map.key(312))
+m.set(20,input_map.key(313))
+}
+let r=m.resolve(lay)
+some(r.0)
+}

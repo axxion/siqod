@@ -1,0 +1,1279 @@
+// DEFLATE (RFC 1951) and its gzip (RFC 1952) and zlib (RFC 1950) containers. `deflate` finds
+// repeats with hash chains and lazy matching (like zlib's level 6) and writes each block stored,
+// with the fixed codes or with its own Huffman codes, whichever is shortest.
+/// Why compressed data could not be read.
+@derive(Eq,Show)
+pub enum Err{
+/// The data is not what it should be: what was wrong.
+Bad(Str)
+/// The data ends before the stream does.
+Truncated
+/// The CRC-32, Adler-32 or length stored after the data does not match it: which one.
+Checksum(Str)
+/// The data would give more bytes than the limit of `inflate_max`, `gunzip_max`, `unzlib_max` or `unzlib_buf_max`.
+TooBig
+}
+impl compress.Err{
+/// The error as one line of text (the `Show` text where no sentence says more): `e.text()`, or `"{e}"`.
+pub fn text(self)->Str{
+"{self}"
+}
+}
+/// `data` compressed as a raw DEFLATE stream.
+pub fn deflate(data:Bytes)->Bytes{
+var w=compress.Writer{out:List.with_capacity(data.len()/2+64),bits:0,count:0}
+compress.deflate_into(mut w,data)
+w.flush()
+Bytes.of(w.out)
+}
+/// The bytes of the raw DEFLATE stream `data`. For data you trust: a few bytes can ask for gigabytes (a stream of zeros is a
+/// thousandth of its size), so data from outside goes to `inflate_max`.
+pub fn inflate(data:Bytes)->Res[Bytes,compress.Err]{
+let(out,len,_end)=compress.inflate_at(data,0,0,-1)?
+ok(compress.bytes_of(out,len))
+}
+/// `inflate` that ends with `Err(TooBig)` as soon as the stream would give more than `max` bytes (`max` 0 or more): at the symbol,
+/// whatever the block, so a stream that asks for a gigabyte costs `max` bytes and not more than about a sixteenth of that besides
+/// while the buffer grows (it grows by sixteen times and ends at `max` plus 64 bytes).
+pub fn inflate_max(data:Bytes,max:Int)->Res[Bytes,compress.Err]{
+let(out,len,_end)=compress.inflate_at(data,0,0,compress.limit(max))?
+ok(compress.bytes_of(out,len))
+}
+// The limit `max` as the readers take it (a negative one is the same as 0: nothing may be written).
+fn limit(max:Int)->Int{
+if max<0{0}else{max}
+}
+/// `data` as a gzip file (no name, no time).
+pub fn gzip(data:Bytes)->Bytes{
+var w=compress.Writer{out:[31,139,8,0,0,0,0,0,0,255],bits:0,count:0}
+compress.deflate_into(mut w,data)
+w.flush()
+compress.le32(mut w.out,hash.crc32_bytes(data))
+compress.le32(mut w.out,data.len()&4294967295)
+Bytes.of(w.out)
+}
+/// The bytes of gzip data; several members are joined, as `gunzip` does. For data you trust (see `inflate`); data from outside goes
+/// to `gunzip_max`.
+pub fn gunzip(data:Bytes)->Res[Bytes,compress.Err]{
+compress.gunzip_to(data,-1)
+}
+/// `gunzip` that ends with `Err(TooBig)` as soon as all the members together would give more than `max` bytes.
+pub fn gunzip_max(data:Bytes,max:Int)->Res[Bytes,compress.Err]{
+compress.gunzip_to(data,compress.limit(max))
+}
+// `gunzip` with the room left for the output as `max` (-1: no limit).
+fn gunzip_to(data:Bytes,max:Int)->Res[Bytes,compress.Err]{
+var parts:List[Bytes]=[]
+var total=0
+var at=0
+let n=data.len()
+loop{
+if n-at<18{
+return err(compress.Err.Truncated)
+}
+if data[at]!=31 or data[at+1]!=139{
+return err(compress.Err.Bad("not gzip data at byte {at}"))
+}
+if data[at+2]!=8{
+return err(compress.Err.Bad("compression method {data[at+2]}, not 8 (deflate)"))
+}
+let flags=data[at+3]
+var p=at+10
+if(flags&4)!=0{
+p+=2+data[p]+data[p+1]*256
+}
+for flag in[8,16]{
+if(flags&flag)!=0{
+while p<n and data[p]!=0{
+p+=1
+}
+p+=1
+}
+}
+if(flags&2)!=0{
+p+=2
+}
+if p>=n{
+return err(compress.Err.Truncated)
+}
+let(out,len,end)=compress.inflate_at(data,p,0,if max<0{-1}else{max-total})?
+if end+8>n{
+return err(compress.Err.Truncated)
+}
+let bytes=compress.bytes_of(out,len)
+if hash.crc32_bytes(bytes)!=compress.read_le32(data,end){
+return err(compress.Err.Checksum("CRC-32"))
+}
+if bytes.len()&4294967295!=compress.read_le32(data,end+4){
+return err(compress.Err.Checksum("length"))
+}
+parts.push(bytes)
+total+=bytes.len()
+at=end+8
+// Anything after the last member that is not another member is ignored, as `gzip -d` does.
+if at+1>=n or data[at]!=31 or data[at+1]!=139{
+return ok(Bytes.join_all(parts))
+}
+}
+}
+/// `data` as a zlib stream.
+pub fn zlib(data:Bytes)->Bytes{
+var w=compress.Writer{out:[120,156],bits:0,count:0}
+compress.deflate_into(mut w,data)
+w.flush()
+let a=compress.adler32(data)
+for shift in[24,16,8,0]{
+w.out.push((a>>shift)&255)
+}
+Bytes.of(w.out)
+}
+/// The bytes of a zlib stream. For data you trust (see `inflate`); data from outside goes to `unzlib_max`.
+pub fn unzlib(data:Bytes)->Res[Bytes,compress.Err]{
+let(out,len)=compress.unzlib_buf(data,0)?
+ok(compress.bytes_of(out,len))
+}
+/// `unzlib` that ends with `Err(TooBig)` as soon as the stream would give more than `max` bytes.
+pub fn unzlib_max(data:Bytes,max:Int)->Res[Bytes,compress.Err]{
+let(out,len)=compress.unzlib_buf_max(data,0,max)?
+ok(compress.bytes_of(out,len))
+}
+/// The bytes of a zlib stream as a buffer, for a caller that changes them in place (`std.png` unfilters in the buffer it gets). `size`
+/// is the length the stream is expected to have (0 when not known: the buffer grows as the stream is read); the answer is the
+/// buffer and how many of its bytes the stream wrote: the buffer may be longer, and what is past the written bytes is not defined.
+/// The Adler-32 is checked as `unzlib` does. For data you trust (see `inflate`).
+pub fn unzlib_buf(data:Bytes,size:Int)->Res[(Buf[U8],Int),compress.Err]{
+compress.unzlib_buf_to(data,size,-1)
+}
+/// `unzlib_buf` that ends with `Err(TooBig)` as soon as the stream would give more than `max` bytes; the buffer never has more than
+/// `max` plus 64 bytes (`size` past that is not taken).
+pub fn unzlib_buf_max(data:Bytes,size:Int,max:Int)->Res[(Buf[U8],Int),compress.Err]{
+compress.unzlib_buf_to(data,size,compress.limit(max))
+}
+fn unzlib_buf_to(data:Bytes,size:Int,max:Int)->Res[(Buf[U8],Int),compress.Err]{
+if data.len()<6{
+return err(compress.Err.Truncated)
+}
+let cmf=data[0]
+let flg=data[1]
+if(cmf&15)!=8 or(cmf>>4)>7{
+return err(compress.Err.Bad("not zlib data: compression method {cmf&15}, window {cmf>>4}"))
+}
+if(cmf*256+flg)%31!=0{
+return err(compress.Err.Bad("not zlib data: the header check fails"))
+}
+if(flg&32)!=0{
+return err(compress.Err.Bad("a preset dictionary is not supported"))
+}
+let(out,len,end)=compress.inflate_at(data,2,size,max)?
+if end+4>data.len(){
+return err(compress.Err.Truncated)
+}
+let stored=data[end]*16777216+data[end+1]*65536+data[end+2]*256+data[end+3]
+if compress.adler32_buf(out,len)!=stored{
+return err(compress.Err.Checksum("Adler-32"))
+}
+ok((out,len))
+}
+// The first `len` bytes of a buffer as `Bytes` (no copy when they are all of it).
+fn bytes_of(out:Buf[U8],len:Int)->Bytes{
+if len==out.len(){out.to_bytes()}else{out.slice(0,len).to_bytes()}
+}
+/// The Adler-32 checksum of `data` (zlib's), from 0 to 2^32-1.
+pub fn adler32(data:Bytes)->Int{
+var a=1
+var b=0
+var i=0
+let n=data.len()
+while i<n{
+let stop=n.min(i+65536)
+// Eight bytes at a time: `b` takes the eight running sums at once, so the sums do not wait for each other.
+while i+8<=stop{
+let d0=data[i]
+let d1=data[i+1]
+let d2=data[i+2]
+let d3=data[i+3]
+let d4=data[i+4]
+let d5=data[i+5]
+let d6=data[i+6]
+let d7=data[i+7]
+b+=8*a+8*d0+7*d1+6*d2+5*d3+4*d4+3*d5+2*d6+d7
+a+=d0+d1+d2+d3+d4+d5+d6+d7
+i+=8
+}
+while i<stop{
+a+=data[i]
+b+=a
+i+=1
+}
+a%=65521
+b%=65521
+}
+b*65536+a
+}
+// `adler32` of the first `n` bytes of a buffer.
+fn adler32_buf(data:Buf[U8],n:Int)->Int{
+var a=1
+var b=0
+var i=0
+while i<n{
+let stop=n.min(i+65536)
+while i+8<=stop{
+let d0=data[i].to[Int]()
+let d1=data[i+1].to[Int]()
+let d2=data[i+2].to[Int]()
+let d3=data[i+3].to[Int]()
+let d4=data[i+4].to[Int]()
+let d5=data[i+5].to[Int]()
+let d6=data[i+6].to[Int]()
+let d7=data[i+7].to[Int]()
+b+=8*a+8*d0+7*d1+6*d2+5*d3+4*d4+3*d5+2*d6+d7
+a+=d0+d1+d2+d3+d4+d5+d6+d7
+i+=8
+}
+while i<stop{
+a+=data[i].to[Int]()
+b+=a
+i+=1
+}
+a%=65521
+b%=65521
+}
+b*65536+a
+}
+fn le32(mut out:List[Int],v:Int){
+for shift in[0,8,16,24]{
+out.push((v>>shift)&255)
+}
+}
+fn read_le32(data:Bytes,at:Int)->Int{
+data[at]+data[at+1]*256+data[at+2]*65536+data[at+3]*16777216
+}
+// ---------------------------------------------------------------- inflate
+// Bits of the input, least significant first.
+struct Bits{
+src:Bytes
+n:Int
+pos:Int
+bits:Int
+count:Int
+/// Bits were wanted past the end.
+short:Bool
+}
+impl compress.Bits{
+fn fill(mut self){
+while self.count<=48 and self.pos<self.n{
+self.bits=self.bits|(self.src[self.pos]<<self.count)
+self.pos+=1
+self.count+=8
+}
+}
+fn take(mut self,n:Int)->Int{
+if self.count<n{
+self.fill()
+if self.count<n{
+self.short=true
+return 0
+}
+}
+let v=self.bits&((1<<n)-1)
+self.bits=self.bits>>n
+self.count-=n
+v
+}
+// The next symbol of `h`, or -1 for a code it does not have.
+fn decode(mut self,h:compress.Huff)->Int{
+if self.count<15{
+self.fill()
+}
+let e=h.fast[self.bits&1023].to[Int]()
+if e>0{
+let len=e&15
+if len>self.count{
+self.short=true
+}
+self.bits=self.bits>>len
+self.count-=len
+return e>>4
+}
+// Longer codes, a bit at a time (as zlib's `puff`).
+var code=0
+var first=0
+var index=0
+var b=self.bits
+for len in 1..16{
+code=code|(b&1)
+b=b>>1
+let c=h.counts[len]
+if code-c<first{
+if len>self.count{
+self.short=true
+}
+self.bits=self.bits>>len
+self.count-=len
+return h.symbols[index+code-first]
+}
+index+=c
+first+=c
+first=first<<1
+code=code<<1
+}
+-1
+}
+}
+// A Huffman code for decoding: `fast` maps the next 10 bits to `symbol * 16 + length` for codes of up
+// to 10 bits (0 otherwise); `counts` (per length) and `symbols` (by length, then value) decode the rest.
+struct Huff{
+fast:Buf[U16]
+counts:List[Int]
+symbols:List[Int]
+}
+// The code with these lengths (0: unused symbol); `none` when the lengths over-subscribe.
+fn huff(lens:List[Int])->Opt[compress.Huff]{
+var counts=[0]*16
+for l in lens{
+counts[l]+=1
+}
+counts[0]=0
+var left=1
+for len in 1..16{
+left=left*2-counts[len]
+if left<0{
+return none
+}
+}
+var offs=[0]*16
+for k in 1..15{
+offs[k+1]=offs[k]+counts[k]
+}
+var symbols=[0]*(offs[15]+counts[15])
+for(sym,l)in lens.enumerate(){
+if l!=0{
+symbols[offs[l]]=sym
+offs[l]+=1
+}
+}
+var fast:Buf[U16]=Buf.new(1024)
+var code=0
+var at=0
+for len in 1..11{
+if counts[len]>0{
+var r=compress.reverse(code,len)
+let step=1<<len
+for _j in 0..counts[len]{
+let e=(symbols[at]*16+len).to[U16]()
+at+=1
+var q=r
+while q<1024{
+fast[q]=e
+q+=step
+}
+// The next code is one more; reversed, that is the lowest clear bit from the top set and the bits above it cleared.
+var bit=1<<(len-1)
+while(r&bit)!=0{
+bit=bit>>1
+}
+r=(r&(bit-1))|bit
+code+=1
+}
+}
+code=code<<1
+}
+some(compress.Huff{fast:fast,counts:counts,symbols:symbols})
+}
+// The low `n` bits of `code` in reverse order.
+fn reverse(code:Int,n:Int)->Int{
+var r=0
+var c=code
+for _i in 0..n{
+r=(r<<1)|(c&1)
+c=c>>1
+}
+r
+}
+// The tables of lengths and distances, and the fixed codes.
+struct Tables{
+lbase:List[Int]
+lextra:List[Int]
+dbase:List[Int]
+dextra:List[Int]
+}
+fn tables()->compress.Tables{
+compress.Tables{lbase:[3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258],lextra:[0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0],dbase:[1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577],dextra:[0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13]}
+}
+// The lengths of the fixed literal/length code, and of the fixed distance code.
+fn fixed_lengths()->List[Int]{
+[8]*144+[9]*112+[7]*24+[8]*8
+}
+// Inflates the stream starting at byte `from`. The bytes go into a buffer of about `size` bytes (the length the stream is expected to
+// have; 0 when not known: three times the input) that grows when the stream is longer. The answer is the buffer, how many of its
+// bytes the stream wrote and the offset after the stream. Past the written bytes the buffer has room (and anything): the copies of
+// matches write 16 bytes at a time. `max` is the most the stream may write (-1: no limit), checked at every symbol: `Err(TooBig)`
+// before the byte that would pass it is written; with a limit the buffer is never more than `max` plus 64 bytes.
+fn inflate_at(data:Bytes,from:Int,size:Int,max:Int)->Res[(Buf[U8],Int,Int),compress.Err]{
+var r=compress.Bits{src:data,n:data.len(),pos:from,bits:0,count:0,short:false}
+let lim=if max<0{4611686018427387904}else{max}
+let first=if size>0{size+64}else{data.len()*3+64}
+var out:Buf[U8]=Buf.new(if max>=0 and first>max+64{max+64}else{first})
+var olen=0
+let t=compress.tables()
+// The fixed codes, built when a block first asks for them.
+var fixed:List[compress.Huff]=[]
+loop{
+let last=r.take(1)
+let kind=r.take(2)
+if kind==0{
+// Stored: from the next byte on, a length, its complement, the bytes.
+r.pos-=r.count/8
+r.bits=0
+r.count=0
+if r.pos+4>r.n{
+return err(compress.Err.Truncated)
+}
+let len=data[r.pos]+data[r.pos+1]*256
+let nlen=data[r.pos+2]+data[r.pos+3]*256
+if len+nlen!=65535{
+return err(compress.Err.Bad("a stored block's length {len} does not match its complement"))
+}
+r.pos+=4
+if r.pos+len>r.n{
+return err(compress.Err.Truncated)
+}
+if olen+len>lim{
+return err(compress.Err.TooBig)
+}
+if olen+len+64>out.len(){
+out=compress.grow(out,olen,olen+len+64,max)
+}
+let base=r.pos
+for k in 0..len{
+out[olen+k]=data[base+k].to[U8]()
+}
+olen+=len
+r.pos+=len
+}else if kind==1{
+if fixed.is_empty(){
+fixed.push(compress.huff(compress.fixed_lengths()).unwrap_or(compress.no_code()))
+fixed.push(compress.huff([5]*30).unwrap_or(compress.no_code()))
+}
+olen=compress.decode_block(mut r,mut out,olen,fixed[0],fixed[1],t,lim,max)?
+}else if kind==2{
+let(lit,dist)=compress.header(mut r)?
+olen=compress.decode_block(mut r,mut out,olen,lit,dist,t,lim,max)?
+}else{
+return err(compress.Err.Bad("block type 3"))
+}
+if r.short{
+return err(compress.Err.Truncated)
+}
+if last==1{
+return ok((out,olen,r.pos-r.count/8))
+}
+}
+}
+// A buffer of at least `need` bytes with the first `used` bytes of `out`: twice as long, or with a limit (`max` 0 or more) sixteen
+// times (the old and the new buffer are alive together: the last step is from a sixteenth of the limit at least) and at most `max`
+// plus 64 bytes.
+fn grow(out:Buf[U8],used:Int,need:Int,max:Int)->Buf[U8]{
+var size=out.len()*(if max>=0{16}else{2})
+if max>=0 and size>max+64{
+size=max+64
+}
+if size<need{
+size=need
+}
+var bigger:Buf[U8]=Buf.new(size)
+bigger.copy_from(0,out,0,used)
+bigger
+}
+fn no_code()->compress.Huff{
+compress.Huff{fast:Buf.new(1024),counts:[0]*16,symbols:[]}
+}
+// The codes of a dynamic block.
+fn header(mut r:compress.Bits)->Res[(compress.Huff,compress.Huff),compress.Err]{
+let hlit=r.take(5)+257
+let hdist=r.take(5)+1
+let hclen=r.take(4)+4
+if hlit>286 or hdist>30{
+return err(compress.Err.Bad("{hlit} length codes and {hdist} distance codes"))
+}
+let order=[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15]
+var cl=[0]*19
+for k in 0..hclen{
+cl[order[k]]=r.take(3)
+}
+let ch=match compress.huff(cl){
+some(h)=>h
+none=>return err(compress.Err.Bad("the code length code over-subscribes"))
+}
+var lens:List[Int]=List.with_capacity(hlit+hdist)
+while lens.len()<hlit+hdist{
+let sym=r.decode(ch)
+if sym<0 or r.short{
+return err(if r.short{compress.Err.Truncated}else{compress.Err.Bad("a code length code that does not exist")})
+}
+if sym<16{
+lens.push(sym)
+}else{
+let(value,times)=if sym==16{
+if lens.is_empty(){
+return err(compress.Err.Bad("a repeated code length with none before"))
+}
+(lens[lens.len()-1],3+r.take(2))
+}else if sym==17{(0,3+r.take(3))}else{(0,11+r.take(7))}
+if lens.len()+times>hlit+hdist{
+return err(compress.Err.Bad("code lengths past the end of the table"))
+}
+for _k in 0..times{
+lens.push(value)
+}
+}
+}
+if lens[256]==0{
+return err(compress.Err.Bad("no code for the end of the block"))
+}
+let lit=match compress.huff(lens[0..hlit]){
+some(h)=>h
+none=>return err(compress.Err.Bad("the literal/length code over-subscribes"))
+}
+let dist=match compress.huff(lens[hlit..hlit+hdist]){
+some(h)=>h
+none=>return err(compress.Err.Bad("the distance code over-subscribes"))
+}
+ok((lit,dist))
+}
+// The symbol of a code `h` of more than ten bits at the low bits of `bits`, as `symbol * 16 + length` (as `fast` has it), or -1 for a
+// code it does not have (as zlib's `puff`: a bit at a time).
+fn slow_code(bits:Int,h:compress.Huff)->Int{
+var code=0
+var first=0
+var index=0
+var b=bits
+for len in 1..16{
+code=code|(b&1)
+b=b>>1
+let c=h.counts[len]
+if code-c<first{
+return h.symbols[index+code-first]*16+len
+}
+index+=c
+first+=c
+first=first<<1
+code=code<<1
+}
+-1
+}
+// The symbols of a block up to its end, written into `out` from `at` on: the offset after the last byte. The bits are kept in locals
+// here (the reader of the headers is a struct), and a match is copied 16 bytes at a time: from 16 or more bytes back as they are, from
+// fewer by the pattern they make (every multiple of the distance is the same distance), a run of one byte by a vector of it.
+fn decode_block(mut r:compress.Bits,mut out:Buf[U8],at:Int,lit:compress.Huff,dist:compress.Huff,t:compress.Tables,lim:Int,max:Int)->Res[Int,compress.Err]{
+let src=r.src
+let n=r.n
+var pos=r.pos
+var bits=r.bits
+var count=r.count
+var olen=at
+var cap=out.len()
+// Where a literal has to stop and look: the end of the buffer, or the limit of the output when that comes first.
+var lcap=if cap<lim{cap}else{lim}
+let lf=lit.fast
+let df=dist.fast
+let lbase=t.lbase
+let lextra=t.lextra
+let dbase=t.dbase
+let dextra=t.dextra
+loop{
+if count<32{
+if pos+4<=n{
+bits=bits|((src[pos]|(src[pos+1]<<8)|(src[pos+2]<<16)|(src[pos+3]<<24))<<count)
+pos+=4
+count+=32
+}else{
+while count<=48 and pos<n{
+bits=bits|(src[pos]<<count)
+pos+=1
+count+=8
+}
+}
+}
+var e=lf[bits&1023].to[Int]()
+if e==0{
+e=compress.slow_code(bits,lit)
+if e<0{
+return err(compress.Err.Bad("a literal/length code that does not exist"))
+}
+}
+let len=e&15
+if len>count{
+return err(compress.Err.Truncated)
+}
+bits=bits>>len
+count-=len
+let sym=e>>4
+if sym<256{
+if olen>=lcap{
+if olen>=lim{
+return err(compress.Err.TooBig)
+}
+out=compress.grow(out,olen,olen+1,max)
+cap=out.len()
+lcap=if cap<lim{cap}else{lim}
+}
+out[olen]=sym.to[U8]()
+olen+=1
+// The literals that follow, while the bits in hand hold their codes (a short code is most of the symbols of an image).
+while count>=15 and olen<lcap{
+let f=lf[bits&1023].to[Int]()
+if f==0 or f>=4096{
+break
+}
+bits=bits>>(f&15)
+count-=f&15
+out[olen]=(f>>4).to[U8]()
+olen+=1
+}
+}else if sym==256{
+r.pos=pos
+r.bits=bits
+r.count=count
+return ok(olen)
+}else{
+if sym>285{
+return err(compress.Err.Bad("length code {sym}"))
+}
+var mlen=lbase[sym-257]
+let lx=lextra[sym-257]
+if lx>0{
+if lx>count{
+return err(compress.Err.Truncated)
+}
+mlen+=bits&((1<<lx)-1)
+bits=bits>>lx
+count-=lx
+}
+if count<32{
+if pos+4<=n{
+bits=bits|((src[pos]|(src[pos+1]<<8)|(src[pos+2]<<16)|(src[pos+3]<<24))<<count)
+pos+=4
+count+=32
+}else{
+while count<=48 and pos<n{
+bits=bits|(src[pos]<<count)
+pos+=1
+count+=8
+}
+}
+}
+var de=df[bits&1023].to[Int]()
+if de==0{
+de=compress.slow_code(bits,dist)
+if de<0{
+return err(compress.Err.Bad("a distance code that does not exist"))
+}
+}
+let dl=de&15
+if dl>count{
+return err(compress.Err.Truncated)
+}
+bits=bits>>dl
+count-=dl
+let dsym=de>>4
+if dsym>29{
+return err(compress.Err.Bad("a distance code that does not exist"))
+}
+var d=dbase[dsym]
+let dx=dextra[dsym]
+if dx>0{
+if dx>count{
+return err(compress.Err.Truncated)
+}
+d+=bits&((1<<dx)-1)
+bits=bits>>dx
+count-=dx
+}
+if d>olen{
+return err(compress.Err.Bad("a distance of {d} bytes back, {olen} written"))
+}
+if olen+mlen>lim{
+return err(compress.Err.TooBig)
+}
+if olen+mlen+16>cap{
+out=compress.grow(out,olen,olen+mlen+16,max)
+cap=out.len()
+lcap=if cap<lim{cap}else{lim}
+}
+let start=olen-d
+var k=0
+if Int.simd_ok(){
+if d==1{
+let v=U8x16.splat(out[start])
+while k<mlen{
+out.store16(olen+k,v)
+k+=16
+}
+}else if d>=16 or d>=mlen{
+// What a window of 16 bytes holds past the written bytes is not wanted: the match is no longer than the distance, or the window is written.
+while k<mlen{
+out.store16(olen+k,U8x16.load_buf(out,start+k))
+k+=16
+}
+}else{
+// A short distance and a longer match: a pattern of `d` bytes repeated. Each step copies the written pattern (`gap`, a multiple of
+// `d`, at most the bytes before the end that repeat it), so the steps double.
+var gap=d
+while k<mlen{
+out.store16(olen+k,U8x16.load_buf(out,olen+k-gap))
+k+=if gap<16{gap}else{16}
+if gap<16 and gap*2<=d+k{
+gap=gap*2
+}
+}
+}
+}else{
+// A byte at a time (`wasm` has no vectors): a match may overlap its own output, so each byte is read after the one before was written.
+while k<mlen{
+out[olen+k]=out[start+k]
+k+=1
+}
+}
+olen+=mlen
+}
+}
+}
+// ---------------------------------------------------------------- deflate
+// Bits of the output, least significant first.
+struct Writer{
+out:List[Int]
+bits:Int
+count:Int
+}
+impl compress.Writer{
+fn put(mut self,value:Int,n:Int){
+self.bits=self.bits|(value<<self.count)
+self.count+=n
+while self.count>=8{
+self.out.push(self.bits&255)
+self.bits=self.bits>>8
+self.count-=8
+}
+}
+// Up to the next whole byte.
+fn flush(mut self){
+if self.count>0{
+self.out.push(self.bits&255)
+}
+self.bits=0
+self.count=0
+}
+}
+const WINDOW=32768
+const MAX_CHAIN=128
+const NICE=128
+const LAZY=16
+const BLOCK=16384
+fn hash3(data:Bytes,i:Int)->Int{
+((data[i]<<10)^(data[i+1]<<5)^data[i+2])&32767
+}
+// The longest earlier match of the bytes at `i` longer than `shorter`, following the chain from `first`:
+// its length and distance, or (0, 0).
+fn longest(data:Bytes,i:Int,first:Int,prev:List[Int],shorter:Int)->(Int,Int){
+let most=data.len().min(i+258)-i
+var best=shorter.max(2)
+var dist=0
+var c=first
+var chain=compress.MAX_CHAIN
+while c>=0 and i-c<=compress.WINDOW and chain>0 and best<most{
+if data[c+best]==data[i+best]and data[c]==data[i]{
+var l=1
+while l<most and data[c+l]==data[i+l]{
+l+=1
+}
+if l>best{
+best=l
+dist=i-c
+if l>=compress.NICE{
+return(best,dist)
+}
+}
+}
+let next=prev[c&32767]
+if next>=c{
+return if dist==0{(0,0)}else{(best,dist)}
+}
+c=next
+chain-=1
+}
+if dist==0{(0,0)}else{(best,dist)}
+}
+// Compresses `data` into blocks, the last one final.
+fn deflate_into(mut w:compress.Writer,data:Bytes){
+let n=data.len()
+let codes=compress.lookups()
+var head=[-1]*32768
+var prev=[-1]*32768
+var tokens:List[Int]=List.with_capacity(compress.BLOCK+2)
+var block_start=0
+var done=0
+// A match found at `i - 1`, kept while the one at `i` may be longer.
+var pending=false
+var plen=0
+var pdist=0
+var i=0
+while i<n{
+var len=0
+var dist=0
+if i+2<n{
+let h=compress.hash3(data,i)
+if not pending or plen<compress.LAZY{
+(len,dist)=compress.longest(data,i,head[h],prev,if pending{plen}else{2})
+}
+prev[i&32767]=head[h]
+head[h]=i
+}
+if pending and plen>=3 and len<=plen{
+tokens.push(256+((plen-3)<<15)+pdist-1)
+let stop=i-1+plen
+for k in i+1..stop{
+if k+2<n{
+let hk=compress.hash3(data,k)
+prev[k&32767]=head[hk]
+head[hk]=k
+}
+}
+i=stop
+done=stop
+pending=false
+plen=0
+}else{
+if pending{
+tokens.push(data[i-1])
+done=i
+}
+pending=true
+plen=len
+pdist=dist
+i+=1
+}
+if tokens.len()>=compress.BLOCK{
+compress.block(mut w,data,block_start,done,tokens,false,codes)
+tokens.clear()
+block_start=done
+}
+}
+if pending{
+tokens.push(data[n-1])
+}
+compress.block(mut w,data,block_start,n,tokens,true,codes)
+}
+// Codes of lengths 3 to 258 (`lcode`, 0 to 28) and of distances (`dcode`: distance - 1 below 256,
+// then 256 + (distance - 1) >> 7), with the tables of bases and extra bits.
+struct Lookups{
+lcode:List[Int]
+dcode:List[Int]
+t:compress.Tables
+fixed:List[Int]
+}
+fn lookups()->compress.Lookups{
+let t=compress.tables()
+var lcode=[0]*259
+for c in 0..29{
+let top=if c==28{259}else{t.lbase[c+1]}
+for len in t.lbase[c]..top{
+lcode[len]=c
+}
+}
+lcode[258]=28
+var dcode=[0]*512
+for c in 0..30{
+let top=if c==29{32769}else{t.dbase[c+1]}
+for d in t.dbase[c]..top{
+if d<=256{
+dcode[d-1]=c
+}else{
+dcode[256+((d-1)>>7)]=c
+}
+}
+}
+compress.Lookups{lcode:lcode,dcode:dcode,t:t,fixed:compress.fixed_lengths()}
+}
+fn dist_code(c:compress.Lookups,d:Int)->Int{
+if d<=256{c.dcode[d-1]}else{c.dcode[256+((d-1)>>7)]}
+}
+// Writes the tokens of `data[from..to]` as one block: stored, fixed or dynamic, whichever is shortest.
+fn block(mut w:compress.Writer,data:Bytes,from:Int,to:Int,tokens:List[Int],last:Bool,c:compress.Lookups){
+var lf=[0]*286
+var df=[0]*30
+for tok in tokens{
+if tok<256{
+lf[tok]+=1
+}else{
+let x=tok-256
+lf[257+c.lcode[(x>>15)+3]]+=1
+df[compress.dist_code(c,(x&32767)+1)]+=1
+}
+}
+lf[256]=1
+let ll=compress.lengths(lf,15)
+let dl=compress.lengths(df,15)
+var hlit=286
+while ll[hlit-1]==0{
+hlit-=1
+}
+var hdist=30
+while hdist>1 and dl[hdist-1]==0{
+hdist-=1
+}
+let runs=compress.length_runs(ll[0..hlit]+dl[0..hdist])
+var cf=[0]*19
+for r in runs{
+cf[r&31]+=1
+}
+let cl=compress.lengths(cf,7)
+let order=[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15]
+var hclen=19
+while hclen>4 and cl[order[hclen-1]]==0{
+hclen-=1
+}
+// Sizes in bits.
+var extra=0
+var dynamic=0
+var fix=0
+for sym in 0..286{
+dynamic+=lf[sym]*ll[sym]
+fix+=lf[sym]*c.fixed[sym]
+}
+for sym in 265..286{
+extra+=lf[sym]*c.t.lextra[sym-257]
+}
+for d in 0..30{
+dynamic+=df[d]*dl[d]
+fix+=df[d]*5
+extra+=df[d]*c.t.dextra[d]
+}
+dynamic+=17+3*hclen
+for r in runs{
+dynamic+=cl[r&31]+[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,3,7][r&31]
+}
+let stored=(to-from)*8+((to-from)/65535+1)*40
+let final=if last{1}else{0}
+if stored<=dynamic+extra and stored<=fix+extra{
+var at=from
+loop{
+let size=(to-at).min(65535)
+let end=at+size==to
+w.put(if end{final}else{0},1)
+w.put(0,2)
+w.flush()
+w.out.push(size&255)
+w.out.push(size>>8)
+w.out.push((65535-size)&255)
+w.out.push((65535-size)>>8)
+for k in at..at+size{
+w.out.push(data[k])
+}
+at+=size
+if end{
+return
+}
+}
+}
+w.put(final,1)
+if fix<=dynamic{
+w.put(1,2)
+compress.write_symbols(mut w,tokens,c,compress.codes_of(c.fixed),c.fixed,compress.codes_of([5]*30),[5]*30)
+}else{
+w.put(2,2)
+w.put(hlit-257,5)
+w.put(hdist-1,5)
+w.put(hclen-4,4)
+for k in 0..hclen{
+w.put(cl[order[k]],3)
+}
+let cc=compress.codes_of(cl)
+for r in runs{
+let sym=r&31
+w.put(cc[sym],cl[sym])
+if sym>=16{
+w.put(r>>5,[2,3,7][sym-16])
+}
+}
+compress.write_symbols(mut w,tokens,c,compress.codes_of(ll),ll,compress.codes_of(dl),dl)
+}
+}
+// The tokens, then the end of the block, in the given codes.
+fn write_symbols(mut w:compress.Writer,tokens:List[Int],c:compress.Lookups,lcodes:List[Int],llens:List[Int],dcodes:List[Int],dlens:List[Int]){
+for tok in tokens{
+if tok<256{
+w.put(lcodes[tok],llens[tok])
+}else{
+let x=tok-256
+let len=(x>>15)+3
+let d=(x&32767)+1
+let lc=c.lcode[len]
+w.put(lcodes[257+lc],llens[257+lc])
+let le=c.t.lextra[lc]
+if le>0{
+w.put(len-c.t.lbase[lc],le)
+}
+let dc=compress.dist_code(c,d)
+w.put(dcodes[dc],dlens[dc])
+let de=c.t.dextra[dc]
+if de>0{
+w.put(d-c.t.dbase[dc],de)
+}
+}
+}
+w.put(lcodes[256],llens[256])
+}
+// The canonical codes of these lengths, bit-reversed for writing least significant bit first.
+fn codes_of(lens:List[Int])->List[Int]{
+var counts=[0]*16
+for l in lens{
+counts[l]+=1
+}
+counts[0]=0
+var next=[0]*16
+var code=0
+for len in 1..16{
+code=(code+counts[len-1])<<1
+next[len]=code
+}
+var out=[0]*lens.len()
+for(sym,l)in lens.enumerate(){
+if l>0{
+out[sym]=compress.reverse(next[l],l)
+next[l]+=1
+}
+}
+out
+}
+// Huffman code lengths for these frequencies, none longer than `limit`; at least two symbols get a
+// code, so that the code is complete.
+fn lengths(freq:List[Int],limit:Int)->List[Int]{
+var f=freq
+var used=f.count(_>0)
+var k=0
+while used<2{
+if f[k]==0{
+f[k]=1
+used+=1
+}
+k+=1
+}
+loop{
+let lens=compress.tree(f)
+if lens.max().unwrap_or(0)<=limit{
+return lens
+}
+f=f.map(|x|if x==0{0}else{(x/2).max(1)})
+}
+}
+// Huffman code lengths (two or more symbols used), by two queues over the sorted leaves.
+fn tree(f:List[Int])->List[Int]{
+let leaves=(0..f.len()).filter(f[_]>0).sort_by(|s|f[s]*1024+s)
+let m=leaves.len()
+var weight:List[Int]=List.with_capacity(2*m)
+for s in leaves{
+weight.push(f[s])
+}
+var parent=[-1]*(2*m-1)
+var leaf=0
+var inner=m
+for node in m..2*m-1{
+var sum=0
+for _side in 0..2{
+let take_leaf=leaf<m and(inner>=node or weight[leaf]<=weight[inner])
+let pick=if take_leaf{leaf}else{inner}
+if take_leaf{
+leaf+=1
+}else{
+inner+=1
+}
+parent[pick]=node
+sum+=weight[pick]
+}
+weight.push(sum)
+}
+var depth=[0]*(2*m-1)
+var j=2*m-3
+while j>=0{
+depth[j]=depth[parent[j]]+1
+j-=1
+}
+var lens=[0]*f.len()
+for(i,s)in leaves.enumerate(){
+lens[s]=depth[i]
+}
+lens
+}
+// Code lengths in the run-length code of dynamic headers: each item is a symbol (0 to 18) plus its
+// extra bits times 32.
+fn length_runs(lens:List[Int])->List[Int]{
+var out:List[Int]=[]
+let n=lens.len()
+var i=0
+while i<n{
+let l=lens[i]
+var run=1
+while i+run<n and lens[i+run]==l{
+run+=1
+}
+i+=run
+var left=run
+if l==0{
+while left>=11{
+let r=left.min(138)
+out.push(18+((r-11)<<5))
+left-=r
+}
+if left>=3{
+out.push(17+((left-3)<<5))
+left=0
+}
+}else{
+out.push(l)
+left-=1
+while left>=3{
+let r=left.min(6)
+out.push(16+((r-3)<<5))
+left-=r
+}
+}
+for _k in 0..left{
+out.push(l)
+}
+}
+out
+}
+// Tests of the private parts (`siq test std.compress`).
+test"canonical codes"{
+let cs=compress.codes_of([2,1,3,3])
+assert cs[1]==0
+assert cs[0]==1
+assert cs[2]==3
+assert cs[3]==7
+assert compress.codes_of([2,1,3,3])==[1,0,3,7]
+assert compress.reverse(6,3)==3
+}
+test"code lengths stay within the limit and make a complete code"{
+let f=(0..40).map(|k|1<<k%30)
+let lens=compress.lengths(f,15)
+assert lens.max().unwrap_or(0)<=15
+var kraft=0
+for l in lens{
+kraft+=1<<(15-l)
+}
+assert kraft==1<<15
+}
+test"runs of code lengths"{
+assert compress.length_runs([0]*20+[5]*5+[3])==[18+(9<<5),5,16+(1<<5),3]
+}
+// A DEFLATE stream of the fixed codes made by hand, for the tests of the limit: a literal 0, then `n` matches of 258 bytes at distance 1,
+// then the end of the block, as bits (a code goes most significant bit first).
+fn test_bits(n:Int)->List[Int]{
+var bits=[1,1,0]+[0,0,1,1,0,0,0,0]
+for _i in 0..n{
+bits=bits+[1,1,0,0,0,1,0,1]+[0,0,0,0,0]
+}
+bits+[0]*7
+}
+fn test_pack(bits:List[Int])->Bytes{
+var out=[0]*((bits.len()+7)/8)
+for i in 0..bits.len(){
+out[i/8]=out[i/8]|(bits[i]<<(i%8))
+}
+Bytes.of(out)
+}
+// The bytes of a stream that never ends in a block of matches that write 2,064 bytes for 13 of its own: the first two bytes, then the
+// same 13 bytes again and again (the pattern of 8 matches is 104 bits, so it repeats at a byte), `chunks` times.
+fn test_bomb(chunks:Int)->Bytes{
+var bits=[1,1,0]+[0,0,1,1,0,0,0,0]
+for _i in 0..24{
+bits=bits+[1,1,0,0,0,1,0,1]+[0,0,0,0,0]
+}
+let all=compress.test_pack(bits)
+var piece=all[2..15]
+var out=all[0..2]
+var n=chunks
+while n>0{
+if(n&1)==1{
+out=out.plus(piece)
+}
+piece=piece.plus(piece)
+n=n>>1
+}
+out
+}
+test"the limit of inflate_max is exact at every kind of block"{
+let zeros=Bytes.of([0]*1000)
+let packed=compress.deflate(zeros)
+assert compress.inflate_max(packed,1000)==ok(zeros)
+assert compress.inflate_max(packed,999)==err(compress.Err.TooBig)
+assert compress.inflate_max(packed,0)==err(compress.Err.TooBig)
+assert compress.inflate_max(packed,-5)==err(compress.Err.TooBig)
+assert compress.inflate_max(compress.deflate(Bytes.of([])),0)==ok(Bytes.of([]))
+assert compress.inflate_max(packed,1000000)==ok(zeros)
+// literals only (bytes that do not repeat) and a stored block
+var noise:List[Int]=[]
+var x=12345
+for _i in 0..3000{
+x=(x*1103515245+12345)&2147483647
+noise.push((x>>16)&255)
+}
+let rough=Bytes.of(noise)
+for d in[compress.deflate(rough),Bytes.of([1,184,11,71,244]).plus(rough[0..3000-0])]{
+let want=compress.inflate(d)
+if want.is_ok(){
+let n=want.unwrap().len()
+assert compress.inflate_max(d,n)==want
+assert compress.inflate_max(d,n-1)==err(compress.Err.TooBig)
+assert compress.inflate_max(d,1)==err(compress.Err.TooBig)
+}
+}
+// matches of 258 bytes by hand: 1 + 258 n bytes
+for n in[1,2,50]{
+let d=compress.test_pack(compress.test_bits(n))
+assert compress.inflate(d).unwrap().len()==1+258*n
+assert compress.inflate_max(d,1+258*n).unwrap().len()==1+258*n
+assert compress.inflate_max(d,258*n)==err(compress.Err.TooBig)
+assert compress.inflate_max(d,257*n)==err(compress.Err.TooBig)
+}
+}
+test"the limits of gunzip_max, unzlib_max and unzlib_buf_max"{
+let a=Bytes.of([7]*600)
+let b=Bytes.of([9]*600)
+let both=compress.gzip(a).plus(compress.gzip(b))
+assert compress.gunzip_max(both,1200)==ok(a.plus(b))
+assert compress.gunzip_max(both,1199)==err(compress.Err.TooBig)
+assert compress.gunzip_max(compress.gzip(a),599)==err(compress.Err.TooBig)
+assert compress.gunzip_max(compress.gzip(a),600)==ok(a)
+assert compress.gunzip_max(both,0)==err(compress.Err.TooBig)
+assert compress.unzlib_max(compress.zlib(a),600)==ok(a)
+assert compress.unzlib_max(compress.zlib(a),599)==err(compress.Err.TooBig)
+assert compress.unzlib_max(compress.zlib(Bytes.of([])),0)==ok(Bytes.of([]))
+// the buffer is never more than the limit and 64 bytes, whatever size is asked for
+let(buf,len)=compress.unzlib_buf_max(compress.zlib(a),1<<30,600).unwrap()
+assert len==600 and buf.len()<=664
+let(small,n2)=compress.unzlib_buf_max(compress.zlib(a),0,600).unwrap()
+assert n2==600 and small.len()<=664
+assert compress.unzlib_buf_max(compress.zlib(a),1<<30,10)==err(compress.Err.TooBig)
+// the unbounded forms are as before
+assert compress.gunzip(both)==ok(a.plus(b))
+assert compress.unzlib(compress.zlib(a))==ok(a)
+}
+test"a stream that asks for a gigabyte is refused at the limit"{
+// 520,300 chunks of 2,064 bytes: a gigabyte from 6.8 MB, a bomb that no limit stops from growing the buffer to the gigabyte
+let bomb=compress.test_bomb(520300)
+assert bomb.len()==2+13*520300
+let cap=1048576
+assert compress.inflate_max(bomb,cap)==err(compress.Err.TooBig)
+assert compress.inflate_max(bomb,cap/16)==err(compress.Err.TooBig)
+assert compress.inflate_max(bomb,0)==err(compress.Err.TooBig)
+// as a zlib stream and a gzip member of the same data (the checksums are not reached)
+assert compress.unzlib_max(Bytes.of([120,156]).plus(bomb),cap)==err(compress.Err.TooBig)
+assert compress.gunzip_max(Bytes.of([31,139,8,0,0,0,0,0,0,255]).plus(bomb),cap)==err(compress.Err.TooBig)
+// cut short and unbounded it is an error too, at the end of the input and not past a gigabyte of memory: a short one
+let few=compress.test_bomb(40)
+assert compress.inflate(few)==err(compress.Err.Truncated)
+assert compress.inflate_max(few,1<<20)==err(compress.Err.Truncated)
+assert compress.inflate_max(few,1000)==err(compress.Err.TooBig)
+}

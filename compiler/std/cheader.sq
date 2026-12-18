@@ -1,0 +1,3917 @@
+// `std.cheader`: C headers read into Siqod declarations. `cheader.bindings(text, options)` reads the declarations of a C header
+// (function prototypes, typedefs, structs, unions, enums, `#define` constants) and writes the Siqod text that declares them:
+// `extern "c"` functions, `@layout(c)` structs, type aliases and constants (`siq topic cheader`). It is pure Siqod: no C compiler, no
+// C library, the same text on every target. `siq bind FILE.h` is the command line.
+//
+//     let out = cheader.bindings(header_text, cheader.options("linux"))
+//     print(out.text)                 // the declarations
+//     print(cheader.notes_text(out))  // what was skipped or assumed, `line N: ...`
+//
+// Only what Siqod's FFI can express is written. A construct it cannot (bit-fields, `long double`, a union passed by value, a variable,
+// a macro that is not a constant, ...) is skipped and reported with its line, never written as something else. `#include` is ignored
+// (the names of `stdint.h` and `stddef.h` are known), `#if` is evaluated, `-D` style definitions come in `Options.defines`.
+/// What to read the header as: `os` (`"linux"`, `"macos"` or `"windows"`) decides the size of `long` (64 bits except on Windows) and
+/// `wchar_t` and the macros that are defined; `lib` is the `@link` name of the library (empty: the C runtime); `defines` are
+/// `-D NAME=VALUE` pairs; `name` is the header's name for the comment at the top; `includes` are the files `#include` may read (name as written, text), the rest of the `#include`s are ignored.
+pub struct Options{
+pub os:Str
+pub lib:Str
+pub defines:List[(Str,Str)]
+pub name:Str
+pub includes:List[(Str,Str)]
+}
+/// Something skipped or assumed, at a line of the header.
+pub struct Note{
+pub file:Str
+pub line:Int
+pub text:Str
+}
+/// The bindings (`text`, a Siqod module), what was left out or assumed (`notes`, by line) and counts of what was written.
+pub struct Output{
+pub text:Str
+pub notes:List[cheader.Note]
+pub functions:Int
+pub types:Int
+pub constants:Int
+pub skipped:Int
+}
+/// Options for `os` with no library, no definitions and no name.
+pub fn options(os:Str)->cheader.Options{
+cheader.Options{os:os,lib:"",defines:[],name:"",includes:[]}
+}
+/// The system the program runs on, as `Options.os` spells it.
+pub fn host_os()->Str{
+if Int.os_windows(){
+"windows"
+}else if Int.os_macos(){
+"macos"
+}else{
+"linux"
+}
+}
+/// The notes as text, one `line N: ...` each.
+pub fn notes_text(o:cheader.Output)->Str{
+var lines:List[Str]=[]
+for n in o.notes{
+lines.push("{if n.file.is_empty(){""}else{"{n.file} "}}line {n.line}: {n.text}")
+}
+lines.join("\n")
+}
+const K_IDENT:Int=0
+const K_NUM:Int=1
+const K_STR:Int=2
+const K_CHAR:Int=3
+const K_PUNCT:Int=4
+const K_PRAGMA:Int=5
+const K_OTHER:Int=6
+const MAX_DEPTH:Int=40
+const MAX_TOKENS:Int=150000
+const MAX_INT:Int=9223372036854775807
+struct Tok{
+kind:Int
+text:Str
+line:Int
+}
+fn tok(kind:Int,text:Str,line:Int)->cheader.Tok{
+cheader.Tok{kind:kind,text:text,line:line}
+}
+fn is_alpha(b:Int)->Bool{
+(b>=65 and b<=90)or(b>=97 and b<=122)
+}
+fn is_digit(b:Int)->Bool{
+b>=48 and b<=57
+}
+fn is_idstart(b:Int)->Bool{
+cheader.is_alpha(b)or b==95 or b==36
+}
+fn is_idchar(b:Int)->Bool{
+cheader.is_alpha(b)or b==95 or b==36 or cheader.is_digit(b)
+}
+fn is_space(b:Int)->Bool{
+b==32 or b==9 or b==11 or b==12 or b==13
+}
+fn is_upper(b:Int)->Bool{
+b>=65 and b<=90
+}
+fn is_lower(b:Int)->Bool{
+b>=97 and b<=122
+}
+fn is_hex(b:Int)->Bool{
+cheader.is_digit(b)or(b>=65 and b<=70)or(b>=97 and b<=102)
+}
+fn hex_value(b:Int)->Int{
+if b<=57{
+b-48
+}else if b>=97{
+b-87
+}else{
+b-55
+}
+}
+fn utf8_len(b:Int)->Int{
+if b<128{
+1
+}else if b>=192 and b<224{
+2
+}else if b>=224 and b<240{
+3
+}else if b>=240 and b<248{
+4
+}else{
+1
+}
+}
+// The end of the quoted literal that starts at `i` (after its closing quote, or the end of the text when it is not closed).
+fn scan_quoted(text:Str,i:Int)->Int{
+let n=text.byte_len()
+let q=text.byte_at(i)
+var j=i+1
+while j<n{
+let c=text.byte_at(j)
+if c==92{
+j+=2
+}else if c==q{
+return j+1
+}else{
+j+=1
+}
+}
+if j>n{
+n
+}else{
+j
+}
+}
+fn is_two(b0:Int,b1:Int)->Bool{
+let s=[[45,62],[43,43],[45,45],[60,60],[62,62],[60,61],[62,61],[61,61],[33,61],[38,38],[124,124],[35,35],[43,61],[45,61],[42,61],[47,61],[37,61],[38,61],[124,61],[94,61],[58,58]]
+for p in s{
+if p[0]==b0 and p[1]==b1{
+return true
+}
+}
+false
+}
+// The tokens of a line of C text (comments are gone already).
+fn lex(text:Str,line:Int)->List[cheader.Tok]{
+var out:List[cheader.Tok]=[]
+let n=text.byte_len()
+var i=0
+while i<n{
+let b=text.byte_at(i)
+if cheader.is_space(b){
+i+=1
+}else if cheader.is_idstart(b){
+var j=i+1
+while j<n and cheader.is_idchar(text.byte_at(j)){
+j+=1
+}
+let word=text.byte_slice(i,j)
+if j<n and(text.byte_at(j)==34 or text.byte_at(j)==39)and(word=="L"or word=="u"or word=="U"or word=="u8"){
+let e=cheader.scan_quoted(text,j)
+out.push(cheader.tok(if text.byte_at(j)==34{cheader.K_STR}else{cheader.K_CHAR},text.byte_slice(i,e),line))
+i=e
+}else{
+out.push(cheader.tok(cheader.K_IDENT,word,line))
+i=j
+}
+}else if cheader.is_digit(b)or(b==46 and i+1<n and cheader.is_digit(text.byte_at(i+1))){
+var j=i+1
+while j<n{
+let c=text.byte_at(j)
+if cheader.is_idchar(c)or c==46{
+j+=1
+}else if(c==43 or c==45)and(text.byte_at(j-1)==101 or text.byte_at(j-1)==69 or text.byte_at(j-1)==112 or text.byte_at(j-1)==80){
+j+=1
+}else{
+break
+}
+}
+out.push(cheader.tok(cheader.K_NUM,text.byte_slice(i,j),line))
+i=j
+}else if b==34 or b==39{
+let e=cheader.scan_quoted(text,i)
+let closed=e-i>=2 and text.byte_at(e-1)==b
+let kind=if not closed{cheader.K_OTHER}else if b==34{cheader.K_STR}else{cheader.K_CHAR}
+out.push(cheader.tok(kind,text.byte_slice(i,e),line))
+i=e
+}else if b>=128{
+var e=i+cheader.utf8_len(b)
+if e>n{
+e=n
+}
+out.push(cheader.tok(cheader.K_OTHER,text.byte_slice(i,e),line))
+i=e
+}else{
+if i+2<n and b==46 and text.byte_at(i+1)==46 and text.byte_at(i+2)==46{
+out.push(cheader.tok(cheader.K_PUNCT,"...",line))
+i+=3
+}else if i+2<n and((b==60 and text.byte_at(i+1)==60 and text.byte_at(i+2)==61)or(b==62 and text.byte_at(i+1)==62 and text.byte_at(i+2)==61)){
+out.push(cheader.tok(cheader.K_PUNCT,text.byte_slice(i,i+3),line))
+i+=3
+}else if i+1<n and cheader.is_two(b,text.byte_at(i+1)){
+out.push(cheader.tok(cheader.K_PUNCT,text.byte_slice(i,i+2),line))
+i+=2
+}else{
+out.push(cheader.tok(cheader.K_PUNCT,text.byte_slice(i,i+1),line))
+i+=1
+}
+}
+}
+out
+}
+// The logical lines of a source: backslash-newline joined, comments replaced by a space, each with the line it starts at.
+fn logical_lines(src:Str)->List[(Int,Str)]{
+var out:List[(Int,Str)]=[]
+let n=src.byte_len()
+var parts:List[Str]=[]
+var seg=0
+var i=0
+var line=1
+var start=1
+while i<n{
+let b=src.byte_at(i)
+if b==92 and i+1<n and(src.byte_at(i+1)==10 or(src.byte_at(i+1)==13 and i+2<n and src.byte_at(i+2)==10)){
+parts.push(src.byte_slice(seg,i))
+i+=if src.byte_at(i+1)==10{2}else{3}
+line+=1
+seg=i
+}else if b==47 and i+1<n and src.byte_at(i+1)==42{
+parts.push(src.byte_slice(seg,i))
+parts.push(" ")
+var j=i+2
+while j+1<n and not(src.byte_at(j)==42 and src.byte_at(j+1)==47){
+if src.byte_at(j)==10{
+line+=1
+}
+j+=1
+}
+i=if j+1<n{j+2}else{n}
+seg=i
+}else if b==47 and i+1<n and src.byte_at(i+1)==47{
+parts.push(src.byte_slice(seg,i))
+parts.push(" ")
+var j=i+2
+while j<n and src.byte_at(j)!=10{
+if src.byte_at(j)==92 and j+1<n and src.byte_at(j+1)==10{
+line+=1
+j+=2
+}else{
+j+=1
+}
+}
+i=j
+seg=i
+}else if b==34 or b==39{
+var j=i+1
+while j<n{
+let c=src.byte_at(j)
+if c==92 and j+1<n and src.byte_at(j+1)!=10 and src.byte_at(j+1)!=13{
+j+=2
+}else if c==b or c==10 or c==92{
+break
+}else{
+j+=1
+}
+}
+if j<n and src.byte_at(j)==b{
+i=j+1
+}else{
+i=if j>n{n}else if j>i+1{j}else{i+1}
+}
+}else if b==10{
+parts.push(src.byte_slice(seg,i))
+out.push((start,Str.join_all(parts)))
+parts=[]
+i+=1
+seg=i
+line+=1
+start=line
+}else{
+i+=1
+}
+}
+parts.push(src.byte_slice(seg,n))
+let last=Str.join_all(parts)
+if not last.trim().is_empty(){
+out.push((start,last))
+}
+out
+}
+// What a Siqod number type is: its width in bits, whether it is unsigned and whether it is a float.
+fn num_info(name:Str)->(Int,Bool,Bool){
+match name{
+"I8"=>(8,false,false)
+"U8"=>(8,true,false)
+"I16"=>(16,false,false)
+"U16"=>(16,true,false)
+"I32"=>(32,false,false)
+"U32"=>(32,true,false)
+"I64"=>(64,false,false)
+"U64"=>(64,true,false)
+"F32"=>(32,false,true)
+"F64"=>(64,false,true)
+"Bool"=>(8,true,false)
+_=>(0,false,false)
+}
+}
+fn is_c_word(w:Str)->Bool{
+["void","char","short","int","long","float","double","signed","unsigned","_Bool","__signed__","__signed"].contains(w)
+}
+// The Siqod type of a list of C type words (`unsigned`, `long`, `long`, `int`): `void` for the empty type, or the reason it has none.
+fn num_from_words(words:List[Str],lw:Int)->Res[Str,Str]{
+var longs=0
+var shorts=0
+var signed=0
+var unsigned=0
+var base=""
+for w in words{
+if w=="long"{
+longs+=1
+}else if w=="short"{
+shorts+=1
+}else if w=="signed"or w=="__signed__"or w=="__signed"{
+signed+=1
+}else if w=="unsigned"{
+unsigned+=1
+}else if base.is_empty(){
+base=w
+}else{
+return err("the type words `{words.join(" ")}` do not make a type")
+}
+}
+if signed>1 or unsigned>1 or(signed>0 and unsigned>0)or longs>2 or shorts>1 or(longs>0 and shorts>0){
+return err("the type words `{words.join(" ")}` do not make a type")
+}
+let uns=unsigned>0
+if base=="void"{
+if longs+shorts+signed+unsigned>0{
+return err("`void` with `{words.join(" ")}`")
+}
+return ok("void")
+}
+if base=="_Bool"{
+if longs+shorts+signed+unsigned>0{
+return err("`_Bool` with `{words.join(" ")}`")
+}
+return ok("Bool")
+}
+if base=="float"{
+if longs+shorts+signed+unsigned>0{
+return err("`{words.join(" ")}` is not a type")
+}
+return ok("F32")
+}
+if base=="double"{
+if longs>0{
+return err("`long double` has no Siqod type")
+}
+if shorts+signed+unsigned>0{
+return err("`{words.join(" ")}` is not a type")
+}
+return ok("F64")
+}
+if base=="char"{
+if longs+shorts>0{
+return err("`{words.join(" ")}` is not a type")
+}
+return ok(if uns{"U8"}else if signed>0{"I8"}else{"U8"})
+}
+if base!=""and base!="int"{
+return err("`{base}` is not a C type word")
+}
+if shorts>0{
+return ok(if uns{"U16"}else{"I16"})
+}
+if longs==2 or(longs==1 and lw==64){
+return ok(if uns{"U64"}else{"I64"})
+}
+ok(if uns{"U32"}else{"I32"})
+}
+// The types of the standard headers (`stdint.h`, `stddef.h`, `stdbool.h`, `sys/types.h`): their Siqod type, `void` for the
+// ones that are only used by pointer (`FILE`), or none.
+fn std_typedef(name:Str,os:Str)->Opt[Str]{
+let win=os=="windows"
+match name{
+"int8_t"=>some("I8")
+"uint8_t"=>some("U8")
+"int16_t"=>some("I16")
+"uint16_t"=>some("U16")
+"int32_t"=>some("I32")
+"uint32_t"=>some("U32")
+"int64_t"=>some("I64")
+"uint64_t"=>some("U64")
+"int_least8_t"=>some("I8")
+"uint_least8_t"=>some("U8")
+"int_least16_t"=>some("I16")
+"uint_least16_t"=>some("U16")
+"int_least32_t"=>some("I32")
+"uint_least32_t"=>some("U32")
+"int_least64_t"=>some("I64")
+"uint_least64_t"=>some("U64")
+"intptr_t"=>some("I64")
+"uintptr_t"=>some("U64")
+"intmax_t"=>some("I64")
+"uintmax_t"=>some("U64")
+"size_t"=>some("U64")
+"ssize_t"=>some("I64")
+"ptrdiff_t"=>some("I64")
+"time_t"=>some("I64")
+"bool"=>some("Bool")
+"char16_t"=>some("U16")
+"char32_t"=>some("U32")
+"wchar_t"=>some(if win{"U16"}else{"I32"})
+"off_t"=>if win{none}else{some("I64")}
+"FILE"=>some("void")
+_=>none
+}
+}
+// An integer literal as the C compiler types it: `int`, `unsigned`, `long`, ... by its size, its base and its suffix.
+fn int_literal(text:Str,lw:Int)->Opt[cheader.Val]{
+let s=text.lower()
+var has_u=false
+var longs=0
+var end=s.byte_len()
+while end>0{
+let c=s.byte_at(end-1)
+if c==117{
+has_u=true
+end-=1
+}else if c==108{
+longs+=1
+end-=1
+}else{
+break
+}
+}
+let body=s.byte_slice(0,end)
+if longs>2 or body.is_empty(){
+return none
+}
+var base=10
+var digits=body
+if body.starts_with("0x"){
+base=16
+digits=body.byte_slice(2,body.byte_len())
+}else if body.starts_with("0b"){
+base=2
+digits=body.byte_slice(2,body.byte_len())
+}else if body.byte_len()>1 and body.starts_with("0"){
+base=8
+digits=body.byte_slice(1,body.byte_len())
+}
+if digits.is_empty(){
+return none
+}
+var n=0
+var big=false
+if base==10{
+for k in 0..digits.byte_len(){
+let c=digits.byte_at(k)
+if not cheader.is_digit(c){
+return none
+}
+if n>(cheader.MAX_INT-(c-48))/10{
+return none
+}
+n=n*10+(c-48)
+}
+}else{
+let bits=if base==16{4}else if base==8{3}else{1}
+var hi=0
+var lo=0
+for k in 0..digits.byte_len(){
+let c=digits.byte_at(k)
+if not cheader.is_hex(c){
+return none
+}
+let d=cheader.hex_value(c)
+if d>=base{
+return none
+}
+if hi>>(32-bits)!=0{
+return none
+}
+hi=((hi<<bits)|(lo>>(32-bits)))&4294967295
+lo=((lo<<bits)&4294967295)|d
+}
+if hi>=2147483648{
+big=true
+n=(hi-4294967296)*4294967296+lo
+}else{
+n=hi*4294967296+lo
+}
+}
+let start=if longs==0{0}else if longs==1{2}else{4}
+let cands=[(32,false),(32,true),(lw,false),(lw,true),(64,false),(64,true)]
+for k in start..6{
+let c=cands[k]
+if not c.1 and has_u{
+continue
+}
+if c.1 and base==10 and not has_u{
+continue
+}
+var fits=false
+if c.1{
+fits=if c.0==64{true}else{not big and n>=0 and n<=(1<<c.0)-1}
+}else{
+fits=not big and n>=0 and n<=(if c.0==64{cheader.MAX_INT}else{(1<<(c.0-1))-1})
+}
+if fits{
+return some(cheader.norm(n,c.0,c.1))
+}
+}
+none
+}
+// The value of a character constant (`'a'`, `'\n'`, `'\x41'`, `'\0'`).
+fn char_literal(text:Str)->Opt[Int]{
+var s=text
+if s.starts_with("L")or s.starts_with("u")or s.starts_with("U"){
+s=s.byte_slice(1,s.byte_len())
+}
+if s.byte_len()<3 or s.byte_at(0)!=39 or s.byte_at(s.byte_len()-1)!=39{
+return none
+}
+let b=s.byte_slice(1,s.byte_len()-1)
+if b.is_empty()or(b.byte_at(0)==92 and b.byte_len()<2){
+return none
+}
+if b.byte_at(0)!=92{
+if b.byte_len()==1 and b.byte_at(0)<128{
+return some(b.byte_at(0))
+}
+return none
+}
+if b.byte_len()==2{
+let c=b.byte_at(1)
+return match c{
+110=>some(10)
+116=>some(9)
+114=>some(13)
+97=>some(7)
+98=>some(8)
+102=>some(12)
+118=>some(11)
+92=>some(92)
+39=>some(39)
+34=>some(34)
+63=>some(63)
+48=>some(0)
+_=>none
+}
+}
+if b.byte_at(1)==120{
+var v=0
+for k in 2..b.byte_len(){
+if not cheader.is_hex(b.byte_at(k))or v>255{
+return none
+}
+v=v*16+cheader.hex_value(b.byte_at(k))
+}
+return if b.byte_len()>2 and v<=255{some(v)}else{none}
+}
+var v=0
+for k in 1..b.byte_len(){
+let c=b.byte_at(k)
+if c<48 or c>55 or b.byte_len()>4{
+return none
+}
+v=v*8+(c-48)
+}
+if v>255{
+none
+}else{
+some(v)
+}
+}
+// A floating constant as Siqod writes it (`1.5`, `1.0e-12`), and whether it has the `f` suffix; none for hex floats, `long double`
+// and anything that is not a floating constant.
+fn float_literal(text:Str)->Opt[(Str,Bool)]{
+var s=text
+var single=false
+if s.ends_with("f")or s.ends_with("F"){
+single=true
+s=s.byte_slice(0,s.byte_len()-1)
+}
+if s.is_empty()or s.starts_with("0x")or s.starts_with("0X")or s.ends_with("l")or s.ends_with("L"){
+return none
+}
+var ip=""
+var fp=""
+var ex=""
+var seen_dot=false
+var seen_e=false
+var i=0
+let n=s.byte_len()
+while i<n{
+let c=s.byte_at(i)
+if cheader.is_digit(c){
+if seen_e{
+ex="{ex}{s.byte_slice(i, i + 1)}"
+}else if seen_dot{
+fp="{fp}{s.byte_slice(i, i + 1)}"
+}else{
+ip="{ip}{s.byte_slice(i, i + 1)}"
+}
+}else if c==46 and not seen_dot and not seen_e{
+seen_dot=true
+}else if(c==101 or c==69)and not seen_e and(ip!=""or fp!=""){
+seen_e=true
+if i+1<n and(s.byte_at(i+1)==43 or s.byte_at(i+1)==45){
+if s.byte_at(i+1)==45{
+ex="-"
+}
+i+=1
+}
+}else{
+return none
+}
+i+=1
+}
+if not seen_dot and not seen_e{
+return none
+}
+if seen_e and ex.replace("-","").is_empty(){
+return none
+}
+if ip.is_empty(){
+ip="0"
+}
+if fp.is_empty(){
+fp="0"
+}
+some(("{ip}.{fp}{if seen_e{"e{ex}"}else{""}}",single))
+}
+// A C integer with its type: `w` is the width in bits and `u` whether it is unsigned; `n` is the value (the bits, for an unsigned
+// number of 64 bits above `2^63`).
+struct Val{
+n:Int
+w:Int
+u:Bool
+}
+fn norm(n:Int,w:Int,u:Bool)->cheader.Val{
+if w>=64{
+return cheader.Val{n:n,w:64,u:u}
+}
+let m=n&((1<<w)-1)
+if u or m<(1<<(w-1)){
+cheader.Val{n:m,w:w,u:u}
+}else{
+cheader.Val{n:m-(1<<w),w:w,u:u}
+}
+}
+fn int_val(n:Int)->cheader.Val{
+cheader.Val{n:n,w:32,u:false}
+}
+fn promote(v:cheader.Val)->cheader.Val{
+if v.w<32{
+cheader.Val{n:v.n,w:32,u:false}
+}else{
+v
+}
+}
+fn is_big(v:cheader.Val)->Bool{
+v.w==64 and v.u and v.n<0
+}
+fn add_chk(a:Int,b:Int)->Opt[Int]{
+if b>0 and a>cheader.MAX_INT-b{
+none
+}else if b<0 and a<(-cheader.MAX_INT-1)-b{
+none
+}else{
+some(a+b)
+}
+}
+fn mul_chk(a:Int,b:Int)->Opt[Int]{
+if a==0 or b==0{
+return some(0)
+}
+if a<-cheader.MAX_INT or b<-cheader.MAX_INT{
+return none
+}
+if(if a<0{-a}else{a})>cheader.MAX_INT/(if b<0{-b}else{b}){
+return none
+}
+some(a*b)
+}
+// The Siqod type of a value that is written as a constant.
+fn val_type(v:cheader.Val)->Str{
+if v.w==64{
+if v.u{"U64"}else{"I64"}
+}else if v.w==32{
+if v.u{"U32"}else{"I32"}
+}else if v.w==16{
+if v.u{"U16"}else{"I16"}
+}else{
+if v.u{"U8"}else{"I8"}
+}
+}
+// The text of a value in its type.
+fn val_text(v:cheader.Val)->Str{
+if cheader.is_big(v){
+"0x{((v.n>>32)&4294967295).hex()}{(v.n&4294967295).hex().zfill(8)}"
+}else{
+"{v.n}"
+}
+}
+// An evaluator of constant expressions over tokens: C's integer arithmetic with the widths and signs of C, in `Val`s. A value it
+// cannot work out sets `fail` (and carries on with 0, so that a branch that is not taken, `0 && x`, does not matter); a text that
+// is not an expression sets `bad`.
+struct Ev{
+toks:List[cheader.Tok]
+pos:Int
+bad:Str
+fail:Str
+unresolved:Bool
+depth:Int
+zero_ids:Bool
+lw:Int
+os:Str
+names:Map[Str,cheader.Val]
+fresh:Str
+soft:Str
+}
+fn ev_new(toks:List[cheader.Tok],lw:Int,os:Str,zero_ids:Bool,names:Map[Str,cheader.Val])->cheader.Ev{
+cheader.Ev{toks:toks,pos:0,bad:"",fail:"",unresolved:false,depth:0,zero_ids:zero_ids,lw:lw,os:os,names:names,fresh:"",soft:""}
+}
+fn prec_of(op:Str)->Int{
+match op{
+"||"=>1
+"&&"=>2
+"|"=>3
+"^"=>4
+"&"=>5
+"=="=>6
+"!="=>6
+"<"=>7
+">"=>7
+"<="=>7
+">="=>7
+"<<"=>8
+">>"=>8
+"+"=>9
+"-"=>9
+"*"=>10
+"/"=>10
+"%"=>10
+_=>0
+}
+}
+impl cheader.Ev{
+fn cur(self)->cheader.Tok{
+if self.pos<self.toks.len(){
+self.toks[self.pos]
+}else{
+cheader.tok(-1,"",0)
+}
+}
+fn at_punct(self,s:Str)->Bool{
+let t=self.cur()
+t.kind==cheader.K_PUNCT and t.text==s
+}
+fn eat(mut self,s:Str)->Bool{
+if self.at_punct(s){
+self.pos+=1
+true
+}else{
+false
+}
+}
+fn flag(mut self,why:Str){
+if self.fail.is_empty(){
+self.fail=why
+}
+}
+fn syntax(mut self,why:Str){
+if self.bad.is_empty(){
+self.bad=why
+}
+}
+// Past a parenthesis group that starts at the current token.
+fn skip_group(mut self){
+var level=0
+while self.pos<self.toks.len(){
+let t=self.toks[self.pos]
+self.pos+=1
+if t.kind==cheader.K_PUNCT and t.text=="("{
+level+=1
+}else if t.kind==cheader.K_PUNCT and t.text==")"{
+level-=1
+if level<=0{
+return
+}
+}
+}
+self.syntax("a parenthesis is not closed")
+}
+fn arith(mut self,op:Str,a:cheader.Val,b:cheader.Val)->cheader.Val{
+if op=="<<"or op==">>"{
+return self.shift(op,a,b)
+}
+let pa=cheader.promote(a)
+let pb=cheader.promote(b)
+var w=pa.w
+var u=pa.u or pb.u
+if pa.w>pb.w{
+u=pa.u
+}else if pb.w>pa.w{
+w=pb.w
+u=pb.u
+}
+let x=cheader.norm(pa.n,w,u).n
+let y=cheader.norm(pb.n,w,u).n
+let big=w==64 and u and(x<0 or y<0)
+if op=="&"{
+return cheader.norm(x&y,w,u)
+}else if op=="|"{
+return cheader.norm(x|y,w,u)
+}else if op=="^"{
+return cheader.norm(x^y,w,u)
+}else if op=="=="{
+return cheader.int_val(if x==y{1}else{0})
+}else if op=="!="{
+return cheader.int_val(if x!=y{1}else{0})
+}
+if big{
+self.flag("arithmetic on a 64-bit unsigned number above 2^63")
+return cheader.int_val(0)
+}
+if op=="<"{
+return cheader.int_val(if x<y{1}else{0})
+}else if op==">"{
+return cheader.int_val(if x>y{1}else{0})
+}else if op=="<="{
+return cheader.int_val(if x<=y{1}else{0})
+}else if op==">="{
+return cheader.int_val(if x>=y{1}else{0})
+}
+var r:Opt[Int]=none
+if op=="+"{
+r=cheader.add_chk(x,y)
+}else if op=="-"{
+if y<-cheader.MAX_INT{
+r=none
+}else{
+r=cheader.add_chk(x,-y)
+}
+}else if op=="*"{
+r=cheader.mul_chk(x,y)
+}else if op=="/"or op=="%"{
+if y==0{
+self.flag("division by zero")
+return cheader.int_val(0)
+}
+if x<-cheader.MAX_INT and y==-1{
+r=none
+}else if op=="/"{
+r=some(x/y)
+}else{
+r=some(x%y)
+}
+}
+match r{
+some(v)=>{
+if w==32 and not u and(v<-2147483648 or v>2147483647){
+self.flag("an overflow of a 32-bit int")
+return cheader.int_val(0)
+}
+cheader.norm(v,w,u)
+}
+none=>{
+self.flag("the value does not fit in 64 bits")
+cheader.int_val(0)
+}
+}
+}
+fn shift(mut self,op:Str,a:cheader.Val,b:cheader.Val)->cheader.Val{
+let l=cheader.promote(a)
+let y=b.n
+if y<0 or y>=l.w or cheader.is_big(b){
+self.flag("a shift by {y} of a {l.w}-bit number")
+return cheader.int_val(0)
+}
+let x=l.n
+if op=="<<"{
+if l.w==32{
+return cheader.norm((x&((1<<(32-y))-1))<<y,32,l.u)
+}
+if x==0{
+return cheader.Val{n:0,w:64,u:l.u}
+}
+if y==0{
+return l
+}
+if l.u and x>0{
+let kept=x&(cheader.MAX_INT>>(y-1))
+let low=kept&((1<<(63-y))-1)
+let top=(kept>>(63-y))&1
+return cheader.Val{n:(low<<y)+(if top==1{-cheader.MAX_INT-1}else{0}),w:64,u:true}
+}
+if x<0 or x>(cheader.MAX_INT>>y){
+self.flag("a left shift that does not fit in 64 bits")
+return cheader.int_val(0)
+}
+return cheader.norm(x<<y,64,l.u)
+}
+if cheader.is_big(l){
+if y==0{
+return l
+}
+return cheader.norm((x>>y)&(cheader.MAX_INT>>(y-1)),64,true)
+}
+cheader.norm(x>>y,l.w,l.u)
+}
+// A type in parentheses at the current token (after the `(`) that is a number type: its width, its signedness and the position of
+// the closing parenthesis.
+fn cast_type(mut self)->Opt[(Int,Bool,Int)]{
+var words:List[Str]=[]
+var k=self.pos
+while k<self.toks.len()and self.toks[k].kind==cheader.K_IDENT{
+words.push(self.toks[k].text)
+k+=1
+}
+if words.is_empty()or k>=self.toks.len()or not(self.toks[k].kind==cheader.K_PUNCT and self.toks[k].text==")"){
+return none
+}
+if words==["char"]{
+self.flag("a cast to plain `char`, whose sign is the platform's")
+}
+var name=""
+if words.len()==1 and cheader.std_typedef(words[0],self.os).is_some(){
+name=cheader.std_typedef(words[0],self.os).unwrap_or("")
+}else{
+for w in words{
+if not cheader.is_c_word(w){
+return none
+}
+}
+match cheader.num_from_words(words,self.lw){
+ok(x)=>name=x
+err(_)=>return none
+}
+}
+let info=cheader.num_info(name)
+if name=="void"or info.0==0 or info.2{
+return none
+}
+some((info.0,info.1,k))
+}
+fn primary(mut self)->cheader.Val{
+self.fresh=""
+let t=self.cur()
+if t.kind==cheader.K_NUM{
+self.pos+=1
+match cheader.int_literal(t.text,self.lw){
+some(v)=>return v
+none=>{
+self.flag("`{t.text}` is not an integer constant")
+return cheader.int_val(0)
+}
+}
+}
+if t.kind==cheader.K_CHAR{
+self.pos+=1
+match cheader.char_literal(t.text){
+some(v)=>return cheader.int_val(v)
+none=>{
+self.flag("the character constant {t.text} is not a single character")
+return cheader.int_val(0)
+}
+}
+}
+if t.kind==cheader.K_IDENT{
+self.pos+=1
+match self.names.get(t.text){
+some(v)=>return v
+none=>{}
+}
+if self.at_punct("("){
+self.skip_group()
+self.flag("`{t.text}(...)` is not something I can evaluate")
+return cheader.int_val(0)
+}
+if self.zero_ids{
+self.fresh=t.text
+return cheader.int_val(0)
+}
+self.unresolved=true
+self.flag("`{t.text}` is not a constant I know")
+return cheader.int_val(0)
+}
+self.syntax(if t.kind==-1{"the expression ends too soon"}else{"unexpected `{t.text}` in an expression"})
+cheader.int_val(0)
+}
+fn unary(mut self)->cheader.Val{
+self.depth+=1
+if self.depth>60{
+self.syntax("the expression is nested too deep")
+self.depth-=1
+return cheader.int_val(0)
+}
+let t=self.cur()
+var r=cheader.int_val(0)
+if t.kind==cheader.K_PUNCT and(t.text=="-"or t.text=="+"or t.text=="~"or t.text=="!"){
+self.pos+=1
+let v=self.unary()
+let p=cheader.promote(v)
+if t.text=="-"{
+if cheader.is_big(p)or p.n<-cheader.MAX_INT{
+self.flag("negation of a number that does not fit")
+}else{
+r=cheader.norm(-p.n,p.w,p.u)
+}
+}else if t.text=="+"{
+r=p
+}else if t.text=="~"{
+r=cheader.norm(-1-p.n,p.w,p.u)
+}else{
+r=cheader.int_val(if p.n==0{1}else{0})
+}
+}else if t.kind==cheader.K_IDENT and t.text=="sizeof"{
+self.pos+=1
+var size=-1
+if self.eat("("){
+var words:List[Str]=[]
+var stars=0
+while self.pos<self.toks.len()and not self.at_punct(")"){
+let w=self.toks[self.pos]
+if w.kind==cheader.K_IDENT{
+words.push(w.text)
+}else if w.kind==cheader.K_PUNCT and w.text=="*"{
+stars+=1
+}else{
+words.push("?")
+}
+self.pos+=1
+}
+self.pos+=1
+if stars>0{
+size=8
+}else{
+var name=""
+if words.len()==1 and cheader.std_typedef(words[0],self.os).is_some(){
+name=cheader.std_typedef(words[0],self.os).unwrap_or("")
+}else{
+match cheader.num_from_words(words,self.lw){
+ok(x)=>name=x
+err(_)=>{}
+}
+}
+let info=cheader.num_info(name)
+if info.0>0{
+size=info.0/8
+}
+}
+}
+if size<0{
+self.flag("a `sizeof` I cannot work out")
+}
+r=cheader.Val{n:if size<0{0}else{size},w:64,u:true}
+}else if t.kind==cheader.K_PUNCT and t.text=="("{
+self.pos+=1
+match self.cast_type(){
+some(c)=>{
+self.pos=c.2+1
+let v=self.unary()
+r=cheader.norm(cheader.promote(v).n,c.0,c.1)
+if cheader.is_big(cheader.promote(v))and c.0<64{
+r=cheader.norm(v.n,c.0,c.1)
+}
+}
+none=>{
+var k=self.pos
+var stars=0
+while k<self.toks.len()and(self.toks[k].kind==cheader.K_IDENT or(self.toks[k].kind==cheader.K_PUNCT and self.toks[k].text=="*"))and self.toks[k].text!="sizeof"{
+if self.toks[k].text=="*"{
+stars+=1
+}
+k+=1
+}
+let after=if k+1<self.toks.len(){self.toks[k+1]}else{cheader.tok(-1,"",0)}
+if k>self.pos and k<self.toks.len()and self.toks[k].kind==cheader.K_PUNCT and self.toks[k].text==")"and(stars>0 or k-self.pos<=3)and(after.kind==cheader.K_NUM or after.kind==cheader.K_CHAR or(after.kind==cheader.K_PUNCT and after.text=="(")or(after.kind==cheader.K_IDENT and not self.zero_ids)){
+self.flag("a cast to a type that is not a number type")
+self.pos=k+1
+r=self.unary()
+r=cheader.int_val(0)
+}else{
+r=self.ternary()
+if not self.eat(")"){
+self.syntax("a parenthesis is not closed")
+}
+}
+}
+}
+}else{
+r=self.primary()
+}
+self.depth-=1
+r
+}
+fn binary(mut self,minp:Int)->cheader.Val{
+var lhs=self.unary()
+var lz=self.fresh
+loop{
+let t=self.cur()
+if t.kind!=cheader.K_PUNCT{
+break
+}
+let p=cheader.prec_of(t.text)
+if p==0 or p<minp or self.bad!=""{
+break
+}
+self.pos+=1
+if t.text=="&&"or t.text=="||"{
+let f0=self.fail
+let rhs=self.binary(p+1)
+let fr=self.fail
+let l=lhs.n!=0
+let decided=f0.is_empty()and((t.text=="&&"and not l)or(t.text=="||"and l))
+if decided{
+self.fail=f0
+lhs=cheader.int_val(if l{1}else{0})
+}else{
+self.fail=if f0.is_empty(){fr}else{f0}
+let both=if t.text=="&&"{l and rhs.n!=0}else{l or rhs.n!=0}
+lhs=cheader.int_val(if both{1}else{0})
+}
+lz=""
+self.fresh=""
+}else{
+let rhs=self.binary(p+1)
+let rz=self.fresh
+if self.soft.is_empty()and(not lz.is_empty()or not rz.is_empty())and["==","!=","<",">","<=",">="].contains(t.text){
+self.soft="the name `{if lz.is_empty(){rz}else{lz}}` is not defined, so it is 0 here (as C says); is it a macro of a header that is not read?"
+}
+lhs=self.arith(t.text,lhs,rhs)
+lz=""
+self.fresh=""
+}
+}
+lhs
+}
+fn ternary(mut self)->cheader.Val{
+let c=self.binary(1)
+if not self.at_punct("?"){
+return c
+}
+self.pos+=1
+let f0=self.fail
+let a=self.ternary()
+let fa=self.fail
+self.fail=f0
+if not self.eat(":"){
+self.syntax("expected `:` in `?:`")
+return c
+}
+let b=self.ternary()
+let fb=self.fail
+let pick=if c.n!=0{fa}else{fb}
+self.fail=if f0.is_empty(){pick}else{f0}
+let pa=cheader.promote(a)
+let pb=cheader.promote(b)
+var w=pa.w
+var u=pa.u or pb.u
+if pa.w>pb.w{
+u=pa.u
+}else if pb.w>pa.w{
+w=pb.w
+u=pb.u
+}
+let v=if c.n!=0{pa}else{pb}
+cheader.norm(v.n,w,u)
+}
+// The value of the whole expression, or why there is none: `bad` for text that is not an expression, `fail` for what could not be worked out.
+fn whole(mut self)->cheader.Val{
+let v=self.ternary()
+if self.bad.is_empty()and self.pos<self.toks.len(){
+self.syntax("unexpected `{self.toks[self.pos].text}` after the expression")
+}
+v
+}
+}
+struct Macro{
+name:Str
+params:List[Str]
+func:Bool
+variadic:Bool
+body:List[cheader.Tok]
+bad:Bool
+}
+struct Cond{
+parent:Bool
+taken:Bool
+active:Bool
+seen_else:Bool
+}
+struct Def{
+name:Str
+line:Int
+body:List[cheader.Tok]
+}
+// A constant to write: the C name, the line, the Siqod type and the text of the value.
+struct Cn{
+name:Str
+line:Int
+ty:Str
+val:Str
+}
+// The preprocessor: `#define` of object-like and function-like macros, `#if` with `defined` and integer expressions, `#include`
+// ignored with a note, `#pragma pack` carried as a token. Its output is the tokens of the lines that are in.
+struct Pp{
+macros:Map[Str,cheader.Macro]
+pending:List[cheader.Tok]
+out:List[cheader.Tok]
+notes:List[cheader.Note]
+conds:List[cheader.Cond]
+retry:List[cheader.Def]
+consts:List[cheader.Cn]
+budget:Int
+lw:Int
+os:Str
+pack:Int
+pack_stack:List[Int]
+warned:Bool
+includes:Map[Str,Str]
+files:List[Str]
+depth:Int
+}
+fn simple_macro(name:Str,value:Str)->cheader.Macro{
+cheader.Macro{name:name,params:[],func:false,variadic:false,body:cheader.lex(value,0),bad:false}
+}
+fn pp_new(opts:cheader.Options)->cheader.Pp{
+var macros:Map[Str,cheader.Macro]=Map.new()
+let lw=if opts.os=="windows"{32}else{64}
+let win=opts.os=="windows"
+let limits=[("CHAR_BIT","8"),("SCHAR_MIN","(-128)"),("SCHAR_MAX","127"),("UCHAR_MAX","255"),("SHRT_MIN","(-32768)"),("SHRT_MAX","32767"),("USHRT_MAX","65535"),("INT_MIN","(-2147483647-1)"),("INT_MAX","2147483647"),("UINT_MAX","4294967295U"),("LONG_MAX",if win{"2147483647L"}else{"9223372036854775807L"}),("LONG_MIN",if win{"(-2147483647L-1L)"}else{"(-9223372036854775807L-1L)"}),("ULONG_MAX",if win{"0xFFFFFFFFUL"}else{"0xFFFFFFFFFFFFFFFFUL"}),("LLONG_MAX","9223372036854775807LL"),("LLONG_MIN","(-9223372036854775807LL-1LL)"),("ULLONG_MAX","0xFFFFFFFFFFFFFFFFULL"),("INT8_MAX","127"),("INT8_MIN","(-128)"),("UINT8_MAX","255"),("INT16_MAX","32767"),("INT16_MIN","(-32768)"),("UINT16_MAX","65535"),("INT32_MAX","2147483647"),("INT32_MIN","(-2147483647-1)"),("UINT32_MAX","4294967295U"),("INT64_MAX","9223372036854775807LL"),("INT64_MIN","(-9223372036854775807LL-1LL)"),("UINT64_MAX","0xFFFFFFFFFFFFFFFFULL"),("INTPTR_MAX","9223372036854775807LL"),("INTPTR_MIN","(-9223372036854775807LL-1LL)"),("UINTPTR_MAX","0xFFFFFFFFFFFFFFFFULL"),("INTMAX_MAX","9223372036854775807LL"),("UINTMAX_MAX","0xFFFFFFFFFFFFFFFFULL"),("SIZE_MAX","0xFFFFFFFFFFFFFFFFULL"),("PTRDIFF_MAX","9223372036854775807LL"),("PTRDIFF_MIN","(-9223372036854775807LL-1LL)"),("__CHAR_BIT__","8"),("__SIZEOF_SHORT__","2"),("__SIZEOF_INT__","4"),("__SIZEOF_LONG__",if win{"4"}else{"8"}),("__SIZEOF_LONG_LONG__","8"),("__SIZEOF_POINTER__","8"),("__SIZEOF_SIZE_T__","8"),("__SIZEOF_FLOAT__","4"),("__SIZEOF_DOUBLE__","8")]
+for l in limits{
+macros.insert(l.0,cheader.simple_macro(l.0,l.1))
+}
+if not win{
+macros.insert("__WORDSIZE",cheader.simple_macro("__WORDSIZE","64"))
+}
+macros.insert("__STDC__",cheader.simple_macro("__STDC__","1"))
+macros.insert("__STDC_VERSION__",cheader.simple_macro("__STDC_VERSION__","201710L"))
+if opts.os=="windows"{
+macros.insert("_WIN32",cheader.simple_macro("_WIN32","1"))
+macros.insert("_WIN64",cheader.simple_macro("_WIN64","1"))
+}else{
+macros.insert("__LP64__",cheader.simple_macro("__LP64__","1"))
+macros.insert("_LP64",cheader.simple_macro("_LP64","1"))
+macros.insert("__unix__",cheader.simple_macro("__unix__","1"))
+if opts.os=="macos"{
+macros.insert("__APPLE__",cheader.simple_macro("__APPLE__","1"))
+macros.insert("__MACH__",cheader.simple_macro("__MACH__","1"))
+}else{
+macros.insert("__linux__",cheader.simple_macro("__linux__","1"))
+macros.insert("__linux",cheader.simple_macro("__linux","1"))
+macros.insert("__gnu_linux__",cheader.simple_macro("__gnu_linux__","1"))
+}
+}
+var inc:Map[Str,Str]=Map.new()
+for i in opts.includes{
+inc.insert(i.0,i.1)
+}
+var pp=cheader.Pp{macros:macros,pending:[],out:[],notes:[],conds:[],retry:[],consts:[],budget:cheader.MAX_TOKENS,lw:lw,os:opts.os,pack:0,pack_stack:[],warned:false,includes:inc,files:[""],depth:0}
+for d in opts.defines{
+pp.define(0,"{d.0} {d.1}")
+}
+pp.consts=[]
+pp.retry=[]
+pp.notes=[]
+pp
+}
+// The text of a C string literal as the inside of a Siqod one, or none when it holds a character Siqod cannot write that way.
+fn string_text(lit:Str)->Opt[Str]{
+let n=lit.byte_len()
+if n<2 or lit.byte_at(0)!=34 or lit.byte_at(n-1)!=34{
+return none
+}
+var out=""
+var i=1
+while i<n-1{
+let c=lit.byte_at(i)
+if c==92{
+if i+1>=n-1{
+return none
+}
+let e=lit.byte_at(i+1)
+i+=2
+if e==110{
+out="{out}\\n"
+}else if e==116{
+out="{out}\\t"
+}else if e==114{
+out="{out}\\r"
+}else if e==97{
+out="{out}\\a"
+}else if e==98{
+out="{out}\\b"
+}else if e==102{
+out="{out}\\f"
+}else if e==118{
+out="{out}\\v"
+}else if e==92{
+out="{out}\\\\"
+}else if e==34{
+out="{out}\\\""
+}else if e==39{
+out="{out}'"
+}else if e==63{
+out="{out}?"
+}else if e==120{
+var v=0
+var k=0
+while i<n-1 and cheader.is_hex(lit.byte_at(i)){
+v=v*16+cheader.hex_value(lit.byte_at(i))
+if v>255{
+return none
+}
+i+=1
+k+=1
+}
+if k==0 or v>127{
+return none
+}
+out="{out}{cheader.escape_byte(v)}"
+}else if e>=48 and e<=55{
+var v=e-48
+var k=1
+while k<3 and i<n-1 and lit.byte_at(i)>=48 and lit.byte_at(i)<=55{
+v=v*8+(lit.byte_at(i)-48)
+i+=1
+k+=1
+}
+if v>127{
+return none
+}
+out="{out}{cheader.escape_byte(v)}"
+}else{
+return none
+}
+}else{
+var e=i+cheader.utf8_len(c)
+if e>n-1{
+e=n-1
+}
+let ch=lit.byte_slice(i,e)
+if c==123{
+out="{out}\\\{"
+}else if c==125{
+out="{out}\\}"
+}else if c<32 or c==127{
+return none
+}else{
+out="{out}{ch}"
+}
+i=e
+}
+}
+some(out)
+}
+// A byte below 128 as it is written inside a Siqod string.
+fn escape_byte(v:Int)->Str{
+if v==0{
+"\\0"
+}else if v==10{
+"\\n"
+}else if v==9{
+"\\t"
+}else if v==13{
+"\\r"
+}else if v==34{
+"\\\""
+}else if v==92{
+"\\\\"
+}else if v==123{
+"\\\{"
+}else if v==125{
+"\\}"
+}else if v<32 or v==127{
+"\\x{v.hex().zfill(2)}"
+}else{
+"{Char.from_code(v)}"
+}
+}
+impl cheader.Pp{
+fn note(mut self,line:Int,text:Str){
+self.notes.push(cheader.Note{file:"",line:line,text:text})
+}
+fn active(self)->Bool{
+if self.conds.is_empty(){
+true
+}else{
+self.conds[self.conds.len()-1].active
+}
+}
+fn relined(self,toks:List[cheader.Tok],line:Int)->List[cheader.Tok]{
+var out:List[cheader.Tok]=[]
+for t in toks{
+out.push(cheader.tok(t.kind,t.text,line))
+}
+out
+}
+// The tokens with the macros in them replaced. `hide` holds the macros being expanded (a macro is not expanded inside itself).
+fn expand(mut self,toks:List[cheader.Tok],hide:List[Str],depth:Int)->List[cheader.Tok]{
+var out:List[cheader.Tok]=[]
+var i=0
+let n=toks.len()
+while i<n{
+let t=toks[i]
+if t.kind==cheader.K_IDENT and self.macros.contains(t.text)and not hide.contains(t.text){
+if depth>=cheader.MAX_DEPTH or self.budget<=0{
+if not self.warned{
+self.warned=true
+self.note(t.line,"macro expansion is too deep or too long at `{t.text}`: left as it is")
+}
+out.push(t)
+i+=1
+continue
+}
+let m=self.macros[t.text]
+if m.bad{
+self.note(t.line,"macro `{m.name}` uses # or ##: not expanded")
+out.push(t)
+i+=1
+continue
+}
+var h=hide
+h.push(t.text)
+if not m.func{
+let body=self.relined(m.body,t.line)
+self.budget-=body.len()
+for x in self.expand(body,h,depth+1){
+out.push(x)
+}
+i+=1
+}else if i+1<n and toks[i+1].kind==cheader.K_PUNCT and toks[i+1].text=="("{
+var j=i+2
+var level=0
+var args:List[List[cheader.Tok]]=[]
+var cur:List[cheader.Tok]=[]
+var closed=false
+while j<n{
+let a=toks[j]
+if a.kind==cheader.K_PUNCT and a.text=="("{
+level+=1
+cur.push(a)
+}else if a.kind==cheader.K_PUNCT and a.text==")"{
+if level==0{
+closed=true
+break
+}
+level-=1
+cur.push(a)
+}else if a.kind==cheader.K_PUNCT and a.text==","and level==0 and not(m.variadic and args.len()>=m.params.len()){
+args.push(cur)
+cur=[]
+}else{
+cur.push(a)
+}
+j+=1
+}
+if not closed{
+self.note(t.line,"the arguments of macro `{m.name}` are not closed: left as they are")
+out.push(t)
+i+=1
+continue
+}
+args.push(cur)
+if m.params.is_empty()and args.len()==1 and args[0].is_empty(){
+args=[]
+}
+if args.len()!=m.params.len()and not(m.variadic and args.len()==m.params.len()+1){
+self.note(t.line,"macro `{m.name}` takes {m.params.len()} arguments, {args.len()} given: left as it is")
+out.push(t)
+i+=1
+continue
+}
+var done:List[List[cheader.Tok]]=[]
+for a in args{
+done.push(self.expand(a,hide,depth+1))
+}
+var sub:List[cheader.Tok]=[]
+for b in m.body{
+var put=false
+if b.kind==cheader.K_IDENT{
+for k in 0..m.params.len(){
+if m.params[k]==b.text and k<done.len(){
+for x in done[k]{
+sub.push(cheader.tok(x.kind,x.text,t.line))
+}
+put=true
+break
+}
+}
+if not put and m.variadic and b.text=="__VA_ARGS__"{
+if done.len()>m.params.len(){
+for x in done[m.params.len()]{
+sub.push(cheader.tok(x.kind,x.text,t.line))
+}
+}
+put=true
+}
+}
+if not put{
+sub.push(cheader.tok(b.kind,b.text,t.line))
+}
+}
+self.budget-=sub.len()
+for x in self.expand(sub,h,depth+1){
+out.push(x)
+}
+i=j+1
+}else{
+out.push(t)
+i+=1
+}
+}else{
+out.push(t)
+i+=1
+}
+}
+out
+}
+fn flush(mut self){
+if self.pending.is_empty(){
+return
+}
+let p=self.pending
+self.pending=[]
+for t in self.expand(p,[],0){
+self.out.push(t)
+}
+}
+// The value of an `#if` expression and why it could not be worked out (then the value is true).
+fn eval_if(mut self,line:Int,arg:Str)->(Bool,Str){
+let toks=cheader.lex(arg,line)
+var t2:List[cheader.Tok]=[]
+var i=0
+let n=toks.len()
+while i<n{
+let t=toks[i]
+if t.kind==cheader.K_IDENT and t.text=="defined"{
+var nm=""
+if i+1<n and toks[i+1].kind==cheader.K_IDENT{
+nm=toks[i+1].text
+i+=2
+}else if i+3<n and toks[i+1].text=="("and toks[i+2].kind==cheader.K_IDENT and toks[i+3].text==")"{
+nm=toks[i+2].text
+i+=4
+}else{
+return(true,"`defined` is not followed by a name")
+}
+if not self.macros.contains(nm)and cheader.PROCESSORS.contains(nm){
+self.note(line,"`defined({nm})` is false here: no processor is assumed")
+}
+t2.push(cheader.tok(cheader.K_NUM,if self.macros.contains(nm){"1"}else{"0"},line))
+}else{
+t2.push(t)
+i+=1
+}
+}
+let ex=self.expand(t2,[],0)
+let names:Map[Str,cheader.Val]=Map.new()
+var ev=cheader.ev_new(ex,self.lw,self.os,true,names)
+let v=ev.whole()
+if not ev.soft.is_empty(){
+self.note(line,"`#if {arg.trim()}`: {ev.soft}")
+}
+if not ev.bad.is_empty(){
+return(true,ev.bad)
+}
+if not ev.fail.is_empty(){
+return(true,ev.fail)
+}
+(v.n!=0,"")
+}
+fn condition(mut self,line:Int,arg:Str,what:Str)->Bool{
+let r=self.eval_if(line,arg)
+if not r.1.is_empty(){
+self.note(line,"cannot work out `#{what} {arg.trim()}` ({r.1}): the first branch is kept")
+return true
+}
+r.0
+}
+// The macro a `#define` makes; the constant it is, when it is one.
+fn define(mut self,line:Int,arg:Str){
+let n=arg.byte_len()
+var j=0
+while j<n and cheader.is_idchar(arg.byte_at(j)){
+j+=1
+}
+let name=arg.byte_slice(0,j)
+if name.is_empty()or cheader.is_digit(arg.byte_at(0)){
+self.note(line,"`#define` without a name: skipped")
+return
+}
+var m=cheader.Macro{name:name,params:[],func:false,variadic:false,body:[],bad:false}
+var rest=arg.byte_slice(j,n)
+if j<n and arg.byte_at(j)==40{
+m.func=true
+var close=j
+while close<n and arg.byte_at(close)!=41{
+close+=1
+}
+if close>=n{
+self.note(line,"macro `{name}`: the parameter list is not closed: skipped")
+return
+}
+let inside=arg.byte_slice(j+1,close)
+for p in inside.split(","){
+let q=p.trim()
+if q=="..."{
+m.variadic=true
+}else if q.ends_with("..."){
+m.bad=true
+}else if not q.is_empty(){
+m.params.push(q)
+}
+}
+rest=arg.byte_slice(close+1,n)
+}
+m.body=cheader.lex(rest,line)
+for b in m.body{
+if b.kind==cheader.K_PUNCT and(b.text=="#"or b.text=="##"){
+m.bad=true
+}
+}
+self.macros.insert(name,m)
+if m.func{
+self.note(line,"the macro `{name}` takes arguments, so it is not translated (it is expanded where it is used: call what it expands to)")
+return
+}
+if m.body.is_empty()or m.bad{
+return
+}
+let d=cheader.Def{name:name,line:line,body:m.body}
+if self.constant(d,true)==1{
+self.retry.push(d)
+}
+}
+// Whether the macro `d` is a constant and, if it is, adds it to the constants. 0: done (a constant or not one), 1: it names
+// something not yet known (try again at the end).
+fn constant(mut self,d:cheader.Def,first:Bool)->Int{
+let ex=self.expand(d.body,[d.name],0)
+if ex.is_empty(){
+return 0
+}
+var all_str=true
+for t in ex{
+if t.kind!=cheader.K_STR or not t.text.starts_with("\""){
+all_str=false
+}
+}
+if all_str{
+var text=""
+for t in ex{
+match cheader.string_text(t.text){
+some(s)=>text="{text}{s}"
+none=>{
+self.note(d.line,"macro `{d.name}`: a string with a character I cannot write: skipped")
+return 0
+}
+}
+}
+self.consts.push(cheader.Cn{name:d.name,line:d.line,ty:"Str",val:"\"{text}\""})
+return 0
+}
+var neg=false
+var body=ex
+if ex.len()==2 and ex[0].kind==cheader.K_PUNCT and ex[0].text=="-"{
+neg=true
+body=[ex[1]]
+}
+if body.len()==1 and body[0].kind==cheader.K_NUM{
+match cheader.float_literal(body[0].text){
+some(f)=>{
+self.consts.push(cheader.Cn{name:d.name,line:d.line,ty:if f.1{"F32"}else{"Float"},val:"{if neg{"-"}else{""}}{f.0}"})
+return 0
+}
+none=>{}
+}
+}
+let names:Map[Str,cheader.Val]=Map.new()
+var ev=cheader.ev_new(ex,self.lw,self.os,false,names)
+let v=ev.whole()
+if ev.bad.is_empty()and ev.fail.is_empty(){
+self.consts.push(cheader.Cn{name:d.name,line:d.line,ty:cheader.val_type(v),val:cheader.val_text(v)})
+return 0
+}
+if ev.unresolved and ev.bad.is_empty(){
+return if first{1}else{0}
+}
+var numeric=false
+for t in ex{
+if t.kind==cheader.K_NUM or t.kind==cheader.K_CHAR{
+numeric=true
+}
+}
+if numeric{
+self.note(d.line,"macro `{d.name}` is not a constant I can use: {if ev.bad.is_empty(){ev.fail}else{ev.bad}}")
+}
+0
+}
+fn pragma(mut self,line:Int,arg:Str){
+let toks=cheader.lex(arg,line)
+if toks.is_empty()or toks[0].text!="pack"{
+return
+}
+let ok_open=toks.len()>=3 and toks[1].text=="("and toks[toks.len()-1].text==")"
+if not ok_open{
+self.note(line,"`#pragma {arg.trim()}`: not understood, the packing is unchanged")
+return
+}
+var words:List[Str]=[]
+for k in 2..toks.len()-1{
+if toks[k].text!=","{
+words.push(toks[k].text)
+}
+}
+if words.is_empty(){
+self.pack=0
+}else if words[0]=="push"{
+self.pack_stack.push(self.pack)
+if words.len()>=2{
+match words[words.len()-1].parse_int(){
+some(v)=>self.pack=v
+none=>self.note(line,"`#pragma {arg.trim()}`: not understood, the packing is unchanged")
+}
+}
+}else if words[0]=="pop"{
+if self.pack_stack.is_empty(){
+self.pack=0
+}else{
+self.pack=self.pack_stack.pop().unwrap_or(0)
+}
+}else{
+match words[0].parse_int(){
+some(v)=>self.pack=v
+none=>self.note(line,"`#pragma {arg.trim()}`: not understood, the packing is unchanged")
+}
+}
+self.out.push(cheader.tok(cheader.K_PRAGMA,"pack:{self.pack}",line))
+}
+fn directive(mut self,line:Int,rest:Str){
+let n=rest.byte_len()
+var i=0
+while i<n and cheader.is_space(rest.byte_at(i)){
+i+=1
+}
+var j=i
+while j<n and cheader.is_idchar(rest.byte_at(j)){
+j+=1
+}
+let name=rest.byte_slice(i,j)
+let arg=rest.byte_slice(j,n).trim()
+if name=="if"or name=="ifdef"or name=="ifndef"{
+if not self.active(){
+self.conds.push(cheader.Cond{parent:false,taken:true,active:false,seen_else:false})
+return
+}
+var val=false
+if name=="if"{
+val=self.condition(line,arg,"if")
+}else{
+var k=0
+while k<arg.byte_len()and cheader.is_idchar(arg.byte_at(k)){
+k+=1
+}
+let d=self.macros.contains(arg.byte_slice(0,k))
+val=if name=="ifdef"{d}else{not d}
+}
+self.conds.push(cheader.Cond{parent:true,taken:val,active:val,seen_else:false})
+return
+}
+if name=="elif"{
+if self.conds.is_empty(){
+self.note(line,"`#elif` without `#if`")
+return
+}
+let k=self.conds.len()-1
+var c=self.conds[k]
+if c.parent{
+if c.taken{
+c.active=false
+}else{
+let v=self.condition(line,arg,"elif")
+c.active=v
+c.taken=v
+}
+self.conds[k]=c
+}
+return
+}
+if name=="else"{
+if self.conds.is_empty(){
+self.note(line,"`#else` without `#if`")
+return
+}
+let k=self.conds.len()-1
+var c=self.conds[k]
+if c.seen_else{
+self.note(line,"a second `#else`")
+}
+if c.parent{
+c.active=not c.taken
+c.taken=true
+}
+c.seen_else=true
+self.conds[k]=c
+return
+}
+if name=="endif"{
+if self.conds.is_empty(){
+self.note(line,"`#endif` without `#if`")
+}else{
+self.conds.pop()
+}
+return
+}
+if not self.active(){
+return
+}
+if name=="define"{
+self.define(line,arg)
+}else if name=="undef"{
+var k=0
+while k<arg.byte_len()and cheader.is_idchar(arg.byte_at(k)){
+k+=1
+}
+self.macros.remove(arg.byte_slice(0,k))
+}else if name=="include"or name=="include_next"or name=="import"{
+self.include(line,arg)
+}else if name=="error"{
+self.note(line,"`#error {arg}` is in the part that was read")
+}else if name=="pragma"{
+self.pragma(line,arg)
+}else if name==""or name=="line"or name=="warning"or name=="ident"or name=="sccs"or name=="assert"or name=="unassert"{
+}else{
+self.note(line,"unknown directive `#{name}`: ignored")
+}
+}
+fn include(mut self,line:Int,arg:Str){
+var name=""
+var found=false
+if arg.starts_with("\"")or arg.starts_with("<"){
+let close=if arg.starts_with("<"){62}else{34}
+var k=1
+while k<arg.byte_len()and arg.byte_at(k)!=close{
+k+=1
+}
+if k<arg.byte_len(){
+name=arg.byte_slice(1,k)
+found=true
+}
+}
+if found and self.includes.contains(name){
+if self.depth>=24 or self.files.len()>=400{
+self.note(line,"`#include {arg}` is too deep or too many: ignored")
+return
+}
+self.files.push(name)
+let fi=self.files.len()-1
+self.depth+=1
+self.run_text(self.includes[name],fi)
+self.depth-=1
+return
+}
+self.note(line,"`#include {arg}` is ignored: what it declares is not read")
+}
+fn run_text(mut self,src:Str,fi:Int){
+let base=self.conds.len()
+var last=0
+for l in cheader.logical_lines(src){
+let ln=fi*10000000+l.0
+last=ln
+let t=l.1.trim_start()
+if t.starts_with("#"){
+self.flush()
+self.directive(ln,t.byte_slice(1,t.byte_len()))
+}else if self.active(){
+for x in cheader.lex(l.1,ln){
+self.pending.push(x)
+}
+}
+}
+self.flush()
+if self.conds.len()>base{
+self.note(last,"{self.conds.len()-base} `#if` blocks are not closed at the end of the file")
+while self.conds.len()>base{
+self.conds.pop()
+}
+}
+}
+fn run(mut self,src:Str){
+self.run_text(src,0)
+for d in self.retry{
+let _r=self.constant(d,false)
+}
+}
+}
+// A C type, by index into `Cx.types`: `Alias` is a typedef of the header (its index in `Cx.tds` and its target).
+enum CTy{
+Void
+Num(Str)
+Pointer(Int)
+Arr(Int,Int)
+Fun(Int)
+Rec(Int)
+Alias(Int,Int)
+}
+struct Prm{
+name:Str
+ty:Int
+}
+struct FnTy{
+ret:Int
+params:List[cheader.Prm]
+variadic:Bool
+kr:Bool
+}
+struct Fld{
+name:Str
+ty:Int
+bits:Bool
+line:Int
+}
+// A struct or a union of the header: `st` is -1 (not worked out), 0 (a struct to write), 1 (incomplete: an opaque type) or 2 (not
+// something Siqod can declare, `why`).
+struct CRec{
+tag:Str
+cname:Str
+parent:Int
+pfield:Str
+is_union:Bool
+fields:List[cheader.Fld]
+defined:Bool
+packed:Bool
+bad:Str
+line:Int
+pack:Int
+st:Int
+why:Str
+siq:Str
+ty:Int
+size:Int
+align:Int
+}
+struct Td{
+name:Str
+siq:Str
+ty:Int
+line:Int
+emit:Bool
+fnptr:Bool
+}
+struct Proto{
+name:Str
+ty:Int
+line:Int
+}
+struct Spec{
+ty:Int
+typedef:Bool
+is_static:Bool
+}
+enum Suf{
+Dim(Int)
+Params(List[cheader.Prm],Bool,Bool)
+}
+fn words_of(s:Str)->List[Str]{
+var out:List[Str]=[]
+var cur=""
+let n=s.byte_len()
+for i in 0..n{
+let c=s.byte_at(i)
+if c==95{
+if cur!=""{
+out.push(cur)
+cur=""
+}
+continue
+}
+if c>=128{
+continue
+}
+let boundary=cheader.is_upper(c)and cur!=""and(cheader.is_lower(s.byte_at(i-1))or(i+1<n and cheader.is_lower(s.byte_at(i+1))))
+if boundary{
+out.push(cur)
+cur=""
+}
+cur="{cur}{s.byte_slice(i, i + 1)}"
+}
+if cur!=""{
+out.push(cur)
+}
+out
+}
+fn capital(w:Str)->Str{
+let l=w.lower()
+"{l.byte_slice(0, 1).upper()}{l.byte_slice(1, l.byte_len())}"
+}
+const TYPE_NAMES:List[Str]=["Int","Float","Bool","Char","Str","Bytes","List","Map","Set","Opt","Res","Ptr","Array","Buf","Self","Json","F32","F64","I8","I16","I32","I64","U8","U16","U32","U64","Never","Unit","Any","Show","Eq","Ord","Hash","Add","Sub","Mul","Div","Neg","Clone","Default","Err","Shared","Task","Time"]
+const KEYWORDS:List[Str]=["fn","let","var","const","type","struct","enum","trait","impl","pub","use","as","if","else","match","for","in","while","loop","break","continue","return","mut","own","test","prop","bench","fuzz","requires","ensures","invariant","comptime","unsafe","extern","defer","self","Self","assert","with","dyn","and","or","not","true","false","mod","async","await","yield","move","ref","where","static","super"]
+const SCOPE_NAMES:List[Str]=["print","args","arg","min","max","abs","gcd","pow","fs","env","time","math","json","task","net","http","regex","csv","date","cli","log","url","base64","hash","compress","crypto","tls","png","template","io","proc","ffi","jpeg","sqlite","unicode","tz","toml","ws","bigint","decimal"]
+// A C name as a Siqod type name (PascalCase: `z_stream` is `ZStream`).
+fn pascal(s:Str)->Str{
+var out=""
+for w in cheader.words_of(s){
+out="{out}{cheader.capital(w)}"
+}
+if out.is_empty(){
+return""
+}
+if not cheader.is_upper(out.byte_at(0)){
+out="C{out}"
+}
+var lower=false
+for k in 0..out.byte_len(){
+if cheader.is_lower(out.byte_at(k)){
+lower=true
+}
+}
+if not lower and out.byte_len()>3{
+var at=out.byte_len()-1
+while at>0 and not cheader.is_alpha(out.byte_at(at)){
+at-=1
+}
+if at>0{
+out="{out.byte_slice(0,at)}{out.byte_slice(at,at+1).lower()}{out.byte_slice(at+1,out.byte_len())}"
+}else{
+out="Cx{out}"
+}
+}
+if cheader.TYPE_NAMES.contains(out){
+out="C{out}"
+}
+out
+}
+// A C name as a Siqod constant name (SCREAMING_CASE).
+fn screaming(s:Str)->Str{
+let w=cheader.words_of(s)
+if w.is_empty(){
+return""
+}
+var out=w.map(|x|x.upper()).join("_")
+if not cheader.is_upper(out.byte_at(0)){
+out="C_{out}"
+}
+out
+}
+// A C name as a Siqod field or parameter name (snake_case; a keyword gets a `_`).
+fn snake(s:Str)->Str{
+var out=cheader.words_of(s).map(|x|x.lower()).join("_")
+if out.is_empty(){
+return""
+}
+if not cheader.is_lower(out.byte_at(0)){
+out="x{out}"
+}
+if cheader.KEYWORDS.contains(out){
+out="{out}_"
+}
+out
+}
+// Whether a C function name can be written as it is.
+fn plain_fn_name(s:Str)->Bool{
+if s.is_empty()or not(cheader.is_alpha(s.byte_at(0))or s.byte_at(0)==95){
+return false
+}
+for k in 0..s.byte_len(){
+let c=s.byte_at(k)
+if not(cheader.is_alpha(c)or cheader.is_digit(c)or c==95){
+return false
+}
+}
+not cheader.KEYWORDS.contains(s)and not cheader.SCOPE_NAMES.contains(s)and not cheader.TYPE_NAMES.contains(s)
+}
+const QUALIFIERS:List[Str]=["const","volatile","restrict","__restrict","__restrict__","__const","__const__","__volatile","__volatile__","_Nonnull","_Nullable","_Null_unspecified","__extension__","__cdecl","_cdecl","__stdcall","_stdcall","__fastcall","_fastcall","__unaligned","_Noreturn","__w64","_Atomic","__forceinline","__inline","__inline__","inline","register","auto","__thread","_Thread_local","thread_local","noreturn","__nonnull","__nullable"]
+const HARMLESS:List[Str]=["deprecated","visibility","format","format_arg","nonnull","returns_nonnull","const","pure","noreturn","warn_unused_result","malloc","alloc_size","alloc_align","sentinel","nothrow","unused","used","always_inline","noinline","cold","hot","weak","dllimport","dllexport","cdecl","stdcall","fastcall","leaf","noclone","flatten","artificial","gnu_inline","access","unavailable","availability","may_alias","no_instrument_function","optimize","target","error","warning","externally_visible","fallthrough","nodiscard","section","selectany","restrict","allocator","noalias","no_sanitize","no_sanitize_address","returns_twice","nonstring","counted_by","symver","copy","tls_model","no_reorder","noipa","noplt","transparent_union_no","format_arg","ms_format","gnu_printf","printf","scanf","strftime"]
+const PROCESSORS:List[Str]=["__x86_64__","__x86_64","__amd64__","__amd64","_M_X64","_M_AMD64","__i386__","__i386","_M_IX86","__aarch64__","__arm64__","_M_ARM64","__arm__","_M_ARM","__riscv","__powerpc__","__ppc__","__ppc64__","__mips__","__s390x__","__wasm__","__EMSCRIPTEN__"]
+const CALL_WORDS:List[Str]=["__cdecl","_cdecl","__stdcall","_stdcall","__fastcall","_fastcall","__thiscall"]
+// What the parser has to know about the C text: the tokens and everything it has made of them.
+struct Cx{
+toks:List[cheader.Tok]
+pos:Int
+lw:Int
+os:Str
+notes:List[cheader.Note]
+types:List[cheader.CTy]
+ftys:List[cheader.FnTy]
+recs:List[cheader.CRec]
+tags:Map[Str,Int]
+typedefs:Map[Str,Int]
+tds:List[cheader.Td]
+protos:List[cheader.Proto]
+consts:List[cheader.Cn]
+names:Map[Str,cheader.Val]
+used:Map[Str,Bool]
+files:List[Str]
+nest:Int
+pack:Int
+ext:Int
+a_packed:Bool
+a_aligned:Bool
+a_bad:Str
+skipped:Int
+resync:Bool
+}
+fn cx_new(toks:List[cheader.Tok],lw:Int,os:Str,files:List[Str])->cheader.Cx{
+cheader.Cx{toks:toks,pos:0,lw:lw,os:os,notes:[],types:[],ftys:[],recs:[],tags:Map.new(),typedefs:Map.new(),tds:[],protos:[],consts:[],names:Map.new(),used:Map.new(),files:files,nest:0,pack:0,ext:0,a_packed:false,a_aligned:false,a_bad:"",skipped:0,resync:false}
+}
+impl cheader.Cx{
+fn add(mut self,t:cheader.CTy)->Int{
+self.types.push(t)
+self.types.len()-1
+}
+fn cur(self)->cheader.Tok{
+if self.pos<self.toks.len(){
+self.toks[self.pos]
+}else{
+cheader.tok(-1,"",if self.toks.is_empty(){0}else{self.toks[self.toks.len()-1].line})
+}
+}
+fn slice(self,a:Int,b:Int)->List[cheader.Tok]{
+var out:List[cheader.Tok]=[]
+for k in a..b{
+out.push(self.toks[k])
+}
+out
+}
+fn peek(self,k:Int)->cheader.Tok{
+if self.pos+k<self.toks.len(){
+self.toks[self.pos+k]
+}else{
+cheader.tok(-1,"",0)
+}
+}
+fn at_p(self,s:Str)->Bool{
+let t=self.cur()
+t.kind==cheader.K_PUNCT and t.text==s
+}
+fn at_id(self,s:Str)->Bool{
+let t=self.cur()
+t.kind==cheader.K_IDENT and t.text==s
+}
+fn at(self,line:Int)->Str{
+let fi=line/10000000
+if fi>0 and fi<self.files.len(){
+"line {line%10000000} of {self.files[fi]}"
+}else{
+"line {line%10000000}"
+}
+}
+fn note(mut self,line:Int,text:Str){
+self.notes.push(cheader.Note{file:"",line:line,text:text})
+}
+fn strip(self,t:Int)->Int{
+var x=t
+var k=0
+while k<64{
+match self.types[x]{
+Alias(_,u)=>x=u
+_=>return x
+}
+k+=1
+}
+x
+}
+// Past the group of brackets that starts at the current token, which is the opening one.
+fn skip_group(mut self)->Res[Bool,Str]{
+var level=0
+while self.pos<self.toks.len(){
+let t=self.toks[self.pos]
+self.pos+=1
+if t.kind==cheader.K_PUNCT and(t.text=="("or t.text=="["or t.text=="\{"){
+level+=1
+}else if t.kind==cheader.K_PUNCT and(t.text==")"or t.text=="]"or t.text=="}"){
+level-=1
+if level<=0{
+return ok(true)
+}
+}
+}
+err("a bracket is not closed")
+}
+fn attribute_names(mut self,close:Int,from:Int){
+var k=from
+while k<close{
+let t=self.toks[k]
+if t.kind==cheader.K_IDENT{
+var name=t.text
+if name.starts_with("__")and name.ends_with("__")and name.byte_len()>4{
+name=name.byte_slice(2,name.byte_len()-2)
+}
+if name=="packed"{
+self.a_packed=true
+}else if name=="aligned"{
+self.a_aligned=true
+}else if not cheader.HARMLESS.contains(name)and self.a_bad.is_empty(){
+self.a_bad="the attribute `{name}`"
+}
+if k+1<close and self.toks[k+1].kind==cheader.K_PUNCT and self.toks[k+1].text=="("{
+var level=0
+k+=1
+while k<close{
+if self.toks[k].text=="("{
+level+=1
+}else if self.toks[k].text==")"{
+level-=1
+if level==0{
+break
+}
+}
+k+=1
+}
+}
+}
+k+=1
+}
+}
+// Qualifiers, attributes, calling conventions and the like: skipped, with what matters recorded in `a_packed`, `a_aligned` and `a_bad`.
+fn noise(mut self)->Res[Bool,Str]{
+loop{
+let t=self.cur()
+if t.kind!=cheader.K_IDENT{
+return ok(true)
+}
+let w=t.text
+if w=="_Atomic"and self.peek(1).kind==cheader.K_PUNCT and self.peek(1).text=="("{
+return err("`_Atomic(type)` has no Siqod type")
+}else if cheader.QUALIFIERS.contains(w){
+self.pos+=1
+}else if w=="__attribute__"or w=="__attribute"{
+self.pos+=1
+let at=self.pos
+if not self.at_p("("){
+return err("`{w}` is not followed by `((`")
+}
+self.skip_group()?
+let close=self.pos-1
+self.attribute_names(close,at+1)
+}else if w=="__declspec"{
+self.pos+=1
+let at=self.pos
+if not self.at_p("("){
+return err("`__declspec` is not followed by `(`")
+}
+self.skip_group()?
+for k in at+1..self.pos-1{
+let x=self.toks[k]
+if x.kind==cheader.K_IDENT{
+if x.text=="align"{
+self.a_aligned=true
+}else if not["dllimport","dllexport","noreturn","deprecated","nothrow","noinline","restrict","selectany","allocator","noalias","naked_no"].contains(x.text)and self.a_bad.is_empty(){
+self.a_bad="`__declspec({x.text})`"
+}
+}
+}
+}else if w=="_Alignas"or w=="alignas"{
+self.pos+=1
+self.skip_group()?
+self.a_aligned=true
+}else if w=="__asm__"or w=="asm"or w=="__asm"{
+self.pos+=1
+if self.at_p("("){
+self.skip_group()?
+}
+if self.a_bad.is_empty(){
+self.a_bad="an assembler label (it names another symbol)"
+}
+}else if w=="_Pragma"or w=="__pragma"{
+self.pos+=1
+if self.at_p("("){
+self.skip_group()?
+}
+}else if w=="__vectorcall"or w=="__regcall"or w=="__clrcall"or w=="__ptr32"or w=="__sptr"or w=="__uptr"{
+self.pos+=1
+if self.a_bad.is_empty(){
+self.a_bad="`{w}`"
+}
+}else{
+return ok(true)
+}
+}
+err("unreachable")
+}
+fn type_of_words(mut self,words:List[Str])->Res[Int,Str]{
+match cheader.num_from_words(words,self.lw){
+ok(n)=>ok(if n=="void"{self.add(cheader.CTy.Void)}else{self.add(cheader.CTy.Num(n))})
+err(e)=>err(e)
+}
+}
+// Declaration specifiers: the storage class, the type words, a struct, union or enum, or a typedef name.
+fn specifiers(mut self)->Res[cheader.Spec,Str]{
+var sp=cheader.Spec{ty:-1,typedef:false,is_static:false}
+var words:List[Str]=[]
+var have=-1
+loop{
+self.noise()?
+let t=self.cur()
+if t.kind!=cheader.K_IDENT{
+break
+}
+let w=t.text
+if w=="typedef"{
+sp.typedef=true
+self.pos+=1
+}else if w=="extern"{
+self.pos+=1
+}else if w=="static"{
+sp.is_static=true
+self.pos+=1
+}else if cheader.is_c_word(w){
+if have>=0{
+return err("`{w}` after a type")
+}
+words.push(w)
+self.pos+=1
+}else if w=="struct"or w=="union"{
+if have>=0 or not words.is_empty(){
+return err("`{w}` after a type")
+}
+have=self.record(w=="union")?
+}else if w=="enum"{
+if have>=0 or not words.is_empty(){
+return err("`enum` after a type")
+}
+have=self.enum_spec()?
+}else if["_Complex","__complex__","__int128","__int128_t","__uint128_t","_Float128","_Float16","__float128","__fp16","_Decimal32","_Decimal64","_Decimal128","typeof","__typeof__","__typeof","_BitInt","__builtin_va_list","va_list","__gnuc_va_list","_Imaginary","__bf16"].contains(w)and not self.typedefs.contains(w){
+return err("`{w}` has no Siqod type")
+}else if have<0 and words.is_empty()and self.typedefs.contains(w){
+have=self.typedefs[w]
+self.pos+=1
+}else if have<0 and words.is_empty()and cheader.std_typedef(w,self.os).is_some(){
+let n=cheader.std_typedef(w,self.os).unwrap_or("I32")
+have=if n=="void"{self.add(cheader.CTy.Void)}else{self.add(cheader.CTy.Num(n))}
+self.pos+=1
+}else{
+break
+}
+}
+if have>=0{
+if not words.is_empty(){
+return err("the type words `{words.join(" ")}` after a type")
+}
+sp.ty=have
+return ok(sp)
+}
+if words.is_empty(){
+let t=self.cur()
+if t.kind==cheader.K_IDENT{
+return err("unknown type name `{t.text}` (a type from a header that is not read: define it with -D or a typedef)")
+}
+return err("a type is expected, found `{if t.kind==-1{"the end of the file"}else{t.text}}`")
+}
+sp.ty=self.type_of_words(words)?
+ok(sp)
+}
+fn new_rec(mut self,tag:Str,is_union:Bool,line:Int)->Int{
+let idx=self.recs.len()
+let id=self.add(cheader.CTy.Rec(idx))
+self.recs.push(cheader.CRec{tag:tag,cname:"",parent:-1,pfield:"",is_union:is_union,fields:[],defined:false,packed:false,bad:"",line:line,pack:0,st:-1,why:"",siq:"",ty:id,size:-1,align:-1})
+if not tag.is_empty(){
+self.tags.insert("{if is_union{"union"}else{"struct"}} {tag}",id)
+}
+idx
+}
+fn skip_until_field_end(mut self){
+var level=0
+while self.pos<self.toks.len(){
+let t=self.toks[self.pos]
+if t.kind==cheader.K_PUNCT{
+if t.text=="("or t.text=="["or t.text=="\{"{
+level+=1
+}else if t.text==")"or t.text=="]"{
+level-=1
+}else if t.text=="}"{
+if level==0{
+return
+}
+level-=1
+}else if(t.text==","or t.text==";")and level<=0{
+return
+}
+}
+self.pos+=1
+}
+}
+// `struct` or `union` with a tag, a body or both: the type.
+fn record(mut self,is_union:Bool)->Res[Int,Str]{
+self.nest+=1
+let r=self.record_go(is_union)
+self.nest-=1
+r
+}
+fn record_go(mut self,is_union:Bool)->Res[Int,Str]{
+if self.nest>40{
+return err("structs are nested too deep")
+}
+let line=self.cur().line
+let kw=if is_union{"union"}else{"struct"}
+self.pos+=1
+let saved=(self.a_packed,self.a_aligned,self.a_bad)
+self.a_packed=false
+self.a_aligned=false
+self.a_bad=""
+self.noise()?
+var tag=""
+if self.cur().kind==cheader.K_IDENT{
+tag=self.cur().text
+self.pos+=1
+}
+self.noise()?
+let pre=(self.a_packed,self.a_aligned,self.a_bad)
+var idx=-1
+let key="{kw} {tag}"
+if not tag.is_empty()and self.tags.contains(key){
+match self.types[self.tags[key]]{
+Rec(r)=>idx=r
+_=>{}
+}
+}
+if not self.at_p("\{"){
+if tag.is_empty(){
+return err("`{kw}` without a name or a body")
+}
+if idx<0{
+idx=self.new_rec(tag,is_union,line)
+}
+self.a_packed=saved.0
+self.a_aligned=saved.1
+self.a_bad=saved.2
+return ok(self.recs[idx].ty)
+}
+if idx>=0 and self.recs[idx].defined{
+return err("`{kw} {tag}` is defined twice")
+}
+if idx<0{
+idx=self.new_rec(tag,is_union,line)
+}
+self.pos+=1
+var fields:List[cheader.Fld]=[]
+var bad=""
+loop{
+if self.cur().kind==-1{
+return err("the body of a `{kw}` is not closed")
+}
+if self.at_p("}"){
+self.pos+=1
+break
+}
+if self.at_p(";"){
+self.pos+=1
+continue
+}
+if self.at_id("_Static_assert")or self.at_id("static_assert"){
+self.skip_until_field_end()
+if self.at_p(";"){
+self.pos+=1
+}
+continue
+}
+match self.member(idx){
+ok(r)=>{
+for f in r.0{
+fields.push(f)
+}
+if bad.is_empty()and not r.1.is_empty(){
+bad=r.1
+}
+}
+err(e)=>{
+if bad.is_empty(){
+bad=e
+}
+self.skip_member()
+}
+}
+}
+self.a_packed=false
+self.a_aligned=false
+self.a_bad=""
+self.noise()?
+let packed=pre.0 or self.a_packed
+let aligned=pre.1 or self.a_aligned
+let abad=if pre.2.is_empty(){self.a_bad}else{pre.2}
+if bad.is_empty(){
+if aligned{
+bad="an `aligned` attribute"
+}else if not abad.is_empty(){
+bad=abad
+}
+}
+var c=self.recs[idx]
+c.fields=fields
+c.defined=true
+c.packed=packed
+c.bad=bad
+c.pack=self.pack
+c.line=line
+self.recs[idx]=c
+self.a_packed=saved.0
+self.a_aligned=saved.1
+self.a_bad=saved.2
+ok(self.recs[idx].ty)
+}
+// Past the member that went wrong: its `;`, or up to the `}` that ends the body.
+fn skip_member(mut self){
+var level=0
+while self.pos<self.toks.len(){
+let t=self.toks[self.pos]
+if t.kind==cheader.K_PUNCT{
+if t.text=="("or t.text=="["or t.text=="\{"{
+level+=1
+}else if t.text==")"or t.text=="]"{
+level-=1
+}else if t.text=="}"{
+if level<=0{
+return
+}
+level-=1
+}else if t.text==";"and level<=0{
+self.pos+=1
+return
+}
+}
+self.pos+=1
+}
+}
+// One member declaration of a struct or union: its members (one for each declarator) and why the struct cannot be written, if the member is the reason.
+fn member(mut self,owner:Int)->Res[(List[cheader.Fld],Str),Str]{
+self.a_packed=false
+self.a_aligned=false
+self.a_bad=""
+let sp=self.specifiers()?
+var fields:List[cheader.Fld]=[]
+var bad=""
+if self.at_p(";"){
+self.pos+=1
+return ok((fields,"an anonymous struct or union member"))
+}
+loop{
+var fname=""
+var fty=sp.ty
+var bits=false
+let fline=self.cur().line
+if not self.at_p(":"){
+let d=self.declarator(sp.ty,0,false)?
+fname=d.0
+fty=d.1
+}
+self.noise()?
+if self.at_p(":"){
+bits=true
+self.pos+=1
+self.skip_until_field_end()
+}
+if self.a_packed or self.a_aligned or not self.a_bad.is_empty(){
+bad="an attribute on the member `{fname}` ({if self.a_packed{"packed"}else if self.a_aligned{"aligned"}else{self.a_bad}})"
+}
+match self.types[fty]{
+Rec(r2)=>{
+if self.recs[r2].tag.is_empty()and self.recs[r2].cname.is_empty()and self.recs[r2].parent<0 and not fname.is_empty(){
+self.recs[r2].parent=owner
+self.recs[r2].pfield=fname
+}
+}
+_=>{}
+}
+fields.push(cheader.Fld{name:fname,ty:fty,bits:bits,line:fline})
+if self.at_p(","){
+self.pos+=1
+continue
+}
+if self.at_p(";"){
+self.pos+=1
+break
+}
+return err("`;` is expected after a member, found `{self.cur().text}`")
+}
+ok((fields,bad))
+}
+// `enum` with a tag, a body or both: the type (the enumerators become constants).
+fn enum_spec(mut self)->Res[Int,Str]{
+let line=self.cur().line
+self.pos+=1
+let saved=(self.a_packed,self.a_aligned,self.a_bad)
+self.a_packed=false
+self.a_aligned=false
+self.a_bad=""
+self.noise()?
+var tag=""
+if self.cur().kind==cheader.K_IDENT{
+tag=self.cur().text
+self.pos+=1
+}
+self.noise()?
+if self.a_packed or self.a_aligned{
+return err("an `enum` with `packed` or `aligned` has another size")
+}
+self.a_packed=saved.0
+self.a_aligned=saved.1
+self.a_bad=saved.2
+let key="enum {tag}"
+if not self.at_p("\{"){
+if tag.is_empty(){
+return err("`enum` without a name or a body")
+}
+if self.tags.contains(key){
+return ok(self.tags[key])
+}
+return ok(self.add(cheader.CTy.Num("I32")))
+}
+self.pos+=1
+var items:List[(Str,Int,Int)]=[]
+var next=0
+loop{
+if self.at_p("}"){
+self.pos+=1
+break
+}
+let t=self.cur()
+if t.kind!=cheader.K_IDENT{
+return err("an enumerator is expected, found `{if t.kind==-1{"the end of the file"}else{t.text}}`")
+}
+self.pos+=1
+let a_bad=self.a_bad
+self.noise()?
+self.a_bad=a_bad
+var value=next
+if self.at_p("="){
+self.pos+=1
+let from=self.pos
+self.skip_until_field_end()
+var ev=cheader.ev_new(self.slice(from,self.pos),self.lw,self.os,false,self.names)
+let v=ev.whole()
+if not ev.bad.is_empty()or not ev.fail.is_empty(){
+return err("the value of the enumerator `{t.text}`: {if ev.bad.is_empty(){ev.fail}else{ev.bad}}")
+}
+if cheader.is_big(v){
+return err("the value of the enumerator `{t.text}` is above 2^63")
+}
+value=v.n
+}
+if value<-2147483648 or value>4294967295{
+return err("the value of the enumerator `{t.text}` ({value}) does not fit in 32 bits")
+}
+items.push((t.text,value,t.line))
+self.names.insert(t.text,cheader.norm(value,64,false))
+next=value+1
+if self.at_p(","){
+self.pos+=1
+}else if not self.at_p("}"){
+return err("`,` or `}` is expected in an enum, found `{self.cur().text}`")
+}
+}
+var ty="I32"
+for it in items{
+if it.1<-2147483648 or it.1>2147483647{
+ty="U32"
+}
+}
+for it in items{
+if it.1<0 and ty=="U32"{
+return err("an enum with negative values and values above 2^31")
+}
+}
+for it in items{
+self.consts.push(cheader.Cn{name:it.0,line:it.2,ty:ty,val:"{it.1}"})
+}
+let num=self.add(cheader.CTy.Num(ty))
+if tag.is_empty(){
+return ok(num)
+}
+let td=self.tds.len()
+self.tds.push(cheader.Td{name:tag,siq:"",ty:num,line:line,emit:true,fnptr:false})
+let id=self.add(cheader.CTy.Alias(td,num))
+self.tags.insert(key,id)
+ok(id)
+}
+// Whether the parenthesis at the current token opens a declarator (`(*f)`) and not a parameter list.
+fn nested_ahead(self)->Bool{
+var k=1
+while self.pos+k<self.toks.len()and self.toks[self.pos+k].kind==cheader.K_IDENT and(cheader.CALL_WORDS.contains(self.toks[self.pos+k].text)or cheader.QUALIFIERS.contains(self.toks[self.pos+k].text)){
+k+=1
+}
+let t=self.peek(k)
+if t.kind==cheader.K_PUNCT and(t.text=="*"or t.text=="("or t.text=="^"){
+return true
+}
+if t.kind==cheader.K_IDENT and not cheader.is_c_word(t.text)and not self.typedefs.contains(t.text)and cheader.std_typedef(t.text,self.os).is_none()and t.text!="struct"and t.text!="union"and t.text!="enum"and t.text!="const"{
+let u=self.peek(k+1)
+return u.kind==cheader.K_PUNCT and(u.text==")"or u.text=="[")
+}
+false
+}
+// The size in an array declarator `[...]` at the current token; -1 for no size.
+fn dim(mut self,lenient:Bool)->Res[Int,Str]{
+self.pos+=1
+let from=self.pos
+var level=0
+while self.pos<self.toks.len(){
+let t=self.toks[self.pos]
+if t.kind==cheader.K_PUNCT and(t.text=="["or t.text=="("){
+level+=1
+}else if t.kind==cheader.K_PUNCT and(t.text==")"){
+level-=1
+}else if t.kind==cheader.K_PUNCT and t.text=="]"{
+if level==0{
+break
+}
+level-=1
+}
+self.pos+=1
+}
+if self.pos>=self.toks.len(){
+return err("`[` is not closed")
+}
+var toks:List[cheader.Tok]=[]
+for k in from..self.pos{
+let t=self.toks[k]
+if t.kind==cheader.K_IDENT and["static","const","volatile","restrict","__restrict"].contains(t.text){
+continue
+}
+toks.push(t)
+}
+self.pos+=1
+if toks.is_empty()or(toks.len()==1 and toks[0].text=="*"){
+return ok(-1)
+}
+var ev=cheader.ev_new(toks,self.lw,self.os,false,self.names)
+let v=ev.whole()
+if not ev.bad.is_empty()or not ev.fail.is_empty()or v.n<0 or cheader.is_big(v){
+if lenient{
+return ok(-1)
+}
+return err("the size of an array: {if ev.bad.is_empty(){if ev.fail.is_empty(){"a negative size"}else{ev.fail}}else{ev.bad}}")
+}
+ok(v.n)
+}
+fn params(mut self)->Res[(List[cheader.Prm],Bool,Bool),Str]{
+self.pos+=1
+var out:List[cheader.Prm]=[]
+var variadic=false
+if self.at_p(")"){
+self.pos+=1
+return ok((out,false,true))
+}
+if self.at_id("void")and self.peek(1).kind==cheader.K_PUNCT and self.peek(1).text==")"{
+self.pos+=2
+return ok((out,false,false))
+}
+loop{
+if self.at_p("..."){
+variadic=true
+self.pos+=1
+}else{
+let sp=self.specifiers()?
+let d=self.declarator(sp.ty,0,true)?
+var ty=d.1
+match self.types[self.strip(ty)]{
+Arr(e,_)=>ty=self.add(cheader.CTy.Pointer(e))
+Fun(_)=>ty=self.add(cheader.CTy.Pointer(self.strip(ty)))
+_=>{}
+}
+self.noise()?
+out.push(cheader.Prm{name:d.0,ty:ty})
+}
+if self.at_p(","){
+self.pos+=1
+continue
+}
+if self.at_p(")"){
+self.pos+=1
+break
+}
+return err("`,` or `)` is expected in a parameter list, found `{if self.cur().kind==-1{"the end of the file"}else{self.cur().text}}`")
+}
+ok((out,variadic,false))
+}
+// A declarator over the type `base`: its name (empty for an abstract one) and its type.
+fn declarator(mut self,base:Int,depth:Int,in_param:Bool)->Res[(Str,Int),Str]{
+self.nest+=1
+let r=self.declarator_go(base,depth,in_param)
+self.nest-=1
+r
+}
+fn declarator_go(mut self,base:Int,depth:Int,in_param:Bool)->Res[(Str,Int),Str]{
+if depth>24 or self.nest>40{
+return err("a declarator is nested too deep")
+}
+var t=base
+loop{
+self.noise()?
+if self.at_p("*"){
+self.pos+=1
+t=self.add(cheader.CTy.Pointer(t))
+}else if self.at_p("^"){
+return err("a block pointer (`^`)")
+}else{
+break
+}
+}
+var name=""
+var inner_lo=-1
+var inner_hi=-1
+if self.at_p("(")and self.nested_ahead(){
+inner_lo=self.pos+1
+let open=self.pos
+self.skip_group()?
+inner_hi=self.pos-1
+if open+1>inner_hi{
+return err("an empty declarator")
+}
+}else if self.cur().kind==cheader.K_IDENT and not self.at_id("struct")and not self.at_id("union")and not self.at_id("enum"){
+name=self.cur().text
+self.pos+=1
+}
+self.noise()?
+var sufs:List[cheader.Suf]=[]
+loop{
+if self.at_p("["){
+let n=self.dim(in_param)?
+sufs.push(cheader.Suf.Dim(n))
+}else if self.at_p("("){
+let p=self.params()?
+sufs.push(cheader.Suf.Params(p.0,p.1,p.2))
+self.noise()?
+}else{
+break
+}
+}
+var k=sufs.len()
+while k>0{
+k-=1
+match sufs[k]{
+Dim(n)=>t=self.add(cheader.CTy.Arr(t,n))
+Params(ps,v,kr)=>{
+self.ftys.push(cheader.FnTy{ret:t,params:ps,variadic:v,kr:kr})
+t=self.add(cheader.CTy.Fun(self.ftys.len()-1))
+}
+}
+}
+if inner_lo>=0{
+let after=self.pos
+self.pos=inner_lo
+let r=self.declarator(t,depth+1,in_param)?
+if self.pos!=inner_hi{
+return err("unexpected `{self.cur().text}` in a declarator")
+}
+self.pos=after
+return ok(r)
+}
+ok((name,t))
+}
+fn add_typedef(mut self,name:Str,ty:Int,line:Int){
+var direct=false
+match self.types[ty]{
+Rec(r)=>{
+if self.recs[r].tag.is_empty()and self.recs[r].cname.is_empty(){
+self.recs[r].cname=name
+direct=true
+}else if cheader.pascal(name)==cheader.pascal(self.recs[r].tag)or cheader.pascal(name)==cheader.pascal(self.recs[r].cname){
+direct=true
+}
+}
+Alias(a,_)=>{
+if cheader.pascal(self.tds[a].name)==cheader.pascal(name){
+direct=true
+}
+}
+_=>{}
+}
+if direct{
+self.typedefs.insert(name,ty)
+return
+}
+let s=self.strip(ty)
+var fnptr=false
+match self.types[s]{
+Pointer(p)=>{
+match self.types[self.strip(p)]{
+Fun(_)=>fnptr=true
+_=>{}
+}
+}
+_=>{}
+}
+let td=self.tds.len()
+self.tds.push(cheader.Td{name:name,siq:"",ty:ty,line:line,emit:true,fnptr:fnptr})
+let id=self.add(cheader.CTy.Alias(td,ty))
+self.typedefs.insert(name,id)
+}
+// Past the braces of a function body at the current token.
+fn skip_block(mut self)->Res[Bool,Str]{
+self.skip_group()
+}
+fn declaration(mut self)->Res[Bool,Str]{
+let line=self.cur().line
+self.a_packed=false
+self.a_aligned=false
+self.a_bad=""
+let sp=self.specifiers()?
+if self.at_p(";"){
+self.pos+=1
+return ok(true)
+}
+var found:List[cheader.Proto]=[]
+loop{
+let d=self.declarator(sp.ty,0,false)?
+self.noise()?
+let name=d.0
+if name.is_empty(){
+return err("a declaration without a name")
+}
+if sp.typedef{
+if self.a_aligned or self.a_packed or not self.a_bad.is_empty(){
+return err("the typedef `{name}` has {if self.a_aligned{"an `aligned` attribute"}else if self.a_packed{"a `packed` attribute"}else{self.a_bad}}")
+}
+self.add_typedef(name,d.1,line)
+}else{
+let s=self.strip(d.1)
+match self.types[s]{
+Fun(_)=>{
+if self.at_p("\{"){
+self.skip_block()?
+self.note(line,"`{name}` has a body (code, not a declaration): skipped")
+self.skipped+=1
+for f in found{
+self.protos.push(f)
+}
+return ok(true)
+}
+if sp.is_static{
+self.note(line,"the static function `{name}` is not exported: skipped")
+self.skipped+=1
+}else if not self.a_bad.is_empty(){
+self.note(line,"`{name}` is skipped: {self.a_bad}")
+self.skipped+=1
+}else{
+found.push(cheader.Proto{name:name,ty:s,line:line})
+}
+}
+_=>{
+if self.at_p("="){
+self.pos+=1
+self.skip_until_field_end()
+}
+self.note(line,"the variable `{name}` is skipped (data symbols are not declared)")
+self.skipped+=1
+}
+}
+}
+if self.at_p(","){
+self.pos+=1
+continue
+}
+if self.at_p(";"){
+self.pos+=1
+for f in found{
+self.protos.push(f)
+}
+return ok(true)
+}
+self.resync=self.nest==0
+return err("`;` is expected after `{name}`, found `{if self.cur().kind==-1{"the end of the file"}else{self.cur().text}}`")
+}
+err("unreachable")
+}
+// After an error in the declaration that starts at token `start`: past its end.
+fn recover(mut self,start:Int){
+var i=start
+var braces=0
+let n=self.toks.len()
+var prev=""
+while i<n{
+let t=self.toks[i]
+if t.kind==cheader.K_PUNCT{
+if t.text=="\{"{
+if braces==0 and prev==")"{
+var depth=0
+while i<n{
+let u=self.toks[i]
+if u.kind==cheader.K_PUNCT and u.text=="\{"{
+depth+=1
+}else if u.kind==cheader.K_PUNCT and u.text=="}"{
+depth-=1
+if depth==0{
+break
+}
+}
+i+=1
+}
+i+=1
+break
+}
+braces+=1
+}else if t.text=="}"{
+if braces>0{
+braces-=1
+}else if i>start{
+break
+}
+}else if t.text==";"and braces==0{
+i+=1
+break
+}
+}
+prev=t.text
+i+=1
+}
+self.pos=if i>start{i}else{start+1}
+}
+fn top(mut self){
+let t=self.cur()
+if t.kind==cheader.K_PRAGMA{
+self.pack=t.text.byte_slice(5,t.text.byte_len()).parse_int().unwrap_or(0)
+self.pos+=1
+return
+}
+if t.kind==cheader.K_PUNCT{
+if t.text==";"{
+self.pos+=1
+return
+}
+if t.text=="}"{
+if self.ext>0{
+self.ext-=1
+}else{
+self.note(t.line,"a `}` that closes nothing: ignored")
+}
+self.pos+=1
+return
+}
+}
+if t.kind==cheader.K_IDENT and t.text=="extern"and self.peek(1).kind==cheader.K_STR{
+let lang=self.peek(1).text
+if lang=="\"C\""{
+self.pos+=2
+if self.at_p("\{"){
+self.pos+=1
+self.ext+=1
+}
+return
+}
+self.note(t.line,"`extern {lang}` is not C: skipped")
+self.skipped+=1
+let here=self.pos
+self.recover(here)
+return
+}
+let start=self.pos
+match self.declaration(){
+ok(_)=>{}
+err(e)=>{
+let line=self.cur().line
+self.note(if line>0{line}else{t.line},"{e}: skipped{if line!=t.line and line>0{" (the declaration that starts at {self.at(t.line)})"}else{""}}")
+self.skipped+=1
+if self.resync{
+self.resync=false
+}else{
+self.recover(start)
+}
+}
+}
+}
+fn parse_all(mut self){
+while self.pos<self.toks.len(){
+let before=self.pos
+self.top()
+if self.pos<=before{
+self.pos=before+1
+}
+}
+}
+}
+fn round_up(x:Int,a:Int)->Int{
+if a<=1{
+x
+}else{
+(x+a-1)/a*a
+}
+}
+impl cheader.Cx{
+// The C name of a struct or union: its tag, the typedef that names it, or the member it is the type of (`outer_member`).
+fn rec_base(self,r:Int,depth:Int)->Str{
+let c=self.recs[r]
+if not c.tag.is_empty(){
+return c.tag
+}
+if not c.cname.is_empty(){
+return c.cname
+}
+if c.parent>=0 and depth<40{
+let p=self.rec_base(c.parent,depth+1)
+if not p.is_empty(){
+return"{p}_{c.pfield}"
+}
+}
+""
+}
+fn rec_name(self,r:Int)->Str{
+let b=self.rec_base(r,0)
+if b.is_empty(){
+"(anonymous)"
+}else{
+b
+}
+}
+// Why a type cannot be a member of a struct or a parameter, or the empty text when it can.
+fn ok_value(mut self,t:Int,depth:Int)->Str{
+if depth>40{
+return"nested too deep"
+}
+match self.types[t]{
+Void=>return"void"
+Num(_)=>return""
+Pointer(_)=>return""
+Arr(e,n)=>{
+if n<=0{
+return"an array with no size"
+}
+return self.ok_value(e,depth+1)
+}
+Fun(_)=>return"a function"
+Rec(r)=>{
+let s=self.state(r,depth+1)
+if s==0{
+return""
+}
+if s==1{
+return"the type {self.rec_name(r)} is incomplete"
+}
+return"{self.rec_name(r)} is not supported ({self.recs[r].why})"
+}
+Alias(_,u)=>return self.ok_value(u,depth+1)
+}
+""
+}
+fn state(mut self,r:Int,depth:Int)->Int{
+let c=self.recs[r]
+if c.st>=0{
+return c.st
+}
+if c.st==-2 or depth>40{
+return 2
+}
+if not c.defined{
+self.recs[r].st=1
+return 1
+}
+self.recs[r].st=-2
+var why=c.bad
+var packed=c.packed
+if why.is_empty(){
+if c.pack==1{
+packed=true
+}else if c.pack>0 and c.pack<8{
+why="`#pragma pack({c.pack})` changes the layout"
+}
+}
+if why.is_empty()and c.is_union and packed{
+why="a packed union"
+}
+if why.is_empty()and c.fields.is_empty(){
+why="no members"
+}
+if why.is_empty(){
+for f in c.fields{
+if f.bits{
+why="the bit-field `{f.name}`"
+break
+}
+if f.name.is_empty(){
+why="a member without a name"
+break
+}
+let w=self.ok_value(f.ty,depth+1)
+if not w.is_empty(){
+why="the member `{f.name}`: {w}"
+break
+}
+}
+}
+self.recs[r].packed=packed
+if why.is_empty()and c.is_union{
+match self.layout(c.ty,0){
+some(l)=>{
+if l.0<=0{
+why="a union of no size"
+}
+}
+none=>why="a union with a member of unknown size"
+}
+}
+self.recs[r].why=why
+self.recs[r].st=if why.is_empty(){0}else{2}
+self.recs[r].st
+}
+// The size and alignment in bytes of a type, when the header fixes them.
+fn layout(mut self,t:Int,depth:Int)->Opt[(Int,Int)]{
+if depth>40{
+return none
+}
+match self.types[t]{
+Void=>return none
+Fun(_)=>return none
+Num(n)=>{
+let i=cheader.num_info(n)
+if i.0==0{
+return none
+}
+return some((i.0/8,i.0/8))
+}
+Pointer(_)=>return some((8,8))
+Arr(e,n)=>{
+if n<=0{
+return none
+}
+match self.layout(e,depth+1){
+some(l)=>{
+match cheader.mul_chk(l.0,n){
+some(sz)=>{
+if sz>1073741824{
+return none
+}
+return some((sz,l.1))
+}
+none=>return none
+}
+}
+none=>return none
+}
+}
+Alias(_,u)=>return self.layout(u,depth+1)
+Rec(r)=>{
+let c=self.recs[r]
+if c.size>=0{
+return some((c.size,c.align))
+}
+if not c.defined{
+return none
+}
+var off=0
+var al=1
+let packed=c.packed or c.pack==1
+for f in c.fields{
+if f.bits{
+return none
+}
+match self.layout(f.ty,depth+1){
+none=>return none
+some(l)=>{
+let a=if packed and not c.is_union{1}else{l.1}
+if c.is_union{
+if l.0>off{
+off=l.0
+}
+}else{
+off=cheader.round_up(off,a)+l.0
+}
+if a>al{
+al=a
+}
+}
+}
+}
+let size=cheader.round_up(off,al)
+self.recs[r].size=size
+self.recs[r].align=al
+return some((size,al))
+}
+}
+none
+}
+// Why a type cannot be passed or returned by value, or the empty text when it can.
+fn by_value(mut self,t:Int,depth:Int)->Str{
+if depth>40{
+return"nested too deep"
+}
+match self.types[t]{
+Void=>return"void"
+Num(_)=>return""
+Pointer(_)=>return""
+Arr(_,_)=>return"an array"
+Fun(_)=>return"a function"
+Alias(_,u)=>return self.by_value(u,depth+1)
+Rec(r)=>{
+let s=self.state(r,0)
+if s!=0{
+return if s==1{"the type {self.rec_name(r)} is incomplete"}else{"{self.rec_name(r)} is not supported ({self.recs[r].why})"}
+}
+let c=self.recs[r]
+if c.is_union{
+return"the union {self.rec_name(r)} (a union is a byte image: how a C compiler passes it depends on its members)"
+}
+if c.packed{
+return"the packed struct {self.rec_name(r)} (Siqod does not pass packed structs by value)"
+}
+for f in c.fields{
+var el=f.ty
+var guard=0
+while guard<16{
+let s=self.strip(el)
+match self.types[s]{
+Arr(e,_)=>el=e
+_=>break
+}
+guard+=1
+}
+let w=self.by_value(el,depth+1)
+if not w.is_empty(){
+return"{self.rec_name(r)} has a member `{f.name}`: {w}"
+}
+}
+return""
+}
+}
+""
+}
+fn claim(mut self,base:Str)->Str{
+var n=base
+var k=2
+while self.used.contains(n){
+n="{base}{k}"
+k+=1
+}
+self.used.insert(n,true)
+n
+}
+// The Siqod type of a type that is a value.
+fn rep(mut self,t:Int)->Res[Str,Str]{
+match self.types[t]{
+Void=>return err("void")
+Num(n)=>return ok(n)
+Pointer(p)=>return ok("Ptr[{self.target(p)}]")
+Arr(e,n)=>{
+if n<=0{
+return err("an array with no size")
+}
+var total=n
+var el=e
+var guard=0
+while guard<16{
+let s=self.strip(el)
+match self.types[s]{
+Arr(e2,n2)=>{
+if n2<=0 or n2>1073741824 or total*n2>1073741824{
+return err("an array with no size or too big")
+}
+total=total*n2
+el=e2
+}
+_=>break
+}
+guard+=1
+}
+let inner=self.rep(el)?
+return ok("Array[{inner},{total}]")
+}
+Fun(_)=>return err("a function")
+Rec(r)=>{
+let s=self.state(r,0)
+if s==0 or s==1{
+if self.recs[r].siq.is_empty(){
+return err("a struct or union with no name")
+}
+}
+if s==0{
+return ok(self.recs[r].siq)
+}
+if s==1{
+return err("an incomplete type")
+}
+return err(self.recs[r].why)
+}
+Alias(a,u)=>{
+if self.tds[a].emit{
+return ok(self.tds[a].siq)
+}
+return self.rep(u)
+}
+}
+err("unreachable")
+}
+// What a pointer to the type points at, as Siqod writes it: `Ptr[U8]` for `void *`, functions and what is not declared.
+fn target(mut self,p:Int)->Str{
+match self.types[p]{
+Void=>return"U8"
+Fun(_)=>return"U8"
+Num(n)=>return n
+Pointer(_)=>{
+match self.rep(p){
+ok(s)=>return s
+err(_)=>return"U8"
+}
+}
+Arr(e,_)=>return self.target(e)
+Rec(r)=>{
+let s=self.state(r,0)
+return if s<=1 and not self.recs[r].siq.is_empty(){self.recs[r].siq}else{"U8"}
+}
+Alias(a,u)=>{
+if self.tds[a].emit{
+return self.tds[a].siq
+}
+return self.target(u)
+}
+}
+"U8"
+}
+// The type an alias stands for, as Siqod writes it: an incomplete struct is its (opaque) name.
+fn alias_rep(mut self,t:Int)->Res[Str,Str]{
+var x=t
+match self.types[x]{
+Alias(a,u)=>{
+if not self.tds[a].emit{
+x=u
+}
+}
+_=>{}
+}
+let s=self.strip(x)
+match self.types[s]{
+Rec(r)=>{
+if self.state(r,0)==1 and not self.recs[r].siq.is_empty(){
+return ok(self.recs[r].siq)
+}
+}
+_=>{}
+}
+self.rep(x)
+}
+fn assign_names(mut self){
+for r in 0..self.recs.len(){
+let s=self.state(r,0)
+if s>1{
+continue
+}
+let base=self.rec_base(r,0)
+let name=cheader.pascal(base)
+if not name.is_empty(){
+self.recs[r].siq=self.claim(name)
+}
+}
+for k in 0..self.tds.len(){
+let u=self.strip(self.tds[k].ty)
+var good=true
+match self.types[u]{
+Void=>good=false
+Fun(_)=>good=false
+Arr(_,_)=>good=false
+_=>{}
+}
+if good{
+match self.alias_rep(self.tds[k].ty){
+ok(_)=>{}
+err(_)=>good=false
+}
+}
+self.tds[k].emit=good
+if good{
+self.tds[k].siq=self.claim(cheader.pascal(self.tds[k].name))
+}
+}
+}
+fn emit_struct(mut self,r:Int)->List[Str]{
+let c=self.recs[r]
+var out:List[Str]=[]
+if c.is_union{
+let l=self.layout(c.ty,0).unwrap_or((8,8))
+let elem=if l.1>=8{"U64"}else if l.1>=4{"U32"}else if l.1>=2{"U16"}else{"U8"}
+let n=l.0/(if l.1>=8{8}else if l.1>=4{4}else if l.1>=2{2}else{1})
+out.push("// the union `{self.rec_name(r)}`: {l.0} bytes at an alignment of {l.1}; its members are read and written with `F32.bits()`, `F32.from_bits(n)`, `Float.bits()` and `Float.from_bits(n)`")
+out.push("@layout(c)")
+out.push("pub struct {c.siq}\{")
+out.push("pub raw:Array[{elem},{n}]")
+out.push("}")
+return out
+}
+out.push("@layout(c)")
+if c.packed{
+out.push("@packed")
+}
+out.push("pub struct {c.siq}\{")
+var seen:Map[Str,Bool]=Map.new()
+var k=0
+for f in c.fields{
+var nm=cheader.snake(f.name)
+if nm.is_empty(){
+nm="f{k}"
+}
+while seen.contains(nm){
+nm="{nm}_"
+}
+seen.insert(nm,true)
+let ty=match self.rep(f.ty){
+ok(s)=>s
+err(_)=>"U8"
+}
+var flat=false
+match self.types[self.strip(f.ty)]{
+Arr(e,_)=>{
+match self.types[self.strip(e)]{
+Arr(_,_)=>flat=true
+_=>{}
+}
+}
+_=>{}
+}
+if flat{
+self.note(f.line,"the member `{f.name}` of `{self.rec_name(r)}` is a multi-dimensional array: written as one array with the same layout")
+}
+out.push("pub {nm}:{ty}")
+k+=1
+}
+out.push("}")
+out
+}
+// The signature of a function as Siqod writes it, with the parameter names and with the types only, or why it cannot be declared.
+fn fn_sig(mut self,p:cheader.Proto)->Res[(Str,Str),Str]{
+var f=cheader.FnTy{ret:0,params:[],variadic:false,kr:false}
+match self.types[p.ty]{
+Fun(fi)=>f=self.ftys[fi]
+_=>return err("not a function")
+}
+var ret=""
+match self.types[self.strip(f.ret)]{
+Void=>{}
+_=>{
+let bv=self.by_value(f.ret,0)
+if not bv.is_empty(){
+return err("the result: {bv}")
+}
+match self.rep(f.ret){
+ok(s)=>ret="->{s}"
+err(e)=>return err("the result: {e}")
+}
+}
+}
+var ps:List[Str]=[]
+var tys:List[Str]=[]
+var seen:Map[Str,Bool]=Map.new()
+for k in 0..f.params.len(){
+let pr=f.params[k]
+let bv=self.by_value(pr.ty,0)
+if not bv.is_empty(){
+return err("parameter {k+1}{if pr.name.is_empty(){""}else{" (`{pr.name}`)"}}: {bv}")
+}
+var ty=""
+match self.rep(pr.ty){
+ok(s)=>ty=s
+err(e)=>return err("parameter {k+1}: {e}")
+}
+var nm=cheader.snake(pr.name)
+if nm.is_empty(){
+nm="a{k}"
+}
+while seen.contains(nm){
+nm="{nm}_"
+}
+seen.insert(nm,true)
+ps.push("{nm}:{ty}")
+tys.push(ty)
+}
+if f.variadic{
+ps.push("...")
+tys.push("...")
+}
+ok(("({ps.join(",")}){ret}","({tys.join(",")}){ret}"))
+}
+// The lines that declare the function `p` with the signature `sig`.
+fn fn_decl(mut self,p:cheader.Proto,sig:Str)->Res[List[Str],Str]{
+var out:List[Str]=[]
+var fname=p.name
+var sym=""
+if not cheader.plain_fn_name(p.name){
+var valid=not p.name.is_empty()
+for k in 0..p.name.byte_len(){
+let c=p.name.byte_at(k)
+if not(cheader.is_alpha(c)or cheader.is_digit(c)or c==95){
+valid=false
+}
+}
+if not valid{
+return err("`{p.name}` is not a name Siqod can write")
+}
+sym=p.name
+fname="{p.name}_c"
+}
+if self.used.contains(fname){
+sym=p.name
+fname=self.claim("{p.name}_c")
+}else{
+self.used.insert(fname,true)
+}
+if not sym.is_empty(){
+out.push("@symbol(\"{sym}\")")
+}
+out.push("pub fn {fname}{sig}")
+ok(out)
+}
+// A function pointer typedef: the `@fnptr` function that calls an address of its type, and what a callback of it looks like.
+fn emit_caller(mut self,td:cheader.Td)->Res[List[Str],Str]{
+var f=cheader.FnTy{ret:0,params:[],variadic:false,kr:false}
+match self.types[self.strip(td.ty)]{
+Pointer(q)=>{
+match self.types[self.strip(q)]{
+Fun(fi)=>f=self.ftys[fi]
+_=>return err("not a function pointer")
+}
+}
+_=>return err("not a function pointer")
+}
+if f.variadic{
+return err("a call through a variadic function pointer is not written (declare an `@fnptr` function of the call you need)")
+}
+var proto=cheader.Proto{name:"call_{cheader.snake(td.name)}",ty:self.add(cheader.CTy.Fun(0)),line:td.line}
+var ft=cheader.FnTy{ret:f.ret,params:[],variadic:f.variadic,kr:false}
+ft.params.push(cheader.Prm{name:"f",ty:self.add(cheader.CTy.Pointer(self.add(cheader.CTy.Void)))})
+for pr in f.params{
+ft.params.push(pr)
+}
+self.ftys.push(ft)
+proto.ty=self.add(cheader.CTy.Fun(self.ftys.len()-1))
+let sig=self.fn_sig(proto)?
+let lines=self.fn_decl(proto,sig.0)?
+var out:List[Str]=[]
+out.push("@fnptr")
+for l in lines{
+out.push(l)
+}
+ok(out)
+}
+}
+fn clean(s:Str)->Str{
+s.replace("\n"," ").replace("\r"," ")
+}
+fn decode_note(n:cheader.Note,files:List[Str])->cheader.Note{
+let fi=n.line/10000000
+cheader.Note{file:if fi>0 and fi<files.len(){files[fi]}else{""},line:n.line%10000000,text:n.text}
+}
+fn render(cx:cheader.Cx,consts:List[cheader.Cn],pnotes:List[cheader.Note],opts:cheader.Options)->cheader.Output{
+var cx=cx
+cx.assign_names()
+for n in pnotes{
+cx.notes.push(n)
+}
+var out:List[Str]=[]
+var skipped=cx.skipped
+// constants
+var all:List[cheader.Cn]=[]
+for c in consts{
+all.push(c)
+}
+for c in cx.consts{
+all.push(c)
+}
+var keyed:List[(Int,cheader.Cn)]=[]
+for k in 0..all.len(){
+keyed.push((all[k].line*1000000+k,all[k]))
+}
+var clines:List[Str]=[]
+var seen_c:Map[Str,Bool]=Map.new()
+for kc in keyed.sort_by(|a|a.0){
+let c=kc.1
+let nm=cheader.screaming(c.name)
+if nm.is_empty(){
+cx.note(c.line,"the constant `{c.name}` has no name Siqod can write: skipped")
+skipped+=1
+continue
+}
+if seen_c.contains(c.name){
+cx.note(c.line,"`{c.name}` is defined again: the first value is kept")
+continue
+}
+if cx.used.contains(nm){
+cx.note(c.line,"the constant `{c.name}` would be `{nm}`, which another name has: skipped")
+skipped+=1
+continue
+}
+seen_c.insert(c.name,true)
+cx.used.insert(nm,true)
+clines.push("pub const {nm}:{c.ty}={c.val}")
+}
+// types
+var tlines:List[Str]=[]
+var ntypes=0
+for k in 0..cx.tds.len(){
+let td=cx.tds[k]
+if td.emit{
+let ty=match cx.alias_rep(td.ty){
+ok(s)=>s
+err(_)=>"U8"
+}
+tlines.push("pub type {td.siq}={ty}")
+ntypes+=1
+}else{
+let u=cx.strip(td.ty)
+var plain=false
+match cx.types[u]{
+Void=>plain=true
+Fun(_)=>plain=true
+_=>{}
+}
+if not plain{
+var isarr=false
+match cx.types[u]{
+Arr(_,_)=>isarr=true
+_=>{}
+}
+cx.note(td.line,"the type `{td.name}` is not declared: {if isarr{"it is an array (the members and parameters that use it are written as the array)"}else{match cx.rep(td.ty){ok(_)=>"it has no Siqod type",err(e)=>e}}}")
+}
+}
+}
+for r in 0..cx.recs.len(){
+let s=cx.state(r,0)
+if s<=1 and cx.recs[r].siq.is_empty(){
+continue
+}
+if s==0{
+for l in cx.emit_struct(r){
+tlines.push(l)
+}
+ntypes+=1
+}else if s==1{
+if cx.recs[r].defined or not cx.recs[r].tag.is_empty(){
+tlines.push("pub type {cx.recs[r].siq}=U8")
+ntypes+=1
+}
+}else if not cx.rec_base(r,0).is_empty(){
+cx.note(cx.recs[r].line,"`{cx.rec_name(r)}` is not declared: {cx.recs[r].why} (a pointer to it is `Ptr[U8]`)")
+skipped+=1
+}
+}
+// functions
+var flines:List[Str]=[]
+var nfn=0
+var sigs:Map[Str,Str]=Map.new()
+for p in cx.protos{
+match cx.fn_sig(p){
+ok(sig)=>{
+match sigs.get(p.name){
+some(prev)=>{
+if prev!=sig.1{
+cx.note(p.line,"`{p.name}` is declared again with another signature: the first is kept")
+}
+}
+none=>{
+match cx.fn_decl(p,sig.0){
+ok(lines)=>{
+sigs.insert(p.name,sig.1)
+for l in lines{
+flines.push(l)
+}
+nfn+=1
+var kr=false
+match cx.types[p.ty]{
+Fun(fi)=>kr=cx.ftys[fi].kr
+_=>{}
+}
+if kr{
+cx.note(p.line,"`{p.name}` is declared with `()`: taken as a function without parameters")
+}
+}
+err(e)=>{
+cx.note(p.line,"the function `{p.name}` is skipped: {e}")
+skipped+=1
+}
+}
+}
+}
+}
+err(e)=>{
+cx.note(p.line,"the function `{p.name}` is skipped: {e}")
+skipped+=1
+}
+}
+}
+var clines2:List[Str]=[]
+for k in 0..cx.tds.len(){
+let td=cx.tds[k]
+if td.fnptr and td.emit{
+match cx.emit_caller(td){
+ok(lines)=>{
+for l in lines{
+clines2.push(l)
+}
+nfn+=1
+}
+err(e)=>cx.note(td.line,"no caller is written for the function pointer type `{td.name}`: {e}")
+}
+}
+}
+// notes, sorted by line
+var nk:List[(Int,cheader.Note)]=[]
+for k in 0..cx.notes.len(){
+nk.push((cx.notes[k].line*1000000+k,cx.notes[k]))
+}
+var notes:List[cheader.Note]=[]
+for x in nk.sort_by(|a|a.0){
+notes.push(cheader.decode_note(x.1,cx.files))
+}
+let name=if opts.name.is_empty(){"a C header"}else{opts.name}
+out.push("// Siqod declarations for {name}, written by `siq bind` (std.cheader): do not edit by hand.")
+out.push("// Data model: {opts.os} ({if cx.lw==64{"long is 64 bits"}else{"long is 32 bits"}}); plain `char` is U8; an enum is I32; a function pointer is Ptr[U8].")
+out.push("// {nfn} functions, {ntypes} types, {clines.len()} constants, {notes.len()} notes, {skipped} declarations skipped.")
+for n in notes{
+out.push("// {if n.file.is_empty(){""}else{"{n.file} "}}line {n.line}: {cheader.clean(n.text)}")
+}
+for l in clines{
+out.push(l)
+}
+for l in tlines{
+out.push(l)
+}
+if not flines.is_empty(){
+if not opts.lib.is_empty(){
+out.push("@link(\"{opts.lib}\")")
+}
+out.push("extern\"c\"\{")
+for l in flines{
+out.push(l)
+}
+out.push("}")
+}
+if not clines2.is_empty(){
+out.push("extern\"c\"\{")
+for l in clines2{
+out.push(l)
+}
+out.push("}")
+}
+out.push("")
+cheader.Output{text:out.join("\n"),notes:notes,functions:nfn,types:ntypes,constants:clines.len(),skipped:skipped}
+}
+/// The bindings of the C header `source`: the Siqod text (functions, types, constants), the notes (what was skipped or assumed) and counts.
+pub fn bindings(source:Str,opts:cheader.Options)->cheader.Output{
+var pp=cheader.pp_new(opts)
+pp.run(source)
+var cx=cheader.cx_new(pp.out,pp.lw,opts.os,pp.files)
+cx.parse_all()
+cheader.render(cx,pp.consts,pp.notes,opts)
+}
+/// The names `#include` lines of the text ask for (as written, without the quotes or brackets), in order: what a caller reads to fill `Options.includes`.
+pub fn includes_of(source:Str)->List[Str]{
+var out:List[Str]=[]
+for l in cheader.logical_lines(source){
+let t=l.1.trim_start()
+if not t.starts_with("#"){
+continue
+}
+let r=t.byte_slice(1,t.byte_len()).trim_start()
+if not r.starts_with("include"){
+continue
+}
+let a=r.byte_slice(7,r.byte_len()).trim_start()
+if a.starts_with("_next"){
+continue
+}
+if a.starts_with("\"")or a.starts_with("<"){
+let close=if a.starts_with("<"){62}else{34}
+var k=1
+while k<a.byte_len()and a.byte_at(k)!=close{
+k+=1
+}
+if k<a.byte_len()and k>1{
+out.push(a.byte_slice(1,k))
+}
+}
+}
+out
+}
+/// The header after the preprocessor, one declaration or directive's output per line (the tokens separated by spaces): what the reader parses.
+pub fn preprocess(source:Str,opts:cheader.Options)->Str{
+var pp=cheader.pp_new(opts)
+pp.run(source)
+var lines:List[Str]=[]
+var cur:List[Str]=[]
+var line=-1
+for t in pp.out{
+if t.line!=line and not cur.is_empty(){
+lines.push(cur.join(" "))
+cur=[]
+}
+line=t.line
+cur.push(t.text)
+}
+if not cur.is_empty(){
+lines.push(cur.join(" "))
+}
+lines.join("\n")
+}
+/// The value of a C integer constant expression with the types and widths C gives it (`1 << 31` is `I32` -2147483648; `0xFFFFFFFF` is `U32`): `"VALUE TYPE"`, or why there is none.
+pub fn eval(expr:Str,os:Str)->Res[Str,Str]{
+let lw=if os=="windows"{32}else{64}
+let names:Map[Str,cheader.Val]=Map.new()
+var ev=cheader.ev_new(cheader.lex(expr,1),lw,os,false,names)
+let v=ev.whole()
+if not ev.bad.is_empty(){
+return err(ev.bad)
+}
+if not ev.fail.is_empty(){
+return err(ev.fail)
+}
+ok("{cheader.val_text(v)} {cheader.val_type(v)}")
+}

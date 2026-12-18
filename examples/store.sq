@@ -1,0 +1,129 @@
+// An ordered key-value store in an ordinary SQLite file, written by the standard library (no C library): `sqlite.create_rw` makes the file, `sqlite.kv` the table `kv(k BLOB PRIMARY KEY, v BLOB) WITHOUT ROWID`
+// in it, a `Tx` is a transaction that is rolled back unless it is committed, and any SQLite tool reads the result. The test cuts the power at a random moment of a run (a different one for each seed of
+// `siq test --sim`) and checks that the file a restart finds holds the pairs of a transaction that was committed.
+use std.fs
+use std.sqlite
+use std.sim
+
+fn key(i:Int)->Bytes{
+"user:{i.zfill(4)}".to_bytes()
+}
+fn text(b:Bytes)->Str{
+b.text().unwrap_or("?")
+}
+/// The text of the pairs of the store, for comparing states.
+fn state(kv:sqlite.Kv)->Str!fs{
+let pairs=kv.all().unwrap()
+pairs.map(|p|"{text(p.0)}={text(p.1)}").join(",")
+}
+fn main()!fs{
+// The disk is a memory disk, so the program runs anywhere (the interpreter has no open files): `siq build` this file without the `with` line and it writes `store-example.db`, which `sqlite3` reads.
+with fs=fs.memory(){
+work("store-example.db")
+}
+}
+fn work(path:Str)!fs{
+// write 1,000 pairs in one transaction
+let db=sqlite.create_rw(path,4096).unwrap()
+let kv=sqlite.kv(db).unwrap()
+let tx=db.begin().unwrap()
+with tx{
+var pairs:List[(Bytes,Bytes)]=[]
+for i in 0..1000{
+pairs.push((key(i),"value {i}".to_bytes()))
+}
+kv.put_all(pairs).unwrap()
+tx.commit().unwrap()
+}
+print("wrote {kv.count().unwrap()} pairs")
+// a transaction that is left without commit changes nothing
+let lost=db.begin().unwrap()
+with lost{
+kv.put(key(1000),"never".to_bytes()).unwrap()
+kv.delete(key(0)).unwrap()
+}
+print("after a scope left without commit: {kv.count().unwrap()} pairs")
+db.close().unwrap()
+// open it again and read
+let again=sqlite.open_rw(path).unwrap()
+let store=sqlite.kv(again).unwrap()
+print("reopened: {store.count().unwrap()} pairs")
+print("user:0500 is {text(store.get(key(500)).unwrap().unwrap())}")
+print("user:0999 is {text(store.get(key(999)).unwrap().unwrap())}")
+print("user:1000 is there: {store.get(key(1000)).unwrap().is_some()}")
+let some=store.range(key(100),key(105)).unwrap()
+for p in some{
+print("{text(p.0)} -> {text(p.1)}")
+}
+store.put(key(500),"changed".to_bytes()).unwrap()
+store.delete(key(501)).unwrap()
+print("user:0500 is now {text(store.get(key(500)).unwrap().unwrap())}, {store.count().unwrap()} pairs")
+again.close().unwrap()
+}
+test"the file after a power cut at a random moment holds the pairs of a transaction that was committed"{
+let disk=fs.memory().with_power_loss()
+var states:List[Str]=["none","empty"]
+var done:List[Int]=[0,0]
+// the run, and (still in the same `with`, which holds what the disk recorded) the disk a restart finds if the power failed after `k` operations: a different place for each seed
+let(image,k)=with fs=disk{
+let db=sqlite.create_rw("s.db",512).unwrap()
+let kv=sqlite.kv(db).unwrap()
+done.set(1,fs.power_ops())
+for round in 0..5{
+let tx=db.begin().unwrap()
+with tx{
+for j in 0..4{
+kv.put(key(round*10+j),"round {round} value {j}".to_bytes()).unwrap()
+}
+if round==2{
+// a transaction that is left: nothing of it reaches the disk
+kv.put(key(99),"left".to_bytes()).unwrap()
+}else{
+tx.commit().unwrap()
+}
+}
+if round!=2{
+states.push(state(kv))
+done.push(fs.power_ops())
+}
+}
+let total=fs.power_ops()
+let at=if sim.active(){sim.pick(total+1)}else{done[3]+1}
+(fs.power_cut_at(at,if sim.active(){sim.pick(1000)}else{0}),at)
+}
+// the transactions that were finished before the cut
+var c=0
+for j in 0..done.len(){
+if done[j]<=k{
+c=j
+}
+}
+let hi=if c+1<states.len(){c+1}else{c}
+var found="none"
+with fs=image{
+if fs.exists("s.db"){
+// opening rolls a hot journal back; a journal that was hot for the commit that made the database leaves an empty file (the state "none")
+match sqlite.open_rw("s.db"){
+ok(db)=>{
+assert not fs.exists("s.db-journal")
+found="empty"
+if db.schema().unwrap().table("kv").is_some(){
+let s=state(sqlite.kv(db).unwrap())
+if s!=""{
+found=s
+}
+}
+// the database takes a write after the restart
+let kv=sqlite.kv(db).unwrap()
+kv.put("after".to_bytes(),"restart".to_bytes()).unwrap()
+assert kv.get("after".to_bytes()).unwrap().is_some()
+db.close().unwrap()
+}
+err(_)=>assert fs.metadata("s.db").unwrap().size==0
+}
+}
+}
+let lo=if states[c]==""{"empty"}else{states[c]}
+let up=if states[hi]==""{"empty"}else{states[hi]}
+assert found==lo or found==up
+}

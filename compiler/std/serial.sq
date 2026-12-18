@@ -1,0 +1,97 @@
+// `std.serial` (9.589; `siq topic x86`): a writer for the first serial port (COM1, a 16550 at 0x3F8), for a kernel's first lines before it has a console and for a handler
+// that must not allocate. It uses the port instructions of `std.x86` (`!ring0 !unsafe`), so it runs on `--target freestanding` and `--target uefi-x86_64` only
+// (`E0218` elsewhere), needs `use std.serial` (a program that does not write it does not link it) and works at any time: before and after `exit_boot_services`,
+// with no heap. `io.print` of a UEFI image reaches the same port by itself after the exit (`uefi.set_serial_after_exit`); this module is for the code that is not `io.print`:
+// a handler, a panic path, a freestanding image. Every function but `write` is `!noalloc !nopanic`.
+use std.x86
+/// Programs the 16550 at COM1: interrupts off, 115200 baud (divisor 1), 8 data bits, no parity, one stop bit, the FIFOs on and cleared, DTR and RTS on. The firmware
+/// of a PC has done this already; a kernel that boots without one calls it first.
+pub fn init()!ring0!unsafe!noalloc!nopanic{
+unsafe{
+x86.out8(0x3F9,0)
+x86.out8(0x3FB,0x80)
+x86.out8(0x3F8,1)
+x86.out8(0x3F9,0)
+x86.out8(0x3FB,3)
+x86.out8(0x3FA,0xC7)
+x86.out8(0x3FC,0x0B)
+}
+}
+/// Whether the transmitter holds no byte (bit 5 of the line status), so that `put` would not wait.
+pub fn ready()->Bool!ring0!unsafe!noalloc!nopanic{
+unsafe{
+x86.in8(0x3FD)&32!=0
+}
+}
+/// One byte. It waits for the transmitter at most 65536 polls and then drops the byte, so a machine with no such port loses the text and does not stop.
+pub fn put(b:U8)!ring0!unsafe!noalloc!nopanic{
+unsafe{
+var tries:U32=65536
+while tries>0{
+if x86.in8(0x3FD)&32!=0{
+x86.out8(0x3F8,b)
+return
+}
+tries=tries.wrap_sub(1)
+}
+}
+}
+/// A carriage return and a line feed (a terminal wants both).
+pub fn newline()!ring0!unsafe!noalloc!nopanic{
+serial.put(13)
+serial.put(10)
+}
+/// The text, each line feed sent as a carriage return and a line feed. It allocates nothing but is not `!nopanic` (`byte_at` checks its index).
+pub fn write(text:Str)!ring0!unsafe!noalloc{
+let n=text.byte_len()
+var i=0
+while i<n{
+let b=text.byte_at(i)
+if b==10{
+serial.put(13)
+}
+serial.put(b.to[U8]())
+i+=1
+}
+}
+/// `v` as 16 hexadecimal digits, capitals (`0x` is the caller's to write).
+pub fn hex(v:U64)!ring0!unsafe!noalloc!nopanic{
+var shift:U64=60
+var more=true
+while more{
+let d=((v>>shift)&15).to[U8]()
+serial.put(if d<10{d.wrap_add(48)}else{d.wrap_add(55)})
+if shift==0{
+more=false
+}else{
+shift=shift.wrap_sub(4)
+}
+}
+}
+/// `v` in decimal (the division is the instruction `div`: the language's `/` could trap, and a handler may not).
+pub fn dec(v:U64)!ring0!unsafe!noalloc!nopanic{
+unsafe{
+var div:U64=10000000000000000000
+var started=false
+while div>0{
+let q=x86.udiv(v,div)
+let d=x86.udiv(q,10)
+let digit=q.wrap_sub(d.wrap_mul(10)).to[U8]()
+if digit!=0 or started or div==1{
+serial.put(digit.wrap_add(48))
+started=true
+}
+div=x86.udiv(div,10)
+}
+}
+}
+/// The byte the port has received, or `none` when none is waiting (bit 0 of the line status).
+pub fn get()->Opt[U8]!ring0!unsafe!noalloc!nopanic{
+unsafe{
+if x86.in8(0x3FD)&1!=0{
+some(x86.in8(0x3F8))
+}else{
+none
+}
+}
+}

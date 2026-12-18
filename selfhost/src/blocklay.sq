@@ -1,0 +1,217 @@
+// The layout of the value a uniform or storage block holds (5.9g2d2): a tree of leaves, arrays and structs with the rules of GLSL's std140 (uniform) and std430 (storage). One
+// function gives sizes, alignments, offsets and strides for the three places that need them: the SPIR-V writer (`spirv.sq`), the adapter the compiler writes for `gpu.soft`
+// (`shaderadapt.sq`) and the shader IR (`shaderir.sq`, which numbers the leaves). It does not look at types or syntax: its callers build the tree from the one they have.
+//
+// A leaf is one of `F32` (1), `Int` (2), `Vec2` (3), `Vec3` (4), `Vec4` (5), `Mat4` (6, four `vec4` rows) and `Bool` (7). A `Bool` is a 32-bit value in a block: 1 or 0, as `std.gpu` and
+// the module agree (`OpTypeBool` has no layout). A struct holds its members in order; an array holds `n` equal elements.
+pub enum LT {
+Leaf(Int)
+// The members of a struct, and the index of its type in the program (what the value built from it needs; the layout does not).
+Strct(Int,List[LT])
+// The length and the element (the one element of the list).
+Arr(Int,List[LT])
+}
+/// The number of scalars of a leaf: a `Vec3` three, a `Mat4` sixteen.
+pub fn comps(code:Int)->Int{
+if code==3{
+return 2
+}
+if code==4{
+return 3
+}
+if code==5{
+return 4
+}
+if code==6{
+return 16
+}
+1
+}
+fn up(x:Int,a:Int)->Int{
+(x+a-1)/a*a
+}
+/// The alignment of a value in bytes: std140 rounds the alignment of a struct and of an array up to 16.
+pub fn align(t:LT,u:Bool)->Int{
+match t{
+Leaf(c)=>{
+if c==3{
+8
+}else if c>=4 and c<=6{
+16
+}else{
+4
+}
+}
+Strct(_,ms)=>{
+var a=4
+for m in ms{
+let x=align(m,u)
+if x>a{
+a=x
+}
+}
+if u{
+up(a,16)
+}else{
+a
+}
+}
+Arr(_,e)=>{
+let a=align(e[0],u)
+if u{
+up(a,16)
+}else{
+a
+}
+}
+}
+}
+/// The distance between the elements of an array of `e`.
+pub fn stride(e:LT,u:Bool)->Int{
+let a=align(e,u)
+up(size(e,u),if u{up(a,16)}else{a})
+}
+/// The size of a value in bytes, with the padding that ends a struct (its size is a multiple of its alignment).
+pub fn size(t:LT,u:Bool)->Int{
+match t{
+Leaf(c)=>{
+if c==3{
+8
+}else if c==4{
+12
+}else if c==5{
+16
+}else if c==6{
+64
+}else{
+4
+}
+}
+Strct(_,ms)=>{
+let os=offsets(ms,u)
+if ms.is_empty(){
+return 0
+}
+up(os[ms.len()-1]+size(ms[ms.len()-1],u),align(t,u))
+}
+Arr(n,e)=>n*stride(e[0],u)
+}
+}
+/// The byte offset of each member of a struct.
+pub fn offsets(ms:List[LT],u:Bool)->List[Int]{
+var out:List[Int]=[]
+var at=0
+for m in ms{
+let o=up(at,align(m,u))
+out.push(o)
+at=o+size(m,u)
+}
+out
+}
+/// The number of leaves of a value.
+pub fn leaves(t:LT)->Int{
+match t{
+Leaf(_)=>1
+Strct(_,ms)=>{
+var n=0
+for m in ms{
+n+=leaves(m)
+}
+n
+}
+Arr(n,e)=>n*leaves(e[0])
+}
+}
+/// The number of scalars of a value.
+pub fn scalars(t:LT)->Int{
+match t{
+Leaf(c)=>comps(c)
+Strct(_,ms)=>{
+var n=0
+for m in ms{
+n+=scalars(m)
+}
+n
+}
+Arr(n,e)=>n*scalars(e[0])
+}
+}
+/// The leaf `k` of the members `ms` of a struct (the leaves numbered in order, an array element after element): its code, the chain of constant indices from the struct (a member
+/// index, an array index, ...) and, for each step, whether it indexes an array.
+pub struct Where{
+pub code:Int
+pub steps:List[Int]
+pub arr:List[Bool]
+// The byte offset of the leaf from the start of the struct.
+pub at:Int
+}
+pub fn find(ms:List[LT],k:Int,u:Bool)->Where{
+var w=Where{code:0,steps:[],arr:[],at:0}
+let os=offsets(ms,u)
+var left=k
+for i in 0..ms.len(){
+let n=leaves(ms[i])
+if left<n{
+w=into(ms[i],left,u,Where{code:0,steps:[i],arr:[false],at:os[i]})
+return w
+}
+left-=n
+}
+w
+}
+fn into(t:LT,k:Int,u:Bool,w:Where)->Where{
+match t{
+Leaf(c)=>Where{code:c,steps:w.steps,arr:w.arr,at:w.at}
+Strct(_,ms)=>{
+let os=offsets(ms,u)
+var left=k
+for i in 0..ms.len(){
+let n=leaves(ms[i])
+if left<n{
+var st=w.steps
+st.push(i)
+var ar=w.arr
+ar.push(false)
+return into(ms[i],left,u,Where{code:0,steps:st,arr:ar,at:w.at+os[i]})
+}
+left-=n
+}
+w
+}
+Arr(_,e)=>{
+let per=leaves(e[0])
+let j=k/per
+var st=w.steps
+st.push(j)
+var ar=w.arr
+ar.push(true)
+into(e[0],k%per,u,Where{code:0,steps:st,arr:ar,at:w.at+j*stride(e[0],u)})
+}
+}
+}
+/// The codes of the leaves of the members of a struct, in the order `find` numbers them.
+pub fn codes(ms:List[LT])->List[Int]{
+var out:List[Int]=[]
+for m in ms{
+for c in codes_of(m){
+out.push(c)
+}
+}
+out
+}
+fn codes_of(t:LT)->List[Int]{
+match t{
+Leaf(c)=>[c]
+Strct(_,ms)=>codes(ms)
+Arr(n,e)=>{
+let one=codes_of(e[0])
+var out:List[Int]=[]
+for _k in 0..n{
+for c in one{
+out.push(c)
+}
+}
+out
+}
+}
+}

@@ -1,0 +1,115 @@
+// A split connection whose peer stops reading: the writer half blocks in a write and holds the write lock; the peer's ping (which the reader
+// must answer) waits for that lock, and an abort from another task must still end everything at once. Real sockets, ws and wss.
+use std.ws
+use std.net
+use std.task
+use std.tls
+use std.time
+use std.rand
+// The server side: a writer task sends 256 KiB messages for ever, the reader task reads; a third task aborts when the writer has stalled.
+fn stalled_server(c:ws.Conn,sent:Atomic[Int],report:task.Channel[Str])!net!async{
+let mine=c
+match mine.split(){
+ok((r,w))=>{
+let writer_ended=Atomic.new(0)
+let reader_ended=Atomic.new(0)
+task.scope(|s|{
+s.spawn(||{
+var x=w
+let blob=Bytes.of([7]*262144)
+loop{
+if x.send_binary(blob).is_err(){
+break
+}
+let _n=sent.add(1)
+}
+let _e=writer_ended.add(1)
+})
+s.spawn(||{
+var y=r
+loop{
+match y.recv(){
+ok(_)=>{}
+err(_)=>break
+}
+}
+let _e=reader_ended.add(1)
+})
+// Stalled: the count of finished sends stops growing.
+var last=-1
+var same=0
+var polls=0
+while same<4 and polls<400{
+task.sleep(50)
+let now=sent.load()
+if now==last and now>0{
+same+=1
+}else{
+same=0
+}
+last=now
+polls+=1
+}
+report.send("stalled {same>=4}")
+// The peer pings now (the client task does it when it sees this); give the pong time to be wanted, then abort from here.
+task.sleep(300)
+let t0=time.now()
+var killer=w
+killer.abort()
+var waited=0
+while (writer_ended.load()==0 or reader_ended.load()==0)and waited<500{
+task.sleep(10)
+waited+=1
+}
+report.send("abort ended both halves {writer_ended.load()==1 and reader_ended.load()==1} quickly {time.elapsed(t0).millis()<3000}")
+})
+}
+err(e)=>report.send("split failed {e.text()}")
+}
+}
+fn client(url:Str,o:ws.Options,report:task.Channel[Str],done:Atomic[Int])->Str!net!async{
+match ws.connect_with(url,o){
+ok(c)=>{
+var x=c
+// Reads nothing; pings once the server has stalled.
+let first=report.recv()
+let _p=x.ping(Bytes.of([1,2,3]))
+let second=report.recv()
+// Keep the connection open until the server has finished.
+var waited=0
+while done.load()==0 and waited<500{
+task.sleep(10)
+waited+=1
+}
+"{first.unwrap_or("")}; {second.unwrap_or("")}"
+}
+err(e)=>"connect failed {e.text()}"
+}
+}
+fn run(tag:Str,srv:ws.Server,url_scheme:Str,host:Str,o:ws.Options)!net!async!stdio!time{
+let port=srv.port()
+let sent=Atomic.new(0)
+let report:task.Channel[Str]=task.channel()
+let done=Atomic.new(0)
+let out=task.scope(|s|{
+let sv=s.spawn(||srv.serve(|c|{
+stalled_server(c,sent,report)
+done.store(1)
+}))
+let a=client("{url_scheme}://{host}:{port}/",o,report,done)
+let _l=srv.shutdown(5000)
+let _e=sv.join()
+a
+})
+print("{tag}: {out}")
+}
+fn main()!net!async!stdio!rand!time{
+let plain=ws.listen("127.0.0.1",0).unwrap()
+run("ws",plain,"ws","127.0.0.1",ws.options())
+let(cp,kp)=tls.self_signed(["localhost"]).unwrap()
+let id=tls.identity(cp,kp).unwrap()
+let secure=ws.listen_tls("127.0.0.1",0,id).unwrap()
+var o=ws.options()
+o.tls.roots=tls.pem(cp,"CERTIFICATE")
+run("wss",secure,"wss","localhost",o)
+}

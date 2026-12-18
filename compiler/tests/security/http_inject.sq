@@ -1,0 +1,86 @@
+// 9.286: header and request-line injection through std.http, on the loopback. Each case prints one line.
+use std.http
+use std.io
+use std.net
+use std.task
+fn c(n:Int)->Str{
+"{Char.from_code(n)}"
+}
+fn count(text:Str,part:Str)->Int{
+text.split(part).len()-1
+}
+fn status(text:Str)->Str{
+text.split("\r\n")[0]
+}
+fn kind(r:Res[http.Response,http.Err])->Str{
+match r{
+ok(_)=>"ok"
+err(http.Err.Url(_))=>"url"
+err(http.Err.Bad(_))=>"bad"
+err(_)=>"other"
+}
+}
+// A raw request to a server that answers once with `handler`: the bytes it sent back.
+fn raw(handler:|http.Request|->http.Response)->Str!net!async!io{
+let srv=http.listen("127.0.0.1",0).unwrap().with_timeout(5000)
+let port=srv.port()
+task.scope(|s|{
+let h=s.spawn(||{
+let _r=srv.next(handler)
+0
+})
+let conn=net.connect("127.0.0.1",port).unwrap().with_timeout(5000)
+let _w=conn.write("GET /p HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+let got=conn.read_all().unwrap_or("")
+let _j=h.join()
+got
+})
+}
+// The same over HTTP/2 (h2c with prior knowledge): the status the client sees for an answer with this header value.
+fn h2_status(value:Str)->Str!net!async!io{
+let srv=http.listen("127.0.0.1",0).unwrap().h2().with_timeout(5000)
+let port=srv.port()
+task.scope(|s|{
+let h=s.spawn(||{
+let _r=srv.next(|_req|http.reply(200,"hi").set("x-name",value))
+0
+})
+let got=http.get_h2("http://127.0.0.1:{port}/p")
+let _j=h.join()
+match got{
+ok(r)=>"{r.status}"
+err(_)=>"err"
+}
+})
+}
+pub fn main()!io!net!async{
+io.print("h2 plain {h2_status("fine")}")
+io.print("h2 injected {h2_status("a"+c(13)+c(10)+"x-injected: yes")}")
+// A header value with CR LF (made from the query of a request, say): the answer is a 500, with no second header.
+let a=raw(|_req|http.reply(200,"hi").set("X-Name","bob"+c(13)+c(10)+"X-Injected: yes"))
+io.print("split {status(a)} injected={a.contains("X-Injected")} value={a.contains("bob")}")
+// A name that is not a token, and a NUL in a value.
+let b=raw(|_req|http.reply(200,"hi").set("X Bad","v"))
+io.print("badname {status(b)}")
+let n=raw(|_req|http.reply(200,"hi").set("X-N","a"+c(0)+"b"))
+io.print("nul {status(n)}")
+// A Content-Length of the handler is replaced by the library's.
+let d=raw(|_req|http.reply(200,"hello world").set("Content-Length","5"))
+io.print("length {status(d)} lines={count(d.lower(),"content-length:")} right={d.contains("Content-Length: 11")}")
+// A Connection header of the handler is not written beside the library's.
+let e=raw(|_req|http.reply(200,"hi").set("Connection","close"))
+io.print("connection lines={count(e.lower(),"connection:")}")
+// A Transfer-Encoding that is not chunked.
+let f=raw(|_req|http.reply(200,"hi").set("Transfer-Encoding","gzip"))
+io.print("te {status(f)}")
+// Plain answers are as before, UTF-8 values included.
+let g=raw(|_req|http.reply(200,"hi").set("X-City","İstanbul"))
+io.print("plain {status(g)} city={g.contains("X-City: İstanbul")}")
+// The client refuses a URL with CR LF, a bad method and a bad header, before it connects.
+io.print("url {kind(http.get("http://127.0.0.1:1/p"+c(13)+c(10)+"X-Injected: yes"))}")
+io.print("method {kind(http.send("GET /x HTTP/1.1"+c(13)+c(10)+"X: y"+c(13)+c(10)+c(13)+c(10)+"GET","http://127.0.0.1:1/",[],Bytes.of([])))}")
+io.print("header {kind(http.send("GET","http://127.0.0.1:1/",[("X-A","1"+c(13)+c(10)+"X-Injected: yes")],Bytes.of([])))}")
+io.print("name {kind(http.send("GET","http://127.0.0.1:1/",[("X A","1")],Bytes.of([])))}")
+io.print("h2 url {kind(http.get_h2("http://127.0.0.1:1/p"+c(10)))}")
+io.print("h2 header {kind(http.send_h2("GET","http://127.0.0.1:1/",[("x-a","1"+c(10))],Bytes.of([])))}")
+}

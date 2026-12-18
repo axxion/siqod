@@ -1,0 +1,119 @@
+// Pure 2 MiB Slice Bitmap Allocator (`R4-F-016`):
+// Replaces the leaking bump allocator (`GS_SLICE_CUR`) with exact allocation, release,
+// double-free rejection, and conservation across exec, failed exec, and network ops.
+pub const SLICE_SIZE:U64=2097152
+pub const MAX_SLICES:Int=16
+/// Allocate the lowest free slice bit in `bitmap` (`0..count`).
+/// Returns `(slice_idx, new_bitmap)` or `(-1, bitmap)` if all slices are in use.
+pub fn alloc_slice_bit(bitmap:U64,count:Int)->(Int,U64){
+let lim=if count>MAX_SLICES{MAX_SLICES}else if count<0{0}else{count}
+var i=0
+while i<lim{
+let bit:U64=1<<i.to[U64]()
+if(bitmap&bit)==0{
+return(i,bitmap|bit)
+}
+i+=1
+}
+(-1,bitmap)
+}
+/// Free slice `idx` in `bitmap` (`0..count`), rejecting out-of-range or double-free.
+pub fn free_slice_bit(bitmap:U64,idx:Int,count:Int)->Res[U64,Str]{
+let lim=if count>MAX_SLICES{MAX_SLICES}else{count}
+if idx<0 or idx>=lim{
+return err("slice index out of range")
+}
+let bit:U64=1<<idx.to[U64]()
+if(bitmap&bit)==0{
+return err("double-free of slice")
+}
+ok(bitmap&~bit)
+}
+/// Physical base address of slice `idx`.
+pub fn slice_addr(base:U64,idx:Int)->U64{
+base+(idx.to[U64]()*SLICE_SIZE)
+}
+/// Count how many slices in `0..count` are currently free.
+pub fn free_slice_count(bitmap:U64,count:Int)->Int{
+let lim=if count>MAX_SLICES{MAX_SLICES}else if count<0{0}else{count}
+var free=0
+var i=0
+while i<lim{
+let bit:U64=1<<i.to[U64]()
+if(bitmap&bit)==0{
+free+=1
+}
+i+=1
+}
+free
+}
+test"R4-F-016: slice bitmap allocates 16 slices, rejects 17th, frees and reuses without leak, rejects double-free"{
+var bm:U64=0
+var allocated:List[Int]=[]
+var i=0
+while i<16{
+let r=alloc_slice_bit(bm,16)
+assert r.0==i
+bm=r.1
+allocated.push(r.0)
+i+=1
+}
+assert free_slice_count(bm,16)==0
+assert alloc_slice_bit(bm,16).0==-1
+// Free slice 5, reject double-free of 5, reallocate -> gets 5
+bm=free_slice_bit(bm,5,16).unwrap()
+assert free_slice_bit(bm,5,16).is_err()
+assert free_slice_count(bm,16)==1
+let reused=alloc_slice_bit(bm,16)
+assert reused.0==5
+bm=reused.1
+// Free all 16
+for idx in allocated{
+bm=free_slice_bit(bm,idx,16).unwrap()
+}
+assert bm==0 and free_slice_count(bm,16)==16
+}
+prop"R4-F-016: any sequence of exec, failed exec, and net ops conserves all 16 slices"(seed:U64){
+var s=if seed==0{1}else{seed}
+var bm:U64=0
+var active:List[Int]=[]
+var step=0
+while step<64{
+s=s^(s<<13)
+s=s^(s>>7)
+s=s^(s<<17)
+let op=(s&3).to[Int]()
+if op==0{
+// Successful exec (depth <= 4)
+if active.len()<4{
+let r=alloc_slice_bit(bm,16)
+assert r.0>=0
+bm=r.1
+active.push(r.0)
+}
+}else if op==1{
+// Failed exec: allocate then immediately free
+let r=alloc_slice_bit(bm,16)
+assert r.0>=0
+bm=free_slice_bit(r.1,r.0,16).unwrap()
+}else if op==2{
+// Net op (ping/dns/tcp): allocate while running then immediately free
+let r=alloc_slice_bit(bm,16)
+assert r.0>=0
+bm=free_slice_bit(r.1,r.0,16).unwrap()
+}else{
+// Child exit: pop most recent active slice
+if active.len()>0{
+let last=active.pop().unwrap()
+bm=free_slice_bit(bm,last,16).unwrap()
+}
+}
+assert free_slice_count(bm,16)+active.len()==16
+step+=1
+}
+while active.len()>0{
+let last=active.pop().unwrap()
+bm=free_slice_bit(bm,last,16).unwrap()
+}
+assert bm==0 and free_slice_count(bm,16)==16
+}

@@ -1,0 +1,788 @@
+// ui_lint: the checks of `std.ui` that are computed from the boxes of the tree and from what the painter draws (5.6f10, rules D1 to D12 and M1 to M12 of
+// `docs/ui-design.md` section 13), so that a model that cannot look at a window still finds what a person sees. Codes: `U04nn` for the rule Dn (U0401 near-miss
+// alignment, U0402 text overlap, U0403 touching text, U0405 clipping, U0406 contrast, U0407 target size, U0410 occlusion, U0411 no visible focus, U0412 reflow at 320 pixels)
+// and `U042n` and `U043n` for the rule Mn (U0421 type sizes, U0424 accents, U0425 radii, U0426 alignment, U0432 grid). Errors (they fail a build): D2, D5, D6, D7, D10, D11.
+// Warnings: the rest. Every finding is one line: `code severity #ref role "name": what is wrong. fix: what to do`.
+//
+// What is not measured: ink. A text's box is its advance width by its line height (the font module does not give the bounds of the drawn glyphs), so D2 and D3
+// work on advance boxes: a text that overlaps another by its side bearings only is not reported, and two texts that touch by their boxes are D3 (a warning). D8 (line
+// length), D9 (line height) and M2, M3, M7 to M11 are not implemented here: the layout never gives a line height off the 4 px grid, and the rest are reports, not gates.
+
+/// One thing wrong with a screen.
+pub struct Finding{
+pub code:Str
+pub error:Bool
+pub node:Int
+pub id:Str
+pub role:Str
+pub name:Str
+pub msg:Str
+pub fix:Str
+}
+
+impl ui_lint.Finding{
+/// The line a person or a model reads: code, severity, node, what and how to fix it.
+pub fn line(self)->Str{
+let who=if self.node<0{"screen"}else{"#{self.id} {self.role} \"{self.name}\""}
+"{self.code} {if self.error{"error"}else{"warning"}} {who}: {self.msg}. fix: {self.fix}"
+}
+}
+
+/// One pair of colours the painter drew, with the least ratio it must reach.
+pub struct Pair{
+pub node:Int
+pub what:Str
+pub fg:gfx.Color
+pub bg:gfx.Color
+pub least:Float
+pub ratio:Float
+pub disabled:Bool
+}
+
+struct Env{
+nodes:List[ui_node.Node]
+strs:List[Str]
+overlays:List[Int]
+live:List[Bool]
+font:gfx.Font
+th:ui_theme.Theme
+touch:Bool
+w:Int
+h:Int
+}
+
+fn make(code:Str,error:Bool,e:ui_lint.Env,node:Int,msg:Str,fix:Str)->ui_lint.Finding{
+if node<0{
+return ui_lint.Finding{code:code,error:error,node:-1,id:"",role:"",name:"",msg:msg,fix:fix}
+}
+let n=e.nodes[node]
+ui_lint.Finding{code:code,error:error,node:node,id:ui_node.short_id(n.id),role:n.role(),name:ui_node.safe(e.strs[n.name],40),msg:msg,fix:fix}
+}
+
+/// The nodes that are on the screen: not hidden, and not inside a hidden node.
+fn live_nodes(nodes:List[ui_node.Node])->List[Bool]{
+var live:List[Bool]=[]
+for i in 0..nodes.len(){
+live.push(false)
+}
+if nodes.is_empty(){
+return live
+}
+var stack=[0]
+while not stack.is_empty(){
+let i=stack.pop().unwrap()
+if nodes[i].flags&2!=0{
+continue
+}
+live[i]=true
+var c=nodes[i].first
+while c>=0{
+stack.push(c)
+c=nodes[c].next
+}
+}
+live
+}
+
+fn env_of(u:ui.Ui)->ui_lint.Env{
+let nodes=u.nodes()
+let size=u.surface_size()
+ui_lint.Env{nodes:nodes,strs:u.texts(),overlays:u.overlay_nodes(),live:ui_lint.live_nodes(nodes),font:u.font(),th:u.theme(),touch:u.is_touch(),w:size.0,h:size.1}
+}
+
+fn tw(e:ui_lint.Env,s:Str,size:Int)->Int{
+e.font.measure(s,size.to[Float]()).ceil().to[Int]()
+}
+
+fn has_modal(e:ui_lint.Env)->Bool{
+for o in e.overlays{
+if e.nodes[o].flags&65536!=0 and e.nodes[o].flags&2==0{
+return true
+}
+}
+false
+}
+
+// ---- D5: clipping and cut text ----
+/// The boxes that leave their parent or the surface, and the texts the painter cuts: `code` is the code of the findings (U0405, or U0412 for the narrow pass).
+fn clipping(e:ui_lint.Env,code:Str,error:Bool)->List[ui_lint.Finding]{
+var out:List[ui_lint.Finding]=[]
+var told:Map[Int,Int]=Map.new()
+for i in 1..e.nodes.len(){
+let n=e.nodes[i]
+if not e.live[i]{
+continue
+}
+let par=e.nodes[n.parent]
+let overlay=n.flags&32768!=0
+let pk=par.kind
+let scrolled=pk==5 or pk==21 or pk==25 or pk==33 or pk==3
+if overlay{
+if n.x<0 or n.y<0 or n.x+n.w>e.w or n.y+n.h>e.h{
+out.push(ui_lint.make(code,error,e,i,"the box ({n.x},{n.y} {n.w}x{n.h}) leaves the surface {e.w}x{e.h}","make it smaller or place it inside the surface"))
+}
+}else if not scrolled and n.w>0 and n.h>0{
+let over_r=n.x+n.w-(par.x+par.w)
+let over_b=n.y+n.h-(par.y+par.h)
+if n.x<par.x or n.y<par.y or over_r>0 or over_b>0{
+let seen=told.get_or(n.parent,0)
+told.insert(n.parent,seen+1)
+if seen>0{
+continue
+}
+let how=if over_r>0{"{over_r} px past the right edge"}else if over_b>0{"{over_b} px past the bottom edge"}else{"outside the top or left edge"}
+out.push(ui_lint.make(code,error,e,i,"the box is {how} of its parent (clipped, and a pointer cannot reach what is outside)","let the row wrap (`wrap()`), shrink the child (`shrink(1)`), or give the parent room"))
+}
+}
+let sl=ui_node.slot(n)
+if sl.fits and sl.s!=0{
+let t=e.strs[sl.s]
+let wd=ui_lint.tw(e,t,sl.size)
+if wd>sl.room{
+out.push(ui_lint.make(code,error,e,i,"the text \"{ui_node.safe(t,40)}\" needs {wd} px and has {sl.room}: it is drawn cut with an ellipsis","widen the control, wrap the text (`paragraph`) or shorten it"))
+}
+}
+}
+out
+}
+
+// ---- D7: target size ----
+fn targets(e:ui_lint.Env)->List[ui_lint.Finding]{
+var out:List[ui_lint.Finding]=[]
+let least=if e.touch{44}else{32}
+for i in 1..e.nodes.len(){
+let n=e.nodes[i]
+if not e.live[i] or n.flags&4096==0 or n.flags&1!=0 or not ui_node.operable(n.kind){
+continue
+}
+let m=math.min(n.w,n.h)
+if m<least{
+out.push(ui_lint.make("U0407",true,e,i,"the target is {n.w}x{n.h} px (at least {least} for {if e.touch{"touch"}else{"a pointer"}})","make the control {least} px high at least (`h({least})`) or use the standard size"))
+}
+}
+out
+}
+
+// ---- D10: occlusion and overlapping siblings ----
+fn occlusion(e:ui_lint.Env,skip:List[Bool])->List[ui_lint.Finding]{
+var out:List[ui_lint.Finding]=[]
+let modal=ui_lint.has_modal(e)
+for i in 1..e.nodes.len(){
+let n=e.nodes[i]
+if not e.live[i] or skip[i] or n.flags&4096==0 or n.flags&1!=0 or not ui_node.operable(n.kind) or n.w<12 or n.h<12{
+continue
+}
+if modal{
+var inside_modal=false
+for o in e.overlays{
+if e.nodes[o].flags&65536!=0 and ui_node.inside(e.nodes,i,o){
+inside_modal=true
+}
+}
+if not inside_modal{
+continue
+}
+}
+let probes=[(n.x+n.w/2,n.y+n.h/2),(n.x+4,n.y+4),(n.x+n.w-5,n.y+4),(n.x+4,n.y+n.h-5),(n.x+n.w-5,n.y+n.h-5)]
+var by=-1
+let pk=e.nodes[n.parent].kind
+let scrolled=pk==5 or pk==21 or pk==25
+for pr in probes{
+if scrolled and not e.nodes[n.parent].contains(pr.0,pr.1){
+continue
+}
+let h=ui_node.hit(e.nodes,e.overlays,pr.0,pr.1)
+// a menu or a dialog covers what is under it on purpose; a toast over a control is a defect
+if h>=0 and not ui_node.inside(e.nodes,h,i) and not ui_lint.covers_on_purpose(e,h){
+by=h
+break
+}
+}
+if by>=0{
+let o=e.nodes[by]
+out.push(ui_lint.make("U0410",true,e,i,"it is covered by the {o.role()} \"{ui_node.safe(e.strs[o.name],30)}\" at ({o.x},{o.y} {o.w}x{o.h})","move one of them or make the covering box smaller"))
+}
+}
+// siblings of a flow container that overlap
+for p in 0..e.nodes.len(){
+let pn=e.nodes[p]
+if not e.live[p] or pn.kind==3 or pn.kind==5 or pn.kind==21 or pn.kind==25 or pn.kind==33{
+continue
+}
+var kids:List[Int]=[]
+var c=pn.first
+while c>=0{
+if e.live[c] and e.nodes[c].flags&32768==0 and e.nodes[c].w>0 and e.nodes[c].h>0{
+kids.push(c)
+}
+c=e.nodes[c].next
+}
+for a in 0..kids.len(){
+for b in a+1..kids.len(){
+let x=e.nodes[kids[a]]
+let y=e.nodes[kids[b]]
+let ox=math.min(x.x+x.w,y.x+y.w)-math.max(x.x,y.x)
+let oy=math.min(x.y+x.h,y.y+y.h)-math.max(x.y,y.y)
+if ox>0 and oy>0 and not skip[kids[a]] and not skip[kids[b]]{
+out.push(ui_lint.make("U0410",true,e,kids[b],"it overlaps its neighbour {y.role()} by {ox}x{oy} px","give the container a size that holds both, or use a `stack` on purpose"))
+}
+}
+}
+}
+out
+}
+
+/// Whether the node `h` is, or is inside, a menu or a dialog: they are drawn over the page on purpose.
+fn covers_on_purpose(e:ui_lint.Env,h:Int)->Bool{
+var k=h
+while k>=0{
+let kd=e.nodes[k].kind
+if kd==33 or kd==23{
+return true
+}
+k=e.nodes[k].parent
+}
+false
+}
+
+// ---- D2, D3: text boxes ----
+struct TextBox{
+node:Int
+x:Int
+y:Int
+w:Int
+h:Int
+}
+fn text_boxes(e:ui_lint.Env)->List[ui_lint.TextBox]{
+var out:List[ui_lint.TextBox]=[]
+for i in 1..e.nodes.len(){
+let n=e.nodes[i]
+if not e.live[i] or n.w<=0 or n.flags&32768!=0 and n.kind!=24 and n.kind!=23 and n.kind!=33{
+continue
+}
+let sl=ui_node.slot(n)
+let pk=e.nodes[n.parent].kind
+let par=e.nodes[n.parent]
+let clipped_out=(pk==5 or pk==21 or pk==25) and (n.y<par.y or n.y+n.h>par.y+par.h)
+if sl.s!=0 and sl.room>0 and not clipped_out{
+let wd=math.min(ui_lint.tw(e,e.strs[sl.s],sl.size),sl.room)
+let lh=ui_layout.line(sl.size)
+var by=n.h
+if sl.bh>0{
+by=sl.bh
+}
+var top=n.y
+if n.kind==17{
+let lab=if n.text!=0{24}else{0}
+let hn=if n.hint!=0{24}else{0}
+by=n.h-lab-hn
+top=n.y+lab
+}
+let x=if sl.centred{n.x+(n.w-wd)/2}else{n.x+sl.dx}
+out.push(ui_lint.TextBox{node:i,x:x,y:top+(by-lh)/2,w:wd,h:lh})
+}
+if n.hint!=0 and (n.kind==16 or n.kind==17){
+let hs=ui_node.hint_slot(n)
+let wd=math.min(ui_lint.tw(e,e.strs[hs.s],hs.size),hs.room)
+out.push(ui_lint.TextBox{node:i,x:n.x+hs.dx,y:n.y+n.h-24+2,w:wd,h:20})
+}
+if (n.kind==14 or n.kind==15) and n.text!=0 and n.value!=0{
+let wd=ui_lint.tw(e,e.strs[n.value],14)
+out.push(ui_lint.TextBox{node:i,x:n.x+n.w-wd,y:n.y,w:wd,h:20})
+}
+}
+out
+}
+fn text_overlap(e:ui_lint.Env)->List[ui_lint.Finding]{
+var out:List[ui_lint.Finding]=[]
+let boxes=ui_lint.text_boxes(e)
+// texts that are under a modal dialog's scrim are not read together with the dialog's
+let modal=ui_lint.has_modal(e)
+for a in 0..boxes.len(){
+for b in a+1..boxes.len(){
+let x=boxes[a]
+let y=boxes[b]
+if x.node==y.node and not (e.nodes[x.node].kind==14 or e.nodes[x.node].kind==15){
+continue
+}
+if modal{
+let ma=ui_lint.under_modal(e,x.node)
+let mb=ui_lint.under_modal(e,y.node)
+if ma!=mb{
+continue
+}
+}
+if ui_lint.covers_on_purpose(e,x.node)!=ui_lint.covers_on_purpose(e,y.node){
+continue
+}
+let ox=math.min(x.x+x.w,y.x+y.w)-math.max(x.x,y.x)
+let oy=math.min(x.y+x.h,y.y+y.h)-math.max(x.y,y.y)
+if ox>0 and oy>0{
+out.push(ui_lint.make("U0402",true,e,y.node,"its text overlaps the text of the {e.nodes[x.node].role()} \"{ui_node.safe(e.strs[e.nodes[x.node].name],30)}\" by {ox}x{oy} px","separate the two texts: put them in a row or a column with a gap"))
+}else if oy>=(math.min(x.h,y.h))/2 and ox<=0 and ox>-2{
+out.push(ui_lint.make("U0403",false,e,y.node,"its text touches the text of the {e.nodes[x.node].role()} \"{ui_node.safe(e.strs[e.nodes[x.node].name],30)}\" (the boxes are {-ox} px apart)","leave at least a 4 px `gap` between them"))
+}
+}
+}
+out
+}
+/// Whether the node is outside every modal overlay (what the scrim covers).
+fn under_modal(e:ui_lint.Env,i:Int)->Bool{
+for o in e.overlays{
+if e.nodes[o].flags&65536!=0 and ui_node.inside(e.nodes,i,o){
+return false
+}
+}
+true
+}
+
+// ---- D1 and M6: near misses ----
+fn near(a:Int,b:Int)->Bool{
+let d=if a>b{a-b}else{b-a}
+d>=1 and d<=3
+}
+fn alignment(e:ui_lint.Env)->List[ui_lint.Finding]{
+var out:List[ui_lint.Finding]=[]
+for p in 0..e.nodes.len(){
+let pn=e.nodes[p]
+if not e.live[p] or pn.kind==3 or pn.kind==5 or pn.kind==21 or pn.kind==25 or pn.kind==4{
+continue
+}
+let row=pn.kind==2 or pn.kind==19 or pn.kind==26
+var kids:List[Int]=[]
+var c=pn.first
+while c>=0{
+if e.live[c] and e.nodes[c].flags&32768==0 and e.nodes[c].w>0 and e.nodes[c].h>0{
+kids.push(c)
+}
+c=e.nodes[c].next
+}
+for a in 0..kids.len(){
+for b in a+1..kids.len(){
+let x=e.nodes[kids[a]]
+let y=e.nodes[kids[b]]
+var miss=false
+if row{
+// tops, middles and bottoms: some pair within 3 px but none equal
+let ta=x.y
+let tb=y.y
+let ma=x.y*2+x.h
+let mb=y.y*2+y.h
+let ba=x.y+x.h
+let bb=y.y+y.h
+let any_equal=ta==tb or ma==mb or ba==bb
+let any_near=ui_lint.near(ta,tb) or ui_lint.near(ba,bb) or (ma!=mb and (if ma>mb{ma-mb}else{mb-ma})<=3)
+miss=any_near and not any_equal
+}else{
+let la=x.x
+let lb=y.x
+let ma=x.x*2+x.w
+let mb=y.x*2+y.w
+let ra=x.x+x.w
+let rb=y.x+y.w
+let any_equal=la==lb or ma==mb or ra==rb
+let any_near=ui_lint.near(la,lb) or ui_lint.near(ra,rb) or (ma!=mb and (if ma>mb{ma-mb}else{mb-ma})<=3)
+miss=any_near and not any_equal
+}
+if miss{
+out.push(ui_lint.make("U0401",false,e,kids[b],"it is almost aligned with its neighbour {x.role()} \"{ui_node.safe(e.strs[x.name],30)}\" ({if row{"by "}else{"by "}}{if row{y.y-x.y}else{y.x-x.x}} px off)","give both the same edge: same padding, same `align`"))
+}
+}
+}
+}
+out
+}
+/// M6: the left edges of the leaves of the whole screen: two that are 1 to 3 px apart are a near miss in the alignment of the screen.
+fn edges(e:ui_lint.Env)->List[ui_lint.Finding]{
+var out:List[ui_lint.Finding]=[]
+var xs:List[Int]=[]
+var who:List[Int]=[]
+for i in 1..e.nodes.len(){
+let n=e.nodes[i]
+if not e.live[i] or n.first>=0 or n.w<=0 or n.flags&32768!=0 or n.kind==28 or n.kind==29{
+continue
+}
+if ui_lint.under_modal(e,i) and ui_lint.has_modal(e){
+continue
+}
+if not xs.contains(n.x){
+xs.push(n.x)
+who.push(i)
+}
+}
+for a in 0..xs.len(){
+for b in a+1..xs.len(){
+if ui_lint.near(xs[a],xs[b]){
+out.push(ui_lint.make("U0426",false,e,who[b],"its left edge x={xs[b]} is {if xs[b]>xs[a]{xs[b]-xs[a]}else{xs[a]-xs[b]}} px from another left edge on the screen (x={xs[a]})","use the same padding for both so the screen has one column of left edges"))
+}
+}
+}
+out
+}
+
+// ---- M1, M4, M5, M12 ----
+fn type_sizes(e:ui_lint.Env)->List[ui_lint.Finding]{
+var out:List[ui_lint.Finding]=[]
+var seen:List[Int]=[]
+for i in 1..e.nodes.len(){
+let n=e.nodes[i]
+if not e.live[i]{
+continue
+}
+let sl=ui_node.slot(n)
+let sz=if sl.s!=0{sl.size}else if n.kind==31{-1}else{-1}
+if sz>0 and not seen.contains(sz){
+seen.push(sz)
+if not ui_theme.scale().contains(sz){
+out.push(ui_lint.make("U0421",false,e,i,"the type size {sz} is not on the scale {ui_theme.scale()}","use `size(16)` or another size of the scale"))
+}
+}
+}
+if seen.len()>5{
+out.push(ui_lint.make("U0421",false,e,-1,"{seen.len()} type sizes on one screen ({seen}); five are enough","drop a size: a hierarchy needs about four"))
+}
+out
+}
+fn accents(e:ui_lint.Env)->List[ui_lint.Finding]{
+var out:List[ui_lint.Finding]=[]
+for p in 0..e.nodes.len(){
+if not e.live[p]{
+continue
+}
+var primaries=0
+var second=-1
+var c=e.nodes[p].first
+while c>=0{
+let k=e.nodes[c]
+if e.live[c] and k.kind==9 and k.variant==0 and k.flags&1==0{
+primaries+=1
+if primaries==2{
+second=c
+}
+}
+c=k.next
+}
+if second>=0{
+out.push(ui_lint.make("U0424",false,e,second,"a second primary button in the same group ({primaries} in all)","one primary action a region: make the others `button` or `ghost`"))
+}
+}
+out
+}
+fn grid(e:ui_lint.Env)->List[ui_lint.Finding]{
+var total=0
+var on=0
+for i in 1..e.nodes.len(){
+let n=e.nodes[i]
+if not e.live[i]{
+continue
+}
+let vals=[n.pad_l,n.pad_t,n.pad_r,n.pad_b,n.gap,n.sw,n.sh]
+for v in vals{
+if v>0{
+total+=1
+if v%4==0{
+on+=1
+}
+}
+}
+}
+if total>0 and on*100<total*95{
+return [ui_lint.make("U0432",false,e,-1,"only {on} of {total} paddings, gaps and fixed sizes are multiples of 4","use the spacing steps 4 8 12 16 24 32 48")]
+}
+[]
+}
+/// M5: the radii the painter used (`rec` from `Ui.trace`): every one a step of the radius family or a pill; at most three steps.
+fn radii(e:ui_lint.Env,rec:List[ui_paint.Rec])->List[ui_lint.Finding]{
+var out:List[ui_lint.Finding]=[]
+var steps:List[Int]=[]
+for r in rec{
+if r.k==1 and r.r>0 and r.r*2<math.min(r.w,r.h){
+if not steps.contains(r.r){
+steps.push(r.r)
+}
+}
+}
+for s in steps{
+if s!=4 and s!=8 and s!=16{
+out.push(ui_lint.make("U0425",false,e,-1,"a corner radius of {s} px is not in the family 4 8 16 (and the pill)","draw it with `ui_theme.radius(step)`"))
+}
+}
+if steps.len()>3{
+out.push(ui_lint.make("U0425",false,e,-1,"{steps.len()} different corner radii ({steps}); three at most","use one radius per kind of thing"))
+}
+out
+}
+
+// ---- D6 and D11: from what the painter drew ----
+/// The name of a colour among the tokens of the theme (its hex when it is none).
+pub fn token(th:ui_theme.Theme,c:gfx.Color)->Str{
+let names=[("bg",th.bg),("surface",th.surface),("surface_alt",th.surface_alt),("sunken",th.sunken),("divider",th.divider),("control_border",th.control_border),("text",th.text),("muted",th.muted),("accent",th.accent),("accent_hover",th.accent_hover),("accent_press",th.accent_press),("on_accent",th.on_accent),("accent_soft",th.accent_soft),("on_accent_soft",th.on_accent_soft),("success",th.success),("success_soft",th.success_soft),("warning",th.warning),("warning_soft",th.warning_soft),("error",th.error),("error_soft",th.error_soft),("on_error",th.on_error),("error_hover",th.error_hover),("error_press",th.error_press),("focus",th.focus),("disabled_fill",th.disabled_fill),("hover_fill",th.hover_fill),("press_fill",th.press_fill),("track",th.track)]
+for t in names{
+if t.1==c{
+return t.0
+}
+}
+"#{c.r}.{c.g}.{c.b}"
+}
+
+/// The colour under the point `px`, `py` at the time record `upto` was drawn: the fills before it that cover the point, laid one over the other. `none` when
+/// nothing covers it or a translucent fill (a scrim) is drawn over it afterwards.
+fn backdrop(rec:List[ui_paint.Rec],upto:Int,px:Int,py:Int)->Opt[gfx.Color]{
+var cur:Opt[gfx.Color]=none
+for j in 0..rec.len(){
+let r=rec[j]
+if r.k!=1 or not(px>=r.x and py>=r.y and px<r.x+r.w and py<r.y+r.h){
+continue
+}
+if j>upto{
+if r.c.a<255{
+return none
+}
+continue
+}
+if r.c.a==255{
+cur=some(r.c)
+}else{
+match cur{
+some(under)=>{
+cur=some(ui_theme.blend(r.c,under))
+}
+none=>{}
+}
+}
+}
+cur
+}
+
+/// The pairs of colours the painter drew in the trace `rec`: each text against the colour under it (4.5:1), each border, mark and focus ring against the colours
+/// next to it (3:1), read from the drawing itself so that no list of pairs can go stale.
+pub fn pairs(e_th:ui_theme.Theme,nodes:List[ui_node.Node],rec:List[ui_paint.Rec])->List[ui_lint.Pair]{
+let table=gfx.srgb_to_linear()
+var out:List[ui_lint.Pair]=[]
+var at=0
+for j in 0..rec.len(){
+let r=rec[j]
+if r.k==0{
+at=r.n
+continue
+}
+if r.k==1{
+continue
+}
+let dis=nodes[at].flags&1!=0
+var probes:List[(Int,Int,Str)]=[]
+var least=3.0
+if r.k==2{
+least=4.5
+probes.push((r.x+r.w/2,r.y+r.h/2,"text"))
+}else if r.k==3{
+probes.push((r.x+r.w/2,r.y+r.r,"border on"))
+probes.push((r.x+r.w/2,r.y-1,"border beside"))
+}else if r.k==4{
+probes.push((r.x+r.w/2,r.y+r.h/2,"mark"))
+}else{
+probes.push((r.x+r.w/2,r.y+1,"ring"))
+}
+for pr in probes{
+match ui_lint.backdrop(rec,j,pr.0,pr.1){
+some(bg)=>{
+let fg=if r.c.a<255{ui_theme.blend(r.c,bg)}else{r.c}
+out.push(ui_lint.Pair{node:at,what:"{pr.2} {r.t}",fg:r.c,bg:bg,least:least,ratio:ui_theme.ratio(table,fg,bg),disabled:dis})
+}
+none=>{}
+}
+}
+}
+out
+}
+
+fn contrast(e:ui_lint.Env,rec:List[ui_paint.Rec])->List[ui_lint.Finding]{
+var out:List[ui_lint.Finding]=[]
+var told:List[Str]=[]
+for p in ui_lint.pairs(e.th,e.nodes,rec){
+// a disabled control's marks are not what identifies it (it is flat on purpose); its text is held to 4.5 all the same
+if p.ratio<p.least and (not p.disabled or p.least>4.0){
+let key="{p.node} {p.what} {p.fg.r}{p.fg.g}{p.fg.b}{p.bg.r}{p.bg.g}{p.bg.b}"
+if not told.contains(key){
+told.push(key)
+let r10=(p.ratio*10.0).round().to[Int]()
+out.push(ui_lint.make("U0406",true,e,p.node,"{p.what}: {ui_lint.token(e.th,p.fg)} on {ui_lint.token(e.th,p.bg)} is {r10/10}.{r10%10}:1, needs {p.least}","use a pair of the theme that reaches {p.least}:1 (see `Theme.checks()`)"))
+}
+}
+}
+out
+}
+/// D11: every operable node, drawn as if it had the focus, must draw a ring.
+fn focus_rings(e:ui_lint.Env,rec:List[ui_paint.Rec])->List[ui_lint.Finding]{
+var out:List[ui_lint.Finding]=[]
+var has:List[Int]=[]
+var at=0
+for r in rec{
+if r.k==0{
+at=r.n
+}else if r.k==5 and not has.contains(at){
+has.push(at)
+}
+}
+for i in 1..e.nodes.len(){
+let n=e.nodes[i]
+if e.live[i] and n.flags&4096!=0 and n.flags&1==0 and not has.contains(i){
+out.push(ui_lint.make("U0411",true,e,i,"no focus ring is drawn when it has the focus","draw `ring` for this kind of node in `ui_paint`"))
+}
+}
+out
+}
+
+/// The pairs the painter drew for the last frame, as `(what, fg token, bg token, least, ratio)` lines; `undeclared` of a theme lists those `Theme.checks()` does not have.
+pub fn drawn(u:ui.Ui)->List[ui_lint.Pair]{
+let a=u.trace(false)
+let b=u.trace(true)
+var all=ui_lint.pairs(u.theme(),u.nodes(),a)
+for p in ui_lint.pairs(u.theme(),u.nodes(),b){
+all.push(p)
+}
+all
+}
+/// The drawn pairs that are not in `Theme.checks()` with the same colours and at least the same ratio (a pair that is drawn and not checked is a pair nobody looked at).
+pub fn undeclared(u:ui.Ui)->List[Str]{
+let th=u.theme()
+let checks=th.checks()
+var out:List[Str]=[]
+for p in ui_lint.drawn(u){
+if p.disabled and p.least<4.0{
+continue
+}
+var found=false
+for c in checks{
+if c.fg==p.fg and c.bg==p.bg and c.least>=p.least{
+found=true
+}
+}
+let name="{ui_lint.token(th,p.fg)} on {ui_lint.token(th,p.bg)} ({p.least})"
+if not found and not out.contains(name){
+out.push(name)
+}
+}
+out
+}
+
+// ---- the whole check ----
+/// Every finding for the last frame of `u`: errors first in the order of the rules, then the warnings.
+pub fn check(u:ui.Ui)->List[ui_lint.Finding]{
+let e=ui_lint.env_of(u)
+var all:List[ui_lint.Finding]=[]
+let clip=ui_lint.clipping(e,"U0405",true)
+var skip:List[Bool]=[]
+for i in 0..e.nodes.len(){
+skip.push(false)
+}
+for f in clip{
+if f.node>=0{
+skip[f.node]=true
+}
+}
+for f in clip{
+all.push(f)
+}
+for f in ui_lint.text_overlap(e){
+all.push(f)
+}
+for f in ui_lint.targets(e){
+all.push(f)
+}
+for f in ui_lint.occlusion(e,skip){
+all.push(f)
+}
+let rec=u.trace(false)
+for f in ui_lint.contrast(e,rec){
+all.push(f)
+}
+for f in ui_lint.contrast(e,u.trace(true)){
+var dup=false
+for g in all{
+if g.code==f.code and g.node==f.node and g.msg==f.msg{
+dup=true
+}
+}
+if not dup{
+all.push(f)
+}
+}
+for f in ui_lint.focus_rings(e,u.trace(true)){
+all.push(f)
+}
+for f in ui_lint.alignment(e){
+all.push(f)
+}
+for f in ui_lint.edges(e){
+all.push(f)
+}
+for f in ui_lint.type_sizes(e){
+all.push(f)
+}
+for f in ui_lint.accents(e){
+all.push(f)
+}
+for f in ui_lint.radii(e,rec){
+all.push(f)
+}
+for f in ui_lint.grid(e){
+all.push(f)
+}
+var errors:List[ui_lint.Finding]=[]
+var warnings:List[ui_lint.Finding]=[]
+for f in all{
+if f.error{
+errors.push(f)
+}else{
+warnings.push(f)
+}
+}
+for f in warnings{
+errors.push(f)
+}
+errors
+}
+
+/// D12: the screen at 320 logical pixels wide must still hold: the findings of the clipping rule there, as warnings with the code U0412.
+pub fn reflow(u:ui.Ui)->List[ui_lint.Finding]{
+let e=ui_lint.env_of(u)
+ui_lint.clipping(e,"U0412",false)
+}
+
+/// The findings as lines.
+pub fn lines(fs:List[ui_lint.Finding])->List[Str]{
+fs.map(|f| f.line())
+}
+/// The number of errors among the findings.
+pub fn errors(fs:List[ui_lint.Finding])->Int{
+var n=0
+for f in fs{
+if f.error{
+n+=1
+}
+}
+n
+}
+
+/// A screen built by `body` at `w` by `h` in the theme `theme` (0 light, 1 dark, 2 contrast), checked, and again at 320 wide for the reflow rule; one line a finding,
+/// the screen's name first. The function a program calls from its `main` for `siq ui check`.
+pub fn screen(name:Str,w:Int,h:Int,theme:Int,touch:Bool,body:|ui.Ui|->()!ui)->List[ui_lint.Finding]!ui{
+let u=ui.Ui.new(w,h)
+u.set_theme(ui_theme.Theme.of_mode(theme))
+u.set_touch(touch)
+u.begin()
+body(u)
+u.finish()
+var out=ui_lint.check(u)
+let n=ui.Ui.new(320,h)
+n.set_theme(ui_theme.Theme.of_mode(theme))
+n.set_touch(touch)
+n.begin()
+body(n)
+n.finish()
+for f in ui_lint.reflow(n){
+out.push(f)
+}
+out
+}

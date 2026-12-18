@@ -1,0 +1,131 @@
+// Ring 3 bare-metal bridge connecting `os/libs/coreutils` + `os/libs/ulib` (`KernelSys`)
+// to the real SiqodOS kernel syscall table (`SYS_WRITE`, `SYS_EXIT`) and `USER_IPC_VA` VFS/cas_fs IPC.
+use std.bytebuf
+use kernel_core.syscall
+use ulib
+use ulib.kernel_sys
+use coreutils
+const IPC:U64=0x00000080005F0000
+fn ipc_write_str(off:U64,s:Str)!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+off)
+var i=0
+while i<s.byte_len(){
+p.offset(i).write_volatile(s.byte_at(i).to[U8]())
+i+=1
+}
+}
+}
+fn ipc_read_bytes(off:U64,len:Int)->Bytes!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+off)
+var b=bytebuf.new()
+var i=0
+while i<len and i<192{
+b.push(p.offset(i).read_volatile().to[Int]())
+i+=1
+}
+b.finish()
+}
+}
+fn ipc_call(op:U64,s0:Str,s1:Str)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+ipc_write_str(64,s0)
+ipc_write_str(256,s1)
+h.offset(0).write_volatile(op)
+h.offset(2).write_volatile(s0.byte_len().to[U64]())
+h.offset(3).write_volatile(s1.byte_len().to[U64]())
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+fn split_words(line:Str)->List[Str]{
+var out:List[Str]=[]
+var i=0
+let n=line.byte_len()
+while i<n{
+while i<n and line.byte_at(i)==32{
+i+=1
+}
+if i>=n{
+break
+}
+var b=bytebuf.new()
+while i<n and line.byte_at(i)!=32{
+b.push(line.byte_at(i))
+i+=1
+}
+out.push(b.finish().text().unwrap_or(""))
+}
+out
+}
+fn strip_slash(p:Str)->Str{
+if p.starts_with("/"){
+p[1..p.len()]
+}else{
+p
+}
+}
+fn write_console_chunks(bs:Bytes)!io{
+let max_chunk=syscall.MAX_IPC_INLINE.to[Int]()
+var off=0
+while off<bs.len(){
+let end=min(bs.len(),off+max_chunk)
+let chunk=bs.slice(off,end)
+match chunk.text(){
+some(s)=>io.write(s)
+none=>{}
+}
+off=end
+}
+}
+/// Execute `tool_name` (`cat`, `ls`, `echo`, `wc`, `grep`) in Ring 3:
+/// 1. Reads child argv from `USER_IPC_VA+256` (populated by `shell` `run`).
+/// 2. Hydrates live VFS/`cas_fs` entries/files via real kernel IPC (`IPC_FS_LS` / `IPC_FS_READ`).
+/// 3. Dispatches through `coreutils.run_sys` -> `ulib.kernel_sys.KernelSys` -> `kernel_core.syscall`.
+/// 4. Flushes `SYS_WRITE` chunks to COM1 via `io.write` and exits via `SYS_EXIT` (`proc.exit`).
+pub fn exec_tool(tool_name:Str)!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+let arg_len=h.offset(3).read_volatile().to[Int]()
+let raw_args=if arg_len>0 and arg_len<=192{
+ipc_read_bytes(256,arg_len).text().unwrap_or("")
+}else{
+""
+}
+let args=split_words(raw_args)
+var ksys=kernel_sys.new_kernel_sys(kernel_sys.new_mock_transport())
+if tool_name=="ls"{
+let n=ipc_call(kernel_sys.IPC_FS_LS,"","")
+if not kernel_sys.is_kernel_err(n)and n>0{
+let list_str=ipc_read_bytes(64,n.to[Int]()).text().unwrap_or("")
+for fname in list_str.split(","){
+if fname!=""{
+ksys.transport.files[fname]=Bytes.of([])
+}
+}
+}
+}else if tool_name=="cat"or tool_name=="wc"or tool_name=="grep"{
+let parsed=ulib.parse(args)
+let skip=if tool_name=="grep"{1}else{0}
+for farg in parsed.rest.drop(skip){
+if farg!="-"{
+let rel=strip_slash(ulib.resolve("/",farg))
+if rel!=""{
+let rlen=ipc_call(kernel_sys.IPC_FS_READ,rel,"")
+if not kernel_sys.is_kernel_err(rlen){
+ksys.transport.files[rel]=ipc_read_bytes(64,rlen.to[Int]())
+}
+}
+}
+}
+}
+let rc=coreutils.run_sys(tool_name,args,mut ksys)
+if ksys.transport.output.len()>0{
+write_console_chunks(ksys.transport.output)
+}
+let _=ksys.exit(rc)
+proc.exit(rc)
+}
+}

@@ -1,0 +1,635 @@
+// Minimal TCP codec & connection state machine (RFC 9293):
+// 3-way SYN/SYN-ACK/ACK handshake, sequence/ack tracking, fixed 4096-byte window,
+// retransmission timer on packet loss, and clean 4-way FIN teardown.
+use std.bytebuf
+use pkg.eth_arp
+use pkg.ipv4_icmp
+pub const TCP_MIN_HDR:Int=20
+pub const TCP_FIXED_WIN:U16=4096
+pub const TCP_BASE_RTO:U64=5
+pub const TCP_MAX_RTO:U64=160
+pub const TCP_MAX_RETRANSMITS:Int=5
+pub const TCP_MSL_TICKS:U64=30
+pub const TCP_PERSIST_TICKS:U64=10
+pub const TCP_CHALLENGE_ACK_LIMIT:Int=3
+pub const TCP_FIN:U8=0x01
+pub const TCP_SYN:U8=0x02
+pub const TCP_RST:U8=0x04
+pub const TCP_PSH:U8=0x08
+pub const TCP_ACK:U8=0x10
+@derive(Eq,Show)
+pub struct TcpSegment{
+pub src_port:U16
+pub dst_port:U16
+pub seq:U32
+pub ack:U32
+pub flags:U8
+pub window:U16
+pub payload:Bytes
+}
+pub fn encode_tcp(src:eth_arp.Ipv4Addr,dst:eth_arp.Ipv4Addr,s:TcpSegment)->Res[Bytes,Str]{
+if s.payload.len()>1460{
+return err("TCP segment payload exceeds 1460-byte MSS")
+}
+var b=bytebuf.new()
+b.put_u16_be(s.src_port.to[Int]())
+b.put_u16_be(s.dst_port.to[Int]())
+b.put_u32_be(s.seq.to[Int]())
+b.put_u32_be(s.ack.to[Int]())
+b.push(0x50) // data offset = 5 words (20 bytes)
+b.push(s.flags.to[Int]())
+b.put_u16_be(s.window.to[Int]())
+b.put_u16_be(0) // checksum placeholder
+b.put_u16_be(0) // urgent pointer
+b.put_bytes(s.payload)
+let raw=b.finish()
+let cs=ipv4_icmp.pseudo_header_checksum(src,dst,ipv4_icmp.PROTO_TCP,raw)
+var buf=raw.to_buf()
+let _=buf.put_u16_be(16,cs.to[Int]())
+ok(buf.to_bytes())
+}
+pub fn decode_tcp(src:eth_arp.Ipv4Addr,dst:eth_arp.Ipv4Addr,raw:Bytes)->Res[TcpSegment,Str]{
+if raw.len()<TCP_MIN_HDR{
+return err("TCP segment shorter than 20 bytes")
+}
+let data_off=((raw.byte_at(12)>>4)&0xF)*4
+if data_off<TCP_MIN_HDR or data_off>raw.len(){
+return err("invalid TCP data offset")
+}
+if ipv4_icmp.pseudo_header_checksum(src,dst,ipv4_icmp.PROTO_TCP,raw)!=0{
+return err("TCP checksum mismatch")
+}
+let sp=raw.u16_be(0).unwrap().to[U16]()
+let dp=raw.u16_be(2).unwrap().to[U16]()
+let seq=raw.u32_be(4).unwrap().to[U32]()
+let ack=raw.u32_be(8).unwrap().to[U32]()
+let flags=(raw.byte_at(13)&0x3F).to[U8]()
+let win=raw.u16_be(14).unwrap().to[U16]()
+let payload=eth_arp.slice_bytes(raw,data_off,raw.len()-data_off)?
+ok(TcpSegment{src_port:sp,dst_port:dp,seq:seq,ack:ack,flags:flags,window:win,payload:payload})
+}
+@derive(Eq,Show)
+pub enum TcpState{
+Closed
+Listen
+SynSent
+SynReceived
+Established
+FinWait1
+FinWait2
+CloseWait
+LastAck
+TimeWait
+}
+pub struct TcpConn{
+pub state:TcpState
+pub local_ip:eth_arp.Ipv4Addr
+pub remote_ip:eth_arp.Ipv4Addr
+pub local_port:U16
+pub remote_port:U16
+pub snd_nxt:U32
+pub snd_una:U32
+pub rcv_nxt:U32
+pub snd_wnd:U16
+pub rto_ticks:U64
+pub last_tx_tick:U64
+pub pending_tx:Opt[TcpSegment]
+pub recv_buf:Bytes
+pub retransmits:Int
+pub cur_retransmits:Int
+pub max_retransmits:Int
+pub time_wait_since:U64
+pub msl_ticks:U64
+pub persist_active:Bool
+pub persist_tick:U64
+pub challenge_acks_sent:Int
+pub challenge_ack_limit:Int
+}
+fn zero_ip()->eth_arp.Ipv4Addr{
+eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0}
+}
+pub fn new_tcp_client(local_port:U16,remote_port:U16,isn:U32)->TcpConn{
+TcpConn{
+state:TcpState.Closed,
+local_ip:zero_ip(),
+remote_ip:zero_ip(),
+local_port:local_port,
+remote_port:remote_port,
+snd_nxt:isn,
+snd_una:isn,
+rcv_nxt:0,
+snd_wnd:TCP_FIXED_WIN,
+rto_ticks:TCP_BASE_RTO,
+last_tx_tick:0,
+pending_tx:none,
+recv_buf:Bytes.of([]),
+retransmits:0,
+cur_retransmits:0,
+max_retransmits:TCP_MAX_RETRANSMITS,
+time_wait_since:0,
+msl_ticks:TCP_MSL_TICKS,
+persist_active:false,
+persist_tick:0,
+challenge_acks_sent:0,
+challenge_ack_limit:TCP_CHALLENGE_ACK_LIMIT
+}
+}
+pub fn new_tcp_client_4tuple(local_ip:eth_arp.Ipv4Addr,local_port:U16,remote_ip:eth_arp.Ipv4Addr,remote_port:U16,isn:U32)->TcpConn{
+var c=new_tcp_client(local_port,remote_port,isn)
+c.local_ip=local_ip
+c.remote_ip=remote_ip
+c
+}
+pub fn new_tcp_server(local_port:U16,isn:U32)->TcpConn{
+TcpConn{
+state:TcpState.Listen,
+local_ip:zero_ip(),
+remote_ip:zero_ip(),
+local_port:local_port,
+remote_port:0,
+snd_nxt:isn,
+snd_una:isn,
+rcv_nxt:0,
+snd_wnd:TCP_FIXED_WIN,
+rto_ticks:TCP_BASE_RTO,
+last_tx_tick:0,
+pending_tx:none,
+recv_buf:Bytes.of([]),
+retransmits:0,
+cur_retransmits:0,
+max_retransmits:TCP_MAX_RETRANSMITS,
+time_wait_since:0,
+msl_ticks:TCP_MSL_TICKS,
+persist_active:false,
+persist_tick:0,
+challenge_acks_sent:0,
+challenge_ack_limit:TCP_CHALLENGE_ACK_LIMIT
+}
+}
+pub fn new_tcp_server_4tuple(local_ip:eth_arp.Ipv4Addr,local_port:U16,isn:U32)->TcpConn{
+var c=new_tcp_server(local_port,isn)
+c.local_ip=local_ip
+c
+}
+/// Active open: send SYN and transition `Closed -> SynSent`.
+pub fn tcp_connect(mut c:TcpConn,now_tick:U64)->Res[TcpSegment,Str]{
+if c.state!=TcpState.Closed{
+return err("tcp_connect requires Closed state")
+}
+let seg=TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:0,flags:TCP_SYN,window:TCP_FIXED_WIN,payload:Bytes.of([])}
+c.snd_nxt=c.snd_nxt.wrap_add(1)
+c.state=TcpState.SynSent
+c.pending_tx=some(seg)
+c.last_tx_tick=now_tick
+ok(seg)
+}
+/// Send application data (one unacked segment in flight at a time for bounded memory).
+pub fn tcp_send_data(mut c:TcpConn,data:Bytes,now_tick:U64)->Res[TcpSegment,Str]{
+if c.state!=TcpState.Established{
+return err("tcp_send_data requires Established state")
+}
+if c.pending_tx.is_some(){
+return err("previous segment still unacknowledged")
+}
+if data.len()==0 or data.len()>1460{
+return err("TCP payload must be 1..=1460 bytes")
+}
+if c.snd_wnd==0{
+c.persist_active=true
+c.persist_tick=now_tick
+return err("peer receive window is zero; persist timer armed")
+}
+if data.len()>c.snd_wnd.to[Int](){
+return err("TCP payload exceeds peer receive window")
+}
+let seg=TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK|TCP_PSH,window:TCP_FIXED_WIN,payload:data}
+c.snd_nxt=c.snd_nxt.wrap_add(data.len().to[U32]())
+c.pending_tx=some(seg)
+c.last_tx_tick=now_tick
+c.rto_ticks=TCP_BASE_RTO
+c.cur_retransmits=0
+ok(seg)
+}
+/// Initiate graceful close: send FIN+ACK.
+pub fn tcp_close(mut c:TcpConn,now_tick:U64)->Res[TcpSegment,Str]{
+if c.state==TcpState.Established{
+let seg=TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_FIN|TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])}
+c.snd_nxt=c.snd_nxt.wrap_add(1)
+c.state=TcpState.FinWait1
+c.pending_tx=some(seg)
+c.last_tx_tick=now_tick
+return ok(seg)
+}
+if c.state==TcpState.CloseWait{
+let seg=TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_FIN|TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])}
+c.snd_nxt=c.snd_nxt.wrap_add(1)
+c.state=TcpState.LastAck
+c.pending_tx=some(seg)
+c.last_tx_tick=now_tick
+return ok(seg)
+}
+err("tcp_close not valid in current state")
+}
+/// Check retransmission, TimeWait 2MSL, and zero-window persist timers (N3):
+/// - TimeWait expires to Closed after 2*msl_ticks
+/// - Retransmissions use exponential backoff (rto *= 2, capped at TCP_MAX_RTO) and abort after max_retransmits
+///   (SynReceived returns to Listen; other states abort to Closed)
+/// - Zero-window persist timer emits a window probe while snd_wnd == 0
+pub fn tcp_poll_timer(mut c:TcpConn,now_tick:U64)->Opt[TcpSegment]{
+if c.state==TcpState.TimeWait{
+let two_msl=c.msl_ticks.wrap_mul(2)
+if now_tick>=c.time_wait_since.wrap_add(two_msl){
+c.state=TcpState.Closed
+c.pending_tx=none
+}
+return none
+}
+match c.pending_tx{
+some(seg)=>{
+if now_tick>=c.last_tx_tick.wrap_add(c.rto_ticks){
+if c.cur_retransmits>=c.max_retransmits{
+c.pending_tx=none
+c.cur_retransmits=0
+c.rto_ticks=TCP_BASE_RTO
+if c.state==TcpState.SynReceived{
+c.state=TcpState.Listen
+c.remote_ip=zero_ip()
+c.remote_port=0
+}else{
+c.state=TcpState.Closed
+}
+return none
+}
+c.last_tx_tick=now_tick
+c.retransmits+=1
+c.cur_retransmits+=1
+let next_rto=c.rto_ticks.wrap_mul(2)
+c.rto_ticks=if next_rto>TCP_MAX_RTO{TCP_MAX_RTO}else{next_rto}
+return some(seg)
+}
+return none
+}
+none=>{}
+}
+if c.state==TcpState.Established and c.persist_active and c.snd_wnd==0{
+if now_tick>=c.persist_tick.wrap_add(TCP_PERSIST_TICKS){
+c.persist_tick=now_tick
+return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt.wrap_sub(1),ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
+}
+}
+none
+}
+fn maybe_challenge_ack(mut c:TcpConn)->Opt[TcpSegment]{
+if c.challenge_acks_sent>=c.challenge_ack_limit{
+return none
+}
+c.challenge_acks_sent+=1
+some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
+}
+fn append_bytes(a:Bytes,b:Bytes)->Bytes{
+var out=bytebuf.new()
+out.put_bytes(a)
+out.put_bytes(b)
+out.finish()
+}
+fn seq_in_window(seq:U32,rcv_nxt:U32,win:U16)->Bool{
+seq.wrap_sub(rcv_nxt)<win.to[U32]()
+}
+fn ack_in_range(ack:U32,snd_una:U32,snd_nxt:U32)->Bool{
+ack.wrap_sub(snd_una)<=snd_nxt.wrap_sub(snd_una)
+}
+/// Process an incoming TCP segment with full 4-tuple `(src_ip, src_port, dst_ip, dst_port)` validation
+/// and RFC 5961 RST/ACK checks (F-008 + U-4).
+pub fn tcp_on_segment_4tuple(mut c:TcpConn,src_ip:eth_arp.Ipv4Addr,dst_ip:eth_arp.Ipv4Addr,seg:TcpSegment,now_tick:U64)->Opt[TcpSegment]{
+if seg.dst_port!=c.local_port{
+return none
+}
+if c.local_ip!=zero_ip()and dst_ip!=c.local_ip{
+return none
+}
+if c.state!=TcpState.Listen{
+if seg.src_port!=c.remote_port{
+return none
+}
+if c.remote_ip!=zero_ip()and src_ip!=c.remote_ip{
+return none
+}
+}
+let is_syn=(seg.flags&TCP_SYN)!=0
+let is_ack=(seg.flags&TCP_ACK)!=0
+let is_fin=(seg.flags&TCP_FIN)!=0
+let is_rst=(seg.flags&TCP_RST)!=0
+// RFC 5961 RST handling outside Listen/Closed
+if is_rst and c.state!=TcpState.Listen and c.state!=TcpState.Closed{
+if c.state==TcpState.SynSent{
+if is_ack and seg.ack==c.snd_nxt{
+c.state=TcpState.Closed
+c.pending_tx=none
+}
+return none
+}
+if seg.seq==c.rcv_nxt{
+c.state=TcpState.Closed
+c.pending_tx=none
+return none
+}
+if seq_in_window(seg.seq,c.rcv_nxt,TCP_FIXED_WIN){
+// RFC 5961 challenge ACK (rate-limited per connection) without tearing down connection
+return maybe_challenge_ack(mut c)
+}
+return none
+}
+// RFC 5961 Section 5.2: SYN in synchronized states triggers a rate-limited challenge ACK
+if is_syn and(c.state==TcpState.Established or c.state==TcpState.FinWait1 or c.state==TcpState.FinWait2 or c.state==TcpState.CloseWait or c.state==TcpState.LastAck or c.state==TcpState.TimeWait){
+return maybe_challenge_ack(mut c)
+}
+match c.state{
+Listen=>{
+if is_syn and not is_ack and not is_rst{
+c.remote_ip=src_ip
+c.remote_port=seg.src_port
+c.rcv_nxt=seg.seq.wrap_add(1)
+let syn_ack=TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_SYN|TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])}
+c.snd_nxt=c.snd_nxt.wrap_add(1)
+c.state=TcpState.SynReceived
+c.pending_tx=some(syn_ack)
+c.last_tx_tick=now_tick
+return some(syn_ack)
+}
+none
+}
+SynSent=>{
+if is_syn and is_ack and seg.ack==c.snd_nxt{
+c.snd_una=seg.ack
+c.pending_tx=none
+c.rcv_nxt=seg.seq.wrap_add(1)
+c.state=TcpState.Established
+return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
+}
+none
+}
+SynReceived=>{
+if is_ack and seg.seq==c.rcv_nxt and seg.ack==c.snd_nxt{
+c.snd_una=seg.ack
+c.pending_tx=none
+c.state=TcpState.Established
+}
+// Re-ack if peer retransmitted SYN
+if is_syn and not is_ack{
+return c.pending_tx
+}
+none
+}
+Established=>{
+if is_ack{
+if not ack_in_range(seg.ack,c.snd_una,c.snd_nxt){
+// RFC 5961 out-of-window ACK: ignore without advancing snd_una
+return none
+}
+c.snd_wnd=seg.window
+if c.snd_wnd>0{
+c.persist_active=false
+}
+c.snd_una=seg.ack
+if seg.ack==c.snd_nxt{
+c.pending_tx=none
+c.rto_ticks=TCP_BASE_RTO
+c.cur_retransmits=0
+}
+}
+// In-order data or FIN
+if seg.seq==c.rcv_nxt{
+var need_ack=false
+if seg.payload.len()>0{
+if c.recv_buf.len()+seg.payload.len()>TCP_FIXED_WIN.to[Int](){
+// U-4: do not advance rcv_nxt or process FIN when payload does not fit buffer
+return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
+}
+c.recv_buf=append_bytes(c.recv_buf,seg.payload)
+c.rcv_nxt=c.rcv_nxt.wrap_add(seg.payload.len().to[U32]())
+need_ack=true
+}
+if is_fin{
+c.rcv_nxt=c.rcv_nxt.wrap_add(1)
+c.state=TcpState.CloseWait
+need_ack=true
+}
+if need_ack{
+return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
+}
+}else if seg.payload.len()>0 or is_fin{
+// Duplicate / out-of-order segment -> re-ACK current rcv_nxt
+return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
+}
+none
+}
+FinWait1=>{
+if is_ack and ack_in_range(seg.ack,c.snd_una,c.snd_nxt)and seg.ack==c.snd_nxt{
+c.snd_una=seg.ack
+c.pending_tx=none
+if is_fin and seg.seq==c.rcv_nxt{
+c.rcv_nxt=c.rcv_nxt.wrap_add(1)
+c.state=TcpState.TimeWait
+c.time_wait_since=now_tick
+return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
+}
+c.state=TcpState.FinWait2
+}
+none
+}
+FinWait2=>{
+if is_fin and seg.seq==c.rcv_nxt{
+c.rcv_nxt=c.rcv_nxt.wrap_add(1)
+c.state=TcpState.TimeWait
+c.time_wait_since=now_tick
+return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
+}
+none
+}
+LastAck=>{
+if is_ack and ack_in_range(seg.ack,c.snd_una,c.snd_nxt)and seg.ack==c.snd_nxt{
+c.snd_una=seg.ack
+c.pending_tx=none
+c.state=TcpState.Closed
+}
+none
+}
+TimeWait=>{
+// U-4: only re-ACK retransmitted FIN matching expected sequence
+if is_fin and(seg.seq==c.rcv_nxt or seg.seq.wrap_add(1)==c.rcv_nxt){
+return some(TcpSegment{src_port:c.local_port,dst_port:c.remote_port,seq:c.snd_nxt,ack:c.rcv_nxt,flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])})
+}
+none
+}
+Closed|CloseWait=>none
+}
+}
+/// Process an incoming TCP segment (enforces `src_port == remote_port` and `dst_port == local_port`).
+pub fn tcp_on_segment(mut c:TcpConn,seg:TcpSegment,now_tick:U64)->Opt[TcpSegment]{
+let rip=c.remote_ip
+let lip=c.local_ip
+tcp_on_segment_4tuple(mut c,rip,lip,seg,now_tick)
+}
+test"TCP codec checksum verification, 3-way handshake, data transfer, and FIN teardown"{
+let c_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
+let s_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
+var cli=new_tcp_client(40000,80,1000)
+var srv=new_tcp_server(80,5000)
+// 1. SYN -> SYN-ACK -> ACK
+let syn=tcp_connect(mut cli,0).unwrap()
+let syn_wire=encode_tcp(c_ip,s_ip,syn).unwrap()
+assert decode_tcp(c_ip,s_ip,syn_wire).unwrap()==syn
+// Corrupt TCP byte -> checksum error
+var bad=syn_wire.to_buf()
+let _=bad.set(13,0xFF)
+assert decode_tcp(c_ip,s_ip,bad.to_bytes()).is_err()
+let syn_ack=tcp_on_segment(mut srv,syn,1).unwrap()
+let ack=tcp_on_segment(mut cli,syn_ack,2).unwrap()
+let _=tcp_on_segment(mut srv,ack,3)
+assert cli.state==TcpState.Established and srv.state==TcpState.Established
+// 2. Data transfer
+let dseg=tcp_send_data(mut cli,"hello-siqod".to_bytes(),4).unwrap()
+let dack=tcp_on_segment(mut srv,dseg,5).unwrap()
+let _=tcp_on_segment(mut cli,dack,6)
+assert srv.recv_buf=="hello-siqod".to_bytes()
+assert cli.pending_tx.is_none()
+// 3. FIN 4-way close
+let fin1=tcp_close(mut cli,7).unwrap()
+let fack1=tcp_on_segment(mut srv,fin1,8).unwrap()
+let _=tcp_on_segment(mut cli,fack1,9)
+assert cli.state==TcpState.FinWait2 and srv.state==TcpState.CloseWait
+let fin2=tcp_close(mut srv,10).unwrap()
+let fack2=tcp_on_segment(mut cli,fin2,11).unwrap()
+let _=tcp_on_segment(mut srv,fack2,12)
+assert cli.state==TcpState.TimeWait and srv.state==TcpState.Closed
+}
+test"F-008: TCP enforces 4-tuple matching and RFC 5961 RST/ACK validation"{
+let c_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
+let s_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
+let evil_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:66}
+var cli=new_tcp_client_4tuple(c_ip,40000,s_ip,80,1000)
+var srv=new_tcp_server_4tuple(s_ip,80,5000)
+let syn=tcp_connect(mut cli,0).unwrap()
+let syn_ack=tcp_on_segment_4tuple(mut srv,c_ip,s_ip,syn,1).unwrap()
+let ack=tcp_on_segment_4tuple(mut cli,s_ip,c_ip,syn_ack,2).unwrap()
+let _=tcp_on_segment_4tuple(mut srv,c_ip,s_ip,ack,3)
+assert cli.state==TcpState.Established and srv.state==TcpState.Established
+// 1. Wrong source port MUST NOT inject data
+let bad_port=TcpSegment{src_port:9999,dst_port:80,seq:cli.snd_nxt,ack:srv.snd_nxt,flags:TCP_ACK|TCP_PSH,window:TCP_FIXED_WIN,payload:"EVIL".to_bytes()}
+assert tcp_on_segment_4tuple(mut srv,c_ip,s_ip,bad_port,4).is_none()
+assert srv.recv_buf==Bytes.of([])
+// 2. Wrong source IP MUST NOT inject data
+let bad_ip=TcpSegment{src_port:40000,dst_port:80,seq:cli.snd_nxt,ack:srv.snd_nxt,flags:TCP_ACK|TCP_PSH,window:TCP_FIXED_WIN,payload:"EVIL".to_bytes()}
+assert tcp_on_segment_4tuple(mut srv,evil_ip,s_ip,bad_ip,5).is_none()
+assert srv.recv_buf==Bytes.of([])
+// 3. Out-of-window ACK MUST NOT clear pending_tx
+let _d=tcp_send_data(mut cli,"ok".to_bytes(),6).unwrap()
+let bad_ack=TcpSegment{src_port:80,dst_port:40000,seq:srv.snd_nxt,ack:cli.snd_nxt.wrap_add(500),flags:TCP_ACK,window:TCP_FIXED_WIN,payload:Bytes.of([])}
+assert tcp_on_segment_4tuple(mut cli,s_ip,c_ip,bad_ack,7).is_none()
+assert cli.pending_tx.is_some()
+// 4. RFC 5961 RST: out-of-window ignored, in-window non-exact sends challenge ACK, exact closes
+let rst_oow=TcpSegment{src_port:40000,dst_port:80,seq:srv.rcv_nxt.wrap_add(9000),ack:0,flags:TCP_RST,window:0,payload:Bytes.of([])}
+assert tcp_on_segment_4tuple(mut srv,c_ip,s_ip,rst_oow,8).is_none()
+assert srv.state==TcpState.Established
+let rst_inw=TcpSegment{src_port:40000,dst_port:80,seq:srv.rcv_nxt.wrap_add(10),ack:0,flags:TCP_RST,window:0,payload:Bytes.of([])}
+let chal=tcp_on_segment_4tuple(mut srv,c_ip,s_ip,rst_inw,9).unwrap()
+assert(chal.flags&TCP_ACK)!=0 and srv.state==TcpState.Established
+let rst_exact=TcpSegment{src_port:40000,dst_port:80,seq:srv.rcv_nxt,ack:0,flags:TCP_RST,window:0,payload:Bytes.of([])}
+assert tcp_on_segment_4tuple(mut srv,c_ip,s_ip,rst_exact,10).is_none()
+assert srv.state==TcpState.Closed
+}
+test"fault injection: 10000 seeded corrupted TCP segments never panic"{
+let c_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
+let s_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
+let base_seg=TcpSegment{src_port:40000,dst_port:80,seq:1000,ack:5000,flags:TCP_ACK|TCP_PSH,window:TCP_FIXED_WIN,payload:"hi".to_bytes()}
+let base_wire=encode_tcp(c_ip,s_ip,base_seg).unwrap()
+var tbuf=base_wire.to_buf()
+var srv=new_tcp_server_4tuple(s_ip,80,5000)
+var s:U64=0x51C0D05F80000006
+var i=0
+while i<10000{
+s=s^(s<<13)
+s=s^(s>>7)
+s=s^(s<<17)
+let p=(s%22).to[Int]()
+let _=tbuf.set(p,((s>>8)&0xFF).to[U8]())
+let _dt=decode_tcp(c_ip,s_ip,tbuf.to_bytes())
+let fseg=TcpSegment{
+src_port:if(s&1)==0{40000}else{(s&0xFFFF).to[U16]()},
+dst_port:if(s&2)==0{80}else{((s>>4)&0xFFFF).to[U16]()},
+seq:((s>>16)&0xFFFFFFFF).to[U32](),
+ack:((s>>24)&0xFFFFFFFF).to[U32](),
+flags:((s>>32)&0x3F).to[U8](),
+window:TCP_FIXED_WIN,
+payload:Bytes.of([])
+}
+let _o=tcp_on_segment_4tuple(mut srv,c_ip,s_ip,fseg,i.to[U64]())
+i+=1
+}
+}
+test"N3: SynReceived timeout to Listen, exponential backoff abort, TimeWait 2MSL, zero-window persist, and SYN challenge ACK rate limit"{
+let c_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
+let s_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
+// 1. SynReceived timeout -> returns to Listen after max retransmits
+var srv1=new_tcp_server_4tuple(s_ip,80,5000)
+let syn1=TcpSegment{src_port:50001,dst_port:80,seq:100,ack:0,flags:TCP_SYN,window:TCP_FIXED_WIN,payload:Bytes.of([])}
+assert tcp_on_segment_4tuple(mut srv1,c_ip,s_ip,syn1,0).is_some()
+assert srv1.state==TcpState.SynReceived
+var t:U64=0
+while t<400 and srv1.state==TcpState.SynReceived{
+t+=5
+let _=tcp_poll_timer(mut srv1,t)
+}
+assert srv1.state==TcpState.Listen
+// 2. Active client exponential backoff + max retransmit abort to Closed
+var cli1=new_tcp_client_4tuple(c_ip,50002,s_ip,80,2000)
+let _s=tcp_connect(mut cli1,0).unwrap()
+// First retransmit at t=5 (rto=5 -> doubles to 10), so at t=10 NOT yet due!
+assert tcp_poll_timer(mut cli1,5).is_some()
+assert tcp_poll_timer(mut cli1,10).is_none()
+assert tcp_poll_timer(mut cli1,15).is_some()
+var tt:U64=20
+while tt<1000 and cli1.state!=TcpState.Closed{
+tt+=20
+let _=tcp_poll_timer(mut cli1,tt)
+}
+assert cli1.state==TcpState.Closed
+// 3. TimeWait 2MSL timer -> transitions to Closed
+var cli2=new_tcp_client_4tuple(c_ip,50003,s_ip,80,3000)
+var srv2=new_tcp_server_4tuple(s_ip,80,6000)
+let s2=tcp_connect(mut cli2,0).unwrap()
+let sa2=tcp_on_segment_4tuple(mut srv2,c_ip,s_ip,s2,1).unwrap()
+let a2=tcp_on_segment_4tuple(mut cli2,s_ip,c_ip,sa2,2).unwrap()
+let _=tcp_on_segment_4tuple(mut srv2,c_ip,s_ip,a2,3)
+let f1=tcp_close(mut cli2,4).unwrap()
+let fa1=tcp_on_segment_4tuple(mut srv2,c_ip,s_ip,f1,5).unwrap()
+let _=tcp_on_segment_4tuple(mut cli2,s_ip,c_ip,fa1,6)
+let f2=tcp_close(mut srv2,7).unwrap()
+let fa2=tcp_on_segment_4tuple(mut cli2,s_ip,c_ip,f2,8).unwrap()
+let _=tcp_on_segment_4tuple(mut srv2,c_ip,s_ip,fa2,9)
+assert cli2.state==TcpState.TimeWait
+let _=tcp_poll_timer(mut cli2,20)
+assert cli2.state==TcpState.TimeWait
+let _=tcp_poll_timer(mut cli2,100)
+assert cli2.state==TcpState.Closed
+// 4. Peer zero window blocks full send + persist timer emits probe; SYN in Established sends rate-limited challenge ACK
+var cli3=new_tcp_client_4tuple(c_ip,50004,s_ip,80,4000)
+var srv3=new_tcp_server_4tuple(s_ip,80,7000)
+let s3=tcp_connect(mut cli3,0).unwrap()
+let sa3=tcp_on_segment_4tuple(mut srv3,c_ip,s_ip,s3,1).unwrap()
+let a3=tcp_on_segment_4tuple(mut cli3,s_ip,c_ip,sa3,2).unwrap()
+let _=tcp_on_segment_4tuple(mut srv3,c_ip,s_ip,a3,3)
+// Peer advertises zero window
+let zw=TcpSegment{src_port:80,dst_port:50004,seq:srv3.snd_nxt,ack:cli3.snd_nxt,flags:TCP_ACK,window:0,payload:Bytes.of([])}
+let _=tcp_on_segment_4tuple(mut cli3,s_ip,c_ip,zw,4)
+assert tcp_send_data(mut cli3,"hello".to_bytes(),5).is_err()
+let probe=tcp_poll_timer(mut cli3,20)
+assert probe.is_some()
+// RFC 5961 5.2: SYN in Established triggers challenge ACK, rate-limited after 3 per connection
+let bad_syn=TcpSegment{src_port:50004,dst_port:80,seq:cli3.snd_nxt,ack:0,flags:TCP_SYN,window:TCP_FIXED_WIN,payload:Bytes.of([])}
+assert tcp_on_segment_4tuple(mut srv3,c_ip,s_ip,bad_syn,10).is_some()
+assert tcp_on_segment_4tuple(mut srv3,c_ip,s_ip,bad_syn,11).is_some()
+assert tcp_on_segment_4tuple(mut srv3,c_ip,s_ip,bad_syn,12).is_some()
+assert tcp_on_segment_4tuple(mut srv3,c_ip,s_ip,bad_syn,13).is_none()
+assert srv3.state==TcpState.Established
+}

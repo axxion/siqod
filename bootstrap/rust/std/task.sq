@@ -1,0 +1,681 @@
+// Structured concurrency. Tasks start inside a scope, and a scope ends only
+// after all of its tasks; a failing task fails whoever joins it, or the scope.
+// Tasks take turns: one runs until it waits (`join`, `recv`, `yield_now`, the
+// end of a scope), then the next ready task runs, in the order they became ready.
+//
+// Tasks are stackless. The compiler turns every function that may wait into a
+// state machine whose frame holds what it needs across the wait (`docs/design.md`,
+// §7); the scheduler below is plain Siqod over those frames. Its state is one
+// value kept in a word of the runtime between operations.
+/// Where tasks start; see `task.scope`.
+pub struct Scope{
+id:Int
+}
+/// A started task. `join` waits for its result.
+pub struct Handle[T]{
+id:Int
+}
+/// An unbounded queue between tasks; values arrive in the order sent.
+pub struct Channel[T]{
+id:Int
+}
+/// Runs `body` with a new scope, then waits for every task started in it.
+pub fn scope[T,e](body:|task.Scope|->T!e)->T!e!async{
+let s=task.Scope{id:task.sys_open_scope()}
+let result=body(s)
+task.sys_close_scope(s.id)
+result
+}
+impl task.Scope{
+/// Starts `f` as a task of this scope.
+pub fn spawn[T:Send,e](self,f:||->T!e)->task.Handle[T]!e!async{
+task.Handle{id:task.sys_start[T](self.id,task.sys_box(task.sys_frame(f)))}
+}
+}
+impl[T]task.Handle[T]{
+/// Waits for the task and returns its result.
+pub fn join(self)->T!async{
+task.sys_join(self.id)
+}
+}
+/// A new channel.
+pub fn channel[T:Send]()->task.Channel[T]{
+task.Channel{id:task.sys_channel()}
+}
+impl[T]task.Channel[T]{
+/// Queues `value`. Sending on a closed channel panics.
+pub fn send(self,value:T)!async{
+task.sys_send(self.id,task.sys_box(value))
+}
+/// The next value, waiting for one; `none` once the channel is closed and empty.
+pub fn recv(self)->Opt[T]!async{
+if task.sys_recv_wait(self.id){some(task.sys_take(self.id))}else{none}
+}
+/// No more values will be sent.
+pub fn close(self){
+task.sys_close(self.id)
+}
+}
+/// Waits for a value on any of `channels` and returns its position with the
+/// value; among several ready channels the first in the list wins. `none` once
+/// every channel is closed and empty. All channels carry the same type: use an
+/// enum to select over different kinds of messages.
+pub fn select[T:Send](channels:List[task.Channel[T]])->Opt[(Int,T)]!async{
+loop{
+var open=false
+var i=0
+for c in channels{
+let state=task.sys_ready(c.id)
+if state==1{
+return some((i,task.sys_take(c.id)))
+}
+if state==2{
+open=true
+}
+i+=1
+}
+if not open{
+return none
+}
+task.sys_wait_activity()
+}
+}
+/// `f` applied to every element, each in its own task; results keep the order of `xs`.
+pub fn par_map[T:Send,U:Send,e](xs:List[T],f:|T|->U!e)->List[U]!e!async{
+task.scope(|s|{
+let handles=xs.map(|x|s.spawn(||f(x)))
+handles.map(|h|h.join())
+})
+}
+/// Lets the other ready tasks run first.
+pub fn yield_now()!async{
+task.sys_yield()
+}
+/// Waits at least `ms` milliseconds while the other tasks run (`time.sleep` stops the whole program).
+pub fn sleep(ms:Int)!async{
+if ms<=0{
+task.sys_yield()
+return
+}
+task.sys_wait_until(task.sys_now()+ms*1000000)
+task.sys_suspend()
+}
+// ---------------------------------------------------------------- the scheduler
+/// One step of a suspended computation: its result, or the computation that is left (`Again`:
+/// the same one goes on). The compiler builds these for the frames of functions that wait.
+enum Next[T]{
+Done(T)
+More(||->task.Next[T])
+Again
+}
+/// Gives the closures of the scheduler types of their own, so that no closure of a program
+/// shares their shape (a closure shape that waits makes every closure of that shape a frame).
+enum Turn{
+Step
+}
+/// The scheduler. Tasks, channels and scopes are numbers indexing the lists; task 0 is `main`
+/// (or a test). Lists of waiting tasks are chained through `next`.
+struct Sched{
+current:Int
+/// Every task waits: task 0 is resumed to fail.
+deadlock:Bool
+/// Tasks ready to run, first come first served, from `head` on.
+ready:List[Int]
+head:Int
+// Per task: its frame (a boxed `||->task.Next[T]`; 0 while it runs or once done), how to
+// run a step of it and how to release its result, the result (boxed), its scope, the next
+// task in the list it waits in, the first task waiting to join it, the next task of its scope.
+frame:List[Int]
+step:List[|Int,task.Turn|->Int]
+release:List[|Int,task.Turn|->()]
+result:List[Int]
+done:List[Bool]
+failed:List[Bool]
+joined:List[Bool]
+waiting:List[Bool]
+scope:List[Int]
+next:List[Int]
+joiners:List[Int]
+sibling:List[Int]
+// Per channel: its queue (nodes `first` to `last`, chained through `link`), the number of
+// values in it, whether it is closed, the first task waiting to receive.
+first:List[Int]
+last:List[Int]
+count:List[Int]
+closed:List[Bool]
+receivers:List[Int]
+// Queue nodes: a boxed value and the next node; `free` chains the unused ones.
+value:List[Int]
+link:List[Int]
+free:Int
+// Per scope: its unfinished tasks, the first task waiting for it to end, its first and last task.
+open:List[Int]
+closers:List[Int]
+oldest:List[Int]
+newest:List[Int]
+/// The first task waiting for a send or a close on any channel.
+activity:Int
+/// Tasks waiting for a socket, with what they wait for (`socket * 2 + 1 to write`).
+io:List[Int]
+sockets:List[Int]
+/// Tasks waiting until a time (of `sys_now`), maybe for a socket too, and the times.
+timers:List[Int]
+until:List[Int]
+/// Sleeps the milliseconds it is given (when above 0), then reads the clock: set by the first
+/// timed wait, so that a program without one reads no clock.
+clock:|task.Turn,Int|->Int
+}
+const DEADLOCK="deadlock: every task is waiting"
+fn sys_fresh()->task.Sched{
+task.Sched{current:0,deadlock:false,ready:[],head:0,frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],timers:[],until:[],clock:|_k,_ms|0}
+}
+/// The scheduler, taken out of its word (a fresh one the first time).
+fn sys_state()->task.Sched{
+let w=task.sys_global()
+if w==0{
+return task.sys_fresh()
+}
+task.sys_set_global(0)
+task.sys_unbox(w)
+}
+/// Puts the scheduler back.
+fn sys_put(own st:task.Sched){
+task.sys_set_global(task.sys_box(st))
+}
+/// Runs the frame `e` of `main` (or of a test) as task 0, with every task it starts, until it
+/// ends. The compiler calls this from the `main` of a program whose `main` waits.
+fn sys_run_main(e:||->task.Next[()]){
+var st=task.sys_fresh()
+st.frame[0]=task.sys_box(e)
+st.step[0]=|w,_k|task.sys_step[()](w)
+st.ready.push(0)
+task.sys_put(own st)
+loop{
+var s=task.sys_state()
+if s.done[0]{
+task.sys_put(own s)
+break
+}
+// Tasks waiting for sockets or times: when no task is ready the program waits for the first of
+// them; otherwise it looks at them, without waiting, once per round of the ready queue.
+if(s.io.len()>0 or s.timers.len()>0)and(s.head==0 or s.head>=s.ready.len()){
+s=task.sys_wake_io(own s,s.head>=s.ready.len())
+if s.head>=s.ready.len()and s.timers.len()>0{
+task.sys_put(own s)
+continue
+}
+}
+var next=0
+if s.head<s.ready.len(){
+next=s.ready[s.head]
+s.head+=1
+if s.head==s.ready.len(){
+s.ready.clear()
+s.head=0
+}
+}else{
+s.deadlock=true
+}
+s.current=next
+let w=s.frame[next]
+s.frame[next]=0
+let step=s.step[next]
+task.sys_put(own s)
+// The main task fails the program; another one fails whoever joins it (natively a failing
+// task ends the program at once).
+let r=if next==0{step(w,task.Turn.Step)}else{task.sys_try_step(step,w,task.Turn.Step,next)}
+var t=task.sys_state()
+if r==0 or r==-1{
+t.done[next]=true
+t.failed[next]=r==-1
+let j=t.joiners[next]
+t.joiners[next]=-1
+t=task.sys_wake(own t,j)
+let sc=t.scope[next]
+if sc>=0{
+t.open[sc]-=1
+let c=t.closers[sc]
+t.closers[sc]=-1
+t=task.sys_wake(own t,c)
+}
+}else{
+t.frame[next]=r
+// A task that stops without waiting for anything yields: it is ready again, at the back.
+if not t.waiting[next]{
+t.ready.push(next)
+}
+}
+task.sys_put(own t)
+}
+let _end=task.sys_state()
+}
+/// Runs a step of a task whose result is a `T`: 0 when it finished (its result is stored),
+/// otherwise its next frame.
+fn sys_step[T](w:Int)->Int{
+let e:||->task.Next[T]=task.sys_unbox(w)
+match e(){
+Done(v)=>{
+var st=task.sys_state()
+st.result[st.current]=task.sys_box(v)
+task.sys_put(own st)
+0
+}
+More(rest)=>task.sys_box(rest)
+Again=>task.sys_box(e)
+}
+}
+/// Releases a result nobody joined.
+fn sys_release[T](w:Int){
+let _v:T=task.sys_unbox(w)
+}
+/// Asks the system which sockets of the waiting tasks are ready and which times have come
+/// (waiting for the first of them when `block`), and makes their tasks ready: those of sockets
+/// first, in the order they started waiting, then those of times. A task woken by one no longer
+/// waits for the other.
+fn sys_wake_io(own from:task.Sched,block:Bool)->task.Sched{
+var st=from
+let clock=st.clock
+var ms=if block{-1}else{0}
+if block and st.timers.len()>0{
+let now=clock(task.Turn.Step,0)
+var first=st.until[0]
+for u in st.until{
+if u<first{
+first=u
+}
+}
+ms=if first<=now{0}else{(first-now+999999)/1000000}
+}
+var woke:List[Int]=[]
+if st.io.len()>0{
+let ready=task.sys_poll(st.sockets,ms)
+if not ready.is_empty(){
+var io:List[Int]=[]
+var sockets:List[Int]=[]
+var k=0
+for i in 0..st.io.len(){
+if k<ready.len()and ready[k]==i{
+woke.push(st.io[i])
+k+=1
+}else{
+io.push(st.io[i])
+sockets.push(st.sockets[i])
+}
+}
+st.io=io
+st.sockets=sockets
+}
+}else if ms>0{
+let _now=clock(task.Turn.Step,ms)
+}
+if st.timers.len()>0{
+let now=clock(task.Turn.Step,0)
+let by_socket=woke.len()
+var timers:List[Int]=[]
+var until:List[Int]=[]
+// Tasks whose times came, woken in the order of the times (several come at once after a stall).
+var expired:List[(Int,Int)]=[]
+for i in 0..st.timers.len(){
+let t=st.timers[i]
+if woke.contains(t){
+}else if st.until[i]<=now{
+expired.push((st.until[i],t))
+}else{
+timers.push(t)
+until.push(st.until[i])
+}
+}
+for(_u,t)in expired.sort_by(|x|x.0){
+woke.push(t)
+}
+st.timers=timers
+st.until=until
+if woke.len()>by_socket{
+let late=woke.drop(by_socket)
+var io:List[Int]=[]
+var sockets:List[Int]=[]
+for i in 0..st.io.len(){
+if not late.contains(st.io[i]){
+io.push(st.io[i])
+sockets.push(st.sockets[i])
+}
+}
+st.io=io
+st.sockets=sockets
+}
+}
+for t in woke{
+st.waiting[t]=false
+st.ready.push(t)
+}
+st
+}
+/// Makes the running task wait until socket `fd` can be read (or written, when `write`), or until
+/// the time `until` of `sys_now` when it is above 0: `std.net` calls this, then suspends.
+pub fn sys_wait_socket(fd:Int,write:Bool,until:Int){
+var st=task.sys_state()
+let me=st.current
+st.io.push(me)
+st.sockets.push(fd*2+if write{1}else{0})
+st.waiting[me]=true
+if until>0{
+st=task.sys_add_timer(own st,me,until)
+}
+task.sys_put(own st)
+}
+/// Makes the running task wait until the time `until` of `sys_now`; it suspends next.
+fn sys_wait_until(until:Int){
+var st=task.sys_state()
+let me=st.current
+st.waiting[me]=true
+task.sys_put(own task.sys_add_timer(own st,me,until))
+}
+fn sys_add_timer(own from:task.Sched,t:Int,until:Int)->task.Sched{
+var st=from
+st.timers.push(t)
+st.until.push(until)
+if st.timers.len()==1{
+st.clock=|_k,ms|task.sys_clock(ms)
+}
+st
+}
+/// Sleeps `ms` milliseconds (when above 0), then reads the clock.
+fn sys_clock(ms:Int)->Int{
+if ms>0{
+task.sys_pause(ms*1000000)
+}
+task.sys_now()
+}
+/// Makes the tasks of the list starting at `first` ready, in the order of their numbers. The
+/// helpers that update the scheduler take it and give it back (`own`), as a `mut` parameter
+/// would return it in a new tuple.
+fn sys_wake(own from:task.Sched,first:Int)->task.Sched{
+var st=from
+if first<0{
+return st
+}
+if st.next[first]<0{
+st.waiting[first]=false
+st.ready.push(first)
+return st
+}
+var ids:List[Int]=[]
+var t=first
+while t>=0{
+ids.push(t)
+let n=st.next[t]
+st.next[t]=-1
+st.waiting[t]=false
+t=n
+}
+ids.sort()
+for id in ids{
+st.ready.push(id)
+}
+st
+}
+/// Waits until a task wakes this one (it was put in a list of waiting tasks). When every task
+/// waits, the main task fails here.
+fn sys_block()!async{
+task.sys_suspend()
+let st=task.sys_state()
+let dead=st.deadlock
+task.sys_put(own st)
+if dead{
+task.sys_fail(task.DEADLOCK)
+}
+}
+fn sys_open_scope()->Int{
+var st=task.sys_state()
+let id=st.open.len()
+st.open.push(0)
+st.closers.push(-1)
+st.oldest.push(-1)
+st.newest.push(-1)
+task.sys_put(own st)
+id
+}
+/// Waits for the tasks of `scope`. A failure nobody joined fails the scope; results nobody
+/// joined are released.
+fn sys_close_scope(scope:Int)!async{
+loop{
+var st=task.sys_state()
+if st.open[scope]==0{
+task.sys_put(own st)
+break
+}
+let me=st.current
+st.next[me]=st.closers[scope]
+st.closers[scope]=me
+st.waiting[me]=true
+task.sys_put(own st)
+task.sys_block()
+}
+var all=task.sys_state()
+var t=all.oldest[scope]
+while t>=0{
+if not all.joined[t]{
+all.joined[t]=true
+if all.failed[t]{
+task.sys_put(own all)
+task.sys_rethrow(t)
+return
+}
+let w=all.result[t]
+all.result[t]=0
+let release=all.release[t]
+release(w,task.Turn.Step)
+}
+t=all.sibling[t]
+}
+task.sys_put(own all)
+}
+/// Starts the task whose frame is `frame`, with the steps of its result type.
+fn sys_start[T](scope:Int,frame:Int)->Int{
+task.sys_spawn(scope,frame,|w,_k|task.sys_step[T](w),|w,_k|task.sys_release[T](w))
+}
+fn sys_spawn(scope:Int,frame:Int,step:|Int,task.Turn|->Int,release:|Int,task.Turn|->())->Int{
+var st=task.sys_state()
+let id=st.frame.len()
+st.frame.push(frame)
+st.step.push(step)
+st.release.push(release)
+st.result.push(0)
+st.done.push(false)
+st.failed.push(false)
+st.joined.push(false)
+st.waiting.push(false)
+st.scope.push(scope)
+st.next.push(-1)
+st.joiners.push(-1)
+st.sibling.push(-1)
+if st.newest[scope]<0{
+st.oldest[scope]=id
+}else{
+st.sibling[st.newest[scope]]=id
+}
+st.newest[scope]=id
+st.open[scope]+=1
+st.ready.push(id)
+task.sys_put(own st)
+id
+}
+fn sys_join[T](id:Int)->T!async{
+loop{
+var st=task.sys_state()
+if st.done[id]{
+if st.joined[id]{
+task.sys_put(own st)
+task.sys_fail("a task was joined twice")
+return task.sys_unbox(0)
+}
+st.joined[id]=true
+let failed=st.failed[id]
+let w=st.result[id]
+st.result[id]=0
+task.sys_put(own st)
+if failed{
+task.sys_rethrow(id)
+}
+return task.sys_unbox(w)
+}
+let me=st.current
+st.next[me]=st.joiners[id]
+st.joiners[id]=me
+st.waiting[me]=true
+task.sys_put(own st)
+task.sys_block()
+}
+}
+fn sys_channel()->Int{
+var st=task.sys_state()
+let id=st.first.len()
+st.first.push(-1)
+st.last.push(-1)
+st.count.push(0)
+st.closed.push(false)
+st.receivers.push(-1)
+task.sys_put(own st)
+id
+}
+fn sys_send(channel:Int,w:Int){
+var st=task.sys_state()
+if st.closed[channel]{
+task.sys_put(own st)
+task.sys_fail("send on a closed channel")
+return
+}
+var node=st.free
+if node<0{
+node=st.value.len()
+st.value.push(w)
+st.link.push(-1)
+}else{
+st.free=st.link[node]
+st.value[node]=w
+st.link[node]=-1
+}
+if st.last[channel]<0{
+st.first[channel]=node
+}else{
+st.link[st.last[channel]]=node
+}
+st.last[channel]=node
+st.count[channel]+=1
+task.sys_put(own task.sys_wake_all(own st,channel))
+}
+/// Wakes the receivers of `channel`, then the tasks waiting for any activity.
+fn sys_wake_all(own from:task.Sched,channel:Int)->task.Sched{
+var st=from
+let r=st.receivers[channel]
+st.receivers[channel]=-1
+st=task.sys_wake(own st,r)
+let a=st.activity
+st.activity=-1
+task.sys_wake(own st,a)
+}
+/// Waits until the channel has a value (true) or is closed and empty (false).
+fn sys_recv_wait(channel:Int)->Bool!async{
+loop{
+var st=task.sys_state()
+if st.count[channel]>0 or st.closed[channel]{
+let has=st.count[channel]>0
+task.sys_put(own st)
+return has
+}
+let me=st.current
+st.next[me]=st.receivers[channel]
+st.receivers[channel]=me
+st.waiting[me]=true
+task.sys_put(own st)
+task.sys_block()
+}
+}
+/// Takes the next value; the channel has one.
+fn sys_take[T](channel:Int)->T{
+var st=task.sys_state()
+if st.count[channel]==0{
+task.sys_put(own st)
+task.sys_fail("take from an empty channel")
+return task.sys_unbox(0)
+}
+let node=st.first[channel]
+let w=st.value[node]
+st.first[channel]=st.link[node]
+if st.first[channel]<0{
+st.last[channel]=-1
+}
+st.count[channel]-=1
+st.link[node]=st.free
+st.free=node
+task.sys_put(own st)
+task.sys_unbox(w)
+}
+/// 1 when the channel has a value, 2 when it is open and empty, 0 when closed and empty.
+fn sys_ready(channel:Int)->Int{
+let st=task.sys_state()
+let r=if st.count[channel]>0{1}else if st.closed[channel]{0}else{2}
+task.sys_put(own st)
+r
+}
+/// Waits until some task sends on or closes a channel.
+fn sys_wait_activity()!async{
+var st=task.sys_state()
+let me=st.current
+st.next[me]=st.activity
+st.activity=me
+st.waiting[me]=true
+task.sys_put(own st)
+task.sys_block()
+}
+fn sys_close(channel:Int){
+var st=task.sys_state()
+st.closed[channel]=true
+task.sys_put(own task.sys_wake_all(own st,channel))
+}
+fn sys_yield()!async{
+let st=task.sys_state()
+let alone=st.head>=st.ready.len()
+task.sys_put(own st)
+if not alone{
+task.sys_suspend()
+}
+}
+// Operations the compiler provides.
+/// The word the scheduler is kept in between operations (0 at first).
+@intrinsic
+fn sys_global()->Int
+@intrinsic
+fn sys_set_global(w:Int)
+/// Moves a value into a word: the word holds its reference until `sys_unbox` takes it back.
+@intrinsic
+fn sys_box[T](value:T)->Int
+@intrinsic
+fn sys_unbox[T](w:Int)->T
+/// Stops the running task here; it continues where it stopped when the scheduler runs its
+/// frame again.
+@intrinsic
+fn sys_suspend()!async
+/// The frame of `f` before it starts.
+@intrinsic
+fn sys_frame[T,e](f:||->T!e)->||->task.Next[T]!e
+/// `step(frame,turn)`; task `id` failing there gives -1 (the interpreter keeps the failure for
+/// `sys_rethrow`; natively a failure ends the program).
+@intrinsic
+fn sys_try_step(step:|Int,task.Turn|->Int,frame:Int,turn:task.Turn,id:Int)->Int
+/// Fails with the failure of task `id`.
+@intrinsic
+fn sys_rethrow(id:Int)
+@intrinsic
+fn sys_fail(message:Str)
+/// The positions in `sockets` (each `socket * 2 + 1 to wait for writing`) of the sockets that are
+/// ready, closed or failed, after at most `ms` milliseconds (-1: no limit); `poll`, or `WSAPoll`.
+@intrinsic
+pub fn sys_poll(sockets:List[Int],ms:Int)->List[Int]
+/// The monotonic clock in nanoseconds (`time.sys_monotonic`), for timed waits.
+@intrinsic
+pub fn sys_now()->Int
+/// Stops the program for `nanos` nanoseconds (`time.sys_sleep`): the scheduler waits so when no
+/// task is ready and none waits for a socket.
+@intrinsic
+fn sys_pause(nanos:Int)

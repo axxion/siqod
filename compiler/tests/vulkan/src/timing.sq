@@ -1,0 +1,152 @@
+// GPU timings of the passes (C45): `render_labelled`, `compute_labelled`, `d.set_timing`, `d.timings()`, `d.gpu_ms()`. Off is the start and records no query command; on, three labelled passes (three `render`
+// calls) and a pass with spans of labels (A, A, B, A, C) give the milliseconds of each label in the order the labels first appear; the hook `simulate_no_timestamps` makes the queue look like one with
+// no timestamps, so the list is empty and no command is recorded. A queue that really has none is the same path. (`end_frame` has its test in `examples/vulkan_cube`, run by `vulkan_window.rs`.)
+use std.vulkan
+use std.io
+use std.fs
+use pkg.cube
+use pkg.shared
+
+fn names(t:List[(Str,Float)])->Str{
+var s=""
+for(i,x)in t.enumerate(){
+s="{s}{if i>0{","}else{""}}{x.0}"
+}
+s
+}
+fn total(t:List[(Str,Float)])->Float{
+var s=0.0
+for x in t{
+s+=x.1
+}
+s
+}
+fn finite_all(t:List[(Str,Float)])->Bool{
+for x in t{
+if not (x.1>=0.0 and x.1<1000000.0){
+return false
+}
+}
+true
+}
+fn mk(pl:vulkan.Pipeline,vb:vulkan.Buffer,ib:vulkan.Buffer,bg:vulkan.BindGroup)->vulkan.Draw{
+vulkan.Draw{pipeline:pl,vertex:[vb],index:some(ib),index32:false,count:36,instances:200,first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[bg],scissor:none}
+}
+/// The failures (each a line), empty when the timings behave; lines that start with `timing` are the figures.
+pub fn checks(d:vulkan.Device,dir:Str)->List[Str]!gpu!io!fs{
+var bad:List[Str]=[]
+let vs=fs.read_bytes("{dir}/vulkan_tests.cube.cube_vs.spv").unwrap()
+let fsb=fs.read_bytes("{dir}/vulkan_tests.cube.cube_fs.spv").unwrap()
+let tex=d.create_image(8,8,gpu.Format.Rgba8).unwrap()
+d.write_image(tex,cube.checker_bytes()).unwrap()
+let samp=d.create_sampler(cube.sampler_desc()).unwrap()
+let ub=d.create_buffer(160,gpu.UNIFORM|gpu.STORAGE,true).unwrap()
+let lay=cube.layout()
+let bg=d.create_bind_group(lay,[vulkan.Bound.Buf(ub),vulkan.Bound.Tex(tex),vulkan.Bound.Smp(samp)]).unwrap()
+let vb=d.upload(gpu.f32s(cube.cube_vertices()),gpu.VERTEX).unwrap()
+let ib=d.upload(gpu.u16s(cube.cube_indices()),gpu.INDEX).unwrap()
+let pl=d.create_pipeline(vulkan.PipelineDesc{vertex:vs,fragment:some(fsb),buffers:[cube.cube_layout()],topology:gpu.Topology.TriangleList,cull:gpu.Cull.Back,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:some(cube.depth_state()),layouts:[lay],frag_depth:false}).unwrap()
+d.write_host(ub,0,cube.frames()[0]).unwrap()
+let g=mk(pl,vb,ib,bg)
+let t=d.create_image(512,512,gpu.Format.Rgba8).unwrap()
+let dt=d.create_image(512,512,gpu.Format.Depth32F).unwrap()
+let colour=[vulkan.ColorAtt{target:t,clear:some(gpu.v4(0.05,0.07,0.12,1.0))}]
+let depth=some(vulkan.DepthAtt{target:dt,clear:some(1.0)})
+// Off is the start: nothing is asked for, nothing is recorded, nothing is kept.
+if d.timing_on() or d.timing_commands()!=0{
+bad.push("timing is not off at the start")
+}
+for l in ["gbuffer","light","paint"]{
+d.render_labelled(colour,depth,[(l,[g])]).unwrap()
+}
+if not d.timings().is_empty() or d.gpu_ms()!=0.0 or d.timing_commands()!=0{
+bad.push("timing off: {d.timing_commands()} timestamp commands, timings {names(d.timings())}")
+}
+io.print("timing off: 3 passes recorded {d.timing_commands()} timestamp commands, timings {d.timings().len()}")
+// The hook: a queue with no timestamps. The list is empty, nothing is recorded, nothing fails.
+d.set_timing(true)
+d.simulate_no_timestamps(true)
+d.render_labelled(colour,depth,[("x",[g])]).unwrap()
+if not d.timings().is_empty() or d.timing_commands()!=0 or d.timing_works(){
+bad.push("the simulated queue without timestamps recorded {d.timing_commands()} commands, timings {names(d.timings())}")
+}
+io.print("timing hook: no timestamps: {d.timings().len()} timings, {d.timing_commands()} commands, works {d.timing_works()}")
+d.simulate_no_timestamps(false)
+if d.timestamp_bits==0{
+// A queue that has none: the same empty path, with no hook.
+d.render_labelled(colour,depth,[("x",[g])]).unwrap()
+if not d.timings().is_empty() or d.timing_commands()!=0{
+bad.push("a queue without timestamps recorded commands")
+}
+io.print("timing: this queue has no timestamps: lists empty")
+}else{
+// Three labelled passes: each call's list holds its label.
+var sum_all=0.0
+var gpu_all=0.0
+for l in ["gbuffer","light","paint"]{
+d.render_labelled(colour,depth,[(l,[g])]).unwrap()
+let tm=d.timings()
+if names(tm)!=l or not finite_all(tm) or d.gpu_ms()<=0.0{
+bad.push("pass {l}: timings [{names(tm)}], gpu_ms {d.gpu_ms()}")
+}
+sum_all+=total(tm)
+gpu_all+=d.gpu_ms()
+}
+if sum_all>gpu_all*1.0001 or sum_all<gpu_all*0.5{
+bad.push("the three labels add up to {sum_all} ms of {gpu_all} ms")
+}
+io.print("timing 3 passes: labels {sum_all} ms of {gpu_all} ms from the first to the last command")
+let c0=d.timing_commands()
+if c0==0{
+bad.push("timing on recorded no timestamp command")
+}
+// Labels round trip: spans A A B A C, the list in the order of first appearance, A the sum of its spans.
+d.render_labelled(colour,depth,[("A",[g,g]),("B",[g]),("A",[g]),("C",[g])]).unwrap()
+let tm=d.timings()
+if names(tm)!="A,B,C" or not finite_all(tm) or total(tm)>d.gpu_ms()*1.0001{
+bad.push("labels A A B A C gave [{names(tm)}] ({total(tm)} of {d.gpu_ms()} ms)")
+}
+// 4 spans (A A, B, A, C): a reset, the start of the commands, the start of the pass, 4 span ends and the end of the commands.
+let used=d.timing_commands()-c0
+if used!=8{
+bad.push("a pass with 4 spans recorded {used} timestamp commands (8 expected)")
+}
+io.print("timing labels A A B A C: [{names(tm)}] {tm}; {used} timestamp commands")
+// More than 61 spans: the draws after the 61st span start belong to it, nothing fails.
+var many:List[(Str,List[vulkan.Draw])]=[]
+for i in 0..70{
+many.push(("s{i}",[g]))
+}
+d.render_labelled(colour,depth,many).unwrap()
+if d.timings().len()!=61 or d.timings()[60].0!="s60"{
+bad.push("70 spans gave {d.timings().len()} labels")
+}
+// Compute: labels first, second, first.
+match shared.run_labelled(d,dir){
+ok(r)=>{
+if names(r.0)!="first,second" or not finite_all(r.0) or total(r.0)>r.1*1.0001{
+bad.push("compute labels gave [{names(r.0)}] ({total(r.0)} of {r.1} ms)")
+}
+io.print("timing compute: [{names(r.0)}] {r.0} of {r.1} ms")
+}
+err(e)=>bad.push("compute with timing failed: {e.text()}")
+}
+// Off again: the lists go, and no command is recorded any more.
+d.set_timing(false)
+let c1=d.timing_commands()
+d.render_labelled(colour,depth,[("A",[g])]).unwrap()
+if not d.timings().is_empty() or d.timing_commands()!=c1{
+bad.push("timing off again still records")
+}
+}
+d.destroy_image(t)
+d.destroy_image(dt)
+d.destroy_pipeline(pl)
+d.destroy_buffer(ib)
+d.destroy_buffer(vb)
+d.destroy_bind_group(bg)
+d.destroy_buffer(ub)
+d.destroy_sampler(samp)
+d.destroy_image(tex)
+bad
+}

@@ -1,0 +1,1 @@
+A temperature converter: two text inputs, `Celsius` (starting `0`) and `Fahrenheit` (starting `32`). Typing a whole number in one sets the other, with integer arithmetic: F = C * 9 / 5 + 32 and C = (F - 32) * 5 / 9, as the digits of the result. When the typed text is not a whole number the other field stays as it is. A field always shows what was typed in it.

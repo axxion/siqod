@@ -1,0 +1,379 @@
+// Binding of `ulib.Sys` to the real `kernel_core.syscall` table and Ring 3 IPC protocol.
+// Every syscall emitted by `KernelSys` is validated against `kernel_core.syscall.validate_raw_syscall`
+// before reaching the underlying `SyscallTransport` (Ring 3 bare-metal or host mock).
+use kernel_core.syscall
+use pkg.lib as u
+pub const IPC_FS_LS:U64=1
+pub const IPC_FS_READ:U64=2
+pub const IPC_FS_WRITE:U64=3
+pub const IPC_EXEC_PROG:U64=4
+pub const IPC_KBD_READ_LINE:U64=5
+pub const IPC_ERR_ENOENT:U64=0xFFFFFFFFFFFFFFFE
+pub const IPC_ERR_EACCES:U64=0xFFFFFFFFFFFFFFF3
+pub const IPC_ERR_EINVAL:U64=0xFFFFFFFFFFFFFFEA
+pub const IPC_ERR_ENOSYS:U64=0xFFFFFFFFFFFFFFDA
+pub const USER_BUF_VA:U64=0x00000080005F0040
+/// Low-level transport implemented by both Ring 3 bare-metal userland and pure host test mocks.
+pub trait SyscallTransport{
+fn invoke(mut self,req:syscall.RawSyscall,payload:Bytes)->(U64,Bytes)
+fn ipc_op(mut self,op:U64,arg0:Bytes,arg1:Bytes)->(U64,Bytes)
+}
+pub fn map_kernel_err(rc:U64)->u.Fault{
+if rc==syscall.ERR_EACCES or rc==IPC_ERR_EACCES{
+return u.Fault.Denied
+}
+if rc==IPC_ERR_ENOENT{
+return u.Fault.Missing
+}
+u.Fault.Invalid
+}
+pub fn is_kernel_err(rc:U64)->Bool{
+rc>=0xFFFFFFFFFFFFF000
+}
+fn strip_leading_slash(p:Str)->Str{
+if p.starts_with("/"){
+p[1..p.len()]
+}else{
+p
+}
+}
+pub struct KernelSys[T]{
+pub transport:T
+pub cwd:Str
+handles:Map[Int,Str]
+pos:Map[Int,Int]
+writable:Set[Int]
+cache:Map[Int,Bytes]
+next_fd:Int
+exited:Bool
+clock:Int
+}
+pub fn new_kernel_sys[T:SyscallTransport](transport:T)->KernelSys[T]{
+KernelSys{
+transport:transport,
+cwd:"/",
+handles:Map.new(),
+pos:Map.new(),
+writable:Set.new(),
+cache:Map.new(),
+next_fd:3,
+exited:false,
+clock:0
+}
+}
+fn validated_invoke[T:SyscallTransport](mut s:KernelSys[T],req:syscall.RawSyscall,payload:Bytes)->Res[(U64,Bytes),u.Fault]{
+let vrc=syscall.validate_raw_syscall(req.num,req.a0,req.a1,req.a2,req.a3)
+if vrc!=syscall.ERR_OK{
+return err(map_kernel_err(vrc))
+}
+let res=s.transport.invoke(req,payload)
+if is_kernel_err(res.0){
+return err(map_kernel_err(res.0))
+}
+ok(res)
+}
+impl[T:SyscallTransport]u.Sys for KernelSys[T]{
+fn write(mut self,fd:Int,data:Bytes)->Res[Int,u.Fault]{
+if fd==1 or fd==2{
+if data.len()==0{
+return ok(0)
+}
+let max_chunk=syscall.MAX_IPC_INLINE.to[Int]()
+var off=0
+while off<data.len(){
+let end=min(data.len(),off+max_chunk)
+let chunk=data.slice(off,end)
+let req=syscall.RawSyscall{num:syscall.SYS_WRITE,a0:USER_BUF_VA,a1:chunk.len().to[U64](),a2:0,a3:0}
+let _res=validated_invoke(mut self,req,chunk)?
+off=end
+}
+return ok(data.len())
+}
+let name=self.handles.get(fd).ok_or(u.Fault.BadFd)?
+if not self.writable.contains(fd){
+return err(u.Fault.Denied)
+}
+let prev=self.cache.get(fd).unwrap_or(Bytes.of([]))
+let merged=u.concat(prev,data)
+let rel=strip_leading_slash(name)
+let res=self.transport.ipc_op(IPC_FS_WRITE,rel.to_bytes(),merged)
+if is_kernel_err(res.0){
+return err(map_kernel_err(res.0))
+}
+self.cache[fd]=merged
+ok(data.len())
+}
+fn read(mut self,fd:Int,n:Int)->Res[Bytes,u.Fault]{
+if n<0{
+return err(u.Fault.Invalid)
+}
+if n==0{
+return ok(Bytes.of([]))
+}
+if fd==0{
+let res=self.transport.ipc_op(IPC_KBD_READ_LINE,Bytes.of([]),Bytes.of([]))
+if is_kernel_err(res.0){
+return err(map_kernel_err(res.0))
+}
+let take=min(n,res.1.len())
+return ok(res.1.slice(0,take))
+}
+let _name=self.handles.get(fd).ok_or(u.Fault.BadFd)?
+let data=self.cache.get(fd).ok_or(u.Fault.Missing)?
+let p=min(data.len(),self.pos.get(fd).unwrap_or(0))
+let end=p+min(n,data.len()-p)
+self.pos[fd]=end
+ok(data.slice(p,end))
+}
+fn open(mut self,path:Str,create:Bool)->Res[Int,u.Fault]{
+let abs=u.resolve(self.cwd,path)
+let rel=strip_leading_slash(abs)
+if rel==""{
+return err(u.Fault.Invalid)
+}
+var initial=Bytes.of([])
+if not create{
+let res=self.transport.ipc_op(IPC_FS_READ,rel.to_bytes(),Bytes.of([]))
+if is_kernel_err(res.0){
+return err(map_kernel_err(res.0))
+}
+initial=res.1
+}
+let fd=self.next_fd
+self.next_fd+=1
+self.handles[fd]=abs
+self.pos[fd]=0
+self.cache[fd]=initial
+if create{
+self.writable.insert(fd)
+}
+ok(fd)
+}
+fn close(mut self,fd:Int)->Res[(),u.Fault]{
+if not self.handles.contains(fd){
+return err(u.Fault.BadFd)
+}
+self.handles.remove(fd)
+self.pos.remove(fd)
+self.writable.remove(fd)
+self.cache.remove(fd)
+ok(())
+}
+fn list_dir(mut self,path:Str)->Res[List[Str],u.Fault]{
+let abs=u.resolve(self.cwd,path)
+if abs!="/"{
+return err(u.Fault.Missing)
+}
+let res=self.transport.ipc_op(IPC_FS_LS,Bytes.of([]),Bytes.of([]))
+if is_kernel_err(res.0){
+return err(map_kernel_err(res.0))
+}
+if res.1.len()==0{
+return ok([])
+}
+let txt=res.1.text().ok_or(u.Fault.Invalid)?
+var out:List[Str]=[]
+for item in txt.split(","){
+if item!=""{
+out.push(item)
+}
+}
+ok(out.sorted())
+}
+fn spawn(mut self,path:Str)->Res[Int,u.Fault]{
+let rel=strip_leading_slash(u.resolve(self.cwd,path))
+if rel==""{
+return err(u.Fault.Invalid)
+}
+let res=self.transport.ipc_op(IPC_EXEC_PROG,rel.to_bytes(),Bytes.of([]))
+if is_kernel_err(res.0){
+return err(map_kernel_err(res.0))
+}
+ok(res.0.to[Int]())
+}
+fn exit(mut self,code:Int)->Res[(),u.Fault]{
+if self.exited{
+return err(u.Fault.Closed)
+}
+let req=syscall.RawSyscall{num:syscall.SYS_EXIT,a0:code.to[U64](),a1:0,a2:0,a3:0}
+let _res=validated_invoke(mut self,req,Bytes.of([]))?
+self.exited=true
+ok(())
+}
+fn yield_cpu(mut self)->Res[(),u.Fault]{
+let req=syscall.RawSyscall{num:syscall.SYS_YIELD,a0:0,a1:0,a2:0,a3:0}
+let _res=validated_invoke(mut self,req,Bytes.of([]))?
+self.clock+=1
+ok(())
+}
+fn send(mut self,id:Int,data:Bytes)->Res[(),u.Fault]{
+if id<0 or id>1 or data.len()>syscall.MAX_IPC_INLINE.to[Int](){
+return err(u.Fault.Invalid)
+}
+let req=syscall.RawSyscall{num:syscall.SYS_IPC_SEND,a0:id.to[U64](),a1:USER_BUF_VA,a2:data.len().to[U64](),a3:0}
+let _res=validated_invoke(mut self,req,data)?
+ok(())
+}
+fn receive(mut self,id:Int)->Res[Bytes,u.Fault]{
+if id<0 or id>1{
+return err(u.Fault.Invalid)
+}
+let req=syscall.RawSyscall{num:syscall.SYS_IPC_RECV,a0:id.to[U64](),a1:USER_BUF_VA,a2:syscall.MAX_IPC_INLINE,a3:0}
+let res=validated_invoke(mut self,req,Bytes.of([]))?
+if res.1.len()==0{
+return err(u.Fault.Again)
+}
+ok(res.1)
+}
+fn dma(mut self,addr:Int,data:Bytes)->Res[(),u.Fault]{
+if addr<0 or(addr&4095)!=0{
+return err(u.Fault.Invalid)
+}
+let pages=max(1,(data.len()+4095)/4096).to[U64]()
+let req=syscall.RawSyscall{num:syscall.SYS_DMA_ALLOC,a0:pages,a1:addr.to[U64](),a2:0,a3:0}
+let _res=validated_invoke(mut self,req,data)?
+ok(())
+}
+fn irq_wait(mut self,id:Int)->Res[(),u.Fault]{
+if id<0 or id>0xFFFF{
+return err(u.Fault.Invalid)
+}
+let req=syscall.RawSyscall{num:syscall.SYS_IRQ_WAIT,a0:id.to[U64](),a1:100,a2:0,a3:0}
+let _res=validated_invoke(mut self,req,Bytes.of([]))?
+ok(())
+}
+fn time(mut self)->Res[Int,u.Fault]{
+let req=syscall.RawSyscall{num:syscall.SYS_SLEEP_NS,a0:1,a1:0,a2:0,a3:0}
+let _res=validated_invoke(mut self,req,Bytes.of([]))?
+ok(self.clock)
+}
+}
+/// Pure host mock transport that decodes every raw syscall through `kernel_core.syscall.decode_syscall`.
+pub struct MockKernelTransport{
+pub output:Bytes
+pub files:Map[Str,Bytes]
+pub kbd_input:Bytes
+pub syscalls:List[U64]
+pub ipc_queue:List[(U64,Bytes)]
+pub exit_code:Opt[U64]
+pub deny_write:Bool
+}
+pub fn new_mock_transport()->MockKernelTransport{
+MockKernelTransport{
+output:Bytes.of([]),
+files:Map.new(),
+kbd_input:Bytes.of([]),
+syscalls:[],
+ipc_queue:[],
+exit_code:none,
+deny_write:false
+}
+}
+impl SyscallTransport for MockKernelTransport{
+fn invoke(mut self,req:syscall.RawSyscall,payload:Bytes)->(U64,Bytes){
+// Decode through the single-source `kernel_core.syscall` table
+match syscall.decode_syscall(req){
+ok(sc)=>{
+self.syscalls.push(req.num)
+match sc{
+WriteConsole{..}=>{
+if self.deny_write{
+return(syscall.ERR_EACCES,Bytes.of([]))
+}
+self.output=u.concat(self.output,payload)
+(payload.len().to[U64](),Bytes.of([]))
+}
+Exit(code)=>{
+self.exit_code=some(code)
+(0,Bytes.of([]))
+}
+Yield=>(0,Bytes.of([]))
+IpcSend{chan_slot,..}=>{
+self.ipc_queue.push((chan_slot.to[U64](),payload))
+(0,Bytes.of([]))
+}
+IpcRecv{chan_slot,..}=>{
+for(i,item)in self.ipc_queue.enumerate(){
+if item.0==chan_slot.to[U64](){
+self.ipc_queue.remove(i)
+return(item.1.len().to[U64](),item.1)
+}
+}
+(0,Bytes.of([]))
+}
+DmaAlloc{..}=>(0x00200000,Bytes.of([]))
+IrqWait{..}=>(0,Bytes.of([]))
+SleepNs(_)=>(0,Bytes.of([]))
+_=>((syscall.ERR_ENOSYS),Bytes.of([]))
+}
+}
+err(_)=>(syscall.ERR_EINVAL,Bytes.of([]))
+}
+}
+fn ipc_op(mut self,op:U64,arg0:Bytes,arg1:Bytes)->(U64,Bytes){
+if op==IPC_FS_LS{
+let names=self.files.keys().sorted().join(",").to_bytes()
+return(names.len().to[U64](),names)
+}
+if op==IPC_FS_READ{
+let name=arg0.text().unwrap_or("")
+return match self.files.get(name){
+some(b)=>(b.len().to[U64](),b)
+none=>(IPC_ERR_ENOENT,Bytes.of([]))
+}
+}
+if op==IPC_FS_WRITE{
+let name=arg0.text().unwrap_or("")
+if name==""{
+return(IPC_ERR_EINVAL,Bytes.of([]))
+}
+self.files[name]=arg1
+return(arg1.len().to[U64](),Bytes.of([]))
+}
+if op==IPC_EXEC_PROG{
+return(0,Bytes.of([]))
+}
+if op==IPC_KBD_READ_LINE{
+let b=self.kbd_input
+self.kbd_input=Bytes.of([])
+return(b.len().to[U64](),b)
+}
+(IPC_ERR_ENOSYS,Bytes.of([]))
+}
+}
+test"KernelSys binds Sys trait to kernel_core syscall table and IPC ops"{
+var k=new_kernel_sys(new_mock_transport())
+// 1. Write > 256 bytes chunks cleanly into valid SYS_WRITE (<= MAX_IPC_INLINE) calls
+let big="a".repeat(300).to_bytes()
+assert k.write(1,big)==ok(300)
+assert k.transport.output==big
+assert k.transport.syscalls.len()==2
+assert k.transport.syscalls[0]==syscall.SYS_WRITE and k.transport.syscalls[1]==syscall.SYS_WRITE
+// 2. Open/write/close/read/list_dir over IPC FS ops
+let wfd=k.open("notes.txt",true).unwrap()
+assert k.write(wfd,"hello siqod\n".to_bytes())==ok(12)
+assert k.close(wfd).is_ok()
+assert k.list_dir("/")==ok(["notes.txt"])
+let rfd=k.open("notes.txt",false).unwrap()
+assert k.write(rfd,"no".to_bytes())==err(u.Fault.Denied)
+assert k.read(rfd,5)==ok("hello".to_bytes())
+assert k.read(rfd,64)==ok(" siqod\n".to_bytes())
+assert k.close(rfd).is_ok()
+assert k.open("missing.txt",false)==err(u.Fault.Missing)
+// 3. Yield, IPC send/recv, DMA, IRQ wait, time, exit all validate against kernel_core.syscall
+assert k.yield_cpu().is_ok()
+assert k.time()==ok(1)
+assert k.send(0,"ping".to_bytes()).is_ok()
+assert k.receive(0)==ok("ping".to_bytes())
+assert k.receive(0)==err(u.Fault.Again)
+assert k.dma(123,"x".to_bytes())==err(u.Fault.Invalid)
+assert k.dma(0x400000,"x".to_bytes()).is_ok()
+assert k.irq_wait(0x18).is_ok()
+assert k.exit(7).is_ok()
+assert k.transport.exit_code==some(7)
+assert k.exit(8)==err(u.Fault.Closed)
+// 4. Denied console write maps ERR_EACCES -> Fault.Denied
+var k2=new_kernel_sys(new_mock_transport())
+k2.transport.deny_write=true
+assert k2.write(1,"x".to_bytes())==err(u.Fault.Denied)
+}

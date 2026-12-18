@@ -1,0 +1,350 @@
+// Tests of `std.cheader` (6.6): the C expression evaluator, the preprocessor, what the reader writes and what it refuses. `siq test library.sq`.
+use std.cheader
+fn linux()->cheader.Options{
+cheader.options("linux")
+}
+fn write(src:Str)->Str{
+cheader.bindings(src,linux()).text
+}
+fn lines_of(text:Str)->List[Str]{
+text.split("\n")
+}
+fn has_line(text:Str,line:Str)->Bool{
+lines_of(text).contains(line)
+}
+fn val(expr:Str)->Str{
+match cheader.eval(expr,"linux"){
+ok(v)=>v
+err(e)=>"error: {e}"
+}
+}
+test"integer constants have the types and the widths of C"{
+assert val("1+2")=="3 I32"
+assert val("0xFFFFFFFF")=="4294967295 U32"
+assert val("1u<<31")=="2147483648 U32"
+assert val("1ULL<<63")=="0x8000000000000000 U64"
+assert val("1ULL<<1")=="2 U64"
+assert val("5ULL<<0")=="5 U64"
+assert val("0xffffffffffffffffULL<<1").starts_with("error")
+assert val("3ULL<<62")=="0xc000000000000000 U64"
+assert val("0x123456789ULL<<28")=="1311768467283640320 U64"
+assert val("(0xffffffffffffffffULL>>60)")=="15 U64"
+assert val("1<<31")=="-2147483648 I32"
+assert val("-1")=="-1 I32"
+assert val("~0u")=="4294967295 U32"
+assert val("~0ULL")=="0xffffffffffffffff U64"
+assert val("(unsigned char)300")=="44 U8"
+assert val("(signed char)200")=="-56 I8"
+assert val("3000000000")=="3000000000 I64"
+assert val("3000000000u")=="3000000000 U32"
+assert val("0x7fffffffffffffff")=="9223372036854775807 I64"
+assert val("0xffffffffffffffff")=="0xffffffffffffffff U64"
+assert val("0b101|0x10")=="21 I32"
+assert val("010")=="8 I32"
+assert val("5%3")=="2 I32"
+assert val("-7/2")=="-3 I32"
+assert val("-7%3")=="-1 I32"
+assert val("1?2:3")=="2 I32"
+assert val("0?2:3")=="3 I32"
+assert val("'a'+1")=="98 I32"
+assert val("'\\n'")=="10 I32"
+assert val("'\\x41'")=="65 I32"
+assert val("'\\'").starts_with("error")
+assert val("''").starts_with("error")
+assert val("'\\x'").starts_with("error")
+assert val("'\\''")=="39 I32"
+assert val("sizeof(long)")=="8 U64"
+assert val("sizeof(char*)")=="8 U64"
+assert val("2<3 && 3<4")=="1 I32"
+assert val("!5")=="0 I32"
+assert val("(1,2)").starts_with("error")
+}
+test"an expression that is not a constant I can work out is an error, never a wrong number"{
+assert val("2147483647+1")=="error: an overflow of a 32-bit int"
+assert val("1/0")=="error: division by zero"
+assert val("1<<40").starts_with("error: a shift by 40")
+assert val("1<<-1").starts_with("error: a shift by -1")
+assert val("18446744073709551615").starts_with("error")
+assert val("0xffffffffffffffff+1").starts_with("error")
+assert val("0xffffffffffffffff*2").starts_with("error")
+assert val("1.5+1").starts_with("error")
+assert val("foo+1").starts_with("error")
+assert val("(void*)0").starts_with("error")
+assert val("1+").starts_with("error")
+assert val("(1").starts_with("error")
+assert val("").starts_with("error")
+assert val("9223372036854775807+1").starts_with("error")
+assert val("0 && 1/0")=="0 I32"
+assert val("1 || foo")=="1 I32"
+assert val("1 ? 2 : 1/0")=="2 I32"
+}
+test"long and wchar_t follow the system"{
+assert cheader.eval("sizeof(long)","windows")==ok("4 U64")
+assert cheader.eval("sizeof(wchar_t)","windows")==ok("2 U64")
+assert cheader.eval("sizeof(wchar_t)","linux")==ok("4 U64")
+assert cheader.eval("2147483648L","windows")==ok("2147483648 I64")
+assert cheader.eval("2147483647L+1","windows").is_err()
+assert cheader.eval("2147483647L+1","linux")==ok("2147483648 I64")
+}
+fn pp(src:Str)->Str{
+cheader.preprocess(src,linux())
+}
+test"object-like and function-like macros are expanded where they are used"{
+assert pp("#define A 1\n#define B (A+A)\nint x[B];")=="int x [ ( 1 + 1 ) ] ;"
+assert pp("#define SQ(x) ((x)*(x))\nint y=SQ(3+1);")=="int y = ( ( 3 + 1 ) * ( 3 + 1 ) ) ;"
+assert pp("#define ADD(a,b) a+b\nint z=ADD(1,ADD(2,3));")=="int z = 1 + 2 + 3 ;"
+assert pp("#define V(...) f(__VA_ARGS__)\nV(1,2,3);")=="f ( 1 , 2 , 3 ) ;"
+assert pp("#define V(a,...) g(a,__VA_ARGS__)\nV(1,2,3);")=="g ( 1 , 2 , 3 ) ;"
+assert pp("#define LOOP LOOP+1\nint x=LOOP;")=="int x = LOOP + 1 ;"
+assert pp("#define A B\n#define B A\nA B")=="A B"
+assert pp("#define F(x) x\nF\nint y;")=="F\nint y ;"
+assert pp("#define E\nE int E x E;")=="int x ;"
+assert pp("#define A 1\n#undef A\nA")=="A"
+assert pp("#define LONG 1 + \\\n 2\nint x=LONG;")=="int x = 1 + 2 ;"
+assert pp("int /* a\ncomment */ x; // note\nint y;")=="int x ;\nint y ;"
+}
+test"a macro that cannot be expanded is left as it is, with a note"{
+let o=cheader.bindings("#define S(x) #x\nint S(a);\nint f(void);",linux())
+assert o.notes.len()>=1
+assert has_line(o.text,"pub fn f()->I32")
+}
+test"#if is worked out, and what cannot be is reported with its line"{
+assert pp("#if 1\nA\n#else\nB\n#endif")=="A"
+assert pp("#if 0\nA\n#elif 1\nB\n#else\nC\n#endif")=="B"
+assert pp("#if 0\nA\n#elif 0\nB\n#else\nC\n#endif")=="C"
+assert pp("#ifdef X\nA\n#else\nB\n#endif")=="B"
+assert pp("#ifndef X\nA\n#endif")=="A"
+assert pp("#define X 3\n#if X > 2 && defined(X) && !defined Y\nA\n#endif")=="A"
+assert pp("#if defined(__linux__)\nA\n#endif")=="A"
+assert pp("#if defined(_WIN32)\nA\n#else\nB\n#endif")=="B"
+assert pp("#if 0\n#if 1\nA\n#endif\n#else\nB\n#endif")=="B"
+assert pp("#if (2+3)*2 == 10\nA\n#endif")=="A"
+assert pp("#if UNDEFINED_NAME == 0\nA\n#endif")=="A"
+let o=cheader.bindings("int a(void);\n#if FOO(2) > 1\nint b(void);\n#else\nint c(void);\n#endif\n",linux())
+assert has_line(o.text,"pub fn b()->I32")
+assert not has_line(o.text,"pub fn c()->I32")
+var found=false
+for n in o.notes{
+if n.line==2 and n.text.contains("the first branch is kept"){
+found=true
+}
+}
+assert found
+}
+test"definitions and includes come from the options"{
+var o=linux()
+o.defines=[("ZEXTERN","extern"),("OF(a)","a"),("LEVEL","3")]
+o.includes=[("conf.h","typedef unsigned long uLong;\n#define CONF 7\n")]
+let r=cheader.bindings("#include \"conf.h\"\nZEXTERN uLong f OF((uLong a, int b));\n#if LEVEL == 3\nint level3(void);\n#endif\n",o)
+assert has_line(r.text,"pub fn f(a:ULong,b:I32)->ULong")
+assert has_line(r.text,"pub fn level3()->I32")
+assert has_line(r.text,"pub const CONF:I32=7")
+assert has_line(r.text,"pub type ULong=U64")
+assert r.notes.len()==0
+assert cheader.includes_of("#include <a.h>\n  # include \"b/c.h\"\n#include MACRO\n// #include <no.h>\n")==["a.h","b/c.h"]
+}
+test"a header that includes itself does not loop"{
+var o=linux()
+o.includes=[("self.h","#include \"self.h\"\nint f(void);\n")]
+let r=cheader.bindings("#include \"self.h\"\n",o)
+assert r.functions>=1
+}
+test"notes name the file and the line, in order"{
+var o=linux()
+o.includes=[("inner.h","\n\n#include <deep.h>\nint inner(void);\n")]
+let r=cheader.bindings("int a(void);\n#include \"inner.h\"\nint b(void)\nint c(void);\n",o)
+assert cheader.notes_text(r).contains("inner.h line 3: `#include <deep.h>` is ignored")
+var last=0
+for n in r.notes{
+if n.file.is_empty(){
+assert n.line>=last
+last=n.line
+}
+}
+}
+test"types are written with the sizes of the system"{
+let src="long f(long x);\nunsigned long g(void);\nwchar_t h(wchar_t c);\nlong long i(void);\nsize_t j(void);\n"
+let l=cheader.bindings(src,cheader.options("linux")).text
+let w=cheader.bindings(src,cheader.options("windows")).text
+assert has_line(l,"pub fn f(x:I64)->I64")
+assert has_line(w,"pub fn f(x:I32)->I32")
+assert has_line(l,"pub fn g()->U64")
+assert has_line(w,"pub fn g()->U32")
+assert has_line(l,"pub fn h(c:I32)->I32")
+assert has_line(w,"pub fn h(c:U16)->U16")
+assert has_line(l,"pub fn i()->I64")
+assert has_line(w,"pub fn i()->I64")
+assert has_line(w,"pub fn j()->U64")
+}
+test"the mapping of the basic types"{
+let t=write("void a(char,signed char,unsigned char,short,unsigned short,int,unsigned,unsigned int,long long,unsigned long long,float,double,_Bool,void*,const char*);")
+assert has_line(t,"pub fn a(a0:U8,a1:I8,a2:U8,a3:I16,a4:U16,a5:I32,a6:U32,a7:U32,a8:I64,a9:U64,a10:F32,a11:F64,a12:Bool,a13:Ptr[U8],a14:Ptr[U8])")
+let u=write("#include <stdint.h>\nvoid b(int8_t,uint8_t,int16_t,uint16_t,int32_t,uint32_t,int64_t,uint64_t,intptr_t,uintptr_t,size_t,ssize_t,ptrdiff_t,bool,FILE*);")
+assert has_line(u,"pub fn b(a0:I8,a1:U8,a2:I16,a3:U16,a4:I32,a5:U32,a6:I64,a7:U64,a8:I64,a9:U64,a10:U64,a11:I64,a12:I64,a13:Bool,a14:Ptr[U8])")
+}
+test"declarators: pointers, arrays, function pointers, qualifiers"{
+let t=write("int a(int *p, int **pp, const int *const q, int arr[10], int m[2][3], char *argv[], void (*cb)(int, void *), int (*table[4])(void), volatile int *restrict r);")
+assert has_line(t,"pub fn a(p:Ptr[I32],pp:Ptr[Ptr[I32]],q:Ptr[I32],arr:Ptr[I32],m:Ptr[I32],argv:Ptr[Ptr[U8]],cb:Ptr[U8],table:Ptr[Ptr[U8]],r:Ptr[I32])->I32")
+let f=write("void (*signal(int sig, void (*handler)(int)))(int);\nint (*(*weird)(int))(double);\nchar (*getarr(void))[4];")
+assert has_line(f,"pub fn signal(sig:I32,handler:Ptr[U8])->Ptr[U8]")
+}
+test"attributes, calling conventions and decoration macros are skipped"{
+let t=write("#define API __attribute__((visibility(\"default\"))) __declspec(dllexport)\nAPI int __cdecl f(int x) __attribute__((nonnull(1), warn_unused_result));\nextern \"C\" \{ int g(void); }\n__attribute__((noreturn)) void h(void);\n")
+assert has_line(t,"pub fn f(x:I32)->I32")
+assert has_line(t,"pub fn g()->I32")
+assert has_line(t,"pub fn h()")
+}
+test"names: keywords, scope names and case are handled, with the symbol kept"{
+let t=write("int type(int in, int fn);\nint abs(int x);\ndouble log(double x);\nint Mixed_Case(int camelCase);\nstruct my_struct \{ int type; int Self; } s;\nint use_it(struct my_struct *m);\nenum \{ lower_case = 1, CamelCase, __underscored };\n#define lower_macro 3\n")
+assert has_line(t,"@symbol(\"type\")")
+assert has_line(t,"pub fn type_c(in_:I32,fn_:I32)->I32")
+assert has_line(t,"@symbol(\"abs\")")
+assert has_line(t,"pub fn abs_c(x:I32)->I32")
+assert has_line(t,"@symbol(\"log\")")
+assert has_line(t,"pub fn log_c(x:F64)->F64")
+assert has_line(t,"pub fn Mixed_Case(camel_case:I32)->I32")
+assert has_line(t,"pub struct MyStruct\{")
+assert has_line(t,"pub type_:I32")
+assert has_line(t,"pub self_:I32")
+assert has_line(t,"pub const LOWER_CASE:I32=1")
+assert has_line(t,"pub const CAMEL_CASE:I32=2")
+assert has_line(t,"pub const UNDERSCORED:I32=3")
+assert has_line(t,"pub const LOWER_MACRO:I32=3")
+}
+test"two names that become one are not both written"{
+let t=write("#define FOO_BAR 1\n#define fooBar 2\nenum \{ Foo_Bar = 3 };\nint f(void);\n")
+assert has_line(t,"pub const FOO_BAR:I32=1")
+assert not has_line(t,"pub const FOO_BAR:I32=2")
+}
+test"structs: layout, nesting, self reference, arrays, unions"{
+let t=write("typedef struct node \{ struct node *next; int v; double w[3]; char name[8]; } node;\nunion u \{ int i; char c[17]; double d; };\nstruct s \{ union u inner; struct \{ short a, b; } pair; };\nvoid f(node n);\n")
+assert has_line(t,"pub struct Node\{")
+assert has_line(t,"pub next:Ptr[Node]")
+assert has_line(t,"pub w:Array[F64,3]")
+assert has_line(t,"pub name:Array[U8,8]")
+assert has_line(t,"pub raw:Array[U64,3]")
+assert has_line(t,"pub inner:U")
+assert has_line(t,"pub pair:SPair")
+assert has_line(t,"pub fn f(n:Node)")
+}
+test"enums become constants and an alias"{
+let t=write("enum color \{ RED, GREEN = 5, BLUE, MIX = RED | BLUE };\nenum color paint(enum color c);\ntypedef enum \{ A_ = -1, B_ } sign_t;\nsign_t sign(void);\n")
+assert has_line(t,"pub const RED:I32=0")
+assert has_line(t,"pub const BLUE:I32=6")
+assert has_line(t,"pub const MIX:I32=6")
+assert has_line(t,"pub const A:I32=-1")
+assert has_line(t,"pub type Color=I32")
+assert has_line(t,"pub type SignT=I32")
+assert cheader.preprocess("typedef unsigned u32_t;",linux())=="typedef unsigned u32_t ;"
+assert has_line(t,"pub fn paint(c:Color)->Color")
+assert has_line(t,"pub fn sign()->SignT")
+}
+test"what Siqod cannot declare is skipped, with the line, and the rest is kept"{
+let src="int before(void);\nstruct bits \{ int a:3; };\nlong double ld(void);\nint after(void);\nint takes(struct bits b);\nint ptr(struct bits *b);\n"
+let o=cheader.bindings(src,linux())
+assert has_line(o.text,"pub fn before()->I32")
+assert has_line(o.text,"pub fn after()->I32")
+assert has_line(o.text,"pub fn ptr(b:Ptr[U8])->I32")
+assert not o.text.contains("pub fn ld")
+assert not o.text.contains("pub fn takes")
+assert not o.text.contains("pub struct Bits")
+let text=cheader.notes_text(o)
+assert text.contains("line 2: `bits` is not declared")
+assert text.contains("line 3: `long double` has no Siqod type")
+assert text.contains("line 5: the function `takes` is skipped")
+assert o.skipped==3
+}
+test"a union or a packed struct is never passed by value"{
+let o=cheader.bindings("union u \{ int i; float f; };\nstruct __attribute__((packed)) p \{ char c; int i; };\nint a(union u x);\nint b(struct p x);\nint c(union u *x, struct p *y);\n",linux())
+assert not o.text.contains("pub fn a(")
+assert not o.text.contains("pub fn b(")
+assert o.text.contains("pub fn c(x:Ptr[U")
+assert o.text.contains("@packed")
+}
+test"packing is read from pragmas and attributes"{
+let o=cheader.bindings("#pragma pack(push,1)\nstruct a \{ char c; int i; };\n#pragma pack(pop)\nstruct b \{ char c; int i; };\n#pragma pack(4)\nstruct c \{ char c; long l; };\n#pragma pack()\nstruct d \{ char c; int i; } __attribute__((packed));\n",linux())
+assert o.text.contains("@packed\npub struct A\{")
+assert not o.text.contains("@packed\npub struct B\{")
+assert o.text.contains("pub struct B\{")
+assert not o.text.contains("pub struct C\{")
+assert o.text.contains("@packed\npub struct D\{")
+}
+test"constants: strings, floats, characters, negative and large numbers"{
+let t=write("#define S \"a\\tb\{c}\" \"d\"\n#define F 1e3\n#define G .25f\n#define H 1.\n#define C 'x'\n#define N (-1)\n#define U 4000000000\n#define W (1ULL<<63)\n#define Z 0\n#define NONE\n#define T int\n")
+assert has_line(t,"pub const S:Str=\"a\\tb\\\{c\\\}d\"")
+assert has_line(t,"pub const F:Float=1.0e3")
+assert has_line(t,"pub const G:F32=0.25")
+assert has_line(t,"pub const H:Float=1.0")
+assert has_line(t,"pub const C:I32=120")
+assert has_line(t,"pub const N:I32=-1")
+assert has_line(t,"pub const U:I64=4000000000")
+assert has_line(t,"pub const W:U64=0x8000000000000000")
+assert has_line(t,"pub const Z:I32=0")
+assert not t.contains("pub const NONE")
+assert not t.contains("pub const T:")
+}
+test"function pointer types get a caller"{
+let t=write("typedef int (*cmp_fn)(const void *a, const void *b);\ntypedef void (*log_fn)(void *user, const char *msg, ...);\nvoid sort(void *base, unsigned n, cmp_fn cmp);\n")
+assert has_line(t,"pub type CmpFn=Ptr[U8]")
+assert has_line(t,"pub fn call_cmp_fn(f:Ptr[U8],a:Ptr[U8],b:Ptr[U8])->I32")
+assert has_line(t,"pub fn sort(base:Ptr[U8],n:U32,cmp:CmpFn)")
+assert has_line(t,"@fnptr")
+assert not t.contains("call_log_fn")
+assert cheader.notes_text(cheader.bindings("typedef void (*log_fn)(const char *msg, ...);\n",linux())).contains("a call through a variadic function pointer is not written")
+}
+test"the same text is written twice, and the library is used by a link name"{
+let src="int f(int x);\n"
+var o=linux()
+o.lib="mylib"
+let a=cheader.bindings(src,o)
+let b=cheader.bindings(src,o)
+assert a.text==b.text
+assert a.text.contains("@link(\"mylib\")\nextern\"c\"\{\npub fn f(x:I32)->I32\n}")
+assert a.functions==1
+}
+test"the empty header, text that is not C, and a broken one give a result"{
+for src in["","   \n\n","@@@ ### $$$","}}}}","\{\{\{\{","((((","int","struct","typedef","enum \{","int f(","#if","#define","#define F(","\"unterminated","/* open","'\\","int x = ;;;;","struct \{ struct \{ struct \{ struct \{","#include","#if 1\n#else\n#else\n#endif\n#endif\n#elif"]{
+let o=cheader.bindings(src,linux())
+assert o.text.ends_with("\n")
+let w=cheader.bindings(src,cheader.options("windows"))
+assert w.text.ends_with("\n")
+}
+}
+test"deeply nested input does not run away"{
+var deep=""
+for _i in 0..300{
+deep="{deep}struct s \{ "
+}
+let a=cheader.bindings("{deep}int x;",linux())
+assert a.text.ends_with("\n")
+var parens=""
+for _i in 0..500{
+parens="{parens}("
+}
+let b=cheader.bindings("int f({parens}int x);\n#if {parens}1\n#endif\n",linux())
+assert b.text.ends_with("\n")
+var macro="#define A0 1\n"
+for i in 1..60{
+macro="{macro}#define A{i} A{i-1} A{i-1}\n"
+}
+let c=cheader.bindings("{macro}int x[A59];",linux())
+assert c.text.ends_with("\n")
+}
+test"the limits of the data model are known, and a name from a header that is not read is said"{
+assert pp("#include <limits.h>\n#if UINT_MAX==0xffffffffU && INT_MAX==2147483647 && CHAR_BIT==8\nA\n#endif")=="A"
+assert pp("#if ULONG_MAX==0xffffffffffffffffUL\nA\n#else\nB\n#endif")=="A"
+assert cheader.preprocess("#if ULONG_MAX==0xffffffffUL\nA\n#else\nB\n#endif",cheader.options("windows"))=="A"
+assert cheader.preprocess("#if __SIZEOF_POINTER__==8 && __SIZEOF_LONG__==4\nA\n#else\nB\n#endif",cheader.options("windows"))=="A"
+let o=cheader.bindings("#if SOME_LIMIT > 3\nint a(void);\n#endif\n#if defined(__x86_64__)\nint b(void);\n#endif\n#if SOME_FLAG\nint c(void);\n#endif\n#if !SOME_FLAG && (SOME_FLAG||1)\nint d(void);\n#endif\n",linux())
+let text=cheader.notes_text(o)
+assert text.contains("line 1: `#if SOME_LIMIT > 3`: the name `SOME_LIMIT` is not defined, so it is 0 here")
+assert text.contains("line 4: `defined(__x86_64__)` is false here: no processor is assumed")
+assert not text.contains("SOME_FLAG")
+assert pp("#if UNDEFINED_THING-0\nA\n#else\nB\n#endif")=="B"
+assert cheader.bindings("#if UNDEFINED_THING-0\n#endif\n",linux()).notes.len()==0
+assert not o.text.contains("pub fn a()")
+assert o.text.contains("pub fn d()")
+assert val("(char)0xFF").starts_with("error: a cast to plain `char`")
+assert val("(unsigned char)0xFF")=="255 U8"
+assert val("(signed char)0xFF")=="-1 I8"
+}

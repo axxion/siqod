@@ -1,0 +1,292 @@
+// Culling on the card and an indirect draw (C47): 2,000,000 instances, a tenth of them inside a window; a compute stage tests each instance and compacts the visible ones into a list with an atomic counter
+// (`args` word 1), and `d.render_indirect` draws that many instances: the count never goes through the host. The frame is the counter reset (`d.write_range`), the culling pass and the draw.
+//   siq shader -o spv; siq build src/main.sq -o cull; cull spv [instances [picture.png]]
+//   cull spv --window [frames]   the same frames drawn into the swap chain of a window (`d.end_frame_indirect`) and checked against a plain draw of the CPU's list
+use std.env
+use std.fs
+use std.io
+use std.png
+use std.vulkan
+use std.window
+// The culling parameters (uniform, std140): the window, the number of instances and the capacity of the list.
+struct Params{
+x0:F32
+y0:F32
+x1:F32
+y1:F32
+n:Int
+cap:Int
+}
+// An instance (storage, std430): where it is, its depth and the half size of its quad.
+struct Inst{
+c:gpu.Vec4
+}
+struct CIn{
+@builtin(global_invocation_id)gid:(Int,Int,Int)
+}
+struct VIn{
+@builtin(vertex_index)vid:Int
+@builtin(instance_index)iid:Int
+}
+struct VOut{
+@builtin(position)pos:gpu.Vec4
+@location(0)color:gpu.Vec4
+}
+struct FIn{
+@location(0)color:gpu.Vec4
+}
+struct FOut{
+@location(0)color:gpu.Vec4
+}
+/// An instance inside the window takes the next slot of the list (`atomic_add` on word 1 of `args`, the instance count of the draw) and writes its id there.
+@shader(compute,64,1,1)
+fn cull(i:CIn,@group(0)@binding(0)u:gpu.Uniform[Params],@group(0)@binding(1)inst:gpu.Storage[Inst],@group(0)@binding(2)mut args:gpu.Storage[Int],@group(0)@binding(3)mut vis:gpu.Storage[Int]){
+let k=i.gid.0
+if k<u.value.n{
+let c=inst.items[k].c
+if c.x>=u.value.x0 and c.x<=u.value.x1 and c.y>=u.value.y0 and c.y<=u.value.y1{
+let slot=args.atomic_add(1,1)
+if slot<u.value.cap{
+vis.items[slot]=k
+}
+}
+}
+}
+/// Instance `iid` of the draw is the visible instance `vis[iid]`: a quad around its place, at its depth (the less the id the nearer, so the picture does not depend on the order of the list), tinted by its id.
+@shader(vertex)
+fn quad_vs(i:VIn,@group(0)@binding(0)inst:gpu.Storage[Inst],@group(0)@binding(1)vis:gpu.Storage[Int])->VOut{
+let k=vis.items[i.iid]
+let c=inst.items[k].c
+var qx:F32=1.0
+var qy:F32=1.0
+if i.vid%2==0{
+qx=-1.0
+}
+if i.vid<2{
+qy=-1.0
+}
+VOut{pos:gpu.v4(c.x+qx*c.w,c.y+qy*c.w,c.z,1.0),color:gpu.v4(((k*7)%251).to[F32]()/250.0,((k*13)%251).to[F32]()/250.0,((k*29)%251).to[F32]()/250.0,1.0)}
+}
+@shader(fragment)
+fn quad_fs(f:FIn)->FOut{
+FOut{color:f.color}
+}
+fn instances(w:Int,h:Int)->Bytes{
+let n=w*h
+let size=3.0/(if w<h{w}else{h}).to[F32]()
+let b:Buf[U8]=Buf.new(n*16)
+for k in 0..n{
+let vals=[-1.0+2.0*((k%w).to[F32]()+0.5)/w.to[F32](),-1.0+2.0*((k/w).to[F32]()+0.5)/h.to[F32](),0.1+0.8*k.to[F32]()/n.to[F32](),size]
+for j in 0..4{
+let bits=vals[j].bits()&4294967295
+let o=k*16+j*4
+b[o]=(bits&255).to[U8]()
+b[o+1]=((bits>>8)&255).to[U8]()
+b[o+2]=((bits>>16)&255).to[U8]()
+b[o+3]=((bits>>24)&255).to[U8]()
+}
+}
+b.to_bytes()
+}
+fn spv(dir:Str,name:Str)->Res[Bytes,gpu.Err]!fs{
+match fs.read_bytes("{dir}/{name}.spv"){
+ok(b)=>ok(b)
+err(e)=>err(gpu.Err{code:"CULL001",msg:"no shader `{name}` in `{dir}` (run `siq shader -o {dir}`): {e}"})
+}
+}
+fn run(d:vulkan.Device,dir:Str,n:Int,png_path:Str)->Res[Unit,gpu.Err]!gpu!fs!io{
+let h=1000
+let w=n/h
+let win=[-0.3162,-0.3162,0.3162,0.3162]
+let ub=d.create_buffer(32,gpu.UNIFORM,true)?
+d.write_host(ub,0,gpu.u32s([gpu.f32_bits(win[0]),gpu.f32_bits(win[1]),gpu.f32_bits(win[2]),gpu.f32_bits(win[3]),w*h,w*h,0,0]))?
+let inst=d.upload(instances(w,h),gpu.STORAGE)?
+// The draw command: word 0 is the vertex count (a quad is a strip of 4), word 1 the instance count the culling pass counts up. `COPY_SRC` only for the one read at the end.
+let args=d.upload(gpu.u32s([4,0,0,0]),gpu.STORAGE|gpu.COPY_SRC)?
+let vis=d.create_buffer(w*h*4,gpu.STORAGE,false)?
+let ind=d.create_indirect(args,0,false,4,w*h)?
+let clay=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.UniformBlock},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:3,kind:gpu.BindKind.Storage}]
+let cbg=d.create_bind_group(clay,[vulkan.Bound.Buf(ub),vulkan.Bound.Buf(inst),vulkan.Bound.Buf(args),vulkan.Bound.Buf(vis)])?
+let cpl=d.create_compute_pipeline(spv(dir,"cull")?,[clay])?
+let dlay=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Storage}]
+let dbg=d.create_bind_group(dlay,[vulkan.Bound.Buf(inst),vulkan.Bound.Buf(vis)])?
+let pl=d.create_pipeline(vulkan.PipelineDesc{vertex:spv(dir,"quad_vs")?,fragment:some(spv(dir,"quad_fs")?),buffers:[],topology:gpu.Topology.TriangleStrip,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:some(gpu.DepthState.test(gpu.Format.Depth32F,true,gpu.Compare.Less)),layouts:[dlay],frag_depth:false})?
+let img=d.create_image(1280,720,gpu.Format.Rgba8)?
+let dep=d.create_image(1280,720,gpu.Format.Depth32F)?
+// `count` and `instances` of this draw are not used: the card clamps and draws what `args` says.
+let draw=vulkan.Draw{pipeline:pl,vertex:[],index:none,index32:false,count:4,instances:0,first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[dbg],scissor:none}
+d.set_timing(true)
+var cull_ms=0.0
+var draw_ms=0.0
+let frames=60
+for _f in 0..frames{
+d.write_range(args,0,gpu.u32s([4,0,0,0]))?
+d.compute_labelled([("cull",[vulkan.Dispatch{pipeline:cpl,groups:[cbg],x:(w*h+63)/64,y:1,z:1}])])?
+cull_ms+=d.gpu_ms()
+d.render_indirect_labelled([vulkan.ColorAtt{target:img,clear:some(gpu.v4(0.1,0.1,0.2,1.0))}],some(vulkan.DepthAtt{target:dep,clear:some(1.0)}),[("draw",[(draw,some(ind))])])?
+draw_ms+=d.gpu_ms()
+}
+// The only read-back: once, to print how many instances the card found visible.
+let visible=d.read_buffer(args)?
+let count=visible.byte_at(4)|(visible.byte_at(5)<<8)|(visible.byte_at(6)<<16)|(visible.byte_at(7)<<24)
+io.print("{w * h} instances, {count} visible ({count * 100 / (w * h)} percent): culling {cull_ms / frames.to[Float]()} ms, indirect draw {draw_ms / frames.to[Float]()} ms a frame on the card, no read-back in the loop")
+if png_path!=""{
+let px=d.read_image(img)?
+let buf:Buf[U8]=Buf.new(px.len())
+for i in 0..px.len(){
+buf.set(i,px.byte_at(i).to[U8]())
+}
+fs.write_bytes(png_path,png.encode(png.Image{width:1280,height:720,rgba:buf}).unwrap()).unwrap()
+io.print("wrote {png_path}")
+}
+d.destroy_image(dep)
+d.destroy_image(img)
+d.destroy_pipeline(pl)
+d.destroy_bind_group(dbg)
+d.destroy_compute_pipeline(cpl)
+d.destroy_bind_group(cbg)
+d.destroy_indirect(ind)
+d.destroy_buffer(vis)
+d.destroy_buffer(args)
+d.destroy_buffer(inst)
+d.destroy_buffer(ub)
+ok(())
+}
+/// The ids of the instances inside the window, on the CPU.
+fn cpu_visible(w:Int,h:Int,win:List[F32])->List[Int]{
+var out:List[Int]=[]
+for k in 0..w*h{
+let x=-1.0+2.0*((k%w).to[F32]()+0.5)/w.to[F32]()
+let y=-1.0+2.0*((k/w).to[F32]()+0.5)/h.to[F32]()
+if x>=win[0]and x<=win[2]and y>=win[1]and y<=win[3]{
+out.push(k)
+}
+}
+out
+}
+/// `frames` frames drawn straight into the swap chain of the window with `end_frame_indirect` (the counter reset and the culling pass before each; a picture of each frame is captured, which waits for the queue, so the frames
+/// do not overlap: with frames in flight each slot, `frame.slot`, has a list and a counter of its own), then one frame of a plain draw of the CPU's list: the two pictures must be the same bytes.
+fn in_window(d:vulkan.Device,dir:Str,n:Int,frames:Int)->Res[Unit,gpu.Err]!gpu!fs!io!ui{
+let h=100
+let w=n/h
+let win=[-0.3162,-0.3162,0.3162,0.3162]
+let size=window.client_size()
+let sc=d.create_swapchain(size.0,size.1,false)?
+io.print("swapchain: {sc.size().0}x{sc.size().1}, {sc.image_count()} images")
+let ub=d.create_buffer(32,gpu.UNIFORM,true)?
+d.write_host(ub,0,gpu.u32s([gpu.f32_bits(win[0]),gpu.f32_bits(win[1]),gpu.f32_bits(win[2]),gpu.f32_bits(win[3]),w*h,w*h,0,0]))?
+let inst=d.upload(instances(w,h),gpu.STORAGE)?
+let args=d.upload(gpu.u32s([4,0,0,0]),gpu.STORAGE|gpu.COPY_SRC)?
+let vis=d.create_buffer(w*h*4,gpu.STORAGE,false)?
+let ind=d.create_indirect(args,0,false,4,w*h)?
+let clay=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.UniformBlock},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:3,kind:gpu.BindKind.Storage}]
+let cbg=d.create_bind_group(clay,[vulkan.Bound.Buf(ub),vulkan.Bound.Buf(inst),vulkan.Bound.Buf(args),vulkan.Bound.Buf(vis)])?
+let cpl=d.create_compute_pipeline(spv(dir,"cull")?,[clay])?
+let dlay=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Storage}]
+let dbg=d.create_bind_group(dlay,[vulkan.Bound.Buf(inst),vulkan.Bound.Buf(vis)])?
+let pl=d.create_pipeline_for(vulkan.PipelineDesc{vertex:spv(dir,"quad_vs")?,fragment:some(spv(dir,"quad_fs")?),buffers:[],topology:gpu.Topology.TriangleStrip,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:some(gpu.DepthState.test(gpu.Format.Depth32F,true,gpu.Compare.Less)),layouts:[dlay],frag_depth:false},sc)?
+let dep=d.create_image(size.0,size.1,gpu.Format.Depth32F)?
+let draw=vulkan.Draw{pipeline:pl,vertex:[],index:none,index32:false,count:4,instances:0,first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[dbg],scissor:none}
+var shown=0
+var picture=Bytes.of([])
+for _f in 0..frames{
+match d.begin_frame(sc)?{
+none=>{}
+some(fr)=>{
+d.write_range(args,0,gpu.u32s([4,0,0,0]))?
+d.compute([vulkan.Dispatch{pipeline:cpl,groups:[cbg],x:(w*h+63)/64,y:1,z:1}])?
+let sh=d.end_frame_indirect(sc,fr,gpu.v4(0.1,0.1,0.2,1.0),some(dep),[(draw,some(ind))],true)?
+if sh.shown{
+shown+=1
+}
+picture=sh.picture
+}
+}
+}
+let count=d.read_buffer(args)?
+let counted=count.byte_at(4)|(count.byte_at(5)<<8)|(count.byte_at(6)<<16)|(count.byte_at(7)<<24)
+let ids=cpu_visible(w,h,win)
+let vis2=d.upload(gpu.u32s(ids),gpu.STORAGE)?
+let dbg2=d.create_bind_group(dlay,[vulkan.Bound.Buf(inst),vulkan.Bound.Buf(vis2)])?
+let plain=vulkan.Draw{pipeline:pl,vertex:[],index:none,index32:false,count:4,instances:ids.len(),first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[dbg2],scissor:none}
+var want=Bytes.of([])
+match d.begin_frame(sc)?{
+none=>{}
+some(fr)=>{
+let sh=d.end_frame(sc,fr,gpu.v4(0.1,0.1,0.2,1.0),some(dep),[plain],true)?
+want=sh.picture
+}
+}
+var diff=0
+for i in 0..want.len(){
+if i>=picture.len()or picture.byte_at(i)!=want.byte_at(i){
+diff+=1
+}
+}
+var lit=0
+for i in 0..want.len()/4{
+if want.byte_at(i*4)!=want.byte_at(0)or want.byte_at(i*4+1)!=want.byte_at(1){
+lit+=1
+}
+}
+io.print("window: {frames} frames, {shown} shown, counter {counted} of {ids.len()} visible, {lit} pixels lit, {diff} bytes differ from the plain draw of the CPU's list")
+if counted!=ids.len()or diff>0 or lit<1000 or picture.len()!=want.len(){
+io.print("FAILED: the indirect frames differ from the plain draw")
+}else{
+io.print("window ok")
+}
+d.wait_idle()?
+d.destroy_image(dep)
+d.destroy_bind_group(dbg2)
+d.destroy_buffer(vis2)
+d.destroy_pipeline(pl)
+d.destroy_bind_group(dbg)
+d.destroy_compute_pipeline(cpl)
+d.destroy_bind_group(cbg)
+d.destroy_indirect(ind)
+d.destroy_buffer(vis)
+d.destroy_buffer(args)
+d.destroy_buffer(inst)
+d.destroy_buffer(ub)
+d.destroy_swapchain(sc)
+ok(())
+}
+pub fn main()!io!gpu!fs!env!ui{
+let dir=if arg(0)!=""{arg(0)}else{"spv"}
+if arg(1)=="--window"{
+match window.open("Siqod: culling",320,240){
+err(e)=>{
+io.print("skip: no window: {e}")
+return
+}
+ok(_)=>{}
+}
+match vulkan.open_window(window.native_handle()){
+err(e)=>{
+io.print("skip: {e.text()}")
+window.close()
+return
+}
+ok(d)=>{
+match in_window(d,dir,200000,if arg(2)!=""{arg(2).parse_int().unwrap_or(5)}else{5}){
+ok(_)=>{}
+err(e)=>io.print("FAILED: {e.text()}")
+}
+d.close()
+window.close()
+}
+}
+return
+}
+let n=if arg(1)!=""{arg(1).parse_int().unwrap_or(2000000)/1000*1000}else{2000000}
+match vulkan.open(){
+err(e)=>io.print("skip: {e.text()}")
+ok(d)=>{
+match run(d,dir,if n<1000{1000}else{n},arg(2)){
+ok(_)=>{}
+err(e)=>io.print("failed: {e.text()}")
+}
+d.close()
+}
+}
+}

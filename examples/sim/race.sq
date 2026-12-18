@@ -1,0 +1,85 @@
+// A race that an ordinary test run never sees, found by `siq test --sim` and replayed from its seed.
+//
+// Two workers claim one job in a shared table: look, ask the store (a round trip of 20 ms), write the name. The workers wake after 5 and 35
+// ms, so on a quiet machine the first one has written (at 25 ms) before the second one looks, and `siq test` would pass (when the machine
+// stalls for 10 ms it would not: the real clock is one more thing a test cannot control, so that test runs only under `--sim`).
+// Under `siq test --sim` every wait is a little longer than asked, by an amount the seed picks (latency), so on some seeds the second worker
+// looks while the first one is still on its way to the store, and both write their name: `siq test --sim` stops at the first seed that
+// does it and prints it, `siq test --sim --seed N` runs that one again, with the same schedule, the same clock and the same faults.
+//
+// The same run on the file system: `save` writes a file and reads it back. Under `--sim` the memory file system fails one write in eight,
+// tears one in sixteen and cuts one read in sixteen short (`fs.memory()` and `net.fake` are what a test replaces the world with), so the
+// version that trusts the first write fails on some seed and the one that checks and tries again does not.
+use std.fs
+use std.sim
+use std.task
+/// Takes the job unless somebody has it: the check and the write are two steps (the bug).
+fn claim(owner:Shared[List[Str]],who:Str,delay:Int)!async{
+task.sleep(delay)
+let free=owner.read(|o|o.is_empty())
+if free{
+task.sleep(20)
+owner.lock(|mut o|o.push(who))
+}
+}
+/// The same, in one step under the lock.
+fn claim_once(owner:Shared[List[Str]],who:Str,delay:Int)!async{
+task.sleep(delay)
+owner.lock(|mut o|{
+if o.is_empty(){
+o.push(who)
+}
+})
+}
+fn race(take:|Shared[List[Str]],Str,Int|->()!async)->List[Str]!async{
+let owner:Shared[List[Str]]=Shared.new([])
+task.scope(|s|{
+let _a=s.spawn(||take(owner,"a",5))
+let _b=s.spawn(||take(owner,"b",35))
+})
+owner.get()
+}
+/// Writes `text` to `path` and reads it back; tries up to six times.
+fn save(path:Str,text:Str)->Res[(),fs.Err]!fs{
+var last=fs.Err.Other(path,"not tried")
+for _try in 0..6{
+match fs.write_text(path,text){
+ok(_)=>match fs.read_text(path){
+ok(back)=>if back==text{
+return ok(())
+}else{
+last=fs.Err.Other(path,"read back {back.byte_len()} of {text.byte_len()} bytes")
+}
+err(e)=>last=e
+}
+err(e)=>last=e
+}
+}
+err(last)
+}
+fn save_once(path:Str,text:Str)->Res[(),fs.Err]!fs{
+fs.write_text(path,text)
+}
+fn main(){
+print("owners: {race(claim_once)}")
+}
+test"one worker gets the job (look, then write)"{
+// On the real clock this is a matter of luck (a stall of 10 ms is enough), so it runs only under `--sim`, where the clock is the seed's.
+if not sim.active(){
+return
+}
+assert race(claim).len()==1
+}
+test"one worker gets the job (one step)"{
+assert race(claim_once).len()==1
+}
+test"save keeps trying"{
+with fs=fs.memory(){
+assert save("a/journal","entry 1").is_ok()
+}
+}
+test"save once trusts the disk"{
+with fs=fs.memory(){
+assert save_once("a/journal","entry 1").is_ok()
+}
+}

@@ -1,0 +1,295 @@
+// Properties of `std.glyph` (5.6e2): the atlas holds the Turkish letters and its rectangles are disjoint and inside it; every glyph drawn is the
+// coverage `Canvas.text` rasterizes for it; a text is the same anywhere on the surface; scale 2 is the nearest-neighbour upscale of scale 1; wrapped lines fit
+// and keep the words; the box of `measure` holds the ink; an outline is the glyph grown; a missing character is drawn as `?`; clipping, the canvas and the
+// plane agree; alignment puts lines where it says. `siq test src/glyph_props.sq` in this directory; they run on the interpreter.
+use std.gfx
+use std.plane
+use std.glyph
+use pkg.glyph_lines as gl
+
+fn atlas() -> glyph.Atlas {
+    gl.build()
+}
+
+fn white() -> gfx.Color {
+    gfx.Color.hex(0xffffff)
+}
+
+fn alpha_at(p: plane.Plane[U8], x: Int, y: Int) -> Int {
+    p.at(x, y, 3)
+}
+
+test "the atlas has the Turkish letters and its rectangles are disjoint and inside it" {
+    let a = atlas()
+    for c in glyph.chars_of("ğüşıöçĞÜŞİÖÇ") {
+        assert a.has(c)
+        assert a.glyph(c).unwrap().w > 0
+    }
+    assert a.glyph(32).unwrap().w == 0
+    assert a.glyph(32).unwrap().adv > 0
+    assert a.ascent > 0 and a.descent > 0 and a.line >= a.ascent + a.descent
+    let gs = a.glyphs
+    for i in 0..gs.len() {
+        let g = gs[i]
+        assert g.x >= 0 and g.y >= 0 and g.x + g.w <= a.w and g.y + g.h <= a.h
+        for j in i + 1..gs.len() {
+            let h = gs[j]
+            if g.w > 0 and h.w > 0 {
+                assert g.x + g.w <= h.x or h.x + h.w <= g.x or g.y + g.h <= h.y or h.y + h.h <= g.y
+            }
+        }
+    }
+}
+
+test "a glyph drawn is the coverage the rasterizer makes for it" {
+    let a = atlas()
+    let font = gfx.Font.default()
+    for ch in "AgjWÇğİıŞ@%".chars() {
+        var p: plane.Plane[U8] = plane.Plane.new(40, 40, 4)
+        let s = "{ch}"
+        let _w = glyph.draw_plane(mut p, a, 8, 6, s, white())
+        var cv = gfx.Canvas.new(40, 40)
+        let _x = cv.text(font, 12.0, 8.0, (6 + a.ascent).to[Float](), s, white())
+        let px = cv.pixels()
+        for y in 0..40 {
+            for x in 0..40 {
+                assert alpha_at(p, x, y) == (px[y * 40 + x].to[Int]() >> 24) & 255
+            }
+        }
+    }
+}
+
+fn crop(p: plane.Plane[U8], x: Int, y: Int, w: Int, h: Int) -> Bytes {
+    p.crop(x, y, w, h).to_bytes()
+}
+
+test "a text is the same anywhere on the surface, and outside the surface changes nothing" {
+    let a = atlas()
+    let st = glyph.Style.new(gfx.Color.rgba(250, 120, 30, 200)).with_outline(gfx.Color.rgba(0, 0, 0, 150)).with_shadow(1, 2, gfx.Color.rgba(0, 0, 60, 90))
+    var p1: plane.Plane[U8] = plane.Plane.new(120, 50, 4)
+    var p2: plane.Plane[U8] = plane.Plane.new(120, 50, 4)
+    let w1 = glyph.draw_plane_with(mut p1, a, 6, 5, "Şeker çağı", st)
+    let w2 = glyph.draw_plane_with(mut p2, a, 41, 17, "Şeker çağı", st)
+    assert w1 == w2
+    assert crop(p1, 0, 0, 70, 30) == crop(p2, 35, 12, 70, 30)
+    var empty: plane.Plane[U8] = plane.Plane.new(60, 30, 4)
+    let _a = glyph.draw_plane_with(mut empty, a, 100, 5, "away", st)
+    let _b = glyph.draw_plane_with(mut empty, a, -200, 5, "away", st)
+    let _c = glyph.draw_plane_with(mut empty, a, 5, 90, "away", st)
+    let _d = glyph.draw_plane_with(mut empty, a, 5, -90, "away", st)
+    let zero: plane.Plane[U8] = plane.Plane.new(60, 30, 4)
+    assert empty.crc() == zero.crc()
+}
+
+test "scale n is the nearest-neighbour upscale of scale 1, outline and shadow included" {
+    let a = atlas()
+    let base = glyph.Style.new(gfx.Color.rgba(255, 200, 50, 180)).with_outline(gfx.Color.rgba(0, 0, 0, 120))
+    for k in [2, 3] {
+        var one: plane.Plane[U8] = plane.Plane.new(60, 24, 4)
+        var big: plane.Plane[U8] = plane.Plane.new(60 * k, 24 * k, 4)
+        let _a = glyph.draw_plane_with(mut one, a, 3, 2, "Güç\nsıra", base.with_shadow(1, 1, gfx.Color.rgba(0, 0, 0, 90)))
+        let _b = glyph.draw_plane_with(mut big, a, 3 * k, 2 * k, "Güç\nsıra", base.with_scale(k).with_shadow(k, k, gfx.Color.rgba(0, 0, 0, 90)))
+        for y in 0..24 * k {
+            for x in 0..60 * k {
+                for c in 0..4 {
+                    assert big.at(x, y, c) == one.at(x / k, y / k, c)
+                }
+            }
+        }
+    }
+}
+
+test "wrapped lines fit, keep the words and the breaks" {
+    let a = atlas()
+    let texts = ["The quick brown fox jumps over the lazy dog", "İstanbul'da şöyle ığdır çok güzel", "a  b\n\nc d", "Supercalifragilistic word"]
+    for t in texts {
+        for w in 1..90 {
+            let ls = a.wrap(t, w)
+            assert ls.len() >= 1
+            var joined = ""
+            for l in ls {
+                assert a.width(l) <= w or l.chars().len() == 1
+                joined = joined + l
+            }
+            // nothing but the spaces and line breaks is lost
+            var want = ""
+            for ch in t.chars() {
+                if ch != ' ' and ch != '\n' {
+                    want = want + "{ch}"
+                }
+            }
+            var have = ""
+            for ch in joined.chars() {
+                if ch != ' ' {
+                    have = have + "{ch}"
+                }
+            }
+            assert have == want
+        }
+    }
+    assert a.wrap("one two", 1000).len() == 1
+    assert a.wrap("one\ntwo", 1000).len() == 2
+    assert a.wrap("", 10) == [""]
+}
+
+test "the box of measure holds the ink" {
+    let a = atlas()
+    let m = a.ascent
+    for k in [1, 2] {
+        for t in ["Hello", "jgyÇŞ", "two\nlines\nthree", "wrap this text please"] {
+            for bw in [0, 50] {
+                let st = glyph.Style.new(white()).with_scale(k).with_box(bw, glyph.Align.Left)
+                let sz = a.measure(t, st)
+                var p: plane.Plane[U8] = plane.Plane.new(200, 220, 4)
+                let _w = glyph.draw_plane_with(mut p, a, 40, 40, t, st)
+                for y in 0..220 {
+                    for x in 0..200 {
+                        if alpha_at(p, x, y) > 0 {
+                            assert x >= 40 - m * k and x < 40 + sz.0 + m * k
+                            assert y >= 40 - m * k and y < 40 + sz.1 + m * k
+                        }
+                    }
+                }
+                assert sz.1 == a.lines(t, st).len() * a.line * k
+            }
+        }
+    }
+}
+
+test "the outline is the glyph grown and holds it" {
+    let a = atlas()
+    for g in a.glyphs {
+        if g.w > 0 {
+            for y in 0..g.h {
+                for x in 0..g.w {
+                    assert a.edge.at(g.x + x, g.y + y, 0) >= a.fill.at(g.x + x, g.y + y, 0)
+                }
+            }
+            // the margin is empty in the glyph and not in the outline, around ink
+            assert a.fill.at(g.x, g.y, 0) == 0
+        }
+    }
+    let plain = glyph.Atlas.build(gfx.Font.default(), glyph.Opts.new(12).with_chars(glyph.range(32, 126))).unwrap()
+    assert plain.edge.w == 0
+    var p: plane.Plane[U8] = plane.Plane.new(40, 24, 4)
+    var q: plane.Plane[U8] = plane.Plane.new(40, 24, 4)
+    let _a = glyph.draw_plane_with(mut p, plain, 2, 2, "Hi", glyph.Style.new(white()))
+    let _b = glyph.draw_plane_with(mut q, plain, 2, 2, "Hi", glyph.Style.new(white()).with_outline(gfx.Color.hex(0xff0000)))
+    assert p.crc() == q.crc()
+}
+
+test "a missing character is drawn as a question mark; without one it is a space" {
+    let a = atlas()
+    assert a.glyph(0x1D11E).unwrap().code == 63
+    assert a.advance(0x1D11E) == a.advance(63)
+    var p: plane.Plane[U8] = plane.Plane.new(40, 24, 4)
+    var q: plane.Plane[U8] = plane.Plane.new(40, 24, 4)
+    let _a = glyph.draw_plane(mut p, a, 2, 2, "日", white())
+    let _b = glyph.draw_plane(mut q, a, 2, 2, "?", white())
+    assert p.crc() == q.crc()
+    let letters = glyph.Atlas.build(gfx.Font.default(), glyph.Opts.new(12).with_chars(glyph.range(65, 90))).unwrap()
+    assert letters.glyph(63).is_none()
+    assert letters.advance(0x65e5) == letters.advance(32)
+    assert letters.quads("日 A", 0, 0, glyph.Style.new(white())).len() == 1
+    assert letters.advance(9) == 4 * letters.advance(32)
+    assert letters.advance(7) == 0
+}
+
+test "the canvas and the plane agree, and the canvas pixels are premultiplied words" {
+    let a = atlas()
+    let st = glyph.Style.new(gfx.Color.rgba(200, 100, 50, 220)).with_outline(gfx.Color.rgba(10, 20, 30, 255)).with_shadow(1, 1, gfx.Color.rgba(0, 0, 0, 128))
+    var cv = gfx.Canvas.new(80, 24)
+    cv.clear(gfx.Color.hex(0x336699))
+    let _a = glyph.draw_with(mut cv, a, 3, 3, "Canvas çğ", st)
+    let im = cv.image()
+    var p: plane.Plane[U8] = plane.Plane.new(80, 24, 4)
+    p.fill_rect(0, 0, 80, 24, 255.to[U8]())
+    for y in 0..24 {
+        for x in 0..80 {
+            p.set(x, y, 0, 0x33.to[U8]())
+            p.set(x, y, 1, 0x66.to[U8]())
+            p.set(x, y, 2, 0x99.to[U8]())
+        }
+    }
+    let _b = glyph.draw_plane_with(mut p, a, 3, 3, "Canvas çğ", st)
+    let rgba = im.to_rgba()
+    var worst = 0
+    for i in 0..80 * 24 {
+        for c in 0..4 {
+            let d = rgba[i * 4 + c].to[Int]() - p.px[i * 4 + c].to[Int]()
+            worst = max(worst, if d < 0 { -d } else { d })
+        }
+    }
+    assert worst <= 2
+    var solid = gfx.Canvas.new(30, 20)
+    solid.clear(gfx.Color.hex(0x000000))
+    let _c = glyph.draw(mut solid, a, 1, 1, "I", white())
+    // opaque black under white ink: a word is 255 in alpha and a grey in the three colours, and the glyph has strong pixels
+    var strong = 0
+    for v in solid.pixels() {
+        let w = v.to[Int]()
+        assert w >> 24 == 255
+        assert (w & 255) == ((w >> 8) & 255) and (w & 255) == ((w >> 16) & 255)
+        if (w & 255) >= 128 {
+            strong += 1
+        }
+    }
+    assert strong >= 6
+}
+
+test "the clip box of a canvas limits the drawing" {
+    let a = atlas()
+    var cv = gfx.Canvas.new(60, 30)
+    cv.clip_pixels(20, 5, 20, 10)
+    let _a = glyph.draw(mut cv, a, 0, 0, "Wide text across", white())
+    let _b = glyph.draw_with(mut cv, a, 0, 0, "Wide text across", glyph.Style.new(white()).with_scale(2).with_outline(gfx.Color.hex(0xff0000)))
+    let px = cv.pixels()
+    var inside = 0
+    for y in 0..30 {
+        for x in 0..60 {
+            let v = px[y * 60 + x].to[Int]()
+            if x < 20 or x >= 40 or y < 5 or y >= 15 {
+                assert v == 0
+            } else if v != 0 {
+                inside += 1
+            }
+        }
+    }
+    assert inside > 20
+}
+
+test "alignment puts the lines where it says" {
+    let a = atlas()
+    let t = "ab\nabcdef"
+    let w1 = a.width("ab")
+    let w2 = a.width("abcdef")
+    let left = a.quads(t, 10, 0, glyph.Style.new(white()))
+    let centre = a.quads(t, 10, 0, glyph.Style.new(white()).with_align(glyph.Align.Center))
+    let right = a.quads(t, 10, 0, glyph.Style.new(white()).with_align(glyph.Align.Right))
+    let boxed = a.quads(t, 10, 0, glyph.Style.new(white()).with_box(100, glyph.Align.Center))
+    assert left.len() == 8 and centre.len() == 8 and right.len() == 8 and boxed.len() == 8
+    // the first glyph of the first line: 'a' has the same offset from its pen wherever the pen is
+    let off = left[0].dx - 10
+    assert centre[0].dx == 10 - (w1 >> 1) + off
+    assert right[0].dx == 10 - w1 + off
+    assert centre[2].dx == 10 - (w2 >> 1) + off
+    assert boxed[0].dx == 10 + ((100 - w1) >> 1) + off
+    assert boxed[2].dx == 10 + ((100 - w2) >> 1) + off
+    // the lines are one line height apart
+    assert left[2].dy - left[0].dy == a.line
+    assert glyph.Style.new(white()).with_scale(40).scale == 16
+}
+
+test "bad atlas options are errors, and quads stay inside the atlas" {
+    let font = gfx.Font.default()
+    assert glyph.Atlas.build(font, glyph.Opts.new(0)).is_err()
+    assert glyph.Atlas.build(font, glyph.Opts.new(300)).is_err()
+    assert glyph.Atlas.build(font, glyph.Opts.new(10).with_outline(9)).is_err()
+    let only_space = glyph.Atlas.build(font, glyph.Opts.new(10).with_chars(glyph.range(19968, 19973))).unwrap()
+    assert only_space.len() == 1
+    let a = atlas()
+    for q in a.quads("Menü: ĞİŞ ığ", 0, 0, glyph.Style.new(white()).with_scale(3)) {
+        assert q.sx >= 0 and q.sy >= 0 and q.sx + q.sw <= a.w and q.sy + q.sh <= a.h
+        assert q.w == q.sw * 3 and q.h == q.sh * 3
+    }
+}

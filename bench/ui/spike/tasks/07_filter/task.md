@@ -1,0 +1,1 @@
+A filtered list of the names Apple, Banana, Cherry, Grape and Mango. An input `Filter`, empty at the start. Under it the text `N shown`, then a list with one item per name that contains the filter text, ignoring case; the item is keyed by the name and holds a text with the name. All names show while the filter is empty.

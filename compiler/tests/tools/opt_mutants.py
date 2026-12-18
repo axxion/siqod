@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Mutation test of the optimizer check (docs/verification.md): each mutant is a copy of `selfhost/` with a few
+characters of one rule changed, built with a seed compiler; the check must notice. A mutant is caught when
+`siq selfcheck-opt part K` prints a `FAIL` line or ends with a trap for some part K (`opt_exh.rs` reports a trap as a
+`FAIL part K ended ...` line), when the interval line shows a change of precision (also asserted there), or when the Python
+oracle (`opt_oracle.py --quick`) fails; otherwise it survived, which is a gap in the check.
+
+    python opt_mutants.py --seed PATH --work DIR [--jobs N] [--only m01,m02]
+
+PATH is a compiler that can build `selfhost/` (the pinned seed), DIR a scratch directory (deleted at the end).
+Nothing in the repository is changed. A new rule in `opt.sq`, `codegen.sq` (the interval functions, `magic`) or
+`interp.sq` should come with a mutant here. Standard library only.
+"""
+import concurrent.futures
+import os
+import shutil
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+
+# (name, what, [(file, old, new)]): `old` must occur exactly once in the file (lines are joined with \n).
+MUTANTS = [
+    ("m01", "x <= x folded to false (x < x stays false)",
+     [("opt.sq", "if op==sir.SBin.Eq or op==sir.SBin.Le or op==sir.SBin.Ge{\nreturn Fold.FConst(sir.Const.KBool(true))",
+       "if op==sir.SBin.Eq or op==sir.SBin.Ge{\nreturn Fold.FConst(sir.Const.KBool(true))"),
+      ("opt.sq", "if op==sir.SBin.Ne or op==sir.SBin.Lt or op==sir.SBin.Gt{\nreturn Fold.FConst(sir.Const.KBool(false))",
+       "if op==sir.SBin.Ne or op==sir.SBin.Lt or op==sir.SBin.Gt or op==sir.SBin.Le{\nreturn Fold.FConst(sir.Const.KBool(false))")]),
+    ("m02", "a shift by the width folded", [("opt.sq", "y<types.int_bits(t)and y<=31", "y<=types.int_bits(t)and y<=31")]),
+    ("m03", "0 - x rewritten to x",
+     [("opt.sq", "}else if op==sir.SBin.Sub or op==sir.SBin.Shl or op==sir.SBin.Shr{\nif ky==some(0){",
+       "}else if op==sir.SBin.Sub or op==sir.SBin.Shl or op==sir.SBin.Shr{\nif kx==some(0)and op==sir.SBin.Sub{\nreturn Fold.FCopy(b)\n}\nif ky==some(0){")]),
+    ("m04", "x % 2 folded to 0", [("opt.sq", "}else if op==sir.SBin.Rem{\nif ky==some(1){", "}else if op==sir.SBin.Rem{\nif ky==some(2){")]),
+    ("m05", "1 / x rewritten to x",
+     [("opt.sq", "}else if op==sir.SBin.Div{\nif ky==some(1){", "}else if op==sir.SBin.Div{\nif kx==some(1){\nreturn Fold.FCopy(b)\n}\nif ky==some(1){")]),
+    ("m06", "x / x folded to 1 (the trap at 0 is dropped)",
+     [("opt.sq", "if a==b{\nif op==sir.SBin.Sub or op==sir.SBin.Xor{", "if a==b{\nif op==sir.SBin.Div{\nreturn Fold.FConst(sir.Const.KInt(1))\n}\nif op==sir.SBin.Sub or op==sir.SBin.Xor{")]),
+    ("m07", "x % x folded to 0 (the trap at 0 is dropped)",
+     [("opt.sq", "if a==b{\nif op==sir.SBin.Sub or op==sir.SBin.Xor{", "if a==b{\nif op==sir.SBin.Rem{\nreturn Fold.FConst(sir.Const.KInt(0))\n}\nif op==sir.SBin.Sub or op==sir.SBin.Xor{")]),
+    ("m08", "x < x folded to true",
+     [("opt.sq", "if op==sir.SBin.Eq or op==sir.SBin.Le or op==sir.SBin.Ge{\nreturn Fold.FConst(sir.Const.KBool(true))",
+       "if op==sir.SBin.Eq or op==sir.SBin.Le or op==sir.SBin.Ge or op==sir.SBin.Lt{\nreturn Fold.FConst(sir.Const.KBool(true))")]),
+    ("m09", "negation folded one value past the range", [("opt.sq", "if-x>=r.0 and-x<=r.1{", "if-x>=r.0 and-x<=r.1+1{")]),
+    ("m10", "unsigned ~x off by one", [("opt.sq", "(1<<types.int_bits(t))-1-x", "(1<<types.int_bits(t))-2-x")]),
+    ("m11", "x == x folded to true on floats",
+     [("opt.sq", "TChar=>return Fold.FConst(sir.Const.KBool(op==sir.SBin.Eq or op==sir.SBin.Le or op==sir.SBin.Ge))\n_=>{}",
+       "TChar=>return Fold.FConst(sir.Const.KBool(op==sir.SBin.Eq or op==sir.SBin.Le or op==sir.SBin.Ge))\nTFloat(_)=>return Fold.FConst(sir.Const.KBool(op==sir.SBin.Eq))\n_=>{}")]),
+    ("m12", "x - x folded to 0 on floats",
+     [("opt.sq", "// Booleans and characters compared with themselves.\nif a==b and is_cmp(op){",
+       "// Booleans and characters compared with themselves.\nif a==b and op==sir.SBin.Sub{\nreturn Fold.FConst(sir.Const.KInt(0))\n}\nif a==b and is_cmp(op){")]),
+    ("m13", "a fold result one past the type's range accepted", [("opt.sq", "if v>=r.0 and v<=r.1{\nreturn Fold.FConst(sir.Const.KInt(v))", "if v>=r.0 and v<=r.1+1{\nreturn Fold.FConst(sir.Const.KInt(v))")]),
+    ("m14", "is_pure: x / 0 droppable", [("opt.sq", "some(KInt(i))=>return i>0 and i<LIM", "some(KInt(i))=>return i>=0 and i<LIM")]),
+    ("m15", "is_pure: a shift by the width droppable", [("opt.sq", "some(KInt(i))=>return i>=0 and i<types.int_bits(t)", "some(KInt(i))=>return i>=0 and i<=types.int_bits(t)")]),
+    ("m16", "1 * x rewritten to the wrong operand", [("opt.sq", "if kx==some(1){\nreturn Fold.FCopy(b)", "if kx==some(1){\nreturn Fold.FCopy(a)")]),
+    ("m17", "3-way compare says less for equal", [("opt.sq", "fn cmp3(x:Int,y:Int)->Int{\nif x<y{", "fn cmp3(x:Int,y:Int)->Int{\nif x<=y{")]),
+    ("m18", "range_add: upper test one too weak (the sum overflows)", [("codegen.sq", "(b.1>0 and a.1>RMAX-b.1)", "(b.1>0 and a.1>RMAX-b.1+1)")]),
+    ("m19", "range_add: gives up one value early (sound, less precise)", [("codegen.sq", "a.0<0-RMAX-b.0)", "a.0<=0-RMAX-b.0)")]),
+    ("m20", "range_mul: upper end one too small (unsound)", [("codegen.sq", "some((lo,hi))\n}\nfn nonneg", "some((lo,hi-1))\n}\nfn nonneg")]),
+    ("m21", "range_mul: a corner left out (unsound)", [("codegen.sq", "for q in[b.0,b.1]{", "for q in[b.0,b.0]{")]),
+    ("m22", "magic: shift off by one", [("codegen.sq", "(ms,p-64)", "(ms,p-63)")]),
+    ("m23", "magic: multiplier off by one", [("codegen.sq", "let m=q2+1\n", "let m=q2+2\n")]),
+    ("m24", "interpreter: a shift by the width accepted", [("interp.sq", "if y>=0 and y<bits{\nreturn ok(y)", "if y>=0 and y<=bits{\nreturn ok(y)")]),
+    ("m25", "interpreter: MIN % -1 is not 0",
+     [("interp.sq", "return fit_mag(wide.mag_neg(wide.mag_of_int(x)),it)\n}\nreturn ok(Rv.RInt(0))", "return fit_mag(wide.mag_neg(wide.mag_of_int(x)),it)\n}\nreturn fit_mag(wide.mag_neg(wide.mag_of_int(x)),it)")]),
+    ("m26", "the U32 product bug of 6.9 put back", [("wide.sq", "m.lo>=0 and m.lo<(1<<bits)", "m.lo<(1<<bits)")]),
+    ("m27", "constant fold of % with the sign of the divisor", [("opt.sq", "res=some(x%y)", "res=some((x%y+y)%y)")]),
+    ("m28", ">> folded by division (rounds a negative value toward zero)",
+     [("opt.sq", "if x>=0 and y>=0 and y<types.int_bits(t){\nres=some(x>>y)", "if y>=0 and y<types.int_bits(t){\nres=some(x/(1<<y))")]),
+]
+
+
+def run(cmd, cwd=None, timeout=900):
+    try:
+        p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        return -999, "", "timed out"
+
+
+def mutant(seed, work, m):
+    name, what, edits = m
+    dst = os.path.join(work, name)
+    shutil.copytree(os.path.join(ROOT, "selfhost"), dst, ignore=shutil.ignore_patterns("target"))
+    for file, old, new in edits:
+        path = os.path.join(dst, "src", file)
+        text = open(path, "rb").read().decode("utf-8")
+        if text.count(old) != 1:
+            return name, what, "BROKEN", f"the edit of {file} matches {text.count(old)} times: {old[:60]!r}"
+        open(path, "wb").write(text.replace(old, new).encode("utf-8"))
+    exe = os.path.join(dst, "m.exe" if os.name == "nt" else "m")
+    code, out, err = run([seed, "build", "-o", exe], cwd=dst)
+    if code != 0:
+        return name, what, "BROKEN", "the mutant does not build: " + (out + err)[:300]
+    fails, crashed, loose = [], [], ""
+    for k in range(10):
+        code, out, err = run([exe, "selfcheck-opt", "part", str(k)], timeout=300)
+        lines = out.splitlines()
+        fails += [l for l in lines if l.startswith("FAIL")]
+        if code != 0:
+            crashed.append(f"part {k}: {(err.strip().splitlines() or ['?'])[0]}")
+        loose += "".join(l for l in lines if "interval pairs" in l and "range_add: 0 wider than exact, 0 none though it fits; range_mul: 0 wider than exact, 0 none though it fits" not in l)
+    result = []
+    if fails:
+        result.append(f"{len(fails)} FAIL lines, first: {fails[0][:110]}")
+    if crashed:
+        result.append("ended with a trap: " + "; ".join(crashed))
+    if loose:
+        result.append("precision changed (info line, asserted by opt_exh.rs)")
+    oracle = ""
+    if not fails and not crashed:
+        code, out, err = run([sys.executable, "-I", os.path.join(HERE, "opt_oracle.py"), "--siq", exe, "--quick"], timeout=900)
+        if code != 0:
+            oracle = "the Python oracle fails: " + ((out + err).strip().splitlines() or ["?"])[-1][:110]
+            result.append(oracle)
+    # A trap inside a part is a failure the driver of `opt_exh.rs` reports as a `FAIL part K ended ...` line; a change of precision is
+    # the assertion on the interval line there.
+    verdict = "CAUGHT" if (fails or oracle or crashed or loose) else "SURVIVED"
+    shutil.rmtree(dst, ignore_errors=True)
+    return name, what, verdict, "; ".join(result)
+
+
+def main(argv):
+    seed = work = None
+    jobs = 3
+    only = None
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--seed":
+            seed = os.path.abspath(argv[i + 1]); i += 2
+        elif argv[i] == "--work":
+            work = os.path.abspath(argv[i + 1]); i += 2
+        elif argv[i] == "--jobs":
+            jobs = int(argv[i + 1]); i += 2
+        elif argv[i] == "--only":
+            only = argv[i + 1].split(","); i += 2
+        else:
+            print(__doc__); return 2
+    if not seed or not work:
+        print(__doc__); return 2
+    os.makedirs(work, exist_ok=True)
+    chosen = [m for m in MUTANTS if only is None or m[0] in only]
+    counts = {}
+    with concurrent.futures.ThreadPoolExecutor(jobs) as ex:
+        for name, what, verdict, detail in ex.map(lambda m: mutant(seed, work, m), chosen):
+            counts[verdict] = counts.get(verdict, 0) + 1
+            print(f"{name} {verdict:14} {what}: {detail}", flush=True)
+    print("summary: " + ", ".join(f"{v} {n}" for v, n in sorted(counts.items())) + f" of {len(chosen)}")
+    return 0 if set(counts) <= {"CAUGHT"} else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,961 @@
+// The corpus scenes with textures (`tests/gpu/src/scenes3.sq` and `scenes5.sq`: sampling, formats, shadow, mip chains, explicit levels, derivatives) drawn on `gpu.soft` and on the Vulkan device
+// (5.9g3, slice 4). A scene is data (textures, buffers, bind groups, pipelines, passes and what to read back); `run_soft` and `run_vulkan` draw the same data, the second from the SPIR-V that
+// `siq shader` wrote for the shader functions of this module, and `compare.run_all` compares what each reads, in the unit of the format (units of 255 for 8-bit colours, half-float steps,
+// single floats, depth steps of 2^-24).
+use std.fs
+use std.vulkan
+
+@shader
+fn fabs(x:F32)->F32{
+if x<0.0{-x}else{x}
+}
+@shader(vertex)
+fn pass_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+gpu.VertexOut{pos:v.attrs[0],v:[v.attrs[1]]}
+}
+@shader(fragment)
+fn pass_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+gpu.color(f.v[0])
+}
+@shader(fragment)
+fn samp_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+gpu.color(b.sample(0,0,1,f.v[0].xy()))
+}
+@shader(fragment)
+fn load_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let x=f.frag_coord.x.to[Int]()%4
+let y=f.frag_coord.y.to[Int]()%4
+gpu.color(b.load(0,0,x,y))
+}
+@shader(vertex)
+fn height_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+let t=b.sample_level(0,0,1,v.attrs[1].xy(),0.0)
+let pos=if t.w<0.3{
+gpu.v4(4.0,4.0,0.0,1.0)
+}else{
+v.attrs[0]
+}
+gpu.VertexOut{pos:pos,v:[t]}
+}
+@shader(vertex)
+fn height1_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+let t=b.sample_level(0,0,1,v.attrs[1].xy(),1.0)
+let pos=if t.w<0.3{
+gpu.v4(4.0,4.0,0.0,1.0)
+}else{
+v.attrs[0]
+}
+gpu.VertexOut{pos:pos,v:[t]}
+}
+@shader(fragment)
+fn opaque_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+gpu.color(gpu.v4(f.v[0].x,f.v[0].y,f.v[0].z,1.0))
+}
+@shader(fragment)
+fn mrt_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let u=f.v[0].x
+let v=f.v[0].y
+let c=gpu.v4(u*1.5-0.25,v*2.0-0.5,u*v,1.25-u)
+gpu.colors([c,c,c*0.5,c])
+}
+@shader(vertex)
+fn shadow_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+let p=v.attrs[0]
+gpu.VertexOut{pos:gpu.v4(p.x*0.8+0.1,p.y*0.8-0.1,p.z,1.0),v:[gpu.v4(p.x*0.5+0.5,0.5-p.y*0.5,p.z,0.0)]}
+}
+@shader(fragment)
+fn shadow_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let s=b.sample_compare(0,0,1,f.v[0].xy(),f.v[0].z-0.01)
+gpu.color(gpu.v4(0.2+0.8*s,0.2+0.8*s,0.25+0.75*s,1.0))
+}
+@shader(vertex)
+fn depth_only_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+gpu.VertexOut{pos:v.attrs[0],v:[]}
+}
+@shader(fragment)
+fn explicit_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let x=f.frag_coord.x.to[Int]()
+let y=f.frag_coord.y.to[Int]()
+let cell=x/16+4*(y/16)
+let u=((x%16).to[F32]()+0.5)*0.0625
+let v=((y%16).to[F32]()+0.5)*0.0625
+let lod=b.f32(0,3,cell)
+if cell<4{
+gpu.color(b.sample_level(0,0,1,gpu.v2(u,v),lod))
+}else{
+gpu.color(b.sample_level(0,0,2,gpu.v2(u,v),lod))
+}
+}
+@shader(fragment)
+fn tri_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let a=f.dpdx(0)
+let c=f.dpdy(0)
+gpu.color(b.sample_grad(0,0,1,f.v[0].xy(),gpu.v2(a.x,a.y),gpu.v2(c.x,c.y)))
+}
+@shader(fragment)
+fn deriv_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let a=f.dpdx(0)
+let c=f.dpdy(0)
+gpu.color(gpu.v4(fabs(a.x)*40.0,fabs(c.y)*40.0,fabs(a.y)*40.0+fabs(c.x)*40.0,1.0))
+}
+@shader(fragment)
+fn formats_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let x=f.frag_coord.x.to[Int]()
+let y=f.frag_coord.y.to[Int]()
+let cell=x/16+2*(y/16)
+let u=((x%16).to[F32]()+0.5)*0.09375-0.25
+let v=((y%16).to[F32]()+0.5)*0.09375-0.25
+gpu.color(b.sample_level(0,0,1,gpu.v2(u,v),b.f32(0,2,cell)))
+}
+
+// ---- the description of a scene ----
+/// What a bind group entry holds: a texture (colour or depth) by its index in the scene, a sampler by its description, a storage buffer by its index.
+pub enum Ent{
+Tex(Int)
+Depth(Int)
+Samp(gpu.SamplerDesc)
+/// A sampler with anisotropy (`create_sampler_aniso`).
+SampA(gpu.SamplerDesc,Int)
+Store(Int)
+}
+/// A texture: its size, format and levels; `data` is written to level 0 and the other levels are made from it (as `generate_mips`).
+pub struct TexS{
+pub w:Int
+pub h:Int
+pub fmt:gpu.Format
+pub levels:Int
+pub data:Opt[Bytes]
+}
+pub struct GroupS{
+pub layout:List[gpu.LayoutEntry]
+pub ents:List[scenes2.Ent]
+}
+pub struct PipeS{
+pub vs:|gpu.VertexIn,gpu.Binds|->gpu.VertexOut
+pub fs:Opt[|gpu.FragIn,gpu.Binds|->gpu.FragOut]
+pub vs_name:Str
+pub fs_name:Str
+pub buffers:List[gpu.VertexLayout]
+pub varyings:Int
+pub targets:List[gpu.ColorTarget]
+pub depth:Opt[gpu.DepthState]
+pub layouts:List[List[gpu.LayoutEntry]]
+pub derivs:Bool
+}
+pub struct DrawS{
+pub pipe:Int
+pub vertex:List[Int]
+pub group:Opt[Int]
+pub count:Int
+pub scissor:Opt[(Int,Int,Int,Int)]
+}
+pub struct PassS{
+pub colors:List[Int]
+pub clear:gpu.Vec4
+pub depth:Opt[Int]
+pub draws:List[scenes2.DrawS]
+}
+/// A level of a texture read back, how to compare it (0 8-bit unorm, 1 half float, 2 single float, 3 depth in steps of 2^-24), the largest difference allowed, and how many columns on the
+/// left to compare (0: all; `width` is the width of the level then).
+pub struct ReadS{
+pub tex:Int
+pub level:Int
+pub kind:Int
+pub tol:Int
+pub keep:Int
+}
+pub struct SceneS{
+pub name:Str
+pub bufs:List[Bytes]
+pub texs:List[scenes2.TexS]
+pub pipes:List[scenes2.PipeS]
+pub groups:List[scenes2.GroupS]
+pub passes:List[scenes2.PassS]
+pub reads:List[scenes2.ReadS]
+}
+fn attr(loc:Int,off:Int,f:gpu.VFormat)->gpu.VertexAttr{
+gpu.VertexAttr{loc:loc,offset:off,fmt:f}
+}
+fn pos_color_layout()->gpu.VertexLayout{
+gpu.VertexLayout{stride:32,step:gpu.Step.PerVertex,attrs:[scenes2.attr(0,0,gpu.VFormat.Float32x4),scenes2.attr(1,16,gpu.VFormat.Float32x4)]}
+}
+fn pos4_layout()->gpu.VertexLayout{
+gpu.VertexLayout{stride:16,step:gpu.Step.PerVertex,attrs:[scenes2.attr(0,0,gpu.VFormat.Float32x4)]}
+}
+fn pc(x:F32,y:F32,z:F32,w:F32,r:F32,g:F32,b:F32,a:F32)->List[F32]{
+[x,y,z,w,r,g,b,a]
+}
+fn cat(xs:List[List[F32]])->List[F32]{
+var out:List[F32]=[]
+for x in xs{
+for v in x{
+out.push(v)
+}
+}
+out
+}
+/// The two triangles of the rectangle `x0, y0` to `x1, y1` with a vertex value at each corner (bottom left, bottom right, top left, top right).
+fn quad(x0:F32,y0:F32,x1:F32,y1:F32,bl:gpu.Vec4,br:gpu.Vec4,tl:gpu.Vec4,tr:gpu.Vec4)->Bytes{
+gpu.f32s(scenes2.cat([scenes2.pc(x0,y0,0.0,1.0,bl.x,bl.y,bl.z,bl.w),scenes2.pc(x1,y0,0.0,1.0,br.x,br.y,br.z,br.w),scenes2.pc(x0,y1,0.0,1.0,tl.x,tl.y,tl.z,tl.w),scenes2.pc(x0,y1,0.0,1.0,tl.x,tl.y,tl.z,tl.w),scenes2.pc(x1,y0,0.0,1.0,br.x,br.y,br.z,br.w),scenes2.pc(x1,y1,0.0,1.0,tr.x,tr.y,tr.z,tr.w)]))
+}
+fn zero4()->gpu.Vec4{
+gpu.v4(0.0,0.0,0.0,0.0)
+}
+fn full_quad()->Bytes{
+scenes2.quad(-1.0,-1.0,1.0,1.0,scenes2.zero4(),scenes2.zero4(),scenes2.zero4(),scenes2.zero4())
+}
+fn zquad(x0:F32,y0:F32,x1:F32,y1:F32,z:F32)->Bytes{
+gpu.f32s([x0,y0,z,1.0,x1,y0,z,1.0,x0,y1,z,1.0,x0,y1,z,1.0,x1,y0,z,1.0,x1,y1,z,1.0])
+}
+/// A quad over the whole target (a scissor picks the half of it that a draw shows) whose texture coordinates run 0 to `u` along x and 0 to `v` along y (y down).
+fn flat_quad(u:F32,v:F32)->Bytes{
+let bl=scenes2.pc(-1.0,-1.0,0.1,1.0,0.0,v,0.0,0.0)
+let br=scenes2.pc(1.0,-1.0,0.1,1.0,u,v,0.0,0.0)
+let tl=scenes2.pc(-1.0,1.0,0.1,1.0,0.0,0.0,0.0,0.0)
+let tr=scenes2.pc(1.0,1.0,0.1,1.0,u,0.0,0.0,0.0)
+gpu.f32s(scenes2.cat([bl,br,tl,tl,br,tr]))
+}
+/// A ground plane receding from `Z = 1` (bottom) to `Z = zfar` (top): clip space positions (x, -1, 0.1 Z, Z) with the texture coordinates (2 X, 2 Z).
+fn ground(zfar:F32)->Bytes{
+let bl=scenes2.pc(-1.5,-1.0,0.1,1.0,-3.0,2.0,0.0,0.0)
+let br=scenes2.pc(1.5,-1.0,0.1,1.0,3.0,2.0,0.0,0.0)
+let tl=scenes2.pc(-1.5,-1.0,0.1*zfar,zfar,-3.0,2.0*zfar,0.0,0.0)
+let tr=scenes2.pc(1.5,-1.0,0.1*zfar,zfar,3.0,2.0*zfar,0.0,0.0)
+gpu.f32s(scenes2.cat([bl,br,tl,tl,br,tr]))
+}
+fn half_bytes(xs:List[F32])->Bytes{
+var hs:List[Int]=[]
+for x in xs{
+hs.push(gpu.half_bits(x))
+}
+gpu.u16s(hs)
+}
+fn rgba8()->List[gpu.ColorTarget]{
+[gpu.ColorTarget.replace(gpu.Format.Rgba8)]
+}
+fn pipe(vs:|gpu.VertexIn,gpu.Binds|->gpu.VertexOut,fs:|gpu.FragIn,gpu.Binds|->gpu.FragOut,vs_name:Str,fs_name:Str,layouts:List[List[gpu.LayoutEntry]],targets:List[gpu.ColorTarget],derivs:Bool)->scenes2.PipeS{
+scenes2.PipeS{vs:vs,fs:some(fs),vs_name:vs_name,fs_name:fs_name,buffers:[scenes2.pos_color_layout()],varyings:1,targets:targets,depth:none,layouts:layouts,derivs:derivs}
+}
+fn tex(w:Int,h:Int,f:gpu.Format,levels:Int,data:Opt[Bytes])->scenes2.TexS{
+scenes2.TexS{w:w,h:h,fmt:f,levels:levels,data:data}
+}
+fn draw(pipe:Int,vb:Int,group:Opt[Int],count:Int,scissor:Opt[(Int,Int,Int,Int)])->scenes2.DrawS{
+scenes2.DrawS{pipe:pipe,vertex:[vb],group:group,count:count,scissor:scissor}
+}
+fn colour_pass(colors:List[Int],clear:gpu.Vec4,draws:List[scenes2.DrawS])->scenes2.PassS{
+scenes2.PassS{colors:colors,clear:clear,depth:none,draws:draws}
+}
+fn read(tex:Int,level:Int,kind:Int,tol:Int)->scenes2.ReadS{
+scenes2.ReadS{tex:tex,level:level,kind:kind,tol:tol,keep:0}
+}
+fn tex_layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Sampler}]
+}
+fn sdesc(u:gpu.Address,v:gpu.Address,f:gpu.Filter)->gpu.SamplerDesc{
+gpu.SamplerDesc{address_u:u,address_v:v,mag:f,min:f,mip:gpu.Filter.Nearest,lod_min:0.0,lod_max:32.0,compare:none,label:""}
+}
+fn msampler(u:gpu.Address,mag:gpu.Filter,mn:gpu.Filter,mip:gpu.Filter)->gpu.SamplerDesc{
+gpu.SamplerDesc{address_u:u,address_v:u,mag:mag,min:mn,mip:mip,lod_min:0.0,lod_max:32.0,compare:none,label:""}
+}
+
+// ---- the scenes ----
+/// A 4 by 4 texture and a 3 by 2 two-channel half-float one sampled with nearest and bilinear filters and the three address modes over uv from -0.5 to 1.5, and read by `load`.
+pub fn sampling()->scenes2.SceneS{
+var raw:List[Int]=[]
+for i in 0..16{
+raw.push((i*16)%256)
+raw.push((255-i*16)%256)
+raw.push((i*i*7)%256)
+raw.push(128+(i%2)*127)
+}
+let halves=scenes2.half_bytes([0.25,-1.5,2.0,0.1,0.75,0.5,-0.25,1.0,0.0,3.0,1.5,0.625])
+let cl=gpu.Address.Clamp
+let rp=gpu.Address.Repeat
+let mr=gpu.Address.Mirror
+let nr=gpu.Filter.Nearest
+let li=gpu.Filter.Linear
+let configs=[(cl,cl,nr),(rp,rp,nr),(mr,mr,nr),(cl,cl,li),(rp,rp,li),(mr,mr,li),(mr,rp,li),(cl,cl,nr)]
+var bufs:List[Bytes]=[]
+var groups:List[scenes2.GroupS]=[]
+var draws:List[scenes2.DrawS]=[]
+for(i,c)in configs.enumerate(){
+let col=i%4
+let row=i/4
+let x0=-1.0+0.5*col.to[F32]()
+let y0=0.0-1.0*row.to[F32]()
+bufs.push(scenes2.quad(x0,y0,x0+0.5,y0+1.0,gpu.v4(-0.5,1.5,0.0,0.0),gpu.v4(1.5,1.5,0.0,0.0),gpu.v4(-0.5,-0.5,0.0,0.0),gpu.v4(1.5,-0.5,0.0,0.0)))
+groups.push(scenes2.GroupS{layout:scenes2.tex_layout(),ents:[scenes2.Ent.Tex(if i==6{1}else{0}),scenes2.Ent.Samp(scenes2.sdesc(c.0,c.1,c.2))]})
+draws.push(scenes2.draw(if i==7{1}else{0},i,some(i),6,none))
+}
+let lay=[scenes2.tex_layout()]
+scenes2.SceneS{name:"sampling",bufs:bufs,texs:[scenes2.tex(4,4,gpu.Format.Rgba8,1,some(Bytes.of(raw))),scenes2.tex(3,2,gpu.Format.Rg16F,1,some(halves)),scenes2.tex(64,32,gpu.Format.Rgba8,1,none)],pipes:[scenes2.pipe(scenes2.pass_vs,scenes2.samp_fs,"pass_vs","samp_fs",lay,scenes2.rgba8(),false),scenes2.pipe(scenes2.pass_vs,scenes2.load_fs,"pass_vs","load_fs",lay,scenes2.rgba8(),false)],groups:groups,passes:[scenes2.colour_pass([2],gpu.v4(0.0,0.0,0.0,1.0),draws)],reads:[scenes2.read(2,0,0,2)]}
+}
+/// One quad written to four colour targets at once, in three passes over all the colour formats; values beyond 0 to 1 and half-float rounding show in what is read back. The third target of
+/// the first pass has a write mask of red and green.
+pub fn formats()->scenes2.SceneS{
+let lists=[[gpu.Format.R8,gpu.Format.Rg8,gpu.Format.Rgba8,gpu.Format.R16F],[gpu.Format.Rg16F,gpu.Format.Rgba16F,gpu.Format.R32F,gpu.Format.Rgba32F],[gpu.Format.Rg32F]]
+var texs:List[scenes2.TexS]=[]
+var pipes:List[scenes2.PipeS]=[]
+var passes:List[scenes2.PassS]=[]
+var reads:List[scenes2.ReadS]=[]
+for(pi,fs)in lists.enumerate(){
+var cs:List[Int]=[]
+var tgs:List[gpu.ColorTarget]=[]
+for(i,f)in fs.enumerate(){
+cs.push(texs.len())
+reads.push(scenes2.read(texs.len(),0,if f==gpu.Format.R8 or f==gpu.Format.Rg8 or f==gpu.Format.Rgba8{0}else if f==gpu.Format.R16F or f==gpu.Format.Rg16F or f==gpu.Format.Rgba16F{1}else{2},if f==gpu.Format.R8 or f==gpu.Format.Rg8 or f==gpu.Format.Rgba8{2}else if f==gpu.Format.R16F or f==gpu.Format.Rg16F or f==gpu.Format.Rgba16F{2}else{8}))
+texs.push(scenes2.tex(12,8,f,1,none))
+tgs.push(gpu.ColorTarget{format:f,blend:none,mask:if pi==0 and i==2{3}else{15}})
+}
+pipes.push(scenes2.pipe(scenes2.pass_vs,scenes2.mrt_fs,"pass_vs","mrt_fs",[],tgs,false))
+passes.push(scenes2.colour_pass(cs,gpu.v4(0.5,0.25,0.125,0.75),[scenes2.draw(pi,0,none,6,none)]))
+}
+let vb=scenes2.quad(-1.0,-1.0,1.0,1.0,gpu.v4(0.0,1.0,0.0,0.0),gpu.v4(1.0,1.0,0.0,0.0),gpu.v4(0.0,0.0,0.0,0.0),gpu.v4(1.0,0.0,0.0,0.0))
+scenes2.SceneS{name:"formats",bufs:[vb],texs:texs,pipes:pipes,groups:[],passes:passes,reads:reads}
+}
+/// A shadow map (a depth-only pass over two quads) looked up with a comparison sampler: nearest on the right half of the picture, a 2 by 2 percentage-closer filter on the left; the picture and the
+/// shadow map are read back.
+pub fn shadow()->scenes2.SceneS{
+let lay=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.DepthTexture},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Comparison}]
+let dp=scenes2.PipeS{vs:scenes2.depth_only_vs,fs:none,vs_name:"depth_only_vs",fs_name:"",buffers:[scenes2.pos4_layout()],varyings:0,targets:[],depth:some(gpu.DepthState.test(gpu.Format.Depth32F,true,gpu.Compare.Less)),layouts:[],derivs:false}
+let lit=scenes2.PipeS{vs:scenes2.shadow_vs,fs:some(scenes2.shadow_fs),vs_name:"shadow_vs",fs_name:"shadow_fs",buffers:[scenes2.pos4_layout()],varyings:1,targets:scenes2.rgba8(),depth:none,layouts:[lay],derivs:false}
+let g0=scenes2.GroupS{layout:lay,ents:[scenes2.Ent.Depth(0),scenes2.Ent.Samp(gpu.SamplerDesc.comparison(gpu.Compare.LessEqual,true))]}
+let g1=scenes2.GroupS{layout:lay,ents:[scenes2.Ent.Depth(0),scenes2.Ent.Samp(gpu.SamplerDesc.comparison(gpu.Compare.LessEqual,false))]}
+let shadow_pass=scenes2.PassS{colors:[],clear:scenes2.zero4(),depth:some(0),draws:[scenes2.draw(0,0,none,6,none),scenes2.draw(0,1,none,6,none)]}
+let lit_pass=scenes2.colour_pass([1],gpu.v4(0.0,0.0,0.0,1.0),[scenes2.draw(1,0,some(0),6,some((0,0,24,48))),scenes2.draw(1,0,some(1),6,some((24,0,24,48)))])
+scenes2.SceneS{name:"shadow",bufs:[scenes2.zquad(-1.0,-1.0,1.0,1.0,0.8),scenes2.zquad(-0.4,-0.3,0.3,0.5,0.4)],texs:[scenes2.tex(32,32,gpu.Format.Depth32F,1,none),scenes2.tex(48,48,gpu.Format.Rgba8,1,none)],pipes:[dp,lit],groups:[g0,g1],passes:[shadow_pass,lit_pass],reads:[scenes2.read(1,0,0,2),scenes2.read(0,0,3,16)]}
+}
+/// A texture of 8 by 6 texels with all four levels (odd sizes included: 8x6, 4x3, 2x1, 1x1); the bytes of every level are read back.
+pub fn mip_chain()->scenes2.SceneS{
+var raw:List[Int]=[]
+for i in 0..48{
+raw.push((i*37+11)%256)
+raw.push((i*91+5)%256)
+raw.push((i*i*3)%256)
+raw.push(255-(i*5)%200)
+}
+scenes2.SceneS{name:"mip_chain",bufs:[],texs:[scenes2.tex(8,6,gpu.Format.Rgba8,4,some(Bytes.of(raw)))],pipes:[],groups:[],passes:[],reads:[scenes2.read(0,0,0,2),scenes2.read(0,1,0,2),scenes2.read(0,2,0,2),scenes2.read(0,3,0,2)]}
+}
+/// A 16 by 16 texture with five levels sampled in eight cells of a 64 by 32 picture at levels of detail read from a storage buffer: the top row with nearest filters and nearest mip selection
+/// (0.4, 1.1, 1.6, 2.6), the bottom with linear filters and linear blending between levels (0, 0.5, 1.25, 3.5).
+pub fn mip_explicit()->scenes2.SceneS{
+var raw:List[Int]=[]
+for y in 0..16{
+for x in 0..16{
+raw.push((x*16)%256)
+raw.push((y*16)%256)
+raw.push(((x+y)%2)*255)
+raw.push(255)
+}
+}
+let lay=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Sampler},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Sampler},gpu.LayoutEntry{binding:3,kind:gpu.BindKind.Storage}]
+let s1=scenes2.msampler(gpu.Address.Clamp,gpu.Filter.Nearest,gpu.Filter.Nearest,gpu.Filter.Nearest)
+let s2=scenes2.msampler(gpu.Address.Clamp,gpu.Filter.Linear,gpu.Filter.Linear,gpu.Filter.Linear)
+let g=scenes2.GroupS{layout:lay,ents:[scenes2.Ent.Tex(1),scenes2.Ent.Samp(s1),scenes2.Ent.Samp(s2),scenes2.Ent.Store(1)]}
+let pl=scenes2.pipe(scenes2.pass_vs,scenes2.explicit_fs,"pass_vs","explicit_fs",[lay],scenes2.rgba8(),false)
+scenes2.SceneS{name:"mip_explicit",bufs:[scenes2.full_quad(),gpu.f32s([0.4,1.1,1.6,2.6,0.0,0.5,1.25,3.5])],texs:[scenes2.tex(64,32,gpu.Format.Rgba8,1,none),scenes2.tex(16,16,gpu.Format.Rgba8,5,some(Bytes.of(raw)))],pipes:[pl],groups:[g],passes:[scenes2.colour_pass([0],gpu.v4(0.0,0.0,0.0,1.0),[scenes2.draw(0,0,some(0),6,none)])],reads:[scenes2.read(0,0,0,2)]}
+}
+fn mip_stripes()->Bytes{
+var raw:List[Int]=[]
+for y in 0..32{
+for x in 0..32{
+raw.push((y%2)*255)
+raw.push(x*8)
+raw.push(y*8)
+raw.push(255)
+}
+}
+Bytes.of(raw)
+}
+fn mip_checker()->Bytes{
+var raw:List[Int]=[]
+for y in 0..32{
+for x in 0..32{
+let on=(x/4+y/4)%2
+raw.push(30+on*200)
+raw.push(x*8)
+raw.push(y*8)
+raw.push(255)
+}
+}
+Bytes.of(raw)
+}
+/// A checker texture of 32 by 32 texels with six levels on a ground plane that recedes in perspective, the level taken from the derivatives of the texture coordinates: trilinear on the left
+/// half of the picture, nearest mip selection with linear filtering within a level on the right. Both devices take the derivative inside a block of 2 by 2 pixels (the next pixel for one of
+/// them, the previous one for the other: `gpu.soft` did the next pixel for all until 5.9g3d, and the levels were off by up to 23/255). What is left is the hardware's own levels of detail:
+/// the left half (trilinear) is checked at 8/255 (it is within 6), the right half, where a level is picked by rounding the level of detail, has a few pixels on the other side of a rounding
+/// boundary (28 channels of 9,216 differ by more than 8), so the whole picture is only reported.
+pub fn mip_trilinear()->scenes2.SceneS{
+let lay=scenes2.tex_layout()
+let sa=scenes2.msampler(gpu.Address.Repeat,gpu.Filter.Linear,gpu.Filter.Linear,gpu.Filter.Linear)
+let sb=scenes2.msampler(gpu.Address.Repeat,gpu.Filter.Linear,gpu.Filter.Linear,gpu.Filter.Nearest)
+let ga=scenes2.GroupS{layout:lay,ents:[scenes2.Ent.Tex(1),scenes2.Ent.Samp(sa)]}
+let gb=scenes2.GroupS{layout:lay,ents:[scenes2.Ent.Tex(1),scenes2.Ent.Samp(sb)]}
+let pl=scenes2.pipe(scenes2.pass_vs,scenes2.tri_fs,"pass_vs","tri_fs",[lay],scenes2.rgba8(),true)
+scenes2.SceneS{name:"mip_trilinear",bufs:[scenes2.ground(6.0)],texs:[scenes2.tex(64,48,gpu.Format.Rgba8,1,none),scenes2.tex(32,32,gpu.Format.Rgba8,6,some(scenes2.mip_checker()))],pipes:[pl],groups:[ga,gb],passes:[scenes2.colour_pass([0],gpu.v4(0.1,0.1,0.2,1.0),[scenes2.draw(0,0,some(0),6,some((0,0,32,48))),scenes2.draw(0,0,some(1),6,some((32,0,32,48)))])],reads:[scenes2.ReadS{tex:0,level:0,kind:0,tol:8,keep:32},scenes2.read(0,0,0,0-1)]}
+}
+/// C49: a texture of stripes one texel high (and a ramp along x) on a flat quad (each pixel's footprint is 2 texels along x and 1 along y, the same for every pixel and both devices) with a trilinear sampler of anisotropy 8 on the left half and one of anisotropy 1 on the
+/// right, the level of detail from the derivatives: the isotropic half picks level 1 (the stripes blur away), the anisotropic one takes 2 lookups at level 0 (the stripes stay). A card's anisotropic filter is not the specification's formula, so the picture is
+/// only reported (`aniso_checks` asserts that the sampler changes the picture on `gpu.soft` and, where it changes it on the card, that the card is nearer `gpu.soft`'s anisotropic picture than its isotropic one).
+pub fn mip_aniso()->scenes2.SceneS{
+let lay=scenes2.tex_layout()
+let sd=scenes2.msampler(gpu.Address.Repeat,gpu.Filter.Linear,gpu.Filter.Linear,gpu.Filter.Linear)
+let ga=scenes2.GroupS{layout:lay,ents:[scenes2.Ent.Tex(1),scenes2.Ent.SampA(sd,8)]}
+let gb=scenes2.GroupS{layout:lay,ents:[scenes2.Ent.Tex(1),scenes2.Ent.SampA(sd,1)]}
+let pl=scenes2.pipe(scenes2.pass_vs,scenes2.tri_fs,"pass_vs","tri_fs",[lay],scenes2.rgba8(),true)
+scenes2.SceneS{name:"mip_aniso",bufs:[scenes2.flat_quad(4.0,1.5)],texs:[scenes2.tex(64,48,gpu.Format.Rgba8,1,none),scenes2.tex(32,32,gpu.Format.Rgba8,6,some(scenes2.mip_stripes()))],pipes:[pl],groups:[ga,gb],passes:[scenes2.colour_pass([0],gpu.v4(0.1,0.1,0.2,1.0),[scenes2.draw(0,0,some(0),6,some((0,0,32,48))),scenes2.draw(0,0,some(1),6,some((32,0,32,48)))])],reads:[scenes2.read(0,0,0,0-1)]}
+}
+/// The picture of `mip_aniso` (64 by 48, the left half anisotropic, the right half not) on `gpu.soft` and on the card: the sum of the absolute differences of the channels in the left half between the card and `gpu.soft`'s
+/// anisotropic left half, and between the card and `gpu.soft`'s isotropic right half mirrored by the scene (the two halves are the same ground seen from the mirrored side, so they are compared as the same pixels of
+/// two scenes: a second scene with the left sampler isotropic is run for it). Returns the three sums and the sum of the differences between the halves on each device.
+pub fn aniso_checks(d:vulkan.Device,dir:Str)->List[Str]!gpu!fs!io{
+var bad:List[Str]=[]
+let an=scenes2.mip_aniso()
+var iso=an
+iso.groups=[an.groups[1],an.groups[1]]
+let soft_a=scenes2.run_soft(an)[0]
+let soft_i=scenes2.run_soft(iso)[0]
+let card_a=match scenes2.run_vulkan(d,dir,an){
+ok(r)=>r[0]
+err(e)=>{
+bad.push("the card: {e.text()}")
+return bad
+}
+}
+let card_i=match scenes2.run_vulkan(d,dir,iso){
+ok(r)=>r[0]
+err(e)=>{
+bad.push("the card, isotropic: {e.text()}")
+return bad
+}
+}
+// The left half (columns 0 to 31) of each picture.
+let sa=scenes2.half_sum(soft_a,soft_i)
+let ca=scenes2.half_sum(card_a,card_i)
+let cs_a=scenes2.half_sum(card_a,soft_a)
+let cs_i=scenes2.half_sum(card_a,soft_i)
+io.print("aniso 8 on a flat quad of footprints 2 texels by 1, left half of 64 by 48 (channel sums): gpu.soft anisotropic against isotropic {sa}, the card's {ca}; the card against gpu.soft: isotropic {scenes2.half_sum(card_i,soft_i)}, anisotropic {cs_a}, its anisotropic against gpu.soft's isotropic {cs_i}")
+if sa<2000{
+bad.push("gpu.soft: the anisotropic left half is the isotropic one (difference {sa})")
+}
+// A device may filter isotropically whatever it is asked (lavapipe's llvmpipe does with gradients given): then the two halves are equal, which is reported, not failed; when they differ the card must be nearer the rule.
+if ca==0{
+io.print("aniso: this device's anisotropic sampler gives the isotropic picture (limit {d.max_anisotropy})")
+}else if cs_a>=cs_i{
+bad.push("the card's anisotropic picture is not nearer gpu.soft's anisotropic one ({cs_a}) than its isotropic one ({cs_i})")
+}
+let sd=scenes2.msampler(gpu.Address.Repeat,gpu.Filter.Linear,gpu.Filter.Linear,gpu.Filter.Linear)
+for n in[0,17,-1]{
+match d.create_sampler_aniso(sd,n){
+ok(sm)=>{
+bad.push("create_sampler_aniso with {n} was accepted")
+d.destroy_sampler(sm)
+}
+err(e)=>{
+if e.code!="VK096"{
+bad.push("create_sampler_aniso with {n} gave {e.code}, not VK096")
+}
+}
+}
+}
+// 16 is cut to what the device has.
+match d.create_sampler_aniso(sd,16){
+ok(sm)=>d.destroy_sampler(sm)
+err(e)=>bad.push("create_sampler_aniso with 16: {e.text()}")
+}
+io.print("aniso: the device's limit is {d.max_anisotropy}")
+bad
+}
+/// The sum of the absolute differences of the channels of the left 32 columns of two 64 by 48 RGBA pictures.
+fn half_sum(a:Bytes,b:Bytes)->Int{
+var n=0
+for y in 0..48{
+for x in 0..32{
+for c in 0..4{
+let i=(y*64+x)*4+c
+n+=abs(a.byte_at(i)-b.byte_at(i))
+}
+}
+}
+n
+}
+/// The same checker texture on eight flat rectangles of 16 by 24 pixels (a 4 by 2 grid) whose texture coordinates span 0.6 to 8.6 times the texture, so the derivatives are the same constants
+/// for both devices and the levels of detail are 0.3, 0.8, 1.2, 1.7 (trilinear, top row) and 2.2, 2.6, 3.3, 4.1 (nearest level, bottom row; the levels are read from the derivatives).
+pub fn mip_affine()->scenes2.SceneS{
+let spans=[0.616,0.87,1.149,1.625,2.297,3.03,4.925,8.57]
+var top:List[F32]=[]
+var bottom:List[F32]=[]
+for(i,sp)in spans.enumerate(){
+let col=i%4
+let x0=-1.0+0.5*col.to[F32]()
+let y0=if i<4{0.0}else{-1.0}
+let quad=scenes2.cat([scenes2.pc(x0,y0,0.0,1.0,0.0,sp,0.0,0.0),scenes2.pc(x0+0.5,y0,0.0,1.0,sp,sp,0.0,0.0),scenes2.pc(x0,y0+1.0,0.0,1.0,0.0,0.0,0.0,0.0),scenes2.pc(x0,y0+1.0,0.0,1.0,0.0,0.0,0.0,0.0),scenes2.pc(x0+0.5,y0,0.0,1.0,sp,sp,0.0,0.0),scenes2.pc(x0+0.5,y0+1.0,0.0,1.0,sp,0.0,0.0,0.0)])
+for v in quad{
+if i<4{
+top.push(v)
+}else{
+bottom.push(v)
+}
+}
+}
+let lay=scenes2.tex_layout()
+let sa=scenes2.msampler(gpu.Address.Repeat,gpu.Filter.Linear,gpu.Filter.Linear,gpu.Filter.Linear)
+let sb=scenes2.msampler(gpu.Address.Repeat,gpu.Filter.Linear,gpu.Filter.Linear,gpu.Filter.Nearest)
+let ga=scenes2.GroupS{layout:lay,ents:[scenes2.Ent.Tex(1),scenes2.Ent.Samp(sa)]}
+let gb=scenes2.GroupS{layout:lay,ents:[scenes2.Ent.Tex(1),scenes2.Ent.Samp(sb)]}
+let pl=scenes2.pipe(scenes2.pass_vs,scenes2.tri_fs,"pass_vs","tri_fs",[lay],scenes2.rgba8(),true)
+scenes2.SceneS{name:"mip_affine",bufs:[gpu.f32s(top),gpu.f32s(bottom)],texs:[scenes2.tex(64,48,gpu.Format.Rgba8,1,none),scenes2.tex(32,32,gpu.Format.Rgba8,6,some(scenes2.mip_checker()))],pipes:[pl],groups:[ga,gb],passes:[scenes2.colour_pass([0],gpu.v4(0.1,0.1,0.2,1.0),[scenes2.draw(0,0,some(0),24,none),scenes2.draw(0,1,some(1),24,none)])],reads:[scenes2.read(0,0,0,2)]}
+}
+
+/// The derivatives of a varying as colours on the ground plane. `gpu.soft` gives them where the pipeline asks (`derivs`) and zeros where not (the right half), Vulkan always has them, so only the
+/// left half, drawn with `derivs` on, is compared; all of its 24 columns match (the blocks of 2 by 2 pixels reach beyond the plane's edge, where both devices carry the plane on).
+pub fn deriv()->scenes2.SceneS{
+let on=scenes2.pipe(scenes2.pass_vs,scenes2.deriv_fs,"pass_vs","deriv_fs",[],scenes2.rgba8(),true)
+let off=scenes2.pipe(scenes2.pass_vs,scenes2.deriv_fs,"pass_vs","deriv_fs",[],scenes2.rgba8(),false)
+scenes2.SceneS{name:"deriv",bufs:[scenes2.ground(4.0)],texs:[scenes2.tex(48,32,gpu.Format.Rgba8,1,none)],pipes:[on,off],groups:[],passes:[scenes2.colour_pass([0],gpu.v4(0.0,0.0,0.0,1.0),[scenes2.draw(0,0,none,6,some((0,0,24,32))),scenes2.draw(1,0,none,6,some((24,0,24,32)))])],reads:[scenes2.ReadS{tex:0,level:0,kind:0,tol:2,keep:24}]}
+}
+/// A two-channel half-float texture of 8 by 8 texels with four levels, repeated and filtered linearly between levels, in four cells at levels 0.5, 1.5, 2.5 and 1.
+pub fn mip_formats()->scenes2.SceneS{
+var vals:List[F32]=[]
+for i in 0..64{
+for c in 0..2{
+vals.push(((i*5+c*3)%13).to[F32]()/8.0)
+}
+}
+let lay=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Sampler},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Storage}]
+let s=scenes2.msampler(gpu.Address.Repeat,gpu.Filter.Linear,gpu.Filter.Linear,gpu.Filter.Linear)
+let g=scenes2.GroupS{layout:lay,ents:[scenes2.Ent.Tex(1),scenes2.Ent.Samp(s),scenes2.Ent.Store(1)]}
+let pl=scenes2.pipe(scenes2.pass_vs,scenes2.formats_fs,"pass_vs","formats_fs",[lay],scenes2.rgba8(),false)
+scenes2.SceneS{name:"mip_formats",bufs:[scenes2.full_quad(),gpu.f32s([0.5,1.5,2.5,1.0])],texs:[scenes2.tex(32,32,gpu.Format.Rgba8,1,none),scenes2.tex(8,8,gpu.Format.Rg16F,4,some(scenes2.half_bytes(vals)))],pipes:[pl],groups:[g],passes:[scenes2.colour_pass([0],gpu.v4(0.0,0.0,0.0,1.0),[scenes2.draw(0,0,some(0),6,none)])],reads:[scenes2.read(0,0,0,2)]}
+}
+/// 32-bit float textures with filtering samplers (5.9g2d2): a 4 by 4 `R32F` texture read through a bilinear sampler (clamp, then mirror) and a 2 by 2 `Rgba32F` one through a trilinear sampler (repeat), magnified
+/// over uv from -0.25 to 1.25. A 32-bit float texture is not filterable, so `gpu.soft` reads the nearest texel whatever the sampler says; `std.vulkan` gives the group a nearest twin of each filtering sampler, so the
+/// device draws the same blocks (a linear read would blend them, and the format may not be filterable on a device at all).
+pub fn float_nearest()->scenes2.SceneS{
+var r:List[F32]=[]
+for i in 0..16{
+r.push(((i*7)%16).to[F32]()/16.0)
+}
+var q:List[F32]=[]
+for i in 0..4{
+q.push(((i*5+1)%8).to[F32]()/8.0)
+q.push(((i*3)%8).to[F32]()/8.0)
+q.push(((i*7+2)%8).to[F32]()/8.0)
+q.push(1.0)
+}
+let li=gpu.Filter.Linear
+let bil=scenes2.msampler(gpu.Address.Clamp,li,li,gpu.Filter.Nearest)
+let mir=scenes2.msampler(gpu.Address.Mirror,li,li,gpu.Filter.Nearest)
+let tri=scenes2.msampler(gpu.Address.Repeat,li,li,li)
+let lay=[scenes2.tex_layout()]
+var bufs:List[Bytes]=[]
+var groups:List[scenes2.GroupS]=[]
+var draws:List[scenes2.DrawS]=[]
+let cells=[(0,bil),(1,tri),(0,mir)]
+for(i,c)in cells.enumerate(){
+let x0=-1.0+0.6667*i.to[F32]()
+bufs.push(scenes2.quad(x0,-1.0,x0+0.6667,1.0,gpu.v4(-0.25,1.25,0.0,0.0),gpu.v4(1.25,1.25,0.0,0.0),gpu.v4(-0.25,-0.25,0.0,0.0),gpu.v4(1.25,-0.25,0.0,0.0)))
+groups.push(scenes2.GroupS{layout:scenes2.tex_layout(),ents:[scenes2.Ent.Tex(c.0),scenes2.Ent.Samp(c.1)]})
+draws.push(scenes2.draw(0,i,some(i),6,none))
+}
+scenes2.SceneS{name:"float_nearest",bufs:bufs,texs:[scenes2.tex(4,4,gpu.Format.R32F,1,some(gpu.f32s(r))),scenes2.tex(2,2,gpu.Format.Rgba32F,1,some(gpu.f32s(q))),scenes2.tex(48,24,gpu.Format.Rgba8,1,none)],pipes:[scenes2.pipe(scenes2.pass_vs,scenes2.samp_fs,"pass_vs","samp_fs",lay,scenes2.rgba8(),false)],groups:groups,passes:[scenes2.colour_pass([2],gpu.v4(0.0,0.0,0.0,1.0),draws)],reads:[scenes2.read(2,0,0,2)]}
+}
+/// What `create_bind_group` does with 32-bit float textures and filtering samplers, on the device: a float texture with a linear sampler is a group (the twin is made and destroyed with it), a float
+/// texture with a texture of another kind and a linear sampler is `VK055`, and two textures of another kind with a linear sampler are as before. The failures, as texts.
+pub fn float_group_checks(d:vulkan.Device)->List[Str]!gpu{
+var bad:List[Str]=[]
+let f32img=d.create_image(4,4,gpu.Format.R32F).unwrap()
+let rgba=d.create_image(4,4,gpu.Format.Rgba8).unwrap()
+let lin=d.create_sampler(gpu.SamplerDesc.trilinear()).unwrap()
+let near=d.create_sampler(gpu.SamplerDesc.nearest()).unwrap()
+let one=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Sampler}]
+let two=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Sampler}]
+match d.create_bind_group(one,[vulkan.Bound.Tex(f32img),vulkan.Bound.Smp(lin)]){
+ok(g)=>{
+if g.twins.len()!=1{
+bad.push("a float texture with a linear sampler made {g.twins.len()} twins, not 1")
+}
+d.destroy_bind_group(g)
+}
+err(e)=>bad.push("a float texture with a linear sampler was refused: {e.text()}")
+}
+match d.create_bind_group(one,[vulkan.Bound.Tex(f32img),vulkan.Bound.Smp(near)]){
+ok(g)=>{
+if g.twins.len()!=0{
+bad.push("a float texture with a nearest sampler made a twin")
+}
+d.destroy_bind_group(g)
+}
+err(e)=>bad.push("a float texture with a nearest sampler was refused: {e.text()}")
+}
+match d.create_bind_group(two,[vulkan.Bound.Tex(f32img),vulkan.Bound.Tex(rgba),vulkan.Bound.Smp(lin)]){
+ok(g)=>{
+bad.push("a float texture, a texture of another kind and a linear sampler in one group was accepted")
+d.destroy_bind_group(g)
+}
+err(e)=>{
+if e.code!="VK055"{
+bad.push("the mixed group gave {e.code}, not VK055")
+}
+}
+}
+match d.create_bind_group(two,[vulkan.Bound.Tex(rgba),vulkan.Bound.Tex(rgba),vulkan.Bound.Smp(lin)]){
+ok(g)=>{
+if g.twins.len()!=0{
+bad.push("a group without a float texture made a twin")
+}
+d.destroy_bind_group(g)
+}
+err(e)=>bad.push("a group of two plain textures and a linear sampler was refused: {e.text()}")
+}
+d.destroy_sampler(lin)
+d.destroy_sampler(near)
+d.destroy_image(f32img)
+d.destroy_image(rgba)
+bad
+}
+/// C51b: a texture read in the vertex stage with `sample_level(g, tex, sampler, uv, lod)`. A grid of 8 by 8 cells (pixel aligned, six vertices each, all with the uv of the cell's centre) over a
+/// texture of 8 by 8 texels whose alpha is a flag: a cell whose texel has no alpha is moved out of the picture, the others take the texel's colour from the vertex stage. The left four columns read level 0
+/// (nearest), the right four level 1 of the chain (the mean of 2 by 2 texels, `lod` 1.0).
+pub fn vertex_texture()->scenes2.SceneS{
+var raw:List[Int]=[]
+for y in 0..8{
+for x in 0..8{
+raw.push(x*32)
+raw.push(y*32)
+raw.push(((x+y)%2)*255)
+raw.push(if (x*3+y*5)%7==0{0}else{255})
+}
+}
+var left:List[F32]=[]
+var right:List[F32]=[]
+for cy in 0..8{
+for cx in 0..8{
+let x0=-1.0+0.25*cx.to[F32]()
+let y0=-1.0+0.25*cy.to[F32]()
+let c=gpu.v4((cx.to[F32]()+0.5)/8.0,(cy.to[F32]()+0.5)/8.0,0.0,0.0)
+let q=scenes2.cat([scenes2.pc(x0,y0,0.0,1.0,c.x,c.y,0.0,0.0),scenes2.pc(x0+0.25,y0,0.0,1.0,c.x,c.y,0.0,0.0),scenes2.pc(x0,y0+0.25,0.0,1.0,c.x,c.y,0.0,0.0),scenes2.pc(x0,y0+0.25,0.0,1.0,c.x,c.y,0.0,0.0),scenes2.pc(x0+0.25,y0,0.0,1.0,c.x,c.y,0.0,0.0),scenes2.pc(x0+0.25,y0+0.25,0.0,1.0,c.x,c.y,0.0,0.0)])
+for v in q{
+if cx<4{
+left.push(v)
+}else{
+right.push(v)
+}
+}
+}
+}
+let lay=[scenes2.tex_layout()]
+let nearest=gpu.Filter.Nearest
+let g=scenes2.GroupS{layout:scenes2.tex_layout(),ents:[scenes2.Ent.Tex(0),scenes2.Ent.Samp(scenes2.msampler(gpu.Address.Clamp,nearest,nearest,nearest))]}
+let p0=scenes2.pipe(scenes2.height_vs,scenes2.opaque_fs,"height_vs","opaque_fs",lay,scenes2.rgba8(),false)
+let p1=scenes2.pipe(scenes2.height1_vs,scenes2.opaque_fs,"height1_vs","opaque_fs",lay,scenes2.rgba8(),false)
+scenes2.SceneS{name:"vertex_texture",bufs:[gpu.f32s(left),gpu.f32s(right)],texs:[scenes2.tex(8,8,gpu.Format.Rgba8,2,some(Bytes.of(raw))),scenes2.tex(64,64,gpu.Format.Rgba8,1,none)],pipes:[p0,p1],groups:[g],passes:[scenes2.colour_pass([1],gpu.v4(0.0,0.0,0.0,1.0),[scenes2.draw(0,0,some(0),192,none),scenes2.draw(1,1,some(0),192,none)])],reads:[scenes2.read(1,0,0,2)]}
+}
+fn bs(sc:gpu.Factor,dc:gpu.Factor,oc:gpu.BlendOp,sa:gpu.Factor,da:gpu.Factor,oa:gpu.BlendOp)->gpu.BlendState{
+gpu.BlendState{color:gpu.BlendComp{src:sc,dst:dc,op:oc},alpha:gpu.BlendComp{src:sa,dst:da,op:oa}}
+}
+/// C51c: blending on an `Rgba16F` target. A backdrop quad (red beyond one, which a half float holds) is drawn into the whole picture, then a quad of a colour for each blend state in its own
+/// column: alpha, additive, premultiplied (`src * 1 + dst * (1 - src alpha)`, twice: a colour inside 0 to 1 and one beyond), the minimum and maximum, subtract, reverse subtract, saturated source alpha and
+/// destination factors, and a write mask of red and blue. Read back as half floats. With `exact` the colours are sums of powers of two (every value and every result is a half float): the device must give
+/// the bits of `gpu.soft` to one step (the measured difference is 0). Without it the colours are 1.6, 0.3, 0.2, 0.6 and the like: a float that is not a half is rounded by the device to one of its two
+/// neighbours (the specification leaves the rule to the implementation; the GTX 1050 Ti rounds toward zero, `gpu.soft` to nearest even), and a subtraction of two such values that nearly cancel shows the
+/// step many times over, so that picture is reported, not checked.
+pub fn blend_16f(exact:Bool)->scenes2.SceneS{
+let f=gpu.Format.Rgba16F
+let one=gpu.Factor.One
+let targets=[
+gpu.ColorTarget.blended(f,gpu.BlendState.alpha()),
+gpu.ColorTarget.blended(f,gpu.BlendState.additive()),
+gpu.ColorTarget.blended(f,gpu.BlendState.premultiplied()),
+gpu.ColorTarget.blended(f,gpu.BlendState.premultiplied()),
+gpu.ColorTarget.blended(f,scenes2.bs(one,one,gpu.BlendOp.Min,one,one,gpu.BlendOp.Max)),
+gpu.ColorTarget.blended(f,scenes2.bs(one,one,gpu.BlendOp.Subtract,one,one,gpu.BlendOp.Subtract)),
+gpu.ColorTarget.blended(f,scenes2.bs(one,one,gpu.BlendOp.ReverseSubtract,one,one,gpu.BlendOp.ReverseSubtract)),
+gpu.ColorTarget.blended(f,scenes2.bs(gpu.Factor.SrcAlphaSaturated,gpu.Factor.Zero,gpu.BlendOp.Add,one,gpu.Factor.Zero,gpu.BlendOp.Add)),
+gpu.ColorTarget.blended(f,scenes2.bs(gpu.Factor.Dst,gpu.Factor.OneMinusDstAlpha,gpu.BlendOp.Add,gpu.Factor.DstAlpha,gpu.Factor.OneMinusSrcAlpha,gpu.BlendOp.Add)),
+gpu.ColorTarget{format:f,blend:none,mask:5}
+]
+var bufs:List[Bytes]=[]
+var pipes:List[scenes2.PipeS]=[scenes2.pipe(scenes2.pass_vs,scenes2.pass_fs,"pass_vs","pass_fs",[],[gpu.ColorTarget.replace(f)],false)]
+var draws:List[scenes2.DrawS]=[scenes2.draw(0,0,none,6,none)]
+let back=if exact{gpu.v4(1.5,0.25,0.125,0.75)}else{gpu.v4(1.6,0.3,0.2,0.6)}
+bufs.push(scenes2.quad(-1.0,-1.0,1.0,1.0,back,back,back,back))
+for(i,tg)in targets.enumerate(){
+let x0=-1.0+2.0*i.to[F32]()/10.0
+let x1=-1.0+2.0*(i+1).to[F32]()/10.0
+let c=if i==3{gpu.v4(1.5,0.25,0.125,0.5)}else if exact{gpu.v4(0.25,0.5,0.75,0.5)}else{gpu.v4(0.3,0.7,0.9,0.5)}
+bufs.push(scenes2.quad(x0,-0.8,x1,0.8,c,c,c,c))
+pipes.push(scenes2.pipe(scenes2.pass_vs,scenes2.pass_fs,"pass_vs","pass_fs",[],[tg],false))
+draws.push(scenes2.draw(i+1,i+1,none,6,none))
+}
+scenes2.SceneS{name:if exact{"blend_16f"}else{"blend_16f_rounded"},bufs:bufs,texs:[scenes2.tex(80,24,f,1,none)],pipes:pipes,groups:[],passes:[scenes2.colour_pass([0],gpu.v4(0.1,0.1,0.1,1.0),draws)],reads:[scenes2.read(0,0,1,if exact{1}else{-1})]}
+}
+pub fn all()->List[scenes2.SceneS]{
+[scenes2.sampling(),scenes2.formats(),scenes2.shadow(),scenes2.mip_chain(),scenes2.mip_explicit(),scenes2.mip_trilinear(),scenes2.mip_aniso(),scenes2.mip_affine(),scenes2.deriv(),scenes2.mip_formats(),scenes2.float_nearest(),scenes2.vertex_texture(),scenes2.blend_16f(true),scenes2.blend_16f(false)]
+}
+
+// ---- the software device ----
+fn soft_resource(dev:gpu.Device,e:scenes2.Ent,texs:List[gpu.Texture],bufs:List[gpu.Buffer])->gpu.Resource!gpu{
+match e{
+Tex(i)=>gpu.Resource.Sampled(texs[i])
+Depth(i)=>gpu.Resource.Depth(texs[i])
+Samp(d)=>gpu.Resource.Samp(dev.create_sampler(d).unwrap())
+SampA(d,n)=>gpu.Resource.Samp(dev.create_sampler_aniso(d,n).unwrap())
+Store(i)=>gpu.Resource.Storage(bufs[i])
+}
+}
+/// What the scene reads back, drawn by `gpu.soft`.
+pub fn run_soft(s:scenes2.SceneS)->List[Bytes]!gpu{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+var texs:List[gpu.Texture]=[]
+for t in s.texs{
+let x=if t.levels>1{
+dev.create_texture_mips(t.w,t.h,t.fmt,gpu.SAMPLE|gpu.COPY_SRC|gpu.COPY_DST,t.levels,"t").unwrap()
+}else{
+dev.create_texture(t.w,t.h,t.fmt,gpu.TARGET|gpu.SAMPLE|gpu.COPY_SRC|gpu.COPY_DST,"t").unwrap()
+}
+match t.data{
+some(d)=>{
+q.write_texture(x,d).unwrap()
+if t.levels>1{
+q.generate_mips(x).unwrap()
+}
+}
+none=>{}
+}
+texs.push(x)
+}
+var bufs:List[gpu.Buffer]=[]
+for b in s.bufs{
+bufs.push(dev.create_buffer_with(gpu.VERTEX|gpu.STORAGE|gpu.COPY_DST,b,"b").unwrap())
+}
+var groups:List[gpu.BindGroup]=[]
+for g in s.groups{
+var es:List[gpu.BindEntry]=[]
+for(i,e)in g.ents.enumerate(){
+es.push(gpu.BindEntry{binding:g.layout[i].binding,res:scenes2.soft_resource(dev,e,texs,bufs)})
+}
+groups.push(dev.create_bind_group(g.layout,es).unwrap())
+}
+var pipes:List[gpu.RenderPipeline]=[]
+for p in s.pipes{
+pipes.push(dev.create_render_pipeline(gpu.RenderPipelineDesc{label:"p",vertex:p.vs,fragment:p.fs,buffers:p.buffers,varyings:p.varyings,topology:gpu.Topology.TriangleList,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:p.targets,depth:p.depth,layouts:p.layouts,derivs:p.derivs,frag_depth:false}).unwrap())
+}
+var e=dev.encoder()
+for ps in s.passes{
+var cs:List[gpu.ColorAttach]=[]
+for c in ps.colors{
+cs.push(gpu.ColorAttach.clear(texs[c],ps.clear))
+}
+var depth:Opt[gpu.DepthAttach]=none
+var w=0
+var h=0
+match ps.depth{
+some(di)=>{
+depth=some(gpu.DepthAttach.clear(texs[di],1.0))
+w=s.texs[di].w
+h=s.texs[di].h
+}
+none=>{}
+}
+if ps.colors.len()>0{
+w=s.texs[ps.colors[0]].w
+h=s.texs[ps.colors[0]].h
+}
+var p=e.begin_pass(gpu.PassDesc{label:"s",colors:cs,depth:depth})
+for d in ps.draws{
+p.set_pipeline(pipes[d.pipe])
+for(slot,b)in d.vertex.enumerate(){
+p.set_vertex_buffer(slot,bufs[b],0)
+}
+match d.group{
+some(g)=>p.set_bind_group(0,groups[g])
+none=>{}
+}
+match d.scissor{
+some(r)=>p.set_scissor(r.0,r.1,r.2,r.3)
+none=>p.set_scissor(0,0,w,h)
+}
+p.draw(d.count,1,0,0)
+}
+e.end_pass(own p)
+}
+q.submit([e.finish().unwrap()]).unwrap()
+var outs:List[Bytes]=[]
+for r in s.reads{
+outs.push(q.read_texture_level(texs[r.tex],r.level).unwrap())
+}
+outs
+}
+
+// ---- the Vulkan device ----
+fn spv(dir:Str,name:Str)->Bytes!fs{
+fs.read_bytes("{dir}/vulkan_tests.scenes2.{name}.spv").unwrap()
+}
+/// The same data drawn by the Vulkan device `d` (the SPIR-V of the shader functions is in `dir`): what the scene reads back.
+pub fn run_vulkan(d:vulkan.Device,dir:Str,s:scenes2.SceneS)->Res[List[Bytes],gpu.Err]!gpu!fs{
+var imgs:List[vulkan.Image]=[]
+for t in s.texs{
+let im=d.create_image_mips(t.w,t.h,t.fmt,t.levels)?
+match t.data{
+some(b)=>d.write_image_mips(im,b)?
+none=>{}
+}
+imgs.push(im)
+}
+var bufs:List[vulkan.Buffer]=[]
+for b in s.bufs{
+bufs.push(d.upload(b,gpu.VERTEX|gpu.STORAGE)?)
+}
+var samplers:List[vulkan.Sampler]=[]
+var groups:List[vulkan.BindGroup]=[]
+for g in s.groups{
+var bs:List[vulkan.Bound]=[]
+for e in g.ents{
+match e{
+Tex(i)=>bs.push(vulkan.Bound.Tex(imgs[i]))
+Depth(i)=>bs.push(vulkan.Bound.Tex(imgs[i]))
+Samp(sd)=>{
+let sm=d.create_sampler(sd)?
+samplers.push(sm)
+bs.push(vulkan.Bound.Smp(sm))
+}
+SampA(sd,n)=>{
+let sm=d.create_sampler_aniso(sd,n)?
+samplers.push(sm)
+bs.push(vulkan.Bound.Smp(sm))
+}
+Store(i)=>bs.push(vulkan.Bound.Buf(bufs[i]))
+}
+}
+groups.push(d.create_bind_group(g.layout,bs)?)
+}
+var pipes:List[vulkan.Pipeline]=[]
+for p in s.pipes{
+let fsb=match p.fs{
+some(_)=>some(scenes2.spv(dir,p.fs_name))
+none=>none
+}
+pipes.push(d.create_pipeline(vulkan.PipelineDesc{vertex:scenes2.spv(dir,p.vs_name),fragment:fsb,buffers:p.buffers,topology:gpu.Topology.TriangleList,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:p.targets,depth:p.depth,layouts:p.layouts,frag_depth:false})?)
+}
+for ps in s.passes{
+var cs:List[vulkan.ColorAtt]=[]
+for c in ps.colors{
+cs.push(vulkan.ColorAtt{target:imgs[c],clear:some(ps.clear)})
+}
+var depth:Opt[vulkan.DepthAtt]=none
+match ps.depth{
+some(di)=>depth=some(vulkan.DepthAtt{target:imgs[di],clear:some(1.0)})
+none=>{}
+}
+var draws:List[vulkan.Draw]=[]
+for dr in ps.draws{
+var vb:List[vulkan.Buffer]=[]
+for b in dr.vertex{
+vb.push(bufs[b])
+}
+var gs:List[vulkan.BindGroup]=[]
+match dr.group{
+some(g)=>gs.push(groups[g])
+none=>{}
+}
+draws.push(vulkan.Draw{pipeline:pipes[dr.pipe],vertex:vb,index:none,index32:false,count:dr.count,instances:1,first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:gs,scissor:dr.scissor})
+}
+d.render(cs,depth,draws)?
+}
+var outs:List[Bytes]=[]
+for r in s.reads{
+outs.push(d.read_image_level(imgs[r.tex],r.level)?)
+}
+for p in pipes{
+d.destroy_pipeline(p)
+}
+for g in groups{
+d.destroy_bind_group(g)
+}
+for sm in samplers{
+d.destroy_sampler(sm)
+}
+for b in bufs{
+d.destroy_buffer(b)
+}
+for im in imgs{
+d.destroy_image(im)
+}
+ok(outs)
+}
+
+// ---- the comparison ----
+/// The distance of two half-float bit patterns on the line of values (sign and magnitude as one ordered number).
+fn half_order(h:Int)->Int{
+if (h&32768)!=0{
+-(h&32767)
+}else{
+h
+}
+}
+/// The number of values that differ and the largest difference of two read-backs of a kind (`ReadS.kind`): bytes, half-float steps, single floats in steps of 2^-20 and depth in steps of 2^-24.
+/// `width` is the pixels in a row and `keep` the columns on the left that count (0: all).
+pub fn diff(a:Bytes,b:Bytes,kind:Int,width:Int,keep:Int)->(Int,Int){
+if a.len()!=b.len(){
+return (a.len()+b.len(),1000000000)
+}
+var n=0
+var worst=0
+if kind==2 or kind==3{
+let xa=gpu.read_f32s(a)
+let xb=gpu.read_f32s(b)
+let unit=if kind==3{16777216.0}else{1048576.0}
+for i in 0..xa.len(){
+let dd=(xa[i]-xb[i]).abs().to[Float]()*unit
+let q=dd.to[Int]()
+if q>0{
+n+=1
+}
+if q>worst{
+worst=q
+}
+}
+}else if kind==1{
+for i in 0..a.len()/2{
+let va=scenes2.half_order(a.byte_at(2*i)+256*a.byte_at(2*i+1))
+let vb=scenes2.half_order(b.byte_at(2*i)+256*b.byte_at(2*i+1))
+let q=abs(va-vb)
+if q>0{
+n+=1
+}
+if q>worst{
+worst=q
+}
+}
+}else if keep==0{
+for i in 0..a.len(){
+let q=abs(a.byte_at(i)-b.byte_at(i))
+if q>0{
+n+=1
+}
+if q>worst{
+worst=q
+}
+}
+}else{
+// The left `keep` columns of rows of `width` 4-byte pixels.
+let rows=a.len()/(width*4)
+for y in 0..rows{
+for x in 0..keep{
+for c in 0..4{
+let at=(y*width+x)*4+c
+let q=abs(a.byte_at(at)-b.byte_at(at))
+if q>0{
+n+=1
+}
+if q>worst{
+worst=q
+}
+}
+}
+}
+}
+(n,worst)
+}

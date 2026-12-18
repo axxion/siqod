@@ -1,0 +1,134 @@
+// Indirect dispatches on the card (C47): `set_counts` writes the three workgroup counts of a dispatch into a storage buffer, `mark` (one invocation of each workgroup writes a cell) runs for as many workgroups as the
+// words say, through `d.create_indirect_dispatch` and `d.compute_indirect`. The counts are written by a dispatch of the same call (the clamping dispatch runs after it, and the barrier makes its words visible), by the host, or are
+// above the caps (2^31, 2^32 - 1, one axis only); an indirect dispatch used twice in one call; the refusals; the clamping module of the library is the one `siq shader` makes of `clampsrc.sq`. The words are the ones
+// `tests/gpu/src/dind.sq` (the same stages on `gpu.soft`) works out by hand.
+use std.fs
+use std.io
+use std.vulkan
+use pkg.clampsrc
+struct CIn{
+@builtin(global_invocation_id)gid:(Int,Int,Int)
+@builtin(local_invocation_id)lid:(Int,Int,Int)
+@builtin(workgroup_id)wg:(Int,Int,Int)
+}
+@shader(compute,1,1,1)
+fn set_counts(i:CIn,@group(0)@binding(0)mut args:gpu.Storage[Int],@group(0)@binding(2)p:gpu.Storage[Int]){
+args.items[4]=p.items[0]
+args.items[5]=p.items[1]
+args.items[6]=p.items[2]
+}
+@shader(compute,4,1,1)
+fn mark(i:CIn,@group(0)@binding(1)mut out:gpu.Storage[Int]){
+if i.lid.0==0{
+out.items[i.wg.2*32+i.wg.1*8+i.wg.0]=100+i.wg.0+i.wg.1*10+i.wg.2*1000
+}
+}
+fn layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Storage}]
+}
+// What `mark` writes for the workgroups 0 to x-1, 0 to y-1, 0 to z-1.
+fn want(x:Int,y:Int,z:Int)->List[Int]{
+var out:List[Int]=[]
+for k in 0..64{
+let cx=k%8
+let cy=(k/8)%4
+let cz=k/32
+out.push(if cx<x and cy<y and cz<z{100+cx+cy*10+cz*1000}else{0})
+}
+out
+}
+fn words(b:Bytes)->List[Int]{
+var out:List[Int]=[]
+var i=0
+while i+4<=b.len(){
+out.push(b.byte_at(i)|(b.byte_at(i+1)<<8)|(b.byte_at(i+2)<<16)|(b.byte_at(i+3)<<24))
+i+=4
+}
+out
+}
+fn spv(dir:Str,name:Str)->Bytes!fs{
+fs.read_bytes("{dir}/vulkan_tests.dind.{name}.spv").unwrap()
+}
+// The 64 cells after the indirect dispatch(es): `counts` are written by the host (`with_setter` false) or by `set_counts` in the same call; `times` indirect dispatches of `mark` with the caps `caps`.
+fn run(d:vulkan.Device,dir:Str,counts:List[Int],with_setter:Bool,caps:(Int,Int,Int),times:Int)->Res[List[Int],gpu.Err]!gpu!fs{
+let lay=dind.layout()
+let host_words=if with_setter{[9,9,9,9,9,9,9,9]}else{[9,9,9,9,counts[0],counts[1],counts[2],9]}
+var zeros:List[Int]=[]
+for _ in 0..64{
+zeros.push(0)
+}
+let ab=d.upload(gpu.u32s(host_words),gpu.STORAGE|gpu.COPY_SRC)?
+let ob=d.upload(gpu.u32s(zeros),gpu.STORAGE|gpu.COPY_SRC)?
+let pb=d.upload(gpu.u32s([counts[0],counts[1],counts[2],0]),gpu.STORAGE)?
+let g=d.create_bind_group(lay,[vulkan.Bound.Buf(ab),vulkan.Bound.Buf(ob),vulkan.Bound.Buf(pb)])?
+let setter=d.create_compute_pipeline(dind.spv(dir,"set_counts"),[lay])?
+let marker=d.create_compute_pipeline(dind.spv(dir,"mark"),[lay])?
+let ind=d.create_indirect_dispatch(ab,16,caps.0,caps.1,caps.2)?
+var items:List[(vulkan.Dispatch,Opt[vulkan.IndirectDispatch])]=[]
+if with_setter{
+items.push((vulkan.Dispatch{pipeline:setter,groups:[g],x:1,y:1,z:1},none))
+}
+for _ in 0..times{
+items.push((vulkan.Dispatch{pipeline:marker,groups:[g],x:99,y:99,z:99},some(ind)))
+}
+let r=d.compute_indirect(items)
+var out:Res[List[Int],gpu.Err]=err(gpu.Err{code:"VK099",msg:"not run"})
+match r{
+ok(_)=>{
+match d.read_buffer(ob){
+ok(b)=>out=ok(dind.words(b))
+err(e)=>out=err(e)
+}
+}
+err(e)=>out=err(e)
+}
+d.destroy_indirect_dispatch(ind)
+d.destroy_compute_pipeline(setter)
+d.destroy_compute_pipeline(marker)
+d.destroy_bind_group(g)
+d.destroy_buffer(ab)
+d.destroy_buffer(ob)
+d.destroy_buffer(pb)
+out
+}
+fn code(r:Res[vulkan.IndirectDispatch,gpu.Err])->Str{
+match r{
+ok(_)=>"ok"
+err(e)=>e.code
+}
+}
+pub fn checks(d:vulkan.Device,dir:Str)->List[Str]!gpu!fs!io{
+var bad:List[Str]=[]
+let file=fs.read_bytes("{dir}/vulkan_tests.clampsrc.dispatch_clamp.spv").unwrap()
+let lib=vulkan.dispatch_clamp_spirv()
+if file!=lib{
+bad.push("the dispatch clamping module in the library ({lib.len()} bytes) is not the one siq shader makes of clampsrc.sq ({file.len()} bytes)")
+}
+// (name, counts, with_setter, caps, times, wanted)
+let cases=[("host counts 3 2 1",[3,2,1],false,(8,4,2),1,dind.want(3,2,1)),("host counts 1 1 2",[1,1,2],false,(8,4,2),1,dind.want(1,1,2)),("a zero count",[0,2,1],false,(8,4,2),1,dind.want(0,0,0)),("written by a dispatch of the same call",[5,3,1],true,(8,4,2),1,dind.want(5,3,1)),("2^31 above the cap",[2147483648,2,1],false,(6,4,2),1,dind.want(6,2,1)),("2^32-1 on every axis",[4294967295,4294967295,4294967295],false,(3,2,2),1,dind.want(3,2,2)),("one axis above its cap, written by a dispatch",[7,2,1],true,(4,4,2),1,dind.want(4,2,1)),("used twice in one call",[5,3,1],true,(8,4,2),2,dind.want(5,3,1))]
+for c in cases{
+match dind.run(d,dir,c.1,c.2,c.3,c.4){
+err(e)=>bad.push("indirect dispatch `{c.0}`: {e.text()}")
+ok(got)=>{
+if got!=c.5{
+bad.push("indirect dispatch `{c.0}`: the cells differ from the ones worked out by hand")
+}
+}
+}
+}
+// The refusals.
+let plain=d.upload(gpu.u32s([1,2,3,4]),gpu.COPY_SRC).unwrap()
+let st=d.upload(gpu.u32s([1,2,3,4]),gpu.STORAGE).unwrap()
+let refusals=[("no STORAGE",dind.code(d.create_indirect_dispatch(plain,0,1,1,1))),("offset 2",dind.code(d.create_indirect_dispatch(st,2,1,1,1))),("past the end",dind.code(d.create_indirect_dispatch(st,8,1,1,1))),("a cap of 65536",dind.code(d.create_indirect_dispatch(st,0,65536,1,1))),("a negative cap",dind.code(d.create_indirect_dispatch(st,0,1,-1,1)))]
+for r in refusals{
+if r.1!="VK094"{
+bad.push("create_indirect_dispatch `{r.0}`: {r.1}, wanted VK094")
+}
+}
+d.destroy_buffer(plain)
+d.destroy_buffer(st)
+if bad.is_empty(){
+io.print("dind: {cases.len()} cases (host counts, counts written by a dispatch of the same call, clamps, used twice) equal the words worked out by hand, 5 refusals")
+}
+bad
+}

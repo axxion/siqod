@@ -1,0 +1,199 @@
+// 9.270: the connection pool of `http.Client` and the rule for sending a request again. A scripted server on `net.fake` (no seed: no faults, nothing
+// leaves the process) behaves as `script` says for each connection it accepts: 0 answers one request and closes, 1 answers until the client closes,
+// 2 closes at once, 3 reads a request and closes without a byte, 4 answers the first request and cuts the answer to the second in half (head and
+// three bytes of the body), then closes, 5 answers the first request, reads the second and closes without a byte. The rule: a request is sent again, once, on a new connection, only when the connection was a kept one, it
+// failed with the peer's close before the first byte of the answer, and the method is idempotent.
+use std.http
+use std.net
+use std.task
+struct Counts{
+accepted:Atomic[Int]
+requests:Atomic[Int]
+}
+fn counts()->Counts{
+Counts{accepted:Atomic.new(0),requests:Atomic.new(0)}
+}
+fn handle(c:net.Conn,kind:Int,n:Counts)!net{
+var buf=""
+var served=0
+var alive=kind!=2
+while alive{
+while not buf.contains("\r\n\r\n")and alive{
+match c.with_timeout(5000).read(){
+ok(more)=>if more==""{
+alive=false
+}else{
+buf+=more
+}
+err(_)=>alive=false
+}
+}
+if alive{
+let end=buf.find("\r\n\r\n").unwrap_or(0)
+let head=buf[0..end]
+var len=0
+match head.find("Content-Length: "){
+some(i)=>len=head[i+16..head.len()].split("\r\n")[0].parse_int().unwrap_or(0)
+none=>{}
+}
+while buf.len()<end+4+len and alive{
+match c.with_timeout(5000).read(){
+ok(more)=>if more==""{
+alive=false
+}else{
+buf+=more
+}
+err(_)=>alive=false
+}
+}
+}
+if alive{
+let end=buf.find("\r\n\r\n").unwrap_or(0)
+let line=buf[0..end].split("\r\n")[0]
+let method=line.split(" ")[0]
+let body="{line}"
+buf=""
+let _r=n.requests.add(1)
+served+=1
+if kind==3 or(kind==5 and served==2){
+alive=false
+}else if kind==4 and served==2{
+let _w=c.write("HTTP/1.1 200 OK\r\nContent-Length: {body.len()}\r\n\r\n{body[0..3]}")
+alive=false
+}else{
+let _w=c.write("HTTP/1.1 200 OK\r\nContent-Length: {body.len()}\r\n\r\n{if method=="HEAD"{""}else{body}}")
+if kind==0{
+alive=false
+}
+}
+}
+}
+c.close()
+}
+fn serve(l:net.Listener,script:List[Int],n:Counts)!net{
+task.scope(|t|{
+loop{
+match l.accept(){
+ok(c)=>{
+let k=n.accepted.add(1)
+let kind=if k<script.len(){script[k]}else{1}
+let _h=t.spawn(||handle(c,kind,n))
+}
+err(_)=>break
+}
+}
+})
+}
+fn client()->http.Client{
+var c=http.client()
+c.timeout=3000
+c
+}
+fn shown(r:Res[http.Response,http.Err])->Str{
+match r{
+ok(x)=>"ok {x.status}"
+err(e)=>"{e}"
+}
+}
+// Runs the steps (`"METHOD /path"`, `"sleep MS"`, or `"ALL /path /path"` for `send_all`) against a server with `script`, on a client whose `idle_ms` is given: what each step
+// gave, the client's `retried` and `kept`, and what the server saw.
+fn scenario(name:Str,script:List[Int],idle_ms:Int,steps:List[Str])!net{
+let l=net.listen("127.0.0.1",0).unwrap()
+let base="http://127.0.0.1:{l.port()}"
+let n=counts()
+let said=task.scope(|t|{
+let s=t.spawn(||serve(l,script,n))
+var c=client()
+c.idle_ms=idle_ms
+var got:List[Str]=[]
+for step in steps{
+let w=step.split(" ")
+if w[0]=="sleep"{
+task.sleep(w[1].parse_int().unwrap_or(0))
+}else if w[0]=="ALL"{
+let calls=(1..w.len()).map(|i|http.call_get("{base}{w[i]}"))
+for r in c.send_all(calls){
+got.push(shown(r))
+}
+}else{
+let body=if w[0]=="POST"or w[0]=="PUT"or w[0]=="PATCH"{"z".to_bytes()}else{Bytes.of([])}
+got.push(shown(c.send(w[0],"{base}{w[1]}",[],body)))
+}
+}
+let said="{got.join(", ")}, retried {c.retried}, kept {c.kept()}"
+c.close()
+l.close()
+let _j=s.join()
+said
+})
+print("{name}: {said} | accepted {n.accepted.load()} requests {n.requests.load()}")
+}
+fn main(){
+// A kept connection that the server closed: a GET goes again on a new one.
+scenario("get on a dead kept connection",[0,1],0,["GET /a","GET /b"])
+// Every idempotent method is sent again, POST and PATCH are not (the server may have acted on them): the caller gets the error.
+for m in ["GET","HEAD","PUT","DELETE","OPTIONS","POST","PATCH"]{
+scenario("{m} on a dead kept connection",[0,1],0,["GET /a","{m} /b"])
+}
+// Not after the first byte of the answer: the server answered the first request and cut the answer to the second.
+for m in ["GET","PUT"]{
+scenario("{m} cut after the first byte",[4],0,["GET /a","{m} /b"])
+}
+// Not on a connection that was new: a server that closes at once is asked once.
+scenario("get on a new connection",[2,1],0,["GET /a"])
+// Once: the kept connection is dead, the new one is dead too, and a third is not tried.
+scenario("get twice dead",[0,2,1],0,["GET /a","GET /b"])
+// A request that the server read and dropped without a word: on a new connection it is not sent again; on a kept one it is, when its method is idempotent
+// (the server saw it twice then: that is what the rule allows).
+scenario("get read and dropped",[3,1],0,["GET /a"])
+scenario("get read and dropped on a kept one",[5,1],0,["GET /a","GET /b"])
+scenario("put read and dropped on a kept one",[5,1],0,["GET /a","PUT /b"])
+scenario("post read and dropped on a kept one",[5,1],0,["GET /a","POST /b"])
+// `idle_ms`: a connection that waited longer is closed and not tried; 0 keeps it.
+scenario("idle_ms 40, waited 150",[1,1],40,["GET /a","sleep 150","GET /b"])
+scenario("idle_ms 0, waited 150",[1,1],0,["GET /a","sleep 150","GET /b"])
+scenario("idle_ms 5000, quick",[1,1],5000,["GET /a","GET /b"])
+// `send_all` on a server whose kept connection is HTTP/1.1 uses it: no second connection is dialed to sit beside it in the pool.
+scenario("send_all beside a kept connection",[1,1],0,["GET /a","ALL /b /c","ALL /d"])
+scenario("send_all first",[1,1],0,["ALL /a /b","GET /c"])
+// The caps: six servers, at most three kept connections in all, the oldest closed first.
+var ls:List[net.Listener]=[]
+var cs:List[Counts]=[]
+var peak=0
+var kept_after:List[Int]=[]
+task.scope(|t|{
+for _i in 0..6{
+let l=net.listen("127.0.0.1",0).unwrap()
+let n=counts()
+ls.push(l)
+cs.push(n)
+let _s=t.spawn(||serve(l,[],n))
+}
+var c=client()
+c.max_idle=3
+c.max_idle_per_host=1
+let order=[0,1,2,3,4,5,5,4,0]
+for i in order{
+let r=c.get("http://127.0.0.1:{ls[i].port()}/")
+if r.is_err(){
+print("get failed")
+}
+kept_after.push(c.kept())
+if c.kept()>peak{
+peak=c.kept()
+}
+}
+// With the cap lifted the pool holds one per server.
+c.max_idle=0
+for i in 0..6{
+let _r=c.get("http://127.0.0.1:{ls[i].port()}/")
+}
+print("caps: kept after each {kept_after} peak {peak}, then without the cap {c.kept()}")
+c.close()
+print("after close {c.kept()}")
+for l in ls{
+l.close()
+}
+})
+print("caps: connections per server {cs.map(|n|n.accepted.load())}")
+}

@@ -1,0 +1,81 @@
+// 9.347: a handler that traps under `Server.isolate()`: its client gets the fixed 500 with the request number, the connection and the next request go on,
+// a request in flight on another connection finishes, the trap is logged once and counted. (Real sockets on the loopback.)
+use std.http
+use std.task
+use std.net
+fn boom(i:Int)->Int{
+    let xs=[1,2,3]
+    xs[i]
+}
+fn show(label:Str, r:Res[http.Response,http.Err]){
+    match r{
+        ok(x)=>print("{label}: status {x.status} body {x.body.text().unwrap_or("?")}")
+        err(e)=>print("{label}: error {e}")
+    }
+}
+// One response on a kept connection, read up to its Content-Length.
+fn exchange(c:net.Conn, request:Str)->Str!net{
+    let _w=c.write(request)
+    var got:Str=""
+    loop{
+        match c.read(){
+            ok(piece)=>{
+                if piece=="" { return got }
+                got=got+piece
+            }
+            err(_)=>return got
+        }
+        match got.find("\r\n\r\n"){
+            some(i)=>{
+                let head=got[0..i]
+                var need=0
+                for line in head.split("\r\n"){
+                    if line.lower().starts_with("content-length:"){
+                        need=line[15..line.len()].trim().int_or(0)
+                    }
+                }
+                if got.byte_len()>=i+4+need { return got }
+            }
+            none=>{}
+        }
+    }
+    got
+}
+fn main()!net!async!stdio{
+    let srv=http.listen("127.0.0.1",0).unwrap().isolate()
+    let port=srv.port()
+    let base="http://127.0.0.1:{port}"
+    task.scope(|s|{
+        let _h=s.spawn(||{
+            let _e=srv.serve(|req|{
+                if req.path=="/boom" {
+                    http.reply(200,"v{boom(9)}")
+                } else if req.path=="/slow" {
+                    task.sleep(300)
+                    http.reply(200,"slow done")
+                } else {
+                    http.reply(200,"fine {req.path}")
+                }
+            })
+            print("serve returned")
+        })
+        let slow=s.spawn(||http.get(base+"/slow"))
+        task.sleep(50)
+        show("first /ok", http.get(base+"/ok"))
+        show("second /boom", http.get(base+"/boom"))
+        show("third /ok", http.get(base+"/ok"))
+        // The same connection after a trap.
+        let c=net.connect("127.0.0.1",port).unwrap()
+        let a=exchange(c,"GET /one HTTP/1.1\r\nHost: x\r\n\r\n")
+        let b=exchange(c,"GET /boom HTTP/1.1\r\nHost: x\r\n\r\n")
+        let d=exchange(c,"GET /two HTTP/1.1\r\nHost: x\r\n\r\n")
+        c.close()
+        print("kept 1: {a.starts_with("HTTP/1.1 200")} {a.contains("fine /one")}")
+        print("kept 2: {b.starts_with("HTTP/1.1 500")} {b.contains("internal server error (request")} {not b.contains("index")} {not b.contains("boom")}")
+        print("kept 3: {d.starts_with("HTTP/1.1 200")} {d.contains("fine /two")}")
+        show("slow in flight", slow.join())
+        print("traps {srv.traps()}")
+        srv.server().shutdown(100)
+    })
+    print("main after scope")
+}

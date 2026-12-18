@@ -1,0 +1,1534 @@
+// Commands that answer questions about code and repair it, as `bootstrap/rust/src/tools.rs` has them: `fix`, `ctx`,
+// `api`, `query`. Output is plain Siqod-shaped text: signatures with their documentation, never bodies, so a
+// reader gets exactly what it needs to use an item.
+use std.fs
+use pkg.ast
+use pkg.diag
+use pkg.editions
+use pkg.fmt
+use pkg.front
+use pkg.interp
+use pkg.lexer
+use pkg.lower
+use pkg.package
+use pkg.parser
+use pkg.rename
+use pkg.resolver
+use pkg.stdlink
+use pkg.types
+use pkg.typeck
+use pkg.srcread
+// ------------------------------------------------------------ fix
+/// The result of `fix`.
+pub struct Fixed{
+pub text:Str
+// Patches applied.
+pub applied:Int
+// Diagnostics left after the last round.
+pub remaining:List[diag.Diag]
+}
+const ROUNDS=8
+/// The diagnostics of the single file `text`, read in the edition `ed` (`""` for the current rules, a file outside a package).
+fn check_text(text:Str,stddir:Str,ed:Str)->List[diag.Diag]!fs{
+let parsed=parser.parse_text(text,0,text.byte_len(),[])
+let found=if ed==""{parsed.1}else{editions.promote(parsed.1,0,text.byte_len(),ed)}
+if diag.has_syntax_errors(found){
+return front.refine(text,found,stddir)
+}
+match lower.check_items(parsed.0.items,text,stddir,found){
+ok(c)=>diag.sorted(front.refine_returns(text,parsed.0.items,c.found,stddir))
+err(_)=>[]
+}
+}
+fn overlaps(a:diag.Fix,b:diag.Fix)->Bool{
+(a.lo<b.hi and b.lo<a.hi)or a.lo==b.lo
+}
+fn first_lo(d:diag.Diag)->Int{
+var lo=d.fixes[0].lo
+for f in d.fixes{
+if f.lo<lo{
+lo=f.lo
+}
+}
+lo
+}
+// Inserted code (new match arms, method stubs) gets the canonical layout.
+fn tidy(text:Str,applied:Int)->Str{
+if applied==0{
+return text
+}
+match fmt.format(text){
+some(t)=>t
+none=>text
+}
+}
+/// The patch `_x` for an unused `x` (W0001) is a new name: where the file already has it (an outer `_x` that a closure reads) it would shadow it and change what the program computes (9.644).
+/// The renames of the naming rules (E0210, W0009) are judged where they are made (`rename.refine`, 9.706), so that `siq check --json` says what `siq fix` does.
+fn rename_with_uses(text:Str,d:diag.Diag)->diag.Diag{
+if d.fixes.len()==1 and d.code=="W0001"and not d.guess{
+var out=d
+let new_name=match d.fixes[0].text.split(": ").last(){
+some(t)=>t
+none=>d.fixes[0].text
+}
+var taken:List[(Int,Int)]=[]
+rename.ident_spans(text,0,text.byte_len(),new_name,mut taken)
+if not taken.is_empty(){
+out.guess=true
+out.notes.push("`{new_name}` is already a name in this file: the patch could shadow it")
+}
+return out
+}
+d
+}
+fn splice(text:Str,e:diag.Fix)->Str{
+"{text.byte_slice(0, e.lo)}{e.text}{text.byte_slice(e.hi, text.byte_len())}"
+}
+/// The phase of a diagnostic: the hundreds digit of its code (`E0450` is 4); a warning's patch must introduce no error of any phase.
+fn phase(d:diag.Diag)->Int{
+// a rename can bring out an error of any phase (a name that now is a type where a value stood, 9.706)
+if d.warning or d.code.byte_len()<3 or d.code=="E0210"{
+return 9
+}
+d.code.byte_at(2)-48
+}
+/// How many errors of the code `code` the diagnostics hold.
+fn errors_of(diags:List[diag.Diag],code:Str)->Int{
+var n=0
+for d in diags{
+if not d.warning and d.code==code{
+n+=1
+}
+}
+n
+}
+/// Whether `after` holds more errors than `before` of some code up to the phase `upto` other than the codes in `kin`: a patch may
+/// bring out more errors of the kind it repairs (an effect declared in one function is now missing in its callers), and the errors
+/// of a later phase that the earlier one hid, but no other error of its own phase or an earlier one.
+fn worse(before:List[diag.Diag],after:List[diag.Diag],upto:Int,kin:List[Str])->Bool{
+for d in after{
+if d.warning or d.code.byte_len()<3 or d.code.byte_at(2)-48>upto or kin.contains(d.code){
+continue
+}
+if errors_of(after,d.code)>errors_of(before,d.code){
+return true
+}
+}
+false
+}
+/// The codes of the errors a patch for `code` may bring out more of without being worse: its own (see `worse`), and for the `mut` that
+/// a parameter that the body changes gets (E0408), the call sites that must now say `mut` too (E0405, patched in the next round).
+fn kin_of(code:Str)->List[Str]{
+if code=="E0408"{
+return ["E0408","E0405"]
+}
+[code]
+}
+/// The patches among `chosen` that do not make the program worse, each tried alone (when there are very many, all of them together first).
+/// A guess (`--all`) is a likely patch, not a safe one, and is not held to this.
+fn verify_patches(current:Str,before:List[diag.Diag],chosen:List[diag.Diag],stddir:Str,ed:Str)->List[diag.Diag]!fs{
+if chosen.is_empty(){
+return chosen
+}
+var upto=0
+var kin:List[Str]=[]
+var all:List[diag.Fix]=[]
+for d in chosen{
+if phase(d)>upto{
+upto=phase(d)
+}
+for k in kin_of(d.code){
+kin.push(k)
+}
+for f in d.fixes{
+all.push(f)
+}
+}
+// (many patches at once, as a rename of a name used everywhere makes: tried together first, for time)
+if chosen.len()>24 and not worse(before,check_text(apply_all(current,all),stddir,ed),upto,kin){
+return chosen
+}
+var kept:List[diag.Diag]=[]
+for d in chosen{
+if not d.safe_fix()or not worse(before,check_text(apply_all(current,d.fixes),stddir,ed),phase(d),kin_of(d.code)){
+kept.push(d)
+}
+}
+kept
+}
+fn apply_all(text:Str,fixes:List[diag.Fix])->Str{
+var sorted:List[diag.Fix]=[]
+for e in fixes{
+var at=sorted.len()
+while at>0 and(sorted[at-1].lo<e.lo or(sorted[at-1].lo==e.lo and sorted[at-1].hi<e.hi)){
+at-=1
+}
+sorted.insert(at,e)
+}
+var out=text
+for e in sorted{
+out=splice(out,e)
+}
+out
+}
+/// Apply diagnostic patches until none applies: safe ones, or all with `all`. Each round re-checks the file, so
+/// patches never act on stale positions.
+pub fn fix(text:Str,all:Bool,stddir:Str)->Fixed!fs{
+fix_in(text,all,stddir,"",[])
+}
+/// `fix` as `siq migrate` needs it (6.7): the file read in the edition `ed`, and only the patches of the diagnostics named in `only`
+/// (none named: all), the text left as written apart from them (no reformatting).
+pub fn fix_in(text:Str,all:Bool,stddir:Str,ed:Str,only:List[Str])->Fixed!fs{
+var current=text
+var applied=0
+for _round in 0..ROUNDS{
+let diags=check_text(current,stddir,ed)
+var patches:List[diag.Diag]=[]
+for d in diags{
+let renamed=rename_with_uses(current,d)
+if not renamed.fixes.is_empty()and(all or renamed.safe_fix())and(only.is_empty()or only.contains(renamed.code)){
+patches.push(renamed)
+}
+}
+// A method that disagrees with its trait is repaired alone: the errors in its body may be this one's consequence.
+if patches.any(|d|d.code=="E0422"){
+patches=patches.filter(|d|d.code=="E0422")
+}
+// A declared return type that the body contradicts is repaired alone: the callers' conversions are consequences of it (6.2d7).
+if patches.any(|d|d.notes.any(|n|n.starts_with("the body returns "))){
+patches=patches.filter(|d|d.notes.any(|n|n.starts_with("the body returns ")))
+}
+// A stable sort by the first position each patch touches.
+var order:List[diag.Diag]=[]
+for d in patches{
+var at=order.len()
+while at>0 and first_lo(order[at-1])>first_lo(d){
+at-=1
+}
+order.insert(at,d)
+}
+// Non-overlapping patches only; the rest wait for the next round.
+var taken:List[diag.Fix]=[]
+var chosen:List[diag.Diag]=[]
+for d in order{
+var clash=false
+for f in d.fixes{
+for t in taken{
+if overlaps(t,f){
+clash=true
+}
+}
+}
+if clash{
+continue
+}
+for f in d.fixes{
+taken.push(f)
+}
+chosen.push(d)
+}
+// A patch never makes the program worse (7.33): it is kept only if the program with it has no more errors of its own
+// phase or an earlier one than before (a repair of a later phase may show errors that the earlier one hid).
+let verified=verify_patches(current,diags,chosen,stddir,ed)
+var edits:List[diag.Fix]=[]
+for d in verified{
+for f in d.fixes{
+edits.push(f)
+}
+applied+=1
+}
+if edits.is_empty(){
+return Fixed{text:if only.is_empty(){tidy(current,applied)}else{current},applied:applied,remaining:diags}
+}
+current=apply_all(current,edits)
+}
+let done=if only.is_empty(){tidy(current,applied)}else{current}
+Fixed{text:done,applied:applied,remaining:check_text(done,stddir,ed)}
+}
+// The index in `files` of the file the part named `name` is (paths as `siq` names them: with or without a leading `./`).
+fn file_of(files:List[(Str,Str)],name:Str)->Int{
+let want=if name.starts_with("./"){name.byte_slice(2,name.byte_len())}else{name}
+for k in 0..files.len(){
+let have=if files[k].0.starts_with("./"){files[k].0.byte_slice(2,files[k].0.byte_len())}else{files[k].0}
+if have==want or have.ends_with("/{want}"){
+return k
+}
+}
+-1
+}
+/// The patches of the diagnostics of a whole package (9.3): (index of the file, the fix in the file's own offsets, the diagnostic) of
+/// each diagnostic whose edits lie in one file of `files`; a diagnostic that only the package can raise (a module called as a function) has no single-file check.
+fn package_patches(diags:List[diag.Diag],source:diag.Source,files:List[(Str,Str)],all:Bool)->List[(Int,diag.Diag,List[diag.Fix])]{
+var out:List[(Int,diag.Diag,List[diag.Fix])]=[]
+for d in diags{
+if d.fixes.is_empty()or not(all or d.safe_fix()){
+continue
+}
+var at=-1
+var local:List[diag.Fix]=[]
+var single=true
+for f in d.fixes{
+let name=source.locate(f.lo).0
+let k=file_of(files,name)
+if k<0 or(at>=0 and k!=at){
+single=false
+break
+}
+at=k
+let base=source.file_pos(f.lo)
+local.push(diag.Fix{lo:base,hi:base+(f.hi-f.lo),text:f.text})
+}
+if single and at>=0{
+out.push((at,d,local))
+}
+}
+out
+}
+fn with_patches(files:List[(Str,Str)],picks:List[(Int,diag.Diag,List[diag.Fix])])->List[(Str,Str)]{
+var out:List[(Str,Str)]=[]
+for k in 0..files.len(){
+var edits:List[diag.Fix]=[]
+for p in picks{
+if p.0==k{
+for f in p.2{
+edits.push(f)
+}
+}
+}
+out.push((files[k].0,if edits.is_empty(){files[k].1}else{apply_all(files[k].1,edits)}))
+}
+out
+}
+/// The diagnostics of the package as the files `files` (path, text) make it; none when the package cannot be loaded.
+fn package_check(entry:Str,files:List[(Str,Str)],stddir:Str)->Opt[(List[diag.Diag],diag.Source)]!fs!net{
+match front.check_over(entry,stddir,true,files,""){
+ok(c)=>some(c)
+err(_)=>none
+}
+}
+/// `fix` for the files of a package seen together (9.3): the patches of the diagnostics that need the whole package (`use pkg.m` makes `m`
+/// the module, not a function of the file) are applied until none applies. As in a single file, a safe patch is kept only if the package
+/// has no more errors of its own phase or an earlier one afterwards. Returns the files as they are now, the patches applied and the errors the package
+/// has then (`-1`: it cannot be loaded).
+pub fn fix_package(entry:Str,files:List[(Str,Str)],all:Bool,stddir:Str)->(List[(Str,Str)],Int,Int)!fs!net!env!stdio{
+var current=files
+var applied=0
+for _round in 0..ROUNDS{
+let before=match package_check(entry,current,stddir){
+some(c)=>c
+none=>return (current,applied,-1)
+}
+var picks:List[(Int,diag.Diag,List[diag.Fix])]=[]
+for p in package_patches(before.0,before.1,current,all){
+var clash=false
+for q in picks{
+if q.0==p.0{
+for a in q.2{
+for b in p.2{
+if overlaps(a,b){
+clash=true
+}
+}
+}
+}
+}
+if not clash{
+picks.push(p)
+}
+}
+if picks.is_empty(){
+break
+}
+var upto=0
+var kin:List[Str]=[]
+for p in picks{
+if phase(p.1)>upto{
+upto=phase(p.1)
+}
+kin.push(p.1.code)
+}
+var kept=picks
+let together=with_patches(current,picks)
+let safe_all=picks.all(|p|p.1.safe_fix())
+let fine=match package_check(entry,together,stddir){
+some(c)=>not safe_all or not worse(before.0,c.0,upto,kin)
+none=>false
+}
+if not fine{
+kept=[]
+for p in picks{
+let alone=with_patches(current,[p])
+let good=match package_check(entry,alone,stddir){
+some(c)=>not p.1.safe_fix()or not worse(before.0,c.0,phase(p.1),[p.1.code])
+none=>false
+}
+if good{
+kept.push(p)
+}
+}
+}
+if kept.is_empty(){
+break
+}
+current=with_patches(current,kept)
+applied+=kept.len()
+}
+var left=-1
+match package_check(entry,current,stddir){
+some(c)=>{
+left=0
+for d in c.0{
+if not d.warning{
+left+=1
+}
+}
+}
+none=>{}
+}
+(current,applied,left)
+}
+// ------------------------------------------------------------ rendering
+/// A checked program with the standard library linked in.
+pub struct Project{
+pub ck:typeck.Ck
+pub items:List[ast.Item]
+// The text the spans index: the user's, then the library's.
+pub text:Str
+pub user_len:Int
+pub source:diag.Source
+}
+/// Check the program that starts at `path` (a file, possibly of a package). The failure holds the syntax errors
+/// or the message.
+pub fn load_project(path:Str,stddir:Str)->Res[Project,front.Failure]!fs!net!env!stdio{
+var items:List[ast.Item]=[]
+var user_text=""
+var prior:List[diag.Diag]=[]
+var source=diag.source(path,"")
+match package.root_of(path){
+some(root)=>{
+let p=match package.load(root,path){
+ok(x)=>x
+err(e)=>return err(front.failed(e))
+}
+source=diag.source_parts(p.text,p.parts)
+if diag.has_syntax_errors(p.diags){
+return err(front.Failure{message:"",diags:diag.sorted(p.diags),source:source})
+}
+items=p.items
+user_text=p.text
+prior=p.diags
+}
+none=>{
+let text=match srcread.text(path){
+ok(t)=>t
+err(_)=>return err(front.failed("cannot read `{path}`"))
+}
+source=diag.source(path,text)
+let parsed=parser.parse_text(text,0,text.byte_len(),[])
+if diag.has_syntax_errors(parsed.1){
+return err(front.Failure{message:"",diags:diag.sorted(parsed.1),source:source})
+}
+items=parsed.0.items
+user_text=text
+prior=parsed.1
+}
+}
+match lower.check_items(items,user_text,stddir,prior){
+ok(c)=>ok(Project{ck:c.ck,items:c.items,text:c.combined,user_len:user_text.byte_len(),source:source})
+err(m)=>err(front.failed(m))
+}
+}
+/// The project of a library module (`std.fs`): a program that imports it.
+pub fn load_module(name:Str,stddir:Str)->Res[Project,front.Failure]!fs{
+let text="use std.{name}\n"
+let parsed=parser.parse_text(text,0,text.byte_len(),[])
+match lower.check_items(parsed.0.items,text,stddir,parsed.1){
+ok(c)=>ok(Project{ck:c.ck,items:c.items,text:c.combined,user_len:text.byte_len(),source:diag.source("api.sq",text)})
+err(m)=>err(front.failed(m))
+}
+}
+fn trim_end(s:Str)->Str{
+var hi=s.byte_len()
+while hi>0 and(s.byte_at(hi-1)==32 or(s.byte_at(hi-1)>=9 and s.byte_at(hi-1)<=13)){
+hi-=1
+}
+s.byte_slice(0,hi)
+}
+fn trim_braces(s:Str)->Str{
+var hi=s.byte_len()
+while hi>0 and s.byte_at(hi-1)==123{
+hi-=1
+}
+s.byte_slice(0,hi)
+}
+// The lines of a text, as `str::lines` has them.
+fn lines_of(t:Str)->List[Str]{
+var parts=t.split("\n")
+if parts.len()>0 and parts[parts.len()-1].is_empty(){
+parts.pop()
+}
+parts.map(|l|if l.ends_with("\r"){l.byte_slice(0,l.byte_len()-1)}else{l})
+}
+/// `/// doc` lines, indented.
+fn doc_text(d:Opt[Str],indent:Str)->Str{
+match d{
+some(t)=>{
+var parts:List[Str]=[]
+for l in lines_of(t){
+parts.push("{indent}///{if l.is_empty(){""}else{" "}}{l}\n")
+}
+Str.join_all(parts)
+}
+none=>""
+}
+}
+fn item_lo(item:ast.Item)->Int{
+var lo=item.span.lo
+for a in item.attrs{
+if a.span.lo<lo{
+lo=a.span.lo
+}
+}
+lo
+}
+/// The item's source without its body: attributes (except `@intrinsic`), signature, contracts. Library structs
+/// hide their private fields.
+fn header(p:Project,item:ast.Item)->Str{
+let src=p.text
+var end=item.span.hi
+match item.kind{
+Fn(f)=>{
+match f.body{
+some(b)=>end=b.span.lo
+none=>{}
+}
+}
+_=>{}
+}
+let lo=item_lo(item)
+// Lines holding private fields of a library struct.
+var hidden:List[Int]=[]
+match item.kind{
+Struct(st)=>{
+if item.origin.is_some(){
+for f in st.fields{
+if f.vis==ast.Vis.Private{
+hidden.push(f.name.span.lo)
+}
+}
+}
+}
+_=>{}
+}
+var lines:List[Str]=[]
+var at=lo
+for line in trim_end(src.byte_slice(lo,end)).split("\n"){
+let next=at+line.byte_len()+1
+var private=false
+for h in hidden{
+if h>=at and h<next{
+private=true
+}
+}
+if not private and line.trim()!="@intrinsic"{
+lines.push(trim_end(line))
+}
+at=next
+}
+// A struct whose fields are all hidden shows as `pub struct Name[T]`.
+if not hidden.is_empty()and lines.len()>=2 and lines[lines.len()-1].trim()=="\}"and trim_end(lines[lines.len()-2]).ends_with("\{"){
+lines.pop()
+let head=lines.pop().unwrap_or("")
+lines.push(trim_end(trim_braces(trim_end(head))))
+}
+lines.join("\n")
+}
+fn render(p:Project,item:ast.Item,indent:Str)->Str{
+var out=doc_text(item.doc,indent)
+for line in header(p,item).split("\n"){
+let body=if line.starts_with(indent){line.byte_slice(indent.byte_len(),line.byte_len())}else{line}
+out="{out}{indent}{body}\n"
+}
+out
+}
+fn type_head(t:ast.Type)->Opt[Str]{
+match t.kind{
+Path{path,..}=>{
+if path.is_empty(){
+none
+}else{
+some(path[path.len()-1].name)
+}
+}
+_=>none
+}
+}
+// The whole path of a type, `regex.Regex`: what a library item is named.
+fn type_full(t:ast.Type)->Opt[Str]{
+match t.kind{
+Path{path,..}=>{
+if path.is_empty(){
+none
+}else{
+some(path.map(|i|i.name).join("."))
+}
+}
+_=>none
+}
+}
+fn item_name(item:ast.Item)->Opt[Str]{
+match item.kind{
+Fn(f)=>some(f.name.name)
+Struct(s)=>some(s.name.name)
+Enum(e)=>some(e.name.name)
+Trait(t)=>some(t.name.name)
+Const(c)=>some(c.name.name)
+TypeAlias(t)=>some(t.name.name)
+_=>none
+}
+}
+/// Where an item's text starts, including documentation and attributes.
+fn item_start(p:Project,item:ast.Item)->Int{
+var lo=item_lo(item)
+if item.doc.is_some(){
+// Doc comments sit on the lines before; back up over them.
+let src=p.text
+loop{
+var line_start=lo
+while line_start>0 and src.byte_at(line_start-1)!=10{
+line_start-=1
+}
+if line_start==0{
+break
+}
+var prev_start=line_start-1
+while prev_start>0 and src.byte_at(prev_start-1)!=10{
+prev_start-=1
+}
+if src.byte_slice(prev_start,line_start).trim().starts_with("///"){
+lo=prev_start
+}else{
+break
+}
+}
+}
+lo
+}
+/// Methods of the impls whose target is named `ty`, grouped per impl.
+fn impls_of(p:Project,ty:Str,only_pub:Bool,method:Opt[Str])->Str{
+var out=""
+for item in p.items{
+match item.kind{
+Impl(im)=>{
+if type_head(im.target)!=some(ty)and type_full(im.target)!=some(ty){
+continue
+}
+out="{out}{impl_text(p,item,im,only_pub,method)}"
+}
+_=>{}
+}
+}
+out
+}
+/// One impl: its head and the signatures of its methods (a trait impl is summarized), or nothing.
+fn impl_text(p:Project,item:ast.Item,im:ast.ImplDecl,only_pub:Bool,method:Opt[Str])->Str{
+let open=if im.items.is_empty(){item.span.hi}else{item_start(p,im.items[0])}
+// (the library's sources are written compactly: `impl From[Int]for Rat` reads `impl From[Int] for Rat`)
+let head=trim_end(trim_braces(trim_end(p.text.byte_slice(item.span.lo,open).trim()))).replace("]for ","] for ")
+var methods:List[ast.Item]=[]
+for m in im.items{
+match m.kind{
+Fn(f)=>{
+let named=match method{
+some(n)=>f.name.name==n
+none=>true
+}
+if named and(not only_pub or m.vis!=ast.Vis.Private or im.trait_.is_some()){
+methods.push(m)
+}
+}
+_=>{}
+}
+}
+if methods.is_empty()and(method.is_some()or im.trait_.is_none()){
+return ""
+}
+if im.trait_.is_some()and method.is_none(){
+// Trait impls are summarized; the trait documents the methods.
+return "{head} \{ ... \}\n"
+}
+var out="{head} \{\n"
+for m in methods{
+out="{out}{render(p,m,"    ")}"
+}
+"{out}\}\n"
+}
+fn find(p:Project,name:Str)->Opt[Int]{
+for i in 0..p.items.len(){
+if item_name(p.items[i])==some(name){
+return some(i)
+}
+}
+none
+}
+fn names(p:Project)->List[Str]{
+var out:List[Str]=[]
+for item in p.items{
+match item_name(item){
+some(n)=>out.push(n)
+none=>{}
+}
+}
+for item in p.items{
+match item.kind{
+Impl(im)=>{
+match type_head(im.target){
+some(t)=>{
+for m in im.items{
+match m.kind{
+Fn(f)=>out.push("{t}.{f.name.name}")
+_=>{}
+}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+out
+}
+// Names of the types a signature mentions.
+fn walk_type(t:ast.Type,mut out:List[Str]){
+match t.kind{
+Path{path,args}=>{
+out.push(path.map(|i|i.name).join("."))
+for a in args{
+match a{
+TypeArgType(x)=>walk_type(x,mut out)
+TypeArgConst(_)=>{}
+}
+}
+}
+Tuple(ts)=>{
+for x in ts{
+walk_type(x,mut out)
+}
+}
+Fn{params,ret,..}=>{
+for x in params{
+walk_type(x,mut out)
+}
+walk_type(ret,mut out)
+}
+Dyn(x)=>walk_type(x,mut out)
+MutParam(x)=>walk_type(x,mut out)
+OwnParam(x)=>walk_type(x,mut out)
+_=>{}
+}
+}
+fn sig_types(f:ast.FnDecl)->List[Str]{
+var out:List[Str]=[]
+for prm in f.params{
+match prm.ty{
+some(t)=>walk_type(t,mut out)
+none=>{}
+}
+}
+match f.ret{
+some(t)=>walk_type(t,mut out)
+none=>{}
+}
+out
+}
+// ------------------------------------------------------------ ctx
+/// The context needed to use `symbol`: its signature and documentation, the definitions of the types it
+/// mentions, and for a type, its methods.
+pub fn ctx(p:Project,symbol:Str)->Res[Str,Str]{
+// `Type.method` or `module.item`.
+if find(p,symbol).is_none(){
+let cut=symbol.split(".")
+if cut.len()>1{
+let method=cut[cut.len()-1]
+let ty=symbol.byte_slice(0,symbol.byte_len()-method.byte_len()-1)
+let found=impls_of(p,ty,false,some(method))
+if not found.is_empty(){
+return ok(found)
+}
+}
+}
+let at=match find(p,symbol){
+some(i)=>i
+none=>{
+let impls=impls_of(p,symbol,true,none)
+if not impls.is_empty(){
+return ok(impls)
+}
+let hint=match resolver.suggest(symbol,names(p)){
+some(s)=>"; did you mean `{s}`?"
+none=>""
+}
+return err("no item named `{symbol}`{hint}")
+}
+}
+let item=p.items[at]
+var out=render(p,item,"")
+match item.kind{
+Fn(f)=>{
+var tys:List[Str]=[]
+for t in sig_types(f){
+if tys.is_empty()or tys[tys.len()-1]!=t{
+tys.push(t)
+}
+}
+for t in tys{
+match find(p,t){
+some(di)=>{
+let def=p.items[di]
+var shown=false
+match def.kind{
+Struct(_)=>shown=true
+Enum(_)=>shown=true
+TypeAlias(_)=>shown=true
+_=>{}
+}
+if shown and di!=at{
+out="{out}\n{render(p,def,"")}"
+}
+}
+none=>{}
+}
+}
+}
+Struct(_)=>out=with_impls(p,symbol,out)
+Enum(_)=>out=with_impls(p,symbol,out)
+Trait(_)=>out=with_impls(p,symbol,out)
+_=>{}
+}
+ok(out)
+}
+fn with_impls(p:Project,symbol:Str,out:Str)->Str{
+let impls=impls_of(p,symbol,true,none)
+if impls.is_empty(){
+out
+}else{
+"{out}\n{impls}"
+}
+}
+// ------------------------------------------------------------ api
+/// The public API of the user file, or of a library module (`std.fs`).
+pub fn api(p:Project,module:Opt[Str])->Str{
+var out=""
+var heads:List[Str]=[]
+for item in p.items{
+let wanted=match module{
+none=>item.origin.is_none()
+some(m)=>item.origin==some(m)
+}
+if not wanted or item.vis==ast.Vis.Private{
+continue
+}
+var skip=false
+match item.kind{
+Use(_)=>skip=true
+Test(_)=>skip=true
+Impl(_)=>skip=true
+Extern(_)=>skip=true
+_=>{}
+}
+if skip{
+continue
+}
+if not out.is_empty(){
+out="{out}\n"
+}
+out="{out}{render(p,item,"")}"
+match item.kind{
+Struct(_)=>heads.push(item_name(item).unwrap_or(""))
+Enum(_)=>heads.push(item_name(item).unwrap_or(""))
+_=>{}
+}
+}
+// Methods: of this module's types, and for `core`, of the built-in types.
+if module==some("core"){
+for item in p.items{
+match item.kind{
+Impl(im)=>{
+if item.origin==some("core"){
+match type_head(im.target){
+some(t)=>{
+if not heads.contains(t){
+heads.push(t)
+}
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+}
+for t in heads{
+let impls=impls_of(p,t,true,none)
+if not impls.is_empty(){
+out="{out}\n{impls}"
+}
+}
+// A module that adds methods to a type it does not define (`impl[T:Send] List[T]`).
+if module.is_some()and module!=some("core"){
+for item in p.items{
+match item.kind{
+Impl(im)=>{
+if item.origin==module and im.trait_.is_none()and not heads.contains(type_full(im.target).unwrap_or("")){
+let text=impl_text(p,item,im,true,none)
+if not text.is_empty(){
+out="{out}\n{text}"
+}
+}
+}
+_=>{}
+}
+}
+}
+out
+}
+// ------------------------------------------------------------ query
+/// Byte offset of 1-based `line` and `col` (in characters), or `none`.
+pub fn offset(text:Str,line:Int,col:Int)->Opt[Int]{
+if line<1 or col<1{
+return none
+}
+var start=0
+var seen=1
+while seen<line{
+var k=start
+while k<text.byte_len()and text.byte_at(k)!=10{
+k+=1
+}
+if k>=text.byte_len(){
+return none
+}
+start=k+1
+seen+=1
+}
+var end=start
+while end<text.byte_len()and text.byte_at(end)!=10{
+end+=1
+}
+let row=text.byte_slice(start,end)
+var at=0
+var chars=0
+while at<row.byte_len()and chars<col-1{
+let b=row.byte_at(at)
+at+=if b<128{1}else if b<224{2}else if b<240{3}else{4}
+chars+=1
+}
+some(start+at)
+}
+/// Type of the innermost expression or binding at `pos`, and where it is written.
+pub fn type_at(p:Project,pos:Int)->Opt[(Str,Int,Int)]{
+var best_lo=0
+var best_hi=0
+var best_ty=types.Ty.TError
+var found=false
+var keys=p.ck.expr_types.keys().sorted()
+for k in keys{
+let lo=k/4294967296
+let hi=k%4294967296
+let top=if hi>lo+1{hi}else{lo+1}
+if lo<=pos and pos<top and hi<=p.user_len and(not found or hi-lo<best_hi-best_lo){
+found=true
+best_lo=lo
+best_hi=hi
+best_ty=p.ck.expr_types.get(k).unwrap_or(types.Ty.TError)
+}
+}
+for i in 0..p.ck.rlocals.len(){
+if i<p.ck.local_types.len(){
+let lo=p.ck.rlocals[i].lo
+let hi=lo+p.ck.rlocals[i].name.byte_len()
+let top=if hi>lo+1{hi}else{lo+1}
+if lo<=pos and pos<top and hi<=p.user_len and(not found or hi-lo<best_hi-best_lo){
+found=true
+best_lo=lo
+best_hi=hi
+best_ty=p.ck.local_types[i]
+}
+}
+}
+if found{
+some((p.ck.cx.show(best_ty),best_lo,best_hi))
+}else{
+none
+}
+}
+/// Uses of a function or method: `name` or `Type.method`, as byte ranges.
+pub fn callers(p:Project,name:Str)->List[(Int,Int)]{
+var out:List[(Int,Int)]=[]
+var ty:Opt[Str]=none
+var method=name
+if find(p,name).is_none(){
+let cut=name.split(".")
+if cut.len()>1{
+method=cut[cut.len()-1]
+ty=some(name.byte_slice(0,name.byte_len()-method.byte_len()-1))
+}
+}
+if ty.is_none(){
+match find(p,name){
+some(i)=>{
+let len=name.split(".")
+let last=len[len.len()-1].byte_len()
+for at in p.ck.uses.keys().sorted(){
+match p.ck.uses.get(at){
+some(Item(j))=>{
+if j==i and at<p.user_len{
+out.push((at,at+last))
+}
+}
+_=>{}
+}
+}
+}
+none=>{}
+}
+}
+for k in p.ck.method_targets.keys().sorted(){
+let lo=k/4294967296
+let hi=k%4294967296
+match p.ck.method_targets.get(k){
+some(target)=>{
+if target.name==method and lo<p.user_len{
+var owner:Opt[Str]=none
+match target.origin{
+OImpl(i)=>{
+match p.items[p.ck.cx.impls[i].item].kind{
+Impl(im)=>owner=type_head(im.target)
+_=>{}
+}
+}
+OTrait(t)=>owner=some(t)
+}
+if ty.is_none()or owner==ty{
+// The span covers `recv.method`; point at the method name.
+out.push((hi-method.byte_len(),hi))
+}
+}
+}
+none=>{}
+}
+}
+var sorted:List[(Int,Int)]=[]
+for r in out{
+var at=sorted.len()
+while at>0 and(sorted[at-1].0>r.0 or(sorted[at-1].0==r.0 and sorted[at-1].1>r.1)){
+at-=1
+}
+sorted.insert(at,r)
+}
+var unique:List[(Int,Int)]=[]
+for r in sorted{
+if unique.is_empty()or unique[unique.len()-1]!=r{
+unique.push(r)
+}
+}
+unique
+}
+/// Check the single file `text` named `name`, without its package.
+pub fn load_plain(name:Str,text:Str,stddir:Str)->Res[Project,front.Failure]!fs{
+let parsed=parser.parse_text(text,0,text.byte_len(),[])
+let source=diag.source(name,text)
+if diag.has_syntax_errors(parsed.1){
+return err(front.Failure{message:"",diags:diag.sorted(parsed.1),source:source})
+}
+match lower.check_items(parsed.0.items,text,stddir,parsed.1){
+ok(c)=>ok(Project{ck:c.ck,items:c.items,text:c.combined,user_len:text.byte_len(),source:source})
+err(m)=>err(front.failed(m))
+}
+}
+// ------------------------------------------------------------ editor queries
+fn name_span(item:ast.Item)->Opt[ast.Span]{
+match item.kind{
+Fn(f)=>some(f.name.span)
+Struct(s)=>some(s.name.span)
+Enum(e)=>some(e.name.span)
+Trait(t)=>some(t.name.span)
+Const(c)=>some(c.name.span)
+TypeAlias(t)=>some(t.name.span)
+_=>none
+}
+}
+/// An entry of a document's outline.
+pub struct Symbol{
+pub name:Str
+// LSP `SymbolKind`.
+pub kind:Int
+pub range:ast.Span
+pub selection:ast.Span
+pub children:List[Symbol]
+}
+/// A name offered by completion.
+pub struct Completion{
+pub label:Str
+// LSP `CompletionItemKind`.
+pub kind:Int
+pub detail:Str
+}
+// The first Unicode scalar value that ends at byte `end`, and where it starts.
+pub fn char_before(text:Str,end:Int)->(Int,Int){
+var start=end-1
+while start>0 and(text.byte_at(start)&192)==128{
+start-=1
+}
+(start,text.byte_slice(start,end).chars()[0].code())
+}
+pub fn is_word_code(c:Int)->Bool{
+(c>=48 and c<=57)or(c>=65 and c<=90)or(c>=97 and c<=122)or c==95 or(c>=128 and interp.is_alphabetic(c))
+}
+/// The identifier containing byte `at`, or ending there.
+pub fn word_at(text:Str,at:Int)->Opt[(Int,Int)]{
+let end=if at<text.byte_len(){at}else{text.byte_len()}
+var lo=end
+while lo>0{
+let c=char_before(text,lo)
+if is_word_code(c.1){
+lo=c.0
+}else{
+break
+}
+}
+var hi=end
+while hi<text.byte_len(){
+let b=text.byte_at(hi)
+let n=if b<128{1}else if b<224{2}else if b<240{3}else{4}
+let c=text.byte_slice(hi,if hi+n>text.byte_len(){text.byte_len()}else{hi+n}).chars()[0].code()
+if is_word_code(c){
+hi+=n
+}else{
+break
+}
+}
+if hi>lo{some((lo,hi))}else{none}
+}
+fn user_item(p:Project,item:ast.Item)->Bool{
+item.origin.is_none()and item.span.lo<p.user_len
+}
+/// The method named `name` called at a call ending at `end`.
+fn method_definition(p:Project,name:Str,end:Int)->Opt[ast.Span]{
+var found:Opt[MTargetInfo]=none
+for k in p.ck.method_targets.keys().sorted(){
+if found.is_none()and k%4294967296==end{
+match p.ck.method_targets.get(k){
+some(t)=>{
+if t.name==name{
+found=some(MTargetInfo{origin:t.origin})
+}
+}
+none=>{}
+}
+}
+}
+match found{
+none=>none
+some(t)=>{
+match t.origin{
+OImpl(i)=>{
+match p.items[p.ck.cx.impls[i].item].kind{
+Impl(im)=>fn_named(im.items,name)
+_=>none
+}
+}
+OTrait(tr)=>{
+for item in p.items{
+match item.kind{
+Trait(td)=>{
+if td.name.name==tr{
+return fn_named(td.items,name)
+}
+}
+_=>{}
+}
+}
+none
+}
+}
+}
+}
+}
+struct MTargetInfo{
+origin:typeck.MethodOrigin
+}
+fn fn_named(items:List[ast.Item],name:Str)->Opt[ast.Span]{
+for m in items{
+match m.kind{
+Fn(f)=>{
+if f.name.name==name{
+return some(f.name.span)
+}
+}
+_=>{}
+}
+}
+none
+}
+/// Where the name at byte `at` of the user file is defined, if in the file.
+pub fn definition(p:Project,text:Str,at:Int)->Opt[ast.Span]{
+let w=match word_at(text,at){
+some(x)=>x
+none=>return none
+}
+let word=text.byte_slice(w.0,w.1)
+var span:Opt[ast.Span]=none
+match p.ck.uses.get(w.0){
+some(Item(i))=>{
+let item=p.items[i]
+match item.kind{
+Extern(e)=>{
+match fn_named(e.items,word){
+some(s)=>span=some(s)
+none=>span=some(item.span)
+}
+}
+_=>{
+match name_span(item){
+some(s)=>span=some(s)
+none=>span=some(item.span)
+}
+}
+}
+}
+some(Local(l))=>span=some(ast.span(p.ck.rlocals[l].lo,p.ck.rlocals[l].lo+p.ck.rlocals[l].name.byte_len()))
+some(Import(i))=>span=some(p.items[i].span)
+_=>span=method_definition(p,word,w.1)
+}
+match span{
+some(s)=>{
+if s.hi<=p.user_len{some(s)}else{none}
+}
+none=>none
+}
+}
+fn methods_symbols(items:List[ast.Item])->List[Symbol]{
+var out:List[Symbol]=[]
+for m in items{
+match m.kind{
+Fn(f)=>out.push(Symbol{name:f.name.name,kind:6,range:m.span,selection:f.name.span,children:[]})
+_=>{}
+}
+}
+out
+}
+fn leaf(name:Str,kind:Int,range:ast.Span,selection:ast.Span)->Symbol{
+Symbol{name:name,kind:kind,range:range,selection:selection,children:[]}
+}
+/// The outline of the user file: items, with fields, variants and methods inside.
+pub fn symbols(p:Project)->List[Symbol]{
+var out:List[Symbol]=[]
+for item in p.items{
+if not user_item(p,item){
+continue
+}
+match item.kind{
+Fn(f)=>out.push(leaf(f.name.name,12,item.span,f.name.span))
+Const(c)=>out.push(leaf(c.name.name,14,item.span,c.name.span))
+TypeAlias(t)=>out.push(leaf(t.name.name,5,item.span,t.name.span))
+Struct(s)=>{
+var sym=leaf(s.name.name,23,item.span,s.name.span)
+for f in s.fields{
+sym.children.push(leaf(f.name.name,8,ast.span(f.name.span.lo,f.ty.span.hi),f.name.span))
+}
+out.push(sym)
+}
+Enum(e)=>{
+var sym=leaf(e.name.name,10,item.span,e.name.span)
+for v in e.variants{
+sym.children.push(leaf(v.name.name,22,v.name.span,v.name.span))
+}
+out.push(sym)
+}
+Trait(t)=>{
+var sym=leaf(t.name.name,11,item.span,t.name.span)
+sym.children=methods_symbols(t.items)
+out.push(sym)
+}
+Impl(im)=>{
+let target=type_head(im.target).unwrap_or("?")
+var name="impl {target}"
+match im.trait_{
+some(tt)=>{
+match type_head(tt){
+some(tr)=>name="impl {tr} for {target}"
+none=>{}
+}
+}
+none=>{}
+}
+var sym=leaf(name,5,item.span,im.target.span)
+sym.children=methods_symbols(im.items)
+out.push(sym)
+}
+Test(t)=>out.push(leaf("{if t.is_prop { "prop" } else if t.is_bench { "bench" } else if t.is_fuzz { "fuzz" } else { "test" }} \"{t.name}\"",12,item.span,item.span))
+Extern(e)=>{
+var sym=leaf("extern",3,item.span,item.span)
+sym.children=methods_symbols(e.items)
+out.push(sym)
+}
+Use(_)=>{}
+}
+}
+out
+}
+/// The first line of an item's header: `pub fn name(params) -> Ret !effects`.
+fn signature(p:Project,item:ast.Item)->Str{
+var end=item.span.hi
+match item.kind{
+Fn(f)=>{
+match f.body{
+some(b)=>end=b.span.lo
+none=>{}
+}
+}
+Struct(s)=>end=s.name.span.hi
+Enum(e)=>end=e.name.span.hi
+_=>{}
+}
+let to=if end>item.span.lo{end}else{item.span.lo}
+let first=p.text.byte_slice(item.span.lo,to).split("\n")[0].trim()
+trim_braces(first).trim()
+}
+/// Methods and associated functions of the type named `head`, with their signatures.
+pub fn methods_of(p:Project,head:Str)->List[Completion]{
+var out:List[Completion]=[]
+for item in p.items{
+match item.kind{
+Impl(im)=>{
+if type_head(im.target)!=some(head){
+continue
+}
+for m in im.items{
+match m.kind{
+Fn(f)=>{
+if m.vis==ast.Vis.Private and im.trait_.is_none()and item.origin.is_some(){
+continue
+}
+var seen=false
+for c in out{
+if c.label==f.name.name{
+seen=true
+}
+}
+if seen{
+continue
+}
+let is_method=not f.params.is_empty()and f.params[0].name.name=="self"
+out.push(Completion{label:f.name.name,kind:if is_method{2}else{3},detail:signature(p,m)})
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+out
+}
+/// Fields of the struct named `name`.
+pub fn fields_of(p:Project,name:Str)->List[Completion]{
+var out:List[Completion]=[]
+match p.ck.cx.adt_by_name.get(name){
+some(id)=>{
+match p.ck.cx.adts[id].kind{
+StructKind(fields)=>{
+for f in fields{
+out.push(Completion{label:f.name,kind:5,detail:p.ck.cx.show(f.ty)})
+}
+}
+EnumKind(_)=>{}
+}
+}
+none=>{}
+}
+out
+}
+/// Variants and associated functions of the user or library type `name`.
+pub fn type_members(p:Project,name:Str)->List[Completion]{
+var out:List[Completion]=[]
+for c in methods_of(p,name){
+if c.kind==3{
+out.push(c)
+}
+}
+match p.ck.cx.adt_by_name.get(name){
+some(id)=>{
+match p.ck.cx.adts[id].kind{
+EnumKind(vs)=>{
+for v in vs{
+out.push(Completion{label:v.name,kind:20,detail:""})
+}
+}
+StructKind(_)=>{}
+}
+}
+none=>{}
+}
+out
+}
+/// Public members of a library module: `fs.read_text`, `math.PI`.
+pub fn module_members(p:Project,module:Str)->List[Completion]{
+let prefix="{module}."
+var out:List[Completion]=[]
+for item in p.items{
+if item.origin!=some(module)or item.vis==ast.Vis.Private{
+continue
+}
+var named:Opt[Str]=none
+var kind=0
+match item.kind{
+Fn(f)=>{
+named=some(f.name.name)
+kind=3
+}
+Const(c)=>{
+named=some(c.name.name)
+kind=21
+}
+Struct(s)=>{
+named=some(s.name.name)
+kind=7
+}
+Enum(e)=>{
+named=some(e.name.name)
+kind=13
+}
+_=>{}
+}
+match named{
+some(n)=>{
+if n.starts_with(prefix){
+out.push(Completion{label:n.byte_slice(prefix.byte_len(),n.byte_len()),kind:kind,detail:signature(p,item)})
+}
+}
+none=>{}
+}
+}
+out
+}
+/// Names usable at byte `at`: the file's items, imports, prelude names, and the locals of the function around `at`.
+pub fn names_in_scope(p:Project,at:Int)->List[Completion]{
+var out:List[Completion]=[]
+for item in p.items{
+match item.kind{
+Use(u)=>{
+if user_item(p,item)and not u.path.is_empty(){
+let alias=match u.alias{
+some(a)=>a.name
+none=>u.path[u.path.len()-1].name
+}
+out.push(Completion{label:alias,kind:9,detail:u.path.map(|x|x.name).join(".")})
+}
+}
+_=>{}
+}
+if not user_item(p,item){
+continue
+}
+var named:Opt[Str]=none
+var kind=0
+match item.kind{
+Fn(f)=>{
+named=some(f.name.name)
+kind=3
+}
+Struct(s)=>{
+named=some(s.name.name)
+kind=7
+}
+Enum(e)=>{
+named=some(e.name.name)
+kind=13
+}
+Trait(t)=>{
+named=some(t.name.name)
+kind=8
+}
+Const(c)=>{
+named=some(c.name.name)
+kind=21
+}
+TypeAlias(t)=>{
+named=some(t.name.name)
+kind=7
+}
+_=>{}
+}
+match named{
+some(n)=>out.push(Completion{label:n,kind:kind,detail:signature(p,item)})
+none=>{}
+}
+}
+for n in["some","none","ok","err","panic","todo"]{
+out.push(Completion{label:n,kind:3,detail:"prelude"})
+}
+// Locals of the function containing `at`.
+var around:Opt[ast.Item]=none
+for item in p.items{
+if around.is_none()and user_item(p,item)and item.span.lo<=at and at<=item.span.hi{
+around=some(item)
+}
+}
+match around{
+some(item)=>{
+for i in 0..p.ck.rlocals.len(){
+let l=p.ck.rlocals[i]
+let hi=l.lo+l.name.byte_len()
+if l.lo>=item.span.lo and hi<=at and not l.name.starts_with("_"){
+let detail=if i<p.ck.local_types.len(){p.ck.cx.show(p.ck.local_types[i])}else{""}
+out.push(Completion{label:l.name,kind:6,detail:detail})
+}
+}
+}
+none=>{}
+}
+out
+}
+/// The module a `use` names: a library module (`use std.fs`) or a module of the package.
+fn use_module(p:Project,u:ast.UseDecl)->Opt[Str]{
+if u.path.len()==2 and u.path[0].name=="std"{
+if stdlink.modules_known().contains(u.path[1].name){
+return some(u.path[1].name)
+}
+return none
+}
+let id=u.path.map(|x|x.name).join(".")
+for item in p.items{
+if item.origin==some(id){
+return some(id)
+}
+}
+none
+}
+/// Whether `name` is a module imported by the user file (possibly under an alias): the module's name.
+pub fn is_module(p:Project,name:Str)->Opt[Str]{
+for item in p.items{
+match item.kind{
+Use(u)=>{
+if not u.path.is_empty(){
+let alias=match u.alias{
+some(a)=>a.name
+none=>u.path[u.path.len()-1].name
+}
+if alias==name{
+match use_module(p,u){
+some(m)=>return some(m)
+none=>{}
+}
+}
+}
+}
+_=>{}
+}
+}
+none
+}

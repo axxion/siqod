@@ -1,0 +1,192 @@
+// 5.12f: std.netplay over Steam's networking messages, with a fake Steam in memory: the same output on the interpreter, natively and in wasm. No Steam, no SDK.
+type Cl=netplay.Client[steam.Net[steam.Fake]]
+type Sv=netplay.Server[steam.Net[steam.Fake]]
+struct Rig{
+hub:steam.FakeHub
+c:Cl
+s:Sv
+cev:List[netplay.Event]
+sev:List[netplay.Event]
+}
+const HOST:Int=76561198000000001
+const GUEST:Int=76561198000000002
+fn rig(cfg:netplay.Config,channel:Int)->Rig!net{
+let hub=steam.fake()
+hub.set_latency(20)
+let s=netplay.listen(steam.net(hub.user(HOST),channel),cfg)
+let c=netplay.connect(steam.net(hub.user(GUEST),channel),steam.addr(HOST,channel),cfg)
+Rig{hub:hub,c:c,s:s,cev:[],sev:[]}
+}
+impl Rig{
+fn run(mut self,n:Int,dt:Int)!net{
+for _i in 0..n{
+let now=self.hub.now()
+for e in self.c.poll(now){
+self.cev.push(e)
+}
+for e in self.s.poll(now){
+self.sev.push(e)
+}
+self.hub.advance(dt)
+}
+}
+fn got(self,on_client:Bool,ch:Int)->List[Bytes]{
+var out:List[Bytes]=[]
+for e in if on_client{self.cev}else{self.sev}{
+match e{
+Message(_,c,d)=>{
+if c==ch{
+out.push(d)
+}
+}
+Connected(_)|Reconnected(_)|Disconnected(_,_)=>{}
+}
+}
+out
+}
+}
+fn num(i:Int)->Bytes{
+Bytes.of([i&255,(i>>8)&255,(i>>16)&255,i%251])
+}
+fn idof(b:Bytes)->Int{
+b[0]|(b[1]<<8)|(b[2]<<16)
+}
+fn ordered(msgs:List[Bytes])->Bool{
+for i in 0..msgs.len(){
+if idof(msgs[i])!=i{
+return false
+}
+}
+true
+}
+fn addresses(){
+let a=steam.addr(HOST,7)
+print("addresses: {a.text()} id {steam.id_of(a).show()} port {a.port}")
+print("addresses: ip {steam.id_of(net.addr("10.0.0.1:80").unwrap()).show()} bad {steam.id_of(net.Addr{host:"steam#12x",port:0}).show()} none {steam.id_of(net.Addr{host:"steam#",port:0}).show()}")
+print("addresses: equal {steam.addr(5,1)==steam.addr(5,1)} differ {steam.addr(5,1)==steam.addr(5,2)}")
+}
+fn sessions()!net{
+// A message to a player who has not accepted the sender waits until that player pumps, as Steam holds it until the session request is answered.
+let hub=steam.fake()
+var a=hub.user(1)
+var b=hub.user(2)
+let _s=a.send(2,4,"hi".to_bytes())
+print("sessions: before pump {b.receive(4).show()} sessions {hub.sessions().show()}")
+b.pump()
+print("sessions: after pump {b.receive(4).map(|m|"{m.0.len()} bytes from {m.1}").show()} sessions {hub.sessions().show()}")
+// Another channel is another queue.
+let _t=a.send(2,5,"x".to_bytes())
+print("sessions: wrong channel {b.receive(4).show()} right channel {b.receive(5).is_some()}")
+// A refusing player never gets the message.
+hub.refuse(3,true)
+var c=hub.user(3)
+let _u=a.send(3,4,"no".to_bytes())
+c.pump()
+print("sessions: refused {c.receive(4).show()} counts {hub.counts().show()} sessions {hub.sessions().show()}")
+}
+fn connects()!net!io{
+var r=rig(netplay.config(),3)
+r.run(100,5)
+print("connects: client {r.c.is_connected()} id {r.c.id()}; client events {r.cev.show()}; server events {r.sev.show()}")
+let _a=r.c.send(0,"hello".to_bytes())
+let _b=r.s.send(0,0,"world".to_bytes())
+r.run(100,5)
+print("connects: {r.got(false,0).show()} {r.got(true,0).show()}")
+print("connects: server sees {r.s.addr_of(0).map(|a|a.text()).show()} rtt {r.c.stats().rtt_ms}")
+r.c.disconnect()
+r.run(50,5)
+print("connects: after disconnect {r.sev.show()}")
+}
+fn channels()!net!io{
+var r=rig(netplay.config(),9)
+r.run(100,5)
+var uns:Set[Int]=Set.new()
+for i in 0..300{
+let _a=r.c.send(0,num(i))
+let _b=r.c.send(1,num(i))
+let _c=r.c.send(2,num(i))
+if i%10==0{
+r.run(2,5)
+}
+}
+r.run(400,5)
+for d in r.got(false,1){
+uns.insert(idof(d))
+}
+let seq=r.got(false,2)
+var back=0
+for i in 1..seq.len(){
+if idof(seq[i])<idof(seq[i-1]){
+back+=1
+}
+}
+print("channels: ordered {r.got(false,0).len()} in order {ordered(r.got(false,0))}; unordered {uns.len()}; sequenced {seq.len()} backwards {back}")
+}
+fn lossy()!net!io{
+// Every fourth message is lost by Steam: netplay's own acknowledgements deliver everything on the reliable channels.
+var r=rig(netplay.config(),1)
+r.hub.set_drop_every(4)
+r.run(400,5)
+for i in 0..400{
+let _a=r.c.send(0,num(i))
+let _b=r.s.send(0,0,num(i))
+if i%8==0{
+r.run(2,5)
+}
+}
+r.run(2000,5)
+let c=r.hub.counts()
+print("lossy: connected {r.c.is_connected()} to server {r.got(false,0).len()} in order {ordered(r.got(false,0))}; to client {r.got(true,0).len()} in order {ordered(r.got(true,0))}")
+print("lossy: lost {c.1>0} delivered {c.2>0} stats loss {r.c.stats().packets_lost>0}")
+}
+fn big()!net!io{
+var v:List[Int]=[]
+for i in 0..100000{
+v.push((i*7+i/251)%256)
+}
+var r=rig(netplay.config(),2)
+r.run(100,5)
+let _a=r.c.send(0,Bytes.of(v))
+r.run(600,5)
+let got=r.got(false,0)
+print("big: {got.len()} message of {got[0].len()} bytes same {got[0]==Bytes.of(v)}")
+}
+fn encrypted()!net!io{
+var cfg=netplay.config()
+cfg.encrypt=true
+cfg.psk="secret".to_bytes()
+var r=rig(cfg,0)
+r.run(200,5)
+let _a=r.c.send(0,"sealed".to_bytes())
+r.run(100,5)
+print("encrypted: connected {r.c.is_connected()} message {r.got(false,0).show()}")
+}
+fn refused()!net!io{
+// The server's Steam refuses the session of the guest: the handshake never answers and the connection fails.
+var cfg=netplay.config()
+cfg.connect_timeout_ms=1000
+var r=rig(cfg,0)
+r.hub.refuse(HOST,true)
+r.run(400,5)
+print("refused: connected {r.c.is_connected()} events {r.cev.show()}")
+}
+fn deterministic()!net!io{
+var a=rig(netplay.config(),0)
+a.hub.set_drop_every(5)
+a.run(300,5)
+var b=rig(netplay.config(),0)
+b.hub.set_drop_every(5)
+b.run(300,5)
+print("deterministic: {a.hub.counts()==b.hub.counts()} {a.cev==b.cev} id {a.c.id()} token {a.c.token()==b.c.token()}")
+}
+fn main()!net!io{
+addresses()
+sessions()
+connects()
+channels()
+lossy()
+big()
+encrypted()
+refused()
+deterministic()
+}

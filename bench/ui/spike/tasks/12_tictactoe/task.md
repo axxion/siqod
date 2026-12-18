@@ -1,0 +1,1 @@
+Tic-tac-toe, X first. A status text: `Turn: X` (or O), `Winner: X` (or O), or `Draw`. Then three texts, one per board row, such as `X|O|.` (`.` is an empty cell). Then nine buttons `cell 1` to `cell 9` in row order; a cell is disabled once taken or when the game is over. Last, a button `New game` that resets the board.

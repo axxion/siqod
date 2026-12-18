@@ -1,0 +1,317 @@
+// Generation-tagged Capability Space (CSpace) with monotone attenuation and revocation.
+pub const RIGHT_READ:U32=1
+pub const RIGHT_WRITE:U32=2
+pub const RIGHT_EXEC:U32=4
+pub const RIGHT_GRANT:U32=8
+pub const RIGHT_DERIVE:U32=16
+pub const RIGHTS_ALL:U32=31
+@derive(Eq,Show)
+pub enum CapKind{
+FsRead(Str)
+FsWrite(Str)
+Net(Str)
+Secret(Str)
+Device(Int)
+Channel(Int)
+Vmo(Int)
+UntrustedInput
+}
+@derive(Eq,Show)
+pub struct CapHandle{
+pub slot:Int
+pub gen:Int
+}
+@derive(Eq,Show)
+pub struct CapEntry{
+pub kind:CapKind
+pub rights:U32
+pub gen:Int
+pub active:Bool
+}
+pub struct CSpace{
+pub slots:List[CapEntry]
+pub next_gen:Int
+}
+pub fn new_cspace()->CSpace{
+CSpace{slots:[],next_gen:1}
+}
+/// Mint a new capability slot with a fresh monotonic generation number.
+pub fn insert(mut cs:CSpace,kind:CapKind,rights:U32)->CapHandle{
+let g=cs.next_gen
+cs.next_gen+=1
+let clean_rights=rights&RIGHTS_ALL
+var i=0
+while i<cs.slots.len(){
+if not cs.slots[i].active{
+cs.slots[i]=CapEntry{kind:kind,rights:clean_rights,gen:g,active:true}
+return CapHandle{slot:i,gen:g}
+}
+i+=1
+}
+let slot=cs.slots.len()
+cs.slots.push(CapEntry{kind:kind,rights:clean_rights,gen:g,active:true})
+CapHandle{slot:slot,gen:g}
+}
+/// Validate handle, generation, active flag, and required rights.
+pub fn lookup(cs:CSpace,h:CapHandle,required:U32)->Res[CapEntry,Str]{
+if h.slot<0 or h.slot>=cs.slots.len(){
+return err("capability slot out of range")
+}
+let e=cs.slots[h.slot]
+if not e.active{
+return err("capability revoked")
+}
+if e.gen!=h.gen{
+return err("stale capability handle generation")
+}
+if(e.rights&required)!=required{
+return err("insufficient capability rights")
+}
+ok(e)
+}
+/// Monotone attenuation: derive a new handle with a subset of rights.
+/// Fails if the parent lacks RIGHT_DERIVE or if `new_rights` attempts escalation.
+pub fn derive(mut cs:CSpace,h:CapHandle,new_rights:U32)->Res[CapHandle,Str]{
+let parent=lookup(cs,h,RIGHT_DERIVE)?
+let requested=new_rights&RIGHTS_ALL
+if(requested&~parent.rights)!=0{
+return err("cannot escalate capability rights")
+}
+ok(insert(mut cs,parent.kind,requested))
+}
+/// Revoke a capability slot; any future lookup with `h` fails, even if the slot is reused.
+pub fn revoke(mut cs:CSpace,h:CapHandle)->Res[(),Str]{
+let e=lookup(cs,h,0)?
+cs.slots[h.slot]=CapEntry{kind:e.kind,rights:0,gen:e.gen,active:false}
+ok(())
+}
+// Fixed-tag constants and `!noalloc !nopanic` kernel CSpace slot checks for Ring 0 syscall dispatch.
+pub const KIND_NONE:U64=0
+pub const KIND_CONSOLE:U64=1
+pub const KIND_VMO:U64=2
+pub const KIND_DEVICE:U64=3
+pub const KIND_CHANNEL:U64=4
+pub const KIND_FS:U64=5
+pub const KIND_NET:U64=6
+pub const KIND_EXEC:U64=7
+pub const KIND_INPUT:U64=8
+pub const KIND_SECRET:U64=9
+pub const OBJ_ANY:U64=0xFFFFFFFFFFFFFFFF
+/// Encode a flat user-visible capability handle (`low 32 = slot`, `high 32 = generation`).
+pub fn encode_handle(slot:U64,gen:U64)->U64!noalloc!nopanic{
+(gen<<32)|(slot&0xFFFFFFFF)
+}
+/// Decode a flat capability handle into `(slot, generation)`.
+pub fn decode_handle(h:U64)->(U64,U64)!noalloc!nopanic{
+(h&0xFFFFFFFF,h>>32)
+}
+/// Single source-of-truth capability requirement table for every Phase 6 doorbell op (R4-F-014).
+/// Returns `ok((required_kind, required_rights))` or `err("ENOSYS")` for unknown opcodes.
+pub fn op_required(op:U64)->Res[(U64,U64),Str]{
+if op==1{
+return ok((KIND_FS,1))
+}
+if op==2{
+return ok((KIND_FS,1))
+}
+if op==3{
+return ok((KIND_FS,2))
+}
+if op==4{
+return ok((KIND_EXEC,4))
+}
+if op==5{
+return ok((KIND_INPUT,1))
+}
+if op==6{
+return ok((KIND_NET,2))
+}
+if op==7{
+return ok((KIND_NET,1))
+}
+if op==8{
+return ok((KIND_NET,2))
+}
+if op==9{
+return ok((KIND_NET,2))
+}
+if op==10{
+return ok((KIND_NONE,0))
+}
+err("ENOSYS")
+}
+/// Map EVERY `CapKind` to a concrete kernel `(kind, obj_id, rights)` tuple — zero silent drops (D5 / R4-F-014).
+pub fn cap_kind_to_kernel(kind:CapKind,rights:U32)->Res[(U64,U64,U64),Str]{
+let r=rights.to[U64]()&31
+match kind{
+FsWrite(p)=>{
+if p=="/dev/console"{
+ok((KIND_CONSOLE,0,r))
+}else{
+ok((KIND_FS,0,r))
+}
+}
+FsRead(_)=>ok((KIND_FS,0,r))
+Net(_)=>ok((KIND_NET,0,r))
+Secret(_)=>ok((KIND_SECRET,0,r))
+Device(bdf)=>ok((KIND_DEVICE,bdf.to[U64](),r))
+Channel(cid)=>ok((KIND_CHANNEL,cid.to[U64](),r))
+Vmo(id)=>ok((KIND_VMO,id.to[U64](),r))
+UntrustedInput=>ok((KIND_INPUT,0,r))
+}
+}
+/// Pure T3 attenuation check: derive a child's `(kind, rights)` list from `parent_caps`.
+/// Fails if any requested `(kind, req_rights)` is not a subset of a capability held by `parent_caps`.
+pub fn derive_child_caps(parent_caps:List[(U64,U64)],requested:List[(U64,U64)])->Res[List[(U64,U64)],Str]{
+var out:List[(U64,U64)]=[]
+for req in requested{
+let rk=req.0
+let rr=req.1&31
+if rk==KIND_NONE or rr==0{
+continue
+}
+var held:U64=0
+for pc in parent_caps{
+if pc.0==rk{
+held=held|pc.1
+}
+}
+if(rr&~held)!=0{
+return err("EACCES: child requested capability rights exceeding parent")
+}
+out.push((rk,rr))
+}
+ok(out)
+}
+/// Validate a kernel CSpace slot's active flag, generation tag, kind, bound object ID (e.g. PCI BDF), and rights.
+pub fn check_slot_nopanic(active:U64,slot_gen:U64,req_gen:U64,slot_kind:U64,req_kind:U64,slot_obj:U64,req_obj:U64,slot_rights:U64,req_rights:U64)->Bool!noalloc!nopanic{
+if active==0{
+return false
+}
+if req_gen!=0 and slot_gen!=req_gen{
+return false
+}
+if slot_kind!=req_kind{
+return false
+}
+if req_obj!=OBJ_ANY and slot_obj!=req_obj{
+return false
+}
+(slot_rights&req_rights)==req_rights
+}
+/// Check monotone attenuation for `!noalloc !nopanic` kernel delegation: parent must hold `RIGHT_DERIVE`
+/// and `requested_rights` must be a subset of `parent_rights`.
+pub fn can_derive_nopanic(parent_rights:U64,requested_rights:U64)->Bool!noalloc!nopanic{
+if(parent_rights&16)==0{
+return false
+}
+let clean=requested_rights&31
+if clean==0{
+return false
+}
+(clean&~parent_rights)==0
+}
+test"cspace insert, lookup, attenuate, escalate-reject, and ABA-safe revoke"{
+var cs=new_cspace()
+let h1=insert(mut cs,CapKind.FsRead("/docs"),RIGHT_READ|RIGHT_DERIVE)
+let e1=lookup(cs,h1,RIGHT_READ).unwrap()
+assert e1.kind==CapKind.FsRead("/docs")
+// Missing WRITE right fails
+assert lookup(cs,h1,RIGHT_WRITE).is_err()
+// Attenuate to read-only (no DERIVE)
+let h2=derive(mut cs,h1,RIGHT_READ).unwrap()
+assert lookup(cs,h2,RIGHT_READ).is_ok()
+// Cannot derive further from h2
+assert derive(mut cs,h2,RIGHT_READ).is_err()
+// Cannot escalate from h1 to WRITE
+assert derive(mut cs,h1,RIGHT_READ|RIGHT_WRITE).is_err()
+// Revoke h1 and reuse slot -> old h1 handle must still fail (ABA protection)
+revoke(mut cs,h1).unwrap()
+assert lookup(cs,h1,0).is_err()
+let h3=insert(mut cs,CapKind.Vmo(7),RIGHT_READ)
+assert h3.slot==h1.slot
+assert h3.gen!=h1.gen
+assert lookup(cs,h1,0).is_err()
+assert lookup(cs,h3,RIGHT_READ).is_ok()
+}
+test"cspace attack scenarios: forged handles, multi-gen ABA, high-bit rights injection, attenuation chain"{
+var cs=new_cspace()
+// 1. Forged handle attacks (negative slot, out-of-bounds slot, guessed generation)
+assert lookup(cs,CapHandle{slot:-1,gen:1},0).is_err()
+assert lookup(cs,CapHandle{slot:0,gen:1},0).is_err()
+assert lookup(cs,CapHandle{slot:99,gen:1},0).is_err()
+// 2. High-bit rights injection must be masked to RIGHTS_ALL
+let root=insert(mut cs,CapKind.Vmo(42),0xFFFFFFFF)
+assert lookup(cs,root,0).unwrap().rights==RIGHTS_ALL
+assert lookup(cs,root,RIGHT_READ|RIGHT_WRITE|RIGHT_DERIVE).is_ok()
+// 3. Multi-step attenuation chain: ALL -> READ|WRITE|DERIVE -> READ|DERIVE -> READ
+let mid=derive(mut cs,root,RIGHT_READ|RIGHT_WRITE|RIGHT_DERIVE).unwrap()
+assert lookup(cs,mid,RIGHT_EXEC).is_err()
+assert derive(mut cs,mid,RIGHT_READ|RIGHT_EXEC).is_err()
+let ro_der=derive(mut cs,mid,RIGHT_READ|RIGHT_DERIVE).unwrap()
+assert derive(mut cs,ro_der,RIGHT_READ|RIGHT_WRITE).is_err()
+let leaf=derive(mut cs,ro_der,RIGHT_READ).unwrap()
+assert derive(mut cs,leaf,RIGHT_READ).is_err()
+// 4. Multi-generation ABA slot-recycling attack across 3 generations on the same slot
+var old_handles:List[CapHandle]=[]
+let target_slot=leaf.slot
+revoke(mut cs,leaf).unwrap()
+old_handles.push(leaf)
+for _round in 0..3{
+let fresh=insert(mut cs,CapKind.Secret("k"),RIGHT_READ)
+assert fresh.slot==target_slot
+// Every prior generation handle for this slot must still be rejected
+for old in old_handles{
+assert lookup(cs,old,0).is_err()
+}
+// Guessed future generation must also fail
+assert lookup(cs,CapHandle{slot:target_slot,gen:fresh.gen+1},0).is_err()
+revoke(mut cs,fresh).unwrap()
+old_handles.push(fresh)
+}
+}
+prop"cspace derive never amplifies rights"(parent_raw:Int,req_raw:Int){
+var cs=new_cspace()
+let p_rights=((parent_raw&31).to[U32]())|RIGHT_DERIVE
+let req=(req_raw&31).to[U32]()
+let h=insert(mut cs,CapKind.Channel(1),p_rights)
+match derive(mut cs,h,req){
+ok(child)=>{
+let ce=lookup(cs,child,0).unwrap()
+assert(ce.rights&~p_rights)==0
+}
+err(_)=>{
+assert(req&~p_rights)!=0
+}
+}
+}
+test"cspace extreme boundaries: Int.min/max handles, OBJ_ANY vs BDF 0, and nopanic derive"{
+var cs=new_cspace()
+let h=insert(mut cs,CapKind.Device(0x10),RIGHT_READ|RIGHT_WRITE|RIGHT_DERIVE)
+assert lookup(cs,CapHandle{slot:Int.min_value(),gen:Int.min_value()},0).is_err()
+assert lookup(cs,CapHandle{slot:Int.max_value(),gen:Int.max_value()},0).is_err()
+assert lookup(cs,CapHandle{slot:h.slot,gen:Int.min_value()},0).is_err()
+assert lookup(cs,CapHandle{slot:h.slot,gen:Int.max_value()},0).is_err()
+// BDF 0 (`0:0.0`) must NOT match a slot bound to BDF 0x10; only OBJ_ANY is wildcard
+assert not check_slot_nopanic(1,1,0,KIND_DEVICE,KIND_DEVICE,0x10,0,3,1)
+assert check_slot_nopanic(1,1,0,KIND_DEVICE,KIND_DEVICE,0x10,0x10,3,1)
+assert check_slot_nopanic(1,1,0,KIND_CONSOLE,KIND_CONSOLE,0,OBJ_ANY,2,2)
+assert not check_slot_nopanic(0,1,0,KIND_DEVICE,KIND_DEVICE,0x10,0x10,3,1)
+// Monotone attenuation without RIGHT_DERIVE fails
+assert not can_derive_nopanic(3,1)
+assert can_derive_nopanic(19,3)
+assert not can_derive_nopanic(19,7)
+assert not can_derive_nopanic(19,0)
+}
+prop"fuzz-like arbitrary handles and nopanic slot checks never trap or escalate"(slot:Int,gen:Int,p_rts:U64,req_rts:U64,obj:U64){
+var cs=new_cspace()
+let _=insert(mut cs,CapKind.Device(0x10),RIGHT_READ)
+let _r=lookup(cs,CapHandle{slot:slot,gen:gen},RIGHT_READ)
+if can_derive_nopanic(p_rts,req_rts){
+assert(p_rts&16)!=0
+assert((req_rts&31)&~p_rts)==0
+}
+if obj!=0x10 and obj!=OBJ_ANY{
+assert not check_slot_nopanic(1,1,0,KIND_DEVICE,KIND_DEVICE,0x10,obj,3,1)
+}
+}

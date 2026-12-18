@@ -1,0 +1,436 @@
+// `!noalloc` counted exactly (7.9b): the proof over the SIR that the optimizer leaves. The typed tree check of `bounds.sq` finds every
+// allocation the program writes (a list, text, a closure that captures, a call that grows a collection); what it cannot see is a value of
+// a fixed shape, which the compiler keeps in registers when the optimizer removes it (a callee inlined, the value never crossing a call
+// or a loop) and builds on the heap otherwise: a tuple for a function that gives back a result and a `mut` parameter or two `mut`
+// parameters, a struct returned across a call, an `Opt` or a `Res` with a value in it, a closure. This pass looks at the code that is
+// really left, in the function marked `noalloc` (`lower.sq`) and in every function it still calls, and refuses what builds one.
+//
+// The optimizer inlines into those functions by rules that do not depend on who else calls the callee (`opt.noalloc_scope`), so the
+// proof holds for the program in any build: `siq run`, `siq bench`, `siq test`. What is not seen: the update of a struct field of a value
+// that another variable still holds (the code copies it), and the closures a bounded function receives (the type says the bound).
+use pkg.diag
+use pkg.rc
+use pkg.sir
+use pkg.types
+use pkg.tyctx
+// One instruction that builds a heap object: its value, what it builds and how many values it holds.
+struct Site{
+v:Int
+kind:Int
+n:Int
+}
+const K_RET=1
+const K_TUPLE=2
+const K_STRUCT=3
+const K_VARIANT=4
+const K_CLOSURE=5
+const K_COPY=6
+// `--flat-lists` (9.20 S1b): a whole element of a list of structs is read; the list holds rows, so the read builds an object.
+const K_FLAT=7
+// What a function is: its sites and the calls it still makes (callee, the instruction), outside the blocks that only end in a trap.
+struct Info{
+sites:List[Site]
+calls:List[(Int,Int)]
+}
+struct Prover{
+funcs:List[sir.Func]
+pairs:List[Bool]
+src:Str
+info:List[Opt[Info]]
+seen:List[Bool]
+shown:List[(Int,Int)]
+found:List[diag.Diag]
+root:Int
+// A `noalloc { .. }` block (7.9a) is proved instead of the whole function: where its braces are, in the program's text, and whether
+// this root is one (the messages say so).
+region:Bool
+// With `--flat-lists`: the context that says which element types are flat, and whether only the reads of such elements are findings (the other
+// sites were proved at check time, before the optimizer settings of this build).
+flat:Opt[tyctx.Cx]
+only_flat:Bool
+}
+// Blocks that cannot go on: a trap, or a jump to blocks that cannot. What they build is for the message of the panic.
+fn trap_blocks(f:sir.Func)->List[Bool]{
+var dead:List[Bool]=[]
+for _b in 0..f.blocks.len(){
+dead.push(false)
+}
+var changed=true
+while changed{
+changed=false
+for b in 0..f.blocks.len(){
+if dead[b]{
+continue
+}
+match f.blocks[b].term{
+some(t)=>{
+var trap=false
+match t{
+TTrap(_,_)=>trap=true
+TUnreachable=>trap=true
+_=>{
+let succ=sir.term_successors(t)
+if not succ.is_empty(){
+trap=succ.all(|s|dead[s])
+}
+}
+}
+if trap{
+dead.set(b,true)
+changed=true
+}
+}
+none=>{}
+}
+}
+}
+dead
+}
+// The values that may be held by someone else too: a parameter the caller keeps (it is borrowed), a value read out of a struct or a variant (`field`,
+// `variant_field`; a part of a tuple the callee gave back is ours), and the block parameters those flow into. An update of a field of such a struct copies it first.
+fn shared_values(f:sir.Func)->List[Bool]{
+var shared:List[Bool]=[]
+for _v in 0..f.values.len(){
+shared.push(false)
+}
+let entry=f.blocks[0].params
+for k in 0..entry.len(){
+if k<f.borrowed.len()and f.borrowed[k]{
+shared.set(entry[k],true)
+}
+}
+for v in 0..f.values.len(){
+match f.values[v].def{
+DInst(IField(_,_))=>shared.set(v,true)
+DInst(IVariantField(_,_,_))=>shared.set(v,true)
+// A value that is dup'd has another holder from there on.
+DInst(IDup(x))=>shared.set(x,true)
+_=>{}
+}
+}
+var changed=true
+while changed{
+changed=false
+for b in 0..f.blocks.len(){
+var edges:List[(Int,List[Int])]=[]
+match f.blocks[b].term{
+some(TJump(t,args))=>edges.push((t,args))
+some(TBranch(_,t1,a1,t2,a2))=>{
+edges.push((t1,a1))
+edges.push((t2,a2))
+}
+_=>{}
+}
+for e in edges{
+let ps=f.blocks[e.0].params
+for k in 0..ps.len(){
+if k<e.1.len()and shared[e.1[k]]and not shared[ps[k]]{
+shared.set(ps[k],true)
+changed=true
+}
+}
+}
+}
+}
+shared
+}
+fn scan(f:sir.Func,pair:Bool,flat:Opt[tyctx.Cx])->Info{
+// An intrinsic or a foreign function has no body here.
+if f.blocks.is_empty(){
+return Info{sites:[],calls:[]}
+}
+let shared=shared_values(f)
+let dead=trap_blocks(f)
+var returned:List[Int]=[]
+for blk in f.blocks{
+match blk.term{
+some(TReturn(x))=>returned.push(x)
+_=>{}
+}
+}
+var sites:List[Site]=[]
+var calls:List[(Int,Int)]=[]
+// A whole element that a flat list takes where it is read (a row copy, `rc.flat_fusions`) builds no object.
+var fused:List[Int]=[]
+match flat{
+some(cx)=>{
+for z in rc.flat_fusions(cx,f){
+fused.push(z.0)
+}
+}
+none=>{}
+}
+for b in f.rpo(){
+if dead[b]{
+continue
+}
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(i)=>{
+match i{
+ITuple(xs)=>{
+// The pair a function returns in registers is not built (the code generator, `codegen.pair_functions`).
+let gives=returned.contains(v)
+if not(gives and pair){
+sites.push(Site{v:v,kind:if gives and not f.mut_params.is_empty(){K_RET}else{K_TUPLE},n:xs.len()})
+}
+}
+IStruct(_,xs)=>{
+// With `--flat-lists` the optimizer makes a struct of the fields of a whole element read (`opt.flatrows`): one that is left is that read.
+var kind=K_STRUCT
+match flat{
+some(cx)=>{
+if cx.flat_words(f.ty(v))>0{
+kind=K_FLAT
+}
+}
+none=>{}
+}
+if not fused.contains(v){
+sites.push(Site{v:v,kind:kind,n:xs.len()})
+}
+}
+IVariant(_,_,xs)=>{
+if not xs.is_empty(){
+sites.push(Site{v:v,kind:K_VARIANT,n:xs.len()})
+}
+}
+IReuse(_,_,_,xs)=>sites.push(Site{v:v,kind:K_VARIANT,n:xs.len()})
+IBuiltin(name,xs)=>{
+match flat{
+some(cx)=>{
+if(name=="index"or name=="index_unchecked")and xs.len()==2{
+match f.ty(xs[0]){
+TBuiltin(b,a)=>{
+if b==types.BuiltinTy.List and cx.flat_words(a[0])>0 and not fused.contains(v){
+sites.push(Site{v:v,kind:K_FLAT,n:0})
+}
+}
+_=>{}
+}
+}
+}
+none=>{}
+}
+// `Buf.set` and the like update their first argument in place when nobody else holds it, else a copy of it.
+if not xs.is_empty()and(shared[xs[0]]or name.starts_with("List.setfld"))and rc.builtin_consumes(name,0){
+sites.push(Site{v:v,kind:K_COPY,n:0})
+}
+}
+ISetField(x,_,_)=>{
+if shared[x]{
+sites.push(Site{v:v,kind:K_COPY,n:0})
+}
+}
+IPutField(x,_,_)=>{
+if shared[x]{
+sites.push(Site{v:v,kind:K_COPY,n:0})
+}
+}
+IClosure(g,xs)=>{
+sites.push(Site{v:v,kind:K_CLOSURE,n:xs.len()})
+calls.push((g,v))
+}
+ICall(g,_)=>calls.push((g,v))
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+}
+}
+Info{sites:sites,calls:calls}
+}
+// The place in the program's own text of an instruction, found through the code the optimizer inlined: the innermost position that is the
+// program's own, else the outermost one in the function; -1 when there is none. The second value names the library function the code came from.
+fn locate(f:sir.Func,at:Int,mine:Int)->(Int,Str){
+var a=at
+var via=""
+loop{
+if a==0{
+return(-1,via)
+}
+if a<sir.INLINED{
+return(if a-1<mine{a-1}else{-1},via)
+}
+let e=f.inlined[a-sir.INLINED]
+if e.at>0 and e.at<sir.INLINED and e.at-1<mine{
+return(e.at-1,via)
+}
+if via==""{
+via=e.callee
+}
+a=e.call
+}
+}
+// The place in the function's own text that an instruction comes from: the call that code was inlined from, however deep, else its own
+// place; -1 when it has none. A `noalloc { .. }` block holds the code whose outermost place is inside it, a callee's inlined or not.
+fn outermost(f:sir.Func,at:Int)->Int{
+var a=at
+loop{
+if a==0{
+return -1
+}
+if a<sir.INLINED{
+return a-1
+}
+a=f.inlined[a-sir.INLINED].call
+}
+}
+fn within(regions:List[(Int,Int)],p:Int)->Bool{
+p>=0 and regions.any(|r|p>=r.0 and p<r.1)
+}
+impl Prover{
+fn info_of(mut self,g:Int)->Info{
+match self.info[g]{
+some(i)=>return i
+none=>{}
+}
+var i=scan(self.funcs[g],self.pairs[g],self.flat)
+if self.only_flat{
+i=Info{sites:i.sites.filter(|s|s.kind==K_FLAT),calls:i.calls}
+}
+self.info.set(g,some(i))
+i
+}
+// The span of the word at `lo` in the program's text.
+fn word(self,lo:Int)->Int{
+var hi=lo
+let n=self.src.byte_len()
+while hi<n{
+let c=self.src.byte_at(hi)
+if(c>=48 and c<=57)or(c>=65 and c<=90)or(c>=97 and c<=122)or c==95{
+hi+=1
+}else{
+break
+}
+}
+if hi==lo{lo+1}else{hi}
+}
+fn report(mut self,g:Int,s:Site,outer:Int){
+let f=self.funcs[g]
+let l=locate(f,f.values[s.v].at,self.src.byte_len())
+let pos=if l.0>=0{l.0}else{outer}
+if self.shown.contains((pos,s.kind)){
+return
+}
+self.shown.push((pos,s.kind))
+let rname=self.funcs[self.root].name
+// A closure is named after the function it is written in.
+var rq="`{rname}`"
+match rname.find(".closure"){
+some(k)=>rq="the closure written in `{rname.byte_slice(0,k)}`"
+none=>{}
+}
+var what="a closure is built on the heap here"
+if s.kind==K_RET{
+what="the {s.n} values `{f.name}` gives back (its result and its `mut` parameters) travel in a tuple that is built on the heap at each call"
+}else if s.kind==K_TUPLE{
+what="a tuple of {s.n} values is built on the heap here"
+}else if s.kind==K_STRUCT{
+what="a struct is built on the heap here"
+}else if s.kind==K_COPY{
+what="a value is updated here while the caller, or another variable, still holds it, so the update copies it on the heap"
+}else if s.kind==K_FLAT{
+what="a whole element of a list of structs is read here, and with `--flat-lists` the list holds the fields in rows, so the read builds an object on the heap"
+}else if s.kind==K_VARIANT{
+what="a value with a payload (`some(..)`, `ok(..)`, `err(..)`, a variant with fields) is built on the heap here"
+}
+var from=""
+if g!=self.root{
+from=", in `{f.name}`, which {rq} calls"
+}
+if l.1!=""{
+from="{from} (code of `{l.1}`, left in place by the optimizer)"
+}
+let tail=if self.region{"in a `noalloc` block of {rq}"}else{"in {rq}, which is `!noalloc`"}
+var d=diag.error("E0511",pos,self.word(pos),"{what}{from}, {tail}")
+if s.kind==K_COPY{
+d.note("a struct field, a `Buf` or an `Array` is updated in place only when nobody else holds it: take it by `mut` (`fn f(p: mut P)`), so that the caller gives it up, or keep the numbers in locals and build the struct once")
+}else if s.kind==K_FLAT{
+d.note("read the fields (`xs[i].x`) instead of the whole element, so that no object is made, or build without `--flat-lists`")
+}else{
+d.note("the compiler keeps a struct, a tuple, an `Opt` and the values a `mut` parameter gives back in registers only where the function that makes them is inlined and they do not cross a call or a loop (the check is on the code the optimizer leaves); here one stays, one small block of the allocator each time")
+d.note("give back one value at most (a result, or one `mut` parameter: several `mut` buffers and the state go in one `mut` struct), keep the data in numbers and `Buf`s, read with `xs.at(i, d)` where `xs.get(i)` is not removed, and call a small helper, which is inlined, not a large one")
+}
+self.found.push(d)
+}
+fn fresh(mut self){
+self.seen=[]
+for _f in self.funcs{
+self.seen.push(false)
+}
+}
+// The code of `g` that comes from inside the blocks (`regions`), and every function that code calls, whole.
+fn visit_regions(mut self,g:Int,regions:List[(Int,Int)]){
+let i=self.info_of(g)
+let f=self.funcs[g]
+for s in i.sites{
+let p=outermost(f,f.values[s.v].at)
+if within(regions,p){
+self.report(g,s,p)
+}
+}
+for c in i.calls{
+let p=outermost(f,f.values[c.1].at)
+if within(regions,p){
+self.visit(c.0,p)
+}
+}
+}
+// The functions `g` calls, depth first; `outer` is the last place of the program's own text on the way.
+fn visit(mut self,g:Int,outer:Int){
+if self.seen[g]{
+return
+}
+self.seen.set(g,true)
+let i=self.info_of(g)
+for s in i.sites{
+self.report(g,s,outer)
+}
+let f=self.funcs[g]
+for c in i.calls{
+let l=locate(f,f.values[c.1].at,self.src.byte_len())
+self.visit(c.0,if l.0>=0{l.0}else{outer})
+}
+}
+}
+/// The findings of the `!noalloc` functions of `funcs` (the SIR after the optimizer): one `E0511` for each object that is built in one of
+/// them or in a function it calls. `src` is the program's own text, the positions before it in the combined text.
+pub fn prove(funcs:List[sir.Func],src:Str,pairs:List[Bool])->List[diag.Diag]{
+prove_with(funcs,src,pairs,none,false)
+}
+/// The proof for a build with `--flat-lists`: only the reads of a whole element of a flat list are findings (the other sites were proved at check time).
+pub fn prove_flat(funcs:List[sir.Func],cx:tyctx.Cx,src:Str,pairs:List[Bool])->List[diag.Diag]{
+prove_with(funcs,src,pairs,some(cx),true)
+}
+fn prove_with(funcs:List[sir.Func],src:Str,pairs:List[Bool],flat:Opt[tyctx.Cx],only_flat:Bool)->List[diag.Diag]{
+var info:List[Opt[Info]]=[]
+for _f in funcs{
+info.push(none)
+}
+var p=Prover{funcs:funcs,pairs:pairs,src:src,info:info,seen:[],shown:[],found:[],root:0,region:false,flat:flat,only_flat:only_flat}
+for r in 0..funcs.len(){
+var at=-1
+var regions:List[(Int,Int)]=[]
+for m in funcs[r].marks{
+if m.0=="noalloc"{
+at=m.1
+}else if m.0.starts_with("noalloc_block:"){
+regions.push((m.0.byte_slice(14,m.0.byte_len()).int(),m.1))
+}
+}
+if at>=0{
+p.root=r
+p.region=false
+p.fresh()
+p.visit(r,at)
+}else if not regions.is_empty(){
+p.root=r
+p.region=true
+p.fresh()
+p.visit_regions(r,regions)
+}
+}
+p.found
+}

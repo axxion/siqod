@@ -1,0 +1,179 @@
+// std.ws as a client against tools/peer.py (an independent RFC 6455 server): `siq run src/cli.sq PORT [ROOT.pem]`
+// prints what the client sees, one line per observation; the peer prints what it saw, and both outputs are recorded.
+use std.env
+use std.fs
+use std.hash
+use std.net
+use std.tls
+use std.ws
+fn tag(b:Bytes)->Str{
+let h=hash.crc32_bytes(b).hex()
+"{b.len()}/{"0"*(8-h.len())}{h}"
+}
+fn pattern(n:Int)->Bytes{
+var v:List[Int]=[]
+for i in 0..n{
+v.push((i*31+7+(i>>8))&255)
+}
+Bytes.of(v)
+}
+fn show(m:ws.Msg)->Str{
+match m{
+ws.Msg.Text(t)=>"text {tag(t.to_bytes())} {if t.byte_len()<40{t}else{""}}"
+ws.Msg.Binary(b)=>"binary {tag(b)}"
+ws.Msg.Ping(b)=>"ping {tag(b)}"
+ws.Msg.Pong(b)=>"pong {tag(b)}"
+ws.Msg.Close(c,r)=>"close {c} {r}"
+}
+}
+fn st(r:Res[(),ws.Err])->Str{
+match r{
+ok(_)=>"ok"
+err(e)=>"{e}"
+}
+}
+fn got(r:Res[ws.Msg,ws.Err])->Str{
+match r{
+ok(m)=>show(m)
+err(e)=>"error {e}"
+}
+}
+struct Cfg{
+base:Str
+opts:ws.Options
+}
+fn open(cfg:Cfg,path:Str)->Res[ws.Conn,ws.Err]!net{
+ws.connect_with("{cfg.base}{path}",cfg.opts)
+}
+fn echo(cfg:Cfg)!io!net{
+var c=open(cfg,"/echo").unwrap().with_timeout(5000)
+print("client: protocol {c.protocol()==""}")
+c.send_text("hello").unwrap()
+print(got(c.recv()))
+c.send_text("").unwrap()
+print(got(c.recv()))
+c.send_text("h\u{e9}llo w\u{f6}rld \u{2603} \u{1f600}").unwrap()
+print(got(c.recv()))
+var all:List[Int]=[]
+for i in 0..256{
+all.push(i)
+}
+c.send_binary(Bytes.of(all)).unwrap()
+print(got(c.recv()))
+for n in[0,1,124,125,126,127,65535,65536,65537,70000,300000]{
+c.send_binary(pattern(n)).unwrap()
+print("binary {n}: {got(c.recv())}")
+}
+let sp="split \u{e9}!".to_bytes()
+c.send_fragments(false,[sp.slice(0,7),sp.slice(7,8),Bytes.of([]),sp.slice(8,9)]).unwrap()
+print(got(c.recv()))
+c.send_fragments(true,[Bytes.of([1]),Bytes.of([]),Bytes.of([2,3])]).unwrap()
+print(got(c.recv()))
+var f=c.with_fragment_size(1000)
+f.send_binary(pattern(5000)).unwrap()
+print("cut in frames of 1000: {got(f.recv())}")
+c=f
+c.ping("p".to_bytes()).unwrap()
+print(got(c.recv()))
+c.ping(pattern(125)).unwrap()
+print(got(c.recv()))
+print("ping of 126: {st(c.ping(pattern(126)))}")
+c.pong("unasked".to_bytes()).unwrap()
+c.send_text("after the pong").unwrap()
+print(got(c.recv()))
+print("close code 1005 with a reason: {st(c.close(1005,"x"))}")
+print("close code 1006: {st(c.close(1006,""))}")
+print("close reason of 124 bytes: {st(c.close(1000,"x"*124))}")
+print("close: {st(c.close(1000,"bye"))} closed {c.is_closed()}")
+print("after close: {got(c.recv())} {st(c.send_text("x"))}")
+print("close again: {st(c.close(1000,""))}")
+}
+fn script(cfg:Cfg)!io!net{
+var c=open(cfg,"/script").unwrap().with_timeout(5000)
+for _i in 0..11{
+print(got(c.recv()))
+}
+print(got(c.recv()))
+print("after the close: {got(c.recv())}")
+print("send after the peer's close: {st(c.send_text("x"))}")
+}
+fn proto(cfg:Cfg)!io!net{
+var o=cfg.opts
+o.protocols=["chat","other"]
+var c=ws.connect_with("{cfg.base}/proto",o).unwrap().with_timeout(5000)
+print("client: chosen {c.protocol()}")
+print("client: {st(c.close(1000,""))}")
+}
+fn closer(cfg:Cfg)!io!net{
+var c=open(cfg,"/closer").unwrap().with_timeout(5000)
+print(got(c.recv()))
+print("client: closed {c.is_closed()} {got(c.recv())}")
+}
+fn timing(cfg:Cfg)!io!net{
+var c=open(cfg,"/silent").unwrap().with_timeout(150)
+print("silent: {got(c.recv())}")
+c=c.with_timeout(5000)
+print("silent: {got(c.recv())}")
+print("client: {st(c.close(1000,"done"))}")
+var d=open(cfg,"/slow").unwrap().with_timeout(5000)
+print("slow: {got(d.recv())}")
+print("slow: {got(d.recv())}")
+print("client: {st(d.close(1000,"done"))}")
+var e=open(cfg,"/hs/split").unwrap().with_timeout(5000)
+print("split head: {got(e.recv())}")
+e.send_text("back").unwrap()
+print("split head: {got(e.recv())}")
+print("split head: {got(e.recv())}")
+var g=open(cfg,"/drop").unwrap().with_timeout(5000)
+print("drop: {got(g.recv())} closed {g.is_closed()}")
+}
+fn handshakes(cfg:Cfg)!io!net{
+for p in["/hs/accept","/hs/404","/hs/noupgrade","/hs/extension","/hs/http10","/hs/long"]{
+match open(cfg,p){
+ok(c)=>print("{p}: connected?! {c.is_closed()}")
+err(e)=>print("{p}: {e}")
+}
+}
+var o=cfg.opts
+o.protocols=["wanted"]
+match ws.connect_with("{cfg.base}/hs/proto",o){
+ok(_c)=>print("/hs/proto: connected?!")
+err(e)=>print("/hs/proto: {e}")
+}
+for u in["http://127.0.0.1/","ws://","nonsense","ws://host:99999/"]{
+match ws.connect(u){
+ok(_c)=>print("{u}: connected?!")
+err(e)=>print("url: {e}")
+}
+}
+var h=cfg.opts
+h.protocols=["bad proto"]
+print("protocol with a space: {ws.connect_with("{cfg.base}/echo",h).is_err()}")
+var k=cfg.opts
+k.headers=[("X-Test","a\r\nInjected: 1")]
+print("header with a line end: {ws.connect_with("{cfg.base}/echo",k).is_err()}")
+}
+fn violations(cfg:Cfg)!io!net{
+for name in["masked","rsv1","rsv3","opcode3","opcode11","ping_fragmented","ping_126","cont_first","new_in_fragment","nonminimal16","nonminimal64","top_bit","huge","bad_utf8","bad_utf8_overlong","bad_utf8_surrogate","bad_utf8_fast","bad_utf8_cut","close_1","close_1005","close_999","close_bad_reason","truncated"]{
+var o=cfg.opts
+o.max_size=1000000
+var c=ws.connect_with("{cfg.base}/bad/{name}",o).unwrap().with_timeout(5000)
+print("{name}: {got(c.recv())} closed {c.is_closed()} then {got(c.recv())}")
+}
+}
+fn main()!io!net!env!fs{
+let a=env.args()
+var cfg=Cfg{base:"ws://127.0.0.1:{a[0]}",opts:ws.options()}
+if a.len()>1{
+// TLS: the root the peer's certificate chains to.
+cfg.base="wss://localhost:{a[0]}"
+cfg.opts.tls.roots=tls.pem(fs.read_text(a[1]).unwrap(),"CERTIFICATE")
+}
+echo(cfg)
+script(cfg)
+proto(cfg)
+closer(cfg)
+timing(cfg)
+handshakes(cfg)
+violations(cfg)
+}

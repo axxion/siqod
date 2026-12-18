@@ -1,0 +1,519 @@
+// Texture arrays (C46) on the card: a 16-layer array of `Rgba8` and of `Bc7`, one draw of 96 vertices whose three vertices of a cell carry the layer (`b.sample_layer`), drawn on `gpu.soft` and on the device and compared with a
+// picture worked out on the CPU (`tests/gpu/src/layers.sq` is the original of the shaders and the scene). Layers written and read back alone, an array never written reads as zeros, mip levels by layer (`sample_layer_level`, the
+// size of an array in a shader), layers and levels written in the background (also block formats cut by block rows), and what an array refuses.
+use std.fs
+use std.io
+use std.vulkan
+use pkg.bcgen
+@shader(vertex)
+fn arr_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+gpu.VertexOut{pos:v.attrs[0],v:[v.attrs[1]]}
+}
+@shader(fragment)
+fn arr_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+gpu.color(b.sample_layer(0,0,1,f.v[0].xy(),f.v[0].z))
+}
+@shader(fragment)
+fn arrl_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+gpu.color(b.sample_layer_level(0,0,1,f.v[0].xy(),f.v[0].z,1.0))
+}
+@shader(fragment)
+fn arrd_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let d=b.dimensions(0,0)
+let s=b.sample_layer(0,0,1,f.v[0].xy(),f.v[0].z)
+gpu.color(gpu.v4(s.x,s.y,d.0.to[F32]()/255.0,d.1.to[F32]()/255.0))
+}
+pub fn layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.TextureArray},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Sampler}]
+}
+pub fn vertex_layout()->gpu.VertexLayout{
+gpu.VertexLayout{stride:20,step:gpu.Step.PerVertex,attrs:[gpu.VertexAttr{loc:0,offset:0,fmt:gpu.VFormat.Float32x2},gpu.VertexAttr{loc:1,offset:8,fmt:gpu.VFormat.Float32x3}]}
+}
+pub fn vertices(lays:List[F32])->Bytes{
+var v:List[F32]=[]
+for cell in 0..16{
+let x0=-1.0+(cell%4).to[F32]()*0.5
+let x1=x0+0.5
+let y0=1.0-(cell/4).to[F32]()*0.5
+let y1=y0-0.5
+let l=lays[cell]
+let pts=[(x0,y0,0.0,0.0),(x1,y0,1.0,0.0),(x0,y1,0.0,1.0),(x1,y0,1.0,0.0),(x1,y1,1.0,1.0),(x0,y1,0.0,1.0)]
+for p in pts{
+v.push(p.0)
+v.push(p.1)
+v.push(p.2)
+v.push(p.3)
+v.push(l)
+}
+}
+gpu.f32s(v)
+}
+pub fn layer_rgba(k:Int)->Bytes{
+var l:List[Int]=[]
+for y in 0..16{
+for x in 0..16{
+l.push((x*9+k*13)&255)
+l.push((y*9+k*29)&255)
+l.push((x*y+k*16)&255)
+l.push(255)
+}
+}
+Bytes.of(l)
+}
+// The layer a float picks among `n`: rounded to the nearest integer, a half to the even one, clamped.
+pub fn ref_layer(x:F32,n:Int)->Int{
+var k=0
+if x>=0.0{
+let f=x.floor()
+let d=x-f
+k=f.to[Int]()
+if d>0.5 or(d==0.5 and k%2==1){
+k+=1
+}
+}
+if k>n-1{
+k=n-1
+}
+k
+}
+pub fn expected(px:List[Bytes],lays:List[F32])->Bytes{
+var out:List[Int]=[]
+for y in 0..64{
+for x in 0..64{
+let cell=(y/16)*4+x/16
+let k=layers.ref_layer(lays[cell],px.len())
+let o=((y%16)*16+x%16)*4
+for c in 0..4{
+out.push(px[k][o+c])
+}
+}
+}
+Bytes.of(out)
+}
+pub fn identity()->List[F32]{
+var l:List[F32]=[]
+for c in 0..16{
+l.push(c.to[F32]())
+}
+l
+}
+pub fn reversed()->List[F32]{
+var l:List[F32]=[]
+for c in 0..16{
+l.push((15-c).to[F32]())
+}
+l
+}
+pub fn fractional()->List[F32]{
+[-3.0,99.0,2.4,2.6,15.4,15.6,0.4,0.6,7.3,7.7,100.0,-0.4,3.0,4.0,5.0,6.0]
+}
+// The bytes written for layer `k` of an array of `fmt` (the blocks for `Bc7`) and the pixels they stand for.
+fn written(fmt:gpu.Format,k:Int)->Bytes{
+if fmt==gpu.Format.Bc7{
+texc.bc7(layers.layer_rgba(k),16,16,1)
+}else{
+layers.layer_rgba(k)
+}
+}
+fn pixels(fmt:gpu.Format,k:Int)->Bytes{
+if fmt==gpu.Format.Bc7{
+texc.decode_bc7(layers.written(fmt,k),16,16)
+}else{
+layers.layer_rgba(k)
+}
+}
+fn spv(dir:Str,name:Str)->Bytes!fs{
+fs.read_bytes("{dir}/vulkan_tests.layers.{name}.spv").unwrap()
+}
+fn fs_of(name:Str)->|gpu.FragIn,gpu.Binds|->gpu.FragOut{
+if name=="arrl_fs"{
+arrl_fs
+}else if name=="arrd_fs"{
+arrd_fs
+}else{
+arr_fs
+}
+}
+// The picture `gpu.soft` draws from an array of `n` layers (level 0 written from `written`, `mips` levels made by `generate_mips`).
+fn soft_draw(fmt:gpu.Format,n:Int,mips:Int,lays:List[F32],fs_name:Str)->Bytes!gpu{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let tex=dev.create_texture_array_mips(16,16,n,fmt,gpu.SAMPLE|gpu.COPY_SRC|gpu.COPY_DST,mips,"soft").unwrap()
+for k in 0..n{
+q.write_texture_layer(tex,k,layers.written(fmt,k)).unwrap()
+}
+if mips>1{
+q.generate_mips(tex).unwrap()
+}
+let t=dev.create_texture(64,64,gpu.Format.Rgba8,gpu.TARGET|gpu.COPY_SRC,"rt").unwrap()
+let vb=dev.create_buffer_with(gpu.VERTEX,layers.vertices(lays),"vb").unwrap()
+let lay=layers.layout()
+let smp=dev.create_sampler(gpu.SamplerDesc.nearest()).unwrap()
+let bg=dev.create_bind_group(lay,[gpu.BindEntry{binding:0,res:gpu.Resource.SampledArray(tex)},gpu.BindEntry{binding:1,res:gpu.Resource.Samp(smp)}]).unwrap()
+let pl=dev.create_render_pipeline(gpu.RenderPipelineDesc{label:"layers",vertex:arr_vs,fragment:some(layers.fs_of(fs_name)),buffers:[layers.vertex_layout()],varyings:1,topology:gpu.Topology.TriangleList,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:none,layouts:[lay],derivs:false,frag_depth:false}).unwrap()
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"layers",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.0,0.0,0.0,0.0))],depth:none})
+p.set_pipeline(pl)
+p.set_vertex_buffer(0,vb,0)
+p.set_bind_group(0,bg)
+p.draw(96,1,0,0)
+e.end_pass(own p)
+q.submit([e.finish().unwrap()]).unwrap()
+q.read_texture(t).unwrap()
+}
+// The picture the device draws from the array image `arr`.
+fn card_draw(d:vulkan.Device,dir:Str,arr:vulkan.Image,lays:List[F32],fs_name:Str)->Res[Bytes,gpu.Err]!gpu!fs{
+let t=d.create_image(64,64,gpu.Format.Rgba8)?
+let smp=d.create_sampler(gpu.SamplerDesc.nearest())?
+let lay=layers.layout()
+let bg=d.create_bind_group(lay,[vulkan.Bound.Tex(arr),vulkan.Bound.Smp(smp)])?
+let vb=d.upload(layers.vertices(lays),gpu.VERTEX)?
+let pl=d.create_pipeline(vulkan.PipelineDesc{vertex:layers.spv(dir,"arr_vs"),fragment:some(layers.spv(dir,fs_name)),buffers:[layers.vertex_layout()],topology:gpu.Topology.TriangleList,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:none,layouts:[lay],frag_depth:false})?
+let draw=vulkan.Draw{pipeline:pl,vertex:[vb],index:none,index32:false,count:96,instances:1,first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[bg],scissor:none}
+let r=d.render([vulkan.ColorAtt{target:t,clear:some(gpu.v4(0.0,0.0,0.0,0.0))}],none,[draw])
+var out:Res[Bytes,gpu.Err]=err(gpu.Err{code:"VK099",msg:"not run"})
+match r{
+ok(_)=>out=d.read_image(t)
+err(e)=>out=err(e)
+}
+d.destroy_pipeline(pl)
+d.destroy_buffer(vb)
+d.destroy_bind_group(bg)
+d.destroy_sampler(smp)
+d.destroy_image(t)
+out
+}
+// The number of bytes that differ.
+fn differ(a:Bytes,b:Bytes)->Int{
+if a.len()!=b.len(){
+return a.len()+b.len()+1
+}
+var n=0
+for i in 0..a.len(){
+if a.byte_at(i)!=b.byte_at(i){
+n+=1
+}
+}
+n
+}
+fn code[T](r:Res[T,gpu.Err])->Str{
+match r{
+ok(_)=>"ok"
+err(e)=>e.code
+}
+}
+fn zeros(n:Int)->Bytes{
+var l:List[Int]=[]
+for _ in 0..n{
+l.push(0)
+}
+Bytes.of(l)
+}
+// An array of `fmt` with `n` layers of 16 by 16 and `mips` levels, every layer written by `write_image_layer` or `write_image_layer_mips`.
+fn array_of(d:vulkan.Device,fmt:gpu.Format,n:Int,mips:Int)->Res[vulkan.Image,gpu.Err]!gpu{
+let img=d.create_image_array_mips(16,16,n,fmt,mips)?
+for k in 0..n{
+if mips>1{
+d.write_image_layer_mips(img,k,layers.written(fmt,k))?
+}else{
+d.write_image_layer(img,k,layers.written(fmt,k))?
+}
+}
+ok(img)
+}
+// One scenario: the array of `fmt` drawn through `fs_name` with the layers `lays`, on the CPU, on `gpu.soft` and on the device.
+fn scene(d:vulkan.Device,dir:Str,fmt:gpu.Format,lays:List[F32],bad:mut List[Str])->(Int,Int)!gpu!fs{
+var px:List[Bytes]=[]
+for k in 0..16{
+px.push(layers.pixels(fmt,k))
+}
+let want=layers.expected(px,lays)
+let soft=layers.soft_draw(fmt,16,1,lays,"arr_fs")
+match layers.array_of(d,fmt,16,1){
+ok(img)=>{
+match layers.card_draw(d,dir,img,lays,"arr_fs"){
+ok(got)=>{
+d.destroy_image(img)
+return (layers.differ(got,want),layers.differ(soft,want))
+}
+err(e)=>bad.push("layers {fmt.show()}: draw: {e.text()}")
+}
+d.destroy_image(img)
+}
+err(e)=>bad.push("layers {fmt.show()}: array: {e.text()}")
+}
+(-1,layers.differ(soft,want))
+}
+fn pattern(n:Int,seed:Int)->Bytes{
+var b:Buf[U8]=Buf.new(n)
+for i in 0..n{
+b[i]=((i*37+seed*11+(i>>3))&255).to[U8]()
+}
+b.to_bytes()
+}
+// The levels of the chain `data` (level 0 first) of an image of `w` by `h`.
+fn split(fmt:gpu.Format,w:Int,h:Int,levels:Int,data:Bytes)->List[Bytes]{
+var out:List[Bytes]=[]
+var at=0
+for l in 0..levels{
+let n=gpu.level_bytes(fmt,gpu.level_size(w,l),gpu.level_size(h,l))
+out.push(data[at..at+n])
+at+=n
+}
+out
+}
+pub fn checks(d:vulkan.Device,dir:Str)->List[Str]!gpu!fs!io!async{
+var bad:List[Str]=[]
+// 16 layers of Rgba8: picked by the layer of the vertices, the identity, the reverse, and floats that are no whole numbers or lie outside
+for(name,lays)in[("identity",layers.identity()),("reversed",layers.reversed()),("fractional",layers.fractional())]{
+let r=layers.scene(d,dir,gpu.Format.Rgba8,lays,mut bad)
+io.print("layers Rgba8 16 layers, {name}: {r.0} of 16384 bytes differ from the reference on the card, {r.1} on gpu.soft")
+if r.0!=0 or r.1!=0{
+bad.push("layers Rgba8 {name}: card {r.0}, soft {r.1} bytes differ")
+}
+}
+if d.supports_format(gpu.Format.Bc7){
+for(name,lays)in[("identity",layers.identity()),("fractional",layers.fractional())]{
+let r=layers.scene(d,dir,gpu.Format.Bc7,lays,mut bad)
+io.print("layers Bc7 16 layers, {name}: {r.0} of 16384 bytes differ from the reference on the card, {r.1} on gpu.soft")
+if r.0!=0 or r.1!=0{
+bad.push("layers Bc7 {name}: card {r.0}, soft {r.1} bytes differ")
+}
+}
+}else{
+io.print("layers: this device cannot sample Bc7: the compressed arrays are skipped")
+}
+// A one-layer array is an array: every cell shows its layer 0 whatever the layer says
+match layers.array_of(d,gpu.Format.Rgba8,1,1){
+ok(one)=>{
+match layers.card_draw(d,dir,one,layers.fractional(),"arr_fs"){
+ok(got)=>{
+let n=layers.differ(got,layers.expected([layers.layer_rgba(0)],layers.fractional()))
+io.print("layers one-layer array: {n} of 16384 bytes differ")
+if n!=0{
+bad.push("one-layer array: {n} bytes differ")
+}
+}
+err(e)=>bad.push("one-layer array: {e.text()}")
+}
+d.destroy_image(one)
+}
+err(e)=>bad.push("one-layer array: {e.text()}")
+}
+// Read back by layer: what was written, zeros for a layer never written, one layer written alone keeps the others
+match d.create_image_array(16,16,6,gpu.Format.Rgba8){
+ok(a)=>{
+var allz=true
+for k in 0..6{
+let z=d.read_image_layer(a,k).unwrap()
+if layers.differ(z,layers.zeros(1024))!=0{
+allz=false
+}
+}
+d.write_image_layer(a,4,layers.layer_rgba(4)).unwrap()
+let same=d.read_image_layer(a,4).unwrap()==layers.layer_rgba(4)
+var rest=true
+for k in 0..6{
+if k!=4 and layers.differ(d.read_image_layer(a,k).unwrap(),layers.zeros(1024))!=0{
+rest=false
+}
+}
+d.write_image_layer(a,1,layers.layer_rgba(1)).unwrap()
+let again=d.read_image_layer(a,4).unwrap()==layers.layer_rgba(4) and d.read_image_layer(a,1).unwrap()==layers.layer_rgba(1)
+io.print("layers read back: a new array reads as zeros {allz}, layer 4 as written {same}, the other layers still zero {rest}, two layers kept {again}")
+if not(allz and same and rest and again){
+bad.push("layers read back: zeros {allz}, written {same}, rest {rest}, kept {again}")
+}
+d.destroy_image(a)
+}
+err(e)=>bad.push("create_image_array: {e.text()}")
+}
+if d.supports_format(gpu.Format.Bc7){
+match d.create_image_array(16,16,4,gpu.Format.Bc7){
+ok(a)=>{
+var all=true
+for k in 0..4{
+let blocks=layers.written(gpu.Format.Bc7,k)
+d.write_image_layer(a,k,blocks).unwrap()
+}
+for k in 0..4{
+if d.read_image_layer(a,k).unwrap()!=layers.written(gpu.Format.Bc7,k){
+all=false
+}
+}
+io.print("layers Bc7 blocks read back by layer equal: {all}")
+if not all{
+bad.push("Bc7 layers read back differ")
+}
+d.destroy_image(a)
+}
+err(e)=>bad.push("Bc7 array: {e.text()}")
+}
+}
+// Mip levels of each layer: written with the chain, read by level as `gpu.soft` has them, drawn at level 1 and with the size of the array in the blue and alpha channels
+match layers.array_of(d,gpu.Format.Rgba8,16,3){
+ok(m)=>{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let st=dev.create_texture_array_mips(16,16,16,gpu.Format.Rgba8,gpu.SAMPLE|gpu.COPY_SRC|gpu.COPY_DST,3,"soft").unwrap()
+for k in 0..16{
+q.write_texture_layer(st,k,layers.layer_rgba(k)).unwrap()
+}
+q.generate_mips(st).unwrap()
+var same=true
+for k in 0..16{
+for l in 0..3{
+if d.read_image_layer_level(m,k,l).unwrap()!=q.read_texture_layer_level(st,k,l).unwrap(){
+same=false
+}
+}
+}
+var diffs:List[Int]=[]
+for name in["arrl_fs","arrd_fs"]{
+let c=layers.card_draw(d,dir,m,layers.identity(),name).unwrap()
+diffs.push(layers.differ(c,layers.soft_draw(gpu.Format.Rgba8,16,3,layers.identity(),name)))
+}
+io.print("layers mips 16 layers x 3 levels: levels read back equal gpu.soft's {same}, level 1 drawn {diffs[0]} bytes differ from gpu.soft, size in the shader {diffs[1]}")
+if not same or diffs[0]!=0 or diffs[1]!=0{
+bad.push("mip arrays: levels {same}, drawn {diffs[0]} {diffs[1]}")
+}
+d.destroy_image(m)
+}
+err(e)=>bad.push("mip array: {e.text()}")
+}
+for fallback in[false,true]{
+let more=layers.async_checks(d,dir,fallback)
+for m in more{
+bad.push(m)
+}
+}
+d.simulate_no_transfer_queue(false)
+for m in layers.refusals(d){
+bad.push(m)
+}
+bad
+}
+// Background writes: a block format cut by block rows (levels of 98 by 58 down to 1 by 1, with a chunk of 4 KiB), layers of arrays (all in one transfer), and what the draws and the reads then see.
+fn async_checks(d:vulkan.Device,dir:Str,fallback:Bool)->List[Str]!gpu!fs!io!async{
+var bad:List[Str]=[]
+let name=if fallback{"graphics queue"}else{"transfer queue"}
+d.simulate_no_transfer_queue(fallback)
+d.set_transfer_chunk(4096)
+d.set_transfer_budget(1048576)
+if d.supports_format(gpu.Format.Bc7){
+let w=98
+let h=58
+let n=gpu.mip_count(w,h)
+let chain=texc.mips_bc7(bcgen.soft_noise(w,h),w,h,n,0)
+let levels=layers.split(gpu.Format.Bc7,w,h,n,chain)
+let img=d.create_image_mips(w,h,gpu.Format.Bc7,n).unwrap()
+let p=d.write_image_levels_async(img,levels).unwrap()
+p.take().unwrap()
+var ok_all=true
+for l in 0..n{
+if d.read_image_level(img,l).unwrap()!=levels[l]{
+ok_all=false
+}
+}
+io.print("layers async {name}: a Bc7 {w}x{h} image of {n} levels ({chain.len()} bytes, down to 1x1) written in chunks of 4 KiB reads back equal: {ok_all}")
+if not ok_all{
+bad.push("{name}: async Bc7 levels differ")
+}
+let one=d.create_image(w,h,gpu.Format.Bc7).unwrap()
+d.write_image_async(one,levels[0]).unwrap().take().unwrap()
+if d.read_image(one).unwrap()!=levels[0]{
+bad.push("{name}: async Bc7 level 0 differs")
+}
+d.destroy_image(one)
+d.destroy_image(img)
+}
+for fmt in[gpu.Format.Rgba8,gpu.Format.Bc7]{
+if fmt==gpu.Format.Bc7 and not d.supports_format(fmt){
+continue
+}
+let arr=d.create_image_array_mips(16,16,16,fmt,2).unwrap()
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let st=dev.create_texture_array_mips(16,16,16,fmt,gpu.SAMPLE|gpu.COPY_SRC|gpu.COPY_DST,2,"soft").unwrap()
+var all:List[List[Bytes]]=[]
+for k in 0..16{
+q.write_texture_layer(st,k,layers.written(fmt,k)).unwrap()
+}
+if fmt==gpu.Format.Bc7{
+// the second level of each layer: blocks of the 8 by 8 level
+for k in 0..16{
+let lv1=texc.mips_bc7(layers.layer_rgba(k),16,16,2,0)[256..320]
+q.write_texture_layer_level(st,k,1,lv1).unwrap()
+}
+}else{
+q.generate_mips(st).unwrap()
+}
+for k in 0..16{
+all.push([q.read_texture_layer_level(st,k,0).unwrap(),q.read_texture_layer_level(st,k,1).unwrap()])
+}
+let p=d.write_image_layers_async(arr,all).unwrap()
+p.take().unwrap()
+var same=true
+for k in 0..16{
+for l in 0..2{
+if d.read_image_layer_level(arr,k,l).unwrap()!=all[k][l]{
+same=false
+}
+}
+}
+var px:List[Bytes]=[]
+for k in 0..16{
+px.push(layers.pixels(fmt,k))
+}
+let got=layers.card_draw(d,dir,arr,layers.fractional(),"arr_fs").unwrap()
+let nd=layers.differ(got,layers.expected(px,layers.fractional()))
+// one layer again, alone: the others stay
+let k=7
+let nl=[layers.written(fmt,3),all[3][1]]
+d.write_image_layer_levels_async(arr,k,nl).unwrap().take().unwrap()
+let moved=d.read_image_layer(arr,k).unwrap()==layers.written(fmt,3) and d.read_image_layer(arr,6).unwrap()==layers.written(fmt,6) and d.read_image_layer(arr,8).unwrap()==layers.written(fmt,8)
+io.print("layers async {name}: {fmt.show()} array of 16 layers x 2 levels in one transfer: levels read back equal {same}, drawn {nd} bytes differ from the reference, one layer rewritten alone {moved}")
+if not same or nd!=0 or not moved{
+bad.push("{name}: async {fmt.show()} array: levels {same}, drawn {nd}, one layer {moved}")
+}
+d.destroy_image(arr)
+}
+d.set_transfer_chunk(2097152)
+bad
+}
+// What an array refuses, and what refuses an array.
+fn refusals(d:vulkan.Device)->List[Str]!gpu!io{
+var bad:List[Str]=[]
+var got:List[Str]=[]
+let a=d.create_image_array(8,8,4,gpu.Format.Rgba8).unwrap()
+let p=d.create_image(8,8,gpu.Format.Rgba8).unwrap()
+let px=layers.zeros(8*8*4)
+got.push(layers.code(d.create_image_array(8,8,0,gpu.Format.Rgba8)))
+got.push(layers.code(d.create_image_array(8,8,257,gpu.Format.Rgba8)))
+got.push(layers.code(d.create_image_array(8,8,2,gpu.Format.Depth32F)))
+got.push(layers.code(d.write_image(a,px)))
+got.push(layers.code(d.read_image(a)))
+got.push(layers.code(d.write_image_layer(p,0,px)))
+got.push(layers.code(d.read_image_layer(p,0)))
+got.push(layers.code(d.write_image_layer(a,4,px)))
+got.push(layers.code(d.write_image_layer(a,-1,px)))
+got.push(layers.code(d.read_image_layer(a,4)))
+got.push(layers.code(d.write_image_layer(a,0,layers.zeros(7))))
+got.push(layers.code(d.write_image_async(a,px)))
+got.push(layers.code(d.write_image_layer_async(p,0,px)))
+got.push(layers.code(d.write_image_layer_async(a,9,px)))
+got.push(layers.code(d.write_image_layers_async(a,[[px],[px],[px],[px],[px]])))
+let smp=d.create_sampler(gpu.SamplerDesc.nearest()).unwrap()
+got.push(layers.code(d.create_bind_group([gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Texture}],[vulkan.Bound.Tex(a)])))
+got.push(layers.code(d.create_bind_group([gpu.LayoutEntry{binding:0,kind:gpu.BindKind.TextureArray}],[vulkan.Bound.Tex(p)])))
+got.push(layers.code(d.render([vulkan.ColorAtt{target:a,clear:some(gpu.v4(0.0,0.0,0.0,0.0))}],none,[])))
+let line=got.join(" ")
+io.print("layers refusals: {line}")
+if line!="VK088 VK088 VK087 VK087 VK087 VK087 VK087 VK088 VK088 VK088 VK053 VK087 VK087 VK088 VK088 VK087 VK087 VK087"{
+bad.push("refusals: {line}")
+}
+d.destroy_sampler(smp)
+d.destroy_image(a)
+d.destroy_image(p)
+bad
+}

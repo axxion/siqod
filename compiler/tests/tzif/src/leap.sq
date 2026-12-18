@@ -1,0 +1,160 @@
+// Leap seconds in a TZif file, the zones a database holds and its version (`siq test src/leap.sq`). The "right" files and the "plain" files of
+// `../zones` come from one `zic` run (`tools/make_zones.py`): a right file's times count the leap seconds, a plain file's do not, so the zone
+// read from the right file must answer as the plain one (up to 2027-06-28, where zic stops writing changes into a right file: it expires with the table). The directories are made in memory (`fs.memory()`), so nothing depends on the machine.
+use std.tz
+fn zic(kind:Str,name:Str)->Bytes{
+if kind=="right"{
+match name{
+"UTC"=>comptime embed("../zones/right/UTC")
+"Europe/Paris"=>comptime embed("../zones/right/Europe/Paris")
+"America/New_York"=>comptime embed("../zones/right/America/New_York")
+_=>comptime embed("../zones/right/Asia/Kolkata")
+}
+}else{
+match name{
+"UTC"=>comptime embed("../zones/plain/UTC")
+"Europe/Paris"=>comptime embed("../zones/plain/Europe/Paris")
+"America/New_York"=>comptime embed("../zones/plain/America/New_York")
+_=>comptime embed("../zones/plain/Asia/Kolkata")
+}
+}
+}
+fn zic_names()->List[Str]{
+["UTC","Europe/Paris","America/New_York","Asia/Kolkata"]
+}
+fn load(name:Str,data:Bytes)->tz.Zone{
+tz.from_tzif(name,data).unwrap()
+}
+fn word(d:Bytes,at:Int)->Int{
+d[at]*16777216+d[at+1]*65536+d[at+2]*256+d[at+3]
+}
+// Where the leap table of the 64-bit block of a file with one transition and one kind of time (the file of UTC) lies.
+fn leap_at(d:Bytes,i:Int)->Int{
+let h=44+word(d,32)*5+word(d,36)*6+word(d,40)+word(d,28)*8+word(d,24)+word(d,20)
+h+44+word(d,h+32)*9+word(d,h+36)*6+word(d,h+40)+i*12
+}
+fn with_byte(d:Bytes,pos:Int,v:Int)->Bytes{
+Bytes.join_all([d.slice(0,pos),Bytes.of([v]),d.slice(pos+1,d.len())])
+}
+fn lines()->List[Str]{
+var out:List[Str]=[]
+for n in zic_names(){
+let r=load(n,zic("right",n))
+let p=load(n,zic("plain",n))
+out.push("{n} leaps={r.leaps().len()} plain leaps={p.leaps().len()}")
+var s=777
+for _ in 0..60{
+s=(s*1103515245+12345)%2147483648
+let t=(s%4600000000)-3000000000
+out.push("{n} {t} {r.offset_at(t)} {r.abbrev_at(t)} {r.is_dst_at(t)}")
+}
+for tr in r.transitions(-3000000000,1814140800){
+out.push("{n} T {tr.at} {tr.before} {tr.offset} {tr.abbrev} {tr.dst}")
+}
+}
+for l in load("UTC",zic("right","UTC")).leaps(){
+out.push("L {l.at} {l.total}")
+}
+out
+}
+fn main(){
+for l in lines(){
+print(l)
+}
+}
+test"a right file lists its leap seconds, a plain file none"{
+let l=load("UTC",zic("right","UTC")).leaps()
+assert l.len()==27
+assert l[0]==tz.Leap{at:78796800,total:1}
+assert l[1]==tz.Leap{at:94694400,total:2}
+assert l[26]==tz.Leap{at:1483228800,total:27}
+for i in 0..27{
+assert l[i].total==i+1
+if i>0{
+assert l[i].at>l[i-1].at
+}
+}
+for n in zic_names(){
+assert load(n,zic("plain",n)).leaps().len()==0
+}
+assert tz.zone("UTC").unwrap().leaps().len()==0
+assert tz.from_posix("X","EST5EDT,M3.2.0,M11.1.0").unwrap().leaps().len()==0
+}
+test"a right file answers as the plain file of the same run: the leap seconds are taken out of its times"{
+for n in zic_names(){
+let r=load(n,zic("right",n))
+let p=load(n,zic("plain",n))
+let a=r.transitions(-3000000000,1814140800)
+let b=p.transitions(-3000000000,1814140800)
+assert a.len()==b.len()
+assert a.len()>0 or n=="UTC"
+for i in 0..a.len(){
+assert a[i]==b[i]
+}
+var s=777
+for _ in 0..2000{
+s=(s*1103515245+12345)%2147483648
+let t=(s%4600000000)-3000000000
+assert r.offset_at(t)==p.offset_at(t)
+assert r.abbrev_at(t)==p.abbrev_at(t)
+assert r.is_dst_at(t)==p.is_dst_at(t)
+}
+}
+}
+test"a leap table out of order or with a jump is an error"{
+let d=zic("right","UTC")
+assert tz.from_tzif("X",d).is_ok()
+let a=leap_at(d,0)
+let b=leap_at(d,1)
+// the second record's time made the first one's: not in order
+let same=Bytes.join_all([d.slice(0,b),d.slice(a,a+8),d.slice(b+8,d.len())])
+assert tz.from_tzif("X",same).is_err()
+// the second record's count 6 after the first's 1
+assert tz.from_tzif("X",with_byte(d,b+11,6)).is_err()
+// a first count of 15 * 2^24
+assert tz.from_tzif("X",with_byte(d,a+9,15)).is_err()
+}
+test"damaged leap tables and cuts of right files are an error or a zone, never a trap"{
+let d=zic("right","UTC")
+let from=leap_at(d,0)
+for pos in from..from+27*12{
+for v in[0,1,127,128,255]{
+match tz.from_tzif("X",with_byte(d,pos,v)){
+ok(z)=>{
+let _=z.offset_at(0)
+let _=z.leaps()
+let _=z.transitions(0,2000000000)
+}
+err(_)=>{}
+}
+}
+}
+for n in zic_names(){
+let r=zic("right",n)
+var len=0
+while len<r.len(){
+match tz.from_tzif(n,r.slice(0,len)){
+ok(z)=>{
+let _=z.offset_at(0)
+}
+err(_)=>{}
+}
+len+=29
+}
+}
+}
+test"the zones a database holds, and its version"{
+let t="TZif2xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+let junk="not a zone, not a zone, not a zone, not a zone, not a zone"
+with fs = fs.memory().file("db/UTC",t).file("db/Europe/Paris",t).file("db/Europe/Nope",junk).file("db/zone.tab",t).file("db/posix/Europe/Paris",t).file("db/right/UTC",t).file("db/localtime",t).file("db/posixrules",t).file("db/tzdata.zi","# version 2026f\nR x\n").file("db2/UTC",t).file("db2/Asia/Tokyo",t).file("db2/+VERSION","2024a\n").file("db3/version","hello\n").file("db3/tzdata.zi","# version 99\n"){
+assert tz.zones_in(["db"])==["Europe/Paris","UTC"]
+assert tz.zones_in(["db","db2","nothere"])==["Asia/Tokyo","Europe/Paris","UTC"]
+assert tz.zones_in([]).len()==0
+assert tz.zones_in(["nothere"]).len()==0
+assert tz.db_version(["db"])==some("2026f")
+assert tz.db_version(["db2"])==some("2024a")
+assert tz.db_version(["db3"])==none
+assert tz.db_version(["nothere","db3","db2","db"])==some("2024a")
+assert tz.db_version([]).is_none()
+}
+}

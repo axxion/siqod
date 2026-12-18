@@ -1,0 +1,1792 @@
+// WebSocket (RFC 6455) over std.net and std.tls: a client (`ws://` and `wss://` URLs), a server that upgrades the
+// connections it accepts, and the framing as plain functions on bytes (`parse_frame`, `encode_frame`, `assembler`)
+// that never trap and never allocate more than the size limit. No extensions are offered or accepted, so the reserved
+// bits must be 0. The HTTP exchange that starts a connection is `std.http`'s: its request and response parser reads the
+// head, its client opens the connection (TLS for `wss`), and its server hands a connection over after a 101 so that one
+// port serves HTTP routes and WebSockets (`ws.serve_http`).
+/// Why a WebSocket operation failed.
+@derive(Eq,Show)
+pub enum Err{
+Net(net.Err)
+Tls(tls.Err)
+/// The URL cannot be used: why.
+Url(Str)
+/// The HTTP exchange that starts the connection failed (the peer's answer, or its request, was wrong): why.
+Handshake(Str)
+/// The peer broke the framing rules (the connection is closed with 1002): what was wrong.
+Protocol(Str)
+/// A message is larger than the size limit (closed with 1009).
+TooBig
+/// A text message, or the reason of a close, is not UTF-8 (closed with 1007).
+BadText
+/// The connection is closed, by the close handshake or by the peer.
+Closed
+/// This connection cannot do that (`split` on a stream of an HTTP/2 connection): why.
+Unsupported(Str)
+}
+impl ws.Err{
+/// The error as one line of text (the `Show` text where no sentence says more): `e.text()`, or `"{e}"`.
+pub fn text(self)->Str{
+"{self}"
+}
+/// Whether the error of `Server.accept` is the listener's, so that a loop around `accept` should stop (`serve` does the right thing by itself). Only a `Net` failure that `net.Err.is_fatal` calls fatal is: `accept` gives `Net` only for the listener (a failure of the one connection being upgraded is a `Handshake`, a `Tls` or a `Net(Timeout)` or `Net(Reset)`), so a stray TCP connection, a client that is not a WebSocket one, a bad TLS hello or a peer that goes away is `false` and the loop calls `accept` again.
+pub fn is_fatal(self)->Bool{
+match self{
+Net(e)=>e.is_fatal()
+_=>false
+}
+}
+}
+/// What `recv` hands out: a whole message (fragments are joined), a control frame, or the end.
+@derive(Eq,Show)
+pub enum Msg{
+Text(Str)
+Binary(Bytes)
+/// A ping; the pong is already sent.
+Ping(Bytes)
+Pong(Bytes)
+/// The peer closed: its status code (1005 when it sent none) and reason. The answer is already sent.
+Close(Int,Str)
+}
+/// A frame as it is on the wire, its payload unmasked.
+@derive(Eq,Show)
+pub struct Frame{
+pub fin:Bool
+/// 0 continuation, 1 text, 2 binary, 8 close, 9 ping, 10 pong.
+pub op:Int
+pub payload:Bytes
+}
+/// What a client offers, what a server accepts, and the limits of both.
+pub struct Options{
+/// Subprotocols: a client offers them, a server picks the first one a client offers that is in this list.
+pub protocols:List[Str]
+/// Extra request headers of a client.
+pub headers:List[(Str,Str)]
+/// The `Origin` a client sends (`""`: none).
+pub origin:Str
+/// The `Origin`s a server accepts (empty: any); a request that names another is answered 403 (one with no `Origin`, a program and not a browser, is accepted).
+pub origins:List[Str]
+/// Milliseconds connecting, or waiting for a read or a write, may take (0: no limit).
+pub timeout:Int
+/// Milliseconds a server waits for the client's HTTP request and a TLS handshake, and a client for the connect and the answer to its handshake when `timeout` is 0 (10000 at first; 0 here too: no limit).
+pub handshake_ms:Int
+/// The largest message, and frame, taken in, in bytes (16 MiB at first); a bigger one closes the connection with 1009.
+pub max_size:Int
+/// Messages sent are cut into frames of at most this many bytes (0: one frame).
+pub fragment:Int
+/// How a `wss` server is checked.
+pub tls:tls.Options
+/// WebSocket over HTTP/2 (RFC 8441) for a client: `Off` (at first) is HTTP/1.1's upgrade; `Auto` asks `wss` for `h2` by ALPN and, when the server chooses it and allows extended CONNECT, speaks WebSocket on a stream of that connection (anything else goes on with HTTP/1.1 on a new connection); `Only` fails when it cannot (`ws` is h2c with prior knowledge). A server needs no option: `serve_http` takes both.
+pub h2:http.H2Mode
+}
+/// The defaults.
+pub fn options()->ws.Options{
+ws.Options{protocols:[],headers:[],origin:"",origins:[],timeout:0,handshake_ms:10000,max_size:16777216,fragment:0,tls:tls.options(),h2:http.H2Mode.Off}
+}
+// No frame is longer than this (2^56 bytes), whatever `max_size` says: sums of lengths cannot overflow.
+const LIMIT:Int=72057594037927936
+const GUID:Str="258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+// ------------------------------------------------------------------ frames
+/// The bytes of a frame: `mask` is the four bytes of a client's masking key (`none` for a server).
+pub fn encode_frame(fin:Bool,op:Int,payload:Bytes,mask:Opt[Bytes])->Bytes{
+let n=payload.len()
+var head:List[Int]=[(if fin{128}else{0})|(op&15)]
+let m=match mask{
+some(k)=>if k.len()==4{128}else{0}
+none=>0
+}
+if n<126{
+head.push(m|n)
+}else if n<65536{
+head.push(m|126)
+head.push(n>>8)
+head.push(n&255)
+}else{
+head.push(m|127)
+for i in 0..8{
+head.push((n>>(56-8*i))&255)
+}
+}
+match mask{
+some(k)=>{
+if k.len()==4{
+head.push(k.byte_at(0))
+head.push(k.byte_at(1))
+head.push(k.byte_at(2))
+head.push(k.byte_at(3))
+return Bytes.of(head).plus(ws.xor_mask(payload,k))
+}
+}
+none=>{}
+}
+Bytes.of(head).plus(payload)
+}
+// The bytes xor the key's four bytes in turn.
+fn xor_mask(data:Bytes,key:Bytes)->Bytes{
+let n=data.len()
+if n==0 or key.len()!=4{
+return data
+}
+let k=[key.byte_at(0),key.byte_at(1),key.byte_at(2),key.byte_at(3)]
+var out:List[Int]=List.with_capacity(n)
+for i in 0..n{
+out.push(data.byte_at(i)^k[i&3])
+}
+Bytes.of(out)
+}
+// What the first bytes of a frame say.
+struct Head{
+fin:Bool
+op:Int
+len:Int
+// The bytes before the payload.
+size:Int
+key:Bytes
+}
+// The head of the frame at `at`: `none` while too few bytes are there to tell. A client's frames must be masked
+// (`want_masked`) and a server's not; the length is checked before the payload is waited for.
+fn header(b:Bytes,at:Int,want_masked:Bool,max:Int)->Res[Opt[ws.Head],ws.Err]{
+if at<0 or at>b.len(){
+return err(ws.Err.Protocol("a frame position outside the data"))
+}
+let avail=b.len()-at
+if avail<2{
+return ok(none)
+}
+let b0=b.byte_at(at)
+let b1=b.byte_at(at+1)
+if(b0>>4)&7!=0{
+return err(ws.Err.Protocol("reserved bits set, and no extension was agreed"))
+}
+let op=b0&15
+if(op>2 and op<8)or op>10{
+return err(ws.Err.Protocol("unknown opcode {op}"))
+}
+let masked=(b1&128)!=0
+if masked!=want_masked{
+return err(ws.Err.Protocol(if want_masked{"a frame from a client is not masked"}else{"a frame from a server is masked"}))
+}
+let l7=b1&127
+let ext=if l7==126{2}else if l7==127{8}else{0}
+if avail<2+ext{
+return ok(none)
+}
+var len=l7
+if ext==2{
+len=b.byte_at(at+2)*256+b.byte_at(at+3)
+if len<126{
+return err(ws.Err.Protocol("a length written in more bytes than it needs"))
+}
+}else if ext==8{
+if b.byte_at(at+2)>=128{
+return err(ws.Err.Protocol("a length with the top bit set"))
+}
+len=0
+for i in 0..8{
+len=len*256+b.byte_at(at+2+i)
+}
+if len<65536{
+return err(ws.Err.Protocol("a length written in more bytes than it needs"))
+}
+}
+let fin=(b0&128)!=0
+if op>=8 and(not fin or len>125){
+return err(ws.Err.Protocol("a control frame that is fragmented or longer than 125 bytes"))
+}
+if len>max or len>ws.LIMIT{
+return err(ws.Err.TooBig)
+}
+let size=2+ext+(if masked{4}else{0})
+if avail<size{
+return ok(none)
+}
+let key=if masked{b[at+2+ext..at+size]}else{Bytes.of([])}
+ok(some(ws.Head{fin:fin,op:op,len:len,size:size,key:key}))
+}
+/// The frame that starts at `at` in `data` and the position after it, or `none` while the bytes are not all there.
+/// `from_client` says who sent it (a client's frames are masked, a server's are not); a payload over `max` bytes, a
+/// reserved bit, an unknown opcode, an oversized or fragmented control frame and a length that is not the shortest
+/// are errors, found before the payload is waited for.
+pub fn parse_frame(data:Bytes,at:Int,from_client:Bool,max:Int)->Res[Opt[(ws.Frame,Int)],ws.Err]{
+match ws.header(data,at,from_client,max)?{
+some(h)=>{
+let end=at+h.size+h.len
+if data.len()<end{
+return ok(none)
+}
+let body=data[at+h.size..end]
+let payload=if from_client{ws.xor_mask(body,h.key)}else{body}
+ok(some((ws.Frame{fin:h.fin,op:h.op,payload:payload},end)))
+}
+none=>ok(none)
+}
+}
+// Whether `code` may be in a close frame: 1000 to 1003, 1007 to 1014 and 3000 to 4999.
+fn valid_close(code:Int)->Bool{
+(code>=1000 and code<=1003)or(code>=1007 and code<=1014)or(code>=3000 and code<=4999)
+}
+// Where an unfinished (so far valid) UTF-8 sequence at the end of `b` begins, else its length.
+fn utf8_tail(b:Bytes)->Int{
+let n=b.len()
+var back=1
+while back<=3 and back<=n{
+let i=n-back
+let x=b.byte_at(i)
+if x>=128 and x<192{
+back+=1
+continue
+}
+let need=if x>=240 and x<=244{3}else if x>=224 and x<240{2}else if x>=194 and x<224{1}else{0}
+if need>back-1{
+return i
+}
+return n
+}
+n
+}
+// Whether the unfinished sequence of `b` from `cut` can still become a character (its second byte is in the range its
+// first allows), so a text that no continuation can save is refused at once.
+fn tail_ok(b:Bytes,cut:Int)->Bool{
+let n=b.len()
+if cut>=n{
+return true
+}
+let lead=b.byte_at(cut)
+if cut+1<n{
+let x=b.byte_at(cut+1)
+let lo=if lead==224{160}else if lead==240{144}else{128}
+let hi=if lead==237{159}else if lead==244{143}else{191}
+if x<lo or x>hi{
+return false
+}
+}
+true
+}
+/// Joins frames into messages, checking what the standard asks of the sequence: a continuation needs a message to
+/// continue, a new message cannot start in the middle of one, control frames may come between fragments, text is UTF-8
+/// (checked fragment by fragment), a close frame holds a valid code and a UTF-8 reason, the whole stays within `max`.
+pub struct Asm{
+priv kind:Int
+priv parts:List[Bytes]
+// The last frames' payloads, joined into `parts` every 256 frames (a message of a million one-byte frames stays small).
+priv small:List[Bytes]
+priv total:Int
+// The bytes of an unfinished character at the end of the text so far.
+priv carry:Bytes
+priv max:Int
+}
+/// A new assembler for messages of at most `max` bytes.
+pub fn assembler(max:Int)->ws.Asm{
+ws.Asm{kind:0,parts:[],small:[],total:0,carry:Bytes.of([]),max:max}
+}
+impl ws.Asm{
+/// The message `f` completes, if it does; an error leaves the assembler as it was.
+pub fn push(mut self,f:ws.Frame)->Res[Opt[ws.Msg],ws.Err]{
+if f.op>=8{
+return self.control(f)
+}
+if f.op==0{
+if self.kind==0{
+return err(ws.Err.Protocol("a continuation frame with no message to continue"))
+}
+}else{
+if self.kind!=0{
+return err(ws.Err.Protocol("a new message starts in the middle of another"))
+}
+}
+if self.total+f.payload.len()>self.max{
+return err(ws.Err.TooBig)
+}
+let kind=if f.op==0{self.kind}else{f.op}
+var carry=self.carry
+if kind==1{
+let all=carry.plus(f.payload)
+let cut=ws.utf8_tail(all)
+if not all[0..cut].is_utf8()or not ws.tail_ok(all,cut){
+return err(ws.Err.BadText)
+}
+carry=all[cut..all.len()]
+if f.fin and not carry.is_empty(){
+return err(ws.Err.BadText)
+}
+}
+self.kind=kind
+self.carry=carry
+self.total+=f.payload.len()
+self.small.push(f.payload)
+if self.small.len()>=256{
+self.parts.push(Bytes.join_all(self.small))
+self.small=[]
+}
+if not f.fin{
+return ok(none)
+}
+let whole=Bytes.join_all(self.parts+self.small)
+self.kind=0
+self.parts=[]
+self.small=[]
+self.total=0
+self.carry=Bytes.of([])
+if kind==1{
+return match whole.text(){
+some(t)=>ok(some(ws.Msg.Text(t)))
+none=>err(ws.Err.BadText)
+}
+}
+ok(some(ws.Msg.Binary(whole)))
+}
+fn control(self,f:ws.Frame)->Res[Opt[ws.Msg],ws.Err]{
+if f.op==9{
+return ok(some(ws.Msg.Ping(f.payload)))
+}
+if f.op==10{
+return ok(some(ws.Msg.Pong(f.payload)))
+}
+let p=f.payload
+if p.is_empty(){
+return ok(some(ws.Msg.Close(1005,"")))
+}
+if p.len()==1{
+return err(ws.Err.Protocol("a close frame with one byte"))
+}
+let code=p.byte_at(0)*256+p.byte_at(1)
+if not ws.valid_close(code){
+return err(ws.Err.Protocol("the close code {code} may not be sent"))
+}
+match p[2..p.len()].text(){
+some(reason)=>ok(some(ws.Msg.Close(code,reason)))
+none=>err(ws.Err.BadText)
+}
+}
+}
+// ------------------------------------------------------------------ SHA-1 (for the handshake only)
+const M32:Int=4294967295
+fn rotl(x:Int,n:Int)->Int{
+((x<<n)|(x>>(32-n)))&ws.M32
+}
+fn sha1(data:Bytes)->Bytes{
+var h=[1732584193,4023233417,2562383102,271733878,3285377520]
+var msg=data.to_list()
+msg.push(128)
+while msg.len()%64!=56{
+msg.push(0)
+}
+let bits=data.len()*8
+for i in 0..8{
+msg.push((bits>>(56-8*i))&255)
+}
+var block=0
+while block<msg.len(){
+var w:List[Int]=List.with_capacity(80)
+for i in 0..16{
+let at=block+4*i
+w.push((msg[at]<<24)|(msg[at+1]<<16)|(msg[at+2]<<8)|msg[at+3])
+}
+for i in 16..80{
+w.push(ws.rotl(w[i-3]^w[i-8]^w[i-14]^w[i-16],1))
+}
+var a=h[0]
+var b=h[1]
+var c=h[2]
+var d=h[3]
+var e=h[4]
+for i in 0..80{
+let f=if i<20{(b&c)|((b^ws.M32)&d)}else if i<40{b^c^d}else if i<60{(b&c)|(b&d)|(c&d)}else{b^c^d}
+let k=if i<20{1518500249}else if i<40{1859775393}else if i<60{2400959708}else{3395469782}
+let t=(ws.rotl(a,5)+f+e+k+w[i])&ws.M32
+e=d
+d=c
+c=ws.rotl(b,30)
+b=a
+a=t
+}
+h=[(h[0]+a)&ws.M32,(h[1]+b)&ws.M32,(h[2]+c)&ws.M32,(h[3]+d)&ws.M32,(h[4]+e)&ws.M32]
+block+=64
+}
+var out:List[Int]=[]
+for x in h{
+out.push((x>>24)&255)
+out.push((x>>16)&255)
+out.push((x>>8)&255)
+out.push(x&255)
+}
+Bytes.of(out)
+}
+/// The `Sec-WebSocket-Accept` answer to a `Sec-WebSocket-Key`.
+pub fn accept_key(key:Str)->Str{
+base64.encode_bytes(ws.sha1((key+ws.GUID).to_bytes()),false)
+}
+// ------------------------------------------------------------------ HTTP headers
+// How many headers are called `name`.
+fn count_header(headers:List[(Str,Str)],name:Str)->Int{
+let want=name.lower()
+var n=0
+for(k,_v)in headers{
+if k.lower()==want{
+n+=1
+}
+}
+n
+}
+// The comma-separated items of every header called `name`, trimmed (and in lower case when `fold`).
+fn items(headers:List[(Str,Str)],name:Str,fold:Bool)->List[Str]{
+let want=name.lower()
+var out:List[Str]=[]
+for(k,v)in headers{
+if k.lower()==want{
+for t in v.split(","){
+let x=t.trim()
+if x!=""{
+out.push(if fold{x.lower()}else{x})
+}
+}
+}
+}
+out
+}
+// Whether `text` is a token of RFC 9110 (a subprotocol, a header name).
+fn is_token(text:Str)->Bool{
+if text==""{
+return false
+}
+for b in text.bytes(){
+let ok=(b>=48 and b<=57)or(b>=65 and b<=90)or(b>=97 and b<=122)or b==33 or(b>=35 and b<=39)or b==42 or b==43 or b==45 or b==46 or b==94 or b==95 or b==96 or b==124 or b==126
+if not ok{
+return false
+}
+}
+true
+}
+fn clean(text:Str)->Bool{
+not text.contains("\r")and not text.contains("\n")
+}
+// ------------------------------------------------------------------ the connection
+/// A WebSocket connection. Its methods change it, so keep it in a `var`. Not for two tasks at once.
+pub struct Conn{
+priv c:net.Conn
+priv t:Opt[tls.Conn]
+priv buf:Bytes
+priv pos:Int
+priv server:Bool
+priv asm:ws.Asm
+priv max:Int
+priv fragment:Int
+priv limit:Int
+priv sent_close:Bool
+priv dead:Bool
+priv sub:Str
+priv target:Str
+priv headers:List[(Str,Str)]
+// A connection over a stream of an HTTP/2 connection (RFC 8441): the bytes go through it and not through `c` and `t`.
+priv h:Opt[http.H2Tunnel]
+// A server: what answers the other requests of the HTTP/2 connection while this one is read (`serving`).
+priv svc:Opt[|http.Request|->http.Response!net]
+// A connection that `split` cut in two: what the halves share, and the transport of TLS as one half of it.
+priv link:Opt[ws.Link]
+priv th:Opt[tls.Half]
+// A connection that an `http.Server` took over (`take`): the mode of the server, 1 once it is going away (`Server.shutdown`): `recv` then sends the close frame 1001 and goes on reading until the peer's close; 2 once the grace is over: `recv` ends the connection.
+priv going:Opt[Atomic[Int]]
+}
+// A mode of the server that no flag stops at.
+const STOP_OFF:Int=1000000
+// What the two halves of a split connection share: `closing` and `over` go from 0 to 1 and never back (a close frame went out, from either half; the connection is over); `wl` is the write lock (0 free, 1 held), taken for a whole message so that frames of two messages never mix.
+struct Link{
+closing:Atomic[Int]
+over:Atomic[Int]
+wl:Atomic[Int]
+}
+// A TLS failure of the socket is the socket's failure, as without TLS.
+fn from_tls(e:tls.Err)->ws.Err{
+match e{
+tls.Err.Net(n)=>ws.Err.Net(n)
+_=>ws.Err.Tls(e)
+}
+}
+// What a failed HTTP exchange is for a WebSocket: the socket's or TLS's failure as it is, a peer that did not speak HTTP as a handshake failure.
+fn from_http(e:http.Err)->ws.Err{
+match e{
+http.Err.Net(n)=>ws.Err.Net(n)
+http.Err.Tls(t)=>ws.from_tls(t)
+http.Err.Url(u)=>ws.Err.Url(u)
+http.Err.Bad(why)=>ws.Err.Handshake(why)
+}
+}
+// What a failed read or write on a tunnel is: the socket's or TLS's failure as it is, any other failure of the stream the connection's end.
+fn from_stream(e:http.Err)->ws.Err{
+match e{
+http.Err.Net(n)=>ws.Err.Net(n)
+http.Err.Tls(t)=>ws.from_tls(t)
+_=>ws.Err.Net(net.Err.Reset)
+}
+}
+fn new_conn(c:net.Conn,t:Opt[tls.Conn],server:Bool,o:ws.Options)->ws.Conn{
+ws.Conn{c:c,t:t,buf:Bytes.of([]),pos:0,server:server,asm:ws.assembler(o.max_size),max:o.max_size,fragment:o.fragment,limit:o.timeout,sent_close:false,dead:false,sub:"",target:"",headers:[],h:none,svc:none,link:none,th:none,going:none}
+}
+impl ws.Conn{
+/// The subprotocol that was agreed (`""`: none).
+pub fn protocol(self)->Str{
+self.sub
+}
+/// On a server's connection: the path and query of the request, and its headers.
+pub fn request_path(self)->Str{
+self.target
+}
+pub fn request_headers(self)->List[(Str,Str)]{
+self.headers
+}
+/// A header of the request (any case of the name), the first one.
+pub fn request_header(self,name:Str)->Opt[Str]{
+http.find_header(self.headers,name)
+}
+/// A server's connection that answers the other requests of its HTTP/2 connection with `routes` while it waits in `recv` or `send_*` (`serve_http` does it: without, they wait until the handler returns). `routes` is kept by the connection, so it may not change the variables of the function around it (keep the state in a `Shared`); on an HTTP/1.1 connection it does nothing.
+pub fn serving[e](self,routes:|http.Request|->http.Response!e)->ws.Conn{
+var w=self
+w.svc=some(routes)
+w
+}
+/// Whether the connection is a stream of an HTTP/2 connection (RFC 8441).
+pub fn over_h2(self)->Bool{
+self.h.is_some()
+}
+/// Ordinary requests on the HTTP/2 connection this WebSocket is a stream of, as `http.Client.send_all` does: they are answered while the WebSocket stays open (what it receives meanwhile is kept for `recv`). Every call fails when the connection is not HTTP/2.
+pub fn send_all(self,calls:List[http.Call])->List[Res[http.Response,http.Err]]!net{
+match self.h{
+some(h)=>h.send_all(calls)
+none=>calls.map(|_c|err(http.Err.Bad(http.NO_H2)))
+}
+}
+/// After the WebSocket has ended (`close`, `abort`, a failed `recv`): gives the HTTP/2 connection back to `client` for later requests, when it came from `connect_on` and is still good. Does nothing on another connection.
+pub fn release(self,mut client:http.Client)!net{
+match self.h{
+some(h)=>h.release(mut client)
+none=>{}
+}
+}
+/// Whether the connection is closed (the close handshake ended or `recv` failed).
+pub fn is_closed(self)->Bool{
+self.over()
+}
+/// The connection, its reads and writes failing with `Net(Timeout)` after `ms` milliseconds (0: no limit). A read that
+/// timed out can be tried again: what came is kept.
+pub fn with_timeout(self,ms:Int)->ws.Conn{
+var w=self
+w.set_limit(ms)
+w
+}
+/// The connection taking in messages of at most `n` bytes.
+pub fn with_max_size(self,n:Int)->ws.Conn{
+var w=self
+w.max=n
+w.asm=ws.assembler(n)
+w
+}
+/// The connection cutting what it sends into frames of at most `n` bytes (0: one frame).
+pub fn with_fragment_size(self,n:Int)->ws.Conn{
+var w=self
+w.fragment=n
+w
+}
+// Whether a close frame went out, from this half or the other.
+fn closing(self)->Bool{
+if self.sent_close{
+return true
+}
+match self.link{
+some(l)=>l.closing.load()==1
+none=>false
+}
+}
+fn mark_close(mut self){
+self.sent_close=true
+match self.link{
+some(l)=>l.closing.store(1)
+none=>{}
+}
+}
+// Whether the connection is over, for this half or the other.
+fn over(self)->Bool{
+if self.dead{
+return true
+}
+match self.link{
+some(l)=>l.over.load()==1
+none=>false
+}
+}
+// The write lock of a split connection; a connection that is not split has none (and always has it). The holder may be blocked in a write, so a wait for it lets the other tasks run until the socket can be written, and ends (false) when the connection is over (unless `even_over`) or after `ms` milliseconds.
+fn lock_within(self,ms:Int,even_over:Bool)->Bool!net{
+match self.link{
+some(l)=>{
+let until=task.sys_now()+ms*1000000
+while not l.wl.compare_exchange(0,1){
+if(l.over.load()==1 and not even_over)or task.sys_now()>until{
+return false
+}
+let _w=self.pause_for_lock(until)
+}
+true
+}
+none=>true
+}
+}
+fn pause_for_lock(self,until:Int)->Res[(),net.Err]!net{
+// A wait on a socket that was closed meanwhile is not woken again: look again every 50 ms.
+let soon=task.sys_now()+50000000
+self.c.pause_write(if soon<until{soon}else{until})
+}
+fn unlock(self){
+match self.link{
+some(l)=>l.wl.store(0)
+none=>{}
+}
+}
+fn set_limit(mut self,ms:Int){
+self.limit=ms
+match self.th{
+some(t)=>{
+self.th=some(t.with_timeout(ms))
+self.c=self.c.with_timeout(ms)
+return
+}
+none=>{}
+}
+match self.h{
+some(h)=>{
+h.set_timeout(ms)
+return
+}
+none=>{}
+}
+self.c=self.c.with_timeout(ms)
+match self.t{
+some(t)=>{
+self.t=some(t.with_timeout(ms))
+}
+none=>{}
+}
+}
+// ---- raw bytes
+fn read_raw(mut self)->Res[Bytes,ws.Err]!net{
+match self.th{
+some(t)=>{
+var x=t
+let got=x.read_bytes()
+self.th=some(x)
+return match got{
+ok(b)=>ok(b)
+err(tls.Err.Truncated)=>ok(Bytes.of([]))
+err(e)=>err(ws.from_tls(e))
+}
+}
+none=>{}
+}
+match self.h{
+some(h0)=>{
+// A server's connection that is going away cuts the wait for bytes (see `going`).
+let h=match self.going{
+some(a)=>h0.with_stop(a,if self.closing(){2}else{1})
+none=>h0
+}
+let got=match self.svc{
+some(f)=>h.read_with(f)
+none=>h.read()
+}
+return match got{
+ok(b)=>ok(b)
+err(e)=>err(ws.from_stream(e))
+}
+}
+none=>{}
+}
+match self.going{
+some(a)=>{
+// A read that has to wait ends when the server begins to go away (to give up, after our close frame).
+let at=if self.closing(){2}else{1}
+self.c=self.c.with_stop(a,at)
+match self.t{
+some(t)=>{
+self.t=some(t.with_stop(a,at))
+}
+none=>{}
+}
+}
+none=>{}
+}
+let off=self.read_plain()
+match self.going{
+some(a)=>{
+self.c=self.c.with_stop(a,ws.STOP_OFF)
+match self.t{
+some(t)=>{
+self.t=some(t.with_stop(a,ws.STOP_OFF))
+}
+none=>{}
+}
+}
+none=>{}
+}
+off
+}
+fn read_plain(mut self)->Res[Bytes,ws.Err]!net{
+match self.t{
+some(t)=>{
+var x=t
+let got=x.read_bytes()
+self.t=some(x)
+match got{
+ok(b)=>ok(b)
+// WebSocket ends with its own close handshake, so a transport that closes without a close_notify is the peer dropping the connection, as without TLS (an end here): no message is ever delivered cut short.
+err(tls.Err.Truncated)=>ok(Bytes.of([]))
+err(e)=>err(ws.from_tls(e))
+}
+}
+none=>ok(self.c.read_bytes()?)
+}
+}
+fn write_raw(mut self,data:Bytes)->Res[(),ws.Err]!net{
+match self.th{
+some(t)=>{
+return match t.write_bytes(data){
+ok(_)=>ok(())
+err(e)=>err(ws.from_tls(e))
+}
+}
+none=>{}
+}
+match self.h{
+some(h)=>{
+let done=match self.svc{
+some(f)=>h.write_with(data,f)
+none=>h.write(data)
+}
+return match done{
+ok(_)=>ok(())
+err(e)=>err(ws.from_stream(e))
+}
+}
+none=>{}
+}
+match self.t{
+some(t)=>{
+var x=t
+let done=x.write_bytes(data)
+self.t=some(x)
+match done{
+ok(_)=>ok(())
+err(e)=>err(ws.from_tls(e))
+}
+}
+none=>ok(self.c.write_bytes(data)?)
+}
+}
+// At least `min` bytes in the buffer from `pos`: false when the peer closed first. What was read stays in the buffer when
+// reading fails (a timeout).
+fn fill(mut self,min:Int)->Res[Bool,ws.Err]!net{
+let have=self.buf.len()-self.pos
+if have>=min{
+return ok(true)
+}
+var parts=[self.buf[self.pos..self.buf.len()]]
+var got=have
+loop{
+match self.read_raw(){
+ok(more)=>{
+if more.is_empty(){
+self.buf=Bytes.join_all(parts)
+self.pos=0
+return ok(false)
+}
+parts.push(more)
+got+=more.len()
+if got>=min{
+self.buf=Bytes.join_all(parts)
+self.pos=0
+return ok(true)
+}
+}
+err(e)=>{
+self.buf=Bytes.join_all(parts)
+self.pos=0
+return err(e)
+}
+}
+}
+}
+// ---- frames in
+// The next frame: `none` when the peer closed between frames.
+fn next_frame(mut self)->Res[Opt[ws.Frame],ws.Err]!net{
+loop{
+let h=ws.header(self.buf,self.pos,self.server,self.max)?
+match h{
+some(h)=>{
+if not self.fill(h.size+h.len)?{
+return err(ws.Err.Protocol("the connection ended inside a frame"))
+}
+let from=self.pos+h.size
+let body=self.buf[from..from+h.len]
+self.pos=from+h.len
+return ok(some(ws.Frame{fin:h.fin,op:h.op,payload:if self.server{ws.xor_mask(body,h.key)}else{body}}))
+}
+none=>{
+let n=self.buf.len()-self.pos
+if not self.fill(n+1)?{
+if n==0{
+return ok(none)
+}
+return err(ws.Err.Protocol("the connection ended inside a frame"))
+}
+}
+}
+}
+}
+/// The next message or control frame. A ping is answered before it is returned; a close is answered and the connection
+/// closed (the next call fails with `Closed`). A peer that breaks the rules gets a close frame with 1002, 1007 or 1009 and
+/// the error is returned. Never traps, whatever the peer sends.
+pub fn recv(mut self)->Res[ws.Msg,ws.Err]!net{
+loop{
+if self.over(){
+return err(ws.Err.Closed)
+}
+match self.going{
+some(a)=>{
+let m=a.load()
+if m>=1 and not self.closing(){
+// The server is going away: 1001, and the peer's answer is waited for (the grace of the server ends the wait).
+let _w=self.write_frame(true,8,Bytes.of([3,233]))
+self.mark_close()
+}
+if m>=2{
+self.finish()
+return err(ws.Err.Closed)
+}
+}
+none=>{}
+}
+// After a close frame of ours (the writer's), the peer's answer is waited for at most 5 s when there is no other limit.
+if self.limit==0 and self.link.is_some()and self.closing(){
+self.set_limit(5000)
+}
+match self.next_frame(){
+ok(some(f))=>{
+match self.asm.push(f){
+ok(some(m))=>{
+return self.answer(m)
+}
+ok(none)=>{}
+err(e)=>{
+return self.fail(e)
+}
+}
+}
+ok(none)=>{
+self.finish()
+return err(ws.Err.Closed)
+}
+err(e)=>{
+let woken=match e{
+ws.Err.Net(net.Err.Timeout)=>self.drain_flagged()
+_=>false
+}
+if woken{
+continue
+}
+return match e{
+ws.Err.Protocol(_)=>self.fail(e)
+ws.Err.TooBig=>self.fail(e)
+ws.Err.BadText=>self.fail(e)
+ws.Err.Net(net.Err.Reset)=>{
+self.finish()
+err(ws.Err.Closed)
+}
+ws.Err.Net(net.Err.Timeout)=>{
+if self.link.is_some()and self.closing(){
+self.finish()
+err(ws.Err.Closed)
+}else{
+err(e)
+}
+}
+_=>{
+// The other half ended the connection while this one waited.
+if self.over(){
+err(ws.Err.Closed)
+}else{
+err(e)
+}
+}
+}
+}
+}
+}
+}
+// Whether the server's mode asks `recv` to look again: it is going away and no close frame went out, or it is done waiting.
+fn drain_flagged(self)->Bool{
+match self.going{
+some(a)=>{
+let at=if self.closing(){2}else{1}
+a.load()>=at
+}
+none=>false
+}
+}
+fn answer(mut self,m:ws.Msg)->Res[ws.Msg,ws.Err]!net{
+match m{
+ws.Msg.Ping(p)=>{
+if not self.closing(){
+let _w=self.write_frame(true,10,p)
+}
+}
+ws.Msg.Close(code,_why)=>{
+if not self.closing(){
+let _w=self.write_frame(true,8,if code==1005{Bytes.of([])}else{Bytes.of([code>>8,code&255])})
+self.mark_close()
+}
+self.finish()
+}
+_=>{}
+}
+ok(m)
+}
+// A broken peer: close with the code its fault asks for.
+fn fail(mut self,e:ws.Err)->Res[ws.Msg,ws.Err]!net{
+let code=match e{
+ws.Err.TooBig=>1009
+ws.Err.BadText=>1007
+_=>1002
+}
+if not self.closing(){
+let _w=self.write_frame(true,8,Bytes.of([code>>8,code&255]))
+self.mark_close()
+}
+self.finish()
+err(e)
+}
+// Ends the connection: the write side, what the peer still sends (briefly: closing with unread data resets the connection
+// and the peer may lose our last frame), then the socket.
+fn finish(mut self)!net{
+if self.over(){
+self.dead=true
+return
+}
+self.dead=true
+// No frame is half written when the socket goes: a write that is under way gets a quarter of a second to end, and none starts after the flag.
+let held=self.lock_within(250,true)
+match self.link{
+some(l)=>l.over.store(1)
+none=>{}
+}
+self.finish_wire()
+if held{
+self.unlock()
+}
+}
+fn finish_wire(mut self)!net{
+match self.th{
+some(t)=>{
+var x=t.with_timeout(100)
+var left=64
+while left>0{
+left-=1
+match x.read_bytes(){
+ok(b)=>{
+if b.is_empty(){
+left=0
+}
+}
+err(_)=>{
+left=0
+}
+}
+}
+x.close()
+return
+}
+none=>{}
+}
+match self.h{
+some(h)=>{
+// A stream: it is ended (END_STREAM) and the connection goes on.
+h.finish()
+return
+}
+none=>{}
+}
+match self.t{
+some(t)=>{
+// TLS cannot close one direction and go on reading: read what is still coming until the line is quiet, then close.
+var x=t.with_timeout(100)
+var left=64
+while left>0{
+left-=1
+match x.read_bytes(){
+ok(b)=>{
+if b.is_empty(){
+left=0
+}
+}
+err(_)=>{
+left=0
+}
+}
+}
+x.close()
+}
+none=>{
+self.c.shutdown()
+let quick=self.c.with_timeout(500)
+var left=64
+while left>0{
+left-=1
+match quick.read_bytes(){
+ok(b)=>{
+if b.is_empty(){
+left=0
+}
+}
+err(_)=>{
+left=0
+}
+}
+}
+self.c.close()
+}
+}
+}
+// ---- frames out
+fn write_frame(mut self,fin:Bool,op:Int,payload:Bytes)->Res[(),ws.Err]!net{
+if not self.lock_within(30000,false){
+return err(self.lock_failed())
+}
+let r=self.write_frame_held(fin,op,payload)
+self.unlock()
+r
+}
+// Why the write lock could not be had: the connection is over, or the holder has not got a write done in the time.
+fn lock_failed(self)->ws.Err{
+if self.over(){
+ws.Err.Closed
+}else{
+ws.Err.Net(net.Err.Timeout)
+}
+}
+// One frame, the write lock (if any) held by the caller: a connection that is over takes no frame.
+fn write_frame_held(mut self,fin:Bool,op:Int,payload:Bytes)->Res[(),ws.Err]!net{
+if self.over(){
+return err(ws.Err.Closed)
+}
+let key=if self.server{none}else{some(net.sys_random(4))}
+self.write_raw(ws.encode_frame(fin,op,payload,key))
+}
+fn write_message(mut self,op:Int,data:Bytes)->Res[(),ws.Err]!net{
+if self.closing()or self.over(){
+return err(ws.Err.Closed)
+}
+let n=data.len()
+if self.fragment<=0 or n<=self.fragment{
+return self.write_frame(true,op,data)
+}
+if not self.lock_within(30000,false){
+return err(self.lock_failed())
+}
+var at=0
+var first=true
+var res:Res[(),ws.Err]=ok(())
+while at<n and res.is_ok(){
+let end=if at+self.fragment<n{at+self.fragment}else{n}
+res=self.write_frame_held(end==n,if first{op}else{0},data[at..end])
+first=false
+at=end
+}
+self.unlock()
+res
+}
+/// Sends a text message.
+pub fn send_text(mut self,text:Str)->Res[(),ws.Err]!net{
+self.write_message(1,text.to_bytes())
+}
+/// Sends a binary message.
+pub fn send_binary(mut self,data:Bytes)->Res[(),ws.Err]!net{
+self.write_message(2,data)
+}
+/// Sends one message as these frames (the first carries the type, the rest are continuations); the parts of a text
+/// must join to UTF-8, and may split a character.
+pub fn send_fragments(mut self,binary:Bool,parts:List[Bytes])->Res[(),ws.Err]!net{
+if self.closing()or self.over(){
+return err(ws.Err.Closed)
+}
+if parts.is_empty(){
+return self.write_frame(true,if binary{2}else{1},Bytes.of([]))
+}
+if not self.lock_within(30000,false){
+return err(self.lock_failed())
+}
+var res:Res[(),ws.Err]=ok(())
+var i=0
+while i<parts.len()and res.is_ok(){
+res=self.write_frame_held(i==parts.len()-1,if i==0{if binary{2}else{1}}else{0},parts[i])
+i+=1
+}
+self.unlock()
+res
+}
+/// Sends a ping (up to 125 bytes); the peer's pong comes from `recv`.
+pub fn ping(mut self,data:Bytes)->Res[(),ws.Err]!net{
+if data.len()>125{
+return err(ws.Err.Protocol("a ping of more than 125 bytes"))
+}
+if self.closing(){
+return err(ws.Err.Closed)
+}
+self.write_frame(true,9,data)
+}
+/// Sends an unasked pong (up to 125 bytes).
+pub fn pong(mut self,data:Bytes)->Res[(),ws.Err]!net{
+if data.len()>125{
+return err(ws.Err.Protocol("a pong of more than 125 bytes"))
+}
+if self.closing(){
+return err(ws.Err.Closed)
+}
+self.write_frame(true,10,data)
+}
+/// Closes with the close handshake: sends `code` (1000 for a normal end; 1005 sends none) and `reason` (up to 123 bytes),
+/// reads until the peer's close arrives (messages that come first are dropped, at most 1,024 of them; each wait is at most the time
+/// limit of the connection, 5 seconds when there is none) and closes the socket. `Err(Protocol)` when the code or the reason cannot be sent.
+pub fn close(mut self,code:Int,reason:Str)->Res[(),ws.Err]!net{
+if self.over(){
+return ok(())
+}
+if code!=1005 and not ws.valid_close(code){
+return err(ws.Err.Protocol("the close code {code} may not be sent"))
+}
+if reason.byte_len()>123 or(code==1005 and reason!=""){
+return err(ws.Err.Protocol("a close reason of more than 123 bytes, or one with no code"))
+}
+if not self.closing(){
+let body=if code==1005{Bytes.of([])}else{Bytes.of([code>>8,code&255]).plus(reason.to_bytes())}
+self.write_frame(true,8,body)?
+self.mark_close()
+}
+if self.limit==0{
+self.set_limit(5000)
+}
+var left=1024
+while left>0{
+left-=1
+match self.recv(){
+ok(ws.Msg.Close(_c,_r))=>break
+ok(_)=>{}
+err(_)=>break
+}
+}
+self.finish()
+ok(())
+}
+/// Cuts the connection in two so that one task reads while another writes: `(reader, writer)`, both `Send`. The connection must not be used after this (it is moved). Fails with `Unsupported` for a stream of an HTTP/2 connection (its connection is lent to one task at a time) and for a connection that is split already, and with `Closed` for one that is over. What was read ahead (bytes that came with the handshake) goes to the reader.
+pub fn split(own self)->Res[(ws.Reader,ws.Writer),ws.Err]{
+if self.over(){
+return err(ws.Err.Closed)
+}
+match self.h{
+some(_)=>return err(ws.Err.Unsupported("a WebSocket over HTTP/2 cannot be split"))
+none=>{}
+}
+match self.link{
+some(_)=>return err(ws.Err.Unsupported("the connection is split already"))
+none=>{}
+}
+let link=ws.Link{closing:Atomic.new(if self.sent_close{1}else{0}),over:Atomic.new(0),wl:Atomic.new(0)}
+var r=self
+var w=self
+match self.t{
+some(t)=>{
+let(a,b)=t.split()
+r.th=some(a)
+w.th=some(b)
+r.t=none
+w.t=none
+}
+none=>{}
+}
+r.link=some(link)
+w.link=some(link)
+w.buf=Bytes.of([])
+w.pos=0
+ok((ws.Reader{c:r},ws.Writer{c:w}))
+}
+/// Closes the socket at once, with no close handshake.
+pub fn abort(mut self)!net{
+match self.h{
+some(h)=>{
+if not self.dead{
+self.dead=true
+h.cancel()
+}
+}
+none=>{
+match self.link{
+some(l)=>{
+// A split connection ends at once, whoever holds the write lock: the other half's wait or write fails.
+if self.over(){
+self.dead=true
+return
+}
+self.dead=true
+l.over.store(1)
+match self.th{
+some(t)=>t.close()
+none=>self.c.close()
+}
+}
+none=>self.finish()
+}
+}
+}
+}
+}
+// ------------------------------------------------------------------ the halves of a split connection
+/// The reading half of a connection that `Conn.split` cut: it takes in the messages, answers the pings and the peer's close by itself (a ping is returned after its pong was sent), joins the fragments (that state is the reader's), and ends the connection when the peer's close arrives or the peer breaks the rules. `Send`: give it to the task that reads.
+pub struct Reader{
+priv c:ws.Conn
+}
+/// The writing half: sends messages and control frames. `Send`, and a copy is another handle to the same writer: several tasks may send, each message goes out whole (never mixed with another's frames). After the peer closed, or after `close`, a send gives `Err(Closed)`.
+pub struct Writer{
+priv c:ws.Conn
+}
+impl ws.Reader{
+/// As `Conn.recv`: the next message, a ping or pong, or the peer's close (answered, the connection is over: the next call gives `Err(Closed)`, as does a call after the writer's `abort`). Never traps.
+pub fn recv(mut self)->Res[ws.Msg,ws.Err]!net{
+self.c.recv()
+}
+/// Reads and writes failing with `Net(Timeout)` after `ms` milliseconds on this half (0: no limit); a read that timed out can be tried again.
+pub fn with_timeout(self,ms:Int)->ws.Reader{
+ws.Reader{c:self.c.with_timeout(ms)}
+}
+/// The reader taking in messages of at most `n` bytes.
+pub fn with_max_size(self,n:Int)->ws.Reader{
+ws.Reader{c:self.c.with_max_size(n)}
+}
+pub fn protocol(self)->Str{
+self.c.protocol()
+}
+pub fn request_path(self)->Str{
+self.c.request_path()
+}
+pub fn request_header(self,name:Str)->Opt[Str]{
+self.c.request_header(name)
+}
+/// Whether the connection is over (either half ended it).
+pub fn is_closed(self)->Bool{
+self.c.is_closed()
+}
+/// As `Conn.close`: sends the close frame (when the writer has not), reads until the peer's close and closes the socket.
+pub fn close(mut self,code:Int,reason:Str)->Res[(),ws.Err]!net{
+self.c.close(code,reason)
+}
+/// Closes the socket at once; the writer's next send gives `Err(Closed)`.
+pub fn abort(mut self)!net{
+self.c.abort()
+}
+}
+impl ws.Writer{
+/// Sends a text message.
+pub fn send_text(mut self,text:Str)->Res[(),ws.Err]!net{
+self.c.send_text(text)
+}
+/// Sends a binary message.
+pub fn send_binary(mut self,data:Bytes)->Res[(),ws.Err]!net{
+self.c.send_binary(data)
+}
+/// As `Conn.send_fragments`.
+pub fn send_fragments(mut self,binary:Bool,parts:List[Bytes])->Res[(),ws.Err]!net{
+self.c.send_fragments(binary,parts)
+}
+/// Sends a ping (up to 125 bytes); the pong comes from the reader's `recv`.
+pub fn ping(mut self,data:Bytes)->Res[(),ws.Err]!net{
+self.c.ping(data)
+}
+/// Sends an unasked pong (up to 125 bytes).
+pub fn pong(mut self,data:Bytes)->Res[(),ws.Err]!net{
+self.c.pong(data)
+}
+/// The writer cutting what it sends into frames of at most `n` bytes (0: one frame).
+pub fn with_fragment_size(self,n:Int)->ws.Writer{
+ws.Writer{c:self.c.with_fragment_size(n)}
+}
+/// Writes failing with `Net(Timeout)` after `ms` milliseconds (0: no limit).
+pub fn with_timeout(self,ms:Int)->ws.Writer{
+ws.Writer{c:self.c.with_timeout(ms)}
+}
+/// Whether the connection is over (either half ended it).
+pub fn is_closed(self)->Bool{
+self.c.is_closed()
+}
+/// Sends the close frame (1000 normal; 1005 sends no code; a reason up to 123 bytes) and returns: it does not read. The reader receives the peer's close (its `recv` returns it) and closes the socket, so keep reading until then; a peer that never answers is cut by the reader's time limit (5 s when it has none) or by `abort`. Later sends give `Err(Closed)`. `Err(Protocol)` when the code or the reason may not be sent.
+pub fn close(mut self,code:Int,reason:Str)->Res[(),ws.Err]!net{
+if self.c.over(){
+return ok(())
+}
+if code!=1005 and not ws.valid_close(code){
+return err(ws.Err.Protocol("the close code {code} may not be sent"))
+}
+if reason.byte_len()>123 or(code==1005 and reason!=""){
+return err(ws.Err.Protocol("a close reason of more than 123 bytes, or one with no code"))
+}
+if not self.c.closing(){
+let body=if code==1005{Bytes.of([])}else{Bytes.of([code>>8,code&255]).plus(reason.to_bytes())}
+self.c.write_frame(true,8,body)?
+self.c.mark_close()
+}
+ok(())
+}
+/// Closes the socket at once, with no close handshake; the reader's `recv` gives `Err(Closed)`.
+pub fn abort(mut self)!net{
+self.c.abort()
+}
+}
+/// Sends every text of the subscription `sub` (`task.Hub.subscribe`) through `w` until the hub ends it or a send fails, and answers why it stopped: `true` when a send failed (the peer is gone). A subscriber that the hub cut off for being slow (`Slow.Disconnect`) gets the close frame 1008 `"too slow"` (policy violation: the client does not keep up with what it asked for; a client that wants to try again just connects again), so a chat server's per-connection task is `ws.forward(hub.subscribe(), writer)` next to the reader's loop, and a reader that never reads costs `cap` messages of memory, no more.
+pub fn forward(sub:task.Sub[Str],w:ws.Writer)->Bool!net!async{
+var out=w
+loop{
+match sub.recv(){
+some(t)=>{
+if out.send_text(t).is_err(){
+sub.leave()
+return true
+}
+}
+none=>{
+if sub.was_slow(){
+let _c=out.close(1008,"too slow")
+}
+return false
+}
+}
+}
+}
+// ------------------------------------------------------------------ client
+/// Connects to a `ws://` or `wss://` URL with the default options.
+pub fn connect(target:Str)->Res[ws.Conn,ws.Err]!net{
+ws.connect_with(target,ws.options())
+}
+/// `connect` with options (subprotocols, headers, origin, limits, how `wss` is checked).
+pub fn connect_with(target:Str,o:ws.Options)->Res[ws.Conn,ws.Err]!net{
+let u=ws.check_target(target,o)?
+let secure=u.scheme=="wss"
+// The handshake has a limit of its own: `timeout` when it is set, else `handshake_ms` (10 seconds). The limit of the open connection is `timeout`
+// alone (0: a quiet connection waits), set again once the handshake is through.
+let hs=if o.timeout>0{o.timeout}else{o.handshake_ms}
+if o.h2!=http.H2Mode.Off{
+// HTTP/2 on a connection of its own, which the WebSocket owns.
+var client=http.client()
+client.h2=o.h2
+client.tls_options=o.tls
+client.timeout=hs
+match ws.over_h2(mut client,u,o,true){
+ok(w)=>return ok(w)
+err(ws.Err.Handshake(why))=>{
+let fallback=o.h2==http.H2Mode.Auto and(why==http.NO_H2 or why==http.NO_CONNECT)
+client.close()
+if not fallback{
+return err(ws.Err.Handshake(why))
+}
+}
+err(e)=>{
+client.close()
+return err(e)
+}
+}
+}
+let host=if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"}
+var to=o.tls
+var up=match http.open(u.host,u.port,secure,hs,mut to,["http/1.1"]){
+ok(x)=>x
+err(e)=>return err(ws.from_http(e))
+}
+let sub=match ws.client_handshake(mut up,host,u.target(),o){
+ok(x)=>x
+err(e)=>{
+up.close()
+return err(e)
+}
+}
+var w=ws.new_conn(up.conn(),up.tls(),false,o)
+w.buf=up.pending()
+w.sub=sub
+w.set_limit(o.timeout)
+ok(w)
+}
+// The URL of a WebSocket and the options, checked.
+fn check_target(target:Str,o:ws.Options)->Res[url.Url,ws.Err]{
+let u=match url.parse(target){
+ok(u)=>u
+err(why)=>return err(ws.Err.Url(why))
+}
+let secure=u.scheme=="wss"
+if u.scheme!="ws"and not secure{
+return err(ws.Err.Url("only ws and wss are supported, not {u.scheme}"))
+}
+for p in o.protocols{
+if not ws.is_token(p){
+return err(ws.Err.Url("the subprotocol `{p}` is not a token"))
+}
+}
+for(k,v)in o.headers{
+if not ws.is_token(k)or not ws.clean(v){
+return err(ws.Err.Url("the header `{k}` cannot be sent"))
+}
+}
+if not ws.clean(o.origin){
+return err(ws.Err.Url("the origin cannot be sent"))
+}
+if u.host==""or not ws.clean(u.host)or not ws.clean(u.target()){
+return err(ws.Err.Url("no host, or a target with a line end"))
+}
+ok(u)
+}
+/// A WebSocket over HTTP/2 (RFC 8441) on the connection `client` keeps to the server of `target` (`ws` or `wss`), or on a new one it then keeps for later requests: a stream with its own request (`CONNECT`, `:protocol` websocket), so that ordinary requests and WebSockets share the connection (`Conn.send_all`, and `Client.send_all` once `release` has given it back). `client.h2` says whether `Auto` or `Only`. `Err(Handshake(http.NO_H2))` when the server does not speak HTTP/2, `Err(Handshake(http.NO_CONNECT))` when it does not allow extended CONNECT.
+pub fn connect_on(mut client:http.Client,target:Str,o:ws.Options)->Res[ws.Conn,ws.Err]!net{
+let u=ws.check_target(target,o)?
+ws.over_h2(mut client,u,o,false)
+}
+// The WebSocket handshake as an extended CONNECT on an HTTP/2 connection of `client`; `solo`: the WebSocket owns the connection.
+fn over_h2(mut client:http.Client,u:url.Url,o:ws.Options,solo:Bool)->Res[ws.Conn,ws.Err]!net{
+let secure=u.scheme=="wss"
+let host=if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"}
+var hs=[("sec-websocket-version","13")]
+if not o.protocols.is_empty(){
+hs.push(("sec-websocket-protocol",o.protocols.join(", ")))
+}
+if o.origin!=""{
+hs.push(("origin",o.origin))
+}
+for(k,v)in o.headers{
+hs.push((k,v))
+}
+let t=match client.tunnel("{if secure{"https"}else{"http"}}://{host}{u.target()}","websocket",hs){
+ok(t)=>t
+err(e)=>return err(ws.from_http(e))
+}
+let heads=t.headers()
+let sub=http.find_header(heads,"Sec-WebSocket-Protocol").unwrap_or("")
+if ws.count_header(heads,"Sec-WebSocket-Extensions")>0 or(sub!=""and not o.protocols.contains(sub)){
+t.cancel()
+return err(ws.Err.Handshake(if sub==""{"the server chose an extension that was not offered"}else{"the server chose the subprotocol `{sub}`, which was not offered"}))
+}
+let tunnel=if solo{t.owning()}else{t}
+var w=ws.new_conn(tunnel.conn(),none,false,o)
+w.h=some(tunnel)
+w.sub=sub
+w.set_limit(o.timeout)
+ok(w)
+}
+// The request that asks for a WebSocket, sent and answered through std.http's connection; the subprotocol that was agreed.
+fn client_handshake(mut up:http.Upgraded,host:Str,target:Str,o:ws.Options)->Res[Str,ws.Err]!net{
+let key=base64.encode_bytes(net.sys_random(16),false)
+var lines=["GET {target} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"]
+if not o.protocols.is_empty(){
+lines.push("Sec-WebSocket-Protocol: {o.protocols.join(", ")}\r\n")
+}
+if o.origin!=""{
+lines.push("Origin: {o.origin}\r\n")
+}
+for(k,v)in o.headers{
+lines.push("{k}: {v}\r\n")
+}
+lines.push("\r\n")
+match up.write_bytes(Str.join_all(lines).to_bytes()){
+ok(_)=>{}
+err(e)=>return err(ws.from_http(e))
+}
+let head=match up.read_head(){
+ok(h)=>h
+err(e)=>return err(ws.from_http(e))
+}
+if head.version!="HTTP/1.1"{
+return err(ws.Err.Handshake("the answer `{head.line}` is not HTTP/1.1"))
+}
+if head.status!=101{
+return err(ws.Err.Handshake("the server answered `{head.line}`, not 101"))
+}
+let headers=head.headers
+if not ws.items(headers,"Upgrade",true).contains("websocket")or not ws.items(headers,"Connection",true).contains("upgrade"){
+return err(ws.Err.Handshake("the answer does not say Upgrade: websocket"))
+}
+if ws.count_header(headers,"Sec-WebSocket-Accept")!=1 or http.find_header(headers,"Sec-WebSocket-Accept").unwrap_or("")!=ws.accept_key(key){
+return err(ws.Err.Handshake("Sec-WebSocket-Accept is missing or wrong"))
+}
+if ws.count_header(headers,"Sec-WebSocket-Extensions")>0{
+return err(ws.Err.Handshake("the server chose an extension that was not offered"))
+}
+let sub=http.find_header(headers,"Sec-WebSocket-Protocol").unwrap_or("")
+if sub!=""and not o.protocols.contains(sub){
+return err(ws.Err.Handshake("the server chose the subprotocol `{sub}`, which was not offered"))
+}
+ok(sub)
+}
+// ------------------------------------------------------------------ server
+/// Takes the HTTP request on `c` (nothing read from it yet) and, when it asks for a WebSocket, answers it and returns the
+/// connection; else it is answered with an error status, closed, and `Err(Handshake)` says why.
+pub fn accept(c:net.Conn,o:ws.Options)->Res[ws.Conn,ws.Err]!net{
+ws.upgrade(c,none,o)
+}
+/// `accept` on a TLS connection made here with the certificate of `id`.
+pub fn accept_tls(c:net.Conn,id:tls.Identity,o:ws.Options)->Res[ws.Conn,ws.Err]!net{
+ws.upgrade(c,some(id),o)
+}
+fn upgrade(c:net.Conn,id:Opt[tls.Identity],o:ws.Options)->Res[ws.Conn,ws.Err]!net{
+let quick=c.with_timeout(o.handshake_ms)
+let(req,taken)=match http.read_request(quick,id,o.handshake_ms){
+ok(x)=>x
+err(e)=>return err(ws.from_http(e))
+}
+var up=taken
+match ws.judge(req,up.version(),up.request_line(),o){
+ok(g)=>{
+match up.send(ws.granted(g)){
+ok(_)=>ok(ws.take(req,up,o))
+err(e)=>{
+up.close()
+err(ws.from_http(e))
+}
+}
+}
+err(r)=>{
+let _w=up.send(ws.refusal(r))
+up.close()
+err(ws.Err.Handshake(r.why))
+}
+}
+}
+// What a request for a WebSocket was granted: its key and the subprotocol that is answered.
+struct Grant{
+key:Str
+pick:Str
+}
+// What a request was refused with.
+struct Refusal{
+status:Int
+why:Str
+extra:List[(Str,Str)]
+}
+fn granted(g:ws.Grant)->http.Response{
+if g.key==""{
+// HTTP/2: no key, no Upgrade, the stream is the connection.
+return http.switching(if g.pick==""{[]}else{[("Sec-WebSocket-Protocol",g.pick)]})
+}
+http.switching([("Upgrade","websocket"),("Connection","Upgrade"),("Sec-WebSocket-Accept",ws.accept_key(g.key))]+(if g.pick==""{[]}else{[("Sec-WebSocket-Protocol",g.pick)]}))
+}
+fn refusal(r:ws.Refusal)->http.Response{
+http.Response{status:r.status,headers:[("Content-Type","text/plain"),("Connection","close")]+r.extra,body:(r.why+"\n").to_bytes()}
+}
+// The first subprotocol the client offers that the options accept.
+fn pick(req:http.Request,o:ws.Options)->Str{
+for p in ws.items(req.headers,"Sec-WebSocket-Protocol",false){
+if o.protocols.contains(p){
+return p
+}
+}
+""
+}
+// Whether the request is one for a WebSocket and, when it is, whether it is a good one.
+fn judge(req:http.Request,version:Str,line:Str,o:ws.Options)->Res[ws.Grant,ws.Refusal]{
+let headers=req.headers
+if version!="HTTP/1.1"{
+return err(ws.Refusal{status:400,why:"the request line `{line}` is not `GET target HTTP/1.1`",extra:[]})
+}
+if req.method!="GET"{
+return err(ws.Refusal{status:405,why:"WebSocket needs GET",extra:[("Allow","GET")]})
+}
+if not ws.items(headers,"Upgrade",true).contains("websocket")or not ws.items(headers,"Connection",true).contains("upgrade"){
+return err(ws.Refusal{status:400,why:"not a WebSocket request: Upgrade: websocket and Connection: Upgrade are needed",extra:[]})
+}
+if ws.count_header(headers,"Sec-WebSocket-Version")!=1 or http.find_header(headers,"Sec-WebSocket-Version").unwrap_or("")!="13"{
+return err(ws.Refusal{status:426,why:"only WebSocket version 13 is spoken",extra:[("Sec-WebSocket-Version","13")]})
+}
+let key=http.find_header(headers,"Sec-WebSocket-Key").unwrap_or("")
+let raw=base64.decode_bytes(key)
+let good=ws.count_header(headers,"Sec-WebSocket-Key")==1 and(match raw{
+ok(b)=>b.len()==16
+err(_)=>false
+})
+if not good{
+return err(ws.Refusal{status:400,why:"Sec-WebSocket-Key is missing or is not 16 bytes in base 64",extra:[]})
+}
+match http.find_header(headers,"Origin"){
+some(origin)=>{
+if not o.origins.is_empty()and not o.origins.contains(origin){
+return err(ws.Refusal{status:403,why:"the origin `{origin}` is not accepted",extra:[]})
+}
+}
+none=>{}
+}
+ok(ws.Grant{key:key,pick:ws.pick(req,o)})
+}
+// Whether `req` is a request of extended CONNECT for a WebSocket (HTTP/2, RFC 8441).
+fn is_h2(req:http.Request)->Bool{
+ws.items(req.headers,":protocol",true).contains("websocket")
+}
+// A request for a WebSocket on an HTTP/2 stream: CONNECT with `:protocol websocket`, version 13, and the origin checks; no key, no `Upgrade`.
+fn judge_h2(req:http.Request,o:ws.Options)->Res[ws.Grant,ws.Refusal]{
+let headers=req.headers
+if req.method!="CONNECT"{
+return err(ws.Refusal{status:405,why:"WebSocket over HTTP/2 needs CONNECT",extra:[("Allow","CONNECT")]})
+}
+if ws.count_header(headers,"Sec-WebSocket-Version")!=1 or http.find_header(headers,"Sec-WebSocket-Version").unwrap_or("")!="13"{
+return err(ws.Refusal{status:426,why:"only WebSocket version 13 is spoken",extra:[("Sec-WebSocket-Version","13")]})
+}
+match http.find_header(headers,"Origin"){
+some(origin)=>{
+if not o.origins.is_empty()and not o.origins.contains(origin){
+return err(ws.Refusal{status:403,why:"the origin `{origin}` is not accepted",extra:[]})
+}
+}
+none=>{}
+}
+ok(ws.Grant{key:"",pick:ws.pick(req,o)})
+}
+/// Whether `req` asks to switch to a WebSocket (it names `Upgrade: websocket`, or it is a request of extended CONNECT with `:protocol websocket` on an HTTP/2 stream); `answer` then says yes or why not.
+pub fn is_upgrade(req:http.Request)->Bool{
+ws.items(req.headers,"Upgrade",true).contains("websocket")or ws.is_h2(req)
+}
+/// The response to a request for a WebSocket, to return from a handler of `http.Server.serve_upgrade`: 101 when the request is a good one (the server then sends it and hands the connection over: `take`), else the error status (400, 405, 426, or 403 for an origin that `o.origins` does not name), with the connection closed after it.
+pub fn answer(req:http.Request,o:ws.Options)->http.Response{
+let verdict=if ws.is_h2(req){ws.judge_h2(req,o)}else{ws.judge(req,"HTTP/1.1","",o)}
+match verdict{
+ok(g)=>ws.granted(g)
+err(r)=>ws.refusal(r)
+}
+}
+/// The connection of a request that `answer` said yes to, once the 101 is sent (`http.Server.serve_upgrade` hands over `req` and the connection).
+pub fn take(req:http.Request,up:http.Upgraded,o:ws.Options)->ws.Conn{
+var w=ws.new_conn(up.conn(),up.tls(),true,o)
+// A stream of an HTTP/2 connection: its bytes are the stream's.
+w.h=up.tunnel()
+w.buf=up.pending()
+w.going=up.going()
+w.sub=ws.pick(req,o)
+w.target=if req.query==""{req.path}else{"{req.path}?{req.query}"}
+w.headers=req.headers
+w.set_limit(o.timeout)
+w
+}
+/// Serves HTTP and WebSocket on the port of `server` (`http.listen`, `listen_tls`, with `h2()` if it should): a request that asks for a WebSocket (`is_upgrade`) is answered by `answer` and, when it is granted, `on_conn` runs with the connection in the task of the connection; any other request is answered by `routes`. It works on a connection that has served other requests, on TLS, and bytes the client sent after the request are not lost. `on_conn` looks at `request_path` and `request_header` and closes the connection (`close` or `abort`); a path that is no WebSocket is closed with `close(1008,"")`. Runs until accepting fails, as `http.Server.serve`.
+pub fn serve_http[e](server:http.Server,o:ws.Options,routes:|http.Request|->http.Response!e,on_conn:|ws.Conn|->()!e)->http.Err!net!async!e{
+server.serve_upgrade(|req|{
+if ws.is_upgrade(req){
+ws.answer(req,o)
+}else{
+routes(req)
+}
+},|req,up|{
+on_conn(ws.take(req,up,o).serving(routes))
+})
+}
+//// A listening WebSocket server.
+pub struct Server{
+priv l:net.Listener
+priv id:Opt[tls.Identity]
+priv o:ws.Options
+// The handlers of `serve` that are running now.
+priv live:Atomic[Int]
+// 1 once `close` or `shutdown` was called: the failure of `accept` that follows is expected.
+priv stop:Atomic[Int]
+}
+/// Listens on `host` (`""`: every interface) and `port` (0: any free port).
+pub fn listen(host:Str,port:Int)->Res[ws.Server,ws.Err]!net{
+ok(ws.Server{l:net.listen(host,port)?,id:none,o:ws.options(),live:Atomic.new(0),stop:Atomic.new(0)})
+}
+/// `listen` for `wss`: each connection is TLS with the certificate and key of `id`.
+pub fn listen_tls(host:Str,port:Int,id:tls.Identity)->Res[ws.Server,ws.Err]!net{
+ok(ws.Server{l:net.listen(host,port)?,id:some(id),o:ws.options(),live:Atomic.new(0),stop:Atomic.new(0)})
+}
+/// Listens on `host` and `port` and serves every WebSocket connection with `handler` (`listen`, then `Server.serve`): returns the error that ended the listener.
+pub fn serve[e](host:Str,port:Int,handler:|ws.Conn|->()!e)->ws.Err!net!async!e{
+match ws.listen(host,port){
+ok(srv)=>srv.serve(handler)
+err(x)=>x
+}
+}
+impl ws.Server{
+pub fn port(self)->Int!net{
+self.l.port()
+}
+/// The server with these options (subprotocols, origins, limits).
+pub fn with_options(self,o:ws.Options)->ws.Server{
+ws.Server{l:self.l,id:self.id,o:o,live:self.live,stop:self.stop}
+}
+/// Accepting failing with `Net(Timeout)` after `ms` milliseconds without a connection (0: no limit).
+pub fn with_timeout(self,ms:Int)->ws.Server{
+ws.Server{l:self.l.with_timeout(ms),id:self.id,o:self.o,live:self.live,stop:self.stop}
+}
+/// The next connection, upgraded. A client that does not ask for a WebSocket is answered with an error status and
+/// gives `Err(Handshake)`; call `accept` again. A `Net` error here is the listener's (a failure of the connection being upgraded is `Handshake`, `Tls`, `Net(Timeout)` or `Net(Reset)`), and `e.is_fatal()` says whether a loop should stop: `err(e) => if e.is_fatal(){ break }`, never `err(_) => break` (one stray TCP connection would stop the server). The handshake blocks this call (at most `handshake_ms`): `serve` does it
+/// in a task per connection.
+pub fn accept(self)->Res[ws.Conn,ws.Err]!net{
+let c=self.l.accept()?
+match ws.upgrade(c,self.id,self.o){
+ok(w)=>ok(w)
+err(ws.Err.Net(net.Err.Other(n)))=>err(ws.Err.Handshake("the connection failed: network error {n}"))
+err(ws.Err.Net(net.Err.Unreachable))=>err(ws.Err.Handshake("the connection failed"))
+err(e)=>err(e)
+}
+}
+/// Runs `handler` for each upgraded connection, in a task of its own, until the listener fails (`close` or `shutdown` from another task, or `with_timeout`: `Net(Timeout)`); then waits for the handlers and returns the error. A client that is not a WebSocket one, a failed TLS or HTTP exchange or a vanished peer costs one task and is dropped (`serve_with` tells you). A failure of `accept` that may pass (too many open files) is tried again for up to five seconds. The handler closes its connection (`close` or `abort`).
+pub fn serve[e](self,handler:|ws.Conn|->()!e)->ws.Err!net!async!e{
+self.serve_with(handler,|_x|{})
+}
+/// `serve` that also calls `refused(err)` for each connection that was not upgraded, in the task of that connection: log it, count it, or do nothing.
+pub fn serve_with[e](self,handler:|ws.Conn|->()!e,refused:|ws.Err|->()!e)->ws.Err!net!async!e{
+task.scope(|s|{
+var strikes=0
+loop{
+match self.l.accept(){
+ok(c)=>{
+strikes=0
+let _n=self.live.add(1)
+s.spawn(||ws.handle(c,self.id,self.o,self.live,handler,refused))
+}
+err(x)=>{
+match x{
+net.Err.Other(_)=>{
+strikes+=1
+if strikes>100 or self.stop.load()==1{
+return ws.Err.Net(x)
+}
+task.sleep(50)
+}
+_=>return ws.Err.Net(x)
+}
+}
+}
+}
+})
+}
+/// The handlers of `serve` that are running now.
+pub fn connections(self)->Int{
+self.live.load()
+}
+/// Stops the server gracefully, from another task than the one in `serve`: it stops accepting at once (`serve` returns when its handlers have) and waits until no handler is left or `grace_ms` milliseconds have passed. Answers how many are still running: they own their connections, so a handler that must not outlive the server watches a `Shared` flag between messages.
+pub fn shutdown(self,grace_ms:Int)->Int!net!async{
+self.stop.store(1)
+self.l.close()
+let until=task.sys_now()+grace_ms*1000000
+while self.live.load()>0 and task.sys_now()<until{
+task.sleep(10)
+}
+self.live.load()
+}
+pub fn close(self)!net{
+self.stop.store(1)
+self.l.close()
+}
+}
+fn handle[e](c:net.Conn,id:Opt[tls.Identity],o:ws.Options,live:Atomic[Int],handler:|ws.Conn|->()!e,refused:|ws.Err|->()!e)!net!e{
+match ws.upgrade(c,id,o){
+ok(w)=>{
+handler(w)
+}
+err(x)=>refused(x)
+}
+let _m=live.add(-1)
+}

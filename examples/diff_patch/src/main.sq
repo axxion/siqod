@@ -1,0 +1,555 @@
+// A line diff (Myers), a unified-format writer, and a patch applier.
+// Text is treated as newline-terminated lines: `to_lines` drops the final
+// newline, `to_text` puts it back.
+use std.sim
+@derive(Eq,Show)
+enum Edit{
+Keep(Str)
+Del(Str)
+Ins(Str)
+}
+struct Row{
+kind:Str
+text:Str
+a:Int
+b:Int
+}
+pub fn to_lines(text:Str)->List[Str]{
+text.lines()
+}
+pub fn to_text(lines:List[Str])->Str{
+if lines.is_empty(){
+""
+}else{
+lines.join("\n")+"\n"
+}
+}
+/// Lines plus whether the text ends with a newline (a file without one is not
+/// the same text as the same lines with one).
+struct Doc{
+lines:List[Str]
+ends_nl:Bool
+}
+fn split_doc(text:Str)->Doc{
+Doc{lines:text.lines(),ends_nl:if text.is_empty(){true}else{text.ends_with("\n")}}
+}
+fn doc_text(doc:Doc)->Str{
+if doc.lines.is_empty(){
+""
+}else if doc.ends_nl{
+doc.lines.join("\n")+"\n"
+}else{
+doc.lines.join("\n")
+}
+}
+// ---------------------------------------------------------------------------
+// Myers' shortest edit script
+// ---------------------------------------------------------------------------
+fn myers(a:List[Str],b:List[Str])->List[Edit]{
+let n=a.len()
+let m=b.len()
+let max=n+m
+let off=max+1
+var v:List[Int]=[]
+for _i in 0..(2*max+3){
+v.push(0)
+}
+var trace:List[List[Int]]=[]
+var found=-1
+var d=0
+while d<=max and found<0{
+trace.push(v)
+var k=-d
+while k<=d{
+var x=0
+if k==-d or(k!=d and v[k-1+off]<v[k+1+off]){
+x=v[k+1+off]
+}else{
+x=v[k-1+off]+1
+}
+var y=x-k
+while x<n and y<m and a[x]==b[y]{
+x+=1
+y+=1
+}
+v[k+off]=x
+if x>=n and y>=m{
+found=d
+}
+k+=2
+}
+d+=1
+}
+if found<0{
+// No path (cannot happen for finite inputs), fall back to replace-all.
+var fallback:List[Edit]=[]
+for line in a{
+fallback.push(Edit.Del(line))
+}
+for line in b{
+fallback.push(Edit.Ins(line))
+}
+return fallback
+}
+var edits:List[Edit]=[]
+var x=n
+var y=m
+var depth=found
+while depth>=0{
+let vv=trace[depth]
+let k=x-y
+var prev_k=k-1
+if k==-depth or(k!=depth and vv[k-1+off]<vv[k+1+off]){
+prev_k=k+1
+}
+let prev_x=vv[prev_k+off]
+let prev_y=prev_x-prev_k
+while x>prev_x and y>prev_y{
+x-=1
+y-=1
+edits.push(Edit.Keep(a[x]))
+}
+if depth>0{
+if x==prev_x{
+edits.push(Edit.Ins(b[prev_y]))
+y-=1
+}else{
+edits.push(Edit.Del(a[prev_x]))
+x-=1
+}
+}
+depth-=1
+}
+edits.reversed()
+}
+// ---------------------------------------------------------------------------
+// Unified format
+// ---------------------------------------------------------------------------
+fn rows_of(edits:List[Edit])->List[Row]{
+var rows:List[Row]=[]
+var ai=1
+var bi=1
+for edit in edits{
+match edit{
+Edit.Keep(text)=>{
+rows.push(Row{kind:" ",text:text,a:ai,b:bi})
+ai+=1
+bi+=1
+}
+Edit.Del(text)=>{
+rows.push(Row{kind:"-",text:text,a:ai,b:bi})
+ai+=1
+}
+Edit.Ins(text)=>{
+rows.push(Row{kind:"+",text:text,a:ai,b:bi})
+bi+=1
+}
+}
+}
+rows
+}
+fn count_before(rows:List[Row],end:Int,kind:Str)->Int{
+var n=0
+for i in 0..end{
+if rows[i].kind!=kind{
+n+=1
+}
+}
+n
+}
+pub fn unified(a:List[Str],b:List[Str],name_a:Str,name_b:Str,context:Int)->Str{
+unified_docs(Doc{lines:a,ends_nl:true},Doc{lines:b,ends_nl:true},name_a,name_b,context)
+}
+fn unified_docs(a:Doc,b:Doc,name_a:Str,name_b:Str,context:Int)->Str{
+let edits=myers(a.lines,b.lines)
+var rows=rows_of(edits)
+// A final context line whose newline status differs is not really context:
+// rewrite it as a delete and an insert so each marker belongs to one side.
+if not rows.is_empty()and rows[rows.len()-1].kind==" "and a.ends_nl!=b.ends_nl{
+let last=rows.pop().unwrap()
+rows.push(Row{kind:"-",text:last.text,a:last.a,b:last.b})
+rows.push(Row{kind:"+",text:last.text,a:last.a,b:last.b})
+}
+var changed:List[Int]=[]
+for(i,row)in rows.enumerate(){
+if row.kind!=" "{
+changed.push(i)
+}
+}
+var out="--- {name_a}\n+++ {name_b}\n"
+if changed.is_empty(){
+return out
+}
+var i=0
+while i<changed.len(){
+var start=max(0,changed[i]-context)
+var last=changed[i]
+var j=i+1
+while j<changed.len()and changed[j]<=last+2*context+1{
+last=changed[j]
+j+=1
+}
+let end=min(rows.len(),last+context+1)
+let a_count=count_before(rows,end,"+")-count_before(rows,start,"+")
+let b_count=count_before(rows,end,"-")-count_before(rows,start,"-")
+var a_start=0
+if a_count>0{
+var k=start
+while k<end{
+if rows[k].kind!="+"{
+a_start=rows[k].a
+break
+}
+k+=1
+}
+}else{
+a_start=count_before(rows,start,"+")
+}
+var b_start=0
+if b_count>0{
+var k=start
+while k<end{
+if rows[k].kind!="-"{
+b_start=rows[k].b
+break
+}
+k+=1
+}
+}else{
+b_start=count_before(rows,start,"-")
+}
+out+="@@ -{a_start},{a_count} +{b_start},{b_count} @@\n"
+for row in rows[start..end]{
+out+="{row.kind}{row.text}\n"
+var no_nl=false
+if row.kind!="+"and row.a==a.lines.len()and not a.ends_nl{
+no_nl=true
+}
+if row.kind!="-"and row.b==b.lines.len()and not b.ends_nl{
+no_nl=true
+}
+if no_nl{
+out+="\\ No newline at end of file\n"
+}
+}
+i=j
+}
+out
+}
+pub fn diff(a_text:Str,b_text:Str)->Str{
+unified_docs(split_doc(a_text),split_doc(b_text),"a","b",3)
+}
+pub fn diff_named(a_text:Str,b_text:Str,name_a:Str,name_b:Str,context:Int)->Str{
+unified_docs(split_doc(a_text),split_doc(b_text),name_a,name_b,context)
+}
+// ---------------------------------------------------------------------------
+// Applying
+// ---------------------------------------------------------------------------
+fn parse_range(token:Str,sign:Str)->Res[(Int,Int),Str]{
+if token.len()<2 or token[0..1]!=sign{
+return err("bad hunk range {token}")
+}
+let body=token[1..]
+let parts=body.split(",")
+let start=match parts[0].parse_int(){
+some(n)=>n,
+none=>return err("bad hunk start in {token}"),
+}
+var count=1
+if parts.len()>=2{
+count=match parts[1].parse_int(){
+some(n)=>n,
+none=>return err("bad hunk count in {token}"),
+}
+}
+ok((start,count))
+}
+/// Applies a unified patch to `source`; a context or removed line that does not
+/// match, or a hunk out of order, is an error.
+pub fn apply(patch:Str,source:Str)->Res[Str,Str]{
+let source_doc=split_doc(source)
+let src=source_doc.lines
+let lines=patch.lines()
+var out:List[Str]=[]
+var pos=0
+var i=0
+var had_hunk=false
+var b_no_nl_at=-1
+var last_kind=""
+while i<lines.len(){
+let line=lines[i]
+if line.starts_with("--- ")or line.starts_with("+++ "){
+i+=1
+}else if line.starts_with("@@"){
+had_hunk=true
+let parts=line.split(" ")
+if parts.len()<3{
+return err("bad hunk header: {line}")
+}
+let a_range=parse_range(parts[1],"-")?
+let b_range=parse_range(parts[2],"+")?
+let target=if a_range.1==0{a_range.0}else{a_range.0-1}
+if target<pos or target>src.len(){
+return err("hunk starts at {target}, outside the file at {pos}")
+}
+for j in pos..target{
+out.push(src[j])
+}
+pos=target
+i+=1
+var seen_a=0
+var seen_b=0
+while i<lines.len()and not lines[i].starts_with("@@")and(seen_a<a_range.1 or seen_b<b_range.1){
+let body=lines[i]
+if body.is_empty(){
+if pos>=src.len()or src[pos]!=""{
+return err("empty context line does not match")
+}
+out.push("")
+pos+=1
+seen_a+=1
+seen_b+=1
+last_kind=" "
+}else{
+let kind=body[0..1]
+let text=body[1..]
+if kind==" "{
+if pos>=src.len()or src[pos]!=text{
+return err("context line does not match: {text}")
+}
+out.push(text)
+pos+=1
+seen_a+=1
+seen_b+=1
+last_kind=" "
+}else if kind=="-"{
+if pos>=src.len()or src[pos]!=text{
+return err("removed line does not match: {text}")
+}
+pos+=1
+seen_a+=1
+last_kind="-"
+}else if kind=="+"{
+out.push(text)
+seen_b+=1
+last_kind="+"
+}else if kind=="\\"{
+// "\ No newline at end of file": the previous line ends the file.
+if last_kind=="+"or last_kind==" "{
+b_no_nl_at=out.len()
+}else if last_kind!="-"{
+return err("a no-newline marker has no line before it")
+}
+}else{
+return err("unexpected patch line: {body}")
+}
+}
+i+=1
+}
+if seen_a!=a_range.1 or seen_b!=b_range.1{
+return err("the hunk counts do not match its body")
+}
+}else if line.starts_with("\\"){
+// A marker that follows the line which completed the hunk's counts.
+if last_kind=="+"or last_kind==" "{
+b_no_nl_at=out.len()
+}
+else if last_kind!="-"{
+return err("a no-newline marker has no line before it")
+}
+i+=1
+}else if line.trim().is_empty(){
+i+=1
+}else{
+return err("unexpected line outside a hunk: {line}")
+}
+}
+for j in pos..src.len(){
+out.push(src[j])
+}
+if src.len()>pos and not source_doc.ends_nl{
+// The unchanged tail includes the source's last line, which had no newline.
+b_no_nl_at=out.len()
+}
+if not had_hunk{
+return ok(source)
+}
+let ends=not(b_no_nl_at>=0 and b_no_nl_at==out.len())
+ok(doc_text(Doc{lines:out,ends_nl:ends}))
+}
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+const USAGE:Str="usage: diff A B [OUT] | patch PATCH A [OUT]"
+/// `io.write` translates newlines on Windows; a file path keeps the bytes exact.
+fn emit(path:Str,text:Str){
+if path==""{
+io.write(text)
+}else{
+match fs.write_bytes(path,text.to_bytes()){
+ok(_)=>{}
+err(e)=>io.eprint("{path}: {e.text()}\n")
+}
+}
+}
+fn main()!io{
+let command=arg(0)
+if command=="diff"{
+let left=fs.read_text(arg(1))
+let right=fs.read_text(arg(2))
+match(left,right){
+(ok(a),ok(b))=>emit(arg(3),diff_named(a,b,arg(1),arg(2),3)),
+(err(e),_)=>io.eprint("{e.text()}\n"),
+(_,err(e))=>io.eprint("{e.text()}\n"),
+}
+}else if command=="patch"{
+let patch=fs.read_text(arg(1))
+let source=fs.read_text(arg(2))
+match(patch,source){
+(ok(p),ok(s))=>match apply(p,s){
+ok(result)=>emit(arg(3),result),
+err(why)=>io.eprint("patch failed: {why}\n"),
+},
+(err(e),_)=>io.eprint("{e.text()}\n"),
+(_,err(e))=>io.eprint("{e.text()}\n"),
+}
+}else{
+print(USAGE)
+}
+}
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+fn clean(lines:List[Str])->List[Str]{
+var out:List[Str]=[]
+for line in lines.take(40){
+out.push(line.replace("\n"," ").replace("\r"," "))
+}
+out
+}
+fn round_trip(a:List[Str],b:List[Str])->Bool{
+let left=to_text(a)
+let right=to_text(b)
+let patch=unified(a,b,"a","b",3)
+match apply(patch,left){
+ok(result)=>result==right,
+err(_)=>false,
+}
+}
+fn text_round_trip(a:Str,b:Str)->Bool{
+let patch=diff(a,b)
+match apply(patch,a){
+ok(result)=>result==b,
+err(_)=>false,
+}
+}
+test"files without a final newline round-trip"{
+let cases=[("a\nb","a\nc\n"),("a\nb\n","a\nc"),("a\nb","a\nb"),("a","a\n"),("a\n","a"),("","a"),("a",""),("a\nb\nc","x\ny"),("a\n\n","a\n")]
+for(a,b)in cases{
+assert text_round_trip(a,b),"{a} -> {b}"
+}
+}
+test"a newline-only change is explicit"{
+let patch=diff("a","a\n")
+assert patch.contains("-a")
+assert patch.contains("+a")
+assert patch.contains("No newline at end of file")
+assert apply(patch,"a").unwrap()=="a\n"
+let back=diff("a\n","a")
+assert apply(back,"a\n").unwrap()=="a"
+}
+test"an unchanged file without a newline is unchanged"{
+let patch=diff("a\nb","a\nb")
+assert patch=="--- a\n+++ b\n"
+assert apply(patch,"a\nb").unwrap()=="a\nb"
+}
+test"a hand-worked diff"{
+let a=["a","b","c"]
+let b=["a","c","d"]
+let patch=unified(a,b,"a","b",3)
+assert patch.contains("-b")
+assert patch.contains("+d")
+assert apply(patch,to_text(a)).unwrap()==to_text(b)
+}
+test"no changes produce headers and no hunk"{
+let patch=unified(["x","y"],["x","y"],"a","b",3)
+assert patch=="--- a\n+++ b\n"
+assert apply(patch,"x\ny\n").unwrap()=="x\ny\n"
+}
+test"insertions and deletions at the ends"{
+assert round_trip(["a","b"],["z","a","b"])
+assert round_trip(["a","b"],["a","b","z"])
+assert round_trip(["a","b","c"],["b","c"])
+assert round_trip(["a","b","c"],["a","b"])
+assert round_trip([],["only"])
+assert round_trip(["only"],[])
+}
+test"multiple hunks with context"{
+var a:List[Str]=[]
+var b:List[Str]=[]
+for i in 0..30{
+a.push("line{i}")
+if i==3{
+b.push("changed3")
+}else if i==25{
+b.push("changed25")
+}else{
+b.push("line{i}")
+}
+}
+let patch=unified(a,b,"a","b",1)
+let hunks=patch.lines().filter(_.starts_with("@@")).len()
+assert hunks==2
+assert apply(patch,to_text(a)).unwrap()==to_text(b)
+}
+test"an empty file to a file"{
+let patch=unified([],["one","two"],"a","b",3)
+assert apply(patch,"").unwrap()=="one\ntwo\n"
+}
+test"a wrong context is refused"{
+let patch=unified(["a","b","c"],["a","x","c"],"a","b",3)
+let broken=patch.replace("-b","-wrong")
+assert apply(broken,"a\nb\nc\n").is_err()
+let broken2=patch.replace(" a\n"," wrong\n")
+assert apply(broken2,"a\nb\nc\n").is_err()
+}
+test"a patch out of order is refused"{
+let patch="@@ -10,1 +10,1 @@\n-a\n+b\n"
+assert apply(patch,"x\ny\n").is_err()
+}
+test"a changed first line"{
+assert round_trip(["a","b"],["z","b"])
+assert round_trip(["a"],["z"])
+}
+prop"apply(diff(a, b), a) is b"(left:List[Str],right:List[Str],flags:List[Int]){
+let a=clean(left)
+let b=clean(right)
+let a_ends=flags.get(0).unwrap_or(1).rem_euclid(2)==1
+let b_ends=flags.get(1).unwrap_or(1).rem_euclid(2)==1
+let a_text=doc_text(Doc{lines:a,ends_nl:a_ends})
+let b_text=doc_text(Doc{lines:b,ends_nl:b_ends})
+assert text_round_trip(a_text,b_text)
+}
+test"the diff and patch agree on seeded text"{
+for _round in 0..20{
+var a:List[Str]=[]
+var b:List[Str]=[]
+for _i in 0..sim.pick(25){
+let line="w{sim.pick(8)}"
+a.push(line)
+if sim.pick(3)!=0{
+b.push(line)
+}
+}
+for _i in 0..sim.pick(25){
+b.push("extra{sim.pick(8)}")
+}
+let a_text=doc_text(Doc{lines:a,ends_nl:sim.pick(2)==0})
+let b_text=doc_text(Doc{lines:b,ends_nl:sim.pick(2)==0})
+assert text_round_trip(a_text,b_text)
+}
+}
+fuzz"the patch applier never traps"(data:Bytes){
+let text=data.text().unwrap_or("")
+let _=apply(text,"a\nb\nc\n")
+}

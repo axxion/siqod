@@ -1,0 +1,1 @@
+A stopwatch. A text `S.T s` with the elapsed time in seconds and tenths, `0.0 s` at the start. A button that reads `Start` while stopped and `Stop` while running, and a button `Reset` that stops it and sets it to 0. Time counts only while running and shows at least every 100 ms.

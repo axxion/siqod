@@ -1,0 +1,830 @@
+// Surfaces and the light bake of code-made game art (5.11d): from a signed distance field (`std.sdf`) the points on its
+// surface (surfels) or a triangle mesh (surface nets), and for every one of them the light that does not move: the
+// ambient occlusion, the openness to the sky and the visibility of point lights, baked once into a record of 20 numbers.
+// Only `+ - * /`, `sqrt`, comparisons and integers (and `std.math`, `std.vec`, `std.noise`, `std.sdf`, which are
+// deterministic too): the same bytes on every target and for any number of threads. Every parallel stage is a
+// `task.par_map` over a fixed cut of the work (block layers, chunks of 256 elements) whose results are put together in
+// order; every serial stage runs in that order. Y is up.
+// ---- the record: 20 `F64` numbers per element, the same for a surfel and a mesh vertex
+/// The size of a record in numbers.
+pub const STRIDE:Int=20
+/// Record offsets: position x y z (0..2).
+pub const POS:Int=0
+/// Unit normal x y z (3..5).
+pub const NRM:Int=3
+/// Mean curvature, `1 / r` on a sphere of radius `r` (positive on a convex surface).
+pub const CURV:Int=6
+/// The radius of the surfel (three quarters of the cell), for a vertex the same.
+pub const RADIUS:Int=7
+/// The material id of `Sdf.hit`.
+pub const MAT:Int=8
+/// The other material of a smooth seam.
+pub const OTHER:Int=9
+/// The weight of the other material, 0 to 0.5.
+pub const BLEND:Int=10
+/// The index of the object of a scene the element comes from (0 for a single object).
+pub const OBJ:Int=11
+/// Ambient occlusion, 1 open and 0 shut (1 before the bake).
+pub const AO:Int=12
+/// Soft openness along the sky direction of the scene (1 before the bake).
+pub const SKY:Int=13
+/// Soft openness straight up, along +y (1 before the bake).
+pub const UP:Int=14
+/// Soft visibility of light 0; light `j` is at `LIGHT + j`, four lights at most (0 where there is no light).
+pub const LIGHT:Int=15
+/// 0 for a surfel and 1 for a mesh vertex.
+pub const KIND:Int=19
+// ---- constants of the algorithms (the Python mirror `tools/proto_surf.py` has the same)
+const REACH:Float=0.75
+const JITTER:Float=0.7
+const SPACING:Float=0.6
+const PROJ_TOL:Float=0.05
+const MAX_MOVE:Float=1.2
+const CHUNK:Int=256
+const AO_PROBES:Int=5
+const SKY_K:Float=6.0
+const MARCH_STEPS:Int=32
+// ---- scalars and points
+fn mn(a:Float,b:Float)->Float{
+if a<b{a}else{b}
+}
+fn mx(a:Float,b:Float)->Float{
+if a>b{a}else{b}
+}
+fn ab(x:Float)->Float{
+if x<0.0{-x}else{x}
+}
+fn cl(x:Float,lo:Float,hi:Float)->Float{
+if x<lo{lo}else if x>hi{hi}else{x}
+}
+fn rt(x:Float)->Float{
+if x>=0.0{math.sqrt(x)}else{math.nan()}
+}
+fn v3(x:Float,y:Float,z:Float)->vec.Vec3{
+vec.Vec3{x:x,y:y,z:z}
+}
+fn unit(v:vec.Vec3)->vec.Vec3{
+let l=surf.rt(v.x*v.x+v.y*v.y+v.z*v.z)
+if l>1e-12{surf.v3(v.x/l,v.y/l,v.z/l)}else{surf.v3(0.0,1.0,0.0)}
+}
+fn flo(x:Float)->Int{
+x.floor().to[Int]()
+}
+fn count(lo:Float,hi:Float,cell:Float)->Int{
+((hi-lo)/cell).ceil().to[Int]()+1
+}
+// ---- the scene
+/// A point light with the softness `k` of its shadow edge (larger is harder: 4 soft, 16 hard).
+pub struct Light{
+pub pos:vec.Vec3
+pub k:Float
+}
+/// What is baked against: the objects that cast light and shade (each with its box, which lets a distance skip the objects
+/// that are farther than the best one), up to four lights, the direction of the sky and two lengths.
+pub struct Scene{
+pub objects:List[sdf.Sdf]
+pub boxes:List[Float]
+pub lights:List[surf.Light]
+pub sky:vec.Vec3
+pub reach:Float
+pub far:Float
+}
+impl surf.Scene{
+/// An empty scene: the sky straight up, ambient occlusion probes up to 0.6 and shadow rays up to 12.
+pub fn new()->surf.Scene{
+surf.Scene{objects:[],boxes:[],lights:[],sky:surf.v3(0.0,1.0,0.0),reach:0.6,far:12.0}
+}
+/// The scene and one more object (its surfels get the next index in `OBJ`).
+pub fn add(self,o:sdf.Sdf)->surf.Scene{
+var xs=self.objects
+xs.push(o)
+var bs=self.boxes
+let bb=o.bounds()
+bs.push(bb.lo.x)
+bs.push(bb.lo.y)
+bs.push(bb.lo.z)
+bs.push(bb.hi.x)
+bs.push(bb.hi.y)
+bs.push(bb.hi.z)
+surf.Scene{objects:xs,boxes:bs,lights:self.lights,sky:self.sky,reach:self.reach,far:self.far}
+}
+/// The scene and a point light at `(x, y, z)` with shadow softness `k` (at most four lights).
+pub fn light(self,x:Float,y:Float,z:Float,k:Float)->surf.Scene
+requires self.lights.len()<4
+{
+var ls=self.lights
+ls.push(surf.Light{pos:surf.v3(x,y,z),k:k})
+surf.Scene{objects:self.objects,boxes:self.boxes,lights:ls,sky:self.sky,reach:self.reach,far:self.far}
+}
+/// The scene with another direction of the sky (to it, from the surface; it need not be a unit vector).
+pub fn sky_dir(self,x:Float,y:Float,z:Float)->surf.Scene{
+surf.Scene{objects:self.objects,boxes:self.boxes,lights:self.lights,sky:surf.unit(surf.v3(x,y,z)),reach:self.reach,far:self.far}
+}
+/// The scene with the ambient occlusion probes reaching `reach` and the shadow rays `far` long.
+pub fn with_range(self,reach:Float,far:Float)->surf.Scene{
+surf.Scene{objects:self.objects,boxes:self.boxes,lights:self.lights,sky:self.sky,reach:reach,far:far}
+}
+/// The distance to the nearest object (a large number for an empty scene). An object whose box is not nearer than the
+/// best distance so far is not evaluated: the objects are taken in the order they were added.
+pub fn dist(self,p:vec.Vec3)->Float{
+var best=1.0e30
+let n=self.objects.len()
+var i=0
+while i<n{
+let dx=surf.mx(surf.mx(self.boxes[6*i]-p.x,p.x-self.boxes[6*i+3]),0.0)
+let dy=surf.mx(surf.mx(self.boxes[6*i+1]-p.y,p.y-self.boxes[6*i+4]),0.0)
+let dz=surf.mx(surf.mx(self.boxes[6*i+2]-p.z,p.z-self.boxes[6*i+5]),0.0)
+if surf.rt(dx*dx+dy*dy+dz*dz)<best{
+let d=self.objects[i].dist(p)
+if d<best{
+best=d
+}
+}
+i+=1
+}
+best
+}
+}
+// ---- the elements
+/// Points on the surface, one record each (`STRIDE` numbers in `data`, `n` of them).
+pub struct Surfels{
+pub n:Int
+pub cell:Float
+pub data:Buf[F64]
+}
+/// A triangle mesh: one record for each of `n` vertices and three indices into them for each triangle.
+pub struct Mesh{
+pub n:Int
+pub cell:Float
+pub data:Buf[F64]
+pub tris:List[Int]
+}
+impl surf.Surfels{
+/// The number `f` (an offset such as `AO`) of element `i`.
+pub fn get(self,i:Int,f:Int)->Float{
+self.data[i*20+f]
+}
+/// The position of element `i`.
+pub fn pos(self,i:Int)->vec.Vec3{
+surf.v3(self.data[i*20],self.data[i*20+1],self.data[i*20+2])
+}
+/// The unit normal of element `i`.
+pub fn normal(self,i:Int)->vec.Vec3{
+surf.v3(self.data[i*20+3],self.data[i*20+4],self.data[i*20+5])
+}
+/// The elements of `self` and then those of `o`.
+pub fn concat(self,o:surf.Surfels)->surf.Surfels{
+let a=self.n*20
+let b=o.n*20
+var d:Buf[F64]=Buf.new(a+b)
+for k in 0..a{
+d[k]=self.data[k]
+}
+for k in 0..b{
+d[a+k]=o.data[k]
+}
+surf.Surfels{n:self.n+o.n,cell:self.cell,data:d}
+}
+/// The same elements with the light baked in (`AO`, `SKY`, `UP`, `LIGHT`), on all cores; the bytes do not depend on the number
+/// of threads.
+pub fn bake(self,scene:surf.Scene)->surf.Surfels!async{
+surf.Surfels{n:self.n,cell:self.cell,data:surf.bake_data(self.data,self.n,scene)}
+}
+/// `bake` on one thread (for a function without `!async`).
+pub fn bake_serial(self,scene:surf.Scene)->surf.Surfels{
+surf.Surfels{n:self.n,cell:self.cell,data:surf.bake_data_serial(self.data,self.n,scene)}
+}
+}
+impl surf.Mesh{
+/// The number `f` (an offset such as `AO`) of vertex `i`.
+pub fn get(self,i:Int,f:Int)->Float{
+self.data[i*20+f]
+}
+/// The position of element `i`.
+pub fn pos(self,i:Int)->vec.Vec3{
+surf.v3(self.data[i*20],self.data[i*20+1],self.data[i*20+2])
+}
+/// The unit normal of element `i`.
+pub fn normal(self,i:Int)->vec.Vec3{
+surf.v3(self.data[i*20+3],self.data[i*20+4],self.data[i*20+5])
+}
+/// The number of triangles.
+pub fn tri_count(self)->Int{
+self.tris.len()/3
+}
+/// The vertices of `self`, then those of `o` (its indices moved up).
+pub fn concat(self,o:surf.Mesh)->surf.Mesh{
+let a=self.n*20
+let b=o.n*20
+var d:Buf[F64]=Buf.new(a+b)
+for k in 0..a{
+d[k]=self.data[k]
+}
+for k in 0..b{
+d[a+k]=o.data[k]
+}
+var t=self.tris
+for i in o.tris{
+t.push(i+self.n)
+}
+surf.Mesh{n:self.n+o.n,cell:self.cell,data:d,tris:t}
+}
+/// The same vertices with the light baked in, on all cores.
+pub fn bake(self,scene:surf.Scene)->surf.Mesh!async{
+surf.Mesh{n:self.n,cell:self.cell,data:surf.bake_data(self.data,self.n,scene),tris:self.tris}
+}
+/// `bake` on one thread.
+pub fn bake_serial(self,scene:surf.Scene)->surf.Mesh{
+surf.Mesh{n:self.n,cell:self.cell,data:surf.bake_data_serial(self.data,self.n,scene),tris:self.tris}
+}
+}
+// Fills the record `b` (element `e`) of a point `p` with normal `nrm` taken from `o`.
+fn record(mut b:Buf[F64],e:Int,o:sdf.Sdf,p:vec.Vec3,nrm:vec.Vec3,cell:Float,obj:Int,kind:Int){
+let base=e*20
+let h=o.hit(p)
+let lap=o.laplacian(p,0.5*cell)
+b[base]=p.x
+b[base+1]=p.y
+b[base+2]=p.z
+b[base+3]=nrm.x
+b[base+4]=nrm.y
+b[base+5]=nrm.z
+b[base+6]=lap*0.5
+b[base+7]=0.75*cell
+b[base+8]=h.mat.to[Float]()
+b[base+9]=h.other.to[Float]()
+b[base+10]=h.blend
+b[base+11]=obj.to[Float]()
+b[base+12]=1.0
+b[base+13]=1.0
+b[base+14]=1.0
+b[base+19]=kind.to[Float]()
+}
+fn gather(parts:List[Buf[F64]],n:Int)->Buf[F64]{
+var out:Buf[F64]=Buf.new(n*20)
+var o=0
+for part in parts{
+for k in 0..part.len(){
+out[o]=part[k]
+o+=1
+}
+}
+out
+}
+fn indices(n:Int)->List[Int]{
+var ids:List[Int]=[]
+for i in 0..n{
+ids.push(i)
+}
+ids
+}
+// ---- surfels: candidates on a jittered grid, a few steps onto the surface, one point per neighbourhood
+// The candidate points of block layer `bz` (blocks of 4x4x4 cells) after their projection onto the surface, x y z each, in
+// the order of the cells (z, then y, then x within a block, blocks by y then x): a block whose middle is farther from the
+// surface than its radius and the reach is skipped. The candidate of cell (x, y, z) is its middle moved by a hash of the
+// cell and `seed` (a different one for each axis), so that the points do not depend on the order cells are taken in.
+fn cand_layer(o:sdf.Sdf,org:vec.Vec3,cell:Float,nx:Int,ny:Int,nz:Int,seed:Int,bz:Int)->List[Float]{
+var out:List[Float]=[]
+let z0=bz*4
+let z1=if z0+4<nz{z0+4}else{nz}
+var by=0
+while by*4<ny{
+let y0=by*4
+let y1=if y0+4<ny{y0+4}else{ny}
+var bx=0
+while bx*4<nx{
+let x0=bx*4
+let x1=if x0+4<nx{x0+4}else{nx}
+let ex=(x1-x0).to[Float]()
+let ey=(y1-y0).to[Float]()
+let ez=(z1-z0).to[Float]()
+let cx=org.x+cell*(x0+x1).to[Float]()*0.5
+let cy=org.y+cell*(y0+y1).to[Float]()*0.5
+let cz=org.z+cell*(z0+z1).to[Float]()*0.5
+let dc=o.dist(surf.v3(cx,cy,cz))
+let r=0.5*cell*surf.rt(ex*ex+ey*ey+ez*ez)+0.61*cell
+if surf.ab(dc)<=1.25*(r+surf.REACH*cell){
+for z in z0..z1{
+for y in y0..y1{
+for x in x0..x1{
+let ux=noise.unit3(x,y,z,seed)
+let uy=noise.unit3(x,y,z,seed+1)
+let uz=noise.unit3(x,y,z,seed+2)
+let p=surf.v3(org.x+cell*(x.to[Float]()+0.5+(ux-0.5)*surf.JITTER),org.y+cell*(y.to[Float]()+0.5+(uy-0.5)*surf.JITTER),org.z+cell*(z.to[Float]()+0.5+(uz-0.5)*surf.JITTER))
+if surf.ab(o.dist(p))<=surf.REACH*cell{
+match surf.project(o,p,cell){
+some(q)=>{
+out.push(q.x)
+out.push(q.y)
+out.push(q.z)
+}
+none=>{}
+}
+}
+}
+}
+}
+}
+bx+=1
+}
+by+=1
+}
+out
+}
+// Up to three steps along the gradient (`q - d * unit(grad)`); the point is kept when it ends within `PROJ_TOL` cells of the
+// surface and has moved at most `MAX_MOVE` cells.
+fn project(o:sdf.Sdf,p:vec.Vec3,cell:Float)->Opt[vec.Vec3]{
+var q=p
+var d=0.0
+var done=false
+var i=0
+while i<3 and not done{
+let g=o.grad(q)
+d=g.d
+if surf.ab(d)<=0.002*cell{
+done=true
+}else{
+let u=surf.unit(g.g)
+q=surf.v3(q.x-u.x*d,q.y-u.y*d,q.z-u.z*d)
+}
+i+=1
+}
+if not done{
+d=o.dist(q)
+}
+let dx=q.x-p.x
+let dy=q.y-p.y
+let dz=q.z-p.z
+if surf.ab(d)<=surf.PROJ_TOL*cell and dx*dx+dy*dy+dz*dz<=surf.MAX_MOVE*cell*surf.MAX_MOVE*cell{
+some(q)
+}else{
+none
+}
+}
+// A spatial hash of the points kept so far: buckets of side `2 * SPACING * cell` (open addressing on the bucket's
+// integer coordinates, the points of a bucket chained), so that all points within `SPACING * cell` of a new one are in at most
+// eight buckets.
+struct Grid{
+tkey:List[Int]
+thead:List[Int]
+nxt:List[Int]
+mask:Int
+}
+fn slot_of(g:surf.Grid,bx:Int,by:Int,bz:Int)->Int{
+let key=((bx+524288)*1048576+(by+524288))*1048576+(bz+524288)
+var s=((bx*73856093)^(by*19349663)^(bz*83492791))&g.mask
+var found=-2
+while found==-2{
+let k=g.tkey[s]
+if k==key or k==-1{
+found=s
+}else{
+s=(s+1)&g.mask
+}
+}
+found
+}
+// The points of the layers in order, without any that lies within `SPACING * cell` of one before it (the first wins).
+fn dedup(layers:List[List[Float]],org:vec.Vec3,cell:Float)->List[Float]{
+var total=0
+for l in layers{
+total+=l.len()/3
+}
+var cap=1024
+while cap<total*2{
+cap=cap*2
+}
+var tkey:List[Int]=List.with_capacity(cap)
+var thead:List[Int]=List.with_capacity(cap)
+for _ in 0..cap{
+tkey.push(-1)
+thead.push(-1)
+}
+var g=surf.Grid{tkey:tkey,thead:thead,nxt:[],mask:cap-1}
+var out:List[Float]=[]
+let rd=surf.SPACING*cell
+let rd2=rd*rd
+let bsz=2.0*rd
+var kept=0
+for l in layers{
+var i=0
+while i+2<l.len(){
+let x=l[i]
+let y=l[i+1]
+let z=l[i+2]
+let bx0=surf.flo((x-rd-org.x)/bsz)
+let bx1=surf.flo((x+rd-org.x)/bsz)
+let by0=surf.flo((y-rd-org.y)/bsz)
+let by1=surf.flo((y+rd-org.y)/bsz)
+let bz0=surf.flo((z-rd-org.z)/bsz)
+let bz1=surf.flo((z+rd-org.z)/bsz)
+var near=false
+var bz=bz0
+while bz<=bz1 and not near{
+var by=by0
+while by<=by1 and not near{
+var bx=bx0
+while bx<=bx1 and not near{
+let s=surf.slot_of(g,bx,by,bz)
+if g.tkey[s]!=-1{
+var j=g.thead[s]
+while j>=0 and not near{
+let dx=out[3*j]-x
+let dy=out[3*j+1]-y
+let dz=out[3*j+2]-z
+if dx*dx+dy*dy+dz*dz<rd2{
+near=true
+}
+j=g.nxt[j]
+}
+}
+bx+=1
+}
+by+=1
+}
+bz+=1
+}
+if not near{
+let bx=surf.flo((x-org.x)/bsz)
+let by=surf.flo((y-org.y)/bsz)
+let bz=surf.flo((z-org.z)/bsz)
+let s=surf.slot_of(g,bx,by,bz)
+g.tkey.set(s,((bx+524288)*1048576+(by+524288))*1048576+(bz+524288))
+g.nxt.push(g.thead[s])
+g.thead.set(s,kept)
+out.push(x)
+out.push(y)
+out.push(z)
+kept+=1
+}
+i+=3
+}
+}
+out
+}
+fn surfel_chunk(o:sdf.Sdf,pts:List[Float],n:Int,cell:Float,obj:Int,ci:Int)->Buf[F64]{
+let lo=ci*surf.CHUNK
+let hi=if lo+surf.CHUNK<n{lo+surf.CHUNK}else{n}
+var b:Buf[F64]=Buf.new((hi-lo)*20)
+for i in lo..hi{
+let p=surf.v3(pts[3*i],pts[3*i+1],pts[3*i+2])
+let nrm=surf.unit(o.grad(p).g)
+surf.record(mut b,i-lo,o,p,nrm,cell,obj,0)
+}
+b
+}
+fn chunks(n:Int)->List[Int]{
+surf.indices((n+surf.CHUNK-1)/surf.CHUNK)
+}
+// The grid over the box of the object grown by one cell.
+fn lattice(o:sdf.Sdf,cell:Float)->(vec.Vec3,Int,Int,Int){
+let b=o.bounds().grow(cell)
+(b.lo,surf.count(b.lo.x,b.hi.x,cell),surf.count(b.lo.y,b.hi.y,cell),surf.count(b.lo.z,b.hi.z,cell))
+}
+/// Points on the surface of `obj`, about one for every `cell` by `cell` of it, the same for the same `seed` whatever the
+/// thread count: a candidate in every cell of a grid over the bounds, moved onto the surface by gradient steps, thinned
+/// by a spatial hash. The object must have bounds (no plane, no endless repeat). On all cores.
+pub fn surfels(obj:sdf.Sdf,cell:Float,seed:Int)->surf.Surfels!async{
+surf.surfels_of(obj,cell,seed,0)
+}
+/// The surfels of the object number `index` of a scene.
+pub fn surfels_of(obj:sdf.Sdf,cell:Float,seed:Int,index:Int)->surf.Surfels!async{
+let lat=surf.lattice(obj,cell)
+let layers=surf.indices((lat.3+3)/4).par_map(|bz|surf.cand_layer(obj,lat.0,cell,lat.1,lat.2,lat.3,seed,bz))
+let pts=surf.dedup(layers,lat.0,cell)
+let n=pts.len()/3
+let parts=surf.chunks(n).par_map(|ci|surf.surfel_chunk(obj,pts,n,cell,index,ci))
+surf.Surfels{n:n,cell:cell,data:surf.gather(parts,n)}
+}
+/// `surfels` on one thread, the same bytes.
+pub fn surfels_serial(obj:sdf.Sdf,cell:Float,seed:Int)->surf.Surfels{
+surf.surfels_of_serial(obj,cell,seed,0)
+}
+/// `surfels_of` on one thread.
+pub fn surfels_of_serial(obj:sdf.Sdf,cell:Float,seed:Int,index:Int)->surf.Surfels{
+let lat=surf.lattice(obj,cell)
+let layers=surf.indices((lat.3+3)/4).map(|bz|surf.cand_layer(obj,lat.0,cell,lat.1,lat.2,lat.3,seed,bz))
+let pts=surf.dedup(layers,lat.0,cell)
+let n=pts.len()/3
+let parts=surf.chunks(n).map(|ci|surf.surfel_chunk(obj,pts,n,cell,index,ci))
+surf.Surfels{n:n,cell:cell,data:surf.gather(parts,n)}
+}
+impl surf.Scene{
+/// The surfels of all the objects in order, object `i` sampled with the seed `seed + 7919 * i` and marked `i` in `OBJ`.
+pub fn surfels(self,cell:Float,seed:Int)->surf.Surfels!async{
+var all=surf.Surfels{n:0,cell:cell,data:Buf.new(0)}
+for i in 0..self.objects.len(){
+all=all.concat(surf.surfels_of(self.objects[i],cell,seed+7919*i,i))
+}
+all
+}
+/// `surfels` on one thread.
+pub fn surfels_serial(self,cell:Float,seed:Int)->surf.Surfels{
+var all=surf.Surfels{n:0,cell:cell,data:Buf.new(0)}
+for i in 0..self.objects.len(){
+all=all.concat(surf.surfels_of_serial(self.objects[i],cell,seed+7919*i,i))
+}
+all
+}
+/// The meshes of all the objects in order (object `i` marked `i` in `OBJ`), one mesh.
+pub fn mesh(self,cell:Float)->surf.Mesh!async{
+var all=surf.Mesh{n:0,cell:cell,data:Buf.new(0),tris:[]}
+for i in 0..self.objects.len(){
+all=all.concat(surf.mesh_of(self.objects[i],cell,i))
+}
+all
+}
+/// `mesh` on one thread.
+pub fn mesh_serial(self,cell:Float)->surf.Mesh{
+var all=surf.Mesh{n:0,cell:cell,data:Buf.new(0),tris:[]}
+for i in 0..self.objects.len(){
+all=all.concat(surf.mesh_of_serial(self.objects[i],cell,i))
+}
+all
+}
+}
+// ---- surface nets: one vertex in every cell of the grid the surface passes through, one quad for every edge it crosses
+// The cells of layer `iz` (a cell is the 2x2x2 samples from (ix, iy, iz)) that have samples on both sides, as the number
+// `iy * (nx - 1) + ix` of each, and where the vertex of each starts: the mean of the 12 edges' crossings, found by linear
+// interpolation of the distances (x y z each, in the units of the grid, from the field's origin).
+struct Cells{
+at:List[Int]
+pos:List[Float]
+}
+fn mesh_layer(f:sdf.Field,iz:Int)->surf.Cells{
+var at:List[Int]=[]
+var pos:List[Float]=[]
+let ex=[0,2,4,6,0,1,4,5,0,1,2,3]
+let ey=[1,3,5,7,2,3,6,7,4,5,6,7]
+for iy in 0..f.ny-1{
+for ix in 0..f.nx-1{
+var d:List[Float]=[]
+var inside=0
+for c in 0..8{
+let v=f.at(ix+(c&1),iy+((c>>1)&1),iz+((c>>2)&1))
+d.push(v)
+if v<0.0{
+inside+=1
+}
+}
+if inside>0 and inside<8{
+var sx=0.0
+var sy=0.0
+var sz=0.0
+var m=0
+for e in 0..12{
+let a=ex[e]
+let b=ey[e]
+if (d[a]<0.0)!=(d[b]<0.0){
+let t=d[a]/(d[a]-d[b])
+sx+=(ix+(a&1)).to[Float]()+t*((b&1)-(a&1)).to[Float]()
+sy+=(iy+((a>>1)&1)).to[Float]()+t*(((b>>1)&1)-((a>>1)&1)).to[Float]()
+sz+=(iz+((a>>2)&1)).to[Float]()+t*(((b>>2)&1)-((a>>2)&1)).to[Float]()
+m+=1
+}
+}
+let mf=m.to[Float]()
+at.push(iy*(f.nx-1)+ix)
+pos.push(sx/mf)
+pos.push(sy/mf)
+pos.push(sz/mf)
+}
+}
+}
+surf.Cells{at:at,pos:pos}
+}
+// The vertex records of the vertices `ci * CHUNK ...`: the crossing point moved once along the gradient onto the surface (kept
+// as it was when that is more than half a cell), the normal there, curvature and material.
+fn vertex_chunk(o:sdf.Sdf,vp:List[Float],n:Int,org:vec.Vec3,cell:Float,obj:Int,ci:Int)->Buf[F64]{
+let lo=ci*surf.CHUNK
+let hi=if lo+surf.CHUNK<n{lo+surf.CHUNK}else{n}
+var b:Buf[F64]=Buf.new((hi-lo)*20)
+for i in lo..hi{
+let p0=surf.v3(org.x+cell*vp[3*i],org.y+cell*vp[3*i+1],org.z+cell*vp[3*i+2])
+let g=o.grad(p0)
+let u=surf.unit(g.g)
+let p1=surf.v3(p0.x-u.x*g.d,p0.y-u.y*g.d,p0.z-u.z*g.d)
+let dx=p1.x-p0.x
+let dy=p1.y-p0.y
+let dz=p1.z-p0.z
+let p=if dx*dx+dy*dy+dz*dz<=0.25*cell*cell{p1}else{p0}
+let nrm=surf.unit(o.grad(p).g)
+surf.record(mut b,i-lo,o,p,nrm,cell,obj,1)
+}
+b
+}
+// The triangles of the quads of the edges that start in layer `iz`: x and y edges for `1 <= iz <= nz - 2`, z edges for
+// `iz <= nz - 2`; `ids` is the vertex of every cell (-1 for none), `vd` the records of the vertices.
+fn tri_layer(f:sdf.Field,ids:List[Int],vd:Buf[F64],iz:Int)->List[Int]{
+var out:List[Int]=[]
+let cx=f.nx-1
+let cy=f.ny-1
+if iz>=1 and iz<=f.nz-2{
+for iy in 1..f.ny-1{
+for ix in 0..f.nx-1{
+let a=f.at(ix,iy,iz)<0.0
+if a!=(f.at(ix+1,iy,iz)<0.0){
+surf.quad(mut out,vd,a,ids[((iz-1)*cy+iy-1)*cx+ix],ids[((iz-1)*cy+iy)*cx+ix],ids[(iz*cy+iy)*cx+ix],ids[(iz*cy+iy-1)*cx+ix])
+}
+}
+}
+for iy in 0..f.ny-1{
+for ix in 1..f.nx-1{
+let a=f.at(ix,iy,iz)<0.0
+if a!=(f.at(ix,iy+1,iz)<0.0){
+surf.quad(mut out,vd,a,ids[((iz-1)*cy+iy)*cx+ix-1],ids[(iz*cy+iy)*cx+ix-1],ids[(iz*cy+iy)*cx+ix],ids[((iz-1)*cy+iy)*cx+ix])
+}
+}
+}
+}
+if iz<=f.nz-2{
+for iy in 1..f.ny-1{
+for ix in 1..f.nx-1{
+let a=f.at(ix,iy,iz)<0.0
+if a!=(f.at(ix,iy,iz+1)<0.0){
+surf.quad(mut out,vd,a,ids[(iz*cy+iy-1)*cx+ix-1],ids[(iz*cy+iy-1)*cx+ix],ids[(iz*cy+iy)*cx+ix],ids[(iz*cy+iy)*cx+ix-1])
+}
+}
+}
+}
+out
+}
+fn dist2(vd:Buf[F64],a:Int,b:Int)->Float{
+let dx=vd[a*20]-vd[b*20]
+let dy=vd[a*20+1]-vd[b*20+1]
+let dz=vd[a*20+2]-vd[b*20+2]
+dx*dx+dy*dy+dz*dz
+}
+// The quad `q0 q1 q2 q3` (counter-clockwise seen from where the field grows when `a`, the first sample, is inside) as two
+// triangles along the shorter diagonal (the first one when they are as long).
+fn quad(mut out:List[Int],vd:Buf[F64],a:Bool,q0:Int,q1:Int,q2:Int,q3:Int){
+let r0=q0
+let r1=if a{q1}else{q3}
+let r2=q2
+let r3=if a{q3}else{q1}
+if surf.dist2(vd,r0,r2)<=surf.dist2(vd,r1,r3){
+out.push(r0)
+out.push(r1)
+out.push(r2)
+out.push(r0)
+out.push(r2)
+out.push(r3)
+}else{
+out.push(r1)
+out.push(r2)
+out.push(r3)
+out.push(r1)
+out.push(r3)
+out.push(r0)
+}
+}
+// What the layers of cells found, as the vertex of every cell and the vertex positions in order.
+struct Found{
+ids:List[Int]
+vp:List[Float]
+n:Int
+}
+fn number(f:sdf.Field,layers:List[surf.Cells])->surf.Found{
+let cx=f.nx-1
+let cy=f.ny-1
+var ids:List[Int]=List.with_capacity(cx*cy*(f.nz-1))
+for _ in 0..cx*cy*(f.nz-1){
+ids.push(-1)
+}
+var vp:List[Float]=[]
+var n=0
+for iz in 0..layers.len(){
+let c=layers[iz]
+for k in 0..c.at.len(){
+ids.set(iz*cx*cy+c.at[k],n)
+vp.push(c.pos[3*k])
+vp.push(c.pos[3*k+1])
+vp.push(c.pos[3*k+2])
+n+=1
+}
+}
+surf.Found{ids:ids,vp:vp,n:n}
+}
+fn join_tris(parts:List[List[Int]])->List[Int]{
+var all:List[Int]=[]
+for p in parts{
+for i in p{
+all.push(i)
+}
+}
+all
+}
+/// A triangle mesh of the surface of `obj` by surface nets on a grid of spacing `cell` over its bounds: a vertex in every cell
+/// the surface crosses, a quad (two triangles, counter-clockwise seen from outside) for every grid edge it crosses; the
+/// normal from the gradient, the material of `hit`. Same bytes for any thread count. The grid is held whole (a few
+/// million cells at most). On all cores.
+pub fn mesh(obj:sdf.Sdf,cell:Float)->surf.Mesh!async{
+surf.mesh_of(obj,cell,0)
+}
+/// The mesh of the object number `index` of a scene.
+pub fn mesh_of(obj:sdf.Sdf,cell:Float,index:Int)->surf.Mesh!async{
+let lat=surf.lattice(obj,cell)
+let f=obj.sample(lat.0,cell,lat.1,lat.2,lat.3)
+let layers=surf.indices(f.nz-1).par_map(|iz|surf.mesh_layer(f,iz))
+let fd=surf.number(f,layers)
+let parts=surf.chunks(fd.n).par_map(|ci|surf.vertex_chunk(obj,fd.vp,fd.n,lat.0,cell,index,ci))
+let vd=surf.gather(parts,fd.n)
+let tris=surf.indices(f.nz-1).par_map(|iz|surf.tri_layer(f,fd.ids,vd,iz))
+surf.Mesh{n:fd.n,cell:cell,data:vd,tris:surf.join_tris(tris)}
+}
+/// `mesh` on one thread, the same bytes.
+pub fn mesh_serial(obj:sdf.Sdf,cell:Float)->surf.Mesh{
+surf.mesh_of_serial(obj,cell,0)
+}
+/// `mesh_of` on one thread.
+pub fn mesh_of_serial(obj:sdf.Sdf,cell:Float,index:Int)->surf.Mesh{
+let lat=surf.lattice(obj,cell)
+let f=obj.sample_serial(lat.0,cell,lat.1,lat.2,lat.3)
+let layers=surf.indices(f.nz-1).map(|iz|surf.mesh_layer(f,iz))
+let fd=surf.number(f,layers)
+let parts=surf.chunks(fd.n).map(|ci|surf.vertex_chunk(obj,fd.vp,fd.n,lat.0,cell,index,ci))
+let vd=surf.gather(parts,fd.n)
+let tris=surf.indices(f.nz-1).map(|iz|surf.tri_layer(f,fd.ids,vd,iz))
+surf.Mesh{n:fd.n,cell:cell,data:vd,tris:surf.join_tris(tris)}
+}
+// ---- the bake
+// Soft visibility along a ray from `(ox, oy, oz)` along the unit `(dx, dy, dz)` between `tmin` and `tmax`: the smallest
+// `k * d / t` of the scene's distance `d` at the distance `t` along the ray (1 in the open, less as the ray passes closer to
+// something), 0 as soon as a point is within `hit` of the surface or inside; steps of `d` limited to `tmin ... tmax / 4`, at
+// most `MARCH_STEPS`.
+fn march(sc:surf.Scene,ox:Float,oy:Float,oz:Float,dx:Float,dy:Float,dz:Float,tmin:Float,tmax:Float,k:Float,hit:Float)->Float{
+var t=tmin
+var res=1.0
+var i=0
+var blocked=false
+while i<surf.MARCH_STEPS and t<tmax and not blocked{
+let d=sc.dist(surf.v3(ox+dx*t,oy+dy*t,oz+dz*t))
+if d<hit{
+res=0.0
+blocked=true
+}else{
+let r=k*d/t
+if r<res{
+res=r
+}
+t+=surf.cl(d,tmin,tmax*0.25)
+}
+i+=1
+}
+res
+}
+// Elements `ci * CHUNK ...` of `data` with the light computed. Ambient occlusion: `AO_PROBES` points at heights `reach * k /
+// AO_PROBES` along the normal; each blocks `clamp((h - d) / h, 0, 1)` where `d` is the scene's distance there, and the occlusion is
+// the mean. Openness: `march` along +y and along the sky from the point moved 1.5 radii along the normal, between `far / 200`
+// and `far`, the hit distance a quarter of a radius. A light: the same march toward it, to 0.97 of its distance, with its `k`.
+fn bake_chunk(sc:surf.Scene,data:Buf[F64],n:Int,ci:Int)->Buf[F64]{
+let lo=ci*surf.CHUNK
+let hi=if lo+surf.CHUNK<n{lo+surf.CHUNK}else{n}
+var b:Buf[F64]=Buf.new((hi-lo)*20)
+for i in lo..hi{
+let s=i*20
+let o=(i-lo)*20
+for f in 0..20{
+b[o+f]=data[s+f]
+}
+let px=data[s]
+let py=data[s+1]
+let pz=data[s+2]
+let nx=data[s+3]
+let ny=data[s+4]
+let nz=data[s+5]
+let rad=data[s+7]
+var occ=0.0
+let kn=surf.AO_PROBES+1
+for k in 1..kn{
+let h=sc.reach*k.to[Float]()/surf.AO_PROBES.to[Float]()
+let d=sc.dist(surf.v3(px+nx*h,py+ny*h,pz+nz*h))
+occ+=surf.cl((h-d)/h,0.0,1.0)
+}
+b[o+12]=1.0-occ/surf.AO_PROBES.to[Float]()
+let qx=px+nx*1.5*rad
+let qy=py+ny*1.5*rad
+let qz=pz+nz*1.5*rad
+let hit=0.25*rad
+let tmin=sc.far/200.0
+b[o+14]=surf.march(sc,qx,qy,qz,0.0,1.0,0.0,tmin,sc.far,surf.SKY_K,hit)
+b[o+13]=surf.march(sc,qx,qy,qz,sc.sky.x,sc.sky.y,sc.sky.z,tmin,sc.far,surf.SKY_K,hit)
+for j in 0..sc.lights.len(){
+let l=sc.lights[j]
+let lx=l.pos.x-qx
+let ly=l.pos.y-qy
+let lz=l.pos.z-qz
+let len=surf.rt(lx*lx+ly*ly+lz*lz)
+b[o+15+j]=if len>tmin{surf.march(sc,qx,qy,qz,lx/len,ly/len,lz/len,tmin,len*0.97,l.k,hit)}else{1.0}
+}
+}
+b
+}
+fn bake_data(data:Buf[F64],n:Int,sc:surf.Scene)->Buf[F64]!async{
+let parts=surf.chunks(n).par_map(|ci|surf.bake_chunk(sc,data,n,ci))
+surf.gather(parts,n)
+}
+fn bake_data_serial(data:Buf[F64],n:Int,sc:surf.Scene)->Buf[F64]{
+let parts=surf.chunks(n).map(|ci|surf.bake_chunk(sc,data,n,ci))
+surf.gather(parts,n)
+}

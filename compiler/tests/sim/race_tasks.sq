@@ -1,0 +1,363 @@
+// 9.664: the races of 9.632 and 9.650 as `test` blocks, for `siq test --sim --sim-race`. Plain `--sim` runs one step at a time, so no seed cancels a task in
+// the middle of its step or closes a channel between two holds of the scheduler: it passes on the code that failed natively (the same variants, `tests/cancel/race_variants.sq`,
+// ran with threads). With `--sim-race` a seed lets another task's step run at the places where a thread takes the scheduler, and the old code fails with a seed
+// that replays (`compiler/tests/sim.rs`, `a_simulation_with_overlapping_steps_...`).
+use std.task
+// A task that waits in `recv` is cancelled by its handle, the channel is used afterwards (the cancelled task must not be in its list of receivers any more).
+fn recv_cancelled(){
+    let ready=task.channel()
+    let waiting=task.channel()
+    task.scope(|s|{
+        let h=s.spawn(||{
+            ready.send(true)
+            waiting.recv().unwrap_or(9)
+        })
+        assert ready.recv()==some(true)
+        h.cancel()
+    })
+    assert not waiting.is_closed()
+    waiting.send(17)
+    waiting.close()
+    assert waiting.recv()==some(17)
+    assert waiting.recv().is_none()
+}
+// A send that waits on a full bounded channel is cancelled by its handle.
+fn send_cancelled(){
+    let ready=task.channel()
+    let full=task.channel_bounded(1)
+    full.send(1)
+    task.scope(|s|{
+        let h=s.spawn(||{
+            ready.send(true)
+            full.send(2)
+            5
+        })
+        assert ready.recv()==some(true)
+        h.cancel()
+    })
+    assert full.recv()==some(1)
+    full.send(3)
+    full.close()
+    assert full.recv()==some(3)
+    assert full.recv().is_none()
+}
+// A deadline falls on a send that waits (the clock task cancels the work, whose wait is in the list of senders of the channel).
+fn send_deadline(){
+    let ch=task.channel_bounded(1)
+    ch.send(11)
+    let result=task.with_deadline(5,||{
+        ch.send(22)
+        42
+    })
+    ch.close()
+    assert result.is_err()
+    assert ch.recv()==some(11)
+    assert ch.recv().is_none()
+}
+// A deadline falls on a receive; the channel gets a value and is closed afterwards.
+fn recv_deadline(){
+    let ch:task.Channel[Int]=task.channel()
+    let result=task.with_deadline(5,||ch.recv().unwrap_or(-1))
+    assert result.is_err()
+    ch.send(4)
+    ch.close()
+    assert ch.recv()==some(4)
+    assert ch.recv().is_none()
+}
+// The body ends before its deadline: the clock task is cancelled while it waits for its time.
+fn deadline_not_reached(){
+    let ch:task.Channel[Int]=task.channel()
+    let r=task.with_deadline(5000,||{
+        ch.send(1)
+        ch.recv().unwrap_or(0)+1
+    })
+    assert r==ok(2)
+}
+// A task waits to join another that waits in `recv`; the joiner is cancelled, the other is fed afterwards.
+fn join_cancelled(){
+    let ready=task.channel()
+    let feed:task.Channel[Int]=task.channel()
+    task.scope(|s|{
+        let g=s.spawn(||feed.recv().unwrap_or(0))
+        let h=s.spawn(||{
+            ready.send(true)
+            g.join()
+        })
+        assert ready.recv()==some(true)
+        h.cancel()
+        feed.send(8)
+    })
+    assert not feed.is_closed()
+}
+// The whole scope is cancelled: tasks wait in `recv`, in `send`, in a `select` and in a `sleep`.
+fn scope_cancelled(){
+    let ready=task.channel()
+    let r1:task.Channel[Int]=task.channel()
+    let r2:task.Channel[Int]=task.channel()
+    let full=task.channel_bounded(1)
+    full.send(0)
+    task.scope(|s|{
+        s.spawn(||{
+            ready.send(1)
+            r1.recv().unwrap_or(0)
+        })
+        s.spawn(||{
+            ready.send(2)
+            full.send(9)
+        })
+        s.spawn(||{
+            ready.send(3)
+            match task.select([r1,r2]){
+                some((i,_))=>i
+                none=>-1
+            }
+        })
+        s.spawn(||{
+            ready.send(4)
+            task.sleep(60000)
+        })
+        var seen=0
+        for _i in 0..4{
+            seen+=ready.recv().unwrap_or(0)
+        }
+        assert seen==10
+        s.cancel()
+    })
+    r1.send(1)
+    r2.send(2)
+    assert r1.recv()==some(1)
+    assert r2.recv()==some(2)
+    assert full.recv()==some(0)
+    full.send(1)
+    assert full.recv()==some(1)
+}
+// A task that opened a scope of its own with a task that waits is cancelled: the inner task goes with it.
+fn nested_cancelled(){
+    let ready=task.channel()
+    let inner:task.Channel[Int]=task.channel()
+    task.scope(|s|{
+        let h=s.spawn(||{
+            task.scope(|t|{
+                t.spawn(||{
+                    ready.send(true)
+                    inner.recv().unwrap_or(0)
+                })
+                inner.recv().unwrap_or(1)
+            })
+        })
+        assert ready.recv()==some(true)
+        h.cancel()
+    })
+    inner.send(3)
+    assert inner.recv()==some(3)
+}
+// `scope_fail_fast`: one task fails while the others wait; they are cancelled and the scope answers the failure.
+fn fail_fast(){
+    let hold:task.Channel[Int]=task.channel()
+    let r=task.scope_fail_fast(|s|{
+        s.spawn(||{
+            let x:Res[Int,Str]=ok(hold.recv().unwrap_or(0))
+            x
+        })
+        s.spawn(||{
+            let x:Res[Int,Str]=ok(hold.recv().unwrap_or(0))
+            x
+        })
+        s.spawn(||{
+            task.yield_now()
+            let x:Res[Int,Str]=err("failed")
+            x
+        })
+        1
+    })
+    assert r==err("failed")
+    hold.send(1)
+    hold.close()
+    assert hold.recv()==some(1)
+}
+// `close` races the receivers: every receiver gets a value or `none`, nobody waits for ever.
+fn close_races_recv(){
+    let ch:task.Channel[Int]=task.channel()
+    let out:task.Channel[Int]=task.channel()
+    task.scope(|s|{
+        for _i in 0..4{
+            s.spawn(||{
+                var got=0
+                loop{
+                    match ch.recv(){
+                        some(v)=>got+=v
+                        none=>break
+                    }
+                }
+                out.send(got)
+            })
+        }
+        ch.send(1)
+        ch.send(2)
+        ch.close()
+    })
+    out.close()
+    var total=0
+    loop{
+        match out.recv(){
+            some(v)=>total+=v
+            none=>break
+        }
+    }
+    assert total==3
+}
+// A sleeper is cancelled while it waits for its time, and a deadline that falls on a sleep.
+fn sleep_cancelled(){
+    let ready=task.channel()
+    task.scope(|s|{
+        let h=s.spawn(||{
+            ready.send(true)
+            task.sleep(60000)
+        })
+        assert ready.recv()==some(true)
+        h.cancel()
+    })
+    let r=task.with_deadline(3,||{
+        task.sleep(60000)
+        1
+    })
+    assert r.is_err()
+}
+// The cancelled task is woken at the moment it is cancelled: a send to the channel it waits for races the cancel.
+fn cancel_races_send(){
+    let ready=task.channel()
+    let ch:task.Channel[Int]=task.channel()
+    task.scope(|s|{
+        let h=s.spawn(||{
+            ready.send(true)
+            ch.recv().unwrap_or(0)
+        })
+        assert ready.recv()==some(true)
+        s.spawn(||ch.send(1))
+        h.cancel()
+    })
+    let _left=ch.try_send(5)
+    ch.close()
+}
+// F-006 of the second review: a bounded channel never holds more than its bound, whatever the number of senders that race for the last place. Before the fix `send` looked for room
+// and queued in two holds of the scheduler, and with threads several senders saw the one free place: a value past the bound was queued and the sender returned.
+fn capacity_holds(cap:Int){
+    let ch:task.Channel[Int]=task.channel_bounded(cap)
+    let sent=Shared.new(0)
+    task.scope(|s|{
+        var hs:List[task.Handle[()]]=[]
+        for i in 0..16{
+            hs.push(s.spawn(||{
+                ch.send(i)
+                sent.update(|v|v+1)
+            }))
+        }
+        // Every sender had its turn long before this returns: the first `cap` are through and the rest wait.
+        task.sleep(40)
+        assert sent.get()<=cap
+        var got=0
+        var sum=0
+        while got<16{
+            match ch.recv(){
+                some(v)=>{
+                    got+=1
+                    sum+=v
+                }
+                none=>break
+            }
+            // One more than the bound: the sender of the value just taken may not have counted it yet.
+            assert sent.get()-got<=cap+1
+        }
+        assert got==16 and sum==120
+        for h in hs{
+            h.join()
+        }
+    })
+    assert sent.get()==16
+}
+// 9.632 `race_supervised.sq`: traps of supervised tasks while others wait (the failure is a value for whoever asks).
+fn supervised(){
+    let hold:task.Channel[Int]=task.channel()
+    let n=task.supervise(|s|{
+        let a=s.spawn(||{
+            let xs=[1]
+            xs[2]
+        })
+        let w=s.spawn(||hold.recv().unwrap_or(0))
+        let b=s.spawn(||42)
+        assert a.try_join().is_err()
+        assert s.failures()==1
+        w.cancel()
+        b.join()
+    })
+    assert n==42
+    hold.send(6)
+    assert hold.recv()==some(6)
+}
+// A trap of a task that nobody joins while another waits for the scope; the failures are counted once.
+fn supervised_lost(){
+    let r=task.supervise(|s|{
+        s.spawn(||{
+            let xs=[1]
+            xs[3]
+        })
+        s.spawn(||{
+            let xs=[1]
+            xs[4]
+        })
+        let c=s.spawn(||7)
+        c.join()
+    })
+    assert r==7
+}
+test "a receiver cancelled by its handle leaves the list of receivers"{
+    recv_cancelled()
+}
+test "a sender cancelled by its handle leaves the list of senders"{
+    send_cancelled()
+}
+test "a deadline on a send that waits leaves the list of senders"{
+    send_deadline()
+}
+test "a deadline on a receive"{
+    recv_deadline()
+}
+test "a deadline that is not reached"{
+    deadline_not_reached()
+}
+test "a joiner cancelled while it waits"{
+    join_cancelled()
+}
+test "a scope cancelled with tasks in recv, send, select and sleep"{
+    scope_cancelled()
+}
+test "a task that opened a scope is cancelled"{
+    nested_cancelled()
+}
+test "scope_fail_fast cancels the waiting tasks"{
+    fail_fast()
+}
+test "a close races the receivers"{
+    close_races_recv()
+}
+test "a sleeper cancelled and a deadline on a sleep"{
+    sleep_cancelled()
+}
+test "a cancel races a send"{
+    cancel_races_send()
+}
+test "a bounded channel of 1 holds no more than its bound"{
+    capacity_holds(1)
+}
+test "a bounded channel of 3 holds no more than its bound"{
+    capacity_holds(3)
+}
+test "a bounded channel of 2 holds no more than its bound"{
+    capacity_holds(2)
+}
+test "a supervised task traps while a sibling waits and is cancelled"{
+    supervised()
+}
+test "traps nobody joins are counted once"{
+    supervised_lost()
+}

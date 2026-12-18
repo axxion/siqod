@@ -1,0 +1,159 @@
+// `std.gpusort` (C48) on a card: the five stages of the library as SPIR-V (`siq shader -o DIR` writes `gpusort.*.spv` for a program that uses `std.gpusort`) sort keys with values, and what comes back is
+// the words of the CPU reference (`gpusort.reference`, checked against an ordinary sort in `tests/gpu`): for sizes around the tile (256) and the scan block, with few distinct keys (stability) and with all
+// 32 bits. A million keys are sorted five times (fresh random keys each time, uploaded before the clock starts) and the line says the GPU time of the 20 steps from the timestamps of
+// the queue (`d.gpu_ms()`) and the wall time of a prepared `run` and of `sort` (with the submission and the wait).
+use std.gpusort
+use std.io
+use std.time
+use std.vulkan
+fn next(s:Int)->Int{
+var x=s
+x=x^((x<<13)&4294967295)
+x=x^(x>>17)
+x=x^((x<<5)&4294967295)
+x
+}
+fn keys_of(n:Int,mask:Int,seed:Int)->List[Int]{
+var s=seed
+var out:List[Int]=[]
+for _ in 0..n{
+s=next(s)
+out.push(s&mask)
+}
+out
+}
+fn ids(n:Int)->List[Int]{
+var out:List[Int]=[]
+for i in 0..n{
+out.push(1000+i)
+}
+out
+}
+/// The sizes and key shapes the card sorts, each checked against the reference; the number of those that differ.
+fn shapes(s:gpusort.VkSort)->Int!io!gpu{
+var bad=0
+var cases:List[(Str,List[Int])]=[]
+for n in[0,1,255,256,257,1000,65536,100001]{
+cases.push(("random 32 bits, {n} keys",keys_of(n,4294967295,21+n)))
+}
+cases.push(("few values (stability), 50000 keys",keys_of(50000,7,5)))
+cases.push(("one byte up, 30000 keys",keys_of(30000,255,6).map(|x|x<<8)))
+cases.push(("one byte top, 30000 keys",keys_of(30000,255,7).map(|x|x<<24)))
+var same:List[Int]=[]
+var down:List[Int]=[]
+for i in 0..20000{
+same.push(3000000000)
+down.push(4294967295-i*200000)
+}
+cases.push(("all equal, 20000 keys",same))
+cases.push(("reversed, 20000 keys",down))
+for c in cases{
+let n=c.1.len()
+let vs=ids(n)
+let want=gpusort.reference(c.1,vs)
+match s.sort_words(gpu.u32s(c.1),gpu.u32s(vs)){
+err(e)=>{
+io.print("FAILED gpusort {c.0}: {e.text()}")
+bad+=1
+}
+ok(r)=>{
+let same_keys=gpusort.words(r.0)==want.0
+let same_vals=gpusort.words(r.1)==want.1
+if not(same_keys and same_vals){
+io.print("FAILED gpusort {c.0}: keys equal {same_keys}, values equal {same_vals}")
+bad+=1
+}
+}
+}
+}
+io.print("gpusort shapes: {cases.len()} cases, {bad} differ from the reference")
+bad
+}
+/// One sort of a million random keys on the buffers `a` and `b`: the wall microseconds of `sort` (prepare, run, release: the first, cold, submission), then the best of four `run`s of a kept job (wall
+/// microseconds and GPU milliseconds), and whether the results are the reference's (the runs sort what was sorted: equal keys keep their order, so the words do not change).
+fn million(d:vulkan.Device,s:gpusort.VkSort,ks:List[Int],vs:List[Int],want:(List[Int],List[Int]))->Res[(Int,Int,Float,Bool),gpu.Err]!gpu!time{
+let n=ks.len()
+let a=d.upload(gpu.u32s(ks),gpu.STORAGE|gpu.COPY_SRC)?
+let b=d.upload(gpu.u32s(vs),gpu.STORAGE|gpu.COPY_SRC)?
+let t0=time.now()
+s.sort(a,b,n)?
+let sort_us=time.elapsed(t0).nanos()/1000
+var equal=gpusort.words(d.read_buffer(a)?)==want.0 and gpusort.words(d.read_buffer(b)?)==want.1
+let job=s.prepare(a,b,n)?
+d.set_timing(true)
+var run_us=1000000000
+var ms=1000000.0
+for _ in 0..4{
+let t1=time.now()
+let res=s.run(job)
+let us=time.elapsed(t1).nanos()/1000
+let g=d.gpu_ms()
+res?
+if us<run_us{
+run_us=us
+}
+if g>0.0 and g<ms{
+ms=g
+}
+}
+d.set_timing(false)
+if ms>=1000000.0{
+ms=0.0
+}
+equal=equal and gpusort.words(d.read_buffer(a)?)==want.0 and gpusort.words(d.read_buffer(b)?)==want.1
+s.release(job)
+d.destroy_buffer(a)
+d.destroy_buffer(b)
+ok((sort_us,run_us,ms,equal))
+}
+/// Every check; the number that failed.
+pub fn run(d:vulkan.Device,dir:Str)->Int!io!gpu!fs!time{
+match gpusort.load_modules(dir){
+err(e)=>{
+io.print("FAILED gpusort: {e}")
+1
+}
+ok(m)=>{
+let big=1000000
+match gpusort.on_vulkan(d,m,big){
+err(e)=>{
+io.print("FAILED gpusort: {e.text()}")
+1
+}
+ok(s)=>{
+var failed=shapes(s)
+var best_sort=1000000000
+var best_run=1000000000
+var best_gpu=1000000.0
+var equal=true
+let vs=ids(big)
+for rep in 0..5{
+let ks=keys_of(big,4294967295,77+rep)
+match million(d,s,ks,vs,gpusort.reference(ks,vs)){
+err(e)=>{
+io.print("FAILED gpusort 1000000 keys: {e.text()}")
+failed+=1
+}
+ok(r)=>{
+best_sort=if r.0<best_sort{r.0}else{best_sort}
+best_run=if r.1<best_run{r.1}else{best_run}
+if r.2>0.0 and r.2<best_gpu{
+best_gpu=r.2
+}
+equal=equal and r.3
+}
+}
+}
+let gpu_text=if best_gpu<1000000.0{"{best_gpu} ms"}else{"not measured (the queue has no timestamps)"}
+io.print("gpusort 1000000 keys with values: gpu {gpu_text}, wall of a prepared run {best_run} us (best of 4 runs of a kept job), of the first sort with its preparation {best_sort / 1000} ms (cold; 20 dispatches in one submission), equal to the reference: {equal}")
+if not equal{
+io.print("FAILED gpusort: 1000000 keys differ from the reference")
+failed+=1
+}
+s.destroy()
+failed
+}
+}
+}
+}
+}

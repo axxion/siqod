@@ -1,0 +1,496 @@
+// `siq.lock`: the content of every dependency, as `bootstrap/rust/src/lock.rs` pins it. The lock file holds a SHA-256
+// of each dependency's manifest and sources; a path dependency that changed is recorded again quietly (see `verify`). The format is one
+// record per line (format 2; a lock with no `format` line is format 1, which has no `caps` and `uses` records and is read as such):
+//   format 2
+//   dep greet 1.4.2 <sha256>
+//   caps greet fs proc:git        the capabilities the package was granted (the meet of what its parents grant)
+//   uses greet fs                 the effects its code declares (every module of its `src/`, signatures, `extern`, intrinsics)
+//   api 1.4.2
+//   edition 2027
+//   net/http: pub fn get<TAB>pub fn get(url:Str)->Str
+use std.fs
+use std.env
+use std.io
+use pkg.ast
+use pkg.manifest
+use pkg.parser
+use pkg.srcread
+use pkg.sha256
+pub const LOCK="siq.lock"
+/// The hash of a package: its manifest and sources, by relative path, with line breaks normalized, so the same
+/// content hashes the same on every machine.
+pub fn package_hash(p:manifest.Package)->Str!fs!net{
+var files=[manifest.join(p.root,"siq.toml")]
+for f in manifest.sources(p){
+files.push(f)
+}
+var data:List[Int]=[]
+var embedded:List[Str]=[]
+let prefix=if p.root=="."{""}else{"{p.root}/"}
+for f in files{
+let rel=if f.starts_with(prefix){f.byte_slice(prefix.byte_len(),f.byte_len())}else{f}
+let raw=match fs.read_text(f){
+ok(t)=>t
+err(_)=>""
+}
+let body=raw.replace("\r\n","\n")
+for b in sha256.bytes_of("{rel}\0{body.byte_len()}\0"){
+data.push(b)
+}
+for b in sha256.bytes_of(body){
+data.push(b)
+}
+// The files a source embeds (`comptime embed("path")`) are part of the package: their bytes as they are.
+if f.ends_with(".sq"){
+for e in parser.embed_paths(raw,0,raw.byte_len()){
+if e.1==""{
+continue
+}
+// A path that leaves the package is not read (E0467), so nothing of it is pinned.
+let path=match manifest.embed_target(f,e.1){
+ok(at)=>at
+err(_)=>continue
+}
+if embedded.contains(path){
+continue
+}
+embedded.push(path)
+let bytes=match srcread.raw(path){
+ok(t)=>t
+err(_)=>""
+}
+let erel=if path.starts_with(prefix){path.byte_slice(prefix.byte_len(),path.byte_len())}else{path}
+for b in sha256.bytes_of("embed {erel}\0{bytes.byte_len()}\0"){
+data.push(b)
+}
+for b in sha256.bytes_of(bytes){
+data.push(b)
+}
+}
+}
+}
+sha256.hex(sha256.hash(data))
+}
+pub struct LockDep{
+pub name:Str
+pub version:Str
+pub hash:Str
+// False for a dependency of a lock in format 1: the grants and the used effects were not recorded then.
+pub recorded:Bool
+pub caps:List[Str]
+pub uses:List[Str]
+}
+/// The format `render` writes.
+pub const FORMAT=2
+/// The API a release promised: `module: item` records by key, sorted.
+pub struct Baseline{
+pub version:Str
+// The edition of the package when the release was recorded (`siq lock --release`); empty in a lock written before the edition was recorded.
+pub edition:Str
+pub keys:List[Str]
+pub values:List[Str]
+}
+pub struct Lock{
+pub deps:List[LockDep]
+pub api:Opt[Baseline]
+}
+pub fn empty()->Lock{
+Lock{deps:[],api:none}
+}
+pub fn render(l:Lock)->Str{
+var out:List[Str]=["format {FORMAT}\n"]
+for d in l.deps{
+out.push("dep {d.name} {d.version} {d.hash}\n")
+out.push("caps {d.name}{spaced(d.caps)}\n")
+out.push("uses {d.name}{spaced(d.uses)}\n")
+}
+match l.api{
+some(b)=>{
+out.push("api {b.version}\n")
+if not b.edition.is_empty(){
+out.push("edition {b.edition}\n")
+}
+for i in 0..b.keys.len(){
+out.push("{b.keys[i]}\t{b.values[i]}\n")
+}
+}
+none=>{}
+}
+Str.join_all(out)
+}
+fn spaced(items:List[Str])->Str{
+var out=""
+for i in items{
+out="{out} {i}"
+}
+out
+}
+pub fn parse(text:Str)->Res[Lock,Str]{
+var format=1
+var lock=empty()
+// The API records are collected here and made into the baseline at the end (a baseline copied for every record is
+// quadratic in the size of the file); a second `api` line starts the baseline again.
+var api_version:Opt[Str]=none
+var api_edition=""
+var keys:List[Str]=[]
+var values:List[Str]=[]
+var n=0
+// The place of each dependency by name (a scan of the earlier ones for every `caps` and `uses` line is quadratic).
+var index:Map[Str,Int]=Map.new()
+for raw in text.split("\n"){
+n+=1
+let line=if raw.ends_with("\r"){raw.byte_slice(0,raw.byte_len()-1)}else{raw}
+if line.is_empty()or line.starts_with("#"){
+continue
+}
+if line.starts_with("dep "){
+let parts=line.byte_slice(4,line.byte_len()).split(" ")
+if parts.len()!=3{
+return err("{LOCK} line {n}: expected `dep <name> <version> <sha256>`")
+}
+if index.contains(parts[0]){
+return err("{LOCK} line {n}: `dep {parts[0]}` appears twice")
+}
+let _first=index.insert(parts[0],lock.deps.len())
+lock.deps.push(LockDep{name:parts[0],version:parts[1],hash:parts[2],recorded:false,caps:[],uses:[]})
+}else if line.starts_with("format "){
+let v=line.byte_slice(7,line.byte_len())
+if v!="2"and v!="1"{
+return err("{LOCK} line {n}: format `{v}` is not one this siq reads (1 and 2); a newer siq wrote it")
+}
+format=if v=="2"{2}else{1}
+}else if line.starts_with("caps ")or line.starts_with("uses "){
+let words=line.split(" ")
+if format<2{
+return err("{LOCK} line {n}: `{words[0]}` records need `format 2` first")
+}
+let at=index.get_or(words[1],-1)
+if at<0{
+return err("{LOCK} line {n}: `{words[0]} {words[1]}` names no earlier `dep`")
+}
+var d=lock.deps[at]
+if words[0]=="caps"{
+if d.recorded{
+return err("{LOCK} line {n}: a second `caps {words[1]}`")
+}
+d.recorded=true
+d.caps=words.drop(2)
+}else{
+if not d.recorded{
+return err("{LOCK} line {n}: `uses {words[1]}` before its `caps {words[1]}`")
+}
+d.uses=words.drop(2)
+}
+lock.deps.set(at,d)
+}else if line.starts_with("api "){
+api_version=some(line.byte_slice(4,line.byte_len()))
+api_edition=""
+keys=[]
+values=[]
+}else if line.starts_with("edition ")and api_version.is_some(){
+api_edition=line.byte_slice(8,line.byte_len())
+}else{
+var tab=-1
+for i in 0..line.byte_len(){
+if tab<0 and line.byte_at(i)==9{
+tab=i
+}
+}
+if api_version.is_none()or tab<0{
+return err("{LOCK} line {n}: unrecognized record")
+}
+keys.push(line.byte_slice(0,tab))
+values.push(line.byte_slice(tab+1,line.byte_len()))
+}
+}
+match api_version{
+some(v)=>lock.api=some(Baseline{version:v,edition:api_edition,keys:keys,values:values})
+none=>{}
+}
+// A lock in format 2 holds both records of every dependency: one that lacks them is damaged (or edited to hide a grant), not old.
+if format>=2{
+for d in lock.deps{
+if not d.recorded{
+return err("{LOCK}: `dep {d.name}` has no `caps {d.name}` record (format 2 has one for every dependency)")
+}
+}
+}
+ok(lock)
+}
+pub fn read(root:Str)->Res[Opt[Lock],Str]!fs{
+let file=manifest.join(root,LOCK)
+if not fs.exists(file){
+return ok(none)
+}
+let text=match fs.read_text(file){
+ok(t)=>t
+err(_)=>return err("cannot read `{file}`")
+}
+match parse(text){
+ok(l)=>ok(some(l))
+err(e)=>err(e)
+}
+}
+pub fn write(root:Str,l:Lock)->Res[(),Str]!fs{
+let file=manifest.join(root,LOCK)
+match fs.write_text(file,render(l)){
+ok(_)=>ok(())
+err(_)=>err("cannot write `{file}`")
+}
+}
+// The effects the signatures of `items` declare, `extern` blocks and intrinsics as `ffi` and `unsafe` (what the check of a
+// dependency's grant reads, see `package.check_caps`).
+fn declared(items:List[ast.Item],outer:List[Str],mut out:List[Str]){
+for item in items{
+match item.kind{
+Fn(f)=>{
+if item.attrs.any(|a|a.name.name=="intrinsic"){
+out.push("unsafe")
+}
+// A variable of the signature (`[e]` and `!e`) is not an effect and not a capability (9.279).
+let mine=outer+ast.effect_vars(f.generics)
+for e in f.effects{
+if e.name!="panic"and not manifest.is_bound(e.name)and not manifest.is_var(mine,e.name){
+out.push(e.name)
+}
+}
+}
+Impl(i)=>declared(i.items,outer+ast.effect_vars(i.generics),mut out)
+Trait(t)=>declared(t.items,outer+ast.effect_vars(t.generics),mut out)
+Extern(_)=>{
+out.push("ffi")
+out.push("unsafe")
+}
+_=>{}
+}
+}
+}
+/// The effects a package's code declares, over every module of its `src/` (not only the ones a build imports, so that the set is
+/// the same for every program that uses the package), sorted and each once.
+pub fn used_effects(p:manifest.Package)->List[Str]!fs!net{
+var all:List[Str]=[]
+for f in manifest.sources(p){
+if not f.ends_with(".sq"){
+continue
+}
+let text=match srcread.text(f){
+ok(t)=>t
+err(_)=>continue
+}
+let parsed=parser.parse_embedding(text,0,text.byte_len(),[],[])
+declared(parsed.0.items,[],mut all)
+}
+all.sort()
+var out:List[Str]=[]
+for e in all{
+if out.is_empty()or out[out.len()-1]!=e{
+out.push(e)
+}
+}
+out
+}
+/// The dependencies as they are on disk now, sorted by name.
+pub fn current_deps(resolved:List[manifest.Resolved])->List[LockDep]!fs!net{
+var deps:List[LockDep]=[]
+for r in resolved{
+var caps=r.caps
+caps.sort()
+let d=LockDep{name:r.package.manifest.name,version:r.package.manifest.version,hash:package_hash(r.package),recorded:true,caps:caps,uses:used_effects(r.package)}
+var at=deps.len()
+while at>0 and deps[at-1].name>d.name{
+at-=1
+}
+deps.insert(at,d)
+}
+deps
+}
+/// How a command treats the lock. `frozen` (`--locked`, or `CI` set for `build`, `run`, `test` and `check` unless `--unlocked`):
+/// the lock is never written and any difference from the dependencies on disk is an error. `pin` is `siq lock`, which writes it.
+/// `accept` (`siq lock --accept-caps`) lets a grant or a used effect past the recorded ceiling.
+pub struct Policy{
+pub frozen:Bool
+pub pin:Bool
+pub accept:Bool
+}
+/// The command-line flags of the lock.
+pub fn is_flag(a:Str)->Bool{
+a=="--locked"or a=="--unlocked"or a=="--accept-caps"
+}
+/// `args` without the flags of the lock, for a command that does not know them (those after `--` belong to the program that runs).
+pub fn without_flags(args:List[Str])->List[Str]{
+var out:List[Str]=[]
+var rest=false
+for a in args{
+if a=="--"{
+rest=true
+}
+if rest or not is_flag(a){
+out.push(a)
+}
+}
+out
+}
+pub fn policy()->Policy!env{
+let all=env.args()
+var args:List[Str]=[]
+for a in all{
+if a=="--"{
+break
+}
+args.push(a)
+}
+let command=if args.is_empty(){""}else{args[0]}
+let ci=match env.get("CI"){
+some(v)=>v!=""and v!="0"and v!="false"
+none=>false
+}
+let pin=command=="lock"
+let auto=ci and not args.contains("--unlocked")and["build","run","test","check"].contains(command)
+let frozen=not pin and(args.contains("--locked")or auto)
+Policy{frozen:frozen,pin:pin,accept:pin and args.contains("--accept-caps")}
+}
+fn find(deps:List[LockDep],name:Str)->Opt[LockDep]{
+for d in deps{
+if d.name==name{
+return some(d)
+}
+}
+none
+}
+/// Whether an error is the lock's refusal (a frozen build that differs, a ceiling that grew), which ends a command with status 2.
+pub fn refused(message:Str)->Bool{
+message.starts_with("frozen build")or message.contains("`siq lock --accept-caps` writes it")
+}
+fn ticks(items:List[Str])->Str{
+items.map(|i|"`{i}`").join(" ")
+}
+fn words(items:List[Str])->Str{
+if items.is_empty(){"nothing"}else{items.join(" ")}
+}
+// What differs between the lock and the dependencies on disk, in the order the messages are given: (dependency, effect that
+// went past the recorded ceiling or "", what changed).
+fn differences(lock:Lock,current:List[LockDep])->List[(Str,Str,Str)]{
+var out:List[(Str,Str,Str)]=[]
+for d in current{
+match find(lock.deps,d.name){
+none=>{
+out.push((d.name,"","is a new dependency"))
+}
+some(old)=>{
+if not old.recorded{
+out.push((d.name,"","has no recorded grants (the lock is in format 1)"))
+}else{
+for c in d.caps{
+if not manifest.covers(old.caps,c){
+out.push((d.name,c,"is granted `{c}`, which the lock does not record (recorded: {words(old.caps)})"))
+}
+}
+for u in d.uses{
+if not manifest.covers(old.caps,u){
+// An effect the package is not granted now is E0214 of the check, in the file that holds it; one it is granted is a ceiling
+// that grew (the grant widened since the lock, or the lock was edited to hide it).
+let ceiling=if manifest.covers(d.caps,u){u}else{""}
+out.push((d.name,ceiling,"uses `{u}`, which is past the grant the lock records (recorded: {words(old.caps)})"))
+}
+}
+if d.caps!=old.caps and d.caps.all(|c|manifest.covers(old.caps,c)){
+out.push((d.name,"","has other grants than recorded (recorded: {words(old.caps)}; now: {words(d.caps)})"))
+}
+if d.uses!=old.uses and d.uses.all(|u|manifest.covers(old.caps,u)){
+let fresh=d.uses.filter(|u|not old.uses.contains(u))
+// A lock written before 9.279 may name the variable of a signature (`uses greet e`) as a used effect: it is not one.
+let stale=old.uses.filter(|u|not manifest.capabilities().contains(u)and not u.starts_with("proc:"))
+if fresh.is_empty()and not stale.is_empty(){
+out.push((d.name,"","named {ticks(stale)} as used, which is a variable of a signature and not an effect (the record is written without it)"))
+}else if not fresh.is_empty(){
+out.push((d.name,"","now uses {ticks(fresh)} (granted, but not used when the lock was written)"))
+}else{
+out.push((d.name,"","uses fewer effects than recorded"))
+}
+}
+}
+if old.hash!=d.hash{
+out.push((d.name,"","changed (hash {short_hash(old.hash)} -> {short_hash(d.hash)})"))
+}else if old.version!=d.version{
+out.push((d.name,"","is version {d.version}, the lock has {old.version}"))
+}
+}
+}
+}
+for old in lock.deps{
+if find(current,old.name).is_none(){
+out.push((old.name,"","is no longer a dependency"))
+}
+}
+out
+}
+// The first twelve characters of a hash for a message: a lock file is read from disk, so its hash may be shorter or hold any character.
+fn short_hash(h:Str)->Str{
+var out=""
+for c in h.chars().take(12){
+out="{out}{c}"
+}
+out
+}
+/// The lock after a build: every dependency is a package on disk (`path`, there is no fetching yet), so its hash is not
+/// a promise made by somebody else: an edit of it, a `siq fmt` of it, a new dependency or a removed one is written to
+/// `siq.lock` quietly, with the API baseline of a release kept (a lock that cannot be written, a read-only directory,
+/// does not stop the build). A lock that cannot be read at all is still an error.
+///
+/// A lock that exists is read and compared whether or not the package has dependencies (9.707, F-010 of the fourth review): a package without dependencies has no lock or an empty one, so
+/// the entries of a lock for dependencies it does not declare are `is no longer a dependency` (written away quietly, an error when frozen), and a malformed lock is an error as for any package.
+///
+/// The ceiling is not quiet (9.113): a dependency granted an effect the lock does not record, or one that uses an effect past the
+/// recorded grant, is an error naming the dependency and the effect until `siq lock --accept-caps` writes it, so an update of a
+/// dependency (or of a package between) cannot widen what a package may do unseen. A used effect that grows inside the recorded
+/// grant is a note on standard error. A lock in format 1 is read and written again in format 2 with a note: its grants had not
+/// been recorded, so the ones on disk become the baseline. Frozen (`policy.frozen`): nothing is written and the first
+/// difference is the error.
+pub fn verify(p:manifest.Package,resolved:List[manifest.Resolved],policy:Policy)->Res[(),Str]!fs!net!stdio{
+let current=current_deps(resolved)
+let lock=match read(p.root)?{
+some(l)=>l
+none=>{
+// A package without dependencies needs no lock; one that has dependencies is not yet pinned.
+if resolved.is_empty(){
+return ok(())
+}
+if policy.frozen{
+return err("frozen build (`--locked`): there is no {LOCK}; run `siq lock` to write it and commit it")
+}
+return write(p.root,Lock{deps:current,api:none})
+}
+}
+let found=differences(lock,current)
+let fresh=Lock{deps:current,api:lock.api}
+if policy.frozen{
+if found.is_empty()and render(fresh)==render(lock){
+return ok(())
+}
+if found.is_empty(){
+return err("frozen build (`--locked`): {LOCK} is not as `siq lock` writes it; run `siq lock` and commit the change")
+}
+let f=found[0]
+let more=if found.len()>1{" ({found.len()-1} more)"}else{""}
+let fix=if f.1!=""{"`siq lock --accept-caps` accepts it"}else{"`siq lock` accepts it"}
+return err("frozen build (`--locked`): dependency `{f.0}` {f.2}{more}; {LOCK} is not written, {fix}")
+}
+if not policy.accept{
+for f in found{
+if f.1!=""{
+return err("dependency `{f.0}` {f.2}: a ceiling that grows is not taken quietly; `siq lock --accept-caps` writes it if that is meant (effect `{f.1}`)")
+}
+}
+}
+for f in found{
+if f.2.starts_with("now uses")or f.2.starts_with("named "){
+io.eprint("note: dependency `{f.0}` {f.2}")
+}else if f.2.starts_with("has no recorded"){
+io.eprint("note: {LOCK} was in format 1: the grants and used effects of `{f.0}` are recorded now (format {FORMAT})")
+}
+}
+if render(fresh)!=render(lock){
+let _w=write(p.root,fresh)
+}
+ok(())
+}

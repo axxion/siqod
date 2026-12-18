@@ -1,0 +1,1252 @@
+// ML-DSA (FIPS 204): the module-lattice digital signature, in Siqod, for ML-DSA-44, ML-DSA-65 and ML-DSA-87, on the SHA-3 functions of `std.sha3` (SHAKE128 is G and SHAKE256 is H of
+// FIPS 204, 3.7). Item 9.481; the topic sheet is `siq topic mldsa`. Pure Siqod, no C, no primitive, no extern, as `std.mlkem` (9.444) is.
+//
+// What is constant time. Everything that touches the key (the seed, `s1`, `s2`, `t0`, the mask `y`, `K`) runs the same instructions whatever the key holds: no branch and no memory index depends
+// on it, and there is no division and no remainder by a number that depends on a secret (the "KyberSlash" class; there is no `/` and no `%` in this file at all, a test reads it): the
+// reduction modulo q = 8380417 is the identity 2^23 = 2^13 - 1 (mod q) applied three times (`fold`) and a masked subtraction, the rounding of Power2Round, Decompose, HighBits and
+// LowBits is a mask, a multiplication by a constant and a shift (`dec`, `p2r`), the centred representative and the absolute value are masks, and the arithmetic of the secret path is
+// written with `wrap_add`, `wrap_sub` and `wrap_mul` (nothing can overflow on these bounded numbers, and no overflow check, a branch, is made).
+// What is public by design, and so branches: the lengths, the loop bounds, the matrix A and the challenge c (the seed `rho` and the hash `c~` are in the public key and the signature), the hint, and
+// two things FIPS 204 itself leaves in the open. (1) The rejection loop of signing: whether a round is accepted (the norm checks of lines 23 and 28 of Algorithm 7) is a branch, and the
+// number of rounds, and so the time of a signature, depends on it; the standard's security argument is that a rejected round is independent of the key, so the number of rounds tells nothing
+// about the key (it does tell the number of rounds, the same for a message whatever the key). The norms themselves are computed over every coefficient with masks, with no early exit on the first bad
+// coefficient. (2) The rejection sampling of `s1` and `s2` (RejBoundedPoly, Algorithm 31): a half byte of 15 (eta 2) or of 9 and more (eta 4) is thrown away by a branch, and the number of
+// bytes read depends on how many were thrown away; a thrown-away half byte is independent of the kept ones, so what the timing shows is not a coefficient. The value kept is
+// computed without a branch. Not covered: the machine code below SIR (see the Log of 9.481 for the scan that was made), the hardware multiplier, and any later build of the compiler; the interpreter
+// is not constant time at all. The secret lists are overwritten with zeros before a function returns, but a `Bytes` cannot be changed, so the keys, the seeds and the intermediate hashes in
+// `Bytes` stay in memory until the memory is reused, and a copy the runtime made is not reached.
+// Written here from the standard's sections 3 to 8 and not audited by anyone else; checked against the NIST ACVP and Wycheproof vectors (`compiler/tests/mldsa`).
+/// A parameter set of FIPS 204.
+@derive(Eq,Show)
+pub enum Param{
+Mldsa44
+Mldsa65
+Mldsa87
+}
+impl mldsa.Param{
+/// The name of the set in the standard: `ML-DSA-65`.
+pub fn name(self)->Str{
+match self{
+Mldsa44=>"ML-DSA-44"
+Mldsa65=>"ML-DSA-65"
+Mldsa87=>"ML-DSA-87"
+}
+}
+/// The set that has the name `ML-DSA-44`, `ML-DSA-65` or `ML-DSA-87`.
+pub fn from_name(name:Str)->Opt[mldsa.Param]{
+if name=="ML-DSA-44"{
+return some(mldsa.Param.Mldsa44)
+}
+if name=="ML-DSA-65"{
+return some(mldsa.Param.Mldsa65)
+}
+if name=="ML-DSA-87"{
+return some(mldsa.Param.Mldsa87)
+}
+none
+}
+/// The number of rows k of the matrix A (4, 6 or 8).
+pub fn k(self)->Int{
+match self{
+Mldsa44=>4
+Mldsa65=>6
+Mldsa87=>8
+}
+}
+/// The number of columns l of the matrix A (4, 5 or 7).
+pub fn l(self)->Int{
+match self{
+Mldsa44=>4
+Mldsa65=>5
+Mldsa87=>7
+}
+}
+/// The size of the public key in bytes: 1312, 1952 or 2592.
+pub fn pk_size(self)->Int{
+32+320*self.k()
+}
+/// The size of the private key in bytes: 2560, 4032 or 4896.
+pub fn sk_size(self)->Int{
+128+32*((self.k()+self.l())*self.eta_bits()+13*self.k())
+}
+/// The size of a signature in bytes: 2420, 3309 or 4627.
+pub fn sig_size(self)->Int{
+self.c_len()+self.l()*32*self.z_bits()+self.omega()+self.k()
+}
+// The length of the commitment hash c~ in bytes (lambda / 4).
+fn c_len(self)->Int{
+match self{
+Mldsa44=>32
+Mldsa65=>48
+Mldsa87=>64
+}
+}
+fn tau(self)->Int{
+match self{
+Mldsa44=>39
+Mldsa65=>49
+Mldsa87=>60
+}
+}
+// The bits of a coefficient of z: 1 + bitlen(gamma1 - 1), gamma1 being 2^17, 2^19 and 2^19.
+fn z_bits(self)->Int{
+match self{
+Mldsa44=>18
+Mldsa65=>20
+Mldsa87=>20
+}
+}
+fn gamma1(self)->Int{
+1<<(self.z_bits()-1)
+}
+fn gamma2(self)->Int{
+match self{
+Mldsa44=>95232
+Mldsa65=>261888
+Mldsa87=>261888
+}
+}
+fn eta(self)->Int{
+match self{
+Mldsa44=>2
+Mldsa65=>4
+Mldsa87=>2
+}
+}
+// The bits of a coefficient of s1 and s2: bitlen(2 eta).
+fn eta_bits(self)->Int{
+match self{
+Mldsa44=>3
+Mldsa65=>4
+Mldsa87=>3
+}
+}
+fn beta(self)->Int{
+match self{
+Mldsa44=>78
+Mldsa65=>196
+Mldsa87=>120
+}
+}
+fn omega(self)->Int{
+match self{
+Mldsa44=>80
+Mldsa65=>55
+Mldsa87=>75
+}
+}
+// The bits of a coefficient of w1: bitlen((q - 1) / (2 gamma2) - 1).
+fn w1_bits(self)->Int{
+match self{
+Mldsa44=>6
+Mldsa65=>4
+Mldsa87=>4
+}
+}
+// (q - 1) / (2 gamma2): 44 or 16.
+fn m_top(self)->Int{
+match self{
+Mldsa44=>44
+Mldsa65=>16
+Mldsa87=>16
+}
+}
+// ceil(2^48 / (2 gamma2)): x * M >> 48 is x / (2 gamma2) rounded down for every x below 2^23 (`compiler/tests/tools/gen_mldsa_zetas.py` derives and checks it).
+fn div_m(self)->Int{
+match self{
+Mldsa44=>1477838210
+Mldsa65=>537395713
+Mldsa87=>537395713
+}
+}
+}
+/// Why a key, a seed, a digest or a context was refused: what `keygen`, `sign` and the checks return for a bad input, never a trap. (The building blocks below, such as `ntt` and
+/// `decompose`, are for tests and panic on arguments out of their range.) `verify` answers false for every bad input instead.
+@derive(Eq,Show)
+pub enum Err{
+/// A seed or a `rnd` that is not 32 bytes.
+SeedLength
+/// A public key whose size is none of the three.
+PkLength
+/// A private key whose size is none of the three.
+SkLength
+/// A private key with a coefficient of `s1` or `s2` outside -eta to eta (a key the standard's key generation cannot make).
+SkRange
+/// A signature that does not have the size of the public key's set.
+SigLength
+/// A context string of more than 255 bytes.
+CtxLength
+/// A message representative `mu` that is not 64 bytes.
+MuLength
+/// Signing did not find a signature in 1,000 rounds (FIPS 204 allows a limit; with a valid key the chance is below 2^-300).
+Rounds
+}
+impl mldsa.Err{
+/// A sentence for the error.
+pub fn text(self)->Str{
+match self{
+SeedLength=>"a seed or the random value rnd must be exactly 32 bytes"
+PkLength=>"the public key is not the size of ML-DSA-44, ML-DSA-65 or ML-DSA-87"
+SkLength=>"the private key is not the size of ML-DSA-44, ML-DSA-65 or ML-DSA-87"
+SkRange=>"the private key has a coefficient of s1 or s2 outside -eta to eta"
+SigLength=>"the signature is not the size of the public key's parameter set"
+CtxLength=>"the context string is longer than 255 bytes"
+MuLength=>"the message representative mu must be exactly 64 bytes"
+Rounds=>"no signature was found in 1000 rounds of the rejection loop"
+}
+}
+}
+/// The hash or XOF of the pre-hash interface (HashML-DSA, FIPS 204, 5.4): the digest of the message under this function is what is signed, with its object identifier in front. (The SHA-2
+/// functions of FIPS 180 that `std.crypto` does not have, SHA-224, SHA-512/224 and SHA-512/256, are not here.)
+@derive(Eq,Show)
+pub enum Prehash{
+Sha256
+Sha384
+Sha512
+Sha3x224
+Sha3x256
+Sha3x384
+Sha3x512
+Shake128
+Shake256
+}
+impl mldsa.Prehash{
+/// The name in the NIST vectors: `SHA2-256`, `SHA3-256`, `SHAKE-128`.
+pub fn name(self)->Str{
+match self{
+Sha256=>"SHA2-256"
+Sha384=>"SHA2-384"
+Sha512=>"SHA2-512"
+Sha3x224=>"SHA3-224"
+Sha3x256=>"SHA3-256"
+Sha3x384=>"SHA3-384"
+Sha3x512=>"SHA3-512"
+Shake128=>"SHAKE-128"
+Shake256=>"SHAKE-256"
+}
+}
+/// The function that has the name `SHA2-256` and so on (`none` for the SHA-2 functions this module does not have).
+pub fn from_name(name:Str)->Opt[mldsa.Prehash]{
+for p in [mldsa.Prehash.Sha256,mldsa.Prehash.Sha384,mldsa.Prehash.Sha512,mldsa.Prehash.Sha3x224,mldsa.Prehash.Sha3x256,mldsa.Prehash.Sha3x384,mldsa.Prehash.Sha3x512,mldsa.Prehash.Shake128,mldsa.Prehash.Shake256]{
+if p.name()==name{
+return some(p)
+}
+}
+none
+}
+/// The last byte of the DER object identifier 2.16.840.1.101.3.4.2.n of the hash (1 for SHA-256, 2, 3, 7 to 10 for SHA3-224 to SHA3-512, 11 and 12 for SHAKE128 and SHAKE256); the whole identifier is
+/// 06 09 60 86 48 01 65 03 04 02 and this byte. HashSLH-DSA (`std.slhdsa`) uses the same table.
+pub fn oid_last(self)->Int{
+match self{
+Sha256=>1
+Sha384=>2
+Sha512=>3
+Sha3x224=>7
+Sha3x256=>8
+Sha3x384=>9
+Sha3x512=>10
+Shake128=>11
+Shake256=>12
+}
+}
+/// The digest of `m` under the function (SHAKE128 gives 32 bytes and SHAKE256 64, as Algorithm 4 of FIPS 204 says).
+pub fn digest(self,m:Bytes)->Bytes{
+match self{
+Sha256=>crypto.sha256(m)
+Sha384=>crypto.sha384(m)
+Sha512=>crypto.sha512(m)
+Sha3x224=>sha3.sha3_224(m)
+Sha3x256=>sha3.sha3_256(m)
+Sha3x384=>sha3.sha3_384(m)
+Sha3x512=>sha3.sha3_512(m)
+Shake128=>sha3.shake128(m,32)
+Shake256=>sha3.shake256(m,64)
+}
+}
+}
+/// A key pair: the public key `pk` and the private key `sk` (the standard's expanded form: rho, K, tr, s1, s2 and t0). There is no `Show` and no `Eq`: a key is not printed or compared by accident.
+pub struct KeyPair{
+pk:Bytes
+sk:Bytes
+}
+// The modulus q = 2^23 - 2^13 + 1, the half of q - 1, and the transform's zetas: ZETAS[i] = 1753^BitRev8(i) mod q (FIPS 204, 7.5 and Appendix B; written by `compiler/tests/tools/gen_mldsa_zetas.py`).
+const Q:Int=8380417
+const HALF:Int=4190208
+const ZETAS:List[Int]=[1,4808194,3765607,3761513,5178923,5496691,5234739,5178987,7778734,3542485,2682288,2129892,3764867,7375178,557458,7159240,5010068,4317364,2663378,6705802,4855975,7946292,676590,7044481,5152541,1714295,2453983,1460718,7737789,4795319,2815639,2283733,3602218,3182878,2740543,4793971,5269599,2101410,3704823,1159875,394148,928749,1095468,4874037,2071829,4361428,3241972,2156050,3415069,1759347,7562881,4805951,3756790,6444618,6663429,4430364,5483103,3192354,556856,3870317,2917338,1853806,3345963,1858416,3073009,1277625,5744944,3852015,4183372,5157610,5258977,8106357,2508980,2028118,1937570,4564692,2811291,5396636,7270901,4158088,1528066,482649,1148858,5418153,7814814,169688,2462444,5046034,4213992,4892034,1987814,5183169,1736313,235407,5130263,3258457,5801164,1787943,5989328,6125690,3482206,4197502,7080401,6018354,7062739,2461387,3035980,621164,3901472,7153756,2925816,3374250,1356448,5604662,2683270,5601629,4912752,2312838,7727142,7921254,348812,8052569,1011223,6026202,4561790,6458164,6143691,1744507,1753,6444997,5720892,6924527,2660408,6600190,8321269,2772600,1182243,87208,636927,4415111,4423672,6084020,5095502,4663471,8352605,822541,1009365,5926272,6400920,1596822,4423473,4620952,6695264,4969849,2678278,4611469,4829411,635956,8129971,5925040,4234153,6607829,2192938,6653329,2387513,4768667,8111961,5199961,3747250,2296099,1239911,4541938,3195676,2642980,1254190,8368000,2998219,141835,8291116,2513018,7025525,613238,7070156,6161950,7921677,6458423,4040196,4908348,2039144,6500539,7561656,6201452,6757063,2105286,6006015,6346610,586241,7200804,527981,5637006,6903432,1994046,2491325,6987258,507927,7192532,7655613,6545891,5346675,8041997,2647994,3009748,5767564,4148469,749577,4357667,3980599,2569011,6764887,1723229,1665318,2028038,1163598,5011144,3994671,8368538,7009900,3020393,3363542,214880,545376,7609976,3105558,7277073,508145,7826699,860144,3430436,140244,6866265,6195333,3123762,2358373,6187330,5365997,6663603,2926054,7987710,8077412,3531229,4405932,4606686,1900052,7598542,1054478,7648983]
+// ------------------------------------------------------------------ arithmetic modulo q = 8380417
+// One fold: x = hi 2^23 + lo is congruent to hi (2^13 - 1) + lo, because 2^23 = 8191 (mod q). No division.
+fn fold(x:Int)->Int{
+(x&8388607).wrap_add((x>>23).wrap_mul(8191))
+}
+// x - q when x >= q, for 0 <= x < 2q: the sign of the difference as a mask (an arithmetic shift copies it), no branch.
+fn csubq(x:Int)->Int{
+let t=x.wrap_sub(8380417)
+t.wrap_add((t>>63)&8380417)
+}
+// x mod q for 0 <= x < 2^50: three folds take it below 2q (below 2^50, then 2^40 + 2^23, then 2^31, then 2^23 + 2^21 = 10.5 million), then one masked subtraction. The seven products of
+// a row of A y in the transform domain, each below q^2 < 2^46, are summed first and reduced once.
+fn red(x:Int)->Int{
+mldsa.csubq(mldsa.fold(mldsa.fold(mldsa.fold(x))))
+}
+// (a + b), (a - b) and (a * b) mod q for a and b in 0..q-1, with wrapping operations (a checked `+` has a trap branch whose outcome would be the data's; here nothing can overflow).
+fn addq(a:Int,b:Int)->Int{
+mldsa.csubq(a.wrap_add(b))
+}
+fn subq(a:Int,b:Int)->Int{
+mldsa.csubq(a.wrap_sub(b).wrap_add(8380417))
+}
+fn mulq(a:Int,b:Int)->Int{
+mldsa.red(a.wrap_mul(b))
+}
+// The representative of x (0 to q-1) in -(q-1)/2 .. (q-1)/2: x - q when x is above the half, by a mask.
+fn center(x:Int)->Int{
+let hf=mldsa.HALF
+let m=(hf.wrap_sub(x))>>63
+x.wrap_sub(m&8380417)
+}
+// |x| for a signed x, by masks.
+fn abs_m(x:Int)->Int{
+let s=x>>63
+(x^s).wrap_sub(s)
+}
+// The residue of a small signed number: x + q when x is negative.
+fn lift(x:Int)->Int{
+x.wrap_add((x>>63)&8380417)
+}
+/// `x` modulo q = 8380417 for `x` from 0 to 2^50 - 1 (no division: shifts, masks and multiplications by constants), else a panic.
+pub fn reduce(x:Int)->Int{
+if x<0 or x>=1125899906842624{
+panic("mldsa.reduce: {x} is not in 0..2^50-1")
+}
+mldsa.red(x)
+}
+// ------------------------------------------------------------------ rounding, hints (FIPS 204, 7.4)
+// Power2Round (Algorithm 35) for r in 0..q-1 with d = 13: r0 = r mod+- 2^13 (a mask for the carry), r1 = (r - r0) / 2^13 as a shift.
+fn p2r(r:Int)->(Int,Int){
+let lo=r&8191
+let c4096=4096
+let m=(c4096.wrap_sub(lo))>>63
+let r0=lo.wrap_sub(m&8192)
+((r.wrap_sub(r0))>>13,r0)
+}
+// Decompose (Algorithm 36) for r in 0..q-1, alpha = 2 gamma2, with x / alpha as x * M >> 48 (`div_m`), the centring of r0 as a mask and the special case r+ - r0 = q - 1 as a mask.
+fn dec(r:Int,alpha:Int,mdiv:Int,mtop:Int)->(Int,Int){
+let q1=(r.wrap_mul(mdiv))>>48
+let lo=r.wrap_sub(q1.wrap_mul(alpha))
+let m1=((alpha>>1).wrap_sub(lo))>>63
+let r0=lo.wrap_sub(m1&alpha)
+let q2=q1.wrap_sub(m1)
+let m2=((q2^mtop).wrap_sub(1))>>63
+(q2&~m2,r0.wrap_add(m2))
+}
+/// Power2Round (Algorithm 35): `r` in 0..q-1 as (r1, r0) with r = r1 2^13 + r0 and r0 in -4095..4096.
+pub fn power2round(r:Int)->(Int,Int){
+if r<0 or r>=8380417{
+panic("mldsa.power2round: {r} is not in 0..q-1")
+}
+mldsa.p2r(r)
+}
+/// Decompose (Algorithm 36) for the set `p` (gamma2 is 95232 for ML-DSA-44 and 261888 for the others): `r` in 0..q-1 as (r1, r0) with r = r1 (2 gamma2) + r0.
+pub fn decompose(p:mldsa.Param,r:Int)->(Int,Int){
+if r<0 or r>=8380417{
+panic("mldsa.decompose: {r} is not in 0..q-1")
+}
+mldsa.dec(r,2*p.gamma2(),p.div_m(),p.m_top())
+}
+/// MakeHint (Algorithm 39): whether adding `z` to `r` (both in 0..q-1) changes the high bits.
+pub fn make_hint(p:mldsa.Param,z:Int,r:Int)->Bool{
+if r<0 or r>=8380417 or z<0 or z>=8380417{
+panic("mldsa.make_hint: z and r must be in 0..q-1")
+}
+let a=2*p.gamma2()
+let (h1,_h0)=mldsa.dec(r,a,p.div_m(),p.m_top())
+let (v1,_v0)=mldsa.dec(mldsa.addq(r,z),a,p.div_m(),p.m_top())
+h1!=v1
+}
+/// UseHint (Algorithm 40): the high bits of `r` (0..q-1), moved by one when `h` is true.
+pub fn use_hint(p:mldsa.Param,h:Bool,r:Int)->Int{
+if r<0 or r>=8380417{
+panic("mldsa.use_hint: {r} is not in 0..q-1")
+}
+let m=p.m_top()
+let (r1,r0)=mldsa.dec(r,2*p.gamma2(),p.div_m(),m)
+if not h{
+return r1
+}
+if r0>0{
+if r1+1==m{0}else{r1+1}
+}else{
+if r1==0{m-1}else{r1-1}
+}
+}
+// ------------------------------------------------------------------ the number theoretic transform (Algorithms 41 and 42)
+// A list of `n` zeros (`[0] * n` grows the list a push at a time).
+fn zeros(n:Int)->List[Int]{
+var z:List[Int]=List.with_capacity(n)
+for _i in 0..n{
+z.push(0)
+}
+z
+}
+fn wipe(mut x:List[Int]){
+for i in 0..x.len(){
+x[i]=0
+}
+}
+// NTT in place on the 256 coefficients of `f` from `o` (all in 0..q-1).
+fn ntt_at(mut f:List[Int],o:Int){
+if o>=0 and o+256<=f.len() and fastk.sys_on(0)==1{
+f=fastk.sys_run(7,f,[],[],Bytes.of([]),o)
+return
+}
+let zs=mldsa.ZETAS
+var m=0
+var len=128
+while len>=1{
+var start=0
+while start<256{
+m+=1
+let zeta=zs[m]
+for j in start..start+len{
+let t=mldsa.mulq(zeta,f[o+j+len])
+let a=f[o+j]
+f[o+j+len]=mldsa.subq(a,t)
+f[o+j]=mldsa.addq(a,t)
+}
+start+=2*len
+}
+len=len>>1
+}
+}
+// NTT^-1 in place (the last step multiplies by 256^-1 = 8347681).
+fn inv_ntt_at(mut f:List[Int],o:Int){
+if o>=0 and o+256<=f.len() and fastk.sys_on(0)==1{
+f=fastk.sys_run(8,f,[],[],Bytes.of([]),o)
+return
+}
+let zs=mldsa.ZETAS
+var m=256
+var len=1
+while len<256{
+var start=0
+while start<256{
+m-=1
+let zeta=8380417-zs[m]
+for j in start..start+len{
+let t=f[o+j]
+let u=f[o+j+len]
+f[o+j]=mldsa.addq(t,u)
+f[o+j+len]=mldsa.mulq(zeta,mldsa.subq(t,u))
+}
+start+=2*len
+}
+len=len<<1
+}
+for j in 0..256{
+f[o+j]=mldsa.mulq(f[o+j],8347681)
+}
+}
+/// FIPS 204, NTT (Algorithm 41): the 256 coefficients of `f` (0 to q-1) in the transform domain (a new list).
+pub fn ntt(f:List[Int])->List[Int]{
+if f.len()!=256{
+panic("mldsa.ntt: the polynomial has {f.len()} coefficients, not 256")
+}
+var g=f
+mldsa.ntt_at(mut g,0)
+g
+}
+/// FIPS 204, NTT^-1 (Algorithm 42).
+pub fn inv_ntt(f:List[Int])->List[Int]{
+if f.len()!=256{
+panic("mldsa.inv_ntt: the polynomial has {f.len()} coefficients, not 256")
+}
+var g=f
+mldsa.inv_ntt_at(mut g,0)
+g
+}
+// Adds the pointwise product of f (from fo) and g (from go) in the transform domain to `acc`, without reducing: each call adds less than q^2 < 2^46, so that up to 16 calls stay below 2^50.
+fn mul_acc(mut acc:List[Int],f:List[Int],fo:Int,g:List[Int],go:Int){
+for i in 0..256{
+acc[i]=acc[i].wrap_add(f[fo+i].wrap_mul(g[go+i]))
+}
+}
+// The polynomial of the sums in `acc` reduced.
+fn acc_reduce(acc:List[Int])->List[Int]{
+var r=mldsa.zeros(256)
+for i in 0..256{
+r[i]=mldsa.red(acc[i])
+}
+r
+}
+/// FIPS 204, MultiplyNTT (Algorithm 45): the pointwise product of two polynomials in the transform domain.
+pub fn mul_ntt(f:List[Int],g:List[Int])->List[Int]{
+if f.len()!=256 or g.len()!=256{
+panic("mldsa.mul_ntt: a polynomial does not have 256 coefficients")
+}
+var acc=mldsa.zeros(256)
+mldsa.mul_acc(mut acc,f,0,g,0)
+mldsa.acc_reduce(acc)
+}
+// ------------------------------------------------------------------ encoding (Algorithms 16 to 27)
+// BitPack (Algorithm 17) and SimpleBitPack (Algorithm 16): the 256 coefficients of `f` from `o` as 32 d bytes, appended to `out`. The signed form packs b - w (w centred, so in -a..b), the
+// simple form packs w (0 to 2^d - 1). Bits go in from the low end, as IntegerToBits and BitsToBytes say.
+fn pack_signed(f:List[Int],o:Int,b:Int,d:Int,mut out:List[Int]){
+var acc=0
+var nb=0
+for i in 0..256{
+let x=b.wrap_sub(mldsa.center(f[o+i]))
+acc=acc|(x<<nb)
+nb+=d
+while nb>=8{
+out.push(acc&255)
+acc=acc>>8
+nb-=8
+}
+}
+}
+fn pack_simple(f:List[Int],o:Int,d:Int,mut out:List[Int]){
+var acc=0
+var nb=0
+for i in 0..256{
+acc=acc|(f[o+i]<<nb)
+nb+=d
+while nb>=8{
+out.push(acc&255)
+acc=acc>>8
+nb-=8
+}
+}
+}
+// BitUnpack (Algorithm 19) and SimpleBitUnpack (Algorithm 18): the 256 numbers of d bits in `b` from `at` into f from o, as b - x (the signed form, taken modulo q) or as x. The signed form returns
+// a mask that is all ones when some x was above `lim` (the largest value that is valid: 2 eta for s1 and s2), zero otherwise.
+fn unpack_signed(b:Bytes,at:Int,bb:Int,d:Int,lim:Int,mut f:List[Int],o:Int)->Int{
+var acc=0
+var nb=0
+var pos=at
+var bad=0
+let mask=(1<<d)-1
+for i in 0..256{
+while nb<d{
+acc=acc|(b[pos]<<nb)
+pos+=1
+nb+=8
+}
+let x=acc&mask
+acc=acc>>d
+nb-=d
+f[o+i]=mldsa.lift(bb.wrap_sub(x))
+bad=bad|(lim.wrap_sub(x))
+}
+bad>>63
+}
+fn unpack_simple(b:Bytes,at:Int,d:Int,mut f:List[Int],o:Int){
+var acc=0
+var nb=0
+var pos=at
+let mask=(1<<d)-1
+for i in 0..256{
+while nb<d{
+acc=acc|(b[pos]<<nb)
+pos+=1
+nb+=8
+}
+f[o+i]=acc&mask
+acc=acc>>d
+nb-=d
+}
+}
+// HintBitPack (Algorithm 20): the k polynomials of 0 and 1 in `h` (at most omega ones) as omega + k bytes.
+fn hint_pack(h:List[Int],k:Int,omega:Int,mut out:List[Int]){
+var y=mldsa.zeros(omega+k)
+var idx=0
+for i in 0..k{
+for j in 0..256{
+if h[256*i+j]!=0{
+y[idx]=j
+idx+=1
+}
+}
+y[omega+i]=idx
+}
+for v in y{
+out.push(v)
+}
+}
+// HintBitUnpack (Algorithm 21): the omega + k bytes of `b` from `at` as k polynomials of 0 and 1 in `h` (zeroed first), or false for a hint that is not in the canonical form.
+fn hint_unpack(b:Bytes,at:Int,k:Int,omega:Int,mut h:List[Int])->Bool{
+var idx=0
+for i in 0..k{
+let end=b[at+omega+i]
+if end<idx or end>omega{
+return false
+}
+let first=idx
+while idx<end{
+if idx>first{
+if b[at+idx-1]>=b[at+idx]{
+return false
+}
+}
+h[256*i+b[at+idx]]=1
+idx+=1
+}
+}
+for i in idx..omega{
+if b[at+i]!=0{
+return false
+}
+}
+true
+}
+// ------------------------------------------------------------------ sampling (Algorithms 29 to 34)
+// The byte at position p of the rate part of a Keccak state (lanes are little endian).
+fn lane_byte(st:List[Int],p:Int)->Int{
+(st[p>>3]>>(8*(p&7)))&255
+}
+// The next byte of a SHAKE stream that has been absorbed into `st` with the rate `rate`: the state is permuted when the block is used up. `pos` is the position in the block.
+fn next_byte(mut st:List[Int],mut pos:Int,rate:Int)->Int{
+if pos==rate{
+sha3.keccak_f(mut st)
+pos=0
+}
+let b=mldsa.lane_byte(st,pos)
+pos+=1
+b
+}
+// RejNTTPoly (Algorithm 30) for the 32-byte seed `rho` and the bytes `s` and `r` (ExpandA, Algorithm 32): the 256 coefficients of an element of the transform domain, by rejection from
+// SHAKE128 (rate 168, 56 numbers of three bytes a block). The branches here depend on the bytes of the public seed only.
+fn rej_ntt_poly_at(rho:Bytes,s:Int,r:Int,mut out:List[Int],o:Int){
+var st=sha3.absorbed_state(168,Bytes.join_all([rho,Bytes.of([s,r])]),31)
+var cnt=0
+var blk=0
+while cnt<256{
+if blk>0{
+sha3.keccak_f(mut st)
+}
+blk+=1
+var t=0
+while t<56 and cnt<256{
+let p=3*t
+let z=mldsa.lane_byte(st,p)|(mldsa.lane_byte(st,p+1)<<8)|((mldsa.lane_byte(st,p+2)&127)<<16)
+if z<8380417{
+out[o+cnt]=z
+cnt+=1
+}
+t+=1
+}
+}
+}
+/// FIPS 204, RejNTTPoly (Algorithm 30): the element of the transform domain for the 34 bytes `seed` (rho, then the bytes s and r of ExpandA) (a seed of another length is a panic).
+pub fn rej_ntt_poly(seed:Bytes)->List[Int]{
+if seed.len()!=34{
+panic("mldsa.rej_ntt_poly: needs 34 bytes")
+}
+var out=mldsa.zeros(256)
+mldsa.rej_ntt_poly_at(seed.slice(0,32),seed[32],seed[33],mut out,0)
+out
+}
+// ExpandA (Algorithm 32): the k x l matrix, row r and column s at (r l + s) 256, in the transform domain.
+fn expand_a(rho:Bytes,k:Int,l:Int)->List[Int]{
+var a=mldsa.zeros(256*k*l)
+for r in 0..k{
+for s in 0..l{
+mldsa.rej_ntt_poly_at(rho,s,r,mut a,(r*l+s)*256)
+}
+}
+a
+}
+// RejBoundedPoly (Algorithm 31) for a 66-byte seed (rho' and two bytes of index): the 256 coefficients in -eta..eta (modulo q) from SHAKE256 (rate 136), by rejection of half bytes. A half
+// byte is thrown away by a branch (15 and more for eta 2, 9 and more for eta 4: public by design, see the head of this file); the value kept is made without one: for eta 2 `b mod 5` is
+// b - 5 (b 13 >> 6), exact for b below 15 (the exhaustive test of `compiler/tests/mldsa`), and no division by 5 is made.
+fn rej_bounded_poly_at(seed:Bytes,eta:Int,mut out:List[Int],o:Int){
+var st=sha3.absorbed_state(136,seed,31)
+var cnt=0
+var blk=0
+while cnt<256{
+if blk>0{
+sha3.keccak_f(mut st)
+}
+blk+=1
+var t=0
+while t<136 and cnt<256{
+let z=mldsa.lane_byte(st,t)
+var h=0
+while h<2 and cnt<256{
+let nib=if h==0{z&15}else{z>>4}
+if eta==2{
+if nib<15{
+let m5=nib.wrap_sub(((nib.wrap_mul(13))>>6).wrap_mul(5))
+let c2=2
+out[o+cnt]=mldsa.lift(c2.wrap_sub(m5))
+cnt+=1
+}
+}else{
+if nib<9{
+let c4=4
+out[o+cnt]=mldsa.lift(c4.wrap_sub(nib))
+cnt+=1
+}
+}
+h+=1
+}
+t+=1
+}
+}
+}
+/// FIPS 204, RejBoundedPoly (Algorithm 31): the polynomial with coefficients in -eta..eta (modulo q) for the 66 bytes `seed` and `eta` of 2 or 4 (anything else is a panic).
+pub fn rej_bounded_poly(seed:Bytes,eta:Int)->List[Int]{
+if seed.len()!=66 or(eta!=2 and eta!=4){
+panic("mldsa.rej_bounded_poly: needs 66 bytes and an eta of 2 or 4")
+}
+var out=mldsa.zeros(256)
+mldsa.rej_bounded_poly_at(seed,eta,mut out,0)
+out
+}
+// ExpandS (Algorithm 33): s1 (l polynomials) then s2 (k polynomials), `(l + k) 256` numbers.
+fn expand_s(rho2:Bytes,k:Int,l:Int,eta:Int)->List[Int]{
+var s=mldsa.zeros(256*(l+k))
+for r in 0..l+k{
+mldsa.rej_bounded_poly_at(Bytes.join_all([rho2,Bytes.of([r&255,r>>8])]),eta,mut s,256*r)
+}
+s
+}
+// ExpandMask (Algorithm 34): the l polynomials of y with coefficients in -gamma1 + 1 .. gamma1 (modulo q), from the seed rho'' and the counter `kappa`.
+fn expand_mask(rho2:Bytes,kappa:Int,l:Int,zb:Int)->List[Int]{
+var y=mldsa.zeros(256*l)
+let g1=1<<(zb-1)
+for r in 0..l{
+let n=kappa+r
+let v=sha3.shake256(Bytes.join_all([rho2,Bytes.of([n&255,n>>8])]),32*zb)
+let _u=mldsa.unpack_signed(v,0,g1,zb,(1<<zb)-1,mut y,256*r)
+}
+y
+}
+/// FIPS 204, ExpandMask (Algorithm 34) for the set `p`: `y` of `l` polynomials, from the 64-byte `rho2` and the counter `kappa`, as `l * 256` numbers modulo q.
+pub fn expand_mask_for(p:mldsa.Param,rho2:Bytes,kappa:Int)->List[Int]{
+if rho2.len()!=64 or kappa<0 or kappa+p.l()>65535{
+panic("mldsa.expand_mask_for: needs 64 bytes and a counter below 2^16")
+}
+mldsa.expand_mask(rho2,kappa,p.l(),p.z_bits())
+}
+// SampleInBall (Algorithm 29): the polynomial of tau coefficients of +1 or -1 (modulo q) and zeros, from the commitment hash c~ (public). Fisher-Yates over the bytes of SHAKE256.
+fn sample_in_ball(cs:Bytes,tau:Int)->List[Int]{
+var st=sha3.absorbed_state(136,cs,31)
+var c=mldsa.zeros(256)
+var h=0
+for i in 0..8{
+h=h|(mldsa.lane_byte(st,i)<<(8*i))
+}
+var pos=8
+for i in 256-tau..256{
+var j=mldsa.next_byte(mut st,mut pos,136)
+while j>i{
+j=mldsa.next_byte(mut st,mut pos,136)
+}
+c[i]=c[j]
+let bit=(h>>(i+tau-256))&1
+c[j]=if bit==1{8380416}else{1}
+}
+c
+}
+/// FIPS 204, SampleInBall (Algorithm 29): the challenge polynomial for the commitment hash `cs` and the weight `tau` (the set's: 39, 49 or 60), coefficients modulo q.
+pub fn sample_challenge(cs:Bytes,tau:Int)->List[Int]{
+if tau<1 or tau>64{
+panic("mldsa.sample_challenge: tau must be in 1..64")
+}
+mldsa.sample_in_ball(cs,tau)
+}
+// ------------------------------------------------------------------ keys and the message formats
+fn param_of_pk(pk:Bytes)->Opt[mldsa.Param]{
+let n=pk.len()
+if n==1312{
+return some(mldsa.Param.Mldsa44)
+}
+if n==1952{
+return some(mldsa.Param.Mldsa65)
+}
+if n==2592{
+return some(mldsa.Param.Mldsa87)
+}
+none
+}
+fn param_of_sk(sk:Bytes)->Opt[mldsa.Param]{
+let n=sk.len()
+if n==2560{
+return some(mldsa.Param.Mldsa44)
+}
+if n==4032{
+return some(mldsa.Param.Mldsa65)
+}
+if n==4896{
+return some(mldsa.Param.Mldsa87)
+}
+none
+}
+/// The parameter set a public key of this size belongs to (`none` when the size is none of 1312, 1952, 2592).
+pub fn param_for_pk(pk:Bytes)->Opt[mldsa.Param]{
+mldsa.param_of_pk(pk)
+}
+/// The parameter set a private key of this size belongs to (`none` when the size is none of 2560, 4032, 4896).
+pub fn param_for_sk(sk:Bytes)->Opt[mldsa.Param]{
+mldsa.param_of_sk(sk)
+}
+/// The set of a public key by its size (`Err.PkLength` when it is none of the three). A public key has no other check: every byte string of the right size decodes.
+pub fn check_pk(pk:Bytes)->Res[mldsa.Param,mldsa.Err]{
+match mldsa.param_of_pk(pk){
+some(p)=>ok(p)
+none=>err(mldsa.Err.PkLength)
+}
+}
+// The bits in the unpacking of s1 and s2 that are above 2 eta: all ones when some coefficient of the private key is out of range.
+fn sk_range_bad(p:mldsa.Param,sk:Bytes)->Int{
+let k=p.k()
+let l=p.l()
+let d=p.eta_bits()
+var scratch=mldsa.zeros(256)
+var bad=0
+for i in 0..k+l{
+bad=bad|mldsa.unpack_signed(sk,128+32*d*i,p.eta(),d,2*p.eta(),mut scratch,0)
+}
+mldsa.wipe(mut scratch)
+bad
+}
+/// The size and range checks of a private key: its size is one of the three (`Err.SkLength`) and every coefficient of `s1` and `s2` is in -eta..eta (`Err.SkRange`). Returns the parameter set.
+pub fn check_sk(sk:Bytes)->Res[mldsa.Param,mldsa.Err]{
+match mldsa.param_of_sk(sk){
+some(p)=>{
+if mldsa.sk_range_bad(p,sk)!=0{
+return err(mldsa.Err.SkRange)
+}
+ok(p)
+}
+none=>err(mldsa.Err.SkLength)
+}
+}
+/// ML-DSA.KeyGen_internal (Algorithm 6): the key pair of the 32-byte seed `xi`, the same on every run (the form the ACVP vectors use). A seed of another length is `Err.SeedLength`.
+pub fn keygen(p:mldsa.Param,xi:Bytes)->Res[mldsa.KeyPair,mldsa.Err]{
+if xi.len()!=32{
+return err(mldsa.Err.SeedLength)
+}
+let k=p.k()
+let l=p.l()
+let h=sha3.shake256(Bytes.join_all([xi,Bytes.of([k,l])]),128)
+let rho=h.slice(0,32)
+let rho2=h.slice(32,96)
+let kk=h.slice(96,128)
+let a=mldsa.expand_a(rho,k,l)
+var s=mldsa.expand_s(rho2,k,l,p.eta())
+var s1h=mldsa.zeros(256*l)
+for i in 0..256*l{
+s1h[i]=s[i]
+}
+for i in 0..l{
+mldsa.ntt_at(mut s1h,256*i)
+}
+var t1:List[Int]=mldsa.zeros(256*k)
+var t0:List[Int]=mldsa.zeros(256*k)
+for i in 0..k{
+var acc=mldsa.zeros(256)
+for j in 0..l{
+mldsa.mul_acc(mut acc,a,(i*l+j)*256,s1h,256*j)
+}
+var t=mldsa.acc_reduce(acc)
+mldsa.inv_ntt_at(mut t,0)
+for c in 0..256{
+let (hi,lo)=mldsa.p2r(mldsa.addq(t[c],s[256*(l+i)+c]))
+t1[256*i+c]=hi
+t0[256*i+c]=mldsa.lift(lo)
+}
+mldsa.wipe(mut acc)
+mldsa.wipe(mut t)
+}
+var pko:List[Int]=List.with_capacity(p.pk_size())
+for v in rho.to_list(){
+pko.push(v)
+}
+for i in 0..k{
+mldsa.pack_simple(t1,256*i,10,mut pko)
+}
+let pk=Bytes.of(pko)
+let tr=sha3.shake256(pk,64)
+var sko:List[Int]=List.with_capacity(p.sk_size())
+for v in rho.to_list(){
+sko.push(v)
+}
+for v in kk.to_list(){
+sko.push(v)
+}
+for v in tr.to_list(){
+sko.push(v)
+}
+for i in 0..l+k{
+mldsa.pack_signed(s,256*i,p.eta(),p.eta_bits(),mut sko)
+}
+for i in 0..k{
+mldsa.pack_signed(t0,256*i,4096,13,mut sko)
+}
+mldsa.wipe(mut s)
+mldsa.wipe(mut s1h)
+mldsa.wipe(mut t0)
+let sk=Bytes.of(sko)
+mldsa.wipe(mut sko)
+ok(mldsa.KeyPair{pk:pk,sk:sk})
+}
+/// ML-DSA.KeyGen (Algorithm 1): a key pair from 32 random bytes of the system's generator (`std.rand`).
+pub fn keygen_random(p:mldsa.Param)->mldsa.KeyPair!rand{
+let xi=rand.bytes(32)
+mldsa.keygen(p,xi).unwrap()
+}
+// M' of Algorithm 2 and 3: 0, the length of the context, the context, the message.
+fn pure_message(ctx:Bytes,m:Bytes)->Bytes{
+Bytes.join_all([Bytes.of([0,ctx.len()]),ctx,m])
+}
+// M' of Algorithm 4 and 5: 1, the length of the context, the context, the DER object identifier of the hash, the digest of the message.
+fn prehash_message(ctx:Bytes,ph:mldsa.Prehash,m:Bytes)->Bytes{
+Bytes.join_all([Bytes.of([1,ctx.len()]),ctx,Bytes.of([6,9,96,134,72,1,101,3,4,2,ph.oid_last()]),ph.digest(m)])
+}
+// ------------------------------------------------------------------ signing (Algorithm 7)
+// The signature for the private key `sk` (the set `p`, size and range already checked), the 64-byte message representative `mu` and the 32 bytes `rnd`.
+fn sign_core(p:mldsa.Param,sk:Bytes,mu:Bytes,rnd:Bytes)->Res[Bytes,mldsa.Err]{
+let k=p.k()
+let l=p.l()
+let eta=p.eta()
+let eb=p.eta_bits()
+let zb=p.z_bits()
+let g1=p.gamma1()
+let g2=p.gamma2()
+let alpha=2*g2
+let dm=p.div_m()
+let mt=p.m_top()
+let bz=g1-p.beta()
+let br=g2-p.beta()
+let rho=sk.slice(0,32)
+var s1h=mldsa.zeros(256*l)
+var s2h=mldsa.zeros(256*k)
+var t0h=mldsa.zeros(256*k)
+for i in 0..l{
+let _u=mldsa.unpack_signed(sk,128+32*eb*i,eta,eb,2*eta,mut s1h,256*i)
+}
+for i in 0..k{
+let _u=mldsa.unpack_signed(sk,128+32*eb*(l+i),eta,eb,2*eta,mut s2h,256*i)
+}
+for i in 0..k{
+let _u=mldsa.unpack_signed(sk,128+32*eb*(l+k)+416*i,4096,13,8191,mut t0h,256*i)
+}
+for i in 0..l{
+mldsa.ntt_at(mut s1h,256*i)
+}
+for i in 0..k{
+mldsa.ntt_at(mut s2h,256*i)
+mldsa.ntt_at(mut t0h,256*i)
+}
+let a=mldsa.expand_a(rho,k,l)
+let rho2=sha3.shake256(Bytes.join_all([sk.slice(32,64),rnd,mu]),64)
+var kappa=0
+var rounds=0
+while rounds<1000{
+rounds+=1
+var y=mldsa.expand_mask(rho2,kappa,l,zb)
+var yh=mldsa.zeros(256*l)
+for i in 0..256*l{
+yh[i]=y[i]
+}
+for i in 0..l{
+mldsa.ntt_at(mut yh,256*i)
+}
+// w = A y, and w1 = HighBits(w) packed for the hash
+var w=mldsa.zeros(256*k)
+var w1o:List[Int]=List.with_capacity(32*k*p.w1_bits())
+var w1=mldsa.zeros(256)
+for i in 0..k{
+var acc=mldsa.zeros(256)
+for j in 0..l{
+mldsa.mul_acc(mut acc,a,(i*l+j)*256,yh,256*j)
+}
+var wi=mldsa.acc_reduce(acc)
+mldsa.inv_ntt_at(mut wi,0)
+for c in 0..256{
+w[256*i+c]=wi[c]
+let (hi,_lo)=mldsa.dec(wi[c],alpha,dm,mt)
+w1[c]=hi
+}
+mldsa.pack_simple(w1,0,p.w1_bits(),mut w1o)
+}
+let ct=sha3.shake256(Bytes.join_all([mu,Bytes.of(w1o)]),p.c_len())
+let c=mldsa.sample_in_ball(ct,p.tau())
+var ch=c
+mldsa.ntt_at(mut ch,0)
+// z = y + c s1, and the norm of z
+var z=mldsa.zeros(256*l)
+var bad=0
+for i in 0..l{
+var acc=mldsa.zeros(256)
+mldsa.mul_acc(mut acc,ch,0,s1h,256*i)
+var cs=mldsa.acc_reduce(acc)
+mldsa.inv_ntt_at(mut cs,0)
+for j in 0..256{
+let v=mldsa.addq(y[256*i+j],cs[j])
+z[256*i+j]=v
+bad=bad|((bz-1).wrap_sub(mldsa.abs_m(mldsa.center(v))))
+}
+mldsa.wipe(mut acc)
+mldsa.wipe(mut cs)
+}
+// w - c s2 and the norm of its low bits
+var wcs2=mldsa.zeros(256*k)
+for i in 0..k{
+var acc=mldsa.zeros(256)
+mldsa.mul_acc(mut acc,ch,0,s2h,256*i)
+var cs=mldsa.acc_reduce(acc)
+mldsa.inv_ntt_at(mut cs,0)
+for j in 0..256{
+let v=mldsa.subq(w[256*i+j],cs[j])
+wcs2[256*i+j]=v
+let (_hi,lo)=mldsa.dec(v,alpha,dm,mt)
+bad=bad|((br-1).wrap_sub(mldsa.abs_m(lo)))
+}
+mldsa.wipe(mut acc)
+mldsa.wipe(mut cs)
+}
+// `bad` has its top bit set when a coefficient reached its bound; all of them were examined (no early exit). The branch below is the rejection of the standard (see the head of this file).
+var accepted=bad>=0
+var h=mldsa.zeros(256*k)
+if accepted{
+var ones=0
+var big=0
+for i in 0..k{
+var acc=mldsa.zeros(256)
+mldsa.mul_acc(mut acc,ch,0,t0h,256*i)
+var ct0=mldsa.acc_reduce(acc)
+mldsa.inv_ntt_at(mut ct0,0)
+for j in 0..256{
+let v=wcs2[256*i+j]
+let r=mldsa.addq(v,ct0[j])
+let (r1,_a)=mldsa.dec(r,alpha,dm,mt)
+let (v1,_b)=mldsa.dec(v,alpha,dm,mt)
+let hb=(((r1^v1).wrap_add(8388607))>>23)&1
+h[256*i+j]=hb
+ones=ones.wrap_add(hb)
+big=big|((g2-1).wrap_sub(mldsa.abs_m(mldsa.center(ct0[j]))))
+}
+mldsa.wipe(mut acc)
+mldsa.wipe(mut ct0)
+}
+let over=((p.omega()).wrap_sub(ones))|big
+accepted=over>=0
+}
+if accepted{
+var out:List[Int]=List.with_capacity(p.sig_size())
+for v in ct.to_list(){
+out.push(v)
+}
+for i in 0..l{
+mldsa.pack_signed(z,256*i,g1,zb,mut out)
+}
+mldsa.hint_pack(h,k,p.omega(),mut out)
+mldsa.wipe(mut y)
+mldsa.wipe(mut yh)
+mldsa.wipe(mut z)
+mldsa.wipe(mut wcs2)
+mldsa.wipe(mut s1h)
+mldsa.wipe(mut s2h)
+mldsa.wipe(mut t0h)
+return ok(Bytes.of(out))
+}
+mldsa.wipe(mut y)
+mldsa.wipe(mut yh)
+mldsa.wipe(mut z)
+mldsa.wipe(mut wcs2)
+kappa+=l
+}
+mldsa.wipe(mut s1h)
+mldsa.wipe(mut s2h)
+mldsa.wipe(mut t0h)
+err(mldsa.Err.Rounds)
+}
+// The checks every signing function makes on the key and the random value, then the set.
+fn sign_checks(sk:Bytes,rnd:Bytes)->Res[mldsa.Param,mldsa.Err]{
+if rnd.len()!=32{
+return err(mldsa.Err.SeedLength)
+}
+mldsa.check_sk(sk)
+}
+/// ML-DSA.Sign_internal (Algorithm 7) for the formatted message `mp` (the M' of Algorithms 2 and 4, already built) and the 32 bytes `rnd`. For protocols that build M' themselves; `sign` is the pure interface.
+pub fn sign_internal(sk:Bytes,mp:Bytes,rnd:Bytes)->Res[Bytes,mldsa.Err]{
+let p=mldsa.sign_checks(sk,rnd)?
+let mu=sha3.shake256(Bytes.join_all([sk.slice(64,128),mp]),64)
+mldsa.sign_core(p,sk,mu,rnd)
+}
+/// Signing with the message representative `mu` already computed (the "external mu" of FIPS 204, 6.2: `mu` is SHAKE256 of the 64-byte `tr` of the key and M', 64 bytes) and the 32 bytes `rnd`.
+pub fn sign_mu(sk:Bytes,mu:Bytes,rnd:Bytes)->Res[Bytes,mldsa.Err]{
+let p=mldsa.sign_checks(sk,rnd)?
+if mu.len()!=64{
+return err(mldsa.Err.MuLength)
+}
+mldsa.sign_core(p,sk,mu,rnd)
+}
+/// ML-DSA.Sign (Algorithm 2): the signature of the message `msg` with the context string `ctx` (255 bytes at most, usually empty) under the private key `sk`, with the 32 bytes `rnd`: 32 zero
+/// bytes are the deterministic variant (`sign_deterministic`), 32 fresh random bytes the hedged one (`sign_hedged`). The key is checked (`Err.SkLength`, `Err.SkRange`), `rnd` of another length is
+/// `Err.SeedLength`, a context that is too long is `Err.CtxLength`.
+pub fn sign(sk:Bytes,msg:Bytes,ctx:Bytes,rnd:Bytes)->Res[Bytes,mldsa.Err]{
+if ctx.len()>255{
+return err(mldsa.Err.CtxLength)
+}
+mldsa.sign_internal(sk,mldsa.pure_message(ctx,msg),rnd)
+}
+/// ML-DSA.Sign with `rnd` of 32 zero bytes (Algorithm 2, the deterministic variant): the same signature on every run. The standard allows it where nothing can attack the signer's hardware by faults or
+/// timing of the message; prefer `sign_hedged` otherwise.
+pub fn sign_deterministic(sk:Bytes,msg:Bytes,ctx:Bytes)->Res[Bytes,mldsa.Err]{
+mldsa.sign(sk,msg,ctx,Bytes.of(mldsa.zeros(32)))
+}
+/// ML-DSA.Sign (Algorithm 2), the default hedged variant: `rnd` is 32 fresh random bytes of the system's generator (`std.rand`).
+pub fn sign_hedged(sk:Bytes,msg:Bytes,ctx:Bytes)->Res[Bytes,mldsa.Err]!rand{
+let rnd=rand.bytes(32)
+mldsa.sign(sk,msg,ctx,rnd)
+}
+/// HashML-DSA.Sign (Algorithm 4): the signature of the digest of `msg` under the hash `ph`, with the context `ctx` and the 32 bytes `rnd` as for `sign`. The pure interface is the one the standard prefers.
+pub fn sign_prehash(sk:Bytes,msg:Bytes,ctx:Bytes,ph:mldsa.Prehash,rnd:Bytes)->Res[Bytes,mldsa.Err]{
+if ctx.len()>255{
+return err(mldsa.Err.CtxLength)
+}
+mldsa.sign_internal(sk,mldsa.prehash_message(ctx,ph,msg),rnd)
+}
+/// HashML-DSA.Sign with `rnd` of fresh random bytes.
+pub fn sign_prehash_hedged(sk:Bytes,msg:Bytes,ctx:Bytes,ph:mldsa.Prehash)->Res[Bytes,mldsa.Err]!rand{
+let rnd=rand.bytes(32)
+mldsa.sign_prehash(sk,msg,ctx,ph,rnd)
+}
+// ------------------------------------------------------------------ verifying (Algorithm 8)
+// ML-DSA.Verify_internal for the message representative `mu`. Everything here is public data (the key, the signature, the message), so it branches freely.
+fn verify_core(p:mldsa.Param,pk:Bytes,mu:Bytes,sig:Bytes)->Bool{
+let k=p.k()
+let l=p.l()
+let zb=p.z_bits()
+let g1=p.gamma1()
+let g2=p.gamma2()
+let alpha=2*g2
+let dm=p.div_m()
+let mt=p.m_top()
+let cl=p.c_len()
+let ct=sig.slice(0,cl)
+var z=mldsa.zeros(256*l)
+for i in 0..l{
+let _u=mldsa.unpack_signed(sig,cl+32*zb*i,g1,zb,(1<<zb)-1,mut z,256*i)
+}
+var h=mldsa.zeros(256*k)
+if not mldsa.hint_unpack(sig,cl+32*zb*l,k,p.omega(),mut h){
+return false
+}
+// ||z|| < gamma1 - beta
+let bz=g1-p.beta()
+for i in 0..256*l{
+if mldsa.abs_m(mldsa.center(z[i]))>=bz{
+return false
+}
+}
+let rho=pk.slice(0,32)
+var t1=mldsa.zeros(256*k)
+for i in 0..k{
+mldsa.unpack_simple(pk,32+320*i,10,mut t1,256*i)
+}
+let a=mldsa.expand_a(rho,k,l)
+let c=mldsa.sample_in_ball(ct,p.tau())
+var ch=c
+mldsa.ntt_at(mut ch,0)
+for i in 0..l{
+mldsa.ntt_at(mut z,256*i)
+}
+var w1o:List[Int]=List.with_capacity(32*k*p.w1_bits())
+var w1=mldsa.zeros(256)
+for i in 0..k{
+var acc=mldsa.zeros(256)
+for j in 0..l{
+mldsa.mul_acc(mut acc,a,(i*l+j)*256,z,256*j)
+}
+var az=mldsa.acc_reduce(acc)
+// c t1 2^13 in the transform domain: the polynomial t1 2^13 (below q) transformed, times c
+var t=mldsa.zeros(256)
+for j in 0..256{
+t[j]=t1[256*i+j]<<13
+}
+mldsa.ntt_at(mut t,0)
+for j in 0..256{
+az[j]=mldsa.subq(az[j],mldsa.mulq(ch[j],t[j]))
+}
+mldsa.inv_ntt_at(mut az,0)
+for j in 0..256{
+let r1=mldsa.use_hint_at(az[j],h[256*i+j],alpha,dm,mt)
+w1[j]=r1
+}
+mldsa.pack_simple(w1,0,p.w1_bits(),mut w1o)
+}
+let ct2=sha3.shake256(Bytes.join_all([mu,Bytes.of(w1o)]),cl)
+mldsa.same_bytes(ct,ct2)
+}
+// UseHint for the numbers of a verifier (public data), with the set's constants.
+fn use_hint_at(r:Int,h:Int,alpha:Int,dm:Int,m:Int)->Int{
+let (r1,r0)=mldsa.dec(r,alpha,dm,m)
+if h==0{
+return r1
+}
+if r0>0{
+if r1+1==m{0}else{r1+1}
+}else{
+if r1==0{m-1}else{r1-1}
+}
+}
+// Whether two byte strings of the same length are equal, reading all of both (the lengths are public).
+fn same_bytes(a:Bytes,b:Bytes)->Bool{
+if a.len()!=b.len(){
+return false
+}
+var d=0
+for i in 0..a.len(){
+d=d|(a[i]^b[i])
+}
+d==0
+}
+/// ML-DSA.Verify_internal (Algorithm 8) for the formatted message `mp` (the M' of Algorithms 2 and 4). False for every input that is not a valid signature, among them a public key or a signature of
+/// the wrong size (FIPS 204, 3.6.2); never a trap.
+pub fn verify_internal(pk:Bytes,mp:Bytes,sig:Bytes)->Bool{
+match mldsa.param_of_pk(pk){
+some(p)=>{
+if sig.len()!=p.sig_size(){
+return false
+}
+let tr=sha3.shake256(pk,64)
+let mu=sha3.shake256(Bytes.join_all([tr,mp]),64)
+mldsa.verify_core(p,pk,mu,sig)
+}
+none=>false
+}
+}
+/// Verification with the message representative `mu` already computed (64 bytes: SHAKE256 of SHAKE256(pk, 64) and M').
+pub fn verify_mu(pk:Bytes,mu:Bytes,sig:Bytes)->Bool{
+if mu.len()!=64{
+return false
+}
+match mldsa.param_of_pk(pk){
+some(p)=>{
+if sig.len()!=p.sig_size(){
+return false
+}
+mldsa.verify_core(p,pk,mu,sig)
+}
+none=>false
+}
+}
+/// ML-DSA.Verify (Algorithm 3): whether `sig` is a valid signature of `msg` with the context `ctx` under the public key `pk`. The set comes from the size of `pk`. False for a context of more than 255 bytes
+/// and for every key or signature of the wrong size or form (a hint that is not canonical, a response that is too large), never a trap.
+pub fn verify(pk:Bytes,msg:Bytes,sig:Bytes,ctx:Bytes)->Bool{
+if ctx.len()>255{
+return false
+}
+mldsa.verify_internal(pk,mldsa.pure_message(ctx,msg),sig)
+}
+/// HashML-DSA.Verify (Algorithm 5): `verify` for a signature made by `sign_prehash` with the hash `ph`.
+pub fn verify_prehash(pk:Bytes,msg:Bytes,sig:Bytes,ctx:Bytes,ph:mldsa.Prehash)->Bool{
+if ctx.len()>255{
+return false
+}
+mldsa.verify_internal(pk,mldsa.prehash_message(ctx,ph,msg),sig)
+}

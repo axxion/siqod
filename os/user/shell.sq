@@ -1,0 +1,178 @@
+// SiqodOS Ring 3 interactive `shell` process (`--target x86_64-none --base 0x8000400000`).
+// Reads commands from PS/2 keyboard (`IPC_KBD_READ_LINE`) in a REPL loop and dispatches:
+//   echo <text> | echo <text> > <file> | ls | cat <file> | run <prog> | ip | ping | dns | tcp | exit [code]
+use std.bytebuf
+const IPC:U64=0x00000080005F0000
+fn ipc_write_str(off:U64,s:Str)!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+off)
+var i=0
+while i<s.byte_len(){
+p.offset(i).write_volatile(s.byte_at(i).to[U8]())
+i+=1
+}
+}
+}
+fn ipc_read_str(off:U64,len:Int)->Str!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+off)
+var b=bytebuf.new()
+var i=0
+while i<len and i<192{
+b.push(p.offset(i).read_volatile().to[Int]())
+i+=1
+}
+b.finish().text().unwrap_or("")
+}
+}
+fn ipc_call(op:U64,s0:Str,s1:Str)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+ipc_write_str(64,s0)
+ipc_write_str(256,s1)
+h.offset(0).write_volatile(op)
+h.offset(2).write_volatile(s0.byte_len().to[U64]())
+h.offset(3).write_volatile(s1.byte_len().to[U64]())
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+fn split_words(line:Str)->List[Str]{
+var out:List[Str]=[]
+var i=0
+let n=line.byte_len()
+while i<n{
+while i<n and line.byte_at(i)==32{
+i+=1
+}
+if i>=n{
+break
+}
+var b=bytebuf.new()
+while i<n and line.byte_at(i)!=32{
+b.push(line.byte_at(i))
+i+=1
+}
+out.push(b.finish().text().unwrap_or(""))
+}
+out
+}
+fn join_words(words:List[Str],start:Int,end:Int)->Str{
+var b=bytebuf.new()
+var i=start
+while i<end and i<words.len(){
+if i>start{
+b.push(32)
+}
+b.put_text(words[i])
+i+=1
+}
+b.finish().text().unwrap_or("")
+}
+fn parse_small_uint(s:Str)->Int{
+var acc=0
+var i=0
+while i<s.byte_len(){
+let c=s.byte_at(i)
+if c<48 or c>57{
+return 0
+}
+if acc>25{
+return 255
+}
+acc=acc*10+(c-48)
+if acc>255{
+return 255
+}
+i+=1
+}
+acc
+}
+@arena(1048576)
+fn main()!unsafe!io{
+var rounds=0
+while rounds<32{
+io.print("SHELL_READY")
+var klen:U64=0xFFFFFFFFFFFFFFF5
+var retries=0
+while klen==0xFFFFFFFFFFFFFFF5 and retries<2000{
+klen=ipc_call(5,"","")
+if klen==0xFFFFFFFFFFFFFFF5{
+let _=ipc_call(10,"","")
+retries+=1
+}
+}
+if klen==0 or klen>=192{
+proc.exit(80)
+}
+let line=ipc_read_str(64,klen.to[Int]())
+let toks=split_words(line)
+if toks.is_empty(){
+rounds+=1
+continue
+}
+let cmd=toks[0]
+if cmd=="echo"{
+var redir=-1
+var i=1
+while i<toks.len(){
+if toks[i]==">"{
+redir=i
+break
+}
+i+=1
+}
+if redir>1 and redir+1<toks.len(){
+let payload=join_words(toks,1,redir)
+let fname=toks[redir+1]
+let wrc=ipc_call(3,fname,payload)
+if wrc==payload.byte_len().to[U64](){
+io.print("WRITE_OK:{fname}")
+}else{
+io.print("WRITE_ERR")
+}
+}else{
+io.print(join_words(toks,1,toks.len()))
+}
+}else if cmd=="ls"{
+let _=ipc_call(4,"ls","")
+}else if cmd=="cat"{
+if toks.len()>=2{
+let _=ipc_call(4,"cat",toks[1])
+}else{
+io.print("CAT_ERR")
+}
+}else if cmd=="run"{
+if toks.len()>=2{
+let _=ipc_call(4,toks[1],join_words(toks,2,toks.len()))
+}else{
+io.print("RUN_ERR")
+}
+}else if cmd=="ip"{
+let iplen=ipc_call(7,"","")
+if iplen>0 and iplen<64{
+io.print(ipc_read_str(64,iplen.to[Int]()))
+}else{
+io.print("IP_ERR")
+}
+}else if cmd=="ping"{
+let _=ipc_call(4,"ping","")
+}else if cmd=="dns"{
+let _=ipc_call(4,"dns","")
+}else if cmd=="tcp"{
+let _=ipc_call(4,"tcp","")
+}else if cmd=="exit"{
+let code=if toks.len()>=2{parse_small_uint(toks[1])}else{0}
+if code==24{
+io.print("SHELL_BOOT1_PASS")
+}else if code==25{
+io.print("SHELL_BOOT2_PASS")
+}
+proc.exit(code)
+}else{
+io.print("ERR_UNKNOWN_CMD")
+}
+rounds+=1
+}
+proc.exit(0)
+}

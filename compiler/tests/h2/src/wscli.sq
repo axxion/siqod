@@ -1,0 +1,99 @@
+// WebSocket over HTTP/2 (RFC 8441) as a client: `siq run src/wscli.sq PORT [ROOT.pem]` talks to the server on PORT (h2c with prior knowledge, or TLS
+// with the root named) and prints one line for each exchange: ordinary requests and WebSocket streams on ONE connection. tools/node_ws_client.mjs
+// prints the same lines from node's `http2`, so one record serves both clients against both servers (node's and src/wssrv.sq).
+use std.env
+use std.fs
+use std.http
+use std.tls
+use std.ws
+fn sum(b:Bytes)->Int{
+var s=0
+for i in 0..b.len(){
+s=(s*31+b.byte_at(i))%1000003
+}
+s
+}
+fn pattern(n:Int)->Bytes{
+Bytes.of((0..n).map(|i|(i*7)%251))
+}
+fn show(name:Str,r:Res[http.Response,http.Err])->Str{
+match r{
+ok(x)=>"{name}: {x.status} {x.text()}"
+err(e)=>"{name}: error {e}"
+}
+}
+fn main()!io!net!env!fs{
+let a=env.args()
+let secure=a.len()>1
+let base=if secure{"https://localhost:{a[0]}"}else{"http://127.0.0.1:{a[0]}"}
+let wsbase=if secure{"wss://localhost:{a[0]}"}else{"ws://127.0.0.1:{a[0]}"}
+var c=http.client()
+c.h2=http.H2Mode.Only
+if secure{
+c.tls_options.roots=tls.pem(fs.read_text(a[1]).unwrap(),"CERTIFICATE")
+}
+print(show("hello",c.get("{base}/hello")))
+var o=ws.options()
+o.protocols=["chat","other"]
+o.timeout=10000
+o.origin="http://good.test"
+match ws.connect_on(mut c,"{wsbase}/chat",o){
+ok(conn)=>{
+var w=conn
+print("ws: protocol {w.protocol()} h2 {w.over_h2()}")
+w.send_text("hello").unwrap()
+match w.recv(){
+ok(ws.Msg.Text(t))=>print("text: {t}")
+x=>print("text: unexpected {x.show()}")
+}
+// An ordinary request while the WebSocket is open: the same connection.
+let during=w.send_all([http.call_get("{base}/n/1")])
+print(show("during",during[0]))
+w.send_binary(pattern(100000)).unwrap()
+match w.recv(){
+ok(ws.Msg.Binary(b))=>print("binary: {b.len()} sum {sum(b)}")
+x=>print("binary: unexpected {x.show()}")
+}
+w.send_text("a"*70000).unwrap()
+match w.recv(){
+ok(ws.Msg.Text(t))=>print("long: {t.len()} {t[0..10]}")
+x=>print("long: unexpected {x.show()}")
+}
+w.ping("p1".to_bytes()).unwrap()
+match w.recv(){
+ok(ws.Msg.Pong(b))=>print("pong: {b.text().unwrap_or("?")}")
+x=>print("pong: unexpected {x.show()}")
+}
+let _c=w.close(1000,"bye")
+print("closed: {w.is_closed()}")
+w.release(mut c)
+}
+err(e)=>print("ws: error {e}")
+}
+print(show("after",c.get("{base}/n/2")))
+// A second WebSocket on the same connection.
+match ws.connect_on(mut c,"{wsbase}/chat2",o){
+ok(conn)=>{
+var w=conn
+w.send_text("again").unwrap()
+match w.recv(){
+ok(ws.Msg.Text(t))=>print("second: {t}")
+x=>print("second: unexpected {x.show()}")
+}
+let _c=w.close(1000,"")
+w.release(mut c)
+}
+err(e)=>print("second: error {e}")
+}
+// Refused: an origin the server does not accept, and the connection goes on.
+var bad=o
+bad.origin="http://bad.test"
+match ws.connect_on(mut c,"{wsbase}/chat",bad){
+ok(_w)=>print("refused: it was accepted")
+err(e)=>print("refused: {e}")
+}
+print(show("after refusal",c.get("{base}/n/3")))
+print("protocol {c.protocol(base)}")
+let _q=c.get("{base}/quit")
+c.close()
+}

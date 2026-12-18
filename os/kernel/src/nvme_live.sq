@@ -1,0 +1,265 @@
+// Live Ring 0 polling NVMe 1.4 block driver + live `cas_fs` round-trip verification (`NVME_CASFS_OK`).
+use std.bytebuf
+use std.x86
+use mm.buddy
+use hw_model.nvme
+use cas_fs.block_dev
+use cas_fs.cas_fs
+use pkg.pci_live
+struct NvmeCtx{
+bar0:U64
+dstrd:U8
+asq_pa:U64
+acq_pa:U64
+iosq_pa:U64
+iocq_pa:U64
+data_pa:U64
+id_pa:U64
+adm_sq_tail:Int
+adm_cq_head:Int
+adm_phase:Bool
+io_sq_tail:Int
+io_cq_head:Int
+io_phase:Bool
+next_cid:U16
+}
+fn mmio_r32(addr:U64)->U32!unsafe{
+unsafe{
+let p:Ptr[U32]=Ptr.from_addr(addr)
+p.read_volatile()
+}
+}
+fn mmio_w32(addr:U64,val:U32)!unsafe{
+unsafe{
+let p:Ptr[U32]=Ptr.from_addr(addr)
+p.write_volatile(val)
+}
+}
+fn mmio_r64(addr:U64)->U64!unsafe{
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(addr)
+p.read_volatile()
+}
+}
+fn mmio_w64(addr:U64,val:U64)!unsafe{
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(addr)
+p.write_volatile(val)
+}
+}
+fn zero_pages(base:U64,count:Int)!unsafe{
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(base)
+let words=count*512
+var i=0
+while i<words{
+p.offset(i).write_volatile(0)
+i+=1
+}
+}
+}
+fn submit_and_poll(mut ctx:NvmeCtx,is_admin:Bool,sqe:nvme.NvmeSqe)->Res[nvme.NvmeCqe,Str]!ring0!unsafe{
+unsafe{
+let qid:U16=if is_admin{0}else{1}
+let sq_pa=if is_admin{ctx.asq_pa}else{ctx.iosq_pa}
+let cq_pa=if is_admin{ctx.acq_pa}else{ctx.iocq_pa}
+let tail=if is_admin{ctx.adm_sq_tail}else{ctx.io_sq_tail}
+let dwords=nvme.encode_sqe(sqe)
+let entry_pa=sq_pa+(tail.to[U64]()*64)
+var i=0
+while i<16{
+mmio_w32(entry_pa+(i.to[U64]()*4),dwords[i])
+i+=1
+}
+let next_tail=(tail+1)%16
+if is_admin{
+ctx.adm_sq_tail=next_tail
+}else{
+ctx.io_sq_tail=next_tail
+}
+mmio_w32(ctx.bar0+nvme.doorbell_offset(qid,false,ctx.dstrd),next_tail.to[U32]())
+let head=if is_admin{ctx.adm_cq_head}else{ctx.io_cq_head}
+let want_phase=if is_admin{ctx.adm_phase}else{ctx.io_phase}
+let cqe_pa=cq_pa+(head.to[U64]()*16)
+var spins=0
+while spins<5000000{
+let dw3=mmio_r32(cqe_pa+12)
+let p=((dw3>>16)&1)!=0
+if p==want_phase{
+let dw0=mmio_r32(cqe_pa)
+let dw2=mmio_r32(cqe_pa+8)
+let cqe=nvme.decode_cqe(dw0,dw2,dw3)
+var next_head=head+1
+var next_phase=want_phase
+if next_head>=16{
+next_head=0
+next_phase=not want_phase
+}
+if is_admin{
+ctx.adm_cq_head=next_head
+ctx.adm_phase=next_phase
+}else{
+ctx.io_cq_head=next_head
+ctx.io_phase=next_phase
+}
+mmio_w32(ctx.bar0+nvme.doorbell_offset(qid,true,ctx.dstrd),next_head.to[U32]())
+if cqe.status_code!=0 or cqe.status_type!=0{
+return err("NVMe command failed with non-zero status")
+}
+return ok(cqe)
+}
+x86.pause()
+spins+=1
+}
+err("NVMe CQE poll timeout")
+}
+}
+fn nvme_rw_sector(mut ctx:NvmeCtx,lba:U64,is_write:Bool,data:Bytes)->Res[Bytes,Str]!ring0!unsafe{
+unsafe{
+let dp:Ptr[U8]=Ptr.from_addr(ctx.data_pa)
+if is_write{
+if data.len()!=512{
+return err("NVMe write requires 512 bytes")
+}
+var i=0
+while i<512{
+dp.offset(i).write_volatile(data.byte_at(i).to[U8]())
+i+=1
+}
+}
+let cid=ctx.next_cid
+ctx.next_cid=ctx.next_cid.wrap_add(1)
+let sqe=nvme.NvmeSqe{
+opcode:if is_write{nvme.NVME_NVM_WRITE}else{nvme.NVME_NVM_READ},
+cid:cid,
+nsid:1,
+prp1:ctx.data_pa,
+prp2:0,
+cdw10:(lba&0xFFFFFFFF).to[U32](),
+cdw11:((lba>>32)&0xFFFFFFFF).to[U32](),
+cdw12:0,
+}
+let _=submit_and_poll(mut ctx,false,sqe)?
+if is_write{
+return ok(bytebuf.new().finish())
+}
+var out=bytebuf.new()
+var j=0
+while j<512{
+out.push(dp.offset(j).read_volatile().to[Int]())
+j+=1
+}
+ok(out.finish())
+}
+}
+/// Probe PCI for an NVMe controller (class 01:08:02). If present, initialize Admin+I/O queues
+/// and run a live `cas_fs` format/put/cold-mount/read verification directly on the NVMe namespace.
+/// Returns `ok(true)` if NVMe was found and passed, `ok(false)` if no NVMe controller is attached.
+pub fn probe_and_test_nvme(mut pm:buddy.BuddyPmm)->Res[Bool,Str]!ring0!unsafe{
+let found=match pci_live.find_pci_by_class(0x01,0x08,0x02){
+some(bdf)=>bdf
+none=>return ok(false)
+}
+pci_live.pci_enable_mmio_bm(found.0,found.1,found.2)
+let bar0=pci_live.pci_read_bar(found.0,found.1,found.2,0)
+if bar0==0{
+return err("NVMe BAR0 is zero")
+}
+let cap=mmio_r64(bar0+nvme.NVME_REG_CAP)
+let dstrd=((cap>>32)&0xF).to[U8]()
+// Disable controller before programming AQA/ASQ/ACQ
+mmio_w32(bar0+nvme.NVME_REG_CC,0)
+var spins=0
+while(mmio_r32(bar0+nvme.NVME_REG_CSTS)&nvme.NVME_CSTS_RDY)!=0 and spins<5000000{
+unsafe{x86.pause()}
+spins+=1
+}
+let dma_base=buddy.alloc(mut pm,3)?
+zero_pages(dma_base,8)
+var ctx=NvmeCtx{
+bar0:bar0,
+dstrd:dstrd,
+asq_pa:dma_base,
+acq_pa:dma_base+0x1000,
+iosq_pa:dma_base+0x2000,
+iocq_pa:dma_base+0x3000,
+data_pa:dma_base+0x4000,
+id_pa:dma_base+0x5000,
+adm_sq_tail:0,
+adm_cq_head:0,
+adm_phase:true,
+io_sq_tail:0,
+io_cq_head:0,
+io_phase:true,
+next_cid:1,
+}
+// 16-entry Admin SQ/CQ (0-based: 15)
+mmio_w32(bar0+nvme.NVME_REG_AQA,(15<<16)|15)
+mmio_w64(bar0+nvme.NVME_REG_ASQ,ctx.asq_pa)
+mmio_w64(bar0+nvme.NVME_REG_ACQ,ctx.acq_pa)
+mmio_w32(bar0+nvme.NVME_REG_CC,nvme.NVME_CC_IOCQES_16|nvme.NVME_CC_IOSQES_64|nvme.NVME_CC_EN)
+spins=0
+while(mmio_r32(bar0+nvme.NVME_REG_CSTS)&nvme.NVME_CSTS_RDY)==0 and spins<5000000{
+unsafe{x86.pause()}
+spins+=1
+}
+if(mmio_r32(bar0+nvme.NVME_REG_CSTS)&nvme.NVME_CSTS_RDY)==0{
+return err("NVMe controller failed to become ready")
+}
+// 1. Identify Controller (CNS=1)
+let _=submit_and_poll(mut ctx,true,nvme.NvmeSqe{
+opcode:nvme.NVME_ADMIN_IDENTIFY,
+cid:1,
+nsid:0,
+prp1:ctx.id_pa,
+prp2:0,
+cdw10:1,
+cdw11:0,
+cdw12:0,
+})?
+// 2. Create I/O CQ (QID=1, size=15, PC=1)
+let _=submit_and_poll(mut ctx,true,nvme.NvmeSqe{
+opcode:nvme.NVME_ADMIN_CREATE_IO_CQ,
+cid:2,
+nsid:0,
+prp1:ctx.iocq_pa,
+prp2:0,
+cdw10:(15<<16)|1,
+cdw11:1,
+cdw12:0,
+})?
+// 3. Create I/O SQ (QID=1, CQID=1, size=15, PC=1)
+let _=submit_and_poll(mut ctx,true,nvme.NvmeSqe{
+opcode:nvme.NVME_ADMIN_CREATE_IO_SQ,
+cid:3,
+nsid:0,
+prp1:ctx.iosq_pa,
+prp2:0,
+cdw10:(15<<16)|1,
+cdw11:(1<<16)|1,
+cdw12:0,
+})?
+ctx.next_cid=4
+// Live `cas_fs` round-trip over NVMe sectors 0..31!
+var mem=block_dev.new_mem_dev(32)?
+var fs=cas_fs.format(mut mem)?
+let _=cas_fs.put_file(mut mem,mut fs,"/etc/nvme","nvme-live-ok".to_bytes())?
+var s=0
+while s<32{
+let _=nvme_rw_sector(mut ctx,s.to[U64](),true,mem.blocks[s])?
+s+=1
+}
+// Cold read back all 32 sectors directly from NVMe hardware and mount `cas_fs`!
+var cold=block_dev.new_mem_dev(32)?
+s=0
+while s<32{
+cold.blocks[s]=nvme_rw_sector(mut ctx,s.to[U64](),false,bytebuf.new().finish())?
+s+=1
+}
+let mounted=cas_fs.mount(cold)?
+let got=cas_fs.read_file(cold,mounted,"/etc/nvme")?
+if got!="nvme-live-ok".to_bytes(){
+return err("NVMe live cas_fs readback mismatch")
+}
+ok(true)
+}

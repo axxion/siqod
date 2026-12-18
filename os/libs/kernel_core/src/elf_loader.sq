@@ -1,0 +1,408 @@
+// ELF64 x86-64 Ring 3 binary parser with strict W^X, user-half, and non-overlap validation.
+pub const ELF_CLASS_64:U8=2
+pub const ELF_DATA_LE:U8=1
+pub const ET_EXEC:U16=2
+pub const ET_DYN:U16=3
+pub const EM_X86_64:U16=62
+pub const PT_LOAD:U32=1
+pub const PF_X:U32=1
+pub const PF_W:U32=2
+pub const PF_R:U32=4
+pub const USER_ADDR_LIMIT:U64=0x0000800000000000
+@derive(Eq,Show)
+pub struct LoadSegment{
+pub vaddr:U64
+pub memsz:U64
+pub offset:U64
+pub filesz:U64
+pub align:U64
+pub readable:Bool
+pub writable:Bool
+pub executable:Bool
+}
+@derive(Eq,Show)
+pub struct Elf64Image{
+pub entry:U64
+pub is_pie:Bool
+pub segments:List[LoadSegment]
+}
+fn r16(bs:List[U8],off:Int)->Res[U16,Str]{
+if off<0 or off+2>bs.len(){
+return err("ELF truncated U16")
+}
+ok(bs[off].to[U16]()|(bs[off+1].to[U16]()<<8))
+}
+fn r32(bs:List[U8],off:Int)->Res[U32,Str]{
+if off<0 or off+4>bs.len(){
+return err("ELF truncated U32")
+}
+ok(bs[off].to[U32]()|(bs[off+1].to[U32]()<<8)|(bs[off+2].to[U32]()<<16)|(bs[off+3].to[U32]()<<24))
+}
+fn r64(bs:List[U8],off:Int)->Res[U64,Str]{
+if off<0 or off+8>bs.len(){
+return err("ELF truncated U64")
+}
+var acc:U64=0
+var i=0
+while i<8{
+acc=acc|(bs[off+i].to[U64]()<<(i*8).to[U64]())
+i+=1
+}
+ok(acc)
+}
+/// Parse and validate an x86-64 ELF64 binary for Ring 3 loading.
+pub fn parse_elf64(bs:List[U8])->Res[Elf64Image,Str]{
+parse_elf64_headers(bs,bs.len().to[U64]())
+}
+/// Parse and validate x86-64 ELF64 headers (`bs` holds at least the ELF header + program header table)
+/// against the full image size `file_len` (allows zero-copy physical staging in Ring 0).
+pub fn parse_elf64_headers(bs:List[U8],file_len:U64)->Res[Elf64Image,Str]{
+if bs.len()<64 or file_len<64{
+return err("ELF shorter than 64-byte header")
+}
+if bs[0]!=0x7F or bs[1]!=0x45 or bs[2]!=0x4C or bs[3]!=0x46{
+return err("invalid ELF magic")
+}
+if bs[4]!=ELF_CLASS_64{
+return err("not a 64-bit ELF")
+}
+if bs[5]!=ELF_DATA_LE{
+return err("not a little-endian ELF")
+}
+let e_type=r16(bs,16)?
+if e_type!=ET_EXEC and e_type!=ET_DYN{
+return err("unsupported ELF type (expected ET_EXEC or ET_DYN)")
+}
+let e_machine=r16(bs,18)?
+if e_machine!=EM_X86_64{
+return err("unsupported ELF machine (expected EM_X86_64)")
+}
+let e_entry=r64(bs,24)?
+let e_phoff=r64(bs,32)?
+let e_phentsize=r16(bs,54)?.to[Int]()
+let e_phnum=r16(bs,56)?.to[Int]()
+if e_phentsize<56{
+return err("invalid ELF program header entry size")
+}
+if e_phnum==0 or e_phnum>64{
+return err("invalid ELF program header count")
+}
+let ph_bytes=(e_phentsize*e_phnum).to[U64]()
+if e_phoff>bs.len().to[U64]()or ph_bytes>bs.len().to[U64]()-e_phoff{
+return err("ELF program header table exceeds header buffer")
+}
+if e_phoff>file_len or ph_bytes>file_len-e_phoff{
+return err("ELF program header table exceeds file size")
+}
+var segs:List[LoadSegment]=[]
+var i=0
+while i<e_phnum{
+let off=e_phoff.to[Int]()+i*e_phentsize
+let p_type=r32(bs,off)?
+if p_type==PT_LOAD{
+let p_flags=r32(bs,off+4)?
+let p_offset=r64(bs,off+8)?
+let p_vaddr=r64(bs,off+16)?
+let p_filesz=r64(bs,off+32)?
+let p_memsz=r64(bs,off+40)?
+let p_align=r64(bs,off+48)?
+let r=(p_flags&PF_R)!=0
+let w=(p_flags&PF_W)!=0
+let x=(p_flags&PF_X)!=0
+if w and x{
+return err("W^X violation: ELF PT_LOAD segment cannot be both writable and executable")
+}
+if p_memsz==0{
+return err("PT_LOAD segment has zero memsz")
+}
+if p_filesz>p_memsz{
+return err("PT_LOAD filesz exceeds memsz")
+}
+if p_offset>file_len or p_filesz>file_len-p_offset{
+return err("PT_LOAD file data exceeds ELF buffer")
+}
+if p_vaddr<4096 or p_vaddr>=USER_ADDR_LIMIT or p_memsz>USER_ADDR_LIMIT-p_vaddr{
+return err("PT_LOAD virtual range outside Ring 3 user space or in zero page")
+}
+// F-013: Validate p_align (0, 1, or power-of-two) and vaddr/offset congruence modulo p_align
+if p_align>1{
+if(p_align&(p_align-1))!=0{
+return err("PT_LOAD p_align must be 0, 1, or a power of two")
+}
+if(p_vaddr%p_align)!=(p_offset%p_align){
+return err("PT_LOAD vaddr and offset are not congruent modulo p_align")
+}
+}
+// F-013: Verify page-rounded end does not overflow or leave user space
+let seg_end=p_vaddr+p_memsz
+if seg_end>USER_ADDR_LIMIT-4095{
+return err("PT_LOAD page-rounded range exceeds user space")
+}
+segs.push(LoadSegment{vaddr:p_vaddr,memsz:p_memsz,offset:p_offset,filesz:p_filesz,align:p_align,readable:r,writable:w,executable:x})
+}
+i+=1
+}
+if segs.is_empty(){
+return err("ELF contains no PT_LOAD segments")
+}
+segs.sort_by(|a,b|if a.vaddr<b.vaddr{-1}else if a.vaddr>b.vaddr{1}else{0})
+var k=1
+while k<segs.len(){
+// F-013: Reject ANY overlap on 4 KiB page-rounded boundaries (prevents conflicting page permissions)
+let prev_page_end=((segs[k-1].vaddr+segs[k-1].memsz)+4095)&~4095
+let cur_page_start=segs[k].vaddr&~4095
+if cur_page_start<prev_page_end{
+return err("overlapping PT_LOAD 4 KiB page ranges")
+}
+k+=1
+}
+var entry_ok=false
+for s in segs{
+if s.executable and e_entry>=s.vaddr and e_entry<s.vaddr+s.memsz{
+entry_ok=true
+}
+}
+if not entry_ok{
+return err("ELF entry point is not inside an executable PT_LOAD segment")
+}
+ok(Elf64Image{entry:e_entry,is_pie:e_type==ET_DYN,segments:segs})
+}
+fn w16(mut bs:List[U8],v:U16){
+bs.push((v&0xFF).to[U8]())
+bs.push(((v>>8)&0xFF).to[U8]())
+}
+fn w32(mut bs:List[U8],v:U32){
+bs.push((v&0xFF).to[U8]())
+bs.push(((v>>8)&0xFF).to[U8]())
+bs.push(((v>>16)&0xFF).to[U8]())
+bs.push(((v>>24)&0xFF).to[U8]())
+}
+fn w64(mut bs:List[U8],v:U64){
+var i=0
+while i<8{
+bs.push(((v>>(i*8).to[U64]())&0xFF).to[U8]())
+i+=1
+}
+}
+fn build_test_elf(entry:U64,code_vaddr:U64,code_flags:U32,data_vaddr:U64,data_flags:U32)->List[U8]{
+var b:List[U8]=[0x7F,0x45,0x4C,0x46,2,1,1,0,0,0,0,0,0,0,0,0]
+w16(mut b,ET_EXEC)
+w16(mut b,EM_X86_64)
+w32(mut b,1)
+w64(mut b,entry)
+w64(mut b,64)
+w64(mut b,0)
+w32(mut b,0)
+w16(mut b,64)
+w16(mut b,56)
+w16(mut b,2)
+w16(mut b,0)
+w16(mut b,0)
+w16(mut b,0)
+// PHDR 0: code at file offset 176 (64 + 2*56, 16-byte aligned), size 16
+w32(mut b,PT_LOAD)
+w32(mut b,code_flags)
+w64(mut b,176)
+w64(mut b,code_vaddr)
+w64(mut b,code_vaddr)
+w64(mut b,16)
+w64(mut b,4096)
+w64(mut b,16)
+// PHDR 1: data at file offset 192 (16-byte aligned), size 16
+w32(mut b,PT_LOAD)
+w32(mut b,data_flags)
+w64(mut b,192)
+w64(mut b,data_vaddr)
+w64(mut b,data_vaddr)
+w64(mut b,16)
+w64(mut b,4096)
+w64(mut b,16)
+// 32 bytes payload
+for _i in 0..32{
+b.push(0x90)
+}
+b
+}
+test"elf64 parses valid RX+RW Ring 3 image and rejects W^X, kernel-space, overlap, and bad entry"{
+let good=build_test_elf(0x401000,0x401000,PF_R|PF_X,0x402000,PF_R|PF_W)
+let img=parse_elf64(good).unwrap()
+assert img.entry==0x401000 and not img.is_pie
+assert img.segments.len()==2
+assert img.segments[0].executable and not img.segments[0].writable
+assert img.segments[1].writable and not img.segments[1].executable
+// Reject W^X segment
+let wx=build_test_elf(0x401000,0x401000,PF_R|PF_W|PF_X,0x402000,PF_R|PF_W)
+assert parse_elf64(wx).is_err()
+// Reject kernel-space vaddr
+let kern=build_test_elf(0xFFFF800000001000,0xFFFF800000001000,PF_R|PF_X,0x402000,PF_R|PF_W)
+assert parse_elf64(kern).is_err()
+// Reject overlapping segments (both at 0x401000)
+let ov=build_test_elf(0x401000,0x401000,PF_R|PF_X,0x401800,PF_R|PF_W)
+assert parse_elf64(ov).is_err()
+// Reject entry point inside non-executable data segment
+let bad_entry=build_test_elf(0x402000,0x401000,PF_R|PF_X,0x402000,PF_R|PF_W)
+assert parse_elf64(bad_entry).is_err()
+}
+test"F-013: ELF64 rejects page-rounded segment overlap, invalid p_align, and zero-page mapping"{
+// Two byte-disjoint segments sharing page 0x402000: RX [0x401F00..0x402100) and RW [0x402200..0x402300)
+var b:List[U8]=[0x7F,0x45,0x4C,0x46,2,1,1,0,0,0,0,0,0,0,0,0]
+w16(mut b,ET_EXEC)
+w16(mut b,EM_X86_64)
+w32(mut b,1)
+w64(mut b,0x401F00)
+w64(mut b,64)
+w64(mut b,0)
+w32(mut b,0)
+w16(mut b,64)
+w16(mut b,56)
+w16(mut b,2)
+w16(mut b,0)
+w16(mut b,0)
+w16(mut b,0)
+w32(mut b,PT_LOAD)
+w32(mut b,PF_R|PF_X)
+w64(mut b,176)
+w64(mut b,0x401F00)
+w64(mut b,0x401F00)
+w64(mut b,16)
+w64(mut b,0x200)
+w64(mut b,16)
+w32(mut b,PT_LOAD)
+w32(mut b,PF_R|PF_W)
+w64(mut b,192)
+w64(mut b,0x402200)
+w64(mut b,0x402200)
+w64(mut b,16)
+w64(mut b,0x100)
+w64(mut b,16)
+for _i in 0..32{
+b.push(0x90)
+}
+assert parse_elf64(b).is_err()
+// Non-power-of-two p_align (3000) rejected
+var b2=build_test_elf(0x401000,0x401000,PF_R|PF_X,0x402000,PF_R|PF_W)
+b2[64+48]=0xB8
+b2[64+49]=0x0B
+assert parse_elf64(b2).is_err()
+// Incongruent vaddr/offset modulo p_align=4096 (offset=176, vaddr=0x401000) rejected
+var b3=build_test_elf(0x401000,0x401000,PF_R|PF_X,0x402000,PF_R|PF_W)
+b3[64+48]=0x00
+b3[64+49]=0x10
+assert parse_elf64(b3).is_err()
+// Zero-page mapping (0 < vaddr < 4096, e.g. 0x100) MUST be rejected (null-page protection)
+let b4=build_test_elf(0x100,0x100,PF_R|PF_X,0x402000,PF_R|PF_W)
+assert parse_elf64(b4).is_err()
+}
+prop"fuzz-like arbitrary ELF64 bytes never trap parse_elf64"(seed:U32,len_raw:U8){
+let n=(len_raw&0x7F).to[Int]()
+var bs:List[U8]=[]
+var i=0
+while i<n{
+bs.push(((seed.to[Int]()*37+i*19)&0xFF).to[U8]())
+i+=1
+}
+let _=parse_elf64(bs)
+assert true
+}
+prop"elf64 valid Ring 3 binaries preserve entry and W^X invariant"(base_page:Int,entry_off:Int){
+let code_va=0x00400000+((base_page&0xFFF).to[U64]()<<12)
+let data_va=code_va+4096
+let entry=code_va+(entry_off&0xFFF).to[U64]()
+let raw=build_test_elf(entry,code_va,PF_R|PF_X,data_va,PF_R|PF_W)
+let img=parse_elf64(raw).unwrap()
+assert img.entry==entry
+for s in img.segments{
+assert not(s.writable and s.executable)
+}
+}
+test"fault injection: 10000 seeded corrupted ELF64 inputs never panic parse_elf64"{
+let tmpl=build_test_elf(0x401000,0x401000,PF_R|PF_X,0x402000,PF_R|PF_W)
+var buf=tmpl
+var s:U64=0x51C0D05F80000002
+var i=0
+while i<10000{
+s=s^(s<<13)
+s=s^(s>>7)
+s=s^(s<<17)
+let pos=(s%tmpl.len().to[U64]()).to[Int]()
+let old=buf[pos]
+buf[pos]=((s>>8)&0xFF).to[U8]()
+match parse_elf64(buf){
+ok(img)=>{
+for seg in img.segments{
+assert not(seg.writable and seg.executable)
+assert seg.vaddr>=4096 and seg.vaddr<USER_ADDR_LIMIT
+}
+}
+err(_)=>{}
+}
+if(i&3)==0{
+buf[pos]=old
+}
+i+=1
+}
+}
+@derive(Eq,Show)
+pub struct ElfPageMap{
+pub vaddr:U64
+pub pml4_i:Int
+pub pdpt_i:Int
+pub pd_i:Int
+pub pt_i:Int
+pub writable:Bool
+pub executable:Bool
+}
+/// T9 (R4-F-012, R4-F-019b): Pure ELF64 page-mapping planner.
+/// - Refuses any segment touching `pml4[0]` (protects kernel low identity mapping!).
+/// - Refuses any segment spanning outside a single 2 MiB PD window (prevents PT index wrap/aliasing).
+/// - Preserves exact `writable`/`executable` permissions from `p_flags` (so `PF_R`-only is mapped RO, never RW!).
+pub fn plan_elf_mappings(img:Elf64Image)->Res[List[ElfPageMap],Str]{
+if img.segments.is_empty(){
+return err("ELF image has no loadable segments")
+}
+let first_va=img.segments[0].vaddr&~4095
+let win_pml4=((first_va>>39)&0x1FF).to[Int]()
+let win_pdpt=((first_va>>30)&0x1FF).to[Int]()
+let win_pd=((first_va>>21)&0x1FF).to[Int]()
+if win_pml4==0{
+return err("R4-F-012: ELF segment touches pml4[0] kernel low-identity window")
+}
+var pages:List[ElfPageMap]=[]
+for seg in img.segments{
+if seg.writable and seg.executable{
+return err("W^X violation in ELF mapping plan")
+}
+let seg_start=seg.vaddr&~4095
+let seg_end=(seg.vaddr+seg.memsz+4095)&~4095
+var va=seg_start
+while va<seg_end{
+let i4=((va>>39)&0x1FF).to[Int]()
+let i3=((va>>30)&0x1FF).to[Int]()
+let i2=((va>>21)&0x1FF).to[Int]()
+let i1=((va>>12)&0x1FF).to[Int]()
+if i4==0{
+return err("R4-F-012: ELF page touches pml4[0]")
+}
+if i4!=win_pml4 or i3!=win_pdpt or i2!=win_pd{
+return err("R4-F-012: ELF segment crosses 2 MiB page-table window")
+}
+pages.push(ElfPageMap{vaddr:va,pml4_i:i4,pdpt_i:i3,pd_i:i2,pt_i:i1,writable:seg.writable,executable:seg.executable})
+va+=4096
+}
+}
+ok(pages)
+}
+test"T9 R4-F-012 & R4-F-019b: plan_elf_mappings rejects pml4[0] and cross-window ELFs and preserves PF_R read-only"{
+// 1. Low VA 0x401000 touches pml4[0] -> MUST reject!
+let low_img=parse_elf64(build_test_elf(0x401000,0x401000,PF_R|PF_X,0x402000,PF_R|PF_W)).unwrap()
+assert plan_elf_mappings(low_img).is_err()
+// 2. Second segment in next 2 MiB window (0x8000600000 vs 0x8000400000) -> MUST reject!
+let split_img=parse_elf64(build_test_elf(0x8000401000,0x8000401000,PF_R|PF_X,0x8000600000,PF_R|PF_W)).unwrap()
+assert plan_elf_mappings(split_img).is_err()
+// 3. Valid 0x8000400000 image with PF_R-only second segment -> mapped read-only (writable=false, executable=false)!
+let ro_img=parse_elf64(build_test_elf(0x8000401000,0x8000401000,PF_R|PF_X,0x8000402000,PF_R)).unwrap()
+let plan=plan_elf_mappings(ro_img).unwrap()
+assert plan.len()==2
+assert plan[0].pml4_i==1 and plan[0].executable and not plan[0].writable
+assert plan[1].pml4_i==1 and not plan[1].executable and not plan[1].writable
+}

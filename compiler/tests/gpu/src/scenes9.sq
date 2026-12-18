@@ -1,0 +1,217 @@
+// Scenes of `std.gpu` on `gpu.soft` for the depth a fragment stage writes (`frag_depth`, `gpu.color_depth`, game id C19) and for the 32-bit float render targets
+// (R32F, RGBA32F, game id C20). Every shader here is also compiled to SPIR-V (`siq shader`: `BuiltIn FragDepth` and `DepthReplacing`), and the golden modules are run by
+// `tools/spv_run.py` against the Python mirror's shader (`tools/golden_gpu.py spv`). Same contract as `scenes.sq`; the mirror draws the same scenes independently.
+// The shaders use `frag_coord`, storage buffers, `load` and `sample`, `+ - * /`, `sqrt` and comparisons only, so the mirror (numpy `float32`) is exact.
+use pkg.scenes
+use pkg.scenes3
+fn full_vb(dev:gpu.Device)->gpu.Buffer!gpu{
+scenes.vbuf(dev,scenes3.flat(-1.0,-1.0,1.0,1.0,gpu.v4(0.0,0.0,0.0,0.0)))
+}
+fn storage_layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage}]
+}
+fn storage_group(dev:gpu.Device,xs:List[F32])->gpu.BindGroup!gpu{
+let buf=scenes.expect(dev.create_buffer_with(gpu.STORAGE,gpu.f32s(xs),"data"))
+scenes.expect(dev.create_bind_group(scenes9.storage_layout(),[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(buf)}]))
+}
+/// A pipeline of one `Rgba8` colour target (or `mask` 0) whose fragment stage gives its own depth (`frag_depth: true`).
+fn fd_pipeline(dev:gpu.Device,fs:|gpu.FragIn,gpu.Binds|->gpu.FragOut,target:gpu.ColorTarget,depth:gpu.DepthState,layouts:List[List[gpu.LayoutEntry]])->gpu.RenderPipeline!gpu{
+scenes.expect(dev.create_render_pipeline(gpu.RenderPipelineDesc{label:"fd",vertex:scenes.pass_vs,fragment:some(fs),buffers:[scenes.pos_color_layout()],varyings:1,topology:gpu.Topology.TriangleList,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[target],depth:some(depth),layouts:layouts,derivs:false,frag_depth:true}))
+}
+/// A sphere impostor: a flat sprite whose fragments lie on a sphere of radius `r` (in pixels) around `(cx, cy)`; the depth of a fragment is the depth of the centre
+/// minus the height of the sphere there times the relief. What lies outside the disc is discarded.
+@shader(fragment)
+fn ball_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let dx=f.frag_coord.x-b.f32(0,0,0)
+let dy=f.frag_coord.y-b.f32(0,0,1)
+let r=b.f32(0,0,2)
+let q=1.0-(dx*dx+dy*dy)/(r*r)
+if q<=0.0{
+return gpu.discard()
+}
+let h=q.sqrt()
+let k=0.25+0.75*h
+gpu.color_depth(gpu.v4(b.f32(0,0,5)*k,b.f32(0,0,6)*k,b.f32(0,0,7)*k,1.0),b.f32(0,0,3)-h*b.f32(0,0,4))
+}
+fn sprite_quad(cx:F32,cy:F32,r:F32,z:F32)->List[F32]{
+let c=gpu.v4(0.0,0.0,0.0,0.0)
+let x0=cx/24.0-1.0-r/24.0
+let x1=cx/24.0-1.0+r/24.0
+let y0=1.0-cy/24.0-r/24.0
+let y1=1.0-cy/24.0+r/24.0
+scenes.cat([scenes.pc(x0,y0,z,1.0,c.x,c.y,c.z,c.w),scenes.pc(x1,y0,z,1.0,c.x,c.y,c.z,c.w),scenes.pc(x0,y1,z,1.0,c.x,c.y,c.z,c.w),scenes.pc(x0,y1,z,1.0,c.x,c.y,c.z,c.w),scenes.pc(x1,y0,z,1.0,c.x,c.y,c.z,c.w),scenes.pc(x1,y1,z,1.0,c.x,c.y,c.z,c.w)])
+}
+/// A wall that leans away: depth 0.2 at the left edge to 0.9 at the right, interpolated; then three sphere impostors that carry their own depth, so that they
+/// cut into the wall and into each other along curves (depth test `Less`, depth write). A second draw of the same sprites 0.06 nearer, with no colour or depth write
+/// and a stencil state of `Always` with `Replace` (reference 3) when the depth test fails and `IncClamp` when it passes, shows that the depth test comes after the
+/// fragment stage and uses the depth it wrote: the stencil is 1 where the nearer sprite is in front, 3 where something hides it, 0 outside the sprites. Colour,
+/// depth and stencil are read back.
+pub fn sprites(dev:gpu.Device)->scenes.Scene!gpu{
+let t=scenes.rt(dev,48,48,gpu.Format.Rgba8)
+let dt=scenes.rt(dev,48,48,gpu.Format.Depth32F)
+let st=scenes.rt(dev,48,48,gpu.Format.Stencil8)
+let lay=scenes9.storage_layout()
+let wall_pl=scenes.pipeline(dev,scenes.pass_vs,some(scenes.pass_fs),[scenes.pos_color_layout()],1,gpu.Topology.TriangleList,gpu.Cull.Off,gpu.FrontFace.Ccw,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],some(gpu.DepthState.test(gpu.Format.Depth32F,true,gpu.Compare.Less)),[])
+let ball_pl=scenes9.fd_pipeline(dev,scenes9.ball_fs,gpu.ColorTarget.replace(gpu.Format.Rgba8),gpu.DepthState.test(gpu.Format.Depth32F,true,gpu.Compare.Less),[lay])
+let face=gpu.StencilFace{compare:gpu.Compare.Always,fail:gpu.StencilOp.Keep,depth_fail:gpu.StencilOp.Replace,pass:gpu.StencilOp.IncClamp}
+let ss=gpu.StencilState{front:face,back:face,read_mask:255,write_mask:255}
+let mark_pl=scenes9.fd_pipeline(dev,scenes9.ball_fs,gpu.ColorTarget{format:gpu.Format.Rgba8,blend:none,mask:0},gpu.DepthState{format:gpu.Format.Depth32F,write:false,compare:gpu.Compare.Less,stencil:some(ss),bias:0,bias_slope:0.0,bias_clamp:0.0},[lay])
+// Centre, radius, depth of the centre, relief and colour of the sprites.
+let cx=[16.0,30.0,22.0]
+let cy=[18.0,24.0,34.0]
+let rr=[13.0,13.0,10.0]
+let zz=[0.55,0.45,0.6]
+let relief=[0.3,0.3,0.4]
+let cols=[[1.0,0.3,0.2],[0.2,1.0,0.3],[0.3,0.4,1.0]]
+let wall=scenes.cat([scenes.pc(-1.0,-1.0,0.2,1.0,0.3,0.3,0.35,1.0),scenes.pc(1.0,-1.0,0.9,1.0,0.8,0.8,0.7,1.0),scenes.pc(-1.0,1.0,0.2,1.0,0.3,0.3,0.35,1.0),scenes.pc(-1.0,1.0,0.2,1.0,0.3,0.3,0.35,1.0),scenes.pc(1.0,-1.0,0.9,1.0,0.8,0.8,0.7,1.0),scenes.pc(1.0,1.0,0.9,1.0,0.8,0.8,0.7,1.0)])
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"sprites",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.05,0.05,0.1,1.0))],depth:some(gpu.DepthAttach.with_stencil(dt,1.0,st,0))})
+p.set_stencil_reference(3)
+p.set_pipeline(wall_pl)
+p.set_vertex_buffer(0,scenes.vbuf(dev,wall),0)
+p.draw(6,1,0,0)
+for k in 0..3{
+p.set_pipeline(ball_pl)
+p.set_vertex_buffer(0,scenes.vbuf(dev,scenes9.sprite_quad(cx[k],cy[k],rr[k],zz[k])),0)
+p.set_bind_group(0,scenes9.storage_group(dev,[cx[k],cy[k],rr[k],zz[k],relief[k],cols[k][0],cols[k][1],cols[k][2]]))
+p.draw(6,1,0,0)
+}
+for k in 0..3{
+p.set_pipeline(mark_pl)
+p.set_vertex_buffer(0,scenes.vbuf(dev,scenes9.sprite_quad(cx[k],cy[k],rr[k],zz[k]-0.06)),0)
+p.set_bind_group(0,scenes9.storage_group(dev,[cx[k],cy[k],rr[k],zz[k]-0.06,relief[k],cols[k][0],cols[k][1],cols[k][2]]))
+p.draw(6,1,0,0)
+}
+e.end_pass(own p)
+scenes.submit(dev,e)
+scenes.Scene{name:"fd_sprites",outs:[scenes.read(dev,t),scenes.read(dev,dt),scenes.read(dev,st)]}
+}
+/// A depth that leaves the viewport's range: `x / 16 * 1.5 - 0.25` over 16 columns, from below 0 to above 1.
+@shader(fragment)
+fn ramp_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+gpu.color_depth(gpu.v4(0.5,0.5,0.5,1.0),f.frag_coord.x/16.0*1.5-0.25)
+}
+/// The ramp written to a `Depth32F` and to a `Depth16` attachment with the default viewport (clamped to 0 and 1; the second also rounded to 16 bits), and to a
+/// `Depth32F` one with the viewport's depth range 0.25 to 0.75 (clamped to that range). Depth test `Always`.
+pub fn clamped(dev:gpu.Device)->scenes.Scene!gpu{
+let formats=[gpu.Format.Depth32F,gpu.Format.Depth16,gpu.Format.Depth32F]
+var outs:List[Bytes]=[]
+var e=dev.encoder()
+var texs:List[gpu.Texture]=[]
+for(i,f)in formats.enumerate(){
+let t=scenes.rt(dev,16,4,gpu.Format.Rgba8)
+let dt=scenes.rt(dev,16,4,f)
+let pl=scenes9.fd_pipeline(dev,scenes9.ramp_fs,gpu.ColorTarget.replace(gpu.Format.Rgba8),gpu.DepthState.test(f,true,gpu.Compare.Always),[])
+var p=e.begin_pass(gpu.PassDesc{label:"clamped",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.0,0.0,0.0,1.0))],depth:some(gpu.DepthAttach.clear(dt,1.0))})
+if i==2{
+p.set_viewport(0.0,0.0,16.0,4.0,0.25,0.75)
+}
+p.set_pipeline(pl)
+p.set_vertex_buffer(0,scenes9.full_vb(dev),0)
+p.draw(6,1,0,0)
+e.end_pass(own p)
+texs.push(dt)
+}
+scenes.submit(dev,e)
+for t in texs{
+outs.push(scenes.read(dev,t))
+}
+scenes.Scene{name:"fd_clamped",outs:outs}
+}
+// ---- float render targets ----
+/// The squared distance from (8, 8), times 123.456, plus 2^-10: depth-like data in an R32F texture, with values far beyond 1 that only 32 bits hold.
+@shader(fragment)
+fn dist_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let dx=f.frag_coord.x-8.0
+let dy=f.frag_coord.y-8.0
+gpu.color(gpu.v4((dx*dx+dy*dy)*123.456+0.0009765625,0.0,0.0,1.0))
+}
+/// One light into an RGBA32F accumulation buffer, with no blending (32-bit float formats cannot be blended): the previous sum is read with `load` from the
+/// texture the last pass wrote, the light is `intensity / (1 + d^2 / r^2)` (the intensity may be 5000 or -20000), dimmed by the R32F distance read through a
+/// *linear* sampler at a quarter texel from the texel's centre (the device reads the nearest texel, as WebGPU's `unfilterable-float` does), and the alpha counts the lights.
+@shader(fragment)
+fn accum_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let x=f.frag_coord.x.to[Int]()
+let y=f.frag_coord.y.to[Int]()
+let prev=b.load(0,1,x,y)
+let dx=f.frag_coord.x-b.f32(0,0,0)
+let dy=f.frag_coord.y-b.f32(0,0,1)
+let d2=dx*dx+dy*dy
+let occ=b.sample(0,2,3,gpu.v2((x.to[F32]()+0.75)/16.0,(y.to[F32]()+0.75)/16.0)).x
+let e=b.f32(0,0,2)/(1.0+d2/b.f32(0,0,3))
+let k=e/(1.0+occ*0.001)
+gpu.color(gpu.v4(prev.x+k*b.f32(0,0,4),prev.y+k*b.f32(0,0,5),prev.z+k*b.f32(0,0,6),prev.w+1.0))
+}
+@shader
+fn at_least_zero(x:F32)->F32{
+if x>0.0{
+x
+}else{
+0.0
+}
+}
+/// A tone map: the sum read from the RGBA32F texture through a linear sampler (nearest in fact), negative values to 0, then `c / (1 + c)` into 8 bits.
+@shader(fragment)
+fn tone_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let x=f.frag_coord.x.to[Int]()
+let y=f.frag_coord.y.to[Int]()
+let c=b.sample(0,1,3,gpu.v2((x.to[F32]()+0.75)/16.0,(y.to[F32]()+0.75)/16.0))
+let r=at_least_zero(c.x)
+let g=at_least_zero(c.y)
+let bl=at_least_zero(c.z)
+gpu.color(gpu.v4(r/(1.0+r),g/(1.0+g),bl/(1.0+bl),1.0))
+}
+fn hdr_layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:3,kind:gpu.BindKind.Sampler}]
+}
+fn hdr_pipeline(dev:gpu.Device,fs:|gpu.FragIn,gpu.Binds|->gpu.FragOut,f:gpu.Format,layouts:List[List[gpu.LayoutEntry]])->gpu.RenderPipeline!gpu{
+scenes.pipeline(dev,scenes.pass_vs,some(fs),[scenes.pos_color_layout()],1,gpu.Topology.TriangleList,gpu.Cull.Off,gpu.FrontFace.Ccw,[gpu.ColorTarget.replace(f)],none,layouts)
+}
+/// HDR light accumulation in `Rgba32F`: an R32F distance texture, four lights (one of them negative, so that some sums are below 0) added one pass at a time, ping-ponging between two RGBA32F
+/// textures, and a tone map to `Rgba8`. The sums (about 5000), the R32F values and the 8-bit picture are read back: the floats are exact.
+pub fn hdr(dev:gpu.Device)->scenes.Scene!gpu{
+let acc0=scenes.rt(dev,16,16,gpu.Format.Rgba32F)
+let acc1=scenes.rt(dev,16,16,gpu.Format.Rgba32F)
+let dist=scenes.rt(dev,16,16,gpu.Format.R32F)
+let out=scenes.rt(dev,16,16,gpu.Format.Rgba8)
+let lay=scenes9.hdr_layout()
+let samp=scenes.expect(dev.create_sampler(gpu.SamplerDesc{address_u:gpu.Address.Clamp,address_v:gpu.Address.Clamp,mag:gpu.Filter.Linear,min:gpu.Filter.Linear,mip:gpu.Filter.Nearest,lod_min:0.0,lod_max:32.0,compare:none,label:""}))
+let dist_pl=scenes9.hdr_pipeline(dev,scenes9.dist_fs,gpu.Format.R32F,[])
+let accum_pl=scenes9.hdr_pipeline(dev,scenes9.accum_fs,gpu.Format.Rgba32F,[lay])
+let tone_pl=scenes9.hdr_pipeline(dev,scenes9.tone_fs,gpu.Format.Rgba8,[lay])
+let lights=[[4.0,4.0,300.0,9.0,1.0,0.9,0.7],[11.0,5.0,800.5,4.0,0.2,0.4,1.0],[8.0,12.0,5000.0,2.0,1.0,1.0,1.0],[2.0,13.0,-20000.0,6.0,1.0,0.5,0.5]]
+var e=dev.encoder()
+var p0=e.begin_pass(gpu.PassDesc{label:"clear",colors:[gpu.ColorAttach.clear(acc0,gpu.v4(0.0,0.0,0.0,0.0))],depth:none})
+e.end_pass(own p0)
+var p1=e.begin_pass(gpu.PassDesc{label:"dist",colors:[gpu.ColorAttach.clear(dist,gpu.v4(0.0,0.0,0.0,0.0))],depth:none})
+p1.set_pipeline(dist_pl)
+p1.set_vertex_buffer(0,scenes9.full_vb(dev),0)
+p1.draw(6,1,0,0)
+e.end_pass(own p1)
+for k in 0..4{
+let src=if k%2==0{acc0}else{acc1}
+let dst=if k%2==0{acc1}else{acc0}
+let buf=scenes.expect(dev.create_buffer_with(gpu.STORAGE,gpu.f32s(lights[k]),"light"))
+let bg=scenes.expect(dev.create_bind_group(lay,[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(buf)},gpu.BindEntry{binding:1,res:gpu.Resource.Sampled(src)},gpu.BindEntry{binding:2,res:gpu.Resource.Sampled(dist)},gpu.BindEntry{binding:3,res:gpu.Resource.Samp(samp)}]))
+var p=e.begin_pass(gpu.PassDesc{label:"accum",colors:[gpu.ColorAttach.clear(dst,gpu.v4(0.0,0.0,0.0,0.0))],depth:none})
+p.set_pipeline(accum_pl)
+p.set_vertex_buffer(0,scenes9.full_vb(dev),0)
+p.set_bind_group(0,bg)
+p.draw(6,1,0,0)
+e.end_pass(own p)
+}
+let buf=scenes.expect(dev.create_buffer_with(gpu.STORAGE,gpu.f32s([0.0]),"none"))
+let bg=scenes.expect(dev.create_bind_group(lay,[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(buf)},gpu.BindEntry{binding:1,res:gpu.Resource.Sampled(acc0)},gpu.BindEntry{binding:2,res:gpu.Resource.Sampled(dist)},gpu.BindEntry{binding:3,res:gpu.Resource.Samp(samp)}]))
+var p2=e.begin_pass(gpu.PassDesc{label:"tone",colors:[gpu.ColorAttach.clear(out,gpu.v4(0.0,0.0,0.0,1.0))],depth:none})
+p2.set_pipeline(tone_pl)
+p2.set_vertex_buffer(0,scenes9.full_vb(dev),0)
+p2.set_bind_group(0,bg)
+p2.draw(6,1,0,0)
+e.end_pass(own p2)
+scenes.submit(dev,e)
+scenes.Scene{name:"hdr_accum",outs:[scenes.read(dev,acc0),scenes.read(dev,dist),scenes.read(dev,out)]}
+}
+/// All the scenes of this stage.
+pub fn all(dev:gpu.Device)->List[scenes.Scene]!gpu{
+[scenes9.sprites(dev),scenes9.clamped(dev),scenes9.hdr(dev)]
+}

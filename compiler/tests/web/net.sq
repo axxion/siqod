@@ -1,0 +1,193 @@
+// What a page of an app needs of `std.web` besides the DOM of the first sheet (5.5f, CF-06 to CF-09): requests with their own headers and options and what comes back
+// (`fetch_with`), a timeout and an abort; `query_all`, `closest`, `parent`, `children`, `matches`, classes, `data-` attributes and event delegation; a watch on an element's
+// visibility; a WebSocket and an event stream; a form, a chosen file and an upload with its progress. Every result goes to an element of its own (`#echo`, `#ws`, ...), a
+// click on a button starts each part, so that the browser test and the test on the fake page see the same lines.
+use std.web
+
+fn line(id: Str, text: Str) {
+    web.query("#{id}").unwrap().set_text(text)
+}
+
+fn add(app: web.Element, tag: Str, id: Str, text: Str) -> web.Element {
+    let el = web.create(tag)
+    el.set_attr("id", id)
+    el.set_text(text)
+    app.append(el)
+    el
+}
+
+fn host() -> Str {
+    web.location().split("/")[2]
+}
+
+fn main() {
+    let app = web.query("#app").unwrap()
+
+    // CF-06: a request with headers, the answer's status and headers, a timeout and an abort.
+    add(app, "button", "b-echo", "echo").on("click", || {
+        let req = web.request("POST", "echo").header("X-CSRF-Token", "tok123").json("\{\"a\":1}").credentials("include")
+        let _h = web.fetch_with(req, |r| {
+            line("echo", "{r.status} {r.ok} {r.header("X-Seen").unwrap_or("-")} {r.body}")
+        })
+    })
+    add(app, "p", "echo", "")
+    add(app, "button", "b-missing", "missing").on("click", || {
+        let _h = web.fetch_with(web.request("GET", "missing").header("Authorization", "Bearer t").header("authorization", "Bearer u"), |r| {
+            line("missing", "{r.status} {r.ok} {r.header("content-type").is_some()} {r.reason.len()}")
+        })
+    })
+    add(app, "p", "missing", "")
+    add(app, "button", "b-timeout", "timeout").on("click", || {
+        let _h = web.fetch_with(web.request("GET", "slow").timeout(200), |r| {
+            line("timeout", "{r.status} {r.ok} {r.reason} {r.body}")
+        })
+    })
+    add(app, "p", "timeout", "")
+    let held: Shared[List[web.Abort]] = Shared.new([])
+    add(app, "button", "b-slow", "slow").on("click", || {
+        let h = web.fetch_with(web.request("GET", "slow"), |r| {
+            line("slow", "{r.status} {r.reason}")
+        })
+        held.update(|v| {
+            var w = v
+            w.push(h)
+            w
+        })
+    })
+    add(app, "button", "b-abort", "abort").on("click", || {
+        held.get()[0].abort()
+    })
+    add(app, "p", "slow", "")
+
+    // CF-07: a list that a handler on the list serves.
+    let list = add(app, "ul", "timeline", "")
+    add(app, "p", "delegate", "")
+    for n in 1..4 {
+        let li = web.create("li")
+        li.set_attr("class", "item")
+        li.set_attr("id", "item{n}")
+        li.dataset_set("id", "{n}")
+        let like = web.create("span")
+        like.set_attr("class", "like")
+        like.set_text("like")
+        li.append(like)
+        let other = web.create("em")
+        other.set_text("x")
+        li.append(other)
+        list.append(li)
+    }
+    list.on_delegate("click", ".item", |m| {
+        let t = web.event_target().unwrap()
+        line("delegate", "item {m.dataset_get("id").unwrap_or("?")} via {t.get_prop("tagName")} like {t.matches(".like")} in item {t.parent().unwrap().matches(".item")} kids {m.children().len()}")
+    })
+    let all = web.query_all(".item")
+    add(app, "p", "dom", "{all.len()} {list.query_all(".like").len()} {all[0].class_toggle("hot")} {all[0].has_class("hot")} {all[0].class_toggle("hot")} {all[0].attr("class").unwrap_or("")} {list.children().len()} {all[2].parent().unwrap().same(list)} {list.query(".nope").is_none()} {all[1].closest("ul").is_some()} {all[1].closest(".none").is_none()} {list.contains(all[1])}")
+
+    // CF-08: a WebSocket and an event stream, both on the host of the page.
+    let socks: Shared[List[web.Socket]] = Shared.new([])
+    add(app, "p", "ws", "")
+    add(app, "p", "wsclose", "")
+    add(app, "button", "b-ws", "ws").on("click", || {
+        let s = web.websocket("ws://{host()}/ws", || {
+            line("ws", "open")
+            let _sent = socks.get()[0].send("hello")
+        }, |m| {
+            let old = web.query("#ws").unwrap().text()
+            if m.binary {
+                line("ws", "{old}|bin {m.bytes().len()} {m.bytes().byte_at(0)}")
+            } else {
+                line("ws", "{old}|{m.text}")
+            }
+        }, |c| {
+            line("wsclose", "{c.code} {c.clean}")
+        })
+        socks.set([s])
+    })
+    add(app, "button", "b-ws-bin", "bin").on("click", || {
+        let _sent = socks.get()[0].send_bytes(Bytes.of([1, 2, 3]))
+    })
+    add(app, "button", "b-ws-close", "close").on("click", || {
+        socks.get()[0].close()
+    })
+    let sources: Shared[List[web.Source]] = Shared.new([])
+    add(app, "p", "sse", "")
+    add(app, "button", "b-sse", "sse").on("click", || {
+        let s = web.event_source_with("http://{host()}/events", ["like"], false, |ev| {
+            let old = web.query("#sse").unwrap().text()
+            line("sse", "{old}|{ev.kind}:{ev.data}:{ev.last_id}")
+        })
+        sources.set([s])
+    })
+    add(app, "button", "b-sse-close", "close").on("click", || {
+        sources.get()[0].close()
+    })
+
+    // CF-09: a form with a text, a file and a box, its fields as they are when the button is pressed, and what the file holds.
+    let form = add(app, "form", "f", "")
+    let title = web.create("input")
+    title.set_attr("name", "title")
+    title.set_prop("value", "hello")
+    form.append(title)
+    let photo = web.create("input")
+    photo.set_attr("type", "file")
+    photo.set_attr("name", "photo")
+    photo.set_attr("id", "file")
+    form.append(photo)
+    let box = web.create("input")
+    box.set_attr("type", "checkbox")
+    box.set_attr("name", "box")
+    box.set_prop("checked", "true")
+    form.append(box)
+    add(app, "p", "upload", "")
+    add(app, "p", "upabort", "")
+    add(app, "p", "fileread", "")
+    add(app, "button", "b-read", "read").on("click", || {
+        let f = photo.files()[0]
+        f.read_text(|t| {
+            f.read(|b| {
+                line("fileread", "{f.name} {f.size} {f.mime} {t} {b.len()}")
+            })
+        })
+    })
+    add(app, "button", "b-upload", "upload").on("click", || {
+        let data = web.form_data(form)
+        data.append("extra", "1")
+        let full: Shared[Bool] = Shared.new(false)
+        let _h = web.upload("up", data, |sent, total| {
+            if sent == total and total > 0 {
+                full.set(true)
+            }
+        }, |r| {
+            line("upload", "{r.status} {r.ok} {r.body} full {full.get()} fields {data.len()} {data.get("title").unwrap_or("-")} {data.get("photo").unwrap_or("-")}")
+        })
+    })
+    let ups: Shared[List[web.Abort]] = Shared.new([])
+    add(app, "button", "b-upslow", "upslow").on("click", || {
+        let h = web.upload_with(web.request("PUT", "slowup").header("X-Kind", "avatar"), web.form_data(form), |_sent, _total| {
+        }, |r| {
+            line("upabort", "{r.status} {r.reason}")
+        })
+        ups.set([h])
+    })
+    add(app, "button", "b-upabort", "upabort").on("click", || {
+        ups.get()[0].abort()
+    })
+
+    // CF-07: a marker at the end of the page tells it to load more (last, so that nothing grows below it).
+    add(app, "p", "seen", "")
+    let watches: Shared[List[web.Watch]] = Shared.new([])
+    add(app, "button", "b-stop", "stop").on("click", || {
+        watches.get()[0].stop()
+    })
+    let spacer = add(app, "div", "spacer", "")
+    spacer.set_style("height", "3000px")
+    let sentinel = add(app, "div", "sentinel", "end")
+    let loads: Shared[Int] = Shared.new(0)
+    let w = web.observe_intersection(sentinel, |visible| {
+        if visible {
+            loads.update(|v| v + 1)
+        }
+        line("seen", "loads {loads.get()} {visible}")
+    })
+    watches.set([w])
+}

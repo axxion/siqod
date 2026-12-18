@@ -1,0 +1,510 @@
+// Helpers of the writer tests (9.236): a new database made with the pager, a deterministic generator, and the model a table is compared with.
+use std.fs
+use std.sqlite
+
+pub struct Rng{
+pub s:Int
+}
+impl Rng{
+pub fn next(mut self)->Int{
+self.s=self.s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+(self.s>>33)&2147483647
+}
+pub fn below(mut self,n:Int)->Int{
+if n<=1{
+return 0
+}
+self.next()%n
+}
+}
+pub fn put16(mut b:Buf[U8],at:Int,v:Int){
+b[at]=((v>>8)&255).to[U8]()
+b[at+1]=(v&255).to[U8]()
+}
+pub fn put32(mut b:Buf[U8],at:Int,v:Int){
+b[at]=((v>>24)&255).to[U8]()
+b[at+1]=((v>>16)&255).to[U8]()
+b[at+2]=((v>>8)&255).to[U8]()
+b[at+3]=(v&255).to[U8]()
+}
+// Page 1 of a new database: the 100-byte header and an empty table leaf (the schema table).
+pub fn first_page(ps:Int)->Bytes{
+var b:Buf[U8]=Buf.new(ps)
+let m="SQLite format 3".to_bytes()
+for i in 0..15{
+b[i]=m[i].to[U8]()
+}
+put16(mut b,16,if ps==65536{1}else{ps})
+b[18]=1.to[U8]()
+b[19]=1.to[U8]()
+b[21]=64.to[U8]()
+b[22]=32.to[U8]()
+b[23]=32.to[U8]()
+put32(mut b,40,1)
+put32(mut b,44,4)
+put32(mut b,56,1)
+put32(mut b,96,3045000)
+b[100]=13.to[U8]()
+if ps<65536{
+put16(mut b,105,ps)
+}
+b.to_bytes()
+}
+// An empty table leaf.
+pub fn empty_leaf(ps:Int)->Bytes{
+var b:Buf[U8]=Buf.new(ps)
+b[0]=13.to[U8]()
+if ps<65536{
+put16(mut b,5,ps)
+}
+b.to_bytes()
+}
+// An empty index leaf.
+pub fn empty_index_leaf(ps:Int)->Bytes{
+var b:Buf[U8]=Buf.new(ps)
+b[0]=10.to[U8]()
+if ps<65536{
+put16(mut b,5,ps)
+}
+b.to_bytes()
+}
+/// A row of `sqlite_schema` to make: its kind (`table`, `index`, `view`, `trigger`), name, table and CREATE text (empty: NULL, as an automatic index has).
+pub struct SchemaRow{
+pub kind:Str
+pub name:Str
+pub tbl:Str
+pub sql:Str
+}
+pub fn srow(kind:Str,name:Str,tbl:Str,sql:Str)->SchemaRow{
+SchemaRow{kind:kind,name:name,tbl:tbl,sql:sql}
+}
+/// A database of one page size whose `sqlite_schema` holds these rows, each table and index with an empty root page of its own (pages 2, 3, ... in the order of the rows; a view or a
+/// trigger has root 0), the schema rows written by the writer itself.
+pub fn make_schema_db(path:Str,ps:Int,rows:List[SchemaRow])->Res[sqlite.Pager,sqlite.Err]!fs{
+var p=sqlite.pager_open(path,ps)?.with_sector(512)
+p.begin()?
+p.write_page(1,first_page(ps))?
+var next=2
+var roots:List[Int]=[]
+for r in rows{
+if r.kind=="table"{
+p.write_page(next,if r.sql.upper().contains("WITHOUT ROWID"){empty_index_leaf(ps)}else{empty_leaf(ps)})?
+roots.push(next)
+next+=1
+}else if r.kind=="index"{
+p.write_page(next,empty_index_leaf(ps))?
+roots.push(next)
+next+=1
+}else{
+roots.push(0)
+}
+}
+p.commit()?
+p.begin()?
+for i in 0..rows.len(){
+let r=rows[i]
+let sql=if r.sql==""{sqlite.Value.Null}else{sqlite.Value.Text(r.sql)}
+let _a=p.insert_record(1,none,[sqlite.Value.Text(r.kind),sqlite.Value.Text(r.name),sqlite.Value.Text(r.tbl),sqlite.Value.Int(roots[i]),sql])?
+}
+p.commit()?
+ok(p)
+}
+/// A database of one page size with the tables `t(id INTEGER PRIMARY KEY, a, b)` on page 2 and `u(x, y)` on page 3, the schema rows written by the writer itself.
+pub fn make_db(path:Str,ps:Int,sector:Int)->Res[sqlite.Pager,sqlite.Err]!fs{
+var p=sqlite.pager_open(path,ps)?.with_sector(sector)
+p.begin()?
+p.write_page(1,first_page(ps))?
+p.write_page(2,empty_leaf(ps))?
+p.write_page(3,empty_leaf(ps))?
+p.commit()?
+p.begin()?
+let _a=p.insert_record(1,none,[sqlite.Value.Text("table"),sqlite.Value.Text("t"),sqlite.Value.Text("t"),sqlite.Value.Int(2),sqlite.Value.Text("CREATE TABLE t(id INTEGER PRIMARY KEY, a, b)")])?
+let _b=p.insert_record(1,none,[sqlite.Value.Text("table"),sqlite.Value.Text("u"),sqlite.Value.Text("u"),sqlite.Value.Int(3),sqlite.Value.Text("CREATE TABLE u(x, y)")])?
+p.commit()?
+ok(p)
+}
+// A text of `n` bytes that depends on `seed` (ASCII, so the length is the byte length).
+pub fn text_of(seed:Int,n:Int)->Str{
+var parts:List[Str]=[]
+var left=n
+var k=seed
+while left>0{
+let piece="{k%1000003}-"
+if piece.byte_len()>left{
+parts.push("x".repeat(left))
+left=0
+}else{
+parts.push(piece)
+left-=piece.byte_len()
+k=(k*31+7)%1000003
+}
+}
+parts.join("")
+}
+/// The record sizes (the payload of a cell) that matter for a table leaf of usable size `u`: the smallest, a few, X-1, X and X+1 (X = u-35: the most a cell keeps in its page),
+/// M and M+1, the places where K is chosen (K = X and K = X+1: the first overflow page is full or one byte over), three pages and seventy.
+pub fn payload_sizes(u:Int)->List[Int]{
+let x=u-35
+let m=(u-12)*32/255-23
+[4,5,40,x-1,x,x+1,m,m+1,x+u-5,x+u-4,x+u-3,3*u,70*u]
+}
+/// The length of a text that makes the record of `[Null, Text, Null]` exactly `p` bytes (the table `t`).
+pub fn text_len_for(p:Int)->Int{
+var n=if p>8{p-8}else{0}
+while n<=p{
+if sqlite.encode_record([sqlite.Value.Null,sqlite.Value.Text("x".repeat(n)),sqlite.Value.Null],4).len()==p{
+return n
+}
+n+=1
+}
+0
+}
+pub fn row_text(vals:List[sqlite.Value])->Str{
+vals.map(|v|"{v}").join("|")
+}
+/// A page of zeros.
+pub fn zeros(n:Int)->Bytes{
+let b:Buf[U8]=Buf.new(n)
+b.to_bytes()
+}
+
+/// One random insert for a table t(id INTEGER PRIMARY KEY, a, b): the rowid (none: the next one), the text a (small, or the size of a payload edge, or a few pages), a value b.
+/// `big` allows the payloads of seventy pages, `fat` makes the small ones a few hundred bytes (so that a few inserts fill a page).
+pub struct Op{
+pub rowid:Opt[Int]
+pub a:sqlite.Value
+pub b:sqlite.Value
+}
+pub fn gen_op(mut r:Rng,ps:Int,span:Int,big:Bool,fat:Bool)->Op{
+let rowid=if r.below(100)<55{none}else{some(r.below(span)+1)}
+let k=r.below(100)
+var n=r.below(60)
+if k>=70 and k<95{
+let sizes=payload_sizes(ps)
+let sz=sizes[r.below(sizes.len()-1)]
+n=text_len_for(sz)
+}else if k>=95{
+n=r.below(3*ps)
+}
+if fat and k<70{
+n=200+r.below(1200)
+}
+if big and r.below(200)==0{
+n=text_len_for(70*ps)
+}
+let a=sqlite.Value.Text(text_of(r.next(),n))
+let t=r.below(6)
+let b=if t==0{sqlite.Value.Null}else if t==1{sqlite.Value.Real(r.below(100000).to[Float]()/8.0)}else if t==2{sqlite.Value.Blob(Bytes.of([r.below(256),r.below(256),r.below(256)]))}else{sqlite.Value.Int(r.below(2000000000)-1000000000)}
+Op{rowid:rowid,a:a,b:b}
+}
+/// A new database like `make_db` with `nfree` free pages after the three: trunks of 60 leaves each, the leaves full of 0xA5 (a page that is used without being written whole shows).
+pub fn make_db_free(path:Str,ps:Int,sector:Int,nfree:Int)->Res[sqlite.Pager,sqlite.Err]!fs{
+var p=make_db(path,ps,sector)?
+if nfree==0{
+return ok(p)
+}
+p.begin()?
+var h=p.read_page(1)?.to_buf()
+put32(mut h,32,4)
+put32(mut h,36,nfree)
+p.write_page(1,h.to_bytes())?
+var at=4
+var left=nfree
+while left>0{
+let trunk=at
+var leaves=left-1
+if leaves>60{
+leaves=60
+}
+left-=1+leaves
+let next=if left>0{trunk+1+leaves}else{0}
+var t:Buf[U8]=Buf.new(ps)
+put32(mut t,0,next)
+put32(mut t,4,leaves)
+for k in 0..leaves{
+put32(mut t,8+4*k,trunk+1+k)
+}
+p.write_page(trunk,t.to_bytes())?
+for k in 0..leaves{
+var junk:Buf[U8]=Buf.new(ps)
+junk.fill(165.to[U8]())
+p.write_page(trunk+1+k,junk.to_bytes())?
+}
+at=trunk+1+leaves
+}
+p.commit()?
+ok(p)
+}
+/// The number of pages the free list of this file names (the trunks and their leaves), or -1 when the list loops or leaves the file.
+pub fn free_listed(file:Bytes,ps:Int)->Int{
+let pages=file.len()/ps
+var t=be32(file,32)
+var n=0
+var guard=0
+while t!=0{
+if t>pages or guard>pages{
+return -1
+}
+let off=(t-1)*ps
+n+=1+be32(file,off+4)
+t=be32(file,off)
+guard+=1
+}
+n
+}
+pub fn be32(b:Bytes,at:Int)->Int{
+b[at]*16777216+b[at+1]*65536+b[at+2]*256+b[at+3]
+}
+pub fn be16(b:Bytes,at:Int)->Int{
+b[at]*256+b[at+1]
+}
+// A varint at `at`: (value, next position).
+pub fn var_at(b:Bytes,at:Int)->(Int,Int){
+var v=0
+var i=0
+while i<8{
+let x=b[at+i]
+v=(v<<7)|(x&127)
+if x<128{
+return(v,at+i+1)
+}
+i+=1
+}
+((v<<8)|b[at+8],at+9)
+}
+/// The state of `audit`: what each page is used for, the first problem, the depth of the leaves of the tree being walked.
+pub struct Audit{
+pub seen:Map[Int,Str]
+pub problem:Str
+pub depth:Int
+// The entries of the tree being walked (the cells of an index, the rows of a table).
+pub n:Int
+}
+fn mark(mut a:Audit,pno:Int,pages:Int,what:Str){
+if a.problem!=""{
+return
+}
+if pno<1 or pno>pages{
+a.problem="{what} names page {pno}, which is not in the file of {pages} pages"
+return
+}
+match a.seen.get(pno){
+some(w)=>{
+a.problem="page {pno} is used twice ({w} and {what})"
+}
+none=>{
+a.seen.insert(pno,what)
+}
+}
+}
+// A page of an index tree (kind 2 or 10), its cells, overflow chains and children; every leaf at one depth, no interior page without a cell below the root.
+fn iwalk(mut a:Audit,file:Bytes,ps:Int,usable:Int,pno:Int,pages:Int,depth:Int,what:Str){
+let base=(pno-1)*ps
+let kind=file[base]
+let n=be16(file,base+3)
+let interior=kind==2
+let hs=if interior{12}else{8}
+if n==0 and depth>0{
+a.problem="page {pno} (in {what}) is an index page with no cell below the root"
+return
+}
+if not interior{
+if a.depth<0{
+a.depth=depth
+}else if a.depth!=depth{
+a.problem="{what}: the leaf {pno} is at depth {depth} and another at {a.depth}"
+return
+}
+}
+let x=(usable-12)*64/255-23
+let m=(usable-12)*32/255-23
+for i in 0..n{
+let c=be16(file,base+hs+2*i)
+if c<hs+2*n or c>=usable-3{
+a.problem="page {pno}: cell {i} at {c}"
+return
+}
+let off=base+c+if interior{4}else{0}
+let(size,p1)=var_at(file,off)
+a.n+=1
+if size>x{
+let k=m+(size-m)%(usable-4)
+let local=if k<=x{k}else{m}
+let per=usable-4
+let npg=(size-local+per-1)/per
+var q=be32(file,p1+local)
+for _j in 0..npg{
+mark(mut a,q,pages,"overflow of an entry of page {pno}")
+if a.problem!=""{
+return
+}
+q=be32(file,(q-1)*ps)
+}
+if q!=0{
+a.problem="the overflow chain of an entry of page {pno} does not end"
+return
+}
+}
+if interior{
+walk(mut a,file,ps,usable,be32(file,base+c),pages,0,0,depth+1,what)
+if a.problem!=""{
+return
+}
+}
+}
+if interior{
+walk(mut a,file,ps,usable,be32(file,base+8),pages,0,0,depth+1,what)
+}
+}
+fn walk(mut a:Audit,file:Bytes,ps:Int,usable:Int,pno:Int,pages:Int,lo:Int,hi:Int,depth:Int,what:Str){
+if a.problem!=""{
+return
+}
+mark(mut a,pno,pages,what)
+if a.problem!=""{
+return
+}
+if depth>20{
+a.problem="{what} is deeper than 20"
+return
+}
+let base=(pno-1)*ps
+let h=if pno==1{100}else{0}
+let kind=file[base+h]
+let n=be16(file,base+h+3)
+if kind==13{
+if a.depth<0{
+a.depth=depth
+}else if a.depth!=depth{
+a.problem="{what}: the leaf {pno} is at depth {depth} and another at {a.depth}"
+return
+}
+var prev=lo
+var first=true
+for i in 0..n{
+let c=be16(file,base+h+8+2*i)
+if c<h+8+2*n or c>=usable{
+a.problem="page {pno}: cell {i} at {c}"
+return
+}
+let(size,p1)=var_at(file,base+c)
+let(rid,p2)=var_at(file,p1)
+if(not first and rid<=prev)or rid>hi or(first and rid<lo){
+a.problem="page {pno}: rowid {rid} is not in ({lo}, {hi}] after {prev}"
+return
+}
+first=false
+prev=rid
+a.n+=1
+if size>usable-35{
+let x=usable-35
+let m=(usable-12)*32/255-23
+let k=m+(size-m)%(usable-4)
+let local=if k<=x{k}else{m}
+let per=usable-4
+let npg=(size-local+per-1)/per
+var q=be32(file,p2+local)
+for _j in 0..npg{
+mark(mut a,q,pages,"overflow of row {rid}")
+if a.problem!=""{
+return
+}
+q=be32(file,(q-1)*ps)
+}
+if q!=0{
+a.problem="the overflow chain of row {rid} does not end"
+return
+}
+}
+}
+return
+}
+if kind==10 or kind==2{
+iwalk(mut a,file,ps,usable,pno,pages,depth,what)
+return
+}
+if kind!=5{
+a.problem="page {pno} (in {what}) is neither a leaf nor an interior table page: kind {kind}"
+return
+}
+if n==0 and depth>0{
+a.problem="page {pno} (in {what}) is an interior page with no cell below the root"
+return
+}
+var l=lo
+for i in 0..n{
+let c=be16(file,base+h+12+2*i)
+if c<h+12+2*n or c>=usable-4{
+a.problem="page {pno}: cell {i} at {c}"
+return
+}
+let child=be32(file,base+c)
+let(key,_q)=var_at(file,base+c+4)
+if key<l or key>hi{
+a.problem="page {pno}: key {key} is not in [{l}, {hi}]"
+return
+}
+walk(mut a,file,ps,usable,child,pages,l,key,depth+1,what)
+if a.problem!=""{
+return
+}
+l=key
+}
+walk(mut a,file,ps,usable,be32(file,base+h+8),pages,l,hi,depth+1,what)
+}
+/// A check of the whole file, the part of `integrity_check` that finds a leak or a page used twice: every page of the file except the lock-byte page `lock` (a page number, 0 for none)
+/// is in exactly one place (a tree of the table roots `roots` or the free list, the overflow pages of each cell included), every tree has its leaves at one depth, the rowids of a leaf
+/// grow and stay between the keys above, the free list is as long as the header says. "" when it all holds, else the first thing that does not.
+pub fn audit(file:Bytes,ps:Int,lock:Int,roots:List[Int])->Str{
+audit_counts(file,ps,lock,roots).0
+}
+/// `audit`, and the number of entries of each tree of `roots` (the rows of a table, the cells of an index).
+pub fn audit_counts(file:Bytes,ps:Int,lock:Int,roots:List[Int])->(Str,List[Int]){
+let pages=file.len()/ps
+let usable=ps-file[20]
+var a=Audit{seen:Map.new(),problem:"",depth:-1,n:0}
+let mn=-9223372036854775807-1
+var counts:List[Int]=[]
+for r in roots{
+a.depth=-1
+a.n=0
+walk(mut a,file,ps,usable,r,pages,mn,9223372036854775807,0,"the tree at page {r}")
+counts.push(a.n)
+if a.problem!=""{
+return(a.problem,counts)
+}
+}
+var t=be32(file,32)
+var listed=0
+while t!=0{
+mark(mut a,t,pages,"the free list")
+if a.problem!=""{
+return(a.problem,counts)
+}
+let off=(t-1)*ps
+let leaves=be32(file,off+4)
+if leaves>(usable-8)/4{
+return("a trunk lists {leaves} pages",counts)
+}
+listed+=1+leaves
+for k in 0..leaves{
+mark(mut a,be32(file,off+8+4*k),pages,"the free list")
+if a.problem!=""{
+return(a.problem,counts)
+}
+}
+t=be32(file,off)
+}
+if listed!=be32(file,36){
+return("the header says {be32(file,36)} free pages, the list has {listed}",counts)
+}
+for q in 1..pages+1{
+if q!=lock and not a.seen.contains(q){
+return("page {q} is in no tree and not on the free list (leaked)",counts)
+}
+}
+if lock>0 and lock<=pages and a.seen.contains(lock){
+return("the lock-byte page {lock} is used",counts)
+}
+("",counts)
+}

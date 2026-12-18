@@ -1,0 +1,125 @@
+// Hostile input to the halves of a split connection, under net.fake: a raw client does the handshake by hand and then sends random
+// frames (valid ones among them) and random bytes, and goes away at a random moment, while the server's writer half sends and pings
+// at the same time. No trap, no hang: every connection ends and the server returns.
+use std.ws
+use std.net
+use std.task
+fn lcg(x:Int)->Int{
+(x*1103515245+12345)%2147483648
+}
+fn server_side(c:ws.Conn)!net!async{
+let mine=c
+match mine.split(){
+ok((r,w))=>{
+task.scope(|s|{
+s.spawn(||{
+var x=w
+var n=0
+while n<20{
+if x.send_text("tick {n}").is_err(){
+break
+}
+if x.ping(Bytes.of([n])).is_err(){
+break
+}
+n+=1
+task.sleep(1)
+}
+x.abort()
+})
+var y=r.with_max_size(200)
+loop{
+match y.recv(){
+ok(ws.Msg.Close(_a,_b))=>break
+ok(_)=>{}
+err(_)=>break
+}
+}
+})
+}
+err(_)=>{}
+}
+}
+fn masked(op:Int,payload:Bytes,fin:Bool)->Bytes{
+ws.encode_frame(fin,op,payload,some(Bytes.of([1,2,3,4])))
+}
+fn client(port:Int,seed:Int)!net!async{
+match net.connect("127.0.0.1",port){
+ok(c)=>{
+let io=c.with_timeout(500)
+let _w=io.write_bytes("GET /f HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n".to_bytes())
+// the answer head
+var head=Bytes.of([])
+while head.len()<4096 and head.find("\r\n\r\n".to_bytes(),0).is_none(){
+match io.read_bytes(){
+ok(b)=>{
+if b.is_empty(){
+break
+}
+head=head.plus(b)
+}
+err(_)=>break
+}
+}
+var s=seed
+for _k in 0..6{
+s=lcg(s)
+let pick=s%8
+var piece=Bytes.of([])
+if pick==0{
+piece=masked(1,"hello".to_bytes(),true)
+}else if pick==1{
+piece=masked(9,Bytes.of([1,2]),true)
+}else if pick==2{
+piece=masked(2,Bytes.of([7]*((s>>8)%300)),(s>>4)%2==0)
+}else if pick==3{
+piece=masked(0,Bytes.of([9]),false)
+}else if pick==4{
+piece=masked(8,Bytes.of([3,232]),true)
+}else{
+var junk:List[Int]=[]
+var t=s
+for _j in 0..(s>>10)%24{
+t=lcg(t)
+junk.push((t>>8)%256)
+}
+piece=Bytes.of(junk)
+}
+if io.write_bytes(piece).is_err(){
+break
+}
+task.sleep(1)
+}
+let _r=io.read_bytes()
+c.close()
+}
+err(_)=>{}
+}
+}
+fn main()!net!async!stdio{
+with net=net.fake([]){
+let srv=ws.listen("127.0.0.1",0).unwrap()
+let port=srv.port()
+let seen=Atomic.new(0)
+task.scope(|s|{
+let sv=s.spawn(||srv.serve_with(|c|{
+let _n=seen.add(1)
+server_side(c)
+},|_e|{
+let _n=seen.add(1000)
+}))
+var hs:List[task.Handle[()]]=[]
+for i in 0..60{
+hs.push(s.spawn(||client(port,i*7919+3)))
+}
+for h in hs{
+h.join()
+}
+task.sleep(50)
+let left=srv.shutdown(3000)
+let _e=sv.join()
+print("left {left}")
+})
+print("every client ended, the server returned: upgraded {seen.load()%1000} refused {seen.load()/1000}")
+}
+}

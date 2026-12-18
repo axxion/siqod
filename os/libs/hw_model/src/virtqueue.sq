@@ -1,0 +1,399 @@
+// VirtIO 1.0 split virtqueue ring (Descriptor Table, Avail Ring, Used Ring) over a raw byte array.
+// Follows VirtIO 1.2 Specification Section 2.7 (Split Virtqueues).
+pub const DESC_SIZE:Int=16
+pub const DESC_F_NEXT:U16=1
+pub const DESC_F_WRITE:U16=2
+@derive(Eq,Show)
+pub struct VirtDesc{
+pub addr:U64
+pub len:U32
+pub flags:U16
+pub next:U16
+}
+@derive(Eq,Show)
+pub struct UsedElem{
+pub id:U32
+pub len:U32
+}
+pub struct SplitVirtqueue{
+pub qsize:Int
+pub avail_off:Int
+pub used_off:Int
+pub mem:List[U8]
+pub free_list:List[Int]
+pub in_flight:List[Bool]
+pub in_flight_head:List[Bool]
+pub broken:Bool
+pub last_used_idx:Int
+}
+fn put16(mut bs:List[U8],off:Int,v:U16){
+bs[off]=(v&0xFF).to[U8]()
+bs[off+1]=((v>>8)&0xFF).to[U8]()
+}
+fn put32(mut bs:List[U8],off:Int,v:U32){
+bs[off]=(v&0xFF).to[U8]()
+bs[off+1]=((v>>8)&0xFF).to[U8]()
+bs[off+2]=((v>>16)&0xFF).to[U8]()
+bs[off+3]=((v>>24)&0xFF).to[U8]()
+}
+fn put64(mut bs:List[U8],off:Int,v:U64){
+var i=0
+while i<8{
+bs[off+i]=((v>>(i*8).to[U64]())&0xFF).to[U8]()
+i+=1
+}
+}
+fn get16(bs:List[U8],off:Int)->U16{
+bs[off].to[U16]()|(bs[off+1].to[U16]()<<8)
+}
+fn get32(bs:List[U8],off:Int)->U32{
+bs[off].to[U32]()|(bs[off+1].to[U32]()<<8)|(bs[off+2].to[U32]()<<16)|(bs[off+3].to[U32]()<<24)
+}
+fn get64(bs:List[U8],off:Int)->U64{
+var acc:U64=0
+var i=0
+while i<8{
+acc=acc|(bs[off+i].to[U64]()<<(i*8).to[U64]())
+i+=1
+}
+acc
+}
+fn is_pow2(n:Int)->Bool{
+n>0 and(n&(n-1))==0
+}
+/// Allocate a byte-backed split virtqueue with power-of-two `qsize` (2..=256).
+pub fn new_virtqueue(qsize:Int)->Res[SplitVirtqueue,Str]{
+if not is_pow2(qsize)or qsize<2 or qsize>256{
+return err("virtqueue size must be a power of two in 2..=256")
+}
+let desc_bytes=qsize*DESC_SIZE
+let avail_off=desc_bytes
+let avail_bytes=6+2*qsize
+// Align Used Ring to 4-byte boundary (per VirtIO 1.2)
+let used_off=(avail_off+avail_bytes+3)&~3
+let used_bytes=6+8*qsize
+let total=used_off+used_bytes
+var mem:List[U8]=[]
+var i=0
+while i<total{
+mem.push(0)
+i+=1
+}
+var fl:List[Int]=[]
+var inf:List[Bool]=[]
+var inf_head:List[Bool]=[]
+var k=qsize-1
+while k>=0{
+fl.push(k)
+inf.push(false)
+inf_head.push(false)
+k-=1
+}
+ok(SplitVirtqueue{qsize:qsize,avail_off:avail_off,used_off:used_off,mem:mem,free_list:fl,in_flight:inf,in_flight_head:inf_head,broken:false,last_used_idx:0})
+}
+pub fn read_desc(vq:SplitVirtqueue,idx:Int)->Res[VirtDesc,Str]{
+if idx<0 or idx>=vq.qsize{
+return err("descriptor index out of range")
+}
+let off=idx*DESC_SIZE
+ok(VirtDesc{addr:get64(vq.mem,off),len:get32(vq.mem,off+8),flags:get16(vq.mem,off+12),next:get16(vq.mem,off+14)})
+}
+fn write_desc(mut vq:SplitVirtqueue,idx:Int,d:VirtDesc){
+let off=idx*DESC_SIZE
+put64(mut vq.mem,off,d.addr)
+put32(mut vq.mem,off+8,d.len)
+put16(mut vq.mem,off+12,d.flags)
+put16(mut vq.mem,off+14,d.next)
+}
+pub fn avail_idx(vq:SplitVirtqueue)->U16{
+get16(vq.mem,vq.avail_off+2)
+}
+pub fn used_idx(vq:SplitVirtqueue)->U16{
+get16(vq.mem,vq.used_off+2)
+}
+/// Submit a scatter-gather chain of `(phys_addr, byte_len, device_writable)` buffers to the Avail Ring.
+/// Returns the head descriptor index.
+pub fn submit_chain(mut vq:SplitVirtqueue,bufs:List[(U64,U32,Bool)])->Res[Int,Str]{
+if vq.broken{
+return err("virtqueue is marked broken")
+}
+if bufs.is_empty(){
+return err("buffer chain cannot be empty")
+}
+if bufs.len()>vq.free_list.len(){
+return err("not enough free descriptors in virtqueue")
+}
+var idxs:List[Int]=[]
+var i=0
+while i<bufs.len(){
+let idx=vq.free_list.pop().unwrap()
+vq.in_flight[idx]=true
+idxs.push(idx)
+i+=1
+}
+i=0
+while i<bufs.len(){
+let has_next=i+1<bufs.len()
+var flags:U16=if bufs[i].2{DESC_F_WRITE}else{0}
+let next_idx:U16=if has_next{
+flags=flags|DESC_F_NEXT
+idxs[i+1].to[U16]()
+}else{
+0
+}
+write_desc(mut vq,idxs[i],VirtDesc{addr:bufs[i].0,len:bufs[i].1,flags:flags,next:next_idx})
+i+=1
+}
+let head=idxs[0]
+vq.in_flight_head[head]=true
+let aidx=avail_idx(vq).to[Int]()
+let slot=aidx%vq.qsize
+put16(mut vq.mem,vq.avail_off+4+slot*2,head.to[U16]())
+put16(mut vq.mem,vq.avail_off+2,((aidx+1)&0xFFFF).to[U16]())
+ok(head)
+}
+/// Mock device side: consume the next available chain and publish a UsedRing completion.
+pub fn device_complete_one(mut vq:SplitVirtqueue,bytes_written:U32)->Res[Int,Str]{
+let uidx=used_idx(vq).to[Int]()
+let aidx=avail_idx(vq).to[Int]()
+if uidx==aidx{
+return err("no pending available descriptors for device")
+}
+let avail_slot=uidx%vq.qsize
+let head=get16(vq.mem,vq.avail_off+4+avail_slot*2).to[Int]()
+let used_slot=uidx%vq.qsize
+let u_off=vq.used_off+4+used_slot*8
+put32(mut vq.mem,u_off,head.to[U32]())
+put32(mut vq.mem,u_off+4,bytes_written)
+put16(mut vq.mem,vq.used_off+2,((uidx+1)&0xFFFF).to[U16]())
+ok(head)
+}
+/// Driver side: pop one completed entry from UsedRing and return all descriptors in its chain to `free_list`.
+/// F-011 hardened: validates `head < qsize`, rejects cycles, rejects descriptors not owned/in-flight,
+/// and never panics on malformed device-written UsedRing data (marks `vq.broken = true` on error).
+pub fn pop_used(mut vq:SplitVirtqueue)->Res[Opt[UsedElem],Str]{
+if vq.broken{
+return err("virtqueue is marked broken")
+}
+let uidx=used_idx(vq).to[Int]()
+if vq.last_used_idx==uidx{
+return ok(none)
+}
+let slot=vq.last_used_idx%vq.qsize
+let u_off=vq.used_off+4+slot*8
+let head=get32(vq.mem,u_off)
+let len=get32(vq.mem,u_off+4)
+if head>=vq.qsize.to[U32](){
+vq.broken=true
+return err("used-ring head descriptor index out of range")
+}
+if not vq.in_flight_head[head.to[Int]()]{
+vq.broken=true
+return err("used-ring head is not an in-flight chain head")
+}
+var visited:List[Bool]=[]
+var vi=0
+while vi<vq.qsize{
+visited.push(false)
+vi+=1
+}
+var reclaimed:List[Int]=[]
+var cur=head.to[Int]()
+var steps=0
+while true{
+if cur<0 or cur>=vq.qsize{
+vq.broken=true
+return err("descriptor chain next index out of range")
+}
+if visited[cur]{
+vq.broken=true
+return err("cyclic descriptor chain detected in used ring")
+}
+if not vq.in_flight[cur]{
+vq.broken=true
+return err("used ring references descriptor not in flight")
+}
+visited[cur]=true
+reclaimed.push(cur)
+let d=match read_desc(vq,cur){
+ok(desc)=>desc
+err(e)=>{
+vq.broken=true
+return err(e)
+}
+}
+if(d.flags&DESC_F_NEXT)==0{
+break
+}
+steps+=1
+if steps>=vq.qsize{
+vq.broken=true
+return err("descriptor chain exceeds queue size")
+}
+cur=d.next.to[Int]()
+}
+vq.last_used_idx=(vq.last_used_idx+1)&0xFFFF
+vq.in_flight_head[head.to[Int]()]=false
+for idx in reclaimed{
+vq.in_flight[idx]=false
+vq.free_list.push(idx)
+}
+ok(some(UsedElem{id:head,len:len}))
+}
+test"virtqueue scatter-gather submit, device completion, and descriptor reclamation"{
+var vq=new_virtqueue(8).unwrap()
+assert vq.free_list.len()==8
+// Submit a 3-descriptor chain (header RO, data RW, status RW)
+let head=submit_chain(mut vq,[(0x1000,16,false),(0x2000,512,true),(0x3000,1,true)]).unwrap()
+assert vq.free_list.len()==5
+assert avail_idx(vq)==1
+let d0=read_desc(vq,head).unwrap()
+assert d0.addr==0x1000 and d0.len==16 and(d0.flags&DESC_F_NEXT)!=0 and(d0.flags&DESC_F_WRITE)==0
+let d1=read_desc(vq,d0.next.to[Int]()).unwrap()
+assert d1.addr==0x2000 and d1.len==512 and(d1.flags&DESC_F_WRITE)!=0
+// Device completes the request
+assert device_complete_one(mut vq,513).unwrap()==head
+assert used_idx(vq)==1
+// Driver reclaims all 3 descriptors
+let done=pop_used(mut vq).unwrap().unwrap()
+assert done==UsedElem{id:head.to[U32](),len:513}
+assert vq.free_list.len()==8
+assert pop_used(mut vq).unwrap().is_none()
+// Negative checks
+assert new_virtqueue(3).is_err()
+assert submit_chain(mut vq,[]).is_err()
+assert device_complete_one(mut vq,0).is_err()
+}
+test"F-011: virtqueue pop_used rejects cyclic chains, out-of-range heads, and non-in-flight descriptors"{
+// 1. Cyclic descriptor chain MUST return Err, mark broken, and NOT duplicate free_list
+var vq1=new_virtqueue(8).unwrap()
+let h1=submit_chain(mut vq1,[(0x1000,16,false),(0x2000,16,true)]).unwrap()
+assert vq1.free_list.len()==6
+// Corrupt descriptor h1 to point back to itself with DESC_F_NEXT
+write_desc(mut vq1,h1,VirtDesc{addr:0x1000,len:16,flags:DESC_F_NEXT,next:h1.to[U16]()})
+let _=device_complete_one(mut vq1,16).unwrap()
+assert pop_used(mut vq1).is_err()
+assert vq1.broken
+assert vq1.free_list.len()==6
+// 2. Out-of-range used-ring head (99 on qsize=8) MUST return Err, NOT trap/panic
+var vq2=new_virtqueue(8).unwrap()
+let _h2=submit_chain(mut vq2,[(0x1000,16,false)]).unwrap()
+let u_off=vq2.used_off+4
+put32(mut vq2.mem,u_off,99)
+put32(mut vq2.mem,u_off+4,16)
+put16(mut vq2.mem,vq2.used_off+2,1)
+assert pop_used(mut vq2).is_err()
+assert vq2.broken
+assert vq2.free_list.len()==7
+// 3. Used-ring referencing an unsubmitted (free) descriptor MUST return Err
+var vq3=new_virtqueue(8).unwrap()
+let u_off3=vq3.used_off+4
+put32(mut vq3.mem,u_off3,0)
+put32(mut vq3.mem,u_off3+4,8)
+put16(mut vq3.mem,vq3.used_off+2,1)
+assert pop_used(mut vq3).is_err()
+assert vq3.broken
+assert vq3.free_list.len()==8
+// 4. Used-ring referencing an interior (non-head) descriptor of an in-flight chain MUST return Err
+var vq4=new_virtqueue(8).unwrap()
+let h4=submit_chain(mut vq4,[(0x1000,16,false),(0x2000,16,true)]).unwrap()
+let d4=read_desc(vq4,h4).unwrap()
+let interior=d4.next.to[U32]()
+let u_off4=vq4.used_off+4
+put32(mut vq4.mem,u_off4,interior)
+put32(mut vq4.mem,u_off4+4,16)
+put16(mut vq4.mem,vq4.used_off+2,1)
+assert pop_used(mut vq4).is_err()
+assert vq4.broken
+assert vq4.free_list.len()==6
+}
+prop"virtqueue survives ring wrap-around without leaking descriptors"(rounds_raw:Int){
+let rounds=(rounds_raw&0x1F)+1
+var vq=new_virtqueue(4).unwrap()
+var i=0
+while i<rounds{
+let h=submit_chain(mut vq,[(0x10000+i.to[U64]()*64,32,false),(0x20000+i.to[U64]()*64,16,true)]).unwrap()
+assert device_complete_one(mut vq,16).unwrap()==h
+let u=pop_used(mut vq).unwrap().unwrap()
+assert u.id==h.to[U32]()and u.len==16
+assert vq.free_list.len()==4
+i+=1
+}
+}
+test"fault injection: 10000 seeded virtqueue used-ring and descriptor corruptions never panic pop_used"{
+var s:U64=0x51C0D05F80000003
+var vq=new_virtqueue(4).unwrap()
+var i=0
+while i<10000{
+s=s^(s<<13)
+s=s^(s>>7)
+s=s^(s<<17)
+if vq.broken or vq.free_list.len()<2{
+vq=new_virtqueue(4).unwrap()
+}
+let _h=submit_chain(mut vq,[(0x1000,16,false),(0x2000,16,true)]).unwrap()
+let u_slot=vq.last_used_idx%vq.qsize
+let u_off=vq.used_off+4+u_slot*8
+put32(mut vq.mem,u_off,(s&0xF).to[U32]())
+put32(mut vq.mem,u_off+4,((s>>8)&0xFFFF).to[U32]())
+put16(mut vq.mem,vq.used_off+2,((vq.last_used_idx+1)&0xFFFF).to[U16]())
+let d_idx=((s>>24)&3).to[Int]()
+put16(mut vq.mem,d_idx*DESC_SIZE+12,((s>>28)&3).to[U16]())
+put16(mut vq.mem,d_idx*DESC_SIZE+14,((s>>32)&7).to[U16]())
+let _res=pop_used(mut vq)
+assert vq.free_list.len()<=4
+i+=1
+}
+}
+@derive(Eq,Show)
+pub struct VirtqLayout{
+pub qsize:Int
+pub desc_off:Int
+pub avail_off:Int
+pub used_off:Int
+pub total_bytes:Int
+}
+/// T8 (R4-F-013): Pure legacy VirtIO split-virtqueue ring layout validator.
+/// Rejects non-power-of-two sizes, sizes outside `2..=256`, or any layout exceeding `region_bytes`.
+pub fn virtq_layout(qsize:Int,region_bytes:Int)->Res[VirtqLayout,Str]{
+if qsize<2 or qsize>256 or(qsize&(qsize-1))!=0{
+return err("virtqueue qsize must be power of two in 2..=256")
+}
+if region_bytes<4096{
+return err("virtqueue DMA region too small")
+}
+let desc_bytes=qsize*DESC_SIZE
+let avail_off=desc_bytes
+let avail_bytes=6+2*qsize
+let used_off=(avail_off+avail_bytes+4095)&~4095
+let used_bytes=6+8*qsize
+let total=used_off+used_bytes
+if total>region_bytes{
+return err("virtqueue layout exceeds allocated DMA region")
+}
+ok(VirtqLayout{qsize:qsize,desc_off:0,avail_off:avail_off,used_off:used_off,total_bytes:total})
+}
+test"T8 R4-F-013: virtq_layout rejects bad qsize (0, 3, 512, 1024, 65535) and oversized rings"{
+assert virtq_layout(0,12288).is_err()
+assert virtq_layout(3,12288).is_err()
+assert virtq_layout(512,12288).is_err()
+assert virtq_layout(1024,12288).is_err()
+assert virtq_layout(65535,12288).is_err()
+// qsize=256 fits in 12288 bytes (desc+avail = 4614 -> used_off = 8192, total = 8192+2054 = 10246 <= 12288)
+let ok256=virtq_layout(256,12288).unwrap()
+assert ok256.used_off==8192 and ok256.total_bytes<=12288
+// qsize=256 does NOT fit in 8192 bytes
+assert virtq_layout(256,8192).is_err()
+}
+prop"T8 R4-F-013: virtq_layout never exceeds region_bytes"(q_raw:U16,reg_raw:U16){
+let q=q_raw.to[Int]()
+let reg=reg_raw.to[Int]()
+match virtq_layout(q,reg){
+ok(l)=>{
+assert l.qsize>=2 and l.qsize<=256 and(l.qsize&(l.qsize-1))==0
+assert l.total_bytes<=reg
+assert l.used_off>=l.avail_off+6+2*l.qsize
+}
+err(_)=>{}
+}
+}

@@ -1,0 +1,168 @@
+// Bit operators and float bits in a shader (C39): `& | ^ ~ << >>` of `Int`, `I32` and `U32`, `wrap_add`, `wrap_sub`, `wrap_mul`, `x.bits()` and `F32.from_bits(n)` (the names
+// of the CPU: `siq topic bits`, `siq topic math`), and the unsigned forms of `< <= > >= / %` and of `to[F32]`. One invocation takes a pair of 32-bit words from a storage buffer and
+// writes the 41 values of `ops` for it; `ops` is an ordinary function, so the CPU runs the very same source as the stage (and as `gpu.soft`). The words are the unsigned 32-bit images:
+// `bitops_gold.sq` has them from an independent model in Python (`tools/golden_bits.py`), and `tests/vulkan/src/compare.sq` compares the words a device writes.
+// The data avoids what the CPU traps on (a division by zero, a shift count outside 0 to 31, an overflow of `Int` or of a sized type) and NaN.
+use std.fs
+use std.vulkan
+use pkg.bitops_gold
+struct CIn {
+    @builtin(global_invocation_id) gid: (Int, Int, Int)
+}
+
+@shader
+fn b2i(c: Bool) -> Int {
+    if c { 1 } else { 0 }
+}
+
+/// The 41 values for a pair of words (`a`, `b`: signed 32-bit values as `Int`).
+@shader
+fn ops(a: Int, b: Int) -> List[Int] {
+    let n = b & 31
+    let ua = (a & 4294967295).to[U32]()
+    let ub = (b & 4294967295).to[U32]()
+    let ia = a.to[I32]()
+    let ib = b.to[I32]()
+    let f = (a >> 8).to[F32]() * 0.37
+    let m = (ua & 1065353215) | 8388608
+    let g = F32.from_bits(m.to[Int]())
+    [
+        a & b,
+        a | b,
+        a ^ b,
+        ~a,
+        a >> n,
+        (a & 65535) << (n & 15),
+        ((a * 73856093) ^ (b * 19349663)) & 1023,
+        (ua & ub).to[Int](),
+        (ua | ub).to[Int](),
+        (ua ^ ub).to[Int](),
+        (~ua).to[Int](),
+        (ua << n).to[Int](),
+        (ua >> n).to[Int](),
+        ua.wrap_mul(ub).to[Int](),
+        ua.wrap_add(ub).to[Int](),
+        ua.wrap_sub(ub).to[Int](),
+        b2i(ua < ub),
+        b2i(ua >= ub),
+        (ua / (ub | 1)).to[Int](),
+        (ua % (ub | 1)).to[Int](),
+        ((ua.wrap_mul(2654435761) ^ ub.wrap_mul(2246822519)) >> 16).to[Int](),
+        ((ua >> 8).to[F32]() * 0.5).bits(),
+        (ia >> n).to[Int](),
+        (ia << n).to[Int](),
+        (~ia).to[Int](),
+        ia.wrap_mul(ib).to[Int](),
+        b2i(ia < ib),
+        ia.wrap_add(ib).to[Int](),
+        ia.wrap_sub(ib).to[Int](),
+        f.bits(),
+        g.bits(),
+        (g * 2.0).bits(),
+        (f.bits().to[U32]() >> 31).to[Int](),
+        (ua >> 31).to[Int](),
+        (ua << 31).to[Int](),
+        (ua >> 1).to[Int](),
+        (ia >> 31).to[Int](),
+        (ua | 2147483648).to[Int](),
+        b2i(ua > 2147483647),
+        (ua ^ 4294967295).to[Int](),
+        f.abs().to[U32]().to[Int]()
+    ]
+}
+
+@shader(compute, 32, 1, 1)
+fn bitops(i: CIn, @group(0) @binding(0) xs: gpu.Storage[Int], @group(0) @binding(1) mut out: gpu.Storage[Int]) {
+    let g = i.gid.0
+    if g < 32 {
+        let r = ops(xs.items[2 * g], xs.items[2 * g + 1])
+        for k in 0..41 {
+            out.items[g * 41 + k] = r[k]
+        }
+    }
+}
+
+pub fn layout() -> List[gpu.LayoutEntry] {
+    [gpu.LayoutEntry { binding: 0, kind: gpu.BindKind.Storage }, gpu.LayoutEntry { binding: 1, kind: gpu.BindKind.Storage }]
+}
+/// The 32 pairs of words as the input buffer (the 32-bit images of the signed values).
+pub fn input() -> Bytes {
+    var w: List[Int] = []
+    for x in bitops_gold.rows() {
+        w.push(gpu.i32_bits(x))
+    }
+    gpu.u32s(w)
+}
+/// The output buffer before the dispatch: 32 x 41 words of 0x11111111, so a word the stage does not write is seen.
+pub fn start() -> Bytes {
+    var w: List[Int] = []
+    for _ in 0..1312 {
+        w.push(286331153)
+    }
+    gpu.u32s(w)
+}
+/// The 5,248 bytes the stage writes for the 32 pairs, on `gpu.soft`.
+pub fn run_soft() -> Bytes !gpu {
+    let dev = gpu.soft().unwrap()
+    let q = dev.queue()
+    let xb = dev.create_buffer_with(gpu.STORAGE | gpu.COPY_DST, input(), "xs").unwrap()
+    let ob = dev.create_buffer_with(gpu.STORAGE | gpu.COPY_SRC | gpu.COPY_DST, start(), "out").unwrap()
+    let lay = layout()
+    let bg = dev.create_bind_group(lay, [gpu.BindEntry { binding: 0, res: gpu.Resource.Storage(xb) }, gpu.BindEntry { binding: 1, res: gpu.Resource.Storage(ob) }]).unwrap()
+    let pl = dev.create_typed_compute_pipeline(gpu.TypedComputeDesc { label: "bitops", shader: bitops_soft, workgroup: (32, 1, 1), layouts: [lay] }).unwrap()
+    var e = dev.encoder()
+    var c = e.begin_compute_pass()
+    c.set_pipeline(pl)
+    c.set_bind_group(0, bg)
+    c.dispatch(1, 1, 1)
+    e.end_compute_pass(own c)
+    q.submit([e.finish().unwrap()]).unwrap()
+    q.read_buffer(ob, 0, 5248).unwrap()
+}
+/// The word `i` of a buffer (unsigned, little endian).
+pub fn word(b: Bytes, i: Int) -> Int {
+    b.byte_at(i * 4) | (b.byte_at(i * 4 + 1) << 8) | (b.byte_at(i * 4 + 2) << 16) | (b.byte_at(i * 4 + 3) << 24)
+}
+/// What the CPU gives: `ops` of the 32 pairs, each value as its unsigned 32-bit image, 1,312 words.
+pub fn cpu_words() -> List[Int] {
+    let rs = bitops_gold.rows()
+    var out: List[Int] = []
+    for r in 0..32 {
+        let v = ops(rs[2 * r], rs[2 * r + 1])
+        for k in 0..41 {
+            out.push(v[k] & 4294967295)
+        }
+    }
+    out
+}
+/// The first place where the words of a buffer differ from a list, as text ("" when they do not): the pair, the operation, the two values.
+pub fn first_diff(b: Bytes, want: List[Int]) -> Str {
+    if b.len() != want.len() * 4 {
+        return "length {b.len()} not {want.len() * 4}"
+    }
+    for i in 0..want.len() {
+        if word(b, i) != want[i] {
+            return "pair {i / 41} operation {i % 41}: got {word(b, i)}, want {want[i]}"
+        }
+    }
+    ""
+}
+/// The 5,248 bytes the module `bitops` writes for the 32 pairs on the Vulkan device `d`, with the module written by `siq shader` in `dir`.
+pub fn run_vulkan(d: vulkan.Device, dir: Str) -> Res[Bytes, gpu.Err] !gpu !fs {
+    let spv = fs.read_bytes("{dir}/vulkan_tests.bitops.bitops.spv").unwrap()
+    let xb = d.upload(input(), gpu.STORAGE)?
+    let ob = d.upload(start(), gpu.STORAGE | gpu.COPY_SRC)?
+    let lay = layout()
+    let bg = d.create_bind_group(lay, [vulkan.Bound.Buf(xb), vulkan.Bound.Buf(ob)])?
+    let pl = d.create_compute_pipeline(spv, [lay])?
+    var out: Res[Bytes, gpu.Err] = err(gpu.Err { code: "VK099", msg: "not run" })
+    match d.compute([vulkan.Dispatch { pipeline: pl, groups: [bg], x: 1, y: 1, z: 1 }]) {
+        ok(_) => out = d.read_buffer(ob)
+        err(e) => out = err(e)
+    }
+    d.destroy_compute_pipeline(pl)
+    d.destroy_bind_group(bg)
+    d.destroy_buffer(ob)
+    d.destroy_buffer(xb)
+    out
+}

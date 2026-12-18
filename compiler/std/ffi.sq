@@ -1,0 +1,226 @@
+// `std.ffi`: libraries and symbols found at run time (`open`, `Lib.symbol`), and byte images of C unions (`Image`). Native only: the
+// interpreter cannot call C (it stops at the call) and `wasm` refuses `Ptr` (`E0218`).
+// A symbol is called through a `@fnptr` function (`siq topic ffi`): `symbol` gives the address, a missing library or symbol is a
+// value the program handles, not a failed start as a library named by `@link` is.
+//
+//     match ffi.open("vulkan-1") {
+//         ok(lib) => match lib.symbol("vkGetInstanceProcAddr") { some(p) => ..., none => ... }
+//         err(e) => print(e)
+//     }
+//
+// `open` takes what the system's loader takes: `"user32"` or `"user32.dll"` on Windows (the system folder, then the path), a path or
+// a name like `"libvulkan.so.1"` on Linux, `"libvulkan.1.dylib"` or a path on macOS. The library stays loaded until `close`.
+@link("kernel32")
+extern "c" {
+@symbol("LoadLibraryA")
+fn ffi_w32_load(name:Ptr[U8])->Ptr[U8]
+@symbol("GetProcAddress")
+fn ffi_w32_symbol(lib:Ptr[U8],name:Ptr[U8])->Ptr[U8]
+@symbol("FreeLibrary")
+fn ffi_w32_free(lib:Ptr[U8])->I32
+}
+@link("libdl.so.2")
+extern "c" {
+@symbol("dlopen")
+fn ffi_dlopen(name:Ptr[U8],flags:I32)->Ptr[U8]
+@symbol("dlsym")
+fn ffi_dlsym(lib:Ptr[U8],name:Ptr[U8])->Ptr[U8]
+@symbol("dlclose")
+fn ffi_dlclose(lib:Ptr[U8])->I32
+@symbol("dlerror")
+fn ffi_dlerror()->Ptr[U8]
+}
+/// A library loaded at run time.
+pub struct Lib{
+pub name:Str
+handle:Ptr[U8]
+}
+/// Loads the library `name`: `err` with the reason when it cannot be found or loaded.
+pub fn open(name:Str)->Res[ffi.Lib,Str]!ffi!unsafe{
+unsafe{
+let c=name.to_c()
+var h:Ptr[U8]=Ptr.null()
+if Int.os_windows(){
+h=ffi_w32_load(c)
+}else{
+h=ffi_dlopen(c,2)
+}
+c.free()
+if h.is_null(){
+var why="cannot load `{name}`"
+if Int.os_windows(){
+}else{
+let e=ffi_dlerror()
+if not e.is_null(){
+why="{why}: {Str.from_c(e)}"
+}
+}
+return err(why)
+}
+ok(ffi.Lib{name:name,handle:h})
+}
+}
+impl ffi.Lib{
+/// The address of the symbol `name` of the library, or `none` when it has none; call it through a `@fnptr` function.
+pub fn symbol(self,name:Str)->Opt[Ptr[U8]]!ffi!unsafe{
+unsafe{
+let c=name.to_c()
+var p:Ptr[U8]=Ptr.null()
+if Int.os_windows(){
+p=ffi_w32_symbol(self.handle,c)
+}else{
+p=ffi_dlsym(self.handle,c)
+}
+c.free()
+if p.is_null(){
+none
+}else{
+some(p)
+}
+}
+}
+/// Unloads the library: the addresses `symbol` gave must not be called afterwards.
+pub fn close(self)!ffi!unsafe{
+unsafe{
+if Int.os_windows(){
+let _r=ffi_w32_free(self.handle)
+}else{
+let _r=ffi_dlclose(self.handle)
+}
+}
+}
+}
+/// A block of `size` bytes, zeroed, with typed reads and writes at byte offsets (little-endian, the machine's order): the
+/// way to write a C union, which Siqod has no type for. `VkClearValue` is 16 bytes: `img.set_f32(0, r)` to `set_f32(12, a)` is its
+/// `color`, `img.set_f32(0, depth)` and `img.set_u32(4, stencil)` its `depthStencil`. An access outside the image traps. `ptr`
+/// is its address for C (`Ptr[U8]`; `Ptr.from_addr(img.ptr().addr())` is the same address as any other `Ptr[T]`), valid until `free`.
+/// A union inside a `@layout(c)` struct is a field of the C array type of its widest member (`raw: Array[U32, 4]`), written with
+/// `F32.bits()`, `F32.from_bits(n)`, `Float.bits()` and `Float.from_bits(n)`.
+pub struct Image{
+p:Ptr[U8]
+pub size:Int
+}
+impl ffi.Image{
+/// A zeroed image of `size` bytes (at least 1).
+pub fn new(size:Int)->ffi.Image!unsafe
+requires size>=1
+{
+unsafe{
+ffi.Image{p:Ptr.alloc(size),size:size}
+}
+}
+/// Releases the memory.
+pub fn free(self)!unsafe{
+unsafe{
+self.p.free()
+}
+}
+/// The address of the first byte.
+pub fn ptr(self)->Ptr[U8]{
+self.p
+}
+fn at(self,at:Int,n:Int)->Ptr[U8]!unsafe{
+if at<0 or at+n>self.size{
+panic("ffi.Image: {n} bytes at {at} are outside an image of {self.size}")
+}
+unsafe{
+self.p.offset(at)
+}
+}
+/// The byte at `at`.
+pub fn u8(self,at:Int)->U8!unsafe{
+unsafe{
+self.at(at,1).read()
+}
+}
+/// Sets the byte at `at`.
+pub fn set_u8(self,at:Int,x:U8)!unsafe{
+unsafe{
+self.at(at,1).write(x)
+}
+}
+/// The 32-bit unsigned number at `at`.
+pub fn u32(self,at:Int)->U32!unsafe{
+unsafe{
+let q:Ptr[U32]=Ptr.from_addr(self.at(at,4).addr())
+q.read()
+}
+}
+/// Sets the 32-bit unsigned number at `at`.
+pub fn set_u32(self,at:Int,x:U32)!unsafe{
+unsafe{
+let q:Ptr[U32]=Ptr.from_addr(self.at(at,4).addr())
+q.write(x)
+}
+}
+/// The 32-bit signed number at `at`.
+pub fn i32(self,at:Int)->I32!unsafe{
+unsafe{
+let q:Ptr[I32]=Ptr.from_addr(self.at(at,4).addr())
+q.read()
+}
+}
+/// Sets the 32-bit signed number at `at`.
+pub fn set_i32(self,at:Int,x:I32)!unsafe{
+unsafe{
+let q:Ptr[I32]=Ptr.from_addr(self.at(at,4).addr())
+q.write(x)
+}
+}
+/// The 64-bit signed number at `at`.
+pub fn i64(self,at:Int)->Int!unsafe{
+unsafe{
+let q:Ptr[Int]=Ptr.from_addr(self.at(at,8).addr())
+q.read()
+}
+}
+/// Sets the 64-bit signed number at `at`.
+pub fn set_i64(self,at:Int,x:Int)!unsafe{
+unsafe{
+let q:Ptr[Int]=Ptr.from_addr(self.at(at,8).addr())
+q.write(x)
+}
+}
+/// The 64-bit unsigned number at `at`.
+pub fn u64(self,at:Int)->U64!unsafe{
+unsafe{
+let q:Ptr[U64]=Ptr.from_addr(self.at(at,8).addr())
+q.read()
+}
+}
+/// Sets the 64-bit unsigned number at `at`.
+pub fn set_u64(self,at:Int,x:U64)!unsafe{
+unsafe{
+let q:Ptr[U64]=Ptr.from_addr(self.at(at,8).addr())
+q.write(x)
+}
+}
+/// The single at `at`.
+pub fn f32(self,at:Int)->F32!unsafe{
+unsafe{
+let q:Ptr[F32]=Ptr.from_addr(self.at(at,4).addr())
+q.read()
+}
+}
+/// Sets the single at `at`.
+pub fn set_f32(self,at:Int,x:F32)!unsafe{
+unsafe{
+let q:Ptr[F32]=Ptr.from_addr(self.at(at,4).addr())
+q.write(x)
+}
+}
+/// The double at `at`.
+pub fn f64(self,at:Int)->Float!unsafe{
+unsafe{
+let q:Ptr[Float]=Ptr.from_addr(self.at(at,8).addr())
+q.read()
+}
+}
+/// Sets the double at `at`.
+pub fn set_f64(self,at:Int,x:Float)!unsafe{
+unsafe{
+let q:Ptr[Float]=Ptr.from_addr(self.at(at,8).addr())
+q.write(x)
+}
+}
+}

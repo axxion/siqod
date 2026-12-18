@@ -1,0 +1,111 @@
+// `log2`, `exp2` and `powf` of an `F32` in a shader (the names of the CPU, `siq topic math`): GLSL.std.450 Log2, Exp2 and Pow. One invocation takes `x`, `t` and `y` from a storage
+// buffer and writes `x.log2()`, `t.exp2()` and `x.powf(y)`; `row` is an ordinary function, so the CPU runs the very same source as the stage (and as `gpu.soft`). A device's precision is its own
+// (Vulkan: log2 3 ULP outside 0.5..2 and 2^-21 absolute inside, exp2 3+2|t| ULP, pow as exp2(y*log2(x))): the tests compare it with the CPU within the tolerance of `close`, never bit for bit.
+// The data is inside the domain a shader promises: x > 0 (0.05 to 19.6), t any (-16 to 15.5), y any (-4 to 6).
+struct CIn {
+    @builtin(global_invocation_id) gid: (Int, Int, Int)
+}
+
+/// The three values for one input triple.
+@shader
+pub fn row(x: F32, t: F32, y: F32) -> List[F32] {
+    [x.log2(), t.exp2(), x.powf(y)]
+}
+
+@shader(compute, 64, 1, 1)
+fn mathfn(i: CIn, @group(0) @binding(0) xs: gpu.Storage[F32], @group(0) @binding(1) mut out: gpu.Storage[F32]) {
+    let g = i.gid.0
+    if g < 64 {
+        let r = row(xs.items[3 * g], xs.items[3 * g + 1], xs.items[3 * g + 2])
+        for k in 0..3 {
+            out.items[3 * g + k] = r[k]
+        }
+    }
+}
+
+pub fn layout() -> List[gpu.LayoutEntry] {
+    [gpu.LayoutEntry { binding: 0, kind: gpu.BindKind.Storage }, gpu.LayoutEntry { binding: 1, kind: gpu.BindKind.Storage }]
+}
+/// The 64 triples as the input buffer.
+pub fn input() -> Bytes {
+    var w: List[F32] = []
+    for g in 0..64 {
+        w.push((0.05 + 0.31 * g.to[Float]()).to[F32]())
+        w.push((-16.0 + 0.5 * g.to[Float]()).to[F32]())
+        w.push((-4.0 + 10.0 / 63.0 * g.to[Float]()).to[F32]())
+    }
+    gpu.f32s(w)
+}
+/// The output buffer before the dispatch: 192 NaNs, so a word the stage does not write is seen.
+pub fn start() -> Bytes {
+    var w: List[F32] = []
+    for _ in 0..192 {
+        w.push(F32.from_bits(2143289344))
+    }
+    gpu.f32s(w)
+}
+/// What the CPU gives: `row` of the 64 triples, 192 values.
+pub fn cpu_values() -> List[F32] {
+    let xs = gpu.read_f32s(input())
+    var out: List[F32] = []
+    for g in 0..64 {
+        for v in row(xs[3 * g], xs[3 * g + 1], xs[3 * g + 2]) {
+            out.push(v)
+        }
+    }
+    out
+}
+/// The tolerance: log2 2e-6 absolute plus 1e-5 relative, exp2 1e-5 relative, powf 1e-4 relative (the error of y*log2(x) is multiplied by y); `k` is 0, 1 or 2.
+pub fn close(k: Int, got: F32, want: F32) -> Bool {
+    let d = (got - want).abs().to[Float]()
+    let w = want.abs().to[Float]()
+    if k == 0 {
+        d <= 0.000002 + 0.00001 * w
+    } else if k == 1 {
+        d <= 0.00001 * w
+    } else {
+        d <= 0.0001 * w
+    }
+}
+/// The largest relative error (absolute where the value is below 1) of the values of kind `k` against the CPU's.
+pub fn worst(k: Int, got: List[F32], want: List[F32]) -> Float {
+    var m = 0.0
+    for g in 0..64 {
+        let w = want[3 * g + k].abs().to[Float]()
+        let e = (got[3 * g + k] - want[3 * g + k]).abs().to[Float]() / (if w < 1.0 { 1.0 } else { w })
+        if e > m {
+            m = e
+        }
+    }
+    m
+}
+/// The first place where the values differ from the CPU's by more than the tolerance, as text ("" when they do not).
+pub fn first_diff(got: List[F32], want: List[F32]) -> Str {
+    if got.len() != want.len() {
+        return "length {got.len()} not {want.len()}"
+    }
+    for i in 0..want.len() {
+        if not close(i % 3, got[i], want[i]) {
+            return "triple {i / 3} kind {i % 3}: got {got[i]}, want {want[i]}"
+        }
+    }
+    ""
+}
+/// The 768 bytes the stage writes for the 64 triples, on `gpu.soft`.
+pub fn run_soft() -> Bytes !gpu {
+    let dev = gpu.soft().unwrap()
+    let q = dev.queue()
+    let xb = dev.create_buffer_with(gpu.STORAGE | gpu.COPY_DST, input(), "xs").unwrap()
+    let ob = dev.create_buffer_with(gpu.STORAGE | gpu.COPY_SRC | gpu.COPY_DST, start(), "out").unwrap()
+    let lay = layout()
+    let bg = dev.create_bind_group(lay, [gpu.BindEntry { binding: 0, res: gpu.Resource.Storage(xb) }, gpu.BindEntry { binding: 1, res: gpu.Resource.Storage(ob) }]).unwrap()
+    let pl = dev.create_typed_compute_pipeline(gpu.TypedComputeDesc { label: "mathfn", shader: mathfn_soft, workgroup: (64, 1, 1), layouts: [lay] }).unwrap()
+    var e = dev.encoder()
+    var c = e.begin_compute_pass()
+    c.set_pipeline(pl)
+    c.set_bind_group(0, bg)
+    c.dispatch(1, 1, 1)
+    e.end_compute_pass(own c)
+    q.submit([e.finish().unwrap()]).unwrap()
+    q.read_buffer(ob, 0, 768).unwrap()
+}

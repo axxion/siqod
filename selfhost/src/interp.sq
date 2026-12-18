@@ -1,0 +1,4451 @@
+// The SIR interpreter, as `bootstrap/rust/src/interp.rs` runs it for `comptime`: values are copied on
+// write, integer arithmetic is checked against the width of its static type, and library
+// operations are the pure ones (effects trap). Integers are held in 64 bits: a value of a
+// `U64` type above the largest `Int` is `RBig`, its two's complement pattern (see `wide`).
+use std.math
+use pkg.hostcrypto
+use pkg.hostregex
+use pkg.sir
+use pkg.tyctx
+use pkg.types
+use pkg.wide
+pub enum Rv{
+RInt(Int)
+RBig(Int)
+RFloat(Float)
+RBool(Bool)
+RChar(Int)
+RStr(Str)
+RUnit
+// Tuples and structs.
+RAgg(List[Rv])
+RVariant(Int,List[Rv])
+RClosure(Int,List[Rv])
+RList(List[Rv])
+RRange(Int,Int)
+}
+pub const MAX_DEPTH=12000
+pub fn mk_unsigned(p:Int)->Rv{
+if p>=0{
+Rv.RInt(p)
+}else{
+Rv.RBig(p)
+}
+}
+fn unit_pair(x:Rv,recv:Rv)->Rv{
+Rv.RAgg([x,recv])
+}
+fn opt_none()->Rv{
+Rv.RVariant(1,[])
+}
+fn opt_some(x:Rv)->Rv{
+Rv.RVariant(0,[x])
+}
+fn is_int(v:Rv)->Bool{
+match v{
+RInt(_)=>true
+RBig(_)=>true
+_=>false
+}
+}
+fn int_pattern(v:Rv)->Int{
+match v{
+RInt(x)=>x
+RBig(p)=>p
+_=>0
+}
+}
+pub fn num_text(v:Rv)->Str{
+match v{
+RInt(x)=>"{x}"
+RBig(p)=>wide.unsigned_text(p)
+_=>"?"
+}
+}
+fn mag_of_rv(v:Rv)->wide.Mag{
+match v{
+RInt(x)=>wide.mag_of_int(x)
+RBig(p)=>wide.mag_of_pattern(p)
+_=>wide.mag_of_int(0)
+}
+}
+fn mag_rv(m:wide.Mag)->Rv{
+if m.neg{
+if m.lo==wide.MIN_INT{
+Rv.RInt(wide.MIN_INT)
+}else{
+Rv.RInt(-m.lo)
+}
+}else{
+mk_unsigned(m.lo)
+}
+}
+fn int_ty_of(t:types.Ty)->Opt[types.IntTy]{
+match t{
+TInt(i)=>some(i)
+_=>none
+}
+}
+fn is_signed(it:types.IntTy)->Bool{
+match it{
+I8=>true
+I16=>true
+I32=>true
+I64=>true
+_=>false
+}
+}
+// Rust prints values with `{:?}`; error messages of ill-typed programs use it.
+fn dbg_list(xs:List[Rv])->Str{
+"[{xs.map(|x| dbg(x)).join(", ")}]"
+}
+fn dbg(v:Rv)->Str{
+match v{
+RInt(x)=>"Int({x})"
+RBig(p)=>"Int({wide.unsigned_text(p)})"
+RFloat(x)=>"Float({x})"
+RBool(b)=>"Bool({b})"
+RChar(c)=>"Char({sir.debug_char(c)})"
+RStr(s)=>"Str({sir.debug_str(s)})"
+RUnit=>"Unit"
+RAgg(xs)=>"Agg({dbg_list(xs)})"
+RVariant(t,xs)=>"Variant({t}, {dbg_list(xs)})"
+RClosure(f,xs)=>"Closure(FuncId({f}), {dbg_list(xs)})"
+RList(xs)=>"List({dbg_list(xs)})"
+RRange(a,b)=>"Range({a}, {b})"
+}
+}
+fn op_dbg(op:sir.SBin)->Str{
+match op{
+Add=>"Add"
+Sub=>"Sub"
+Mul=>"Mul"
+Div=>"Div"
+Rem=>"Rem"
+And=>"And"
+Or=>"Or"
+Xor=>"Xor"
+Shl=>"Shl"
+Shr=>"Shr"
+Eq=>"Eq"
+Ne=>"Ne"
+Lt=>"Lt"
+Le=>"Le"
+Gt=>"Gt"
+Ge=>"Ge"
+}
+}
+// ------------------------------------------------------------------ integers
+// The words are the same on every target (`docs/tasks.md` 6.3b2): native code has no room to say what the result
+// was without a longer fast path, so no target does; the type says which operation was too wide.
+fn overflow(_text:Str,it:types.IntTy)->Res[Rv,Str]{
+err("integer overflow: does not fit in {types.int_name(it)}")
+}
+/// A result computed exactly in an `Int`, checked against the range of `it`.
+fn fit_small(x:Int,it:types.IntTy)->Res[Rv,Str]{
+let bits=types.int_bits(it)
+if is_signed(it){
+if bits==64{
+return ok(Rv.RInt(x))
+}
+let lim=1<<(bits-1)
+if x<-lim or x>=lim{
+return overflow("{x}",it)
+}
+ok(Rv.RInt(x))
+}else{
+if x<0{
+return overflow("{x}",it)
+}
+if bits<64 and x>=(1<<bits){
+return overflow("{x}",it)
+}
+ok(Rv.RInt(x))
+}
+}
+fn fit_mag(m:wide.Mag,it:types.IntTy)->Res[Rv,Str]{
+if wide.mag_fits(m,it){
+ok(mag_rv(m))
+}else{
+overflow(wide.mag_text(m),it)
+}
+}
+fn half(x:Int)->Bool{
+x>-4611686018427387904 and x<4611686018427387904
+}
+fn small(x:Int)->Bool{
+x>-2147483648 and x<2147483648
+}
+fn int_add(a:Rv,b:Rv,it:types.IntTy)->Res[Rv,Str]{
+match a{
+RInt(x)=>{
+match b{
+RInt(y)=>{
+if half(x)and half(y){
+return fit_small(x+y,it)
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+fit_mag(wide.mag_add(mag_of_rv(a),mag_of_rv(b)),it)
+}
+fn int_sub(a:Rv,b:Rv,it:types.IntTy)->Res[Rv,Str]{
+match a{
+RInt(x)=>{
+match b{
+RInt(y)=>{
+if half(x)and half(y){
+return fit_small(x-y,it)
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+fit_mag(wide.mag_sub(mag_of_rv(a),mag_of_rv(b)),it)
+}
+fn int_mul(a:Rv,b:Rv,it:types.IntTy)->Res[Rv,Str]{
+match a{
+RInt(x)=>{
+match b{
+RInt(y)=>{
+if small(x)and small(y){
+return fit_small(x*y,it)
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+fit_mag(wide.mag_mul(mag_of_rv(a),mag_of_rv(b)),it)
+}
+fn int_divrem(a:Rv,b:Rv,it:types.IntTy,div:Bool)->Res[Rv,Str]{
+match a{
+RInt(x)=>{
+match b{
+RInt(y)=>{
+if y==0{
+return err("division by zero")
+}
+if y==-1{
+if div{
+return fit_mag(wide.mag_neg(wide.mag_of_int(x)),it)
+}
+return ok(Rv.RInt(0))
+}
+return fit_small(if div{x/y}else{x%y},it)
+}
+_=>{}
+}
+}
+_=>{}
+}
+let y=int_pattern(b)
+if y==0{
+return err("division by zero")
+}
+let qr=wide.udivrem(int_pattern(a),y)
+ok(mk_unsigned(if div{qr.0}else{qr.1}))
+}
+fn int_result(p:Int,it:types.IntTy)->Rv{
+if it==types.IntTy.U64{
+mk_unsigned(p)
+}else{
+Rv.RInt(p)
+}
+}
+// The 64-bit pattern `p` modulo 2^bits of `it`, as a value of `it`.
+fn wrap_to(p:Int,it:types.IntTy)->Rv{
+let bits=types.int_bits(it)
+var r=p
+if bits<64{
+r=r&((1<<bits)-1)
+}
+if is_signed(it){
+if bits<64 and((r>>(bits-1))&1)==1{
+return Rv.RInt(r-(1<<bits))
+}
+return Rv.RInt(r)
+}
+int_result(r,it)
+}
+fn shift_amount(b:Rv,bits:Int)->Res[Int,Str]{
+match b{
+RInt(y)=>{
+if y>=0 and y<bits{
+return ok(y)
+}
+}
+_=>{}
+}
+err("shift by {num_text(b)} is out of range for a {bits}-bit integer")
+}
+fn int_shl(a:Rv,b:Rv,it:types.IntTy)->Res[Rv,Str]{
+let bits=types.int_bits(it)
+let y=shift_amount(b,bits)?
+var r=int_pattern(a)<<y
+if bits<64{
+r=r&((1<<bits)-1)
+}
+if is_signed(it){
+if bits<64 and((r>>(bits-1))&1)==1{
+return ok(Rv.RInt(r-(1<<bits)))
+}
+return ok(Rv.RInt(r))
+}
+ok(int_result(r,it))
+}
+fn int_shr(a:Rv,b:Rv,it:types.IntTy)->Res[Rv,Str]{
+let bits=types.int_bits(it)
+let y=shift_amount(b,bits)?
+match a{
+RBig(p)=>{
+if y==0{
+return ok(a)
+}
+return ok(Rv.RInt((p>>y)&((1<<(64-y)).wrap_sub(1))))
+}
+_=>{}
+}
+ok(Rv.RInt(int_pattern(a)>>y))
+}
+fn num_cmp(a:Rv,b:Rv)->Int{
+match a{
+RInt(x)=>{
+match b{
+RInt(y)=>{
+if x<y{
+-1
+}else if x>y{
+1
+}else{
+0
+}
+}
+RBig(_)=>-1
+_=>0
+}
+}
+RBig(p)=>{
+match b{
+RInt(_)=>1
+RBig(q)=>wide.ucmp(p,q)
+_=>0
+}
+}
+_=>0
+}
+}
+fn int_op(op:sir.SBin,a:Rv,b:Rv,it:types.IntTy)->Res[Rv,Str]{
+match op{
+Add=>int_add(a,b,it)
+Sub=>int_sub(a,b,it)
+Mul=>int_mul(a,b,it)
+Div=>int_divrem(a,b,it,true)
+Rem=>int_divrem(a,b,it,false)
+And=>ok(int_result(int_pattern(a)&int_pattern(b),it))
+Or=>ok(int_result(int_pattern(a)|int_pattern(b),it))
+Xor=>ok(int_result(int_pattern(a)^int_pattern(b),it))
+Shl=>int_shl(a,b,it)
+Shr=>int_shr(a,b,it)
+Eq=>ok(Rv.RBool(num_cmp(a,b)==0))
+Ne=>ok(Rv.RBool(num_cmp(a,b)!=0))
+Lt=>ok(Rv.RBool(num_cmp(a,b)<0))
+Le=>ok(Rv.RBool(num_cmp(a,b)<=0))
+Gt=>ok(Rv.RBool(num_cmp(a,b)>0))
+Ge=>ok(Rv.RBool(num_cmp(a,b)>=0))
+}
+}
+fn float_op(op:sir.SBin,x:Float,y:Float)->Res[Rv,Str]{
+match op{
+Add=>ok(Rv.RFloat(x+y))
+Sub=>ok(Rv.RFloat(x-y))
+Mul=>ok(Rv.RFloat(x*y))
+Div=>ok(Rv.RFloat(x/y))
+Rem=>ok(Rv.RFloat(x%y))
+Eq=>ok(Rv.RBool(x==y))
+Ne=>ok(Rv.RBool(x!=y))
+Lt=>ok(Rv.RBool(x<y))
+Le=>ok(Rv.RBool(x<=y))
+Gt=>ok(Rv.RBool(x>y))
+Ge=>ok(Rv.RBool(x>=y))
+_=>err("bit operation on floats")
+}
+}
+pub fn bin_op(op:sir.SBin,a:Rv,b:Rv,it:Opt[types.IntTy])->Res[Rv,Str]{
+if is_int(a)and is_int(b){
+return int_op(op,a,b,it.unwrap_or(types.IntTy.I64))
+}
+match a{
+RFloat(x)=>{
+match b{
+RFloat(y)=>return float_op(op,x,y)
+_=>{}
+}
+}
+_=>{}
+}
+match op{
+Eq=>ok(Rv.RBool(cmp_vals(a,b)==0))
+Ne=>ok(Rv.RBool(cmp_vals(a,b)!=0))
+Lt=>ok(Rv.RBool(cmp_vals(a,b)<0))
+Le=>ok(Rv.RBool(cmp_vals(a,b)<=0))
+Gt=>ok(Rv.RBool(cmp_vals(a,b)>0))
+Ge=>ok(Rv.RBool(cmp_vals(a,b)>=0))
+_=>err("cannot apply {op_dbg(op)} to {dbg(a)} and {dbg(b)}")
+}
+}
+pub fn un_op(op:sir.SUn,a:Rv,ty:types.Ty)->Res[Rv,Str]{
+let it=int_ty_of(ty)
+match op{
+Neg=>{
+match a{
+RInt(x)=>{
+if x!=wide.MIN_INT{
+return fit_small(-x,it.unwrap_or(types.IntTy.I64))
+}
+return fit_mag(wide.mag_neg(wide.mag_of_int(x)),it.unwrap_or(types.IntTy.I64))
+}
+RBig(p)=>return fit_mag(wide.mag_neg(wide.mag_of_pattern(p)),it.unwrap_or(types.IntTy.I64))
+RFloat(x)=>return ok(Rv.RFloat(-x))
+_=>{}
+}
+}
+Not=>{
+match a{
+RBool(b)=>return ok(Rv.RBool(not b))
+_=>{}
+}
+}
+BitNot=>{
+if is_int(a){
+let p=int_pattern(a)
+match it{
+some(i)=>{
+if not is_signed(i){
+let bits=types.int_bits(i)
+if bits==64{
+return ok(mk_unsigned(~p))
+}
+return ok(Rv.RInt((~p)&((1<<bits)-1)))
+}
+}
+none=>{}
+}
+return ok(Rv.RInt(~p))
+}
+}
+}
+let name=match op{
+Neg=>"Neg"
+Not=>"Not"
+BitNot=>"BitNot"
+}
+err("cannot apply {name} to {dbg(a)}")
+}
+// ------------------------------------------------------------------ comparison and hashing
+fn cmp3(x:Int,y:Int)->Int{
+if x<y{
+-1
+}else if x>y{
+1
+}else{
+0
+}
+}
+fn cmp_seq(x:List[Rv],y:List[Rv])->Int{
+let n=if x.len()<y.len(){x.len()}else{y.len()}
+for i in 0..n{
+let o=cmp_vals(x[i],y[i])
+if o!=0{
+return o
+}
+}
+0
+}
+/// Structural ordering used by derived `Eq`/`Ord` and the built-in collections.
+pub fn cmp_vals(a:Rv,b:Rv)->Int{
+match a{
+RInt(_)=>{
+if is_int(b){
+num_cmp(a,b)
+}else{
+0
+}
+}
+RBig(_)=>{
+if is_int(b){
+num_cmp(a,b)
+}else{
+0
+}
+}
+RFloat(x)=>{
+match b{
+RFloat(y)=>{
+if x<y{
+-1
+}else if x>y{
+1
+}else{
+0
+}
+}
+_=>0
+}
+}
+RBool(x)=>{
+match b{
+RBool(y)=>{
+if x==y{
+0
+}else if y{
+-1
+}else{
+1
+}
+}
+_=>0
+}
+}
+RChar(x)=>{
+match b{
+RChar(y)=>cmp3(x,y)
+_=>0
+}
+}
+RStr(x)=>{
+match b{
+RStr(y)=>{
+if x<y{
+-1
+}else if x>y{
+1
+}else{
+0
+}
+}
+_=>0
+}
+}
+RAgg(x)=>{
+match b{
+RAgg(y)=>{
+let o=cmp_seq(x,y)
+if o!=0{
+o
+}else{
+cmp3(x.len(),y.len())
+}
+}
+_=>0
+}
+}
+RList(x)=>{
+match b{
+RList(y)=>{
+let o=cmp_seq(x,y)
+if o!=0{
+o
+}else{
+cmp3(x.len(),y.len())
+}
+}
+_=>0
+}
+}
+RVariant(t,x)=>{
+match b{
+RVariant(u,y)=>{
+if t!=u{
+cmp3(t,u)
+}else{
+cmp_seq(x,y)
+}
+}
+_=>0
+}
+}
+RRange(p,q)=>{
+match b{
+RRange(r,s)=>{
+if p!=r{
+cmp3(p,r)
+}else{
+cmp3(q,s)
+}
+}
+_=>0
+}
+}
+_=>0
+}
+}
+// FNV-1a over a structural encoding.
+const FNV_OFFSET=-3750763034362895579
+const FNV_PRIME=1099511628211
+fn eat_byte(h:Int,b:Int)->Int{
+wide.mul128(h^(b&255),FNV_PRIME).1
+}
+fn eat_le(h:Int,v:Int,n:Int)->Int{
+var out=h
+for k in 0..n{
+out=eat_byte(out,(v>>(8*k))&255)
+}
+out
+}
+fn hash_go(v:Rv,h:Int)->Int{
+var out=h
+match v{
+RInt(x)=>{
+out=eat_le(out,x,8)
+out=eat_le(out,if x<0{-1}else{0},8)
+}
+RBig(p)=>{
+out=eat_le(out,p,8)
+out=eat_le(out,0,8)
+}
+RFloat(x)=>out=eat_le(out,x.bits(),8)
+RBool(b)=>out=eat_byte(out,if b{1}else{0})
+RChar(c)=>out=eat_le(out,c,4)
+RStr(s)=>{
+for i in 0..s.byte_len(){
+out=eat_byte(out,s.byte_at(i))
+}
+}
+RUnit=>out=eat_byte(out,0)
+RAgg(xs)=>{
+for x in xs{
+out=hash_go(x,out)
+}
+}
+RList(xs)=>{
+for x in xs{
+out=hash_go(x,out)
+}
+}
+RVariant(t,xs)=>{
+out=eat_le(out,t,4)
+for x in xs{
+out=hash_go(x,out)
+}
+}
+RRange(a,b)=>{
+out=eat_le(out,a,8)
+out=eat_le(out,if a<0{-1}else{0},8)
+out=eat_le(out,b,8)
+out=eat_le(out,if b<0{-1}else{0},8)
+}
+RClosure(f,_)=>out=eat_le(out,f,4)
+}
+out
+}
+fn hash_val(v:Rv)->Int{
+hash_go(v,FNV_OFFSET)
+}
+// ------------------------------------------------------------------ floats
+fn pow2f(k:Int)->Float{
+Float.from_bits((k+1023)<<52)
+}
+/// The float with the 32-bit IEEE pattern `bits`.
+fn f32_from_bits(bits:Int)->Float{
+let negative=((bits>>31)&1)==1
+let e=(bits>>23)&255
+let frac=bits&8388607
+var out=0.0
+if e==255{
+let sign=if negative{1<<63}else{0}
+let pattern=sign|(2047<<52)|(frac<<29)
+return Float.from_bits(pattern)
+}else if e==0{
+out=frac.to[Float]()*pow2f(-149)
+}else{
+out=(8388608+frac).to[Float]()*pow2f(e-150)
+}
+if negative{
+-out
+}else{
+out
+}
+}
+/// A float value rounded to single precision (the value of an `F32` is a double that is a single).
+fn round_single(x:Rv)->Rv{
+match x{
+RFloat(f)=>Rv.RFloat(f.to[F32]().to[Float]())
+_=>x
+}
+}
+/// The unsigned pattern `p` as a float.
+fn big_to_float(p:Int)->Float{
+let hi=(p>>32)&4294967295
+let lo=p&4294967295
+hi.to[Float]()*4294967296.0+lo.to[Float]()
+}
+fn rv_to_float(v:Rv)->Float{
+match v{
+RInt(x)=>x.to[Float]()
+RBig(p)=>big_to_float(p)
+_=>0.0
+}
+}
+fn int_hi_float(it:types.IntTy)->Float{
+let bits=types.int_bits(it)
+if is_signed(it){
+if bits==64{
+9223372036854775808.0
+}else{
+((1<<(bits-1))-1).to[Float]()
+}
+}else if bits==64{
+18446744073709551616.0
+}else{
+((1<<bits)-1).to[Float]()
+}
+}
+fn int_lo_float(it:types.IntTy)->Float{
+let bits=types.int_bits(it)
+if is_signed(it){
+if bits==64{
+-9223372036854775808.0
+}else{
+(-(1<<(bits-1))).to[Float]()
+}
+}else{
+0.0
+}
+}
+/// The integer value of an integral float within `int_bounds` (the bound itself may be one past the type).
+fn integral_to_rv(t:Float)->Opt[Rv]{
+if t<9223372036854775808.0{
+return some(Rv.RInt(t.to[Int]()))
+}
+if t<18446744073709551616.0{
+return some(Rv.RBig((t-9223372036854775808.0).to[Int]()+wide.MIN_INT))
+}
+none
+}
+/// Is `x` finite with no fractional part?
+fn is_integral(x:Float)->Bool{
+if x-x!=0.0{
+return false
+}
+if x>=4503599627370496.0 or x<=-4503599627370496.0{
+return true
+}
+x==x.to[Int]().to[Float]()
+}
+/// `x` truncated toward zero (finite).
+fn trunc_float(x:Float)->Float{
+if x>=4503599627370496.0 or x<=-4503599627370496.0{
+return x
+}
+let t=x.to[Int]().to[Float]()
+if t==0.0 and x<0.0{
+return-0.0
+}
+t
+}
+// ------------------------------------------------------------------ memory for `Ptr`
+struct MemBlock{
+addr:Int
+bytes:List[Int]
+live:Bool
+}
+const MEM_BASE=65536
+fn utf8_bytes(s:Str)->List[Int]{
+var out:List[Int]=List.with_capacity(s.byte_len())
+for i in 0..s.byte_len(){
+out.push(s.byte_at(i))
+}
+out
+}
+/// The text of UTF-8 `bytes`, or `none` when they are not valid.
+pub fn utf8_text(bytes:List[Int])->Opt[Str]{
+var chars:List[Str]=[]
+var i=0
+let n=bytes.len()
+while i<n{
+let b=bytes[i]
+var len=1
+var code=b
+var min=0
+if b<128{
+len=1
+}else if b>=192 and b<224{
+len=2
+code=b&31
+min=128
+}else if b>=224 and b<240{
+len=3
+code=b&15
+min=2048
+}else if b>=240 and b<248{
+len=4
+code=b&7
+min=65536
+}else{
+return none
+}
+if i+len>n{
+return none
+}
+for k in 1..len{
+let c=bytes[i+k]
+if(c&192)!=128{
+return none
+}
+code=(code<<6)|(c&63)
+}
+if code<min or code>1114111 or(code>=55296 and code<=57343){
+return none
+}
+chars.push("{Char.from_code_unchecked(code)}")
+i+=len
+}
+some(Str.join_all(chars))
+}
+// ------------------------------------------------------------------ the interpreter
+pub struct Interp{
+pub funcs:List[sir.Func]
+pub cx:tyctx.Cx
+pub depth:Int
+// Calls deep the interpreter goes before it stops with an error.
+pub max_depth:Int
+/// Remaining instruction budget (guards `comptime` against runaway loops).
+pub fuel:Int
+mem:List[MemBlock]
+pub kills:List[Opt[Kills]]
+small:List[Rv]
+// The always-copy oracle (`siq run --always-copy`, docs/fuzzing.md): no value is ever handed over because it is dead, so every
+// update of a list, string, struct or map finds its argument shared and copies it. Uniqueness is then only what it must be, an optimisation:
+// a program that gives another answer here than without it has an update in place of a value that was shared.
+pub copy_all:Bool
+// The words of the memo tables of `opt` (`memo.load`, `memo.store`), by address; absent is zero.
+memo:Map[Int,Int]
+// Whether library operations with effects trap (`comptime` code is pure), or go to `host`.
+pure:Bool
+// Performs the operations with effects (`io.print`, `fs.sys_read`, ...); see `host.sq`.
+pub host:|Str,List[Rv]|->Res[Rv,Str]
+// Names of the functions a trap passed through, innermost first.
+pub frames:List[Str]
+// The word the scheduler of `std.task` keeps its state in (`task.sys_global`).
+global:Int
+// The thread cancelling a frame, plus one (`task.sys_cancel_flag`): 0 when none.
+cancel_flag:Int
+// Values moved into words (`task.sys_box`): word `k` is slot `k - 1`; freed slots are reused.
+boxes:List[Rv]
+free_boxes:List[Int]
+// A step of a task under `task.supervise` runs now (`sys_catch_step`; a count, steps do not nest), and the `Shared` cells it has taken and not put
+// back: the cell, the value it held (a borrowing method of `Shared` can give it back after a trap) and whether the change is in place (`lock`,
+// `update_owned`: the value is gone and the trap ends the program).
+contained:Int
+held:List[(Int,Rv,Bool)]
+// The values of `Shared` and `Atomic` handles (`RInt(k)` is cell `k`), and whether a `Shared` one is locked.
+cells:List[Rv]
+locked:List[Bool]
+// The words of what replaces the effects of `fs`, `net` and `time` (`sys.fake0` to `sys.fake2`).
+fakes:List[Int]
+// `siq test --sim --keep-fs` (9.233): while `keep_on`, the outermost memory file system of `fs` a test leaves is copied to `kept_fs` (none or one value) when its
+// `with` block ends; `left_fs` gives it, or the one still installed when the test failed, for the runner to write out as files.
+pub keep_on:Bool
+pub kept_fs:List[Rv]
+taken_fs:Int
+// Edge coverage for `siq fuzz` (`cov_on`): one counter (0 to 255) per hashed edge `previous block -> block`, across calls, the
+// indices of the counters that left zero, and the hash of the last block.
+pub cov_on:Bool
+pub cov:List[Int]
+pub cov_hit:List[Int]
+cov_prev:Int
+// The number `sir.name_hash` makes of each function's name, which the counters hash with the block (so that a native program of
+// `siq fuzz --native`, whose functions are numbered differently, counts the same edges).
+cov_ids:List[Int]
+// What `cov_on` counts: AFL's edges (`cov_edges`, for `siq fuzz`) and/or how often each block ran and where each branch went
+// (`tally_on`, for `siq test --coverage`): `tally_base[f]` is the index of the first block of function `f` in `tally`, and
+// `tally_out` counts the outcomes of a branch or a switch under the key `(base + block) * 4096 + outcome` (0 and 1 for a
+// branch: the else side and the then side; a switch: the case index, the default last; a switch of more than 4,095 cases counts its last ones together).
+pub cov_edges:Bool
+pub tally_on:Bool
+pub tally_base:List[Int]
+pub tally:List[Int]
+pub tally_out:Map[Int,Int]
+// The bulk kernels of `hostcrypto.sq` are switched off (`crypto.use_hardware(false)`): the library's portable code runs instead.
+fast_off:Bool
+}
+pub const COV_SIZE=65536
+pub fn new_interp(funcs:List[sir.Func],cx:tyctx.Cx)->Interp{
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),small:[],memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
+}
+/// An interpreter for running a program: effects go to `host`.
+pub fn new_runner(funcs:List[sir.Func],cx:tyctx.Cx,host:|Str,List[Rv]|->Res[Rv,Str])->Interp{
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),small:[],memo:Map.new(),pure:false,host:host,frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
+}
+const MAX_INT_FUEL=9223372036854775807
+fn pure_blocked(head:Str)->Bool{
+head=="io"or head=="env"or head=="fs"or head=="time"or head=="task"or head=="net"or head=="proc"or head=="rand"
+}
+/// An operation of a SIMD vector type (`I64x2.add`, `U8x16.cmp_eq`, ...), lane by lane, as `interp.rs`
+/// does it. Vectors are lists of their lanes; the lanes of an `F32x4` are rounded to 32 bits.
+fn vector_op(lane:types.Lane,op:Str,a:List[Rv])->Res[Rv,Str]{
+// `load_unchecked.K` (9.437): the load of the elements `K` places past the index; the bounds are still tested here, the oracle of the guard.
+if op.starts_with("load_unchecked"){
+let k=if op=="load_unchecked"{0}else{op.split(".")[1].int()}
+return vector_op(lane,"load",[a[0],Rv.RInt(int_arg(a[1])?+k)])
+}
+let n=types.lane_count(lane)
+let it=match lane{
+Byte=>some(types.IntTy.U8)
+Word=>some(types.IntTy.I32)
+Long=>some(types.IntTy.I64)
+_=>none
+}
+let f32=lane==types.Lane.Single
+let round=|x:Rv|match x{
+RFloat(f)=>if f32{Rv.RFloat(f.to[F32]().to[Float]())}else{x}
+_=>x
+}
+let lanes=|v:Rv|->Res[List[Rv],Str]{
+match v{
+RList(xs)=>ok(xs)
+other=>err("expected a vector, found {dbg(other)}")
+}
+}
+// The lane of a mask: all ones (255 for bytes, -1 for signed lanes) or zero.
+let truth=|b:Bool|Rv.RInt(if not b{0}else if lane==types.Lane.Byte{255}else{-1})
+match op{
+"splat"=>{
+var out:List[Rv]=[]
+for _i in 0..n{
+out.push(round(a[0]))
+}
+ok(Rv.RList(out))
+}
+"store"|"store_buf"|"store_unchecked"=>{
+// The lanes over the elements of a list or buffer (the first operand) from `at` on; the updated list is the result.
+let xs=lanes(a[0])?
+let at=int_arg(a[1])?
+let v=lanes(a[2])?
+if at<0 or at+n>xs.len(){
+return err(oob(if at<0 or at>=xs.len(){at}else{at+n-1},xs.len()))
+}
+var ys=xs
+for k in 0..n{
+ys.set(at+k,round(v[k]))
+}
+ok(Rv.RList(ys))
+}
+"load"|"load_buf"=>{
+let xs=lanes(a[0])?
+let at=int_arg(a[1])?
+if at<0 or at+n>xs.len(){
+return err(oob(if at<0 or at>=xs.len(){at}else{at+n-1},xs.len()))
+}
+var out:List[Rv]=[]
+for k in 0..n{
+out.push(round(xs[at+k]))
+}
+ok(Rv.RList(out))
+}
+"load_text"=>{
+match a[0]{
+RStr(s)=>{
+let at=int_arg(a[1])?
+if at<0 or at+16>s.byte_len(){
+return err(oob(if at<0 or at>=s.byte_len(){at}else{at+15},s.byte_len()))
+}
+var out:List[Rv]=[]
+for k in 0..16{
+out.push(Rv.RInt(s.byte_at(at+k)))
+}
+ok(Rv.RList(out))
+}
+_=>err("expected a text")
+}
+}
+"select"=>{
+let m=lanes(a[0])?
+let x=lanes(a[1])?
+let y=lanes(a[2])?
+var out:List[Rv]=[]
+for k in 0..n{
+out.push(if m[k].is_zero(){y[k]}else{x[k]})
+}
+ok(Rv.RList(out))
+}
+"mask"=>{
+let xs=lanes(a[0])?
+var bits=0
+for k in 0..xs.len(){
+let top=match xs[k]{
+RInt(v)=>if lane==types.Lane.Byte{v>=128}else{v<0}
+RFloat(f)=>f.bits()<0
+_=>false
+}
+if top{
+bits=bits|(1<<k)
+}
+}
+ok(Rv.RInt(bits))
+}
+_=>{
+let x=lanes(a[0])?
+let y=lanes(a[1])?
+var out:List[Rv]=[]
+for k in 0..n{
+let p=x[k]
+let q=y[k]
+let r=match op{
+"add"=>round(bin_op(sir.SBin.Add,p,q,it)?)
+"sub"=>round(bin_op(sir.SBin.Sub,p,q,it)?)
+"mul"=>round(bin_op(sir.SBin.Mul,p,q,it)?)
+"div"=>round(bin_op(sir.SBin.Div,p,q,it)?)
+"and"=>bin_op(sir.SBin.And,p,q,it)?
+"or"=>bin_op(sir.SBin.Or,p,q,it)?
+"xor"=>bin_op(sir.SBin.Xor,p,q,it)?
+"wrap_add"=>wrap_to(wide.wadd(int_arg(p)?,int_arg(q)?),it.unwrap_or(types.IntTy.I64))
+"wrap_sub"=>wrap_to(wide.wsub(int_arg(p)?,int_arg(q)?),it.unwrap_or(types.IntTy.I64))
+"cmp_eq"=>truth(bin_op(sir.SBin.Eq,p,q,it)?.is_true())
+"cmp_ne"=>truth(bin_op(sir.SBin.Ne,p,q,it)?.is_true())
+"cmp_lt"=>truth(bin_op(sir.SBin.Lt,p,q,it)?.is_true())
+"cmp_le"=>truth(bin_op(sir.SBin.Le,p,q,it)?.is_true())
+"cmp_gt"=>truth(bin_op(sir.SBin.Gt,p,q,it)?.is_true())
+"cmp_ge"=>truth(bin_op(sir.SBin.Ge,p,q,it)?.is_true())
+"min"=>{
+match(p,q){
+(RFloat(u),RFloat(v))=>Rv.RFloat(if u<v{u}else{v})
+_=>return err("min of non-floats")
+}
+}
+"max"=>{
+match(p,q){
+(RFloat(u),RFloat(v))=>Rv.RFloat(if u>v{u}else{v})
+_=>return err("min of non-floats")
+}
+}
+_=>return err("unknown vector operation `{op}`")
+}
+out.push(r)
+}
+ok(Rv.RList(out))
+}
+}
+}
+impl Rv{
+fn is_true(self)->Bool{
+match self{
+RBool(b)=>b
+_=>false
+}
+}
+fn is_zero(self)->Bool{
+match self{
+RInt(x)=>x==0
+_=>false
+}
+}
+}
+fn oob(i:Int,n:Int)->Str{
+"index {i} out of bounds for length {n}"
+}
+fn int_arg(v:Rv)->Res[Int,Str]{
+match v{
+RInt(x)=>ok(x)
+RBig(_)=>ok(wide.MAX_INT)
+_=>err("expected an integer, found {dbg(v)}")
+}
+}
+fn rv_items(v:Rv)->Res[List[Rv],Str]{
+match v{
+RList(xs)=>ok(xs)
+other=>err("expected a list, found {dbg(other)}")
+}
+}
+fn text_arg(v:Rv)->Res[Str,Str]{
+match v{
+RStr(s)=>ok(s)
+_=>err("expected a string, found {dbg(v)}")
+}
+}
+fn rv_len(v:Rv)->Res[Int,Str]{
+match v{
+RList(xs)=>ok(xs.len())
+RStr(s)=>ok(s.len())
+RRange(a,b)=>ok(if b-a>0{b-a}else{0})
+_=>err("length of {dbg(v)}")
+}
+}
+fn rv_index(c:Rv,iv:Rv)->Res[Rv,Str]{
+let i=int_arg(iv)?
+match c{
+RList(xs)=>{
+if i<0 or i>=xs.len(){
+return err(oob(i,xs.len()))
+}
+ok(xs[i])
+}
+RStr(s)=>{
+let cs=s.chars()
+if i<0 or i>=cs.len(){
+return err(oob(i,cs.len()))
+}
+ok(Rv.RChar(cs[i].code()))
+}
+RRange(a,b)=>{
+if i<0 or a+i>=b{
+return err(oob(i,if b-a>0{b-a}else{0}))
+}
+ok(Rv.RInt(a+i))
+}
+_=>err("cannot index {dbg(c)}")
+}
+}
+fn adt_map(def:types.AdtDef,args:List[types.Ty])->Map[Str,types.Ty]{
+var m:Map[Str,types.Ty]=Map.new()
+for i in 0..def.generics.len(){
+if i<args.len(){
+let _p=m.insert(def.generics[i],args[i])
+}
+}
+m
+}
+/// Substitution without interning: only a bare generic parameter is replaced.
+fn subst_ro(t:types.Ty,m:Map[Str,types.Ty])->types.Ty{
+match t{
+TParam(n)=>m.get(n).unwrap_or(t)
+_=>t
+}
+}
+fn is_opt(id:Int)->Bool{
+id==0
+}
+// ------------------------------------------------------------------ dead arguments
+// An argument that nothing reads afterwards is handed over to the call instead of copied, so a list
+// updated by a library call is not shared and is changed in place (as `Func::dead_args` in Rust).
+pub struct Kills{
+insts:List[Int]
+terms:List[Int]
+// Per value: what `builtin` needs of an `IBuiltin` (the others hold `NO_SITE`).
+sites:List[BSite]
+// Per value, the shortcut `run` takes for it (0: none, the general code runs; see `fast_kind`), its operands, the range of the
+// integer type of a first operand (`lo`, `hi`), the width of that type and the value of a constant.
+kind:List[Int]
+oa:List[Int]
+ob:List[Int]
+oc:List[Int]
+lo:List[Int]
+hi:List[Int]
+bits:List[Int]
+consts:List[Rv]
+lists:List[List[Int]]
+its:List[types.IntTy]
+// A frame of the function before anything ran: `RUnit` for every value.
+blank:List[Rv]
+// Values shared by every frame: the integers -256 to 1023 at 0 to 1279, then `false` and `true` (`mki`, `mkb`): no allocation for a byte, an index, a flag.
+small:List[Rv]
+// Per block: bit 0 the jump (or the branch's `then` edge) and bit 1 the `else` edge move their arguments one at a time, in order (no argument is a
+// parameter an earlier move wrote), so `run` needs no temporary list for them.
+safe:List[Int]
+// Per value: 1 when the shortcut only reads (`fast_val`) and gives up its first operand at its last use, 2 when it only reads, else 0.
+pv:List[Int]
+}
+// An `IBuiltin` as the interpreter calls it: whether none of the checks `builtin` makes of the name apply (`plain`), the name
+// after `canonical`, and the types of the arguments. All of it depends on the instruction alone, so it is made once.
+struct BSite{
+plain:Bool
+// What `builtin` does with the name (`builtin_class`).
+class:Int
+name:Str
+tys:List[types.Ty]
+}
+fn no_kills(n:Int)->List[Opt[Kills]]{
+var out:List[Opt[Kills]]=List.with_capacity(n)
+for _i in 0..n{
+out.push(none)
+}
+out
+}
+const WORD=60
+fn zeros(n:Int)->List[Int]{
+var out:List[Int]=List.with_capacity(n)
+for _i in 0..n{
+out.push(0)
+}
+out
+}
+fn bit_set(mut s:List[Int],v:Int){
+s.set(v/WORD,s[v/WORD]|(1<<(v%WORD)))
+}
+fn bit_clear(mut s:List[Int],v:Int){
+s.set(v/WORD,s[v/WORD]&~(1<<(v%WORD)))
+}
+fn bit_has(s:List[Int],v:Int)->Bool{
+((s[v/WORD]>>(v%WORD))&1)==1
+}
+fn count_of(xs:List[Int],x:Int)->Int{
+var n=0
+for y in xs{
+if y==x{
+n+=1
+}
+}
+n
+}
+/// The values live at the end of block `b`, given what is live at the start of every block.
+fn live_out(f:sir.Func,b:Int,live_in:List[List[Int]],words:Int)->List[Int]{
+var live=zeros(words)
+match f.blocks[b].term{
+some(t)=>{
+for s in sir.term_successors(t){
+let other=live_in[s]
+for w in 0..words{
+live.set(w,live[w]|other[w])
+}
+}
+}
+none=>{}
+}
+live
+}
+fn dead_args(f:sir.Func)->Kills{
+let n=f.values.len()
+let words=n/WORD+1
+let nb=f.blocks.len()
+var live_in:List[List[Int]]=[]
+for _b in 0..nb{
+live_in.push(zeros(words))
+}
+var changed=true
+while changed{
+changed=false
+var b=nb-1
+while b>=0{
+var live=live_out(f,b,live_in,words)
+let blk=f.blocks[b]
+match blk.term{
+some(t)=>{
+for u in sir.term_uses(t){
+bit_set(mut live,u)
+}
+}
+none=>{}
+}
+var k=blk.insts.len()-1
+while k>=0{
+let v=blk.insts[k]
+bit_clear(mut live,v)
+match f.values[v].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+bit_set(mut live,u)
+}
+}
+DParam(_,_)=>{}
+}
+k-=1
+}
+for p in blk.params{
+bit_clear(mut live,p)
+}
+if live!=live_in[b]{
+live_in.set(b,live)
+changed=true
+}
+b-=1
+}
+}
+var insts=zeros(n)
+var terms=zeros(nb)
+for bi in 0..nb{
+var live=live_out(f,bi,live_in,words)
+let blk=f.blocks[bi]
+match blk.term{
+some(t)=>{
+let uses=sir.term_uses(t)
+for k in 0..uses.len(){
+if k<32 and not bit_has(live,uses[k])and count_of(uses,uses[k])==1{
+terms.set(bi,terms[bi]|(1<<k))
+}
+}
+for u in uses{
+bit_set(mut live,u)
+}
+}
+none=>{}
+}
+var k=blk.insts.len()-1
+while k>=0{
+let v=blk.insts[k]
+match f.values[v].def{
+DInst(inst)=>{
+var relevant=false
+match inst{
+ICall(_,_)=>relevant=true
+IBuiltin(_,_)=>relevant=true
+ITupleGet(_,_)=>relevant=true
+IField(_,_)=>relevant=true
+IDrop(_)=>relevant=true
+ISetField(_,_,_)=>relevant=true
+IPutField(_,_,_)=>relevant=true
+_=>{}
+}
+if relevant{
+let args=sir.inst_uses(inst)
+for j in 0..args.len(){
+if j<32 and not bit_has(live,args[j])and count_of(args,args[j])==1{
+insts.set(v,insts[v]|(1<<j))
+}
+}
+}
+bit_clear(mut live,v)
+for u in sir.inst_uses(inst){
+bit_set(mut live,u)
+}
+}
+DParam(_,_)=>bit_clear(mut live,v)
+}
+k-=1
+}
+}
+let sites=sites_of(f)
+let pl=fast_plan(f,sites)
+Kills{insts:insts,terms:terms,sites:sites,kind:pl.kind,oa:pl.oa,ob:pl.ob,oc:pl.oc,lo:pl.lo,hi:pl.hi,bits:pl.bits,consts:pl.consts,lists:pl.lists,its:pl.its,blank:blank_frame(f.values.len()),small:[],safe:edge_plan(f),pv:val_plan(pl.kind)}
+}
+/// What `run` keeps of each `IBuiltin` of `f`, by value.
+fn sites_of(f:sir.Func)->List[BSite]{
+var out:List[BSite]=List.with_capacity(f.values.len())
+for v in 0..f.values.len(){
+var site=BSite{plain:false,class:BC_NAMED,name:"",tys:[]}
+match f.values[v].def{
+DInst(inst)=>{
+match inst{
+IBuiltin(name,xs)=>{
+var tys:List[types.Ty]=List.with_capacity(xs.len())
+for x in xs{
+tys.push(f.values[x].ty)
+}
+let class=builtin_class(name)
+site=BSite{plain:class==BC_NAMED,class:class,name:canonical(name),tys:tys}
+}
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+out.push(site)
+}
+out
+}
+// Every item is a byte (0 to 255), or a word of 32 bits (0 to 2^32-1): what the portable code of the library holds and what its arithmetic (which traps on overflow) may be given.
+fn fast_bytes(xs:List[Int])->Bool{
+for x in xs{
+if x<0 or x>255{
+return false
+}
+}
+true
+}
+fn fast_words(xs:List[Int])->Bool{
+for x in xs{
+if x<0 or x>4294967295{
+return false
+}
+}
+true
+}
+// The words of a list of integers.
+fn fast_ints(v:Rv)->Res[List[Int],Str]{
+var out:List[Int]=[]
+for x in rv_items(v)?{
+out.push(int_arg(x)?)
+}
+ok(out)
+}
+fn fast_list(xs:List[Int])->Rv{
+var out:List[Rv]=List.with_capacity(xs.len())
+for x in xs{
+out.push(Rv.RInt(x))
+}
+Rv.RList(out)
+}
+// `fastk.sys_run(op, a, b, c, d, n)`: the kernels of `std/fastk.sq` (the numbers of the operations are listed there). What the library does not allow (a wrong length) it has checked before it calls.
+fn fast_kernel(op:Int,a:Rv,b:Rv,c:Rv,d:Rv,n:Int)->Res[Rv,Str]{
+if op==1{
+let st=fast_ints(a)?
+if st.len()!=25{
+return err("fastk.sys_run: the Keccak state has {st.len()} lanes, not 25")
+}
+return ok(fast_list(hostcrypto.keccak_f(st)))
+}
+if op==2{
+let key=fast_ints(a)?
+let nonce=fast_ints(b)?
+if key.len()!=32 or nonce.len()!=12 or n<0 or n>4294967295 or not fast_bytes(key) or not fast_bytes(nonce){
+return err("fastk.sys_run: the ChaCha20 key, nonce or counter is out of range")
+}
+return ok(fast_list(hostcrypto.chacha20(key,nonce,n,fast_ints(d)?)))
+}
+if op==3{
+let key=fast_ints(a)?
+if key.len()!=32 or not fast_bytes(key){
+return err("fastk.sys_run: the Poly1305 key has {key.len()} bytes, not 32, or a byte is out of 0 to 255")
+}
+return ok(fast_list(hostcrypto.poly1305(key,fast_ints(d)?)))
+}
+if op==4{
+let x=fast_ints(a)?
+let y=fast_ints(b)?
+if x.len()!=16 or y.len()!=16{
+return err("fastk.sys_run: a field element has 16 limbs")
+}
+return ok(fast_list(hostcrypto.fe_mul(x,y)))
+}
+if op==5 or op==6{
+let span=fast_ints(b)?
+let bytes=fast_ints(d)?
+let st=fast_ints(a)?
+if st.len()!=8 or span.len()!=2 or span[0]<0 or span[1]<span[0] or span[1]>bytes.len() or(span[1]-span[0])%(if op==5{64}else{128})!=0 or(op==5 and not fast_words(st)){
+return err("fastk.sys_run: the hash state or the span of blocks is wrong")
+}
+return ok(fast_list(if op==5{hostcrypto.sha256_blocks(st,bytes,span[0],span[1])}else{hostcrypto.sha512_blocks(st,bytes,span[0],span[1])}))
+}
+if op==7 or op==8{
+let f=fast_ints(a)?
+if n<0 or f.len()<256 or n>f.len()-256{
+return err("fastk.sys_run: the polynomial is out of the list")
+}
+return ok(fast_list(if op==7{hostcrypto.mldsa_ntt(f,n)}else{hostcrypto.mldsa_inv_ntt(f,n)}))
+}
+if op>=9 and op<=11{
+let x=fast_ints(a)?
+let y=fast_ints(b)?
+let m=fast_ints(c)?
+if m.len()<2 or x.len()!=m.len() or y.len()!=m.len(){
+return err("fastk.sys_run: the limbs of a modular operation do not have the modulus's length")
+}
+if op==9{
+return ok(fast_list(hostcrypto.mont_mul(x,y,m,n)))
+}
+return ok(fast_list(if op==10{hostcrypto.mont_add(x,y,m)}else{hostcrypto.mont_sub(x,y,m)}))
+}
+err("fastk.sys_run: no kernel {op}")
+}
+// `fastk.sys_text(op, a, t, n)` (item 9.694): 1 is the matcher of `std.regex`. The program is the library's own (`regex.kernel_program`) and is checked as far as the matcher reads it blindly.
+fn text_kernel(op:Int,a:Rv,t:Str,n:Int)->Res[Rv,Str]{
+if op!=1{
+return err("fastk.sys_text: no kernel {op}")
+}
+let p=fast_ints(a)?
+if n<0 or n>t.byte_len(){
+return err("fastk.sys_text: the start {n} is out of the text")
+}
+if hostregex.bad_program(p){
+return err("fastk.sys_text: the regex program is malformed")
+}
+ok(fast_list(hostregex.run(p,t,n)))
+}
+fn blank_frame(n:Int)->List[Rv]{
+var out:List[Rv]=List.with_capacity(n)
+for _i in 0..n{
+out.push(Rv.RUnit)
+}
+out
+}
+struct Fast{
+kind:List[Int]
+oa:List[Int]
+ob:List[Int]
+oc:List[Int]
+lo:List[Int]
+hi:List[Int]
+bits:List[Int]
+consts:List[Rv]
+lists:List[List[Int]]
+its:List[types.IntTy]
+}
+// The kinds of shortcut (`Kills.kind`): 1 a constant, 2 `dup`, 3 `drop`, 4 `index`, 5 `len`, 6 `List.set`, 7 `Buf.set`, 8 `List.push`, 9 an
+// integer conversion (`to`), 10 a conversion to `Float`, 11 a field or tuple element, 12 a variant's tag, 22 to 24 `wrap_add`, `wrap_sub` and `wrap_mul`, 25 `Float.bits`, 26 `Float.from_bits`, 27 `math.sqrt`, 28 `take_field`, 29 `set_field` and `put_field`, 30 a variant's field, 13 `Str.byte_len`, 14 `Str.byte_at`, 15 a unary operator, 16 a tuple or struct, 17 a variant, 18 and 19 `List.fld` and `List.setfld` (`opt.elemfld`), 32 and above an `IBin` (32 plus the
+// operator's number, `bin_code`).
+fn bin_code(op:sir.SBin)->Int{
+match op{
+Add=>0
+Sub=>1
+Mul=>2
+Div=>3
+Rem=>4
+And=>5
+Or=>6
+Xor=>7
+Shl=>8
+Shr=>9
+Eq=>10
+Ne=>11
+Lt=>12
+Le=>13
+Gt=>14
+Ge=>15
+}
+}
+fn int_lo(it:types.IntTy)->Int{
+match it{
+I8=>-128
+I16=>-32768
+I32=>-2147483648
+I64=>wide.MIN_INT
+_=>0
+}
+}
+fn int_hi(it:types.IntTy)->Int{
+match it{
+I8=>127
+U8=>255
+I16=>32767
+U16=>65535
+I32=>2147483647
+U32=>4294967295
+_=>wide.MAX_INT
+}
+}
+fn fast_plan(f:sir.Func,sites:List[BSite])->Fast{
+let n=f.values.len()
+var its:List[types.IntTy]=List.with_capacity(n)
+for _i in 0..n{
+its.push(types.IntTy.I64)
+}
+var pl=Fast{kind:zeros(n),oa:zeros(n),ob:zeros(n),oc:zeros(n),lo:zeros(n),hi:zeros(n),bits:zeros(n),consts:[],lists:[],its:its}
+for v in 0..n{
+var c=Rv.RUnit
+var ls:List[Int]=[]
+match f.values[v].def{
+DInst(inst)=>{
+match inst{
+IConst(k)=>{
+pl.kind.set(v,1)
+match k{
+KInt(i)=>{
+if i<0 and f.values[v].ty==types.Ty.TInt(types.IntTy.U64){
+c=Rv.RBig(i)
+}else{
+c=Rv.RInt(i)
+}
+}
+KFloat(x)=>c=Rv.RFloat(x)
+KBool(b)=>c=Rv.RBool(b)
+KChar(c1)=>c=Rv.RChar(c1)
+KStr(s)=>c=Rv.RStr(s)
+KUnit=>c=Rv.RUnit
+}
+}
+IDup(_)=>pl.kind.set(v,2)
+IDrop(x)=>{
+pl.kind.set(v,3)
+pl.oa.set(v,x)
+}
+IBin(op,a,b)=>{
+pl.kind.set(v,32+bin_code(op))
+pl.oa.set(v,a)
+pl.ob.set(v,b)
+let it=int_ty_of(f.values[a].ty).unwrap_or(types.IntTy.I64)
+pl.lo.set(v,int_lo(it))
+pl.hi.set(v,int_hi(it))
+pl.bits.set(v,types.int_bits(it))
+}
+ITupleGet(x,i)=>{
+pl.kind.set(v,11)
+pl.oa.set(v,x)
+pl.ob.set(v,i)
+}
+IField(x,i)=>{
+pl.kind.set(v,11)
+pl.oa.set(v,x)
+pl.ob.set(v,i)
+}
+ITag(x)=>{
+pl.kind.set(v,12)
+pl.oa.set(v,x)
+}
+ITakeField(x,i)=>{
+pl.kind.set(v,28)
+pl.oa.set(v,x)
+pl.ob.set(v,i)
+}
+ISetField(x,i,y)=>{
+pl.kind.set(v,29)
+pl.oa.set(v,x)
+pl.ob.set(v,i)
+pl.oc.set(v,y)
+}
+IPutField(x,i,y)=>{
+pl.kind.set(v,29)
+pl.oa.set(v,x)
+pl.ob.set(v,i)
+pl.oc.set(v,y)
+}
+IVariantField(x,_,i)=>{
+pl.kind.set(v,30)
+pl.oa.set(v,x)
+pl.ob.set(v,i)
+}
+ITakeVariantField(x,_,i)=>{
+pl.kind.set(v,30)
+pl.oa.set(v,x)
+pl.ob.set(v,i)
+}
+IUn(op,x)=>{
+pl.kind.set(v,15)
+pl.oa.set(v,x)
+pl.ob.set(v,match op{
+Neg=>0
+Not=>1
+BitNot=>2
+})
+let it=int_ty_of(f.values[v].ty).unwrap_or(types.IntTy.I64)
+pl.lo.set(v,int_lo(it))
+pl.hi.set(v,int_hi(it))
+}
+ITuple(xs)=>{
+pl.kind.set(v,16)
+ls=xs
+}
+IStruct(_,xs)=>{
+pl.kind.set(v,16)
+ls=xs
+}
+IVariant(_,i,xs)=>{
+pl.kind.set(v,17)
+pl.ob.set(v,i)
+ls=xs
+}
+IBuiltin(_,xs)=>{
+let site=sites[v]
+if site.plain{
+let ret=f.values[v].ty
+var kd=0
+let nm=site.name
+if(nm=="index"or nm=="index_unchecked")and xs.len()==2{
+kd=4
+}else if nm=="len"and xs.len()==1{
+kd=5
+}else if nm=="List.set"and xs.len()==3{
+kd=6
+}else if nm.starts_with("List.fld")and xs.len()==2{
+kd=18
+pl.bits.set(v,nm.split(".")[2].int())
+}else if nm.starts_with("List.setfld")and xs.len()==3{
+kd=19
+pl.bits.set(v,nm.split(".")[2].int())
+}else if nm=="Buf.set"and xs.len()==3 and types.buf_elem(ret)!=some(types.Ty.TFloat(types.FloatTy.F32)){
+kd=7
+}else if nm=="List.push"and xs.len()==2{
+kd=8
+}else if nm=="Bytes.byte_at"and xs.len()==2{
+kd=4
+}else if(nm.ends_with(".wrap_add")or nm.ends_with(".wrap_sub")or nm.ends_with(".wrap_mul"))and xs.len()==2{
+kd=if nm.ends_with("add"){22}else if nm.ends_with("sub"){23}else{24}
+pl.its.set(v,int_ty_of(ret).unwrap_or(types.IntTy.I64))
+}else if nm=="Float.bits"and xs.len()==1{
+kd=25
+}else if nm=="Float.from_bits"and xs.len()==1{
+kd=26
+}else if nm=="math.sqrt"and xs.len()==1{
+kd=27
+}else if nm=="Str.byte_len"and xs.len()==1{
+kd=13
+}else if nm=="Str.byte_at"and xs.len()==2{
+kd=14
+}else if nm.ends_with(".to")and xs.len()==1{
+match ret{
+TInt(it)=>{
+kd=9
+pl.lo.set(v,int_lo(it))
+pl.hi.set(v,int_hi(it))
+}
+TFloat(fl)=>{
+if fl==types.FloatTy.F64{
+kd=10
+}
+}
+_=>{}
+}
+}
+if kd!=0{
+pl.kind.set(v,kd)
+pl.oa.set(v,xs[0])
+if xs.len()>1{
+pl.ob.set(v,xs[1])
+}
+if xs.len()>2{
+pl.oc.set(v,xs[2])
+}
+}
+}
+}
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+pl.consts.push(c)
+pl.lists.push(ls)
+}
+pl
+}
+/// The shortcuts that `fast_val` does, by value.
+fn val_plan(kind:List[Int])->List[Int]{
+var out=zeros(kind.len())
+for v in 0..kind.len(){
+let kd=kind[v]
+if kd==4 or kd==5 or kd==9 or kd==11 or kd==13 or kd==14{
+out.set(v,1)
+}else if kd==12 or(kd>=22 and kd<=24){
+out.set(v,2)
+}
+}
+out
+}
+/// The result of the shortcut `kd` of the instruction `v` when it only reads its operands, as `fast_step` computes it; `RUnit` when it does not apply
+/// (`fast_step` and the general code then decide). Apart from `fast_step` so that `run` calls it without `mut` arguments: a call with a `mut`
+/// parameter allocates a tuple to give it back.
+fn fast_val(vals:List[Rv],kl:Kills,v:Int,kd:Int)->Rv{
+if kd>=32{
+return fast_bin(kd-32,vals[kl.oa[v]],vals[kl.ob[v]],kl,v)
+}else if kd==4{
+match vals[kl.oa[v]]{
+RList(xs)=>{
+match vals[kl.ob[v]]{
+RInt(i)=>{
+if i>=0 and i<xs.len(){
+return xs[i]
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}else if kd==5{
+match vals[kl.oa[v]]{
+RList(xs)=>return mki(kl,xs.len())
+_=>{}
+}
+}else if kd==9{
+let a0=vals[kl.oa[v]]
+match a0{
+RInt(x)=>{
+if x>=kl.lo[v]and x<=kl.hi[v]{
+return a0
+}
+}
+_=>{}
+}
+}else if kd==11{
+match vals[kl.oa[v]]{
+RAgg(xs)=>return xs[kl.ob[v]]
+_=>{}
+}
+}else if kd==12{
+match vals[kl.oa[v]]{
+RVariant(t,_)=>return mki(kl,t)
+_=>{}
+}
+}else if kd==13{
+match vals[kl.oa[v]]{
+RStr(t)=>return mki(kl,t.byte_len())
+_=>{}
+}
+}else if kd==14{
+match vals[kl.oa[v]]{
+RStr(t)=>{
+match vals[kl.ob[v]]{
+RInt(i)=>{
+if i>=0 and i<t.byte_len(){
+return mki(kl,t.byte_at(i))
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}else if kd>=22 and kd<=24{
+let x=int_pattern(vals[kl.oa[v]])
+let y=int_pattern(vals[kl.ob[v]])
+let r=if kd==22{wide.wadd(x,y)}else if kd==23{wide.wsub(x,y)}else{wide.mul128(x,y).1}
+return wrap_to(r,kl.its[v])
+}
+Rv.RUnit
+}
+/// The index of the case of a `switch` that matches `k`, or the number of cases.
+fn switch_index(cases:List[(Int,Int)],k:Int)->Int{
+for ci in 0..cases.len(){
+if cases[ci].0==k{
+return ci
+}
+}
+cases.len()
+}
+fn edge_plan(f:sir.Func)->List[Int]{
+var safe=zeros(f.blocks.len())
+for bi in 0..f.blocks.len(){
+match f.blocks[bi].term{
+some(t)=>{
+match t{
+TJump(to,a)=>{
+if edge_inorder(f.blocks[to].params,a){
+safe.set(bi,1)
+}
+}
+TBranch(_,t1,a1,e1,a2)=>{
+var sf=0
+if edge_inorder(f.blocks[t1].params,a1){
+sf=1
+}
+if edge_inorder(f.blocks[e1].params,a2){
+sf=sf|2
+}
+safe.set(bi,sf)
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+safe
+}
+/// Whether a jump's arguments can be moved to its target's parameters one at a time, in order: as many as the parameters, and no argument is a
+/// parameter that an earlier move wrote.
+fn edge_inorder(ps:List[Int],a:List[Int])->Bool{
+if ps.len()!=a.len(){
+return false
+}
+for j in 1..a.len(){
+for k in 0..j{
+if ps[k]==a[j]{
+return false
+}
+}
+}
+true
+}
+fn small_table()->List[Rv]{
+var out:List[Rv]=List.with_capacity(1282)
+for i in 0..1280{
+out.push(Rv.RInt(i-256))
+}
+out.push(Rv.RBool(false))
+out.push(Rv.RBool(true))
+out
+}
+fn mki(kl:Kills,r:Int)->Rv{
+if r>=-256 and r<1024{
+return kl.small[r+256]
+}
+Rv.RInt(r)
+}
+fn mkb(kl:Kills,c:Bool)->Rv{
+if c{
+return kl.small[1281]
+}
+kl.small[1280]
+}
+/// The result of an operator on two values when both are `RInt` (of a type with the range `kl.lo[v]` to `kl.hi[v]`, `kl.bits[v]` wide) or both
+/// `RFloat`, as `bin_op` computes it; `RUnit` (no operator has that result) when the general code has to decide: other values, a result
+/// out of range, an error.
+fn fast_bin(op:Int,x:Rv,y:Rv,kl:Kills,v:Int)->Rv{
+match x{
+RInt(a)=>{
+match y{
+RInt(b)=>{
+if op>=10{
+if op==12{
+return mkb(kl,a<b)
+}else if op==10{
+return mkb(kl,a==b)
+}else if op==13{
+return mkb(kl,a<=b)
+}else if op==14{
+return mkb(kl,a>b)
+}else if op==15{
+return mkb(kl,a>=b)
+}else{
+return mkb(kl,a!=b)
+}
+}
+if op==0{
+if half(a)and half(b){
+let r=a+b
+if r>=kl.lo[v]and r<=kl.hi[v]{
+return mki(kl,r)
+}
+}
+}else if op==1{
+if half(a)and half(b){
+let r=a-b
+if r>=kl.lo[v]and r<=kl.hi[v]{
+return mki(kl,r)
+}
+}
+}else if op==2{
+if small(a)and small(b){
+let r=a*b
+if r>=kl.lo[v]and r<=kl.hi[v]{
+return mki(kl,r)
+}
+}
+}else if op==5{
+let r=a&b
+if r>=0 or kl.lo[v]<0{
+return mki(kl,r)
+}
+}else if op==9{
+if b>=0 and b<kl.bits[v]{
+return mki(kl,a>>b)
+}
+}else if op==3{
+if b>0{
+let r=a/b
+if r>=kl.lo[v]and r<=kl.hi[v]{
+return mki(kl,r)
+}
+}
+}else if op==4{
+if b>0{
+let r=a%b
+if r>=kl.lo[v]and r<=kl.hi[v]{
+return mki(kl,r)
+}
+}
+}else if op==6{
+let r=a|b
+if r>=0 or kl.lo[v]<0{
+return mki(kl,r)
+}
+}else if op==7{
+let r=a^b
+if r>=0 or kl.lo[v]<0{
+return mki(kl,r)
+}
+}else if op==8{
+if kl.bits[v]==64 and kl.lo[v]<0 and b>=0 and b<64{
+return mki(kl,a<<b)
+}
+}
+}
+_=>{}
+}
+}
+RFloat(a)=>{
+match y{
+RFloat(b)=>{
+if op==0{
+return Rv.RFloat(a+b)
+}else if op==2{
+return Rv.RFloat(a*b)
+}else if op==1{
+return Rv.RFloat(a-b)
+}else if op==12{
+return mkb(kl,a<b)
+}else if op==14{
+return mkb(kl,a>b)
+}else if op==3{
+return Rv.RFloat(a/b)
+}else if op==13{
+return mkb(kl,a<=b)
+}else if op==15{
+return mkb(kl,a>=b)
+}else if op==10{
+return mkb(kl,a==b)
+}else if op==11{
+return mkb(kl,a!=b)
+}else if op==4{
+return Rv.RFloat(a%b)
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+Rv.RUnit
+}
+/// `And`, `Or`, `Xor` (5 to 7), `Shl` and `Shr` (8, 9) of a `U64` on bit patterns, where `fast_bin` has no answer because an operand is
+/// `RBig` (a value above the largest `Int`) or the result is: as `int_op` computes it; `RUnit` when the general code has to decide.
+fn fast_wide(op:Int,x:Rv,y:Rv)->Rv{
+if op<=7{
+if is_int(x)and is_int(y){
+let a=int_pattern(x)
+let b=int_pattern(y)
+if op==5{
+return mk_unsigned(a&b)
+}else if op==6{
+return mk_unsigned(a|b)
+}
+return mk_unsigned(a^b)
+}
+return Rv.RUnit
+}
+match y{
+RInt(b)=>{
+if b>=0 and b<64{
+if op==8{
+return mk_unsigned(int_pattern(x)<<b)
+}
+match x{
+RBig(p)=>{
+if b==0{
+return x
+}
+return Rv.RInt((p>>b)&((1<<(64-b)).wrap_sub(1)))
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+Rv.RUnit
+}
+/// The shortcut of the instruction `v` (code `kd` of the plan `kl`), when it applies: whether it did the instruction (its result is in
+/// `vals`). Out of `run` so that the frame of `run`, which every interpreted call keeps on the stack, is not made larger by it.
+fn fast_step(mut vals:List[Rv],kl:Kills,v:Int,kd:Int)->Bool{
+if kd>=32{
+let fr=fast_bin(kd-32,vals[kl.oa[v]],vals[kl.ob[v]],kl,v)
+match fr{
+RUnit=>{
+if kd>=37 and kd<=41 and kl.bits[v]==64 and kl.lo[v]==0{
+let wr=fast_wide(kd-32,vals[kl.oa[v]],vals[kl.ob[v]])
+match wr{
+RUnit=>{}
+_=>{
+vals.set(v,wr)
+return true
+}
+}
+}
+}
+_=>{
+vals.set(v,fr)
+return true
+}
+}
+}else if kd==2{
+return true
+}else if kd==3{
+if(kl.insts[v]&1)==1{
+vals.set(kl.oa[v],Rv.RUnit)
+}
+return true
+}else if kd==4{
+match vals[kl.oa[v]]{
+RList(xs)=>{
+match vals[kl.ob[v]]{
+RInt(i)=>{
+if i>=0 and i<xs.len(){
+let r=xs[i]
+if(kl.insts[v]&1)==1{
+vals.set(kl.oa[v],Rv.RUnit)
+}
+vals.set(v,r)
+return true
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}else if kd==5{
+match vals[kl.oa[v]]{
+RList(xs)=>{
+let n=xs.len()
+if(kl.insts[v]&1)==1{
+vals.set(kl.oa[v],Rv.RUnit)
+}
+vals.set(v,Rv.RInt(n))
+return true
+}
+_=>{}
+}
+}else if kd==6 or kd==7{
+// `List.set` and `Buf.set`: the list is taken out of its slot first when this is its last use, so that it is updated in place.
+match vals[kl.ob[v]]{
+RInt(i)=>{
+let at=kl.oa[v]
+let recv=take_one(mut vals,at,(kl.insts[v]&1)==1)
+match recv{
+RList(xs)=>{
+if i>=0 and i<xs.len(){
+let nv=take_one(mut vals,kl.oc[v],(kl.insts[v]&4)==4)
+var ys=xs
+ys.set(i,nv)
+vals.set(v,Rv.RList(ys))
+return true
+}
+vals.set(at,Rv.RList(xs))
+}
+other=>vals.set(at,other)
+}
+}
+_=>{}
+}
+}else if kd==18{
+// `List.fld.K` (`opt.elemfld`): the field of an element of the list.
+match vals[kl.oa[v]]{
+RList(xs)=>{
+match vals[kl.ob[v]]{
+RInt(i)=>{
+if i>=0 and i<xs.len(){
+match xs[i]{
+RAgg(fs)=>{
+let r=fs[kl.bits[v]]
+if(kl.insts[v]&1)==1{
+vals.set(kl.oa[v],Rv.RUnit)
+}
+vals.set(v,r)
+return true
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}else if kd==19{
+// `List.setfld.K` (`opt.elemfld`): the list with a field of one element replaced; the list is taken out of its slot at its last use, as `List.set` does.
+match vals[kl.ob[v]]{
+RInt(i)=>{
+let at=kl.oa[v]
+let recv=take_one(mut vals,at,(kl.insts[v]&1)==1)
+match recv{
+RList(xs)=>{
+if i>=0 and i<xs.len(){
+match xs[i]{
+RAgg(fs)=>{
+let nv=take_one(mut vals,kl.oc[v],(kl.insts[v]&4)==4)
+var es=fs
+es.set(kl.bits[v],nv)
+var ys=xs
+ys.set(i,Rv.RAgg(es))
+vals.set(v,Rv.RList(ys))
+return true
+}
+_=>{}
+}
+}
+vals.set(at,Rv.RList(xs))
+}
+other=>vals.set(at,other)
+}
+}
+_=>{}
+}
+}else if kd==8{
+let at=kl.oa[v]
+let recv=take_one(mut vals,at,(kl.insts[v]&1)==1)
+match recv{
+RList(xs)=>{
+let nv=take_one(mut vals,kl.ob[v],(kl.insts[v]&2)==2)
+var ys=xs
+ys.push(nv)
+vals.set(v,Rv.RList(ys))
+return true
+}
+other=>vals.set(at,other)
+}
+}else if kd==9{
+let a0=vals[kl.oa[v]]
+match a0{
+RInt(x)=>{
+if x>=kl.lo[v]and x<=kl.hi[v]{
+if(kl.insts[v]&1)==1{
+vals.set(kl.oa[v],Rv.RUnit)
+}
+vals.set(v,a0)
+return true
+}
+}
+_=>{}
+}
+}else if kd==10{
+let a0=vals[kl.oa[v]]
+match a0{
+RInt(x)=>{
+if(kl.insts[v]&1)==1{
+vals.set(kl.oa[v],Rv.RUnit)
+}
+vals.set(v,Rv.RFloat(x.to[Float]()))
+return true
+}
+RFloat(_)=>{
+if(kl.insts[v]&1)==1{
+vals.set(kl.oa[v],Rv.RUnit)
+}
+vals.set(v,a0)
+return true
+}
+_=>{}
+}
+}else if kd==11{
+match vals[kl.oa[v]]{
+RAgg(xs)=>{
+let r=xs[kl.ob[v]]
+if(kl.insts[v]&1)==1{
+vals.set(kl.oa[v],Rv.RUnit)
+}
+vals.set(v,r)
+return true
+}
+_=>{}
+}
+}else if kd==12{
+match vals[kl.oa[v]]{
+RVariant(t,_)=>{
+vals.set(v,Rv.RInt(t))
+return true
+}
+_=>{}
+}
+}else if kd==15{
+match vals[kl.oa[v]]{
+RBool(t)=>{
+if kl.ob[v]==1{
+vals.set(v,Rv.RBool(not t))
+return true
+}
+}
+RFloat(t)=>{
+if kl.ob[v]==0{
+vals.set(v,Rv.RFloat(-t))
+return true
+}
+}
+RInt(t)=>{
+if kl.ob[v]==0 and t!=wide.MIN_INT{
+let r=-t
+if r>=kl.lo[v]and r<=kl.hi[v]{
+vals.set(v,Rv.RInt(r))
+return true
+}
+}
+}
+_=>{}
+}
+}else if kd==16 or kd==17{
+let xs=kl.lists[v]
+var parts:List[Rv]=List.with_capacity(xs.len())
+for x in xs{
+parts.push(vals[x])
+}
+if kd==16{
+vals.set(v,Rv.RAgg(parts))
+}else{
+vals.set(v,Rv.RVariant(kl.ob[v],parts))
+}
+return true
+}else if kd>=22 and kd<=24{
+let x=int_pattern(vals[kl.oa[v]])
+let y=int_pattern(vals[kl.ob[v]])
+let r=if kd==22{wide.wadd(x,y)}else if kd==23{wide.wsub(x,y)}else{wide.mul128(x,y).1}
+vals.set(v,wrap_to(r,kl.its[v]))
+return true
+}else if kd==25{
+match vals[kl.oa[v]]{
+RFloat(t)=>{
+vals.set(v,Rv.RInt(t.bits()))
+return true
+}
+_=>{}
+}
+}else if kd==26{
+vals.set(v,Rv.RFloat(Float.from_bits(int_pattern(vals[kl.oa[v]]))))
+return true
+}else if kd==27{
+match vals[kl.oa[v]]{
+RFloat(t)=>{
+vals.set(v,Rv.RFloat(math.sqrt(t)))
+return true
+}
+_=>{}
+}
+}else if kd==30{
+match vals[kl.oa[v]]{
+RVariant(_,xs)=>{
+let r=xs[kl.ob[v]]
+vals.set(v,r)
+return true
+}
+_=>{}
+}
+}else if kd==28{
+// `take_field`: the struct gives the field up and keeps its place, as the general code below does.
+let at=kl.oa[v]
+let agg=take_one(mut vals,at,true)
+match agg{
+RAgg(xs)=>{
+var ys=xs
+let field=ys[kl.ob[v]]
+ys.set(kl.ob[v],Rv.RUnit)
+vals.set(at,Rv.RAgg(ys))
+vals.set(v,field)
+return true
+}
+other=>vals.set(at,other)
+}
+}else if kd==29{
+let at=kl.oa[v]
+var shaped=false
+match vals[at]{
+RAgg(_)=>shaped=true
+_=>{}
+}
+if shaped{
+let agg=take_one(mut vals,at,(kl.insts[v]&1)==1)
+let val=take_one(mut vals,kl.oc[v],(kl.insts[v]&2)==2)
+match agg{
+RAgg(xs)=>{
+var ys=xs
+ys.set(kl.ob[v],val)
+vals.set(v,Rv.RAgg(ys))
+return true
+}
+_=>{}
+}
+}
+}else if kd==13{
+match vals[kl.oa[v]]{
+RStr(t)=>{
+if(kl.insts[v]&1)==1{
+vals.set(kl.oa[v],Rv.RUnit)
+}
+vals.set(v,Rv.RInt(t.byte_len()))
+return true
+}
+_=>{}
+}
+}else if kd==14{
+match vals[kl.oa[v]]{
+RStr(t)=>{
+match vals[kl.ob[v]]{
+RInt(i)=>{
+if i>=0 and i<t.byte_len(){
+if(kl.insts[v]&1)==1{
+vals.set(kl.oa[v],Rv.RUnit)
+}
+vals.set(v,Rv.RInt(t.byte_at(i)))
+return true
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+false
+}
+/// The values `xs` read from `vals`; those in `mask` are moved out instead of copied.
+/// The instructions of `run` that only move values about (fields, tuples, `drop`, `reuse`), out of `run` so that its frame, which every interpreted
+/// call keeps on the stack, stays small.
+fn data_inst(mut vals:List[Rv],kl:Kills,v:Int,inst:sir.Inst)->Res[Rv,Str]{
+let mask=kl.insts[v]
+let r=match inst{
+ITupleGet(x,i)=>{
+let agg=take_one(mut vals,x,(mask&1)==1)
+field_of(agg,i)?
+}
+IField(x,i)=>{
+let agg=take_one(mut vals,x,(mask&1)==1)
+field_of(agg,i)?
+}
+// A dying struct (and value) are handed over, so a unique struct is updated in place.
+ISetField(x,i,y)=>{
+let agg=take_one(mut vals,x,(mask&1)==1)
+let val=take_one(mut vals,y,(mask&2)==2)
+set_field(agg,i,val)?
+}
+IPutField(x,i,y)=>{
+let agg=take_one(mut vals,x,(mask&1)==1)
+let val=take_one(mut vals,y,(mask&2)==2)
+set_field(agg,i,val)?
+}
+// `take_field` takes the reference over (the struct gives the field up until `put_field`), so the
+// field is not shared with it, as natively.
+ITakeField(x,i)=>{
+let agg=take_one(mut vals,x,true)
+match agg{
+RAgg(xs)=>{
+var ys=xs
+let field=ys[i]
+ys.set(i,Rv.RUnit)
+vals.set(x,Rv.RAgg(ys))
+field
+}
+other=>{
+vals.set(x,other)
+field_of(other,i)?
+}
+}
+}
+IDrop(x)=>{
+// Letting go of its last use keeps what it shared unique; a value still read afterwards (the state machines
+// of `coro` `dup` a parameter and `drop` it again before returning it) stays.
+if(mask&1)==1{
+vals.set(x,Rv.RUnit)
+}
+Rv.RUnit
+}
+IReuse(x,_,i,xs)=>{
+let built=Rv.RVariant(i,xs.map(|y|vals[y]))
+vals.set(x,Rv.RUnit)
+built
+}
+_=>Rv.RUnit
+}
+ok(r)
+}
+fn gather(mut vals:List[Rv],xs:List[Int],mask:Int,offset:Int)->List[Rv]{
+var out:List[Rv]=List.with_capacity(xs.len())
+for k in 0..xs.len(){
+let x=xs[k]
+if offset+k<32 and((mask>>(offset+k))&1)==1{
+out.push(vals[x])
+vals.set(x,Rv.RUnit)
+}else{
+out.push(vals[x])
+}
+}
+out
+}
+/// The value `x` of `vals` as `gather` takes the argument `pos`: moved out when it is in `mask`.
+fn pick(mut vals:List[Rv],x:Int,mask:Int,pos:Int)->Rv{
+let v=vals[x]
+if pos<32 and((mask>>pos)&1)==1{
+vals.set(x,Rv.RUnit)
+}
+v
+}
+/// What a jump passes goes to the parameters of its target, all read before any is written. As the target takes as many as it is given (the
+/// verifier checks it), up to three are moved one by one; the rest through a list as `gather` makes it.
+fn transfer(mut vals:List[Rv],params:List[Int],xs:List[Int],mask:Int,offset:Int){
+let n=xs.len()
+if n!=params.len()or n>3{
+let incoming=gather(mut vals,xs,mask,offset)
+for k in 0..params.len(){
+if k<incoming.len(){
+vals.set(params[k],incoming[k])
+}
+}
+return
+}
+if n==0{
+return
+}
+let v0=pick(mut vals,xs[0],mask,offset)
+if n==1{
+vals.set(params[0],v0)
+return
+}
+let v1=pick(mut vals,xs[1],mask,offset+1)
+if n==2{
+vals.set(params[0],v0)
+vals.set(params[1],v1)
+return
+}
+let v2=pick(mut vals,xs[2],mask,offset+2)
+vals.set(params[0],v0)
+vals.set(params[1],v1)
+vals.set(params[2],v2)
+}
+fn take_one(mut vals:List[Rv],x:Int,kill:Bool)->Rv{
+let v=vals[x]
+if kill{
+vals.set(x,Rv.RUnit)
+}
+v
+}
+impl Interp{
+/// Forget what a run left behind (memory, tables, the trace), keeping what the interpreter learned about the
+/// functions.
+pub fn reset(mut self){
+self.depth=0
+self.mem=[]
+self.memo=Map.new()
+self.frames=[]
+self.global=0
+self.boxes=[]
+self.free_boxes=[]
+self.contained=0
+self.held=[]
+// A test that failed inside `with fs = ...` left the replacement in place.
+self.fakes=[0,0,0,0,0,0,0]
+self.fast_off=false
+}
+/// `--keep-fs` (9.233): the memory file system of `fs` the last run left, as the value the program holds (the empty list: none): the one still installed
+/// when the run failed inside a `with fs = ...` block, else the outermost one that was left while `keep_on`.
+pub fn left_fs(self)->List[Rv]{
+if self.fakes[0]>=1 and self.fakes[0]<=self.boxes.len(){
+return [self.boxes[self.fakes[0]-1]]
+}
+self.kept_fs
+}
+/// Counts the edges of the runs that follow (`cov`), from a clean map.
+pub fn cover_on(mut self){
+self.cov_on=true
+self.cov_edges=true
+self.cov=zeros(COV_SIZE)
+self.cov_hit=[]
+self.cov_prev=0
+self.cov_ids=self.funcs.map(|f|sir.name_hash(f.name))
+}
+/// Clears the counters the last run touched.
+pub fn cover_clear(mut self){
+for i in self.cov_hit{
+self.cov.set(i,0)
+}
+self.cov_hit=[]
+self.cov_prev=0
+}
+/// Counts how often each block runs and where each branch goes, from zero (`tally`, `tally_out`).
+pub fn tally_start(mut self){
+self.cov_on=true
+self.tally_on=true
+var base:List[Int]=[]
+var n=0
+for f in self.funcs{
+base.push(n)
+n+=f.blocks.len()
+}
+self.tally_base=base
+self.tally=zeros(n)
+self.tally_out=Map.new()
+}
+fn count_out(mut self,fid:Int,block:Int,outcome:Int){
+let key=(self.tally_base[fid]+block)*4096+(if outcome>4095{4095}else{outcome})
+let _old=self.tally_out.insert(key,self.tally_out.get(key).unwrap_or(0)+1)
+}
+fn cover(mut self,fid:Int,block:Int){
+if self.tally_on{
+let k=self.tally_base[fid]+block
+self.tally.set(k,self.tally[k]+1)
+}
+if not self.cov_edges{
+return
+}
+let h=self.cov_ids[fid]*2654435761+block*40503
+let cur=(h^(h>>16))&65535
+let i=(cur^self.cov_prev)&65535
+let c=self.cov[i]
+if c==0{
+self.cov_hit.push(i)
+}
+if c<255{
+self.cov.set(i,c+1)
+}
+self.cov_prev=cur>>1
+}
+pub fn call(mut self,fid:Int,own args:List[Rv])->Res[Rv,Str]{
+if self.depth>=self.max_depth{
+return err("stack overflow: recursion too deep")
+}
+self.depth+=1
+let r=self.run(fid,own args)
+self.depth-=1
+match r{
+err(_)=>{
+if not self.pure and not sir.hidden_in_traces(self.funcs[fid].name){
+self.frames.push(self.funcs[fid].name)
+}
+}
+ok(_)=>{}
+}
+r
+}
+fn kills_of(mut self,fid:Int)->Kills{
+match self.kills[fid]{
+some(k)=>return k
+none=>{}
+}
+var k=dead_args(self.funcs[fid])
+if self.small.len()==0{
+self.small=small_table()
+}
+k.small=self.small
+if self.copy_all{
+k.insts=zeros(self.funcs[fid].values.len())
+k.terms=zeros(self.funcs[fid].blocks.len())
+}
+self.kills.set(fid,some(k))
+k
+}
+fn builtin_at(mut self,site:BSite,name:Str,own av:List[Rv],ret:types.Ty)->Res[Rv,Str]{
+if site.plain{
+return self.builtin_named(site.name,own av,site.tys,ret)
+}
+self.builtin(site.class,name,own av,site.tys,ret)
+}
+fn run(mut self,fid:Int,own args:List[Rv])->Res[Rv,Str]{
+let f=self.funcs[fid]
+let kl=self.kills_of(fid)
+var vals:List[Rv]=kl.blank
+var block=0
+var incoming=args
+let no_args:List[Rv]=[]
+if self.cov_on{
+self.cover(fid,0)
+}
+loop{
+// A block counts too, so that a loop with nothing in it (`while true{}`) still runs out of budget.
+if self.fuel==0{
+return err("evaluation budget exhausted")
+}
+self.fuel-=1
+let b=f.blocks[block]
+if incoming.len()>0{
+for k in 0..b.params.len(){
+if k<incoming.len(){
+vals.set(b.params[k],incoming[k])
+incoming.set(k,Rv.RUnit)
+}
+}
+incoming=no_args
+}
+for v in b.insts{
+if self.fuel==0{
+return err("evaluation budget exhausted")
+}
+self.fuel-=1
+let kd=kl.kind[v]
+if kd==1{
+vals.set(v,kl.consts[v])
+continue
+}
+if kd!=0{
+let r=fast_val(vals,kl,v,kd)
+match r{
+RUnit=>{}
+_=>{
+if kl.pv[v]==1 and(kl.insts[v]&1)==1{
+vals.set(kl.oa[v],Rv.RUnit)
+}
+vals.set(v,r)
+continue
+}
+}
+if fast_step(mut vals,kl,v,kd){
+continue
+}
+}
+match f.values[v].def{
+DInst(inst)=>{
+let mask=kl.insts[v]
+let r=match inst{
+ICall(callee,xs)=>{
+var av=gather(mut vals,xs,mask,0)
+self.call(callee,own av)?
+}
+ICallIndirect(c,xs)=>{
+var av=gather(mut vals,xs,0,0)
+self.call_closure(vals[c],own av)?
+}
+IBuiltin(name,xs)=>{
+var av=gather(mut vals,xs,mask,0)
+self.builtin_at(kl.sites[v],name,own av,f.values[v].ty)?
+}
+ITupleGet(_,_)=>data_inst(mut vals,kl,v,inst)?
+IField(_,_)=>data_inst(mut vals,kl,v,inst)?
+ISetField(_,_,_)=>data_inst(mut vals,kl,v,inst)?
+IPutField(_,_,_)=>data_inst(mut vals,kl,v,inst)?
+ITakeField(_,_)=>data_inst(mut vals,kl,v,inst)?
+IDrop(_)=>data_inst(mut vals,kl,v,inst)?
+IReuse(_,_,_,_)=>data_inst(mut vals,kl,v,inst)?
+_=>self.simple(f,inst,v,vals)?
+}
+vals.set(v,r)
+}
+DParam(_,_)=>{}
+}
+}
+let term=match b.term{
+some(t)=>t
+none=>return err("block without a terminator")
+}
+let tmask=kl.terms[block]
+var jt=-1
+var jargs:List[Int]=[]
+var jm=1
+match term{
+TJump(t,a)=>{
+jt=t
+jargs=a
+}
+TBranch(c,t,ta,e,ea)=>{
+match vals[c]{
+RBool(cond)=>{
+if self.tally_on{
+self.count_out(fid,block,if cond{1}else{0})
+}
+jm=5
+if cond{
+jt=t
+jargs=ta
+}else{
+jt=e
+jargs=ea
+jm=2+4*(1+ta.len())
+}
+}
+_=>return err("branch on a non-boolean")
+}
+}
+TSwitch(v,cases,d)=>{
+var k=0
+match vals[v]{
+RInt(n)=>k=n
+RBig(n)=>k=n
+RChar(n)=>k=n
+_=>return err("switch on a non-integer")
+}
+let out=switch_index(cases,k)
+if self.tally_on{
+self.count_out(fid,block,out)
+}
+block=if out<cases.len(){cases[out].1}else{d}
+if self.cov_on{
+self.cover(fid,block)
+}
+}
+TReturn(v)=>return ok(vals[v])
+TTrap(m,_)=>return err(m)
+TUnreachable=>return err("entered unreachable code")
+}
+if jt>=0{
+// What the jump passes goes to the parameters of its target (`transfer`); moved one at a time when no argument is a parameter written before it.
+let params=f.blocks[jt].params
+if(kl.safe[block]&jm)!=0{
+let joff=jm>>2
+for k in 0..jargs.len(){
+let x=jargs[k]
+let w=vals[x]
+if joff+k<32 and((tmask>>(joff+k))&1)==1{
+vals.set(x,Rv.RUnit)
+}
+vals.set(params[k],w)
+}
+}else{
+transfer(mut vals,params,jargs,tmask,jm>>2)
+}
+block=jt
+if self.cov_on{
+self.cover(fid,block)
+}
+}
+}
+}
+/// What the scheduler of `std.task` (Siqod code) needs from the interpreter: its word, values moved
+/// into words and back, a step of a task that keeps its failure for whoever joins it.
+fn task_op(mut self,name:Str,own a:List[Rv])->Res[Rv,Str]{
+// The operations the scheduler makes most often come first: a name is found by comparing with the arms in turn.
+match name{
+"task.sys_take_word"=>{
+let w=self.global
+self.global=0
+ok(Rv.RInt(w))
+}
+"task.sys_put_word"=>{
+self.global=int_arg(a[0])?
+ok(Rv.RUnit)
+}
+"task.sys_box"=>{
+var k=0
+match self.free_boxes.pop(){
+some(free)=>{
+k=free
+self.boxes.set(k,a[0])
+}
+none=>{
+k=self.boxes.len()
+self.boxes.push(a[0])
+}
+}
+ok(Rv.RInt(k+1))
+}
+"task.sys_unbox"=>{
+let k=int_arg(a[0])?
+if k<=0 or k>self.boxes.len(){
+return err("unbox of an empty word")
+}
+let v=self.boxes[k-1]
+self.boxes.set(k-1,Rv.RUnit)
+self.free_boxes.push(k-1)
+ok(v)
+}
+"task.sys_worker"=>ok(Rv.RInt(0))
+"task.sys_idle"=>ok(Rv.RUnit)
+"task.sys_wake_idle"|"task.sys_wait"=>ok(Rv.RUnit)
+"task.sys_global"=>ok(Rv.RInt(self.global))
+"task.sys_cancel_flag"=>ok(Rv.RInt(self.cancel_flag))
+"task.sys_set_cancel_flag"=>{
+self.cancel_flag=int_arg(a[0])?
+ok(Rv.RUnit)
+}
+// Waiting for sockets and the clock are the host's.
+"task.sys_poll"|"task.sys_now"|"task.sys_pause"|"task.sys_sim_draw"=>{
+let hook=self.host
+hook(name,a)
+}
+// No epoll under the interpreter: the scheduler polls.
+"task.sys_epoll_new"|"task.sys_epoll_arm"=>ok(Rv.RInt(-1))
+"task.sys_epoll_wait"=>ok(Rv.RList([]))
+"task.sys_set_global"=>{
+self.global=int_arg(a[0])?
+ok(Rv.RUnit)
+}
+// One thread here: a thread's closure runs at once, its handle holds the result; the scheduler's word is
+// taken by reading it.
+"task.sys_thread"=>{
+let r=self.call_closure(a[0],own[Rv.RVariant(0,[])])?
+self.task_op("task.sys_box",own[r])
+}
+"task.sys_thread_join"=>self.task_op("task.sys_unbox",own a)
+"task.sys_threads"=>ok(Rv.RInt(1))
+"bench.sys_opaque"=>ok(a[0])
+"prof.frame"=>ok(Rv.RUnit)
+"bench.sys_allocs"|"bench.sys_alloc_bytes"=>ok(Rv.RInt(0))
+"perf.sys_call"=>ok(Rv.RInt(-38))
+"task.sys_threads_set"=>ok(Rv.RInt(0))
+"task.sys_hosted"=>ok(Rv.RInt(0))
+"task.sys_wake_gen"|"task.sys_can_wait"=>ok(Rv.RInt(0))
+"task.sys_send_box"=>self.task_op("task.sys_box",own a)
+"task.sys_share_all"=>ok(Rv.RUnit)
+// A trap in a task ends the program at once, as it does natively (9.342): the unit of failure is the program. The
+// step is a plain call; its error runs up through the scheduler to the top, with the trace of the failed task.
+// (`failures` and `sys_rethrow` are for a failure that is kept as a value: a task under `task.supervise`, 9.346.)
+"task.sys_try_step"=>{
+let contained=match a[3]{
+RBool(b)=>b
+_=>false
+}
+if not contained{
+return self.call_closure(a[0],own[a[1],a[2]])
+}
+// A task under `task.supervise`: its trap is kept as a value (a boxed `(message, where, trace)` in the result, `-2 - word`).
+let saved=self.frames
+self.frames=[]
+let mark=self.held.len()
+self.contained+=1
+let r=self.call_closure(a[0],own[a[1],a[2]])
+self.contained-=1
+match r{
+ok(x)=>{
+self.frames=saved
+ok(x)
+}
+err(msg)=>{
+// What no task can survive ends the program as it does without a supervisor (9.349, 9.348): a stack overflow, running out of memory, the
+// scheduler's word held (its state is gone), a `Shared` value being changed in place.
+var ends=msg.starts_with("stack overflow")or msg.starts_with("out of memory")or self.global==0
+for i in mark..self.held.len(){
+if self.held[i].2{
+ends=true
+}
+}
+if ends{
+return err(msg)
+}
+// A borrowing `Shared` method gives the value back and lets the lock go before the failure is kept.
+var i=self.held.len()
+while i>mark{
+i-=1
+let h=self.held[i]
+self.cells.set(h.0,h.1)
+self.locked.set(h.0,false)
+}
+while self.held.len()>mark{
+let _gone=self.held.pop()
+}
+var trace:List[Rv]=[]
+for fr in self.frames{
+trace.push(Rv.RStr(fr))
+}
+let at=if self.frames.is_empty(){""}else{self.frames[0]}
+let w=int_arg(self.task_op("task.sys_box",own[Rv.RAgg([Rv.RStr(msg),Rv.RStr(at),Rv.RList(trace)])])?)?
+self.frames=saved
+ok(Rv.RInt(-2-w))
+}
+}
+}
+"task.sys_rethrow"=>{
+let w=int_arg(a[0])?
+if w==0{
+return err("a task failed")
+}
+let failure=self.task_op("task.sys_unbox",own[a[0]])?
+match failure{
+RAgg(xs)=>{
+var trace:List[Str]=[]
+match xs[2]{
+RList(frames)=>{
+for fr in frames{
+match fr{
+RStr(name)=>trace.push(name)
+_=>{}
+}
+}
+}
+_=>{}
+}
+self.frames=trace
+match xs[0]{
+RStr(msg)=>err(msg)
+_=>err("a task failed")
+}
+}
+_=>err("a task failed")
+}
+}
+"task.sys_fail"=>{
+match a[0]{
+RStr(msg)=>err(msg)
+_=>err("a task failed")
+}
+}
+_=>err("`{name}` is not available")
+}
+}
+/// `Shared[T]` and `Atomic[T]`: one thread here, so a lock found held is held by a task that waits.
+fn cell_op(mut self,name:Str,own a:List[Rv])->Res[Rv,Str]{
+if name=="Shared.new"or name=="Atomic.new"{
+self.cells.push(a[0])
+self.locked.push(false)
+return ok(Rv.RInt(self.cells.len()-1))
+}
+let k=int_arg(a[0])?
+if k<0 or k>=self.cells.len(){
+return err("a `Shared` or `Atomic` value that was never made")
+}
+match name{
+"Shared.sys_take"|"Shared.sys_take_in_place"=>{
+if self.locked[k]{
+return err("deadlock: a `Shared` value is locked by a task that waits")
+}
+self.locked.set(k,true)
+let v=self.cells[k]
+if self.contained>0{
+// Under a supervisor: a change in place (`lock`, `update_owned`: the closure's last parameter is lent mutably or owned) cannot be undone, the
+// others work on a borrowed or copied value, which stays in the cell's place here so that a trap can give it back (9.348).
+// (The cells the compiler makes for an outer `var` that a closure changes are taken with the cell itself as `a[1]`: they are the failed task's own,
+// nobody reads them again, and they are not registered.)
+match a[1]{
+RClosure(fid,_)=>{
+let f=self.funcs[fid]
+let n=f.params.len()
+let in_place=n>0 and(f.mut_params.contains(n-1)or not f.borrowed[n-1])
+self.held.push((k,if in_place{Rv.RUnit}else{v},in_place))
+}
+_=>{}
+}
+}
+self.cells.set(k,Rv.RUnit)
+ok(v)
+}
+"Shared.sys_put"=>{
+self.cells.set(k,a[1])
+self.locked.set(k,false)
+var i=self.held.len()
+while i>0{
+i-=1
+if self.held[i].0==k{
+let _gone=self.held.remove(i)
+break
+}
+}
+ok(Rv.RUnit)
+}
+"Shared.sys_out"=>ok(a[1])
+"Atomic.load"=>ok(self.cells[k])
+"Atomic.store"=>{
+self.cells.set(k,a[1])
+ok(Rv.RUnit)
+}
+"Atomic.swap"=>{
+let old=self.cells[k]
+self.cells.set(k,a[1])
+ok(old)
+}
+"Atomic.compare_exchange"=>{
+let same=word_of(self.cells[k])==word_of(a[1])
+if same{
+self.cells.set(k,a[2])
+}
+ok(Rv.RBool(same))
+}
+"Atomic.add"=>{
+let old=int_arg(self.cells[k])?
+self.cells.set(k,Rv.RInt(old.wrap_add(int_arg(a[1])?)))
+ok(Rv.RInt(old))
+}
+_=>err("`{name}` is not available")
+}
+}
+/// `U8x16.load_buf(b, at)`: the bytes of 16, 8, 4 or 2 elements, the low byte of each first.
+fn buf_load16(self,a:List[Rv],tys:List[types.Ty])->Res[Rv,Str]{
+let xs=rv_items(a[0])?
+let at=int_arg(a[1])?
+let et=types.buf_elem(tys[0]).unwrap_or(types.Ty.TError)
+let size=types.buf_elem_size(et).unwrap_or(8)
+if at<0 or at+16/size>xs.len(){
+return err(oob(if at<0 or at>=xs.len(){at}else{at+16/size-1},xs.len()))
+}
+var out:List[Rv]=[]
+for k in 0..16/size{
+for b in self.encode(xs[at+k],et){
+out.push(Rv.RInt(b))
+}
+}
+ok(Rv.RList(out))
+}
+pub fn call_closure(mut self,c:Rv,own args:List[Rv])->Res[Rv,Str]{
+match c{
+RClosure(fid,caps)=>{
+var all=caps
+for a in args{
+all.push(a)
+}
+self.call(fid,own all)
+}
+_=>err("call of a non-function value")
+}
+}
+fn simple(mut self,f:sir.Func,inst:sir.Inst,me:Int,vals:List[Rv])->Res[Rv,Str]{
+let ty=f.values[me].ty
+match inst{
+IConst(c)=>{
+match c{
+KInt(i)=>{
+if i<0 and ty==types.Ty.TInt(types.IntTy.U64){
+ok(Rv.RBig(i))
+}else{
+ok(Rv.RInt(i))
+}
+}
+KFloat(x)=>ok(Rv.RFloat(x))
+KBool(b)=>ok(Rv.RBool(b))
+KChar(c1)=>ok(Rv.RChar(c1))
+KStr(s)=>ok(Rv.RStr(s))
+KUnit=>ok(Rv.RUnit)
+}
+}
+IBin(op,a,b)=>bin_op(op,vals[a],vals[b],int_ty_of(f.values[a].ty))
+IUn(op,a)=>un_op(op,vals[a],ty)
+ICallExtern(n,_)=>if n.starts_with("host:"){err("`{n.byte_slice(5,n.byte_len())}` is a function of the page (`extern \"host\"`): it runs only on `--target wasm`, in a browser")}else{err("foreign function `{n}` cannot run in the interpreter")}
+IAsm(_,_)=>err("inline `asm` runs only in native code (`siq build`)")
+ITuple(xs)=>ok(Rv.RAgg(xs.map(|x|vals[x])))
+IStruct(_,xs)=>ok(Rv.RAgg(xs.map(|x|vals[x])))
+ITakeField(v,i)=>field_of(vals[v],i)
+ISetField(v,i,x)=>set_field(vals[v],i,vals[x])
+IPutField(v,i,x)=>set_field(vals[v],i,vals[x])
+IVariant(_,i,xs)=>ok(Rv.RVariant(i,xs.map(|x|vals[x])))
+ITag(v)=>{
+match vals[v]{
+RVariant(t,_)=>ok(Rv.RInt(t))
+other=>err("tag of {dbg(other)}")
+}
+}
+IVariantField(v,_,i)=>{
+match vals[v]{
+RVariant(_,xs)=>ok(xs[i])
+other=>err("variant field of {dbg(other)}")
+}
+}
+ITakeVariantField(v,_,i)=>{
+match vals[v]{
+RVariant(_,xs)=>ok(xs[i])
+other=>err("variant field of {dbg(other)}")
+}
+}
+IReuse(_,_,i,xs)=>ok(Rv.RVariant(i,xs.map(|x|vals[x])))
+IClosure(fid,caps)=>ok(Rv.RClosure(fid,caps.map(|x|vals[x])))
+IDup(_)=>ok(Rv.RUnit)
+IDrop(_)=>ok(Rv.RUnit)
+ITupleGet(v,i)=>field_of(vals[v],i)
+IField(v,i)=>field_of(vals[v],i)
+ICall(_,_)=>err("call in the wrong place")
+ICallIndirect(_,_)=>err("call in the wrong place")
+IBuiltin(_,_)=>err("builtin in the wrong place")
+}
+}
+}
+fn field_of(agg:Rv,i:Int)->Res[Rv,Str]{
+match agg{
+RAgg(xs)=>ok(xs[i])
+other=>err("field access on {dbg(other)}")
+}
+}
+fn set_field(agg:Rv,i:Int,x:Rv)->Res[Rv,Str]{
+match agg{
+RAgg(xs)=>{
+var ys=xs
+ys.set(i,x)
+ok(Rv.RAgg(ys))
+}
+other=>err("field update on {dbg(other)}")
+}
+}
+impl Interp{
+// ------------------------------------------------------------ rendering and defaults
+/// Render a value as `Show` does for derived and built-in types.
+pub fn show_str(self,v:Rv,t:types.Ty)->Str{
+self.show_val(v,t,false)
+}
+/// A value as written in a literal: text and characters quoted.
+pub fn show_nested(self,v:Rv,t:types.Ty)->Str{
+self.show_val(v,t,true)
+}
+fn show_all(self,xs:List[Rv],t:types.Ty)->Str{
+var parts:List[Str]=[]
+for x in xs{
+parts.push(self.show_val(x,t,true))
+}
+parts.join(", ")
+}
+fn show_val(self,v:Rv,t:types.Ty,nested:Bool)->Str{
+let handle=types.handle_text(t)
+if handle!=""{
+return handle
+}
+match v{
+RInt(_)=>num_text(v)
+RBig(_)=>num_text(v)
+RFloat(x)=>{
+match t{
+TFloat(fl)=>{
+match fl{
+F32=>"{x.to[F32]()}"
+F64=>"{x}"
+}
+}
+_=>"{x}"
+}
+}
+RBool(b)=>"{b}"
+RChar(c)=>{
+if nested{
+sir.debug_char(c)
+}else{
+"{Char.from_code_unchecked(c)}"
+}
+}
+RStr(x)=>{
+if nested{
+sir.debug_str(x)
+}else{
+x
+}
+}
+RUnit=>"()"
+RList(xs)=>{
+var et=t
+match t{
+TBuiltin(_,args)=>{
+if not args.is_empty(){
+et=args[0]
+}
+}
+_=>{}
+}
+"[{self.show_all(xs, et)}]"
+}
+RAgg(xs)=>{
+match t{
+TTuple(ts)=>{
+var parts:List[Str]=[]
+for i in 0..xs.len(){
+if i<ts.len(){
+parts.push(self.show_val(xs[i],ts[i],true))
+}
+}
+"({parts.join(", ")})"
+}
+TBuiltin(_,_)=>{
+match types.array_of(t){
+some(a)=>{
+var parts:List[Str]=[]
+for x in xs{
+parts.push(self.show_val(x,a.0,true))
+}
+"[{parts.join(", ")}]"
+}
+none=>"?"
+}
+}
+TAdt(id,args)=>{
+let def=self.cx.adts[id]
+let m=adt_map(def,args)
+match def.kind{
+StructKind(fs)=>{
+var parts:List[Str]=[]
+for i in 0..xs.len(){
+if i<fs.len(){
+parts.push("{fs[i].name}: {self.show_val(xs[i], subst_ro(fs[i].ty, m), true)}")
+}
+}
+"{def.name} \{ {parts.join(", ")} \}"
+}
+EnumKind(_)=>""
+}
+}
+_=>"({self.show_all(xs, t)})"
+}
+}
+RVariant(tag,xs)=>{
+match t{
+TAdt(id,args)=>{
+let def=self.cx.adts[id]
+let m=adt_map(def,args)
+match def.kind{
+EnumKind(vs)=>{
+let var_def=vs[tag]
+if var_def.fields.is_empty(){
+return var_def.name
+}
+var parts:List[Str]=[]
+for i in 0..xs.len(){
+if i<var_def.fields.len(){
+let fd=var_def.fields[i]
+let shown=self.show_val(xs[i],subst_ro(fd.ty,m),true)
+if var_def.named{
+parts.push("{fd.name}: {shown}")
+}else{
+parts.push(shown)
+}
+}
+}
+if var_def.named{
+"{var_def.name} \{ {parts.join(", ")} \}"
+}else{
+"{var_def.name}({parts.join(", ")})"
+}
+}
+StructKind(_)=>""
+}
+}
+_=>dbg(v)
+}
+}
+RRange(a,b)=>"{a}..{b}"
+RClosure(_,_)=>"<function>"
+}
+}
+fn default_of(self,t:types.Ty)->Res[Rv,Str]{
+match t{
+TInt(_)=>ok(Rv.RInt(0))
+TFloat(_)=>ok(Rv.RFloat(0.0))
+TBool=>ok(Rv.RBool(false))
+TChar=>ok(Rv.RChar(0))
+TStr=>ok(Rv.RStr(""))
+TBytes=>ok(Rv.RList([]))
+TUnit=>ok(Rv.RUnit)
+TTuple(ts)=>{
+var out:List[Rv]=[]
+for x in ts{
+out.push(self.default_of(x)?)
+}
+ok(Rv.RAgg(out))
+}
+TBuiltin(b,_)=>{
+match b{
+List=>ok(Rv.RList([]))
+Array=>{
+match types.array_of(t){
+some(a)=>{
+var out:List[Rv]=[]
+for _i in 0..a.1{
+out.push(self.default_of(a.0)?)
+}
+ok(Rv.RAgg(out))
+}
+none=>err("this type has no default value")
+}
+}
+_=>err("this type has no default value")
+}
+}
+TAdt(id,args)=>{
+if is_opt(id){
+return ok(opt_none())
+}
+let def=self.cx.adts[id]
+match def.kind{
+StructKind(fs)=>{
+let m=adt_map(def,args)
+var out:List[Rv]=[]
+for fd in fs{
+out.push(self.default_of(subst_ro(fd.ty,m))?)
+}
+ok(Rv.RAgg(out))
+}
+EnumKind(_)=>err("enums have no default value")
+}
+}
+_=>err("this type has no default value")
+}
+}
+/// `x.to[T]()`: integers must fit; floats truncate toward zero and must fit.
+fn convert(self,v:Rv,to:types.Ty)->Res[Rv,Str]{
+match to{
+TFloat(fl)=>{
+var x=0.0
+match v{
+RInt(i)=>{
+match fl{
+F32=>return ok(Rv.RFloat(i.to[F32]().to[Float]()))
+F64=>x=i.to[Float]()
+}
+}
+RBig(p)=>x=big_to_float(p)
+RFloat(y)=>x=y
+_=>return err("cannot convert to {self.cx.show(to)}")
+}
+match fl{
+F32=>ok(Rv.RFloat(x.to[F32]().to[Float]()))
+F64=>ok(Rv.RFloat(x))
+}
+}
+TInt(it)=>{
+match v{
+RInt(_)=>{
+if wide.mag_fits(mag_of_rv(v),it){
+ok(v)
+}else{
+err("{num_text(v)} does not fit in {self.cx.show(to)}")
+}
+}
+RBig(_)=>{
+if wide.mag_fits(mag_of_rv(v),it){
+ok(v)
+}else{
+err("{num_text(v)} does not fit in {self.cx.show(to)}")
+}
+}
+RFloat(x)=>{
+if x-x!=0.0{
+return err("a float does not fit in {self.cx.show(to)}")
+}
+let t=trunc_float(x)
+let hi=int_hi_float(it)
+// For a 64-bit type `hi` is one past the largest value (2^63 and 2^64 are not values), for the others the largest value.
+if t<int_lo_float(it)or t>hi or(t==hi and types.int_bits(it)==64){
+return err("a float does not fit in {self.cx.show(to)}")
+}
+match integral_to_rv(t){
+some(r)=>ok(r)
+none=>err("a float does not fit in {self.cx.show(to)}")
+}
+}
+_=>err("cannot convert to {self.cx.show(to)}")
+}
+}
+_=>err("cannot convert to {self.cx.show(to)}")
+}
+}
+// ------------------------------------------------------------ raw memory
+/// Size of a value stored through a pointer.
+fn scalar(self,t:types.Ty)->Res[Int,Str]{
+match self.cx.mem_size(t){
+some(n)=>ok(n)
+none=>err("`{self.cx.show(t)}` cannot be stored through a pointer; use a number, `Bool`, `Char`, `Ptr` or a `@layout(c)` struct")
+}
+}
+/// Size of the values a `Ptr[T]` points to.
+fn ptr_target(self,ptr:types.Ty)->Res[Int,Str]{
+match ptr{
+TBuiltin(b,args)=>{
+match b{
+Ptr=>return self.scalar(args[0])
+_=>{}
+}
+}
+_=>{}
+}
+err("expected a pointer")
+}
+fn mem_alloc(mut self,size:Int)->Int{
+var at=MEM_BASE
+if not self.mem.is_empty(){
+let last=self.mem[self.mem.len()-1]
+at=(last.addr+last.bytes.len()+16+15)/16*16
+}
+var blank:List[Int]=List.with_capacity(size)
+for _i in 0..size{
+blank.push(0)
+}
+self.mem.push(MemBlock{addr:at,bytes:blank,live:true})
+at
+}
+/// The index of the last block starting at or before `at`, or -1.
+fn mem_find(self,at:Int)->Int{
+var lo=0
+var hi=self.mem.len()
+while lo<hi{
+let mid=(lo+hi)/2
+if self.mem[mid].addr<=at{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+lo-1
+}
+fn mem_free(mut self,at:Int)->Res[(),Str]{
+let i=self.mem_find(at)
+if i>=0 and self.mem[i].addr==at{
+if not self.mem[i].live{
+return err("double free")
+}
+var blk=self.mem[i]
+blk.live=false
+self.mem.set(i,blk)
+return ok(())
+}
+err("free of 0x{at.hex()}, which `alloc` did not return")
+}
+/// The block and offset of the live bytes `at..at + len`.
+fn mem_locate(self,at:Int,len:Int)->Res[(Int,Int),Str]{
+let i=self.mem_find(at)
+if i>=0{
+let blk=self.mem[i]
+if at+len<=blk.addr+blk.bytes.len(){
+if not blk.live{
+return err("use of freed memory at 0x{at.hex()}")
+}
+return ok((i,at-blk.addr))
+}
+}
+err("invalid memory access at 0x{at.hex()}")
+}
+fn mem_read(self,at:Int,len:Int)->Res[List[Int],Str]{
+let loc=self.mem_locate(at,len)?
+let blk=self.mem[loc.0]
+var out:List[Int]=[]
+for k in 0..len{
+out.push(blk.bytes[loc.1+k])
+}
+ok(out)
+}
+fn mem_write(mut self,at:Int,bytes:List[Int])->Res[(),Str]{
+let loc=self.mem_locate(at,bytes.len())?
+var blk=self.mem[loc.0]
+self.mem.set(loc.0,MemBlock{addr:0,bytes:[],live:false})
+for k in 0..bytes.len(){
+blk.bytes.set(loc.1+k,bytes[k])
+}
+self.mem.set(loc.0,blk)
+ok(())
+}
+fn decode(self,bytes:List[Int],t:types.Ty)->Rv{
+match self.cx.c_layout(t){
+some(l)=>{
+var fields:List[Rv]=[]
+for fl in l.fields{
+let size=self.cx.mem_size(fl.1).unwrap_or(8)
+var part:List[Int]=[]
+for k in 0..size{
+part.push(bytes[fl.0+k])
+}
+fields.push(self.decode(part,fl.1))
+}
+return Rv.RAgg(fields)
+}
+none=>{}
+}
+var raw=0
+for k in 0..bytes.len(){
+if k<8{
+raw=raw|(bytes[k]<<(8*k))
+}
+}
+match t{
+TInt(i)=>{
+if is_signed(i){
+let shift=64-types.int_bits(i)
+Rv.RInt((raw<<shift)>>shift)
+}else{
+mk_unsigned(raw)
+}
+}
+TFloat(fl)=>{
+match fl{
+F32=>Rv.RFloat(f32_from_bits(raw&4294967295))
+F64=>Rv.RFloat(Float.from_bits(raw))
+}
+}
+TBool=>Rv.RBool(raw!=0)
+TChar=>{
+let code=raw&4294967295
+if code>1114111 or(code>=55296 and code<=57343){
+Rv.RChar(65533)
+}else{
+Rv.RChar(code)
+}
+}
+_=>mk_unsigned(raw)
+}
+}
+fn encode(self,v:Rv,t:types.Ty)->List[Int]{
+match self.cx.c_layout(t){
+some(l)=>{
+match v{
+RAgg(fs)=>{
+var out:List[Int]=[]
+for _i in 0..l.size{
+out.push(0)
+}
+for k in 0..l.fields.len(){
+if k<fs.len(){
+let part=self.encode(fs[k],l.fields[k].1)
+for j in 0..part.len(){
+out.set(l.fields[k].0+j,part[j])
+}
+}
+}
+return out
+}
+_=>{}
+}
+}
+none=>{}
+}
+let size=self.cx.scalar_size(t).unwrap_or(8)
+let raw=match v{
+RInt(i)=>i
+RBig(p)=>p
+RFloat(x)=>{
+if size==4{
+x.to[F32]().bits()
+}else{
+x.bits()
+}
+}
+RBool(b)=>{
+if b{
+1
+}else{
+0
+}
+}
+RChar(c)=>c
+_=>0
+}
+var out:List[Int]=[]
+for k in 0..size{
+out.push((raw>>(8*k))&255)
+}
+out
+}
+}
+fn canonical(name:Str)->Str{
+match name{
+"Show.show"=>"show"
+"Eq.eq"=>"eq"
+"List.len"=>"len"
+"Str.len"=>"len"
+"Range.len"=>"len"
+"Ptr.from_addr"=>"Ptr.addr"
+// The interpreter reads and writes where it is told, as it does for `Ptr.read` and `Ptr.write`: it has no optimizer to hold back (9.584).
+"Ptr.read_volatile"=>"Ptr.read"
+"Ptr.write_volatile"=>"Ptr.write"
+_=>name
+}
+}
+fn builtin_class(raw_name:Str)->Int{
+if raw_name.starts_with("Ptr.of:"){
+return BC_PTR_OF
+}
+if pure_blocked(raw_name.split(".")[0]){
+return if raw_name.starts_with("task."){BC_TASK}else{BC_HOST}
+}
+if raw_name.starts_with("Shared.")or raw_name.starts_with("Atomic."){
+return BC_CELL
+}
+if raw_name.starts_with("sys.fake"){
+return BC_FAKE
+}
+if raw_name.starts_with("sys.set_fake"){
+return BC_SET_FAKE
+}
+if raw_name.starts_with("sys.take_fake"){
+return BC_TAKE_FAKE
+}
+if raw_name.starts_with("sys.put_fake"){
+return BC_PUT_FAKE
+}
+if raw_name=="U8x16.load_buf"{
+return BC_LOAD_BUF
+}
+let name=canonical(raw_name)
+match types.lane_by_name(name.split(".")[0]){
+some(_)=>return BC_VECTOR
+none=>{}
+}
+if name.starts_with("memo.table."){
+return BC_MEMO_TABLE
+}
+BC_NAMED
+}
+const BC_NAMED=0
+const BC_PTR_OF=1
+const BC_TASK=2
+const BC_HOST=3
+const BC_CELL=4
+const BC_FAKE=5
+const BC_SET_FAKE=6
+const BC_LOAD_BUF=7
+const BC_VECTOR=8
+const BC_MEMO_TABLE=9
+const BC_TAKE_FAKE=10
+const BC_PUT_FAKE=11
+impl Interp{
+// ------------------------------------------------------------ library
+fn builtin(mut self,class:Int,raw_name:Str,own given:List[Rv],tys:List[types.Ty],ret:types.Ty)->Res[Rv,Str]{
+if class==BC_PTR_OF{
+return err("`Ptr.of` makes an address for C to call, which the interpreter has none to give: build the program to run it")
+}
+if class==BC_TASK or class==BC_HOST{
+if self.pure{
+return err("`comptime` code must be pure, but it called `{raw_name}`")
+}
+if class==BC_TASK{
+return self.task_op(raw_name,own given)
+}
+let hook=self.host
+return hook(raw_name,given)
+}
+if class==BC_CELL{
+return self.cell_op(raw_name,own given)
+}
+// The words belong to the running program: compile-time evaluation (`pure`) must not read them (the value is whatever the program had when it started) or write them.
+if class==BC_FAKE{
+if self.pure{
+return err("`{raw_name}` reads a word of the running program")
+}
+return ok(Rv.RInt(self.fakes[raw_name.byte_at(8)-48]))
+}
+if class==BC_SET_FAKE{
+if self.pure{
+return err("`{raw_name}` writes a word of the running program")
+}
+self.fakes.set(raw_name.byte_at(12)-48,int_arg(given[0])?)
+return ok(Rv.RUnit)
+}
+// A word taken is marked (1) until it is put back, as the native lock leaves it: the program still counts as faked meanwhile.
+if class==BC_TAKE_FAKE{
+if self.pure{
+return err("`{raw_name}` reads a word of the running program")
+}
+let k=raw_name.byte_at(13)-48
+let w=self.fakes[k]
+self.fakes.set(k,1)
+if k==0{
+self.taken_fs=w
+}
+return ok(Rv.RInt(w))
+}
+if class==BC_PUT_FAKE{
+if self.pure{
+return err("`{raw_name}` writes a word of the running program")
+}
+let k=raw_name.byte_at(12)-48
+let w=int_arg(given[0])?
+// The outermost file system in memory is left: it is on its way to be dropped, and `--keep-fs` keeps what it holds.
+if k==0 and w==0 and self.keep_on and self.taken_fs>=1 and self.taken_fs<=self.boxes.len(){
+self.kept_fs=[self.boxes[self.taken_fs-1]]
+}
+self.fakes.set(k,w)
+return ok(Rv.RUnit)
+}
+if class==BC_LOAD_BUF{
+return self.buf_load16(given,tys)
+}
+var a=given
+let name=canonical(raw_name)
+if class==BC_VECTOR{
+match types.lane_by_name(name.split(".")[0]){
+some(l)=>return vector_op(l,name.byte_slice(name.find_byte(".",0)+1,name.byte_len()),a)
+none=>{}
+}
+}
+// The tables `opt` gives pure recursive functions: the address of a table is made from its number.
+if class==BC_MEMO_TABLE{
+return ok(Rv.RInt((name.split(".")[2].int()+1)*4294967296))
+}
+self.builtin_named(name,own a,tys,ret)
+}
+/// A library operation by its name (after `canonical`), once `builtin` has seen that no special case of the name applies.
+fn builtin_named(mut self,name:Str,own given:List[Rv],tys:List[types.Ty],ret:types.Ty)->Res[Rv,Str]{
+if name.starts_with("x86."){
+let shown=if name.starts_with("x86.fnaddr:"){"x86.fn_addr"}else if name.starts_with("x86.handler:"){"x86.handler_addr"}else{name}
+return err("`std.{shown}` is an instruction of x86-64 ring 0 and runs on bare metal only: build for `--target freestanding` or `--target uefi-x86_64`")
+}
+var a=given
+// `closure_is:F:N` and `closure_cap:K` (9.186, made by `opt.guard_calls`): whether a closure value is the function F, and its capture K.
+if name.starts_with("closure_is:"){
+match a[0]{
+RClosure(fid,_)=>return ok(Rv.RBool(fid==name.split(":")[1].int()))
+_=>return err("closure_is of a value that is not a closure")
+}
+}
+if name.starts_with("closure_cap:"){
+match a[0]{
+RClosure(_,caps)=>return ok(caps[name.split(":")[1].int()])
+_=>return err("closure_cap of a value that is not a closure")
+}
+}
+// `index_unchecked.K` (9.437): the element `K` places past the index (tested here, as `index_unchecked` is).
+if name.starts_with("index_unchecked."){
+return rv_index(a[0],Rv.RInt(int_arg(a[1])?+name.split(".")[1].int()))
+}
+match name{
+"uefi.sys_fixed"|"uefi.sys_sp"=>err("`std.uefi` runs only in a program built for `--target uefi-x86_64` (see `siq explain E0218`): the interpreter has no firmware")
+"memo.load"=>{
+let at=int_arg(a[0])?
+// The table of 9000000 is the running program's own (`secret.releases`, the coverage and fuzzing counters): compile-time evaluation must not read it or write it.
+if self.pure and at>>32==9000001{
+return err("`memo.load` reads a word of the running program")
+}
+ok(Rv.RInt(self.memo.get_or(at,0)))
+}
+// The live objects of the native fuzzing program's allocator: the interpreter has none to count.
+"fuzzrt.sys_live"=>ok(Rv.RInt(0))
+"memo.store"=>{
+let at=int_arg(a[0])?
+let v=int_arg(a[1])?
+if self.pure and at>>32==9000001{
+return err("`memo.store` writes a word of the running program")
+}
+self.memo.put(at,v)
+ok(Rv.RUnit)
+}
+"list"=>ok(Rv.RList(a))
+"Int.trailing_zeros"=>{
+let x=int_arg(a[0])?
+if x==0{
+return ok(Rv.RInt(64))
+}
+var k=0
+while(x>>k)&1==0{
+k+=1
+}
+ok(Rv.RInt(k))
+}
+"crypto.sys_sha_hw"=>{
+// The interpreter has no SHA instructions. A change of the switch is a change of the running program's state: not for compile-time evaluation (a call such as `crypto.use_hardware(false)` with constant arguments must stay a call).
+if self.pure and int_arg(a[0])?!=0{
+return err("`crypto.use_hardware` changes the state of the running program")
+}
+ok(Rv.RInt(0))
+}
+"crypto.sys_sha256_ni"=>err("the SHA-256 instructions are not available in the interpreter")
+// 9.573: the bulk kernels of `hostcrypto.sq`. `fastk.sys_on(0)` says whether the library may call `fastk.sys_run` (1) or must run its portable code (0: compile-time evaluation, `siq fuzz` and `siq test --coverage`, which count the edges of the library's code, and after
+// `crypto.use_hardware(false)`); 1 switches them off and 2 allows them again (a change of the running program's state: not for compile-time evaluation).
+"fastk.sys_on"=>{
+let mode=int_arg(a[0])?
+if mode==0{
+return ok(Rv.RInt(if self.pure or self.cov_on or self.fast_off{0}else{1}))
+}
+if self.pure{
+return err("`crypto.use_hardware` changes the state of the running program")
+}
+self.fast_off=mode==1
+ok(Rv.RInt(if self.fast_off{0}else{1}))
+}
+"fastk.sys_run"=>{
+if self.pure or self.cov_on or self.fast_off{
+return err("`fastk.sys_run` is not available here: call it only when `fastk.sys_on(0)` is 1")
+}
+fast_kernel(int_arg(a[0])?,a[1],a[2],a[3],a[4],int_arg(a[5])?)
+}
+"fastk.sys_text"=>{
+if self.pure or self.cov_on or self.fast_off{
+return err("`fastk.sys_text` is not available here: call it only when `fastk.sys_on(0)` is 1")
+}
+text_kernel(int_arg(a[0])?,a[1],text_arg(a[2])?,int_arg(a[3])?)
+}
+"crypto.sys_aes_hw"=>{
+// As `sys_sha_hw`: the interpreter has no AES instructions, and a switch is a change of the running program's state.
+if self.pure and int_arg(a[0])?!=0{
+return err("`crypto.use_hardware` changes the state of the running program")
+}
+ok(Rv.RInt(0))
+}
+"crypto.sys_aes_keys"|"crypto.sys_gcm_ni"=>err("the AES instructions are not available in the interpreter")
+"Int.sys_popcount"=>{
+let x=int_arg(a[0])?
+var y=x&9223372036854775807
+var n=if x<0{1}else{0}
+while y!=0{
+y=y&(y-1)
+n+=1
+}
+ok(Rv.RInt(n))
+}
+"Int.sys_clz"=>{
+let x=int_arg(a[0])?
+if x<0{
+return ok(Rv.RInt(0))
+}
+var n=64
+var y=x
+while y!=0{
+y=y>>1
+n-=1
+}
+ok(Rv.RInt(n))
+}
+"Int.sys_bswap"=>{
+let x=int_arg(a[0])?
+var r=0
+for i in 0..8{
+r=(r<<8)|((x>>(8*i))&255)
+}
+ok(Rv.RInt(r))
+}
+"Int.sys_rbit"=>{
+let x=int_arg(a[0])?
+var r=0
+for i in 0..64{
+r=(r<<1)|((x>>i)&1)
+}
+ok(Rv.RInt(r))
+}
+"Int.rotr32"=>{
+let w=int_arg(a[0])?&4294967295
+let n=int_arg(a[1])?&31
+ok(Rv.RInt(((w>>n)|(w<<(32-n)))&4294967295))
+}
+"Int.rotr64"=>{
+let x=int_arg(a[0])?
+let n=int_arg(a[1])?&63
+if n==0{
+return ok(Rv.RInt(x))
+}
+ok(Rv.RInt(((x>>n)&~(-1<<(64-n)))|(x<<(64-n))))
+}
+"concat"=>{
+var parts:List[Str]=[]
+for v in a{
+match v{
+RStr(x)=>parts.push(x)
+_=>{}
+}
+}
+ok(Rv.RStr(Str.join_all(parts)))
+}
+"Str.append"=>{
+// The first text is taken out of its slot so that a unique one grows in place (7.28a).
+let first=a[0]
+a.set(0,Rv.RUnit)
+match first{
+RStr(x)=>{
+var t=x
+for k in 1..a.len(){
+match a[k]{
+RStr(y)=>t+=y
+_=>{}
+}
+}
+ok(Rv.RStr(t))
+}
+_=>err("append on a non-text")
+}
+}
+"show"=>ok(Rv.RStr(self.show_str(a[0],tys[0])))
+"eq"=>ok(Rv.RBool(cmp_vals(a[0],a[1])==0))
+"cmp"=>ok(Rv.RInt(cmp_vals(a[0],a[1])+1))
+"Ord.cmp"=>ok(Rv.RVariant(cmp_vals(a[0],a[1])+1,[]))
+"Clone.clone"=>ok(a[0])
+"Default.default"=>self.default_of(ret)
+"Hash.hash"=>ok(mk_unsigned(hash_val(a[0])))
+"panic"=>{
+match a[0]{
+RStr(s)=>err(s)
+other=>err(dbg(other))
+}
+}
+"range"=>ok(Rv.RRange(int_arg(a[0])?,int_arg(a[1])?))
+"range_inclusive"=>{
+let hi=int_arg(a[1])?
+ok(Rv.RRange(int_arg(a[0])?,if hi==wide.MAX_INT{hi}else{hi+1}))
+}
+"len"=>ok(Rv.RInt(rv_len(a[0])?))
+"index"=>rv_index(a[0],a[1])
+"index_unchecked"=>rv_index(a[0],a[1])
+"Array.oob"=>err(oob(int_arg(a[0])?,int_arg(a[1])?))
+// An element of a fixed array at a variable index (`Array.at`): the bounds test, then the element.
+// The array with the element at a variable index replaced (`Array.set`).
+"Array.set"=>{
+let i=int_arg(a[1])?
+match a[0]{
+RAgg(xs)=>{
+if i<0 or i>=xs.len(){
+return err(oob(i,xs.len()))
+}
+var ys=xs
+ys.set(i,a[2])
+ok(Rv.RAgg(ys))
+}
+other=>err("index of {dbg(other)}")
+}
+}
+"Array.at"=>{
+let i=int_arg(a[1])?
+match a[0]{
+RAgg(xs)=>{
+if i<0 or i>=xs.len(){
+return err(oob(i,xs.len()))
+}
+ok(xs[i])
+}
+other=>err("index of {dbg(other)}")
+}
+}
+"index_set"=>{
+match a[0]{
+RList(xs)=>{
+let i=int_arg(a[1])?
+if i<0 or i>=xs.len(){
+return err(oob(i,xs.len()))
+}
+var ys=xs
+// A lane of an `F32x4` holds a 32-bit float.
+match a[2]{
+RFloat(x)=>{
+if types.vector_lane(ret)==some(types.Lane.Single){
+a.set(2,Rv.RFloat(x.to[F32]().to[Float]()))
+}
+}
+_=>{}
+}
+ys.set(i,a[2])
+ok(Rv.RList(ys))
+}
+other=>err("cannot index-assign into {dbg(other)}")
+}
+}
+"slice"=>{
+let lo=int_arg(a[1])?
+let hi=int_arg(a[2])?
+let n=rv_len(a[0])?
+if lo<0 or lo>hi or hi>n{
+return err("slice {lo}..{hi} out of bounds for length {n}")
+}
+match a[0]{
+RList(xs)=>{
+var out:List[Rv]=List.with_capacity(hi-lo)
+for i in lo..hi{
+out.push(xs[i])
+}
+ok(Rv.RList(out))
+}
+RStr(s)=>ok(Rv.RStr(s[lo..hi]))
+_=>err("unsupported slice")
+}
+}
+"List.push"=>{
+let recv=a[0]
+a.set(0,Rv.RUnit)
+match recv{
+RList(xs)=>{
+var ys=xs
+ys.push(a[1])
+ok(Rv.RList(ys))
+}
+_=>err("push on a non-list")
+}
+}
+"List.insert"=>self.list_edit(name,own a)
+"List.set"=>{
+let recv=a[0]
+a.set(0,Rv.RUnit)
+match recv{
+RList(xs)=>{
+let i=int_arg(a[1])?
+if i<0 or i>=xs.len(){
+return err(oob(i,xs.len()))
+}
+var ys=xs
+ys.set(i,a[2])
+ok(Rv.RList(ys))
+}
+_=>err("expected a list")
+}
+}
+"List.remove"=>self.list_edit(name,own a)
+"List.is_empty"=>ok(Rv.RBool(rv_len(a[0])?==0))
+// `t + xs[lo] + ... + xs[len - 1]`, one at a time (a loop the optimizer replaced).
+"List.sum_from"=>{
+match a[0]{
+RList(xs)=>{
+var acc=a[2]
+var k=int_arg(a[1])?
+if k<0{
+k=0
+}
+while k<xs.len(){
+acc=bin_op(sir.SBin.Add,acc,xs[k],some(types.IntTy.I64))?
+k+=1
+}
+ok(acc)
+}
+_=>err("sum on a non-list")
+}
+}
+"List.sum"=>{
+match a[0]{
+RList(xs)=>{
+let it=int_ty_of(ret)
+var acc=Rv.RInt(0)
+match ret{
+TFloat(_)=>acc=Rv.RFloat(0.0)
+_=>{}
+}
+let single=ret==types.Ty.TFloat(types.FloatTy.F32)
+for x in xs{
+acc=bin_op(sir.SBin.Add,acc,x,it)?
+if single{
+acc=round_single(acc)
+}
+}
+ok(acc)
+}
+_=>err("sum on a non-list")
+}
+}
+"List.with_capacity"=>{
+let n=int_arg(a[0])?
+// 9.629: 2^40 elements or more is `out of memory` on every back end, whatever the machine has (the limit of `siq topic collections`; the compiled code
+// refuses it before it multiplies the count, 9.355 row 14 is the case below it, where the machine decides); without it a library loop that fills what it
+// asked for (`Str.repeat`) ran until the memory was gone, which took minutes or never (9.349).
+if n>=1099511627776{
+return err("out of memory")
+}
+ok(Rv.RList([]))
+}
+"List.zeros"=>{
+let n=int_arg(a[0])?
+if n>=1099511627776{
+return err("out of memory")
+}
+var out:List[Rv]=List.with_capacity(n)
+for _i in 0..n{
+out.push(Rv.RInt(0))
+}
+ok(Rv.RList(out))
+}
+// A `Buf[T]` is the list of its elements here (a `Buf[U8]` and `Bytes` are the same value).
+"Buf.new"=>{
+let n=int_arg(a[0])?
+if n<0{
+return err("bad buffer length")
+}
+if n>=1099511627776{
+return err("out of memory")
+}
+let zero=match types.buf_elem(ret){
+some(TFloat(_))=>Rv.RFloat(0.0)
+_=>Rv.RInt(0)
+}
+var out:List[Rv]=List.with_capacity(n)
+for _i in 0..n{
+out.push(zero)
+}
+ok(Rv.RList(out))
+}
+"Buf.set"=>{
+let recv=a[0]
+a.set(0,Rv.RUnit)
+match recv{
+RList(xs)=>{
+let i=int_arg(a[1])?
+if i<0 or i>=xs.len(){
+return err(oob(i,xs.len()))
+}
+var ys=xs
+// An element of a `Buf[F32]` holds a 32-bit float.
+match a[2]{
+RFloat(x)=>{
+if types.buf_elem(ret)==some(types.Ty.TFloat(types.FloatTy.F32)){
+a.set(2,Rv.RFloat(x.to[F32]().to[Float]()))
+}
+}
+_=>{}
+}
+ys.set(i,a[2])
+ok(Rv.RList(ys))
+}
+_=>err("expected a buffer")
+}
+}
+"Buf.copy_from"=>{
+let recv=a[0]
+a.set(0,Rv.RUnit)
+let at=int_arg(a[1])?
+let src=rv_items(a[2])?
+let lo=int_arg(a[3])?
+let hi=int_arg(a[4])?
+match recv{
+RList(xs)=>{
+if lo<0 or lo>hi or hi>src.len(){
+return err("slice {lo}..{hi} out of bounds for length {src.len()}")
+}
+if at<0 or at>xs.len()-(hi-lo){
+// The end is written as the compiled code has it (the sum wraps for an `at` near the top of `Int`: 9.629).
+return err("slice {at}..{at.wrap_add(hi-lo)} out of bounds for length {xs.len()}")
+}
+var ys=xs
+for k in lo..hi{
+ys.set(at+k-lo,src[k])
+}
+ok(Rv.RList(ys))
+}
+_=>err("expected a buffer")
+}
+}
+"Buf.store16"=>{
+let recv=a[0]
+a.set(0,Rv.RUnit)
+let at=int_arg(a[1])?
+let lanes=rv_items(a[2])?
+let et=types.buf_elem(tys[0]).unwrap_or(types.Ty.TError)
+let size=types.buf_elem_size(et).unwrap_or(8)
+match recv{
+RList(xs)=>{
+if at<0 or at+16/size>xs.len(){
+return err(oob(if at<0 or at>=xs.len(){at}else{at+16/size-1},xs.len()))
+}
+var ys=xs
+for k in 0..16/size{
+var part:List[Int]=[]
+for j in 0..size{
+part.push(int_arg(lanes[k*size+j])?)
+}
+ys.set(at+k,self.decode(part,et))
+}
+ok(Rv.RList(ys))
+}
+_=>err("expected a buffer")
+}
+}
+"Buf.to_bytes"=>ok(a[0])
+"Bytes.to_buf"=>ok(a[0])
+"Float.from_bits"=>ok(Rv.RFloat(Float.from_bits(int_pattern(a[0]))))
+"Float.bits"=>{
+match a[0]{
+RFloat(x)=>ok(Rv.RInt(x.bits()))
+_=>err("expected a float")
+}
+}
+"F32.bits"=>{
+match a[0]{
+RFloat(x)=>ok(Rv.RInt(x.to[F32]().bits()))
+_=>err("expected a float")
+}
+}
+"F32.round"=>{
+match a[0]{
+RFloat(x)=>ok(Rv.RFloat(x.to[F32]().to[Float]()))
+_=>err("expected a float")
+}
+}
+"F32.from_bits"=>ok(Rv.RFloat(f32_from_bits(int_pattern(a[0])&4294967295)))
+"Ptr.null"=>ok(Rv.RInt(0))
+"Ptr.alloc"=>{
+let size=self.ptr_target(ret)?
+let n=int_arg(a[0])?
+if n<0{
+return err("cannot allocate {n} values")
+}
+// 9.629: the bytes pass what the allocator gives (2^47), as the compiled code decides it, before they are multiplied.
+if n>140737488355328/(if size>0{size}else{1}){
+return err("out of memory")
+}
+ok(mk_unsigned(self.mem_alloc(n*size)))
+}
+"Ptr.free"=>{
+let at=int_pattern(a[0])
+if at!=0{
+self.mem_free(at)?
+}
+ok(Rv.RUnit)
+}
+"Ptr.offset"=>{
+let size=self.ptr_target(tys[0])?
+ok(mk_unsigned(int_pattern(a[0])+int_pattern(a[1])*size))
+}
+"Ptr.read"=>{
+let size=self.scalar(ret)?
+let bytes=self.mem_read(int_pattern(a[0]),size)?
+ok(self.decode(bytes,ret))
+}
+"Ptr.write"=>{
+let size=self.scalar(tys[1])?
+let bytes=self.encode(a[1],tys[1])
+if bytes.len()!=size{
+return err("invalid store size")
+}
+self.mem_write(int_pattern(a[0]),bytes)?
+ok(Rv.RUnit)
+}
+"Str.to_c"=>{
+let s=text_arg(a[0])?
+let bytes=utf8_bytes(s)
+let at=self.mem_alloc(bytes.len()+1)
+if not bytes.is_empty(){
+self.mem_write(at,bytes)?
+}
+ok(mk_unsigned(at))
+}
+"Str.from_c"=>{
+let at=int_pattern(a[0])
+var out:List[Int]=[]
+loop{
+let b=self.mem_read(at+out.len(),1)?[0]
+if b==0{
+break
+}
+out.push(b)
+}
+match utf8_text(out){
+some(s)=>ok(Rv.RStr(s))
+none=>err("C string is not valid UTF-8")
+}
+}
+"Ptr.addr"=>ok(a[0])
+"Ptr.is_null"=>ok(Rv.RBool(int_pattern(a[0])==0))
+"math.sqrt"=>{
+match a[0]{
+RFloat(x)=>ok(Rv.RFloat(math.sqrt(x)))
+other=>err("sqrt of {dbg(other)}")
+}
+}
+"Char.code"=>{
+match a[0]{
+RChar(c)=>ok(Rv.RInt(c))
+_=>err("expected a character")
+}
+}
+// Bytes are lists of their values (0 to 255) here.
+"Bytes.len"=>ok(Rv.RInt(rv_items(a[0])?.len()))
+"Bytes.byte_at"=>{
+let xs=rv_items(a[0])?
+let i=int_arg(a[1])?
+if i<0 or i>=xs.len(){
+return err(oob(i,xs.len()))
+}
+ok(xs[i])
+}
+"Bytes.slice"=>{
+let xs=rv_items(a[0])?
+let lo=int_arg(a[1])?
+let hi=int_arg(a[2])?
+if lo<0 or lo>hi or hi>xs.len(){
+return err("slice {lo}..{hi} out of bounds for length {xs.len()}")
+}
+ok(Rv.RList(xs[lo..hi]))
+}
+"Bytes.join_all"=>{
+var out:List[Rv]=[]
+for p in rv_items(a[0])?{
+out=out+rv_items(p)?
+}
+ok(Rv.RList(out))
+}
+"Bytes.of"=>{
+var out:List[Rv]=[]
+for x in rv_items(a[0])?{
+out.push(Rv.RInt(int_arg(x)?&255))
+}
+ok(Rv.RList(out))
+}
+"Str.to_bytes"=>ok(Rv.RList(text_arg(a[0])?.to_bytes().to_list().map(|x|Rv.RInt(x))))
+"Bytes.text_unchecked"=>{
+var vals:List[Int]=[]
+for x in rv_items(a[0])?{
+vals.push(int_arg(x)?)
+}
+match Bytes.of(vals).text(){
+some(s)=>ok(Rv.RStr(s))
+none=>err("the bytes are not UTF-8")
+}
+}
+"Str.byte_len"=>ok(Rv.RInt(text_arg(a[0])?.byte_len()))
+"Str.byte_at"=>{
+let s=text_arg(a[0])?
+let i=int_arg(a[1])?
+if i<0 or i>=s.byte_len(){
+return err(oob(i,s.byte_len()))
+}
+ok(Rv.RInt(s.byte_at(i)))
+}
+"Str.word_at"=>{
+let s=text_arg(a[0])?
+let i=int_arg(a[1])?
+let n=s.byte_len()
+if i<0 or i>n{
+return err(oob(i,n))
+}
+// The bytes from the last one down to `i`, so that the first is the lowest; at most eight, and the ones past the end are zero.
+var w=0
+var j=if i+8<n{i+8}else{n}
+while j>i{
+j-=1
+w=w.wrap_mul(256).wrap_add(s.byte_at(j))
+}
+ok(Rv.RInt(w))
+}
+"Str.byte_slice"=>{
+let s=text_arg(a[0])?
+let lo=int_arg(a[1])?
+let hi=int_arg(a[2])?
+let n=s.byte_len()
+if lo>=0 and lo<=hi and hi<=n and on_boundary(s,lo)and on_boundary(s,hi){
+return ok(Rv.RStr(s.byte_slice(lo,hi)))
+}
+err("byte range {lo}..{hi} is not within a text of {n} bytes at character boundaries")
+}
+"Str.join_all"=>{
+match a[0]{
+RList(xs)=>{
+var parts:List[Str]=[]
+for x in xs{
+parts.push(text_arg(x)?)
+}
+ok(Rv.RStr(Str.join_all(parts)))
+}
+_=>err("expected a list")
+}
+}
+"Char.from_code_unchecked"=>{
+let c=int_arg(a[0])?
+if c<0 or c>1114111 or(c>=55296 and c<=57343){
+return err("invalid character code")
+}
+ok(Rv.RChar(c))
+}
+_=>{
+// `xs[i].K` and `xs[i].K = y` as `opt.elemfld` writes them.
+if name.starts_with("List.fld"){
+let e=rv_index(a[0],a[1])?
+return field_of(e,name.split(".")[2].int())
+}
+if name=="List.put2"{
+// `xs[i][k] = y` (`opt.nested_sets`): the list with one element of one row replaced; both indexes are tested as `index` and `List.set` test them.
+let recv=a[0]
+a.set(0,Rv.RUnit)
+match recv{
+RList(xs)=>{
+let i=int_arg(a[1])?
+if i<0 or i>=xs.len(){
+return err(oob(i,xs.len()))
+}
+match xs[i]{
+RList(row)=>{
+let k=int_arg(a[2])?
+if k<0 or k>=row.len(){
+return err(oob(k,row.len()))
+}
+var r2=row
+r2.set(k,a[3])
+var ys=xs
+ys.set(i,Rv.RList(r2))
+return ok(Rv.RList(ys))
+}
+_=>return err("expected a list")
+}
+}
+_=>return err("expected a list")
+}
+}
+if name.starts_with("List.setfld"){
+let recv=a[0]
+a.set(0,Rv.RUnit)
+match recv{
+RList(xs)=>{
+let i=int_arg(a[1])?
+if i<0 or i>=xs.len(){
+return err(oob(i,xs.len()))
+}
+var ys=xs
+ys.set(i,set_field(xs[i],name.split(".")[2].int(),a[2])?)
+return ok(Rv.RList(ys))
+}
+_=>return err("expected a list")
+}
+}
+if name.ends_with(".to"){
+return self.convert(a[0],ret)
+}
+if name.ends_with(".wrap_add")or name.ends_with(".wrap_sub")or name.ends_with(".wrap_mul"){
+let x=int_pattern(a[0])
+let y=int_pattern(a[1])
+let r=if name.ends_with("add"){wide.wadd(x,y)}else if name.ends_with("sub"){wide.wsub(x,y)}else{wide.mul128(x,y).1}
+return ok(wrap_to(r,int_ty_of(ret).unwrap_or(types.IntTy.I64)))
+}
+err("`{name}` is not available yet")
+}
+}
+}
+/// `List.insert` and `List.remove`: the result and the updated list.
+fn list_edit(self,name:Str,own args:List[Rv])->Res[Rv,Str]{
+var a=args
+var ys:List[Rv]=[]
+let recv=a[0]
+a.set(0,Rv.RUnit)
+match recv{
+RList(xs)=>ys=xs
+_=>return err("expected a list")
+}
+let i=int_arg(a[1])?
+let n=ys.len()
+var out=Rv.RUnit
+if name=="List.insert"{
+if i<0 or i>n{
+return err(oob(i,n))
+}
+ys.insert(i,a[2])
+}else if i<0 or i>=n{
+return err(oob(i,n))
+}else{
+out=ys.remove(i)
+}
+ok(unit_pair(out,Rv.RList(ys)))
+}
+}
+/// Is byte position `p` of `s` the start of a character (or the end)?
+fn on_boundary(s:Str,p:Int)->Bool{
+p==0 or p==s.byte_len()or(s.byte_at(p)&192)!=128
+}
+/// Is `c` a letter (`Char.is_alpha`)?
+pub fn is_alphabetic(c:Int)->Bool{
+if c<0 or c>1114111 or(c>=55296 and c<=57343){
+false
+}else{
+Char.from_code_unchecked(c).is_alpha()
+}
+}
+// The word of an `Atomic` value (an integer, `Bool` or `Char`).
+fn word_of(v:Rv)->Int{
+match v{
+RInt(n)=>n
+RBig(n)=>n
+RBool(b)=>if b{1}else{0}
+RChar(c)=>c
+_=>-1
+}
+}

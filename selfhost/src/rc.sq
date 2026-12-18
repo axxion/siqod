@@ -1,0 +1,966 @@
+// Reference-count insertion in the style of Perceus, as `bootstrap/rust/src/rc.rs`: every heap value
+// has exactly one owner at each program point; an instruction either consumes an operand or
+// borrows it; consumed operands still needed afterwards are duplicated, owned values are dropped
+// after their last use, and values that die on an edge are dropped at the start of the successor.
+use pkg.sir
+use pkg.tyctx
+use pkg.types
+// Does a value of this type live on the heap (and so carry a reference count)?
+pub fn is_heap(cx:tyctx.Cx,t:types.Ty)->Bool{
+match t{
+TInt(_)=>false
+TFloat(_)=>false
+TBool=>false
+TChar=>false
+TUnit=>false
+TNever=>false
+TError=>false
+TVar(_)=>false
+TParam(_)=>false
+TConst(_)=>false
+// Raw pointers are addresses, not owned objects.
+TBuiltin(b,_)=>{
+match b{
+Ptr=>false
+// SIMD vectors are register values.
+Vec=>false
+_=>true
+}
+}
+// Enums without payloads are plain tags.
+TAdt(id,_)=>{
+match cx.adts[id].kind{
+EnumKind(vs)=>vs.any(|v|not v.fields.is_empty())
+StructKind(_)=>true
+}
+}
+_=>true
+}
+}
+/// `I32x4.store`, `F32x4.store_buf`, ...: a vector stored over the elements of a list or buffer (the first operand), which it returns.
+pub fn vector_store(name:Str)->Bool{
+(name.ends_with(".store")or name.ends_with(".store_buf")or name.ends_with(".store_unchecked"))and types.lane_by_name(name.split(".")[0]).is_some()
+}
+fn mutating_builtins()->List[Str]{
+["push","pop","insert","remove","clear","sort","reverse","extend","truncate","set","append"]
+}
+// Library operations that take over their first argument (they return the updated value).
+pub fn builtin_consumes(name:Str,i:Int)->Bool{
+// A value put into a `Shared` cell, or out of its lock.
+if i==1 and(name=="Shared.sys_put"or name=="Shared.sys_out"){
+return true
+}
+if i!=0{
+return false
+}
+// `xs[i].f = y` in place (`opt.elemfld`): the list is taken over and given back.
+if name.starts_with("List.setfld")or name=="List.put2"{
+return true
+}
+if name=="index_set"or name=="Buf.copy_from"or name=="Buf.store16"or vector_store(name)or name=="task.sys_box"or name=="task.sys_send_box"or name=="task.sys_thread"{
+return true
+}
+if not name.contains("."){
+return false
+}
+let parts=name.split(".")
+mutating_builtins().contains(parts[parts.len()-1])
+}
+/// `--flat-lists` (9.20 S1c): the elements a flat list takes where they are made, without an object. `e` is a whole element read
+/// (`index`, `index_unchecked` of a flat list) or a struct built (`IStruct` of a flat element type) that the next instruction puts into
+/// a flat list (`List.push` of it, `List.set` with it as the element) and whose only other use is one `drop`: the code generator copies
+/// the row (or stores the fields) and the element is never built. Gives (e, the instruction that puts it, the drop). The code generator
+/// and the proof of `!noalloc` (`noalloc.prove_flat`) use this one function, so that they agree on what builds an object.
+pub fn flat_fusions(cx:tyctx.Cx,f:sir.Func)->List[(Int,Int,Int)]{
+var out:List[(Int,Int,Int)]=[]
+if not cx.flat_lists{
+return out
+}
+var uses:List[Int]=[]
+var drops:List[Int]=[]
+for _v in 0..f.values.len(){
+uses.push(0)
+drops.push(-1)
+}
+for b in 0..f.blocks.len(){
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(i)=>{
+for u in sir.inst_uses(i){
+uses.set(u,uses[u]+1)
+}
+match i{
+IDrop(x)=>drops.set(x,v)
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+}
+match f.blocks[b].term{
+some(t)=>{
+for u in sir.term_uses(t){
+uses.set(u,uses[u]+1)
+}
+}
+none=>{}
+}
+}
+for b in 0..f.blocks.len(){
+let insts=f.blocks[b].insts
+if insts.len()<2{
+continue
+}
+for k in 0..insts.len()-1{
+let e=insts[k]
+let p=insts[k+1]
+if uses[e]!=2 or drops[e]<0{
+continue
+}
+let n=cx.flat_words(f.ty(e))
+if n==0{
+continue
+}
+var ok=false
+match f.values[e].def{
+DInst(IBuiltin(name,xs))=>{
+if(name=="index"or name=="index_unchecked")and xs.len()==2{
+match f.ty(xs[0]){
+TBuiltin(b2,_)=>ok=b2==types.BuiltinTy.List
+_=>{}
+}
+}
+}
+DInst(IStruct(_,fs))=>ok=fs.len()==n
+_=>{}
+}
+if not ok{
+continue
+}
+match f.values[p].def{
+DInst(IBuiltin(name,xs))=>{
+if(name=="List.push"and xs.len()==2 and xs[1]==e and xs[0]!=e)or(name=="List.set"and xs.len()==3 and xs[2]==e and xs[0]!=e and xs[1]!=e){
+out.push((e,p,drops[e]))
+}
+}
+_=>{}
+}
+}
+}
+out
+}
+fn live_eq(a:Set[Int],b:Set[Int])->Bool{
+a.len()==b.len()and a.to_list().sorted()==b.to_list().sorted()
+}
+fn set_of(xs:List[Int])->Set[Int]{
+var s:Set[Int]=Set.new()
+for x in xs{
+let _p=s.insert(x)
+}
+s
+}
+fn inst_of(f:sir.Func,v:Int)->Opt[sir.Inst]{
+match f.values[v].def{
+DInst(i)=>some(i)
+DParam(_,_)=>none
+}
+}
+pub fn insert(funcs:List[sir.Func],cx:tyctx.Cx)->List[sir.Func]{
+let borrowed=funcs.map(|f|f.borrowed)
+var out:List[sir.Func]=[]
+for f0 in funcs{
+var f=f0
+split_edges(mut f)
+take_fields(mut f,cx,borrowed)
+insert_func(mut f,cx,borrowed)
+out.push(f)
+}
+out
+}
+// Find `x = field s.i` ... `set_field s.i = y` pairs around a consuming update of `x`
+// (`s.items.push(v)`, or a call that takes it as a `mut` or `own` argument: `s.asm.emit(b)`), and turn them into `take_field`/`put_field`, which update a unique
+// struct's field in place instead of copying a field that looks shared only because the
+// struct still points at it.
+// Whether a value of type `t` can hold neither a closure nor (a part of) a struct of the ADT `avoid`:
+// so a function returning it cannot have kept a reference to that struct.
+fn plain_data(cx:tyctx.Cx,t:types.Ty,avoid:Opt[Int],mut seen:List[Int])->Bool{
+match t{
+TTuple(ts)=>return all_plain(cx,ts,avoid,mut seen)
+TBuiltin(_,ts)=>return all_plain(cx,ts,avoid,mut seen)
+TAdt(id,ts)=>{
+if avoid==some(id){
+return false
+}
+if not all_plain(cx,ts,avoid,mut seen){
+return false
+}
+if seen.contains(id){
+return true
+}
+seen.push(id)
+match cx.adts[id].kind{
+StructKind(fs)=>{
+for fd in fs{
+if not plain_data(cx,fd.ty,avoid,mut seen){
+return false
+}
+}
+}
+EnumKind(vs)=>{
+for v in vs{
+for fd in v.fields{
+if not plain_data(cx,fd.ty,avoid,mut seen){
+return false
+}
+}
+}
+}
+}
+return true
+}
+TFn(_,_,_)=>return false
+TDyn(_)=>return false
+TVar(_)=>return false
+TError=>return false
+_=>return true
+}
+}
+fn all_plain(cx:tyctx.Cx,ts:List[types.Ty],avoid:Opt[Int],mut seen:List[Int])->Bool{
+for x in ts{
+if not plain_data(cx,x,avoid,mut seen){
+return false
+}
+}
+true
+}
+// A store through a chain of fields (`self.image.px[i]=x`) is a pair for each level, the inner one first: the
+// pass runs until no pair is left to turn, and a field that an inner pair has taken counts as consumed.
+fn take_fields(mut f:sir.Func,cx:tyctx.Cx,borrowed:List[List[Bool]]){
+var more=true
+while more{
+more=take_fields_pass(mut f,cx,borrowed)
+}
+}
+fn take_fields_pass(mut f:sir.Func,cx:tyctx.Cx,borrowed:List[List[Bool]])->Bool{
+let nb=f.blocks.len()
+let max=1000000000
+// Where each value is defined, and every use of it as (block, position; `max` for the terminator).
+var def_block:Map[Int,Int]=Map.new()
+var uses:Map[Int,List[(Int,Int)]]=Map.new()
+for b in 0..nb{
+let blk=f.blocks[b]
+for p in blk.params{
+let _d=def_block.insert(p,b)
+}
+for k in 0..blk.insts.len(){
+let v=blk.insts[k]
+let _d=def_block.insert(v,b)
+match inst_of(f,v){
+some(i)=>{
+for u in sir.inst_uses(i){
+var l=uses.get(u).unwrap_or([])
+l.push((b,k))
+let _u=uses.insert(u,l)
+}
+}
+none=>{}
+}
+}
+match blk.term{
+some(t)=>{
+for u in sir.term_uses(t){
+var l=uses.get(u).unwrap_or([])
+l.push((b,max))
+let _u=uses.insert(u,l)
+}
+}
+none=>{}
+}
+}
+var entry_borrowed:Set[Int]=Set.new()
+let ep=f.blocks[0].params
+for i in 0..ep.len(){
+if i<f.borrowed.len()and f.borrowed[i]{
+let _p=entry_borrowed.insert(ep[i])
+}
+}
+var rewrites:List[(Int,Int,Int,Int)]=[]
+for b in 0..nb{
+let insts=f.blocks[b].insts
+for p in 0..insts.len(){
+let put=insts[p]
+var s=0
+var i=0
+match inst_of(f,put){
+some(ISetField(a,idx,_))=>{
+s=a
+i=idx
+}
+_=>continue
+}
+if entry_borrowed.contains(s){
+continue
+}
+// The nearest earlier `field s.i` in this block.
+var q=-1
+var cand=p
+while cand>0 and q<0{
+cand-=1
+match inst_of(f,insts[cand]){
+some(IField(s2,j))=>{
+if s2==s and j==i{
+q=cand
+}
+}
+_=>{}
+}
+}
+if q<0{
+continue
+}
+let take=insts[q]
+// Between the two, nothing else touches the struct, except observers: reads of its other
+// fields and calls that only borrow it and return plain data (the arguments of
+// `s.asm.emit(s.frame, s.mem(i))`). Those cannot keep a reference to the struct.
+let all=uses.get(s).unwrap_or([])
+var s_adt:Opt[Int]=none
+match f.values[s].ty{
+TAdt(id,_)=>s_adt=some(id)
+_=>{}
+}
+var busy=false
+for u in all{
+if u.0==b and u.1>q and u.1<p{
+var observer=false
+let v=insts[u.1]
+match inst_of(f,v){
+some(IField(s2,j))=>{
+observer=s2==s and j!=i
+}
+some(ICall(fid,args))=>{
+let modes=borrowed[fid]
+var all_borrowed=true
+for j in 0..args.len(){
+if j<modes.len()and not modes[j]{
+all_borrowed=false
+}
+}
+if all_borrowed{
+var seen:List[Int]=[]
+observer=plain_data(cx,f.values[v].ty,s_adt,mut seen)
+}
+}
+_=>{}
+}
+if not observer{
+busy=true
+}
+}
+}
+if busy{
+continue
+}
+// The taken field is used once: consumed by an update between the two.
+let taken=uses.get(take).unwrap_or([])
+var nested=false
+if taken.len()==2 and taken[0].0==b and taken[1].0==b and taken[0].1>q and taken[1].1<p and taken[0].1<taken[1].1{
+// The field is a struct whose own field an inner pair took out and puts back: the whole is updated in place.
+match inst_of(f,insts[taken[0].1]){
+some(ITakeField(t1,j1))=>{
+match inst_of(f,insts[taken[1].1]){
+some(IPutField(t2,j2,_))=>nested=t1==take and t2==take and j1==j2
+_=>{}
+}
+}
+_=>{}
+}
+}
+if taken.len()!=1 and not nested{
+continue
+}
+let tb=taken[0].0
+let tk=taken[0].1
+var consumed=nested
+if not nested and tb==b and tk>q and tk<p{
+match inst_of(f,insts[tk]){
+some(IBuiltin(n,args))=>{
+consumed=args.first()==some(take)and builtin_consumes(n,0)
+}
+// A user function that takes the field over (a `mut` or `own` parameter), exactly once.
+some(ICall(fid,args))=>{
+let modes=borrowed[fid]
+var times=0
+var owned=false
+for j in 0..args.len(){
+if args[j]==take{
+times+=1
+if j<modes.len()and not modes[j]{
+owned=true
+}
+}
+}
+consumed=times==1 and owned
+}
+_=>{}
+}
+}
+if not consumed{
+continue
+}
+// The struct is dead after the second: not used later in the block, and not
+// reachable from here in any block that reads it (its definition kills it).
+if all.any(|u|u.0==b and(u.1==max or u.1>p)){
+continue
+}
+let home=def_block.get(s).unwrap_or(0)
+var seen:List[Bool]=[]
+for _x in 0..nb{
+seen.push(false)
+}
+var stack:List[Int]=[]
+match f.blocks[b].term{
+some(t)=>stack=sir.term_successors(t)
+none=>{}
+}
+var live=false
+while not stack.is_empty()and not live{
+let c=stack.pop().unwrap_or(0)
+if seen[c]or c==home{
+continue
+}
+seen.set(c,true)
+if all.any(|u|u.0==c){
+live=true
+}else{
+match f.blocks[c].term{
+some(t)=>{
+for x in sir.term_successors(t){
+stack.push(x)
+}
+}
+none=>{}
+}
+}
+}
+if live{
+continue
+}
+rewrites.push((take,put,s,i))
+}
+}
+for r in rewrites{
+match inst_of(f,r.1){
+some(ISetField(_,_,y))=>{
+f.values[r.0].def=sir.ValueDef.DInst(sir.Inst.ITakeField(r.2,r.3))
+f.values[r.1].def=sir.ValueDef.DInst(sir.Inst.IPutField(r.2,r.3,y))
+}
+_=>{}
+}
+}
+not rewrites.is_empty()
+}
+// Split critical edges and move branch arguments onto trampoline blocks, so that every edge
+// into a block with several predecessors comes from a block with a single successor, and
+// `Branch`/`Switch` carry no arguments.
+fn tramp(mut f:sir.Func,preds:List[List[Int]],target:Int,args:List[Int])->Int{
+if args.is_empty()and preds[target].len()<=1{
+return target
+}
+let nb=f.new_block()
+f.blocks[nb].term=some(sir.Term.TJump(target,args))
+nb
+}
+pub fn split_edges(mut f:sir.Func){
+let preds=f.preds()
+let n=f.blocks.len()
+for b in 0..n{
+match f.blocks[b].term{
+some(t)=>{
+var new=t
+match t{
+TBranch(c,x,xa,y,ya)=>{
+let t2=tramp(mut f,preds,x,xa)
+let e2=tramp(mut f,preds,y,ya)
+new=sir.Term.TBranch(c,t2,[],e2,[])
+}
+TSwitch(v,cases,d)=>{
+var cs:List[(Int,Int)]=[]
+for c in cases{
+cs.push((c.0,tramp(mut f,preds,c.1,[])))
+}
+let d2=tramp(mut f,preds,d,[])
+new=sir.Term.TSwitch(v,cs,d2)
+}
+_=>{}
+}
+f.blocks[b].term=some(new)
+}
+none=>{}
+}
+}
+}
+// Operands of an instruction, split into consumed and borrowed.
+pub fn operand_modes(f:sir.Func,inst:sir.Inst,borrowed:List[List[Bool]])->(List[Int],List[Int]){
+var c:List[Int]=[]
+var b:List[Int]=[]
+match inst{
+IStruct(_,xs)=>c=xs
+ITuple(xs)=>c=xs
+IVariant(_,_,xs)=>c=xs
+IReuse(old,_,_,xs)=>{
+c=[old]
+for x in xs{
+c.push(x)
+}
+}
+IClosure(_,xs)=>c=xs
+ISetField(v,_,x)=>c=[v,x]
+IPutField(v,_,x)=>c=[v,x]
+ICall(fid,args)=>{
+let modes=borrowed[fid]
+for i in 0..args.len(){
+if i>=modes.len()or modes[i]{
+b.push(args[i])
+}else{
+c.push(args[i])
+}
+}
+}
+IBuiltin(name,args)=>{
+for i in 0..args.len(){
+if name=="list"or builtin_consumes(name,i){
+c.push(args[i])
+}else{
+b.push(args[i])
+}
+}
+}
+IDup(_)=>{}
+IDrop(_)=>{}
+// A call of a closure value hands over the arguments its type lends for change (`|mut T| -> R`, 7.18).
+ICallIndirect(fv,args)=>{
+b=[fv]
+var ps:List[types.Ty]=[]
+match f.values[fv].ty{
+TFn(p,_,_)=>ps=p
+_=>{}
+}
+for i in 0..args.len(){
+if i<ps.len()and(types.is_mut_arg(ps[i])or types.is_own_arg(ps[i])){
+c.push(args[i])
+}else{
+b.push(args[i])
+}
+}
+}
+other=>b=sir.inst_uses(other)
+}
+(c,b)
+}
+// An element a call only borrows: a text, a `dyn` value or a closure (9.186: `ops[i].step(x)` and `fs[i](x)` take no reference).
+fn borrowable_element(t:types.Ty)->Bool{
+match t{
+TStr=>true
+TDyn(_)=>true
+TFn(_,_,_)=>true
+// A row of a list of lists (`b[i][k]`): read through, never changed while it is borrowed (a change consumes it, which ends the borrow).
+TBuiltin(b,_)=>b==types.BuiltinTy.List
+_=>false
+}
+}
+// The loads (`field`, `tuple_get`, `variant_field`) whose value the native code reads without a reference
+// of its own (`Func.borrowed_loads`): the value is never consumed, and the aggregate it comes from holds
+// it wherever it is used. That is, at each use the aggregate is a borrowed parameter, is used later or is
+// borrowed by the same instruction (so its drop comes after), and no `take_field` of it runs while the
+// loaded value is live. The program keeps its `drop`s of such values (the interpreters count them); the
+// code generator leaves out the `dup` of the load and those `drop`s.
+fn borrowed_loads(f:sir.Func,heap:List[Bool],not_owned:Set[Int],live_out:List[Set[Int]],borrowed:List[List[Bool]])->List[Bool]{
+let n=f.values.len()
+// Per candidate: the aggregate (-1: none), and the field (-1 for a variant's).
+var parent:List[Int]=[]
+var fidx:List[Int]=[]
+var any=false
+for x in 0..n{
+var p=-1
+var i=-1
+if heap[x]{
+match f.values[x].def{
+DInst(IField(s,k))=>{
+p=s
+i=k
+}
+DInst(ITupleGet(s,k))=>{
+p=s
+i=k
+}
+DInst(IVariantField(s,_,_))=>p=s
+// An element of a list of texts (9.585), of `dyn` values or of closures (9.186): `keys[i]` that is only compared or called, as the search of a `Map` does, takes no reference of its own.
+DInst(IBuiltin(name,bargs))=>{
+// A capture of a closure (9.186, `closure_cap:K`): the closure holds it, as a struct holds its field.
+if name.starts_with("closure_cap:")and bargs.len()==1{
+p=bargs[0]
+}
+if name=="index"and bargs.len()==2 and f.values[bargs[0]].ty==types.Ty.TBuiltin(types.BuiltinTy.List,[f.values[x].ty])and borrowable_element(f.values[x].ty){
+p=bargs[0]
+}
+}
+DInst(_)=>{}
+DParam(_,_)=>{}
+}
+}
+if p>=0{
+any=true
+}
+parent.push(p)
+fidx.push(i)
+}
+if not any{
+return[]
+}
+// A capture of a closure that is itself such a load (`fs[i]`) lives as long as the aggregate that load comes from: it is checked against
+// that aggregate, and holds only if the closure's own load does.
+var chain:List[Int]=[]
+for _x in 0..n{
+chain.push(-1)
+}
+for x in 0..n{
+if capture_of(f,x){
+var p=parent[x]
+chain.set(x,p)
+var steps=0
+while p>=0 and parent[p]>=0 and steps<8{
+p=parent[p]
+steps+=1
+}
+parent.set(x,p)
+}
+}
+var good=parent.map(|p|p>=0)
+for blk in f.blocks{
+for r in blk.insts{
+match inst_of(f,r){
+some(inst)=>{
+for c in operand_modes(f,inst,borrowed).0{
+good.set(c,false)
+}
+}
+none=>{}
+}
+}
+match blk.term{
+some(TReturn(v))=>good.set(v,false)
+some(TJump(_,args))=>{
+for a in args{
+good.set(a,false)
+}
+}
+_=>{}
+}
+}
+for b in 0..f.blocks.len(){
+let blk=f.blocks[b]
+var live=live_out[b]
+match blk.term{
+some(t)=>{
+for u in sir.term_uses(t){
+if heap[u]{
+let _p=live.insert(u)
+}
+}
+}
+none=>{}
+}
+var ii=blk.insts.len()
+while ii>0{
+ii-=1
+let r=blk.insts[ii]
+let inst=match inst_of(f,r){
+some(x)=>x
+none=>continue
+}
+let bor=operand_modes(f,inst,borrowed).1
+let uses=sir.inst_uses(inst)
+for u in uses{
+let s=parent[u]
+if s>=0 and good[u]and not(not_owned.contains(s)or live.contains(s)or bor.contains(s)){
+good.set(u,false)
+}
+}
+var taken=-1
+var tfield=-1
+match inst{
+ITakeField(s,j)=>{
+taken=s
+tfield=j
+}
+ITakeVariantField(s,_,_)=>taken=s
+_=>{}
+}
+if taken>=0{
+for x in live.to_list(){
+if parent[x]==taken and(tfield<0 or fidx[x]<0 or fidx[x]==tfield){
+good.set(x,false)
+}
+}
+}
+let _rm=live.remove(r)
+for u in uses{
+if heap[u]{
+let _p=live.insert(u)
+}
+}
+}
+}
+var again=true
+while again{
+again=false
+for x in 0..n{
+if chain[x]>=0 and good[x]and not good[chain[x]]{
+good.set(x,false)
+again=true
+}
+}
+}
+good
+}
+fn capture_of(f:sir.Func,x:Int)->Bool{
+match f.values[x].def{
+DInst(IBuiltin(name,_))=>name.starts_with("closure_cap:")
+_=>false
+}
+}
+// Create a value for an inserted instruction without placing it in a block.
+fn f_push(mut f:sir.Func,inst:sir.Inst,ty:types.Ty)->Int{
+let v=f.values.len()
+f.values.push(sir.ValueData{ty:ty,def:sir.ValueDef.DInst(inst),at:0})
+v
+}
+fn count_sorted(vs:List[Int])->List[(Int,Int)]{
+var counts:Map[Int,Int]=Map.new()
+for v in vs{
+let _p=counts.insert(v,counts.get(v).unwrap_or(0)+1)
+}
+var keys=counts.keys().sorted()
+var out:List[(Int,Int)]=[]
+for k in keys{
+out.push((k,counts.get(k).unwrap_or(0)))
+}
+out
+}
+fn insert_func(mut f:sir.Func,cx:tyctx.Cx,borrowed:List[List[Bool]]){
+let heap=f.values.map(|v|is_heap(cx,v.ty))
+// Borrowed parameters are never owned here: consuming them needs a `dup`, and they are never dropped.
+let entry_params=f.blocks[0].params
+var not_owned:Set[Int]=Set.new()
+for i in 0..entry_params.len(){
+if i<f.borrowed.len()and f.borrowed[i]{
+let _p=not_owned.insert(entry_params[i])
+}
+}
+// Block-level liveness of heap values.
+let order=f.rpo()
+let nb=f.blocks.len()
+var gens:List[Set[Int]]=[]
+var kills:List[Set[Int]]=[]
+for _b in 0..nb{
+gens.push(Set.new())
+kills.push(Set.new())
+}
+for b in order{
+let blk=f.blocks[b]
+var k:Set[Int]=Set.new()
+var g:Set[Int]=Set.new()
+for p in blk.params{
+let _x=k.insert(p)
+}
+for v in blk.insts{
+match inst_of(f,v){
+some(i)=>{
+for u in sir.inst_uses(i){
+if heap[u]and not k.contains(u){
+let _x=g.insert(u)
+}
+}
+}
+none=>{}
+}
+let _y=k.insert(v)
+}
+match blk.term{
+some(t)=>{
+for u in sir.term_uses(t){
+if heap[u]and not k.contains(u){
+let _x=g.insert(u)
+}
+}
+}
+none=>{}
+}
+gens.set(b,g)
+kills.set(b,k)
+}
+var live_in:List[Set[Int]]=[]
+var live_out:List[Set[Int]]=[]
+for _b in 0..nb{
+live_in.push(Set.new())
+live_out.push(Set.new())
+}
+var changed=true
+while changed{
+changed=false
+var oi=order.len()
+while oi>0{
+oi-=1
+let bi=order[oi]
+var out:Set[Int]=Set.new()
+match f.blocks[bi].term{
+some(t)=>{
+for s in sir.term_successors(t){
+for x in live_in[s].to_list(){
+let _p=out.insert(x)
+}
+}
+}
+none=>{}
+}
+var inn:Set[Int]=Set.new()
+for x in out.to_list(){
+if not kills[bi].contains(x){
+let _p=inn.insert(x)
+}
+}
+for x in gens[bi].to_list(){
+let _p=inn.insert(x)
+}
+if not live_eq(inn,live_in[bi])or not live_eq(out,live_out[bi]){
+live_in.set(bi,inn)
+live_out.set(bi,out)
+changed=true
+}
+}
+}
+f.borrowed_loads=borrowed_loads(f,heap,not_owned,live_out,borrowed)
+let preds=f.preds()
+let unit=types.Ty.TUnit
+for bi in order{
+var live=live_out[bi]
+// Rebuilt instruction list, collected in reverse.
+var rev:List[sir.Inst]=[]
+var rev_vals:List[Int]=[]
+// Terminator: `return` and jump arguments are consumed.
+var consumed:List[Int]=[]
+match f.blocks[bi].term{
+some(t)=>{
+match t{
+TReturn(v)=>consumed=[v]
+TJump(_,args)=>consumed=args
+_=>{}
+}
+}
+none=>{}
+}
+let seen_sorted=count_sorted(consumed.filter(|v|heap[v]))
+for sv in seen_sorted{
+let v=sv.0
+let k=sv.1
+let dups=if not_owned.contains(v){k}else{k-1+(if live.contains(v){1}else{0})}
+for _d in 0..dups{
+rev.push(sir.Inst.IDup(v))
+rev_vals.push(-1)
+}
+}
+for sv in seen_sorted{
+let _p=live.insert(sv.0)
+}
+// Instructions, backwards.
+let insts=f.blocks[bi].insts
+var ii=insts.len()
+while ii>0{
+ii-=1
+let r=insts[ii]
+let inst=match inst_of(f,r){
+some(x)=>x
+none=>continue
+}
+var after:List[sir.Inst]=[]
+if heap[r]and not live.contains(r){
+after.push(sir.Inst.IDrop(r))
+}
+let _rm=live.remove(r)
+let modes=operand_modes(f,inst,borrowed)
+let mult_sorted=count_sorted(modes.0.filter(|v|heap[v]))
+var bor=modes.1.filter(|v|heap[v]).sorted().unique()
+var before:List[sir.Inst]=[]
+for mv in mult_sorted{
+let v=mv.0
+let k=mv.1
+let still_needed=live.contains(v)or bor.contains(v)
+let dups=if not_owned.contains(v){k}else{k-1+(if still_needed{1}else{0})}
+for _d in 0..dups{
+before.push(sir.Inst.IDup(v))
+}
+}
+// A value the instruction both takes over and borrows (`b.copy_from(0, b2, ..)` with `b2` a copy of `b`)
+// got a `dup` for the borrow above: that reference goes after the instruction like any other borrow's.
+for v in bor{
+if not live.contains(v)and not not_owned.contains(v){
+after.push(sir.Inst.IDrop(v))
+}
+}
+for mv in mult_sorted{
+let _p=live.insert(mv.0)
+}
+for v in bor{
+let _p=live.insert(v)
+}
+var ai=after.len()
+while ai>0{
+ai-=1
+rev.push(after[ai])
+rev_vals.push(-1)
+}
+rev.push(inst)
+rev_vals.push(r)
+var bi2=before.len()
+while bi2>0{
+bi2-=1
+rev.push(before[bi2])
+rev_vals.push(-1)
+}
+}
+// Block start: unused parameters, and values that die on the incoming edge.
+var start:List[sir.Inst]=[]
+for p in f.blocks[bi].params{
+if heap[p]and not live.contains(p)and not not_owned.contains(p){
+start.push(sir.Inst.IDrop(p))
+}
+}
+if preds[bi].len()==1{
+let p=preds[bi][0]
+var dying:List[Int]=[]
+for v in live_out[p].to_list(){
+if not live_in[bi].contains(v)and not not_owned.contains(v){
+dying.push(v)
+}
+}
+for v in dying.sorted(){
+start.push(sir.Inst.IDrop(v))
+}
+}
+// Materialize: new values for inserted instructions.
+var new_insts:List[Int]=[]
+for i in start{
+new_insts.push(f_push(mut f,i,unit))
+}
+var ri=rev.len()
+while ri>0{
+ri-=1
+if rev_vals[ri]>=0{
+new_insts.push(rev_vals[ri])
+}else{
+new_insts.push(f_push(mut f,rev[ri],unit))
+}
+}
+f.blocks[bi].insts=new_insts
+}
+}

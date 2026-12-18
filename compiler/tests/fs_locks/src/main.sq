@@ -1,0 +1,179 @@
+// Byte-range locks of `std.fs` (9.242), driven over standard input by `tools/lockpeer.py` (one command a line, one answer a line, flushed):
+//   open P | create P     opens the file P for reading and writing (create makes it); a second `open` is a second handle
+//   h N                   makes handle N (0 to 3) the one the next commands work on
+//   lock S                try_lock to S: unlocked, shared, reserved, pending or exclusive: `ok`, `busy` or `err ...`
+//   unlock S              unlock down to S: unlocked or shared
+//   state                 the state of the current handle
+//   classic               the current handle uses the classic process locks instead of open file description locks (POSIX)
+//   table P               (no standard input) the table of the classic locks without a second process: handles of one program on the file P
+//   close                 closes the current handle (its locks go)
+//   quit
+fn lock_named(name:Str)->Opt[fs.Lock]{
+match name{
+"unlocked"=>some(fs.Lock.Unlocked)
+"shared"=>some(fs.Lock.Shared)
+"reserved"=>some(fs.Lock.Reserved)
+"pending"=>some(fs.Lock.Pending)
+"exclusive"=>some(fs.Lock.Exclusive)
+_=>none
+}
+}
+fn say(text:Str){
+print(text)
+io.flush()
+}
+fn tell(label:Str,r:Res[Bool,fs.Err])->Str{
+match r{
+ok(true)=>"{label}: ok"
+ok(false)=>"{label}: busy"
+err(e)=>"{label}: err {e.text()}"
+}
+}
+fn opened(path:Str)->fs.File!fs{
+let o=fs.OpenOptions{read:true,write:true,append:false,create:true,truncate:false,create_new:false,private:false}
+fs.open_with(path,o).unwrap()
+}
+// The ranges of a memory file system: the lines are the same on every system.
+fn memory()->List[Str]!fs{
+var o:List[Str]=[]
+with fs=fs.memory().with_power_loss(){
+let _d=fs.create_dir("d")
+let a=opened("d/db")
+let b=opened("d/db")
+let other=opened("d/other")
+o.push(tell("A shared",a.try_lock(fs.Lock.Shared)))
+o.push(tell("B shared",b.try_lock(fs.Lock.Shared)))
+o.push(tell("A reserved",a.try_lock(fs.Lock.Reserved)))
+o.push(tell("B reserved",b.try_lock(fs.Lock.Reserved)))
+o.push("states {a.lock_state()} {b.lock_state()}")
+o.push(tell("A exclusive",a.try_lock(fs.Lock.Exclusive)))
+o.push("A after a refused exclusive: {a.lock_state()}")
+o.push(tell("new reader C",opened("d/db").try_lock(fs.Lock.Shared)))
+let _u=b.unlock(fs.Lock.Unlocked)
+o.push(tell("A exclusive after B left",a.try_lock(fs.Lock.Exclusive)))
+o.push(tell("B shared against exclusive",b.try_lock(fs.Lock.Shared)))
+o.push(tell("another file has its own locks",other.try_lock(fs.Lock.Exclusive)))
+let _d2=a.unlock(fs.Lock.Shared)
+o.push("A lowered: {a.lock_state()}")
+o.push(tell("B shared again",b.try_lock(fs.Lock.Shared)))
+o.push(tell("B reserved",b.try_lock(fs.Lock.Reserved)))
+let _c=a.close()
+o.push("a closed handle gives its locks up: {tell("B exclusive",b.try_lock(fs.Lock.Exclusive))}")
+o.push("unlock to a level above Shared is an error: {b.unlock(fs.Lock.Reserved).is_err()}")
+let _p=b.try_lock(fs.Lock.Exclusive)
+let cut=fs.power_cut()
+with fs=cut{
+let again=opened("d/db")
+o.push(tell("after a power cut",again.try_lock(fs.Lock.Exclusive)))
+}
+}
+o
+}
+// The table of the classic process locks (POSIX): two handles of one program conflict, a second descriptor opened and closed does not end the locks, the last
+// one to let go frees them (a handle with the open file description locks, which conflict with the classic ones of the same process, is the witness).
+fn table(path:Str)->List[Str]!fs{
+var o:List[Str]=[]
+let a=opened(path)
+let b=opened(path)
+a.use_classic_locks()
+b.use_classic_locks()
+o.push(tell("A shared",a.try_lock(fs.Lock.Shared)))
+o.push(tell("B shared",b.try_lock(fs.Lock.Shared)))
+o.push(tell("A reserved",a.try_lock(fs.Lock.Reserved)))
+o.push(tell("B reserved",b.try_lock(fs.Lock.Reserved)))
+o.push(tell("A exclusive",a.try_lock(fs.Lock.Exclusive)))
+o.push("A after a refused exclusive: {a.lock_state()}")
+let c=opened(path)
+let _x=c.close()
+let w=opened(path)
+o.push(tell("witness exclusive after another descriptor closed",w.try_lock(fs.Lock.Exclusive)))
+let _u=a.unlock(fs.Lock.Unlocked)
+o.push(tell("witness shared while B has shared",w.try_lock(fs.Lock.Shared)))
+let _t=w.unlock(fs.Lock.Unlocked)
+o.push(tell("witness exclusive while B has shared",w.try_lock(fs.Lock.Exclusive)))
+let _v=b.unlock(fs.Lock.Unlocked)
+o.push(tell("witness exclusive when none is left",w.try_lock(fs.Lock.Exclusive)))
+let _y=w.unlock(fs.Lock.Unlocked)
+let _z=b.close()
+let _q=a.close()
+o.push(tell("witness after the classic handles closed",opened(path).try_lock(fs.Lock.Exclusive)))
+o
+}
+fn main()!io!fs!stdio!env{
+let a=args()
+if a.len()>1 and a[0]=="table"{
+for l in table(a[1]){
+print(l)
+}
+return
+}
+if a.len()>0 and a[0]=="memory"{
+for l in memory(){
+print(l)
+}
+return
+}
+var files:List[Opt[fs.File]]=[none,none,none,none]
+var cur=0
+var more=true
+while more{
+let line=match io.read_line(){
+some(l)=>l.trim()
+none=>"quit"
+}
+let p=line.split(" ")
+let cmd=p[0]
+let arg=if p.len()>1{p[1]}else{""}
+if cmd=="quit"{
+more=false
+say("bye")
+}else if cmd=="open" or cmd=="create"{
+let o=fs.OpenOptions{read:true,write:true,append:false,create:cmd=="create",truncate:false,create_new:false,private:false}
+match fs.open_with(arg,o){
+ok(f)=>{
+files.set(cur,some(f))
+say("ok")
+}
+err(e)=>say("err {e.text()}")
+}
+}else if cmd=="h"{
+cur=arg.parse_int().unwrap_or(0)
+say("ok")
+}else{
+match files[cur]{
+none=>say("err no file")
+some(f)=>{
+if cmd=="lock"{
+match lock_named(arg){
+none=>say("err which state")
+some(s)=>match f.try_lock(s){
+ok(true)=>say("ok")
+ok(false)=>say("busy")
+err(e)=>say("err {e.text()}")
+}
+}
+}else if cmd=="unlock"{
+match lock_named(arg){
+none=>say("err which state")
+some(s)=>match f.unlock(s){
+ok(_)=>say("ok")
+err(e)=>say("err {e.text()}")
+}
+}
+}else if cmd=="state"{
+say("{f.lock_state()}")
+}else if cmd=="classic"{
+f.use_classic_locks()
+say("ok")
+}else if cmd=="close"{
+let _c=f.close()
+files.set(cur,none)
+say("ok")
+}else{
+say("err unknown command")
+}
+}
+}
+}
+}
+}

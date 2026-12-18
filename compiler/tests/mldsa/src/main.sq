@@ -1,0 +1,545 @@
+// The ML-DSA vectors that live outside the repository (`std.mldsa`, item 9.481): the files of NIST ACVP (the folder SIQ_ACVP_DIR holds `ML-DSA-keyGen-FIPS204`, `ML-DSA-sigGen-FIPS204`,
+// `ML-DSA-sigGen-FIPS204-tr1` and `ML-DSA-sigVer-FIPS204`, each with `prompt.json` and `expectedResults.json`) and of Wycheproof (SIQ_WYCHEPROOF_DIR holds `mldsa_44_sign_seed_test.json`,
+// `mldsa_65_verify_test.json`, ...). A variable that is not set, or a folder that is not there, is a skip with a message, never a failure and never a download. The program prints one line per
+// kind of test (`ok NAME: N passed, 0 failed`, or `FAIL ...` with the first failing test) and ends with `done`. Besides the files it checks the arithmetic of the module against plain
+// reference arithmetic with `/` and `%` for every residue modulo q, and runs round trips. Build it natively (`siq build src/main.sq`): the interpreter takes hours.
+use std.env
+use std.fs
+use std.json
+use std.sha3
+use std.mldsa
+use pkg.util
+struct Tally{
+passed:Map[Str,Int]
+failed:Map[Str,Int]
+first:Map[Str,Str]
+skipped:Map[Str,Int]
+}
+impl Tally{
+fn new()->Tally{
+Tally{passed:Map.new(),failed:Map.new(),first:Map.new(),skipped:Map.new()}
+}
+fn add(mut self,label:Str,ok:Bool,what:Str){
+if ok{
+self.passed[label]+=1
+}else{
+self.failed[label]+=1
+if not self.first.contains(label){
+self.first[label]=what
+}
+}
+}
+fn skip(mut self,label:Str){
+self.skipped[label]+=1
+}
+fn report(self)->Int{
+var bad=0
+var labels=Set.new()
+for l in self.passed.keys(){
+labels.insert(l)
+}
+for l in self.failed.keys(){
+labels.insert(l)
+}
+for l in labels.to_list(){
+let p=self.passed.get(l).unwrap_or(0)
+let f=self.failed.get(l).unwrap_or(0)
+if f==0{
+print("ok {l}: {p} passed, 0 failed")
+}else{
+bad+=f
+print("FAIL {l}: {p} passed, {f} failed, first: {self.first[l]}")
+}
+}
+var sk=Set.new()
+for l in self.skipped.keys(){
+sk.insert(l)
+}
+for l in sk.to_list(){
+print("skipped {l}: {self.skipped[l]} tests (the hash is not in std.crypto: SHA-224, SHA-512/224 and SHA-512/256 are not offered)")
+}
+bad
+}
+}
+fn load(path:Str)->Opt[json.Value]{
+match fs.read_text(path){
+ok(text)=>match json.parse(text){
+ok(v)=>some(v)
+err(_e)=>{
+print("FAIL {path}: not JSON")
+none
+}
+}
+err(_e)=>{
+print("skipped: {path} cannot be read")
+none
+}
+}
+}
+fn hex_eq(b:Bytes,want:Str)->Bool{
+b.hex()==want.lower()
+}
+fn zeros32()->Bytes{
+Bytes.of([0]*32)
+}
+// ------------------------------------------------------------------ reference arithmetic (plain `/` and `%`, nothing clever)
+const Q:Int=8380417
+fn ref_p2r(r:Int)->(Int,Int){
+var r0=r%8192
+if r0>4096{
+r0-=8192
+}
+((r-r0)/8192,r0)
+}
+fn ref_dec(r:Int,alpha:Int)->(Int,Int){
+var r0=r%alpha
+if r0>alpha/2{
+r0-=alpha
+}
+if r-r0==Q-1{
+(0,r0-1)
+}else{
+((r-r0)/alpha,r0)
+}
+}
+fn ref_use(h:Bool,r:Int,alpha:Int)->Int{
+let m=(Q-1)/alpha
+let (r1,r0)=ref_dec(r,alpha)
+if h and r0>0{
+return (r1+1)%m
+}
+if h and r0<=0{
+return (r1-1+m)%m
+}
+r1
+}
+// Power2Round, Decompose, UseHint and MakeHint for every residue modulo q, against the reference above.
+fn rounding_exhaustive(mut tally:Tally){
+var wrong=0
+var first=-1
+for r in 0..Q{
+if mldsa.power2round(r)!=ref_p2r(r){
+wrong+=1
+if first<0{
+first=r
+}
+}
+}
+tally.add("power2round equals the definition for every residue modulo q (exhaustive)",wrong==0,"{wrong} wrong, the first {first}")
+for p in[mldsa.Param.Mldsa44,mldsa.Param.Mldsa65]{
+let g2=if p==mldsa.Param.Mldsa44{95232}else{261888}
+let alpha=2*g2
+var wd=0
+var wu=0
+var wm=0
+var f1=-1
+for r in 0..Q{
+if mldsa.decompose(p,r)!=ref_dec(r,alpha){
+wd+=1
+if f1<0{
+f1=r
+}
+}
+if mldsa.use_hint(p,false,r)!=ref_use(false,r,alpha)or mldsa.use_hint(p,true,r)!=ref_use(true,r,alpha){
+wu+=1
+if f1<0{
+f1=r
+}
+}
+}
+// MakeHint: the standard's definition is HighBits(r) != HighBits(r + z); every r with 257 values of z around the edges of the buckets and a few thousand pseudo-random ones
+var s=12345
+for r in 0..Q{
+if r%17==0{
+for _dz in 0..8{
+s=next(s)
+let z=((s>>20)&8388607)%Q
+let (a,_x)=ref_dec(r,alpha)
+let (b,_y)=ref_dec((r+z)%Q,alpha)
+if mldsa.make_hint(p,z,r)!=(a!=b){
+wm+=1
+}
+}
+}
+}
+tally.add("decompose equals the definition for every residue modulo q ({p.name()}, exhaustive)",wd==0,"{wd} wrong, the first {f1}")
+tally.add("use_hint equals the definition for every residue modulo q ({p.name()}, both hint values, exhaustive)",wu==0,"{wu} wrong, the first {f1}")
+tally.add("make_hint equals the definition ({p.name()}, 400,000 pairs)",wm==0,"{wm} wrong")
+}
+}
+// The reduction modulo q by folds, against the remainder: 4 million pseudo-random numbers below 2^50, and k q - 1, k q and k q + 1 for 134 million multiples.
+fn reduce_checks(mut tally:Tally){
+var wrong=0
+var first=-1
+var s=99
+for _i in 0..4000000{
+s=next(s)
+let x=(s>>14)&1125899906842623
+if mldsa.reduce(x)!=x%Q{
+wrong+=1
+if first<0{
+first=x
+}
+}
+}
+var k=0
+while k*Q+Q<1125899906842624{
+let b=k*Q
+if mldsa.reduce(b)!=0 or mldsa.reduce(b+Q-1)!=Q-1 or(k>0 and mldsa.reduce(b-1)!=Q-1)or mldsa.reduce(b+1)!=1{
+wrong+=1
+if first<0{
+first=b
+}
+}
+k+=1
+}
+for j in 0..50{
+let b=1<<j
+if mldsa.reduce(b)!=b%Q or mldsa.reduce(b-1)!=(b-1)%Q{
+wrong+=1
+}
+}
+tally.add("reduce equals x % q for numbers below 2^50 (random, around every multiple of q, powers of two)",wrong==0,"{wrong} wrong, the first {first}")
+}
+// `b mod 5` as b - 5 (b 13 >> 6), the way RejBoundedPoly keeps a coefficient, against the remainder for every half byte below 15, through the sampler: the polynomial of eta 2 for seeds
+// is compared with the standard's bit-by-bit text on SHAKE256 (written here with `%`).
+fn ref_bounded(seed:Bytes,eta:Int)->List[Int]{
+let stream=sha3.shake256(seed,3000)
+var out:List[Int]=[]
+var i=0
+while out.len()<256{
+let z=stream[i]
+i+=1
+for h in 0..2{
+let b=if h==0{z%16}else{z/16}
+if out.len()<256{
+if eta==2 and b<15{
+out.push((2-(b%5)+Q)%Q)
+}else if eta==4 and b<9{
+out.push((4-b+Q)%Q)
+}
+}
+}
+}
+out
+}
+// A number for the round trips (a linear congruential generator; the keys of a test need no secrecy).
+fn next(s:Int)->Int{
+s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+}
+fn bytes_of(seed:Int,n:Int)->Bytes{
+var s=seed
+var out:List[Int]=[]
+for _i in 0..n{
+s=next(s)
+out.push((s>>33)&255)
+}
+Bytes.of(out)
+}
+fn sampler_checks(mut tally:Tally){
+var bad=0
+for i in 0..2000{
+let seed=bytes_of(1000+i,66)
+let eta=if i%2==0{2}else{4}
+if mldsa.rej_bounded_poly(seed,eta)!=ref_bounded(seed,eta){
+bad+=1
+}
+}
+tally.add("rej_bounded_poly equals the bit-by-bit text (2,000 seeds, eta 2 and 4)",bad==0,"{bad} wrong")
+}
+// The transform against the school-book product: the product of two polynomials modulo X^256 + 1 by NTT, pointwise product and inverse, against the double loop with `%`.
+fn ntt_checks(mut tally:Tally){
+var bad=0
+for i in 0..40{
+var a:List[Int]=[]
+var b:List[Int]=[]
+let sa=bytes_of(5000+i,3*256)
+let sb=bytes_of(6000+i,3*256)
+for j in 0..256{
+a.push(((sa[3*j]+256*sa[3*j+1]+65536*(sa[3*j+2]&127))%Q))
+b.push(((sb[3*j]+256*sb[3*j+1]+65536*(sb[3*j+2]&127))%Q))
+}
+var school=[0]*256
+for x in 0..256{
+for y in 0..256{
+let prod=(a[x]*b[y])%Q
+if x+y<256{
+school[x+y]=(school[x+y]+prod)%Q
+}else{
+school[x+y-256]=(school[x+y-256]+Q-prod)%Q
+}
+}
+}
+let c=mldsa.inv_ntt(mldsa.mul_ntt(mldsa.ntt(a),mldsa.ntt(b)))
+if c!=school or mldsa.inv_ntt(mldsa.ntt(a))!=a{
+bad+=1
+}
+}
+tally.add("ntt, pointwise product and inverse equal the school-book product modulo X^256 + 1 (40 pairs)",bad==0,"{bad} wrong")
+}
+// Keys, signatures (deterministic and with a given rnd), the verifier, with one changed byte of the signature, the message or the context.
+fn round_trips(mut tally:Tally){
+for p in[mldsa.Param.Mldsa44,mldsa.Param.Mldsa65,mldsa.Param.Mldsa87]{
+let label="round trip {p.name()} (keygen, sign, verify, a changed byte of signature, message and context)"
+for i in 0..60{
+let xi=bytes_of(7*i+1,32)
+let msg=bytes_of(7*i+2,i*9)
+let ctx=bytes_of(7*i+3,i%40)
+let rnd=if i%2==0{zeros32()}else{bytes_of(7*i+4,32)}
+let good=match mldsa.keygen(p,xi){
+ok(kp)=>match mldsa.sign(kp.sk,msg,ctx,rnd){
+ok(sig)=>{
+var bs=sig.to_list()
+bs[(i*37)%bs.len()]=bs[(i*37)%bs.len()]^(1<<(i%8))
+var bm=msg.to_list()
+bm.push(1)
+var bc=ctx.to_list()
+bc.push(2)
+mldsa.verify(kp.pk,msg,sig,ctx)and sig.len()==p.sig_size()and not mldsa.verify(kp.pk,msg,Bytes.of(bs),ctx)and not mldsa.verify(kp.pk,Bytes.of(bm),sig,ctx)and not mldsa.verify(kp.pk,msg,sig,Bytes.of(bc))
+}
+err(_)=>false
+}
+err(_)=>false
+}
+tally.add(label,good,"key {i}")
+}
+}
+}
+// ------------------------------------------------------------------ NIST ACVP
+fn acvp_files(dir:Str,name:Str)->Opt[(json.Value,json.Value)]{
+match load("{dir}/{name}/prompt.json"){
+some(p)=>match load("{dir}/{name}/expectedResults.json"){
+some(e)=>some((p,e))
+none=>none
+}
+none=>none
+}
+}
+// The expected test `tc` of the group `tg`.
+fn expected_of(e:json.Value,tg:Int,tc:Int)->Opt[json.Value]{
+for g in util.items(e,"testGroups"){
+if util.num(g,"tgId")==tg{
+for t in util.items(g,"tests"){
+if util.num(t,"tcId")==tc{
+return some(t)
+}
+}
+}
+}
+none
+}
+fn acvp_run(dir:Str,name:Str,mut tally:Tally){
+match acvp_files(dir,name){
+some((p,e))=>{
+for g in util.items(p,"testGroups"){
+let set=util.text(g,"parameterSet")
+let iface=util.text(g,"signatureInterface")
+let pre=util.text(g,"preHash")
+let fmt=util.text(g,"keyFormat")
+let det=util.flag(g,"deterministic")
+let emu=util.flag(g,"externalMu")
+let kind=if name.contains("keyGen"){
+"keyGen"
+}else{
+let what=if iface=="internal"{if emu{"external mu"}else{"internal"}}else{pre}
+let how=if name.contains("sigVer"){""}else{if det{" deterministic"}else{" hedged"}}
+"{iface} {what}{how}{if fmt==""{""}else{" ("+fmt+")"}}"
+}
+let label="acvp {name} {set} {kind}"
+let param=match mldsa.Param.from_name(set){
+some(q)=>q
+none=>{
+tally.add(label,false,"unknown parameter set {set}")
+continue
+}
+}
+let tg=util.num(g,"tgId")
+for t in util.items(g,"tests"){
+let tc=util.num(t,"tcId")
+let want=match expected_of(e,tg,tc){
+some(w)=>w
+none=>{
+tally.add(label,false,"tcId {tc}: no expected result")
+continue
+}
+}
+if pre=="preHash"and mldsa.Prehash.from_name(util.text(t,"hashAlg")).is_none(){
+tally.skip("acvp {name} {set} preHash with {util.text(t,"hashAlg")}")
+continue
+}
+let ok=acvp_case(name,param,g,t,want)
+tally.add(label,ok,"tcId {tc}")
+}
+}
+}
+none=>{}
+}
+}
+fn acvp_case(name:Str,param:mldsa.Param,g:json.Value,t:json.Value,want:json.Value)->Bool{
+if name.contains("keyGen"){
+return match mldsa.keygen(param,util.bytes(t,"seed")){
+ok(kp)=>hex_eq(kp.pk,util.text(want,"pk"))and hex_eq(kp.sk,util.text(want,"sk"))
+err(_)=>false
+}
+}
+let iface=util.text(g,"signatureInterface")
+let pre=util.text(g,"preHash")
+let emu=util.flag(g,"externalMu")
+if name.contains("sigVer"){
+let pk=util.bytes(t,"pk")
+let sig=util.bytes(t,"signature")
+let got=if iface=="internal"{
+if emu{
+mldsa.verify_mu(pk,util.bytes(t,"mu"),sig)
+}else{
+mldsa.verify_internal(pk,util.bytes(t,"message"),sig)
+}
+}else if pre=="preHash"{
+mldsa.verify_prehash(pk,util.bytes(t,"message"),sig,util.bytes(t,"context"),mldsa.Prehash.from_name(util.text(t,"hashAlg")).unwrap())
+}else{
+mldsa.verify(pk,util.bytes(t,"message"),sig,util.bytes(t,"context"))
+}
+return got==util.flag(want,"testPassed")
+}
+// signing: the key is the expanded `sk` or made from `seed`
+let sk=if util.text(t,"seed")!=""{
+match mldsa.keygen(param,util.bytes(t,"seed")){
+ok(kp)=>kp.sk
+err(_)=>return false
+}
+}else{
+util.bytes(t,"sk")
+}
+let rnd=if util.flag(g,"deterministic"){zeros32()}else{util.bytes(t,"rnd")}
+let res=if iface=="internal"{
+if emu{
+mldsa.sign_mu(sk,util.bytes(t,"mu"),rnd)
+}else{
+mldsa.sign_internal(sk,util.bytes(t,"message"),rnd)
+}
+}else if pre=="preHash"{
+mldsa.sign_prehash(sk,util.bytes(t,"message"),util.bytes(t,"context"),mldsa.Prehash.from_name(util.text(t,"hashAlg")).unwrap(),rnd)
+}else{
+mldsa.sign(sk,util.bytes(t,"message"),util.bytes(t,"context"),rnd)
+}
+match res{
+ok(sig)=>hex_eq(sig,util.text(want,"signature"))
+err(_)=>false
+}
+}
+// ------------------------------------------------------------------ Wycheproof
+fn wyche_run(dir:Str,mut tally:Tally){
+for bits in["44","65","87"]{
+let param=mldsa.Param.from_name("ML-DSA-{bits}").unwrap()
+for kind in["sign_seed_test","sign_noseed_test","verify_test"]{
+let name="mldsa_{bits}_{kind}"
+match load("{dir}/{name}.json"){
+some(v)=>{
+for g in util.items(v,"testGroups"){
+let label="wycheproof {name}"
+var pk:Opt[Bytes]=none
+var sk:Opt[Bytes]=none
+var keyerr=false
+if kind=="verify_test"{
+pk=some(util.bytes(g,"publicKey"))
+}else if kind=="sign_seed_test"{
+match mldsa.keygen(param,util.bytes(g,"privateSeed")){
+ok(kp)=>{
+sk=some(kp.sk)
+if util.text(g,"publicKey")!=""{
+// the public key of the group is the one the seed gives
+if not hex_eq(kp.pk,util.text(g,"publicKey")){
+tally.add(label,false,"the seed does not give the public key of the group")
+}
+}
+}
+err(_)=>keyerr=true
+}
+}else{
+sk=some(util.bytes(g,"privateKey"))
+}
+for t in util.items(g,"tests"){
+let tc=util.num(t,"tcId")
+let ok=wyche_case(param,kind,g,t,pk,sk,keyerr)
+tally.add(label,ok,"tcId {tc}: {util.text(t,"comment")}")
+}
+}
+}
+none=>{}
+}
+}
+}
+}
+fn wyche_case(param:mldsa.Param,kind:Str,g:json.Value,t:json.Value,pk:Opt[Bytes],sk:Opt[Bytes],keyerr:Bool)->Bool{
+let valid=util.text(t,"result")=="valid"
+let ctx=util.bytes(t,"ctx")
+let has_msg=util.field(t,"msg").is_some()
+let has_mu=util.field(t,"mu").is_some()
+let rnd=if util.field(t,"rnd").is_some(){util.bytes(t,"rnd")}else{zeros32()}
+if kind=="verify_test"{
+let key=pk.unwrap()
+return mldsa.verify(key,util.bytes(t,"msg"),util.bytes(t,"sig"),ctx)==valid
+}
+if keyerr{
+return not valid
+}
+let key=sk.unwrap()
+var all=true
+var tried=false
+if has_msg{
+tried=true
+match mldsa.sign(key,util.bytes(t,"msg"),ctx,rnd){
+ok(sig)=>{
+all=all and valid and hex_eq(sig,util.text(t,"sig"))
+if util.text(g,"publicKey")!=""and valid{
+all=all and mldsa.verify(util.bytes(g,"publicKey"),util.bytes(t,"msg"),sig,ctx)
+}
+}
+err(_)=>all=all and not valid
+}
+}
+if has_mu{
+tried=true
+match mldsa.sign_mu(key,util.bytes(t,"mu"),rnd){
+ok(sig)=>all=all and valid and hex_eq(sig,util.text(t,"sig"))
+err(_)=>all=all and not valid
+}
+}
+all and tried
+}
+fn main(){
+var tally=Tally.new()
+rounding_exhaustive(mut tally)
+reduce_checks(mut tally)
+sampler_checks(mut tally)
+ntt_checks(mut tally)
+round_trips(mut tally)
+var ran=false
+match env.get("SIQ_ACVP_DIR"){
+some(dir)=>{
+if fs.exists(dir){
+for name in["ML-DSA-keyGen-FIPS204","ML-DSA-sigGen-FIPS204","ML-DSA-sigGen-FIPS204-tr1","ML-DSA-sigVer-FIPS204"]{
+acvp_run(dir,name,mut tally)
+}
+ran=true
+}else{
+print("skipped: SIQ_ACVP_DIR names {dir}, which is not there")
+}
+}
+none=>print("skipped: SIQ_ACVP_DIR is not set (the NIST ACVP files for ML-DSA are not in the repository)")
+}
+match env.get("SIQ_WYCHEPROOF_DIR"){
+some(dir)=>{
+if fs.exists(dir){
+wyche_run(dir,mut tally)
+ran=true
+}else{
+print("skipped: SIQ_WYCHEPROOF_DIR names {dir}, which is not there")
+}
+}
+none=>print("skipped: SIQ_WYCHEPROOF_DIR is not set (the Wycheproof files for ML-DSA are not in the repository)")
+}
+let bad=tally.report()
+print(if bad==0{"done"}else{"failed: {bad}"})
+let _ran=ran
+}

@@ -1,0 +1,213 @@
+// The forge-like scene (`forge.sq`: a yurt, an anvil, a hearth, bellows, a statue and more, all signed distance fields of
+// `std.sdf`) sampled as surfels by `std.surf`, its light baked in (ambient occlusion, openness to the sky, visibility of two
+// point lights), and drawn by a plain orthographic splat into a `gfx.Canvas`, then written as a PNG by `std.png`.
+//
+//     siq run src/forge_surfels.sq                 the picture, 1000 x 620, in forge.png (about 180,000 surfels)
+//     siq run src/forge_surfels.sq small [FILE]    a quick one, 400 x 250 (the golden picture of the tests)
+//     siq run src/forge_surfels.sq bench [CELL]    the time of the sampler, the mesher and the bake on the whole scene (CELL 0.05: about
+//                                         250,000 surfels); build it (`siq build`) and set SIQ_THREADS=n to choose the cores
+//
+// No `siq` features beyond the standard library: the program is the whole renderer.
+use std.io
+use std.fs
+use std.env
+use std.time
+use std.math
+use std.vec
+use std.sdf
+use std.surf
+use std.gfx
+use std.png
+use pkg.forge
+struct View{
+w:Int
+h:Int
+scale:Float
+cell:Float
+}
+// The colour of material `m` (what `forge.sq` calls them: 1 wood, 2 felt, 3 iron, 4 horn, 5 stone, 6 embers, 7 barrel
+// staves, 8 marble, 9 earth).
+fn palette(m:Int)->vec.Vec3{
+if m==1{
+vec.Vec3.new(0.55,0.38,0.22)
+}else if m==2{
+vec.Vec3.new(0.78,0.72,0.62)
+}else if m==3{
+vec.Vec3.new(0.34,0.35,0.40)
+}else if m==4{
+vec.Vec3.new(0.52,0.50,0.50)
+}else if m==5{
+vec.Vec3.new(0.56,0.52,0.47)
+}else if m==6{
+vec.Vec3.new(1.0,0.45,0.12)
+}else if m==7{
+vec.Vec3.new(0.46,0.30,0.18)
+}else if m==8{
+vec.Vec3.new(0.80,0.78,0.72)
+}else if m==9{
+vec.Vec3.new(0.42,0.34,0.26)
+}else{
+vec.Vec3.new(0.5,0.5,0.5)
+}
+}
+fn fmax(a:Float,b:Float)->Float{
+if a>b{
+a
+}else{
+b
+}
+}
+fn byte(x:Float)->Int{
+let v=(x*255.0+0.5).floor().to[Int]()
+if v<0{
+0
+}else if v>255{
+255
+}else{
+v
+}
+}
+// What the element `i` looks like: its material (mixed with the other across a seam), the sky and the two lights as baked.
+fn shade(s:surf.Surfels,i:Int,sc:surf.Scene)->vec.Vec3{
+let m=s.get(i,surf.MAT).to[Int]()
+let w=s.get(i,surf.BLEND)
+let albedo=palette(m)*(1.0-w)+palette(s.get(i,surf.OTHER).to[Int]())*w
+let n=s.normal(i)
+let p=s.pos(i)
+let ao=s.get(i,surf.AO)
+let sky=s.get(i,surf.SKY)
+let ambient=vec.Vec3.new(0.30,0.38,0.55)*((0.30+0.70*sky)*ao*(0.65+0.35*(n.y*0.5+0.5)))
+var light=ambient
+let colors=[vec.Vec3.new(1.0,0.55,0.25),vec.Vec3.new(1.0,0.88,0.60)]
+let power=[5.0,7.0]
+for j in 0..sc.lights.len(){
+let l=sc.lights[j].pos-p
+let d2=l.dot(l)
+let ndl=fmax(0.0,n.dot(l)/math.sqrt(d2))
+let k=s.get(i,surf.LIGHT+j)*ndl*power[j]/(1.0+0.6*d2)
+light=light+colors[j]*k
+}
+var c=albedo*light
+if m==6{
+c=c+vec.Vec3.new(0.9,0.4,0.1)
+}
+vec.Vec3.new(c.x,c.y,c.z)
+}
+// Orthographic view: turn the scene about y by `yaw`, tip it by `pitch`, then x and y are the screen's and z the depth.
+fn splat(s:surf.Surfels,sc:surf.Scene,v:View)->png.Image{
+let yaw=-0.62
+let pitch=0.55
+let cy=math.cos(yaw)
+let sy=math.sin(yaw)
+let cp=math.cos(pitch)
+let sp=math.sin(pitch)
+let focus=vec.Vec3.new(0.4,1.1,0.2)
+var depth:List[Float]=[]
+var rgb:List[Float]=[]
+for _ in 0..v.w*v.h{
+depth.push(-1.0e30)
+rgb.push(0.0)
+rgb.push(0.0)
+rgb.push(0.0)
+}
+for i in 0..s.n{
+let q=s.pos(i)-focus
+let n=s.normal(i)
+let x1=q.x*cy-q.z*sy
+let z1=q.x*sy+q.z*cy
+let y2=q.y*cp-z1*sp
+let z2=q.y*sp+z1*cp
+let nz=n.y*sp+(n.x*sy+n.z*cy)*cp
+if nz>0.0{
+let c=shade(s,i,sc)
+let sx=v.w.to[Float]()*0.5+x1*v.scale
+let sy2=v.h.to[Float]()*0.5-y2*v.scale
+let r=fmax(1.0,s.get(i,surf.RADIUS)*v.scale*1.1)
+let x0=(sx-r).floor().to[Int]()
+let x1i=(sx+r).ceil().to[Int]()
+let y0=(sy2-r).floor().to[Int]()
+let y1i=(sy2+r).ceil().to[Int]()
+for py in math.max(0,y0)..math.min(v.h,y1i+1){
+for px in math.max(0,x0)..math.min(v.w,x1i+1){
+let dx=px.to[Float]()+0.5-sx
+let dy=py.to[Float]()+0.5-sy2
+if dx*dx+dy*dy<=r*r and z2>depth[py*v.w+px]{
+depth.set(py*v.w+px,z2)
+rgb.set(3*(py*v.w+px),c.x)
+rgb.set(3*(py*v.w+px)+1,c.y)
+rgb.set(3*(py*v.w+px)+2,c.z)
+}
+}
+}
+}
+}
+// the sky behind (a gradient drawn by the canvas) and the splat over it
+var canvas=gfx.Canvas.new(v.w,v.h)
+for y in 0..v.h{
+let t=y.to[Float]()/v.h.to[Float]()
+canvas.fill_rect(0.0,y.to[Float](),v.w.to[Float](),1.0,gfx.Color.rgb(byte(0.10+0.25*t),byte(0.14+0.28*t),byte(0.26+0.30*t)))
+}
+var layer:Buf[U8]=Buf.new(v.w*v.h*4)
+for k in 0..v.w*v.h{
+if depth[k]>-1.0e29{
+// tone map and gamma
+let r=rgb[3*k]
+let g=rgb[3*k+1]
+let b=rgb[3*k+2]
+layer[4*k]=byte(math.sqrt(r/(1.0+r))).to[U8]()
+layer[4*k+1]=byte(math.sqrt(g/(1.0+g))).to[U8]()
+layer[4*k+2]=byte(math.sqrt(b/(1.0+b))).to[U8]()
+layer[4*k+3]=255.to[U8]()
+}
+}
+canvas.draw_image(gfx.Image.from_rgba(v.w,v.h,layer),0.0,0.0,v.w.to[Float](),v.h.to[Float](),false,255)
+png.Image{width:v.w,height:v.h,rgba:canvas.image().to_rgba()}
+}
+fn ms(t:time.Instant)->Int!time{
+time.elapsed(t).millis()
+}
+fn timings(cell:Float)!io!async!time{
+let sc=forge.scene()
+let t0=time.now()
+let s=sc.surfels(cell,5)
+let a=ms(t0)
+let t1=time.now()
+let _baked=s.bake(sc)
+let c=ms(t1)
+let t2=time.now()
+let m=sc.mesh(cell)
+let d=ms(t2)
+let t3=time.now()
+let mb=m.bake(sc)
+let e=ms(t3)
+io.print("cell {cell}: {s.n} surfels: sample {a} ms, bake {c} ms, together {a + c} ms ({s.n * 1000 / (a + c + 1)} elements/s)")
+io.print("mesh {m.n} vertices {m.tri_count()} triangles: mesh {d} ms, bake {e} ms, together {d + e} ms ({mb.n * 1000 / (d + e + 1)} elements/s)")
+}
+pub fn main()!io!fs!env!async!time{
+var small=false
+var bench=false
+var out="forge.png"
+for a in env.args(){
+if a=="small"{
+small=true
+}else if a=="bench"{
+bench=true
+}else{
+out=a
+}
+}
+if bench{
+var cell=0.05
+if out!="forge.png"{
+cell=out.parse_float().unwrap()
+}
+timings(cell)
+return
+}
+let v=if small{View{w:400,h:250,scale:22.0,cell:0.24}}else{View{w:1000,h:620,scale:56.0,cell:0.06}}
+let sc=forge.scene()
+let s=sc.surfels(v.cell,5).bake(sc)
+let picture=splat(s,sc,v)
+fs.write_bytes(out,png.encode(picture).unwrap()).unwrap()
+io.print("{s.n} surfels, {v.w}x{v.h}, written to {out}")
+}

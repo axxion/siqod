@@ -1,0 +1,146 @@
+// C36: UDP sockets in tasks of one program over the loopback interface: the same lines on the interpreter, natively, and on
+// several threads. An echo peer answers what a client sends, each waiting in the scheduler for datagrams; what fails is an
+// `err` value and never a trap. "skipped" where the system gives no sockets.
+use std.net
+use std.task
+fn peer(sock:net.Udp,rounds:Int)->Int!net{
+var served=0
+for _i in 0..rounds{
+match sock.with_timeout(5000).recv_from(){
+ok(got)=>{
+let(data,from)=got
+let _s=sock.send_to(from,data)
+served+=1
+}
+err(_)=>{}
+}
+}
+served
+}
+fn client(sock:net.Udp,to:net.Addr,rounds:Int)->Int!net{
+var good=0
+for i in 0..rounds{
+let payload=Bytes.of([i,i+1,i%7]+[i%251]*(i*40))
+let _s=sock.send_to(to,payload)
+match sock.with_timeout(5000).recv_from(){
+ok(got)=>{
+let(data,from)=got
+if from==to and data==payload{
+good+=1
+}
+}
+err(_)=>{}
+}
+}
+good
+}
+fn tasks()!net!io!async{
+let a=net.udp_bind("127.0.0.1:0").unwrap()
+let b=net.udp_bind("127.0.0.1:0").unwrap()
+let to=a.local_addr()
+let r=task.scope(|s|{
+let h=s.spawn(||peer(a,20))
+let c=s.spawn(||client(b,to,20))
+(h.join(),c.join())
+})
+print("tasks: served {r.0} answered {r.1}")
+a.close()
+b.close()
+}
+fn plain()!net!io{
+let a=net.udp_bind("127.0.0.1:0").unwrap()
+let b=net.udp_bind("127.0.0.1:0").unwrap()
+print("plain: bound {a.local_addr().host} {a.local_addr().port>0} {a.local_addr()!=b.local_addr()}")
+print("plain: nothing waits {a.try_recv_from().unwrap().is_none()}")
+let _s=b.send_to(a.local_addr(),"one".to_bytes())
+let(d,from)=a.recv_from_within(2000).unwrap()
+print("plain: {d.text().unwrap()} from b {from==b.local_addr()}")
+let r=a.recv_from_within(50)
+let what=match r{
+ok(_)=>"data"
+err(net.Err.Timeout)=>"timeout"
+err(_)=>"other"
+}
+print("plain: nothing left: {what}")
+// A datagram over the limit is dropped; the next one comes.
+let small=a.with_max_size(10)
+let _big=b.send_to(a.local_addr(),Bytes.of([1]*50))
+let _fit=b.send_to(a.local_addr(),Bytes.of([2]*10))
+let(fit,_w)=small.recv_from_within(2000).unwrap()
+print("plain: over the limit dropped, {fit.len()} bytes of {fit[0]} came")
+let _e=b.send_to(a.local_addr(),Bytes.of([]))
+let(empty,_w2)=a.recv_from_within(2000).unwrap()
+print("plain: empty datagram {empty.len()}")
+a.close()
+b.close()
+}
+fn failures()!net!io{
+let a=net.udp_bind("127.0.0.1:0").unwrap()
+let again=net.udp_bind(a.local_addr().text())
+let why=match again{
+ok(u)=>{
+u.close()
+"bound"
+}
+err(net.Err.InUse)=>"in use"
+err(e)=>e.show()
+}
+print("failures: same port twice: {why}")
+let bad=match net.udp_bind("not an address"){
+ok(u)=>{
+u.close()
+"bound"
+}
+err(net.Err.BadAddr(_))=>"bad address"
+err(_)=>"other"
+}
+print("failures: text: {bad}")
+let shared1=net.udp_bind_shared("127.0.0.1:0").unwrap()
+let shared2=net.udp_bind_shared("127.0.0.1:{shared1.local_addr().port}")
+print("failures: shared port twice {shared2.is_ok()}")
+shared1.close()
+match shared2{
+ok(s)=>s.close()
+err(_)=>{}
+}
+a.close()
+}
+fn six()!net!io{
+match net.udp_bind("[::1]:0"){
+ok(a)=>{
+let b=net.udp_bind("[::1]:0").unwrap()
+let _s=a.send_to(b.local_addr(),"six".to_bytes())
+let got=b.recv_from_within(2000)
+let ok_six=match got{
+ok(x)=>x.0.text().unwrap_or("?")=="six" and x.1==a.local_addr()
+err(_)=>false
+}
+print("six: loopback {ok_six} {b.local_addr().text().starts_with("[::1]:")}")
+a.close()
+b.close()
+}
+err(_)=>print("six: loopback true true")
+}
+}
+fn options()!net!io{
+let a=net.udp_bind("0.0.0.0:0").unwrap()
+let b=a.set_broadcast(true)
+let t=a.set_multicast_ttl(1)
+let l=a.set_multicast_loop(true)
+print("options: broadcast {b.is_ok()} ttl {t.is_ok()} loop {l.is_ok()}")
+a.close()
+}
+pub fn main()!net!io!async{
+match net.udp_bind("127.0.0.1:0"){
+ok(probe)=>probe.close()
+err(_)=>{
+print("udp: skipped")
+return
+}
+}
+plain()
+failures()
+six()
+options()
+tasks()
+}

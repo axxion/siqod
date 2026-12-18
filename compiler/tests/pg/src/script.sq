@@ -1,0 +1,234 @@
+// A script of statements for std.pg and the text of what came back, so that the same script is run against a real server, against a
+// recording of one (a socket server that replays it) and against the protocol core with the recording fed to it, and the three
+// texts compared. A line is a command and its text, then the parameters, each after ` | `:
+//   query SQL            the simple protocol          exec SQL | p | p      one statement with parameters
+//   both SQL             query and exec, the rows compared (text form against binary form)
+//   prepare NAME SQL     run NAME | p | p             closestmt NAME
+//   begin  commit  rollback  status  notices  notifications  wait  close
+//   copyin SQL | DATA (`\n` and `\t` are a line feed and a tab)      copyout SQL
+// A parameter: `n:` NULL, `i:42`, `f:1.5`, `t:text`, `b:00ff` (bytes), `d:12.50` (decimal), `bool:true`, `ts:microseconds`, `date:days`.
+use std.pg
+pub enum Op{
+Query(Str)
+Exec(Str,List[pg.Value])
+Prepare(Str,Str)
+Run(Str,List[pg.Value])
+CloseStmt(Str)
+CopyIn(Str,Bytes)
+Notices
+Notifications
+Status
+Wait
+Close
+}
+pub enum Out{
+Sets(List[pg.Rows])
+One(pg.Rows)
+Stm(pg.Stmt)
+Done
+Text(Str)
+}
+pub fn show_err(e:pg.Err)->Str{
+match e{
+pg.Err.Server(d)=>"server {d.code} {d.kind().show()}"
+pg.Err.Net(n)=>"net {n.show()}"
+pg.Err.Tls(t)=>"tls {t.show()}"
+pg.Err.Url(s)=>"url {s}"
+pg.Err.Auth(s)=>"auth {s}"
+pg.Err.Proto(s)=>"proto {s}"
+pg.Err.Param(s)=>"param {s}"
+pg.Err.Closed=>"closed"
+}
+}
+pub fn show_rows(r:pg.Rows)->List[Str]{
+var out:List[Str]=["rows tag={r.tag} affected={r.affected} data={r.data.len()} cols={r.cols.map(|c|"{c.name}:{c.oid}:{c.fmt}").join(",")}"]
+for row in r.rows{
+out.push("row {row.map(|v|v.show()).join(" | ")}")
+}
+out
+}
+fn param(tok:Str)->Res[pg.Value,Str]{
+let at=match tok.find(":"){
+some(i)=>i
+none=>return err("parameter `{tok}` has no kind")
+}
+let kind=tok[0..at]
+let v=tok[at+1..tok.len()]
+if kind=="n"{
+return ok(pg.Value.Null)
+}
+if kind=="i"{
+return match v.parse_int(){
+some(n)=>ok(pg.Value.Int(n))
+none=>err("bad integer `{v}`")
+}
+}
+if kind=="f"{
+return match v.parse_float(){
+some(x)=>ok(pg.Value.Float(x))
+none=>err("bad float `{v}`")
+}
+}
+if kind=="t"{
+return ok(pg.Value.Text(v))
+}
+if kind=="b"{
+var out:List[Int]=[]
+var i=0
+while i+1<v.len(){
+out.push(script.nib(v[i..i+1])*16+script.nib(v[i+1..i+2]))
+i+=2
+}
+return ok(pg.Value.Raw(Bytes.of(out)))
+}
+if kind=="d"{
+return match decimal.parse(v){
+some(d)=>ok(pg.Value.Dec(d))
+none=>err("bad decimal `{v}`")
+}
+}
+if kind=="bool"{
+return ok(pg.Value.Bool(v=="true"))
+}
+if kind=="ts"{
+return ok(pg.Value.Timestamp(v.parse_int().unwrap_or(0)))
+}
+if kind=="date"{
+return ok(pg.Value.Date(v.parse_int().unwrap_or(0)))
+}
+err("unknown parameter kind `{kind}`")
+}
+fn nib(c:Str)->Int{
+"0123456789abcdef".find(c).unwrap_or(0)
+}
+fn params(parts:List[Str])->Res[List[pg.Value],Str]{
+var out:List[pg.Value]=[]
+for i in 1..parts.len(){
+out.push(param(parts[i])?)
+}
+ok(out)
+}
+fn unescape(s:Str)->Str{
+s.replace("\\n","\n").replace("\\t","\t")
+}
+// Runs the script and returns the text of what happened. `f` does one operation on the driver.
+pub fn play[e](text:Str,f:|script.Op|->Res[script.Out,pg.Err]!e)->Str!e{
+var out:List[Str]=[]
+for line in text.lines(){
+if line.trim()==""or line.starts_with("#"){
+continue
+}
+let parts=line.split(" | ")
+let head=parts[0]
+let sp=head.find(" ")
+let cmd=match sp{
+some(i)=>head[0..i]
+none=>head
+}
+let arg=match sp{
+some(i)=>head[i+1..head.len()]
+none=>""
+}
+out.push("> {line}")
+var op:Opt[script.Op]=none
+var both=false
+if cmd=="query"{
+op=some(script.Op.Query(arg))
+}else if cmd=="exec"or cmd=="both"{
+match script.params(parts){
+ok(vs)=>{
+op=some(script.Op.Exec(arg,vs))
+both=cmd=="both"
+}
+err(why)=>out.push("script error: {why}")
+}
+}else if cmd=="prepare"{
+let at=arg.find(" ").unwrap_or(arg.len())
+op=some(script.Op.Prepare(arg[0..at],if at<arg.len(){arg[at+1..arg.len()]}else{""}))
+}else if cmd=="run"{
+match script.params(parts){
+ok(vs)=>{
+op=some(script.Op.Run(arg,vs))
+}
+err(why)=>out.push("script error: {why}")
+}
+}else if cmd=="closestmt"{
+op=some(script.Op.CloseStmt(arg))
+}else if cmd=="begin"{
+op=some(script.Op.Query("BEGIN"))
+}else if cmd=="commit"{
+op=some(script.Op.Query("COMMIT"))
+}else if cmd=="rollback"{
+op=some(script.Op.Query("ROLLBACK"))
+}else if cmd=="status"{
+op=some(script.Op.Status)
+}else if cmd=="notices"{
+op=some(script.Op.Notices)
+}else if cmd=="notifications"{
+op=some(script.Op.Notifications)
+}else if cmd=="wait"{
+op=some(script.Op.Wait)
+}else if cmd=="close"{
+op=some(script.Op.Close)
+}else if cmd=="copyin"{
+let data=if parts.len()>1{script.unescape(parts[1])}else{""}
+op=some(script.Op.CopyIn(arg,data.to_bytes()))
+}else if cmd=="copyout"{
+op=some(script.Op.Query(arg))
+}else{
+out.push("script error: unknown command `{cmd}`")
+}
+match op{
+some(o)=>{
+if both{
+// The same statement in the text form (simple query) and in the binary form (extended query): the values must agree.
+let sql=match o{
+script.Op.Exec(s,_)=>s
+_=>""
+}
+let a=f(script.Op.Query(sql))
+let b=f(o)
+match(a,b){
+(ok(script.Out.Sets(sa)),ok(script.Out.One(rb)))=>{
+if sa.len()==1 and script.show_rows(sa[0]).drop(1)==script.show_rows(rb).drop(1){
+out.push("both: equal")
+out=out+script.show_rows(rb)
+}else{
+out.push("both: DIFFERENT")
+if sa.len()>0{
+out=out+script.show_rows(sa[0])
+}
+out=out+script.show_rows(rb)
+}
+}
+(err(ea),_)=>out.push("both: text form: {script.show_err(ea)}")
+(_,err(eb))=>out.push("both: binary form: {script.show_err(eb)}")
+_=>out.push("both: ?")
+}
+}else{
+match f(o){
+ok(script.Out.Sets(sets))=>{
+for r in sets{
+out=out+script.show_rows(r)
+}
+if sets.is_empty(){
+out.push("no answers")
+}
+}
+ok(script.Out.One(r))=>{
+out=out+script.show_rows(r)
+}
+ok(script.Out.Stm(s))=>{
+out.push("stmt {s.name} params={s.params.map(|p|"{p}").join(",")} cols={s.cols.map(|c|"{c.name}:{c.oid}:{c.fmt}").join(",")}")
+}
+ok(script.Out.Done)=>out.push("done")
+ok(script.Out.Text(t))=>out.push(t)
+err(er)=>out.push("err {script.show_err(er)}")
+}
+}
+}
+none=>{}
+}
+}
+out.join("\n")+"\n"
+}

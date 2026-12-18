@@ -1,0 +1,2358 @@
+// Name resolution, written in Siqod: `bootstrap/rust/src/resolve.rs` over the typed tree. It binds every
+// identifier use to its definition and enforces the syntactic naming rules, with the messages,
+// notes and spelling suggestions of the Rust resolver.
+use pkg.ast
+use pkg.builtins
+use pkg.diag
+use pkg.parser
+use pkg.stdlink
+pub enum Def{
+Local(Int)
+Item(Int)
+Generic
+Import(Int)
+Builtin
+}
+pub struct Local{
+pub name:Str
+pub lo:Int
+pub mutable:Bool
+pub used:Bool
+// The offset of the `let` of the simple `let name = ...` that declares it, else -1 (for the fix that makes it a `var`).
+pub kw:Int
+// True for a parameter of a function (for the fix that makes it `mut`).
+pub param:Bool
+}
+pub fn builtin_types()->List[Str]{
+builtins.builtin_types()
+}
+pub fn builtin_values()->List[Str]{
+builtins.builtin_values()
+}
+// The prelude constructors a local may take as its name (`let ok=...`): written with an argument list
+// the name is still the constructor, written alone it is the local. `none` is a pattern and cannot be one.
+pub fn shadowable_builtin(name:Str)->Bool{
+name=="ok"or name=="err"or name=="some"or name=="asm"or name=="todo"or name=="unreachable"or name=="size_of"or name=="type_info"
+}
+fn effect_names()->List[Str]{
+["fs","net","env","env:args","proc","time","rand","stdio","io","alloc","async","panic","unsafe","ffi","ui","web","audio","gpu","ring0","noalloc","nopanic"]
+}
+fn known_attrs()->List[Str]{
+["derive","layout","packed","align","inline","cold","no_mangle","section","interrupt","naked","arena","export","test_only","intrinsic","link","fnptr","symbol","performs","shader","location","group","binding","builtin","workgroup","sim"]
+}
+// ------------------------------------------------------------------ naming
+fn is_lower_byte(b:Int)->Bool{
+b>=97 and b<=122
+}
+fn is_upper_byte(b:Int)->Bool{
+b>=65 and b<=90
+}
+fn is_digit_byte(b:Int)->Bool{
+b>=48 and b<=57
+}
+fn has_lower(s:Str)->Bool{
+for k in 0..s.byte_len(){
+if is_lower_byte(s.byte_at(k)){
+return true
+}
+}
+false
+}
+fn is_pascal(s:Str)->Bool{
+let n=s.byte_len()
+if n==0 or not is_upper_byte(s.byte_at(0)){
+return false
+}
+var lower=false
+var letters=0
+for k in 0..n{
+if s.byte_at(k)==95{
+return false
+}
+if is_lower_byte(s.byte_at(k)){
+lower=true
+}
+if not is_digit_byte(s.byte_at(k)){
+letters+=1
+}
+}
+// Digits do not count: `K100` and `KX100` are names (`HTTP` and `ABCD1`, four capitals and no small letter, read as a constant, are not).
+n==1 or lower or letters<=3
+}
+fn is_snake(s:Str)->Bool{
+var start=0
+while start<s.byte_len()and s.byte_at(start)==95{
+start+=1
+}
+if start==s.byte_len(){
+return true
+}
+// `_1` and `_2x` are names too: the underscore marks a value left unused, the digits follow it.
+if not is_lower_byte(s.byte_at(start))and not(start>0 and is_digit_byte(s.byte_at(start))){
+return false
+}
+for k in start..s.byte_len(){
+let b=s.byte_at(k)
+if not(is_lower_byte(b)or is_digit_byte(b)or b==95){
+return false
+}
+}
+true
+}
+fn is_screaming(s:Str)->Bool{
+if s.byte_len()==0 or not is_upper_byte(s.byte_at(0)){
+return false
+}
+for k in 0..s.byte_len(){
+let b=s.byte_at(k)
+if not(is_upper_byte(b)or is_digit_byte(b)or b==95){
+return false
+}
+}
+true
+}
+// The part after the last dot: a package module's names are qualified.
+pub fn plain_name(s:Str)->Str{
+var at=s.byte_len()
+while at>0 and s.byte_at(at-1)!=46{
+at-=1
+}
+s.byte_slice(at,s.byte_len())
+}
+// The name of a `dyn` for messages: each trait of `A + B` without its module, and for `Get[Int]` the trait without its
+// module and the arguments as they are (`shapes.Area + shapes.Named` is `Area + Named`).
+pub fn dyn_label(s:Str)->Str{
+var out:List[Str]=[]
+for part in s.split(" + "){
+var at=0
+while at<part.byte_len()and part.byte_at(at)!=91{
+at+=1
+}
+out.push("{plain_name(part.byte_slice(0,at))}{part.byte_slice(at,part.byte_len())}")
+}
+out.join(" + ")
+}
+// The identifiers a pattern binds, with their places (the later alternatives of an `|` pattern share the locals of the first).
+fn pat_idents(p:ast.Pat,out:List[ast.Ident])->List[ast.Ident]{
+var ids=out
+match p.kind{
+Bind(id)=>ids.push(id)
+Tuple(ps)=>{
+for q in ps{
+ids=pat_idents(q,ids)
+}
+}
+Variant{args,..}=>{
+for q in args{
+ids=pat_idents(q,ids)
+}
+}
+Struct{fields,..}=>{
+for f in fields{
+match f.1{
+some(q)=>ids=pat_idents(q,ids)
+none=>ids.push(f.0)
+}
+}
+}
+Or(ps)=>{
+for q in ps{
+ids=pat_idents(q,ids)
+}
+}
+_=>{}
+}
+ids
+}
+// Collect the names a pattern binds.
+fn pat_bindings(p:ast.Pat,out:List[Str])->List[Str]{
+var names=out
+match p.kind{
+Bind(id)=>names.push(id.name)
+Tuple(ps)=>{
+for q in ps{
+names=pat_bindings(q,names)
+}
+}
+Variant{args,..}=>{
+for q in args{
+names=pat_bindings(q,names)
+}
+}
+Struct{fields,..}=>{
+for f in fields{
+match f.1{
+some(q)=>names=pat_bindings(q,names)
+none=>names.push(f.0.name)
+}
+}
+}
+Or(ps)=>{
+if not ps.is_empty(){
+names=pat_bindings(ps[0],names)
+}
+}
+_=>{}
+}
+names
+}
+fn words(s:Str)->List[Str]{
+var out:List[Str]=[]
+var cur=""
+let n=s.byte_len()
+for i in 0..n{
+let c=s.byte_at(i)
+if c==95{
+if cur!=""{
+out.push(cur)
+cur=""
+}
+continue
+}
+let boundary=is_upper_byte(c)and cur!=""and(is_lower_byte(s.byte_at(i-1))or(i+1<n and is_lower_byte(s.byte_at(i+1))))
+if boundary{
+out.push(cur)
+cur=""
+}
+cur="{cur}{s.byte_slice(i, i + 1)}"
+}
+if cur!=""{
+out.push(cur)
+}
+out
+}
+pub fn to_snake(s:Str)->Str{
+// The underscores that start a name stay: they mark a value left unused, and dropping them would bring the warning back.
+var lead=0
+while lead<s.byte_len()and s.byte_at(lead)==95{
+lead+=1
+}
+"{s.byte_slice(0, lead)}{words(s).map(|w|w.lower()).join("_")}"
+}
+pub fn to_pascal(s:Str)->Str{
+var out=""
+for w in words(s){
+let lower=w.lower()
+out="{out}{lower.byte_slice(0, 1).upper()}{lower.byte_slice(1, lower.byte_len())}"
+}
+out
+}
+pub fn to_screaming(s:Str)->Str{
+words(s).map(|w|w.upper()).join("_")
+}
+// ------------------------------------------------------------------ suggestions
+fn lower_byte(b:Int)->Int{
+if b>=65 and b<=90{b+32}else{b}
+}
+/// Optimal string alignment distance (Levenshtein and adjacent transposition), case-insensitive.
+pub fn edit_distance(a:Str,b:Str)->Int{
+let n=a.byte_len()
+let m=b.byte_len()
+let w=m+1
+var d:List[Int]=[]
+for i in 0..n+1{
+for j in 0..m+1{
+d.push(if i==0{j}else if j==0{i}else{0})
+}
+}
+for i in 1..n+1{
+for j in 1..m+1{
+let ai=lower_byte(a.byte_at(i-1))
+let bj=lower_byte(b.byte_at(j-1))
+let cost=if ai!=bj{1}else{0}
+var v=d[(i-1)*w+j]+1
+if d[i*w+j-1]+1<v{
+v=d[i*w+j-1]+1
+}
+if d[(i-1)*w+j-1]+cost<v{
+v=d[(i-1)*w+j-1]+cost
+}
+if i>1 and j>1 and ai==lower_byte(b.byte_at(j-2))and lower_byte(a.byte_at(i-2))==bj{
+if d[(i-2)*w+j-2]+1<v{
+v=d[(i-2)*w+j-2]+1
+}
+}
+d.set(i*w+j,v)
+}
+}
+d[n*w+m]
+}
+/// The closest candidate within a length-relative edit distance; the alphabetically first of equally close ones.
+/// `group` when no group of names is being bound.
+fn no_group()->Int{
+1000000000
+}
+/// The type of Siqod that a type name of C, Rust, Java, Python or Go stands for (`str_t`, `Vec`, `HashMap`, `double`).
+fn foreign_type(name:Str)->Opt[Str]{
+builtins.foreign_type(name)
+}
+pub fn suggest(name:Str,cands:List[Str])->Opt[Str]{
+var limit=name.byte_len()/3
+if limit<1{
+limit=1
+}
+var best=""
+var best_d=0
+var found=false
+for c in cands{
+// (the name a `with` block gives its hidden binding has a `#` no identifier can: it is never offered, 9.644)
+if c==name or c.contains("#"){
+continue
+}
+let dist=edit_distance(name,c)
+if dist>limit{
+continue
+}
+if not found or dist<best_d or(dist==best_d and c<best){
+found=true
+best=c
+best_d=dist
+}
+}
+if found{some(best)}else{none}
+}
+// ------------------------------------------------------------------ the resolver
+pub struct Resolver{
+pub findings:List[diag.Diag]
+comptime_start:List[Int]
+pub uses:Map[Int,Def]
+pub locals:List[Local]
+items:Map[Str,Def]
+// The number of parameters of each function item, and of the call whose callee is being resolved (-1: none).
+arity:Map[Str,Int]
+call_arity:Int
+// How many generic arguments the type being looked up is written with (-1: not known): a patch to the Siqod name is a guess when they do not fit.
+type_argc:Int
+// The text of the program that the spans of its own items index (the library items stand beyond it).
+pub text:Str
+// Variant name to the way an expression writes it (`Shape.Circle`, `json.Value.Null`); "" when two enums have it.
+variants:Map[Str,Str]
+// The E0200 of an unknown name that some enum has as a variant, by where it is written: the type checker drops it
+// where the expected type is that enum (`v == Null`), and reports it otherwise.
+pub bare:Map[Int,diag.Diag]
+// Visible locals, innermost last, and where each scope starts.
+names:List[(Str,Int)]
+// The innermost entry of `names` for each name, and for each entry the one it hides (-1: none): a name is found
+// without a search through all the locals of the function.
+name_top:Map[Str,Int]
+name_prev:List[Int]
+scope_starts:List[Int]
+// Where the names of the group being bound (the parameters of a function or closure, one pattern) start in `names`, and
+// how deep in a pattern the resolver is: a name bound twice in one group is E0205.
+group:Int
+pat_depth:Int
+gen_names:List[Str]
+gen_starts:List[Int]
+// The strings of the program that are one piece of text shaped like a name (`"n"`): where each stands and its text. An unused
+// binding of that name was probably meant to be interpolated (W0001).
+name_lits:List[(Int,Int,Str)]
+// Where the names stand that a struct pattern binds in its short form (`Rect{w}`).
+shorthand:List[Int]
+in_self_method:Bool
+in_impl:Bool
+loop_depth:Int
+std_imports:Map[Int,Str]
+std_scope:Map[Str,Def]
+in_std:Bool
+known_modules:List[Str]
+item_vis:List[ast.Vis]
+item_origin:List[Opt[Str]]
+// The package of each item (`ast.item_pkg`) and of the item being read: `pub(pkg)` reaches the same package only.
+item_pkg:List[Str]
+current_pkg:Str
+// A primitive of the library (`@intrinsic`): kept to the library by effects, not by this check (9.365: named elsewhere it performs `!unsafe`).
+item_intrinsic:List[Bool]
+// What each item is when it is no type (`a function`, `a constant`; "" for a struct, enum, trait or alias), and the
+// variants of an enum: the type paths `module.f` and `Enum.Variant` are E0202.
+item_what:List[Str]
+item_variants:List[List[Str]]
+// The name an import (`use pkg.protocol`, `use std.json as j`) gives its module; "" for an item that is no import.
+item_alias:List[Str]
+// For each item: the number of parameters when it is a function (-1 when it is not), and the name of each parameter's type
+// when it is a plain one (`Str`, `Int`; "" for anything else): what a rename suggestion for `module.name(...)` is checked against.
+item_arity:List[Int]
+item_ptypes:List[List[Str]]
+// The arguments of the call whose callee is `module.name` (-1 and none: not a call): their number and the type of each one that
+// is a literal ("" for any other).
+member_arity:Int
+member_lits:List[Str]
+current_origin:Opt[Str]
+}
+fn from_std(item:ast.Item)->Bool{
+match item.origin{
+some(o)=>not o.contains(".")
+none=>false
+}
+}
+// The names other languages give to what a library module has under another name (`math.ln`, `fs.read_file`, `json.dumps`): the
+// name here, and a note when the meaning differs a little. Offered only when the module has the item (9.657).
+fn foreign_item(module:Str,name:Str)->Opt[(Str,Str)]{
+if module=="math"{
+return match name{
+"ln"|"loge"|"log_e"|"natural_log"=>some(("log","`math.log` is the natural logarithm; `math.log2` and `math.log10` are the others"))
+"ceiling"=>some(("ceil",""))
+"fabs"|"absf"|"abs_f"=>some(("abs_float","`math.abs` takes an `Int`; `abs_float` takes a `Float`"))
+"isnan"=>some(("is_nan",""))
+"isinf"|"is_infinite"=>some(("is_inf",""))
+"isfinite"=>some(("is_finite",""))
+"to_radians"|"deg2rad"=>some(("radians",""))
+"to_degrees"|"rad2deg"=>some(("degrees",""))
+"sign"|"sgn"=>some(("signum",""))
+"fpow"=>some(("powf","`math.pow` takes `Int`s; `powf` takes `Float`s"))
+"pi"|"Pi"|"M_PI"=>some(("PI",""))
+"e"|"M_E"=>some(("E",""))
+"tau"=>some(("TAU",""))
+"fmin"=>some(("min",""))
+"fmax"=>some(("max",""))
+"truncate"=>some(("trunc",""))
+_=>none
+}
+}
+if module=="fs"{
+return match name{
+"read_file"|"read_to_string"|"read_string"|"readFile"=>some(("read_text","`fs.read_text(path)` gives a `Res[Str, fs.Err]`"))
+"write_file"|"write_string"|"writeFile"|"write_to_string"=>some(("write_text","`fs.write_text(path, text)` gives a `Res[(), fs.Err]`"))
+"mkdir"|"makedirs"|"create_dir_all"=>some(("create_dir",""))
+"unlink"|"delete"|"remove_file"=>some(("remove",""))
+"listdir"|"read_dir"|"readdir"=>some(("list_dir",""))
+"copy_file"=>some(("copy",""))
+"file_exists"|"path_exists"=>some(("exists",""))
+"append"|"append_file"=>some(("append_text",""))
+_=>none
+}
+}
+if module=="json"{
+return match name{
+"stringify"|"dumps"|"to_string"|"to_json"=>some(("encode","`json.encode(x)` writes any value of a type with `Json`; `json.print(v)` writes a `json.Value`"))
+"loads"|"from_str"|"from_string"=>some(("parse","`json.parse(text)` gives a `Res` of a `json.Value`; `json.decode[T](text)` gives a `T`"))
+_=>none
+}
+}
+if module=="time"{
+return match name{
+"now_millis"|"millis"|"timestamp"|"current_millis"=>some(("unix_millis",""))
+"delay"=>some(("sleep",""))
+_=>none
+}
+}
+none
+}
+impl Resolver{
+fn error(mut self,code:Str,span:ast.Span,msg:Str){
+self.findings.push(diag.error(code,span.lo,span.hi,msg))
+}
+// A diagnostic with a spelling suggestion as a guessed fix.
+fn error_suggest(mut self,code:Str,span:ast.Span,msg:Str,name:Str,cands:List[Str]){
+var d=diag.error(code,span.lo,span.hi,msg)
+match suggest(name,cands){
+some(s)=>d.guess_fix(span.lo,span.hi,s)
+none=>{}
+}
+self.findings.push(d)
+}
+fn check_case(mut self,id:ast.Ident,kind:Str){
+let plain=plain_name(id.name)
+if self.in_std or id.name=="_"{
+return
+}
+var style=0
+if kind=="type"or kind=="trait"or kind=="variant"or kind=="type parameter"{
+style=1
+}else if kind=="constant"{
+style=2
+}
+var good=plain.contains("#")
+if not good{
+good=if style==0{is_snake(plain)}else if style==1{is_pascal(plain)}else{is_screaming(plain)}
+}
+if not good{
+let want=if style==0{to_snake(plain)}else if style==1{to_pascal(plain)}else{to_screaming(plain)}
+let named=if style==0{"snake_case"}else if style==1{"PascalCase"}else{"SCREAMING_CASE"}
+// A local or parameter in camelCase is only a warning (6.1n): the program is unambiguous, and the rename touches every use.
+let soft=kind=="variable"or kind=="parameter"
+// A name the rewrite leaves as it is (or turns into no name) is not offered as the answer.
+let shown=if want!=""and want!=plain and not is_digit_byte(want.byte_at(0)){": `{want}`"}else{""}
+var d=if soft{diag.warning("W0009",id.span.lo,id.span.hi,"{kind} `{plain}` should be {named}{shown}")}else{diag.error("E0210",id.span.lo,id.span.hi,"{kind} `{plain}` must be {named}{shown}")}
+if soft{
+d.note("rename it everywhere it is used; names of values are snake_case so a name's kind is visible without looking it up")
+}else{
+d.note("naming is enforced so a name's kind is visible without looking it up")
+}
+// A patch that is not a name (empty, the same, or one that starts with a digit) is never offered.
+let usable=want!=""and want!=plain and not is_digit_byte(want.byte_at(0))
+if not id.name.contains(".")and usable{
+if soft{
+d.guess_fix(id.span.lo,id.span.hi,want)
+}else{
+d.fix(id.span.lo,id.span.hi,want)
+}
+}
+self.findings.push(d)
+}
+}
+fn define_item(mut self,name:ast.Ident,def:Def){
+match self.items.get(name.name){
+some(prev)=>{
+let what=match prev{
+Import(_)=>"an import"
+_=>"another item"
+}
+var d=diag.error("E0201",name.span.lo,name.span.hi,"`{name.name}` is already defined by {what} in this module")
+match prev{
+Import(_)=>{
+match def{
+Item(_)=>d.note("`{name.name}` is the module imported by `use`: a module and a function of one file cannot share a name; rename the function, or give the module another name with `as` (`use ... as {name.name}_mod`); a function of the module is called as `{name.name}.name(...)`")
+Import(_)=>d.note("two imports cannot share a name, also when they are modules of different places (`use pkg.{name.name}` and `use std.{name.name}`): give one of them another name with `as`, `use std.{name.name} as std_{name.name}`, and write that name where the module is used")
+_=>{}
+}
+}
+_=>{}
+}
+self.findings.push(d)
+return
+}
+none=>{}
+}
+if builtin_types().contains(name.name)or(builtin_values().contains(name.name)and name.name!="asm"){
+self.error("E0201",name.span,"`{name.name}` is a built-in name and cannot be redefined")
+return
+}
+let _prev=self.items.insert(name.name,def)
+}
+// -------------------------------------------------------- module level
+fn collect(mut self,items:List[ast.Item]){
+for i in 0..items.len(){
+let item=items[i]
+match item.kind{
+Use(u)=>{
+if from_std(item){
+let _a=self.std_scope.insert(u.path[1].name,Def.Import(i))
+let _b=self.std_imports.insert(i,u.path[1].name)
+}else{
+let name=match u.alias{
+some(a)=>a
+none=>u.path[u.path.len()-1]
+}
+self.check_case(name,"module alias")
+// The module an import names: a library module, if it is one.
+var id:Opt[Str]=none
+if u.path.len()==2 and u.path[0].name=="std"{
+if stdlink.modules_known().contains(u.path[1].name){
+id=some(u.path[1].name)
+}
+}else{
+// A module of the package: its items carry its id as their origin.
+let joined=u.path.map(|p|p.name).join(".")
+if self.known_modules.contains(joined){
+id=some(joined)
+}
+}
+// Several files may import one module under one alias; that is a single import.
+var same=false
+match self.items.get(name.name){
+some(Import(j))=>{
+match id{
+some(m)=>{
+match self.std_imports.get(j){
+some(other)=>same=other==m
+none=>{}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+if not same{
+self.define_item(name,Def.Import(i))
+}
+match id{
+some(m)=>{
+let _c=self.std_imports.insert(i,m)
+}
+none=>{}
+}
+}
+}
+Fn(f)=>{
+self.define_item(f.name,Def.Item(i))
+let _a=self.arity.insert(f.name.name,f.params.len())
+}
+Struct(s)=>self.define_item(s.name,Def.Item(i))
+Enum(e)=>{
+self.define_item(e.name,Def.Item(i))
+// How a variant is written in an expression, for the hint of an unknown bare variant name.
+let q=match item.origin{
+some(o)=>if o.contains(".")or o=="core"or o=="prelude"{""}else{e.name.name}
+none=>e.name.name
+}
+for v in e.variants{
+if q.is_empty()or self.variants.contains(v.name.name){
+let _p=self.variants.insert(v.name.name,"")
+}else{
+let _p=self.variants.insert(v.name.name,"{q}.{v.name.name}")
+}
+}
+}
+Trait(t)=>self.define_item(t.name,Def.Item(i))
+Const(c)=>self.define_item(c.name,Def.Item(i))
+TypeAlias(t)=>self.define_item(t.name,Def.Item(i))
+Extern(e)=>{
+for it in e.items{
+match it.kind{
+Fn(f)=>self.define_item(f.name,Def.Item(i))
+_=>{}
+}
+}
+}
+Impl(_)=>{}
+Test(_)=>{}
+}
+}
+}
+fn attrs(mut self,attrs:List[ast.Attr]){
+for a in attrs{
+// Two attributes that once meant something to another toolchain and mean nothing here (9.583): refused, with the fix that removes them.
+if a.name.name=="no_mangle"or a.name.name=="section"{
+let why=if a.name.name=="no_mangle"{
+"`@no_mangle` does nothing here: every image this compiler writes is linked, with no object file or symbol table in which a name could be kept, so a name that C code or a loader looks up is an `@export(c)` function"
+}else{
+"`@section` does nothing here: the sections of an image (`.text`, `.data`, ...) are the ones its target's writer makes, and no program names one; it would be accepted the day an image of this compiler has a section of its own to put a function or a value in"
+}
+var d=diag.error("E0531",a.span.lo,a.span.hi,why)
+d.fix(a.span.lo,a.span.hi,"")
+self.findings.push(d)
+continue
+}
+if not known_attrs().contains(a.name.name)and not a.name.name.starts_with("grant:")and not a.name.name.starts_with("pkg:"){
+self.error_suggest("E0207",a.name.span,"unknown attribute `@{a.name.name}`",a.name.name,known_attrs())
+}
+// Attribute arguments are trait/type names or literals; only check type-like names.
+for arg in a.args{
+match arg.kind{
+Ident(n)=>{
+if is_upper_byte(n.byte_at(0)){
+self.lookup_type_name(n,arg.span)
+}
+}
+_=>{}
+}
+}
+}
+}
+// `@sim(once, clean, off)` (9.528) belongs to a `test` block and names a mode `siq test --sim` knows.
+fn sim_attr(mut self,item:ast.Item){
+for a in item.attrs{
+if a.name.name!="sim"{
+continue
+}
+var plain=false
+match item.kind{
+Test(t)=>plain=not t.is_prop and not t.is_bench and not t.is_fuzz
+_=>{}
+}
+if not plain{
+self.error("E0207",a.name.span,"`@sim` goes before a `test` block (only `test` blocks are simulated)")
+}
+if a.args.is_empty(){
+self.error("E0207",a.name.span,"`@sim` needs a mode: `@sim(once)`, `@sim(clean)` or `@sim(off)`")
+}
+var off=false
+var other=false
+for w in a.args{
+match w.kind{
+Ident(n)=>{
+if n=="off"{
+off=true
+}else if n=="once"or n=="clean"{
+other=true
+}else{
+self.error("E0207",w.span,"unknown mode `{n}` of `@sim`: once, clean or off")
+}
+}
+_=>self.error("E0207",w.span,"`@sim` takes the words once, clean or off")
+}
+}
+if off and other{
+self.error("E0207",a.name.span,"`@sim(off)` skips the test under `--sim`: it takes no other mode")
+}
+}
+}
+pub fn item(mut self,item:ast.Item){
+self.in_std=from_std(item)
+self.current_origin=item.origin
+self.current_pkg=ast.item_pkg(item)
+self.attrs(item.attrs)
+self.sim_attr(item)
+match item.kind{
+Use(_)=>{}
+Fn(f)=>self.fn_decl(f,false)
+Struct(s)=>{
+self.check_case(s.name,"type")
+self.push_generics(s.generics)
+self.fields(s.fields)
+// Invariants see the fields as plain names.
+self.push_scope()
+for f in s.fields{
+self.bind_quiet(f.name)
+}
+for inv in s.invariants{
+self.expr(inv)
+}
+self.pop_scope_silent()
+self.pop_generics()
+}
+Enum(e)=>{
+self.check_case(e.name,"type")
+self.push_generics(e.generics)
+var seen:List[Str]=[]
+for v in e.variants{
+self.check_case(v.name,"variant")
+if seen.contains(v.name.name){
+self.error("E0201",v.name.span,"duplicate variant `{v.name.name}`")
+}
+seen.push(v.name.name)
+match v.kind{
+Unit=>{}
+Tuple(tys)=>{
+for t in tys{
+self.ty(t)
+}
+}
+Struct(fs)=>self.fields(fs)
+}
+}
+self.pop_generics()
+}
+Trait(t)=>{
+self.check_case(t.name,"trait")
+self.push_generics(t.generics)
+for s in t.supertraits{
+self.ty(s)
+}
+let saved=self.in_impl
+self.in_impl=true
+for it in t.items{
+self.member(it)
+}
+self.in_impl=saved
+self.pop_generics()
+}
+Impl(i)=>{
+self.push_generics(i.generics)
+// `impl Queue[T]` without `impl[T]`: one error that says so, and the names count as parameters for the rest of the impl.
+let undeclared=self.undeclared_params(i)
+if not undeclared.is_empty(){
+self.gen_starts.push(self.gen_names.len())
+var names=""
+for u in undeclared{
+names="{names}{if names.is_empty(){""}else{", "}}{u.name}"
+self.gen_names.push(u.name)
+}
+let first=undeclared[0]
+var d=diag.error("E0202",first.span.lo,first.span.hi,"unknown type `{first.name}`: an impl of a generic type declares its parameters, write `impl[{names}]` before the type")
+d.note("`impl[T] Queue[T] \{ ... \}`: the parameters are repeated after `impl` (with their bounds: `impl[K: Ord, V] Lru[K, V]`)")
+if undeclared.len()==1 and first.name.byte_len()<=2{
+d.fix(item.span.lo+4,item.span.lo+4,"[{names}]")
+}else{
+d.guess_fix(item.span.lo+4,item.span.lo+4,"[{names}]")
+}
+self.findings.push(d)
+}
+match i.trait_{
+some(t)=>self.ty(t)
+none=>{}
+}
+self.ty(i.target)
+let saved=self.in_impl
+self.in_impl=true
+for it in i.items{
+self.member(it)
+}
+self.in_impl=saved
+if not undeclared.is_empty(){
+self.pop_generics()
+}
+self.pop_generics()
+}
+Const(c)=>{
+self.check_case(c.name,"constant")
+match c.ty{
+some(t)=>self.ty(t)
+none=>{}
+}
+self.expr(c.value)
+}
+TypeAlias(t)=>{
+self.check_case(t.name,"type")
+self.push_generics(t.generics)
+self.ty(t.ty)
+self.pop_generics()
+}
+Test(t)=>{
+self.push_scope()
+for p in t.params{
+match p.ty{
+some(ty)=>self.ty(ty)
+none=>{}
+}
+let _lid=self.bind(p.name,false,true)
+}
+self.block_inner(t.body)
+self.pop_scope()
+}
+Extern(e)=>{
+for it in e.items{
+match it.kind{
+Fn(f)=>self.fn_decl(f,true)
+_=>{}
+}
+}
+}
+}
+}
+fn member(mut self,it:ast.Item){
+self.attrs(it.attrs)
+match it.kind{
+Fn(f)=>self.fn_decl(f,false)
+Const(c)=>{
+self.check_case(c.name,"constant")
+match c.ty{
+some(t)=>self.ty(t)
+none=>{}
+}
+self.expr(c.value)
+}
+_=>{}
+}
+}
+fn fields(mut self,fields:List[ast.Field]){
+var seen:List[Str]=[]
+for f in fields{
+self.attrs(f.attrs)
+self.check_case(f.name,"field")
+if seen.contains(f.name.name){
+self.error("E0201",f.name.span,"duplicate field `{f.name.name}`")
+}
+seen.push(f.name.name)
+self.ty(f.ty)
+}
+}
+fn push_generics(mut self,gs:List[ast.GenericParam]){
+self.gen_starts.push(self.gen_names.len())
+var names:List[Str]=[]
+for g in gs{
+// Lowercase generic parameters are effect variables (`fn map[T, e](...)`).
+if not is_lower_byte(g.name.name.byte_at(0)){
+self.check_case(g.name,"type parameter")
+}
+if names.contains(g.name.name){
+self.error("E0201",g.name.span,"duplicate generic parameter `{g.name.name}`")
+}
+// An effect variable is not an effect: a variable that has the name of one would cover the effect in its own signature (9.279).
+if is_lower_byte(g.name.name.byte_at(0))and effect_names().contains(g.name.name){
+var d=diag.error("E0525",g.name.span.lo,g.name.span.hi,"`{g.name.name}` is the name of an effect, so it cannot be the name of an effect variable")
+d.note("a variable stands for the effects of the function value it is given; one named like an effect would hide that effect from the callers. Rename it (`e` is the usual name) here and where the signature uses it (`!e`)")
+self.findings.push(d)
+}
+names.push(g.name.name)
+}
+for n in names{
+self.gen_names.push(n)
+}
+for g in gs{
+for b in g.bounds{
+self.ty(b)
+}
+}
+}
+fn pop_generics(mut self){
+let start=self.gen_starts.pop().unwrap_or(0)
+while self.gen_names.len()>start{
+let _gone=self.gen_names.pop()
+}
+}
+fn is_generic(self,name:Str)->Bool{
+self.gen_names.contains(name)
+}
+fn fn_decl(mut self,f:ast.FnDecl,is_extern:Bool){
+for p in f.params{
+self.attrs(p.attrs)
+}
+// Foreign functions keep the spelling of the symbol they bind to.
+if not is_extern{
+self.check_case(f.name,"function")
+}
+self.push_generics(f.generics)
+self.push_scope()
+let has_self=f.params.any(|p|p.name.name=="self")
+let saved=self.in_self_method
+self.in_self_method=has_self
+self.group=self.names.len()
+for i in 0..f.params.len(){
+let p=f.params[i]
+if p.name.name=="self"{
+if i!=0{
+self.error("E0204",p.span,"`self` must be the first parameter")
+}
+if not self.in_impl{
+self.error("E0204",p.span,"`self` parameters are only allowed in `impl` and `trait` methods")
+}
+continue
+}
+match p.ty{
+some(t)=>self.ty(t)
+none=>{}
+}
+self.check_case(p.name,"parameter")
+// A `mut` parameter is the caller's variable; an `own` one is the callee's value, which it may change like a `var` of its own.
+let is_mut=match p.mode{
+Mut=>true
+Own=>true
+_=>false
+}
+let plid=self.bind(p.name,is_mut,true)
+let pl=self.locals[plid]
+self.locals.set(plid,Local{name:pl.name,lo:pl.lo,mutable:pl.mutable,used:pl.used,kw:pl.kw,param:true})
+}
+self.group=no_group()
+match f.ret{
+some(r)=>self.ty(r)
+none=>{}
+}
+self.effects(f.effects)
+for r in f.reqs{
+self.expr(r)
+}
+for e in f.ens{
+self.push_scope()
+match e.binding{
+some(b)=>{
+let _lid=self.bind(b,false,true)
+}
+none=>{}
+}
+self.expr(e.cond)
+self.pop_scope()
+}
+if is_extern and f.body.is_some(){
+self.error("E0105",f.name.span,"extern functions are declarations and cannot have a body")
+}
+if f.variadic and not is_extern{
+self.error("E0215",f.name.span,"`{f.name.name}` ends its parameters with `...`, but only foreign (`extern \"c\"`) functions can be variadic")
+}
+match f.body{
+some(b)=>{
+let saved_loop=self.loop_depth
+self.loop_depth=0
+self.block_inner(b)
+self.loop_depth=saved_loop
+}
+none=>{}
+}
+self.pop_scope()
+self.in_self_method=saved
+self.pop_generics()
+}
+fn effects(mut self,effects:List[ast.Ident]){
+for e in effects{
+if effect_names().contains(e.name)or self.is_generic(e.name){
+continue
+}
+var d=diag.error("E0203",e.span.lo,e.span.hi,"unknown effect `!{e.name}`")
+d.note("known effects: {effect_names().join(", ")}")
+match suggest(e.name,effect_names()){
+some(sg)=>d.guess_fix(e.span.lo,e.span.hi,sg)
+none=>{}
+}
+self.findings.push(d)
+}
+}
+// -------------------------------------------------------- types
+// The names in the type arguments of an impl target (and of its trait) that nothing declares, when the impl has no parameters of its own:
+// each once, in the order they stand.
+fn undeclared_params(self,i:ast.ImplDecl)->List[ast.Ident]{
+var out:List[ast.Ident]=[]
+if not i.generics.is_empty()or self.in_std{
+return out
+}
+var tys:List[ast.Type]=[i.target]
+match i.trait_{
+some(t)=>tys.push(t)
+none=>{}
+}
+for t in tys{
+match t.kind{
+Path{args,..}=>{
+for a in args{
+match a{
+TypeArgType(x)=>{
+match x.kind{
+Path{path,args}=>{
+if path.len()==1 and args.is_empty()and is_upper_byte(path[0].name.byte_at(0))and not self.is_generic(path[0].name)and not builtin_types().contains(path[0].name)and self.items.get(path[0].name).is_none()and path[0].name!="Unit"{
+var seen=false
+for o in out{
+if o.name==path[0].name{
+seen=true
+}
+}
+if not seen{
+out.push(path[0])
+}
+}
+}
+_=>{}
+}
+}
+TypeArgConst(_)=>{}
+}
+}
+}
+_=>{}
+}
+}
+out
+}
+// The names under which an imported module of this file exports an item called `name`: `protocol` for `use pkg.protocol` when
+// that module has a `pub` item `Cmd`. A `use` brings in the module, not what is in it, so the item is written `protocol.Cmd`. Every import
+// of the file counts (several files may import one module, and the map of names holds the first of them).
+fn exporters(self,name:Str)->List[Str]{
+var out:List[Str]=[]
+for e in self.std_imports.entries(){
+let i=e.0
+if self.item_alias[i].is_empty()or self.item_origin[i]!=self.current_origin or self.in_std{
+continue
+}
+match self.items.get("{e.1}.{name}"){
+some(Item(j))=>{
+let shown=match self.item_vis[j]{
+Private=>false
+_=>true
+}
+// (a module that is not the root writes the alias qualified by the module: `relay.server.protocol`)
+let alias=plain_name(self.item_alias[i])
+if shown and not out.contains(alias){
+out.push(alias)
+}
+}
+_=>{}
+}
+}
+out
+}
+// The report for an unknown `name` that an imported module exports: the fix (a safe one for a type or a variant when one module exports it, a
+// guess for a function or constant in lower case, which may be a typo of a local) and the note. `code` is the code of the report.
+fn module_export_error(mut self,code:Str,span:ast.Span,msg:Str,name:Str,found:List[Str])->diag.Diag{
+var d=diag.error(code,span.lo,span.hi,msg)
+if found.len()==1{
+if is_upper_byte(name.byte_at(0)){
+d.fix(span.lo,span.hi,"{found[0]}.{name}")
+}else{
+d.guess_fix(span.lo,span.hi,"{found[0]}.{name}")
+}
+d.note("`use` imports the module `{found[0]}`, not the names in it: write `{found[0]}.{name}`")
+}else{
+d.note("several imported modules export `{name}`: write the one you mean in front of it, {found.map(|a|"`{a}.{name}`").join(" or ")}")
+}
+d
+}
+fn lookup_type_name(mut self,name:Str,span:ast.Span){
+if self.is_generic(name)or builtin_types().contains(name){
+return
+}
+match self.items.get(name){
+some(d)=>{
+let _p=self.uses.insert(span.lo,d)
+}
+none=>{
+// `Unit` is another spelling of `()` unless the program declares a type of that name.
+if name=="Unit"{
+return
+}
+var cands:List[Str]=[]
+for k in self.items.keys(){
+if is_upper_byte(k.byte_at(0)){
+cands.push(k)
+}
+}
+for b in builtin_types(){
+cands.push(b)
+}
+for g in self.gen_names{
+cands.push(g)
+}
+let found=self.exporters(name)
+if not found.is_empty(){
+let d=self.module_export_error("E0202",span,"unknown type `{name}`",name,found)
+self.findings.push(d)
+return
+}
+match foreign_type(name){
+some(s)=>{
+var d=diag.error("E0202",span.lo,span.hi,"unknown type `{name}`: Siqod spells it `{s}`")
+let want=if s=="List"or s=="Opt"or s=="Set"{1}else if s=="Map"or s=="OrdMap"or s=="Res"{2}else{0}
+if builtins.foreign_guess(name)or(self.type_argc>=0 and self.type_argc!=want){
+d.guess_fix(span.lo,span.hi,s)
+if builtins.foreign_guess(name){
+d.note("`{s}` is not ordered: this is a guess, and a program that relies on the order of `{name}` needs `OrdMap` or a sorted list")
+}else{
+d.note("`{s}` takes {want} generic argument{if want==1{""}else{"s"}}, and `{name}` is written with {self.type_argc}: this is a guess")
+}
+}else{
+d.fix(span.lo,span.hi,s)
+}
+self.findings.push(d)
+}
+none=>self.error_suggest("E0202",span,"unknown type `{name}`",name,cands)
+}
+}
+}
+}
+// What a name of an item is when it is not a type, for the message of E0202 ("" for a type, a trait, an alias).
+fn not_a_type(self,j:Int)->Str{
+self.item_what[j]
+}
+fn not_type_error(mut self,lo:Int,hi:Int,shown:Str,what:Str){
+var d=diag.error("E0202",lo,hi,"`{shown}` is {what}, not a type")
+d.note("a type is a built-in, a `struct`, `enum`, `type` or `trait` of this module, a generic parameter, or `module.Type` of an imported module")
+self.findings.push(d)
+}
+// A path of two or more names in a type position names a type of a module (`module.Type`): the resolver checked that
+// the first name is known, this checks that what it names is a module and what it finds in it is a type (E0202).
+fn type_path_kind(mut self,path:List[ast.Ident]){
+let lo=path[0].span.lo
+let hi=path[path.len()-1].span.hi
+let shown=path.map(|p|plain_name(p.name)).join(".")
+let first=plain_name(path[0].name)
+let def=match self.uses.get(lo){
+some(d)=>d
+none=>return
+}
+if path.len()>=3{
+var d=diag.error("E0202",lo,hi,"`{shown}` is not a type path: a type is written `module.Type`")
+d.note("a path of more than two names names no type; import the module and write `module.Type`")
+// `module.Enum.Variant`: a variant is not a type, the enum is.
+if path.len()==3{
+match def{
+Import(i)=>{
+match self.std_imports.get(i){
+some(m)=>{
+match self.items.get("{m}.{path[1].name}"){
+some(Item(j))=>{
+if self.item_variants[j].contains(path[2].name){
+d.guess_fix(lo,hi,"{first}.{path[1].name}")
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+self.findings.push(d)
+return
+}
+match def{
+Import(i)=>{
+match self.std_imports.get(i){
+some(m)=>{
+match self.items.get("{m}.{path[1].name}"){
+some(Item(j))=>{
+let what=self.not_a_type(j)
+if not what.is_empty(){
+self.not_type_error(lo,hi,shown,what)
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+Item(j)=>{
+// `Enum.Variant`: a variant is not a type, the enum is.
+if self.item_variants[j].contains(path[1].name){
+var d=diag.error("E0202",lo,hi,"`{shown}` is a variant, not a type")
+d.note("write the enum `{first}` as the type")
+d.guess_fix(lo,hi,first)
+self.findings.push(d)
+}else if self.item_what[j].is_empty(){
+var d=diag.error("E0202",lo,hi,"`{shown}` is not a type: `{first}` is a type, not a module")
+d.note("a type is written `module.Type`; the types a type holds (its fields, its variants) are not types of their own")
+self.findings.push(d)
+}else{
+self.error("E0202",path[0].span,"`{first}` is {self.item_what[j]}, not a module")
+}
+}
+Local(_)=>self.error("E0202",path[0].span,"`{first}` is a variable, not a module")
+Generic=>self.error("E0202",path[0].span,"`{first}` is a type parameter, not a module")
+Builtin=>self.error("E0202",path[0].span,"`{first}` is a built-in, not a module")
+}
+}
+fn ty(mut self,t:ast.Type){
+match t.kind{
+Path{path,args}=>{
+if path.len()==1{
+self.type_argc=args.len()
+self.lookup_type_name(path[0].name,path[0].span)
+self.type_argc=-1
+// A name that is an item but no type: a function, a constant (a constant is no generic argument either: the length of
+// an `Array` is an integer literal).
+if not self.is_generic(path[0].name)and not builtin_types().contains(path[0].name){
+match self.items.get(path[0].name){
+some(Item(j))=>{
+let what=self.not_a_type(j)
+if not what.is_empty(){
+self.not_type_error(path[0].span.lo,path[0].span.hi,plain_name(path[0].name),what)
+}
+}
+some(Import(_))=>self.not_type_error(path[0].span.lo,path[0].span.hi,plain_name(path[0].name),"a module")
+_=>{}
+}
+}
+}else{
+// `module.Type`: the module must be imported.
+self.value_name(path[0].name,path[0].span)
+if path.len()==2{
+let base=ast.expr(ast.ExprKind.Ident(path[0].name),path[0].span.lo,path[0].span.hi)
+self.module_member(base,path[1],true)
+}
+self.type_path_kind(path)
+}
+for a in args{
+match a{
+TypeArgType(x)=>self.ty(x)
+TypeArgConst(e)=>self.expr(e)
+}
+}
+}
+SelfType=>{
+if not self.in_impl{
+self.error("E0204",t.span,"`Self` is only available inside `impl` and `trait` blocks")
+}
+}
+Unit=>{}
+Error=>{}
+Tuple(ts)=>{
+for x in ts{
+self.ty(x)
+}
+}
+Fn{params,ret,effects}=>{
+for x in params{
+self.ty(x)
+}
+self.ty(ret)
+self.effects(effects)
+}
+Dyn(x)=>self.ty(x)
+MutParam(x)=>self.ty(x)
+OwnParam(x)=>self.ty(x)
+}
+}
+// -------------------------------------------------------- locals
+fn push_scope(mut self){
+self.scope_starts.push(self.names.len())
+}
+fn lookup_local(self,name:Str)->Opt[Int]{
+match self.name_top.get(name){
+some(i)=>if i>=0{some(self.names[i].1)}else{none}
+none=>none
+}
+}
+fn push_name(mut self,name:Str,lid:Int){
+let prev=self.name_top.get(name).unwrap_or(-1)
+self.name_prev.push(prev)
+let _p=self.name_top.insert(name,self.names.len())
+self.names.push((name,lid))
+}
+fn pop_name(mut self){
+match self.names.pop(){
+some(e)=>{
+let prev=self.name_prev.pop().unwrap_or(-1)
+let _p=self.name_top.insert(e.0,prev)
+}
+none=>{}
+}
+}
+// Introduce a local. `quiet` bindings are never reported as unused.
+fn bind(mut self,id:ast.Ident,mutable:Bool,quiet:Bool)->Int{
+if id.name!="_"{
+// A name already bound is hidden by the new local for the rest of its block (6.1o: shadowing is allowed), but a
+// name bound twice by one list of parameters or one pattern is a mistake.
+var twice=false
+var k=self.names.len()-1
+while k>=self.group and k>=0{
+if self.names[k].0==id.name{
+twice=true
+}
+k-=1
+}
+if twice{
+var d=diag.error("E0205",id.span.lo,id.span.hi,"`{id.name}` is bound twice in the same parameters or pattern")
+d.note("give each name of the group a distinct name")
+self.findings.push(d)
+}else if builtin_values().contains(id.name)and not shadowable_builtin(id.name){
+self.error("E0201",id.span,"`{id.name}` is a built-in name and cannot be redefined")
+}
+}
+let lid=self.locals.len()
+self.locals.push(Local{name:id.name,lo:id.span.lo,mutable:mutable,used:quiet or id.name.starts_with("_"),kw:-1,param:false})
+self.push_name(id.name,lid)
+self.uses.insert(id.span.lo,Def.Local(lid))
+lid
+}
+fn bind_quiet(mut self,id:ast.Ident){
+let lid=self.locals.len()
+self.locals.push(Local{name:id.name,lo:id.span.lo,mutable:false,used:true,kw:-1,param:false})
+self.push_name(id.name,lid)
+}
+fn pop_scope_silent(mut self){
+let start=self.scope_starts.pop().unwrap_or(0)
+while self.names.len()>start{
+self.pop_name()
+}
+}
+fn pop_scope(mut self){
+let start=self.scope_starts.pop().unwrap_or(0)
+for k in start..self.names.len(){
+let l=self.locals[self.names[k].1]
+if not l.used{
+var d=diag.warning("W0001",l.lo,l.lo+l.name.byte_len(),"unused binding `{l.name}`")
+// A string after a bound pattern name that is just the name (`Num(n) => "n"`): the value was meant, `"{n}"`. (A plain `let` is left alone:
+// a text of that name may be anything.)
+var lit=-1
+for j in 0..self.name_lits.len(){
+if self.name_lits[j].0>l.lo and self.name_lits[j].2==l.name{
+lit=j
+break
+}
+}
+if lit>=0 and l.kw<0 and not l.name.starts_with("_"){
+let at=self.name_lits[lit]
+d.guess_fix(at.0,at.1,"\"\{{l.name}\}\"")
+d.note("the text `\"{l.name}\"` at this place is the name itself: write `\"\{{l.name}\}\"` to print the value of `{l.name}`")
+d.note("or, if the binding is meant to stay unused, prefix it with `_` or remove it")
+}else if self.shorthand.contains(l.lo){
+d.fix(l.lo,l.lo+l.name.byte_len(),"{l.name}: _{l.name}")
+d.note("prefix with `_` to mark it intentionally unused, or remove it")
+}else{
+d.fix(l.lo,l.lo+l.name.byte_len(),"_{l.name}")
+d.note("prefix with `_` to mark it intentionally unused, or remove it")
+}
+self.findings.push(d)
+}
+}
+while self.names.len()>start{
+self.pop_name()
+}
+}
+fn mark_used(mut self,lid:Int){
+let l=self.locals[lid]
+self.locals.set(lid,Local{name:l.name,lo:l.lo,mutable:l.mutable,used:true,kw:l.kw,param:l.param})
+}
+fn value_name(mut self,name:Str,span:ast.Span){
+match self.lookup_local(name){
+some(lid)=>{
+// `comptime` runs before the program does: it cannot see the function's locals.
+if not self.comptime_start.is_empty()and self.locals[lid].lo<self.comptime_start[self.comptime_start.len()-1]{
+var d=diag.error("E0442",span.lo,span.hi,"`comptime` code cannot use the local `{name}`; it runs before the program")
+d.note("compute it from constants and functions only")
+self.findings.push(d)
+}
+self.mark_used(lid)
+self.uses.insert(span.lo,Def.Local(lid))
+return
+}
+none=>{}
+}
+if self.in_std{
+match self.std_scope.get(name){
+some(d)=>{
+self.uses.insert(span.lo,d)
+return
+}
+none=>{}
+}
+}
+// A generic parameter is the innermost name: `T.from(x)` in a library function is its `T`, not an item of the program.
+if self.is_generic(name){
+let _prev=self.uses.insert(span.lo,Def.Generic)
+return
+}
+match self.items.get(name){
+some(d)=>{
+self.uses.insert(span.lo,d)
+return
+}
+none=>{}
+}
+// A trait of the language (`Neg`, `Add`, `Show`) is no value: a variant of the program with that name is the name
+// (`Neg(e)` in an expression language), where the expected type says which enum (6.1s).
+let trait_only=["Eq","Ord","Hash","Show","Clone","Default","Add","Sub","Mul","Div","Rem","Neg","Index","From","Iter","Send","Json","Scope","CmpResult"].contains(name)and self.variants.contains(name)
+if not trait_only and(builtin_values().contains(name)or builtin_types().contains(name)){
+self.uses.insert(span.lo,Def.Builtin)
+return
+}
+var cands:List[Str]=[]
+// A capital letter starts the name of a type, a variant or a constant: a local or a function in lower case is not what was meant (an
+// import is: `Json` for `json`), the built-in `none` is (`None`).
+let capital=is_upper_byte(name.byte_at(0))
+for n in self.names{
+if not capital{
+cands.push(n.0)
+}
+}
+for k in self.items.keys(){
+var keep=not capital or is_upper_byte(k.byte_at(0))
+match self.items.get(k){
+// A module is a candidate only for a name of three letters or more that is not called: a module is no value and no function, and one letter from `fs` is every name of one or two letters (`f` is not `fs`).
+some(Import(_))=>keep=name.byte_len()>=3 and self.call_arity<0
+_=>{}
+}
+if keep{
+cands.push(k)
+}
+}
+for b in builtin_values(){
+cands.push(b)
+}
+for b in builtin_types(){
+cands.push(b)
+}
+for b in stdlink.prelude_all(){
+cands.push(b)
+}
+var d=diag.error("E0200",span.lo,span.hi,"unknown name `{name}`")
+let qv=self.variants.get(name).unwrap_or("")
+let exported=self.exporters(name)
+if not exported.is_empty(){
+// `Cmd.Ping` after `use pkg.protocol`: the module exports the name.
+d=self.module_export_error("E0200",span,"unknown name `{name}`",name,exported)
+}else if stdlink.modules_known().contains(name)and name!="core"and name!="prelude"{
+// A library module used without its `use`.
+d.fix(0,0,"use std.{name}\n")
+d.note("`{name}` is a standard library module: it needs `use std.{name}` at the top of the file")
+}else if name=="True"or name=="False"or name=="None"{
+// The words of other languages for the literals: one spelling in Siqod (6.2d7), so the patch is certain.
+let lit=name.lower()
+d.fix(span.lo,span.hi,lit)
+d.note("`{lit}` is written in lower case")
+}else if name=="null"or name=="nil"or name=="NULL"or name=="undefined"{
+// No null in Siqod: a value that may be missing is an `Opt`.
+d.note("Siqod has no `{name}`: a value that may be missing is an `Opt[T]`, `none` when it is missing and `some(x)` when it is not (`siq topic errors`)")
+}else if name=="eprint"or name=="eprintln"{
+// Standard error is `io.eprint`; the nearest name, `print`, writes to standard output.
+d.guess_fix(span.lo,span.hi,"io.eprint")
+d.note("there is no bare `{name}`: `io.eprint(x)` writes a line to standard error (`print` writes to standard output)")
+}else if not qv.is_empty(){
+d.guess_fix(span.lo,span.hi,qv)
+d.note("a variant is written with its type in an expression: `{qv}` (a pattern may use the bare name)")
+}else{
+match self.suggest_called(name,cands){
+some(sg)=>d.guess_fix(span.lo,span.hi,sg)
+none=>{
+if has_lower(name)and not name.contains("_")and name.byte_len()>2{
+d.note("if this is a module, import it with `use`")
+}
+}
+}
+}
+if self.variants.contains(name)and not stdlink.modules_known().contains(name){
+// A variant name with no type in front: fine where the expected type is that enum, and the type checker knows.
+let _p=self.bare.insert(span.lo,d)
+}else{
+self.findings.push(d)
+}
+}
+// The closest name for an unknown name in a call (6.2d2): the spelling decides, and the number of arguments breaks a tie and
+// reaches a little further, among the program's own functions that take as many arguments as the call gives.
+fn suggest_called(self,name:Str,cands:List[Str])->Opt[Str]{
+if self.call_arity<0{
+return suggest(name,cands)
+}
+var limit=name.byte_len()/3
+if limit<1{
+limit=1
+}
+var best=""
+var best_d=0
+var found=false
+for c in cands{
+if c==name or c.contains("#"){
+continue
+}
+let dist=edit_distance(name,c)
+let fits=match self.arity.get(c){
+some(n)=>n==self.call_arity
+none=>false
+}
+// The score: spelling distance, one more for a name that is no function of this arity.
+// A function of this arity reaches half of the longer name (`perim` for `perimeter`).
+let longer=if c.byte_len()>name.byte_len(){c.byte_len()}else{name.byte_len()}
+if dist>limit and not(fits and dist<=longer/2){
+continue
+}
+let score=dist*2+if fits{0}else{1}
+if not found or score<best_d or(score==best_d and c<best){
+found=true
+best=c
+best_d=score
+}
+}
+if found{some(best)}else{none}
+}
+// -------------------------------------------------------- patterns
+fn pat(mut self,p:ast.Pat){
+if self.pat_depth==0{
+self.group=self.names.len()
+}
+self.pat_depth+=1
+self.pat_body(p)
+self.pat_depth-=1
+if self.pat_depth==0{
+self.group=no_group()
+}
+}
+fn pat_body(mut self,p:ast.Pat){
+match p.kind{
+Wild=>{}
+Error=>{}
+Bind(id)=>{
+self.check_case(id,"variable")
+let _lid=self.bind(id,false,false)
+}
+Lit(e)=>self.expr(e)
+Range{lo,hi,..}=>{
+self.expr(lo)
+self.expr(hi)
+}
+Tuple(ps)=>{
+for q in ps{
+self.pat(q)
+}
+}
+Path(path)=>self.pat_path(path)
+Variant{path,args}=>{
+self.pat_path(path)
+for q in args{
+self.pat(q)
+}
+}
+Struct{path,fields,..}=>{
+self.pat_path(path)
+for f in fields{
+match f.1{
+some(q)=>self.pat(q)
+none=>{
+// `Rect{w}` binds `w` and names the field `w`: renaming the binding alone would name another field.
+self.shorthand.push(f.0.span.lo)
+let _lid=self.bind(f.0,false,false)
+}
+}
+}
+}
+Or(alts)=>{
+// Every alternative must bind the same names; bind from the first only.
+let start=self.scope_starts[self.scope_starts.len()-1]
+let before=self.names.len()
+self.pat(alts[0])
+var first:List[Str]=[]
+for k in before..self.names.len(){
+first.push(self.names[k].0)
+}
+let _start=start
+for k in 1..alts.len(){
+var found:List[Str]=pat_bindings(alts[k],[])
+found.sort()
+var want=first
+want.sort()
+if found!=want{
+self.error("E0208",alts[k].span,"every alternative of an `|` pattern must bind the same names")
+}else{
+// The name in this alternative is the first alternative's local: the body, the checker and the lowering see one.
+for id in pat_idents(alts[k],[]){
+var j=before
+while j<self.names.len(){
+if self.names[j].0==id.name{
+self.uses.insert(id.span.lo,Def.Local(self.names[j].1))
+}
+j+=1
+}
+}
+}
+}
+}
+}
+}
+// Only the first segment of a qualified pattern path is checked here; bare variant names
+// (`Circle`) are resolved by the type checker.
+fn pat_path(mut self,path:List[ast.Ident]){
+if path.len()>1{
+let first=path[0]
+if first.name!="Self"{
+self.value_name(first.name,first.span)
+}else if not self.in_impl{
+self.error("E0204",first.span,"`Self` is only available inside `impl` and `trait` blocks")
+}
+}
+}
+// -------------------------------------------------------- expressions
+fn block_inner(mut self,b:ast.Block){
+for s in b.stmts{
+self.stmt(s)
+}
+}
+fn block(mut self,b:ast.Block){
+self.push_scope()
+self.block_inner(b)
+self.pop_scope()
+}
+fn stmt(mut self,s:ast.Stmt){
+match s.kind{
+Let{pat,ty,init}=>{
+match ty{
+some(t)=>self.ty(t)
+none=>{}
+}
+self.expr(init)
+// `let none = ...` reads as the pattern `none`, not a new name.
+match pat.kind{
+Path(path)=>{
+if path.len()==1 and builtin_values().contains(path[0].name){
+var d=diag.error("E0201",path[0].span.lo,path[0].span.hi,"`{path[0].name}` is a built-in name and cannot be redefined")
+d.note("choose another name for the binding")
+self.findings.push(d)
+}
+}
+_=>{}
+}
+self.pat(pat)
+match pat.kind{
+Bind(id)=>{
+match self.lookup_local(id.name){
+some(lid)=>{
+let l=self.locals[lid]
+self.locals.set(lid,Local{name:l.name,lo:l.lo,mutable:l.mutable,used:l.used,kw:s.span.lo,param:l.param})
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+Var{name,ty,init}=>{
+match ty{
+some(t)=>self.ty(t)
+none=>{}
+}
+self.expr(init)
+self.check_case(name,"variable")
+let _lid=self.bind(name,true,false)
+}
+Assign{place,value,..}=>{
+self.expr(place)
+self.expr(value)
+}
+Defer(e)=>self.expr(e)
+ExprStmt(e)=>self.expr(e)
+Assert{cond,msg}=>{
+self.expr(cond)
+match msg{
+some(m)=>self.expr(m)
+none=>{}
+}
+}
+}
+}
+pub fn expr(mut self,e:ast.Expr){
+match e.kind{
+IntLit(_)=>{}
+FloatLit(_)=>{}
+CharLit(_)=>{}
+BoolLit(_)=>{}
+Unit=>{}
+Error=>{}
+StrLit(parts)=>{
+if parts.len()==1 and not self.in_std{
+match parts[0]{
+PartText(t)=>{
+if t.byte_len()>0 and t.byte_len()<=40 and(is_lower_byte(t.byte_at(0))or t.byte_at(0)==95){
+self.name_lits.push((e.span.lo,e.span.hi,t))
+}
+}
+PartExpr(_)=>{}
+}
+}
+for p in parts{
+match p{
+PartExpr(x)=>self.expr(x)
+PartText(_)=>{}
+}
+}
+}
+Ident(name)=>self.value_name(name,e.span)
+SelfValue=>{
+if not self.in_self_method{
+self.error("E0204",e.span,"`self` is only available in methods that take a `self` parameter")
+}
+}
+SelfType=>{
+if not self.in_impl{
+self.error("E0204",e.span,"`Self` is only available inside `impl` and `trait` blocks")
+}
+}
+TupleLit(es)=>{
+for x in es{
+self.expr(x)
+}
+}
+ListLit(es)=>{
+for x in es{
+self.expr(x)
+}
+}
+StructLit{ty,fields}=>{
+self.expr(ty)
+for f in fields{
+match f.value{
+some(v)=>self.expr(v)
+none=>self.value_name(f.name.name,f.name.span)
+}
+}
+}
+Unary{expr,..}=>self.expr(expr)
+Binary{lhs,rhs,..}=>{
+self.expr(lhs)
+self.expr(rhs)
+}
+Range{lo,hi,..}=>{
+match lo{
+some(l)=>self.expr(l)
+none=>{}
+}
+match hi{
+some(h)=>self.expr(h)
+none=>{}
+}
+}
+Call{callee,args}=>{
+match callee.kind{
+Ident(n)=>{
+if shadowable_builtin(n)and self.lookup_local(n).is_some(){
+let _prev=self.uses.insert(callee.span.lo,Def.Builtin)
+}else{
+self.call_arity=args.len()
+self.expr(callee)
+self.call_arity=-1
+self.module_called(n,callee)
+}
+}
+Field{base,..}=>{
+// `module.name(args)`: what the call gives is what a rename suggestion for `name` is checked against.
+match base.kind{
+Ident(_)=>{
+self.member_arity=args.len()
+self.member_lits=args.map(|a|literal_type(a.expr))
+}
+_=>{}
+}
+self.expr(callee)
+self.member_arity=-1
+self.member_lits=[]
+}
+_=>self.expr(callee)
+}
+for a in args{
+self.expr(a.expr)
+}
+}
+Index{base,args}=>{
+// `dyn Trait` as a generic argument (`x.to[dyn Shape]()`) names a type: the parser made it an index of `dyn`.
+var is_dyn=false
+match base.kind{
+Ident(n)=>is_dyn=n=="dyn"and args.len()>=1
+_=>{}
+}
+if is_dyn{
+for a in args{
+match type_of_expr(a){
+some(t)=>self.ty(t)
+none=>self.expr(a)
+}
+}
+}else{
+self.expr(base)
+for a in args{
+self.expr(a)
+}
+}
+}
+Field{base,name}=>{
+self.expr(base)
+self.module_member(base,name,false)
+}
+TupleField{base,..}=>self.expr(base)
+Try(inner)=>self.expr(inner)
+Comptime(inner)=>{
+match ast.reflect_loop(inner){
+some((pat,base,_which,body))=>{
+// Unrolled when lowered: the body runs in the program and sees the locals, and
+// `break`/`continue` have no loop to leave.
+self.expr(base)
+self.push_scope()
+self.pat(pat)
+let saved=self.loop_depth
+self.loop_depth=0
+self.block(body)
+self.loop_depth=saved
+self.pop_scope()
+}
+none=>{
+self.comptime_start.push(e.span.lo)
+self.expr(inner)
+let _gone=self.comptime_start.pop()
+}
+}
+}
+If{cond,then,else_}=>{
+self.expr(cond)
+self.block(then)
+match else_{
+some(x)=>self.expr(x)
+none=>{}
+}
+}
+Match{scrutinee,arms}=>{
+self.expr(scrutinee)
+for arm in arms{
+self.push_scope()
+self.pat(arm.pat)
+match arm.guard{
+some(g)=>self.expr(g)
+none=>{}
+}
+self.expr(arm.body)
+self.pop_scope()
+}
+}
+For{pat,iter,body}=>{
+self.expr(iter)
+self.push_scope()
+self.pat(pat)
+self.loop_depth+=1
+self.block(body)
+self.loop_depth-=1
+self.pop_scope()
+}
+While{cond,body}=>{
+self.expr(cond)
+self.loop_depth+=1
+self.block(body)
+self.loop_depth-=1
+}
+Loop(body)=>{
+self.loop_depth+=1
+self.block(body)
+self.loop_depth-=1
+}
+BlockExpr(b)=>self.block(b)
+Unsafe(b)=>self.block(b)
+Closure{params,ret,body}=>{
+self.push_scope()
+self.group=self.names.len()
+for p in params{
+match p.ty{
+some(t)=>self.ty(t)
+none=>{}
+}
+self.check_case(p.name,"parameter")
+let _lid=self.bind(p.name,p.mode==ast.ParamMode.Mut or p.mode==ast.ParamMode.Own,false)
+}
+self.group=no_group()
+match ret{
+some(r)=>self.ty(r)
+none=>{}
+}
+// `break`/`continue` cannot cross a closure boundary.
+let saved=self.loop_depth
+self.loop_depth=0
+self.expr(body)
+self.loop_depth=saved
+self.pop_scope()
+}
+Return(v)=>{
+match v{
+some(x)=>self.expr(x)
+none=>{}
+}
+}
+Break(v)=>{
+if self.loop_depth==0{
+self.error("E0206",e.span,"`break` outside of a loop")
+}
+match v{
+some(x)=>self.expr(x)
+none=>{}
+}
+}
+Continue=>{
+if self.loop_depth==0{
+self.error("E0206",e.span,"`continue` outside of a loop")
+}
+}
+// The name is looked up where the body the parser wrote names it (`name.install(value)`).
+With{value,body,..}=>{
+self.expr(value)
+self.block(body)
+}
+}
+}
+// `hashes()` where `hashes` is an imported module (`use pkg.hashes`): the name is the module, not the function of that name in it.
+fn module_called(mut self,n:Str,callee:ast.Expr){
+let import=match self.uses.get(callee.span.lo){
+some(Import(i))=>i
+_=>return
+}
+// A function of the file that has the name of the module is already reported (E0201): one error.
+if self.findings.any(|f|f.code=="E0201"and f.msg.starts_with("`{n}` is already defined by an import")){
+return
+}
+var d=diag.error("E0416",callee.span.lo,callee.span.hi,"`{n}` is the module here, not a function: a function of a module is called as `{n}.name(...)`")
+// The patch is a guess: the module may have no function of that name.
+match self.std_imports.get(import){
+some(m)=>{
+match self.items.get("{m}.{n}"){
+some(Item(j))=>{
+if self.item_what[j]=="a function"{
+d.guess_fix(callee.span.lo,callee.span.hi,"{n}.{n}")
+d.note("the module `{n}` has a function `{n}`: call it as `{n}.{n}(...)`, or give the module another name with `use ... as {n}_mod`")
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+self.findings.push(d)
+}
+// An unknown `module.name(args)`: a rename is a guessed fix only for a function that takes as many arguments as the call gives, of
+// parameter types the literal arguments fit, and a spelling close to the name (a third of its length). Any other near name is a
+// hint in a note, with no patch: `temp_file()` is not what `read_file("f")` meant. Up to 3 candidates that fit are listed.
+fn unknown_function(mut self,module:Str,shown:Str,name:ast.Ident,members:List[Str]){
+var d=diag.error("E0209",name.span.lo,name.span.hi,"module `{shown}` has no item `{name.name}`")
+var limit=name.name.byte_len()/3
+if limit<1{
+limit=1
+}
+// The functions that fit the call, as (distance, name), and the near ones that do not, as (name, number of parameters).
+var fit:List[(Int,Str)]=[]
+var other:List[(Str,Str)]=[]
+for m in members{
+if m==name.name{
+continue
+}
+let dist=edit_distance(name.name,m)
+let longer=if m.byte_len()>name.name.byte_len(){m.byte_len()}else{name.name.byte_len()}
+if dist>longer/2{
+continue
+}
+match self.items.get("{module}.{m}"){
+some(Item(j))=>{
+let private=match self.item_vis[j]{
+Private=>true
+Pub=>false
+PubPkg=>self.item_pkg[j]!=self.current_pkg
+}
+if private and(self.item_vis[j]==ast.Vis.PubPkg or self.item_origin[j]!=self.current_origin){
+continue
+}
+let n=self.item_arity[j]
+if n<0{
+continue
+}
+let bad=self.literal_misfit(j)
+if n!=self.member_arity or bad>=0{
+if dist<=limit{
+if n!=self.member_arity{
+let s_n=if n==1{""}else{"s"}
+other.push((m,"takes {n} argument{s_n}, the call gives {self.member_arity}"))
+}else{
+other.push((m,"takes a `{self.item_ptypes[j][bad]}` as argument {bad+1}, the call gives a `{self.member_lits[bad]}`"))
+}
+}
+continue
+}
+fit.push((dist,m))
+}
+_=>{}
+}
+}
+// The closest first, the alphabetically first of equally close ones.
+var order:List[Str]=[]
+var rest=fit
+while not rest.is_empty(){
+var bi=0
+for k in 1..rest.len(){
+if rest[k].0<rest[bi].0 or(rest[k].0==rest[bi].0 and rest[k].1<rest[bi].1){
+bi=k
+}
+}
+order.push(rest[bi].1)
+var next:List[(Int,Str)]=[]
+for k in 0..rest.len(){
+if k!=bi{
+next.push(rest[k])
+}
+}
+rest=next
+}
+let plural=if self.member_arity==1{""}else{"s"}
+// The names that spell close enough to be the fix; the others are only hints.
+var tight=0
+for c in order{
+if edit_distance(name.name,c)<=limit{
+tight+=1
+}
+}
+if tight>0{
+d.guess_fix(name.span.lo,name.span.hi,order[0])
+}
+if tight>1 or(tight==0 and not order.is_empty()){
+var listed:List[Str]=[]
+for k in 0..order.len(){
+if k<3 and(tight==0 or k<tight){
+listed.push("`{order[k]}`")
+}
+}
+d.note("{shown} has these functions of {self.member_arity} argument{plural}: {listed.join(", ")}")
+}
+for o in other{
+d.note("`{o.0}` {o.1}: not offered as a fix")
+}
+self.findings.push(d)
+}
+// The first argument of the call that is a literal the parameter type of the function item `j` does not fit, or -1 (an argument
+// that is no literal, and a parameter that is no plain scalar type, are not compared).
+fn literal_misfit(self,j:Int)->Int{
+let pts=self.item_ptypes[j]
+for k in 0..self.member_lits.len(){
+if k<pts.len()and not self.member_lits[k].is_empty()and is_plain_scalar(pts[k])and pts[k]!=self.member_lits[k]{
+return k
+}
+}
+-1
+}
+// `module.item` for an imported library module.
+fn module_member(mut self,base:ast.Expr,name:ast.Ident,types_only:Bool){
+match base.kind{
+Ident(_)=>{}
+_=>return
+}
+let import=match self.uses.get(base.span.lo){
+some(Import(i))=>i
+_=>return
+}
+let module=match self.std_imports.get(import){
+some(m)=>m
+none=>return
+}
+let qualified="{module}.{name.name}"
+match self.items.get(qualified){
+some(d)=>{
+// Items are private to their module unless marked `pub`.
+match d{
+Item(i)=>{
+let private=match self.item_vis[i]{
+Private=>true
+_=>false
+}
+if private and self.item_origin[i]!=self.current_origin{
+var dg=diag.error("E0211",name.span.lo,name.span.hi,"`{name.name}` is private to its module")
+dg.note("mark it `pub` in {module} to use it from other modules")
+self.findings.push(dg)
+}else if self.item_vis[i]==ast.Vis.PubPkg and self.item_pkg[i]!=self.current_pkg and not self.item_intrinsic[i]{
+var dg=diag.error("E0211",name.span.lo,name.span.hi,"`{name.name}` is `pub(pkg)`: private to its package")
+dg.note("`pub(pkg)` reaches the modules of the package that declares `{name.name}`; mark it `pub` in {module} to use it from other packages")
+self.findings.push(dg)
+}
+}
+_=>{}
+}
+let _p=self.uses.insert(name.span.lo,d)
+}
+none=>{
+let prefix="{module}."
+var members:List[Str]=[]
+for k in self.items.keys(){
+if k.starts_with(prefix){
+// In a type position only the types of the module are candidates.
+var wanted=true
+if types_only{
+match self.items.get(k){
+some(Item(j))=>wanted=self.item_what[j].is_empty()
+_=>{}
+}
+}
+if wanted{
+members.push(k.byte_slice(prefix.byte_len(),k.byte_len()))
+}
+}
+}
+let shown=if self.known_modules.contains(module)and not module.contains("."){"std.{module}"}else{module}
+// The `install` the parser wrote for `with name = value { }` (it lies inside the keyword).
+if name.name=="install"and name.span.hi-name.span.lo==3{
+var d=diag.error("E0474",base.span.lo,base.span.hi,"`{shown}` has nothing that can take its place")
+d.note("`with name = value \{ ... \}` replaces an effect inside the block; `fs` (`fs.memory()`), `net` (`net.fake(routes)`), `time` (`time.fixed(ms)`), `rand` (`rand.seeded(n)`), `web` (`web.fake()`) and `io` (`io.input(text)`) can be replaced")
+self.findings.push(d)
+return
+}
+match foreign_item(module,name.name){
+some(f)=>{
+if not types_only and members.contains(f.0){
+var d=diag.error("E0209",name.span.lo,name.span.hi,"module `{shown}` has no item `{name.name}`: it is `{f.0}` here")
+d.fix(name.span.lo,name.span.hi,f.0)
+if not f.1.is_empty(){
+d.note(f.1)
+}
+self.findings.push(d)
+return
+}
+}
+none=>{}
+}
+if types_only or self.member_arity<0{
+self.error_suggest("E0209",name.span,"module `{shown}` has no item `{name.name}`",name.name,members)
+}else{
+self.unknown_function(module,shown,name,members)
+}
+}
+}
+}
+}
+/// Resolve the single file `src` with the library from `stddir`, and describe the result for the
+/// part that is the file itself, in the line format of `siq resolve`.
+/// Resolve the first `nuser` items of the program; the library is trusted, and its names are what
+/// the file's items are bound to.
+fn item_alias_of(i:ast.Item)->Str{
+match i.kind{
+Use(u)=>{
+match u.alias{
+some(a)=>a.name
+none=>u.path[u.path.len()-1].name
+}
+}
+_=>""
+}
+}
+fn item_what_of(i:ast.Item)->Str{
+match i.kind{
+Fn(_)=>"a function"
+Extern(_)=>"a function"
+Const(_)=>"a constant"
+_=>""
+}
+}
+fn item_arity_of(i:ast.Item)->Int{
+match i.kind{
+Fn(f)=>f.params.len()
+_=>-1
+}
+}
+fn item_ptypes_of(i:ast.Item)->List[Str]{
+match i.kind{
+Fn(f)=>f.params.map(|p|plain_type_name(p.ty))
+_=>[]
+}
+}
+/// The name of a parameter's type when it is one name with no arguments (`Str`), else "".
+fn plain_type_name(t:Opt[ast.Type])->Str{
+match t{
+some(ty)=>{
+match ty.kind{
+Path{path,args}=>if path.len()==1 and args.is_empty(){path[0].name}else{""}
+_=>""
+}
+}
+none=>""
+}
+}
+/// The type an argument has when it is a literal (`"f"` is `Str`), else "".
+fn literal_type(e:ast.Expr)->Str{
+match e.kind{
+IntLit(_)=>"Int"
+FloatLit(_)=>"Float"
+StrLit(_)=>"Str"
+CharLit(_)=>"Char"
+BoolLit(_)=>"Bool"
+_=>""
+}
+}
+fn is_plain_scalar(name:Str)->Bool{
+name=="Int"or name=="Float"or name=="Str"or name=="Char"or name=="Bool"
+}
+fn item_variants_of(i:ast.Item)->List[Str]{
+match i.kind{
+Enum(e)=>e.variants.map(|v|v.name.name)
+_=>[]
+}
+}
+pub fn resolve_items(items:List[ast.Item],nuser:Int,src:Str)->Resolver{
+var r=Resolver{
+findings:[],
+comptime_start:[],
+uses:Map.new(),
+locals:[],
+items:Map.new(),
+arity:Map.new(),
+call_arity:-1,
+type_argc:-1,
+text:src,
+variants:Map.new(),
+bare:Map.new(),
+names:[],
+name_top:Map.new(),
+name_prev:[],
+scope_starts:[],
+group:no_group(),
+pat_depth:0,
+gen_names:[],
+gen_starts:[],
+name_lits:[],
+shorthand:[],
+in_self_method:false,
+in_impl:false,
+loop_depth:0,
+std_imports:Map.new(),
+std_scope:Map.new(),
+in_std:false,
+known_modules:items.filter(|i|i.origin.is_some()).map(|i|match i.origin{
+some(o)=>o
+none=>""
+}),
+item_vis:items.map(|i|i.vis),
+item_origin:items.map(|i|i.origin),
+item_pkg:items.map(|i|ast.item_pkg(i)),
+current_pkg:"",
+item_intrinsic:items.map(|i|i.attrs.any(|a|a.name.name=="intrinsic")),
+item_what:items.map(|i|item_what_of(i)),
+item_alias:items.map(|i|item_alias_of(i)),
+item_arity:items.map(|i|item_arity_of(i)),
+item_ptypes:items.map(|i|item_ptypes_of(i)),
+member_arity:-1,
+member_lits:[],
+item_variants:items.map(|i|item_variants_of(i)),
+current_origin:none,
+}
+r.collect(items)
+for k in 0..nuser{
+r.item(items[k])
+}
+r
+}
+pub fn resolve_dump(src:Str,stddir:Str)->Res[Str,Str]!fs{
+let user=parser.parse_module(src)?
+let items=stdlink.link(user.items,src,stddir)?
+let r=resolve_items(items,user.items.len(),src)
+let limit=src.byte_len()
+var lines:List[Str]=[]
+for u in r.uses.entries(){
+if u.0<limit{
+lines.push("U {u.0} {def_text(u.1)}")
+}
+}
+for i in 0..r.locals.len(){
+let l=r.locals[i]
+if l.lo<limit{
+lines.push("L {i} {l.name} {l.lo} {l.mutable} {l.used}")
+}
+}
+for f in r.findings{
+if f.lo<limit{
+lines.push("D {f.code} {f.lo} {f.hi}")
+}
+}
+ok(lines.join("\n"))
+}
+fn def_text(d:Def)->Str{
+match d{
+Local(i)=>"Local {i}"
+Item(i)=>"Item {i}"
+Import(i)=>"Import {i}"
+Generic=>"Generic"
+Builtin=>"Builtin"
+}
+}
+// The type an expression spells (`Shape`, `shapes.Shape`, `Iter[Int]`), for what the parser reads as an expression
+// where a type is written (`dyn Trait` among generic arguments).
+fn type_of_expr(e:ast.Expr)->Opt[ast.Type]{
+match e.kind{
+Ident(n)=>some(ast.ty(ast.TypeKind.Path{path:[ast.ident(n,e.span.lo,e.span.hi)],args:[]},e.span.lo,e.span.hi))
+Field{base,name}=>{
+match type_of_expr(base){
+some(t)=>{
+match t.kind{
+Path{path,args}=>{
+if not args.is_empty(){
+return none
+}
+var p=path
+p.push(name)
+some(ast.ty(ast.TypeKind.Path{path:p,args:[]},e.span.lo,e.span.hi))
+}
+_=>none
+}
+}
+none=>none
+}
+}
+Index{base,args}=>{
+// `dyn Trait` inside the arguments of a type (`Get[dyn Shape]`).
+match base.kind{
+Ident(n)=>{
+if n=="dyn"and args.len()>=1{
+var ts:List[ast.Type]=[]
+for a in args{
+match type_of_expr(a){
+some(x)=>ts.push(x)
+none=>return none
+}
+}
+if ts.len()==1{
+return some(ast.ty(ast.TypeKind.Dyn(ts[0]),e.span.lo,e.span.hi))
+}
+return some(ast.ty(ast.TypeKind.Dyn(ast.ty(ast.TypeKind.Tuple(ts),e.span.lo+4,e.span.hi)),e.span.lo,e.span.hi))
+}
+}
+_=>{}
+}
+match type_of_expr(base){
+some(t)=>{
+match t.kind{
+Path{path,..}=>{
+var targs:List[ast.TypeArg]=[]
+for a in args{
+match a.kind{
+IntLit(_)=>targs.push(ast.TypeArg.TypeArgConst(a))
+_=>{
+match type_of_expr(a){
+some(x)=>targs.push(ast.TypeArg.TypeArgType(x))
+none=>return none
+}
+}
+}
+}
+some(ast.ty(ast.TypeKind.Path{path:path,args:targs},e.span.lo,e.span.hi))
+}
+_=>none
+}
+}
+none=>none
+}
+}
+_=>none
+}
+}

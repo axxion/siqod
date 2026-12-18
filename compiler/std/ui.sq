@@ -1,0 +1,1362 @@
+// ui: the frame, the tree and the one path of every action (5.6f, `docs/ui-design.md` §3, §5, §7 and the rules of `docs/ui-design.md` "Look and rules").
+//
+//     let u=ui.Ui.new(390,844)
+//     u.begin()
+//     with u.col(){
+//     u.label("Hello")
+//     if u.button("Save"){ saved=true }
+//     }
+//     u.finish()
+//
+// A frame is `begin` (the input that came since the last frame is turned into actions against the tree the user saw), the widget calls (each adds a node
+// and returns what the user did to it), and `finish` (layout, identities kept, the semantic tree and its snapshot number, the damage). The frame takes
+// events and a clock (`Ui.advance`) and nothing else: no wall clock, no random numbers, no map order, so the same events give the same dumps and
+// pictures on every target. `Ui` is a handle: a copy is the same context, which is what lets the value of `with u.col(){ }` close its container.
+//
+// One path for pointer and tree: a click is a hit test and then the action `A_ACTIVATE` on the node found; `Ui.act` (what a screen reader or an agent
+// does) checks that a hit test at the centre of the node finds the node or something inside it (else `Obscured`), that the node is neither disabled
+// nor hidden, and that the snapshot is the current one (else `Stale`), and then queues the same action. Widgets have no pointer code of their own.
+
+/// What is kept for a widget between frames (the tree itself is rebuilt each frame).
+pub struct Kept{
+pub caret:Int
+pub anchor:Int
+pub scroll:Int
+pub open:Int
+pub aux:Int
+}
+
+/// The context of a session.
+pub struct Ctx{
+pub w:Int
+pub h:Int
+pub surface:Int
+pub theme:ui_theme.Theme
+pub font:gfx.Font
+pub touch:Bool
+pub cur:List[ui_node.Node]
+pub prev:List[ui_node.Node]
+pub strs:List[Str]
+pub prev_strs:List[Str]
+pub index:Map[Int,Int]
+pub stack:List[Int]
+pub pend:ui_node.Style
+pub blank:ui_node.Style
+pub hint:Str
+pub seen:Map[Int,Int]
+pub overlays:List[Int]
+pub prev_overlays:List[Int]
+pub events:List[ui_node.Event]
+pub acts:List[ui_node.Act]
+pub hover:Int
+pub press:Int
+pub focus:Int
+pub px:Int
+pub py:Int
+pub focus_visible:Bool
+pub clock:Int
+pub snapshot:Int
+pub tree_hash:Int
+pub kept:Map[Int,ui.Kept]
+pub clipboard:Str
+pub damage:List[(Int,Int,Int,Int)]
+pub frame:Int
+pub building:Bool
+pub problems:List[Str]
+pub return_focus:Int
+pub last_click_ms:Int
+pub last_click_id:Int
+pub motion:Bool
+pub modal_seen:Int
+}
+
+/// A session handle.
+pub struct Ui{
+pub cx:Shared[ui.Ctx]
+}
+
+/// What `with u.row(){ }` closes.
+pub struct Group{
+pub ui:ui.Ui
+}
+
+impl Scope for ui.Group{
+fn exit(mut self){
+self.ui.cx.lock(|mut c| ui.close(mut c))
+}
+}
+
+fn meter(c:ui.Ctx)->ui_layout.Meter{
+ui_layout.Meter{font:c.font,touch:c.touch,vw:c.w,vh:c.h,strs:c.strs}
+}
+
+impl ui.Ui{
+/// A session for a surface of `w` by `h` logical pixels, in the light theme, with the bundled font. Nothing is drawn until `render`.
+pub fn new(w:Int,h:Int)->ui.Ui{
+ui.Ui.surface(w,h,0,1)
+}
+/// A session whose ids carry `surface` (the display server gives each client its own) and whose root has the origin `origin` (`ui_node.APP`; only the
+/// display server's own overlay library makes `ui_node.TRUSTED`).
+pub fn surface(w:Int,h:Int,surface:Int,origin:Int)->ui.Ui{
+var root=ui_node.Node.new(0)
+root.origin=origin
+root.id=ui_node.make_id(surface,0,0,"",0)
+let c=ui.Ctx{w:w,h:h,surface:surface,theme:ui_theme.Theme.light(),font:gfx.Font.default(),touch:false,cur:[],prev:[root],strs:[""],prev_strs:[""],index:Map.new(),stack:[],pend:ui_node.Style.none(),blank:ui_node.Style.none(),hint:"",seen:Map.new(),overlays:[],prev_overlays:[],events:[],acts:[],hover:0,press:0,focus:0,px:-1,py:-1,focus_visible:false,clock:0,snapshot:1,tree_hash:0,kept:Map.new(),clipboard:"",damage:[(0,0,w,h)],frame:0,building:false,problems:[],return_focus:0,last_click_ms:-10000,last_click_id:0,motion:false,modal_seen:0}
+var d=c
+d.prev[0].w=w
+d.prev[0].h=h
+ui.Ui{cx:Shared.new(d)}
+}
+/// Changes the theme (the next frame is drawn with it; everything is damaged).
+pub fn set_theme(self,t:ui_theme.Theme){
+self.cx.lock(|mut c| {
+c.theme=t
+c.damage=[(0,0,c.w,c.h)]
+})
+}
+/// The theme in use.
+pub fn theme(self)->ui_theme.Theme{
+self.cx.read(|c| c.theme)
+}
+/// Larger pointer targets (48 instead of 40 logical pixels) for touch.
+pub fn set_touch(self,on:Bool){
+self.cx.lock(|mut c| {
+c.touch=on
+})
+}
+/// Resizes the surface; the next frame lays out again.
+pub fn resize(self,w:Int,h:Int){
+self.cx.lock(|mut c| {
+c.w=w
+c.h=h
+c.damage=[(0,0,w,h)]
+})
+}
+/// The size of the surface.
+pub fn surface_size(self)->(Int,Int){
+self.cx.read(|c| (c.w,c.h))
+}
+/// Sets the session clock in milliseconds (the only time the frame knows).
+pub fn advance(self,ms:Int){
+self.cx.lock(|mut c| {
+c.clock+=ms
+})
+}
+/// The clock.
+pub fn clock(self)->Int{
+self.cx.read(|c| c.clock)
+}
+/// The snapshot number of the last finished frame (it grows whenever the semantic tree changed).
+pub fn snapshot(self)->Int{
+self.cx.read(|c| c.snapshot)
+}
+/// Problems found while building (unbalanced containers, a name that does not hold the visible text): one line each, emptied by `finish`.
+pub fn problems(self)->List[Str]{
+self.cx.read(|c| c.problems)
+}
+
+// ---- input: queued, resolved at the start of the next frame against the tree the user saw ----
+fn queue(self,e:ui_node.Event){
+self.cx.lock(|mut c| {
+c.events.push(e)
+})
+}
+/// An event of kind `kind` with no data.
+fn ev(kind:Int)->ui_node.Event{
+ui_node.Event{kind:kind,x:0,y:0,key:"",text:"",mods:0,button:0,dx:0,dy:0,origin:0,id:0,act:0,n:0}
+}
+/// The pointer moved to `x`, `y`.
+pub fn pointer_move(self,x:Int,y:Int){
+var e=ui.Ui.ev(1)
+e.x=x
+e.y=y
+self.queue(e)
+}
+/// The primary button went down at `x`, `y`.
+pub fn pointer_down(self,x:Int,y:Int){
+var e=ui.Ui.ev(2)
+e.x=x
+e.y=y
+self.queue(e)
+}
+/// The button went up at `x`, `y`.
+pub fn pointer_up(self,x:Int,y:Int){
+var e=ui.Ui.ev(3)
+e.x=x
+e.y=y
+self.queue(e)
+}
+/// The pointer left the surface.
+pub fn pointer_leave(self){
+self.queue(ui.Ui.ev(7))
+}
+/// The wheel turned by `dx`, `dy` logical pixels at `x`, `y` (positive `dy`: content moves up).
+pub fn wheel(self,x:Int,y:Int,dx:Int,dy:Int){
+var e=ui.Ui.ev(4)
+e.x=x
+e.y=y
+e.dx=dx
+e.dy=dy
+self.queue(e)
+}
+/// A key went down: `code` as in the browser's `KeyboardEvent.code` (`Tab`, `Enter`, `Space`, `ArrowLeft`, `KeyA`), `mods` the sum of `ui_node.SHIFT`, `CTRL`, `ALT`, `META`.
+pub fn key_down(self,code:Str,mods:Int){
+var e=ui.Ui.ev(5)
+e.key=code
+e.mods=mods
+self.queue(e)
+}
+/// Text was typed (the characters, after the keyboard layout and the input method).
+pub fn text_input(self,s:Str){
+var e=ui.Ui.ev(6)
+e.text=s
+self.queue(e)
+}
+
+// ---- tree actions (a screen reader, a test, an agent) ----
+/// Asks for `action` (`ui_node.A_ACTIVATE`, `A_FOCUS`, `A_SET` with `n` or `s`, `A_INC`, `A_DEC`, `A_SCROLL`, `A_DISMISS`) on the node `id` of the tree with the snapshot number
+/// `snapshot`: refused as `Stale` when the tree changed since, `Missing`, `Disabled`, `Hidden`, or `Obscured` when a hit test at the centre of the node (and at a second
+/// point inside it) does not find the node or a part of it, which is the toolkit's defence against a button covered by something else. Otherwise the action is queued
+/// as the event the widget would have got from the pointer, with the origin of the caller (`ui_node.AGENT` or `SYNTHETIC`).
+pub fn act(self,snapshot:Int,id:Int,action:Int,n:Int,s:Str,origin:Int)->Res[(),ui_node.ActErr]{
+self.cx.lock(|mut c| ui.try_act(mut c,snapshot,id,action,n,s,origin))
+}
+/// `act` on the current snapshot (a test or a headless caller that has just looked at the tree).
+pub fn act_now(self,id:Int,action:Int,n:Int,s:Str)->Res[(),ui_node.ActErr]{
+let snap=self.snapshot()
+self.act(snap,id,action,n,s,1)
+}
+
+// ---- the frame ----
+/// Starts a frame: the tree is emptied, the input of the last turn is resolved against the tree on screen.
+pub fn begin(self){
+self.cx.lock(|mut c| ui.begin_frame(mut c))
+}
+/// Ends the frame: layout, the semantic tree, the damage, focus kept in range.
+pub fn finish(self){
+self.cx.lock(|mut c| ui.finish_frame(mut c))
+}
+
+// ---- containers ----
+/// Opens a container of `kind` named `name`; `close` (or the end of a `with`) shuts it.
+pub fn open(self,kind:Int,name:Str)->ui.Group{
+self.cx.lock(|mut c| {
+let i=ui.add(mut c,kind,name,"")
+c.stack.push(i)
+})
+ui.Group{ui:self}
+}
+/// Shuts the container opened last.
+pub fn close(self){
+self.cx.lock(|mut c| ui.close(mut c))
+}
+/// A column.
+pub fn col(self)->ui.Group{
+self.open(1,"")
+}
+/// A row.
+pub fn row(self)->ui.Group{
+self.open(2,"")
+}
+/// Children over one another.
+pub fn stack(self)->ui.Group{
+self.open(3,"")
+}
+/// A grid of `n` equal columns.
+pub fn grid(self,n:Int)->ui.Group{
+self.cx.lock(|mut c| {
+c.pend.cols=n
+})
+self.open(4,"")
+}
+/// A named group: a column that a screen reader announces by `name`.
+pub fn group(self,name:Str)->ui.Group{
+self.open(1,name)
+}
+/// A card: a raised surface with room around its content.
+pub fn card(self)->ui.Group{
+self.open(6,"")
+}
+/// A scroll area (its height comes from `h`, `max_h` or the room it is given).
+pub fn scroll(self,name:Str)->ui.Group{
+self.open(5,name)
+}
+
+// ---- the style of the next node ----
+/// Width in logical pixels.
+pub fn w(self,n:Int)->ui.Ui{
+self.cx.lock(|mut c| {
+c.pend.sw=n
+})
+self
+}
+/// Height.
+pub fn h(self,n:Int)->ui.Ui{
+self.cx.lock(|mut c| {
+c.pend.sh=n
+})
+self
+}
+/// Least width.
+pub fn min_w(self,n:Int)->ui.Ui{
+self.cx.lock(|mut c| {
+c.pend.min_w=n
+})
+self
+}
+/// Least height.
+pub fn min_h(self,n:Int)->ui.Ui{
+self.cx.lock(|mut c| {
+c.pend.min_h=n
+})
+self
+}
+/// Greatest width.
+pub fn max_w(self,n:Int)->ui.Ui{
+self.cx.lock(|mut c| {
+c.pend.max_w=n
+})
+self
+}
+/// Greatest height.
+pub fn max_h(self,n:Int)->ui.Ui{
+self.cx.lock(|mut c| {
+c.pend.max_h=n
+})
+self
+}
+/// Padding on all sides (use multiples of 4).
+pub fn pad(self,n:Int)->ui.Ui{
+self.cx.lock(|mut c| {
+c.pend.pad_l=n
+c.pend.pad_t=n
+c.pend.pad_r=n
+c.pend.pad_b=n
+})
+self
+}
+/// Padding left and right, then top and bottom.
+pub fn pad_xy(self,x:Int,y:Int)->ui.Ui{
+self.cx.lock(|mut c| {
+c.pend.pad_l=x
+c.pend.pad_r=x
+c.pend.pad_t=y
+c.pend.pad_b=y
+})
+self
+}
+/// Space between children.
+pub fn gap(self,n:Int)->ui.Ui{
+self.cx.lock(|mut c| {
+c.pend.gap=n
+})
+self
+}
+/// The share of the free room the node takes along its parent's main axis.
+pub fn grow(self,n:Int)->ui.Ui{
+self.cx.lock(|mut c| {
+c.pend.grow=n
+})
+self
+}
+/// The share of an overflow the node gives back.
+pub fn shrink(self,n:Int)->ui.Ui{
+self.cx.lock(|mut c| {
+c.pend.shrink=n
+})
+self
+}
+/// Where the node sits across its parent's main axis (`ui_node.START`, `CENTER`, `END`, `STRETCH`); on a container: for its children.
+pub fn align(self,a:Int)->ui.Ui{
+self.cx.lock(|mut c| {
+c.pend.align=a
+})
+self
+}
+/// How a container spends room it has left along its axis (`START`, `CENTER`, `END`, `BETWEEN`).
+pub fn justify(self,j:Int)->ui.Ui{
+self.cx.lock(|mut c| {
+c.pend.justify=j
+})
+self
+}
+/// A row whose children go on to the next line when the row is too narrow.
+pub fn wrap(self)->ui.Ui{
+self.cx.lock(|mut c| {
+c.pend.flags=c.pend.flags|262144
+})
+self
+}
+/// The size of the text of a label or heading (one of 12, 14, 16, 20, 24, 32).
+pub fn size(self,n:Int)->ui.Ui{
+self.cx.lock(|mut c| {
+c.pend.size=n
+})
+self
+}
+/// Secondary text colour.
+pub fn muted(self)->ui.Ui{
+self.cx.lock(|mut c| {
+c.pend.flags=c.pend.flags|524288
+})
+self
+}
+/// The next widget is disabled when `on`.
+pub fn disabled(self,on:Bool)->ui.Ui{
+if on{
+self.cx.lock(|mut c| {
+c.pend.flags=c.pend.flags|1
+})
+}
+self
+}
+/// The next widget is shown as invalid when `on` (with `msg` under a field).
+pub fn invalid(self,on:Bool,msg:Str)->ui.Ui{
+if on{
+self.cx.lock(|mut c| {
+c.pend.flags=c.pend.flags|32
+c.hint=msg
+})
+}
+self
+}
+/// The next widget is busy when `on`.
+pub fn busy(self,on:Bool)->ui.Ui{
+if on{
+self.cx.lock(|mut c| {
+c.pend.flags=c.pend.flags|64
+})
+}
+self
+}
+/// The next node is hidden: not drawn, not in the tree dump, not reachable.
+pub fn hidden(self,on:Bool)->ui.Ui{
+if on{
+self.cx.lock(|mut c| {
+c.pend.flags=c.pend.flags|2
+})
+}
+self
+}
+/// The content of the next node came from outside the program (the network, a file, a model): it and everything inside it is `UNTRUSTED`.
+pub fn untrusted(self)->ui.Ui{
+self.cx.lock(|mut c| {
+c.pend.origin=0
+})
+self
+}
+/// A key that tells apart nodes of the same kind and name in one parent (rows of a list that reorders: `u.key("{id}")`).
+pub fn key(self,k:Str)->ui.Ui{
+self.cx.lock(|mut c| {
+c.pend.key=k
+})
+self
+}
+/// Draws the next widget as if the pointer or keyboard were on it: `ui_node.HOVER`, `PRESSED`, `FOCUSED` (with the focus ring). For galleries and tests.
+pub fn pseudo(self,bits:Int)->ui.Ui{
+self.cx.lock(|mut c| {
+c.pend.pseudo=bits
+})
+self
+}
+
+// ---- queries over the semantic tree of the last finished frame ----
+/// The first node whose accessible name is `name` (in tree order).
+pub fn find(self,name:Str)->Opt[ui_node.View]{
+self.cx.read(|c| {
+for n in c.prev{
+if n.flags&2==0 and c.prev_strs[n.name]==name{
+return some(ui.view(c,n))
+}
+}
+none
+})
+}
+/// Every node of a role, in tree order.
+pub fn all(self,role:Str)->List[ui_node.View]{
+self.cx.read(|c| {
+var out:List[ui_node.View]=[]
+for n in c.prev{
+if n.flags&2==0 and ui_node.role_of(n.kind,n.flags)==role{
+out.push(ui.view(c,n))
+}
+}
+out
+})
+}
+/// Whether some node shows or is named `text`.
+pub fn has(self,text:Str)->Bool{
+self.cx.read(|c| {
+for n in c.prev{
+if n.flags&2==0 and (c.prev_strs[n.name]==text or c.prev_strs[n.text]==text){
+return true
+}
+}
+false
+})
+}
+/// The number of nodes of the last finished frame.
+pub fn count(self)->Int{
+self.cx.read(|c| c.prev.len())
+}
+/// The nodes of the last finished frame.
+pub fn nodes(self)->List[ui_node.Node]{
+self.cx.read(|c| c.prev)
+}
+/// The table of texts of the last finished frame (the `text`, `name`, `value` and `hint` fields of a node are indices into it).
+pub fn texts(self)->List[Str]{
+self.cx.read(|c| c.prev_strs)
+}
+/// The indices of the overlays (menus, dialogs, toasts) of the last finished frame, in the order they are drawn.
+pub fn overlay_nodes(self)->List[Int]{
+self.cx.read(|c| c.prev_overlays)
+}
+/// Whether the larger touch targets are on.
+pub fn is_touch(self)->Bool{
+self.cx.read(|c| c.touch)
+}
+/// The font the session measures and draws with.
+pub fn font(self)->gfx.Font{
+self.cx.read(|c| c.font)
+}
+/// The id of the node that has the keyboard focus (0 for none).
+pub fn focused(self)->Int{
+self.cx.read(|c| c.focus)
+}
+/// The area changed by the last frame as rectangles `x0, y0, x1, y1` in logical pixels.
+pub fn damage(self)->List[(Int,Int,Int,Int)]{
+self.cx.read(|c| c.damage)
+}
+
+// ---- the tree as text ----
+/// The tree of the last finished frame as indented text, one node a line: role, "name", the value, the states in brackets, the origin when it is not the
+/// program's own, the rectangle. Names and values are capped and shown with hidden characters escaped (`\\u{202e}`); a secret value is never shown.
+pub fn dump(self)->Str{
+self.cx.read(|c| ui.dump_tree(c,false))
+}
+/// The compact form for a model: no rectangles, `#ref` (the id in base 36) at the end of each line.
+pub fn dump_agent(self)->Str{
+self.cx.read(|c| ui.dump_tree(c,true))
+}
+
+/// Checks the tree of the last frame against the rules a screen reader and a voice user depend on, one line per problem, with a code: U0301 an operable node
+/// has no name; U0302 a node shows text that its accessible name does not contain (a voice user says what they see); U0303 an icon has no description.
+pub fn audit(self)->List[Str]{
+self.cx.read(|c| {
+var out:List[Str]=[]
+for n in c.prev{
+if n.flags&2!=0{
+continue
+}
+let nm=c.prev_strs[n.name]
+let tx=c.prev_strs[n.text]
+let role=ui_node.role_of(n.kind,n.flags)
+if ui_node.operable(n.kind) and n.name==0 and n.flags&4096!=0{
+out.push("U0301 {role} has no name")
+}
+if n.text!=0 and n.kind!=31 and n.kind!=16 and n.kind!=17 and not nm.lower().contains(tx.lower().trim()){
+out.push("U0302 {role} \"{nm}\" shows \"{tx}\" but its name does not contain it")
+}
+if n.kind==31 and n.name==0{
+out.push("U0303 icon has no description")
+}
+if n.kind==9 and n.text==0 and n.icon==0{
+out.push("U0301 button has no name or icon")
+}
+}
+out
+})
+}
+
+// ---- driving by name (tests, scripts): the same events a person would make ----
+fn centre_of(self,name:Str)->Opt[(Int,Int)]{
+match self.find(name){
+some(n)=>some(n.centre())
+none=>none
+}
+}
+/// Moves the pointer over the node named `name`.
+pub fn hover_on(self,name:Str)->Bool{
+match self.centre_of(name){
+some(p)=>{
+self.pointer_move(p.0,p.1)
+true
+}
+none=>false
+}
+}
+/// A click on the node named `name` (move, down, up at its centre).
+pub fn tap(self,name:Str)->Bool{
+match self.centre_of(name){
+some(p)=>{
+self.pointer_move(p.0,p.1)
+self.pointer_down(p.0,p.1)
+self.pointer_up(p.0,p.1)
+true
+}
+none=>false
+}
+}
+/// A key with no modifiers.
+pub fn key_press(self,code:Str){
+self.key_down(code,0)
+}
+}
+
+// ---- the context's own work (free functions on `mut Ctx`, used by the widgets too) ----
+/// Puts `s` in the frame's table of texts and gives its index (0 for the empty text).
+pub fn str(mut c:ui.Ctx,s:Str)->Int{
+if s.is_empty(){
+return 0
+}
+c.strs.push(s)
+c.strs.len()-1
+}
+/// The text of index `k` in the tree on screen.
+pub fn txt(c:ui.Ctx,k:Int)->Str{
+c.prev_strs[k]
+}
+/// A node of the tree on screen with its texts.
+pub fn view(c:ui.Ctx,n:ui_node.Node)->ui_node.View{
+ui_node.View{id:n.id,parent:n.parent,kind:n.kind,name:c.prev_strs[n.name],value:c.prev_strs[n.value],text:c.prev_strs[n.text],icon:c.prev_strs[n.icon],hint:c.prev_strs[n.hint],flags:n.flags,origin:n.origin,variant:n.variant,num:n.num,lo:n.lo,hi:n.hi,x:n.x,y:n.y,w:n.w,h:n.h}
+}
+/// The index in `c.cur` of the node being built (the open container).
+pub fn top(c:ui.Ctx)->Int{
+c.stack[c.stack.len()-1]
+}
+/// What is kept for `id` (all zeros when nothing is).
+pub fn kept_of(c:ui.Ctx,id:Int)->ui.Kept{
+c.kept.get_or(id,ui.Kept{caret:0,anchor:0,scroll:0,open:0,aux:0})
+}
+/// Keeps `k` for `id`.
+pub fn keep(mut c:ui.Ctx,id:Int,k:ui.Kept){
+c.kept.insert(id,k)
+}
+/// The index in the tree on screen of the node with `id`, or -1.
+pub fn prev_index(c:ui.Ctx,id:Int)->Int{
+c.index.get_or(id,-1)
+}
+/// The node on screen with `id` (`none` before its first frame).
+pub fn prev_node(c:ui.Ctx,id:Int)->Opt[ui_node.Node]{
+let k=c.index.get_or(id,-1)
+if k<0{
+none
+}else{
+some(c.prev[k])
+}
+}
+
+/// Adds a node of `kind` named `name` (showing `text`) as the last child of the open container, with the style that was waiting. Gives its index.
+pub fn add(mut c:ui.Ctx,kind:Int,name:Str,text:Str)->Int{
+if c.stack.is_empty(){
+c.problems.push("a widget was called outside a frame (`begin` and `finish`)")
+return 0
+}
+let pi=ui.top(c)
+let st=c.pend
+c.pend=c.blank
+var n=ui_node.Node.new(kind)
+let nm=ui_node.cap(name,256)
+n.name=ui.str(mut c,nm)
+n.text=if text==name{n.name}else{ui.str(mut c,ui_node.cap(text,4096))}
+n.parent=pi
+if st.sw>=0{
+n.sw=st.sw
+}
+if st.sh>=0{
+n.sh=st.sh
+}
+if st.min_w>=0{
+n.min_w=st.min_w
+}
+if st.min_h>=0{
+n.min_h=st.min_h
+}
+if st.max_w>=0{
+n.max_w=st.max_w
+}
+if st.max_h>=0{
+n.max_h=st.max_h
+}
+if st.pad_l>=0{
+n.pad_l=st.pad_l
+}
+if st.pad_t>=0{
+n.pad_t=st.pad_t
+}
+if st.pad_r>=0{
+n.pad_r=st.pad_r
+}
+if st.pad_b>=0{
+n.pad_b=st.pad_b
+}
+if st.gap>=0{
+n.gap=st.gap
+}
+if st.grow>=0{
+n.grow=st.grow
+}
+if st.shrink>=0{
+n.shrink=st.shrink
+}
+if st.align>=0{
+n.align=st.align
+}
+if st.justify>=0{
+n.justify=st.justify
+}
+if st.cols>=0{
+n.cols=st.cols
+}
+if st.size>=0{
+n.size=st.size
+}
+n.flags=st.flags
+let par=c.cur[pi]
+n.origin=math.min(par.origin,st.origin)
+n.flags=n.flags|(par.flags&3)
+let key=if st.key.is_empty(){nm}else{nm+"|"+st.key}
+let base=ui_node.make_id(c.surface,par.id,kind,key,0)
+let count=c.seen.get_or(base,0)
+c.seen.insert(base,count+1)
+n.id=if count==0{base}else{ui_node.make_id(c.surface,par.id,kind,key,count)}
+if n.flags&1==0{
+if n.id==c.hover{
+n.flags=n.flags|8
+}
+if n.id==c.press and c.hover==c.press{
+n.flags=n.flags|16
+}
+}
+if n.id==c.focus{
+n.flags=n.flags|4
+if c.focus_visible{
+n.flags=n.flags|131072
+}
+}
+n.flags=n.flags|st.pseudo
+if st.pseudo&4!=0{
+n.flags=n.flags|131072
+}
+if ui_node.operable(kind){
+n.flags=n.flags|4096
+}
+let i=c.cur.len()
+n.back=par.last
+c.cur.push(n)
+if par.first<0{
+c.cur[pi].first=i
+}else{
+c.cur[par.last].next=i
+}
+c.cur[pi].last=i
+if n.flags&32768!=0{
+c.overlays.push(i)
+}
+i
+}
+/// Shuts the open container.
+pub fn close(mut c:ui.Ctx){
+if c.stack.len()<=1{
+c.problems.push("a container was closed that was not open")
+return
+}
+c.stack.pop()
+}
+
+fn begin_frame(mut c:ui.Ctx){
+if c.building{
+c.problems.push("`begin` was called again before `finish`")
+}
+c.building=true
+c.cur.clear()
+c.strs.clear()
+c.strs.push("")
+c.seen=Map.new()
+c.overlays.clear()
+c.acts.clear()
+c.problems.clear()
+c.stack.clear()
+c.pend=c.blank
+c.hint=""
+var root=ui_node.Node.new(0)
+root.origin=c.prev[0].origin
+root.id=ui_node.make_id(c.surface,0,0,"",0)
+root.w=c.w
+root.h=c.h
+c.cur.push(root)
+c.stack.push(0)
+ui.resolve_events(mut c)
+}
+
+/// The indices of the nodes that take the keyboard, in tree order (only inside the topmost modal when there is one).
+pub fn focus_order(nodes:List[ui_node.Node],overlays:List[Int])->List[Int]{
+var out:List[Int]=[]
+if nodes.is_empty(){
+return out
+}
+var start=0
+var k=overlays.len()
+while k>0{
+k-=1
+let o=overlays[k]
+if nodes[o].flags&65536!=0 and nodes[o].flags&2==0{
+start=o
+break
+}
+}
+ui.collect_focus(nodes,start,mut out)
+out
+}
+fn collect_focus(nodes:List[ui_node.Node],i:Int,mut out:List[Int]){
+let n=nodes[i]
+if n.flags&3!=0{
+return
+}
+if n.flags&4096!=0{
+out.push(i)
+}
+var c=n.first
+while c>=0{
+ui.collect_focus(nodes,c,mut out)
+c=nodes[c].next
+}
+}
+fn move_focus(mut c:ui.Ctx,delta:Int){
+let order=ui.focus_order(c.prev,c.prev_overlays)
+if order.is_empty(){
+return
+}
+var at=-1
+for k in 0..order.len(){
+if c.prev[order[k]].id==c.focus{
+at=k
+}
+}
+var next=0
+if at<0{
+next=if delta>0{0}else{order.len()-1}
+}else{
+next=(at+delta+order.len())%order.len()
+}
+c.focus=c.prev[order[next]].id
+c.focus_visible=true
+}
+/// The nearest node at or above `i` that the user operates (or -1).
+fn operable_at(c:ui.Ctx,i:Int)->Int{
+var k=i
+while k>=0{
+if ui_node.operable(c.prev[k].kind){
+return k
+}
+k=c.prev[k].parent
+}
+-1
+}
+fn scroller_at(c:ui.Ctx,i:Int)->Int{
+var k=i
+while k>=0{
+let kd=c.prev[k].kind
+if kd==5 or kd==21 or kd==25 or kd==33{
+return k
+}
+k=c.prev[k].parent
+}
+-1
+}
+fn push_act(mut c:ui.Ctx,id:Int,kind:Int,n:Int,m:Int,s:Str,mods:Int,origin:Int){
+c.acts.push(ui_node.Act{id:id,kind:kind,n:n,m:m,s:s,mods:mods,origin:origin,taken:false})
+}
+/// The value a pointer at `x` means on a slider: the position along its track between `lo` and `hi`.
+pub fn slider_value(n:ui_node.Node,x:Int)->Int{
+let left=n.x+12
+let width=math.max(1,n.w-24)
+let t=math.min(width,math.max(0,x-left))
+let span=n.hi-n.lo
+n.lo+(t*span+width/2)/width
+}
+fn resolve_events(mut c:ui.Ctx){
+let evs=c.events
+c.events=[]
+for e in evs{
+match e.kind{
+1=>{
+c.px=e.x
+c.py=e.y
+let h=ui_node.hit(c.prev,c.prev_overlays,e.x,e.y)
+let t=if h>=0{ui.operable_at(c,h)}else{-1}
+c.hover=if t>=0 and c.prev[t].flags&1==0{c.prev[t].id}else{0}
+if c.press!=0{
+let p=ui.prev_index(c,c.press)
+if p>=0{
+let pn=c.prev[p]
+if pn.kind==14{
+ui.push_act(mut c,pn.id,3,ui.slider_value(pn,e.x),0,"",0,e.origin)
+}else if pn.kind==16{
+ui.push_act(mut c,pn.id,11,e.x-pn.x,0,"",0,e.origin)
+}
+}
+}
+}
+2=>{
+c.px=e.x
+c.py=e.y
+let h=ui_node.hit(c.prev,c.prev_overlays,e.x,e.y)
+let t=if h>=0{ui.operable_at(c,h)}else{-1}
+// a click outside an open menu dismisses it
+var k=c.prev_overlays.len()
+while k>0{
+k-=1
+let o=c.prev_overlays[k]
+if c.prev[o].kind==33 and c.prev[o].flags&2==0{
+let owner=c.prev[o].parent
+if h<0 or not(ui_node.inside(c.prev,h,o) or ui_node.inside(c.prev,h,owner)){
+ui.push_act(mut c,c.prev[owner].id,7,0,0,"",0,e.origin)
+}
+break
+}
+}
+if t>=0 and c.prev[t].flags&3==0{
+let n=c.prev[t]
+c.press=n.id
+c.hover=n.id
+c.focus=if n.flags&4096!=0{n.id}else{c.focus}
+c.focus_visible=false
+if n.kind==14{
+ui.push_act(mut c,n.id,3,ui.slider_value(n,e.x),0,"",0,e.origin)
+}else if n.kind==16{
+let dbl=c.clock-c.last_click_ms<400 and c.last_click_id==n.id
+ui.push_act(mut c,n.id,if dbl{12}else{10},e.x-n.x,0,"",e.mods,e.origin)
+}
+c.last_click_ms=c.clock
+c.last_click_id=n.id
+}else{
+c.press=0
+}
+}
+3=>{
+c.px=e.x
+c.py=e.y
+let h=ui_node.hit(c.prev,c.prev_overlays,e.x,e.y)
+let t=if h>=0{ui.operable_at(c,h)}else{-1}
+if c.press!=0 and t>=0 and c.prev[t].id==c.press{
+let kd=c.prev[t].kind
+if kd!=14 and kd!=16{
+let pid=c.press
+ui.push_act(mut c,pid,1,0,0,"",e.mods,e.origin)
+}
+}
+c.press=0
+}
+7=>{
+c.hover=0
+c.press=0
+}
+4=>{
+let h=ui_node.hit(c.prev,c.prev_overlays,e.x,e.y)
+let s=if h>=0{ui.scroller_at(c,h)}else{-1}
+if s>=0{
+ui.push_act(mut c,c.prev[s].id,6,e.dy,e.dx,"",0,e.origin)
+}
+}
+5=>{
+c.focus_visible=true
+let code=e.key
+if code=="Tab"{
+ui.move_focus(mut c,if e.mods&1!=0{-1}else{1})
+}else if code=="Escape"{
+var k=c.prev_overlays.len()
+while k>0{
+k-=1
+let o=c.prev_overlays[k]
+if c.prev[o].flags&2==0{
+let target=if c.prev[o].kind==33{c.prev[c.prev[o].parent].id}else{c.prev[o].id}
+ui.push_act(mut c,target,7,0,0,"",0,e.origin)
+break
+}
+}
+}else if c.focus!=0{
+let p=ui.prev_index(c,c.focus)
+if p>=0 and c.prev[p].flags&3==0{
+let kd=c.prev[p].kind
+if (code=="Enter" or code=="NumpadEnter" or code=="Space") and kd!=16 and ui_node.operable(kd){
+let fid=c.focus
+ui.push_act(mut c,fid,1,0,0,"",e.mods,e.origin)
+}else{
+let fid=c.focus
+ui.push_act(mut c,fid,9,0,0,code,e.mods,e.origin)
+}
+}
+}
+}
+6=>{
+if c.focus!=0{
+let fid=c.focus
+ui.push_act(mut c,fid,8,0,0,e.text,0,e.origin)
+}
+}
+8=>{
+let pi=ui.prev_index(c,e.id)
+if e.act==2{
+c.focus=e.id
+c.focus_visible=true
+}else{
+if e.act==1 and pi>=0 and c.prev[pi].flags&4096!=0{
+c.focus=e.id
+c.focus_visible=false
+}
+ui.push_act(mut c,e.id,e.act,e.n,0,e.text,0,e.origin)
+}
+}
+_=>{}
+}
+}
+}
+/// The first action of `kind` addressed to `id` that no widget took yet; it is taken.
+pub fn take(mut c:ui.Ctx,id:Int,kind:Int)->Opt[ui_node.Act]{
+for i in 0..c.acts.len(){
+if c.acts[i].id==id and c.acts[i].kind==kind and not c.acts[i].taken{
+c.acts[i].taken=true
+return some(c.acts[i])
+}
+}
+none
+}
+/// Every action of `kind` for `id`, taken.
+pub fn take_all(mut c:ui.Ctx,id:Int,kind:Int)->List[ui_node.Act]{
+var out:List[ui_node.Act]=[]
+for i in 0..c.acts.len(){
+if c.acts[i].id==id and c.acts[i].kind==kind and not c.acts[i].taken{
+c.acts[i].taken=true
+out.push(c.acts[i])
+}
+}
+out
+}
+/// Every action for `id` of the kinds text, key, caret, drag and double (what an editable text takes), in the order they came, taken.
+pub fn take_edits(mut c:ui.Ctx,id:Int)->List[ui_node.Act]{
+var out:List[ui_node.Act]=[]
+for i in 0..c.acts.len(){
+let k=c.acts[i].kind
+if c.acts[i].id==id and not c.acts[i].taken and (k==8 or k==9 or k==10 or k==11 or k==12 or k==3){
+c.acts[i].taken=true
+out.push(c.acts[i])
+}
+}
+out
+}
+
+fn try_act(mut c:ui.Ctx,snapshot:Int,id:Int,action:Int,n:Int,s:Str,origin:Int)->Res[(),ui_node.ActErr]{
+if snapshot!=c.snapshot{
+return err(ui_node.ActErr.Stale)
+}
+let i=ui.prev_index(c,id)
+if i<0{
+return err(ui_node.ActErr.Missing)
+}
+let node=c.prev[i]
+if node.flags&2!=0{
+return err(ui_node.ActErr.Hidden)
+}
+if node.flags&1!=0{
+return err(ui_node.ActErr.Disabled)
+}
+if action==1 or action==3 or action==4 or action==5{
+let pts=[(node.x+node.w/2,node.y+node.h/2),(node.x+node.w/3,node.y+node.h/2)]
+for p in pts{
+let h=ui_node.hit(c.prev,c.prev_overlays,p.0,p.1)
+if h<0 or not ui_node.inside(c.prev,h,i){
+return err(ui_node.ActErr.Obscured)
+}
+}
+}
+if action==1 and not ui_node.operable(node.kind){
+return err(ui_node.ActErr.Unsupported)
+}
+var e=ui.Ui.ev(8)
+e.id=id
+e.act=action
+e.n=n
+e.text=s
+e.origin=origin
+c.events.push(e)
+ok(())
+}
+
+// ---- finishing a frame ----
+fn fold(strs:List[Str],h:Int,n:ui_node.Node,visual:Bool)->Int{
+var x=ui_node.mix_int(h,n.id)
+x=ui_node.mix_int(x,n.kind)
+x=ui_node.mix_text(x,strs[n.name])
+x=ui_node.mix_text(x,strs[n.value])
+x=ui_node.mix_text(x,strs[n.text])
+x=ui_node.mix_text(x,strs[n.hint])
+x=ui_node.mix_text(x,strs[n.icon])
+x=ui_node.mix_int(x,if visual{n.flags}else{n.flags&(-1-24)})
+x=ui_node.mix_int(x,n.num)
+x=ui_node.mix_int(x,n.lo)
+x=ui_node.mix_int(x,n.hi)
+x=ui_node.mix_int(x,n.aux)
+x=ui_node.mix_int(x,n.origin)
+x=ui_node.mix_int(x,n.variant)
+x=ui_node.mix_int(x,n.x)
+x=ui_node.mix_int(x,n.y)
+x=ui_node.mix_int(x,n.w)
+x=ui_node.mix_int(x,n.h)
+x=ui_node.mix_int(x,n.size)
+x
+}
+fn add_damage(mut c:ui.Ctx,x0:Int,y0:Int,x1:Int,y1:Int){
+var a=(x0,y0,x1,y1)
+var k=0
+// merge with every rectangle it overlaps or touches
+while k<c.damage.len(){
+let b=c.damage[k]
+if a.0<=b.2 and b.0<=a.2 and a.1<=b.3 and b.1<=a.3{
+a=(math.min(a.0,b.0),math.min(a.1,b.1),math.max(a.2,b.2),math.max(a.3,b.3))
+c.damage.remove(k)
+k=0
+}else{
+k+=1
+}
+}
+c.damage.push(a)
+}
+fn reach(n:ui_node.Node)->Int{
+if n.flags&32768!=0{
+28
+}else{
+4
+}
+}
+fn finish_frame(mut c:ui.Ctx){
+if not c.building{
+c.problems.push("`finish` without `begin`")
+return
+}
+if c.stack.len()!=1{
+c.problems.push("{c.stack.len()-1} container(s) left open at the end of the frame")
+}
+c.building=false
+// the tree the user will see now
+for i in 0..c.cur.len(){
+if c.cur[i].kind==0{
+c.cur[i].w=c.w
+c.cur[i].h=c.h
+}
+let kd=c.cur[i].kind
+if kd==5 or kd==21 or kd==25{
+let k=ui.kept_of(c,c.cur[i].id)
+c.cur[i].sy=k.scroll
+}
+}
+ui_layout.layout(mut c.cur,c.overlays,ui.meter(c))
+for i in 0..c.cur.len(){
+let kd=c.cur[i].kind
+if kd==5 or kd==21 or kd==25{
+let id=c.cur[i].id
+var k=ui.kept_of(c,id)
+k.scroll=c.cur[i].sy
+ui.keep(mut c,id,k)
+}
+}
+// identity index and hashes
+var idx:Map[Int,Int]=Map.new()
+var sem=0
+for i in 0..c.cur.len(){
+idx.insert(c.cur[i].id,i)
+c.cur[i].sem=ui.fold(c.strs,0,c.cur[i],false)
+c.cur[i].look=ui.fold(c.strs,0,c.cur[i],true)
+if c.cur[i].flags&2==0{
+sem=ui_node.mix_int(sem,c.cur[i].sem)
+}
+}
+// focus: it must stay on a node that can take it, and inside a modal
+let order=ui.focus_order(c.cur,c.overlays)
+var modal=0
+var k=c.overlays.len()
+while k>0{
+k-=1
+if c.cur[c.overlays[k]].flags&65536!=0 and c.cur[c.overlays[k]].flags&2==0{
+modal=c.cur[c.overlays[k]].id
+break
+}
+}
+if modal!=0 and c.modal_seen!=modal{
+// a modal opened: the focus goes in, to the node that asked to be first (the safe choice) or else the first
+c.return_focus=c.focus
+var pick=-1
+for o in order{
+if pick<0{
+pick=o
+}
+if c.cur[o].flags&1048576!=0{
+pick=o
+break
+}
+}
+if pick>=0{
+c.focus=c.cur[pick].id
+}
+c.modal_seen=modal
+}else if modal==0 and c.modal_seen!=0{
+c.modal_seen=0
+if c.return_focus!=0 and idx.get_or(c.return_focus,-1)>=0{
+c.focus=c.return_focus
+}
+c.return_focus=0
+}
+if c.focus!=0{
+let at=idx.get_or(c.focus,-1)
+var ok_focus=false
+if at>=0{
+for o in order{
+if o==at{
+ok_focus=true
+}
+}
+}
+if not ok_focus{
+c.focus=0
+}
+}
+// what changed
+let had=c.prev.len()
+let old_index=c.index
+var changed=false
+for i in 0..c.cur.len(){
+let n=c.cur[i]
+let j=old_index.get_or(n.id,-1)
+if j<0 or c.prev[j].look!=n.look{
+if n.flags&2==0 or j<0 or c.prev[j].flags&2==0{
+let r=ui.reach(n)
+ui.add_damage(mut c,n.x-r,n.y-r,n.x+n.w+r,n.y+n.h+r)
+if j>=0{
+let o=c.prev[j]
+ui.add_damage(mut c,o.x-r,o.y-r,o.x+o.w+r,o.y+o.h+r)
+}
+}
+}
+if j<0 or c.prev[j].sem!=n.sem{
+changed=true
+}
+}
+for j in 0..had{
+let o=c.prev[j]
+if idx.get_or(o.id,-1)<0{
+let r=ui.reach(o)
+ui.add_damage(mut c,o.x-r,o.y-r,o.x+o.w+r,o.y+o.h+r)
+changed=true
+}
+}
+if sem!=c.tree_hash{
+changed=true
+}
+c.tree_hash=sem
+if changed{
+c.snapshot+=1
+}
+// the kept state of nodes that are gone is dropped
+var gone:List[Int]=[]
+for key in c.kept.keys(){
+if idx.get_or(key,-1)<0{
+gone.push(key)
+}
+}
+for g in gone{
+c.kept.remove(g)
+}
+let t=c.prev
+c.prev=c.cur
+c.cur=t
+let ts=c.prev_strs
+c.prev_strs=c.strs
+c.strs=ts
+c.index=idx
+c.prev_overlays=c.overlays
+c.overlays=[]
+c.frame+=1
+}
+
+/// The names of the state bits set on a node, in a fixed order.
+pub fn state_names(n:ui_node.Node)->List[Str]{
+var out:List[Str]=[]
+let f=n.flags
+if f&1!=0{
+out.push("disabled")
+}
+if f&4!=0{
+out.push("focused")
+}
+if f&32!=0{
+out.push("invalid")
+}
+if f&64!=0{
+out.push("busy")
+}
+if f&128!=0{
+out.push(if n.kind==12{"selected"}else{"checked"})
+}
+if f&8192!=0{
+out.push("mixed")
+}
+if f&256!=0{
+out.push("selected")
+}
+if f&512!=0{
+out.push("expanded")
+}
+if f&1024!=0{
+out.push("secret")
+}
+if f&2048!=0{
+out.push("readonly")
+}
+if f&65536!=0{
+out.push("modal")
+}
+if f&16384!=0{
+out.push("destructive")
+}
+out
+}
+fn dump_node(c:ui.Ctx,i:Int,depth:Int,agent:Bool,mut out:List[Str]){
+let n=c.prev[i]
+if n.flags&2!=0{
+return
+}
+var line=" ".repeat(depth*2)+n.role()
+let nm=ui_node.safe(c.prev_strs[n.name],256)
+line+=" \""+nm+"\""
+if n.hint!=0{
+line+=" hint \""+ui_node.safe(c.prev_strs[n.hint],256)+"\""
+}
+if n.flags&1024==0 and n.value!=0{
+line+=" = \""+ui_node.safe(c.prev_strs[n.value],4096)+"\""
+}
+let st=ui.state_names(n)
+if not st.is_empty(){
+line+=" ["+st.join(" ")+"]"
+}
+if n.origin!=1{
+line+=" ["+ui_node.origin_name(n.origin)+"]"
+}
+if agent{
+line+=" #"+ui_node.short_id(n.id)
+}else{
+line+=" ({n.x},{n.y} {n.w}x{n.h})"
+}
+out.push(line)
+var k=n.first
+while k>=0{
+ui.dump_node(c,k,depth+1,agent,mut out)
+k=c.prev[k].next
+}
+}
+fn dump_tree(c:ui.Ctx,agent:Bool)->Str{
+var out:List[Str]=[]
+if not c.prev.is_empty(){
+ui.dump_node(c,0,0,agent,mut out)
+}
+out.join("\n")
+}
