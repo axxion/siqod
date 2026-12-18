@@ -1,0 +1,158 @@
+// Scenario builders for the tests: threads with contexts, passive servers, endpoints and notifications with handles.
+use pkg.kern
+use std.sim
+use pkg.harness
+/// A thread of its own context (`budget` every `period`) that starts at once.
+pub fn mk(s:mut harness.Sim,prio:Int,agent:Int,budget:Int,period:Int,ops:List[harness.Op],looped:Bool)->Int{
+let t=harness.add_thread(mut s,prio,agent,ops,looped)
+let sc=kern.sc_create(mut s.s,budget,period,agent)
+kern.sc_bind(mut s.s,t,sc)
+kern.thread_start(mut s.s,t)
+t
+}
+/// A passive server: no context of its own, it runs on the one of its caller, waiting at `ep`.
+pub fn mk_server(s:mut harness.Sim,prio:Int,agent:Int,ep:Int,ops:List[harness.Op])->Int{
+let t=harness.add_thread(mut s,prio,agent,ops,true)
+kern.server_start(mut s.s,t,ep)
+s.th[t].pend=1
+t
+}
+/// The numbers of a run come from here only: a seed (or the seed of `siq test --sim`), never a clock.
+pub struct Rng{
+pub st:Int
+pub live:Bool
+}
+pub fn rng_seed(seed:Int)->Rng{
+Rng{st:seed.wrap_mul(2654435761).wrap_add(88172645463325252),live:false}
+}
+pub fn rng_sim()->Rng{
+Rng{st:0,live:true}
+}
+/// A number below `n` (`n` at least 1).
+pub fn next(r:mut Rng,n:Int)->Int{
+if r.live{
+return sim.pick(n)
+}
+r.st=r.st.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+((r.st>>33)&0x7FFFFFFF)%n
+}
+fn rand_op(r:mut Rng,eh:List[Int],nh:List[Int])->harness.Op{
+let k=next(mut r,8)
+if k<=1{
+harness.Op.Compute(50+next(mut r,700))
+}else if k==2{
+harness.Op.Sleep(100+next(mut r,3000))
+}else if k==3{
+harness.Op.Call(eh[next(mut r,eh.len())],next(mut r,100))
+}else if k==4{
+harness.Op.Signal(nh[next(mut r,nh.len())],1<<next(mut r,16))
+}else if k==5{
+harness.Op.Yield
+}else if k==6{
+harness.Op.Wait(nh[next(mut r,nh.len())],20+next(mut r,100))
+}else{
+harness.Op.Compute(100)
+}
+}
+/// A random world: 1 or 2 endpoints with passive servers, two notifications (one bound to a server), 3 to 6 client threads of 3 agents with random scripts
+/// and contexts, and 0 to 3 kills (thread, agent, endpoint, handle) at random times. Every number comes from `r`.
+pub fn random_world(r:mut Rng)->harness.Sim{
+var w=harness.new_sim(1000,500,60000)
+w.paranoid=true
+let neps=1+next(mut r,2)
+var eps:List[Int]=[]
+for _i in 0..neps{
+eps.push(kern.ep_create(mut w.s))
+}
+let n0=kern.ntf_create(mut w.s)
+let n1=kern.ntf_create(mut w.s)
+var eh:List[List[Int]]=[]
+var nh:List[List[Int]]=[]
+for a in 0..3{
+var e:List[Int]=[]
+for ep in eps{
+e.push(kern.cap_mint(mut w.s,kern.K_EP,ep,kern.RT_ALL,a))
+}
+eh.push(e)
+nh.push([kern.cap_mint(mut w.s,kern.K_NTF,n0,kern.RT_ALL,a),kern.cap_mint(mut w.s,kern.K_NTF,n1,kern.RT_ALL,a)])
+}
+var first=true
+for i in 0..neps{
+let prio=40+next(mut r,20)
+let sv=mk_server(mut w,prio,0,eps[i],[harness.Op.Serve(eh[0][i],0,50+next(mut r,300),100,100)])
+if first{
+kern.ntf_bind(mut w.s,sv,n0)
+first=false
+}
+kern.ep_allow_caller(mut w.s,eps[i],59)
+}
+let nt=3+next(mut r,4)
+var tids:List[Int]=[]
+for _k in 0..nt{
+let a=next(mut r,3)
+var ops:List[harness.Op]=[]
+for _j in 0..(3+next(mut r,4)){
+ops.push(rand_op(mut r,eh[a],nh[a]))
+}
+let b=200+next(mut r,600)
+tids.push(mk(mut w,5+next(mut r,50),a,b,b+next(mut r,3000),ops,true))
+}
+let ne=next(mut r,4)
+for _e in 0..ne{
+let vt=2000+next(mut r,30000)
+let k=next(mut r,5)
+if k==0{
+harness.add_event(mut w,vt,1,tids[next(mut r,tids.len())],0)
+}else if k==1{
+harness.add_event(mut w,vt,2,1+next(mut r,2),0)
+}else if k==2{
+harness.add_event(mut w,vt,3,kern.K_EP,eps[next(mut r,eps.len())])
+}else if k==3{
+harness.add_event(mut w,vt,4,eh[1+next(mut r,2)][0],0)
+}else{
+harness.add_event(mut w,vt,0,n1,1<<next(mut r,8))
+}
+}
+w
+}
+/// The display-server scenario (units of microseconds): one server (priority 55) with a 16 ms frame deadline, a bound notification for the doorbells of three
+/// clients (badge bits 0..2) and the VSync (bit 62), and its endpoint for their calls; three clients (priorities 30, 32, 34); an agent service that loops
+/// forever (priority 8, its own agent); the SAK handler (priority 63) woken by an interrupt. `jit` varies the clients.
+pub struct Disp{
+pub w:harness.Sim
+pub srv:Int
+pub cl:List[Int]
+pub ag:Int
+pub sak:Int
+pub n_sak:Int
+pub n_srv:Int
+}
+pub const FRAME:Int=16000
+pub fn display_world(r:mut Rng,horizon:Int)->Disp{
+var w=harness.new_sim(2000,500,200000)
+w.paranoid=true
+let ep=kern.ep_create(mut w.s)
+let n_srv=kern.ntf_create(mut w.s)
+let n_sak=kern.ntf_create(mut w.s)
+let h_ep=kern.cap_mint(mut w.s,kern.K_EP,ep,kern.RT_ALL,0)
+let h_n=kern.cap_mint(mut w.s,kern.K_NTF,n_srv,kern.RT_ALL,0)
+let h_sak=kern.cap_mint(mut w.s,kern.K_NTF,n_sak,kern.RT_ALL,0)
+let srv=mk(mut w,55,0,11000,FRAME,[harness.Op.Serve(h_ep,FRAME,150,100,3000)],true)
+kern.ntf_bind(mut w.s,srv,n_srv)
+kern.ep_allow_caller(mut w.s,ep,34)
+var cl:List[Int]=[]
+for i in 0..3{
+let jit=next(mut r,400)
+cl.push(mk(mut w,30+2*i,0,3000,FRAME,[harness.Op.Compute(200+jit),harness.Op.Signal(h_n,1<<i),harness.Op.Call(h_ep,i),harness.Op.Sleep(1500+jit)],true))
+}
+let ag=mk(mut w,8,1,3000,FRAME,[harness.Op.Compute(1000000000)],true)
+let sak=mk(mut w,63,0,300,10000,[harness.Op.Wait(h_sak,100)],true)
+var k=1
+while k*FRAME<=horizon{
+harness.add_event(mut w,k*FRAME,0,n_srv,1<<62)
+k+=1
+}
+harness.add_event(mut w,40000+next(mut r,3000),0,n_sak,1)
+harness.add_event(mut w,90000+next(mut r,3000),0,n_sak,1)
+Disp{w:w,srv:srv,cl:cl,ag:ag,sak:sak,n_sak:n_sak,n_srv:n_srv}
+}

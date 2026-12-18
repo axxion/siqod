@@ -1,0 +1,327 @@
+// The host side of R52 stage 4: a deterministic simulator that drives `kern` with scripted threads and external events, and the journal text.
+// Nothing here is the kernel path (it allocates, it is never linked into the kernel); it is the test bench. The only inputs of a run are the scripts, the
+// event list and the configuration: there is no clock, no random source, no address order, so a run is a function of them.
+//
+// THE SCHED JOURNAL (a sibling of the `--record` journal of `selfhost/src/recordhost.sq`, which records calls across the host border; this one records the
+// decisions of the scheduler; the first line differs so `siq run --replay` refuses it). Version 1, ASCII, one entry per line, lines end with LF:
+//   SIQ-SCHED-JOURNAL 1
+//   H model=sched-1 slice=<ns> clean=<ns> levels=64 refills=4
+//   E <seq> <vt> <KIND> <a> <b> <c>         one decision (`seq` is the kernel's event_seq, `vt` the virtual time of the kernel entry)
+//   Z <entries> <64 hex>                    the end: the number of entries and SHA-256 of every byte before this line
+// The kinds and the meaning of a, b and c are the `J_*` constants of `kern.sq` and `kind_name` below. Two runs agree when their texts are equal.
+use std.hash
+use pkg.kern
+use pkg.check
+@derive(Eq,Show)
+pub enum Op{
+Compute(Int)
+Yield
+Sleep(Int)
+Call(Int,Int)
+Serve(Int,Int,Int,Int,Int)
+Signal(Int,Int)
+Wait(Int,Int)
+Exit
+}
+/// A scripted thread: `pend` is the call it waits to finish (1 Serve, 2 Wait), `next_dl` the absolute deadline of its frame loop.
+pub struct Th{
+pub ops:List[Op]
+pub pc:Int
+pub left:Int
+pub pend:Int
+pub next_dl:Int
+pub looped:Bool
+pub w_msg:Int
+pub w_ntf:Int
+pub w_to:Int
+pub frames:Int
+pub done:Int
+pub period:Int
+}
+/// An external event at a virtual time: 0 interrupt (a ntf, b badge), 1 kill thread a, 2 kill agent a, 3 kill object (a kind, b object), 4 revoke handle a.
+@derive(Eq,Show)
+pub struct Ev{
+pub vt:Int
+pub kind:Int
+pub a:Int
+pub b:Int
+}
+pub struct Sim{
+pub s:kern.Sched
+pub th:List[Th]
+pub ev:List[Ev]
+pub ei:Int
+pub denied:Int
+pub missed:Int
+pub stale_ran:Int
+pub paranoid:Bool
+pub viol:Int
+}
+/// What a system call costs the thread that makes it, in virtual time: no loop of calls is free, so time always moves.
+pub const SYSCALL_COST:Int=2
+fn blank()->Th{
+Th{ops:[],pc:0,left:0,pend:0,next_dl:0,looped:false,w_msg:0,w_ntf:0,w_to:0,frames:0,done:0,period:0}
+}
+pub fn new_sim(slice:Int,clean:Int,jcap:Int)->Sim{
+var th:List[Th]=[]
+for _i in 0..kern.MAX_T{
+th.push(blank())
+}
+Sim{s:kern.new_sched(slice,clean,jcap),th:th,ev:[],ei:0,denied:0,missed:0,stale_ran:0,paranoid:false,viol:0}
+}
+/// A thread of the script `ops` (looping forever when `looped`) with the work it does after a Serve or Wait returns.
+pub fn add_thread(sim:mut Sim,prio:Int,agent:Int,ops:List[Op],looped:Bool)->Int{
+let t=kern.thread_create(mut sim.s,prio,agent)
+if t>0{
+var th=blank()
+th.ops=ops
+th.looped=looped
+for op in ops{
+match op{
+Serve(_h,p,a,b,c)=>{
+th.period=p
+th.w_msg=a
+th.w_ntf=b
+th.w_to=c
+}
+Wait(_h,w)=>{
+th.w_ntf=w
+}
+_=>{}
+}
+}
+sim.th[t]=th
+}
+t
+}
+pub fn set_work(sim:mut Sim,t:Int,w_msg:Int,w_ntf:Int,w_to:Int){
+sim.th[t].w_msg=w_msg
+sim.th[t].w_ntf=w_ntf
+sim.th[t].w_to=w_to
+}
+pub fn add_event(sim:mut Sim,vt:Int,kind:Int,a:Int,b:Int){
+sim.ev.push(Ev{vt:vt,kind:kind,a:a,b:b})
+}
+/// Events are delivered in (vt, order of adding) order: a stable sort by a key that carries the index.
+fn sort_events(sim:mut Sim){
+var keyed:List[(Int,Int)]=[]
+for i in 0..sim.ev.len(){
+keyed.push((sim.ev[i].vt*65536+i,i))
+}
+keyed.sort()
+var out:List[Ev]=[]
+for k in keyed{
+out.push(sim.ev[k.1])
+}
+sim.ev=out
+}
+fn apply_event(sim:mut Sim,e:Ev){
+if e.kind==0{
+kern.irq_signal(mut sim.s,e.a,e.b)
+}else if e.kind==1{
+kern.obj_kill(mut sim.s,kern.K_THREAD,e.a)
+}else if e.kind==2{
+kern.agent_kill(mut sim.s,e.a)
+}else if e.kind==3{
+kern.obj_kill(mut sim.s,e.a,e.b)
+}else{
+kern.cap_revoke(mut sim.s,e.a)
+}
+}
+fn finish_hook(sim:mut Sim,c:Int){
+let kind=sim.th[c].pend
+sim.th[c].pend=0
+let ret=kern.t_ret(sim.s,c)
+sim.th[c].done+=1
+if kind==1{
+if ret==kern.W_MSG{
+sim.th[c].left=sim.th[c].w_msg
+}else if ret==kern.W_NTF{
+sim.th[c].left=sim.th[c].w_ntf
+if((kern.t_badge(sim.s,c)>>62)&1)==1{
+sim.th[c].left=sim.th[c].w_to
+sim.th[c].frames+=1
+if sim.th[c].period>0{
+sim.th[c].next_dl=(kern.now(sim.s)/sim.th[c].period+1)*sim.th[c].period
+}
+}
+}else if ret==kern.ERR_TIMEDOUT{
+sim.th[c].left=sim.th[c].w_to
+sim.th[c].frames+=1
+sim.th[c].next_dl=sim.th[c].next_dl+sim.th[c].period
+}
+}else if kind==2{
+if ret==kern.W_NTF{
+sim.th[c].left=sim.th[c].w_ntf
+}
+}
+}
+fn exec_op(sim:mut Sim,c:Int){
+if sim.th[c].pc>=sim.th[c].ops.len(){
+if sim.th[c].looped and sim.th[c].ops.len()>0{
+sim.th[c].pc=0
+}else{
+kern.sys_exit(mut sim.s)
+return
+}
+}
+let op=sim.th[c].ops[sim.th[c].pc]
+sim.th[c].pc+=1
+let now=kern.now(sim.s)
+match op{
+Compute(n)=>{
+sim.th[c].left=n
+}
+Yield=>{
+kern.sys_yield(mut sim.s)
+}
+Sleep(d)=>{
+kern.sys_sleep_until(mut sim.s,now+d)
+}
+Call(h,m)=>{
+let r=kern.sys_call(mut sim.s,h,m)
+if r<0{
+sim.denied+=1
+}
+}
+Serve(h,period,_a,_b,_c)=>{
+var dl=-1
+if period>0{
+dl=sim.th[c].next_dl
+if dl==0{
+dl=period
+}
+if dl<=now{
+if dl+period<=now{
+sim.missed+=1
+}
+dl=(now/period+1)*period
+}
+sim.th[c].next_dl=dl
+}
+let r=kern.sys_reply_recv(mut sim.s,h,dl,0)
+if r==kern.OK{
+sim.th[c].pend=1
+finish_hook(mut sim,c)
+}else if r==kern.BLOCKED{
+sim.th[c].pend=1
+}else{
+sim.denied+=1
+}
+}
+Signal(h,b)=>{
+let r=kern.sys_signal(mut sim.s,h,b)
+if r<0{
+sim.denied+=1
+}
+}
+Wait(h,w)=>{
+sim.th[c].w_ntf=w
+let r=kern.sys_wait(mut sim.s,h,-1)
+if r==kern.OK{
+sim.th[c].pend=2
+finish_hook(mut sim,c)
+}else if r==kern.BLOCKED{
+sim.th[c].pend=2
+}else{
+sim.denied+=1
+}
+}
+Exit=>{
+kern.sys_exit(mut sim.s)
+}
+}
+sim.th[c].left+=SYSCALL_COST
+}
+/// Run until virtual time `horizon` (or `fuel` iterations). The loop is the kernel's own: deliver the interrupts that are due, take a preemption point
+/// when asked, run the current thread (a syscall when its work is done, else up to the next boundary), clean up when idle.
+pub fn run(sim:mut Sim,horizon:Int,fuel:Int){
+sort_events(mut sim)
+var guard=0
+while kern.now(sim.s)<horizon and guard<fuel{
+guard+=1
+if sim.paranoid and guard%16==0{
+sim.viol+=check.inv(sim.s)
+}
+while sim.ei<sim.ev.len()and sim.ev[sim.ei].vt<=kern.now(sim.s){
+let e=sim.ev[sim.ei]
+apply_event(mut sim,e)
+sim.ei+=1
+}
+if kern.need_resume(sim.s){
+kern.resume(mut sim.s)
+}
+let c=kern.cur(sim.s)
+let nxt=if sim.ei<sim.ev.len(){
+sim.ev[sim.ei].vt
+}else{
+horizon
+}
+let limit=if nxt<horizon{
+nxt
+}else{
+horizon
+}
+if c==0{
+kern.reap_step(mut sim.s,kern.CLEAN_STEPS)
+kern.step(mut sim.s,limit)
+}else{
+let a=kern.t_agent(sim.s,c)
+if a>0 and kern.a_epoch(sim.s,a)!=kern.t_aep(sim.s,c){
+sim.stale_ran+=1
+}
+if sim.th[c].pend!=0 and kern.t_state(sim.s,c)==kern.TS_RUNNING{
+finish_hook(mut sim,c)
+}else if sim.th[c].left>0{
+let now=kern.now(sim.s)
+let to=if now+sim.th[c].left<limit{
+now+sim.th[c].left
+}else{
+limit
+}
+let d=kern.step(mut sim.s,to)
+sim.th[c].left-=d
+}else{
+exec_op(mut sim,c)
+}
+}
+}
+}
+// ---- the journal as text ----
+pub fn kind_name(k:Int)->Str{
+let names=["?","SWITCH","READY","BLOCK","WAKE","SIGNAL","CALL","DONATE","REPLY","CHARGE","THROTTLE","REFILL","TIMEOUT","EXC","KILL","REVOKE","AGENT_KILL","REAP","IRQ","DENY","PREEMPT","ROTATE","PP","IDLE"]
+if k>=0 and k<names.len(){
+names[k]
+}else{
+"?"
+}
+}
+pub fn header(s:kern.Sched,slice:Int,clean:Int)->Str{
+"SIQ-SCHED-JOURNAL 1\nH model=sched-1 slice={slice} clean={clean} levels=64 refills={kern.NREF}\n"
+}
+/// The journal of a run: header, one line per decision, the end line with the SHA-256 of what came before.
+pub fn journal_text(s:kern.Sched,slice:Int,clean:Int)->Str{
+var lines:List[Str]=[header(s,slice,clean)]
+let n=kern.journal_len(s)
+for i in 0..n{
+lines.push("E {kern.jget(s,i,0)} {kern.jget(s,i,1)} {kind_name(kern.jget(s,i,2))} {kern.jget(s,i,3)} {kern.jget(s,i,4)} {kern.jget(s,i,5)}\n")
+}
+let body=lines.join("")
+"{body}Z {n} {hash.sha256(body)}\n"
+}
+/// The first line where two journals differ, as text ("" when they are equal): the replay check.
+pub fn diff(a:Str,b:Str)->Str{
+if a==b{
+return""
+}
+let la=a.split("\n")
+let lb=b.split("\n")
+var i=0
+while i<la.len()and i<lb.len(){
+if la[i]!=lb[i]{
+return"line {i+1}: {la[i]} / {lb[i]}"
+}
+i+=1
+}
+"length: {la.len()} / {lb.len()}"
+}

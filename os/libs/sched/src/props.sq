@@ -1,0 +1,508 @@
+// Tests and properties of the scheduler and IPC state machine.
+use std.hash
+use pkg.kern
+use pkg.harness
+use pkg.check
+use pkg.scen
+const SLICE:Int=1000
+const CLEAN:Int=500
+fn world()->harness.Sim{
+harness.new_sim(SLICE,CLEAN,20000)
+}
+test"round robin: three threads of one priority share the CPU by slices"{
+var w=world()
+let a=scen.mk(mut w,10,0,1000000,1000000,[harness.Op.Compute(1000000)],false)
+let b=scen.mk(mut w,10,0,1000000,1000000,[harness.Op.Compute(1000000)],false)
+let c=scen.mk(mut w,10,0,1000000,1000000,[harness.Op.Compute(1000000)],false)
+harness.run(mut w,30000,100000)
+assert check.inv(w.s)==0
+assert check.ran(w.s,a)==10000
+assert check.ran(w.s,b)==10000
+assert check.ran(w.s,c)==10000
+}
+test"a higher priority thread that wakes preempts at once; an equal one does not"{
+var w=world()
+let lo=scen.mk(mut w,10,0,1000000,1000000,[harness.Op.Compute(1000000)],false)
+let hi=scen.mk(mut w,20,0,1000000,1000000,[harness.Op.Sleep(5000),harness.Op.Compute(2000)],false)
+harness.run(mut w,20000,100000)
+assert check.inv(w.s)==0
+assert check.ran(w.s,hi)==2000+2*harness.SYSCALL_COST
+let lat=check.latency(w.s,hi,1)
+assert lat.1==0
+assert lat.0<=check.latency_events_bound(0)
+assert check.ran(w.s,lo)+check.ran(w.s,hi)==20000
+}
+test"call and reply: the server runs on the donated context and gives it back"{
+var w=world()
+let ep=kern.ep_create(mut w.s)
+let ch=kern.cap_mint(mut w.s,kern.K_EP,ep,kern.RT_ALL,0)
+let srv=scen.mk_server(mut w,30,0,ep,[harness.Op.Serve(ch,0,300,0,0)])
+let cl=scen.mk(mut w,10,0,5000,100000,[harness.Op.Call(ch,7),harness.Op.Compute(100),harness.Op.Sleep(1000000)],false)
+kern.ep_allow_caller(mut w.s,ep,10)
+harness.run(mut w,20000,100000)
+assert check.inv(w.s)==0
+assert kern.t_state(w.s,srv)==kern.TS_BLK_RECV
+assert kern.t_ctx(w.s,srv)==0
+assert check.ran(w.s,srv)==300
+assert check.ran(w.s,cl)==100+harness.SYSCALL_COST*2
+assert kern.sc_available(w.s,kern.t_sc(w.s,cl))<=4600
+assert kern.sc_available(w.s,kern.t_sc(w.s,cl))>=4500
+}
+test"notification: signal never blocks, badges merge, a waiter gets the word"{
+var w=world()
+let n=kern.ntf_create(mut w.s)
+let h=kern.cap_mint(mut w.s,kern.K_NTF,n,kern.RT_ALL,0)
+let sg=scen.mk(mut w,10,0,100000,100000,[harness.Op.Signal(h,4),harness.Op.Signal(h,16),harness.Op.Sleep(50)],false)
+harness.run(mut w,40,100000)
+assert kern.ntf_state(w.s,n)==kern.NS_ACTIVE
+assert kern.ntf_word(w.s,n)==20
+let wt=scen.mk(mut w,5,0,100000,100000,[harness.Op.Wait(h,10),harness.Op.Sleep(1000000)],false)
+harness.run(mut w,5000,100000)
+assert check.inv(w.s)==0
+assert kern.ntf_state(w.s,n)==kern.NS_IDLE
+assert kern.t_badge(w.s,wt)==20
+assert check.ran(w.s,wt)==10+harness.SYSCALL_COST
+assert sg>0
+}
+test"a sporadic context: the budget lasts, then the thread waits for the refill"{
+var w=world()
+let t=scen.mk(mut w,10,0,300,1000,[harness.Op.Compute(1000000)],false)
+harness.run(mut w,5000,100000)
+assert check.inv(w.s)==0
+assert check.budget_violations(w.s)==0
+assert check.ran(w.s,t)==1500
+}
+test"display server: frames are never starved, the agent keeps to its budget, SAK is handled at once"{
+var r=scen.rng_seed(5)
+var d=scen.display_world(mut r,200000)
+harness.run(mut d.w,200000,2000000)
+assert d.w.viol==0
+assert kern.journal_dropped(d.w.s)==0
+assert check.inv(d.w.s)==0
+assert d.w.stale_ran==0
+assert d.w.missed==0
+assert d.w.th[d.srv].frames>=11
+assert check.budget_violations(d.w.s)==0
+let ag_budget=3000*(200000/scen.FRAME+1)
+assert check.ran(d.w.s,d.ag)<=ag_budget
+assert check.ran(d.w.s,d.ag)>0
+let sk=check.irq_latency(d.w.s,d.n_sak,d.sak)
+assert sk.1==0
+assert sk.0>0 and sk.0<=check.latency_events_bound(0)
+let sl=check.latency(d.w.s,d.srv,1)
+assert sl.1<=300
+}
+// ---- scenario functions: each returns the violations it saw (0 is a pass), so a mutant can be asked for a non-zero ----
+fn rr_violations(m:Int)->Int{
+var w=world()
+kern.set_mutant(mut w.s,m)
+let a=scen.mk(mut w,10,0,1000000,1000000,[harness.Op.Compute(1000000)],false)
+let b=scen.mk(mut w,10,0,1000000,1000000,[harness.Op.Compute(1000000)],false)
+let c=scen.mk(mut w,10,0,1000000,1000000,[harness.Op.Compute(1000000)],false)
+harness.run(mut w,30000,100000)
+check.unfair(w.s,[a,b,c],SLICE)+w.viol+check.inv(w.s)
+}
+fn donation_violations(m:Int)->Int{
+var w=world()
+kern.set_mutant(mut w.s,m)
+w.paranoid=true
+let ep=kern.ep_create(mut w.s)
+let ch=kern.cap_mint(mut w.s,kern.K_EP,ep,kern.RT_ALL,0)
+let srv=scen.mk_server(mut w,30,0,ep,[harness.Op.Serve(ch,0,300,0,0)])
+let cl=scen.mk(mut w,10,0,5000,100000,[harness.Op.Call(ch,7),harness.Op.Compute(100),harness.Op.Sleep(1000000)],false)
+kern.ep_allow_caller(mut w.s,ep,10)
+harness.run(mut w,20000,100000)
+var bad=w.viol+check.inv(w.s)
+if kern.t_ctx(w.s,srv)!=0{
+bad+=1
+}
+if kern.sc_available(w.s,kern.t_sc(w.s,cl))>4600 or kern.sc_available(w.s,kern.t_sc(w.s,cl))<4500{
+bad+=1
+}
+bad
+}
+fn budget_mut_violations(m:Int)->Int{
+var w=world()
+kern.set_mutant(mut w.s,m)
+let t=scen.mk(mut w,10,0,300,1000,[harness.Op.Compute(1000000)],false)
+harness.run(mut w,5000,100000)
+var bad=check.budget_violations(w.s)+kern.journal_dropped(w.s)
+if check.ran(w.s,t)>1500{
+bad+=1
+}
+bad
+}
+/// Three attempts to use a handle that must be dead: how many were accepted. `how`: 0 the handle was revoked and its slot given to a new one, 1 its object was killed, 2 its agent was killed.
+fn stale_accepted(m:Int,how:Int)->Int{
+var w=world()
+kern.set_mutant(mut w.s,m)
+let n=kern.ntf_create(mut w.s)
+let agent=if how==2{
+1
+}else{
+0
+}
+let h=kern.cap_mint(mut w.s,kern.K_NTF,n,kern.RT_ALL,agent)
+if how==0{
+kern.cap_revoke(mut w.s,h)
+kern.cap_mint(mut w.s,kern.K_NTF,n,kern.RT_ALL,agent)
+}else if how==1{
+harness.add_event(mut w,100,3,kern.K_NTF,n)
+}else{
+harness.add_event(mut w,100,2,1,0)
+}
+let t=scen.mk(mut w,10,agent,100000,100000,[harness.Op.Sleep(500),harness.Op.Signal(h,1),harness.Op.Signal(h,2),harness.Op.Signal(h,4),harness.Op.Sleep(1000000)],false)
+harness.run(mut w,3000,100000)
+if how==2{
+// the thread of the killed agent was created before the kill: it is dropped when seen, and nothing it holds works
+return 3-w.denied-(if kern.t_state(w.s,t)==kern.TS_FREE or kern.t_state(w.s,t)==kern.TS_DYING{
+3
+}else{
+0
+})
+}
+3-w.denied
+}
+@sim(once)
+test"mutant: queue order by thread number is caught by the fairness check"{
+assert rr_violations(kern.M_NONE)==0
+assert rr_violations(kern.M_QUEUE_ADDR)>0
+}
+@sim(once)
+test"mutant: a donation that is not returned is caught by the state check"{
+assert donation_violations(kern.M_NONE)==0
+assert donation_violations(kern.M_DONATION_KEPT)>0
+}
+@sim(once)
+test"mutant: a budget that is not decremented is caught by the window check"{
+assert budget_mut_violations(kern.M_NONE)==0
+assert budget_mut_violations(kern.M_NO_DECREMENT)>0
+}
+@sim(once)
+test"mutant: a stale handle that is accepted is caught"{
+assert stale_accepted(kern.M_NONE,0)==0
+assert stale_accepted(kern.M_STALE_HANDLE,0)>0
+}
+@sim(once)
+test"mutant: a kill epoch that is not checked is caught (object and agent)"{
+assert stale_accepted(kern.M_NONE,1)==0
+assert stale_accepted(kern.M_NO_EPOCH,1)>0
+assert stale_accepted(kern.M_NONE,2)==0
+assert stale_accepted(kern.M_NO_EPOCH,2)>0
+}
+// ---- properties over random worlds ----
+fn run_random(seed:Int)->harness.Sim{
+var r=scen.rng_seed(seed)
+var w=scen.random_world(mut r)
+harness.run(mut w,10000,20000)
+w
+}
+prop"random worlds: the state invariants hold, no budget is exceeded, no stale thread ever runs"(seed:Int){
+let w=run_random(seed)
+assert w.viol==0
+assert check.inv(w.s)==0
+assert check.budget_violations(w.s)==0
+assert w.stale_ran==0
+assert kern.journal_dropped(w.s)==0
+}
+prop"determinism: the same seed gives the same journal, byte for byte, and the same final state"(seed:Int){
+let a=run_random(seed)
+let b=run_random(seed)
+let ta=harness.journal_text(a.s,1000,500)
+let tb=harness.journal_text(b.s,1000,500)
+assert harness.diff(ta,tb)==""
+assert ta==tb
+assert kern.state_hash(a.s)==kern.state_hash(b.s)
+}
+@sim(once)
+test"determinism: different seeds give different schedules (the journal is not a constant)"{
+let a=harness.journal_text(run_random(1).s,1000,500)
+let b=harness.journal_text(run_random(2).s,1000,500)
+assert a!=b
+assert harness.diff(a,b)!=""
+}
+// under `siq test --sim` the world comes from the seed of the simulation (`sim.pick`), and `--verify` runs every seed twice in a second interpreter
+test"under --sim: a world chosen by the seed keeps every invariant (run it with --verify for two interpreters)"{
+var r1=scen.rng_sim()
+var w1=scen.random_world(mut r1)
+harness.run(mut w1,15000,40000)
+var r2=scen.rng_sim()
+var w2=scen.random_world(mut r2)
+harness.run(mut w2,15000,40000)
+assert w1.viol==0 and w2.viol==0
+assert w2.stale_ran==0
+assert kern.journal_dropped(w1.s)==0
+assert check.inv(w1.s)==0
+assert check.budget_violations(w1.s)==0
+assert w1.stale_ran==0
+assert harness.journal_text(w1.s,1000,500).len()>0
+}
+@sim(once)
+test"the same event log and the same scripts replay to the same journal (replay and diff)"{
+let a=run_random(77)
+let ta=harness.journal_text(a.s,1000,500)
+// the replay is a second run of the same inputs; a changed event is found at its line
+var r=scen.rng_seed(77)
+var b=scen.random_world(mut r)
+harness.add_event(mut b,20000,0,1,1)
+harness.run(mut b,40000,300000)
+let tb=harness.journal_text(b.s,1000,500)
+assert ta!=tb
+let d=harness.diff(ta,tb)
+assert d.starts_with("line ")
+}
+@sim(once)
+test"no starvation inside a band that receives budget: a low band is served what the high band leaves"{
+// a priority 50 thread has 30 percent of the CPU (300 of 1000); three threads of priority 10 always want it
+var w=world()
+w.paranoid=true
+let hi=scen.mk(mut w,50,0,300,1000,[harness.Op.Compute(1000000000)],false)
+let a=scen.mk(mut w,10,0,1000000,1000000,[harness.Op.Compute(1000000000)],false)
+let b=scen.mk(mut w,10,0,1000000,1000000,[harness.Op.Compute(1000000000)],false)
+let c=scen.mk(mut w,10,0,1000000,1000000,[harness.Op.Compute(1000000000)],false)
+harness.run(mut w,100000,1000000)
+assert kern.journal_dropped(w.s)==0
+assert w.viol==0
+assert check.budget_violations(w.s)==0
+assert check.ran(w.s,hi)<=300*100
+assert check.ran(w.s,a)+check.ran(w.s,b)+check.ran(w.s,c)>=100000-300*100-SLICE
+assert check.unfair(w.s,[a,b,c],SLICE)==0
+assert check.ran(w.s,a)>=(100000-300*100)/3-SLICE
+}
+@sim(once)
+test"bounded latency: the top thread runs in the same instant, within the modelled number of kernel records, even behind dead entries"{
+var w=world()
+w.paranoid=true
+var tids:List[Int]=[]
+for _i in 0..24{
+tids.push(scen.mk(mut w,20,2,1000000,1000000,[harness.Op.Compute(1000000000)],false))
+}
+let h=scen.mk(mut w,20,0,1000000,1000000,[harness.Op.Sleep(5000),harness.Op.Compute(100),harness.Op.Sleep(1000000)],false)
+let top=scen.mk(mut w,63,0,1000000,1000000,[harness.Op.Sleep(9000),harness.Op.Compute(50),harness.Op.Sleep(1000000)],false)
+harness.add_event(mut w,2000,2,2,0)
+harness.run(mut w,12000,1000000)
+assert kern.journal_dropped(w.s)==0
+assert w.viol==0
+assert w.stale_ran==0
+// the 24 threads of the killed agent were ahead of h in its level: 16 are cleaned per preemption point
+assert kern.preempt_points(w.s)>=1
+let lh=check.latency(w.s,h,4000)
+assert lh.0<=check.latency_events_bound(24)
+assert lh.1==0
+// a thread nobody outranks does not wait for the cleaning at all
+let lt=check.latency(w.s,top,8000)
+assert lt.0<=check.latency_events_bound(0)
+assert lt.1==0
+assert check.ran(w.s,h)==100+2*harness.SYSCALL_COST
+assert check.ran(w.s,top)==50+2*harness.SYSCALL_COST
+assert tids.len()==24
+}
+// ---- revocation, ceilings, exceptions, timers, clock, journal ----
+@sim(once)
+test"revocation: an agent kill makes every handle of the agent stale at once, and its threads are dropped when seen or swept"{
+var w=world()
+w.paranoid=true
+let ep=kern.ep_create(mut w.s)
+let h0=kern.cap_mint(mut w.s,kern.K_EP,ep,kern.RT_ALL,0)
+let h1=kern.cap_mint(mut w.s,kern.K_EP,ep,kern.RT_ALL,1)
+let n=kern.ntf_create(mut w.s)
+let n1=kern.cap_mint(mut w.s,kern.K_NTF,n,kern.RT_ALL,1)
+scen.mk_server(mut w,40,0,ep,[harness.Op.Serve(h0,0,100,0,0)])
+kern.ep_allow_caller(mut w.s,ep,20)
+var ours:List[Int]=[]
+for _i in 0..4{
+ours.push(scen.mk(mut w,20,1,1000,2000,[harness.Op.Call(h1,1),harness.Op.Compute(100),harness.Op.Sleep(300)],true))
+}
+// a thread of the agent that waits for ever, never seen by the scheduler again
+ours.push(scen.mk(mut w,20,1,1000,2000,[harness.Op.Wait(n1,10)],false))
+harness.add_event(mut w,5000,2,1,0)
+harness.run(mut w,9000,100000)
+assert w.viol==0
+assert w.stale_ran==0
+assert check.inv(w.s)==0
+assert kern.a_epoch(w.s,1)==1
+for t in ours{
+assert kern.t_state(w.s,t)==kern.TS_FREE
+}
+assert kern.reap_pending(w.s)==0
+}
+@sim(once)
+test"revocation: a handle of a killed object says ERR_DEAD and names the new epoch; a revoked handle says ERR_REVOKED"{
+var w=world()
+let n=kern.ntf_create(mut w.s)
+let h=kern.cap_mint(mut w.s,kern.K_NTF,n,kern.RT_ALL,0)
+let h2=kern.cap_mint(mut w.s,kern.K_NTF,n,kern.RT_ALL,0)
+let t=scen.mk(mut w,10,0,100000,100000,[harness.Op.Sleep(1000000)],false)
+harness.run(mut w,10,100)
+assert kern.cur(w.s)==0
+// make the caller current: the thread is asleep, so give the check its own identity through a running thread
+let r=scen.mk(mut w,12,0,100000,100000,[harness.Op.Compute(100000)],false)
+harness.run(mut w,20,100)
+assert kern.cur(w.s)==r
+assert kern.resolve(mut w.s,h,kern.K_NTF,kern.RT_SIGNAL)==n
+kern.obj_kill(mut w.s,kern.K_NTF,n)
+assert kern.resolve(mut w.s,h,kern.K_NTF,kern.RT_SIGNAL)==kern.ERR_DEAD
+assert kern.last_gen(w.s)==1
+assert kern.sys_signal(mut w.s,h,1)==kern.ERR_DEAD
+assert kern.cap_revoke(mut w.s,h2)==kern.OK
+assert kern.resolve(mut w.s,h2,kern.K_NTF,kern.RT_SIGNAL)==kern.ERR_REVOKED
+assert kern.cap_revoke(mut w.s,h2)==kern.ERR_REVOKED
+assert kern.resolve(mut w.s,h2,kern.K_EP,kern.RT_SEND)==kern.ERR_REVOKED
+assert t>0
+}
+@sim(once)
+test"killing an endpoint wakes its waiters with ERR_DEAD, one per cleaning step, never in one long scan"{
+var w=world()
+let ep=kern.ep_create(mut w.s)
+let h=kern.cap_mint(mut w.s,kern.K_EP,ep,kern.RT_ALL,0)
+var cl:List[Int]=[]
+for _i in 0..8{
+cl.push(scen.mk(mut w,10,0,100000,100000,[harness.Op.Call(h,1),harness.Op.Sleep(1000000)],false))
+}
+harness.run(mut w,500,10000)
+for t in cl{
+assert kern.t_state(w.s,t)==kern.TS_BLK_SEND
+}
+kern.obj_kill(mut w.s,kern.K_EP,ep)
+// the kill itself touched nothing: all eight still wait
+for t in cl{
+assert kern.t_state(w.s,t)==kern.TS_BLK_SEND
+}
+assert kern.reap_step(mut w.s,3)>=1
+harness.run(mut w,2000,10000)
+for t in cl{
+assert kern.t_ret(w.s,t)==kern.ERR_DEAD
+}
+assert check.inv(w.s)==0
+}
+fn rtt(ceil:Int)->Int{
+var w=world()
+let ep=kern.ep_create(mut w.s)
+let h=kern.cap_mint(mut w.s,kern.K_EP,ep,kern.RT_ALL,0)
+scen.mk_server(mut w,10,0,ep,[harness.Op.Serve(h,0,2000,0,0)])
+if ceil>0{
+kern.ep_allow_caller(mut w.s,ep,ceil)
+}
+let hi=scen.mk(mut w,50,0,100000,1000000,[harness.Op.Sleep(1000),harness.Op.Call(h,1),harness.Op.Compute(10),harness.Op.Sleep(1000000)],false)
+scen.mk(mut w,30,0,1000000,1000000,[harness.Op.Compute(1000000000)],false)
+harness.run(mut w,30000,100000)
+// the round trip: from the call to the thread running again
+var t0=-1
+var rt=-1
+let n=kern.journal_len(w.s)
+for i in 0..n{
+if kern.jget(w.s,i,2)==kern.J_CALL and kern.jget(w.s,i,3)==hi{
+t0=kern.jget(w.s,i,1)
+}
+if kern.jget(w.s,i,2)==kern.J_SWITCH and kern.jget(w.s,i,3)==hi and t0>=0 and kern.jget(w.s,i,1)>t0{
+rt=kern.jget(w.s,i,1)-t0
+t0=-1
+}
+}
+rt
+}
+@sim(once)
+test"immediate priority ceiling: a server that serves a high caller is not held up by a middle thread; without it it is (inversion)"{
+let rt50=rtt(50)
+assert rt50>=2000 and rt50<=2000+4*harness.SYSCALL_COST+10
+assert rtt(0)==-1
+}
+@sim(once)
+test"budget exhausted while serving: a timeout exception, the client gets ERR_TIMEDOUT and the server is not left without budget"{
+var w=world()
+w.paranoid=true
+let ep=kern.ep_create(mut w.s)
+let h=kern.cap_mint(mut w.s,kern.K_EP,ep,kern.RT_ALL,0)
+let srv=scen.mk_server(mut w,20,0,ep,[harness.Op.Serve(h,0,500,0,0)])
+kern.ep_allow_caller(mut w.s,ep,10)
+let poor=scen.mk(mut w,10,0,200,100000,[harness.Op.Call(h,1),harness.Op.Sleep(1000000)],false)
+let rich=scen.mk(mut w,9,0,5000,100000,[harness.Op.Sleep(3000),harness.Op.Call(h,2),harness.Op.Sleep(1000000)],false)
+harness.run(mut w,6000,100000)
+assert kern.journal_dropped(w.s)==0
+assert w.viol==0
+assert check.inv(w.s)==0
+assert check.budget_violations(w.s)==0
+assert kern.t_ret(w.s,poor)==kern.ERR_TIMEDOUT
+assert kern.t_ret(w.s,rich)==kern.W_MSG
+assert kern.t_state(w.s,srv)==kern.TS_BLK_RECV
+assert kern.t_ctx(w.s,srv)==0
+assert kern.t_exc(w.s,srv)==0
+// the exception happened, and the client was never charged more than it had
+var excs=0
+for i in 0..kern.journal_len(w.s){
+if kern.jget(w.s,i,2)==kern.J_EXC and kern.jget(w.s,i,3)==srv and kern.jget(w.s,i,4)==kern.ERR_TIMEOUT_EXC{
+excs+=1
+}
+}
+assert excs==1
+}
+@sim(once)
+test"a client revoked while served: the server gets ERR_CLIENT_REVOKED and a cleanup budget, replies into nothing and waits again; one that overstays the cleanup is killed"{
+var w=world()
+w.paranoid=true
+let ep=kern.ep_create(mut w.s)
+let h=kern.cap_mint(mut w.s,kern.K_EP,ep,kern.RT_ALL,0)
+let srv=scen.mk_server(mut w,20,0,ep,[harness.Op.Serve(h,0,300,0,0)])
+kern.ep_allow_caller(mut w.s,ep,10)
+let c=scen.mk(mut w,10,0,5000,100000,[harness.Op.Call(h,1),harness.Op.Sleep(1000000)],false)
+harness.add_event(mut w,100,1,c,0)
+harness.run(mut w,3000,100000)
+assert w.viol==0
+assert check.inv(w.s)==0
+assert kern.t_state(w.s,srv)==kern.TS_BLK_RECV
+assert kern.t_ctx(w.s,srv)==0
+assert kern.t_state(w.s,c)==kern.TS_FREE
+// a server that never comes back to ReplyRecv is cut off after the cleanup budget
+var v=world()
+let ep2=kern.ep_create(mut v.s)
+let h2=kern.cap_mint(mut v.s,kern.K_EP,ep2,kern.RT_ALL,0)
+let srv2=scen.mk_server(mut v,20,0,ep2,[harness.Op.Serve(h2,0,1000000,0,0)])
+let c2=scen.mk(mut v,10,0,500,100000,[harness.Op.Call(h2,1),harness.Op.Sleep(1000000)],false)
+harness.run(mut v,5000,100000)
+assert kern.t_state(v.s,srv2)==kern.TS_FREE
+assert check.inv(v.s)==0
+assert kern.t_ret(v.s,c2)==kern.ERR_DEAD
+}
+@sim(once)
+test"timed events fire in (vt, event_seq, id) order: equal deadlines wake in the order the sleeps were made"{
+var w=world()
+let a=scen.mk(mut w,10,0,100000,100000,[harness.Op.Sleep(1000),harness.Op.Compute(10),harness.Op.Sleep(1000000)],false)
+let b=scen.mk(mut w,10,0,100000,100000,[harness.Op.Sleep(1000),harness.Op.Compute(10),harness.Op.Sleep(1000000)],false)
+let c=scen.mk(mut w,10,0,100000,100000,[harness.Op.Sleep(1000),harness.Op.Compute(10),harness.Op.Sleep(1000000)],false)
+harness.run(mut w,3000,10000)
+var order:List[Int]=[]
+for i in 0..kern.journal_len(w.s){
+if kern.jget(w.s,i,2)==kern.J_WAKE and kern.jget(w.s,i,1)>0{
+order.push(kern.jget(w.s,i,3))
+}
+}
+assert order==[a,b,c]
+// the ready order that results is the same, and every bucket is sorted by enqueue_seq
+assert check.inv(w.s)==0
+}
+@sim(once)
+test"a ClockSource drives the kernel: syncing to a virtual clock is advancing to its time"{
+var a=world()
+var b=world()
+scen.mk(mut a,10,0,100000,100000,[harness.Op.Sleep(300),harness.Op.Compute(100000)],false)
+scen.mk(mut b,10,0,100000,100000,[harness.Op.Sleep(300),harness.Op.Compute(100000)],false)
+harness.run(mut a,4000,10000)
+harness.run(mut b,1,10000)
+kern.sync_clock(mut b.s,kern.VirtualClock{vt:4000})
+assert kern.now(a.s)==kern.now(b.s)
+assert kern.jget(a.s,0,2)==kern.jget(b.s,0,2)
+}
+@sim(once)
+test"the journal text: header, entries, and an end line with the entry count and the SHA-256 of what precedes it"{
+let w=run_random(3)
+let t=harness.journal_text(w.s,1000,500)
+let lines=t.split("\n")
+assert lines[0]=="SIQ-SCHED-JOURNAL 1"
+assert lines[1].starts_with("H model=sched-1 ")
+assert lines[2].starts_with("E ")
+let last=lines[lines.len()-2]
+assert last.starts_with("Z {kern.journal_len(w.s)} ")
+let body=lines[0..lines.len()-2].join("\n")+"\n"
+assert last=="Z {kern.journal_len(w.s)} "+hash.sha256(body)
+assert t.ends_with("\n")
+}

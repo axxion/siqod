@@ -1,0 +1,1503 @@
+// The scheduler and IPC state machine of SiqodOS as a pure host library (R52 stage 4). Everything here is the KERNEL PATH: `!noalloc !nopanic`,
+// one flat `Buf[Int]` of state (structure of arrays, no pointers, so a state is a value that can be hashed, copied and replayed), no clock of its
+// own (virtual time moves only when the caller says so: `step`, `advance_to`), no randomness, no address order.
+//
+// DETERMINISM CONTRACT. Every queue has a strict total order: ready (priority DESC, enqueue_seq ASC, tid ASC), endpoint senders (the same),
+// timed events (fire_vt ASC, event_seq ASC, id ASC). `event_seq` is one monotonic counter. Slot 0 of every table is the null object (0 = none),
+// so a zeroed buffer is an empty system. One core is modelled; the kernel stage partitions per core (no stealing) and drains IPIs in a fixed order.
+// Decisions: one receiver per endpoint and one waiter per notification (a server pool is a later extension), the cap table is one CSpace per agent
+// (`os/libs/cap` has the per-process CSpace), a time slice is refilled when a thread wakes, a preempted thread goes to the HEAD of its level and keeps its
+// enqueue_seq (so the list stays sorted by it), a slice that ends goes to the tail with a new one.
+pub const MAX_T:Int=32
+pub const MAX_S:Int=32
+pub const MAX_E:Int=8
+pub const MAX_N:Int=12
+pub const MAX_C:Int=64
+pub const MAX_A:Int=8
+pub const NREF:Int=4
+pub const NPRIO:Int=64
+pub const CLEAN_STEPS:Int=16
+pub const OK:Int=0
+pub const BLOCKED:Int=1
+pub const ERR_INVAL:Int=-1
+pub const ERR_REVOKED:Int=-2
+pub const ERR_DEAD:Int=-3
+pub const ERR_RIGHTS:Int=-4
+pub const ERR_BUSY:Int=-5
+pub const ERR_TIMEDOUT:Int=-6
+pub const ERR_TIMEOUT_EXC:Int=-7
+pub const ERR_CLIENT_REVOKED:Int=-8
+pub const ERR_NOMEM:Int=-9
+pub const W_MSG:Int=0
+pub const W_NTF:Int=2
+pub const TS_FREE:Int=0
+pub const TS_READY:Int=1
+pub const TS_RUNNING:Int=2
+pub const TS_BLK_SEND:Int=3
+pub const TS_BLK_REPLY:Int=4
+pub const TS_BLK_RECV:Int=5
+pub const TS_BLK_NTF:Int=6
+pub const TS_SLEEP:Int=7
+pub const TS_THROTTLED:Int=8
+pub const TS_DYING:Int=9
+pub const TS_INACTIVE:Int=10
+pub const NS_IDLE:Int=0
+pub const NS_WAITING:Int=1
+pub const NS_ACTIVE:Int=2
+pub const K_THREAD:Int=1
+pub const K_EP:Int=2
+pub const K_NTF:Int=3
+pub const K_SC:Int=4
+pub const RT_SEND:Int=1
+pub const RT_RECV:Int=2
+pub const RT_SIGNAL:Int=4
+pub const RT_WAIT:Int=8
+pub const RT_ALL:Int=15
+pub const GRACE_CTX:Int=-1
+pub const M_NONE:Int=0
+pub const M_QUEUE_ADDR:Int=1
+pub const M_DONATION_KEPT:Int=2
+pub const M_STALE_HANDLE:Int=3
+pub const M_NO_DECREMENT:Int=4
+pub const M_NO_EPOCH:Int=5
+pub const J_SWITCH:Int=1
+pub const J_READY:Int=2
+pub const J_BLOCK:Int=3
+pub const J_WAKE:Int=4
+pub const J_SIGNAL:Int=5
+pub const J_CALL:Int=6
+pub const J_DONATE:Int=7
+pub const J_REPLY:Int=8
+pub const J_CHARGE:Int=9
+pub const J_THROTTLE:Int=10
+pub const J_REFILL:Int=11
+pub const J_TIMEOUT:Int=12
+pub const J_EXC:Int=13
+pub const J_KILL:Int=14
+pub const J_REVOKE:Int=15
+pub const J_AGENT_KILL:Int=16
+pub const J_REAP:Int=17
+pub const J_IRQ:Int=18
+pub const J_DENY:Int=19
+pub const J_PREEMPT:Int=20
+pub const J_ROTATE:Int=21
+pub const J_PP:Int=22
+pub const J_IDLE:Int=23
+pub const JW:Int=6
+// ---- the layout of the state: a thread field is `T_X + tid`, and so on ----
+const T_STATE:Int=MAX_T*0
+const T_PRIO:Int=MAX_T*1
+const T_BPRIO:Int=MAX_T*2
+const T_SC:Int=MAX_T*3
+const T_CTX:Int=MAX_T*4
+const T_NEXT:Int=MAX_T*5
+const T_PREV:Int=MAX_T*6
+const T_QID:Int=MAX_T*7
+const T_QPRI:Int=MAX_T*8
+const T_ENQ:Int=MAX_T*9
+const T_SLICE:Int=MAX_T*10
+const T_EPOCH:Int=MAX_T*11
+const T_BNTF:Int=MAX_T*12
+const T_BOBJ:Int=MAX_T*13
+const T_MSG:Int=MAX_T*14
+const T_BADGE:Int=MAX_T*15
+const T_RET:Int=MAX_T*16
+const T_REPLYTO:Int=MAX_T*17
+const T_REPLYSRV:Int=MAX_T*18
+const T_DL:Int=MAX_T*19
+const T_AGENT:Int=MAX_T*20
+const T_AEP:Int=MAX_T*21
+const T_GRACE:Int=MAX_T*22
+const T_EXC:Int=MAX_T*23
+const T_RERR:Int=MAX_T*24
+const T_RUN:Int=MAX_T*25
+const T_RDY:Int=MAX_T*26
+const NTF:Int=27
+const NQ:Int=MAX_E+1
+const Q_BM:Int=MAX_T*NTF
+const Q_HD:Int=Q_BM+NQ
+const Q_TL:Int=Q_HD+NQ*64
+const NTM:Int=MAX_T+MAX_S
+const TM_VT:Int=Q_TL+NQ*64
+const TM_SEQ:Int=TM_VT+NTM
+const TM_POS:Int=TM_SEQ+NTM
+const HP:Int=TM_POS+NTM
+const S_STATE:Int=HP+NTM
+const S_EPOCH:Int=S_STATE+MAX_S
+const S_BUDGET:Int=S_EPOCH+MAX_S
+const S_PERIOD:Int=S_BUDGET+MAX_S
+const S_RN:Int=S_PERIOD+MAX_S
+const S_HOLDER:Int=S_RN+MAX_S
+const S_OWNER:Int=S_HOLDER+MAX_S
+const S_AGENT:Int=S_OWNER+MAX_S
+const S_AMT:Int=S_AGENT+MAX_S
+const S_REL:Int=S_AMT+MAX_S*NREF
+const EP_STATE:Int=S_REL+MAX_S*NREF
+const EP_EPOCH:Int=EP_STATE+MAX_E
+const EP_RECV:Int=EP_EPOCH+MAX_E
+const EP_CEIL:Int=EP_RECV+MAX_E
+const N_STATE:Int=EP_CEIL+MAX_E
+const N_EPOCH:Int=N_STATE+MAX_N
+const N_WORD:Int=N_EPOCH+MAX_N
+const N_NS:Int=N_WORD+MAX_N
+const N_WAITER:Int=N_NS+MAX_N
+const N_BOUND:Int=N_WAITER+MAX_N
+const C_LIVE:Int=N_BOUND+MAX_N
+const C_KIND:Int=C_LIVE+MAX_C
+const C_OBJ:Int=C_KIND+MAX_C
+const C_OEP:Int=C_OBJ+MAX_C
+const C_AGENT:Int=C_OEP+MAX_C
+const C_AEP:Int=C_AGENT+MAX_C
+const C_GEN:Int=C_AEP+MAX_C
+const C_RIGHTS:Int=C_GEN+MAX_C
+const A_EPOCH:Int=C_RIGHTS+MAX_C
+const RP:Int=A_EPOCH+MAX_A
+const G_NOW:Int=RP+64+0
+const G_SEQ:Int=RP+64+1
+const G_CUR:Int=RP+64+2
+const G_HPN:Int=RP+64+3
+const G_MUT:Int=RP+64+4
+const G_TS:Int=RP+64+5
+const G_CLEAN:Int=RP+64+6
+const G_LASTGEN:Int=RP+64+7
+const G_NEEDRES:Int=RP+64+8
+const G_JN:Int=RP+64+9
+const G_JDROP:Int=RP+64+10
+const G_SWEEP:Int=RP+64+11
+const G_RPH:Int=RP+64+12
+const G_RPT:Int=RP+64+13
+const G_PP:Int=RP+64+14
+const G_SWITCHES:Int=RP+64+15
+const STATE_WORDS:Int=RP+64+16
+/// The whole state of one core: `m` is the system, `jn` the event ring (`JW` integers per record: seq, vt, kind, a, b, c).
+pub struct Sched{
+pub m:Buf[Int]
+pub jn:Buf[Int]
+pub jcap:Int
+}
+/// A clock the kernel reads; the library never reads one itself. The simulator's `VirtualClock` moves only when told to.
+pub trait ClockSource{
+fn now(self)->Int!noalloc!nopanic
+}
+pub struct VirtualClock{
+pub vt:Int
+}
+impl ClockSource for VirtualClock{
+fn now(self)->Int!noalloc!nopanic{
+self.vt
+}
+}
+/// `slice` is the round-robin quantum, `clean` the cleanup budget of a server whose client lost its budget or died, `jcap` the records of the journal ring.
+pub fn new_sched(slice:Int,clean:Int,jcap:Int)->Sched{
+var s=Sched{m:Buf.new(STATE_WORDS),jn:Buf.new(jcap*JW),jcap:jcap}
+s.m.put(G_TS,slice)
+s.m.put(G_CLEAN,clean)
+s
+}
+fn ix(a:Int,b:Int)->Int!noalloc!nopanic{
+a.wrap_add(b)
+}
+pub fn rd(s:Sched,i:Int)->Int!noalloc!nopanic{
+s.m.at(i,0)
+}
+fn wr(s:mut Sched,i:Int,v:Int)!noalloc!nopanic{
+s.m.put(i,v)
+}
+fn tr(s:Sched,f:Int,t:Int)->Int!noalloc!nopanic{
+s.m.at(ix(f,t),0)
+}
+fn tw(s:mut Sched,f:Int,t:Int,v:Int)!noalloc!nopanic{
+s.m.put(ix(f,t),v)
+}
+fn bump(s:mut Sched,i:Int)->Int!noalloc!nopanic{
+let v=ix(rd(s,i),1)
+wr(mut s,i,v)
+v
+}
+fn next_seq(s:mut Sched)->Int!noalloc!nopanic{
+bump(mut s,G_SEQ)
+}
+pub fn now(s:Sched)->Int!noalloc!nopanic{
+rd(s,G_NOW)
+}
+pub fn cur(s:Sched)->Int!noalloc!nopanic{
+rd(s,G_CUR)
+}
+pub fn set_mutant(s:mut Sched,m:Int){
+s.m.put(G_MUT,m)
+}
+fn mutant(s:Sched,m:Int)->Bool!noalloc!nopanic{
+rd(s,G_MUT)==m
+}
+fn imin(a:Int,b:Int)->Int!noalloc!nopanic{
+if a<b{
+a
+}else{
+b
+}
+}
+fn imax(a:Int,b:Int)->Int!noalloc!nopanic{
+if a>b{
+a
+}else{
+b
+}
+}
+/// The smaller of two durations where -1 means none.
+fn dmin(a:Int,b:Int)->Int!noalloc!nopanic{
+if a<0{
+b
+}else if b<0{
+a
+}else{
+imin(a,b)
+}
+}
+/// One record of the event journal; a full ring counts what it drops.
+fn jlog(s:mut Sched,kind:Int,a:Int,b:Int,c:Int)!noalloc!nopanic{
+let seq=next_seq(mut s)
+let n=rd(s,G_JN)
+if n>=s.jcap{
+wr(mut s,G_JDROP,ix(rd(s,G_JDROP),1))
+return
+}
+let o=n.wrap_mul(JW)
+s.jn.put(o,seq)
+s.jn.put(ix(o,1),rd(s,G_NOW))
+s.jn.put(ix(o,2),kind)
+s.jn.put(ix(o,3),a)
+s.jn.put(ix(o,4),b)
+s.jn.put(ix(o,5),c)
+wr(mut s,G_JN,ix(n,1))
+}
+// ---- priority bucket queues: a 64-bit bitmap and 64 doubly linked lists (instance q: 0 ready, 1.. endpoint senders) ----
+fn q_top(s:Sched,q:Int)->Int!noalloc!nopanic{
+let w=s.m.at(ix(Q_BM,q),0)
+if w==0{
+return-1
+}
+63.wrap_sub(w.leading_zeros())
+}
+fn q_slot(q:Int,p:Int)->Int!noalloc!nopanic{
+q.wrap_mul(64).wrap_add(p&63)
+}
+fn q_head(s:Sched,q:Int,p:Int)->Int!noalloc!nopanic{
+s.m.at(ix(Q_HD,q_slot(q,p)),0)
+}
+fn q_push(s:mut Sched,q:Int,p:Int,t:Int,front:Bool)!noalloc!nopanic{
+let hi=ix(Q_HD,q_slot(q,p))
+let ti=ix(Q_TL,q_slot(q,p))
+let h=s.m.at(hi,0)
+tw(mut s,T_QID,t,q)
+tw(mut s,T_QPRI,t,p)
+if h==0{
+s.m.put(hi,t)
+s.m.put(ti,t)
+tw(mut s,T_NEXT,t,0)
+tw(mut s,T_PREV,t,0)
+}else if front{
+tw(mut s,T_NEXT,t,h)
+tw(mut s,T_PREV,t,0)
+tw(mut s,T_PREV,h,t)
+s.m.put(hi,t)
+}else{
+let tl=s.m.at(ti,0)
+tw(mut s,T_PREV,t,tl)
+tw(mut s,T_NEXT,t,0)
+tw(mut s,T_NEXT,tl,t)
+s.m.put(ti,t)
+}
+let bi=ix(Q_BM,q)
+s.m.put(bi,s.m.at(bi,0)|1.rotate_left(p&63))
+}
+fn q_unlink(s:mut Sched,t:Int)!noalloc!nopanic{
+let q=tr(s,T_QID,t)
+if q==0 and tr(s,T_QPRI,t)==0 and tr(s,T_NEXT,t)==0 and tr(s,T_PREV,t)==0{
+return
+}
+let p=tr(s,T_QPRI,t)
+let pr=tr(s,T_PREV,t)
+let nx=tr(s,T_NEXT,t)
+let hi=ix(Q_HD,q_slot(q,p))
+let ti=ix(Q_TL,q_slot(q,p))
+if pr==0{
+s.m.put(hi,nx)
+}else{
+tw(mut s,T_NEXT,pr,nx)
+}
+if nx==0{
+s.m.put(ti,pr)
+}else{
+tw(mut s,T_PREV,nx,pr)
+}
+if s.m.at(hi,0)==0{
+let bi=ix(Q_BM,q)
+s.m.put(bi,s.m.at(bi,0)&~(1.rotate_left(p&63)))
+}
+tw(mut s,T_QID,t,0)
+tw(mut s,T_QPRI,t,0)
+tw(mut s,T_NEXT,t,0)
+tw(mut s,T_PREV,t,0)
+}
+/// The thread a bucket gives next: its head, except in the mutant that orders by thread number.
+fn q_first(s:Sched,q:Int,p:Int)->Int!noalloc!nopanic{
+var t=q_head(s,q,p)
+if mutant(s,M_QUEUE_ADDR){
+var u=tr(s,T_NEXT,t)
+while u!=0{
+if u<t{
+t=u
+}
+u=tr(s,T_NEXT,u)
+}
+}
+t
+}
+// ---- the timer queue: a binary heap of (vt, seq, id), id = tid for a thread's deadline and MAX_T + sc for a refill ----
+fn tm_less(s:Sched,a:Int,b:Int)->Bool!noalloc!nopanic{
+let va=tr(s,TM_VT,a)
+let vb=tr(s,TM_VT,b)
+if va!=vb{
+return va<vb
+}
+let sa=tr(s,TM_SEQ,a)
+let sb=tr(s,TM_SEQ,b)
+if sa!=sb{
+return sa<sb
+}
+a<b
+}
+fn hp_get(s:Sched,i:Int)->Int!noalloc!nopanic{
+s.m.at(ix(HP,i),0)
+}
+fn hp_put(s:mut Sched,i:Int,id:Int)!noalloc!nopanic{
+s.m.put(ix(HP,i),id)
+tw(mut s,TM_POS,id,ix(i,1))
+}
+fn tm_up(s:mut Sched,i0:Int)!noalloc!nopanic{
+var i=i0
+while i>0{
+let par=i.wrap_sub(1)>>1
+let a=hp_get(s,i)
+let b=hp_get(s,par)
+if tm_less(s,a,b){
+hp_put(mut s,i,b)
+hp_put(mut s,par,a)
+i=par
+}else{
+return
+}
+}
+}
+fn tm_down(s:mut Sched,i0:Int)!noalloc!nopanic{
+var i=i0
+let n=rd(s,G_HPN)
+loop{
+let l=ix(i.wrap_mul(2),1)
+if l>=n{
+return
+}
+var m=l
+let r=ix(l,1)
+if r<n and tm_less(s,hp_get(s,r),hp_get(s,l)){
+m=r
+}
+let a=hp_get(s,i)
+let b=hp_get(s,m)
+if tm_less(s,b,a){
+hp_put(mut s,i,b)
+hp_put(mut s,m,a)
+i=m
+}else{
+return
+}
+}
+}
+fn tm_cancel(s:mut Sched,id:Int)!noalloc!nopanic{
+let pos=tr(s,TM_POS,id)
+if pos==0{
+return
+}
+let i=pos.wrap_sub(1)
+let n=rd(s,G_HPN).wrap_sub(1)
+wr(mut s,G_HPN,n)
+tw(mut s,TM_POS,id,0)
+if i<n{
+let last=hp_get(s,n)
+hp_put(mut s,i,last)
+tm_up(mut s,i)
+tm_down(mut s,tr(s,TM_POS,last).wrap_sub(1))
+}
+}
+fn tm_set(s:mut Sched,id:Int,vt:Int)!noalloc!nopanic{
+tm_cancel(mut s,id)
+tw(mut s,TM_VT,id,vt)
+let q=next_seq(mut s)
+tw(mut s,TM_SEQ,id,q)
+let n=rd(s,G_HPN)
+wr(mut s,G_HPN,ix(n,1))
+hp_put(mut s,n,id)
+tm_up(mut s,n)
+}
+// ---- sporadic scheduling contexts: refills (amount, release) sorted by release, at most NREF of them ----
+fn rf(s:Sched,sc:Int,i:Int)->Int!noalloc!nopanic{
+ix(sc.wrap_mul(NREF),i)
+}
+fn sc_avail(s:Sched,sc:Int,at:Int)->Int!noalloc!nopanic{
+var sum=0
+let n=tr(s,S_RN,sc)
+var i=0
+while i<n{
+let k=rf(s,sc,i)
+if s.m.at(ix(S_REL,k),0)>at{
+return sum
+}
+sum=ix(sum,s.m.at(ix(S_AMT,k),0))
+i=i.wrap_add(1)
+}
+sum
+}
+fn sc_next_rel(s:Sched,sc:Int)->Int!noalloc!nopanic{
+s.m.at(ix(S_REL,rf(s,sc,0)),0)
+}
+/// Charge `used` consumed from `start` on: take it from the released refills, and add one refill that returns it one period after `start`
+/// (a full list merges the two neighbours that lose the least by it, the amount of the earlier times the gap: a merge only ever delays an amount, so a window of one period never sees more than the budget).
+fn sc_charge(s:mut Sched,sc:Int,start:Int,used:Int)!noalloc!nopanic{
+if mutant(s,M_NO_DECREMENT){
+return
+}
+var left=used
+var n=tr(s,S_RN,sc)
+var i=0
+while left>0 and i<n{
+let k=rf(s,sc,i)
+if s.m.at(ix(S_REL,k),0)>start{
+i=n
+}else{
+let a=s.m.at(ix(S_AMT,k),0)
+let take=imin(left,a)
+s.m.put(ix(S_AMT,k),a.wrap_sub(take))
+left=left.wrap_sub(take)
+i=i.wrap_add(1)
+}
+}
+var j=0
+while j<n and s.m.at(ix(S_AMT,rf(s,sc,j)),0)==0{
+j=j.wrap_add(1)
+}
+var w=0
+while j<n{
+let from=rf(s,sc,j)
+let to=rf(s,sc,w)
+s.m.put(ix(S_AMT,to),s.m.at(ix(S_AMT,from),0))
+s.m.put(ix(S_REL,to),s.m.at(ix(S_REL,from),0))
+j=j.wrap_add(1)
+w=w.wrap_add(1)
+}
+n=w
+let got=used.wrap_sub(left)
+if got>0{
+let rel=ix(start,tr(s,S_PERIOD,sc))
+if n>=NREF{
+var best=n.wrap_sub(1)
+var bd=s.m.at(ix(S_AMT,rf(s,sc,best)),0).wrap_mul(rel.wrap_sub(s.m.at(ix(S_REL,rf(s,sc,best)),0)))
+var q=0
+while q<n.wrap_sub(1){
+let a=rf(s,sc,q)
+let b=rf(s,sc,q.wrap_add(1))
+let dq=s.m.at(ix(S_AMT,a),0).wrap_mul(s.m.at(ix(S_REL,b),0).wrap_sub(s.m.at(ix(S_REL,a),0)))
+if dq<bd{
+bd=dq
+best=q
+}
+q=q.wrap_add(1)
+}
+if best==n.wrap_sub(1){
+let k=rf(s,sc,best)
+s.m.put(ix(S_AMT,k),ix(s.m.at(ix(S_AMT,k),0),got))
+s.m.put(ix(S_REL,k),rel)
+}else{
+let a=rf(s,sc,best)
+let b=rf(s,sc,best.wrap_add(1))
+s.m.put(ix(S_AMT,a),ix(s.m.at(ix(S_AMT,a),0),s.m.at(ix(S_AMT,b),0)))
+s.m.put(ix(S_REL,a),s.m.at(ix(S_REL,b),0))
+var m=best.wrap_add(1)
+while m<n.wrap_sub(1){
+let from=rf(s,sc,m.wrap_add(1))
+let to=rf(s,sc,m)
+s.m.put(ix(S_AMT,to),s.m.at(ix(S_AMT,from),0))
+s.m.put(ix(S_REL,to),s.m.at(ix(S_REL,from),0))
+m=m.wrap_add(1)
+}
+let k=rf(s,sc,n.wrap_sub(1))
+s.m.put(ix(S_AMT,k),got)
+s.m.put(ix(S_REL,k),rel)
+}
+}else{
+let k=rf(s,sc,n)
+s.m.put(ix(S_AMT,k),got)
+s.m.put(ix(S_REL,k),rel)
+n=n.wrap_add(1)
+}
+}
+tw(mut s,S_RN,sc,n)
+}
+// ---- objects ----
+fn free_slot(s:Sched,f:Int,n:Int)->Int!noalloc!nopanic{
+var i=1
+while i<n{
+if tr(s,f,i)==0{
+return i
+}
+i=i.wrap_add(1)
+}
+ERR_NOMEM
+}
+pub fn thread_create(s:mut Sched,prio:Int,agent:Int)->Int!noalloc!nopanic{
+let t=free_slot(s,T_STATE,MAX_T)
+if t<0 or prio<1 or prio>=NPRIO or agent<0 or agent>=MAX_A{
+return ERR_INVAL
+}
+tw(mut s,T_STATE,t,TS_INACTIVE)
+tw(mut s,T_PRIO,t,prio)
+tw(mut s,T_BPRIO,t,prio)
+tw(mut s,T_AGENT,t,agent)
+tw(mut s,T_AEP,t,tr(s,A_EPOCH,agent))
+t
+}
+pub fn sc_create(s:mut Sched,budget:Int,period:Int,agent:Int)->Int!noalloc!nopanic{
+let sc=free_slot(s,S_STATE,MAX_S)
+if sc<0 or budget<=0 or period<budget{
+return ERR_INVAL
+}
+tw(mut s,S_STATE,sc,1)
+tw(mut s,S_BUDGET,sc,budget)
+tw(mut s,S_PERIOD,sc,period)
+tw(mut s,S_AGENT,sc,agent)
+tw(mut s,S_RN,sc,1)
+s.m.put(ix(S_AMT,rf(s,sc,0)),budget)
+s.m.put(ix(S_REL,rf(s,sc,0)),rd(s,G_NOW))
+sc
+}
+pub fn sc_bind(s:mut Sched,t:Int,sc:Int)->Int!noalloc!nopanic{
+if t<=0 or t>=MAX_T or sc<=0 or sc>=MAX_S or tr(s,S_OWNER,sc)!=0{
+return ERR_INVAL
+}
+tw(mut s,T_SC,t,sc)
+tw(mut s,T_CTX,t,sc)
+tw(mut s,S_OWNER,sc,t)
+OK
+}
+pub fn ep_create(s:mut Sched)->Int!noalloc!nopanic{
+let e=free_slot(s,EP_STATE,MAX_E)
+if e>0{
+tw(mut s,EP_STATE,e,1)
+}
+e
+}
+pub fn ntf_create(s:mut Sched)->Int!noalloc!nopanic{
+let n=free_slot(s,N_STATE,MAX_N)
+if n>0{
+tw(mut s,N_STATE,n,1)
+}
+n
+}
+/// One notification bound to a thread: a signal that finds the thread waiting on its endpoint wakes it with the badge.
+pub fn ntf_bind(s:mut Sched,t:Int,n:Int)->Int!noalloc!nopanic{
+if t<=0 or t>=MAX_T or n<=0 or n>=MAX_N or tr(s,N_BOUND,n)!=0 or tr(s,T_BNTF,t)!=0{
+return ERR_INVAL
+}
+tw(mut s,T_BNTF,t,n)
+tw(mut s,N_BOUND,n,t)
+OK
+}
+/// The ceiling of an endpoint: the highest priority of a thread that may call it; the server runs at least that high while it serves (immediate ceiling).
+pub fn ep_allow_caller(s:mut Sched,e:Int,prio:Int)!noalloc!nopanic{
+tw(mut s,EP_CEIL,e,imax(tr(s,EP_CEIL,e),prio))
+}
+fn obj_epoch(s:Sched,kind:Int,o:Int)->Int!noalloc!nopanic{
+if kind==K_THREAD{
+tr(s,T_EPOCH,o)
+}else if kind==K_EP{
+tr(s,EP_EPOCH,o)
+}else if kind==K_NTF{
+tr(s,N_EPOCH,o)
+}else{
+tr(s,S_EPOCH,o)
+}
+}
+/// A handle is `slot | gen << 32`. The slot remembers the epoch of its object and of its agent when it was minted.
+pub fn cap_mint(s:mut Sched,kind:Int,obj:Int,rights:Int,agent:Int)->Int!noalloc!nopanic{
+let c=free_slot(s,C_LIVE,MAX_C)
+if c<0 or agent<0 or agent>=MAX_A or obj<=0 or kind<1 or kind>4{
+return ERR_INVAL
+}
+tw(mut s,C_LIVE,c,1)
+tw(mut s,C_KIND,c,kind)
+tw(mut s,C_OBJ,c,obj)
+tw(mut s,C_OEP,c,obj_epoch(s,kind,obj))
+tw(mut s,C_AGENT,c,agent)
+tw(mut s,C_AEP,c,tr(s,A_EPOCH,agent))
+tw(mut s,C_RIGHTS,c,rights)
+ix(c,tr(s,C_GEN,c)<<32)
+}
+/// The object a handle names, or a negative error: ERR_INVAL (no such slot or kind), ERR_REVOKED (slot revoked or reused, or its agent was killed),
+/// ERR_RIGHTS, ERR_DEAD (the object was killed; `last_gen` is its new epoch). Every test is one comparison.
+pub fn resolve(s:mut Sched,h:Int,kind:Int,need:Int)->Int!noalloc!nopanic{
+let c=h&0xFFFFFFFF
+if c<=0 or c>=MAX_C or tr(s,C_LIVE,c)==0{
+return ERR_REVOKED
+}
+if tr(s,C_GEN,c)!=(h>>32)and not mutant(s,M_STALE_HANDLE){
+return ERR_REVOKED
+}
+if tr(s,C_KIND,c)!=kind{
+return ERR_INVAL
+}
+let ag=tr(s,C_AGENT,c)
+if ag!=tr(s,T_AGENT,rd(s,G_CUR)){
+return ERR_RIGHTS
+}
+let o=tr(s,C_OBJ,c)
+if not mutant(s,M_NO_EPOCH){
+if ag>0 and tr(s,A_EPOCH,ag)!=tr(s,C_AEP,c){
+return ERR_REVOKED
+}
+let e=obj_epoch(s,kind,o)
+if e!=tr(s,C_OEP,c){
+wr(mut s,G_LASTGEN,e)
+return ERR_DEAD
+}
+}
+if(tr(s,C_RIGHTS,c)&need)!=need{
+return ERR_RIGHTS
+}
+o
+}
+/// The new epoch that the last ERR_DEAD named.
+pub fn last_gen(s:Sched)->Int!noalloc!nopanic{
+rd(s,G_LASTGEN)
+}
+// ---- the scheduler ----
+fn grow_ring(s:mut Sched,kind:Int,o:Int)!noalloc!nopanic{
+let t=rd(s,G_RPT)
+s.m.put(ix(RP,t&63),kind.wrap_mul(256).wrap_add(o))
+wr(mut s,G_RPT,ix(t,1))
+}
+fn alive(s:mut Sched,t:Int)->Bool!noalloc!nopanic{
+if tr(s,T_STATE,t)==TS_DYING{
+return false
+}
+let ag=tr(s,T_AGENT,t)
+if ag>0 and tr(s,A_EPOCH,ag)!=tr(s,T_AEP,t)and not mutant(s,M_NO_EPOCH){
+kill_thread(mut s,t)
+return false
+}
+true
+}
+/// Make a thread runnable on its current context, or hold it until the context's budget returns.
+fn ready(s:mut Sched,t:Int)!noalloc!nopanic{
+if not alive(mut s,t){
+return
+}
+let ctx=tr(s,T_CTX,t)
+if ctx>0 and sc_avail(s,ctx,rd(s,G_NOW))<=0{
+tw(mut s,T_STATE,t,TS_THROTTLED)
+tw(mut s,S_HOLDER,ctx,t)
+tm_set(mut s,ix(MAX_T,ctx),sc_next_rel(s,ctx))
+jlog(mut s,J_THROTTLE,t,ctx,sc_next_rel(s,ctx))
+return
+}
+tw(mut s,T_STATE,t,TS_READY)
+tw(mut s,T_ENQ,t,next_seq(mut s))
+tw(mut s,T_SLICE,t,rd(s,G_TS))
+tw(mut s,T_RDY,t,rd(s,G_NOW))
+q_push(mut s,0,tr(s,T_PRIO,t),t,false)
+jlog(mut s,J_READY,t,tr(s,T_PRIO,t),tr(s,T_ENQ,t))
+}
+fn wake(s:mut Sched,t:Int,ret:Int,badge:Int)!noalloc!nopanic{
+tm_cancel(mut s,t)
+tw(mut s,T_RET,t,ret)
+tw(mut s,T_BADGE,t,badge)
+tw(mut s,T_BOBJ,t,0)
+jlog(mut s,J_WAKE,t,ret,badge)
+ready(mut s,t)
+}
+/// Free a dead thread's slot: out of every queue, timer and wait slot. The epoch stays, so no old handle can name the slot again.
+fn reap_thread(s:mut Sched,t:Int)!noalloc!nopanic{
+q_unlink(mut s,t)
+tm_cancel(mut s,t)
+let st=tr(s,T_BOBJ,t)
+if tr(s,EP_RECV,st)==t{
+tw(mut s,EP_RECV,st,0)
+}
+if tr(s,N_WAITER,st)==t{
+tw(mut s,N_WAITER,st,0)
+tw(mut s,N_NS,st,NS_IDLE)
+}
+let nb=tr(s,T_BNTF,t)
+if nb>0{
+tw(mut s,N_BOUND,nb,0)
+}
+let sc=tr(s,T_SC,t)
+if sc>0{
+tw(mut s,S_OWNER,sc,0)
+}
+let ep=tr(s,T_EPOCH,t)
+var k=0
+while k<NTF{
+tw(mut s,k.wrap_mul(MAX_T),t,0)
+k=k.wrap_add(1)
+}
+tw(mut s,T_EPOCH,t,ep)
+jlog(mut s,J_REAP,K_THREAD,t,0)
+}
+/// Kill a thread: one epoch bump and a state, O(1). Its place in queues is dropped when it is seen (`pick`, `reap_step`).
+pub fn kill_thread(s:mut Sched,t:Int)->Int!noalloc!nopanic{
+if t<=0 or t>=MAX_T{
+return ERR_INVAL
+}
+let st=tr(s,T_STATE,t)
+if st==TS_FREE or st==TS_DYING{
+return OK
+}
+tw(mut s,T_EPOCH,t,ix(tr(s,T_EPOCH,t),1))
+tw(mut s,T_STATE,t,TS_DYING)
+jlog(mut s,J_KILL,t,tr(s,T_EPOCH,t),st)
+let c=tr(s,T_REPLYTO,t)
+if c>0 and tr(s,T_STATE,c)==TS_BLK_REPLY and tr(s,T_REPLYSRV,c)==t{
+tw(mut s,T_REPLYSRV,c,0)
+wake(mut s,c,ERR_DEAD,0)
+}
+let sv=tr(s,T_REPLYSRV,t)
+if sv>0 and tr(s,T_REPLYTO,sv)==t{
+tw(mut s,T_REPLYTO,sv,0)
+tw(mut s,T_EXC,sv,ERR_CLIENT_REVOKED)
+tw(mut s,T_CTX,sv,GRACE_CTX)
+tw(mut s,T_GRACE,sv,rd(s,G_CLEAN))
+jlog(mut s,J_EXC,sv,ERR_CLIENT_REVOKED,t)
+}
+if rd(s,G_CUR)==t{
+wr(mut s,G_CUR,0)
+}
+grow_ring(mut s,K_THREAD,t)
+OK
+}
+/// The next thread to run: the head of the highest non-empty bucket. A dead or stale head is dropped on the way (at most CLEAN_STEPS per call: more is a
+/// preemption point, answered by -1). 0 means nothing is ready.
+fn pick(s:mut Sched)->Int!noalloc!nopanic{
+var steps=0
+loop{
+let p=q_top(s,0)
+if p<0{
+return 0
+}
+let t=q_first(s,0,p)
+q_unlink(mut s,t)
+if tr(s,T_STATE,t)==TS_READY and alive(mut s,t){
+return t
+}
+if tr(s,T_STATE,t)==TS_DYING{
+reap_thread(mut s,t)
+}
+steps=steps.wrap_add(1)
+if steps>=CLEAN_STEPS{
+return-1
+}
+}
+}
+fn expire_ctx(s:mut Sched,t:Int)!noalloc!nopanic{
+let ctx=tr(s,T_CTX,t)
+let c=tr(s,T_REPLYTO,t)
+if ctx>0 and c>0 and ctx!=tr(s,T_SC,t){
+tw(mut s,T_EXC,t,ERR_TIMEOUT_EXC)
+tw(mut s,T_RERR,t,ERR_TIMEDOUT)
+tw(mut s,T_CTX,t,GRACE_CTX)
+tw(mut s,T_GRACE,t,rd(s,G_CLEAN))
+tw(mut s,S_HOLDER,ctx,c)
+tm_set(mut s,ix(MAX_T,ctx),sc_next_rel(s,ctx))
+jlog(mut s,J_EXC,t,ERR_TIMEOUT_EXC,c)
+}else if ctx>0{
+tw(mut s,T_STATE,t,TS_THROTTLED)
+tw(mut s,S_HOLDER,ctx,t)
+tm_set(mut s,ix(MAX_T,ctx),sc_next_rel(s,ctx))
+jlog(mut s,J_THROTTLE,t,ctx,sc_next_rel(s,ctx))
+}
+}
+/// Decide who runs. Called at the end of every kernel entry: a running thread keeps the CPU unless something of a HIGHER priority is ready.
+pub fn resched(s:mut Sched)!noalloc!nopanic{
+wr(mut s,G_NEEDRES,0)
+loop{
+let c=rd(s,G_CUR)
+if c>0 and tr(s,T_STATE,c)==TS_RUNNING and alive(mut s,c){
+let best=q_top(s,0)
+if best<0 or best<=tr(s,T_PRIO,c){
+return
+}
+tw(mut s,T_STATE,c,TS_READY)
+q_push(mut s,0,tr(s,T_PRIO,c),c,true)
+jlog(mut s,J_PREEMPT,c,best,0)
+}
+let t=pick(mut s)
+if t<0{
+wr(mut s,G_NEEDRES,1)
+wr(mut s,G_PP,ix(rd(s,G_PP),1))
+jlog(mut s,J_PP,CLEAN_STEPS,0,0)
+wr(mut s,G_CUR,0)
+return
+}
+if t==0{
+if c!=0{
+jlog(mut s,J_IDLE,0,c,0)
+}
+wr(mut s,G_CUR,0)
+return
+}
+let ctx0=tr(s,T_CTX,t)
+if ctx0>0 and sc_avail(s,ctx0,rd(s,G_NOW))<=0{
+expire_ctx(mut s,t)
+}
+if tr(s,T_STATE,t)==TS_READY{
+tw(mut s,T_STATE,t,TS_RUNNING)
+wr(mut s,G_CUR,t)
+if t!=c{
+wr(mut s,G_SWITCHES,ix(rd(s,G_SWITCHES),1))
+jlog(mut s,J_SWITCH,t,c,tr(s,T_CTX,t))
+}
+return
+}
+}
+}
+/// Take up a preemption point: a kernel that left `resched` with work undone calls this after it handled its pending interrupts.
+pub fn resume(s:mut Sched)!noalloc!nopanic{
+resched(mut s)
+}
+pub fn need_resume(s:Sched)->Bool!noalloc!nopanic{
+rd(s,G_NEEDRES)!=0
+}
+fn timer_fire(s:mut Sched,id:Int)!noalloc!nopanic{
+if id>=MAX_T{
+let sc=id.wrap_sub(MAX_T)
+let h=tr(s,S_HOLDER,sc)
+jlog(mut s,J_REFILL,sc,h,0)
+if h>0 and tr(s,T_STATE,h)==TS_THROTTLED and tr(s,T_CTX,h)==sc{
+ready(mut s,h)
+}
+return
+}
+let st=tr(s,T_STATE,id)
+let o=tr(s,T_BOBJ,id)
+if st==TS_BLK_RECV{
+if tr(s,EP_RECV,o)==id{
+tw(mut s,EP_RECV,o,0)
+}
+jlog(mut s,J_TIMEOUT,id,ERR_TIMEDOUT,0)
+wake(mut s,id,ERR_TIMEDOUT,0)
+}else if st==TS_BLK_NTF{
+if tr(s,N_WAITER,o)==id{
+tw(mut s,N_WAITER,o,0)
+tw(mut s,N_NS,o,NS_IDLE)
+}
+jlog(mut s,J_TIMEOUT,id,ERR_TIMEDOUT,0)
+wake(mut s,id,ERR_TIMEDOUT,0)
+}else if st==TS_SLEEP{
+wake(mut s,id,OK,0)
+}
+}
+fn fire_due(s:mut Sched)!noalloc!nopanic{
+while rd(s,G_HPN)>0{
+let id=hp_get(s,0)
+if tr(s,TM_VT,id)>rd(s,G_NOW){
+return
+}
+tm_cancel(mut s,id)
+timer_fire(mut s,id)
+}
+}
+/// The time until the scheduler needs to look again: the end of the running slice, of its budget or cleanup grace, or the next timer. -1 if never.
+pub fn boundary(s:Sched)->Int!noalloc!nopanic{
+var b=-1
+if rd(s,G_HPN)>0{
+b=tr(s,TM_VT,hp_get(s,0)).wrap_sub(rd(s,G_NOW))
+}
+let c=rd(s,G_CUR)
+if c>0{
+b=dmin(b,tr(s,T_SLICE,c))
+let ctx=tr(s,T_CTX,c)
+if ctx>0{
+b=dmin(b,sc_avail(s,ctx,rd(s,G_NOW)))
+}else if ctx==GRACE_CTX{
+b=dmin(b,tr(s,T_GRACE,c))
+}
+}
+b
+}
+/// Run the CPU up to `limit` or the next boundary, whichever is first, and return the time that passed. This is the only way virtual time moves.
+pub fn step(s:mut Sched,limit:Int)->Int!noalloc!nopanic{
+let t0=rd(s,G_NOW)
+let room=limit.wrap_sub(t0)
+if room<=0{
+return 0
+}
+let b=boundary(s)
+let d=if b<0 or room<b{
+room
+}else{
+b
+}
+let c=rd(s,G_CUR)
+if c>0 and d>0{
+let ctx=tr(s,T_CTX,c)
+if ctx>0{
+sc_charge(mut s,ctx,t0,d)
+}
+jlog(mut s,J_CHARGE,c,ctx,d)
+tw(mut s,T_RUN,c,ix(tr(s,T_RUN,c),d))
+tw(mut s,T_SLICE,c,tr(s,T_SLICE,c).wrap_sub(d))
+if ctx==GRACE_CTX{
+tw(mut s,T_GRACE,c,tr(s,T_GRACE,c).wrap_sub(d))
+}
+}
+wr(mut s,G_NOW,ix(t0,d))
+if c>0 and tr(s,T_STATE,c)==TS_RUNNING{
+let ctx=tr(s,T_CTX,c)
+if ctx==GRACE_CTX and tr(s,T_GRACE,c)<=0{
+kill_thread(mut s,c)
+}else if ctx>0 and sc_avail(s,ctx,rd(s,G_NOW))<=0{
+expire_ctx(mut s,c)
+}
+if tr(s,T_STATE,c)==TS_RUNNING and tr(s,T_SLICE,c)<=0{
+tw(mut s,T_STATE,c,TS_READY)
+tw(mut s,T_ENQ,c,next_seq(mut s))
+tw(mut s,T_SLICE,c,rd(s,G_TS))
+q_push(mut s,0,tr(s,T_PRIO,c),c,false)
+jlog(mut s,J_ROTATE,c,0,0)
+}
+}
+fire_due(mut s)
+resched(mut s)
+d
+}
+/// Bring the kernel to the time a `ClockSource` says.
+pub fn advance_to(s:mut Sched,target:Int)!noalloc!nopanic{
+while rd(s,G_NOW)<target{
+if step(mut s,target)==0{
+return
+}
+}
+}
+pub fn sync_clock[C:ClockSource](s:mut Sched,c:C)!noalloc!nopanic{
+advance_to(mut s,c.now())
+}
+// ---- blocking and rendezvous ----
+fn block(s:mut Sched,t:Int,st:Int,obj:Int,dl:Int)!noalloc!nopanic{
+tw(mut s,T_STATE,t,st)
+tw(mut s,T_BOBJ,t,obj)
+tw(mut s,T_DL,t,dl)
+if dl>=0{
+tm_set(mut s,t,dl)
+}
+jlog(mut s,J_BLOCK,t,st,obj)
+}
+/// A caller `c` and a server `srv` meet at `ep`: the caller waits for the reply and its context is donated to the server, which runs at the endpoint's ceiling.
+fn pair(s:mut Sched,c:Int,srv:Int,ep:Int)!noalloc!nopanic{
+tw(mut s,T_STATE,c,TS_BLK_REPLY)
+tw(mut s,T_REPLYSRV,c,srv)
+tw(mut s,T_REPLYTO,srv,c)
+tw(mut s,T_MSG,srv,tr(s,T_MSG,c))
+tw(mut s,T_RET,srv,W_MSG)
+tw(mut s,T_BADGE,srv,0)
+let ctx=tr(s,T_CTX,c)
+tw(mut s,T_CTX,srv,ctx)
+if ctx>0{
+tw(mut s,S_HOLDER,ctx,srv)
+}
+tw(mut s,T_PRIO,srv,imax(tr(s,T_BPRIO,srv),tr(s,EP_CEIL,ep)))
+jlog(mut s,J_DONATE,c,srv,ctx)
+}
+fn take_sender(s:mut Sched,ep:Int)->Int!noalloc!nopanic{
+var steps=0
+loop{
+let p=q_top(s,ep)
+if p<0{
+return 0
+}
+let c=q_first(s,ep,p)
+q_unlink(mut s,c)
+if tr(s,T_STATE,c)==TS_BLK_SEND and alive(mut s,c){
+return c
+}
+steps=steps.wrap_add(1)
+if steps>=CLEAN_STEPS{
+return 0
+}
+}
+}
+fn do_recv(s:mut Sched,srv:Int,ep:Int,dl:Int)->Int!noalloc!nopanic{
+let n=tr(s,T_BNTF,srv)
+if n>0 and tr(s,N_NS,n)==NS_ACTIVE{
+tw(mut s,T_BADGE,srv,tr(s,N_WORD,n))
+tw(mut s,T_RET,srv,W_NTF)
+tw(mut s,N_WORD,n,0)
+tw(mut s,N_NS,n,NS_IDLE)
+return OK
+}
+let c=take_sender(mut s,ep)
+if c>0{
+pair(mut s,c,srv,ep)
+return OK
+}
+let r=tr(s,EP_RECV,ep)
+if r>0 and r!=srv and tr(s,T_STATE,r)==TS_BLK_RECV{
+return ERR_BUSY
+}
+if dl>=0 and dl<=rd(s,G_NOW){
+tw(mut s,T_RET,srv,ERR_TIMEDOUT)
+return OK
+}
+tw(mut s,EP_RECV,ep,srv)
+block(mut s,srv,TS_BLK_RECV,ep,dl)
+BLOCKED
+}
+fn do_reply(s:mut Sched,srv:Int,msg:Int)->Int!noalloc!nopanic{
+let c=tr(s,T_REPLYTO,srv)
+if not mutant(s,M_DONATION_KEPT){
+tw(mut s,T_CTX,srv,tr(s,T_SC,srv))
+}
+tw(mut s,T_PRIO,srv,tr(s,T_BPRIO,srv))
+let err=tr(s,T_RERR,srv)
+tw(mut s,T_RERR,srv,0)
+tw(mut s,T_EXC,srv,0)
+tw(mut s,T_REPLYTO,srv,0)
+if c>0 and tr(s,T_STATE,c)==TS_BLK_REPLY and tr(s,T_REPLYSRV,c)==srv{
+tw(mut s,T_REPLYSRV,c,0)
+tw(mut s,T_MSG,c,msg)
+let cc=tr(s,T_CTX,c)
+if cc>0{
+tw(mut s,S_HOLDER,cc,c)
+}
+jlog(mut s,J_REPLY,srv,c,err)
+wake(mut s,c,if err!=0{
+err
+}else{
+W_MSG
+},0)
+return OK
+}
+ERR_DEAD
+}
+fn deny(s:mut Sched,op:Int,err:Int,h:Int)->Int!noalloc!nopanic{
+jlog(mut s,J_DENY,op,err,h)
+err
+}
+// ---- the system calls of the running thread: OK (done, the answer is in T_RET/T_MSG/T_BADGE), BLOCKED, or a negative error ----
+/// Call: send and wait for the reply. A waiting receiver meets the caller at once; else the caller queues at the endpoint by priority.
+pub fn sys_call(s:mut Sched,h:Int,msg:Int)->Int!noalloc!nopanic{
+let t=rd(s,G_CUR)
+let ep=resolve(mut s,h,K_EP,RT_SEND)
+if t==0{
+return ERR_INVAL
+}
+if ep<0{
+return deny(mut s,1,ep,h)
+}
+jlog(mut s,J_CALL,t,ep,msg)
+tw(mut s,T_MSG,t,msg)
+let r=tr(s,EP_RECV,ep)
+var res=BLOCKED
+if r>0 and tr(s,T_STATE,r)==TS_BLK_RECV and alive(mut s,r){
+tw(mut s,EP_RECV,ep,0)
+tm_cancel(mut s,r)
+pair(mut s,t,r,ep)
+ready(mut s,r)
+}else{
+tw(mut s,EP_RECV,ep,0)
+q_push(mut s,ep,tr(s,T_PRIO,t),t,false)
+block(mut s,t,TS_BLK_SEND,ep,-1)
+tw(mut s,T_ENQ,t,next_seq(mut s))
+}
+resched(mut s)
+res
+}
+/// ReplyRecv: answer the client being served (if any), then wait at `h` for the next call or notification, with an absolute deadline (-1: none).
+pub fn sys_reply_recv(s:mut Sched,h:Int,dl:Int,msg:Int)->Int!noalloc!nopanic{
+let t=rd(s,G_CUR)
+let ep=resolve(mut s,h,K_EP,RT_RECV)
+if t==0{
+return ERR_INVAL
+}
+if ep<0{
+return deny(mut s,2,ep,h)
+}
+do_reply(mut s,t,msg)
+let r=do_recv(mut s,t,ep,dl)
+resched(mut s)
+r
+}
+pub fn sys_signal(s:mut Sched,h:Int,badge:Int)->Int!noalloc!nopanic{
+let n=resolve(mut s,h,K_NTF,RT_SIGNAL)
+if n<0{
+return deny(mut s,3,n,h)
+}
+signal_obj(mut s,n,badge)
+resched(mut s)
+OK
+}
+/// An interrupt raises a notification (a badge per source): the same state machine, no handle.
+pub fn irq_signal(s:mut Sched,n:Int,badge:Int)!noalloc!nopanic{
+jlog(mut s,J_IRQ,n,badge,0)
+signal_obj(mut s,n,badge)
+resched(mut s)
+}
+/// Signal never blocks and never allocates: Waiting hands the badge to the waiter, a bound thread blocked at its endpoint wakes with it, otherwise the
+/// badge is OR-ed into the word and the notification is Active.
+fn signal_obj(s:mut Sched,n:Int,badge:Int)!noalloc!nopanic{
+let w=tr(s,N_WAITER,n)
+let b=tr(s,N_BOUND,n)
+if tr(s,N_NS,n)==NS_WAITING and w>0 and tr(s,T_STATE,w)==TS_BLK_NTF{
+tw(mut s,N_WAITER,n,0)
+tw(mut s,N_NS,n,NS_IDLE)
+jlog(mut s,J_SIGNAL,n,badge,w)
+wake(mut s,w,W_NTF,badge)
+}else if b>0 and tr(s,T_STATE,b)==TS_BLK_RECV and tr(s,N_NS,n)!=NS_ACTIVE{
+let ep=tr(s,T_BOBJ,b)
+if tr(s,EP_RECV,ep)==b{
+tw(mut s,EP_RECV,ep,0)
+}
+jlog(mut s,J_SIGNAL,n,badge,b)
+wake(mut s,b,W_NTF,badge)
+}else{
+tw(mut s,N_WORD,n,tr(s,N_WORD,n)|badge)
+tw(mut s,N_NS,n,NS_ACTIVE)
+jlog(mut s,J_SIGNAL,n,badge,0)
+}
+}
+/// Wait on a notification: Active gives and clears the word at once, otherwise the thread blocks (one waiter per notification) until a signal or the deadline.
+pub fn sys_wait(s:mut Sched,h:Int,dl:Int)->Int!noalloc!nopanic{
+let t=rd(s,G_CUR)
+let n=resolve(mut s,h,K_NTF,RT_WAIT)
+if t==0{
+return ERR_INVAL
+}
+if n<0{
+return deny(mut s,4,n,h)
+}
+var res=OK
+if tr(s,N_NS,n)==NS_ACTIVE{
+tw(mut s,T_BADGE,t,tr(s,N_WORD,n))
+tw(mut s,T_RET,t,W_NTF)
+tw(mut s,N_WORD,n,0)
+tw(mut s,N_NS,n,NS_IDLE)
+}else if tr(s,N_WAITER,n)>0{
+res=ERR_BUSY
+}else if dl>=0 and dl<=rd(s,G_NOW){
+tw(mut s,T_RET,t,ERR_TIMEDOUT)
+}else{
+tw(mut s,N_WAITER,n,t)
+tw(mut s,N_NS,n,NS_WAITING)
+block(mut s,t,TS_BLK_NTF,n,dl)
+res=BLOCKED
+}
+resched(mut s)
+res
+}
+pub fn sys_yield(s:mut Sched)->Int!noalloc!nopanic{
+let t=rd(s,G_CUR)
+if t==0{
+return ERR_INVAL
+}
+tw(mut s,T_STATE,t,TS_READY)
+tw(mut s,T_ENQ,t,next_seq(mut s))
+tw(mut s,T_SLICE,t,rd(s,G_TS))
+q_push(mut s,0,tr(s,T_PRIO,t),t,false)
+jlog(mut s,J_ROTATE,t,1,0)
+resched(mut s)
+OK
+}
+pub fn sys_sleep_until(s:mut Sched,dl:Int)->Int!noalloc!nopanic{
+let t=rd(s,G_CUR)
+if t==0{
+return ERR_INVAL
+}
+if dl<=rd(s,G_NOW){
+return OK
+}
+block(mut s,t,TS_SLEEP,0,dl)
+resched(mut s)
+BLOCKED
+}
+pub fn sys_exit(s:mut Sched)->Int!noalloc!nopanic{
+let r=kill_thread(mut s,rd(s,G_CUR))
+resched(mut s)
+r
+}
+/// Start a thread that has a context of its own.
+pub fn thread_start(s:mut Sched,t:Int)->Int!noalloc!nopanic{
+if t<=0 or t>=MAX_T or tr(s,T_STATE,t)!=TS_INACTIVE or tr(s,T_CTX,t)<=0{
+return ERR_INVAL
+}
+ready(mut s,t)
+resched(mut s)
+OK
+}
+/// Start a passive server (no context of its own): it waits at the endpoint as if it had run its set-up and called ReplyRecv.
+pub fn server_start(s:mut Sched,t:Int,ep:Int)->Int!noalloc!nopanic{
+if t<=0 or t>=MAX_T or tr(s,T_STATE,t)!=TS_INACTIVE or ep<=0 or ep>=MAX_E or tr(s,EP_RECV,ep)!=0{
+return ERR_INVAL
+}
+tw(mut s,EP_RECV,ep,t)
+block(mut s,t,TS_BLK_RECV,ep,-1)
+OK
+}
+// ---- revocation: an epoch bump is the revocation; the physical clean-up is lazy and bounded ----
+/// Revoke one handle (its slot's generation moves on).
+pub fn cap_revoke(s:mut Sched,h:Int)->Int!noalloc!nopanic{
+let c=h&0xFFFFFFFF
+if c<=0 or c>=MAX_C or tr(s,C_LIVE,c)==0 or tr(s,C_GEN,c)!=(h>>32){
+return ERR_REVOKED
+}
+tw(mut s,C_LIVE,c,0)
+tw(mut s,C_GEN,c,ix(tr(s,C_GEN,c),1))
+OK
+}
+/// Kill an object: every handle minted before has the old epoch and fails with ERR_DEAD(new epoch). Endpoints and notifications wake their waiters later.
+pub fn obj_kill(s:mut Sched,kind:Int,o:Int)->Int!noalloc!nopanic{
+if o<=0 or kind<1 or kind>4{
+return ERR_INVAL
+}
+if kind==K_THREAD{
+let r=kill_thread(mut s,o)
+resched(mut s)
+return r
+}
+let f=if kind==K_EP{
+EP_EPOCH
+}else if kind==K_NTF{
+N_EPOCH
+}else{
+S_EPOCH
+}
+tw(mut s,f,o,ix(tr(s,f,o),1))
+jlog(mut s,J_REVOKE,kind,o,tr(s,f,o))
+grow_ring(mut s,kind,o)
+OK
+}
+/// Kill an agent: every handle it ever got is stale at once, and every thread of it is dropped the first time the kernel sees it (or by the sweep).
+pub fn agent_kill(s:mut Sched,a:Int)->Int!noalloc!nopanic{
+if a<=0 or a>=MAX_A{
+return ERR_INVAL
+}
+tw(mut s,A_EPOCH,a,ix(tr(s,A_EPOCH,a),1))
+jlog(mut s,J_AGENT_KILL,a,tr(s,A_EPOCH,a),0)
+resched(mut s)
+OK
+}
+/// Up to `max` steps of clean-up (the idle thread's work; `max` is CLEAN_STEPS at most, which is the preemption point): wake the waiters of a dead
+/// endpoint or notification one by one, free dead threads, and look at one thread slot per step for a thread of a killed agent. Returns what is left.
+pub fn reap_step(s:mut Sched,max:Int)->Int!noalloc!nopanic{
+var n=0
+while n<max and rd(s,G_RPH)<rd(s,G_RPT){
+n=n.wrap_add(1)
+let h=rd(s,G_RPH)
+let e=s.m.at(ix(RP,h&63),0)
+let kind=e>>8
+let o=e&255
+wr(mut s,G_RPH,ix(h,1))
+if kind==K_THREAD{
+if tr(s,T_STATE,o)==TS_DYING{
+reap_thread(mut s,o)
+}
+}else if kind==K_EP{
+let r=tr(s,EP_RECV,o)
+let c=take_sender(mut s,o)
+if r>0 and tr(s,T_STATE,r)==TS_BLK_RECV{
+tw(mut s,EP_RECV,o,0)
+wake(mut s,r,ERR_DEAD,0)
+grow_ring(mut s,kind,o)
+}else if c>0{
+wake(mut s,c,ERR_DEAD,0)
+grow_ring(mut s,kind,o)
+}else{
+tw(mut s,EP_STATE,o,0)
+tw(mut s,EP_CEIL,o,0)
+jlog(mut s,J_REAP,kind,o,0)
+}
+}else if kind==K_NTF{
+let w=tr(s,N_WAITER,o)
+if w>0 and tr(s,T_STATE,w)==TS_BLK_NTF{
+tw(mut s,N_WAITER,o,0)
+wake(mut s,w,ERR_DEAD,0)
+}
+let b=tr(s,N_BOUND,o)
+if b>0{
+tw(mut s,T_BNTF,b,0)
+}
+tw(mut s,N_STATE,o,0)
+tw(mut s,N_BOUND,o,0)
+tw(mut s,N_WORD,o,0)
+tw(mut s,N_NS,o,NS_IDLE)
+jlog(mut s,J_REAP,kind,o,0)
+}else{
+let hd=tr(s,S_HOLDER,o)
+if hd>0 and tr(s,T_CTX,hd)==o{
+tw(mut s,T_CTX,hd,0)
+if tr(s,T_STATE,hd)==TS_THROTTLED{
+tw(mut s,T_STATE,hd,TS_INACTIVE)
+}
+}
+tm_cancel(mut s,ix(MAX_T,o))
+tw(mut s,S_STATE,o,0)
+tw(mut s,S_OWNER,o,0)
+jlog(mut s,J_REAP,kind,o,0)
+}
+}
+while n<max{
+n=n.wrap_add(1)
+let c=imax(rd(s,G_SWEEP),1)
+let st=tr(s,T_STATE,c)
+if st!=TS_FREE and st!=TS_DYING{
+alive(mut s,c)
+}
+wr(mut s,G_SWEEP,if ix(c,1)>=MAX_T{
+1
+}else{
+ix(c,1)
+})
+}
+rd(s,G_RPT).wrap_sub(rd(s,G_RPH))
+}
+// ---- reading the state (for the simulator and the property checks) ----
+pub fn t_state(s:Sched,t:Int)->Int!noalloc!nopanic{
+tr(s,T_STATE,t)
+}
+pub fn t_prio(s:Sched,t:Int)->Int!noalloc!nopanic{
+tr(s,T_PRIO,t)
+}
+pub fn t_ret(s:Sched,t:Int)->Int!noalloc!nopanic{
+tr(s,T_RET,t)
+}
+pub fn t_badge(s:Sched,t:Int)->Int!noalloc!nopanic{
+tr(s,T_BADGE,t)
+}
+pub fn t_msg(s:Sched,t:Int)->Int!noalloc!nopanic{
+tr(s,T_MSG,t)
+}
+pub fn t_ctx(s:Sched,t:Int)->Int!noalloc!nopanic{
+tr(s,T_CTX,t)
+}
+pub fn t_run(s:Sched,t:Int)->Int!noalloc!nopanic{
+tr(s,T_RUN,t)
+}
+pub fn t_sc(s:Sched,t:Int)->Int!noalloc!nopanic{
+tr(s,T_SC,t)
+}
+pub fn t_replyto(s:Sched,t:Int)->Int!noalloc!nopanic{
+tr(s,T_REPLYTO,t)
+}
+pub fn t_exc(s:Sched,t:Int)->Int!noalloc!nopanic{
+tr(s,T_EXC,t)
+}
+pub fn t_enq(s:Sched,t:Int)->Int!noalloc!nopanic{
+tr(s,T_ENQ,t)
+}
+pub fn t_agent(s:Sched,t:Int)->Int!noalloc!nopanic{
+tr(s,T_AGENT,t)
+}
+pub fn t_aep(s:Sched,t:Int)->Int!noalloc!nopanic{
+tr(s,T_AEP,t)
+}
+pub fn a_epoch(s:Sched,a:Int)->Int!noalloc!nopanic{
+tr(s,A_EPOCH,a)
+}
+pub fn t_epoch(s:Sched,t:Int)->Int!noalloc!nopanic{
+tr(s,T_EPOCH,t)
+}
+pub fn sc_budget(s:Sched,sc:Int)->Int!noalloc!nopanic{
+tr(s,S_BUDGET,sc)
+}
+pub fn sc_period(s:Sched,sc:Int)->Int!noalloc!nopanic{
+tr(s,S_PERIOD,sc)
+}
+pub fn sc_available(s:Sched,sc:Int)->Int!noalloc!nopanic{
+sc_avail(s,sc,rd(s,G_NOW))
+}
+pub fn ep_ceiling(s:Sched,e:Int)->Int!noalloc!nopanic{
+tr(s,EP_CEIL,e)
+}
+pub fn ntf_state(s:Sched,n:Int)->Int!noalloc!nopanic{
+tr(s,N_NS,n)
+}
+pub fn ntf_word(s:Sched,n:Int)->Int!noalloc!nopanic{
+tr(s,N_WORD,n)
+}
+pub fn ready_top(s:Sched)->Int!noalloc!nopanic{
+q_top(s,0)
+}
+pub fn journal_len(s:Sched)->Int!noalloc!nopanic{
+rd(s,G_JN)
+}
+pub fn journal_dropped(s:Sched)->Int!noalloc!nopanic{
+rd(s,G_JDROP)
+}
+pub fn jget(s:Sched,i:Int,f:Int)->Int!noalloc!nopanic{
+s.jn.at(ix(i.wrap_mul(JW),f),0)
+}
+pub fn switches(s:Sched)->Int!noalloc!nopanic{
+rd(s,G_SWITCHES)
+}
+/// A hash of the whole state (FNV-1a over every word), to say that two runs ended in the same state.
+pub fn state_hash(s:Sched)->Int!noalloc!nopanic{
+var h:Int=-3750763034362895579
+var i=0
+while i<STATE_WORDS{
+h=(h^s.m.at(i,0)).wrap_mul(1099511628211)
+i=i.wrap_add(1)
+}
+h
+}
+pub fn ready_head(s:Sched,p:Int)->Int!noalloc!nopanic{
+q_head(s,0,p)
+}
+pub fn t_next(s:Sched,t:Int)->Int!noalloc!nopanic{
+tr(s,T_NEXT,t)
+}
+pub fn t_qid(s:Sched,t:Int)->Int!noalloc!nopanic{
+tr(s,T_QID,t)
+}
+pub fn ready_bitmap(s:Sched)->Int!noalloc!nopanic{
+rd(s,Q_BM)
+}
+pub fn ep_recv(s:Sched,e:Int)->Int!noalloc!nopanic{
+tr(s,EP_RECV,e)
+}
+pub fn t_replysrv(s:Sched,t:Int)->Int!noalloc!nopanic{
+tr(s,T_REPLYSRV,t)
+}
+pub fn t_slice(s:Sched,t:Int)->Int!noalloc!nopanic{
+tr(s,T_SLICE,t)
+}
+/// All the budget a context holds in its refills (never more than its budget).
+pub fn sc_total(s:Sched,sc:Int)->Int!noalloc!nopanic{
+var sum=0
+var i=0
+while i<tr(s,S_RN,sc){
+sum=ix(sum,s.m.at(ix(S_AMT,rf(s,sc,i)),0))
+i=i.wrap_add(1)
+}
+sum
+}
+pub fn sc_refills(s:Sched,sc:Int)->Int!noalloc!nopanic{
+tr(s,S_RN,sc)
+}
+pub fn reap_pending(s:Sched)->Int!noalloc!nopanic{
+rd(s,G_RPT).wrap_sub(rd(s,G_RPH))
+}
+pub fn timers_pending(s:Sched)->Int!noalloc!nopanic{
+rd(s,G_HPN)
+}
+pub fn t_dl(s:Sched,t:Int)->Int!noalloc!nopanic{
+tr(s,T_DL,t)
+}
+pub fn preempt_points(s:Sched)->Int!noalloc!nopanic{
+rd(s,G_PP)
+}
