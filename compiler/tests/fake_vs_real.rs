@@ -133,7 +133,7 @@ fn a_damaged_fake_turns_a_row_red() {
         ("net: a write after a shutdown goes through", "net.write_after_shutdown", vec![("net.sq", "if p.shut or f.conns[q].closed{", "if f.conns[q].closed{")]),
         ("net: a read on a closed end is not refused", "net.read_after_local_close", vec![("net.sq", "if p.route<0{\nif p.closed{\nnet.put(own f)\nreturn err(net.Err.Other(9))\n}", "if p.route<0{\nif false{\nnet.put(own f)\nreturn err(net.Err.Other(9))\n}")]),
         ("net: the end of the stream is not reported", "net.read_after_the_peer_closed", vec![("net.sq", "if p.eof{\nnet.put(own f)\nreturn ok(Bytes.of([]))\n}", "if p.eof and false{\nnet.put(own f)\nreturn ok(Bytes.of([]))\n}")]),
-        ("time: a sleep does not move the clock", "time.sleep_30_ms_lasts_at_least_30_ms", vec![("time.sq", "millis:c.millis+(d.nanos+999999)/1000000}", "millis:c.millis}")]),
+        ("time: a sleep does not move the clock", "time.sleep_30_ms_lasts_at_least_30_ms", vec![("time.sq", "if time.sys_fake()!=0{\ntime.advance(d.nanos)\n}", "if time.sys_fake()!=0{\ntime.advance(0)\n}")]),
     ];
     for (what, row, edits) in mutants {
         let red = mutant_reds(what, &baseline, &edits);
