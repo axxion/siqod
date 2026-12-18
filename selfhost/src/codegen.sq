@@ -26,6 +26,7 @@ use pkg.a64
 use pkg.dwarf
 use pkg.regcheck
 use std.fs
+use std.env
 // A `switch` of up to this many distinct constants is a run of compares; a leaf of the binary search compares up to `SWITCH_LEAF`.
 const SWITCH_LINEAR=4
 const SWITCH_LEAF=3
@@ -2973,6 +2974,9 @@ ok:Int
 fail:Int
 }
 struct Gen{
+// 9.739: per call of a function that returns a plain aggregate in registers: the values that take its parts (`pair.cap`) and their slots; whether `pair.retn` has put the return registers of this block.
+caps:Map[Int,List[(Int,Int)]]
+ret_done:Bool
 // The entry of each `@interrupt` function of an x86-64 image: function -> label of the code that saves the registers, calls it and returns with `iretq` (9.581).
 stubs:Map[Int,Int]
 // The stage timer of `siq build --time-passes` (off: `timing.off()`).
@@ -3589,6 +3593,25 @@ self.rc_errs.push(m)
 // Open a function: allocate registers and emit the prologue.
 fn begin(mut self,f:sir.Func){
 self.f=f
+self.caps=Map.new()
+self.ret_done=false
+for v in 0..f.values.len(){
+match f.values[v].def{
+DInst(IBuiltin(name,xs))=>{
+if name.starts_with("pair.cap:"){
+var l:List[(Int,Int)]=[]
+match self.caps.get(xs[0]){
+some(old)=>l=old
+none=>{}
+}
+l.push((v,name.byte_slice(9,name.byte_len()).int()))
+let _o=self.caps.insert(xs[0],l)
+}
+}
+DInst(_)=>{}
+DParam(_,_)=>{}
+}
+}
 self.done=[]
 self.order=layout_order(f)
 self.unique=unique_updates(f,self.order)
@@ -4710,10 +4733,14 @@ let r=self.src(v,RAX)
 self.switch_cases(r,cases,d,next)
 }
 TReturn(v)=>{
+if self.ret_done{
+self.ret_done=false
+}else{
 match self.class(v){
 ClsFloat=>self.fload(0,v)
 ClsVec(_)=>self.vload(0,v)
 ClsInt(_)=>self.load(RAX,v)
+}
 }
 self.epilogue()
 }
@@ -5392,6 +5419,26 @@ ClsFloat=>self.fstore(v,0)
 ClsVec(_)=>self.vstore(v,0)
 ClsInt(_)=>self.store(v,RAX)
 }
+// 9.739: the parts of a plain aggregate the function returned in registers, taken in one move (a later part may be wanted in a register an earlier one is read from).
+match self.caps.get(v){
+some(cs)=>{
+var mvs:List[(Loc,Loc,Mv)]=[]
+for k in 0..cs.len(){
+let d=self.loc[cs[k].0]
+var later=false
+for j in k+1..cs.len(){
+if self.loc[cs[j].0]==d{
+later=true
+}
+}
+if not later{
+mvs.push((d,ret_loc(cs[k].1),self.mv(cs[k].0)))
+}
+}
+self.parallel_moves(mvs)
+}
+none=>{}
+}
 }
 // Reserve an aligned area of `reserved` bytes plus `stack` arguments and store the arguments above
 // the reserved part. Returns the area's size.
@@ -6040,12 +6087,537 @@ pairs
 }
 /// The functions of `funcs` that return a pair in registers (`pair_returns`, every function counted as reachable), `m` the entry: what a tuple
 /// built for such a return costs, which `noalloc.sq` counts (7.9b). `funcs` is the program as the code generator gets it (after `rc`).
-pub fn pair_functions(funcs:List[sir.Func],m:Int)->List[Bool]{
+pub fn pair_functions(cx:tyctx.Cx,funcs:List[sir.Func],m:Int)->List[Bool]{
 var needed:List[Int]=[]
 for i in 0..funcs.len(){
 needed.push(i)
 }
-pair_returns(funcs,needed,m,closure_target_set(funcs))
+let ct=closure_target_set(funcs)
+var pairs=pair_returns(funcs,needed,m,ct)
+let aggs=agg_returns(cx,funcs,needed,m,ct,pairs)
+for i in 0..funcs.len(){
+if aggs[i].is_some(){
+pairs.set(i,true)
+}
+}
+pairs
+}
+// ---------------------------------------------------------------- 9.739: plain aggregates returned in registers
+// A function that returns a tuple, a struct or a variant whose every field is a number, a `Bool`, a `Char` or an enum without payload (a "plain"
+// aggregate: no reference count inside) of at most four words (a variant counts its tag as one) gives it back in registers on the internal calling convention:
+// the integer fields in rax, rdx, rcx and r10 in order (the tag of a variant first), the float fields in xmm0 to xmm3 in order, an `F32` as the double it is
+// everywhere but in a register of its own. Direct calls only, as for the pairs (`pair_returns`): a function that is `main`, a closure's target or exported keeps the heap
+// object, and so does one with a call whose result is not only taken apart (`tuple_get`, `field`, `tag`, `variant_field`) and dropped (returned on, stored,
+// passed on or jumped with). The caller takes the fields out of the registers right after the call, in one parallel move (the float registers xmm2 and xmm3 are
+// registers the allocator hands out); every get of a part is the value so made, and the callee puts the fields into the return registers in one parallel move
+// where the object would have been built (`SIQ_NO_REGRET=1` keeps the object).
+@derive(Eq)
+struct Lay{
+variant:Bool
+// Per variant (one for a tuple or a struct), per field: its slot, 0 to 3 for an integer register of `ret_int`, 8 to 11 for xmm0 to xmm3.
+fields:List[List[Int]]
+}
+fn ret_int(k:Int)->Int{
+if k==0{
+RAX
+}else if k==1{
+RDX
+}else if k==2{
+RCX
+}else{
+R10
+}
+}
+fn ret_loc(code:Int)->Loc{
+if code>=8{
+Loc.LocXmm(code-8)
+}else{
+Loc.LocReg(ret_int(code))
+}
+}
+fn lay_part_ok(cx:tyctx.Cx,t:types.Ty)->Bool{
+match t{
+TInt(_)=>true
+TBool=>true
+TChar=>true
+TFloat(_)=>true
+TAdt(id,_)=>{
+match cx.adts[id].kind{
+EnumKind(vs)=>vs.len()>0 and not vs.any(|v|not v.fields.is_empty())
+StructKind(_)=>false
+}
+}
+_=>false
+}
+}
+// The slots of the fields `tys` when the integer ones start at `base`, and the integer and float slots used.
+fn lay_slots(cx:tyctx.Cx,tys:List[types.Ty],base:Int)->Opt[(List[Int],Int,Int)]{
+var ni=base
+var nf=0
+var codes:List[Int]=[]
+for t in tys{
+if not lay_part_ok(cx,t){
+return none
+}
+match t{
+TFloat(_)=>{
+codes.push(8+nf)
+nf+=1
+}
+_=>{
+codes.push(ni)
+ni+=1
+}
+}
+}
+some((codes,ni,nf))
+}
+fn agg_layout(cx:tyctx.Cx,t:types.Ty)->Opt[Lay]{
+if cx.no_regret{
+return none
+}
+var groups:List[List[types.Ty]]=[]
+var variant=false
+match t{
+TTuple(ts)=>groups.push(ts)
+TAdt(id,args)=>{
+if cx.c_layout(t).is_some(){
+return none
+}
+let def=cx.adts[id]
+match def.kind{
+StructKind(fs)=>groups.push(fs.map(|f|types.subst(f.ty,def.generics,args)))
+EnumKind(vs)=>{
+variant=true
+for v in vs{
+groups.push(v.fields.map(|f|types.subst(f.ty,def.generics,args)))
+}
+}
+}
+}
+_=>return none
+}
+if not rc.is_heap(cx,t){
+return none
+}
+var ni=if variant{1}else{0}
+var nf=0
+var fields:List[List[Int]]=[]
+for g in groups{
+match lay_slots(cx,g,if variant{1}else{0}){
+some(r)=>{
+fields.push(r.0)
+if r.1>ni{
+ni=r.1
+}
+if r.2>nf{
+nf=r.2
+}
+}
+none=>return none
+}
+}
+if ni>4 or nf>4 or ni+nf>4 or ni+nf==0{
+return none
+}
+some(Lay{variant:variant,fields:fields})
+}
+// Every `return` of `f` returns a tuple, struct or variant built for it (nothing else reads it) of one plain layout.
+fn returns_agg(cx:tyctx.Cx,f:sir.Func)->Opt[Lay]{
+if not f.marks.is_empty(){
+return none
+}
+var uses:List[Int]=[]
+var returns:List[Int]=[]
+for _v in 0..f.values.len(){
+uses.push(0)
+returns.push(0)
+}
+for blk in f.blocks{
+for v in blk.insts{
+match f.values[v].def{
+DInst(i)=>{
+for u in sir.inst_uses(i){
+uses.set(u,uses[u]+1)
+}
+}
+DParam(_,_)=>{}
+}
+}
+match blk.term{
+some(t)=>{
+for u in sir.term_uses(t){
+uses.set(u,uses[u]+1)
+}
+match t{
+TReturn(v)=>returns.set(v,returns[v]+1)
+_=>{}
+}
+}
+none=>{}
+}
+}
+var lay:Opt[Lay]=none
+for v in 0..returns.len(){
+let k=returns[v]
+if k==0{
+continue
+}
+var built=false
+match f.values[v].def{
+DInst(ITuple(_))=>built=true
+DInst(IStruct(_,_))=>built=true
+DInst(IVariant(_,_,_))=>built=true
+DInst(_)=>{}
+DParam(_,_)=>{}
+}
+if uses[v]!=k or not built{
+return none
+}
+match agg_layout(cx,f.values[v].ty){
+some(l)=>{
+if lay!=none and lay!=some(l){
+return none
+}
+lay=some(l)
+}
+none=>return none
+}
+}
+lay
+}
+// Per value: read by something that is not a get of one part or a `drop` (a get has the call as its only operand).
+fn agg_bad(f:sir.Func)->List[Bool]{
+var bad:List[Bool]=[]
+for _v in 0..f.values.len(){
+bad.push(false)
+}
+for blk in f.blocks{
+for v in blk.insts{
+match f.values[v].def{
+DInst(i)=>{
+match i{
+ITupleGet(_,_)=>{}
+IField(_,_)=>{}
+ITag(_)=>{}
+IVariantField(_,_,_)=>{}
+IDrop(_)=>{}
+other=>{
+for u in sir.inst_uses(other){
+bad.set(u,true)
+}
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+match blk.term{
+some(t)=>{
+for u in sir.term_uses(t){
+bad.set(u,true)
+}
+}
+none=>{}
+}
+}
+bad
+}
+// The functions that return a plain aggregate in registers (`pairs`: those that return a pair already).
+fn agg_returns(cx:tyctx.Cx,funcs:List[sir.Func],needed:List[Int],m:Int,closure_targets:Set[Int],pairs:List[Bool])->List[Opt[Lay]]{
+var out:List[Opt[Lay]]=[]
+for _k in 0..funcs.len(){
+out.push(none)
+}
+if cx.no_regret{
+return out
+}
+for i in needed{
+if i!=m and not closure_targets.contains(i)and not pairs[i]{
+out.set(i,returns_agg(cx,funcs[i]))
+}
+}
+for i in needed{
+let f=funcs[i]
+var bad:Opt[List[Bool]]=none
+for blk in f.blocks{
+for r in blk.insts{
+match f.values[r].def{
+DInst(ICall(fid,_))=>{
+if out[fid].is_some(){
+if bad.is_none(){
+bad=some(agg_bad(f))
+}
+if bad.unwrap()[r]{
+out.set(fid,none)
+}
+}
+}
+DInst(_)=>{}
+DParam(_,_)=>{}
+}
+}
+}
+}
+out
+}
+fn no_aggs(n:Int)->List[Opt[Lay]]{
+var out:List[Opt[Lay]]=[]
+for _k in 0..n{
+out.push(none)
+}
+out
+}
+// `f` with the plain aggregates it returns and receives in registers (`agg_returns`): a returned aggregate is not built, `pair.retn:CODES(parts)` puts the parts
+// in the return registers at the end of the block (and the block returns the first part, which the instruction has already put there); a call of such a function
+// has the type `()` and is followed by `pair.cap:CODE(call)`, one for each distinct part that is read, which the code generator makes in one parallel move
+// with the call; each get of a part becomes that value, wherever it is, and a `drop` of the result goes.
+fn agg_form(cx:tyctx.Cx,f:sir.Func,me:Int,aggs:List[Opt[Lay]])->sir.Func{
+let nv=f.values.len()
+var any=aggs[me].is_some()
+for v in 0..nv{
+match f.values[v].def{
+DInst(ICall(fid,_))=>{
+if aggs[fid].is_some(){
+any=true
+}
+}
+DInst(_)=>{}
+DParam(_,_)=>{}
+}
+}
+if not any{
+return f
+}
+var uses:List[Int]=[]
+var is_ret:List[Bool]=[]
+for _v in 0..nv{
+uses.push(0)
+is_ret.push(false)
+}
+for blk in f.blocks{
+for v in blk.insts{
+match f.values[v].def{
+DInst(i)=>{
+for u in sir.inst_uses(i){
+uses.set(u,uses[u]+1)
+}
+}
+DParam(_,_)=>{}
+}
+}
+match blk.term{
+some(t)=>{
+for u in sir.term_uses(t){
+uses.set(u,uses[u]+1)
+}
+match t{
+TReturn(v)=>is_ret.set(v,true)
+_=>{}
+}
+}
+none=>{}
+}
+}
+var g=f
+var map:List[Int]=[]
+var hoisted:List[Bool]=[]
+for v in 0..nv{
+map.push(v)
+hoisted.push(false)
+}
+var caps:Map[Int,List[Int]]=Map.new()
+var capkey:Map[Str,Int]=Map.new()
+for v in 0..nv{
+match f.values[v].def{
+DInst(i)=>{
+var x=-1
+var code=-1
+match i{
+ITupleGet(a,k)=>{
+x=a
+code=agg_slot(f,aggs,a,0,k)
+}
+IField(a,k)=>{
+x=a
+code=agg_slot(f,aggs,a,0,k)
+}
+ITag(a)=>{
+x=a
+if call_lay(f,aggs,a).is_some(){
+code=0
+}
+}
+IVariantField(a,vi,k)=>{
+x=a
+code=agg_slot(f,aggs,a,vi,k)
+}
+_=>{}
+}
+if code>=0{
+hoisted.set(v,true)
+if uses[v]>0{
+let key="{x}|{code}|{cx.show(f.values[v].ty)}"
+match capkey.get(key){
+some(c)=>map.set(v,c)
+none=>{
+capkey.insert(key,v)
+g.values[v].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("pair.cap:{code}",[x]))
+var l:List[Int]=[]
+match caps.get(x){
+some(old)=>l=old
+none=>{}
+}
+l.push(v)
+let _o=caps.insert(x,l)
+}
+}
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+let lay_me=aggs[me]
+for b in 0..f.blocks.len(){
+var out:List[Int]=[]
+for v in f.blocks[b].insts{
+var keep=true
+if hoisted[v]{
+keep=false
+}
+match f.values[v].def{
+DInst(IDrop(x))=>{
+if call_lay(f,aggs,x).is_some(){
+keep=false
+}
+}
+DInst(ITuple(_))=>{
+if lay_me.is_some()and is_ret[v]{
+keep=false
+}
+}
+DInst(IStruct(_,_))=>{
+if lay_me.is_some()and is_ret[v]{
+keep=false
+}
+}
+DInst(IVariant(_,_,_))=>{
+if lay_me.is_some()and is_ret[v]{
+keep=false
+}
+}
+DInst(ICall(fid,_))=>{
+if aggs[fid].is_some(){
+g.values[v].ty=types.Ty.TUnit
+out.push(v)
+keep=false
+match caps.get(v){
+some(cs)=>{
+for c in cs{
+out.push(c)
+}
+}
+none=>{}
+}
+}
+}
+DInst(_)=>{}
+DParam(_,_)=>{}
+}
+if keep{
+out.push(v)
+}
+}
+match lay_me{
+some(lay)=>{
+match f.blocks[b].term{
+some(TReturn(t))=>{
+var args:List[Int]=[]
+var codes:List[Int]=[]
+let at=f.values[t].at
+match f.values[t].def{
+DInst(ITuple(xs))=>{
+for j in 0..xs.len(){
+args.push(xs[j])
+codes.push(lay.fields[0][j])
+}
+}
+DInst(IStruct(_,xs))=>{
+for j in 0..xs.len(){
+args.push(xs[j])
+codes.push(lay.fields[0][j])
+}
+}
+DInst(IVariant(_,vi,xs))=>{
+g.values.push(sir.ValueData{ty:types.Ty.TInt(types.IntTy.I64),def:sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KInt(vi))),at:at})
+let tag=g.values.len()-1
+out.push(tag)
+args.push(tag)
+codes.push(0)
+for j in 0..xs.len(){
+args.push(xs[j])
+codes.push(lay.fields[vi][j])
+}
+}
+DInst(_)=>{}
+DParam(_,_)=>{}
+}
+var name="pair.retn:"
+for j in 0..codes.len(){
+if j>0{
+name=name+","
+}
+name=name+"{codes[j]}"
+}
+g.values.push(sir.ValueData{ty:types.Ty.TUnit,def:sir.ValueDef.DInst(sir.Inst.IBuiltin(name,args)),at:at})
+out.push(g.values.len()-1)
+g.blocks[b].term=some(sir.Term.TReturn(args[0]))
+}
+_=>{}
+}
+}
+none=>{}
+}
+g.blocks[b].insts=out
+}
+for v in nv..g.values.len(){
+map.push(v)
+}
+for b in 0..g.blocks.len(){
+for v in g.blocks[b].insts{
+match g.values[v].def{
+DInst(i)=>g.values[v].def=sir.ValueDef.DInst(opt.remap_inst(i,map))
+DParam(_,_)=>{}
+}
+}
+match g.blocks[b].term{
+some(t)=>g.blocks[b].term=some(opt.remap_term(t,map))
+none=>{}
+}
+}
+g
+}
+// The layout of the aggregate that the call `x` returns in registers, if it is one.
+fn call_lay(f:sir.Func,aggs:List[Opt[Lay]],x:Int)->Opt[Lay]{
+match f.values[x].def{
+DInst(ICall(fid,_))=>aggs[fid]
+DInst(_)=>none
+DParam(_,_)=>none
+}
+}
+// The slot of field `k` of variant `vi` of what the call `x` returns (-1: `x` is not such a call).
+fn agg_slot(f:sir.Func,aggs:List[Opt[Lay]],x:Int,vi:Int,k:Int)->Int{
+match call_lay(f,aggs,x){
+some(l)=>{
+if vi<l.fields.len()and k<l.fields[vi].len(){
+l.fields[vi][k]
+}else{
+-1
+}
+}
+none=>-1
+}
 }
 fn no_pairs(n:Int)->List[Bool]{
 var pairs:List[Bool]=[]
@@ -8467,6 +9039,25 @@ self.into(RCX,args[1])
 self.a.shift_cl(x64.SH_ROR,size,RAX)
 self.store(v,RAX)
 }
+return
+}
+if name.starts_with("pair.cap:"){
+return
+}
+if name.starts_with("pair.retn:"){
+let codes=name.byte_slice(10,name.byte_len()).split(",")
+var mvs:List[(Loc,Loc,Mv)]=[]
+for j in 0..args.len(){
+var code=codes[j].int()
+if self.cx.agg_mut==1 and code<2{
+code=1-code
+}else if self.cx.agg_mut==2 and code>=8 and code<10{
+code=17-code
+}
+mvs.push((ret_loc(code),self.loc[args[j]],self.mv(args[j])))
+}
+self.parallel_moves(mvs)
+self.ret_done=true
 return
 }
 match name{
@@ -12662,7 +13253,7 @@ parts.join("")
 // The machine code of a file, in the format of `siq code`: `F name` and the hex of each function's
 // bytes, then `T offset message` per trap site; or `U name: reason` for each unsupported function.
 // With `rt` the program is compiled with the runtime for Linux, as `siq code --rt` does: see `dump_rt`.
-pub fn dump(prog:(List[sir.Func],tyctx.Cx,Opt[Int]),src:Str,rt:Bool)->Res[Str,Str]!fs{
+pub fn dump(prog:(List[sir.Func],tyctx.Cx,Opt[Int]),src:Str,rt:Bool)->Res[Str,Str]!fs!env{
 let cx=prog.1
 let funcs=prog.0
 if rt{
@@ -12784,7 +13375,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),tm:timing.off(),stubs:Map.new()}
+var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),tm:timing.off(),stubs:Map.new()}
 return g
 }
 // Bit of the `passes` of `siq build` that turns on the register allocation checker (`--verify-regs`); `build.sq` takes it out before the passes see it.
@@ -13089,14 +13680,17 @@ Ident(n)=>n=="c"
 _=>false
 }
 }
-pub fn compile_native(cx0:tyctx.Cx,funcs:List[sir.Func],m:Int,libs:Map[Str,Str],wanted:Int,check_leaks:Bool,files:List[sir.SrcFile],flat:Bool,regs:Bool)->Res[Native,List[Str]]{
+pub fn compile_native(cx0:tyctx.Cx,funcs:List[sir.Func],m:Int,libs:Map[Str,Str],wanted:Int,check_leaks:Bool,files:List[sir.SrcFile],flat:Bool,regs:Bool)->Res[Native,List[Str]]!env{
 compile_native_timed(cx0,funcs,m,libs,wanted,check_leaks,files,flat,regs,timing.off())
 }
 /// `compile_native` with the stages marked on `tm` (`siq build --time-passes`).
-pub fn compile_native_timed(cx0:tyctx.Cx,funcs:List[sir.Func],m:Int,libs:Map[Str,Str],wanted:Int,check_leaks:Bool,files:List[sir.SrcFile],flat:Bool,regs:Bool,tm:timing.Timer)->Res[Native,List[Str]]{
+pub fn compile_native_timed(cx0:tyctx.Cx,funcs:List[sir.Func],m:Int,libs:Map[Str,Str],wanted:Int,check_leaks:Bool,files:List[sir.SrcFile],flat:Bool,regs:Bool,tm:timing.Timer)->Res[Native,List[Str]]!env{
 tm.lap(timing.OTHER)
 var cx=cx0
 cx.flat_lists=flat and flat_target(wanted)
+cx.no_regret=env.get("SIQ_NO_REGRET").unwrap_or("")=="1"
+let mutant=env.get("SIQ_AGG_MUTANT").unwrap_or("")
+cx.agg_mut=if mutant=="swap_int"{1}else if mutant=="swap_float"{2}else{0}
 // An iOS app is the macOS program with the output of `runtime.emit_ios_log`.
 let app=wanted==TARGET_IOS_APP
 let target=if app{TARGET_MACOS}else{wanted}
@@ -13203,6 +13797,7 @@ for e in lib_exports{
 let _new=no_pair.insert(e.1)
 }
 let pairs=pair_returns(funcs,needed,m,no_pair)
+let aggs=agg_returns(cx,funcs,needed,m,no_pair,pairs)
 var g=new_gen(cx,funcs,true,libs,target)
 g.tm=tm
 g.rc_on=regs
@@ -13326,7 +13921,7 @@ if funcs[k].marks.any(|m|m.0=="naked"){
 // A `@naked` function (9.637): its text is the code, with no prologue, no frame and no epilogue.
 g.emit_naked(funcs[k])
 }else{
-g.begin(native_form(funcs[k],k,pairs,cx))
+g.begin(agg_form(cx,native_form(funcs[k],k,pairs,cx),k,aggs))
 tm.lap(timing.CG_FRAME)
 g.emit_function()
 }

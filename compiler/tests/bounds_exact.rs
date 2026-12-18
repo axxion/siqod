@@ -97,7 +97,7 @@ fn table() -> Vec<(&'static str, String, f64, bool)> {
         "struct P { x: Float, y: Float }\nfn make(a: Buf[Float]) -> P {\n    var s = 0.0\n    for i in 0..a.len() {\n        s = s + a[i]\n    }\n    P { x: s, y: s }\n}\npub fn kernel(a: Buf[Float]) -> Float /*NA*/ {\n    let p = make(a)\n    p.x + p.y\n}\n",
         "    bench.black_box(kernel(a))",
         0.0,
-        false,
+        true,
     );
     add(
         "a struct made by a small callee that is inlined",
@@ -226,7 +226,7 @@ pub fn kernel(x: Int) -> Int /*NA*/ {
         "fn three(x: Float) -> (Int, Float, Float) {\n    var a = x\n    var b = x\n    for _i in 0..4 {\n        a = a * 1.5 + b\n        b = b * 0.5 - a\n    }\n    (3, a, b)\n}\npub fn kernel(x: Float) -> Float /*NA*/ {\n    let (n, a, b) = three(x)\n    let (m, c, d) = three(a)\n    n.to[Float]() + m.to[Float]() + a + b + c + d\n}\n",
         "    bench.black_box(kernel(bench.black_box(2.5)))",
         0.0,
-        false,
+        true,
     );
     add(
         "a struct handed down a recursion",
@@ -316,7 +316,7 @@ fn block_table() -> Vec<(&'static str, String, f64, bool)> {
         "a struct made outside the block by a call that is not inlined",
         "struct P { x: Float, y: Float }\nfn make(a: Buf[Float]) -> P {\n    var s = 0.0\n    for i in 0..a.len() {\n        s = s + a[i]\n    }\n    P { x: s, y: s }\n}\npub fn kernel(a: Buf[Float]) -> Float {\n    let p = make(a)\n    var t = p.x\n    /*NA*/ {\n        for i in 0..a.len() {\n            t = t + a[i]\n        }\n    }\n    t\n}\n",
         call,
-        1.0,
+        0.0,
         true,
     );
     add(
@@ -324,14 +324,14 @@ fn block_table() -> Vec<(&'static str, String, f64, bool)> {
         "struct P { x: Float, y: Float }\nfn make(a: Buf[Float]) -> P {\n    var s = 0.0\n    for i in 0..a.len() {\n        s = s + a[i]\n    }\n    P { x: s, y: s }\n}\npub fn kernel(a: Buf[Float]) -> Float {\n    var t = 0.0\n    /*NA*/ {\n        let p = make(a)\n        t = p.x + p.y\n    }\n    t\n}\n",
         call,
         0.0,
-        false,
+        true,
     );
     add(
         "the same struct, made by a private function the block calls",
         "struct P { x: Float, y: Float }\nfn make(a: Buf[Float]) -> P {\n    var s = 0.0\n    for i in 0..a.len() {\n        s = s + a[i]\n    }\n    P { x: s, y: s }\n}\nfn twice(a: Buf[Float]) -> Float {\n    let p = make(a)\n    p.x + p.y\n}\npub fn kernel(a: Buf[Float]) -> Float {\n    var t = 0.0\n    /*NA*/ {\n        for _i in 0..a.len() {\n            t = t + twice(a)\n        }\n    }\n    t\n}\n",
         call,
         0.0,
-        false,
+        true,
     );
     add(
         "an Opt kept across the iterations of a loop in the block",

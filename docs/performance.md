@@ -3164,3 +3164,34 @@ The R48 report puts flat-slot scalar replacement of tuples and small variants fi
 | with a rule that inlines small callees returning an aggregate that is taken apart (dropped) | 36,716 |
 
 Nothing was built, so there are no time tables; the golden `a_result_and_an_enum_that_stay_in_one_function_are_not_allocated` (`compiler/tests/opt.rs`) keeps a local `Res` with `?` and a local enum free of allocation. What would remove more is a register return for float pairs, triples and variants (the ABI step of the report).
+
+## 9.739: small plain aggregates returned in registers (2026-12-18)
+
+A function that returns a tuple, a struct or a variant of numbers, `Bool`s, `Char`s and enums without payload (at most four words, the tag of a variant one of them) gives it back in rax, rdx, rcx, r10 (integers, tag first) and xmm0 to xmm3 (floats); the caller takes the parts it reads out in one move with the call and the object is never built (`codegen.agg_returns`, `agg_form`; the design and what it leaves alone are in docs/tasks.md 9.739). `SIQ_NO_REGRET=1` is the build without it. Windows x86-64, the machine loaded by other work (the times of one run vary by 10 to 20 percent; minima of 7 interleaved runs where a time is given).
+
+Allocations (`siq bench --json` of the std.ui editor of the demos with `appkit`, setup plus one frame; the same program on the compiler built from origin main and on the one with the change):
+
+| | origin main | with the change | with `SIQ_NO_REGRET=1` |
+|---|---:|---:|---:|
+| setup (`warmup`) | 41,484 | 26,145 | 41,484 |
+| setup plus one frame | 58,215 | 36,578 | 58,215 |
+| bytes, setup plus one frame | 31,778,204 | 30,393,404 | 31,778,204 |
+
+The 21,600 allocations fewer are the `(Float, Float)` of `gfx.Transform.apply` (8 calls, none inlined on origin main: `siq sir src/main.sq --opt`) and the `Opt[Int]` of a few library functions. The 36,716 that 9.738 gives for origin main does not reproduce here; the 54,434 of the older `bin/siq.exe` on the same program does (the same method). What the editor still returns on the heap: aggregates with a heap field (`Res[gfx.Font, Str]`, `(Float, gfx.Canvas)`, the structs `ui_field.Edit`, `gfx.Image`, `ui_paint.Pt`), more than four words (`gfx.Transform`), the result of a call that is passed on (returned, jumped or stored) and the functions that are closure targets: that is the next lever, 101 of the 387 return sites of the optimized editor by shape.
+
+Everything else, from the same compiler pair:
+
+| measurement | origin main | with the change |
+|---|---:|---:|
+| allocations of the ten programs of `bench/ai-written` (`siq profile --allocs`, sizes divided by 500) | equal | equal |
+| `bench/ai-written`, ten programs, 7 interleaved runs, minimum (sizes divided by 8): ratio new / old | | 0.93 to 1.08, the machine's noise; the images are the same size |
+| `bench/perf`, 33 programs, 5 runs, minimum: median of the ratios new / old | | 1.010 (programs of 5 to 20 ms vary by 20 percent) |
+| the compiler building itself (`siq build` in `selfhost/`, minimum of 7 interleaved runs): wall | 59.5 s | 60.6 s (+1.7 percent) |
+| the same, processor time | 57.2 s | 59.3 s (+3.7 percent) |
+| the same on the quiet minutes of an earlier run (3 runs): wall | 48.3 s | 48.8 s (+1.0 percent; 47.4 s with `SIQ_NO_REGRET=1`) |
+| image of the compiler | 34,856,960 bytes | 35,085,824 bytes (+0.66 percent, the change and the work of others since) |
+| stage 2 = stage 3 | yes | yes |
+
+The build time of the compiler is inside the noise of the machine but the processor-time minimum is a little over the 3 percent that the task allows; the phases of the build that the change does not touch (effects, optimizer) move with the load in the same direction, and a build of the compiler by itself with the register returns off (`SIQ_NO_REGRET=1`) is 3 percent faster in the quiet run, so a few percent of it may be real (more moves around the calls of the functions the compiler returns small aggregates from); measure again on a quiet machine before relying on the figure.
+
+Checked: `--verify-regs --check-leaks` on the build of the whole compiler; 1,020 programs of `compiler/tests/fuzz/aggret.py` (shapes of two to four parts of `Int`, `Float` and `Bool`, structs, enums, `Opt`, `Res`, 11 arguments, recursion, function values and closures over the same function, a result held across calls) on the interpreter, native with and without the optimizer, `--check-leaks`, `--verify-regs` and `SIQ_NO_REGRET=1`: 0 findings, and the wrong builds `SIQ_AGG_MUTANT=swap_int` and `swap_float` (the first two integer or float parts in each other's register) give other answers on 77 and 70 percent of them; 60 of them on `linux-arm64` and `linux-riscv64` under qemu, with and without the optimizer, 240 runs, equal; the Mac (AArch64 native): `agg_ret`, `bounds_exact`, `native`, `opt`, `rc`, `f32_single`, `regs_probe`, `fuzz_diff` green.
