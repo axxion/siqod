@@ -290,7 +290,7 @@ const TRAP_WORDS: [(&str, &str); 41] = [
     ("convert-neg", "-1 does not fit in U64"),
     ("convert-u64", "12000000000000000000 does not fit in Int"),
     ("convert-float", "a float does not fit in Int"),
-    ("unwrap-err", "called `unwrap` on an error"),
+    ("unwrap-err", "called `unwrap` on an error: bad"),
     ("assert-msg", "assertion failed: not two"),
     ("panic", "went wrong at 3"),
     ("array-oob", "index 7 out of bounds for length 3"),

@@ -57,6 +57,17 @@ subsampling   "gray"  "4:4:4"  "4:2:2" (half the width)  "4:2:0"  "4:4:0" (half 
 err       Bad(why) (not a JPEG, a broken header or table)   Truncated (the data ends early)   Unsupported(why) (a valid kind that is not read)
 ```
 
+- Types: `jpeg.Info { width: Int, height: Int, components: Int, progressive: Bool, subsampling: Str }` (`components` is 1 or 3 for a file `decode` reads; the decoded image has no such field). `png.Image { width: Int, height: Int, rgba: Buf[U8] }` is what `jpeg.decode` and `png.decode` give: `width * height * 4` bytes in rows from the top, red, green, blue, alpha (255, not premultiplied), pixel (x, y) at `(y * width + x) * 4`. A `U8` does not add as an `Int` and traps past 255: widen each one first (`img.rgba[i].to[Int]()`). `img.rgba.to_bytes()` is a `Bytes`, and a `Bytes` where a `Buf[U8]` is wanted is `b.to_buf()` (`siq topic bytes`).
+
+```siqod
+use std.jpeg
+
+fn brightness(img: png.Image, x: Int, y: Int) -> Int {
+    let at = (y * img.width + x) * 4
+    img.rgba[at].to[Int]() + img.rgba[at + 1].to[Int]() + img.rgba[at + 2].to[Int]()
+}
+```
+
 - Read: baseline and extended sequential (SOF0, SOF1) and progressive (SOF2) images of 8-bit samples, Huffman coding; gray, YCbCr and RGB (see below); sampling factors 1 to 4 whose ratios are whole numbers (4:4:4, 4:2:2, 4:2:0, 4:4:0, 4:1:1, a luma of 2 by 2 over chroma of 1 by 2, ...); interleaved and one-component scans; restart intervals; 8-bit and 16-bit quantization tables; JFIF, EXIF, ICC and comment segments (skipped).
 - Refused as `Unsupported(why)`: arithmetic coding (SOF9 to SOF15, DAC), lossless (SOF3), hierarchical (SOF5 to SOF7, DHP), 12-bit samples, two or four components (CMYK and YCCK photographs from some scanners and Photoshop files), a height given by a DNL marker. `info` reads two and four components (`components`), `decode` refuses them.
 - Colour: a JFIF file is YCbCr. Else an Adobe marker says it (transform 0 is RGB, 1 YCbCr); else the component numbers `R`, `G`, `B` mean RGB; else YCbCr. This is libjpeg's rule. Gray gives equal red, green and blue. Alpha is always 255.

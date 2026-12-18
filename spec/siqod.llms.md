@@ -13,7 +13,7 @@ print(a)
 
 Top-level statements are the body of `main` (then no `fn main`); items may come before or after.
 
-- A file is a module. `main` is the entry point; it needs no `pub` or effect list. `siq run file.sq -- args`, `siq build file.sq` (`--target wasm`: `siq topic targets`).
+- A file is a module. `main` is the entry point; it needs no `pub` or effect list. `siq run f.sq -- args`, `siq build f.sq` (`--target wasm`: `siq topic targets`).
 - Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max`, `abs(n)`, `gcd`, `pow(n,e)`; a local may take these names. Core's modules need no `use` (`fs.read_text(p)`); others need `use std.<module>` (`module.name`). Packages: `siq topic packages`.
 - No semicolons: a newline ends a statement; a line continues when it ends with an operator, `,`, `=`, `->` or `=>`, or the next starts with `.`. Braces delimit blocks. Write every block compact (`siq fmt` makes it): no indentation, no blank lines, a space only where two tokens would merge (`a+b==c`, `}else{`).
 
@@ -279,7 +279,7 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `abs(n)`. A
 | Module | Members |
 |---|---|
 | `std.io` | `print(text)`, `eprint(text)`, `write(text)`, `read_line() -> Opt[Str]`, `read_all()`, `lines()`; `!stdio` |
-| `std.proc` | `exit(code)`; a `main` may return an `Int` (the status) or a `Res` (status 1 on `err`) |
+| `std.proc` | `exit(code)`; `main` may return an `Int` (the status) or a `Res` (1 on `err`) |
 | `std.env` | `args() -> List[Str]`, `get(name) -> Opt[Str]` |
 | `std.fs` | `read_text`, `write_text`, `append_text`, `read_bytes`, `write_bytes`, `remove`, `create_dir`, `list_dir` (all `Res[_, fs.Err]`), `exists(path) -> Bool`; `rename`, `copy`, `metadata`, `fs.Err`, `env.data_dir(app)`: `siq topic files` |
 | `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (`!time`); `time.Duration.from_secs(n)`, `d.millis()` |
@@ -289,7 +289,7 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `abs(n)`. A
 | `std.net` | `connect(host, port)`, `listen(host, port)`, `l.accept()`, `c.read_line()`: `siq topic net`/`netplay` |
 | `std.http` | `get(url)`, `post(url, text)` -> `Res[http.Response, _]` (`status`, `text()`); `http.listen(host, port)?.serve(\|req\| http.reply(200, text))` |
 
-A window (`!ui`): `std.window`, `std.ui`, `siq topic window`. Sound (`!audio`): `siq topic audio`; gamepads: `siq topic input`. Also `std.url`, `base64`, `hash`, `csv`, `regex`, `date`, `cli`, `log`, `compress`, `png`, `template`, `crypto`, `tls` (`siq topic text`); `siq api std.x` lists a module.
+A window (`!ui`): `std.window`, `std.ui`, `siq topic window`. Sound (`!audio`): `siq topic audio`; gamepads: `siq topic input`. Also `std.url`, `base64`, `hash`, `csv`, `date`, `cli`, `log`, `compress`, `png`, `template`, `crypto`, `tls` (`siq topic text`), `regex` (`siq topic regex`); `siq api std.x` lists a module.
 
 ## Low level
 

@@ -60,7 +60,7 @@ area(Shape.Rect{w:p.x,h:2})
 - A `pub` function lists all its effects after the return type: `fn f()->Str!fs` (`!stdio !fs !net !env !time !async`; `!io` is the first six; `!panic` inferred).
 - `test"name"{ assert f(1)==2 }` (`siq test f.sq`).
 
-Library (more: `siq api std.x`, `siq topic collections|text`); methods keep `()`, the lists omit it:
+Library (more: `siq api std.x`, `siq topic collections|text|regex`); methods keep `()`, the lists omit it:
 
 ```
 List: len is_empty push pop get contains insert remove sort sorted reversed unique counts runs map filter any all count fold sum prod join(sep) first last enumerate zip take drop chunks flat_map max_by min_by sort_by min max xs[i]

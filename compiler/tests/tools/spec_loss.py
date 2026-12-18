@@ -55,6 +55,11 @@ REWORDED = [
     ("`(a,b)=(b,a)`, `for (i,x) in xs.enumerate()`", "siqod.llms.md, Common mistakes (the second row, spaces after the commas)"),
     ("xs.for_each(|x| n+=x)", "siqod.llms.md writes `xs.for_each(|x| total += x)`"),
     ("a kept one (stored, spawned) copies it (E0483)", "siqod.llms.md: a kept closure (stored, returned, `s.spawn`, in a `let`) copies it: E0483"),
+    # 9.810 (the first-try findings of an outside run: a regex sheet, room for its pointer in the full reference).
+    ("`siq run file.sq -- args`, `siq build file.sq`", "siqod.llms.md writes `siq run f.sq -- args`, `siq build f.sq` (the core has the same line with `f.sq`)"),
+    ("a `main` may return an `Int` (the status) or a `Res` (status 1 on `err`)", "siqod.llms.md: `main` may return an `Int` (the status) or a `Res` (1 on `err`)"),
+    ("`csv`, `regex`, `date`, `cli`", "siqod.llms.md: the same modules, `regex` last with its own pointer (`siq topic regex`)"),
+    ("Library (more: `siq api std.x`, `siq topic collections|text`)", "core.md: the same line, `collections|text|regex`"),
     # 9.448 to 9.452 (the sheet after run 2: every cut has a census number in docs/eval-run2.md and the Log).
     ("\\n \\t \\\\ \\\"", "siqod.llms.md lists the escapes (`\\n \\r \\t \\0 \\\\ \\\" \\'`); the core keeps `\\{` (14, 5, 0 and 6 of the 120 programs of run 2 use `\\n`, `\\t`, `\\\\`, `\\\"`; no compile error of run 2 is an escape error)"),
     ("`max(a,b)`", "core.md and siqod.llms.md write `max` and `gcd` after `min(a,b)`: the same two arguments"),

@@ -8,7 +8,7 @@ print(s.upper())
 print(s.chars().filter(_.is_upper()).len())
 print("a  b c".split("").join("-"))
 print("{s.len()} {s.find("World").unwrap()}")
-print("x=\{1}")
+print("x=\{1} \{\}")
 print("1,2,3".split(",").ints().sum())
 print("snake_case".replace("_"," ").swapcase())
 ```
@@ -18,7 +18,7 @@ HELLO, WORLD
 2
 a-b-c
 12 7
-x={1}
+x={1} {}
 6
 SNAKE CASE
 ```
@@ -45,7 +45,7 @@ Char: is_digit() is_alpha() is_space() is_whitespace() is_upper() is_lower() upp
 
 - `@derive(Json)` is not needed: a type whose parts have a JSON form has one.
 
-Other text modules (`siq api std.x` lists each): `std.regex` (`siq topic regex`; `compile`, `find`, `replace`; write each backslash of a pattern twice (`"\\d"`; a single `\d` is kept as it is, with the warning W0010) and a count as `\{4}`: `regex.compile("\\d\{4}")` matches `2024`, while `{4}` unescaped in the text of `regex.compile` is E0006, with the fix `\{`; there is no raw string form), `std.csv` (`parse`, `write`, `parse_lines(text)`: `(first line from 1, fields)` for each record), `std.toml` (TOML 1.0 `parse`/`write`: `siq topic toml`), `std.json` (`parse`, `print`, `pretty(v, indent)` (one member a line, `indent` spaces a level, `{}` and `[]` when empty, keys in the value's order, 0 is `print`; parses back to the same value), `encode`, `decode[T]` with `@derive(Json)`: fields of numbers, `Bool`, `Str`, `Opt`, `List`, tuples, other derived types, `Map`/`OrdMap` (objects for `Str` keys, lists of `[key, value]` pairs otherwise) and `Set` (arrays); `json.Value` is `Null`, `Boolean(b)`, `Integer(n)` (a number written without fraction or exponent that fits `Int`: exact to the last digit, 2^53+1 and the extremes of `Int` survive parse, print, `encode` and `decode`; `U64` above `Int`'s range is a `Number`), `Number(x)` (the others: fractions, exponents, integers beyond `Int`; `Number(x)` still builds, but a `match` that lists every case needs an `Integer(n)` arm and a `Number` arm no longer sees integer text; `as_float()` and `as_int()` cover both; JSON has no infinity or NaN: `parse` refuses a number past 1.8e308, `print` and `encode` write `null` for a non-finite `Number`, `try_print` and `try_encode` give `Shape(path, ..)` instead, `save_json` is `Bad`), `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()`), `std.url` (`parse` refuses control bytes, space and `\` in the authority: percent-encode them), `std.base64`, `std.date` (`parse`, `iso()`), `std.template` (`render(text, data)`; tags `[[x.y]]`, `[[for x in xs]]`, `[[if x]]`, `[[else]]`, `[[end]]`; in a run of `[` the tag opens at the last two, so `[[[x]]:0]` is a `[`, the tag and `:0]`; `[['[[']]` writes `[[`), `std.cli` (`parse(spec, args())`), `std.log` (one line per call: line breaks and other control characters of a message are written `\n`, `\r`, `\u{..}`; 8 KiB at most, the rest is counted).
+Other text modules (`siq api std.x` lists each): `std.regex` (`siq topic regex`), `std.csv` (`parse`, `write`, `parse_lines(text)`: `(first line from 1, fields)` for each record; a file saved by Excel starts with a byte order mark, so `text.strip_prefix("\u{FEFF}")` first: written as the escape, since the character itself in a text is E0008), `std.toml` (TOML 1.0 `parse`/`write`: `siq topic toml`), `std.json` (`parse`, `print`, `pretty(v, indent)` (one member a line, `indent` spaces a level, `{}` and `[]` when empty, keys in the value's order, 0 is `print`; parses back to the same value), `encode`, `decode[T]` with `@derive(Json)`: fields of numbers, `Bool`, `Str`, `Opt`, `List`, tuples, other derived types, `Map`/`OrdMap` (objects for `Str` keys, lists of `[key, value]` pairs otherwise) and `Set` (arrays); `json.Value` is `Null`, `Boolean(b)`, `Integer(n)` (a number written without fraction or exponent that fits `Int`: exact to the last digit, 2^53+1 and the extremes of `Int` survive parse, print, `encode` and `decode`; `U64` above `Int`'s range is a `Number`), `Number(x)` (the others: fractions, exponents, integers beyond `Int`; `Number(x)` still builds, but a `match` that lists every case needs an `Integer(n)` arm and a `Number` arm no longer sees integer text; `as_float()` and `as_int()` cover both; JSON has no infinity or NaN: `parse` refuses a number past 1.8e308, `print` and `encode` write `null` for a non-finite `Number`, `try_print` and `try_encode` give `Shape(path, ..)` instead, `save_json` is `Bad`), `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()`), `std.url` (`parse` refuses control bytes, space and `\` in the authority: percent-encode them), `std.base64`, `std.date` (`parse`, `iso()`), `std.template` (`render(text, data)`; tags `[[x.y]]`, `[[for x in xs]]`, `[[if x]]`, `[[else]]`, `[[end]]`; in a run of `[` the tag opens at the last two, so `[[[x]]:0]` is a `[`, the tag and `:0]`; `[['[[']]` writes `[[`), `std.cli` (`parse(spec, args())`), `std.log` (one line per call: line breaks and other control characters of a message are written `\n`, `\r`, `\u{..}`; 8 KiB at most, the rest is counted).
 
 ```siqod
 use std.json

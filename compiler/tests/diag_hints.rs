@@ -371,6 +371,32 @@ fn a_regex_count_is_written_with_an_escaped_brace() {
     assert_eq!(common::codes(&single), ["W0010"]);
 }
 
+/// A narrow integer wanted as an `Int` (`a + b` of two `U8` as the result of a function returning `Int`): the patch converts each operand,
+/// because a sum converted at its end has trapped on overflow already (an outside run: `200 + 100` as a `U8`); the note says it. `Bytes`
+/// where a `Buf[U8]` is wanted is `.to_buf()`, the other way `.to_bytes()`.
+#[test]
+fn a_narrow_sum_is_widened_operand_by_operand_and_bytes_name_to_buf() {
+    let src = "fn add(a: U8, b: U8) -> Int {\n    a + b\n}\nfn main() {\n    print(add(200, 100))\n}\n";
+    let ds = common::check_json(src);
+    let d = ds.iter().find(|d| !d.get("fix").and_then(|f| f.as_array()).unwrap_or(&[]).is_empty()).expect("a diagnostic with a patch");
+    let fixed = patched(src, d);
+    assert!(fixed.contains("a.to[Int]() + b.to[Int]()"), "{fixed}");
+    assert_eq!(common::interp(&fixed).unwrap(), "300\n");
+    assert!(notes(d).iter().any(|n| n.contains("widen the operands first")), "{:?}", notes(d));
+    // Converting the sum at its end is what the old patch did: it still traps.
+    let late = src.replace("a + b", "(a + b).to[Int]()");
+    assert!(common::interp(&late).unwrap_err().contains("does not fit in U8"));
+    for (src, want, with) in [
+        ("fn f(b: Bytes) -> Buf[U8] {\n    b\n}\n", "to_buf", ".to_buf()"),
+        ("fn f(b: Buf[U8]) -> Bytes {\n    b\n}\n", "to_bytes", ".to_bytes()"),
+    ] {
+        let ds = common::check_json(src);
+        let d = &ds[0];
+        assert!(notes(d).iter().any(|n| n.contains(want)), "{:?}", notes(d));
+        assert!(patched(src, d).contains(&format!("b{with}")), "{}", patched(src, d));
+    }
+}
+
 /// The regression corpus of the first mistakes (`outsider/first_*.sq`, 9.657 to 9.660): where a fixture promises a patch (`// expect: fix`),
 /// `siq fix` (with `--all`, for the patches that are guesses) turns the program into one that checks, in at most three passes.
 #[test]
