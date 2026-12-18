@@ -1,64 +1,96 @@
-# SiqodOS Real-Hardware & VM Bring-Up Checklist
+# SiqodOS Real-Hardware & VM Bring-Up Checklist (Phase 13)
 
-> **STOP. Read this first.** Phase 11 was proven only under QEMU. On a real PC the NVMe probe writes sectors 0..31 of the first NVMe drive (this destroys a real partition table), the AHCI probe only skips disks whose first sector ends with 55 AA, and a missing virtio network card ends the boot before the shell. **Do not boot this image on any machine that holds data you care about, with any internal disk attached.** Use a machine with no internal disk, or remove every other drive, until the "no destructive default" fix (read-only probing by default) has landed and this notice is removed.
+> **DUR / STOP — SAFETY NOTICE (READ FIRST):**
+> - Do **not** write `siqodos.img` to any internal/system disk. Always verify the target USB stick's size and model before writing.
+> - **Disk Safety Status (P0 Complete):** Starting with Phase 13, SiqodOS NVMe, AHCI, and xHCI probes are **strictly READ-ONLY by default** on physical hardware (`NVME_RO_PROBE_OK`, `AHCI_RO_PROBE_OK`, `XHCI_RO_PROBE_OK`). Destructive `cas_fs` write tests run **only** on blank QEMU devices (`QEMU` / `QEMU HARDDISK` without a `0x55 0xAA` MBR/GPT signature) or when `\SQDIR001\WRITE.OK` is explicitly placed on the ESP.
+> - Even with P0 read-only guards active, **first-contact tests should still be run on a spare PC or with important internal disks unplugged/disabled in BIOS/UEFI** until you confirm `NVME_RO_PROBE_OK` / `AHCI_RO_PROBE_OK` on screen.
 
-
-Run these steps **only after** `bash os/tools/phase11_test.sh` passes under QEMU+OVMF.
-Do **not** write any image to a system disk; always double-check target device size and model before writing.
-
----
-
-## 1. First Real x86-64 PC (UEFI, 2015+ Intel or AMD)
-
-1. **Build the reproducible GPT image (in WSL Ubuntu):**
-   ```sh
-   bash os/tools/mkimage.sh siqodos.img
-   ```
-   Confirm `mkimage.sh` reports both Partition 1 (`FAT32 ESP` with `\EFI\BOOT\BOOTX64.EFI` and `\SQDIR001\*.elf`) and Partition 2 (`cas_fs` + `SQDIR001`). Do not convert unless testing a VM below.
-2. **Identify the spare USB stick and write the raw image:**
-   - **Windows:** Check disk number and exact size in Disk Management or PowerShell `Get-Disk`. Unplug any other USB drives. Write `siqodos.img` with Rufus (**DD Image** mode) or Win32DiskImager.
-   - **Linux:** Verify with `lsblk -o NAME,SIZE,MODEL,TRAN` (target `/dev/sdX`, **no partition number**), unmount partitions, and run:
-     ```sh
-     sudo umount /dev/sdX* 2>/dev/null || true
-     sudo dd if=siqodos.img of=/dev/sdX bs=4M status=progress conv=fsync
-     sync
-     ```
-3. **Configure UEFI firmware on the test PC:**
-   - Disable **Secure Boot** (image is unsigned; Secure Boot refusal is expected and verified separately).
-   - Disable **CSM / Legacy Boot** (pure UEFI 64-bit mode).
-   - Open the one-time boot menu (`F12`, `F8`, `F9`, or `Esc`) and select `UEFI: <USB stick name>`.
-4. **Record initial boot observations (take a photo of the screen):**
-   - Does the firmware splash hand off to the dark slate 8×16 SiqodOS GOP console?
-   - What is the **last visible line** on screen (e.g. `ACPI_MADT_CPUS=...`, `SMP_OK`, `ESP_ELF_LOAD_OK`, `SHELL_READY`)?
-   - Does the machine reach `SHELL_READY`, hang, or reboot (triple fault)?
-   - Note the native GOP resolution printed/observed.
-5. **If the screen stays black after the first line:**
-   - Retry on another display output (HDMI vs DisplayPort vs internal laptop panel) and record which output works.
-6. **Record target hardware inventory (from Windows Device Manager or Linux `lspci -nn`):**
-   - Machine maker, model, and BIOS/UEFI version.
-   - CPU model and physical/logical core count.
-   - Storage controller (NVMe vs SATA/AHCI PCI IDs).
-   - NIC chip (e.g. Intel I219/I225/82574 vs Realtek RTL8111/8125).
-   - Keyboard attachment (internal PS/2 i8042 vs USB HID) and xHCI controller name.
-7. **Verify SMP & input on silicon:**
-   - Compare `ACPI_MADT_CPUS=<N>` and the SMP online count against the CPU's real core count.
-   - Type `echo merhaba` and `ls` on the keyboard and confirm output appears on the GOP console.
-8. **Optional xHCI DbC:**
-   - Only if serial/GOP debugging is insufficient and a second PC + USB 3 A-to-A debug cable + DbC-capable chipset are available; otherwise rely on the GOP console and COM1 header.
+Run these steps **only after** `bash os/tools/phase13_test.sh` passes under QEMU+OVMF.
 
 ---
 
-## 2. Virtual Machine Platforms (Fresh VM: 2–4 CPUs, 1–4 GiB RAM, UEFI, Secure Boot OFF)
+## 10-Step First Real x86-64 PC Bring-Up Procedure
 
-- **Proxmox / KVM (`virt-manager` / `qm`):**
-  - Machine `q35`, OVMF UEFI, default **modern** `virtio-blk` and `virtio-net` (tests R35-a2 modern VirtIO-PCI transport).
-- **VirtualBox 7:**
-  - Convert: `VBoxManage convertfromraw siqodos.img siqodos.vdi` (or `qemu-img convert -f raw -O vdi siqodos.img siqodos.vdi`).
-  - Settings → System → **Enable EFI**; Storage → SATA (AHCI) controller (tests AHCI + ESP boot).
-- **VMware Workstation / Player:**
-  - New VM with firmware type **UEFI**, disk type **NVMe** or **SATA**, NIC `e1000e`.
-- **Hyper-V Generation 2 (Windows 11 Pro):**
-  - Convert: `qemu-img convert -f raw -O vhdx -o subformat=dynamic siqodos.img siqodos.vhdx`.
-  - Disable Secure Boot (or switch template to Microsoft UEFI Certificate Authority). Attach `.vhdx` to SCSI controller; boots to GOP shell via pre-exit ESP ELF loading (R35-a1) without needing VMBus storage.
-- **Cloud (AWS / GCP / Azure):**
-  - Deferred until cloud NIC drivers (ENA/gVNIC/netvsc) exist; do not deploy yet.
+### 1. Safety Block First
+- Confirm the test PC holds **no irreplaceable data** (or unplug/disable internal NVMe/SATA drives in UEFI setup for the very first boot).
+- Verify the build you flashed is Phase 13+ (read-only probes by default; never place `\SQDIR001\WRITE.OK` on the ESP when any disk with real data is attached).
+
+### 2. Pre-Flight UEFI Setup (Before Writing the USB Stick)
+- Enter UEFI/BIOS setup and verify:
+  - **Secure Boot:** OFF (image is unsigned)
+  - **CSM / Legacy Boot:** OFF (pure 64-bit UEFI)
+  - **SATA Mode:** `AHCI` (not RAID / Intel RST)
+  - **Intel VMD:** OFF (if present; otherwise SiqodOS will log `STORAGE_HIDDEN hint=RAID_CLASS_01_04`)
+  - **USB Legacy Keyboard Emulation:** leave as default (Phase 13 xHCI probe is read-only by default so it will not break BIOS SMM keyboard emulation)
+- Photograph the UEFI setup screens (**Boot**, **SATA/Storage**, **USB**).
+
+### 3. Hardware Inventory First (From Existing Windows or Linux)
+Before booting SiqodOS, save a text file with the machine's inventory (this decides which physical NIC driver is built next in P7):
+- **Linux:** `lspci -nn`, `lscpu`, `free -h`, `sudo dmidecode -t bios`
+- **Windows:** Device Manager Hardware IDs (`VEN_xxxx&DEV_xxxx`) for Storage (NVMe/AHCI), xHCI, and NIC; `systeminfo` for BIOS vendor/version and total RAM.
+- Explicitly note whether total RAM is **above 4 GiB** (Phase 13 logs `MEM_SUMMARY largest=... above4g_pages=...`).
+
+### 4. Screen Log Capture (Photograph, Do Not Rely on Memory)
+- Hold a phone flat and steady, capturing the **entire screen including the top-right Stage Banner** (`STAGE 01/10 .. STAGE 10/10`).
+- Take **three photos**:
+  1. First kernel lines (`[1 INFO] SiqodOS Phase 13...` or `[0 UEFI]` pre-exit ConOut)
+  2. ~10 seconds later
+  3. Final resting screen (`SHELL_READY` or where it stopped)
+- Note elapsed seconds from selecting the USB entry in the boot menu.
+- If the screen goes black or the PC reboots within 2 seconds, record that explicitly (after P2, any post-exit CPU fault prints a red `FAULT #XX RIP=... CR2=... ERR=... STG=...` box on screen).
+
+### 5. Read the Stage Banner (Not Just the Last Line)
+Read the fixed top-right **Stage Banner** and any red/amber `[ERR]` / `[WARN]` lines:
+
+| Stage Banner | Active Subsystem | If Stuck Here, Try Next |
+|---|---|---|
+| `STAGE 01/10 EARLY_IDT` | Early IDT / GOP init | Check if a red `FAULT` box appeared |
+| `STAGE 02/10 PCI_ENUM` | PCI bus 0..255 scan | Record last `pci:` line |
+| `STAGE 03/10 ACPI_WALK` | RSDP/XSDT/MADT/FADT/HPET/MCFG/DMAR | Check `ACPI_MADT_CPUS` & `ECAM_OK` |
+| `STAGE 04/10 NVME_PROBE` | Read-only NVMe Identify & sector 0 | Retry with NVMe disabled in BIOS if hung |
+| `STAGE 05/10 AHCI_PROBE` | Read-only AHCI BOHC/IDENTIFY/sector 0 | Check SATA mode is AHCI, not RAID |
+| `STAGE 06/10 XHCI_PROBE` | Read-only xHCI cap/xECP inspection | Should never hang (no HCRST by default) |
+| `STAGE 07/10 APIC_CALIB` | x2APIC/xAPIC + 10 ms LAPIC calibration | Check HPET/PM timer values on screen |
+| `STAGE 08/10 NET_PROBE` | VirtIO-net (soft-fails as `NET_NONE` on PC) | Expected `[WARN] NET_NONE` on real PC |
+| `STAGE 09/10 SMP_TEST` | `<0x9F000` trampoline + `<4G` CR3 SMP | Note `SMP_NCORE_ATOMIC_OK` or `SMP_PARTIAL` |
+| `STAGE 10/10 USER_ENTRY` | Scheduler test + Ring 3 `init` + `shell` | Look for `SHELL_READY` |
+
+### 6. Controlled Experiments (One Change Per Boot)
+1. **Boot A (Default Safe Mode):** Boot as built (`siqodos.img` written via `dd` or Rufus DD mode). Record all markers and photos.
+2. **Boot B (Keyboard Check):** At `SHELL_READY`, test typing `echo merhaba` and `ls` on the internal/PS/2 or USB keyboard; record which keyboard responds.
+3. **Boot C (Opt-In Probes — Only After A & B Are Recorded):**
+   - Add empty file `\SQDIR001\XHCI.ON` to test live xHCI USBLEGSUP handoff + scratchpads + Enable Slot.
+   - **Never** add `\SQDIR001\WRITE.OK` while any disk containing real data is connected.
+
+### 7. Hardware Result Matrix (Record One Row Per Machine in `os/HARDWARE_LIST.md`)
+Fill in every field from the screen photos and inventory:
+- Machine maker / model / BIOS vendor & version
+- GOP resolution & stride; RAM total & `above4g_pages`
+- `ACPI_MADT_CPUS` vs real logical cores; `SMP_*` marker
+- `ACPI_HPET_BASE`, `ACPI_PM_TMR`, `ACPI_BOOT_ARCH`, `DMAR_DRHD`, `ECAM_OK`
+- `X2APIC_OK` vs `XAPIC_OK`; `LAPIC_CALIB_OK ticks_per_ms`
+- PCI IDs (`vvvv:dddd`) for Storage, xHCI, and NIC
+- `NVME_RO_PROBE_OK` (model, NSZE, LBA size) / `AHCI_RO_PROBE_OK` / `XHCI_RO_PROBE_OK` (scratchpads, `legsup`)
+- Keyboard input working? (PS/2 / USB / none)
+- Reboots after 5 minutes? (Yes/No — verifies UEFI watchdog disarm)
+
+### 8. Do NOT Do on First Boot
+- Do **not** run `diskpart` or `dd` against any internal disk.
+- Do **not** flash BIOS/UEFI firmware.
+- Do **not** attempt xHCI DbC debugging on first boot (requires a second PC and a USB 3 Type-A-to-Type-A debug cable).
+
+### 9. Troubleshooting If Nothing Appears on Screen
+- Try another display output (HDMI vs DisplayPort vs internal laptop panel).
+- Try a different USB port (USB 2.0 vs USB 3.0; avoid external hubs).
+- If the motherboard has a physical COM1 serial header, connect a 115200 8N1 USB-UART adapter to capture the full serial log.
+
+### 10. Return Format
+Collect: (1) the three screen photos, (2) the saved hardware inventory text file (`lspci -nn` / Device Manager IDs), and (3) the filled matrix row from Step 7. This data directly drives the first physical NIC driver (P7) and USB HID keyboard completion (P9).
+
+---
+
+## Virtual Machine Platforms (Quick Reference)
+- **Proxmox / KVM:** Machine `q35`, OVMF UEFI, default modern `virtio-blk` + `virtio-net` (tests R35-a2).
+- **VirtualBox 7:** `qemu-img convert -f raw -O vdi siqodos.img siqodos.vdi`; Enable EFI + SATA AHCI.
+- **VMware Workstation / Player:** UEFI firmware, NVMe or SATA disk, `e1000e` NIC.
+- **Hyper-V Generation 2:** `qemu-img convert -f raw -O vhdx -o subformat=dynamic siqodos.img siqodos.vhdx`; Secure Boot OFF (boots to GOP shell via pre-exit ESP ELF loading).

@@ -1,0 +1,151 @@
+// P7: Physical NIC abstraction (`NetDev` trait) + Intel 82574L (`e1000e`) ring/register model
+// + host mocks for physical NICs QEMU cannot emulate (Intel I219, I225, Realtek RTL8168).
+pub const E1000E_REG_CTRL:U64=0x0000
+pub const E1000E_REG_STATUS:U64=0x0008
+pub const E1000E_REG_IMS:U64=0x00D0
+pub const E1000E_REG_IMC:U64=0x00D8
+pub const E1000E_REG_RCTL:U64=0x0100
+pub const E1000E_REG_TCTL:U64=0x0400
+pub const E1000E_REG_RDBAL:U64=0x2800
+pub const E1000E_REG_RDBAH:U64=0x2804
+pub const E1000E_REG_RDLEN:U64=0x2808
+pub const E1000E_REG_RDH:U64=0x2810
+pub const E1000E_REG_RDT:U64=0x2818
+pub const E1000E_REG_TDBAL:U64=0x3800
+pub const E1000E_REG_TDBAH:U64=0x3804
+pub const E1000E_REG_TDLEN:U64=0x3808
+pub const E1000E_REG_TDH:U64=0x3810
+pub const E1000E_REG_TDT:U64=0x3818
+pub const E1000E_REG_RAL0:U64=0x5400
+pub const E1000E_REG_RAH0:U64=0x5404
+pub const E1000E_STATUS_LU:U32=1<<1
+pub const E1000E_TX_CMD_EOP:U8=1<<0
+pub const E1000E_TX_CMD_IFCS:U8=1<<1
+pub const E1000E_TX_CMD_RS:U8=1<<3
+pub const E1000E_DESC_STATUS_DD:U8=1<<0
+pub const NIC_MMIO_GONE:U32=0xFFFFFFFF
+/// Unified physical/virtual NIC trait (P7) so the network stack does not hardcode VirtIO.
+pub trait NetDev{
+fn mac_bytes(self)->List[U8]
+fn link_up(self)->Res[Bool,Str]
+fn tx_frame(mut self,frame:List[U8])->Res[(),Str]
+fn rx_poll(mut self)->Res[Opt[List[U8]],Str]
+}
+/// Classify known physical PCI NIC vendor:device IDs for hardware inventory & driver selection.
+pub fn classify_physical_nic(vid:U16,did:U16)->Str{
+if vid==0x8086 and did==0x10D3{
+return"intel-82574L-e1000e"
+}
+if vid==0x8086 and(did==0x15B7 or did==0x15B8 or did==0x15BC or did==0x15BE or did==0x0D4E){
+return"intel-I219-e1000e"
+}
+if vid==0x8086 and(did==0x15F2 or did==0x15F3 or did==0x125B or did==0x125C){
+return"intel-I225/I226-igc"
+}
+if vid==0x10EC and(did==0x8168 or did==0x8125){
+return"realtek-RTL8168/8125"
+}
+if vid==0x1AF4 and(did==0x1000 or did==0x1041){
+return"virtio-net"
+}
+"unknown-nic"
+}
+/// Pure host-testable 82574L / I219 / I225 / RTL8168 ring mock implementing `NetDev`.
+pub struct MockPhysicalNic{
+pub chip:Str
+pub mac:List[U8]
+pub status_reg:U32
+pub ring_size:Int
+pub tx_tail:Int
+pub rx_head:Int
+pub rx_queue:List[List[U8]]
+pub tx_count:Int
+}
+pub fn new_mock_nic(chip:Str,mac:List[U8],ring_size:Int)->Res[MockPhysicalNic,Str]{
+if mac.len()!=6 or ring_size<4{
+return err("invalid NIC mac or ring size")
+}
+ok(MockPhysicalNic{
+chip:chip,
+mac:mac,
+status_reg:E1000E_STATUS_LU,
+ring_size:ring_size,
+tx_tail:0,
+rx_head:0,
+rx_queue:[],
+tx_count:0,
+})
+}
+impl NetDev for MockPhysicalNic{
+fn mac_bytes(self)->List[U8]{
+self.mac
+}
+fn link_up(self)->Res[Bool,Str]{
+if self.status_reg==NIC_MMIO_GONE{
+return err("NIC MMIO all-ones (device unplugged or bus error)")
+}
+ok((self.status_reg&E1000E_STATUS_LU)!=0)
+}
+fn tx_frame(mut self,frame:List[U8])->Res[(),Str]{
+if self.status_reg==NIC_MMIO_GONE{
+return err("NIC MMIO gone during TX")
+}
+if frame.len()<14 or frame.len()>1518{
+return err("Ethernet frame length out of bounds")
+}
+self.tx_tail=(self.tx_tail+1)%self.ring_size
+self.tx_count+=1
+ok(())
+}
+fn rx_poll(mut self)->Res[Opt[List[U8]],Str]{
+if self.status_reg==NIC_MMIO_GONE{
+return err("NIC MMIO gone during RX")
+}
+if self.rx_queue.is_empty(){
+return ok(none)
+}
+let pkt=self.rx_queue[0]
+var rest:List[List[U8]]=[]
+var i=1
+while i<self.rx_queue.len(){
+rest.push(self.rx_queue[i])
+i+=1
+}
+self.rx_queue=rest
+self.rx_head=(self.rx_head+1)%self.ring_size
+ok(some(pkt))
+}
+}
+test"P7: e1000e/I219/I225/RTL8168 classification, ring wrap, link flap, and all-ones MMIO gone"{
+assert classify_physical_nic(0x8086,0x10D3)=="intel-82574L-e1000e"
+assert classify_physical_nic(0x8086,0x15B7)=="intel-I219-e1000e"
+assert classify_physical_nic(0x8086,0x15F3)=="intel-I225/I226-igc"
+assert classify_physical_nic(0x10EC,0x8168)=="realtek-RTL8168/8125"
+for chip in["intel-82574L-e1000e","intel-I219-e1000e","intel-I225/I226-igc","realtek-RTL8168/8125"]{
+var nic=new_mock_nic(chip,[0x52,0x54,0x00,0x12,0x34,0x56],4).unwrap()
+assert nic.link_up().unwrap()
+var frame:List[U8]=[]
+var i=0
+while i<60{
+frame.push((i&0xFF).to[U8]())
+i+=1
+}
+// Wrap TX ring 3 times
+var k=0
+while k<12{
+nic.tx_frame(frame).unwrap()
+k+=1
+}
+assert nic.tx_tail==0 and nic.tx_count==12
+// Link flap down then up
+nic.status_reg=0
+assert not nic.link_up().unwrap()
+nic.status_reg=E1000E_STATUS_LU
+assert nic.link_up().unwrap()
+// All-ones MMIO (device gone) -> error on link_up, tx, and rx
+nic.status_reg=NIC_MMIO_GONE
+assert nic.link_up().is_err()
+assert nic.tx_frame(frame).is_err()
+assert nic.rx_poll().is_err()
+}
+}

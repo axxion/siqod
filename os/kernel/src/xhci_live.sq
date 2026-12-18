@@ -1,9 +1,11 @@
-// Live Ring 0 xHCI 1.2 controller initialization, Enable-Slot command ring test,
-// USB port detection (e.g. `-device qemu-xhci -device usb-kbd`), and PS/2 fallback reporting.
+// Live Ring 0 xHCI 1.2 probe (P6: READ-ONLY by default on physical hardware to preserve
+// BIOS SMM keyboard emulation; runs USBLEGSUP handoff + scratchpad array + Enable Slot when
+// `\SQDIR001\XHCI.ON` opt-in or QEMU xHCI `0x1B36` is detected).
 use std.x86
 use mm.buddy
 use hw_model.xhci
 use pkg.pci_live
+use pkg.acpi_live
 fn r32(addr:U64)->U32!unsafe{
 unsafe{
 let p:Ptr[U32]=Ptr.from_addr(addr)
@@ -33,112 +35,171 @@ i+=1
 }
 }
 }
-/// Probe PCI for an xHCI controller (class 0C:03:30). If present, reset & start the controller,
-/// initialize DCBAA + Command Ring + Event Ring, issue an `Enable Slot` command TRB,
-/// and count connected USB ports. Returns `ok((true, slot_id, connected_ports))` if xHCI is ready,
-/// or `ok((false, 0, 0))` if no xHCI controller is attached (caller falls back to PS/2).
-pub fn probe_and_init_xhci(mut pm:buddy.BuddyPmm)->Res[(Bool,U8,Int),Str]!ring0!unsafe{
+/// Walk xHCI extended capabilities (`xECP`) to locate `USBLEGSUP` (cap ID 1), returning its MMIO offset or 0.
+fn find_usblegsup_off(bar0:U64,hccparams1:U32)->U64!unsafe{
+var off=xhci.xhci_xecp_byte_offset(hccparams1)
+var hops=0
+while off!=0 and hops<32{
+let cap=r32(bar0+off)
+if cap==0xFFFFFFFF{
+return 0
+}
+let cid=(cap&0xFF).to[U8]()
+if cid==xhci.XHCI_EXTCAP_ID_LEGACY{
+return off
+}
+let next_dwords=((cap>>8)&0xFF).to[U64]()
+if next_dwords==0{
+return 0
+}
+off+=next_dwords*4
+hops+=1
+}
+0
+}
+/// P6: Probe PCI for xHCI (class 0C:03:30).
+/// On physical hardware without `xhci_opt_in` (`\SQDIR001\XHCI.ON`), runs strictly READ-ONLY
+/// (`XHCI_RO_PROBE_OK ...`) so BIOS USB keyboard emulation is never disturbed.
+pub fn probe_and_init_xhci(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,xhci_opt_in:Bool)->Res[Str,Str]!ring0!unsafe{
 let found=match pci_live.find_pci_by_class(0x0C,0x03,0x30){
 some(bdf)=>bdf
-none=>return ok((false,0,0))
+none=>return ok("")
 }
+let id_word=pci_live.pci_read32(found.0,found.1,found.2,0x00)
+let vid=(id_word&0xFFFF).to[U16]()
+let is_qemu_xhci=vid==0x1B36
 pci_live.pci_enable_mmio_bm(found.0,found.1,found.2)
 let bar0=pci_live.pci_read_bar(found.0,found.1,found.2,0)
 if bar0==0{
-return err("xHCI BAR0 is zero")
+return err("XHCI_BAR0_ZERO")
 }
 let cap0=r32(bar0+xhci.XHCI_CAP_CAPLENGTH)
+if cap0==0xFFFFFFFF{
+return err("XHCI_MMIO_GONE")
+}
 let cap_len=(cap0&0xFF).to[U64]()
 let hcsparams1=r32(bar0+xhci.XHCI_CAP_HCSPARAMS1)
+let hcsparams2=r32(bar0+xhci.XHCI_CAP_HCSPARAMS2)
+let hccparams1=r32(bar0+xhci.XHCI_CAP_HCCPARAMS1)
 let max_slots=hcsparams1&0xFF
 let max_ports=((hcsparams1>>24)&0xFF).to[Int]()
+let max_scratch=xhci.max_scratchpad_bufs(hcsparams2)
+let ac64=xhci.xhci_has_ac64(hccparams1)
+let csz64=xhci.xhci_has_csz64(hccparams1)
+let legsup_off=find_usblegsup_off(bar0,hccparams1)
+let op=bar0+cap_len
+let page_sz=xhci.xhci_page_size(r32(op+xhci.XHCI_OP_PAGESIZE))
+// P6 (D3): Strictly READ-ONLY on non-QEMU silicon unless `\SQDIR001\XHCI.ON` is present
+if not xhci_opt_in and not is_qemu_xhci{
+return ok("XHCI_RO_PROBE_OK ports={max_ports} scratch={max_scratch} ac64={ac64} csz64={csz64} legsup=0x{legsup_off.hex()}")
+}
+// USBLEGSUP BIOS -> OS legacy handoff (xHCI 1.2 Section 7.1)
+if legsup_off!=0{
+w32(bar0+legsup_off,r32(bar0+legsup_off)|xhci.XHCI_LEGSUP_OS_OWNED)
+var ms:U64=0
+while(r32(bar0+legsup_off)&xhci.XHCI_LEGSUP_BIOS_OWNED)!=0 and ms<1000{
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
+ms+=1
+}
+if(r32(bar0+legsup_off)&xhci.XHCI_LEGSUP_BIOS_OWNED)!=0{
+w32(bar0+legsup_off,r32(bar0+legsup_off)&~xhci.XHCI_LEGSUP_BIOS_OWNED)
+}
+w32(bar0+legsup_off+4,r32(bar0+legsup_off+4)&~xhci.XHCI_LEGCTL_SMI_MASK)
+}
 let dboff=(r32(bar0+xhci.XHCI_CAP_DBOFF)&0xFFFFFFFC).to[U64]()
 let rtsoff=(r32(bar0+xhci.XHCI_CAP_RTSOFF)&0xFFFFFFE0).to[U64]()
-let op=bar0+cap_len
-// Halt controller
+// Halt controller (timed)
 w32(op+xhci.XHCI_OP_USBCMD,r32(op+xhci.XHCI_OP_USBCMD)&~xhci.XHCI_CMD_RS)
-var spins=0
-while(r32(op+xhci.XHCI_OP_USBSTS)&xhci.XHCI_STS_HCH)==0 and spins<2000000{
-unsafe{x86.pause()}
-spins+=1
+var ms:U64=0
+while(r32(op+xhci.XHCI_OP_USBSTS)&xhci.XHCI_STS_HCH)==0 and ms<500{
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
+ms+=1
 }
-// Reset controller
+// Reset controller (timed)
 w32(op+xhci.XHCI_OP_USBCMD,xhci.XHCI_CMD_HCRST)
-spins=0
-while((r32(op+xhci.XHCI_OP_USBCMD)&xhci.XHCI_CMD_HCRST)!=0 or(r32(op+xhci.XHCI_OP_USBSTS)&xhci.XHCI_STS_CNR)!=0)and spins<5000000{
-unsafe{x86.pause()}
-spins+=1
+ms=0
+while((r32(op+xhci.XHCI_OP_USBCMD)&xhci.XHCI_CMD_HCRST)!=0 or(r32(op+xhci.XHCI_OP_USBSTS)&xhci.XHCI_STS_CNR)!=0)and ms<1000{
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
+ms+=1
 }
 if(r32(op+xhci.XHCI_OP_USBSTS)&xhci.XHCI_STS_CNR)!=0{
-return err("xHCI Controller Not Ready after reset")
+return err("XHCI_CNR_TIMEOUT")
 }
-// Allocate 4 contiguous 4-KiB pages:
-//   +0x0000: DCBAA
-//   +0x1000: Command Ring (64 TRBs)
-//   +0x2000: Event Ring (64 TRBs)
-//   +0x3000: ERST (1 segment entry)
 let dma_base=buddy.alloc(mut pm,2)?
 zero_pages(dma_base,4)
 let dcbaa_pa=dma_base
 let cmd_ring_pa=dma_base+0x1000
 let ev_ring_pa=dma_base+0x2000
 let erst_pa=dma_base+0x3000
+// P6: Allocate Scratchpad Buffer Array in DCBAA[0] when HCSPARAMS2 requests > 0 buffers
+if max_scratch>0 and max_scratch<=64 and page_sz==4096{
+let arr_pa=buddy.alloc(mut pm,0)?
+zero_pages(arr_pa,1)
+var si=0
+while si<max_scratch{
+let sbuf=buddy.alloc(mut pm,0)?
+zero_pages(sbuf,1)
+w64(arr_pa+(si.to[U64]()*8),sbuf)
+si+=1
+}
+w64(dcbaa_pa,arr_pa)
+}
 let slots_en:U32=if max_slots>32{32}else{max_slots}
 w32(op+xhci.XHCI_OP_CONFIG,slots_en)
 w64(op+xhci.XHCI_OP_DCBAAP,dcbaa_pa)
-// CRCR: ring physical address | RCS=1 (Producer Cycle State = 1)
 w64(op+xhci.XHCI_OP_CRCR,cmd_ring_pa|1)
-// Interrupter 0 Event Ring setup (rtsoff + 0x20)
 let ir0=bar0+rtsoff+0x20
 w64(erst_pa+0,ev_ring_pa)
 w32(erst_pa+8,64)
 w32(erst_pa+12,0)
-w32(ir0+0x08,1) // ERSTSZ = 1
-w64(ir0+0x18,ev_ring_pa) // ERDP
-w64(ir0+0x10,erst_pa) // ERSTBA
-// Start controller (RS = 1)
+w32(ir0+0x08,1)
+w64(ir0+0x18,ev_ring_pa|xhci.XHCI_ERDP_EHB)
+w64(ir0+0x10,erst_pa)
 w32(op+xhci.XHCI_OP_USBCMD,xhci.XHCI_CMD_RS)
-spins=0
-while(r32(op+xhci.XHCI_OP_USBSTS)&xhci.XHCI_STS_HCH)!=0 and spins<2000000{
-unsafe{x86.pause()}
-spins+=1
+ms=0
+while(r32(op+xhci.XHCI_OP_USBSTS)&xhci.XHCI_STS_HCH)!=0 and ms<500{
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
+ms+=1
 }
 if(r32(op+xhci.XHCI_OP_USBSTS)&xhci.XHCI_STS_HCH)!=0{
-return err("xHCI failed to start")
+return err("XHCI_START_TIMEOUT")
 }
-// Issue Enable Slot Command TRB and ring Host Controller Doorbell 0
 let trb=xhci.encode_trb(0,0,xhci.TRB_TYPE_ENABLE_SLOT,0,true)
 w32(cmd_ring_pa+0,trb[0])
 w32(cmd_ring_pa+4,trb[1])
 w32(cmd_ring_pa+8,trb[2])
 w32(cmd_ring_pa+12,trb[3])
 w32(bar0+dboff,0)
-// Poll Event Ring for Command Completion Event (cycle == true)
 var slot_id:U8=0
 var ev_idx=0
-spins=0
-while spins<5000000{
+ms=0
+while ms<500{
+var inner=0
+while inner<200{
 let ep=ev_ring_pa+(ev_idx.to[U64]()*16)
 let d3=r32(ep+12)
 if(d3&1)!=0{
 let ev=xhci.decode_event_trb(r32(ep),r32(ep+4),r32(ep+8),d3)
 ev_idx+=1
-w64(ir0+0x18,ev_ring_pa+(ev_idx.to[U64]()*16))
+w64(ir0+0x18,(ev_ring_pa+(ev_idx.to[U64]()*16))|xhci.XHCI_ERDP_EHB)
 if ev.trb_type==xhci.TRB_TYPE_CMD_COMPLETION{
 if ev.completion_code!=xhci.TRB_CC_SUCCESS{
-return err("xHCI Enable Slot command failed")
+w32(op+xhci.XHCI_OP_USBCMD,r32(op+xhci.XHCI_OP_USBCMD)&~xhci.XHCI_CMD_RS)
+return err("XHCI_ENABLE_SLOT_ERR cc={ev.completion_code}")
 }
 slot_id=ev.slot_id
 break
 }
 }
 unsafe{x86.pause()}
-spins+=1
+inner+=1
 }
-if slot_id==0{
-return err("xHCI Enable Slot timed out")
+if slot_id!=0{
+break
 }
-// Count connected USB ports (e.g., `-device usb-kbd`)
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
+ms+=1
+}
 var connected=0
 var pi=0
 while pi<max_ports{
@@ -148,5 +209,10 @@ connected+=1
 }
 pi+=1
 }
-ok((true,slot_id,connected))
+// Cleanly stop controller before returning so DMA rings aren't left running
+w32(op+xhci.XHCI_OP_USBCMD,r32(op+xhci.XHCI_OP_USBCMD)&~xhci.XHCI_CMD_RS)
+if slot_id==0{
+return err("XHCI_ENABLE_SLOT_TIMEOUT")
+}
+ok("XHCI_READY_OK slot={slot_id} ports={connected} scratch={max_scratch}")
 }

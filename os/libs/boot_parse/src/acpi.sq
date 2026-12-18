@@ -29,6 +29,7 @@ pub flags:U16
 @derive(Eq,Show)
 pub struct MadtInfo{
 pub local_apic_addr:U32
+pub lapic_addr_override:U64
 pub has_legacy_pic:Bool
 pub local_apics:List[LocalApic]
 pub io_apics:List[IoApic]
@@ -43,8 +44,15 @@ pub entries:List[U64]
 pub struct FadtInfo{
 pub pm_tmr_blk:U32
 pub pm_tmr_32bit:Bool
+pub iapc_boot_arch:U16
 pub reset_reg_addr:U64
 pub reset_value:U8
+}
+@derive(Eq,Show)
+pub struct DmarInfo{
+pub host_addr_width:U8
+pub flags:U8
+pub drhd_bases:List[U64]
 }
 @derive(Eq,Show)
 pub struct HpetInfo{
@@ -147,6 +155,7 @@ var lapics:List[LocalApic]=[]
 var ioapics:List[IoApic]=[]
 var isos:List[IsoEntry]=[]
 var x2s:List[U32]=[]
+var lapic_ovr:U64=0
 var off=44
 while off<total_len{
 if off+2>total_len{
@@ -177,6 +186,11 @@ return err("truncated ISO entry")
 let gsi=uefi_mem.read_u32_le(bs,off+4)?
 let iflags=read_u16_le(bs,off+8)?
 isos.push(IsoEntry{bus:bs[off+2],source_irq:bs[off+3],gsi:gsi,flags:iflags})
+}else if etype==5{
+if elen<12{
+return err("truncated MADT LAPIC Address Override entry")
+}
+lapic_ovr=uefi_mem.read_u64_le(bs,off+4)?
 }else if etype==9{
 if elen<16{
 return err("truncated x2APIC entry")
@@ -189,7 +203,7 @@ x2s.push(xid)
 }
 off+=elen
 }
-ok(MadtInfo{local_apic_addr:lapic_addr,has_legacy_pic:has_pic,local_apics:lapics,io_apics:ioapics,isos:isos,x2apic_ids:x2s})
+ok(MadtInfo{local_apic_addr:lapic_addr,lapic_addr_override:lapic_ovr,has_legacy_pic:has_pic,local_apics:lapics,io_apics:ioapics,isos:isos,x2apic_ids:x2s})
 }
 /// Parse and validate an ACPI XSDT ("XSDT") table returning 64-bit physical pointers to SDTs.
 pub fn parse_xsdt(bs:List[U8])->Res[XsdtInfo,Str]{
@@ -230,6 +244,7 @@ if acpi_checksum(bs,0,total_len)?!=0{
 return err("invalid FADT checksum")
 }
 let pm_tmr=uefi_mem.read_u32_le(bs,76)?
+let iapc_arch=read_u16_le(bs,109)?
 let flags=uefi_mem.read_u32_le(bs,112)?
 let is_32bit=(flags&0x100)!=0
 var rst_addr:U64=0
@@ -238,7 +253,39 @@ if total_len>=129{
 rst_addr=uefi_mem.read_u64_le(bs,120)?
 rst_val=bs[128]
 }
-ok(FadtInfo{pm_tmr_blk:pm_tmr,pm_tmr_32bit:is_32bit,reset_reg_addr:rst_addr,reset_value:rst_val})
+ok(FadtInfo{pm_tmr_blk:pm_tmr,pm_tmr_32bit:is_32bit,iapc_boot_arch:iapc_arch,reset_reg_addr:rst_addr,reset_value:rst_val})
+}
+/// P8: Parse ACPI VT-d DMAR ("DMAR") table and extract DRHD register base addresses.
+pub fn parse_dmar(bs:List[U8])->Res[DmarInfo,Str]{
+if bs.len()<48{
+return err("DMAR shorter than 48 bytes")
+}
+if not match_ascii(bs,0,"DMAR"){
+return err("invalid DMAR signature")
+}
+let total_len=uefi_mem.read_u32_le(bs,4)?.to[Int]()
+if total_len<48 or total_len>bs.len(){
+return err("invalid DMAR length")
+}
+if acpi_checksum(bs,0,total_len)?!=0{
+return err("invalid DMAR checksum")
+}
+let haw=bs[36]
+let dflags=bs[37]
+var bases:List[U64]=[]
+var off=48
+while off+4<=total_len{
+let rtype=read_u16_le(bs,off)?
+let rlen=read_u16_le(bs,off+2)?.to[Int]()
+if rlen<4 or off+rlen>total_len{
+return err("invalid DMAR remapping structure length")
+}
+if rtype==0 and rlen>=16{
+bases.push(uefi_mem.read_u64_le(bs,off+8)?)
+}
+off+=rlen
+}
+ok(DmarInfo{host_addr_width:haw,flags:dflags,drhd_bases:bases})
 }
 /// Parse and validate an ACPI HPET ("HPET") table for MMIO base address.
 pub fn parse_hpet(bs:List[U8])->Res[HpetInfo,Str]{
@@ -451,4 +498,17 @@ assert minfo.entries.len()==1 and minfo.entries[0].base_addr==0xB0000000 and min
 var bad_mcfg=mcfg
 bad_mcfg[47]=0xC0
 assert parse_mcfg(bad_mcfg).is_err()
+// P8: DMAR with one DRHD unit at 0xFED90000
+var dmar=make_sdt_header("DMAR",48+16)
+dmar[36]=38 // 39-bit host address width
+dmar[37]=1 // INTR_REMAP
+dmar[48]=0 // type 0 = DRHD
+dmar[50]=16 // length = 16
+dmar[56]=0x00
+dmar[57]=0x00
+dmar[58]=0xD9
+dmar[59]=0xFE
+fix_checksum(mut dmar,9,dmar.len())
+let dinfo=parse_dmar(dmar).unwrap()
+assert dinfo.host_addr_width==38 and dinfo.drhd_bases.len()==1 and dinfo.drhd_bases[0]==0xFED90000
 }

@@ -1,15 +1,23 @@
 // xHCI 1.2 Host Controller register/TRB model and USB HID Boot Protocol Keyboard decoder.
 pub const XHCI_CAP_CAPLENGTH:U64=0x00
 pub const XHCI_CAP_HCSPARAMS1:U64=0x04
+pub const XHCI_CAP_HCSPARAMS2:U64=0x08
+pub const XHCI_CAP_HCCPARAMS1:U64=0x10
 pub const XHCI_CAP_DBOFF:U64=0x14
 pub const XHCI_CAP_RTSOFF:U64=0x18
 pub const XHCI_OP_USBCMD:U64=0x00
 pub const XHCI_OP_USBSTS:U64=0x04
+pub const XHCI_OP_PAGESIZE:U64=0x08
 pub const XHCI_OP_CRCR:U64=0x18
 pub const XHCI_OP_DCBAAP:U64=0x30
 pub const XHCI_OP_CONFIG:U64=0x38
 pub const XHCI_OP_PORTSC_BASE:U64=0x400
 pub const XHCI_OP_PORTSC_STRIDE:U64=0x10
+pub const XHCI_EXTCAP_ID_LEGACY:U8=1
+pub const XHCI_LEGSUP_BIOS_OWNED:U32=1<<16
+pub const XHCI_LEGSUP_OS_OWNED:U32=1<<24
+pub const XHCI_LEGCTL_SMI_MASK:U32=0x0000E01F
+pub const XHCI_ERDP_EHB:U64=1<<3
 pub const XHCI_CMD_RS:U32=1<<0
 pub const XHCI_CMD_HCRST:U32=1<<1
 pub const XHCI_STS_HCH:U32=1<<0
@@ -143,4 +151,80 @@ prop"xhci event TRB decode preserves slot_id, completion_code, and cycle"(slot:U
 let trb=encode_trb(0,cc.to[U32]()<<24,TRB_TYPE_CMD_COMPLETION,slot.to[U32]()<<24,cyc)
 let ev=decode_event_trb(trb[0],trb[1],trb[2],trb[3])
 assert ev.slot_id==slot and ev.completion_code==cc and ev.cycle==cyc
+}
+/// P6: Extract Max Scratchpad Buffers from `HCSPARAMS2` (xHCI 1.2 Table 5-10: bits 25:21 high, 31:27 low).
+pub fn max_scratchpad_bufs(hcsparams2:U32)->Int{
+let hi=((hcsparams2>>21)&0x1F).to[Int]()
+let lo=((hcsparams2>>27)&0x1F).to[Int]()
+(hi<<5)|lo
+}
+/// P6: Decode `PAGESIZE` register (xHCI 1.2 Table 5-22: bit n set -> 2^(n+12)).
+pub fn xhci_page_size(pagesize_reg:U32)->U64{
+var bit:U64=0
+while bit<16{
+if((pagesize_reg.to[U64]()>>bit)&1)!=0{
+return 1<<(bit+12)
+}
+bit+=1
+}
+4096
+}
+pub fn xhci_has_ac64(hccparams1:U32)->Bool{
+(hccparams1&1)!=0
+}
+pub fn xhci_has_csz64(hccparams1:U32)->Bool{
+(hccparams1&4)!=0
+}
+pub fn xhci_xecp_byte_offset(hccparams1:U32)->U64{
+(((hccparams1>>16)&0xFFFF).to[U64]())*4
+}
+/// P6: Validate xHCI scratchpad preconditions before setting `USBCMD.RS=1` (xHCI 1.2 Section 4.20).
+pub fn xhci_validate_scratchpads(max_scratch:Int,dcbaa0:U64,scratch_ptrs:List[U64],page_sz:U64)->Res[(),Str]{
+if max_scratch==0{
+return ok(())
+}
+if dcbaa0==0 or(dcbaa0&63)!=0{
+return err("xHCI Max Scratchpad Bufs > 0 requires aligned non-zero DCBAA[0]")
+}
+if scratch_ptrs.len()<max_scratch{
+return err("xHCI scratchpad array shorter than Max Scratchpad Bufs")
+}
+let mask=page_sz-1
+var i=0
+while i<max_scratch{
+if scratch_ptrs[i]==0 or(scratch_ptrs[i]&mask)!=0{
+return err("xHCI scratchpad buffer entry is zero or unaligned")
+}
+i+=1
+}
+ok(())
+}
+/// P6 host mock: simulate USBLEGSUP BIOS->OS legacy handoff and SMI enable clearing in USBLEGCTLSTS.
+pub fn xhci_legsup_handoff_sim(legsup_seq:List[U32],legctlsts:U32)->Res[(Str,U32),Str]{
+let cleared_smi=legctlsts&~XHCI_LEGCTL_SMI_MASK
+var i=0
+while i<legsup_seq.len(){
+if(legsup_seq[i]&XHCI_LEGSUP_BIOS_OWNED)==0{
+return ok(("LEGSUP_OK",cleared_smi))
+}
+i+=1
+}
+ok(("LEGSUP_TIMEOUT_FORCE_CLEAR",cleared_smi))
+}
+test"P6: xHCI scratchpad validation, PAGESIZE decode, and USBLEGSUP handoff mocks"{
+// HCSPARAMS2 with hi=0, lo=4 -> 4 scratchpad buffers
+let hcs2:U32=4<<27
+assert max_scratchpad_bufs(hcs2)==4
+assert xhci_page_size(1)==4096 and xhci_page_size(2)==8192
+// Refuse R/S when max_scratch=4 and DCBAA[0]==0
+assert xhci_validate_scratchpads(4,0,[],4096).is_err()
+// Refuse unaligned scratchpad entry
+assert xhci_validate_scratchpads(4,0x200000,[0x300000,0x301001,0x302000,0x303000],4096).is_err()
+// Accept valid 4-entry page-aligned scratchpad array
+assert xhci_validate_scratchpads(4,0x200000,[0x300000,0x301000,0x302000,0x303000],4096).is_ok()
+// USBLEGSUP: clears after 3 polls; timeout path; SMI bits cleared
+let r1=xhci_legsup_handoff_sim([XHCI_LEGSUP_BIOS_OWNED,XHCI_LEGSUP_BIOS_OWNED,0],0x0000E01F).unwrap()
+assert r1.0=="LEGSUP_OK"and(r1.1&XHCI_LEGCTL_SMI_MASK)==0
+let r2=xhci_legsup_handoff_sim([XHCI_LEGSUP_BIOS_OWNED,XHCI_LEGSUP_BIOS_OWNED],0x00002001).unwrap()
+assert r2.0=="LEGSUP_TIMEOUT_FORCE_CLEAR"and(r2.1&XHCI_LEGCTL_SMI_MASK)==0
 }

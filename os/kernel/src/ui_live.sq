@@ -1,0 +1,360 @@
+// Phase 14a Ring 0 Display (Framebuffer Capability VMO + Damage), Input Event Queue (PS/2 + xHCI HID),
+// and Monotonic Clock / Next-Frame Pacing helpers.
+use std.x86
+use arch_x86.pml4
+use console_shell.ps2_kbd
+use console_shell.input_queue
+use pkg.fb_console
+use pkg.acpi_live
+use pkg.phase6_ipc
+pub const USER_FB_VA:U64=0x0000008040000000
+pub const INPUT_QUEUE_CAP:U64=64
+// Fixed 4 KiB page (`inq_pa`) layout for the live kernel input queue + damage tracker:
+//   [0]  head (0..63)
+//   [1]  count (0..64)
+//   [2]  overflow_count
+//   [3]  ps2_mouse_phase (0..2)
+//   [4]  ps2_mouse_b0
+//   [5]  ps2_mouse_b1
+//   [6]  ps2_mouse_last_btns
+//   [7]  ps2_kbd_state (bit 0: shift_l, bit 1: shift_r, bit 2: ctrl, bit 3: caps, bit 4: ext_e0)
+//   [8]  damage_seq
+//   [9]  damage_x
+//   [10] damage_y
+//   [11] damage_w
+//   [12] damage_h
+//   [16..143] 64 x 2 U64 ring buffer entries (w0, w1)
+const INQ_HEAD:Int=0
+const INQ_COUNT:Int=1
+const INQ_OVERFLOW:Int=2
+const INQ_M_PHASE:Int=3
+const INQ_M_B0:Int=4
+const INQ_M_B1:Int=5
+const INQ_M_BTNS:Int=6
+const INQ_KBD_FLAGS:Int=7
+const INQ_DMG_SEQ:Int=8
+const INQ_DMG_X:Int=9
+const INQ_DMG_Y:Int=10
+const INQ_DMG_W:Int=11
+const INQ_DMG_H:Int=12
+const INQ_RING_BASE:Int=16
+fn kbc_wait_in_clear()->Bool!ring0!unsafe{
+unsafe{
+var spins=0
+while(x86.in8(0x64)&0x02)!=0 and spins<50000{
+x86.pause()
+spins+=1
+}
+(x86.in8(0x64)&0x02)==0
+}
+}
+fn kbc_wait_out_full()->Bool!ring0!unsafe{
+unsafe{
+var spins=0
+while(x86.in8(0x64)&0x01)==0 and spins<50000{
+x86.pause()
+spins+=1
+}
+(x86.in8(0x64)&0x01)!=0
+}
+}
+/// Safely enable 8042 PS/2 AUX (mouse) port with bounded waits (P1 soft-fail safe on real hardware).
+pub fn init_ps2_mouse_safe()->Bool!ring0!unsafe{
+unsafe{
+// Drain any stale bytes
+var d=0
+while(x86.in8(0x64)&0x01)!=0 and d<32{
+let _=x86.in8(0x60)
+d+=1
+}
+if not kbc_wait_in_clear(){
+return false
+}
+// Enable AUX device (0xA8)
+x86.out8(0x64,0xA8)
+if not kbc_wait_in_clear(){
+return false
+}
+// Read controller command byte (0x20)
+x86.out8(0x64,0x20)
+if not kbc_wait_out_full(){
+return false
+}
+let cmd=x86.in8(0x60)
+// Clear AUX disable bit (bit 5 = 0x20), keep polling mode (IRQs masked)
+let new_cmd=(cmd&~0x20)&~0x03
+if not kbc_wait_in_clear(){
+return false
+}
+x86.out8(0x64,0x60)
+if not kbc_wait_in_clear(){
+return false
+}
+x86.out8(0x60,new_cmd)
+// Send Enable Data Reporting (0xF4) to AUX device (0xD4 prefix)
+if not kbc_wait_in_clear(){
+return false
+}
+x86.out8(0x64,0xD4)
+if not kbc_wait_in_clear(){
+return false
+}
+x86.out8(0x60,0xF4)
+if kbc_wait_out_full(){
+let ack=x86.in8(0x60)
+return ack==0xFA
+}
+false
+}
+}
+/// Enqueue one packed `(w0, w1)` event into the bounded 64-entry kernel input queue.
+/// Increments `INQ_OVERFLOW` and drops incoming event when full.
+pub fn inq_push_raw(inq_pa:U64,w0:U64,w1:U64)->Bool!unsafe{
+if inq_pa==0{
+return false
+}
+unsafe{
+let q:Ptr[U64]=Ptr.from_addr(inq_pa)
+let cnt=q.offset(INQ_COUNT).read_volatile()
+if cnt>=INPUT_QUEUE_CAP{
+q.offset(INQ_OVERFLOW).write_volatile(q.offset(INQ_OVERFLOW).read_volatile().wrap_add(1))
+return false
+}
+let head=q.offset(INQ_HEAD).read_volatile()
+let tail=(head+cnt)%INPUT_QUEUE_CAP
+let off=INQ_RING_BASE+tail.to[Int]()*2
+q.offset(off).write_volatile(w0)
+q.offset(off+1).write_volatile(w1)
+q.offset(INQ_COUNT).write_volatile(cnt+1)
+true
+}
+}
+/// Pop one packed event from the bounded kernel input queue.
+/// Returns `(has_event, w0, w1, overflow_count, remaining_count)`.
+pub fn inq_pop_raw(inq_pa:U64)->(Bool,U64,U64,U64,U64)!unsafe{
+if inq_pa==0{
+return(false,0,0,0,0)
+}
+unsafe{
+let q:Ptr[U64]=Ptr.from_addr(inq_pa)
+let cnt=q.offset(INQ_COUNT).read_volatile()
+let ovf=q.offset(INQ_OVERFLOW).read_volatile()
+if cnt==0{
+return(false,0,0,ovf,0)
+}
+let head=q.offset(INQ_HEAD).read_volatile()
+let off=INQ_RING_BASE+head.to[Int]()*2
+let w0=q.offset(off).read_volatile()
+let w1=q.offset(off+1).read_volatile()
+q.offset(INQ_HEAD).write_volatile((head+1)%INPUT_QUEUE_CAP)
+let rem=cnt-1
+q.offset(INQ_COUNT).write_volatile(rem)
+(true,w0,w1,ovf,rem)
+}
+}
+/// Drain pending 8042 PS/2 keyboard & mouse bytes into the bounded kernel input queue.
+pub fn drain_hw_inputs(inq_pa:U64)!ring0!unsafe{
+if inq_pa==0{
+return
+}
+unsafe{
+let q:Ptr[U64]=Ptr.from_addr(inq_pa)
+var mdec=input_queue.Ps2MouseDecoder{
+phase:q.offset(INQ_M_PHASE).read_volatile().to[Int](),
+b0:(q.offset(INQ_M_B0).read_volatile()&0xFF).to[U8](),
+b1:(q.offset(INQ_M_B1).read_volatile()&0xFF).to[U8](),
+last_buttons:(q.offset(INQ_M_BTNS).read_volatile()&0xFF).to[U8](),
+}
+let kf=q.offset(INQ_KBD_FLAGS).read_volatile()
+var kdec=ps2_kbd.Ps2Decoder{
+set:ps2_kbd.ScanSet.Set1,
+shift_l:(kf&1)!=0,
+shift_r:(kf&2)!=0,
+ctrl:(kf&4)!=0,
+caps_lock:(kf&8)!=0,
+ext_e0:(kf&16)!=0,
+brk_f0:false,
+last_make:0,
+}
+var n=0
+while n<32{
+let st=x86.in8(0x64)
+if(st&0x01)==0{
+break
+}
+let byte=x86.in8(0x60)
+if(st&0x20)!=0{
+let mevs=input_queue.ps2_mouse_feed(mut mdec,byte)
+for ev in mevs{
+let _=inq_push_raw(inq_pa,input_queue.pack_event_w0(ev.kind,ev.source,ev.code),input_queue.pack_event_w1(ev.v0,ev.v1))
+}
+}else{
+match ps2_kbd.ps2_feed(mut kdec,byte){
+some(kev)=>{
+let ev=input_queue.key_event_to_input(kev)
+let _=inq_push_raw(inq_pa,input_queue.pack_event_w0(ev.kind,ev.source,ev.code),input_queue.pack_event_w1(ev.v0,ev.v1))
+}
+none=>{}
+}
+}
+n+=1
+}
+q.offset(INQ_M_PHASE).write_volatile(mdec.phase.to[U64]())
+q.offset(INQ_M_B0).write_volatile(mdec.b0.to[U64]())
+q.offset(INQ_M_B1).write_volatile(mdec.b1.to[U64]())
+q.offset(INQ_M_BTNS).write_volatile(mdec.last_buttons.to[U64]())
+var nkf:U64=0
+if kdec.shift_l{nkf=nkf|1}
+if kdec.shift_r{nkf=nkf|2}
+if kdec.ctrl{nkf=nkf|4}
+if kdec.caps_lock{nkf=nkf|8}
+if kdec.ext_e0{nkf=nkf|16}
+q.offset(INQ_KBD_FLAGS).write_volatile(nkf)
+}
+}
+/// Write 5 x U64 `[width, height, stride, format, fb_size_bytes]` into `dst_pa`.
+pub fn fb_info_write(fb_state_addr:U64,dst_pa:U64)->U64!unsafe{
+if fb_state_addr==0 or dst_pa==0{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+unsafe{
+let st:Ptr[U64]=Ptr.from_addr(fb_state_addr)
+let base=st.offset(fb_console.FB_BASE).read_volatile()
+let w=st.offset(fb_console.FB_WIDTH).read_volatile()
+let h=st.offset(fb_console.FB_HEIGHT).read_volatile()
+let stride=st.offset(fb_console.FB_STRIDE).read_volatile()
+let fmt=st.offset(fb_console.FB_FORMAT).read_volatile()
+if base==0 or w<64 or h<64 or stride<w{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let sz=stride.wrap_mul(h).wrap_mul(4)
+let out:Ptr[U64]=Ptr.from_addr(dst_pa)
+out.offset(0).write_volatile(w)
+out.offset(1).write_volatile(h)
+out.offset(2).write_volatile(stride)
+out.offset(3).write_volatile(fmt)
+out.offset(4).write_volatile(sz)
+40
+}
+}
+/// Map the linear GOP framebuffer into the calling process's PML4 at `USER_FB_VA` (2 MiB huge pages,
+/// NX=1, User=1, Writable=1, Write-Through=1). Caller must already hold `KIND_FB` with `RIGHT_WRITE`.
+pub fn fb_map_for_process(cur_cr3:U64,fb_state_addr:U64,fb_pd_pa:U64)->U64!ring0!unsafe{
+if fb_state_addr==0 or fb_pd_pa==0{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+unsafe{
+let st:Ptr[U64]=Ptr.from_addr(fb_state_addr)
+let base=st.offset(fb_console.FB_BASE).read_volatile()
+let w=st.offset(fb_console.FB_WIDTH).read_volatile()
+let h=st.offset(fb_console.FB_HEIGHT).read_volatile()
+let stride=st.offset(fb_console.FB_STRIDE).read_volatile()
+if base==0 or w<64 or h<64 or stride<w{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+// Require exact 2 MiB alignment so no adjacent physical memory outside the framebuffer is exposed
+if(base&(pml4.PAGE_2M-1))!=0{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let fb_bytes=stride.wrap_mul(h).wrap_mul(4)
+let num_2m=(fb_bytes+pml4.PAGE_2M-1)/pml4.PAGE_2M
+if num_2m==0 or num_2m>16{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let pd_p:Ptr[U64]=Ptr.from_addr(fb_pd_pa)
+var z=0
+while z<512{
+pd_p.offset(z).write_volatile(0)
+z+=1
+}
+let fb_perms=pml4.PagePerms{
+writable:true,
+executable:false,
+user:true,
+no_cache:false,
+write_through:true,
+global:false,
+}
+var i:U64=0
+while i<num_2m{
+let leaf=match pml4.make_leaf_entry(base+i*pml4.PAGE_2M,fb_perms,true){
+ok(e)=>e
+err(_)=>return phase6_ipc.IPC_ERR_EINVAL
+}
+pd_p.offset(i.to[Int]()).write_volatile(leaf)
+i+=1
+}
+let pml4_p:Ptr[U64]=Ptr.from_addr(cur_cr3&pml4.ADDR_MASK)
+let i4=pml4.pml4_idx(USER_FB_VA)
+let e4=pml4_p.offset(i4).read_volatile()
+if(e4&pml4.FLAG_PRESENT)==0{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let pdpt_p:Ptr[U64]=Ptr.from_addr(e4&pml4.ADDR_MASK)
+let i3=pml4.pdpt_idx(USER_FB_VA)
+pdpt_p.offset(i3).write_volatile(fb_pd_pa|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
+x86.write_cr3(cur_cr3)
+USER_FB_VA
+}
+}
+/// Validate and record a user-submitted framebuffer damage rectangle `(x, y, w, h)`.
+/// Returns the new monotonic `damage_seq`, or `IPC_ERR_EINVAL` if out of bounds.
+pub fn fb_record_damage(fb_state_addr:U64,inq_pa:U64,x:U64,y:U64,w:U64,h:U64)->U64!unsafe{
+if fb_state_addr==0 or inq_pa==0 or w==0 or h==0{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+unsafe{
+let st:Ptr[U64]=Ptr.from_addr(fb_state_addr)
+let fbw=st.offset(fb_console.FB_WIDTH).read_volatile()
+let fbh=st.offset(fb_console.FB_HEIGHT).read_volatile()
+if fbw==0 or fbh==0 or x>=fbw or y>=fbh or w>fbw.wrap_sub(x)or h>fbh.wrap_sub(y){
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let q:Ptr[U64]=Ptr.from_addr(inq_pa)
+let seq=q.offset(INQ_DMG_SEQ).read_volatile().wrap_add(1)
+q.offset(INQ_DMG_SEQ).write_volatile(seq)
+q.offset(INQ_DMG_X).write_volatile(x)
+q.offset(INQ_DMG_Y).write_volatile(y)
+q.offset(INQ_DMG_W).write_volatile(w)
+q.offset(INQ_DMG_H).write_volatile(h)
+seq
+}
+}
+/// Read monotonic kernel timer tick in milliseconds (HPET -> ACPI PM timer -> monotonic fallback).
+pub fn read_clock_tick_ms(hpet_base:U64,pm_port:U64,fallback_slot:Ptr[U64])->U64!ring0!unsafe{
+unsafe{
+if hpet_base!=0{
+let cap_p:Ptr[U64]=Ptr.from_addr(hpet_base)
+let period_fs=cap_p.read_volatile()>>32
+let cnt_p:Ptr[U64]=Ptr.from_addr(hpet_base+0xF0)
+let cnt=cnt_p.read_volatile()
+if period_fs>0 and period_fs<1000000000{
+let ticks_per_ms=1000000000000/period_fs
+if ticks_per_ms>0{
+return cnt/ticks_per_ms
+}
+}
+}
+if pm_port!=0{
+let v=x86.in32(pm_port.to[U16]()).to[U64]()&0xFFFFFF
+let prev=fallback_slot.read_volatile()
+let ms=v/3580
+let next=if ms>prev{ms}else{prev.wrap_add(1)}
+fallback_slot.write_volatile(next)
+return next
+}
+let cur=fallback_slot.read_volatile().wrap_add(1)
+fallback_slot.write_volatile(cur)
+cur
+}
+}
+/// Wait for the next frame boundary (`interval_ms`, default 16 ms = ~60 Hz) and return monotonic `frame_seq`.
+pub fn wait_next_frame(hpet_base:U64,pm_port:U64,pm_32:Bool,frame_slot:Ptr[U64],interval_ms:U64)->U64!ring0!unsafe{
+let ms=if interval_ms==0{16}else if interval_ms>100{100}else{interval_ms}
+acpi_live.delay_us(hpet_base,pm_port.to[U16](),pm_32,ms.wrap_mul(1000))
+unsafe{
+let next=frame_slot.read_volatile().wrap_add(1)
+frame_slot.write_volatile(next)
+next
+}
+}

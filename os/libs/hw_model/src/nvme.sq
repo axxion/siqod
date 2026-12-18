@@ -1,5 +1,6 @@
 // NVMe 1.4 Controller model: registers, 64-byte SQE / 16-byte CQE, PRP list builder,
 // Admin/IO queue phase tracking, and `HwBlockDev` implementation.
+use std.bytebuf
 use pkg.block_iface
 pub const NVME_REG_CAP:U64=0x00
 pub const NVME_REG_VS:U64=0x08
@@ -10,9 +11,14 @@ pub const NVME_REG_ASQ:U64=0x28
 pub const NVME_REG_ACQ:U64=0x30
 pub const NVME_REG_SQ0TDBL:U64=0x1000
 pub const NVME_CC_EN:U32=1
+pub const NVME_CC_SHN_NORMAL:U32=1<<14
 pub const NVME_CC_IOSQES_64:U32=6<<16
 pub const NVME_CC_IOCQES_16:U32=4<<20
 pub const NVME_CSTS_RDY:U32=1
+pub const NVME_CSTS_CFS:U32=2
+pub const NVME_CSTS_SHST_MASK:U32=3<<2
+pub const NVME_CSTS_SHST_DONE:U32=2<<2
+pub const NVME_REG_GONE:U32=0xFFFFFFFF
 pub const NVME_ADMIN_CREATE_IO_SQ:U8=0x01
 pub const NVME_ADMIN_CREATE_IO_CQ:U8=0x05
 pub const NVME_ADMIN_IDENTIFY:U8=0x06
@@ -99,6 +105,131 @@ pub fn doorbell_offset(qid:U16,is_cq:Bool,cap_dstrd:U8)->U64{
 let stride:U64=4<<cap_dstrd.to[U64]()
 let idx:U64=qid.to[U64]()*2+(if is_cq{1}else{0})
 NVME_REG_SQ0TDBL+idx*stride
+}
+/// Extract `CAP.MQES + 1` (maximum queue entries supported, minimum 2).
+pub fn cap_max_queue_entries(cap:U64)->Int{
+((cap&0xFFFF)+1).to[Int]()
+}
+/// Extract `CAP.TO` in milliseconds (500 ms units, clamped to minimum 2000 ms for real drives).
+pub fn cap_timeout_ms(cap:U64)->U64{
+let raw=((cap>>24)&0xFF)*500
+if raw<2000{2000}else{raw}
+}
+/// Extract `CAP.DSTRD` (doorbell stride shift).
+pub fn cap_dstrd(cap:U64)->U8{
+((cap>>32)&0xF).to[U8]()
+}
+/// P5: Check `CSTS` for device-gone (`0xFFFFFFFF`), fatal status (`CFS`), and `RDY`.
+pub fn check_csts(csts:U32)->Res[Bool,Str]{
+if csts==NVME_REG_GONE{
+return err("NVME_CSTS_GONE (0xFFFFFFFF)")
+}
+if(csts&NVME_CSTS_CFS)!=0{
+return err("NVME_CSTS_CFS (controller fatal status)")
+}
+ok((csts&NVME_CSTS_RDY)!=0)
+}
+/// Parse 40-byte ASCII Model Number from NVMe Identify Controller (bytes 24..64), trimming trailing spaces.
+pub fn parse_identify_model(id_ctrl:List[U8])->Str{
+if id_ctrl.len()<64{
+return""
+}
+var end=64
+while end>24 and(id_ctrl[end-1]==32 or id_ctrl[end-1]==0){
+end-=1
+}
+var b=bytebuf.new()
+var i=24
+while i<end{
+let c=id_ctrl[i]
+if c>=32 and c<=126{
+b.push(c.to[Int]())
+}
+i+=1
+}
+b.finish().text().unwrap_or("")
+}
+/// Parse NVMe Identify Namespace (CNS=0): returns `(nsze_blocks, lba_size_bytes)`.
+pub fn parse_identify_ns(id_ns:List[U8])->Res[(U64,Int),Str]{
+if id_ns.len()<192{
+return err("NVMe Identify Namespace buffer shorter than 192 bytes")
+}
+var nsze:U64=0
+var i=0
+while i<8{
+nsze=nsze|(id_ns[i].to[U64]()<<(i*8).to[U64]())
+i+=1
+}
+let flbas=(id_ns[26]&0x0F).to[Int]()
+let lbaf_off=128+flbas*4
+let lbads=id_ns[lbaf_off+2].to[Int]()
+if lbads<9 or lbads>16{
+return err("NVMe invalid LBADS exponent")
+}
+let lba_bytes=1<<lbads
+ok((nsze,lba_bytes))
+}
+/// P0 safety guard (D1): Physical disks are ALWAYS read-only by default.
+/// Destructive write tests are permitted ONLY when `opt_in` (`\SQDIR001\WRITE.OK`) is true,
+/// OR when `model` starts with `"QEMU"` AND sector 0 has NO MBR/GPT `0x55 0xAA` signature.
+pub fn disk_write_allowed(model:Str,sector0:List[U8],opt_in:Bool)->Bool{
+if opt_in{
+return true
+}
+if not model.starts_with("QEMU"){
+return false
+}
+if sector0.len()>=512 and sector0[510]==0x55 and sector0[511]==0xAA{
+return false
+}
+true
+}
+/// P5: Build chained 4-KiB PRP list pages for transfers spanning > 512 pages (NVMe Base 2.1 PRP chaining).
+/// Each page holds up to 511 data entries + 1 chain pointer to the next PRP list page.
+pub fn build_chained_prp_pages(data_base_pa:U64,list_base_pa:U64,num_pages:Int)->Res[List[List[U64]],Str]{
+if(data_base_pa&0xFFF)!=0 or(list_base_pa&0xFFF)!=0 or num_pages<=0{
+return err("PRP addresses must be 4-KiB aligned and num_pages > 0")
+}
+var pages:List[List[U64]]=[]
+var rem=num_pages
+var d_pa=data_base_pa
+var l_idx:U64=0
+while rem>0{
+var pg:List[U64]=[]
+if rem<=512{
+var k=0
+while k<rem{
+pg.push(d_pa)
+d_pa+=4096
+k+=1
+}
+rem=0
+}else{
+var k=0
+while k<511{
+pg.push(d_pa)
+d_pa+=4096
+k+=1
+}
+rem-=511
+l_idx+=1
+pg.push(list_base_pa+l_idx*4096)
+}
+pages.push(pg)
+}
+ok(pages)
+}
+/// P5 host mock helper: simulate timed RDY polling over a register trace (`csts_seq`).
+pub fn poll_rdy_trace(csts_seq:List[U32],want_rdy:Bool)->Res[Int,Str]{
+var i=0
+while i<csts_seq.len(){
+let rdy=check_csts(csts_seq[i])?
+if rdy==want_rdy{
+return ok(i)
+}
+i+=1
+}
+err("NVME_RDY_TIMEOUT")
 }
 /// Pure host-testable NVMe block device model implementing `block_iface.HwBlockDev`.
 pub struct MockNvmeDev{
@@ -252,4 +383,58 @@ let p:U32=if phase_b{1}else{0}
 let dw3:U32=cid.to[U32]()|(p<<16)|(sc.to[U32]()<<17)
 let cqe=decode_cqe(0,5,dw3)
 assert cqe.cid==cid and cqe.phase==phase_b and cqe.status_code==sc and cqe.sq_head==5
+}
+test"P0 & P5: NVMe read-only guard, slow RDY, CSTS gone/CFS, DSTRD>0, MQES=3, 4Kn LBADS, and PRP >512 chaining"{
+// P0: Physical disks NEVER writable by default; QEMU with 0x55AA protective MBR NEVER writable; blank QEMU or opt-in allowed
+var blank512:List[U8]=[]
+var i=0
+while i<512{
+blank512.push(0)
+i+=1
+}
+var mbr512=blank512
+mbr512[510]=0x55
+mbr512[511]=0xAA
+assert not disk_write_allowed("Samsung SSD 980 PRO",blank512,false)
+assert not disk_write_allowed("WD_BLACK SN850X",blank512,false)
+assert not disk_write_allowed("QEMU NVMe Ctrl",mbr512,false)
+assert disk_write_allowed("QEMU NVMe Ctrl",blank512,false)
+assert disk_write_allowed("Samsung SSD 980 PRO",mbr512,true)
+// P5: CAP parsing (MQES=3 -> 4 entries, TO=6 -> 3000 ms, DSTRD=1 -> stride 8)
+let cap:U64=3|(6<<24)|(1<<32)
+assert cap_max_queue_entries(cap)==4
+assert cap_timeout_ms(cap)==3000
+assert cap_dstrd(cap)==1
+assert doorbell_offset(1,false,1)==0x1010
+assert doorbell_offset(1,true,1)==0x1018
+// P5: Slow RDY (4 polls), timeout, all-ones gone, CFS fatal
+assert poll_rdy_trace([0,0,0,1],true).unwrap()==3
+assert poll_rdy_trace([0,0,0],true).is_err()
+assert poll_rdy_trace([0,0xFFFFFFFF],true).is_err()
+assert poll_rdy_trace([0,NVME_CSTS_CFS],true).is_err()
+// P5: Identify Namespace 4Kn (LBADS=12 -> 4096 bytes)
+var id_ns:List[U8]=[]
+i=0
+while i<256{
+id_ns.push(0)
+i+=1
+}
+id_ns[0]=0x00
+id_ns[1]=0x10 // NSZE = 4096 blocks
+id_ns[26]=0 // FLBAS = 0
+id_ns[128+2]=12 // LBADS = 12 -> 4096 bytes
+let nsi=parse_identify_ns(id_ns).unwrap()
+assert nsi.0==4096 and nsi.1==4096
+// P5: CQ phase wrap across 40 commands on q_depth=4
+var dev=new_mock_nvme(16,4).unwrap()
+var c=0
+while c<40{
+let _=dev.read_sector((c%16).to[U64]()).unwrap()
+c+=1
+}
+// P5: PRP list chaining for 600 pages -> 2 list pages, entry 511 chains to list_base + 0x1000
+let prp_pages=build_chained_prp_pages(0x100000,0x500000,600).unwrap()
+assert prp_pages.len()==2
+assert prp_pages[0].len()==512 and prp_pages[0][511]==0x501000
+assert prp_pages[1].len()==89
 }

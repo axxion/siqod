@@ -10,12 +10,15 @@ pub const FB_STRIDE:Int=3
 pub const FB_FORMAT:Int=4
 pub const FB_CX:Int=5
 pub const FB_CY:Int=6
+pub const FB_STAGE:Int=7
 pub const FB_MARGIN:U64=8
 pub const COLOR_BG_U32:U32=0x00101824
 pub const COLOR_FG_U32:U32=0x00E6EEF8
 pub const COLOR_OK_U32:U32=0x0038D96C
 pub const COLOR_ERR_U32:U32=0x00FF5555
 pub const COLOR_INFO_U32:U32=0x007CC4FF
+pub const COLOR_BANNER_BG_U32:U32=0x001E293B
+pub const COLOR_FAULT_BG_U32:U32=0x00450A0A
 fn pack_pixel(rgb:U32,fmt:U64)->U32!noalloc!nopanic{
 if fmt==0{
 // PIXEL_RGBX: memory bytes [R, G, B, 0]
@@ -191,4 +194,129 @@ fb_put_char_nopanic(state,s.byte_at(i),fg)
 i+=1
 }
 fb_put_char_nopanic(state,10,fg)
+}
+/// Draw one 8x16 glyph at explicit pixel `(x, y)` with explicit `fg_rgb`/`bg_rgb` (`!noalloc !nopanic`).
+fn fb_draw_char_at_nopanic(state:Ptr[U64],x:U64,y:U64,ch:Int,fg_rgb:U32,bg_rgb:U32)!unsafe!noalloc!nopanic{
+unsafe{
+let base=state.offset(FB_BASE).read_volatile()
+if base==0{
+return
+}
+let w=state.offset(FB_WIDTH).read_volatile()
+let h=state.offset(FB_HEIGHT).read_volatile()
+if x.wrap_add(8)>w or y.wrap_add(16)>h{
+return
+}
+let stride=state.offset(FB_STRIDE).read_volatile()
+let fmt=state.offset(FB_FORMAT).read_volatile()
+let fg_px=pack_pixel(fg_rgb,fmt)
+let bg_px=pack_pixel(bg_rgb,fmt)
+let stride_bytes=stride.wrap_mul(4)
+var r:Int=0
+while r<16{
+let bits=font8x16.glyph8x16_row(ch,r)
+let y_u64:U64=y.wrap_add(if r==0{0}else if r==1{1}else if r==2{2}else if r==3{3}else if r==4{4}else if r==5{5}else if r==6{6}else if r==7{7}else if r==8{8}else if r==9{9}else if r==10{10}else if r==11{11}else if r==12{12}else if r==13{13}else if r==14{14}else{15})
+let row_addr=base.wrap_add(y_u64.wrap_mul(stride_bytes)).wrap_add(x.wrap_mul(4))
+let p0:Ptr[U32]=Ptr.from_addr(row_addr)
+let p1:Ptr[U32]=Ptr.from_addr(row_addr.wrap_add(4))
+let p2:Ptr[U32]=Ptr.from_addr(row_addr.wrap_add(8))
+let p3:Ptr[U32]=Ptr.from_addr(row_addr.wrap_add(12))
+let p4:Ptr[U32]=Ptr.from_addr(row_addr.wrap_add(16))
+let p5:Ptr[U32]=Ptr.from_addr(row_addr.wrap_add(20))
+let p6:Ptr[U32]=Ptr.from_addr(row_addr.wrap_add(24))
+let p7:Ptr[U32]=Ptr.from_addr(row_addr.wrap_add(28))
+p0.write(if((bits>>7)&1)!=0{fg_px}else{bg_px})
+p1.write(if((bits>>6)&1)!=0{fg_px}else{bg_px})
+p2.write(if((bits>>5)&1)!=0{fg_px}else{bg_px})
+p3.write(if((bits>>4)&1)!=0{fg_px}else{bg_px})
+p4.write(if((bits>>3)&1)!=0{fg_px}else{bg_px})
+p5.write(if((bits>>2)&1)!=0{fg_px}else{bg_px})
+p6.write(if((bits>>1)&1)!=0{fg_px}else{bg_px})
+p7.write(if(bits&1)!=0{fg_px}else{bg_px})
+r=r.wrap_add(1)
+}
+}
+}
+fn fb_draw_hex64_at_nopanic(state:Ptr[U64],x0:U64,y:U64,v:U64,fg_rgb:U32,bg_rgb:U32)!unsafe!noalloc!nopanic{
+fb_draw_char_at_nopanic(state,x0,y,48,fg_rgb,bg_rgb)
+fb_draw_char_at_nopanic(state,x0.wrap_add(8),y,120,fg_rgb,bg_rgb)
+var cur=v
+var i:U64=0
+while i<16{
+let nib=(cur>>60)&15
+let ch=gop_fb.hex_nibble_ascii(nib)
+fb_draw_char_at_nopanic(state,x0.wrap_add(16).wrap_add(i.wrap_mul(8)),y,ch,fg_rgb,bg_rgb)
+cur=cur<<4
+i=i.wrap_add(1)
+}
+}
+/// P3: Update the non-scrolling top-right Stage Banner (`STAGE <n> <label>`) and record stage in `state[FB_STAGE]`.
+pub fn fb_set_stage(state:Ptr[U64],stage_id:U64,label:Str)!unsafe{
+unsafe{
+state.offset(FB_STAGE).write_volatile(stage_id)
+let base=state.offset(FB_BASE).read_volatile()
+if base==0{
+return
+}
+let w=state.offset(FB_WIDTH).read_volatile()
+if w<320{
+return
+}
+let bx=w.wrap_sub(312)
+let by:U64=8
+var i=0
+while i<38{
+let ch=if i<label.byte_len(){label.byte_at(i)}else{32}
+fb_draw_char_at_nopanic(state,bx.wrap_add((i*8).to[U64]()),by,ch,COLOR_INFO_U32,COLOR_BANNER_BG_U32)
+i+=1
+}
+}
+}
+/// P2: `!noalloc !nopanic` Ring 0 red fault screen displaying vector (`v0`,`v1`), RIP, CR2, error code, and stage.
+pub fn fb_draw_fault_nopanic(state:Ptr[U64],v0:Int,v1:Int,rip:U64,cr2:U64,err_code:U64)!unsafe!noalloc!nopanic{
+unsafe{
+if state.addr()==0 or state.offset(FB_BASE).read_volatile()==0{
+return
+}
+let stg=state.offset(FB_STAGE).read_volatile()
+let x0:U64=16
+let y0:U64=48
+// Row 0: "FAULT #XX STG=0x..."
+fb_draw_char_at_nopanic(state,x0,y0,70,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(8),y0,65,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(16),y0,85,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(24),y0,76,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(32),y0,84,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(40),y0,32,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(48),y0,35,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(56),y0,v0,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(64),y0,v1,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(72),y0,32,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(80),y0,83,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(88),y0,84,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(96),y0,71,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(104),y0,61,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_hex64_at_nopanic(state,x0.wrap_add(112),y0,stg,COLOR_FG_U32,COLOR_FAULT_BG_U32)
+// Row 1: "RIP=0x..."
+let y1=y0.wrap_add(16)
+fb_draw_char_at_nopanic(state,x0,y1,82,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(8),y1,73,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(16),y1,80,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(24),y1,61,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_hex64_at_nopanic(state,x0.wrap_add(32),y1,rip,COLOR_FG_U32,COLOR_FAULT_BG_U32)
+// Row 2: "CR2=0x..."
+let y2=y0.wrap_add(32)
+fb_draw_char_at_nopanic(state,x0,y2,67,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(8),y2,82,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(16),y2,50,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(24),y2,61,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_hex64_at_nopanic(state,x0.wrap_add(32),y2,cr2,COLOR_FG_U32,COLOR_FAULT_BG_U32)
+// Row 3: "ERR=0x..."
+let y3=y0.wrap_add(48)
+fb_draw_char_at_nopanic(state,x0,y3,69,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(8),y3,82,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(16),y3,82,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_char_at_nopanic(state,x0.wrap_add(24),y3,61,COLOR_ERR_U32,COLOR_FAULT_BG_U32)
+fb_draw_hex64_at_nopanic(state,x0.wrap_add(32),y3,err_code,COLOR_FG_U32,COLOR_FAULT_BG_U32)
+}
 }

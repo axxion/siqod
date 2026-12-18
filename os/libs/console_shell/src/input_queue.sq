@@ -1,0 +1,307 @@
+// Bounded Keyboard & Mouse Input Event Queue (PS/2 + xHCI USB HID Boot Protocol) with overflow counter.
+use pkg.ps2_kbd
+pub const EV_NONE:U8=0
+pub const EV_KEY:U8=1
+pub const EV_MOUSE_MOVE:U8=2
+pub const EV_MOUSE_BTN:U8=3
+pub const SRC_PS2:U8=1
+pub const SRC_XHCI:U8=2
+pub const KEY_BS:U16=8
+pub const KEY_TAB:U16=9
+pub const KEY_ENTER:U16=10
+pub const KEY_ESC:U16=27
+pub const KEY_LEFT:U16=0x101
+pub const KEY_RIGHT:U16=0x102
+pub const KEY_UP:U16=0x103
+pub const KEY_DOWN:U16=0x104
+pub const KEY_HOME:U16=0x105
+pub const KEY_END:U16=0x106
+pub const KEY_DEL:U16=0x107
+pub const DEFAULT_QUEUE_CAP:Int=64
+@derive(Eq,Show)
+pub struct InputEvent{
+pub kind:U8
+pub source:U8
+pub code:U16
+pub v0:I32
+pub v1:I32
+}
+pub struct InputQueue{
+pub buf:List[InputEvent]
+pub head:Int
+pub count:Int
+pub cap:Int
+pub overflow_count:U64
+}
+pub fn empty_event()->InputEvent{
+InputEvent{kind:EV_NONE,source:0,code:0,v0:0,v1:0}
+}
+/// Create a bounded FIFO input event queue with fixed capacity `cap` (clamped to `1..=256`).
+pub fn new_input_queue(cap:Int)->InputQueue{
+let c=if cap<1{1}else if cap>256{256}else{cap}
+var buf:List[InputEvent]=[]
+var i=0
+while i<c{
+buf.push(empty_event())
+i+=1
+}
+InputQueue{buf:buf,head:0,count:0,cap:c,overflow_count:0}
+}
+/// Enqueue an event; when full, drops the incoming event and increments `overflow_count`.
+pub fn push_event(mut q:InputQueue,ev:InputEvent)->Bool{
+if q.count>=q.cap{
+q.overflow_count=q.overflow_count.wrap_add(1)
+return false
+}
+let tail=(q.head+q.count)%q.cap
+q.buf[tail]=ev
+q.count+=1
+true
+}
+/// Dequeue the oldest event in FIFO order, or `none` if empty.
+pub fn pop_event(mut q:InputQueue)->Opt[InputEvent]{
+if q.count<=0{
+return none
+}
+let ev=q.buf[q.head]
+q.head=(q.head+1)%q.cap
+q.count-=1
+some(ev)
+}
+/// Pack an `InputEvent` into two 64-bit words for Ring 0/Ring 3 IPC transfer.
+pub fn pack_event_w0(kind:U8,source:U8,code:U16)->U64{
+kind.to[U64]()|(source.to[U64]()<<8)|(code.to[U64]()<<16)
+}
+pub fn pack_event_w1(v0:I32,v1:I32)->U64{
+let lo=(v0.to[U64]())&0xFFFFFFFF
+let hi=(v1.to[U64]())&0xFFFFFFFF
+lo|(hi<<32)
+}
+/// Convert a `ps2_kbd.KeyEvent` into a unified `InputEvent` (`SRC_PS2`).
+pub fn key_event_to_input(ev:ps2_kbd.KeyEvent)->InputEvent{
+let code:U16=match ev.key{
+Char(c)=>c.to[U16]()
+Ctrl(c)=>(c&0x1F).to[U16]()
+Enter=>KEY_ENTER
+Backspace=>KEY_BS
+Delete=>KEY_DEL
+Tab=>KEY_TAB
+Escape=>KEY_ESC
+Left=>KEY_LEFT
+Right=>KEY_RIGHT
+Up=>KEY_UP
+Down=>KEY_DOWN
+Home=>KEY_HOME
+End=>KEY_END
+}
+InputEvent{
+kind:EV_KEY,
+source:SRC_PS2,
+code:code,
+v0:if ev.pressed{1}else{0},
+v1:if ev.repeat{1}else{0},
+}
+}
+pub struct Ps2MouseDecoder{
+pub phase:Int
+pub b0:U8
+pub b1:U8
+pub last_buttons:U8
+}
+pub fn new_ps2_mouse_decoder()->Ps2MouseDecoder{
+Ps2MouseDecoder{phase:0,b0:0,b1:0,last_buttons:0}
+}
+/// Feed one PS/2 AUX (mouse) byte; emits `EV_MOUSE_MOVE` and/or `EV_MOUSE_BTN` on a valid 3-byte packet.
+pub fn ps2_mouse_feed(mut dec:Ps2MouseDecoder,byte:U8)->List[InputEvent]{
+var out:List[InputEvent]=[]
+if dec.phase==0{
+// Bit 3 must be 1 on byte 0 (hardware packet sync bit)
+if(byte&0x08)==0{
+return out
+}
+dec.b0=byte
+dec.phase=1
+return out
+}
+if dec.phase==1{
+dec.b1=byte
+dec.phase=2
+return out
+}
+dec.phase=0
+let b0=dec.b0
+let b1=dec.b1
+let b2=byte
+// Discard packets with X or Y overflow bits set
+if(b0&0xC0)!=0{
+return out
+}
+var dx:I32=b1.to[I32]()
+if(b0&0x10)!=0{
+dx=dx-256
+}
+var dy_up:I32=b2.to[I32]()
+if(b0&0x20)!=0{
+dy_up=dy_up-256
+}
+// Screen Y grows downward; PS/2 Y grows upward
+let dy:I32=-dy_up
+let btns:U8=b0&0x07
+if dx!=0 or dy!=0{
+out.push(InputEvent{kind:EV_MOUSE_MOVE,source:SRC_PS2,code:btns.to[U16](),v0:dx,v1:dy})
+}
+if btns!=dec.last_buttons{
+let changed=(btns^dec.last_buttons).to[I32]()
+dec.last_buttons=btns
+out.push(InputEvent{kind:EV_MOUSE_BTN,source:SRC_PS2,code:btns.to[U16](),v0:if btns!=0{1}else{0},v1:changed})
+}
+out
+}
+fn sign_extend_u8(b:U8)->I32{
+let v=b.to[I32]()
+if v>=128{v-256}else{v}
+}
+/// Decode a USB HID Boot Protocol Mouse report (`>= 3` bytes: `[buttons, dx_i8, dy_i8]`) into `SRC_XHCI` events.
+pub fn hid_mouse_report_to_events(prev_buttons:U8,report:List[U8])->Res[(List[InputEvent],U8),Str]{
+if report.len()<3{
+return err("HID boot mouse report must be at least 3 bytes")
+}
+let btns=report[0]&0x07
+let dx=sign_extend_u8(report[1])
+let dy=sign_extend_u8(report[2])
+var out:List[InputEvent]=[]
+if dx!=0 or dy!=0{
+out.push(InputEvent{kind:EV_MOUSE_MOVE,source:SRC_XHCI,code:btns.to[U16](),v0:dx,v1:dy})
+}
+if btns!=prev_buttons{
+let changed=(btns^prev_buttons).to[I32]()
+out.push(InputEvent{kind:EV_MOUSE_BTN,source:SRC_XHCI,code:btns.to[U16](),v0:if btns!=0{1}else{0},v1:changed})
+}
+ok((out,btns))
+}
+fn hid_usage_to_keycode(usage:U8,shift:Bool)->Opt[U16]{
+if usage>=0x04 and usage<=0x1D{
+let base:U16=if shift{65}else{97}
+return some(base+(usage-0x04).to[U16]())
+}
+if usage>=0x1E and usage<=0x26{
+return some(49+(usage-0x1E).to[U16]())
+}
+if usage==0x27{return some(48)}
+if usage==0x28{return some(KEY_ENTER)}
+if usage==0x29{return some(KEY_ESC)}
+if usage==0x2A{return some(KEY_BS)}
+if usage==0x2B{return some(KEY_TAB)}
+if usage==0x2C{return some(32)}
+if usage==0x4F{return some(KEY_RIGHT)}
+if usage==0x50{return some(KEY_LEFT)}
+if usage==0x51{return some(KEY_DOWN)}
+if usage==0x52{return some(KEY_UP)}
+none
+}
+/// Decode an 8-byte USB HID Boot Protocol Keyboard report into `SRC_XHCI` `EV_KEY` events.
+pub fn hid_kbd_report_to_events(prev:List[U8],cur:List[U8])->Res[List[InputEvent],Str]{
+if prev.len()<8 or cur.len()<8{
+return err("HID boot keyboard report must be 8 bytes")
+}
+let shift=(cur[0]&0x22)!=0
+var out:List[InputEvent]=[]
+var i=2
+while i<8{
+let u=cur[i]
+if u>=0x04{
+var held=false
+var j=2
+while j<8{
+if prev[j]==u{
+held=true
+}
+j+=1
+}
+if not held{
+match hid_usage_to_keycode(u,shift){
+some(kc)=>out.push(InputEvent{kind:EV_KEY,source:SRC_XHCI,code:kc,v0:1,v1:0})
+none=>{}
+}
+}
+}
+i+=1
+}
+ok(out)
+}
+test"input queue bounded capacity, FIFO order, and overflow counter"{
+var q=new_input_queue(4)
+assert pop_event(mut q).is_none()
+var i=0
+while i<6{
+let ok_push=push_event(mut q,InputEvent{kind:EV_KEY,source:SRC_PS2,code:(65+i).to[U16](),v0:1,v1:0})
+if i<4{
+assert ok_push
+}else{
+assert not ok_push
+}
+i+=1
+}
+assert q.count==4
+assert q.overflow_count==2
+assert pop_event(mut q).unwrap().code==65
+assert pop_event(mut q).unwrap().code==66
+assert push_event(mut q,InputEvent{kind:EV_KEY,source:SRC_XHCI,code:90,v0:1,v1:0})
+assert pop_event(mut q).unwrap().code==67
+assert pop_event(mut q).unwrap().code==68
+assert pop_event(mut q).unwrap().code==90
+assert pop_event(mut q).is_none()
+}
+test"PS/2 mouse 3-byte packet decoder: sync recovery, signed dx/dy, Y invert, buttons, overflow drop"{
+var d=new_ps2_mouse_decoder()
+// Desynced byte (bit 3 == 0) is ignored
+assert ps2_mouse_feed(mut d,0x00).is_empty()
+// Move right +10, up +5 (screen dy = -5), left button pressed (b0 = 0x09)
+assert ps2_mouse_feed(mut d,0x09).is_empty()
+assert ps2_mouse_feed(mut d,10).is_empty()
+let evs1=ps2_mouse_feed(mut d,5)
+assert evs1.len()==2
+assert evs1[0]==InputEvent{kind:EV_MOUSE_MOVE,source:SRC_PS2,code:1,v0:10,v1:-5}
+assert evs1[1]==InputEvent{kind:EV_MOUSE_BTN,source:SRC_PS2,code:1,v0:1,v1:1}
+// Negative dx=-4 (0xFC, X-sign bit 0x10), negative dy_up=-3 (0xFD, Y-sign bit 0x20 -> screen dy=+3), release button
+assert ps2_mouse_feed(mut d,0x38).is_empty()
+assert ps2_mouse_feed(mut d,0xFC).is_empty()
+let evs2=ps2_mouse_feed(mut d,0xFD)
+assert evs2.len()==2
+assert evs2[0]==InputEvent{kind:EV_MOUSE_MOVE,source:SRC_PS2,code:0,v0:-4,v1:3}
+assert evs2[1]==InputEvent{kind:EV_MOUSE_BTN,source:SRC_PS2,code:0,v0:0,v1:1}
+// Overflow bit (0x40) drops packet cleanly
+assert ps2_mouse_feed(mut d,0x48).is_empty()
+assert ps2_mouse_feed(mut d,1).is_empty()
+assert ps2_mouse_feed(mut d,1).is_empty()
+}
+test"xHCI USB HID boot keyboard and mouse report translation"{
+let empty:List[U8]=[0,0,0,0,0,0,0,0]
+let krep:List[U8]=[0,0,0x04,0x4F,0,0,0,0] // 'a' + Right arrow
+let kevs=hid_kbd_report_to_events(empty,krep).unwrap()
+assert kevs.len()==2
+assert kevs[0]==InputEvent{kind:EV_KEY,source:SRC_XHCI,code:97,v0:1,v1:0}
+assert kevs[1]==InputEvent{kind:EV_KEY,source:SRC_XHCI,code:KEY_RIGHT,v0:1,v1:0}
+let mres=hid_mouse_report_to_events(0,[0x01,0xFE,0x05]).unwrap()
+assert mres.1==1
+assert mres.0.len()==2
+assert mres.0[0]==InputEvent{kind:EV_MOUSE_MOVE,source:SRC_XHCI,code:1,v0:-2,v1:5}
+assert mres.0[1]==InputEvent{kind:EV_MOUSE_BTN,source:SRC_XHCI,code:1,v0:1,v1:1}
+}
+prop"input queue conserves pushed == popped + count + overflow"(ops:List[U8]){
+var q=new_input_queue(8)
+var pushed:U64=0
+var popped:U64=0
+for op in ops{
+if(op&1)==0{
+let _=push_event(mut q,InputEvent{kind:EV_KEY,source:SRC_PS2,code:op.to[U16](),v0:1,v1:0})
+pushed=pushed.wrap_add(1)
+}else{
+if pop_event(mut q).is_some(){
+popped=popped.wrap_add(1)
+}
+}
+assert q.count>=0 and q.count<=q.cap
+}
+assert pushed==popped+q.count.to[U64]()+q.overflow_count
+}

@@ -1,8 +1,17 @@
 // AHCI 1.3.1 HBA model: ABAR/port registers, H2D Register FIS, Command Header/PRDT,
 // and `HwBlockDev` implementation.
+use std.bytebuf
 use pkg.block_iface
+pub const AHCI_CAP:U64=0x00
 pub const AHCI_GHC:U64=0x04
 pub const AHCI_PI:U64=0x0C
+pub const AHCI_CAP2:U64=0x24
+pub const AHCI_BOHC:U64=0x28
+pub const AHCI_CAP_S64A:U32=0x80000000
+pub const AHCI_CAP2_BOH:U32=1
+pub const AHCI_BOHC_BOS:U32=1
+pub const AHCI_BOHC_OOS:U32=2
+pub const AHCI_BOHC_BB:U32=16
 pub const AHCI_GHC_AE:U32=0x80000000
 pub const AHCI_PORT_BASE:U64=0x100
 pub const AHCI_PORT_STRIDE:U64=0x80
@@ -59,6 +68,65 @@ ok(lba)
 }
 pub fn port_reg_offset(port_idx:Int,reg:U64)->U64{
 AHCI_PORT_BASE+(port_idx.to[U64]()*AHCI_PORT_STRIDE)+reg
+}
+/// Parse 40-byte ATA IDENTIFY model string (words 27..46 = bytes 54..94, byte-swapped per 16-bit word).
+pub fn parse_ata_identify_model(id_sec:List[U8])->Str{
+if id_sec.len()<94{
+return""
+}
+var chars:List[U8]=[]
+var i=54
+while i<94{
+chars.push(id_sec[i+1])
+chars.push(id_sec[i])
+i+=2
+}
+var end=chars.len()
+while end>0 and(chars[end-1]==32 or chars[end-1]==0){
+end-=1
+}
+var b=bytebuf.new()
+var j=0
+while j<end{
+let c=chars[j]
+if c>=32 and c<=126{
+b.push(c.to[Int]())
+}
+j+=1
+}
+b.finish().text().unwrap_or("")
+}
+/// P0 safety guard for AHCI: read-only by default unless `opt_in` or blank `"QEMU HARDDISK"`.
+pub fn ahci_disk_write_allowed(model:Str,sector0:List[U8],opt_in:Bool)->Bool{
+if opt_in{
+return true
+}
+if not model.starts_with("QEMU HARDDISK"){
+return false
+}
+if sector0.len()>=512 and sector0[510]==0x55 and sector0[511]==0xAA{
+return false
+}
+true
+}
+/// P5 host mock helper: simulate AHCI 1.3.1 Section 10.6.3 BIOS/OS handoff (BOHC).
+pub fn ahci_bohc_handoff_sim(cap2:U32,bohc_seq:List[U32])->Res[Str,Str]{
+if(cap2&AHCI_CAP2_BOH)==0{
+return ok("BOH_NOT_SUPPORTED")
+}
+var saw_bb=false
+var i=0
+while i<bohc_seq.len(){
+let v=bohc_seq[i]
+if(v&AHCI_BOHC_BB)!=0{
+saw_bb=true
+}
+if(v&AHCI_BOHC_BOS)==0{
+return ok(if saw_bb{"BOH_OK_AFTER_BB"}else{"BOH_OK"})
+}
+i+=1
+}
+err("BOH_TIMEOUT")
 }
 /// Pure host-testable AHCI SATA disk model implementing `block_iface.HwBlockDev`.
 pub struct MockAhciDev{
@@ -159,4 +227,31 @@ prop"ahci H2D FIS roundtrips any 48-bit LBA"(lba_raw:U64){
 let lba=lba_raw&0x0000FFFFFFFFFFFF
 let fis=encode_fis_h2d(ATA_CMD_WRITE_DMA_EXT,lba,1)
 assert decode_fis_lba48(fis).unwrap()==lba
+}
+test"P0 & P5: AHCI read-only guard, ATA IDENTIFY byte-swap, and BOHC BIOS/OS handoff mock"{
+var blank512:List[U8]=[]
+var i=0
+while i<512{
+blank512.push(0)
+i+=1
+}
+assert not ahci_disk_write_allowed("Samsung SSD 870 EVO",blank512,false)
+assert ahci_disk_write_allowed("QEMU HARDDISK",blank512,false)
+var mbr512=blank512
+mbr512[510]=0x55
+mbr512[511]=0xAA
+assert not ahci_disk_write_allowed("QEMU HARDDISK",mbr512,false)
+assert ahci_disk_write_allowed("Samsung SSD 870 EVO",mbr512,true)
+// ATA IDENTIFY word byte-swap ("QEMU")
+var id=blank512
+id[54]=69 // 'E'
+id[55]=81 // 'Q'
+id[56]=85 // 'U'
+id[57]=77 // 'M'
+assert parse_ata_identify_model(id)=="QEMU"
+// BOHC handoff scenarios
+assert ahci_bohc_handoff_sim(0,[]).unwrap()=="BOH_NOT_SUPPORTED"
+assert ahci_bohc_handoff_sim(AHCI_CAP2_BOH,[AHCI_BOHC_BOS|AHCI_BOHC_OOS,AHCI_BOHC_OOS]).unwrap()=="BOH_OK"
+assert ahci_bohc_handoff_sim(AHCI_CAP2_BOH,[AHCI_BOHC_BOS|AHCI_BOHC_BB,AHCI_BOHC_OOS]).unwrap()=="BOH_OK_AFTER_BB"
+assert ahci_bohc_handoff_sim(AHCI_CAP2_BOH,[AHCI_BOHC_BOS,AHCI_BOHC_BOS]).is_err()
 }

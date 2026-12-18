@@ -2,6 +2,21 @@
 
 Host and WSL build/test helper scripts for SiqodOS.
 
+## `phase14_test.sh` (Single-Command End-to-End Phase 14a Display + Input UI Harness)
+Runs the full Phase 14a verification in WSL Ubuntu with one command:
+```sh
+bash os/tools/phase14_test.sh
+```
+Verifies capability-checked write-only Framebuffer VMO (`KIND_FB`, `op_required` 11..13, `SYS_FB_INFO`/`SYS_FB_MAP`/`SYS_FB_DAMAGE`), bounded PS/2 + xHCI HID keyboard/mouse `InputEventQueue` with overflow counter (`op 14`, `SYS_INPUT_POLL`), monotonic timer tick and next-frame wait (`op 15..16`, `SYS_CLOCK_TICK`/`SYS_WAIT_NEXT_FRAME`), negative tests (`sec_nocap` `EACCES` on FB/Input ops + `sec_nocap fb_fault` hardware `#PF` isolation on direct `USER_FB_VA` write), and QEMU monitor `screendump` PPM pixel verification of `ui_demo`'s rendered teal canvas and gold cursor.
+
+## `phase13_test.sh` (Single-Command End-to-End Phase 13 Real-PC Safety & Bring-Up Harness)
+Runs the full Phase 13 verification in WSL Ubuntu with one command across 5 QEMU profiles:
+```sh
+bash os/tools/phase13_test.sh
+```
+Verifies P0 (NVMe/AHCI strictly read-only by default; protective MBR `0x55 0xAA` + sentinel intact → `NVME_RO_PROBE_OK`), P1 (soft-fail without NIC `-nic none` → `NET_NONE` & `SHELL_READY`), P2/P3 (early IDT + `!noalloc` red fault screen, non-scrolling top-right `STAGE_BANNER_PPM_OK`, full framebuffer mirroring + pre-exit ConOut), P4 (`-m 6144 -smp 8` >4 GiB RAM with `<0x9F000` relocatable trampoline & `<4G` CR3, plus `-machine q35,hpet=off -smp 20` PM-timer fallback & 20-CPU SMP without false `SMP_4CORE_ATOMIC_OK`), P5 (4Kn `logical_block_size=4096` → `NVME_LBA_4096_SKIP` and `blkdebug` read-error injection), P6 (xHCI read-only on non-QEMU silicon unless `\SQDIR001\XHCI.ON`), and P8 (`ECAM_OK`, `DMAR_DRHD`, `ACPI_BOOT_ARCH`).
+*QEMU modeling limits (D8):* QEMU 8.2.2 cannot inject slow NVMe `RDY`, `DSTRD > 0`, `CAP.MQES`, AHCI `BOHC`, xHCI `Max Scratchpad Bufs > 0`, BIOS-owned `0x8000`, firmware-enabled VT-d, or physical I219/I225/RTL8168 NICs; those are covered by pure host mocks in `os/libs/hw_model` (`siq test libs/hw_model`) or verified on first-contact silicon per `os/HARDWARE_CHECKLIST.md`.
+
 ## `phase12_test.sh` (Single-Command End-to-End Phase 12 Capability-Checked Kernel Harness)
 Runs the full Phase 12 verification in WSL Ubuntu with one command:
 ```sh

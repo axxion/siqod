@@ -1,4 +1,5 @@
-// Live Ring 0 polling AHCI 1.3.1 SATA driver + live `cas_fs` round-trip verification (`AHCI_CASFS_OK`).
+// Live Ring 0 polling AHCI 1.3.1 SATA driver (P0 read-only by default via ATA IDENTIFY model guard,
+// P5 BOHC BIOS/OS handoff, timed CR/FR idle wait, and clean ST=0/FRE=0 stop on exit).
 use std.bytebuf
 use std.x86
 use mm.buddy
@@ -6,6 +7,7 @@ use hw_model.ahci
 use cas_fs.block_dev
 use cas_fs.cas_fs
 use pkg.pci_live
+use pkg.acpi_live
 struct AhciCtx{
 abar:U64
 port_idx:Int
@@ -37,13 +39,41 @@ i+=1
 }
 }
 }
-fn ahci_rw_sector(ctx:AhciCtx,lba:U64,is_write:Bool,data:Bytes)->Res[Bytes,Str]!ring0!unsafe{
+fn stop_port_timed(pbase:U64,acpi_sum:acpi_live.AcpiSummary)!ring0!unsafe{
+w32(pbase+ahci.AHCI_PX_CMD,r32(pbase+ahci.AHCI_PX_CMD)&~ahci.AHCI_PX_CMD_ST)
+var ms:U64=0
+while(r32(pbase+ahci.AHCI_PX_CMD)&ahci.AHCI_PX_CMD_CR)!=0 and ms<500{
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
+ms+=1
+}
+w32(pbase+ahci.AHCI_PX_CMD,r32(pbase+ahci.AHCI_PX_CMD)&~ahci.AHCI_PX_CMD_FRE)
+ms=0
+while(r32(pbase+ahci.AHCI_PX_CMD)&ahci.AHCI_PX_CMD_FR)!=0 and ms<500{
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
+ms+=1
+}
+}
+fn bohc_handoff_live(abar:U64,acpi_sum:acpi_live.AcpiSummary)!ring0!unsafe{
+let cap2=r32(abar+ahci.AHCI_CAP2)
+if(cap2&ahci.AHCI_CAP2_BOH)==0{
+return
+}
+w32(abar+ahci.AHCI_BOHC,r32(abar+ahci.AHCI_BOHC)|ahci.AHCI_BOHC_OOS)
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,25000)
+var ms:U64=0
+let limit:U64=if(r32(abar+ahci.AHCI_BOHC)&ahci.AHCI_BOHC_BB)!=0{2000}else{100}
+while(r32(abar+ahci.AHCI_BOHC)&ahci.AHCI_BOHC_BOS)!=0 and ms<limit{
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
+ms+=1
+}
+}
+fn ahci_exec_cmd(ctx:AhciCtx,ata_cmd:U8,lba:U64,is_write:Bool,data:Bytes,acpi_sum:acpi_live.AcpiSummary)->Res[Bytes,Str]!ring0!unsafe{
 unsafe{
 let pbase=ctx.abar+ahci.port_reg_offset(ctx.port_idx,0)
-var spins=0
-while(r32(pbase+ahci.AHCI_PX_TFD)&0x88)!=0 and spins<5000000{
-x86.pause()
-spins+=1
+var ms:U64=0
+while(r32(pbase+ahci.AHCI_PX_TFD)&0x88)!=0 and ms<500{
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
+ms+=1
 }
 let dp:Ptr[U8]=Ptr.from_addr(ctx.data_pa)
 if is_write{
@@ -56,47 +86,50 @@ dp.offset(i).write_volatile(data.byte_at(i).to[U8]())
 i+=1
 }
 }
-// Clear Command Table (256 bytes)
 var ci=0
 while ci<64{
 w32(ctx.ctbl_pa+(ci.to[U64]()*4),0)
 ci+=1
 }
-// Write 20-byte H2D Register FIS at Command Table + 0x00
-let fis=ahci.encode_fis_h2d(if is_write{ahci.ATA_CMD_WRITE_DMA_EXT}else{ahci.ATA_CMD_READ_DMA_EXT},lba,1)
+let fis=ahci.encode_fis_h2d(ata_cmd,lba,if ata_cmd==ahci.ATA_CMD_IDENTIFY{0}else{1})
 let fp:Ptr[U8]=Ptr.from_addr(ctx.ctbl_pa)
 var fi=0
 while fi<20{
 fp.offset(fi).write_volatile(fis[fi])
 fi+=1
 }
-// Write PRDT entry 0 at Command Table + 0x80 (512 bytes = DBC 511)
 w32(ctx.ctbl_pa+0x80,(ctx.data_pa&0xFFFFFFFF).to[U32]())
 w32(ctx.ctbl_pa+0x84,((ctx.data_pa>>32)&0xFFFFFFFF).to[U32]())
 w32(ctx.ctbl_pa+0x88,0)
 w32(ctx.ctbl_pa+0x8C,511)
-// Write Command Header 0 at CLB + 0x00 (CFL=5 dwords, W bit 6, PRDTL=1)
 let flags:U32=5|(if is_write{0x40}else{0})|(1<<16)
 w32(ctx.clb_pa+0x00,flags)
 w32(ctx.clb_pa+0x04,0)
 w32(ctx.clb_pa+0x08,(ctx.ctbl_pa&0xFFFFFFFF).to[U32]())
 w32(ctx.clb_pa+0x0C,((ctx.ctbl_pa>>32)&0xFFFFFFFF).to[U32]())
-// Issue command on slot 0 and poll until completion
 w32(pbase+ahci.AHCI_PX_IS,0xFFFFFFFF)
 w32(pbase+ahci.AHCI_PX_CI,1)
-spins=0
-while(r32(pbase+ahci.AHCI_PX_CI)&1)!=0 and spins<5000000{
-if(r32(pbase+ahci.AHCI_PX_IS)&0x40000000)!=0{
-return err("AHCI task file error during DMA")
+ms=0
+while(r32(pbase+ahci.AHCI_PX_CI)&1)!=0 and ms<1000{
+var inner=0
+while inner<200 and(r32(pbase+ahci.AHCI_PX_CI)&1)!=0{
+if(r32(pbase+ahci.AHCI_PX_IS)&0x78000000)!=0{
+return err("AHCI_PORT_ERR")
 }
 x86.pause()
-spins+=1
+inner+=1
+}
+if(r32(pbase+ahci.AHCI_PX_CI)&1)==0{
+break
+}
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
+ms+=1
 }
 if(r32(pbase+ahci.AHCI_PX_CI)&1)!=0{
-return err("AHCI command timeout")
+return err("AHCI_CMD_TIMEOUT")
 }
 if(r32(pbase+ahci.AHCI_PX_TFD)&1)!=0{
-return err("AHCI PxTFD ERR bit set")
+return err("AHCI_TFD_ERR")
 }
 if is_write{
 return ok(bytebuf.new().finish())
@@ -110,15 +143,16 @@ j+=1
 ok(out.finish())
 }
 }
-/// Probe all PCI AHCI controllers (class 01:06:01) and implemented SATA ports.
-/// Skips bootable/FAT/MBR disks (sector 0 ending with 0x55 0xAA, such as the UEFI ESP) to stay safe,
-/// and runs a live `cas_fs` format/put/cold-mount/read verification on the first non-boot SATA drive.
-pub fn probe_and_test_ahci(mut pm:buddy.BuddyPmm)->Res[Bool,Str]!ring0!unsafe{
+/// P0 + P5: Probe all PCI AHCI controllers (01:06:01). READ-ONLY by default:
+/// runs BOHC handoff, ATA IDENTIFY, and sector 0 read; only runs `cas_fs` write test on
+/// blank `"QEMU HARDDISK"` or explicit `\SQDIR001\WRITE.OK`.
+pub fn probe_and_test_ahci(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,write_opt_in:Bool)->Res[Str,Str]!ring0!unsafe{
 let ctrls=pci_live.find_all_pci_by_class(0x01,0x06,0x01)
 if ctrls.len()==0{
-return ok(false)
+return ok("")
 }
 let dma_base=buddy.alloc(mut pm,2)?
+var ro_marker=""
 for found in ctrls{
 pci_live.pci_enable_mmio_bm(found.0,found.1,found.2)
 let abar=pci_live.pci_read_bar(found.0,found.1,found.2,5)
@@ -126,6 +160,7 @@ if abar==0{
 continue
 }
 w32(abar+ahci.AHCI_GHC,r32(abar+ahci.AHCI_GHC)|ahci.AHCI_GHC_AE)
+bohc_handoff_live(abar,acpi_sum)
 let pi=r32(abar+ahci.AHCI_PI)
 var p=0
 while p<32{
@@ -134,13 +169,7 @@ let pbase=abar+ahci.port_reg_offset(p,0)
 let ssts=r32(pbase+ahci.AHCI_PX_SSTS)
 let sig=r32(pbase+ahci.AHCI_PX_SIG)
 if(ssts&0x0F)==3 and sig==ahci.AHCI_SIG_ATA{
-let cmd0=r32(pbase+ahci.AHCI_PX_CMD)&~(ahci.AHCI_PX_CMD_ST|ahci.AHCI_PX_CMD_FRE)
-w32(pbase+ahci.AHCI_PX_CMD,cmd0)
-var spins=0
-while(r32(pbase+ahci.AHCI_PX_CMD)&(ahci.AHCI_PX_CMD_CR|ahci.AHCI_PX_CMD_FR))!=0 and spins<2000000{
-unsafe{x86.pause()}
-spins+=1
-}
+stop_port_timed(pbase,acpi_sum)
 zero_pages(dma_base,4)
 let ctx=AhciCtx{
 abar:abar,
@@ -158,43 +187,71 @@ w32(pbase+ahci.AHCI_PX_SERR,0xFFFFFFFF)
 w32(pbase+ahci.AHCI_PX_IS,0xFFFFFFFF)
 w32(pbase+ahci.AHCI_PX_CMD,r32(pbase+ahci.AHCI_PX_CMD)|ahci.AHCI_PX_CMD_FRE)
 w32(pbase+ahci.AHCI_PX_CMD,r32(pbase+ahci.AHCI_PX_CMD)|ahci.AHCI_PX_CMD_ST)
-// Safety: read sector 0 first and skip boot/MBR/ESP disks (0x55 0xAA signature)
-let sec0=match ahci_rw_sector(ctx,0,false,bytebuf.new().finish()){
+// 1. ATA IDENTIFY for model string
+let id_bytes=match ahci_exec_cmd(ctx,ahci.ATA_CMD_IDENTIFY,0,false,bytebuf.new().finish(),acpi_sum){
 ok(b)=>b
 err(_)=>{
+stop_port_timed(pbase,acpi_sum)
 p+=1
 continue
 }
 }
-if sec0.len()==512 and sec0.byte_at(510)==0x55 and sec0.byte_at(511)==0xAA{
+var id_list:List[U8]=[]
+var ii=0
+while ii<id_bytes.len(){
+id_list.push(id_bytes.byte_at(ii).to[U8]())
+ii+=1
+}
+let model=ahci.parse_ata_identify_model(id_list)
+// 2. Read-only sector 0 check
+let sec0=match ahci_exec_cmd(ctx,ahci.ATA_CMD_READ_DMA_EXT,0,false,bytebuf.new().finish(),acpi_sum){
+ok(b)=>b
+err(_)=>{
+stop_port_timed(pbase,acpi_sum)
 p+=1
 continue
 }
-// Live `cas_fs` round-trip over AHCI SATA sectors 0..31!
+}
+var sec0_list:List[U8]=[]
+var si=0
+while si<sec0.len(){
+sec0_list.push(sec0.byte_at(si).to[U8]())
+si+=1
+}
+if not ahci.ahci_disk_write_allowed(model,sec0_list,write_opt_in){
+stop_port_timed(pbase,acpi_sum)
+if ro_marker==""{
+ro_marker="AHCI_RO_PROBE_OK model={model}"
+}
+p+=1
+continue
+}
+// 3. Allowed destructive test (blank QEMU HARDDISK or explicit \SQDIR001\WRITE.OK)
 var mem=block_dev.new_mem_dev(32)?
 var fs=cas_fs.format(mut mem)?
 let _=cas_fs.put_file(mut mem,mut fs,"/etc/ahci","ahci-live-ok".to_bytes())?
 var s=0
 while s<32{
-let _=ahci_rw_sector(ctx,s.to[U64](),true,mem.blocks[s])?
+let _=ahci_exec_cmd(ctx,ahci.ATA_CMD_WRITE_DMA_EXT,s.to[U64](),true,mem.blocks[s],acpi_sum)?
 s+=1
 }
 var cold=block_dev.new_mem_dev(32)?
 s=0
 while s<32{
-cold.blocks[s]=ahci_rw_sector(ctx,s.to[U64](),false,bytebuf.new().finish())?
+cold.blocks[s]=ahci_exec_cmd(ctx,ahci.ATA_CMD_READ_DMA_EXT,s.to[U64](),false,bytebuf.new().finish(),acpi_sum)?
 s+=1
 }
+stop_port_timed(pbase,acpi_sum)
 let mounted=cas_fs.mount(cold)?
 let got=cas_fs.read_file(cold,mounted,"/etc/ahci")?
 if got!="ahci-live-ok".to_bytes(){
 return err("AHCI live cas_fs readback mismatch")
 }
-return ok(true)
+return ok("AHCI_CASFS_OK model={model}")
 }
 }
 p+=1
 }
 }
-ok(false)
+ok(ro_marker)
 }

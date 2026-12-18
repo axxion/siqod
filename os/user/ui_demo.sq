@@ -1,0 +1,244 @@
+// Phase 14a Ring 3 User-Space Display & Input Demo (`--target x86_64-none --base 0x8000400000`).
+// Exercises all three Phase 14a interfaces:
+//   1. Framebuffer capability (op 11 FB_INFO, op 12 FB_MAP write-only VMO, op 13 FB_DAMAGE)
+//   2. Bounded keyboard & mouse input event queue (op 14 INPUT_POLL)
+//   3. Monotonic clock tick & next-frame pacing (op 15 CLOCK_TICK, op 16 WAIT_NEXT_FRAME)
+use std.bytebuf
+const IPC:U64=0x00000080005F0000
+const EAGAIN:U64=0xFFFFFFFFFFFFFFF5
+const EV_KEY:U64=1
+const EV_MOUSE_MOVE:U64=2
+const KEY_LEFT:U64=0x101
+const KEY_RIGHT:U64=0x102
+const KEY_UP:U64=0x103
+const KEY_DOWN:U64=0x104
+const COLOR_CANVAS_RGB:U32=0x00125A73
+const COLOR_CURSOR_RGB:U32=0x00FFD700
+const COLOR_BORDER_RGB:U32=0x00FFFFFF
+fn ipc_call(op:U64,l0:U64,l1:U64)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+h.offset(0).write_volatile(op)
+h.offset(2).write_volatile(l0)
+h.offset(3).write_volatile(l1)
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+fn pack_rgb(rgb:U32,fmt:U64)->U32{
+if fmt==0{
+let r=(rgb>>16)&0xFF
+let g=rgb&0x0000FF00
+let b=(rgb&0xFF)<<16
+return b|g|r
+}
+rgb
+}
+fn fill_rect(fb_va:U64,stride:U64,x0:U64,y0:U64,w:U64,h:U64,px:U32)!unsafe{
+unsafe{
+let dst:Ptr[U32]=Ptr.from_addr(fb_va)
+var y:U64=0
+while y<h{
+let row=(y0+y)*stride+x0
+var x:U64=0
+while x<w{
+dst.offset((row+x).to[Int]()).write_volatile(px)
+x+=1
+}
+y+=1
+}
+}
+}
+fn draw_cursor(fb_va:U64,stride:U64,cx:U64,cy:U64,fill_px:U32,border_px:U32)!unsafe{
+// Draw a 16x16 gold cursor block with a 1px white border for crisp screendump verification
+fill_rect(fb_va,stride,cx,cy,16,16,border_px)
+fill_rect(fb_va,stride,cx+1,cy+1,14,14,fill_px)
+}
+fn sign_extend_u32(v:U64)->Int{
+let lo=v&0xFFFFFFFF
+if lo>=0x80000000{
+(lo.to[Int]())-4294967296
+}else{
+lo.to[Int]()
+}
+}
+fn u64_to_str(v:U64)->Str{
+var b=bytebuf.new()
+if v==0{
+b.push(48)
+return b.finish().text().unwrap_or("0")
+}
+var digs:List[Int]=[]
+var x=v
+while x>0{
+digs.push((x%10).to[Int]()+48)
+x=x/10
+}
+var i=digs.len()-1
+while i>=0{
+b.push(digs[i])
+i-=1
+}
+b.finish().text().unwrap_or("0")
+}
+@arena(1048576)
+fn main()!unsafe!io{
+// 1. Query framebuffer dimensions, stride, format via FB_INFO (op 11)
+let info_rc=ipc_call(11,0,0)
+if info_rc!=40{
+io.print("UI_DEMO_ERR fb_info={info_rc}")
+proc.exit(71)
+}
+var fbw:U64=0
+var fbh:U64=0
+var stride:U64=0
+var fmt:U64=1
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(IPC+64)
+fbw=p.offset(0).read_volatile()
+fbh=p.offset(1).read_volatile()
+stride=p.offset(2).read_volatile()
+fmt=p.offset(3).read_volatile()
+}
+if fbw<480 or fbh<360 or stride<fbw{
+io.print("UI_DEMO_ERR bad_geom")
+proc.exit(72)
+}
+// 2. Map write-only framebuffer VMO via FB_MAP (op 12)
+let fb_va=ipc_call(12,0,0)
+if fb_va==0 or fb_va>=0x0000800000000000{
+io.print("UI_DEMO_ERR fb_map={fb_va}")
+proc.exit(73)
+}
+let canvas_px=pack_rgb(COLOR_CANVAS_RGB,fmt)
+let cursor_px=pack_rgb(COLOR_CURSOR_RGB,fmt)
+let border_px=pack_rgb(COLOR_BORDER_RGB,fmt)
+let x0:U64=100
+let y0:U64=100
+let cw:U64=320
+let ch:U64=200
+var cx:U64=220
+var cy:U64=180
+// 3. Draw background color + cursor and submit damage notification (op 13)
+fill_rect(fb_va,stride,x0,y0,cw,ch,canvas_px)
+draw_cursor(fb_va,stride,cx,cy,cursor_px,border_px)
+unsafe{
+let dp:Ptr[U64]=Ptr.from_addr(IPC+64)
+dp.offset(0).write_volatile(x0)
+dp.offset(1).write_volatile(y0)
+dp.offset(2).write_volatile(cw)
+dp.offset(3).write_volatile(ch)
+}
+var dmg_seq=ipc_call(13,0,0)
+if dmg_seq==0 or dmg_seq>0xFFFFFFFF{
+io.print("UI_DEMO_ERR fb_damage={dmg_seq}")
+proc.exit(74)
+}
+// 4. Frame loop: monotonic clock tick (op 15), next-frame wait (op 16), input poll (op 14)
+let t0=ipc_call(15,0,0)
+var fseq:U64=0
+var ev_count:U64=0
+var ovf_count:U64=0
+var frame=0
+while frame<4{
+fseq=ipc_call(16,16,0)
+var polls=0
+var moved=false
+while polls<16{
+let prc=ipc_call(14,0,0)
+unsafe{
+let ep:Ptr[U64]=Ptr.from_addr(IPC+64)
+ovf_count=ep.offset(2).read_volatile()
+if prc==EAGAIN{
+break
+}
+let w0=ep.offset(0).read_volatile()
+let w1=ep.offset(1).read_volatile()
+let kind=w0&0xFF
+let code=(w0>>16)&0xFFFF
+ev_count+=1
+if kind==EV_MOUSE_MOVE{
+let dx=sign_extend_u32(w1)
+let dy=sign_extend_u32(w1>>32)
+var ncx=cx.to[Int]()+dx
+var ncy=cy.to[Int]()+dy
+if ncx<108{ncx=108}
+if ncx>396{ncx=396}
+if ncy<108{ncy=108}
+if ncy>276{ncy=276}
+cx=ncx.to[U64]()
+cy=ncy.to[U64]()
+moved=true
+}else if kind==EV_KEY{
+let pressed=w1&0xFFFFFFFF
+if pressed!=0{
+if code==KEY_RIGHT or code==100{
+if cx+8<=396{
+cx+=8
+moved=true
+}
+}else if code==KEY_LEFT or code==97{
+if cx>=116{
+cx-=8
+moved=true
+}
+}else if code==KEY_DOWN or code==115{
+if cy+8<=276{
+cy+=8
+moved=true
+}
+}else if code==KEY_UP or code==119{
+if cy>=116{
+cy-=8
+moved=true
+}
+}
+}
+}
+}
+polls+=1
+}
+if moved{
+fill_rect(fb_va,stride,x0,y0,cw,ch,canvas_px)
+draw_cursor(fb_va,stride,cx,cy,cursor_px,border_px)
+unsafe{
+let dp:Ptr[U64]=Ptr.from_addr(IPC+64)
+dp.offset(0).write_volatile(x0)
+dp.offset(1).write_volatile(y0)
+dp.offset(2).write_volatile(cw)
+dp.offset(3).write_volatile(ch)
+}
+dmg_seq=ipc_call(13,0,0)
+}
+frame+=1
+}
+let t1=ipc_call(15,0,0)
+let dt=if t1>=t0{t1-t0}else{0}
+if fseq<4{
+io.print("UI_DEMO_ERR frame_seq={fseq}")
+proc.exit(75)
+}
+var b=bytebuf.new()
+b.put_text("UI_DEMO_OK w=")
+b.put_text(u64_to_str(fbw))
+b.put_text(" h=")
+b.put_text(u64_to_str(fbh))
+b.put_text(" fmt=")
+b.put_text(u64_to_str(fmt))
+b.put_text(" ticks=")
+b.put_text(u64_to_str(dt))
+b.put_text(" frames=")
+b.put_text(u64_to_str(fseq))
+b.put_text(" events=")
+b.put_text(u64_to_str(ev_count))
+b.put_text(" ovf=")
+b.put_text(u64_to_str(ovf_count))
+b.put_text(" dmg=")
+b.put_text(u64_to_str(dmg_seq))
+b.put_text(" cx=")
+b.put_text(u64_to_str(cx))
+b.put_text(" cy=")
+b.put_text(u64_to_str(cy))
+io.print(b.finish().text().unwrap_or("UI_DEMO_OK"))
+proc.exit(0)
+}
