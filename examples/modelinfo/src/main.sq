@@ -1,0 +1,126 @@
+// modelinfo: lists the tensors of a model file (safetensors or GGUF) and prints the first values of each, as numbers. The file is mapped, not read: only the header and the
+// bytes of the values that are printed are touched, so a model of many gigabytes starts at once. `siq run -- FILE [COUNT]`.
+use std.mmap
+use std.safetensors
+use std.gguf
+use std.bytebuf
+fn shape_text(shape:List[Int])->Str{
+"[{shape.map(|d|d.to_str()).join(",")}]"
+}
+fn show_safetensors(m:mmap.Mapped,count:Int)->Res[List[Str],Str]!fs{
+let model=safetensors.from_mapped(m).map_err(|e|e.text())?
+let h=model.header
+var out=["safetensors: {h.tensors.len()} tensors, header {h.header_len} bytes, data {h.data_len} bytes"]
+for kv in h.meta{
+out.push("  {kv.0} = {kv.1}")
+}
+for t in h.tensors{
+let v=model.view(t).unwrap()
+var vals:List[Str]=[]
+for i in 0..min(count,v.count()){
+if t.dtype.is_float(){
+vals.push(v.float(i).unwrap().to_str())
+}else{
+vals.push(v.int(i).unwrap().to_str())
+}
+}
+out.push("  {t.name} {t.dtype.name()} {shape_text(t.shape)} {v.byte_len()} bytes: {vals.join(" ")}")
+}
+ok(out)
+}
+fn show_gguf(m:mmap.Mapped,count:Int)->Res[List[Str],Str]!fs{
+let g=gguf.from_mapped(m).map_err(|e|e.text())?
+let h=g.header
+var out=["gguf v{h.version}: {h.tensors.len()} tensors, {h.meta.len()} keys, alignment {h.alignment}, data at {h.data_start}"]
+for kv in h.meta{
+match kv.1{
+Str(s)=>out.push("  {kv.0} = {s}")
+Arr(_,xs)=>out.push("  {kv.0} = [{xs.len()} items]")
+v=>match v.as_int(){
+some(n)=>out.push("  {kv.0} = {n}")
+none=>out.push("  {kv.0} = {v.as_float().unwrap_or(0.0)}")
+}
+}
+}
+for t in h.tensors{
+let k=t.kind()
+let n=min(count,t.count)
+var line="  {t.name} {k.name} {shape_text(t.dims)} {t.nbytes} bytes:"
+if gguf.can_dequantize(t.ggml){
+let xs=g.values(t,0,n).map_err(|e|e.text())?
+for i in 0..n{
+line=line+" {xs[i]}"
+}
+}else{
+line=line+" (not dequantised here)"
+}
+out.push(line)
+}
+ok(out)
+}
+/// The lines that describe the model in `m`: GGUF when the first four bytes say so, else safetensors.
+fn describe(m:mmap.Mapped,count:Int)->Res[List[Str],Str]!fs{
+let magic=m.bytes(0,4).unwrap_or(Bytes.of([]))
+if magic==Bytes.of([71,71,85,70]){
+show_gguf(m,count)
+}else{
+show_safetensors(m,count)
+}
+}
+fn main()->Res[(),Str]!fs!env{
+let path=arg(0)
+if path==""{
+print("usage: siq run -- FILE [COUNT]   (a .safetensors or .gguf file)")
+return ok(())
+}
+let m=mmap.map(path).map_err(|e|e.text())?
+let r=describe(m,arg(1).int_or(8))
+m.close()
+for l in r?{
+print(l)
+}
+ok(())
+}
+test"a safetensors model is listed with its values"{
+let es=[safetensors.Entry{name:"w",dtype:safetensors.Dtype.F16,shape:[2,2],data:Bytes.of([0,60,0,64,0,66,0,68])},safetensors.Entry{name:"ids",dtype:safetensors.Dtype.I32,shape:[2],data:Bytes.of([7,0,0,0,255,255,255,255])}]
+let f=safetensors.write(es,[("format","pt")]).unwrap()
+let lines=describe(mmap.from_bytes(f),3).unwrap()
+assert lines==["safetensors: 2 tensors, header 144 bytes, data 16 bytes","  format = pt","  ids I32 [2] 8 bytes: 7 -1","  w F16 [2,2] 8 bytes: 1.0 2.0 3.0"]
+}
+test"a GGUF model is listed, a Q8_0 tensor dequantised"{
+var b=bytebuf.new()
+b.put_text("GGUF")
+b.put_u32_le(3)
+b.put_i64_le(1)
+b.put_i64_le(1)
+b.put_i64_le(20)
+b.put_text("general.architecture")
+b.put_u32_le(8)
+b.put_i64_le(5)
+b.put_text("llama")
+b.put_i64_le(1)
+b.put_text("w")
+b.put_u32_le(1)
+b.put_i64_le(32)
+b.put_u32_le(8)
+b.put_i64_le(0)
+let head=b.finish()
+var out=bytebuf.new()
+out.put_bytes(head)
+for _i in 0..(32-head.len()%32)%32{
+out.push(0)
+}
+out.put_u16_le(0x3800)
+for i in 0..32{
+out.push(i)
+}
+let lines=describe(mmap.from_bytes(out.finish()),3).unwrap()
+assert lines==["gguf v3: 1 tensors, 1 keys, alignment 32, data at 128","  general.architecture = llama","  w Q8_0 [32] 34 bytes: 0.0 0.5 1.0"]
+}
+test"a damaged file is refused with the reason"{
+let f=safetensors.write([safetensors.Entry{name:"w",dtype:safetensors.Dtype.U8,shape:[2],data:Bytes.of([1,2])}],[]).unwrap()
+match describe(mmap.from_bytes(f.slice(0,f.len()-1)),3){
+ok(_)=>assert false
+err(e)=>assert e.contains("cut")
+}
+}

@@ -1,0 +1,597 @@
+// What `std.mmap`, `std.safetensors` and `std.gguf` promise (`siq test src/models_props.sq`, `siq fuzz src/models_props.sq`): a mapped file reads as the file does and
+// never out of range, a model written reads back, a damaged file is refused and never traps, and the dequantisation is the formulas of ggml.
+use std.mmap
+use std.safetensors
+use std.gguf
+use std.bytebuf
+fn file(name:Str)->Bytes!fs{
+fs.read_bytes("data/{name}").unwrap()
+}
+fn le64(n:Int)->Bytes{
+var b=bytebuf.new()
+b.put_i64_le(n)
+b.finish()
+}
+// the safetensors file of one tensor of a type, element codes 0.. (as many bytes as the type needs)
+fn one(d:safetensors.Dtype,codes:List[Int])->Bytes{
+var b=bytebuf.new()
+for c in codes{
+b.put_le(c,d.size())
+}
+let e=safetensors.Entry{name:"t",dtype:d,shape:[codes.len()],data:b.finish()}
+safetensors.write([e],[]).unwrap()
+}
+test"every element type reads as its format says"{
+let f16=safetensors.from_bytes(one(safetensors.Dtype.F16,[0x3C00,0xC000,0x0001,0x7C00,0xFC00,0x7E00,0x7BFF,0x8000])).unwrap().tensor("t").unwrap()
+assert f16.float(0)==some(1.0)
+assert f16.float(1)==some(-2.0)
+assert f16.float(2)==some(5.960464477539063e-8)
+assert f16.float(3)==some(math.inf())
+assert f16.float(4)==some(-math.inf())
+let nan=f16.float(5).unwrap()
+assert nan!=nan
+assert f16.float(6)==some(65504.0)
+assert f16.float(7).unwrap().bits()==(-0.0).bits()
+assert f16.int(0)==none
+assert f16.float(8)==none
+assert f16.float(-1)==none
+let bf=safetensors.from_bytes(one(safetensors.Dtype.Bf16,[0x3F80,0xC000,0x0001,0x7F80,0x7F7F])).unwrap().tensor("t").unwrap()
+assert bf.float(0)==some(1.0)
+assert bf.float(1)==some(-2.0)
+assert bf.float(2)==some(9.183549615799121e-41)
+assert bf.float(3)==some(math.inf())
+assert bf.float(4)==some(3.3895313892515355e38)
+let e4=safetensors.from_bytes(one(safetensors.Dtype.F8E4M3,[0x38,0x7E,0xC0,0x01,0x7F,0x00,0x80])).unwrap().tensor("t").unwrap()
+assert e4.float(0)==some(1.0)
+assert e4.float(1)==some(448.0)
+assert e4.float(2)==some(-2.0)
+assert e4.float(3)==some(0.001953125)
+assert e4.float(4).unwrap()!=e4.float(4).unwrap()
+assert e4.float(5)==some(0.0)
+let e5=safetensors.from_bytes(one(safetensors.Dtype.F8E5M2,[0x3C,0x7B,0xC0,0x01,0x7C,0xFC,0x7D])).unwrap().tensor("t").unwrap()
+assert e5.float(0)==some(1.0)
+assert e5.float(1)==some(57344.0)
+assert e5.float(2)==some(-2.0)
+assert e5.float(3)==some(1.52587890625e-5)
+assert e5.float(4)==some(math.inf())
+assert e5.float(5)==some(-math.inf())
+assert e5.float(6).unwrap()!=e5.float(6).unwrap()
+let f32=safetensors.from_bytes(one(safetensors.Dtype.F32,[0x3F800000,0xC0490FDB,0x00000001])).unwrap().tensor("t").unwrap()
+assert f32.float(0)==some(1.0)
+assert f32.f32(1).unwrap().bits()==0xC0490FDB
+assert f32.float(2)==some(1.401298464324817e-45)
+let i8=safetensors.from_bytes(one(safetensors.Dtype.I8,[0,127,128,255])).unwrap().tensor("t").unwrap()
+assert i8.int(0)==some(0)
+assert i8.int(1)==some(127)
+assert i8.int(2)==some(-128)
+assert i8.int(3)==some(-1)
+assert i8.float(0)==none
+let i16=safetensors.from_bytes(one(safetensors.Dtype.I16,[32767,32768,65535])).unwrap().tensor("t").unwrap()
+assert i16.int(1)==some(-32768)
+assert i16.int(2)==some(-1)
+let i32=safetensors.from_bytes(one(safetensors.Dtype.I32,[2147483647,2147483648,4294967295])).unwrap().tensor("t").unwrap()
+assert i32.int(0)==some(2147483647)
+assert i32.int(1)==some(-2147483648)
+assert i32.int(2)==some(-1)
+let u32=safetensors.from_bytes(one(safetensors.Dtype.U32,[4294967295])).unwrap().tensor("t").unwrap()
+assert u32.int(0)==some(4294967295)
+let b=safetensors.from_bytes(one(safetensors.Dtype.Bool,[0,1])).unwrap().tensor("t").unwrap()
+assert b.int(1)==some(1)
+}
+test"the canonical file: header text, padding, order of the tensors"{
+let a=safetensors.Entry{name:"b",dtype:safetensors.Dtype.U8,shape:[3],data:Bytes.of([1,2,3])}
+let c=safetensors.Entry{name:"a",dtype:safetensors.Dtype.U8,shape:[1],data:Bytes.of([9])}
+let d=safetensors.Entry{name:"z",dtype:safetensors.Dtype.F32,shape:[1],data:Bytes.of([0,0,128,63])}
+let f=safetensors.write([a,c,d],[("m","1")]).unwrap()
+let n=f.i64_le(0).unwrap()
+assert n%8==0
+let head=f.slice(8,8+n).text().unwrap()
+assert head.trim_end()=="\{\"__metadata__\":\{\"m\":\"1\"},\"z\":\{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"a\":\{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[4,5]},\"b\":\{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[5,8]}}"
+assert f.len()==8+n+8
+assert f.slice(8+n,f.len())==Bytes.of([0,0,128,63,9,1,2,3])
+// any order of the input gives the same file
+assert safetensors.write([d,a,c],[("m","1")]).unwrap()==f
+assert safetensors.write([c,d,a],[("m","1")]).unwrap()==f
+}
+test"the writer refuses what cannot be a file"{
+let a=safetensors.Entry{name:"a",dtype:safetensors.Dtype.U8,shape:[3],data:Bytes.of([1,2,3])}
+assert safetensors.write([a,a],[]).is_err()
+assert safetensors.write([safetensors.Entry{name:"a",dtype:safetensors.Dtype.U8,shape:[2],data:Bytes.of([1,2,3])}],[]).is_err()
+assert safetensors.write([safetensors.Entry{name:"a",dtype:safetensors.Dtype.F32,shape:[1],data:Bytes.of([1,2,3])}],[]).is_err()
+assert safetensors.write([safetensors.Entry{name:"a",dtype:safetensors.Dtype.U8,shape:[-1],data:Bytes.of([])}],[]).is_err()
+assert safetensors.write([safetensors.Entry{name:"__metadata__",dtype:safetensors.Dtype.U8,shape:[0],data:Bytes.of([])}],[]).is_err()
+assert safetensors.write([a],[("k","1"),("k","2")]).is_err()
+assert safetensors.write([safetensors.Entry{name:"a",dtype:safetensors.Dtype.U8,shape:[4294967296,4294967296,4294967296],data:Bytes.of([])}],[]).is_err()
+let empty=safetensors.write([],[]).unwrap()
+assert empty.len()==16
+assert safetensors.from_bytes(empty).unwrap().names()==[]
+}
+test"names with quotes, backslashes and non-ASCII text survive"{
+let names=["a\"b","c\\d","\u{e9}\u{4e2d}","with space","a/b","tab\there"]
+var es:List[safetensors.Entry]=[]
+for n in names{
+es.push(safetensors.Entry{name:n,dtype:safetensors.Dtype.U8,shape:[1],data:Bytes.of([es.len()])})
+}
+let f=safetensors.write(es,[("k\"1","v\\2")]).unwrap()
+let m=safetensors.from_bytes(f).unwrap()
+for i in 0..names.len(){
+assert m.tensor(names[i]).unwrap().int(0)==some(i)
+}
+assert m.metadata("k\"1")==some("v\\2")
+}
+test"offsets of the sample file are checked against the map"{
+let m=safetensors.open("data/sample.safetensors").unwrap()
+assert m.names().len()==15
+let t=m.tensor("embed.weight").unwrap()
+assert t.count()==12
+assert t.byte_len()==48
+assert t.shape==[4,3]
+assert t.region().len()==48
+assert m.tensor("nothing").is_none()
+assert m.tensor("embed.weight").unwrap().float(12)==none
+assert m.metadata("format")==some("pt")
+assert m.metadata("nothing")==none
+m.close()
+}
+test"a header of the largest size and one more"{
+// the length word alone: 100,000,000 is allowed by the cap and then does not fit the file, 100,000,001 is over the cap
+assert safetensors.parse_header(le64(100000000),8).is_err()
+match safetensors.parse_header(le64(100000000),8){
+ok(_)=>assert false
+err(e)=>assert e==safetensors.Err.HeaderLength(100000000,8)
+}
+match safetensors.parse_header(le64(100000001),8){
+ok(_)=>assert false
+err(e)=>assert e==safetensors.Err.HeaderTooLarge(100000001)
+}
+match safetensors.parse_header(le64(-1),8){
+ok(_)=>assert false
+err(e)=>assert e==safetensors.Err.HeaderTooLarge(-1)
+}
+}
+test"every proper prefix of a model is refused and one byte more too"{
+let f=file("sample.safetensors")
+for k in 0..f.len(){
+assert safetensors.from_bytes(f.slice(0,k)).is_err()
+}
+assert safetensors.from_bytes(f.plus(Bytes.of([0]))).is_err()
+assert safetensors.from_bytes(f).is_ok()
+}
+test"a file with a changed byte in the header is refused or still a model that reads"{
+let f=file("sample.safetensors")
+let n=f.i64_le(0).unwrap()
+for i in 0..8+n{
+for x in[1,128,255]{
+var b=f.to_buf()
+b.set(i,(f[i]^x).to[U8]())
+match safetensors.from_bytes(b.to_bytes()){
+ok(m)=>{
+for t in m.header.tensors{
+let v=m.view(t).unwrap()
+if v.count()>0{
+assert v.bits(0).is_some()
+}
+}
+}
+err(_)=>{}
+}
+}
+}
+}
+// a GGUF file of one tensor, built here: the keys, the tensor's type and dimensions, the data
+fn gg_str(b:mut bytebuf.Builder,s:Str){
+b.put_i64_le(s.byte_len())
+b.put_text(s)
+}
+fn gg_file(kv_count:Int,body:Bytes,type_code:Int,dims:List[Int],data:Bytes)->Bytes{
+var b=bytebuf.new()
+b.put_text("GGUF")
+b.put_u32_le(3)
+b.put_i64_le(1)
+b.put_i64_le(kv_count)
+b.put_bytes(body)
+gg_str(mut b,"t")
+b.put_u32_le(dims.len())
+for d in dims{
+b.put_i64_le(d)
+}
+b.put_u32_le(type_code)
+b.put_i64_le(0)
+let head=b.finish()
+var out=bytebuf.new()
+out.put_bytes(head)
+for _i in 0..(32-head.len()%32)%32{
+out.push(0)
+}
+out.put_bytes(data)
+out.finish()
+}
+fn block_q8(d:Int,qs:List[Int])->Bytes{
+var b=bytebuf.new()
+b.put_u16_le(d)
+for q in qs{
+b.push(q)
+}
+b.finish()
+}
+test"Q8_0: the scale times the signed byte, in F32"{
+// d = 0.5, q = -3 and 100: -1.5 and 50
+var qs=[253,100]
+for i in 0..30{
+qs.push(i)
+}
+let xs=gguf.dequantize(8,block_q8(0x3800,qs),32).unwrap()
+assert xs[0]==F32.from_bits(0xBFC00000)
+assert xs[1]==F32.from_bits(0x42480000)
+assert xs[2]==0.0.to[F32]()
+assert xs[31]==14.5.to[F32]()
+// a scale that is not exact: d = 0x3555 (0.333251953125), q = 7: 7 * d rounded to single
+var one=[7]
+for _i in 0..31{
+one.push(0)
+}
+let ys=gguf.dequantize(8,block_q8(0x3555,one),1).unwrap()
+assert ys.len()==1
+assert ys[0]==2.332763671875.to[F32]()
+}
+test"Q4_0: low nibbles first, then high, minus 8, times the scale"{
+var b=bytebuf.new()
+b.put_u16_le(0x3800)
+b.push(0xF1)
+b.push(0x08)
+for _i in 0..14{
+b.push(0x88)
+}
+let xs=gguf.dequantize(2,b.finish(),32).unwrap()
+assert xs[0]==(-3.5).to[F32]()
+assert xs[16]==3.5.to[F32]()
+assert xs[1]==0.0.to[F32]()
+assert xs[17]==(-4.0).to[F32]()
+assert xs[2]==0.0.to[F32]()
+assert xs[18]==0.0.to[F32]()
+}
+test"Q4_1: nibble times scale, plus the minimum (two roundings)"{
+var b=bytebuf.new()
+b.put_u16_le(0x3C00)
+b.put_u16_le(0xC000)
+b.push(0xF1)
+for _i in 0..15{
+b.push(0x00)
+}
+let xs=gguf.dequantize(3,b.finish(),32).unwrap()
+assert xs[0]==(-1.0).to[F32]()
+assert xs[16]==13.0.to[F32]()
+assert xs[1]==(-2.0).to[F32]()
+}
+test"Q5_0 and Q5_1 take the fifth bit from qh"{
+var b=bytebuf.new()
+b.put_u16_le(0x3C00)
+b.put_u32_le(1+(1<<16))
+b.push(0x00)
+for _i in 0..15{
+b.push(0x00)
+}
+let xs=gguf.dequantize(6,b.finish(),32).unwrap()
+assert xs[0]==0.0.to[F32]()
+assert xs[1]==(-16.0).to[F32]()
+assert xs[16]==0.0.to[F32]()
+assert xs[17]==(-16.0).to[F32]()
+var c=bytebuf.new()
+c.put_u16_le(0x3C00)
+c.put_u16_le(0x3C00)
+c.put_u32_le(1)
+for _i in 0..16{
+c.push(0x00)
+}
+let ys=gguf.dequantize(7,c.finish(),32).unwrap()
+assert ys[0]==17.0.to[F32]()
+assert ys[1]==1.0.to[F32]()
+}
+test"the float and integer types"{
+var b=bytebuf.new()
+b.put_u32_le(0x40490FDB)
+b.put_u32_le(0xC2F6E979)
+let f=gguf.dequantize(0,b.finish(),2).unwrap()
+assert f[0].bits()==0x40490FDB
+assert f[1].bits()==0xC2F6E979
+let h=gguf.dequantize(1,Bytes.of([0x00,0x3C,0x00,0xC0,0x01,0x00]),3).unwrap()
+assert h[0]==1.0.to[F32]()
+assert h[1]==(-2.0).to[F32]()
+assert h[2].bits()==0x33800000
+let bf=gguf.dequantize(30,Bytes.of([0x80,0x3F,0x80,0xBF]),2).unwrap()
+assert bf[0]==1.0.to[F32]()
+assert bf[1]==(-1.0).to[F32]()
+let i=gguf.dequantize(24,Bytes.of([5,255,128]),3).unwrap()
+assert i[1]==(-1.0).to[F32]()
+assert i[2]==(-128.0).to[F32]()
+let l=gguf.dequantize(27,le64(-5).plus(le64(1099511627776)),2).unwrap()
+assert l[0]==(-5.0).to[F32]()
+assert l[1]==1099511627776.0.to[F32]()
+let d=gguf.dequantize(28,Bytes.of([0,0,0,0,0,0,240,63]),1).unwrap()
+assert d[0]==1.0.to[F32]()
+}
+test"a layout-only type is refused with its name, and short data too"{
+match gguf.dequantize(12,Bytes.of([]),256){
+ok(_)=>assert false
+err(e)=>assert e==gguf.Err.Unsupported("Q4_K",12)
+}
+match gguf.dequantize(8,Bytes.of([0,0,0]),32){
+ok(_)=>assert false
+err(e)=>assert gg_tag(e)=="BadRange"
+}
+match gguf.dequantize(99,Bytes.of([]),1){
+ok(_)=>assert false
+err(e)=>assert gg_tag(e)=="UnknownType"
+}
+assert gguf.dequantize(8,Bytes.of([]),0).unwrap().len()==0
+assert gguf.dequantize(8,Bytes.of([]),-1).is_err()
+}
+fn gg_tag(e:gguf.Err)->Str{
+match e{
+BadRange(_)=>"BadRange"
+UnknownType(_,_)=>"UnknownType"
+_=>"other"
+}
+}
+test"the sizes of the types"{
+for t in[(0,1,4),(1,1,2),(2,32,18),(3,32,20),(6,32,22),(7,32,24),(8,32,34),(10,256,84),(11,256,110),(12,256,144),(13,256,176),(14,256,210),(15,256,292),(30,1,2),(28,1,8)]{
+let i=gguf.type_info(t.0).unwrap()
+assert i.block==t.1
+assert i.bytes==t.2
+}
+assert gguf.type_info(4).is_none()
+assert gguf.type_info(5).is_none()
+assert gguf.type_info(-1).is_none()
+assert gguf.type_info(31).is_none()
+}
+test"a range of elements of a tensor equals the same elements of the whole"{
+let g=gguf.open("data/tiny.gguf").unwrap()
+for t in g.header.tensors{
+if not gguf.can_dequantize(t.ggml){
+continue
+}
+let all=g.values(t,0,t.count).unwrap()
+assert all.len()==t.count
+for from in[0,1,5,31,32,33,63,100]{
+if from<=t.count{
+for count in[0,1,2,31,32,33,70]{
+if from+count<=t.count{
+let part=g.values(t,from,count).unwrap()
+assert part.len()==count
+for i in 0..count{
+assert part[i].bits()==all[from+i].bits()
+}
+}
+}
+}
+}
+assert g.values(t,0,t.count+1).is_err()
+assert g.values(t,-1,1).is_err()
+assert g.values(t,t.count,0).unwrap().len()==0
+assert g.values(t,t.count,1).is_err()
+}
+g.close()
+}
+test"the metadata of the sample model"{
+let g=gguf.open("data/tiny.gguf").unwrap()
+let h=g.header
+assert h.version==3
+assert h.alignment==32
+assert h.get("general.architecture").unwrap().as_str()==some("llama")
+assert h.get("llama.context_length").unwrap().as_int()==some(2048)
+assert h.get("test.i8").unwrap().as_int()==some(-100)
+assert h.get("test.u64").unwrap().as_int()==some(-1)
+assert h.get("llama.rope.freq_base").unwrap().as_float()==some(10000.0)
+assert h.get("test.flag").unwrap().as_int()==some(1)
+assert h.get("tokenizer.ggml.tokens").unwrap().as_items().unwrap().len()==7
+assert h.get("tokenizer.ggml.tokens").unwrap().as_items().unwrap()[5]==gguf.Val.Str("\u{e9}a")
+assert h.get("nothing").is_none()
+assert h.find("output.weight").unwrap().count==2048
+assert h.find("nothing").is_none()
+assert h.data_start%32==0
+g.close()
+}
+test"every proper prefix of a GGUF file is refused or read, and never traps"{
+let f=file("tiny.gguf")
+let g=gguf.from_bytes(f).unwrap()
+var refused=0
+for k in 0..g.header.data_start{
+if gguf.from_bytes(f.slice(0,k)).is_err(){
+refused+=1
+}
+}
+assert refused==g.header.data_start
+// inside the data a cut file is refused when a tensor no longer fits, and the last tensors are the ones that go first
+assert gguf.from_bytes(f.slice(0,f.len()-1)).is_err()
+assert gguf.from_bytes(f).is_ok()
+}
+test"a GGUF file with a changed byte in the header is refused or a file that reads"{
+let f=file("align64.gguf")
+let g=gguf.from_bytes(f).unwrap()
+for i in 0..g.header.header_end{
+for x in[1,128,255]{
+var b=f.to_buf()
+b.set(i,(f[i]^x).to[U8]())
+match gguf.from_bytes(b.to_bytes()){
+ok(m)=>{
+for t in m.header.tensors{
+if gguf.can_dequantize(t.ggml){
+let _v=m.values(t,0,if t.count>10{10}else{t.count})
+}
+}
+}
+err(_)=>{}
+}
+}
+}
+}
+test"a GGUF with a tensor type this library has no layout for is refused whole"{
+let f=gg_file(0,Bytes.of([]),99,[32],Bytes.of([0]))
+match gguf.from_bytes(f){
+ok(_)=>assert false
+err(e)=>assert e==gguf.Err.UnknownType("t",99)
+}
+}
+test"a hand-made GGUF: one Q8_0 tensor"{
+var data=bytebuf.new()
+data.put_bytes(block_q8(0x3C00,[1,2,3]))
+for _i in 0..29{
+data.push(0)
+}
+let f=gg_file(0,Bytes.of([]),8,[32],data.finish())
+let g=gguf.from_bytes(f).unwrap()
+let t=g.header.tensors[0]
+assert t.nbytes==34
+assert t.count==32
+let xs=g.values(t,0,3).unwrap()
+assert xs[0]==1.0.to[F32]()
+assert xs[2]==3.0.to[F32]()
+}
+test"a GGUF of keys with no tensor may end where the keys end"{
+var b=bytebuf.new()
+b.put_text("GGUF")
+b.put_u32_le(3)
+b.put_i64_le(0)
+b.put_i64_le(1)
+gg_str(mut b,"general.architecture")
+b.put_u32_le(8)
+gg_str(mut b,"llama")
+let g=gguf.from_bytes(b.finish()).unwrap()
+assert g.header.tensors.len()==0
+assert g.header.data_len==0
+assert g.header.get("general.architecture").unwrap().as_str()==some("llama")
+}
+test"more metadata array elements than the budget are refused before they are built"{
+let n=gguf.ELEMS_MAX+1
+var b=bytebuf.new()
+b.put_text("GGUF")
+b.put_u32_le(3)
+b.put_i64_le(0)
+b.put_i64_le(1)
+gg_str(mut b,"a")
+b.put_u32_le(9)
+b.put_u32_le(0)
+b.put_i64_le(n)
+let zeros:Buf[U8]=Buf.new(n)
+b.put_bytes(zeros.to_bytes())
+match gguf.from_bytes(b.finish()){
+ok(_)=>assert false
+err(e)=>assert e==gguf.Err.Count("array elements",n)
+}
+// the budget is for all the arrays together
+var c=bytebuf.new()
+c.put_text("GGUF")
+c.put_u32_le(3)
+c.put_i64_le(0)
+c.put_i64_le(2)
+for k in["a","b"]{
+gg_str(mut c,k)
+c.put_u32_le(9)
+c.put_u32_le(0)
+c.put_i64_le(gguf.ELEMS_MAX/2+1)
+let half:Buf[U8]=Buf.new(gguf.ELEMS_MAX/2+1)
+c.put_bytes(half.to_bytes())
+}
+match gguf.from_bytes(c.finish()){
+ok(_)=>assert false
+err(e)=>assert e==gguf.Err.Count("array elements",gguf.ELEMS_MAX+2)
+}
+}
+test"more tensors than the cap are refused at the count"{
+var b=bytebuf.new()
+b.put_text("GGUF")
+b.put_u32_le(3)
+b.put_i64_le(gguf.COUNT_MAX+1)
+b.put_i64_le(0)
+match gguf.from_bytes(b.finish()){
+ok(_)=>assert false
+err(e)=>assert e==gguf.Err.Count("tensors",gguf.COUNT_MAX+1)
+}
+}
+test"a million open brackets in a header are refused as a header, not read as JSON"{
+var b=bytebuf.new()
+b.put_text("\{\"a\":")
+for _i in 0..1000000{
+b.push(91)
+}
+let h=b.finish()
+match safetensors.parse_header(le64(h.len()).plus(h),8+h.len()){
+ok(_)=>assert false
+err(e)=>assert e==safetensors.Err.BadHeader("nested deeper than 3 levels")
+}
+}
+test"a list of a million numbers in a header is refused before it is built"{
+var b=bytebuf.new()
+b.put_text("\{\"a\":\{\"dtype\":\"U8\",\"shape\":[")
+for _i in 0..1000000{
+b.put_text("1,")
+}
+b.put_text("1],\"data_offsets\":[0,1]}}")
+let h=b.finish()
+match safetensors.parse_header(le64(h.len()).plus(h).plus(Bytes.of([0])),8+h.len()+1){
+ok(_)=>assert false
+err(e)=>assert e==safetensors.Err.BadHeader("a list of more than 64 items")
+}
+}
+test"metadata keys are written in byte order"{
+let e=safetensors.Entry{name:"a",dtype:safetensors.Dtype.U8,shape:[1],data:Bytes.of([1])}
+let f=safetensors.write([e],[("zz","1"),("aa","2"),("Mm","3")]).unwrap()
+let m=safetensors.from_bytes(f).unwrap()
+assert m.header.meta==[("Mm","3"),("aa","2"),("zz","1")]
+assert safetensors.write([e],[("aa","2"),("zz","1"),("Mm","3")]).unwrap()==f
+}
+fuzz"the safetensors header parser never traps"(data:Bytes){
+let _r=safetensors.parse_header(data,data.len())
+}
+fuzz"the safetensors header parser with a right length never traps"(data:Bytes){
+let b=le64(data.len()).plus(data)
+let _r=safetensors.parse_header(b,b.len())
+}
+fuzz"the GGUF header parser never traps"(data:Bytes){
+let _r=gguf.parse(data,data.len())
+}
+fuzz"the GGUF header parser behind a good start never traps"(data:Bytes){
+let b=Bytes.of([71,71,85,70,3,0,0,0]).plus(data)
+let _r=gguf.parse(b,b.len())
+}
+prop"a model written reads back"(seed:Int,n:Int){
+var s=seed.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+var es:List[safetensors.Entry]=[]
+let kinds=safetensors.Dtype.all()
+let count=n.rem_euclid(6)
+for i in 0..count{
+s=s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+let d=kinds[((s>>33)&0x7FFFFFFF)%kinds.len()]
+s=s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+let rank=((s>>33)&0x7FFFFFFF)%3
+var shape:List[Int]=[]
+var elems=1
+for _j in 0..rank{
+s=s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+let dim=((s>>33)&0x7FFFFFFF)%4
+shape.push(dim)
+elems=elems*dim
+}
+var bytes=bytebuf.new()
+for _k in 0..elems*d.size(){
+s=s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+bytes.push((s>>40)&255)
+}
+es.push(safetensors.Entry{name:"t{i}",dtype:d,shape:shape,data:bytes.finish()})
+}
+let f=safetensors.write(es,[("seed","{seed}")]).unwrap()
+let m=safetensors.from_bytes(f).unwrap()
+assert m.names().len()==count
+for e in es{
+let v=m.tensor(e.name).unwrap()
+assert v.dtype==e.dtype
+assert v.shape==e.shape
+assert v.to_bytes()==e.data
+}
+// writing what was read gives the same file
+var again:List[safetensors.Entry]=[]
+for t in m.header.tensors{
+again.push(safetensors.Entry{name:t.name,dtype:t.dtype,shape:t.shape,data:m.tensor(t.name).unwrap().to_bytes()})
+}
+assert safetensors.write(again.reversed(),m.header.meta).unwrap()==f
+}

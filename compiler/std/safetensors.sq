@@ -1,0 +1,687 @@
+// safetensors (8.4, topic `models`): the weights format of Hugging Face, read and written, with every claim of the header checked before a tensor is given out. A file is
+// 8 bytes (the length `n` of the header, little endian), `n` bytes of JSON (`{"name":{"dtype":"F32","shape":[2,3],"data_offsets":[0,24]},...,"__metadata__":{"k":"v"}}`,
+// padded with spaces) and the tensors' bytes, which the offsets divide with no gap and no overlap. `parse_header` is pure Siqod over `Bytes` (it checks the header against
+// the size of the file); `open` maps a file and gives a `Model` whose tensors are `View`s over the map (no copy); `write` builds the canonical file.
+use std.json
+use std.fp
+use std.mmap
+/// The header may be at most this long (the reference implementation's limit: 100,000,000 bytes).
+pub const HEADER_MAX:Int=100000000
+// 2^62: no count of elements or bytes may be bigger (a file cannot be, and every product stays inside `Int`).
+const BIG:Int=4611686018427387904
+/// The element types. The sub-byte floats of newer versions of the format (F4, F6) and F8_E8M0 are refused with `UnknownDtype`.
+@derive(Eq,Show,Clone)
+pub enum Dtype{
+Bool
+U8
+I8
+F8E5M2
+F8E4M3
+I16
+U16
+F16
+Bf16
+I32
+U32
+F32
+F64
+I64
+U64
+}
+impl safetensors.Dtype{
+/// The name in the header: `BOOL`, `U8`, `I8`, `F8_E5M2`, `F8_E4M3`, `I16`, `U16`, `F16`, `BF16`, `I32`, `U32`, `F32`, `F64`, `I64`, `U64`.
+pub fn name(self)->Str!noalloc!nopanic{
+match self{
+Bool=>"BOOL"
+U8=>"U8"
+I8=>"I8"
+F8E5M2=>"F8_E5M2"
+F8E4M3=>"F8_E4M3"
+I16=>"I16"
+U16=>"U16"
+F16=>"F16"
+Bf16=>"BF16"
+I32=>"I32"
+U32=>"U32"
+F32=>"F32"
+F64=>"F64"
+I64=>"I64"
+U64=>"U64"
+}
+}
+/// The type of a header name, or `none`.
+pub fn parse(name:Str)->Opt[safetensors.Dtype]{
+for d in safetensors.Dtype.all(){
+if d.name()==name{
+return some(d)
+}
+}
+none
+}
+/// Every type, in the order of the reference implementation's enumeration (the order its writer sorts by, largest first).
+pub fn all()->List[safetensors.Dtype]{
+[safetensors.Dtype.Bool,safetensors.Dtype.U8,safetensors.Dtype.I8,safetensors.Dtype.F8E5M2,safetensors.Dtype.F8E4M3,safetensors.Dtype.I16,safetensors.Dtype.U16,safetensors.Dtype.F16,safetensors.Dtype.Bf16,safetensors.Dtype.I32,safetensors.Dtype.U32,safetensors.Dtype.F32,safetensors.Dtype.F64,safetensors.Dtype.I64,safetensors.Dtype.U64]
+}
+/// The place of the type in `all()`.
+pub fn rank(self)->Int!noalloc!nopanic{
+match self{
+Bool=>0
+U8=>1
+I8=>2
+F8E5M2=>3
+F8E4M3=>4
+I16=>5
+U16=>6
+F16=>7
+Bf16=>8
+I32=>9
+U32=>10
+F32=>11
+F64=>12
+I64=>13
+U64=>14
+}
+}
+/// Bytes of one element.
+pub fn size(self)->Int!noalloc!nopanic{
+match self{
+Bool=>1
+U8=>1
+I8=>1
+F8E5M2=>1
+F8E4M3=>1
+I16=>2
+U16=>2
+F16=>2
+Bf16=>2
+I32=>4
+U32=>4
+F32=>4
+F64=>8
+I64=>8
+U64=>8
+}
+}
+/// Whether the elements are floating point numbers (`View.float` reads them).
+pub fn is_float(self)->Bool!noalloc!nopanic{
+match self{
+F8E5M2=>true
+F8E4M3=>true
+F16=>true
+Bf16=>true
+F32=>true
+F64=>true
+_=>false
+}
+}
+}
+/// Why a file or a header was refused.
+@derive(Eq,Show)
+pub enum Err{
+/// The file could not be opened or mapped.
+File(fs.Err)
+/// Fewer than 8 bytes (or fewer than the header says): the number of bytes there are.
+TooShort(Int)
+/// The header length is above `HEADER_MAX` (a number of 2^63 or more reads as -1).
+HeaderTooLarge(Int)
+/// The header length and the size of the file: the header is longer than the file.
+HeaderLength(Int,Int)
+/// The header does not start with `{`.
+HeaderStart
+NotUtf8
+/// Not JSON: what the reader said.
+Json(Str)
+/// The header is valid JSON of another shape: what is wrong.
+BadHeader(Str)
+/// A name twice (in the header, or in a tensor's own fields; or twice given to `write`).
+DuplicateName(Str)
+/// `__metadata__` is not an object of text values: why.
+BadMetadata(Str)
+/// A dtype that is not known here: the name (a tensor that cannot be read is no tensor).
+UnknownDtype(Str,Str)
+/// A shape that is not a list of numbers from 0, or whose product overflows: the tensor and why.
+BadShape(Str,Str)
+/// The offsets of a tensor do not follow the one before (a gap, an overlap, an end before the start, a start not 0): the tensor and why.
+BadOffsets(Str,Str)
+/// The offsets say another number of bytes than shape times element size: the tensor, what the shape needs and what the offsets give.
+SizeMismatch(Str,Int,Int)
+/// The tensors end before the file does: the end the header says, the size of the data.
+Trailing(Int,Int)
+/// The file is shorter than the header says: the end the header says, the size of the data.
+Truncated(Int,Int)
+/// `write` was given something that cannot be a file: why.
+BadInput(Str)
+}
+impl safetensors.Err{
+/// The error as one line of text.
+pub fn text(self)->Str{
+match self{
+File(e)=>e.text()
+TooShort(n)=>"too short: {n} bytes"
+HeaderTooLarge(n)=>"the header is too large ({n}; at most {safetensors.HEADER_MAX})"
+HeaderLength(n,f)=>"the header is {n} bytes but the file has {f}"
+HeaderStart=>"the header does not start with `\{`"
+NotUtf8=>"the header is not UTF-8"
+Json(m)=>"the header is not JSON: {m}"
+BadHeader(m)=>"bad header: {m}"
+DuplicateName(n)=>"the name `{n}` is there twice"
+BadMetadata(m)=>"bad `__metadata__`: {m}"
+UnknownDtype(n,d)=>"tensor `{n}`: unknown dtype `{d}`"
+BadShape(n,m)=>"tensor `{n}`: bad shape: {m}"
+BadOffsets(n,m)=>"tensor `{n}`: bad offsets: {m}"
+SizeMismatch(n,want,got)=>"tensor `{n}`: the shape needs {want} bytes but the offsets give {got}"
+Trailing(end,have)=>"the tensors end at {end} but the data is {have} bytes: bytes after the last tensor"
+Truncated(end,have)=>"the tensors end at {end} but the data is {have} bytes: the file is cut"
+BadInput(m)=>"bad input: {m}"
+}
+}
+}
+/// What the header says of one tensor. `start` and `end` are byte offsets in the data (after the header).
+@derive(Eq,Show,Clone)
+pub struct Info{
+pub name:Str
+pub dtype:safetensors.Dtype
+pub shape:List[Int]
+pub start:Int
+pub end:Int
+}
+impl safetensors.Info{
+/// The number of elements (the product of the shape, 1 for a scalar).
+pub fn count(self)->Int{
+var n=1
+for d in self.shape{
+n=n*d
+}
+n
+}
+}
+/// A checked header: the tensors in the order of their bytes, the metadata in the order of the file, the length of the header (with its padding) and the size of the data.
+@derive(Eq,Show,Clone)
+pub struct Header{
+pub tensors:List[safetensors.Info]
+pub meta:List[(Str,Str)]
+pub header_len:Int
+pub data_len:Int
+}
+impl safetensors.Header{
+/// The tensor `name`.
+pub fn find(self,name:Str)->Opt[safetensors.Info]{
+for t in self.tensors{
+if t.name==name{
+return some(t)
+}
+}
+none
+}
+/// The offset of the data in the file: 8 plus the header.
+pub fn data_start(self)->Int{
+8+self.header_len
+}
+}
+// The elements of a shape with every step checked against 2^62 (zero is allowed, but the running product has to fit, as in the reference implementation's `checked_mul`).
+fn elements(shape:List[Int])->Opt[Int]{
+var n=1
+for d in shape{
+if d>0 and n>safetensors.BIG/d{
+return none
+}
+n=n*d
+}
+some(n)
+}
+fn text_of_shape(shape:List[Int])->Str{
+"[{shape.map(|d|d.to_str()).join(",")}]"
+}
+// The shape of the header's JSON, looked at before a parser builds anything from it: at most 3 levels (the object, a tensor's object, its lists) and no list of more
+// than 64 items below the top (a shape has at most 64, an offset pair 2: a list of millions is no header and would be built whole). "" when it is fine.
+fn scan(b:Bytes,lo:Int,hi:Int)->Str{
+var kinds=[0,0,0,0,0]
+var commas=[0,0,0,0,0]
+var depth=0
+var in_text=false
+var i=lo
+while i<hi{
+let c=b.byte_at(i)
+if in_text{
+if c==92{
+i+=1
+}else if c==34{
+in_text=false
+}
+}else if c==34{
+in_text=true
+}else if c==123 or c==91{
+depth+=1
+if depth>3{
+return"nested deeper than 3 levels"
+}
+kinds[depth]=if c==91{1}else{0}
+commas[depth]=0
+}else if c==125 or c==93{
+depth-=1
+if depth<0{
+return"a closing bracket with none open"
+}
+}else if c==44 and kinds[depth]==1 and depth>=2{
+commas[depth]+=1
+if commas[depth]>=64{
+return"a list of more than 64 items"
+}
+}
+i+=1
+}
+""
+}
+// A tensor's object: its dtype, shape and offsets, in any order, each once, no other member.
+fn entry(name:Str,v:json.Value)->Res[safetensors.Info,safetensors.Err]{
+let fields=match v{
+Fields(f)=>f
+_=>return err(safetensors.Err.BadHeader("tensor `{name}` is not an object"))
+}
+var dtype:Opt[Str]=none
+var shape:Opt[List[Int]]=none
+var offs:Opt[(Int,Int)]=none
+for(k,x)in fields{
+if k=="dtype"{
+if dtype.is_some(){
+return err(safetensors.Err.DuplicateName("{name}.dtype"))
+}
+match x{
+Text(s)=>{
+dtype=some(s)
+}
+_=>return err(safetensors.Err.BadHeader("tensor `{name}`: `dtype` is not text"))
+}
+}else if k=="shape"{
+if shape.is_some(){
+return err(safetensors.Err.DuplicateName("{name}.shape"))
+}
+let items=match x{
+Items(xs)=>xs
+_=>return err(safetensors.Err.BadShape(name,"not a list"))
+}
+if items.len()>64{
+return err(safetensors.Err.BadShape(name,"more than 64 dimensions"))
+}
+var dims:List[Int]=[]
+for it in items{
+match it{
+Integer(d)=>{
+if d<0{
+return err(safetensors.Err.BadShape(name,"a negative dimension"))
+}
+dims.push(d)
+}
+_=>return err(safetensors.Err.BadShape(name,"a dimension is not a whole number"))
+}
+}
+shape=some(dims)
+}else if k=="data_offsets"{
+if offs.is_some(){
+return err(safetensors.Err.DuplicateName("{name}.data_offsets"))
+}
+let items=match x{
+Items(xs)=>xs
+_=>return err(safetensors.Err.BadOffsets(name,"not a list"))
+}
+if items.len()!=2{
+return err(safetensors.Err.BadOffsets(name,"not a pair"))
+}
+match(items[0],items[1]){
+(Integer(s),Integer(e))=>{
+if s<0 or e<0{
+return err(safetensors.Err.BadOffsets(name,"a negative offset"))
+}
+offs=some((s,e))
+}
+_=>return err(safetensors.Err.BadOffsets(name,"an offset is not a whole number"))
+}
+}else{
+return err(safetensors.Err.BadHeader("tensor `{name}`: unknown member `{k}`"))
+}
+}
+let dn=match dtype{
+some(s)=>s
+none=>return err(safetensors.Err.BadHeader("tensor `{name}` has no `dtype`"))
+}
+let sh=match shape{
+some(s)=>s
+none=>return err(safetensors.Err.BadHeader("tensor `{name}` has no `shape`"))
+}
+let(s,e)=match offs{
+some(p)=>p
+none=>return err(safetensors.Err.BadHeader("tensor `{name}` has no `data_offsets`"))
+}
+let d=match safetensors.Dtype.parse(dn){
+some(d)=>d
+none=>return err(safetensors.Err.UnknownDtype(name,dn))
+}
+ok(safetensors.Info{name:name,dtype:d,shape:sh,start:s,end:e})
+}
+/// Reads and checks the header of a file from its first bytes: `b` holds at least the 8 length bytes and the `n` header bytes (`parse_header` takes the first `8 + n` of
+/// more), `file_len` is the size of the whole file. Checked, in this order: the length (at most `HEADER_MAX`, inside the file), the first byte `{`, UTF-8, JSON, an
+/// object with distinct names, `__metadata__` an object of text values, every tensor with exactly `dtype`, `shape` and `data_offsets`, a known dtype, a shape of whole
+/// numbers from 0 whose element count and byte count stay below 2^62, the tensors in the order of their bytes starting at 0 with no gap and no overlap, each of
+/// shape times element size bytes, and the end of the last one equal to the end of the file. A file that passes is safe to read at the offsets it names.
+pub fn parse_header(b:Bytes,file_len:Int)->Res[safetensors.Header,safetensors.Err]{
+if file_len<8 or b.len()<8{
+return err(safetensors.Err.TooShort(if file_len<b.len(){file_len}else{b.len()}))
+}
+let n=b.i64_le(0).unwrap_or(-1)
+if n<0 or n>safetensors.HEADER_MAX{
+return err(safetensors.Err.HeaderTooLarge(n))
+}
+if n>file_len-8{
+return err(safetensors.Err.HeaderLength(n,file_len))
+}
+if b.len()<8+n{
+return err(safetensors.Err.TooShort(b.len()))
+}
+if n==0 or b.byte_at(8)!=123{
+return err(safetensors.Err.HeaderStart)
+}
+let flaw=safetensors.scan(b,8,8+n)
+if flaw!=""{
+return err(safetensors.Err.BadHeader(flaw))
+}
+let text=match b.slice(8,8+n).text(){
+some(t)=>t
+none=>return err(safetensors.Err.NotUtf8)
+}
+let v=match json.parse(text){
+ok(v)=>v
+err(e)=>return err(safetensors.Err.Json(e.text()))
+}
+let top=match v{
+Fields(f)=>f
+_=>return err(safetensors.Err.BadHeader("the header is not an object"))
+}
+var infos:List[safetensors.Info]=[]
+var meta:List[(Str,Str)]=[]
+var seen:Set[Str]=Set.new()
+for(k,x)in top{
+if not seen.insert(k){
+return err(safetensors.Err.DuplicateName(k))
+}
+if k=="__metadata__"{
+let kv=match x{
+Fields(f)=>f
+_=>return err(safetensors.Err.BadMetadata("not an object"))
+}
+var keys:Set[Str]=Set.new()
+for(mk,mv)in kv{
+if not keys.insert(mk){
+return err(safetensors.Err.DuplicateName("__metadata__.{mk}"))
+}
+match mv{
+Text(s)=>{
+meta.push((mk,s))
+}
+_=>return err(safetensors.Err.BadMetadata("the value of `{mk}` is not text"))
+}
+}
+}else{
+infos.push(safetensors.entry(k,x)?)
+}
+}
+// the tensors in the order of their bytes (empty ones first at a shared start)
+var order:List[(Int,Int,Int)]=[]
+for i in 0..infos.len(){
+order.push((infos[i].start,infos[i].end,i))
+}
+order.sort()
+var sorted:List[safetensors.Info]=[]
+var at=0
+for o in order{
+let t=infos[o.2]
+if t.end<t.start{
+return err(safetensors.Err.BadOffsets(t.name,"the end {t.end} is before the start {t.start}"))
+}
+if t.start!=at{
+return err(safetensors.Err.BadOffsets(t.name,if t.start>at{"a gap: it starts at {t.start}, the tensor before ends at {at}"}else{"an overlap: it starts at {t.start}, the tensor before ends at {at}"}))
+}
+let count=match safetensors.elements(t.shape){
+some(c)=>c
+none=>return err(safetensors.Err.BadShape(t.name,"the number of elements of {safetensors.text_of_shape(t.shape)} is too big"))
+}
+let sz=t.dtype.size()
+if count>0 and count>safetensors.BIG/sz{
+return err(safetensors.Err.BadShape(t.name,"{count} elements of {t.dtype.name()} are too many bytes"))
+}
+if count*sz!=t.end-t.start{
+return err(safetensors.Err.SizeMismatch(t.name,count*sz,t.end-t.start))
+}
+at=t.end
+sorted.push(t)
+}
+let have=file_len-8-n
+if at<have{
+return err(safetensors.Err.Trailing(at,have))
+}
+if at>have{
+return err(safetensors.Err.Truncated(at,have))
+}
+ok(safetensors.Header{tensors:sorted,meta:meta,header_len:n,data_len:have})
+}
+/// A tensor of a model: where its bytes are (a part of the map, not a copy), its type and shape. Reads are checked against the tensor's own size.
+pub struct View{
+pub name:Str
+pub dtype:safetensors.Dtype
+pub shape:List[Int]
+priv r:mmap.Region
+priv n:Int
+}
+impl safetensors.View{
+/// The number of elements.
+pub fn count(self)->Int{
+self.n
+}
+/// The number of bytes.
+pub fn byte_len(self)->Int{
+self.r.len()
+}
+/// The region of the bytes (`mmap.Region`: `u8`, `u16_le`, `u32_le`, `f32_le`, `bytes`, ...).
+pub fn region(self)->mmap.Region{
+self.r
+}
+/// The raw bits of element `i` (the code of a 8, 16 or 32 bit type, the 64 bits of a 64-bit type), or `none` outside the tensor.
+pub fn bits(self,i:Int)->Opt[Int]!fs{
+if i<0 or i>=self.n{
+return none
+}
+let sz=self.dtype.size()
+if sz==1{
+self.r.u8(i)
+}else if sz==2{
+self.r.u16_le(i*2)
+}else if sz==4{
+self.r.u32_le(i*4)
+}else{
+self.r.i64_le(i*8)
+}
+}
+/// Element `i` of an integer tensor (BOOL is 0 or 1; U64 above 2^63 reads as a negative number), `none` outside, or for a float tensor.
+pub fn int(self,i:Int)->Opt[Int]!fs{
+if self.dtype.is_float(){
+return none
+}
+let b=self.bits(i)?
+match self.dtype{
+I8=>some(if b>=128{b-256}else{b})
+I16=>some(if b>=32768{b-65536}else{b})
+I32=>some(if b>=2147483648{b-4294967296}else{b})
+_=>some(b)
+}
+}
+/// Element `i` of a float tensor as a `Float` (exact for every type), `none` outside or for an integer tensor. A NaN keeps its meaning, not its payload.
+pub fn float(self,i:Int)->Opt[Float]!fs{
+if not self.dtype.is_float(){
+return none
+}
+let b=self.bits(i)?
+match self.dtype{
+F64=>some(Float.from_bits(b))
+F32=>some(F32.from_bits(b).to[Float]())
+F16=>some(fp.Fp16.decode_float(b))
+Bf16=>some(fp.Bf16.decode_float(b))
+F8E4M3=>some(fp.Fp8E4M3.decode_float(b))
+_=>some(fp.Fp8E5M2.decode_float(b))
+}
+}
+/// Element `i` of a float tensor as an `F32` (for F64 the nearest `F32`).
+pub fn f32(self,i:Int)->Opt[F32]!fs{
+let x=self.float(i)?
+some(x.to[F32]())
+}
+/// The bytes of the tensor, copied.
+pub fn to_bytes(self)->Bytes!fs{
+self.r.bytes(0,self.r.len()).unwrap_or(Bytes.of([]))
+}
+}
+/// A file: the checked header and the map of its bytes. Copies are the same map.
+pub struct Model{
+pub header:safetensors.Header
+pub file:mmap.Mapped
+}
+/// Maps the file and checks it (`parse_header`). The map stays open for the views; `close()` it, or write `with m=safetensors.open(p)? { }`.
+pub fn open(path:Str)->Res[safetensors.Model,safetensors.Err]!fs{
+let m=match mmap.map(path){
+ok(m)=>m
+err(e)=>return err(safetensors.Err.File(e))
+}
+match safetensors.from_mapped(m){
+ok(model)=>ok(model)
+err(e)=>{
+m.close()
+err(e)
+}
+}
+}
+/// Checks a map of a file already made.
+pub fn from_mapped(m:mmap.Mapped)->Res[safetensors.Model,safetensors.Err]!fs{
+let n=m.i64_le(0).unwrap_or(-1)
+if m.len()<8{
+return err(safetensors.Err.TooShort(m.len()))
+}
+if n<0 or n>safetensors.HEADER_MAX{
+return err(safetensors.Err.HeaderTooLarge(n))
+}
+if n>m.len()-8{
+return err(safetensors.Err.HeaderLength(n,m.len()))
+}
+let head=m.bytes(0,8+n).unwrap_or(Bytes.of([]))
+let h=safetensors.parse_header(head,m.len())?
+ok(safetensors.Model{header:h,file:m})
+}
+/// The same for a file held as bytes.
+pub fn from_bytes(b:Bytes)->Res[safetensors.Model,safetensors.Err]{
+let h=safetensors.parse_header(b,b.len())?
+ok(safetensors.Model{header:h,file:mmap.from_bytes(b)})
+}
+impl safetensors.Model{
+/// The names of the tensors in the order of their bytes.
+pub fn names(self)->List[Str]{
+self.header.tensors.map(|t|t.name)
+}
+/// The tensor `name` as a view, or `none`.
+pub fn tensor(self,name:Str)->Opt[safetensors.View]{
+match self.header.find(name){
+some(t)=>self.view(t)
+none=>none
+}
+}
+/// The view of a tensor of the header.
+pub fn view(self,t:safetensors.Info)->Opt[safetensors.View]{
+match self.file.region(self.header.data_start()+t.start,t.end-t.start){
+some(r)=>some(safetensors.View{name:t.name,dtype:t.dtype,shape:t.shape,r:r,n:t.count()})
+none=>none
+}
+}
+/// The text of `__metadata__` for `key`.
+pub fn metadata(self,key:Str)->Opt[Str]{
+for kv in self.header.meta{
+if kv.0==key{
+return some(kv.1)
+}
+}
+none
+}
+/// Gives the map back (`Mapped.close`): the views read `none` afterwards.
+pub fn close(self)!fs{
+self.file.close()
+}
+}
+impl Scope for safetensors.Model{
+fn exit(mut self)!fs{
+self.file.close()
+}
+}
+/// A tensor to write: the name, type, shape and the bytes of the elements, little endian, in row-major order.
+@derive(Eq,Show,Clone)
+pub struct Entry{
+pub name:Str
+pub dtype:safetensors.Dtype
+pub shape:List[Int]
+pub data:Bytes
+}
+/// The canonical file of the tensors and the metadata, as the reference implementation writes it: tensors sorted by element type, the larger types first (the order of
+/// `Dtype.all()` reversed), then by name; the header is compact JSON (`__metadata__` first when there is any, its keys in byte order, then the tensors in data order, each with `dtype`,
+/// `shape`, `data_offsets` in that order) padded with spaces to a multiple of 8 bytes so that every tensor starts at a multiple of its size; the 8 length bytes come first.
+/// Refused: a name twice, the name `__metadata__`, a dtype and shape that do not give the number of bytes `data` has, a shape with a negative dimension. The result passes `parse_header`.
+pub fn write(entries:List[safetensors.Entry],meta:List[(Str,Str)])->Res[Bytes,safetensors.Err]{
+var seen:Set[Str]=Set.new()
+for e in entries{
+if e.name=="__metadata__"{
+return err(safetensors.Err.BadInput("a tensor cannot be called `__metadata__`"))
+}
+if not seen.insert(e.name){
+return err(safetensors.Err.DuplicateName(e.name))
+}
+for d in e.shape{
+if d<0{
+return err(safetensors.Err.BadShape(e.name,"a negative dimension"))
+}
+}
+let count=match safetensors.elements(e.shape){
+some(c)=>c
+none=>return err(safetensors.Err.BadShape(e.name,"too many elements"))
+}
+if count>safetensors.BIG/e.dtype.size()or count*e.dtype.size()!=e.data.len(){
+return err(safetensors.Err.SizeMismatch(e.name,count*e.dtype.size(),e.data.len()))
+}
+}
+var keys:Set[Str]=Set.new()
+for kv in meta{
+if not keys.insert(kv.0){
+return err(safetensors.Err.DuplicateName("__metadata__.{kv.0}"))
+}
+}
+let sorted=entries.sorted_by(|a,b|if a.dtype.rank()!=b.dtype.rank(){b.dtype.rank()-a.dtype.rank()}else if a.name<b.name{-1}else if a.name>b.name{1}else{0})
+var members:List[(Str,json.Value)]=[]
+if meta.len()>0{
+// the keys in byte order: the same file for the same content (the reference's order is that of a hash map)
+let keyed=meta.sorted_by(|a,b|if a.0<b.0{-1}else if a.0>b.0{1}else{0})
+members.push(("__metadata__",json.Value.Fields(keyed.map(|kv|(kv.0,json.Value.Text(kv.1))))))
+}
+var at=0
+for e in sorted{
+let end=at+e.data.len()
+members.push((e.name,json.Value.Fields([("dtype",json.Value.Text(e.dtype.name())),("shape",json.Value.Items(e.shape.map(|d|json.Value.Integer(d)))),("data_offsets",json.Value.Items([json.Value.Integer(at),json.Value.Integer(end)]))])))
+at=end
+}
+var head=json.print(json.Value.Fields(members))
+let pad=(8-head.byte_len()%8)%8
+head=head+" ".repeat(pad)
+if head.byte_len()>safetensors.HEADER_MAX{
+return err(safetensors.Err.HeaderTooLarge(head.byte_len()))
+}
+var parts:List[Bytes]=[]
+var lenb:Buf[U8]=Buf.new(8)
+let _ok=lenb.put_i64_le(0,head.byte_len())
+parts.push(lenb.to_bytes())
+parts.push(head.to_bytes())
+for e in sorted{
+parts.push(e.data)
+}
+ok(Bytes.join_all(parts))
+}

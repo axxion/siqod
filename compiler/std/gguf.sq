@@ -1,0 +1,721 @@
+// gguf (8.4, topic `models`): the model files of llama.cpp and ggml, read with every count, size and offset of the header checked before a tensor is given out. A file is
+// the magic `GGUF`, a version (2 or 3), the number of tensors and of metadata pairs, the pairs (a key and a typed value: numbers, text, arrays), the tensors' infos (name,
+// dimensions, ggml type, offset) and, from the next multiple of `general.alignment` (32 by default), the tensors' bytes. `parse` is pure Siqod over `Bytes` (the header);
+// `open` maps a file and gives a `Gguf` whose tensors are read from the map: raw (`Region`) or as numbers (`values`: F32, F16, BF16, F64, I8..I64, Q8_0, Q4_0, Q4_1, Q5_0
+// and Q5_1 are dequantised exactly as ggml's `dequantize_row_*`, in `F32`; the other quantisations are known by layout only).
+use std.fp
+use std.mmap
+/// The header may be at most this long: 256 MiB (a vocabulary of 150,000 pieces is 3 MiB).
+pub const HEADER_MAX:Int=268435456
+/// At most this many tensors and this many metadata pairs.
+pub const COUNT_MAX:Int=1048576
+/// `values` and `dequantize` give at most this many elements in one call (2^28: 1 GiB of `F32`); a bigger tensor is read in ranges.
+pub const VALUES_MAX:Int=268435456
+/// At most this many elements in all the metadata arrays together (a vocabulary of 260,000 pieces with its scores and types is 800,000): 8 Mi, which is about 256 MiB of values.
+pub const ELEMS_MAX:Int=8388608
+// 2^62: no size is bigger.
+const BIG:Int=4611686018427387904
+/// A metadata value. A `U64` of 2^63 or more reads as a negative `Int` (`U64(-1)` is 2^64-1).
+@derive(Eq,Show,Clone)
+pub enum Val{
+U8(Int)
+I8(Int)
+U16(Int)
+I16(Int)
+U32(Int)
+I32(Int)
+F32(F32)
+Bool(Bool)
+Str(Str)
+/// The type code of the elements and the elements (all of that type).
+Arr(Int,List[gguf.Val])
+U64(Int)
+I64(Int)
+F64(Float)
+}
+impl gguf.Val{
+/// An integer value (any width, a `Bool` is 0 or 1) as an `Int`.
+pub fn as_int(self)->Opt[Int]{
+match self{
+U8(n)=>some(n)
+I8(n)=>some(n)
+U16(n)=>some(n)
+I16(n)=>some(n)
+U32(n)=>some(n)
+I32(n)=>some(n)
+U64(n)=>some(n)
+I64(n)=>some(n)
+Bool(b)=>some(if b{1}else{0})
+_=>none
+}
+}
+/// A number as a `Float`.
+pub fn as_float(self)->Opt[Float]{
+match self{
+F32(x)=>some(x.to[Float]())
+F64(x)=>some(x)
+_=>match self.as_int(){
+some(n)=>some(n.to[Float]())
+none=>none
+}
+}
+}
+/// A text value.
+pub fn as_str(self)->Opt[Str]{
+match self{
+Str(s)=>some(s)
+_=>none
+}
+}
+/// The elements of an array.
+pub fn as_items(self)->Opt[List[gguf.Val]]{
+match self{
+Arr(_,xs)=>some(xs)
+_=>none
+}
+}
+}
+/// The layout of a ggml type: its `code`, name, the number of elements in a block and the bytes of a block.
+@derive(Eq,Show,Clone)
+pub struct TypeInfo{
+pub code:Int
+pub name:Str
+pub block:Int
+pub bytes:Int
+}
+// code, name, elements per block, bytes per block (from ggml.h and ggml-common.h)
+fn type_table()->List[(Int,Str,Int,Int)]{
+[(0,"F32",1,4),(1,"F16",1,2),(2,"Q4_0",32,18),(3,"Q4_1",32,20),(6,"Q5_0",32,22),(7,"Q5_1",32,24),(8,"Q8_0",32,34),(9,"Q8_1",32,36),(10,"Q2_K",256,84),(11,"Q3_K",256,110),(12,"Q4_K",256,144),(13,"Q5_K",256,176),(14,"Q6_K",256,210),(15,"Q8_K",256,292),(16,"IQ2_XXS",256,66),(17,"IQ2_XS",256,74),(18,"IQ3_XXS",256,98),(19,"IQ1_S",256,50),(20,"IQ4_NL",32,18),(21,"IQ3_S",256,110),(22,"IQ2_S",256,82),(23,"IQ4_XS",256,136),(24,"I8",1,1),(25,"I16",1,2),(26,"I32",1,4),(27,"I64",1,8),(28,"F64",1,8),(29,"IQ1_M",256,56),(30,"BF16",1,2),(34,"TQ1_0",256,54),(35,"TQ2_0",256,66),(39,"MXFP4",32,17)]
+}
+/// The layout of the ggml type `code`, or `none` when this library does not know it (a file that has a tensor of it is refused: its size cannot be checked).
+pub fn type_info(code:Int)->Opt[gguf.TypeInfo]{
+for t in gguf.type_table(){
+if t.0==code{
+return some(gguf.TypeInfo{code:t.0,name:t.1,block:t.2,bytes:t.3})
+}
+}
+none
+}
+/// Whether `values` can dequantise the type: F32, F16, BF16, F64, I8, I16, I32, I64, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1.
+pub fn can_dequantize(code:Int)->Bool{
+[0,1,2,3,6,7,8,24,25,26,27,28,30].contains(code)
+}
+/// Why a file was refused.
+@derive(Eq,Show)
+pub enum Err{
+/// The file could not be opened or mapped.
+File(fs.Err)
+/// The header ends where more bytes were expected (`parse` of a prefix of the file: ask for more; `open` does that).
+NeedMore
+/// The file ends inside the header: what was being read.
+Truncated(Str)
+/// Not `GGUF` at the start.
+Magic
+/// A version other than 2 and 3.
+Version(Int)
+/// More tensors or metadata pairs than `COUNT_MAX` (what, how many).
+Count(Str,Int)
+HeaderTooLarge(Int)
+/// A text that is not UTF-8 or too long: where.
+BadString(Str)
+DuplicateKey(Str)
+/// A value type code that does not exist: the key and the code.
+BadValueType(Str,Int)
+/// An array inside arrays more than 4 deep: the key.
+TooDeep(Str)
+/// `general.alignment` is not a power of two from 1 to 2^20 (or not a number).
+BadAlignment(Int)
+/// A tensor that cannot be: its name and why (dimensions, name).
+BadTensor(Str,Str)
+/// A ggml type code that is not known: the tensor and the code.
+UnknownType(Str,Int)
+/// An offset that is not a multiple of the alignment or does not lie in the data: the tensor and why.
+BadOffset(Str,Str)
+/// Two tensors share bytes: the two names.
+Overlap(Str,Str)
+/// The data section starts after the end of the file: where it should start and the size of the file.
+NoData(Int,Int)
+/// A type that `values` does not dequantise: its name and code.
+Unsupported(Str,Int)
+/// A range of elements outside the tensor, or not a whole count: why.
+BadRange(Str)
+}
+impl gguf.Err{
+/// The error as one line of text.
+pub fn text(self)->Str{
+match self{
+File(e)=>e.text()
+NeedMore=>"the header goes on past the bytes given"
+Truncated(w)=>"the file ends inside the header, in {w}"
+Magic=>"not a GGUF file (the first four bytes are not `GGUF`)"
+Version(v)=>"GGUF version {v} is not supported (2 and 3 are)"
+Count(w,n)=>"{n} {w}: too many (at most {gguf.COUNT_MAX})"
+HeaderTooLarge(n)=>"the header is more than {n} bytes (at most {gguf.HEADER_MAX})"
+BadString(w)=>"bad text in {w} (not UTF-8, or longer than the file)"
+DuplicateKey(k)=>"the key `{k}` is there twice"
+BadValueType(k,c)=>"`{k}`: unknown value type {c}"
+TooDeep(k)=>"`{k}`: arrays nested too deep"
+BadAlignment(a)=>"`general.alignment` {a} is not a power of two from 1 to 1048576"
+BadTensor(n,w)=>"tensor `{n}`: {w}"
+UnknownType(n,c)=>"tensor `{n}`: the ggml type {c} is not known here"
+BadOffset(n,w)=>"tensor `{n}`: bad offset: {w}"
+Overlap(a,b)=>"tensors `{a}` and `{b}` overlap"
+NoData(at,n)=>"the data starts at {at} but the file has {n} bytes"
+Unsupported(n,c)=>"the type {n} ({c}) is not dequantised here"
+BadRange(w)=>"bad range: {w}"
+}
+}
+}
+/// What the header says of one tensor. `offset` is relative to the data section; `dims` are `ne[0]` (the fastest) first.
+@derive(Eq,Show,Clone)
+pub struct Tensor{
+pub name:Str
+pub dims:List[Int]
+pub ggml:Int
+pub offset:Int
+pub nbytes:Int
+pub count:Int
+}
+impl gguf.Tensor{
+/// The layout of the tensor's type.
+pub fn kind(self)->gguf.TypeInfo{
+gguf.type_info(self.ggml).unwrap()
+}
+}
+/// A checked header.
+@derive(Eq,Show,Clone)
+pub struct Header{
+pub version:Int
+pub meta:List[(Str,gguf.Val)]
+pub tensors:List[gguf.Tensor]
+pub alignment:Int
+/// Where the data section starts in the file (a multiple of `alignment`).
+pub data_start:Int
+pub data_len:Int
+/// Where the infos end (before the padding).
+pub header_end:Int
+}
+impl gguf.Header{
+/// The value of a metadata key.
+pub fn get(self,key:Str)->Opt[gguf.Val]{
+for kv in self.meta{
+if kv.0==key{
+return some(kv.1)
+}
+}
+none
+}
+/// The tensor `name`.
+pub fn find(self,name:Str)->Opt[gguf.Tensor]{
+for t in self.tensors{
+if t.name==name{
+return some(t)
+}
+}
+none
+}
+}
+struct Rd{
+b:Bytes
+pos:Int
+elems:Int
+}
+impl gguf.Rd{
+fn left(self)->Int{
+self.b.len()-self.pos
+}
+fn u8(mut self)->Res[Int,gguf.Err]{
+match self.b.get(self.pos){
+some(x)=>{
+self.pos+=1
+ok(x)
+}
+none=>err(gguf.Err.NeedMore)
+}
+}
+fn u16(mut self)->Res[Int,gguf.Err]{
+match self.b.u16_le(self.pos){
+some(x)=>{
+self.pos+=2
+ok(x)
+}
+none=>err(gguf.Err.NeedMore)
+}
+}
+fn u32(mut self)->Res[Int,gguf.Err]{
+match self.b.u32_le(self.pos){
+some(x)=>{
+self.pos+=4
+ok(x)
+}
+none=>err(gguf.Err.NeedMore)
+}
+}
+fn i64(mut self)->Res[Int,gguf.Err]{
+match self.b.i64_le(self.pos){
+some(x)=>{
+self.pos+=8
+ok(x)
+}
+none=>err(gguf.Err.NeedMore)
+}
+}
+// a length or count: below 2^63
+fn len(mut self,what:Str)->Res[Int,gguf.Err]{
+let n=self.i64()?
+if n<0{
+return err(gguf.Err.BadString(what))
+}
+ok(n)
+}
+fn string(mut self,what:Str,max:Int)->Res[Str,gguf.Err]{
+let n=self.len(what)?
+if n>max{
+return err(gguf.Err.BadString(what))
+}
+if n>self.left(){
+return err(gguf.Err.NeedMore)
+}
+let s=match self.b.slice(self.pos,self.pos+n).text(){
+some(t)=>t
+none=>return err(gguf.Err.BadString(what))
+}
+self.pos+=n
+ok(s)
+}
+fn value(mut self,key:Str,ty:Int,depth:Int)->Res[gguf.Val,gguf.Err]{
+if ty==0{
+return ok(gguf.Val.U8(self.u8()?))
+}
+if ty==1{
+let v=self.u8()?
+return ok(gguf.Val.I8(if v>=128{v-256}else{v}))
+}
+if ty==2{
+return ok(gguf.Val.U16(self.u16()?))
+}
+if ty==3{
+let v=self.u16()?
+return ok(gguf.Val.I16(if v>=32768{v-65536}else{v}))
+}
+if ty==4{
+return ok(gguf.Val.U32(self.u32()?))
+}
+if ty==5{
+let v=self.u32()?
+return ok(gguf.Val.I32(if v>=2147483648{v-4294967296}else{v}))
+}
+if ty==6{
+return ok(gguf.Val.F32(F32.from_bits(self.u32()?)))
+}
+if ty==7{
+return ok(gguf.Val.Bool(self.u8()?!=0))
+}
+if ty==8{
+return ok(gguf.Val.Str(self.string(key,1073741824)?))
+}
+if ty==10{
+return ok(gguf.Val.U64(self.i64()?))
+}
+if ty==11{
+return ok(gguf.Val.I64(self.i64()?))
+}
+if ty==12{
+return ok(gguf.Val.F64(Float.from_bits(self.i64()?)))
+}
+if ty==9{
+if depth>=4{
+return err(gguf.Err.TooDeep(key))
+}
+let et=self.u32()?
+let n=self.len(key)?
+self.elems+=if n>gguf.ELEMS_MAX{gguf.ELEMS_MAX+1}else{n}
+if self.elems>gguf.ELEMS_MAX{
+return err(gguf.Err.Count("array elements",self.elems))
+}
+if et>12{
+return err(gguf.Err.BadValueType(key,et))
+}
+// every element takes at least a byte (an array of arrays: 12 bytes)
+if n>self.left(){
+return err(gguf.Err.NeedMore)
+}
+var xs:List[gguf.Val]=[]
+for _i in 0..n{
+xs.push(self.value(key,et,depth+1)?)
+}
+return ok(gguf.Val.Arr(et,xs))
+}
+err(gguf.Err.BadValueType(key,ty))
+}
+}
+// Elements of the dimensions, each step checked against 2^62.
+fn product(dims:List[Int])->Opt[Int]{
+var n=1
+for d in dims{
+if d>0 and n>gguf.BIG/d{
+return none
+}
+n=n*d
+}
+some(n)
+}
+fn align_up(n:Int,a:Int)->Int{
+(n+a-1)/a*a
+}
+fn read_header(r:mut gguf.Rd,file_len:Int)->Res[gguf.Header,gguf.Err]{
+let magic=r.u32()?
+if magic!=1179993927{
+return err(gguf.Err.Magic)
+}
+let version=r.u32()?
+if version!=2 and version!=3{
+return err(gguf.Err.Version(version))
+}
+let ntensors=r.i64()?
+let nkv=r.i64()?
+if ntensors<0 or ntensors>gguf.COUNT_MAX{
+return err(gguf.Err.Count("tensors",ntensors))
+}
+if nkv<0 or nkv>gguf.COUNT_MAX{
+return err(gguf.Err.Count("metadata pairs",nkv))
+}
+var meta:List[(Str,gguf.Val)]=[]
+var keys:Set[Str]=Set.new()
+var alignment=32
+for _i in 0..nkv{
+let key=r.string("a key",65535)?
+if not keys.insert(key){
+return err(gguf.Err.DuplicateKey(key))
+}
+let ty=r.u32()?
+let v=r.value(key,ty,0)?
+if key=="general.alignment"{
+match v.as_int(){
+some(a)=>{
+if a<1 or a>1048576 or(a&(a-1))!=0 or ty==9 or ty==8{
+return err(gguf.Err.BadAlignment(a))
+}
+alignment=a
+}
+none=>return err(gguf.Err.BadAlignment(-1))
+}
+}
+meta.push((key,v))
+}
+var tensors:List[gguf.Tensor]=[]
+var names:Set[Str]=Set.new()
+for _i in 0..ntensors{
+let name=r.string("a tensor name",64)?
+if not names.insert(name){
+return err(gguf.Err.DuplicateKey(name))
+}
+let nd=r.u32()?
+if nd<1 or nd>4{
+return err(gguf.Err.BadTensor(name,"{nd} dimensions (1 to 4)"))
+}
+var dims:List[Int]=[]
+for _j in 0..nd{
+let d=r.i64()?
+if d<0{
+return err(gguf.Err.BadTensor(name,"a negative or huge dimension"))
+}
+dims.push(d)
+}
+let code=r.u32()?
+let off=r.i64()?
+let ti=match gguf.type_info(code){
+some(t)=>t
+none=>return err(gguf.Err.UnknownType(name,code))
+}
+let count=match gguf.product(dims){
+some(c)=>c
+none=>return err(gguf.Err.BadTensor(name,"the number of elements overflows"))
+}
+if dims[0]%ti.block!=0{
+return err(gguf.Err.BadTensor(name,"the first dimension {dims[0]} is not a multiple of the block of {ti.name} ({ti.block})"))
+}
+let blocks=count/ti.block
+if blocks>0 and blocks>gguf.BIG/ti.bytes{
+return err(gguf.Err.BadTensor(name,"the size in bytes overflows"))
+}
+if off<0{
+return err(gguf.Err.BadOffset(name,"negative or huge"))
+}
+tensors.push(gguf.Tensor{name:name,dims:dims,ggml:code,offset:off,nbytes:blocks*ti.bytes,count:count})
+}
+let header_end=r.pos
+if header_end>gguf.HEADER_MAX{
+return err(gguf.Err.HeaderTooLarge(header_end))
+}
+let data_start=gguf.align_up(header_end,alignment)
+// a file with no tensor bytes (a vocabulary, a list of keys) may end where the keys do, with no padding
+var data_len=0
+if data_start>file_len{
+for t in tensors{
+if t.nbytes>0{
+return err(gguf.Err.NoData(data_start,file_len))
+}
+}
+}else{
+data_len=file_len-data_start
+}
+var order:List[(Int,Int)]=[]
+for i in 0..tensors.len(){
+let t=tensors[i]
+if t.offset%alignment!=0{
+return err(gguf.Err.BadOffset(t.name,"{t.offset} is not a multiple of the alignment {alignment}"))
+}
+if t.offset>data_len or t.nbytes>data_len-t.offset{
+return err(gguf.Err.BadOffset(t.name,"{t.nbytes} bytes from {t.offset} do not lie in the {data_len} bytes of data"))
+}
+order.push((t.offset,i))
+}
+order.sort()
+var end=0
+var last=""
+for o in order{
+let t=tensors[o.1]
+if t.offset<end{
+return err(gguf.Err.Overlap(last,t.name))
+}
+end=t.offset+t.nbytes
+last=t.name
+}
+ok(gguf.Header{version:version,meta:meta,tensors:tensors,alignment:alignment,data_start:data_start,data_len:data_len,header_end:header_end})
+}
+/// Reads and checks the header from the first bytes `b` of a file of `file_len` bytes (the whole file, or enough of it: `NeedMore` says the header runs past `b`).
+/// Checked: the magic and version (2 or 3), the counts (at most `COUNT_MAX` each, and no array longer than the bytes left), texts UTF-8 and keys distinct, value types known,
+/// `general.alignment` a power of two, every tensor with 1 to 4 non-negative dimensions, a known ggml type whose block divides the first dimension, sizes without overflow,
+/// names of at most 64 bytes and distinct, offsets multiples of the alignment inside the data, and no two tensors sharing a byte (gaps between tensors are allowed).
+pub fn parse(b:Bytes,file_len:Int)->Res[gguf.Header,gguf.Err]{
+var r=gguf.Rd{b:b,pos:0,elems:0}
+match gguf.read_header(mut r,file_len){
+ok(h)=>ok(h)
+err(NeedMore)=>if b.len()>=file_len{err(gguf.Err.Truncated("the header"))}else{err(gguf.Err.NeedMore)}
+err(e)=>err(e)
+}
+}
+/// A file: the checked header and the map of its bytes.
+pub struct Gguf{
+pub header:gguf.Header
+pub file:mmap.Mapped
+}
+/// Maps the file and checks the header (reading the first 64 KiB, then twice as much until the header fits).
+pub fn open(path:Str)->Res[gguf.Gguf,gguf.Err]!fs{
+let m=match mmap.map(path){
+ok(m)=>m
+err(e)=>return err(gguf.Err.File(e))
+}
+match gguf.from_mapped(m){
+ok(g)=>ok(g)
+err(e)=>{
+m.close()
+err(e)
+}
+}
+}
+/// Checks a map made already.
+pub fn from_mapped(m:mmap.Mapped)->Res[gguf.Gguf,gguf.Err]!fs{
+var size=65536
+loop{
+let take=if size>m.len(){m.len()}else{size}
+let head=m.bytes(0,take).unwrap_or(Bytes.of([]))
+match gguf.parse(head,m.len()){
+ok(h)=>return ok(gguf.Gguf{header:h,file:m})
+err(NeedMore)=>{
+if size>=gguf.HEADER_MAX{
+return err(gguf.Err.HeaderTooLarge(size))
+}
+size=size*2
+}
+err(e)=>return err(e)
+}
+}
+}
+/// The same for a file held as bytes.
+pub fn from_bytes(b:Bytes)->Res[gguf.Gguf,gguf.Err]{
+let h=gguf.parse(b,b.len())?
+ok(gguf.Gguf{header:h,file:mmap.from_bytes(b)})
+}
+impl gguf.Gguf{
+/// The names of the tensors in the order of the header.
+pub fn names(self)->List[Str]{
+self.header.tensors.map(|t|t.name)
+}
+/// The bytes of a tensor as they are in the file: a part of the map (no copy).
+pub fn region(self,t:gguf.Tensor)->Opt[mmap.Region]{
+self.file.region(self.header.data_start+t.offset,t.nbytes)
+}
+/// `count` elements of the tensor from element `from`, as `F32` (`from` and `count` may be anything inside the tensor; only the blocks they touch are read and copied).
+/// Types: see `can_dequantize`; any other is `Unsupported`. The order of the elements is the file's: `dims[0]` varies fastest.
+pub fn values(self,t:gguf.Tensor,from:Int,count:Int)->Res[Buf[F32],gguf.Err]!fs{
+if count>gguf.VALUES_MAX{
+return err(gguf.Err.BadRange("{count} elements at once (at most {gguf.VALUES_MAX}: read a big tensor in ranges)"))
+}
+if from<0 or count<0 or from>t.count or count>t.count-from{
+return err(gguf.Err.BadRange("elements {from} up to {from}+{count} of a tensor of {t.count}"))
+}
+if t.count==0{
+return ok(Buf.new(0))
+}
+let ti=t.kind()
+if not gguf.can_dequantize(t.ggml){
+return err(gguf.Err.Unsupported(ti.name,t.ggml))
+}
+let first=from/ti.block
+let last=(from+count+ti.block-1)/ti.block
+let r=match self.region(t){
+some(r)=>r
+none=>return err(gguf.Err.BadRange("the tensor is outside the map (closed?)"))
+}
+let data=match r.bytes(first*ti.bytes,last*ti.bytes){
+some(d)=>d
+none=>return err(gguf.Err.BadRange("the bytes of the tensor cannot be read (closed?)"))
+}
+let all=gguf.dequantize(t.ggml,data,(last-first)*ti.block)?
+let skip=from-first*ti.block
+if skip==0 and all.len()==count{
+return ok(all)
+}
+var out:Buf[F32]=Buf.new(count)
+for i in 0..count{
+out.set(i,all[skip+i])
+}
+ok(out)
+}
+/// Gives the map back: reads give `none` afterwards.
+pub fn close(self)!fs{
+self.file.close()
+}
+}
+impl Scope for gguf.Gguf{
+fn exit(mut self)!fs{
+self.file.close()
+}
+}
+/// The `n` elements from the start of `data` (whole blocks of the type, at least `n/block` rounded up of them) as `F32`: the dequantisation of ggml's `dequantize_row_*`.
+/// Floating-point order: every operation is one `F32` operation, rounded to single, in the order written here (no fused multiply-add, which C compilers may use for
+/// `x*d + m`: ggml built with `-ffp-contract=fast` and FMA hardware can differ in the last bit for Q4_1 and Q5_1):
+/// `F32`, `F64` (rounded to the nearest `F32`), `I8`..`I64` (the nearest `F32`), `F16` and `BF16` (exact: `bits`, widened); `Q8_0`: block of 34 bytes (an `F16` scale `d`,
+/// 32 `i8` `q`): `q * d`; `Q4_0`: 18 bytes (`d`, 16 bytes `qs`): element `j` of 0..16 is `((qs[j] & 15) - 8) * d`, element `j + 16` is `((qs[j] >> 4) - 8) * d`;
+/// `Q4_1`: 20 bytes (`d`, `m` as `F16`, 16 bytes `qs`): `(qs[j] & 15) * d + m` and `(qs[j] >> 4) * d + m` (the product rounded, then the sum); `Q5_0`: 22 bytes (`d`, the 4 bytes `qh`
+/// as a little-endian word, 16 bytes `qs`): the fifth bit of element `j` is bit `j` of `qh` and of element `j + 16` bit `j + 16`: `(((qs[j] & 15) | bit5 << 4) - 16) * d`;
+/// `Q5_1`: 24 bytes (`d`, `m`, `qh`, `qs`): `((qs[j] & 15) | bit5 << 4) * d + m`.
+pub fn dequantize(ggml:Int,data:Bytes,n:Int)->Res[Buf[F32],gguf.Err]{
+let ti=match gguf.type_info(ggml){
+some(t)=>t
+none=>return err(gguf.Err.UnknownType("",ggml))
+}
+if not gguf.can_dequantize(ggml){
+return err(gguf.Err.Unsupported(ti.name,ggml))
+}
+if n<0 or n>gguf.VALUES_MAX{
+return err(gguf.Err.BadRange("{n} elements (0 to {gguf.VALUES_MAX})"))
+}
+let blocks=(n+ti.block-1)/ti.block
+if blocks>0 and blocks>data.len()/ti.bytes{
+return err(gguf.Err.BadRange("{n} elements of {ti.name} need {blocks*ti.bytes} bytes, {data.len()} given"))
+}
+var out:Buf[F32]=Buf.new(n)
+for blk in 0..blocks{
+gguf.dequant_block(ggml,data,blk*ti.bytes,mut out,blk*ti.block,n)
+}
+ok(out)
+}
+// A byte of `data`, 0 outside it (no trap).
+fn b8(d:Bytes,i:Int)->Int!noalloc!nopanic{
+d.get(i).unwrap_or(0)
+}
+fn w16(d:Bytes,i:Int)->Int!noalloc!nopanic{
+gguf.b8(d,i)|(gguf.b8(d,i.wrap_add(1))<<8)
+}
+fn w32(d:Bytes,i:Int)->Int!noalloc!nopanic{
+gguf.w16(d,i)|(gguf.w16(d,i.wrap_add(2))<<16)
+}
+fn w64(d:Bytes,i:Int)->Int!noalloc!nopanic{
+gguf.w32(d,i)|(gguf.w32(d,i.wrap_add(4))<<32)
+}
+fn half(d:Bytes,i:Int)->F32!noalloc!nopanic{
+fp.Fp16.decode(gguf.w16(d,i))
+}
+/// One block of the type `ggml` at byte `at` of `data` into `out` from element `o`, never past element `n` and never outside `data` (a byte that is not there reads 0; `out.put`
+/// ignores an index outside the buffer): no allocation of its own and no panic, whatever the arguments are. `dequantize` checks that the blocks are inside `data` first.
+pub fn dequant_block(ggml:Int,data:Bytes,at:Int,out:mut Buf[F32],o:Int,n:Int)!nopanic{
+if ggml==0{
+out.put(o,F32.from_bits(gguf.w32(data,at)))
+}else if ggml==1{
+out.put(o,gguf.half(data,at))
+}else if ggml==30{
+out.put(o,fp.Bf16.decode(gguf.w16(data,at)))
+}else if ggml==28{
+out.put(o,Float.from_bits(gguf.w64(data,at)).to[F32]())
+}else if ggml==24{
+let v=gguf.b8(data,at)
+out.put(o,(if v>=128{v-256}else{v}).to[F32]())
+}else if ggml==25{
+let v=gguf.w16(data,at)
+out.put(o,(if v>=32768{v-65536}else{v}).to[F32]())
+}else if ggml==26{
+let v=gguf.w32(data,at)
+out.put(o,(if v>=2147483648{v-4294967296}else{v}).to[F32]())
+}else if ggml==27{
+out.put(o,gguf.w64(data,at).to[F32]())
+}else if ggml==8{
+let d=gguf.half(data,at)
+for j in 0..32{
+if o.wrap_add(j)<n{
+let q=gguf.b8(data,at.wrap_add(2+j))
+out.put(o.wrap_add(j),(if q>=128{q-256}else{q}).to[F32]()*d)
+}
+}
+}else if ggml==2{
+let d=gguf.half(data,at)
+for j in 0..16{
+let q=gguf.b8(data,at.wrap_add(2+j))
+if o.wrap_add(j)<n{
+out.put(o.wrap_add(j),((q&15)-8).to[F32]()*d)
+}
+if o.wrap_add(j+16)<n{
+out.put(o.wrap_add(j+16),((q>>4)-8).to[F32]()*d)
+}
+}
+}else if ggml==3{
+let d=gguf.half(data,at)
+let m=gguf.half(data,at.wrap_add(2))
+for j in 0..16{
+let q=gguf.b8(data,at.wrap_add(4+j))
+if o.wrap_add(j)<n{
+out.put(o.wrap_add(j),(q&15).to[F32]()*d+m)
+}
+if o.wrap_add(j+16)<n{
+out.put(o.wrap_add(j+16),(q>>4).to[F32]()*d+m)
+}
+}
+}else if ggml==6{
+let d=gguf.half(data,at)
+let qh=gguf.w32(data,at.wrap_add(2))
+for j in 0..16{
+let q=gguf.b8(data,at.wrap_add(6+j))
+if o.wrap_add(j)<n{
+out.put(o.wrap_add(j),((((q&15)|((qh>>j)&1)<<4))-16).to[F32]()*d)
+}
+if o.wrap_add(j+16)<n{
+out.put(o.wrap_add(j+16),((((q>>4)|((qh>>(j+16))&1)<<4))-16).to[F32]()*d)
+}
+}
+}else if ggml==7{
+let d=gguf.half(data,at)
+let m=gguf.half(data,at.wrap_add(2))
+let qh=gguf.w32(data,at.wrap_add(4))
+for j in 0..16{
+let q=gguf.b8(data,at.wrap_add(8+j))
+if o.wrap_add(j)<n{
+out.put(o.wrap_add(j),(((q&15)|((qh>>j)&1)<<4)).to[F32]()*d+m)
+}
+if o.wrap_add(j+16)<n{
+out.put(o.wrap_add(j+16),(((q>>4)|((qh>>(j+16))&1)<<4)).to[F32]()*d+m)
+}
+}
+}
+}

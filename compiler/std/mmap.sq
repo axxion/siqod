@@ -1,0 +1,438 @@
+// mmap (8.4, topic `models`): a file read in place, without copying it into the program. `mmap.map(path)` maps a file read-only into the address space (Windows
+// `CreateFileMapping` and `MapViewOfFile`, Linux and macOS `mmap`) and gives a `Mapped`: its bytes are read where they are, with every index checked, and a model of
+// many gigabytes costs the pages that are touched. Where the system's call cannot be made (the interpreter has no open files, `fs.memory()` has no file of the system) the
+// file is read into memory instead, up to `COPY_LIMIT` bytes, and a `Mapped` over `Bytes` (`mmap.from_bytes`) is the same type: a reader never knows which it has.
+// The module owns its calls into the system as `fs` (`effects.owned_effect`): a program that maps a file declares `!fs` and nothing else; because the C library is
+// bound for it, a Linux program that uses this module is a dynamic executable (the others stay static).
+@link("kernel32")
+extern"c"{
+@symbol("CreateFileW")
+fn mmap_w32_create(name:Ptr[U16],access:U32,share:U32,security:Ptr[U8],disposition:U32,flags:U32,template:Ptr[U8])->Ptr[U8]
+@symbol("GetFileSizeEx")
+fn mmap_w32_size(h:Ptr[U8],out:Ptr[Int])->I32
+@symbol("CreateFileMappingW")
+fn mmap_w32_section(h:Ptr[U8],security:Ptr[U8],protect:U32,high:U32,low:U32,name:Ptr[U16])->Ptr[U8]
+@symbol("MapViewOfFile")
+fn mmap_w32_view(h:Ptr[U8],access:U32,high:U32,low:U32,n:Int)->Ptr[U8]
+@symbol("UnmapViewOfFile")
+fn mmap_w32_unview(p:Ptr[U8])->I32
+@symbol("CloseHandle")
+fn mmap_w32_close(h:Ptr[U8])->I32
+}
+extern"c"{
+@symbol("open")
+fn mmap_open(path:Ptr[U8],flags:I32,...)->I32
+@symbol("lseek")
+fn mmap_lseek(fd:I32,offset:Int,whence:I32)->Int
+@symbol("mmap")
+fn mmap_mmap(addr:Ptr[U8],n:Int,protect:I32,flags:I32,fd:I32,offset:Int)->Ptr[U8]
+@symbol("munmap")
+fn mmap_munmap(p:Ptr[U8],n:Int)->I32
+@symbol("close")
+fn mmap_close(fd:I32)->I32
+}
+/// The most bytes of a file that `map` reads into memory where the system has no map to give (the interpreter, `fs.memory()`): 256 MiB. A bigger file is `Other(path, "file too big ...")`.
+pub const COPY_LIMIT:Int=268435456
+/// A read-only view of the bytes of a file (or of a `Bytes`). Copies are the same view. Reads give `none` out of range or after `close` and never trap.
+/// The file must not change while it is mapped: the system promises nothing then (see `siq topic models`).
+pub struct Mapped{
+priv st:Shared[Int]
+priv mem:Bytes
+priv n:Int
+priv os:Bool
+priv name:Str
+}
+/// A part of a `Mapped`, `len` bytes from `off`: reads are relative to it and checked against its own size; the bytes are not copied (a tensor of a model is one).
+pub struct Region{
+priv m:mmap.Mapped
+priv off:Int
+priv n:Int
+}
+// `Ptr[U16]` of the UTF-16 text of the path, NUL ended, `/` as `\`; the caller frees it.
+fn utf16_path(path:Str)->Ptr[U16]!fs{
+var units=0
+for c in path.chars(){
+units+=if c.code>=65536{2}else{1}
+}
+unsafe{
+let p:Ptr[U16]=Ptr.alloc(units+1)
+var k=0
+for c in path.chars(){
+var v=c.code
+if v==47{
+v=92
+}
+if v>=65536{
+let w=v-65536
+p.offset(k).write((55296+(w>>10)).to[U16]())
+p.offset(k+1).write((56320+(w&1023)).to[U16]())
+k+=2
+}else{
+p.offset(k).write(v.to[U16]())
+k+=1
+}
+}
+p
+}
+}
+fn unsupported(path:Str)->fs.Err{
+fs.Err.Other(path,"not supported here: this target has no memory maps (read the file with `fs.read_bytes` and use `mmap.from_bytes`)")
+}
+fn mapped_view(base:Int,n:Int,path:Str)->mmap.Mapped{
+mmap.Mapped{st:Shared.new(base),mem:Bytes.of([]),n:n,os:true,name:path}
+}
+fn map_windows(path:Str)->Res[mmap.Mapped,fs.Err]!fs{
+unsafe{
+let wide=mmap.utf16_path(path)
+let h=mmap_w32_create(wide,2147483648,7,Ptr.null(),3,128,Ptr.null())
+wide.free()
+if h.addr()==18446744073709551615 or h.is_null(){
+return err(fs.Err.Other(path,"cannot open the file for mapping"))
+}
+let out:Ptr[Int]=Ptr.alloc(1)
+let ok_size=mmap_w32_size(h,out)
+let n=out.read()
+out.free()
+if ok_size==0 or n<0{
+let _c=mmap_w32_close(h)
+return err(fs.Err.Other(path,"cannot read the size of the file"))
+}
+if n==0{
+let _c=mmap_w32_close(h)
+return ok(mmap.from_bytes(Bytes.of([])))
+}
+let sec=mmap_w32_section(h,Ptr.null(),2,0,0,Ptr.null())
+let _c1=mmap_w32_close(h)
+if sec.is_null(){
+return err(fs.Err.Other(path,"cannot make a file mapping"))
+}
+let view=mmap_w32_view(sec,4,0,0,0)
+let _c2=mmap_w32_close(sec)
+if view.is_null(){
+return err(fs.Err.Other(path,"cannot map the file"))
+}
+ok(mmap.mapped_view(view.addr().to[Int](),n,path))
+}
+}
+fn map_posix(path:Str)->Res[mmap.Mapped,fs.Err]!fs{
+unsafe{
+let cpath=path.to_c()
+// O_RDONLY | O_CLOEXEC
+let cloexec=if Int.os_macos(){16777216}else{524288}
+let fd=mmap_open(cpath,cloexec.to[I32]())
+cpath.free()
+if fd<0{
+return err(fs.Err.Other(path,"cannot open the file for mapping"))
+}
+let n=mmap_lseek(fd,0,2)
+if n<0{
+let _c=mmap_close(fd)
+return err(fs.Err.Other(path,"cannot read the size of the file"))
+}
+if n==0{
+let _c=mmap_close(fd)
+return ok(mmap.from_bytes(Bytes.of([])))
+}
+// PROT_READ, MAP_PRIVATE (a private map of a file opened for reading cannot write the file)
+let p=mmap_mmap(Ptr.null(),n,1,2,fd,0)
+let _c=mmap_close(fd)
+if p.addr()==18446744073709551615 or p.is_null(){
+return err(fs.Err.Other(path,"cannot map the file"))
+}
+ok(mmap.mapped_view(p.addr().to[Int](),n,path))
+}
+}
+/// Maps the file read-only. Native builds ask the system (the file is not read until a page is touched); the interpreter and `fs.memory()` read it into memory (at most
+/// `COPY_LIMIT` bytes). Errors are those of `fs.open` (`NotFound`, `Denied`, a directory) and, from the system, `Other(path, why)`; a target with no maps answers
+/// `Other(path, "not supported here: ...")`, whose `kind()` is `Unsupported`. An empty file is an empty `Mapped`.
+pub fn map(path:Str)->Res[mmap.Mapped,fs.Err]!fs{
+if Int.os_windows(){
+return match mmap.probe(path)?{
+some(copy)=>ok(copy)
+none=>mmap.map_windows(path)
+}
+}
+if Int.os_macos(){
+return match mmap.probe(path)?{
+some(copy)=>ok(copy)
+none=>mmap.map_posix(path)
+}
+}
+if Int.os_linux(){
+return match mmap.probe(path)?{
+some(copy)=>ok(copy)
+none=>mmap.map_posix(path)
+}
+}
+// The interpreter, RISC-V, Android: no call to the system's maps here, but files (not on WebAssembly, which has `Int.simd_ok()` false and no files at all).
+if Int.simd_ok(){
+return mmap.copy_in(path)
+}
+err(mmap.unsupported(path))
+}
+fn copy_in(path:Str)->Res[mmap.Mapped,fs.Err]!fs{
+let(_mode,size)=fs.map_probe(path)?
+if size>mmap.COPY_LIMIT{
+return err(mmap.too_big(path,size))
+}
+ok(mmap.from_bytes(fs.read_bytes(path)?))
+}
+fn too_big(path:Str,size:Int)->fs.Err{
+fs.Err.Other(path,"file too big to read into memory here ({size} bytes, limit {mmap.COPY_LIMIT}); map it in a native build")
+}
+// `some(bytes in memory)` when the file cannot be mapped here (see `fs.map_probe`), `none` when the system's call is to be made.
+fn probe(path:Str)->Res[Opt[mmap.Mapped],fs.Err]!fs{
+let(mode,size)=fs.map_probe(path)?
+if mode==1{
+if size>mmap.COPY_LIMIT{
+return err(mmap.too_big(path,size))
+}
+let data=fs.read_bytes(path)?
+return ok(some(mmap.from_bytes(data)))
+}
+ok(none)
+}
+/// A `Mapped` over bytes in memory (no copy): the same reads as a mapped file, for a file read some other way, a download or a test.
+pub fn from_bytes(b:Bytes)->mmap.Mapped{
+mmap.Mapped{st:Shared.new(1),mem:b,n:b.len(),os:false,name:""}
+}
+// The unsigned number of `w` bytes (1, 2, 4 or 8; 8 is signed) at the address `a` of a mapped file: only a build for a system with maps compiles the read.
+fn raw(a:Int,w:Int)->Int!fs{
+if Int.os_windows(){
+return mmap.raw_any(a,w)
+}
+if Int.os_macos(){
+return mmap.raw_any(a,w)
+}
+if Int.os_linux(){
+return mmap.raw_any(a,w)
+}
+0
+}
+fn raw_any(a:Int,w:Int)->Int!fs{
+unsafe{
+if w==1{
+let p:Ptr[U8]=Ptr.from_addr(a.to[U64]())
+return p.read().to[Int]()
+}
+if w==2{
+let p:Ptr[U16]=Ptr.from_addr(a.to[U64]())
+return p.read().to[Int]()
+}
+if w==4{
+let p:Ptr[U32]=Ptr.from_addr(a.to[U64]())
+return p.read().to[Int]()
+}
+let p:Ptr[Int]=Ptr.from_addr(a.to[U64]())
+p.read()
+}
+}
+fn unmap_windows(a:Int)!fs{
+unsafe{
+let _r=mmap_w32_unview(Ptr.from_addr(a.to[U64]()))
+}
+}
+fn unmap_posix(a:Int,n:Int)!fs{
+unsafe{
+let _r=mmap_munmap(Ptr.from_addr(a.to[U64]()),n)
+}
+}
+impl mmap.Mapped{
+/// The number of bytes.
+pub fn len(self)->Int!noalloc!nopanic{
+self.n
+}
+/// Whether the bytes are in the pages of a mapped file (and not in memory the program owns).
+pub fn is_os_map(self)->Bool!noalloc!nopanic{
+self.os
+}
+// Whether the map is still open (not closed).
+fn live(self)->Bool{
+self.st.read(|b|b!=0)
+}
+// The address of byte `i` when `w` bytes from it are inside and the map is live, else -1.
+fn at(self,i:Int,w:Int)->Int{
+if i<0 or w<0 or w>self.n or i>self.n-w{
+return-1
+}
+self.st.read(|b|if b==0{-1}else{b+i})
+}
+/// The byte at `i` (0 to 255), or `none` outside the file.
+pub fn u8(self,i:Int)->Opt[Int]!fs{
+if not self.os{
+return if self.live(){self.mem.get(i)}else{none}
+}
+let a=self.at(i,1)
+if a<0{
+return none
+}
+some(mmap.raw(a,1))
+}
+/// The 16-bit number at `i`, little endian; `none` when the bytes are not all there.
+pub fn u16_le(self,i:Int)->Opt[Int]!fs{
+if not self.os{
+return if self.live(){self.mem.u16_le(i)}else{none}
+}
+let a=self.at(i,2)
+if a<0{
+return none
+}
+some(mmap.raw(a,2))
+}
+/// The 32-bit number at `i`, little endian (0 to 4294967295).
+pub fn u32_le(self,i:Int)->Opt[Int]!fs{
+if not self.os{
+return if self.live(){self.mem.u32_le(i)}else{none}
+}
+let a=self.at(i,4)
+if a<0{
+return none
+}
+some(mmap.raw(a,4))
+}
+/// The 64-bit number at `i`, little endian, as a signed `Int` (bit 63 set is negative).
+pub fn i64_le(self,i:Int)->Opt[Int]!fs{
+if not self.os{
+return if self.live(){self.mem.i64_le(i)}else{none}
+}
+let a=self.at(i,8)
+if a<0{
+return none
+}
+some(mmap.raw(a,8))
+}
+/// The `F32` whose bits are the 4 bytes at `i`, little endian.
+pub fn f32_le(self,i:Int)->Opt[F32]!fs{
+match self.u32_le(i){
+some(b)=>some(F32.from_bits(b))
+none=>none
+}
+}
+/// The `Float` whose bits are the 8 bytes at `i`, little endian.
+pub fn f64_le(self,i:Int)->Opt[Float]!fs{
+match self.i64_le(i){
+some(b)=>some(Float.from_bits(b))
+none=>none
+}
+}
+/// A copy of the bytes `lo` up to `hi` as `Bytes`; `none` unless `0 <= lo <= hi <= len` (and the map is live).
+pub fn bytes(self,lo:Int,hi:Int)->Opt[Bytes]!fs{
+if lo<0 or hi<lo or hi>self.n{
+return none
+}
+if not self.os{
+return if self.live(){some(self.mem.slice(lo,hi))}else{none}
+}
+let n=hi-lo
+let a=self.at(lo,n)
+if a<0{
+return none
+}
+var buf:Buf[U8]=Buf.new(n)
+var i=0
+while i+8<=n{
+let _ok=buf.put_i64_le(i,mmap.raw(a+i,8))
+i+=8
+}
+while i<n{
+buf.put(i,mmap.raw(a+i,1).to[U8]())
+i+=1
+}
+some(buf.to_bytes())
+}
+/// The part `n` bytes from `off`, or `none` when it does not lie inside the file.
+pub fn region(self,off:Int,n:Int)->Opt[mmap.Region]{
+if off<0 or n<0 or n>self.n or off>self.n-n{
+return none
+}
+some(mmap.Region{m:self,off:off,n:n})
+}
+/// The whole file as a region.
+pub fn all(self)->mmap.Region{
+mmap.Region{m:self,off:0,n:self.n}
+}
+/// Gives the map back to the system. Every copy of this `Mapped` and every `Region` of it then reads `none`. Close it when no task is reading it (a read that is
+/// running when the pages go away is not protected); a second `close` does nothing; for a `Mapped` over bytes it ends the reads too (the bytes are freed with the last copy, as any value). `with m=mmap.map(p)? { }` closes it.
+pub fn close(self)!fs{
+let old=self.st.modify(|v|(0,v))
+if not self.os or old==0{
+return
+}
+if Int.os_windows(){
+mmap.unmap_windows(old)
+}
+if Int.os_macos(){
+mmap.unmap_posix(old,self.n)
+}
+if Int.os_linux(){
+mmap.unmap_posix(old,self.n)
+}
+}
+}
+impl Scope for mmap.Mapped{
+fn exit(mut self)!fs{
+self.close()
+}
+}
+impl mmap.Region{
+/// The number of bytes.
+pub fn len(self)->Int!noalloc!nopanic{
+self.n
+}
+/// The byte at `i` of the region.
+pub fn u8(self,i:Int)->Opt[Int]!fs{
+if i<0 or i>=self.n{
+return none
+}
+self.m.u8(self.off+i)
+}
+/// The 16-bit number at `i`, little endian.
+pub fn u16_le(self,i:Int)->Opt[Int]!fs{
+if i<0 or 2>self.n or i>self.n-2{
+return none
+}
+self.m.u16_le(self.off+i)
+}
+/// The 32-bit number at `i`, little endian.
+pub fn u32_le(self,i:Int)->Opt[Int]!fs{
+if i<0 or 4>self.n or i>self.n-4{
+return none
+}
+self.m.u32_le(self.off+i)
+}
+/// The 64-bit number at `i`, little endian, signed.
+pub fn i64_le(self,i:Int)->Opt[Int]!fs{
+if i<0 or 8>self.n or i>self.n-8{
+return none
+}
+self.m.i64_le(self.off+i)
+}
+/// The `F32` at `i` (4 bytes, little endian).
+pub fn f32_le(self,i:Int)->Opt[F32]!fs{
+if i<0 or 4>self.n or i>self.n-4{
+return none
+}
+self.m.f32_le(self.off+i)
+}
+/// The `Float` at `i` (8 bytes, little endian).
+pub fn f64_le(self,i:Int)->Opt[Float]!fs{
+if i<0 or 8>self.n or i>self.n-8{
+return none
+}
+self.m.f64_le(self.off+i)
+}
+/// A copy of the bytes `lo` up to `hi` of the region.
+pub fn bytes(self,lo:Int,hi:Int)->Opt[Bytes]!fs{
+if lo<0 or hi<lo or hi>self.n{
+return none
+}
+self.m.bytes(self.off+lo,self.off+hi)
+}
+/// The part `n` bytes from `off` of this region, or `none`.
+pub fn region(self,off:Int,n:Int)->Opt[mmap.Region]{
+if off<0 or n<0 or n>self.n or off>self.n-n{
+return none
+}
+some(mmap.Region{m:self.m,off:self.off+off,n:n})
+}
+}

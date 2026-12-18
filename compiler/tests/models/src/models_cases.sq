@@ -1,0 +1,243 @@
+// The cases of `std.mmap`, `std.safetensors` and `std.gguf` (8.4): reads the files of `data/` (made by `gen/make_models.py`, an oracle that uses no Siqod code) and prints the lines
+// that the oracle printed too (`expected.txt`): tensor lists, values, dequantised numbers, the verdict on every hostile file.
+use std.mmap
+use std.safetensors
+use std.gguf
+fn h8(b:Int)->Str{
+(b&4294967295).hex().zfill(8)
+}
+fn h16(b:Int)->Str{
+((b>>32)&4294967295).hex().zfill(8)+(b&4294967295).hex().zfill(8)
+}
+fn fnv64(words:List[Int])->Int{
+var h=0xCBF29CE484222325
+for w in words{
+for k in 0..4{
+h=h^((w>>(8*k))&255)
+h=h.wrap_mul(1099511628211)
+}
+}
+h
+}
+fn st_value(v:safetensors.View,i:Int)->Str!fs{
+if v.dtype.is_float(){
+let x=v.float(i).unwrap()
+if x!=x{
+"nan"
+}else{
+h16(x.bits())
+}
+}else{
+v.int(i).unwrap().to_str()
+}
+}
+fn st_tag(e:safetensors.Err)->Str{
+match e{
+File(_)=>"File"
+TooShort(_)=>"TooShort"
+HeaderTooLarge(_)=>"HeaderTooLarge"
+HeaderLength(_,_)=>"HeaderLength"
+HeaderStart=>"HeaderStart"
+NotUtf8=>"NotUtf8"
+Json(_)=>"Json"
+BadHeader(_)=>"BadHeader"
+DuplicateName(_)=>"DuplicateName"
+BadMetadata(_)=>"BadMetadata"
+UnknownDtype(_,_)=>"UnknownDtype"
+BadShape(_,_)=>"BadShape"
+BadOffsets(_,_)=>"BadOffsets"
+SizeMismatch(_,_,_)=>"SizeMismatch"
+Trailing(_,_)=>"Trailing"
+Truncated(_,_)=>"Truncated"
+BadInput(_)=>"BadInput"
+}
+}
+fn gg_tag(e:gguf.Err)->Str{
+match e{
+File(_)=>"File"
+NeedMore=>"NeedMore"
+Truncated(_)=>"Truncated"
+Magic=>"Magic"
+Version(_)=>"Version"
+Count(_,_)=>"Count"
+HeaderTooLarge(_)=>"HeaderTooLarge"
+BadString(_)=>"BadString"
+DuplicateKey(_)=>"DuplicateKey"
+BadValueType(_,_)=>"BadValueType"
+TooDeep(_)=>"TooDeep"
+BadAlignment(_)=>"BadAlignment"
+BadTensor(_,_)=>"BadTensor"
+UnknownType(_,_)=>"UnknownType"
+BadOffset(_,_)=>"BadOffset"
+Overlap(_,_)=>"Overlap"
+NoData(_,_)=>"NoData"
+Unsupported(_,_)=>"Unsupported"
+BadRange(_)=>"BadRange"
+}
+}
+fn shape_text(shape:List[Int])->Str{
+shape.map(|d|d.to_str()).join(",")
+}
+fn safetensors_file(name:Str)->List[Str]!fs{
+var out:List[Str]=[]
+let m=safetensors.open("data/{name}").unwrap()
+let h=m.header
+let meta=if h.meta.is_empty(){"-"}else{h.meta.map(|kv|"{kv.0}={kv.1}").join(";")}
+out.push("st {name} tensors={h.tensors.len()} meta={meta} data={h.data_len} header={h.header_len}")
+for t in h.tensors{
+let v=m.tensor(t.name).unwrap()
+var vals:List[Str]=[]
+for i in 0..min(6,v.count()){
+vals.push(st_value(v,i))
+}
+out.push(" t {t.name} {t.dtype.name()} [{shape_text(t.shape)}] {t.start}-{t.end} : {vals.join(" ")}")
+}
+let blob=fs.read_bytes("data/{name}").unwrap()
+out.push("sha {name} {crypto.sha256(blob).hex()}")
+if name=="sample.safetensors"{
+// write the same tensors again, in the opposite order: the bytes are those of the file
+var es:List[safetensors.Entry]=[]
+for t in h.tensors.reversed(){
+let v=m.tensor(t.name).unwrap()
+es.push(safetensors.Entry{name:t.name,dtype:t.dtype,shape:t.shape,data:v.to_bytes()})
+}
+let again=safetensors.write(es,h.meta).unwrap()
+out.push("sha rewrite {name} {crypto.sha256(again).hex()}")
+assert again==blob
+}
+m.close()
+out
+}
+fn kv_render(v:gguf.Val)->Str{
+match v{
+U8(n)=>n.to_str()
+I8(n)=>n.to_str()
+U16(n)=>n.to_str()
+I16(n)=>n.to_str()
+U32(n)=>n.to_str()
+I32(n)=>n.to_str()
+U64(n)=>n.to_str()
+I64(n)=>n.to_str()
+F32(x)=>h8(x.bits())
+F64(x)=>h16(x.bits())
+Bool(b)=>if b{"true"}else{"false"}
+Str(s)=>"\"{s}\""
+Arr(et,xs)=>"{kv_type_name(et)}[{xs.len()}]:{xs.take(4).map(|x|kv_render(x)).join(",")}"
+}
+}
+fn kv_type_name(code:Int)->Str{
+["u8","i8","u16","i16","u32","i32","f32","bool","str","arr","u64","i64","f64"][code]
+}
+fn kv_type(v:gguf.Val)->Str{
+match v{
+U8(_)=>"u8"
+I8(_)=>"i8"
+U16(_)=>"u16"
+I16(_)=>"i16"
+U32(_)=>"u32"
+I32(_)=>"i32"
+U64(_)=>"u64"
+I64(_)=>"i64"
+F32(_)=>"f32"
+F64(_)=>"f64"
+Bool(_)=>"bool"
+Str(_)=>"str"
+Arr(_,_)=>"arr"
+}
+}
+fn gguf_file(name:Str)->List[Str]!fs{
+var out:List[Str]=[]
+let g=gguf.open("data/{name}").unwrap()
+let h=g.header
+out.push("gguf {name} v={h.version} kv={h.meta.len()} tensors={h.tensors.len()} align={h.alignment} data={h.data_start}")
+for kv in h.meta{
+out.push(" kv {kv.0} {kv_type(kv.1)} {kv_render(kv.1)}")
+}
+for t in h.tensors{
+out.push(" t {t.name} {t.kind().name} [{shape_text(t.dims)}] {t.offset} {t.nbytes}")
+}
+for t in h.tensors{
+if not gguf.can_dequantize(t.ggml){
+match g.values(t,0,1){
+err(Unsupported(_,_))=>out.push(" v {t.name} unsupported")
+_=>out.push(" v {t.name} WRONG")
+}
+continue
+}
+let n=min(1000,t.count)
+let xs=g.values(t,0,n).unwrap()
+var bits:List[Int]=[]
+for i in 0..n{
+bits.push(xs[i].bits())
+}
+out.push(" v {t.name} n={n} fnv={h16(fnv64(bits))} : {bits.take(6).map(|b|h8(b)).join(" ")}")
+}
+g.close()
+out
+}
+fn hex_bytes(s:Str)->Bytes{
+if s=="-"{
+return Bytes.of([])
+}
+var buf:Buf[U8]=Buf.new(s.byte_len()/2)
+for i in 0..s.byte_len()/2{
+let hi=s.byte_at(2*i)
+let lo=s.byte_at(2*i+1)
+buf.set(i,((if hi>=97{hi-87}else{hi-48})*16+(if lo>=97{lo-87}else{lo-48})).to[U8]())
+}
+buf.to_bytes()
+}
+fn bad_file(kind:Str)->List[Str]!fs{
+var out:List[Str]=[]
+let text=fs.read_text(if kind=="st"{"data/bad_safetensors.txt"}else{"data/bad_gguf.txt"}).unwrap()
+for line in text.lines(){
+if line==""{
+continue
+}
+let p=line.split(" ")
+let b=hex_bytes(p[2])
+if kind=="st"{
+match safetensors.from_bytes(b){
+ok(_)=>out.push("bad st {p[0]} accepted")
+err(e)=>out.push("bad st {p[0]} {st_tag(e)}")
+}
+}else{
+match gguf.from_bytes(b){
+ok(_)=>out.push("bad gguf {p[0]} accepted")
+err(e)=>out.push("bad gguf {p[0]} {gg_tag(e)}")
+}
+}
+}
+out
+}
+fn map_line()->Str!fs{
+let m=mmap.map("data/sample.safetensors").unwrap()
+let n=m.len()
+let all=m.bytes(0,n).unwrap()
+let s="map sample.safetensors len={n} u8={m.u8(8).unwrap()} u16={m.u16_le(8).unwrap()} u32={m.u32_le(8).unwrap()} i64={m.i64_le(0).unwrap()} f32={h8(m.f32_le(n-4).unwrap().bits())} f64={h16(m.f64_le(n-8).unwrap().bits())} sha={crypto.sha256(all).hex()}"
+m.close()
+s
+}
+fn all_lines()->List[Str]!fs{
+var lines:List[Str]=[]
+for f in["sample.safetensors","scalars.safetensors","empty.safetensors","special.safetensors"]{
+lines=lines+safetensors_file(f)
+}
+lines=lines+bad_file("st")
+for f in["tiny.gguf","align64.gguf","align1.gguf"]{
+lines=lines+gguf_file(f)
+}
+lines=lines+bad_file("gguf")
+lines.push(map_line())
+lines
+}
+fn main()!fs{
+for l in all_lines(){
+print(l)
+}
+}
+test"the lines are those of the oracle (gen/make_models.py)"{
+let want=fs.read_text("expected.txt").unwrap().replace("\r\n","\n")
+let got=all_lines().join("\n")+"\n"
+assert got==want
+}
