@@ -3247,3 +3247,110 @@ A program for a kernel of its own (`--target x86_64-none`) is read whole by the 
 Total: hello 943,648 to 789,704 (-153,944), notepad 1,091,320 to 918,680 (-172,640, 129,000 bytes under the loader's limit).
 
 **Not done, and why.** (a) The line-break (`lb`, `cat`: 34 KB of tables, 22 KB of `line_scan`), grapheme (`gcb`) and word tables are reached from the field and the wrap of a label; to cut them at the root the unicode calls of `ui_field` (12 sites that take no context) would have to go through a function the constructor gives like `bidi`: about 70 KB more for a program with no text field and no wrapped text, and a plain ASCII fallback for `Ui.lean` (a loss of the clusters of the caret). Left for the maintainer, with the figure. (b) The trace table (`codegen.trace_table`, about 85,000 bytes of the image: a trace of a trap names the function, the file and the line) is the biggest block that no program chooses; a `--no-trace` build for this target (a trap prints its message, with no `in NAME at FILE:LINE` lines) would save it: it changes what a panic prints on the kernel's console, so it is the maintainer's decision. (c) `ui.finish_frame` (72 KB), `ui.add` (57 KB) and `ui.resolve_events` (43 KB) are the biggest functions: they hold the agent port (`mark_untrusted`, `stamp`, the handle and the hash) and the semantic diff that every frame runs; splitting them into the part a frame needs and the part that runs only when an agent asked (`Ui.agent_view`, `Ui.handle`) is a change of the toolkit's core with its own tests (9.767 owns it). (d) The Hebrew face (4.9 KB) and the second weight are already out of `Ui.lean`.
+
+## The targets of `design.md` section 14, measured (5.7, 2026-12-18)
+
+**What.** `bench/targets/` (`run.ps1` for Windows, `run.sh` for Linux, `README.md`) measures the five rows of the table in `design.md` section 14 and
+the memory and compile time of the compiler; every number is the minimum of 7 or more interleaved runs, a table whose minimum differs by more than
+10 percent between the odd and the even rounds is repeated once with twice the rounds and is marked `~` when it still differs. **Measured at** commit
+`02b6d0fb` (the `std.ui` figures move with the size diet of others), compiler built from that tree (`bin\siq.exe` as the intermediate seed, stage 1 =
+stage 2 = stage 3). Windows 11, 24 logical cores, rustc 1.100.1 (`rustup which rustc`, not the proxy), Go absent on Windows; Linux in WSL Ubuntu with
+gcc 13.3 and Go 1.22.2 (no rustc there: the Rust column of Linux is empty). **Load**: the machine was shared; the processor load was 44 to 64 percent
+before and after every Windows table (other agents' compilers and tests), 1 percent on Linux before. The machine was rebooted by a power cut in the
+middle of the work (a run that was cut was thrown away and repeated), so the first run of each table is cold in the file cache.
+
+### 1. Memory (peak working set, MiB, `bench/ai-written`, the sizes of `run.py`, Siqod native against the Rust twin built with `rustc -O`, equal output)
+
+| program | N | Siqod | Rust | Siqod / Rust |
+|---|---:|---:|---:|---:|
+| regex_redux | 10,000,000 | 177.4 | 13.2 | 13.42x |
+| nbody | 19,000,000 | 3.2 | 4.2 | 0.76x |
+| reverse_complement | 140,000,000 | 5.8 | 4.1 | 1.42x |
+| spectral_norm | 4,500 | 3.3 | 4.2 | 0.81x |
+| k_nucleotide | 140,000,000 | 5.1 | 4.1 | 1.23x |
+| pidigits | 36,000 | 3.9 | 4.3 | 0.92x |
+| fasta | 20,000,000 | 68.4 | 40.0 | 1.71x |
+| fannkuch_redux | 10 | 3.1 | 4.1 | 0.75x |
+| mandelbrot | 3,000 | 5.3 | 6.7 | 0.80x |
+| binary_trees | 16 | 11.1 | 11.9 | 0.93x |
+| hello world | | 3.1 | 4.1 | 0.76x |
+
+The variation of the minimum was 0 or 1 percent everywhere. Linux (kernel `ru_maxrss`, Siqod only): regex_redux 162.0, nbody 0.4, reverse_complement 7.7,
+spectral_norm 0.4, k_nucleotide 7.0, pidigits 0.6, fasta 66.8, fannkuch_redux 0.4, mandelbrot 2.1, binary_trees 7.9 MiB; hello world 392 KiB against 1,248 KiB
+for dynamic C and 1,624 KiB for Go. The compiler itself (Windows): `siq check` of `examples/kvstore` 87.7 MiB (0.73 s), `siq build` 92.8 MiB (1.03 s); `siq check`
+of the compiler (143,771 lines) 944 MiB, `siq build` of the compiler by itself (stage 2) **2,255 MiB**; the std.ui editor (811 lines) 123 and 181 MiB; `rustc -O` of a
+Rust twin 60 to 71 MiB (the compiler process only, not the linker), `siq build` of a ten-line program 52 to 55 MiB.
+
+### 2. Compile time (ms, Windows; cold = the first run, then the minimum of the rest; `~` = the minimum still varied by more than 10 percent at 14 rounds)
+
+| program | siq check | siq build | rustc -O | rustc (debug) |
+|---|---|---|---|---|
+| hello | 325 / 244 | 398 / 363~ | 1131 / 741~ | 1014 / 755 |
+| regex_redux | 1038 / 740 | 2507 / 1033~ | 4290 / 1397 | 1766 / 999 |
+| nbody | 998 / 629~ | 1136 / 1033 | 1472 / 1175~ | 1234 / 1127 |
+| reverse_complement | 841 / 657 | 931 / 881~ | 1248 / 1212 | 1265 / 1223 |
+| spectral_norm | 752 / 752 | 954 / 954 | 2016 / 1448 | 1387 / 1387~ |
+| k_nucleotide | 694 / 473~ | 1313 / 706 | 1876 / 898 | 2045 / 762 |
+| pidigits | 560 / 474~ | 702 / 702 | 907 / 907 | 912 / 737 |
+| fasta | 409 / 333 | 538 / 460 | 866 / 800 | 778 / 717 |
+| fannkuch_redux | 423 / 418 | 673 / 593 | 796 / 796 | 904 / 736 |
+| mandelbrot | 3340 / 2099 | 3734 / 2239 | 1096 / 741 | 819 / 716 |
+| binary_trees | 872 / 697 | 1206 / 838 | 1692 / 1153 | 2052 / 1075~ |
+
+This table was measured at 60 percent load and is noisy (the first draft of the same table, quieter, had `hello` at 115 / 229 ms and `nbody` at 403 / 687 ms for
+`check` / `build`; use `bench/targets/run.ps1` again on a quiet machine before quoting a ratio closer than 1.5). Go does not exist on Windows here. Linux
+(WSL, quiet: load average 0.2): `siq check` / `siq build` of hello 92 / 87 ms (cold 92 / 99), gcc -O2 249, gcc -O0 237, `go build` 2,407 with `GOFLAGS=-a` (no cache); the nine
+ordinary programs 207 to 284 ms for `check` and 262 to 412 for `build`; **mandelbrot 2,283 and 2,439 ms on Linux as well**: ten times the others on both systems.
+
+| larger packages (Windows) | cold ms | min ms | var % | peak MiB |
+|---|---:|---:|---:|---:|
+| std.ui editor (811 lines of its own plus the library), siq check | 1,752 | 678 | 5 | 123 |
+| the same, siq build | 3,695 | 1,666 | 6 | 181 |
+| the compiler (143,771 lines), siq check | 68,494 | 35,083 | 3 | 944 |
+| the compiler, siq build (the full self-build, stage 2) | 114,405 | 53,223~ | 20 | 2,255 |
+| `cargo build` (debug) of the frozen Rust compiler (44,666 lines), from scratch | 68,357 | 53,007~ | 17 | |
+| `cargo build --release` (opt 3, lto, one codegen unit), same | 102,929 | 102,929 (7 runs, the minimum is the cold one) | 4 | |
+
+Linux (WSL, the compiler cross-built from the same tree, tree copied to the VM's disk): `siq check` of the compiler 37,659 ms (cold 40,309), `siq build` 57,609 ms (cold the same;
+median 62,803; variation 6 percent). Per line: Siqod checks at 244 us and builds at 370 us a line on Windows (262 and 401 on Linux); the Rust compiler of 44,666 lines needs 1.19 ms a line in debug
+and 2.30 ms in release. The std.ui editor has a floor: `siq check` of ten lines costs 90 to 250 ms, of an editor 0.7 s, because the library the program uses is parsed and checked every time.
+
+### 3. Binary size (bytes)
+
+| program | Siqod | Siqod wasm | rustc -O | rustc s+strip | rustc smallest | Siqod / rustc -O |
+|---|---:|---:|---:|---:|---:|---:|
+| hello | 19,456 | 8,503 | 130,560 | 130,048 | 108,544 | 0.15x |
+| regex_redux | 111,104 | 288,028 | 142,336 | 141,312 | 118,272 | 0.78x |
+| nbody | 117,760 | 330,100 | 166,912 | 161,792 | 135,168 | 0.71x |
+| reverse_complement | 31,232 | 219,815 | 140,800 | 138,752 | 116,224 | 0.22x |
+| spectral_norm | 45,568 | 230,502 | 164,864 | 161,792 | 134,656 | 0.28x |
+| k_nucleotide | 33,792 | 221,434 | 140,800 | 139,264 | 116,224 | 0.24x |
+| pidigits | 62,464 | 242,087 | 144,896 | 143,872 | 119,808 | 0.43x |
+| fasta | 35,328 | 222,377 | 142,848 | 141,824 | 118,784 | 0.25x |
+| fannkuch_redux | 32,256 | 219,553 | 139,776 | 139,264 | 116,736 | 0.23x |
+| mandelbrot | 92,672 | 299,234 | 144,896 | 143,872 | 120,832 | 0.64x |
+| binary_trees | 32,768 | 220,059 | 140,288 | 139,776 | 116,736 | 0.23x |
+| std.ui editor | 1,480,192 | | no Rust twin | | | |
+
+"rustc smallest" is `-C opt-level=s -C strip=symbols -C panic=abort -C lto=fat -C codegen-units=1`. Linux ELF: hello 14,269 (gcc -O2 dynamic 15,960; gcc -Os -static -s 706,576; Go 1,893,809,
+1,233,048 with `-s -w`); the ten programs 25,053 to 111,400. **The wasm module of a program that does anything is 220 to 330 KB, of hello 8.5 KB**: a constant piece of about 210 KB joins
+in every program of the ten (the cause is not looked for here: item 9.769).
+
+### 4. Startup (hello world, 20 interleaved runs, process start to exit)
+
+Windows: Siqod 13.65 ms (median 15.14), `rustc -O` 15.27 (17.57), Rust smallest 15.37 (17.34): the time is the operating system's process creation, the three are within 12 percent.
+Linux (fork, exec, exit, ms): Siqod **0.27** (median 0.315), gcc dynamic 0.55, gcc static 0.41, Go 1.32.
+
+### 5. The verdict on the claims of section 14
+
+| claim | verdict | the numbers |
+|---|---|---|
+| Hello world binary under 100 KB | **holds**, five times under | 19.5 KB Windows, 14.3 KB Linux, 8.5 KB wasm; Rust 108 to 131 KB, Go 1.2 MB |
+| Startup equal to C (no runtime) | **holds** | Linux 0.27 ms against 0.41 (static C) and 0.55 (dynamic C); Windows equal to Rust within the noise of process creation; 392 KiB resident against 656 and 1,248 |
+| Binary size (not a row, asked by 5.7) | **holds** for native, **fails** for wasm | native 0.15x to 0.78x of `rustc -O` for all ten programs; wasm 220 to 330 KB (item 9.769) |
+| Memory within 10 percent of Rust | **holds on 6 of 10 programs and for hello world, fails on 4** | below 1.0 on nbody, spectral_norm, pidigits, fannkuch_redux, mandelbrot, binary_trees (0.75x to 0.93x); fails on k_nucleotide 1.23x, reverse_complement 1.42x (both about 1 to 1.7 MiB over a 4 MiB base), fasta 1.71x (+28 MiB), regex_redux 13.42x (+164 MiB) (item 9.771) |
+| Incremental dev build, 100k lines in under one second | **does not hold; there is no incremental build** | a full check of 143,771 lines 35 s (37.7 s Linux), a full build 53 s (57.6 s Linux): 100k lines would take about 24 s and 37 s; a one-line edit costs the whole; `siq check` of ten lines has a floor of 90 to 250 ms. Against Rust: 3.2 to 6.2 times faster per line than `cargo build` and `--release`, and about 2 times faster than `rustc` on hello world (items 9.770, 9.772; 9.68 and 9.121 own the fix) |
+| Run time 90 to 100 percent of C and Rust | not measured here (see the sections above and `bench/ai-written`) | |
+
+**Not measured, and why:** Siqod against Go compile time on programs (no Go twin of the ten programs exists, only hello world: Go 2.4 s without its cache against 0.09 s); the Rust twins on Linux (no rustc in the
+VM); AArch64 and the Mac (this item ran on Windows and WSL); a compile-time comparison of Siqod and Rust on the same 100k-line program (the only large Rust program here is the frozen compiler of 44,666 lines).
