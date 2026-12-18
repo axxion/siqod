@@ -366,3 +366,60 @@ fn a_trap_three_calls_deep_prints_every_frame_of_its_trace_under_qemu() {
     // The trace loop keeps its state across the calls that write each line: all four frames are there, in order.
     assert!(text.contains("\ndeep\nerror: index 7 out of bounds for length 3\n  in level3 at t.sq:2\n  in level2 at t.sq:6\n  in level1 at t.sq:10\n  in main at t.sq:17\n"), "{text}");
 }
+
+// ---- 9.639: `std.sysc`, the raw system call of a Ring 3 program
+
+const SYSC_SRC: &str = "use std.sysc\n\nfn main() !unsafe {\nunsafe {\nlet a = sysc.syscall4(7, 1, 2, 3, 4)\nlet b = sysc.syscall6(8, 1, 2, 3, 4, 5, 6)\nlet c = sysc.syscall0(1)\nio.print(\"{a} {b} {c}\")\n}\n}\n";
+
+#[test]
+fn the_raw_system_call_loads_number_and_arguments_and_makes_the_call() {
+    let img = build(SYSC_SRC, &[]).expect("builds");
+    // `syscall4`: five values pushed, popped r10, rdx, rsi, rdi, rax (the number), then `syscall`.
+    assert!(find(&img, &[0x41, 0x5A, 0x5A, 0x5E, 0x5F, 0x58, 0x0F, 0x05]).is_some(), "no syscall4");
+    // `syscall6` adds r8 and r9: r9, r8, r10, rdx, rsi, rdi, rax.
+    assert!(find(&img, &[0x41, 0x59, 0x41, 0x58, 0x41, 0x5A, 0x5A, 0x5E, 0x5F, 0x58, 0x0F, 0x05]).is_some(), "no syscall6");
+    // `syscall0`: one value, popped into rax.
+    assert!(find(&img, &[0x58, 0x0F, 0x05]).is_some(), "no syscall0");
+    let e = parse(&img).unwrap();
+    assert!(e.segs.iter().all(|s| s.flags & 3 != 3), "W^X");
+}
+
+#[test]
+fn the_raw_system_call_is_refused_on_every_other_target_and_the_interpreter_stops() {
+    for target in ["linux", "windows", "macos", "wasm", "linux-arm64", "linux-riscv64", "freestanding", "uefi-x86_64"] {
+        match common::build_target("t.sq", SYSC_SRC, target, false) {
+            Some(Err(errs)) => {
+                let all = errs.join("\n");
+                // The wasm backend has its own refusal of a builtin it has no code for.
+                let ok = if target == "wasm" { all.contains("sysc.syscall4") && all.contains("not supported") } else { all.contains("E0218") && all.contains("x86_64-none") };
+                assert!(ok, "{target}: {all}");
+            }
+            other => panic!("{target}: expected E0218, got {:?}", other.map(|r| r.map(|b| b.len()))),
+        }
+    }
+    let (out, trap) = common::interp_full(SYSC_SRC, &[]).expect("the program checks");
+    assert_eq!(out, "");
+    assert!(trap.expect("a trap").contains("x86_64-none"));
+}
+
+#[test]
+fn the_raw_system_call_needs_an_unsafe_block_and_the_instruction_stays_ring_0() {
+    // Outside `unsafe { }` the call is refused by the checker (no build: the program does not check).
+    let src = "use std.sysc\n\nfn main() !unsafe {\nlet _a = sysc.syscall0(1)\n}\n";
+    assert!(common::build_target("t.sq", src, "x86_64-none", false).is_none());
+    // `x86.syscall()` is still the kernel's instruction: E0218 here.
+    let e = match common::build_target("t.sq", "use std.x86\n\nfn main() !ring0 !unsafe {\nunsafe {\nx86.syscall()\n}\n}\n", "x86_64-none", false) {
+        Some(Err(e)) => e.join("\n"),
+        _ => panic!("expected E0218"),
+    };
+    assert!(e.contains("E0218") && e.contains("ring 0"), "{e}");
+}
+
+#[test]
+fn a_program_makes_raw_system_calls_in_ring_3_under_qemu() {
+    let Some((text, status)) = run_in_ring_3("sysc.sq") else { return };
+    // `syscall1(0, 9)` is the exit: 2 * 9 + 1.
+    assert_eq!(status, 19, "{text}");
+    // A yield (1), a write through a pointer (2), an unknown number answered with -ENOSYS (-38), the print (2), the exit (1) = 6.
+    assert!(text.contains("\nraw\nyield 0 wrote 4 unknown -38\nkernel: syscalls 6\n"), "{text}");
+}

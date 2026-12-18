@@ -178,6 +178,36 @@ fn run_runs_a_package_directory() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 9.745: `--` ends the options. For `run` the rest is the program's own arguments, with a file, a directory or nothing before it (in a package directory `siq run -- 3 16 0 18 44`
+/// runs `src/main.sq` with those five); for `check` and `build` the rest is paths, so `--` itself is never read as a file.
+#[test]
+fn a_double_dash_ends_the_options_of_run_check_and_build() {
+    let dir = scratch("double-dash");
+    let pkg = dir.join("pk");
+    std::fs::create_dir_all(pkg.join("src")).unwrap();
+    std::fs::write(pkg.join("siq.toml"), "[package]\nname = \"pk\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(pkg.join("src/main.sq"), "use std.env\nfn main() !io !env {\n    io.print(env.args().join(\",\"))\n}\n").unwrap();
+    for (cwd, args) in [
+        (pkg.clone(), vec!["run", "--", "3", "16", "0", "18", "44"]),
+        (pkg.join("src"), vec!["run", "--", "3", "16", "0", "18", "44"]),
+        (pkg.clone(), vec!["run", ".", "--", "3", "16", "0", "18", "44"]),
+        (dir.clone(), vec!["run", "pk/src/main.sq", "--", "3", "16", "0", "18", "44"]),
+        (dir.clone(), vec!["run", "pk", "--", "3", "16", "0", "18", "44"]),
+    ] {
+        let o = siq(&cwd, &args);
+        assert_eq!((o.status, o.stdout.as_str()), (0, "3,16,0,18,44\n"), "{args:?}: {}{}", o.stdout, o.stderr);
+    }
+    // `check` and `build` have no program arguments: what follows `--` is a path, and `--` is no file.
+    let o = siq(&pkg, &["check", "--", "src/main.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let o = siq(&pkg, &["check", "--", "src/none.sq"]);
+    assert!(o.status != 0 && o.stderr.contains("cannot read `src/none.sq`") && !o.stderr.contains("`--`"), "{}{}", o.stdout, o.stderr);
+    let o = siq(&pkg, &["build", "-o", "out.bin", "--", "src/main.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(pkg.join("out.bin").exists() || pkg.join("out.bin.exe").exists() || pkg.join("out.exe").exists(), "{}{}", o.stdout, o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The times a test run reports differ from run to run: `(12 us)` and `"micros":12` become `T` (the trace hash of a `--sim` line stays).
 fn without_times(s: &str) -> String {
     let mut out = String::new();

@@ -264,8 +264,13 @@ fn main() !io {
     // A function value of one is the same call.
     let f = dir.join("p.sq");
     std::fs::write(&f, "use std.net\nuse std.io\nfn main() !io {\n    let f = net.sys_random\n    let _b = f(4)\n    io.print(\"LEAK\")\n}\n").unwrap();
-    let out = run(&dir, &["run", f.to_str().unwrap(), "--ceiling", "stdio"]);
-    assert!(!out.stdout.contains("LEAK") && out.stderr.contains("unsafe"), "{}{}", out.stdout, out.stderr);
+    // Since 9.672 a primitive taken as a value is refused outright (E0536: it can be called, not taken), under every ceiling: it is neither run nor charged.
+    for ceiling in ["stdio", "stdio,time,rand", "stdio,net"] {
+        let out = run(&dir, &["run", f.to_str().unwrap(), "--ceiling", ceiling]);
+        assert!(!out.stdout.contains("LEAK"), "{ceiling}: the program ran:\n{}{}", out.stdout, out.stderr);
+        assert_ne!(out.status, 0, "{ceiling}: not refused:\n{}{}", out.stdout, out.stderr);
+        assert!(out.stderr.contains("E0536") && out.stderr.contains("`net.sys_random` is a primitive of the runtime"), "{ceiling}:\n{}", out.stderr);
+    }
 }
 
 /// The wrappers of the library keep working for a program inside its ceiling: the primitives it needs are charged to no one.

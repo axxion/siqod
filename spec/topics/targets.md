@@ -23,7 +23,7 @@ siq build app.sq --target wasm         # run with wasmtime
 
 ## Android
 
-`siq` signs the APK (scheme v2, minimum SDK 24); the debug key is made once in `~/.siq/android-debug-key` (`SIQ_ANDROID_KEY`: another). Output goes to the system log (standard output info, standard error error, tag `siq`; a final `exit STATUS` under `siq-status`: 0, 101 after a trap, 102 for `--check-leaks`). C only in the NDK's public libraries.
+`siq` signs the APK (scheme v2, SDK 24 and up); the debug key is made once in `~/.siq/android-debug-key` (`SIQ_ANDROID_KEY`: another). Output goes to the system log (standard output info, standard error error, tag `siq`; a final `exit STATUS` under `siq-status`: 0, 101 after a trap, 102 for `--check-leaks`). C only in the NDK's public libraries.
 
 ## iOS
 
@@ -31,9 +31,9 @@ siq build app.sq --target wasm         # run with wasmtime
 
 A device runs only code signed with a certificate and profile of the user's Apple account, so for `ios-arm64`:
 
-- `--bundle-id ID` names the app (the profile must be for it).
+- `--bundle-id ID` names the app.
 - `--profile FILE` puts the profile into the bundle as `embedded.mobileprovision` (sealed in `CodeResources`) and writes `NAME.entitlements` next to it: the entitlements the profile grants.
-- `--sign IDENTITY` runs `codesign -f -s IDENTITY --entitlements NAME.entitlements --generate-entitlement-der NAME.app` (macOS host only; the first use asks for keychain access on the Mac's screen, so not from a remote shell). Without it `siq` prints that command line.
+- `--sign IDENTITY` runs `codesign -f -s IDENTITY --entitlements NAME.entitlements --generate-entitlement-der NAME.app` (macOS host only; the first use asks for keychain access on the Mac's screen). Without it `siq` prints that command line.
 
 ```sh
 siq build app.sq --target ios-arm64 --bundle-id dev.me.app --profile dev.mobileprovision --sign "Apple Development: Me (TEAMID)"
@@ -41,13 +41,13 @@ xcrun devicectl device install app --device UDID app.app
 xcrun devicectl device process launch --console --device UDID dev.me.app
 ```
 
-`devicectl` says "exit code 0" for every app: read `siq-status`.
+`devicectl` says exit code 0 for every app: read `siq-status`.
 
 ## wasm
 
 `NAME.wasm` imports only `wasi_snapshot_preview1` and exports `memory` and `_start`, and the functions marked `@export(host)` (or `@export(c)`, which allows numbers, `Bool` and `Char` only). A trap writes `error: message` to standard error and exits 101 (no trace); keep a status below 126 (wasmtime 25 refuses more). Arguments, environment, clocks, sleeping and `std.task` work.
 
-**A library for any host** (page, node, wasmtime): a top-level `@export(host)` function is exported under its own name. Integers, `Bool` and `Char` are an i64 (a `BigInt` in JavaScript; keep a `U8` or `I32` in range, a `Bool` is 0 or 1), `Float` an f64, a result may be nothing. `Str` and `Bytes` are the address of an object `[count | length | bytes]`: the module exports `siq_alloc(n)` (a new object of `n` bytes, count 1: write the bytes at +16) and `siq_release(h)` (a handle the module did not give you, 0 or one released twice is undefined behaviour of the host's making). A `Str` argument is borrowed; a `Str` result is the host's to read (length at +8, bytes at +16, UTF-8) and release. Call `_start` once first; memory may grow in a call, so read `memory.buffer` afresh. A trap calls `proc_exit(101)`: make it throw. `E0527` refuses generic, `mut` or `own` parameters, lists, structs, options, `Ptr`, a `@layout(c)` struct and a name used twice. `--web`: `siq topic web`.
+**A library for any host** (page, node, wasmtime): a top-level `@export(host)` function is exported under its own name. Integers, `Bool` and `Char` are an i64 (a `BigInt` in JavaScript; `Bool` 0 or 1), `Float` an f64, a result may be nothing. `Str` and `Bytes` are the address of an object `[count | length | bytes]`: the module exports `siq_alloc(n)` (a new object of `n` bytes, count 1: write the bytes at +16) and `siq_release(h)` (a handle the module did not give you, 0 or one released twice is undefined behaviour of the host's making). A `Str` argument is borrowed; a `Str` result is the host's to read (length at +8, bytes at +16, UTF-8) and release. Call `_start` once first; memory may grow in a call, so read `memory.buffer` afresh. A trap calls `proc_exit(101)`: make it throw. `E0527` refuses generic, `mut` or `own` parameters, lists, structs, options, `Ptr`, a `@layout(c)` struct and a name used twice. `--web`: `siq topic web`.
 
 ```js
 const wasi = { proc_exit(c) { throw new Error("trap " + c); } };
@@ -66,17 +66,17 @@ const arg = put("hello"); const out = take(x.shout(arg)); x.siq_release(arg);   
 
 `io.print` and traps write to a console buffer in the image (a length word, 64 KiB); the arena is 256 MiB. Kernel attributes: `@interrupt(N)` (RISC-V: the cause; x86-64: the vector, `siq topic x86`), `@naked`, `@layout(c)`, `@arena(bytes)`; `@section` and `@no_mangle` are refused (E0531).
 
-`freestanding-riscv64` is a kernel image for `qemu-system-riscv64 -machine virt -bios none -kernel NAME -nographic`: `_start` sets the stack and the trap vector, output goes to the 16550 UART, the arena is 64 MiB, and the status (0, 101 after a trap) ends the emulator with it. A hardware exception is a trap (`invalid memory access`).
+`freestanding-riscv64` is a kernel image for `qemu-system-riscv64 -machine virt -bios none -kernel NAME -nographic`: `_start` sets the stack and the trap vector, output goes to the 16550 UART, the arena is 64 MiB, and the status (0, 101 after a trap) ends the emulator with it. A hardware exception is a trap.
 
 ## uefi-x86_64
 
-`NAME.efi` is the file a firmware starts (`\EFI\BOOT\BOOTX64.EFI`, or from the UEFI shell). The entry `efi_main(image_handle, system_table)` follows the Microsoft x64 convention. `io.print`, `io.write` and `io.eprint` call `ConOut` and `StdErr` (UTF-8 text becomes UTF-16, a line feed a carriage return and a line feed; the firmware may mirror the console to COM1; after `exit_boot_services` the same calls write COM1 themselves). `proc.exit(n)` and a trap (101) return an error status, `n` with the high bit set; 0 is `EFI_SUCCESS`. The arena is 16 MiB in the image (`@arena(bytes)`; `@arena(0)` takes the heap from the firmware's pages), the stack is the firmware's, checked 64 KiB below the entry (a trap, not a crash). The firmware's tables, screen and keyboard are `std.uefi` (`siq topic uefi`). Test: `compiler/tests/uefi/run_qemu.sh NAME.efi` (QEMU and OVMF; exit 77 when not installed). Both x86-64 images (`freestanding` too) run in ring 0: `use std.x86` has the privileged instructions, `Ptr.read_volatile` reaches device registers (`siq topic x86`).
+`NAME.efi` is the file a firmware starts (`\EFI\BOOT\BOOTX64.EFI`, or from the UEFI shell). The entry `efi_main(image_handle, system_table)` follows the Microsoft x64 convention. `io.print`, `io.write` and `io.eprint` call `ConOut` and `StdErr` (UTF-8 text becomes UTF-16, a line feed a carriage return and a line feed; the firmware may mirror the console to COM1; after `exit_boot_services` the same calls write COM1 themselves). `proc.exit(n)` and a trap (101) return an error status, `n` with the high bit set; 0 is `EFI_SUCCESS`. The arena is 16 MiB in the image (`@arena(bytes)`; `@arena(0)` takes the heap from the firmware's pages), the stack is the firmware's, checked 64 KiB below the entry (a trap, not a crash). The firmware's tables, screen and keyboard are `std.uefi` (`siq topic uefi`). Both x86-64 images (`freestanding` too) run in ring 0: `use std.x86` has the privileged instructions, `Ptr.read_volatile` reaches device registers (`siq topic x86`).
 
 ## x86_64-none
 
 `siq build app.sq --target x86_64-none [--base 0x400000] -o app.elf`: a static ELF64 for a loader of your own. Two `PT_LOAD`, never writable and executable: headers, code and strings (read, execute, offset 0 at the base) and the zero-filled state and arena (read, write, no bytes in the file); the entry `_start` has a stack and no return address. `--base` (a multiple of 4096) moves the image: the code is relative to itself, nothing else changes. `@arena(bytes)` on `main` sizes the arena (1 MiB). `os/libs/kernel_core` loads it.
 
-System calls (`syscall`): `rax` the number, `rdi rsi rdx r10` the arguments, `rax` the result; `rcx` and `r11` are clobbered, `rbx rbp r12 to r15` must come back. `io.print`, `io.eprint` and `io.write` are `SYS_WRITE(10)` of `buf, len`, `len` 1 to 256 (longer text goes in chunks, an empty one makes no call); `proc.exit(n)`, the end of `main` and a trap (101, message and trace first) are `SYS_EXIT(0)`. The numbers are one table, `runtime.NONE_SYS_*`, which `tests/x86_none.rs` compares with `os/libs/kernel_core/src/syscall.sq`. Files, clocks, environment, network, C, `std.x86`, `@interrupt`, `@naked` are `E0218`.
+System calls (`syscall`): `rax` the number, `rdi rsi rdx r10 r8 r9` the arguments, `rax` the result; `rcx` and `r11` are clobbered, `rbx rbp r12 to r15` must come back. `io.print`, `io.eprint`, `io.write` are `SYS_WRITE(10)` of `buf, len` (1 to 256; longer text goes in chunks, an empty one makes no call); `proc.exit(n)`, the end of `main` and a trap (101, message and trace first) are `SYS_EXIT(0)`; the numbers are `runtime.NONE_SYS_*`, which `tests/x86_none.rs` compares with `os/libs/kernel_core/src/syscall.sq`. Any other call: `use std.sysc`, `unsafe { sysc.syscall3(num, a0, a1, a2) }` (`syscall0` to `syscall6`) gives `rax` as an `Int` (negative: an error); the numbers are yours, the kernel keeps the table; `E0218` on other targets. Files, clocks, environment, network, C, `std.x86`, `@interrupt`, `@naked` are `E0218`.
 
 ## Reproducible
 
