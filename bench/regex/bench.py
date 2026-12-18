@@ -239,6 +239,8 @@ def table():
         Case("findall-words", "[a-z]+", "text", S2, op="all", group="memory of the results"),
         Case("findall-chars", "\\w", "text", S2, op="all", group="memory of the results"),
         Case("findall-dna", DNA[1], "dna", S2, op="all", group="memory of the results"),
+        Case("finditer-words", "[a-z]+", "text", S2, op="iter", group="memory of the results"),
+        Case("finditer-chars", "\\w", "text", S2, op="iter", group="memory of the results"),
         Case("replace-words", "[a-z]+", "text", S2, op="replace", expect="replace", group="memory of the results"),
         Case("split-lines", "\n", "text", S2, op="split", expect="split", group="memory of the results"),
     ]

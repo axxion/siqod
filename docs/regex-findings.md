@@ -74,3 +74,5 @@ The budget used by the test: a compile and a first match on a 4-byte text in at 
 | `find_all` of words (about 200,000 matches) | 3.7 | 54 |
 
 A 50 MB haystack costs its own size in memory and about 1 MiB more, whichever pattern. A `Match` costs about 160 bytes with its text and its list of spans. These are the numbers a change to the engine's memory (9.793) or speed (9.802) is judged by.
+
+Since 9.802 the loop rows run at 69 to 85 MB/s (a lazy DFA on bytes), the nine regex-redux patterns at 640 to 680 MB/s and `replace` of every word peaks at 7.7 MiB; the table above is the engine before that change (`docs/performance.md` has both).

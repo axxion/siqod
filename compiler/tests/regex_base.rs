@@ -67,9 +67,14 @@ fn std_regex_agrees_with_the_reference_matcher() {
     let Some(py) = python() else { return };
     let exe = driver();
     let cases = std::env::var("SIQOD_REGEX_FUZZ").unwrap_or_else(|_| "3000".to_string());
-    let text = run(py, "fuzz.py", &["--cases", &cases, "--seed", "1"], &exe);
-    assert!(text.contains("(0 not in known_findings.json)"), "{text}");
-    assert!(!text.contains("REFERENCE BUG") && !text.contains("REFERENCE DISAGREES"), "{text}");
+    // once as it is (the texts are short, so the Pike VM and the backtracking matcher answer) and once with every search forced onto the lazy DFA
+    for extra in [&[][..], &["--dfa"][..]] {
+        let mut args = vec!["--cases", cases.as_str(), "--seed", "1"];
+        args.extend_from_slice(extra);
+        let text = run(py, "fuzz.py", &args, &exe);
+        assert!(text.contains("(0 not in known_findings.json)"), "{text}");
+        assert!(!text.contains("REFERENCE BUG") && !text.contains("REFERENCE DISAGREES"), "{text}");
+    }
     let _ = std::fs::remove_dir_all(exe.parent().unwrap());
 }
 

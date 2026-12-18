@@ -218,7 +218,10 @@ def main():
     ap.add_argument("--no-self-check", action="store_true")
     ap.add_argument("--json", default="")
     ap.add_argument("--tmp", default="")
+    ap.add_argument("--dfa", action="store_true", help="the driver makes every search use the lazy DFA, whatever the length of the text")
     a = ap.parse_args()
+    if a.dfa:
+        common.BATCH_EXTRA = ["dfa"]
     work = tempfile.mkdtemp(prefix="rxfuzz-", dir=a.tmp or None)
     known = json.load(open(os.path.join(HERE, "known_findings.json"), encoding="utf-8")) if os.path.exists(os.path.join(HERE, "known_findings.json")) else []
     known_keys = {(k["pattern"], k["text"]) for k in known}

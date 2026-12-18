@@ -3403,3 +3403,27 @@ VM); AArch64 and the Mac (this item ran on Windows and WSL); a compile-time comp
 | 4:2:0 progressive, successive approximation | 777,391 | 47.9 to 50.5 | 15 to 16 | 62 to 65 |
 
 The decoder is the one of 6.6g (integer arithmetic in libjpeg's order, the same bytes on every target); nothing was changed for speed here. libjpeg-turbo with SIMD is five to ten times faster (not measured here: nothing may be downloaded). Not measured: Linux and the Mac, wasm.
+
+## `std.regex`: a lazy DFA on bytes (9.802, 2026-12-19)
+
+The Pike VM of `std.regex` made a thread a step: 2 to 4 MB/s on every pattern with a loop (`bench/regex`, 9.799). The search of a long text now runs in four parts. (1) The program is turned into one that reads bytes: a class, `.` and a literal become ranges of UTF-8 bytes at compile time (the splitting of `utf8-ranges`), so no loop decodes a character. (2) A DFA over sets of threads is built while the text is read: the threads of a state are kept in the order of priority and cut after a `Done`, the start thread is added at every place that starts a character until a match is seen, and the closure of a state is that of `Regex.add` (the same rule for a loop whose iteration was empty), so the first match is the Pike VM's; `\b`, `^` and `$` are read from the byte before (two bits of the state) and the byte after (the class of the byte that is read next, the end of the text a class of its own). It finds where the leftmost-first match ends. (3) A DFA over the reversed program, anchored at that end, finds where it begins (the smallest start of a match that ends there). (4) The groups, when they are asked for, come from the old matcher on the matched span alone (`Regex.run` from the start the DFA found), so `std.regex.Match` is unchanged. A literal at the head of the pattern (`https?://`, `Sherlock\w+`) is found by `Str.find_byte` first (16 bytes at a time) and the DFA starts there.
+
+State. The two DFAs live in one `Dfa` kept in a `Shared` of the `Regex`: a call takes it (a call that finds it taken builds its own), searches, and puts it back, so there is no allocation in `matches`, `find` or the loops of `find_all`, `count`, `replace` and `split`, which hold one `Dfa` for the whole text. The cache has a byte budget: 2 MiB for a `Regex` (3/4 for the forward DFA, 1/4 for the reverse one; `Regex.with_cache_limit(bytes)` changes it, 1 MiB at least). When it is full it is emptied. A DFA leaves the search to the Pike VM or the backtracking matcher, for good, when states cost more than they pay: the cache was emptied before 32 bytes were read for each state, or (the matcher it competes with decides) a pattern with no loop and at most 64 ops, which backtracking runs at 25 MB/s and more, built 32 states with fewer than 256 bytes read for each, or any other built 1,024 states with fewer than 16 bytes for each. A search of fewer than 96 bytes (16,384 for a program with no loop) does not use the DFA, and neither does the interpreter, which has its own matcher (`fastk.sys_text`); `Regex.with_dfa_from(0)` makes every search use it (the tests and `fuzz.py --dfa` do). `Regex.find_iter(text)` gives the matches one at a time (`for m in re.find_iter(text)`), `replace` joins its pieces a few thousand at a time and `split` makes no `Match`.
+
+Measured (Windows x86-64, native, 1 MB of the haystacks of `bench/regex`, minimum of 9 interleaved runs of the old and the new engine in the same minute, the machine shared with other work so the absolute numbers are lower than on an idle one):
+
+| row | before MB/s | after MB/s | x | peak MiB before to after |
+|---|---|---|---|---|
+| `\w+` as a count (`word-ascii`) | 3.3 | 85.3 | 26 | 4.4 to 4.5 |
+| `\b\w+\b` (`boundary-words-ascii`) | 2.9 | 69.2 | 24 | 4.4 to 4.5 |
+| `[a-z]+`, many short matches (`many-matches-words`) | 3.7 | 75.0 | 20 | 4.4 to 4.5 |
+| `(?:ab?){300}c` on `a` * 1 MB | 0.2 | 184.9 | 867 | 4.6 to 6.7 |
+| `(x+x+)+y` on `x` * 1 MB (the catastrophic family) | 1.0 | 706 | 737 | 4.4 to 4.5 |
+| the nine regex-redux patterns (`dna-1` to `dna-9`) | 51 to 72 | 640 to 680 | 9 to 13 | 4.4 to 4.6 |
+| `https?://[a-z0-9./-]+` (`url`), literal head | 116 | 2,762 | 24 | 4.4 to 4.5 |
+| the literal `Sherlock` (`literal`) | 1,083 | 5,225 | 4.8 | 4.4 to 4.5 |
+| `replace` of every word | 4.2 | 50.3 | 12 | 112 to 7.7 |
+| `find_all` of `\w` (1,000,000 matches) | 4.4 | 15.2 | 3.5 | 167 to 118 |
+| `[a-q][^u-z]{13}x` (a DFA of thousands of states: it leaves) | 31.6 | 31.8 | 1.0 | 4.4 to 4.6 |
+
+`bench/ai-written/regex_redux.sq` prints the same lines as before (N = 1,000, 200,000 and 2,000,000; 0.33 s to 0.08 s at 2,000,000). Memory: `find_iter` of a million matches peaks at 4.5 MiB (the process alone is 4.4: the 1 MB haystack and the runtime); `replace` peaks at 7.7 MiB (the input, the pieces and the answer are all alive at the end: 2.4 times the text is the floor of any `replace` that returns a new text); `find_all` is a list of `Match` values (a `Match` is a record and its text, about 120 bytes), so a million matches stay at 118 MiB: the way down is `find_iter`, not a smaller list. Not done: a DFA that is built at compile time for tiny texts, a skip over a required literal that is not at the head (the head covers the rows above), a one-pass matcher for the captures (the matched span goes through the old matcher), and the 50 MB rows of `bench/regex` (`dna-1` at 50 MB reads 62 MB/s in the baseline taken while other work held the machine: the DFA was not the limit there).

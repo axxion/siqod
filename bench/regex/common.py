@@ -115,13 +115,16 @@ def run_limited(args, timeout, vmem_mib=None):
     return code, secs, ru.ru_maxrss / (1048576.0 if sys.platform == "darwin" else 1024.0), out, err
 
 
-def run_batch(driver, cases, workdir, timeout=300):
+BATCH_EXTRA = []  # more arguments of the driver in batch mode (fuzz.py --dfa sets ["dfa"])
+
+
+def run_batch(driver, cases, workdir, timeout=300, extra=()):
     """cases: list of (pattern, text). Returns the driver's lines (one per case), or raises RuntimeError with the status."""
     path = os.path.join(workdir, "cases.txt")
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         for p, h in cases:
             f.write(escape(p) + "\t" + escape(h) + "\n")
-    status, _, _, out, err = run_limited([driver, "batch", path], timeout)
+    status, _, _, out, err = run_limited([driver, "batch", path] + list(extra) + list(BATCH_EXTRA), timeout)
     if status != 0:
         raise RuntimeError("driver status %s: %s" % (status, err.decode("utf-8", "replace")[:300]))
     lines = out.decode("utf-8").split("\n")
