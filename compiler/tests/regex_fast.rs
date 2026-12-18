@@ -1,6 +1,6 @@
 //! The backtracking matcher and the first-byte skip of `std.regex` (item 9.664): a program of no loops is matched by backtracking in the order of priority (a budget of steps for
 //! a start, then the Pike VM), and a pattern that cannot begin with every byte skips the positions it cannot begin at. The answers must be those of the Pike VM that was the only
-//! engine: `tests/lib/regex_fast.out` was recorded by the compiler before the change (with `find_all(t).len()` in place of `count`). The lines are the same on the interpreter,
+//! engine: `tests/lib/regex_fast.out` was recorded by the compiler before the change (with `find_all(t).len()` in place of `count`). One line changed with 9.801: the group 2 of `(c{0,2}(\d\d??a??|\w??a??){1,2}|\s{2})...` on `_a\ncbac _` is empty now (the iteration that makes the least count of a loop was empty, so the loop ends: Perl's rule; Python goes on and gives `a`). The lines are the same on the interpreter,
 //! natively (with the leak check) and on `wasm`.
 
 mod common;

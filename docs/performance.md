@@ -3414,17 +3414,21 @@ Measured (Windows x86-64, native, 1 MB of the haystacks of `bench/regex`, minimu
 
 | row | before MB/s | after MB/s | x | peak MiB before to after |
 |---|---|---|---|---|
-| `\w+` as a count (`word-ascii`) | 3.3 | 85.3 | 26 | 4.4 to 4.5 |
-| `\b\w+\b` (`boundary-words-ascii`) | 2.9 | 69.2 | 24 | 4.4 to 4.5 |
-| `[a-z]+`, many short matches (`many-matches-words`) | 3.7 | 75.0 | 20 | 4.4 to 4.5 |
-| `(?:ab?){300}c` on `a` * 1 MB | 0.2 | 184.9 | 867 | 4.6 to 6.7 |
-| `(x+x+)+y` on `x` * 1 MB (the catastrophic family) | 1.0 | 706 | 737 | 4.4 to 4.5 |
-| the nine regex-redux patterns (`dna-1` to `dna-9`) | 51 to 72 | 640 to 680 | 9 to 13 | 4.4 to 4.6 |
-| `https?://[a-z0-9./-]+` (`url`), literal head | 116 | 2,762 | 24 | 4.4 to 4.5 |
-| the literal `Sherlock` (`literal`) | 1,083 | 5,225 | 4.8 | 4.4 to 4.5 |
-| `replace` of every word | 4.2 | 50.3 | 12 | 112 to 7.7 |
-| `find_all` of `\w` (1,000,000 matches) | 4.4 | 15.2 | 3.5 | 167 to 118 |
-| `[a-q][^u-z]{13}x` (a DFA of thousands of states: it leaves) | 31.6 | 31.8 | 1.0 | 4.4 to 4.6 |
+| `\w+` as a count (`word-ascii`) | 5.1 | 109.0 | 22 | 4.4 to 4.6 |
+| `\b\w+\b` (`boundary-words-ascii`) | 4.6 | 113.2 | 24 | 4.4 to 4.6 |
+| `[a-z]+`, many short matches (`many-matches-words`) | 5.4 | 112.6 | 21 | 4.4 to 4.6 |
+| UTF-8 text, `\w+` (`word-mixed`) | 5.6 | 115.1 | 21 | 4.4 to 4.6 |
+| `(?:ab?){300}c` on `a` * 1 MB | 0.3 | 179.7 | 570 | 4.6 to 6.7 |
+| `(x+x+)+y` on `x` * 1 MB (the catastrophic family) | 1.2 | 643 | 537 | 4.4 to 4.5 |
+| the nine regex-redux patterns (`dna-1`, `dna-5`, `dna-9`) | 73, 71, 55 | 625, 626, 617 | 8.5 to 11 | 4.4 to 4.6 |
+| `findall-dna` (count of matches of `dna-2`) | 51 | 614 | 12 | 4.4 to 4.6 |
+| `https?://[a-z0-9./-]+` (`url`), literal head | 142 | 2,639 | 19 | 4.4 to 4.6 |
+| the literal `Sherlock` (`literal`) | 1,126 | 5,043 | 4.5 | 4.4 to 4.6 |
+| `replace` of every word | 4.1 | 51.5 | 13 | 112 to 7.7 |
+| `find_all` of `\w` (1,000,000 matches) | 5.1 | 14 | 2.8 | 167 to 118 |
+| `[a-q][^u-z]{13}x` (a DFA of thousands of states: it leaves) | 47.1 | 45.8 | 1.0 | 4.4 to 4.6 |
+| `[01]*1[01]{12}` (the same) | 2.2 | 2.0 | 0.9 | 4.4 to 5.2 |
+| `a{1000}` on `a` * 1 MB (a DFA of 2,000 states built for 1,000 matches) | 372 | 143 | 0.4 | 4.6 to 7.6 |
 
 `bench/ai-written/regex_redux.sq` prints the same lines as before (N = 1,000, 200,000 and 2,000,000; 0.33 s to 0.08 s at 2,000,000). Memory: `find_iter` of a million matches peaks at 4.5 MiB (the process alone is 4.4: the 1 MB haystack and the runtime); `replace` peaks at 7.7 MiB (the input, the pieces and the answer are all alive at the end: 2.4 times the text is the floor of any `replace` that returns a new text); `find_all` is a list of `Match` values (a `Match` is a record and its text, about 120 bytes), so a million matches stay at 118 MiB: the way down is `find_iter`, not a smaller list. Not done: a DFA that is built at compile time for tiny texts, a skip over a required literal that is not at the head (the head covers the rows above), a one-pass matcher for the captures (the matched span goes through the old matcher), and the 50 MB rows of `bench/regex` (`dna-1` at 50 MB reads 62 MB/s in the baseline taken while other work held the machine: the DFA was not the limit there).
 
