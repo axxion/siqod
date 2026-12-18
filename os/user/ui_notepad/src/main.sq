@@ -1,0 +1,126 @@
+// Phase 15 Ring 3 `std.ui` client (`--target x86_64-none --base 0x8000400000`, item 9.750): a notepad written with the toolkit (`Ui`, `input`, `primary`), a client of the display server
+// through `os/libs/ui_backend`. It makes a window of 256x176 (a surface of 256x200: the first 24 rows are the inert band), draws with the CPU renderer of the toolkit, commits the damage and
+// takes the keyboard while its window has the focus. Escape closes it. The arguments (first byte at IPC+256):
+//   none -> the notepad; first it proves it holds no framebuffer, no input queue and no focus call (`UI_NOTEPAD_NOCAP_OK`)
+//   "b"  -> the window is not the focused one: its input call is refused (`UI_NOTEPAD_BG_EACCES_OK`), and it ends
+// The disk name of this program is `desktop_cli`, the capability profile of a surface client (the kernel derives the capabilities of a child from its name).
+use std.ui
+use std.ui_widgets
+use std.ui_paint
+use std.gfx
+use ui_backend
+const IPC:U64=0x00000080005F0000
+const W:Int=256
+const H:Int=176
+const MAX_FRAMES:Int=4000
+fn fnv(img:gfx.Image)->Int{
+var h=2166136261
+var i=0
+let n=img.width*img.height
+while i<n{
+h=((h^img.px[i].to[Int]())*16777619)&0xFFFFFFFF
+i+=1
+}
+h
+}
+@arena(1048576)
+fn main()!unsafe!io!ui{
+var mode:U8=0
+unsafe{
+let hp:Ptr[U64]=Ptr.from_addr(IPC)
+if hp.offset(3).read_volatile()>0{
+let a:Ptr[U8]=Ptr.from_addr(IPC+256)
+mode=a.offset(0).read_volatile()
+}
+}
+if not ui_backend.denied_all(){
+io.print("UI_NOTEPAD_ERR a capability is held that a client must not hold")
+proc.exit(91)
+}
+io.print("UI_NOTEPAD_NOCAP_OK")
+let opened=ui_backend.open(W,H)
+if opened.is_err(){
+io.print("UI_NOTEPAD_ERR open")
+proc.exit(92)
+}
+let win=opened.unwrap()
+if mode==98{
+if ui_backend.poll_status()==2{
+io.print("UI_NOTEPAD_BG_EACCES_OK")
+proc.exit(0)
+}
+io.print("UI_NOTEPAD_ERR a window without the focus read the input")
+proc.exit(93)
+}
+let u=ui.Ui.lean(W,H)
+var text=""
+var ptr=ui_backend.pointer(W,H)
+var img=gfx.Image.new(W,H)
+var frames=0
+var hash0=0
+var last=ui_backend.clock_ms()
+var closing=false
+var typed=0
+while frames<MAX_FRAMES and not closing{
+let now=ui_backend.clock_ms()
+if now>last{
+u.advance(now-last)
+last=now
+}
+u.begin()
+with u.pad(12).gap(8).col(){
+u.title("Notepad")
+u.input("Note",mut text)
+if u.primary("Clear"){
+text=""
+}
+}
+u.finish()
+let dmg=u.damage()
+if not dmg.is_empty(){
+// `repaint` only when something changed: a frame of the toolkit is drawn over the picture of the last one, and that picture is one block of the arena for the life of the program
+img=u.repaint(img,1)
+match ui_backend.present(win,img,dmg){
+ok(_)=>{}
+err(e)=>{
+io.print("UI_NOTEPAD_ERR present: {e}")
+proc.exit(94)
+}
+}
+}
+if frames==0{
+hash0=fnv(img)
+io.print("UI_NOTEPAD_READY frame0={hash0}")
+}
+var n=0
+while n<16{
+match ui_backend.poll(){
+some(ev)=>{
+let code=ui_backend.key_of(ev.0,ev.1)
+if code==27{
+closing=true
+}else{
+if code>=32 and code<127{
+typed+=1
+}
+ptr=ui_backend.apply(u,ptr,ev.0,ev.1,W,H)
+}
+}
+none=>{
+break
+}
+}
+n+=1
+}
+let _=ui_backend.wait_frame()
+frames+=1
+}
+if not closing{
+io.print("UI_NOTEPAD_TIMEOUT frames={frames}")
+proc.exit(95)
+}
+io.print("UI_NOTEPAD_TEXT={text}")
+io.print("UI_NOTEPAD_FRAME1={fnv(img)} changed={fnv(img)!=hash0}")
+io.print("UI_NOTEPAD_DONE frames={frames} typed={typed}")
+proc.exit(0)
+}

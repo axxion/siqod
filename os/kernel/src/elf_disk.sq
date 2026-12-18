@@ -445,6 +445,35 @@ pt_u.offset(pml4.pt_idx(USER_IPC_VA)).write(pml4.make_leaf_entry(ipc_pa,pml4.use
 ok((proc_pml4,img.entry,stack_base+16384))
 }
 }
+const BIG_ELF_MAX:Int=1048576
+/// Reads the file bytes of the page `page_va` of a segment straight from the disk into `frame` (a program above 512 KiB; the segment starts on a sector in the file and in memory, as the compiler lays it out) and
+/// zeroes what follows the file bytes of the segment.
+fn stream_seg_page(bar0:U64,dma_pa:U64,frame:U64,page_va:U64,seg_vaddr:U64,seg_off:U64,seg_filesz:U64,start_sec:U64)->Res[(),Str]!ring0!unsafe{
+unsafe{
+if(seg_vaddr&511)!=0 or(seg_off&511)!=0{
+return err("ELF segment not sector aligned")
+}
+let seg_end=seg_vaddr+seg_filesz
+var k:U64=0
+while k<8{
+let cva=page_va+k*512
+if cva+512>seg_vaddr and cva<seg_end{
+let foff=seg_off+(cva-seg_vaddr)
+virtio_blk_read_sector_into(bar0,dma_pa,start_sec+foff/512,frame+k*512)?
+if cva+512>seg_end{
+let dst:Ptr[U8]=Ptr.from_addr(frame+k*512)
+var z=(seg_end-cva).to[Int]()
+while z<512{
+dst.offset(z).write(0)
+z+=1
+}
+}
+}
+k+=1
+}
+ok(())
+}
+}
 /// Look up `prog_name` in Sector 32 ("SQDIR001"), load its ELF64 from disk, validate W^X with
 /// `kernel_core.elf_loader.parse_elf64`, and map it + `USER_IPC_VA` into an isolated Ring 3 PML4.
 pub fn load_named_elf_from_disk(mut pm:buddy.BuddyPmm,base_pml4:U64,hhdm_pdpt:U64,hhdm_va:U64,bar0:U64,dma_pa:U64,prog_name:Str,ipc_pa:U64)->Res[(U64,U64,U64),Str]!ring0!unsafe{
@@ -471,13 +500,16 @@ break
 }
 e+=1
 }
-if not found or elf_len<64 or elf_len>524288{
+if not found or elf_len<64 or elf_len>BIG_ELF_MAX{
 return err("ELF program not found in SQDIR001")
 }
 let nsec=(elf_len+511)/512
-let raw_pa=buddy.alloc(mut pm,7)?
+// 9.750: a program above 512 KiB is not staged whole in the 2 MiB slice: only its first 4 KiB (the headers) is read here and each page of a segment is read from the disk into its own frame (`stream_seg_page`)
+let big=elf_len>524288
+let raw_pa=if big{buddy.alloc(mut pm,0)?}else{buddy.alloc(mut pm,7)?}
+let nraw=if big{8}else{nsec}
 var rs=0
-while rs<nsec{
+while rs<nraw{
 virtio_blk_read_sector_into(bar0,dma_pa,start_sec+rs.to[U64](),raw_pa+rs.to[U64]()*512)?
 rs+=1
 }
@@ -550,6 +582,9 @@ let frame=buddy.alloc(mut pm,0)?
 zero_page(frame)
 let page_va=first_page+p*4096
 let dst:Ptr[U8]=Ptr.from_addr(frame)
+if big{
+stream_seg_page(bar0,dma_pa,frame,page_va,seg.vaddr,seg.offset,seg.filesz,start_sec)?
+}else{
 var j:U64=0
 while j<4096{
 let cur_va=page_va+j
@@ -558,21 +593,24 @@ dst.offset(j.to[Int]()).write(raw_ptr.offset((seg.offset+(cur_va-seg.vaddr)).to[
 }
 j+=1
 }
+}
 pt_u.offset(pml4.pt_idx(page_va)).write(pml4.make_leaf_entry(frame,perms,false)?)
 p+=1
 }
 }
 let _=buddy.free(mut pm,raw_pa)
 // Map 4-page user stack at `0x80_0058_0000..0x80_0058_4000` + 1-page IPC shared buffer at `0x80_005F_0000`
-let stack_base:U64=0x0000008000580000
+// 9.750: the stack of a program above 512 KiB is 32 KiB (a drawing routine of a toolkit does not fit in 16) and sits at the top of the 2 MiB window, right below the IPC page, so that the arena of the program can reach it
+let stack_base:U64=if big{0x00000080005E8000}else{0x0000008000580000}
+let stack_pages:U64=if big{8}else{4}
 var sk:U64=0
-while sk<4{
+while sk<stack_pages{
 let sf=buddy.alloc(mut pm,0)?
 zero_page(sf)
 pt_u.offset(pml4.pt_idx(stack_base+sk*4096)).write(pml4.make_leaf_entry(sf,pml4.user_rw(),false)?)
 sk+=1
 }
 pt_u.offset(pml4.pt_idx(USER_IPC_VA)).write(pml4.make_leaf_entry(ipc_pa,pml4.user_rw(),false)?)
-ok((proc_pml4,img.entry,stack_base+16384))
+ok((proc_pml4,img.entry,stack_base+stack_pages*4096))
 }
 }
