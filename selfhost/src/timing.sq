@@ -7,6 +7,8 @@
 // that performs it) and a stage calls through the field `mark`; the state is a `Shared` because a closure that is handed on may not change a variable
 // outside itself.
 use std.time
+use std.fs
+use pkg.memuse
 pub const LOAD=0
 pub const LINK=1
 pub const RESOLVE=2
@@ -34,7 +36,8 @@ pub const OTHER=23
 pub const AFTER_COUNTED=24
 pub const AFTER_FRONT=25
 pub const WARNINGS=26
-pub const SLOTS=27
+pub const FINISH=27
+pub const SLOTS=28
 // Counters (the same slots, counted, not timed): how many times the stage ran.
 pub const C_LOWERINGS=0
 pub const C_FUNCS=1
@@ -74,6 +77,7 @@ match k{
 24=>"after lowering (frees, returns)"
 25=>"after front end (frees, returns)"
 26=>"render warnings, files"
+27=>"check: releases, anchors"
 _=>"other (output file, gaps)"
 }
 }
@@ -90,12 +94,17 @@ match k{
 _=>"functions compiled"
 }
 }
-/// The state behind a timer: nanoseconds and number of marks of each stage, the counters, the time of the last mark.
+/// The state behind a timer: nanoseconds and number of marks of each stage, the counters, the time of the last mark. With `--stats` also the resident set and its peak at the last mark of each
+/// stage, how much the peak grew during the stage, and the peak at the last mark of any stage.
 pub struct Slots{
 pub nanos:List[Int]
 pub marks:List[Int]
 pub counts:List[Int]
 pub last:Int
+pub rss:List[Int]
+pub peak:List[Int]
+pub grew:List[Int]
+pub last_peak:Int
 }
 /// A timer: `on` is false for the off timer, whose `mark` does nothing. `mark(op, slot, n)`: op 0 ends the stage `slot` here, op 1 adds `n` to the counter `slot`.
 pub struct Timer{
@@ -106,20 +115,34 @@ pub mark:|Int,Int,Int|->Int
 pub fn off()->Timer{
 Timer{on:false,mark:|_a,_b,_c|0}
 }
+/// The state of a timer that has not run.
+pub fn empty()->Slots{
+Slots{nanos:[],marks:[],counts:[],last:0,rss:[],peak:[],grew:[],last_peak:0}
+}
 /// A timer that reads the clock, and the state it fills.
-pub fn start()->(Timer,Shared[Slots])!time{
+pub fn start()->(Timer,Shared[Slots])!time!fs!unsafe!ffi{
+start_with(false)
+}
+/// `start`, and with `mem` the timer reads the memory the process holds at each mark too (`siq check --stats`, `siq build --stats`).
+pub fn start_with(mem:Bool)->(Timer,Shared[Slots])!time!fs!unsafe!ffi{
 let t0=time.now()
 var nanos:List[Int]=[]
 var marks:List[Int]=[]
+var rss:List[Int]=[]
+var peak:List[Int]=[]
+var grew:List[Int]=[]
 for _k in 0..SLOTS{
 nanos.push(0)
 marks.push(0)
+rss.push(-1)
+peak.push(-1)
+grew.push(0)
 }
 var counts:List[Int]=[]
 for _k in 0..COUNTERS{
 counts.push(0)
 }
-let st=Shared.new(Slots{nanos:nanos,marks:marks,counts:counts,last:0})
+let st=Shared.new(Slots{nanos:nanos,marks:marks,counts:counts,last:0,rss:rss,peak:peak,grew:grew,last_peak:0})
 let f=|op:Int,slot:Int,n:Int|{
 if op==1{
 st.update(|s0|{
@@ -129,11 +152,20 @@ s
 })
 }else{
 let now=time.now().since(t0).nanos()
+let m=if mem{memuse.read()}else{memuse.Mem{now:-1,peak:-1}}
 st.update(|s0|{
 var s=s0
 s.nanos.set(slot,s.nanos[slot]+now-s.last)
 s.marks.set(slot,s.marks[slot]+1)
 s.last=now
+if m.peak>=0{
+s.rss.set(slot,m.now)
+s.peak.set(slot,m.peak)
+if m.peak>s.last_peak{
+s.grew.set(slot,s.grew[slot]+m.peak-s.last_peak)
+s.last_peak=m.peak
+}
+}
 s
 })
 }
@@ -166,12 +198,24 @@ out=" {out}"
 }
 out
 }
+/// MiB of a byte count, one decimal (`-` where the system gave none).
+fn mib(bytes:Int)->Str{
+if bytes<0{
+return"-"
+}
+let tenth=(bytes*10+524288)/1048576
+"{tenth/10}.{tenth%10}"
+}
 /// The table of a finished build: a row for each stage that ran (milliseconds, share of the total, marks), the total (the time of the last mark since
 /// `start`: the rows add up to it, they are the gaps between marks), the counters.
 pub fn table(st:Shared[Slots])->Str{
+table_with(st,false)
+}
+/// `table`, and with `mem` (`--stats`) three columns more: the resident set at the end of the stage, the peak at the end of it, and how much the peak grew during the stage, in MiB.
+pub fn table_with(st:Shared[Slots],mem:Bool)->Str{
 let s=st.get()
 let wall=s.last
-var out="time passes (--time-passes):\n"
+var out=if mem{"compile stats (--stats):\n"}else{"time passes (--time-passes):\n"}
 for k in 0..SLOTS{
 if s.marks[k]>0{
 let pct=if wall>0{s.nanos[k]*1000/wall}else{0}
@@ -181,10 +225,18 @@ while gap>0{
 out="{out} "
 gap-=1
 }
-out="{out}{pad(ms(s.nanos[k]),10)} ms {pad("{pct/10}.{pct%10}",6)} %  {pad("{s.marks[k]}",8)} marks\n"
+out="{out}{pad(ms(s.nanos[k]),10)} ms {pad("{pct/10}.{pct%10}",6)} %  {pad("{s.marks[k]}",8)} marks"
+if mem{
+out="{out}  {pad(mib(s.rss[k]),8)} MiB held {pad(mib(s.peak[k]),8)} MiB peak {pad(mib(s.grew[k]),8)} MiB grew"
+}
+out="{out}\n"
 }
 }
-out="{out}  total{pad(ms(wall),38)} ms\n"
+out="{out}  total{pad(ms(wall),38)} ms"
+if mem{
+out="{out}{pad("",18)}  {pad(mib(s.last_peak),8)} MiB peak"
+}
+out="{out}\n"
 for k in 0..COUNTERS{
 if s.counts[k]>0{
 out="{out}  {counter_name(k)}: {s.counts[k]}\n"

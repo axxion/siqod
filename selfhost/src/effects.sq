@@ -73,8 +73,6 @@ lib:Bool
 kept:Map[Str,List[Bool]]
 busy:List[Str]
 hit:List[Str]
-// Whether a function reaches a raw primitive (`reaches_raw`), by key.
-raw_memo:Map[Str,Bool]
 }
 // The functions of `std.io` that read standard input (what `with io = io.input(..)` replaces).
 // By the function the call resolved to, not by its spelling: an item of `std.io` (its origin), whose name in the program is `io.read_line` (a function of the program or of a package
@@ -95,7 +93,7 @@ none=>name
 local=="read_line"or local=="read_all"or local=="read_bytes"or local=="lines"
 }
 fn new_walker(ck:typeck.Ck,inferred:Map[Str,Bool],lib:Bool)->Walker{
-Walker{scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:lib,kept:Map.new(),busy:[],hit:[],raw_memo:Map.new()}
+Walker{scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:lib,kept:Map.new(),busy:[],hit:[]}
 }
 impl Walker{
 fn err(mut self,code:Str,span:ast.Span,msg:Str){
@@ -1161,19 +1159,31 @@ target
 // the functions it calls (9.645, F-002 of the second review): `pub fn readit(p:Str)->Str !fs { net.sys_file(p).1 }` is `!fs` in its signature and reads the real disk inside `with fs = fs.memory()`.
 // The library's own functions are not entered (the handler answers them: `fs.read_text`); a function whose body is not known (a trait method, a closure variable) is not raw here, as its
 // effects are what its type says. A call back to a function being judged adds nothing.
+fn raw_known(self,key:Str)->Opt[Bool]{
+self.cx.raw_memo.read(|m|m.get(key))
+}
+fn raw_note(self,key:Str,v:Bool){
+self.cx.raw_memo.lock(|mut m|{
+let _q=m.insert(key,v)
+})
+}
 fn reaches_raw(mut self,key:Str,f:ast.FnDecl,item:Int)->Bool{
 if item>=0 and ast.item_pkg(self.cx.items[item])=="std"{
 return false
 }
-match self.raw_memo.get(key){
+match self.raw_known(key){
 some(v)=>return v
 none=>{}
 }
-// A search over the calls from this function with one list of the functions seen: when it finds no primitive, none of what it saw reaches one (remembered for all of them); when it does,
-// the function it started from does.
+// A search over the calls from this function with one list of the functions seen (and a table to ask it in): when it finds no primitive, none of what it saw reaches one (remembered for all of them); when it does,
+// the function it started from does, and so does each function on the way to the one that found it (`via`: who called whom).
 var seen:List[Str]=[key]
+var seen_at:Map[Str,Bool]=Map.new()
+let _s=seen_at.insert(key,true)
+var via:Map[Str,Str]=Map.new()
 var stack:List[(Str,ast.FnDecl)]=[(key,f)]
 var found=false
+var from=key
 while not found{
 let cur=match stack.pop(){
 some(c)=>c
@@ -1195,26 +1205,45 @@ _=>{}
 for t in targets{
 if not t.2 and self.raw_prim(t.3){
 found=true
+from=cur.0
 }else if self.bypass_target(t){
 found=true
-}else if ast.item_pkg(self.cx.items[t.3])!="std"and not seen.contains(t.0){
-match self.raw_memo.get(t.0){
-some(true)=>found=true
+from=cur.0
+}else if ast.item_pkg(self.cx.items[t.3])!="std"and seen_at.get(t.0).is_none(){
+match self.raw_known(t.0){
+some(true)=>{
+found=true
+from=cur.0
+}
 some(false)=>{}
 none=>{
 seen.push(t.0)
+let _a=seen_at.insert(t.0,true)
+let _b=via.insert(t.0,cur.0)
 stack.push((t.0,t.1))
 }
 }
 }
 }
+if found{
+break
+}
 }
 }
 if found{
-let _q=self.raw_memo.insert(key,true)
+// The function that found it, and the ones that led to it from the start, reach a primitive.
+var at=from
+self.raw_note(at,true)
+while at!=key{
+at=match via.get(at){
+some(p)=>p
+none=>break
+}
+self.raw_note(at,true)
+}
 }else{
 for k in seen{
-let _q=self.raw_memo.insert(k,false)
+self.raw_note(k,false)
 }
 }
 found
@@ -1476,7 +1505,7 @@ for a in args{
 match a.expr.kind{
 Closure{body,..}=>{
 if self.scoped.contains(body.span.lo){
-var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:self.lib,kept:Map.new(),busy:[],hit:[],raw_memo:Map.new()}
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:self.lib,kept:Map.new(),busy:[],hit:[]}
 w.expr(a.expr)
 self.inferred=w.inferred
 for site in w.body.sites{
@@ -1634,7 +1663,7 @@ if locked{
 for a in args{
 match a.expr.kind{
 Closure{..}=>{
-var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:self.lib,kept:Map.new(),busy:[],hit:[],raw_memo:Map.new()}
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:self.lib,kept:Map.new(),busy:[],hit:[]}
 w.expr(a.expr)
 self.inferred=w.inferred
 for site in w.body.sites{
@@ -1682,7 +1711,7 @@ self.module_effect(callee,e.span)
 // function is judged when its effects are known. A function type with no list takes any closure; the closure's effects are charged to
 // the function that writes it either way.
 fn limit_closure(mut self,f:ast.Expr,allowed:List[Str]){
-var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:self.unsafe_depth,handled:self.handled,found:[],ret_effects:[],ret_los:[],io_input:self.io_input,direct:self.direct,lib:self.lib,kept:Map.new(),busy:[],hit:[],raw_memo:Map.new()}
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:self.unsafe_depth,handled:self.handled,found:[],ret_effects:[],ret_los:[],io_input:self.io_input,direct:self.direct,lib:self.lib,kept:Map.new(),busy:[],hit:[]}
 w.expr(f)
 self.inferred=w.inferred
 var shown:List[Str]=[]
@@ -1704,7 +1733,7 @@ fn no_wait(mut self,f:ast.Expr,what:Str){
 let note="the closure runs on a thread of the operating system and cannot wait for other tasks: wait outside it, or hand its result over with `poll` and `join`"
 match f.kind{
 Closure{..}=>{
-var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:self.unsafe_depth,handled:self.handled,found:[],ret_effects:[],ret_los:[],io_input:self.io_input,direct:self.direct,lib:self.lib,kept:Map.new(),busy:[],hit:[],raw_memo:Map.new()}
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:self.unsafe_depth,handled:self.handled,found:[],ret_effects:[],ret_los:[],io_input:self.io_input,direct:self.direct,lib:self.lib,kept:Map.new(),busy:[],hit:[]}
 w.expr(f)
 self.inferred=w.inferred
 for site in w.body.sites{

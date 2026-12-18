@@ -1,0 +1,81 @@
+// What the running compiler holds of the system's memory (9.794, `siq check --stats` and `siq build --stats`): the resident set now and its peak so far, in bytes. The allocator of a Siqod
+// program never gives a small block back to the system, so the resident set of the compiler is its footprint, and the peak at the end of a phase minus the peak at the end of the one before
+// is what the phase added. Windows: `K32GetProcessMemoryInfo` (`WorkingSetSize` and `PeakWorkingSetSize`); Linux: `VmRSS` and `VmHWM` of `/proc/self/status`. Where the system does not say (macOS,
+// the interpreter) both are -1. Read only when `--stats` asks for it.
+@link("kernel32")
+extern"c"{
+@symbol("GetCurrentProcess")
+fn mu_process()->Ptr[U8]
+@symbol("K32GetProcessMemoryInfo")
+fn mu_info(process:Ptr[U8],counters:Ptr[U64],size:U32)->I32
+}
+extern"c"{
+@symbol("fopen")
+fn mu_fopen(path:Ptr[U8],mode:Ptr[U8])->Ptr[U8]
+@symbol("fread")
+fn mu_fread(buf:Ptr[U8],size:U64,count:U64,file:Ptr[U8])->U64
+@symbol("fclose")
+fn mu_fclose(file:Ptr[U8])->I32
+}
+/// The text of `/proc/self/status` (a file the system reports as empty, so `fs.read_text` reads nothing from it), or the empty text.
+fn proc_status()->Str!unsafe!ffi{
+var text=""
+unsafe{
+let name="/proc/self/status".to_c()
+let mode="r".to_c()
+let file=mu_fopen(name,mode)
+if not file.is_null(){
+let buf:Ptr[U8]=Ptr.alloc(16384)
+let n=mu_fread(buf,1,16383.to[U64](),file).to[Int]()
+buf.offset(n).write(0.to[U8]())
+text=Str.from_c(buf)
+buf.free()
+let _c=mu_fclose(file)
+}
+name.free()
+mode.free()
+}
+text
+}
+/// The resident set now and its peak, in bytes (-1: not known).
+pub struct Mem{
+pub now:Int
+pub peak:Int
+}
+/// The kilobytes of a line `Name:   1234 kB` of `/proc/self/status`, as bytes, or -1.
+fn kb_line(text:Str,name:Str)->Int{
+for line in text.split("\n"){
+if line.starts_with(name){
+let rest=line.byte_slice(name.byte_len(),line.byte_len()).trim()
+let digits=rest.split(" ")[0]
+match digits.parse_int(){
+some(k)=>return k*1024
+none=>return-1
+}
+}
+}
+-1
+}
+/// What the process holds now.
+pub fn read()->Mem!fs!unsafe!ffi{
+if Int.os_windows(){
+// PROCESS_MEMORY_COUNTERS: cb and the page faults (one word), then the peak working set, the working set, ... nine words in all.
+let c:Ptr[U64]=Ptr.alloc(9)
+for k in 0..9{
+c.offset(k).write(0.to[U64]())
+}
+c.write(72.to[U64]())
+var okc=0
+unsafe{
+okc=mu_info(mu_process(),c,72.to[U32]()).to[Int]()
+}
+let r=if okc!=0{Mem{now:c.offset(2).read().to[Int](),peak:c.offset(1).read().to[Int]()}}else{Mem{now:-1,peak:-1}}
+c.free()
+return r
+}
+if Int.os_linux(){
+let t=proc_status()
+return Mem{now:kb_line(t,"VmRSS:"),peak:kb_line(t,"VmHWM:")}
+}
+Mem{now:-1,peak:-1}
+}
