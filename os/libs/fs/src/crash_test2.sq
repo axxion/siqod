@@ -1,0 +1,922 @@
+// Crash-injection tests of `cas_fs2` (R53-B) over `SimBlockDevice`, on the bed of `crash_test` (R53-A): one SEED is one random
+// workload; the device keeps a snapshot after every write and flush; the power is cut at EVERY event and several admissible
+// post-crash states are mounted and checked. Properties as in `crash_test` (P1 atomicity, P2 durability, P3 integrity, P4
+// recovery) with these differences:
+//  * Tier 2 (flying writes, bit-rot) keeps P2 now. The bound: a damage LEDGER built from the device journal (a rot, the LBA a flying
+//    write missed, the LBA it landed on) says which blocks may be damaged; an acknowledged commit MUST then be mounted (P2)
+//    whenever at least one of its 4 uberblock copies, one of its 2 root index copies and one of the 4 header copies is not in the
+//    ledger. When all copies of one of the three are damaged the store may fall back to an older generation of the history, never
+//    show other bytes. Blob data has one copy: a damaged blob reads as `corrupt:` (P3).
+//  * A protocol monitor over the device journal: every acknowledged commit is exactly `[B] A M F a a F b b F`: the blob, the
+//    root copy A and the ditto copy M, FLUSH, the uberblock to two labels (L0, L2), FLUSH, to the other two (L1, L3), FLUSH.
+//  * The rings differ by seed (4, 8 or 16 slots) so that the ring wraps in a workload of 8 operations.
+use std.bytebuf
+use pkg.block_dev
+use pkg.cas_fs
+use pkg.cas_fs2
+use pkg.crash_test
+use pkg.sim_dev
+pub const NBLOCKS2:Int=128
+pub const MAX_OPS2:Int=8
+pub const TIER1:Int=6
+pub const TIER2:Int=30
+/// Tier 2 with two of the four copies of the live uberblock damaged (then a cut commit must not take the other two).
+pub const P_ROT_UB2:Int=64
+/// Tier 2 with both copies of the live root index damaged (the mount must fall back by exactly one generation).
+pub const P_ROT_ROOTS:Int=128
+pub const TIER2_UB2:Int=94
+pub const TIER2_ROOTS:Int=158
+pub struct Meta{
+pub gen:Int
+pub slot:Int
+pub root_a:Int
+pub root_b:Int
+pub root_len:Int
+pub ring:Int
+pub nblocks:Int
+pub mask:Int
+}
+fn no_meta()->Meta{
+Meta{gen:-1,slot:0,root_a:0,root_b:0,root_len:0,ring:4,nblocks:NBLOCKS2,mask:0}
+}
+fn meta_of(fs:cas_fs2.Fs2)->Meta{
+Meta{gen:fs.generation,slot:fs.live_slot,root_a:fs.root_a,root_b:fs.root_b,root_len:fs.root_len,ring:fs.ring,nblocks:fs.nblocks,mask:fs.copy_mask}
+}
+pub fn ring_of(seed:Int)->Int{
+let r=sim_dev.mix(seed,21)%10
+if r<3{
+return 4
+}
+if r<5{
+return 8
+}
+16
+}
+/// The damage ledger: `dirty[lba]` is true when a fault event may have damaged the block since it was last written.
+pub struct Ledger{
+pub dirty:List[Bool]
+pub pos:Int
+pub has_fly:Bool
+pub fly_from:Int
+}
+pub fn new_ledger(nb:Int)->Ledger{
+var d:List[Bool]=[]
+var i=0
+while i<nb{
+d.push(false)
+i+=1
+}
+Ledger{dirty:d,pos:0,has_fly:false,fly_from:0}
+}
+pub fn advance(mut l:Ledger,j:List[sim_dev.JEntry],upto:Int){
+while l.pos<upto and l.pos<j.len(){
+let e=j[l.pos]
+if e.kind==sim_dev.J_FLYING{
+l.has_fly=true
+l.fly_from=e.a
+}else if e.kind==sim_dev.J_WRITE{
+var k=0
+if l.has_fly{
+// the intended blocks were not written, the landing blocks hold another write's data
+while k<e.b{
+if l.fly_from+k<l.dirty.len(){
+l.dirty[l.fly_from+k]=true
+}
+l.dirty[e.a+k]=true
+k+=1
+}
+l.has_fly=false
+}else{
+while k<e.b{
+l.dirty[e.a+k]=false
+k+=1
+}
+}
+}else if e.kind==sim_dev.J_ROT{
+l.dirty[e.a]=true
+}
+l.pos+=1
+}
+}
+fn any_dirty(l:Ledger,lba:Int,n:Int)->Bool{
+var k=0
+while k<n{
+if l.dirty[lba+k]{
+return true
+}
+k+=1
+}
+false
+}
+/// The bound of the guarantee: at least one valid uberblock copy, one root index copy and one header copy of the commit are
+/// outside the ledger.
+pub fn bound_holds(l:Ledger,m:Meta)->Bool{
+var u=0
+var c=0
+while c<4{
+if(m.mask>>c)&1==1 and not l.dirty[cas_fs2.slot_lba(m.ring,m.nblocks,c,m.slot)]{
+u+=1
+}
+c+=1
+}
+if u==0{
+return false
+}
+if any_dirty(l,m.root_a,m.root_len)and any_dirty(l,m.root_b,m.root_len){
+return false
+}
+var h=0
+c=0
+while c<4{
+if not l.dirty[cas_fs2.label_start(m.ring,m.nblocks,c)]{
+h+=1
+}
+c+=1
+}
+h>0
+}
+fn sorted_names(fs:cas_fs2.Fs2)->List[Str]{
+var names=cas_fs2.list_files(fs)
+names.sort()
+names
+}
+fn observe[D:block_dev.BlockDevice](dev:D,fs:cas_fs2.Fs2,knob:Int,damaged:Bool,read_faults:Bool)->Res[List[crash_test.Obs],Str]{
+var out:List[crash_test.Obs]=[]
+for name in sorted_names(fs){
+match cas_fs2.read_file_k(dev,fs,name,knob){
+ok(d)=>out.push(crash_test.Obs{name:name,data:some(d)})
+err(e)=>{
+let k=block_dev.err_kind(e)
+if(k==block_dev.K_CORRUPT and damaged)or(k==block_dev.K_IO and read_faults){
+out.push(crash_test.Obs{name:name,data:none})
+}else{
+return err("a file of the mounted state does not read back: {e}")
+}
+}
+}
+}
+ok(out)
+}
+pub fn check_image(image:List[Bytes],states:List[List[crash_test.MFile]],acked:Int,attempt:Int,extra:Int,damaged:Bool,strong:Bool,knob:Int,read_faults:Bool,fseed:Int)->Res[(),Str]{
+var dev=sim_dev.restart(image)
+if read_faults{
+dev=sim_dev.sim_from_image(image,sim_dev.SimCfg{seed:fseed,fly_pm:0,eio_write_pm:0,eio_read_pm:250,eio_flush_pm:0,tear:false,shorn:false,reorder:false})
+}
+match cas_fs2.mount_k(dev,knob){
+err(e)=>{
+let k=block_dev.err_kind(e)
+if k==block_dev.K_OTHER{
+return err("mount failed with an untyped error: {e}")
+}
+if read_faults and k==block_dev.K_IO{
+return ok(())
+}
+if acked<0 or(damaged and not strong){
+return ok(())
+}
+err("P2 mount failed after commit {acked} was acknowledged and the damage left a copy of everything: {e}")
+}
+ok(fs)=>{
+let obs=observe(dev,fs,knob,damaged,read_faults)?
+if not read_faults{
+let want=cas_fs2.newest_verifiable(sim_dev.restart(image))
+if want!=fs.generation{
+return err("P2 the mount took generation {fs.generation}, the newest that verifies is {want}")
+}
+}
+if acked<0{
+if obs.len()==0{
+return ok(())
+}
+return err("P1 mounted a non-empty store before the format was acknowledged")
+}
+var ok_state=crash_test.obs_matches(obs,states[acked])or crash_test.obs_matches(obs,states[attempt])
+if damaged and not strong{
+var k=0
+while k<=attempt{
+if crash_test.obs_matches(obs,states[k]){
+ok_state=true
+}
+k+=1
+}
+}
+if extra>=0 and crash_test.obs_matches(obs,states[extra]){
+ok_state=true
+}
+if not ok_state{
+var seen=""
+for o in obs{
+seen=seen+"{o.name}:{o.data.map(|d|d.len()).unwrap_or(-1)}B "
+}
+return err("P1/P2 mounted state [{seen}] gen {fs.generation} is neither the acknowledged state {crash_test.show_state(states[acked])} nor the one in flight {crash_test.show_state(states[attempt])} (strong bound: {strong})")
+}
+if not damaged and not read_faults{
+var d2=sim_dev.restart(image)
+var f2=fs
+match cas_fs2.put_file_k(mut d2,mut f2,"zz",Bytes.of([1,2,3]),knob){
+ok(_)=>{
+match cas_fs2.mount_k(d2,knob){
+ok(f3)=>{
+let o3=observe(d2,f3,knob,false,false)?
+var want:List[crash_test.MFile]=[]
+for o in obs{
+want.push(crash_test.MFile{name:o.name,data:o.data.unwrap()})
+}
+want=crash_test.state_put(want,"zz",Bytes.of([1,2,3]))
+if not crash_test.obs_matches(o3,want){
+return err("P1 the commit after recovery did not give the recovered state plus the new file")
+}
+}
+err(e)=>return err("P2 mount after a commit on a recovered store failed: {e}")
+}
+}
+err(e)=>{
+if block_dev.err_kind(e)!=block_dev.K_FULL{
+return err("P4 a commit on a freshly recovered store failed: {e}")
+}
+}
+}
+}
+ok(())
+}
+}
+}
+pub fn cfg_of(seed:Int,profile:Int)->sim_dev.SimCfg{
+let eio=(profile&crash_test.P_EIO)!=0
+let fly=(profile&crash_test.P_FLY)!=0
+sim_dev.SimCfg{seed:seed,fly_pm:if fly{40}else{0},eio_write_pm:if eio{25}else{0},eio_read_pm:0,eio_flush_pm:if eio{25}else{0},tear:(profile&crash_test.P_NO_TEAR)==0,shorn:(profile&crash_test.P_NO_TEAR)==0,reorder:(profile&crash_test.P_UNORDERED_OFF)==0}
+}
+fn remount(mut dev:sim_dev.SimBlockDevice,states:List[List[crash_test.MFile]],cands:List[Int],damaged:Bool,knob:Int)->Res[Opt[(cas_fs2.Fs2,Int)],Str]{
+match cas_fs2.mount_rw_k(mut dev,knob){
+err(e)=>{
+if block_dev.err_kind(e)==block_dev.K_OTHER{
+return err("mount failed with an untyped error: {e}")
+}
+ok(none)
+}
+ok(fs)=>{
+// the mount itself writes (it completes the live generation): a flying write of it can damage the device
+let damaged=damaged or dev.damaged
+let obs=observe(dev,fs,knob,damaged,false)?
+var found=-1
+for c in cands{
+if crash_test.obs_matches(obs,states[c]){
+found=c
+}
+}
+if found>=0{
+return ok(some((fs,found)))
+}
+if damaged{
+return ok(none)
+}
+{
+var sh=""
+for o in obs{
+sh=sh+"{o.name}:{o.data.map(|d|d.len()).unwrap_or(-1)} "
+}
+err("P4 a mount after a failed commit shows no acknowledged or in-flight state: saw [{sh}]")
+}
+}
+}
+}
+fn run_op[D:block_dev.BlockDevice](mut dev:D,mut fs:cas_fs2.Fs2,op:crash_test.Op,knob:Int)->Res[(),Str]{
+if op.del{
+cas_fs2.delete_file_k(mut dev,mut fs,op.name,knob)
+}else{
+let _=cas_fs2.put_file_k(mut dev,mut fs,op.name,op.data,knob)?
+ok(())
+}
+}
+/// The shape of the device events of a commit: B blob, A root copy, M ditto copy, a/b an uberblock written to label 0 or 2 / 1 or 3,
+/// F a flush, `!` a failed one, `?` any other write. A write that flew counts at the LBA it was meant for.
+fn commit_pattern(j:List[sim_dev.JEntry],from:Int,to:Int,fs:cas_fs2.Fs2)->Str{
+var out=""
+var fly=-1
+var i=from
+while i<to{
+let e=j[i]
+if e.kind==sim_dev.J_FLYING{
+fly=e.a
+}else if e.kind==sim_dev.J_WRITE{
+let lba=if fly>=0{fly}else{e.a}
+fly=-1
+var tok="B"
+if lba==fs.root_a{
+tok="A"
+}else if lba==fs.root_b{
+tok="M"
+}else{
+var c=0
+while c<4{
+if lba==cas_fs2.slot_lba(fs.ring,fs.nblocks,c,fs.live_slot){
+tok=if c%2==0{"a"}else{"b"}
+}
+c+=1
+}
+}
+out=out+tok
+}else if e.kind==sim_dev.J_FLUSH{
+out=out+"F"
+}else if e.kind==sim_dev.J_FLUSH_FAIL{
+out=out+"!"
+}
+i+=1
+}
+out
+}
+fn rot_one(mut dev:sim_dev.SimBlockDevice,fs:cas_fs2.Fs2,t:Int){
+let kind=t%6
+let q=t/8
+var lba=0
+var off=0
+if kind<=1{
+lba=cas_fs2.slot_lba(fs.ring,fs.nblocks,q%4,fs.live_slot)
+off=16+(t/64)%400
+}else if kind==2{
+lba=fs.root_a+(t/64)%fs.root_len
+off=(t/512)%100
+}else if kind==3{
+lba=fs.root_b+(t/64)%fs.root_len
+off=(t/512)%100
+}else if kind==4{
+lba=cas_fs2.label_start(fs.ring,fs.nblocks,q%4)
+off=(t/64)%470
+}else{
+lba=2+t%(fs.nblocks-2)
+off=(t/64)%512
+}
+sim_dev.bit_rot(mut dev,lba,off)
+}
+pub fn run_seed(seed:Int,profile:Int,knob:Int,cap:Int,imgs:Int)->Res[crash_test.RunStat,Str]{
+match run_inner(seed,profile,knob,cap,imgs){
+ok(st)=>ok(st)
+err(e)=>{
+if e.starts_with("seed "){
+err(e)
+}else{
+err("seed {seed} profile {profile} mutant {knob}: {e}")
+}
+}
+}
+}
+pub struct Work{
+pub dev:sim_dev.SimBlockDevice
+pub states:List[List[crash_test.MFile]]
+pub metas:List[Meta]
+pub ops:List[crash_test.Op]
+pub acked:Int
+pub done:Int
+pub trace:Str
+}
+/// The workload of a seed on a recording device; `tr` keeps a text trace of what each operation did (see `trace_seed`).
+pub fn workload(seed:Int,profile:Int,knob:Int,cap:Int,tr:Bool)->Res[Work,Str]{
+workload_r(seed,profile,knob,cap,tr,ring_of(seed),NBLOCKS2)
+}
+pub fn workload_r(seed:Int,profile:Int,knob:Int,cap:Int,tr:Bool,ring:Int,nb:Int)->Res[Work,Str]{
+let ops=crash_test.gen_ops(seed,cap)
+var trace=""
+var dev=sim_dev.new_sim(nb,cfg_of(seed,profile)).unwrap()
+dev.record=true
+sim_dev.set_mark(mut dev,-1,0,-1)
+var states:List[List[crash_test.MFile]]=[[]]
+var metas:List[Meta]=[no_meta()]
+var acked=0
+var extra=-1
+var done=0
+let mode=sim_dev.mix(seed,3)%3
+match cas_fs2.format_with(mut dev,ring,5){
+ok(fs0)=>{
+sim_dev.set_mark(mut dev,0,0,-1)
+metas[0]=meta_of(fs0)
+var fs=fs0
+var live=true
+var i=0
+var redo=false
+let rot_at=sim_dev.mix(seed,5)%(ops.len()+1)
+while i<ops.len()and live{
+let op=ops[i]
+if(profile&crash_test.P_ROT)!=0 and i==rot_at and not redo{
+let tgt=sim_dev.mix(seed,i+77)
+if(profile&P_ROT_UB2)!=0{
+let pr=tgt%3
+var c1=(tgt/3)%4
+var c2=(c1+1+(tgt/12)%3)%4
+if pr==0{
+c1=1
+c2=3
+}else if pr==1{
+c1=0
+c2=2
+}
+sim_dev.bit_rot(mut dev,cas_fs2.slot_lba(fs.ring,fs.nblocks,c1,fs.live_slot),16+(tgt/64)%400)
+sim_dev.bit_rot(mut dev,cas_fs2.slot_lba(fs.ring,fs.nblocks,c2,fs.live_slot),16+(tgt/97)%400)
+}else if(profile&P_ROT_ROOTS)!=0{
+sim_dev.bit_rot(mut dev,fs.root_a,(tgt/64)%60)
+sim_dev.bit_rot(mut dev,fs.root_b,(tgt/97)%60)
+}else{
+let k=1+tgt%5
+var j=0
+while j<k{
+rot_one(mut dev,fs,sim_dev.mix(tgt,j+1))
+j+=1
+}
+}
+}
+redo=false
+let cand=crash_test.apply_op(states[acked],op)
+states.push(cand)
+metas.push(no_meta())
+let cid=states.len()-1
+sim_dev.set_mark(mut dev,acked,cid,extra)
+var jstart=dev.journal.len()
+var result=run_op(mut dev,mut fs,op,knob)
+var first_dead=result.is_err()and block_dev.err_kind(result.unwrap_err())==block_dev.K_DEAD
+var tries=0
+while result.is_err()and(profile&crash_test.P_RETRY)!=0 and mode==1 and tries<3{
+let e=result.unwrap_err()
+if block_dev.err_kind(e)==block_dev.K_DEAD or block_dev.err_kind(e)==block_dev.K_FULL or block_dev.err_kind(e)==block_dev.K_ARG{
+break
+}
+jstart=dev.journal.len()
+result=run_op(mut dev,mut fs,op,knob)
+tries+=1
+}
+if tr{
+trace=trace+"op {i} {crash_test.describe_ops([op])}: {if result.is_ok(){"ok gen {fs.generation}"}else{result.unwrap_err()}}\n"
+}
+match result{
+ok(_)=>{
+let pat=commit_pattern(dev.journal,jstart,dev.journal.len(),fs)
+if pat!="AMFaaFbbF"and pat!="BAMFaaFbbF"{
+return err("protocol: an acknowledged commit made the device events `{pat}`, not [B] A M F a a F b b F")
+}
+acked=cid
+metas[cid]=meta_of(fs)
+extra=-1
+sim_dev.set_mark(mut dev,acked,acked,-1)
+}
+err(e)=>{
+let kind=block_dev.err_kind(e)
+if kind==block_dev.K_OTHER{
+return err("an operation failed with an untyped error: {e}")
+}
+if kind==block_dev.K_FULL or kind==block_dev.K_ARG{
+sim_dev.set_mark(mut dev,acked,acked,extra)
+}else if kind==block_dev.K_IO and(profile&crash_test.P_RETRY)!=0 and mode==2{
+extra=cid
+sim_dev.set_mark(mut dev,acked,acked,extra)
+}else{
+if kind==block_dev.K_DEAD{
+redo=true
+}
+var cands:List[Int]=[acked]
+if not first_dead{
+cands.push(cid)
+}
+if extra>=0{
+cands.push(extra)
+}
+var mounted=false
+var t=0
+let dmg=dev.damaged
+while t<3 and not mounted{
+let rm=remount(mut dev,states,cands,dmg,knob)
+if rm.is_err(){
+if tr{
+return err(rm.unwrap_err()+"\n"+trace+sim_dev.journal_text(dev))
+}
+return err(rm.unwrap_err())
+}
+match rm.unwrap(){
+some((nf,which))=>{
+fs=nf
+mounted=true
+if tr{
+trace=trace+"  remount: state {which} gen {nf.generation} fallback {nf.fb_depth} copies {nf.copies}\n"
+}
+// a mount that took an older generation than the one acknowledged before lost it to damage: no strong claim is made for the
+// state it took over (a later partial overwrite can even bring the lost generation back)
+let lost=nf.generation<metas[acked].gen
+acked=which
+metas[which]=if lost{no_meta()}else{meta_of(nf)}
+extra=-1
+}
+none=>{
+t+=1
+}
+}
+}
+if not mounted{
+live=false
+}
+sim_dev.set_mark(mut dev,acked,acked,-1)
+}
+}
+}
+if not redo{
+done+=1
+i+=1
+}
+}
+}
+err(_)=>{}
+}
+ok(Work{dev:dev,states:states,metas:metas,ops:ops,acked:acked,done:done,trace:trace})
+}
+/// What each operation of a seed did, and the device journal: for replaying a violation.
+pub fn trace_seed(seed:Int,profile:Int,knob:Int,cap:Int)->Str{
+match workload(seed,profile,knob,cap,true){
+ok(w)=>"ring {ring_of(seed)}\n"+w.trace+sim_dev.journal_text(w.dev)
+err(e)=>e
+}
+}
+fn run_inner(seed:Int,profile:Int,knob:Int,cap:Int,imgs:Int)->Res[crash_test.RunStat,Str]{
+let w=workload(seed,profile,knob,cap,false)?
+let dev=w.dev
+let states=w.states
+let metas=w.metas
+let ops=w.ops
+let ring=ring_of(seed)
+let acked=w.acked
+let done=w.done
+var checked=0
+var si=0
+let n=dev.snaps.len()
+let cpcfg=cfg_of(seed,profile)
+var led=new_ledger(NBLOCKS2)
+while si<n{
+let s=dev.snaps[si]
+advance(mut led,dev.journal,s.jlen)
+let strong=s.acked>=0 and metas[s.acked].gen>=0 and bound_holds(led,metas[s.acked])
+var j=0
+var count=imgs
+if imgs<0{
+count=sim_dev.exh_count(s.pending,-imgs)
+}
+while j<count{
+var img=s.durable
+if imgs>=0{
+img=sim_dev.crash_image(s.durable,s.pending,sim_dev.mix(seed,s.event*131+j+1000*si),cpcfg)
+}else{
+img=sim_dev.exh_image(s.durable,s.pending,-imgs,j)
+}
+let rf=(profile&crash_test.P_EIO)!=0 and j==0 and imgs>=0
+match check_image(img,states,s.acked,s.attempt,s.extra,s.damaged,strong,knob,rf,seed+si){
+ok(_)=>{}
+err(e)=>return err("seed {seed} profile {profile} mutant {knob}: {e} (after event {s.event} of {n}, image {j}; ring {ring}; ops: {crash_test.describe_ops(ops)})")
+}
+checked+=1
+j+=1
+}
+si+=1
+}
+ok(crash_test.RunStat{snaps:n,images:checked,ops:done,acked:acked})
+}
+fn obs_v1[D:block_dev.BlockDevice](dev:D,fs:cas_fs.CasFs)->Res[List[crash_test.Obs],Str]{
+var names=cas_fs.list_files(fs)
+names.sort()
+var out:List[crash_test.Obs]=[]
+for name in names{
+match cas_fs.read_file(dev,fs,name){
+ok(d)=>out.push(crash_test.Obs{name:name,data:some(d)})
+err(e)=>return err("a file of the mounted v1 state does not read back: {e}")
+}
+}
+ok(out)
+}
+fn full_match(o:List[crash_test.Obs],st:List[crash_test.MFile])->Bool{
+if o.len()!=st.len(){
+return false
+}
+var i=0
+while i<o.len(){
+if o[i].name!=st[i].name or o[i].data.is_none()or o[i].data.unwrap()!=st[i].data{
+return false
+}
+i+=1
+}
+true
+}
+/// A power cut anywhere in `upgrade` leaves a v1 or a v2 image with exactly the files of the v1 image; a mount of it works,
+/// and `upgrade` again finishes the job.
+fn check_up_image(image:List[Bytes],want:List[crash_test.MFile],knob:Int)->Res[Str,Str]{
+var dev=sim_dev.restart(image)
+match cas_fs2.mount_k(dev,knob){
+ok(fs)=>{
+let obs=observe(dev,fs,knob,false,false)?
+if not full_match(obs,want){
+return err("P1 the v2 mount after a cut in the upgrade shows other files than the v1 image")
+}
+var d2=sim_dev.restart(image)
+var f2=cas_fs2.mount_rw_k(mut d2,knob)?
+cas_fs2.put_file_k(mut d2,mut f2,"zz",Bytes.of([7,7]),knob)?
+let f3=cas_fs2.mount_k(d2,knob)?
+let o3=observe(d2,f3,knob,false,false)?
+if not full_match(o3,crash_test.state_put(want,"zz",Bytes.of([7,7]))){
+return err("P1 a commit after the upgrade did not give the files plus the new one")
+}
+if block_dev.err_kind(cas_fs.mount(d2).unwrap_err())!=block_dev.K_COMPAT{
+return err("the v1 driver does not refuse a v2 image")
+}
+ok("v2")
+}
+err(e)=>{
+if block_dev.err_kind(e)!=block_dev.K_COMPAT{
+return err("a cut in the upgrade left an image that neither v1 nor v2 mounts: {e}")
+}
+let f1=cas_fs.mount(dev)?
+let o1=obs_v1(dev,f1)?
+if not full_match(o1,want){
+return err("P1 the v1 mount after a cut in the upgrade shows other files")
+}
+var d3=sim_dev.restart(image)
+let up=cas_fs2.upgrade_k(mut d3,knob)?
+let o4=observe(d3,up,knob,false,false)?
+if not full_match(o4,want){
+return err("P1 the upgrade run again changed the files")
+}
+ok("v1")
+}
+}
+}
+pub fn run_upgrade_seed(seed:Int,profile:Int,imgs:Int)->Res[crash_test.RunStat,Str]{
+match upgrade_inner(seed,profile,imgs,cas_fs2.MUT_NONE){
+ok(st)=>ok(st)
+err(e)=>{
+if e.starts_with("seed "){
+err(e)
+}else{
+err("seed {seed} profile {profile} upgrade: {e}")
+}
+}
+}
+}
+pub fn upgrade_image(seed:Int)->(List[Bytes],List[crash_test.MFile]){
+let ops=crash_test.gen_ops(seed,2+sim_dev.mix(seed,41)%5)
+var d0=sim_dev.new_sim(NBLOCKS2,sim_dev.cfg_ideal(seed)).unwrap()
+var f1=cas_fs.format(mut d0).unwrap()
+var st:List[crash_test.MFile]=[]
+for op in ops{
+if op.del{
+if cas_fs.delete_file(mut d0,mut f1,op.name).is_ok(){
+st=crash_test.apply_op(st,op)
+}
+}else{
+if cas_fs.put_file(mut d0,mut f1,op.name,op.data).is_ok(){
+st=crash_test.apply_op(st,op)
+}
+}
+}
+d0.flush().unwrap()
+(d0.durable,st)
+}
+fn upgrade_inner(seed:Int,profile:Int,imgs:Int,knob:Int)->Res[crash_test.RunStat,Str]{
+let base=upgrade_image(seed)
+let _=check_up_image(base.0,base.1,knob)?
+var dev=sim_dev.sim_from_image(base.0,cfg_of(seed,profile))
+dev.record=true
+let r=cas_fs2.upgrade_k(mut dev,knob)
+var done=0
+if r.is_ok(){
+done=1
+let obs=observe(dev,r.unwrap(),knob,false,false)?
+if not full_match(obs,base.1){
+return err("P1 the upgraded store shows other files than the v1 image")
+}
+}else if block_dev.err_kind(r.unwrap_err())==block_dev.K_OTHER{
+return err("upgrade failed with an untyped error: {r.unwrap_err()}")
+}
+var checked=0
+var si=0
+let n=dev.snaps.len()
+let cpcfg=cfg_of(seed,profile)
+let ck=check_up_image(dev.cur,base.1,knob)
+if ck.is_err(){
+return err("seed {seed} profile {profile} upgrade: after the run (cache view): {ck.unwrap_err()}")
+}
+while si<n{
+let s=dev.snaps[si]
+var j=0
+var count=imgs
+if imgs<0{
+count=sim_dev.exh_count(s.pending,-imgs)
+}
+while j<count{
+var img=s.durable
+if imgs>=0{
+img=sim_dev.crash_image(s.durable,s.pending,sim_dev.mix(seed,s.event*131+j+1000*si),cpcfg)
+}else{
+img=sim_dev.exh_image(s.durable,s.pending,-imgs,j)
+}
+match check_up_image(img,base.1,knob){
+ok(_)=>{}
+err(e)=>return err("seed {seed} profile {profile} upgrade mutant {knob}: {e} (after event {s.event} of {n}, image {j})")
+}
+checked+=1
+j+=1
+}
+si+=1
+}
+ok(crash_test.RunStat{snaps:n,images:checked,ops:done,acked:done})
+}
+/// The smallest number of operations (of the same seed) that still violates a property: a shrunken workload.
+pub fn shrink(seed:Int,profile:Int,knob:Int,imgs:Int)->Int{
+var cap=1
+while cap<=MAX_OPS2{
+if run_seed(seed,profile,knob,cap,imgs).is_err(){
+return cap
+}
+cap+=1
+}
+MAX_OPS2+1
+}
+/// The first seed in `from..from+count` that violates a property under the mutant `knob` (-1: none). Tier 1 first, then tier 2.
+pub fn kill_mutant(knob:Int,from:Int,count:Int,imgs:Int)->(Int,Int){
+for profile in[TIER1,TIER2,TIER2_UB2,TIER2_ROOTS,crash_test.P_EIO,crash_test.P_NO_TEAR]{
+var s=from
+while s<from+count{
+if run_seed(s,profile,knob,MAX_OPS2,imgs).is_err(){
+return(profile,s)
+}
+s+=1
+}
+}
+(0,-1)
+}
+/// The first seed whose upgrade violates a property under the mutant `knob`.
+pub fn kill_upgrade_mutant(knob:Int,from:Int,count:Int,imgs:Int)->Int{
+var s=from
+while s<from+count{
+if upgrade_inner(s,TIER1,imgs,knob).is_err(){
+return s
+}
+s+=1
+}
+-1
+}
+/// What a ring of `ring` slots gives, measured: over the seeds `from..from+count` of tier 2 (flying writes, bit-rot, EIO) on a
+/// device of `nb` blocks it mounts the final cache view and 2 crash images of every event, and counts: mounts, mounts that took
+/// the newest uberblock, that fell back 1, 2, 3 or more generations, mounts refused with a typed error, and the deepest fall back.
+pub struct RingStats{
+pub mounts:Int
+pub newest:Int
+pub fb1:Int
+pub fb2:Int
+pub fb3p:Int
+pub refused:Int
+pub deepest:Int
+/// Generations lost against the newest acknowledged one: 1, 2, 3 or more, and the most.
+pub loss1:Int
+pub loss2:Int
+pub loss3p:Int
+pub deepest_loss:Int
+}
+pub fn ring_stats(ring:Int,nb:Int,from:Int,count:Int)->RingStats{
+var st=RingStats{mounts:0,newest:0,fb1:0,fb2:0,fb3p:0,refused:0,deepest:0,loss1:0,loss2:0,loss3p:0,deepest_loss:0}
+var seed=from
+while seed<from+count{
+match workload_r(seed,TIER2,cas_fs2.MUT_NONE,MAX_OPS2,false,ring,nb){
+ok(w)=>{
+let cpcfg=cfg_of(seed,TIER2)
+var si=0
+while si<w.dev.snaps.len(){
+let s=w.dev.snaps[si]
+var j=0
+while j<2{
+let img=sim_dev.crash_image(s.durable,s.pending,sim_dev.mix(seed,s.event*131+j+1000*si),cpcfg)
+st.mounts+=1
+match cas_fs2.mount(sim_dev.restart(img)){
+ok(fs)=>{
+if fs.fb_depth==0{
+st.newest+=1
+}else if fs.fb_depth==1{
+st.fb1+=1
+}else if fs.fb_depth==2{
+st.fb2+=1
+}else{
+st.fb3p+=1
+}
+if fs.fb_depth>st.deepest{
+st.deepest=fs.fb_depth
+}
+if s.acked>=0 and w.metas[s.acked].gen>fs.generation{
+let lost=w.metas[s.acked].gen-fs.generation
+if lost==1{
+st.loss1+=1
+}else if lost==2{
+st.loss2+=1
+}else{
+st.loss3p+=1
+}
+if lost>st.deepest_loss{
+st.deepest_loss=lost
+}
+}
+}
+err(_)=>st.refused+=1
+}
+j+=1
+}
+si+=1
+}
+}
+err(_)=>{}
+}
+seed+=1
+}
+st
+}
+/// The mutants of `cas_fs2` the seeds kill, and what kills each: (mutant, profile, seed, number of operations; found by
+/// `kill_mutant` and `shrink`). The mutants that no seeded workload can see (a flag ignored, one header copy read, the size
+/// check, the reserve, a generation number reused, no repair of the live generation) are killed by `cas_fs2.direct_check`;
+/// the upgrade has its own rows (`up_kill_table`). `crash2: every mutant ... is killed` fails when one survives.
+fn kill_table()->List[(Int,Int,Int,Int)]{
+[(1,6,1,1),(2,6,1,1),(3,6,15,8),(4,30,4,1),(5,30,128,2),(6,6,1,1),(7,94,16,8),(8,6,1,5),(9,6,25,8),(10,6,384,4),(11,6,10,5),(12,6,1,1),(13,6,1,1),(14,6,1,1),(15,6,1,1),(16,6,5,7),(17,30,2,1),(18,30,4,8),(25,30,18,4)]
+}
+/// (mutant, seed) of the upgrade.
+fn up_kill_table()->List[(Int,Int)]{
+[(24,1),(1,1),(3,38)]
+}
+@sim(once)
+test"crash2: the real protocol survives a power cut at every point of seeded workloads (tier 1: cache loss, reordering, torn and half-written sectors, EIO, retry and stale handles; rings of 4, 8 and 16 slots)"{
+var s=1
+var images=0
+while s<=4{
+let st=run_seed(s,TIER1,cas_fs2.MUT_NONE,MAX_OPS2,3).unwrap()
+images+=st.images
+s+=1
+}
+assert images>400
+}
+@sim(once)
+test"crash2: tier 2 keeps P2 within its bound (flying writes, bit-rot, two uberblock copies lost, both root copies lost): the newest acknowledged commit is mounted, or the mount takes the newest generation that verifies"{
+for profile in[TIER2,TIER2_UB2,TIER2_ROOTS]{
+var s=1
+while s<=3{
+run_seed(s,profile,cas_fs2.MUT_NONE,MAX_OPS2,3).unwrap()
+s+=1
+}
+}
+}
+@sim(once)
+test"crash2: exhaustive, every state of the last 3 pending writes at every point of a 2-operation workload"{
+var s=1
+var images=0
+while s<=3{
+let st=run_seed(s,0,cas_fs2.MUT_NONE,2,-3).unwrap()
+images+=st.images
+s+=1
+}
+assert images>400
+assert run_seed(1,0,cas_fs2.MUT_NO_FLUSH_BEFORE_ROOT,2,-3).is_err()
+}
+@sim(once)
+test"crash2: every mutant of the v2 protocol is killed (flush barriers, label order, early acknowledgement, live ring slot, ditto copy, checksums, self LBA, fallback, flags, reserve, generation numbers, repair)"{
+for row in kill_table(){
+let m=row.0
+let r=run_seed(row.2,row.1,m,row.3,2)
+if r.is_ok(){
+assert false,"mutant {m} survived (seed {row.2} profile {row.1})"
+}
+assert run_seed(row.2,row.1,cas_fs2.MUT_NONE,row.3,2).is_ok()
+}
+}
+@sim(once)
+test"crash2: a power cut at every point of an in-place upgrade v1 to v2 leaves a mountable v1 or v2 with the same files; upgrade again finishes; the mutants die"{
+var s=1
+var images=0
+while s<=4{
+images+=run_upgrade_seed(s,TIER1,3).unwrap().images
+s+=1
+}
+assert images>150
+// exhaustive over the last 2 pending writes
+images=0
+s=1
+while s<=2{
+images+=run_upgrade_seed(s,0,-2).unwrap().images
+s+=1
+}
+assert images>100
+for row in up_kill_table(){
+assert upgrade_inner(row.1,TIER1,2,row.0).is_err(),"upgrade mutant {row.0} survived (seed {row.1})"
+assert upgrade_inner(row.1,TIER1,2,cas_fs2.MUT_NONE).is_ok()
+}
+}
+@sim(once)
+test"R53-B bug 1: a mount that went on past an uberblock copy it could not read took a stale generation when the valid copies were the unreadable ones (seed 18, tier 2, 4 operations); the mount now ends with `io:` and `mount_salvage` is the explicit read-only way"{
+let e=run_seed(18,TIER2,cas_fs2.MUT_SCAN_TOLERANT,4,2).unwrap_err()
+assert e.contains("neither the acknowledged state")
+assert run_seed(18,TIER2,cas_fs2.MUT_NONE,4,2).is_ok()
+}
+@sim(once)
+test"crash2: the ring costs and gives (measured, tier 2, 256 blocks): a fall back of more than one generation never happened, 4 slots held it, 16 is the default"{
+for n in[4,16]{
+let st=ring_stats(n,256,1,30)
+assert st.mounts>3000
+assert st.deepest_loss<=1 and st.deepest<=1
+assert st.newest>st.mounts/2
+}
+assert 4*(16+1)*512==34816 and 4*(32+1)*512==67584
+}

@@ -1,0 +1,1586 @@
+// cas_fs2: version 2 of the content-addressed, copy-on-write store (R53-B, item 9.770), over `fs.block_dev.BlockDevice`.
+// The v1 module `cas_fs` stays as it is (the kernel uses it, and its image stays readable: `upgrade` turns a v1 image into v2 in place).
+//
+// Layout of a device of B blocks of 512 bytes, with a ring of N slots (N in 4, 8, 16, 32, 64; default 16; LS = 1 + N):
+//   blocks 0, 1        legacy: zero in v1 superblock position (v2 writes the signpost "SQCASFS2" to block 0, so v1 `mount` says `compat:`)
+//   L0 = 2 .. 2+LS     label 0: a HEADER block (fixed fields, feature flags), then N UBERBLOCK slots (one 512-byte sector each)
+//   L1 = 2+LS          label 1                         L2 = B-2*LS       label 2      L3 = B-LS     label 3
+//   data region        from 2+2*LS up: blobs and the root index copy A (a bump allocator), `data_next`
+//   meta region        down from B-2*LS: the root index copy B (the ditto copy, physically far from A), `meta_low`
+// An uberblock (generation, feature flags, uuid, root pointers A and B, root hash, allocator state, its own LBA `self_lba`, a
+// SHA-256 over itself) is written to the SAME slot of all four labels; a header to all four labels.
+//
+// Commit (generation g -> g'): (1) blobs, root index copy A and copy B (two separate writes); FLUSH (barrier 1); (2) the
+// uberblock to slot s' = (live + 1) mod N of labels L0 and L2; FLUSH (barrier 2); (3) the same uberblock to L1 and L3; FLUSH
+// (barrier 3); the commit is acknowledged (`ok`) only after barrier 3. g' = (highest generation seen on the device) + 1.
+// Mount: reads the header (any of 4 copies), scans 4*N sectors, takes the newest generation whose uberblock verifies (SHA-256,
+// self_lba, uuid) AND whose root index verifies (the hash of the uberblock, either copy, entries in bounds); a candidate whose
+// root fails on both copies is skipped (typed: `fb_depth`, `fb_reason`) and the next lower one is taken. A READ error is never
+// corruption: it ends the mount with `io:` (the copy that cannot be read may be the newest; `mount_salvage` is the read-only way
+// round); an unreadable header copy or root index copy does not matter when another one verifies.
+// The guarantee (P2) for tier 2: an acknowledged commit survives any damage (bit rot, flying write) that spares one of its four
+// uberblock copies, one of its two root copies and one of the four header copies. Blob data has ONE copy: a damaged blob reads
+// as `corrupt:`, never as other bytes.
+use std.bytebuf
+use pkg.block_dev
+use pkg.cas_fs
+pub const HDR_MAGIC:Str="SQCAS2HD"
+pub const UB_MAGIC:Str="SQUBERB2"
+pub const IDX_MAGIC:Str="SQIDX002"
+pub const SIGNPOST:Str="SQCASFS2"
+const V1_MAGIC:Str="SQCASFS1"
+pub const FORMAT_MAJOR:Int=2
+pub const FEAT_INCOMPAT_SHA256:Int=1
+pub const FEAT_INCOMPAT_DITTO:Int=2
+/// The incompat features this driver understands; a device with another one is refused (`compat:`).
+pub const KNOWN_INCOMPAT:Int=3
+/// The ro_compat features it understands (none yet): a device with another one mounts read only.
+pub const KNOWN_RO_COMPAT:Int=0
+pub const DEFAULT_RING:Int=16
+pub const DEFAULT_RESERVE_PCT:Int=5
+pub const LEGACY_BLOCKS:Int=2
+const MAX_SAFE_GENERATION:Int=9223372036854775805
+/// Why a mount skipped newer uberblocks (`Fs2.fb_reason`).
+pub const FB_NONE:Int=0
+pub const FB_ROOT:Int=1
+/// Mutants: deliberate defects used only by the crash tests; `MUT_NONE` is the real code.
+pub const MUT_NONE:Int=0
+pub const MUT_NO_FLUSH_BEFORE_ROOT:Int=1
+pub const MUT_FLUSH_ORDER_SWAPPED:Int=2
+pub const MUT_UBER_SUM_UNCHECKED:Int=3
+pub const MUT_DATA_HASH_UNCHECKED:Int=4
+pub const MUT_ROOT_HASH_UNCHECKED:Int=5
+pub const MUT_STALE_ROOT:Int=6
+/// The new uberblock goes to the live slot.
+pub const MUT_LIVE_SLOT:Int=7
+pub const MUT_FLUSH_ERR_IGNORED:Int=8
+pub const MUT_NO_POISON:Int=9
+pub const MUT_FALLBACK_ON_IO:Int=10
+/// `mount_rw` is a plain mount: no closing flush, no completing of the live generation (the state it shows may exist only in the cache).
+pub const MUT_MOUNT_NO_FLUSH:Int=11
+/// The barrier between the two label phases is missing.
+pub const MUT_NO_FLUSH_BETWEEN:Int=12
+/// The pairs are written in the other order (L1 and L3 first).
+pub const MUT_LABEL_ORDER:Int=13
+/// The commit is acknowledged after the first label phase (two copies only).
+pub const MUT_ACK_EARLY:Int=14
+/// The ditto copy of the root index is not written.
+pub const MUT_NO_DITTO_WRITE:Int=15
+/// Mount does not try copy B when copy A fails.
+pub const MUT_DITTO_UNUSED:Int=16
+pub const MUT_SELF_LBA_UNCHECKED:Int=17
+/// After a candidate fails, the next verifying one is skipped too (a lower generation than available is mounted).
+pub const MUT_FALLBACK_SKIPS:Int=18
+pub const MUT_FLAG_IGNORED:Int=19
+pub const MUT_RESERVE_ZERO:Int=20
+/// The next generation is the mounted one plus one (not the highest seen plus one).
+pub const MUT_GEN_FROM_MOUNT:Int=21
+/// Only the first header copy is read.
+pub const MUT_HDR_ONE_COPY:Int=22
+pub const MUT_SIZE_UNCHECKED:Int=23
+/// `upgrade` skips the move of the blobs and the index out of the area of the start labels.
+pub const MUT_UP_NO_EVAC:Int=24
+/// A normal mount goes on past an uberblock copy it cannot read (the behaviour of the first design: a stale generation on a read error).
+pub const MUT_SCAN_TOLERANT:Int=25
+/// `mount_rw` does not complete the live generation (lost copies stay lost).
+pub const MUT_NO_HEAL:Int=26
+pub const MUT_LAST:Int=26
+@derive(Eq,Show)
+pub struct Hdr{
+pub major:Int
+pub minor:Int
+pub block_size:Int
+pub nblocks:Int
+pub ring:Int
+pub copies:Int
+pub reserve_pct:Int
+pub compat:Int
+pub ro_compat:Int
+pub incompat:Int
+pub uuid:Bytes
+}
+@derive(Eq,Show)
+pub struct Uber{
+pub major:Int
+pub gen:Int
+pub compat:Int
+pub ro_compat:Int
+pub incompat:Int
+pub uuid:Bytes
+pub root_a:Int
+pub root_b:Int
+pub root_len:Int
+pub entry_count:Int
+pub data_next:Int
+pub meta_low:Int
+pub self_lba:Int
+pub root_hash:Bytes
+pub prev_sum:Bytes
+}
+pub struct Cand{
+pub u:Uber
+pub n:Int
+pub slot:Int
+pub mask:Int
+}
+pub struct Fs2{
+pub dead:Bool
+pub ro:Bool
+pub uuid:Bytes
+pub ring:Int
+pub nblocks:Int
+pub reserve_pct:Int
+pub generation:Int
+pub max_seen:Int
+pub live_slot:Int
+pub compat:Int
+pub ro_compat:Int
+pub incompat:Int
+pub root_a:Int
+pub root_b:Int
+pub root_len:Int
+pub data_next:Int
+pub meta_low:Int
+/// The decoded live uberblock (the hash chain of the next one, and what `mount_rw` rewrites on a lost copy).
+pub live:Uber
+pub entries:List[cas_fs.FileEntry]
+pub fb_depth:Int
+pub fb_reason:Int
+pub copies:Int
+pub root_copy:Int
+pub hdr_copies:Int
+pub damaged:Int
+/// Bit c is set when copy c (0 to 3) of the live uberblock is valid.
+pub copy_mask:Int
+pub legacy_pending:Bool
+}
+fn zeros(n:Int)->Bytes{
+var b=bytebuf.new()
+var i=0
+while i<n{
+b.push(0)
+i+=1
+}
+b.finish()
+}
+fn pad_to(src:Bytes,n:Int)->Bytes{
+var b=bytebuf.new()
+b.put_bytes(src)
+while b.len()<n{
+b.push(0)
+}
+b.finish()
+}
+fn blocks_needed(byte_len:Int)->Int{
+if byte_len<=0{
+return 0
+}
+(byte_len+block_dev.BLOCK_SIZE-1)/block_dev.BLOCK_SIZE
+}
+/// Geometry (pure functions of the ring size and the block count).
+pub fn label_len(ring:Int)->Int{
+1+ring
+}
+pub fn label_start(ring:Int,nblocks:Int,c:Int)->Int{
+let ls=1+ring
+if c==0{
+return LEGACY_BLOCKS
+}
+if c==1{
+return LEGACY_BLOCKS+ls
+}
+if c==2{
+return nblocks-2*ls
+}
+nblocks-ls
+}
+/// The LBA of slot `s` in label copy `c` (0 to 3).
+pub fn slot_lba(ring:Int,nblocks:Int,c:Int,s:Int)->Int{
+label_start(ring,nblocks,c)+1+s
+}
+pub fn data_start(ring:Int)->Int{
+LEGACY_BLOCKS+2*(1+ring)
+}
+pub fn meta_top(ring:Int,nblocks:Int)->Int{
+nblocks-2*(1+ring)
+}
+pub fn ring_ok(n:Int)->Bool{
+n==4 or n==8 or n==16 or n==32 or n==64
+}
+pub fn min_blocks(ring:Int)->Int{
+LEGACY_BLOCKS+4*(1+ring)+16
+}
+fn encode_hdr(h:Hdr)->Bytes{
+var b=bytebuf.new()
+b.put_text(HDR_MAGIC)
+b.put_u16_le(h.major)
+b.put_u16_le(h.minor)
+b.put_u32_le(h.block_size)
+b.put_i64_le(h.nblocks)
+b.put_u32_le(h.ring)
+b.put_u32_le(h.copies)
+b.put_u32_le(h.reserve_pct)
+b.put_u32_le(0)
+b.put_i64_le(h.compat)
+b.put_i64_le(h.ro_compat)
+b.put_i64_le(h.incompat)
+b.put_bytes(h.uuid)
+while b.len()<480{
+b.push(0)
+}
+let body=b.finish()
+Bytes.join_all([body,hash.sha256_bytes(body)])
+}
+/// A header block, or `none` (not a header, a bad checksum).
+pub fn decode_hdr(blk:Bytes)->Opt[Hdr]{
+if blk.len()!=block_dev.BLOCK_SIZE{
+return none
+}
+if blk.slice(0,8)!=HDR_MAGIC.to_bytes(){
+return none
+}
+if hash.sha256_bytes(blk.slice(0,480))!=blk.slice(480,512){
+return none
+}
+some(Hdr{major:blk.u16_le(8).unwrap(),minor:blk.u16_le(10).unwrap(),block_size:blk.u32_le(12).unwrap(),nblocks:blk.i64_le(16).unwrap(),ring:blk.u32_le(24).unwrap(),copies:blk.u32_le(28).unwrap(),reserve_pct:blk.u32_le(32).unwrap(),compat:blk.i64_le(40).unwrap(),ro_compat:blk.i64_le(48).unwrap(),incompat:blk.i64_le(56).unwrap(),uuid:blk.slice(64,80)})
+}
+fn encode_uber(u:Uber,lba:Int)->Bytes{
+var b=bytebuf.new()
+b.put_text(UB_MAGIC)
+b.put_u16_le(u.major)
+b.put_u16_le(0)
+b.put_u32_le(0)
+b.put_i64_le(u.gen)
+b.put_i64_le(u.compat)
+b.put_i64_le(u.ro_compat)
+b.put_i64_le(u.incompat)
+b.put_bytes(u.uuid)
+b.put_i64_le(u.root_a)
+b.put_i64_le(u.root_b)
+b.put_i64_le(u.root_len)
+b.put_i64_le(u.entry_count)
+b.put_i64_le(u.data_next)
+b.put_i64_le(u.meta_low)
+b.put_i64_le(lba)
+b.put_i64_le(0)
+b.put_bytes(u.root_hash)
+b.put_bytes(u.prev_sum)
+while b.len()<480{
+b.push(0)
+}
+let body=b.finish()
+Bytes.join_all([body,hash.sha256_bytes(body)])
+}
+/// An uberblock sector read from `lba`: the magic, the SHA-256 over the sector and `self_lba == lba` (a flying write puts a
+/// sector at another LBA, where this fails) must hold.
+pub fn decode_uber(blk:Bytes,lba:Int,knob:Int)->Opt[Uber]{
+if blk.len()!=block_dev.BLOCK_SIZE{
+return none
+}
+if blk.slice(0,8)!=UB_MAGIC.to_bytes(){
+return none
+}
+if knob!=MUT_UBER_SUM_UNCHECKED{
+if hash.sha256_bytes(blk.slice(0,480))!=blk.slice(480,512){
+return none
+}
+}
+let self_lba=blk.i64_le(112).unwrap()
+if self_lba!=lba and knob!=MUT_SELF_LBA_UNCHECKED{
+return none
+}
+let gen=blk.i64_le(16).unwrap()
+if gen<1 or gen>=MAX_SAFE_GENERATION{
+return none
+}
+some(Uber{major:blk.u16_le(8).unwrap(),gen:gen,compat:blk.i64_le(24).unwrap(),ro_compat:blk.i64_le(32).unwrap(),incompat:blk.i64_le(40).unwrap(),uuid:blk.slice(48,64),root_a:blk.i64_le(64).unwrap(),root_b:blk.i64_le(72).unwrap(),root_len:blk.i64_le(80).unwrap(),entry_count:blk.i64_le(88).unwrap(),data_next:blk.i64_le(96).unwrap(),meta_low:blk.i64_le(104).unwrap(),self_lba:self_lba,root_hash:blk.slice(128,160),prev_sum:blk.slice(160,192)})
+}
+fn has_ub_magic(blk:Bytes)->Bool{
+blk.len()==block_dev.BLOCK_SIZE and blk.slice(0,8)==UB_MAGIC.to_bytes()
+}
+fn encode_index(entries:List[cas_fs.FileEntry])->Bytes{
+var payload=bytebuf.new()
+for e in entries{
+let nb=e.name.to_bytes()
+payload.put_u16_le(nb.len())
+payload.put_bytes(nb)
+payload.put_bytes(e.digest)
+payload.put_u32_le(e.start_block)
+payload.put_u32_le(e.byte_len)
+}
+let pbytes=payload.finish()
+var out=bytebuf.new()
+out.put_text(IDX_MAGIC)
+out.put_u32_le(entries.len())
+out.put_u32_le(pbytes.len())
+out.put_u32_le(0)
+out.put_bytes(pbytes)
+while(out.len()%block_dev.BLOCK_SIZE)!=0{
+out.push(0)
+}
+out.finish()
+}
+/// Entries of a root index whose hash was checked: every blob must lie in [`dstart`, `dnext`).
+fn decode_index(raw:Bytes,dstart:Int,dnext:Int,want:Int)->Res[List[cas_fs.FileEntry],Str]{
+if raw.len()<20{
+return err("corrupt: root index truncated")
+}
+if raw.slice(0,8)!=IDX_MAGIC.to_bytes(){
+return err("corrupt: invalid root index magic")
+}
+let count=raw.u32_le(8).unwrap()
+let plen=raw.u32_le(12).unwrap()
+if 20+plen>raw.len(){
+return err("corrupt: root index payload exceeds its blocks")
+}
+if count!=want{
+return err("corrupt: root index entry count differs from the uberblock")
+}
+let pbytes=raw.slice(20,20+plen)
+var entries:List[cas_fs.FileEntry]=[]
+var pos=0
+var i=0
+while i<count{
+if pos+2>plen{
+return err("corrupt: index entry header")
+}
+let nlen=pbytes.u16_le(pos).unwrap()
+pos+=2
+if nlen<1 or nlen>128{
+return err("corrupt: index entry name length out of 1..=128")
+}
+if pos+nlen+40>plen{
+return err("corrupt: index entry body")
+}
+let name_bs=pbytes.slice(pos,pos+nlen)
+var ci=0
+while ci<nlen{
+let ch=name_bs.byte_at(ci)
+if ch<32 or ch==127{
+return err("corrupt: control character in an index name")
+}
+ci+=1
+}
+let name=match name_bs.text(){
+some(s)=>s
+none=>return err("corrupt: non-UTF8 name in the index")
+}
+pos+=nlen
+let digest=pbytes.slice(pos,pos+32)
+pos+=32
+let start_blk=pbytes.u32_le(pos).unwrap()
+let byte_len=pbytes.u32_le(pos+4).unwrap()
+pos+=8
+let nblks=blocks_needed(byte_len)
+if nblks>0 and(start_blk<dstart or start_blk+nblks>dnext){
+return err("corrupt: index entry blocks outside the data region")
+}
+entries.push(cas_fs.FileEntry{name:name,digest:digest,start_block:start_blk,byte_len:byte_len})
+i+=1
+}
+ok(entries)
+}
+fn flush_k[D:block_dev.BlockDevice](mut dev:D,knob:Int)->Res[(),Str]{
+if knob==MUT_FLUSH_ERR_IGNORED{
+let _=dev.flush()
+return ok(())
+}
+dev.flush()
+}
+fn default_uuid(nblocks:Int,ring:Int)->Bytes{
+hash.sha256_bytes("siqod-cas-fs2 {nblocks} {ring}".to_bytes()).slice(0,16)
+}
+fn sig_block()->Bytes{
+pad_to(SIGNPOST.to_bytes(),block_dev.BLOCK_SIZE)
+}
+fn dummy_uber()->Uber{
+Uber{major:FORMAT_MAJOR,gen:0,compat:0,ro_compat:0,incompat:0,uuid:zeros(16),root_a:0,root_b:0,root_len:0,entry_count:0,data_next:0,meta_low:0,self_lba:0,root_hash:zeros(32),prev_sum:zeros(32)}
+}
+/// The link of the hash chain: what the next uberblock stores as `prev_sum` (the same for every copy).
+fn link_of(u:Uber)->Bytes{
+var b=bytebuf.new()
+b.put_i64_le(u.gen)
+b.put_bytes(u.root_hash)
+hash.sha256_bytes(b.finish())
+}
+fn empty_fs(h:Hdr)->Fs2{
+Fs2{dead:false,ro:false,uuid:h.uuid,ring:h.ring,nblocks:h.nblocks,reserve_pct:h.reserve_pct,generation:0,max_seen:0,live_slot:h.ring-1,compat:h.compat,ro_compat:h.ro_compat,incompat:h.incompat,root_a:0,root_b:0,root_len:0,data_next:data_start(h.ring),meta_low:meta_top(h.ring,h.nblocks),live:dummy_uber(),entries:[],fb_depth:0,fb_reason:FB_NONE,copies:0,root_copy:0,hdr_copies:0,damaged:0,copy_mask:0,legacy_pending:false}
+}
+/// Write one generation: the root index (both copies), the uberblock to the next slot in two label phases, three barriers.
+/// `blob_end` is the end of the data written for this commit (the root index copy A goes there).
+fn commit2[D:block_dev.BlockDevice](mut dev:D,mut fs:Fs2,new_entries:List[cas_fs.FileEntry],blob_end:Int,knob:Int)->Res[(),Str]{
+if fs.ro{
+return err("compat: read-only mount (the device has a ro_compat feature this driver does not know)")
+}
+let idx=encode_index(new_entries)
+let ib=idx.len()/block_dev.BLOCK_SIZE
+let new_meta=fs.meta_low-ib
+if blob_end+ib>new_meta{
+return err("full: out of space for the root index")
+}
+var g=fs.max_seen+1
+if knob==MUT_GEN_FROM_MOUNT{
+g=fs.generation+1
+}
+if g>=MAX_SAFE_GENERATION{
+return err("full: generation reached the safe maximum")
+}
+var slot=(fs.live_slot+1)%fs.ring
+if knob==MUT_LIVE_SLOT{
+slot=fs.live_slot
+}
+let u=Uber{major:FORMAT_MAJOR,gen:g,compat:fs.compat,ro_compat:fs.ro_compat,incompat:fs.incompat,uuid:fs.uuid,root_a:blob_end,root_b:new_meta,root_len:ib,entry_count:new_entries.len(),data_next:blob_end+ib,meta_low:new_meta,self_lba:0,root_hash:hash.sha256_bytes(idx),prev_sum:link_of(fs.live)}
+dev.write_blocks(blob_end,idx)?
+if knob!=MUT_NO_DITTO_WRITE{
+dev.write_blocks(new_meta,idx)?
+}
+if knob!=MUT_NO_FLUSH_BEFORE_ROOT{
+flush_k(mut dev,knob)?
+}
+var first=[0,2]
+var second=[1,3]
+if knob==MUT_LABEL_ORDER{
+first=[1,3]
+second=[0,2]
+}
+for c in first{
+let lba=slot_lba(fs.ring,fs.nblocks,c,slot)
+dev.write_blocks(lba,encode_uber(u,lba))?
+}
+if knob!=MUT_NO_FLUSH_BETWEEN{
+flush_k(mut dev,knob)?
+}
+if knob!=MUT_ACK_EARLY{
+for c in second{
+let lba=slot_lba(fs.ring,fs.nblocks,c,slot)
+dev.write_blocks(lba,encode_uber(u,lba))?
+}
+flush_k(mut dev,knob)?
+}
+fs.generation=g
+fs.max_seen=g
+fs.live_slot=slot
+fs.root_a=blob_end
+fs.root_b=new_meta
+fs.root_len=ib
+fs.data_next=blob_end+ib
+fs.meta_low=new_meta
+fs.live=u
+fs.entries=new_entries
+fs.copies=4
+fs.copy_mask=15
+if knob==MUT_ACK_EARLY{
+fs.copies=2
+fs.copy_mask=if first[0]==0{5}else{10}
+}
+fs.root_copy=0
+fs.fb_depth=0
+fs.fb_reason=FB_NONE
+ok(())
+}
+/// Format a device: v2 header in 4 labels, generation 1 (empty). Zeroes the v1 superblocks and every ring slot first (an old
+/// life's uberblocks must not survive a re-format), so a device cut half way is `nofs:`, never a stale store.
+pub fn format[D:block_dev.BlockDevice](mut dev:D)->Res[Fs2,Str]{
+format_with(mut dev,DEFAULT_RING,DEFAULT_RESERVE_PCT)
+}
+pub fn format_with[D:block_dev.BlockDevice](mut dev:D,ring:Int,reserve_pct:Int)->Res[Fs2,Str]{
+if not ring_ok(ring){
+return err("arg: ring size must be 4, 8, 16, 32 or 64")
+}
+if reserve_pct<0 or reserve_pct>50{
+return err("arg: reserve percent must be 0..=50")
+}
+let info=dev.info()
+if info.block_size!=block_dev.BLOCK_SIZE{
+return err("compat: block size {info.block_size} is not supported (512)")
+}
+let nb=info.block_count
+if nb<min_blocks(ring){
+return err("arg: device too small for cas_fs2 with this ring ({min_blocks(ring)} blocks needed)")
+}
+let h=Hdr{major:FORMAT_MAJOR,minor:0,block_size:block_dev.BLOCK_SIZE,nblocks:nb,ring:ring,copies:2,reserve_pct:reserve_pct,compat:0,ro_compat:0,incompat:FEAT_INCOMPAT_SHA256+FEAT_INCOMPAT_DITTO,uuid:default_uuid(nb,ring)}
+write_labels(mut dev,h)?
+var fs=empty_fs(h)
+fs.hdr_copies=4
+let de=fs.data_next
+commit2(mut dev,mut fs,[],de,MUT_NONE)?
+dev.write_blocks(0,Bytes.join_all([sig_block(),zeros(block_dev.BLOCK_SIZE)]))?
+dev.flush()?
+ok(fs)
+}
+/// Zero the legacy blocks and the four label areas, then write the header copies (L0 and L2, FLUSH, L1 and L3, FLUSH).
+fn write_labels[D:block_dev.BlockDevice](mut dev:D,h:Hdr)->Res[(),Str]{
+let ls=1+h.ring
+dev.write_blocks(0,zeros(LEGACY_BLOCKS*block_dev.BLOCK_SIZE))?
+let z=zeros(ls*block_dev.BLOCK_SIZE)
+var c=0
+while c<4{
+dev.write_blocks(label_start(h.ring,h.nblocks,c),z)?
+c+=1
+}
+dev.flush()?
+let hb=encode_hdr(h)
+dev.write_blocks(label_start(h.ring,h.nblocks,0),hb)?
+dev.write_blocks(label_start(h.ring,h.nblocks,2),hb)?
+dev.flush()?
+dev.write_blocks(label_start(h.ring,h.nblocks,1),hb)?
+dev.write_blocks(label_start(h.ring,h.nblocks,3),hb)?
+dev.flush()
+}
+/// The header of a device: `(header, number of valid copies)`. L0 first; if it is bad, the ring size is not known, so the other
+/// copies are probed for each allowed ring size. A read error with no valid copy is `io:`.
+fn read_header[D:block_dev.BlockDevice](dev:D,knob:Int)->Res[(Hdr,Int),Str]{
+var io_seen=false
+var found:Opt[Hdr]=none
+match dev.read_block(LEGACY_BLOCKS){
+ok(blk)=>{
+found=decode_hdr(blk)
+}
+err(e)=>{
+if block_dev.err_kind(e)!=block_dev.K_IO{
+return err(e)
+}
+io_seen=true
+}
+}
+if found.is_none(){
+for n in[16,8,4,32,64]{
+let nb=dev.block_count()
+if found.is_some()or nb<min_blocks(n){
+continue
+}
+var c=1
+while c<4 and found.is_none(){
+match dev.read_block(label_start(n,nb,c)){
+ok(blk)=>{
+match decode_hdr(blk){
+some(h)=>{
+if h.ring==n{
+found=some(h)
+}
+}
+none=>{}
+}
+}
+err(e)=>{
+if block_dev.err_kind(e)!=block_dev.K_IO{
+return err(e)
+}
+io_seen=true
+}
+}
+c+=1
+}
+}
+}
+match found{
+none=>{
+if io_seen{
+return err("io: no header copy could be read")
+}
+err("nofs: no cas_fs2 header found")
+}
+some(h)=>{
+if not ring_ok(h.ring)or h.nblocks<min_blocks(h.ring){
+return err("corrupt: header geometry")
+}
+var n=0
+var c=0
+let top=if knob==MUT_HDR_ONE_COPY{1}else{4}
+while c<top{
+let lba=label_start(h.ring,h.nblocks,c)
+if lba>=0 and lba<dev.block_count(){
+match dev.read_block(lba){
+ok(blk)=>{
+match decode_hdr(blk){
+some(x)=>{
+if x==h{
+n+=1
+}
+}
+none=>{}
+}
+}
+err(_)=>{}
+}
+}
+c+=1
+}
+ok((h,n))
+}
+}
+}
+/// Every valid uberblock of the ring (matching uuid), with the number of copies and a slot. Errors: `io:` when a slot has no
+/// readable copy at all. `damaged` counts sectors that carry the magic but fail a check.
+pub struct ScanOut{
+pub cands:List[Cand]
+pub damaged:Int
+pub unread:Int
+}
+fn add_cand(mut cands:List[Cand],u:Uber,slot:Int,copy:Int){
+var i=0
+while i<cands.len(){
+if cands[i].u.gen==u.gen and cands[i].u.root_hash==u.root_hash{
+var cd=cands[i]
+cd.n+=1
+cd.mask=cd.mask|(1<<copy)
+cands[i]=cd
+return
+}
+i+=1
+}
+cands.push(Cand{u:u,n:1,slot:slot,mask:1<<copy})
+}
+fn scan[D:block_dev.BlockDevice](dev:D,h:Hdr,knob:Int,tolerant:Bool)->Res[ScanOut,Str]{
+var cands:List[Cand]=[]
+var damaged=0
+var unread=0
+var s=0
+while s<h.ring{
+var readable=0
+var c=0
+while c<4{
+let lba=slot_lba(h.ring,h.nblocks,c,s)
+match dev.read_block(lba){
+ok(blk)=>{
+readable+=1
+match decode_uber(blk,lba,knob){
+some(u)=>{
+if u.uuid==h.uuid{
+add_cand(mut cands,u,s,c)
+}else{
+damaged+=1
+}
+}
+none=>{
+if has_ub_magic(blk){
+damaged+=1
+}
+}
+}
+}
+err(e)=>{
+// a copy that cannot be read may be the newest one: only a salvage mount goes on without it
+if block_dev.err_kind(e)!=block_dev.K_IO or not tolerant{
+return err(e)
+}
+unread+=1
+}
+}
+c+=1
+}
+if readable==0{
+return err("io: no copy of ring slot {s} could be read")
+}
+s+=1
+}
+ok(ScanOut{cands:cands,damaged:damaged,unread:unread})
+}
+fn read_root[D:block_dev.BlockDevice](dev:D,u:Uber,at:Int,dstart:Int,knob:Int)->Res[List[cas_fs.FileEntry],Str]{
+let raw=dev.read_blocks(at,u.root_len)?
+if knob!=MUT_ROOT_HASH_UNCHECKED{
+if hash.sha256_bytes(raw)!=u.root_hash{
+return err("corrupt: root index hash mismatch")
+}
+}
+decode_index(raw,dstart,u.data_next,u.entry_count)
+}
+/// The entries of an uberblock's root, and which copy gave them (0: A, 1: B). `corrupt:` when both copies fail a check;
+/// `io:` when a copy could not be read and the other gave nothing.
+pub fn load_root[D:block_dev.BlockDevice](dev:D,h:Hdr,u:Uber,knob:Int)->Res[(List[cas_fs.FileEntry],Int),Str]{
+let ds=data_start(h.ring)
+let mt=meta_top(h.ring,h.nblocks)
+if u.root_len<1 or u.root_a<ds or u.root_a+u.root_len>u.data_next or u.data_next>u.meta_low or u.meta_low>mt or u.root_b<u.meta_low or u.root_b+u.root_len>mt{
+return err("corrupt: uberblock pointers outside the regions")
+}
+var io_msg=""
+match read_root(dev,u,u.root_a,ds,knob){
+ok(es)=>return ok((es,0))
+err(e)=>{
+if block_dev.err_kind(e)==block_dev.K_IO{
+io_msg=e
+}
+}
+}
+if knob==MUT_DITTO_UNUSED{
+return err("corrupt: root index copy A failed")
+}
+match read_root(dev,u,u.root_b,ds,knob){
+ok(es)=>return ok((es,1))
+err(e)=>{
+if block_dev.err_kind(e)==block_dev.K_IO{
+io_msg=e
+}
+}
+}
+if io_msg!=""{
+return err(io_msg)
+}
+err("corrupt: both copies of the root index failed")
+}
+/// Mount an existing v2 store: the newest generation that verifies. `compat:` for a newer major version, an unknown incompat
+/// feature, a block size other than 512 or a device smaller than the formatted size; a v1 image is `compat:` too (mount it
+/// with `cas_fs.mount`, or `upgrade` it); `nofs:` when there is no header.
+pub fn mount[D:block_dev.BlockDevice](dev:D)->Res[Fs2,Str]{
+mount_k(dev,MUT_NONE)
+}
+/// Mount for a writer, after a restart or a failed commit: `mount`, then a FLUSH (the state it shows is on the media), then
+/// the end of an interrupted `upgrade` (the v1 superblocks are wiped, the signpost written).
+pub fn mount_rw[D:block_dev.BlockDevice](mut dev:D)->Res[Fs2,Str]{
+mount_rw_k(mut dev,MUT_NONE)
+}
+pub fn mount_rw_k[D:block_dev.BlockDevice](mut dev:D,knob:Int)->Res[Fs2,Str]{
+var fs=mount_k(dev,knob)?
+if knob==MUT_MOUNT_NO_FLUSH{
+return ok(fs)
+}
+dev.flush()?
+if not fs.ro{
+if knob!=MUT_NO_HEAL{
+heal(mut dev,mut fs)?
+}
+if fs.legacy_pending{
+dev.write_blocks(0,Bytes.join_all([sig_block(),zeros(block_dev.BLOCK_SIZE)]))?
+dev.flush()?
+fs.legacy_pending=false
+}
+}
+ok(fs)
+}
+/// A writer's mount makes the live generation whole again: the uberblock copies that did not verify are written (labels 0 and 2,
+/// FLUSH, labels 1 and 3, FLUSH) and a root index copy A that did not verify is rewritten from the entries. Only copies that
+/// are invalid are written, so at least one valid copy of each stays untouched; a generation the mount took over from a cut
+/// commit (two copies) is complete before anyone counts it as acknowledged.
+fn heal[D:block_dev.BlockDevice](mut dev:D,mut fs:Fs2)->Res[(),Str]{
+if fs.copies>=4 and fs.root_copy==0{
+return ok(())
+}
+if fs.root_copy==1{
+let idx=encode_index(fs.entries)
+if hash.sha256_bytes(idx)==fs.live.root_hash{
+dev.write_blocks(fs.root_a,idx)?
+}
+}
+for pair in[[0,2],[1,3]]{
+var wrote=false
+for c in pair{
+if(fs.copy_mask>>c)&1==0{
+let lba=slot_lba(fs.ring,fs.nblocks,c,fs.live_slot)
+dev.write_blocks(lba,encode_uber(fs.live,lba))?
+wrote=true
+}
+}
+if wrote or pair[0]==0{
+dev.flush()?
+}
+}
+fs.copies=4
+fs.copy_mask=15
+fs.root_copy=0
+ok(())
+}
+fn legacy_pending_of[D:block_dev.BlockDevice](dev:D)->Bool{
+match dev.read_blocks(0,2){
+ok(b)=>b.slice(0,8)==V1_MAGIC.to_bytes()or b.slice(512,520)==V1_MAGIC.to_bytes()
+err(_)=>false
+}
+}
+pub fn mount_k[D:block_dev.BlockDevice](dev:D,knob:Int)->Res[Fs2,Str]{
+mount_impl(dev,knob,false)
+}
+/// A READ-ONLY mount that goes on when some uberblock copies cannot be read (a bad sector): it takes the newest generation
+/// among the readable copies, which may be older than the newest commit. For getting data off a failing disk; every write
+/// on it fails with `compat:`. The normal mount fails with `io:` instead: it cannot know that an unreadable copy is not the newest.
+pub fn mount_salvage[D:block_dev.BlockDevice](dev:D)->Res[Fs2,Str]{
+mount_impl(dev,MUT_NONE,true)
+}
+fn mount_impl[D:block_dev.BlockDevice](dev:D,knob:Int,tolerant:Bool)->Res[Fs2,Str]{
+let info=dev.info()
+if info.block_size!=block_dev.BLOCK_SIZE{
+return err("compat: block size {info.block_size} is not supported (512)")
+}
+let hh=match read_header(dev,knob){
+ok(x)=>x
+err(e)=>{
+if block_dev.err_kind(e)==block_dev.K_NOFS and cas_fs.mount(dev).is_ok(){
+return err("compat: this is a cas_fs v1 image (mount it with cas_fs.mount, or upgrade it)")
+}
+return err(e)
+}
+}
+let h=hh.0
+if h.major>FORMAT_MAJOR{
+return err("compat: format version {h.major} is newer than this driver ({FORMAT_MAJOR})")
+}
+if h.block_size!=block_dev.BLOCK_SIZE{
+return err("compat: header block size {h.block_size} is not 512")
+}
+if knob!=MUT_SIZE_UNCHECKED and dev.block_count()<h.nblocks{
+return err("compat: the device ({dev.block_count()} blocks) is smaller than the formatted size ({h.nblocks})")
+}
+var ro=tolerant
+if knob!=MUT_FLAG_IGNORED{
+if(h.incompat&KNOWN_INCOMPAT)!=h.incompat{
+return err("compat: unknown incompat feature flags {h.incompat}")
+}
+if(h.ro_compat&KNOWN_RO_COMPAT)!=h.ro_compat{
+ro=true
+}
+}
+let sc=scan(dev,h,knob,tolerant or knob==MUT_SCAN_TOLERANT)?
+if sc.cands.len()==0{
+let cas=cas_fs.mount(dev).is_ok()
+if cas{
+return err("compat: this is a cas_fs v1 image (mount it with cas_fs.mount, or upgrade it)")
+}
+if sc.damaged>0{
+return err("corrupt: no uberblock of the ring verifies")
+}
+return err("nofs: the labels carry no uberblock")
+}
+var max_seen=0
+for c in sc.cands{
+if c.u.gen>max_seen{
+max_seen=c.u.gen
+}
+}
+var remaining:List[Cand]=sc.cands
+var tried=0
+var reason=FB_NONE
+var skip_next=false
+while remaining.len()>0{
+var bi=0
+var i=1
+while i<remaining.len(){
+let better=if knob==MUT_STALE_ROOT{remaining[i].u.gen<remaining[bi].u.gen}else{remaining[i].u.gen>remaining[bi].u.gen}
+if better{
+bi=i
+}
+i+=1
+}
+let cand=remaining.remove(bi)
+let u=cand.u
+if knob!=MUT_FLAG_IGNORED{
+if u.major>FORMAT_MAJOR or(u.incompat&KNOWN_INCOMPAT)!=u.incompat{
+return err("compat: the newest uberblock needs a feature this driver does not know")
+}
+if(u.ro_compat&KNOWN_RO_COMPAT)!=u.ro_compat{
+ro=true
+}
+}
+if skip_next{
+skip_next=false
+tried+=1
+continue
+}
+match load_root(dev,h,u,knob){
+ok(r)=>{
+var fs=empty_fs(h)
+fs.ro=ro
+fs.generation=u.gen
+fs.max_seen=max_seen
+fs.live_slot=cand.slot
+fs.compat=u.compat
+fs.ro_compat=u.ro_compat
+fs.incompat=u.incompat
+fs.root_a=u.root_a
+fs.root_b=u.root_b
+fs.root_len=u.root_len
+fs.data_next=u.data_next
+fs.meta_low=u.meta_low
+fs.live=u
+fs.entries=r.0
+fs.fb_depth=tried
+fs.fb_reason=reason
+fs.copies=cand.n
+fs.copy_mask=cand.mask
+fs.root_copy=r.1
+fs.hdr_copies=hh.1
+fs.damaged=sc.damaged
+fs.legacy_pending=legacy_pending_of(dev)
+return ok(fs)
+}
+err(e)=>{
+if block_dev.err_kind(e)!=block_dev.K_CORRUPT and knob!=MUT_FALLBACK_ON_IO{
+return err(e)
+}
+tried+=1
+reason=FB_ROOT
+if knob==MUT_FALLBACK_SKIPS{
+skip_next=true
+}
+}
+}
+}
+err("corrupt: no uberblock of the ring has a root index that verifies")
+}
+fn dead_err()->Str{
+"dead: a commit failed on this handle; mount the device again"
+}
+/// The blocks kept free of blobs so that a full device can still commit (deletes, an index grown by a rename): a percentage of the
+/// data area, at least 4.
+pub fn reserve_blocks(fs:Fs2)->Int{
+let area=meta_top(fs.ring,fs.nblocks)-data_start(fs.ring)
+var r=(area*fs.reserve_pct+99)/100
+if r<4{
+r=4
+}
+r
+}
+/// Free blocks between the two allocation fronts.
+pub fn free_blocks(fs:Fs2)->Int{
+fs.meta_low-fs.data_next
+}
+fn poison_after(mut fs:Fs2,e:Str,knob:Int){
+let k=block_dev.err_kind(e)
+if k!=block_dev.K_FULL and k!=block_dev.K_ARG and k!=block_dev.K_COMPAT and knob!=MUT_NO_POISON{
+fs.dead=true
+}
+}
+/// Store or update `name` with `data` (identical blobs are shared), committing atomically; returns the SHA-256 digest.
+/// An error after the first device write marks the handle `dead:` until the device is mounted again.
+pub fn put_file[D:block_dev.BlockDevice](mut dev:D,mut fs:Fs2,name:Str,data:Bytes)->Res[Bytes,Str]{
+put_file_k(mut dev,mut fs,name,data,MUT_NONE)
+}
+pub fn put_file_k[D:block_dev.BlockDevice](mut dev:D,mut fs:Fs2,name:Str,data:Bytes,knob:Int)->Res[Bytes,Str]{
+if fs.dead{
+return err(dead_err())
+}
+if fs.ro{
+return err("compat: read-only mount")
+}
+if name.byte_len()==0 or name.byte_len()>128{
+return err("arg: filename length must be 1..=128 bytes")
+}
+let digest=hash.sha256_bytes(data)
+var blob_start=0
+var found_dedup=false
+for e in fs.entries{
+if e.digest==digest and e.byte_len==data.len(){
+blob_start=e.start_block
+found_dedup=true
+break
+}
+}
+var next_free=fs.data_next
+if not found_dedup{
+let nblks=blocks_needed(data.len())
+var reserve=reserve_blocks(fs)
+if knob==MUT_RESERVE_ZERO{
+reserve=0
+}
+if nblks>0{
+if next_free+nblks+reserve>fs.meta_low{
+return err("full: out of space for the content blob (the reserve is kept for commits)")
+}
+blob_start=next_free
+next_free+=nblks
+}
+}
+var updated:List[cas_fs.FileEntry]=[]
+for e in fs.entries{
+if e.name!=name{
+updated.push(e)
+}
+}
+updated.push(cas_fs.FileEntry{name:name,digest:digest,start_block:blob_start,byte_len:data.len()})
+match put_io(mut dev,mut fs,updated,data,blob_start,found_dedup,next_free,knob){
+ok(_)=>ok(digest)
+err(e)=>{
+poison_after(mut fs,e,knob)
+err(e)
+}
+}
+}
+fn put_io[D:block_dev.BlockDevice](mut dev:D,mut fs:Fs2,updated:List[cas_fs.FileEntry],data:Bytes,blob_start:Int,found_dedup:Bool,next_free:Int,knob:Int)->Res[(),Str]{
+let has_blob=not found_dedup and blocks_needed(data.len())>0
+let padded=pad_to(data,blocks_needed(data.len())*block_dev.BLOCK_SIZE)
+if knob==MUT_FLUSH_ORDER_SWAPPED{
+commit2(mut dev,mut fs,updated,next_free,knob)?
+if has_blob{
+dev.write_blocks(blob_start,padded)?
+flush_k(mut dev,knob)?
+}
+return ok(())
+}
+if has_blob{
+dev.write_blocks(blob_start,padded)?
+}
+commit2(mut dev,mut fs,updated,next_free,knob)
+}
+/// Read `name` and verify its SHA-256 on every read.
+pub fn read_file[D:block_dev.BlockDevice](dev:D,fs:Fs2,name:Str)->Res[Bytes,Str]{
+read_file_k(dev,fs,name,MUT_NONE)
+}
+pub fn read_file_k[D:block_dev.BlockDevice](dev:D,fs:Fs2,name:Str,knob:Int)->Res[Bytes,Str]{
+for e in fs.entries{
+if e.name==name{
+if e.byte_len==0{
+let empty=Bytes.of([])
+if hash.sha256_bytes(empty)!=e.digest and knob!=MUT_DATA_HASH_UNCHECKED{
+return err("corrupt: content hash mismatch on an empty file")
+}
+return ok(empty)
+}
+let nblks=blocks_needed(e.byte_len)
+let raw=dev.read_blocks(e.start_block,nblks)?
+let data=raw.slice(0,e.byte_len)
+if hash.sha256_bytes(data)!=e.digest and knob!=MUT_DATA_HASH_UNCHECKED{
+return err("corrupt: content hash mismatch: storage corruption detected")
+}
+return ok(data)
+}
+}
+err("arg: file not found")
+}
+/// Atomically remove `name`. Needs no free data blocks, only room for the new root index (the reserve).
+pub fn delete_file[D:block_dev.BlockDevice](mut dev:D,mut fs:Fs2,name:Str)->Res[(),Str]{
+delete_file_k(mut dev,mut fs,name,MUT_NONE)
+}
+pub fn delete_file_k[D:block_dev.BlockDevice](mut dev:D,mut fs:Fs2,name:Str,knob:Int)->Res[(),Str]{
+if fs.dead{
+return err(dead_err())
+}
+if fs.ro{
+return err("compat: read-only mount")
+}
+var updated:List[cas_fs.FileEntry]=[]
+var existed=false
+for e in fs.entries{
+if e.name==name{
+existed=true
+}else{
+updated.push(e)
+}
+}
+if not existed{
+return err("arg: file not found")
+}
+let nf=fs.data_next
+match commit2(mut dev,mut fs,updated,nf,knob){
+ok(_)=>ok(())
+err(e)=>{
+poison_after(mut fs,e,knob)
+err(e)
+}
+}
+}
+pub fn list_files(fs:Fs2)->List[Str]{
+var names:List[Str]=[]
+for e in fs.entries{
+names.push(e.name)
+}
+names
+}
+/// True when anything of the mount was not perfect: a skipped generation, a lost copy of the uberblock, header or root.
+pub fn degraded(fs:Fs2)->Bool{
+fs.fb_depth>0 or fs.copies<4 or fs.hdr_copies<4 or fs.root_copy!=0
+}
+/// The version of the store on `dev`: 2 (a v2 header), 1 (a v1 superblock) or 0 (neither).
+pub fn version_of[D:block_dev.BlockDevice](dev:D)->Int{
+match mount(dev){
+ok(_)=>2
+err(e)=>{
+if block_dev.err_kind(e)==block_dev.K_COMPAT and cas_fs.mount(dev).is_ok(){
+1
+}else if block_dev.err_kind(e)==block_dev.K_COMPAT{
+2
+}else{
+0
+}
+}
+}
+}
+/// Turn a v1 image into v2 IN PLACE, crash safe: a power cut at any point leaves a mountable v1 or v2 image with the same files,
+/// and `upgrade` run again finishes. Order: (A) a v1 commit that moves what lies in the area of the future start labels (live blobs
+/// and the root index) to free space; (B) the label areas and headers (inert for v1); (C) the first v2 generation: root index
+/// copies, FLUSH, uberblock to the four copies in two phases: the first valid uberblock is THE commit point (v2 wins from then
+/// on); (D) the v1 superblocks are wiped and the signpost written (`mount_rw` does it if a cut came before). `full:` before any
+/// write when the free space is not enough; an old v1-only driver must not touch the device after (C).
+pub fn upgrade[D:block_dev.BlockDevice](mut dev:D)->Res[Fs2,Str]{
+upgrade_k(mut dev,MUT_NONE)
+}
+pub fn upgrade_k[D:block_dev.BlockDevice](mut dev:D,knob:Int)->Res[Fs2,Str]{
+match mount(dev){
+ok(_)=>return mount_rw_k(mut dev,knob)
+err(e)=>{
+if block_dev.err_kind(e)!=block_dev.K_COMPAT{
+return err(e)
+}
+}
+}
+var v1=cas_fs.mount_rw(mut dev)?
+let nb=dev.block_count()
+let info=dev.info()
+if info.block_size!=block_dev.BLOCK_SIZE{
+return err("compat: block size {info.block_size} is not supported (512)")
+}
+var ring=0
+for n in[16,8,4]{
+if ring==0 and nb>=min_blocks(n){
+let nf0=if v1.next_free_block>data_start(n){v1.next_free_block}else{data_start(n)}
+// the blobs to move, and room for them, the new v1 index and two copies of the v2 index at the end
+var need=0
+var seen:List[Int]=[]
+for e in v1.entries{
+if e.byte_len>0 and e.start_block<data_start(n)and not seen.contains(e.start_block){
+seen.push(e.start_block)
+need+=blocks_needed(e.byte_len)
+}
+}
+let ib=blocks_needed(20+v1.entries.len()*180)+1
+if nf0+need+ib+2*ib+4<=meta_top(n,nb){
+ring=n
+}
+}
+}
+if ring==0{
+return err("full: not enough free space at the end of the device to upgrade to v2")
+}
+let ds=data_start(ring)
+var entries=v1.entries
+var nf=if v1.next_free_block>ds{v1.next_free_block}else{ds}
+// (A) move what lies below the data region
+var moves:List[(Int,Int)]=[]
+var dirty=v1.root_blocks_len>0 and v1.root_block<ds and knob!=MUT_UP_NO_EVAC
+var i=0
+while i<entries.len(){
+var e=entries[i]
+if e.byte_len>0 and e.start_block<ds and knob!=MUT_UP_NO_EVAC{
+var to=-1
+for m in moves{
+if m.0==e.start_block{
+to=m.1
+}
+}
+if to<0{
+let n=blocks_needed(e.byte_len)
+let raw=dev.read_blocks(e.start_block,n)?
+dev.write_blocks(nf,raw)?
+moves.push((e.start_block,nf))
+to=nf
+nf+=n
+}
+e.start_block=to
+entries[i]=e
+dirty=true
+}
+i+=1
+}
+if dirty{
+cas_fs.commit_moved(mut dev,mut v1,entries,nf)?
+nf=v1.next_free_block
+}
+// (B) labels and headers
+let h=Hdr{major:FORMAT_MAJOR,minor:0,block_size:block_dev.BLOCK_SIZE,nblocks:nb,ring:ring,copies:2,reserve_pct:DEFAULT_RESERVE_PCT,compat:0,ro_compat:0,incompat:FEAT_INCOMPAT_SHA256+FEAT_INCOMPAT_DITTO,uuid:default_uuid(nb,ring)}
+upgrade_labels(mut dev,h)?
+// (C) the first v2 generation
+var fs=empty_fs(h)
+fs.hdr_copies=4
+fs.max_seen=v1.generation
+fs.generation=v1.generation
+fs.data_next=nf
+commit2(mut dev,mut fs,entries,nf,knob)?
+// (D) retire the v1 superblocks
+dev.write_blocks(0,Bytes.join_all([sig_block(),zeros(block_dev.BLOCK_SIZE)]))?
+dev.flush()?
+ok(fs)
+}
+/// The label areas and headers of an upgrade: like `write_labels` but it leaves blocks 0 and 1 (the v1 superblocks) alone.
+fn upgrade_labels[D:block_dev.BlockDevice](mut dev:D,h:Hdr)->Res[(),Str]{
+let ls=1+h.ring
+let z=zeros(ls*block_dev.BLOCK_SIZE)
+var c=0
+while c<4{
+dev.write_blocks(label_start(h.ring,h.nblocks,c),z)?
+c+=1
+}
+dev.flush()?
+let hb=encode_hdr(h)
+dev.write_blocks(label_start(h.ring,h.nblocks,0),hb)?
+dev.write_blocks(label_start(h.ring,h.nblocks,2),hb)?
+dev.flush()?
+dev.write_blocks(label_start(h.ring,h.nblocks,1),hb)?
+dev.write_blocks(label_start(h.ring,h.nblocks,3),hb)?
+dev.flush()
+}
+fn fill(n:Int,seed:Int)->Bytes{
+var b=bytebuf.new()
+var i=0
+while i<n{
+b.push((seed*31+i*7+1)&0xFF)
+i+=1
+}
+b.finish()
+}
+test"cas_fs2: format, put, deduplication, read, delete and remount; the geometry and the four copies"{
+var dev=block_dev.new_mem_dev(128).unwrap()
+var fs=format(mut dev).unwrap()
+assert fs.generation==1 and fs.ring==16 and fs.copies==4 and fs.hdr_copies==4
+let a=fill(700,1)
+let h1=put_file(mut dev,mut fs,"a.txt",a).unwrap()
+let used=fs.data_next
+let h2=put_file(mut dev,mut fs,"b.txt",a).unwrap()
+assert h1==h2
+assert fs.data_next==used+1
+assert read_file(dev,fs,"a.txt").unwrap()==a
+let m=mount(dev).unwrap()
+assert m.generation==fs.generation and list_files(m).len()==2 and not degraded(m)
+assert read_file(dev,m,"b.txt").unwrap()==a
+delete_file(mut dev,mut fs,"a.txt").unwrap()
+let m2=mount(dev).unwrap()
+assert list_files(m2)==["b.txt"]
+// the four labels and the slots are where the geometry says
+assert label_start(16,128,0)==2 and label_start(16,128,1)==19 and label_start(16,128,2)==94 and label_start(16,128,3)==111
+assert data_start(16)==36 and meta_top(16,128)==94
+assert decode_hdr(dev.read_block(94).unwrap()).is_some()
+assert decode_uber(dev.read_block(slot_lba(16,128,3,m2.live_slot)).unwrap(),slot_lba(16,128,3,m2.live_slot),MUT_NONE).unwrap().gen==m2.generation
+// v1 refuses the signpost, v2 refuses nothing here
+assert block_dev.err_kind(cas_fs.mount(dev).unwrap_err())==block_dev.K_COMPAT
+assert version_of(dev)==2
+}
+test"cas_fs2: the ring wraps (4 slots, many commits) and a mount takes the newest"{
+var dev=block_dev.new_mem_dev(100).unwrap()
+var fs=format_with(mut dev,4,5).unwrap()
+var i=0
+while i<14{
+put_file(mut dev,mut fs,"f",fill(10+i,i)).unwrap()
+i+=1
+}
+let m=mount(dev).unwrap()
+assert m.generation==15 and m.copies==4
+assert read_file(dev,m,"f").unwrap()==fill(23,13)
+// the slots hold the last four generations
+var gens:List[Int]=[]
+var s=0
+while s<4{
+gens.push(decode_uber(dev.read_block(slot_lba(4,100,0,s)).unwrap(),slot_lba(4,100,0,s),MUT_NONE).unwrap().gen)
+s+=1
+}
+gens.sort()
+assert gens==[12,13,14,15]
+}
+fn flip(mut dev:block_dev.FaultMemBlockDev,lba:Int){
+block_dev.corrupt_bit(mut dev,lba,40).unwrap()
+}
+fn popcount4(m:Int)->Int{
+(m&1)+((m>>1)&1)+((m>>2)&1)+((m>>3)&1)
+}
+fn three_commits()->(block_dev.FaultMemBlockDev,Fs2){
+var dev=block_dev.new_mem_dev(128).unwrap()
+var fs=format(mut dev).unwrap()
+put_file(mut dev,mut fs,"a",fill(300,1)).unwrap()
+put_file(mut dev,mut fs,"b",fill(600,2)).unwrap()
+put_file(mut dev,mut fs,"c",fill(10,3)).unwrap()
+(dev,fs)
+}
+test"cas_fs2 bound: the newest commit survives the loss of 3 of its 4 uberblock copies; with all 4 gone the previous one is mounted (typed)"{
+let base=three_commits()
+var mask=0
+while mask<16{
+var d=block_dev.clone_with_fault(base.0,none,false)
+var c=0
+while c<4{
+if(mask>>c)&1==1{
+flip(mut d,slot_lba(16,128,c,base.1.live_slot))
+}
+c+=1
+}
+let m=mount(d).unwrap()
+if mask==15{
+assert m.generation==base.1.generation-1 and m.damaged==4 and list_files(m)==["a","b"]
+}else{
+assert m.generation==base.1.generation and m.copies==4-popcount4(mask)and list_files(m)==["a","b","c"]
+assert degraded(m)==(mask!=0)
+}
+mask+=1
+}
+}
+test"cas_fs2 bound: the root index has two copies; one may be lost, with both gone the mount falls back one generation and says so"{
+let base=three_commits()
+var d=block_dev.clone_with_fault(base.0,none,false)
+flip(mut d,base.1.root_a)
+let m=mount(d).unwrap()
+assert m.generation==base.1.generation and m.root_copy==1 and degraded(m)and list_files(m)==["a","b","c"]
+var e=block_dev.clone_with_fault(base.0,none,false)
+flip(mut e,base.1.root_b)
+let m2=mount(e).unwrap()
+assert m2.generation==base.1.generation and m2.root_copy==0
+flip(mut e,base.1.root_a)
+let m3=mount(e).unwrap()
+assert m3.generation==base.1.generation-1 and m3.fb_depth==1 and m3.fb_reason==FB_ROOT and list_files(m3)==["a","b"]
+// the two copies are far apart: the ditto copy lies below the label area of the end, copy A above the start labels
+assert base.1.root_a<base.1.data_next and base.1.root_b>=base.1.meta_low and base.1.root_b>base.1.root_a+20
+// writing after a fallback numbers the new generation above every one seen and never reuses the live slot
+var w=mount_rw(mut e).unwrap()
+assert w.max_seen==base.1.generation
+put_file(mut e,mut w,"z",fill(5,9)).unwrap()
+assert w.generation==base.1.generation+1 and w.live_slot!=m3.live_slot
+let m4=mount(e).unwrap()
+assert m4.generation==base.1.generation+1 and list_files(m4)==["a","b","z"]
+}
+test"cas_fs2 bound: the header has four copies; any three may be lost, with all four gone the device is `nofs:`"{
+let base=three_commits()
+var mask=0
+while mask<16{
+var d=block_dev.clone_with_fault(base.0,none,false)
+var c=0
+while c<4{
+if(mask>>c)&1==1{
+flip(mut d,label_start(16,128,c))
+}
+c+=1
+}
+match mount(d){
+ok(m)=>{
+assert mask!=15 and m.hdr_copies==4-popcount4(mask)and list_files(m)==["a","b","c"]
+}
+err(e)=>{
+assert mask==15 and block_dev.err_kind(e)==block_dev.K_NOFS,"mask {mask}: {e}"
+}
+}
+mask+=1
+}
+}
+fn rehead(mut dev:block_dev.FaultMemBlockDev,h:Hdr){
+let hb=encode_hdr(h)
+var c=0
+while c<4{
+dev.write_block(label_start(h.ring,h.nblocks,c),hb).unwrap()
+c+=1
+}
+}
+fn header_of(dev:block_dev.FaultMemBlockDev)->Hdr{
+decode_hdr(dev.read_block(2).unwrap()).unwrap()
+}
+pub struct BigBlock{
+pub inner:block_dev.FaultMemBlockDev
+}
+impl block_dev.BlockDevice for BigBlock{
+fn block_count(self)->Int{
+self.inner.block_count()
+}
+fn read_block(self,idx:Int)->Res[Bytes,Str]{
+self.inner.read_block(idx)
+}
+fn write_block(mut self,idx:Int,data:Bytes)->Res[(),Str]{
+self.inner.write_block(idx,data)
+}
+fn sync(mut self)->Res[(),Str]{
+self.inner.sync()
+}
+fn info(self)->block_dev.DevInfo{
+block_dev.DevInfo{block_size:4096,block_count:self.inner.block_count(),flags:1}
+}
+}
+test"cas_fs2 features: an unknown incompat flag is refused, an unknown ro_compat flag mounts read only, an unknown compat flag is ignored, a newer version and a foreign block size are refused"{
+let base=three_commits()
+let h=header_of(base.0)
+var d=block_dev.clone_with_fault(base.0,none,false)
+rehead(mut d,Hdr{major:h.major,minor:h.minor,block_size:h.block_size,nblocks:h.nblocks,ring:h.ring,copies:h.copies,reserve_pct:h.reserve_pct,compat:64,ro_compat:0,incompat:h.incompat|4,uuid:h.uuid})
+assert block_dev.err_kind(mount(d).unwrap_err())==block_dev.K_COMPAT
+assert block_dev.err_kind(mount_k(d,MUT_NONE).unwrap_err())==block_dev.K_COMPAT
+// the mutant that ignores the flags mounts it
+assert mount_k(d,MUT_FLAG_IGNORED).is_ok()
+var e=block_dev.clone_with_fault(base.0,none,false)
+rehead(mut e,Hdr{major:h.major,minor:h.minor,block_size:h.block_size,nblocks:h.nblocks,ring:h.ring,copies:h.copies,reserve_pct:h.reserve_pct,compat:64,ro_compat:2,incompat:h.incompat,uuid:h.uuid})
+var m=mount(e).unwrap()
+assert m.ro and list_files(m)==["a","b","c"]
+assert block_dev.err_kind(put_file(mut e,mut m,"x",fill(3,3)).unwrap_err())==block_dev.K_COMPAT
+assert block_dev.err_kind(delete_file(mut e,mut m,"a").unwrap_err())==block_dev.K_COMPAT
+assert mount(e).unwrap().generation==base.1.generation
+var f=block_dev.clone_with_fault(base.0,none,false)
+rehead(mut f,Hdr{major:h.major,minor:h.minor,block_size:h.block_size,nblocks:h.nblocks,ring:h.ring,copies:h.copies,reserve_pct:h.reserve_pct,compat:64,ro_compat:0,incompat:h.incompat,uuid:h.uuid})
+assert not mount(f).unwrap().ro
+var g=block_dev.clone_with_fault(base.0,none,false)
+rehead(mut g,Hdr{major:3,minor:0,block_size:h.block_size,nblocks:h.nblocks,ring:h.ring,copies:h.copies,reserve_pct:h.reserve_pct,compat:0,ro_compat:0,incompat:h.incompat,uuid:h.uuid})
+assert block_dev.err_kind(mount(g).unwrap_err())==block_dev.K_COMPAT
+// an uberblock that needs a feature this driver does not know (a later generation written by a newer driver)
+var k=block_dev.clone_with_fault(base.0,none,false)
+var kf=mount_rw(mut k).unwrap()
+kf.incompat=kf.incompat|8
+put_file(mut k,mut kf,"n",fill(4,4)).unwrap()
+assert block_dev.err_kind(mount(k).unwrap_err())==block_dev.K_COMPAT
+// a block size other than 512
+let big=BigBlock{inner:block_dev.clone_with_fault(base.0,none,false)}
+assert block_dev.err_kind(mount(big).unwrap_err())==block_dev.K_COMPAT
+}
+test"cas_fs2 size: a device smaller than the formatted size is refused, a larger one mounts, a tiny one cannot be formatted"{
+let base=three_commits()
+var small=block_dev.new_mem_dev(100).unwrap()
+var i=0
+while i<100{
+small.write_block(i,base.0.read_block(i).unwrap()).unwrap()
+i+=1
+}
+assert block_dev.err_kind(mount(small).unwrap_err())==block_dev.K_COMPAT
+assert block_dev.err_kind(mount_k(small,MUT_SIZE_UNCHECKED).unwrap_err())!=block_dev.K_COMPAT
+var large=block_dev.new_mem_dev(140).unwrap()
+i=0
+while i<128{
+large.write_block(i,base.0.read_block(i).unwrap()).unwrap()
+i+=1
+}
+let m=mount(large).unwrap()
+assert list_files(m)==["a","b","c"]
+var tiny=block_dev.new_mem_dev(60).unwrap()
+assert block_dev.err_kind(format(mut tiny).unwrap_err())==block_dev.K_ARG
+assert format_with(mut tiny,4,5).is_ok()
+assert block_dev.err_kind(format_with(mut tiny,5,5).unwrap_err())==block_dev.K_ARG
+}
+/// Fill a store to the reserve with 3-block files, then try the commits that need no data: true when they work.
+pub fn reserve_probe(knob:Int)->Bool{
+var dev=block_dev.new_mem_dev(128).unwrap()
+var fs=format(mut dev).unwrap()
+var i=0
+var full=false
+while i<40 and not full{
+match put_file_k(mut dev,mut fs,"f{i}",fill(1400,i),knob){
+ok(_)=>{}
+err(_)=>{
+full=true
+if fs.dead{
+return false
+}
+}
+}
+i+=1
+}
+if not full or i<5{
+return false
+}
+// a put of new data is refused, a rename-like put (same content) and a delete still commit
+if put_file_k(mut dev,mut fs,"big",fill(1400,99),knob).is_ok(){
+return false
+}
+if put_file_k(mut dev,mut fs,"copy",fill(1400,0),knob).is_err(){
+return false
+}
+if delete_file_k(mut dev,mut fs,"f1",knob).is_err(){
+return false
+}
+let m=mount(dev).unwrap()
+list_files(m).len()==i-1 and read_file(dev,m,"copy").unwrap()==fill(1400,0)
+}
+test"cas_fs2 reserve: a full device refuses data but still commits a delete and a dedup put; without the reserve it cannot"{
+assert reserve_probe(MUT_NONE)
+assert not reserve_probe(MUT_RESERVE_ZERO)
+}
+/// The checks that need no seeded workload, for the mutants the seeds cannot see (a flag ignored, one header copy read, the size
+/// of the device, the reserve, a generation number reused after a deep fallback, a displaced uberblock accepted, no repair).
+/// True when every check passes; with a mutant one of them must fail.
+pub fn direct_check(knob:Int)->Bool{
+let base=three_commits()
+let h=header_of(base.0)
+// an unknown incompat flag is refused
+var d=block_dev.clone_with_fault(base.0,none,false)
+rehead(mut d,Hdr{major:h.major,minor:h.minor,block_size:h.block_size,nblocks:h.nblocks,ring:h.ring,copies:h.copies,reserve_pct:h.reserve_pct,compat:0,ro_compat:0,incompat:h.incompat|4,uuid:h.uuid})
+if mount_k(d,knob).is_ok(){
+return false
+}
+// the header copies are counted over all four labels
+var e=block_dev.clone_with_fault(base.0,none,false)
+flip(mut e,label_start(16,128,0))
+match mount_k(e,knob){
+ok(m)=>{
+if m.hdr_copies!=3{
+return false
+}
+}
+err(_)=>return false
+}
+// a device smaller than the formatted size is refused
+var small=block_dev.new_mem_dev(100).unwrap()
+var i=0
+while i<100{
+small.write_block(i,base.0.read_block(i).unwrap()).unwrap()
+i+=1
+}
+match mount_k(small,knob){
+ok(_)=>return false
+err(e)=>{
+if block_dev.err_kind(e)!=block_dev.K_COMPAT{
+return false
+}
+}
+}
+if not reserve_probe(knob){
+return false
+}
+// a generation number is never reused: after a fall back of two generations the next commit is above every number on the device
+var g=block_dev.new_mem_dev(128).unwrap()
+var gf=format_with(mut g,8,5).unwrap()
+put_file(mut g,mut gf,"a",fill(100,1)).unwrap()
+put_file(mut g,mut gf,"b",fill(100,2)).unwrap()
+let r2=(gf.root_a,gf.root_b)
+put_file(mut g,mut gf,"c",fill(100,3)).unwrap()
+let r3=(gf.root_a,gf.root_b)
+let top=gf.generation
+flip(mut g,r2.0)
+flip(mut g,r2.1)
+flip(mut g,r3.0)
+flip(mut g,r3.1)
+var gw=mount_rw_k(mut g,knob).unwrap()
+if gw.generation!=top-2 or gw.fb_depth!=2{
+return false
+}
+put_file_k(mut g,mut gw,"z",fill(5,5),knob).unwrap()
+if gw.generation<=top{
+return false
+}
+// a uberblock sector found at another LBA than its own is not taken (a flying write)
+var f=block_dev.clone_with_fault(base.0,none,false)
+let live=base.1.live_slot
+let moved=f.read_block(slot_lba(16,128,0,live)).unwrap()
+var c=0
+while c<4{
+f.write_block(slot_lba(16,128,c,live),zeros(block_dev.BLOCK_SIZE)).unwrap()
+c+=1
+}
+f.write_block(slot_lba(16,128,1,(live+2)%16),moved).unwrap()
+match mount_k(f,knob){
+ok(m)=>{
+if m.generation==base.1.generation{
+return false
+}
+}
+err(_)=>return false
+}
+// a writer's mount makes the generation whole again (three of four copies lost)
+var hl=block_dev.clone_with_fault(base.0,none,false)
+flip(mut hl,slot_lba(16,128,0,live))
+flip(mut hl,slot_lba(16,128,1,live))
+flip(mut hl,slot_lba(16,128,2,live))
+let hm=mount_rw_k(mut hl,knob).unwrap()
+if hm.copies!=4{
+return false
+}
+let hm2=mount_k(hl,knob).unwrap()
+hm2.copies==4 and hm2.generation==base.1.generation
+}
+test"cas_fs2 direct checks hold for the real code; each mutant they are for breaks one"{
+assert direct_check(MUT_NONE)
+for m in[MUT_FLAG_IGNORED,MUT_HDR_ONE_COPY,MUT_SIZE_UNCHECKED,MUT_RESERVE_ZERO,MUT_GEN_FROM_MOUNT,MUT_SELF_LBA_UNCHECKED,MUT_NO_HEAL]{
+assert not direct_check(m),"mutant {m} survived the direct checks"
+}
+}
+/// The newest generation of the ring whose uberblock AND root index verify, found without any of the mount's choices (an unreadable
+/// copy is skipped, every candidate is tried): what a mount must return. -1 when none verifies.
+pub fn newest_verifiable[D:block_dev.BlockDevice](dev:D)->Int{
+let hh=match read_header(dev,MUT_NONE){
+ok(x)=>x
+err(_)=>return-1
+}
+let h=hh.0
+let sc=match scan(dev,h,MUT_NONE,true){
+ok(x)=>x
+err(_)=>return-1
+}
+var best=-1
+for c in sc.cands{
+if c.u.gen>best and load_root(dev,h,c.u,MUT_NONE).is_ok(){
+best=c.u.gen
+}
+}
+best
+}
