@@ -50,7 +50,7 @@ m(69,[83]+cs("ERROR")+[67]+cs(code)+[77]+cs(text)+[0])
 fn opts()->pg.Options{
 var o=pg.options()
 o.user="u"
-o.password="secret"
+o.password=secret.Secret.new("secret")
 o.nonce=Bytes.of([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18])
 o
 }
@@ -143,13 +143,43 @@ assert pid==77
 assert pg.hex(key)=="00000063"
 assert c.tx_status()==73
 }
-test"md5 is refused, a cleartext password only when allowed"{
+test"md5 is answered (legacy), a cleartext password only over TLS or when allowed"{
+// md5 + hex(md5(hex(md5(password + user)) + salt)), checked against Python's hashlib
 var c=started(false)
 c.feed(auth(5,[1,2,3,4]))
-assert ended(c).starts_with("auth md5")
+let reply=c.take()
+assert pg.hex(reply)=="70"+"00000028"+pg.hex("md5dffd2564502f75393b3854e1532b9fa6".to_bytes())+"00"
+assert c.is_dead()==false
+c.feed(Bytes.join_all([auth(0,[]),ready()]))
+assert ended(c)=="ok 0"
+var o2=opts()
+o2.allow_md5=false
+var c2=pg.core(o2,o2.nonce)
+c2.start()
+let _s=c2.take()
+c2.feed(auth(5,[1,2,3,4]))
+assert ended(c2).starts_with("auth the server asks for an md5 password hash and allow_md5 is off")
+var c3=started(false)
+c3.feed(auth(5,[1,2,3]))
+assert ended(c3).starts_with("proto a message with tag 82 that is cut short")
+var c4=started(false)
+c4.feed(auth(5,[1,2,3,4,5]))
+assert ended(c4).starts_with("proto a message with tag 82 that is cut short")
+var o5=opts()
+o5.password=secret.Secret.new("")
+var c5=pg.core(o5,o5.nonce)
+c5.start()
+let _t=c5.take()
+c5.feed(auth(5,[1,2,3,4]))
+assert ended(c5).starts_with("auth the server asks for a password and there is none")
 var d=started(false)
 d.feed(auth(3,[]))
 assert ended(d).starts_with("auth the server asks for the password in clear")
+// over TLS a cleartext password is sent without the option
+var t=started(false)
+t.set_tls(true)
+t.feed(auth(3,[]))
+assert pg.hex(t.take())=="70"+"0000000b"+pg.hex("secret".to_bytes())+"00"
 var e=started(true)
 e.feed(auth(3,[]))
 assert pg.hex(e.take())=="70"+"0000000b"+pg.hex("secret".to_bytes())+"00"
@@ -200,7 +230,7 @@ assert ended(h).starts_with("auth the SCRAM salt or iteration count is out of ra
 }
 test"SCRAM needs a password and a nonce"{
 var o=opts()
-o.password=""
+o.password=secret.Secret.new("")
 var c=pg.core(o,o.nonce)
 c.start()
 let _a=c.take()
@@ -627,18 +657,18 @@ _=>panic("no error")
 }
 }
 test"connection URLs"{
-let o=pg.options_from_url("postgres://me:p%40ss@db.example.com:6543/shop?sslmode=require&application_name=app").unwrap()
-assert o.user=="me"and o.password=="p@ss"and o.host=="db.example.com"and o.port==6543 and o.database=="shop"
+let o=pg.options_from_url(secret.Secret.new("postgres://me:p%40ss@db.example.com:6543/shop?sslmode=require&application_name=app")).unwrap()
+assert o.user=="me"and o.password.reveal()=="p@ss"and o.host=="db.example.com"and o.port==6543 and o.database=="shop"
 assert o.ssl==pg.Ssl.Require
 assert o.params==[("application_name","app")]
-let p=pg.options_from_url("postgresql://localhost").unwrap()
+let p=pg.options_from_url(secret.Secret.new("postgresql://localhost")).unwrap()
 assert p.host=="localhost"and p.port==5432 and p.user=="postgres"and p.database==""
-let q=pg.options_from_url("postgres://u@[::1]:80/d").unwrap()
-assert q.host=="::1"and q.port==80 and q.user=="u"and q.password==""
-assert pg.options_from_url("mysql://x").is_err()
-assert pg.options_from_url("postgres://u:p@h/d?sslmode=maybe").is_err()
-assert pg.options_from_url("postgres://a@b@c/d").is_err()
-assert pg.options_from_url("postgres://h:x/d").is_err()
+let q=pg.options_from_url(secret.Secret.new("postgres://u@[::1]:80/d")).unwrap()
+assert q.host=="::1"and q.port==80 and q.user=="u"and q.password.reveal()==""
+assert pg.options_from_url(secret.Secret.new("mysql://x")).is_err()
+assert pg.options_from_url(secret.Secret.new("postgres://u:p@h/d?sslmode=maybe")).is_err()
+assert pg.options_from_url(secret.Secret.new("postgres://a@b@c/d")).is_err()
+assert pg.options_from_url(secret.Secret.new("postgres://h:x/d")).is_err()
 }
 prop"a core never traps on what a server sends"(xs:List[Int]){
 let data=Bytes.of(xs.map(|x|x&255))
@@ -650,7 +680,7 @@ let _f=c.finish()
 let _t=c.take()
 }
 test"a NUL in a startup field is refused, so that a URL cannot add fields of its own"{
-let o=pg.options_from_url("postgres://u@h/db%00options%00x").unwrap()
+let o=pg.options_from_url(secret.Secret.new("postgres://u@h/db%00options%00x")).unwrap()
 var c=pg.core(o,opts().nonce)
 c.start()
 assert c.take().len()==0
@@ -662,7 +692,7 @@ d.start()
 assert d.take().len()==0
 assert ended(d).starts_with("param")
 var q=opts()
-q.password="a b"
+q.password=secret.Secret.new("a\0b")
 var e=pg.core(q,q.nonce)
 e.start()
 assert e.take().len()==0
@@ -690,4 +720,71 @@ assert sets[0].rows[0][0]==pg.Value.Text(text)
 _=>panic("no answer at step {step}")
 }
 }
+}
+test"MD5 is RFC 1321 and the md5 login is PostgreSQL's"{
+// the suite of RFC 1321 and lengths around the block (55, 56, 63, 64, 65) and two blocks and more, from Python's hashlib
+let rfc=[("","d41d8cd98f00b204e9800998ecf8427e"),("a","0cc175b9c0f1b6a831c399e269772661"),("abc","900150983cd24fb0d6963f7d28e17f72"),("message digest","f96b697d7cb7938d525a2f31aaf161d0"),("abcdefghijklmnopqrstuvwxyz","c3fcd3d76192e4007dfb496cca67e13b"),("12345678901234567890123456789012345678901234567890123456789012345678901234567890","57edf4a22be3c955ac49da2e2107b67a")]
+for(text,want)in rfc{
+assert pg.hex(pg.md5_digest(text.to_bytes()))==want
+}
+let lens=[(0,"d41d8cd98f00b204e9800998ecf8427e"),(1,"8666683506aacd900bbd5a74ac4edf68"),(55,"52c0e574e1198de5fe3f8f11440dcb1b"),(56,"46c9907fc908ee68b1e7b8e71286a518"),(63,"a62f6d59e837867693f042f5b8f5a236"),(64,"7160b8fb5e9e4023d549c3971fbaeead"),(65,"70bd662e7aefbda85a0f7244167b7897"),(119,"e84905d4214f4d1ca56c2cdcc152b143"),(120,"e3eb5a6c8669ea01a8c185b8abc8a5dc"),(1000,"10046f077f2082ac19676b8079f1cb1a")]
+for(n,want)in lens{
+var xs:List[Int]=[]
+for i in 0..n{
+xs.push((i*7+3)%256)
+}
+assert pg.hex(pg.md5_digest(Bytes.of(xs)))==want
+}
+assert pg.md5_login("postgres",secret.Secret.new("secret"),Bytes.of([1,2,3,4]))=="md5bb41a296aab6baccb36ff243a562abff"
+assert pg.md5_login("u",secret.Secret.new("p"),Bytes.of([255,0,128,127]))=="md50a7d5d8587854fb6872c272c5df33f86"
+}
+test"SCRAM-SHA-256 is RFC 7677's: the exchange of its section 3, the proof and the server's signature"{
+let pw=secret.Secret.new("pencil")
+let first="n=user,r=rOprNGfwEbeRWgbNEkqO"
+let server_first="r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+let(fin,sig)=pg.scram_client_final(pw,first,server_first,"rOprNGfwEbeRWgbNEkqO").unwrap()
+assert fin=="c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+assert base64.encode_bytes(sig,false)=="6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+// and the failures: no text of them has the password
+match pg.scram_client_final(pw,first,"r=other,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096","rOprNGfwEbeRWgbNEkqO"){
+err(why)=>{
+assert why.starts_with("the server's SCRAM nonce does not extend ours")
+assert not why.contains("pencil")
+}
+ok(_)=>panic("a foreign nonce was taken")
+}
+}
+test"the password and the URL are secrets: no error, no Show text holds them"{
+let link=secret.Secret.new("postgres://me:hunter2@db.example.com/shop?sslmode=maybe")
+match pg.options_from_url(link){
+err(e)=>{
+assert not "{e}".contains("hunter2")
+assert not e.text().contains("hunter2")
+}
+ok(_)=>panic("a bad sslmode was taken")
+}
+let o=pg.options_from_url(secret.Secret.new("postgres://me:hunter2@db.example.com/shop?password=other&user=you&application_name=app")).unwrap()
+assert o.password.reveal()=="other"and o.user=="you"
+assert o.params==[("application_name","app")]
+assert not "{o.password}".contains("other")
+var c=started(false)
+c.feed(auth(10,cs("SCRAM-SHA-256")+[0]))
+let _p=c.take()
+c.feed(auth(11,"r=AQIDBAUGBwgJCgsMDQ4PEBESx,s=c2FsdA==,i=0".to_bytes().to_list()))
+assert not ended(c).contains("secret")
+}
+test"a URL that was split in the wrong place by an unencoded @, / or ? in the password is refused, and no error quotes the URL"{
+let bad=["postgres://me:pa/ss@h/db","postgres://me:pa?ss@h/db","postgres://me:12?ss@h/db","postgres://me:12/ss@h/db","postgres://me:p@ss@h/db","postgres://me:pw@h:x/db","postgres://me:pw@h/db?sslmode=hunter2pw","postgres://me:pw@h/db?x@y=1"]
+for text in bad{
+match pg.options_from_url(secret.Secret.new(text)){
+err(e)=>{
+let fixed=["Url(\"the host or port of the URL is not valid\")","Url(\"an @ after the address: percent-encode @, / and ? in a password\")","Url(\"a parameter name with an @ or a / in it: percent-encode @, / and ? in a password\")","Url(\"more than one @ in the address\")","Url(\"sslmode is not disable, prefer or require\")"]
+assert fixed.contains("{e}")
+}
+ok(_)=>panic("{text} was taken")
+}
+}
+// encoded, it is the password and nothing else
+let o=pg.options_from_url(secret.Secret.new("postgres://me:pa%2Fss%40x%3Fy@h/db")).unwrap()
+assert o.password.reveal()=="pa/ss@x?y"and o.host=="h"and o.database=="db"and o.params.is_empty()
 }

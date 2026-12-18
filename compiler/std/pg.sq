@@ -1,7 +1,8 @@
 // A client of PostgreSQL's frontend/backend protocol, version 3.0, in pure Siqod over std.net and std.tls (an SSLRequest
 // first, then TLS 1.3 as std.tls speaks it). The protocol is a `Core`: it takes in the bytes the server sent (`feed`),
-// says what to send (`take`), answers the server's authentication itself (SCRAM-SHA-256, RFC 5802 and 7677; a cleartext
-// password only when `Options.allow_cleartext` is set; md5 is refused) and runs one operation at a time (the simple query,
+// says what to send (`take`), answers the server's authentication itself (SCRAM-SHA-256, RFC 5802 and 7677, with no channel
+// binding; md5, a legacy method, unless `Options.allow_md5` is off; a cleartext password only over TLS or when
+// `Options.allow_cleartext` is set) and runs one operation at a time (the simple query,
 // the extended query with Parse, Describe, Bind, Execute and Sync, prepared statements, COPY), so it is tested with recorded
 // byte streams and without a socket. `Conn` runs a `Core` over a socket. Nothing the server sends makes `Core` trap: a
 // message that breaks the protocol ends the connection with `Err.Proto(why)`. The client's random nonce is an argument
@@ -302,7 +303,8 @@ pub struct Options{
 pub host:Str
 pub port:Int
 pub user:Str
-pub password:Str
+/// The password, kept in a `Secret`: no text of this library (an error, a log line, `Show`) holds it.
+pub password:secret.Secret[Str]
 /// The database (`""`: the user's name).
 pub database:Str
 pub ssl:pg.Ssl
@@ -312,19 +314,24 @@ pub tls:tls.Options
 pub timeout:Int
 /// More startup parameters (`application_name`, `search_path`, `TimeZone`, ...); `client_encoding` is always UTF8 and `DateStyle` ISO.
 pub params:List[(Str,Str)]
-/// Whether a server may ask for the password in clear (never over a connection without TLS you did not mean to use).
+/// Whether a server may ask for the password in clear over a connection that is not TLS (over TLS it may always: the password goes as the connection goes). Leave it off.
 pub allow_cleartext:Bool
-/// The largest message taken in, in bytes; a bigger one is a protocol error.
+/// Whether a server may ask for an md5 password hash (a legacy method: the hash is enough to log in, and a server that is not the real one can ask for it in place of SCRAM). On by default, as libpq has it; turn it off where every server speaks SCRAM.
+pub allow_md5:Bool
+/// The largest message taken in, in bytes; a bigger one is a protocol error (64 MiB).
 pub max_message:Int
+/// The most rows (and COPY data messages) one operation keeps; one more is a protocol error (10,000,000).
+pub max_rows:Int
 /// The client nonce of SCRAM (at least 12 bytes) for tests that replay a recording; empty: random bytes.
 pub nonce:Bytes
 }
 /// The defaults: `127.0.0.1:5432`, user `postgres`, no password, no TLS, no time limit.
 pub fn options()->pg.Options{
-pg.Options{host:"127.0.0.1",port:5432,user:"postgres",password:"",database:"",ssl:pg.Ssl.Disable,tls:tls.options(),timeout:0,params:[],allow_cleartext:false,max_message:268435456,nonce:Bytes.of([])}
+pg.Options{host:"127.0.0.1",port:5432,user:"postgres",password:secret.Secret.new(""),database:"",ssl:pg.Ssl.Disable,tls:tls.options(),timeout:0,params:[],allow_cleartext:false,allow_md5:true,max_message:67108864,max_rows:10000000,nonce:Bytes.of([])}
 }
-/// Options from `postgres://user:password@host:port/database?sslmode=disable|prefer|require&application_name=x` (`postgresql://` too; user and password percent-decoded; other query keys become startup parameters).
-pub fn options_from_url(text:Str)->Res[pg.Options,pg.Err]{
+/// Options from `postgres://user:password@host:port/database?sslmode=disable|prefer|require&application_name=x` (`postgresql://` too; user and password percent-decoded; other query keys become startup parameters). The URL is a `Secret` (it holds the password) and no error text quotes it.
+pub fn options_from_url(link:secret.Secret[Str])->Res[pg.Options,pg.Err]{
+let text=link.reveal()
 var rest=text
 if rest.starts_with("postgres://"){
 rest=rest[11..rest.len()]
@@ -349,6 +356,10 @@ rest=rest[0..i]
 }
 none=>{}
 }
+// A password with an @, a / or a ? in it that was not percent-encoded splits the URL in the wrong place: its tail would be taken for a database or a parameter and sent to whoever answers. No error text quotes any part of the URL.
+if path.contains("@"){
+return err(pg.Err.Url("an @ after the address: percent-encode @, / and ? in a password"))
+}
 var o=pg.options()
 let at=rest.split("@")
 if at.len()>2{
@@ -359,7 +370,7 @@ let info=at[0]
 match info.find(":"){
 some(i)=>{
 o.user=url.decode(info[0..i])
-o.password=url.decode(info[i+1..info.len()])
+o.password=secret.Secret.new(url.decode(info[i+1..info.len()]))
 }
 none=>{
 o.user=url.decode(info)
@@ -369,7 +380,7 @@ o.user=url.decode(info)
 let hostpart=at[at.len()-1]
 let u=match url.parse("http://{hostpart}/"){
 ok(u)=>u
-err(why)=>return err(pg.Err.Url(why))
+err(_)=>return err(pg.Err.Url("the host or port of the URL is not valid"))
 }
 o.host=u.host
 o.port=if u.port==80 and not hostpart.ends_with(":80"){5432}else{u.port}
@@ -377,6 +388,9 @@ if path!=""{
 o.database=url.decode(path)
 }
 for(k,v)in url.query(query){
+if k.contains("@")or k.contains("/")or k==""{
+return err(pg.Err.Url("a parameter name with an @ or a / in it: percent-encode @, / and ? in a password"))
+}
 if k=="sslmode"{
 if v=="disable"{
 o.ssl=pg.Ssl.Disable
@@ -385,8 +399,12 @@ o.ssl=pg.Ssl.Prefer
 }else if v=="require"{
 o.ssl=pg.Ssl.Require
 }else{
-return err(pg.Err.Url("sslmode `{v}` is not disable, prefer or require"))
+return err(pg.Err.Url("sslmode is not disable, prefer or require"))
 }
+}else if k=="password"{
+o.password=secret.Secret.new(v)
+}else if k=="user"{
+o.user=v
 }else{
 o.params.push((k,v))
 }
@@ -1099,6 +1117,119 @@ out.push(a.byte_at(i)^b.byte_at(i))
 }
 Bytes.of(out)
 }
+/// The client's last SCRAM-SHA-256 message and the signature the server must answer with (RFC 5802 and 7677, no channel binding: `c=biws`). `first_bare` is the client's first message without the `n,,` header (`n=,r=NONCE`: PostgreSQL ignores the user name here), `server_first` the server's answer (`r=...,s=...,i=...`), `cnonce` the client's nonce as sent. Nothing of the password is in an error text.
+pub fn scram_client_final(password:secret.Secret[Str],first_bare:Str,server_first:Str,cnonce:Str)->Res[(Str,Bytes),Str]{
+var rn=""
+var salt=""
+var iter=0
+for f in server_first.split(","){
+if f.starts_with("r="){
+rn=f[2..f.len()]
+}else if f.starts_with("s="){
+salt=f[2..f.len()]
+}else if f.starts_with("i="){
+iter=f[2..f.len()].parse_int().unwrap_or(0)
+}
+}
+if not rn.starts_with(cnonce)or rn.len()<=cnonce.len(){
+return err("the server's SCRAM nonce does not extend ours")
+}
+let saltb=match base64.decode_bytes(salt){
+ok(b)=>b
+err(_)=>return err("the SCRAM salt is not base 64")
+}
+if saltb.len()==0 or iter<1 or iter>pg.MAX_ITER{
+return err("the SCRAM salt or iteration count is out of range ({iter})")
+}
+let salted=pg.pbkdf2(password.reveal().to_bytes(),saltb,iter)
+let ck=crypto.hmac(crypto.Hash.Sha256,salted,"Client Key".to_bytes())
+let stored=crypto.sha256(ck)
+let cfwp="c=biws,r={rn}"
+let auth="{first_bare},{server_first},{cfwp}".to_bytes()
+let sig=crypto.hmac(crypto.Hash.Sha256,stored,auth)
+let proof=pg.xor_bytes(ck,sig)
+let sk=crypto.hmac(crypto.Hash.Sha256,salted,"Server Key".to_bytes())
+ok(("{cfwp},p={base64.encode_bytes(proof,false)}",crypto.hmac(crypto.Hash.Sha256,sk,auth)))
+}
+// MD5 (RFC 1321), only for the legacy `md5` login; nothing else uses it.
+fn md5(data:Bytes)->Bytes{
+let sh=[7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21]
+let k=[3614090360,3905402710,606105819,3250441966,4118548399,1200080426,2821735955,4249261313,1770035416,2336552879,4294925233,2304563134,1804603682,4254626195,2792965006,1236535329,4129170786,3225465664,643717713,3921069994,3593408605,38016083,3634488961,3889429448,568446438,3275163606,4107603335,1163531501,2850285829,4243563512,1735328473,2368359562,4294588738,2272392833,1839030562,4259657740,2763975236,1272893353,4139469664,3200236656,681279174,3936430074,3572445317,76029189,3654602809,3873151461,530742520,3299628645,4096336452,1126891415,2878612391,4237533241,1700485571,2399980690,4293915773,2240044497,1873313359,4264355552,2734768916,1309151649,4149444226,3174756917,718787259,3951481745]
+let mask=4294967295
+var m=data.to_list()
+let bits=data.len()*8
+m.push(128)
+while m.len()%64!=56{
+m.push(0)
+}
+for i in 0..8{
+m.push((bits>>(8*i))&255)
+}
+var a0=1732584193
+var b0=4023233417
+var c0=2562383102
+var d0=271733878
+var at=0
+while at<m.len(){
+var w:List[Int]=[]
+for j in 0..16{
+let o=at+4*j
+w.push(m[o]|(m[o+1]<<8)|(m[o+2]<<16)|(m[o+3]<<24))
+}
+var a=a0
+var b=b0
+var c=c0
+var d=d0
+for i in 0..64{
+var f=0
+var g=0
+if i<16{
+f=(b&c)|((b^mask)&d)
+g=i
+}else if i<32{
+f=(d&b)|((d^mask)&c)
+g=(5*i+1)%16
+}else if i<48{
+f=b^c^d
+g=(3*i+5)%16
+}else{
+f=c^(b|(d^mask))
+g=(7*i)%16
+}
+f=(f+a+k[i]+w[g])&mask
+a=d
+d=c
+c=b
+let r=sh[i]
+b=(b+(((f<<r)|(f>>(32-r)))&mask))&mask
+}
+a0=(a0+a)&mask
+b0=(b0+b)&mask
+c0=(c0+c)&mask
+d0=(d0+d)&mask
+at+=64
+}
+var out:List[Int]=[]
+for x in [a0,b0,c0,d0]{
+for i in 0..4{
+out.push((x>>(8*i))&255)
+}
+}
+Bytes.of(out)
+}
+// The answer to an md5 password request: `md5` and the hex of md5(hex(md5(password + user)) + salt).
+fn md5_password(user:Str,password:Str,salt:Bytes)->Str{
+let inner=pg.hex(pg.md5(password.to_bytes().plus(user.to_bytes())))
+"md5{pg.hex(pg.md5(inner.to_bytes().plus(salt)))}"
+}
+/// The legacy md5 login's answer, for tests: `md5` and hex(md5(hex(md5(password + user)) + salt)); `salt` is the four bytes the server sent.
+pub fn md5_login(user:Str,password:secret.Secret[Str],salt:Bytes)->Str{
+pg.md5_password(user,password.reveal(),salt)
+}
+/// MD5 of the bytes (RFC 1321), for tests of the md5 login; do not use it for anything else.
+pub fn md5_digest(data:Bytes)->Bytes{
+pg.md5(data)
+}
 // ------------------------------------------------------------------ the protocol core
 // What an ErrorResponse or NoticeResponse says: a list of (field byte, text) up to the 0 byte.
 fn read_error(body:Bytes)->pg.DbError{
@@ -1186,13 +1317,20 @@ priv sets:List[pg.Rows]
 priv fail:Opt[pg.Err]
 priv copy_in:Opt[Bytes]
 priv copy_out:List[Bytes]
+// Whether the transport is TLS (a password in clear is sent only then, or when `allow_cleartext` says so).
+priv tls:Bool
+// COPY FROM STDIN fed by the caller piece by piece (`copy_start`): 0 not so, 1 waiting for the server's go-ahead, 2 the server is ready for data.
+priv feeding:Int
+// COPY TO STDOUT whose data the caller takes as it comes (`take_copy`) and not at the end.
+priv sink:Bool
+priv sunk:List[Bytes]
 priv res:Opt[Res[List[pg.Rows],pg.Err]]
 priv notices:List[pg.DbError]
 priv notes:List[pg.Notification]
 }
 /// A core for the options and the nonce (at least 12 random bytes; SCRAM sends them in base 64). Call `start` next.
 pub fn core(o:pg.Options,nonce:Bytes)->pg.Core{
-pg.Core{o:o,nonce:nonce,buf:Bytes.of([]),pos:0,parts:[],queued:0,need:0,out:[],phase:0,fatal:none,authed:false,sc:0,cnonce:"",first_bare:"",want_sig:Bytes.of([]),params:Map.new(),pid:0,secret:Bytes.of([]),tx:73,stmts:Map.new(),kind:0,stage:0,op_name:"",op_params:[],desc_params:[],desc_cols:[],cols:[],rows:[],sets:[],fail:none,copy_in:none,copy_out:[],res:none,notices:[],notes:[]}
+pg.Core{o:o,nonce:nonce,buf:Bytes.of([]),pos:0,parts:[],queued:0,need:0,out:[],phase:0,fatal:none,authed:false,sc:0,cnonce:"",first_bare:"",want_sig:Bytes.of([]),params:Map.new(),pid:0,secret:Bytes.of([]),tx:73,stmts:Map.new(),kind:0,stage:0,op_name:"",op_params:[],desc_params:[],desc_cols:[],cols:[],rows:[],sets:[],fail:none,copy_in:none,copy_out:[],tls:false,feeding:0,sink:false,sunk:[],res:none,notices:[],notes:[]}
 }
 /// The bytes that ask whether the server speaks TLS (the answer is one byte, `S` or `N`).
 pub fn ssl_request()->Bytes{
@@ -1234,6 +1372,7 @@ self.sets=[]
 self.fail=none
 self.copy_in=none
 self.copy_out=[]
+self.sunk=[]
 self.res=none
 self.phase=3
 }
@@ -1247,12 +1386,16 @@ return err(pg.Err.Param("the connection is busy or not started"))
 }
 ok(())
 }
+/// Says that the transport is TLS (`Conn` does it): a server may then ask for the password in clear.
+pub fn set_tls(mut self,on:Bool){
+self.tls=on
+}
 /// Queues the startup message. The authentication follows by itself; `finish` gives `ok([])` when the server is ready.
 pub fn start(mut self){
 if self.phase!=0{
 return
 }
-var nul=not pg.clean(self.o.user)or not pg.clean(self.o.database)or not pg.clean(self.o.password)
+var nul=not pg.clean(self.o.user)or not pg.clean(self.o.database)or not pg.clean(self.o.password.reveal())
 for(k,v)in self.o.params{
 if not pg.clean(k)or not pg.clean(v){
 nul=true
@@ -1442,6 +1585,15 @@ if self.kind!=2{
 self.die(pg.Err.Proto("COPY data nobody asked for"))
 return
 }
+if self.sink{
+// Taken by the caller as it comes (`take_copy`): what one read brings is all that waits.
+self.sunk.push(body)
+return
+}
+if self.copy_out.len()>=self.o.max_rows{
+self.die(pg.Err.Proto("more than {self.o.max_rows} COPY data messages in one answer"))
+return
+}
 self.copy_out.push(body)
 }else if tag==99{
 if self.kind!=2{
@@ -1473,17 +1625,36 @@ if self.sc!=0{
 self.die(pg.Err.Proto("a password request in the middle of SCRAM"))
 return
 }
-if not self.o.allow_cleartext{
-self.die(pg.Err.Auth("the server asks for the password in clear: set allow_cleartext to send it"))
+if not self.tls and not self.o.allow_cleartext{
+self.die(pg.Err.Auth("the server asks for the password in clear and the connection is not TLS: use ssl Require, or set allow_cleartext to send it anyway"))
 return
 }
-if self.o.password==""{
+let pw=self.o.password.reveal()
+if pw==""{
 self.die(pg.Err.Auth("the server asks for a password and there is none"))
 return
 }
-self.out.push(pg.msg(112,pg.cstr(self.o.password)))
+self.out.push(pg.msg(112,pg.cstr(pw)))
 }else if code==5{
-self.die(pg.Err.Auth("md5 password authentication is not supported (use scram-sha-256)"))
+if self.sc!=0{
+self.die(pg.Err.Proto("a password request in the middle of SCRAM"))
+return
+}
+if not self.o.allow_md5{
+self.die(pg.Err.Auth("the server asks for an md5 password hash and allow_md5 is off (md5 is a legacy method: use scram-sha-256)"))
+return
+}
+let salt=r.rest()
+let pw=self.o.password.reveal()
+if salt.len()!=4{
+self.bad_msg(82)
+return
+}
+if pw==""{
+self.die(pg.Err.Auth("the server asks for a password and there is none"))
+return
+}
+self.out.push(pg.msg(112,pg.cstr(pg.md5_password(self.o.user,pw,salt))))
 }else if code==10{
 self.sasl_start(r)
 }else if code==11{
@@ -1515,10 +1686,10 @@ found=true
 }
 }
 if not found{
-self.die(pg.Err.Auth("the server offers no SASL method we speak (only SCRAM-SHA-256 is)"))
+self.die(pg.Err.Auth("the server offers no SASL method we speak (only SCRAM-SHA-256 is; there is no channel binding, so SCRAM-SHA-256-PLUS alone is refused)"))
 return
 }
-if self.o.password==""{
+if self.o.password.reveal()==""{
 self.die(pg.Err.Auth("the server asks for a password and there is none"))
 return
 }
@@ -1544,45 +1715,16 @@ self.die(pg.Err.Auth("the SCRAM message of the server is not text"))
 return
 }
 }
-var rn=""
-var salt=""
-var iter=0
-for f in text.split(","){
-if f.starts_with("r="){
-rn=f[2..f.len()]
-}else if f.starts_with("s="){
-salt=f[2..f.len()]
-}else if f.starts_with("i="){
-iter=f[2..f.len()].parse_int().unwrap_or(0)
-}
-}
-if not rn.starts_with(self.cnonce)or rn.len()<=self.cnonce.len(){
-self.die(pg.Err.Auth("the server's SCRAM nonce does not extend ours"))
-return
-}
-let saltb=match base64.decode_bytes(salt){
-ok(b)=>b
-err(_)=>{
-self.die(pg.Err.Auth("the SCRAM salt is not base 64"))
-return
-}
-}
-if saltb.len()==0 or iter<1 or iter>pg.MAX_ITER{
-self.die(pg.Err.Auth("the SCRAM salt or iteration count is out of range ({iter})"))
-return
-}
-let salted=pg.pbkdf2(self.o.password.to_bytes(),saltb,iter)
-let ck=crypto.hmac(crypto.Hash.Sha256,salted,"Client Key".to_bytes())
-let stored=crypto.sha256(ck)
-let cfwp="c=biws,r={rn}"
-let auth="{self.first_bare},{text},{cfwp}".to_bytes()
-let sig=crypto.hmac(crypto.Hash.Sha256,stored,auth)
-let proof=pg.xor_bytes(ck,sig)
-let fin="{cfwp},p={base64.encode_bytes(proof,false)}"
+match pg.scram_client_final(self.o.password,self.first_bare,text,self.cnonce){
+ok((fin,sig))=>{
 self.out.push(pg.msg(112,fin.to_bytes()))
-let sk=crypto.hmac(crypto.Hash.Sha256,salted,"Server Key".to_bytes())
-self.want_sig=crypto.hmac(crypto.Hash.Sha256,sk,auth)
+self.want_sig=sig
 self.sc=2
+}
+err(why)=>{
+self.die(pg.Err.Auth(why))
+}
+}
 }
 fn sasl_final(mut self,data:Bytes){
 if self.sc!=2{
@@ -1625,6 +1767,11 @@ self.fail=some(e)
 }
 self.cols=[]
 self.rows=[]
+if self.feeding==2{
+// The server dropped the COPY: it ignores data until CopyDone.
+self.out.push(pg.msg(99,Bytes.of([])))
+}
+self.feeding=0
 if self.kind==3 and self.stage==1{
 // Only a Flush was sent: the Sync that ends the failed exchange.
 self.out.push(pg.msg(83,Bytes.of([])))
@@ -1732,6 +1879,10 @@ return
 if self.fail.is_some(){
 return
 }
+if self.rows.len()>=self.o.max_rows{
+self.die(pg.Err.Proto("more than {self.o.max_rows} rows in one answer"))
+return
+}
 var r=pg.Rd{b:body,pos:0,bad:false}
 let n=r.i16()
 if r.bad or n!=self.cols.len(){
@@ -1794,6 +1945,10 @@ if self.kind!=2{
 self.die(pg.Err.Proto("COPY data nobody asked for"))
 return
 }
+if self.feeding==1{
+self.feeding=2
+return
+}
 match self.copy_in{
 some(data)=>{
 var at=0
@@ -1848,6 +2003,8 @@ self.rows=[]
 self.sets=[]
 self.fail=none
 self.copy_out=[]
+self.feeding=0
+self.sink=false
 }
 /// `some(result)` once the operation has ended (the startup, a query, ...), `none` while it has not; a dead core gives its error. The result of a successful operation is the list of its answers, one per statement (`[]` for the startup).
 pub fn finish(mut self)->Opt[Res[List[pg.Rows],pg.Err]]{
@@ -1973,6 +2130,56 @@ self.query(sql)?
 self.copy_in=some(data)
 ok(())
 }
+/// Starts a `COPY ... FROM STDIN` statement whose data the caller sends piece by piece: when `copy_ready()` is true, `copy_send` pieces, then `copy_end` (or `copy_abort`).
+pub fn copy_start(mut self,sql:Str)->Res[(),pg.Err]{
+self.query(sql)?
+self.feeding=1
+ok(())
+}
+/// Whether the server has said it is ready for the data of a COPY started with `copy_start`.
+pub fn copy_ready(self)->Bool{
+self.feeding==2
+}
+/// Queues a piece of the COPY data (in messages of at most 64 KiB).
+pub fn copy_send(mut self,data:Bytes)->Res[(),pg.Err]{
+if self.feeding!=2{
+return err(pg.Err.Param("the server is not ready for COPY data"))
+}
+var at=0
+while at<data.len(){
+let end=if data.len()-at>65536{at+65536}else{data.len()}
+self.out.push(pg.msg(100,data[at..end]))
+at=end
+}
+ok(())
+}
+/// Ends the data of a COPY: CopyDone.
+pub fn copy_end(mut self){
+if self.feeding==2{
+self.out.push(pg.msg(99,Bytes.of([])))
+self.feeding=0
+}
+}
+/// Fails the COPY with a reason (CopyFail); the statement then fails with `57014`.
+pub fn copy_abort(mut self,why:Str){
+if self.feeding==2{
+let text=if pg.clean(why){why}else{"aborted"}
+self.out.push(pg.msg(102,pg.cstr(text)))
+self.feeding=0
+}
+}
+/// Starts a `COPY ... TO STDOUT` statement whose data is taken with `take_copy` as it arrives (the `Rows` at the end has no `data`).
+pub fn copy_to(mut self,sql:Str)->Res[(),pg.Err]{
+self.query(sql)?
+self.sink=true
+ok(())
+}
+/// The COPY data that arrived since the last call (only for a `copy_to`).
+pub fn take_copy(mut self)->List[Bytes]{
+let c=self.sunk
+self.sunk=[]
+c
+}
 /// Queues the message that ends the session; the core is closed afterwards.
 pub fn terminate(mut self){
 if self.phase!=4{
@@ -2054,6 +2261,7 @@ return err(pg.Err.Proto("the answer to the SSLRequest is neither S nor N"))
 }
 let nonce=if o.nonce.len()>0{o.nonce}else{net.sys_random(18)}
 var c=pg.Conn{c:sock,t:t,core:pg.core(o,nonce),host:o.host,port:o.port,live:true}
+c.core.set_tls(t.is_some())
 c.core.start()
 match c.drive(){
 ok(_)=>ok(c)
@@ -2064,8 +2272,8 @@ err(e)
 }
 }
 /// `connect` with the options of a `postgres://` URL (`options_from_url`).
-pub fn connect_url(text:Str)->Res[pg.Conn,pg.Err]!net{
-pg.connect(pg.options_from_url(text)?)
+pub fn connect_url(link:secret.Secret[Str])->Res[pg.Conn,pg.Err]!net{
+pg.connect(pg.options_from_url(link)?)
 }
 impl pg.Conn{
 fn read_raw(mut self)->Res[Bytes,pg.Err]!net{
@@ -2234,6 +2442,29 @@ pub fn rollback(mut self)->Res[(),pg.Err]!net{
 self.query("ROLLBACK")?
 ok(())
 }
+/// Runs `body` in a transaction: `BEGIN`, then `body(mut c)`, then `COMMIT` when it gives `ok`; when it gives `err` the transaction is rolled back and the error is the result (a failed `COMMIT` is the result too; a `COMMIT` of a transaction the server had already failed is an error, not a quiet rollback). The connection is not left in a transaction unless it was lost.
+pub fn transaction[T,e](mut self,body:|mut pg.Conn|->Res[T,pg.Err]!e)->Res[T,pg.Err]!net!e{
+if self.in_transaction(){
+return err(pg.Err.Param("a transaction is already open"))
+}
+self.begin()?
+let r=body(mut self)
+match r{
+ok(v)=>{
+let sets=self.query("COMMIT")?
+if sets.len()==1 and sets[0].tag=="ROLLBACK"{
+return err(pg.Err.Param("the transaction had failed and was rolled back"))
+}
+ok(v)
+}
+err(why)=>{
+if self.is_open() and self.in_transaction(){
+let _undone=self.rollback()
+}
+err(why)
+}
+}
+}
 /// Whether a transaction is open (also a failed one, which only `rollback` leaves).
 pub fn in_transaction(self)->Bool{
 self.core.tx_status()!=73
@@ -2250,6 +2481,119 @@ return err(pg.Err.Closed)
 self.core.copy_from(sql,data)?
 let r=self.drive()
 self.one(r)
+}
+/// A `COPY ... FROM STDIN` statement whose data comes from `next`, piece by piece (nothing is kept: a file of any size can be loaded). `next` gives `ok(some(bytes))`, then `ok(none)` at the end, or `err(why)` to fail the COPY (the statement then fails with `57014`). When the server drops the COPY (an error in a row) `next` is not called again and the error is the result. The answer says how many rows were taken (`affected`).
+pub fn copy_in_stream[e](mut self,sql:Str,next:||->Res[Opt[Bytes],Str]!e)->Res[pg.Rows,pg.Err]!net!e{
+if not self.live{
+return err(pg.Err.Closed)
+}
+self.core.copy_start(sql)?
+loop{
+while self.core.copy_ready(){
+match next(){
+ok(some(chunk))=>{
+self.core.copy_send(chunk)?
+let out=self.core.take()
+if out.len()>0{
+match self.write_raw(out){
+ok(_)=>{}
+err(e)=>{
+self.core.broke(e)
+self.shut()
+return err(e)
+}
+}
+}
+}
+ok(none)=>self.core.copy_end()
+err(why)=>self.core.copy_abort(why)
+}
+}
+let out=self.core.take()
+if out.len()>0{
+match self.write_raw(out){
+ok(_)=>{}
+err(e)=>{
+self.core.broke(e)
+self.shut()
+return err(e)
+}
+}
+}
+match self.core.finish(){
+some(r)=>{
+if self.core.is_dead(){
+self.shut()
+}
+return self.one(r)
+}
+none=>{}
+}
+match self.read_raw(){
+ok(data)=>{
+if data.len()==0{
+self.core.hangup()
+}else{
+self.core.feed(data)
+}
+}
+err(e)=>{
+self.core.broke(e)
+self.shut()
+return err(e)
+}
+}
+}
+}
+/// A `COPY ... TO STDOUT` statement whose data goes to `sink` piece by piece, as it arrives (nothing is kept). `sink` gives `false` to stop: the server is asked to cancel (`cancel`), the rest is dropped and the result is the server's `57014`. The answer has the tag and `affected`, and no `data`.
+pub fn copy_out_stream[e](mut self,sql:Str,sink:|Bytes|->Bool!e)->Res[pg.Rows,pg.Err]!net!e{
+if not self.live{
+return err(pg.Err.Closed)
+}
+self.core.copy_to(sql)?
+var stopped=false
+loop{
+let out=self.core.take()
+if out.len()>0{
+match self.write_raw(out){
+ok(_)=>{}
+err(e)=>{
+self.core.broke(e)
+self.shut()
+return err(e)
+}
+}
+}
+for chunk in self.core.take_copy(){
+if not stopped and not sink(chunk){
+stopped=true
+let _asked=self.cancel()
+}
+}
+match self.core.finish(){
+some(r)=>{
+if self.core.is_dead(){
+self.shut()
+}
+return self.one(r)
+}
+none=>{}
+}
+match self.read_raw(){
+ok(data)=>{
+if data.len()==0{
+self.core.hangup()
+}else{
+self.core.feed(data)
+}
+}
+err(e)=>{
+self.core.broke(e)
+self.shut()
+return err(e)
+}
+}
+}
 }
 /// What a `COPY ... TO STDOUT` statement sends, in one piece.
 pub fn copy_out(mut self,sql:Str)->Res[Bytes,pg.Err]!net{

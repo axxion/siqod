@@ -1,0 +1,74 @@
+// A PostgreSQL client in pure Siqod: login, a statement with parameters, a prepared statement, a transaction that rolls back, COPY in and out.
+// It needs a server, so the run and the test are opt in: `SIQ_PG_URL=postgres://user:password@host:5432/db?sslmode=require siq run`
+// and the same variable for `siq test`; without it both say they were skipped. The URL is a `Secret`: it is never printed.
+use std.pg
+use std.secret
+fn report(link:secret.Secret[Str])->Res[List[Str],pg.Err]!net{
+var out:List[Str]=[]
+var c=pg.connect_url(link)?
+out.push("server {c.param("server_version").unwrap_or("?")}")
+c.query("create temp table items(id int primary key, name text, price numeric(10,2))")?
+let ins=c.exec("insert into items values ($1, $2, $3)",[pg.Value.Int(1),pg.Value.Text("pen"),pg.Value.Dec(decimal.parse("1.50").unwrap())])?
+out.push("insert {ins.tag}")
+c.prepare("by_id","select name, price from items where id = $1")?
+let one=c.run("by_id",[pg.Value.Int(1)])?
+out.push("row {one.rows[0][0].show_text()} {one.rows[0][1].show_text()}")
+// the body fails on a duplicate key: the transaction is rolled back and the error is the result
+let dup=c.transaction(|mut t|{
+t.exec("insert into items values ($1, $2, null)",[pg.Value.Int(1),pg.Value.Text("again")])?
+ok(())
+})
+match dup{
+err(pg.Err.Server(d))=>out.push("rolled back {d.code} {d.kind().show()}")
+_=>out.push("no error")
+}
+out.push("in transaction {c.in_transaction()}")
+// COPY in from a producer, COPY out to a sink: nothing is kept in memory
+var lines=["2\tink\t3.00\n","3\tcap\t0.40\n"]
+let copied=c.copy_in_stream("copy items from stdin",||{
+if lines.is_empty(){
+return ok(none)
+}
+let next=lines[0]
+lines=lines.drop(1)
+ok(some(next.to_bytes()))
+})?
+out.push("copy in {copied.tag}")
+var bytes=0
+let sent=c.copy_out_stream("copy items to stdout",|chunk|{
+bytes+=chunk.len()
+true
+})?
+out.push("copy out {sent.tag} {bytes} bytes")
+c.close()
+ok(out)
+}
+fn main()->Res[(),Str]!io!env!net{
+match env.get("SIQ_PG_URL"){
+some(url)=>{
+let lines=report(secret.Secret.new(url)).map_err(|e|e.text())?
+for l in lines{
+print(l)
+}
+ok(())
+}
+none=>{
+print("skipped: SIQ_PG_URL is not set")
+ok(())
+}
+}
+}
+test"a live server: the report"{
+match env.get("SIQ_PG_URL"){
+some(url)=>{
+let lines=report(secret.Secret.new(url)).unwrap()
+assert lines[1]=="insert INSERT 0 1"
+assert lines[2]=="row pen 1.50"
+assert lines[3]=="rolled back 23505 UniqueViolation"
+assert lines[4]=="in transaction false"
+assert lines[5]=="copy in COPY 2"
+assert lines[6].starts_with("copy out COPY 3")
+}
+none=>print("skipped: SIQ_PG_URL is not set")
+}
+}

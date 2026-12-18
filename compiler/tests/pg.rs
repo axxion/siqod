@@ -117,6 +117,51 @@ fn the_messages_made_by_hand_and_the_laws_hold() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A fake server (a task of the test over `net.fake`'s loopback, no socket and no PostgreSQL) speaks the protocol to `pg.connect`: every login
+/// method (SCRAM against a test-side server written from the RFC), the extended query, errors in the middle of an answer, transactions, streamed
+/// COPY, a cancel request, TLS refused, a server that stalls and a hostile one.
+#[test]
+fn a_fake_server_over_the_loopback_speaks_every_login_and_a_hostile_one_ends_in_an_error() {
+    let dir = package("pg-fake");
+    let o = common::siq_in(&dir, &["test", "src/fake.sq", "--jobs", "4"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The client needs `!net` and nothing hides it: `siq check --effects` lists it and a ceiling without it refuses the program.
+#[test]
+fn the_example_client_needs_net_and_a_ceiling_without_it_refuses_it() {
+    let dir = common::root().join("examples/pgclient");
+    let o = common::siq_in(&dir, &["check", "--effects", "src/main.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("main: env net stdio"), "{}", o.stdout);
+    let o = common::siq_in(&dir, &["run", "--ceiling", "stdio,env", "src/main.sq"]);
+    assert_ne!(o.status, 0);
+    assert!(o.stderr.contains("effects over the ceiling: net") || o.stdout.contains("effects over the ceiling: net"), "{}{}", o.stdout, o.stderr);
+    // Without SIQ_PG_URL it does nothing and says so (the live run below is opt in).
+    if std::env::var_os("SIQ_PG_URL").is_none() {
+        let o = common::siq_in(&dir, &["run", "src/main.sq"]);
+        assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+        assert!(o.stdout.contains("skipped: SIQ_PG_URL is not set"), "{}", o.stdout);
+    }
+}
+
+/// Opt in: `SIQ_PG_URL=postgres://user:password@host:5432/db?sslmode=require cargo test --release --test pg a_live_server_at_siq_pg_url` runs
+/// `examples/pgclient` (login, parameters, a prepared statement, a rolled back transaction, COPY in and out, on temporary tables) against that server.
+/// Skipped without the variable.
+#[test]
+fn a_live_server_at_siq_pg_url_runs_the_example_client() {
+    if std::env::var_os("SIQ_PG_URL").is_none() {
+        eprintln!("skipped: SIQ_PG_URL is not set");
+        return;
+    }
+    let dir = common::root().join("examples/pgclient");
+    let o = common::siq_in(&dir, &["test", "src/main.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains("1 passed, 0 failed"), "{}", o.stdout);
+}
+
 #[test]
 fn the_fuzz_blocks_replay_their_seeds() {
     let o = common::siq_in(&common::root(), &["test", "examples/fuzz/parsers.sq", "--filter", "pg_"]);

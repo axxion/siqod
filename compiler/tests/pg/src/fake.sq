@@ -1,0 +1,1014 @@
+// `std.pg` against a server that is not one: a deterministic FAKE SERVER made of a task of the test that speaks the protocol over `net.fake`'s
+// loopback (no socket, no PostgreSQL, nothing downloaded). `siq test src/fake.sq`. It checks what the `Conn` does that the core alone does not:
+// login by every method (cleartext, md5, SCRAM-SHA-256 against a test-side server written from RFC 5802 and checked on RFC 7677's vector in
+// `props.sq`), the extended query and prepared statements, errors in the middle of an answer, transactions that roll back, streamed COPY, a
+// cancel request, TLS refused, a server that stalls, and a hostile server (a length too large, a message cut off, an unknown message, a row
+// that does not fit, too many rows). `net.fake` has no TLS and no new behaviour here: what the tests rely on is in `compiler/tests/fake_vs_real`.
+use std.pg
+use std.net
+use std.task
+use std.crypto
+use std.base64
+fn b16(n:Int)->List[Int]{
+[(n>>8)&255,n&255]
+}
+fn b32(n:Int)->List[Int]{
+[(n>>24)&255,(n>>16)&255,(n>>8)&255,n&255]
+}
+fn cs(s:Str)->List[Int]{
+s.to_bytes().to_list()+[0]
+}
+fn m(tag:Int,body:List[Int])->Bytes{
+Bytes.of([tag]+b32(body.len()+4)+body)
+}
+fn auth(code:Int,extra:List[Int])->Bytes{
+m(82,b32(code)+extra)
+}
+fn ready(st:Int)->Bytes{
+m(90,[st])
+}
+fn param(k:Str,v:Str)->Bytes{
+m(83,cs(k)+cs(v))
+}
+fn rowdesc(cols:List[(Str,Int,Int)])->Bytes{
+var body=b16(cols.len())
+for(name,oid,fmt)in cols{
+body=body+cs(name)+b32(0)+b16(0)+b32(oid)+b16(-1&65535)+b32(-1&4294967295)+b16(fmt)
+}
+m(84,body)
+}
+fn datarow(fields:List[Opt[Bytes]])->Bytes{
+var body=b16(fields.len())
+for f in fields{
+match f{
+some(b)=>{
+body=body+b32(b.len())+b.to_list()
+}
+none=>{
+body=body+b32(-1&4294967295)
+}
+}
+}
+m(68,body)
+}
+fn txt(s:Str)->Opt[Bytes]{
+some(s.to_bytes())
+}
+fn done(tag:Str)->Bytes{
+m(67,cs(tag))
+}
+fn error(code:Str,text:Str)->Bytes{
+m(69,[83]+cs("ERROR")+[67]+cs(code)+[77]+cs(text)+[0])
+}
+fn joined(parts:List[Bytes])->Bytes{
+Bytes.join_all(parts)
+}
+// What a server sends once it lets a client in.
+fn welcome()->Bytes{
+joined([auth(0,[]),param("server_version","16.1"),param("TimeZone","UTC"),m(75,b32(77)+b32(99)),ready(73)])
+}
+// ---------------------------------------------------------------- the server's side of a connection
+struct Peer{
+c:net.Conn
+buf:Bytes
+}
+fn peer(c:net.Conn)->Peer{
+Peer{c:c,buf:Bytes.of([])}
+}
+// The next `n` bytes, or none at the end of the stream (or a limit).
+fn need(mut p:Peer,n:Int)->Opt[Bytes]!net{
+while p.buf.len()<n{
+match p.c.read_bytes(){
+ok(b)=>{
+if b.len()==0{
+return none
+}
+p.buf=p.buf.plus(b)
+}
+err(_)=>return none
+}
+}
+let out=p.buf[0..n]
+p.buf=p.buf[n..p.buf.len()]
+some(out)
+}
+fn be(b:Bytes,at:Int)->Int{
+(b.byte_at(at)<<24)|(b.byte_at(at+1)<<16)|(b.byte_at(at+2)<<8)|b.byte_at(at+3)
+}
+// The startup message (no tag): its body after the length.
+fn startup(mut p:Peer)->Opt[Bytes]!net{
+let head=match need(mut p,4){
+some(h)=>h
+none=>return none
+}
+need(mut p,be(head,0)-4)
+}
+// A message of the client: its tag and body.
+fn front(mut p:Peer)->Opt[(Int,Bytes)]!net{
+let head=match need(mut p,5){
+some(h)=>h
+none=>return none
+}
+let body=match need(mut p,be(head,1)-4){
+some(b)=>b
+none=>return none
+}
+some((head.byte_at(0),body))
+}
+fn send(p:Peer,b:Bytes)!net{
+let _w=p.c.write_bytes(b)
+}
+fn cstring(b:Bytes)->Str{
+var n=0
+while n<b.len()and b.byte_at(n)!=0{
+n+=1
+}
+b[0..n].text().unwrap_or("")
+}
+// The server of tests: gives `handler` the first connection and answers with what it says (`""`: all went as the test expected).
+fn run(handler:|net.Conn|->Str!net!async,client:|Int|->()!net)->Str!net!async{
+with net=net.fake([]){
+let l=net.listen("",0).unwrap().with_timeout(5000)
+let port=l.port()
+let said=task.scope(|s|{
+let srv=s.spawn(||{
+match l.accept(){
+ok(c)=>{
+let r=handler(c.with_timeout(5000))
+c.close()
+r
+}
+err(_)=>"no client came"
+}
+})
+client(port)
+let r=srv.join()
+l.close()
+r
+})
+said
+}
+}
+fn opts(port:Int)->pg.Options{
+var o=pg.options()
+o.port=port
+o.user="u"
+o.password=secret.Secret.new("secret")
+o.timeout=3000
+o
+}
+// The login of a trust server, then the messages of a session answered from a list (`canned`), until the client says goodbye. Returns the log.
+fn canned(sql:Str,failed:Bool)->List[Bytes]{
+if sql=="BEGIN"{
+return[done("BEGIN"),ready(84)]
+}
+if sql=="ROLLBACK"{
+return[done("ROLLBACK"),ready(73)]
+}
+if sql=="COMMIT"{
+return if failed{[done("ROLLBACK"),ready(73)]}else{[done("COMMIT"),ready(73)]}
+}
+if failed{
+return[error("25P02","current transaction is aborted"),ready(69)]
+}
+if sql=="select 1/0"{
+return[error("22012","division by zero"),ready(69)]
+}
+if sql=="select 1"{
+return[rowdesc([("n",23,0)]),datarow([txt("1")]),done("SELECT 1"),ready(73)]
+}
+[done("SET"),ready(73)]
+}
+fn session(c:net.Conn)->Str!net{
+var p=peer(c)
+match startup(mut p){
+some(_)=>{}
+none=>return "no startup"
+}
+send(p,welcome())
+var log:List[Str]=[]
+var failed=false
+var intx=false
+loop{
+match front(mut p){
+some((81,body))=>{
+let sql=cstring(body)
+log.push(sql)
+let a=canned(sql,failed)
+if sql=="BEGIN"{
+intx=true
+}
+if sql=="select 1/0"and intx{
+failed=true
+}
+if sql=="ROLLBACK"or sql=="COMMIT"{
+failed=false
+intx=false
+}
+send(p,joined(a))
+}
+some((88,_))=>{
+log.push("X")
+return log.join("|")
+}
+some((t,_))=>{
+return "unexpected message {t}"
+}
+none=>{
+log.push("end")
+return log.join("|")
+}
+}
+}
+}
+test"login of a trust server, a query, notices, and a goodbye that is Terminate"{
+let said=run(|c|{
+var p=peer(c)
+let _s=startup(mut p)
+send(p,welcome())
+match front(mut p){
+some((81,body))=>{
+if cstring(body)!="select 1"{
+return "wrong query"
+}
+// a NoticeResponse comes in the middle of the answer
+send(p,joined([m(78,[83]+cs("NOTICE")+[67]+cs("00000")+[77]+cs("hello")+[0]),rowdesc([("n",23,0)]),datarow([txt("1")]),done("SELECT 1"),ready(73)]))
+}
+_=>return "no query"
+}
+match front(mut p){
+some((88,_))=>""
+_=>"no Terminate"
+}
+},|port|{
+var c=pg.connect(opts(port)).unwrap()
+assert c.backend_pid()==77
+assert c.param("server_version")==some("16.1")
+assert c.is_open()
+let sets=c.query("select 1").unwrap()
+assert sets.len()==1 and sets[0].rows[0][0]==pg.Value.Int(1)
+let notes=c.take_notices()
+assert notes.len()==1 and notes[0].message=="hello" and notes[0].severity=="NOTICE" and notes[0].code=="00000"
+c.close()
+assert not c.is_open()
+})
+assert said==""
+}
+test"cleartext password: refused on a plain connection, sent when allowed"{
+let said=run(|c|{
+var p=peer(c)
+let _s=startup(mut p)
+send(p,auth(3,[]))
+// the client refuses: it closes, and nothing else comes
+match front(mut p){
+none=>""
+_=>"the client sent something"
+}
+},|port|{
+match pg.connect(opts(port)){
+err(pg.Err.Auth(why))=>{
+assert why.starts_with("the server asks for the password in clear and the connection is not TLS")
+assert not why.contains("secret")
+}
+_=>panic("a cleartext request was answered on a plain connection")
+}
+})
+assert said==""
+let said2=run(|c|{
+var p=peer(c)
+let _s=startup(mut p)
+send(p,auth(3,[]))
+match front(mut p){
+some((112,body))=>{
+if cstring(body)!="secret"{
+return "wrong password message"
+}
+send(p,welcome())
+""
+}
+_=>"no password"
+}
+},|port|{
+var o=opts(port)
+o.allow_cleartext=true
+let c=pg.connect(o).unwrap()
+assert c.is_open()
+})
+assert said2==""
+}
+fn md5_server(c:net.Conn)->Str!net{
+var p=peer(c)
+let _s=startup(mut p)
+send(p,auth(5,[1,2,3,4]))
+match front(mut p){
+some((112,body))=>{
+// md5 + hex(md5(hex(md5("secret" + "u")) + salt)), from Python's hashlib
+if cstring(body)!="md5dffd2564502f75393b3854e1532b9fa6"{
+send(p,joined([error("28P01","password authentication failed"),ready(73)]))
+return "wrong hash"
+}
+send(p,welcome())
+""
+}
+_=>"no password"
+}
+}
+test"md5 login (legacy): the hash of PostgreSQL's formula, and a refusal when it is turned off"{
+let said=run(md5_server,|port|{
+let c=pg.connect(opts(port)).unwrap()
+assert c.is_open()
+})
+assert said==""
+let said2=run(|c|{
+var p=peer(c)
+let _s=startup(mut p)
+send(p,auth(5,[1,2,3,4]))
+match front(mut p){
+none=>""
+_=>"the client answered md5 although it was off"
+}
+},|port|{
+var o=opts(port)
+o.allow_md5=false
+match pg.connect(o){
+err(pg.Err.Auth(why))=>assert why.starts_with("the server asks for an md5 password hash and allow_md5 is off")
+_=>panic("md5 was spoken")
+}
+})
+assert said2==""
+}
+fn xor(a:Bytes,b:Bytes)->Bytes{
+var out:List[Int]=[]
+for i in 0..a.len(){
+out.push(a.byte_at(i)^b.byte_at(i))
+}
+Bytes.of(out)
+}
+// The server's half of SCRAM-SHA-256 (RFC 5802 section 3), written apart from the client's: the proof of `fin` (the client's last message) is checked
+// against the password; `some(signature)` is what the server answers with, `none` a proof that is not the password's.
+fn scram_verify(password:Str,salt:Bytes,iters:Int,bare:Str,server_first:Str,fin:Str)->Opt[Bytes]{
+let at=match fin.find(",p="){
+some(i)=>i
+none=>return none
+}
+let without=fin[0..at]
+let proof=match base64.decode_bytes(fin[at+3..fin.len()]){
+ok(b)=>b
+err(_)=>return none
+}
+let salted=crypto.pbkdf2(crypto.Hash.Sha256,password.to_bytes(),salt,iters,32)
+let ck=crypto.hmac(crypto.Hash.Sha256,salted,"Client Key".to_bytes())
+let stored=crypto.sha256(ck)
+let am="{bare},{server_first},{without}".to_bytes()
+let sig=crypto.hmac(crypto.Hash.Sha256,stored,am)
+if xor(sig,proof)!=ck{
+return none
+}
+let sk=crypto.hmac(crypto.Hash.Sha256,salted,"Server Key".to_bytes())
+some(crypto.hmac(crypto.Hash.Sha256,sk,am))
+}
+test"the test-side SCRAM server is RFC 7677's: it accepts the proof of section 3 and signs as the RFC does, and refuses another password"{
+let salt=base64.decode_bytes("W22ZaJ0SNY7soEsUEjb6gQ==").unwrap()
+let bare="n=user,r=rOprNGfwEbeRWgbNEkqO"
+let sf="r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+let fin="c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+let sig=scram_verify("pencil",salt,4096,bare,sf,fin).unwrap()
+assert base64.encode_bytes(sig,false)=="6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+assert scram_verify("pencils",salt,4096,bare,sf,fin).is_none()
+assert scram_verify("pencil",salt,4095,bare,sf,fin).is_none()
+}
+// A SCRAM-SHA-256 server (RFC 5802, 7677) written separately from the client: it checks the proof and answers with its signature.
+// `bad_sig` makes it sign wrongly (a server that does not know the password).
+fn scram_server(c:net.Conn,password:Str,iters:Int,bad_sig:Bool)->Str!net{
+var p=peer(c)
+let _s=startup(mut p)
+send(p,auth(10,cs("SCRAM-SHA-256")+[0]))
+let first=match front(mut p){
+some((112,b))=>b
+_=>return "no SASLInitialResponse"
+}
+let mech=cstring(first)
+let len=be(first,mech.byte_len()+1)
+let data=first[mech.byte_len()+5..first.len()].text().unwrap_or("")
+if mech!="SCRAM-SHA-256"or len!=data.byte_len()or not data.starts_with("n,,n="){
+return "bad first message {data}"
+}
+let bare=data[3..data.len()]
+var cnonce=""
+for f in bare.split(","){
+if f.starts_with("r="){
+cnonce=f[2..f.len()]
+}
+}
+let salt=Bytes.of([5,4,3,2,1,0,1,2,3,4,5,6,7,8,9,10])
+let server_first="r={cnonce}SERVERPART,s={base64.encode_bytes(salt,false)},i={iters}"
+send(p,auth(11,server_first.to_bytes().to_list()))
+let fin=match front(mut p){
+some((112,b))=>b.text().unwrap_or("")
+_=>return if iters>1000000{""}else{"no final message"}
+}
+let sig_or_none=scram_verify(password,salt,iters,bare,server_first,fin)
+let at=fin.find(",p=").unwrap_or(0)
+let without=fin[0..at]
+if without!="c=biws,r={cnonce}SERVERPART"{
+return "channel binding or nonce wrong: {without}"
+}
+let sig=match sig_or_none{
+some(x)=>x
+none=>{
+send(p,joined([error("28P01","password authentication failed for user \"u\""),ready(73)]))
+return ""
+}
+}
+var ssig=sig
+if bad_sig{
+ssig=Bytes.of([1,2,3])
+}
+send(p,joined([auth(12,"v={base64.encode_bytes(ssig,false)}".to_bytes().to_list()),welcome()]))
+""
+}
+test"SCRAM-SHA-256 login against a server written from the RFC: right password, wrong password, a server that does not know it"{
+let ok_said=run(|c|scram_server(c,"secret",64,false),|port|{
+let c=pg.connect(opts(port)).unwrap()
+assert c.is_open()
+})
+assert ok_said==""
+let bad_said=run(|c|scram_server(c,"another",64,false),|port|{
+match pg.connect(opts(port)){
+err(pg.Err.Server(d))=>{
+assert d.code=="28P01"and d.kind()==pg.Kind.AuthFailed
+assert not d.text().contains("secret")
+}
+_=>panic("a wrong password was taken")
+}
+})
+assert bad_said==""
+let sig_said=run(|c|scram_server(c,"secret",64,true),|port|{
+match pg.connect(opts(port)){
+err(pg.Err.Auth(why))=>{
+assert why.contains("SCRAM signature is wrong")
+assert not why.contains("secret")
+}
+_=>panic("a server that signed wrongly was taken")
+}
+})
+assert sig_said==""
+// a salt-heavy iteration count the client refuses to spend time on
+let big_said=run(|c|scram_server(c,"secret",2000000,false),|port|{
+match pg.connect(opts(port)){
+err(pg.Err.Auth(why))=>assert why.contains("iteration count is out of range")
+_=>panic("2,000,000 iterations were taken")
+}
+})
+assert big_said==""
+}
+test"the extended query: parameters, binary results for the types, text for the rest, a prepared statement kept and run again"{
+let said=run(|c|{
+var p=peer(c)
+let _s=startup(mut p)
+send(p,welcome())
+// Parse, Describe, Flush
+var tags:List[Int]=[]
+for _i in 0..3{
+match front(mut p){
+some((t,b))=>{
+tags.push(t)
+if t==80 and not cstring(b).is_empty(){
+return "a one-shot statement has a name"
+}
+}
+none=>return "cut"
+}
+}
+if tags!=[80,68,72]{
+return "expected Parse, Describe, Flush: {tags}"
+}
+let cols=[("a",20,0),("b",16,0),("c",701,0),("d",25,0),("e",17,0),("f",1700,0),("g",1082,0),("h",1184,0),("i",2950,0),("j",3802,0),("k",23,0),("l",1114,0)]
+send(p,joined([m(49,[]),m(116,b16(2)+b32(20)+b32(25)),rowdesc(cols)]))
+// Bind, Execute, Sync
+var bind=Bytes.of([])
+for want in [66,69,83]{
+match front(mut p){
+some((t,b))=>{
+if t!=want{
+return "expected {want}, got {t}"
+}
+if t==66{
+bind=b
+}
+}
+none=>return "cut"
+}
+}
+// the portal and statement are unnamed; two parameters; the first is binary int8 (7), the second text "pen"
+let bl=bind.to_list()
+let want=[0,0]+b16(2)+b16(1)+b16(0)+b16(2)+b32(8)+[0,0,0,0,0,0,0,7]+b32(3)+[112,101,110]
+if bl[0..want.len()]!=want{
+return "Bind: {pg.hex(bind)}"
+}
+// the result formats ask for binary where the library decodes it: int8, bool, float8, text, bytea, numeric, date, timestamptz, int4, timestamp
+let results=bl[want.len()..bl.len()]
+if results!=b16(12)+b16(1)+b16(1)+b16(1)+b16(1)+b16(1)+b16(1)+b16(1)+b16(1)+b16(0)+b16(0)+b16(1)+b16(1){
+return "result formats {results}"
+}
+let numeric=Bytes.of(b16(2)+b16(0)+b16(0)+b16(2)+b16(12)+b16(5000))
+send(p,joined([m(50,[]),datarow([some(Bytes.of([0,0,0,0,0,0,0,7])),some(Bytes.of([1])),some(Bytes.of([64,9,30,184,81,235,133,31])),txt("pen"),some(Bytes.of([222,173])),some(numeric),some(Bytes.of(b32(60))),some(Bytes.of([0,0,0,0,0,15,66,64])),txt("123e4567-e89b-12d3-a456-426614174000"),txt("\{\"a\": [1, 2]}"),some(Bytes.of([0,0,0,9])),some(Bytes.of([0,0,0,0,0,15,66,64]))]),done("SELECT 1"),ready(73)]))
+// Parse of a named statement, Describe, Sync; then Bind, Execute, Sync of it
+for want in [80,68,83]{
+match front(mut p){
+some((t,b))=>{
+if t!=want{
+return "expected {want}, got {t}"
+}
+if t==80 and cstring(b)!="by_id"{
+return "name {cstring(b)}"
+}
+}
+none=>return "cut"
+}
+}
+send(p,joined([m(49,[]),m(116,b16(1)+b32(23)),rowdesc([("n",23,0)]),ready(73)]))
+for want in [66,69,83]{
+match front(mut p){
+some((t,b))=>{
+if t!=want{
+return "expected {want}, got {t}"
+}
+if t==66 and be(b,b.len()-4)!=65537{
+// the end of Bind: one result format code, binary
+return "run Bind {pg.hex(b)}"
+}
+}
+none=>return "cut"
+}
+}
+send(p,joined([m(50,[]),datarow([some(Bytes.of([0,0,0,5]))]),done("SELECT 1"),ready(73)]))
+// Close of the statement, Sync
+match front(mut p){
+some((67,b))=>{
+if b.byte_at(0)!=83 or cstring(b[1..b.len()])!="by_id"{
+return "Close {pg.hex(b)}"
+}
+}
+_=>return "no Close"
+}
+match front(mut p){
+some((83,_))=>{}
+_=>return "no Sync"
+}
+send(p,joined([m(51,[]),ready(73)]))
+match front(mut p){
+some((88,_))=>""
+_=>"no Terminate"
+}
+},|port|{
+var c=pg.connect(opts(port)).unwrap()
+let r=c.exec("select $1::int8, $2::text",[pg.Value.Int(7),pg.Value.Text("pen")]).unwrap()
+assert r.tag=="SELECT 1"and r.cols.len()==12
+let row=r.rows[0]
+assert row[0]==pg.Value.Int(7)
+assert row[1]==pg.Value.Bool(true)
+assert row[2]==pg.Value.Float(3.14)and row[3]==pg.Value.Text("pen")
+assert row[4]==pg.Value.Raw(Bytes.of([222,173]))
+assert row[5].as_dec().unwrap().show()=="12.50"
+assert row[6]==pg.Value.Date(10957+60)
+assert row[7]==pg.Value.Timestamp(946684800000000+1000000)
+// uuid and jsonb come as the server's text
+assert row[8]==pg.Value.Text("123e4567-e89b-12d3-a456-426614174000")
+assert row[9]==pg.Value.Text("\{\"a\": [1, 2]}")
+assert row[10]==pg.Value.Int(9)
+assert row[11]==pg.Value.Timestamp(946684800000000+1000000)
+let st=c.prepare("by_id","select n from t where n = $1").unwrap()
+assert st.params==[23]and st.cols.len()==1
+assert c.statement("by_id").is_some()
+let r2=c.run("by_id",[pg.Value.Int(5)]).unwrap()
+assert r2.rows[0][0]==pg.Value.Int(5)
+// a wrong number of values never reaches the server
+assert c.run("by_id",[]).is_err()
+assert c.run("nothing",[]).is_err()
+c.close_statement("by_id").unwrap()
+assert c.statement("by_id").is_none()
+c.close()
+})
+assert said==""
+}
+test"an error in the middle of an answer carries every field, ends that answer only, and the connection goes on"{
+let said=run(|c|{
+var p=peer(c)
+let _s=startup(mut p)
+send(p,welcome())
+match front(mut p){
+some((81,_))=>{}
+_=>return "no query"
+}
+let fields=[83]+cs("ERROR")+[86]+cs("ERROR")+[67]+cs("23505")+[77]+cs("duplicate key value")+[68]+cs("Key (id)=(1) exists.")+[72]+cs("use another")+[80]+cs("15")+[87]+cs("SQL statement")+[115]+cs("public")+[116]+cs("t")+[99]+cs("id")+[100]+cs("int4")+[110]+cs("t_pkey")+[0]
+send(p,joined([rowdesc([("n",23,0)]),datarow([txt("1")]),m(69,fields),ready(73)]))
+match front(mut p){
+some((81,_))=>{}
+_=>return "no second query"
+}
+send(p,joined([rowdesc([("n",23,0)]),datarow([txt("2")]),done("SELECT 1"),ready(73)]))
+""
+},|port|{
+var c=pg.connect(opts(port)).unwrap()
+match c.query("insert"){
+err(pg.Err.Server(d))=>{
+assert d.code=="23505"and d.kind()==pg.Kind.UniqueViolation and d.severity=="ERROR"
+assert d.message=="duplicate key value"and d.detail=="Key (id)=(1) exists."and d.hint=="use another"
+assert d.position==15 and d.context=="SQL statement"and d.schema=="public"and d.table=="t"
+assert d.column=="id"and d.datatype=="int4"and d.constraint=="t_pkey"
+}
+_=>panic("the error was not the answer")
+}
+assert c.is_open()
+let again=c.query("select 2").unwrap()
+assert again[0].rows[0][0]==pg.Value.Int(2)
+})
+assert said==""
+}
+test"a transaction rolls back when its body fails and commits when it does not; a failed one is not committed quietly"{
+let said=run(session,|port|{
+var c=pg.connect(opts(port)).unwrap()
+let one=c.transaction(|mut t|{
+let sets=t.query("select 1")?
+ok(sets[0].rows[0][0].as_int().unwrap_or(0))
+})
+assert one==ok(1)
+assert not c.in_transaction()
+let bad=c.transaction(|mut t|{
+t.query("select 1/0")?
+ok(0)
+})
+match bad{
+err(pg.Err.Server(d))=>assert d.code=="22012"
+_=>panic("the error of the body was lost")
+}
+assert not c.in_transaction()
+// the body swallows the failure: the server would answer COMMIT with a ROLLBACK, the library says so
+let swallowed=c.transaction(|mut t|{
+let _ignored=t.query("select 1/0")
+ok(1)
+})
+match swallowed{
+err(pg.Err.Param(why))=>assert why.contains("rolled back")
+_=>panic("a failed transaction was committed quietly")
+}
+assert not c.in_transaction()
+match c.transaction(|mut t|{
+match t.transaction(|mut _u|ok(1)){
+err(pg.Err.Param(_))=>ok(2)
+_=>ok(3)
+}
+}){
+ok(2)=>{}
+_=>panic("nested transaction")
+}
+c.close()
+})
+assert said=="BEGIN|select 1|COMMIT|BEGIN|select 1/0|ROLLBACK|BEGIN|select 1/0|COMMIT|BEGIN|COMMIT|X"
+}
+// A server that answers one `COPY` statement: IN (the client's data is counted and ends with CopyDone or CopyFail) or OUT (three pieces).
+fn copy_server(c:net.Conn,mode:Int)->Str!net{
+var p=peer(c)
+let _s=startup(mut p)
+send(p,welcome())
+match front(mut p){
+some((81,_))=>{}
+_=>return "no query"
+}
+if mode==0 or mode==2{
+// CopyInResponse: text, no columns
+send(p,m(71,[0]+b16(0)))
+var total=0
+var pieces=0
+loop{
+match front(mut p){
+some((100,b))=>{
+total+=b.len()
+pieces+=1
+if b.len()>65536{
+return "a piece of {b.len()} bytes"
+}
+}
+some((99,_))=>{
+send(p,joined([done("COPY 3"),ready(73)]))
+return if total==300000 and pieces==6{""}else{"total {total} in {pieces}"}
+}
+some((102,b))=>{
+send(p,joined([error("57014","COPY from stdin failed: {cstring(b)}"),ready(73)]))
+return if cstring(b)=="boom"{""}else{"CopyFail {cstring(b)}"}
+}
+_=>return "cut"
+}
+}
+}
+// OUT: a header, three pieces; mode 1 sends them and the tag, mode 3 then fails after the third (the client stopped and cancelled)
+send(p,m(72,[0]+b16(0)))
+send(p,m(100,"one\n".to_bytes().to_list()))
+send(p,m(100,"two\n".to_bytes().to_list()))
+send(p,m(100,"three\n".to_bytes().to_list()))
+if mode==1{
+send(p,joined([m(99,[]),done("COPY 3"),ready(73)]))
+}else{
+send(p,joined([error("57014","canceling statement due to user request"),ready(73)]))
+}
+match front(mut p){
+some((88,_))=>""
+_=>"no Terminate"
+}
+}
+test"COPY FROM STDIN streamed: nothing is kept, pieces over 64 KiB are split, a producer that fails fails the COPY"{
+let said=run(|c|copy_server(c,0),|port|{
+var c=pg.connect(opts(port)).unwrap()
+var left=3
+let r=c.copy_in_stream("copy t from stdin",||{
+if left==0{
+return ok(none)
+}
+left-=1
+var xs:List[Int]=[]
+for _i in 0..100000{
+xs.push(65)
+}
+ok(some(Bytes.of(xs)))
+}).unwrap()
+assert r.tag=="COPY 3"and r.affected==3
+c.close()
+})
+assert said==""
+let said2=run(|c|copy_server(c,2),|port|{
+var c=pg.connect(opts(port)).unwrap()
+var n=0
+let r=c.copy_in_stream("copy t from stdin",||{
+n+=1
+if n==2{
+return err("boom")
+}
+ok(some(Bytes.of([49,10])))
+})
+match r{
+err(pg.Err.Server(d))=>assert d.code=="57014"
+_=>panic("a failed producer did not fail the COPY")
+}
+assert n==2
+assert c.is_open()
+})
+assert said2==""
+}
+test"COPY TO STDOUT streamed to a sink, which may stop it"{
+let said=run(|c|copy_server(c,1),|port|{
+var c=pg.connect(opts(port)).unwrap()
+var got:List[Str]=[]
+let r=c.copy_out_stream("copy t to stdout",|b|{
+got.push(b.text().unwrap())
+true
+}).unwrap()
+assert got==["one\n","two\n","three\n"]
+assert r.tag=="COPY 3"and r.affected==3 and r.data.len()==0
+c.close()
+})
+assert said==""
+let said2=run(|c|copy_server(c,3),|port|{
+var c=pg.connect(opts(port)).unwrap()
+var got:List[Str]=[]
+let r=c.copy_out_stream("copy t to stdout",|b|{
+got.push(b.text().unwrap())
+got.len()<2
+})
+// the sink stopped at the second piece: the cancel went to a new connection (nobody answers it here), the third piece was dropped
+assert got==["one\n","two\n"]
+match r{
+err(pg.Err.Server(d))=>assert d.kind()==pg.Kind.QueryCanceled
+_=>panic("a stopped COPY gave no cancel error")
+}
+assert c.is_open()
+c.close()
+})
+assert said2==""
+}
+test"a cancel request is the 16 bytes of the protocol on a new connection, with the backend's pid and key"{
+with net=net.fake([]){
+let l=net.listen("",0).unwrap().with_timeout(5000)
+let port=l.port()
+let said=task.scope(|s|{
+let srv=s.spawn(||{
+let c1=l.accept().unwrap().with_timeout(5000)
+var p=peer(c1)
+let _s=startup(mut p)
+send(p,welcome())
+// the cancel arrives on a second connection
+let c2=l.accept().unwrap().with_timeout(5000)
+var q=peer(c2)
+let got=need(mut q,16)
+c2.close()
+match front(mut p){
+some((88,_))=>{}
+_=>return "no Terminate"
+}
+c1.close()
+match got{
+some(b)=>pg.hex(b)
+none=>"no cancel"
+}
+})
+let c=pg.connect(opts(port)).unwrap()
+c.cancel().unwrap()
+var d=c
+d.close()
+srv.join()
+})
+l.close()
+// length 16, the code 80877102, pid 77, key 00000063
+assert said=="00000010"+"04d2162e"+"0000004d"+"00000063"
+}
+}
+fn tls_server(c:net.Conn,answer:Bytes)->Str!net{
+var p=peer(c)
+match need(mut p,8){
+some(b)=>{
+if pg.hex(b)!="0000000804d2162f"{
+return "SSLRequest {pg.hex(b)}"
+}
+}
+none=>return "no SSLRequest"
+}
+send(p,answer)
+if answer.len()!=1 or answer.byte_at(0)!=78{
+return ""
+}
+let _s=startup(mut p)
+send(p,welcome())
+""
+}
+test"TLS: an SSLRequest is sent first; `N` is plain with Prefer and an error with Require; any other answer is a break of the protocol"{
+let prefer=run(|c|tls_server(c,Bytes.of([78])),|port|{
+var o=opts(port)
+o.ssl=pg.Ssl.Prefer
+let c=pg.connect(o).unwrap()
+assert c.is_open()
+})
+assert prefer==""
+let require=run(|c|tls_server(c,Bytes.of([78])),|port|{
+var o=opts(port)
+o.ssl=pg.Ssl.Require
+match pg.connect(o){
+err(pg.Err.Tls(_))=>{}
+_=>panic("a server without TLS was taken with Require")
+}
+})
+assert require==""
+let junk=run(|c|tls_server(c,Bytes.of([88])),|port|{
+var o=opts(port)
+o.ssl=pg.Ssl.Prefer
+match pg.connect(o){
+err(pg.Err.Proto(why))=>assert why.contains("neither S nor N")
+_=>panic("a junk answer to the SSLRequest was taken")
+}
+})
+assert junk==""
+// two bytes (the attack of CVE-2021-23222: plain text smuggled in behind the answer)
+let two=run(|c|tls_server(c,Bytes.of([78,82])),|port|{
+var o=opts(port)
+o.ssl=pg.Ssl.Prefer
+match pg.connect(o){
+err(pg.Err.Proto(why))=>assert why.contains("more than one byte")
+_=>panic("two bytes answered the SSLRequest")
+}
+})
+assert two==""
+}
+// A server that lets the client in, reads its query and sends `payload` (then closes). The result of the query, as text.
+fn hostile(payload:Bytes,tweak:|mut pg.Options|->()!net)->Str!net!async{
+var out=""
+let said=run(|c|{
+var p=peer(c)
+let _s=startup(mut p)
+send(p,welcome())
+match front(mut p){
+some((81,_))=>{}
+_=>return "no query"
+}
+send(p,payload)
+""
+},|port|{
+var o=opts(port)
+tweak(mut o)
+var c=pg.connect(o).unwrap()
+let r=c.query("select")
+out=match r{
+ok(sets)=>"ok {sets.len()}"
+err(pg.Err.Proto(why))=>"proto {why}"
+err(pg.Err.Closed)=>"closed"
+err(pg.Err.Net(e))=>"net {e}"
+err(e)=>"other {e}"
+}
+if c.is_open(){
+out="{out} open"
+}
+})
+if said!=""{
+return said
+}
+out
+}
+test"a hostile server: a length too large, a message cut off, an unknown message, a row that does not fit, too many rows"{
+assert pg.options().max_message==67108864
+assert pg.options().max_rows==10000000
+// a length of 2 GiB - 1 for a RowDescription: refused at the header, nothing is read or allocated for the body
+assert hostile(Bytes.of([84,127,255,255,255]),|mut _o|{})=="proto a message of length 2147483647"
+// the same at the configured cap: a message of 1,001 bytes with a cap of 1,000
+assert hostile(Bytes.of([68]+b32(1005)),|mut o|{o.max_message=1000})=="proto a message of length 1005"
+// a length below the 4 bytes of itself
+assert hostile(Bytes.of([68,0,0,0,3]),|mut _o|{})=="proto a message of length 3"
+// a message cut off by the end of the stream
+assert hostile(Bytes.of([68]+b32(100)+[0,1,0,0]),|mut _o|{})=="closed"
+// an unknown tag
+assert hostile(m(107,[1,2,3]),|mut _o|{})=="proto a message with the unknown tag 107"
+// a DataRow whose field is longer than the message
+assert hostile(joined([rowdesc([("n",23,0)]),m(68,b16(1)+b32(1000)+[49])]),|mut _o|{})=="proto a message with tag 68 that is cut short"
+// a DataRow of two fields for one column
+assert hostile(joined([rowdesc([("n",23,0)]),datarow([txt("1"),txt("2")])]),|mut _o|{})=="proto a row of 2 columns for 1"
+// a field of a negative length that is not NULL
+assert hostile(joined([rowdesc([("n",23,0)]),m(68,b16(1)+b32(-2&4294967295))]),|mut _o|{})=="proto a message with tag 68 that is cut short"
+// a row without a description
+assert hostile(datarow([txt("1")]),|mut _o|{})=="proto a row of 1 columns for 0"
+// a value that is not well formed for its type
+assert hostile(joined([rowdesc([("n",23,1)]),datarow([some(Bytes.of([1,2]))])]),|mut _o|{})=="proto a int4 value that is not well formed"
+// a RowDescription that says 1,000 columns in 10 bytes
+assert hostile(m(84,b16(1000)+[0,0,0,0]),|mut _o|{})=="proto a message with tag 84 that is cut short"
+// more rows than the limit
+let three=joined([rowdesc([("n",23,0)]),datarow([txt("1")]),datarow([txt("2")]),datarow([txt("3")]),done("SELECT 3"),ready(73)])
+assert hostile(three,|mut o|{o.max_rows=2})=="proto more than 2 rows in one answer"
+assert hostile(three,|mut o|{o.max_rows=3})=="ok 1 open"
+// a ReadyForQuery with a state that is not one
+assert hostile(m(90,[88]),|mut _o|{})=="proto a message with tag 90 that is cut short"
+}
+test"a server that stalls: connecting, a statement and a wait for a notification end at the time limit"{
+// the server reads the startup and then says nothing
+let stalled=run(|c|{
+var p=peer(c)
+let _s=startup(mut p)
+// waits until the client gives up and closes
+let _end=front(mut p)
+""
+},|port|{
+var o=opts(port)
+o.timeout=80
+match pg.connect(o){
+err(pg.Err.Net(net.Err.Timeout))=>{}
+_=>panic("a stalled login did not time out")
+}
+})
+assert stalled==""
+// logged in, then no answer to a statement: Timeout, and the connection is closed (the server may be anywhere in an answer)
+let mid=run(|c|{
+var p=peer(c)
+let _s=startup(mut p)
+send(p,welcome())
+let _q=front(mut p)
+let _end=front(mut p)
+""
+},|port|{
+var o=opts(port)
+o.timeout=80
+var c=pg.connect(o).unwrap()
+match c.query("select pg_sleep(100)"){
+err(pg.Err.Net(net.Err.Timeout))=>{}
+_=>panic("a stalled statement did not time out")
+}
+assert not c.is_open()
+assert c.query("select 1")==err(pg.Err.Closed)
+})
+assert mid==""
+// a wait for a notification that times out keeps the connection; the notification that comes later is taken
+let wait=run(|c|{
+var p=peer(c)
+let _s=startup(mut p)
+send(p,welcome())
+let _q=front(mut p)
+send(p,joined([done("LISTEN"),ready(73)]))
+task.sleep(300)
+send(p,m(65,b32(55)+cs("jobs")+cs("42")))
+""
+},|port|{
+var o=opts(port)
+o.timeout=80
+var c=pg.connect(o).unwrap()
+c.query("listen jobs").unwrap()
+match c.wait_notification(){
+err(pg.Err.Net(net.Err.Timeout))=>{}
+_=>panic("the quiet wait did not time out")
+}
+assert c.is_open()
+var got=err(pg.Err.Closed)
+for _i in 0..20{
+got=c.wait_notification()
+if got.is_ok(){
+break
+}
+}
+let n=got.unwrap()
+assert n.channel=="jobs"and n.payload=="42"and n.pid==55
+})
+assert wait==""
+}
