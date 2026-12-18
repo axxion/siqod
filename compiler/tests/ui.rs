@@ -34,7 +34,7 @@ fn expected() -> Vec<String> {
 #[test]
 fn the_unit_tests_hold() {
     let dir = package("ui-unit");
-    for file in ["src/theme.sq", "src/core.sq", "src/widgets.sq", "src/lint.sq"] {
+    for file in ["src/theme.sq", "src/core.sq", "src/widgets.sq", "src/lint.sq", "src/robust.sq"] {
         let o = common::siq_in(&dir, &["test", file, "--jobs", "4"]);
         assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{file}: {}", o.stdout);
         assert!(o.stdout.contains(" passed, 0 failed"), "{file}: {}", o.stdout);
