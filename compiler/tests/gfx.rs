@@ -218,6 +218,6 @@ fn ui_bench_builds_a_program_and_runs_it() {
     assert!(!dir.join("bench/ui/gfx_scenes.bench").exists() && !dir.join("bench/ui/gfx_scenes.bench.exe").exists(), "the executable is left behind");
     let bad = common::siq_in(&dir, &["ui", "dump"]);
     assert_eq!(bad.status, 2);
-    assert!(bad.stderr.contains("`siq ui` has the command `bench`"), "{}", bad.stderr);
+    assert!(bad.stderr.contains("`siq ui` has the commands `bench`") && bad.stderr.contains("`check`"), "{}", bad.stderr);
     let _ = std::fs::remove_dir_all(&dir);
 }

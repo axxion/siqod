@@ -465,7 +465,7 @@ ui.golden("edit_empty")
 |---|---|
 | `siq ui dump app.sq [--size 390x844] [--script s.txt]` | The semantic tree as indented text: role, name, value, state, bounds. A screen of 50 nodes is about 400 tokens. |
 | `siq ui shot app.sq -o out.png [--dark] [--scale 2]` | The reference renderer's image, for models that read images. |
-| `siq ui check app.sq` | Diagnostics with codes and fixes in the format of `siq check --json`: U01xx model rules (a body that is not idempotent, duplicate identities, unkeyed reordering), U02xx layout (overflow, clipped text, small targets, contrast), U03xx accessibility (unnamed custom widgets). |
+| `siq ui check app.sq` | The findings of `std.ui_lint` (5.6f10), one line each with code, node ref, rule and fix: U0301 to U0303 accessibility (`Ui.audit`), U0401 to U0412 for the rules D1 to D12 (clipped or cut text U0405, target size U0407, occlusion U0410, contrast U0406, reflow at 320 U0412, ...) and U0421 to U0432 for M1 to M12; U0402, U0405, U0406, U0407, U0410 and U0411 are errors and exit 1. The U01xx model rules (a body that is not idempotent, duplicate identities, unkeyed reordering) are not built. |
 | `siq ui run app.sq --script s.txt --trace` | A scripted run printing each event, the state's `Show` after it and the tree's changes. |
 | `siq ui dev app.sq` | A window that rebuilds on save and restarts with the state `ui.persist` kept. |
 | `siq ui bench app.sq` | Times per pass and per stage against the budgets of §10. |

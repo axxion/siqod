@@ -1,5 +1,5 @@
 # Rebuilds the font of `std.ui` (`std.ui_font`), once, by hand (needs fontTools: `pip install fonttools`, 4.69.1 was used):
-#   python -I compiler/fonts/subset_ui.py Inter-Variable.ttf
+#   python -I compiler/fonts/subset_ui.py Inter-Variable.ttf NotoSansHebrew-Variable.ttf
 # The source is Inter 4 (SIL Open Font License 1.1, `Inter-OFL.txt`; the licence names no Reserved Font Name, so the name stays), https://github.com/rsms/inter.
 # Two static instances are cut from the variable font, at opsz 14 (the text cut) and wght 400 (Regular) and 600 (SemiBold), then
 #   * the tabular digits (`tnum` of `zero` to `nine` only: the punctuation that `tnum` also changes would space prose badly) and
@@ -8,6 +8,8 @@
 # The result is cut to the same range as the bundled Noto Sans (Basic Latin, Latin-1, Latin Extended-A, Greek, Cyrillic, common punctuation and symbols),
 # hinting, `GSUB`, `GDEF` and the variation tables are dropped and `GPOS` keeps `kern`. `Inter-Regular-subset.ttf` and `Inter-SemiBold-subset.ttf` are written here and
 # `compiler/std/ui_font.sq` holds the same bytes as Base64 text (the library inside the compiler is text); `compiler/tests/ui.rs` checks they agree.
+# The third face is Noto Sans Hebrew (OFL, `NotoSansHebrew-OFL.txt`, no Reserved Font Name) at wght 400, cut to the letters, the final forms, the maqaf, the geresh and the gershayim
+# (no points: marks need `GPOS`, which the engine does not have), so that a Hebrew label draws; Arabic and the other right-to-left scripts have no face here.
 import base64, copy, os, sys
 from fontTools import subset
 from fontTools.ttLib import TTFont
@@ -17,6 +19,7 @@ from fontTools.varLib import instancer
 
 here = os.path.dirname(os.path.abspath(__file__))
 SRC = sys.argv[1]
+HEB = sys.argv[2]
 
 
 def single_subst(font, tag):
@@ -82,11 +85,31 @@ def bake(weight):
     return name, open(path, 'rb').read()
 
 
-fonts = [bake(400), bake(600)]
+def bake_hebrew():
+    f = TTFont(HEB, recalcTimestamp=False)
+    inst = instancer.instantiateVariableFont(f, {'wght': 400, 'wdth': 100}, inplace=False)
+    u = list(range(0x5d0, 0x5eb)) + [0x5be, 0x5f0, 0x5f1, 0x5f2, 0x5f3, 0x5f4]
+    opt = subset.Options()
+    opt.layout_features = ['kern']
+    opt.hinting = False
+    opt.notdef_outline = True
+    opt.name_IDs = [0, 1, 2, 3, 4, 6, 13, 14]
+    opt.drop_tables += ['DSIG', 'GDEF', 'GSUB', 'STAT', 'fvar', 'avar', 'gvar', 'HVAR', 'MVAR', 'FFTM', 'meta', 'cvt ', 'fpgm', 'prep', 'gasp']
+    opt.glyph_names = False
+    s = subset.Subsetter(opt)
+    s.populate(unicodes=u)
+    s.subset(inst)
+    name = 'NotoSansHebrew-Regular-subset.ttf'
+    path = os.path.join(here, name)
+    inst.save(path)
+    return name, open(path, 'rb').read()
+
+
+fonts = [bake(400), bake(600), bake_hebrew()]
 with open(os.path.join(here, '..', 'std', 'ui_font.sq'), 'w', newline='\n') as out:
     out.write('// The font of `std.ui`: Inter Regular and SemiBold (SIL Open Font License 1.1, `compiler/fonts/Inter-OFL.txt`), cut down to Latin, Greek, Cyrillic and common symbols\n')
-    out.write('// with tabular digits and a serifed I and tailed l baked in (`compiler/fonts/subset_ui.py`), %d and %d bytes, as Base64. Generated; do not edit.\n' % (len(fonts[0][1]), len(fonts[1][1])))
-    for (name, data), fn in zip(fonts, ['regular64', 'semibold64']):
+    out.write('// with tabular digits and a serifed I and tailed l baked in (`compiler/fonts/subset_ui.py`), %d and %d bytes, and Noto Sans Hebrew Regular (`compiler/fonts/NotoSansHebrew-OFL.txt`), %d bytes, as Base64. Generated; do not edit.\n' % (len(fonts[0][1]), len(fonts[1][1]), len(fonts[2][1])))
+    for (name, data), fn in zip(fonts, ['regular64', 'semibold64', 'hebrew64']):
         out.write('fn %s()->Str{\n"%s"\n}\n' % (fn, base64.b64encode(data).decode()))
     out.write('''// The value of a Base64 letter.
 fn sextet(c:Int)->Int{
@@ -137,6 +160,59 @@ ui_font.parse(ui_font.regular64())
 /// Inter SemiBold (600), for the titles and the labels that need weight.
 pub fn semibold()->gfx.Font{
 ui_font.parse(ui_font.semibold64())
+}
+/// Noto Sans Hebrew Regular (the letters only: no points, which need mark positioning), the face of the Hebrew runs of a text.
+pub fn hebrew()->gfx.Font{
+ui_font.parse(ui_font.hebrew64())
+}
+/// Whether the code point is a Hebrew letter or sign (the block U+0590 to U+05FF and the presentation forms U+FB1D to U+FB4F): the faces above have no glyph for it but `hebrew()`.
+pub fn is_hebrew(code:Int)->Bool{
+(code>=1424 and code<=1535) or (code>=64285 and code<=64335)
+}
+/// Whether `s` has a Hebrew letter.
+pub fn has_hebrew(s:Str)->Bool{
+for c in s.chars(){
+if ui_font.is_hebrew(c.code()){
+return true
+}
+}
+false
+}
+/// The runs of `s` that need one face: each a piece of text and whether it is Hebrew (a space or a digit between two Hebrew letters belongs to the run of the letters before it only when
+/// both neighbours are Hebrew, so that the faces change as little as possible). In logical order.
+pub fn runs(s:Str)->List[(Str,Bool)]{
+var out:List[(Str,Bool)]=[]
+var cur=""
+var he=false
+var first=true
+for c in s.chars(){
+let h=ui_font.is_hebrew(c.code())
+if first{
+he=h
+first=false
+}
+if h!=he{
+out.push((cur,he))
+cur=""
+he=h
+}
+cur+="{c}"
+}
+if not first{
+out.push((cur,he))
+}
+out
+}
+/// The width of `s` at `size` pixels with `base` for everything but the Hebrew letters, which come from `he`: the sum of the widths of the runs in logical order (the same number whatever the visual order).
+pub fn measure(base:gfx.Font,he:gfx.Font,s:Str,size:Float)->Float{
+if not ui_font.has_hebrew(s){
+return base.measure(s,size)
+}
+var w=0.0
+for r in ui_font.runs(s){
+w+=if r.1{he.measure(r.0,size)}else{base.measure(r.0,size)}
+}
+w
 }
 ''')
 for name, data in fonts:

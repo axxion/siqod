@@ -64,7 +64,7 @@ fn the_gallery_is_the_same_natively() {
 fn the_interface_font_is_the_font_files() {
     let text = std::fs::read_to_string(common::root().join("compiler/std/ui_font.sq")).unwrap();
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    for (k, file) in ["Inter-Regular-subset.ttf", "Inter-SemiBold-subset.ttf"].into_iter().enumerate() {
+    for (k, file) in ["Inter-Regular-subset.ttf", "Inter-SemiBold-subset.ttf", "NotoSansHebrew-Regular-subset.ttf"].into_iter().enumerate() {
         let ttf = std::fs::read(common::root().join("compiler/fonts").join(file)).unwrap();
         let quoted = text.split('"').nth(1 + 2 * k).unwrap();
         let mut want = String::new();
@@ -74,10 +74,12 @@ fn the_interface_font_is_the_font_files() {
                 want.push(if i <= chunk.len() { alphabet[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
             }
         }
-        assert!(quoted == want, "compiler/std/ui_font.sq is not compiler/fonts/{file}; run `python -I compiler/fonts/subset_ui.py Inter-Variable.ttf`");
+        assert!(quoted == want, "compiler/std/ui_font.sq is not compiler/fonts/{file}; run `python -I compiler/fonts/subset_ui.py Inter-Variable.ttf NotoSansHebrew-Variable.ttf`");
         assert!(ttf.len() < 80_000, "{file}: {}", ttf.len());
     }
-    assert!(std::fs::read_to_string(common::root().join("compiler/fonts/Inter-OFL.txt")).unwrap().contains("SIL OPEN FONT LICENSE Version 1.1"));
+    for licence in ["Inter-OFL.txt", "NotoSansHebrew-OFL.txt"] {
+        assert!(std::fs::read_to_string(common::root().join("compiler/fonts").join(licence)).unwrap().contains("SIL OPEN FONT LICENSE Version 1.1"));
+    }
 }
 
 /// The interface font is linked into the programs that use `std.ui` and into no other: a program that prints and one that draws with `gfx.Font.default()` do not carry it,
