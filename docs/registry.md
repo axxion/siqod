@@ -1,4 +1,4 @@
-# The local package registry (first slice, 9.708)
+# The local package registry (first slice, 9.720)
 
 A registry is a directory. This is the format and the rules of the tools that read and write it (`siq pkg`, `siq add`); the short sheet for models is `siq topic registry`. Written to be read without the compiler: a reader can be built from this text alone.
 
