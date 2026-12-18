@@ -1093,6 +1093,36 @@ EnumKind(_)=>0
 _=>0
 }
 }
+// `xs[i].f = v` for a list `xs`: the list is taken out of the places it is in (a field of a `mut` struct, a row of a grid, as `xs[i] = e`
+// does below), so that the `index`, the `set_field` and the `List.set` of the assignment work on one list value and one reference of
+// the element: `opt.elemfld` makes them one `List.setfld` (in place), and without that the element is shared with its slot and copied.
+// False when the place is not that (a map, an index that is a range, a type with its own `Index`): the caller stores as before.
+fn elem_field_store(mut self,base:ast.Expr,lb:ast.Expr,args:List[ast.Expr],fname:Str,v:Int)->Bool{
+if args.len()!=1 or self.is_type_info(lb){
+return false
+}
+match args[0].kind{
+Range{..}=>return false
+_=>{}
+}
+match self.ty_of(lb){
+TBuiltin(b,_)=>{
+if b!=types.BuiltinTy.List{
+return false
+}
+}
+_=>return false
+}
+let lv=self.expr_take(lb,false,true)
+let lt=self.vty(lv)
+let iv=self.expr(args[0])
+let et=self.ty_of(base)
+let e=self.emit(sir.Inst.IBuiltin("index",[lv,iv]),et)
+let ne=self.emit(sir.Inst.ISetField(e,self.field_index(et,fname),v),et)
+let nl=self.emit(sir.Inst.IBuiltin("List.set",[lv,iv,ne]),lt)
+self.assign(lb,nl)
+true
+}
 // Store `v` into a place expression (`x`, `self`, `a.b`, `t.0`, `xs[i]`).
 fn assign(mut self,place:ast.Expr,v:Int){
 // A place that `expr_mut` took out of its containers goes back through the containers it was taken from.
@@ -1121,6 +1151,14 @@ none=>{}
 }
 SelfValue=>self.write(1,v)
 Field{base,name}=>{
+match base.kind{
+Index{base:lb,args}=>{
+if self.elem_field_store(base,lb,args,name.name,v){
+return
+}
+}
+_=>{}
+}
 var bv=0
 var cached=false
 match base.kind{
@@ -1228,7 +1266,7 @@ _=>{}
 // The places of `place` from its root variable to its last step, or none when it cannot be taken: the root is a local or
 // `self`, every step is a field of a struct, a field of a tuple or the index of a list (at least one), every value on the
 // way has a placeholder, and the value itself is a collection when `need_heavy`.
-fn take_nodes(self,place:ast.Expr,need_heavy:Bool)->Opt[List[ast.Expr]]{
+fn take_nodes(self,place:ast.Expr,need_heavy:Bool,fields:Bool)->Opt[List[ast.Expr]]{
 var rev:List[ast.Expr]=[]
 var cur=place
 var lists=0
@@ -1298,7 +1336,7 @@ cur=base
 _=>return none
 }
 }
-if lists==0{
+if lists==0 and not fields{
 return none
 }
 var nodes:List[ast.Expr]=[]
@@ -1310,6 +1348,18 @@ nodes.push(rev[k])
 for i in 1..nodes.len(){
 if not self.has_placeholder(self.ty_of(nodes[i]),0){
 return none
+}
+}
+if lists==0{
+// Fields only (`s.cur` of a `mut` struct, for `s.cur[i].f = v`): worth it for a list, whose placeholder is the static empty list; a struct's is built.
+if nodes.len()<2{
+return none
+}
+for i in 1..nodes.len(){
+match self.ty_of(nodes[i]){
+TBuiltin(_,_)=>{}
+_=>return none
+}
 }
 }
 if need_heavy and not self.is_heavy(self.ty_of(place),0){
@@ -1374,7 +1424,11 @@ _=>false
 // `place` as a value that is not shared, for a change that is stored back with `assign(place, ..)`: the place itself
 // when it cannot be taken out (`need_heavy`: only a collection is worth it).
 fn expr_mut(mut self,place:ast.Expr,need_heavy:Bool)->Int{
-match self.take_nodes(place,need_heavy){
+self.expr_take(place,need_heavy,false)
+}
+// `expr_mut`; with `fields`, a place of fields only is taken too (see `take_nodes`).
+fn expr_take(mut self,place:ast.Expr,need_heavy:Bool,fields:Bool)->Int{
+match self.take_nodes(place,need_heavy,fields){
 none=>self.expr(place)
 some(nodes)=>{
 var cur=self.expr(nodes[0])
