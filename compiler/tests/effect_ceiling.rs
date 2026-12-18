@@ -448,6 +448,15 @@ fn waiting_for_tasks_is_an_effect_that_a_ceiling_names() {
         ("struct_field", "struct H{\nf:||->()\n}\nfn main(){\nlet h=H{f:||task.yield_now()}\nlet f=h.f\nf()\nprint(\"done\")\n}\n"),
         ("dyn", "trait T{\nfn w(self)!async\n}\nstruct S{\nn:Int\n}\nimpl T for S{\nfn w(self)!async{\ntask.yield_now()\n}\n}\nfn main(){\nlet d=S{n:1}.to[dyn T]()\nd.w()\nprint(\"done\")\n}\n"),
         ("declared", "fn main()!async!stdio{\ntask.yield_now()\nprint(\"done\")\n}\n"),
+        // 9.749: a task started for a host loop that waits is a wait of the program (`task.start` used to leave its `!async` to the scheduler: `main: stdio`).
+        ("start", "fn main(){\nlet h=task.start(||{\ntask.sleep(5)\n7\n})\ntask.sys_drive()\nprint(\"done {h.poll().unwrap_or(0)}\")\n}\n"),
+        ("start_named", "fn pause()->Int{\ntask.sleep(5)\n7\n}\nfn main(){\nlet h=task.start(pause)\ntask.sys_drive()\nprint(\"done {h.poll().unwrap_or(0)}\")\n}\n"),
+        ("start_private", "fn go(){\nlet _h=task.start(||task.yield_now())\n}\nfn main(){\ngo()\ntask.sys_drive()\nprint(\"done\")\n}\n"),
+        ("start_value", "fn main(){\nlet f=||{\ntask.yield_now()\n7\n}\nlet _h=task.start(f)\ntask.sys_drive()\nprint(\"done\")\n}\n"),
+        ("start_wrapper", "fn my_start[T:Send](f:||->T!async)->task.Handle[T]{\ntask.start(f)\n}\nfn main(){\nlet _h=my_start(||{\ntask.sleep(5)\n})\ntask.sys_drive()\nprint(\"done\")\n}\n"),
+        ("run_hosted", "fn main(){\ntask.run_hosted(||task.sleep(1))\nprint(\"done\")\n}\n"),
+        ("spawn", "fn main(){\nlet x=task.scope(|s|s.spawn(||{\ntask.sleep(1)\n7\n}).join())\nprint(\"{x}\")\n}\n"),
+        ("par_map_waits", "fn main(){\nlet r=task.par_map([1,2],|x|x+1)\nprint(\"{r.len()}\")\n}\n"),
     ];
     for (name, src) in programs {
         let f = write(&dir, "p.sq", src);
@@ -483,4 +492,31 @@ fn waiting_for_tasks_is_an_effect_that_a_ceiling_names() {
     // `panic` and `alloc` are still not capabilities.
     let f = write(&dir, "r.sq", "fn main(){\nlet xs=[1,2,3]\nlet i=xs.len()\nlet _y=xs[i-1]\n}\n");
     assert_eq!(run(&dir, &["run", f.to_str().unwrap(), "--ceiling", "none"]).status, 0);
+}
+
+/// 9.749: what the rule above does not catch. Starting a task that never waits, a job on a thread of its own (it must not wait: E0488) and a pool of jobs are not
+/// waits of the program: they run under `stdio` and `none`, and `check --effects` does not say `async` for them.
+#[test]
+fn starting_work_that_does_not_wait_is_not_an_async_effect() {
+    let dir = common::scratch("ceiling-async-no-wait");
+    let programs: &[(&str, &str)] = &[
+        ("start_plain", "fn main(){\nlet h=task.start(||7)\ntask.sys_drive()\nprint(\"done {h.poll().unwrap_or(0)}\")\n}\n"),
+        ("thread", "fn main(){\nlet t=task.spawn_thread(||7)\nprint(\"done {t.join()}\")\n}\n"),
+        ("job_pool", "fn main(){\nlet p=task.job_pool(2)\nlet j=p.submit(||7)\nprint(\"done {j.join()}\")\np.close()\n}\n"),
+    ];
+    for (name, src) in programs {
+        let f = write(&dir, "p.sq", src);
+        let p = f.to_str().unwrap();
+        let eff = run(&dir, &["check", p, "--effects"]);
+        assert_eq!(eff.stdout.trim(), "main: stdio", "{name}: {}{}", eff.stdout, eff.stderr);
+        for ceiling in ["stdio", "io", "stdio,async"] {
+            let out = run(&dir, &["run", p, "--ceiling", ceiling]);
+            assert_eq!(out.status, 0, "{name} under {ceiling}:\n{}{}", out.stdout, out.stderr);
+            assert!(out.stdout.contains("done 7"), "{name} under {ceiling}:\n{}{}", out.stdout, out.stderr);
+        }
+    }
+    // A task started inside a fake keeps the effect of what it does: it runs at `sys_drive`, after the block (the rule of 9.640 holds with the new signature).
+    let f = write(&dir, "q.sq", "use std.net\nfn main(){\nwith net=net.fake([]){\nlet _h=task.start(||net.connect(\"127.0.0.1\",9).is_ok())\ntask.sys_drive()\n}\nprint(\"done\")\n}\n");
+    let eff = run(&dir, &["check", f.to_str().unwrap(), "--effects"]);
+    assert_eq!(eff.stdout.trim(), "main: net stdio", "{}{}", eff.stdout, eff.stderr);
 }

@@ -40,6 +40,22 @@ HANDLERS = {
 SKIP_MODULES = {'x86', 'window', 'audio', 'audio_win', 'gpu', 'vulkan', 'input', 'input_win', 'input_evdev', 'input_mac', 'steam', 'proc', 'ffi', 'shader'}
 SKIP_FUNCTIONS = {'exit', 'abort', 'run', 'spawn', 'start', 'exec', 'kill', 'daemonize', 'sleep', 'serve', 'run_forever', 'wait_forever'}
 SIMPLE = {'Int': '0', 'Str': '"sweep-x"', 'Bool': 'false', 'Float': '0.0', 'Bytes': 'Bytes.of([])', 'Char': "'a'"}
+# 9.749: functions that a replacement does not answer and that stay charged to the caller, with the reason (each row is a decision; a row that no function matches any more fails the sweep)
+OUT = 'the replacement of `io` answers what the program reads (`io.input`); what it writes goes to the real standard output, and `!stdio` stays the caller\'s'
+UNANSWERED = {
+    ('io', 'print'): OUT,
+    ('io', 'eprint'): OUT,
+    ('io', 'write'): OUT,
+    ('log', 'info'): OUT,
+    ('log', 'warn'): OUT,
+    ('log', 'error'): OUT,
+    ('cheader_cli', 'cli'): 'a command line tool: it writes to the real standard output (`!stdio`), as `io.print` does',
+    ('glyph_fs', 'cli'): 'a command line tool: it writes to the real standard output (`!stdio`), as `io.print` does',
+    ('glyph_fs', 'cli_file'): 'a command line tool: it writes to the real standard output (`!stdio`), as `io.print` does',
+    ('net', 'sys_file'): 'a raw primitive of the system (a file read by name), not an operation of the file system the memory replaces: it stays `!fs` in the caller',
+    ('tls', 'client'): '9.705: tls reaches the system roots, the random bytes and the clock, which `net.fake` never answers; it stays `!net` in the caller',
+    ('tls', 'system_roots'): '9.705: the store of certificates of the system is not answered by `net.fake`; it stays `!net` in the caller',
+}
 FN = re.compile(r'^pub fn ([a-z_0-9]+)\((.*?)\)(?:->(.*?))?(!.*)?$')
 
 
@@ -74,7 +90,15 @@ def value_of(ty):
     ty = ty.strip()
     if ty in SIMPLE:
         return '', SIMPLE[ty]
-    if ty.startswith('List['):
+    if ty == 'List[Str]':
+        # a list of one address or name: a function that takes a list returns at once for an empty one, so the sweep never reached its primitives (9.749: `net.connect_any`
+        # opened a real socket under `net.fake`, and the sweep said nothing because it called it with `[]`)
+        return '', '["127.0.0.1"]'
+    if ty.startswith('List[') and ty.endswith(']'):
+        inner = value_of(ty[5:-1])
+        # a list of one value of the element type (lists of numbers, addresses of the library, bytes); an element that needs set-up lines stays empty
+        if inner is not None and not inner[0]:
+            return '', '[%s]' % inner[1]
         return '', '[]'
     if ty.startswith('Opt['):
         return '', 'none'
@@ -124,6 +148,16 @@ def one(job):
     text = '%s\nfn main(){\nwith %s=%s{\n%s\nlet _r=%s.%s(%s)\n}\n}\n' % ('\n'.join(uses), handler, HANDLERS[handler][0], '\n'.join(setup), module, name, ', '.join(args))
     open(path, 'w', encoding='utf-8', newline='\n').write(text)
     status, detail, result = effects.check_program_union(siq, path, d, 'sweep')
+    if status == 'ok':
+        # 9.749: a replacement answers a function or the function stays charged to the caller (9.705). A function that stays charged AND reaches the real system in the
+        # block is a call that the block does not contain: it must be a known one (UNANSWERED) or the sweep fails.
+        main = result.get('main', {})
+        names = HANDLERS[handler][1]
+
+        def of(cls):
+            return [c for c in cls if any(c == n or c.startswith(n + ':') for n in names)]
+        if of(main.get('static', [])) and of(main.get('seen', [])):
+            status = 'unanswered' if (module, name) in UNANSWERED else 'real'
     return module, name, handler, status, detail, text, result, d
 
 
@@ -159,10 +193,13 @@ def main():
         for j in jobs:
             print('%s.%s under %s' % (j[2], j[3], j[5]))
         return 0
-    stats, refused, bad = {'ok': 0, 'refused': 0, 'violation': 0}, {}, []
+    seen_unanswered = set()
+    stats, refused, bad = {'ok': 0, 'refused': 0, 'violation': 0, 'unanswered': 0, 'real': 0}, {}, []
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
         for module, name, handler, status, detail, text, result, d in ex.map(one, jobs):
             stats[status] += 1
+            if status == 'unanswered':
+                seen_unanswered.add((module, name))
             if status == 'refused':
                 refused[detail] = refused.get(detail, 0) + 1
                 print('refused %s.%s under %s: %s' % (module, name, handler, detail), flush=True)
@@ -170,9 +207,19 @@ def main():
                 bad.append((module, name, handler, detail))
                 print('VIOLATION %s.%s under %s: %s' % (module, name, handler, json.dumps(detail)), flush=True)
                 open(os.path.join(work, 'violation-%s-%s-%s.sq' % (module, name, handler)), 'w', encoding='utf-8', newline='\n').write(text)
-            if not a.keep and status != 'violation':
+            if status == 'real':
+                bad.append((module, name, handler, 'charged and real'))
+                print('REAL %s.%s under %s: the function stays charged to the caller and reaches the real system inside the replacement' % (module, name, handler), flush=True)
+                open(os.path.join(work, 'real-%s-%s-%s.sq' % (module, name, handler)), 'w', encoding='utf-8', newline='\n').write(text)
+            if not a.keep and status not in ('violation', 'real'):
                 shutil.rmtree(d, ignore_errors=True)
     print('sweep: %s; refused per code: %s' % (json.dumps(stats), json.dumps(refused, sort_keys=True)))
+    if not a.modules and stats['refused'] + stats['unanswered'] + stats['violation'] + stats['real'] + stats['ok'] == len(jobs):
+        met = {(j[2], j[3]) for j in jobs}
+        for key in sorted(UNANSWERED):
+            if key not in met or key not in seen_unanswered:
+                print('STALE %s.%s: listed as unanswered and it is not (any more)' % key)
+                bad.append((key[0], key[1], '', 'stale'))
     return 1 if bad else 0
 
 

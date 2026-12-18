@@ -280,7 +280,7 @@ fn the_mutants_of_the_module_are_caught() {
     let mutants: [(&str, Vec<(&str, &str)>); 5] = [
         ("held in a field", vec![("priv take:||->T", "priv take:T"), ("secret.Secret{take:||value}", "secret.Secret{take:value}"), ("(self.take)()", "self.take"), ("(other.take)()", "other.take")]),
         ("with an Eq", vec![("impl[T]Show for secret.Secret[T]{", "impl[T]Eq for secret.Secret[T]{\nfn eq(self,other:secret.Secret[T])->Bool{\ntrue\n}\n}\nimpl[T]Show for secret.Secret[T]{")]),
-        ("without the count", vec![("secret.sys_store(at,secret.sys_load(at)+1)", "let _unused=at")]),
+        ("without the count", vec![("secret.sys_add(secret.sys_area(),1)", "let _unused=secret.sys_area()")]),
         ("showing the value", vec![("impl[T]Show for secret.Secret[T]{\nfn show(self)->Str{\nsecret.REDACTED", "impl[T:Show]Show for secret.Secret[T]{\nfn show(self)->Str{\n\"{(self.take)()}\"")]),
         ("writing the value in reveal", vec![("impl[T]secret.Secret[T]{", "impl[T:Show]secret.Secret[T]{"), ("pub fn reveal(self)->T{\n", "pub fn reveal(self)->T{\npanic(\"{(self.take)()}\")\n")]),
     ];
@@ -369,4 +369,95 @@ fn what_a_host_call_answered_is_not_in_the_simulation_trace() {
     let differ: Vec<usize> = (0..a.len()).filter(|i| a[*i] != b[*i]).collect();
     assert!(differ.iter().all(|i| a[*i].starts_with("# test") || a[*i].starts_with("host call env.sys_get")), "{differ:?}");
     assert!(a.iter().any(|l| l.starts_with("host call env.sys_get -> result ") && l.len() == "host call env.sys_get -> result ".len() + 16));
+}
+
+/// 9.749 (finding 9 of the fifth review): `secret.releases()` is exact on every thread. The count was a load and a store of one word, and 1000 `reveal` calls of `par_map` counted
+/// 771 natively. It is one atomic add now: 4000 releases of `par_map`, then 8 threads of 500, are counted whole on the interpreter and natively (several runs: a lost add is a race).
+#[test]
+fn the_count_of_releases_is_exact_on_every_thread() {
+    let dir = common::scratch("secret-threads");
+    std::fs::write(
+        dir.join("t.sq"),
+        r#"use std.secret
+use std.task
+fn main() {
+    let ys = (0..4000).par_map(|_| secret.Secret.new("x").reveal().byte_len())
+    print("par_map {secret.releases()} {ys.sum()}")
+    var ts = []
+    for k in 0..8 {
+        ts.push(task.spawn_thread(|| {
+            var n = 0
+            for _i in 0..500 {
+                n += secret.Secret.new("y").reveal().byte_len()
+            }
+            n
+        }))
+    }
+    var total = 0
+    for t in ts {
+        total += t.join()
+    }
+    print("threads {secret.releases()} {total}")
+}
+"#,
+    )
+    .unwrap();
+    let want = "par_map 4000 4000\nthreads 8000 4000\n";
+    let o = common::siq_in(&dir, &["run", "t.sq"]);
+    assert_eq!((o.status, o.stdout.as_str()), (0, want), "{}", o.stderr);
+    let exe = exe_name(&dir, "t");
+    let b = common::siq_in(&dir, &["build", "t.sq", "-o", &exe.to_string_lossy()]);
+    assert_eq!(b.status, 0, "{}", b.stderr);
+    for run in 0..6 {
+        let ran = common::output_within(&mut Command::new(&exe)).unwrap();
+        assert_eq!(common::text(&ran.stdout), want, "native run {run}");
+    }
+}
+
+/// 9.749 (finding 10): `equal` and `equal_text` are an oracle and it is documented: they count no release, so a loop of guesses finds a value while `secret.releases()` stays 0. The
+/// behaviour is pinned (no semantics change: the count is of `reveal`), and the words that say so are in the topic, `SECURITY.md` and `docs/verification.md`.
+#[test]
+fn equal_is_an_oracle_and_counts_no_release() {
+    let dir = common::scratch("secret-oracle");
+    std::fs::write(
+        dir.join("o.sq"),
+        r#"use std.secret
+fn main() {
+    let s = secret.Secret.new("hunter2")
+    var found = ""
+    for g in ["admin", "letmein", "hunter1", "hunter2", "hunter3"] {
+        if s.equal_text(secret.Secret.new(g)) {
+            found = g
+        }
+    }
+    let b = secret.Secret.new(Bytes.of([1, 2, 3]))
+    print("found {found} bytes {b.equal(secret.Secret.new(Bytes.of([1, 2, 3])))} releases {secret.releases()}")
+}
+"#,
+    )
+    .unwrap();
+    let o = common::siq_in(&dir, &["run", "o.sq"]);
+    assert_eq!((o.status, o.stdout.as_str()), (0, "found hunter2 bytes true releases 0\n"), "{}", o.stderr);
+    for (file, words) in [("spec/topics/secret.md", &["`equal` is an oracle", "still 0"][..]), ("SECURITY.md", &["`equal` and `equal_text` count no release", "oracle"]), ("docs/verification.md", &["are an oracle", "`secret.releases()` at 0"])] {
+        let text = std::fs::read_to_string(common::root().join(file)).unwrap();
+        for w in words {
+            assert!(text.contains(w), "{file} does not say `{w}`");
+        }
+    }
+}
+
+/// 9.749: the count on wasm (one thread of the page: a load, an add and a store), run by node's `wasi` when node is there.
+#[test]
+fn the_count_of_releases_on_wasm() {
+    let dir = common::scratch("secret-wasm");
+    std::fs::write(dir.join("w.sq"), "use std.secret\nfn main() {\n    let s = secret.Secret.new(\"abc\")\n    let n = s.reveal().byte_len() + s.reveal().byte_len()\n    print(\"{n} {secret.releases()}\")\n}\n").unwrap();
+    let b = common::siq_in(&dir, &["build", "w.sq", "--target", "wasm", "-o", "w.wasm"]);
+    assert_eq!(b.status, 0, "{}", b.stderr);
+    if !Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("no node: the module was built and not run");
+        return;
+    }
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wasm_node.mjs");
+    let ran = common::output_within(&mut Command::new("node").arg("--no-warnings").arg(script).arg(dir.join("w.wasm"))).unwrap();
+    assert_eq!(common::text(&ran.stdout), "6 2\n", "{}", common::text(&ran.stderr));
 }
