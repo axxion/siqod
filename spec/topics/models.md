@@ -68,6 +68,10 @@ Layouts known (elements per block, bytes per block): F32 F16 BF16 F64 I8 I16 I32
 
 Dequantised (`values`): F32, F16, BF16 (exact), F64 and the integers (nearest `F32`), Q8_0, Q4_0, Q4_1, Q5_0, Q5_1 as ggml's `dequantize_row_*`: the scale `d` (and `m`) is an exact `F16`; Q8_0 `q * d`; Q4_0 `((qs[j] & 15) - 8) * d` for element `j` and `(qs[j] >> 4) - 8` for `j + 16`; Q4_1 `(nibble * d) + m`, the product rounded to `F32` before the sum (no fused multiply-add: ggml built with FMA contraction can differ in the last bit); Q5_x adds the bit `j` (`j + 16`) of the word `qh` as bit 4. Any other layout is `Unsupported(name, code)`. `dims[0]` varies fastest; `from` and `count` may be any range inside the tensor (only the blocks touched are read).
 
+## Real files
+
+Read once, outside the repository, from three small files of tools (llama.cpp's `stories260K` and `stories15M-q4_0`, a Hugging Face `tiny-random` Llama; SHA-256 prefixes 047bf464, 6151b192, 49c20f32): none was refused. Through `mmap.map` and through `fs.read_bytes` the headers are equal; GGUF tensor sizes by layout, padded to the alignment, add up to the data section exactly; the safetensors offsets run contiguously to the last byte; every element of every F32, Q4_0 and Q8_0 tensor (24,407,712 in the Q4_0 file) equals an independent Python `struct` decoder bit for bit; the safetensors file rewritten by `write` is byte-identical. Map, parse and dequantise the whole Q4_0 model (57 tensors, 24.4 M elements): 15 ms and 125 ms natively on Windows, peak 79 MiB.
+
 ## Checked against
 
 An independent oracle of the Python 3 standard library (`compiler/tests/models/gen/make_models.py`, no Siqod code and no download) writes the test files and prints what a reader must say; the tests compare the tensor lists, the first 1,000 values of each tensor (a hash and the first six bits), the hash of the canonical file and the verdict on 80 hostile files, in the interpreter and natively. Not checked: files from real tools (no download), `numpy` or `gguf-py`.
