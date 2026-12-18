@@ -3021,3 +3021,15 @@ fn the_request_parser_survives_ten_thousand_seeded_inputs() {
     eprintln!("fuzz: {inputs} inputs, {answers} answers, seed {seed}");
     c.finish();
 }
+
+/// 9.747: a JSON-RPC error code is an integer on the wire (`-32602`, never `-32602.0`: the server built it as a `Float` and the writer of 9.686 prints an
+/// integral float with its point), and the id of the request comes back as it came.
+#[test]
+fn an_error_code_is_written_as_an_integer() {
+    let mut c = Client::start(None);
+    c.request("initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}");
+    c.notify("notifications/initialized");
+    let bad = c.request("tools/call", "{\"name\":\"nope\",\"arguments\":{}}");
+    assert!(bad.contains("\"code\":-32602") && !bad.contains("-32602.") && bad.contains("\"id\":"), "{bad}");
+    assert_eq!(json::parse(&bad).unwrap().get("error").unwrap().get("code").unwrap().as_i64(), Some(-32602), "{bad}");
+}

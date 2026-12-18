@@ -715,7 +715,7 @@ fn a_type_name_where_a_value_is_wanted_is_e0411() {
     }
     let good = [
         "Order.Less", "Buf[U32].new(3)", "List[Int].with_capacity(3)", "Ptr.null()", "time.Duration.from_secs(2)", "json.Value.Null",
-        "Str.from_c(Ptr.null())",
+        "Str.from_c(Ptr.null())", "Map[Str, Int].new()", "Set[Int].new()", "OrdMap[Int, Str].new()",
     ];
     for t in good {
         progs.push((format!("let x = {t}\nprint(\"{{x}}\")"), false));
@@ -734,6 +734,24 @@ fn a_type_name_where_a_value_is_wanted_is_e0411() {
         }
     });
     report(&results.into_iter().flatten().collect::<Vec<_>>());
+}
+
+/// 9.747: a generic library struct (`Map`, `Set`, `OrdMap`) or a generic struct of the program named with its arguments takes an associated call
+/// like `Map.new()` with the types taken from use; the arguments are checked (a different `Map[Int, Str]` is E0400), and the note of E0411
+/// no longer offers `Int { ... }` or `Int.new(...)` for a type that has neither.
+#[test]
+fn an_associated_call_on_a_generic_struct_names_its_arguments() {
+    let src = "struct Stack[T] { items: List[T] }\nimpl[T] Stack[T] {\n    fn new() -> Stack[T] { Stack { items: [] } }\n    fn add(mut self, x: T) { self.items.push(x) }\n}\nfn main() {\n    var m = Map[Str, Int].new()\n    m[\"a\"] = 1\n    var s = Set[Int].new()\n    s.insert(4)\n    var st = Stack[Int].new()\n    st.add(3)\n    let n: Int = m[\"a\"] + st.items[0]\n    print(\"{n} {s.len()}\")\n}\n";
+    let dir = common::program("t.sq", src);
+    assert!(error_lines(&dir, "t.sq").is_empty());
+    let run = common::siq_in(&dir, &["run", "t.sq"]);
+    assert_eq!((run.status, run.stdout.as_str()), (0, "4 1\n"), "{}", run.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir = common::program("t.sq", "fn main() {\n    let _a: Map[Str, Int] = Map[Int, Str].new()\n    let _b = Int\n}\n");
+    let out = common::siq_in(&dir, &["check", "t.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.stderr.contains("E0400") && out.stderr.contains("expected `Map[Str, Int]`, found `Map[Int, Str]`"), "{}", out.stderr);
+    assert!(out.stderr.contains("E0411") && !out.stderr.contains("`Int { ... }`") && !out.stderr.contains("`Int.new(...)`"), "{}", out.stderr);
 }
 
 /// 9.719 (finding 001 of the outside fuzz campaign, recorded as by design): a plain `let name = ...` that its own function changes is a
