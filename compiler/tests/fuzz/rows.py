@@ -1,4 +1,4 @@
-"""Random programs of counted loops that read and store the rows of a list of lists (9.735, `opt.version_loop` and `opt.version_blocks`), run everywhere.
+"""Random programs of counted loops that read and store the rows of a list of lists (9.735, 9.797, `opt.version_loop` and `opt.version_blocks`), run everywhere.
 
     python rows.py --siq PATH --work DIR --seeds FIRST COUNT [--keep]
 
@@ -40,8 +40,10 @@ def program(seed):
     def idx():
         return r.choice(["k", "k", "k + 1", "k + 2", "k + 3", "0", "1", "6"])
 
+    mod = r.choice([2, 3, 4])
+
     def stmt(ind):
-        kind = r.randrange(6)
+        kind = r.randrange(8)
         a, b = idx(), idx()
         c = lit(r.choice([1, 2, 3])) if flt else str(r.choice([1, 2, 3]))
         op = r.choice(["+", "-"])
@@ -55,8 +57,16 @@ def program(seed):
             return [f"{ind}if k % 2 == 0 {{", f"{ind}  g[i][{a}] {op}= {c}", f"{ind}}}"]
         if kind == 4:
             return [f"{ind}g[i][{a}] {op}= g[i][{b}]"]
+        if kind == 6:
+            # 9.797: a row handed over as `mut` and stored at `k % m` (the take, the read, the store and the put back are one `List.put2`)
+            return [f"{ind}bumpm(mut g[i], k)"]
+        if kind == 7:
+            return [f"{ind}g[j][k % {mod}] {op}= {c}"]
         return [f"{ind}g[j][{a}] {op}= {c}"]
 
+    w(f"fn bumpm(mut r: List[{T}], k: Int) {{")
+    w(f"  r[k % {mod}] += {lit(1)}")
+    w("}")
     nfn = r.choice([2, 3])
     counts = []
     for f in range(nfn):

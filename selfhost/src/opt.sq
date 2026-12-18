@@ -3342,10 +3342,10 @@ continue
 var gone:List[Int]=[]
 var k=0
 while k<insts.len(){
-// The five instructions of the store, with the constants that the source made between them (`b[0][3] = y` has the `3` after the placeholder) skipped.
+// The first three instructions of the store, with the constants that the source made between them (`b[0][3] = y` has the `3` after the placeholder) skipped.
 var pos:List[Int]=[]
 var q=k
-while q<insts.len()and pos.len()<5{
+while q<insts.len()and pos.len()<3{
 var is_const=false
 match f.values[insts[q]].def{
 DInst(IConst(_))=>is_const=true
@@ -3359,15 +3359,13 @@ break
 q+=1
 }
 k+=1
-if pos.len()<5{
+if pos.len()<3{
 continue
 }
 let a=insts[pos[0]]
 let ph=insts[pos[1]]
 let o2=insts[pos[2]]
-let s=insts[pos[3]]
-let t=insts[pos[4]]
-if uses[a]!=1 or uses[ph]!=1 or uses[o2]!=1 or uses[s]!=1{
+if uses[ph]!=1 or uses[o2]!=1{
 continue
 }
 var xs:List[Int]=[]
@@ -3396,13 +3394,61 @@ continue
 }
 _=>continue
 }
+// Then the changes of the row (`s`) and the put back (`t`). Between the placeholder and `s` the program may read the row (`index` of it) and compute (constants, arithmetic, numeric
+// functions): a read only needs the row, which is still the value `a`, and the store waits for the sums (`bump`: `xs[k % 4] += 0.25` through a `mut` row). Anything else
+// that runs there (a call, another store, a use of the list or the placeholder) leaves the five instructions as they are.
+var reads:List[Int]=[]
+var sp=-1
+var q2=pos[2]+1
+while q2<insts.len()and sp<0{
+let w=insts[q2]
+var quiet=false
+match f.values[w].def{
+DInst(IConst(_))=>quiet=true
+DInst(IBin(_,_,_))=>quiet=true
+DInst(IUn(_,_))=>quiet=true
+DInst(IBuiltin(n,x))=>{
+if n=="index"and x.len()==2 and x[0]==a{
+reads.push(w)
+quiet=true
+}else if n=="List.set"and x.len()==3 and x[0]==a{
+sp=q2
+}else if n.starts_with("math.")or n.starts_with("Float.")or n.starts_with("Int."){
+quiet=not x.contains(xs[0])and not x.contains(o2)and not x.contains(ph)
+}
+}
+_=>{}
+}
+if sp<0 and not quiet{
+break
+}
+q2+=1
+}
+if sp<0{
+continue
+}
+let s=insts[sp]
+var tp=-1
+var q3=sp+1
+while q3<insts.len()and tp<0{
+var is_const=false
+match f.values[insts[q3]].def{
+DInst(IConst(_))=>is_const=true
+_=>{}
+}
+if not is_const{
+tp=q3
+}
+q3+=1
+}
+if tp<0 or uses[s]!=1 or uses[a]!=1+reads.len(){
+continue
+}
+let t=insts[tp]
 var kk=-1
 var y=-1
 match f.values[s].def{
 DInst(IBuiltin(n,x))=>{
-if n!="List.set"or x.len()!=3 or x[0]!=a{
-continue
-}
 kk=x[1]
 y=x[2]
 }
@@ -3438,11 +3484,18 @@ continue
 }
 f.values[t].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("List.put2",[xs[0],xs[1],kk,y]))
 f.values[t].at=f.values[a].at
+if not reads.is_empty(){
+// The row stays: its reads are the values they were.
+gone.push(ph)
+gone.push(o2)
+gone.push(s)
+}else{
 gone.push(a)
 gone.push(ph)
 gone.push(o2)
 gone.push(s)
-k=pos[4]+1
+}
+k=tp+1
 }
 if not gone.is_empty(){
 changed=true
@@ -9069,6 +9122,49 @@ none=>{}
 }
 false
 }
+// The row index `r` of a nested access: set outside the loop, or a constant made in it (the test before the loop makes the constant again). A constant made in the body
+// stands for the first value of the same number (`cm`), so that `g[1]` read in two places is one row for the test.
+fn row_index(f:sir.Func,r:Int,body:List[Bool],defb:List[Int],mut cm:List[(Int,Int)])->Int{
+if defb[r]<0 or not is_i64(f,r){
+return -1
+}
+if not body[defb[r]]{
+return r
+}
+match kint(f,r){
+some(c)=>{
+for e in cm{
+if e.0==c{
+return e.1
+}
+}
+cm.push((c,r))
+r
+}
+none=>-1
+}
+}
+// `e` is `i % c` for the counter `i` (which is never negative in a versioned loop) and a constant `c` from 1 up: the index is below `c` whatever the counter is, so
+// a row of `c` or more elements needs no test at this index. `c`, or -1.
+fn rem_const(f:sir.Func,e:Int,i:Int)->Int{
+match f.values[e].def{
+DInst(IBin(op,p,q))=>{
+if op!=sir.SBin.Rem or p!=i or not is_i64(f,e){
+return -1
+}
+match kint(f,q){
+some(c)=>{
+if c>=1 and c<=1048576{
+return c
+}
+}
+none=>{}
+}
+-1
+}
+_=>-1
+}
+}
 fn nested_scan(f:sir.Func,body:List[Bool],h:Int,t:Int,i:Int,start:List[Int],defb:List[Int])->Nest{
 var nbody=0
 for b in 0..body.len(){
@@ -9107,6 +9203,7 @@ if not has_nested and not has_put{
 return no_nest()
 }
 var nest=no_nest()
+var cm:List[(Int,Int)]=[]
 var rowv:List[Int]=[]
 var rowroot:List[Int]=[]
 var rowr:List[Int]=[]
@@ -9120,9 +9217,9 @@ DInst(IBuiltin(name,a))=>{
 if name=="index"and a.len()==2{
 if list2_ty(f.ty(a[0])){
 // A row load: the row index is set outside the loop.
-let r=a[1]
+let r=row_index(f,a[1],body,defb,mut cm)
 var root=-1
-if defb[r]>=0 and not body[defb[r]]and is_i64(f,r){
+if r>=0{
 root=entry_list(f,a[0],h,start,body,defb)
 }
 if root>=0 and list2_ty(f.ty(root)){
@@ -9157,6 +9254,11 @@ nest.adds.push(nd)
 }
 }
 }else{
+let rcv=rem_const(f,kk,i)
+if rcv>0{
+nest.cidx.push(v)
+nest_pair(mut nest,rowroot[ri],rowr[ri],-3,rcv)
+}else{
 match kint(f,kk){
 some(c)=>{
 if c<0 or c>1048576{
@@ -9168,9 +9270,10 @@ nest_pair(mut nest,rowroot[ri],rowr[ri],-3,c+1)
 none=>return no_nest()
 }
 }
+}
 }else if name=="List.put2"and a.len()==4{
-let r=a[1]
-if not list2_ty(f.ty(a[0]))or not flat_scalar(f.ty(a[3]))or defb[r]<0 or body[defb[r]]or not is_i64(f,r){
+let r=row_index(f,a[1],body,defb,mut cm)
+if not list2_ty(f.ty(a[0]))or not flat_scalar(f.ty(a[3]))or r<0{
 return no_nest()
 }
 let root=entry_list(f,a[0],h,start,body,defb)
@@ -9187,6 +9290,10 @@ nest.adds.push(nd)
 }
 }
 }else{
+let rcv=rem_const(f,kk,i)
+if rcv>0{
+nest_pair(mut nest,root,r,-3,rcv)
+}else{
 match kint(f,kk){
 some(c)=>{
 if c<0 or c>1048576{
@@ -9195,6 +9302,7 @@ return no_nest()
 nest_pair(mut nest,root,r,-3,c+1)
 }
 none=>return no_nest()
+}
 }
 }
 nest.puts.push(v)
@@ -10491,7 +10599,46 @@ f.values[t3].at=at
 cur=guard_test(mut f,cur,t3,slow)
 }
 if nest.ok{
-cur=nest_guards(mut f,nest,cur,slow,zero,last,it,at)
+// A row index that is a constant made in the body is made again before the loop, for the test.
+var tests=nest
+tests.pairs=[]
+tests.uniq=[]
+var made:List[(Int,Int)]=[]
+var remade:List[Int]=[]
+for pr in nest.pairs{
+remade.push(pr.1)
+}
+for u in nest.uniq{
+remade.push(u.1)
+}
+for r in remade{
+if defb[r]>=0 and body[defb[r]]and not made.any(|m|m.0==r){
+var c=0
+match kint(f,r){
+some(k0)=>c=k0
+none=>{}
+}
+let nr=f.push(lp.pre,sir.Inst.IConst(sir.Const.KInt(c)),f.ty(r))
+f.values[nr].at=at
+made.push((r,nr))
+}
+}
+let again=|r:Int|{
+var out=r
+for m in made{
+if m.0==r{
+out=m.1
+}
+}
+out
+}
+for pr in nest.pairs{
+tests.pairs.push((pr.0,again(pr.1),pr.2,pr.3))
+}
+for u in nest.uniq{
+tests.uniq.push((u.0,again(u.1)))
+}
+cur=nest_guards(mut f,tests,cur,slow,zero,last,it,at)
 }
 f.blocks[cur].term=some(sir.Term.TJump(fast,noargs))
 true
