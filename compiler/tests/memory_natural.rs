@@ -16,6 +16,7 @@ fn num(v: &Value, key: &str) -> f64 {
 }
 
 const SOURCE: &str = r#"use std.crypto
+use std.bench
 fn data(n: Int) -> Bytes {
     var b: Buf[U8] = Buf.new(n)
     for i in 0..n {
@@ -28,7 +29,7 @@ bench "chacha20 of 64 KiB" {
     let nonce = Bytes.of([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
     let d = data(65536)
     let out = crypto.chacha20(key, nonce, 1, d)
-    black_box(out.len())
+    bench.black_box(out.len())
 }
 "#;
 
