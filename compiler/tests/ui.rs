@@ -109,6 +109,35 @@ fn only_a_program_that_uses_the_ui_carries_the_interface_font() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A program that opens a `ui.Ui.lean` carries the Regular face and neither SemiBold nor the Hebrew face (9.750: the image of a program for a kernel of its own is 90 KB smaller), one that opens
+/// a `ui.Ui.new` carries all three.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn a_lean_ui_carries_one_face() {
+    let text = std::fs::read_to_string(common::root().join("compiler/std/ui_font.sq")).unwrap();
+    let mut parts = text.split('"');
+    let regular = parts.nth(1).unwrap()[3000..3060].to_string();
+    let semibold = parts.nth(1).unwrap()[3000..3060].to_string();
+    let hebrew = parts.nth(1).unwrap()[1000..1060].to_string();
+    let dir = common::scratch("ui-lean-size");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("siq.toml"), "[package]\nname = \"lean_size\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"io\", \"ui\"]\n").unwrap();
+    let progs = [("lean", "lean", false), ("full", "new", true)];
+    for (name, ctor, all) in progs {
+        let src = format!("use std.ui\nuse std.ui_widgets\nuse std.io\npub fn main() !io !ui {{\n    let u = ui.Ui.{ctor}(100, 100)\n    u.begin()\n    u.title(\"hi\")\n    u.finish()\n    io.print(u.dump())\n}}\n");
+        std::fs::write(dir.join(format!("src/{name}.sq")), src).unwrap();
+        let exe = dir.join(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() });
+        let o = common::siq_in(&dir, &["build", &format!("src/{name}.sq"), "-o", &exe.to_string_lossy()]);
+        assert_eq!(o.status, 0, "{name}: {}", o.stderr);
+        let bytes = std::fs::read(&exe).unwrap();
+        let has = |p: &str| bytes.windows(p.len()).any(|w| w == p.as_bytes());
+        assert!(has(&regular), "{name}: no Regular face");
+        assert_eq!(has(&semibold), all, "{name}: SemiBold");
+        assert_eq!(has(&hebrew), all, "{name}: Hebrew");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The lint (`std.ui_lint`, 5.6f10) finds no error on any scene of the gallery in any theme, and `siq ui check` runs it the way a model does: it builds the program, runs it
 /// with `lint`, prints one line a finding and exits 0 when there is no error (the scenes show every state and so carry warnings: two primary buttons, six type sizes).
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
