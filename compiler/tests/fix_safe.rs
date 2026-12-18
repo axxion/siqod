@@ -21,6 +21,34 @@ const WARNINGS: &[(&str, &str)] = &[
     ("W0013", "fn main() {\n  print(\"{}\")\n}\n"),
 ];
 
+/// 9.646: the patch of W0005 removes the clause (the keyword, the expression and the line), whatever the layout, and keeps the other clauses and the body.
+#[test]
+fn the_fix_of_an_always_true_contract_removes_the_clause() {
+    let dir = common::scratch("fix-w0005");
+    let cases: &[(&str, &str)] = &[
+        // on a line of its own
+        ("fn f(x: Int) -> Int\nrequires 1 < 2\nrequires x > 0\n{\n  x + 1\n}\nfn main() {\n  print(\"{f(1)}\")\n}\n", "fn f(x: Int) -> Int\nrequires x > 0\n{\n  x + 1\n}\nfn main() {\n  print(\"{f(1)}\")\n}\n"),
+        // indented, with an `ensures` after it
+        ("fn f(x: Int) -> Int\n    requires 2 > 1\n    ensures |r| r > x\n{\n  x + 1\n}\nfn main() {\n  print(\"{f(1)}\")\n}\n", "fn f(x: Int) -> Int\n    ensures |r| r > x\n{\n  x + 1\n}\nfn main() {\n  print(\"{f(1)}\")\n}\n"),
+        // on the line of the signature
+        ("fn f(x: Int) -> Int requires 1 < 2 {\n  x + 1\n}\nfn main() {\n  print(\"{f(1)}\")\n}\n", "fn f(x: Int) -> Int {\n  x + 1\n}\nfn main() {\n  print(\"{f(1)}\")\n}\n"),
+    ];
+    for (src, want) in cases {
+        std::fs::write(dir.join("p.sq"), src).unwrap();
+        let check = common::siq_in(&dir, &["check", "--json", "p.sq"]);
+        assert!(codes_of(&check.stdout).contains(&"W0005".to_string()) && check.stdout.contains("\"safe\":true"), "{}{}", check.stdout, check.stderr);
+        let before = run(&dir, "p.sq");
+        assert_eq!(before.0, 0, "{}", before.1);
+        let fixed = common::siq_in(&dir, &["fix", "p.sq"]);
+        assert_eq!(fixed.status, 0, "{}{}", fixed.stdout, fixed.stderr);
+        let after = std::fs::read_to_string(dir.join("p.sq")).unwrap().replace("\r\n", "\n");
+        assert_eq!(&after, want);
+        assert_eq!(run(&dir, "p.sq"), before);
+        let again = common::siq_in(&dir, &["check", "--json", "p.sq"]);
+        assert!(!codes_of(&again.stdout).contains(&"W0005".to_string()), "{}", again.stdout);
+    }
+}
+
 /// Warnings whose patch is a guess (`--all` only), with a program, and the reason: what the patch would change.
 const GUESSES: &[(&str, &str, &str)] = &[
     ("W0007", "fn main() {\n  print(\"x{2}\")\n}\n", "`\"x{2}\"` interpolates the number: `x2`; the patch makes it `x{2}`"),
@@ -60,8 +88,7 @@ fn a_safe_fix_of_a_warning_keeps_the_output() {
         let after = run(&dir, "p.sq");
         assert_eq!(before, after, "{code}: the output changed by the fix\n{after_text}");
         let again = common::siq_in(&dir, &["check", "--json", "p.sq"]);
-        // (the patch of W0005 writes `true` in place of the contract, which is a contract that is always true: it does not go away, 9.646)
-        assert!(*code == "W0005" || !codes_of(&again.stdout).contains(&code.to_string()), "{code}: still there after the fix\n{after_text}");
+        assert!(!codes_of(&again.stdout).contains(&code.to_string()), "{code}: still there after the fix\n{after_text}");
     }
 }
 

@@ -1558,5 +1558,116 @@ fn a_public_signature_may_not_name_a_type_that_stays_in_its_package() {
         let out = siq(&pkg, args);
         assert!(!out.status.success() && text(&out.stderr).contains("E0537") && text(&out.stdout).is_empty(), "{}", text(&out.stderr));
     }
+// 9.619: a method of an `impl` that is not `pub` belongs to its module, like a function: another module of the same package gets E0211 too (it was callable).
+#[test]
+fn a_method_without_pub_is_private_to_its_module() {
+    let shape = "pub struct P {\n    pub x: Int\n}\n\nimpl P {\n    pub fn new() -> P {\n        P { x: 1 }\n    }\n\n    fn secret(self) -> Int {\n        self.x + 41\n    }\n\n    fn make() -> P {\n        P { x: 5 }\n    }\n\n    pub(pkg) fn shared(self) -> Int {\n        self.x + 100\n    }\n\n    pub fn shown(self) -> Int {\n        self.secret() + P.make().x\n    }\n}\n\npub trait Name {\n    fn name(self) -> Str\n}\n\nimpl Name for P {\n    fn name(self) -> Str {\n        \"p\"\n    }\n}\n";
+    // What stays allowed: the module's own use, `pub`, `pub(pkg)` inside the package, and the methods of a trait impl (the trait's).
+    let ok = "use pkg.shape\nuse pkg.shape as s\n\nfn main() {\n    let p = shape.P.new()\n    print(\"{p.shown()} {p.shared()} {p.name()}\")\n}\n";
+    let pkg = package("methodpriv-ok", &[("src/main.sq", ok), ("src/shape.sq", shape)]);
+    let out = siq(&pkg, &["run"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "47 101 p\n");
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+    for (line, what) in [("print(\"{p.secret()}\")", "`secret`"), ("print(\"{shape.P.make().x}\")", "`make`")] {
+        let app = format!("use pkg.shape\n\nfn main() {{\n    let p = shape.P.new()\n    {line}\n}}\n");
+        let pkg = package("methodpriv-bad", &[("src/main.sq", &app), ("src/shape.sq", shape)]);
+        for args in [&["check", "--brief"][..], &["run"][..]] {
+            let out = siq(&pkg, args);
+            let err = text(&out.stderr);
+            assert!(!out.status.success() && err.contains("E0211") && err.contains(what) && err.contains("private to its module"), "{line} ({}): {err}", args[0]);
+            assert!(text(&out.stdout).is_empty(), "{line} ran: {}", text(&out.stdout));
+        }
+        let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+    }
+}
+
+// 9.620: `siq build` does not lower the `test` blocks: a test that uses `task.supervise` no longer makes it ask for `--contain-traps` (E0526), and the program still runs; `siq test` runs the test.
+#[test]
+fn a_build_leaves_the_test_blocks_out() {
+    let main = "use std.task\n\nfn main() !async {\n    print(\"built\")\n}\n\ntest \"supervised\" {\n    let n = task.supervise(|s| {\n        let h = s.spawn(|| 3)\n        h.join()\n    })\n    assert n == 3\n}\n";
+    let pkg = package("buildtests", &[("src/main.sq", main)]);
+    let out = siq(&pkg, &["build"]);
+    assert!(out.status.success() && !text(&out.stderr).contains("E0526"), "{}", text(&out.stderr));
+    let exe = pkg.join("target").join(if cfg!(windows) { "app.exe" } else { "app" });
+    let out = Command::new(&exe).output().unwrap();
+    assert_eq!(text(&out.stdout), "built\n");
+    let out = siq(&pkg, &["test"]);
+    assert!(text(&out.stdout).contains("1 passed, 0 failed"), "{}{}", text(&out.stdout), text(&out.stderr));
+    // The program itself that supervises is still refused.
+    let main = "use std.task\n\nfn main() !async {\n    let n = task.supervise(|s| {\n        let h = s.spawn(|| 3)\n        h.join()\n    })\n    print(\"{n}\")\n}\n";
+    std::fs::write(pkg.join("src/main.sq"), main).unwrap();
+    let out = siq(&pkg, &["build"]);
+    assert!(!out.status.success() && text(&out.stderr).contains("E0526"), "{}", text(&out.stderr));
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
+// 9.621: a `use` belongs to its file: `pub use dep` and `mid.dep.f()` are E0223 in `siq check`, and `siq run` stops at the same place (it said `value:mid.dep is not available yet`).
+#[test]
+fn a_use_is_not_a_re_export() {
+    let dir = scratch("pubuse");
+    assert!(siq(&dir, &["new", "app"]).status.success());
+    let write = |rel: &str, body: &str| {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    };
+    let manifest = |name: &str, deps: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[deps]\n{deps}\n");
+    write("dep/siq.toml", &manifest("dep", ""));
+    write("dep/src/lib.sq", "pub fn f() -> Int {\n    7\n}\n");
+    write("mid/siq.toml", &manifest("mid", "dep = { path = \"../dep\" }"));
+    write("app/siq.toml", &manifest("app", "mid = { path = \"../mid\" }"));
+    write("app/src/main.sq", "use mid\n\nfn main() {\n    print(\"{mid.dep.f()}\")\n}\n");
+    let app = dir.join("app");
+    // `use dep` private to its file, and `mid.dep` named by the user: E0223 where it is written.
+    write("mid/src/lib.sq", "use dep\n\npub fn mine() -> Int {\n    dep.f()\n}\n");
+    for args in [&["check", "--brief"][..], &["run"][..]] {
+        let out = siq(&app, args);
+        let err = text(&out.stderr);
+        assert!(!out.status.success() && err.contains("E0223") && err.contains("main.sq:4"), "{} private use: {err}", args[0]);
+        assert!(text(&out.stdout).is_empty(), "ran: {}", text(&out.stdout));
+    }
+    // `pub use dep`: refused where it is written, with the patch that removes `pub`.
+    write("mid/src/lib.sq", "pub use dep\n\npub fn mine() -> Int {\n    dep.f()\n}\n");
+    for args in [&["check", "--brief"][..], &["run"][..]] {
+        let out = siq(&app, args);
+        let err = text(&out.stderr);
+        assert!(!out.status.success() && err.contains("E0223") && err.contains("lib.sq:1"), "{} pub use: {err}", args[0]);
+    }
+    write("app/src/main.sq", "use mid\n\nfn main() {\n    print(\"{mid.mine()}\")\n}\n");
+    let out = siq(&dir.join("mid"), &["fix"]);
+    assert!(out.status.success() || !text(&out.stderr).contains("panic"), "{}", text(&out.stderr));
+    let fixed = std::fs::read_to_string(dir.join("mid/src/lib.sq")).unwrap();
+    assert!(fixed.starts_with("use dep") && !fixed.contains("pub use"), "{fixed}");
+    let out = siq(&app, &["run"]);
+    assert_eq!(text(&out.stdout), "7\n", "{}", text(&out.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// 9.628: a module of the package called like a library module does not take its place in the library: `use app.fs` next to `use std.fs as real` made `env.sq` of the library not compile (E0217).
+#[test]
+fn a_module_called_like_a_library_module_is_the_programs_own() {
+    // The library modules a program names without a `use` are the ones that matter most; the names of a sample that the library itself imports.
+    let names = ["fs", "env", "io", "net", "task", "time", "rand", "json", "http", "proc"];
+    let mut files: Vec<(String, String)> = vec![];
+    let mut uses = String::new();
+    let mut calls = String::new();
+    for (i, n) in names.iter().enumerate() {
+        files.push((format!("src/{n}.sq"), format!("pub fn mine() -> Int {{\n    {i}\n}}\n")));
+        uses.push_str(&format!("use pkg.{n}\nuse std.{n} as real_{n}\n"));
+        calls.push_str(&format!("    total += {n}.mine()\n"));
+    }
+    let main = format!("{uses}\nfn main() {{\n    var total = 0\n{calls}    print(\"{{total}}\")\n}}\n");
+    let mut all: Vec<(&str, &str)> = vec![("src/main.sq", main.as_str())];
+    for (p, b) in &files {
+        all.push((p.as_str(), b.as_str()));
+    }
+    let pkg = package("libnames", &all);
+    for args in [&["check", "--brief"][..], &["run"][..]] {
+        let out = siq(&pkg, args);
+        assert!(out.status.success(), "{}: {}", args[0], text(&out.stderr));
+    }
+    let out = siq(&pkg, &["run"]);
+    assert_eq!(text(&out.stdout), "45\n");
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
 }
