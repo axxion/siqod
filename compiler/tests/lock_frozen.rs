@@ -92,3 +92,54 @@ fn frozen_without_a_lock_is_an_error_with_the_fix_and_ci_is_the_default() {
     assert!(app.join("siq.lock").exists());
     done(&dir);
 }
+
+/// 9.707 (F-010 of the fourth review): a lock that exists is read and compared also when the package has no dependency. It used to be skipped (`resolved.is_empty()`), so
+/// a malformed or a stale lock was accepted under `--locked`. A package without dependencies has no lock or an empty one.
+#[test]
+fn a_lock_is_verified_when_the_package_has_no_dependencies() {
+    const STALE: &str = "format 2\ndep d 1.0.0 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\ncaps d stdio\nuses d stdio\n";
+    let dir = scratch("nodeps");
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::write(app.join("siq.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(app.join("src/main.sq"), "pub fn main() !stdio {\n    print(\"hi\")\n}\n").unwrap();
+    // no lock: nothing to verify, and none is written (frozen or not)
+    for args in [vec!["check", "--locked"], vec!["run", "--locked"], vec!["check"]] {
+        let o = siq(&app, &args);
+        assert_eq!(o.status, 0, "{args:?}: {}{}", o.out, o.err);
+        assert!(!app.join("siq.lock").exists(), "{args:?}: a package without dependencies gets no lock");
+    }
+    // a malformed lock is an error for every command that loads the package, frozen or not
+    for text in ["nonsense lock", "format 9\n", "dep d 1.0.0\n", "format 2\ncaps ghost stdio\n"] {
+        std::fs::write(app.join("siq.lock"), text).unwrap();
+        for args in [vec!["check"], vec!["check", "--locked"], vec!["run"], vec!["test"]] {
+            let o = siq(&app, &args);
+            assert_eq!(o.status, 2, "{text:?} {args:?}: {}{}", o.out, o.err);
+            assert!(o.err.contains("siq.lock"), "{text:?} {args:?}: the message names the file: {}", o.err);
+        }
+        assert_eq!(std::fs::read_to_string(app.join("siq.lock")).unwrap(), text, "a lock that cannot be read is left as it is");
+    }
+    // a stale lock (a dependency that is no longer declared): an error when frozen, and the file is not touched
+    std::fs::write(app.join("siq.lock"), STALE).unwrap();
+    for args in [vec!["check", "--locked"], vec!["run", "--locked"], vec!["test", "--locked"], vec!["build", "--locked", "-o", "out.exe"]] {
+        let o = siq(&app, &args);
+        assert_eq!(o.status, 2, "{args:?}: {}{}", o.out, o.err);
+        assert!(o.err.contains("dependency `d` is no longer a dependency") && o.err.contains("siq lock"), "{args:?}: {}", o.err);
+        assert_eq!(std::fs::read_to_string(app.join("siq.lock")).unwrap(), STALE, "{args:?}: a frozen build writes nothing");
+    }
+    // not frozen, the lock is brought up to date quietly as for any removed dependency (a dependency that is gone widens nothing), then frozen builds pass
+    let o = siq(&app, &["check"]);
+    assert_eq!(o.status, 0, "{}{}", o.out, o.err);
+    assert_eq!(lock(&app), "format 2\n");
+    for args in [vec!["check", "--locked"], vec!["run", "--locked"]] {
+        let o = siq(&app, &args);
+        assert_eq!(o.status, 0, "{args:?}: {}{}", o.out, o.err);
+    }
+    // an empty lock with a comment in it is the same lock (the comparison is of what is read, as with dependencies), and `siq lock` writes it plainly
+    std::fs::write(app.join("siq.lock"), "# edited\nformat 2\n").unwrap();
+    let o = siq(&app, &["check", "--locked"]);
+    assert_eq!(o.status, 0, "{}{}", o.out, o.err);
+    assert_eq!(siq(&app, &["lock"]).status, 0);
+    assert_eq!(lock(&app), "format 2\n");
+    done(&dir);
+}
