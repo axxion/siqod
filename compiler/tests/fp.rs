@@ -1,7 +1,7 @@
 //! `std.fp` (8.2), the low-precision floats: FP16, BF16, OFP8 E4M3 and E5M2, FP6, FP4, the scale E8M0 and the block formats MXFP8, MXFP6, MXFP4 and NVFP4.
 //!
-//! The package `tests/fp` prints digests of 345 sections (every code of every format; every structured input and 200,000 random F32 patterns for
-//! every format, rounding mode, overflow rule and reading of the specifications; random MX blocks and NVFP4 tensors; every pair of codes of E2M1, E2M3, E3M2, E4M3 and E5M2 through `mul_with` and `add_with` in five rounding modes, native and saturating, `tools/fppair.py`): `expected_fp.txt` holds the
+//! The package `tests/fp` prints digests of 583 sections (every code of every format; every structured input and 200,000 random F32 patterns for
+//! every format, rounding mode, overflow rule and reading of the specifications; random MX blocks and NVFP4 tensors; every pair of codes of E2M1, E2M3, E3M2, E4M3 and E5M2 through `mul_with` and `add_with` in five rounding modes, native and saturating, `tools/fppair.py`; one rounding of exact values, exact dot products: `tools/fpexact.py`): `expected_fp.txt` holds the
 //! lines, made by `tools/gen_fp.py` from an independent oracle (`tools/fporacle.py`, `tools/fpmx.py`: Fractions and the formulas of the OCP
 //! texts), and they must be the same on the interpreter, natively (1, 2 and 8 threads), on `wasm`, and under qemu for `linux-arm64` and
 //! `linux-riscv64` where it is there. `golden/*.txt.gz` hold every code's F32 bits and the MX and NVFP4 vectors in full: `src/golden.sq`

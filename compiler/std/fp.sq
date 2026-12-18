@@ -9,6 +9,7 @@
 // saturating; subnormals exact; `-0.0` kept; a NaN becomes the format's quiet NaN code, because the sign and payload of a NaN are not visible in
 // `F32` and `Float`). No hidden generator, no global state: every function is a function of its arguments. `docs/design.md`, "Low-precision floats",
 // lists what the specifications leave open and the choices made here; `siq topic lowfp` is the short form.
+use std.bigint
 // descriptor of a format, packed in one Int: exponent bits, mantissa bits << 4, kind << 8, bias << 10. Kind 0 has an infinity and NaNs on the
 // all-ones exponent (IEEE: FP16, BF16, E5M2), kind 1 has one NaN code and no infinity (E4M3, the all-ones exponent holds numbers), kind 2 has neither.
 const D_FP16:Int=15525
@@ -34,11 +35,8 @@ d>>10
 fn d_width(d:Int)->Int!noalloc{
 1+(d&15)+((d>>4)&15)
 }
-// the code of the largest finite magnitude
-fn d_maxc(d:Int)->Int!noalloc{
-let e=d&15
-let m=(d>>4)&15
-let kind=(d>>8)&3
+// the code of the largest finite magnitude of the format with `e` exponent bits, `m` mantissa bits and the kind `kind`
+fn mk_maxc(e:Int,m:Int,kind:Int)->Int!noalloc{
 if kind==0{
 (((1<<e)-2)<<m)|((1<<m)-1)
 }else if kind==1{
@@ -48,10 +46,7 @@ if kind==0{
 }
 }
 // the magnitude code that overflow makes (the infinity of kind 0, the NaN of kind 1), -1 for kind 2
-fn d_ovfc(d:Int)->Int!noalloc{
-let e=d&15
-let m=(d>>4)&15
-let kind=(d>>8)&3
+fn mk_ovfc(e:Int,m:Int,kind:Int)->Int!noalloc{
 if kind==0{
 ((1<<e)-1)<<m
 }else if kind==1{
@@ -59,6 +54,14 @@ if kind==0{
 }else{
 -1
 }
+}
+// the code of the largest finite magnitude
+fn d_maxc(d:Int)->Int!noalloc{
+fp.mk_maxc(d&15,(d>>4)&15,(d>>8)&3)
+}
+// the magnitude code that overflow makes (the infinity of kind 0, the NaN of kind 1), -1 for kind 2
+fn d_ovfc(d:Int)->Int!noalloc{
+fp.mk_ovfc(d&15,(d>>4)&15,(d>>8)&3)
 }
 // the magnitude code of the quiet NaN (the infinity with the top mantissa bit set; E4M3: all ones), -1 for kind 2
 fn d_nanc(d:Int)->Int!noalloc{
@@ -190,13 +193,22 @@ nn=fp.rounded(n1,emin-e2,rm,neg,rnd)
 }else{
 nn=fp.rounded(sig,u-q,rm,neg,rnd)
 }
+fp.fin(e,m,kind,bias,neg,e2,nn,rm,sat)
+}
+// The code of a number whose binary exponent is `e2` (the floor of its log2) and whose significand, rounded to the grid of the format, is the integer
+// `nn` (in units of the least bit of its binade, or of the subnormals: at most 2^(m+1)): the exponent field and the carry out of a rounding, then the
+// overflow rule (`sat`, or the format has no infinity and no NaN: the largest value; else the infinity or NaN code, or by the mode toward zero the largest).
+fn fin(e:Int,m:Int,kind:Int,bias:Int,neg:Bool,e2:Int,nn:Int,rm:Int,sat:Bool)->Int!noalloc{
+let sgn=if neg{1<<(e+m)}else{0}
+let maxc=fp.mk_maxc(e,m,kind)
 let eb=if e2+bias>1{e2+bias}else{1}
-let code=((eb-1)<<m)+nn
+let over=eb>(1<<e)
+let code=if over{maxc+1}else{((eb-1)<<m)+nn}
 if code>maxc{
 if sat or kind==2{
 return sgn|maxc
 }
-let o=fp.d_ovfc(d)
+let o=fp.mk_ovfc(e,m,kind)
 var r=o
 if rm==1{
 r=maxc
@@ -1415,4 +1427,255 @@ total=total+acc*(self.blocks[i].scale.to_f32()*other.blocks[i].scale.to_f32())
 }
 total*(self.dec_scale*other.dec_scale)
 }
+}
+// ---- one rounding of an exact value (9.683): the number as a ratio of two big integers, and the fixed-point accumulator of an exact dot product
+// The integer nearest to `num / (den * 2^u)` (`u` any sign, `num` and `den` positive) by mode `rm` as `fp.rounded` does it, for a value that is negative
+// if `neg`: the quotient, plus one if the mode rounds up. The tie is a remainder of exactly half the divisor; the stochastic carry is made when the
+// discarded part (truncated to a 32-bit fraction) plus the 32-bit word `rnd` reaches 2^32.
+fn rx_div(num:bigint.Big,den:bigint.Big,u:Int,rm:Int,neg:Bool,rnd:Int)->Int{
+let a=if u<0{num.shl(-u)}else{num}
+let b=if u>0{den.shl(u)}else{den}
+let qr=a.divmod(b)
+let n=qr.0.to_int().unwrap()
+let rem=qr.1
+if rem.is_zero(){
+return n
+}
+var up=false
+if rm==0{
+let c=rem.shl(1)
+up=c>b or(c==b and(n&1)==1)
+}else if rm==2{
+up=not neg
+}else if rm==3{
+up=neg
+}else if rm==4{
+let f=rem.shl(32)/b
+up=f.to_int().unwrap()+(rnd&0xFFFFFFFF)>=0x100000000
+}
+if up{
+n+1
+}else{
+n
+}
+}
+// The code of `num / den` (both positive) with the sign `neg` in the format of `e` exponent bits, `m` mantissa bits, kind `kind` and bias `bias`, rounded
+// ONCE by the packed mode `mode` (see `enc`) with the word `rnd`. A zero numerator is the zero code.
+fn rx(e:Int,m:Int,kind:Int,bias:Int,neg:Bool,num:bigint.Big,den:bigint.Big,mode:Int,rnd:Int)->Int{
+if num.is_zero(){
+return if neg{1<<(e+m)}else{0}
+}
+let rm=mode&7
+let sat=(mode&8)!=0
+let v10=(mode&16)!=0
+// e2 = the floor of log2(num / den): the difference of the bit lengths or one less
+var e2=num.bits()-den.bits()
+let lhs=if e2<0{num.shl(-e2)}else{num}
+let rhs=if e2>0{den.shl(e2)}else{den}
+if lhs<rhs{
+e2-=1
+}
+let emin=1-bias
+var nn=0
+if v10 and e2<emin{
+let n1=fp.rx_div(num,den,e2-m,rm,neg,rnd)
+let top=if n1==(1<<(m+1)){1}else{0}
+if e2+top<emin-m{
+return if neg{1<<(e+m)}else{0}
+}
+nn=fp.rounded(n1,emin-e2,rm,neg,rnd)
+}else{
+nn=fp.rx_div(num,den,(if e2>emin{e2}else{emin})-m,rm,neg,rnd)
+}
+fp.fin(e,m,kind,bias,neg,e2,nn,rm,(mode&8)!=0)
+}
+// the number `mant * 2^exp2` as a numerator and a denominator
+fn rx_pow2(e:Int,m:Int,kind:Int,bias:Int,neg:Bool,mant:bigint.Big,exp2:Int,mode:Int,rnd:Int)->Int{
+let num=if exp2>0{mant.shl(exp2)}else{mant}
+let den=if exp2<0{bigint.one().shl(-exp2)}else{bigint.one()}
+fp.rx(e,m,kind,bias,neg,num,den,mode,rnd)
+}
+/// The exact number `mant * 2^exp2` (`mant` not negative, any size; the sign is `neg`) rounded ONCE to the format `T` by the conversion `c`: the same
+/// rounding as `T.convert` makes of a number that fits in a `Float`, and the only way to get an exact sum, product or dot product into a format with a
+/// single rounding (no step through an `F32` or a `Float`, where a second rounding could happen). Zero is a zero of the sign `neg`.
+pub fn round_exact[T:Fmt](neg:Bool,mant:bigint.Big,exp2:Int,c:fp.Conv)->T{
+let d=T.desc()
+T.make(fp.rx_pow2(d&15,(d>>4)&15,(d>>8)&3,d>>10,neg,mant,exp2,c.mode(),c.rand))
+}
+/// The fraction `num / den` (`den` positive; `num` of any sign, any size; a `rational.Rat` gives both with `num()` and `den()`) rounded ONCE to the
+/// format `T` by `c` (a zero is a plus zero).
+pub fn round_ratio[T:Fmt](num:bigint.Big,den:bigint.Big,c:fp.Conv)->T{
+assert den.sign()>0,"the denominator is positive"
+let d=T.desc()
+T.make(fp.rx(d&15,(d>>4)&15,(d>>8)&3,d>>10,num.is_neg(),num.abs(),den,c.mode(),c.rand))
+}
+/// `round_exact` into `F32` (the modes and the saturating overflow of `c` as for the other formats; a NaN is never made).
+pub fn round_exact_f32(neg:Bool,mant:bigint.Big,exp2:Int,c:fp.Conv)->F32{
+F32.from_bits(fp.rx_pow2(8,23,0,127,neg,mant,exp2,c.mode(),c.rand))
+}
+/// `round_exact` into `Float`.
+pub fn round_exact_float(neg:Bool,mant:bigint.Big,exp2:Int,c:fp.Conv)->Float{
+Float.from_bits(fp.rx_pow2(11,52,0,1023,neg,mant,exp2,c.mode(),c.rand))
+}
+/// `round_ratio` into `F32`.
+pub fn round_ratio_f32(num:bigint.Big,den:bigint.Big,c:fp.Conv)->F32{
+assert den.sign()>0,"the denominator is positive"
+F32.from_bits(fp.rx(8,23,0,127,num.is_neg(),num.abs(),den,c.mode(),c.rand))
+}
+// an element code as a signed integer significand and the exponent of its least bit (`none` for an infinity or a NaN): the value is `sig * 2^lsb`
+fn elem_parts(d:Int,code:Int)->Opt[(Int,Int)]{
+let e=d&15
+let m=(d>>4)&15
+let kind=(d>>8)&3
+let bias=d>>10
+let ef=(code>>m)&((1<<e)-1)
+let mf=code&((1<<m)-1)
+if kind==0 and ef==(1<<e)-1{
+return none
+}
+if kind==1 and ef==(1<<e)-1 and mf==(1<<m)-1{
+return none
+}
+let neg=((code>>(e+m))&1)==1
+var sig=0
+var lsb=0
+if ef==0{
+sig=mf
+lsb=1-bias-m
+}else{
+sig=(1<<m)+mf
+lsb=ef-bias-m
+}
+some((if neg{-sig}else{sig},lsb))
+}
+/// An exact accumulator in fixed point, the golden model of a matrix engine that adds the products of low-precision elements and their E8M0 scales
+/// into one integer: `sum` counts units of 2^-`frac` and is kept in `width` bits of two's complement (the sum wraps like a register, and `overflow`
+/// stays set once a partial sum left the range; with enough width, `FixAcc.exact_for`, it never does). A term that has bits below the unit is cut
+/// down toward minus infinity (an arithmetic shift) and sets `inexact`. An infinity, a NaN element or a NaN scale sets `invalid` (the result is NaN).
+/// Nothing is rounded here: `value_f32` and the others round the accumulated number ONCE.
+@derive(Eq,Show)
+pub struct FixAcc{
+pub width:Int
+pub frac:Int
+pub sum:bigint.Big
+pub inexact:Bool
+pub overflow:Bool
+pub invalid:Bool
+}
+impl fp.FixAcc{
+/// An empty accumulator of `width` bits (1 to 4096) with the unit 2^-`frac`.
+pub fn new(width:Int,frac:Int)->fp.FixAcc{
+assert width>=1 and width<=4096,"the width of an accumulator is from 1 to 4096 bits"
+fp.FixAcc{width:width,frac:frac,sum:bigint.zero(),inexact:false,overflow:false,invalid:false}
+}
+/// An accumulator that holds every dot product of `k` terms of the element formats `a` and `b` with any two E8M0 scales exactly (the least bit of a
+/// product at the smallest scales, the largest product at the largest scales, `ceil(log2 k)` bits of carry and a sign).
+pub fn exact_for(a:fp.Elem,b:fp.Elem,k:Int)->fp.FixAcc{
+assert k>=1,"a dot product has at least one term"
+let da=a.desc()
+let db=b.desc()
+let lsb_a=1-(da>>10)-((da>>4)&15)
+let lsb_b=1-(db>>10)-((db>>4)&15)
+let frac=254-lsb_a-lsb_b
+var carry=0
+while (1<<carry)<k{
+carry+=1
+}
+// the largest product is below 2^(emax_a + emax_b + 2) at the scale 2^254
+let width=a.emax()+b.emax()+2+254+frac+carry+1
+fp.FixAcc.new(width,frac)
+}
+// add the signed integer `t` times 2^`exp2`
+fn add_term(mut self,t:Int,exp2:Int){
+if t==0{
+return
+}
+let s=exp2+self.frac
+var term=bigint.of(t)
+if s>=0{
+term=term.shl(s)
+}else{
+let q=term.shr(-s)
+if q.shl(-s)!=term{
+self.inexact=true
+}
+term=q
+}
+let lim=bigint.one().shl(self.width-1)
+let total=self.sum+term
+if total>=lim or total< -lim{
+self.overflow=true
+let modulus=lim.shl(1)
+var w=total.mod_floor(modulus)
+if w>=lim{
+w=w-modulus
+}
+self.sum=w
+}else{
+self.sum=total
+}
+}
+/// Add the product of the element codes `x` of the format `a` and `y` of the format `b`, times 2^`scale_exp` (the sum of the exponents of the two
+/// E8M0 scales, `ea + eb - 254` for codes `ea` and `eb`).
+pub fn add_product(mut self,a:fp.Elem,x:Int,b:fp.Elem,y:Int,scale_exp:Int){
+let px=fp.elem_parts(a.desc(),x)
+let py=fp.elem_parts(b.desc(),y)
+match px{
+some(p)=>match py{
+some(q)=>self.add_term(p.0*q.0,p.1+q.1+scale_exp)
+none=>{
+self.invalid=true
+}
+}
+none=>{
+self.invalid=true
+}
+}
+}
+/// Add the dot product of two blocks: every product of two elements, exact, times the two scales (2^(ea + eb - 254)), no rounding. A NaN scale
+/// makes the accumulator invalid.
+pub fn add_block(mut self,a:fp.MxBlock,b:fp.MxBlock){
+assert a.codes.len()==b.codes.len(),"the blocks differ in length"
+if a.scale.code==255 or b.scale.code==255{
+self.invalid=true
+return
+}
+let se=a.scale.code+b.scale.code-254
+for i in 0..a.codes.len(){
+self.add_product(a.elem,a.codes[i],b.elem,b.codes[i],se)
+}
+}
+/// The accumulated number rounded ONCE to `F32` by `c` (a NaN when the accumulator is invalid; zero is a plus zero).
+pub fn to_f32(self,c:fp.Conv)->F32{
+if self.invalid{
+return Float.from_bits(0x7FF8000000000000).to[F32]()
+}
+fp.round_exact_f32(self.sum.is_neg(),self.sum.abs(),-self.frac,c)
+}
+/// The accumulated number rounded ONCE to `Float`.
+pub fn to_float(self,c:fp.Conv)->Float{
+if self.invalid{
+return Float.from_bits(0x7FF8000000000000)
+}
+fp.round_exact_float(self.sum.is_neg(),self.sum.abs(),-self.frac,c)
+}
+/// The accumulated number rounded ONCE to the format `T`.
+pub fn to_fmt[T:Fmt](self,c:fp.Conv)->T{
+if self.invalid{
+return T.nan()
+}
+fp.round_exact[T](self.sum.is_neg(),self.sum.abs(),-self.frac,c)
+}
+}
+/// The exact dot product of two lists of blocks (`mx_dot` with no rounding but the last): every product and every scale exact, summed in a fixed-point
+/// accumulator wide enough for it (`FixAcc.exact_for` with the number of terms), rounded ONCE to `F32` by `c`. The blocks of each list have one
+/// element format.
+pub fn mx_dot_exact(a:List[fp.MxBlock],b:List[fp.MxBlock],c:fp.Conv)->F32{
+assert a.len()==b.len() and a.len()>0,"the lists differ in length or are empty"
+var acc=fp.FixAcc.exact_for(a[0].elem,b[0].elem,a.len()*fp.MX_K)
+for i in 0..a.len(){
+assert a[i].elem==a[0].elem and b[i].elem==b[0].elem,"the blocks of a list have one element format"
+acc.add_block(a[i],b[i])
+}
+acc.to_f32(c)
 }

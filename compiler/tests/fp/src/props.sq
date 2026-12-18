@@ -373,3 +373,137 @@ assert noalloc_hot_path(1.5,0,0)>0
 assert fp.Fp8E4M3.encode(1.0625,fp.STOCHASTIC|fp.SAT,0x80000000)==fp.Fp8E4M3.convert(1.0625,fp.Conv.stochastic(0x80000000).saturating()).bits()
 assert fp.Fp8E4M3.encode(1.0625,fp.RU|fp.V1_0,0)==fp.Fp8E4M3.convert(1.0625,fp.Conv.ru().with_spec(fp.Spec.V1_0)).bits()
 }
+test"MX 5.3.1: every element format offers both overflow rules, saturation (SAT) and overflow (OVF), by one switch"{
+let nat=fp.Conv.rne()
+let sat=fp.Conv.rne().saturating()
+// E4M3: SAT is +-448, OVF is NaN; E5M2: SAT is +-57344, OVF is +-Inf; the NaN and Inf of the input are not changed by SAT (NaN stays NaN)
+assert fp.Fp8E4M3.convert(1000.0,sat).bits()==0x7E and fp.Fp8E4M3.convert(-1000.0,sat).bits()==0xFE
+assert fp.Fp8E4M3.convert(1000.0,nat).bits()==0x7F and fp.Fp8E4M3.convert(-1000.0,nat).is_nan()
+assert fp.Fp8E5M2.convert(1.0e6,sat).bits()==0x7B and fp.Fp8E5M2.convert(-1.0e6,sat).bits()==0xFB
+assert fp.Fp8E5M2.convert(1.0e6,nat).bits()==0x7C and fp.Fp8E5M2.convert(-1.0e6,nat).bits()==0xFC
+// FP6 and FP4 have neither Inf nor NaN: both rules clamp (the specification requires clamping and allows nothing else to be required)
+assert fp.Fp6E3M2.convert(100.0,sat).bits()==0x1F and fp.Fp6E3M2.convert(100.0,nat).bits()==0x1F
+assert fp.Fp6E2M3.convert(-100.0,sat).bits()==0x3F and fp.Fp6E2M3.convert(-100.0,nat).bits()==0x3F
+assert fp.Fp4E2M1.convert(100.0,sat).bits()==7 and fp.Fp4E2M1.convert(100.0,nat).bits()==7 and fp.Fp4E2M1.convert(-100.0,nat).bits()==15
+assert fp.Fp8E4M3.convert(Float.from_bits(0x7FF8000000000000).to[F32](),sat).is_nan()
+}
+test"one rounding of an exact value is not the rounding of an F32 that was rounded already"{
+// 57344 + 2^-20: just above the largest E5M2 value. Round up: one rounding goes past the maximum (the infinity); through an F32 (ulp 2^-8 there)
+// the value is 57344 again and rounds to the maximum.
+let one=bigint.one()
+let mant=bigint.of(57344).shl(20)+one
+let ru=fp.Conv.ru()
+assert fp.round_exact[fp.Fp8E5M2](false,mant,-20,ru).bits()==0x7C
+assert fp.round_exact[fp.Fp8E5M2](false,mant,-20,fp.Conv.rd()).bits()==0x7B
+assert fp.round_exact[fp.Fp8E5M2](true,mant,-20,fp.Conv.rd()).bits()==0xFC
+assert fp.round_exact[fp.Fp8E5M2](false,mant,-20,ru.saturating()).bits()==0x7B
+let two_step=fp.Fp8E5M2.convert((57344.0+0.00000095367431640625).to[F32](),ru)
+assert two_step.bits()==0x7B
+// the middle of E4M3's last binade: 464 is the tie between 448 and the overflow; one more unit above it is beyond
+assert fp.round_exact[fp.Fp8E4M3](false,bigint.of(464),0,fp.Conv.rne()).bits()==0x7E
+assert fp.round_exact[fp.Fp8E4M3](false,bigint.of(464).shl(30)+one,-30,fp.Conv.rne()).bits()==0x7F
+// zero and tiny values keep the sign
+assert fp.round_exact[fp.Fp8E4M3](true,bigint.zero(),0,fp.Conv.rne()).bits()==0x80
+assert fp.round_exact[fp.Fp8E4M3](true,one,-4000,fp.Conv.rne()).bits()==0x80 and fp.round_exact[fp.Fp8E4M3](false,one,-4000,fp.Conv.ru()).bits()==1
+assert fp.round_exact_f32(false,one,200,fp.Conv.rne()).bits()==f(Float.from_bits(0x7FF0000000000000)).bits()
+assert fp.round_exact_f32(false,one,200,fp.Conv.rz()).bits()==0x7F7FFFFF
+assert fp.round_exact_float(false,bigint.of(3),-1,fp.Conv.rne())==1.5
+}
+fn lcg(mut s:Int)->Int{
+s=s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+(s>>32)&0xFFFFFFFF
+}
+fn prop_formats[T:Fmt](seed:Int){
+var s=seed
+for _ in 0..400{
+// a significand of up to 100 bits and a power of two in the range of the format
+var mant=bigint.zero()
+for _ in 0..4{
+mant=mant.shl(32).bit_or(bigint.of(lcg(mut s)))
+}
+mant=mant.shr(lcg(mut s)%100)+bigint.one()
+let exp2=lcg(mut s)%140-110
+let neg=lcg(mut s)%2==1
+let word=lcg(mut s)
+for c in[fp.Conv.rne(),fp.Conv.rz(),fp.Conv.ru(),fp.Conv.rd(),fp.Conv.stochastic(word),fp.Conv.rne().saturating(),fp.Conv.ru().saturating()]{
+let a:T=fp.round_exact[T](neg,mant,exp2,c)
+// the same value as a reduced fraction (the Rat lowers the terms by their gcd): rounding once gives the same code
+let num=if exp2>0{mant.shl(exp2)}else{mant}
+let den=if exp2<0{bigint.one().shl(-exp2)}else{bigint.one()}
+let r=rational.of(if neg{-num}else{num},den).unwrap()
+let b:T=fp.round_ratio[T](r.num(),r.den(),c)
+assert a.bits()==b.bits()
+// and when the value is a Float, the conversion from the Float (one rounding of the exact double) is the same
+if mant.bits()<=53 and exp2>-200 and exp2<200{
+let m=mant.to_int().unwrap().to[Float]()
+let x=m*Float.from_bits((exp2+1023)<<52)
+let y=if neg{-x}else{x}
+assert T.convert_float(y,c).bits()==a.bits()
+}
+}
+}
+}
+test"property: rounding the exact value once equals rounding its exact fraction, and the Float, in every format and mode"{
+prop_formats[fp.Fp16](11)
+prop_formats[fp.Bf16](12)
+prop_formats[fp.Fp8E4M3](13)
+prop_formats[fp.Fp8E5M2](14)
+prop_formats[fp.Fp6E2M3](15)
+prop_formats[fp.Fp6E3M2](16)
+prop_formats[fp.Fp4E2M1](17)
+}
+test"FixAcc: the widths of an exact dot product, wrap, truncation and the invalid cases"{
+// E4M3 x E4M3: the least bit of a product is 2^-18, the scales add 2^-254; the largest product 448^2 < 2^18 at the scale 2^254; 5 bits for 32 terms
+let a=fp.FixAcc.exact_for(fp.Elem.E4M3,fp.Elem.E4M3,32)
+assert a.frac==272 and a.width==8+8+2+254+272+5+1
+let b=fp.FixAcc.exact_for(fp.Elem.E5M2,fp.Elem.E5M2,1)
+assert b.frac==254+32 and b.width==15+15+2+254+286+0+1
+// a sum that fits is exact; 1.0 * 1.0 + 0.5 * 0.5 = 1.25 with the unit 2^-4
+var s=fp.FixAcc.new(16,4)
+s.add_product(fp.Elem.E4M3,0x38,fp.Elem.E4M3,0x38,0)
+s.add_product(fp.Elem.E4M3,0x30,fp.Elem.E4M3,0x30,0)
+assert s.sum==bigint.of(20) and not s.inexact and not s.overflow and not s.invalid
+assert s.to_f32(fp.Conv.rne())==f(1.25)
+// the scale exponent moves the product: 1.0 * 1.0 * 2^3 = 8
+s.add_product(fp.Elem.E4M3,0x38,fp.Elem.E4M3,0x38,3)
+assert s.to_f32(fp.Conv.rne())==f(9.25)
+// a term below the unit is cut toward minus infinity and flagged: 2^-5 with the unit 2^-4 is 0, -2^-5 is -2^-4
+var t=fp.FixAcc.new(16,4)
+t.add_product(fp.Elem.E4M3,0x10,fp.Elem.E4M3,0x38,0)
+assert t.sum==bigint.zero() and t.inexact
+var u=fp.FixAcc.new(16,4)
+u.add_product(fp.Elem.E4M3,0x90,fp.Elem.E4M3,0x38,0)
+assert u.sum==bigint.of(-1) and u.inexact
+// two's complement wrap at the width: 8 bits hold -128 to 127 units; 96 + 96 = 192 wraps to -64
+var w=fp.FixAcc.new(8,0)
+w.add_product(fp.Elem.E4M3,0x6C,fp.Elem.E4M3,0x38,0)
+w.add_product(fp.Elem.E4M3,0x6C,fp.Elem.E4M3,0x38,0)
+assert w.overflow and w.sum==bigint.of(-64)
+// an infinity, a NaN element or a NaN scale make the result NaN
+var n=fp.FixAcc.new(64,20)
+n.add_product(fp.Elem.E5M2,0x7C,fp.Elem.E5M2,0x3C,0)
+assert n.invalid and n.to_f32(fp.Conv.rne()).bits()&0x7FFFFFFF==0x7FC00000
+var m=fp.FixAcc.new(64,20)
+m.add_product(fp.Elem.E4M3,0x7F,fp.Elem.E4M3,0x38,0)
+assert m.invalid
+}
+test"the exact dot product keeps what the serial F32 sum loses (448*448 + 2^-18 - 448*448)"{
+let cs=[0x7E,0x01,0xFE]
+var xs:List[Int]=[]
+var ys:List[Int]=[]
+for i in 0..32{
+xs.push(if i<3{cs[i]}else{0})
+ys.push(if i<3{[0x7E,0x01,0x7E][i]}else{0})
+}
+let one=fp.E8M0{code:127}
+let a=fp.MxBlock{elem:fp.Elem.E4M3,scale:one,codes:xs}
+let b=fp.MxBlock{elem:fp.Elem.E4M3,scale:one,codes:ys}
+// serial F32: 200704 + 2^-18 = 200704 (the ulp there is 2^-6), then minus 200704 = 0
+assert a.dot(b)==f(0.0)
+assert fp.mx_dot_exact([a],[b],fp.Conv.rne())==f(0.000003814697265625)
+// the exact result rounded once in every mode: a positive value, so up moves it by one ulp only when it is not representable (it is)
+assert fp.mx_dot_exact([a],[b],fp.Conv.ru())==f(0.000003814697265625)
+// a NaN scale
+let nanb=fp.MxBlock{elem:fp.Elem.E4M3,scale:fp.E8M0{code:255},codes:ys}
+assert fp.mx_dot_exact([a],[nanb],fp.Conv.rne()).bits()&0x7FFFFFFF==0x7FC00000
+}

@@ -64,3 +64,17 @@ Nvfp4.quantize(xs)  .dec_scale .len .blocks[.scale (Fp8E4M3), .codes] .dequantiz
 - MX scale (OCP MX 1.1 section 6.3): `2^(floor(log2 max|x|) - emax of the element)` (emax 15, 8, 4, 2, 2) clamped to `2^-127 .. 2^127`; elements are `x / scale` converted with the saturating rule (`MxOpts` rounding); a NaN or infinity in the block makes the scale NaN (codes 0); an all-zero block has scale 1. `exp_adj` is the optional `expAdj` of equation 4.
 - `dot`: products exact, summed in `F32` in index order from +0.0, the two scales applied once at the end; `mx_dot` adds the blocks' dots in order.
 - NVFP4 (NVIDIA's paper, appendix B; not an OCP text): 16 elements and an E4M3 scale per block, one `F32` per tensor: `s_enc = 2688 / amax`, `s_dec = 1 / s_enc`, scale `= e4m3(amax_b / 6 * s_enc)`, `x * (1 / (scale * s_dec))` rounded to E2M1; each step is one `F32` operation. Not checked against hardware.
+
+## One rounding of an exact value, and an exact dot product
+
+```
+fp.round_exact[T](neg, mant: Big, exp2, conv)->T   mant * 2^exp2 (any size) rounded ONCE to any Fmt; round_exact_f32 round_exact_float
+fp.round_ratio[T](num, den, conv)->T               num / den (Big, den > 0; a Rat is r.num(), r.den()); round_ratio_f32
+fp.FixAcc.new(width, frac)  FixAcc.exact_for(elemA, elemB, k)   .add_product(ea, x, eb, y, scale_exp)  .add_block(a, b)
+          .to_f32(conv) .to_float(conv) .to_fmt[T](conv)   .sum (units of 2^-frac) .overflow .inexact .invalid
+fp.mx_dot_exact(as, bs, conv)->F32                 every product and scale exact, ONE rounding at the end
+```
+
+- `Conv` works as for `convert` (five modes, `saturating()`, `with_spec`). `x.add_with(y, c)` is one `F32` sum of the decoded values and then one rounding, so it can differ from the exact sum rounded once; `round_exact` is that second form.
+- `FixAcc` is the model of a matrix engine's fixed-point register: two's complement of `width` bits (a wrap sets `overflow`), a term below the unit is cut toward minus infinity (`inexact`), an infinity, NaN element or NaN scale sets `invalid` (the result is NaN). `exact_for` gives the width and fraction that hold every dot product of `k` terms with any two scales (E4M3 x E4M3, 32 terms: 550 bits, unit 2^-272).
+- Overflow (MX 5.3.1: an implementation MUST support both): `convert` offers `Saturate` (SAT: the largest value, E4M3 +-448, E5M2 +-57344) and `Native` (OVF: NaN for E4M3, infinity for E5M2) for every element format; FP6 and FP4 have neither and clamp under both.
