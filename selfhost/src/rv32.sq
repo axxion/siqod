@@ -1,0 +1,1218 @@
+// `--target freestanding-riscv32`, the first slice of the chip toolchain (docs/mcu-design.md): SIR to RV32IM machine code in an ELF32 image
+// for the `virt` machine of QEMU, for programs that need no heap and no runtime (`!noalloc` in the strict sense: nothing here allocates).
+//
+// This is not the x86-64 translation of `rv64.sq`: `Int` is 64 bits, so an `Int` here is a pair of 32-bit words (low word in the lower
+// register or the lower address) and every operation is written out for the pair, with the traps of the other targets (overflow of
+// `+ - * / neg`, a shift outside 0 to 63, a division by zero). What the slice supports: `Int` and `Bool` values, `Int` constants and
+// arithmetic, comparisons, calls, branches, loops, `proc.exit`. Everything else is refused with a line that names it.
+//
+// Calling convention: the ilp32 convention of the RISC-V psABI. An `Int` travels in an aligned pair of argument registers (a0:a1,
+// a2:a3, a4:a5, a6:a7, the low word in the lower one), a `Bool` in one; the result is in a0 (a0:a1 for an `Int`). No argument goes on
+// the stack yet (more than eight words is refused). Nothing uses the saved registers, so nothing needs saving but `ra`.
+//
+// Code generation: one stack slot a value (a word or two), no register allocation: every instruction loads its operands, computes and
+// stores. Constants are loaded where they are used and own no slot. The instructions are those of RV32I and M; compressed instructions
+// are not written (the image runs on RV32IMC cores all the same), and branches to labels are written as the opposite branch over a `jal`
+// so that a function may be larger than 4 KiB.
+use pkg.bytes
+use pkg.rv64
+use pkg.sir
+use pkg.tyctx
+use pkg.types
+const M32=4294967295
+// The RISC-V registers by their numbers.
+const X0=0
+const RA=1
+const SP=2
+const T0=5
+const T1=6
+const T2=7
+const A0=10
+const A1=11
+const A2=12
+const A3=13
+const A4=14
+const A5=15
+const A6=16
+const A7=17
+const T3=28
+const T4=29
+const T5=30
+const T6=31
+// Where the image is loaded and starts (the RAM of the `virt` machine), where its stack starts (1 MiB above), the test finisher and the UART.
+pub const BASE=2147483648
+const STACK_TOP=2148532224
+const MAX_REACH=1048574
+const MSG_OVERFLOW="integer overflow: does not fit in Int"
+// What a value is made of: two words (`Int`), one (`Bool`), none (`()`), or something this slice does not have.
+const K_NONE=0
+const K_WORD=1
+const K_PAIR=2
+const K_BAD=-1
+fn kind_of(t:types.Ty)->Int{
+match t{
+TInt(I64)=>K_PAIR
+TBool=>K_WORD
+TUnit=>K_NONE
+TNever=>K_NONE
+_=>K_BAD
+}
+}
+fn words_of(k:Int)->Int{
+if k==K_PAIR{2}else if k==K_WORD{1}else{0}
+}
+struct Gen{
+cx:tyctx.Cx
+funcs:List[sir.Func]
+// The code, a word each; the positions of the labels (-1 until bound); the places that wait for one: (word, label, kind), kind 0 `jal x0`, 1 `jal ra`, 2 `auipc a0` and `addi a0` of an address.
+w:List[Int]
+labels:List[Int]
+fix:List[(Int,Int,Int)]
+flabel:List[Int]
+// The traps: the message, the label of the stub that reports it, the label of its text.
+msgs:List[Str]
+mstub:List[Int]
+mdata:List[Int]
+l_exit:Int
+l_trapmsg:Int
+l_mul:Int
+l_div:Int
+l_shl:Int
+l_sar:Int
+errs:List[Str]
+// Which of the four helpers (multiply, divide, shift left, shift right) a call asked for: only those are written.
+used:List[Bool]
+// The function being written.
+cur:Int
+off:List[Int]
+kind:List[Int]
+isc:List[Bool]
+cv:List[Int]
+blab:List[Int]
+frame:Int
+scratch:Int
+bnext:Int
+// The functions and helpers with the words where they start and end, for the symbol table.
+syms:List[(Str,Int,Int)]
+}
+impl Gen{
+fn p(mut self,word:Int){
+self.w.push(word)
+}
+fn label(mut self)->Int{
+self.labels.push(-1)
+self.labels.len()-1
+}
+fn bind(mut self,l:Int){
+self.labels.set(l,self.w.len())
+}
+// A jump to a label: `jal` with room for 1 MiB either way.
+fn jmp(mut self,l:Int){
+self.fix.push((self.w.len(),l,0))
+self.p(rv64.jal(X0,0))
+}
+fn call(mut self,l:Int){
+self.fix.push((self.w.len(),l,1))
+self.p(rv64.jal(RA,0))
+}
+// A branch on `f3` (the `BEQ`.. of `rv64`) to a label: the opposite branch over a `jal`.
+fn br(mut self,f3:Int,a:Int,b:Int,l:Int){
+self.p(rv64.btype(f3^1,a,b,8))
+self.jmp(l)
+}
+fn la_a0(mut self,l:Int){
+self.fix.push((self.w.len(),l,2))
+self.p(rv64.auipc(A0,0))
+self.p(rv64.addi(A0,A0,0))
+}
+// `rd = w` for a 32-bit pattern `w` (0 to 2^32 - 1).
+fn li(mut self,rd:Int,w:Int){
+let s=if w>=2147483648{w-4294967296}else{w}
+if rv64.fits12(s){
+self.p(rv64.addi(rd,X0,s))
+return
+}
+self.p(rv64.lui(rd,rv64.hi20(w)))
+let lo=rv64.lo12(w)
+if lo!=0{
+self.p(rv64.addi(rd,rd,lo))
+}
+}
+// A load or store of a word of the frame; a frame of 2 KiB or more goes through t6.
+fn mem(mut self,store:Bool,r:Int,off:Int){
+if rv64.fits12(off){
+self.p(if store{rv64.store(2,r,SP,off)}else{rv64.load(2,r,SP,off)})
+return
+}
+self.li(T6,off)
+self.p(rv64.add(T6,T6,SP))
+self.p(if store{rv64.store(2,r,T6,0)}else{rv64.load(2,r,T6,0)})
+}
+fn sp_add(mut self,delta:Int){
+if rv64.fits12(delta){
+self.p(rv64.addi(SP,SP,delta))
+return
+}
+self.li(T6,delta&M32)
+self.p(rv64.add(SP,SP,T6))
+}
+// The pair of value `v` into `lo` and `hi`.
+fn ld_pair(mut self,lo:Int,hi:Int,v:Int){
+if self.isc[v]{
+let n=self.cv[v]
+self.li(lo,n&M32)
+self.li(hi,(n>>32)&M32)
+}else{
+self.mem(false,lo,self.off[v])
+self.mem(false,hi,self.off[v]+4)
+}
+}
+fn ld_word(mut self,r:Int,v:Int){
+if self.isc[v]{
+self.li(r,self.cv[v]&M32)
+}else{
+self.mem(false,r,self.off[v])
+}
+}
+fn st_pair(mut self,v:Int,lo:Int,hi:Int){
+self.mem(true,lo,self.off[v])
+self.mem(true,hi,self.off[v]+4)
+}
+fn st_word(mut self,v:Int,r:Int){
+self.mem(true,r,self.off[v])
+}
+// The label of the stub that reports `msg` and ends the machine.
+fn trap(mut self,msg:Str)->Int{
+for k in 0..self.msgs.len(){
+if self.msgs[k]==msg{
+return self.mstub[k]
+}
+}
+self.msgs.push(msg)
+let s=self.label()
+let d=self.label()
+self.mstub.push(s)
+self.mdata.push(d)
+s
+}
+fn refuse(mut self,what:Str){
+self.errs.push("error[E0218]: `{self.funcs[self.cur].name}` {what}: `--target freestanding-riscv32` is a first slice (`Int` and `Bool`, no heap, no runtime; docs/mcu-design.md) and has not this yet")
+}
+// ----------------------------------------------------------------- the helpers (leaf routines; arguments a0..a4, results a0:a1 and for division a0:a1)
+fn helper_exit(mut self){
+// a0 = status: 0 is a pass of the test finisher, else the status goes in the upper half with 0x3333.
+let le=self.l_exit
+self.bind(le)
+let pass=self.label()
+let go=self.label()
+self.br(rv64.BEQ,A0,X0,pass)
+self.p(rv64.slli(T1,A0,16))
+self.p(rv64.lui(T2,3))
+self.p(rv64.addi(T2,T2,819))
+self.p(rv64.or_(T1,T1,T2))
+self.jmp(go)
+self.bind(pass)
+self.p(rv64.lui(T1,5))
+self.p(rv64.addi(T1,T1,1365))
+self.bind(go)
+self.p(rv64.lui(T0,256))
+self.p(rv64.store(2,T1,T0,0))
+let spin=self.label()
+self.bind(spin)
+self.jmp(spin)
+}
+fn helper_trapmsg(mut self){
+// a0 = address, a1 = length of a text for the UART; then the status 101.
+let lt=self.l_trapmsg
+self.bind(lt)
+self.p(rv64.lui(T0,65536))
+let top=self.label()
+let done=self.label()
+self.bind(top)
+self.br(rv64.BEQ,A1,X0,done)
+self.p(rv64.load(0,T1,A0,0))
+self.p(rv64.store(0,T1,T0,0))
+self.p(rv64.addi(A0,A0,1))
+self.p(rv64.addi(A1,A1,-1))
+self.jmp(top)
+self.bind(done)
+self.p(rv64.addi(A0,X0,101))
+let le=self.l_exit
+self.jmp(le)
+}
+// The negation of the pair (lo, hi) into (lo, hi), through t0 and t1.
+fn neg_pair(mut self,lo:Int,hi:Int){
+self.p(rv64.sub(T0,X0,lo))
+self.p(rv64.sltu(T1,X0,lo))
+self.p(rv64.sub(hi,X0,hi))
+self.p(rv64.sub(hi,hi,T1))
+self.p(rv64.addi(lo,T0,0))
+}
+fn helper_mul(mut self){
+// a0:a1 * a2:a3 -> a0:a1, a trap when the product does not fit 64 bits signed: the product of the magnitudes, which must reach 2^63 at most (2^63 only for a negative product).
+let lm=self.l_mul
+self.bind(lm)
+let ovf=self.trap(MSG_OVERFLOW)
+let l1=self.label()
+let l2=self.label()
+let l3=self.label()
+let l4=self.label()
+let l5=self.label()
+let l6=self.label()
+self.p(rv64.xor(T6,A1,A3))
+self.p(rv64.srli(T6,T6,31))
+self.br(rv64.BGE,A1,X0,l1)
+self.neg_pair(A0,A1)
+self.bind(l1)
+self.br(rv64.BGE,A3,X0,l2)
+self.neg_pair(A2,A3)
+self.bind(l2)
+// Two magnitudes with a high word: too large. Otherwise make b the one with no high word.
+self.br(rv64.BEQ,A1,X0,l3)
+self.br(rv64.BNE,A3,X0,ovf)
+self.bind(l3)
+self.br(rv64.BEQ,A3,X0,l4)
+self.p(rv64.addi(T0,A0,0))
+self.p(rv64.addi(A0,A2,0))
+self.p(rv64.addi(A2,T0,0))
+self.p(rv64.addi(T0,A1,0))
+self.p(rv64.addi(A1,A3,0))
+self.p(rv64.addi(A3,T0,0))
+self.bind(l4)
+self.p(rv64.mulhu(T0,A1,A2))
+self.br(rv64.BNE,T0,X0,ovf)
+self.p(rv64.mul(T1,A1,A2))
+self.p(rv64.mul(T2,A0,A2))
+self.p(rv64.mulhu(T3,A0,A2))
+self.p(rv64.add(T3,T3,T1))
+self.p(rv64.sltu(T4,T3,T1))
+self.br(rv64.BNE,T4,X0,ovf)
+self.br(rv64.BGE,T3,X0,l5)
+self.br(rv64.BEQ,T6,X0,ovf)
+self.p(rv64.lui(T4,524288))
+self.br(rv64.BNE,T3,T4,ovf)
+self.br(rv64.BNE,T2,X0,ovf)
+self.bind(l5)
+self.br(rv64.BEQ,T6,X0,l6)
+self.neg_pair(T2,T3)
+self.bind(l6)
+self.p(rv64.addi(A0,T2,0))
+self.p(rv64.addi(A1,T3,0))
+self.p(rv64.ret())
+}
+// The shared part of the shifts: a trap unless the count a2:a3 is 0 to 63; a return when it is 0.
+fn shift_head(mut self,done:Int){
+let bad=self.trap("shift is out of range for a 64-bit integer")
+self.br(rv64.BNE,A3,X0,bad)
+self.p(rv64.sltiu(T0,A2,64))
+self.br(rv64.BEQ,T0,X0,bad)
+self.br(rv64.BEQ,A2,X0,done)
+}
+fn helper_shl(mut self){
+let ls=self.l_shl
+self.bind(ls)
+let done=self.label()
+let big=self.label()
+self.shift_head(done)
+self.p(rv64.sltiu(T0,A2,32))
+self.br(rv64.BEQ,T0,X0,big)
+self.p(rv64.rop(0,1,A1,A1,A2))
+self.p(rv64.sub(T1,X0,A2))
+self.p(rv64.addi(T1,T1,32))
+self.p(rv64.rop(0,5,T2,A0,T1))
+self.p(rv64.or_(A1,A1,T2))
+self.p(rv64.rop(0,1,A0,A0,A2))
+self.p(rv64.ret())
+self.bind(big)
+self.p(rv64.addi(T1,A2,-32))
+self.p(rv64.rop(0,1,A1,A0,T1))
+self.p(rv64.addi(A0,X0,0))
+self.bind(done)
+self.p(rv64.ret())
+}
+fn helper_sar(mut self){
+let lr_=self.l_sar
+self.bind(lr_)
+let done=self.label()
+let big=self.label()
+self.shift_head(done)
+self.p(rv64.sltiu(T0,A2,32))
+self.br(rv64.BEQ,T0,X0,big)
+self.p(rv64.rop(0,5,A0,A0,A2))
+self.p(rv64.sub(T1,X0,A2))
+self.p(rv64.addi(T1,T1,32))
+self.p(rv64.rop(0,1,T2,A1,T1))
+self.p(rv64.or_(A0,A0,T2))
+self.p(rv64.rop(32,5,A1,A1,A2))
+self.p(rv64.ret())
+self.bind(big)
+self.p(rv64.addi(T1,A2,-32))
+self.p(rv64.rop(32,5,A0,A1,T1))
+self.p(rv64.srai(A1,A1,31))
+self.bind(done)
+self.p(rv64.ret())
+}
+fn helper_div(mut self){
+// a0:a1 / a2:a3 (a4 = 0) or a0:a1 % a2:a3 (a4 = 1) -> a0:a1; truncating, as the other targets (a trap on a zero divisor and on MIN / -1).
+let ld=self.l_div
+self.bind(ld)
+let zero=self.trap("division by zero")
+let ovf=self.trap(MSG_OVERFLOW)
+let general=self.label()
+let zrem=self.label()
+let la=self.label()
+let lb=self.label()
+let lop=self.label()
+let lsub=self.label()
+let lskip=self.label()
+let lr=self.label()
+let lsign=self.label()
+let lend=self.label()
+self.p(rv64.or_(T0,A2,A3))
+self.br(rv64.BEQ,T0,X0,zero)
+self.p(rv64.and_(T0,A2,A3))
+self.p(rv64.addi(T0,T0,1))
+self.br(rv64.BNE,T0,X0,general)
+// The divisor is -1: the remainder is 0, the quotient is the negation (MIN has none).
+self.br(rv64.BNE,A4,X0,zrem)
+self.p(rv64.lui(T0,524288))
+self.p(rv64.xor(T1,A1,T0))
+self.p(rv64.or_(T1,T1,A0))
+self.br(rv64.BEQ,T1,X0,ovf)
+self.neg_pair(A0,A1)
+self.p(rv64.ret())
+self.bind(zrem)
+self.p(rv64.addi(A0,X0,0))
+self.p(rv64.addi(A1,X0,0))
+self.p(rv64.ret())
+self.bind(general)
+// t6: bit 0 the quotient is negative, bit 1 the dividend is.
+self.p(rv64.srli(T0,A1,31))
+self.p(rv64.srli(T1,A3,31))
+self.p(rv64.xor(T2,T0,T1))
+self.p(rv64.slli(T0,T0,1))
+self.p(rv64.or_(T6,T0,T2))
+self.br(rv64.BGE,A1,X0,la)
+self.neg_pair(A0,A1)
+self.bind(la)
+self.br(rv64.BGE,A3,X0,lb)
+self.neg_pair(A2,A3)
+self.bind(lb)
+// Restoring division of the magnitudes: n = a1:a0, d = a3:a2, quotient a5:a4, remainder t1:t0, a count in t2; the mode moves to a7.
+self.p(rv64.addi(A7,A4,0))
+self.p(rv64.addi(A4,X0,0))
+self.p(rv64.addi(A5,X0,0))
+self.p(rv64.addi(T0,X0,0))
+self.p(rv64.addi(T1,X0,0))
+self.p(rv64.addi(T2,X0,64))
+self.bind(lop)
+self.p(rv64.srli(T3,T0,31))
+self.p(rv64.slli(T1,T1,1))
+self.p(rv64.or_(T1,T1,T3))
+self.p(rv64.slli(T0,T0,1))
+self.p(rv64.srli(T3,A1,31))
+self.p(rv64.or_(T0,T0,T3))
+self.p(rv64.srli(T3,A0,31))
+self.p(rv64.slli(A1,A1,1))
+self.p(rv64.or_(A1,A1,T3))
+self.p(rv64.slli(A0,A0,1))
+self.p(rv64.srli(T3,A4,31))
+self.p(rv64.slli(A5,A5,1))
+self.p(rv64.or_(A5,A5,T3))
+self.p(rv64.slli(A4,A4,1))
+self.br(rv64.BLTU,T1,A3,lskip)
+self.br(rv64.BNE,T1,A3,lsub)
+self.br(rv64.BLTU,T0,A2,lskip)
+self.bind(lsub)
+self.p(rv64.sltu(T3,T0,A2))
+self.p(rv64.sub(T0,T0,A2))
+self.p(rv64.sub(T1,T1,A3))
+self.p(rv64.sub(T1,T1,T3))
+self.p(rv64.ori(A4,A4,1))
+self.bind(lskip)
+self.p(rv64.addi(T2,T2,-1))
+self.br(rv64.BNE,T2,X0,lop)
+self.br(rv64.BNE,A7,X0,lr)
+self.p(rv64.addi(A0,A4,0))
+self.p(rv64.addi(A1,A5,0))
+self.p(rv64.andi(T3,T6,1))
+self.jmp(lsign)
+self.bind(lr)
+self.p(rv64.addi(A0,T0,0))
+self.p(rv64.addi(A1,T1,0))
+self.p(rv64.srli(T3,T6,1))
+self.p(rv64.andi(T3,T3,1))
+self.bind(lsign)
+self.br(rv64.BEQ,T3,X0,lend)
+self.neg_pair(A0,A1)
+self.bind(lend)
+self.p(rv64.ret())
+}
+// ----------------------------------------------------------------- one function
+// The registers of the parameters: for each the first register (-1: none), or an error when they do not fit the eight argument registers.
+fn arg_regs(mut self,kinds:List[Int])->List[Int]{
+var out:List[Int]=[]
+var a=0
+for k in kinds{
+if k==K_PAIR{
+if a%2==1{
+a+=1
+}
+out.push(A0+a)
+a+=2
+}else if k==K_WORD{
+out.push(A0+a)
+a+=1
+}else{
+out.push(-1)
+}
+}
+if a>8{
+self.refuse("takes or passes more than eight words of arguments (the rest would go on the stack)")
+}
+out
+}
+// The moves of a jump to block `b` with `args`: through the scratch area of the frame when a value that is moved is a parameter that another move writes.
+fn moves(mut self,b:Int,args:List[Int]){
+let params=self.funcs[self.cur].blocks[b].params
+var dst:List[Int]=[]
+var src:List[Int]=[]
+for k in 0..params.len(){
+if params[k]!=args[k]and self.kind[params[k]]!=K_NONE{
+dst.push(params[k])
+src.push(args[k])
+}
+}
+var clash=false
+for s in src{
+if dst.contains(s){
+clash=true
+}
+}
+if not clash{
+for k in 0..dst.len(){
+self.move_value(dst[k],src[k])
+}
+return
+}
+var at=self.scratch
+for k in 0..dst.len(){
+self.to_scratch(src[k],at)
+at+=words_of(self.kind[src[k]])*4
+}
+at=self.scratch
+for k in 0..dst.len(){
+self.from_scratch(dst[k],at)
+at+=words_of(self.kind[dst[k]])*4
+}
+}
+fn move_value(mut self,d:Int,s:Int){
+if self.kind[d]==K_PAIR{
+self.ld_pair(T0,T1,s)
+self.st_pair(d,T0,T1)
+}else{
+self.ld_word(T0,s)
+self.st_word(d,T0)
+}
+}
+fn to_scratch(mut self,s:Int,at:Int){
+if self.kind[s]==K_PAIR{
+self.ld_pair(T0,T1,s)
+self.mem(true,T0,at)
+self.mem(true,T1,at+4)
+}else{
+self.ld_word(T0,s)
+self.mem(true,T0,at)
+}
+}
+fn from_scratch(mut self,d:Int,at:Int){
+if self.kind[d]==K_PAIR{
+self.mem(false,T0,at)
+self.mem(false,T1,at+4)
+self.st_pair(d,T0,T1)
+}else{
+self.mem(false,T0,at)
+self.st_word(d,T0)
+}
+}
+// A jump to block `b`: nothing when it is the next one.
+fn goto(mut self,b:Int){
+if b!=self.bnext{
+self.jmp(self.blab[b])
+}
+}
+fn epilogue(mut self){
+let fr=self.frame
+self.mem(false,RA,fr-4)
+self.sp_add(fr)
+self.p(rv64.ret())
+}
+fn function(mut self,fid:Int){
+let f=self.funcs[fid]
+self.cur=fid
+let nv=f.values.len()
+self.off=[]
+self.kind=[]
+self.isc=[]
+self.cv=[]
+for _k in 0..nv{
+self.off.push(0)
+self.kind.push(K_NONE)
+self.isc.push(false)
+self.cv.push(0)
+}
+for k in 0..nv{
+let kd=kind_of(f.values[k].ty)
+if kd==K_BAD{
+// A value of a type the slice has: only the ones the blocks hold matter, see below.
+self.kind.set(k,K_BAD)
+}else{
+self.kind.set(k,kd)
+}
+}
+if not f.mut_params.is_empty(){
+self.refuse("has a `mut` parameter")
+return
+}
+for m in f.marks{
+if m.0=="interrupt"{
+self.refuse("is an `@interrupt` handler")
+return
+}
+}
+// Slots for what the blocks hold; constants own none.
+var at=0
+var words=0
+for b in f.blocks{
+var pw=0
+for p in b.params{
+if self.kind[p]==K_BAD{
+self.refuse("has a block parameter of type `{self.cx.show(f.values[p].ty)}`")
+return
+}
+self.off.set(p,at)
+at+=words_of(self.kind[p])*4
+pw+=words_of(self.kind[p])
+}
+if pw>words{
+words=pw
+}
+for i in b.insts{
+if self.kind[i]==K_BAD{
+self.refuse("has a value of type `{self.cx.show(f.values[i].ty)}`")
+return
+}
+match f.values[i].def{
+DInst(IConst(c))=>{
+match c{
+KInt(n)=>{
+self.isc.set(i,true)
+self.cv.set(i,n)
+}
+KBool(x)=>{
+self.isc.set(i,true)
+self.cv.set(i,if x{1}else{0})
+}
+KUnit=>{}
+KFloat(_)|KChar(_)|KStr(_)=>{
+self.refuse("has a constant that is not an `Int`, a `Bool` or `()`")
+return
+}
+}
+}
+DInst(_)|DParam(_,_)=>{
+self.off.set(i,at)
+at+=words_of(self.kind[i])*4
+}
+}
+}
+}
+for t in f.params{
+if kind_of(t)==K_BAD{
+self.refuse("has a parameter of type `{self.cx.show(t)}`")
+return
+}
+}
+if kind_of(f.ret)==K_BAD{
+self.refuse("returns `{self.cx.show(f.ret)}`")
+return
+}
+self.scratch=at
+at+=words*4
+var frame=at+4
+frame=(frame+15)/16*16
+self.frame=frame
+self.blab=[]
+for _b in f.blocks{
+let l=self.label()
+self.blab.push(l)
+}
+let start=self.w.len()
+self.bind(self.flabel[fid])
+// The prologue: the frame, the return address, the parameters from their registers.
+self.sp_add(-frame)
+self.mem(true,RA,frame-4)
+var pk:List[Int]=[]
+for p in f.blocks[0].params{
+pk.push(self.kind[p])
+}
+let regs=self.arg_regs(pk)
+for k in 0..pk.len(){
+let p=f.blocks[0].params[k]
+if pk[k]==K_PAIR{
+self.st_pair(p,regs[k],regs[k]+1)
+}else if pk[k]==K_WORD{
+self.st_word(p,regs[k])
+}
+}
+for bi in 0..f.blocks.len(){
+self.bnext=bi+1
+self.bind(self.blab[bi])
+let b=f.blocks[bi]
+for i in b.insts{
+self.inst(f,i)
+}
+match b.term{
+some(t)=>self.term(f,t)
+none=>self.refuse("has a block that does not end")
+}
+}
+self.syms.push((f.name,start,self.w.len()))
+}
+fn term(mut self,f:sir.Func,t:sir.Term){
+match t{
+TJump(b,args)=>{
+self.moves(b,args)
+self.goto(b)
+}
+TBranch(c,tb,targs,fb,fargs)=>{
+self.ld_word(T0,c)
+let other=self.label()
+self.br(rv64.BEQ,T0,X0,other)
+self.moves(tb,targs)
+self.jmp(self.blab[tb])
+self.bind(other)
+self.moves(fb,fargs)
+self.goto(fb)
+}
+TSwitch(v,cases,d)=>{
+let pair=self.kind[v]==K_PAIR
+if pair{
+self.ld_pair(T0,T1,v)
+}else{
+self.ld_word(T0,v)
+}
+for c in cases{
+self.li(T2,c.0&M32)
+self.p(rv64.xor(T4,T0,T2))
+if pair{
+self.li(T3,(c.0>>32)&M32)
+self.p(rv64.xor(T5,T1,T3))
+self.p(rv64.or_(T4,T4,T5))
+}
+self.br(rv64.BEQ,T4,X0,self.blab[c.1])
+}
+self.jmp(self.blab[d])
+}
+TReturn(v)=>{
+let k=self.kind[v]
+if k==K_PAIR{
+self.ld_pair(A0,A1,v)
+}else if k==K_WORD{
+self.ld_word(A0,v)
+}
+self.epilogue()
+}
+TTrap(msg,_)=>self.jmp(self.trap(msg))
+TUnreachable=>self.jmp(self.trap("unreachable code was reached"))
+}
+}
+fn inst(mut self,f:sir.Func,v:Int){
+match f.values[v].def{
+DInst(inst)=>{
+match inst{
+IConst(_)=>{}
+IBin(op,x,y)=>self.bin(v,op,x,y)
+IUn(op,x)=>self.un(v,op,x)
+ICall(g,args)=>self.call_fn(v,g,args)
+IBuiltin(name,args)=>{
+if name=="proc.exit"and args.len()==1 and self.kind[args[0]]==K_PAIR{
+self.ld_pair(A0,A1,args[0])
+let le=self.l_exit
+self.jmp(le)
+}else{
+self.refuse("calls the runtime function `{name}`")
+}
+}
+ICallIndirect(_,_)=>self.refuse("calls a closure")
+ICallExtern(n,_)=>self.refuse("calls the C function `{n}`")
+IDup(_)=>self.refuse("shares a heap value")
+IDrop(_)=>self.refuse("releases a heap value")
+IAsm(_,_)=>self.refuse("has inline `asm`")
+_=>self.refuse("builds a tuple, a struct, an enum value or a closure (all of them are heap values or need a layout this slice has not)")
+}
+}
+DParam(_,_)=>{}
+}
+}
+fn call_fn(mut self,v:Int,g:Int,args:List[Int]){
+var ks:List[Int]=[]
+for a in args{
+ks.push(self.kind[a])
+}
+let regs=self.arg_regs(ks)
+for k in 0..args.len(){
+if ks[k]==K_PAIR{
+self.ld_pair(regs[k],regs[k]+1,args[k])
+}else if ks[k]==K_WORD{
+self.ld_word(regs[k],args[k])
+}
+}
+let fl=self.flabel[g]
+self.call(fl)
+if self.kind[v]==K_PAIR{
+self.st_pair(v,A0,A1)
+}else if self.kind[v]==K_WORD{
+self.st_word(v,A0)
+}
+}
+fn un(mut self,v:Int,op:sir.SUn,x:Int){
+let k=self.kind[x]
+match op{
+Neg=>{
+if k!=K_PAIR{
+self.refuse("negates something that is not an `Int`")
+return
+}
+let ovf=self.trap(MSG_OVERFLOW)
+self.ld_pair(T0,T1,x)
+self.p(rv64.lui(T2,524288))
+self.p(rv64.xor(T3,T1,T2))
+self.p(rv64.or_(T3,T3,T0))
+self.br(rv64.BEQ,T3,X0,ovf)
+self.p(rv64.sub(T4,X0,T0))
+self.p(rv64.sltu(T5,X0,T0))
+self.p(rv64.sub(A6,X0,T1))
+self.p(rv64.sub(A6,A6,T5))
+self.st_pair(v,T4,A6)
+}
+Not=>{
+self.ld_word(T0,x)
+self.p(rv64.xori(T0,T0,1))
+self.st_word(v,T0)
+}
+BitNot=>{
+if k!=K_PAIR{
+self.refuse("complements something that is not an `Int`")
+return
+}
+self.ld_pair(T0,T1,x)
+self.p(rv64.xori(T0,T0,-1))
+self.p(rv64.xori(T1,T1,-1))
+self.st_pair(v,T0,T1)
+}
+}
+}
+fn helper_call(mut self,v:Int,which:Int,x:Int,y:Int,mode:Int){
+self.used.set(which,true)
+let l=if which==0{self.l_mul}else if which==1{self.l_div}else if which==2{self.l_shl}else{self.l_sar}
+self.ld_pair(A0,A1,x)
+self.ld_pair(A2,A3,y)
+if mode>=0{
+self.p(rv64.addi(A4,X0,mode))
+}
+self.call(l)
+self.st_pair(v,A0,A1)
+}
+fn bin(mut self,v:Int,op:sir.SBin,x:Int,y:Int){
+let k=self.kind[x]
+if k==K_WORD{
+self.bin_word(v,op,x,y)
+return
+}
+if k!=K_PAIR{
+self.refuse("computes with something that is not an `Int` or a `Bool`")
+return
+}
+match op{
+Add=>{
+let ovf=self.trap(MSG_OVERFLOW)
+self.ld_pair(T0,T1,x)
+self.ld_pair(T2,T3,y)
+self.p(rv64.add(T4,T0,T2))
+self.p(rv64.sltu(A6,T4,T0))
+self.p(rv64.add(T5,T1,T3))
+self.p(rv64.add(T5,T5,A6))
+self.p(rv64.xor(A7,T1,T5))
+self.p(rv64.xor(T6,T3,T5))
+self.p(rv64.and_(A7,A7,T6))
+self.br(rv64.BLT,A7,X0,ovf)
+self.st_pair(v,T4,T5)
+}
+Sub=>{
+let ovf=self.trap(MSG_OVERFLOW)
+self.ld_pair(T0,T1,x)
+self.ld_pair(T2,T3,y)
+self.p(rv64.sub(T4,T0,T2))
+self.p(rv64.sltu(A6,T0,T2))
+self.p(rv64.sub(T5,T1,T3))
+self.p(rv64.sub(T5,T5,A6))
+self.p(rv64.xor(A7,T1,T3))
+self.p(rv64.xor(T6,T1,T5))
+self.p(rv64.and_(A7,A7,T6))
+self.br(rv64.BLT,A7,X0,ovf)
+self.st_pair(v,T4,T5)
+}
+Mul=>self.helper_call(v,0,x,y,-1)
+Div=>self.helper_call(v,1,x,y,0)
+Rem=>self.helper_call(v,1,x,y,1)
+And=>{
+self.ld_pair(T0,T1,x)
+self.ld_pair(T2,T3,y)
+self.p(rv64.and_(T0,T0,T2))
+self.p(rv64.and_(T1,T1,T3))
+self.st_pair(v,T0,T1)
+}
+Or=>{
+self.ld_pair(T0,T1,x)
+self.ld_pair(T2,T3,y)
+self.p(rv64.or_(T0,T0,T2))
+self.p(rv64.or_(T1,T1,T3))
+self.st_pair(v,T0,T1)
+}
+Xor=>{
+self.ld_pair(T0,T1,x)
+self.ld_pair(T2,T3,y)
+self.p(rv64.xor(T0,T0,T2))
+self.p(rv64.xor(T1,T1,T3))
+self.st_pair(v,T0,T1)
+}
+Shl=>self.helper_call(v,2,x,y,-1)
+Shr=>self.helper_call(v,3,x,y,-1)
+Eq=>{
+self.ld_pair(T0,T1,x)
+self.ld_pair(T2,T3,y)
+self.p(rv64.xor(T4,T0,T2))
+self.p(rv64.xor(T5,T1,T3))
+self.p(rv64.or_(T4,T4,T5))
+self.p(rv64.sltiu(T4,T4,1))
+self.st_word(v,T4)
+}
+Ne=>{
+self.ld_pair(T0,T1,x)
+self.ld_pair(T2,T3,y)
+self.p(rv64.xor(T4,T0,T2))
+self.p(rv64.xor(T5,T1,T3))
+self.p(rv64.or_(T4,T4,T5))
+self.p(rv64.sltu(T4,X0,T4))
+self.st_word(v,T4)
+}
+Lt=>self.less(v,x,y,false)
+Gt=>self.less(v,y,x,false)
+Le=>self.less(v,y,x,true)
+Ge=>self.less(v,x,y,true)
+}
+}
+// `x < y` of two `Int`s, or with `inv` the opposite (`x >= y`): the high words signed, then the low ones unsigned.
+fn less(mut self,v:Int,x:Int,y:Int,inv:Bool){
+self.ld_pair(T0,T1,x)
+self.ld_pair(T2,T3,y)
+self.p(rv64.slt(A6,T1,T3))
+self.p(rv64.xor(A7,T1,T3))
+self.p(rv64.sltiu(A7,A7,1))
+self.p(rv64.sltu(T4,T0,T2))
+self.p(rv64.and_(T4,T4,A7))
+self.p(rv64.or_(T4,T4,A6))
+if inv{
+self.p(rv64.xori(T4,T4,1))
+}
+self.st_word(v,T4)
+}
+fn bin_word(mut self,v:Int,op:sir.SBin,x:Int,y:Int){
+self.ld_word(T0,x)
+self.ld_word(T2,y)
+match op{
+And=>self.p(rv64.and_(T4,T0,T2))
+Or=>self.p(rv64.or_(T4,T0,T2))
+Xor=>self.p(rv64.xor(T4,T0,T2))
+Eq=>{
+self.p(rv64.xor(T4,T0,T2))
+self.p(rv64.sltiu(T4,T4,1))
+}
+Ne=>{
+self.p(rv64.xor(T4,T0,T2))
+self.p(rv64.sltu(T4,X0,T4))
+}
+_=>{
+self.refuse("orders `Bool` values or does arithmetic on them")
+return
+}
+}
+self.st_word(v,T4)
+}
+}
+// The functions `main` reaches, in order of their index: `ICall` is the only edge (a closure or an indirect call is refused when its function is written).
+fn reachable(funcs:List[sir.Func],roots:List[Int])->List[Int]{
+var seen:List[Bool]=[]
+for _k in 0..funcs.len(){
+seen.push(false)
+}
+var stack=roots
+while not stack.is_empty(){
+let i=stack.pop().unwrap_or(0)
+if seen[i]{
+continue
+}
+seen.set(i,true)
+for b in funcs[i].blocks{
+for v in b.insts{
+match funcs[i].values[v].def{
+DInst(inst)=>match inst{
+ICall(g,_)=>stack.push(g)
+IClosure(g,_)=>stack.push(g)
+_=>{}
+}
+DParam(_,_)=>{}
+}
+}
+}
+}
+var out:List[Int]=[]
+for i in 0..funcs.len(){
+if seen[i]{
+out.push(i)
+}
+}
+out
+}
+fn put_text(mut o:bytes.ByteVec,s:Str){
+for k in 0..s.byte_len(){
+o.push(s.byte_at(k))
+}
+}
+// The bytes of the ELF32 file: the header, one program header (code only, read and execute, at `BASE`), the code, the symbol table of the functions and the section headers
+// (`.text`, `.symtab`, `.strtab`, `.shstrtab`) that `objdump` and `gdb` read; `qemu` reads the program header only.
+fn elf32(code:List[Int],syms:List[(Str,Int,Int)])->bytes.ByteVec{
+let code_off=128
+let size=code.len()*4
+var strtab=bytes.vec()
+strtab.push(0)
+var symtab=bytes.vec()
+// The null symbol.
+for _k in 0..16{
+symtab.push(0)
+}
+for s in syms{
+let name_at=strtab.len()
+put_text(mut strtab,s.0)
+strtab.push(0)
+symtab.put32(name_at)
+symtab.put32(BASE+s.1*4)
+symtab.put32((s.2-s.1)*4)
+// A global function, in section 1 (`.text`).
+symtab.push(18)
+symtab.push(0)
+symtab.put16(1)
+}
+var shstr=bytes.vec()
+shstr.push(0)
+let n_text=shstr.len()
+put_text(mut shstr,".text")
+shstr.push(0)
+let n_symtab=shstr.len()
+put_text(mut shstr,".symtab")
+shstr.push(0)
+let n_strtab=shstr.len()
+put_text(mut shstr,".strtab")
+shstr.push(0)
+let n_shstr=shstr.len()
+put_text(mut shstr,".shstrtab")
+shstr.push(0)
+let symtab_off=code_off+size
+let strtab_off=symtab_off+symtab.len()
+let shstr_off=strtab_off+strtab.len()
+let sh_off=(shstr_off+shstr.len()+3)/4*4
+var o=bytes.vec_room(sh_off+5*40)
+// ELF header: 32-bit, little endian, version 1, executable, RISC-V, entry at the base, soft-float (no flags, no compressed instructions written).
+o.push(127)
+o.push(69)
+o.push(76)
+o.push(70)
+o.push(1)
+o.push(1)
+o.push(1)
+for _k in 0..9{
+o.push(0)
+}
+o.put16(2)
+o.put16(243)
+o.put32(1)
+o.put32(BASE)
+o.put32(52)
+o.put32(sh_off)
+o.put32(0)
+o.put16(52)
+o.put16(32)
+o.put16(1)
+o.put16(40)
+o.put16(5)
+o.put16(4)
+// The program header: PT_LOAD, read and execute.
+o.put32(1)
+o.put32(code_off)
+o.put32(BASE)
+o.put32(BASE)
+o.put32(size)
+o.put32(size)
+o.put32(5)
+o.put32(16)
+o.resize(code_off)
+for w in code{
+o.put32(w)
+}
+o.put_vec(symtab)
+o.put_vec(strtab)
+o.put_vec(shstr)
+o.resize(sh_off)
+// Section headers: name, type, flags, address, offset, size, link, info, alignment, entry size.
+for _k in 0..10{
+o.put32(0)
+}
+for h in [(n_text,1,6,BASE,code_off,size,0,0,4,0),(n_symtab,2,0,0,symtab_off,symtab.len(),3,1,4,16),(n_strtab,3,0,0,strtab_off,strtab.len(),0,0,1,0),(n_shstr,3,0,0,shstr_off,shstr.len(),0,0,1,0)]{
+o.put32(h.0)
+o.put32(h.1)
+o.put32(h.2)
+o.put32(h.3)
+o.put32(h.4)
+o.put32(h.5)
+o.put32(h.6)
+o.put32(h.7)
+o.put32(h.8)
+o.put32(h.9)
+}
+o
+}
+/// The ELF32 image of the program whose `main` is function `main` of `funcs`, or the lines that say what the slice cannot do.
+pub fn module(cx:tyctx.Cx,funcs:List[sir.Func],main:Int)->Res[bytes.ByteVec,List[Str]]{
+var g=Gen{cx:cx,funcs:funcs,w:[],labels:[],fix:[],flabel:[],msgs:[],mstub:[],mdata:[],l_exit:0,l_trapmsg:0,l_mul:0,l_div:0,l_shl:0,l_sar:0,errs:[],used:[false,false,false,false],cur:0,off:[],kind:[],isc:[],cv:[],blab:[],frame:0,scratch:0,bnext:0,syms:[]}
+let alive=reachable(funcs,[main])
+for _k in 0..funcs.len(){
+let l=g.label()
+g.flabel.push(l)
+}
+g.l_exit=g.label()
+g.l_trapmsg=g.label()
+g.l_mul=g.label()
+g.l_div=g.label()
+g.l_shl=g.label()
+g.l_sar=g.label()
+// The entry: the stack, `main`, then the end of the machine with status 0.
+g.p(rv64.lui(SP,STACK_TOP>>12))
+let fm=g.flabel[main]
+g.call(fm)
+// `main` ends the machine with its status: 0 for `main()`, the low word of what `main() -> Int` returned.
+if kind_of(funcs[main].ret)!=K_PAIR{
+g.p(rv64.addi(A0,X0,0))
+}
+let le=g.l_exit
+g.jmp(le)
+g.syms.push(("_start",0,g.w.len()))
+for fid in alive{
+g.function(fid)
+}
+if not g.errs.is_empty(){
+var once:List[Str]=[]
+for e in g.errs{
+if not once.contains(e){
+once.push(e)
+}
+}
+return err(once)
+}
+var s=g.w.len()
+if g.used[0]{
+g.helper_mul()
+g.syms.push(("__mul64",s,g.w.len()))
+}
+s=g.w.len()
+if g.used[1]{
+g.helper_div()
+g.syms.push(("__divrem64",s,g.w.len()))
+}
+s=g.w.len()
+if g.used[2]{
+g.helper_shl()
+g.syms.push(("__shl64",s,g.w.len()))
+}
+s=g.w.len()
+if g.used[3]{
+g.helper_sar()
+g.syms.push(("__sar64",s,g.w.len()))
+}
+s=g.w.len()
+g.helper_exit()
+g.syms.push(("__exit",s,g.w.len()))
+s=g.w.len()
+if not g.msgs.is_empty(){
+g.helper_trapmsg()
+g.syms.push(("__trapmsg",s,g.w.len()))
+}
+// The stubs of the traps (the helpers asked for theirs while they were written, so the loop runs over a list that grew), then the texts.
+for k in 0..g.msgs.len(){
+let st=g.mstub[k]
+g.bind(st)
+let da=g.mdata[k]
+g.la_a0(da)
+let len=("error: "+g.msgs[k]+"\n").byte_len()
+g.li(A1,len)
+let lt=g.l_trapmsg
+g.jmp(lt)
+}
+for k in 0..g.msgs.len(){
+let da2=g.mdata[k]
+g.bind(da2)
+let text="error: "+g.msgs[k]+"\n"
+var bs:List[Int]=[]
+for i in 0..text.byte_len(){
+bs.push(text.byte_at(i))
+}
+while bs.len()%4!=0{
+bs.push(0)
+}
+var i=0
+while i<bs.len(){
+g.p(bs[i]|(bs[i+1]<<8)|(bs[i+2]<<16)|(bs[i+3]<<24))
+i+=4
+}
+}
+// The labels are resolved: a jump or a call reaches 1 MiB either way.
+for f in g.fix{
+let at=f.0
+let target=g.labels[f.1]
+if target<0{
+return err(["error: rv32: a label was never placed"])
+}
+let off=(target-at)*4
+if off<-1048576 or off>MAX_REACH{
+return err(["error: the image is larger than the reach of `jal` (1 MiB): `--target freestanding-riscv32` has no far jumps yet"])
+}
+if f.2==0{
+g.w.set(at,rv64.jal(X0,off))
+}else if f.2==1{
+g.w.set(at,rv64.jal(RA,off))
+}else{
+g.w.set(at,rv64.auipc(A0,rv64.hi20(off)))
+g.w.set(at+1,rv64.addi(A0,A0,rv64.lo12(off)))
+}
+}
+ok(elf32(g.w,g.syms))
+}
+// ------------------------------------------------------------------ tests
+test"kinds"{
+assert words_of(K_PAIR)==2
+assert words_of(K_WORD)==1
+assert words_of(K_NONE)==0
+assert kind_of(types.Ty.TBool)==K_WORD
+assert kind_of(types.Ty.TUnit)==K_NONE
+assert kind_of(types.Ty.TStr)==K_BAD
+}
