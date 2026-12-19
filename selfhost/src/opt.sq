@@ -914,6 +914,11 @@ break
 }
 }
 }
+if passes&BRANCH!=0 and passes&WASM==0 and switch_table(mut f){
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"switch_table")
+}
+}
 compact(mut f)
 }
 // ---------------------------------------------------------------------------------- helpers
@@ -2226,6 +2231,215 @@ absorbed[links[i].b]=true
 }
 }
 have=false
+}
+changed
+}
+// The arm `t` of a switch: one block that makes constants and jumps to a join block with one of them. (join, the constant), if it is.
+fn table_arm(f:sir.Func,t:Int)->Opt[(Int,sir.Const)]{
+if not f.blocks[t].params.is_empty(){
+return none
+}
+for v in f.blocks[t].insts{
+if const_of(f,v).is_none(){
+return none
+}
+}
+match f.blocks[t].term{
+some(TJump(j,a))=>{
+if a.len()!=1 or j==t or not f.blocks[t].insts.contains(a[0]){
+return none
+}
+match const_of(f,a[0]){
+some(c)=>some((j,c))
+none=>none
+}
+}
+_=>none
+}
+}
+// The value (0 to 127) a constant of the kind `ch` (a character, else an integer) stands for, or -1.
+fn table_val(c:sir.Const,ch:Bool)->Int{
+match c{
+KInt(n)=>{
+if not ch and n>=0 and n<=127{
+return n
+}
+-1
+}
+KChar(n)=>{
+if ch and n>=0 and n<=127{
+return n
+}
+-1
+}
+_=>-1
+}
+}
+// 9.817: a `switch` on an integer or a character whose every target (the default too) only makes a constant and jumps to the same
+// join block (`match c { 'A' => 'T', ... }`, `match c { 'A' => 0, ... }`) is a read of a table of bytes: two tests of the range of the
+// key (predicted: the keys of such a match are nearly always inside it), then the byte of a constant text at `key - low`. The
+// compare chain of the switch is a branch per arm on data that is random, and a mispredicted branch costs more than the whole
+// loop body (`reverse_complement`: 1.82 s to 1.22 s). The constants are 0 to 127 (the text is ASCII), the keys span at most
+// 256 values and at most 16 for each arm.
+fn switch_table(mut f:sir.Func)->Bool{
+let int=types.Ty.TInt(types.IntTy.I64)
+var changed=false
+let nb=f.blocks.len()
+for b in 0..nb{
+var x=0
+var cases:List[(Int,Int)]=[]
+var dflt=0
+match f.blocks[b].term{
+some(TSwitch(v,cs,d))=>{
+x=v
+cases=cs
+dflt=d
+}
+_=>continue
+}
+if cases.len()<3{
+continue
+}
+let xty=f.values[x].ty
+var ch=false
+if xty==types.Ty.TChar{
+ch=true
+}else if xty!=int{
+continue
+}
+var join=-1
+var rch=false
+match table_arm(f,dflt){
+some(r)=>{
+match r.1{
+KChar(_)=>rch=true
+_=>{}
+}
+}
+none=>{}
+}
+var ok=true
+var vals:List[Int]=[]
+var targets:List[Int]=[]
+for c in cases{
+targets.push(c.1)
+}
+targets.push(dflt)
+for t in targets{
+if t==b{
+ok=false
+break
+}
+match table_arm(f,t){
+some(r)=>{
+if join<0{
+join=r.0
+}else if join!=r.0{
+ok=false
+}
+let n=table_val(r.1,rch)
+if n<0{
+ok=false
+}
+vals.push(n)
+}
+none=>ok=false
+}
+if not ok{
+break
+}
+}
+if not ok or join==b{
+continue
+}
+// The join parameter must be of the type the table gives (an `Int` or a `Char`, not a `U8` or an `I32`).
+let jp=f.blocks[join].params
+if jp.len()!=1 or f.values[jp[0]].ty!=(if rch{types.Ty.TChar}else{int}){
+continue
+}
+var lo=cases[0].0
+var hi=lo
+for c in cases{
+if c.0<lo{
+lo=c.0
+}
+if c.0>hi{
+hi=c.0
+}
+}
+if lo<-1000000000 or hi>1000000000{
+continue
+}
+let span=hi-lo+1
+if span>256 or span>16*(cases.len()+1){
+continue
+}
+// The byte of every key of the span: the first arm that names it, else the default.
+var bytes:List[Int]=[]
+for i in 0..span{
+bytes.push(vals[cases.len()])
+}
+var k=cases.len()
+while k>0{
+k-=1
+bytes.set(cases[k].0-lo,vals[k])
+}
+var text=""
+for n in bytes{
+text=text+Char.from_code_unchecked(n).to_str()
+}
+// The lower test is not needed when no key is below the least a value can be: a character, a variant index, from 0.
+var nonneg=ch
+match inst_of(f,x){
+some(ITag(_))=>nonneg=true
+_=>{}
+}
+let need_lo=not(nonneg and lo<=0)
+let kind=if ch{types.Ty.TChar}else{int}
+let rkind=if rch{types.Ty.TChar}else{int}
+let l=f.new_block()
+// The text is made at the head of the function, so that its release (`rc`) comes after the loop that reads it, not at every pass.
+let tb=f.push(0,sir.Inst.IConst(sir.Const.KStr(text)),types.Ty.TStr)
+var head=[tb]
+for e in f.blocks[0].insts{
+if e!=tb{
+head.push(e)
+}
+}
+f.blocks[0].insts=head
+var key=x
+if ch{
+key=f.push(l,sir.Inst.IBuiltin("Char.code",[x]),int)
+}
+if lo!=0{
+let mn=f.push(l,sir.Inst.IConst(sir.Const.KInt(lo)),int)
+key=f.push(l,sir.Inst.IBin(sir.SBin.Sub,key,mn),int)
+}
+let byte=f.push(l,sir.Inst.IBuiltin("Str.byte_at",[tb,key]),int)
+var r=byte
+if rch{
+r=f.push(l,sir.Inst.IBuiltin("Char.from_code_unchecked",[byte]),rkind)
+}
+f.blocks[l].term=some(sir.Term.TJump(join,[r]))
+let hc=if ch{sir.Const.KChar(hi)}else{sir.Const.KInt(hi)}
+if need_lo{
+let q=f.new_block()
+let hv=f.push(q,sir.Inst.IConst(hc),kind)
+let c2=f.push(q,sir.Inst.IBin(sir.SBin.Le,x,hv),types.Ty.TBool)
+f.blocks[q].term=some(sir.Term.TBranch(c2,l,[],dflt,[]))
+let lc=if ch{sir.Const.KChar(lo)}else{sir.Const.KInt(lo)}
+let lv=f.push(b,sir.Inst.IConst(lc),kind)
+let c1=f.push(b,sir.Inst.IBin(sir.SBin.Ge,x,lv),types.Ty.TBool)
+f.blocks[b].term=some(sir.Term.TBranch(c1,q,[],dflt,[]))
+}else{
+let hv=f.push(b,sir.Inst.IConst(hc),kind)
+let c2=f.push(b,sir.Inst.IBin(sir.SBin.Le,x,hv),types.Ty.TBool)
+f.blocks[b].term=some(sir.Term.TBranch(c2,l,[],dflt,[]))
+}
+changed=true
+}
+if changed{
+f.remove_unreachable()
 }
 changed
 }
