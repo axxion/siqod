@@ -1,0 +1,1586 @@
+// flash (topic `flash`): the pure part of a flash tool for the ESP32-C3 and the RP2040, over `Bytes` and `Int`; nothing here opens a port, a file or a device. The effectful layer (a serial
+// port, a USB volume, the reset sequence of a board) comes later and is a client of this module. Four parts. (1) The ROM serial protocol of the ESP chips: SLIP framing, request and
+// response packets, the commands of the ROM loader and of the stub loader (the number of words of a request that differs between the two is a parameter, `Loader`), the 0xEF data
+// checksum, the 16 or 32 byte MD5 answer. (2) The ESP application image: header, segments, checksum byte and SHA-256 trailer, a parser that checks every field and a writer; the
+// partition table rules. (3) UF2: block, file, extension tags, the RP2040 profile (family id, 256 byte payload, address ranges, whole 4 KiB sectors for erratum RP2040-E14) and the
+// check of the second stage boot loader (CRC-32/MPEG-2 of its first 252 bytes, stored little endian in the last four). (4) CRC-32 (IEEE) and CRC-32/MPEG-2.
+// What the written sources do not give is NOT guessed: the magic byte of an image, the chip id, the seed of the image checksum and the largest number of segments are fields of
+// `EspRules` that the caller sets, and the binary layout of a partition table entry is an `flash.Err.Todo`. A decoder never traps: every length is checked against the bytes that are left
+// before it is used, and the checks that can be written without building a value (`slip_verify`, `uf2_header_verify`, `boot2_verify`, the CRCs) are `!nopanic`.
+use std.bytebuf
+use std.hash
+/// All the words of the ROM protocol are 32 bits.
+pub const MASK32:Int=0xFFFFFFFF
+/// The largest data field of a packet (the size field has 16 bits).
+pub const PACKET_DATA_MAX:Int=65535
+pub const OP_FLASH_BEGIN:Int=0x02
+pub const OP_FLASH_DATA:Int=0x03
+pub const OP_FLASH_END:Int=0x04
+pub const OP_MEM_BEGIN:Int=0x05
+pub const OP_MEM_END:Int=0x06
+pub const OP_MEM_DATA:Int=0x07
+pub const OP_SYNC:Int=0x08
+pub const OP_WRITE_REG:Int=0x09
+pub const OP_READ_REG:Int=0x0A
+pub const OP_SPI_SET_PARAMS:Int=0x0B
+pub const OP_SPI_ATTACH:Int=0x0D
+pub const OP_CHANGE_BAUDRATE:Int=0x0F
+pub const OP_FLASH_DEFL_BEGIN:Int=0x10
+pub const OP_FLASH_DEFL_DATA:Int=0x11
+pub const OP_FLASH_DEFL_END:Int=0x12
+pub const OP_SPI_FLASH_MD5:Int=0x13
+pub const OP_GET_SECURITY_INFO:Int=0x14
+/// Stub loader only: erase the whole flash, erase a region, read flash, leave the loader and run the user code (the ROM loader does not know them).
+pub const OP_ERASE_FLASH:Int=0xD0
+pub const OP_ERASE_REGION:Int=0xD1
+pub const OP_READ_FLASH:Int=0xD2
+pub const OP_RUN_USER_CODE:Int=0xD3
+/// The family id of the RP2040 in a UF2 file.
+pub const UF2_FAMILY_RP2040:Int=0xE48BFF56
+/// The three magic numbers of a UF2 block (the first is the text `UF2` and a line feed).
+pub const UF2_MAGIC0:Int=0x0A324655
+pub const UF2_MAGIC1:Int=0x9E5D5157
+pub const UF2_MAGIC_END:Int=0x0AB16F30
+/// The size of a block.
+pub const UF2_BLOCK:Int=512
+/// The flag bits of a UF2 block: not main flash, file container, family id present, MD5 present, extension tags present.
+pub const UF2_NOT_MAIN_FLASH:Int=0x1
+pub const UF2_FILE_CONTAINER:Int=0x1000
+pub const UF2_FAMILY_PRESENT:Int=0x2000
+pub const UF2_MD5_PRESENT:Int=0x4000
+pub const UF2_TAGS_PRESENT:Int=0x8000
+/// The data field of a block has 476 bytes; the RP2040 loads a payload of 256.
+pub const UF2_DATA:Int=476
+pub const UF2_PAYLOAD_RP2040:Int=256
+/// The flash of the RP2040 as the loader maps it (0x10000000 up to 0x11000000) and the two RAM windows a UF2 file may load (0x20000000 up to 0x20042000, 0x15000000 up to 0x15004000).
+pub const RP2040_FLASH_BASE:Int=0x10000000
+pub const RP2040_FLASH_END:Int=0x11000000
+pub const RP2040_RAM_BASE:Int=0x20000000
+pub const RP2040_RAM_END:Int=0x20042000
+pub const RP2040_XIP_RAM_BASE:Int=0x15000000
+pub const RP2040_XIP_RAM_END:Int=0x15004000
+/// The sector the RP2040 erases (4 KiB): erratum RP2040-E14 is about a sector that is only partly filled.
+pub const RP2040_SECTOR:Int=4096
+/// The partition table of the ESP chips: its default offset, its length without the sector rest, its largest number of entries, the length of an entry (derived: 95 entries and the MD5 entry fill 0xC00 bytes) and the flash sector it occupies.
+pub const PART_TABLE_OFFSET:Int=0x8000
+pub const PART_TABLE_LEN:Int=0xC00
+pub const PART_MAX_ENTRIES:Int=95
+pub const PART_ENTRY_LEN:Int=32
+pub const PART_TABLE_SECTOR:Int=0x1000
+/// The header of an ESP application image (the 8 byte header and the 16 byte extended header), a segment header, and the fixed offset of the application description.
+pub const ESP_IMAGE_HEADER:Int=24
+pub const ESP_SEGMENT_HEADER:Int=8
+pub const ESP_APP_DESC_OFFSET:Int=32
+/// Why a function refused its input. Typed, never a trap. `Todo(what)` names a part of a format the written sources do not give; nothing is guessed.
+@derive(Eq,Show,Clone)
+pub enum Err{
+/// SLIP: no bytes; the first byte is not 0xC0; the last is not 0xC0 (or there is one byte); a frame with nothing inside; an unescaped 0xC0 inside (at this index); 0xDB followed by
+/// something but 0xDC or 0xDD (at this index); 0xDB at the end of the frame.
+SlipEmpty
+SlipNoStart
+SlipNoEnd
+SlipEmptyFrame
+SlipStray(Int)
+SlipBadEscape(Int)
+SlipTruncatedEscape
+/// A packet data field over 65,535 bytes (its length); a word that does not fit 32 bits (its index in the request); a byte that does not fit 8 bits (what it was).
+TooLong(Int)
+WordRange(Int)
+ByteRange(Int)
+/// A packet shorter than its 8 byte header (its length); a direction byte that is not 0 for a request or 1 for a response (what it was); a size field that is not the bytes left
+/// (the size, the bytes); a response too small to hold its status bytes (the size); a status that is neither 0 nor 1 (what it was).
+PacketShort(Int)
+BadDirection(Int)
+SizeMismatch(Int,Int)
+StatusMissing(Int)
+BadStatus(Int)
+/// The device said it failed: the command and the error byte (`rom_error_text`).
+Failed(Int,Int)
+/// A response to another command than the one asked (asked, answered).
+OpMismatch(Int,Int)
+/// An encrypted flash write was asked of the stub loader, which has no fifth word for it.
+StubEncrypted
+/// A body that is not the size the command has (what it was named, the length).
+BodyLength(Int)
+/// The MD5 answer: not 32 ASCII hex digits for the ROM loader, not 16 bytes for the stub loader.
+Md5Answer
+/// A block size or a sequence number that cannot be (what it was).
+BlockSize(Int)
+/// UF2: a size that is not 512 (the length); a wrong magic (0, 1 or 2 for the first, second, last); flags that are not defined (the flags); a payload that is too big or not a multiple of 4 (what it was);
+/// an address that is not a multiple of 4; a block number outside the file (number, count); bad extension tags (the offset); something the module does not read (what).
+Uf2Size(Int)
+Uf2Magic(Int)
+Uf2Flags(Int)
+Uf2Payload(Int)
+Uf2Unaligned(Int)
+Uf2BlockNo(Int,Int)
+Uf2Tags(Int)
+Uf2Unsupported(Str)
+/// UF2 file level: no blocks, or not a whole number of blocks (the length); a block whose number is not its position (position, number); a count that is not the number of blocks (count, blocks);
+/// blocks with different family ids or some with and some without one; two blocks that cover the same bytes (address).
+Uf2File(Int)
+Uf2Sequence(Int,Int)
+Uf2Count(Int,Int)
+Uf2MixedFamily
+Uf2Overlap(Int)
+/// RP2040: another family id than the RP2040's (what it was) or none; a payload that is not 256 (what it was); an address range outside the flash and the RAM windows (address); a file that
+/// mixes flash and RAM blocks; a 4 KiB sector that is only partly there (its address, erratum RP2040-E14); nothing to load.
+Uf2Family(Int)
+Uf2NotRp2040Payload(Int)
+Uf2Range(Int)
+Uf2MixedKind
+Uf2PartialSector(Int)
+Uf2Empty
+/// The boot2: not 256 bytes (the length); the CRC stored is not the CRC computed (stored, computed); not in the file at 0x10000000.
+Boot2Size(Int)
+Boot2Crc(Int,Int)
+Boot2Missing
+/// An ESP image: shorter than the header (the length); the magic is not the one in the rules (what it was); more segments than the rules allow (count); another chip id than the rules (what it was);
+/// a minimal chip revision above the maximal; `hash_appended` neither 0 nor 1 (what it was); a segment header or data that runs past the end (the offset of the header); no room for the checksum
+/// byte or the hash (the offset); the checksum byte is not the one computed (stored, computed); the SHA-256 appended is not the one computed.
+EspShort(Int)
+EspMagic(Int)
+EspSegments(Int)
+EspChip(Int)
+EspRevision
+EspHashFlag(Int)
+EspSegmentCut(Int)
+EspTail(Int)
+EspChecksum(Int,Int)
+EspHash
+/// A partition table: more than 95 entries (the count); an offset that is not a multiple of 4 KiB (what it was); an app partition not at a multiple of 0x10000 or not a multiple of 4 KiB long (what it was);
+/// a name over 15 bytes (its length); a type or subtype that does not exist (what it was); an offset inside the table's own sector (what it was); two partitions that overlap (their indexes); beyond the flash (the end).
+PartCount(Int)
+PartOffset(Int)
+PartAppAlign(Int)
+PartName(Int)
+PartType(Int)
+PartSubtype(Int)
+PartInTable(Int)
+PartOverlap(Int,Int)
+PartBeyond(Int)
+/// The written sources do not give it (what is missing).
+Todo(Str)
+}
+// ---------------------------------------------------------------------------------------------- checksums
+/// CRC-32 as zip and PNG use it (IEEE 802.3: reflected, polynomial 0xEDB88320, start and end value 0xFFFFFFFF), 0 to 2^32-1. `"123456789"` gives 0xCBF43926. Bit by bit: for large data `hash.crc32_bytes` is faster.
+pub fn crc32_ieee(data:Bytes)->Int!nopanic{
+var c=flash.MASK32
+for i in 0..data.len(){
+c=c^data.get(i).unwrap_or(0)
+for _k in 0..8{
+c=(c>>1)^(0xEDB88320&(0).wrap_sub(c&1))
+}
+}
+c^flash.MASK32
+}
+/// CRC-32/MPEG-2 (most significant bit first, polynomial 0x04C11DB7, start value 0xFFFFFFFF, no reflection, no final xor), 0 to 2^32-1: the check of the second stage boot loader. `"123456789"` gives 0x0376E6E7.
+pub fn crc32_mpeg2(data:Bytes)->Int!nopanic{
+flash.crc32_mpeg2_range(data,0,data.len())
+}
+/// `crc32_mpeg2` of the bytes `lo` up to `hi` (cut to the data; `hi` below `lo` is no bytes).
+pub fn crc32_mpeg2_range(data:Bytes,lo:Int,hi:Int)->Int!nopanic{
+var c=flash.MASK32
+let top=if hi<data.len(){hi}else{data.len()}
+var i=if lo<0{0}else{lo}
+while i<top{
+c=c^(data.get(i).unwrap_or(0)<<24)
+for _k in 0..8{
+c=((c<<1)&flash.MASK32)^(0x04C11DB7&(0).wrap_sub((c>>31)&1))
+}
+i=i.wrap_add(1)
+}
+c
+}
+/// The checksum of a `_DATA` command: 0xEF xor every byte of the data (only the data, not the 16 bytes before it), 0 to 255.
+pub fn data_checksum(data:Bytes)->Int!nopanic{
+var c=0xEF
+for i in 0..data.len(){
+c=c^data.get(i).unwrap_or(0)
+}
+c
+}
+// ---------------------------------------------------------------------------------------------- SLIP
+/// The frame of a payload: 0xC0, the payload with 0xC0 sent as 0xDB 0xDC and 0xDB as 0xDB 0xDD, 0xC0.
+pub fn slip_encode(payload:Bytes)->Bytes{
+var w=bytebuf.new()
+w.push(0xC0)
+for i in 0..payload.len(){
+let b=payload.byte_at(i)
+if b==0xC0{
+w.push(0xDB)
+w.push(0xDC)
+}else if b==0xDB{
+w.push(0xDB)
+w.push(0xDD)
+}else{
+w.push(b)
+}
+}
+w.push(0xC0)
+w.finish()
+}
+/// Whether `frame` is exactly one SLIP frame: it starts and ends with 0xC0, has something inside, no unescaped 0xC0, and every 0xDB is followed by 0xDC or 0xDD. The error says where.
+pub fn slip_verify(frame:Bytes)->Res[Unit,flash.Err]!nopanic{
+let n=frame.len()
+if n==0{
+return err(flash.Err.SlipEmpty)
+}
+if frame.get(0).unwrap_or(0)!=0xC0{
+return err(flash.Err.SlipNoStart)
+}
+if n<2 or frame.get(n.wrap_sub(1)).unwrap_or(0)!=0xC0{
+return err(flash.Err.SlipNoEnd)
+}
+if n==2{
+return err(flash.Err.SlipEmptyFrame)
+}
+let last=n.wrap_sub(1)
+var i=1
+while i<last{
+let b=frame.get(i).unwrap_or(0)
+if b==0xC0{
+return err(flash.Err.SlipStray(i))
+}
+if b==0xDB{
+if i.wrap_add(1)>=last{
+return err(flash.Err.SlipTruncatedEscape)
+}
+let c=frame.get(i.wrap_add(1)).unwrap_or(0)
+if c!=0xDC and c!=0xDD{
+return err(flash.Err.SlipBadEscape(i))
+}
+i=i.wrap_add(2)
+}else{
+i=i.wrap_add(1)
+}
+}
+ok(())
+}
+/// The payload of one SLIP frame (`slip_verify` first: every error is its error).
+pub fn slip_decode(frame:Bytes)->Res[Bytes,flash.Err]{
+flash.slip_verify(frame)?
+var w=bytebuf.new()
+let last=frame.len()-1
+var i=1
+while i<last{
+let b=frame.byte_at(i)
+if b==0xDB{
+w.push(if frame.byte_at(i+1)==0xDC{0xC0}else{0xDB})
+i+=2
+}else{
+w.push(b)
+i+=1
+}
+}
+ok(w.finish())
+}
+/// What `slip_split` found: the payloads of the frames that are complete, the bytes of the frame that is not (from its opening 0xC0: put them before the next bytes that come in; empty when none is open), and the number of bytes before a frame that belong to none (a boot message, noise).
+@derive(Eq,Show,Clone)
+pub struct SlipStream{
+frames:List[Bytes]
+rest:Bytes
+skipped:Int
+}
+/// The frames in a stream of bytes read from a port. A second 0xC0 right after an opening 0xC0 only moves the start (the end of one frame and the start of the next are two 0xC0 in a row). A bad escape is an
+/// error at once; an escape that is cut by the end of the bytes is not (the frame is open).
+pub fn slip_split(stream:Bytes)->Res[flash.SlipStream,flash.Err]{
+let n=stream.len()
+var frames:List[Bytes]=[]
+var skipped=0
+var inside=false
+var start=0
+var w=bytebuf.new()
+var i=0
+while i<n{
+let b=stream.byte_at(i)
+if not inside{
+if b==0xC0{
+inside=true
+start=i
+w=bytebuf.new()
+}else{
+skipped+=1
+}
+i+=1
+}else if b==0xC0{
+if w.is_empty(){
+start=i
+}else{
+frames.push(w.finish())
+inside=false
+w=bytebuf.new()
+}
+i+=1
+}else if b==0xDB{
+if i+1>=n{
+break
+}
+let c=stream.byte_at(i+1)
+if c==0xDC{
+w.push(0xC0)
+}else if c==0xDD{
+w.push(0xDB)
+}else{
+return err(flash.Err.SlipBadEscape(i))
+}
+i+=2
+}else{
+w.push(b)
+i+=1
+}
+}
+let rest=if inside{stream.slice(start,n)}else{Bytes.of([])}
+ok(flash.SlipStream{frames:frames,rest:rest,skipped:skipped})
+}
+/// The unsolicited packet the stub loader sends when it starts: 0xC0, `OHAI`, 0xC0.
+pub fn ohai_frame()->Bytes{
+Bytes.of([0xC0,0x4F,0x48,0x41,0x49,0xC0])
+}
+// ---------------------------------------------------------------------------------------------- the ROM protocol
+/// Which loader answers: the ROM loader of the chip (its requests have the extra words and its answers four status bytes) or the stub loader (two status bytes).
+@derive(Eq,Show,Clone)
+pub enum Loader{
+Rom
+Stub
+}
+impl flash.Loader{
+/// The status bytes at the end of the data of an answer: 4 for the ROM loader, 2 for the stub loader.
+pub fn status_len(self)->Int{
+match self{
+Rom=>4
+Stub=>2
+}
+}
+}
+/// A request before it is a packet: the command, the checksum field (0 for every command but the three `_DATA` ones) and the data.
+@derive(Eq,Show,Clone)
+pub struct Request{
+op:Int
+checksum:Int
+data:Bytes
+}
+/// An answer: the command it answers, the value field (the register a `READ_REG` read), the data without the status bytes, the status (0 ok, 1 failed) and the error byte.
+@derive(Eq,Show,Clone)
+pub struct Response{
+op:Int
+value:Int
+data:Bytes
+status:Int
+error:Int
+}
+/// The name of a command.
+pub fn op_name(op:Int)->Opt[Str]{
+match op{
+0x02=>some("FLASH_BEGIN")
+0x03=>some("FLASH_DATA")
+0x04=>some("FLASH_END")
+0x05=>some("MEM_BEGIN")
+0x06=>some("MEM_END")
+0x07=>some("MEM_DATA")
+0x08=>some("SYNC")
+0x09=>some("WRITE_REG")
+0x0A=>some("READ_REG")
+0x0B=>some("SPI_SET_PARAMS")
+0x0D=>some("SPI_ATTACH")
+0x0F=>some("CHANGE_BAUDRATE")
+0x10=>some("FLASH_DEFL_BEGIN")
+0x11=>some("FLASH_DEFL_DATA")
+0x12=>some("FLASH_DEFL_END")
+0x13=>some("SPI_FLASH_MD5")
+0x14=>some("GET_SECURITY_INFO")
+0xD0=>some("ERASE_FLASH")
+0xD1=>some("ERASE_REGION")
+0xD2=>some("READ_FLASH")
+0xD3=>some("RUN_USER_CODE")
+_=>none
+}
+}
+/// Whether the ROM loader knows the command (the stub loader knows all of them; 0x0C and 0x0E are in no list).
+pub fn op_in_rom(op:Int)->Bool{
+flash.op_name(op).is_some()and op<0xD0
+}
+/// Whether the restricted ROM loader of Secure Download Mode takes the command: SYNC, SPI_ATTACH, SPI_SET_PARAMS, CHANGE_BAUDRATE, FLASH_BEGIN, FLASH_DATA, FLASH_END and GET_SECURITY_INFO.
+pub fn op_in_secure_download(op:Int)->Bool{
+op==0x08 or op==0x0D or op==0x0B or op==0x0F or op==0x02 or op==0x03 or op==0x04 or op==0x14
+}
+/// The text of an error byte the ROM loader answers with, for the codes the written protocol lists.
+pub fn rom_error_text(code:Int)->Opt[Str]{
+match code{
+0x00=>some("undefined error")
+0x01=>some("the input parameter is invalid")
+0x02=>some("failed to malloc memory from the system")
+0x03=>some("failed to send out a message")
+0x04=>some("failed to receive a message")
+0x05=>some("the format of the received message is invalid")
+0x06=>some("message is ok, but the running result is wrong")
+0x07=>some("checksum error")
+0x08=>some("flash write error: the value read back did not match")
+0x09=>some("flash read error: the SPI read failed")
+0x0A=>some("flash read length error")
+0x0B=>some("deflate failed")
+0x0C=>some("deflate Adler32 error")
+0x0D=>some("deflate parameter error")
+0x0E=>some("invalid RAM binary size")
+0x0F=>some("invalid RAM binary address")
+0x64=>some("invalid parameter")
+0x65=>some("invalid format")
+0x66=>some("description too long")
+0x67=>some("bad encoding description")
+0x69=>some("insufficient storage")
+_=>none
+}
+}
+// The words as little endian bytes; the error has the index of the first that does not fit 32 bits.
+fn pack_words(ws:List[Int])->Res[Bytes,flash.Err]{
+var w=bytebuf.new()
+for i in 0..ws.len(){
+if ws[i]<0 or ws[i]>flash.MASK32{
+return err(flash.Err.WordRange(i))
+}
+w.put_u32_le(ws[i])
+}
+ok(w.finish())
+}
+fn words_request(op:Int,ws:List[Int])->Res[flash.Request,flash.Err]{
+let b=flash.pack_words(ws)?
+ok(flash.Request{op:op,checksum:0,data:b})
+}
+// A `_DATA` request: the length of the data, the sequence number, two zero words, the data; the checksum is of the data only.
+fn data_request(op:Int,seq:Int,data:Bytes)->Res[flash.Request,flash.Err]{
+if data.len()>flash.PACKET_DATA_MAX-16{
+return err(flash.Err.TooLong(data.len()))
+}
+let head=flash.pack_words([data.len(),seq,0,0])?
+ok(flash.Request{op:op,checksum:flash.data_checksum(data),data:head.plus(data)})
+}
+/// SYNC: 0x07 0x07 0x12 0x20 and 32 bytes 0x55. The loader finds the baud rate from it and answers several times.
+pub fn sync_request()->flash.Request{
+var xs:List[Int]=[7,7,0x12,0x20]
+for _i in 0..32{
+xs.push(0x55)
+}
+flash.Request{op:flash.OP_SYNC,checksum:0,data:Bytes.of(xs)}
+}
+/// READ_REG: the address; the answer has the register in its value field.
+pub fn read_reg_request(addr:Int)->Res[flash.Request,flash.Err]{
+flash.words_request(flash.OP_READ_REG,[addr])
+}
+/// WRITE_REG: the address, the value, the mask and a delay in microseconds.
+pub fn write_reg_request(addr:Int,value:Int,mask:Int,delay_us:Int)->Res[flash.Request,flash.Err]{
+flash.words_request(flash.OP_WRITE_REG,[addr,value,mask,delay_us])
+}
+/// SPI_ATTACH: the connection (0 for the pins of the eFuses or the default ones); the ROM loader gets a second word, the legacy mode flag, 0 (8 bytes), the stub loader gets the connection alone (4 bytes).
+pub fn spi_attach_request(loader:flash.Loader,connection:Int)->Res[flash.Request,flash.Err]{
+match loader{
+Rom=>flash.words_request(flash.OP_SPI_ATTACH,[connection,0])
+Stub=>flash.words_request(flash.OP_SPI_ATTACH,[connection])
+}
+}
+/// SPI_SET_PARAMS: the id, the total size in bytes, the block size, the sector size, the page size and the status mask (six words).
+pub fn spi_set_params_request(id:Int,total:Int,block:Int,sector:Int,page:Int,status_mask:Int)->Res[flash.Request,flash.Err]{
+flash.words_request(flash.OP_SPI_SET_PARAMS,[id,total,block,sector,page,status_mask])
+}
+// A `_BEGIN` of the flash: four words, and a fifth for the ROM loader only (1 to begin an encrypted write, 0 not).
+fn begin_request(op:Int,loader:flash.Loader,size:Int,packets:Int,packet_size:Int,offset:Int,encrypted:Bool)->Res[flash.Request,flash.Err]{
+match loader{
+Rom=>flash.words_request(op,[size,packets,packet_size,offset,if encrypted{1}else{0}])
+Stub=>{
+if encrypted{
+return err(flash.Err.StubEncrypted)
+}
+flash.words_request(op,[size,packets,packet_size,offset])
+}
+}
+}
+/// FLASH_BEGIN: the size to erase, the number of data packets, the size of the data in one packet, the flash offset; five words for the ROM loader (the fifth is 1 for an encrypted write), four for the stub loader
+/// (`encrypted` with the stub loader is `flash.Err.StubEncrypted`).
+pub fn flash_begin_request(loader:flash.Loader,erase_size:Int,packets:Int,packet_size:Int,offset:Int,encrypted:Bool)->Res[flash.Request,flash.Err]{
+flash.begin_request(flash.OP_FLASH_BEGIN,loader,erase_size,packets,packet_size,offset,encrypted)
+}
+/// FLASH_DEFL_BEGIN: as `flash_begin_request` for compressed data; the first word is the size of the data before compression (the ROM loader rounds it up to the erase block, the stub loader takes the exact count).
+pub fn flash_defl_begin_request(loader:flash.Loader,size:Int,packets:Int,packet_size:Int,offset:Int,encrypted:Bool)->Res[flash.Request,flash.Err]{
+flash.begin_request(flash.OP_FLASH_DEFL_BEGIN,loader,size,packets,packet_size,offset,encrypted)
+}
+/// FLASH_DATA: the length of the data, the sequence number (counted from 0), two zero words, the data (the last block padded with 0xFF by the caller: `flash_blocks`); the checksum is `data_checksum` of the data.
+pub fn flash_data_request(seq:Int,data:Bytes)->Res[flash.Request,flash.Err]{
+flash.data_request(flash.OP_FLASH_DATA,seq,data)
+}
+/// FLASH_DEFL_DATA: as `flash_data_request`, the data is the compressed stream.
+pub fn flash_defl_data_request(seq:Int,data:Bytes)->Res[flash.Request,flash.Err]{
+flash.data_request(flash.OP_FLASH_DEFL_DATA,seq,data)
+}
+/// FLASH_END: one word, 0 to reboot, 1 to run the user code. Not needed to stay in the loader.
+pub fn flash_end_request(run_user_code:Bool)->Res[flash.Request,flash.Err]{
+flash.words_request(flash.OP_FLASH_END,[if run_user_code{1}else{0}])
+}
+/// FLASH_DEFL_END: as `flash_end_request`.
+pub fn flash_defl_end_request(run_user_code:Bool)->Res[flash.Request,flash.Err]{
+flash.words_request(flash.OP_FLASH_DEFL_END,[if run_user_code{1}else{0}])
+}
+/// MEM_BEGIN: the total size, the number of data packets, the size of the data in one packet, the memory offset (four words).
+pub fn mem_begin_request(total:Int,packets:Int,packet_size:Int,offset:Int)->Res[flash.Request,flash.Err]{
+flash.words_request(flash.OP_MEM_BEGIN,[total,packets,packet_size,offset])
+}
+/// MEM_DATA: as `flash_data_request`.
+pub fn mem_data_request(seq:Int,data:Bytes)->Res[flash.Request,flash.Err]{
+flash.data_request(flash.OP_MEM_DATA,seq,data)
+}
+/// MEM_END: two words, the execute flag and the entry point. The written protocol names the flag and does not say which value runs the code, so the flag is given as it goes on the wire.
+pub fn mem_end_request(execute_flag:Int,entry:Int)->Res[flash.Request,flash.Err]{
+flash.words_request(flash.OP_MEM_END,[execute_flag,entry])
+}
+/// CHANGE_BAUDRATE: the new baud rate and the old one for the stub loader; the ROM loader gets 0 as the second word (`current_baud` is not used).
+pub fn change_baudrate_request(loader:flash.Loader,new_baud:Int,current_baud:Int)->Res[flash.Request,flash.Err]{
+match loader{
+Rom=>flash.words_request(flash.OP_CHANGE_BAUDRATE,[new_baud,0])
+Stub=>flash.words_request(flash.OP_CHANGE_BAUDRATE,[new_baud,current_baud])
+}
+}
+/// SPI_FLASH_MD5: the address, the size and two zero words. The answer is `md5_of_response`.
+pub fn spi_flash_md5_request(addr:Int,size:Int)->Res[flash.Request,flash.Err]{
+flash.words_request(flash.OP_SPI_FLASH_MD5,[addr,size,0,0])
+}
+/// GET_SECURITY_INFO: no data. The answer is `security_info_parse`.
+pub fn get_security_info_request()->flash.Request{
+flash.Request{op:flash.OP_GET_SECURITY_INFO,checksum:0,data:Bytes.of([])}
+}
+/// The raw packet of a request, before SLIP: direction 0, the command, the size of the data (16 bits), the checksum (32 bits), the data; all little endian.
+pub fn request_packet(r:flash.Request)->Res[Bytes,flash.Err]{
+if r.op<0 or r.op>255{
+return err(flash.Err.ByteRange(r.op))
+}
+if r.data.len()>flash.PACKET_DATA_MAX{
+return err(flash.Err.TooLong(r.data.len()))
+}
+if r.checksum<0 or r.checksum>flash.MASK32{
+return err(flash.Err.WordRange(0))
+}
+var w=bytebuf.new()
+w.push(0)
+w.push(r.op)
+w.put_u16_le(r.data.len())
+w.put_u32_le(r.checksum)
+w.put_bytes(r.data)
+ok(w.finish())
+}
+/// The frame to send: the SLIP encoding of `request_packet`.
+pub fn request_frame(r:flash.Request)->Res[Bytes,flash.Err]{
+let p=flash.request_packet(r)?
+ok(flash.slip_encode(p))
+}
+/// A request from its raw packet (the reverse of `request_packet`): the direction is 0, the size field is the data that is there.
+pub fn request_parse(packet:Bytes)->Res[flash.Request,flash.Err]{
+let n=packet.len()
+if n<8{
+return err(flash.Err.PacketShort(n))
+}
+let dir=packet.byte_at(0)
+if dir!=0{
+return err(flash.Err.BadDirection(dir))
+}
+let size=packet.u16_le(2).unwrap_or(0)
+if size!=n-8{
+return err(flash.Err.SizeMismatch(size,n-8))
+}
+ok(flash.Request{op:packet.byte_at(1),checksum:packet.u32_le(4).unwrap_or(0),data:packet.slice(8,n)})
+}
+/// A response from its raw packet: direction 1, the command, the size, the value, the data; the last `loader.status_len()` bytes of the data are the status (0 ok, 1 failed), the error byte and, for the ROM loader, two reserved bytes. The packet is exactly the size it says.
+pub fn response_parse(packet:Bytes,loader:flash.Loader)->Res[flash.Response,flash.Err]{
+let n=packet.len()
+if n<8{
+return err(flash.Err.PacketShort(n))
+}
+let dir=packet.byte_at(0)
+if dir!=1{
+return err(flash.Err.BadDirection(dir))
+}
+let size=packet.u16_le(2).unwrap_or(0)
+if size!=n-8{
+return err(flash.Err.SizeMismatch(size,n-8))
+}
+let sl=loader.status_len()
+if size<sl{
+return err(flash.Err.StatusMissing(size))
+}
+let at=n-sl
+let status=packet.byte_at(at)
+if status!=0 and status!=1{
+return err(flash.Err.BadStatus(status))
+}
+ok(flash.Response{op:packet.byte_at(1),value:packet.u32_le(4).unwrap_or(0),data:packet.slice(8,at),status:status,error:packet.byte_at(at+1)})
+}
+/// The packet of a response (what a fake loader sends: the reverse of `response_parse`).
+pub fn response_packet(r:flash.Response,loader:flash.Loader)->Res[Bytes,flash.Err]{
+if r.op<0 or r.op>255{
+return err(flash.Err.ByteRange(r.op))
+}
+if r.status<0 or r.status>255{
+return err(flash.Err.ByteRange(r.status))
+}
+if r.error<0 or r.error>255{
+return err(flash.Err.ByteRange(r.error))
+}
+let size=r.data.len()+loader.status_len()
+if size>flash.PACKET_DATA_MAX{
+return err(flash.Err.TooLong(size))
+}
+if r.value<0 or r.value>flash.MASK32{
+return err(flash.Err.WordRange(0))
+}
+var w=bytebuf.new()
+w.push(1)
+w.push(r.op)
+w.put_u16_le(size)
+w.put_u32_le(r.value)
+w.put_bytes(r.data)
+w.push(r.status)
+w.push(r.error)
+if loader==flash.Loader.Rom{
+w.push(0)
+w.push(0)
+}
+ok(w.finish())
+}
+/// The answer to a request: `Ok` for status 0, `flash.Err.Failed(command, error byte)` for status 1.
+pub fn response_ok(r:flash.Response)->Res[flash.Response,flash.Err]{
+if r.status==0{
+ok(r)
+}else{
+err(flash.Err.Failed(r.op,r.error))
+}
+}
+/// From the packets read after a request, the answer to it: the first packet whose command byte is `op` (the written protocol: read until one matches or time runs out). The others are not parsed (a SYNC is answered several times).
+/// `none` when no packet answers it yet.
+pub fn response_select(packets:List[Bytes],loader:flash.Loader,op:Int)->Res[Opt[flash.Response],flash.Err]{
+for p in packets{
+if p.len()>=2 and p.byte_at(0)==1 and p.byte_at(1)==op{
+let r=flash.response_parse(p,loader)?
+return ok(some(r))
+}
+}
+ok(none)
+}
+/// The MD5 of the answer to SPI_FLASH_MD5 as 16 bytes: the ROM loader answers 32 ASCII hex digits, the stub loader 16 raw bytes.
+pub fn md5_of_response(r:flash.Response,loader:flash.Loader)->Res[Bytes,flash.Err]{
+if r.op!=flash.OP_SPI_FLASH_MD5{
+return err(flash.Err.OpMismatch(flash.OP_SPI_FLASH_MD5,r.op))
+}
+match loader{
+Stub=>{
+if r.data.len()!=16{
+return err(flash.Err.Md5Answer)
+}
+ok(r.data)
+}
+Rom=>{
+if r.data.len()!=32{
+return err(flash.Err.Md5Answer)
+}
+var out:List[Int]=[]
+var i=0
+while i<32{
+let hi=flash.hex_digit(r.data.byte_at(i))
+let lo=flash.hex_digit(r.data.byte_at(i+1))
+if hi<0 or lo<0{
+return err(flash.Err.Md5Answer)
+}
+out.push(hi*16+lo)
+i+=2
+}
+ok(Bytes.of(out))
+}
+}
+}
+// The value of an ASCII hex digit, -1 for anything else.
+fn hex_digit(b:Int)->Int{
+if b>=48 and b<=57{
+b-48
+}else if b>=97 and b<=102{
+b-87
+}else if b>=65 and b<=70{
+b-55
+}else{
+-1
+}
+}
+/// What GET_SECURITY_INFO answers: 32 bits of flags, the flash encryption counter, seven key purposes, the chip id and the eco version (20 bytes).
+@derive(Eq,Show,Clone)
+pub struct SecurityInfo{
+flags:Int
+flash_crypt_cnt:Int
+key_purposes:List[Int]
+chip_id:Int
+eco_version:Int
+}
+/// The data of the answer to GET_SECURITY_INFO (without the status bytes): exactly 20 bytes. The number of a chip id is not in the written sources: it is given as it came.
+pub fn security_info_parse(data:Bytes)->Res[flash.SecurityInfo,flash.Err]{
+if data.len()!=20{
+return err(flash.Err.BodyLength(data.len()))
+}
+var kp:List[Int]=[]
+for i in 5..12{
+kp.push(data.byte_at(i))
+}
+ok(flash.SecurityInfo{flags:data.u32_le(0).unwrap_or(0),flash_crypt_cnt:data.byte_at(4),key_purposes:kp,chip_id:data.u32_le(12).unwrap_or(0),eco_version:data.u32_le(16).unwrap_or(0)})
+}
+/// The data cut into blocks of `block_size` bytes for FLASH_DATA; the last is padded to the block size with 0xFF. An empty image has no blocks. `block_size` is 1 up to 65,519 (a packet has 16 bytes of header in front of the data).
+pub fn flash_blocks(image:Bytes,block_size:Int)->Res[List[Bytes],flash.Err]{
+if block_size<1 or block_size>flash.PACKET_DATA_MAX-16{
+return err(flash.Err.BlockSize(block_size))
+}
+var out:List[Bytes]=[]
+var at=0
+let n=image.len()
+while at<n{
+let end=if at+block_size<n{at+block_size}else{n}
+var b=image.slice(at,end)
+if end-at<block_size{
+var pad:List[Int]=[]
+for _i in 0..block_size-(end-at){
+pad.push(0xFF)
+}
+b=b.plus(Bytes.of(pad))
+}
+out.push(b)
+at=end
+}
+ok(out)
+}
+// ---------------------------------------------------------------------------------------------- UF2
+/// An extension tag of a UF2 block: a 24 bit kind (`0x9fc7bc` the version of the firmware, `0x650d9d` the device, `0x0be9f7` the page size, `0xb46db0` a SHA-2 of the firmware, `0xc8a729` the device type) and its data.
+@derive(Eq,Show,Clone)
+pub struct Uf2Tag{
+kind:Int
+data:Bytes
+}
+/// The MD5 field of a block (flag 0x4000): the start and the length of a region and its MD5 in binary (the last 24 bytes of the data field).
+@derive(Eq,Show,Clone)
+pub struct Uf2Md5{
+start:Int
+len:Int
+sum:Bytes
+}
+/// A UF2 block. `family` is the word at offset 28: a family id when the flag 0x2000 is set, else a file size or 0. `payload` is the bytes in use (a multiple of 4, at most 476, at most 452 with an MD5 field).
+@derive(Eq,Show,Clone)
+pub struct Uf2Block{
+flags:Int
+addr:Int
+block_no:Int
+num_blocks:Int
+family:Int
+payload:Bytes
+md5:Opt[flash.Uf2Md5]
+tags:List[flash.Uf2Tag]
+}
+// The 32 bit word at `i` of bytes that are known to be long enough.
+fn word(b:Bytes,i:Int)->Int!nopanic{
+b.get(i).unwrap_or(0)|(b.get(i.wrap_add(1)).unwrap_or(0)<<8)|(b.get(i.wrap_add(2)).unwrap_or(0)<<16)|(b.get(i.wrap_add(3)).unwrap_or(0)<<24)
+}
+/// The checks of a block's header that need no value built: 512 bytes, the three magics, only the five defined flag bits, no file container, a payload of a multiple of 4 that fits the data field (less 24 bytes with an
+/// MD5 field), an address that is a multiple of 4, a block number below the count of blocks.
+pub fn uf2_header_verify(b:Bytes)->Res[Unit,flash.Err]!nopanic{
+if b.len()!=flash.UF2_BLOCK{
+return err(flash.Err.Uf2Size(b.len()))
+}
+if flash.word(b,0)!=flash.UF2_MAGIC0{
+return err(flash.Err.Uf2Magic(0))
+}
+if flash.word(b,4)!=flash.UF2_MAGIC1{
+return err(flash.Err.Uf2Magic(1))
+}
+if flash.word(b,508)!=flash.UF2_MAGIC_END{
+return err(flash.Err.Uf2Magic(2))
+}
+let flags=flash.word(b,8)
+let known=0x1|0x1000|0x2000|0x4000|0x8000
+if(flags&(flash.MASK32^known))!=0{
+return err(flash.Err.Uf2Flags(flags))
+}
+if(flags&flash.UF2_FILE_CONTAINER)!=0{
+return err(flash.Err.Uf2Unsupported("file container"))
+}
+let limit=if(flags&flash.UF2_MD5_PRESENT)!=0{452}else{flash.UF2_DATA}
+let ps=flash.word(b,16)
+if ps>limit or(ps&3)!=0{
+return err(flash.Err.Uf2Payload(ps))
+}
+let addr=flash.word(b,12)
+if(addr&3)!=0{
+return err(flash.Err.Uf2Unaligned(addr))
+}
+let no=flash.word(b,20)
+let num=flash.word(b,24)
+if no>=num{
+return err(flash.Err.Uf2BlockNo(no,num))
+}
+ok(())
+}
+/// A block from its 512 bytes: `uf2_header_verify`, the MD5 field if the flag says so, the extension tags if the flag says so (each at a multiple of 4, its size byte at least 4 and inside the data field, ended by a tag of size 0 and kind 0).
+pub fn uf2_block_decode(b:Bytes)->Res[flash.Uf2Block,flash.Err]{
+flash.uf2_header_verify(b)?
+let flags=flash.word(b,8)
+let ps=flash.word(b,16)
+var md5:Opt[flash.Uf2Md5]=none
+var limit=flash.UF2_DATA
+if(flags&flash.UF2_MD5_PRESENT)!=0{
+limit=452
+md5=some(flash.Uf2Md5{start:flash.word(b,32+452),len:flash.word(b,32+456),sum:b.slice(32+460,32+476)})
+}
+var tags:List[flash.Uf2Tag]=[]
+if(flags&flash.UF2_TAGS_PRESENT)!=0{
+var pos=ps
+var done=false
+while not done{
+if pos+4>limit{
+return err(flash.Err.Uf2Tags(pos))
+}
+let sz=b.byte_at(32+pos)
+let kind=b.byte_at(32+pos+1)|(b.byte_at(32+pos+2)<<8)|(b.byte_at(32+pos+3)<<16)
+if sz==0{
+if kind!=0{
+return err(flash.Err.Uf2Tags(pos))
+}
+done=true
+}else{
+if sz<4 or pos+sz>limit{
+return err(flash.Err.Uf2Tags(pos))
+}
+tags.push(flash.Uf2Tag{kind:kind,data:b.slice(32+pos+4,32+pos+sz)})
+pos+=(sz+3)/4*4
+}
+}
+}
+ok(flash.Uf2Block{flags:flags,addr:flash.word(b,12),block_no:flash.word(b,20),num_blocks:flash.word(b,24),family:flash.word(b,28),payload:b.slice(32,32+ps),md5:md5,tags:tags})
+}
+/// The 512 bytes of a block. The same rules as `uf2_block_decode` apply (a block that does not decode is not written): the flags must be consistent with the fields (a family id is a field whatever the flags say; MD5 and tags
+/// only with their flag), a tag's data is at most 251 bytes, everything fits the data field.
+pub fn uf2_block_encode(blk:flash.Uf2Block)->Res[Bytes,flash.Err]{
+var limit=flash.UF2_DATA
+let has_md5=(blk.flags&flash.UF2_MD5_PRESENT)!=0
+if has_md5{
+limit=452
+}
+if blk.md5.is_some()!=has_md5{
+return err(flash.Err.Uf2Flags(blk.flags))
+}
+if not blk.tags.is_empty()and(blk.flags&flash.UF2_TAGS_PRESENT)==0{
+return err(flash.Err.Uf2Flags(blk.flags))
+}
+let known=0x1|0x1000|0x2000|0x4000|0x8000
+if blk.flags<0 or(blk.flags&(flash.MASK32^known))!=0{
+return err(flash.Err.Uf2Flags(blk.flags))
+}
+if(blk.flags&flash.UF2_FILE_CONTAINER)!=0{
+return err(flash.Err.Uf2Unsupported("file container"))
+}
+let ps=blk.payload.len()
+if ps>limit or(ps&3)!=0{
+return err(flash.Err.Uf2Payload(ps))
+}
+if blk.addr<0 or blk.addr>flash.MASK32 or(blk.addr&3)!=0{
+return err(flash.Err.Uf2Unaligned(blk.addr))
+}
+if blk.num_blocks<1 or blk.num_blocks>flash.MASK32 or blk.block_no<0 or blk.block_no>=blk.num_blocks{
+return err(flash.Err.Uf2BlockNo(blk.block_no,blk.num_blocks))
+}
+if blk.family<0 or blk.family>flash.MASK32{
+return err(flash.Err.Uf2Family(blk.family))
+}
+var w=bytebuf.new()
+w.put_u32_le(flash.UF2_MAGIC0)
+w.put_u32_le(flash.UF2_MAGIC1)
+w.put_u32_le(blk.flags)
+w.put_u32_le(blk.addr)
+w.put_u32_le(ps)
+w.put_u32_le(blk.block_no)
+w.put_u32_le(blk.num_blocks)
+w.put_u32_le(blk.family)
+w.put_bytes(blk.payload)
+var used=ps
+if(blk.flags&flash.UF2_TAGS_PRESENT)!=0{
+for t in blk.tags{
+if t.kind<0 or t.kind>0xFFFFFF or t.data.len()>251{
+return err(flash.Err.Uf2Tags(used))
+}
+let sz=t.data.len()+4
+if used+sz>limit{
+return err(flash.Err.Uf2Tags(used))
+}
+w.push(sz)
+w.push(t.kind&255)
+w.push((t.kind>>8)&255)
+w.push((t.kind>>16)&255)
+w.put_bytes(t.data)
+let padded=(sz+3)/4*4
+for _i in 0..padded-sz{
+w.push(0)
+}
+used+=padded
+}
+if used+4>limit{
+return err(flash.Err.Uf2Tags(used))
+}
+for _i in 0..4{
+w.push(0)
+}
+used+=4
+}
+for _i in 0..limit-used{
+w.push(0)
+}
+match blk.md5{
+some(m)=>{
+if m.sum.len()!=16 or m.start<0 or m.start>flash.MASK32 or m.len<0 or m.len>flash.MASK32{
+return err(flash.Err.Uf2Flags(blk.flags))
+}
+w.put_u32_le(m.start)
+w.put_u32_le(m.len)
+w.put_bytes(m.sum)
+}
+none=>{}
+}
+w.put_u32_le(flash.UF2_MAGIC_END)
+ok(w.finish())
+}
+/// A UF2 file: its blocks and its family id (`none` when no block has one).
+@derive(Eq,Show,Clone)
+pub struct Uf2File{
+blocks:List[flash.Uf2Block]
+family:Opt[Int]
+}
+/// A UF2 file from its bytes, strictly: a whole number of blocks (at least one), each a block that decodes, block `i` has the number `i`, every block says the number of blocks that there are, all the blocks have the same family id or none has one.
+/// Files that were joined (several families in one) are not read here: cut them first.
+pub fn uf2_decode(data:Bytes)->Res[flash.Uf2File,flash.Err]{
+let n=data.len()
+if n==0 or n%flash.UF2_BLOCK!=0{
+return err(flash.Err.Uf2File(n))
+}
+let count=n/flash.UF2_BLOCK
+var blocks:List[flash.Uf2Block]=[]
+var family:Opt[Int]=none
+for i in 0..count{
+let b=flash.uf2_block_decode(data.slice(i*flash.UF2_BLOCK,(i+1)*flash.UF2_BLOCK))?
+if b.block_no!=i{
+return err(flash.Err.Uf2Sequence(i,b.block_no))
+}
+if b.num_blocks!=count{
+return err(flash.Err.Uf2Count(b.num_blocks,count))
+}
+let has=(b.flags&flash.UF2_FAMILY_PRESENT)!=0
+if i==0{
+family=if has{some(b.family)}else{none}
+}else{
+match family{
+some(f)=>{
+if not has or b.family!=f{
+return err(flash.Err.Uf2MixedFamily)
+}
+}
+none=>{
+if has{
+return err(flash.Err.Uf2MixedFamily)
+}
+}
+}
+}
+blocks.push(b)
+}
+ok(flash.Uf2File{blocks:blocks,family:family})
+}
+/// A piece of memory: where it goes and what.
+@derive(Eq,Show,Clone)
+pub struct Segment{
+addr:Int
+data:Bytes
+}
+/// The blocks of a file as pieces of memory, in the order of the file: the blocks flagged not main flash are left out, a block that starts where the one before it ended joins it.
+pub fn uf2_segments(f:flash.Uf2File)->List[flash.Segment]{
+var out:List[flash.Segment]=[]
+for b in f.blocks{
+if(b.flags&flash.UF2_NOT_MAIN_FLASH)!=0{
+continue
+}
+let k=out.len()
+if k>0 and out[k-1].addr+out[k-1].data.len()==b.addr{
+let prev=out[k-1]
+out[k-1]=flash.Segment{addr:prev.addr,data:prev.data.plus(b.payload)}
+}else{
+out.push(flash.Segment{addr:b.addr,data:b.payload})
+}
+}
+out
+}
+/// The bytes of a file of blocks, one after another.
+pub fn uf2_encode(blocks:List[flash.Uf2Block])->Res[Bytes,flash.Err]{
+var parts:List[Bytes]=[]
+for b in blocks{
+parts.push(flash.uf2_block_encode(b)?)
+}
+ok(Bytes.join_all(parts))
+}
+/// A UF2 file for pieces of memory: each piece is cut into blocks of `payload` bytes (a multiple of 4, at most 476), its end padded with zeros to a whole number of blocks; with `sector` above 0 each piece must start at a multiple of
+/// `sector` and is padded with zeros to a whole number of sectors (a multiple of `payload`). The blocks are numbered in order, carry the family id, and no two pieces may cover the same address.
+pub fn uf2_from_segments(segs:List[flash.Segment],family:Int,payload:Int,sector:Int)->Res[Bytes,flash.Err]{
+if payload<4 or payload>flash.UF2_DATA or payload%4!=0{
+return err(flash.Err.Uf2Payload(payload))
+}
+if sector<0 or(sector>0 and sector%payload!=0){
+return err(flash.Err.Uf2Payload(sector))
+}
+let unit=if sector>0{sector}else{payload}
+var padded:List[flash.Segment]=[]
+var total=0
+for s in segs{
+if s.addr<0 or s.addr>flash.MASK32 or s.addr%4!=0 or(sector>0 and s.addr%sector!=0){
+return err(flash.Err.Uf2Unaligned(s.addr))
+}
+let n=s.data.len()
+let up=(n+unit-1)/unit*unit
+if s.addr+up>flash.MASK32+1{
+return err(flash.Err.Uf2Range(s.addr))
+}
+var d=s.data
+if up>n{
+var zeros:List[Int]=[]
+for _i in 0..up-n{
+zeros.push(0)
+}
+d=d.plus(Bytes.of(zeros))
+}
+for p in padded{
+if s.addr<p.addr+p.data.len()and p.addr<s.addr+up{
+return err(flash.Err.Uf2Overlap(s.addr))
+}
+}
+padded.push(flash.Segment{addr:s.addr,data:d})
+total+=up/payload
+}
+if total==0{
+return err(flash.Err.Uf2Empty)
+}
+var parts:List[Bytes]=[]
+var no=0
+for s in padded{
+var at=0
+while at<s.data.len(){
+let blk=flash.Uf2Block{flags:flash.UF2_FAMILY_PRESENT,addr:s.addr+at,block_no:no,num_blocks:total,family:family,payload:s.data.slice(at,at+payload),md5:none,tags:[]}
+parts.push(flash.uf2_block_encode(blk)?)
+at+=payload
+no+=1
+}
+}
+ok(Bytes.join_all(parts))
+}
+/// What `rp2040_uf2_check` found: the number of blocks, the number of main flash blocks, whether the file loads flash (else RAM), the lowest address and the end of the highest.
+@derive(Eq,Show,Clone)
+pub struct Rp2040Info{
+blocks:Int
+main_blocks:Int
+flash:Bool
+lo:Int
+hi:Int
+}
+// The window an address is in: 1 flash, 2 RAM, 0 neither; `n` bytes from `addr` must stay inside it.
+fn rp2040_window(addr:Int,n:Int)->Int{
+if addr>=flash.RP2040_FLASH_BASE and addr+n<=flash.RP2040_FLASH_END{
+1
+}else if addr>=flash.RP2040_RAM_BASE and addr+n<=flash.RP2040_RAM_END{
+2
+}else if addr>=flash.RP2040_XIP_RAM_BASE and addr+n<=flash.RP2040_XIP_RAM_END{
+2
+}else{
+0
+}
+}
+/// A UF2 file for the RP2040, checked as its loader would take it, and stricter where a flash tool should be: the file decodes (`uf2_decode`), every block has the family id 0xE48BFF56, every main flash block has a payload of 256, its range is in the flash (a multiple of 256) or in one of the
+/// RAM windows, flash and RAM are not mixed, no two blocks cover the same bytes, and there is a block to load. With `whole_sectors` every 4 KiB sector of the flash that a block touches is covered by all its 16 blocks, except the sector of the last block (erratum RP2040-E14: a sector that is only
+/// partly filled and is not the last may be written wrongly). Blocks flagged not main flash are skipped.
+pub fn rp2040_uf2_check(data:Bytes,whole_sectors:Bool)->Res[flash.Rp2040Info,flash.Err]{
+let f=flash.uf2_decode(data)?
+match f.family{
+some(fam)=>{
+if fam!=flash.UF2_FAMILY_RP2040{
+return err(flash.Err.Uf2Family(fam))
+}
+}
+none=>{
+return err(flash.Err.Uf2Family(0))
+}
+}
+var main_blocks=0
+var kind=0
+var lo=flash.MASK32
+var hi=0
+var spans:List[(Int,Int)]=[]
+var starts:List[Int]=[]
+var last_addr=-1
+for b in f.blocks{
+if(b.flags&flash.UF2_NOT_MAIN_FLASH)!=0{
+continue
+}
+let ps=b.payload.len()
+if ps!=flash.UF2_PAYLOAD_RP2040{
+return err(flash.Err.Uf2NotRp2040Payload(ps))
+}
+let w=flash.rp2040_window(b.addr,ps)
+if w==0{
+return err(flash.Err.Uf2Range(b.addr))
+}
+if w==1 and b.addr%flash.UF2_PAYLOAD_RP2040!=0{
+return err(flash.Err.Uf2Range(b.addr))
+}
+if kind==0{
+kind=w
+}else if kind!=w{
+return err(flash.Err.Uf2MixedKind)
+}
+spans.push((b.addr,b.addr+ps))
+starts.push(b.addr)
+main_blocks+=1
+if b.addr<lo{
+lo=b.addr
+}
+if b.addr+ps>hi{
+hi=b.addr+ps
+}
+last_addr=b.addr
+}
+if main_blocks==0{
+return err(flash.Err.Uf2Empty)
+}
+let by_start=spans.sorted_by(|t|t.0)
+for k in 1..by_start.len(){
+if by_start[k].0<by_start[k-1].1{
+return err(flash.Err.Uf2Overlap(by_start[k].0))
+}
+}
+if whole_sectors and kind==1{
+var count:Map[Int,Int]=Map.new()
+for a in starts{
+let s=a/flash.RP2040_SECTOR*flash.RP2040_SECTOR
+count[s]=count.get(s).unwrap_or(0)+1
+}
+let last_sector=last_addr/flash.RP2040_SECTOR*flash.RP2040_SECTOR
+for(s,c)in count.entries(){
+if c!=flash.RP2040_SECTOR/flash.UF2_PAYLOAD_RP2040 and s!=last_sector{
+return err(flash.Err.Uf2PartialSector(s))
+}
+}
+}
+ok(flash.Rp2040Info{blocks:f.blocks.len(),main_blocks:main_blocks,flash:kind==1,lo:lo,hi:hi})
+}
+/// A UF2 file for the RP2040 from pieces of flash: payload 256, family 0xE48BFF56, every piece inside the flash. With `whole_sectors` (erratum RP2040-E14) each piece must start at a multiple of 4 KiB and is padded with zeros to whole 4 KiB sectors, so that
+/// every sector is written in full; without, pieces are padded to 256 only. The result passes `rp2040_uf2_check` with the same flag.
+pub fn rp2040_uf2_from_segments(segs:List[flash.Segment],whole_sectors:Bool)->Res[Bytes,flash.Err]{
+for s in segs{
+if s.addr<flash.RP2040_FLASH_BASE or s.addr>=flash.RP2040_FLASH_END{
+return err(flash.Err.Uf2Range(s.addr))
+}
+let unit=if whole_sectors{flash.RP2040_SECTOR}else{flash.UF2_PAYLOAD_RP2040}
+let up=(s.data.len()+unit-1)/unit*unit
+if s.addr+up>flash.RP2040_FLASH_END{
+return err(flash.Err.Uf2Range(s.addr))
+}
+if s.addr%flash.UF2_PAYLOAD_RP2040!=0{
+return err(flash.Err.Uf2Unaligned(s.addr))
+}
+}
+flash.uf2_from_segments(segs,flash.UF2_FAMILY_RP2040,flash.UF2_PAYLOAD_RP2040,if whole_sectors{flash.RP2040_SECTOR}else{0})
+}
+// ---------------------------------------------------------------------------------------------- boot2
+/// The CRC the second stage boot loader carries: CRC-32/MPEG-2 of its first 252 bytes (it is stored little endian in the last four of 256).
+pub fn boot2_crc(code:Bytes)->Int!nopanic{
+flash.crc32_mpeg2_range(code,0,252)
+}
+/// Whether the 256 bytes are a second stage boot loader with the right CRC: 256 bytes, and the word at 252 is `boot2_crc`. Gives the CRC.
+pub fn boot2_verify(b:Bytes)->Res[Int,flash.Err]!nopanic{
+if b.len()!=256{
+return err(flash.Err.Boot2Size(b.len()))
+}
+let have=flash.word(b,252)
+let want=flash.boot2_crc(b)
+if have!=want{
+return err(flash.Err.Boot2Crc(have,want))
+}
+ok(want)
+}
+/// The 256 bytes from 252 bytes of boot code: the code and its CRC, little endian.
+pub fn boot2_seal(code252:Bytes)->Res[Bytes,flash.Err]{
+if code252.len()!=252{
+return err(flash.Err.Boot2Size(code252.len()))
+}
+var w=bytebuf.new()
+w.put_bytes(code252)
+w.put_u32_le(flash.boot2_crc(code252))
+ok(w.finish())
+}
+/// The boot loader of a UF2 file that has the whole flash from 0x10000000: the first 256 bytes of the pieces, if a piece starts at 0x10000000 and has 256 bytes, are verified with `boot2_verify`. `flash.Err.Boot2Missing` otherwise.
+pub fn rp2040_uf2_boot2(data:Bytes)->Res[Int,flash.Err]{
+let f=flash.uf2_decode(data)?
+for s in flash.uf2_segments(f){
+if s.addr==flash.RP2040_FLASH_BASE and s.data.len()>=256{
+return flash.boot2_verify(s.data.slice(0,256))
+}
+}
+err(flash.Err.Boot2Missing)
+}
+/// A boot loader of 256 bytes given apart from an application file: the boot loader verifies, and the application is a file that `rp2040_uf2_check` takes and that does not cover the 256 bytes at 0x10000000 (the boot loader's place). Gives the CRC.
+pub fn rp2040_check_boot2_and_app(boot2:Bytes,app:Bytes,whole_sectors:Bool)->Res[Int,flash.Err]{
+let crc=flash.boot2_verify(boot2)?
+let info=flash.rp2040_uf2_check(app,whole_sectors)?
+if info.flash and info.lo<flash.RP2040_FLASH_BASE+256{
+return err(flash.Err.Uf2Overlap(info.lo))
+}
+ok(crc)
+}
+// ---------------------------------------------------------------------------------------------- the ESP application image
+/// The header of an ESP application image (24 bytes: magic, number of segments, SPI mode, the byte with the flash speed and size, the entry address; then the extended header: write protect pin, three drive bytes, chip id, minimal chip revision,
+/// minimal and maximal revision in the form major*100+minor, four reserved bytes, `hash_appended`). `speed_size` is the byte as it is: which half is the speed and which the size is not in the written sources.
+@derive(Eq,Show,Clone)
+pub struct EspHeader{
+magic:Int
+segment_count:Int
+spi_mode:Int
+speed_size:Int
+entry_addr:Int
+wp_pin:Int
+spi_pin_drv:List[Int]
+chip_id:Int
+min_chip_rev:Int
+min_chip_rev_full:Int
+max_chip_rev_full:Int
+reserved:Bytes
+hash_appended:Int
+}
+/// What the written sources do not give and a caller must decide: the magic byte of an image, the chip id of the chip, the seed of the image checksum (a xor of the bytes of the segments' data) and the most segments an image may have.
+@derive(Eq,Show,Clone)
+pub struct EspRules{
+magic:Int
+chip_id:Int
+checksum_seed:Int
+max_segments:Int
+}
+/// An image: the header, the segments (`addr` is the load address), the checksum byte, the SHA-256 if one is appended, the length of the image (through the checksum byte and the hash) and the bytes that follow it (a signature, for example).
+@derive(Eq,Show,Clone)
+pub struct EspImage{
+header:flash.EspHeader
+segments:List[flash.Segment]
+checksum:Int
+hash:Opt[Bytes]
+length:Int
+tail:Int
+}
+/// Where the parts of an image with segments of these lengths lie: the offset of each segment's header (its data follows 8 bytes later), the end of the last segment, the offset of the checksum byte (the last byte of a 16 byte block: the image up to
+/// and including it is a multiple of 16) and the length through the checksum byte.
+@derive(Eq,Show,Clone)
+pub struct EspLayout{
+header_at:List[Int]
+end:Int
+checksum_at:Int
+length:Int
+}
+/// The layout for these segment lengths.
+pub fn esp_layout(lens:List[Int])->flash.EspLayout{
+var at=flash.ESP_IMAGE_HEADER
+var hs:List[Int]=[]
+for n in lens{
+hs.push(at)
+at+=flash.ESP_SEGMENT_HEADER+n
+}
+let len=(at+1+15)/16*16
+flash.EspLayout{header_at:hs,end:at,checksum_at:len-1,length:len}
+}
+/// The header from the first 24 bytes, checked against the rules: the magic, the chip id, at most `max_segments` segments, `hash_appended` 0 or 1, the minimal revision not above the maximal.
+pub fn esp_header_parse(data:Bytes,rules:flash.EspRules)->Res[flash.EspHeader,flash.Err]{
+if data.len()<flash.ESP_IMAGE_HEADER{
+return err(flash.Err.EspShort(data.len()))
+}
+let h=flash.EspHeader{magic:data.byte_at(0),segment_count:data.byte_at(1),spi_mode:data.byte_at(2),speed_size:data.byte_at(3),entry_addr:data.u32_le(4).unwrap_or(0),wp_pin:data.byte_at(8),spi_pin_drv:[data.byte_at(9),data.byte_at(10),data.byte_at(11)],chip_id:data.u16_le(12).unwrap_or(0),min_chip_rev:data.byte_at(14),min_chip_rev_full:data.u16_le(15).unwrap_or(0),max_chip_rev_full:data.u16_le(17).unwrap_or(0),reserved:data.slice(19,23),hash_appended:data.byte_at(23)}
+if h.magic!=rules.magic{
+return err(flash.Err.EspMagic(h.magic))
+}
+if h.segment_count>rules.max_segments{
+return err(flash.Err.EspSegments(h.segment_count))
+}
+if h.chip_id!=rules.chip_id{
+return err(flash.Err.EspChip(h.chip_id))
+}
+if h.min_chip_rev_full>h.max_chip_rev_full{
+return err(flash.Err.EspRevision)
+}
+if h.hash_appended>1{
+return err(flash.Err.EspHashFlag(h.hash_appended))
+}
+ok(h)
+}
+/// The image checksum: the seed xor every byte of the segments' data.
+pub fn esp_image_checksum(segs:List[flash.Segment],seed:Int)->Int{
+var c=seed
+for s in segs{
+for i in 0..s.data.len(){
+c=c^s.data.byte_at(i)
+}
+}
+c&255
+}
+/// An image from its bytes, every field checked: the header (`esp_header_parse`), each segment's header and data inside the bytes, the checksum byte at the end of the 16 byte block after the last segment equal to `esp_image_checksum` with the seed of the rules, and when
+/// `hash_appended` is 1 the 32 bytes after it equal to the SHA-256 of everything before them. The padding between the last segment and the checksum byte is not examined (its value is not in the written sources). Bytes after the image are counted in `tail`.
+pub fn esp_image_parse(data:Bytes,rules:flash.EspRules)->Res[flash.EspImage,flash.Err]{
+let h=flash.esp_header_parse(data,rules)?
+var segs:List[flash.Segment]=[]
+var at=flash.ESP_IMAGE_HEADER
+for _i in 0..h.segment_count{
+if data.len()-at<flash.ESP_SEGMENT_HEADER{
+return err(flash.Err.EspSegmentCut(at))
+}
+let n=data.u32_le(at+4).unwrap_or(0)
+if n>data.len()-at-flash.ESP_SEGMENT_HEADER{
+return err(flash.Err.EspSegmentCut(at))
+}
+segs.push(flash.Segment{addr:data.u32_le(at).unwrap_or(0),data:data.slice(at+8,at+8+n)})
+at+=8+n
+}
+let cs=(at+1+15)/16*16-1
+if cs>=data.len(){
+return err(flash.Err.EspTail(cs))
+}
+let stored=data.byte_at(cs)
+let want=flash.esp_image_checksum(segs,rules.checksum_seed)
+if stored!=want{
+return err(flash.Err.EspChecksum(stored,want))
+}
+var length=cs+1
+var digest:Opt[Bytes]=none
+if h.hash_appended==1{
+if data.len()-length<32{
+return err(flash.Err.EspTail(length))
+}
+let got=data.slice(length,length+32)
+if got!=hash.sha256_bytes(data.slice(0,length)){
+return err(flash.Err.EspHash)
+}
+digest=some(got)
+length+=32
+}
+ok(flash.EspImage{header:h,segments:segs,checksum:stored,hash:digest,length:length,tail:data.len()-length})
+}
+/// The bytes of an image: the header (its `segment_count` is the number of segments given, the rest as in `header`, and must pass the checks of `esp_header_parse` with these rules), the segments, zero padding to the checksum byte, the checksum byte (`esp_image_checksum` with the seed of the rules) and,
+/// if `hash_appended` is 1, the SHA-256 of all of it.
+pub fn esp_image_write(header:flash.EspHeader,segs:List[flash.Segment],rules:flash.EspRules)->Res[Bytes,flash.Err]{
+if segs.len()>rules.max_segments or segs.len()>255{
+return err(flash.Err.EspSegments(segs.len()))
+}
+if header.magic!=rules.magic{
+return err(flash.Err.EspMagic(header.magic))
+}
+if header.chip_id!=rules.chip_id{
+return err(flash.Err.EspChip(header.chip_id))
+}
+if header.min_chip_rev_full>header.max_chip_rev_full{
+return err(flash.Err.EspRevision)
+}
+if header.hash_appended!=0 and header.hash_appended!=1{
+return err(flash.Err.EspHashFlag(header.hash_appended))
+}
+if header.reserved.len()!=4 or header.spi_pin_drv.len()!=3{
+return err(flash.Err.EspShort(header.reserved.len()))
+}
+for v in[header.spi_mode,header.speed_size,header.wp_pin,header.min_chip_rev,header.spi_pin_drv[0],header.spi_pin_drv[1],header.spi_pin_drv[2]]{
+if v<0 or v>255{
+return err(flash.Err.ByteRange(v))
+}
+}
+if header.entry_addr<0 or header.entry_addr>flash.MASK32 or header.chip_id<0 or header.chip_id>65535 or header.min_chip_rev_full<0 or header.min_chip_rev_full>65535 or header.max_chip_rev_full>65535{
+return err(flash.Err.WordRange(0))
+}
+var w=bytebuf.new()
+w.push(header.magic)
+w.push(segs.len())
+w.push(header.spi_mode)
+w.push(header.speed_size)
+w.put_u32_le(header.entry_addr)
+w.push(header.wp_pin)
+for v in header.spi_pin_drv{
+w.push(v)
+}
+w.put_u16_le(header.chip_id)
+w.push(header.min_chip_rev)
+w.put_u16_le(header.min_chip_rev_full)
+w.put_u16_le(header.max_chip_rev_full)
+w.put_bytes(header.reserved)
+w.push(header.hash_appended)
+for s in segs{
+if s.addr<0 or s.addr>flash.MASK32{
+return err(flash.Err.WordRange(0))
+}
+w.put_u32_le(s.addr)
+w.put_u32_le(s.data.len())
+w.put_bytes(s.data)
+}
+let lens=segs.map(|s|s.data.len())
+let lay=flash.esp_layout(lens)
+for _i in 0..lay.checksum_at-w.len(){
+w.push(0)
+}
+w.push(flash.esp_image_checksum(segs,rules.checksum_seed))
+if header.hash_appended==1{
+let body=w.finish()
+w.put_bytes(hash.sha256_bytes(body))
+}
+ok(w.finish())
+}
+// ---------------------------------------------------------------------------------------------- the partition table
+/// A partition as the table describes it (the meaning of the fields; the binary layout is `flash.Err.Todo`): the name (up to 15 bytes), the type and subtype (8 bits each), the offset and size in the flash, and the two flags.
+@derive(Eq,Show,Clone)
+pub struct PartEntry{
+name:Str
+ptype:Int
+subtype:Int
+offset:Int
+size:Int
+encrypted:Bool
+readonly:Bool
+}
+/// The name of a partition type: `app` 0, `data` 1, `bootloader` 2, `partition_table` 3, `custom` for 0x40 to 0xFE, `reserved` for the rest of 0x04 to 0x3F. `none` above 0xFE.
+pub fn part_type_name(t:Int)->Opt[Str]{
+if t<0 or t>0xFE{
+none
+}else if t==0{
+some("app")
+}else if t==1{
+some("data")
+}else if t==2{
+some("bootloader")
+}else if t==3{
+some("partition_table")
+}else if t>=0x40{
+some("custom")
+}else{
+some("reserved")
+}
+}
+/// The name of a subtype of a type the sources list: app (`factory` 0, `ota_0` to `ota_15` 0x10 to 0x1F, `test` 0x20), data (`ota` 0, `phy` 1, `nvs` 2, `coredump` 3, `nvs_keys` 4, `efuse` 5, `undefined` 6, `fat` 0x81, `spiffs` 0x82, `littlefs` 0x83),
+/// bootloader (`primary` 0, `ota` 1, `recovery` 2), partition_table (`primary` 0, `ota` 1). `none` for any other.
+pub fn part_subtype_name(t:Int,s:Int)->Opt[Str]{
+if t==0{
+if s==0{
+some("factory")
+}else if s>=0x10 and s<=0x1F{
+some("ota_{s-0x10}")
+}else if s==0x20{
+some("test")
+}else{
+none
+}
+}else if t==1{
+match s{
+0=>some("ota")
+1=>some("phy")
+2=>some("nvs")
+3=>some("coredump")
+4=>some("nvs_keys")
+5=>some("efuse")
+6=>some("undefined")
+0x81=>some("fat")
+0x82=>some("spiffs")
+0x83=>some("littlefs")
+_=>none
+}
+}else if t==2{
+match s{
+0=>some("primary")
+1=>some("ota")
+2=>some("recovery")
+_=>none
+}
+}else if t==3{
+match s{
+0=>some("primary")
+1=>some("ota")
+_=>none
+}
+}else{
+none
+}
+}
+/// The partitions checked against the rules of the written table description, for a table at `table_offset` (a multiple of 4 KiB): at most 95 entries, a name of at most 15 bytes, a type up to 0xFE, a subtype that exists for app, bootloader and partition_table (up to 0xFE for the others: the data subtypes
+/// are listed as open), an offset that is a multiple of 4 KiB, an app at a multiple of 0x10000 and of a size that is a multiple of 4 KiB, a partition_table of size 0x1000, no partition (but the bootloader and table partitions, whose place the tool chooses) inside the sector of the table or below
+/// it, and no two that overlap.
+pub fn part_table_validate(entries:List[flash.PartEntry],table_offset:Int)->Res[Unit,flash.Err]{
+if table_offset<0 or table_offset%flash.PART_TABLE_SECTOR!=0{
+return err(flash.Err.PartOffset(table_offset))
+}
+if entries.len()>flash.PART_MAX_ENTRIES{
+return err(flash.Err.PartCount(entries.len()))
+}
+for i in 0..entries.len(){
+let e=entries[i]
+if e.name.len()>15{
+return err(flash.Err.PartName(e.name.len()))
+}
+if e.ptype<0 or e.ptype>0xFE{
+return err(flash.Err.PartType(e.ptype))
+}
+if e.subtype<0 or e.subtype>0xFE{
+return err(flash.Err.PartSubtype(e.subtype))
+}
+if e.ptype<=3 and e.ptype!=1 and flash.part_subtype_name(e.ptype,e.subtype).is_none(){
+return err(flash.Err.PartSubtype(e.subtype))
+}
+if e.ptype==3 and e.size!=flash.PART_TABLE_SECTOR{
+return err(flash.Err.PartOffset(e.size))
+}
+if e.ptype==2 or e.ptype==3{
+continue
+}
+if e.offset<0 or e.offset%flash.PART_TABLE_SECTOR!=0{
+return err(flash.Err.PartOffset(e.offset))
+}
+if e.ptype==0 and(e.offset%0x10000!=0 or e.size%flash.PART_TABLE_SECTOR!=0 or e.size<=0){
+return err(flash.Err.PartAppAlign(if e.offset%0x10000!=0{e.offset}else{e.size}))
+}
+if e.size<0{
+return err(flash.Err.PartOffset(e.size))
+}
+if e.offset<table_offset+flash.PART_TABLE_SECTOR{
+return err(flash.Err.PartInTable(e.offset))
+}
+}
+for i in 0..entries.len(){
+for j in i+1..entries.len(){
+let a=entries[i]
+let b=entries[j]
+if a.ptype==2 or a.ptype==3 or b.ptype==2 or b.ptype==3{
+continue
+}
+if a.offset<b.offset+b.size and b.offset<a.offset+a.size{
+return err(flash.Err.PartOverlap(i,j))
+}
+}
+}
+ok(())
+}
+/// That every partition ends inside a flash of `flash_size` bytes (the bootloader and table partitions are not looked at).
+pub fn part_table_fits(entries:List[flash.PartEntry],flash_size:Int)->Res[Unit,flash.Err]{
+for e in entries{
+if e.ptype!=2 and e.ptype!=3 and e.offset+e.size>flash_size{
+return err(flash.Err.PartBeyond(e.offset+e.size))
+}
+}
+ok(())
+}
+/// One entry from its 32 bytes: NOT DONE. The binary layout (the magic of an entry, the order of the fields, the flag bits) is in none of the written sources this module was made from.
+pub fn part_entry_decode(b:Bytes)->Res[flash.PartEntry,flash.Err]{
+if b.len()!=flash.PART_ENTRY_LEN{
+return err(flash.Err.BodyLength(b.len()))
+}
+err(flash.Err.Todo("partition entry binary layout"))
+}
+/// A whole table from its bytes: the length is checked (at most 0xC00 bytes, a multiple of 32), the entries are NOT DONE (see `part_entry_decode`).
+pub fn part_table_decode(b:Bytes)->Res[List[flash.PartEntry],flash.Err]{
+if b.len()>flash.PART_TABLE_LEN or b.len()%flash.PART_ENTRY_LEN!=0{
+return err(flash.Err.BodyLength(b.len()))
+}
+err(flash.Err.Todo("partition table binary layout"))
+}

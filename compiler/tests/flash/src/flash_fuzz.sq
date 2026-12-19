@@ -1,0 +1,230 @@
+// `std.flash` under random input: 10,000 byte strings for every decoder (random, and valid ones with bytes changed, cut or added), seeded, so a failure repeats. A decoder returns an error and never traps: a trap fails the test.
+// What each accepts must also survive the reverse step (an accepted input can be written again and read back the same).
+use std.flash
+use pkg.util
+use pkg.vectors
+const RUNS:Int=10000
+// The checks that are `!nopanic` by their declaration: this function compiles only while every one of them stays so.
+fn nopanic_checks(b:Bytes)->Int!nopanic{
+var n=0
+if flash.slip_verify(b).is_ok(){
+n=n.wrap_add(1)
+}
+if flash.uf2_header_verify(b).is_ok(){
+n=n.wrap_add(1)
+}
+if flash.boot2_verify(b).is_ok(){
+n=n.wrap_add(1)
+}
+n=n.wrap_add(flash.crc32_ieee(b)&1)
+n=n.wrap_add(flash.crc32_mpeg2(b)&1)
+n=n.wrap_add(flash.crc32_mpeg2_range(b,1,5)&1)
+n=n.wrap_add(flash.data_checksum(b)&1)
+n=n.wrap_add(flash.boot2_crc(b)&1)
+n
+}
+fn rules()->flash.EspRules{
+flash.EspRules{magic:0xE9,chip_id:5,checksum_seed:0xEF,max_segments:16}
+}
+// A random string; with a chance, one of the `starts` in front of it (so that a decoder gets past its first check).
+fn noise(mut r:util.Rng,starts:List[Bytes],max:Int)->Bytes{
+let n=r.below(max+1)
+let tail=r.bytes(n)
+if r.below(3)==0{
+tail
+}else{
+starts[r.below(starts.len())].plus(tail)
+}
+}
+// A valid input with 1 to 3 bytes changed, and now and then cut or extended.
+fn mutate(mut r:util.Rng,good:Bytes)->Bytes{
+var b=good
+for _i in 0..1+r.below(3){
+if b.len()>0{
+b=util.with_byte(b,r.below(b.len()),r.below(256))
+}
+}
+let k=r.below(8)
+if k==0 and b.len()>0{
+b=b.slice(0,r.below(b.len()))
+}else if k==1{
+b=b.plus(r.bytes(1+r.below(20)))
+}
+b
+}
+test"the checks declared nopanic hold on random bytes"{
+var r=util.Rng.new(1)
+var total=0
+for _i in 0..RUNS{
+total+=nopanic_checks(r.bytes(r.below(70)))
+}
+assert total>=0
+}
+test"SLIP decoders never trap, and what they accept is written back the same"{
+var r=util.Rng.new(2)
+let starts=[Bytes.of([0xC0]),Bytes.of([0xC0,0xDB]),Bytes.of([0xC0,1,2,0xDB,0xDC])]
+for _i in 0..RUNS{
+let x=noise(mut r,starts,12)
+let v=flash.slip_verify(x)
+let d=flash.slip_decode(x)
+assert v.is_ok()==d.is_ok()
+match d{
+ok(p)=>{
+assert flash.slip_encode(p)==x
+}
+err(e)=>{
+assert v==err(e)
+}
+}
+match flash.slip_split(x){
+ok(st)=>{
+assert st.skipped>=0
+for f in st.frames{
+assert not f.is_empty()
+}
+}
+err(_)=>{}
+}
+}
+}
+test"request and response parsers never trap"{
+var r=util.Rng.new(3)
+let starts=[Bytes.of([0]),Bytes.of([1]),Bytes.of([1,10,2,0]),Bytes.of([0,8,4,0,0,0,0,0])]
+for _i in 0..RUNS{
+let x=noise(mut r,starts,24)
+match flash.request_parse(x){
+ok(q)=>{
+assert flash.request_packet(q)==ok(x)
+}
+err(_)=>{}
+}
+for l in[flash.Loader.Rom,flash.Loader.Stub]{
+match flash.response_parse(x,l){
+ok(a)=>{
+assert flash.response_parse(flash.response_packet(a,l).unwrap(),l)==ok(a)
+let _m=flash.md5_of_response(a,l)
+let _s=flash.security_info_parse(a.data)
+}
+err(_)=>{}
+}
+}
+let _s=flash.security_info_parse(x)
+let _p=flash.response_select([x,x],flash.Loader.Rom,10)
+}
+}
+test"the command builders take any integer and refuse what does not fit"{
+var r=util.Rng.new(4)
+for _i in 0..RUNS{
+let a=r.next().wrap_mul(if r.below(4)==0{-1}else{1}).wrap_mul(if r.below(4)==0{4294967296}else{1})
+let b=r.next()
+let _x=flash.read_reg_request(a)
+let _y=flash.write_reg_request(a,b,a,b)
+let _z=flash.flash_begin_request(flash.Loader.Rom,a,b,a,b,r.below(2)==0)
+let _w=flash.flash_begin_request(flash.Loader.Stub,a,b,a,b,r.below(2)==0)
+let _u=flash.change_baudrate_request(flash.Loader.Stub,a,b)
+let _v=flash.flash_data_request(a,r.bytes(r.below(20)))
+let _t=flash.flash_blocks(r.bytes(r.below(50)),a%100)
+let _s=flash.request_packet(flash.Request{op:a,checksum:b,data:r.bytes(r.below(5))})
+let _q=flash.response_packet(flash.Response{op:a,value:b,data:r.bytes(r.below(5)),status:a,error:b},flash.Loader.Rom)
+}
+}
+test"UF2 block and file decoders never trap, and what they accept is written back the same"{
+var r=util.Rng.new(5)
+let v=vectors.uf2_cases()
+let block=util.unhex(v[0])
+let tagged=flash.uf2_block_encode(flash.Uf2Block{flags:flash.UF2_FAMILY_PRESENT|flash.UF2_TAGS_PRESENT|flash.UF2_MD5_PRESENT,addr:0x1000,block_no:0,num_blocks:1,family:0xE48BFF56,payload:util.pat(16,1),md5:some(flash.Uf2Md5{start:1,len:2,sum:util.pat(16,3)}),tags:[flash.Uf2Tag{kind:0x9fc7bc,data:"1.0".to_bytes()}]}).unwrap()
+let file=flash.rp2040_uf2_from_segments([flash.Segment{addr:0x10000000,data:util.pat(900,1)}],false).unwrap()
+var accepted=0
+for _i in 0..RUNS{
+let x=if r.below(4)==0{r.bytes(r.below(600))}else if r.below(2)==0{mutate(mut r,block)}else{mutate(mut r,tagged)}
+match flash.uf2_block_decode(x){
+ok(b)=>{
+accepted+=1
+let e=flash.uf2_block_encode(b).unwrap()
+assert flash.uf2_block_decode(e)==ok(b)
+}
+err(_)=>{}
+}
+let y=if r.below(4)==0{r.bytes(r.below(1200))}else{mutate(mut r,file)}
+match flash.uf2_decode(y){
+ok(f)=>{
+assert f.blocks.len()*512==y.len()
+let _s=flash.uf2_segments(f)
+}
+err(_)=>{}
+}
+let _c=flash.rp2040_uf2_check(y,r.below(2)==0)
+let _b=flash.rp2040_uf2_boot2(y)
+}
+assert accepted>100
+}
+test"the boot loader check never traps"{
+var r=util.Rng.new(6)
+let boot=util.unhex(util.boot2_hex())
+var good=0
+for _i in 0..RUNS{
+let x=if r.below(2)==0{r.bytes(r.below(40))}else{mutate(mut r,boot)}
+match flash.boot2_verify(x){
+ok(_)=>{
+good+=1
+}
+err(_)=>{}
+}
+let _a=flash.boot2_seal(x)
+let _b=flash.rp2040_check_boot2_and_app(x,x,true)
+}
+// a changed byte that leaves the file whole is only a different file: the 256 byte ones that pass are the untouched ones and the ones changed to the same value
+assert good>0
+}
+test"ESP header and image parsers never trap, and what they accept is written back and read again the same"{
+var r=util.Rng.new(7)
+let v=vectors.esp_cases()
+let good=[util.unhex(v[0]),util.unhex(v[1]),util.unhex(v[2]),util.unhex(v[3])]
+let starts=[Bytes.of([0xE9]),Bytes.of([0xE9,2,2,0x20]),Bytes.of([0xE9,1,2,0x20,0,0,0x38,0x40,0xEE,0,0,0,5,0,0,0,0,99,0])]
+var accepted=0
+for _i in 0..RUNS{
+let x=if r.below(3)==0{noise(mut r,starts,120)}else{mutate(mut r,good[r.below(4)])}
+let _h=flash.esp_header_parse(x,rules())
+match flash.esp_image_parse(x,rules()){
+ok(img)=>{
+accepted+=1
+var h=img.header
+h.segment_count=img.segments.len()
+let w=flash.esp_image_write(h,img.segments,rules()).unwrap()
+let again=flash.esp_image_parse(w,rules()).unwrap()
+assert again.segments==img.segments
+assert again.header==h
+assert again.checksum==img.checksum
+}
+err(_)=>{}
+}
+}
+assert accepted>100
+}
+test"the partition functions never trap"{
+var r=util.Rng.new(8)
+for _i in 0..RUNS{
+let x=r.bytes(r.below(0xC40)%40*r.below(40))
+let _a=flash.part_entry_decode(x)
+let _b=flash.part_table_decode(x)
+var es:List[flash.PartEntry]=[]
+for _k in 0..r.below(5){
+es.push(flash.PartEntry{name:"abc".repeat(r.below(7)),ptype:r.below(300)-10,subtype:r.below(300)-10,offset:r.next()*(r.below(3)-1),size:r.next()*(r.below(3)-1),encrypted:false,readonly:true})
+}
+let _c=flash.part_table_validate(es,r.below(0x20000))
+let _d=flash.part_table_fits(es,r.next())
+let _e=flash.part_type_name(r.below(400)-20)
+let _f=flash.part_subtype_name(r.below(300)-10,r.below(300)-10)
+}
+}
+test"the UF2 and image writers take any argument and refuse what does not fit"{
+var r=util.Rng.new(9)
+for _i in 0..RUNS/10{
+let segs=[flash.Segment{addr:r.next()*(r.below(3)-1),data:r.bytes(r.below(40))},flash.Segment{addr:r.next(),data:r.bytes(r.below(40))}]
+let _a=flash.uf2_from_segments(segs,r.next()*(r.below(3)-1),r.below(600)-20,r.below(600)-20)
+let _b=flash.rp2040_uf2_from_segments(segs,r.below(2)==0)
+let h=flash.EspHeader{magic:r.below(300),segment_count:0,spi_mode:r.below(300),speed_size:r.below(300),entry_addr:r.next()*(r.below(3)-1),wp_pin:r.below(300),spi_pin_drv:[r.below(300),0,0],chip_id:r.below(70000),min_chip_rev:0,min_chip_rev_full:r.below(70000),max_chip_rev_full:r.below(70000),reserved:r.bytes(r.below(6)),hash_appended:r.below(3)}
+let _c=flash.esp_image_write(h,segs,rules())
+let _d=flash.uf2_block_encode(flash.Uf2Block{flags:r.next(),addr:r.next(),block_no:r.below(5),num_blocks:r.below(5),family:r.next(),payload:r.bytes(r.below(500)),md5:none,tags:[]})
+}
+}

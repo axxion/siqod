@@ -1,0 +1,781 @@
+// `std.flash`: known answers (from the format descriptions and the traces they show), round trips with seeded random inputs, and a refusal for every kind of malformed input.
+use std.flash
+use std.hash
+use pkg.util
+use pkg.vectors
+fn rules()->flash.EspRules{
+// Test values, not facts the written sources give: a magic byte, a chip id, a checksum seed and a limit.
+flash.EspRules{magic:0xE9,chip_id:5,checksum_seed:0xEF,max_segments:16}
+}
+fn esp_header(hash_appended:Int)->flash.EspHeader{
+flash.EspHeader{magic:0xE9,segment_count:0,spi_mode:2,speed_size:0x20,entry_addr:0x40380000,wp_pin:0xEE,spi_pin_drv:[0,0,0],chip_id:5,min_chip_rev:0,min_chip_rev_full:0,max_chip_rev_full:99,reserved:util.zeros(4),hash_appended:hash_appended}
+}
+// ------------------------------------------------------------------------------------------ checksums
+test"CRC-32 of the check string and of nothing"{
+assert flash.crc32_ieee("123456789".to_bytes())==0xCBF43926
+assert flash.crc32_ieee(Bytes.of([]))==0
+assert flash.crc32_mpeg2("123456789".to_bytes())==0x0376E6E7
+assert flash.crc32_mpeg2(Bytes.of([]))==0xFFFFFFFF
+assert flash.crc32_mpeg2(util.zeros(252))==0x7065399A
+}
+test"the CRCs match a second implementation on every vector"{
+let v=vectors.crc_cases()
+var i=0
+while i<v.len(){
+let d=util.unhex(v[i])
+assert flash.crc32_ieee(d).radix(16).zfill(8)==v[i+1]
+assert flash.crc32_mpeg2(d).radix(16).zfill(8)==v[i+2]
+i+=3
+}
+}
+test"the IEEE CRC is the one of std.hash on random data"{
+var r=util.Rng.new(11)
+for _i in 0..60{
+let d=r.bytes(r.below(300))
+assert flash.crc32_ieee(d)==hash.crc32_bytes(d)
+}
+}
+test"the range form of the MPEG-2 CRC cuts to the data"{
+let d=util.pat(40,1)
+assert flash.crc32_mpeg2_range(d,0,40)==flash.crc32_mpeg2(d)
+assert flash.crc32_mpeg2_range(d,0,1000)==flash.crc32_mpeg2(d)
+assert flash.crc32_mpeg2_range(d,-5,40)==flash.crc32_mpeg2(d)
+assert flash.crc32_mpeg2_range(d,10,10)==0xFFFFFFFF
+assert flash.crc32_mpeg2_range(d,30,10)==0xFFFFFFFF
+assert flash.crc32_mpeg2_range(d,4,9)==flash.crc32_mpeg2(d.slice(4,9))
+}
+test"the data checksum is 0xEF xor the bytes"{
+assert flash.data_checksum(util.unhex("c0db0102"))==0xF7
+assert flash.data_checksum(Bytes.of([]))==0xEF
+assert flash.data_checksum(Bytes.of([0xEF]))==0
+}
+test"the boot loader of the vendor passes, and so does a sealed one"{
+let b=util.unhex(util.boot2_hex())
+assert b.len()==256
+assert flash.boot2_crc(b)==0x7A4EB274
+assert flash.boot2_verify(b)==ok(0x7A4EB274)
+assert flash.boot2_seal(b.slice(0,252))==ok(b)
+assert flash.crc32_mpeg2(b.slice(0,252))==0x7A4EB274
+}
+test"every changed byte of a boot loader is caught"{
+let b=util.unhex(util.boot2_hex())
+for i in 0..256{
+let c=util.with_byte(b,i,(b[i]+1)&255)
+assert flash.boot2_verify(c).is_err()
+}
+assert flash.boot2_verify(b.slice(0,255))==err(flash.Err.Boot2Size(255))
+assert flash.boot2_verify(b.plus(Bytes.of([0])))==err(flash.Err.Boot2Size(257))
+assert flash.boot2_seal(b)==err(flash.Err.Boot2Size(256))
+}
+// ------------------------------------------------------------------------------------------ SLIP
+test"SLIP frames agree with a second implementation"{
+let v=vectors.slip_cases()
+var i=0
+while i<v.len(){
+let p=util.unhex(v[i])
+let f=util.unhex(v[i+1])
+assert flash.slip_encode(p)==f
+assert flash.slip_verify(f)==ok(())
+assert flash.slip_decode(f)==ok(p)
+i+=2
+}
+}
+test"SLIP escapes 0xC0 and 0xDB"{
+assert flash.slip_encode(util.unhex("c0db0102")).hex()=="c0dbdcdbdd0102c0"
+assert flash.slip_decode(util.unhex("c0dbdcdbdd0102c0"))==ok(util.unhex("c0db0102"))
+}
+test"SLIP decoding refuses what is not one frame"{
+assert flash.slip_decode(Bytes.of([]))==err(flash.Err.SlipEmpty)
+assert flash.slip_decode(util.unhex("0102c0"))==err(flash.Err.SlipNoStart)
+assert flash.slip_decode(util.unhex("c001"))==err(flash.Err.SlipNoEnd)
+assert flash.slip_decode(util.unhex("c0"))==err(flash.Err.SlipNoEnd)
+assert flash.slip_decode(util.unhex("c0c0"))==err(flash.Err.SlipEmptyFrame)
+assert flash.slip_decode(util.unhex("c001c002c0"))==err(flash.Err.SlipStray(2))
+assert flash.slip_decode(util.unhex("c0db01c0"))==err(flash.Err.SlipBadEscape(1))
+assert flash.slip_decode(util.unhex("c0dbc0"))==err(flash.Err.SlipTruncatedEscape)
+assert flash.slip_decode(util.unhex("c001dbc0"))==err(flash.Err.SlipTruncatedEscape)
+assert flash.slip_decode(util.unhex("c0dbddc0c0"))==err(flash.Err.SlipStray(3))
+}
+test"a stream from the trace of a synchronisation splits into its frames"{
+// The 63 bytes the trace shows after the first byte, with that byte first: four whole answers and the start of a fifth.
+let s=util.unhex("c0"+"0108040007071220"+"00000000c0c00108"+"0400070712200000"+"0000c0c001080400"+"0707122000000000"+"c0c0010804000707"+"122000000000c0c0"+"01080400070712")
+match flash.slip_split(s){
+ok(st)=>{
+assert st.frames.len()==4
+assert st.skipped==0
+for f in st.frames{
+assert f.hex()=="010804000707122000000000"
+}
+assert st.rest.hex()=="c00108040007"+"0712"
+}
+err(_)=>assert false
+}
+}
+test"a stream keeps the bytes before a frame and an open frame"{
+let s=util.unhex("4f4b0a"+"c0010203c0"+"c005db")
+match flash.slip_split(s){
+ok(st)=>{
+assert st.skipped==3
+assert st.frames.len()==1
+assert st.frames[0].hex()=="010203"
+assert st.rest.hex()=="c005db"
+}
+err(_)=>assert false
+}
+// a stream can be fed in pieces: the rest goes in front of the next bytes.
+match flash.slip_split(util.unhex("c005db").plus(util.unhex("dcc0"))){
+ok(st)=>{
+assert st.frames.len()==1
+assert st.frames[0].hex()=="05c0"
+assert st.rest.is_empty()
+}
+err(_)=>assert false
+}
+assert flash.slip_split(util.unhex("c001db02c0")).is_err()
+}
+// ------------------------------------------------------------------------------------------ the requests
+test"the frames of the trace are the ones this module writes"{
+let sync=flash.request_frame(flash.sync_request()).unwrap()
+assert sync.len()==46
+assert sync.hex()=="c00008240000000000"+"07071220"+"55".repeat(32)+"c0"
+let rr=flash.request_frame(flash.read_reg_request(0x40001000).unwrap()).unwrap()
+assert rr.hex()=="c0000a04000000000000100040c0"
+}
+test"a response of the trace parses (stub loader), and the answer to a SYNC (ROM loader)"{
+match flash.response_parse(util.unhex("010a0200090000000000"),flash.Loader.Stub){
+ok(r)=>{
+assert r.op==0x0A
+assert r.value==9
+assert r.data.is_empty()
+assert(r.status,r.error)==(0,0)
+}
+err(_)=>assert false
+}
+match flash.response_parse(util.unhex("010804000707122000000000"),flash.Loader.Rom){
+ok(r)=>{
+assert r.op==8
+assert r.value==0x20120707
+assert r.data.is_empty()
+assert r.status==0
+}
+err(_)=>assert false
+}
+}
+fn request_list()->List[Res[flash.Request,flash.Err]]{
+[ok(flash.sync_request()),flash.read_reg_request(0x40001000),flash.write_reg_request(0x60000014,0xDEADBEEF,0xFFFFFFFF,100),flash.spi_attach_request(flash.Loader.Rom,0),flash.spi_attach_request(flash.Loader.Stub,0),flash.spi_set_params_request(0,0x400000,0x10000,0x1000,0x100,0xFFFF),flash.flash_begin_request(flash.Loader.Rom,0x4000,4,0x1000,0x10000,false),flash.flash_begin_request(flash.Loader.Stub,0x4000,4,0x1000,0x10000,false),flash.flash_defl_begin_request(flash.Loader.Rom,0x4000,4,0x1000,0x10000,false),flash.flash_data_request(5,util.pat(33,9)),flash.mem_data_request(0,util.unhex("c0db0102")),flash.flash_defl_data_request(2,Bytes.of([])),flash.flash_end_request(true),flash.flash_defl_end_request(false),flash.mem_begin_request(0x100,1,0x100,0x40380000),flash.mem_end_request(0,0x40380000),flash.change_baudrate_request(flash.Loader.Rom,921600,115200),flash.change_baudrate_request(flash.Loader.Stub,921600,115200),flash.spi_flash_md5_request(0x10000,0x20000),ok(flash.get_security_info_request())]
+}
+test"every command builder writes the packet a second implementation writes"{
+let want=vectors.request_cases()
+let got=request_list()
+assert got.len()==want.len()
+for i in 0..got.len(){
+let p=flash.request_packet(got[i].unwrap()).unwrap()
+assert p.hex()==want[i]
+assert flash.request_parse(p)==ok(got[i].unwrap())
+}
+}
+test"the ROM loader takes a fifth word in FLASH_BEGIN and the stub loader does not"{
+let rom=flash.flash_begin_request(flash.Loader.Rom,1,2,3,4,false).unwrap()
+let stub=flash.flash_begin_request(flash.Loader.Stub,1,2,3,4,false).unwrap()
+assert rom.data.len()==20
+assert stub.data.len()==16
+assert flash.flash_begin_request(flash.Loader.Rom,1,2,3,4,true).unwrap().data.u32_le(16)==some(1)
+assert flash.flash_begin_request(flash.Loader.Stub,1,2,3,4,true)==err(flash.Err.StubEncrypted)
+assert flash.spi_attach_request(flash.Loader.Rom,0).unwrap().data.len()==8
+assert flash.spi_attach_request(flash.Loader.Stub,0).unwrap().data.len()==4
+assert flash.change_baudrate_request(flash.Loader.Rom,9600,115200).unwrap().data.u32_le(4)==some(0)
+assert flash.change_baudrate_request(flash.Loader.Stub,9600,115200).unwrap().data.u32_le(4)==some(115200)
+}
+test"a data packet has the length, the sequence number, two zeros, the data, and the checksum of the data alone"{
+let r=flash.flash_data_request(7,util.unhex("c0db0102")).unwrap()
+assert r.checksum==0xF7
+assert r.data.slice(0,16).hex()=="04000000"+"07000000"+"00000000"+"00000000"
+assert r.data.slice(16,20).hex()=="c0db0102"
+assert flash.flash_data_request(0,util.zeros(65519)).is_ok()
+assert flash.flash_data_request(0,util.zeros(65520))==err(flash.Err.TooLong(65520))
+assert flash.flash_data_request(over32(),util.zeros(1))==err(flash.Err.WordRange(1))
+}
+fn over32()->Int{
+4294967296
+}
+test"words that do not fit 32 bits are refused with their index"{
+assert flash.read_reg_request(-1)==err(flash.Err.WordRange(0))
+assert flash.read_reg_request(4294967296)==err(flash.Err.WordRange(0))
+assert flash.write_reg_request(1,2,3,-4)==err(flash.Err.WordRange(3))
+assert flash.read_reg_request(4294967295).is_ok()
+}
+test"a request with a field out of range is not a packet"{
+assert flash.request_packet(flash.Request{op:256,checksum:0,data:Bytes.of([])})==err(flash.Err.ByteRange(256))
+assert flash.request_packet(flash.Request{op:8,checksum:-1,data:Bytes.of([])}).is_err()
+assert flash.request_packet(flash.Request{op:8,checksum:0,data:util.zeros(65536)})==err(flash.Err.TooLong(65536))
+assert flash.request_packet(flash.Request{op:8,checksum:0,data:util.zeros(65535)}).is_ok()
+}
+test"the names and the sets of commands"{
+assert flash.op_name(8)==some("SYNC")
+assert flash.op_name(0x0C)==none
+assert flash.op_name(0xD2)==some("READ_FLASH")
+assert flash.op_in_rom(0x13)
+assert not flash.op_in_rom(0xD0)
+assert not flash.op_in_rom(0x0E)
+assert flash.op_in_secure_download(2)
+assert not flash.op_in_secure_download(0x0A)
+assert not flash.op_in_secure_download(0x07)
+assert flash.rom_error_text(7)==some("checksum error")
+assert flash.rom_error_text(0x10)==none
+assert flash.ohai_frame().hex()=="c04f484149c0"
+}
+// ------------------------------------------------------------------------------------------ the answers
+test"an answer that failed says which command and what error"{
+let p=flash.response_packet(flash.Response{op:2,value:0,data:Bytes.of([]),status:1,error:7},flash.Loader.Rom).unwrap()
+assert p.hex()=="010204000000000001070000"
+let r=flash.response_parse(p,flash.Loader.Rom).unwrap()
+assert flash.response_ok(r)==err(flash.Err.Failed(2,7))
+let q=flash.response_parse(flash.response_packet(flash.Response{op:2,value:0,data:Bytes.of([]),status:0,error:0},flash.Loader.Stub).unwrap(),flash.Loader.Stub).unwrap()
+assert flash.response_ok(q)==ok(q)
+}
+test"the MD5 is 32 hex digits from the ROM loader and 16 bytes from the stub loader"{
+let sum=util.pat(16,5)
+let hexed=sum.hex().to_bytes()
+let rom=flash.Response{op:19,value:0,data:hexed,status:0,error:0}
+let stub=flash.Response{op:19,value:0,data:sum,status:0,error:0}
+assert flash.md5_of_response(rom,flash.Loader.Rom)==ok(sum)
+assert flash.md5_of_response(stub,flash.Loader.Stub)==ok(sum)
+assert flash.md5_of_response(stub,flash.Loader.Rom)==err(flash.Err.Md5Answer)
+assert flash.md5_of_response(rom,flash.Loader.Stub)==err(flash.Err.Md5Answer)
+let upper=flash.Response{op:19,value:0,data:sum.hex().upper().to_bytes(),status:0,error:0}
+assert flash.md5_of_response(upper,flash.Loader.Rom)==ok(sum)
+let bad=flash.Response{op:19,value:0,data:("g"+sum.hex()[1..32]).to_bytes(),status:0,error:0}
+assert flash.md5_of_response(bad,flash.Loader.Rom)==err(flash.Err.Md5Answer)
+assert flash.md5_of_response(flash.Response{op:3,value:0,data:sum,status:0,error:0},flash.Loader.Stub)==err(flash.Err.OpMismatch(19,3))
+}
+test"answers are chosen by the command they answer"{
+let a=util.unhex("010804000707122000000000")
+let b=util.unhex("010a0400090000000000"+"0000")
+let c=util.unhex("0000")
+let l=[a,a,b,c]
+assert flash.response_select(l,flash.Loader.Rom,0x0A).unwrap().unwrap().value==9
+assert flash.response_select(l,flash.Loader.Rom,0x08).unwrap().unwrap().value==0x20120707
+assert flash.response_select(l,flash.Loader.Rom,0x03)==ok(none)
+assert flash.response_select([util.unhex("01")],flash.Loader.Rom,1)==ok(none)
+assert flash.response_select([util.unhex("010a")],flash.Loader.Rom,0x0A).is_err()
+}
+test"the security info has 20 bytes"{
+let d=util.unhex("78563412"+"03"+"01020304050607"+"05000000"+"09000000")
+let s=flash.security_info_parse(d).unwrap()
+assert s.flags==0x12345678
+assert s.flash_crypt_cnt==3
+assert s.key_purposes==[1,2,3,4,5,6,7]
+assert s.chip_id==5
+assert s.eco_version==9
+assert flash.security_info_parse(d.slice(0,19))==err(flash.Err.BodyLength(19))
+assert flash.security_info_parse(d.plus(Bytes.of([0])))==err(flash.Err.BodyLength(21))
+}
+test"a response that is not whole is refused"{
+let p=util.unhex("010a0200090000000000")
+assert flash.response_parse(p,flash.Loader.Stub).is_ok()
+assert flash.response_parse(p,flash.Loader.Rom)==err(flash.Err.StatusMissing(2))
+for n in 0..p.len(){
+assert flash.response_parse(p.slice(0,n),flash.Loader.Stub).is_err()
+}
+assert flash.response_parse(p.plus(Bytes.of([0])),flash.Loader.Stub)==err(flash.Err.SizeMismatch(2,3))
+assert flash.response_parse(util.unhex("010a030000000000"+"000000"),flash.Loader.Rom)==err(flash.Err.StatusMissing(3))
+assert flash.response_parse(util.unhex("010a010000000000"+"00"),flash.Loader.Stub)==err(flash.Err.StatusMissing(1))
+assert flash.response_parse(util.unhex("010a000000000000"),flash.Loader.Stub)==err(flash.Err.StatusMissing(0))
+assert flash.response_parse(util.with_byte(p,0,0),flash.Loader.Stub)==err(flash.Err.BadDirection(0))
+assert flash.response_parse(util.with_byte(p,8,2),flash.Loader.Stub)==err(flash.Err.BadStatus(2))
+assert flash.response_parse(util.with_byte(p,2,3),flash.Loader.Stub)==err(flash.Err.SizeMismatch(3,2))
+}
+test"a request that is not whole is refused"{
+let p=flash.request_packet(flash.flash_data_request(1,util.pat(9,2)).unwrap()).unwrap()
+assert flash.request_parse(p).is_ok()
+for n in 0..p.len(){
+assert flash.request_parse(p.slice(0,n)).is_err()
+}
+assert flash.request_parse(p.plus(Bytes.of([0]))).is_err()
+assert flash.request_parse(util.with_byte(p,0,1))==err(flash.Err.BadDirection(1))
+}
+test"flash data is cut into blocks and the last is padded with 0xFF"{
+let img=util.pat(10,1)
+let bs=flash.flash_blocks(img,4).unwrap()
+assert bs.len()==3
+assert bs[0]==img.slice(0,4)
+assert bs[1]==img.slice(4,8)
+assert bs[2].hex()==img.slice(8,10).hex()+"ffff"
+assert flash.flash_blocks(Bytes.of([]),4)==ok([])
+assert flash.flash_blocks(img,10).unwrap().len()==1
+assert flash.flash_blocks(img,0)==err(flash.Err.BlockSize(0))
+assert flash.flash_blocks(img,65520)==err(flash.Err.BlockSize(65520))
+}
+// ------------------------------------------------------------------------------------------ UF2
+test"a block of the README is written and read back, and the tags are the bytes it shows"{
+let tags=[flash.Uf2Tag{kind:0x9fc7bc,data:"0.1.2".to_bytes()},flash.Uf2Tag{kind:0x650d9d,data:"ACME Toaster mk3".to_bytes()}]
+let blk=flash.Uf2Block{flags:flash.UF2_FAMILY_PRESENT|flash.UF2_TAGS_PRESENT,addr:0x2000,block_no:0,num_blocks:1,family:0xE48BFF56,payload:util.pat(8,0),md5:none,tags:tags}
+let b=flash.uf2_block_encode(blk).unwrap()
+assert b.len()==512
+assert b.slice(32+8,32+8+12+20+4).hex()=="09bcc79f302e312e32000000"+"149d0d654143"+"4d45"+"20546f61737465"+"72206d6b33"+"00000000"
+assert flash.uf2_block_decode(b)==ok(blk)
+}
+test"a block with an MD5 field keeps the field in the last 24 bytes"{
+let m=flash.Uf2Md5{start:0x1000,len:0x2000,sum:util.pat(16,3)}
+let blk=flash.Uf2Block{flags:flash.UF2_MD5_PRESENT,addr:0x1000,block_no:2,num_blocks:3,family:0,payload:util.pat(452,1),md5:some(m),tags:[]}
+let b=flash.uf2_block_encode(blk).unwrap()
+assert b.slice(32+452,32+460).hex()=="0010000000200000"
+assert b.slice(32+460,32+476)==util.pat(16,3)
+assert flash.uf2_block_decode(b)==ok(blk)
+let big=flash.Uf2Block{flags:flash.UF2_MD5_PRESENT,addr:0x1000,block_no:2,num_blocks:3,family:0,payload:util.pat(456,1),md5:some(m),tags:[]}
+assert flash.uf2_block_encode(big)==err(flash.Err.Uf2Payload(456))
+assert flash.uf2_block_decode(util.with_byte(util.with_byte(b,16,0xC8),17,1))==err(flash.Err.Uf2Payload(456))
+}
+test"UF2 files for the RP2040 are the ones a second implementation writes"{
+let v=vectors.uf2_cases()
+let f1=flash.rp2040_uf2_from_segments([flash.Segment{addr:0x10000100,data:util.pat(300,3)}],false).unwrap()
+assert f1.len()==v[2].int()
+assert hash.sha256_bytes(f1).hex()==v[1]
+assert f1.slice(0,512).hex()==v[0]
+let f2=flash.rp2040_uf2_from_segments([flash.Segment{addr:0x10000000,data:util.pat(5000,1)}],true).unwrap()
+assert f2.len()==v[5].int()
+assert hash.sha256_bytes(f2).hex()==v[4]
+assert f2.slice(0,512).hex()==v[3]
+let f3=flash.rp2040_uf2_from_segments([flash.Segment{addr:0x10000000,data:util.pat(256,2)},flash.Segment{addr:0x10001000,data:util.pat(700,4)}],false).unwrap()
+assert f3.len()==v[7].int()
+assert hash.sha256_bytes(f3).hex()==v[6]
+}
+test"a block of a file has the fields at the offsets of the format"{
+let f=flash.rp2040_uf2_from_segments([flash.Segment{addr:0x10000100,data:util.pat(300,3)}],false).unwrap()
+assert f.u32_le(0)==some(0x0A324655)
+assert f.u32_le(4)==some(0x9E5D5157)
+assert f.u32_le(8)==some(0x2000)
+assert f.u32_le(12)==some(0x10000100)
+assert f.u32_le(16)==some(256)
+assert f.u32_le(20)==some(0)
+assert f.u32_le(24)==some(2)
+assert f.u32_le(28)==some(0xE48BFF56)
+assert f.u32_le(508)==some(0x0AB16F30)
+assert f.u32_le(512+12)==some(0x10000200)
+assert f.u32_le(512+20)==some(1)
+assert f.slice(32,32+256)==util.pat(256,3)
+// the last block is padded with zeros
+assert f.slice(512+32+44,512+32+256)==util.zeros(212)
+}
+test"the check takes the files above and a whole-sector file when asked, and the E14 rule refuses a sector that is not full"{
+let f1=flash.rp2040_uf2_from_segments([flash.Segment{addr:0x10000100,data:util.pat(300,3)}],false).unwrap()
+let i1=flash.rp2040_uf2_check(f1,false).unwrap()
+assert i1.blocks==2
+assert i1.main_blocks==2
+assert i1.flash
+assert i1.lo==0x10000100
+assert i1.hi==0x10000300
+// the only sector is the sector of the last block
+assert flash.rp2040_uf2_check(f1,true).is_ok()
+let f2=flash.rp2040_uf2_from_segments([flash.Segment{addr:0x10000000,data:util.pat(5000,1)}],true).unwrap()
+assert f2.len()==32*512
+assert flash.rp2040_uf2_check(f2,true).unwrap().main_blocks==32
+let f3=flash.rp2040_uf2_from_segments([flash.Segment{addr:0x10000000,data:util.pat(256,2)},flash.Segment{addr:0x10001000,data:util.pat(700,4)}],false).unwrap()
+assert flash.rp2040_uf2_check(f3,false).is_ok()
+assert flash.rp2040_uf2_check(f3,true)==err(flash.Err.Uf2PartialSector(0x10000000))
+}
+test"the generator refuses what the RP2040 would not load"{
+let d=util.pat(10,1)
+assert flash.rp2040_uf2_from_segments([flash.Segment{addr:0x0FFFFF00,data:d}],false)==err(flash.Err.Uf2Range(0x0FFFFF00))
+assert flash.rp2040_uf2_from_segments([flash.Segment{addr:0x11000000,data:d}],false)==err(flash.Err.Uf2Range(0x11000000))
+assert flash.rp2040_uf2_from_segments([flash.Segment{addr:0x10FFFF00,data:util.pat(257,1)}],false)==err(flash.Err.Uf2Range(0x10FFFF00))
+assert flash.rp2040_uf2_from_segments([flash.Segment{addr:0x10000004,data:d}],false)==err(flash.Err.Uf2Unaligned(0x10000004))
+assert flash.rp2040_uf2_from_segments([flash.Segment{addr:0x10000100,data:d}],true)==err(flash.Err.Uf2Unaligned(0x10000100))
+assert flash.rp2040_uf2_from_segments([],false)==err(flash.Err.Uf2Empty)
+assert flash.rp2040_uf2_from_segments([flash.Segment{addr:0x10000000,data:d},flash.Segment{addr:0x10000000,data:d}],false)==err(flash.Err.Uf2Overlap(0x10000000))
+assert flash.rp2040_uf2_from_segments([flash.Segment{addr:0x10000000,data:util.pat(600,1)},flash.Segment{addr:0x10000200,data:d}],false)==err(flash.Err.Uf2Overlap(0x10000200))
+assert flash.uf2_from_segments([flash.Segment{addr:0,data:d}],1,0,0)==err(flash.Err.Uf2Payload(0))
+assert flash.uf2_from_segments([flash.Segment{addr:0,data:d}],1,480,0)==err(flash.Err.Uf2Payload(480))
+assert flash.uf2_from_segments([flash.Segment{addr:0,data:d}],1,252,256)==err(flash.Err.Uf2Payload(256))
+assert flash.uf2_from_segments([flash.Segment{addr:0,data:d}],4294967296,256,0)==err(flash.Err.Uf2Family(4294967296))
+}
+test"another family and a payload that is not 256 are not for the RP2040"{
+let d=util.pat(300,3)
+let other=flash.uf2_from_segments([flash.Segment{addr:0x10000000,data:d}],0xE48BFF59,256,0).unwrap()
+assert flash.rp2040_uf2_check(other,false)==err(flash.Err.Uf2Family(0xE48BFF59))
+let small=flash.uf2_from_segments([flash.Segment{addr:0x10000000,data:d}],0xE48BFF56,128,0).unwrap()
+assert flash.rp2040_uf2_check(small,false)==err(flash.Err.Uf2NotRp2040Payload(128))
+let outside=flash.uf2_from_segments([flash.Segment{addr:0x30000000,data:d}],0xE48BFF56,256,0).unwrap()
+assert flash.rp2040_uf2_check(outside,false)==err(flash.Err.Uf2Range(0x30000000))
+let ram=flash.uf2_from_segments([flash.Segment{addr:0x20000000,data:d}],0xE48BFF56,256,0).unwrap()
+let ri=flash.rp2040_uf2_check(ram,false).unwrap()
+assert not ri.flash
+let mixed=flash.uf2_from_segments([flash.Segment{addr:0x10000000,data:d},flash.Segment{addr:0x20000000,data:d}],0xE48BFF56,256,0).unwrap()
+assert flash.rp2040_uf2_check(mixed,false)==err(flash.Err.Uf2MixedKind)
+let nofam=flash.uf2_block_encode(flash.Uf2Block{flags:0,addr:0x10000000,block_no:0,num_blocks:1,family:0,payload:util.pat(256,1),md5:none,tags:[]}).unwrap()
+assert flash.rp2040_uf2_check(nofam,false)==err(flash.Err.Uf2Family(0))
+}
+test"a block flagged not main flash is skipped by the check and by the segments"{
+let a=flash.Uf2Block{flags:flash.UF2_FAMILY_PRESENT,addr:0x10000000,block_no:0,num_blocks:3,family:0xE48BFF56,payload:util.pat(256,1),md5:none,tags:[]}
+let note=flash.Uf2Block{flags:flash.UF2_FAMILY_PRESENT|flash.UF2_NOT_MAIN_FLASH,addr:0,block_no:1,num_blocks:3,family:0xE48BFF56,payload:util.pat(20,9),md5:none,tags:[]}
+let c=flash.Uf2Block{flags:flash.UF2_FAMILY_PRESENT,addr:0x10000100,block_no:2,num_blocks:3,family:0xE48BFF56,payload:util.pat(256,2),md5:none,tags:[]}
+let file=flash.uf2_encode([a,note,c]).unwrap()
+let info=flash.rp2040_uf2_check(file,false).unwrap()
+assert info.blocks==3
+assert info.main_blocks==2
+let segs=flash.uf2_segments(flash.uf2_decode(file).unwrap())
+assert segs.len()==1
+assert segs[0].addr==0x10000000
+assert segs[0].data==util.pat(256,1).plus(util.pat(256,2))
+}
+test"blocks that cover the same bytes are refused, in RAM too where blocks only need a multiple of 4"{
+let blk=one_block(0x20000000,0,2)
+let near=one_block(0x20000004,1,2)
+assert flash.rp2040_uf2_check(flash.uf2_encode([blk,near]).unwrap(),false)==err(flash.Err.Uf2Overlap(0x20000004))
+let apart=one_block(0x20000100,1,2)
+assert flash.rp2040_uf2_check(flash.uf2_encode([blk,apart]).unwrap(),false).is_ok()
+let twice=one_block(0x10000000,1,2)
+assert flash.rp2040_uf2_check(flash.uf2_encode([one_block(0x10000000,0,2),twice]).unwrap(),false)==err(flash.Err.Uf2Overlap(0x10000000))
+// out of order in the file is fine
+assert flash.rp2040_uf2_check(flash.uf2_encode([one_block(0x10000100,0,2),one_block(0x10000000,1,2)]).unwrap(),false).is_ok()
+}
+fn one_block(addr:Int,no:Int,num:Int)->flash.Uf2Block{
+flash.Uf2Block{flags:flash.UF2_FAMILY_PRESENT,addr:addr,block_no:no,num_blocks:num,family:0xE48BFF56,payload:util.pat(256,1),md5:none,tags:[]}
+}
+test"UF2 decoding refuses a block that is not a block, each in its own way"{
+let good=flash.uf2_block_encode(flash.Uf2Block{flags:flash.UF2_FAMILY_PRESENT,addr:0x1000,block_no:0,num_blocks:1,family:7,payload:util.pat(8,1),md5:none,tags:[]}).unwrap()
+assert flash.uf2_block_decode(good).is_ok()
+for n in 0..512{
+assert flash.uf2_block_decode(good.slice(0,n))==err(flash.Err.Uf2Size(n))
+}
+assert flash.uf2_block_decode(good.plus(Bytes.of([0])))==err(flash.Err.Uf2Size(513))
+for i in 0..4{
+assert flash.uf2_block_decode(util.with_byte(good,i,0))==err(flash.Err.Uf2Magic(0))
+assert flash.uf2_block_decode(util.with_byte(good,4+i,0))==err(flash.Err.Uf2Magic(1))
+assert flash.uf2_block_decode(util.with_byte(good,508+i,0))==err(flash.Err.Uf2Magic(2))
+}
+assert flash.uf2_block_decode(util.with_byte(good,9,0x21))==err(flash.Err.Uf2Flags(0x2100))
+assert flash.uf2_block_decode(util.with_byte(good,8,0x03))==err(flash.Err.Uf2Flags(0x2003))
+assert flash.uf2_block_decode(util.with_byte(good,10,0x01))==err(flash.Err.Uf2Flags(0x12000))
+assert flash.uf2_block_decode(util.with_byte(good,16,5))==err(flash.Err.Uf2Payload(5))
+assert flash.uf2_block_decode(util.with_byte(good,17,2))==err(flash.Err.Uf2Payload(520))
+assert flash.uf2_block_decode(util.with_byte(good,12,0x01))==err(flash.Err.Uf2Unaligned(0x1001))
+assert flash.uf2_block_decode(util.with_byte(good,20,1))==err(flash.Err.Uf2BlockNo(1,1))
+assert flash.uf2_block_decode(util.with_byte(good,24,0))==err(flash.Err.Uf2BlockNo(0,0))
+let container=util.with_byte(util.with_byte(good,9,0x30),8,0)
+assert flash.uf2_block_decode(container)==err(flash.Err.Uf2Unsupported("file container"))
+}
+test"extension tags that are not a list are refused"{
+let t=flash.Uf2Block{flags:flash.UF2_TAGS_PRESENT,addr:0,block_no:0,num_blocks:1,family:0,payload:util.pat(4,1),md5:none,tags:[flash.Uf2Tag{kind:0x123456,data:"ab".to_bytes()}]}
+let b=flash.uf2_block_encode(t).unwrap()
+assert flash.uf2_block_decode(b)==ok(t)
+// the size byte of the tag is below 4
+assert flash.uf2_block_decode(util.with_byte(b,32+4,3))==err(flash.Err.Uf2Tags(4))
+// an ending tag (size 0) with a kind
+let e=flash.uf2_block_encode(flash.Uf2Block{flags:flash.UF2_TAGS_PRESENT,addr:0,block_no:0,num_blocks:1,family:0,payload:util.pat(4,1),md5:none,tags:[]}).unwrap()
+assert flash.uf2_block_decode(e).unwrap().tags==[]
+assert flash.uf2_block_decode(util.with_byte(e,32+5,1))==err(flash.Err.Uf2Tags(4))
+// a payload that leaves 8 bytes: a tag that runs past the data field, and a tag after which no ending tag fits
+let full=flash.uf2_block_encode(flash.Uf2Block{flags:flash.UF2_TAGS_PRESENT,addr:0,block_no:0,num_blocks:1,family:0,payload:util.pat(468,1),md5:none,tags:[]}).unwrap()
+assert flash.uf2_block_decode(full).is_ok()
+assert flash.uf2_block_decode(util.with_byte(full,32+468,12))==err(flash.Err.Uf2Tags(468))
+assert flash.uf2_block_decode(util.with_byte(full,32+468,6))==err(flash.Err.Uf2Tags(476))
+// a tag of data over 251 bytes, and tags that do not fit
+let long=flash.Uf2Tag{kind:1,data:util.zeros(252)}
+assert flash.uf2_block_encode(flash.Uf2Block{flags:flash.UF2_TAGS_PRESENT,addr:0,block_no:0,num_blocks:1,family:0,payload:util.pat(4,1),md5:none,tags:[long]}).is_err()
+let two=flash.Uf2Tag{kind:1,data:util.zeros(220)}
+assert flash.uf2_block_encode(flash.Uf2Block{flags:flash.UF2_TAGS_PRESENT,addr:0,block_no:0,num_blocks:1,family:0,payload:util.pat(4,1),md5:none,tags:[two,two]}).is_ok()
+assert flash.uf2_block_encode(flash.Uf2Block{flags:flash.UF2_TAGS_PRESENT,addr:0,block_no:0,num_blocks:1,family:0,payload:util.pat(4,1),md5:none,tags:[two,two,two]}).is_err()
+// tags without their flag
+assert flash.uf2_block_encode(flash.Uf2Block{flags:0,addr:0,block_no:0,num_blocks:1,family:0,payload:util.pat(4,1),md5:none,tags:[long]}).is_err()
+}
+test"a UF2 file must be whole, in order, of one family, and say how many blocks it has"{
+let a=flash.uf2_block_encode(flash.Uf2Block{flags:flash.UF2_FAMILY_PRESENT,addr:0x1000,block_no:0,num_blocks:2,family:7,payload:util.pat(8,1),md5:none,tags:[]}).unwrap()
+let b=flash.uf2_block_encode(flash.Uf2Block{flags:flash.UF2_FAMILY_PRESENT,addr:0x1008,block_no:1,num_blocks:2,family:7,payload:util.pat(8,2),md5:none,tags:[]}).unwrap()
+let f=a.plus(b)
+let ok2=flash.uf2_decode(f).unwrap()
+assert ok2.family==some(7)
+assert ok2.blocks.len()==2
+assert flash.uf2_segments(ok2).len()==1
+assert flash.uf2_segments(ok2)[0].data==util.pat(8,1).plus(util.pat(8,2))
+assert flash.uf2_decode(Bytes.of([]))==err(flash.Err.Uf2File(0))
+assert flash.uf2_decode(f.slice(0,1000))==err(flash.Err.Uf2File(1000))
+assert flash.uf2_decode(f.plus(Bytes.of([0])))==err(flash.Err.Uf2File(1025))
+assert flash.uf2_decode(a)==err(flash.Err.Uf2Count(2,1))
+assert flash.uf2_decode(b.plus(a))==err(flash.Err.Uf2Sequence(0,1))
+assert flash.uf2_decode(a.plus(a))==err(flash.Err.Uf2Sequence(1,0))
+let b9=flash.uf2_block_encode(flash.Uf2Block{flags:flash.UF2_FAMILY_PRESENT,addr:0x1008,block_no:1,num_blocks:2,family:9,payload:util.pat(8,2),md5:none,tags:[]}).unwrap()
+assert flash.uf2_decode(a.plus(b9))==err(flash.Err.Uf2MixedFamily)
+let bn=flash.uf2_block_encode(flash.Uf2Block{flags:0,addr:0x1008,block_no:1,num_blocks:2,family:0,payload:util.pat(8,2),md5:none,tags:[]}).unwrap()
+assert flash.uf2_decode(a.plus(bn))==err(flash.Err.Uf2MixedFamily)
+}
+test"the boot loader is found in a UF2 file and checked, with the file or apart from it"{
+let boot=util.unhex(util.boot2_hex())
+let app=util.pat(300,1)
+let whole=flash.rp2040_uf2_from_segments([flash.Segment{addr:0x10000000,data:boot.plus(app)}],false).unwrap()
+assert flash.rp2040_uf2_boot2(whole)==ok(0x7A4EB274)
+// one changed byte of the code is a CRC error; the stored CRC is the same
+let broken=boot.slice(0,10).plus(Bytes.of([(boot[10]+1)&255])).plus(boot.slice(11,256))
+let bad=flash.rp2040_uf2_from_segments([flash.Segment{addr:0x10000000,data:broken.plus(app)}],false).unwrap()
+assert flash.rp2040_uf2_boot2(bad)==err(flash.Err.Boot2Crc(0x7A4EB274,flash.crc32_mpeg2(broken.slice(0,252))))
+let noboot=flash.rp2040_uf2_from_segments([flash.Segment{addr:0x10000100,data:app}],false).unwrap()
+assert flash.rp2040_uf2_boot2(noboot)==err(flash.Err.Boot2Missing)
+let short=flash.rp2040_uf2_from_segments([flash.Segment{addr:0x10000000,data:util.pat(200,1)}],false).unwrap()
+// 200 bytes are padded to 256 by the generator: those 256 bytes are not a boot loader
+assert flash.rp2040_uf2_boot2(short).is_err()
+// apart: the boot loader is the file's 256 bytes and the application starts after it
+assert flash.rp2040_check_boot2_and_app(boot,noboot,false)==ok(0x7A4EB274)
+assert flash.rp2040_check_boot2_and_app(boot,whole,false)==err(flash.Err.Uf2Overlap(0x10000000))
+assert flash.rp2040_check_boot2_and_app(broken,noboot,false).is_err()
+}
+// ------------------------------------------------------------------------------------------ the ESP image
+test"the layout of the image of the written example: offsets, the checksum byte at the end of a 16 byte block, and 137312 bytes with the hash"{
+let lay=flash.esp_layout([0x711c,0x241c,0x6ab0,0xb724,0x60c0,0x24])
+assert lay.header_at==[0x18,0x713c,0x9560,0x10018,0x1b744,0x2180c]
+assert lay.end==0x21838
+assert lay.checksum_at==0x2183f
+assert lay.length==0x21840
+assert lay.length+32==137312
+assert flash.esp_layout([]).header_at==[]
+assert flash.esp_layout([]).length==32
+assert flash.esp_layout([8]).length==48
+assert flash.ESP_APP_DESC_OFFSET==flash.ESP_IMAGE_HEADER+flash.ESP_SEGMENT_HEADER
+}
+test"images agree with a second implementation, both ways"{
+let v=vectors.esp_cases()
+let segs=[flash.Segment{addr:0x3FC80000,data:util.pat(10,1)},flash.Segment{addr:0x42000000,data:util.pat(33,6)}]
+for k in 0..2{
+let want=util.unhex(v[k])
+assert flash.esp_image_write(esp_header(k),segs,rules())==ok(want)
+let img=flash.esp_image_parse(want,rules()).unwrap()
+assert img.segments==segs
+assert img.length==want.len()
+assert img.tail==0
+assert img.header.segment_count==2
+assert img.header.entry_addr==0x40380000
+assert img.header.chip_id==5
+assert img.header.max_chip_rev_full==99
+assert img.header.hash_appended==k
+assert img.hash.is_some()==(k==1)
+}
+assert util.unhex(v[0]).len()==96
+assert util.unhex(v[1]).len()==128
+let none_segs=util.unhex(v[2])
+assert flash.esp_image_write(esp_header(0),[],rules())==ok(none_segs)
+assert flash.esp_image_parse(none_segs,rules()).unwrap().segments==[]
+let one=[flash.Segment{addr:0x40000000,data:util.pat(7,2)}]
+assert flash.esp_image_write(esp_header(1),one,rules())==ok(util.unhex(v[3]))
+}
+test"the bytes after an image (a signature) are counted and not read"{
+let v=vectors.esp_cases()
+let want=util.unhex(v[1])
+let img=flash.esp_image_parse(want.plus(util.pat(68,1)),rules()).unwrap()
+assert img.length==128
+assert img.tail==68
+}
+test"every changed byte of an image with a hash is caught"{
+let v=vectors.esp_cases()
+let want=util.unhex(v[1])
+for i in 0..want.len(){
+assert flash.esp_image_parse(util.with_byte(want,i,(want[i]+1)&255),rules()).is_err()
+}
+}
+test"every truncation of an image is caught"{
+let v=vectors.esp_cases()
+for k in 0..2{
+let want=util.unhex(v[k])
+for n in 0..want.len(){
+assert flash.esp_image_parse(want.slice(0,n),rules()).is_err()
+}
+}
+}
+test"each field of an image header is checked against the rules"{
+let v=vectors.esp_cases()
+let a=util.unhex(v[0])
+assert flash.esp_image_parse(util.with_byte(a,0,0xE8),rules())==err(flash.Err.EspMagic(0xE8))
+assert flash.esp_image_parse(util.with_byte(a,12,6),rules())==err(flash.Err.EspChip(6))
+assert flash.esp_image_parse(util.with_byte(a,13,1),rules())==err(flash.Err.EspChip(0x105))
+assert flash.esp_image_parse(util.with_byte(a,23,2),rules())==err(flash.Err.EspHashFlag(2))
+assert flash.esp_image_parse(util.with_byte(a,15,200),rules())==err(flash.Err.EspRevision)
+assert flash.esp_image_parse(util.with_byte(a,1,17),rules())==err(flash.Err.EspSegments(17))
+assert flash.esp_image_parse(a,flash.EspRules{magic:0xE9,chip_id:5,checksum_seed:0xEF,max_segments:1})==err(flash.Err.EspSegments(2))
+assert flash.esp_image_parse(a,flash.EspRules{magic:0xE9,chip_id:5,checksum_seed:0xEE,max_segments:16}).is_err()
+// the checksum byte is the last of the block at 96
+assert flash.esp_image_parse(util.with_byte(a,95,0),rules())==err(flash.Err.EspChecksum(0,flash.esp_image_checksum(flash.esp_image_parse(a,rules()).unwrap().segments,0xEF)))
+// a segment that claims more data than the image has
+assert flash.esp_image_parse(util.with_byte(a,24+7,0x7F),rules())==err(flash.Err.EspSegmentCut(24))
+assert flash.esp_image_parse(a.slice(0,10),rules())==err(flash.Err.EspShort(10))
+}
+test"the writer refuses a header or a segment list that the reader would"{
+let s=[flash.Segment{addr:0x1000,data:util.pat(4,1)}]
+assert flash.esp_image_write(esp_header(0),s,rules()).is_ok()
+var h=esp_header(0)
+h.magic=0xE8
+assert flash.esp_image_write(h,s,rules())==err(flash.Err.EspMagic(0xE8))
+h=esp_header(0)
+h.chip_id=9
+assert flash.esp_image_write(h,s,rules())==err(flash.Err.EspChip(9))
+h=esp_header(2)
+assert flash.esp_image_write(h,s,rules())==err(flash.Err.EspHashFlag(2))
+h=esp_header(0)
+h.min_chip_rev_full=100
+assert flash.esp_image_write(h,s,rules())==err(flash.Err.EspRevision)
+h=esp_header(0)
+h.speed_size=256
+assert flash.esp_image_write(h,s,rules())==err(flash.Err.ByteRange(256))
+var many:List[flash.Segment]=[]
+for _i in 0..17{
+many.push(flash.Segment{addr:0,data:Bytes.of([1])})
+}
+assert flash.esp_image_write(esp_header(0),many,rules())==err(flash.Err.EspSegments(17))
+assert flash.esp_image_write(esp_header(0),[flash.Segment{addr:-1,data:Bytes.of([])}],rules())==err(flash.Err.WordRange(0))
+}
+// ------------------------------------------------------------------------------------------ the partition table
+fn entry(name:Str,t:Int,s:Int,o:Int,n:Int)->flash.PartEntry{
+flash.PartEntry{name:name,ptype:t,subtype:s,offset:o,size:n,encrypted:false,readonly:false}
+}
+test"the two tables of the description are valid"{
+let single=[entry("nvs",1,2,0x9000,0x6000),entry("phy_init",1,1,0xf000,0x1000),entry("factory",0,0,0x10000,0x100000)]
+assert flash.part_table_validate(single,0x8000)==ok(())
+let ota=[entry("nvs",1,2,0x9000,0x4000),entry("otadata",1,0,0xd000,0x2000),entry("phy_init",1,1,0xf000,0x1000),entry("factory",0,0,0x10000,0x100000),entry("ota_0",0,0x10,0x110000,0x100000),entry("ota_1",0,0x11,0x210000,0x100000)]
+assert flash.part_table_validate(ota,0x8000)==ok(())
+assert flash.part_table_fits(ota,0x400000)==ok(())
+assert flash.part_table_fits(ota,0x300000)==err(flash.Err.PartBeyond(0x310000))
+}
+test"the rules of the partition table are refused one by one"{
+let nvs=entry("nvs",1,2,0x9000,0x6000)
+assert flash.part_table_validate([nvs],0x8001)==err(flash.Err.PartOffset(0x8001))
+assert flash.part_table_validate([entry("nvs",1,2,0x9001,0x6000)],0x8000)==err(flash.Err.PartOffset(0x9001))
+assert flash.part_table_validate([entry("nvs",1,2,0x8000,0x6000)],0x8000)==err(flash.Err.PartInTable(0x8000))
+assert flash.part_table_validate([entry("f",0,0,0x11000,0x1000)],0x8000)==err(flash.Err.PartAppAlign(0x11000))
+assert flash.part_table_validate([entry("f",0,0,0x10000,0x1800)],0x8000)==err(flash.Err.PartAppAlign(0x1800))
+assert flash.part_table_validate([entry("0123456789abcdef",1,2,0x9000,0x1000)],0x8000)==err(flash.Err.PartName(16))
+assert flash.part_table_validate([entry("0123456789abcde",1,2,0x9000,0x1000)],0x8000)==ok(())
+assert flash.part_table_validate([entry("x",255,0,0x9000,0x1000)],0x8000)==err(flash.Err.PartType(255))
+assert flash.part_table_validate([entry("x",0x40,0xFE,0x9000,0x1000)],0x8000)==ok(())
+assert flash.part_table_validate([entry("x",0x40,0xFF,0x9000,0x1000)],0x8000)==err(flash.Err.PartSubtype(255))
+assert flash.part_table_validate([entry("x",0,0x30,0x10000,0x1000)],0x8000)==err(flash.Err.PartSubtype(0x30))
+assert flash.part_table_validate([entry("x",0,0x20,0x10000,0x1000)],0x8000)==ok(())
+assert flash.part_table_validate([entry("x",1,0x82,0x9000,0x1000)],0x8000)==ok(())
+assert flash.part_table_validate([entry("a",1,2,0x9000,0x2000),entry("b",1,2,0xA000,0x2000)],0x8000)==err(flash.Err.PartOverlap(0,1))
+assert flash.part_table_validate([entry("a",1,2,0x9000,0x1000),entry("b",1,2,0xA000,0x2000)],0x8000)==ok(())
+assert flash.part_table_validate([entry("p",3,0,0,0x1000)],0x8000)==ok(())
+assert flash.part_table_validate([entry("p",3,0,0,0x2000)],0x8000)==err(flash.Err.PartOffset(0x2000))
+assert flash.part_table_validate([entry("p",3,2,0,0x1000)],0x8000)==err(flash.Err.PartSubtype(2))
+assert flash.part_table_validate([entry("b",2,0,0,0)],0x8000)==ok(())
+var many:List[flash.PartEntry]=[]
+for i in 0..95{
+many.push(entry("p",1,2,0x9000+i*0x1000,0x1000))
+}
+assert flash.part_table_validate(many,0x8000)==ok(())
+many.push(entry("q",1,2,0x9000+95*0x1000,0x1000))
+assert flash.part_table_validate(many,0x8000)==err(flash.Err.PartCount(96))
+}
+test"the names of types and subtypes"{
+assert flash.part_type_name(0)==some("app")
+assert flash.part_type_name(3)==some("partition_table")
+assert flash.part_type_name(0x10)==some("reserved")
+assert flash.part_type_name(0x40)==some("custom")
+assert flash.part_type_name(0xFF)==none
+assert flash.part_subtype_name(0,0x1F)==some("ota_15")
+assert flash.part_subtype_name(1,0x83)==some("littlefs")
+assert flash.part_subtype_name(2,2)==some("recovery")
+assert flash.part_subtype_name(3,1)==some("ota")
+assert flash.part_subtype_name(0x40,1)==none
+assert flash.part_subtype_name(0,0x21)==none
+}
+test"the binary layout of an entry is an explicit gap, not a guess"{
+assert flash.part_entry_decode(util.zeros(32))==err(flash.Err.Todo("partition entry binary layout"))
+assert flash.part_entry_decode(util.zeros(31))==err(flash.Err.BodyLength(31))
+assert flash.part_table_decode(util.zeros(64))==err(flash.Err.Todo("partition table binary layout"))
+assert flash.part_table_decode(util.zeros(0xC20))==err(flash.Err.BodyLength(0xC20))
+assert flash.part_table_decode(util.zeros(33))==err(flash.Err.BodyLength(33))
+}
+// ------------------------------------------------------------------------------------------ round trips with random inputs
+test"SLIP: random payloads come back, and a stream of frames splits into them"{
+var r=util.Rng.new(5)
+for _i in 0..300{
+let p=r.bytes(1+r.below(200))
+let f=flash.slip_encode(p)
+assert flash.slip_decode(f)==ok(p)
+assert flash.slip_verify(f)==ok(())
+}
+var ps:List[Bytes]=[]
+var all=Bytes.of([])
+for _i in 0..20{
+let p=r.bytes(1+r.below(40))
+ps.push(p)
+all=all.plus(flash.slip_encode(p))
+}
+let st=flash.slip_split(all).unwrap()
+assert st.frames==ps
+assert st.rest.is_empty()
+assert st.skipped==0
+// split anywhere and feed in two pieces
+for cut in[1,17,50,all.len()-1]{
+let first=flash.slip_split(all.slice(0,cut)).unwrap()
+let second=flash.slip_split(first.rest.plus(all.slice(cut,all.len()))).unwrap()
+assert first.frames.plus(second.frames)==ps
+}
+}
+test"requests and answers: random fields come back"{
+var r=util.Rng.new(6)
+for _i in 0..300{
+let d=r.bytes(r.below(100))
+let q=flash.Request{op:r.below(256),checksum:r.next(),data:d}
+assert flash.request_parse(flash.request_packet(q).unwrap())==ok(q)
+for l in[flash.Loader.Rom,flash.Loader.Stub]{
+let a=flash.Response{op:r.below(256),value:r.next(),data:d,status:r.below(2),error:r.below(256)}
+assert flash.response_parse(flash.response_packet(a,l).unwrap(),l)==ok(a)
+}
+}
+}
+test"flash blocks put the image back together"{
+var r=util.Rng.new(7)
+for _i in 0..100{
+let img=r.bytes(r.below(300))
+let bs=flash.flash_blocks(img,1+r.below(70)).unwrap()
+var all=Bytes.of([])
+for b in bs{
+all=all.plus(b)
+}
+assert all.len()>=img.len()
+assert all.slice(0,img.len())==img
+for k in img.len()..all.len(){
+assert all[k]==0xFF
+}
+}
+}
+test"UF2: random pieces of flash make a file that reads back, passes the check and loses nothing"{
+var r=util.Rng.new(8)
+for round in 0..60{
+let whole=round%2==0
+var segs:List[flash.Segment]=[]
+var at=0x10000000+r.below(8)*0x10000
+for _k in 0..1+r.below(3){
+let n=1+r.below(1500)
+segs.push(flash.Segment{addr:at,data:r.bytes(n)})
+at+=0x10000
+}
+let f=flash.rp2040_uf2_from_segments(segs,whole).unwrap()
+assert f.len()%512==0
+let info=flash.rp2040_uf2_check(f,whole).unwrap()
+assert info.flash
+let back=flash.uf2_segments(flash.uf2_decode(f).unwrap())
+assert back.len()==segs.len()
+for k in 0..segs.len(){
+assert back[k].addr==segs[k].addr
+assert back[k].data.slice(0,segs[k].data.len())==segs[k].data
+let unit=if whole{4096}else{256}
+assert back[k].data.len()==(segs[k].data.len()+unit-1)/unit*unit
+}
+}
+}
+test"ESP images: random segments come back"{
+var r=util.Rng.new(9)
+for round in 0..80{
+var segs:List[flash.Segment]=[]
+for _k in 0..r.below(6){
+segs.push(flash.Segment{addr:r.next(),data:r.bytes(r.below(70))})
+}
+let h=esp_header(round%2)
+let b=flash.esp_image_write(h,segs,rules()).unwrap()
+let lay=flash.esp_layout(segs.map(|s|s.data.len()))
+assert b.len()==lay.length+(if round%2==1{32}else{0})
+let img=flash.esp_image_parse(b,rules()).unwrap()
+assert img.segments==segs
+assert img.length==b.len()
+assert img.header.hash_appended==round%2
+assert img.checksum==flash.esp_image_checksum(segs,0xEF)
+}
+}
