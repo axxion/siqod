@@ -28,9 +28,9 @@ pub const NTF_OWNER_PID:Int=4
 pub const NS_FREE:U64=0
 pub const NS_IDLE:U64=1
 pub const NS_ACTIVE:U64=2
-// Endpoint table [112..335]: 16 slots x 14 words
+// Endpoint table [112..367]: 16 slots x 16 words
 pub const EP_BASE:Int=112
-pub const EP_STRIDE:Int=14
+pub const EP_STRIDE:Int=16
 pub const EP_STATE:Int=0
 pub const EP_EPOCH:Int=1
 pub const EP_OWNER_PID:Int=2
@@ -45,12 +45,16 @@ pub const EP_REPLY0:Int=10
 pub const EP_REPLY1:Int=11
 pub const EP_REPLY2:Int=12
 pub const EP_REPLY3:Int=13
+/// Pid of the client whose request the server has received and not yet answered (0: none, or the client is gone).
+pub const EP_SERVING_PID:Int=14
+/// Pid the reply in `EP_REPLY0..3` is for (valid while `EP_HAS_REPLY` is 1): only that process may take it.
+pub const EP_REPLY_TO:Int=15
 pub const EP_FREE:U64=0
 pub const EP_ACTIVE:U64=1
-// Per-process bound notification table [336..351]: 16 words
-pub const PROC_BNTF_BASE:Int=336
-// Handle table [352..863]: 64 slots x 8 words
-pub const H_BASE:Int=352
+// Per-process bound notification table [368..383]: 16 words
+pub const PROC_BNTF_BASE:Int=368
+// Handle table [384..895]: 64 slots x 8 words
+pub const H_BASE:Int=384
 pub const H_STRIDE:Int=8
 pub const H_ACTIVE:Int=0
 pub const H_GEN:Int=1
@@ -392,6 +396,8 @@ m.w[eo+EP_EPOCH]=ep
 m.w[eo+EP_OWNER_PID]=caller_pid
 m.w[eo+EP_HAS_MSG]=0
 m.w[eo+EP_SENDER_PID]=0
+m.w[eo+EP_SERVING_PID]=0
+m.w[eo+EP_REPLY_TO]=0
 m.w[eo+EP_MSG0]=0
 m.w[eo+EP_MSG1]=0
 m.w[eo+EP_MSG2]=0
@@ -427,7 +433,11 @@ m.w[eo+EP_MSG0]=m0
 m.w[eo+EP_MSG1]=m1
 m.w[eo+EP_MSG2]=m2
 m.w[eo+EP_MSG3]=m3
+// A new request of this client replaces its own uncollected reply; the reply of another client stays
+if m.w[eo+EP_HAS_REPLY]!=0 and m.w[eo+EP_REPLY_TO]==caller_pid{
 m.w[eo+EP_HAS_REPLY]=0
+m.w[eo+EP_REPLY_TO]=0
+}
 IPC2_OK
 }
 /// Combined `reply_recv` with absolute deadline (R52 `do_reply` + `do_recv` semantics):
@@ -441,8 +451,13 @@ if is_err(r.0){
 return RecvResult{status:r.0,d0:0,d1:0,d2:0,d3:0}
 }
 let eo=ep_off(r.1.to[Int]())
-if has_reply{
+// The reply belongs to the client whose request the server received last and has not answered: with none (the client exited, or the
+// server already answered) it is dropped, so no other holder of a send handle can pick it up
+let serving=m.w[eo+EP_SERVING_PID]
+if has_reply and serving!=0{
 m.w[eo+EP_HAS_REPLY]=1
+m.w[eo+EP_REPLY_TO]=serving
+m.w[eo+EP_SERVING_PID]=0
 m.w[eo+EP_REPLY0]=r0
 m.w[eo+EP_REPLY1]=r1
 m.w[eo+EP_REPLY2]=r2
@@ -467,6 +482,9 @@ let m1=m.w[eo+EP_MSG1]
 let m2=m.w[eo+EP_MSG2]
 let m3=m.w[eo+EP_MSG3]
 m.w[eo+EP_HAS_MSG]=0
+// The request is now in service: its sender (0 if it already exited) is the one the next reply goes to
+m.w[eo+EP_SERVING_PID]=m.w[eo+EP_SENDER_PID]
+m.w[eo+EP_SENDER_PID]=0
 m.w[HDR_DELIVER_COUNT]=m.w[HDR_DELIVER_COUNT].wrap_add(1)
 return RecvResult{status:WAKE_MSG,d0:m0,d1:m1,d2:m2,d3:m3}
 }
@@ -476,14 +494,16 @@ return RecvResult{status:IPC2_ERR_TIMEDOUT,d0:0,d1:0,d2:0,d3:0}
 }
 RecvResult{status:IPC2_ERR_EAGAIN,d0:0,d1:0,d2:0,d3:0}
 }
-/// Client collects the 4-register reply left by `ep_reply_recv`.
+/// Client collects the 4-register reply left by `ep_reply_recv` for its own request. Only the process the reply is for (`EP_REPLY_TO`, the
+/// sender of the request the server answered) gets it; any other holder of a send handle gets `IPC2_ERR_EAGAIN`, as if there were none.
+/// A reply whose client exited before the server answered is never stored; one stored and not collected is dropped by `cleanup_pid` of its client.
 pub fn ep_take_reply(mut m:NotifyModel,caller_pid:U64,h:U64)->RecvResult{
 let r=resolve_handle(mut m,caller_pid,h,HK_EP,R_SEND)
 if is_err(r.0){
 return RecvResult{status:r.0,d0:0,d1:0,d2:0,d3:0}
 }
 let eo=ep_off(r.1.to[Int]())
-if m.w[eo+EP_HAS_REPLY]==0{
+if m.w[eo+EP_HAS_REPLY]==0 or m.w[eo+EP_REPLY_TO]!=caller_pid{
 return RecvResult{status:IPC2_ERR_EAGAIN,d0:0,d1:0,d2:0,d3:0}
 }
 let r0=m.w[eo+EP_REPLY0]
@@ -491,6 +511,7 @@ let r1=m.w[eo+EP_REPLY1]
 let r2=m.w[eo+EP_REPLY2]
 let r3=m.w[eo+EP_REPLY3]
 m.w[eo+EP_HAS_REPLY]=0
+m.w[eo+EP_REPLY_TO]=0
 RecvResult{status:WAKE_REPLY,d0:r0,d1:r1,d2:r2,d3:r3}
 }
 /// Frees the notification or endpoint `obj_id`: the slot is `FREE`, its pending data and bindings are gone, and its epoch is a new one, so
@@ -516,7 +537,10 @@ let eo=ep_off(obj_id.to[Int]())
 m.w[eo+EP_STATE]=EP_FREE
 m.w[eo+EP_OWNER_PID]=0
 m.w[eo+EP_HAS_MSG]=0
+m.w[eo+EP_SENDER_PID]=0
+m.w[eo+EP_SERVING_PID]=0
 m.w[eo+EP_HAS_REPLY]=0
+m.w[eo+EP_REPLY_TO]=0
 m.w[eo+EP_EPOCH]=new_ep
 }
 }
@@ -556,7 +580,8 @@ slot+=1
 free_object(mut m,kind,obj_id)
 }
 /// The single teardown of the notification state of a process that exits or faults (`pid` may be reused at once): its bound notification is
-/// unbound, its handles are invalidated, objects it created that other processes still hold stay (without an owner) and every object that no handle names
+/// unbound, it is forgotten as a client of every endpoint (a request it sent stays for the server, but a reply for it is dropped), its
+/// handles are invalidated, objects it created that other processes still hold stay (without an owner) and every object that no handle names
 /// any more is freed (the slot is free again and its epoch is new).
 pub fn cleanup_pid(mut m:NotifyModel,pid:U64){
 if pid==0 or pid>=MAX_PROCS.to[U64](){
@@ -584,6 +609,18 @@ while id<MAX_EP{
 let eo=ep_off(id)
 if m.w[eo+EP_OWNER_PID]==pid{
 m.w[eo+EP_OWNER_PID]=0
+}
+if m.w[eo+EP_STATE]!=EP_FREE{
+if m.w[eo+EP_SENDER_PID]==pid{
+m.w[eo+EP_SENDER_PID]=0
+}
+if m.w[eo+EP_SERVING_PID]==pid{
+m.w[eo+EP_SERVING_PID]=0
+}
+if m.w[eo+EP_HAS_REPLY]!=0 and m.w[eo+EP_REPLY_TO]==pid{
+m.w[eo+EP_HAS_REPLY]=0
+m.w[eo+EP_REPLY_TO]=0
+}
 }
 id+=1
 }
@@ -842,4 +879,93 @@ assert m.w[ntf_off(1)+NTF_BOUND_PID]==0
 // The next process with pid 8 can create and bind again (it used to get EBUSY after a fault)
 let nh2=ntf_create(mut m,a)
 assert ntf_bind(mut m,a,nh2)==IPC2_OK
+}
+test"only the sender of a request takes the reply to it (T10-04)"{
+var m=new_model()
+let srv:U64=8
+let ca:U64=9
+let cb:U64=10
+let ep=ep_create(mut m,srv)
+let ha=cap_derive(mut m,srv,ep,R_SEND,0,ca)
+let hb=cap_derive(mut m,srv,ep,R_SEND,0,cb)
+assert ep_send(mut m,ca,ha,0x1111,0x2222,0x3333,0x4444)==IPC2_OK
+let r=ep_reply_recv(mut m,srv,ep,false,0,0,0,0,NO_DEADLINE,0)
+assert r.status==WAKE_MSG
+let r2=ep_reply_recv(mut m,srv,ep,true,0xAAAA,0xBBBB,0xCCCC,0xDDDD,10,10)
+assert r2.status==IPC2_ERR_TIMEDOUT
+// B never sent anything: its take is EAGAIN and must not use up A's reply
+let rb=ep_take_reply(mut m,cb,hb)
+assert rb.status==IPC2_ERR_EAGAIN and rb.d0==0
+let ra=ep_take_reply(mut m,ca,ha)
+assert ra.status==WAKE_REPLY and ra.d0==0xAAAA and ra.d1==0xBBBB and ra.d2==0xCCCC and ra.d3==0xDDDD
+assert ep_take_reply(mut m,ca,ha).status==IPC2_ERR_EAGAIN
+}
+test"a second client sending while the first request is in service gets its own reply, in order (T10-04)"{
+var m=new_model()
+let srv:U64=8
+let ca:U64=9
+let cb:U64=10
+let ep=ep_create(mut m,srv)
+let ha=cap_derive(mut m,srv,ep,R_SEND,0,ca)
+let hb=cap_derive(mut m,srv,ep,R_SEND,0,cb)
+assert ep_send(mut m,ca,ha,1,0,0,0)==IPC2_OK
+assert ep_reply_recv(mut m,srv,ep,false,0,0,0,0,NO_DEADLINE,0).status==WAKE_MSG
+// B sends while A's request is being served (the slot is empty again, the reply owner must not change)
+assert ep_send(mut m,cb,hb,2,0,0,0)==IPC2_OK
+// Answer A, receive B's request in the same call
+let r=ep_reply_recv(mut m,srv,ep,true,0xA1,0,0,0,NO_DEADLINE,0)
+assert r.status==WAKE_MSG and r.d0==2
+assert ep_take_reply(mut m,cb,hb).status==IPC2_ERR_EAGAIN
+let ra=ep_take_reply(mut m,ca,ha)
+assert ra.status==WAKE_REPLY and ra.d0==0xA1
+// Now B's request is answered
+let r2=ep_reply_recv(mut m,srv,ep,true,0xB1,0,0,0,5,5)
+assert r2.status==IPC2_ERR_TIMEDOUT
+assert ep_take_reply(mut m,ca,ha).status==IPC2_ERR_EAGAIN
+let rb=ep_take_reply(mut m,cb,hb)
+assert rb.status==WAKE_REPLY and rb.d0==0xB1
+}
+test"a reply for a client that exited is dropped; its message is still delivered (T10-04)"{
+var m=new_model()
+let srv:U64=8
+let ca:U64=9
+let cb:U64=10
+let ep=ep_create(mut m,srv)
+let ha=cap_derive(mut m,srv,ep,R_SEND,0,ca)
+let hb=cap_derive(mut m,srv,ep,R_SEND,0,cb)
+// (a) A sends and exits before the server receives: the message arrives, the reply has no owner and is dropped
+assert ep_send(mut m,ca,ha,7,0,0,0)==IPC2_OK
+cleanup_pid(mut m,ca)
+let r=ep_reply_recv(mut m,srv,ep,false,0,0,0,0,NO_DEADLINE,0)
+assert r.status==WAKE_MSG and r.d0==7
+assert ep_reply_recv(mut m,srv,ep,true,0xDEAD,0,0,0,1,1).status==IPC2_ERR_TIMEDOUT
+assert ep_take_reply(mut m,cb,hb).status==IPC2_ERR_EAGAIN
+assert m.w[ep_off(1)+EP_HAS_REPLY]==0
+// (b) the reply is stored for B, B exits before taking it: dropped, and a new process with pid 10 does not get it
+assert ep_send(mut m,cb,hb,8,0,0,0)==IPC2_OK
+assert ep_reply_recv(mut m,srv,ep,false,0,0,0,0,NO_DEADLINE,0).status==WAKE_MSG
+assert ep_reply_recv(mut m,srv,ep,true,0xBEEF,0,0,0,1,1).status==IPC2_ERR_TIMEDOUT
+assert m.w[ep_off(1)+EP_HAS_REPLY]==1
+cleanup_pid(mut m,cb)
+assert m.w[ep_off(1)+EP_HAS_REPLY]==0
+let hb2=cap_derive(mut m,srv,ep,R_SEND,0,cb)
+assert ep_take_reply(mut m,cb,hb2).status==IPC2_ERR_EAGAIN
+// (c) A exits after the server received its request but before the answer
+let ha2=cap_derive(mut m,srv,ep,R_SEND,0,ca)
+assert ep_send(mut m,ca,ha2,9,0,0,0)==IPC2_OK
+assert ep_reply_recv(mut m,srv,ep,false,0,0,0,0,NO_DEADLINE,0).status==WAKE_MSG
+cleanup_pid(mut m,ca)
+assert ep_reply_recv(mut m,srv,ep,true,0xCAFE,0,0,0,1,1).status==IPC2_ERR_TIMEDOUT
+assert m.w[ep_off(1)+EP_HAS_REPLY]==0
+}
+test"a reply with no request in service is dropped, not stored for the next sender (T10-04)"{
+var m=new_model()
+let srv:U64=8
+let ca:U64=9
+let ep=ep_create(mut m,srv)
+let ha=cap_derive(mut m,srv,ep,R_SEND,0,ca)
+// The server answers before anything was sent
+assert ep_reply_recv(mut m,srv,ep,true,0x1,0,0,0,1,1).status==IPC2_ERR_TIMEDOUT
+assert ep_send(mut m,ca,ha,3,0,0,0)==IPC2_OK
+assert ep_take_reply(mut m,ca,ha).status==IPC2_ERR_EAGAIN
 }

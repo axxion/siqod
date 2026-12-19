@@ -1,0 +1,387 @@
+// Deterministic seeded fuzzer of the notification and endpoint state machine (doorbell ops 41..50 of `kernel_core.notify`, which the kernel
+// mirrors word for word): random creates, derives, signals, waits, binds, sends, reply_recv, take_reply, revokes, forged handles and process
+// exits over 15 pids, with the invariants checked after every step:
+//   I1 every live object is named by at least one active handle of its current epoch (the last handle to go frees it);
+//   I2 no process owns more than its quota of live notifications or endpoints;
+//   I3 a bound notification is live and bound back to that process;
+//   I4 after `cleanup_pid(p)` nothing of `p` is left: no active handle, no binding, no owned object, no client or reply slot of an endpoint;
+//   I5 the three client slots of every endpoint (sender of the waiting request, client in service, owner of the reply) equal an independent shadow of
+//      the protocol after every step, so a reply is taken only by the process it is for, and only once.
+use kernel_core.notify as n
+use pkg.prng
+const NPID:U64=16
+fn check_invariants(m:n.NotifyModel){
+var id=1
+while id<n.MAX_NOTIF{
+let no=n.ntf_off(id)
+if m.w[no+n.NTF_STATE]!=n.NS_FREE{
+var named=false
+var slot=1
+while slot<n.MAX_HANDLES{
+let o=n.h_off(slot)
+if m.w[o+n.H_ACTIVE]!=0 and m.w[o+n.H_KIND]==n.HK_NOTIF and m.w[o+n.H_OBJ_ID]==id.to[U64]() and m.w[o+n.H_OBJ_EPOCH]==m.w[no+n.NTF_EPOCH]{
+named=true
+}
+slot+=1
+}
+assert named
+}
+id+=1
+}
+id=1
+while id<n.MAX_EP{
+let eo=n.ep_off(id)
+if m.w[eo+n.EP_STATE]!=n.EP_FREE{
+var named=false
+var slot=1
+while slot<n.MAX_HANDLES{
+let o=n.h_off(slot)
+if m.w[o+n.H_ACTIVE]!=0 and m.w[o+n.H_KIND]==n.HK_EP and m.w[o+n.H_OBJ_ID]==id.to[U64]() and m.w[o+n.H_OBJ_EPOCH]==m.w[eo+n.EP_EPOCH]{
+named=true
+}
+slot+=1
+}
+assert named
+}
+id+=1
+}
+var pid:U64=1
+while pid<NPID{
+var nn=0
+var ne=0
+id=1
+while id<n.MAX_NOTIF{
+let no=n.ntf_off(id)
+if m.w[no+n.NTF_STATE]!=n.NS_FREE and m.w[no+n.NTF_OWNER_PID]==pid{
+nn+=1
+}
+id+=1
+}
+id=1
+while id<n.MAX_EP{
+let eo=n.ep_off(id)
+if m.w[eo+n.EP_STATE]!=n.EP_FREE and m.w[eo+n.EP_OWNER_PID]==pid{
+ne+=1
+}
+id+=1
+}
+assert nn<=n.MAX_NTF_PER_PID
+assert ne<=n.MAX_EP_PER_PID
+let b=m.w[n.PROC_BNTF_BASE+pid.to[Int]()]
+if b!=0{
+let no=n.ntf_off(b.to[Int]())
+assert m.w[no+n.NTF_STATE]!=n.NS_FREE
+assert m.w[no+n.NTF_BOUND_PID]==pid
+}
+pid+=1
+}
+}
+/// The endpoint slot a handle names now (0 if it names none or the handle is forged): read before the call, since a call may free it.
+fn ep_of(m:n.NotifyModel,h:U64)->Int{
+let dec=n.decode_handle(h)
+if dec.0==0 or dec.0>=n.MAX_HANDLES.to[U64]() or dec.1==0{
+return 0
+}
+let o=n.h_off(dec.0.to[Int]())
+if m.w[o+n.H_ACTIVE]==0 or m.w[o+n.H_GEN]!=dec.1 or m.w[o+n.H_KIND]!=n.HK_EP{
+return 0
+}
+m.w[o+n.H_OBJ_ID].to[Int]()
+}
+fn check_gone(m:n.NotifyModel,pid:U64){
+assert m.w[n.PROC_BNTF_BASE+pid.to[Int]()]==0
+var slot=1
+while slot<n.MAX_HANDLES{
+let o=n.h_off(slot)
+assert not(m.w[o+n.H_ACTIVE]!=0 and m.w[o+n.H_OWNER_PID]==pid)
+slot+=1
+}
+var id=1
+while id<n.MAX_NOTIF{
+let no=n.ntf_off(id)
+assert m.w[no+n.NTF_OWNER_PID]!=pid
+assert m.w[no+n.NTF_BOUND_PID]!=pid
+id+=1
+}
+id=1
+while id<n.MAX_EP{
+let eo=n.ep_off(id)
+assert m.w[eo+n.EP_OWNER_PID]!=pid
+if m.w[eo+n.EP_STATE]!=n.EP_FREE{
+assert m.w[eo+n.EP_SENDER_PID]!=pid
+assert m.w[eo+n.EP_SERVING_PID]!=pid
+assert not(m.w[eo+n.EP_HAS_REPLY]!=0 and m.w[eo+n.EP_REPLY_TO]==pid)
+}
+id+=1
+}
+}
+/// The independent shadow of the endpoint protocol, per endpoint slot: pid of the waiting request, of the request in service, and the pid the
+/// stored reply is for (0: none).
+struct Shadow{
+sender:List[U64]
+serving:List[U64]
+reply:List[U64]
+}
+fn new_shadow()->Shadow{
+var a:List[U64]=[]
+var b:List[U64]=[]
+var c:List[U64]=[]
+var i=0
+while i<16{
+a.push(0)
+b.push(0)
+c.push(0)
+i+=1
+}
+Shadow{sender:a,serving:b,reply:c}
+}
+fn step_send(mut m:n.NotifyModel,mut s:Shadow,who:U64,h:U64,tag:U64)->Int{
+let eid=ep_of(m,h)
+if n.ep_send(mut m,who,h,tag,0,0,0)==n.IPC2_OK{
+assert eid>0
+s.sender[eid]=who
+if s.reply[eid]==who{
+s.reply[eid]=0
+}
+return 1
+}
+0
+}
+fn step_serve(mut m:n.NotifyModel,mut s:Shadow,who:U64,h:U64,reply:Bool,tag:U64)->Int{
+let eid=ep_of(m,h)
+let res=n.ep_reply_recv(mut m,who,h,reply,0xA0+tag,1,2,3,0,0)
+// A valid call applies the reply first (to the client in service, if any), then receives
+if eid>0 and(res.status==n.WAKE_MSG or res.status==n.WAKE_NTF or res.status==n.IPC2_ERR_EAGAIN or res.status==n.IPC2_ERR_TIMEDOUT){
+if reply and s.serving[eid]!=0{
+s.reply[eid]=s.serving[eid]
+s.serving[eid]=0
+}
+if res.status==n.WAKE_MSG{
+s.serving[eid]=s.sender[eid]
+s.sender[eid]=0
+}
+}
+if res.status==n.WAKE_MSG or res.status==n.WAKE_NTF{
+return 1
+}
+0
+}
+/// A take succeeds exactly when the stored reply is for `who`, and then only once.
+fn step_take(mut m:n.NotifyModel,mut s:Shadow,who:U64,h:U64)->Int{
+let eid=ep_of(m,h)
+let res=n.ep_take_reply(mut m,who,h)
+if res.status==n.WAKE_REPLY{
+assert eid>0
+assert s.reply[eid]==who
+s.reply[eid]=0
+return 1
+}
+assert res.d0==0
+if eid>0 and res.status==n.IPC2_ERR_EAGAIN{
+assert s.reply[eid]!=who
+}
+0
+}
+/// A random index into `hs`, among the handles of `kind` that are still active when there are any (any kind when `kind` is `HK_NONE`).
+fn pick_handle(m:n.NotifyModel,hs:List[(U64,U64)],mut r:prng.Rng,kind:U64)->Int{
+if hs.is_empty(){
+return 0
+}
+if kind!=n.HK_NONE and prng.next_range(mut r,8)!=0{
+var idx:List[Int]=[]
+var k=0
+while k<hs.len(){
+let dec=n.decode_handle(hs[k].0)
+let o=n.h_off(dec.0.to[Int]())
+if m.w[o+n.H_ACTIVE]!=0 and m.w[o+n.H_GEN]==dec.1 and m.w[o+n.H_KIND]==kind{
+idx.push(k)
+}
+k+=1
+}
+if not idx.is_empty(){
+return idx[prng.next_int(mut r,idx.len())]
+}
+}
+prng.next_int(mut r,hs.len())
+}
+/// A directed round on one endpoint: the holders of its handles (clients with `R_SEND`, servers with `R_RECV`) take random turns of send, serve
+/// (with or without a reply) and take, so replies are stored while other clients hold send handles and try to take them.
+fn endpoint_round(mut m:n.NotifyModel,mut s:Shadow,hs:List[(U64,U64)],mut r:prng.Rng,tag:U64)->Int{
+if hs.is_empty(){
+return 0
+}
+let pick=pick_handle(m,hs,mut r,n.HK_EP)
+let d0=n.decode_handle(hs[pick].0)
+let o0=n.h_off(d0.0.to[Int]())
+if m.w[o0+n.H_ACTIVE]==0 or m.w[o0+n.H_KIND]!=n.HK_EP{
+return 0
+}
+let obj=m.w[o0+n.H_OBJ_ID]
+let epoch=m.w[o0+n.H_OBJ_EPOCH]
+var holders:List[(U64,U64,U64)]=[]
+var slot=1
+while slot<n.MAX_HANDLES{
+let o=n.h_off(slot)
+if m.w[o+n.H_ACTIVE]!=0 and m.w[o+n.H_KIND]==n.HK_EP and m.w[o+n.H_OBJ_ID]==obj and m.w[o+n.H_OBJ_EPOCH]==epoch{
+holders.push((m.w[o+n.H_OWNER_PID],n.encode_handle(slot.to[U64](),m.w[o+n.H_GEN]),m.w[o+n.H_RIGHTS]))
+}
+slot+=1
+}
+if holders.is_empty(){
+return 0
+}
+var ok=0
+var t=0
+while t<8{
+let hd=holders[prng.next_int(mut r,holders.len())]
+let what=prng.next_range(mut r,4)
+if what==0 and(hd.2&n.R_SEND)!=0{
+ok+=step_send(mut m,mut s,hd.0,hd.1,tag+t.to[U64]())
+}else if what==1 and(hd.2&n.R_RECV)!=0{
+ok+=step_serve(mut m,mut s,hd.0,hd.1,prng.next_range(mut r,3)!=0,tag+t.to[U64]())
+}else if(hd.2&n.R_SEND)!=0{
+ok+=step_take(mut m,mut s,hd.0,hd.1)
+}
+t+=1
+}
+ok
+}
+/// One seeded run of `iters` random operations; returns the number of operations that succeeded.
+pub fn run_notify_fuzz(seed:U64,iters:Int)->Int{
+var r=prng.new_rng(seed)
+var m=n.new_model()
+// Every handle ever returned, with the pid that should hold it (stale ones stay in the list: they must keep failing)
+var hs:List[(U64,U64)]=[]
+var s=new_shadow()
+var ok=0
+var step=0
+while step<iters{
+let pid=1+prng.next_range(mut r,NPID-1)
+let act=prng.next_range(mut r,16)
+// The operations on notifications and on endpoints mostly pick a handle of that kind (a random one would almost never reach a reply)
+let want:U64=if act>=3 and act<=5{n.HK_NOTIF}else if act>=6 and act<=9{n.HK_EP}else{n.HK_NONE}
+let pick=pick_handle(m,hs,mut r,want)
+var h:U64=0
+var hp:U64=pid
+if not hs.is_empty(){
+h=hs[pick].0
+hp=hs[pick].1
+}
+// Most calls use the pid that holds the handle, some use another (cross-process theft), some a forged handle
+let who=if prng.next_range(mut r,8)==0{pid}else{hp}
+if prng.next_range(mut r,16)==0{
+h=prng.gen_adv_handle(mut r)
+}
+if act==0{
+let c=n.ntf_create(mut m,pid)
+if not n.is_err(c){
+hs.push((c,pid))
+ok+=1
+}
+}else if act==1{
+let c=n.ep_create(mut m,pid)
+if not n.is_err(c){
+hs.push((c,pid))
+ok+=1
+}
+}else if act==2{
+let tgt=1+prng.next_range(mut r,NPID-1)
+let rights=1+prng.next_range(mut r,15)
+let badge=if prng.next_range(mut r,2)==0{0}else{1+prng.next_range(mut r,255)}
+let c=n.cap_derive(mut m,who,h,rights,badge,tgt)
+if not n.is_err(c){
+hs.push((c,tgt))
+ok+=1
+}
+}else if act==3{
+if n.ntf_signal(mut m,who,h,1+prng.next_range(mut r,255))==n.IPC2_OK{
+ok+=1
+}
+}else if act==4{
+let w=n.ntf_wait(mut m,who,h,0,1)
+if w.status==n.WAKE_NTF{
+ok+=1
+}
+}else if act==5{
+let bind_h=if prng.next_range(mut r,6)==0{0}else{h}
+if n.ntf_bind(mut m,who,bind_h)==n.IPC2_OK{
+ok+=1
+}
+}else if act==6{
+ok+=step_send(mut m,mut s,who,h,step.to[U64]())
+}else if act==7{
+ok+=step_serve(mut m,mut s,who,h,prng.next_range(mut r,2)==0,step.to[U64]())
+}else if act==8{
+ok+=step_take(mut m,mut s,who,h)
+}else if act==9 or act==13 or act==14 or act==15{
+ok+=endpoint_round(mut m,mut s,hs,mut r,step.to[U64]())
+}else if act==10{
+// A revoke is rarer than the rest
+if prng.next_range(mut r,4)==0 and n.cap_revoke(mut m,who,h)==n.IPC2_OK{
+ok+=1
+}
+}else{
+// 11 and 12: a process exits (so objects get freed under every state)
+n.cleanup_pid(mut m,pid)
+check_gone(m,pid)
+var e=0
+while e<16{
+if s.sender[e]==pid{
+s.sender[e]=0
+}
+if s.serving[e]==pid{
+s.serving[e]=0
+}
+if s.reply[e]==pid{
+s.reply[e]=0
+}
+e+=1
+}
+ok+=1
+}
+// An endpoint slot that is free holds no client; the others equal the shadow
+var e=1
+while e<n.MAX_EP{
+let eo=n.ep_off(e)
+if m.w[eo+n.EP_STATE]==n.EP_FREE{
+s.sender[e]=0
+s.serving[e]=0
+s.reply[e]=0
+}else{
+assert m.w[eo+n.EP_SERVING_PID]==s.serving[e]
+if m.w[eo+n.EP_HAS_REPLY]!=0{
+assert m.w[eo+n.EP_REPLY_TO]==s.reply[e]
+}else{
+assert s.reply[e]==0
+}
+if m.w[eo+n.EP_HAS_MSG]!=0{
+assert m.w[eo+n.EP_SENDER_PID]==s.sender[e]
+}
+}
+e+=1
+}
+check_invariants(m)
+step+=1
+}
+// Everything exits: both tables are empty, no handle is active
+var p:U64=1
+while p<NPID{
+n.cleanup_pid(mut m,p)
+p+=1
+}
+var id=1
+while id<n.MAX_NOTIF{
+assert m.w[n.ntf_off(id)+n.NTF_STATE]==n.NS_FREE
+id+=1
+}
+id=1
+while id<n.MAX_EP{
+assert m.w[n.ep_off(id)+n.EP_STATE]==n.EP_FREE
+id+=1
+}
+ok
+}
+test"fuzz: 3000 seeded notification and endpoint operations, exits and forged handles keep the lifecycle invariants (T10)"{
+assert run_notify_fuzz(0x7E57F00D2026,3000)>0
+assert run_notify_fuzz(0xC0FFEE0DDBA11,3000)>0
+}
