@@ -16,9 +16,11 @@ use console_shell.line_edit
 use pkg.elf_disk
 use pkg.net_live
 pub const IPC_ERR_ENOENT:U64=0xFFFFFFFFFFFFFFFE
+pub const IPC_ERR_ENOMEM:U64=0xFFFFFFFFFFFFFFF4
 pub const IPC_ERR_EAGAIN:U64=0xFFFFFFFFFFFFFFF5
 pub const IPC_ERR_EACCES:U64=0xFFFFFFFFFFFFFFF3
 pub const IPC_ERR_EINVAL:U64=0xFFFFFFFFFFFFFFEA
+pub const IPC_ERR_EFBIG:U64=0xFFFFFFFFFFFFFFE5
 pub const IPC_ERR_ENOSYS:U64=0xFFFFFFFFFFFFFFDA
 fn read_str_at(phys:U64,len:Int)->Str!unsafe{
 unsafe{
@@ -115,13 +117,10 @@ out
 /// raw SiqodOS image (program directory `SQDIR001` at sector 32; file system at 0..31) or the one dedicated CASFS GPT
 /// partition of a disk that carries nothing else but the ESP. No model string, no marker file, no guess: anything else is refused.
 pub fn virtio_fs_gate(bar0:U64,dma_pa:U64)->Res[partition_gate.PartitionGate,Str]!ring0!unsafe{
-let dir=bytes_to_u8_list(elf_disk.virtio_blk_sector_io(bar0,dma_pa,elf_disk.DIR_SECTOR,false,Bytes.of([]))?)
-match partition_gate.gate_raw_siqod_image(dir){
-ok(g)=>return ok(g)
-err(_)=>{}
-}
+// T8 #18: Check MBR/GPT FIRST. If the disk carries ANY MBR/GPT signature, it may ONLY be approved via the GPT path.
 let sec0=bytes_to_u8_list(elf_disk.virtio_blk_sector_io(bar0,dma_pa,0,false,Bytes.of([]))?)
 let lba1=bytes_to_u8_list(elf_disk.virtio_blk_sector_io(bar0,dma_pa,1,false,Bytes.of([]))?)
+if partition_gate.has_mbr_or_gpt_signature(sec0,lba1){
 let geo=partition_gate.gpt_entry_geometry(lba1)?
 var entries:List[U8]=[]
 var k=0
@@ -136,7 +135,11 @@ let g=partition_gate.gate_from_gpt(sec0,lba1,entries,geo.2)?
 if not partition_gate.gate_holds_fs(g,elf_disk.FS_SECTOR_COUNT.to[U64]()){
 return err("gate: CASFS partition smaller than the file system")
 }
-ok(g)
+return ok(g)
+}
+// Raw SiqodOS image shortcut (only when NO MBR/GPT metadata exists on sectors 0..1)
+let dir=bytes_to_u8_list(elf_disk.virtio_blk_sector_io(bar0,dma_pa,elf_disk.DIR_SECTOR,false,Bytes.of([]))?)
+partition_gate.gate_raw_siqod_image(dir)
 }
 const NO_DISK_WINDOW:U64=0xFFFFFFFFFFFFFFFF
 /// Mount `cas_fs` from the gated VirtIO-blk window (or a RAM-backed 16 KiB buffer when `bar0 == 0`: no disk, nothing to protect).
@@ -175,10 +178,21 @@ s+=1
 match cas_fs.mount(dev){
 ok(fs)=>ok((dev,fs,base))
 err(e)=>{
-// `bar0==0` is the RAM buffer (no disk): the gate is the window itself; with a disk the gate approved the window above
-if partition_gate.may_format(e,true){
+// T8 #19 & #20: format ONLY when mount reports `nofs:` (never `corrupt:`/`io:`/`dead:`) AND all 32 sectors are completely zero
+var all_blank=true
+var bi=0
+while bi<elf_disk.FS_SECTOR_COUNT{
+if not partition_gate.bytes_all_zero(bytes_to_u8_list(dev.blocks[bi])){
+all_blank=false
+break
+}
+bi+=1
+}
+if partition_gate.may_format(e,true)and all_blank{
 let fs=cas_fs.format(mut dev)?
 ok((dev,fs,base))
+}else if bar0!=0 and not all_blank and partition_gate.may_format(e,true){
+err("nonblank: refusing to format non-zero non-cas_fs partition")
 }else{
 err(e)
 }

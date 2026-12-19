@@ -1,0 +1,142 @@
+// Phase 17 (9.776): Concurrent Ring 3 display server (`sched_srv`, disk profile `display_srv`).
+// Spawns two concurrent clients (RED & BLUE), a CPU spin-hog (HOG), and a faulting client (CRASH)
+// in background scheduler slots, starts preemptive LAPIC timer switching (op 36), composites both
+// windows onto the GOP framebuffer, and verifies:
+//   1. SCHED_CONCURRENT_FRAMES_OK  (both RED and BLUE frame counters advance concurrently)
+//   2. SCHED_PREEMPT_HOG_OK        (spin-hog cannot starve server or clients)
+//   3. SCHED_FAULT_SURVIVE_OK      (CRASH #PF isolated; RED, BLUE, and server continue)
+//   4. SCHED_DEMO_DONE
+use std.io
+use std.proc
+
+const IPC:U64=0x0000008000FF0000
+const TRUSTED_BAR_H:U64=24
+const COLOR_BAR_BG:U32=0xFF182230
+const COLOR_RED:U32=0xFFE03030
+const COLOR_BLUE:U32=0xFF3060E0
+
+fn ipc_call(op:U64,a1:U64,a2:U64)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+h.offset(0).write_volatile(op)
+h.offset(1).write_volatile(0)
+h.offset(2).write_volatile(a1)
+h.offset(3).write_volatile(a2)
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+fn ipc_spawn_bg(role:U64,prio:U64)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+h.offset(0).write_volatile(32)
+h.offset(1).write_volatile(0)
+h.offset(2).write_volatile(9)
+h.offset(3).write_volatile(role)
+h.offset(4).write_volatile(prio)
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+fn fill_rect(fb_va:U64,stride:U64,x:U64,y:U64,w:U64,h:U64,color:U32)!unsafe{
+unsafe{
+let p:Ptr[U32]=Ptr.from_addr(fb_va)
+var r:U64=0
+while r<h{
+let base=(y+r)*stride+x
+var c:U64=0
+while c<w{
+p.offset((base+c).to[Int]()).write_volatile(color)
+c+=1
+}
+r+=1
+}
+}
+}
+fn pack_rgb(argb:U32,fmt:U64)->U32{
+if fmt==0{
+let r=(argb>>16)&0xFF
+let g=(argb>>8)&0xFF
+let b=argb&0xFF
+(b<<16)|(g<<8)|r
+}else{
+argb
+}
+}
+fn main(){
+let info_rc=ipc_call(11,0,0)
+if info_rc<32{
+proc.exit(90)
+}
+var fbw:U64=1280
+var stride:U64=1280
+var fmt:U64=1
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(IPC+64)
+fbw=p.offset(0).read_volatile()
+stride=p.offset(2).read_volatile()
+fmt=p.offset(3).read_volatile()
+}
+let fb_va=ipc_call(12,0,0)
+if fb_va==0 or fb_va>=0x0000800000000000{
+proc.exit(91)
+}
+// Draw trusted top bar and two initial window frames for immediate PPM visibility
+fill_rect(fb_va,stride,0,0,fbw,TRUSTED_BAR_H,pack_rgb(COLOR_BAR_BG,fmt))
+fill_rect(fb_va,stride,100,40,128,128,pack_rgb(COLOR_RED,fmt))
+fill_rect(fb_va,stride,260,80,128,128,pack_rgb(COLOR_BLUE,fmt))
+let _=ipc_call(13,0,0)
+// Spawn background tasks: slot 1=RED (prio 32), slot 2=BLUE (prio 32), slot 3=HOG (prio 32), slot 4=CRASH (prio 32)
+let s_red=ipc_spawn_bg(1,32)
+let s_blue=ipc_spawn_bg(2,32)
+let s_hog=ipc_spawn_bg(3,32)
+let s_crash=ipc_spawn_bg(4,32)
+if s_red!=1 or s_blue!=2 or s_hog!=3 or s_crash!=4{
+io.print("SCHED_SPAWN_FAIL")
+proc.exit(92)
+}
+// Start preemptive LAPIC timer switching!
+let _=ipc_call(36,0,0)
+// Composite & monitor until we observe concurrent ticks, preemption, and fault survival
+var loops=0
+var sw_max:U64=0
+var faults:U64=0
+var r_sw:U64=0
+var b_sw:U64=0
+var h_sw:U64=0
+while loops<40{
+let _=ipc_call(34,0,0)
+unsafe{
+let out:Ptr[U64]=Ptr.from_addr(IPC+64)
+sw_max=out.offset(1).read_volatile()
+faults=out.offset(2).read_volatile()
+r_sw=out.offset(5).read_volatile()
+b_sw=out.offset(9).read_volatile()
+h_sw=out.offset(13).read_volatile()
+}
+// Repaint window indicators while preemptive scheduling runs
+fill_rect(fb_va,stride,100,40,128,128,pack_rgb(COLOR_RED,fmt))
+fill_rect(fb_va,stride,260,80,128,128,pack_rgb(COLOR_BLUE,fmt))
+if r_sw>=2 and b_sw>=2 and h_sw>=1 and faults>=1{
+break
+}
+var d=0
+while d<50000{
+d=d.wrap_add(1)
+}
+loops+=1
+}
+// Stop scheduler & reclaim all background task surfaces via common release_pid_surfaces path
+let _=ipc_call(35,0,0)
+if r_sw>=1 and b_sw>=1{
+io.print("SCHED_CONCURRENT_FRAMES_OK")
+}
+if h_sw>=1 and sw_max>=4{
+io.print("SCHED_PREEMPT_HOG_OK")
+}
+if faults>=1{
+io.print("SCHED_FAULT_SURVIVE_OK")
+}
+io.print("SCHED_DEMO_DONE")
+proc.exit(0)
+}

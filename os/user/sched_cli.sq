@@ -1,0 +1,95 @@
+// Phase 17 (9.776): Concurrent Ring 3 surface client (`sched_cli`).
+// Roles passed in IPC+256 byte 0:
+//   'r' (114): animated RED window (draws & increments kernel frame counter via op 37)
+//   'b' (98) : animated BLUE window (draws & increments kernel frame counter via op 37)
+//   'h' (104): CPU spin-hog (infinite loop with NO yield/syscall — MUST be preempted by LAPIC timer!)
+//   'c' (99) : fault client (creates surface, draws briefly, then triggers #PF — MUST be isolated & cleaned up!)
+use std.io
+use std.proc
+
+const IPC:U64=0x0000008000FF0000
+const SURF_W:U64=128
+const SURF_H:U64=128
+
+fn ipc_call(op:U64,a1:U64,a2:U64)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+h.offset(0).write_volatile(op)
+h.offset(1).write_volatile(0)
+h.offset(2).write_volatile(a1)
+h.offset(3).write_volatile(a2)
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+fn fill_surf(va:U64,color:U32)!unsafe{
+unsafe{
+let p:Ptr[U32]=Ptr.from_addr(va)
+var i=0
+while i<(SURF_W*SURF_H).to[Int](){
+p.offset(i).write_volatile(color)
+i+=1
+}
+}
+}
+fn main(){
+var role:U8=114
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+if h.offset(3).read_volatile()>0{
+role=Ptr.from_addr(IPC+256).read_volatile()
+}
+}
+// Negative test 1: infinite spin loop (NO yield, NO syscall — only LAPIC timer IRQ preempts it!)
+if role==104{
+var spin:U64=0
+while true{
+spin=spin.wrap_add(1)
+}
+}
+// Create 128x128 surface and grant RO to display server
+unsafe{
+let out:Ptr[U64]=Ptr.from_addr(IPC+64)
+out.offset(0).write_volatile(SURF_W)
+out.offset(1).write_volatile(SURF_H)
+out.offset(2).write_volatile(SURF_W)
+out.offset(3).write_volatile(1)
+}
+let sid=ipc_call(17,0,0)
+if sid>=32{
+proc.exit(80)
+}
+let _=ipc_call(19,sid,0)
+let va=ipc_call(18,sid,1)
+if va==0 or va>=0x0000800000000000{
+proc.exit(81)
+}
+// Negative test 2: #PF crash client (draws once then dereferences invalid address)
+if role==99{
+fill_surf(va,0xFFAA00AA)
+let _=ipc_call(37,sid,0)
+unsafe{
+let bad:Ptr[U64]=Ptr.from_addr(0xDEADBEE0)
+bad.write_volatile(0x42)
+}
+proc.exit(99)
+}
+// Concurrent RED / BLUE animator clients
+var frame:U64=0
+while true{
+let c:U32=if role==114{
+if(frame&1)==0{0xFFE03030}else{0xFFC02020}
+}else{
+if(frame&1)==0{0xFF3060E0}else{0xFF2050C0}
+}
+fill_surf(va,c)
+let _=ipc_call(37,sid,0)
+frame=frame.wrap_add(1)
+// Short CPU burn between frames so both tasks get interleaved by LAPIC timer
+var k=0
+while k<2000{
+k=k.wrap_add(1)
+}
+let _=ipc_call(33,0,0)
+}
+}

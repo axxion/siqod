@@ -5,13 +5,13 @@
 //   3. gives the focus to the next surface (sid 1) and spawns the notepad for real: it runs until its user closes it with Escape (the kernel runs a spawned program to its end),
 //   4. maps both surfaces read-only (a write mapping must be refused), checks that the inert band of the notepad's surface is untouched,
 //   5. composites: the trusted bar (top 24 rows, drawn here and never by a client), RED at (360, 60), the notepad at (24, 40), and commits the damage.
-const IPC:U64=0x00000080005F0000
+const IPC:U64=0x0000008000FF0000
 const EACCES:U64=0xFFFFFFFFFFFFFFF3
 const TRUSTED_BAR_H:U64=24
 const BAND_H:U64=24
 const BAND_RGB:U32=0x00203040
-const NOTE_W:U64=256
-const NOTE_H:U64=200
+const MAX_SURF_BYTES:U64=8294400
+const OP_SURF_INFO:U64=38
 const COLOR_BAR_BG:U32=0x00102040
 const COLOR_BAR_FOCUS:U32=0x0038D96C
 const COLOR_BAR_OPEN:U32=0x007CC4FF
@@ -64,7 +64,43 @@ y+=1
 }
 }
 }
-fn blit_surface_clipped(fb_va:U64,fb_stride:U64,surf_va:U64,surf_w:U64,surf_h:U64,dst_x:U64,dst_y:U64)!unsafe{
+fn spawn_checked(name:Str,arg:Str)->U64!unsafe!io{
+let rc=spawn(name,arg)
+if rc!=0{
+io.print("UI_DESK_SPAWN_ERR name={name} rc={rc}")
+}
+rc
+}
+fn query_surf_size(sid:U64,max_w:U64,max_h:U64)->(U64,U64,U64)!unsafe!io{
+let rc=ipc_call(OP_SURF_INFO,sid,0)
+if rc!=32{
+io.print("UI_DESK_SURF_INFO_ERR sid={sid} rc={rc}")
+return(0,0,0)
+}
+var sw:U64=0
+var sh:U64=0
+var sstr:U64=0
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(IPC+64)
+sw=p.offset(0).read_volatile()
+sh=p.offset(1).read_volatile()
+sstr=p.offset(2).read_volatile()
+}
+// Clamp to screen bounds and surface memory budget
+var cw=if sw>max_w{max_w}else{sw}
+var ch=if sh>max_h{max_h}else{sh}
+if cw>0 and ch>0 and sstr>0{
+let max_rows=MAX_SURF_BYTES/(sstr*4)
+if ch>max_rows{
+ch=max_rows
+}
+}
+if sstr<cw{
+cw=sstr
+}
+(cw,ch,sstr)
+}
+fn blit_surface_clipped(fb_va:U64,fb_stride:U64,surf_va:U64,surf_stride:U64,surf_w:U64,surf_h:U64,dst_x:U64,dst_y:U64)!unsafe{
 var src_y0:U64=0
 var out_y0:U64=dst_y
 if out_y0<TRUSTED_BAR_H{
@@ -80,7 +116,7 @@ let src:Ptr[U32]=Ptr.from_addr(surf_va)
 let dst:Ptr[U32]=Ptr.from_addr(fb_va)
 var row:U64=0
 while row<draw_h{
-let sbase=(src_y0+row)*surf_w
+let sbase=(src_y0+row)*surf_stride
 let dbase=(out_y0+row)*fb_stride+dst_x
 var col:U64=0
 while col<surf_w{
@@ -111,11 +147,13 @@ if ipc_call(11,0,0)!=40{
 proc.exit(81)
 }
 var fbw:U64=0
+var fbh:U64=0
 var stride:U64=0
 var fmt:U64=1
 unsafe{
 let p:Ptr[U64]=Ptr.from_addr(IPC+64)
 fbw=p.offset(0).read_volatile()
+fbh=p.offset(1).read_volatile()
 stride=p.offset(2).read_volatile()
 fmt=p.offset(3).read_volatile()
 }
@@ -123,20 +161,30 @@ let fb_va=ipc_call(12,0,0)
 if fb_va==0 or fb_va>=0x0000800000000000{
 proc.exit(82)
 }
+let max_client_h=if fbh>TRUSTED_BAR_H{fbh-TRUSTED_BAR_H}else{0}
 // 1. a plain window beside the toolkit's
-let _=spawn("win_client","red")
+let rc_red=spawn_checked("win_client","red")
+if rc_red!=0{
+proc.exit(88)
+}
 // 2. the toolkit client without the focus (the focus is RED, sid 0): its input call is refused; its surface (sid 1) is then closed
 if ipc_call(22,0,0)!=0{
 proc.exit(84)
 }
-let _=spawn("desktop_cli","b")
+let rc_bg=spawn_checked("desktop_cli","b")
+if rc_bg!=0{
+proc.exit(89)
+}
 let _=ipc_call(21,1,0)
 // 3. the focus to the next surface and the notepad itself; the call returns when its user closes it
 if ipc_call(22,1,0)!=1{
 proc.exit(85)
 }
 io.print("UI_DESK_FOCUS_NOTEPAD")
-let _=spawn("desktop_cli","")
+let rc_fg=spawn_checked("desktop_cli","")
+if rc_fg!=0{
+proc.exit(90)
+}
 // 4. both surfaces read-only (a write mapping is refused: the server never draws into a client)
 let va_red=ipc_call(18,0,0)
 let va_note=ipc_call(18,1,0)
@@ -148,7 +196,12 @@ io.print("UI_DESK_RO_ENFORCED_OK")
 }else{
 proc.exit(86)
 }
-if band_inert(va_note,NOTE_W){
+let red_sz=query_surf_size(0,fbw,max_client_h)
+let note_sz=query_surf_size(1,fbw,max_client_h)
+if red_sz.0==0 or red_sz.1==0 or note_sz.0==0 or note_sz.1==0{
+proc.exit(91)
+}
+if band_inert(va_note,note_sz.0){
 io.print("UI_BAND_INERT_OK")
 }else{
 proc.exit(87)
@@ -157,8 +210,8 @@ proc.exit(87)
 fill_rect(fb_va,stride,0,0,fbw,TRUSTED_BAR_H,pack_rgb(COLOR_BAR_BG,fmt))
 fill_rect(fb_va,stride,16,4,24,16,pack_rgb(COLOR_BAR_OPEN,fmt))
 fill_rect(fb_va,stride,48,4,24,16,pack_rgb(COLOR_BAR_FOCUS,fmt))
-blit_surface_clipped(fb_va,stride,va_red,128,128,360,60)
-blit_surface_clipped(fb_va,stride,va_note,NOTE_W,NOTE_H,24,40)
+blit_surface_clipped(fb_va,stride,va_red,red_sz.2,red_sz.0,red_sz.1,360,60)
+blit_surface_clipped(fb_va,stride,va_note,note_sz.2,note_sz.0,note_sz.1,24,40)
 unsafe{
 let dp:Ptr[U64]=Ptr.from_addr(IPC+64)
 dp.offset(0).write_volatile(0)
@@ -167,6 +220,6 @@ dp.offset(2).write_volatile(fbw)
 dp.offset(3).write_volatile(300)
 }
 let _=ipc_call(13,0,0)
-io.print("UI_DESK_OK windows=2")
+io.print("UI_DESK_OK windows=2 spawn={rc_red},{rc_bg},{rc_fg} note={note_sz.0}x{note_sz.1}")
 proc.exit(0)
 }
