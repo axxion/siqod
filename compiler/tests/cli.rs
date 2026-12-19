@@ -1979,6 +1979,56 @@ fn build_refuses_windows_names_that_name_another_file_and_touches_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// T10-15: `-o` names the file the executable is written to, by a rename over it. The input file, and any `.sq` file, `siq.toml` or `siq.lock` of the package, is never that file, however the path is spelled (`..`, a
+/// link, a hard link, another case on Windows): the build is refused before it compiles and the file is as it was.
+#[test]
+fn build_refuses_an_output_that_is_a_source_file() {
+    let dir = scratch("out-source");
+    let src = "fn main() {\n    print(\"hi\")\n}\n";
+    write(&dir, "main.sq", src);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::hard_link(dir.join("main.sq"), dir.join("hard.sq")).unwrap();
+    let mut spellings: Vec<String> = vec!["main.sq".into(), "./main.sq".into(), "sub/../main.sq".into(), "hard.sq".into()];
+    if cfg!(windows) {
+        spellings.push("MAIN.SQ".into());
+        spellings.push("Main.Sq".into());
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("main.sq", dir.join("link.sq")).unwrap();
+        spellings.push("link.sq".into());
+    }
+    for out in &spellings {
+        let o = siq(&dir, &["build", "main.sq", "-o", out]);
+        assert_eq!(o.status, 1, "{out}: {}", o.stderr);
+        assert!(o.stderr.contains("it is the source file") && !o.stderr.contains("wrote"), "{out}: {}", o.stderr);
+        assert_eq!(std::fs::read_to_string(dir.join("main.sq")).unwrap(), src, "{out} changed the source");
+    }
+    // a package: any source of it, found by its content on the disk
+    let pkg = scratch("out-source-pkg");
+    write(&pkg, "siq.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+    std::fs::create_dir_all(pkg.join("src")).unwrap();
+    write(&pkg, "src/main.sq", "use pkg.util\nfn main() {\n    print(\"{util.n()}\")\n}\n");
+    write(&pkg, "src/util.sq", "pub fn n() -> Int {\n    4\n}\n");
+    let util = std::fs::read_to_string(pkg.join("src/util.sq")).unwrap();
+    for out in ["src/util.sq", "src/main.sq", "siq.toml", "src/../src/util.sq"] {
+        let o = siq(&pkg, &["build", "-o", out]);
+        assert_eq!(o.status, 1, "{out}: {}", o.stderr);
+        assert!(o.stderr.contains("it is the source file"), "{out}: {}", o.stderr);
+    }
+    assert_eq!(std::fs::read_to_string(pkg.join("src/util.sq")).unwrap(), util);
+    assert!(std::fs::read_to_string(pkg.join("siq.toml")).unwrap().starts_with("[package]"));
+    // other outputs, an existing executable included, are written as before
+    let o = siq(&pkg, &["build", "-o", "out.bin"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let o = siq(&pkg, &["build", "-o", "out.bin"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let o = siq(&dir, &["build", "main.sq", "-o", "main.bin"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
 /// Elsewhere a trailing dot is a name like any other, and a path past the limit of the system is refused before a directory is made.
 #[cfg(unix)]
 #[test]
