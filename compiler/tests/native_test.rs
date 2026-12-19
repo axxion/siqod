@@ -255,7 +255,8 @@ fn a_changed_library_prelude_or_compiler_builds_the_program_again() {
         assert!(o.stdout.contains(&format!("FAIL  src/main.sq \"{failing}\"")), "{file}: {}", o.stdout);
         std::fs::write(&path, before).unwrap();
         let back = go(&dir);
-        assert!(back.stderr.contains("program built in") && back.status == 0, "{file}: the library as it was is built again and passes: {}{}", back.stdout, back.stderr);
+        // The kept programs are named by their key: the library as it was has its first program again (from the cache), never the changed one.
+        assert!((back.stderr.contains("program built in") || back.stderr.contains("program from the cache")) && back.status == 0, "{file}: the library as it was passes: {}{}", back.stdout, back.stderr);
     }
     // The same library and package under another compiler (a copy of the file: another identity) is built again; under the same one it is not.
     let exe = common::siq();
