@@ -355,9 +355,10 @@ cat "$TMP/p4.log"
 check_line "$TMP/p4.log" "NVME_CASFS_OK" 26
 check_line "$TMP/p4.log" "AHCI_CASFS_OK" 26
 check_line "$TMP/p4.log" "XHCI_READY_OK" 26
-# every probe puts the PCI command register (bus mastering) back: the marker says it read the register again and it matched
+# every probe puts the PCI command register (bus mastering) back: the marker says it read the register again and it matched.
+# The one exception is an xHCI controller with a live USB keyboard (`bm=live_kbd`): it needs bus mastering until power-off or reboot, where it is halted and switched off
 check_line "$TMP/p4.log" "NVME_CASFS_OK" 26
-if ! grep -F "NVME_CASFS_OK" "$TMP/p4.log" | grep -Fq "bm=restored" || ! grep -F "AHCI_CASFS_OK" "$TMP/p4.log" | grep -Fq "bm=restored" || ! grep -F "XHCI_READY_OK" "$TMP/p4.log" | grep -Fq "bm=restored"; then
+if ! grep -F "NVME_CASFS_OK" "$TMP/p4.log" | grep -Fq "bm=restored" || ! grep -F "AHCI_CASFS_OK" "$TMP/p4.log" | grep -Fq "bm=restored" || ! grep -F "XHCI_READY_OK" "$TMP/p4.log" | grep -Eq "bm=(restored|live_kbd)"; then
   echo "FAIL (exit 26): a probe left bus mastering switched on (no bm=restored)" >&2
   exit 26
 fi
