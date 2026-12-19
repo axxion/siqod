@@ -9,6 +9,10 @@ bash os/tools/phase17_host_model_test.sh
 ```
 SiqodOS has no preemptive kernel scheduler or context switch yet (item 9.776 is open); a pass of this script says nothing about kernel scheduling.
 
+## `repro_image_test.sh`, `pe_check.sq`, `pe_check_test.sh` (reproducible images, PE compliance)
+`bash os/tools/repro_image_test.sh` builds the ESP image, the GPT disk image and the GPT test disks twice from two copies of `os/` under different directory names, working directories, TMPDIR, TZ, locale, user, umask, `SOURCE_DATE_EPOCH` and wall clock, and requires equal SHA-256 for the kernel image, every ELF, the FAT32 ESP partition and the disk images (`OS_IMAGE_REPRODUCIBLE_OK`; slow, about 5 minutes). With a Windows compiler the copies go to the Windows temp directory (`SIQ_REPRO_TMP` names another one).
+`siq run os/tools/pe_check.sq -- [--signed] IMAGE.EFI ...` checks a UEFI PE32+ image (headers, subsystem 10, alignment, W^X, NX_COMPAT, no section at RVA 0, section overlap, SizeOfImage/SizeOfHeaders, entry point, base relocations, empty certificate table) and exits 1 on a violation; the report is stable. `bash os/tools/pe_check_test.sh` runs its unit tests, the checker on the real kernel image and six mutants of it (`PE_CHECK_OK`). `make_esp_image.sh` runs the checker on `BOOTX64.EFI` (`SIQ_SKIP_PE_CHECK=1` skips it).
+
 ## `make_esp_image.sh`, `verify_esp_image.sh`, `matrix_test.sh` (ESP-only boot gate)
 The phase harnesses boot with a VirtIO data disk, which hides a fault of the path that real hardware takes: the programs live only on the ESP (`\SQDIR001\*.elf`, read before ExitBootServices, no `virtio_fs_gate`). That path has its own size limit (`BIG_ELF_MAX` in `elf_disk.sq`, shared with the loader), and a program above it is skipped silently (`ELF_LOAD_ERR ... ESP_MISSING_ELF` at the first `run`). These three scripts cover it:
 ```sh

@@ -72,7 +72,7 @@ fn the_image_is_a_uefi_application() {
     assert_eq!(pe.characteristics & 1, 0);
     assert_eq!(pe.characteristics & 2, 2);
     assert_eq!(pe.subsystem, 10, "IMAGE_SUBSYSTEM_EFI_APPLICATION");
-    assert_eq!(pe.dll_characteristics, 0);
+    assert_eq!(pe.dll_characteristics, 0x100, "NX_COMPAT and nothing else: no execute of data");
     assert_eq!(pe.section_align, 4096);
     assert_eq!(pe.file_align, 512);
     assert_eq!(pe.dirs.len(), 16);

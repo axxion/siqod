@@ -1,0 +1,705 @@
+// PE compliance checker for UEFI images (host tool).
+//
+//   siq run os/tools/pe_check.sq -- [--signed] IMAGE.EFI [IMAGE.EFI ...]
+//
+// Checks the properties firmware loaders and Secure Boot tooling depend on and prints one stable
+// report per image (no timestamps, no absolute paths beyond the name given on the command line).
+// Exit status: 0 all images pass, 1 at least one violation (or an unreadable file), 2 usage.
+//
+// Rules (the id in a FAIL line is stable and is what the tests match on):
+//   dos-magic, pe-signature, machine, coff-flags, opt-magic, opt-size, dir-count, subsystem,
+//   section-align, file-align, section-count, section-table, size-of-headers, nx-compat,
+//   sec-rva-zero, sec-align, sec-in-headers, sec-order, sec-overlap, sec-raw-align, sec-raw-range,
+//   sec-raw-in-headers, sec-raw-overlap, sec-wx, size-of-image, entry-point, reloc-missing,
+//   reloc-dir-section, reloc-block, reloc-type, reloc-target, security-dir, dir-forbidden.
+// Information only (never a violation): checksum, dynamic-base, trailing-data.
+use std.fs
+use std.env
+
+struct Rep{
+lines:List[Str]
+fails:List[Str]
+}
+struct Sec{
+name:Str
+vsize:Int
+va:Int
+rawsize:Int
+rawptr:Int
+flags:Int
+}
+const FLAG_EXEC=536870912
+const FLAG_WRITE=2147483648
+fn pass(mut r:Rep,id:Str,msg:Str){
+r.lines.push("  ok    {id}: {msg}")
+}
+fn bad(mut r:Rep,id:Str,msg:Str){
+r.lines.push("  FAIL  {id}: {msg}")
+r.fails.push(id)
+}
+fn note(mut r:Rep,id:Str,msg:Str){
+r.lines.push("  info  {id}: {msg}")
+}
+fn expect(mut r:Rep,cond:Bool,id:Str,good:Str,wrong:Str){
+if cond{
+pass(mut r,id,good)
+}else{
+bad(mut r,id,wrong)
+}
+}
+fn u8(b:Bytes,o:Int)->Int{
+if o<0 or o>=b.len(){
+0
+}else{
+b[o]
+}
+}
+fn u16(b:Bytes,o:Int)->Int{
+u8(b,o)+256*u8(b,o+1)
+}
+fn u32(b:Bytes,o:Int)->Int{
+u16(b,o)+65536*u16(b,o+2)
+}
+fn align_up(v:Int,a:Int)->Int{
+(v+a-1)/a*a
+}
+fn pow2(v:Int)->Bool{
+v>0 and (v&(v-1))==0
+}
+fn hex(v:Int)->Str{
+"0x{v.hex()}"
+}
+fn name_at(b:Bytes,o:Int)->Str{
+var s=""
+for i in 0..8{
+let c=u8(b,o+i)
+if c==0{
+break
+}
+s=s+"{Char.from_code(c)}"
+}
+s
+}
+// Bytes a section really maps: the virtual size, or the raw size when the virtual size is zero.
+fn veff(s:Sec)->Int{
+if s.vsize>0{
+s.vsize
+}else{
+s.rawsize
+}
+}
+fn find_sec(secs:List[Sec],rva:Int)->Opt[Sec]{
+for s in secs{
+if rva>=s.va and rva<s.va+veff(s){
+return some(s)
+}
+}
+none
+}
+// File-backed bytes of `s` from `rva` on: how far a read at `rva` stays inside the raw data.
+fn backed(s:Sec,rva:Int)->Int{
+let lim=if s.rawsize<veff(s){s.rawsize}else{veff(s)}
+s.va+lim-rva
+}
+
+/// Checks one image; returns the report lines and the ids of the violations.
+pub fn check(b:Bytes,signed:Bool)->(List[Str],List[Str]){
+var r=Rep{lines:[],fails:[]}
+run_checks(mut r,b,signed)
+(r.lines,r.fails)
+}
+fn run_checks(mut r:Rep,b:Bytes,signed:Bool){
+let len=b.len()
+if len<64 or u8(b,0)!=77 or u8(b,1)!=90{
+bad(mut r,"dos-magic","no MZ header in {len} bytes")
+return
+}
+pass(mut r,"dos-magic","MZ")
+let pe=u32(b,60)
+if pe<64 or pe%4!=0 or pe+24>len or u32(b,pe)!=17744{
+bad(mut r,"pe-signature","e_lfanew {hex(pe)} does not lead to a PE signature")
+return
+}
+pass(mut r,"pe-signature","PE00 at {hex(pe)}")
+let coff=pe+4
+let machine=u16(b,coff)
+let nsec=u16(b,coff+2)
+let optsize=u16(b,coff+16)
+let cflags=u16(b,coff+18)
+expect(mut r,machine==34404,"machine","x86-64 ({hex(machine)})","machine {hex(machine)}, want 0x8664 (x86-64)")
+expect(mut r,(cflags&2)!=0 and (cflags&1)==0,"coff-flags","executable image, relocations kept ({hex(cflags)})","characteristics {hex(cflags)}: need EXECUTABLE_IMAGE (0x2) and not RELOCS_STRIPPED (0x1)")
+let opt=coff+20
+if opt+optsize>len or optsize<112{
+bad(mut r,"opt-size","optional header of {optsize} bytes does not fit")
+return
+}
+let magic=u16(b,opt)
+if magic!=523{
+bad(mut r,"opt-magic","magic {hex(magic)}, want 0x20b (PE32+)")
+return
+}
+pass(mut r,"opt-magic","PE32+")
+let nrva=u32(b,opt+108)
+expect(mut r,nrva<=16,"dir-count","{nrva} data directories","{nrva} data directories (more than 16)")
+expect(mut r,optsize==112+8*nrva,"opt-size","{optsize} bytes","optional header is {optsize} bytes, {nrva} directories need {112+8*nrva}")
+let sa=u32(b,opt+32)
+let fa=u32(b,opt+36)
+let subsystem=u16(b,opt+68)
+let dllc=u16(b,opt+70)
+let soh=u32(b,opt+60)
+let soi=u32(b,opt+56)
+expect(mut r,subsystem==10,"subsystem","EFI application (10)","subsystem {subsystem}, want 10 (EFI application)")
+expect(mut r,pow2(sa) and sa>=4096,"section-align","{sa}","SectionAlignment {sa}: must be a power of two and at least 4096")
+expect(mut r,pow2(fa) and fa>=512 and fa<=65536,"file-align","{fa}","FileAlignment {fa}: must be a power of two between 512 and 65536")
+expect(mut r,(dllc&256)!=0,"nx-compat","DllCharacteristics {hex(dllc)}","NX_COMPAT (0x100) not set in DllCharacteristics {hex(dllc)}")
+if (dllc&64)!=0{
+note(mut r,"dynamic-base","DYNAMIC_BASE set (firmware relocates through .reloc regardless)")
+}
+if nsec<1 or nsec>96{
+bad(mut r,"section-count","{nsec} sections")
+return
+}
+pass(mut r,"section-count","{nsec}")
+let st=opt+optsize
+let st_end=st+40*nsec
+if st_end>len{
+bad(mut r,"section-table","section table ends at {st_end}, file is {len} bytes")
+return
+}
+pass(mut r,"section-table","{nsec} headers at {hex(st)}")
+if sa==0 or fa==0{
+return
+}
+expect(mut r,soh%fa==0 and soh>=st_end and soh<=len,"size-of-headers","{soh}","SizeOfHeaders {soh}: must be a multiple of {fa}, at least {st_end} and inside the file")
+var secs:List[Sec]=[]
+for i in 0..nsec{
+let o=st+40*i
+secs.push(Sec{name:name_at(b,o),vsize:u32(b,o+8),va:u32(b,o+12),rawsize:u32(b,o+16),rawptr:u32(b,o+20),flags:u32(b,o+36)})
+}
+var last_end=0
+var prev_end=0
+var prev_va=-1
+var zero=false
+var misal=false
+var inhdr=false
+var order=false
+var overlap=false
+var rawal=false
+var rawrange=false
+var rawhdr=false
+var rawover=false
+var wx=false
+var raws:List[(Int,Int,Str)]=[]
+for s in secs{
+let e=s.va+align_up(veff(s),sa)
+if s.va==0{
+zero=true
+bad(mut r,"sec-rva-zero","section {s.name} is mapped at RVA 0")
+}
+if s.va%sa!=0{
+misal=true
+bad(mut r,"sec-align","section {s.name} at {hex(s.va)} is not a multiple of {sa}")
+}
+if s.va<soh{
+inhdr=true
+bad(mut r,"sec-in-headers","section {s.name} at {hex(s.va)} starts inside the headers ({soh})")
+}
+if s.va<prev_va{
+order=true
+bad(mut r,"sec-order","section {s.name} at {hex(s.va)} is not in ascending order")
+}else if s.va<prev_end{
+overlap=true
+bad(mut r,"sec-overlap","section {s.name} at {hex(s.va)} overlaps the one before (ends {hex(prev_end)})")
+}
+if s.rawsize>0{
+if s.rawptr%fa!=0 or s.rawsize%fa!=0{
+rawal=true
+bad(mut r,"sec-raw-align","section {s.name} raw data {s.rawptr}+{s.rawsize} is not {fa}-aligned")
+}
+if s.rawptr+s.rawsize>len{
+rawrange=true
+bad(mut r,"sec-raw-range","section {s.name} raw data {s.rawptr}+{s.rawsize} is past the end of the {len}-byte file")
+}
+if s.rawptr<soh{
+rawhdr=true
+bad(mut r,"sec-raw-in-headers","section {s.name} raw data at {s.rawptr} is inside the headers ({soh})")
+}
+for (p,q,n) in raws{
+if s.rawptr<p+q and p<s.rawptr+s.rawsize{
+rawover=true
+bad(mut r,"sec-raw-overlap","section {s.name} raw data overlaps section {n}")
+}
+}
+raws.push((s.rawptr,s.rawsize,s.name))
+}
+if (s.flags&FLAG_WRITE)!=0 and (s.flags&FLAG_EXEC)!=0{
+wx=true
+bad(mut r,"sec-wx","section {s.name} is both writable and executable ({hex(s.flags)})")
+}
+if e>last_end{
+last_end=e
+}
+prev_end=e
+prev_va=s.va
+}
+if not zero{
+pass(mut r,"sec-rva-zero","no section at RVA 0")
+}
+if not misal{
+pass(mut r,"sec-align","every section starts on a {sa} boundary")
+}
+if not inhdr{
+pass(mut r,"sec-in-headers","no section starts inside the headers")
+}
+if not order and not overlap{
+pass(mut r,"sec-overlap","sections ascend and do not overlap")
+}
+if not rawal{
+pass(mut r,"sec-raw-align","raw data is {fa}-aligned")
+}
+if not rawrange{
+pass(mut r,"sec-raw-range","raw data lies inside the file")
+}
+if not rawhdr and not rawover{
+pass(mut r,"sec-raw-overlap","raw data is disjoint and behind the headers")
+}
+if not wx{
+pass(mut r,"sec-wx","no section is writable and executable")
+}
+expect(mut r,soi%sa==0 and soi==last_end,"size-of-image","{soi}","SizeOfImage {soi}, the sections end at {last_end} (and it must be a multiple of {sa})")
+// Entry point.
+let ep=u32(b,opt+16)
+match find_sec(secs,ep){
+some(s)=>expect(mut r,(s.flags&FLAG_EXEC)!=0,"entry-point","{hex(ep)} in {s.name}","entry point {hex(ep)} is in section {s.name}, which is not executable"),
+none=>bad(mut r,"entry-point","entry point {hex(ep)} is in no section")
+}
+// Base relocations.
+var rel_rva=0
+var rel_size=0
+if nrva>5{
+rel_rva=u32(b,opt+112+40)
+rel_size=u32(b,opt+112+44)
+}
+if rel_size==0{
+bad(mut r,"reloc-missing","no base relocation directory: the firmware could not load the image anywhere but its base")
+}else{
+let rs=find_sec(secs,rel_rva)
+match rs{
+some(s)=>{
+if rel_rva+rel_size>s.va+(if s.rawsize<veff(s){s.rawsize}else{veff(s)}){
+bad(mut r,"reloc-dir-section","relocation directory {hex(rel_rva)}+{rel_size} is not inside the file-backed part of {s.name}")
+}else{
+pass(mut r,"reloc-dir-section","{hex(rel_rva)}+{rel_size} in {s.name}")
+check_relocs(mut r,b,secs,s,rel_rva,rel_size)
+}
+}
+none=>bad(mut r,"reloc-dir-section","relocation directory {hex(rel_rva)} is in no section")
+}
+}
+// Security (certificate) directory.
+var sec_off=0
+var sec_size=0
+if nrva>4{
+sec_off=u32(b,opt+112+32)
+sec_size=u32(b,opt+112+36)
+}
+if signed{
+let end_raw=max_raw_end(secs)
+expect(mut r,sec_size>=8 and sec_off%8==0 and sec_off>=end_raw and sec_off+sec_size<=len,"security-dir","certificate table {sec_off}+{sec_size}","certificate table {sec_off}+{sec_size} is not a well-formed table behind the sections (raw data ends {end_raw}, file {len})")
+}else{
+expect(mut r,sec_off==0 and sec_size==0,"security-dir","empty (unsigned image)","certificate table {sec_off}+{sec_size} in an image that must be unsigned (use --signed for signed images)")
+}
+// Directories an application loaded by firmware has no use for.
+var forb=""
+for k in [1,9,13,14]{
+if nrva>k and (u32(b,opt+112+8*k)!=0 or u32(b,opt+112+8*k+4)!=0){
+forb=forb+" {k}"
+}
+}
+expect(mut r,forb=="","dir-forbidden","no import, TLS, delay-import or CLR directory","data directories{forb} (import=1, TLS=9, delay-import=13, CLR=14) must be empty")
+let csum=u32(b,opt+64)
+if csum==0{
+note(mut r,"checksum","0 (zero is accepted by UEFI)")
+}else{
+note(mut r,"checksum","{hex(csum)} (not verified; UEFI loaders ignore it)")
+}
+let tail=len-max_raw_end(secs)
+if tail>0 and not signed{
+note(mut r,"trailing-data","{tail} bytes after the last section")
+}
+}
+fn max_raw_end(secs:List[Sec])->Int{
+var m=0
+for s in secs{
+if s.rawsize>0 and s.rawptr+s.rawsize>m{
+m=s.rawptr+s.rawsize
+}
+}
+m
+}
+// Walks the base relocation blocks: 4 KiB pages ascending, sizes that fit, entry types an x86-64 loader applies, and every
+// patched 8-byte slot inside the file-backed bytes of a section.
+fn check_relocs(mut r:Rep,b:Bytes,secs:List[Sec],home:Sec,rva:Int,size:Int){
+let base=home.rawptr+(rva-home.va)
+var pos=0
+var prev=-1
+var blocks=0
+var dir64=0
+var wrong=0
+var stray=0
+var broken=false
+while pos<size{
+if pos+8>size{
+bad(mut r,"reloc-block","a block header at +{pos} runs past the directory ({size} bytes)")
+broken=true
+break
+}
+let page=u32(b,base+pos)
+let bsz=u32(b,base+pos+4)
+if bsz<8 or bsz%4!=0 or pos+bsz>size{
+bad(mut r,"reloc-block","block at +{pos} has size {bsz} (needs a multiple of 4, at least 8, inside the {size}-byte directory)")
+broken=true
+break
+}
+if page%4096!=0 or page<=prev{
+bad(mut r,"reloc-block","block at +{pos} names page {hex(page)}: pages must be multiples of 4096 and ascending")
+broken=true
+break
+}
+prev=page
+blocks+=1
+var k=8
+while k<bsz{
+let e=u16(b,base+pos+k)
+let t=e>>12
+if t==10{
+dir64+=1
+let at=page+(e&4095)
+match find_sec(secs,at){
+some(s)=>if backed(s,at)<8{
+stray+=1
+}
+none=>stray+=1
+}
+}else if t!=0{
+wrong+=1
+}
+k+=2
+}
+pos+=bsz
+}
+if not broken{
+pass(mut r,"reloc-block","{blocks} block(s), {dir64} DIR64 entries")
+}
+expect(mut r,wrong==0,"reloc-type","only DIR64 and padding entries","{wrong} relocation entries of a type other than DIR64 (10) or ABSOLUTE (0)")
+expect(mut r,stray==0,"reloc-target","every DIR64 slot lies in file-backed bytes","{stray} DIR64 slots are outside the file-backed bytes of any section")
+}
+fn report(name:Str,b:Bytes,signed:Bool)->Int{
+let res=check(b,signed)
+print("pe-check {name}")
+for l in res.0{
+print(l)
+}
+let n=res.1.len()
+if n==0{
+print("result {name}: OK")
+}else{
+print("result {name}: FAIL ({n} violations)")
+}
+if n==0{0}else{1}
+}
+fn main()->Int!fs!env!stdio{
+var signed=false
+var files:List[Str]=[]
+for a in args(){
+if a=="--signed"{
+signed=true
+}else{
+files.push(a)
+}
+}
+if files.is_empty(){
+print("usage: pe_check [--signed] IMAGE.EFI [IMAGE.EFI ...]")
+return 2
+}
+var status=0
+for f in files{
+match fs.read_bytes(f){
+ok(b)=>{
+if report(f,b,signed)!=0{
+status=1
+}
+}
+err(_)=>{
+print("pe-check {f}")
+print("  FAIL  read: cannot read the file")
+print("result {f}: FAIL (1 violations)")
+status=1
+}
+}
+}
+status
+}
+
+// ------------------------------------------------------------------ tests: hand-made images and mutants
+// A valid image in the shape the linker writes: headers (512 bytes), `.text` (RVA 0x1000), `.data` (RVA 0x2000, no raw data), `.reloc` (RVA 0x3000).
+fn put16(mut v:List[Int],o:Int,x:Int){
+v[o]=x&255
+v[o+1]=(x>>8)&255
+}
+fn put32(mut v:List[Int],o:Int,x:Int){
+put16(mut v,o,x&65535)
+put16(mut v,o+2,(x>>16)&65535)
+}
+const OPT=88
+const SECT=328
+fn good_image()->List[Int]{
+var v:List[Int]=[]
+for _i in 0..1536{
+v.push(0)
+}
+v[0]=77
+v[1]=90
+put32(mut v,60,64)
+put32(mut v,64,17744)
+put16(mut v,68,34404)
+put16(mut v,70,3)
+put16(mut v,84,240)
+put16(mut v,86,34)
+put16(mut v,OPT,523)
+put32(mut v,OPT+4,512)
+put32(mut v,OPT+8,512)
+put32(mut v,OPT+12,4096)
+put32(mut v,OPT+16,4096+16)
+put32(mut v,OPT+20,4096)
+put32(mut v,OPT+24,4194304)
+put32(mut v,OPT+32,4096)
+put32(mut v,OPT+36,512)
+put32(mut v,OPT+56,16384)
+put32(mut v,OPT+60,512)
+put16(mut v,OPT+68,10)
+put16(mut v,OPT+70,256)
+put32(mut v,OPT+108,16)
+put32(mut v,OPT+112+40,12288)
+put32(mut v,OPT+112+44,12)
+// .text
+section_at(mut v,SECT,".text",512,4096,512,512,1610612768)
+section_at(mut v,SECT+40,".data",4096,8192,0,0,3221225600)
+section_at(mut v,SECT+80,".reloc",12,12288,512,1024,1107296320)
+// one DIR64 slot at RVA 0x1100 (file offset 0x300), then the block: page 0x1000, size 12, entries [DIR64 0x100, ABS]
+put32(mut v,1024,4096)
+put32(mut v,1028,12)
+put16(mut v,1032,40960+256)
+put16(mut v,1034,0)
+v
+}
+fn section_at(mut v:List[Int],o:Int,name:Str,vsize:Int,va:Int,rawsize:Int,rawptr:Int,flags:Int){
+var i=0
+for c in name.chars(){
+v[o+i]=c.code()
+i+=1
+}
+put32(mut v,o+8,vsize)
+put32(mut v,o+12,va)
+put32(mut v,o+16,rawsize)
+put32(mut v,o+20,rawptr)
+put32(mut v,o+36,flags)
+}
+fn fails_of(v:List[Int])->List[Str]{
+check(Bytes.of(v),false).1
+}
+fn expect_only(v:List[Int],id:Str)->Bool{
+let f=fails_of(v)
+f.len()>=1 and f.all(|x|x==id)
+}
+test"a well-formed UEFI image passes with no violation"{
+let res=check(Bytes.of(good_image()),false)
+assert res.1.is_empty()
+assert res.0.contains("  info  checksum: 0 (zero is accepted by UEFI)")
+}
+test"the report is stable: the same image gives the same lines"{
+let a=check(Bytes.of(good_image()),false)
+let b=check(Bytes.of(good_image()),false)
+assert a.0==b.0
+}
+test"mutant: truncated file has no MZ header"{
+assert fails_of([77])==["dos-magic"]
+}
+test"mutant: wrong DOS magic"{
+var v=good_image()
+v[1]=0
+assert fails_of(v)==["dos-magic"]
+}
+test"mutant: e_lfanew points outside the file"{
+var v=good_image()
+put32(mut v,60,100000)
+assert fails_of(v)==["pe-signature"]
+}
+test"mutant: bad PE signature"{
+var v=good_image()
+v[64]=0
+assert fails_of(v)==["pe-signature"]
+}
+test"mutant: subsystem is a console application"{
+var v=good_image()
+put16(mut v,OPT+68,3)
+assert expect_only(v,"subsystem")
+}
+test"mutant: NX_COMPAT cleared"{
+var v=good_image()
+put16(mut v,OPT+70,0)
+assert expect_only(v,"nx-compat")
+}
+test"mutant: a section both writable and executable"{
+var v=good_image()
+put32(mut v,SECT+36,1610612768+2147483648)
+assert expect_only(v,"sec-wx")
+}
+test"mutant: .data made executable but kept writable"{
+var v=good_image()
+put32(mut v,SECT+40+36,3221225600+536870912)
+assert expect_only(v,"sec-wx")
+}
+test"mutant: a section mapped at page zero"{
+var v=good_image()
+put32(mut v,SECT+12,0)
+let f=fails_of(v)
+assert f.contains("sec-rva-zero")
+}
+test"mutant: SectionAlignment below a page"{
+var v=good_image()
+put32(mut v,OPT+32,512)
+assert fails_of(v).contains("section-align")
+}
+test"mutant: FileAlignment not a power of two"{
+var v=good_image()
+put32(mut v,OPT+36,600)
+assert fails_of(v).contains("file-align")
+}
+test"mutant: a section off the section alignment"{
+var v=good_image()
+put32(mut v,SECT+40+12,8192+512)
+assert fails_of(v).contains("sec-align")
+}
+test"mutant: overlapping sections"{
+var v=good_image()
+put32(mut v,SECT+8,8192)
+assert fails_of(v).contains("sec-overlap")
+}
+test"mutant: sections out of order"{
+var v=good_image()
+put32(mut v,SECT+12,8192)
+put32(mut v,SECT+40+12,4096)
+assert fails_of(v).contains("sec-order")
+}
+test"mutant: raw data past the end of the file"{
+var v=good_image()
+put32(mut v,SECT+80+16,4096)
+assert fails_of(v).contains("sec-raw-range")
+}
+test"mutant: raw data inside the headers"{
+var v=good_image()
+put32(mut v,SECT+20,0)
+assert fails_of(v).contains("sec-raw-in-headers")
+}
+test"mutant: SizeOfImage too small"{
+var v=good_image()
+put32(mut v,OPT+56,12288)
+assert expect_only(v,"size-of-image")
+}
+test"mutant: SizeOfHeaders not a multiple of FileAlignment"{
+var v=good_image()
+put32(mut v,OPT+60,500)
+assert fails_of(v).contains("size-of-headers")
+}
+test"mutant: entry point outside every section"{
+var v=good_image()
+put32(mut v,OPT+16,65536)
+assert expect_only(v,"entry-point")
+}
+test"mutant: entry point in a non-executable section"{
+var v=good_image()
+put32(mut v,OPT+16,8192)
+assert expect_only(v,"entry-point")
+}
+test"mutant: no base relocation directory"{
+var v=good_image()
+put32(mut v,OPT+112+40,0)
+put32(mut v,OPT+112+44,0)
+assert expect_only(v,"reloc-missing")
+}
+test"mutant: relocations stripped flag"{
+var v=good_image()
+put16(mut v,86,35)
+assert fails_of(v).contains("coff-flags")
+}
+test"mutant: relocation block with a size that is too small"{
+var v=good_image()
+put32(mut v,1028,4)
+assert fails_of(v).contains("reloc-block")
+}
+test"mutant: relocation page that is not a page multiple"{
+var v=good_image()
+put32(mut v,1024,4100)
+assert fails_of(v).contains("reloc-block")
+}
+test"mutant: relocation entry of type HIGHLOW"{
+var v=good_image()
+put16(mut v,1032,12288+256)
+assert fails_of(v)==["reloc-type"]
+}
+test"mutant: relocation slot in the section without raw data"{
+var v=good_image()
+put32(mut v,1024,8192)
+assert fails_of(v)==["reloc-target"]
+}
+test"mutant: relocation directory runs past its section"{
+var v=good_image()
+put32(mut v,OPT+112+44,600)
+assert fails_of(v).contains("reloc-dir-section")
+}
+test"mutant: certificate table in an unsigned image"{
+var v=good_image()
+put32(mut v,OPT+112+32,1536)
+put32(mut v,OPT+112+36,64)
+assert expect_only(v,"security-dir")
+}
+test"mutant: import directory present"{
+var v=good_image()
+put32(mut v,OPT+112+8,4096)
+put32(mut v,OPT+112+12,20)
+assert expect_only(v,"dir-forbidden")
+}
+test"mutant: wrong machine"{
+var v=good_image()
+put16(mut v,68,332)
+assert expect_only(v,"machine")
+}
+test"mutant: PE32 optional header"{
+var v=good_image()
+put16(mut v,OPT,267)
+assert fails_of(v)==["opt-magic"]
+}
+test"a signed image: a certificate table behind the sections passes with --signed only"{
+var v=good_image()
+for _i in 0..64{
+v.push(0)
+}
+put32(mut v,OPT+112+32,1536)
+put32(mut v,OPT+112+36,64)
+assert check(Bytes.of(v),true).1.is_empty()
+assert check(Bytes.of(v),false).1==["security-dir"]
+}
+test"a nonzero checksum is only reported"{
+var v=good_image()
+put32(mut v,OPT+64,12345)
+let res=check(Bytes.of(v),false)
+assert res.1.is_empty()
+assert res.0.contains("  info  checksum: 0x3039 (not verified; UEFI loaders ignore it)")
+}
+test"an image with no relocatable slot keeps the one empty block and passes"{
+var v=good_image()
+put32(mut v,1028,8)
+put32(mut v,OPT+112+44,8)
+assert check(Bytes.of(v),false).1.is_empty()
+}

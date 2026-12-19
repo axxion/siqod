@@ -171,6 +171,16 @@ echo "[1/3] Building SiqodOS UEFI kernel and Ring 3 ELF64 programs..."
   --target uefi-x86_64 \
   -o "$(to_compiler_path "$TMP/BOOTX64.EFI")"
 
+# The kernel image must pass the PE/UEFI compliance checker (os/tools/pe_check.sq: W^X, NX_COMPAT, alignment, relocations, ...) before it goes into an image.
+if [ "${SIQ_SKIP_PE_CHECK:-0}" != "1" ]; then
+  if ! PE_OUT="$("$SIQ_BIN" run "$(to_compiler_path "$REPO_ROOT/os/tools/pe_check.sq")" -- "$(to_compiler_path "$TMP/BOOTX64.EFI")" 2>&1)"; then
+    printf '%s\n' "$PE_OUT" >&2
+    echo "ERR: BOOTX64.EFI violates the PE/UEFI compliance rules (set SIQ_SKIP_PE_CHECK=1 to skip the check)" >&2
+    exit 12
+  fi
+  printf '      pe_check: %s\n' "$(printf '%s\n' "$PE_OUT" | grep '^result' | sed 's/^result [^:]*: //')"
+fi
+
 # Ring 3 userland programs matching preload_esp_elfs() in os/kernel/src/main.sq
 "$SIQ_BIN" build "$(to_compiler_path "$REPO_ROOT/os/user/init_sup")" \
   --target x86_64-none --base "$BASE" \
