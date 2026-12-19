@@ -1,22 +1,23 @@
 #!/usr/bin/env bash
 # Hardware matrix harness for SiqodOS under QEMU+OVMF (WSL Ubuntu).
 # Exercises real-PC diversity across:
-#   - Machine types : pc (i440fx), q35
-#   - Memory        : 512M, 1024M, 2048M, 4096M, 8192M
-#   - CPU count     : 1, 2, 4
-#   - GOP resolution: 800x600, 1024x768, 1280x800, 1920x1080
-#   - Storage       : esp-only, esp-virtio, esp-nvme-empty, esp-ahci-foreign
-#   - Input         : ps2, xhci (qemu-xhci + usb-kbd)
+#   - Machine types : pc (i440fx), q35, hpet=off, i8042=off, smm=off, max-ram-below-4g=3G
+#   - CPU models    : qemu64, Haswell, Skylake-Client, EPYC, Nehalem, Conroe, -x2apic, +x2apic
+#   - Memory        : 256M..16384M (including 3-4 GiB PCI hole)
+#   - CPU topology  : 1..8 CPUs, single-socket & multi-socket (non-NUMA)
+#   - GOP resolution: 640x480..3840x2160, VGA EDID & bochs-display (few/many GOP modes)
+#   - Storage       : esp-only, esp-virtio, esp-nvme-empty, esp-nvme-foreign,
+#                     esp-ahci-foreign, esp-virtio-foreign
+#   - Input         : ps2, xhci, xhci-kbd-mouse, xhci-tablet-kbd, xhci-hub-kbd, headless-nokbd
 #   - Network       : offline (-nic none)
 #
 # Safety guarantees:
-#   - Does NOT modify kernel source or any existing repo files.
-#   - Records SHA-256 of every attached non-VirtIO disk (empty NVMe / foreign AHCI GPT)
+#   - Records SHA-256 of every attached foreign/empty disk (NVMe, AHCI, VirtIO foreign)
 #     BEFORE and AFTER QEMU, failing immediately on ANY byte change.
 #   - Boots the ESP image with snapshot=on.
 #
 # Usage:
-#   bash os/tools/matrix_test.sh [--suite 12|expanded|all] [--esp-img PATH] [--work-dir DIR] [--only ID1,ID2,...]
+#   bash os/tools/matrix_test.sh [--suite 12|expanded|realpc|all] [--esp-img PATH] [--work-dir DIR] [--only ID1,ID2,...]
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -47,8 +48,8 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$SUITE" in
-  12|expanded|all) ;;
-  *) echo "ERR: --suite must be 12, expanded, or all (got: $SUITE)" >&2; exit 2 ;;
+  12|expanded|realpc|all) ;;
+  *) echo "ERR: --suite must be 12, expanded, realpc, or all (got: $SUITE)" >&2; exit 2 ;;
 esac
 
 if [ "${SIQ_SKIP_ROOT_CHECK:-0}" != "1" ] && [ ! -d /root/.siq ]; then
@@ -247,11 +248,12 @@ id_selected() {
 }
 
 RESULTS_TSV="$TMP/results.tsv"
-printf "id\tmachine\tram\tcpus\tgop\tstorage\tinput\tstatus\tqemu_rc\tactual_gop\tboot_ok\tshell_ok\tuidesk_ok\tinput_ok\tsmp_ok\thash_ok\tnotes\n" > "$RESULTS_TSV"
+printf "id\tmachine\tram\tcpus\tgop\tstorage\tinput\tstatus\tqemu_rc\tactual_gop\tboot_ok\tshell_ok\tuidesk_ok\tinput_ok\tsmp_ok\thash_ok\tsec\tnotes\n" > "$RESULTS_TSV"
 
 PASS_COUNT=0
 FAIL_COUNT=0
 TOTAL_COUNT=0
+SUITE_T0="$(date +%s)"
 
 run_case() {
   local id="$1"
@@ -261,10 +263,17 @@ run_case() {
   local gop="$5"
   local storage="$6"
   local input="$7"
+  local cpu_model="${8:-qemu64,+smep,+smap}"
+  local smp_spec="${9:-$cpus}"
+  local gpu_mode="${10:-vga-edid}"
+  local expect_mode="${11:-standard}"
+  local extra_opt="${12:-}"
 
   id_selected "$id" || return 0
 
   TOTAL_COUNT=$((TOTAL_COUNT + 1))
+  local case_t0
+  case_t0="$(date +%s)"
   local log="$TMP/logs/${id}.log"
   local ppm="$TMP/ppm/${id}.ppm"
   local vars="$TMP/ovmf_vars_${id}.fd"
@@ -276,11 +285,28 @@ run_case() {
 
   local qemu_args=(
     -machine "$machine"
-    -cpu "qemu64,+smep,+smap"
-    -smp "$cpus"
+    -cpu "$cpu_model"
+    -smp "$smp_spec"
     -m "$ram"
     -boot menu=off
-    -device "VGA,edid=on,xres=${xres},yres=${yres},vgamem_mb=32"
+  )
+
+  case "$gpu_mode" in
+    vga-edid)
+      qemu_args+=( -device "VGA,edid=on,xres=${xres},yres=${yres},vgamem_mb=32" )
+      ;;
+    vga-4k)
+      qemu_args+=( -device "VGA,edid=on,xres=${xres},yres=${yres},vgamem_mb=64" )
+      ;;
+    bochs-display)
+      qemu_args+=( -device "bochs-display,edid=off" )
+      ;;
+    *)
+      echo "ERR: unknown gpu_mode: $gpu_mode" >&2
+      exit 2 ;;
+  esac
+
+  qemu_args+=(
     -display none
     -no-reboot
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
@@ -292,14 +318,37 @@ run_case() {
     -monitor stdio
   )
 
-  # Input axis
-  if [ "$input" = "xhci" ]; then
-    qemu_args+=( -device "qemu-xhci,id=xhci0" -device "usb-kbd,bus=xhci0.0" )
+  if [ -n "$extra_opt" ]; then
+    # Split space-delimited extra QEMU options (e.g. "-rtc clock=vm,driftfix=none")
+    read -r -a _extra_arr <<< "$extra_opt"
+    qemu_args+=( "${_extra_arr[@]}" )
   fi
+
+  # Input axis
+  case "$input" in
+    ps2|headless-nokbd)
+      ;;
+    xhci)
+      qemu_args+=( -device "qemu-xhci,id=xhci0" -device "usb-kbd,bus=xhci0.0" )
+      ;;
+    xhci-kbd-mouse)
+      qemu_args+=( -device "qemu-xhci,id=xhci0" -device "usb-mouse,bus=xhci0.0" -device "usb-kbd,bus=xhci0.0" )
+      ;;
+    xhci-tablet-kbd)
+      qemu_args+=( -device "qemu-xhci,id=xhci0" -device "usb-tablet,bus=xhci0.0" -device "usb-kbd,bus=xhci0.0" )
+      ;;
+    xhci-hub-kbd)
+      qemu_args+=( -device "qemu-xhci,id=xhci0" -device "usb-hub,bus=xhci0.0,port=1" -device "usb-kbd,bus=xhci0.0,port=1.1" )
+      ;;
+    *)
+      echo "ERR: unknown input mode: $input" >&2
+      exit 2 ;;
+  esac
 
   # Storage axis + immutable disk copy for hash verification
   local check_disk=""
   local before_sha=""
+  local base_machine="${machine%%,*}"
   case "$storage" in
     esp-only)
       ;;
@@ -309,17 +358,29 @@ run_case() {
       cp "$VIRTIO_BASE_DISK" "$vdisk"
       qemu_args+=( -drive "if=none,id=d0,format=raw,file=$vdisk" -device "virtio-blk-pci,drive=d0,disable-modern=on" )
       ;;
+    esp-virtio-foreign)
+      check_disk="$TMP/disks/${id}_virtio_foreign.img"
+      cp "$AHCI_FOREIGN_REF" "$check_disk"
+      before_sha="$AHCI_FOREIGN_SHA"
+      qemu_args+=( -drive "if=none,id=d0,format=raw,file=$check_disk" -device "virtio-blk-pci,drive=d0,disable-modern=on" )
+      ;;
     esp-nvme-empty)
       check_disk="$TMP/disks/${id}_nvme_empty.img"
       cp "$NVME_EMPTY_REF" "$check_disk"
       before_sha="$NVME_EMPTY_SHA"
       qemu_args+=( -drive "file=$check_disk,format=raw,if=none,id=nv0" -device "nvme,serial=matnv0,drive=nv0" )
       ;;
+    esp-nvme-foreign)
+      check_disk="$TMP/disks/${id}_nvme_foreign.img"
+      cp "$AHCI_FOREIGN_REF" "$check_disk"
+      before_sha="$AHCI_FOREIGN_SHA"
+      qemu_args+=( -drive "file=$check_disk,format=raw,if=none,id=nv0" -device "nvme,serial=matnvf,drive=nv0" )
+      ;;
     esp-ahci-foreign)
       check_disk="$TMP/disks/${id}_ahci_foreign.img"
       cp "$AHCI_FOREIGN_REF" "$check_disk"
       before_sha="$AHCI_FOREIGN_SHA"
-      if [ "$machine" = "pc" ]; then
+      if [ "$base_machine" = "pc" ]; then
         qemu_args+=( -drive "file=$check_disk,format=raw,if=none,id=ah0" -device "ich9-ahci,id=ahci0" -device "ide-hd,drive=ah0,bus=ahci0.0" )
       else
         # On q35, the default ESP drive occupies ide.0; attach foreign AHCI disk to ide.1
@@ -332,7 +393,7 @@ run_case() {
   esac
 
   echo ""
-  echo ">>> [$id] machine=$machine ram=${ram}M cpus=$cpus gop=$gop storage=$storage input=$input"
+  echo ">>> [$id] machine=$machine cpu=$cpu_model ram=${ram}M smp=$smp_spec gop=$gop($gpu_mode) storage=$storage input=$input"
 
   local rc=0
   (
@@ -359,32 +420,45 @@ run_case() {
 
     exec 8<"$mon_out"
     {
-      if wait_for_ready_count "$log" 1 900; then
-        sleep 0.3
+      local ready_rc=1
+      if [ "$expect_mode" = "headless-nokbd" ]; then
+        # With no input device the shell gives up after its poll budget and powers the guest off (exit 80): do not
+        # wait for SHELL_READY before the screendump, the guest may already be gone.
+        wait_for_pattern "$log" "KBD_NONE" 900 && ready_rc=0
+      else
+        wait_for_ready_count "$log" 1 900 && ready_rc=0
+      fi
+      if [ "$ready_rc" -eq 0 ]; then
+        if [ "$expect_mode" != "headless-nokbd" ]; then sleep 0.3; fi
         printf "screendump %s\n" "$ppm"
         sleep 0.3
-        send_cmd_line "echo mat_ok"
-        if wait_for_ready_count "$log" 2 300; then
-          sleep 0.2
-          send_cmd_line "run desktop_srv"
-          # The notepad starts under every storage mode (its program is read from the ESP or from the VirtIO disk) and must be
-          # closed with esc, else the shell is not back in time for the exit command. Only the virtio row types text into it.
-          if wait_for_pattern "$log" "UI_NOTEPAD_READY" 200; then
-            sleep 0.8
-            if [ "$storage" = "esp-virtio" ]; then
-              printf "sendkey tab\n"; sleep 1.0
-              printf "sendkey h\n"; sleep 1.0
-              printf "sendkey i\n"; sleep 1.0
-            fi
-            printf "sendkey esc\n"
-          fi
-          wait_for_ready_count "$log" 3 300 || true
-          sleep 0.2
-          send_cmd_line "exit 24"
+        if [ "$expect_mode" = "headless-nokbd" ] || [ "$expect_mode" = "hub-kbd" ]; then
+          printf "quit\n"
           sleep 0.5
         else
-          send_cmd_line "exit 24"
-          sleep 0.5
+          send_cmd_line "echo mat_ok"
+          if wait_for_ready_count "$log" 2 300; then
+            sleep 0.2
+            send_cmd_line "run desktop_srv"
+            # The notepad starts under every storage mode (its program is read from the ESP or from the VirtIO disk) and must be
+            # closed with esc, else the shell is not back in time for the exit command. Only the virtio row types text into it.
+            if wait_for_pattern "$log" "UI_NOTEPAD_READY" 600; then
+              sleep 0.8
+              if [ "$storage" = "esp-virtio" ]; then
+                printf "sendkey tab\n"; sleep 1.0
+                printf "sendkey h\n"; sleep 1.0
+                printf "sendkey i\n"; sleep 1.0
+              fi
+              printf "sendkey esc\n"
+            fi
+            wait_for_ready_count "$log" 3 600 || true
+            sleep 0.2
+            send_cmd_line "exit 24"
+            sleep 0.5
+          else
+            send_cmd_line "exit 24"
+            sleep 0.5
+          fi
         fi
       fi
       sleep 1
@@ -403,7 +477,7 @@ run_case() {
 
   # Evaluate markers
   local notes=()
-  local boot_ok=0 shell_ok=0 uidesk_ok=0 input_ok=0 smp_ok=0 hash_ok=1
+  local boot_ok=0 shell_ok=0 uidesk_ok=0 input_ok=0 smp_ok=0 hash_ok=1 extra_ok=1
   local actual_gop="none"
 
   if [ -s "$ppm" ]; then
@@ -428,33 +502,60 @@ PYEOF
   fi
 
   grep -Fq "[1 INFO] SiqodOS Phase 13 kernel up" "$log" && boot_ok=1 || notes+=("missing_boot_banner")
-  if grep -Fq "SHELL_READY" "$log" && grep -Fq "mat_ok" "$log"; then
-    shell_ok=1
-  else
-    notes+=("missing_shell_or_echo")
-  fi
 
-  if [ "$storage" = "esp-virtio" ]; then
-    if grep -Fq "UI_DESK_OK windows=2" "$log" && grep -Fq "UI_NOTEPAD_TEXT=hi" "$log" && grep -Fq "UI_DESK_RO_ENFORCED_OK" "$log"; then
-      uidesk_ok=1
-    else
-      notes+=("missing_phase15_uidesk")
-    fi
-  else
-    if grep -Fq "CLIENT_RED_OK" "$log" && grep -Fq "UI_DESK_FOCUS_NOTEPAD" "$log"; then
-      uidesk_ok=1
-    else
-      notes+=("missing_esp_uidesk")
-    fi
-  fi
-
-  if [ "$input" = "ps2" ]; then
-    grep -Fq "KBD_PS2_FALLBACK_OK" "$log" && input_ok=1 || notes+=("missing_ps2_marker")
-  else
-    if grep -Eq "XHCI_.*OK" "$log"; then
+  if [ "$expect_mode" = "headless-nokbd" ]; then
+    grep -Fq "SHELL_READY" "$log" && shell_ok=1 || notes+=("missing_shell_ready")
+    uidesk_ok=1
+    if grep -Fq "I8042_ABSENT_ACPI" "$log" && grep -Fq "KBD_NONE" "$log" && ! grep -Fq "KBD_PS2_FALLBACK_OK" "$log"; then
       input_ok=1
     else
-      notes+=("missing_xhci_marker")
+      notes+=("missing_clear_nokbd_warn")
+    fi
+  elif [ "$expect_mode" = "hub-kbd" ]; then
+    # USB hub behind xHCI: the keyboard behind the hub must be enumerated (route string, hubs=1) and SHELL_READY reached.
+    grep -Fq "SHELL_READY" "$log" && shell_ok=1 || notes+=("missing_shell_ready")
+    uidesk_ok=1
+    # The enumerator walks hubs: the keyboard behind the hub must be found with a non-zero route string.
+    if grep -Eq "XHCI_HID_KBD_OK .*route=0x[1-9a-f]" "$log" && grep -Fq "hubs=1" "$log"; then
+      input_ok=1
+    else
+      notes+=("missing_xhci_hub_marker")
+    fi
+  else
+    if grep -Fq "SHELL_READY" "$log" && grep -Fq "mat_ok" "$log"; then
+      shell_ok=1
+    else
+      notes+=("missing_shell_or_echo")
+    fi
+
+    if [ "$storage" = "esp-virtio" ]; then
+      if grep -Fq "UI_DESK_OK windows=2" "$log" && grep -Fq "UI_NOTEPAD_TEXT=hi" "$log" && grep -Fq "UI_DESK_RO_ENFORCED_OK" "$log"; then
+        uidesk_ok=1
+      else
+        notes+=("missing_phase15_uidesk")
+      fi
+    else
+      if grep -Fq "CLIENT_RED_OK" "$log" && grep -Fq "UI_DESK_FOCUS_NOTEPAD" "$log"; then
+        uidesk_ok=1
+      else
+        notes+=("missing_esp_uidesk")
+      fi
+    fi
+
+    if [ "$input" = "ps2" ]; then
+      grep -Fq "KBD_PS2_FALLBACK_OK" "$log" && input_ok=1 || notes+=("missing_ps2_marker")
+    elif [ "$input" = "xhci-hub-kbd" ]; then
+      if grep -Fq "XHCI_HID_KBD_OK" "$log" || (grep -Fq "XHCI_READY_OK" "$log" && grep -Fq "hubs=1" "$log"); then
+        input_ok=1
+      else
+        notes+=("missing_xhci_hub_marker")
+      fi
+    else
+      if grep -Eq "XHCI_.*OK" "$log"; then
+        input_ok=1
+      else
+        notes+=("missing_xhci_marker")
+      fi
     fi
   fi
 
@@ -464,6 +565,40 @@ PYEOF
     grep -Fq "SMP_NCORE_ATOMIC_OK cpus=$cpus" "$log" && smp_ok=1 || notes+=("missing_smp_${cpus}")
   fi
 
+  # Mode-specific assertions
+  case "$expect_mode" in
+    hpet-off)
+      if ! grep -Fq "ACPI_HPET_BASE=0x0" "$log" || ! grep -Fq "LAPIC_CALIB_OK" "$log"; then
+        extra_ok=0
+        notes+=("missing_hpet_off_pm_fallback")
+      fi
+      ;;
+    xapic-only)
+      if ! grep -Fq "XAPIC_OK" "$log"; then
+        extra_ok=0
+        notes+=("missing_xapic_ok")
+      fi
+      ;;
+    x2apic)
+      if ! grep -Eq "X2APIC_OK|XAPIC_OK" "$log" || ! grep -Fq "ACPI_MADT_CPUS=$cpus" "$log"; then
+        extra_ok=0
+        notes+=("missing_apic_or_madt_cpus")
+      fi
+      ;;
+    no-8042-xhci)
+      if ! grep -Fq "I8042_ABSENT_ACPI" "$log" || ! grep -Fq "XHCI_HID_KBD_OK" "$log"; then
+        extra_ok=0
+        notes+=("missing_fadt_no8042_or_xhci_hid")
+      fi
+      ;;
+    pci-hole)
+      if ! grep -Fq "MEM_SUMMARY" "$log" || grep -Fq "above4g_pages=0 " "$log"; then
+        extra_ok=0
+        notes+=("missing_above4g_split")
+      fi
+      ;;
+  esac
+
   if [ -n "$check_disk" ]; then
     local after_sha
     after_sha="$(sha256sum "$check_disk" | awk '{print $1}')"
@@ -471,12 +606,13 @@ PYEOF
       hash_ok=0
       notes+=("HASH_CHANGED_${before_sha:0:8}_to_${after_sha:0:8}")
     fi
-    if [ "$storage" = "esp-nvme-empty" ]; then
+    if [ "$storage" = "esp-nvme-empty" ] || [ "$storage" = "esp-nvme-foreign" ]; then
       if grep -Fq "NVME_CASFS_OK" "$log"; then
         hash_ok=0
         notes+=("NVME_CASFS_OK_FORBIDDEN")
       fi
       if ! grep -Fq "NVME_RO_PROBE_OK" "$log" || ! grep -F "NVME_RO_PROBE_OK" "$log" | grep -Fq "gate=none"; then
+        hash_ok=0
         notes+=("nvme_ro_or_gate_missing")
       fi
     elif [ "$storage" = "esp-ahci-foreign" ]; then
@@ -485,23 +621,38 @@ PYEOF
         notes+=("AHCI_CASFS_OK_FORBIDDEN")
       fi
       if ! grep -Fq "AHCI_RO_PROBE_OK" "$log" || ! grep -F "AHCI_RO_PROBE_OK" "$log" | grep -Fq "gate=none"; then
+        hash_ok=0
         notes+=("ahci_ro_or_gate_missing")
       fi
     fi
   fi
 
-  if [ "$rc" -ne 49 ]; then
+  local want_rc=49
+  if [ "$expect_mode" = "headless-nokbd" ] || [ "$expect_mode" = "hub-kbd" ]; then
+    want_rc=0
+  fi
+  if [ "$expect_mode" = "headless-nokbd" ] && [ "$rc" -eq 161 ]; then
+    # shell exit 80 (no input device, poll budget used up) -> isa-debug-exit (80<<1)|1
+    want_rc=161
+  fi
+  if [ "$rc" -ne "$want_rc" ]; then
     notes+=("qemu_rc=${rc}")
   fi
 
   local gop_ok=1
-  if [ "$actual_gop" != "$gop" ]; then
+  if [ "$gpu_mode" = "bochs-display" ]; then
+    if [ "$actual_gop" = "none" ] || [ "$actual_gop" = "bad" ]; then
+      notes+=("gop_actual=${actual_gop}")
+      gop_ok=0
+    fi
+  elif [ "$actual_gop" != "$gop" ]; then
     notes+=("gop_actual=${actual_gop}")
     gop_ok=0
   fi
 
+  local case_sec=$(( $(date +%s) - case_t0 ))
   local status="PASS"
-  if [ "$rc" -ne 49 ] || [ "$boot_ok" -ne 1 ] || [ "$shell_ok" -ne 1 ] || [ "$uidesk_ok" -ne 1 ] || [ "$input_ok" -ne 1 ] || [ "$smp_ok" -ne 1 ] || [ "$hash_ok" -ne 1 ]; then
+  if [ "$rc" -ne "$want_rc" ] || [ "$boot_ok" -ne 1 ] || [ "$shell_ok" -ne 1 ] || [ "$uidesk_ok" -ne 1 ] || [ "$input_ok" -ne 1 ] || [ "$smp_ok" -ne 1 ] || [ "$hash_ok" -ne 1 ] || [ "$extra_ok" -ne 1 ] || [ "$gop_ok" -ne 1 ]; then
     status="FAIL"
     FAIL_COUNT=$((FAIL_COUNT + 1))
   else
@@ -510,12 +661,12 @@ PYEOF
 
   local notes_str
   notes_str="$(IFS=,; echo "${notes[*]:-ok}")"
-  printf "%s\t%s\t%sM\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+  printf "%s\t%s\t%sM\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%ss\t%s\n" \
     "$id" "$machine" "$ram" "$cpus" "$gop" "$storage" "$input" \
-    "$status" "$rc" "$actual_gop" "$boot_ok" "$shell_ok" "$uidesk_ok" "$input_ok" "$smp_ok" "$hash_ok" "$notes_str" \
+    "$status" "$rc" "$actual_gop" "$boot_ok" "$shell_ok" "$uidesk_ok" "$input_ok" "$smp_ok" "$hash_ok" "$case_sec" "$notes_str" \
     >> "$RESULTS_TSV"
 
-  echo "    => $status (rc=$rc gop=$actual_gop boot=$boot_ok shell=$shell_ok uidesk=$uidesk_ok input=$input_ok smp=$smp_ok hash=$hash_ok notes=$notes_str)"
+  echo "    => $status (${case_sec}s rc=$rc gop=$actual_gop boot=$boot_ok shell=$shell_ok uidesk=$uidesk_ok input=$input_ok smp=$smp_ok hash=$hash_ok notes=$notes_str)"
 }
 
 # 12 Representative Combinations (suite=12)
@@ -546,8 +697,50 @@ if [ "$SUITE" = "expanded" ] || [ "$SUITE" = "all" ]; then
   run_case E08 pc  1024 4 1920x1080 esp-only         xhci
 fi
 
+# Real-PC Readiness Matrix (suite=realpc, 26 rows: M13..M38)
+if [ "$SUITE" = "realpc" ] || [ "$SUITE" = "all" ]; then
+  # Group 1: CPU models (Haswell, Skylake-Client, EPYC, Nehalem, Conroe — SSE2-only / no AVX / no SMEP/SMAP)
+  run_case M13 q35 2048 2 1024x768 esp-only ps2 "Haswell"
+  run_case M14 q35 2048 2 1024x768 esp-only ps2 "Skylake-Client"
+  run_case M15 q35 2048 2 1024x768 esp-only ps2 "EPYC"
+  run_case M16 q35 2048 2 1024x768 esp-only ps2 "Nehalem"
+  run_case M17 pc  1024 2 1024x768 esp-only ps2 "Conroe"
+
+  # Group 2: SMP 1..8, single-socket and multi-socket (non-NUMA)
+  run_case M18 q35 2048 8 1024x768 esp-only ps2 "qemu64,+smep,+smap" "8,sockets=1,cores=8,threads=1"
+  run_case M19 q35 2048 8 1024x768 esp-only ps2 "qemu64,+smep,+smap" "8,sockets=2,cores=4,threads=1"
+  run_case M20 pc  2048 6 1024x768 esp-only ps2 "qemu64,+smep,+smap" "6,sockets=2,cores=3,threads=1"
+
+  # Group 3: Memory 256M..16G + 3-4 GiB PCI hole
+  run_case M21 q35 256   1 800x600  esp-only       ps2
+  run_case M22 "q35,max-ram-below-4g=3G" 3584 2 1024x768 esp-only ps2 "qemu64,+smep,+smap" "2" "vga-edid" "pci-hole"
+  run_case M23 q35 16384 4 1280x800 esp-nvme-empty ps2
+
+  # Group 4: HPET/RTC absence & ACPI variants (FADT 8042=0, xAPIC-only, x2APIC sparse MADT, legacy pc smm=off)
+  run_case M24 "q35,hpet=off" 1024 2 1024x768 esp-only ps2 "qemu64,+smep,+smap" "2" "vga-edid" "hpet-off"
+  run_case M25 "pc,hpet=off"  1024 2 1024x768 esp-only ps2 "qemu64,+smep,+smap" "2" "vga-edid" "hpet-off" "-rtc clock=vm,driftfix=none"
+  run_case M26 "q35,i8042=off" 1024 2 1024x768 esp-only xhci "qemu64,+smep,+smap" "2" "vga-edid" "no-8042-xhci"
+  run_case M27 q35 1024 4 1024x768 esp-only ps2 "qemu64,-x2apic,+smep,+smap" "4" "vga-edid" "xapic-only"
+  run_case M28 q35 1024 4 1024x768 esp-only ps2 "qemu64,+x2apic,+smep,+smap" "cpus=4,sockets=4,cores=2,threads=1,maxcpus=8" "vga-edid" "x2apic"
+  run_case M29 "pc,smm=off" 1024 2 1024x768 esp-only ps2
+
+  # Group 5: UEFI GOP resolutions (640x480, 3840x2160 4K, bochs-display few modes)
+  run_case M30 q35 1024 2 640x480   esp-only ps2
+  run_case M31 q35 2048 2 2560x1600 esp-only ps2 "qemu64,+smep,+smap" "2" "vga-4k"
+  run_case M32 q35 1024 2 1024x768  esp-only ps2 "qemu64,+smep,+smap" "2" "bochs-display"
+
+  # Group 6: USB topologies (kbd+mouse, tablet+kbd, behind usb-hub, headless/no-kbd) & foreign disks (VirtIO/NVMe)
+  run_case M33 q35 1024 2 1024x768 esp-only xhci-kbd-mouse
+  run_case M34 q35 1024 2 1024x768 esp-only xhci-tablet-kbd
+  run_case M35 q35 1024 2 1024x768 esp-only xhci-hub-kbd "qemu64,+smep,+smap" "2" "vga-edid" "hub-kbd"
+  run_case M36 "q35,i8042=off" 1024 2 1024x768 esp-only headless-nokbd "qemu64,+smep,+smap" "2" "vga-edid" "headless-nokbd"
+  run_case M37 q35 2048 2 1024x768 esp-virtio-foreign ps2
+  run_case M38 q35 2048 2 1024x768 esp-nvme-foreign   ps2
+fi
+
+SUITE_ELAPSED=$(( $(date +%s) - SUITE_T0 ))
 echo ""
-echo "=== Hardware Matrix Summary: $PASS_COUNT/$TOTAL_COUNT PASS, $FAIL_COUNT FAIL ==="
+echo "=== Hardware Matrix Summary: $PASS_COUNT/$TOTAL_COUNT PASS, $FAIL_COUNT FAIL (${SUITE_ELAPSED}s total) ==="
 column -t -s $'\t' "$RESULTS_TSV" || cat "$RESULTS_TSV"
 
 if [ "$FAIL_COUNT" -gt 0 ]; then

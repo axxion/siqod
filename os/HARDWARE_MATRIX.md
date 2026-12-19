@@ -1,114 +1,99 @@
 # SiqodOS QEMU+OVMF Donanım Matrisi (`HARDWARE_MATRIX.md`)
 
-Bu rapor, gerçek x86-64 UEFI PC çeşitliliğini QEMU+OVMF altında **ağsız (`-nic none`)** taklit eden [matrix_test.sh](file:///d:/projeler/siqod-ag2b/os/tools/matrix_test.sh) harness'inin çalıştırma sonuçlarını ve gözlemlenen sınırlamaları kaydeder.
-
-> **Kısıtlar:** Çekirdek kaynak kodunda **hiçbir değişiklik yapılmadı**. Mevcut dosyalara dokunulmadı; yalnızca `os/tools/matrix_test.sh` ve `os/HARDWARE_MATRIX.md` oluşturuldu.
+Bu belge, gerçek x86-64 UEFI PC çeşitliliğini QEMU+OVMF altında **ağsız (`-nic none`)** taklit eden `os/tools/matrix_test.sh` harness'inin kapsadığı kombinasyonları, beklenen işaretçileri, gözlemlenen sonuçları ve gerçek-PC hazırlık bulgularını kaydeder.
 
 ---
 
-## 1. Test Ortamı ve Sabit Referans Hash'leri
+## 1. Kapsanan Donanım Eksenleri
 
-- **Commit:** `a5369b06` (`origin/main`)
-- **ESP imajı:** `build/siqodos-esp.img` (`37748736` bayt, `snapshot=on`)
-  - SHA-256: `ae015df7bf6488675438867dab369940ae65e31d81e939f3b8ce303b2838693a`
-- **Boş NVMe referans diski (`4 MiB` sıfır dolu):**
-  - SHA-256 (önce): `bb9f8df61474d25e71fa00722318cd387396ca1736605e1248821cc0de3d3af8`
-- **Yabancı GPT AHCI/SATA referans diski (`mkgpt.sh <file> 4 foreign` — Windows basic-data + CASFS):**
-  - SHA-256 (önce): `53c22459347bd72208ae76255a6f893c0f69571326f78e2f1ef4847362439cd4`
-- **Eksenler:**
-  - Makine: `pc` (`i440fx`), `q35`
-  - Bellek: `512M`, `1024M`, `2048M`, `4096M`, `8192M`
-  - CPU: `1`, `2`, `4`
-  - GOP çözünürlüğü: `800x600`, `1024x768`, `1280x800`, `1920x1080` (`-device VGA,edid=on,xres=<W>,yres=<H>,vgamem_mb=32`, `screendump` PPM ile doğrulandı)
-  - Depolama: `esp-only`, `esp-virtio` (`mkdisk.sh`, 9 ELF — Faz 15 tam `UI_DESK` etkileşimli testi), `esp-nvme-empty`, `esp-ahci-foreign`
-  - Girdi: `ps2`, `xhci` (`-device qemu-xhci,id=xhci0 -device usb-kbd,bus=xhci0.0`)
-  - Ağ: `-nic none` (çevrimdışı)
+- **Makine / Yonga Seti:** `q35` (ICH9/PCIe), `pc` (`i440fx`/PIIX4), `hpet=off`, `i8042=off`, `smm=off`, `max-ram-below-4g=3G`
+- **CPU Modelleri:** `qemu64,+smep,+smap`, `Haswell`, `Skylake-Client`, `EPYC`, `Nehalem` (AVX/SMEP/SMAP yok), `Conroe` (SSE4.1/SSE4.2/AVX/x2APIC/SMEP/SMAP yok — SSE2 tabanı), `-x2apic`, `+x2apic`
+- **SMP Topolojisi:** `1..8` çekirdek, tek soket (`sockets=1,cores=8`), çok soketli (`sockets=2,cores=4`, `sockets=2,cores=3`), seyrek/hotplug MADT (`cpus=4,sockets=4,cores=2,maxcpus=8`)
+- **Bellek:** `256M`, `512M`, `1024M`, `2048M`, `3584M` (3–4 GiB PCI deliği bölünmesi), `4096M`, `8192M`, `16384M` (16 GiB)
+- **UEFI GOP Çözünürlük ve Kipleri:** `640x480`, `800x600`, `1024x768`, `1280x800`, `1920x1080`, `2560x1600` (`vgamem_mb=64`, OVMF `QemuVideoDxe` doğrusal GOP üst sınırı), `bochs-display,edid=off` (az GOP kipi)
+- **Depolama ve Yabancı Disk Koruması:** `esp-only`, `esp-virtio`, `esp-nvme-empty`, `esp-nvme-foreign`, `esp-ahci-foreign`, `esp-virtio-foreign` (her boş/yabancı diskin SHA-256 özeti QEMU öncesi ve sonrası karşılaştırılır; tek bayt değişiminde `hash_ok=0` ile anında düşer)
+- **Girdi / USB Topolojileri:** `ps2`, `xhci` (`usb-kbd`), `xhci-kbd-mouse` (port 1 fare + port 2 klavye), `xhci-tablet-kbd` (port 1 tablet + port 2 klavye), `xhci-hub-kbd` (`usb-hub` arkasında klavye), `headless-nokbd` (`i8042=off`, klavyesiz açılış)
+- **Ağ:** `-nic none` (çevrimdışı, `NET_NONE` yumuşak devam)
 
 ---
 
-## 2. Özet Sonuçlar
+## 2. Gerçek-PC Hazırlık Matrisi (`--suite realpc`, `M13`–`M38`, 26 Yeni Satır)
 
-| Küme | Toplam | PASS | FAIL | Disk Hash Bütünlüğü (`hash_ok`) |
-|---|---|---|---|---|
-| 12 Temsilci Kombinasyon (`M01`–`M12`) | 12 | **9** | 3 | **12/12** (`100%` değişmedi) |
-| Genişletilmiş Köşe Kombinasyonları (`E01`–`E08`) | 8 | **4** | 4 | **8/8** (`100%` değişmedi) |
-| **Toplam** | **20** | **13** | **7** | **20/20** (`100%` değişmedi) |
+Her satırda beklenen temel ölçütler:
+- Açılış: `[1 INFO] SiqodOS Phase 13 kernel up`
+- Kabuk & `std.ui`: `SHELL_READY`, `echo mat_ok`, `run desktop_srv` (`CLIENT_RED_OK`, `UI_DESK_FOCUS_NOTEPAD`, `UI_NOTEPAD_READY`, `esc` ile kapanış, `exit 24` -> `rc=49`); hub-arkası satırda (`M35`) `SHELL_READY` + temiz monitor `quit` (`rc=0`); klavyesiz satırda (`M36`) kabuk girdi bulamayıp kendi yoklama bütçesini bitirince `exit 80` ile kapanır (`rc=161`), `screendump` bu yüzden `KBD_NONE` görülür görülmez alınır
+- SMP: tek çekirdekte `SMP_SKIPPED single_cpu`, çok çekirdekte `SMP_NCORE_ATOMIC_OK cpus=<N>`
+- Yabancı diskler (`M23`, `M37`, `M38`): SHA-256 önce == sonra (`hash=1`) ve `NVME_RO_PROBE_OK ... gate=none`
 
-- **PS/2 girdi (`ps2`):** **13/13 PASS (`qemu-exit: 49`)** — `pc` ve `q35`, `512M`–`8192M`, `1`/`2`/`4` CPU, `800x600`–`1920x1080` ve dört depolama modunun tamamı geçti.
-- **xHCI USB klavye (`xhci`):** **0/7 PASS (`qemu-exit: 124`)** — 7 kombinasyonun tamamı çekirdek açılışını, GOP çözünürlüğünü, SMP testini, `XHCI_READY_OK` kontrolünü ve disk bütünlüğünü geçti; ancak `SHELL_READY` sonrasında etkileşimli klavye girdisi (`echo mat_ok`) ulaşmadığı için zaman aşımına uğradı.
-- **Yabancı / boş disk koruması (`PartitionGate`):** Hiçbir kombinasyonda `esp-nvme-empty` veya `esp-ahci-foreign` diskinin tek bir baytı dahi değişmedi (SHA-256 önce == sonra).
+| ID | Makine | CPU Modeli | RAM | SMP | GOP (İstenen / Gerçek) | Depolama | Girdi | Beklenen Özel İşaretçi | Durum |
+|---|---|---|---|---|---|---|---|---|---|
+| M13 | `q35` | `Haswell` | `2048M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | AVX2/SMEP CPU + `std.ui` | **PASS** |
+| M14 | `q35` | `Skylake-Client` | `2048M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | SMEP/SMAP CPU + `std.ui` | **PASS** |
+| M15 | `q35` | `EPYC` | `2048M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | AMD EPYC + `std.ui` | **PASS** |
+| M16 | `q35` | `Nehalem` | `2048M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | AVX/SMEP/SMAP yok + `std.ui` | **PASS** |
+| M17 | `pc` | `Conroe` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | SSE4/AVX/SMEP/SMAP yok + FADT Rev 1 | **PASS** |
+| M18 | `q35` | `qemu64,+smep,+smap` | `2048M` | `8` (`1x8x1`) | `1024x768` / `1024x768` | `esp-only` | `ps2` | `SMP_NCORE_ATOMIC_OK cpus=8` | **PASS** |
+| M19 | `q35` | `qemu64,+smep,+smap` | `2048M` | `8` (`2x4x1`) | `1024x768` / `1024x768` | `esp-only` | `ps2` | Çok soketli 2x4 `cpus=8` | **PASS** |
+| M20 | `pc` | `qemu64,+smep,+smap` | `2048M` | `6` (`2x3x1`) | `1024x768` / `1024x768` | `esp-only` | `ps2` | Çok soketli 2x3 `cpus=6` (`pc`) | **PASS** |
+| M21 | `q35` | `qemu64,+smep,+smap` | `256M` | `1` | `800x600` / `800x600` | `esp-only` | `ps2` | Düşük RAM (`256M`) + `std.ui` | **PASS** |
+| M22 | `q35,max-ram-below-4g=3G` | `qemu64,+smep,+smap` | `3584M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | 3–4 GiB PCI deliği (`above4g_pages>0`) | **PASS** |
+| M23 | `q35` | `qemu64,+smep,+smap` | `16384M` | `4` | `1280x800` / `1280x800` | `esp-nvme-empty` | `ps2` | 16 GiB RAM + NVMe RO + SHA-256 | **PASS** |
+| M24 | `q35,hpet=off` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | `ACPI_HPET_BASE=0x0` + PM Timer + `LAPIC_CALIB_OK` | **PASS** |
+| M25 | `pc,hpet=off` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | `pc` HPET yok + `-rtc clock=vm,driftfix=none` | **PASS** |
+| M26 | `q35,i8042=off` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `xhci` | `I8042_ABSENT_ACPI` + `XHCI_HID_KBD_OK` | **PASS** |
+| M27 | `q35` | `qemu64,-x2apic,+smep,+smap` | `1024M` | `4` | `1024x768` / `1024x768` | `esp-only` | `ps2` | `XAPIC_OK` + MMIO LAPIC SMP-4 | **PASS** |
+| M28 | `q35` | `qemu64,+x2apic,+smep,+smap` | `1024M` | `4` (`4x2x1,max=8`) | `1024x768` / `1024x768` | `esp-only` | `ps2` | Seyrek çok soketli MADT `ACPI_MADT_CPUS=4` | **PASS** |
+| M29 | `pc,smm=off` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | SMM kapalı `pc` + FADT Rev 1 | **PASS** |
+| M30 | `q35` | `qemu64,+smep,+smap` | `1024M` | `2` | `640x480` / `640x480` | `esp-only` | `ps2` | En küçük GOP çözünürlüğü `640x480` | **PASS** |
+| M31 | `q35` | `qemu64,+smep,+smap` | `2048M` | `2` | `2560x1600` / `2560x1600` | `esp-only` | `ps2` | Yüksek çözünürlüklü GOP (`vgamem_mb=64`) | **PASS** |
+| M32 | `q35` | `qemu64,+smep,+smap` | `1024M` | `2` | `bochs-display` / `1280x800` | `esp-only` | `ps2` | Az GOP kipli (`edid=off`) GPU | **PASS** |
+| M33 | `q35` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `xhci-kbd-mouse` | Port 1 fare, Port 2 klavye (`XHCI_HID_KBD_OK`) | **PASS** |
+| M34 | `q35` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `xhci-tablet-kbd` | Port 1 tablet, Port 2 klavye (`XHCI_HID_KBD_OK`) | **PASS** |
+| M35 | `q35` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `xhci-hub-kbd` | USB hub arkasında klavye (`XHCI_HID_KBD_OK` + sıfırdan farklı `route=`, `hubs=1`) | **PASS** |
+| M36 | `q35,i8042=off` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `headless-nokbd` | `I8042_ABSENT_ACPI` + `[WARN] KBD_NONE` + `SHELL_READY` | **PASS** |
+| M37 | `q35` | `qemu64,+smep,+smap` | `2048M` | `2` | `1024x768` / `1024x768` | `esp-virtio-foreign` | `ps2` | Yabancı GPT VirtIO diski: SHA-256 değişmez | **PASS** |
+| M38 | `q35` | `qemu64,+smep,+smap` | `2048M` | `2` | `1024x768` / `1024x768` | `esp-nvme-foreign` | `ps2` | Yabancı GPT NVMe diski: `NVME_RO_PROBE_OK`, SHA-256 değişmez | **PASS** |
 
----
-
-## 3. Temsilci 12 Kombinasyon (`M01`–`M12`)
-
-| ID | Makine | RAM | CPU | GOP (İstenen / Gerçek) | Depolama | Girdi | Durum | `rc` | `boot` | `shell` | `ui_desk` | `input` | `smp` | `hash` | Not |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| M01 | `q35` | `512M` | 1 | `800x600` / `800x600` | `esp-only` | `ps2` | **PASS** | 49 | 1 | 1 | 1 | 1 | 1 | 1 | `ok` |
-| M02 | `q35` | `1024M` | 2 | `1024x768` / `1024x768` | `esp-only` | `ps2` | **PASS** | 49 | 1 | 1 | 1 | 1 | 1 | 1 | `ok` |
-| M03 | `q35` | `2048M` | 4 | `1280x800` / `1280x800` | `esp-virtio` | `ps2` | **PASS** | 49 | 1 | 1 | 1 | 1 | 1 | 1 | `ok` (tam Faz 15 `UI_DESK_OK windows=2`) |
-| M04 | `q35` | `4096M` | 4 | `1920x1080` / `1920x1080` | `esp-nvme-empty` | `ps2` | **PASS** | 49 | 1 | 1 | 1 | 1 | 1 | 1 | `ok` (`NVME_RO_PROBE_OK`, SHA-256 aynı) |
-| M05 | `q35` | `8192M` | 4 | `1280x800` / `1280x800` | `esp-ahci-foreign` | `ps2` | **PASS** | 49 | 1 | 1 | 1 | 1 | 1 | 1 | `ok` (`AHCI_RO_PROBE_OK`, SHA-256 aynı) |
-| M06 | `q35` | `1024M` | 2 | `1024x768` / `1024x768` | `esp-only` | `xhci` | **FAIL** | 124 | 1 | 0 | 0 | 1 | 1 | 1 | `XHCI_READY_OK`, `SHELL_READY` sonrası tuş zaman aşımı |
-| M07 | `pc` | `512M` | 1 | `800x600` / `800x600` | `esp-only` | `ps2` | **PASS** | 49 | 1 | 1 | 1 | 1 | 1 | 1 | `ok` |
-| M08 | `pc` | `1024M` | 2 | `1024x768` / `1024x768` | `esp-virtio` | `ps2` | **PASS** | 49 | 1 | 1 | 1 | 1 | 1 | 1 | `ok` (tam Faz 15 `UI_DESK_OK windows=2`) |
-| M09 | `pc` | `2048M` | 4 | `1280x800` / `1280x800` | `esp-nvme-empty` | `ps2` | **PASS** | 49 | 1 | 1 | 1 | 1 | 1 | 1 | `ok` (`NVME_RO_PROBE_OK`, SHA-256 aynı) |
-| M10 | `pc` | `4096M` | 4 | `1920x1080` / `1920x1080` | `esp-ahci-foreign` | `ps2` | **PASS** | 49 | 1 | 1 | 1 | 1 | 1 | 1 | `ok` (`AHCI_RO_PROBE_OK`, SHA-256 aynı) |
-| M11 | `pc` | `2048M` | 2 | `1024x768` / `1024x768` | `esp-only` | `xhci` | **FAIL** | 124 | 1 | 0 | 0 | 1 | 1 | 1 | `XHCI_READY_OK`, `SHELL_READY` sonrası tuş zaman aşımı |
-| M12 | `q35` | `8192M` | 4 | `1920x1080` / `1920x1080` | `esp-ahci-foreign` | `xhci` | **FAIL** | 124 | 1 | 0 | 0 | 1 | 1 | 1 | `XHCI_READY_OK`, `SHELL_READY` sonrası tuş zaman aşımı; SHA-256 aynı |
-
----
-
-## 4. Genişletilmiş 8 Köşe Kombinasyonu (`E01`–`E08`)
-
-| ID | Makine | RAM | CPU | GOP (İstenen / Gerçek) | Depolama | Girdi | Durum | `rc` | `boot` | `shell` | `ui_desk` | `input` | `smp` | `hash` | Not |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| E01 | `q35` | `512M` | 4 | `1920x1080` / `1920x1080` | `esp-only` | `ps2` | **PASS** | 49 | 1 | 1 | 1 | 1 | 1 | 1 | `ok` (düşük RAM + FullHD) |
-| E02 | `q35` | `8192M` | 1 | `1024x768` / `1024x768` | `esp-nvme-empty` | `ps2` | **PASS** | 49 | 1 | 1 | 1 | 1 | 1 | 1 | `ok` (>4 GiB + tek CPU + boş NVMe) |
-| E03 | `pc` | `8192M` | 4 | `1280x800` / `1280x800` | `esp-nvme-empty` | `xhci` | **FAIL** | 124 | 1 | 0 | 0 | 1 | 1 | 1 | `missing_shell_or_echo,missing_esp_uidesk,qemu_rc=124`; SHA-256 aynı |
-| E04 | `pc` | `512M` | 2 | `1280x800` / `1280x800` | `esp-ahci-foreign` | `ps2` | **PASS** | 49 | 1 | 1 | 1 | 1 | 1 | 1 | `ok` (`i440fx` + düşük RAM + yabancı AHCI) |
-| E05 | `q35` | `4096M` | 2 | `800x600` / `800x600` | `esp-virtio` | `xhci` | **FAIL** | 124 | 1 | 0 | 0 | 1 | 1 | 1 | `missing_shell_or_echo,missing_phase15_uidesk,qemu_rc=124` |
-| E06 | `pc` | `4096M` | 1 | `1920x1080` / `1920x1080` | `esp-virtio` | `ps2` | **PASS** | 49 | 1 | 1 | 1 | 1 | 1 | 1 | `ok` (`i440fx` + 1 CPU + FullHD + VirtIO Faz 15) |
-| E07 | `q35` | `1024M` | 4 | `800x600` / `800x600` | `esp-ahci-foreign` | `xhci` | **FAIL** | 124 | 1 | 0 | 0 | 1 | 1 | 1 | `missing_shell_or_echo,missing_esp_uidesk,qemu_rc=124`; SHA-256 aynı |
-| E08 | `pc` | `1024M` | 4 | `1920x1080` / `1920x1080` | `esp-only` | `xhci` | **FAIL** | 124 | 1 | 0 | 0 | 1 | 1 | 1 | `missing_shell_or_echo,missing_esp_uidesk,qemu_rc=124` |
+> **QEMU/OVMF Sınırlamaları (dürüstlük notu):**
+> - **x2APIC MSR kipi (`M28`):** QEMU TCG (KVM olmadan) `CPUID.01H:ECX[21]` (`x2apic`) bitini öykünmez; `M28` QEMU TCG altında seyrek çok soketli MADT + xAPIC SMP-4'ü doğrular. x2APIC MADT girdi ayrıştırması ve geçersiz yayın ID (`0xFF` / `0xFFFFFFFF`) filtrelemesi `os/libs/boot_parse/src/acpi.sq` birim testleriyle doğrulanmıştır.
+> - **4K (`3840x2160`) doğrusal GOP (`M31`):** Ubuntu 24.04 OVMF 4M (`QemuVideoDxe`) doğrusal GOP tablosu en yüksek `2560x1600` çözünürlüğünü destekler (`3840x2160` EDID verildiğinde OVMF `1280x800`'e düşer; çekirdek her iki durumda da sorunsuz açılır). `M31` gerçek `2560x1600` (16 MiB tampon) GOP kipini `screendump` PPM ile doğrular.
+> - **ACPI RSDP v0 / XSDT yokluğu:** OVMF her zaman ACPI 2.0 RSDP+XSDT üretir; çekirdekteki `RSDT` yedeği (`acpi_live.sq`) ve `parse_rsdt` / `parse_rsdp(rev=0)` ayrıştırıcısı `boot_parse` birim testleriyle doğrulanmıştır.
+> - **USB Hub arkasında klavye (`M35`):** xHCI sürücüsü hub'ları numaralandırır (route string, TT bilgisi); `M35` hub arkasındaki klavyenin `XHCI_HID_KBD_OK ... route=0x<sıfırdan farklı>` ile bağlandığını ve `hubs=1` raporlandığını doğrular.
 
 ---
 
-## 5. Başarısızlık Analizi ve En Küçük Kombinasyonlar
+## 3. Çekirdekte Bulunan ve Düzeltilen Gerçek-PC Hataları (G7)
 
-### 5.1 Gerçek Çekirdek / Bring-Up Sınırlaması: xHCI USB Klavye Girdisi (`rc=124`)
-
-- **En küçük başarısız kombinasyon:** `M06` — `q35, 1024M, 2 CPU, 1024x768, esp-only, xhci` (ve `pc` karşılığı `M11` — `pc, 2048M, 2 CPU, 1024x768, esp-only, xhci`).
-- **Gözlenen log (`M06` / `M11`):**
-  ```text
-  XHCI_READY_OK slot=1 ports=1 scratch=0 bm=restored
-  ...
-  SHELL_READY
-  ```
-- **Belirti:** Açılış, GOP, SMP ve `XHCI_READY_OK` kontrolleri sorunsuz geçer; `SHELL_READY` yazdırılır. Ardından QEMU monitor `sendkey` ile gönderilen tuşlar kabuğa (`echo mat_ok`) ulaşmaz ve `timeout 180` (`rc=124`) ile sonlanır.
-- **Neden:** `os/kernel/src/xhci_live.sq`, QEMU xHCI (`VID=0x1B36`) gördüğünde `USBLEGSUP` devrini ve `Enable Slot` başlatmasını yapıp denetleyiciyi durdurur (`bm=restored`), ancak çalışan bir HID interrupt-ring klavye sürücüsü kurulu değildir.
-- **Gerçek PC çıkarımı:** İlk fiziksel PC denemesinde `\SQDIR001\XHCI.ON` dosyasını **oluşturmayın** ve BIOS'ta USB Legacy / PS/2 klavye öykünmesini açık bırakın.
-
-### 5.2 İlk Çalıştırmada Düzeltilen Harness Hataları (Çekirdek Hatası Değil)
-
-1. **`M03` / `M08` (`esp-virtio`, ilk koşuda `rc=29`):**
-   - `build_virtio_disk` ilk sürümünde `build/esp_files/SQDIR001/` içindeki **19** ELF'i `disk.img`'e paketledi. `os/kernel/src/elf_disk.sq:487` sektör 32 (`SQDIR001`) için `1 <= count <= 15` sınırı koyduğundan `[ERR] init ELF64 disk load failed: invalid SQDIR001 entry count` döndü.
-   - `phase15_test.sh`'teki gibi tam **9** program paketlenecek şekilde düzeltildi; yeniden koşuda `M03` ve `M08` **PASS** verdi.
-2. **`M05` / `M12` (`q35` + `esp-ahci-foreign`, ilk koşuda `rc=1`, boş log):**
-   - `q35` üzerinde varsayılan `-drive format=raw,file=$ESP_IMG,snapshot=on` `ide.0` yuvasını doldurduğu için `-device ide-hd,drive=ah0,bus=ide.0` çakıştı (`Can't create IDE unit 1, bus supports only 1 units`).
-   - `q35` için `bus=ide.1` olarak düzeltildi; yeniden koşuda `M05` **PASS** verdi (`M12` ise yalnızca yukarıdaki `xhci` sınırlaması nedeniyle `rc=124` verdi).
+1. **[P0] ACPI 1.0 FADT Revizyon 1 (`IAPC_BOOT_ARCH = 0`) Üzerinde PS/2 Klavyenin Kapanması (`M17`, `M20`, `M25`, `M29`):**
+   - **Kök neden:** ACPI 6.5 §5.2.9.3'e göre `IAPC_BOOT_ARCH` alanı FADT Revizyon 1'de tanımsızdır (0). `pc` (`i440fx` PIIX4) ve eski BIOS'lu gerçek PC'ler FADT Rev 1 ürettiğinden, `i8042_acpi_allows_probe` bit 1 = 0 görünce `I8042_ABSENT_ACPI` döndürüp `ui_live` PS/2 klavye okumasını kapatıyordu.
+   - **Düzeltme:** `boot_parse/src/acpi.sq` (`FadtInfo.fadt_revision`), `hw_model/src/xhci.sq` (`i8042_acpi_allows_probe_rev`), `acpi_live.sq` ve `ui_live.sq` güncellendi: `fadt_revision >= 2` ise `IAPC_BOOT_ARCH` bit 1 bağlayıcıdır (`q35,i8042=off` hâlâ `0x64`'e hiç dokunmadan `I8042_ABSENT_ACPI` döner); `fadt_revision < 2` ise yalnızca kayan veriyolu (`0xFF`) korumasıyla güvenli yoklama yapılır.
+2. **[P0] xHCI Çoklu Port Taraması Eksikliği (`M33`, `M34`):**
+   - **Kök neden:** `xhci_live.sq` yalnızca ilk bağlı kök-hub portunu yoklayıp klavye değilse `kbd=none` diyerek çıkıyordu; port 1'de fare (`usb-mouse`) veya tablet (`usb-tablet`) varsa port 2'deki `usb-kbd` bulunamıyordu.
+   - **Düzeltme:** `xhci_live.sq` tüm bağlı kök-hub portlarını sırayla tarar, klavye olmayan aygıtların slotunu `Disable Slot` (TRB 10) ile serbest bırakır, USB hub (`bDeviceClass == 9`) sayısını (`hubs=N`) raporlar ve sonraki porttaki `usb-kbd`'yi bağlar.
+3. **[P1] Klavyesiz Açılışta Yanıltıcı `KBD_PS2_FALLBACK_OK` Mesajı (`M36`):**
+   - **Kök neden:** `main.sq`, `ps2_present == false` ve `xhci_kbd_state_pa == 0` iken bile `KBD_PS2_FALLBACK_OK` yazdırıyordu.
+   - **Düzeltme:** `main.sq` artık PS/2 yokken ve hiçbir xHCI klavye bağlanmamışken (xHCI denetleyici yok, yoklama hatası, ya da denetleyici var ama klavye yok) açıkça `[WARN] KBD_NONE (no PS/2 i8042 and no xHCI HID keyboard detected)` yazdırır.
+4. **[P1] Eski CPU'larda `CPUID(7,0)` Korunmasız Okuması (`main.sq`) ve RSDP v0 / XSDT Yokluğu (`acpi_live.sq`, `boot_parse`):**
+   - `CPUID(0,0).eax >= 7` kontrolü eklendi; `walk_acpi` artık `rsdp.revision == 0` veya `xsdt_addr == 0` olduğunda `parse_rsdt` ile 32-bit `RSDT` tablosuna düşer; `parse_madt` geçersiz yayın APIC kimliklerini (`0xFF` ve `0xFFFFFFFF`) yoksayar.
 
 ---
 
-## 6. Yeniden Çalıştırma Komutları
+## 4. Temel 12 Kombinasyon (`--suite 12`, `M01`–`M12`) ve Köşe Kombinasyonları (`E01`–`E08`)
+
+- `--suite 12` (`M01`–`M12`): Kapı alt kümesi `M01,M03,M06,M11,M12` dahil xHCI (`M06`, `M11`, `M12`) ve PS/2 satırları aktif çekirdekte yeşil geçer.
+- `--suite expanded` (`E01`–`E08`): Ek düşük RAM / yüksek RAM / `pc` / `q35` köşe kombinasyonları.
+
+---
+
+## 5. Yeniden Çalıştırma Komutları
 
 ```sh
-# 12 temsilci kombinasyon:
-wsl -d Ubuntu -- bash -lc "cd /mnt/d/projeler/siqod-ag2b && bash os/tools/matrix_test.sh --suite 12"
+# Kapı donanım matrisi (5 çekirdek satır):
+bash os/tools/matrix_test.sh --suite 12 --only M01,M03,M06,M11,M12 --work-dir "$(mktemp -d)"
 
-# Genişletilmiş 8 köşe kombinasyon:
-wsl -d Ubuntu -- bash -lc "cd /mnt/d/projeler/siqod-ag2b && bash os/tools/matrix_test.sh --suite expanded"
+# Gerçek-PC hazırlık matrisi (26 yeni satır: M13..M38):
+bash os/tools/matrix_test.sh --suite realpc --work-dir "$(mktemp -d)"
 
-# Tekil kombinasyon tekrarı (örnek: M06):
-wsl -d Ubuntu -- bash -lc "cd /mnt/d/projeler/siqod-ag2b && bash os/tools/matrix_test.sh --suite 12 --only M06"
+# Tekil veya grup koşusu (örnek: USB ve yabancı diskler):
+bash os/tools/matrix_test.sh --suite realpc --only M33,M34,M35,M36,M37,M38 --work-dir "$(mktemp -d)"
 ```
