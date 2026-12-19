@@ -17,6 +17,13 @@ priv ascii:List[Bool]
 priv first:List[Bool]
 // No loops: the backtracking matcher decides it (a step budget, and the Pike VM when that is out).
 priv simple:Bool
+// No loop body can match the empty text: the bounded backtracker decides it (`run_bt`), by the states it has been in; its code has the loops as splits and jumps.
+priv bt:Bool
+// For `run_bt`: the number of each split op in the visited table, -1 for the other ops, and how many there are.
+priv vidx:List[Int]
+priv nvis:Int
+// How many searches of a short text this pattern has had (a pattern that is used again and again on short texts, lines of a log, gets the DFA from them on: see `dfa_wanted`).
+priv uses:Atomic[Int]
 // The first op after `Save(0)` is `^`: from a start past 0 nothing can match.
 priv anch:Bool
 // The program and its classes as numbers for the matcher of the interpreter (`fastk.sys_text`, item 9.694); see `selfhost/src/hostregex.sq` for the layout.
@@ -84,14 +91,23 @@ var ops:List[regex.Op]=[regex.Op.Save(0)]
 regex.emit(tree,mut ops)?
 ops.push(regex.Op.Save(1))
 ops.push(regex.Op.Done)
-regex.finish(ops,p.classes,p.groups,p.names)
+regex.finish(ops,p.classes,p.groups,p.names,not regex.empty_loop(tree))
 }
 // The compiled form: the ops, and what the matchers derive from them once.
-fn finish(ops:List[regex.Op],classes0:List[(Bool,List[(Int,Int)])],groups:Int,names:List[(Str,Int)])->Res[regex.Regex,Str]{
+fn finish(ops:List[regex.Op],classes0:List[(Bool,List[(Int,Int)])],groups:Int,names:List[(Str,Int)],bt0:Bool)->Res[regex.Regex,Str]{
 // A class of more than 16 ranges is sorted and made disjoint, so that `in_class` can search it.
 var classes:List[(Bool,List[(Int,Int)])]=[]
 for(negated,ranges)in classes0{
 classes.push((negated,if ranges.len()>16{regex.merged(false,ranges)}else{ranges}))
+}
+// A program with the ops of an empty-bodied loop (`Skip`, `Enter`) is the Pike VM's alone, whatever the tree said.
+var bt=bt0
+for op in ops{
+match op{
+Skip(_,_)=>bt=false
+Enter=>bt=false
+_=>{}
+}
 }
 var code:List[Int]=List.with_capacity(3*ops.len())
 var simple=true
@@ -119,17 +135,30 @@ code.push(3)
 code.push(x)
 code.push(y)
 }
-Loop(body,out,_)=>{
+Loop(body,out,greedy)=>{
 simple=false
+if bt{
+// No body here is empty, so a loop is a choice: the body first when greedy, what follows first when lazy.
+code.push(3)
+code.push(if greedy{body}else{out})
+code.push(if greedy{out}else{body})
+}else{
 code.push(4)
 code.push(body)
 code.push(out)
 }
+}
 Back(top)=>{
 simple=false
+if bt{
+code.push(6)
+code.push(top)
+code.push(0)
+}else{
 code.push(5)
 code.push(top)
 code.push(0)
+}
 }
 Jump(x)=>{
 code.push(6)
@@ -211,9 +240,40 @@ ascii.push(hit!=negated)
 }
 }
 }
+if bt and not simple{
+// A greedy loop over one character (`[^ ]+`, `\\d*`, `.*`, `a+`) is one op that takes the whole run at once: kind 17, the consuming op is the next one.
+for pc in 0..ops.len(){
+match ops[pc]{
+Loop(body,out,greedy)=>{
+if greedy and body==pc+1 and out==pc+3 and pc+2<ops.len()and ops[pc+2]==regex.Op.Back(pc){
+let single=match ops[pc+1]{
+One(_)=>true
+Any=>true
+In(_)=>true
+_=>false
+}
+if single{
+code[3*pc]=17
+}
+}
+}
+_=>{}
+}
+}
+}
+var vidx:List[Int]=List.with_capacity(ops.len())
+var nvis=0
+for pc in 0..ops.len(){
+if bt and not simple and(code[3*pc]==3 or code[3*pc]==17){
+vidx.push(nvis)
+nvis+=1
+}else{
+vidx.push(-1)
+}
+}
 let first=regex.first_bytes(ops,classes)
 let anch=ops.len()>1 and ops[1]==regex.Op.Begin
-ok(regex.Regex{ops:ops,classes:classes,groups:groups,code:code,ascii:ascii,first:first,simple:simple,anch:anch,kprog:if kern{regex.kernel_program(ops,classes,groups,first,anch)}else{[]},pool:Shared.new(none),limit:regex.DFA_LIMIT,least:-1,lit:regex.prefix(ops),names:names,kern:kern,dfa:dfa})
+ok(regex.Regex{ops:ops,classes:classes,groups:groups,code:code,ascii:ascii,first:first,simple:simple,bt:bt,uses:Atomic.new(0),vidx:vidx,nvis:nvis,anch:anch,kprog:if kern{regex.kernel_program(ops,classes,groups,first,anch)}else{[]},pool:Shared.new(none),limit:regex.DFA_LIMIT,least:-1,lit:regex.prefix(ops),names:names,kern:kern,dfa:dfa})
 }
 // The numbers the matcher of the interpreter reads (`selfhost/src/hostregex.sq`): the header, the first-byte set as four words, four numbers to an op, the classes.
 fn kernel_program(ops:List[regex.Op],classes:List[(Bool,List[(Int,Int)])],groups:Int,first:List[Bool],anch:Bool)->List[Int]{
@@ -554,10 +614,20 @@ regex.Match{start:d.ms,end:d.me,text:text.byte_slice(d.ms,d.me),spans:if self.gr
 }
 // Whether a search of a text of `n` bytes is worth a DFA: the Pike VM and the matcher of the interpreter are fast enough on a short text, and a program with no loop is run by backtracking at 25 MB/s and more.
 fn dfa_wanted(self,n:Int)->Bool{
-if self.ops.len()>regex.DFA_MAX_OPS or n<(if self.least>=0{self.least}else if self.simple{16384}else{96})or not self.dfa or fastk.sys_on(0)==1{
+if self.ops.len()>regex.DFA_MAX_OPS or not self.dfa or fastk.sys_on(0)==1{
 return false
 }
-true
+if self.least>=0{
+return n>=self.least
+}
+if self.simple{
+return n>=16384
+}
+if n>=96{
+return true
+}
+// A short text: the backtracker is quick when the text matches, but a text that does not (or a search that tries many starts) costs it more than the DFA's scan, which is paid for by building the DFA (about a hundred microseconds), so only a pattern used many times on short texts gets it.
+self.bt and n>=32 and self.uses.add(1)>=regex.WARM
 }
 // The DFA kept from the last call (one at a time: a call that finds it taken makes its own).
 fn take(self)->regex.Dfa{
@@ -586,16 +656,17 @@ if e==-1{
 return false
 }
 if e>=0{
-if not d.has_rv{
+if not d.has_rv and not self.anch{
 d.rv=regex.auto_reverse(d.fw,self.limit/4)
 d.has_rv=true
 }
-let s=d.rv.scan_r(text,from,e)
+// A pattern that begins with `^` begins its match at 0.
+let s=if self.anch{0}else{d.rv.scan_r(text,from,e)}
 if s>=0{
 d.ms=s
 d.me=e
 if caps and self.groups>1{
-match self.run(text,s){
+match self.run_span(text,s,e){
 some(sp)=>d.spans=sp
 none=>d.spans=[s,e]
 }
@@ -615,6 +686,19 @@ true
 none=>false
 }
 }
+// The spans of the match that begins at `s` and ends at `e`, which the DFA found: the backtracker looks at that stretch alone.
+fn run_span(self,text:Str,s:Int,e:Int)->Opt[List[Int]]{
+if self.bt and not self.simple and self.nvis*(e-s+1)<=regex.BT_CELLS and fastk.sys_on(0)!=1{
+let r=self.run_bt(text,s,text.byte_len(),e)
+if r.is_empty(){
+return none
+}
+if r[0]!=-2{
+return some(r)
+}
+}
+self.run(text,s)
+}
 // The spans of the leftmost-first match that starts at byte `from` or later.
 fn run(self,text:Str,from:Int)->Opt[List[Int]]{
 if self.kern and fastk.sys_on(0)==1{
@@ -628,6 +712,15 @@ return some(r)
 let n=text.byte_len()
 if self.simple{
 let r=self.run_back(text,from,n)
+if r.is_empty(){
+return none
+}
+if r[0]!=-2{
+return some(r)
+}
+}
+if self.bt and not self.simple and n-from<regex.BT_SPAN and self.nvis*(n-from+1)<=regex.BT_CELLS{
+let r=self.run_bt(text,from,n,n)
 if r.is_empty(){
 return none
 }
@@ -692,6 +785,244 @@ return found
 prev=c
 pos+=len
 }
+}
+// The leftmost-first match that starts at byte `from` or later, for a program none of whose loops has an empty body, by backtracking in the order of priority with a table of the
+// states (a split and a place in the text) that were left with no match: a state that was left is not tried again, so the work is at most the number of splits times the number of places, and the
+// groups are those of the Pike VM. Places past `lim` are not looked at (the DFA knows the match ends by there). The spans, an empty list for no match, `[-2]` for an op it does not know.
+fn run_bt(self,text:Str,from:Int,n:Int,lim:Int)->List[Int]{
+let w=lim-from+1
+var vis:Buf[U8]=Buf.new(self.nvis*w)
+var stack:Buf[Int]=Buf.new(96)
+var caps:List[Int]=[-1]*(2*self.groups)
+let first=self.first
+let skip=first.len()>0
+let code=self.code
+let vidx=self.vidx
+let ascii=self.ascii
+let table=ascii.len()>0
+var start=from
+while start<=lim{
+if skip{
+while start<n{
+let b=text.byte_at(start)
+if b>=128 or first[b]{
+break
+}
+start+=1
+}
+if start>=n or start>lim{
+return[]
+}
+}
+if self.anch and start>0{
+return[]
+}
+caps[0]=start
+var sp=0
+var pc=1
+var pos=start
+var state=-1
+while state<0{
+let k=code[3*pc]
+let a=code[3*pc+1]
+var ok=true
+if k<=2{
+if pos>=lim{
+ok=false
+}else{
+let b=text.byte_at(pos)
+if b<128{
+let hit=if k==0{b==a}else if k==1{b!=10}else if table{ascii[a*128+b]}else{self.in_class(a,b)}
+if hit{
+pc+=1
+pos+=1
+}else{
+ok=false
+}
+}else{
+let d=regex.decode(text,pos)
+let hit=if k==0{d.0==a}else if k==1{d.0!=10}else{self.in_class(a,d.0)}
+if hit and pos+d.1<=lim{
+pc+=1
+pos+=d.1
+}else{
+ok=false
+}
+}
+}
+}else if k==3{
+let cell=vidx[pc]*w+pos-from
+if vis[cell]!=0{
+ok=false
+}else{
+vis[cell]=1
+if sp+3>stack.len(){
+var bigger:Buf[Int]=Buf.new(2*stack.len())
+bigger.copy_from(0,stack,0,sp)
+stack=bigger
+}
+stack[sp]=0
+stack[sp+1]=code[3*pc+2]
+stack[sp+2]=pos
+sp+=3
+pc=a
+}
+}else if k==6{
+pc=a
+}else if k==7{
+if sp+3>stack.len(){
+var bigger:Buf[Int]=Buf.new(2*stack.len())
+bigger.copy_from(0,stack,0,sp)
+stack=bigger
+}
+stack[sp]=1
+stack[sp+1]=a
+stack[sp+2]=caps[a]
+sp+=3
+caps[a]=pos
+pc+=1
+}else if k==17{
+// A greedy run of one character class from `pos`: the states of the loop are marked as the run goes, the choices to leave it at each place are one entry on the stack (the last place first).
+let cell=vidx[pc]*w+pos-from
+if vis[cell]!=0{
+ok=false
+}else{
+vis[cell]=1
+let ck=code[3*pc+3]
+let ca=code[3*pc+4]
+let lo=pos
+var cur=pos
+var wide=false
+var go=true
+while go{
+if cur>=lim{
+go=false
+}else{
+let b=text.byte_at(cur)
+if b>=128{
+go=false
+wide=true
+}else{
+let hit=if ck==0{b==ca}else if ck==1{b!=10}else if table{ascii[ca*128+b]}else{self.in_class(ca,b)}
+if hit and vis[cell+cur+1-lo]==0{
+vis[cell+cur+1-lo]=1
+cur+=1
+}else{
+go=false
+}
+}
+}
+}
+if sp+6>stack.len(){
+var bigger:Buf[Int]=Buf.new(2*stack.len()+6)
+bigger.copy_from(0,stack,0,sp)
+stack=bigger
+}
+if cur>lo{
+stack[sp]=2+lo
+stack[sp+1]=code[3*pc+2]
+stack[sp+2]=cur-1
+sp+=3
+}
+if wide{
+stack[sp]=0
+stack[sp+1]=code[3*pc+2]
+stack[sp+2]=cur
+sp+=3
+pc+=1
+}else{
+pc=code[3*pc+2]
+}
+pos=cur
+}
+}else if k==8{
+if pos==0{
+pc+=1
+}else{
+ok=false
+}
+}else if k==9{
+if pos==n{
+pc+=1
+}else{
+ok=false
+}
+}else if k==10{
+let prev=if pos>0{text.byte_at(pos-1)}else{-1}
+let cur=if pos<n{regex.decode(text,pos).0}else{-1}
+if(regex.is_word(prev)!=regex.is_word(cur))==(a==1){
+pc+=1
+}else{
+ok=false
+}
+}else if k==13{
+if pos==0 or text.byte_at(pos-1)==10{
+pc+=1
+}else{
+ok=false
+}
+}else if k==14{
+if pos==n or text.byte_at(pos)==10{
+pc+=1
+}else{
+ok=false
+}
+}else if k==15{
+let prev=regex.before(text,pos)
+let cur=if pos<n{regex.decode(text,pos).0}else{-1}
+if(regex.is_uword(prev)!=regex.is_uword(cur))==(a==1){
+pc+=1
+}else{
+ok=false
+}
+}else if k==11{
+state=1
+}else{
+state=2
+}
+if not ok{
+var again=true
+while again{
+if sp==0{
+state=0
+again=false
+}else{
+let t=stack[sp-3]
+if t==1{
+sp-=3
+caps[stack[sp+1]]=stack[sp+2]
+}else if t==0{
+sp-=3
+pc=stack[sp+1]
+pos=stack[sp+2]
+again=false
+}else{
+let h=stack[sp-1]
+pc=stack[sp-2]
+pos=h
+if h-1<t-2{
+sp-=3
+}else{
+stack[sp-1]=h-1
+}
+again=false
+}
+}
+}
+}
+}
+if state==1{
+return caps
+}
+if state==2{
+return[-2]
+}
+if start>=n{
+break
+}
+start+=if text.byte_at(start)<128{1}else{regex.width(text,start)}
+}
+[]
 }
 // The leftmost-first match that starts at byte `from` or later, for a program with no loops, by backtracking in the order of priority: the spans, an empty list
 // for no match, or `[-2]` when a start took more steps than the budget (the caller then runs the Pike VM, which has no such limit).
@@ -1143,6 +1474,12 @@ s
 const DFA_LIMIT:Int=2097152
 // The number of ops past which no DFA is built (the sets of threads would be long).
 const DFA_MAX_OPS:Int=20000
+// The most states `run_bt` keeps a table of (one byte each): a text with more places than this over the splits of the pattern goes to the Pike VM.
+// The most bytes of text the backtracker is given when it searches to the end of the text (one call per match of `find_all` must not clear a table the size of the text).
+const BT_SPAN:Int=2048
+const BT_CELLS:Int=131072
+// The searches of a short text after which a pattern with loops uses the DFA.
+const WARM:Int=64
 struct Auto{
 rev:Bool
 // The program: for each node its kind (the ops of `Regex`, 20 for a node that takes a byte, 21 for the guard that begins a search at a place that starts a character), two operands, whether a loop is greedy,
@@ -2041,6 +2378,30 @@ AtWord(_)=>true
 LineStart=>true
 LineEnd=>true
 UWord(_)=>true
+}
+}
+// Whether a loop in the tree can go round more than once on a body that matches the empty text: such a program needs the Pike VM's marks of the loops entered.
+fn empty_loop(node:regex.Node)->Bool{
+match node{
+Seq(items)=>{
+for x in items{
+if regex.empty_loop(x){
+return true
+}
+}
+false
+}
+Alt(items)=>{
+for x in items{
+if regex.empty_loop(x){
+return true
+}
+}
+false
+}
+Rep(x,_,most,_)=>(most<0 or most>1)and regex.nullable(x[0])or regex.empty_loop(x[0])
+Group(x,_)=>regex.empty_loop(x[0])
+_=>false
 }
 }
 fn emit(node:regex.Node,mut ops:List[regex.Op])->Res[(),Str]{
