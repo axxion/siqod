@@ -46,7 +46,7 @@ Map: `Map.new()` `len()` `m[k]` (panics if absent: it is not 0, only `m[k]+=d` s
 Keys that collide on purpose cannot slow a `Map` or `Set`: hashes are the same on every run, and when an insert would sit more than 128 slots from its home slot the table becomes a balanced tree on the order of the keys (log n comparisons whatever the hashes are, also when `Eq` makes every hash 0). Order and form stay.
 `OrdMap[K,V]`: a `Map` that iterates in insertion order (an overwritten key keeps its place): the same calls and `m[k]`, `m[k]=v`, `m[k]+=d`; `remove` is slower. `m[k]+=[x]` on a `Map[K,List[T]]` starts the key at `[]` for any `T`.
 Traits of the three collections (5.12b): `Eq` (maps and sets by content whatever the fill order; an `OrdMap` also by order), `Show` (`{"a": 1}`, `{1, 2}`), `Hash`, `Clone` and `Json`, each when the parts have it, so `@derive(Eq, Show, Json, Clone)` works on a struct with such fields; `Json` is an object for `Str` keys and a list of `[key, value]` pairs otherwise, a `Set` an array.
-Set: `Set.new()` `len()` `contains(x)` `insert(x)->Bool` `remove(x)->Bool` `to_list()`.
+Set: `Set.new()` `len()` `contains(x)` `insert(x)->Bool` `remove(x)->Bool` `to_list()` `is_valid()` (`Map`, `OrdMap`).
 
 `Bytes`: `s.to_bytes()`, `Bytes.of([0,255])`, `b[i]` (an `Int`), `b[a..b]`, `len()`, `plus(c)`, `text()->Opt[Str]`, `comptime embed("f.png")`. `Buf[T]` (packed `U8`, `F32`, ...; mutable): `Buf.new(n)`, `b[i]=x`, `b[a..b]`, `fill(x)`, `to_bytes()` (a `Buf[U8]` shares its bytes; any other element type gives its little-endian byte image in new `Bytes`: `Buf[U32]` of `[258]` is `[2, 1, 0, 0]`, a float as its IEEE 754 bits).
 
@@ -82,7 +82,7 @@ some(1) some(3) 2 1
 
 ```
 new() with_capacity(n) from_list(xs) len() is_empty() capacity() push_back(x) push_front(x) pop_back()->Opt pop_front()->Opt front()->Opt back()->Opt
-get(i)->Opt get_or(i, d) set(i, x)->Bool insert(i, x)->Bool remove(i)->Opt (O(len)) truncate(n) clear() extend(xs) retain(|x| keep) for_each(|x| ..) to_list() contains(x) d[i]
+get(i)->Opt get_or(i, d) set(i, x)->Bool insert(i, x)->Bool remove(i)->Opt (O(len)) truncate(n) clear() extend(xs) retain(|x| keep) for_each(|x| ..) to_list() contains(x) d[i] is_valid()
 ```
 `==`, `Hash` and `Show` go by the values front to back (not by where the ring starts); `clone()` copies. A position out of range is `none` or `false`; only `d[i]` traps.
 
