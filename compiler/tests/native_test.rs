@@ -491,6 +491,26 @@ fn a_program_that_crashes_before_it_starts_is_reported_as_such_and_kept() {
         o.stdout,
         o.stderr
     );
+    // started by the compiler itself, with no shell between (the status is the program's own)
+    assert!(o.stderr.contains("started directly, with no shell"), "{}", o.stderr);
     let path = o.stderr.split("left at `").nth(1).and_then(|r| r.split('`').next()).unwrap_or_else(|| panic!("no path: {}", o.stderr));
     assert!(dir.join(path).is_file(), "{path} is not kept");
+}
+
+// ---- the test programs are started without a shell, and without a variable the system sets
+
+/// A sandbox that hands on a nearly empty environment (no `OS`, no `PATH`): the target of the build is the system's own, so the program is built, started and run natively all the same.
+#[test]
+fn a_nearly_empty_environment_still_builds_and_runs_natively() {
+    let dir = project(SRC);
+    let mut c = std::process::Command::new(common::siq());
+    c.current_dir(&dir).args(["test", "t.sq", "--native"]).env_clear();
+    for k in ["SystemRoot", "TEMP", "TMP", "HOME", "TMPDIR"] {
+        if let Some(v) = std::env::var_os(k) {
+            c.env(k, v);
+        }
+    }
+    let o = common::out_of(common::output_within(&mut c).unwrap());
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert_eq!(o.stdout.matches(", native)").count(), 4, "{}{}", o.stdout, o.stderr);
 }
