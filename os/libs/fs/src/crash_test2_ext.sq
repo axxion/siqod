@@ -1,0 +1,292 @@
+// crash_test2_ext: crash-interruption tests, reference model, nested recovery crashes, and mutant killers
+// for `cas_fs2` items 9.795 (scrub) and 9.772 (snapshots, rollback, quotas, crash-safe mark-and-sweep GC).
+use std.bytebuf
+use pkg.block_dev
+use pkg.cas_fs
+use pkg.cas_fs2
+use pkg.cas_fs2_ops
+use pkg.cas_fs2_scrub
+use pkg.cas_fs2_fsck
+use pkg.crash_test
+use pkg.sim_dev
+@derive(Eq,Show)
+pub struct RefSnap{
+pub name:Str
+pub files:List[crash_test.MFile]
+}
+@derive(Eq,Show)
+pub struct RefState{
+pub files:List[crash_test.MFile]
+pub snaps:List[RefSnap]
+pub quota:cas_fs2.Quota
+}
+fn fill_e(n:Int,seed:Int)->Bytes{
+var b=bytebuf.new()
+var i=0
+while i<n{
+b.push((seed*43+i*17+9)&0xFF)
+i+=1
+}
+b.finish()
+}
+fn sorted_mfiles[D:block_dev.BlockDevice](dev:D,fs:cas_fs2.Fs2)->Res[List[crash_test.MFile],Str]{
+var names=cas_fs2.list_files(fs)
+names.sort()
+var out:List[crash_test.MFile]=[]
+for nm in names{
+let d=cas_fs2.read_file(dev,fs,nm)?
+out.push(crash_test.MFile{name:nm,data:d})
+}
+ok(out)
+}
+pub fn observe_ref[D:block_dev.BlockDevice](dev:D,fs:cas_fs2.Fs2)->Res[RefState,Str]{
+let files=sorted_mfiles(dev,fs)?
+var snames=cas_fs2_ops.list_snapshots(fs)
+snames.sort()
+var snaps:List[RefSnap]=[]
+for sn in snames{
+var fnames=cas_fs2_ops.list_snapshot_files(dev,fs,sn)?
+fnames.sort()
+var sfiles:List[crash_test.MFile]=[]
+for fnm in fnames{
+let d=cas_fs2_ops.read_snapshot_file(dev,fs,sn,fnm)?
+sfiles.push(crash_test.MFile{name:fnm,data:d})
+}
+snaps.push(RefSnap{name:sn,files:sfiles})
+}
+ok(RefState{files:files,snaps:snaps,quota:fs.quota})
+}
+/// Check every recorded write/flush boundary in `sim.snaps[from_snap..]` against `before` and `after` (plus `fsck`).
+/// Returns the number of post-crash images verified, or an error on the first violation.
+pub fn verify_cut_boundaries(sim:sim_dev.SimBlockDevice,from_snap:Int,before:RefState,after:RefState,seed:Int,imgs_per_snap:Int,label:Str)->Res[Int,Str]{
+let cfg=sim_dev.cfg_cache(seed)
+var checked=0
+var si=from_snap
+while si<sim.snaps.len(){
+let s=sim.snaps[si]
+var j=0
+while j<imgs_per_snap{
+let img=sim_dev.crash_image(s.durable,s.pending,sim_dev.mix(seed,si*97+j+1),cfg)
+let d=sim_dev.restart(img)
+let ck=cas_fs2_fsck.fsck(d)
+if not ck.ok{
+return err("{label}: fsck failed at snap {si} img {j}: {ck.errors}")
+}
+let m=match cas_fs2.mount(d){
+ok(x)=>x
+err(e)=>return err("{label}: mount failed at snap {si} img {j}: {e}")
+}
+let got=match observe_ref(d,m){
+ok(x)=>x
+err(e)=>return err("{label}: observe_ref failed at snap {si} img {j}: {e}")
+}
+if got!=before and got!=after{
+return err("{label}: mixed/unexpected state at snap {si} img {j} (gen {m.generation})")
+}
+checked+=1
+j+=1
+}
+si+=1
+}
+ok(checked)
+}
+@sim(once)
+test"crash2_ext: every-write-boundary power cuts during create_snapshot, rollback_snapshot, delete_snapshot, and set_quota"{
+var sim=sim_dev.new_sim(160,sim_dev.cfg_cache(19)).unwrap()
+var fs=cas_fs2.format(mut sim).unwrap()
+cas_fs2.put_file(mut sim,mut fs,"a",fill_e(400,1)).unwrap()
+cas_fs2.put_file(mut sim,mut fs,"b",fill_e(550,2)).unwrap()
+sim.record=true
+// 1. set_quota
+var st0=observe_ref(sim,fs).unwrap()
+var from=sim.snaps.len()
+cas_fs2_ops.set_quota(mut sim,mut fs,cas_fs2.Quota{max_files:10,max_bytes:10000,max_blocks:40}).unwrap()
+var st1=observe_ref(sim,fs).unwrap()
+assert st0!=st1
+assert verify_cut_boundaries(sim,from,st0,st1,101,3,"set_quota").unwrap()>10
+// 2. create_snapshot
+st0=st1
+from=sim.snaps.len()
+cas_fs2_ops.create_snapshot(mut sim,mut fs,"ws-1").unwrap()
+st1=observe_ref(sim,fs).unwrap()
+assert st0!=st1
+assert verify_cut_boundaries(sim,from,st0,st1,102,3,"create_snapshot").unwrap()>10
+// Mutate workspace before rollback
+cas_fs2.put_file(mut sim,mut fs,"a",fill_e(300,9)).unwrap()
+cas_fs2.delete_file(mut sim,mut fs,"b").unwrap()
+cas_fs2.put_file(mut sim,mut fs,"c",fill_e(200,8)).unwrap()
+// 3. rollback_snapshot
+st0=observe_ref(sim,fs).unwrap()
+from=sim.snaps.len()
+cas_fs2_ops.rollback_snapshot(mut sim,mut fs,"ws-1").unwrap()
+st1=observe_ref(sim,fs).unwrap()
+assert st0!=st1
+assert verify_cut_boundaries(sim,from,st0,st1,103,3,"rollback_snapshot").unwrap()>10
+// 4. delete_snapshot
+st0=st1
+from=sim.snaps.len()
+cas_fs2_ops.delete_snapshot(mut sim,mut fs,"ws-1").unwrap()
+st1=observe_ref(sim,fs).unwrap()
+assert st0!=st1
+assert verify_cut_boundaries(sim,from,st0,st1,104,3,"delete_snapshot").unwrap()>10
+assert cas_fs2_fsck.fsck(sim).strict_ok
+}
+@sim(once)
+test"crash2_ext: every-write-boundary power cuts during multi-pass GC with retained snapshots and fragmentation"{
+var sim=sim_dev.new_sim(160,sim_dev.cfg_cache(23)).unwrap()
+var fs=cas_fs2.format(mut sim).unwrap()
+// Create fragmented layout: live blobs + snapshot-only blobs + garbage holes
+cas_fs2.put_file(mut sim,mut fs,"hole1",fill_e(900,1)).unwrap()
+cas_fs2.put_file(mut sim,mut fs,"live1",fill_e(800,2)).unwrap()
+cas_fs2.put_file(mut sim,mut fs,"snap_f",fill_e(700,3)).unwrap()
+cas_fs2_ops.create_snapshot(mut sim,mut fs,"s-keep").unwrap()
+cas_fs2.delete_file(mut sim,mut fs,"hole1").unwrap()
+cas_fs2.delete_file(mut sim,mut fs,"snap_f").unwrap()
+var i=0
+while i<5{
+cas_fs2.put_file(mut sim,mut fs,"churn",fill_e(950,20+i)).unwrap()
+i+=1
+}
+cas_fs2.delete_file(mut sim,mut fs,"churn").unwrap()
+cas_fs2.put_file(mut sim,mut fs,"live2",fill_e(600,7)).unwrap()
+let before=observe_ref(sim,fs).unwrap()
+sim.record=true
+let from=sim.snaps.len()
+let rep=cas_fs2_ops.gc(mut sim,mut fs).unwrap()
+assert rep.passes>=1 and rep.reclaimed>15
+let after=observe_ref(sim,fs).unwrap()
+assert before==after
+// Every single write boundary across ALL GC passes must mount cleanly, pass fsck, and equal `before`
+let n=verify_cut_boundaries(sim,from,before,after,205,3,"gc").unwrap()
+assert n>20
+assert cas_fs2_fsck.fsck(sim).strict_ok
+}
+@sim(once)
+test"crash2_ext: nested crash during mount_rw recovery healing leaves a valid, fsck-clean store"{
+var sim=sim_dev.new_sim(160,sim_dev.cfg_cache(31)).unwrap()
+var fs=cas_fs2.format(mut sim).unwrap()
+cas_fs2.put_file(mut sim,mut fs,"x",fill_e(400,1)).unwrap()
+cas_fs2_ops.create_snapshot(mut sim,mut fs,"s0").unwrap()
+let st_before=observe_ref(sim,fs).unwrap()
+sim.record=true
+let from=sim.snaps.len()
+cas_fs2.put_file(mut sim,mut fs,"y",fill_e(500,2)).unwrap()
+let st_after=observe_ref(sim,fs).unwrap()
+// Pick a mid-commit snapshot where phase 1 uberblocks landed (2 copies) and phase 2 has not flushed yet
+var nested_checked=0
+var si=from
+while si<sim.snaps.len(){
+let s=sim.snaps[si]
+let img=sim_dev.crash_image(s.durable,s.pending,sim_dev.mix(31,si*13+5),sim_dev.cfg_cache(31))
+var rec_dev=sim_dev.sim_from_image(img,sim_dev.cfg_cache(si+100))
+rec_dev.record=true
+let rfs=cas_fs2.mount_rw(mut rec_dev).unwrap()
+let r_after=observe_ref(rec_dev,rfs).unwrap()
+assert r_after==st_before or r_after==st_after
+// Now cut power AGAIN at every write boundary inside mount_rw healing!
+var nsi=0
+while nsi<rec_dev.snaps.len(){
+let ns=rec_dev.snaps[nsi]
+let nimg=sim_dev.crash_image(ns.durable,ns.pending,sim_dev.mix(99,nsi*7+si),sim_dev.cfg_cache(44))
+let nd=sim_dev.restart(nimg)
+assert cas_fs2_fsck.fsck(nd).ok
+let nm=cas_fs2.mount(nd).unwrap()
+let ngot=observe_ref(nd,nm).unwrap()
+assert ngot==r_after
+nested_checked+=1
+nsi+=1
+}
+si+=1
+}
+assert nested_checked>5
+}
+@sim(once)
+test"crash2_ext: randomized seeded workload mixing put, delete, snapshot, rollback, delete_snapshot, quota, gc, and scrub"{
+var seed=1
+var total_imgs=0
+while seed<=2{
+var sim=sim_dev.new_sim(160,sim_dev.cfg_cache(seed*17)).unwrap()
+var fs=cas_fs2.format_with(mut sim,8,5).unwrap()
+var names=["f0","f1","f2","f3"]
+var step=0
+while step<10{
+let r=sim_dev.mix(seed*100+step,7)
+let kind=r%8
+let nm=names[r%names.len()]
+let before=observe_ref(sim,fs).unwrap()
+sim.record=true
+let from=sim.snaps.len()
+if kind<=2{
+let _=cas_fs2.put_file(mut sim,mut fs,nm,fill_e(100+(r%700),step+seed*30))
+}else if kind==3{
+let _=cas_fs2.delete_file(mut sim,mut fs,nm)
+}else if kind==4{
+let _=cas_fs2_ops.create_snapshot(mut sim,mut fs,"s{step}")
+}else if kind==5{
+if fs.snapshots.len()>0{
+let sn=fs.snapshots[r%fs.snapshots.len()].name
+let _=cas_fs2_ops.rollback_snapshot(mut sim,mut fs,sn)
+}
+}else if kind==6{
+let _=cas_fs2_ops.gc(mut sim,mut fs)
+}else{
+if fs.snapshots.len()>2{
+let sn=fs.snapshots[0].name
+let _=cas_fs2_ops.delete_snapshot(mut sim,mut fs,sn)
+}else{
+let _=cas_fs2_scrub.scrub(mut sim,mut fs)
+}
+}
+let after=observe_ref(sim,fs).unwrap()
+let n=verify_cut_boundaries(sim,from,before,after,seed*50+step,2,"rand s={seed} step={step}").unwrap()
+total_imgs+=n
+step+=1
+}
+assert cas_fs2_fsck.fsck(sim).strict_ok
+seed+=1
+}
+assert total_imgs>80
+}
+test"crash2_ext: scrub repairs corrupted retained snapshot root copy B and refuses writes on read-only salvage mount"{
+var dev=block_dev.new_mem_dev(160).unwrap()
+var fs=cas_fs2.format(mut dev).unwrap()
+cas_fs2.put_file(mut dev,mut fs,"a",fill_e(400,1)).unwrap()
+let sn=cas_fs2_ops.create_snapshot(mut dev,mut fs,"s1").unwrap()
+block_dev.corrupt_bit(mut dev,sn.root_b,24).unwrap()
+assert not cas_fs2_fsck.fsck(dev).strict_ok
+// Read-only mount (via mount_salvage) does NOT write during scrub and reports unrepairable
+var ro_dev=block_dev.clone_with_fault(dev,none,false)
+let before_writes=ro_dev.total_writes
+var ro_fs=cas_fs2.mount_salvage(ro_dev).unwrap()
+let ro_rep=cas_fs2_scrub.scrub(mut ro_dev,mut ro_fs).unwrap()
+assert ro_dev.total_writes==before_writes and ro_rep.snap_roots_unrepairable==1
+// Writable mount repairs snapshot root copy B and fsck becomes strict_ok
+let rw_rep=cas_fs2_scrub.scrub(mut dev,mut fs).unwrap()
+assert cas_fs2_scrub.scrub_clean(rw_rep)and rw_rep.snap_roots_repaired==1
+assert cas_fs2_fsck.fsck(dev).strict_ok
+}
+@sim(once)
+test"crash2_ext: GC mutants (unpinned live blocks, unpinned snapshot blocks) are killed"{
+// 1. MUT_GC_OVERWRITE_LIVE: cutting power during GC catches overwritten live blocks before commit
+var sim1=sim_dev.new_sim(160,sim_dev.cfg_cache(55)).unwrap()
+var fs1=cas_fs2.format(mut sim1).unwrap()
+cas_fs2.put_file(mut sim1,mut fs1,"hole",fill_e(600,1)).unwrap()
+cas_fs2.put_file(mut sim1,mut fs1,"live",fill_e(800,2)).unwrap()
+cas_fs2.delete_file(mut sim1,mut fs1,"hole").unwrap()
+let before1=observe_ref(sim1,fs1).unwrap()
+sim1.record=true
+let from1=sim1.snaps.len()
+let _=cas_fs2_ops.gc_k(mut sim1,mut fs1,cas_fs2_ops.MUT_GC_OVERWRITE_LIVE)
+let killed1=verify_cut_boundaries(sim1,from1,before1,before1,55,3,"mut_live").is_err()or not cas_fs2_fsck.fsck(sim1).ok
+assert killed1,"MUT_GC_OVERWRITE_LIVE survived"
+// 2. MUT_GC_UNPIN_SNAP: GC overwrites snapshot-only blobs -> fsck / snapshot read fails
+var sim2=sim_dev.new_sim(160,sim_dev.cfg_cache(66)).unwrap()
+var fs2=cas_fs2.format(mut sim2).unwrap()
+cas_fs2.put_file(mut sim2,mut fs2,"snap_only",fill_e(900,3)).unwrap()
+cas_fs2.put_file(mut sim2,mut fs2,"live",fill_e(800,4)).unwrap()
+cas_fs2_ops.create_snapshot(mut sim2,mut fs2,"s1").unwrap()
+cas_fs2.delete_file(mut sim2,mut fs2,"snap_only").unwrap()
+let _=cas_fs2_ops.gc_k(mut sim2,mut fs2,cas_fs2_ops.MUT_GC_UNPIN_SNAP)
+let killed2=not cas_fs2_fsck.fsck(sim2).ok or cas_fs2_ops.read_snapshot_file(sim2,fs2,"s1","snap_only").is_err()
+assert killed2,"MUT_GC_UNPIN_SNAP survived"
+}

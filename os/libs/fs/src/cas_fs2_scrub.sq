@@ -1,0 +1,493 @@
+// cas_fs2_scrub: online scrub and repair for `cas_fs2` (item 9.795), plus persistent bad-sector tests for `mount_salvage`.
+//
+// `scrub` reads and verifies:
+//   1. All 4 header copies (repairs bad copies from a verified good copy when writable).
+//   2. All 4 uberblock copies of the live generation (repairs bad copies in two phases when writable).
+//   3. BOTH root index copies A and B of the live generation (`mount_rw` repairs A only; `scrub` repairs B or A from the good copy,
+//      flushes, and reads back to confirm; if both copies are bad, neither is overwritten and the error is reported unrepairable).
+//   4. Both root index copies of every retained snapshot (repairs a bad copy from its good copy when writable).
+//   5. Every blob of the live generation and of every retained snapshot (single-copy blobs are unrepairable when corrupt or unreadable).
+//
+// Security boundary: SHA-256 detects storage corruption (bit rot, torn/misplaced writes); it does NOT authenticate against a raw-device forger.
+use std.bytebuf
+use pkg.block_dev
+use pkg.cas_fs
+use pkg.cas_fs2
+use pkg.sim_dev
+@derive(Eq,Show)
+pub struct ScrubReport{
+pub hdr_checked:Int
+pub hdr_repaired:Int
+pub hdr_unrepairable:Int
+pub ub_checked:Int
+pub ub_repaired:Int
+pub ub_unrepairable:Int
+pub root_a_ok:Bool
+pub root_b_ok:Bool
+pub root_a_repaired:Bool
+pub root_b_repaired:Bool
+pub root_unrepairable:Bool
+pub snap_roots_checked:Int
+pub snap_roots_repaired:Int
+pub snap_roots_unrepairable:Int
+pub blobs_checked:Int
+pub blobs_ok:Int
+pub blobs_corrupt:Int
+pub blobs_io:Int
+pub bad_blobs:List[Str]
+}
+pub fn scrub_clean(r:ScrubReport)->Bool{
+r.hdr_unrepairable==0 and r.ub_unrepairable==0 and not r.root_unrepairable and r.snap_roots_unrepairable==0 and r.blobs_corrupt==0 and r.blobs_io==0
+}
+fn popcount4(m:Int)->Int{
+(m&1)+((m>>1)&1)+((m>>2)&1)+((m>>3)&1)
+}
+fn check_root_copy[D:block_dev.BlockDevice](dev:D,at:Int,len:Int,want_hash:Bytes,ds:Int,dnext:Int,mlow:Int,mt:Int,want_cnt:Int)->Opt[Bytes]{
+match dev.read_blocks(at,len){
+ok(raw)=>{
+if hash.sha256_bytes(raw)!=want_hash{
+return none
+}
+match cas_fs2.decode_index_full(raw,ds,dnext,mlow,mt,want_cnt){
+ok(_)=>some(raw)
+err(_)=>none
+}
+}
+err(_)=>none
+}
+}
+fn scrub_blobs[D:block_dev.BlockDevice](dev:D,entries:List[cas_fs.FileEntry],prefix:Str,mut rep:ScrubReport){
+let empty=Bytes.of([])
+let empty_hash=hash.sha256_bytes(empty)
+for e in entries{
+rep.blobs_checked+=1
+let label=if prefix==""{e.name}else{"{prefix}/{e.name}"}
+if e.byte_len==0{
+if e.digest==empty_hash{
+rep.blobs_ok+=1
+}else{
+rep.blobs_corrupt+=1
+rep.bad_blobs.push("{label}: corrupt: empty file hash mismatch")
+}
+}else{
+let nb=cas_fs2.blocks_needed(e.byte_len)
+match dev.read_blocks(e.start_block,nb){
+ok(raw)=>{
+let data=raw.slice(0,e.byte_len)
+if hash.sha256_bytes(data)==e.digest{
+rep.blobs_ok+=1
+}else{
+rep.blobs_corrupt+=1
+rep.bad_blobs.push("{label}: corrupt: content hash mismatch")
+}
+}
+err(msg)=>{
+if block_dev.err_kind(msg)==block_dev.K_IO{
+rep.blobs_io+=1
+}else{
+rep.blobs_corrupt+=1
+}
+rep.bad_blobs.push("{label}: {msg}")
+}
+}
+}
+}
+}
+/// Scrub the live generation (headers, uberblocks, both root copies A and B, retained snapshot roots, and every blob).
+/// Repairs corrupted copies from verified good copies when the mount is writable; never overwrites a good copy.
+pub fn scrub[D:block_dev.BlockDevice](mut dev:D,mut fs:cas_fs2.Fs2)->Res[ScrubReport,Str]{
+if fs.dead{
+return err("dead: cannot scrub a dead handle; mount the device again")
+}
+var rep=ScrubReport{hdr_checked:0,hdr_repaired:0,hdr_unrepairable:0,ub_checked:0,ub_repaired:0,ub_unrepairable:0,root_a_ok:false,root_b_ok:false,root_a_repaired:false,root_b_repaired:false,root_unrepairable:false,snap_roots_checked:0,snap_roots_repaired:0,snap_roots_unrepairable:0,blobs_checked:0,blobs_ok:0,blobs_corrupt:0,blobs_io:0,bad_blobs:[]}
+let ds=cas_fs2.data_start(fs.ring)
+let mt=cas_fs2.meta_top(fs.ring,fs.nblocks)
+// 1. Headers (4 copies)
+var good_hdr:Opt[cas_fs2.Hdr]=none
+var hdr_ok=[false,false,false,false]
+var c=0
+while c<4{
+rep.hdr_checked+=1
+let lba=cas_fs2.label_start(fs.ring,fs.nblocks,c)
+match dev.read_block(lba){
+ok(blk)=>{
+match cas_fs2.decode_hdr(blk){
+some(h)=>{
+if h.uuid==fs.uuid and h.ring==fs.ring and h.nblocks==fs.nblocks{
+hdr_ok[c]=true
+if good_hdr.is_none(){
+good_hdr=some(h)
+}
+}
+}
+none=>{}
+}
+}
+err(_)=>{}
+}
+c+=1
+}
+match good_hdr{
+none=>{
+rep.hdr_unrepairable=4
+fs.hdr_copies=0
+}
+some(h)=>{
+let hb=cas_fs2.encode_hdr(h)
+var hdr_valid=0
+if not fs.ro{
+for pair in[[0,2],[1,3]]{
+var wrote=false
+for ci in pair{
+if not hdr_ok[ci]{
+let lba=cas_fs2.label_start(fs.ring,fs.nblocks,ci)
+if dev.write_blocks(lba,hb).is_ok(){
+wrote=true
+}
+}
+}
+if wrote{
+let _=dev.flush()
+}
+}
+}
+c=0
+while c<4{
+if hdr_ok[c]{
+hdr_valid+=1
+}else if fs.ro{
+rep.hdr_unrepairable+=1
+}else{
+let lba=cas_fs2.label_start(fs.ring,fs.nblocks,c)
+var fixed=false
+match dev.read_block(lba){
+ok(blk)=>{
+match cas_fs2.decode_hdr(blk){
+some(x)=>{
+if x==h{
+fixed=true
+}
+}
+none=>{}
+}
+}
+err(_)=>{}
+}
+if fixed{
+rep.hdr_repaired+=1
+hdr_valid+=1
+}else{
+rep.hdr_unrepairable+=1
+}
+}
+c+=1
+}
+fs.hdr_copies=hdr_valid
+}
+}
+// 2. Live uberblock (4 copies)
+var ub_ok=[false,false,false,false]
+c=0
+while c<4{
+rep.ub_checked+=1
+let lba=cas_fs2.slot_lba(fs.ring,fs.nblocks,c,fs.live_slot)
+match dev.read_block(lba){
+ok(blk)=>{
+match cas_fs2.decode_uber(blk,lba,cas_fs2.MUT_NONE){
+some(x)=>{
+if x.gen==fs.live.gen and x.root_hash==fs.live.root_hash and x.uuid==fs.uuid{
+ub_ok[c]=true
+}
+}
+none=>{}
+}
+}
+err(_)=>{}
+}
+c+=1
+}
+if not fs.ro{
+for pair in[[0,2],[1,3]]{
+var wrote=false
+for ci in pair{
+if not ub_ok[ci]{
+let lba=cas_fs2.slot_lba(fs.ring,fs.nblocks,ci,fs.live_slot)
+if dev.write_blocks(lba,cas_fs2.encode_uber(fs.live,lba)).is_ok(){
+wrote=true
+}
+}
+}
+if wrote{
+let _=dev.flush()
+}
+}
+}
+var mask=0
+c=0
+while c<4{
+if ub_ok[c]{
+mask=mask|(1<<c)
+}else if fs.ro{
+rep.ub_unrepairable+=1
+}else{
+let lba=cas_fs2.slot_lba(fs.ring,fs.nblocks,c,fs.live_slot)
+var fixed=false
+match dev.read_block(lba){
+ok(blk)=>{
+match cas_fs2.decode_uber(blk,lba,cas_fs2.MUT_NONE){
+some(x)=>{
+if x.gen==fs.live.gen and x.root_hash==fs.live.root_hash and x.uuid==fs.uuid{
+fixed=true
+}
+}
+none=>{}
+}
+}
+err(_)=>{}
+}
+if fixed{
+rep.ub_repaired+=1
+mask=mask|(1<<c)
+}else{
+rep.ub_unrepairable+=1
+}
+}
+c+=1
+}
+fs.copy_mask=mask
+fs.copies=popcount4(mask)
+// 3. Live root index: BOTH copy A and copy B
+let raw_a=check_root_copy(dev,fs.root_a,fs.root_len,fs.live.root_hash,ds,fs.data_next,fs.meta_low,mt,fs.entries.len())
+let raw_b=check_root_copy(dev,fs.root_b,fs.root_len,fs.live.root_hash,ds,fs.data_next,fs.meta_low,mt,fs.entries.len())
+rep.root_a_ok=raw_a.is_some()
+rep.root_b_ok=raw_b.is_some()
+if raw_a.is_some()and raw_b.is_none(){
+if fs.ro{
+rep.root_unrepairable=true
+}else{
+let good=raw_a.unwrap()
+if dev.write_blocks(fs.root_b,good).is_ok()and dev.flush().is_ok(){
+if check_root_copy(dev,fs.root_b,fs.root_len,fs.live.root_hash,ds,fs.data_next,fs.meta_low,mt,fs.entries.len()).is_some(){
+rep.root_b_repaired=true
+rep.root_b_ok=true
+}else{
+rep.root_unrepairable=true
+}
+}else{
+rep.root_unrepairable=true
+}
+}
+}else if raw_b.is_some()and raw_a.is_none(){
+if fs.ro{
+rep.root_unrepairable=true
+}else{
+let good=raw_b.unwrap()
+if dev.write_blocks(fs.root_a,good).is_ok()and dev.flush().is_ok(){
+if check_root_copy(dev,fs.root_a,fs.root_len,fs.live.root_hash,ds,fs.data_next,fs.meta_low,mt,fs.entries.len()).is_some(){
+rep.root_a_repaired=true
+rep.root_a_ok=true
+fs.root_copy=0
+}else{
+rep.root_unrepairable=true
+}
+}else{
+rep.root_unrepairable=true
+}
+}
+}else if raw_a.is_none()and raw_b.is_none(){
+rep.root_unrepairable=true
+}
+// 4. Retained snapshot roots (both A and B) and snapshot blobs
+for s in fs.snapshots{
+rep.snap_roots_checked+=1
+let sa=check_root_copy(dev,s.root_a,s.root_len,s.root_hash,ds,fs.data_next,fs.meta_low,mt,s.entry_count)
+let sb=check_root_copy(dev,s.root_b,s.root_len,s.root_hash,ds,fs.data_next,fs.meta_low,mt,s.entry_count)
+var sraw:Opt[Bytes]=none
+if sa.is_some()and sb.is_some(){
+sraw=sa
+}else if sa.is_some()and sb.is_none(){
+sraw=sa
+if fs.ro{
+rep.snap_roots_unrepairable+=1
+}else{
+let good=sa.unwrap()
+if dev.write_blocks(s.root_b,good).is_ok()and dev.flush().is_ok()and check_root_copy(dev,s.root_b,s.root_len,s.root_hash,ds,fs.data_next,fs.meta_low,mt,s.entry_count).is_some(){
+rep.snap_roots_repaired+=1
+}else{
+rep.snap_roots_unrepairable+=1
+}
+}
+}else if sb.is_some()and sa.is_none(){
+sraw=sb
+if fs.ro{
+rep.snap_roots_unrepairable+=1
+}else{
+let good=sb.unwrap()
+if dev.write_blocks(s.root_a,good).is_ok()and dev.flush().is_ok()and check_root_copy(dev,s.root_a,s.root_len,s.root_hash,ds,fs.data_next,fs.meta_low,mt,s.entry_count).is_some(){
+rep.snap_roots_repaired+=1
+}else{
+rep.snap_roots_unrepairable+=1
+}
+}
+}else{
+rep.snap_roots_unrepairable+=1
+}
+match sraw{
+some(raw)=>{
+match cas_fs2.decode_index_full(raw,ds,fs.data_next,fs.meta_low,mt,s.entry_count){
+ok(dec)=>scrub_blobs(dev,dec.0,"snap:{s.name}",mut rep)
+err(_)=>{}
+}
+}
+none=>{}
+}
+}
+// 5. Every blob of the live generation
+scrub_blobs(dev,fs.entries,"",mut rep)
+ok(rep)
+}
+/// Persistent bad-sector wrapper over `FaultMemBlockDev` for testing `mount_salvage` and unrepairable scrub reports.
+pub struct BadSectorDev{
+pub inner:block_dev.FaultMemBlockDev
+pub bad_read:List[Int]
+pub bad_write:List[Int]
+}
+pub fn new_bad_dev(inner:block_dev.FaultMemBlockDev,bad_read:List[Int],bad_write:List[Int])->BadSectorDev{
+BadSectorDev{inner:inner,bad_read:bad_read,bad_write:bad_write}
+}
+impl block_dev.BlockDevice for BadSectorDev{
+fn block_count(self)->Int{
+self.inner.block_count()
+}
+fn read_block(self,idx:Int)->Res[Bytes,Str]{
+if self.bad_read.contains(idx){
+return err("io: persistent bad sector read at {idx}")
+}
+self.inner.read_block(idx)
+}
+fn write_block(mut self,idx:Int,data:Bytes)->Res[(),Str]{
+if self.bad_write.contains(idx){
+return err("io: persistent bad sector write at {idx}")
+}
+self.inner.write_block(idx,data)
+}
+fn sync(mut self)->Res[(),Str]{
+self.inner.sync()
+}
+}
+fn fill_s(n:Int,seed:Int)->Bytes{
+var b=bytebuf.new()
+var i=0
+while i<n{
+b.push((seed*29+i*11+3)&0xFF)
+i+=1
+}
+b.finish()
+}
+test"scrub: repairs corrupted root copy B, root copy A, uberblock copies and header copies; reports unrepairable blobs"{
+var dev=block_dev.new_mem_dev(128).unwrap()
+var fs=cas_fs2.format(mut dev).unwrap()
+cas_fs2.put_file(mut dev,mut fs,"alpha",fill_s(600,1)).unwrap()
+cas_fs2.put_file(mut dev,mut fs,"beta",fill_s(300,2)).unwrap()
+// Clean scrub reports zero repairs and zero errors
+let r0=scrub(mut dev,mut fs).unwrap()
+assert scrub_clean(r0)and r0.blobs_checked==2 and r0.blobs_ok==2 and not r0.root_a_repaired and not r0.root_b_repaired
+// Corrupt root copy B: mount_rw does NOT repair copy B, scrub DOES repair copy B
+block_dev.corrupt_bit(mut dev,fs.root_b,24).unwrap()
+var fs2=cas_fs2.mount_rw(mut dev).unwrap()
+assert fs2.root_copy==0
+let r1=scrub(mut dev,mut fs2).unwrap()
+assert scrub_clean(r1)and r1.root_a_ok and r1.root_b_ok and r1.root_b_repaired and not r1.root_a_repaired
+// Verify copy B really is repaired by now corrupting copy A and mounting (must fall back to repaired copy B!)
+block_dev.corrupt_bit(mut dev,fs2.root_a,24).unwrap()
+let m_from_b=cas_fs2.mount(dev).unwrap()
+assert m_from_b.generation==fs2.generation and m_from_b.root_copy==1
+// Scrub repairs copy A back from copy B too
+var fs3=m_from_b
+let r2=scrub(mut dev,mut fs3).unwrap()
+assert scrub_clean(r2)and r2.root_a_ok and r2.root_b_ok and r2.root_a_repaired and fs3.root_copy==0
+// Corrupt 2 header copies and 2 uberblock copies: scrub repairs all 4
+block_dev.corrupt_bit(mut dev,cas_fs2.label_start(16,128,1),12).unwrap()
+block_dev.corrupt_bit(mut dev,cas_fs2.label_start(16,128,3),12).unwrap()
+block_dev.corrupt_bit(mut dev,cas_fs2.slot_lba(16,128,0,fs3.live_slot),40).unwrap()
+block_dev.corrupt_bit(mut dev,cas_fs2.slot_lba(16,128,2,fs3.live_slot),40).unwrap()
+let r3=scrub(mut dev,mut fs3).unwrap()
+assert scrub_clean(r3)and r3.hdr_repaired==2 and r3.ub_repaired==2 and fs3.hdr_copies==4 and fs3.copies==4
+// Corrupt a data blob (single copy): scrub reports it unrepairable
+let blob_lba=fs3.entries[0].start_block
+block_dev.corrupt_bit(mut dev,blob_lba,10).unwrap()
+let r4=scrub(mut dev,mut fs3).unwrap()
+assert not scrub_clean(r4)and r4.blobs_corrupt==1 and r4.blobs_ok==1 and r4.bad_blobs.len()==1
+// Corrupt BOTH root copies: scrub reports unrepairable without overwriting
+var dev2=block_dev.clone_with_fault(dev,none,false)
+block_dev.corrupt_bit(mut dev2,fs3.root_a,24).unwrap()
+block_dev.corrupt_bit(mut dev2,fs3.root_b,24).unwrap()
+var fs4=fs3
+let r5=scrub(mut dev2,mut fs4).unwrap()
+assert not scrub_clean(r5)and r5.root_unrepairable and not r5.root_a_repaired and not r5.root_b_repaired
+}
+test"mount_salvage: persistent bad sectors on uberblocks and blobs (normal mount returns io:, salvage recovers readable data)"{
+var base=block_dev.new_mem_dev(128).unwrap()
+var fs=cas_fs2.format(mut base).unwrap()
+cas_fs2.put_file(mut base,mut fs,"k1",fill_s(200,1)).unwrap()
+cas_fs2.put_file(mut base,mut fs,"k2",fill_s(250,2)).unwrap()
+let gen_prev=fs.generation
+cas_fs2.put_file(mut base,mut fs,"k3",fill_s(150,3)).unwrap()
+let gen_top=fs.generation
+let top_slot=fs.live_slot
+// 1. One persistent bad sector on the live uberblock: normal mount MUST fail with io:, salvage mounts newest generation read-only
+let bad1=new_bad_dev(block_dev.clone_with_fault(base,none,false),[cas_fs2.slot_lba(16,128,0,top_slot)],[])
+assert block_dev.err_kind(cas_fs2.mount(bad1).unwrap_err())==block_dev.K_IO
+var sal1=cas_fs2.mount_salvage(bad1).unwrap()
+assert sal1.ro and sal1.generation==gen_top and cas_fs2.read_file(bad1,sal1,"k3").unwrap()==fill_s(150,3)
+var bad1_w=bad1
+assert block_dev.err_kind(cas_fs2.put_file(mut bad1_w,mut sal1,"x",fill_s(5,9)).unwrap_err())==block_dev.K_COMPAT
+// 2. Three bad sectors + 1 corrupt copy on live uberblock: salvage falls back to gen_prev!
+var base2=block_dev.clone_with_fault(base,none,false)
+block_dev.corrupt_bit(mut base2,cas_fs2.slot_lba(16,128,3,top_slot),40).unwrap()
+let bad2=new_bad_dev(base2,[cas_fs2.slot_lba(16,128,0,top_slot),cas_fs2.slot_lba(16,128,1,top_slot),cas_fs2.slot_lba(16,128,2,top_slot)],[])
+assert block_dev.err_kind(cas_fs2.mount(bad2).unwrap_err())==block_dev.K_IO
+let sal2=cas_fs2.mount_salvage(bad2).unwrap()
+assert sal2.ro and sal2.generation==gen_prev and cas_fs2.list_files(sal2)==["k1","k2"]
+assert cas_fs2.read_file(bad2,sal2,"k2").unwrap()==fill_s(250,2)
+// 3. All 4 copies of a ring slot persistently unreadable: even salvage fails with io:
+let bad3=new_bad_dev(block_dev.clone_with_fault(base,none,false),[cas_fs2.slot_lba(16,128,0,top_slot),cas_fs2.slot_lba(16,128,1,top_slot),cas_fs2.slot_lba(16,128,2,top_slot),cas_fs2.slot_lba(16,128,3,top_slot)],[])
+assert block_dev.err_kind(cas_fs2.mount_salvage(bad3).unwrap_err())==block_dev.K_IO
+// 4. Persistent write error on root copy B: scrub reports unrepairable without corrupting copy A
+var base4=block_dev.clone_with_fault(base,none,false)
+block_dev.corrupt_bit(mut base4,fs.root_b,24).unwrap()
+var bad4=new_bad_dev(base4,[],[fs.root_b])
+var fs4=cas_fs2.mount(bad4).unwrap()
+let r=scrub(mut bad4,mut fs4).unwrap()
+assert not scrub_clean(r)and r.root_a_ok and not r.root_b_ok and r.root_unrepairable
+assert cas_fs2.mount(bad4).unwrap().generation==gen_top
+}
+test"scrub: power cut at every write boundary during repair leaves either valid pre-scrub or repaired state, never corrupt"{
+var sim=sim_dev.new_sim(128,sim_dev.cfg_cache(11)).unwrap()
+var fs=cas_fs2.format(mut sim).unwrap()
+cas_fs2.put_file(mut sim,mut fs,"a",fill_s(500,1)).unwrap()
+cas_fs2.put_file(mut sim,mut fs,"b",fill_s(400,2)).unwrap()
+// Damage root B, header copy 2, and uberblock copy 1
+sim_dev.bit_rot(mut sim,fs.root_b,24)
+sim_dev.bit_rot(mut sim,cas_fs2.label_start(16,128,2),16)
+sim_dev.bit_rot(mut sim,cas_fs2.slot_lba(16,128,1,fs.live_slot),40)
+sim.record=true
+let rep=scrub(mut sim,mut fs).unwrap()
+assert scrub_clean(rep)and rep.root_b_repaired and rep.hdr_repaired==1 and rep.ub_repaired==1
+assert sim.snaps.len()>0
+var si=0
+while si<sim.snaps.len(){
+let s=sim.snaps[si]
+var j=0
+while j<3{
+let img=sim_dev.crash_image(s.durable,s.pending,sim_dev.mix(77,si*17+j),sim_dev.cfg_cache(11))
+let d=sim_dev.restart(img)
+let m=cas_fs2.mount(d).unwrap()
+assert m.generation==fs.generation
+assert cas_fs2.read_file(d,m,"a").unwrap()==fill_s(500,1)
+assert cas_fs2.read_file(d,m,"b").unwrap()==fill_s(400,2)
+j+=1
+}
+si+=1
+}
+}

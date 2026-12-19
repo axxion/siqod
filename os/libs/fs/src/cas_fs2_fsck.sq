@@ -1,0 +1,362 @@
+// cas_fs2_fsck: independent raw-device verifier (fsck) for `cas_fs2`.
+//
+// Reads the raw `BlockDevice` directly (without trusting any in-memory `Fs2` handle) and checks:
+//   1. All 4 header copies (magic, SHA-256, geometry, device size, consistency across copies).
+//   2. All 4*N uberblock ring slots (magic, SHA-256, self_lba, uuid, no split-brain at same gen, live copy count).
+//   3. Live root index: BOTH copy A and copy B (SHA-256, canonical encoding, pointer bounds, unique valid file names).
+//   4. Every live blob (bounds in [ds, data_next), SHA-256 match).
+//   5. Every retained snapshot: unique valid names, BOTH root copies A and B (SHA-256, canonical encoding, bounds),
+//      and every blob referenced by every snapshot (bounds, SHA-256 match).
+//   6. Region and non-overlap invariants: no live/snapshot blob overlaps any live/snapshot root A or B;
+//      all data/root_a lie in [ds, data_next) and all root_b lie in [meta_low, mt) with data_next <= meta_low.
+//   7. Hash chain (`prev_sum`) fork check: REPORT-ONLY (`chain_fork`), never a fatal error.
+//
+// Security boundary: SHA-256 detects storage corruption; it does NOT authenticate against a raw-device forger.
+use std.bytebuf
+use pkg.block_dev
+use pkg.cas_fs
+use pkg.cas_fs2
+use pkg.cas_fs2_ops
+use pkg.cas_fs2_scrub
+@derive(Eq,Show)
+pub struct FsckReport{
+pub ok:Bool
+pub strict_ok:Bool
+pub generation:Int
+pub hdr_valid:Int
+pub ub_live_copies:Int
+pub root_a_ok:Bool
+pub root_b_ok:Bool
+pub live_files:Int
+pub blobs_checked:Int
+pub snapshots_checked:Int
+pub chain_fork:Bool
+pub errors:List[Str]
+pub warnings:List[Str]
+}
+fn claim_blocks(mut owner:List[Int],lba:Int,len:Int,tag:Int,what:Str,mut errors:List[Str]){
+var i=0
+while i<len{
+let p=lba+i
+if p<0 or p>=owner.len(){
+errors.push("{what}: block {p} out of device bounds")
+}else if owner[p]!=0 and owner[p]!=tag{
+errors.push("{what}: block {p} overlaps another live object (existing tag {owner[p]}, new tag {tag})")
+}else{
+owner[p]=tag
+}
+i+=1
+}
+}
+fn check_blobs_fsck[D:block_dev.BlockDevice](dev:D,entries:List[cas_fs.FileEntry],ds:Int,dnext:Int,prefix:Str,mut owner:List[Int],mut errors:List[Str],mut checked:Int){
+let empty_hash=hash.sha256_bytes(Bytes.of([]))
+var seen_names:List[Str]=[]
+for e in entries{
+let label=if prefix==""{e.name}else{"{prefix}/{e.name}"}
+if seen_names.contains(e.name){
+errors.push("{label}: duplicate file name in index")
+}else{
+seen_names.push(e.name)
+}
+checked+=1
+if e.byte_len==0{
+if e.digest!=empty_hash{
+errors.push("{label}: empty file digest mismatch")
+}
+}else{
+let nb=cas_fs2.blocks_needed(e.byte_len)
+if e.start_block<ds or e.start_block+nb>dnext{
+errors.push("{label}: blob [{e.start_block}..{e.start_block+nb}) outside data region [{ds}..{dnext})")
+}else{
+// Tag 1 = data blob (deduplicated blobs may share tag 1, but must never overlap roots which use tag 2)
+claim_blocks(mut owner,e.start_block,nb,1,"blob {label}",mut errors)
+match dev.read_blocks(e.start_block,nb){
+ok(raw)=>{
+if hash.sha256_bytes(raw.slice(0,e.byte_len))!=e.digest{
+errors.push("{label}: blob SHA-256 mismatch at block {e.start_block}")
+}
+}
+err(msg)=>errors.push("{label}: blob read error at block {e.start_block}: {msg}")
+}
+}
+}
+}
+}
+fn ub_link(u:cas_fs2.Uber)->Bytes{
+var b=bytebuf.new()
+b.put_i64_le(u.gen)
+b.put_bytes(u.root_hash)
+hash.sha256_bytes(b.finish())
+}
+/// Independently verify the entire `cas_fs2` image on `dev`.
+/// `ok` is true when there are zero fatal errors (readable live state, all blobs and snapshots intact, no overlaps).
+/// `strict_ok` is additionally true only when all 4 headers, all 4 live uberblocks, and both root copies A and B are intact.
+pub fn fsck[D:block_dev.BlockDevice](dev:D)->FsckReport{
+var errors:List[Str]=[]
+var warnings:List[Str]=[]
+var rep=FsckReport{ok:false,strict_ok:false,generation:0,hdr_valid:0,ub_live_copies:0,root_a_ok:false,root_b_ok:false,live_files:0,blobs_checked:0,snapshots_checked:0,chain_fork:false,errors:[],warnings:[]}
+// 1. Headers
+let hh=match cas_fs2.read_header_pub(dev){
+ok(x)=>x
+err(e)=>{
+errors.push("header: {e}")
+rep.errors=errors
+return rep
+}
+}
+let h=hh.0
+rep.hdr_valid=hh.1
+if h.block_size!=block_dev.BLOCK_SIZE{
+errors.push("header: unsupported block size {h.block_size}")
+}
+if dev.block_count()<h.nblocks{
+errors.push("header: device size {dev.block_count()} smaller than formatted {h.nblocks}")
+}
+if rep.hdr_valid<4{
+warnings.push("header: only {rep.hdr_valid}/4 header copies are valid")
+}
+// 2. Scan all 4*ring uberblock slots
+var cands:List[cas_fs2.Cand]=[]
+var s=0
+while s<h.ring{
+var c=0
+while c<4{
+let lba=cas_fs2.slot_lba(h.ring,h.nblocks,c,s)
+match dev.read_block(lba){
+ok(blk)=>{
+match cas_fs2.decode_uber(blk,lba,cas_fs2.MUT_NONE){
+some(u)=>{
+if u.uuid!=h.uuid{
+warnings.push("uberblock slot {s} copy {c}: foreign uuid")
+}else{
+var found=false
+var ci=0
+while ci<cands.len(){
+if cands[ci].u.gen==u.gen{
+if cands[ci].u.root_hash!=u.root_hash{
+errors.push("uberblock: split-brain at generation {u.gen} (two distinct root hashes)")
+}else{
+var cd=cands[ci]
+cd.n+=1
+cd.mask=cd.mask|(1<<c)
+cands[ci]=cd
+}
+found=true
+}
+ci+=1
+}
+if not found{
+cands.push(cas_fs2.Cand{u:u,n:1,slot:s,mask:1<<c})
+}
+}
+}
+none=>{}
+}
+}
+err(e)=>warnings.push("uberblock slot {s} copy {c}: read error: {e}")
+}
+c+=1
+}
+s+=1
+}
+if cands.len()==0{
+errors.push("uberblock: no valid uberblock found in ring")
+rep.errors=errors
+rep.warnings=warnings
+return rep
+}
+// Pick newest candidate whose root verifies on at least one copy
+cands.sort_by(|a,b|b.u.gen-a.u.gen)
+let ds=cas_fs2.data_start(h.ring)
+let mt=cas_fs2.meta_top(h.ring,h.nblocks)
+var live_idx=-1
+var live_entries:List[cas_fs.FileEntry]=[]
+var live_snaps:List[cas_fs2.SnapEntry]=[]
+var ci=0
+while ci<cands.len()and live_idx<0{
+let u=cands[ci].u
+match cas_fs2.load_root_full(dev,h,u,cas_fs2.MUT_NONE){
+ok(r)=>{
+live_idx=ci
+live_entries=r.0
+live_snaps=r.3
+}
+err(_)=>{
+warnings.push("uberblock gen {u.gen}: both root copies failed verification")
+}
+}
+ci+=1
+}
+if live_idx<0{
+errors.push("root: no uberblock in the ring has a verifiable root index")
+rep.errors=errors
+rep.warnings=warnings
+return rep
+}
+let live_c=cands[live_idx]
+let u=live_c.u
+rep.generation=u.gen
+rep.ub_live_copies=live_c.n
+rep.live_files=live_entries.len()
+if live_c.n<4{
+warnings.push("uberblock gen {u.gen}: only {live_c.n}/4 copies valid")
+}
+// 3. Check BOTH root copies A and B of the live generation
+match dev.read_blocks(u.root_a,u.root_len){
+ok(raw)=>{
+if hash.sha256_bytes(raw)==u.root_hash and cas_fs2.decode_index_full(raw,ds,u.data_next,u.meta_low,mt,u.entry_count).is_ok(){
+rep.root_a_ok=true
+}else{
+warnings.push("live root copy A at {u.root_a} failed verification")
+}
+}
+err(e)=>warnings.push("live root copy A read error: {e}")
+}
+match dev.read_blocks(u.root_b,u.root_len){
+ok(raw)=>{
+if hash.sha256_bytes(raw)==u.root_hash and cas_fs2.decode_index_full(raw,ds,u.data_next,u.meta_low,mt,u.entry_count).is_ok(){
+rep.root_b_ok=true
+}else{
+warnings.push("live root copy B at {u.root_b} failed verification")
+}
+}
+err(e)=>warnings.push("live root copy B read error: {e}")
+}
+if not rep.root_a_ok and not rep.root_b_ok{
+errors.push("live root: neither copy A nor copy B verified")
+}
+// 4. Region & overlap map (tag 1 = data blobs, tag 2 = root index blocks)
+var owner:List[Int]=[]
+var bi=0
+while bi<h.nblocks{
+owner.push(0)
+bi+=1
+}
+claim_blocks(mut owner,u.root_a,u.root_len,2,"live root A",mut errors)
+claim_blocks(mut owner,u.root_b,u.root_len,2,"live root B",mut errors)
+var blobs_checked=0
+check_blobs_fsck(dev,live_entries,ds,u.data_next,"",mut owner,mut errors,mut blobs_checked)
+// 5. Retained snapshots: both root copies and all snapshot blobs
+var seen_snaps:List[Str]=[]
+for sn in live_snaps{
+rep.snapshots_checked+=1
+if seen_snaps.contains(sn.name){
+errors.push("snapshot `{sn.name}`: duplicate name")
+}else{
+seen_snaps.push(sn.name)
+}
+if sn.root_a<ds or sn.root_a+sn.root_len>u.data_next{
+errors.push("snapshot `{sn.name}`: root A [{sn.root_a}..{sn.root_a+sn.root_len}) outside data region")
+}else{
+claim_blocks(mut owner,sn.root_a,sn.root_len,2,"snapshot {sn.name} root A",mut errors)
+}
+if sn.root_b<u.meta_low or sn.root_b+sn.root_len>mt{
+errors.push("snapshot `{sn.name}`: root B [{sn.root_b}..{sn.root_b+sn.root_len}) outside meta region")
+}else{
+claim_blocks(mut owner,sn.root_b,sn.root_len,2,"snapshot {sn.name} root B",mut errors)
+}
+var s_es:Opt[List[cas_fs.FileEntry]]=none
+var sa_ok=false
+var sb_ok=false
+match dev.read_blocks(sn.root_a,sn.root_len){
+ok(raw)=>{
+if hash.sha256_bytes(raw)==sn.root_hash{
+match cas_fs2.decode_index_full(raw,ds,u.data_next,u.meta_low,mt,sn.entry_count){
+ok(dec)=>{
+sa_ok=true
+s_es=some(dec.0)
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+match dev.read_blocks(sn.root_b,sn.root_len){
+ok(raw)=>{
+if hash.sha256_bytes(raw)==sn.root_hash{
+match cas_fs2.decode_index_full(raw,ds,u.data_next,u.meta_low,mt,sn.entry_count){
+ok(dec)=>{
+sb_ok=true
+if s_es.is_none(){
+s_es=some(dec.0)
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+if not sa_ok{
+warnings.push("snapshot `{sn.name}`: root copy A failed verification")
+}
+if not sb_ok{
+warnings.push("snapshot `{sn.name}`: root copy B failed verification")
+}
+match s_es{
+some(es)=>check_blobs_fsck(dev,es,ds,u.data_next,"snap:{sn.name}",mut owner,mut errors,mut blobs_checked)
+none=>errors.push("snapshot `{sn.name}`: both root copies failed verification")
+}
+}
+// 6. Report-only prev_sum chain fork check
+var pred_gen=-1
+for c in cands{
+if c.u.gen<u.gen and ub_link(c.u)==u.prev_sum and c.u.gen>pred_gen{
+pred_gen=c.u.gen
+}
+}
+if pred_gen>=0{
+for c in cands{
+if c.u.gen>pred_gen and c.u.gen<u.gen and cas_fs2.load_root_full(dev,h,c.u,cas_fs2.MUT_NONE).is_ok(){
+rep.chain_fork=true
+}
+}
+}
+rep.blobs_checked=blobs_checked
+rep.errors=errors
+rep.warnings=warnings
+rep.ok=errors.len()==0
+rep.strict_ok=rep.ok and warnings.len()==0
+rep
+}
+fn fill_f(n:Int,seed:Int)->Bytes{
+var b=bytebuf.new()
+var i=0
+while i<n{
+b.push((seed*41+i*5+7)&0xFF)
+i+=1
+}
+b.finish()
+}
+test"fsck: verifies clean store with snapshots and GC, detects blob corruption, degraded root B, and snapshot corruption"{
+var dev=block_dev.new_mem_dev(160).unwrap()
+var fs=cas_fs2.format(mut dev).unwrap()
+cas_fs2.put_file(mut dev,mut fs,"a",fill_f(600,1)).unwrap()
+cas_fs2.put_file(mut dev,mut fs,"b",fill_f(500,2)).unwrap()
+cas_fs2_ops.create_snapshot(mut dev,mut fs,"s1").unwrap()
+cas_fs2.delete_file(mut dev,mut fs,"b").unwrap()
+cas_fs2_ops.gc(mut dev,mut fs).unwrap()
+let r0=fsck(dev)
+assert r0.ok and r0.strict_ok and r0.live_files==1 and r0.snapshots_checked==1 and r0.blobs_checked==3
+// Corrupt root B: ok is still true (copy A valid), strict_ok is false; scrub restores strict_ok
+var d1=block_dev.clone_with_fault(dev,none,false)
+block_dev.corrupt_bit(mut d1,fs.root_b,24).unwrap()
+let r1=fsck(d1)
+assert r1.ok and not r1.strict_ok and r1.root_a_ok and not r1.root_b_ok
+var fs1=cas_fs2.mount_rw(mut d1).unwrap()
+cas_fs2_scrub.scrub(mut d1,mut fs1).unwrap()
+assert fsck(d1).strict_ok
+// Corrupt live blob: fsck fails with error
+var d2=block_dev.clone_with_fault(dev,none,false)
+block_dev.corrupt_bit(mut d2,fs.entries[0].start_block,8).unwrap()
+let r2=fsck(d2)
+assert not r2.ok and r2.errors.len()>=1
+// Corrupt BOTH copies of snapshot root: fsck fails with error
+var d3=block_dev.clone_with_fault(dev,none,false)
+let sn=fs.snapshots[0]
+block_dev.corrupt_bit(mut d3,sn.root_a,16).unwrap()
+block_dev.corrupt_bit(mut d3,sn.root_b,16).unwrap()
+let r3=fsck(d3)
+assert not r3.ok and r3.errors.len()>=1
+}

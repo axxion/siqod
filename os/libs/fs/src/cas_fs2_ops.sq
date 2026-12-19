@@ -1,0 +1,762 @@
+// cas_fs2_ops: snapshots (retained roots), rollback for agent workspaces, quotas, and crash-safe mark-and-sweep GC + reserve (item 9.772).
+//
+// Every mutating operation (`set_quota`, `create_snapshot`, `rollback_snapshot`, `delete_snapshot`, and every pass of `gc`)
+// commits atomically through `cas_fs2.commit_at` (the 3-barrier uberblock commit protocol) and NEVER overwrites any block
+// pinned by the current live generation or any retained snapshot before the new uberblock is durable.
+//
+// Security boundary: SHA-256 detects corruption; it does not authenticate against a raw-device forger. `prev_sum` remains report-only.
+use std.bytebuf
+use pkg.block_dev
+use pkg.cas_fs
+use pkg.cas_fs2
+/// Mutants for 9.772 (GC pinning defects).
+pub const MUT_GC_OVERWRITE_LIVE:Int=28
+pub const MUT_GC_UNPIN_SNAP:Int=29
+@derive(Eq,Show)
+pub struct Usage{
+pub files:Int
+pub logical_bytes:Int
+pub unique_blocks:Int
+pub free_blocks:Int
+pub reserve_blocks:Int
+pub snap_count:Int
+}
+@derive(Eq,Show)
+pub struct GcReport{
+pub passes:Int
+pub free_before:Int
+pub free_after:Int
+pub reclaimed:Int
+pub live_blobs:Int
+pub moved_blobs:Int
+pub snap_roots_updated:Int
+}
+pub fn usage(fs:cas_fs2.Fs2)->Usage{
+var lbytes=0
+for e in fs.entries{
+lbytes+=e.byte_len
+}
+Usage{files:fs.entries.len(),logical_bytes:lbytes,unique_blocks:cas_fs2.unique_data_blocks(fs.entries),free_blocks:cas_fs2.free_blocks(fs),reserve_blocks:cas_fs2.reserve_blocks(fs),snap_count:fs.snapshots.len()}
+}
+fn poison_err(mut fs:cas_fs2.Fs2,e:Str){
+let k=block_dev.err_kind(e)
+if k!=block_dev.K_FULL and k!=block_dev.K_ARG and k!=block_dev.K_COMPAT{
+fs.dead=true
+}
+}
+fn entries_plen(entries:List[cas_fs.FileEntry])->Int{
+var plen=0
+for e in entries{
+plen+=2+e.name.byte_len()+40
+}
+plen
+}
+fn check_commit_reserve(fs:cas_fs2.Fs2,entries:List[cas_fs.FileEntry],q:cas_fs2.Quota,snaps:List[cas_fs2.SnapEntry])->Res[Int,Str]{
+let plen=entries_plen(entries)
+let mlen=cas_fs2.encode_meta(q,snaps).len()
+let ib=cas_fs2.index_blocks(plen+mlen)
+if fs.meta_low-fs.data_next-2*ib<cas_fs2.delete_reserve_meta(entries,mlen){
+return err("full: out of space: the commit would leave less room than deleting the files needs (the reserve)")
+}
+ok(ib)
+}
+/// Atomically update the store's quotas (0 means unlimited for each field).
+pub fn set_quota[D:block_dev.BlockDevice](mut dev:D,mut fs:cas_fs2.Fs2,q:cas_fs2.Quota)->Res[(),Str]{
+if fs.dead{
+return err("dead: a commit failed on this handle; mount the device again")
+}
+if fs.ro{
+return err("compat: read-only mount")
+}
+if q.max_files<0 or q.max_bytes<0 or q.max_blocks<0{
+return err("arg: quota limits must be non-negative")
+}
+let es=fs.entries
+let sn=fs.snapshots
+let ib=check_commit_reserve(fs,es,q,sn)?
+let ra=fs.data_next
+let rb=fs.meta_low-ib
+match cas_fs2.commit_at(mut dev,mut fs,es,q,sn,ra,rb,ra+ib,rb,cas_fs2.MUT_NONE){
+ok(_)=>ok(())
+err(e)=>{
+poison_err(mut fs,e)
+err(e)
+}
+}
+}
+/// Load and verify the file entries of a retained snapshot (tries copy A, falls back to copy B).
+pub fn load_snap_entries[D:block_dev.BlockDevice](dev:D,fs:cas_fs2.Fs2,s:cas_fs2.SnapEntry)->Res[List[cas_fs.FileEntry],Str]{
+let ds=cas_fs2.data_start(fs.ring)
+let mt=cas_fs2.meta_top(fs.ring,fs.nblocks)
+var io_msg=""
+match dev.read_blocks(s.root_a,s.root_len){
+ok(raw)=>{
+if hash.sha256_bytes(raw)==s.root_hash{
+match cas_fs2.decode_index_full(raw,ds,fs.data_next,fs.meta_low,mt,s.entry_count){
+ok(dec)=>return ok(dec.0)
+err(_)=>{}
+}
+}
+}
+err(e)=>{
+if block_dev.err_kind(e)==block_dev.K_IO{
+io_msg=e
+}
+}
+}
+match dev.read_blocks(s.root_b,s.root_len){
+ok(raw)=>{
+if hash.sha256_bytes(raw)==s.root_hash{
+match cas_fs2.decode_index_full(raw,ds,fs.data_next,fs.meta_low,mt,s.entry_count){
+ok(dec)=>return ok(dec.0)
+err(_)=>{}
+}
+}
+}
+err(e)=>{
+if block_dev.err_kind(e)==block_dev.K_IO{
+io_msg=e
+}
+}
+}
+if io_msg!=""{
+return err(io_msg)
+}
+err("corrupt: both copies of snapshot `{s.name}` root index failed")
+}
+fn find_snap(fs:cas_fs2.Fs2,name:Str)->Opt[cas_fs2.SnapEntry]{
+for s in fs.snapshots{
+if s.name==name{
+return some(s)
+}
+}
+none
+}
+/// Pin the current live generation's root as a named snapshot (retained root).
+pub fn create_snapshot[D:block_dev.BlockDevice](mut dev:D,mut fs:cas_fs2.Fs2,name:Str)->Res[cas_fs2.SnapEntry,Str]{
+if fs.dead{
+return err("dead: a commit failed on this handle; mount the device again")
+}
+if fs.ro{
+return err("compat: read-only mount")
+}
+let nb=name.to_bytes()
+if nb.len()<1 or nb.len()>64 or not cas_fs2.name_ok(nb){
+return err("arg: a snapshot name is 1 to 64 bytes with no control character")
+}
+if find_snap(fs,name).is_some(){
+return err("arg: snapshot `{name}` already exists")
+}
+let sn=cas_fs2.SnapEntry{name:name,gen:fs.generation,root_a:fs.root_a,root_b:fs.root_b,root_len:fs.root_len,entry_count:fs.entries.len(),root_hash:fs.live.root_hash}
+var snaps:List[cas_fs2.SnapEntry]=[]
+for s in fs.snapshots{
+snaps.push(s)
+}
+snaps.push(sn)
+let es=fs.entries
+let q=fs.quota
+let ib=check_commit_reserve(fs,es,q,snaps)?
+let ra=fs.data_next
+let rb=fs.meta_low-ib
+match cas_fs2.commit_at(mut dev,mut fs,es,q,snaps,ra,rb,ra+ib,rb,cas_fs2.MUT_NONE){
+ok(_)=>ok(sn)
+err(e)=>{
+poison_err(mut fs,e)
+err(e)
+}
+}
+}
+pub fn list_snapshots(fs:cas_fs2.Fs2)->List[Str]{
+var out:List[Str]=[]
+for s in fs.snapshots{
+out.push(s.name)
+}
+out
+}
+pub fn list_snapshot_files[D:block_dev.BlockDevice](dev:D,fs:cas_fs2.Fs2,snap_name:Str)->Res[List[Str],Str]{
+let s=match find_snap(fs,snap_name){
+some(x)=>x
+none=>return err("arg: snapshot not found")
+}
+let es=load_snap_entries(dev,fs,s)?
+var names:List[Str]=[]
+for e in es{
+names.push(e.name)
+}
+ok(names)
+}
+pub fn read_snapshot_file[D:block_dev.BlockDevice](dev:D,fs:cas_fs2.Fs2,snap_name:Str,file_name:Str)->Res[Bytes,Str]{
+let s=match find_snap(fs,snap_name){
+some(x)=>x
+none=>return err("arg: snapshot not found")
+}
+let es=load_snap_entries(dev,fs,s)?
+for e in es{
+if e.name==file_name{
+if e.byte_len==0{
+let empty=Bytes.of([])
+if hash.sha256_bytes(empty)!=e.digest{
+return err("corrupt: content hash mismatch on an empty file")
+}
+return ok(empty)
+}
+let nblks=cas_fs2.blocks_needed(e.byte_len)
+let raw=dev.read_blocks(e.start_block,nblks)?
+let data=raw.slice(0,e.byte_len)
+if hash.sha256_bytes(data)!=e.digest{
+return err("corrupt: content hash mismatch: storage corruption detected")
+}
+return ok(data)
+}
+}
+err("arg: file not found in snapshot")
+}
+/// Roll back the live workspace to the file state captured by `snap_name` (retaining snapshots and quotas).
+pub fn rollback_snapshot[D:block_dev.BlockDevice](mut dev:D,mut fs:cas_fs2.Fs2,snap_name:Str)->Res[(),Str]{
+if fs.dead{
+return err("dead: a commit failed on this handle; mount the device again")
+}
+if fs.ro{
+return err("compat: read-only mount")
+}
+let s=match find_snap(fs,snap_name){
+some(x)=>x
+none=>return err("arg: snapshot not found")
+}
+let es=load_snap_entries(dev,fs,s)?
+let q=fs.quota
+let sn=fs.snapshots
+let ib=check_commit_reserve(fs,es,q,sn)?
+let ra=fs.data_next
+let rb=fs.meta_low-ib
+match cas_fs2.commit_at(mut dev,mut fs,es,q,sn,ra,rb,ra+ib,rb,cas_fs2.MUT_NONE){
+ok(_)=>ok(())
+err(e)=>{
+poison_err(mut fs,e)
+err(e)
+}
+}
+}
+/// Unpin and delete a named snapshot. Its unreferenced blobs and root copies become reclaimable by `gc`.
+pub fn delete_snapshot[D:block_dev.BlockDevice](mut dev:D,mut fs:cas_fs2.Fs2,snap_name:Str)->Res[(),Str]{
+if fs.dead{
+return err("dead: a commit failed on this handle; mount the device again")
+}
+if fs.ro{
+return err("compat: read-only mount")
+}
+var snaps:List[cas_fs2.SnapEntry]=[]
+var found=false
+for s in fs.snapshots{
+if s.name==snap_name{
+found=true
+}else{
+snaps.push(s)
+}
+}
+if not found{
+return err("arg: snapshot not found")
+}
+let es=fs.entries
+let q=fs.quota
+let idx=cas_fs2.encode_index_full(es,q,snaps)
+let ib=idx.len()/block_dev.BLOCK_SIZE
+let ra=fs.data_next
+let rb=fs.meta_low-ib
+if ra+ib>rb{
+return err("full: out of space for the root index")
+}
+match cas_fs2.commit_at(mut dev,mut fs,es,q,snaps,ra,rb,ra+ib,rb,cas_fs2.MUT_NONE){
+ok(_)=>ok(())
+err(e)=>{
+poison_err(mut fs,e)
+err(e)
+}
+}
+}
+struct LiveBlob{
+start:Int
+nblks:Int
+byte_len:Int
+digest:Bytes
+}
+fn mark_range(mut pinned:List[Bool],lba:Int,len:Int){
+var i=0
+while i<len{
+if lba+i>=0 and lba+i<pinned.len(){
+pinned[lba+i]=true
+}
+i+=1
+}
+}
+fn find_run_low(pinned:List[Bool],from:Int,limit:Int,len:Int)->Opt[Int]{
+if len<=0 or from<0 or from+len>limit{
+return none
+}
+var i=from
+while i+len<=limit{
+var ok_run=true
+var k=0
+while k<len and ok_run{
+if pinned[i+k]{
+ok_run=false
+i=i+k+1
+}
+k+=1
+}
+if ok_run{
+return some(i)
+}
+}
+none
+}
+fn find_run_high(pinned:List[Bool],floor:Int,top:Int,len:Int)->Opt[Int]{
+if len<=0 or floor<0 or floor+len>top{
+return none
+}
+var i=top-len
+while i>=floor{
+var ok_run=true
+var k=len-1
+while k>=0 and ok_run{
+if pinned[i+k]{
+ok_run=false
+i=i+k-len
+}
+k-=1
+}
+if ok_run{
+return some(i)
+}
+}
+none
+}
+fn add_unique_blob(mut blobs:List[LiveBlob],e:cas_fs.FileEntry){
+let nb=cas_fs2.blocks_needed(e.byte_len)
+if nb<=0{
+return
+}
+for b in blobs{
+if b.start==e.start_block{
+return
+}
+}
+blobs.push(LiveBlob{start:e.start_block,nblks:nb,byte_len:e.byte_len,digest:e.digest})
+}
+fn lookup_move(moves:List[(Int,Int)],old_lba:Int)->Int{
+for m in moves{
+if m.0==old_lba{
+return m.1
+}
+}
+old_lba
+}
+fn remap_entries(entries:List[cas_fs.FileEntry],moves:List[(Int,Int)])->(List[cas_fs.FileEntry],Bool){
+var out:List[cas_fs.FileEntry]=[]
+var changed=false
+for e in entries{
+var ne=e
+if e.byte_len>0{
+let nl=lookup_move(moves,e.start_block)
+if nl!=e.start_block{
+ne.start_block=nl
+changed=true
+}
+}
+out.push(ne)
+}
+(out,changed)
+}
+/// Crash-safe mark-and-sweep compacting GC: reclaims dead blobs and dead root index copies without ever overwriting
+/// any block pinned by the current live generation or any retained snapshot. Each pass is a complete 3-barrier commit.
+pub fn gc[D:block_dev.BlockDevice](mut dev:D,mut fs:cas_fs2.Fs2)->Res[GcReport,Str]{
+gc_k(mut dev,mut fs,cas_fs2.MUT_NONE)
+}
+pub fn gc_k[D:block_dev.BlockDevice](mut dev:D,mut fs:cas_fs2.Fs2,knob:Int)->Res[GcReport,Str]{
+if fs.dead{
+return err("dead: a commit failed on this handle; mount the device again")
+}
+if fs.ro{
+return err("compat: read-only mount")
+}
+let free_before=cas_fs2.free_blocks(fs)
+var passes=0
+var total_moved=0
+var total_snaps_updated=0
+var last_live_blobs=0
+let max_passes=32
+while passes<max_passes{
+let step=gc_pass(mut dev,mut fs,knob)?
+last_live_blobs=step.3
+if not step.0{
+break
+}
+passes+=1
+total_moved+=step.1
+total_snaps_updated+=step.2
+}
+let free_after=cas_fs2.free_blocks(fs)
+ok(GcReport{passes:passes,free_before:free_before,free_after:free_after,reclaimed:free_after-free_before,live_blobs:last_live_blobs,moved_blobs:total_moved,snap_roots_updated:total_snaps_updated})
+}
+/// One crash-safe mark-and-sweep pass. Returns `(made_progress, moved_blobs, snaps_updated, live_blob_count)`.
+fn gc_pass[D:block_dev.BlockDevice](mut dev:D,mut fs:cas_fs2.Fs2,knob:Int)->Res[(Bool,Int,Int,Int),Str]{
+let ds=cas_fs2.data_start(fs.ring)
+let mt=cas_fs2.meta_top(fs.ring,fs.nblocks)
+// Load all retained snapshots upfront before writing anything
+var snap_lists:List[List[cas_fs.FileEntry]]=[]
+for s in fs.snapshots{
+snap_lists.push(load_snap_entries(dev,fs,s)?)
+}
+// 1. MARK
+var pinned:List[Bool]=[]
+var i=0
+while i<fs.nblocks{
+pinned.push(i<ds or i>=mt)
+i+=1
+}
+var blobs:List[LiveBlob]=[]
+if knob!=MUT_GC_OVERWRITE_LIVE{
+mark_range(mut pinned,fs.root_a,fs.root_len)
+mark_range(mut pinned,fs.root_b,fs.root_len)
+for e in fs.entries{
+let nb=cas_fs2.blocks_needed(e.byte_len)
+if nb>0{
+mark_range(mut pinned,e.start_block,nb)
+}
+}
+}
+for e in fs.entries{
+add_unique_blob(mut blobs,e)
+}
+i=0
+while i<fs.snapshots.len(){
+let s=fs.snapshots[i]
+if knob!=MUT_GC_UNPIN_SNAP{
+mark_range(mut pinned,s.root_a,s.root_len)
+mark_range(mut pinned,s.root_b,s.root_len)
+for e in snap_lists[i]{
+let nb=cas_fs2.blocks_needed(e.byte_len)
+if nb>0{
+mark_range(mut pinned,e.start_block,nb)
+}
+add_unique_blob(mut blobs,e)
+}
+}
+i+=1
+}
+// Sort live blobs by start_block ascending
+blobs.sort_by(|a,b|a.start-b.start)
+// Pre-allocate new live root B at the highest unmarked slot in [ds, mt)
+let live_ib=cas_fs2.encode_index_full(fs.entries,fs.quota,fs.snapshots).len()/block_dev.BLOCK_SIZE
+let live_rb=match find_run_high(pinned,ds,mt,live_ib){
+some(lba)=>lba
+none=>return ok((false,0,0,blobs.len()))
+}
+mark_range(mut pinned,live_rb,live_ib)
+// Compute upper bound for data/root_a placements so data_next <= meta_low is preserved
+var data_limit=if live_rb<fs.meta_low{live_rb}else{fs.meta_low}
+// 2. SWEEP & COMPACT: slide blobs down into lower unmarked gaps
+var moves:List[(Int,Int)]=[]
+for b in blobs{
+let limit=if b.start<data_limit{b.start}else{data_limit}
+match find_run_low(pinned,ds,limit,b.nblks){
+some(dst)=>{
+let raw=dev.read_blocks(b.start,b.nblks)?
+if hash.sha256_bytes(raw.slice(0,b.byte_len))!=b.digest{
+return err("corrupt: live blob at block {b.start} failed SHA-256 verification during gc")
+}
+match dev.write_blocks(dst,raw){
+ok(_)=>{}
+err(e)=>{
+poison_err(mut fs,e)
+return err(e)
+}
+}
+mark_range(mut pinned,dst,b.nblks)
+moves.push((b.start,dst))
+}
+none=>{}
+}
+}
+// If no blob could slide directly down, check for fragmentation overlap and evacuate one blocking blob to upper unmarked space
+if moves.len()==0 and blobs.len()>0{
+match find_run_low(pinned,ds,data_limit,1){
+some(first_free)=>{
+var bi=0
+var evacuated=false
+while bi<blobs.len()and not evacuated{
+let b=blobs[bi]
+if b.start>first_free{
+let upper_limit=data_limit-live_ib
+if b.start+b.nblks<upper_limit{
+match find_run_low(pinned,b.start+b.nblks,upper_limit,b.nblks){
+some(dst)=>{
+let raw=dev.read_blocks(b.start,b.nblks)?
+if hash.sha256_bytes(raw.slice(0,b.byte_len))!=b.digest{
+return err("corrupt: live blob at block {b.start} failed SHA-256 verification during gc")
+}
+match dev.write_blocks(dst,raw){
+ok(_)=>{}
+err(e)=>{
+poison_err(mut fs,e)
+return err(e)
+}
+}
+mark_range(mut pinned,dst,b.nblks)
+moves.push((b.start,dst))
+evacuated=true
+}
+none=>{}
+}
+}
+}
+bi+=1
+}
+}
+none=>{}
+}
+}
+let remapped_live=remap_entries(fs.entries,moves)
+let new_entries=remapped_live.0
+var new_snaps:List[cas_fs2.SnapEntry]=[]
+var new_snap_lists:List[List[cas_fs.FileEntry]]=[]
+var snaps_updated=0
+// Current highest data end across all blobs
+var data_end=ds
+for e in new_entries{
+let nb=cas_fs2.blocks_needed(e.byte_len)
+if nb>0 and e.start_block+nb>data_end{
+data_end=e.start_block+nb
+}
+}
+i=0
+while i<fs.snapshots.len(){
+let rs=remap_entries(snap_lists[i],moves)
+new_snap_lists.push(rs.0)
+for e in rs.0{
+let nb=cas_fs2.blocks_needed(e.byte_len)
+if nb>0 and e.start_block+nb>data_end{
+data_end=e.start_block+nb
+}
+}
+i+=1
+}
+// Rewrite snapshot roots if their blobs moved OR if their root_a / root_b can be compacted closer to ds / mt
+i=0
+while i<fs.snapshots.len(){
+let s=fs.snapshots[i]
+let s_es=new_snap_lists[i]
+let dirty=s_es!=snap_lists[i]
+let s_idx=cas_fs2.encode_index(s_es)
+let s_ib=s_idx.len()/block_dev.BLOCK_SIZE
+let cand_ra=find_run_low(pinned,ds,data_limit,s_ib)
+let min_rb_floor=if data_end+live_ib>ds{data_end+live_ib}else{ds}
+let cand_rb=find_run_high(pinned,min_rb_floor,mt,s_ib)
+let want_compact=not dirty and cand_ra.is_some()and cand_rb.is_some()and(cand_ra.unwrap()<s.root_a or cand_rb.unwrap()>s.root_b)
+if dirty or want_compact{
+match(cand_ra,cand_rb){
+(some(nra),some(nrb))=>{
+if nra+s_ib<=nrb{
+match dev.write_blocks(nra,s_idx){
+ok(_)=>{}
+err(e)=>{
+poison_err(mut fs,e)
+return err(e)
+}
+}
+match dev.write_blocks(nrb,s_idx){
+ok(_)=>{}
+err(e)=>{
+poison_err(mut fs,e)
+return err(e)
+}
+}
+mark_range(mut pinned,nra,s_ib)
+mark_range(mut pinned,nrb,s_ib)
+new_snaps.push(cas_fs2.SnapEntry{name:s.name,gen:s.gen,root_a:nra,root_b:nrb,root_len:s_ib,entry_count:s_es.len(),root_hash:hash.sha256_bytes(s_idx)})
+snaps_updated+=1
+}else if dirty{
+return err("full: out of space for updated snapshot root during gc")
+}else{
+new_snaps.push(s)
+}
+}
+_=>{
+if dirty{
+return err("full: out of space for updated snapshot root during gc")
+}
+new_snaps.push(s)
+}
+}
+}else{
+new_snaps.push(s)
+}
+i+=1
+}
+// Compute new_meta_low across live_rb and all snapshot root_b's
+var new_meta_low=live_rb
+for s in new_snaps{
+if s.root_b<new_meta_low{
+new_meta_low=s.root_b
+}
+}
+// Allocate new live root A in [ds, new_meta_low)
+let live_ra=match find_run_low(pinned,ds,new_meta_low,live_ib){
+some(lba)=>lba
+none=>return ok((false,0,0,blobs.len()))
+}
+var new_data_next=live_ra+live_ib
+if data_end>new_data_next{
+new_data_next=data_end
+}
+for s in new_snaps{
+if s.root_a+s.root_len>new_data_next{
+new_data_next=s.root_a+s.root_len
+}
+}
+if new_data_next>new_meta_low{
+return ok((false,0,0,blobs.len()))
+}
+let progress=moves.len()>0 or snaps_updated>0 or new_data_next<fs.data_next or new_meta_low>fs.meta_low
+if not progress{
+return ok((false,0,0,blobs.len()))
+}
+let q=fs.quota
+match cas_fs2.commit_at(mut dev,mut fs,new_entries,q,new_snaps,live_ra,live_rb,new_data_next,new_meta_low,cas_fs2.MUT_NONE){
+ok(_)=>ok((true,moves.len(),snaps_updated,blobs.len()))
+err(e)=>{
+poison_err(mut fs,e)
+err(e)
+}
+}
+}
+fn fill_o(n:Int,seed:Int)->Bytes{
+var b=bytebuf.new()
+var i=0
+while i<n{
+b.push((seed*37+i*13+5)&0xFF)
+i+=1
+}
+b.finish()
+}
+test"cas_fs2_ops: snapshots, rollback for agent workspaces, and snapshot deletion"{
+var dev=block_dev.new_mem_dev(160).unwrap()
+var fs=cas_fs2.format(mut dev).unwrap()
+cas_fs2.put_file(mut dev,mut fs,"main.sq",fill_o(400,1)).unwrap()
+cas_fs2.put_file(mut dev,mut fs,"cfg.toml",fill_o(120,2)).unwrap()
+let s1=create_snapshot(mut dev,mut fs,"ckpt-1").unwrap()
+assert s1.name=="ckpt-1"and list_snapshots(fs)==["ckpt-1"]
+// Agent mutates workspace: overwrites main.sq, deletes cfg.toml, adds scratch.tmp
+cas_fs2.put_file(mut dev,mut fs,"main.sq",fill_o(450,9)).unwrap()
+cas_fs2.delete_file(mut dev,mut fs,"cfg.toml").unwrap()
+cas_fs2.put_file(mut dev,mut fs,"scratch.tmp",fill_o(200,8)).unwrap()
+// Snapshot still reads original state even after live workspace changed
+assert read_snapshot_file(dev,fs,"ckpt-1","main.sq").unwrap()==fill_o(400,1)
+assert read_snapshot_file(dev,fs,"ckpt-1","cfg.toml").unwrap()==fill_o(120,2)
+assert list_snapshot_files(dev,fs,"ckpt-1").unwrap()==["main.sq","cfg.toml"]
+// Remount preserves snapshots
+var fs2=cas_fs2.mount_rw(mut dev).unwrap()
+assert list_snapshots(fs2)==["ckpt-1"]
+// Rollback restores exact workspace state and keeps snapshot intact
+rollback_snapshot(mut dev,mut fs2,"ckpt-1").unwrap()
+assert cas_fs2.list_files(fs2)==["main.sq","cfg.toml"]
+assert cas_fs2.read_file(dev,fs2,"main.sq").unwrap()==fill_o(400,1)
+assert cas_fs2.read_file(dev,fs2,"cfg.toml").unwrap()==fill_o(120,2)
+assert list_snapshots(fs2)==["ckpt-1"]
+// Snapshot copy A damaged: rollback and read still succeed via copy B
+block_dev.corrupt_bit(mut dev,s1.root_a,16).unwrap()
+assert read_snapshot_file(dev,fs2,"ckpt-1","cfg.toml").unwrap()==fill_o(120,2)
+// Delete snapshot
+delete_snapshot(mut dev,mut fs2,"ckpt-1").unwrap()
+assert list_snapshots(fs2).len()==0
+assert cas_fs2.mount(dev).unwrap().snapshots.len()==0
+}
+test"cas_fs2_ops: quotas enforce max_files, max_bytes, and max_blocks (with dedup) without poisoning handle"{
+var dev=block_dev.new_mem_dev(160).unwrap()
+var fs=cas_fs2.format(mut dev).unwrap()
+set_quota(mut dev,mut fs,cas_fs2.Quota{max_files:2,max_bytes:1000,max_blocks:2}).unwrap()
+let d1=fill_o(400,1)
+cas_fs2.put_file(mut dev,mut fs,"a",d1).unwrap()
+// Dedup put shares the same 1 block: total unique_blocks=1, logical_bytes=800, files=2 -> allowed
+cas_fs2.put_file(mut dev,mut fs,"b",d1).unwrap()
+// 3rd file violates max_files
+let e1=cas_fs2.put_file(mut dev,mut fs,"c",Bytes.of([1])).unwrap_err()
+assert block_dev.err_kind(e1)==block_dev.K_FULL and not fs.dead
+// Overwriting b with 700B makes logical_bytes=1100 > 1000 -> violates max_bytes
+let e2=cas_fs2.put_file(mut dev,mut fs,"b",fill_o(700,2)).unwrap_err()
+assert block_dev.err_kind(e2)==block_dev.K_FULL and not fs.dead
+// Overwriting b with 600B makes logical_bytes=1000 (ok) but unique_blocks=1+2=3 > 2 -> violates max_blocks
+let e3=cas_fs2.put_file(mut dev,mut fs,"b",fill_o(600,3)).unwrap_err()
+assert block_dev.err_kind(e3)==block_dev.K_FULL and not fs.dead
+// Delete still works and frees quota; mutant ignoring quota fails
+cas_fs2.delete_file(mut dev,mut fs,"b").unwrap()
+cas_fs2.put_file(mut dev,mut fs,"c",fill_o(500,4)).unwrap()
+let m=cas_fs2.mount(dev).unwrap()
+assert m.quota==cas_fs2.Quota{max_files:2,max_bytes:1000,max_blocks:2}
+assert cas_fs2.put_file_k(mut dev,mut fs,"d",Bytes.of([9]),cas_fs2.MUT_QUOTA_IGNORED).is_ok()
+}
+test"cas_fs2_ops: mark-and-sweep GC reclaims dead blobs and root copies while preserving live files and retained snapshots"{
+var dev=block_dev.new_mem_dev(160).unwrap()
+var fs=cas_fs2.format(mut dev).unwrap()
+// Write several files, take a snapshot, then churn overwrites and deletes until space is tight
+cas_fs2.put_file(mut dev,mut fs,"keep",fill_o(800,1)).unwrap()
+cas_fs2.put_file(mut dev,mut fs,"snap_only",fill_o(900,2)).unwrap()
+create_snapshot(mut dev,mut fs,"s1").unwrap()
+cas_fs2.delete_file(mut dev,mut fs,"snap_only").unwrap()
+var i=0
+while i<8{
+cas_fs2.put_file(mut dev,mut fs,"tmp",fill_o(900,10+i)).unwrap()
+i+=1
+}
+cas_fs2.delete_file(mut dev,mut fs,"tmp").unwrap()
+let free_before=cas_fs2.free_blocks(fs)
+let rep=gc(mut dev,mut fs).unwrap()
+assert rep.passes>=1 and rep.reclaimed>20 and rep.free_after>free_before+20
+// Live file AND snapshot-only file both read back identically after GC!
+let m=cas_fs2.mount(dev).unwrap()
+assert cas_fs2.read_file(dev,m,"keep").unwrap()==fill_o(800,1)
+assert read_snapshot_file(dev,m,"s1","snap_only").unwrap()==fill_o(900,2)
+// Now delete the snapshot and run GC again: snap_only's 2 blocks + snapshot root copies are reclaimed!
+var fs2=cas_fs2.mount_rw(mut dev).unwrap()
+delete_snapshot(mut dev,mut fs2,"s1").unwrap()
+let rep2=gc(mut dev,mut fs2).unwrap()
+assert rep2.reclaimed>=2
+assert cas_fs2.read_file(dev,cas_fs2.mount(dev).unwrap(),"keep").unwrap()==fill_o(800,1)
+}
+test"cas_fs2_ops: full device at reserve boundary can delete and GC to reclaim space for new puts; lowering quota still allows delete and rollback"{
+var dev=block_dev.new_mem_dev(128).unwrap()
+var fs=cas_fs2.format(mut dev).unwrap()
+// Fill store until put_file hits full: (reserve boundary)
+var i=0
+var hit_full=false
+while i<30 and not hit_full{
+match cas_fs2.put_file(mut dev,mut fs,"f{i}",fill_o(1200,i)){
+ok(_)=>{}
+err(e)=>{
+assert block_dev.err_kind(e)==block_dev.K_FULL and not fs.dead
+hit_full=true
+}
+}
+i+=1
+}
+assert hit_full and i>4
+let n=i-1
+// Delete half the files, then run GC: must reclaim space so new puts succeed!
+var k=0
+while k<n/2{
+cas_fs2.delete_file(mut dev,mut fs,"f{k}").unwrap()
+k+=1
+}
+let rep=gc(mut dev,mut fs).unwrap()
+assert rep.reclaimed>0
+cas_fs2.put_file(mut dev,mut fs,"after_gc",fill_o(1200,99)).unwrap()
+assert cas_fs2.read_file(dev,cas_fs2.mount(dev).unwrap(),"after_gc").unwrap()==fill_o(1200,99)
+// Negative quota refused with arg: without writing or poisoning
+let bad_q=set_quota(mut dev,mut fs,cas_fs2.Quota{max_files:-1,max_bytes:0,max_blocks:0}).unwrap_err()
+assert block_dev.err_kind(bad_q)==block_dev.K_ARG and not fs.dead
+// Lower quota below current file count: put refused, delete still allowed
+set_quota(mut dev,mut fs,cas_fs2.Quota{max_files:1,max_bytes:0,max_blocks:0}).unwrap()
+let e=cas_fs2.put_file(mut dev,mut fs,"extra",Bytes.of([1])).unwrap_err()
+assert block_dev.err_kind(e)==block_dev.K_FULL and not fs.dead
+cas_fs2.delete_file(mut dev,mut fs,"after_gc").unwrap()
+}
