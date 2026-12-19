@@ -14,6 +14,7 @@ pub const XHCI_OP_CONFIG:U64=0x38
 pub const XHCI_OP_PORTSC_BASE:U64=0x400
 pub const XHCI_OP_PORTSC_STRIDE:U64=0x10
 pub const XHCI_EXTCAP_ID_LEGACY:U8=1
+pub const XHCI_EXTCAP_ID_PROTO:U8=2
 pub const XHCI_LEGSUP_BIOS_OWNED:U32=1<<16
 pub const XHCI_LEGSUP_OS_OWNED:U32=1<<24
 pub const XHCI_LEGCTL_SMI_MASK:U32=0x0000E01F
@@ -22,16 +23,48 @@ pub const XHCI_CMD_RS:U32=1<<0
 pub const XHCI_CMD_HCRST:U32=1<<1
 pub const XHCI_STS_HCH:U32=1<<0
 pub const XHCI_STS_CNR:U32=1<<11
+// xHCI 1.2 §5.4.8 Table 5-27 PORTSC bitfields
 pub const XHCI_PORTSC_CCS:U32=1<<0
 pub const XHCI_PORTSC_PED:U32=1<<1
 pub const XHCI_PORTSC_PR:U32=1<<4
+pub const XHCI_PORTSC_PP:U32=1<<9
+pub const XHCI_PORTSC_SPEED_SHIFT:U32=10
+pub const XHCI_PORTSC_SPEED_MASK:U32=0xF<<10
+pub const XHCI_PORTSC_CSC:U32=1<<17
+pub const XHCI_PORTSC_PEC:U32=1<<18
+pub const XHCI_PORTSC_WRC:U32=1<<19
+pub const XHCI_PORTSC_PRC:U32=1<<21
+pub const XHCI_PORTSC_CHANGE_MASK:U32=(1<<17)|(1<<18)|(1<<19)|(1<<20)|(1<<21)|(1<<22)|(1<<23)
+// xHCI 1.2 §6.4.6 Table 6-91 TRB Type Definitions
+pub const TRB_TYPE_NORMAL:U32=1
+pub const TRB_TYPE_SETUP_STAGE:U32=2
+pub const TRB_TYPE_DATA_STAGE:U32=3
+pub const TRB_TYPE_STATUS_STAGE:U32=4
 pub const TRB_TYPE_LINK:U32=6
 pub const TRB_TYPE_ENABLE_SLOT:U32=9
 pub const TRB_TYPE_ADDRESS_DEVICE:U32=11
 pub const TRB_TYPE_CONFIGURE_EP:U32=12
+pub const TRB_TYPE_NOOP_CMD:U32=23
 pub const TRB_TYPE_TRANSFER_EVENT:U32=32
 pub const TRB_TYPE_CMD_COMPLETION:U32=33
+pub const TRB_FLAG_TC:U32=1<<1
+pub const TRB_FLAG_IOC:U32=1<<5
+pub const TRB_FLAG_IDT:U32=1<<6
+pub const TRB_FLAG_DIR_IN:U32=1<<16
 pub const TRB_CC_SUCCESS:U8=1
+pub const TRB_CC_SHORT_PACKET:U8=13
+// USB 2.0 §9.4 / HID 1.11 §7.2 control request constants
+pub const USB_REQ_GET_DESCRIPTOR:U8=0x06
+pub const USB_REQ_SET_CONFIGURATION:U8=0x09
+pub const USB_HID_REQ_SET_IDLE:U8=0x0A
+pub const USB_HID_REQ_SET_PROTOCOL:U8=0x0B
+pub const USB_DESC_DEVICE:U8=1
+pub const USB_DESC_CONFIGURATION:U8=2
+pub const USB_DESC_INTERFACE:U8=4
+pub const USB_DESC_ENDPOINT:U8=5
+pub const USB_CLASS_HID:U8=3
+pub const USB_SUBCLASS_BOOT:U8=1
+pub const USB_PROTO_KEYBOARD:U8=1
 @derive(Eq,Show)
 pub struct XhciEvent{
 pub param:U64
@@ -282,4 +315,443 @@ assert not dma_reachable(false,0xFFFFF001,4096)
 assert not dma_reachable(false,0x100000000,1)
 assert not dma_reachable(false,0xFFFFFFFFFFFFFFFF,2)
 assert dma_reachable(false,0,0x100000000)
+}
+// ---- xHCI 1.2 §7.2 Supported Protocol & §5.4.8 PORTSC helpers ----
+/// Decode an xHCI Supported Protocol Extended Capability (xHCI 1.2 §7.2, Table 7-9).
+/// Returns `(major_rev, minor_rev, compat_port_offset, compat_port_count)`.
+pub fn decode_supported_proto(cap0:U32,cap2:U32)->Opt[(U8,U8,Int,Int)]{
+if(cap0&0xFF).to[U8]()!=XHCI_EXTCAP_ID_PROTO{
+return none
+}
+let minor=((cap0>>16)&0xFF).to[U8]()
+let major=((cap0>>24)&0xFF).to[U8]()
+let port_off=(cap2&0xFF).to[Int]()
+let port_cnt=((cap2>>8)&0xFF).to[Int]()
+if port_off==0 or port_cnt==0{
+return none
+}
+some((major,minor,port_off,port_cnt))
+}
+/// Extract Port Speed ID from `PORTSC` bits 13:10 (xHCI 1.2 §5.4.8 Table 5-27).
+pub fn portsc_speed(portsc:U32)->U32{
+(portsc>>XHCI_PORTSC_SPEED_SHIFT)&0xF
+}
+/// Default EP0 Max Packet Size for USB speed IDs (USB 2.0 §5.5.3, USB 3.2 §8.5.3, xHCI 1.2 §4.3).
+/// Speed IDs: 1=Full-Speed, 2=Low-Speed, 3=High-Speed, 4+=SuperSpeed.
+pub fn ep0_max_packet_for_speed(speed:U32)->U32{
+if speed==3{return 64}
+if speed>=4{return 512}
+8
+}
+/// Compute xHCI Device Context Index (DCI) for an endpoint (xHCI 1.2 §4.5.1).
+pub fn ep_dci(ep_num:U8,dir_in:Bool)->U8{
+let base=(ep_num&0x0F)*2
+if dir_in{base+1}else{base}
+}
+/// Advance a circular TRB ring index, toggling the producer/consumer cycle bit on wrap (xHCI 1.2 §4.9.2).
+pub fn ring_advance(idx:Int,cycle:Bool,usable_trbs:Int)->(Int,Bool){
+if usable_trbs<=0{
+return(0,cycle)
+}
+let next=idx+1
+if next>=usable_trbs{
+(0,not cycle)
+}else{
+(next,cycle)
+}
+}
+// ---- xHCI 1.2 §6.4 TRB Encoders ----
+/// Encode a Setup Stage TRB for a USB Control Transfer (xHCI 1.2 §6.4.1.2.1).
+/// `trt`: 0=No Data Stage, 2=OUT Data Stage, 3=IN Data Stage.
+pub fn encode_setup_trb(bm_req:U8,b_req:U8,w_val:U16,w_idx:U16,w_len:U16,trt:U32,cycle:Bool)->List[U32]{
+let d0:U32=bm_req.to[U32]()|(b_req.to[U32]()<<8)|(w_val.to[U32]()<<16)
+let d1:U32=w_idx.to[U32]()|(w_len.to[U32]()<<16)
+let param=d0.to[U64]()|(d1.to[U64]()<<32)
+// Transfer Length is always 8 bytes for Setup Stage; IDT=1 (Immediate Data).
+let flags=XHCI_EMPTY_TRB_FLAGS|TRB_FLAG_IDT|((trt&3)<<16)
+encode_trb(param,8,TRB_TYPE_SETUP_STAGE,flags,cycle)
+}
+const XHCI_EMPTY_TRB_FLAGS:U32=0
+/// Encode a Data Stage TRB (xHCI 1.2 §6.4.1.2.2).
+pub fn encode_data_trb(buf_pa:U64,len:U32,dir_in:Bool,cycle:Bool)->List[U32]{
+let flags:U32=if dir_in{TRB_FLAG_DIR_IN}else{0}
+encode_trb(buf_pa,len,TRB_TYPE_DATA_STAGE,flags,cycle)
+}
+/// Encode a Status Stage TRB with IOC=1 (xHCI 1.2 §6.4.1.2.3).
+pub fn encode_status_trb(dir_in:Bool,cycle:Bool)->List[U32]{
+let flags:U32=TRB_FLAG_IOC|(if dir_in{TRB_FLAG_DIR_IN}else{0})
+encode_trb(0,0,TRB_TYPE_STATUS_STAGE,flags,cycle)
+}
+/// Encode a Normal TRB for Interrupt IN transfers (xHCI 1.2 §6.4.1.1).
+pub fn encode_normal_trb(buf_pa:U64,len:U32,ioc:Bool,cycle:Bool)->List[U32]{
+let flags:U32=if ioc{TRB_FLAG_IOC}else{0}
+encode_trb(buf_pa,len,TRB_TYPE_NORMAL,flags,cycle)
+}
+/// Encode a Link TRB pointing back to the start of a ring segment (xHCI 1.2 §6.4.4.1).
+pub fn encode_link_trb(target_pa:U64,toggle_cycle:Bool,cycle:Bool)->List[U32]{
+let flags:U32=if toggle_cycle{TRB_FLAG_TC}else{0}
+encode_trb(target_pa,0,TRB_TYPE_LINK,flags,cycle)
+}
+// ---- USB 2.0 §9.6.3 / HID 1.11 §4.1–§4.3 Descriptor Parser (bounds-checked, fuzz-safe) ----
+@derive(Eq,Show)
+pub struct HidKbdEndpoint{
+pub config_val:U8
+pub iface_num:U8
+pub ep_addr:U8
+pub ep_dci:U8
+pub max_packet:U16
+pub interval:U8
+}
+/// Parse a USB Configuration Descriptor buffer to locate a HID Boot Keyboard interface
+/// (bInterfaceClass=3, bInterfaceSubClass=1, bInterfaceProtocol=1; USB HID 1.11 §4.1–§4.3)
+/// and its Interrupt IN endpoint descriptor (USB 2.0 §9.6.6).
+/// Strictly bounds-checked against truncated, zero-length, overflowing, or malicious descriptors.
+pub fn parse_hid_boot_kbd_from_config(desc:List[U8])->Res[HidKbdEndpoint,Str]{
+if desc.len()<9{
+return err("USB_CFG_TOO_SHORT")
+}
+if desc[0]<9 or desc[1]!=USB_DESC_CONFIGURATION{
+return err("USB_CFG_BAD_HEADER")
+}
+let total_len=desc[2].to[Int]()|(desc[3].to[Int]()<<8)
+if total_len<9{
+return err("USB_CFG_BAD_TOTAL_LEN")
+}
+let limit=if total_len<desc.len(){total_len}else{desc.len()}
+let cfg_val=desc[5]
+var off=0
+var in_hid_kbd=false
+var cur_iface:U8=0
+var steps=0
+while off<limit and steps<64{
+let blen=desc[off].to[Int]()
+if blen<2 or blen>limit-off{
+return err("USB_DESC_BAD_LEN")
+}
+let dtype=desc[off+1]
+if dtype==USB_DESC_INTERFACE{
+if blen<9{
+return err("USB_IFACE_TOO_SHORT")
+}
+let iclass=desc[off+5]
+let isub=desc[off+6]
+let iproto=desc[off+7]
+if iclass==USB_CLASS_HID and isub==USB_SUBCLASS_BOOT and iproto==USB_PROTO_KEYBOARD{
+in_hid_kbd=true
+cur_iface=desc[off+2]
+}else{
+in_hid_kbd=false
+}
+}else if dtype==USB_DESC_ENDPOINT and in_hid_kbd{
+if blen<7{
+return err("USB_EP_TOO_SHORT")
+}
+let ep_addr=desc[off+2]
+let bm_attr=desc[off+3]
+let max_pkt=(desc[off+4].to[U16]()|(desc[off+5].to[U16]()<<8))
+let interval=desc[off+6]
+let is_in=(ep_addr&0x80)!=0
+let ep_num=ep_addr&0x0F
+let is_intr=(bm_attr&0x03)==0x03
+if is_in and is_intr and ep_num>=1 and ep_num<=15 and max_pkt>=8 and max_pkt<=64{
+return ok(HidKbdEndpoint{
+config_val:cfg_val,
+iface_num:cur_iface,
+ep_addr:ep_addr,
+ep_dci:ep_dci(ep_num,true),
+max_packet:max_pkt,
+interval:interval,
+})
+}
+}
+off+=blen
+steps+=1
+}
+err("USB_HID_BOOT_KBD_NOT_FOUND")
+}
+// ---- USB HID 1.11 §8.3 Boot Keyboard Report Diff & Usage -> PS/2 Set 1 Scancode Mapping ----
+/// Return `(hid_usage, pressed)` events by diffing two 8-byte USB HID Boot Protocol keyboard reports.
+/// Rejects short reports and keyboard error codes (`ErrorRollOver=0x01`, `POSTFail=0x02`, `ErrorUndefined=0x03`).
+/// Also checks modifier byte `cur[0]` vs `prev[0]` (USB HID 1.11 §8.3: bit 1=LShift, bit 5=RShift, bit 0=LCtrl, bit 4=RCtrl).
+pub fn hid_report_diff_events(prev:List[U8],cur:List[U8])->Res[List[(U8,Bool)],Str]{
+if prev.len()<8 or cur.len()<8{
+return err("HID_REPORT_SHORT")
+}
+// Reject phantom/rollover/POSTFail error state (USB HID 1.11 §8.3, Usage Tables 1.4 §10)
+var k=2
+while k<8{
+let code=cur[k]
+if code==0x01 or code==0x02 or code==0x03{
+return err("HID_REPORT_ROLLOVER_OR_ERROR")
+}
+k+=1
+}
+var evs:List[(U8,Bool)]=[]
+// Modifier transitions encoded as synthetic usages 0xE0..0xE7 (HID Usage Tables 1.4 §10)
+let pm=prev[0]
+let cm=cur[0]
+var b:U8=0
+while b<8{
+let mask:U8=1<<b
+let was=(pm&mask)!=0
+let now=(cm&mask)!=0
+if was!=now{
+evs.push((0xE0+b,now))
+}
+b+=1
+}
+// Key releases: present in prev[2..7] (non-zero) and absent from cur[2..7]
+var i=2
+while i<8{
+let code=prev[i]
+if code>=0x04{
+var still=false
+var j=2
+while j<8{
+if cur[j]==code{
+still=true
+}
+j+=1
+}
+if not still{
+evs.push((code,false))
+}
+}
+i+=1
+}
+// Key presses: present in cur[2..7] (non-zero) and absent from prev[2..7]
+i=2
+while i<8{
+let code=cur[i]
+if code>=0x04{
+var held=false
+var j=2
+while j<8{
+if prev[j]==code{
+held=true
+}
+j+=1
+}
+if not held{
+evs.push((code,true))
+}
+}
+i+=1
+}
+ok(evs)
+}
+/// Map a USB HID Keyboard Usage ID (Usage Page 0x07, HID Usage Tables 1.4 §10) to a PS/2 Set 1 make scancode.
+/// Sharing the Set 1 stream lets the existing `console_shell.ps2_kbd` decoder handle Shift/Ctrl/CapsLock,
+/// Turkish/US layout mapping, F12 kill-switch, and shell/UI key delivery without duplicating any tables.
+pub fn hid_usage_to_set1(usage:U8)->Opt[U8]{
+// Modifiers (0xE0..0xE7)
+if usage==0xE0{return some(0x1D)} // LCtrl
+if usage==0xE1{return some(0x2A)} // LShift
+if usage==0xE5{return some(0x36)} // RShift
+// Letters A..Z (0x04..0x1D)
+if usage==0x04{return some(0x1E)} // a
+if usage==0x05{return some(0x30)} // b
+if usage==0x06{return some(0x2E)} // c
+if usage==0x07{return some(0x20)} // d
+if usage==0x08{return some(0x12)} // e
+if usage==0x09{return some(0x21)} // f
+if usage==0x0A{return some(0x22)} // g
+if usage==0x0B{return some(0x23)} // h
+if usage==0x0C{return some(0x17)} // i
+if usage==0x0D{return some(0x24)} // j
+if usage==0x0E{return some(0x25)} // k
+if usage==0x0F{return some(0x26)} // l
+if usage==0x10{return some(0x32)} // m
+if usage==0x11{return some(0x31)} // n
+if usage==0x12{return some(0x18)} // o
+if usage==0x13{return some(0x19)} // p
+if usage==0x14{return some(0x10)} // q
+if usage==0x15{return some(0x13)} // r
+if usage==0x16{return some(0x1F)} // s
+if usage==0x17{return some(0x14)} // t
+if usage==0x18{return some(0x16)} // u
+if usage==0x19{return some(0x2F)} // v
+if usage==0x1A{return some(0x11)} // w
+if usage==0x1B{return some(0x2D)} // x
+if usage==0x1C{return some(0x15)} // y
+if usage==0x1D{return some(0x2C)} // z
+// Digits 1..0 (0x1E..0x27)
+if usage==0x1E{return some(0x02)} // 1
+if usage==0x1F{return some(0x03)} // 2
+if usage==0x20{return some(0x04)} // 3
+if usage==0x21{return some(0x05)} // 4
+if usage==0x22{return some(0x06)} // 5
+if usage==0x23{return some(0x07)} // 6
+if usage==0x24{return some(0x08)} // 7
+if usage==0x25{return some(0x09)} // 8
+if usage==0x26{return some(0x0A)} // 9
+if usage==0x27{return some(0x0B)} // 0
+// Control & punctuation
+if usage==0x28{return some(0x1C)} // Enter
+if usage==0x29{return some(0x01)} // Escape
+if usage==0x2A{return some(0x0E)} // Backspace
+if usage==0x2B{return some(0x0F)} // Tab
+if usage==0x2C{return some(0x39)} // Space
+if usage==0x2D{return some(0x0C)} // - / _
+if usage==0x31{return some(0x2B)} // \ / |
+if usage==0x36{return some(0x33)} // , / <
+if usage==0x37{return some(0x34)} // . / >
+if usage==0x38{return some(0x35)} // / / ?
+if usage==0x39{return some(0x3A)} // CapsLock
+if usage==0x45{return some(0x58)} // F12 (Phase 16 kill-switch)
+none
+}
+/// Validate DMA buffer allocation alignment, size overflow, and 32-bit addressability (when AC64=0).
+pub fn validate_hid_dma_layout(base_pa:U64,pages:Int,ac64:Bool)->Res[(),Str]{
+if base_pa==0 or(base_pa&0xFFF)!=0 or pages<=0 or pages>64{
+return err("XHCI_DMA_BAD_LAYOUT")
+}
+let bytes=pages.to[U64]().wrap_mul(4096)
+if not dma_reachable(ac64,base_pa,bytes){
+return err("XHCI_DMA_ABOVE_4G_WITHOUT_AC64")
+}
+ok(())
+}
+test"xhci 1.2 HID boot keyboard descriptor parser rejects malformed inputs and finds intr IN endpoint"{
+// Valid config descriptor: 9-byte config + 9-byte HID boot kbd iface + 9-byte HID + 7-byte intr IN EP (0x81, 8 bytes, 10ms)
+let good:List[U8]=[
+9,2,34,0,1,1,0,0xA0,50,
+9,4,0,0,1,3,1,1,0,
+9,0x21,0x11,1,0,1,0x22,63,0,
+7,5,0x81,0x03,8,0,10,
+]
+let ep=parse_hid_boot_kbd_from_config(good).unwrap()
+assert ep.config_val==1 and ep.iface_num==0 and ep.ep_addr==0x81 and ep.ep_dci==3 and ep.max_packet==8 and ep.interval==10
+// Truncated config descriptor
+assert parse_hid_boot_kbd_from_config([9,2,34,0]).is_err()
+// Zero bLength (would infinite loop without guard)
+let zero_len:List[U8]=[9,2,18,0,1,1,0,0,0, 0,4,0,0,1,3,1,1,0]
+assert parse_hid_boot_kbd_from_config(zero_len).is_err()
+// Non-keyboard HID (mouse protocol=2)
+let mouse:List[U8]=[
+9,2,25,0,1,1,0,0xA0,50,
+9,4,0,0,1,3,1,2,0,
+7,5,0x81,0x03,4,0,10,
+]
+assert parse_hid_boot_kbd_from_config(mouse).is_err()
+// OUT endpoint instead of IN
+let out_ep:List[U8]=[
+9,2,25,0,1,1,0,0xA0,50,
+9,4,0,0,1,3,1,1,0,
+7,5,0x01,0x03,8,0,10,
+]
+assert parse_hid_boot_kbd_from_config(out_ep).is_err()
+}
+test"xhci 1.2 HID report diff, rollover rejection, Set 1 mapping, and ring wrap"{
+let empty:List[U8]=[0,0,0,0,0,0,0,0]
+let r1:List[U8]=[0x02,0,0x0B,0,0,0,0,0] // LShift + 'h'
+let evs=hid_report_diff_events(empty,r1).unwrap()
+assert evs.len()==2
+assert evs[0].0==0xE1 and evs[0].1
+assert evs[1].0==0x0B and evs[1].1
+assert hid_usage_to_set1(0x0B).unwrap()==0x23
+assert hid_usage_to_set1(0xE1).unwrap()==0x2A
+assert hid_usage_to_set1(0x28).unwrap()==0x1C // Enter
+assert hid_usage_to_set1(0x29).unwrap()==0x01 // Escape
+assert hid_usage_to_set1(0x2B).unwrap()==0x0F // Tab
+assert hid_usage_to_set1(0x45).unwrap()==0x58 // F12
+// Release 'h' while keeping LShift
+let r2:List[U8]=[0x02,0,0,0,0,0,0,0]
+let evs2=hid_report_diff_events(r1,r2).unwrap()
+assert evs2.len()==1 and evs2[0].0==0x0B and not evs2[0].1
+// Rollover error rejected
+assert hid_report_diff_events(empty,[0,0,1,1,1,1,1,1]).is_err()
+// Ring wrap toggles cycle bit
+let w1=ring_advance(62,true,63)
+assert w1.0==0 and not w1.1
+let w2=ring_advance(0,false,63)
+assert w2.0==1 and not w2.1
+// Supported Protocol decode
+let sp=decode_supported_proto(0x02000002,0x00000401).unwrap()
+assert sp.0==2 and sp.1==0 and sp.2==1 and sp.3==4
+assert decode_supported_proto(0x02000001,0x00000401).is_none()
+// DMA layout validator
+assert validate_hid_dma_layout(0x200000,8,false).is_ok()
+assert validate_hid_dma_layout(0x200001,8,true).is_err()
+assert validate_hid_dma_layout(0,8,true).is_err()
+}
+// ---- R58 Real-Hardware Hardening Helpers ----
+/// Integer `floor(log2(v))` for `v > 0` (returns 0 for `v <= 1`).
+fn floor_log2_u32(v:U32)->U32{
+var x=v
+var r:U32=0
+while x>1{
+x=x>>1
+r+=1
+}
+r
+}
+/// Encode xHCI Endpoint Context `Interval` field from USB `bInterval` (xHCI 1.2 §6.2.3.6 Table 6-12).
+/// - Low/Full-Speed (speed 1 or 2): `bInterval` is in ms (1..255) -> `floor(log2(bInterval)) + 3` clamped to `3..10`.
+/// - High/Super-Speed (speed >= 3): `bInterval` encodes `2^(bInterval-1)` microframes -> `bInterval - 1` clamped to `0..15`.
+pub fn compute_intr_interval(speed:U32,b_interval:U8)->U32{
+let bi=b_interval.to[U32]()
+if speed==1 or speed==2{
+if bi==0{return 6}
+let v=floor_log2_u32(bi)+3
+if v<3{3}else if v>10{10}else{v}
+}else{
+if bi==0{return 6}
+let v=bi-1
+if v>15{15}else{v}
+}
+}
+/// Intel (`VID=0x8086`) companion EHCI/xHCI port-routing register values:
+/// returns `(XUSB2PR, USB3_PSSEN)` to route all supported ports to xHCI.
+pub fn intel_xhci_route_masks(xusb2prm:U32,usb3prm:U32)->(U32,U32){
+(xusb2prm,usb3prm)
+}
+/// Strict `< 4 GiB` DMA reachability guard (for maximum real-PC compatibility even when `AC64=1`).
+pub fn dma_below_4g(base_pa:U64,bytes:U64)->Bool{
+base_pa<=0x100000000 and bytes<=0x100000000-base_pa
+}
+/// VT-d DMAR safety gate: refuses live xHCI DMA startup when an ACPI DMAR table is present
+/// (leaving DMA remapping / `GSTS.TES=1` handling to the user).
+pub fn should_allow_xhci_vtd(dmar_drhd_count:Int,gsts_tes:Bool)->Res[(),Str]{
+if gsts_tes{
+return err("XHCI_VTD_GSTS_TES_ACTIVE")
+}
+if dmar_drhd_count>0{
+return err("XHCI_VTD_DMAR_PRESENT")
+}
+ok(())
+}
+/// Safe i8042 PS/2 pre-check (ACPI 6.5 §5.2.9.3 Table 5-12 `IAPC_BOOT_ARCH` bit 1 + floating-bus `0xFF` guard).
+pub fn i8042_acpi_allows_probe(iapc_boot_arch:U16,first_status:U8)->Res[(),Str]{
+if(iapc_boot_arch&0x0002)==0{
+return err("I8042_ABSENT_ACPI")
+}
+if first_status==0xFF{
+return err("I8042_FLOATING_BUS_FF")
+}
+ok(())
+}
+test"R58: xHCI §6.2.3.6 interval encoding, Intel mux, 4G DMA, VT-d guard, and i8042 ACPI guard"{
+// Low/Full speed bInterval=10ms -> floor(log2(10))+3 = 3+3 = 6
+assert compute_intr_interval(1,10)==6
+assert compute_intr_interval(2,1)==3
+assert compute_intr_interval(2,255)==10
+// High/Super speed bInterval=4 -> 3; bInterval=7 -> 6; clamped at 15
+assert compute_intr_interval(3,4)==3
+assert compute_intr_interval(4,7)==6
+assert compute_intr_interval(3,20)==15
+// Intel mux passes through supported port masks
+let m=intel_xhci_route_masks(0x3FFF,0x3F)
+assert m.0==0x3FFF and m.1==0x3F
+// Strict <4G DMA check
+assert dma_below_4g(0x200000,0x10000)
+assert not dma_below_4g(0xFFFFF000,0x2000)
+// VT-d DMAR guard
+assert should_allow_xhci_vtd(0,false).is_ok()
+assert should_allow_xhci_vtd(1,false).is_err()
+assert should_allow_xhci_vtd(0,true).is_err()
+// i8042 ACPI guard
+assert i8042_acpi_allows_probe(0x0002,0x1C).is_ok()
+assert i8042_acpi_allows_probe(0x0000,0x1C).is_err()
+assert i8042_acpi_allows_probe(0x0002,0xFF).is_err()
 }

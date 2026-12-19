@@ -7,6 +7,8 @@ use console_shell.input_queue
 use pkg.fb_console
 use pkg.acpi_live
 use pkg.phase6_ipc
+use pkg.xhci_live
+use hw_model.xhci
 pub const USER_FB_VA:U64=0x0000008040000000
 pub const INPUT_QUEUE_CAP:U64=64
 // Fixed 4 KiB page (`inq_pa`) layout for the live kernel input queue + damage tracker:
@@ -38,6 +40,8 @@ const INQ_DMG_Y:Int=10
 const INQ_DMG_W:Int=11
 const INQ_DMG_H:Int=12
 pub const INQ_AGENT_KILL_EPOCH:Int=13
+pub const INQ_XHCI_STATE_PA:Int=14
+pub const INQ_PS2_PRESENT:Int=15
 const INQ_RING_BASE:Int=16
 fn kbc_wait_in_clear()->Bool!ring0!unsafe{
 unsafe{
@@ -57,6 +61,55 @@ x86.pause()
 spins+=1
 }
 (x86.in8(0x64)&0x01)!=0
+}
+}
+/// R58: 5-step safe i8042 PS/2 controller detection (prevents hangs on PS/2-less UEFI PCs).
+/// 1) Check ACPI FADT `IAPC_BOOT_ARCH` bit 1 (`8042`). If 0, NEVER touch ports 0x60/0x64.
+/// 2) Read status port 0x64 once; if 0xFF (floating bus), abort immediately.
+/// 3) Bounded disable (`0xAD`/`0xA7`) and drain stale output bytes (max 32).
+/// 4) Read controller config byte (`0x20`), clear IRQs (polling mode), write back (`0x60`).
+/// 5) Re-enable keyboard port (`0xAE`).
+pub fn probe_i8042_safe(iapc_boot_arch:U16)->(Bool,Str)!ring0!unsafe{
+unsafe{
+let first_st=if(iapc_boot_arch&0x0002)!=0{x86.in8(0x64)}else{0xFF}
+match xhci.i8042_acpi_allows_probe(iapc_boot_arch,first_st){
+ok(_)=>{}
+err(reason)=>return(false,reason)
+}
+if not kbc_wait_in_clear(){
+return(false,"I8042_TIMEOUT_STEP3")
+}
+x86.out8(0x64,0xAD)
+if not kbc_wait_in_clear(){
+return(false,"I8042_TIMEOUT_DISABLE_KBD")
+}
+x86.out8(0x64,0xA7)
+var d=0
+while(x86.in8(0x64)&0x01)!=0 and d<32{
+let _=x86.in8(0x60)
+d+=1
+}
+if not kbc_wait_in_clear(){
+return(false,"I8042_TIMEOUT_STEP4")
+}
+x86.out8(0x64,0x20)
+if not kbc_wait_out_full(){
+return(false,"I8042_TIMEOUT_READ_CFG")
+}
+let cfg=x86.in8(0x60)&~0x03
+if not kbc_wait_in_clear(){
+return(false,"I8042_TIMEOUT_WRITE_CFG")
+}
+x86.out8(0x64,0x60)
+if not kbc_wait_in_clear(){
+return(false,"I8042_TIMEOUT_WRITE_CFG2")
+}
+x86.out8(0x60,cfg)
+if not kbc_wait_in_clear(){
+return(false,"I8042_TIMEOUT_STEP5")
+}
+x86.out8(0x64,0xAE)
+(true,"I8042_PROBE_OK")
 }
 }
 /// Safely enable 8042 PS/2 AUX (mouse) port with bounded waits (P1 soft-fail safe on real hardware).
@@ -177,8 +230,10 @@ ext_e0:(kf&16)!=0,
 brk_f0:false,
 last_make:0,
 }
+// Only touch 8042 PS/2 ports if safe i8042 probe succeeded (prevents hangs on PS/2-less UEFI PCs)
+let ps2_ok=q.offset(INQ_PS2_PRESENT).read_volatile()!=0
 var n=0
-while n<32{
+while ps2_ok and n<32{
 let st=x86.in8(0x64)
 if(st&0x01)==0{
 break
@@ -205,6 +260,31 @@ none=>{}
 }
 }
 n+=1
+}
+// Drain pending USB HID boot keyboard Set 1 bytes from xHCI Event Ring (if active)
+let xhci_pa=q.offset(INQ_XHCI_STATE_PA).read_volatile()
+if xhci_pa!=0{
+var xn=0
+while xn<16{
+let xk=xhci_live.xhci_poll_scancode(xhci_pa)
+if not xk.0{
+break
+}
+let byte=xk.1
+if byte==0x58{
+let ep=q.offset(INQ_AGENT_KILL_EPOCH).read_volatile().wrap_add(1)
+q.offset(INQ_AGENT_KILL_EPOCH).write_volatile(ep)
+}else{
+match ps2_kbd.ps2_feed(mut kdec,byte){
+some(kev)=>{
+let ev=input_queue.key_event_to_input(kev)
+let _=inq_push_raw(inq_pa,input_queue.pack_event_w0(ev.kind,ev.source,ev.code),input_queue.pack_event_w1(ev.v0,ev.v1))
+}
+none=>{}
+}
+}
+xn+=1
+}
 }
 q.offset(INQ_M_PHASE).write_volatile(mdec.phase.to[U64]())
 q.offset(INQ_M_B0).write_volatile(mdec.b0.to[U64]())

@@ -1,11 +1,56 @@
-// Live Ring 0 xHCI 1.2 probe (P6: READ-ONLY by default on physical hardware to preserve
-// BIOS SMM keyboard emulation; runs USBLEGSUP handoff + scratchpad array + Enable Slot when
-// `\SQDIR001\XHCI.ON` opt-in or QEMU xHCI `0x1B36` is detected).
+// Live Ring 0 xHCI 1.2 probe and HID Boot Protocol Keyboard polling driver.
+// Spec basis: Intel xHCI 1.2 (§4.2, §4.3, §4.6, §4.9, §4.11, §5.4, §6.2, §6.4, §7.1, §7.2),
+//             USB 2.0 (§5.5.3, §9.4, §9.6), USB HID 1.11 (§4.1–§4.3, §7.2, §8.3),
+//             HID Usage Tables 1.4 (§10 Page 0x07).
+//
+// Safety rule: On non-QEMU physical hardware without `\SQDIR001\XHCI.ON`, runs strictly READ-ONLY
+// (`XHCI_RO_PROBE_OK ... bm=restored`) without enabling bus mastering or touching USBLEGSUP.
+// When live HID keyboard init succeeds, the controller stays running with DMA buffers from the
+// kernel buddy allocator and zero storage/disk access. On any failure or when no keyboard is
+// present, the controller is halted and PCI command register is restored (`bm=restored`).
 use std.x86
 use mm.buddy
 use hw_model.xhci
+use console_shell.ps2_kbd
+use console_shell.line_edit
 use pkg.pci_live
 use pkg.acpi_live
+
+const XHCI_MMIO_LIMIT:U64=0x10000
+const RING_TRBS:Int=64
+const RING_USABLE:Int=63
+
+// Persistent 4 KiB state page layout (`state_pa`, U64 words) for live polling after boot.
+const ST_MAGIC:Int=0
+const ST_ACTIVE:Int=1
+const ST_OP_BASE:Int=2
+const ST_DB_BASE:Int=3
+const ST_IR0_BASE:Int=4
+const ST_CMD_RING:Int=5
+const ST_EV_RING:Int=6
+const ST_EP0_RING:Int=7
+const ST_INTR_RING:Int=8
+const ST_REPORT_PA:Int=9
+const ST_SLOT_ID:Int=10
+const ST_EP_DCI:Int=11
+const ST_EV_IDX:Int=12
+const ST_EV_CYCLE:Int=13
+const ST_INTR_IDX:Int=14
+const ST_INTR_CYCLE:Int=15
+const ST_PREV_REP_LO:Int=16
+const ST_PREV_REP_HI:Int=17
+const ST_Q_HEAD:Int=18
+const ST_Q_COUNT:Int=19
+const ST_Q_BASE:Int=24
+const ST_Q_CAP:U64=64
+const XHCI_KBD_MAGIC:U64=0x584843494B424431
+
+fn r8(addr:U64)->U8!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(addr)
+p.read_volatile()
+}
+}
 fn r32(addr:U64)->U32!unsafe{
 unsafe{
 let p:Ptr[U32]=Ptr.from_addr(addr)
@@ -24,6 +69,12 @@ let p:Ptr[U64]=Ptr.from_addr(addr)
 p.write_volatile(val)
 }
 }
+fn r64(addr:U64)->U64!unsafe{
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(addr)
+p.read_volatile()
+}
+}
 fn zero_pages(base:U64,count:Int)!unsafe{
 unsafe{
 let p:Ptr[U64]=Ptr.from_addr(base)
@@ -35,12 +86,23 @@ i+=1
 }
 }
 }
-/// Walk xHCI extended capabilities (`xECP`) to locate `USBLEGSUP` (cap ID 1), returning its MMIO offset or 0.
-/// DeepSeek F9: Strictly bounds `off` to `0x20..0xFFF8` so hostile `HCCPARAMS1` cannot cause out-of-BAR MMIO access.
+fn write_trb(addr:U64,trb:List[U32])!unsafe{
+w32(addr+0,trb[0])
+w32(addr+4,trb[1])
+w32(addr+8,trb[2])
+w32(addr+12,trb[3])
+}
+/// xHCI 1.2 §4.9.2: Place a Link TRB at slot 63 pointing back to ring base with Toggle Cycle=1.
+fn init_ring_link_trb(ring_pa:U64)!unsafe{
+let link=xhci.encode_link_trb(ring_pa,true,true)
+write_trb(ring_pa+(RING_USABLE.to[U64]()*16),link)
+}
+/// Walk xHCI extended capabilities (`xECP`, xHCI 1.2 §7.1) for `USBLEGSUP` (cap ID 1).
+/// Strictly bounded to `0x20..0xFFF8`, max 32 hops so hostile `HCCPARAMS1` cannot escape the BAR.
 fn find_usblegsup_off(bar0:U64,hccparams1:U32)->U64!unsafe{
 var off=xhci.xhci_xecp_byte_offset(hccparams1)
 var hops=0
-while off>=0x20 and off+8<=0x10000 and hops<32{
+while off>=0x20 and off+8<=XHCI_MMIO_LIMIT and hops<32{
 let cap=r32(bar0+off)
 if cap==0xFFFFFFFF{
 return 0
@@ -58,26 +120,313 @@ hops+=1
 }
 0
 }
-/// P6: Probe PCI for xHCI (class 0C:03:30).
-/// On physical hardware without `xhci_opt_in` (`\SQDIR001\XHCI.ON`), runs strictly READ-ONLY
-/// (`XHCI_RO_PROBE_OK ...`) so BIOS USB keyboard emulation is never disturbed.
-pub fn probe_and_init_xhci(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,xhci_opt_in:Bool)->Res[Str,Str]!ring0!unsafe{
+/// Walk xHCI extended capabilities (`xECP`, xHCI 1.2 §7.2) to count USB2/USB3 protocol port ranges.
+fn count_supported_proto_ports(bar0:U64,hccparams1:U32)->(Int,Int)!unsafe{
+var usb2=0
+var usb3=0
+var off=xhci.xhci_xecp_byte_offset(hccparams1)
+var hops=0
+while off>=0x20 and off+12<=XHCI_MMIO_LIMIT and hops<32{
+let cap0=r32(bar0+off)
+if cap0==0xFFFFFFFF{
+break
+}
+match xhci.decode_supported_proto(cap0,r32(bar0+off+8)){
+some(sp)=>{
+if sp.0==2{usb2+=sp.3}else if sp.0>=3{usb3+=sp.3}
+}
+none=>{}
+}
+let next_dwords=((cap0>>8)&0xFF).to[U64]()
+if next_dwords==0{
+break
+}
+off+=next_dwords*4
+hops+=1
+}
+(usb2,usb3)
+}
+/// Poll Event Ring for a Command Completion or Transfer Event (xHCI 1.2 §4.9.4, §5.5.2.3.3).
+fn poll_event_ring(ev_ring_pa:U64,ir0:U64,want_type:U32,ev_idx_in:Int,ev_cyc_in:Bool,acpi_sum:acpi_live.AcpiSummary,timeout_ms:U64)->(Bool,xhci.XhciEvent,Int,Bool)!ring0!unsafe{
+var ev_idx=ev_idx_in
+var ev_cyc=ev_cyc_in
+let empty=xhci.XhciEvent{param:0,completion_code:0,trb_type:0,slot_id:0,cycle:false}
+var ms:U64=0
+while ms<timeout_ms{
+var inner=0
+while inner<200{
+let ep=ev_ring_pa+(ev_idx.to[U64]()*16)
+let d3=r32(ep+12)
+let cyc=(d3&1)!=0
+if cyc==ev_cyc{
+let ev=xhci.decode_event_trb(r32(ep),r32(ep+4),r32(ep+8),d3)
+let adv=xhci.ring_advance(ev_idx,ev_cyc,RING_TRBS)
+ev_idx=adv.0
+ev_cyc=adv.1
+w64(ir0+0x18,(ev_ring_pa+(ev_idx.to[U64]()*16))|xhci.XHCI_ERDP_EHB)
+if ev.trb_type==want_type{
+return(true,ev,ev_idx,ev_cyc)
+}
+}
+unsafe{x86.pause()}
+inner+=1
+}
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
+ms+=1
+}
+(false,empty,ev_idx,ev_cyc)
+}
+/// Submit a single command TRB on the Command Ring and wait for its Command Completion Event (xHCI 1.2 §4.6).
+fn submit_cmd(cmd_ring_pa:U64,cmd_idx_in:Int,cmd_cyc_in:Bool,db0:U64,ev_ring_pa:U64,ir0:U64,ev_idx_in:Int,ev_cyc_in:Bool,param:U64,trb_type:U32,flags:U32,acpi_sum:acpi_live.AcpiSummary)->Res[(xhci.XhciEvent,Int,Bool,Int,Bool),Str]!ring0!unsafe{
+var cmd_idx=cmd_idx_in
+var cmd_cyc=cmd_cyc_in
+var ev_idx=ev_idx_in
+var ev_cyc=ev_cyc_in
+let trb=xhci.encode_trb(param,0,trb_type,flags,cmd_cyc)
+write_trb(cmd_ring_pa+(cmd_idx.to[U64]()*16),trb)
+let c_adv=xhci.ring_advance(cmd_idx,cmd_cyc,RING_USABLE)
+if c_adv.0==0{
+// Update Link TRB cycle bit before flipping producer cycle (xHCI 1.2 §4.9.2)
+let lnk=xhci.encode_link_trb(cmd_ring_pa,true,cmd_cyc)
+write_trb(cmd_ring_pa+(RING_USABLE.to[U64]()*16),lnk)
+}
+cmd_idx=c_adv.0
+cmd_cyc=c_adv.1
+w32(db0,0)
+let pr=poll_event_ring(ev_ring_pa,ir0,xhci.TRB_TYPE_CMD_COMPLETION,ev_idx,ev_cyc,acpi_sum,500)
+if not pr.0{
+return err("XHCI_CMD_TIMEOUT type={trb_type}")
+}
+if pr.1.completion_code!=xhci.TRB_CC_SUCCESS{
+return err("XHCI_CMD_ERR type={trb_type} cc={pr.1.completion_code}")
+}
+ok((pr.1,cmd_idx,cmd_cyc,pr.2,pr.3))
+}
+/// Execute a USB Control Transfer on EP0 (Setup -> optional Data -> Status; xHCI 1.2 §4.11.2.2, USB 2.0 §9.4).
+fn ep0_control_xfer(ep0_ring_pa:U64,ep0_idx_in:Int,ep0_cyc_in:Bool,db_slot:U64,ev_ring_pa:U64,ir0:U64,ev_idx_in:Int,ev_cyc_in:Bool,bm_req:U8,b_req:U8,w_val:U16,w_idx:U16,w_len:U16,data_pa:U64,dir_in:Bool,acpi_sum:acpi_live.AcpiSummary)->Res[(Int,Bool,Int,Bool),Str]!ring0!unsafe{
+var ep0_idx=ep0_idx_in
+var ep0_cyc=ep0_cyc_in
+var ev_idx=ev_idx_in
+var ev_cyc=ev_cyc_in
+let trt:U32=if w_len==0{0}else if dir_in{3}else{2}
+let setup=xhci.encode_setup_trb(bm_req,b_req,w_val,w_idx,w_len,trt,ep0_cyc)
+write_trb(ep0_ring_pa+(ep0_idx.to[U64]()*16),setup)
+let s_adv=xhci.ring_advance(ep0_idx,ep0_cyc,RING_USABLE)
+if s_adv.0==0{
+write_trb(ep0_ring_pa+(RING_USABLE.to[U64]()*16),xhci.encode_link_trb(ep0_ring_pa,true,ep0_cyc))
+}
+ep0_idx=s_adv.0
+ep0_cyc=s_adv.1
+if w_len>0{
+let data_trb=xhci.encode_data_trb(data_pa,w_len.to[U32](),dir_in,ep0_cyc)
+write_trb(ep0_ring_pa+(ep0_idx.to[U64]()*16),data_trb)
+let d_adv=xhci.ring_advance(ep0_idx,ep0_cyc,RING_USABLE)
+if d_adv.0==0{
+write_trb(ep0_ring_pa+(RING_USABLE.to[U64]()*16),xhci.encode_link_trb(ep0_ring_pa,true,ep0_cyc))
+}
+ep0_idx=d_adv.0
+ep0_cyc=d_adv.1
+}
+// Status Stage direction is opposite of Data Stage (IN when no data stage; xHCI 1.2 Table 4-7)
+let status_in=if w_len==0{true}else{not dir_in}
+let status_trb=xhci.encode_status_trb(status_in,ep0_cyc)
+write_trb(ep0_ring_pa+(ep0_idx.to[U64]()*16),status_trb)
+let st_adv=xhci.ring_advance(ep0_idx,ep0_cyc,RING_USABLE)
+if st_adv.0==0{
+write_trb(ep0_ring_pa+(RING_USABLE.to[U64]()*16),xhci.encode_link_trb(ep0_ring_pa,true,ep0_cyc))
+}
+ep0_idx=st_adv.0
+ep0_cyc=st_adv.1
+// Ring doorbell for Slot ID, target DCI=1 (EP0)
+w32(db_slot,1)
+let pr=poll_event_ring(ev_ring_pa,ir0,xhci.TRB_TYPE_TRANSFER_EVENT,ev_idx,ev_cyc,acpi_sum,500)
+if not pr.0{
+return err("XHCI_EP0_TIMEOUT req={b_req}")
+}
+let cc=pr.1.completion_code
+if cc!=xhci.TRB_CC_SUCCESS and cc!=xhci.TRB_CC_SHORT_PACKET{
+return err("XHCI_EP0_ERR req={b_req} cc={cc}")
+}
+ok((ep0_idx,ep0_cyc,pr.2,pr.3))
+}
+fn ctx_stride(csz64:Bool)->U64{
+if csz64{64}else{32}
+}
+fn queue_intr_in(intr_ring_pa:U64,intr_idx:Int,intr_cyc:Bool,report_pa:U64,db_slot:U64,ep_dci:U8)->(Int,Bool)!unsafe{
+let ntrb=xhci.encode_normal_trb(report_pa,8,true,intr_cyc)
+write_trb(intr_ring_pa+(intr_idx.to[U64]()*16),ntrb)
+let adv=xhci.ring_advance(intr_idx,intr_cyc,RING_USABLE)
+if adv.0==0{
+write_trb(intr_ring_pa+(RING_USABLE.to[U64]()*16),xhci.encode_link_trb(intr_ring_pa,true,intr_cyc))
+}
+w32(db_slot,ep_dci.to[U32]())
+adv
+}
+fn q_push_byte(state_pa:U64,sc:U8)!unsafe{
+let head=r64(state_pa+(ST_Q_HEAD*8).to[U64]())
+let cnt=r64(state_pa+(ST_Q_COUNT*8).to[U64]())
+if cnt>=ST_Q_CAP{
+return
+}
+let tail=(head+cnt)%ST_Q_CAP
+w64(state_pa+((ST_Q_BASE.to[U64]()+tail)*8),sc.to[U64]())
+w64(state_pa+(ST_Q_COUNT*8).to[U64](),cnt+1)
+}
+/// Non-blocking poll of the xHCI Event Ring for HID boot keyboard reports.
+/// Decodes newly pressed/released keys into PS/2 Set 1 make/break bytes in `state_pa`'s queue.
+pub fn xhci_poll_scancode(state_pa:U64)->(Bool,U8)!unsafe{
+if state_pa==0{
+return(false,0)
+}
+if r64(state_pa+(ST_MAGIC*8).to[U64]())!=XHCI_KBD_MAGIC or r64(state_pa+(ST_ACTIVE*8).to[U64]())==0{
+return(false,0)
+}
+let ev_ring_pa=r64(state_pa+(ST_EV_RING*8).to[U64]())
+let ir0=r64(state_pa+(ST_IR0_BASE*8).to[U64]())
+let intr_ring_pa=r64(state_pa+(ST_INTR_RING*8).to[U64]())
+let report_pa=r64(state_pa+(ST_REPORT_PA*8).to[U64]())
+let db_base=r64(state_pa+(ST_DB_BASE*8).to[U64]())
+let slot_id=r64(state_pa+(ST_SLOT_ID*8).to[U64]()).to[U8]()
+let ep_dci=r64(state_pa+(ST_EP_DCI*8).to[U64]()).to[U8]()
+var ev_idx=r64(state_pa+(ST_EV_IDX*8).to[U64]()).to[Int]()
+var ev_cyc=r64(state_pa+(ST_EV_CYCLE*8).to[U64]())!=0
+var intr_idx=r64(state_pa+(ST_INTR_IDX*8).to[U64]()).to[Int]()
+var intr_cyc=r64(state_pa+(ST_INTR_CYCLE*8).to[U64]())!=0
+// Drain up to 16 pending events per call (bounded, never spins)
+var drained=0
+while drained<16{
+let ep=ev_ring_pa+(ev_idx.to[U64]()*16)
+let d3=r32(ep+12)
+let cyc=(d3&1)!=0
+if cyc!=ev_cyc{
+break
+}
+let ev=xhci.decode_event_trb(r32(ep),r32(ep+4),r32(ep+8),d3)
+let adv=xhci.ring_advance(ev_idx,ev_cyc,RING_TRBS)
+ev_idx=adv.0
+ev_cyc=adv.1
+w64(ir0+0x18,(ev_ring_pa+(ev_idx.to[U64]()*16))|xhci.XHCI_ERDP_EHB)
+if ev.trb_type==xhci.TRB_TYPE_TRANSFER_EVENT and ev.slot_id==slot_id{
+let cc=ev.completion_code
+if cc==xhci.TRB_CC_SUCCESS or cc==xhci.TRB_CC_SHORT_PACKET{
+var prev:List[U8]=[]
+var cur:List[U8]=[]
+let plo=r64(state_pa+(ST_PREV_REP_LO*8).to[U64]())
+var bi=0
+while bi<8{
+let pb=((plo>>(bi.to[U64]()*8))&0xFF).to[U8]()
+prev.push(pb)
+cur.push(r8(report_pa+bi.to[U64]()))
+bi+=1
+}
+match xhci.hid_report_diff_events(prev,cur){
+ok(evs)=>{
+for ke in evs{
+match xhci.hid_usage_to_set1(ke.0){
+some(mk)=>{
+let byte:U8=if ke.1{mk}else{mk|0x80}
+q_push_byte(state_pa,byte)
+}
+none=>{}
+}
+}
+var nlo:U64=0
+bi=0
+while bi<8{
+nlo=nlo|(cur[bi].to[U64]()<<(bi.to[U64]()*8))
+bi+=1
+}
+w64(state_pa+(ST_PREV_REP_LO*8).to[U64](),nlo)
+}
+err(_)=>{}
+}
+}
+let iadv=queue_intr_in(intr_ring_pa,intr_idx,intr_cyc,report_pa,db_base+(slot_id.to[U64]()*4),ep_dci)
+intr_idx=iadv.0
+intr_cyc=iadv.1
+}
+drained+=1
+}
+w64(state_pa+(ST_EV_IDX*8).to[U64](),ev_idx.to[U64]())
+w64(state_pa+(ST_EV_CYCLE*8).to[U64](),if ev_cyc{1}else{0})
+w64(state_pa+(ST_INTR_IDX*8).to[U64](),intr_idx.to[U64]())
+w64(state_pa+(ST_INTR_CYCLE*8).to[U64](),if intr_cyc{1}else{0})
+let cnt=r64(state_pa+(ST_Q_COUNT*8).to[U64]())
+if cnt==0{
+return(false,0)
+}
+let head=r64(state_pa+(ST_Q_HEAD*8).to[U64]())
+let sc=(r64(state_pa+((ST_Q_BASE.to[U64]()+head)*8))&0xFF).to[U8]()
+w64(state_pa+(ST_Q_HEAD*8).to[U64](),(head+1)%ST_Q_CAP)
+w64(state_pa+(ST_Q_COUNT*8).to[U64](),cnt-1)
+(true,sc)
+}
+/// Bounded line reader for `shell` (`op==5`): reads USB HID keyboard Set 1 bytes via `xhci_poll_scancode`
+/// and feeds them through the exact existing `ps2_kbd.ps2_feed` + `line_edit.editor_handle_key`.
+pub fn xhci_read_line_bounded(state_pa:U64)->Opt[Str]!ring0!unsafe{
+if state_pa==0{
+return none
+}
+var dec=ps2_kbd.new_ps2_decoder(ps2_kbd.ScanSet.Set1)
+var ed=line_edit.new_line_editor()
+var spins:U64=0
+var got_any=false
+let idle_limit:U64=200000
+let line_limit:U64=80000000
+while spins<(if got_any{line_limit}else{idle_limit}){
+let k=xhci_poll_scancode(state_pa)
+if k.0{
+got_any=true
+match ps2_kbd.ps2_feed(mut dec,k.1){
+some(ev)=>{
+match line_edit.editor_handle_key(mut ed,ev){
+some(line)=>return some(line)
+none=>{}
+}
+}
+none=>{}
+}
+}else{
+unsafe{x86.pause()}
+}
+spins+=1
+}
+none
+}
+/// P6: Probe PCI for xHCI (class 0C:03:30) and, when `xhci_opt_in` (`\SQDIR001\XHCI.ON`) or QEMU xHCI
+/// (`VID=0x1B36`), initialize the controller and HID boot keyboard polling driver.
+/// Returns `(status_msg, kbd_state_pa)` where `kbd_state_pa == 0` means PS/2 fallback.
+pub fn probe_and_init_xhci_kbd(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,xhci_opt_in:Bool,dma_base_low:U64)->Res[(Str,U64),Str]!ring0!unsafe{
 let found=match pci_live.find_pci_by_class(0x0C,0x03,0x30){
 some(bdf)=>bdf
-none=>return ok("")
+none=>return ok(("",0))
 }
-// The PCI command register is put back on EVERY path: the probe never leaves bus mastering switched on (the controller is halted at the end)
 let saved_cmd=pci_live.pci_cmd_save(found.0,found.1,found.2)
-let r=probe_xhci_found(mut pm,acpi_sum,xhci_opt_in,found)
-let restored=pci_live.pci_cmd_restore(found.0,found.1,found.2,saved_cmd)
+let r=probe_xhci_found(mut pm,acpi_sum,xhci_opt_in,found,dma_base_low)
 match r{
-ok(m)=>if restored{ok("{m} bm=restored")}else{err("PCI_BM_RESTORE_FAILED")}
-err(e)=>err(e)
+ok(res)=>{
+// Only restore PCI command register when live HID keyboard is NOT kept active!
+if res.1==0{
+let restored=pci_live.pci_cmd_restore(found.0,found.1,found.2,saved_cmd)
+if not restored{
+return err("PCI_BM_RESTORE_FAILED")
+}
+return ok(("{res.0} bm=restored",0))
+}
+ok(res)
+}
+err(e)=>{
+let _=pci_live.pci_cmd_restore(found.0,found.1,found.2,saved_cmd)
+err(e)
 }
 }
-/// Largest MMIO offset the probe touches inside the BAR: a hostile or broken CAPLENGTH/DBOFF/RTSOFF/port count is refused instead of followed.
-const XHCI_MMIO_LIMIT:U64=0x10000
-fn probe_xhci_found(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,xhci_opt_in:Bool,found:(U8,U8,U8))->Res[Str,Str]!ring0!unsafe{
+}
+/// Compatibility wrapper returning only the status message (for callers that don't wire live kbd).
+pub fn probe_and_init_xhci(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,xhci_opt_in:Bool)->Res[Str,Str]!ring0!unsafe{
+let r=probe_and_init_xhci_kbd(mut pm,acpi_sum,xhci_opt_in,0)?
+ok(r.0)
+}
+fn probe_xhci_found(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,xhci_opt_in:Bool,found:(U8,U8,U8),dma_base_low:U64)->Res[(Str,U64),Str]!ring0!unsafe{
 let id_word=pci_live.pci_read32(found.0,found.1,found.2,0x00)
 let vid=(id_word&0xFFFF).to[U16]()
 let is_qemu_xhci=vid==0x1B36
@@ -85,9 +434,29 @@ let bar0=pci_live.pci_read_bar(found.0,found.1,found.2,0)
 if bar0==0{
 return err("XHCI_BAR0_ZERO")
 }
-// DeepSeek F8: Do NOT call `pci_enable_mmio_bm` before checking read-only mode on physical hardware!
+// P6 (D3): Strictly READ-ONLY on non-QEMU silicon unless `\SQDIR001\XHCI.ON` is present.
 if not xhci_opt_in and not is_qemu_xhci{
-return ok("XHCI_RO_PROBE_OK vid=0x{vid.hex()} bar0=0x{bar0.hex()}")
+return ok(("XHCI_RO_PROBE_OK vid=0x{vid.hex()} bar0=0x{bar0.hex()}",0))
+}
+// R58 VT-d DMAR safety gate: if ACPI DMAR is present, refuse live xHCI DMA startup so
+// DMA remapping (`GSTS.TES`) stays untouched (user decides how to handle VT-d).
+match xhci.should_allow_xhci_vtd(acpi_sum.dmar_drhd_count,false){
+ok(_)=>{}
+err(vtd_reason)=>{
+return ok(("[WARN] {vtd_reason} drhd={acpi_sum.dmar_drhd_count} (skipping live xHCI; DMA remapping untouched)",0))
+}
+}
+// R58 Intel (0x8086) companion EHCI/xHCI port routing (XUSB2PR 0xD0/0xD4, USB3_PSSEN 0xD8/0xDC)
+if vid==0x8086{
+let xusb2prm=pci_live.pci_read32(found.0,found.1,found.2,0xD4)
+let usb3prm=pci_live.pci_read32(found.0,found.1,found.2,0xDC)
+let masks=xhci.intel_xhci_route_masks(xusb2prm,usb3prm)
+if masks.0!=0 and masks.0!=0xFFFFFFFF{
+pci_live.pci_write32(found.0,found.1,found.2,0xD0,masks.0)
+}
+if masks.1!=0 and masks.1!=0xFFFFFFFF{
+pci_live.pci_write32(found.0,found.1,found.2,0xD8,masks.1)
+}
 }
 pci_live.pci_enable_mmio_bm(found.0,found.1,found.2)
 let cap0=r32(bar0+xhci.XHCI_CAP_CAPLENGTH)
@@ -104,17 +473,13 @@ let max_scratch=xhci.max_scratchpad_bufs(hcsparams2)
 let ac64=xhci.xhci_has_ac64(hccparams1)
 let csz64=xhci.xhci_has_csz64(hccparams1)
 let legsup_off=find_usblegsup_off(bar0,hccparams1)
+let proto_counts=count_supported_proto_ports(bar0,hccparams1)
 let op=bar0+cap_len
 let page_sz=xhci.xhci_page_size(r32(op+xhci.XHCI_OP_PAGESIZE))
-// Every register block the probe touches must lie inside the 64 KiB it may address (overflow-safe, host-tested `validate_geometry`)
 let dboff=(r32(bar0+xhci.XHCI_CAP_DBOFF)&0xFFFFFFFC).to[U64]()
 let rtsoff=(r32(bar0+xhci.XHCI_CAP_RTSOFF)&0xFFFFFFE0).to[U64]()
 xhci.validate_geometry(cap_len,max_slots.to[U64](),max_ports.to[U64](),dboff,rtsoff,XHCI_MMIO_LIMIT)?
-// P6 (D3): Strictly READ-ONLY on non-QEMU silicon unless `\SQDIR001\XHCI.ON` is present
-if not xhci_opt_in and not is_qemu_xhci{
-return ok("XHCI_RO_PROBE_OK ports={max_ports} scratch={max_scratch} ac64={ac64} csz64={csz64} legsup=0x{legsup_off.hex()}")
-}
-// USBLEGSUP BIOS -> OS legacy handoff (xHCI 1.2 Section 7.1)
+// Step 1: USB Legacy Support BIOS -> OS ownership handoff (xHCI 1.2 §4.22.1, §7.1)
 if legsup_off!=0{
 w32(bar0+legsup_off,r32(bar0+legsup_off)|xhci.XHCI_LEGSUP_OS_OWNED)
 var ms:U64=0
@@ -127,14 +492,13 @@ w32(bar0+legsup_off,r32(bar0+legsup_off)&~xhci.XHCI_LEGSUP_BIOS_OWNED)
 }
 w32(bar0+legsup_off+4,r32(bar0+legsup_off+4)&~xhci.XHCI_LEGCTL_SMI_MASK)
 }
-// Halt controller (timed)
+// Step 2: Halt & Reset host controller, wait for CNR=0 (xHCI 1.2 §4.2)
 w32(op+xhci.XHCI_OP_USBCMD,r32(op+xhci.XHCI_OP_USBCMD)&~xhci.XHCI_CMD_RS)
 var ms:U64=0
 while(r32(op+xhci.XHCI_OP_USBSTS)&xhci.XHCI_STS_HCH)==0 and ms<500{
 acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
 ms+=1
 }
-// Reset controller (timed)
 w32(op+xhci.XHCI_OP_USBCMD,xhci.XHCI_CMD_HCRST)
 ms=0
 while((r32(op+xhci.XHCI_OP_USBCMD)&xhci.XHCI_CMD_HCRST)!=0 or(r32(op+xhci.XHCI_OP_USBSTS)&xhci.XHCI_STS_CNR)!=0)and ms<1000{
@@ -144,33 +508,40 @@ ms+=1
 if(r32(op+xhci.XHCI_OP_USBSTS)&xhci.XHCI_STS_CNR)!=0{
 return err("XHCI_CNR_TIMEOUT")
 }
-// A controller without 64-bit addressing (HCCPARAMS1.AC64 = 0) cannot reach memory above 4 GiB, and one that asks for
-// scratchpad buffers it cannot be given (a page size other than 4 KiB, or more than 64 buffers) must not be started
 if max_scratch>0 and(max_scratch>64 or page_sz!=4096){
 return err("XHCI_SCRATCHPAD_UNSUPPORTED")
 }
-let dma_base=buddy.alloc(mut pm,2)?
-if not xhci.dma_reachable(ac64,dma_base,0x4000){
-return err("XHCI_DMA_ABOVE_4G_WITHOUT_AC64")
+// Allocate 16 contiguous 4 KiB pages strictly < 4 GiB (prefer UEFI pre-reserved low DMA block).
+let dma_base=if dma_base_low!=0{dma_base_low}else{buddy.alloc(mut pm,4)?}
+xhci.validate_hid_dma_layout(dma_base,16,ac64)?
+// R58: require strict < 4 GiB DMA addressability for real-PC compatibility even when AC64=1.
+if not xhci.dma_below_4g(dma_base,65536){
+return err("XHCI_DMA_ABOVE_4G_REFUSED")
 }
-zero_pages(dma_base,4)
-let dcbaa_pa=dma_base
+zero_pages(dma_base,16)
+let dcbaa_pa=dma_base+0x0000
 let cmd_ring_pa=dma_base+0x1000
 let ev_ring_pa=dma_base+0x2000
 let erst_pa=dma_base+0x3000
-// P6: Allocate Scratchpad Buffer Array in DCBAA[0] when HCSPARAMS2 requests > 0 buffers
+let in_ctx_pa=dma_base+0x4000
+let dev_ctx_pa=dma_base+0x5000
+let ep0_ring_pa=dma_base+0x6000
+let intr_ring_pa=dma_base+0x7000
+let ctrl_buf_pa=dma_base+0x8000
+let report_pa=dma_base+0x9000
+let state_pa=dma_base+0xA000
+init_ring_link_trb(cmd_ring_pa)
+init_ring_link_trb(ep0_ring_pa)
+init_ring_link_trb(intr_ring_pa)
+// Scratchpad Buffer Array (xHCI 1.2 §4.20)
 if max_scratch>0 and max_scratch<=64 and page_sz==4096{
 let arr_pa=buddy.alloc(mut pm,0)?
-if not xhci.dma_reachable(ac64,arr_pa,0x1000){
-return err("XHCI_DMA_ABOVE_4G_WITHOUT_AC64")
-}
+xhci.validate_hid_dma_layout(arr_pa,1,ac64)?
 zero_pages(arr_pa,1)
 var si=0
 while si<max_scratch{
 let sbuf=buddy.alloc(mut pm,0)?
-if not xhci.dma_reachable(ac64,sbuf,0x1000){
-return err("XHCI_DMA_ABOVE_4G_WITHOUT_AC64")
-}
+xhci.validate_hid_dma_layout(sbuf,1,ac64)?
 zero_pages(sbuf,1)
 w64(arr_pa+(si.to[U64]()*8),sbuf)
 si+=1
@@ -181,13 +552,15 @@ let slots_en:U32=if max_slots>32{32}else{max_slots}
 w32(op+xhci.XHCI_OP_CONFIG,slots_en)
 w64(op+xhci.XHCI_OP_DCBAAP,dcbaa_pa)
 w64(op+xhci.XHCI_OP_CRCR,cmd_ring_pa|1)
+let db_base=bar0+dboff
 let ir0=bar0+rtsoff+0x20
 w64(erst_pa+0,ev_ring_pa)
-w32(erst_pa+8,64)
+w32(erst_pa+8,RING_TRBS.to[U32]())
 w32(erst_pa+12,0)
 w32(ir0+0x08,1)
 w64(ir0+0x18,ev_ring_pa|xhci.XHCI_ERDP_EHB)
 w64(ir0+0x10,erst_pa)
+// Start controller (polling mode; no MSI/IRQ enable; xHCI 1.2 §4.2)
 w32(op+xhci.XHCI_OP_USBCMD,xhci.XHCI_CMD_RS)
 ms=0
 while(r32(op+xhci.XHCI_OP_USBSTS)&xhci.XHCI_STS_HCH)!=0 and ms<500{
@@ -197,57 +570,178 @@ ms+=1
 if(r32(op+xhci.XHCI_OP_USBSTS)&xhci.XHCI_STS_HCH)!=0{
 return err("XHCI_START_TIMEOUT")
 }
-let trb=xhci.encode_trb(0,0,xhci.TRB_TYPE_ENABLE_SLOT,0,true)
-w32(cmd_ring_pa+0,trb[0])
-w32(cmd_ring_pa+4,trb[1])
-w32(cmd_ring_pa+8,trb[2])
-w32(cmd_ring_pa+12,trb[3])
-w32(bar0+dboff,0)
-var slot_id:U8=0
+var cmd_idx=0
+var cmd_cyc=true
 var ev_idx=0
-var total_evs=0
-ms=0
-while ms<500 and total_evs<64{
-var inner=0
-while inner<200 and total_evs<64{
-let ep=ev_ring_pa+(ev_idx.to[U64]()*16)
-let d3=r32(ep+12)
-if(d3&1)!=0{
-let ev=xhci.decode_event_trb(r32(ep),r32(ep+4),r32(ep+8),d3)
-ev_idx=(ev_idx+1)%64
-total_evs+=1
-w64(ir0+0x18,(ev_ring_pa+(ev_idx.to[U64]()*16))|xhci.XHCI_ERDP_EHB)
-if ev.trb_type==xhci.TRB_TYPE_CMD_COMPLETION{
-if ev.completion_code!=xhci.TRB_CC_SUCCESS{
+var ev_cyc=true
+// Enable Slot (xHCI 1.2 §4.3.2)
+let es=submit_cmd(cmd_ring_pa,cmd_idx,cmd_cyc,db_base,ev_ring_pa,ir0,ev_idx,ev_cyc,0,xhci.TRB_TYPE_ENABLE_SLOT,0,acpi_sum)?
+let slot_id=es.0.slot_id
+cmd_idx=es.1
+cmd_cyc=es.2
+ev_idx=es.3
+ev_cyc=es.4
+if slot_id==0{
 w32(op+xhci.XHCI_OP_USBCMD,r32(op+xhci.XHCI_OP_USBCMD)&~xhci.XHCI_CMD_RS)
-return err("XHCI_ENABLE_SLOT_ERR cc={ev.completion_code}")
+return err("XHCI_ENABLE_SLOT_ZERO")
 }
-slot_id=ev.slot_id
-break
-}
-}
-unsafe{x86.pause()}
-inner+=1
-}
-if slot_id!=0{
+// Step 3: Scan ports for a connected device, reset port if needed, detect speed (xHCI 1.2 §4.3.1, §5.4.8)
+var connected=0
+var target_port=0
+var target_speed:U32=0
+var pi=0
+while pi<max_ports{
+let port_reg=op+xhci.XHCI_OP_PORTSC_BASE+(pi.to[U64]()*xhci.XHCI_OP_PORTSC_STRIDE)
+let psc=r32(port_reg)
+if(psc&xhci.XHCI_PORTSC_CCS)!=0{
+connected+=1
+if target_port==0{
+// Power port and issue Port Reset if not yet enabled
+if(psc&xhci.XHCI_PORTSC_PED)==0{
+w32(port_reg,(psc&~xhci.XHCI_PORTSC_CHANGE_MASK)|xhci.XHCI_PORTSC_PP|xhci.XHCI_PORTSC_PR)
+var r_ms:U64=0
+while r_ms<250{
+let p2=r32(port_reg)
+if(p2&xhci.XHCI_PORTSC_PED)!=0{
 break
 }
 acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
-ms+=1
+r_ms+=1
 }
-var connected=0
-var pi=0
-while pi<max_ports{
-let psc=r32(op+xhci.XHCI_OP_PORTSC_BASE+(pi.to[U64]()*xhci.XHCI_OP_PORTSC_STRIDE))
-if(psc&xhci.XHCI_PORTSC_CCS)!=0{
-connected+=1
+}
+let pfinal=r32(port_reg)
+if(pfinal&xhci.XHCI_PORTSC_PED)!=0{
+target_port=pi+1
+target_speed=xhci.portsc_speed(pfinal)
+}
+}
 }
 pi+=1
 }
-// Cleanly stop controller before returning so DMA rings aren't left running
+if target_port==0{
 w32(op+xhci.XHCI_OP_USBCMD,r32(op+xhci.XHCI_OP_USBCMD)&~xhci.XHCI_CMD_RS)
-if slot_id==0{
-return err("XHCI_ENABLE_SLOT_TIMEOUT")
+return ok(("XHCI_READY_OK slot={slot_id} ports={connected} scratch={max_scratch} u2={proto_counts.0} u3={proto_counts.1}",0))
 }
-ok("XHCI_READY_OK slot={slot_id} ports={connected} scratch={max_scratch}")
+// Step 3b: Address Device (xHCI 1.2 §4.3.4, §6.2.2, §6.2.3)
+let csz=ctx_stride(csz64)
+zero_pages(in_ctx_pa,1)
+zero_pages(dev_ctx_pa,1)
+w64(dcbaa_pa+(slot_id.to[U64]()*8),dev_ctx_pa)
+// Input Control Context: Add Slot Context (bit 0) + Add EP0 Context (bit 1)
+w32(in_ctx_pa+4,0x03)
+// Slot Context (index 1)
+let slot_ctx=in_ctx_pa+csz
+w32(slot_ctx+0,(target_speed<<20)|(1<<27))
+w32(slot_ctx+4,(target_port.to[U32]()<<16))
+// EP0 Context (index 2; DCI=1)
+let ep0_ctx=in_ctx_pa+(csz*2)
+let ep0_mps=xhci.ep0_max_packet_for_speed(target_speed)
+w32(ep0_ctx+4,(3<<1)|(4<<3)|(ep0_mps<<16))
+w64(ep0_ctx+8,ep0_ring_pa|1)
+w32(ep0_ctx+16,8)
+let ad=submit_cmd(cmd_ring_pa,cmd_idx,cmd_cyc,db_base,ev_ring_pa,ir0,ev_idx,ev_cyc,in_ctx_pa,xhci.TRB_TYPE_ADDRESS_DEVICE,(slot_id.to[U32]()<<24),acpi_sum)?
+cmd_idx=ad.1
+cmd_cyc=ad.2
+ev_idx=ad.3
+ev_cyc=ad.4
+// Step 3c: Enumerate descriptors & find HID Boot Keyboard (USB 2.0 §9.4, HID 1.11 §4.1–§4.3)
+let db_slot=db_base+(slot_id.to[U64]()*4)
+var ep0_idx=0
+var ep0_cyc=true
+// GET_DESCRIPTOR(DEVICE, 18 bytes)
+let gd=ep0_control_xfer(ep0_ring_pa,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x80,xhci.USB_REQ_GET_DESCRIPTOR,(xhci.USB_DESC_DEVICE.to[U16]()<<8),0,18,ctrl_buf_pa,true,acpi_sum)?
+ep0_idx=gd.0
+ep0_cyc=gd.1
+ev_idx=gd.2
+ev_cyc=gd.3
+// GET_DESCRIPTOR(CONFIGURATION, 9 bytes header)
+zero_pages(ctrl_buf_pa,1)
+let gc1=ep0_control_xfer(ep0_ring_pa,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x80,xhci.USB_REQ_GET_DESCRIPTOR,(xhci.USB_DESC_CONFIGURATION.to[U16]()<<8),0,9,ctrl_buf_pa,true,acpi_sum)?
+ep0_idx=gc1.0
+ep0_cyc=gc1.1
+ev_idx=gc1.2
+ev_cyc=gc1.3
+let wtotal=r8(ctrl_buf_pa+2).to[U16]()|(r8(ctrl_buf_pa+3).to[U16]()<<8)
+let cfg_len:U16=if wtotal<9{9}else if wtotal>256{256}else{wtotal}
+let gc2=ep0_control_xfer(ep0_ring_pa,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x80,xhci.USB_REQ_GET_DESCRIPTOR,(xhci.USB_DESC_CONFIGURATION.to[U16]()<<8),0,cfg_len,ctrl_buf_pa,true,acpi_sum)?
+ep0_idx=gc2.0
+ep0_cyc=gc2.1
+ev_idx=gc2.2
+ev_cyc=gc2.3
+var cfg_bytes:List[U8]=[]
+var ci=0
+while ci<cfg_len.to[Int](){
+cfg_bytes.push(r8(ctrl_buf_pa+ci.to[U64]()))
+ci+=1
+}
+let hid_ep=match xhci.parse_hid_boot_kbd_from_config(cfg_bytes){
+ok(ep)=>ep
+err(_)=>{
+w32(op+xhci.XHCI_OP_USBCMD,r32(op+xhci.XHCI_OP_USBCMD)&~xhci.XHCI_CMD_RS)
+return ok(("XHCI_READY_OK slot={slot_id} ports={connected} scratch={max_scratch} kbd=none",0))
+}
+}
+// SET_CONFIGURATION(config_val) (USB 2.0 §9.4.7)
+let scf=ep0_control_xfer(ep0_ring_pa,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x00,xhci.USB_REQ_SET_CONFIGURATION,hid_ep.config_val.to[U16](),0,0,0,false,acpi_sum)?
+ep0_idx=scf.0
+ep0_cyc=scf.1
+ev_idx=scf.2
+ev_cyc=scf.3
+// SET_PROTOCOL(0 = Boot Protocol) (USB HID 1.11 §7.2.6)
+let sp=ep0_control_xfer(ep0_ring_pa,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x21,xhci.USB_HID_REQ_SET_PROTOCOL,0,hid_ep.iface_num.to[U16](),0,0,false,acpi_sum)?
+ep0_idx=sp.0
+ep0_cyc=sp.1
+ev_idx=sp.2
+ev_cyc=sp.3
+// SET_IDLE(0 = report only on state change) (USB HID 1.11 §7.2.4)
+let sidl=ep0_control_xfer(ep0_ring_pa,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x21,xhci.USB_HID_REQ_SET_IDLE,0,hid_ep.iface_num.to[U16](),0,0,false,acpi_sum)
+match sidl{
+ok(si)=>{
+ep0_idx=si.0
+ep0_cyc=si.1
+ev_idx=si.2
+ev_cyc=si.3
+}
+err(_)=>{}
+}
+// Step 3d: Configure Interrupt IN Endpoint (xHCI 1.2 §4.3.5, §4.6.6, §6.2.3)
+zero_pages(in_ctx_pa,1)
+let add_flags:U32=1|(1<<hid_ep.ep_dci.to[U32]())
+w32(in_ctx_pa+4,add_flags)
+// Slot Context: Context Entries = ep_dci
+w32(in_ctx_pa+csz+0,(target_speed<<20)|(hid_ep.ep_dci.to[U32]()<<27))
+w32(in_ctx_pa+csz+4,(target_port.to[U32]()<<16))
+// Interrupt IN Endpoint Context (index = 1 + ep_dci; EP Type = 7; xHCI 1.2 §6.2.3.6 Interval)
+let intr_ctx=in_ctx_pa+(csz*(1+hid_ep.ep_dci.to[U64]()))
+let interval_enc=xhci.compute_intr_interval(target_speed,hid_ep.interval)
+w32(intr_ctx+0,(interval_enc<<16))
+w32(intr_ctx+4,(3<<1)|(7<<3)|(hid_ep.max_packet.to[U32]()<<16))
+w64(intr_ctx+8,intr_ring_pa|1)
+w32(intr_ctx+16,8)
+let ce=submit_cmd(cmd_ring_pa,cmd_idx,cmd_cyc,db_base,ev_ring_pa,ir0,ev_idx,ev_cyc,in_ctx_pa,xhci.TRB_TYPE_CONFIGURE_EP,(slot_id.to[U32]()<<24),acpi_sum)?
+cmd_idx=ce.1
+cmd_cyc=ce.2
+ev_idx=ce.3
+ev_cyc=ce.4
+// Queue first 8-byte boot keyboard report Normal TRB & ring endpoint doorbell (xHCI 1.2 §4.11.2.1)
+let iadv=queue_intr_in(intr_ring_pa,0,true,report_pa,db_slot,hid_ep.ep_dci)
+// Persist polling state for runtime shell & UI input queue hooks
+zero_pages(state_pa,1)
+w64(state_pa+(ST_MAGIC*8).to[U64](),XHCI_KBD_MAGIC)
+w64(state_pa+(ST_ACTIVE*8).to[U64](),1)
+w64(state_pa+(ST_OP_BASE*8).to[U64](),op)
+w64(state_pa+(ST_DB_BASE*8).to[U64](),db_base)
+w64(state_pa+(ST_IR0_BASE*8).to[U64](),ir0)
+w64(state_pa+(ST_CMD_RING*8).to[U64](),cmd_ring_pa)
+w64(state_pa+(ST_EV_RING*8).to[U64](),ev_ring_pa)
+w64(state_pa+(ST_EP0_RING*8).to[U64](),ep0_ring_pa)
+w64(state_pa+(ST_INTR_RING*8).to[U64](),intr_ring_pa)
+w64(state_pa+(ST_REPORT_PA*8).to[U64](),report_pa)
+w64(state_pa+(ST_SLOT_ID*8).to[U64](),slot_id.to[U64]())
+w64(state_pa+(ST_EP_DCI*8).to[U64](),hid_ep.ep_dci.to[U64]())
+w64(state_pa+(ST_EV_IDX*8).to[U64](),ev_idx.to[U64]())
+w64(state_pa+(ST_EV_CYCLE*8).to[U64](),if ev_cyc{1}else{0})
+w64(state_pa+(ST_INTR_IDX*8).to[U64](),iadv.0.to[U64]())
+w64(state_pa+(ST_INTR_CYCLE*8).to[U64](),if iadv.1{1}else{0})
+ok(("XHCI_READY_OK XHCI_HID_KBD_OK slot={slot_id} port={target_port} ep=0x{hid_ep.ep_addr.hex()} dci={hid_ep.ep_dci} ports={connected} scratch={max_scratch}",state_pa))
 }

@@ -1,0 +1,284 @@
+# SiqodOS First Real-PC Hardware Bring-Up Guide
+
+This guide walks through preparing, verifying, and booting SiqodOS on a real x86-64 UEFI PC for the very first time using a **file-copy FAT32 USB workflow** (no raw disk-imaging tools).
+
+---
+
+## 1. Mandatory Safety Rules (Read Before Starting)
+
+1. **ALWAYS disable or physically disconnect all internal drives in BIOS/UEFI before booting.**
+   - Unplug internal NVMe/SATA drives or disable their M.2/SATA ports in UEFI Setup for your first real-PC test.
+   - Even though SiqodOS probes NVMe, AHCI, and xHCI strictly **read-only** by default, physical isolation guarantees zero risk to your host operating system or personal data.
+2. **Understand the disk-write and ESP marker-file gates (current `origin/main`).**
+   - **`\SQDIR001\WRITE.OK` and model-string gates have been REMOVED.** The kernel no longer reads `WRITE.OK` and no longer guesses QEMU vs. real hardware from drive model strings.
+   - Disk writes and formatting are now controlled **exclusively** by **`PartitionGate`** (`os/libs/hw_model/src/partition_gate.sq`). It approves a write window **only** when:
+     - The disk has a valid GPT (protective MBR `0xEE` with entries 1..3 unused, matching header and entry-array CRC-32, valid geometry), contains **exactly one** dedicated SiqodOS CASFS partition (`SIQODOSCASFSPART`), and every other non-empty partition is an EFI System Partition (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`) with no overlap — so any disk carrying Windows, Linux, macOS, unknown data, or ESP-only layout is **never approved** (`gate=none`); **or**
+     - It is a raw SiqodOS tool image (`mkdisk.sh`) whose sector 32 starts with `SQDIR001` (window restricted to sectors `0..31` only).
+   - `fs_open_disk` (`os/kernel/src/phase6_ipc.sq`) calls `partition_gate.may_format(e, true)` and formats `cas_fs` **only** when the gate approves the window **and** the mount error starts with `nofs:` (never on `io:`, `corrupt:`, `dead:`, or any other error). If the gate refuses a disk, writes stay in RAM (`NO_DISK_WINDOW`) and `fs_flush_disk` refuses to touch the disk.
+   - **ESP marker files status:**
+
+| Marker File (`\SQDIR001\...`) | Status in `origin/main` | Why / Effect |
+|---|---|---|
+| `WRITE.OK` | **REMOVED** (not read) | Replaced by `PartitionGate` structural GPT/GUID & `SQDIR001` verification. Do not create it anyway. |
+| `XHCI.ON` | **STILL EXISTS** (`main.sq:2241`) | Absent = strictly read-only xHCI probe on non-QEMU silicon (`XHCI_RO_PROBE_OK ... bm=restored`), preserving BIOS SMM USB keyboard emulation. Present = runs `USBLEGSUP` handoff & live xHCI init. **Keep absent for first boot.** |
+| `STRICT.ON` | **STILL EXISTS** (`main.sq:2242`) | Absent = soft-fail warnings for missing VirtIO-net (`NET_NONE`), partial SMP (`SMP_PARTIAL`), or timer IRQ timeout (`SCHED_SKIPPED`). Present = hard `qemu_exit` failure on those conditions. **Keep absent for first boot.** |
+3. **NEVER use raw block-device writers (no Rufus, no Etcher, no `dd`, no `diskpart`).**
+   - Modern UEFI firmware boots directly from a normal FAT32 USB drive containing `\EFI\BOOT\BOOTX64.EFI`.
+   - The file-copy method eliminates the risk of overwriting the wrong physical disk.
+4. **Always verify the generated ESP image in QEMU+OVMF first.**
+   - Do not take a build to real hardware until `os/tools/verify_esp_image.sh` passes cleanly.
+
+---
+
+## 2. Build and Verify the ESP Image Locally
+
+The image builders produce a local `.img` file, a file manifest (`.files.txt`), and a SHA-256 checksum (`.sha256`). They **never** write to physical devices or removable drives.
+
+### Option A: Windows (PowerShell)
+
+Run from the repository root to generate the FAT32 ESP image and a local staging folder of files to copy:
+
+```powershell
+.\os\tools\make_esp_image.ps1 -OutImg .\build\siqodos-esp.img -StageDir .\build\esp_files
+```
+
+### Option B: WSL / Linux (Bash)
+
+Run from the repository root:
+
+```sh
+bash os/tools/make_esp_image.sh ./build/siqodos-esp.img --stage-dir ./build/esp_files
+```
+
+### Expected Local Outputs
+
+- `./build/siqodos-esp.img` — Reproducible 36 MiB GPT disk image with a single 33 MiB FAT32 ESP partition.
+- `./build/siqodos-esp.img.sha256` — SHA-256 digest of the `.img` file.
+- `./build/siqodos-esp.img.files.txt` — Complete list of every file inside the ESP (`\EFI\BOOT\BOOTX64.EFI` and 19 Ring 3 ELF64 programs in `\SQDIR001\`) with byte sizes and SHA-256 digests.
+- `./build/esp_files/` — Plain directory tree (`EFI\BOOT\BOOTX64.EFI` and `SQDIR001\*.elf`) ready for manual file copy to a FAT32 USB drive.
+
+### Verify the Image in QEMU+OVMF (WSL)
+
+Before touching a USB drive, verify the `.img` file in QEMU+OVMF:
+
+```sh
+bash os/tools/verify_esp_image.sh ./build/siqodos-esp.img
+```
+
+Confirm the script prints `PASS: SiqodOS ESP image verified cleanly under QEMU+OVMF!`, confirming:
+- OVMF boots `\EFI\BOOT\BOOTX64.EFI` from the FAT32 ESP image without a VirtIO-blk data disk.
+- The kernel preloads `\SQDIR001\*.elf` (`ESP_ELF_LOAD_OK`), reaches `SHELL_READY`, and verifies ESP-preloaded `desktop_srv` starts (`CLIENT_RED_OK`, `UI_DESK_FOCUS_NOTEPAD`). Full interactive Phase 15 notepad typing/PPM verification lives in `os/tools/phase15_test.sh`.
+- Protected NVMe and AHCI disks stay untouched by `PartitionGate` (`NVME_RO_PROBE_OK` and `AHCI_RO_PROBE_OK` with `gate=none` and `bm=restored`, no `NVME_CASFS_OK`, `NVME_SENTINEL_INTACT_OK`).
+- The top-right GOP Stage Banner renders (`STAGE_BANNER_PPM_OK`).
+
+---
+
+## 3. Wrong-Drive Prevention Checklist
+
+Complete every item **before** formatting or copying files to a USB flash drive:
+
+- [ ] Use a dedicated, spare USB flash drive (2 GB to 32 GB recommended; drives >32 GB may require exFAT in Windows UI, which UEFI does not universally boot).
+- [ ] Unplug all other external USB drives, backup disks, and SD cards from the PC.
+- [ ] Open File Explorer (or your OS file manager) **before** inserting the USB drive and note every existing drive letter (for example, `C:` and `D:`).
+- [ ] Plug in the spare USB drive and confirm exactly **one** new drive letter appears (for example, `E:`).
+- [ ] Check the drive's **total capacity** and **volume label** in Properties — confirm it matches your small USB stick (e.g., 8 GB / 16 GB / 32 GB) and is **not** an internal SSD/HDD.
+- [ ] Open the USB drive and confirm it contains **no important files** (or back them up elsewhere first).
+- [ ] Never open `diskpart`, never select a raw `PhysicalDrive`, and never run block-level write commands.
+
+---
+
+## 4. Prepare the USB Drive (File-Copy Method, Not Rufus)
+
+### Step 4.1: Format the Empty USB Drive as FAT32
+
+- **On Windows (Graphical Format Dialog):**
+  1. Open **File Explorer** → **This PC**.
+  2. Right-click **only** the verified USB drive letter (from Section 3) and click **Format...**.
+  3. Set:
+     - **File system:** `FAT32`
+     - **Allocation unit size:** `Default allocation size`
+     - **Volume label:** `SIQODOS` (optional, 11 characters max)
+     - **Quick Format:** Checked
+  4. Re-verify the drive letter and capacity at the top of the dialog, then click **Start**.
+- **On Linux / macOS:**
+  - Use the graphical **Disks** (GNOME Disks) or **Disk Utility** application to format the verified USB partition as **FAT32 (MS-DOS FAT)** with a single partition.
+
+### Step 4.2: Copy `BOOTX64.EFI` and `\SQDIR001\*.elf`
+
+1. Open your local staging folder (`.\build\esp_files\`) generated in Section 2.
+2. Copy both top-level folders (`EFI` and `SQDIR001`) into the **root** of the FAT32 USB drive using standard File Explorer drag-and-drop (or Copy/Paste).
+3. Verify the USB drive contains this exact directory structure:
+   ```text
+   <USB_ROOT>\
+     EFI\
+       BOOT\
+         BOOTX64.EFI
+     SQDIR001\
+       init.elf
+       shell.elf
+       ls.elf
+       cat.elf
+       echo.elf
+       wc.elf
+       grep.elf
+       ping.elf
+       dns.elf
+       tcp.elf
+       sec_bad.elf
+       hello.elf
+       sec_nocap.elf
+       sec_ro.elf
+       ui_demo.elf
+       display_srv.elf
+       win_client.elf
+       desktop_srv.elf
+       desktop_cli.elf
+   ```
+4. **Safety check:** Confirm that **NONE** of the following marker files exist inside `<USB_ROOT>\SQDIR001\`:
+   - `XHCI.ON` (**MUST BE ABSENT** — still checked in `main.sq:2241`; keeps xHCI read-only to preserve BIOS USB keyboard emulation)
+   - `STRICT.ON` (**MUST BE ABSENT** — still checked in `main.sq:2242`; allows offline boot without VirtIO-net)
+   - `WRITE.OK` (**removed from kernel** — no longer read; `PartitionGate` governs all disk writes, keep absent anyway)
+5. **Integrity check:** Compare the SHA-256 of `<USB_ROOT>\EFI\BOOT\BOOTX64.EFI` against the `\EFI\BOOT\BOOTX64.EFI` line in `.\build\siqodos-esp.img.files.txt` (on Windows PowerShell, `Get-FileHash <USB_ROOT>\EFI\BOOT\BOOTX64.EFI -Algorithm SHA256`).
+6. Use **Safely Remove Hardware and Eject Media** before unplugging the USB drive.
+
+---
+
+## 5. BIOS / UEFI Pre-Flight Setup and Booting from USB
+
+1. Power on the target PC and enter **UEFI Setup** (typically `F2`, `Del`, `F10`, or `Esc`).
+2. Configure these settings:
+   - **Internal NVMe / SATA Drives:** **DISABLED** in UEFI Setup (or physically unplugged before powering on).
+   - **Secure Boot:** **OFF / Disabled** (SiqodOS `BOOTX64.EFI` is unsigned).
+   - **CSM / Legacy Boot:** **OFF / Disabled** (pure 64-bit UEFI mode).
+   - **Fast Boot:** **OFF / Disabled** (ensures reliable USB detection and boot-menu access).
+   - **USB Legacy Keyboard Emulation:** Leave at default (read-only xHCI probe preserves BIOS SMM keyboard emulation).
+3. **Photograph** the UEFI Setup pages showing:
+   - Internal drives disabled/absent
+   - Secure Boot disabled
+   - Boot mode set to UEFI
+4. Save settings and reboot into the **UEFI One-Time Boot Menu** (typically `F12`, `F11`, `F8`, or `Esc`).
+5. Plug in the SiqodOS FAT32 USB drive (prefer a direct motherboard USB 2.0 or USB 3.0 port; avoid external hubs).
+6. Select the **UEFI** entry for your USB drive (for example, `UEFI: SanDisk ...` or `UEFI: Generic Flash Disk`).
+
+---
+
+## 6. What Should Appear on Screen and Serial Port
+
+### Exact Version / Signature Lines (Current `origin/main`)
+
+- **Pre-exit UEFI text banner** (briefly shown on screen before `ExitBootServices`, `main.sq:2239`):
+  ```text
+  [0 UEFI] SiqodOS Phase 13 pre-exit: loading ESP ELFs & reserving <0x9F000 trampoline + <4G CR3
+  ```
+- **Kernel up / signature line** (printed to **both** GOP framebuffer and COM1 serial, `main.sq:2264`):
+  ```text
+  [1 INFO] SiqodOS Phase 13 kernel up (RO probes + early IDT + <4G SMP + cap-checked)
+  ```
+
+### Expected Boot Progression (Screen + COM1 `115200 8N1`)
+
+After `ExitBootServices`, the screen clears to the SiqodOS framebuffer console and a fixed, non-scrolling **Stage Banner** appears in the **top-right corner** advancing through 10 stages:
+
+| Stage Banner | Active Subsystem | Expected Result on Screen / Serial |
+|---|---|---|
+| `STAGE 01/10 EARLY_IDT` | Early IDT and GOP console init | `[1 INFO] SiqodOS Phase 13 kernel up (RO probes + early IDT + <4G SMP + cap-checked)` |
+| `STAGE 02/10 PCI_ENUM` | PCI bus 0..255 enumeration | `pci:` lines listing host bridge, GPU, xHCI, NIC |
+| `STAGE 03/10 ACPI_WALK` | RSDP/XSDT/MADT/FADT/HPET/MCFG/DMAR | `ACPI_MADT_CPUS=...`, `ECAM_OK vid_did=0x...`, `MEM_SUMMARY ...` |
+| `STAGE 04/10 NVME_PROBE` | Read-only NVMe probe (`PartitionGate`) | Skipped if internal NVMe is disabled, or `NVME_RO_PROBE_OK ... gate=none bm=restored` |
+| `STAGE 05/10 AHCI_PROBE` | Read-only AHCI probe (`PartitionGate`) | Skipped if internal SATA is disabled, or `AHCI_RO_PROBE_OK ... bm=restored` |
+| `STAGE 06/10 XHCI_PROBE` | Read-only xHCI probe | `XHCI_RO_PROBE_OK vid=0x... bar0=0x... bm=restored` or `KBD_PS2_FALLBACK_OK` |
+| `STAGE 07/10 APIC_CALIB` | x2APIC/xAPIC + LAPIC timer calibration | `LAPIC_CALIB_OK ticks_per_ms=...` |
+| `STAGE 08/10 NET_PROBE` | VirtIO-net probe | `RNG_ENTROPY_OK`, then `[WARN] NET_NONE (no VirtIO-net found; continuing offline)` (expected on real PC) |
+| `STAGE 09/10 SMP_TEST` | `<0x9F000` trampoline + `<4G` CR3 SMP | `SMP_NCORE_ATOMIC_OK cpus=...` (plus `SMP_4CORE_ATOMIC_OK` when `cpus<=16`), or `[WARN] SMP_PARTIAL` |
+| `STAGE 10/10 USER_ENTRY` | Scheduler check + Ring 3 `init` & `shell` | `SCHED_QOS_AGING_OK`, then `SHELL_READY` |
+
+### Interactive Checks at `SHELL_READY`
+
+1. Type `echo hello_pc` and press Enter — verify `hello_pc` prints on screen (and COM1).
+2. Type `ls` and press Enter — verify the shell responds without faulting.
+3. Optional Phase 15 desktop check: type `run desktop_srv` and press Enter.
+   - Expected **screen**: top trusted bar (blue open badge, green focused badge), notepad window on the left, red window on the right. Press `Tab`, type `hi`, then press `Esc` to close and return to `SHELL_READY`.
+   - Expected **serial markers** (`UI_DESK` / `UI_NOTEPAD`):
+     - `UI_NOTEPAD_NOCAP_OK`
+     - `UI_NOTEPAD_BG_EACCES_OK`
+     - `UI_DESK_FOCUS_NOTEPAD`
+     - `UI_NOTEPAD_READY`
+     - `UI_NOTEPAD_TEXT=hi`
+     - `changed=true`
+     - `UI_DESK_RO_ENFORCED_OK`
+     - `UI_BAND_INERT_OK`
+     - `UI_DESK_OK windows=2`
+4. Wait 5 minutes without rebooting if possible to confirm UEFI watchdog disarm (`uefi.set_watchdog(0)`).
+
+### If Something Goes Wrong — What to Photograph
+
+- **Red `FAULT #XX STG=0x...` box:** An early CPU exception occurred after `ExitBootServices` (`fb_draw_fault_nopanic` in `fb_console.sq`). Photograph the **entire red box** straight-on and in focus — vector `#XX`, stage `STG=0x...`, `RIP`, `CR2`, and `ERR` hex values are all needed for triage.
+- **Stuck / frozen boot:** Photograph the **full monitor** so both the **top-right Stage Banner** (`STAGE XX/10 ...`) and the **last 5–10 log lines** on the console are clearly legible.
+- **Garbled or skewed display / wrong resolution:** Photograph the entire screen edge-to-edge (shows GOP framebuffer width/height/stride behavior).
+- **Black screen or immediate reboot (<2 seconds):** Note exact elapsed seconds and photograph any brief `[0 UEFI]` text or firmware error message; try another video output (HDMI vs DisplayPort vs internal laptop panel) or another direct USB port.
+
+---
+
+## 7. Photos and Serial Logs to Collect
+
+To make the first bring-up maximally useful for debugging and driver work, collect the following artifacts:
+
+### Screen Photos (Hold Camera Flat, Full Monitor in Frame)
+
+1. **UEFI Setup photo(s):** Showing Secure Boot OFF, CSM OFF, and internal drives disabled/unplugged.
+2. **Photo 1 — Early boot:** First kernel lines (`[0 UEFI]` or `[1 INFO] SiqodOS Phase 13 kernel up...`).
+3. **Photo 2 — Mid boot (~10 seconds):** Showing PCI/ACPI/probe lines and the top-right Stage Banner.
+4. **Photo 3 — Final screen:** Either `SHELL_READY` (plus `echo hello_pc` output) or the exact hang / red `FAULT` screen, including the top-right Stage Banner.
+
+### Serial Log (If Hardware COM1 Is Available)
+
+SiqodOS mirrors all kernel logs to standard PC **COM1 (`0x3F8`)** at **`115200` baud, `8N1` (8 data bits, no parity, 1 stop bit), no flow control**.
+- If your motherboard has a 9-pin COM1 header or rear RS-232 port, connect a USB-to-RS232/TTL adapter to a second PC and record the entire boot output from power-on to `SHELL_READY` into a plain `.log` file.
+- If the PC has no COM1 port (common on modern laptops), the screen photos above are sufficient because `log_both()` mirrors diagnostics to the GOP framebuffer.
+
+### Pre-Boot Hardware Inventory (From Host OS Before Disabling Drives)
+
+Save a short text note with:
+- PC/Motherboard vendor, model, and BIOS/UEFI version
+- CPU model, logical core count, and total RAM (note if >4 GiB)
+- PCI Vendor:Device IDs (`vvvv:dddd`) for Storage, USB xHCI, and Ethernet/Wi-Fi NIC
+
+---
+
+## 8. Proposal: First-Boot Telemetry Signature Line (Kernel Code Unchanged)
+
+> **Status: Proposal only.** No kernel source files have been modified. This section specifies a single structured signature line that the kernel can print to **both the GOP framebuffer and COM1** immediately after `com1_init()` and `fb_console.fb_init()` (and optionally summarize in the `[0 UEFI]` pre-exit banner).
+
+### Proposed Format
+
+A single, fixed-prefix, key-value line designed to be both machine-greppable in serial logs and easy to read from a smartphone photo of the monitor:
+
+```text
+[TELEM] SIQODOS_TELEM v1 phase=15 commit=<git8> dirty=<0|1> arch=x86_64 fb=<W>x<H>@<stride> cpus=<madt> above4g_pages=<n> write_gate=<CLOSED|OPEN> xhci=<RO|OPT_IN> strict=<0|1>
+```
+
+### Concrete Example
+
+```text
+[TELEM] SIQODOS_TELEM v1 phase=15 commit=403377be dirty=0 arch=x86_64 fb=1024x768@1024 cpus=8 above4g_pages=524288 write_gate=CLOSED xhci=RO strict=0
+```
+
+### Field Definitions and Rationale
+
+| Field | Source in Kernel | Why It Matters on First Real-PC Boot |
+|---|---|---|
+| `SIQODOS_TELEM v1` | Constant schema tag | Stable, greppable anchor for QEMU harnesses and log parsers. |
+| `phase=<N>` | Build-time constant | Identifies the OS milestone printed in the photo. |
+| `commit=<git8>` | Build-time short SHA (or `unknown`) | Ties a hardware photo/serial log unambiguously to an exact source commit. |
+| `dirty=<0\|1>` | Build-time git cleanliness flag | Flags whether uncommitted local changes were present when `BOOTX64.EFI` was built. |
+| `arch=x86_64` | Target architecture | Distinguishes architecture in multi-target logs. |
+| `fb=<W>x<H>@<stride>` | `bi.fb` from UEFI GOP | Immediately exposes non-standard scanline stride or high-DPI resolutions if console text looks skewed. |
+| `cpus=<madt>` | `acpi_sum.cpu_count` | Compares firmware MADT CPU count against physical cores before SMP starts. |
+| `above4g_pages=<n>` | UEFI memory map summary | Confirms whether >4 GiB RAM paths (`<4G` CR3 and `<0x9F000` trampoline) were exercised. |
+| `write_gate=<CLOSED\|OPEN>` | `PartitionGate` (`gate=none` vs active CASFS window) | Provides visible, auditable proof on screen and serial that no disk window is approved. |
+| `xhci=<RO\|OPT_IN>` | `flag_xhci_on` (`\SQDIR001\XHCI.ON`) | Confirms whether xHCI ran in safe read-only mode or live handoff mode. |
+| `strict=<0\|1>` | `flag_strict` (`\SQDIR001\STRICT.ON`) | Confirms whether soft-fail mode is active for real hardware without VirtIO-net. |
+
+### Suggested Emission Point (For Future Kernel PR)
+
+- Print the `[TELEM]` line via `log_both(fb_state, ...)` right after `ACPI_WALK` + `MEM_SUMMARY` (when `fb`, `cpus`, `above4g_pages`, and the three ESP flags are all known), **before** `STAGE 04/10 NVME_PROBE`, so the telemetry signature is already visible on screen even if a storage probe stalls on unfamiliar silicon.

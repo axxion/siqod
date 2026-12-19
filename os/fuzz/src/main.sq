@@ -1,0 +1,115 @@
+// Standalone fuzz/property test suite for xHCI 1.2 HID Boot Keyboard parsing,
+// report decoding, TRB ring wrap, and DMA layout validation.
+// Runs on host via: .\bin\siq.exe test os\fuzz\xhci_hid_fuzz.sq
+use hw_model.xhci
+
+fn lcg_next(state:U64)->U64{
+state.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+}
+
+fn rand_bytes(seed_in:U64,n:Int)->(List[U8],U64){
+var s=seed_in
+var out:List[U8]=[]
+var i=0
+while i<n{
+s=lcg_next(s)
+out.push(((s>>32)&0xFF).to[U8]())
+i+=1
+}
+(out,s)
+}
+
+test"fuzz: 500 malicious/random USB configuration descriptors never crash or loop infinitely"{
+var seed:U64=0x51C0D05F11223344
+var i=0
+while i<500{
+let len_r=lcg_next(seed)
+seed=len_r
+let n=((len_r>>40)%128).to[Int]()
+let rb=rand_bytes(seed,n)
+seed=rb.1
+// Either cleanly returns an Err or returns a strictly valid Interrupt IN HID endpoint
+match xhci.parse_hid_boot_kbd_from_config(rb.0){
+ok(ep)=>{
+assert(ep.ep_addr&0x80)!=0
+let epn=ep.ep_addr&0x0F
+assert epn>=1 and epn<=15
+assert ep.ep_dci==epn*2+1
+assert ep.max_packet>=8 and ep.max_packet<=64
+}
+err(_)=>{}
+}
+i+=1
+}
+}
+
+test"fuzz: crafted descriptor attacks (zero bLength, huge wTotalLength, wrong class, truncated EP, bad max_packet)"{
+// 1. bLength = 0 at interface offset
+assert xhci.parse_hid_boot_kbd_from_config([9,2,18,0,1,1,0,0,0, 0,4,0,0,1,3,1,1,0]).is_err()
+// 2. bLength = 1 (below USB minimum 2)
+assert xhci.parse_hid_boot_kbd_from_config([9,2,18,0,1,1,0,0,0, 1,4,0,0,1,3,1,1,0]).is_err()
+// 3. bLength exceeds remaining buffer
+assert xhci.parse_hid_boot_kbd_from_config([9,2,34,0,1,1,0,0,0, 250,4,0,0,1,3,1,1,0]).is_err()
+// 4. Huge wTotalLength (65535) with short buffer
+assert xhci.parse_hid_boot_kbd_from_config([9,2,0xFF,0xFF,1,1,0,0,0, 9,4,0,0,1,3,1,1,0]).is_err()
+// 5. Truncated endpoint descriptor (length 5 instead of 7)
+assert xhci.parse_hid_boot_kbd_from_config([9,2,23,0,1,1,0,0,0, 9,4,0,0,1,3,1,1,0, 5,5,0x81,3,8]).is_err()
+// 6. max_packet = 0 or 512 (> 64 for boot kbd)
+assert xhci.parse_hid_boot_kbd_from_config([9,2,25,0,1,1,0,0,0, 9,4,0,0,1,3,1,1,0, 7,5,0x81,3,0,0,10]).is_err()
+assert xhci.parse_hid_boot_kbd_from_config([9,2,25,0,1,1,0,0,0, 9,4,0,0,1,3,1,1,0, 7,5,0x81,3,0,2,10]).is_err()
+// 7. EP number 0 (control EP, not interrupt IN)
+assert xhci.parse_hid_boot_kbd_from_config([9,2,25,0,1,1,0,0,0, 9,4,0,0,1,3,1,1,0, 7,5,0x80,3,8,0,10]).is_err()
+}
+
+test"fuzz: 500 random/malicious 8-byte HID boot keyboard reports never crash"{
+var seed:U64=0xDEADBEEF12345678
+var prev:List[U8]=[0,0,0,0,0,0,0,0]
+var i=0
+while i<500{
+let rb=rand_bytes(seed,8)
+seed=rb.1
+match xhci.hid_report_diff_events(prev,rb.0){
+ok(evs)=>{
+assert evs.len()<=20
+for ev in evs{
+let _=xhci.hid_usage_to_set1(ev.0)
+}
+prev=rb.0
+}
+err(_)=>{}
+}
+i+=1
+}
+// Explicit error reports (0x01 ErrorRollOver, 0x02 POSTFail, 0x03 ErrorUndefined)
+assert xhci.hid_report_diff_events(prev,[0,0,1,0,0,0,0,0]).is_err()
+assert xhci.hid_report_diff_events(prev,[0,0,2,0,0,0,0,0]).is_err()
+assert xhci.hid_report_diff_events(prev,[0,0,3,0,0,0,0,0]).is_err()
+assert xhci.hid_report_diff_events(prev,[0,0,0]).is_err()
+}
+
+test"fuzz: TRB ring wrap and DMA layout boundary checks"{
+var idx=0
+var cyc=true
+var wraps=0
+var step=0
+while step<500{
+let nxt=xhci.ring_advance(idx,cyc,63)
+assert nxt.0>=0 and nxt.0<63
+if nxt.0==0{
+assert nxt.1!=cyc
+wraps+=1
+}else{
+assert nxt.1==cyc
+}
+idx=nxt.0
+cyc=nxt.1
+step+=1
+}
+assert wraps==7
+// DMA boundary checks
+assert xhci.validate_hid_dma_layout(0xFFFFFFFFFFFFF000,1,true).is_ok()
+assert xhci.validate_hid_dma_layout(0xFFFF0000,16,false).is_ok()
+assert xhci.validate_hid_dma_layout(0xFFFF1000,16,false).is_err()
+assert xhci.validate_hid_dma_layout(0x200000,0,true).is_err()
+assert xhci.validate_hid_dma_layout(0x200000,65,true).is_err()
+}

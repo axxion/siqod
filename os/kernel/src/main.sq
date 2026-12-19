@@ -1367,7 +1367,10 @@ return write_len
 }
 if op==14{
 let inq_pa=gs.offset(GS_INPUT_Q_PA).read_volatile()
+let kcr3_14=gs.offset(GS_KERN_CR3).read_volatile()
+x86.write_cr3(kcr3_14)
 ui_live.drain_hw_inputs(inq_pa)
+x86.write_cr3(cur_cr3)
 let ev=ui_live.inq_pop_raw(inq_pa)
 let out:Ptr[U64]=Ptr.from_addr(ipc_pa+64)
 out.offset(0).write_volatile(ev.1)
@@ -1525,7 +1528,10 @@ h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
 return write_len
 }
 let inq_pa=gs.offset(GS_INPUT_Q_PA).read_volatile()
+let kcr3_27=gs.offset(GS_KERN_CR3).read_volatile()
+x86.write_cr3(kcr3_27)
 ui_live.drain_hw_inputs(inq_pa)
+x86.write_cr3(cur_cr3)
 let ev=ui_live.inq_pop_raw(inq_pa)
 let out:Ptr[U64]=Ptr.from_addr(ipc_pa+64)
 out.offset(0).write_volatile(ev.1)
@@ -1768,6 +1774,29 @@ let wd_next=gs.offset(GS_WATCHDOG_TICKS).read_volatile().wrap_add(1)
 gs.offset(GS_WATCHDOG_TICKS).write_volatile(wd_next)
 let kern_cr3=gs.offset(GS_KERN_CR3).read_volatile()
 x86.write_cr3(kern_cr3)
+if op==5{
+let inq_pa_k=gs.offset(GS_INPUT_Q_PA).read_volatile()
+let xhci_pa_k:U64=if inq_pa_k!=0{Ptr.from_addr(inq_pa_k).offset(ui_live.INQ_XHCI_STATE_PA).read_volatile()}else{0}
+if xhci_pa_k!=0{
+match xhci_live.xhci_read_line_bounded(xhci_pa_k){
+some(xline)=>{
+let xbs=xline.to_bytes()
+let xn=if xbs.len()>256{256}else{xbs.len()}
+var xi=0
+let dst:Ptr[U8]=Ptr.from_addr(ipc_pa+64)
+while xi<xn{
+dst.offset(xi).write_volatile(xbs.byte_at(xi).to[U8]())
+xi+=1
+}
+x86.write_cr3(cur_cr3)
+gs.offset(GS_SLICE_BITMAP).write_volatile(gs.offset(GS_SLICE_BITMAP).read_volatile()&~sync_bit)
+h.offset(1).write_volatile(xn.to[U64]())
+return write_len
+}
+none=>{}
+}
+}
+}
 let rc=phase6_ipc.dispatch_sync_ipc(mut sub_pm,ipc_pa,vblk_bar0,vblk_dma,vnet_bar0,wd_next)
 x86.write_cr3(cur_cr3)
 gs.offset(GS_SLICE_BITMAP).write_volatile(gs.offset(GS_SLICE_BITMAP).read_volatile()&~sync_bit)
@@ -2080,7 +2109,11 @@ if dst_pa==0{
 return syscall.ERR_EFAULT
 }
 let inq_pa=gs.offset(GS_INPUT_Q_PA).read_volatile()
+let ucr3_ip=x86.read_cr3()
+let kcr3_ip=gs.offset(GS_KERN_CR3).read_volatile()
+x86.write_cr3(kcr3_ip)
 ui_live.drain_hw_inputs(inq_pa)
+x86.write_cr3(ucr3_ip)
 let ev=ui_live.inq_pop_raw(inq_pa)
 let out:Ptr[U64]=Ptr.from_addr(dst_pa)
 out.offset(0).write_volatile(ev.1)
@@ -2609,6 +2642,11 @@ let smp_cr3_low=match uefi.allocate_pages_below(0xFFFFFFFF,1,uefi.LOADER_DATA){
 ok(p)=>p
 err(_)=>0
 }
+// R58: Reserve 16 contiguous 4 KiB pages strictly below 4 GiB for xHCI DMA rings/buffers/state + guard page.
+let xhci_dma_low=match uefi.allocate_pages_below(0xFFFFFFFF,16,uefi.LOADER_DATA){
+ok(p)=>p
+err(_)=>0
+}
 // R35-a1: Preload `\SQDIR001\<name>.elf` from ESP before ExitBootServices (enables boot without virtio-blk!)
 let esp_tbl=preload_esp_elfs()
 let bi=match uefi.exit_with_boot_info(){
@@ -2708,10 +2746,16 @@ log_both(fb_state,msg)
 err(e)=>log_both(fb_state,"[WARN] AHCI probe failed: {e}")
 }
 fb_console.fb_set_stage(fb_state,6,"STAGE 06/10 XHCI_PROBE")
-match xhci_live.probe_and_init_xhci(mut pm,acpi_sum,flag_xhci_on){
-ok(msg)=>{
-if msg!=""{
-log_both(fb_state,msg)
+// R58: Safe 5-step i8042 detection FIRST (independent of xHCI; never touches 0x60/0x64 if absent)
+let i8042_res=ui_live.probe_i8042_safe(acpi_sum.iapc_boot_arch)
+let ps2_present=i8042_res.0
+log_both(fb_state,i8042_res.1)
+var xhci_kbd_state_pa:U64=0
+match xhci_live.probe_and_init_xhci_kbd(mut pm,acpi_sum,flag_xhci_on,xhci_dma_low){
+ok(res)=>{
+xhci_kbd_state_pa=res.1
+if res.0!=""{
+log_both(fb_state,res.0)
 }else{
 log_both(fb_state,"KBD_PS2_FALLBACK_OK")
 }
@@ -2858,6 +2902,8 @@ gs_block.offset(GS_DMA_POOL_END).write(dma_pool_base+262144)
 let inq_pa=buddy.alloc(mut pm,0).unwrap()
 zero_page(inq_pa)
 Ptr.from_addr(inq_pa).offset(ui_live.INQ_AGENT_KILL_EPOCH).write_volatile(1)
+Ptr.from_addr(inq_pa).offset(ui_live.INQ_XHCI_STATE_PA).write_volatile(xhci_kbd_state_pa)
+Ptr.from_addr(inq_pa).offset(ui_live.INQ_PS2_PRESENT).write_volatile(if ps2_present{1}else{0})
 let fb_pd_pool=buddy.alloc(mut pm,4).unwrap()
 var fpi:U64=0
 while fpi<16{
@@ -2898,7 +2944,9 @@ gs_block.offset(GS_FOCUSED_SURF).write(0xFFFFFFFF)
 gs_block.offset(GS_DISPLAY_PID).write(0)
 gs_block.offset(GS_DISPLAY_GEN).write(0)
 gs_block.offset(GS_CLIP_PA).write(clip_pa)
+if ps2_present{
 let _=ui_live.init_ps2_mouse_safe()
+}
 gs_block.offset(PCB1_BASE+PCB_CR3).write(p1_cr3)
 gs_block.offset(PCB1_BASE+PCB_RIP).write(programs.USER_CODE_VA)
 gs_block.offset(PCB1_BASE+PCB_RSP).write(programs.USER_STACK_TOP_VA)
