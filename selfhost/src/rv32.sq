@@ -1,19 +1,22 @@
-// `--target freestanding-riscv32`, the first slice of the chip toolchain (docs/mcu-design.md): SIR to RV32IM machine code in an ELF32 image
-// for the `virt` machine of QEMU, for programs that need no heap and no runtime (`!noalloc` in the strict sense: nothing here allocates).
+// `--target freestanding-riscv32`, the chip toolchain (docs/mcu-design.md): SIR to RV32IM machine code in an ELF32 image for the `virt` machine of QEMU,
+// for programs that need no heap and no runtime (`!noalloc` in the strict sense: nothing here allocates).
 //
-// This is not the x86-64 translation of `rv64.sq`: `Int` is 64 bits, so an `Int` here is a pair of 32-bit words (low word in the lower
-// register or the lower address) and every operation is written out for the pair, with the traps of the other targets (overflow of
-// `+ - * / neg`, a shift outside 0 to 63, a division by zero). What the slice supports: `Int` and `Bool` values, `Int` constants and
-// arithmetic, comparisons, calls, branches, loops, `proc.exit`. Everything else is refused with a line that names it.
+// This is not the x86-64 translation of `rv64.sq`: `Int` is 64 bits, so an `Int` here is a pair of 32-bit words (low word in the lower register or the
+// lower address) and every operation is written out for the pair, with the traps of the other targets (overflow of `+ - * / neg`, a shift outside 0 to
+// 63, a division by zero).  A text is a pair too (address, length): a text
+// constant lives in the read-only part of the image, and nothing can build another, so there is nothing to free. What is supported: integers, `Bool`,
+// text constants (`print`, `io.write`, `Str.byte_len`, `Str.byte_at`), comparisons, calls, branches, loops, `proc.exit`.
+// Everything else is refused with a line that names it.
 //
-// Calling convention: the ilp32 convention of the RISC-V psABI. An `Int` travels in an aligned pair of argument registers (a0:a1,
-// a2:a3, a4:a5, a6:a7, the low word in the lower one), a `Bool` in one; the result is in a0 (a0:a1 for an `Int`). No argument goes on
-// the stack yet (more than eight words is refused). Nothing uses the saved registers, so nothing needs saving but `ra`.
+// Calling convention: the ilp32 convention of the RISC-V psABI. A value of two words (an `Int`, a text) travels in an aligned pair of argument registers
+// (a0:a1, a2:a3, a4:a5, a6:a7, the low word in the lower one), a word (`Bool`) in one; the result is in a0 (a0:a1 for two words).
+// What does not fit the eight registers goes on the stack at the bottom of the frame of the caller (a word in 4 bytes, two words in 8 aligned bytes).
+// Nothing uses the saved registers, so nothing needs saving but `ra`.
 //
-// Code generation: one stack slot a value (a word or two), no register allocation: every instruction loads its operands, computes and
-// stores. Constants are loaded where they are used and own no slot. The instructions are those of RV32I and M; compressed instructions
-// are not written (the image runs on RV32IMC cores all the same), and branches to labels are written as the opposite branch over a `jal`
-// so that a function may be larger than 4 KiB.
+// Code generation: one stack slot a value (a word or two), no register allocation: every instruction loads its operands, computes and stores. Constants
+// are loaded where they are used and own no slot. The instructions are those of RV32I and M; compressed instructions are not written (the image runs on
+// RV32IMC cores all the same), and branches to labels are written as the opposite branch over a `jal` so that a function may be larger than 4 KiB.
+// A trap whose message has numbers (`7 does not fit in U8`) writes them in decimal with a routine of the image (`__putdec`).
 use pkg.bytes
 use pkg.rv64
 use pkg.sir
@@ -49,39 +52,54 @@ const MSG_OVERFLOW="integer overflow: does not fit in Int"
 const K_NONE=0
 const K_WORD=1
 const K_PAIR=2
+const K_STR=3
+// An argument that has no place (a `()`).
+const NOWHERE=-1073741824
 const K_BAD=-1
 fn kind_of(t:types.Ty)->Int{
 match t{
 TInt(I64)=>K_PAIR
+TInt(U64)=>K_BAD
 TBool=>K_WORD
+TStr=>K_STR
 TUnit=>K_NONE
 TNever=>K_NONE
 _=>K_BAD
 }
 }
 fn words_of(k:Int)->Int{
-if k==K_PAIR{2}else if k==K_WORD{1}else{0}
+if k==K_PAIR or k==K_STR{2}else if k==K_WORD{1}else{0}
+}
+// A value of two words (an `Int`, or a text: its address and its length).
+fn two(k:Int)->Bool{
+k==K_PAIR or k==K_STR
 }
 struct Gen{
 cx:tyctx.Cx
 funcs:List[sir.Func]
-// The code, a word each; the positions of the labels (-1 until bound); the places that wait for one: (word, label, kind), kind 0 `jal x0`, 1 `jal ra`, 2 `auipc a0` and `addi a0` of an address.
+// The code, a word each; the positions of the labels (-1 until bound); the places that wait for one: (word, label, kind), kind 0 `jal x0`, 1 `jal ra`, 100 + r the `auipc` and `addi` that put an address in register r, 1000 + (funct3 * 32 + rs1) * 32 + rs2 a branch over a short sequence (`cold`).
 w:List[Int]
 labels:List[Int]
 fix:List[(Int,Int,Int)]
 flabel:List[Int]
-// The traps: the message, the label of the stub that reports it, the label of its text.
+// The traps: the message, the label of the stub that reports it; and the traps that print numbers (a template with `%1` and `%2`, the label of the stub that takes the numbers in a0:a1 and a2:a3).
 msgs:List[Str]
 mstub:List[Int]
-mdata:List[Int]
+ntmpl:List[Str]
+nstub:List[Int]
+// The read-only data after the code: the texts (a text of the program or of a trap), the label of each.
+texts:List[Str]
+tlab:List[Int]
 l_exit:Int
 l_trapmsg:Int
+l_puts:Int
+l_putdec:Int
 l_mul:Int
 l_div:Int
 l_shl:Int
 l_sar:Int
 errs:List[Str]
-// Which of the four helpers (multiply, divide, shift left, shift right) a call asked for: only those are written.
+// Which of the helpers (multiply, divide, shift left, shift right, text out, number out) a call asked for: only those are written.
 used:List[Bool]
 // The function being written.
 cur:Int
@@ -89,7 +107,11 @@ off:List[Int]
 kind:List[Int]
 isc:List[Bool]
 cv:List[Int]
+// The label of the text of a `Str` constant (-1: the value is no text constant).
+strl:List[Int]
 blab:List[Int]
+// The bytes of outgoing arguments on the stack the function needs.
+outb:Int
 frame:Int
 scratch:Int
 bnext:Int
@@ -121,10 +143,30 @@ fn br(mut self,f3:Int,a:Int,b:Int,l:Int){
 self.p(rv64.btype(f3^1,a,b,8))
 self.jmp(l)
 }
-fn la_a0(mut self,l:Int){
-self.fix.push((self.w.len(),l,2))
-self.p(rv64.auipc(A0,0))
-self.p(rv64.addi(A0,A0,0))
+// `rd` = the address of a label.
+fn la(mut self,rd:Int,l:Int){
+self.fix.push((self.w.len(),l,100+rd))
+self.p(rv64.auipc(rd,0))
+self.p(rv64.addi(rd,rd,0))
+}
+// The label of the read-only text `s` (the same text once).
+fn text(mut self,s:Str)->Int{
+for k in 0..self.texts.len(){
+if self.texts[k]==s{
+return self.tlab[k]
+}
+}
+let l=self.label()
+self.texts.push(s)
+self.tlab.push(l)
+l
+}
+// A branch that jumps over a cold sequence when the condition `f3` of `a` and `b` does not hold: the label to bind after the sequence.
+fn cold(mut self,f3:Int,a:Int,b:Int)->Int{
+let l=self.label()
+self.fix.push((self.w.len(),l,1000+(((f3^1)*32+a)*32+b)))
+self.p(0)
+l
 }
 // `rd = w` for a 32-bit pattern `w` (0 to 2^32 - 1).
 fn li(mut self,rd:Int,w:Int){
@@ -159,7 +201,10 @@ self.p(rv64.add(SP,SP,T6))
 }
 // The pair of value `v` into `lo` and `hi`.
 fn ld_pair(mut self,lo:Int,hi:Int,v:Int){
-if self.isc[v]{
+if self.strl[v]>=0{
+self.la(lo,self.strl[v])
+self.li(hi,self.cv[v])
+}else if self.isc[v]{
 let n=self.cv[v]
 self.li(lo,n&M32)
 self.li(hi,(n>>32)&M32)
@@ -191,13 +236,29 @@ return self.mstub[k]
 }
 self.msgs.push(msg)
 let s=self.label()
-let d=self.label()
 self.mstub.push(s)
-self.mdata.push(d)
 s
 }
+// The label of the stub that reports a message with numbers: `%1` stands for the signed number in a0:a1, `%2` for the one in a2:a3. The site puts the numbers in place and jumps to the stub (see `cold`).
+fn ntrap(mut self,tmpl:Str)->Int{
+for k in 0..self.ntmpl.len(){
+if self.ntmpl[k]==tmpl{
+return self.nstub[k]
+}
+}
+self.ntmpl.push(tmpl)
+let s=self.label()
+self.nstub.push(s)
+s
+}
+// `a0:a1` = `lo`:`hi` for a numeric trap, then the jump to its stub.
+fn nthrow(mut self,stub:Int,lo:Int,hi:Int){
+self.p(rv64.addi(A0,lo,0))
+self.p(rv64.addi(A1,hi,0))
+self.jmp(stub)
+}
 fn refuse(mut self,what:Str){
-self.errs.push("error[E0218]: `{self.funcs[self.cur].name}` {what}: `--target freestanding-riscv32` is a first slice (`Int` and `Bool`, no heap, no runtime; docs/mcu-design.md) and has not this yet")
+self.errs.push("error[E0218]: `{self.funcs[self.cur].name}` {what}: `--target freestanding-riscv32` (integers, `Bool` and text constants, no heap, no runtime; docs/mcu-design.md) has not this yet")
 }
 // ----------------------------------------------------------------- the helpers (leaf routines; arguments a0..a4, results a0:a1 and for division a0:a1)
 fn helper_exit(mut self){
@@ -222,24 +283,138 @@ let spin=self.label()
 self.bind(spin)
 self.jmp(spin)
 }
-fn helper_trapmsg(mut self){
-// a0 = address, a1 = length of a text for the UART; then the status 101.
-let lt=self.l_trapmsg
-self.bind(lt)
+fn helper_puts(mut self){
+// a0 = address, a1 = length of a text for the UART (a leaf; t0 and t1 are used).
+let lp=self.l_puts
+self.bind(lp)
 self.p(rv64.lui(T0,65536))
 let top=self.label()
 let done=self.label()
 self.bind(top)
 self.br(rv64.BEQ,A1,X0,done)
-self.p(rv64.load(0,T1,A0,0))
+self.p(rv64.load(4,T1,A0,0))
 self.p(rv64.store(0,T1,T0,0))
 self.p(rv64.addi(A0,A0,1))
 self.p(rv64.addi(A1,A1,-1))
 self.jmp(top)
 self.bind(done)
+self.p(rv64.ret())
+}
+fn helper_trapmsg(mut self){
+// a0 = address, a1 = length of the text of a trap: written to the UART, then the status 101.
+let lt=self.l_trapmsg
+self.bind(lt)
+let lp=self.l_puts
+self.call(lp)
 self.p(rv64.addi(A0,X0,101))
 let le=self.l_exit
 self.jmp(le)
+}
+// The stub of a trap with numbers: `error: `, the parts of the template with the numbers (a0:a1 and a2:a3 on entry) between them, a line break, the status 101.
+fn trap_stub(mut self,l:Int,tmpl:Str){
+self.bind(l)
+self.p(rv64.store(2,A0,SP,-96))
+self.p(rv64.store(2,A1,SP,-92))
+self.p(rv64.store(2,A2,SP,-88))
+self.p(rv64.store(2,A3,SP,-84))
+// The pieces: split at `%1` and `%2` (each at most once, in this order).
+var parts:List[Str]=[]
+var nums:List[Int]=[]
+var cur=""
+var i=0
+let n=tmpl.byte_len()
+while i<n{
+if tmpl.byte_at(i)==37 and i+1<n and(tmpl.byte_at(i+1)==49 or tmpl.byte_at(i+1)==50){
+parts.push(cur)
+nums.push(tmpl.byte_at(i+1)-49)
+cur=""
+i+=2
+}else{
+cur=cur+tmpl.byte_slice(i,i+1)
+i+=1
+}
+}
+parts.push(cur)
+let lp=self.l_puts
+let ld=self.l_putdec
+for k in 0..parts.len(){
+let t=if k==0{"error: "+parts[k]}else if k==parts.len()-1{parts[k]+"\n"}else{parts[k]}
+let tl=self.text(t)
+self.la(A0,tl)
+self.li(A1,t.byte_len())
+self.call(lp)
+if k<nums.len(){
+self.p(rv64.load(2,A0,SP,-96+nums[k]*8))
+self.p(rv64.load(2,A1,SP,-92+nums[k]*8))
+self.call(ld)
+}
+}
+self.p(rv64.addi(A0,X0,101))
+let le=self.l_exit
+self.jmp(le)
+}
+fn helper_putdec(mut self){
+// a0:a1 = a signed number, written in decimal to the UART. The digits go backwards into a buffer of the frame, the remainders of the division by ten (their signs are the sign of the number, so the smallest number needs no negation); everything that lives across a call of the divide helper is in the frame.
+// Frame: 0..31 the digits, 32 the index of the first digit, 36 and 40 the rest of the number, 44 its sign, 60 `ra`.
+let lp=self.l_putdec
+self.bind(lp)
+let ld=self.l_div
+let lpu=self.l_puts
+let top=self.label()
+let pos=self.label()
+let nosign=self.label()
+self.p(rv64.addi(SP,SP,-64))
+self.p(rv64.store(2,RA,SP,60))
+self.p(rv64.store(2,A0,SP,36))
+self.p(rv64.store(2,A1,SP,40))
+self.p(rv64.srli(T0,A1,31))
+self.p(rv64.store(2,T0,SP,44))
+self.p(rv64.addi(T0,X0,32))
+self.p(rv64.store(2,T0,SP,32))
+self.bind(top)
+self.p(rv64.load(2,A0,SP,36))
+self.p(rv64.load(2,A1,SP,40))
+self.p(rv64.addi(A2,X0,10))
+self.p(rv64.addi(A3,X0,0))
+self.p(rv64.addi(A4,X0,1))
+self.call(ld)
+self.p(rv64.load(2,T0,SP,44))
+self.br(rv64.BEQ,T0,X0,pos)
+self.p(rv64.sub(A0,X0,A0))
+self.bind(pos)
+self.p(rv64.addi(A0,A0,48))
+self.p(rv64.load(2,T1,SP,32))
+self.p(rv64.addi(T1,T1,-1))
+self.p(rv64.store(2,T1,SP,32))
+self.p(rv64.add(T2,SP,T1))
+self.p(rv64.store(0,A0,T2,0))
+self.p(rv64.load(2,A0,SP,36))
+self.p(rv64.load(2,A1,SP,40))
+self.p(rv64.addi(A2,X0,10))
+self.p(rv64.addi(A3,X0,0))
+self.p(rv64.addi(A4,X0,0))
+self.call(ld)
+self.p(rv64.store(2,A0,SP,36))
+self.p(rv64.store(2,A1,SP,40))
+self.p(rv64.or_(T0,A0,A1))
+self.br(rv64.BNE,T0,X0,top)
+self.p(rv64.load(2,T0,SP,44))
+self.br(rv64.BEQ,T0,X0,nosign)
+self.p(rv64.load(2,T1,SP,32))
+self.p(rv64.addi(T1,T1,-1))
+self.p(rv64.store(2,T1,SP,32))
+self.p(rv64.add(T2,SP,T1))
+self.p(rv64.addi(T3,X0,45))
+self.p(rv64.store(0,T3,T2,0))
+self.bind(nosign)
+self.p(rv64.load(2,T1,SP,32))
+self.p(rv64.add(A0,SP,T1))
+self.p(rv64.addi(A1,X0,32))
+self.p(rv64.sub(A1,A1,T1))
+self.call(lpu)
+self.p(rv64.load(2,RA,SP,60))
+self.p(rv64.addi(SP,SP,64))
+self.p(rv64.ret())
 }
 // The negation of the pair (lo, hi) into (lo, hi), through t0 and t1.
 fn neg_pair(mut self,lo:Int,hi:Int){
@@ -301,20 +476,25 @@ self.p(rv64.addi(A0,T2,0))
 self.p(rv64.addi(A1,T3,0))
 self.p(rv64.ret())
 }
-// The shared part of the shifts: a trap unless the count a2:a3 is 0 to 63; a return when it is 0.
-fn shift_head(mut self,done:Int){
-let bad=self.trap("shift is out of range for a 64-bit integer")
+// The shared part of the shifts: a trap (`bad`, whose code `shift_bad` writes) unless the count a2:a3 is 0 to 63; a return when it is 0.
+fn shift_head(mut self,done:Int,bad:Int){
 self.br(rv64.BNE,A3,X0,bad)
 self.p(rv64.sltiu(T0,A2,64))
 self.br(rv64.BEQ,T0,X0,bad)
 self.br(rv64.BEQ,A2,X0,done)
+}
+fn shift_bad(mut self,bad:Int){
+self.bind(bad)
+let st=self.ntrap("shift by %1 is out of range for a 64-bit integer")
+self.nthrow(st,A2,A3)
 }
 fn helper_shl(mut self){
 let ls=self.l_shl
 self.bind(ls)
 let done=self.label()
 let big=self.label()
-self.shift_head(done)
+let bad=self.label()
+self.shift_head(done,bad)
 self.p(rv64.sltiu(T0,A2,32))
 self.br(rv64.BEQ,T0,X0,big)
 self.p(rv64.rop(0,1,A1,A1,A2))
@@ -330,13 +510,15 @@ self.p(rv64.rop(0,1,A1,A0,T1))
 self.p(rv64.addi(A0,X0,0))
 self.bind(done)
 self.p(rv64.ret())
+self.shift_bad(bad)
 }
 fn helper_sar(mut self){
 let lr_=self.l_sar
 self.bind(lr_)
 let done=self.label()
 let big=self.label()
-self.shift_head(done)
+let bad=self.label()
+self.shift_head(done,bad)
 self.p(rv64.sltiu(T0,A2,32))
 self.br(rv64.BEQ,T0,X0,big)
 self.p(rv64.rop(0,5,A0,A0,A2))
@@ -352,6 +534,7 @@ self.p(rv64.rop(32,5,A0,A1,T1))
 self.p(rv64.srai(A1,A1,31))
 self.bind(done)
 self.p(rv64.ret())
+self.shift_bad(bad)
 }
 fn helper_div(mut self){
 // a0:a1 / a2:a3 (a4 = 0) or a0:a1 % a2:a3 (a4 = 1) -> a0:a1; truncating, as the other targets (a trap on a zero divisor and on MIN / -1).
@@ -450,28 +633,38 @@ self.bind(lend)
 self.p(rv64.ret())
 }
 // ----------------------------------------------------------------- one function
-// The registers of the parameters: for each the first register (-1: none), or an error when they do not fit the eight argument registers.
-fn arg_regs(mut self,kinds:List[Int])->List[Int]{
+// Where each argument goes: the first register (a0 to a7) when it is `>=0`, else the stack, `-1-offset` (the offset from `sp` at the call), and `NOWHERE` for a `()`; and the bytes the stack part takes. The rule of the psABI (ilp32): a value of two words goes in an aligned register pair or, when no pair is left, on the stack, aligned to 8 bytes; once the registers are used up everything else goes on the stack, a word at a time.
+fn arg_places(self,kinds:List[Int])->(List[Int],Int){
 var out:List[Int]=[]
 var a=0
+var at=0
 for k in kinds{
-if k==K_PAIR{
+if two(k){
 if a%2==1{
 a+=1
 }
+if a+2<=8{
 out.push(A0+a)
 a+=2
+}else{
+at=(at+7)/8*8
+out.push(-1-at)
+at+=8
+a=8
+}
 }else if k==K_WORD{
+if a<8{
 out.push(A0+a)
 a+=1
 }else{
-out.push(-1)
+out.push(-1-at)
+at+=4
+}
+}else{
+out.push(NOWHERE)
 }
 }
-if a>8{
-self.refuse("takes or passes more than eight words of arguments (the rest would go on the stack)")
-}
-out
+(out,(at+7)/8*8)
 }
 // The moves of a jump to block `b` with `args`: through the scratch area of the frame when a value that is moved is a parameter that another move writes.
 fn moves(mut self,b:Int,args:List[Int]){
@@ -508,7 +701,7 @@ at+=words_of(self.kind[dst[k]])*4
 }
 }
 fn move_value(mut self,d:Int,s:Int){
-if self.kind[d]==K_PAIR{
+if two(self.kind[d]){
 self.ld_pair(T0,T1,s)
 self.st_pair(d,T0,T1)
 }else{
@@ -517,7 +710,7 @@ self.st_word(d,T0)
 }
 }
 fn to_scratch(mut self,s:Int,at:Int){
-if self.kind[s]==K_PAIR{
+if two(self.kind[s]){
 self.ld_pair(T0,T1,s)
 self.mem(true,T0,at)
 self.mem(true,T1,at+4)
@@ -527,7 +720,7 @@ self.mem(true,T0,at)
 }
 }
 fn from_scratch(mut self,d:Int,at:Int){
-if self.kind[d]==K_PAIR{
+if two(self.kind[d]){
 self.mem(false,T0,at)
 self.mem(false,T1,at+4)
 self.st_pair(d,T0,T1)
@@ -556,11 +749,13 @@ self.off=[]
 self.kind=[]
 self.isc=[]
 self.cv=[]
+self.strl=[]
 for _k in 0..nv{
 self.off.push(0)
 self.kind.push(K_NONE)
 self.isc.push(false)
 self.cv.push(0)
+self.strl.push(-1)
 }
 for k in 0..nv{
 let kd=kind_of(f.values[k].ty)
@@ -581,8 +776,28 @@ self.refuse("is an `@interrupt` handler")
 return
 }
 }
+// The room for the arguments a call passes on the stack: at the bottom of the frame, where the callee reads them.
+var out=0
+for b in f.blocks{
+for i in b.insts{
+match f.values[i].def{
+DInst(ICall(_,args))=>{
+var ks:List[Int]=[]
+for a in args{
+ks.push(self.kind[a])
+}
+let ap=self.arg_places(ks)
+if ap.1>out{
+out=ap.1
+}
+}
+_=>{}
+}
+}
+}
+self.outb=out
 // Slots for what the blocks hold; constants own none.
-var at=0
+var at=out
 var words=0
 for b in f.blocks{
 var pw=0
@@ -615,8 +830,14 @@ self.isc.set(i,true)
 self.cv.set(i,if x{1}else{0})
 }
 KUnit=>{}
-KFloat(_)|KChar(_)|KStr(_)=>{
-self.refuse("has a constant that is not an `Int`, a `Bool` or `()`")
+KStr(t)=>{
+self.isc.set(i,true)
+self.cv.set(i,t.byte_len())
+let tl=self.text(t)
+self.strl.set(i,tl)
+}
+KFloat(_)|KChar(_)=>{
+self.refuse("has a constant that is not an integer, a `Bool`, a text or `()`")
 return
 }
 }
@@ -661,13 +882,28 @@ var pk:List[Int]=[]
 for p in f.blocks[0].params{
 pk.push(self.kind[p])
 }
-let regs=self.arg_regs(pk)
+let regs=self.arg_places(pk).0
 for k in 0..pk.len(){
 let p=f.blocks[0].params[k]
-if pk[k]==K_PAIR{
+if regs[k]==NOWHERE{
+continue
+}
+if regs[k]>=0{
+if two(pk[k]){
 self.st_pair(p,regs[k],regs[k]+1)
-}else if pk[k]==K_WORD{
+}else{
 self.st_word(p,regs[k])
+}
+}else{
+// On the stack above the frame of the function.
+let from=frame+(-1-regs[k])
+self.mem(false,T0,from)
+if two(pk[k]){
+self.mem(false,T1,from+4)
+self.st_pair(p,T0,T1)
+}else{
+self.st_word(p,T0)
+}
 }
 }
 for bi in 0..f.blocks.len(){
@@ -721,7 +957,7 @@ self.jmp(self.blab[d])
 }
 TReturn(v)=>{
 let k=self.kind[v]
-if k==K_PAIR{
+if two(k){
 self.ld_pair(A0,A1,v)
 }else if k==K_WORD{
 self.ld_word(A0,v)
@@ -740,24 +976,73 @@ IConst(_)=>{}
 IBin(op,x,y)=>self.bin(v,op,x,y)
 IUn(op,x)=>self.un(v,op,x)
 ICall(g,args)=>self.call_fn(v,g,args)
-IBuiltin(name,args)=>{
+IBuiltin(name,args)=>self.builtin(f,v,name,args)
+ICallIndirect(_,_)=>self.refuse("calls a closure")
+ICallExtern(n,_)=>self.refuse("calls the C function `{n}`")
+IDup(x)=>{
+// The only heap values that reach the code are text constants: they live in the image and are never freed.
+if self.kind[x]!=K_STR{
+self.refuse("shares a heap value")
+}
+}
+IDrop(x)=>{
+if self.kind[x]!=K_STR{
+self.refuse("releases a heap value")
+}
+}
+IAsm(_,_)=>self.refuse("has inline `asm`")
+_=>self.refuse("builds a tuple, a struct, an enum value or a closure (all of them are heap values or need a layout this target has not)")
+}
+}
+DParam(_,_)=>{}
+}
+}
+// A trap with the number in `lo`:`hi` (a0:a1 at the stub) when the condition `f3` of `a` and `b` holds.
+fn throw_if(mut self,f3:Int,a:Int,b:Int,stub:Int,lo:Int,hi:Int){
+let skip=self.cold(f3,a,b)
+self.nthrow(stub,lo,hi)
+self.bind(skip)
+}
+// The runtime functions the target has: ending the machine, writing a text to the UART, the length and the bytes of a text, the conversions between the integer types.
+fn builtin(mut self,f:sir.Func,v:Int,name:Str,args:List[Int]){
 if name=="proc.exit"and args.len()==1 and self.kind[args[0]]==K_PAIR{
 self.ld_pair(A0,A1,args[0])
 let le=self.l_exit
 self.jmp(le)
+}else if(name=="io.print"or name=="io.write")and args.len()==1 and self.kind[args[0]]==K_STR{
+self.ld_pair(A0,A1,args[0])
+self.used.set(4,true)
+let lp=self.l_puts
+self.call(lp)
+if name=="io.print"{
+self.p(rv64.lui(T0,65536))
+self.p(rv64.addi(T1,X0,10))
+self.p(rv64.store(0,T1,T0,0))
+}
+}else if name=="Str.byte_len"and args.len()==1 and self.kind[args[0]]==K_STR{
+self.ld_pair(T0,T1,args[0])
+self.st_pair(v,T1,X0)
+}else if name=="Str.byte_at"and args.len()==2 and self.kind[args[0]]==K_STR and self.kind[args[1]]==K_PAIR{
+// The index must be 0 to length - 1: the high word of the index zero and the low word below the length (unsigned). The trap names the index and the length.
+self.ld_pair(T0,T1,args[0])
+self.ld_pair(T2,T3,args[1])
+let st=self.ntrap("index %1 out of bounds for length %2")
+let bad=self.label()
+let inside=self.label()
+self.br(rv64.BNE,T3,X0,bad)
+self.br(rv64.BLTU,T2,T1,inside)
+self.bind(bad)
+self.p(rv64.addi(A0,T2,0))
+self.p(rv64.addi(A1,T3,0))
+self.p(rv64.addi(A2,T1,0))
+self.p(rv64.addi(A3,X0,0))
+self.jmp(st)
+self.bind(inside)
+self.p(rv64.add(T4,T0,T2))
+self.p(rv64.load(4,T4,T4,0))
+self.st_pair(v,T4,X0)
 }else{
 self.refuse("calls the runtime function `{name}`")
-}
-}
-ICallIndirect(_,_)=>self.refuse("calls a closure")
-ICallExtern(n,_)=>self.refuse("calls the C function `{n}`")
-IDup(_)=>self.refuse("shares a heap value")
-IDrop(_)=>self.refuse("releases a heap value")
-IAsm(_,_)=>self.refuse("has inline `asm`")
-_=>self.refuse("builds a tuple, a struct, an enum value or a closure (all of them are heap values or need a layout this slice has not)")
-}
-}
-DParam(_,_)=>{}
 }
 }
 fn call_fn(mut self,v:Int,g:Int,args:List[Int]){
@@ -765,17 +1050,33 @@ var ks:List[Int]=[]
 for a in args{
 ks.push(self.kind[a])
 }
-let regs=self.arg_regs(ks)
+let regs=self.arg_places(ks).0
+// The stack arguments first (through t0 and t1), then the registers.
 for k in 0..args.len(){
-if ks[k]==K_PAIR{
+if regs[k]<0 and regs[k]!=NOWHERE{
+let at=-1-regs[k]
+if two(ks[k]){
+self.ld_pair(T0,T1,args[k])
+self.mem(true,T0,at)
+self.mem(true,T1,at+4)
+}else{
+self.ld_word(T0,args[k])
+self.mem(true,T0,at)
+}
+}
+}
+for k in 0..args.len(){
+if regs[k]>=0{
+if two(ks[k]){
 self.ld_pair(regs[k],regs[k]+1,args[k])
-}else if ks[k]==K_WORD{
+}else{
 self.ld_word(regs[k],args[k])
+}
 }
 }
 let fl=self.flabel[g]
 self.call(fl)
-if self.kind[v]==K_PAIR{
+if two(self.kind[v]){
 self.st_pair(v,A0,A1)
 }else if self.kind[v]==K_WORD{
 self.st_word(v,A0)
@@ -995,11 +1296,13 @@ for k in 0..s.byte_len(){
 o.push(s.byte_at(k))
 }
 }
-// The bytes of the ELF32 file: the header, one program header (code only, read and execute, at `BASE`), the code, the symbol table of the functions and the section headers
-// (`.text`, `.symtab`, `.strtab`, `.shstrtab`) that `objdump` and `gdb` read; `qemu` reads the program header only.
-fn elf32(code:List[Int],syms:List[(Str,Int,Int)])->bytes.ByteVec{
-let code_off=128
-let size=code.len()*4
+// The bytes of the ELF32 file: the header, two program headers (the code, read and execute, at `BASE`; the texts after it, read only: no segment is writable), the code, the texts, the symbol table of the functions and the section headers
+// (`.text`, `.rodata`, `.symtab`, `.strtab`, `.shstrtab`) that `objdump` and `gdb` read; `qemu` reads the program headers only. `ro_at` is the word where the texts start.
+fn elf32(code:List[Int],ro_at:Int,syms:List[(Str,Int,Int)])->bytes.ByteVec{
+let nph=if ro_at<code.len(){2}else{1}
+let code_off=(52+32*nph+15)/16*16
+let size=ro_at*4
+let rsize=(code.len()-ro_at)*4
 var strtab=bytes.vec()
 strtab.push(0)
 var symtab=bytes.vec()
@@ -1024,6 +1327,9 @@ shstr.push(0)
 let n_text=shstr.len()
 put_text(mut shstr,".text")
 shstr.push(0)
+let n_ro=shstr.len()
+put_text(mut shstr,".rodata")
+shstr.push(0)
 let n_symtab=shstr.len()
 put_text(mut shstr,".symtab")
 shstr.push(0)
@@ -1033,11 +1339,11 @@ shstr.push(0)
 let n_shstr=shstr.len()
 put_text(mut shstr,".shstrtab")
 shstr.push(0)
-let symtab_off=code_off+size
+let symtab_off=code_off+size+rsize
 let strtab_off=symtab_off+symtab.len()
 let shstr_off=strtab_off+strtab.len()
 let sh_off=(shstr_off+shstr.len()+3)/4*4
-var o=bytes.vec_room(sh_off+5*40)
+var o=bytes.vec_room(sh_off+6*40)
 // ELF header: 32-bit, little endian, version 1, executable, RISC-V, entry at the base, soft-float (no flags, no compressed instructions written).
 o.push(127)
 o.push(69)
@@ -1058,11 +1364,11 @@ o.put32(sh_off)
 o.put32(0)
 o.put16(52)
 o.put16(32)
-o.put16(1)
+o.put16(nph)
 o.put16(40)
+o.put16(6)
 o.put16(5)
-o.put16(4)
-// The program header: PT_LOAD, read and execute.
+// The program headers: PT_LOAD, read and execute, for the code; PT_LOAD, read only, for the texts.
 o.put32(1)
 o.put32(code_off)
 o.put32(BASE)
@@ -1071,6 +1377,16 @@ o.put32(size)
 o.put32(size)
 o.put32(5)
 o.put32(16)
+if nph==2{
+o.put32(1)
+o.put32(code_off+size)
+o.put32(BASE+size)
+o.put32(BASE+size)
+o.put32(rsize)
+o.put32(rsize)
+o.put32(4)
+o.put32(4)
+}
 o.resize(code_off)
 for w in code{
 o.put32(w)
@@ -1083,7 +1399,7 @@ o.resize(sh_off)
 for _k in 0..10{
 o.put32(0)
 }
-for h in [(n_text,1,6,BASE,code_off,size,0,0,4,0),(n_symtab,2,0,0,symtab_off,symtab.len(),3,1,4,16),(n_strtab,3,0,0,strtab_off,strtab.len(),0,0,1,0),(n_shstr,3,0,0,shstr_off,shstr.len(),0,0,1,0)]{
+for h in [(n_text,1,6,BASE,code_off,size,0,0,4,0),(n_ro,1,2,BASE+size,code_off+size,rsize,0,0,4,0),(n_symtab,2,0,0,symtab_off,symtab.len(),4,1,4,16),(n_strtab,3,0,0,strtab_off,strtab.len(),0,0,1,0),(n_shstr,3,0,0,shstr_off,shstr.len(),0,0,1,0)]{
 o.put32(h.0)
 o.put32(h.1)
 o.put32(h.2)
@@ -1099,7 +1415,7 @@ o
 }
 /// The ELF32 image of the program whose `main` is function `main` of `funcs`, or the lines that say what the slice cannot do.
 pub fn module(cx:tyctx.Cx,funcs:List[sir.Func],main:Int)->Res[bytes.ByteVec,List[Str]]{
-var g=Gen{cx:cx,funcs:funcs,w:[],labels:[],fix:[],flabel:[],msgs:[],mstub:[],mdata:[],l_exit:0,l_trapmsg:0,l_mul:0,l_div:0,l_shl:0,l_sar:0,errs:[],used:[false,false,false,false],cur:0,off:[],kind:[],isc:[],cv:[],blab:[],frame:0,scratch:0,bnext:0,syms:[]}
+var g=Gen{cx:cx,funcs:funcs,w:[],labels:[],fix:[],flabel:[],msgs:[],mstub:[],ntmpl:[],nstub:[],texts:[],tlab:[],l_exit:0,l_trapmsg:0,l_puts:0,l_putdec:0,l_mul:0,l_div:0,l_shl:0,l_sar:0,errs:[],used:[false,false,false,false,false,false],cur:0,off:[],kind:[],isc:[],cv:[],strl:[],blab:[],outb:0,frame:0,scratch:0,bnext:0,syms:[]}
 let alive=reachable(funcs,[main])
 for _k in 0..funcs.len(){
 let l=g.label()
@@ -1107,11 +1423,13 @@ g.flabel.push(l)
 }
 g.l_exit=g.label()
 g.l_trapmsg=g.label()
+g.l_puts=g.label()
+g.l_putdec=g.label()
 g.l_mul=g.label()
 g.l_div=g.label()
 g.l_shl=g.label()
 g.l_sar=g.label()
-// The entry: the stack, `main`, then the end of the machine with status 0.
+// The entry: the stack, `main`, then the end of the machine with status 0. (No global pointer, no `.data` to copy and no `.bss` to clear: the language has no variable outside a function, so a program has no static memory but its texts, which are read-only.)
 g.p(rv64.lui(SP,STACK_TOP>>12))
 let fm=g.flabel[main]
 g.call(fm)
@@ -1134,15 +1452,16 @@ once.push(e)
 }
 return err(once)
 }
+// What the helpers need: the shifts report their count, so they and every numeric trap need the number writer, which divides.
+if g.used[2]or g.used[3]or not g.ntmpl.is_empty(){
+g.used[1]=true
+g.used[4]=true
+g.used[5]=true
+}
 var s=g.w.len()
 if g.used[0]{
 g.helper_mul()
 g.syms.push(("__mul64",s,g.w.len()))
-}
-s=g.w.len()
-if g.used[1]{
-g.helper_div()
-g.syms.push(("__divrem64",s,g.w.len()))
 }
 s=g.w.len()
 if g.used[2]{
@@ -1154,6 +1473,27 @@ if g.used[3]{
 g.helper_sar()
 g.syms.push(("__sar64",s,g.w.len()))
 }
+// The traps the helpers wrote are known now: the number writer is needed when any trap has a number (the shift helpers have one).
+if not g.ntmpl.is_empty(){
+g.used[1]=true
+g.used[4]=true
+g.used[5]=true
+}
+s=g.w.len()
+if g.used[1]{
+g.helper_div()
+g.syms.push(("__divrem64",s,g.w.len()))
+}
+s=g.w.len()
+if g.used[4]or not g.msgs.is_empty(){
+g.helper_puts()
+g.syms.push(("__puts",s,g.w.len()))
+}
+s=g.w.len()
+if g.used[5]{
+g.helper_putdec()
+g.syms.push(("__putdec",s,g.w.len()))
+}
 s=g.w.len()
 g.helper_exit()
 g.syms.push(("__exit",s,g.w.len()))
@@ -1162,21 +1502,28 @@ if not g.msgs.is_empty(){
 g.helper_trapmsg()
 g.syms.push(("__trapmsg",s,g.w.len()))
 }
-// The stubs of the traps (the helpers asked for theirs while they were written, so the loop runs over a list that grew), then the texts.
+// The stubs of the traps, then the read-only texts (their labels were asked for while the code was written).
+s=g.w.len()
 for k in 0..g.msgs.len(){
 let st=g.mstub[k]
 g.bind(st)
-let da=g.mdata[k]
-g.la_a0(da)
-let len=("error: "+g.msgs[k]+"\n").byte_len()
-g.li(A1,len)
+let text="error: "+g.msgs[k]+"\n"
+let da=g.text(text)
+g.la(A0,da)
+g.li(A1,text.byte_len())
 let lt=g.l_trapmsg
 g.jmp(lt)
 }
-for k in 0..g.msgs.len(){
-let da2=g.mdata[k]
+for k in 0..g.ntmpl.len(){
+g.trap_stub(g.nstub[k],g.ntmpl[k])
+}
+g.syms.push(("__traps",s,g.w.len()))
+let ro_at=g.w.len()
+var k=0
+while k<g.texts.len(){
+let da2=g.tlab[k]
 g.bind(da2)
-let text="error: "+g.msgs[k]+"\n"
+let text=g.texts[k]
 var bs:List[Int]=[]
 for i in 0..text.byte_len(){
 bs.push(text.byte_at(i))
@@ -1189,28 +1536,31 @@ while i<bs.len(){
 g.p(bs[i]|(bs[i+1]<<8)|(bs[i+2]<<16)|(bs[i+3]<<24))
 i+=4
 }
+k+=1
 }
 // The labels are resolved: a jump or a call reaches 1 MiB either way.
 for f in g.fix{
 let at=f.0
 let target=g.labels[f.1]
 if target<0{
-return err(["error: rv32: a label was never placed"])
+return err(["error: rv32: a label was never placed ({f.0} {f.1} {f.2})"])
 }
 let off=(target-at)*4
+if f.2>=1000{
+let q=f.2-1000
+g.w.set(at,rv64.btype(q>>10,(q>>5)&31,q&31,off))
+}else if f.2>=100{
+let rd=f.2-100
+g.w.set(at,rv64.auipc(rd,rv64.hi20(off)))
+g.w.set(at+1,rv64.addi(rd,rd,rv64.lo12(off)))
+}else{
 if off<-1048576 or off>MAX_REACH{
 return err(["error: the image is larger than the reach of `jal` (1 MiB): `--target freestanding-riscv32` has no far jumps yet"])
 }
-if f.2==0{
-g.w.set(at,rv64.jal(X0,off))
-}else if f.2==1{
-g.w.set(at,rv64.jal(RA,off))
-}else{
-g.w.set(at,rv64.auipc(A0,rv64.hi20(off)))
-g.w.set(at+1,rv64.addi(A0,A0,rv64.lo12(off)))
+g.w.set(at,rv64.jal(if f.2==0{X0}else{RA},off))
 }
 }
-ok(elf32(g.w,g.syms))
+ok(elf32(g.w,ro_at,g.syms))
 }
 // ------------------------------------------------------------------ tests
 test"kinds"{

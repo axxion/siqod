@@ -1,7 +1,7 @@
-//! The `freestanding-riscv32` target, the first slice of the chip toolchain (`docs/mcu-design.md`, 9.454): programs of `Int` and `Bool` with no heap become an
-//! ELF32 for the `virt` machine of QEMU (`qemu-system-riscv32 -machine virt -bios none -kernel`), end it with their status (the test finisher) and write the
-//! message of a trap to its UART. The programs of `freestanding32/` give the status the interpreter gives. The image checks run everywhere; the runs are
-//! skipped where there is no `qemu-system-riscv32`.
+//! The `freestanding-riscv32` target, the chip toolchain (`docs/mcu-design.md`, 9.454): programs of integers (`Int` as two words), `Bool`
+//! and text constants with no heap become an ELF32 for the `virt` machine of QEMU (`qemu-system-riscv32 -machine virt -bios none -kernel`), end it with their
+//! status (the test finisher) and write what they print and the message of a trap to its UART. The programs of `freestanding32/` give the status and the text the
+//! interpreter gives. The image checks run everywhere; the runs are skipped where there is no `qemu-system-riscv32`.
 
 mod common;
 
@@ -30,6 +30,14 @@ fn refused(src: &str) -> String {
     }
 }
 
+/// The refusals of a build with no optimizer (it folds a program that takes no input into its result, and what was refused with it).
+fn refused_unoptimized(src: &str) -> String {
+    match common::build_target_with("t.sq", src, "freestanding-riscv32", &["--no-opt"]) {
+        Some(Err(errs)) => errs.join("\n"),
+        other => panic!("not refused: {:?}", other.map(|r| r.map(|b| b.len()))),
+    }
+}
+
 fn word(b: &[u8], at: usize, n: usize) -> u64 {
     let mut w = [0u8; 8];
     w[..n].copy_from_slice(&b[at..at + n]);
@@ -49,9 +57,26 @@ fn boot(image: &[u8]) -> (i32, String) {
     (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"))
 }
 
-/// The status of the interpreter's run (a trap is 101, the exit code of a `main` that returns an `Int` is that value modulo 256 on Linux).
+/// The interpreter's run: what it printed, the message of its trap and its status (a trap is 101, the exit code of a `main` that returns an `Int` is that value
+/// modulo 256 on Linux).
+fn interpreted_run(src: &str) -> (String, Option<String>, i32) {
+    let (out, trap, status) = common::interp_status(src, &[]).unwrap_or_else(|| panic!("the interpreter did not run the program"));
+    (out, trap, status & 255)
+}
+
 fn interpreted(src: &str) -> i32 {
-    common::interp_status(src, &[]).unwrap_or_else(|| panic!("the interpreter did not run the program")).2 & 255
+    interpreted_run(src).2
+}
+
+/// The image of `src` run under QEMU and the interpreter: the same status, and the same text on the UART (what the program printed, then the message of its trap).
+fn same_as_interpreter(name: &str, src: &str) {
+    let (status, uart) = boot(&build(src));
+    let (out, trap, istatus) = interpreted_run(src);
+    let expected = match trap {
+        Some(m) => format!("{out}error: {m}\n"),
+        None => out,
+    };
+    assert_eq!((status, uart), (istatus, expected), "{name}");
 }
 
 const CALLS: &str = include_str!("freestanding32/calls.sq");
@@ -59,9 +84,10 @@ const ARITH: &str = include_str!("freestanding32/arith.sq");
 const EDGE: &str = include_str!("freestanding32/edge.sq");
 const FRAME: &str = include_str!("freestanding32/frame.sq");
 const NOALLOC: &str = include_str!("freestanding32/noalloc.sq");
-
-/// ELF32, little endian, RISC-V, one read-and-execute segment at the start of the RAM of the machine entered at its first word, no flags (soft float, no compressed
-/// instructions written), and the symbol table of the functions.
+const TEXT: &str = include_str!("freestanding32/text.sq");
+const STACKARGS: &str = include_str!("freestanding32/stackargs.sq");
+/// ELF32, little endian, RISC-V, a read-and-execute segment at the start of the RAM of the machine entered at its first word and a read-only one after it for the
+/// texts, no segment writable, no flags (soft float, no compressed instructions written), and the symbol table of the functions.
 #[test]
 fn the_image_is_an_elf32_for_riscv() {
     let image = build(CALLS);
@@ -70,18 +96,24 @@ fn the_image_is_an_elf32_for_riscv() {
     assert_eq!(word(&image, 16, 2), 2, "an executable file");
     assert_eq!(word(&image, 18, 2), 243, "RISC-V");
     assert_eq!(word(&image, 36, 4), 0, "no flags: no compressed instructions, soft float");
-    assert_eq!((word(&image, 40, 2), word(&image, 42, 2), word(&image, 44, 2), word(&image, 46, 2)), (52, 32, 1, 40));
+    assert_eq!((word(&image, 40, 2), word(&image, 42, 2), word(&image, 44, 2), word(&image, 46, 2)), (52, 32, 2, 40));
     let (p_off, vaddr, paddr, filesz, memsz, flags) = (word(&image, 52 + 4, 4), word(&image, 52 + 8, 4), word(&image, 52 + 12, 4), word(&image, 52 + 16, 4), word(&image, 52 + 20, 4), word(&image, 52 + 24, 4));
     assert_eq!((vaddr, paddr), (0x8000_0000, 0x8000_0000));
     assert_eq!((filesz, memsz, flags), (filesz, filesz, 5), "read and execute, never writable");
     assert_eq!(word(&image, 24, 4), vaddr, "entered at the first word");
     assert!(p_off as usize + filesz as usize <= image.len() && filesz % 4 == 0);
+    // The texts follow the code, read only; no segment is both writable and executable (none is writable).
+    let ro = 52 + 32;
+    let (r_off, r_vaddr, r_filesz, r_memsz, r_flags) = (word(&image, ro + 4, 4), word(&image, ro + 8, 4), word(&image, ro + 16, 4), word(&image, ro + 20, 4), word(&image, ro + 24, 4));
+    assert_eq!((r_vaddr, r_off), (vaddr + filesz, p_off + filesz), "right after the code");
+    assert_eq!((r_memsz, r_flags & 3), (r_filesz, 0), "read only");
+    assert!(r_filesz > 0 && r_off as usize + r_filesz as usize <= image.len());
     // `_start` begins with `lui sp, 0x80200`.
     assert_eq!(word(&image, p_off as usize, 4), 0x8020_0137);
-    // The section headers: null, .text, .symtab, .strtab, .shstrtab; in .strtab (the fourth) the names of the functions are in the string table.
+    // The section headers: null, .text, .rodata, .symtab, .strtab, .shstrtab; the names of the functions are in the string table (the fifth section).
     let (shoff, shnum, shstr) = (word(&image, 32, 4) as usize, word(&image, 48, 2), word(&image, 50, 2));
-    assert_eq!((shnum, shstr), (5, 4));
-    let text = &image[shoff + 40 * 3 + 16..];
+    assert_eq!((shnum, shstr), (6, 5));
+    let text = &image[shoff + 40 * 4 + 16..];
     let (stroff, strsize) = (word(text, 0, 4) as usize, word(text, 4, 4) as usize);
     let names = &image[stroff..stroff + strsize];
     for n in ["_start", "main", "fib", "__exit"] {
@@ -96,20 +128,20 @@ fn the_image_is_an_elf32_for_riscv() {
 /// The image is only the instructions of the I and M extensions: `objdump` (when there is one that knows RISC-V) decodes every word, with no atomic or float instruction.
 #[test]
 fn the_code_is_rv32im_only() {
-    let image = build(EDGE.replace("BYTE", "0").as_str());
-    let p_off = word(&image, 52 + 4, 4) as usize;
-    let filesz = word(&image, 52 + 16, 4) as usize;
-    for k in 0..filesz / 4 {
-        let w = word(&image, p_off + 4 * k, 4) as u32;
-        // Only the major opcodes of loads, op-imm, auipc, stores, op, lui, branches, jalr, jal; 32-bit instructions (low bits 11), none compressed, and the text data after the code are not words of code: stop at the first that is none of them.
-        let op = w & 0x7f;
-        if ![0x03, 0x13, 0x17, 0x23, 0x33, 0x37, 0x63, 0x67, 0x6f].contains(&op) {
-            // The only other words are the texts of the traps after the last instruction: printable ASCII.
-            assert!(image[p_off + 4 * k..p_off + 4 * k + 4].iter().all(|b| (0x20..0x7f).contains(b) || *b == 0 || *b == b'\n'), "word {k:#x} = {w:#010x}");
-        }
-        // The M extension has funct7 = 1 on op (0x33); nothing here uses a funct7 other than 0, 1 and 0x20.
-        if op == 0x33 {
-            assert!([0, 1, 0x20].contains(&(w >> 25)), "{w:#010x}");
+    let images = vec![build(EDGE.replace("BYTE", "0").as_str()), build(TEXT), build(STACKARGS)];
+    for image in images {
+        let p_off = word(&image, 52 + 4, 4) as usize;
+        let filesz = word(&image, 52 + 16, 4) as usize;
+        for k in 0..filesz / 4 {
+            let w = word(&image, p_off + 4 * k, 4) as u32;
+            // Only the major opcodes of loads, op-imm, auipc, stores, op, lui, branches, jalr, jal; 32-bit instructions (low bits 11), none compressed. The segment holds
+            // code only: the texts are in the next one.
+            let op = w & 0x7f;
+            assert!([0x03, 0x13, 0x17, 0x23, 0x33, 0x37, 0x63, 0x67, 0x6f].contains(&op), "word {k:#x} = {w:#010x}");
+            // The M extension has funct7 = 1 on op (0x33); nothing here uses a funct7 other than 0, 1 and 0x20.
+            if op == 0x33 {
+                assert!([0, 1, 0x20].contains(&(w >> 25)), "{w:#010x}");
+            }
         }
     }
 }
@@ -135,7 +167,19 @@ fn programs_equal_the_interpreter() {
     }
 }
 
-/// A trap writes its message to the UART and ends the machine with 101, as the other targets do; the messages are the interpreter's.
+/// Text constants (printed, passed, returned, kept in block parameters, measured, read byte by byte) and arguments beyond the eight registers give the output and
+/// the status of the interpreter.
+#[test]
+fn text_and_stack_arguments_equal_the_interpreter() {
+    if qemu().is_none() {
+        eprintln!("skipped: no qemu-system-riscv32");
+        return;
+    }
+    same_as_interpreter("text", TEXT);
+    same_as_interpreter("stack arguments", STACKARGS);
+}
+
+/// A trap writes its message to the UART and ends the machine with 101, as the other targets do; the messages are the interpreter's, numbers included.
 #[test]
 fn traps_end_the_machine_with_101_and_a_message() {
     if qemu().is_none() {
@@ -151,14 +195,22 @@ fn traps_end_the_machine_with_101_and_a_message() {
         ("(0-b-b)/(z-1)", "integer overflow: does not fit in Int"),
         ("b/z", "division by zero"),
         ("b%z", "division by zero"),
-        ("b<<(z+64)", "shift is out of range for a 64-bit integer"),
-        ("b>>(z-1)", "shift is out of range for a 64-bit integer"),
+        ("b<<(z+64)", "shift by 64 is out of range for a 64-bit integer"),
+        ("b>>(z-1)", "shift by -1 is out of range for a 64-bit integer"),
+        ("b<<(b+z)", "shift by 4611686018427387904 is out of range for a 64-bit integer"),
+        ("(0-b-b)>>(0-b-b)", "shift by -9223372036854775808 is out of range for a 64-bit integer"),
     ] {
         let src = format!("{prelude}{body}\n}}\n");
         let (status, uart) = boot(&build(&src));
         assert_eq!((status, uart.as_str()), (101, format!("error: {message}\n").as_str()), "{body}");
-        assert_eq!(interpreted(&src), 101, "{body}");
+        let (_, trap, istatus) = interpreted_run(&src);
+        assert_eq!((istatus, trap.as_deref()), (101, Some(message)), "{body}");
     }
+    // An index out of range of a text names the index and the length.
+    let src = "fn main()->Int{\nlet s=\"abc\"\nvar i=0\nwhile i<7{\ni+=1\n}\ns.byte_at(i)\n}\n";
+    same_as_interpreter("byte_at", src);
+    let src = "fn main()->Int{\nlet s=\"abc\"\nvar i=0\nwhile i<7{\ni+=1\n}\ns.byte_at(i-8)\n}\n";
+    same_as_interpreter("byte_at negative", src);
 }
 
 /// Recursion that outgrows the stack traps (101 and a message) instead of writing over the code.
@@ -173,13 +225,20 @@ fn deep_recursion_traps_instead_of_corrupting_the_image() {
     assert_eq!((status, uart.as_str()), (101, "error: stack overflow: recursion too deep for the stack of the image\n"));
 }
 
-/// What the slice has not is refused with a line that names it, at build time, never miscompiled.
+/// What the target has not is refused with a line that names it, at build time, never miscompiled.
 #[test]
-fn what_the_slice_lacks_is_refused() {
-    let e = refused("fn main(){\nprint(\"hi\")\n}\n");
-    assert!(e.contains("E0218") && e.contains("has a value of type `Str`"), "{e}");
-    let e = refused("fn f(a:Int,b:Int,c:Int,d:Int,e:Int)->Int{\nif a>100{\nreturn b+c+d+e\n}\nf(a+1,b,c,d,e)+1\n}\nfn main()->Int{\nvar i=0\nvar t=0\nwhile i<40{\nt+=f(i,i+1,i+2,i+3,i+4)\ni+=1\n}\nt&255\n}\n");
-    assert!(e.contains("more than eight words of arguments"), "{e}");
+fn what_the_target_lacks_is_refused() {
+    let e = refused("fn main(){\nlet n=5\nprint(\"n is {n}\")\n}\n");
+    assert!(e.contains("E0218") && e.contains("calls the runtime function `show`"), "{e}");
     let e = refused("fn main(){\nvar xs:List[Int]=[]\nfor i in 0..5{\nxs.push(i)\n}\nproc.exit(xs.len())\n}\n");
     assert!(e.contains("List[Int]"), "{e}");
+    // A program that takes no input is folded into its result by the optimizer, with whatever it would have been refused for: these are built without it.
+    let e = refused_unoptimized("fn pick(n:Int)->Str{\nmatch n{\n0=>\"x\"\n_=>\"y\"\n}\n}\nfn main(){\nif pick(0)==pick(1){\nprint(\"same\")\n}\n}\n");
+    assert!(e.contains("E0218") && e.contains("`eq`"), "{e}");
+    let e = refused("fn main(){\nio.eprint(\"e\")\n}\n");
+    assert!(e.contains("E0218") && e.contains("`io.eprint`"), "{e}");
+    let e = refused_unoptimized("fn main()->Int{\nlet a:U64=5\n(a+a).to[Int]()\n}\n");
+    assert!(e.contains("E0218") && e.contains("U64"), "{e}");
+    let e = refused_unoptimized("fn main()->Int{\nlet f=1.5\n(f+f).to[Int]()\n}\n");
+    assert!(e.contains("E0218") && e.contains("Float"), "{e}");
 }
