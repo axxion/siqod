@@ -1,0 +1,646 @@
+// Phase 17 (9.776) host-model mirror of `os/kernel/src/sched_live.sq`, `sched_timer_isr`, and `pf_isr`.
+// Pure, `!noalloc`-friendly host model covering:
+//   1. `GS_SCHED_LIVE_ACTIVE` default OFF behavior vs ON concurrent progress of 2+ tasks
+//   2. Full 20-QWORD register/stack save-restore (15 GPRs + RIP/CS/RFLAGS/RSP/SS + CR3 + MXCSR + TSS.rsp0 + GS fields)
+//   3. Interrupt-context switching (Ring 3 vs Ring 0 guard, LAPIC quantum preemption, `#PF` fault isolation + errcode drop)
+//   4. Scheduler lock (`hdr_lock`) re-entrancy / race-condition rejection and release-on-all-paths invariants
+
+pub const TS_FREE:U64=0
+pub const TS_READY:U64=1
+pub const TS_RUNNING:U64=2
+pub const TS_SLEEP:U64=7
+pub const TS_DYING:U64=9
+
+pub const MAX_SLOTS:Int=8
+pub const FRAME_WORDS:Int=20
+pub const KSTACK_SLOT_BYTES:U64=16384
+pub const DEFAULT_SLICE:U64=2
+pub const RING3_CS:U64=0x23
+pub const RING3_SS:U64=0x1B
+pub const RING0_CS:U64=0x08
+pub const DEFAULT_RFLAGS:U64=0x202
+pub const DEFAULT_MXCSR:U32=0x1F80
+
+/// Exact 20-QWORD interrupt context frame matching `sched_timer_isr` / `pf_isr` / `sched_live.build_initial_frame`:
+/// `[0..14] = r15..rax`, `[15..19] = rip, cs, rflags, rsp, ss`.
+@derive(Eq,Show)
+pub struct IrqFrame{
+pub r15:U64
+pub r14:U64
+pub r13:U64
+pub r12:U64
+pub r11:U64
+pub r10:U64
+pub r9:U64
+pub r8:U64
+pub rbp:U64
+pub rdi:U64
+pub rsi:U64
+pub rdx:U64
+pub rcx:U64
+pub rbx:U64
+pub rax:U64
+pub rip:U64
+pub cs:U64
+pub rflags:U64
+pub rsp:U64
+pub ss:U64
+}
+
+pub fn zero_frame()->IrqFrame{
+IrqFrame{r15:0,r14:0,r13:0,r12:0,r11:0,r10:0,r9:0,r8:0,rbp:0,rdi:0,rsi:0,rdx:0,rcx:0,rbx:0,rax:0,rip:0,cs:0,rflags:0,rsp:0,ss:0}
+}
+
+pub fn build_initial_frame(entry:U64,user_rsp:U64,user_rdi:U64)->IrqFrame{
+IrqFrame{
+r15:0,r14:0,r13:0,r12:0,r11:0,r10:0,r9:0,r8:0,
+rbp:0,rdi:user_rdi,rsi:0,rdx:0,rcx:0,rbx:0,rax:0,
+rip:entry,cs:RING3_CS,rflags:DEFAULT_RFLAGS,rsp:user_rsp,ss:RING3_SS
+}
+}
+
+/// Model of `pf_drop_errcode`: given a 21-word `#PF` stack `[r15..rax, err_code, rip, cs, rflags, rsp, ss]`,
+/// shifts `[0..14]` up by 1 slot over `err_code` and returns the 20-word `IrqFrame` + new RSP (`cur_rsp + 8`).
+pub fn model_pf_drop_errcode(cur_rsp:U64,stack_words:List[U64])->(U64,List[U64]){
+var out:List[U64]=[]
+var i=0
+while i<stack_words.len(){
+out.push(stack_words[i])
+i+=1
+}
+if out.len()<21{
+return(cur_rsp,out)
+}
+var k=14
+while k>=0{
+out[k+1]=out[k]
+k-=1
+}
+var shifted:List[U64]=[]
+var j=1
+while j<21{
+shifted.push(out[j])
+j+=1
+}
+(cur_rsp.wrap_add(8),shifted)
+}
+
+@derive(Eq,Show)
+pub struct SlotState{
+pub state:U64
+pub pid:U64
+pub cr3:U64
+pub prio:U64
+pub enq_seq:U64
+pub slice_left:U64
+pub slice_max:U64
+pub kstack_base:U64
+pub kstack_top:U64
+pub ctx_rsp:U64
+pub mxcsr:U32
+pub switches:U64
+pub frames:U64
+pub wake_tick:U64
+pub faulted:Bool
+pub ipc_pa:U64
+pub saved:IrqFrame
+}
+
+pub fn empty_slot(pool_base:U64,slot_idx:Int)->SlotState{
+let base=pool_base.wrap_add(slot_idx.to[U64]().wrap_mul(KSTACK_SLOT_BYTES))
+let top=base.wrap_add(KSTACK_SLOT_BYTES)
+SlotState{
+state:TS_FREE,pid:0,cr3:0,prio:0,enq_seq:0,
+slice_left:0,slice_max:DEFAULT_SLICE,
+kstack_base:base,kstack_top:top,ctx_rsp:0,
+mxcsr:DEFAULT_MXCSR,switches:0,frames:0,wake_tick:0,
+faulted:false,ipc_pa:0,saved:zero_frame()
+}
+}
+
+pub struct CpuRegs{
+pub frame:IrqFrame
+pub cr3:U64
+pub mxcsr:U32
+pub tss_rsp0:U64
+pub gs_kern_rsp:U64
+pub gs_cur_pid:U64
+pub gs_cur_ipc_pa:U64
+}
+
+pub struct PreemptModel{
+pub live_active:Bool
+pub cur_slot:Int
+pub next_seq:U64
+pub ticks:U64
+pub switches:U64
+pub faults:U64
+pub lock_held:Bool
+pub lock_contended:U64
+pub kstack_pool:U64
+pub slots:List[SlotState]
+pub cpu:CpuRegs
+}
+
+pub fn new_model(kstack_pool:U64)->PreemptModel{
+var slots:List[SlotState]=[]
+var i=0
+while i<MAX_SLOTS{
+slots.push(empty_slot(kstack_pool,i))
+i+=1
+}
+PreemptModel{
+live_active:false,
+cur_slot:0,
+next_seq:1,
+ticks:0,
+switches:0,
+faults:0,
+lock_held:false,
+lock_contended:0,
+kstack_pool:kstack_pool,
+slots:slots,
+cpu:CpuRegs{
+frame:zero_frame(),
+cr3:0,
+mxcsr:DEFAULT_MXCSR,
+tss_rsp0:0,
+gs_kern_rsp:0,
+gs_cur_pid:0,
+gs_cur_ipc_pa:0
+}
+}
+}
+
+pub fn register_slot(mut m:PreemptModel,slot:Int,pid:U64,cr3:U64,prio:U64,slice_max:U64,entry:U64,user_rsp:U64,user_rdi:U64,ipc_pa:U64,initial_state:U64)->Bool{
+if slot<0 or slot>=MAX_SLOTS{
+return false
+}
+let sm=if slice_max==0{DEFAULT_SLICE}else{slice_max}
+let seq=m.next_seq
+m.next_seq=seq.wrap_add(1)
+var s=m.slots[slot]
+s.state=initial_state
+s.pid=pid
+s.cr3=cr3
+s.prio=prio
+s.enq_seq=seq
+s.slice_left=sm
+s.slice_max=sm
+s.ctx_rsp=s.kstack_top.wrap_sub(160)
+s.mxcsr=DEFAULT_MXCSR
+s.switches=0
+s.frames=0
+s.wake_tick=0
+s.faulted=false
+s.ipc_pa=ipc_pa
+s.saved=build_initial_frame(entry,user_rsp,user_rdi)
+m.slots[slot]=s
+if initial_state==TS_RUNNING{
+m.cur_slot=slot
+m.cpu.frame=s.saved
+m.cpu.cr3=cr3
+m.cpu.mxcsr=s.mxcsr
+m.cpu.tss_rsp0=s.kstack_top
+m.cpu.gs_kern_rsp=s.kstack_top.wrap_sub(256)
+m.cpu.gs_cur_pid=pid
+m.cpu.gs_cur_ipc_pa=ipc_pa
+}
+true
+}
+
+pub fn pick_next_ready(mut m:PreemptModel)->Int{
+var s=0
+while s<MAX_SLOTS{
+var sl=m.slots[s]
+if sl.state==TS_SLEEP and sl.wake_tick<=m.ticks{
+sl.state=TS_READY
+let seq=m.next_seq
+m.next_seq=seq.wrap_add(1)
+sl.enq_seq=seq
+sl.slice_left=sl.slice_max
+m.slots[s]=sl
+}
+s+=1
+}
+var best=-1
+var best_prio:U64=0
+var best_seq:U64=0xFFFFFFFFFFFFFFFF
+s=0
+while s<MAX_SLOTS{
+let sl=m.slots[s]
+if sl.state==TS_READY{
+let better=if best<0{
+true
+}else if sl.prio>best_prio{
+true
+}else if sl.prio==best_prio and sl.enq_seq<best_seq{
+true
+}else{
+false
+}
+if better{
+best=s
+best_prio=sl.prio
+best_seq=sl.enq_seq
+}
+}
+s+=1
+}
+if best>=0{
+return best
+}
+if m.cur_slot>=0 and m.cur_slot<MAX_SLOTS{
+let cst=m.slots[m.cur_slot].state
+if cst==TS_RUNNING or cst==TS_READY{
+return m.cur_slot
+}
+}
+-1
+}
+
+/// Mirror of `sched_live.switch_from`: returns `(switched, next_ctx_rsp)`.
+pub fn switch_from(mut m:PreemptModel,force_switch:Bool,new_cur_state:U64)->(Bool,U64){
+let cur_rsp=if m.cur_slot>=0 and m.cur_slot<MAX_SLOTS{m.slots[m.cur_slot].kstack_top.wrap_sub(160)}else{0}
+// Non-reentrant atomic CAS lock check
+if m.lock_held{
+m.lock_contended=m.lock_contended.wrap_add(1)
+return(false,cur_rsp)
+}
+m.lock_held=true
+m.ticks=m.ticks.wrap_add(1)
+let cur=m.cur_slot
+if cur<0 or cur>=MAX_SLOTS{
+m.lock_held=false
+return(false,cur_rsp)
+}
+// Save full 20-QWORD frame + MXCSR + ctx_rsp for current slot
+var cs=m.slots[cur]
+cs.saved=m.cpu.frame
+cs.mxcsr=m.cpu.mxcsr
+cs.ctx_rsp=cs.kstack_top.wrap_sub(160)
+var need_switch=force_switch
+if new_cur_state!=TS_RUNNING{
+cs.state=new_cur_state
+need_switch=true
+}else{
+if cs.slice_left<=1{
+need_switch=true
+}else{
+cs.slice_left=cs.slice_left.wrap_sub(1)
+}
+}
+m.slots[cur]=cs
+if not need_switch{
+m.lock_held=false
+return(false,cs.ctx_rsp)
+}
+if new_cur_state==TS_RUNNING and m.slots[cur].state==TS_RUNNING{
+var cs2=m.slots[cur]
+cs2.state=TS_READY
+let seq=m.next_seq
+m.next_seq=seq.wrap_add(1)
+cs2.enq_seq=seq
+cs2.slice_left=cs2.slice_max
+m.slots[cur]=cs2
+}
+let nxt=pick_next_ready(mut m)
+if nxt<0 or nxt==cur{
+var cs3=m.slots[cur]
+if cs3.state==TS_READY{
+cs3.state=TS_RUNNING
+m.slots[cur]=cs3
+}
+m.lock_held=false
+return(false,cs3.ctx_rsp)
+}
+var ns=m.slots[nxt]
+ns.state=TS_RUNNING
+ns.switches=ns.switches.wrap_add(1)
+m.slots[nxt]=ns
+m.cur_slot=nxt
+m.switches=m.switches.wrap_add(1)
+// Restore full 20-QWORD frame + CR3 + MXCSR + TSS.rsp0 + GS fields
+m.cpu.frame=ns.saved
+m.cpu.cr3=ns.cr3
+m.cpu.mxcsr=ns.mxcsr
+m.cpu.tss_rsp0=ns.kstack_top
+m.cpu.gs_kern_rsp=ns.kstack_top.wrap_sub(256)
+m.cpu.gs_cur_pid=ns.pid
+m.cpu.gs_cur_ipc_pa=ns.ipc_pa
+m.lock_held=false
+(true,ns.ctx_rsp)
+}
+
+/// Mirror of `on_lapic_timer_full`: respects `GS_SCHED_LIVE_ACTIVE` and Ring 3 CS guard (`(cs & 3) == 3`).
+pub fn on_timer_irq(mut m:PreemptModel)->Bool{
+if not m.live_active{
+return false
+}
+if(m.cpu.frame.cs&3)!=3{
+return false
+}
+switch_from(mut m,false,TS_RUNNING).0
+}
+
+/// Mirror of `on_pf_full` background-slot fault isolation.
+pub fn on_pf_irq(mut m:PreemptModel)->Bool{
+if not m.live_active{
+return false
+}
+if(m.cpu.frame.cs&3)!=3{
+return false
+}
+if m.cur_slot==0{
+return false
+}
+var cs=m.slots[m.cur_slot]
+cs.faulted=true
+m.slots[m.cur_slot]=cs
+m.faults=m.faults.wrap_add(1)
+switch_from(mut m,true,TS_DYING).0
+}
+
+pub fn check_stack_isolation(m:PreemptModel)->Bool{
+var i=0
+while i<MAX_SLOTS{
+let si=m.slots[i]
+if si.kstack_top!=si.kstack_base.wrap_add(KSTACK_SLOT_BYTES){
+return false
+}
+if si.state!=TS_FREE and si.ctx_rsp!=0{
+if si.ctx_rsp<si.kstack_base or si.ctx_rsp>=si.kstack_top{
+return false
+}
+}
+var j=i+1
+while j<MAX_SLOTS{
+let sj=m.slots[j]
+if not(si.kstack_top<=sj.kstack_base or sj.kstack_top<=si.kstack_base){
+return false
+}
+j+=1
+}
+i+=1
+}
+true
+}
+
+test"GS_SCHED_LIVE_ACTIVE defaults OFF and when ON two tasks progress concurrently"{
+var m=new_model(0x20000000)
+// Default must be OFF
+assert not m.live_active
+assert register_slot(mut m,0,10,0x100000,32,2,0x8000401000,0x80005FF000,0xA,0x300000,TS_RUNNING)
+assert register_slot(mut m,1,11,0x200000,32,2,0x8000402000,0x80005FE000,0xB,0x301000,TS_READY)
+// While OFF, timer IRQs never switch away from slot 0
+var t=0
+while t<10{
+assert not on_timer_irq(mut m)
+assert m.cur_slot==0
+assert m.switches==0
+t+=1
+}
+// Turn ON: both tasks must alternate and make real forward progress
+m.live_active=true
+var steps_a:U64=0
+var steps_b:U64=0
+var order:List[Int]=[]
+var k=0
+while k<12{
+// Current task performs work in its own register state
+m.cpu.frame.rax=m.cpu.frame.rax.wrap_add(1)
+if m.cur_slot==0{
+steps_a+=1
+}else if m.cur_slot==1{
+steps_b+=1
+}
+if on_timer_irq(mut m){
+order.push(m.cur_slot)
+}
+k+=1
+}
+assert steps_a==6
+assert steps_b==6
+assert m.switches==6
+assert order==[1,0,1,0,1,0]
+// Both tasks preserved their own independent RAX progress counters!
+assert m.cpu.frame.rax==6
+assert m.slots[1].saved.rax==6
+// Turning OFF stops switching immediately
+m.live_active=false
+let frozen_slot=m.cur_slot
+let frozen_sw=m.switches
+assert not on_timer_irq(mut m)
+assert not on_timer_irq(mut m)
+assert m.cur_slot==frozen_slot
+assert m.switches==frozen_sw
+}
+
+test"full 15-GPR, iretq frame, CR3, MXCSR, TSS.rsp0, and GS save/restore round-trip"{
+var m=new_model(0x40000000)
+assert register_slot(mut m,0,10,0x111000,32,1,0x8000401000,0x80005F1000,0x100,0x501000,TS_RUNNING)
+assert register_slot(mut m,1,11,0x222000,32,1,0x8000402000,0x80005F2000,0x200,0x502000,TS_READY)
+assert check_stack_isolation(m)
+// Populate all 15 GPRs + RIP/RSP/RFLAGS + MXCSR for Task A
+let frame_a=IrqFrame{
+r15:0xA015,r14:0xA014,r13:0xA013,r12:0xA012,r11:0xA011,r10:0xA010,r9:0xA009,r8:0xA008,
+rbp:0xA007,rdi:0xA006,rsi:0xA005,rdx:0xA004,rcx:0xA003,rbx:0xA002,rax:0xA001,
+rip:0x8000401234,cs:RING3_CS,rflags:0x246,rsp:0x80005F0F80,ss:RING3_SS
+}
+m.cpu.frame=frame_a
+m.cpu.mxcsr=0x1F81
+m.live_active=true
+// Preempt A -> switch to B
+assert on_timer_irq(mut m)
+assert m.cur_slot==1
+assert m.cpu.cr3==0x222000
+assert m.cpu.gs_cur_pid==11
+assert m.cpu.gs_cur_ipc_pa==0x502000
+assert m.cpu.tss_rsp0==0x40000000+2*KSTACK_SLOT_BYTES
+assert m.cpu.gs_kern_rsp==0x40000000+2*KSTACK_SLOT_BYTES-256
+assert m.cpu.frame==build_initial_frame(0x8000402000,0x80005F2000,0x200)
+// Task B mutates EVERY register & MXCSR to completely different values
+let frame_b=IrqFrame{
+r15:0xB015,r14:0xB014,r13:0xB013,r12:0xB012,r11:0xB011,r10:0xB010,r9:0xB009,r8:0xB008,
+rbp:0xB007,rdi:0xB006,rsi:0xB005,rdx:0xB004,rcx:0xB003,rbx:0xB002,rax:0xB001,
+rip:0x8000405678,cs:RING3_CS,rflags:0x293,rsp:0x80005F1E00,ss:RING3_SS
+}
+m.cpu.frame=frame_b
+m.cpu.mxcsr=0x1FA0
+// Preempt B -> switch back to A; verify bit-for-bit restoration of ALL 15 GPRs + iretq + CR3 + MXCSR + TSS/GS
+assert on_timer_irq(mut m)
+assert m.cur_slot==0
+assert m.cpu.frame==frame_a
+assert m.cpu.cr3==0x111000
+assert m.cpu.mxcsr==0x1F81
+assert m.cpu.gs_cur_pid==10
+assert m.cpu.gs_cur_ipc_pa==0x501000
+assert m.cpu.tss_rsp0==0x40000000+KSTACK_SLOT_BYTES
+assert m.cpu.gs_kern_rsp==0x40000000+KSTACK_SLOT_BYTES-256
+// Preempt A -> switch back to B; verify bit-for-bit restoration of B
+assert on_timer_irq(mut m)
+assert m.cur_slot==1
+assert m.cpu.frame==frame_b
+assert m.cpu.cr3==0x222000
+assert m.cpu.mxcsr==0x1FA0
+assert check_stack_isolation(m)
+}
+
+test"interrupt switching: Ring 0 guard, hog preemption, #PF isolation, and pf_drop_errcode"{
+var m=new_model(0x30000000)
+assert register_slot(mut m,0,10,0x100000,32,2,0x8000401000,0x80005F1000,0,0x600000,TS_RUNNING)
+assert register_slot(mut m,1,11,0x200000,32,2,0x8000402000,0x80005F2000,1,0x601000,TS_READY)
+assert register_slot(mut m,2,12,0x300000,32,2,0x8000403000,0x80005F3000,2,0x602000,TS_READY)
+m.live_active=true
+// 1. Ring 0 IRQ must NEVER preempt even if slice_left==1
+m.slots[0].slice_left=1
+m.cpu.frame.cs=RING0_CS
+assert not on_timer_irq(mut m)
+assert m.cur_slot==0
+assert m.switches==0
+// 2. Restore Ring 3 CS -> preempts into slot 1 (spin hog)
+m.cpu.frame.cs=RING3_CS
+m.cpu.frame.rbx=0xCAFE0000
+assert on_timer_irq(mut m)
+assert m.cur_slot==1
+// Spin hog never yields; after 2 ticks it is preempted into slot 2 (crasher)
+assert not on_timer_irq(mut m)
+assert m.cur_slot==1
+assert on_timer_irq(mut m)
+assert m.cur_slot==2
+// 3. Slot 2 faults (#PF): isolated as TS_DYING, faults==1, switches to slot 0 with slot 0's RBX intact!
+m.cpu.frame.rbx=0xDEADDEAD
+assert on_pf_irq(mut m)
+assert m.slots[2].state==TS_DYING
+assert m.slots[2].faulted
+assert m.faults==1
+assert m.cur_slot==0
+assert m.cpu.frame.rbx==0xCAFE0000
+assert not m.lock_held
+// 4. Verify `pf_drop_errcode` drops error code word at index 15 and preserves all 15 GPRs + 5 iretq words
+var raw:List[U64]=[]
+var i=0
+while i<15{
+raw.push((0x100+i).to[U64]())
+i+=1
+}
+raw.push(0xE0000006) // err_code at index 15
+raw.push(0x8000409999) // rip
+raw.push(RING3_CS)
+raw.push(DEFAULT_RFLAGS)
+raw.push(0x80005FF000)
+raw.push(RING3_SS)
+let dropped=model_pf_drop_errcode(0x5000,raw)
+assert dropped.0==0x5008
+assert dropped.1.len()==20
+assert dropped.1[0]==0x100
+assert dropped.1[14]==0x10E
+assert dropped.1[15]==0x8000409999
+assert dropped.1[16]==RING3_CS
+assert dropped.1[19]==RING3_SS
+}
+
+test"scheduler lock contention and race-condition rejection releases cleanly on all paths"{
+var m=new_model(0x50000000)
+assert register_slot(mut m,0,10,0x100000,32,1,0x8000401000,0x80005F1000,0,0x700000,TS_RUNNING)
+assert register_slot(mut m,1,11,0x200000,32,1,0x8000402000,0x80005F2000,1,0x701000,TS_READY)
+m.live_active=true
+m.cpu.frame.r12=0x12345678
+// Simulate concurrent CPU / nested handler holding `hdr_lock`
+m.lock_held=true
+let before_ticks=m.ticks
+let before_sw=m.switches
+let before_cr3=m.cpu.cr3
+let r=switch_from(mut m,true,TS_RUNNING)
+assert not r.0
+assert m.lock_contended==1
+assert m.cur_slot==0
+assert m.ticks==before_ticks
+assert m.switches==before_sw
+assert m.cpu.cr3==before_cr3
+assert m.cpu.frame.r12==0x12345678
+// Release lock: next switch succeeds and leaves lock_held == false
+m.lock_held=false
+let r2=switch_from(mut m,true,TS_RUNNING)
+assert r2.0
+assert not m.lock_held
+assert m.cur_slot==1
+// Invalid cur_slot path also releases lock
+m.cur_slot=99
+let r3=switch_from(mut m,true,TS_RUNNING)
+assert not r3.0
+assert not m.lock_held
+}
+
+prop"seeded preemptive IRQ, lock-race, Ring0-guard, and fault sequences preserve all invariants"(seed_raw:Int){
+var m=new_model(0x60000000)
+assert register_slot(mut m,0,10,0x100000,32,2,0x8000400000,0x80005F0000,0,0x800000,TS_RUNNING)
+assert register_slot(mut m,1,11,0x200000,32,2,0x8000401000,0x80005F1000,1,0x801000,TS_READY)
+assert register_slot(mut m,2,12,0x300000,32,2,0x8000402000,0x80005F2000,2,0x802000,TS_READY)
+assert register_slot(mut m,3,13,0x400000,32,2,0x8000403000,0x80005F3000,3,0x803000,TS_READY)
+// Tag each slot's r15 with its unique identity (0xAA00 + slot) so any cross-task register leak is caught immediately!
+var tag_i=0
+while tag_i<4{
+var sl=m.slots[tag_i]
+sl.saved.r15=(0xAA00+tag_i).to[U64]()
+m.slots[tag_i]=sl
+tag_i+=1
+}
+m.cpu.frame.r15=0xAA00
+var rng:U64=((seed_raw&0x7FFFFFFF).to[U64]()^0x9E3779B97F4A7C15)|1
+var step=0
+while step<40{
+rng=rng.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+let ev=(rng>>32)&7
+if ev==0{
+// Toggle live_active
+m.live_active=not m.live_active
+}else if ev==1{
+// Ring 0 timer IRQ: must never switch
+let prev=m.cur_slot
+let saved_cs=m.cpu.frame.cs
+m.cpu.frame.cs=RING0_CS
+assert not on_timer_irq(mut m)
+assert m.cur_slot==prev
+m.cpu.frame.cs=saved_cs
+}else if ev==2{
+// Contended lock race: must never switch or corrupt state
+let prev=m.cur_slot
+let prev_r15=m.cpu.frame.r15
+m.lock_held=true
+let _=on_timer_irq(mut m)
+assert m.cur_slot==prev
+assert m.cpu.frame.r15==prev_r15
+m.lock_held=false
+}else if ev==3 and m.cur_slot==3 and m.live_active{
+// Fault slot 3 once
+let _=on_pf_irq(mut m)
+}else{
+// Normal Ring 3 work + timer IRQ
+m.cpu.frame.rax=m.cpu.frame.rax.wrap_add(1)
+let prev=m.cur_slot
+let sw=on_timer_irq(mut m)
+if not m.live_active{
+assert not sw
+assert m.cur_slot==prev
+}
+}
+// Invariants after every step:
+assert not m.lock_held
+assert check_stack_isolation(m)
+// Zero cross-task register leakage: current CPU r15 must ALWAYS match current slot's unique tag!
+assert m.cpu.frame.r15==(0xAA00+m.cur_slot).to[U64]()
+// At most one slot in TS_RUNNING, and it equals cur_slot
+var running_cnt=0
+var si=0
+while si<MAX_SLOTS{
+if m.slots[si].state==TS_RUNNING{
+running_cnt+=1
+assert si==m.cur_slot
+}
+si+=1
+}
+assert running_cnt==1
+step+=1
+}
+}

@@ -731,9 +731,33 @@ len
 }
 }
 // ---- Hardware Exception, Tickless LAPIC One-Shot Scheduler & Syscall Handlers ----
-@interrupt(14)
-fn on_pf(f:Ptr[x86.InterruptFrame],code:U64)!ring0!unsafe!noalloc!nopanic{
+/// Shift the 15 saved GPRs at `cur_rsp[0..14]` up by one QWORD to overwrite the pushed
+/// `#PF` error code at `cur_rsp[15]`, returning `cur_rsp + 8` ready for `pf_isr` pop+iretq.
+fn pf_drop_errcode(cur_rsp:U64)->U64!unsafe!noalloc!nopanic{
 unsafe{
+let p:Ptr[U64]=Ptr.from_addr(cur_rsp)
+var i:Int=14
+while i>=0{
+p.offset(i.wrap_add(1)).write_volatile(p.offset(i).read_volatile())
+i=i.wrap_sub(1)
+}
+cur_rsp.wrap_add(8)
+}
+}
+@naked
+fn pf_isr()!ring0!unsafe!noalloc!nopanic{
+unsafe{
+asm("push rax; push rbx; push rcx; push rdx; push rsi; push rdi; push rbp; push r8; push r9; push r10; push r11; push r12; push r13; push r14; push r15")
+asm("mov rdi, rsp; mov rsi, [rsp + 120]; sub rsp, 8")
+asm("call on_pf_full")
+asm("mov rsp, rax")
+asm("pop r15; pop r14; pop r13; pop r12; pop r11; pop r10; pop r9; pop r8; pop rbp; pop rdi; pop rsi; pop rdx; pop rcx; pop rbx; pop rax")
+asm("iretq")
+}
+}
+fn on_pf_full(cur_rsp:U64,code:U64)->U64!ring0!unsafe!noalloc!nopanic{
+unsafe{
+let f:Ptr[x86.InterruptFrame]=Ptr.from_addr(cur_rsp.wrap_add(128))
 let from_ring3=(x86.frame_cs(f)&3)==3
 if not from_ring3{
 report_ring0_fault_nopanic(80,70,x86.frame_rip(f),x86.read_cr2(),code)
@@ -753,8 +777,7 @@ tbl.offset(sched_live.HDR_FAULTS).write_volatile(tbl.offset(sched_live.HDR_FAULT
 release_pid_surfaces(gs,cur_pid,false)
 com1_tag_proc_fault_isolated()
 let tss_pa=gs.offset(GS_TSS_PA).read_volatile()
-sched_live.switch_from_irq(f,tbl_pa,tss_pa,gs.offset(GS_KERN_RSP),gs.offset(GS_CUR_PID),true,sched_live.TS_DYING)
-return
+return sched_live.switch_from(cur_rsp,tbl_pa,tss_pa,gs.offset(GS_KERN_RSP),gs.offset(GS_CUR_PID),gs.offset(GS_CUR_IPC_PA),true,sched_live.TS_DYING)
 }
 }
 if cur_pid==1{
@@ -771,7 +794,7 @@ x86.write_cr3(init_cr3)
 x86.frame_set_rip(f,init_entry)
 let rsp_slot:Ptr[U64]=Ptr.from_addr(f.addr().wrap_add(24))
 rsp_slot.write(init_stack)
-return
+return pf_drop_errcode(cur_rsp)
 }
 if cur_pid>=6{
 let depth=gs.offset(GS_PROC_DEPTH).read_volatile()
@@ -819,14 +842,25 @@ cs_slot.write(0x08)
 rf_slot.write(0x002)
 rsp_slot.write(KSTACK_TOP_VA.wrap_sub(256))
 ss_slot.write(0x10)
-return
+return pf_drop_errcode(cur_rsp)
 }
 }
 qemu_exit(EXIT_FAIL_RING3_UNEXPECTED)
+cur_rsp
 }
 }
-@interrupt(32)
-fn on_lapic_oneshot(f:Ptr[x86.InterruptFrame])!ring0!unsafe!noalloc!nopanic{
+@naked
+fn sched_timer_isr()!ring0!unsafe!noalloc!nopanic{
+unsafe{
+asm("push rax; push rbx; push rcx; push rdx; push rsi; push rdi; push rbp; push r8; push r9; push r10; push r11; push r12; push r13; push r14; push r15")
+asm("mov rdi, rsp")
+asm("call on_lapic_timer_full")
+asm("mov rsp, rax")
+asm("pop r15; pop r14; pop r13; pop r12; pop r11; pop r10; pop r9; pop r8; pop rbp; pop rdi; pop rsi; pop rdx; pop rcx; pop rbx; pop rax")
+asm("iretq")
+}
+}
+fn on_lapic_timer_full(cur_rsp:U64)->U64!ring0!unsafe!noalloc!nopanic{
 unsafe{
 let gs:Ptr[U64]=Ptr.from_addr(x86.rdmsr(0xC0000102))
 let lapic=gs.offset(GS_LAPIC_BASE).read_volatile()
@@ -839,9 +873,13 @@ eoi.write_volatile(0)
 }
 let live=gs.offset(GS_SCHED_LIVE_ACTIVE).read_volatile()
 if live!=0{
+let cs_val=Ptr.from_addr(cur_rsp).offset(16).read_volatile()
+var next_rsp=cur_rsp
+if(cs_val&3)==3{
 let tbl_pa=gs.offset(GS_SCHED_TBL_PA).read_volatile()
 let tss_pa=gs.offset(GS_TSS_PA).read_volatile()
-sched_live.switch_from_irq(f,tbl_pa,tss_pa,gs.offset(GS_KERN_RSP),gs.offset(GS_CUR_PID),false,sched_live.TS_RUNNING)
+next_rsp=sched_live.switch_from(cur_rsp,tbl_pa,tss_pa,gs.offset(GS_KERN_RSP),gs.offset(GS_CUR_PID),gs.offset(GS_CUR_IPC_PA),false,sched_live.TS_RUNNING)
+}
 if is_x2{
 x86.wrmsr(0x832,0x00020)
 x86.wrmsr(0x838,120000)
@@ -851,12 +889,12 @@ let tinit:Ptr[U32]=Ptr.from_addr(lapic.wrap_add(0x380))
 tlvt.write_volatile(0x00020)
 tinit.write_volatile(sched_live.LAPIC_QUANTUM_INIT)
 }
-return
+return next_rsp
 }
 gs.offset(GS_SCHED_IRQS).write_volatile(gs.offset(GS_SCHED_IRQS).read_volatile().wrap_add(1))
 let phase=gs.offset(GS_SCHED_PHASE).read_volatile()
 if phase==0{
-return
+return cur_rsp
 }
 let q_rt=gs.offset(GS_Q_RT).read_volatile()
 let q_int=gs.offset(GS_Q_INT).read_volatile()
@@ -912,6 +950,7 @@ tlvt.write_volatile(0x00020)
 tinit.write_volatile(150000)
 }
 }
+cur_rsp
 }
 }
 @interrupt(6)
@@ -1728,7 +1767,7 @@ return write_len
 }
 gs.offset(GS_SLICE_BITMAP).write_volatile(sl_idx.1)
 let sub_base=slice_base+sl_idx.0.to[U64]()*SLICE_BYTES
-var sub_pm=match buddy.new_buddy(sub_base,SLICE_BYTES.to[Int]()){
+var sub_pm=match buddy.new_buddy(sub_base,9){
 ok(p)=>p
 err(_)=>{
 let nbm=match slice.free_slice_bit(gs.offset(GS_SLICE_BITMAP).read_volatile(),sl_idx.0,slice.MAX_SLICES){ok(v)=>v,err(_)=>gs.offset(GS_SLICE_BITMAP).read_volatile()}
@@ -1775,9 +1814,11 @@ match load_res{
 ok(loaded)=>{
 let fpu_pa=gs.offset(GS_SCHED_FPU_POOL).read_volatile().wrap_add(slot.to[U64]().wrap_mul(512))
 sched_live.init_fxsave_area(fpu_pa)
-let kstack_top=gs.offset(GS_SCHED_KSTACK_POOL).read_volatile().wrap_add(slot.to[U64]().wrap_add(1).wrap_mul(4096))
-let ctx_rsp=sched_live.build_irq_frame(kstack_top,loaded.1,loaded.2)
+let kstack_top=gs.offset(GS_SCHED_KSTACK_POOL).read_volatile().wrap_add(slot.to[U64]().wrap_add(1).wrap_mul(sched_live.KSTACK_SLOT_BYTES))
+let ctx_rsp=sched_live.build_initial_frame(kstack_top,loaded.1,loaded.2,0)
 sched_live.register_slot(tbl_pa,slot,child_pid,loaded.0,prio,sched_live.DEFAULT_SLICE,kstack_top,fpu_pa,ctx_rsp,role,child_ipc_pa,sched_live.TS_READY)
+let stbl:Ptr[U64]=Ptr.from_addr(tbl_pa)
+stbl.offset(sched_live.slot_off(slot).wrap_add(sched_live.SC_SLICE_IDX)).write_volatile(sl_idx.0.to[U64]())
 h.offset(1).write_volatile(slot.to[U64]())
 }
 err(_)=>{
@@ -1803,6 +1844,12 @@ return write_len
 if op==35{
 let tbl_pa=gs.offset(GS_SCHED_TBL_PA).read_volatile()
 gs.offset(GS_SCHED_LIVE_ACTIVE).write_volatile(0)
+let tss_pa=gs.offset(GS_TSS_PA).read_volatile()
+if tss_pa!=0{
+let rsp0_p:Ptr[U64]=Ptr.from_addr(tss_pa.wrap_add(4))
+rsp0_p.write_volatile(KSTACK_TOP_VA)
+}
+gs.offset(GS_KERN_RSP).write_volatile(KSTACK_TOP_VA.wrap_sub(256))
 if tbl_pa!=0{
 let tbl:Ptr[U64]=Ptr.from_addr(tbl_pa)
 var s=1
@@ -1812,10 +1859,20 @@ let st=tbl.offset(off.wrap_add(sched_live.SC_STATE)).read_volatile()
 if st!=sched_live.TS_FREE{
 let spid=tbl.offset(off.wrap_add(sched_live.SC_PID)).read_volatile()
 release_pid_surfaces(gs,spid,false)
+cspace_clear_pid(gs,spid)
+let sidx=tbl.offset(off.wrap_add(sched_live.SC_SLICE_IDX)).read_volatile()
+if sidx!=sched_live.SLICE_IDX_NONE{
+let nbm=match slice.free_slice_bit(gs.offset(GS_SLICE_BITMAP).read_volatile(),sidx.to[Int](),slice.MAX_SLICES){ok(v)=>v,err(_)=>gs.offset(GS_SLICE_BITMAP).read_volatile()}
+gs.offset(GS_SLICE_BITMAP).write_volatile(nbm)
+tbl.offset(off.wrap_add(sched_live.SC_SLICE_IDX)).write_volatile(sched_live.SLICE_IDX_NONE)
+}
 tbl.offset(off.wrap_add(sched_live.SC_STATE)).write_volatile(sched_live.TS_FREE)
 }
 s=s.wrap_add(1)
 }
+tbl.offset(sched_live.slot_off(0).wrap_add(sched_live.SC_STATE)).write_volatile(sched_live.TS_FREE)
+tbl.offset(sched_live.HDR_CUR_SLOT).write_volatile(0)
+tbl.offset(sched_live.HDR_LOCK).write_volatile(0)
 }
 h.offset(1).write_volatile(0)
 return write_len
@@ -1824,14 +1881,23 @@ if op==36{
 let tbl_pa=gs.offset(GS_SCHED_TBL_PA).read_volatile()
 let fpu0=gs.offset(GS_SCHED_FPU_POOL).read_volatile()
 sched_live.init_fxsave_area(fpu0)
-let ks0=gs.offset(GS_SCHED_KSTACK_POOL).read_volatile().wrap_add(4096)
+let ks0=gs.offset(GS_SCHED_KSTACK_POOL).read_volatile().wrap_add(sched_live.KSTACK_SLOT_BYTES)
 sched_live.register_slot(tbl_pa,0,cur_pid,cur_cr3,32,sched_live.DEFAULT_SLICE,ks0,fpu0,0,sched_live.ROLE_SERVER,ipc_pa,sched_live.TS_RUNNING)
+let tbl0:Ptr[U64]=Ptr.from_addr(tbl_pa)
+tbl0.offset(sched_live.HDR_CUR_SLOT).write_volatile(0)
+tbl0.offset(sched_live.HDR_LOCK).write_volatile(0)
+let tss_pa=gs.offset(GS_TSS_PA).read_volatile()
+if tss_pa!=0{
+let rsp0_p:Ptr[U64]=Ptr.from_addr(tss_pa.wrap_add(4))
+rsp0_p.write_volatile(ks0)
+}
+gs.offset(GS_KERN_RSP).write_volatile(ks0.wrap_sub(256))
 gs.offset(GS_SCHED_LIVE_ACTIVE).write_volatile(1)
 let lapic=gs.offset(GS_LAPIC_BASE).read_volatile()
 let is_x2=gs.offset(GS_X2APIC).read_volatile()!=0
 if is_x2{
 x86.wrmsr(0x832,0x00020)
-x86.wrmsr(0x838,sched_live.LAPIC_QUANTUM_INIT.to[U64]())
+x86.wrmsr(0x838,120000)
 }else{
 let tlvt:Ptr[U32]=Ptr.from_addr(lapic.wrap_add(0x320))
 let tinit:Ptr[U32]=Ptr.from_addr(lapic.wrap_add(0x380))
@@ -2835,8 +2901,8 @@ let early_idt=x86.Idt.new()
 early_idt.set(6,x86.handler_addr(on_ud),0x08,0,x86.GATE_INTERRUPT,0)
 early_idt.set(8,x86.handler_addr(on_df),0x08,0,x86.GATE_INTERRUPT,0)
 early_idt.set(13,x86.handler_addr(on_gp),0x08,0,x86.GATE_INTERRUPT,0)
-early_idt.set(14,x86.handler_addr(on_pf),0x08,0,x86.GATE_INTERRUPT,0)
-early_idt.set(32,x86.handler_addr(on_lapic_oneshot),0x08,0,x86.GATE_INTERRUPT,0)
+early_idt.set(14,x86.fn_addr(pf_isr),0x08,0,x86.GATE_INTERRUPT,0)
+early_idt.set(32,x86.fn_addr(sched_timer_isr),0x08,0,x86.GATE_INTERRUPT,0)
 early_idt.load()
 fb_console.fb_set_stage(fb_state,2,"STAGE 02/10 PCI_ENUM")
 // R35-a3 + P3/P8: Generic PCI enumeration mirrored to COM1 and FB + Intel RST/VMD storage hint
@@ -3044,7 +3110,7 @@ let sched_tbl_pa=buddy.alloc(mut pm,0).unwrap()
 sched_live.init_table(sched_tbl_pa)
 let sched_fpu_pool=buddy.alloc(mut pm,0).unwrap()
 zero_page(sched_fpu_pool)
-let sched_kstack_pool=buddy.alloc(mut pm,3).unwrap()
+let sched_kstack_pool=buddy.alloc(mut pm,5).unwrap()
 gs_block.offset(GS_SCHED_TBL_PA).write(sched_tbl_pa)
 gs_block.offset(GS_SCHED_LIVE_ACTIVE).write(0)
 gs_block.offset(GS_TSS_PA).write(tss_addr)
@@ -3213,8 +3279,8 @@ let idt=x86.Idt.new()
 idt.set(6,x86.handler_addr(on_ud),0x08,0,x86.GATE_INTERRUPT,0)
 idt.set(8,x86.handler_addr(on_df),0x08,1,x86.GATE_INTERRUPT,0)
 idt.set(13,x86.handler_addr(on_gp),0x08,0,x86.GATE_INTERRUPT,0)
-idt.set(14,x86.handler_addr(on_pf),0x08,0,x86.GATE_INTERRUPT,0)
-idt.set(32,x86.handler_addr(on_lapic_oneshot),0x08,0,x86.GATE_INTERRUPT,0)
+idt.set(14,x86.fn_addr(pf_isr),0x08,0,x86.GATE_INTERRUPT,0)
+idt.set(32,x86.fn_addr(sched_timer_isr),0x08,0,x86.GATE_INTERRUPT,0)
 idt.load()
 // Enable CR4.SMEP (bit 20) and CR4.SMAP (bit 21) when advertised by CPUID leaf 7
 let cp7=x86.cpuid(7,0)

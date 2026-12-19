@@ -22,6 +22,8 @@ pub const HDR_TICKS:Int=3
 pub const HDR_SWITCHES:Int=4
 pub const HDR_FAULTS:Int=5
 pub const HDR_QUANTUM_TICKS:Int=6
+pub const HDR_LOCK:Int=7
+pub const HDR_LOCK_CONTENDED:Int=8
 pub const SLOTS_BASE:Int=16
 
 // Per-slot word offsets
@@ -42,6 +44,10 @@ pub const SC_ROLE:Int=13
 pub const SC_EXIT_CODE:Int=14
 pub const SC_FAULTED:Int=15
 pub const SC_IPC_PA:Int=16
+pub const SC_SLICE_IDX:Int=17
+
+pub const KSTACK_SLOT_BYTES:U64=16384
+pub const SLICE_IDX_NONE:U64=0xFFFFFFFFFFFFFFFF
 
 pub const ROLE_SERVER:U64=0
 pub const ROLE_RED:U64=1
@@ -242,6 +248,7 @@ tbl.offset(off.wrap_add(SC_ROLE)).write_volatile(role)
 tbl.offset(off.wrap_add(SC_EXIT_CODE)).write_volatile(0)
 tbl.offset(off.wrap_add(SC_FAULTED)).write_volatile(0)
 tbl.offset(off.wrap_add(SC_IPC_PA)).write_volatile(ipc_pa)
+tbl.offset(off.wrap_add(SC_SLICE_IDX)).write_volatile(SLICE_IDX_NONE)
 }
 }
 
@@ -354,18 +361,26 @@ save_base
 }
 }
 
-/// Core preemptive switch routine called from timer IRQ, yield, sleep, exit, or fault isolation.
-/// Returns the `ctx_rsp` of the chosen next task (same `cur_rsp` if no switch occurred).
-pub fn switch_from(cur_rsp:U64,tbl_pa:U64,tss_pa:U64,gs_kern_rsp:Ptr[U64],gs_cur_pid:Ptr[U64],force_switch:Bool,new_cur_state:U64)->U64!ring0!unsafe!noalloc!nopanic{
+/// Core preemptive switch routine called from `@naked` timer IRQ (`sched_timer_isr`) or `#PF` (`pf_isr`).
+/// Expects `cur_rsp` to point to a full 20-QWORD `[r15..rax, rip, cs, rflags, rsp, ss]` frame.
+/// Protected by non-reentrant atomic `HDR_LOCK` (`x86.cas`).
+/// Returns the `ctx_rsp` of the chosen next task (same `cur_rsp` if no switch occurred or lock contended).
+pub fn switch_from(cur_rsp:U64,tbl_pa:U64,tss_pa:U64,gs_kern_rsp:Ptr[U64],gs_cur_pid:Ptr[U64],gs_cur_ipc:Ptr[U64],force_switch:Bool,new_cur_state:U64)->U64!ring0!unsafe!noalloc!nopanic{
 if tbl_pa==0{
 return cur_rsp
 }
 unsafe{
 let tbl:Ptr[U64]=Ptr.from_addr(tbl_pa)
+if not x86.cas(tbl.offset(HDR_LOCK),0,1){
+tbl.offset(HDR_LOCK_CONTENDED).write_volatile(tbl.offset(HDR_LOCK_CONTENDED).read_volatile().wrap_add(1))
+return cur_rsp
+}
 let ticks=tbl.offset(HDR_TICKS).read_volatile().wrap_add(1)
 tbl.offset(HDR_TICKS).write_volatile(ticks)
-let cur:Int=if tbl.offset(HDR_CUR_SLOT).read_volatile()==0{0}else if tbl.offset(HDR_CUR_SLOT).read_volatile()==1{1}else if tbl.offset(HDR_CUR_SLOT).read_volatile()==2{2}else if tbl.offset(HDR_CUR_SLOT).read_volatile()==3{3}else if tbl.offset(HDR_CUR_SLOT).read_volatile()==4{4}else if tbl.offset(HDR_CUR_SLOT).read_volatile()==5{5}else if tbl.offset(HDR_CUR_SLOT).read_volatile()==6{6}else if tbl.offset(HDR_CUR_SLOT).read_volatile()==7{7}else{-1}
+let cur_u=tbl.offset(HDR_CUR_SLOT).read_volatile()
+let cur:Int=if cur_u==0{0}else if cur_u==1{1}else if cur_u==2{2}else if cur_u==3{3}else if cur_u==4{4}else if cur_u==5{5}else if cur_u==6{6}else if cur_u==7{7}else{-1}
 if cur<0 or cur>=MAX_SLOTS{
+tbl.offset(HDR_LOCK).write_volatile(0)
 return cur_rsp
 }
 let coff=slot_off(cur)
@@ -387,6 +402,7 @@ tbl.offset(coff.wrap_add(SC_SLICE_LEFT)).write_volatile(left.wrap_sub(1))
 }
 }
 if not need_switch{
+tbl.offset(HDR_LOCK).write_volatile(0)
 return cur_rsp
 }
 if new_cur_state==TS_RUNNING and tbl.offset(coff.wrap_add(SC_STATE)).read_volatile()==TS_RUNNING{
@@ -402,6 +418,7 @@ if nxt<0 or nxt==cur{
 if tbl.offset(coff.wrap_add(SC_STATE)).read_volatile()==TS_READY{
 tbl.offset(coff.wrap_add(SC_STATE)).write_volatile(TS_RUNNING)
 }
+tbl.offset(HDR_LOCK).write_volatile(0)
 return cur_rsp
 }
 let noff=slot_off(nxt)
@@ -428,7 +445,10 @@ rsp0_p.write_volatile(nks)
 gs_kern_rsp.write_volatile(nks.wrap_sub(256))
 }
 gs_cur_pid.write_volatile(tbl.offset(noff.wrap_add(SC_PID)).read_volatile())
-tbl.offset(noff.wrap_add(SC_CTX_RSP)).read_volatile()
+gs_cur_ipc.write_volatile(tbl.offset(noff.wrap_add(SC_IPC_PA)).read_volatile())
+let next_rsp=tbl.offset(noff.wrap_add(SC_CTX_RSP)).read_volatile()
+tbl.offset(HDR_LOCK).write_volatile(0)
+next_rsp
 }
 }
 
