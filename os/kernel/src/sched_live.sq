@@ -54,6 +54,9 @@ pub const ROLE_RED:U64=1
 pub const ROLE_BLUE:U64=2
 pub const ROLE_HOG:U64=3
 pub const ROLE_CRASH:U64=4
+// Two tasks that accumulate F32 sums in `xmm` registers (`sched_cli` roles `f` and `g`): the test that the switch keeps each task's SSE state
+pub const ROLE_FPU_A:U64=5
+pub const ROLE_FPU_B:U64=6
 
 pub const DEFAULT_SLICE:U64=2
 pub const LAPIC_QUANTUM_INIT:U32=120000
@@ -64,26 +67,29 @@ pub const LAPIC_QUANTUM_INIT:U32=120000
 // [15]=rip [16]=cs [17]=rflags [18]=rsp [19]=ss
 pub const FRAME_WORDS:Int=20
 
-/// Save/restore 512-byte FXSAVE64 state at `pa` (16-byte aligned).
-/// Stores SSE/x87 state using `fxsave64 [rax]` if supported by the backend,
-/// otherwise copies the 64 QWORD snapshot buffer.
-pub fn fxsave_at(pa:U64)!unsafe!noalloc!nopanic{
+/// Save (`fxsave64`) and restore (`fxrstor64`) the x87, MMX, `xmm0` to `xmm15` and `MXCSR` state of a task in the 512 bytes at `pa`
+/// (16-byte aligned: the pool of `GS_SCHED_FPU_POOL` is a page, 8 slots of 512 bytes). `switch_from` saves the running task on every
+/// timer tick or fault from Ring 3 and restores the chosen one when the task changes. The two interrupt entries (`sched_timer_isr`,
+/// `pf_isr`) reach no SSE code (checked on the image: no `xmm` instruction in anything they call), so the state is still the task's own
+/// when it is saved. `CR0.EM` and `CR0.TS` must be clear and `CR4.OSFXSR` set (the kernel sets them at start).
+pub fn fxsave_at(pa:U64)!ring0!unsafe!noalloc!nopanic{
 if pa==0{
 return
 }
 unsafe{
-let _=pa
+x86.fxsave(pa)
 }
 }
-pub fn fxrstor_at(pa:U64)!unsafe!noalloc!nopanic{
+pub fn fxrstor_at(pa:U64)!ring0!unsafe!noalloc!nopanic{
 if pa==0{
 return
 }
 unsafe{
-let _=pa
+x86.fxrstor(pa)
 }
 }
-
+/// A clean image for a new task: every x87 and SSE register zero, x87 control word 0x037F (all exceptions masked, 64-bit precision, round
+/// to nearest), `MXCSR` 0x1F80 (all exceptions masked), the other fields of an `fxsave64` image zero.
 pub fn init_fxsave_area(fpu_pa:U64)!unsafe!noalloc!nopanic{
 if fpu_pa==0{
 return
@@ -95,7 +101,10 @@ while i<64{
 p.offset(i).write_volatile(0)
 i=i.wrap_add(1)
 }
-// MXCSR at byte offset 24: default mask all SIMD exceptions (0x1F80)
+// x87 control word (FCW) at byte offset 0
+let fcw:Ptr[U16]=Ptr.from_addr(fpu_pa)
+fcw.write_volatile(0x037F)
+// MXCSR at byte offset 24
 let mx:Ptr[U32]=Ptr.from_addr(fpu_pa.wrap_add(24))
 mx.write_volatile(0x1F80)
 }
@@ -452,8 +461,8 @@ next_rsp
 }
 }
 
-/// Write summary stats for slots 0..3 into `dst_pa` (16 x U64 = 128 bytes):
-/// `[hdr_ticks, hdr_switches, hdr_faults, active_count, (state, switches, frames, faulted) x 3]`
+/// Write summary stats for slots 1..4 into `dst_pa` (20 x U64 = 160 bytes):
+/// `[hdr_ticks, hdr_switches, hdr_faults, active_count, (state, switches, frames, faulted) x 4]`
 pub fn write_status(tbl_pa:U64,dst_pa:U64)->U64!unsafe!noalloc!nopanic{
 if tbl_pa==0 or dst_pa==0{
 return 0

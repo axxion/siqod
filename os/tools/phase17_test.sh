@@ -8,8 +8,9 @@
 #   1. SCHED_CONCURRENT_FRAMES_OK
 #   2. SCHED_PREEMPT_HOG_OK
 #   3. SCHED_FAULT_SURVIVE_OK
-#   4. SCHED_DEMO_DONE
-#   5. PHASE6_BOOT1_PASS
+#   4. SCHED_FPU_ISOLATION_OK (two tasks accumulating F32 sums in `xmm` registers keep their own state: FXSAVE/FXRSTOR per task)
+#   5. SCHED_DEMO_DONE
+#   6. PHASE6_BOOT1_PASS (and no XMM_CORRUPT line from a task)
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -200,6 +201,11 @@ echo "[3/3] Verifying serial markers (concurrent frames, hog preemption, fault s
 check_line "$LOG" "SCHED_CONCURRENT_FRAMES_OK" 21
 check_line "$LOG" "SCHED_PREEMPT_HOG_OK" 22
 check_line "$LOG" "SCHED_FAULT_SURVIVE_OK" 23
+check_line "$LOG" "SCHED_FPU_ISOLATION_OK" 26
+if grep -Fq "XMM_CORRUPT" "$LOG"; then
+  echo "FAIL (exit 27): a task saw its xmm state changed by another task" >&2
+  exit 27
+fi
 check_line "$LOG" "SCHED_DEMO_DONE" 24
 check_line "$LOG" "PHASE6_BOOT1_PASS" 25
 
