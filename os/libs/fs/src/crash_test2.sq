@@ -598,6 +598,123 @@ i+=1
 }
 true
 }
+/// A device whose reads of the listed blocks fail with `io:` (a sector the media cannot give back); everything else is the
+/// simulated device.
+struct BadReadDev{
+inner:sim_dev.SimBlockDevice
+bad:List[Int]
+}
+impl block_dev.BlockDevice for BadReadDev{
+fn block_count(self)->Int{
+self.inner.block_count()
+}
+fn read_block(self,idx:Int)->Res[Bytes,Str]{
+if self.bad.contains(idx){
+return err("io: injected read error at {idx}")
+}
+self.inner.read_block(idx)
+}
+fn write_block(mut self,idx:Int,data:Bytes)->Res[(),Str]{
+self.inner.write_block(idx,data)
+}
+fn sync(mut self)->Res[(),Str]{
+self.inner.sync()
+}
+}
+fn zero_blk()->Bytes{
+var b=bytebuf.new()
+var i=0
+while i<block_dev.BLOCK_SIZE{
+b.push(0)
+i+=1
+}
+b.finish()
+}
+/// The ring and the recorded size of the header copies an image shows (any of the four places, any ring size), if there is one.
+fn fence_geo(image:List[Bytes])->Opt[(Int,Int)]{
+let nb=image.len()
+for n in[16,8,4,32,64]{
+var c=0
+while c<4{
+let lba=cas_fs.v2_label_start(n,nb,c)
+if nb>=cas_fs.v2_min_blocks(n)and lba>=0 and lba<nb and cas_fs.v2_hdr_ok(image[lba])and image[lba].u32_le(24).unwrap()==n{
+return some((n,nb))
+}
+c+=1
+}
+}
+none
+}
+/// T9-01: from the commit point on the v1 driver refuses the image whatever happens to the copies of the header: every single
+/// copy and every pair zeroed, or unreadable, and a v2 mount that works never meets a v1 mount that works. Before the commit point
+/// (`was_v1`) a zeroed copy changes nothing for v1 (the header copies are inert until the first uberblock).
+fn fence_probe(image:List[Bytes],was_v1:Bool)->Res[(),Str]{
+let geo=fence_geo(image)
+if geo.is_none(){
+return ok(())
+}
+let ring=geo.unwrap().0
+let nb=geo.unwrap().1
+var mask=1
+while mask<16{
+if mask==1 or mask==2 or mask==4 or mask==8 or mask==3 or mask==5 or mask==6 or mask==9 or mask==10 or mask==12 or mask==15{
+var z=image
+var bad:List[Int]=[]
+var c=0
+while c<4{
+if(mask&(1<<c))!=0{
+let lba=cas_fs.v2_label_start(ring,nb,c)
+if mask!=15{
+z[lba]=zero_blk()
+}
+bad.push(lba)
+}
+c+=1
+}
+if mask!=15{
+let v2ok=cas_fs2.mount(sim_dev.restart(z)).is_ok()
+let v1ok=cas_fs.mount(sim_dev.restart(z)).is_ok()
+if v2ok and v1ok{
+return err("T9 FENCE BYPASS: both drivers mount the image with the header copies {bad} zeroed")
+}
+if was_v1 and not v1ok{
+return err("a zeroed header copy {bad} of a v1 image before the commit point makes the v1 mount fail")
+}
+}
+let rd=BadReadDev{inner:sim_dev.restart(image),bad:bad}
+if cas_fs2.mount(rd).is_ok()and cas_fs.mount(rd).is_ok(){
+return err("T9 FENCE BYPASS: both drivers mount the image with the header copies {bad} unreadable")
+}
+}
+mask+=1
+}
+ok(())
+}
+/// T9-01 over every cut of one upgrade: record `upgrade` of `upgrade_image(seed)` and probe the media image of every snapshot
+/// (and the final one); the count of images that were past the commit point and of those before it.
+pub fn fence_run(seed:Int)->Res[(Int,Int),Str]{
+let base=upgrade_image(seed)
+var dev=sim_dev.sim_from_image(base.0,sim_dev.cfg_ideal(seed))
+dev.record=true
+let _=cas_fs2.upgrade(mut dev)?
+var past=0
+var before=0
+var imgs:List[List[Bytes]]=[]
+for s in dev.snaps{
+imgs.push(s.durable)
+}
+imgs.push(dev.durable)
+for img in imgs{
+let v1=cas_fs.mount(sim_dev.restart(img)).is_ok()
+if cas_fs2.mount(sim_dev.restart(img)).is_ok(){
+past+=1
+}else if v1{
+before+=1
+}
+fence_probe(img,v1)?
+}
+ok((past,before))
+}
 /// A power cut anywhere in `upgrade` leaves a v1 or a v2 image with exactly the files of the v1 image; a mount of it works,
 /// and `upgrade` again finishes the job.
 fn check_up_image(image:List[Bytes],want:List[crash_test.MFile],knob:Int)->Res[Str,Str]{
@@ -915,6 +1032,16 @@ assert e.contains("neither the acknowledged state")
 assert run_seed(18,TIER2,cas_fs2.MUT_NONE,4,2).is_ok()
 }
 @sim(once)
+test"crash2: T9-01 the v1 fence holds at every cut of an upgrade when any copy of the header (or any pair) is zeroed or unreadable"{
+var past=0
+var before=0
+for seed in[1,2]{
+let r=fence_run(seed).unwrap()
+past+=r.0
+before+=r.1
+}
+assert past>0 and before>0
+}
 test"crash2: the ring costs and gives (measured, tier 2, 256 blocks): a fall back of more than one generation never happened, 4 slots held it, 16 is the default"{
 for n in[4,16]{
 let st=ring_stats(n,256,1,30)

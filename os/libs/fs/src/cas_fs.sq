@@ -293,67 +293,269 @@ ok(fs)
 }
 pub fn mount_k[D:block_dev.BlockDevice](dev:D,knob:Int)->Res[CasFs,Str]{
 let fs=mount_v1(dev,knob)?
-if v2_committed(dev){
+let st=v2_state(dev)
+if st==1{
 return err("compat: this device holds a committed cas_fs v2 store (an upgrade past its commit point); this driver reads v1 only")
+}
+if st==2{
+return err("io: a read failed and the device shows traces of a cas_fs v2 store; whether an upgrade passed its commit point cannot be told, so this driver does not mount it")
 }
 ok(fs)
 }
-fn hdr_block_ok(b:Bytes)->Bool{
-b.len()==block_dev.BLOCK_SIZE and slice_bytes(b,0,8)=="SQCAS2HD".to_bytes()and hash.sha256_bytes(slice_bytes(b,0,480))==slice_bytes(b,480,32)
-}
-/// True when the device carries a `cas_fs2` store with a verified uberblock: the header block at L0 and a copy of it at L2 (the
-/// place its recorded size gives; the bytes of a file cannot be at both ends), and one uberblock sector of the ring that holds its
-/// SHA-256, its own LBA and the uuid of the header. From the first such sector on the v2 store is THE commit of an `upgrade`
-/// (`cas_fs2`): a v1 mount, and so a v1 write the v2 store would lose, is refused, at every cut of the upgrade. Layouts are
-/// those of `cas_fs2` (which uses this module, so they are repeated here). A read that fails counts as "not seen".
-fn v2_committed[D:block_dev.BlockDevice](dev:D)->Bool{
-let nb=dev.block_count()
-if nb<3{
-return false
-}
-let h0=match dev.read_block(2){
-ok(x)=>x
-err(_)=>return false
-}
-if not hdr_block_ok(h0){
-return false
-}
-let nblocks=h0.i64_le(16).unwrap()
-let ring=h0.u32_le(24).unwrap()
-if not(ring==4 or ring==8 or ring==16 or ring==32 or ring==64){
-return false
-}
+/// ---- what "this image is a `cas_fs2` store" means: ONE definition, used by this driver (to refuse) and by `cas_fs2` (to mount) ----
+pub const V2_LEGACY_BLOCKS:Int=2
+pub const V2_HDR_MAGIC:Str="SQCAS2HD"
+pub const V2_UB_MAGIC:Str="SQUBERB2"
+/// The geometry of the four label copies of a v2 store (a pure function of the ring size and the recorded block count).
+pub fn v2_label_start(ring:Int,nblocks:Int,c:Int)->Int{
 let ls=1+ring
-if nblocks<6+4*ls+16 or nblocks>nb{
+if c==0{
+return V2_LEGACY_BLOCKS
+}
+if c==1{
+return V2_LEGACY_BLOCKS+ls
+}
+if c==2{
+return nblocks-2*ls
+}
+nblocks-ls
+}
+pub fn v2_ring_ok(n:Int)->Bool{
+n==4 or n==8 or n==16 or n==32 or n==64
+}
+pub fn v2_min_blocks(ring:Int)->Int{
+V2_LEGACY_BLOCKS+4*(1+ring)+16
+}
+/// A header block: the magic and the SHA-256 over its first 480 bytes.
+pub fn v2_hdr_ok(b:Bytes)->Bool{
+b.len()==block_dev.BLOCK_SIZE and b.slice(0,8)==V2_HDR_MAGIC.to_bytes()and hash.sha256_bytes(b.slice(0,480))==b.slice(480,512)
+}
+pub fn v2_has_hdr_magic(b:Bytes)->Bool{
+b.len()==block_dev.BLOCK_SIZE and b.slice(0,8)==V2_HDR_MAGIC.to_bytes()
+}
+pub fn v2_has_ub_magic(b:Bytes)->Bool{
+b.len()==block_dev.BLOCK_SIZE and b.slice(0,8)==V2_UB_MAGIC.to_bytes()
+}
+/// An uberblock sector read from `lba`: the magic, the SHA-256 over the sector, its own LBA and a generation in 1..MAX (the
+/// uuid is the caller's business: any such sector is v2 evidence).
+pub fn v2_uber_ok(b:Bytes,lba:Int)->Bool{
+if not v2_has_ub_magic(b){
 return false
 }
-let h2=match dev.read_block(nblocks-2*ls){
-ok(x)=>x
-err(_)=>return false
+let gen=b.i64_le(16).unwrap()
+b.i64_le(112).unwrap()==lba and gen>=1 and gen<MAX_SAFE_GENERATION and hash.sha256_bytes(b.slice(0,480))==b.slice(480,512)
 }
-if h2!=h0{
-return false
-}
-let uuid=slice_bytes(h0,64,16)
-var c=0
-while c<4{
-let start=if c==0{2}else if c==1{2+ls}else if c==2{nblocks-2*ls}else{nblocks-ls}
-var s=0
-while s<ring{
-let lba=start+1+s
-match dev.read_block(lba){
+/// True when the first blocks of the device show a v2 store: the signpost in block 0, or an uberblock sector in the slots of L0.
+/// Only then is the whole device searched for a header copy (see `v2_find_header`): a blank disk or a v1 image costs a few reads.
+pub fn v2_evidence[D:block_dev.BlockDevice](dev:D)->Bool{
+match dev.read_block(0){
 ok(b)=>{
-if b.len()==block_dev.BLOCK_SIZE and slice_bytes(b,0,8)=="SQUBERB2".to_bytes()and b.i64_le(112).unwrap()==lba and b.i64_le(16).unwrap()>=1 and slice_bytes(b,48,16)==uuid and hash.sha256_bytes(slice_bytes(b,0,480))==slice_bytes(b,480,32){
+if b.len()>=8 and b.slice(0,8)==SIGNPOST_V2.to_bytes(){
 return true
 }
 }
 err(_)=>{}
 }
-s+=1
+var i=V2_LEGACY_BLOCKS+1
+while i<V2_LEGACY_BLOCKS+1+64 and i<dev.block_count(){
+match dev.read_block(i){
+ok(b)=>{
+if v2_has_ub_magic(b){
+return true
+}
+}
+err(_)=>{}
+}
+i+=1
+}
+false
+}
+/// The raw block of the first valid header copy of a device, and whether a read failed on the way (`(none, true)` is "unknown",
+/// not "no v2 store"). L0 first. If it is bad the ring size and the formatted size are not known, and the other copies are
+/// looked for in turn: L1 (its place does not depend on the size of the device), L2 and L3 at the size the device has now, and,
+/// for a device that grew since the format and shows a v2 store (`v2_evidence`), the whole device from its end (a block that is
+/// a valid header AND lies where that header says a label is). A read error of another kind than `io:` ends the search.
+pub fn v2_find_header[D:block_dev.BlockDevice](dev:D)->Res[(Opt[Bytes],Bool),Str]{
+var io_seen=false
+var found:Opt[Bytes]=none
+match dev.read_block(V2_LEGACY_BLOCKS){
+ok(blk)=>{
+if v2_hdr_ok(blk){
+found=some(blk)
+}
+}
+err(e)=>{
+if block_dev.err_kind(e)!=block_dev.K_IO{
+return err(e)
+}
+io_seen=true
+}
+}
+let nbc=dev.block_count()
+if found.is_none(){
+var phase=0
+while phase<2 and found.is_none(){
+for n in[16,8,4,32,64]{
+var c=1
+while c<4 and found.is_none(){
+let take=if phase==0{c==1}else{c>1}
+let lba=v2_label_start(n,nbc,c)
+if take and nbc>=v2_min_blocks(n)and lba>=0 and lba<nbc{
+match dev.read_block(lba){
+ok(blk)=>{
+if v2_hdr_ok(blk)and blk.u32_le(24).unwrap()==n{
+found=some(blk)
+}
+}
+err(e)=>{
+if block_dev.err_kind(e)!=block_dev.K_IO{
+return err(e)
+}
+io_seen=true
+}
+}
 }
 c+=1
 }
-false
+}
+phase+=1
+}
+}
+if found.is_none() and v2_evidence(dev){
+var p=nbc-1
+while p>=0 and found.is_none(){
+match dev.read_block(p){
+ok(blk)=>{
+if v2_hdr_ok(blk){
+let ring=blk.u32_le(24).unwrap()
+let nb=blk.i64_le(16).unwrap()
+if v2_ring_ok(ring)and nb>=v2_min_blocks(ring)and(p==v2_label_start(ring,nb,1)or p==v2_label_start(ring,nb,2)or p==v2_label_start(ring,nb,3)){
+found=some(blk)
+}
+}
+}
+err(e)=>{
+if block_dev.err_kind(e)!=block_dev.K_IO{
+return err(e)
+}
+io_seen=true
+}
+}
+p-=1
+}
+}
+ok((found,io_seen))
+}
+/// Look at `n` blocks from `from` for uberblock sectors of the store `uuid`: bit 0 a valid one, bit 2 a block that could not be read.
+fn v2_scan_slots[D:block_dev.BlockDevice](dev:D,from:Int,n:Int,uuid:Bytes)->Int{
+if from<0 or n<=0 or from+n>dev.block_count(){
+return 0
+}
+var r=0
+var i=0
+match dev.read_blocks(from,n){
+ok(raw)=>{
+while i<n{
+let b=raw.slice(i*block_dev.BLOCK_SIZE,(i+1)*block_dev.BLOCK_SIZE)
+if v2_uber_ok(b,from+i)and b.slice(48,64)==uuid{
+r=r|1
+}
+i+=1
+}
+}
+err(_)=>{
+while i<n{
+match dev.read_block(from+i){
+ok(b)=>{
+if v2_uber_ok(b,from+i)and b.slice(48,64)==uuid{
+r=r|1
+}
+}
+err(_)=>{
+r=r|4
+}
+}
+i+=1
+}
+}
+}
+r
+}
+/// 0: no v2 commit on the device, 1: a v2 store is committed, 2: unknown (a read failed and it could be). The store is "there"
+/// when two copies of one header agree at the places that header gives for its four labels (a file of a v1 store can put one
+/// header-looking block into the first label, not two at both ends of the device; losing any one copy, or any two, of the
+/// four never turns a store into no store), and a copy that cannot be read counts as possibly agreeing. It is COMMITTED from
+/// its FIRST valid uberblock sector of that header's uuid on, in any slot of any of the four labels (the commit point of
+/// `cas_fs2.upgrade`); the header copies alone are inert (an upgrade writes them before its commit point). Unreadable header
+/// copies or slots never count as "no v2": with a store there they are `2`.
+pub fn v2_state[D:block_dev.BlockDevice](dev:D)->Int{
+let nb=dev.block_count()
+if nb<3{
+return 0
+}
+var hb:Bytes=Bytes.of([])
+match v2_find_header(dev){
+ok(r)=>{
+match r.0{
+some(x)=>{
+hb=x
+}
+none=>{
+return 0
+}
+}
+}
+err(_)=>{
+return 2
+}
+}
+let ring=hb.u32_le(24).unwrap()
+let rec=hb.i64_le(16).unwrap()
+if not v2_ring_ok(ring)or rec<v2_min_blocks(ring)or rec>nb{
+return 0
+}
+var agree=0
+var unread=0
+var c=0
+while c<4{
+match dev.read_block(v2_label_start(ring,rec,c)){
+ok(x)=>{
+if x==hb{
+agree+=1
+}
+}
+err(_)=>{
+unread+=1
+}
+}
+c+=1
+}
+if agree+unread<2{
+return 0
+}
+let uuid=hb.slice(64,80)
+var hit=false
+c=0
+while c<4{
+let f=v2_scan_slots(dev,v2_label_start(ring,rec,c)+1,ring,uuid)
+if(f&1)!=0{
+hit=true
+}
+if(f&4)!=0{
+unread+=1
+}
+c+=1
+}
+if hit{
+if agree>=2{
+return 1
+}
+return 2
+}
+if unread>0{
+return 2
+}
+0
 }
 fn mount_v1[D:block_dev.BlockDevice](dev:D,knob:Int)->Res[CasFs,Str]{
 let sb_a=decode_superblock(dev.read_block(0)?,knob)

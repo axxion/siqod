@@ -184,17 +184,7 @@ pub fn label_len(ring:Int)->Int{
 1+ring
 }
 pub fn label_start(ring:Int,nblocks:Int,c:Int)->Int{
-let ls=1+ring
-if c==0{
-return LEGACY_BLOCKS
-}
-if c==1{
-return LEGACY_BLOCKS+ls
-}
-if c==2{
-return nblocks-2*ls
-}
-nblocks-ls
+cas_fs.v2_label_start(ring,nblocks,c)
 }
 /// The LBA of slot `s` in label copy `c` (0 to 3).
 pub fn slot_lba(ring:Int,nblocks:Int,c:Int,s:Int)->Int{
@@ -207,10 +197,10 @@ pub fn meta_top(ring:Int,nblocks:Int)->Int{
 nblocks-2*(1+ring)
 }
 pub fn ring_ok(n:Int)->Bool{
-n==4 or n==8 or n==16 or n==32 or n==64
+cas_fs.v2_ring_ok(n)
 }
 pub fn min_blocks(ring:Int)->Int{
-LEGACY_BLOCKS+4*(1+ring)+16
+cas_fs.v2_min_blocks(ring)
 }
 fn encode_hdr(h:Hdr)->Bytes{
 var b=bytebuf.new()
@@ -298,7 +288,7 @@ return none
 some(Uber{major:blk.u16_le(8).unwrap(),gen:gen,compat:blk.i64_le(24).unwrap(),ro_compat:blk.i64_le(32).unwrap(),incompat:blk.i64_le(40).unwrap(),uuid:blk.slice(48,64),root_a:blk.i64_le(64).unwrap(),root_b:blk.i64_le(72).unwrap(),root_len:blk.i64_le(80).unwrap(),entry_count:blk.i64_le(88).unwrap(),data_next:blk.i64_le(96).unwrap(),meta_low:blk.i64_le(104).unwrap(),self_lba:self_lba,root_hash:blk.slice(128,160),prev_sum:blk.slice(160,192)})
 }
 fn has_ub_magic(blk:Bytes)->Bool{
-blk.len()==block_dev.BLOCK_SIZE and blk.slice(0,8)==UB_MAGIC.to_bytes()
+cas_fs.v2_has_ub_magic(blk)
 }
 fn encode_index(entries:List[cas_fs.FileEntry])->Bytes{
 var payload=bytebuf.new()
@@ -572,113 +562,20 @@ dev.write_blocks(label_start(h.ring,h.nblocks,1),hb)?
 dev.write_blocks(label_start(h.ring,h.nblocks,3),hb)?
 dev.flush()
 }
-/// True when the first blocks of the device show a v2 store: the signpost in block 0, or an uberblock sector in the slots of L0.
-/// Only then is the whole device searched for a header copy (see `read_header`): a blank disk or a v1 image costs a few reads.
-fn v2_evidence[D:block_dev.BlockDevice](dev:D)->Bool{
-match dev.read_block(0){
-ok(b)=>{
-if b.slice(0,8)==SIGNPOST.to_bytes(){
-return true
-}
-}
-err(_)=>{}
-}
-var i=LEGACY_BLOCKS+1
-while i<LEGACY_BLOCKS+1+64 and i<dev.block_count(){
-match dev.read_block(i){
-ok(b)=>{
-if has_ub_magic(b){
-return true
-}
-}
-err(_)=>{}
-}
-i+=1
-}
-false
-}
-fn has_hdr_magic(blk:Bytes)->Bool{
-blk.len()==block_dev.BLOCK_SIZE and blk.slice(0,8)==HDR_MAGIC.to_bytes()
-}
 /// The header of a device: `(header, number of valid copies)`. L0 first. If it is bad the ring size and the formatted size are
 /// not known, and the other copies are looked for in turn: L1 (its place does not depend on the size of the device), L2 and L3
 /// at the size the device has now, and, for a device that grew since the format and shows a v2 store (`v2_evidence`), the whole device from its end (a block that is
 /// a valid header AND lies where that header says a label is). The recorded size of the header found rules, whatever the device has now.
 /// A read error with no valid copy is `io:`.
 fn read_header[D:block_dev.BlockDevice](dev:D,knob:Int)->Res[(Hdr,Int),Str]{
-var io_seen=false
+let loc=cas_fs.v2_find_header(dev)?
+let io_seen=loc.1
 var found:Opt[Hdr]=none
-match dev.read_block(LEGACY_BLOCKS){
-ok(blk)=>{
+match loc.0{
+some(blk)=>{
 found=decode_hdr(blk)
 }
-err(e)=>{
-if block_dev.err_kind(e)!=block_dev.K_IO{
-return err(e)
-}
-io_seen=true
-}
-}
-let nbc=dev.block_count()
-if found.is_none(){
-var phase=0
-while phase<2 and found.is_none(){
-for n in[16,8,4,32,64]{
-var c=1
-while c<4 and found.is_none(){
-let take=if phase==0{c==1}else{c>1}
-let lba=label_start(n,nbc,c)
-if take and nbc>=min_blocks(n)and lba>=0 and lba<nbc{
-match dev.read_block(lba){
-ok(blk)=>{
-match decode_hdr(blk){
-some(h)=>{
-if h.ring==n{
-found=some(h)
-}
-}
 none=>{}
-}
-}
-err(e)=>{
-if block_dev.err_kind(e)!=block_dev.K_IO{
-return err(e)
-}
-io_seen=true
-}
-}
-}
-c+=1
-}
-}
-phase+=1
-}
-}
-if found.is_none() and v2_evidence(dev){
-var p=nbc-1
-while p>=0 and found.is_none(){
-match dev.read_block(p){
-ok(blk)=>{
-if has_hdr_magic(blk){
-match decode_hdr(blk){
-some(h)=>{
-if ring_ok(h.ring)and h.nblocks>=min_blocks(h.ring)and(p==label_start(h.ring,h.nblocks,1)or p==label_start(h.ring,h.nblocks,2)or p==label_start(h.ring,h.nblocks,3)){
-found=some(h)
-}
-}
-none=>{}
-}
-}
-}
-err(e)=>{
-if block_dev.err_kind(e)!=block_dev.K_IO{
-return err(e)
-}
-io_seen=true
-}
-}
-p-=1
-}
 }
 match found{
 none=>{
