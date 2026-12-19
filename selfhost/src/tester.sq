@@ -4,6 +4,7 @@ use std.fs
 use std.env
 use std.time
 use std.task
+use std.net
 use pkg.benchcli
 use pkg.build
 use pkg.ceiling
@@ -414,6 +415,8 @@ hits:List[(Int,Int)]
 micros:Int
 // What the test printed on standard output.
 printed:Str
+// The program died of the system (an access violation or another status of Windows below zero, a signal elsewhere) before it said or printed anything: not a verdict on the test.
+crashed:Bool
 }
 // The tests the native program runs: the plain `test` blocks (a `prop` and a `fuzz` block need the interpreter's generators).
 fn plain(t:lower.TestInfo)->Bool{
@@ -481,8 +484,10 @@ let _b=fs.remove(sout)
 let _c=fs.remove(serr)
 // A Windows status below zero is a number of the system (0xC0000005 is an access violation, 0xC00000FD a stack that ran out): its hex form is what a crash report names.
 let shown=if j.windows and status<0{"{status} (0x{(status+4294967296).hex()})"}else{"{status}"}
-let why=if said!=""{said}else{"the native program stopped with status {shown}"}
-NRun{ok:good,err:why,slots:slots,hash:hash,hits:hits,micros:time.elapsed(start).nanos()/1000,printed:printed}
+let crashed=status!=0 and said=="" and printed=="" and (if j.windows{status<0}else{status==-1})
+let how=if j.windows{"status 0x{(status+4294967296).hex()}"}else{"a signal"}
+let why=if crashed{"the test executable crashed with {how} before it started: this is not a failure of your tests; run again; if it repeats, report"}else if said!=""{said}else{"the native program stopped with status {shown}"}
+NRun{ok:good,err:why,slots:slots,hash:hash,hits:hits,micros:time.elapsed(start).nanos()/1000,printed:printed,crashed:crashed}
 }
 fn native_work(j:NJob)->List[(Int,NRun)]!fs!unsafe!ffi!time{
 var out:List[(Int,NRun)]=[]
@@ -548,11 +553,14 @@ proc.quit(2)
 let base=benchcli.base_of(main_path)
 let target=build.host_target()
 var exe=""
-let scratch="{base}/target/cover"
+let cover_dir="{base}/target/cover"
+let scratch=fresh_dir(cover_dir)
+if scratch==""{
+io.eprint("error: cannot make a directory in `{cover_dir}`")
+proc.quit(2)
+}
 match build.executable_in(main_path,build.std_dir(stddir),target,false,false,"",passes|opt.COVN,whole){
 ok(built)=>{
-let _a=fs.create_dir("{base}/target")
-let _b=fs.create_dir(scratch)
 exe="{scratch}/siq-cover{build.exe_extension(target)}"
 if not build.write_bytes(exe,built.0)or not build.make_executable(exe){
 io.eprint("error: cannot write `{exe}`")
@@ -611,7 +619,8 @@ none=>out.push(run_one(mut it,main_path,t,dirs[k]))
 }
 let _gone=fs.remove(exe)
 // The directories go too when nothing else is in them (`remove` takes no directory that has files).
-let _dir=fs.remove(scratch)
+let _run=fs.remove(scratch)
+let _dir=fs.remove(cover_dir)
 let _target=fs.remove("{base}/target")
 (out,coverage.collect(it,p.5,src))
 }
@@ -650,6 +659,94 @@ err(_)=>""
 }
 }
 none=>""
+}
+}
+// A directory of this run alone in `parent` (made with its parents): named by the clock and eight random bytes, and taken only when it was not there. Several `siq test --native` of one
+// directory or package at once (an agent or a CI runs commands side by side) therefore never share a program, a key or the files of the children (found by running eight at once: each
+// one executed, or rewrote, the program of another). The empty text when no directory could be made.
+fn fresh_dir(parent:Str)->Str!fs!time!net!unsafe{
+for _try in 0..20{
+let bytes=net.sys_random(8)
+var tag=""
+for i in 0..bytes.len(){
+let h=bytes[i].hex()
+tag="{tag}{if h.byte_len()<2{"0"}else{""}}{h}"
+}
+let dir="{parent}/run-{time.unix_millis()}-{tag}"
+if not fs.exists(dir){
+match fs.create_dir(dir){
+ok(_)=>return dir
+err(_)=>{}
+}
+}
+}
+""
+}
+// The directories of runs that were killed (nothing could clean up) are taken away by the next run once they are a day old.
+fn sweep_runs(parent:Str,keep:Str)!fs!time{
+let names=match fs.list_dir(parent){
+ok(n)=>n
+err(_)=>[]
+}
+let now=time.unix_millis()
+for name in names{
+let path="{parent}/{name}"
+if name.starts_with("run-")and path!=keep{
+let parts=name.split("-")
+let stamp=if parts.len()>=3{parts[1].parse_int().unwrap_or(now)}else{now}
+if now-stamp>86400000{
+match fs.list_dir(path){
+ok(inside)=>{
+for f in inside{
+let _r=fs.remove("{path}/{f}")
+}
+}
+err(_)=>{}
+}
+let _d=fs.remove(path)
+}
+}
+}
+}
+// The size of the file at `path`, or -1.
+fn file_size(path:Str)->Int!fs{
+match fs.metadata(path){
+ok(m)=>m.size
+err(_)=>-1
+}
+}
+// Puts the program `mine` (made whole and closed, in the directory of this run) at `kept`, the name of its key: one step of the system, so that a reader sees the old file or the new one and never a part. When
+// another run was first, its file (the same program: the name holds the key) stays and `mine` is taken away. The path to run the program from.
+fn publish_program(mine:Str,kept:Str)->Str!fs{
+match fs.rename(mine,kept){
+ok(_)=>kept
+err(_)=>{
+if fs.exists(kept){
+let _g=fs.remove(mine)
+kept
+}else{
+mine
+}
+}
+}
+}
+// The kept programs of other keys (and the file `key` of the earlier layout) are taken away once there are more than four of them.
+fn prune_programs(dir:Str,keep:Str)!fs{
+let _k=fs.remove("{dir}/key")
+let names=match fs.list_dir(dir){
+ok(n)=>n
+err(_)=>[]
+}
+var others:List[Str]=[]
+for name in names{
+if name.starts_with("siq-test")and not name.contains(".crashed")and "{dir}/{name}"!=keep{
+others.push(name)
+}
+}
+if others.len()>4{
+for name in others{
+let _r=fs.remove("{dir}/{name}")
+}
 }
 }
 // Why the test `t` cannot run in the native program, or the empty text when it can: a `prop` and a `fuzz` block need the interpreter's generators and
@@ -693,39 +790,73 @@ let started=time.now()
 let target=build.host_target()
 let base=benchcli.base_of(main_path)
 let scratch="{base}/target/native-test"
-let exe="{scratch}/siq-test{build.exe_extension(target)}"
-let keyfile="{scratch}/key"
+let ext=build.exe_extension(target)
+// This run's own directory (`fresh_dir`) holds the program it built, until it is put under the name of its key, and the files of the children.
+var run_dir=""
+var exe=""
 var ready=false
 var cached=false
 var built_ms=0
 var stop=""
 if refused<ids.len(){
 let key=cache_key(root,main_path,whole,stddir,passes,target,p)
-if key!=""and fs.exists(exe)and fs.read_text(keyfile).unwrap_or("")==key{
+let kept=if key!=""{"{scratch}/siq-test-{key.byte_slice(0,32)}{ext}"}else{""}
+run_dir=fresh_dir(scratch)
+if run_dir==""{
+stop="cannot make a directory in `{scratch}`"
+}else if kept!=""and fs.exists(kept){
+exe=kept
 ready=true
 cached=true
 }else{
-let _a=fs.create_dir("{base}/target")
-let _b=fs.create_dir(scratch)
 let t0=time.now()
 match build.executable_in(main_path,build.std_dir(stddir),target,false,false,"",passes|opt.COVN|opt.NATT,whole){
 ok(built)=>{
-if build.write_bytes(exe,built.0)and build.make_executable(exe){
+// The program is written whole and closed under a name of this run alone, checked by its size, and only then moved to the name of its key and run.
+let mine="{run_dir}/siq-test{ext}"
+if build.write_bytes(mine,built.0)and file_size(mine)==built.0.len()and build.make_executable(mine){
+exe=if kept!=""{publish_program(mine,kept)}else{mine}
 ready=true
-let _k=fs.write_text(keyfile,key)
+if kept!=""{
+prune_programs(scratch,kept)
+}
 }else{
-stop="cannot write `{exe}`"
+let _g=fs.remove(mine)
+stop="cannot write `{mine}`"
 }
 }
 err(errs)=>stop=first_line(errs.join("\n").trim())
 }
 built_ms=time.elapsed(t0).nanos()/1000000
 }
+sweep_runs(scratch,run_dir)
 }
 var ran_native:Map[Int,NRun]=Map.new()
+var crashed_native=0
+var crash_text=""
+let inside=run_dir!=""and exe=="{run_dir}/siq-test{ext}"
 if ready{
-let job=NJob{exe:exe,work:scratch,windows:target==codegen.TARGET_WINDOWS,nums:nums,next:Atomic.new(0)}
+let job=NJob{exe:exe,work:run_dir,windows:target==codegen.TARGET_WINDOWS,nums:nums,next:Atomic.new(0)}
 ran_native=native_children(job,ids.len(),jobs)
+for k in 0..ids.len(){
+match ran_native.get(k){
+some(r)=>{
+if r.crashed{
+crashed_native+=1
+crash_text=r.err
+}
+}
+none=>{}
+}
+}
+if crashed_native>0{
+// Not a verdict on the tests (they ran again on the interpreter): the program stays for inspection, and a kept one is moved aside so that the next run builds it again.
+var left=exe
+if not inside and fs.rename(exe,"{exe}.crashed").is_ok(){
+left="{exe}.crashed"
+}
+io.eprint("native: {crash_text} ({crashed_native} test(s)); the executable is left at `{left}`")
+}
 }else if stop!=""{
 io.eprint("native: the program was not built natively ({stop}): every test runs on the interpreter")
 for k in 0..ids.len(){
@@ -791,9 +922,14 @@ let how=if not ready{""}else if cached{", program from the cache"}else{", progra
 let unbuilt=if stop!=""{again_ids.len()-refused}else{0}
 let parts=["{refused} `prop` or `fuzz`"]+(if unbuilt>0{["{unbuilt} not built natively"]}else{[]})+(if failed_native>0{["{failed_native} failed natively and ran again"]}else{[]})
 io.eprint("native: {on_native} of {ids.len()} tests ran natively ({time.elapsed(started).nanos()/1000000} ms in all{how}); {again_ids.len()} ran on the interpreter ({parts.join(", ")})")
-if root.is_none()and ready{
+if run_dir!=""and not(inside and crashed_native>0){
+if inside{
 let _gone=fs.remove(exe)
-let _k=fs.remove(keyfile)
+}
+let _run=fs.remove(run_dir)
+}
+// The directories go too when nothing else is in them (`remove` takes no directory that has files).
+if root.is_none(){
 let _dir=fs.remove(scratch)
 let _target=fs.remove("{base}/target")
 }

@@ -367,3 +367,129 @@ fn every_test_of_the_repos_packages_has_the_interpreters_verdict() {
     assert!(compared >= 6, "{compared} packages compared");
     assert!(native_tests >= 40, "{native_tests} tests ran natively");
 }
+
+// ---- several `siq test --native` at once (an agent or a CI runs commands side by side): the program, its key and the files of the children are one run's own.
+
+fn tiny(i: usize) -> String {
+    format!("fn f{i}(n: Int) -> Int {{\n    n + {i}\n}}\n\ntest \"t{i}\" {{\n    assert f{i}(1) == {}\n}}\n", 1 + i)
+}
+
+/// Every one of `runs` (directory, arguments, expected file and test name) is started at the same moment.
+fn together(runs: &[(PathBuf, Vec<String>)]) -> Vec<Out> {
+    let gate = std::sync::Barrier::new(runs.len());
+    std::thread::scope(|s| {
+        let hs: Vec<_> = runs
+            .iter()
+            .map(|(dir, args)| {
+                let gate = &gate;
+                s.spawn(move || {
+                    gate.wait();
+                    let a: Vec<&str> = args.iter().map(|x| x.as_str()).collect();
+                    siq_in(dir, &a)
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    })
+}
+
+fn args(a: &[&str]) -> Vec<String> {
+    a.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn eight_runs_on_different_files_of_one_directory_do_not_disturb_each_other() {
+    let dir = scratch("native-test-par");
+    for i in 1..=8 {
+        std::fs::write(dir.join(format!("t{i}.sq")), tiny(i)).unwrap();
+    }
+    for round in 0..5 {
+        let runs: Vec<_> = (1..=8).map(|i| (dir.clone(), args(&["test", "--native", &format!("t{i}.sq")]))).collect();
+        for (k, o) in together(&runs).iter().enumerate() {
+            let i = k + 1;
+            assert_eq!(o.status, 0, "round {round} file {i}: {}{}", o.stdout, o.stderr);
+            assert!(o.stdout.contains(&format!("ok    t{i}.sq \"t{i}\"")) && o.stdout.contains(", native)"), "round {round} file {i}: {}{}", o.stdout, o.stderr);
+            assert!(o.stderr.contains("1 of 1 tests ran natively"), "round {round} file {i}: {}", o.stderr);
+        }
+        // every run took its directory away again, and the one that left last took `target`
+        assert!(!dir.join("target").exists(), "round {round}: target is still there");
+    }
+}
+
+#[test]
+fn several_runs_on_one_file_at_once_each_run_their_own_program() {
+    let dir = project(SRC);
+    let runs: Vec<_> = (0..6).map(|_| (dir.clone(), args(&["test", "t.sq", "--native", "--jobs", "2"]))).collect();
+    for o in together(&runs) {
+        assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        assert!(counts(&o).starts_with("5 passed, 0 failed"), "{}{}", o.stdout, o.stderr);
+        assert_eq!(o.stdout.matches(", native)").count(), 4, "{}", o.stdout);
+    }
+    assert!(!dir.join("target").exists(), "target is still there");
+}
+
+#[test]
+fn runs_on_one_package_share_a_kept_program_only_through_an_atomic_move() {
+    let dir = package(SRC);
+    let go = |n: usize| -> Vec<Out> {
+        let runs: Vec<_> = (0..n).map(|_| (dir.clone(), args(&["test", "--native"]))).collect();
+        together(&runs)
+    };
+    let check = |outs: &[Out], what: &str| {
+        for o in outs {
+            assert_eq!(o.status, 0, "{what}: {}{}", o.stdout, o.stderr);
+            assert!(counts(o).starts_with("5 passed, 0 failed"), "{what}: {}{}", o.stdout, o.stderr);
+            assert_eq!(o.stdout.matches(", native)").count(), 4, "{what}: {}{}", o.stdout, o.stderr);
+        }
+    };
+    // nothing is kept yet: all of them build, and one name of the key is left (the others find it there)
+    check(&go(5), "cold");
+    let kept = |d: &Path| -> (Vec<String>, Vec<String>) {
+        let mut programs = Vec::new();
+        let mut leftovers = Vec::new();
+        for e in std::fs::read_dir(d.join("target/native-test")).unwrap() {
+            let n = e.unwrap().file_name().to_string_lossy().to_string();
+            if n.starts_with("siq-test-") {
+                programs.push(n);
+            } else {
+                leftovers.push(n);
+            }
+        }
+        (programs, leftovers)
+    };
+    let (programs, leftovers) = kept(&dir);
+    assert_eq!(programs.len(), 1, "{programs:?}");
+    assert!(leftovers.is_empty(), "files of a run are left: {leftovers:?}");
+    // with the program kept, all of them take it
+    let warm = go(5);
+    check(&warm, "warm");
+    assert!(warm.iter().all(|o| o.stderr.contains("program from the cache")), "{}", warm[0].stderr);
+    // a run goes on while others build the changed source (and keep it under its own name): every run is whole and agrees with its source
+    let mut runs = vec![(dir.clone(), args(&["test", "--native"])); 3];
+    std::fs::write(dir.join("src/main.sq"), SRC.replace("== 55", "== 54")).unwrap();
+    runs.extend(vec![(dir.clone(), args(&["test", "--native"])); 3]);
+    for o in together(&runs) {
+        assert!(o.status == 0 || o.status == 1, "{}{}", o.stdout, o.stderr);
+        assert!(o.stdout.contains(" passed, "), "{}{}", o.stdout, o.stderr);
+        assert!(!o.stderr.contains("the native program"), "{}", o.stderr);
+    }
+    let (programs, leftovers) = kept(&dir);
+    assert!(programs.len() <= 2, "{programs:?}");
+    assert!(leftovers.is_empty(), "files of a run are left: {leftovers:?}");
+}
+
+/// A native program that dies of the system before it says anything (here by the exit status of an access violation) is told apart from a failing test: the message names the status and the program stays where it can be looked at.
+#[cfg(windows)]
+#[test]
+fn a_program_that_crashes_before_it_starts_is_reported_as_such_and_kept() {
+    let dir = project("use std.proc\n\ntest \"dies\" {\n    proc.exit(-1073741819)\n}\n");
+    let o = run(&dir, &["--native"]);
+    assert!(
+        o.stderr.contains("the test executable crashed with status 0xc0000005 before it started: this is not a failure of your tests; run again; if it repeats, report"),
+        "{}{}",
+        o.stdout,
+        o.stderr
+    );
+    let path = o.stderr.split("left at `").nth(1).and_then(|r| r.split('`').next()).unwrap_or_else(|| panic!("no path: {}", o.stderr));
+    assert!(dir.join(path).is_file(), "{path} is not kept");
+}
