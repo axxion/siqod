@@ -482,6 +482,50 @@ err(e)
 }
 }
 }
+/// Power-off / reboot hand-off: stop the controller the boot probe left running, so no DMA runs into the reset or the next boot stage.
+/// Order (xHCI 1.2 5.4.1): interrupts off (USBCMD.INTE, IMAN.IE of interrupter 0), USBCMD.RS=0, wait for USBSTS.HCH (the xHC halts within 16 ms),
+/// then HCRST only if HCH=1 (the spec forbids HCRST on a running controller) and wait until HCRST and CNR read 0, then bus mastering off in the
+/// PCI command register (only after a confirmed halt). Every wait is bounded. Marks the keyboard state page inactive so nothing polls the rings again.
+pub fn quiesce(state_pa:U64,hpet:U64,pm_port:U16,pm32:Bool)->Str!ring0!unsafe{
+if state_pa==0{
+return "POWER_XHCI none"
+}
+if r64(state_pa+(ST_MAGIC*8).to[U64]())!=XHCI_KBD_MAGIC or r64(state_pa+(ST_ACTIVE*8).to[U64]())==0{
+return "POWER_XHCI inactive"
+}
+let op=r64(state_pa+(ST_OP_BASE*8).to[U64]())
+let ir0=r64(state_pa+(ST_IR0_BASE*8).to[U64]())
+w32(op+xhci.XHCI_OP_USBCMD,r32(op+xhci.XHCI_OP_USBCMD)&~4)
+w32(ir0,r32(ir0)&~2)
+w32(op+xhci.XHCI_OP_USBCMD,r32(op+xhci.XHCI_OP_USBCMD)&~xhci.XHCI_CMD_RS)
+var ms=0
+while(r32(op+xhci.XHCI_OP_USBSTS)&xhci.XHCI_STS_HCH)==0 and ms<100{
+acpi_live.delay_us(hpet,pm_port,pm32,1000)
+ms+=1
+}
+let halted=(r32(op+xhci.XHCI_OP_USBSTS)&xhci.XHCI_STS_HCH)!=0
+var reset=false
+var bm_off=false
+if halted{
+w32(op+xhci.XHCI_OP_USBCMD,xhci.XHCI_CMD_HCRST)
+ms=0
+while((r32(op+xhci.XHCI_OP_USBCMD)&xhci.XHCI_CMD_HCRST)!=0 or(r32(op+xhci.XHCI_OP_USBSTS)&xhci.XHCI_STS_CNR)!=0)and ms<200{
+acpi_live.delay_us(hpet,pm_port,pm32,1000)
+ms+=1
+}
+reset=(r32(op+xhci.XHCI_OP_USBCMD)&xhci.XHCI_CMD_HCRST)==0 and(r32(op+xhci.XHCI_OP_USBSTS)&xhci.XHCI_STS_CNR)==0
+match pci_live.find_pci_by_class(0x0C,0x03,0x30){
+some(b)=>{
+let now=pci_live.pci_read32(b.0,b.1,b.2,0x04)
+pci_live.pci_write32(b.0,b.1,b.2,0x04,(now&0x0000FFFB))
+bm_off=(pci_live.pci_read32(b.0,b.1,b.2,0x04)&4)==0
+}
+none=>{}
+}
+}
+w64(state_pa+(ST_ACTIVE*8).to[U64](),0)
+"POWER_XHCI halted={if halted{1}else{0}} reset={if reset{1}else{0}} inte=0 bm_off={if bm_off{1}else{0}} wait_ms={ms}"
+}
 /// Compatibility wrapper returning only the status message (for callers that don't wire live kbd).
 pub fn probe_and_init_xhci(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,xhci_opt_in:Bool)->Res[Str,Str]!ring0!unsafe{
 let r=probe_and_init_xhci_kbd(mut pm,acpi_sum,xhci_opt_in,0)?

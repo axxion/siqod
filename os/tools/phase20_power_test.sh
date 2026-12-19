@@ -232,12 +232,18 @@ run_scenario() {
   banners="$(count_in "$log" "$BANNER")"
   ready="$(count_in "$log" "SHELL_READY")"
   echo "    qemu rc=$rc banners=$banners shell_ready=$ready"
-  grep -E "POWER_PLAN|POWER_REQUEST|POWER_FLUSH|POWER_CPUS|POWEROFF_|REBOOT_|SEC_NOCAP|SHUTDOWN_|BOOT1_PASS" "$log" | sed 's/^/    | /'
+  grep -E "POWER_PLAN|POWER_REQUEST|POWER_FLUSH|POWER_CPUS|POWER_XHCI|POWEROFF_|REBOOT_|SEC_NOCAP|SHUTDOWN_|BOOT1_PASS" "$log" | sed 's/^/    | /'
 
   if [ "$rc" -ne "$want_rc" ]; then
     fail "qemu exit status $rc, wanted $want_rc"
   fi
   expect_in "$log" "POWER_PLAN s5="
+  if [ "$input" = "xhci" ]; then
+    # the controller is halted (USBSTS.HCH), reset and has bus mastering switched off before the machine goes away
+    expect_in "$log" "POWER_XHCI halted=1 reset=1 inte=0 bm_off=1"
+  else
+    expect_not_in "$log" "POWER_XHCI halted"
+  fi
   case "$action" in
     shutdown|deny_shutdown)
       if [ "$hook" = "U" ]; then
