@@ -56,6 +56,12 @@ def cases():
         ("nullable-loops-nested-50", "(?:" * 50 + "a*" + ")*" * 50, "aaaa", "any"),
         ("escape-run-100000", "\\\\" * 100000, "aaaa", "any"),
         ("unterminated-class-100000", "[" + "a" * 100000, "aaaa", "err"),
+        ("property-in-group-40000", "(?:\\p{L})" * 40000, "abc", "any"),
+        ("property-in-group-80000", "(?:\\p{L})" * 80000, "abc", "any"),
+        ("property-folded-40000", "(?i)\\P{Lu}" * 40000, "abc", "any"),
+        ("unicode-word-40000", "(?u)\\w" * 40000, "abc", "any"),
+        ("property-in-brackets-40000", "[\\p{L}]" * 40000, "abc", "any"),
+        ("property-folded-in-brackets-40000", "(?i)[\\p{L}]" * 40000, "abc", "any"),
         ("unterminated-count", "a{" + "1" * 100000, "aaaa", "any"),
     ]
 

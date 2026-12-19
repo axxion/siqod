@@ -75,7 +75,7 @@ self.src.text.byte_slice(self.spans[2*i],self.spans[2*i+1])
 }
 /// Compiles `pattern`; the error says what is wrong and where.
 pub fn compile(pattern:Str)->Res[regex.Regex,Str]{
-var p=regex.Parser{s:pattern.chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0,fi:false,fm:false,fs:false,fu:false,names:[],anyc:-1}
+var p=regex.Parser{s:pattern.chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0,fi:false,fm:false,fs:false,fu:false,names:[],anyc:-1,psets:Map.new(),pcls:Map.new(),total:0}
 let tree=p.alt()?
 if p.pos<p.s.len(){
 return err("unmatched `)` at {p.pos} in `{pattern}`")
@@ -2006,6 +2006,8 @@ fn is_word(c:Int)->Bool{
 // (`selfhost/src/stdlink.sq`, `without_unicode`): the tables are then left out of the program. A byte of the text is replaced, so this line keeps its place.
 const UNICODE:Int=1
 const MAX_OPS:Int=100000
+// The ranges of all the classes and properties of one pattern together: a pattern that needs more (a thousand brackets that each hold `\p{L}`) is refused while it is read, before it fills the memory.
+const MAX_CLASS_RANGES:Int=2000000
 // The nesting of the tree of a pattern: 200 groups inside one another, or 600 quantifiers on one atom, are far beyond a pattern anyone writes, and the recursion stays within the stack of every target.
 const MAX_HEIGHT:Int=600
 const MAX_GROUPS:Int=200
@@ -2154,6 +2156,10 @@ fu:Bool
 // The names of groups with their numbers, and the class that holds every character (made when `(?s)` needs it).
 names:List[(Str,Int)]
 anyc:Int
+// The ranges of the properties read so far (by flag, complement and name) and the class of each `\p{..}` or `\P{..}` outside brackets (by escape, flag and name), so that a property written a thousand times is one list and one class; `total` counts the ranges of every list and class made, which `MAX_CLASS_RANGES` bounds.
+psets:Map[Str,List[(Int,Int)]]
+pcls:Map[Str,Int]
+total:Int
 }
 impl regex.Parser{
 fn peek(self)->Int{
@@ -2305,11 +2311,19 @@ if e==122{
 return ok(regex.Node.AtEnd)
 }
 if e==112 or e==80{
-let ranges=self.property()?
+let name=self.prop_name()?
+// With `(?i)` the set is closed over case first and then negated by `\P`, as inside brackets.
+let key="{e}{if self.fi{1}else{0}}{name}"
+match self.pcls.get(key){
+some(k)=>return ok(regex.Node.Cls(k))
+none=>{}
+}
+let ranges=self.prop_set(name,false)?
 self.classes.push((e==80,ranges))
+self.pcls.insert(key,self.classes.len()-1)
 return ok(regex.Node.Cls(self.classes.len()-1))
 }
-match self.named(e){
+match self.named(e)?{
 some(k)=>return ok(regex.Node.Cls(k))
 none=>{}
 }
@@ -2443,8 +2457,8 @@ self.groups+=1
 self.names.push((name,k))
 ok(k)
 }
-// The ranges of `\p{..}` (the `p` is read): a one or two letter category (`L`, `Lu`, `Nd`) or the name of a script (`Greek`, `Han`), with an optional `Script=` or `gc=`.
-fn property(mut self)->Res[List[(Int,Int)],Str]{
+// The name of `\p{..}` (the `p` is read; the ranges are `prop_ranges`): a one or two letter category (`L`, `Lu`, `Nd`) or the name of a script (`Greek`, `Han`), with an optional `Script=` or `gc=`.
+fn prop_name(mut self)->Res[Str,Str]{
 var name=""
 if self.peek()==123{
 self.pos+=1
@@ -2467,6 +2481,34 @@ return err(self.fail("`\\p` needs a property"))
 }
 name=Char.from_code(c).to_str()
 }
+ok(name)
+}
+// The ranges of the property `name` (as `prop_name` read it), closed over case after `(?i)` and, for `comp`, the complement of that; kept, and counted against `MAX_CLASS_RANGES`.
+fn prop_set(mut self,name:Str,comp:Bool)->Res[List[(Int,Int)],Str]{
+let key="{if comp{1}else{0}}{if self.fi{1}else{0}}{name}"
+match self.psets.get(key){
+some(r)=>return ok(r)
+none=>{}
+}
+var ranges=if comp{self.prop_set(name,false)?}else{self.prop_ranges(name)?}
+if comp{
+ranges=regex.merged(true,ranges)
+}else if self.fi{
+ranges=regex.close_case(ranges)
+}
+self.charge(ranges.len())?
+self.psets.insert(key,ranges)
+ok(ranges)
+}
+// Counts `n` more ranges of classes; a pattern over the bound is refused.
+fn charge(mut self,n:Int)->Res[(),Str]{
+self.total+=n
+if self.total>regex.MAX_CLASS_RANGES{
+return err(self.fail("the pattern is too large"))
+}
+ok(())
+}
+fn prop_ranges(self,name:Str)->Res[List[(Int,Int)],Str]{
 var key=name
 var script=false
 for pre in["Script=","script=","sc=","Script_Extensions=","scx="]{
@@ -2490,13 +2532,20 @@ return err(self.fail("unknown Unicode property `{name}` (a category such as `L`,
 ok(found)
 }
 // The class of `\d \w \s \D \W \S`, added to the table.
-fn named(mut self,e:Int)->Opt[Int]{
+fn named(mut self,e:Int)->Res[Opt[Int],Str]{
+let key="n{e}{if self.fu{1}else{0}}"
+match self.pcls.get(key){
+some(k)=>return ok(some(k))
+none=>{}
+}
 let ranges=self.class_ranges(e)
 if ranges.is_empty(){
-return none
+return ok(none)
 }
+self.charge(ranges.len())?
 self.classes.push((e<97,ranges))
-some(self.classes.len()-1)
+self.pcls.insert(key,self.classes.len()-1)
+ok(some(self.classes.len()-1))
 }
 // The ranges of `\d \w \s` (ASCII, or Unicode after `(?u)`).
 fn class_ranges(self,e:Int)->List[(Int,Int)]{
@@ -2553,6 +2602,7 @@ negated=true
 self.pos+=1
 }
 var ranges:List[(Int,Int)]=[]
+var post:List[(Int,Int)]=[]
 var first=true
 loop{
 let c=self.peek()
@@ -2591,15 +2641,12 @@ if c==92{
 let e=self.peek()
 self.pos+=1
 if e==112 or e==80{
-let found=self.property()?
-if e==80{
-for r in regex.merged(true,found){
-ranges.push(r)
-}
-}else{
+// The set is closed over case under `(?i)` and then complemented for `\P`: it joins the class after the closing of the other items.
+let name=self.prop_name()?
+let found=self.prop_set(name,e==80)?
+self.charge(found.len())?
 for r in found{
-ranges.push(r)
-}
+post.push(r)
 }
 continue
 }
@@ -2633,6 +2680,10 @@ ranges.push((lo,hi))
 }
 if self.fi{
 ranges=regex.close_case(ranges)
+}
+self.charge(ranges.len())?
+for r in post{
+ranges.push(r)
 }
 self.classes.push((negated,ranges))
 ok(regex.Node.Cls(self.classes.len()-1))
@@ -2780,11 +2831,11 @@ return[(9,13),(32,32)]
 }
 // Tests of the private parser (`siq test std.regex`).
 test"counts after an atom"{
-var p=regex.Parser{s:"\{2,5}".chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0,fi:false,fm:false,fs:false,fu:false,names:[],anyc:-1}
+var p=regex.Parser{s:"\{2,5}".chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0,fi:false,fm:false,fs:false,fu:false,names:[],anyc:-1,psets:Map.new(),pcls:Map.new(),total:0}
 assert p.counts()==some((2,5))
-var q=regex.Parser{s:"\{,3}x".chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0,fi:false,fm:false,fs:false,fu:false,names:[],anyc:-1}
+var q=regex.Parser{s:"\{,3}x".chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0,fi:false,fm:false,fs:false,fu:false,names:[],anyc:-1,psets:Map.new(),pcls:Map.new(),total:0}
 assert q.counts()==some((0,3))and q.pos==4
-var r=regex.Parser{s:"\{x}".chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0,fi:false,fm:false,fs:false,fu:false,names:[],anyc:-1}
+var r=regex.Parser{s:"\{x}".chars().map(_.code()),pos:0,groups:1,classes:[],h:0,d:0,fi:false,fm:false,fs:false,fu:false,names:[],anyc:-1,psets:Map.new(),pcls:Map.new(),total:0}
 assert r.counts()==none and r.pos==0
 }
 test"the groups of a pattern"{

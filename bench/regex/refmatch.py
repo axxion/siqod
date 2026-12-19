@@ -307,7 +307,9 @@ class Parser:
             if e == 122:
                 return ("eol",)
             if e in (112, 80):
-                return ("cls", e == 80, self.prop())
+                # under (?i) the set is closed over case first, then negated by \P (as inside brackets)
+                found = self.prop()
+                return ("cls", e == 80, close_case(found) if self.fi else found)
             if e >= 0 and chr(e) in "dws":
                 return ("cls", False, self.named_ranges(chr(e)))
             if e >= 0 and chr(e) in "DWS":
@@ -408,6 +410,7 @@ class Parser:
             negated = True
             self.pos += 1
         ranges = []
+        post = []  # properties: closed over case (when (?i)) and complemented by \P before they join, and not closed again
         first = True
         while True:
             c = self.peek()
@@ -434,7 +437,9 @@ class Parser:
                 self.pos += 1
                 if e in (112, 80):
                     found = self.prop()
-                    ranges.extend(merged(True, found) if e == 80 else found)
+                    if self.fi:
+                        found = close_case(found)
+                    post.extend(merged(True, found) if e == 80 else found)
                     continue
                 if e >= 0 and chr(e) in "dws":
                     ranges.extend(self.named_ranges(chr(e)))
@@ -456,7 +461,7 @@ class Parser:
             ranges.append((lo, hi))
         if self.fi:
             ranges = close_case(ranges)
-        return ("cls", negated, ranges)
+        return ("cls", negated, ranges + post)
 
 
 def is_uword(ch):
@@ -692,7 +697,13 @@ CLASSES = ["[ab]", "[^a]", "[a-c]", "[^a-c]", "[\\d_]", "[é世]", "[a-é]", "[^
 ESCAPES = ["\\d", "\\w", "\\s", "\\D", "\\W", "\\S", "\\.", "\\n", "\\x61", "\\*", "\\(", "\\[", "\\\\", "\\p{L}", "\\p{Lu}", "\\P{L}", "\\pN", "\\p{Nd}"]
 
 
+# property escapes, bare and in brackets, for the case flag to meet (`(?i)\p{Lu}` closes the set over case, `\P` complements the closed set)
+PROPS = ["\\p{Lu}", "\\p{Ll}", "\\P{Lu}", "\\P{Ll}", "\\p{L}", "\\P{L}", "\\pN", "\\PN", "\\p{Nd}", "[\\p{Lu}]", "[\\p{Ll}x]", "[\\P{Lu}]", "[\\P{Ll}b]", "[^\\p{Lu}]", "[^\\P{Ll}]", "[\\p{Lu}\\d]", "[\\P{Lu}\\d_]", "[\\p{Ll}\\P{Lu}]"]
+
+
 def gen_atom(rng, depth):
+    if rng.random() < 0.10:
+        return rng.choice(PROPS)
     r = rng.random()
     if r < 0.34:
         c = rng.choice(ATOMS)
@@ -754,7 +765,7 @@ def gen_pattern(rng, depth=3):
     NAMES[0] = 0
     flags = ""
     if rng.random() < 0.3:
-        flags = rng.choice(["(?i)", "(?m)", "(?s)", "(?u)", "(?im)", "(?is)", "(?iu)", "(?mu)"])
+        flags = rng.choice(["(?i)", "(?i)", "(?i)", "(?m)", "(?s)", "(?u)", "(?im)", "(?is)", "(?iu)", "(?mu)"])
     return flags + gen_alt(rng, depth)
 
 
