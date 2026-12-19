@@ -116,6 +116,22 @@ dma_base+0xE000+((idx-4).to[U64]()*0x400)
 fn hub_intr_ring_pa(dma_base:U64,hub_idx:Int)->U64{
 dma_base+0xF000+((hub_idx&3).to[U64]()*0x400)
 }
+/// Log tag for the enumeration steps that failed: empty when none did, else ` XHCI_ENUM_ERR step=a,b`.
+fn enum_err_tag(errs:List[Str])->Str{
+if errs.len()==0{
+return ""
+}
+var out=" XHCI_ENUM_ERR step="
+var i=0
+while i<errs.len(){
+if i>0{
+out="{out},"
+}
+out="{out}{errs[i]}"
+i+=1
+}
+out
+}
 struct UsbCandidate{
 root_port:U8
 route_string:U32
@@ -692,12 +708,16 @@ var cand_idx=0
 var alloc_idx=0
 var hubs_seen=0
 var last_slot_id:U8=0
+var enum_errs:List[Str]=[]
 while cand_idx<queue.len()and alloc_idx<8{
 let cand=queue[cand_idx]
 cand_idx+=1
 let es=match submit_cmd(cmd_ring_pa,cmd_idx,cmd_cyc,db_base,ev_ring_pa,ir0,ev_idx,ev_cyc,0,xhci.TRB_TYPE_ENABLE_SLOT,0,acpi_sum){
 ok(r)=>r
-err(_)=>break
+err(_)=>{
+enum_errs.push("enable_slot")
+break
+}
 }
 let slot_id=es.0.slot_id
 cmd_idx=es.1
@@ -705,6 +725,7 @@ cmd_cyc=es.2
 ev_idx=es.3
 ev_cyc=es.4
 if slot_id==0{
+enum_errs.push("enable_slot_zero")
 continue
 }
 last_slot_id=slot_id
@@ -736,6 +757,7 @@ ev_idx=ad.3
 ev_cyc=ad.4
 }
 err(_)=>{
+enum_errs.push("address_device")
 let _=submit_cmd(cmd_ring_pa,cmd_idx,cmd_cyc,db_base,ev_ring_pa,ir0,ev_idx,ev_cyc,0,xhci.TRB_TYPE_DISABLE_SLOT,(slot_id.to[U32]()<<24),acpi_sum)
 continue
 }
@@ -754,6 +776,7 @@ ev_idx=gd.2
 ev_cyc=gd.3
 }
 err(_)=>{
+enum_errs.push("get_device_desc")
 match submit_cmd(cmd_ring_pa,cmd_idx,cmd_cyc,db_base,ev_ring_pa,ir0,ev_idx,ev_cyc,0,xhci.TRB_TYPE_DISABLE_SLOT,(slot_id.to[U32]()<<24),acpi_sum){
 ok(ds)=>{
 cmd_idx=ds.1
@@ -761,7 +784,9 @@ cmd_cyc=ds.2
 ev_idx=ds.3
 ev_cyc=ds.4
 }
-err(_)=>{}
+err(_)=>{
+enum_errs.push("disable_slot")
+}
 }
 continue
 }
@@ -778,7 +803,10 @@ ep0_cyc=gc1.1
 ev_idx=gc1.2
 ev_cyc=gc1.3
 }
-err(_)=>{continue}
+err(_)=>{
+enum_errs.push("get_config_hdr")
+continue
+}
 }
 let wtotal=r8(ctrl_buf_pa+2).to[U16]()|(r8(ctrl_buf_pa+3).to[U16]()<<8)
 let cfg_len:U16=if wtotal<9{9}else if wtotal>256{256}else{wtotal}
@@ -790,7 +818,10 @@ ep0_cyc=gc2.1
 ev_idx=gc2.2
 ev_cyc=gc2.3
 }
-err(_)=>{continue}
+err(_)=>{
+enum_errs.push("get_config")
+continue
+}
 }
 var cfg_bytes:List[U8]=[]
 var ci=0
@@ -818,7 +849,9 @@ ep0_cyc=si.1
 ev_idx=si.2
 ev_cyc=si.3
 }
-err(_)=>{}
+err(_)=>{
+enum_errs.push("set_idle")
+}
 }
 // Configure Interrupt IN Endpoint (xHCI 1.2 §4.3.5, §4.6.6, §6.2.3)
 zero_pages(in_ctx_pa,1)
@@ -856,7 +889,7 @@ w64(state_pa+(ST_EV_IDX*8).to[U64](),ev_idx.to[U64]())
 w64(state_pa+(ST_EV_CYCLE*8).to[U64](),if ev_cyc{1}else{0})
 w64(state_pa+(ST_INTR_IDX*8).to[U64](),iadv.0.to[U64]())
 w64(state_pa+(ST_INTR_CYCLE*8).to[U64](),if iadv.1{1}else{0})
-return ok(("XHCI_READY_OK XHCI_HID_KBD_OK slot={slot_id} port={cand.root_port} route=0x{cand.route_string.hex()} ep=0x{hid_ep.ep_addr.hex()} dci={hid_ep.ep_dci} ports={connected} hubs={hubs_seen} scratch={max_scratch}{vtd_tag}{intel_mux_tag}",state_pa))
+return ok(("XHCI_READY_OK XHCI_HID_KBD_OK slot={slot_id} port={cand.root_port} route=0x{cand.route_string.hex()} ep=0x{hid_ep.ep_addr.hex()} dci={hid_ep.ep_dci} ports={connected} hubs={hubs_seen} scratch={max_scratch}{vtd_tag}{intel_mux_tag}{enum_err_tag(enum_errs)}",state_pa))
 }
 err(_)=>{}
 }
@@ -874,7 +907,9 @@ ev_idx=r.2
 ev_cyc=r.3
 h_ok=true
 }
-err(_)=>{}
+err(_)=>{
+enum_errs.push("hub_set_config")
+}
 }
 if h_ok{
 let hdesc_type:U16=if cand.speed>=4{xhci.USB_DESC_SS_HUB.to[U16]()}else{xhci.USB_DESC_HUB.to[U16]()}
@@ -923,7 +958,9 @@ cmd_cyc=hce.2
 ev_idx=hce.3
 ev_cyc=hce.4
 }
-err(_)=>{}
+err(_)=>{
+enum_errs.push("hub_configure_ep")
+}
 }
 // Power all downstream hub ports (USB 2.0 §11.24.2.7)
 var hp=1
@@ -935,7 +972,9 @@ ep0_cyc=pp.1
 ev_idx=pp.2
 ev_cyc=pp.3
 }
-err(_)=>{}
+err(_)=>{
+enum_errs.push("hub_port_power")
+}
 }
 hp+=1
 }
@@ -961,7 +1000,9 @@ ep0_cyc=pr.1
 ev_idx=pr.2
 ev_cyc=pr.3
 }
-err(_)=>{}
+err(_)=>{
+enum_errs.push("hub_port_reset")
+}
 }
 var rw=0
 while rw<20{
@@ -978,7 +1019,10 @@ if(pc2&xhci.HUB_PORT_CHG_RESET)!=0 or(ps2&xhci.HUB_PORT_STAT_ENABLE)!=0{
 break
 }
 }
-err(_)=>{break}
+err(_)=>{
+enum_errs.push("hub_reset_poll")
+break
+}
 }
 rw+=1
 }
@@ -989,7 +1033,9 @@ ep0_cyc=cf.1
 ev_idx=cf.2
 ev_cyc=cf.3
 }
-err(_)=>{}
+err(_)=>{
+enum_errs.push("hub_clear_reset")
+}
 }
 match ep0_control_xfer(cur_ep0_ring,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0xA3,xhci.USB_REQ_GET_STATUS,0,hp.to[U16](),4,ctrl_buf_pa,true,acpi_sum){
 ok(gs3)=>{
@@ -1013,28 +1059,40 @@ tt_port_num:c_tt.1,
 tt_mtt:c_tt.2,
 })
 }
-err(_)=>{}
+err(_)=>{
+enum_errs.push("hub_route")
 }
 }
 }
-err(_)=>{}
+}
+err(_)=>{
+enum_errs.push("hub_port_status2")
 }
 }
 }
-err(_)=>{}
+}
+err(_)=>{
+enum_errs.push("hub_port_status")
+}
 }
 hp+=1
 }
 hubs_seen+=1
 }
-err(_)=>{}
-}
-}
-err(_)=>{}
+err(_)=>{
+enum_errs.push("hub_desc_parse")
 }
 }
 }
-err(_)=>{}
+err(_)=>{
+enum_errs.push("hub_desc_read")
+}
+}
+}
+}
+err(_)=>{
+enum_errs.push("hub_cfg_parse")
+}
 }
 continue
 }
@@ -1046,9 +1104,12 @@ cmd_cyc=ds.2
 ev_idx=ds.3
 ev_cyc=ds.4
 }
-err(_)=>{}
+err(_)=>{
+enum_errs.push("disable_slot")
+}
 }
 }
 w32(op+xhci.XHCI_OP_USBCMD,r32(op+xhci.XHCI_OP_USBCMD)&~xhci.XHCI_CMD_RS)
-ok(("XHCI_READY_OK slot={last_slot_id} ports={connected} hubs={hubs_seen} scratch={max_scratch} kbd=none{vtd_tag}{intel_mux_tag}",0))
+let none_why=if enum_errs.len()==0{" cause=no_kbd_device"}else{" cause=failed"}
+ok(("XHCI_READY_OK slot={last_slot_id} ports={connected} hubs={hubs_seen} scratch={max_scratch} kbd=none{none_why}{vtd_tag}{intel_mux_tag}{enum_err_tag(enum_errs)}",0))
 }
