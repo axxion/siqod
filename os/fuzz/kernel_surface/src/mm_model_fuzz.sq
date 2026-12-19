@@ -1,0 +1,406 @@
+// Model-based differential fuzzer for Physical Memory Manager (`mm.buddy`),
+// 4-level PML4 page tables (`arch_x86.pml4`), Virtual Memory Manager (`proc_vm.vmm`),
+// and multi-process isolation (`proc_vm.proc`).
+use arch_x86.pml4
+use mm.buddy
+use cap.policy
+use kernel_core.sched
+use proc_vm.vmm
+use proc_vm.proc
+use pkg.prng
+@derive(Eq,Show)
+struct RefPage{
+phys:U64
+writable:Bool
+executable:Bool
+user:Bool
+is_huge_2m:Bool
+}
+/// Differential model fuzzer for BuddyPmm: compares every alloc/free/coalesce/scrub step
+/// against a flat per-frame ownership reference array.
+pub fn run_buddy_model_fuzz(seed:U64,max_order:Int,iters:Int)->Int{
+var r=prng.new_rng(seed)
+let base:U64=0x00200000
+var pm=buddy.new_buddy(base,max_order).unwrap()
+let total=pm.total_pages
+let bytes_per_frame=8
+var ram:List[U8]=[]
+var bi=0
+while bi<total*bytes_per_frame{
+ram.push(0)
+bi+=1
+}
+// Reference model: flat frame ownership array (0 = free, >0 = block id)
+var ref_owner:List[Int]=[]
+var fi=0
+while fi<total{
+ref_owner.push(0)
+fi+=1
+}
+var ref_used=0
+var next_bid=1
+// Live blocks: (phys, frame_idx, order, block_id)
+var held:List[(U64,Int,Int,Int)]=[]
+var ops_ok=0
+var step=0
+while step<iters{
+let action=prng.next_range(mut r,10)
+if action<5{
+// Allocate random order (including invalid negative/too-large orders occasionally)
+let ord=if prng.next_range(mut r,12)==0{
+if(prng.next_u64(mut r)&1)==0{-1}else{max_order+1}
+}else{
+prng.next_int(mut r,max_order+1)
+}
+match buddy.alloc(mut pm,ord){
+ok(phys)=>{
+assert ord>=0 and ord<=max_order
+let pages=1<<ord
+assert phys>=base
+let diff=phys-base
+assert(diff&(buddy.PAGE_SIZE-1))==0
+let fidx=(diff>>12).to[Int]()
+assert fidx>=0 and fidx+pages<=total
+// Alignment check: buddy block of order k must be aligned to 2^k pages
+assert(fidx&(pages-1))==0
+// Reference check: NONE of the frames may already be owned (zero aliasing!)
+var k=0
+while k<pages{
+assert ref_owner[fidx+k]==0
+// Zero-on-Free check: freshly allocated frames must be all zeros in backing RAM
+var b=0
+while b<bytes_per_frame{
+assert ram[(fidx+k)*bytes_per_frame+b]==0
+// Poison with non-zero secret byte to verify scrubbing on free
+ram[(fidx+k)*bytes_per_frame+b]=((next_bid+k)&0xFE|1).to[U8]()
+b+=1
+}
+ref_owner[fidx+k]=next_bid
+k+=1
+}
+ref_used+=pages
+held.push((phys,fidx,ord,next_bid))
+next_bid+=1
+ops_ok+=1
+}
+err(_)=>{}
+}
+}else if action<8 and not held.is_empty(){
+// Free a random held block and verify zero-on-free scrubbing
+let idx=prng.next_int(mut r,held.len())
+let blk=held.remove(idx)
+let pages=1<<blk.2
+let freed=buddy.free_with_scrub(mut pm,blk.0,mut ram,bytes_per_frame).unwrap()
+assert freed==pages
+var k=0
+while k<pages{
+assert ref_owner[blk.1+k]==blk.3
+ref_owner[blk.1+k]=0
+var b=0
+while b<bytes_per_frame{
+assert ram[(blk.1+k)*bytes_per_frame+b]==0
+b+=1
+}
+k+=1
+}
+ref_used-=pages
+// Immediate double-free MUST fail
+assert buddy.free(mut pm,blk.0).is_err()
+ops_ok+=1
+}else{
+// Adversarial frees: below base, unaligned, out-of-range, or interior frame of held block
+let bad_kind=prng.next_range(mut r,4)
+if bad_kind==0{
+assert buddy.free(mut pm,base-4096).is_err()
+}else if bad_kind==1{
+assert buddy.free(mut pm,base+123).is_err()
+}else if bad_kind==2{
+assert buddy.free(mut pm,base+total.to[U64]()*4096).is_err()
+}else if not held.is_empty(){
+let blk=held[prng.next_int(mut r,held.len())]
+if blk.2>0{
+// Interior frame of a multi-page block must be rejected
+assert buddy.free(mut pm,blk.0+4096).is_err()
+}
+}
+}
+// Conservation invariant after every single step
+assert pm.used_pages==ref_used
+assert buddy.free_pages(pm)==total-ref_used
+step+=1
+}
+// Free all remaining blocks and verify zero frame leak + full coalesce to 1 max_order block
+while not held.is_empty(){
+let blk=held.pop().unwrap()
+let freed=buddy.free_with_scrub(mut pm,blk.0,mut ram,bytes_per_frame).unwrap()
+assert freed==(1<<blk.2)
+ref_used-=freed
+}
+assert ref_used==0
+assert pm.used_pages==0
+assert buddy.free_pages(pm)==total
+assert pm.free_lists[max_order].len()==1
+ops_ok
+}
+fn ref_check_access(ref_map:Map[U64,RefPage],va:U64,is_user:Bool,is_write:Bool,is_exec:Bool,smep:Bool,smap:Bool)->Opt[U64]{
+if not pml4.is_canonical(va){
+return none
+}
+let page_va=va&~(vmm.PAGE_4K-1)
+let off=va&(vmm.PAGE_4K-1)
+match ref_map.get(page_va){
+none=>none
+some(rp)=>{
+if is_user and not rp.user{
+return none
+}
+if not is_user and rp.user{
+if is_exec and smep{
+return none
+}
+if not is_exec and smap{
+return none
+}
+}
+if is_exec and not rp.executable{
+return none
+}
+if is_write and not rp.writable{
+return none
+}
+some(rp.phys+off)
+}
+}
+}
+/// Differential model fuzzer for VMM + PML4 (`proc_vm.vmm`, `arch_x86.pml4`, `mm.buddy`):
+/// compares random map_4k / map_2m / unmap_4k_and_free / demand-zero #PF / check_access
+/// sequences against a simple flat reference page table.
+pub fn run_vmm_model_fuzz(seed:U64,iters:Int)->Int{
+var r=prng.new_rng(seed)
+// Order 10 = 1024 x 4 KiB pages = 4 MiB pool starting at 2 MiB-aligned 0x200000
+var pm=buddy.new_buddy(0x200000,10).unwrap()
+var aspace=vmm.new_address_space(0x100000).unwrap()
+var ref_map:Map[U64,RefPage]=Map.new()
+var mapped_4k_vas:List[U64]=[]
+var ref_used_pages=0
+// Candidate virtual page pool: mix of user pages and kernel higher-half pages
+let user_base:U64=0x0000000000400000
+let kern_base:U64=0xFFFF800000400000
+// Register one user demand-zero VMA (4 pages at 0x00800000..0x00803000)
+let dz_base:U64=0x0000000000800000
+vmm.add_demand_zero_vma(mut aspace,dz_base,4,true,true).unwrap()
+var ops=0
+var step=0
+while step<iters{
+let action=prng.next_range(mut r,10)
+if action<3{
+// Map a 4 KiB page (user or kernel, random perms including W^X attempts)
+let is_user=(prng.next_u64(mut r)&1)==0
+let slot=prng.next_range(mut r,32)
+let va=(if is_user{user_base}else{kern_base})+slot*vmm.PAGE_4K
+let wr=(prng.next_u64(mut r)&1)==0
+let ex=(prng.next_u64(mut r)&2)!=0
+let perms=pml4.PagePerms{writable:wr,executable:ex,user:is_user,no_cache:false,write_through:false,global:not is_user}
+match buddy.alloc(mut pm,0){
+ok(phys)=>{
+let mres=vmm.map_4k(mut aspace,va,phys,perms)
+let already=ref_map.contains(va)
+if wr and ex{
+// W^X MUST always be rejected!
+assert mres.is_err()
+let _=buddy.free(mut pm,phys).unwrap()
+}else if already{
+// Duplicate mapping MUST be rejected!
+assert mres.is_err()
+let _=buddy.free(mut pm,phys).unwrap()
+}else{
+assert mres.is_ok()
+ref_map.insert(va,RefPage{phys:phys,writable:wr,executable:ex,user:is_user,is_huge_2m:false})
+mapped_4k_vas.push(va)
+ref_used_pages+=1
+ops+=1
+}
+}
+err(_)=>{}
+}
+}else if action==3{
+// Unmap a 4 KiB page and free its frame
+if not mapped_4k_vas.is_empty(){
+let idx=prng.next_int(mut r,mapped_4k_vas.len())
+let va=mapped_4k_vas.remove(idx)
+let rp=ref_map.get(va).unwrap()
+let freed_phys=vmm.unmap_4k_and_free(mut aspace,mut pm,va).unwrap()
+assert freed_phys==rp.phys
+let _=ref_map.remove(va)
+ref_used_pages-=1
+// Immediate translate & second unmap MUST fail
+assert pml4.translate(aspace.pt,va).is_err()
+assert vmm.unmap_4k_and_free(mut aspace,mut pm,va).is_err()
+ops+=1
+}
+}else if action==4{
+// Try mapping a 2 MiB huge page at 0xFFFF800000600000 (disjoint from 4K pool)
+let hva:U64=0xFFFF800000600000
+if not ref_map.contains(hva){
+match buddy.alloc_2m(mut pm){
+ok(hphys)=>{
+vmm.map_2m(mut aspace,hva,hphys,pml4.kernel_rw()).unwrap()
+// Record representative pages (first, middle, last) in ref_map
+ref_map.insert(hva,RefPage{phys:hphys,writable:true,executable:false,user:false,is_huge_2m:true})
+ref_used_pages+=512
+// Attempting to unmap a 2M huge page via unmap_4k MUST fail
+assert pml4.unmap_4k(mut aspace.pt,hva).is_err()
+// Attempting to map a 4K page inside the 2M huge page MUST fail
+assert pml4.map_4k(mut aspace.pt,hva+4096,0x200000,pml4.kernel_rw()).is_err()
+ops+=1
+}
+err(_)=>{}
+}
+}
+}else if action==5{
+// Trigger a demand-zero page fault in [dz_base, dz_base + 4*4K) or outside
+let slot=prng.next_range(mut r,6)
+let cr2=dz_base+slot*vmm.PAGE_4K+prng.next_range(mut r,4096)
+let page_va=cr2&~(vmm.PAGE_4K-1)
+let is_user=(prng.next_u64(mut r)&1)==0
+let is_write=(prng.next_u64(mut r)&2)!=0
+let is_exec=(prng.next_u64(mut r)&4)!=0
+let err_code:U64=(if is_write{2}else{0})|(if is_user{4}else{0})|(if is_exec{16}else{0})
+let dec=vmm.handle_page_fault(mut aspace,mut pm,cr2,err_code)
+match dec{
+DemandZeroMapped(phys)=>{
+// Must only happen for user non-exec faults inside [0..4) when not already mapped
+assert is_user and not is_exec and slot<4
+assert not ref_map.contains(page_va)
+ref_map.insert(page_va,RefPage{phys:phys,writable:true,executable:false,user:true,is_huge_2m:false})
+mapped_4k_vas.push(page_va)
+ref_used_pages+=1
+ops+=1
+}
+KillUserProcess(_,_)=>{
+assert is_user
+}
+KernelPanic(_,_)=>{
+assert not is_user
+}
+}
+}else if action==6{
+// Adversarial invalid mappings: non-canonical, unaligned, W^X
+assert pml4.map_4k(mut aspace.pt,0x0000800000000000,0x200000,pml4.user_rw()).is_err()
+assert pml4.map_4k(mut aspace.pt,0x00400001,0x200000,pml4.user_rw()).is_err()
+let wx=pml4.PagePerms{writable:true,executable:true,user:true,no_cache:false,write_through:false,global:false}
+assert pml4.map_4k(mut aspace.pt,0x00500000,0x200000,wx).is_err()
+}else{
+// Differential check_access oracle on mapped & unmapped addresses across Ring 0/3, R/W/X, SMEP/SMAP
+let probe_kind=prng.next_range(mut r,3)
+let va=if probe_kind==0 and not mapped_4k_vas.is_empty(){
+mapped_4k_vas[prng.next_int(mut r,mapped_4k_vas.len())]+prng.next_range(mut r,4096)
+}else if probe_kind==1{
+kern_base+prng.next_range(mut r,32)*vmm.PAGE_4K+prng.next_range(mut r,4096)
+}else{
+user_base+prng.next_range(mut r,32)*vmm.PAGE_4K+prng.next_range(mut r,4096)
+}
+let is_user=(prng.next_u64(mut r)&1)==0
+let is_write=(prng.next_u64(mut r)&2)!=0
+let is_exec=(prng.next_u64(mut r)&4)!=0
+let smep=(prng.next_u64(mut r)&8)!=0
+let smap=(prng.next_u64(mut r)&16)!=0
+let got=vmm.check_access(aspace,va,is_user,is_write,is_exec,smep,smap)
+let want=ref_check_access(ref_map,va,is_user,is_write,is_exec,smep,smap)
+match want{
+some(pa)=>{
+assert got==ok(pa)
+// Ring 3 MUST NEVER be granted access to a kernel higher-half address!
+if is_user{
+assert va<0x0000800000000000
+}
+}
+none=>{
+assert got.is_err()
+}
+}
+ops+=1
+}
+// Frame conservation check on every step
+assert pm.used_pages==ref_used_pages
+step+=1
+}
+// Release all frames and verify ZERO frame leak!
+let freed=vmm.release_all_frames(mut aspace,mut pm)
+assert freed==ref_used_pages
+assert pm.used_pages==0
+assert buddy.free_pages(pm)==pm.total_pages
+ops
+}
+/// Multi-process isolation & fork-like fuzz: spawn processes, verify disjoint physical frames,
+/// crash subset of processes via Ring 3 #PF, and verify zero cross-process leakage or frame leaks.
+pub fn run_multiprocess_isolation_fuzz(seed:U64,rounds:Int)->Int{
+var r=prng.new_rng(seed)
+var pm=buddy.new_buddy(0x200000,7).unwrap()
+let elf=proc.sample_ring3_elf()
+var verified=0
+var round=0
+while round<rounds{
+var tbl=proc.new_proc_table()
+let nprocs=2+prng.next_int(mut r,4)
+var pids:List[Int]=[]
+var pi=0
+while pi<nprocs{
+let pid=proc.spawn_from_elf(mut tbl,mut pm,elf,[policy.EffectSpec.FsRead("/docs")],false,sched.QosClass.Interactive).unwrap()
+pids.push(pid)
+pi+=1
+}
+// Verify ALL physical frames across all processes are strictly disjoint (no process shares another's page!)
+var seen_phys:Set[U64]=Set.new()
+for p in tbl.procs{
+for pair in p.aspace.owned_frames{
+assert not seen_phys.contains(pair.1)
+seen_phys.insert(pair.1)
+}
+}
+assert seen_phys.len()==pm.used_pages
+// Crash random half of processes with Ring 3 faults; verify survivors remain intact & frames reclaimed
+var alive_pids:List[Int]=[]
+for pid in pids{
+if(prng.next_u64(mut r)&1)==0{
+// Ring 3 fault (NX or unmapped read)
+let ec:U64=if(prng.next_u64(mut r)&1)==0{21}else{4}
+let cr2:U64=if ec==21{0x402000}else{0x900000}
+let dec=proc.deliver_page_fault(mut tbl,mut pm,pid,cr2,ec).unwrap()
+match dec{
+KillUserProcess(_,_)=>{}
+DemandZeroMapped(_)|KernelPanic(_,_)=>assert false
+}
+}else{
+alive_pids.push(pid)
+}
+}
+// Surviving processes still Running and can read their own loaded bytes
+for apid in alive_pids{
+assert proc.proc_state(tbl,apid)==some(proc.ProcState.Running)
+assert proc.read_proc_byte(tbl,apid,0x401000)==ok(0x90)
+}
+assert pm.used_pages==alive_pids.len()*2
+// Crash remaining survivors to reclaim all frames and verify ZERO leak
+for apid in alive_pids{
+let _=proc.deliver_page_fault(mut tbl,mut pm,apid,0x900000,4).unwrap()
+}
+assert pm.used_pages==0
+assert buddy.free_pages(pm)==pm.total_pages
+verified+=1
+round+=1
+}
+verified
+}
+test"fuzz: BuddyPmm differential model across 1000 seeded alloc/free/coalesce/scrub steps"{
+let n=run_buddy_model_fuzz(0x51C0D05F10000001,6,1000)
+assert n>100
+}
+test"fuzz: VMM + PML4 differential model across 800 seeded map/unmap/huge/PF/access steps"{
+let n=run_vmm_model_fuzz(0x51C0D05F10000002,800)
+assert n>100
+}
+test"fuzz: Multi-process isolation, disjoint frames, and crash reclamation across 30 seeded rounds"{
+let n=run_multiprocess_isolation_fuzz(0x51C0D05F10000003,30)
+assert n==30
+}

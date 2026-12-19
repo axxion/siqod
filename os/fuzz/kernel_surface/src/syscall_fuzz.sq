@@ -1,0 +1,406 @@
+// Deterministic seeded fuzzer for all 34 syscalls, doorbell ops (1..38), AgentGate (28..31),
+// CSpace capability attenuation/ABA/revocation, and IPC message codec/channel state machine.
+use kernel_core.syscall
+use cap.cspace
+use cap.policy
+use ipc.msg
+use ipc.channel
+use pkg.prng
+pub fn all_defined_syscalls()->List[U64]{
+[
+syscall.SYS_EXIT,syscall.SYS_YIELD,syscall.SYS_IPC_SEND,syscall.SYS_IPC_RECV,
+syscall.SYS_CAP_DERIVE,syscall.SYS_CAP_REVOKE,syscall.SYS_VMO_MAP,syscall.SYS_VMO_UNMAP,
+syscall.SYS_SLEEP_NS,syscall.SYS_WRITE,syscall.SYS_PCI_READ,syscall.SYS_DEV_IO,
+syscall.SYS_DMA_INFO,syscall.SYS_DMA_ALLOC,syscall.SYS_IRQ_WAIT,syscall.SYS_FB_INFO,
+syscall.SYS_FB_MAP,syscall.SYS_FB_DAMAGE,syscall.SYS_INPUT_POLL,syscall.SYS_CLOCK_TICK,
+syscall.SYS_WAIT_NEXT_FRAME,syscall.SYS_SURF_CREATE,syscall.SYS_SURF_MAP,syscall.SYS_SURF_GRANT_RO,
+syscall.SYS_SURF_COMMIT,syscall.SYS_SURF_DESTROY,syscall.SYS_FOCUS_SET,syscall.SYS_CLIP_COPY,
+syscall.SYS_CLIP_PASTE,syscall.SYS_CLIP_ARM_PASTE,syscall.SYS_SURF_STATS,syscall.SYS_AGENT_SNAPSHOT,
+syscall.SYS_AGENT_ACT,syscall.SYS_AGENT_KILL_EPOCH
+]
+}
+fn check_pointer_invariants(num:U64,a0:U64,a1:U64,a2:U64,rc:U64){
+// Whenever validate_raw_syscall accepts a pointer-bearing syscall, verify the pointer is strictly
+// in canonical user space (never null, never >= USER_ADDR_LIMIT, never wrapping).
+if rc!=syscall.ERR_OK{
+return
+}
+if num==syscall.SYS_WRITE{
+assert a0!=0 and a0<syscall.USER_ADDR_LIMIT
+assert a1>=1 and a1<=syscall.MAX_IPC_INLINE
+assert a1<=syscall.USER_ADDR_LIMIT-a0
+}
+if num==syscall.SYS_IPC_SEND{
+assert a2<=syscall.MAX_IPC_INLINE
+if a2>0{
+assert a1!=0 and a1<syscall.USER_ADDR_LIMIT
+assert a2<=syscall.USER_ADDR_LIMIT-a1
+}
+}
+if num==syscall.SYS_IPC_RECV{
+assert a2<=syscall.MAX_IPC_INLINE
+if a2>0{
+assert a1!=0 and a1<syscall.USER_ADDR_LIMIT
+assert a2<=syscall.USER_ADDR_LIMIT-a1
+}
+}
+if num==syscall.SYS_VMO_MAP{
+assert a1!=0 and a1<syscall.USER_ADDR_LIMIT and(a1&4095)==0
+assert syscall.PAGE_4K<=syscall.USER_ADDR_LIMIT-a1
+// W^X invariant: writable (bit 0) and executable (bit 1) may never both be set
+assert(a2&3)!=3 and(a2&~3)==0
+}
+if num==syscall.SYS_VMO_UNMAP{
+assert a0!=0 and a0<syscall.USER_ADDR_LIMIT and(a0&4095)==0
+assert syscall.PAGE_4K<=syscall.USER_ADDR_LIMIT-a0
+}
+if num==syscall.SYS_DMA_ALLOC{
+assert a0>=1 and a0<=64
+if a1!=0{
+assert a1<syscall.USER_ADDR_LIMIT and(a1&4095)==0
+assert a0*syscall.PAGE_4K<=syscall.USER_ADDR_LIMIT-a1
+}
+}
+if num==syscall.SYS_FB_INFO{
+assert syscall.check_user_same_page_nopanic(a0,40)
+}
+if num==syscall.SYS_INPUT_POLL{
+assert syscall.check_user_same_page_nopanic(a0,32)
+}
+if num==syscall.SYS_CLIP_COPY or num==syscall.SYS_CLIP_PASTE{
+assert a1>=1 and a1<=syscall.MAX_IPC_INLINE
+assert syscall.check_user_same_page_nopanic(a0,a1)
+}
+if num==syscall.SYS_SURF_STATS{
+assert syscall.check_user_same_page_nopanic(a0,32)
+}
+if num==syscall.SYS_AGENT_SNAPSHOT{
+assert syscall.check_user_same_page_nopanic(a0,64)
+}
+}
+/// Fuzz all 34 syscalls + invalid syscall numbers across `iters` deterministic steps.
+pub fn run_syscall_fuzz(seed:U64,iters:Int)->Int{
+var r=prng.new_rng(seed)
+let syscalls=all_defined_syscalls()
+assert syscalls.len()==34
+var ok_count=0
+var i=0
+while i<iters{
+let mode=prng.next_range(mut r,10)
+let num=if mode<8{
+syscalls[prng.next_int(mut r,syscalls.len())]
+}else if mode==8{
+// Edge / gap syscall numbers: 9, 35, 36, 99, 255
+let bad_nums:List[U64]=[9,35,36,99,255,0x7FFFFFFFFFFFFFFF,0x8000000000000000,0xFFFFFFFFFFFFFFFF]
+bad_nums[prng.next_int(mut r,bad_nums.len())]
+}else{
+prng.next_u64(mut r)
+}
+let a0=if(i&1)==0{prng.gen_adv_ptr(mut r)}else{prng.gen_adv_u64(mut r)}
+let a1=if(i&2)==0{prng.gen_adv_ptr(mut r)}else{prng.gen_adv_u64(mut r)}
+let a2=prng.gen_adv_u64(mut r)
+let a3=if num==syscall.SYS_IPC_SEND{prng.gen_adv_handle(mut r)}else{prng.gen_adv_u64(mut r)}
+let rc=syscall.validate_raw_syscall(num,a0,a1,a2,a3)
+assert rc==syscall.ERR_OK or rc==syscall.ERR_EFAULT or rc==syscall.ERR_EINVAL or rc==syscall.ERR_ENOSYS
+check_pointer_invariants(num,a0,a1,a2,rc)
+let dec=syscall.decode_syscall(syscall.RawSyscall{num:num,a0:a0,a1:a1,a2:a2,a3:a3})
+if rc!=syscall.ERR_OK{
+assert dec.is_err()
+}else{
+assert dec.is_ok()
+let _req=syscall.required_right(dec.unwrap())
+ok_count+=1
+}
+// Verify syscall_abi_spec agrees with ERR_ENOSYS
+if rc==syscall.ERR_ENOSYS{
+assert syscall.syscall_abi_spec(num).is_none()
+}else{
+assert syscall.syscall_abi_spec(num).is_some()
+}
+i+=1
+}
+ok_count
+}
+/// Fuzz doorbell ops 1..38 + AgentGate ops 28..31 + out-of-range ops and CSpace ABA/attenuation/epoch races.
+pub fn run_doorbell_and_agentgate_fuzz(seed:U64,iters:Int)->Int{
+var r=prng.new_rng(seed)
+// 1. Every op in 1..=38 must have a defined capability requirement; 0 and >=39 must return err("ENOSYS")
+var op:U64=1
+while op<=38{
+assert cspace.op_required(op).is_ok()
+op+=1
+}
+assert cspace.op_required(0).is_err()
+assert cspace.op_required(39).is_err()
+assert cspace.op_required(0x8000000000000000).is_err()
+assert cspace.op_required(0xFFFFFFFFFFFFFFFF).is_err()
+// 2. AgentGate epoch & capability race-like fuzzing:
+// Maintain a simulated kill_epoch and CSpace slots; randomly read, act, bump kill_epoch,
+// revoke, re-mint, and attempt stale-epoch / stale-generation / wrong-kind calls.
+var cs=cspace.new_cspace()
+var kill_epoch:U64=1
+var live_handles:List[(cspace.CapHandle,U64,U64,U64)]=[]
+var revoked_handles:List[cspace.CapHandle]=[]
+var checked=0
+var step=0
+while step<iters{
+let action=prng.next_range(mut r,7)
+if action==0 and live_handles.len()<16{
+// Mint an AgentReadCap, AgentActCap, Surface, or Device cap at current or stale epoch
+let ep=if prng.next_range(mut r,3)==0 and kill_epoch>1{kill_epoch-1}else{kill_epoch}
+let kind_sel=prng.next_range(mut r,4)
+if kind_sel==0{
+let h=cspace.insert(mut cs,cspace.CapKind.AgentReadCap(ep.to[Int]()),cspace.RIGHT_READ|cspace.RIGHT_DERIVE)
+live_handles.push((h,cspace.KIND_AGENT_READ,ep,1|16))
+}else if kind_sel==1{
+let h=cspace.insert(mut cs,cspace.CapKind.AgentActCap(ep.to[Int]()),cspace.RIGHT_WRITE|cspace.RIGHT_DERIVE)
+live_handles.push((h,cspace.KIND_AGENT_ACT,ep,2|16))
+}else if kind_sel==2{
+let sid=prng.next_range(mut r,32)
+let h=cspace.insert(mut cs,cspace.CapKind.Surface(sid.to[Int]()),cspace.RIGHT_READ|cspace.RIGHT_WRITE|cspace.RIGHT_DERIVE)
+live_handles.push((h,cspace.KIND_SURFACE,sid,3|16))
+}else{
+let bdf=prng.next_range(mut r,64)
+let h=cspace.insert(mut cs,cspace.CapKind.Device(bdf.to[Int]()),cspace.RIGHT_READ|cspace.RIGHT_DERIVE)
+live_handles.push((h,cspace.KIND_DEVICE,bdf,1|16))
+}
+}else if action==1 and not live_handles.is_empty(){
+// Attempt attenuation or escalation via derive
+let idx=prng.next_int(mut r,live_handles.len())
+let entry=live_handles[idx]
+let req_rts=(prng.next_u64(mut r)&63).to[U32]()
+let dres=cspace.derive(mut cs,entry.0,req_rts)
+match dres{
+ok(ch)=>{
+let ce=cspace.lookup(cs,ch,0).unwrap()
+// Must never escalate beyond parent's rights
+assert(ce.rights.to[U64]()&~entry.3)==0
+live_handles.push((ch,entry.1,entry.2,ce.rights.to[U64]()))
+}
+err(_)=>{
+// Rejected either because parent lacks RIGHT_DERIVE or requested rights exceed parent
+let parent_e=cspace.lookup(cs,entry.0,0).unwrap()
+assert(parent_e.rights&cspace.RIGHT_DERIVE)==0 or((req_rts&cspace.RIGHTS_ALL)&~parent_e.rights)!=0
+}
+}
+}else if action==2 and not live_handles.is_empty(){
+// Revoke a random live handle
+let idx=prng.next_int(mut r,live_handles.len())
+let entry=live_handles.remove(idx)
+cspace.revoke(mut cs,entry.0).unwrap()
+revoked_handles.push(entry.0)
+// Immediate lookup MUST fail
+assert cspace.lookup(cs,entry.0,0).is_err()
+}else if action==3{
+// Bump hardware kill_epoch (F12 kill-switch simulation)
+kill_epoch=kill_epoch.wrap_add(1)
+}else if action==4{
+// Verify EVERY revoked handle is still rejected (ABA protection even after slot reuse)
+for rh in revoked_handles{
+assert cspace.lookup(cs,rh,0).is_err()
+}
+// Also test forged handles with arbitrary slot/gen
+let fslot=prng.next_int(mut r,64)-8
+let fgen=prng.next_int(mut r,1000)
+let fh=cspace.CapHandle{slot:fslot,gen:fgen}
+if cspace.lookup(cs,fh,0).is_ok(){
+// If by coincidence we hit a live slot+gen, verify it actually exists in live_handles
+var found=false
+for lh in live_handles{
+if lh.0.slot==fslot and lh.0.gen==fgen{
+found=true
+break
+}
+}
+assert found
+}
+}else if action==5{
+// Check AgentGate ops 28..31 against every live handle using check_slot_nopanic
+for lh in live_handles{
+let ag_op:U64=28+prng.next_range(mut r,4)
+let req=cspace.op_required(ag_op).unwrap()
+let allowed=cspace.check_slot_nopanic(1,lh.0.gen.to[U64](),lh.0.gen.to[U64](),lh.1,req.0,lh.2,kill_epoch,lh.3,req.1)
+// Stale epoch MUST NEVER be allowed!
+if lh.2!=kill_epoch and lh.2!=cspace.OBJ_ANY{
+assert not allowed
+}
+// Wrong kind MUST NEVER be allowed!
+if lh.1!=req.0{
+assert not allowed
+}
+// Insufficient rights MUST NEVER be allowed!
+if(lh.3&req.1)!=req.1{
+assert not allowed
+}
+checked+=1
+}
+}else{
+// Fuzz focus_set_sid_valid and surf_grant_target_allowed
+let disp_pid=prng.next_range(mut r,20)
+let cur_pid=prng.next_range(mut r,20)
+let raw_tgt=prng.next_range(mut r,20)
+let resolve_zero=(prng.next_u64(mut r)&1)==0
+let ok_grant=syscall.surf_grant_target_allowed(disp_pid,cur_pid,raw_tgt,resolve_zero)
+if ok_grant{
+assert disp_pid!=0 and disp_pid<16
+assert cur_pid!=disp_pid
+let eff_tgt=if resolve_zero and raw_tgt==0{disp_pid}else{raw_tgt}
+assert eff_tgt==disp_pid and eff_tgt!=0 and eff_tgt!=cur_pid
+}
+let sid=prng.gen_adv_u64(mut r)
+let ok_focus=syscall.focus_set_sid_valid(sid)
+if ok_focus{
+assert sid<32 or sid==0xFFFFFFFF
+}
+checked+=1
+}
+step+=1
+}
+// Reclaim all remaining handles and verify zero active slots remain (no capability slot leak!)
+while not live_handles.is_empty(){
+let entry=live_handles.pop().unwrap()
+cspace.revoke(mut cs,entry.0).unwrap()
+}
+for slot in cs.slots{
+assert not slot.active
+}
+checked
+}
+/// Fuzz IPC binary wire codec (`ipc.msg.decode`) and stateful bounded `ipc.channel` operations.
+pub fn run_ipc_fuzz(seed:U64,iters:Int)->Int{
+var r=prng.new_rng(seed)
+var valid_decoded=0
+// 1. Random & mutated wire frames to ipc.msg.decode
+var i=0
+while i<iters{
+let mode=prng.next_range(mut r,3)
+var wire:List[U8]=[]
+if mode==0{
+// Pure random bytes (0..320)
+let n=prng.next_int(mut r,320)
+wire=prng.gen_bytes(mut r,n)
+}else{
+// Start from valid encoded message and corrupt bytes / truncate / append
+let ncaps=prng.next_int(mut r,5)
+var caps:List[msg.CapTransfer]=[]
+var ci=0
+while ci<ncaps{
+caps.push(msg.CapTransfer{slot:(prng.next_u64(mut r)&0xFFFFFFFF).to[U32](),gen:(prng.next_u64(mut r)&0xFFFFFFFF).to[U32]()})
+ci+=1
+}
+let plen=prng.next_int(mut r,65)
+let m=msg.IpcMsg{flags:(prng.next_u64(mut r)&3).to[U8](),opcode:(prng.next_u64(mut r)&0xFFFF).to[U32](),tx_id:(prng.next_u64(mut r)&0xFFFF).to[U16](),caps:caps,payload:prng.gen_bytes(mut r,plen)}
+wire=msg.encode(m).unwrap()
+if mode==1 and not wire.is_empty(){
+// Flip random byte or append/truncate
+let mut_kind=prng.next_range(mut r,3)
+if mut_kind==0{
+let pos=prng.next_int(mut r,wire.len())
+wire[pos]=(wire[pos].to[Int]()^0xFF).to[U8]()
+}else if mut_kind==1{
+wire.push(0xAA)
+}else{
+let _=wire.pop()
+}
+}
+}
+match msg.decode(wire){
+ok(dec)=>{
+assert dec.caps.len()<=msg.MAX_CAPS
+assert dec.payload.len()<=msg.MAX_PAYLOAD
+let re=msg.encode(dec).unwrap()
+assert re==wire
+valid_decoded+=1
+}
+err(_)=>{}
+}
+i+=1
+}
+// 2. Stateful channel differential check against a simple reference FIFO queue
+var ch=channel.new_channel(8).unwrap()
+var ref_q:List[msg.IpcMsg]=[]
+var ref_closed=false
+var step=0
+while step<iters{
+let op=prng.next_range(mut r,10)
+if op<5{
+let m=msg.IpcMsg{flags:0,opcode:step.to[U32](),tx_id:(step&0xFFFF).to[U16](),caps:[],payload:prng.gen_bytes(mut r,prng.next_int(mut r,16))}
+let res=channel.send(mut ch,m)
+if ref_closed or ref_q.len()>=8{
+assert res.is_err()
+}else{
+assert res.is_ok()
+ref_q.push(m)
+}
+}else if op<9{
+let res=channel.recv(mut ch)
+if ref_q.is_empty(){
+assert res.is_err()
+}else{
+let want=ref_q.remove(0)
+assert res==ok(want)
+}
+}else{
+channel.close(mut ch)
+ref_closed=true
+}
+assert ch.queue.len()==ref_q.len()
+step+=1
+}
+valid_decoded
+}
+test"fuzz: 2000 seeded adversarial raw syscalls across all 34 syscalls + gaps"{
+let ok_n=run_syscall_fuzz(0x51C0D05F00000001,2000)
+assert ok_n>0
+}
+test"fuzz: 1500 seeded doorbell ops 1..38, AgentGate epoch/cap races, and ABA protection"{
+let n=run_doorbell_and_agentgate_fuzz(0x51C0D05F00000002,1500)
+assert n>0
+}
+test"fuzz: 1000 seeded IPC wire codec mutations and channel differential model"{
+let n=run_ipc_fuzz(0x51C0D05F00000003,1000)
+assert n>0
+}
+test"fuzz: Agents Rule of Two policy lowering rejects forbidden triads across seeded combinations"{
+var r=prng.new_rng(0x51C0D05F00000004)
+var i=0
+while i<200{
+var effs:List[policy.EffectSpec]=[]
+var has_priv=false
+var has_untrusted=false
+var has_egress=false
+let n=prng.next_int(mut r,5)+1
+var j=0
+while j<n{
+let k=prng.next_range(mut r,6)
+if k==0{
+effs.push(policy.EffectSpec.FsRead("/secret"))
+has_priv=true
+}else if k==1{
+effs.push(policy.EffectSpec.AgentRead(1))
+has_priv=true
+}else if k==2{
+effs.push(policy.EffectSpec.UntrustedInput)
+has_untrusted=true
+}else if k==3{
+effs.push(policy.EffectSpec.Net("10.0.2.2"))
+has_untrusted=true
+has_egress=true
+}else if k==4{
+effs.push(policy.EffectSpec.FsWrite("/out"))
+has_egress=true
+}else{
+effs.push(policy.EffectSpec.AgentAct(1))
+has_egress=true
+}
+j+=1
+}
+let res=policy.lower_effects(effs,false)
+if has_priv and has_untrusted and has_egress{
+assert res.is_err()
+}else{
+assert res.is_ok()
+}
+i+=1
+}
+}

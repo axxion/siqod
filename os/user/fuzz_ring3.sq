@@ -1,0 +1,202 @@
+// SiqodOS G6 Ring 3 Kernel-Surface Fuzzer (`--target x86_64-none --base 0x8000400000`).
+// Runs deterministic seeded adversarial doorbell fuzzing (ops 0..40, AgentGate 28..31,
+// extreme U64 values 0/2^63/U64::MAX, path traversal, oversized lengths), verifies zero
+// silent acceptance and slice conservation, and supports Ring 3 -> Ring 0 fault probes.
+const IPC:U64=0x0000008000FF0000
+const ENOENT:U64=0xFFFFFFFFFFFFFFFE
+const EAGAIN:U64=0xFFFFFFFFFFFFFFF5
+const ENOMEM:U64=0xFFFFFFFFFFFFFFF4
+const EACCES:U64=0xFFFFFFFFFFFFFFF3
+const EINVAL:U64=0xFFFFFFFFFFFFFFEA
+const ENOSYS:U64=0xFFFFFFFFFFFFFFDA
+fn rng_step(s:U64)->U64{
+let x=s.wrap_add(0x9E3779B97F4A7C15)
+let y=(x^(x>>30)).wrap_mul(0xBF58476D1CE4E5B9)
+let z=(y^(y>>27)).wrap_mul(0x94D049BB133111EB)
+z^(z>>31)
+}
+fn adv_val(s:U64)->U64{
+let k=s%14
+if k==0{return 0}
+if k==1{return 1}
+if k==2{return 32}
+if k==3{return 128}
+if k==4{return 129}
+if k==5{return 256}
+if k==6{return 257}
+if k==7{return 4096}
+if k==8{return 0x7FFFFFFF}
+if k==9{return 0x80000000}
+if k==10{return 0x100000000}
+if k==11{return 0x7FFFFFFFFFFFFFFF}
+if k==12{return 0x8000000000000000}
+0xFFFFFFFFFFFFFFFF
+}
+fn write_buf(off:U64,s:Str)!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+off)
+var i=0
+while i<s.byte_len(){
+p.offset(i).write_volatile(s.byte_at(i).to[U8]())
+i+=1
+}
+}
+}
+fn call_raw(op:U64,l0:U64,l1:U64)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+h.offset(0).write_volatile(op)
+h.offset(2).write_volatile(l0)
+h.offset(3).write_volatile(l1)
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+fn is_privileged_denied_op(op:U64)->Bool{
+// fuzz_ring3 runs with default attenuated CSpace (FS + NET + EXEC + CONSOLE only).
+// It holds ZERO INPUT, FB, SURFACE, CLIPBOARD, AGENT_READ, or AGENT_ACT capabilities!
+if op==5{return true}
+if op>=11 and op<=14{return true}
+if op>=17 and op<=27{return true}
+if op>=28 and op<=31{return true}
+if op==37 or op==38{return true}
+false
+}
+@arena(65536)
+fn main()!unsafe!io{
+// Check optional child argument in IPC+256 for Ring 3 -> Ring 0 hardware isolation probes
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+let alen=h.offset(3).read_volatile()
+if alen==9{
+let a:Ptr[U8]=Ptr.from_addr(IPC+256)
+// "kern_read" -> attempt Ring 3 read of higher-half kernel address (MUST #PF -> PROC_FAULT_ISOLATED)
+if a.offset(0).read_volatile()==107 and a.offset(5).read_volatile()==114{
+let kptr:Ptr[U64]=Ptr.from_addr(0xFFFF800000000000)
+let _=kptr.read_volatile()
+io.print("FUZZ_RING3_FAIL_KERN_READ")
+proc.exit(99)
+}
+}
+if alen==10{
+let a:Ptr[U8]=Ptr.from_addr(IPC+256)
+// "kern_write" -> attempt Ring 3 write to higher-half kernel address (MUST #PF -> PROC_FAULT_ISOLATED)
+if a.offset(0).read_volatile()==107 and a.offset(5).read_volatile()==119{
+let kptr:Ptr[U64]=Ptr.from_addr(0xFFFF800000000000)
+kptr.write_volatile(0xDEADBEEF)
+io.print("FUZZ_RING3_FAIL_KERN_WRITE")
+proc.exit(98)
+}
+}
+}
+// Phase 1: Seeded adversarial doorbell fuzzing across 3 seeds x 60 steps = 180 calls
+var seed_idx=0
+var seed:U64=0x51C0D05F20260001
+while seed_idx<3{
+var step=0
+while step<60{
+seed=rng_step(seed)
+let mode=seed%10
+var op:U64=0
+if mode<7{
+// Ops 1..38 (skip 4, 6, 8, 9, 16, 32, 35, 36 in random loop to avoid slow net/timer/spawn)
+op=1+(seed>>8)%38
+if op==4 or op==6 or op==8 or op==9 or op==16 or op==32 or op==35 or op==36{
+op=28+(seed>>16)%4
+}
+}else if mode==7{
+op=0
+}else if mode==8{
+op=39+(seed>>8)%20
+}else{
+op=if(seed&1)==0{0x8000000000000000}else{0xFFFFFFFFFFFFFFFF}
+}
+let s1=rng_step(seed)
+let s2=rng_step(s1)
+seed=s2
+let l0=adv_val(s1)
+let l1=adv_val(s2)
+// Fill IPC+64 with adversarial bytes (traversal or extreme u64s)
+unsafe{
+let dp:Ptr[U64]=Ptr.from_addr(IPC+64)
+dp.offset(0).write_volatile(l0)
+dp.offset(1).write_volatile(l1)
+dp.offset(2).write_volatile(0x8000000000000000)
+dp.offset(3).write_volatile(0xFFFFFFFFFFFFFFFF)
+}
+if op==2 or op==3{
+write_buf(64,"../../etc/passwd")
+}
+let rc=call_raw(op,l0,l1)
+// Check strict invariants:
+if op==0 or op>=39{
+if rc!=ENOSYS{
+io.print("FUZZ_RING3_ERR_UNKNOWN_OP")
+proc.exit(81)
+}
+}else if is_privileged_denied_op(op){
+if rc!=EACCES{
+io.print("FUZZ_RING3_ERR_PRIV_ACCEPTED")
+proc.exit(82)
+}
+}else if op==2{
+if rc!=EINVAL and rc!=ENOENT{
+io.print("FUZZ_RING3_ERR_FS_READ")
+proc.exit(83)
+}
+}else if op==3{
+if rc!=EINVAL{
+io.print("FUZZ_RING3_ERR_FS_WRITE")
+proc.exit(84)
+}
+}
+step+=1
+}
+seed_idx+=1
+}
+// Explicit regression check for op 32 with 2^63 length (must not panic Ring 0!)
+let rc32=call_raw(32,0x8000000000000000,0xFFFFFFFFFFFFFFFF)
+if rc32!=EACCES and rc32!=EAGAIN and rc32!=EINVAL and rc32!=ENOENT{
+io.print("FUZZ_RING3_ERR_OP32")
+proc.exit(85)
+}
+io.print("FUZZ_RING3_DOORBELL_OK")
+// Phase 2: Exec adversarial bounds + slice conservation check
+var si=0
+while si<16{
+write_buf(64,"no_such_fuzz_bin")
+let erc=call_raw(4,16,0)
+if erc!=EACCES and erc!=ENOENT{
+io.print("FUZZ_RING3_ERR_EXEC_ENOENT")
+proc.exit(86)
+}
+if call_raw(4,0,0)!=EINVAL{
+proc.exit(87)
+}
+if call_raw(4,0x8000000000000000,0)!=EINVAL{
+proc.exit(88)
+}
+if call_raw(4,5,0xFFFFFFFFFFFFFFFF)!=EINVAL{
+proc.exit(89)
+}
+si+=1
+}
+// Verify synchronous IPC ops still get slices cleanly after 64 failed execs
+var ki=0
+while ki<8{
+let lsrc=call_raw(1,0,0)
+if lsrc>4032{
+io.print("FUZZ_RING3_ERR_SLICE_LEAK")
+proc.exit(90)
+}
+let iprc=call_raw(7,0,0)
+if iprc==0 or iprc>4032{
+io.print("FUZZ_RING3_ERR_NET_IP")
+proc.exit(91)
+}
+ki+=1
+}
+io.print("FUZZ_RING3_SLICE_OK")
+io.print("FUZZ_RING3_ALL_OK")
+proc.exit(0)
+}
