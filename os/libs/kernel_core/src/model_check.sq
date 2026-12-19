@@ -1,0 +1,1178 @@
+// Bounded exhaustive state-space explorer (BFS & DFS) for SiqodOS kernel state machine (Task 9.780 / G5).
+// Verifies six core safety invariants across capability table (CSpace), IPC/doorbell, preemptive scheduler,
+// sporadic budget/quota U64 arithmetic, kill_epoch invalidation, and scheduler lock discipline, plus
+// exhaustive verification of `pkg.sched` (`os/libs/kernel_core/src/sched.sq`).
+// Every invariant has at least one deliberate mutant model to prove the explorer catches violations and
+// emits a shortest counterexample trace.
+use pkg.sched
+pub const PROC_FREE:Int=0
+pub const PROC_READY:Int=1
+pub const PROC_RUNNING:Int=2
+pub const PROC_BLOCKED:Int=3
+pub const PROC_DYING:Int=4
+pub const RIGHT_READ:U64=1
+pub const RIGHT_WRITE:U64=2
+pub const RIGHT_EXEC:U64=4
+pub const RIGHT_GRANT:U64=8
+pub const RIGHT_DERIVE:U64=16
+pub const RIGHTS_ALL:U64=31
+pub const U64_MAX:U64=0xFFFFFFFFFFFFFFFF
+// Invariant identifiers
+pub const INV_NONE:Int=0
+pub const INV_NO_USE_AFTER_REVOKE:Int=1
+pub const INV_NO_RIGHTS_ESCALATION:Int=2
+pub const INV_SINGLE_RUNNING_PER_CPU:Int=3
+pub const INV_BUDGET_NO_OVERFLOW_OR_NEG:Int=4
+pub const INV_KILL_EPOCH_INVALIDATES_OLD:Int=5
+pub const INV_SCHED_LOCK_RELEASED:Int=6
+// Deliberate mutant identifiers (0 = clean reference model)
+pub const MUT_NONE:Int=0
+pub const MUT_USE_AFTER_REVOKE:Int=1
+pub const MUT_RIGHTS_ESCALATE:Int=2
+pub const MUT_DOUBLE_RUNNING:Int=3
+pub const MUT_BUDGET_WRAP:Int=4
+pub const MUT_STALE_EPOCH:Int=5
+pub const MUT_LOCK_LEAK:Int=6
+pub const MUT_DERIVE_NO_RIGHT:Int=7
+pub const MUT_IPC_PREEMPT_DOUBLE_RUN:Int=8
+pub const MUT_QUOTA_LEAK_ON_KILL:Int=9
+@derive(Eq,Show)
+pub struct ModelBounds{
+pub num_procs:Int
+pub num_caps:Int
+pub num_objs:Int
+pub max_depth:Int
+pub max_states:Int
+pub budget_max:U64
+pub global_quota:U64
+}
+pub fn default_bounds()->ModelBounds{
+ModelBounds{num_procs:3,num_caps:4,num_objs:3,max_depth:5,max_states:4000,budget_max:3,global_quota:6}
+}
+/// Pure helper to apply optional string overrides (parsed from env vars by test callers).
+pub fn apply_bound_overrides(base:ModelBounds,depth_s:Opt[Str],states_s:Opt[Str],procs_s:Opt[Str],caps_s:Opt[Str],objs_s:Opt[Str])->ModelBounds{
+var b=base
+match depth_s{
+some(s)=>{
+let v=s.int_or(0)
+if v>=1 and v<=16{b.max_depth=v}
+}
+none=>{}
+}
+match states_s{
+some(s)=>{
+let v=s.int_or(0)
+if v>=100 and v<=500000{b.max_states=v}
+}
+none=>{}
+}
+match procs_s{
+some(s)=>{
+let v=s.int_or(0)
+if v>=1 and v<=6{b.num_procs=v}
+}
+none=>{}
+}
+match caps_s{
+some(s)=>{
+let v=s.int_or(0)
+if v>=1 and v<=8{b.num_caps=v}
+}
+none=>{}
+}
+match objs_s{
+some(s)=>{
+let v=s.int_or(0)
+if v>=1 and v<=6{b.num_objs=v}
+}
+none=>{}
+}
+b
+}
+@derive(Eq,Show)
+pub struct CapSlot{
+pub active:Bool
+pub gen:Int
+pub owner:Int
+pub obj:Int
+pub rights:U64
+pub parent_rights:U64
+pub parent_had_derive:Bool
+pub epoch:Int
+}
+@derive(Eq,Show)
+pub struct RevokedRef{
+pub slot:Int
+pub gen:Int
+pub owner:Int
+}
+@derive(Eq,Show)
+pub struct ProcSlot{
+pub state:Int
+pub prio:Int
+pub slice_left:Int
+pub budget_rem:U64
+pub budget_used:U64
+pub budget_max:U64
+pub quota_held:U64
+}
+@derive(Eq,Show)
+pub struct KernelState{
+pub procs:List[ProcSlot]
+pub cur_proc:Int
+pub sched_lock:Int
+pub caps:List[CapSlot]
+pub next_gen:Int
+pub revoked:List[RevokedRef]
+pub kill_epoch:Int
+pub ipc_pending:Int
+pub ipc_waiter:Int
+pub global_quota_rem:U64
+pub global_quota_total:U64
+pub violation_inv:Int
+pub violation_msg:Str
+}
+@derive(Eq,Show)
+pub struct Counterexample{
+pub inv_id:Int
+pub reason:Str
+pub depth:Int
+pub trace:List[Str]
+pub final_state_key:Str
+}
+@derive(Eq,Show)
+pub struct CheckReport{
+pub states_explored:Int
+pub transitions_fired:Int
+pub max_depth_reached:Int
+pub exhausted:Bool
+pub violation:Opt[Counterexample]
+}
+// ---- Checked U64 budget & quota arithmetic ----
+/// Checked U64 addition: returns `none` on overflow instead of wrapping.
+pub fn u64_checked_add(a:U64,b:U64)->Opt[U64]{
+if a>U64_MAX-b{
+return none
+}
+some(a+b)
+}
+/// Checked U64 subtraction: returns `none` on underflow instead of wrapping.
+pub fn u64_checked_sub(a:U64,b:U64)->Opt[U64]{
+if b>a{
+return none
+}
+some(a-b)
+}
+/// Charge `amount` against `(rem, used, max)` with strict U64 overflow/underflow safety.
+/// Returns `(new_rem, new_used, charged_ok)`.
+pub fn charge_budget_safe(rem:U64,used:U64,max_b:U64,amount:U64,mutant:Int)->(U64,U64,Bool){
+if mutant==MUT_BUDGET_WRAP{
+// Deliberate bug: unchecked wrap_sub allows U64 underflow wraparound to near U64_MAX
+let bad_rem=rem.wrap_sub(amount)
+let bad_used=used.wrap_add(amount)
+return(bad_rem,bad_used,true)
+}
+if amount==0{
+return(rem,used,true)
+}
+match u64_checked_sub(rem,amount){
+none=>(rem,used,false)
+some(nr)=>{
+match u64_checked_add(used,amount){
+none=>(rem,used,false)
+some(nu)=>{
+if nu>max_b{
+(rem,used,false)
+}else{
+(nr,nu,true)
+}
+}
+}
+}
+}
+}
+/// Refill budget by `amount`, clamped to `max_b` without U64 overflow.
+pub fn refill_budget_safe(rem:U64,used:U64,max_b:U64,amount:U64)->(U64,U64){
+let add_amt=if amount>used{used}else{amount}
+match u64_checked_add(rem,add_amt){
+none=>(max_b,0)
+some(nr)=>{
+let clamped_rem=if nr>max_b{max_b}else{nr}
+let clamped_used=max_b-clamped_rem
+(clamped_rem,clamped_used)
+}
+}
+}
+/// Initial state with `num_procs` processes (proc 0 RUNNING at prio 1, proc 1 READY at prio 1, others READY at prio 0),
+/// 1 root capability minted for proc 0 on obj 0 with READ|DERIVE, kill_epoch = 1.
+pub fn initial_state(b:ModelBounds)->KernelState{
+var procs:List[ProcSlot]=[]
+var quota_rem=b.global_quota
+var i=0
+while i<b.num_procs{
+let st=if i==0{PROC_RUNNING}else{PROC_READY}
+let pr=if i==0{1}else if i==1{1}else{0}
+let q:U64=if quota_rem>=1{1}else{0}
+quota_rem=quota_rem-q
+procs.push(ProcSlot{state:st,prio:pr,slice_left:2,budget_rem:b.budget_max,budget_used:0,budget_max:b.budget_max,quota_held:q})
+i+=1
+}
+var caps:List[CapSlot]=[]
+var c=0
+while c<b.num_caps{
+if c==0{
+caps.push(CapSlot{active:true,gen:1,owner:0,obj:0,rights:RIGHT_READ|RIGHT_DERIVE,parent_rights:RIGHTS_ALL,parent_had_derive:true,epoch:1})
+}else{
+caps.push(CapSlot{active:false,gen:0,owner:0,obj:0,rights:0,parent_rights:0,parent_had_derive:true,epoch:0})
+}
+c+=1
+}
+KernelState{
+procs:procs,
+cur_proc:if b.num_procs>0{0}else{-1},
+sched_lock:0,
+caps:caps,
+next_gen:2,
+revoked:[],
+kill_epoch:1,
+ipc_pending:0,
+ipc_waiter:-1,
+global_quota_rem:quota_rem,
+global_quota_total:b.global_quota,
+violation_inv:INV_NONE,
+violation_msg:""
+}
+}
+/// Compact canonical key for visited-set deduplication in BFS/DFS.
+pub fn state_key(s:KernelState)->Str{
+var parts:List[Str]=[]
+parts.push("c{s.cur_proc}l{s.sched_lock}e{s.kill_epoch}i{s.ipc_pending}w{s.ipc_waiter}q{s.global_quota_rem}v{s.violation_inv}")
+for p in s.procs{
+parts.push("p{p.state},{p.prio},{p.slice_left},{p.budget_rem},{p.budget_used},{p.quota_held}")
+}
+for c in s.caps{
+let act=if c.active{1}else{0}
+let pd=if c.parent_had_derive{1}else{0}
+parts.push("k{act},{c.gen},{c.owner},{c.obj},{c.rights},{c.parent_rights},{pd},{c.epoch}")
+}
+for r in s.revoked{
+parts.push("r{r.slot},{r.gen},{r.owner}")
+}
+parts.join("|")
+}
+/// Core capability access check modelling `os/libs/cap` (`check_slot_nopanic`) + `kill_epoch` check.
+pub fn check_cap_access(s:KernelState,slot:Int,req_gen:Int,req_owner:Int,req_rights:U64,mutant:Int)->Bool{
+if slot<0 or slot>=s.caps.len(){
+return false
+}
+let c=s.caps[slot]
+if not c.active{
+return false
+}
+if mutant!=MUT_USE_AFTER_REVOKE{
+if c.gen!=req_gen{
+return false
+}
+}
+if c.owner!=req_owner{
+return false
+}
+if mutant!=MUT_STALE_EPOCH{
+if c.epoch!=s.kill_epoch{
+return false
+}
+}
+(c.rights&req_rights)==req_rights
+}
+/// Check ALL 6 invariants on a state. Returns `some((inv_id, reason))` on the first violation found.
+pub fn check_invariants(s:KernelState,mutant:Int)->Opt[(Int,Str)]{
+// Transition-level violation recorded during step execution
+if s.violation_inv!=INV_NONE{
+return some((s.violation_inv,s.violation_msg))
+}
+// INV-6: Scheduler lock must be released on every path between transitions
+if s.sched_lock!=0{
+return some((INV_SCHED_LOCK_RELEASED,"scheduler lock leaked: sched_lock={s.sched_lock}"))
+}
+// INV-3: At most one process RUNNING per CPU slot, and cur_proc matches RUNNING process
+var running_cnt=0
+var running_idx=-1
+var i=0
+while i<s.procs.len(){
+if s.procs[i].state==PROC_RUNNING{
+running_cnt+=1
+running_idx=i
+}
+i+=1
+}
+if running_cnt>1{
+return some((INV_SINGLE_RUNNING_PER_CPU,"multiple processes RUNNING simultaneously: count={running_cnt}"))
+}
+if running_cnt==1 and s.cur_proc!=running_idx{
+return some((INV_SINGLE_RUNNING_PER_CPU,"cur_proc={s.cur_proc} disagrees with RUNNING proc {running_idx}"))
+}
+if running_cnt==0 and s.cur_proc!=-1{
+return some((INV_SINGLE_RUNNING_PER_CPU,"cur_proc={s.cur_proc} set while no process is RUNNING"))
+}
+// INV-4: Budget and quota arithmetic never negative or U64-wrapped
+var quota_sum:U64=s.global_quota_rem
+for p in s.procs{
+if p.budget_rem>p.budget_max{
+return some((INV_BUDGET_NO_OVERFLOW_OR_NEG,"budget_rem={p.budget_rem} exceeds budget_max={p.budget_max} (U64 wrap)"))
+}
+if p.budget_used>p.budget_max{
+return some((INV_BUDGET_NO_OVERFLOW_OR_NEG,"budget_used={p.budget_used} exceeds budget_max={p.budget_max}"))
+}
+match u64_checked_add(p.budget_rem,p.budget_used){
+none=>return some((INV_BUDGET_NO_OVERFLOW_OR_NEG,"budget_rem + budget_used overflowed U64"))
+some(tot)=>{
+if tot!=p.budget_max{
+return some((INV_BUDGET_NO_OVERFLOW_OR_NEG,"budget conservation broken: rem({p.budget_rem})+used({p.budget_used})!=max({p.budget_max})"))
+}
+}
+}
+match u64_checked_add(quota_sum,p.quota_held){
+none=>return some((INV_BUDGET_NO_OVERFLOW_OR_NEG,"quota sum overflowed U64"))
+some(ns)=>{quota_sum=ns}
+}
+}
+if quota_sum!=s.global_quota_total{
+return some((INV_BUDGET_NO_OVERFLOW_OR_NEG,"global quota conservation broken: sum={quota_sum}!=total={s.global_quota_total}"))
+}
+// INV-2: No active capability has rights exceeding its parent's rights or derived without RIGHT_DERIVE
+for c in s.caps{
+if c.active{
+if not c.parent_had_derive{
+return some((INV_NO_RIGHTS_ESCALATION,"cap derived from parent lacking RIGHT_DERIVE"))
+}
+if(c.rights&~c.parent_rights)!=0{
+return some((INV_NO_RIGHTS_ESCALATION,"cap slot escalated rights={c.rights} beyond parent_rights={c.parent_rights}"))
+}
+if(c.rights&~RIGHTS_ALL)!=0{
+return some((INV_NO_RIGHTS_ESCALATION,"cap slot has invalid high rights bits={c.rights}"))
+}
+}
+}
+// INV-1: No revoked handle may ever succeed on access (even after slot reuse / ABA)
+for r in s.revoked{
+if check_cap_access(s,r.slot,r.gen,r.owner,0,mutant){
+return some((INV_NO_USE_AFTER_REVOKE,"revoked handle (slot={r.slot}, gen={r.gen}, owner={r.owner}) succeeded on access"))
+}
+}
+// INV-5: Every capability with epoch < kill_epoch must fail access
+var ci=0
+while ci<s.caps.len(){
+let c=s.caps[ci]
+if c.active and c.epoch<s.kill_epoch{
+if check_cap_access(s,ci,c.gen,c.owner,0,mutant){
+return some((INV_KILL_EPOCH_INVALIDATES_OLD,"stale-epoch cap slot={ci} (cap.epoch={c.epoch} < kill_epoch={s.kill_epoch}) succeeded"))
+}
+}
+ci+=1
+}
+none
+}
+// ---- Scheduler helpers (acquire and release sched_lock) ----
+fn pick_highest_ready(procs:List[ProcSlot],skip:Int)->Int{
+var best=-1
+var best_prio=-1
+var i=0
+while i<procs.len(){
+if i!=skip and procs[i].state==PROC_READY and procs[i].budget_rem>0{
+if procs[i].prio>best_prio{
+best=i
+best_prio=procs[i].prio
+}
+}
+i+=1
+}
+best
+}
+fn sched_acquire_lock(mut s:KernelState){
+s.sched_lock+=1
+}
+fn sched_release_lock(mut s:KernelState){
+if s.sched_lock>0{
+s.sched_lock-=1
+}
+}
+/// Preemptive timer tick transition.
+fn step_sched_tick(s:KernelState,mutant:Int)->KernelState{
+var ns=s
+sched_acquire_lock(mut ns)
+let cur=ns.cur_proc
+if cur<0{
+let nxt=pick_highest_ready(ns.procs,-1)
+if nxt>=0{
+ns.procs[nxt].state=PROC_RUNNING
+ns.procs[nxt].slice_left=2
+ns.cur_proc=nxt
+}
+if mutant==MUT_LOCK_LEAK{
+// Deliberate bug: early-return idle path forgets to release sched_lock
+return ns
+}
+sched_release_lock(mut ns)
+return ns
+}
+// Charge 1 tick of budget to current process
+let p=ns.procs[cur]
+let ch=charge_budget_safe(p.budget_rem,p.budget_used,p.budget_max,1,MUT_NONE)
+ns.procs[cur].budget_rem=ch.0
+ns.procs[cur].budget_used=ch.1
+if ns.procs[cur].slice_left>1 and ns.procs[cur].budget_rem>0{
+ns.procs[cur].slice_left-=1
+if mutant==MUT_LOCK_LEAK{
+// Deliberate bug: no-switch early-return path forgets to release sched_lock
+return ns
+}
+sched_release_lock(mut ns)
+return ns
+}
+// Slice expired or budget exhausted: pick next runnable process
+let nxt=pick_highest_ready(ns.procs,cur)
+if nxt>=0{
+if mutant!=MUT_DOUBLE_RUNNING{
+ns.procs[cur].state=PROC_READY
+ns.procs[cur].slice_left=2
+}
+ns.procs[nxt].state=PROC_RUNNING
+ns.procs[nxt].slice_left=2
+ns.cur_proc=nxt
+}else if ns.procs[cur].budget_rem==0{
+ns.procs[cur].state=PROC_READY
+ns.cur_proc=-1
+}else{
+ns.procs[cur].slice_left=2
+}
+sched_release_lock(mut ns)
+ns
+}
+/// Voluntary yield transition.
+fn step_sched_yield(s:KernelState,mutant:Int)->KernelState{
+var ns=s
+sched_acquire_lock(mut ns)
+let cur=ns.cur_proc
+if cur<0{
+sched_release_lock(mut ns)
+return ns
+}
+let nxt=pick_highest_ready(ns.procs,cur)
+if nxt>=0{
+if mutant!=MUT_DOUBLE_RUNNING{
+ns.procs[cur].state=PROC_READY
+ns.procs[cur].slice_left=2
+}
+ns.procs[nxt].state=PROC_RUNNING
+ns.procs[nxt].slice_left=2
+ns.cur_proc=nxt
+}
+sched_release_lock(mut ns)
+ns
+}
+/// IPC / doorbell blocking receive transition.
+fn step_ipc_block(s:KernelState)->KernelState{
+var ns=s
+sched_acquire_lock(mut ns)
+let cur=ns.cur_proc
+if cur<0{
+sched_release_lock(mut ns)
+return ns
+}
+if ns.ipc_pending>0{
+ns.ipc_pending-=1
+sched_release_lock(mut ns)
+return ns
+}
+if ns.ipc_waiter>=0{
+sched_release_lock(mut ns)
+return ns
+}
+ns.procs[cur].state=PROC_BLOCKED
+ns.ipc_waiter=cur
+let nxt=pick_highest_ready(ns.procs,cur)
+if nxt>=0{
+ns.procs[nxt].state=PROC_RUNNING
+ns.procs[nxt].slice_left=2
+ns.cur_proc=nxt
+}else{
+ns.cur_proc=-1
+}
+sched_release_lock(mut ns)
+ns
+}
+/// IPC / doorbell signal wakeup transition (with immediate higher-priority preemption).
+fn step_ipc_signal(s:KernelState,mutant:Int)->KernelState{
+var ns=s
+sched_acquire_lock(mut ns)
+if ns.ipc_waiter>=0{
+let w=ns.ipc_waiter
+ns.ipc_waiter=-1
+if ns.procs[w].state==PROC_BLOCKED{
+ns.procs[w].state=PROC_READY
+ns.procs[w].slice_left=2
+if ns.cur_proc<0 and ns.procs[w].budget_rem>0{
+ns.procs[w].state=PROC_RUNNING
+ns.cur_proc=w
+}else if ns.cur_proc>=0 and ns.procs[w].budget_rem>0 and ns.procs[w].prio>ns.procs[ns.cur_proc].prio{
+// Immediate preemption by higher-priority woken waiter
+if mutant!=MUT_IPC_PREEMPT_DOUBLE_RUN{
+ns.procs[ns.cur_proc].state=PROC_READY
+}
+ns.procs[w].state=PROC_RUNNING
+ns.cur_proc=w
+}
+}
+}else if ns.ipc_pending<2{
+ns.ipc_pending+=1
+}
+sched_release_lock(mut ns)
+ns
+}
+/// Process kill / fault isolation transition.
+fn step_proc_kill(s:KernelState,target:Int,mutant:Int)->KernelState{
+var ns=s
+sched_acquire_lock(mut ns)
+if target<0 or target>=ns.procs.len()or ns.procs[target].state==PROC_DYING{
+sched_release_lock(mut ns)
+return ns
+}
+ns.procs[target].state=PROC_DYING
+// Return quota safely
+if mutant!=MUT_QUOTA_LEAK_ON_KILL{
+match u64_checked_add(ns.global_quota_rem,ns.procs[target].quota_held){
+some(nq)=>{
+ns.global_quota_rem=nq
+ns.procs[target].quota_held=0
+}
+none=>{}
+}
+}else{
+// Deliberate bug: zero out process quota without returning it to global_quota_rem
+ns.procs[target].quota_held=0
+}
+if ns.ipc_waiter==target{
+ns.ipc_waiter=-1
+}
+// Revoke all capabilities owned by killed process
+var ci=0
+while ci<ns.caps.len(){
+if ns.caps[ci].active and ns.caps[ci].owner==target{
+let old=ns.caps[ci]
+if ns.revoked.len()<4{
+ns.revoked.push(RevokedRef{slot:ci,gen:old.gen,owner:old.owner})
+}
+ns.caps[ci].active=false
+ns.caps[ci].rights=0
+}
+ci+=1
+}
+if ns.cur_proc==target{
+let nxt=pick_highest_ready(ns.procs,target)
+if nxt>=0{
+ns.procs[nxt].state=PROC_RUNNING
+ns.procs[nxt].slice_left=2
+ns.cur_proc=nxt
+}else{
+ns.cur_proc=-1
+}
+}
+sched_release_lock(mut ns)
+ns
+}
+/// Mint a capability into the first free slot.
+fn step_cap_mint(s:KernelState,owner:Int,obj:Int,rights:U64)->Opt[KernelState]{
+if owner<0 or owner>=s.procs.len()or s.procs[owner].state==PROC_DYING{
+return none
+}
+var slot=-1
+var i=0
+while i<s.caps.len(){
+if not s.caps[i].active{
+slot=i
+break
+}
+i+=1
+}
+if slot<0{
+return none
+}
+var ns=s
+let g=ns.next_gen
+ns.next_gen+=1
+let clean=rights&RIGHTS_ALL
+ns.caps[slot]=CapSlot{active:true,gen:g,owner:owner,obj:obj,rights:clean,parent_rights:RIGHTS_ALL,parent_had_derive:true,epoch:ns.kill_epoch}
+some(ns)
+}
+/// Derive a capability from `parent_slot` with `req_rights`.
+fn step_cap_derive(s:KernelState,parent_slot:Int,req_rights:U64,mutant:Int)->Opt[KernelState]{
+if parent_slot<0 or parent_slot>=s.caps.len(){
+return none
+}
+let parent=s.caps[parent_slot]
+if not parent.active{
+return none
+}
+if mutant!=MUT_STALE_EPOCH and parent.epoch!=s.kill_epoch{
+return none
+}
+let had_derive=(parent.rights&RIGHT_DERIVE)!=0
+if mutant!=MUT_DERIVE_NO_RIGHT{
+if not had_derive{
+return none
+}
+}
+let clean=req_rights&RIGHTS_ALL
+if clean==0{
+return none
+}
+if mutant!=MUT_RIGHTS_ESCALATE{
+if(clean&~parent.rights)!=0{
+return none
+}
+}
+var dst=-1
+var i=0
+while i<s.caps.len(){
+if not s.caps[i].active{
+dst=i
+break
+}
+i+=1
+}
+if dst<0{
+return none
+}
+var ns=s
+let g=ns.next_gen
+ns.next_gen+=1
+ns.caps[dst]=CapSlot{active:true,gen:g,owner:parent.owner,obj:parent.obj,rights:clean,parent_rights:parent.rights,parent_had_derive:had_derive,epoch:parent.epoch}
+some(ns)
+}
+/// Revoke an active capability slot and remember its handle for ABA/use-after-revoke checks.
+fn step_cap_revoke(s:KernelState,slot:Int)->Opt[KernelState]{
+if slot<0 or slot>=s.caps.len()or not s.caps[slot].active{
+return none
+}
+var ns=s
+let old=ns.caps[slot]
+if ns.revoked.len()<4{
+ns.revoked.push(RevokedRef{slot:slot,gen:old.gen,owner:old.owner})
+}
+ns.caps[slot].active=false
+ns.caps[slot].rights=0
+some(ns)
+}
+/// Increment global agent kill_epoch (modelling AgentGate op 31 / `INQ_AGENT_KILL_EPOCH`).
+fn step_bump_kill_epoch(s:KernelState)->Opt[KernelState]{
+if s.kill_epoch>=3{
+return none
+}
+var ns=s
+ns.kill_epoch+=1
+some(ns)
+}
+/// Charge sporadic budget of `cur_proc` by `amount` (including over-budget attempt to test wrap guard).
+fn step_budget_charge(s:KernelState,amount:U64,mutant:Int)->Opt[KernelState]{
+let cur=s.cur_proc
+if cur<0{
+return none
+}
+var ns=s
+let p=ns.procs[cur]
+let ch=charge_budget_safe(p.budget_rem,p.budget_used,p.budget_max,amount,mutant)
+if not ch.2{
+return none
+}
+ns.procs[cur].budget_rem=ch.0
+ns.procs[cur].budget_used=ch.1
+some(ns)
+}
+/// Periodic budget refill for all live processes.
+fn step_budget_refill(s:KernelState)->Opt[KernelState]{
+var changed=false
+var ns=s
+var i=0
+while i<ns.procs.len(){
+if ns.procs[i].state!=PROC_DYING and ns.procs[i].budget_used>0{
+let rf=refill_budget_safe(ns.procs[i].budget_rem,ns.procs[i].budget_used,ns.procs[i].budget_max,ns.procs[i].budget_max)
+ns.procs[i].budget_rem=rf.0
+ns.procs[i].budget_used=rf.1
+changed=true
+}
+i+=1
+}
+if not changed{
+return none
+}
+some(ns)
+}
+/// Generate all enabled `(action_label, next_state)` transitions from `s`.
+pub fn next_transitions(s:KernelState,b:ModelBounds,mutant:Int)->List[(Str,KernelState)]{
+var out:List[(Str,KernelState)]=[]
+// 1. Scheduler tick & yield
+out.push(("sched_tick",step_sched_tick(s,mutant)))
+if s.cur_proc>=0{
+out.push(("sched_yield",step_sched_yield(s,mutant)))
+}
+// 2. IPC / doorbell block & signal
+if s.cur_proc>=0{
+out.push(("ipc_block",step_ipc_block(s)))
+}
+out.push(("ipc_signal",step_ipc_signal(s,mutant)))
+// 3. Capability mint, attenuate, escalation attempt, revoke
+var oi=0
+while oi<b.num_objs and oi<2{
+match step_cap_mint(s,0,oi,RIGHT_READ|RIGHT_DERIVE){
+some(ns)=>out.push(("cap_mint(p0,obj={oi},R|D)",ns))
+none=>{}
+}
+oi+=1
+}
+var ci=0
+while ci<s.caps.len(){
+if s.caps[ci].active{
+match step_cap_derive(s,ci,RIGHT_READ,mutant){
+some(ns)=>out.push(("cap_derive(slot={ci},R)",ns))
+none=>{}
+}
+match step_cap_derive(s,ci,RIGHT_READ|RIGHT_WRITE,mutant){
+some(ns)=>out.push(("cap_derive_escalate(slot={ci},R|W)",ns))
+none=>{}
+}
+match step_cap_revoke(s,ci){
+some(ns)=>out.push(("cap_revoke(slot={ci})",ns))
+none=>{}
+}
+}
+ci+=1
+}
+// 4. Agent kill_epoch bump
+match step_bump_kill_epoch(s){
+some(ns)=>out.push(("bump_kill_epoch(to={ns.kill_epoch})",ns))
+none=>{}
+}
+// 5. Budget charge (over-budget attempt to verify wrap guard) and refill
+if s.cur_proc>=0{
+match step_budget_charge(s,b.budget_max+1,mutant){
+some(ns)=>out.push(("budget_overcharge(p{s.cur_proc},amt={b.budget_max+1})",ns))
+none=>{}
+}
+}
+match step_budget_refill(s){
+some(ns)=>out.push(("budget_refill_all",ns))
+none=>{}
+}
+// 6. Process kill / fault isolation
+if b.num_procs>1 and s.procs[1].state!=PROC_DYING{
+out.push(("proc_kill(p1)",step_proc_kill(s,1,mutant)))
+}
+out
+}
+/// Reconstruct the shortest trace from BFS parent pointers.
+fn reconstruct_trace(parents:List[Int],actions:List[Str],idx:Int)->List[Str]{
+var rev:List[Str]=[]
+var cur=idx
+while cur>0{
+rev.push(actions[cur])
+cur=parents[cur]
+}
+rev.reversed()
+}
+/// Exhaustive BFS state-space explorer. Guarantees the SHORTEST counterexample trace if any invariant fails.
+pub fn explore_bfs(b:ModelBounds,mutant:Int)->CheckReport{
+let s0=initial_state(b)
+let k0=state_key(s0)
+match check_invariants(s0,mutant){
+some((inv_id,reason))=>{
+return CheckReport{
+states_explored:1,
+transitions_fired:0,
+max_depth_reached:0,
+exhausted:false,
+violation:some(Counterexample{inv_id:inv_id,reason:reason,depth:0,trace:[],final_state_key:k0})
+}
+}
+none=>{}
+}
+var visited:Set[Str]=Set.new()
+visited.insert(k0)
+var queue:List[KernelState]=[s0]
+var depths:List[Int]=[0]
+var parents:List[Int]=[-1]
+var actions:List[Str]=["init"]
+var head=0
+var transitions=0
+var max_d=0
+var hit_cap=false
+while head<queue.len(){
+let cur_s=queue[head]
+let cur_d=depths[head]
+if cur_d>max_d{
+max_d=cur_d
+}
+if cur_d<b.max_depth{
+let nexts=next_transitions(cur_s,b,mutant)
+for pair in nexts{
+transitions+=1
+let act=pair.0
+let ns=pair.1
+let nk=state_key(ns)
+match check_invariants(ns,mutant){
+some((inv_id,reason))=>{
+var tr=reconstruct_trace(parents,actions,head)
+tr.push(act)
+return CheckReport{
+states_explored:queue.len()+1,
+transitions_fired:transitions,
+max_depth_reached:cur_d+1,
+exhausted:false,
+violation:some(Counterexample{inv_id:inv_id,reason:reason,depth:cur_d+1,trace:tr,final_state_key:nk})
+}
+}
+none=>{}
+}
+if not visited.contains(nk){
+if queue.len()>=b.max_states{
+hit_cap=true
+}else{
+visited.insert(nk)
+queue.push(ns)
+depths.push(cur_d+1)
+parents.push(head)
+actions.push(act)
+}
+}
+}
+}
+head+=1
+}
+CheckReport{
+states_explored:queue.len(),
+transitions_fired:transitions,
+max_depth_reached:max_d,
+exhausted:not hit_cap,
+violation:none
+}
+}
+/// Exhaustive DFS state-space explorer (iterative stack, depth-bounded).
+pub fn explore_dfs(b:ModelBounds,mutant:Int)->CheckReport{
+let s0=initial_state(b)
+let k0=state_key(s0)
+match check_invariants(s0,mutant){
+some((inv_id,reason))=>{
+return CheckReport{
+states_explored:1,
+transitions_fired:0,
+max_depth_reached:0,
+exhausted:false,
+violation:some(Counterexample{inv_id:inv_id,reason:reason,depth:0,trace:[],final_state_key:k0})
+}
+}
+none=>{}
+}
+var visited:Set[Str]=Set.new()
+visited.insert(k0)
+var stack_s:List[KernelState]=[s0]
+var stack_d:List[Int]=[0]
+var stack_trace:List[List[Str]]=[[]]
+var states=1
+var transitions=0
+var max_d=0
+var hit_cap=false
+while not stack_s.is_empty(){
+let cur_s=stack_s.pop().unwrap()
+let cur_d=stack_d.pop().unwrap()
+let cur_tr=stack_trace.pop().unwrap()
+if cur_d>max_d{
+max_d=cur_d
+}
+if cur_d<b.max_depth{
+let nexts=next_transitions(cur_s,b,mutant)
+for pair in nexts{
+transitions+=1
+let act=pair.0
+let ns=pair.1
+let nk=state_key(ns)
+match check_invariants(ns,mutant){
+some((inv_id,reason))=>{
+var tr=cur_tr
+tr.push(act)
+return CheckReport{
+states_explored:states+1,
+transitions_fired:transitions,
+max_depth_reached:cur_d+1,
+exhausted:false,
+violation:some(Counterexample{inv_id:inv_id,reason:reason,depth:cur_d+1,trace:tr,final_state_key:nk})
+}
+}
+none=>{}
+}
+if not visited.contains(nk){
+if states>=b.max_states{
+hit_cap=true
+}else{
+visited.insert(nk)
+states+=1
+var ntr=cur_tr
+ntr.push(act)
+stack_s.push(ns)
+stack_d.push(cur_d+1)
+stack_trace.push(ntr)
+}
+}
+}
+}
+}
+CheckReport{
+states_explored:states,
+transitions_fired:transitions,
+max_depth_reached:max_d,
+exhausted:not hit_cap,
+violation:none
+}
+}
+/// Exhaustive U64 boundary verification for budget charge, refill, and quota conservation.
+/// Tests extreme U64 edges (`0`, `1`, `2`, `3`, `U64_MAX - 2`, `U64_MAX - 1`, `U64_MAX`).
+pub fn verify_u64_budget_boundaries(mutant:Int)->Opt[Counterexample]{
+let edges:List[U64]=[0,1,2,3,U64_MAX-2,U64_MAX-1,U64_MAX]
+for max_b in edges{
+for rem in edges{
+if rem>max_b{
+continue
+}
+let used=max_b-rem
+for amt in edges{
+let ch=charge_budget_safe(rem,used,max_b,amt,mutant)
+let nr=ch.0
+let nu=ch.1
+let ok_ch=ch.2
+if nr>max_b or nu>max_b{
+return some(Counterexample{
+inv_id:INV_BUDGET_NO_OVERFLOW_OR_NEG,
+reason:"U64 budget boundary wrap: max={max_b}, rem={rem}, amt={amt} -> rem={nr}, used={nu}",
+depth:1,
+trace:["charge(max={max_b}, rem={rem}, used={used}, amt={amt})"],
+final_state_key:"rem={nr},used={nu}"
+})
+}
+match u64_checked_add(nr,nu){
+none=>return some(Counterexample{
+inv_id:INV_BUDGET_NO_OVERFLOW_OR_NEG,
+reason:"U64 budget sum overflow: rem={nr}, used={nu}",
+depth:1,
+trace:["charge(max={max_b}, rem={rem}, amt={amt})"],
+final_state_key:"rem={nr},used={nu}"
+})
+some(tot)=>{
+if tot!=max_b{
+return some(Counterexample{
+inv_id:INV_BUDGET_NO_OVERFLOW_OR_NEG,
+reason:"U64 budget conservation broken: rem={nr} + used={nu} != max={max_b}",
+depth:1,
+trace:["charge(max={max_b}, rem={rem}, amt={amt})"],
+final_state_key:"rem={nr},used={nu}"
+})
+}
+}
+}
+if ok_ch and amt>rem{
+return some(Counterexample{
+inv_id:INV_BUDGET_NO_OVERFLOW_OR_NEG,
+reason:"over-budget charge succeeded: rem={rem}, amt={amt}",
+depth:1,
+trace:["charge(max={max_b}, rem={rem}, amt={amt})"],
+final_state_key:"rem={nr},used={nu}"
+})
+}
+let rf=refill_budget_safe(nr,nu,max_b,amt)
+if rf.0>max_b or rf.1>max_b or rf.0+rf.1!=max_b{
+return some(Counterexample{
+inv_id:INV_BUDGET_NO_OVERFLOW_OR_NEG,
+reason:"U64 refill broke conservation: rem={rf.0}, used={rf.1}, max={max_b}",
+depth:2,
+trace:["charge(amt={amt})","refill(amt={amt})"],
+final_state_key:"rem={rf.0},used={rf.1}"
+})
+}
+}
+}
+}
+none
+}
+/// Exhaustive check of `pkg.sched` (`os/libs/kernel_core/src/sched.sq`) across all QoS classes and U64 deadline edges:
+/// verifies strict priority ordering, task conservation (no task lost), and zero U64 underflow in `next_wakeup_ns`.
+pub fn verify_kernel_core_sched_model()->Opt[Counterexample]{
+let edges:List[U64]=[0,1,10,U64_MAX-2,U64_MAX-1,U64_MAX]
+for now in edges{
+for d1 in edges{
+for d2 in edges{
+var s=sched.new_scheduler()
+sched.sleep_until(mut s,1,sched.QosClass.Background,d1)
+sched.sleep_until(mut s,2,sched.QosClass.Realtime,d2)
+let nw=sched.next_wakeup_ns(s,now)
+let earliest=if d1<=d2{d1}else{d2}
+let expected:Opt[U64]=if earliest<=now{some(0)}else{some(earliest-now)}
+if nw!=expected{
+return some(Counterexample{
+inv_id:INV_BUDGET_NO_OVERFLOW_OR_NEG,
+reason:"sched.next_wakeup_ns mismatch at now={now}, d1={d1}, d2={d2}",
+depth:1,
+trace:["sleep_until(1,BG,{d1})","sleep_until(2,RT,{d2})","next_wakeup_ns({now})"],
+final_state_key:"got={nw.show()},exp={expected.show()}"
+})
+}
+let woken=sched.advance_time(mut s,now)
+let exp_woken=(if d1<=now{1}else{0})+(if d2<=now{1}else{0})
+if woken!=exp_woken or sched.ready_count(s)+s.sleepers.len()!=2{
+return some(Counterexample{
+inv_id:INV_SINGLE_RUNNING_PER_CPU,
+reason:"sched task conservation failed at now={now}, d1={d1}, d2={d2}",
+depth:2,
+trace:["advance_time({now})"],
+final_state_key:"woken={woken},ready={sched.ready_count(s)},sleepers={s.sleepers.len()}"
+})
+}
+if woken==2{
+// Strict QoS priority: Realtime (tid=2) must be picked before Background (tid=1)
+let first=sched.pick_next(mut s)
+let second=sched.pick_next(mut s)
+if first!=some((2,sched.QosClass.Realtime))or second!=some((1,sched.QosClass.Background)){
+return some(Counterexample{
+inv_id:INV_SINGLE_RUNNING_PER_CPU,
+reason:"sched strict 4-QoS priority violated",
+depth:3,
+trace:["advance_time({now})","pick_next","pick_next"],
+final_state_key:"first={first.show()},second={second.show()}"
+})
+}
+}
+}
+}
+}
+none
+}
+/// Format a counterexample as a human-readable shortest trace.
+pub fn format_counterexample(cx:Counterexample)->Str{
+let steps=if cx.trace.is_empty(){"<init>"}else{cx.trace.join(" -> ")}
+"INV-{cx.inv_id} violated at depth {cx.depth}: {cx.reason} | trace: {steps}"
+}
+// ---- Test Suite ----
+test"G5 bounded BFS model check: clean kernel state machine holds all 6 invariants"{
+let b=apply_bound_overrides(
+default_bounds(),
+env.get("SIQ_MC_DEPTH"),
+env.get("SIQ_MC_MAX_STATES"),
+env.get("SIQ_MC_PROCS"),
+env.get("SIQ_MC_CAPS"),
+env.get("SIQ_MC_OBJS")
+)
+let rep=explore_bfs(b,MUT_NONE)
+assert rep.violation.is_none()
+assert rep.states_explored>50
+assert rep.transitions_fired>200
+assert rep.max_depth_reached>=4
+}
+test"G5 bounded DFS model check: clean kernel state machine agrees with BFS"{
+let b=ModelBounds{num_procs:3,num_caps:4,num_objs:3,max_depth:4,max_states:2000,budget_max:3,global_quota:6}
+let rep=explore_dfs(b,MUT_NONE)
+assert rep.violation.is_none()
+assert rep.states_explored>20
+assert rep.transitions_fired>100
+}
+test"G5 U64 budget boundary and kernel_core.sched exhaustive checks"{
+assert verify_u64_budget_boundaries(MUT_NONE).is_none()
+let cx=verify_u64_budget_boundaries(MUT_BUDGET_WRAP).unwrap()
+assert cx.inv_id==INV_BUDGET_NO_OVERFLOW_OR_NEG
+assert format_counterexample(cx).contains("INV-4")
+assert verify_kernel_core_sched_model().is_none()
+}
+test"G5 mutant 1 (use-after-revoke / ABA): BFS catches INV-1 with shortest trace"{
+let b=default_bounds()
+let rep=explore_bfs(b,MUT_USE_AFTER_REVOKE)
+assert rep.violation.is_some()
+let cx=rep.violation.unwrap()
+assert cx.inv_id==INV_NO_USE_AFTER_REVOKE
+assert cx.depth==2
+assert cx.trace.len()==2
+assert format_counterexample(cx).contains("cap_revoke")
+}
+test"G5 mutant 2 (rights escalation): BFS catches INV-2 with shortest trace"{
+let b=default_bounds()
+let rep=explore_bfs(b,MUT_RIGHTS_ESCALATE)
+assert rep.violation.is_some()
+let cx=rep.violation.unwrap()
+assert cx.inv_id==INV_NO_RIGHTS_ESCALATION
+assert cx.depth==1
+assert cx.trace.len()==1
+assert format_counterexample(cx).contains("INV-2")
+}
+test"G5 mutant 7 (derive without RIGHT_DERIVE): BFS catches INV-2 on 2-step chain"{
+let b=default_bounds()
+let rep=explore_bfs(b,MUT_DERIVE_NO_RIGHT)
+assert rep.violation.is_some()
+let cx=rep.violation.unwrap()
+assert cx.inv_id==INV_NO_RIGHTS_ESCALATION
+assert cx.depth==2
+assert cx.trace.len()==2
+assert format_counterexample(cx).contains("INV-2")
+}
+test"G5 mutant 3 (double RUNNING on CPU): BFS catches INV-3 with shortest trace"{
+let b=default_bounds()
+let rep=explore_bfs(b,MUT_DOUBLE_RUNNING)
+assert rep.violation.is_some()
+let cx=rep.violation.unwrap()
+assert cx.inv_id==INV_SINGLE_RUNNING_PER_CPU
+assert cx.depth==1
+assert cx.trace.len()==1
+assert format_counterexample(cx).contains("INV-3")
+}
+test"G5 mutant 8 (IPC wakeup preemption double RUNNING): BFS catches INV-3 on multi-step trace"{
+let b=default_bounds()
+let rep=explore_bfs(b,MUT_IPC_PREEMPT_DOUBLE_RUN)
+assert rep.violation.is_some()
+let cx=rep.violation.unwrap()
+assert cx.inv_id==INV_SINGLE_RUNNING_PER_CPU
+assert cx.depth>=2
+assert format_counterexample(cx).contains("ipc_signal")
+}
+test"G5 mutant 4 (budget U64 wraparound): BFS catches INV-4 with shortest trace"{
+let b=default_bounds()
+let rep=explore_bfs(b,MUT_BUDGET_WRAP)
+assert rep.violation.is_some()
+let cx=rep.violation.unwrap()
+assert cx.inv_id==INV_BUDGET_NO_OVERFLOW_OR_NEG
+assert cx.depth==1
+assert cx.trace.len()==1
+assert format_counterexample(cx).contains("INV-4")
+}
+test"G5 mutant 9 (quota leak on process kill): BFS catches INV-4 with shortest trace"{
+let b=default_bounds()
+let rep=explore_bfs(b,MUT_QUOTA_LEAK_ON_KILL)
+assert rep.violation.is_some()
+let cx=rep.violation.unwrap()
+assert cx.inv_id==INV_BUDGET_NO_OVERFLOW_OR_NEG
+assert cx.depth==1
+assert cx.trace.len()==1
+assert format_counterexample(cx).contains("proc_kill")
+}
+test"G5 mutant 5 (stale kill_epoch accepted): BFS catches INV-5 with shortest trace"{
+let b=default_bounds()
+let rep=explore_bfs(b,MUT_STALE_EPOCH)
+assert rep.violation.is_some()
+let cx=rep.violation.unwrap()
+assert cx.inv_id==INV_KILL_EPOCH_INVALIDATES_OLD
+assert cx.depth==1
+assert cx.trace.len()==1
+assert format_counterexample(cx).contains("INV-5")
+}
+test"G5 mutant 6 (scheduler lock leaked on early return): BFS catches INV-6 with shortest trace"{
+let b=default_bounds()
+let rep=explore_bfs(b,MUT_LOCK_LEAK)
+assert rep.violation.is_some()
+let cx=rep.violation.unwrap()
+assert cx.inv_id==INV_SCHED_LOCK_RELEASED
+assert cx.depth==1
+assert cx.trace.len()==1
+assert format_counterexample(cx).contains("INV-6")
+}
