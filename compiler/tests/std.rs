@@ -626,7 +626,6 @@ fn field_updates_keep_value_semantics() {
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn field_updates_are_in_place_when_unique_and_copied_when_shared() {
-    let start = std::time::Instant::now();
     let out = native(FIELD_UPDATES);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(stdout(&out), FIELD_UPDATES_OUT);
@@ -635,7 +634,16 @@ fn field_updates_are_in_place_when_unique_and_copied_when_shared() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(stdout(&out), "200000
 ");
-    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    // Not a wall-clock limit (it failed on a loaded machine): the allocations of 2,000 pushes through a field are counted. In place they are the doublings of
+    // the list (about a dozen); a copy of the list at each push would be 2,000 and more.
+    let bench = "use std.bench\nstruct Bag{\nitems:List[Int]\n}\nimpl Bag{\nfn add(mut self,x:Int){\nself.items.push(x)\n}\n}\nbench \"pushes\" {\nvar big=Bag{items:[]}\nfor i in 0..2000{\nbig.add(i)\n}\nlet _b=bench.black_box(big.items.len())\n}\n";
+    let dir = common::program("field_pushes_bench.sq", bench);
+    let o = common::siq_in(&dir, &["bench", "field_pushes_bench.sq", "--json", "--millis", "100"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let at = o.stdout.find("\"allocs_per_op\":").unwrap_or_else(|| panic!("{}", o.stdout)) + "\"allocs_per_op\":".len();
+    let allocs: f64 = o.stdout[at..].split(',').next().unwrap().trim().parse().unwrap();
+    assert!(allocs < 100.0, "{allocs} allocations for 2,000 pushes through a field (a copy each time is 2,000)");
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
