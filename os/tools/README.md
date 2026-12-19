@@ -9,6 +9,15 @@ bash os/tools/phase17_host_model_test.sh
 ```
 SiqodOS has no preemptive kernel scheduler or context switch yet (item 9.776 is open); a pass of this script says nothing about kernel scheduling.
 
+## `make_esp_image.sh`, `verify_esp_image.sh`, `matrix_test.sh` (ESP-only boot gate)
+The phase harnesses boot with a VirtIO data disk, which hides a fault of the path that real hardware takes: the programs live only on the ESP (`\SQDIR001\*.elf`, read before ExitBootServices, no `virtio_fs_gate`). That path has its own size limit (`BIG_ELF_MAX` in `elf_disk.sq`, shared with the loader), and a program above it is skipped silently (`ELF_LOAD_ERR ... ESP_MISSING_ELF` at the first `run`). These three scripts cover it:
+```sh
+bash os/tools/make_esp_image.sh OUT.img
+bash os/tools/verify_esp_image.sh [OUT.img]
+bash os/tools/matrix_test.sh --suite 12 --only M01,M03
+```
+Rows M01 (`esp-only`) and M03 (`esp-virtio`) of the matrix are part of the gate of every change to `os/kernel`: M01 starts the desktop from a 918 KiB `desktop_cli.elf` that exists only on the ESP and expects `CLIENT_RED_OK` and `UI_DESK_FOCUS_NOTEPAD`. The matrix keeps its monitor pipes in `mktemp` space, so run it with a work directory on the WSL file system (not `/mnt`).
+
 ## `mkgpt.sh` (Small GPT Test Disks for the PartitionGate)
 `bash os/tools/mkgpt.sh OUT.img SIZE_MIB casfs|foreign` builds a raw GPT image (never a device path): an ESP plus a blank partition of the dedicated SiqodOS CASFS type GUID (the 16 ASCII bytes `SIQODOSCASFSPART`); `foreign` adds a Windows basic-data partition, i.e. a disk that carries another OS. `phase11_test.sh` uses `casfs` images (the NVMe and AHCI write tests run only inside that partition); `phase13_test.sh` uses `foreign` (the gate must refuse, the image must stay byte-identical) and a foreign VirtIO disk (never formatted, never written).
 
