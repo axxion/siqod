@@ -153,6 +153,84 @@ print("{m.u8(0).is_none()}")
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A map and reads of the same file through `std.fs` (a whole `read`, `read_at`, `seek` and `read`, a `BufReader` in odd pieces) agree on 4,000 `F32`
+/// (a tester saw them part after the first 552 on Windows, which `mmap.map` cannot cause: it opens a handle of its own and closes it after the section is made; `read_at` keeps
+/// the position the library holds, whatever a positional `ReadFile` does to the handle's own). On the interpreter and natively.
+#[test]
+fn a_map_and_the_reads_of_the_same_file_agree() {
+    let src = r#"use std.mmap
+use std.fs
+fn main()!fs{
+var buf:Buf[F32]=Buf.new(4000)
+for i in 0..4000{
+buf[i]=(i.to[Float]()*0.37-5.0).to[F32]()
+}
+fs.write_bytes("same.bin",buf.to_bytes()).unwrap()
+let m=mmap.map("same.bin").unwrap()
+let f=fs.open("same.bin").unwrap()
+let all=f.read(16000).unwrap()
+var bad=0
+for i in 0..4000{
+if m.bytes(i*4,i*4+4).unwrap()!=all[i*4..i*4+4]{
+bad+=1
+}
+if m.f32_le(i*4).unwrap()!=buf[i]{
+bad+=1
+}
+if f.read_at(i*4,4).unwrap()!=m.bytes(i*4,i*4+4).unwrap(){
+bad+=1
+}
+}
+print("whole and positional: {all.len()} {m.len()} bad {bad}")
+let _s=f.seek(fs.Seek.Start(0)).unwrap()
+var seq=0
+for i in 0..4000{
+if f.read(4).unwrap()!=m.bytes(i*4,i*4+4).unwrap(){
+seq+=1
+}
+}
+print("sequential: bad {seq}")
+let g=fs.open("same.bin").unwrap()
+let a=g.read(100).unwrap()
+let _z=g.read_at(8000,4).unwrap()
+let b=g.read(4).unwrap()
+print("position kept: {a==m.bytes(0,100).unwrap() and b==m.bytes(100,104).unwrap()}")
+let r=fs.buf_reader_with(fs.open("same.bin").unwrap(),64)
+var off=0
+var k=0
+var odd=0
+while off<m.len(){
+let got=r.read(1+(k*37)%61).unwrap()
+k+=1
+if got.is_empty(){
+break
+}
+if got!=m.bytes(off,off+got.len()).unwrap(){
+odd+=1
+}
+off+=got.len()
+}
+print("buffered: {off} bad {odd}")
+f.close().unwrap()
+m.close()
+}
+"#;
+    let dir = common::scratch("models-same-file");
+    std::fs::write(dir.join("same.sq"), src).unwrap();
+    let run = common::siq_in(&dir, &["run", "same.sq"]);
+    assert_eq!(run.status, 0, "{}{}", run.stdout, run.stderr);
+    let exe = dir.join(if cfg!(windows) { "same.exe" } else { "same" });
+    let b = common::siq_in(&dir, &["build", "same.sq", "-o", &exe.to_string_lossy()]);
+    assert_eq!(b.status, 0, "{}", b.stderr);
+    let ran = common::output_within(Command::new(&exe).current_dir(&dir)).unwrap();
+    assert_eq!(ran.status.code(), Some(0), "{}", String::from_utf8_lossy(&ran.stderr));
+    let native = common::text(&ran.stdout).replace("\r\n", "\n");
+    let want = "whole and positional: 16000 16000 bad 0\nsequential: bad 0\nposition kept: true\nbuffered: 16000 bad 0\n";
+    assert_eq!(run.stdout.replace("\r\n", "\n"), want, "interpreter");
+    assert_eq!(native, want, "native");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A file that another process cuts short while it is mapped (Linux): the map's next read of a page past the new end is a fault, which ends the program the way every wild access does (`error: invalid memory access`,
 /// status 101: not wrong data, not a hang), and `mmap.read_copy` of the same file survives it and reads the old bytes. The program (built for Linux, run on Linux, or in WSL `Ubuntu` where the host is Windows:
 /// the guard, the slot lock of the machine) tells on standard error when it has read the first page and waits for a line on standard input; the script cuts the file to nothing, then sends the line. Skipped
