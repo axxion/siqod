@@ -3948,3 +3948,232 @@ top+=lh
 top-y
 }
 }
+/// How `Image.resize` reads the source. `Nearest` takes the pixel under the centre of the new pixel; `Bilinear` is the tent of width one pixel,
+/// `Bicubic` the Catmull-Rom cubic (Keys, a = -0.5) and `Lanczos` the windowed sinc of three lobes; each of these three widens its support by the
+/// factor of the shrink when it shrinks, so every source pixel counts (no aliasing). `Area` is the exact average of the rectangle of the source a new
+/// pixel covers, with fractions of pixels at its edges, for a shrink and for an enlargement alike.
+@derive(Eq,Show,Clone)
+pub enum Filter{
+Nearest
+Bilinear
+Bicubic
+Lanczos
+Area
+}
+// For each of the `dst` new positions along one axis: the first source index (`start`), the number of source pixels (`count`) and their weights
+// (`w`, `stride` places to a position).
+struct Taps{
+start:Buf[Int]
+count:Buf[Int]
+w:Buf[Int]
+stride:Int
+}
+// The weight of a source pixel at the distance `t` (in pixels of the new picture's scale) from the centre.
+fn kernel(f:gfx.Filter,t:Float)->Float{
+let x=t.abs()
+if f==gfx.Filter.Bilinear{
+if x<1.0{1.0-x}else{0.0}
+}else if f==gfx.Filter.Bicubic{
+if x<1.0{((1.5*x)-2.5)*x*x+1.0}else if x<2.0{(((x-5.0)*x+8.0)*x-4.0)*(-0.5)}else{0.0}
+}else{
+if x==0.0{
+1.0
+}else if x<3.0{
+let a=3.141592653589793*x
+let b=a/3.0
+gfx.sin(a)/a*(gfx.sin(b)/b)
+}else{
+0.0
+}
+}
+}
+// The taps of an axis from `src` to `dst` pixels (both at least 1) for `f`. Nearest and Area are integers only; the other three weights are made in
+// binary64 from `+ - * /` (the sine of `gfx.sin` too), normalised to sum 1, rounded to 1/65536 (halves away from zero) and the largest one (the first
+// of equals) takes the rest, so that every row of weights sums to exactly 65536. Taps outside the picture are dropped before the weights are
+// normalised, which makes the edge pixels count more there.
+fn taps(src:Int,dst:Int,f:gfx.Filter)->gfx.Taps{
+var start:Buf[Int]=Buf.new(dst)
+var count:Buf[Int]=Buf.new(dst)
+if f==gfx.Filter.Nearest{
+var w:Buf[Int]=Buf.new(dst)
+for x in 0..dst{
+start[x]=((2*x+1)*src)/(2*dst)
+count[x]=1
+w[x]=65536
+}
+return gfx.Taps{start:start,count:count,w:w,stride:1}
+}
+if f==gfx.Filter.Area{
+var stride=1
+for x in 0..dst{
+let xa=x*src
+start[x]=xa/dst
+count[x]=(xa+src-1)/dst-xa/dst+1
+if count[x]>stride{
+stride=count[x]
+}
+}
+var w:Buf[Int]=Buf.new(dst*stride)
+for x in 0..dst{
+let xa=x*src
+let xb=xa+src
+for k in 0..count[x]{
+let clo=(start[x]+k)*dst
+let lo=if clo>xa{clo}else{xa}
+let hi=if clo+dst<xb{clo+dst}else{xb}
+w[x*stride+k]=hi-lo
+}
+}
+return gfx.Taps{start:start,count:count,w:w,stride:stride}
+}
+let scale=src.to[Float]()/dst.to[Float]()
+let fs=if scale>1.0{scale}else{1.0}
+let base=if f==gfx.Filter.Bilinear{1.0}else if f==gfx.Filter.Bicubic{2.0}else{3.0}
+let sup=base*fs
+let stride=(2.0*sup).to[Int]()+3
+var w:Buf[Int]=Buf.new(dst*stride)
+for x in 0..dst{
+let center=(x.to[Float]()+0.5)*scale
+var lo=(center-sup+0.5).to[Int]()
+var hi=(center+sup+0.5).to[Int]()
+if lo<0{
+lo=0
+}
+if hi>src{
+hi=src
+}
+var sum=0.0
+var fw:List[Float]=[]
+for j in 0..hi-lo{
+let v=gfx.kernel(f,((lo+j).to[Float]()-center+0.5)/fs)
+fw.push(v)
+sum+=v
+}
+if hi<=lo or not(sum>1e-9 or sum<-1e-9){
+var near=((2*x+1)*src)/(2*dst)
+start[x]=near
+count[x]=1
+w[x*stride]=65536
+}else{
+start[x]=lo
+count[x]=hi-lo
+var total=0
+var big=0
+for j in 0..hi-lo{
+let q=(fw[j]/sum*65536.0).round().to[Int]()
+w[x*stride+j]=q
+total+=q
+if q>w[x*stride+big]{
+big=j
+}
+}
+w[x*stride+big]+=65536-total
+}
+}
+gfx.Taps{start:start,count:count,w:w,stride:stride}
+}
+impl gfx.Image{
+/// The image at `nw` by `nh` pixels read as `filter` says (see `Filter`), on the premultiplied channels, so a transparent edge does not bleed its colour.
+/// A size below 1, or an empty image, gives an empty image of `nw` by `nh`. Integers decide every bit: the same pixels on every target.
+///
+/// The rule: new pixel `x` has its centre at `(x + 0.5) * src / dst` in source pixels. `Nearest` takes the source pixel `((2x + 1) * src) / (2 * dst)`
+/// (whole-number division); `Area` weights each source pixel by the length of its overlap with `[x * src / dst, (x + 1) * src / dst)`, the sums of the
+/// two axes are exact, and the result is divided once by `src_w * src_h`, halves up (so a shrink by `Area` equals `box_down`). The other three are
+/// separable: the weights of an axis are whole numbers in 1/65536 (see `taps`) that sum to 65536, the horizontal pass leaves 8 fractional bits (rounded,
+/// halves up, then limited to 0..=255 whole), the vertical pass rounds to a whole channel (halves up) and limits it to 0..=255; the colour channels
+/// are then limited to the alpha. A size that is the image's own gives the image back, bit for bit, for every filter.
+pub fn resize(self,nw:Int,nh:Int,filter:gfx.Filter)->gfx.Image{
+let ow=self.width
+let oh=self.height
+if nw<=0 or nh<=0 or ow==0 or oh==0{
+return gfx.Image.new(nw,nh)
+}
+let area=filter==gfx.Filter.Area
+let tx=gfx.taps(ow,nw,filter)
+let ty=gfx.taps(oh,nh,filter)
+// The horizontal pass: `nw` by `oh` pixels of four channels each (the sums of the Area filter whole; 8 fractional bits otherwise).
+var mid:Buf[U32]=Buf.new(nw*oh*4)
+for y in 0..oh{
+let row=y*ow
+for x in 0..nw{
+let s0=tx.start[x]
+var sr=0
+var sg=0
+var sb=0
+var sa=0
+for k in 0..tx.count[x]{
+let wt=tx.w[x*tx.stride+k]
+let p=self.px[row+s0+k].to[Int]()
+sr+=wt*(p&255)
+sg+=wt*((p>>8)&255)
+sb+=wt*((p>>16)&255)
+sa+=wt*((p>>24)&255)
+}
+let o=(y*nw+x)*4
+if area{
+mid[o]=sr.to[U32]()
+mid[o+1]=sg.to[U32]()
+mid[o+2]=sb.to[U32]()
+mid[o+3]=sa.to[U32]()
+}else{
+mid[o]=gfx.clamp_to((sr+128)>>8,65280).to[U32]()
+mid[o+1]=gfx.clamp_to((sg+128)>>8,65280).to[U32]()
+mid[o+2]=gfx.clamp_to((sb+128)>>8,65280).to[U32]()
+mid[o+3]=gfx.clamp_to((sa+128)>>8,65280).to[U32]()
+}
+}
+}
+// The vertical pass.
+var out=gfx.Image.new(nw,nh)
+let total=ow*oh
+let half=total/2
+for y in 0..nh{
+let s0=ty.start[y]
+let cnt=ty.count[y]
+for x in 0..nw{
+var sr=0
+var sg=0
+var sb=0
+var sa=0
+for k in 0..cnt{
+let wt=ty.w[y*ty.stride+k]
+let o=((s0+k)*nw+x)*4
+sr+=wt*mid[o].to[Int]()
+sg+=wt*mid[o+1].to[Int]()
+sb+=wt*mid[o+2].to[Int]()
+sa+=wt*mid[o+3].to[Int]()
+}
+var r=0
+var g=0
+var b=0
+var a=0
+if area{
+r=(sr+half)/total
+g=(sg+half)/total
+b=(sb+half)/total
+a=(sa+half)/total
+}else{
+r=gfx.clamp_to((sr+8388608)>>24,255)
+g=gfx.clamp_to((sg+8388608)>>24,255)
+b=gfx.clamp_to((sb+8388608)>>24,255)
+a=gfx.clamp_to((sa+8388608)>>24,255)
+if r>a{
+r=a
+}
+if g>a{
+g=a
+}
+if b>a{
+b=a
+}
+}
+out.px[y*nw+x]=(r|(g<<8)|(b<<16)|(a<<24)).to[U32]()
+}
+}
+out
+}
+}
+// `v` limited to 0..=`hi`.
+fn clamp_to(v:Int,hi:Int)->Int{
+if v<0{0}else if v>hi{hi}else{v}
+}
