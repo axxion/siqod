@@ -59,3 +59,4 @@ The height plane of a G-buffer (`sprite.Frame` has none; the depth gives the pla
 ## Errors
 
 `LGP001`: `read` on a `Lit` without a device. Every other error is `gpu.Err` of the device (`GPUnnn`, `VKnnn`).
+- A frame side outside 0 to `lightgpu.MAX_SIDE` (65536) traps in `buffer_size`, `noise_width`, `params`, `params_buf` and `rain_table`.

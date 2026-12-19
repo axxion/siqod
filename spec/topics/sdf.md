@@ -68,3 +68,5 @@ free      sdf.smooth_min(a,b,k) sdf.smooth_max(a,b,k)  sdf.sphere_dist(p,r) box_
 | `s.scale(1.0, 2.0, 1.0)` | `s.scale_xyz(1.0, 2.0, 1.0)` (`scale` takes one number) |
 | `sdf.cylinder(r, height)` | `sdf.cylinder(r, height / 2.0)`: half height |
 | `s.sample(...)` in a function without `!async` | declare `!async`, or use `sample_serial` |
+
+- A grid of more than `sdf.MAX_SAMPLES` (2^28) samples (`sample`, `sample_serial`, and the grids `surf` makes from a `cell`) traps with a message, as does a NaN or tiny `cell` that would make one.

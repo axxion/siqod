@@ -202,9 +202,10 @@ fn expect_oom(who: &str, site: &str, n: i64, e: &Ended) {
     assert_eq!((e.trap.as_deref(), e.status), (Some(OOM), 101), "{who}: {site}({n}) must end with `error: out of memory`: {e:?}");
 }
 
-/// For `png_new` the product of the width and the 4 bytes of a pixel is checked by the language before the buffer is asked for.
+/// For `png_new` the product of the width and the 4 bytes of a pixel is checked by `png.Image.new` itself (a size of more than `math.MAX_SAMPLES` bytes, or one whose
+/// product does not fit, is refused with a message of its own) before the buffer is asked for.
 fn oom_or_overflow(site: &str, e: &Ended) -> bool {
-    site == "png_new" && e.trap.as_deref() == Some("integer overflow: does not fit in Int") && e.status == 101
+    site == "png_new" && e.trap.as_deref().is_some_and(|t| t.starts_with("png.Image.new: ") && t.contains("is too large")) && e.status == 101
 }
 
 fn check_huge(who: &str, site: &str, n: i64, e: &Ended) {

@@ -27,3 +27,4 @@ fn main() {
 (255, 128, 0, 255)
 err(Truncated)
 ```
+- **Limits.** `math.MAX_SAMPLES` (2^30) is the most samples (bytes of a picture or texture, floats of a plane) one raster that a program builds holds: `png.Image.new`, `plane.Plane.new`, `sprite.Frame.new` and `texc.decode_bc1/5/7` trap with a message naming the call, the size and the limit for more, or for a negative size (never `integer overflow` or `out of memory`). `gpu.level_bytes` traps past 2^40 bytes and `gpu.workgroup` past `gpu.MAX_WORKGROUP` (65536) cells. A decoder is stricter and answers `err`: a header over 67,108,864 pixels is refused before anything is allocated.

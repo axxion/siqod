@@ -2,7 +2,7 @@
 //! -1, 0, 2^31 - 1, 2^62, `Int.max_value()`, and every pair of them for two sizes): what a function that returns a `Res` or a text of any width must never do is trap on
 //! arithmetic (`width - self.len()` of `Int.min_value()`, `w * h * 4` of 2^31 - 1 by 2^31 - 1 were two such traps). A size that cannot be made is `out of memory` (9.629); a
 //! constructor that multiplies sizes (`png.Image.new`, `plane.Plane.new`, `gfx.Image.new`, `sprite.Frame.new`) keeps the precondition of `siq topic bytes`: a product that does
-//! not fit in `Int` is `integer overflow`, and the table below says so for each; any other end is a new behaviour and fails the test.
+//! not fit in `Int` is `integer overflow` (or, for the three that share `math.area_len`, the message that names the call and `math.MAX_SAMPLES`), and the table below says so for each; any other end is a new behaviour and fails the test.
 
 mod common;
 
@@ -158,7 +158,9 @@ fn sweep<'a>(tag: &str, jobs: Vec<(usize, &'a str, &'a str)>, probe: impl Fn(usi
                         ok || memory
                             || err.starts_with("error: integer overflow")
                             || err.starts_with("error: bad buffer length")
-                            || err.starts_with("error: plane: the size must not be negative")
+                            // The shared check of `math.area_len` (`png.Image.new`, `plane.Plane.new`, `sprite.Frame.new`): a size past `math.MAX_SAMPLES` or a negative one is refused with a message of its own.
+                            || err.contains("is too large (at most ")
+                            || err.contains("must not be negative, and the last number must be at least 1")
                     }
                     // A count: the value, or `out of memory`, or the `requires` of a function that does not take it (a negative scale), or `bad buffer length` of `Buf.new`; never an arithmetic trap.
                     Kind::Counts => ok || memory || err.starts_with("error: requires") || err.starts_with("error: bad buffer length"),

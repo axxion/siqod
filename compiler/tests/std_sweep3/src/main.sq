@@ -1,0 +1,333 @@
+// Round 11 sweep, codec and media modules: a size computed from a count, a dimension or a header is refused before anything is multiplied or allocated.
+// `siq run src/main.sq -- SITE N` runs one call with the size `N` (the driver is `compiler/tests/std_sweep3.rs`): it prints `ok ...` when the call
+// answers (a value or an `err`), and a refused size is a trap whose message the driver compares.
+use std.art
+use std.audio
+use std.compress
+use std.asset
+use std.env
+use std.gpu
+use std.glyph
+use std.gpusort
+use std.hash
+use std.io
+use std.jpeg
+use std.light
+use std.lightgpu
+use std.ogg
+use std.ot
+use std.plane
+use std.png
+use std.sdf
+use std.sprite
+use std.surf
+use std.texc
+use std.vec
+use std.zstd
+
+// ---- bytes of files ----
+fn be32(n: Int) -> List[Int] {
+    [(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255]
+}
+
+// A PNG chunk with its length and checksum.
+fn chunk(tag: List[Int], body: List[Int]) -> List[Int] {
+    be32(body.len()) + tag + body + be32(hash.crc32_bytes(Bytes.of(tag + body)))
+}
+
+// A PNG file that has the IHDR of an image `w` by `h` (colour type 6, 8 bits) and an end chunk, and no pixels.
+fn png_header(w: Int, h: Int) -> Bytes {
+    let sig = [137, 80, 78, 71, 13, 10, 26, 10]
+    let ihdr = chunk([73, 72, 68, 82], be32(w) + be32(h) + [8, 6, 0, 0, 0])
+    let iend = chunk([73, 69, 78, 68], [])
+    Bytes.of(sig + ihdr + iend)
+}
+
+// A JPEG that opens with a frame of `w` by `h`, three components, and ends.
+fn jpeg_header(w: Int, h: Int) -> Bytes {
+    let sof = [255, 192, 0, 17, 8, (h >> 8) & 255, h & 255, (w >> 8) & 255, w & 255, 3, 1, 17, 0, 2, 17, 0, 3, 17, 0]
+    Bytes.of([255, 216] + sof + [255, 217])
+}
+
+// A zstd frame whose header says the content is `fcs` bytes (single segment, an 8-byte size) and that holds one empty raw block.
+fn zstd_fcs(fcs: Int) -> Bytes {
+    var size: List[Int] = []
+    for i in 0..8 {
+        size.push((fcs >> (8 * i)) & 255)
+    }
+    Bytes.of([40, 181, 47, 253, 224] + size + [1, 0, 0])
+}
+
+// A zstd frame with a window descriptor `wd` and no content size, one empty raw block.
+fn zstd_window(wd: Int) -> Bytes {
+    Bytes.of([40, 181, 47, 253, 0, wd, 1, 0, 0])
+}
+
+// A WAV file of 16-bit PCM with a data chunk that says `size` bytes and holds `have` of them.
+fn le32(n: Int) -> List[Int] {
+    [n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >> 24) & 255]
+}
+
+fn wav(rate: Int, channels: Int, size: Int, have: Int) -> Bytes {
+    var data: List[Int] = []
+    for _i in 0..have {
+        data.push(0)
+    }
+    let fmt = [102, 109, 116, 32] + le32(16) + [1, 0, channels & 255, 0] + le32(rate) + le32(rate * channels * 2) + [channels * 2, 0, 16, 0]
+    Bytes.of([82, 73, 70, 70] + le32(36 + have) + [87, 65, 86, 69] + fmt + [100, 97, 116, 97] + le32(size) + data)
+}
+
+// ---- an Ogg Vorbis file whose setup header asks for many large codebooks ----
+struct Bits {
+    bytes: List[Int]
+    fill: Int
+}
+
+fn put(b: mut Bits, v: Int, n: Int) {
+    for i in 0..n {
+        if b.fill % 8 == 0 {
+            b.bytes.push(0)
+        }
+        let at = b.bytes.len() - 1
+        b.bytes[at] = b.bytes[at] | (((v >> i) & 1) << (b.fill % 8))
+        b.fill += 1
+    }
+}
+
+fn vorbis_ident() -> List[Int] {
+    [1, 118, 111, 114, 98, 105, 115] + le32(0) + [1] + le32(44100) + le32(0) + le32(0) + le32(0) + [184, 1]
+}
+
+fn vorbis_comment() -> List[Int] {
+    [3, 118, 111, 114, 98, 105, 115] + le32(0) + le32(0) + [1]
+}
+
+// The setup packet: `books` codebooks of 2^20 entries of 16 dimensions (all codes 20 bits long, a complete code), a lookup of type 1.
+fn vorbis_setup(books: Int) -> List[Int] {
+    var b = Bits { bytes: [], fill: 0 }
+    put(mut b, books - 1, 8)
+    for _k in 0..books {
+        put(mut b, 5653314, 24)
+        put(mut b, 16, 16)
+        put(mut b, 1048576, 24)
+        put(mut b, 1, 1)
+        put(mut b, 19, 5)
+        put(mut b, 1048576, 21)
+        put(mut b, 1, 4)
+        put(mut b, 0, 32)
+        put(mut b, 0, 32)
+        put(mut b, 0, 4)
+        put(mut b, 0, 1)
+        put(mut b, 0, 1)
+        put(mut b, 0, 1)
+    }
+    [5, 118, 111, 114, 98, 105, 115] + b.bytes
+}
+
+// An Ogg page of one packet (a packet is cut into segments of 255).
+fn ogg_page(seq: Int, kind: Int, packet: List[Int]) -> List[Int] {
+    var segs: List[Int] = []
+    var left = packet.len()
+    while left >= 255 {
+        segs.push(255)
+        left -= 255
+    }
+    segs.push(left)
+    [79, 103, 103, 83, 0, kind, 0, 0, 0, 0, 0, 0, 0, 0] + le32(1) + le32(seq) + [0, 0, 0, 0, segs.len()] + segs + packet
+}
+
+fn vorbis_file(books: Int) -> Bytes {
+    Bytes.of(ogg_page(0, 2, vorbis_ident()) + ogg_page(1, 0, vorbis_comment()) + ogg_page(2, 0, vorbis_setup(books)))
+}
+
+fn shown(r: Res[Int, Str]) -> Str {
+    match r {
+        ok(v) => "ok {v}"
+        err(e) => "err {e}"
+    }
+}
+
+fn camera() -> art.Camera {
+    art.Camera { pitch: 1.0, dir: 1, dirs: 1, yaw: 1.0, scale: 1.0, target: vec.Vec3 { x: 1.0, y: 1.0, z: 1.0 }, w: 1, h: 1, right: vec.Vec3 { x: 1.0, y: 1.0, z: 1.0 }, up: vec.Vec3 { x: 1.0, y: 1.0, z: 1.0 }, toward: vec.Vec3 { x: 1.0, y: 1.0, z: 1.0 } }
+}
+
+pub fn main() !io !env !async {
+    let args = env.args()
+    let site = args[0]
+    let n = args[1].int()
+    let small = Bytes.of([1, 2, 3])
+    if site == "png_new" {
+        io.print("ok {png.Image.new(n, 1).rgba.len()}")
+    } else if site == "png_new_tall" {
+        io.print("ok {png.Image.new(1, n).rgba.len()}")
+    } else if site == "plane_new" {
+        let p: plane.Plane[U8] = plane.Plane.new(n, 1, 1)
+        io.print("ok {p.len()}")
+    } else if site == "plane_new_channels" {
+        let p: plane.Plane[U8] = plane.Plane.new(0, 0, n)
+        io.print("ok {p.len()}")
+    } else if site == "plane_new_empty_wide" {
+        let p: plane.Plane[U8] = plane.Plane.new(n, 0, 4)
+        io.print("ok {p.len()}")
+    } else if site == "png_new_empty" {
+        io.print("ok {png.Image.new(0, n).rgba.len()}")
+    } else if site == "plane_filled" {
+        let p: plane.Plane[U8] = plane.filled(n, n, n, 0.to[U8]())
+        io.print("ok {p.len()}")
+    } else if site == "plane_bands" {
+        io.print("ok {plane.bands(n, 1).len()}")
+    } else if site == "texc_decode_bc1" {
+        io.print("ok {texc.decode_bc1(small, n, 1).len()}")
+    } else if site == "texc_decode_bc5" {
+        io.print("ok {texc.decode_bc5(small, 1, n).len()}")
+    } else if site == "texc_decode_bc7" {
+        io.print("ok {texc.decode_bc7(small, n, n).len()}")
+    } else if site == "texc_block_at" {
+        io.print("ok {texc.decode_bc1_block(small, n).len() + texc.decode_bc5_block(small, n).len() + texc.decode_bc7_block(small, n).len()}")
+    } else if site == "texc_bc1" {
+        io.print("ok {texc.bc1(small, n, 1, 1).len()}")
+    } else if site == "texc_bc5" {
+        io.print("ok {texc.bc5(small, 1, n, 1).len()}")
+    } else if site == "texc_bc7" {
+        io.print("ok {texc.bc7(small, n, n, 1).len()}")
+    } else if site == "texc_bc7_short" {
+        io.print("ok {texc.bc7(small, 2, 2, 1).len()}")
+    } else if site == "texc_mips_levels" {
+        io.print("ok {texc.mips(small, 1, 1, 1, n).len()}")
+    } else if site == "texc_mips_size" {
+        io.print("ok {texc.mips(small, n, n, n, n).len()}")
+    } else if site == "texc_mips_bc1" {
+        io.print("ok {texc.mips_bc1(small, n, 1, 1, 1).len()}")
+    } else if site == "texc_mips_bc5" {
+        io.print("ok {texc.mips_bc5(small, 1, 1, n, 1).len()}")
+    } else if site == "texc_mips_bc7" {
+        io.print("ok {texc.mips_bc7(small, 1, n, 1, 1).len()}")
+    } else if site == "audio_wav_bytes" {
+        io.print("ok {audio.wav_bytes(n, 1, Buf.new(3)).len()}")
+    } else if site == "audio_wav_channels" {
+        io.print("ok {audio.wav_bytes(44100, n, Buf.new(3)).len()}")
+    } else if site == "audio_mix" {
+        let l = audio.listener(0.0, 0.0, 0.0)
+        io.print("ok {audio.mix_positional([], l, n, 44100).len()}")
+    } else if site == "audio_mixer" {
+        io.print("ok {audio.Mixer.new(44100).render(n).len()}")
+    } else if site == "audio_synth" {
+        let s = audio.Synth { wave: audio.Wave.Sine, freq: 1.0, freq_end: 1.0, secs: 1.0, volume: 1.0, duty: 1.0, attack: 1.0, decay: 1.0, sustain: 1.0, release: 1.0 }
+        io.print("ok {s.render(n).samples().len()}")
+    } else if site == "compress_inflate_max" {
+        // A stored block holding the byte 7.
+        let d = compress.inflate_max(Bytes.of([1, 1, 0, 254, 255, 7]), n)
+        io.print(match d {
+            ok(b) => "ok {b.len()}"
+            err(e) => "err {e}"
+        })
+    } else if site == "compress_unzlib_buf" {
+        let z = compress.zlib(Bytes.of([7, 7, 7]))
+        io.print(match compress.unzlib_buf(z, n) {
+            ok(r) => "ok {r.1}"
+            err(e) => "err {e}"
+        })
+    } else if site == "light_to_image" {
+        io.print("ok {light.to_image(Buf.new(3), n, 1).rgba.len()}")
+    } else if site == "light_to_plane" {
+        io.print("ok {light.to_plane(Buf.new(3), n, 1).len()}")
+    } else if site == "lightgpu_buffer_size" {
+        io.print("ok {lightgpu.buffer_size(n, 1)}")
+    } else if site == "lightgpu_noise_width" {
+        io.print("ok {lightgpu.noise_width(n)}")
+    } else if site == "lightgpu_params" {
+        io.print("ok {lightgpu.params(n, 1, camera(), light.Scene.new(1.0)).len()}")
+    } else if site == "lightgpu_params_buf" {
+        io.print("ok {lightgpu.params_buf(1, n, camera(), light.Scene.new(1.0)).len()}")
+    } else if site == "lightgpu_rain_table" {
+        io.print("ok {lightgpu.rain_table(n, 1, 1, 1.0, 1.0).len()}")
+    } else if site == "sdf_sample" {
+        let o = vec.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+        io.print("ok {sdf.Sdf.Sphere(1.0).sample(o, 1.0, n, 1, 1).data.len()}")
+    } else if site == "sdf_sample_depth" {
+        let o = vec.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+        io.print("ok {sdf.Sdf.Sphere(1.0).sample(o, 1.0, 1, 1, n).data.len()}")
+    } else if site == "sdf_sample_serial" {
+        let o = vec.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+        io.print("ok {sdf.Sdf.Sphere(1.0).sample_serial(o, 1.0, n, n, 1).data.len()}")
+    } else if site == "sprite_frame" {
+        io.print("ok {sprite.Frame.new(n, 1).w}")
+    } else if site == "surf_seed" {
+        io.print("ok {surf.surfels(sdf.Sdf.Sphere(1.0), 0.5, n).n > 0}")
+    } else if site == "surf_seed_serial" {
+        io.print("ok {surf.surfels_serial(sdf.Sdf.Sphere(1.0), 0.5, n).n > 0}")
+    } else if site == "surf_tiny_cell" {
+        io.print("ok {surf.surfels(sdf.Sdf.Sphere(1.0), 0.000000001, 0).n}")
+    } else if site == "surf_nan_cell" {
+        io.print("ok {surf.surfels(sdf.Sdf.Sphere(1.0), 0.0 / 0.0, 0).n}")
+    } else if site == "glyph_range" {
+        io.print("ok {glyph.range(1, n).len()}")
+    } else if site == "png_header" {
+        io.print(match png.decode(png_header(n, n)) {
+            ok(i) => "ok {i.width}"
+            err(e) => "err {e.text()}"
+        })
+    } else if site == "png_header_wide" {
+        io.print(match png.decode(png_header(n, 1)) {
+            ok(i) => "ok {i.width}"
+            err(e) => "err {e.text()}"
+        })
+    } else if site == "jpeg_header" {
+        io.print(match jpeg.decode(jpeg_header(n, n)) {
+            ok(i) => "ok {i.width}"
+            err(e) => "err {e.text()}"
+        })
+    } else if site == "jpeg_info" {
+        io.print(match jpeg.info(jpeg_header(n, n)) {
+            ok(i) => "ok {i.width}"
+            err(e) => "err {e.text()}"
+        })
+    } else if site == "zstd_fcs" {
+        io.print(match zstd.decompress(zstd_fcs(n), 1048576) {
+            ok(b) => "ok {b.len()}"
+            err(e) => "err {e.text()}"
+        })
+    } else if site == "zstd_window" {
+        io.print(match zstd.decompress(zstd_window(n), 1048576) {
+            ok(b) => "ok {b.len()}"
+            err(e) => "err {e.text()}"
+        })
+    } else if site == "wav_size" {
+        io.print(match audio.Sound.from_wav(wav(44100, 2, n, 8)) {
+            ok(s) => "ok {s.samples().len()}"
+            err(e) => "err {e.text()}"
+        })
+    } else if site == "wav_rate" {
+        io.print(match audio.Sound.from_wav(wav(n, 2, 8, 8)) {
+            ok(s) => "ok {s.samples().len()}"
+            err(e) => "err {e.text()}"
+        })
+    } else if site == "ogg_books" {
+        io.print(match ogg.open_with(vorbis_file(n), false) {
+            ok(s) => "ok {s.channels()}"
+            err(e) => "err {e.text()}"
+        })
+    } else if site == "gpusort_tiles" {
+        io.print("ok {gpusort.tiles(n)} {gpusort.blocks(n)} {gpusort.table_bytes(n)}")
+    } else if site == "ot_merge" {
+        var r: ot.GBuf = ot.GBuf { gid: [1, 1], cl: [3, 4], mask: [1, 1], cls: [1, 1], zw: [1, 1], lp: [], ser: 0, xa: [], ya: [], xo: [], yo: [], at: [], ty: [] }
+        r.merge(1, n)
+        io.print("ok {r.cl}")
+    } else if site == "gpu_level_bytes" {
+        io.print("ok {gpu.level_bytes(gpu.Format.R8, n, n)}")
+    } else if site == "gpu_level_bytes_bc" {
+        io.print("ok {gpu.level_bytes(gpu.Format.Bc7, n, 1)}")
+    } else if site == "gpu_level_size" {
+        io.print("ok {gpu.level_size(5, n)}")
+    } else if site == "gpu_workgroup" {
+        let _w: gpu.Workgroup[Int] = gpu.workgroup(n, gpu.wg_sync(1))
+        io.print("ok")
+    } else if site == "asset_frames_in" {
+        let head = asset.Head { major: 1, minor: 1, flags: 1, header_len: 1, index_len: 1, index_crc: 1, total_len: 1, hash: small }
+        let fr = asset.Frame { object: 7, clip: 0, dir: 0, frame: 0, pivot_x: 0.0, pivot_y: 0.0, planes: [], anchors: [] }
+        let ix = asset.Index { head: head, entries: [], frames: [fr], meta: Map.new() }
+        io.print("ok {ix.frames_in(n, 5).len()} {ix.frames_in(5, n).len()}")
+    } else {
+        io.print("no site {site}")
+    }
+}

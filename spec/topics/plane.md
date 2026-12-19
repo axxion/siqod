@@ -72,3 +72,5 @@ errors    atlas.Err: TooBig(i) (rectangle i is empty, too large or past the maxi
 | `plane.Plane.filled(w, h, n, v)` | `plane.filled(w, h, n, v)` |
 | `p.view(...)` then changing it to change `p` | a view is a copy once changed: `p.blit(...)` into `p` |
 | `atlas.pack(sizes)` | `atlas.pack(sizes, atlas.Opts.new())` |
+
+- A plane of more than `math.MAX_SAMPLES` samples traps with a message; `plane.bands` makes at most `plane.MAX_BANDS` (2^24) bands and traps for more.

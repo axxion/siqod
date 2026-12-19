@@ -73,3 +73,5 @@ Before the bake `AO SKY UP` are 1 and the lights 0.
 | `surf.surfels(plane, 0.1, 1)` | give the object bounds: `sdf.cube(..)` for the ground |
 | `s.data[i * 12 + 8]` | `s.get(i, surf.MAT)` |
 | `surf.surfels(..)` in a function without `!async` | declare `!async`, or use `surf.surfels_serial` |
+
+- `surfels` and `mesh` take a `cell` whose grid has at most `sdf.MAX_SAMPLES` samples; a smaller one (or NaN) traps with a message. Any `seed` is fine (the hash wraps).

@@ -47,3 +47,4 @@ err       Bad(why) (not Ogg)  NotVorbis (Opus, FLAC, ...)  Unsupported(why)  Tru
 - Loop points are the convention of games (RPG Maker, Ogg tags `LOOPSTART`, `LOOPLENGTH`/`LOOPEND`); a gapless loop needs an encoder that does not change the samples near the loop (the file is decoded exactly as stored).
 - Made with `ffmpeg -c:a libvorbis -q:a 4 in.wav out.ogg` (or `oggenc`); `siq topic audio` for the mixer, `siq topic save` for settings and saves.
 - Tested against libvorbis and ffmpeg's native decoder on files of both encoders (`compiler/tests/ogg`: `tools/check_ogg.py`), the same samples on all targets.
+- Limits: the codebooks of one file are at most `ogg.MAX_BOOKS` (2^25) entries and values together, and `decode_pcm` and `decode` return at most `ogg.MAX_PCM_SAMPLES` (2^28) samples; a file that asks for more is `Unsupported` (a header of a few bytes cannot make a gigabyte).

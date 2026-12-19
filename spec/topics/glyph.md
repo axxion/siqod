@@ -66,3 +66,4 @@ glyph.draw_text(mut cv, t, x, y) -> width   glyph.draw_text_plane(mut p, t, x, y
 - Bitmap pixel fonts are made the same way: `Font.parse` of a TrueType pixel font at its design size gives hard-edged glyphs. Not here: ligatures, right-to-left, colour emoji (kerning is optional: `with_kerning`).
 - The pictures and numbers are tested against an independent Python mirror (`compiler/tests/art/tools/golden_glyph.py`): `siq topic plane` for `std.atlas`, `siq topic window` for the window.
 - A copy of a `gfx.Font` is another handle to the same glyph cache. The interface font of `std.ui` (`siq topic ui`, Inter in `std.ui_font`) has tabular digits, a serifed I and a tailed l.
+- `glyph.range(lo, hi)` takes code points 0 to 1114111; a bound outside traps.
