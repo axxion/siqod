@@ -1835,6 +1835,90 @@ fn build_keeps_a_directory_and_replaces_a_file_whole() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `-o ""` is no file name: it is refused at once with its own message (it used to mean "the default name"), and nothing is written.
+#[test]
+fn build_refuses_an_empty_output_name() {
+    let dir = scratch("out-empty");
+    write(&dir, "main.sq", "fn main() {\n    print(\"hi\")\n}\n");
+    let o = siq(&dir, &["build", "main.sq", "-o", ""]);
+    assert_eq!(o.status, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("`-o` takes the file to write, not an empty text") && !o.stderr.contains("wrote"), "{}", o.stderr);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "something was written");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Lengths are counted in UTF-8 bytes on every system: a name of 130 two-byte letters (130 UTF-16 units, 260 bytes) is refused on Windows, Linux and macOS alike, one of 50 is written,
+/// and nothing is made for the refused one.
+#[test]
+fn build_counts_the_length_of_a_name_in_utf8_bytes_everywhere() {
+    let dir = scratch("out-utf8");
+    write(&dir, "main.sq", "fn main() {\n    print(\"hi\")\n}\n");
+    let o = siq(&dir, &["build", "main.sq", "-o", &"\u{e9}".repeat(130)]);
+    assert_eq!(o.status, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("too long") && !o.stderr.contains("wrote"), "{}", o.stderr);
+    let o = siq(&dir, &["build", "main.sq", "-o", &format!("d/{}", "\u{e9}".repeat(130))]);
+    assert_eq!(o.status, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("too long") && !dir.join("d").exists(), "{}", o.stderr);
+    let name = "\u{e9}".repeat(50);
+    let o = siq(&dir, &["build", "main.sq", "-o", &name]);
+    assert!(o.status == 0 && dir.join(&name).is_file(), "{}", o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Builds that write one output at the same time each rename their own file over it: every one of them succeeds, what stays is one whole executable (it runs), and no temporary file is left.
+#[test]
+fn builds_of_one_output_at_once_leave_one_whole_file_and_no_temporary() {
+    let dir = scratch("out-race");
+    write(&dir, "main.sq", "fn main() {\n    print(\"hi\")\n}\n");
+    for round in 0..2 {
+        let outs: Vec<Out> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..6).map(|_| sc.spawn(|| siq(&dir, &["build", "main.sq", "-o", "race.bin"]))).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for o in &outs {
+            assert!(o.status == 0, "round {round}: {}", o.stderr);
+        }
+        let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| name_of(&e.unwrap().path())).collect();
+        names.sort();
+        assert_eq!(names, ["main.sq", "race.bin"], "round {round}");
+        let r = Command::new(dir.join("race.bin")).output().unwrap();
+        assert!(r.status.success() && String::from_utf8_lossy(&r.stdout).trim() == "hi", "round {round}: the output does not run");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// On Windows a relative `-o` is counted from the current directory (the system adds it before it counts, and `MAX_PATH` is 260): from a deep directory a short name is written, one that
+/// takes the whole path past the limit is refused before anything is made, with the length of the current directory named.
+#[cfg(windows)]
+#[test]
+fn build_counts_the_current_directory_of_a_relative_output_on_windows() {
+    let base = scratch("out-cwd");
+    let mut deep = base.clone();
+    let mut k = 0;
+    while deep.to_string_lossy().len() < 215 {
+        k += 1;
+        deep = deep.join("d".repeat(20 + (k % 3)));
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    let here = deep.to_string_lossy().len();
+    write(&deep, "main.sq", "fn main() {\n    print(\"hi\")\n}\n");
+    let o = siq(&deep, &["build", "main.sq", "-o", "p.exe"]);
+    assert!(o.status == 0 && deep.join("p.exe").is_file(), "{}", o.stderr);
+    // The name that takes the whole path (with the file made beside it) past 259.
+    let fit = 249 - here - 1;
+    let ok = format!("{}.exe", "n".repeat(fit - 4));
+    let o = siq(&deep, &["build", "main.sq", "-o", &ok]);
+    assert!(o.status == 0 && deep.join(&ok).is_file(), "{}", o.stderr);
+    let before = std::fs::read_dir(&deep).unwrap().count();
+    for out in [format!("{}.exe", "n".repeat(fit - 3)), format!("sub\\{}", "m".repeat(fit))] {
+        let o = siq(&deep, &["build", "main.sq", "-o", &out]);
+        assert_eq!(o.status, 1, "{out}: {}", o.stderr);
+        assert!(o.stderr.contains(&format!("from the current directory ({here} bytes of UTF-8)")) && !o.stderr.contains("wrote"), "{out}: {}", o.stderr);
+        assert_eq!(std::fs::read_dir(&deep).unwrap().count(), before, "{out} made something");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// On Windows a name that ends in a dot or a space is another file (`victim.exe.` is `victim.exe`), a device name is no file, and `C:x` is the current directory of the drive C: each is refused before anything is
 /// made, written or removed (the old files and their directories are as they were); a path past the limit is refused before a directory is made. The paths are all in the scratch directory.
 #[cfg(windows)]

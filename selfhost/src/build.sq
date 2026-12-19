@@ -3,6 +3,7 @@
 use std.io
 use std.fs
 use std.env
+use std.time
 use pkg.diag
 use pkg.opt
 use pkg.front
@@ -365,10 +366,26 @@ ok((n,warnings))
 }
 extern"c"{
 fn fopen(path:Ptr[U8],mode:Ptr[U8])->Ptr[U8]
+@symbol("_getcwd")
+fn win_getcwd(buf:Ptr[U8],size:I32)->Ptr[U8]
+fn getcwd(buf:Ptr[U8],size:U64)->Ptr[U8]
 fn fwrite(buf:Ptr[U8],size:U64,count:U64,file:Ptr[U8])->U64
 fn fread(buf:Ptr[U8],size:U64,count:U64,file:Ptr[U8])->U64
 fn fclose(file:Ptr[U8])->I32
 fn system(command:Ptr[U8])->I32
+}
+// The current directory of this process ("" when the system does not tell): the system's own text (on Windows the code page, so a name with other letters may differ; only its length is used).
+fn here()->Str!unsafe!ffi{
+var s=""
+unsafe{
+let b:Ptr[U8]=Ptr.alloc(4096)
+let r=if Int.os_windows(){win_getcwd(b,4096)}else{getcwd(b,4096.to[U64]())}
+if not r.is_null(){
+s=Str.from_c(b)
+}
+b.free()
+}
+s
 }
 /// Make the file at `path` executable on a Linux or macOS host (`chmod 755`, as `siq` does). The C library has
 /// no `chmod` under one name on every system (`_chmod` on Windows), so the shell runs the command.
@@ -637,19 +654,76 @@ assert check_output("{deep}p.exe",true).contains("too long")
 assert check_output("{deep}p.exe",false)==""
 assert check_output("\\\\?\\C:\\{deep}p.exe",true)==""
 }
+test"lengths are counted in UTF-8 bytes on every system"{
+// 130 letters of two bytes: 130 UTF-16 units (inside Windows' 255) but 260 bytes: refused everywhere, so one text has one answer.
+var wide=""
+var three=""
+for _i in 0..130{
+wide="{wide}\u{e9}"
+}
+for _i in 0..90{
+three="{three}\u{20ac}"
+}
+for w in[true,false]{
+assert check_output("{wide}.exe",w).contains("too long")
+assert check_output("{three}",w).contains("too long")
+}
+// 100 letters of two bytes (200 bytes) and 83 of three (249 bytes, 259 with the file beside it): the first is fine, the second is not.
+var ok2=""
+var ok3=""
+for _i in 0..100{
+ok2="{ok2}\u{e9}"
+}
+for _i in 0..83{
+ok3="{ok3}\u{20ac}"
+}
+for w in[true,false]{
+assert check_output(ok2,w)==""
+assert check_output(ok3,w).contains("too long")
+}
+// A path past 4,095 bytes of three-byte letters is refused on Linux and macOS although it has fewer than 4,095 UTF-16 units; a short one is not.
+var dirs=""
+for _i in 0..20{
+dirs="{dirs}{three}/"
+}
+assert check_output("{dirs}p",false).contains("too long")
+assert check_output("{ok2}/p",false)==""
+assert check_output("",true).contains("empty path")and check_output("",false).contains("empty path")
+}
+test"on Windows a relative output counts the current directory"{
+var cwd="C:\\w"
+for _i in 0..21{
+cwd="{cwd}\\dddddddddd"
+}
+// 4 + 21 * 11 = 235 bytes of directory.
+assert check_output_in("p.exe",true,cwd)==""
+assert check_output_in("a\\b\\123456.exe",true,cwd).contains("from the current directory (235 bytes")
+assert check_output_in("1234567890.exe",true,cwd).contains("the whole path is 250 bytes")
+assert check_output_in("123456789.exe",true,cwd)==""
+// A rooted path and `\\?\` are not changed by the directory; `..` and `.` are counted as written.
+assert check_output_in("\\w\\p.exe",true,cwd)==""
+assert check_output_in("D:\\p.exe",true,cwd)==""
+assert check_output_in("\\\\?\\C:\\p.exe",true,cwd)==""
+assert check_output_in("..\\1234567.exe",true,cwd).contains("the whole path is 250 bytes")
+assert check_output_in("12345678901234.exe",false,cwd)==""
+assert check_output_in("12345678901234.exe",true,"")==""
+assert joined("C:\\a\\b","c/d.exe")=="C:\\a\\b\\c\\d.exe"
+assert joined("C:\\a\\b","\\x\\y")=="C:\\x\\y"
+assert joined("C:\\","p.exe")=="C:\\p.exe"
+}
 test"an output is written beside the old file and renamed over it; a directory is kept"{
 with fs=fs.memory(){
 let _d=fs.create_dir("adir")
-assert write_output_on("adir",Bytes.of([1,2]),false,false)=="cannot write `adir`: it is a directory"
+assert write_output_on("adir",Bytes.of([1,2]),false,false,"")=="cannot write `adir`: it is a directory"
 assert fs.exists("adir")
-assert write_output_on("out/deep/p.bin",Bytes.of([1,2,3]),false,false)==""
+assert write_output_on("out/deep/p.bin",Bytes.of([1,2,3]),false,false,"")==""
 assert fs.read_bytes("out/deep/p.bin").unwrap().to_list()==[1,2,3]
-assert write_output_on("out/deep/p.bin",Bytes.of([9]),false,false)==""
+assert write_output_on("out/deep/p.bin",Bytes.of([9]),false,false,"")==""
 assert fs.read_bytes("out/deep/p.bin").unwrap().to_list()==[9]
 assert fs.list_dir("out/deep").unwrap()==["p.bin"]
-assert write_output_on("victim.exe.",Bytes.of([1]),false,true).contains("ends in a dot or a space")
+assert write_output_on("victim.exe.",Bytes.of([1]),false,true,"").contains("ends in a dot or a space")
 assert not fs.exists("victim.exe.")and not fs.exists("victim.exe")
-assert write_output_on("new/dir/NUL",Bytes.of([1]),false,true)!=""
+assert write_output_on("new/dir/NUL",Bytes.of([1]),false,true,"")!=""
 assert not fs.exists("new")
 }
 }
@@ -685,14 +759,8 @@ assert make_parents("init.elf")==""
 }
 // What the temporary file beside an output adds to its last name (`.NAME.N.tmp`, N below 100).
 const TMP_EXTRA=10
-// The length of the text in UTF-16 units, which Windows counts.
-fn utf16_len(s:Str)->Int{
-var n=0
-for c in s.chars(){
-n+=if c.code>=65536{2}else{1}
-}
-n
-}
+// Every length of an output path is counted in UTF-8 bytes, on every system: a name has at most 255 of them (Linux and macOS count bytes; Windows counts UTF-16 units, and a character has
+// at least as many bytes as it has units, so what passes here is inside Windows' limit too), a path at most 4,095 (Linux; 249 on Windows, 32,757 for `\\?\`). One rule, the same text and the same answer on every system.
 // Whether the name is a Windows device (`NUL`, `con.txt`, `COM1`, `LPT9`, also with the superscripts 1 to 3): its base name up to the first dot, spaces at its end dropped, in capitals.
 fn is_device_name(seg:Str)->Bool{
 var base:List[Int]=[]
@@ -744,8 +812,13 @@ return "cannot write `{path}`: `{seg}` is the name of a Windows device, not of a
 /// `con.exe`), a character no Windows name has, a drive-relative path (`C:x`: the current directory of the drive C), the `\\.\` device namespace, a name or a whole path past the limit
 /// (the file made beside the output counts: it is written whole and renamed). Elsewhere only the limits apply.
 pub fn check_output(path:Str,windows:Bool)->Str{
+check_output_in(path,windows,"")
+}
+/// `check_output` of the output `path` as it is written from the directory `cwd` ("" when not known): on Windows a path that is not rooted is made whole with it and the limits of Windows are judged on that, since the system adds the current directory before it counts (`MAX_PATH`: a short `-o` fails from a deep directory). The compiler
+/// gives such a build a message of its own that names the length of the current directory, where it could neither write nor say why.
+pub fn check_output_in(path:Str,windows:Bool,cwd:Str)->Str{
 if path.is_empty(){
-return "cannot write an empty path"
+return "cannot write an empty path: `-o` takes a file name"
 }
 let root=root_len(path)
 if windows{
@@ -760,12 +833,12 @@ return "cannot write `{path}`: a path that starts `{letter}:` without a separato
 }
 let verbatim=windows and path.starts_with("\\\\?\\")
 let limit=if windows and not verbatim{259}else if windows{32767}else{4095}
-if utf16_len(path)+TMP_EXTRA>limit{
-return "cannot write `{path}`: the path is too long (at most {limit-TMP_EXTRA} characters here, the file made beside it included)"
+if path.byte_len()+TMP_EXTRA>limit{
+return "cannot write `{path}`: the path is too long (at most {limit-TMP_EXTRA} bytes of UTF-8 here, the file made beside it included; this one has {path.byte_len()})"
 }
 let at=last_sep(path)
-if windows and not verbatim and at>root and utf16_len(path.byte_slice(0,at))>247{
-return "cannot write `{path}`: the directory is too long (a directory path has at most 247 characters on Windows)"
+if windows and not verbatim and at>root and at>247{
+return "cannot write `{path}`: the directory is too long (a directory path has at most 247 bytes of UTF-8 on Windows)"
 }
 var i=root
 while i<path.byte_len(){
@@ -780,12 +853,49 @@ return why
 i=end
 }
 }
+if windows and not verbatim and cwd!=""and root<=1{
+let full=joined(cwd,path)
+let fat=last_sep(full)
+if full.byte_len()+TMP_EXTRA>259 or(fat>247){
+return "cannot write `{path}`: from the current directory ({cwd.byte_len()} bytes of UTF-8) the whole path is {full.byte_len()} bytes, and Windows allows at most 249 of them (247 for the directory), the file made beside the output included; name the output in a nearer directory, or run `siq` from one, or write the path in the form `\\\\?\\C:\\...`"
+}
+}
 ""
+}
+// `path` made whole from the directory `cwd`, as the system counts it: the text of both, `/` written `\\`, nothing taken out (a `..` does not shorten what Windows counts: found by trying it).
+// A path with a drive or a share is as it is; `\x` takes the drive of `cwd`.
+fn joined(cwd:Str,path:Str)->Str{
+if is_sep(path,0)and not is_sep(path,1){
+let drive=if cwd.byte_len()>=2 and cwd.byte_at(1)==58{cwd.byte_slice(0,2)}else{""}
+return "{drive}{path}".replace("/","\\")
+}
+let sep=if cwd.byte_len()>0 and is_sep(cwd,cwd.byte_len()-1){""}else{"\\"}
+"{cwd}{sep}{path}".replace("/","\\")
+}
+// The rename of the file made beside the output over the output: (done, the target was busy). Several builds of one output at once each rename their own file over it, one after the other, so
+// the last one stays and no one sees a part; Windows refuses a rename over a file that another rename or a reader holds a moment ("access denied" or a sharing violation), which goes through a
+// moment later, so it is tried again (100 times, 1 to 2 milliseconds apart).
+fn rename_over(tmp:Str,path:Str)->(Bool,Bool)!fs!time{
+var tries=0
+loop{
+match fs.rename(tmp,path){
+ok(_)=>return(true,false)
+err(e)=>{
+let busy=e.kind()==fs.Kind.Denied or e.kind()==fs.Kind.Busy
+let win=host_windows()
+if not(busy and win)or tries>=100{
+return(false,busy and win)
+}
+}
+}
+time.sleep(time.Duration.from_millis(1+(tries&1)))
+tries+=1
+}
 }
 // A name beside `path` that is not used, made and written whole, made executable when `exec`, and renamed over `path`: the file that is there is replaced in one step, and it stays whole
 // when anything fails on the way. A new file in either case, as macOS needs (it keeps the code signature of a file it has run and kills the process when the file is rewritten in place).
 // "" when it went well, else why not.
-fn write_beside(path:Str,data:Bytes,exec:Bool)->Str!unsafe!ffi!fs!env{
+fn write_beside(path:Str,data:Bytes,exec:Bool)->Str!unsafe!ffi!fs!env!time{
 let cut=last_sep(path)
 let dir=if cut<0{""}else{path.byte_slice(0,cut+1)}
 let base=path.byte_slice(dir.byte_len(),path.byte_len())
@@ -805,11 +915,17 @@ good=f.close().is_ok()and good
 if good and exec{
 good=make_executable(tmp)
 }
+var busy=false
 if good{
-good=fs.rename(tmp,path).is_ok()
+let r=rename_over(tmp,path)
+good=r.0
+busy=r.1
 }
 if not good{
 let _gone=fs.remove(tmp)
+if busy{
+return "cannot write `{path}`: it is in use (another build is writing it, or a program is running from it, and it did not let go in a while); nothing of this build was left"
+}
 return failed
 }
 return ""
@@ -826,11 +942,11 @@ return failed
 /// Writes the output of a build: `path` is judged (`check_output`) before anything is touched, a directory there is kept (`it is a directory`), the missing directories it names are made,
 /// and the bytes go to a file beside it that is renamed over it, so that the file that was there is replaced whole or stays; when nothing was written the directories this call made are
 /// taken away again (each only if empty). "" when written, else the message.
-pub fn write_output(path:Str,bytes:Bytes,exec:Bool)->Str!unsafe!ffi!fs!env{
-write_output_on(path,bytes,exec,host_windows())
+pub fn write_output(path:Str,bytes:Bytes,exec:Bool)->Str!unsafe!ffi!fs!env!time{
+write_output_on(path,bytes,exec,host_windows(),if host_windows(){here()}else{""})
 }
-fn write_output_on(path:Str,bytes:Bytes,exec:Bool,windows:Bool)->Str!unsafe!ffi!fs!env{
-let why=check_output(path,windows)
+fn write_output_on(path:Str,bytes:Bytes,exec:Bool,windows:Bool,cwd:Str)->Str!unsafe!ffi!fs!env!time{
+let why=check_output_in(path,windows,cwd)
 if why!=""{
 return why
 }
@@ -867,7 +983,7 @@ false
 }
 // The build stops at once, before it compiles, when `check_output` refuses the output.
 fn refuse_output(out:Str)!unsafe!ffi!io{
-let why=check_output(out,host_windows())
+let why=check_output_in(out,host_windows(),if host_windows(){here()}else{""})
 if why!=""{
 fail(why)
 }
@@ -1151,7 +1267,7 @@ given
 }
 // `build` for an Android target: the APK, the shared object or the executable of the program at `main_path`
 // (of the package at `root` named `name`, or the file `path`), written to `out` or next to it.
-fn android_cli(main_path:Str,root:Str,name:Str,path:Str,given:Str,stddir:Str,target:Int,kind:Int,leaks:Bool,debug:Bool,passes:Int)!fs!env!io!unsafe!ffi!net{
+fn android_cli(main_path:Str,root:Str,name:Str,path:Str,given:Str,stddir:Str,target:Int,kind:Int,leaks:Bool,debug:Bool,passes:Int)!fs!env!io!unsafe!ffi!net!time{
 if target==TARGET_ANDROID and kind!=ANDROID_APK{
 fail("`--target android` builds an APK for both architectures; `--exe` and `--lib` need `android-arm64` or `android-x64`")
 }
@@ -1203,7 +1319,7 @@ proc.quit(if errs.any(|e|lockfile.refused(e)){2}else{1})
 // for `dev.siqod.NAME`), the provisioning profile to embed (`--profile`: the app is for a device, with
 // `embedded.mobileprovision` sealed in it and the entitlements the profile grants written next to the bundle, as
 // `NAME.entitlements`) and the identity `codesign` then signs with (`--sign`, or empty: the command is printed).
-fn ios_cli(main_path:Str,root:Str,name:Str,path:Str,given:Str,stddir:Str,target:Int,exe:Bool,leaks:Bool,debug:Bool,passes:Int,sign:(Str,Str,Str))!fs!env!io!unsafe!ffi{
+fn ios_cli(main_path:Str,root:Str,name:Str,path:Str,given:Str,stddir:Str,target:Int,exe:Bool,leaks:Bool,debug:Bool,passes:Int,sign:(Str,Str,Str))!fs!env!io!unsafe!ffi!time{
 let sim=target==TARGET_IOS_SIM
 let stem=if path.ends_with(".sq"){path.byte_slice(0,path.byte_len()-3)}else{path}
 var cut=stem.split("/")
@@ -1330,6 +1446,9 @@ fail("`{a}` needs a value")
 }
 let v=args[k+1]
 if a=="-o"{
+if v.is_empty(){
+fail("`-o` takes the file to write, not an empty text (leave `-o` out for the default name)")
+}
 out=v
 }else if a=="--base"{
 match address(v){
