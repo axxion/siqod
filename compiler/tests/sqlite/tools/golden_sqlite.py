@@ -1217,14 +1217,17 @@ def make_fixtures(d):
 # ------------------------------------------------------------------------------------------------ replay
 def replay(plan, path):
     """Runs a plan on a fresh database: one statement per line; BEGIN and COMMIT lines group them; a dump after every commit
-    (a statement outside a transaction is a commit of its own)."""
+    (a statement outside a transaction is a commit of its own; a first line `-- page_size N` sets the page size)."""
     _rm(path)
     con = sqlite3.connect(path, isolation_level=None)
+    con.execute("PRAGMA synchronous=OFF")
     out = []
     n = 0
     in_tx = False
     for line in open(plan, encoding="utf-8").read().split("\n"):
         line = line.strip()
+        if line.startswith("-- page_size "):
+            con.execute("PRAGMA page_size=%d" % int(line.split()[2]))
         if not line or line.startswith("--"):
             continue
         word = line.split()[0].upper().rstrip(";")

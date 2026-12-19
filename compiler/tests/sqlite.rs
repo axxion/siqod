@@ -1430,3 +1430,130 @@ fn rw_sql_agrees_with_python_on_the_file_it_leaves() {
     assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), lines[1]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// 9.241: the whole-engine campaign (`src/plan.sq`): one generator of plans (insert with and without a rowid, update, delete, CREATE and DROP of a table and an index, payloads of up to
+// 9,000 bytes, BEGIN with COMMIT or ROLLBACK, a reopen; page sizes 512 to 4096) that runs through `std.sqlite`, either to be compared with Python's SQLite or to be cut by a power failure.
+
+/// What of a dump does not depend on how a writer lays pages out: the header line (page count, free pages) and the root page and rowid of the schema rows go.
+fn plan_lines(text: &str) -> Vec<String> {
+    text.replace("\r\n", "\n")
+        .split('\n')
+        .filter(|l| !l.starts_with("H "))
+        .map(|l| {
+            if let Some(rest) = l.strip_prefix("S ") {
+                let f: Vec<&str> = rest.split('|').collect();
+                let mut keep = vec![f[1], f[2], f[3]];
+                keep.extend(&f[5..]);
+                format!("S {}", keep.join("|"))
+            } else {
+                l.to_string()
+            }
+        })
+        .collect()
+}
+
+fn integrity_ok(py: &str, db: &Path) -> bool {
+    let script = "import sqlite3,sys\nc=sqlite3.connect(sys.argv[1])\nprint(c.execute('PRAGMA integrity_check').fetchall()==[('ok',)])\n";
+    let o = Command::new(py).args(["-I", "-c", script]).arg(db).output().unwrap();
+    String::from_utf8_lossy(&o.stdout).trim() == "True"
+}
+
+/// (a) No cut: the plans of seeds 1 to 12 are run in Python's SQLite (`golden_sqlite.py replay`, a dump after every commit) and through `std.sqlite`, and the dumps after every commit are the
+/// same (rows, schema, index entries, probes; the page layout is each engine's own); Python's `integrity_check` passes on the file the writer leaves. Then each fault of the writer that this plan
+/// language can show (`with_writer_mutant` 1 2 3 5 6 7 8 9 11 12 17 21 23) is run against the same Python answers and is found, by a different dump or by `integrity_check` (the others, 13 to 16, 18, 19,
+/// 22, 24 and 25, need unique indexes, WITHOUT ROWID tables or big indexes: the campaigns of 9.238 and 9.239 find them).
+#[test]
+fn plans_replayed_in_pythons_sqlite_give_the_same_dump_after_every_commit_and_the_faults_are_found() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3 with sqlite3");
+        return;
+    };
+    let pkg = package("sqlite-plan");
+    let exe = built(&pkg, "src/plan.sq", "plan.exe");
+    let seeds: Vec<u32> = (1..=12).collect();
+    // Python's answers (slow: run on four threads)
+    let answers: Vec<(u32, Vec<String>)> = {
+        let chunks: Vec<Vec<u32>> = (0..4).map(|i| seeds.iter().copied().filter(|s| s % 4 == i).collect()).collect();
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| {
+                let (py, exe, pkg) = (py.clone(), exe.clone(), pkg.clone());
+                std::thread::spawn(move || {
+                    let mut got = vec![];
+                    for s in chunk {
+                        let plan = common::run_exe(&exe, &["py", &s.to_string()]);
+                        assert!(plan.status.success());
+                        let pf = pkg.join(format!("p{s}.txt"));
+                        std::fs::write(&pf, &plan.stdout).unwrap();
+                        let o = golden_run(&py, &[os("replay"), pf.as_os_str(), pkg.join(format!("py{s}.db")).as_os_str()]);
+                        assert!(o.status.success(), "seed {s}: {}", String::from_utf8_lossy(&o.stderr));
+                        got.push((s, plan_lines(&String::from_utf8_lossy(&o.stdout))));
+                    }
+                    got
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    };
+    let me = |s: u32, wmut: u32| -> (Vec<String>, bool) {
+        let db = pkg.join(format!("me{s}-{wmut}.db"));
+        let o = common::run_exe(&exe, &["run", &s.to_string(), &db.to_string_lossy(), &wmut.to_string()]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let ok = db.exists() && integrity_ok(&py, &db);
+        (plan_lines(&String::from_utf8_lossy(&o.stdout)), ok)
+    };
+    let mut commits = 0;
+    for (s, want) in &answers {
+        let (got, ok) = me(*s, 0);
+        assert!(ok, "seed {s}: the file the writer left fails integrity_check");
+        assert_eq!(got.len(), want.len(), "seed {s}: dumps of different length");
+        if let Some(i) = got.iter().zip(want).position(|(a, b)| a != b) {
+            panic!("seed {s}: line {i} differs:\n  engine: {}\n  python: {}", got[i].chars().take(300).collect::<String>(), want[i].chars().take(300).collect::<String>());
+        }
+        commits += got.iter().filter(|l| l.starts_with("== commit ")).count();
+    }
+    assert!(commits > 200, "{commits} commits");
+    for w in [1, 2, 3, 5, 6, 7, 8, 9, 11, 12, 17, 21, 23] {
+        let caught = answers.iter().any(|(s, want)| {
+            let (got, ok) = me(*s, w);
+            !ok || &got != want
+        });
+        assert!(caught, "fault {w} of the writer was not found by 12 plans");
+    }
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// (b) Cuts: 100 plans, each cut at every sync boundary (three variants and the moment before each sync) and at 20 other places; after a restart (`open_rw`, which rolls a hot journal back) the
+/// dump is the state after the last commit that was done before the cut or the one after it, the journal is gone, and a database takes a write and passes the audit of the file. The raw images
+/// (database and journal, before any recovery) of every 40th cut are written out and Python opens them (its own recovery on a copy) and passes `integrity_check`. The five faults of the commit
+/// are each found within 40 plans (`with_mutant` 1 to 5, through the whole engine). 20 seeds of the interpreter under `--sim`.
+#[test]
+fn plans_cut_by_power_failures_leave_the_old_state_or_the_new_one_and_python_opens_the_images() {
+    let pkg = package("sqlite-plancut");
+    let exe = built(&pkg, "src/plan.sq", "plan.exe");
+    let out = common::scratch("sqlite-plancut-out");
+    let line = wcamp(&exe, &["cut", "1", "100"]);
+    assert!(line.starts_with("plans 100 cuts ") && line.contains("failing_seeds 0 failures 0"), "{line}");
+    let cuts: u32 = line.split("cuts ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!(cuts > 50_000, "{line}");
+    let o = common::run_exe(&exe, &["cut", "1", "12", "0", "0", &out.to_string_lossy(), "40"]);
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(o.status.success() && text.contains("failing_seeds 0 failures 0"), "{text}{}", String::from_utf8_lossy(&o.stderr));
+    let exported = std::fs::read_dir(&out).unwrap().filter(|e| e.as_ref().unwrap().path().extension().map_or(false, |x| x == "db")).count();
+    assert!(exported >= 20, "{exported} images");
+    if let Some(py) = python() {
+        let o = golden_run(&py, &[os("check"), out.as_os_str()]);
+        assert!(o.status.success(), "{}{}", &String::from_utf8_lossy(&o.stdout)[..String::from_utf8_lossy(&o.stdout).len().min(2000)], String::from_utf8_lossy(&o.stderr));
+    }
+    for m in 1..=5 {
+        let o = common::run_exe(&exe, &["cut", "1", "40", &m.to_string()]);
+        let text = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(o.status.success() && !text.contains("failing_seeds 0 "), "fault {m} of the commit was not found: {text}");
+    }
+    let o = common::siq_in(&pkg, &["test", "src/plan.sq", "--sim", "--sim-runs", "20"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("1 passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&pkg);
+    let _ = std::fs::remove_dir_all(&out);
+}

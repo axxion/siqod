@@ -1,0 +1,602 @@
+// The whole-engine campaign (9.241): one generator of plans (insert, update, delete, DDL, big payloads, transactions that commit or roll back, a reopen) and two ways to run them.
+//   plan py SEED               prints the plan as SQL, one statement a line (`golden_sqlite.py replay` runs it in Python's SQLite; the first line `-- page_size N` is for it).
+//   plan run SEED DB [WMUT]    runs the plan through `std.sqlite` on a memory disk, writes the file it leaves to DB and prints `== commit N` and the dump (as `golden_sqlite.py dump` prints it) after every commit.
+//   plan cut FIRST COUNT [MUT [WMUT [DIR EVERY]]]   runs each plan on a memory disk that loses power and cuts the disk at every sync boundary (three variants and the moment before each sync) and at
+//     some places in between: what a restart finds (`open_rw`, then the dump) must be the state after the last commit that was done before the cut or the one after it, never a mix. MUT is a fault
+//     of the commit (`with_mutant` 1 to 5), WMUT one of the writer (`with_writer_mutant`). With DIR, the raw image (database and journal, before any recovery) of every EVERY-th cut is written there
+//     as a file for Python's `integrity_check` (`golden_sqlite.py check DIR`).
+//   `siq test --sim`: the same plan for the seed the simulator draws, with one cut and a disk whose calls fail.
+use std.fs
+use std.env
+use std.sim
+use std.sqlite
+use pkg.wlib
+use pkg.dump
+
+struct Op{
+kind:Str
+table:Str
+id:Int
+a:sqlite.Value
+b:sqlite.Value
+c:sqlite.Value
+sql:Str
+}
+struct Shape{
+ids_t:List[Int]
+ids_u:List[Int]
+idx:Bool
+uon:Bool
+}
+fn hexb(b:Bytes)->Str{
+let d="0123456789abcdef"
+var s=""
+for i in 0..b.len(){
+s+=d.byte_slice(b[i]/16,b[i]/16+1)
+s+=d.byte_slice(b[i]%16,b[i]%16+1)
+}
+s
+}
+fn lit(v:sqlite.Value)->Str{
+match v{
+Null=>"NULL"
+Int(n)=>"{n}"
+Real(x)=>"{x}"
+Text(s)=>"'"+s.replace("'","''")+"'"
+Blob(b)=>"X'"+hexb(b)+"'"
+}
+}
+fn plain(kind:Str,sql:Str)->Op{
+Op{kind:kind,table:"",id:0,a:sqlite.Value.Null,b:sqlite.Value.Null,c:sqlite.Value.Null,sql:sql}
+}
+fn gen_text(mut r:wlib.Rng,big:Bool)->sqlite.Value{
+let k=r.below(100)
+if k<10{
+return sqlite.Value.Null
+}
+if k<14{
+return sqlite.Value.Text("")
+}
+if k<18{
+return sqlite.Value.Text("it's héllo 日本語")
+}
+let n=if k<80{1+r.below(30)}else if k<94{[100,300,700,1500][r.below(4)]}else{[3000,5000,9000][r.below(3)]}
+sqlite.Value.Text(wlib.text_of(r.below(100000),if big{n}else{if n>2000{2000}else{n}}))
+}
+fn gen_int(mut r:wlib.Rng)->sqlite.Value{
+let k=r.below(100)
+if k<12{
+return sqlite.Value.Null
+}
+if k<40{
+let e=[0,1,-1,127,128,-129,32768,-32769,8388608,2147483648,-2147483649,1099511627776,4611686018427387904,-4611686018427387904]
+return sqlite.Value.Int(e[r.below(e.len())])
+}
+sqlite.Value.Int(r.below(2000)-1000)
+}
+fn gen_blob(mut r:wlib.Rng)->sqlite.Value{
+let k=r.below(100)
+if k<20{
+return sqlite.Value.Null
+}
+let n=if k<85{r.below(40)}else{[600,2500,6000][r.below(3)]}
+var l:List[Int]=[]
+for _i in 0..n{
+l.push(r.below(256))
+}
+sqlite.Value.Blob(Bytes.of(l))
+}
+fn fresh_id(mut r:wlib.Rng,have:List[Int])->Int{
+for _t in 0..8{
+let k=r.below(100)
+let id=if k<10{4611686018427387904+r.below(50)}else{1+r.below(1500)}
+if not have.contains(id){
+return id
+}
+}
+-1
+}
+fn row_op(mut r:wlib.Rng,kind:Str,table:Str,id:Int,big:Bool)->Op{
+let a=gen_text(mut r,big)
+let b=gen_int(mut r)
+let c=gen_blob(mut r)
+Op{kind:kind,table:table,id:id,a:a,b:b,c:c,sql:""}
+}
+fn render(o:Op)->Str{
+if o.kind=="ins"{
+let idl=if o.id<0{"NULL"}else{"{o.id}"}
+return"INSERT INTO {o.table} VALUES({idl},{lit(o.a)},{lit(o.b)},{lit(o.c)})"
+}
+if o.kind=="upd"{
+return"UPDATE {o.table} SET a={lit(o.a)},b={lit(o.b)},c={lit(o.c)} WHERE id={o.id}"
+}
+if o.kind=="del"{
+return"DELETE FROM {o.table} WHERE id={o.id}"
+}
+o.sql
+}
+fn without(l:List[Int],x:Int)->List[Int]{
+var out:List[Int]=[]
+for y in l{
+if y!=x{
+out.push(y)
+}
+}
+out
+}
+// A plan: the page size and the operations, 30 to 60 of them.
+fn gen_plan(seed:Int)->(Int,List[Op]){
+var r=wlib.Rng{s:seed*104729+7919}
+let _w=r.next()
+let ps=[512,1024,4096,2048,4096][seed%5]
+let big=ps<=1024
+var ops:List[Op]=[plain("ddl","CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, c BLOB)")]
+var sh=Shape{ids_t:[],ids_u:[],idx:false,uon:false}
+var saved=sh
+var in_tx=false
+let n=30+r.below(31)
+for _i in 0..n{
+let k=r.below(100)
+let on_u=sh.uon and r.below(4)==0
+let table=if on_u{"u"}else{"t"}
+let have=if on_u{sh.ids_u}else{sh.ids_t}
+if k<38{
+let id=if r.below(100)<30{-1}else{fresh_id(mut r,have)}
+let o=row_op(mut r,"ins",table,id,big)
+ops.push(o)
+if id>=0{
+if on_u{sh.ids_u.push(id)}else{sh.ids_t.push(id)}
+}else{
+// the rowid of an insert with no rowid: the largest plus one (the ids stay below 2^62 + 50)
+var top=0
+for x in have{
+if x>top{
+top=x
+}
+}
+let nid=top+1
+if on_u{sh.ids_u.push(nid)}else{sh.ids_t.push(nid)}
+}
+}else if k<54{
+if have.len()>0{
+let id=have[r.below(have.len())]
+ops.push(row_op(mut r,"upd",table,id,big))
+}
+}else if k<68{
+if have.len()>0{
+let id=have[r.below(have.len())]
+ops.push(Op{kind:"del",table:table,id:id,a:sqlite.Value.Null,b:sqlite.Value.Null,c:sqlite.Value.Null,sql:""})
+if on_u{sh.ids_u=without(sh.ids_u,id)}else{sh.ids_t=without(sh.ids_t,id)}
+}
+}else if k<76{
+if not in_tx{
+ops.push(plain("begin","BEGIN"))
+in_tx=true
+saved=sh
+}
+}else if k<83{
+if in_tx{
+ops.push(plain("commit","COMMIT"))
+in_tx=false
+}
+}else if k<88{
+if in_tx{
+ops.push(plain("rollback","ROLLBACK"))
+in_tx=false
+sh=saved
+}
+}else if k<96{
+let d=r.below(4)
+if d==0 and not sh.idx{
+ops.push(plain("ddl","CREATE INDEX tb ON t(b)"))
+sh.idx=true
+}else if d==1 and sh.idx{
+ops.push(plain("ddl","DROP INDEX tb"))
+sh.idx=false
+}else if d==2 and not sh.uon{
+ops.push(plain("ddl","CREATE TABLE u(id INTEGER PRIMARY KEY, a TEXT, b INT, c BLOB)"))
+sh.uon=true
+sh.ids_u=[]
+}else if d==3 and sh.uon{
+ops.push(plain("ddl","DROP TABLE u"))
+sh.uon=false
+sh.ids_u=[]
+}
+}else{
+if not in_tx{
+ops.push(plain("reopen",""))
+}
+}
+}
+if in_tx{
+ops.push(plain("commit","COMMIT"))
+}
+(ps,ops)
+}
+fn py_text(ps:Int,ops:List[Op])->Str{
+var lines:List[Str]=["-- page_size {ps}"]
+for o in ops{
+if o.kind!="reopen"{
+lines.push(render(o))
+}
+}
+lines.join("\n")+"\n"
+}
+// Whether the operation ends a commit that a dump follows: every statement outside a transaction, and COMMIT.
+fn is_commit(o:Op,in_tx:Bool)->Bool{
+if o.kind=="reopen" or o.kind=="rollback" or o.kind=="begin"{
+return false
+}
+if o.kind=="commit"{
+return true
+}
+not in_tx
+}
+fn exec_op(db:sqlite.Rw,o:Op)->Str!fs{
+if o.kind=="begin"{
+match db.begin(){
+ok(_)=>return""
+err(e)=>return"begin: {e.text()}"
+}
+}
+if o.kind=="commit"{
+match db.commit(){
+ok(_)=>return""
+err(e)=>return"commit: {e.text()}"
+}
+}
+if o.kind=="rollback"{
+match db.rollback(){
+ok(_)=>return""
+err(e)=>return"rollback: {e.text()}"
+}
+}
+if o.kind=="ddl"{
+match db.ddl(o.sql){
+ok(_)=>return""
+err(e)=>return"{o.sql}: {e.text()}"
+}
+}
+if o.kind=="ins"{
+let idv=if o.id<0{sqlite.Value.Null}else{sqlite.Value.Int(o.id)}
+match db.insert(o.table,[idv,o.a,o.b,o.c]){
+ok(_)=>return""
+err(e)=>return"{render(o)}: {e.text()}"
+}
+}
+if o.kind=="upd"{
+match db.update_columns(o.table,o.id,[("a",o.a),("b",o.b),("c",o.c)]){
+ok(_)=>return""
+err(e)=>return"{render(o)}: {e.text()}"
+}
+}
+if o.kind=="del"{
+match db.delete(o.table,o.id){
+ok(_)=>return""
+err(e)=>return"{render(o)}: {e.text()}"
+}
+}
+"unknown operation {o.kind}"
+}
+fn dump_of(path:Str)->List[Str]!fs{
+// (read through a handle and to its end: `fs.read_bytes` of a memory disk under `--sim` may answer a short read)
+let f=fs.open(path).unwrap()
+let data=f.read_exact_at(0,f.len().unwrap()).unwrap()
+let _x=f.close()
+let d=dump.dump_db("d",sqlite.from_bytes(data))
+var out:List[Str]=[]
+for i in 1..d.len(){
+out.push(d[i])
+}
+out
+}
+// What a restart finds: "none" (no file, or an empty one), the dump, or "error ...".
+fn restart(ps:Int,write_after:Bool)->Str!fs{
+if not fs.exists("w.db"){
+return"none"
+}
+let size=match fs.metadata("w.db"){
+ok(m)=>m.size
+err(_)=>-1
+}
+if size==0{
+return"none"
+}
+let db=match sqlite.open_rw("w.db"){
+ok(d)=>d
+err(e)=>{
+// a hot journal of the commit that made the database put the file back to nothing
+match fs.metadata("w.db"){
+ok(m)=>{
+if m.size==0 and not fs.exists("w.db-journal"){
+return"none"
+}
+}
+err(_)=>{}
+}
+return"error open: {e.text()}"
+}
+}
+if fs.exists("w.db-journal"){
+return"error the journal is still there after open"
+}
+let sc=match db.schema(){
+ok(d)=>d
+err(e)=>return"error schema: {e.text()}"
+}
+if write_after and sc.table("t").is_some(){
+match db.insert("t",[sqlite.Value.Null,sqlite.Value.Text("after"),sqlite.Value.Int(1),sqlite.Value.Null]){
+ok(_)=>{}
+err(e)=>return"error a write after the restart: {e.text()}"
+}
+let s2=match db.schema(){
+ok(d)=>d
+err(e)=>return"error {e.text()}"
+}
+var roots:List[Int]=[1]
+for t in s2.tables{
+roots.push(t.root)
+}
+for x in s2.indexes{
+roots.push(x.root)
+}
+let f=fs.open("w.db").unwrap()
+let b=f.read_exact_at(0,f.len().unwrap()).unwrap()
+let _x=f.close()
+let(why,_c)=wlib.audit_counts(b,ps,0,roots)
+if why!=""{
+return"error audit after the restart: {why}"
+}
+let _c=db.close()
+return"written"
+}
+let _c=db.close()
+if write_after{
+return"written"
+}
+let d=dump_of("w.db")
+d.join("\n")
+}
+fn mn(a:Int,b:Int)->Int{
+if a<b{a}else{b}
+}
+// One plan on a memory disk, cut at many places. Returns the number of cuts, of failures and the first reason.
+fn run_cuts(seed:Int,mutant:Int,wmut:Int,random_cuts:Int,exportdir:Str,every:Int)->(Int,Int,Str)!fs{
+let(ps,ops)=gen_plan(seed)
+let sector=if seed%4==0{4096}else{512}
+let disk=fs.memory().with_power_loss().with_sector(sector)
+var states:List[Str]=["none"]
+var after:List[Int]=[0]
+var why0=""
+var r=wlib.Rng{s:seed*7919+13}
+let _w=r.next()
+let imgs=with fs=disk{
+// the first state: a database with no table (create makes it), then the states after the commits of the plan
+why0=play_with_states("w.db",ps,ops,mutant,wmut,mut states,mut after,sector)
+let total=fs.power_ops()
+var out:List[(Int,fs.Memory)]=[]
+let all_points=fs.power_sync_points()
+if every>0{
+for k in all_points{
+for v in 0..3{
+out.push((k,fs.power_cut_at(k,v)))
+}
+for v in 10..12{
+out.push((k-1,fs.power_cut_at(k-1,v)))
+}
+}
+}else if all_points.len()>0{
+// the interpreter is slow: four sync boundaries of the plan, one variant each
+for _i in 0..4{
+let k=all_points[r.below(all_points.len())]
+out.push((k,fs.power_cut_at(k,r.below(3))))
+}
+}
+for _c in 0..random_cuts{
+let k=r.below(total+1)
+out.push((k,fs.power_cut_at(k,r.below(100000))))
+}
+out
+}
+if why0!=""{
+return(0,1,"seed {seed}: the plan itself failed: {why0}")
+}
+var failures=0
+var first=""
+var cutn=0
+for(k,img)in imgs{
+cutn+=1
+var c=0
+for j in 0..after.len(){
+if after[j]<=k{
+c=j
+}
+}
+let hi=if c+1<states.len(){c+1}else{c}
+var got=""
+var raw_db=Bytes.of([])
+var raw_j=Bytes.of([])
+var have_j=false
+with fs=img{
+if exportdir!="" and every>0 and cutn%every==0{
+if fs.exists("w.db"){
+raw_db=fs.read_bytes("w.db").unwrap()
+}
+if fs.exists("w.db-journal"){
+raw_j=fs.read_bytes("w.db-journal").unwrap()
+have_j=true
+}
+}
+got=restart(ps,false)
+}
+if exportdir!="" and every>0 and cutn%every==0 and raw_db.len()>0{
+fs.write_bytes("{exportdir}/s{seed}k{k}n{cutn}.db",raw_db).unwrap()
+if have_j{
+fs.write_bytes("{exportdir}/s{seed}k{k}n{cutn}.db-journal",raw_j).unwrap()
+}
+}
+var why=""
+if got.starts_with("error"){
+why=got
+}else if got!=states[c]and got!=states[hi]{
+why="after cut {k} the database is neither the state after {c} commits nor after {hi}: {got.byte_slice(0,mn(got.byte_len(),70))} against {states[c].byte_slice(0,mn(states[c].byte_len(),70))}"
+}
+if why==""and k%3==0{
+// the database takes a write after the restart and passes the audit
+var w=""
+with fs=img{
+w=restart(ps,true)
+}
+if w!="written"and w!="none"{
+why=w
+}
+}
+if why!=""{
+failures+=1
+if first==""{
+first="seed {seed} ps {ps} sector {sector}: {why}"
+}
+}
+}
+(imgs.len(),failures,first)
+}
+// The plan on the current disk, recording the dump and the number of disk operations after every commit. States: "none", then (a database that has no table), then the dump after each commit.
+fn play_with_states(path:Str,ps:Int,ops:List[Op],mutant:Int,wmut:Int,mut states:List[Str],mut after:List[Int],sector:Int)->Str!fs{
+let pager=match sqlite.create(path,ps){
+ok(p)=>p.with_sector(sector).with_mutant(mutant).with_writer_mutant(wmut)
+err(e)=>return"create: {e.text()}"
+}
+var db=sqlite.rw(pager)
+states.push(dump_of(path).join("\n"))
+after.push(fs.power_ops())
+var in_tx=false
+for o in ops{
+if o.kind=="reopen"{
+db.close().unwrap()
+db=sqlite.rw(sqlite.pager_open(path,0).unwrap().with_sector(sector).with_mutant(mutant).with_writer_mutant(wmut))
+continue
+}
+let why=exec_op(db,o)
+if why!=""{
+return why
+}
+if o.kind=="begin"{
+in_tx=true
+}
+let c=is_commit(o,in_tx)
+if o.kind=="commit" or o.kind=="rollback"{
+in_tx=false
+}
+if c{
+after.push(fs.power_ops())
+states.push(dump_of(path).join("\n"))
+}
+}
+let _c=db.close()
+""
+}
+fn arg_int(args:List[Str],i:Int,dflt:Int)->Int{
+if i>=args.len(){
+return dflt
+}
+match args[i].parse_int(){
+some(n)=>n
+none=>dflt
+}
+}
+fn main()!fs!io!env{
+let args=env.args()
+if args.len()<2{
+print("usage: plan py SEED | run SEED DB [WMUT] | cut FIRST COUNT [MUT [WMUT [DIR EVERY]]]")
+return
+}
+let mode=args[0]
+if mode=="py"{
+let(ps,ops)=gen_plan(arg_int(args,1,1))
+print(py_text(ps,ops).trim_end())
+return
+}
+if mode=="run"{
+let seed=arg_int(args,1,1)
+let path=args[2]
+let wmut=arg_int(args,3,0)
+let(ps,ops)=gen_plan(seed)
+var lines:List[Str]=[]
+var final=Bytes.of([])
+let disk=fs.memory()
+with fs=disk{
+var db=sqlite.rw(sqlite.create("w.db",ps).unwrap().with_writer_mutant(wmut))
+var in_tx=false
+var n=0
+for o in ops{
+if o.kind=="reopen"{
+db.close().unwrap()
+db=sqlite.rw(sqlite.pager_open("w.db",0).unwrap().with_writer_mutant(wmut))
+continue
+}
+let why=exec_op(db,o)
+if why!=""{
+lines.push("FAILED {why}")
+break
+}
+if o.kind=="begin"{
+in_tx=true
+}
+let c=is_commit(o,in_tx)
+if o.kind=="commit" or o.kind=="rollback"{
+in_tx=false
+}
+if c{
+n+=1
+lines.push("== commit {n}")
+for line in dump_of("w.db"){
+lines.push(line)
+}
+}
+}
+let _c=db.close()
+final=fs.read_bytes("w.db").unwrap()
+}
+// the file the plan left, for Python's integrity_check
+fs.write_bytes(path,final).unwrap()
+for line in lines{
+print(line)
+}
+return
+}
+if mode=="cut"{
+let first=arg_int(args,1,1)
+let count=arg_int(args,2,10)
+let mutant=arg_int(args,3,0)
+let wmut=arg_int(args,4,0)
+let dir=if args.len()>5{args[5]}else{""}
+let every=arg_int(args,6,10)
+var cuts=0
+var failing=0
+var failures=0
+var line=""
+var first_failing=0
+for s in first..first+count{
+let(c,f,why)=run_cuts(s,mutant,wmut,20,dir,every)
+cuts+=c
+failures+=f
+if f>0{
+failing+=1
+if line==""{
+line=why
+first_failing=s
+}
+}
+}
+print("plans {count} cuts {cuts} failing_seeds {failing} failures {failures} mutant {mutant} wmut {wmut} first_failing {first_failing}{if line==""{""}else{"; first: {line}"}}")
+return
+}
+print("unknown mode {mode}")
+}
+test"a plan of inserts, updates, deletes and DDL cut by a power failure leaves the state after one commit or the next"{
+let seed=sim.draw(1000000)
+let(cuts,failures,why)=run_cuts(seed+1,0,0,2,"",0)
+assert cuts>5
+assert failures==0
+let _w=why
+}
