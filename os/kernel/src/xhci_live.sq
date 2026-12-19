@@ -86,6 +86,45 @@ i+=1
 }
 }
 }
+fn zero_bytes(base:U64,bytes:Int)!unsafe{
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(base)
+let words=bytes/8
+var i=0
+while i<words{
+p.offset(i).write_volatile(0)
+i+=1
+}
+}
+}
+fn slot_dev_ctx_pa(dma_base:U64,idx:Int)->U64{
+if idx==0{return dma_base+0x5000}
+if idx==1{return dma_base+0x5800}
+if idx==2{return dma_base+0xB000}
+if idx==3{return dma_base+0xB800}
+if idx==4{return dma_base+0xC000}
+if idx==5{return dma_base+0xC800}
+if idx==6{return dma_base+0xD000}
+dma_base+0xD800
+}
+fn slot_ep0_ring_pa(dma_base:U64,idx:Int)->U64{
+if idx<4{
+return dma_base+0x6000+(idx.to[U64]()*0x400)
+}
+dma_base+0xE000+((idx-4).to[U64]()*0x400)
+}
+fn hub_intr_ring_pa(dma_base:U64,hub_idx:Int)->U64{
+dma_base+0xF000+((hub_idx&3).to[U64]()*0x400)
+}
+struct UsbCandidate{
+root_port:U8
+route_string:U32
+depth:Int
+speed:U32
+tt_hub_slot:U8
+tt_port_num:U8
+tt_mtt:Bool
+}
 fn write_trb(addr:U64,trb:List[U32])!unsafe{
 w32(addr+0,trb[0])
 w32(addr+4,trb[1])
@@ -157,6 +196,9 @@ var inner=0
 while inner<200{
 let ep=ev_ring_pa+(ev_idx.to[U64]()*16)
 let d3=r32(ep+12)
+if d3==0xFFFFFFFF{
+return(false,empty,ev_idx,ev_cyc)
+}
 let cyc=(d3&1)!=0
 if cyc==ev_cyc{
 let ev=xhci.decode_event_trb(r32(ep),r32(ep+4),r32(ep+8),d3)
@@ -297,6 +339,9 @@ var drained=0
 while drained<16{
 let ep=ev_ring_pa+(ev_idx.to[U64]()*16)
 let d3=r32(ep+12)
+if d3==0xFFFFFFFF{
+break
+}
 let cyc=(d3&1)!=0
 if cyc!=ev_cyc{
 break
@@ -438,24 +483,48 @@ return err("XHCI_BAR0_ZERO")
 if not xhci_opt_in and not is_qemu_xhci{
 return ok(("XHCI_RO_PROBE_OK vid=0x{vid.hex()} bar0=0x{bar0.hex()}",0))
 }
-// R58 VT-d DMAR safety gate: if ACPI DMAR is present, refuse live xHCI DMA startup so
-// DMA remapping (`GSTS.TES`) stays untouched (user decides how to handle VT-d).
-match xhci.should_allow_xhci_vtd(acpi_sum.dmar_drhd_count,false){
-ok(_)=>{}
+// VT-d DMAR safety gate: if ACPI DMAR is present, inspect each DRHD's VER_REG (+0x00) and
+// GSTS_REG (+0x1C, bit 31 = TES). Only proceed when every DRHD is cleanly readable and TES == 0;
+// if TES == 1 or anything is uncertain, stay on the safe side (do not open device) and log it.
+var vtd_tag=""
+if acpi_sum.dmar_present{
+var ver_regs:List[U32]=[]
+var gsts_regs:List[U32]=[]
+for base in acpi_sum.dmar_drhd_bases{
+if base!=0 and(base&0xFFF)==0 and base<0x100000000{
+ver_regs.push(r32(base+xhci.VTD_REG_VER))
+gsts_regs.push(r32(base+xhci.VTD_REG_GSTS))
+}else{
+ver_regs.push(0xFFFFFFFF)
+gsts_regs.push(0xFFFFFFFF)
+}
+}
+match xhci.evaluate_vtd_dmar(acpi_sum.dmar_present,acpi_sum.dmar_parse_ok,acpi_sum.dmar_drhd_bases,ver_regs,gsts_regs){
+ok(vtd_ok)=>{
+vtd_tag=" vtd={vtd_ok} drhd={acpi_sum.dmar_drhd_count}"
+}
 err(vtd_reason)=>{
-return ok(("[WARN] {vtd_reason} drhd={acpi_sum.dmar_drhd_count} (skipping live xHCI; DMA remapping untouched)",0))
+return ok(("[WARN] {vtd_reason} drhd={acpi_sum.dmar_drhd_count} (skipping live xHCI; device not opened)",0))
 }
 }
-// R58 Intel (0x8086) companion EHCI/xHCI port routing (XUSB2PR 0xD0/0xD4, USB3_PSSEN 0xD8/0xDC)
+}
+// Intel (0x8086) companion EHCI/xHCI port routing (XUSB2PR 0xD0/0xD4, USB3_PSSEN 0xD8/0xDC)
+var intel_mux_tag=""
 if vid==0x8086{
+let cur_u2=pci_live.pci_read32(found.0,found.1,found.2,0xD0)
 let xusb2prm=pci_live.pci_read32(found.0,found.1,found.2,0xD4)
+let cur_u3=pci_live.pci_read32(found.0,found.1,found.2,0xD8)
 let usb3prm=pci_live.pci_read32(found.0,found.1,found.2,0xDC)
-let masks=xhci.intel_xhci_route_masks(xusb2prm,usb3prm)
-if masks.0!=0 and masks.0!=0xFFFFFFFF{
-pci_live.pci_write32(found.0,found.1,found.2,0xD0,masks.0)
+let plan=xhci.intel_xhci_route_plan(vid,cur_u2,xusb2prm,cur_u3,usb3prm)
+if plan.0{
+pci_live.pci_write32(found.0,found.1,found.2,0xD0,plan.1)
 }
-if masks.1!=0 and masks.1!=0xFFFFFFFF{
-pci_live.pci_write32(found.0,found.1,found.2,0xD8,masks.1)
+if plan.2{
+pci_live.pci_write32(found.0,found.1,found.2,0xD8,plan.3)
+}
+if plan.0 or plan.2{
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,10000)
+intel_mux_tag=" intel_mux=0x{plan.1.hex()}/0x{plan.3.hex()}"
 }
 }
 pci_live.pci_enable_mmio_bm(found.0,found.1,found.2)
@@ -524,14 +593,11 @@ let cmd_ring_pa=dma_base+0x1000
 let ev_ring_pa=dma_base+0x2000
 let erst_pa=dma_base+0x3000
 let in_ctx_pa=dma_base+0x4000
-let dev_ctx_pa=dma_base+0x5000
-let ep0_ring_pa=dma_base+0x6000
 let intr_ring_pa=dma_base+0x7000
 let ctrl_buf_pa=dma_base+0x8000
 let report_pa=dma_base+0x9000
 let state_pa=dma_base+0xA000
 init_ring_link_trb(cmd_ring_pa)
-init_ring_link_trb(ep0_ring_pa)
 init_ring_link_trb(intr_ring_pa)
 // Scratchpad Buffer Array (xHCI 1.2 §4.20)
 if max_scratch>0 and max_scratch<=64 and page_sz==4096{
@@ -574,29 +640,15 @@ var cmd_idx=0
 var cmd_cyc=true
 var ev_idx=0
 var ev_cyc=true
-// Enable Slot (xHCI 1.2 §4.3.2)
-let es=submit_cmd(cmd_ring_pa,cmd_idx,cmd_cyc,db_base,ev_ring_pa,ir0,ev_idx,ev_cyc,0,xhci.TRB_TYPE_ENABLE_SLOT,0,acpi_sum)?
-let slot_id=es.0.slot_id
-cmd_idx=es.1
-cmd_cyc=es.2
-ev_idx=es.3
-ev_cyc=es.4
-if slot_id==0{
-w32(op+xhci.XHCI_OP_USBCMD,r32(op+xhci.XHCI_OP_USBCMD)&~xhci.XHCI_CMD_RS)
-return err("XHCI_ENABLE_SLOT_ZERO")
-}
-// Step 3: Scan ports for a connected device, reset port if needed, detect speed (xHCI 1.2 §4.3.1, §5.4.8)
+// Step 3: Scan all root ports for connected devices, reset if needed, detect speed (xHCI 1.2 §4.3.1, §5.4.8)
 var connected=0
-var target_port=0
-var target_speed:U32=0
+var queue:List[UsbCandidate]=[]
 var pi=0
 while pi<max_ports{
 let port_reg=op+xhci.XHCI_OP_PORTSC_BASE+(pi.to[U64]()*xhci.XHCI_OP_PORTSC_STRIDE)
 let psc=r32(port_reg)
 if(psc&xhci.XHCI_PORTSC_CCS)!=0{
 connected+=1
-if target_port==0{
-// Power port and issue Port Reset if not yet enabled
 if(psc&xhci.XHCI_PORTSC_PED)==0{
 w32(port_reg,(psc&~xhci.XHCI_PORTSC_CHANGE_MASK)|xhci.XHCI_PORTSC_PP|xhci.XHCI_PORTSC_PR)
 var r_ms:U64=0
@@ -611,91 +663,155 @@ r_ms+=1
 }
 let pfinal=r32(port_reg)
 if(pfinal&xhci.XHCI_PORTSC_PED)!=0{
-target_port=pi+1
-target_speed=xhci.portsc_speed(pfinal)
-}
+queue.push(UsbCandidate{
+root_port:(pi+1).to[U8](),
+route_string:0,
+depth:0,
+speed:xhci.portsc_speed(pfinal),
+tt_hub_slot:0,
+tt_port_num:0,
+tt_mtt:false,
+})
 }
 }
 pi+=1
 }
-if target_port==0{
+if queue.len()==0{
+// Verify Command Ring + Event Ring via Enable Slot even when no USB devices are attached
+let es0=submit_cmd(cmd_ring_pa,cmd_idx,cmd_cyc,db_base,ev_ring_pa,ir0,ev_idx,ev_cyc,0,xhci.TRB_TYPE_ENABLE_SLOT,0,acpi_sum)?
+let sid0=es0.0.slot_id
 w32(op+xhci.XHCI_OP_USBCMD,r32(op+xhci.XHCI_OP_USBCMD)&~xhci.XHCI_CMD_RS)
-return ok(("XHCI_READY_OK slot={slot_id} ports={connected} scratch={max_scratch} u2={proto_counts.0} u3={proto_counts.1}",0))
+if sid0==0{
+return err("XHCI_ENABLE_SLOT_ZERO")
 }
-// Step 3b: Address Device (xHCI 1.2 §4.3.4, §6.2.2, §6.2.3)
+return ok(("XHCI_READY_OK slot={sid0} ports={connected} scratch={max_scratch} u2={proto_counts.0} u3={proto_counts.1}{vtd_tag}{intel_mux_tag}",0))
+}
+// Step 3b: BFS enumeration across root ports and USB hubs (up to 8 slots, depth <= 3)
 let csz=ctx_stride(csz64)
+var cand_idx=0
+var alloc_idx=0
+var hubs_seen=0
+var last_slot_id:U8=0
+while cand_idx<queue.len()and alloc_idx<8{
+let cand=queue[cand_idx]
+cand_idx+=1
+let es=match submit_cmd(cmd_ring_pa,cmd_idx,cmd_cyc,db_base,ev_ring_pa,ir0,ev_idx,ev_cyc,0,xhci.TRB_TYPE_ENABLE_SLOT,0,acpi_sum){
+ok(r)=>r
+err(_)=>break
+}
+let slot_id=es.0.slot_id
+cmd_idx=es.1
+cmd_cyc=es.2
+ev_idx=es.3
+ev_cyc=es.4
+if slot_id==0{
+continue
+}
+last_slot_id=slot_id
+let cur_dev_ctx=slot_dev_ctx_pa(dma_base,alloc_idx)
+let cur_ep0_ring=slot_ep0_ring_pa(dma_base,alloc_idx)
+alloc_idx+=1
+zero_bytes(cur_dev_ctx,2048)
+zero_bytes(cur_ep0_ring,1024)
+init_ring_link_trb(cur_ep0_ring)
+w64(dcbaa_pa+(slot_id.to[U64]()*8),cur_dev_ctx)
+// Address Device (xHCI 1.2 §4.3.4, §6.2.2, §6.2.3)
 zero_pages(in_ctx_pa,1)
-zero_pages(dev_ctx_pa,1)
-w64(dcbaa_pa+(slot_id.to[U64]()*8),dev_ctx_pa)
-// Input Control Context: Add Slot Context (bit 0) + Add EP0 Context (bit 1)
 w32(in_ctx_pa+4,0x03)
-// Slot Context (index 1)
 let slot_ctx=in_ctx_pa+csz
-w32(slot_ctx+0,(target_speed<<20)|(1<<27))
-w32(slot_ctx+4,(target_port.to[U32]()<<16))
-// EP0 Context (index 2; DCI=1)
+w32(slot_ctx+0,xhci.encode_slot_ctx_dw0(cand.route_string,cand.speed,cand.tt_mtt,false,1))
+w32(slot_ctx+4,xhci.encode_slot_ctx_dw1(cand.root_port,0))
+w32(slot_ctx+8,xhci.encode_slot_ctx_dw2(cand.tt_hub_slot,cand.tt_port_num,0))
 let ep0_ctx=in_ctx_pa+(csz*2)
-let ep0_mps=xhci.ep0_max_packet_for_speed(target_speed)
+let ep0_mps=xhci.ep0_max_packet_for_speed(cand.speed)
 w32(ep0_ctx+4,(3<<1)|(4<<3)|(ep0_mps<<16))
-w64(ep0_ctx+8,ep0_ring_pa|1)
+w64(ep0_ctx+8,cur_ep0_ring|1)
 w32(ep0_ctx+16,8)
-let ad=submit_cmd(cmd_ring_pa,cmd_idx,cmd_cyc,db_base,ev_ring_pa,ir0,ev_idx,ev_cyc,in_ctx_pa,xhci.TRB_TYPE_ADDRESS_DEVICE,(slot_id.to[U32]()<<24),acpi_sum)?
+let ad_res=submit_cmd(cmd_ring_pa,cmd_idx,cmd_cyc,db_base,ev_ring_pa,ir0,ev_idx,ev_cyc,in_ctx_pa,xhci.TRB_TYPE_ADDRESS_DEVICE,(slot_id.to[U32]()<<24),acpi_sum)
+match ad_res{
+ok(ad)=>{
 cmd_idx=ad.1
 cmd_cyc=ad.2
 ev_idx=ad.3
 ev_cyc=ad.4
-// Step 3c: Enumerate descriptors & find HID Boot Keyboard (USB 2.0 §9.4, HID 1.11 §4.1–§4.3)
+}
+err(_)=>{
+let _=submit_cmd(cmd_ring_pa,cmd_idx,cmd_cyc,db_base,ev_ring_pa,ir0,ev_idx,ev_cyc,0,xhci.TRB_TYPE_DISABLE_SLOT,(slot_id.to[U32]()<<24),acpi_sum)
+continue
+}
+}
 let db_slot=db_base+(slot_id.to[U64]()*4)
 var ep0_idx=0
 var ep0_cyc=true
 // GET_DESCRIPTOR(DEVICE, 18 bytes)
-let gd=ep0_control_xfer(ep0_ring_pa,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x80,xhci.USB_REQ_GET_DESCRIPTOR,(xhci.USB_DESC_DEVICE.to[U16]()<<8),0,18,ctrl_buf_pa,true,acpi_sum)?
+zero_pages(ctrl_buf_pa,1)
+let gd_res=ep0_control_xfer(cur_ep0_ring,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x80,xhci.USB_REQ_GET_DESCRIPTOR,(xhci.USB_DESC_DEVICE.to[U16]()<<8),0,18,ctrl_buf_pa,true,acpi_sum)
+match gd_res{
+ok(gd)=>{
 ep0_idx=gd.0
 ep0_cyc=gd.1
 ev_idx=gd.2
 ev_cyc=gd.3
-// GET_DESCRIPTOR(CONFIGURATION, 9 bytes header)
+}
+err(_)=>{
+match submit_cmd(cmd_ring_pa,cmd_idx,cmd_cyc,db_base,ev_ring_pa,ir0,ev_idx,ev_cyc,0,xhci.TRB_TYPE_DISABLE_SLOT,(slot_id.to[U32]()<<24),acpi_sum){
+ok(ds)=>{
+cmd_idx=ds.1
+cmd_cyc=ds.2
+ev_idx=ds.3
+ev_cyc=ds.4
+}
+err(_)=>{}
+}
+continue
+}
+}
+let dev_class=r8(ctrl_buf_pa+4)
+let dev_proto=r8(ctrl_buf_pa+6)
+// GET_DESCRIPTOR(CONFIGURATION, 9-byte header then full config)
 zero_pages(ctrl_buf_pa,1)
-let gc1=ep0_control_xfer(ep0_ring_pa,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x80,xhci.USB_REQ_GET_DESCRIPTOR,(xhci.USB_DESC_CONFIGURATION.to[U16]()<<8),0,9,ctrl_buf_pa,true,acpi_sum)?
+let gc1_res=ep0_control_xfer(cur_ep0_ring,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x80,xhci.USB_REQ_GET_DESCRIPTOR,(xhci.USB_DESC_CONFIGURATION.to[U16]()<<8),0,9,ctrl_buf_pa,true,acpi_sum)
+match gc1_res{
+ok(gc1)=>{
 ep0_idx=gc1.0
 ep0_cyc=gc1.1
 ev_idx=gc1.2
 ev_cyc=gc1.3
+}
+err(_)=>{continue}
+}
 let wtotal=r8(ctrl_buf_pa+2).to[U16]()|(r8(ctrl_buf_pa+3).to[U16]()<<8)
 let cfg_len:U16=if wtotal<9{9}else if wtotal>256{256}else{wtotal}
-let gc2=ep0_control_xfer(ep0_ring_pa,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x80,xhci.USB_REQ_GET_DESCRIPTOR,(xhci.USB_DESC_CONFIGURATION.to[U16]()<<8),0,cfg_len,ctrl_buf_pa,true,acpi_sum)?
+let gc2_res=ep0_control_xfer(cur_ep0_ring,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x80,xhci.USB_REQ_GET_DESCRIPTOR,(xhci.USB_DESC_CONFIGURATION.to[U16]()<<8),0,cfg_len,ctrl_buf_pa,true,acpi_sum)
+match gc2_res{
+ok(gc2)=>{
 ep0_idx=gc2.0
 ep0_cyc=gc2.1
 ev_idx=gc2.2
 ev_cyc=gc2.3
+}
+err(_)=>{continue}
+}
 var cfg_bytes:List[U8]=[]
 var ci=0
 while ci<cfg_len.to[Int](){
 cfg_bytes.push(r8(ctrl_buf_pa+ci.to[U64]()))
 ci+=1
 }
-let hid_ep=match xhci.parse_hid_boot_kbd_from_config(cfg_bytes){
-ok(ep)=>ep
-err(_)=>{
-w32(op+xhci.XHCI_OP_USBCMD,r32(op+xhci.XHCI_OP_USBCMD)&~xhci.XHCI_CMD_RS)
-return ok(("XHCI_READY_OK slot={slot_id} ports={connected} scratch={max_scratch} kbd=none",0))
-}
-}
-// SET_CONFIGURATION(config_val) (USB 2.0 §9.4.7)
-let scf=ep0_control_xfer(ep0_ring_pa,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x00,xhci.USB_REQ_SET_CONFIGURATION,hid_ep.config_val.to[U16](),0,0,0,false,acpi_sum)?
+// Case 1: HID Boot Protocol Keyboard found!
+match xhci.parse_hid_boot_kbd_from_config(cfg_bytes){
+ok(hid_ep)=>{
+let scf=ep0_control_xfer(cur_ep0_ring,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x00,xhci.USB_REQ_SET_CONFIGURATION,hid_ep.config_val.to[U16](),0,0,0,false,acpi_sum)?
 ep0_idx=scf.0
 ep0_cyc=scf.1
 ev_idx=scf.2
 ev_cyc=scf.3
-// SET_PROTOCOL(0 = Boot Protocol) (USB HID 1.11 §7.2.6)
-let sp=ep0_control_xfer(ep0_ring_pa,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x21,xhci.USB_HID_REQ_SET_PROTOCOL,0,hid_ep.iface_num.to[U16](),0,0,false,acpi_sum)?
+let sp=ep0_control_xfer(cur_ep0_ring,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x21,xhci.USB_HID_REQ_SET_PROTOCOL,0,hid_ep.iface_num.to[U16](),0,0,false,acpi_sum)?
 ep0_idx=sp.0
 ep0_cyc=sp.1
 ev_idx=sp.2
 ev_cyc=sp.3
-// SET_IDLE(0 = report only on state change) (USB HID 1.11 §7.2.4)
-let sidl=ep0_control_xfer(ep0_ring_pa,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x21,xhci.USB_HID_REQ_SET_IDLE,0,hid_ep.iface_num.to[U16](),0,0,false,acpi_sum)
-match sidl{
+match ep0_control_xfer(cur_ep0_ring,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x21,xhci.USB_HID_REQ_SET_IDLE,0,hid_ep.iface_num.to[U16](),0,0,false,acpi_sum){
 ok(si)=>{
 ep0_idx=si.0
 ep0_cyc=si.1
@@ -704,16 +820,15 @@ ev_cyc=si.3
 }
 err(_)=>{}
 }
-// Step 3d: Configure Interrupt IN Endpoint (xHCI 1.2 §4.3.5, §4.6.6, §6.2.3)
+// Configure Interrupt IN Endpoint (xHCI 1.2 §4.3.5, §4.6.6, §6.2.3)
 zero_pages(in_ctx_pa,1)
 let add_flags:U32=1|(1<<hid_ep.ep_dci.to[U32]())
 w32(in_ctx_pa+4,add_flags)
-// Slot Context: Context Entries = ep_dci
-w32(in_ctx_pa+csz+0,(target_speed<<20)|(hid_ep.ep_dci.to[U32]()<<27))
-w32(in_ctx_pa+csz+4,(target_port.to[U32]()<<16))
-// Interrupt IN Endpoint Context (index = 1 + ep_dci; EP Type = 7; xHCI 1.2 §6.2.3.6 Interval)
+w32(in_ctx_pa+csz+0,xhci.encode_slot_ctx_dw0(cand.route_string,cand.speed,cand.tt_mtt,false,hid_ep.ep_dci.to[U32]()))
+w32(in_ctx_pa+csz+4,xhci.encode_slot_ctx_dw1(cand.root_port,0))
+w32(in_ctx_pa+csz+8,xhci.encode_slot_ctx_dw2(cand.tt_hub_slot,cand.tt_port_num,0))
 let intr_ctx=in_ctx_pa+(csz*(1+hid_ep.ep_dci.to[U64]()))
-let interval_enc=xhci.compute_intr_interval(target_speed,hid_ep.interval)
+let interval_enc=xhci.compute_intr_interval(cand.speed,hid_ep.interval)
 w32(intr_ctx+0,(interval_enc<<16))
 w32(intr_ctx+4,(3<<1)|(7<<3)|(hid_ep.max_packet.to[U32]()<<16))
 w64(intr_ctx+8,intr_ring_pa|1)
@@ -723,9 +838,7 @@ cmd_idx=ce.1
 cmd_cyc=ce.2
 ev_idx=ce.3
 ev_cyc=ce.4
-// Queue first 8-byte boot keyboard report Normal TRB & ring endpoint doorbell (xHCI 1.2 §4.11.2.1)
 let iadv=queue_intr_in(intr_ring_pa,0,true,report_pa,db_slot,hid_ep.ep_dci)
-// Persist polling state for runtime shell & UI input queue hooks
 zero_pages(state_pa,1)
 w64(state_pa+(ST_MAGIC*8).to[U64](),XHCI_KBD_MAGIC)
 w64(state_pa+(ST_ACTIVE*8).to[U64](),1)
@@ -734,7 +847,7 @@ w64(state_pa+(ST_DB_BASE*8).to[U64](),db_base)
 w64(state_pa+(ST_IR0_BASE*8).to[U64](),ir0)
 w64(state_pa+(ST_CMD_RING*8).to[U64](),cmd_ring_pa)
 w64(state_pa+(ST_EV_RING*8).to[U64](),ev_ring_pa)
-w64(state_pa+(ST_EP0_RING*8).to[U64](),ep0_ring_pa)
+w64(state_pa+(ST_EP0_RING*8).to[U64](),cur_ep0_ring)
 w64(state_pa+(ST_INTR_RING*8).to[U64](),intr_ring_pa)
 w64(state_pa+(ST_REPORT_PA*8).to[U64](),report_pa)
 w64(state_pa+(ST_SLOT_ID*8).to[U64](),slot_id.to[U64]())
@@ -743,5 +856,199 @@ w64(state_pa+(ST_EV_IDX*8).to[U64](),ev_idx.to[U64]())
 w64(state_pa+(ST_EV_CYCLE*8).to[U64](),if ev_cyc{1}else{0})
 w64(state_pa+(ST_INTR_IDX*8).to[U64](),iadv.0.to[U64]())
 w64(state_pa+(ST_INTR_CYCLE*8).to[U64](),if iadv.1{1}else{0})
-ok(("XHCI_READY_OK XHCI_HID_KBD_OK slot={slot_id} port={target_port} ep=0x{hid_ep.ep_addr.hex()} dci={hid_ep.ep_dci} ports={connected} scratch={max_scratch}",state_pa))
+return ok(("XHCI_READY_OK XHCI_HID_KBD_OK slot={slot_id} port={cand.root_port} route=0x{cand.route_string.hex()} ep=0x{hid_ep.ep_addr.hex()} dci={hid_ep.ep_dci} ports={connected} hubs={hubs_seen} scratch={max_scratch}{vtd_tag}{intel_mux_tag}",state_pa))
+}
+err(_)=>{}
+}
+// Case 2: USB Hub (bDeviceClass == 9, depth < 3) -> configure hub & scan downstream ports
+if dev_class==xhci.USB_CLASS_HUB and cand.depth<3 and hubs_seen<4{
+match xhci.parse_hub_config(cfg_bytes){
+ok(hcfg)=>{
+let hscf=ep0_control_xfer(cur_ep0_ring,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x00,xhci.USB_REQ_SET_CONFIGURATION,hcfg.config_val.to[U16](),0,0,0,false,acpi_sum)
+var h_ok=false
+match hscf{
+ok(r)=>{
+ep0_idx=r.0
+ep0_cyc=r.1
+ev_idx=r.2
+ev_cyc=r.3
+h_ok=true
+}
+err(_)=>{}
+}
+if h_ok{
+let hdesc_type:U16=if cand.speed>=4{xhci.USB_DESC_SS_HUB.to[U16]()}else{xhci.USB_DESC_HUB.to[U16]()}
+zero_pages(ctrl_buf_pa,1)
+match ep0_control_xfer(cur_ep0_ring,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0xA0,xhci.USB_REQ_GET_DESCRIPTOR,(hdesc_type<<8),0,12,ctrl_buf_pa,true,acpi_sum){
+ok(gh)=>{
+ep0_idx=gh.0
+ep0_cyc=gh.1
+ev_idx=gh.2
+ev_cyc=gh.3
+var hd_bytes:List[U8]=[]
+var hi=0
+while hi<12{
+hd_bytes.push(r8(ctrl_buf_pa+hi.to[U64]()))
+hi+=1
+}
+match xhci.parse_hub_descriptor(hd_bytes){
+ok(hinfo)=>{
+let hub_is_mtt=cand.speed==3 and dev_proto==2
+let hub_ttt:U8=if cand.speed==3{hinfo.tt_think_time}else{0}
+// Inform xHCI of Hub=1, Number of Ports, MTT, TTT via Configure Endpoint (xHCI 1.2 §4.6.6, §6.2.2.2)
+zero_pages(in_ctx_pa,1)
+var h_add:U32=1
+var h_entries:U32=1
+if hcfg.has_intr_ep{
+h_add=1|(1<<hcfg.ep_dci.to[U32]())
+h_entries=hcfg.ep_dci.to[U32]()
+let h_ring=hub_intr_ring_pa(dma_base,hubs_seen)
+zero_bytes(h_ring,1024)
+init_ring_link_trb(h_ring)
+let h_ep_ctx=in_ctx_pa+(csz*(1+hcfg.ep_dci.to[U64]()))
+let h_iv=xhci.compute_intr_interval(cand.speed,hcfg.interval)
+w32(h_ep_ctx+0,(h_iv<<16))
+w32(h_ep_ctx+4,(3<<1)|(7<<3)|(hcfg.max_packet.to[U32]()<<16))
+w64(h_ep_ctx+8,h_ring|1)
+w32(h_ep_ctx+16,1)
+}
+w32(in_ctx_pa+4,h_add)
+w32(in_ctx_pa+csz+0,xhci.encode_slot_ctx_dw0(cand.route_string,cand.speed,hub_is_mtt or cand.tt_mtt,true,h_entries))
+w32(in_ctx_pa+csz+4,xhci.encode_slot_ctx_dw1(cand.root_port,hinfo.num_ports))
+w32(in_ctx_pa+csz+8,xhci.encode_slot_ctx_dw2(cand.tt_hub_slot,cand.tt_port_num,hub_ttt))
+match submit_cmd(cmd_ring_pa,cmd_idx,cmd_cyc,db_base,ev_ring_pa,ir0,ev_idx,ev_cyc,in_ctx_pa,xhci.TRB_TYPE_CONFIGURE_EP,(slot_id.to[U32]()<<24),acpi_sum){
+ok(hce)=>{
+cmd_idx=hce.1
+cmd_cyc=hce.2
+ev_idx=hce.3
+ev_cyc=hce.4
+}
+err(_)=>{}
+}
+// Power all downstream hub ports (USB 2.0 §11.24.2.7)
+var hp=1
+while hp<=hinfo.num_ports.to[Int](){
+match ep0_control_xfer(cur_ep0_ring,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x23,xhci.USB_REQ_SET_FEATURE,xhci.HUB_FEAT_PORT_POWER,hp.to[U16](),0,0,false,acpi_sum){
+ok(pp)=>{
+ep0_idx=pp.0
+ep0_cyc=pp.1
+ev_idx=pp.2
+ev_cyc=pp.3
+}
+err(_)=>{}
+}
+hp+=1
+}
+let pwr_ms_raw=hinfo.pwr_on_2ms.to[U64]()*2
+let pwr_ms:U64=if pwr_ms_raw<20{20}else if pwr_ms_raw>100{100}else{pwr_ms_raw}
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,pwr_ms*1000)
+// Scan each downstream port, reset connected ports, and enqueue child candidates
+hp=1
+while hp<=hinfo.num_ports.to[Int](){
+zero_pages(ctrl_buf_pa,1)
+match ep0_control_xfer(cur_ep0_ring,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0xA3,xhci.USB_REQ_GET_STATUS,0,hp.to[U16](),4,ctrl_buf_pa,true,acpi_sum){
+ok(gs)=>{
+ep0_idx=gs.0
+ep0_cyc=gs.1
+ev_idx=gs.2
+ev_cyc=gs.3
+let pstat=r8(ctrl_buf_pa+0).to[U16]()|(r8(ctrl_buf_pa+1).to[U16]()<<8)
+if(pstat&xhci.HUB_PORT_STAT_CONNECTION)!=0{
+match ep0_control_xfer(cur_ep0_ring,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x23,xhci.USB_REQ_SET_FEATURE,xhci.HUB_FEAT_PORT_RESET,hp.to[U16](),0,0,false,acpi_sum){
+ok(pr)=>{
+ep0_idx=pr.0
+ep0_cyc=pr.1
+ev_idx=pr.2
+ev_cyc=pr.3
+}
+err(_)=>{}
+}
+var rw=0
+while rw<20{
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,10000)
+match ep0_control_xfer(cur_ep0_ring,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0xA3,xhci.USB_REQ_GET_STATUS,0,hp.to[U16](),4,ctrl_buf_pa,true,acpi_sum){
+ok(gs2)=>{
+ep0_idx=gs2.0
+ep0_cyc=gs2.1
+ev_idx=gs2.2
+ev_cyc=gs2.3
+let ps2=r8(ctrl_buf_pa+0).to[U16]()|(r8(ctrl_buf_pa+1).to[U16]()<<8)
+let pc2=r8(ctrl_buf_pa+2).to[U16]()|(r8(ctrl_buf_pa+3).to[U16]()<<8)
+if(pc2&xhci.HUB_PORT_CHG_RESET)!=0 or(ps2&xhci.HUB_PORT_STAT_ENABLE)!=0{
+break
+}
+}
+err(_)=>{break}
+}
+rw+=1
+}
+match ep0_control_xfer(cur_ep0_ring,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0x23,xhci.USB_REQ_CLEAR_FEATURE,xhci.HUB_FEAT_C_PORT_RESET,hp.to[U16](),0,0,false,acpi_sum){
+ok(cf)=>{
+ep0_idx=cf.0
+ep0_cyc=cf.1
+ev_idx=cf.2
+ev_cyc=cf.3
+}
+err(_)=>{}
+}
+match ep0_control_xfer(cur_ep0_ring,ep0_idx,ep0_cyc,db_slot,ev_ring_pa,ir0,ev_idx,ev_cyc,0xA3,xhci.USB_REQ_GET_STATUS,0,hp.to[U16](),4,ctrl_buf_pa,true,acpi_sum){
+ok(gs3)=>{
+ep0_idx=gs3.0
+ep0_cyc=gs3.1
+ev_idx=gs3.2
+ev_cyc=gs3.3
+let ps3=r8(ctrl_buf_pa+0).to[U16]()|(r8(ctrl_buf_pa+1).to[U16]()<<8)
+if(ps3&xhci.HUB_PORT_STAT_ENABLE)!=0{
+let c_spd=xhci.hub_port_speed(ps3,hinfo.is_ss)
+match xhci.append_route_string(cand.route_string,cand.depth,hp){
+ok(c_route)=>{
+let c_tt=xhci.compute_child_tt(cand.speed,slot_id,hub_is_mtt,cand.tt_hub_slot,cand.tt_port_num,cand.tt_mtt,c_spd,hp.to[U8]())
+queue.push(UsbCandidate{
+root_port:cand.root_port,
+route_string:c_route,
+depth:cand.depth+1,
+speed:c_spd,
+tt_hub_slot:c_tt.0,
+tt_port_num:c_tt.1,
+tt_mtt:c_tt.2,
+})
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+hp+=1
+}
+hubs_seen+=1
+}
+err(_)=>{}
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+continue
+}
+// Neither HID Boot Keyboard nor Hub -> disable slot so we don't leak it
+match submit_cmd(cmd_ring_pa,cmd_idx,cmd_cyc,db_base,ev_ring_pa,ir0,ev_idx,ev_cyc,0,xhci.TRB_TYPE_DISABLE_SLOT,(slot_id.to[U32]()<<24),acpi_sum){
+ok(ds)=>{
+cmd_idx=ds.1
+cmd_cyc=ds.2
+ev_idx=ds.3
+ev_cyc=ds.4
+}
+err(_)=>{}
+}
+}
+w32(op+xhci.XHCI_OP_USBCMD,r32(op+xhci.XHCI_OP_USBCMD)&~xhci.XHCI_CMD_RS)
+ok(("XHCI_READY_OK slot={last_slot_id} ports={connected} hubs={hubs_seen} scratch={max_scratch} kbd=none{vtd_tag}{intel_mux_tag}",0))
 }
