@@ -109,7 +109,18 @@ pub lib:Int
 // 9.732 (`SIQ_ALLOC_CENSUS=1` when building, measurement only, x86-64 Linux): where the data holds the census of the allocator (`CENSUS_BYTES`), or -1 in every normal build
 // (no instruction is added). `alloc` and `free` count by size class and the program writes the table to standard error when `main` returns (`census_dump`).
 pub census:Int
+// `siq profile --allocs`: where the data holds the profiler's area (`PROF_HEAD` bytes of control words, then its words), or -1 in every other build (no instruction is added).
+// The allocator then counts down `PROF_ABUDGET` once for every allocation and, when it runs out, notes the allocation for the next poll of the profiler (`prof_alloc`).
+pub prof_at:Int
 }
+/// The profiler's area (`codegen.sq` has the sizes): 64 stripes of 64 bytes (`PROF_STRIPES`), the lock, then the words `std/prof.sq` indexes from `PROF_HEAD`.
+pub const PROF_STRIPES=64
+pub const PROF_HEAD=4160
+/// The words of the profiler (`std/prof.sq`, `W_ABUDGET` and `W_AK`): the allocations left before the next one is noted, and how many allocations one note stands for.
+pub const PROF_ABUDGET=26
+pub const PROF_AK=27
+/// The word (`W_QUIET` of `std/prof.sq`) that names the stripe of the thread that is inside the profiler's locked code: what that thread allocates is not the program's.
+pub const PROF_AQUIET=28
 // The code of 9.314 at the end of an entry (x86-64 Windows and Linux): the stack pointer is rounded down to a page (the system starts a program at a different place in its
 // first page every time) and lowered by `stack_pad` (0 to 4096), with a store at each new top so that a Windows stack grows by its guard page, one page at a time.
 fn layout_shift(mut a:x64.Asm,opts:RuntimeOptions){
@@ -733,9 +744,31 @@ a.mov_ri(RDX,CENSUS_BYTES)
 a.mov_ri(RAX,SYS_WRITE)
 a.syscall()
 }
-fn count_alloc(mut a:x64.Asm,count_at:Int,size:Int,threads:Bool){
+fn count_alloc(mut a:x64.Asm,count_at:Int,size:Int,threads:Bool,prof_at:Int){
 if count_at<0{
 return
+}
+let mine=a.new_label()
+if prof_at>=0{
+// What the profiler allocates itself (a thread with its stripe in the word, or any thread when there is one stripe) is neither counted nor noted.
+let program=a.new_label()
+a.alu_mi(x64.ALU_CMP,B64,x64.mem_data(prof_at+PROF_HEAD+8*PROF_AQUIET),0)
+a.jcc(x64.CC_E,program)
+if threads{
+a.push(RAX)
+a.push(RCX)
+a.push(RDX)
+prof_stripe(mut a,prof_at)
+a.load(B64,RAX,x64.mem_data(prof_at+PROF_HEAD+8*PROF_AQUIET))
+a.alu_rr(x64.ALU_CMP,B64,RAX,RCX)
+a.pop(RDX)
+a.pop(RCX)
+a.pop(RAX)
+a.jcc(x64.CC_E,mine)
+}else{
+a.jmp(mine)
+}
+a.bind(program)
 }
 if threads{
 a.mov_rr(B64,R11,size)
@@ -747,6 +780,61 @@ a.load(B64,R11,x64.mem_data(count_at+8))
 a.alu_rr(x64.ALU_ADD,B64,R11,size)
 a.store(B64,x64.mem_data(count_at+8),R11)
 }
+prof_alloc(mut a,prof_at,size,threads)
+a.bind(mine)
+}
+// rcx = the address of the stripe of the running thread's words (as `stripe_of` of `codegen.sq` finds it from the stack pointer); clobbers rdx.
+fn prof_stripe(mut a:x64.Asm,prof_at:Int){
+a.mov_rr(B64,RCX,RSP)
+a.mov_rr(B64,RDX,RSP)
+a.shift_ri(x64.SH_SHR,B64,RCX,17)
+a.shift_ri(x64.SH_SHR,B64,RDX,23)
+a.alu_rr(x64.ALU_XOR,B64,RCX,RDX)
+a.alu_ri(x64.ALU_AND,B64,RCX,PROF_STRIPES-1)
+a.shift_ri(x64.SH_SHL,B64,RCX,6)
+a.lea(RDX,x64.mem_data(prof_at))
+a.alu_rr(x64.ALU_ADD,B64,RCX,RDX)
+}
+// `siq profile --allocs`: the allocation of `size` bytes (in a register other than rax, rcx and rdx, or rdx itself) is one of a count the profiler samples: a word counts down, and
+// when it is used up (the profiler sets it again to `PROF_AK`, about a 256th of the allocations so far) the allocator adds the size to the words of the running thread's stripe
+// (4: the bytes, 5: how many notes), keeps the poll's counter (6, with a flag in 7, only when it is not kept already) and sets the counter to zero, so that the next poll of the program
+// (a function entry or the head of a loop) calls the profiler's `sample`, which finds the notes and records the stack as one of allocations. Everything but r11 and the flags is given
+// back. The countdown is shared by the threads and not atomic: a lost step moves a note by an allocation, which no estimate sees.
+fn prof_alloc(mut a:x64.Asm,prof_at:Int,size:Int,threads:Bool){
+if prof_at<0{
+return
+}
+let words=prof_at+PROF_HEAD
+let skip=a.new_label()
+let kept=a.new_label()
+a.alu_mi(x64.ALU_SUB,B64,x64.mem_data(words+8*PROF_ABUDGET),1)
+a.jcc(x64.CC_G,skip)
+a.load(B64,R11,x64.mem_data(words+8*PROF_AK))
+a.store(B64,x64.mem_data(words+8*PROF_ABUDGET),R11)
+a.push(RAX)
+a.push(RCX)
+a.push(RDX)
+a.mov_rr(B64,RAX,size)
+if threads{
+prof_stripe(mut a,prof_at)
+}else{
+a.lea(RCX,x64.mem_data(prof_at))
+}
+a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RCX,56),0)
+a.jcc(x64.CC_NE,kept)
+a.load(B64,RDX,x64.mem_base(RCX,0))
+a.store(B64,x64.mem_base(RCX,48),RDX)
+a.store_imm(B64,x64.mem_base(RCX,56),1)
+a.bind(kept)
+a.store_imm(B64,x64.mem_base(RCX,0),0)
+a.load(B64,RDX,x64.mem_base(RCX,32))
+a.alu_rr(x64.ALU_ADD,B64,RDX,RAX)
+a.store(B64,x64.mem_base(RCX,32),RDX)
+a.alu_mi(x64.ALU_ADD,B64,x64.mem_base(RCX,40),1)
+a.pop(RDX)
+a.pop(RCX)
+a.pop(RAX)
+a.bind(skip)
 }
 fn bump_live(mut a:x64.Asm,delta:Int){
 a.load(B64,R11,x64.mem_data(D_LIVE))
@@ -3916,7 +4004,7 @@ emit_linux_shim(mut a)
 }else{
 emit_x64_shim(mut a)
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,true,opts.census)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,true,opts.census,opts.prof_at)
 entry
 }
 // Emit the Linux entry point and runtime routines; returns the entry label.
@@ -4073,7 +4161,7 @@ a.jmp(crash)
 if a.arm or a.rv{
 emit_linux_shim(mut a)
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,true,opts.census)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,true,opts.census,opts.prof_at)
 entry
 }
 // x86-64 system calls the Linux runtime makes that keep their arguments on AArch64 Linux: (x86-64 number,
@@ -4245,7 +4333,7 @@ a.ret()
 // `print`, `trap`, `alloc` and `free` over Linux system calls.
 // With `log` (not -1) output goes to the Android log routine at that label and a trap ends at `quit` (rdi: the
 // status) instead of the process.
-fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int,threads:Bool,count_at:Int,heap_pad:Int,contain:Int,lcache:Int,lib:Int,count_heap:Bool,census:Int){
+fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int,threads:Bool,count_at:Int,heap_pad:Int,contain:Int,lcache:Int,lib:Int,count_heap:Bool,census:Int,prof_at:Int){
 // print(rdi: Str)
 a.align(16,0xCC)
 a.bind(rt.print)
@@ -4420,7 +4508,7 @@ a.jmp(bump)
 a.bind(have)
 a.store(B64,x64.mem_base(RAX,0),RCX)
 bump_block_live(mut a,1)
-count_alloc(mut a,count_at,RDX,threads)
+count_alloc(mut a,count_at,RDX,threads,prof_at)
 a.lea(RAX,x64.mem_base(RAX,16))
 a.ret()
 // Large block: its own mapping.
@@ -4444,7 +4532,7 @@ a.store(B64,x64.mem_base(RAX,8),RSI)
 a.bind(cached)
 thread_block(mut a,threads,false)
 bump_block_live(mut a,1)
-count_alloc(mut a,count_at,RSI,threads)
+count_alloc(mut a,count_at,RSI,threads,prof_at)
 a.lea(RAX,x64.mem_base(RAX,16))
 a.ret()
 a.bind(fail)
@@ -5504,7 +5592,7 @@ if app>=0{
 emit_ios_log(mut a,log,quit,app,formats[0],formats[1])
 }
 // The shim counts the bytes of `mmap`, `munmap` and `mremap` against `HEAP_LIMIT` itself.
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,false,opts.census)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,false,opts.census,opts.prof_at)
 entry
 }
 // macOS: `r` bytes fewer taken from the system (atomically when threads run). Clobbers `t`.
@@ -6914,7 +7002,7 @@ a.jmp(bump)
 a.bind(have)
 a.store(B64,x64.mem_base(RAX,0),RCX)
 bump_block_live(mut a,1)
-count_alloc(mut a,opts.count_at,RDX,opts.threads)
+count_alloc(mut a,opts.count_at,RDX,opts.threads,opts.prof_at)
 a.lea(RAX,x64.mem_base(RAX,16))
 a.ret()
 // Large block: its own allocation, the size kept in the header.
@@ -6944,7 +7032,7 @@ a.store(B64,x64.mem_base(RAX,8),RDX)
 a.bind(cached)
 thread_block(mut a,opts.threads,true)
 bump_block_live(mut a,1)
-count_alloc(mut a,opts.count_at,RDX,opts.threads)
+count_alloc(mut a,opts.count_at,RDX,opts.threads,opts.prof_at)
 a.lea(RAX,x64.mem_base(RAX,16))
 a.ret()
 a.bind(fail)

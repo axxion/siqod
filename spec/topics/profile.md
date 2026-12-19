@@ -9,7 +9,7 @@ siq profile --folded app.sq        # collapsed stacks: "main;parse;next_token 41
 siq profile --svg -o flame.svg app.sq   # a flame graph, one self-contained SVG (width = share of samples; hover for names)
 siq profile --callers parse app.sq # who calls `parse` and what it calls
 siq profile --seconds 10 game.sq   # ends a program that never ends (a window, a server) after 10 s of running time
-siq profile --allocs app.sq        # also count allocations and bytes (the allocator counts: a little slower)
+siq profile --allocs app.sq        # also count allocations and bytes, and charge them to the functions (the allocator counts: a little slower)
 siq profile --budget 16.7 game.sq  # the frame budget in ms for the frame-time report
 ```
 
@@ -37,7 +37,11 @@ The line `counters: 5.7 G instructions, 1.9 G cycles (IPC 2.86), 31.3 k branch m
 
 ## JSON (stable shape)
 
-`samples`, `duration_ms`, `interval_us`, `rate_hz`, `threads` (`[{thread, samples}]`, thread 1 is the first one seen), `allocations` (`{count, bytes}` or `null`), `counters` (`{instructions, cycles, branch_misses, cache_misses, ipc}` with `null` for what the system lacks, or `null`), `functions` (`[{name, self, self_pct, total, total_pct, file, line}]` by self), `lines` (`[{function, file, line, self, self_pct}]`, 100 at most), `edges` (`[{caller, callee, count}]`), `frames` (`null` or `{count, p50_ms, p95_ms, p99_ms, max_ms, budget_ms, over_budget}`).
+`samples`, `duration_ms`, `interval_us`, `rate_hz`, `threads` (`[{thread, samples}]`, thread 1 is the first one seen), `allocations` (`{count, bytes}` or `null`), `alloc_functions` (`null`, or `{samples, count, bytes, functions: [{name, self_count, self_bytes, total_count, total_bytes, file, line}]}` by own allocations, 100 at most), `counters` (`{instructions, cycles, branch_misses, cache_misses, ipc}` with `null` for what the system lacks, or `null`), `functions` (`[{name, self, self_pct, total, total_pct, file, line}]` by self), `lines` (`[{function, file, line, self, self_pct}]`, 100 at most), `edges` (`[{caller, callee, count}]`), `frames` (`null` or `{count, p50_ms, p95_ms, p99_ms, max_ms, budget_ms, over_budget}`).
+
+## Allocations by function
+
+With `--allocs` the report has a table `allocations by function`: what each function allocated itself (`allocs`, `bytes`, `self`) and with what it called (`total allocs`, `total bytes`); `--top N` sets the rows, `alloc_functions` is the JSON. It is a sample, not a trace: the allocator notes one allocation in about 256 of those so far (all of the first few hundred, then fewer: about 2,500 notes for a million allocations) and the next poll of the program puts down the stack, with the allocations and bytes the note stands for. The numbers are right on average: the total is within a few percent, and a function that makes under a thousandth of the allocations may be missing. An allocation is charged to the function whose poll comes next, usually the one that made it; a small function with no loop and no call has no poll, so its allocations go to its caller or to the next function called (`List.map` after a list literal of its caller). `allocations` keeps the exact totals. A few percent more time in a program that allocates all the time. Threads are included (each thread's notes are its own).
 
 ## Frames and threads
 

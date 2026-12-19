@@ -19,9 +19,19 @@ thread:Int
 frames:List[Str]
 count:Int
 }
+// A stack the allocator was seen allocating at, with the allocations and bytes the samples stand for (`--allocs`).
+struct AStack{
+thread:Int
+frames:List[Str]
+count:Int
+bytes:Int
+// How many notes of the allocator the stack was seen at.
+notes:Int
+}
 // What the program wrote.
 struct Prof{
 stacks:List[Stack]
+astacks:List[AStack]
 frame_us:List[Int]
 allocs:Int
 bytes:Int
@@ -78,7 +88,7 @@ k-=1
 place
 }
 fn parse(text:Str)->Prof{
-var p=Prof{stacks:[],frame_us:[],allocs:0,bytes:0,have_allocs:false,ns:0,interval:1000000,threads:0,instr:-1,cycles:-1,brmiss:-1,cmiss:-1}
+var p=Prof{stacks:[],astacks:[],frame_us:[],allocs:0,bytes:0,have_allocs:false,ns:0,interval:1000000,threads:0,instr:-1,cycles:-1,brmiss:-1,cmiss:-1}
 var roots:List[Str]=[]
 for line in text.split("\n"){
 let parts=line.split("\t")
@@ -104,6 +114,24 @@ frames.push(f)
 }
 }
 p.stacks.push(Stack{thread:th+1,frames:frames,count:parts[1].int()})
+}else if parts[0]=="A"and parts.len()>=6{
+var th=-1
+for k in 0..roots.len(){
+if roots[k]==parts[4]{
+th=k
+}
+}
+if th<0{
+roots.push(parts[4])
+th=roots.len()-1
+}
+var frames:List[Str]=[]
+for f in parts[5].split(";"){
+if f!=""and not(frames.is_empty()and name_of(f)=="entry_main"){
+frames.push(f)
+}
+}
+p.astacks.push(AStack{thread:th+1,frames:frames,count:parts[1].int(),bytes:parts[2].int(),notes:parts[3].int()})
 }else if parts[0]=="F"and parts.len()>=2{
 p.frame_us.push(parts[1].int())
 }else if parts[0]=="M"and parts.len()>=2{
@@ -242,6 +270,65 @@ ei=add_to(mut edges,ei,"{caller}\t{n}",s.count)
 }
 Report{total:total,self_by:sorted_of(selfs),total_by:sorted_of(totals),lines:sorted_of(lines),edges:sorted_of(edges),per_thread:per_thread}
 }
+// The allocations of the samples of the allocator by function (`--allocs`): what the function allocates itself (the stack ends in it) and
+// what it and what it calls allocate (it is somewhere in the stack, counted once however often). The numbers are estimates: each sample stands for the
+// allocations and bytes between two notes of the allocator, so they are right on average, and an allocation is charged to the function the next poll saw.
+struct AllocRow{
+name:Str
+self_count:Int
+self_bytes:Int
+total_count:Int
+total_bytes:Int
+place:Str
+best:Int
+}
+fn alloc_rows(p:Prof)->List[AllocRow]{
+var rows:List[AllocRow]=[]
+var at:Map[Str,Int]=Map.new()
+for s in p.astacks{
+if s.frames.is_empty(){
+continue
+}
+var seen:List[Str]=[]
+for k in 0..s.frames.len(){
+let n=name_of(s.frames[k])
+let leaf=k==s.frames.len()-1
+var i=at.get(n).unwrap_or(-1)
+if i<0{
+rows.push(AllocRow{name:n,self_count:0,self_bytes:0,total_count:0,total_bytes:0,place:"",best:0})
+i=rows.len()-1
+at[n]=i
+}
+if not seen.contains(n){
+seen.push(n)
+rows[i].total_count+=s.count
+rows[i].total_bytes+=s.bytes
+}
+if leaf{
+rows[i].self_count+=s.count
+rows[i].self_bytes+=s.bytes
+// The place a function is shown at: where most of its own allocations were seen.
+if s.count>rows[i].best{
+rows[i].best=s.count
+rows[i].place=place_of(s.frames[k])
+}
+}
+}
+}
+// Insertion sort: most own allocations first, then most bytes, then the name.
+var i=1
+while i<rows.len(){
+let x=rows[i]
+var j=i-1
+while j>=0 and(rows[j].self_count<x.self_count or(rows[j].self_count==x.self_count and(rows[j].self_bytes<x.self_bytes or(rows[j].self_bytes==x.self_bytes and(rows[j].total_count<x.total_count or(rows[j].total_count==x.total_count and rows[j].name>x.name)))))){
+rows.set(j+1,rows[j])
+j-=1
+}
+rows.set(j+1,x)
+i+=1
+}
+rows
+}
 fn lookup(rows:List[(Str,Int)],name:Str)->Int{
 for r in rows{
 if r.0==name{
@@ -361,6 +448,35 @@ n+=1
 n
 }
 // ---------------------------------------------------------------- text
+// The allocations by function for the text report: the `top` functions with the most of their own.
+fn alloc_text(p:Prof,top:Int)->List[Str]{
+let rows=alloc_rows(p)
+var sum_count=0
+var sum_bytes=0
+var sum_notes=0
+for s in p.astacks{
+sum_count+=s.count
+sum_bytes+=s.bytes
+sum_notes+=s.notes
+}
+var out:List[Str]=[]
+if rows.is_empty(){
+out.push("allocations by function: none sampled (the program allocated too little)")
+return out
+}
+out.push("allocations by function (estimated from {sum_notes} samples of the allocator, about {sum_count} allocations and {sum_bytes} bytes; a function is charged with what it allocates before the next poll, which is where the sampler looks):")
+out.push("   allocs        bytes   self  total allocs  total bytes  function")
+var shown=0
+for r in rows{
+if shown>=top or r.self_count==0{
+break
+}
+let home=if r.place==""or r.place.starts_with("?"){""}else{"  ({r.place})"}
+out.push("{pad_left("{r.self_count}",9)} {pad_left("{r.self_bytes}",12)} {pad_left(pct(r.self_count,sum_count),5)}% {pad_left("{r.total_count}",13)} {pad_left("{r.total_bytes}",12)}  {r.name}{home}")
+shown+=1
+}
+out
+}
 fn text_report(program:Str,p:Prof,r:Report,top:Int,lines_of:Int,focus:Str,budget_us:Int)->Str{
 var out:List[Str]=[]
 let secs=if p.ns>0{"{p.ns/1000000000}.{(p.ns/100000000)%10}"}else{"?"}
@@ -399,6 +515,12 @@ out.push("")
 out.push("   (mostly in what they call)")
 for e in extra{
 out.push(e)
+}
+}
+if p.have_allocs{
+out.push("")
+for l in alloc_text(p,top){
+out.push(l)
 }
 }
 if lines_of>0{
@@ -482,6 +604,29 @@ n+=1
 }
 fns.join(",")
 }
+// The allocations by function as JSON (`--allocs`): `null` without them.
+fn alloc_json(p:Prof)->Str{
+if not p.have_allocs{
+return"null"
+}
+var sum_count=0
+var sum_bytes=0
+var sum_notes=0
+for s in p.astacks{
+sum_count+=s.count
+sum_bytes+=s.bytes
+sum_notes+=s.notes
+}
+var fns:List[Str]=[]
+for r in alloc_rows(p){
+if fns.len()>=100{
+break
+}
+let place=if r.place.starts_with("?"){""}else{r.place}
+fns.push("\{\"name\":{diag.json_str(r.name)},\"self_count\":{r.self_count},\"self_bytes\":{r.self_bytes},\"total_count\":{r.total_count},\"total_bytes\":{r.total_bytes},\"file\":{diag.json_str(file_of(place))},\"line\":{line_of(place)}\}")
+}
+"\{\"samples\":{sum_notes},\"count\":{sum_count},\"bytes\":{sum_bytes},\"functions\":[{fns.join(",")}]\}"
+}
 fn json_report(program:Str,p:Prof,r:Report,budget_us:Int)->Str{
 var lines:List[Str]=[]
 var n=0
@@ -514,7 +659,7 @@ if not p.frame_us.is_empty(){
 let v=sorted_frames(p)
 frames="\{\"count\":{v.len()},\"p50_ms\":{ms(rank(v,50))},\"p95_ms\":{ms(rank(v,95))},\"p99_ms\":{ms(rank(v,99))},\"max_ms\":{ms(v[v.len()-1])},\"budget_ms\":{ms(budget_us)},\"over_budget\":{over_budget(v,budget_us)}\}"
 }
-"\{\"program\":{diag.json_str(program)},\"samples\":{r.total},\"duration_ms\":{p.ns/1000000},\"interval_us\":{p.interval/1000},\"rate_hz\":{rate_of(p,r.total)},\"threads\":[{threads.join(",")}],\"allocations\":{allocs},\"counters\":{counters_json(p)},\"functions\":[{json_rows(r,p,100)}],\"lines\":[{lines.join(",")}],\"edges\":[{edges.join(",")}],\"frames\":{frames}\}"
+"\{\"program\":{diag.json_str(program)},\"samples\":{r.total},\"duration_ms\":{p.ns/1000000},\"interval_us\":{p.interval/1000},\"rate_hz\":{rate_of(p,r.total)},\"threads\":[{threads.join(",")}],\"allocations\":{allocs},\"alloc_functions\":{alloc_json(p)},\"counters\":{counters_json(p)},\"functions\":[{json_rows(r,p,100)}],\"lines\":[{lines.join(",")}],\"edges\":[{edges.join(",")}],\"frames\":{frames}\}"
 }
 // ---------------------------------------------------------------- folded stacks and the flame graph
 // The stacks as `flamegraph.pl` reads them: frames joined by `;`, a space and the count. Functions only (no places), the same

@@ -11,8 +11,6 @@ const W_COUNT=4
 const W_START=5
 const W_LAST_FRAME=6
 const W_FRAMES=7
-const W_OWN_ALLOCS=8
-const W_OWN_BYTES=9
 const W_TOTAL=10
 const W_ALLOCS0=11
 const W_BYTES0=12
@@ -23,6 +21,16 @@ const W_COUNTING=15
 const W_CMODE=16
 const W_CFD=17
 const W_CSTART=21
+// `--allocs`: the allocator counts `W_ABUDGET` down once for every allocation (`runtime.sq`, `prof_alloc`, which has these two indexes too); at zero it takes the value of `W_AK`, adds the size to
+// word 4 of the thread's stripe, counts one in word 5 and makes the next poll call `sample` (the counter it found is kept in word 6, word 7 says it is). One note stands for `W_AK` allocations.
+const W_ABUDGET=26
+const W_AK=27
+// The stripe of the thread that is in the locked code of the profiler (0: none): the allocator counts and notes nothing that thread allocates (`runtime.sq`, `count_alloc`).
+const W_QUIET=28
+// Where the last sample of allocations in the buffer starts, plus one (0: none): a sample of the same stack is added to it (a loop that allocates is one record, not thousands).
+const W_LASTA=29
+// An allocation sample in the buffer has this added to its count of frames.
+const ALLOC=1048576
 // The nanoseconds of a sample interval, and of the time between two looks at the clock.
 const INTERVAL=1000000
 const LOOK=100000
@@ -54,6 +62,17 @@ fn sys_alloc_bytes()->Int
 /// in a program that is not profiled).
 @intrinsic
 pub fn frame(micros:Int)
+// Inside the locked code of the profiler what the thread allocates is the profiler's: the allocator leaves it out (`W_QUIET`).
+// The word holds one thread: two threads that are quiet at once (one writing the file after it let go of the lock, one in the locked code) let the later one win, and a few of the earlier
+// one's allocations are counted as the program's; a thread turns it off only when it is its own.
+fn quiet(a:Ptr[U64],on:Bool)!unsafe{
+let me=prof.sys_stripe()
+if on{
+prof.put(a,prof.W_QUIET,me)
+}else if prof.get(a,prof.W_QUIET)==me{
+prof.put(a,prof.W_QUIET,0)
+}
+}
 fn unlock(){
 let _r=prof.sys_lock(0)
 }
@@ -69,14 +88,19 @@ a.offset(i).write(x.to[U64]())
 /// Makes the allocator count (`siq profile --allocs`): the end of the profile has the program's allocations and bytes.
 pub fn count_allocs()!unsafe{
 prof.sys_count()
-prof.put(prof.words(),prof.W_COUNTING,1)
+let a=prof.words()
+prof.put(a,prof.W_COUNTING,1)
+// Until `start` has run no allocation is noted for long: the first one only sets the budget to this.
+prof.put(a,prof.W_AK,1<<40)
 }
 /// Starts profiling when `SIQ_PROFILE_OUT` names the file to write: the first look at the clock comes after a thousand polls.
 pub fn start()!env!fs!proc!unsafe!ffi{
+// What the profiler allocates here (the environment, the counters) is not the program's.
+let a=prof.words()
+prof.quiet(a,true)
 match env.get("SIQ_PROFILE_OUT"){
 some(path)=>{
 let _r=fs.write_text(path,"# siq-profile 1\n")
-let a=prof.words()
 let me=prof.stripe()
 let now=prof.sys_clock()
 prof.put(me,2,now)
@@ -99,6 +123,12 @@ none=>{}
 none=>{}
 }
 prof.sys_arm(1000)
+if prof.get(a,prof.W_COUNTING)!=0{
+// From here the program's allocations are sampled: the first one is noted, then one in about a 256th of those so far.
+prof.clear_notes(me)
+prof.put(a,prof.W_AK,1)
+prof.put(a,prof.W_ABUDGET,1)
+}
 }
 none=>{
 // Not asked for: a counter that does not run out in this lifetime, and `sample` is still part of the program.
@@ -108,6 +138,7 @@ prof.sample(0)
 }
 }
 }
+prof.quiet(a,false)
 }
 // Opens the processor's counters (they count the program's threads from here on) and keeps what is needed to read them at the end in the
 // words: the mode, the descriptors and the first readings, each plus one so that 0 says "none".
@@ -162,10 +193,78 @@ pub fn sample(site:Int)!env!fs!proc!unsafe!ffi{
 // Nothing nested: the functions called from here poll too.
 prof.sys_arm(1<<60)
 let a=prof.words()
+let me=prof.stripe()
 if prof.get(a,prof.W_ON)==0{
+prof.clear_notes(me)
 return
 }
-let me=prof.stripe()
+let notes=prof.get(me,5)
+if notes>0{
+let bytes=prof.get(me,4)
+let kept=prof.get(me,6)
+let forced=prof.get(me,7)!=0
+prof.clear_notes(me)
+let done=prof.alloc_sample(a,site,notes,bytes)
+if forced{
+// The poll was called for the notes alone: the counter goes on from where the allocator found it (the notes the profiler's own allocations made are not the program's).
+prof.clear_notes(me)
+if not done{
+prof.put(me,4,bytes)
+prof.put(me,5,notes)
+}
+prof.sys_arm(kept)
+return
+}
+prof.sample_time(a,me,site)
+prof.clear_notes(me)
+if not done{
+prof.put(me,4,bytes)
+prof.put(me,5,notes)
+}
+return
+}
+prof.sample_time(a,me,site)
+// What the profiler's own allocations noted is not the program's.
+prof.clear_notes(me)
+}
+// The notes of the allocator (words 4 to 7 of the stripe) taken back.
+fn clear_notes(me:Ptr[U64])!unsafe{
+for k in 4..8{
+prof.put(me,k,0)
+}
+}
+// The notes the allocator made since this thread polled last: `notes` of them, standing for `notes * W_AK` allocations of about `bytes * W_AK` bytes (the sizes of the noted ones, scaled: an
+// estimate that is right on average), put down as one sample of allocations at the poll that found them, the program's stack. Then the next interval: a 256th of the allocations so far.
+fn alloc_sample(a:Ptr[U64],site:Int,notes:Int,bytes:Int)->Bool!env!fs!unsafe{
+// What a note stood for is what the interval was when it was made.
+let k=prof.get(a,prof.W_AK)
+// The next interval does not wait for the lock (a thread that cannot get it must not go on noting at a short one).
+var next=(prof.sys_allocs()-prof.get(a,prof.W_ALLOCS0))/256
+if next<1{
+next=1
+}
+if next>4194304{
+next=4194304
+}
+prof.put(a,prof.W_AK,next)
+// A thread that finds the lock taken waits a little, and when it still has not got it the notes stay for its next poll (the stack they are put down at is then a later one).
+var got=prof.sys_lock(1)
+var spins=0
+while not got and spins<2000{
+got=prof.sys_lock(1)
+spins+=1
+}
+if got{
+prof.quiet(a,true)
+let out=prof.record(a,site,true,notes*k,bytes*k,notes)
+prof.quiet(a,false)
+prof.unlock()
+prof.emit(a,out)
+}
+got
+}
+// The look at the clock of a poll the count of which ran out, and a sample of the time when a millisecond has passed.
+fn sample_time(a:Ptr[U64],me:Ptr[U64],site:Int)!env!fs!proc!unsafe!ffi{
 let now=prof.sys_clock()
 let polls=prof.get(me,1)
 let last=prof.get(me,2)
@@ -180,12 +279,11 @@ return
 if now-prof.get(me,3)>=prof.INTERVAL{
 prof.put(me,3,now)
 if prof.sys_lock(1){
-let a0=prof.sys_allocs()
-let b0=prof.sys_alloc_bytes()
-prof.record(a,site)
-prof.put(a,prof.W_OWN_ALLOCS,prof.get(a,prof.W_OWN_ALLOCS)+prof.sys_allocs()-a0)
-prof.put(a,prof.W_OWN_BYTES,prof.get(a,prof.W_OWN_BYTES)+prof.sys_alloc_bytes()-b0)
+prof.quiet(a,true)
+let out=prof.record(a,site,false,0,0,0)
+prof.quiet(a,false)
 prof.unlock()
+prof.emit(a,out)
 }
 }
 // The next look comes after as many polls as took LOOK nanoseconds last time.
@@ -208,39 +306,73 @@ prof.stop()
 proc.exit(0)
 }
 }
+// Whether `n` words from `p` and from `q` are the same.
+fn same_words(a:Ptr[U64],p:Int,q:Int,n:Int)->Bool!unsafe{
+for k in 0..n{
+if prof.get(a,p+k)!=prof.get(a,q+k){
+return false
+}
+}
+true
+}
 // Keeps the frames of the place `sample` was called from (the poll site, its function's callers) and the thread (where the chain ends).
-fn record(a:Ptr[U64],site:Int)!env!fs!unsafe{
+// What it returns is the lines of the profile a flush made: the caller writes them (`emit`) after it has let go of the lock.
+fn record(a:Ptr[U64],site:Int,alloc:Bool,count:Int,bytes:Int,notes:Int)->Str!unsafe{
+var out=""
 var used=prof.get(a,prof.W_USED)
-if used+prof.DEPTH+2>prof.WORDS{
-prof.flush(a)
+if used+prof.DEPTH+4>prof.WORDS{
+out=prof.flush(a)
 used=0
 }
 let base=64+used
+// A sample of allocations has the allocations and the bytes it stands for, and how many notes of the allocator it is, after the thread.
+let x=if alloc{3}else{0}
+if alloc{
+prof.put(a,base+2,count)
+prof.put(a,base+3,bytes)
+prof.put(a,base+4,notes)
+}
 var n=0
 if site>0{
-prof.put(a,base+2,site)
+prof.put(a,base+2+x,site)
 n=1
 }
-// Two frames up from here is the function that polled: its caller's call is the next place (the stub is between).
-var d=2
+// Three frames up from here is the function that polled: its caller's call is the next place (the stub is between, and `sample` and the function that called this).
+var d=3
 while d<=prof.DEPTH{
 let off=prof.sys_frame(d)
 if off==0{
 break
 }
-prof.put(a,base+2+n,off)
+prof.put(a,base+2+x+n,off)
 n+=1
 d+=1
 }
-prof.put(a,base,n)
-prof.put(a,base+1,prof.sys_frame(-1))
-prof.put(a,prof.W_USED,used+2+n)
-let count=prof.get(a,prof.W_COUNT)+1
-prof.put(a,prof.W_COUNT,count)
-prof.put(a,prof.W_TOTAL,prof.get(a,prof.W_TOTAL)+1)
-if count>=20{
-prof.flush(a)
+let root=prof.sys_frame(-1)
+prof.put(a,base,n+if alloc{prof.ALLOC}else{0})
+prof.put(a,base+1,root)
+if alloc{
+let last=prof.get(a,prof.W_LASTA)-1
+if last>=0 and prof.get(a,64+last)==n+prof.ALLOC and prof.get(a,64+last+1)==root and prof.same_words(a,64+last+2+x,base+2+x,n){
+prof.put(a,64+last+2,prof.get(a,64+last+2)+count)
+prof.put(a,64+last+3,prof.get(a,64+last+3)+bytes)
+prof.put(a,64+last+4,prof.get(a,64+last+4)+notes)
+return out
 }
+prof.put(a,prof.W_LASTA,used+1)
+}
+prof.put(a,prof.W_USED,used+2+x+n)
+if alloc{
+// Written with the next samples of the time (a thousand a second), or when the buffer is full.
+return out
+}
+let seen=prof.get(a,prof.W_COUNT)+1
+prof.put(a,prof.W_COUNT,seen)
+prof.put(a,prof.W_TOTAL,prof.get(a,prof.W_TOTAL)+1)
+if seen>=20{
+out="{out}{prof.flush(a)}"
+}
+out
 }
 /// Writes what is waiting, and the end of the profile: the program's allocations (the profiler's own left out) and the time.
 pub fn stop()!env!fs!proc!unsafe!ffi{
@@ -253,10 +385,11 @@ while not prof.sys_lock(1)and spins<10000000{
 spins+=1
 }
 prof.sys_arm(1<<60)
-let allocs=prof.sys_allocs()-prof.get(a,prof.W_ALLOCS0)-prof.get(a,prof.W_OWN_ALLOCS)
-let bytes=prof.sys_alloc_bytes()-prof.get(a,prof.W_BYTES0)-prof.get(a,prof.W_OWN_BYTES)
+prof.quiet(a,true)
+let allocs=prof.sys_allocs()-prof.get(a,prof.W_ALLOCS0)
+let bytes=prof.sys_alloc_bytes()-prof.get(a,prof.W_BYTES0)
 let ns=prof.sys_clock()-prof.get(a,prof.W_START)
-prof.flush(a)
+prof.emit(a,prof.flush(a))
 prof.put(a,prof.W_ON,0)
 match env.get("SIQ_PROFILE_OUT"){
 some(path)=>{
@@ -265,6 +398,7 @@ let _r=fs.append_text(path,"M\t{counts}samples {prof.get(a,prof.W_TOTAL)} ns {ns
 }
 none=>{}
 }
+prof.quiet(a,false)
 prof.unlock()
 }
 fn text_at(tp:Ptr[U8],off:Int)->Str!unsafe{
@@ -321,28 +455,35 @@ inl=tw.offset(k+1).read().to[Int]()
 out.push("{name}@{where_file}:{line}")
 out
 }
-// Writes the waiting samples and frame times, symbolized, to the file.
-fn flush(a:Ptr[U64])!env!fs!unsafe{
+// Takes the waiting samples and frame times, symbolized, as the lines of the file: the buffers are empty after it.
+fn flush(a:Ptr[U64])->Str!unsafe{
 let used=prof.get(a,prof.W_USED)
 let frames=prof.get(a,prof.W_FRAMES)
 if used==0 and frames==0{
-return
+return""
 }
-let path=env.get("SIQ_PROFILE_OUT").unwrap_or("")
 let tp:Ptr[U8]=Ptr.from_addr(prof.sys_trace().to[U64]())
 let tw:Ptr[U32]=Ptr.from_addr(prof.sys_trace().to[U64]())
 var known:Map[Int,List[Str]]=Map.new()
 var counts:Map[Str,Int]=Map.new()
 var order:List[Str]=[]
+// The samples of allocations, by the same key: the allocations and the bytes they stand for.
+var alloc_counts:Map[Str,Int]=Map.new()
+var alloc_bytes:Map[Str,Int]=Map.new()
+var alloc_notes:Map[Str,Int]=Map.new()
+var alloc_order:List[Str]=[]
 var i=0
 while i<used{
-let n=prof.get(a,64+i)
+let head=prof.get(a,64+i)
+let is_alloc=head>=prof.ALLOC
+let n=if is_alloc{head-prof.ALLOC}else{head}
+let x=if is_alloc{3}else{0}
 let root=prof.get(a,64+i+1)
 // Root first: the outermost frame of each call comes first, and an inlined call comes after the function it is inlined into.
 var path_frames:List[Str]=[]
 var k=n-1
 while k>=0{
-let off=prof.get(a,64+i+2+k)
+let off=prof.get(a,64+i+2+x+k)
 var f=known.get(off)
 if f.is_none(){
 known[off]=prof.frames_of(tp,tw,off)
@@ -360,17 +501,31 @@ j-=1
 k-=1
 }
 let key="{root.radix(16)}\t{path_frames.join(";")}"
-if counts.contains(key){
+if is_alloc{
+if alloc_counts.contains(key){
+alloc_counts[key]+=prof.get(a,64+i+2)
+alloc_bytes[key]+=prof.get(a,64+i+3)
+alloc_notes[key]+=prof.get(a,64+i+4)
+}else{
+alloc_counts[key]=prof.get(a,64+i+2)
+alloc_bytes[key]=prof.get(a,64+i+3)
+alloc_notes[key]=prof.get(a,64+i+4)
+alloc_order.push(key)
+}
+}else if counts.contains(key){
 counts[key]+=1
 }else{
 counts[key]=1
 order.push(key)
 }
-i+=2+n
+i+=2+x+n
 }
 var text=""
 for key in order{
 text="{text}S\t{counts[key]}\t{key}\n"
+}
+for key in alloc_order{
+text="{text}A\t{alloc_counts[key]}\t{alloc_bytes[key]}\t{alloc_notes[key]}\t{key}\n"
 }
 // The time of the last frame before this write, plus one (0: none yet).
 let last=prof.get(a,prof.W_LAST_FRAME)
@@ -385,8 +540,19 @@ prev=t
 prof.put(a,prof.W_LAST_FRAME,prev+1)
 prof.put(a,prof.W_FRAMES,0)
 prof.put(a,prof.W_USED,0)
+prof.put(a,prof.W_LASTA,0)
 prof.put(a,prof.W_COUNT,0)
-if path!=""and text!=""{
+text
+}
+// Appends what `flush` made to the profile (the callers that can do it without the lock do it after letting it go: the write is the slow part, and the other threads' samples wait for the lock).
+fn emit(a:Ptr[U64],text:Str)!env!fs!unsafe{
+if text==""{
+return
+}
+prof.quiet(a,true)
+let path=env.get("SIQ_PROFILE_OUT").unwrap_or("")
+if path!=""{
 let _r=fs.append_text(path,text)
 }
+prof.quiet(a,false)
 }

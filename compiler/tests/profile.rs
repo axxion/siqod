@@ -324,3 +324,115 @@ fn the_report_has_the_counters_of_the_processor_or_says_it_has_none() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 9.80: `siq profile --allocs` charges the allocations to the functions: the report has them by function (own and with callees) next to
+/// the program's exact total, and `alloc_functions` is `null` without the flag. The numbers are estimates from samples of the allocator
+/// (about a 256th of the allocations are noted, each stands for its share), so the test asks for what the method guarantees: the total
+/// within a few percent of the exact count, the function that allocates ten times as much with about ten times the share.
+#[test]
+fn allocations_are_charged_to_the_functions_that_make_them() {
+    let src = r#"fn big() -> Int {
+    var s = 0
+    for i in 0..300000 {
+        let t = "value {i}"
+        s += bench.black_box(t).byte_len()
+    }
+    s
+}
+
+fn small() -> Int {
+    var s = 0
+    for i in 0..30000 {
+        let t = "item {i}"
+        s += bench.black_box(t).byte_len()
+    }
+    s
+}
+
+fn main() {
+    print("{big()} {small()}")
+}
+"#;
+    let (o, dir) = profile("alloc_by_function.sq", src, &["--json", "--allocs"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let doc = json_of(&o);
+    let exact = num(doc.get("allocations").unwrap(), "count");
+    let by = doc.get("alloc_functions").unwrap_or_else(|| panic!("no alloc_functions in {doc:?}"));
+    for key in ["samples", "count", "bytes", "functions"] {
+        assert!(by.get(key).is_some(), "{key} missing: {by:?}");
+    }
+    assert!(num(by, "samples") > 100.0, "{by:?}");
+    let est = num(by, "count");
+    assert!((est - exact).abs() < exact * 0.05, "estimated {est} of {exact}: {by:?}");
+    let fns = by.get("functions").and_then(|f| f.as_array()).unwrap();
+    let find = |name: &str| fns.iter().find(|f| f.get("name").and_then(|n| n.as_str()) == Some(name));
+    let big = find("big").unwrap_or_else(|| panic!("no big in {by:?}"));
+    let small = find("small").unwrap_or_else(|| panic!("no small in {by:?}"));
+    for key in ["name", "self_count", "self_bytes", "total_count", "total_bytes", "file", "line"] {
+        assert!(big.get(key).is_some(), "{key} missing: {big:?}");
+    }
+    assert_eq!(big.get("file").and_then(|f| f.as_str()), Some("alloc_by_function.sq"));
+    // The function that allocates ten times as much has about ten times the share; the first is the first of the list.
+    let ratio = num(big, "self_count") / num(small, "self_count");
+    assert!(ratio > 5.0 && ratio < 20.0, "ratio {ratio}: {by:?}");
+    assert!(num(big, "self_count") > est * 0.8 && num(big, "self_bytes") > 0.0, "{by:?}");
+    assert_eq!(fns[0].get("name").and_then(|n| n.as_str()), Some("big"), "{by:?}");
+    // `main` has what its callees make as the total and none of its own.
+    if let Some(main) = find("main") {
+        assert!(num(main, "total_count") > est * 0.9 && num(main, "self_count") < est * 0.1, "{main:?}");
+    }
+    // The text form has the table; without the flag there is neither the table nor the key.
+    let text = common::siq_in(&dir, &["profile", "--allocs", "alloc_by_function.sq"]);
+    assert!(text.stdout.contains("allocations by function") && text.stdout.contains("self  total allocs  total bytes  function"), "{}", text.stdout);
+    let o = common::siq_in(&dir, &["profile", "--json", "alloc_by_function.sq"]);
+    assert_eq!(json_of(&o).get("alloc_functions"), Some(&Value::Null), "{}", o.stdout);
+    assert!(!common::siq_in(&dir, &["profile", "alloc_by_function.sq"]).stdout.contains("allocations by function"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same with threads: each thread's notes are its own (the words of its stripe), so both workers are charged with their allocations.
+#[test]
+fn allocations_of_the_threads_are_charged_to_the_function_of_each() {
+    let src = r#"use std.task
+
+fn left(n: Int) -> Int {
+    var s = 0
+    for i in 0..n {
+        let t = "left {i}"
+        s += bench.black_box(t).byte_len()
+    }
+    s
+}
+
+fn right(n: Int) -> Int {
+    var s = 0
+    for i in 0..n {
+        let t = "right {i}"
+        s += bench.black_box(t).byte_len()
+    }
+    s
+}
+
+fn main() {
+    task.pool(2)
+    let total = task.scope(|s| {
+        let a = s.spawn(|| left(300000))
+        let b = s.spawn(|| right(300000))
+        a.join() + b.join()
+    })
+    print("total {total}")
+}
+"#;
+    let (o, dir) = profile("alloc_threads.sq", src, &["--json", "--allocs"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let doc = json_of(&o);
+    let exact = num(doc.get("allocations").unwrap(), "count");
+    let by = doc.get("alloc_functions").unwrap();
+    let fns = by.get("functions").and_then(|f| f.as_array()).unwrap();
+    let find = |name: &str| fns.iter().find(|f| f.get("name").and_then(|n| n.as_str()) == Some(name));
+    let left = find("left").unwrap_or_else(|| panic!("no left in {by:?}"));
+    let right = find("right").unwrap_or_else(|| panic!("no right in {by:?}"));
+    // Both made the same number of allocations; a thread can lose a note to the other's stripe, so only a generous bound.
+    assert!(num(left, "self_count") > exact * 0.25 && num(right, "self_count") > exact * 0.25 && num(by, "count") < exact * 1.5, "{by:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
