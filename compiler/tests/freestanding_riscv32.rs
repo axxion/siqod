@@ -1,7 +1,8 @@
 //! The `freestanding-riscv32` target, the chip toolchain (`docs/mcu-design.md`, 9.454): programs of integers (`Int` as two words, the narrow types as one), `Bool`
 //! and text constants with no heap become an ELF32 for the `virt` machine of QEMU (`qemu-system-riscv32 -machine virt -bios none -kernel`), end it with their
 //! status (the test finisher) and write what they print and the message of a trap to its UART. The programs of `freestanding32/` give the status and the text the
-//! interpreter gives. The image checks run everywhere; the runs are skipped where there is no `qemu-system-riscv32`.
+//! interpreter gives. `F32` is computed by soft-float routines of the image (no float instruction is ever written). The image checks run everywhere; the runs are
+//! skipped where there is no `qemu-system-riscv32`.
 
 mod common;
 
@@ -87,6 +88,10 @@ const NOALLOC: &str = include_str!("freestanding32/noalloc.sq");
 const TEXT: &str = include_str!("freestanding32/text.sq");
 const STACKARGS: &str = include_str!("freestanding32/stackargs.sq");
 const NARROW: &str = include_str!("freestanding32/narrow.sq");
+const F32: &str = include_str!("freestanding32/f32.sq");
+/// The digests of `f32.sq` for `F32_COUNT` pairs a group, from the exact reference of `freestanding32/tools` (`f32digest.py`), which shares no code with the compiler.
+const F32_DIGESTS: &str = include_str!("freestanding32/f32_digests.txt");
+const F32_COUNT: usize = 20000;
 
 /// The narrow integer types: name, width, signed.
 const NARROW_TYPES: [(&str, u32, bool); 6] = [("I8", 8, true), ("U8", 8, false), ("I16", 16, true), ("U16", 16, false), ("I32", 32, true), ("U32", 32, false)];
@@ -152,6 +157,10 @@ fn the_image_is_an_elf32_for_riscv() {
 fn the_code_is_rv32im_only() {
     let mut images = vec![build(EDGE.replace("BYTE", "0").as_str()), build(TEXT), build(STACKARGS)];
     images.extend(NARROW_TYPES.iter().map(|&(t, b, s)| build(&narrow_program(t, b, s))));
+    let f32_image = build(&F32.replace("COUNT", "3"));
+    // The optimizer folds a program whose loops are short into its result: this one must really carry the routines, or the scan below says nothing about them.
+    assert!(has_symbol(&f32_image, "__f32div") && has_symbol(&f32_image, "__f32sqrt"));
+    images.push(f32_image);
     for image in images {
         let p_off = word(&image, 52 + 4, 4) as usize;
         let filesz = word(&image, 52 + 16, 4) as usize;
@@ -303,6 +312,120 @@ fn deep_recursion_traps_instead_of_corrupting_the_image() {
     assert_eq!((status, uart.as_str()), (101, "error: stack overflow: recursion too deep for the stack of the image\n"));
 }
 
+/// The names of the symbols of an image (the string table of its symbol table).
+fn symbol_names(image: &[u8]) -> Vec<u8> {
+    let shoff = word(image, 32, 4) as usize;
+    let text = &image[shoff + 40 * 4 + 16..];
+    let (stroff, strsize) = (word(text, 0, 4) as usize, word(text, 4, 4) as usize);
+    image[stroff..stroff + strsize].to_vec()
+}
+
+fn has_symbol(image: &[u8], name: &str) -> bool {
+    let needle = format!("\0{name}\0");
+    symbol_names(image).windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+/// `F32` has no float unit: `+ - * /`, `sqrt`, the comparisons, `abs`, the negation and the conversions to and from the integer types are routines of the image (the
+/// compiler writes the same words the vectors of `freestanding32/tools` run on a small RV32IM interpreter), written only when a program uses them. The digests of
+/// `f32.sq` (every operation on `F32_COUNT` pairs of random operands and on the edge values, written as 16 hexadecimal digits a group) are the interpreter's and the
+/// exact reference's.
+#[test]
+fn soft_f32_equals_the_interpreter_and_the_exact_reference() {
+    let src = F32.replace("COUNT", &F32_COUNT.to_string());
+    let image = build(&src);
+    for name in ["__f32add", "__f32mul", "__f32div", "__f32sqrt", "__f32cmp", "__f32toi", "__f32fromi", "__f32pack"] {
+        assert!(has_symbol(&image, name), "no routine {name}");
+    }
+    if qemu().is_none() {
+        eprintln!("skipped: no qemu-system-riscv32");
+        return;
+    }
+    let (status, uart) = boot(&image);
+    let (out, trap, istatus) = interpreted_run(&src);
+    assert_eq!((trap, istatus), (None, 0));
+    assert_eq!(out.lines().count(), 8, "{out}");
+    assert_eq!((status, uart.as_str()), (0, out.as_str()), "the image against the interpreter");
+    assert_eq!(out, F32_DIGESTS.replace("\r\n", "\n"), "the interpreter against the exact reference");
+}
+
+/// A program that uses no `F32` has none of the routines (its image is the one it was before they existed); a program that uses one carries it and the rounding it
+/// shares, nothing else.
+#[test]
+fn soft_f32_routines_are_written_only_when_used() {
+    let plain = build(CALLS);
+    for name in ["__f32add", "__f32mul", "__f32div", "__f32sqrt", "__f32cmp", "__f32toi", "__f32fromi", "__f32pack"] {
+        assert!(!has_symbol(&plain, name), "{name} in a program without F32");
+    }
+    let src = "fn zero(n:Int)->Int{\nvar i=0\nwhile i<n{\ni+=1\n}\ni-n\n}\nfn main()->Int{\nlet z=zero(3000000)\nlet a=(7+z).to[F32]()\nlet b=(3+z).to[F32]()\n(a*b).to[Int]()\n}\n";
+    let image = build(src);
+    for (name, wanted) in [("__f32mul", true), ("__f32pack", true), ("__f32fromi", true), ("__f32toi", true), ("__f32add", false), ("__f32div", false), ("__f32sqrt", false), ("__f32cmp", false)] {
+        assert_eq!(has_symbol(&image, name), wanted, "{name}");
+    }
+    same_as_interpreter("multiply", src);
+}
+
+/// `F32` as a value: constants, parameters and results (more than eight words go on the stack), loops, block parameters, negation, `abs`, `sqrt`, the comparisons
+/// in branches, and the conversions with their traps (a NaN, an infinity or a value out of range does not fit: `a float does not fit in T`).
+#[test]
+fn soft_f32_programs_and_traps_equal_the_interpreter() {
+    if qemu().is_none() {
+        eprintln!("skipped: no qemu-system-riscv32");
+        return;
+    }
+    let prelude = "fn zero(n:Int)->Int{\nvar i=0\nwhile i<n{\ni+=1\n}\ni-n\n}\nfn f(x:Int)->F32{\n(x).to[F32]()\n}\n";
+    let mut cases: Vec<(String, String)> = Vec::new();
+    // Programs: the status is a number computed from `F32` values.
+    cases.push((
+        "newton".into(),
+        format!("{prelude}fn root(x:F32)->F32{{\nvar g=x\nvar i=0\nwhile i<12{{\ng=(g+x/g)*0.5\ni+=1\n}}\ng\n}}\nfn main()->Int{{\nlet z=zero(3000000)\nlet r=root(f(2+z))\nlet s=r.sqrt()\n(r*1000.0).to[Int]()+(s*1000.0).to[Int]()\n}}\n"),
+    ));
+    cases.push((
+        "harmonic".into(),
+        format!("{prelude}fn main()->Int{{\nlet z=zero(3000000)\nvar s:F32=0.0\nvar k=1+z\nwhile k<=100{{\ns=s+1.0/f(k)\nk+=1\n}}\n(s*10000.0).to[Int]()&255\n}}\n"),
+    ));
+    cases.push((
+        "stack arguments".into(),
+        format!("{prelude}fn many(a:F32,b:F32,c:F32,d:F32,e:F32,g:F32,h:F32,i:F32,j:F32,k:F32,l:F32)->F32{{\n((a-b)*c+(d-e)*g)/(h+i)-(j*k)+l\n}}\nfn main()->Int{{\nlet z=zero(3000000)\nlet x=f(1+z)\nlet r=many(x,f(2),f(3),f(4),f(5),f(6),f(7),f(8),f(9),f(10),f(11))\n(r*256.0).to[Int]()&255\n}}\n"),
+    ));
+    cases.push((
+        "negation, abs, compare".into(),
+        format!("{prelude}fn main()->Int{{\nlet z=zero(3000000)\nlet a=f(5+z)\nlet b=-a\nvar n=0\nif b<a{{\nn+=1\n}}\nif b.abs()==a{{\nn+=2\n}}\nif a!=b{{\nn+=4\n}}\nlet nan=f(z)/f(z)\nif nan==nan{{\nn+=8\n}}\nif nan!=nan{{\nn+=16\n}}\nif nan<a or nan>=a{{\nn+=64\n}}\nif -f(z)==f(z){{\nn+=32\n}}\nn\n}}\n"),
+    ));
+    cases.push((
+        "narrow conversions".into(),
+        format!("{prelude}fn main()->Int{{\nlet z=zero(3000000)\nlet a:U8=(200+z).to[U8]()\nlet b:I8=(-100+z).to[I8]()\nlet c:U32=(4000000000+z).to[U32]()\nlet d:I32=(-2000000000+z).to[I32]()\nlet s=a.to[F32]()+b.to[F32]()+c.to[F32]()+d.to[F32]()\nlet t=(-0.75+f(z)).to[I32]()\nlet u=(-0.75+f(z)).to[U8]()\n(s/f(1000000)).to[Int]()+t.to[Int]()+u.to[Int]()\n}}\n"),
+    ));
+    cases.push((
+        "literals".into(),
+        format!("{prelude}fn main()->Int{{\nlet z=zero(3000000)\nlet c:F32=0.1+f(z)\nlet d:F32=3.14159274+f(z)\nlet e:F32=0.000000000000000000000000000000000000000000001+f(z)\nlet h:F32=340282346638528859811704183484516925440.0+f(z)\nlet s=c*10000000.0+d*1000.0+(e+e)*f(7)*1000000000.0+(h/h)\n(s/1000.0).to[Int]()&255\n}}\n"),
+    ));
+    // Traps: the interpreter's message.
+    for (name, body) in [
+        ("1e24 to Int", "let m=f(1000000+z)\n(m*m*m*m).to[Int]()"),
+        ("2^63 to Int", "let m=f(4611686018427387904+z)\n(m+m).to[Int]()"),
+        ("nan to Int", "(f(z)/f(z)).to[Int]()"),
+        ("infinity to I32", "(f(1+z)/f(z)).to[I32]().to[Int]()"),
+        ("negative infinity to U32", "(f(-1+z)/f(z)).to[U32]().to[Int]()"),
+        ("2^31 to I32", "f(2147483648+z).to[I32]().to[Int]()"),
+        ("-2^31-256 to I32", "(f(-2147483648+z)-f(256)).to[I32]().to[Int]()"),
+        ("-1.5 to U8", "(f(z)-1.5).to[U8]().to[Int]()"),
+        ("256 to U8", "f(256+z).to[U8]().to[Int]()"),
+        ("128 to I8", "f(128+z).to[I8]().to[Int]()"),
+        ("65536 to U16", "f(65536+z).to[U16]().to[Int]()"),
+        ("4294967296 to U32", "f(4294967296+z).to[U32]().to[Int]()"),
+    ] {
+        cases.push((name.into(), format!("{prelude}fn main()->Int{{\nlet z=zero(3000000)\n{body}\n}}\n")));
+    }
+    for (name, src) in cases {
+        // The optimizer evaluates a short loop at build time (and with it the whole program): the count of `zero` is large enough that it does not.
+        assert!(symbol_names(&build(&src)).windows(5).any(|w| w == b"\0__f3"), "{name}: the program was folded, no routine");
+        same_as_interpreter(&name, &src);
+    }
+    // The traps are traps in the interpreter too.
+    let (_, trap, status) = interpreted_run(&format!("{prelude}fn main()->Int{{\nlet z=zero(3000000)\n(f(z)/f(z)).to[Int]()\n}}\n"));
+    assert_eq!((status, trap.as_deref()), (101, Some("a float does not fit in Int")));
+}
+
 /// What the target has not is refused with a line that names it, at build time, never miscompiled.
 #[test]
 fn what_the_target_lacks_is_refused() {
@@ -319,4 +442,11 @@ fn what_the_target_lacks_is_refused() {
     assert!(e.contains("E0218") && e.contains("U64"), "{e}");
     let e = refused_unoptimized("fn main()->Int{\nlet f=1.5\n(f+f).to[Int]()\n}\n");
     assert!(e.contains("E0218") && e.contains("Float"), "{e}");
+    // `F32` is soft, `Float` (F64) is refused by name, and so is everything of `F32` that goes through it: `%` (`fmod`), `floor`, `fma`.
+    for body in ["let b:F32=2.5\n(a%b).to[Int]()", "a.to[Float]().to[Int]()", "a.floor().to[Int]()", "F32.fma(a,a,a).to[Int]()"] {
+        let e = refused_unoptimized(&format!("fn main()->Int{{\nlet a:F32=1.5\n{body}\n}}\n"));
+        assert!(e.contains("E0218") && e.contains("`Float`"), "{body}: {e}");
+    }
+    let e = refused("fn main()->Int{\nlet a:F32=1.5\nprint(\"a is {a}\")\n0\n}\n");
+    assert!(e.contains("E0218") && e.contains("`concat`"), "{e}");
 }

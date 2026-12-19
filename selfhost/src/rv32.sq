@@ -6,7 +6,8 @@
 // 63, a division by zero). The narrow integer types (`I8 I16 I32 U8 U16 U32`) are one word each, always in canonical form (sign-extended for the signed
 // types, zero-extended for the unsigned ones), with the range check and the messages of the interpreter. A text is a pair too (address, length): a text
 // constant lives in the read-only part of the image, and nothing can build another, so there is nothing to free. What is supported: integers, `Bool`,
-// text constants (`print`, `io.write`, `Str.byte_len`, `Str.byte_at`), conversions with `to`, comparisons, calls, branches, loops, `proc.exit`.
+// text constants (`print`, `io.write`, `Str.byte_len`, `Str.byte_at`), conversions with `to`, comparisons, calls, branches, loops, `proc.exit`, and `F32`: one word, the bit pattern, computed by soft routines of the
+// image (`+ - * /`, `sqrt`, comparisons, conversions to and from the integers, rounded to nearest even as the interpreter does; a NaN is the canonical `0x7fc00000`), with no float instruction.
 // Everything else is refused with a line that names it.
 //
 // Calling convention: the ilp32 convention of the RISC-V psABI. A value of two words (an `Int`, a text) travels in an aligned pair of argument registers
@@ -63,6 +64,7 @@ TInt(I64)=>K_PAIR
 TInt(U64)=>K_BAD
 TInt(_)=>K_WORD
 TBool=>K_WORD
+TFloat(F32)=>K_WORD
 TStr=>K_STR
 TUnit=>K_NONE
 TNever=>K_NONE
@@ -102,6 +104,13 @@ TInt(it)=>types.int_name(it)
 _=>"?"
 }
 }
+// An `F32`: one word, the bit pattern of the binary32 number (a NaN may have any pattern: only an operation or `F32.bits` makes it the canonical one).
+fn isf32(t:types.Ty)->Bool{
+match t{
+TFloat(F32)=>true
+_=>false
+}
+}
 struct Gen{
 cx:tyctx.Cx
 funcs:List[sir.Func]
@@ -126,8 +135,10 @@ l_mul:Int
 l_div:Int
 l_shl:Int
 l_sar:Int
+// The labels of the soft `F32` helpers: add, subtract, multiply, divide, square root, compare, to an integer, from an integer, and the rounding they share (see `helper_f32add`).
+fl:List[Int]
 errs:List[Str]
-// Which of the helpers (multiply, divide, shift left, shift right, text out, number out) a call asked for: only those are written.
+// Which of the helpers (multiply, divide, shift left, shift right, text out, number out, then add and subtract, multiply, divide, square root, compare, to an integer, from an integer of `F32`) a call asked for: only those are written.
 used:List[Bool]
 // The function being written.
 cur:Int
@@ -357,7 +368,7 @@ self.p(rv64.addi(A1,hi,0))
 self.jmp(stub)
 }
 fn refuse(mut self,what:Str){
-self.errs.push("error[E0218]: `{self.funcs[self.cur].name}` {what}: `--target freestanding-riscv32` (integers, `Bool` and text constants, no heap, no runtime; docs/mcu-design.md) has not this yet")
+self.errs.push("error[E0218]: `{self.funcs[self.cur].name}` {what}: `--target freestanding-riscv32` (integers, `F32`, `Bool` and text constants, no heap, no runtime; docs/mcu-design.md) has not this yet")
 }
 // ----------------------------------------------------------------- the helpers (leaf routines; arguments a0..a4, results a0:a1 and for division a0:a1)
 fn helper_exit(mut self){
@@ -741,6 +752,635 @@ self.bind(lsign)
 self.br(rv64.BEQ,T3,X0,lend)
 self.neg_pair(A0,A1)
 self.bind(lend)
+self.p(rv64.ret())
+}
+// ----------------------------------------------------------------- the soft `F32` helpers (leaf routines: the operands in a0 and a1, the result in a0; the bit patterns of the binary32 numbers; `docs/mcu-design.md` section 2)
+// The shared end of the soft F32 operations (not called: jumped to): rounds and packs, then returns to the caller of the operation. a2 = the sign (bit 31 only), a3 = the exponent field minus one (it may be below 0, a denormal result, or above 253, an overflow), a4 = a 31-bit significand with the hidden bit at bit 30 and the sticky bit at bit 0; the rounding is to nearest, ties to even; the result is in a0.
+fn helper_f32pack(mut self){
+let f8=self.fl[8]
+let l_p_tiny=self.label()
+let l_p_tbig=self.label()
+let l_p_tdone=self.label()
+let l_p_round=self.label()
+let l_p_put=self.label()
+let l_p_ovf=self.label()
+self.bind(f8)
+self.p(rv64.sltiu(T0,A3,253))
+self.br(rv64.BNE,T0,X0,l_p_round)
+self.br(rv64.BLT,A3,X0,l_p_tiny)
+self.p(rv64.addi(T0,A3,-253))
+self.br(rv64.BNE,T0,X0,l_p_ovf)
+self.p(rv64.addi(T0,A4,64))
+self.br(rv64.BLT,T0,X0,l_p_ovf)
+self.jmp(l_p_round)
+self.bind(l_p_tiny)
+self.p(rv64.sub(T0,X0,A3))
+self.p(rv64.addi(T1,X0,32))
+self.br(rv64.BGEU,T0,T1,l_p_tbig)
+self.p(rv64.sub(T1,T1,T0))
+self.p(rv64.rop(0,1,T1,A4,T1))
+self.p(rv64.sltu(T1,X0,T1))
+self.p(rv64.rop(0,5,A4,A4,T0))
+self.p(rv64.or_(A4,A4,T1))
+self.jmp(l_p_tdone)
+self.bind(l_p_tbig)
+self.p(rv64.sltu(A4,X0,A4))
+self.bind(l_p_tdone)
+self.p(rv64.addi(A3,X0,0))
+self.bind(l_p_round)
+self.p(rv64.andi(T0,A4,127))
+self.p(rv64.addi(A4,A4,64))
+self.p(rv64.srli(A4,A4,7))
+self.p(rv64.xori(T0,T0,64))
+self.p(rv64.sltiu(T0,T0,1))
+self.p(rv64.xori(T0,T0,-1))
+self.p(rv64.and_(A4,A4,T0))
+self.br(rv64.BNE,A4,X0,l_p_put)
+self.p(rv64.addi(A3,X0,0))
+self.bind(l_p_put)
+self.p(rv64.slli(A3,A3,23))
+self.p(rv64.add(A0,A3,A4))
+self.p(rv64.or_(A0,A0,A2))
+self.p(rv64.ret())
+self.bind(l_p_ovf)
+self.p(rv64.lui(A0,522240))
+self.p(rv64.or_(A0,A0,A2))
+self.p(rv64.ret())
+}
+// a0 + a1 and, from `__f32sub`, a0 - a1 (binary32 patterns); a0 = the result, a NaN is the canonical 0x7fc00000, an exact zero sum of two numbers of opposite signs is +0.
+fn helper_f32add(mut self){
+let f0=self.fl[0]
+let f1=self.fl[1]
+let f8=self.fl[8]
+let l_a_noswap=self.label()
+let l_a_big=self.label()
+let l_a_aligned=self.label()
+let l_a_nocarry=self.label()
+let l_a_sub=self.label()
+let l_a_norm=self.label()
+let l_a_normed=self.label()
+let l_a_zero=self.label()
+let l_a_spec=self.label()
+let l_a_reta=self.label()
+let l_a_retb=self.label()
+let l_a_nan=self.label()
+self.bind(f1)
+self.p(rv64.lui(T0,524288))
+self.p(rv64.xor(A1,A1,T0))
+self.bind(f0)
+self.p(rv64.slli(T1,A0,1))
+self.p(rv64.slli(T2,A1,1))
+self.p(rv64.lui(T3,1044480))
+self.br(rv64.BGEU,T1,T3,l_a_spec)
+self.br(rv64.BGEU,T2,T3,l_a_spec)
+self.br(rv64.BGEU,T1,T2,l_a_noswap)
+self.p(rv64.addi(T4,A0,0))
+self.p(rv64.addi(A0,A1,0))
+self.p(rv64.addi(A1,T4,0))
+self.p(rv64.addi(T4,T1,0))
+self.p(rv64.addi(T1,T2,0))
+self.p(rv64.addi(T2,T4,0))
+self.bind(l_a_noswap)
+self.p(rv64.lui(T0,524288))
+self.p(rv64.and_(A2,A0,T0))
+self.p(rv64.xor(A3,A0,A1))
+self.p(rv64.srli(T3,T1,24))
+self.p(rv64.srli(T4,T2,24))
+self.p(rv64.slli(A4,A0,9))
+self.p(rv64.srli(A4,A4,9))
+self.p(rv64.slli(A5,A1,9))
+self.p(rv64.srli(A5,A5,9))
+self.p(rv64.sltu(T5,X0,T3))
+self.p(rv64.slli(T5,T5,23))
+self.p(rv64.or_(A4,A4,T5))
+self.p(rv64.sltiu(T5,T3,1))
+self.p(rv64.or_(T3,T3,T5))
+self.p(rv64.sltu(T5,X0,T4))
+self.p(rv64.slli(T5,T5,23))
+self.p(rv64.or_(A5,A5,T5))
+self.p(rv64.sltiu(T5,T4,1))
+self.p(rv64.or_(T4,T4,T5))
+self.p(rv64.slli(A4,A4,7))
+self.p(rv64.slli(A5,A5,7))
+self.p(rv64.sub(T5,T3,T4))
+self.br(rv64.BEQ,T5,X0,l_a_aligned)
+self.p(rv64.addi(T6,X0,32))
+self.br(rv64.BGEU,T5,T6,l_a_big)
+self.p(rv64.sub(T6,T6,T5))
+self.p(rv64.rop(0,1,T6,A5,T6))
+self.p(rv64.sltu(T6,X0,T6))
+self.p(rv64.rop(0,5,A5,A5,T5))
+self.p(rv64.or_(A5,A5,T6))
+self.jmp(l_a_aligned)
+self.bind(l_a_big)
+self.p(rv64.sltu(A5,X0,A5))
+self.bind(l_a_aligned)
+self.br(rv64.BLT,A3,X0,l_a_sub)
+self.p(rv64.add(A4,A4,A5))
+self.br(rv64.BGE,A4,X0,l_a_nocarry)
+self.p(rv64.andi(T5,A4,1))
+self.p(rv64.srli(A4,A4,1))
+self.p(rv64.or_(A4,A4,T5))
+self.p(rv64.addi(T3,T3,1))
+self.bind(l_a_nocarry)
+self.p(rv64.addi(A3,T3,-1))
+self.jmp(f8)
+self.bind(l_a_sub)
+self.p(rv64.sub(A4,A4,A5))
+self.br(rv64.BEQ,A4,X0,l_a_zero)
+self.p(rv64.slli(T5,A4,1))
+self.br(rv64.BLT,T5,X0,l_a_normed)
+self.bind(l_a_norm)
+self.p(rv64.slli(A4,A4,1))
+self.p(rv64.addi(T3,T3,-1))
+self.p(rv64.slli(T5,A4,1))
+self.br(rv64.BGE,T5,X0,l_a_norm)
+self.bind(l_a_normed)
+self.p(rv64.addi(A3,T3,-1))
+self.jmp(f8)
+self.bind(l_a_zero)
+self.p(rv64.addi(A0,X0,0))
+self.p(rv64.ret())
+self.bind(l_a_spec)
+self.br(rv64.BLTU,T3,T1,l_a_nan)
+self.br(rv64.BLTU,T3,T2,l_a_nan)
+self.br(rv64.BNE,T1,T3,l_a_retb)
+self.br(rv64.BNE,T2,T3,l_a_reta)
+self.br(rv64.BNE,A0,A1,l_a_nan)
+self.bind(l_a_reta)
+self.p(rv64.ret())
+self.bind(l_a_retb)
+self.p(rv64.addi(A0,A1,0))
+self.p(rv64.ret())
+self.bind(l_a_nan)
+self.p(rv64.lui(A0,523264))
+self.p(rv64.ret())
+}
+// a0 * a1.
+fn helper_f32mul(mut self){
+let f2=self.fl[2]
+let f8=self.fl[8]
+let l_m_al=self.label()
+let l_m_ah=self.label()
+let l_m_ad=self.label()
+let l_m_bl=self.label()
+let l_m_bh=self.label()
+let l_m_bd=self.label()
+let l_m_norm=self.label()
+let l_m_spec=self.label()
+let l_m_zero=self.label()
+let l_m_nan=self.label()
+self.bind(f2)
+self.p(rv64.xor(A2,A0,A1))
+self.p(rv64.lui(T0,524288))
+self.p(rv64.and_(A2,A2,T0))
+self.p(rv64.slli(T1,A0,1))
+self.p(rv64.slli(T2,A1,1))
+self.p(rv64.lui(T3,1044480))
+self.br(rv64.BGEU,T1,T3,l_m_spec)
+self.br(rv64.BGEU,T2,T3,l_m_spec)
+self.br(rv64.BEQ,T1,X0,l_m_zero)
+self.br(rv64.BEQ,T2,X0,l_m_zero)
+self.p(rv64.srli(T4,T1,24))
+self.p(rv64.slli(A4,A0,9))
+self.p(rv64.srli(A4,A4,9))
+self.p(rv64.lui(T6,2048))
+self.br(rv64.BNE,T4,X0,l_m_ah)
+self.p(rv64.addi(T4,X0,1))
+self.bind(l_m_al)
+self.p(rv64.slli(A4,A4,1))
+self.p(rv64.addi(T4,T4,-1))
+self.p(rv64.and_(T0,A4,T6))
+self.br(rv64.BEQ,T0,X0,l_m_al)
+self.jmp(l_m_ad)
+self.bind(l_m_ah)
+self.p(rv64.or_(A4,A4,T6))
+self.bind(l_m_ad)
+self.p(rv64.srli(T5,T2,24))
+self.p(rv64.slli(A5,A1,9))
+self.p(rv64.srli(A5,A5,9))
+self.br(rv64.BNE,T5,X0,l_m_bh)
+self.p(rv64.addi(T5,X0,1))
+self.bind(l_m_bl)
+self.p(rv64.slli(A5,A5,1))
+self.p(rv64.addi(T5,T5,-1))
+self.p(rv64.and_(T0,A5,T6))
+self.br(rv64.BEQ,T0,X0,l_m_bl)
+self.jmp(l_m_bd)
+self.bind(l_m_bh)
+self.p(rv64.or_(A5,A5,T6))
+self.bind(l_m_bd)
+self.p(rv64.slli(A4,A4,8))
+self.p(rv64.slli(A5,A5,8))
+self.p(rv64.mulhu(T0,A4,A5))
+self.p(rv64.mul(T1,A4,A5))
+self.p(rv64.sltu(T1,X0,T1))
+self.p(rv64.or_(T0,T0,T1))
+self.p(rv64.add(A3,T4,T5))
+self.p(rv64.addi(A3,A3,-128))
+self.br(rv64.BGE,T0,X0,l_m_norm)
+self.p(rv64.andi(T1,T0,1))
+self.p(rv64.srli(T0,T0,1))
+self.p(rv64.or_(T0,T0,T1))
+self.p(rv64.addi(A3,A3,1))
+self.bind(l_m_norm)
+self.p(rv64.addi(A4,T0,0))
+self.jmp(f8)
+self.bind(l_m_spec)
+self.br(rv64.BLTU,T3,T1,l_m_nan)
+self.br(rv64.BLTU,T3,T2,l_m_nan)
+self.br(rv64.BEQ,T1,X0,l_m_nan)
+self.br(rv64.BEQ,T2,X0,l_m_nan)
+self.p(rv64.lui(A0,522240))
+self.p(rv64.or_(A0,A0,A2))
+self.p(rv64.ret())
+self.bind(l_m_zero)
+self.p(rv64.addi(A0,A2,0))
+self.p(rv64.ret())
+self.bind(l_m_nan)
+self.p(rv64.lui(A0,523264))
+self.p(rv64.ret())
+}
+// a0 / a1: the 24 by 24 bit division by the hardware divide in chunks of 8 bits, the remainder is the sticky bit.
+fn helper_f32div(mut self){
+let f3=self.fl[3]
+let f8=self.fl[8]
+let l_d_al=self.label()
+let l_d_ah=self.label()
+let l_d_ad=self.label()
+let l_d_bl=self.label()
+let l_d_bh=self.label()
+let l_d_bd=self.label()
+let l_d_ok=self.label()
+let l_d_spa=self.label()
+let l_d_spb=self.label()
+let l_d_bz=self.label()
+let l_d_zero=self.label()
+let l_d_nan=self.label()
+self.bind(f3)
+self.p(rv64.xor(A2,A0,A1))
+self.p(rv64.lui(T0,524288))
+self.p(rv64.and_(A2,A2,T0))
+self.p(rv64.slli(T1,A0,1))
+self.p(rv64.slli(T2,A1,1))
+self.p(rv64.lui(T3,1044480))
+self.br(rv64.BGEU,T1,T3,l_d_spa)
+self.br(rv64.BGEU,T2,T3,l_d_spb)
+self.br(rv64.BEQ,T2,X0,l_d_bz)
+self.br(rv64.BEQ,T1,X0,l_d_zero)
+self.p(rv64.srli(T4,T1,24))
+self.p(rv64.slli(A4,A0,9))
+self.p(rv64.srli(A4,A4,9))
+self.p(rv64.lui(T6,2048))
+self.br(rv64.BNE,T4,X0,l_d_ah)
+self.p(rv64.addi(T4,X0,1))
+self.bind(l_d_al)
+self.p(rv64.slli(A4,A4,1))
+self.p(rv64.addi(T4,T4,-1))
+self.p(rv64.and_(T0,A4,T6))
+self.br(rv64.BEQ,T0,X0,l_d_al)
+self.jmp(l_d_ad)
+self.bind(l_d_ah)
+self.p(rv64.or_(A4,A4,T6))
+self.bind(l_d_ad)
+self.p(rv64.srli(T5,T2,24))
+self.p(rv64.slli(A5,A1,9))
+self.p(rv64.srli(A5,A5,9))
+self.br(rv64.BNE,T5,X0,l_d_bh)
+self.p(rv64.addi(T5,X0,1))
+self.bind(l_d_bl)
+self.p(rv64.slli(A5,A5,1))
+self.p(rv64.addi(T5,T5,-1))
+self.p(rv64.and_(T0,A5,T6))
+self.br(rv64.BEQ,T0,X0,l_d_bl)
+self.jmp(l_d_bd)
+self.bind(l_d_bh)
+self.p(rv64.or_(A5,A5,T6))
+self.bind(l_d_bd)
+self.br(rv64.BGEU,A4,A5,l_d_ok)
+self.p(rv64.slli(A4,A4,1))
+self.p(rv64.addi(T4,T4,-1))
+self.bind(l_d_ok)
+self.p(rv64.sub(A3,T4,T5))
+self.p(rv64.addi(A3,A3,126))
+self.p(rv64.sub(A4,A4,A5))
+self.p(rv64.addi(T0,X0,1))
+self.p(rv64.slli(A4,A4,8))
+self.p(rv64.divu(T1,A4,A5))
+self.p(rv64.remu(A4,A4,A5))
+self.p(rv64.slli(T0,T0,8))
+self.p(rv64.or_(T0,T0,T1))
+self.p(rv64.slli(A4,A4,8))
+self.p(rv64.divu(T1,A4,A5))
+self.p(rv64.remu(A4,A4,A5))
+self.p(rv64.slli(T0,T0,8))
+self.p(rv64.or_(T0,T0,T1))
+self.p(rv64.slli(A4,A4,8))
+self.p(rv64.divu(T1,A4,A5))
+self.p(rv64.remu(A4,A4,A5))
+self.p(rv64.slli(T0,T0,8))
+self.p(rv64.or_(T0,T0,T1))
+self.p(rv64.slli(A4,A4,6))
+self.p(rv64.divu(T1,A4,A5))
+self.p(rv64.remu(A4,A4,A5))
+self.p(rv64.slli(T0,T0,6))
+self.p(rv64.or_(T0,T0,T1))
+self.p(rv64.sltu(T1,X0,A4))
+self.p(rv64.or_(T0,T0,T1))
+self.p(rv64.addi(A4,T0,0))
+self.jmp(f8)
+self.bind(l_d_spa)
+self.br(rv64.BLTU,T3,T1,l_d_nan)
+self.br(rv64.BGEU,T2,T3,l_d_nan)
+self.p(rv64.lui(A0,522240))
+self.p(rv64.or_(A0,A0,A2))
+self.p(rv64.ret())
+self.bind(l_d_spb)
+self.br(rv64.BLTU,T3,T2,l_d_nan)
+self.p(rv64.addi(A0,A2,0))
+self.p(rv64.ret())
+self.bind(l_d_bz)
+self.br(rv64.BEQ,T1,X0,l_d_nan)
+self.p(rv64.lui(A0,522240))
+self.p(rv64.or_(A0,A0,A2))
+self.p(rv64.ret())
+self.bind(l_d_zero)
+self.p(rv64.addi(A0,A2,0))
+self.p(rv64.ret())
+self.bind(l_d_nan)
+self.p(rv64.lui(A0,523264))
+self.p(rv64.ret())
+}
+// The square root of a0, rounded once: the root of the significand by the shift-and-subtract method (28 bits and the remainder as the sticky bit); the root of -0 is -0, of any other negative number a NaN.
+fn helper_f32sqrt(mut self){
+let f4=self.fl[4]
+let f8=self.fl[8]
+let l_s_l=self.label()
+let l_s_h=self.label()
+let l_s_d=self.label()
+let l_s_odd=self.label()
+let l_s_k=self.label()
+let l_s_loop=self.label()
+let l_s_skip=self.label()
+let l_s_ret=self.label()
+let l_s_nan=self.label()
+self.bind(f4)
+self.p(rv64.slli(T1,A0,1))
+self.p(rv64.lui(T3,1044480))
+self.br(rv64.BLTU,T3,T1,l_s_nan)
+self.br(rv64.BEQ,T1,X0,l_s_ret)
+self.br(rv64.BLT,A0,X0,l_s_nan)
+self.br(rv64.BEQ,T1,T3,l_s_ret)
+self.p(rv64.srli(T4,T1,24))
+self.p(rv64.slli(A4,A0,9))
+self.p(rv64.srli(A4,A4,9))
+self.p(rv64.lui(T6,2048))
+self.br(rv64.BNE,T4,X0,l_s_h)
+self.p(rv64.addi(T4,X0,1))
+self.bind(l_s_l)
+self.p(rv64.slli(A4,A4,1))
+self.p(rv64.addi(T4,T4,-1))
+self.p(rv64.and_(T0,A4,T6))
+self.br(rv64.BEQ,T0,X0,l_s_l)
+self.jmp(l_s_d)
+self.bind(l_s_h)
+self.p(rv64.or_(A4,A4,T6))
+self.bind(l_s_d)
+self.p(rv64.addi(A3,T4,-127))
+self.p(rv64.andi(T0,A3,1))
+self.br(rv64.BNE,T0,X0,l_s_odd)
+self.p(rv64.slli(A4,A4,1))
+self.p(rv64.addi(T1,A3,-24))
+self.jmp(l_s_k)
+self.bind(l_s_odd)
+self.p(rv64.slli(A4,A4,2))
+self.p(rv64.addi(T1,A3,-25))
+self.bind(l_s_k)
+self.p(rv64.srai(T1,T1,1))
+self.p(rv64.addi(A3,T1,138))
+self.p(rv64.slli(T0,A4,6))
+self.p(rv64.addi(T2,X0,0))
+self.p(rv64.addi(T5,X0,0))
+self.p(rv64.addi(T6,X0,28))
+self.bind(l_s_loop)
+self.p(rv64.srli(T1,T0,30))
+self.p(rv64.slli(T2,T2,2))
+self.p(rv64.or_(T2,T2,T1))
+self.p(rv64.slli(T0,T0,2))
+self.p(rv64.slli(T5,T5,1))
+self.p(rv64.slli(T1,T5,1))
+self.p(rv64.ori(T1,T1,1))
+self.br(rv64.BLTU,T2,T1,l_s_skip)
+self.p(rv64.sub(T2,T2,T1))
+self.p(rv64.ori(T5,T5,1))
+self.bind(l_s_skip)
+self.p(rv64.addi(T6,T6,-1))
+self.br(rv64.BNE,T6,X0,l_s_loop)
+self.p(rv64.slli(A4,T5,3))
+self.p(rv64.sltu(T1,X0,T2))
+self.p(rv64.or_(A4,A4,T1))
+self.p(rv64.addi(A2,X0,0))
+self.jmp(f8)
+self.bind(l_s_ret)
+self.p(rv64.ret())
+self.bind(l_s_nan)
+self.p(rv64.lui(A0,523264))
+self.p(rv64.ret())
+}
+// a2 = 0: a0 == a1, 1: a0 < a1, 2: a0 <= a1 (a0 = 0 or 1): false when either is a NaN, -0 == +0.
+fn helper_f32cmp(mut self){
+let f5=self.fl[5]
+let l_c_pos=self.label()
+let l_c_le=self.label()
+let l_c_sign=self.label()
+let l_c_zero=self.label()
+let l_c_eq=self.label()
+let l_c_false=self.label()
+self.bind(f5)
+self.p(rv64.lui(T3,1044480))
+self.p(rv64.slli(T1,A0,1))
+self.p(rv64.slli(T2,A1,1))
+self.br(rv64.BLTU,T3,T1,l_c_false)
+self.br(rv64.BLTU,T3,T2,l_c_false)
+self.p(rv64.or_(T4,T1,T2))
+self.br(rv64.BEQ,T4,X0,l_c_zero)
+self.p(rv64.xor(T4,A0,A1))
+self.br(rv64.BLT,T4,X0,l_c_sign)
+self.br(rv64.BEQ,A2,X0,l_c_eq)
+self.br(rv64.BGE,A0,X0,l_c_pos)
+self.p(rv64.addi(T4,A0,0))
+self.p(rv64.addi(A0,A1,0))
+self.p(rv64.addi(A1,T4,0))
+self.bind(l_c_pos)
+self.p(rv64.addi(T4,A2,-1))
+self.br(rv64.BNE,T4,X0,l_c_le)
+self.p(rv64.sltu(A0,A0,A1))
+self.p(rv64.ret())
+self.bind(l_c_le)
+self.p(rv64.sltu(A0,A1,A0))
+self.p(rv64.xori(A0,A0,1))
+self.p(rv64.ret())
+self.bind(l_c_sign)
+self.br(rv64.BEQ,A2,X0,l_c_false)
+self.p(rv64.srli(A0,A0,31))
+self.p(rv64.ret())
+self.bind(l_c_zero)
+self.p(rv64.addi(A0,A2,-1))
+self.p(rv64.sltu(A0,X0,A0))
+self.p(rv64.ret())
+self.bind(l_c_eq)
+self.p(rv64.xor(T4,A0,A1))
+self.p(rv64.sltiu(A0,T4,1))
+self.p(rv64.ret())
+self.bind(l_c_false)
+self.p(rv64.addi(A0,X0,0))
+self.p(rv64.ret())
+}
+// The truncation toward zero of a0 as a 64-bit signed integer in a0:a1; a2 = 1 when it has none (a NaN, an infinity, or a magnitude of 2^63 or more; -2^63 itself is a value).
+fn helper_f32toi(mut self){
+let f6=self.fl[6]
+let l_f_left=self.label()
+let l_f_l0=self.label()
+let l_f_hi=self.label()
+let l_f_sign=self.label()
+let l_f_ok=self.label()
+let l_f_big=self.label()
+let l_f_zero=self.label()
+let l_f_inv=self.label()
+self.bind(f6)
+self.p(rv64.srli(T0,A0,23))
+self.p(rv64.andi(T0,T0,255))
+self.p(rv64.addi(T1,X0,255))
+self.br(rv64.BEQ,T0,T1,l_f_inv)
+self.p(rv64.addi(T1,X0,127))
+self.br(rv64.BLTU,T0,T1,l_f_zero)
+self.p(rv64.addi(T0,T0,-127))
+self.p(rv64.slli(T2,A0,9))
+self.p(rv64.srli(T2,T2,9))
+self.p(rv64.lui(T3,2048))
+self.p(rv64.or_(T2,T2,T3))
+self.p(rv64.srli(T4,A0,31))
+self.p(rv64.addi(T1,X0,63))
+self.br(rv64.BGE,T0,T1,l_f_big)
+self.p(rv64.addi(T1,X0,23))
+self.br(rv64.BGE,T0,T1,l_f_left)
+self.p(rv64.sub(T1,T1,T0))
+self.p(rv64.rop(0,5,A0,T2,T1))
+self.p(rv64.addi(A1,X0,0))
+self.jmp(l_f_sign)
+self.bind(l_f_left)
+self.p(rv64.addi(T1,T0,-23))
+self.p(rv64.addi(T5,X0,32))
+self.br(rv64.BGEU,T1,T5,l_f_hi)
+self.br(rv64.BEQ,T1,X0,l_f_l0)
+self.p(rv64.rop(0,1,A0,T2,T1))
+self.p(rv64.sub(T5,T5,T1))
+self.p(rv64.rop(0,5,A1,T2,T5))
+self.jmp(l_f_sign)
+self.bind(l_f_l0)
+self.p(rv64.addi(A0,T2,0))
+self.p(rv64.addi(A1,X0,0))
+self.jmp(l_f_sign)
+self.bind(l_f_hi)
+self.p(rv64.addi(T1,T1,-32))
+self.p(rv64.rop(0,1,A1,T2,T1))
+self.p(rv64.addi(A0,X0,0))
+self.bind(l_f_sign)
+self.br(rv64.BEQ,T4,X0,l_f_ok)
+self.p(rv64.sub(T5,X0,A0))
+self.p(rv64.sltu(T6,X0,A0))
+self.p(rv64.sub(A1,X0,A1))
+self.p(rv64.sub(A1,A1,T6))
+self.p(rv64.addi(A0,T5,0))
+self.bind(l_f_ok)
+self.p(rv64.addi(A2,X0,0))
+self.p(rv64.ret())
+self.bind(l_f_big)
+self.p(rv64.lui(T1,913408))
+self.br(rv64.BNE,A0,T1,l_f_inv)
+self.p(rv64.addi(A0,X0,0))
+self.p(rv64.lui(A1,524288))
+self.p(rv64.addi(A2,X0,0))
+self.p(rv64.ret())
+self.bind(l_f_zero)
+self.p(rv64.addi(A0,X0,0))
+self.p(rv64.addi(A1,X0,0))
+self.p(rv64.addi(A2,X0,0))
+self.p(rv64.ret())
+self.bind(l_f_inv)
+self.p(rv64.addi(A2,X0,1))
+self.p(rv64.ret())
+}
+// The nearest binary32 (ties to even) of the signed 64-bit integer a0:a1.
+fn helper_f32fromi(mut self){
+let f7=self.fl[7]
+let f8=self.fl[8]
+let l_i_pos=self.label()
+let l_i_hi=self.label()
+let l_i_shifted=self.label()
+let l_i_zero=self.label()
+self.bind(f7)
+self.p(rv64.srli(A2,A1,31))
+self.p(rv64.slli(A2,A2,31))
+self.br(rv64.BGE,A1,X0,l_i_pos)
+self.p(rv64.sub(T0,X0,A0))
+self.p(rv64.sltu(T1,X0,A0))
+self.p(rv64.sub(A1,X0,A1))
+self.p(rv64.sub(A1,A1,T1))
+self.p(rv64.addi(A0,T0,0))
+self.bind(l_i_pos)
+self.p(rv64.or_(T0,A0,A1))
+self.br(rv64.BEQ,T0,X0,l_i_zero)
+self.p(rv64.addi(T5,X0,0))
+self.br(rv64.BNE,A1,X0,l_i_hi)
+self.p(rv64.addi(A1,A0,0))
+self.p(rv64.addi(A0,X0,0))
+self.p(rv64.addi(T5,X0,32))
+self.bind(l_i_hi)
+self.p(rv64.addi(T0,A1,0))
+self.p(rv64.addi(T1,X0,0))
+self.p(rv64.srli(T2,T0,16))
+self.p(rv64.sltiu(T2,T2,1))
+self.p(rv64.slli(T2,T2,4))
+self.p(rv64.rop(0,1,T0,T0,T2))
+self.p(rv64.add(T1,T1,T2))
+self.p(rv64.srli(T2,T0,24))
+self.p(rv64.sltiu(T2,T2,1))
+self.p(rv64.slli(T2,T2,3))
+self.p(rv64.rop(0,1,T0,T0,T2))
+self.p(rv64.add(T1,T1,T2))
+self.p(rv64.srli(T2,T0,28))
+self.p(rv64.sltiu(T2,T2,1))
+self.p(rv64.slli(T2,T2,2))
+self.p(rv64.rop(0,1,T0,T0,T2))
+self.p(rv64.add(T1,T1,T2))
+self.p(rv64.srli(T2,T0,30))
+self.p(rv64.sltiu(T2,T2,1))
+self.p(rv64.slli(T2,T2,1))
+self.p(rv64.rop(0,1,T0,T0,T2))
+self.p(rv64.add(T1,T1,T2))
+self.p(rv64.srli(T2,T0,31))
+self.p(rv64.xori(T2,T2,1))
+self.p(rv64.add(T1,T1,T2))
+self.br(rv64.BEQ,T1,X0,l_i_shifted)
+self.p(rv64.rop(0,1,A1,A1,T1))
+self.p(rv64.addi(T6,X0,32))
+self.p(rv64.sub(T6,T6,T1))
+self.p(rv64.rop(0,5,T6,A0,T6))
+self.p(rv64.or_(A1,A1,T6))
+self.p(rv64.rop(0,1,A0,A0,T1))
+self.bind(l_i_shifted)
+self.p(rv64.add(T5,T5,T1))
+self.p(rv64.srli(A4,A1,1))
+self.p(rv64.andi(T0,A1,1))
+self.p(rv64.or_(A4,A4,T0))
+self.p(rv64.sltu(T0,X0,A0))
+self.p(rv64.or_(A4,A4,T0))
+self.p(rv64.addi(A3,X0,189))
+self.p(rv64.sub(A3,A3,T5))
+self.jmp(f8)
+self.bind(l_i_zero)
+self.p(rv64.addi(A0,X0,0))
 self.p(rv64.ret())
 }
 // ----------------------------------------------------------------- one function
@@ -1147,8 +1787,17 @@ self.cv.set(i,t.byte_len())
 let tl=self.text(t)
 self.strl.set(i,tl)
 }
-KFloat(_)|KChar(_)=>{
-self.refuse("has a constant that is not an integer, a `Bool`, a text or `()`")
+KFloat(x)=>{
+if isf32(f.values[i].ty){
+self.isc.set(i,true)
+self.cv.set(i,x.to[F32]().bits())
+}else{
+self.refuse("has a constant that is not an integer, an `F32`, a `Bool`, a text or `()`")
+return
+}
+}
+KChar(_)=>{
+self.refuse("has a constant that is not an integer, an `F32`, a `Bool`, a text or `()`")
 return
 }
 }
@@ -1433,8 +2082,179 @@ self.p(rv64.load(4,T4,T4,0))
 self.st_pair(v,T4,X0)
 }else if name.ends_with(".to")and args.len()==1 and(self.kind[args[0]]==K_PAIR or nbits(f.values[args[0]].ty)>0)and(self.kind[v]==K_PAIR or nbits(f.values[v].ty)>0){
 self.convert(f,v,args[0])
+}else if(name=="F32.round"or name.ends_with(".to"))and args.len()==1 and isf32(f.values[args[0]].ty)and isf32(f.values[v].ty){
+// An `F32` is a single always: rounding it is no code (the operations round themselves).
+let a=self.src_word(args[0],T0)
+self.st_word(v,a)
+}else if name=="F32.sqrt"and args.len()==1 and isf32(f.values[args[0]].ty){
+self.used.set(9,true)
+self.ld_word(A0,args[0])
+let l=self.fl[4]
+self.call(l)
+self.st_word(v,A0)
+}else if name=="F32.bits"and args.len()==1 and isf32(f.values[args[0]].ty){
+// The pattern as an `Int`; a NaN of any pattern gives the canonical one, as on the other targets.
+let a=self.src_word(args[0],T0)
+let ok=self.label()
+self.mvr(T4,a)
+self.p(rv64.slli(T1,a,1))
+self.p(rv64.lui(T2,1044480))
+self.br(rv64.BGEU,T2,T1,ok)
+self.p(rv64.lui(T4,523264))
+self.bind(ok)
+self.st_pair(v,T4,X0)
+}else if name=="F32.from_bits"and args.len()==1 and self.kind[args[0]]==K_PAIR and isf32(f.values[v].ty){
+let q=self.src_pair(args[0],T0,T1)
+self.st_word(v,q.0)
+}else if name.ends_with(".to")and args.len()==1 and isf32(f.values[v].ty)and(self.kind[args[0]]==K_PAIR or nbits(f.values[args[0]].ty)>0){
+self.int_to_f32(f,v,args[0])
+}else if name.ends_with(".to")and args.len()==1 and isf32(f.values[args[0]].ty)and(self.kind[v]==K_PAIR or nbits(f.values[v].ty)>0){
+self.f32_to_int(f,v,args[0])
 }else{
 self.refuse("calls the runtime function `{name}`")
+}
+}
+// `x.to[F32]()` of an `Int` or a narrow integer: the nearest single (ties to even).
+fn int_to_f32(mut self,f:sir.Func,v:Int,x:Int){
+if self.kind[x]==K_PAIR{
+self.ld_pair(A0,A1,x)
+}else{
+self.ld_word(A0,x)
+if nsigned(f.values[x].ty){
+self.p(rv64.srai(A1,A0,31))
+}else{
+self.p(rv64.addi(A1,X0,0))
+}
+}
+self.used.set(12,true)
+let l=self.fl[7]
+self.call(l)
+self.st_word(v,A0)
+}
+// `x.to[Int]()` (or a narrow type) of an `F32`: the truncation toward zero, a trap when it does not fit the type (a NaN and an infinity do not), with the message of the interpreter.
+fn f32_to_int(mut self,f:sir.Func,v:Int,x:Int){
+let dt=f.values[v].ty
+self.ld_word(A0,x)
+self.used.set(11,true)
+let l=self.fl[6]
+self.call(l)
+let tn=if self.kind[v]==K_PAIR{"Int"}else{iname(dt)}
+let stub=self.trap("a float does not fit in {tn}")
+self.br(rv64.BNE,A2,X0,stub)
+let db=nbits(dt)
+if db>0{
+if nsigned(dt){
+self.p(rv64.srai(T2,A0,31))
+self.br(rv64.BNE,A1,T2,stub)
+if db<32{
+self.p(rv64.slli(T2,A0,32-db))
+self.p(rv64.srai(T2,T2,32-db))
+self.br(rv64.BNE,T2,A0,stub)
+}
+}else{
+self.br(rv64.BNE,A1,X0,stub)
+if db<32{
+self.p(rv64.srli(T2,A0,db))
+self.br(rv64.BNE,T2,X0,stub)
+}
+}
+}
+if self.kind[v]==K_PAIR{
+self.st_pair(v,A0,A1)
+}else{
+self.st_word(v,A0)
+}
+}
+// An operation on two `F32` values: a call of the soft routine (`+ - * /`), or of the comparison (`a2` says which; `>` and `>=` swap the operands, `!=` negates `==`; a NaN compares false but for `!=`).
+fn bin_f32(mut self,v:Int,op:sir.SBin,x:Int,y:Int){
+var which=0
+var entry=0
+var mode=-1
+var swap=false
+var inv=false
+var cmp=true
+match op{
+Add=>{
+which=6
+entry=0
+cmp=false
+}
+Sub=>{
+which=6
+entry=1
+cmp=false
+}
+Mul=>{
+which=7
+entry=2
+cmp=false
+}
+Div=>{
+which=8
+entry=3
+cmp=false
+}
+Eq=>{
+which=10
+entry=5
+mode=0
+}
+Ne=>{
+which=10
+entry=5
+mode=0
+inv=true
+}
+Lt=>{
+which=10
+entry=5
+mode=1
+}
+Gt=>{
+which=10
+entry=5
+mode=1
+swap=true
+}
+Le=>{
+which=10
+entry=5
+mode=2
+}
+Ge=>{
+which=10
+entry=5
+mode=2
+swap=true
+}
+_=>{
+self.refuse("computes with an `F32` and an operator it has not (`%`, a bit operation or a shift)")
+return
+}
+}
+self.used.set(which,true)
+if swap{
+self.ld_word(A0,y)
+self.ld_word(A1,x)
+}else{
+self.ld_word(A0,x)
+self.ld_word(A1,y)
+}
+if mode>=0{
+self.p(rv64.addi(A2,X0,mode))
+}
+let l=self.fl[entry]
+self.call(l)
+if cmp{
+let d=self.dst_word(v,T4)
+if inv{
+self.p(rv64.xori(d,A0,1))
+}else{
+self.mvr(d,A0)
+}
+self.fin_word(v,d)
+}else{
+self.st_word(v,A0)
 }
 }
 fn call_fn(mut self,v:Int,g:Int,args:List[Int]){
@@ -1480,6 +2300,15 @@ let xt=self.funcs[self.cur].values[x].ty
 let nb=nbits(xt)
 match op{
 Neg=>{
+if isf32(xt){
+// The sign bit flips (a NaN stays a NaN, -0 and +0 swap).
+let a=self.src_word(x,T0)
+let d=self.dst_word(v,T4)
+self.p(rv64.lui(T2,524288))
+self.p(rv64.xor(d,a,T2))
+self.fin_word(v,d)
+return
+}
 if nb>0{
 self.neg_narrow(v,x,xt)
 return
@@ -1580,6 +2409,10 @@ self.st_pair(v,A0,A1)
 fn bin(mut self,v:Int,op:sir.SBin,x:Int,y:Int){
 let k=self.kind[x]
 let xt=self.funcs[self.cur].values[x].ty
+if isf32(xt){
+self.bin_f32(v,op,x,y)
+return
+}
 if k==K_WORD and nbits(xt)>0{
 self.bin_narrow(v,op,x,y,xt)
 return
@@ -2091,7 +2924,7 @@ o
 }
 /// The ELF32 image of the program whose `main` is function `main` of `funcs`, or the lines that say what the slice cannot do.
 pub fn module(cx:tyctx.Cx,funcs:List[sir.Func],main:Int)->Res[bytes.ByteVec,List[Str]]{
-var g=Gen{cx:cx,funcs:funcs,w:[],labels:[],fix:[],flabel:[],msgs:[],mstub:[],ntmpl:[],nstub:[],texts:[],tlab:[],l_exit:0,l_trapmsg:0,l_puts:0,l_putdec:0,l_mul:0,l_div:0,l_shl:0,l_sar:0,errs:[],used:[false,false,false,false,false,false],cur:0,off:[],kind:[],isc:[],cv:[],strl:[],blab:[],rg:[],rg2:[],uses:[],fused:[],saved:[],savoff:0,ist:[],ien:[],noregs:false,outb:0,frame:0,scratch:0,bnext:0,syms:[]}
+var g=Gen{cx:cx,funcs:funcs,w:[],labels:[],fix:[],flabel:[],msgs:[],mstub:[],ntmpl:[],nstub:[],texts:[],tlab:[],l_exit:0,l_trapmsg:0,l_puts:0,l_putdec:0,l_mul:0,l_div:0,l_shl:0,l_sar:0,fl:[],errs:[],used:[false,false,false,false,false,false,false,false,false,false,false,false,false],cur:0,off:[],kind:[],isc:[],cv:[],strl:[],blab:[],rg:[],rg2:[],uses:[],fused:[],saved:[],savoff:0,ist:[],ien:[],noregs:false,outb:0,frame:0,scratch:0,bnext:0,syms:[]}
 let alive=reachable(funcs,[main])
 for _k in 0..funcs.len(){
 let l=g.label()
@@ -2105,6 +2938,10 @@ g.l_mul=g.label()
 g.l_div=g.label()
 g.l_shl=g.label()
 g.l_sar=g.label()
+for _k in 0..9{
+let l=g.label()
+g.fl.push(l)
+}
 // The entry: the stack, `main`, then the end of the machine with status 0. (No global pointer, no `.data` to copy and no `.bss` to clear: the language has no variable outside a function, so a program has no static memory but its texts, which are read-only.)
 g.p(rv64.lui(SP,STACK_TOP>>12))
 let fm=g.flabel[main]
@@ -2169,6 +3006,47 @@ s=g.w.len()
 if g.used[5]{
 g.helper_putdec()
 g.syms.push(("__putdec",s,g.w.len()))
+}
+// The soft `F32` routines of the program (each only when used; the ones that end in the shared rounding need it).
+s=g.w.len()
+if g.used[6]{
+g.helper_f32add()
+g.syms.push(("__f32add",s,g.w.len()))
+}
+s=g.w.len()
+if g.used[7]{
+g.helper_f32mul()
+g.syms.push(("__f32mul",s,g.w.len()))
+}
+s=g.w.len()
+if g.used[8]{
+g.helper_f32div()
+g.syms.push(("__f32div",s,g.w.len()))
+}
+s=g.w.len()
+if g.used[9]{
+g.helper_f32sqrt()
+g.syms.push(("__f32sqrt",s,g.w.len()))
+}
+s=g.w.len()
+if g.used[10]{
+g.helper_f32cmp()
+g.syms.push(("__f32cmp",s,g.w.len()))
+}
+s=g.w.len()
+if g.used[11]{
+g.helper_f32toi()
+g.syms.push(("__f32toi",s,g.w.len()))
+}
+s=g.w.len()
+if g.used[12]{
+g.helper_f32fromi()
+g.syms.push(("__f32fromi",s,g.w.len()))
+}
+s=g.w.len()
+if g.used[6]or g.used[7]or g.used[8]or g.used[9]or g.used[12]{
+g.helper_f32pack()
+g.syms.push(("__f32pack",s,g.w.len()))
 }
 s=g.w.len()
 g.helper_exit()
