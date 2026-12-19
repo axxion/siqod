@@ -75,3 +75,19 @@ fn the_cases_are_the_same_natively_for_every_number_of_threads() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// T10-13: a size whose area does not fit an Int is a panic with a message, before anything is multiplied or allocated.
+#[test]
+fn an_image_size_that_does_not_fit_is_a_clear_panic() {
+    let new = "use std.gfx\nfn main(){\nlet im=gfx.Image.new(4294967296,4294967296)\nprint(\"{im.width}\")\n}\n";
+    let r = common::interp_named("n.sq", new, &[], &[]);
+    assert!(r.as_ref().is_err_and(|m| m.starts_with("gfx.Image.new: 4294967296 x 4294967296 does not fit an Int")), "{r:?}");
+    for (w, h) in [("0", "0"), ("1", "1"), ("3", "2")] {
+        let src = format!("use std.gfx\nfn main(){{\nlet im=gfx.Image.new({w},{h})\nlet r=im.resize(2,9223372036854775807,gfx.Filter.Area)\nprint(\"{{r.width}}\")\n}}\n");
+        let r = common::interp_named("r.sq", &src, &[], &[]);
+        assert!(r.as_ref().is_err_and(|m| m.starts_with("gfx.Image.resize: 2 x 9223372036854775807 is above the limit of 2147483648")), "{w}x{h}: {r:?}");
+    }
+    // a size below 1 is still an empty image of that size, and an ordinary resize still works
+    let ok = "use std.gfx\nfn main(){\nlet im=gfx.Image.new(0,0)\nlet a=im.resize(2,-1,gfx.Filter.Area)\nlet b=gfx.Image.new(2,2).resize(3,3,gfx.Filter.Nearest)\nprint(\"{a.width} {a.height} {b.width} {b.height}\")\n}\n";
+    assert_eq!(common::interp_named("o.sq", ok, &[], &[]), Ok("2 0 3 3\n".to_string()));
+}

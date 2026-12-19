@@ -2,7 +2,8 @@
 // `Buf[Int]` made by `new`, so `record` allocates nothing and takes a few instructions; a histogram per thread is `merge`d into one at the end, in any order, with the
 // same result. A value below `2^bits` has a counter of its own (exact); above it every power of two is cut into `2^bits` equal buckets, so a bucket is at most
 // `1 / 2^bits` of its values wide (3.1 percent at the default 5 bits, 0.1 percent at 10): the same relative error from one nanosecond to many years.
-/// A histogram of non-negative `Int` values: counters for the buckets, the count, the sum, the least and the greatest value seen.
+/// A histogram of non-negative `Int` values: counters for the buckets, the count, the sum, the least and the greatest value seen. A counter and the count saturate at the largest `Int` (`record_n` and `merge`
+/// never trap on a total that does not fit; the sum wraps, as `sum` says).
 pub struct Hist{
 priv bits:Int
 priv counts:Buf[Int]
@@ -10,6 +11,14 @@ priv n:Int
 priv total:Int
 priv lo:Int
 priv hi:Int
+}
+// `a + b` for two counters (neither below 0), stopping at the largest `Int`. Commutative and associative on counters, so merging in any order still gives one result.
+fn sat_add(a:Int,b:Int)->Int!noalloc{
+if a>9223372036854775807-b{
+9223372036854775807
+}else{
+a+b
+}
 }
 /// The precision of `new`: 5 bits, 32 buckets to a power of two, 1,888 counters (15 KiB), a bucket at most 1/32 of its values wide.
 pub const DEFAULT_BITS:Int=5
@@ -52,8 +61,11 @@ panic("hist.with_bits: the precision must be 1 to 10 bits")
 hist.Hist{bits:bits,counts:Buf.new((64-bits)<<bits),n:0,total:0,lo:0,hi:0}
 }
 /// The width of the bucket that holds `v` (a histogram of `bits` bits): the most a percentile of values in that bucket can be above the true value. At most `v >> bits`
-/// for `v >= 2^bits`, and 1 (exact) below that. A negative `v` counts as 0.
+/// for `v >= 2^bits`, and 1 (exact) below that. A negative `v` counts as 0. Panics when `bits` is outside 1 to 10, as `with_bits` does.
 pub fn width(bits:Int,v:Int)->Int{
+if bits<1 or bits>10{
+panic("hist.width: the precision must be 1 to 10 bits")
+}
 let x=if v<0{0}else{v}
 let i=hist.index(bits,x)
 hist.high(bits,i)-hist.low(bits,i)+1
@@ -63,14 +75,14 @@ impl hist.Hist{
 pub fn record(mut self,v:Int)!noalloc{
 self.record_n(v,1)
 }
-/// Counts `k` times the value `v` (nothing for `k <= 0`).
+/// Counts `k` times the value `v` (nothing for `k <= 0`). A counter or the count that would pass the largest `Int` stays there.
 pub fn record_n(mut self,v:Int,k:Int)!noalloc{
 if k<=0{
 return
 }
 let x=if v<0{0}else{v}
 let i=hist.index(self.bits,x)
-self.counts[i]+=k
+self.counts[i]=hist.sat_add(self.counts[i],k)
 if self.n==0{
 self.lo=x
 self.hi=x
@@ -82,7 +94,7 @@ if x>self.hi{
 self.hi=x
 }
 }
-self.n+=k
+self.n=hist.sat_add(self.n,k)
 self.total=self.total.wrap_add(x.wrap_mul(k))
 }
 /// The number of values counted.
@@ -130,7 +142,7 @@ let rank=if rank0<1{1}else if rank0>self.n{self.n}else{rank0}
 var seen=0
 var i=0
 while i<self.counts.len(){
-seen+=self.counts[i]
+seen=hist.sat_add(seen,self.counts[i])
 if seen>=rank{
 let top=hist.high(self.bits,i)
 return if top>self.hi{self.hi}else if top<self.lo{self.lo}else{top}
@@ -139,7 +151,7 @@ i+=1
 }
 self.hi
 }
-/// Adds the counts of `o` to this histogram (both of the same precision, else a panic). It is commutative and associative: merging the histograms of the threads in any order gives
+/// Adds the counts of `o` to this histogram (both of the same precision, else a panic; a counter that would pass the largest `Int` stays there). It is commutative and associative: merging the histograms of the threads in any order gives
 /// one result, equal to what a single histogram would hold had it recorded every value.
 pub fn merge(mut self,o:hist.Hist){
 if o.bits!=self.bits{
@@ -149,7 +161,7 @@ if o.n==0{
 return
 }
 for i in 0..self.counts.len(){
-self.counts[i]+=o.counts[i]
+self.counts[i]=hist.sat_add(self.counts[i],o.counts[i])
 }
 if self.n==0{
 self.lo=o.lo
@@ -162,7 +174,7 @@ if o.hi>self.hi{
 self.hi=o.hi
 }
 }
-self.n+=o.n
+self.n=hist.sat_add(self.n,o.n)
 self.total=self.total.wrap_add(o.total)
 }
 /// Forgets every value.
@@ -194,7 +206,7 @@ return "(empty)"
 let first=hist.index(self.bits,self.lo)
 let last=hist.index(self.bits,self.hi)
 let k=last-first+1
-let r=if rows<1{1}else{rows}
+let r=if rows<1{1}else if rows>k{k}else{rows}
 let per=(k+r-1)/r
 let lines=(k+per-1)/per
 var cs:List[Int]=[]
@@ -206,7 +218,7 @@ let a=first+j*per
 let b=if a+per-1<last{a+per-1}else{last}
 var c=0
 for i in a..b+1{
-c+=self.counts[i]
+c=hist.sat_add(c,self.counts[i])
 }
 cs.push(c)
 let l=hist.low(self.bits,a)
@@ -221,11 +233,25 @@ let wl="{self.hi}".len()
 let wc="{most}".len()
 var out:List[Str]=[]
 for j in 0..lines{
-let bar=if cs[j]==0{0}else{(cs[j]*width+most-1)/most}
+let bar=hist.bar_len(cs[j],width,most)
 out.push("{"{los[j]}".pad_left(wl)} .. {"{his[j]}".pad_left(wl)} {"{cs[j]}".pad_left(wc)} |{"#".repeat(bar)}")
 }
 out.join("\n")
 }
+}
+// The length of a bar: `ceil(c * width / most)` for `0 <= c <= most` (0 for a `width` below 1), without a product that overflows (a float when `c * width` would not fit).
+fn bar_len(c:Int,width:Int,most:Int)->Int{
+if c<=0 or width<1{
+return 0
+}
+if c<=9223372036854775807/width{
+return(c*width-1)/most+1
+}
+let f=(c.to[Float]()*width.to[Float]()/most.to[Float]()).ceil()
+if f>=width.to[Float]() {
+return width
+}
+f.to[Int]()
 }
 /// The histogram that holds what every histogram of `parts` holds (all of the same precision; a new default one when the list is empty): the results of the threads put together.
 pub fn merge_all(parts:List[hist.Hist])->hist.Hist{

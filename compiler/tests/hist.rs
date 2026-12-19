@@ -74,3 +74,13 @@ fn the_cases_are_the_same_natively_for_every_number_of_threads() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_precision_outside_one_to_ten_is_a_panic_with_a_message_in_width_too() {
+    let src = "use std.hist\nfn main(){\nlet b=args()[0].parse_int().unwrap()\nprint(\"{hist.width(b,5)}\")\n}\n";
+    for bits in ["0", "-1", "11", "64"] {
+        let r = common::interp_named("w.sq", src, &[bits], &[]);
+        assert_eq!(r, Err("hist.width: the precision must be 1 to 10 bits".to_string()), "bits {bits}");
+    }
+    assert_eq!(common::interp_named("w.sq", src, &["5"], &[]), Ok("1\n".to_string()));
+}
