@@ -6,6 +6,10 @@ pub const MAX_NOTIF:Int=16
 pub const MAX_EP:Int=16
 pub const MAX_PROCS:Int=16
 pub const MAX_HANDLES:Int=64
+/// Live notifications, and live endpoints, one process may own at a time (a creation beyond it is `IPC2_ERR_ENOSPC`). An object is owned
+/// by the process that created it until that process exits; it is freed when the last handle to it goes (`cleanup_pid`) or is revoked.
+pub const MAX_NTF_PER_PID:Int=4
+pub const MAX_EP_PER_PID:Int=4
 // Header offsets [0..15]
 pub const HDR_NEXT_GEN:Int=0
 pub const HDR_NEXT_EPOCH:Int=1
@@ -216,10 +220,39 @@ return(IPC2_ERR_EACCES,0,0,0)
 }
 (IPC2_OK,obj_id,m.w[o+H_BADGE],slot)
 }
+/// Live notifications owned by `pid` (the quota of `ntf_create`).
+fn count_owned_ntf(m:NotifyModel,pid:U64)->Int{
+var n=0
+var id=1
+while id<MAX_NOTIF{
+let no=ntf_off(id)
+if m.w[no+NTF_STATE]!=NS_FREE and m.w[no+NTF_OWNER_PID]==pid{
+n+=1
+}
+id+=1
+}
+n
+}
+/// Live endpoints owned by `pid` (the quota of `ep_create`).
+fn count_owned_ep(m:NotifyModel,pid:U64)->Int{
+var n=0
+var id=1
+while id<MAX_EP{
+let eo=ep_off(id)
+if m.w[eo+EP_STATE]!=EP_FREE and m.w[eo+EP_OWNER_PID]==pid{
+n+=1
+}
+id+=1
+}
+n
+}
 /// Create a new notification object owned by `caller_pid` and return its root handle.
 pub fn ntf_create(mut m:NotifyModel,caller_pid:U64)->U64{
 if caller_pid==0 or caller_pid>=MAX_PROCS.to[U64](){
 return IPC2_ERR_EACCES
+}
+if count_owned_ntf(m,caller_pid)>=MAX_NTF_PER_PID{
+return IPC2_ERR_ENOSPC
 }
 var id=1
 while id<MAX_NOTIF{
@@ -345,6 +378,9 @@ pub fn ep_create(mut m:NotifyModel,caller_pid:U64)->U64{
 if caller_pid==0 or caller_pid>=MAX_PROCS.to[U64](){
 return IPC2_ERR_EACCES
 }
+if count_owned_ep(m,caller_pid)>=MAX_EP_PER_PID{
+return IPC2_ERR_ENOSPC
+}
 var id=1
 while id<MAX_EP{
 let eo=ep_off(id)
@@ -457,16 +493,9 @@ let r3=m.w[eo+EP_REPLY3]
 m.w[eo+EP_HAS_REPLY]=0
 RecvResult{status:WAKE_REPLY,d0:r0,d1:r1,d2:r2,d3:r3}
 }
-/// O(1) revocation by epoch bump: invalidates the target notification or endpoint and all derived handles.
-pub fn cap_revoke(mut m:NotifyModel,caller_pid:U64,h:U64)->U64{
-let r=resolve_handle(mut m,caller_pid,h,HK_NONE,R_REVOKE)
-if is_err(r.0){
-return r.0
-}
-let slot=r.3
-let o=h_off(slot)
-let kind=m.w[o+H_KIND]
-let obj_id=r.1
+/// Frees the notification or endpoint `obj_id`: the slot is `FREE`, its pending data and bindings are gone, and its epoch is a new one, so
+/// every handle that still names it (in any process) answers `IPC2_ERR_DEAD` and a later object in the slot is not the same object.
+fn free_object(mut m:NotifyModel,kind:U64,obj_id:U64){
 let new_ep=m.w[HDR_NEXT_EPOCH]
 m.w[HDR_NEXT_EPOCH]=new_ep.wrap_add(1)
 if kind==HK_NOTIF{
@@ -480,18 +509,55 @@ m.w[PROC_BNTF_BASE+bpid.to[Int]()]=0
 m.w[no+NTF_STATE]=NS_FREE
 m.w[no+NTF_WORD]=0
 m.w[no+NTF_BOUND_PID]=0
+m.w[no+NTF_OWNER_PID]=0
 m.w[no+NTF_EPOCH]=new_ep
 }else if kind==HK_EP{
 let eo=ep_off(obj_id.to[Int]())
 m.w[eo+EP_STATE]=EP_FREE
+m.w[eo+EP_OWNER_PID]=0
 m.w[eo+EP_HAS_MSG]=0
 m.w[eo+EP_HAS_REPLY]=0
 m.w[eo+EP_EPOCH]=new_ep
 }
+}
+/// O(1) revocation by epoch bump: invalidates the target notification or endpoint and all derived handles.
+pub fn cap_revoke(mut m:NotifyModel,caller_pid:U64,h:U64)->U64{
+let r=resolve_handle(mut m,caller_pid,h,HK_NONE,R_REVOKE)
+if is_err(r.0){
+return r.0
+}
+let slot=r.3
+let o=h_off(slot)
+free_object(mut m,m.w[o+H_KIND],r.1)
 m.w[o+H_ACTIVE]=0
 IPC2_OK
 }
-/// Cleanup on process exit: unbind any notification bound to `pid` and invalidate all handles owned by `pid`.
+/// Frees the object a handle of `kind`, `obj_id` and `epoch` named when no other active handle names it (the last handle to go frees the
+/// slot, so a process that exits does not leave its objects in the table for ever). A handle of an older epoch names no live object.
+fn release_if_unreferenced(mut m:NotifyModel,kind:U64,obj_id:U64,epoch:U64){
+let cur=if kind==HK_NOTIF{
+let no=ntf_off(obj_id.to[Int]())
+if m.w[no+NTF_STATE]==NS_FREE{0}else{m.w[no+NTF_EPOCH]}
+}else{
+let eo=ep_off(obj_id.to[Int]())
+if m.w[eo+EP_STATE]==EP_FREE{0}else{m.w[eo+EP_EPOCH]}
+}
+if cur==0 or cur!=epoch{
+return
+}
+var slot=1
+while slot<MAX_HANDLES{
+let o=h_off(slot)
+if m.w[o+H_ACTIVE]!=0 and m.w[o+H_KIND]==kind and m.w[o+H_OBJ_ID]==obj_id and m.w[o+H_OBJ_EPOCH]==epoch{
+return
+}
+slot+=1
+}
+free_object(mut m,kind,obj_id)
+}
+/// The single teardown of the notification state of a process that exits or faults (`pid` may be reused at once): its bound notification is
+/// unbound, its handles are invalidated, objects it created that other processes still hold stay (without an owner) and every object that no handle names
+/// any more is freed (the slot is free again and its epoch is new).
 pub fn cleanup_pid(mut m:NotifyModel,pid:U64){
 if pid==0 or pid>=MAX_PROCS.to[U64](){
 return
@@ -505,11 +571,28 @@ m.w[no+NTF_BOUND_PID]=0
 }
 }
 m.w[p_idx]=0
+var id=1
+while id<MAX_NOTIF{
+let no=ntf_off(id)
+if m.w[no+NTF_OWNER_PID]==pid{
+m.w[no+NTF_OWNER_PID]=0
+}
+id+=1
+}
+id=1
+while id<MAX_EP{
+let eo=ep_off(id)
+if m.w[eo+EP_OWNER_PID]==pid{
+m.w[eo+EP_OWNER_PID]=0
+}
+id+=1
+}
 var slot=1
 while slot<MAX_HANDLES{
 let o=h_off(slot)
 if m.w[o+H_ACTIVE]!=0 and m.w[o+H_OWNER_PID]==pid{
 m.w[o+H_ACTIVE]=0
+release_if_unreferenced(mut m,m.w[o+H_KIND],m.w[o+H_OBJ_ID],m.w[o+H_OBJ_EPOCH])
 }
 slot+=1
 }
@@ -625,4 +708,138 @@ assert r.status==IPC2_ERR_TIMEDOUT
 }else{
 assert r.status==IPC2_ERR_EAGAIN
 }
+}
+test"the objects of an exited process are freed: 15 created, all exit, 15 created again (T10-02)"{
+var m=new_model()
+// Four processes fill the 15 slots of each table (4 + 4 + 4 + 3), then all of them exit
+var pid:U64=1
+var made=0
+while pid<=4{
+var k=0
+while k<MAX_NTF_PER_PID{
+if not is_err(ntf_create(mut m,pid)){
+made+=1
+}
+if not is_err(ep_create(mut m,pid)){
+made+=1
+}
+k+=1
+}
+pid+=1
+}
+assert made==30
+assert ntf_create(mut m,5)==IPC2_ERR_ENOSPC
+assert ep_create(mut m,5)==IPC2_ERR_ENOSPC
+pid=1
+while pid<=4{
+cleanup_pid(mut m,pid)
+pid+=1
+}
+// Both tables are empty again: the whole set can be made a second time (and a third), here one process after the other
+var round=0
+while round<3{
+pid=1
+made=0
+while pid<=4{
+var k=0
+while k<MAX_NTF_PER_PID{
+if not is_err(ntf_create(mut m,pid)){
+made+=1
+}
+if not is_err(ep_create(mut m,pid)){
+made+=1
+}
+k+=1
+}
+cleanup_pid(mut m,pid)
+pid+=1
+}
+// Each process made its full quota (4 + 4) and exited before the next one started
+assert made==32
+round+=1
+}
+// The reviewer's loop: create, exit, create, ... by the same pid never runs out
+var i=0
+while i<64{
+assert not is_err(ntf_create(mut m,8))
+assert not is_err(ep_create(mut m,8))
+cleanup_pid(mut m,8)
+i+=1
+}
+}
+test"one process cannot take more than its quota of notifications or endpoints, alive or not (T10-02)"{
+var m=new_model()
+var k=0
+while k<MAX_NTF_PER_PID{
+assert not is_err(ntf_create(mut m,8))
+assert not is_err(ep_create(mut m,8))
+k+=1
+}
+assert ntf_create(mut m,8)==IPC2_ERR_ENOSPC
+assert ep_create(mut m,8)==IPC2_ERR_ENOSPC
+// Another process is not affected, and revoking one object of the first gives its quota back
+assert not is_err(ntf_create(mut m,9))
+let h=ntf_create(mut m,9)
+assert cap_revoke(mut m,9,h)==IPC2_OK
+assert not is_err(ntf_create(mut m,9))
+}
+test"an object lives until its last handle goes, and the slot is then free with a new epoch (T10-02)"{
+var m=new_model()
+let srv:U64=8
+let cli:U64=9
+let nh=ntf_create(mut m,srv)
+let ep=ep_create(mut m,srv)
+let hs=cap_derive(mut m,srv,nh,R_SIGNAL,0x02,cli)
+let he=cap_derive(mut m,srv,ep,R_SEND,0,cli)
+let no=ntf_off(1)
+let old_epoch=m.w[no+NTF_EPOCH]
+cleanup_pid(mut m,srv)
+// The creator is gone, the client still holds both: the objects stay and work, owned by nobody
+assert m.w[no+NTF_STATE]!=NS_FREE
+assert m.w[no+NTF_OWNER_PID]==0
+assert ntf_signal(mut m,cli,hs,0)==IPC2_OK
+assert ep_send(mut m,cli,he,1,2,3,4)==IPC2_OK
+// The process that takes pid 8 next has no quota used up by the old objects
+var k=0
+while k<MAX_NTF_PER_PID{
+assert not is_err(ntf_create(mut m,srv))
+k+=1
+}
+cleanup_pid(mut m,srv)
+cleanup_pid(mut m,cli)
+assert m.w[no+NTF_STATE]==NS_FREE
+assert m.w[ep_off(1)+EP_STATE]==EP_FREE
+assert m.w[no+NTF_EPOCH]!=old_epoch
+// The handles of the first holder are dead, and a new object in the same slot is not reachable through them
+assert ntf_signal(mut m,cli,hs,0)==IPC2_ERR_EACCES
+let nh2=ntf_create(mut m,cli)
+assert not is_err(nh2)
+assert ntf_signal(mut m,cli,hs,0)==IPC2_ERR_EACCES
+}
+test"a handle whose object was revoked and replaced does not keep the new object alive (T10-02)"{
+var m=new_model()
+let srv:U64=8
+let cli:U64=9
+let nh=ntf_create(mut m,srv)
+let hs=cap_derive(mut m,srv,nh,R_SIGNAL,0x02,cli)
+assert cap_revoke(mut m,srv,nh)==IPC2_OK
+// The slot is reused by the next object; cli still holds an active handle of the old epoch
+let nh2=ntf_create(mut m,srv)
+assert not is_err(nh2)
+assert ntf_signal(mut m,cli,hs,0)==IPC2_ERR_DEAD
+cleanup_pid(mut m,srv)
+assert m.w[ntf_off(1)+NTF_STATE]==NS_FREE
+}
+test"the bound notification of an exited process is unbound and freed with it (T10-02, T10-03)"{
+var m=new_model()
+let a:U64=8
+let nh=ntf_create(mut m,a)
+assert ntf_bind(mut m,a,nh)==IPC2_OK
+cleanup_pid(mut m,a)
+assert m.w[PROC_BNTF_BASE+8]==0
+assert m.w[ntf_off(1)+NTF_STATE]==NS_FREE
+assert m.w[ntf_off(1)+NTF_BOUND_PID]==0
+// The next process with pid 8 can create and bind again (it used to get EBUSY after a fault)
+let nh2=ntf_create(mut m,a)
+assert ntf_bind(mut m,a,nh2)==IPC2_OK
 }

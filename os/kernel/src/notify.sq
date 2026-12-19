@@ -154,10 +154,43 @@ return kn.IPC2_ERR_EACCES
 slot_u
 }
 }
+/// Live notifications owned by `pid` (the quota of `ntf_create`).
+fn count_owned_ntf(p:Ptr[U64],pid:U64)->Int!unsafe!noalloc!nopanic{
+unsafe{
+var n=0
+var id=1
+while id<kn.MAX_NOTIF{
+let no=kn.ntf_off(id)
+if p.offset(no.wrap_add(kn.NTF_STATE)).read_volatile()!=kn.NS_FREE and p.offset(no.wrap_add(kn.NTF_OWNER_PID)).read_volatile()==pid{
+n=n.wrap_add(1)
+}
+id=id.wrap_add(1)
+}
+n
+}
+}
+/// Live endpoints owned by `pid` (the quota of `ep_create`).
+fn count_owned_ep(p:Ptr[U64],pid:U64)->Int!unsafe!noalloc!nopanic{
+unsafe{
+var n=0
+var id=1
+while id<kn.MAX_EP{
+let eo=kn.ep_off(id)
+if p.offset(eo.wrap_add(kn.EP_STATE)).read_volatile()!=kn.EP_FREE and p.offset(eo.wrap_add(kn.EP_OWNER_PID)).read_volatile()==pid{
+n=n.wrap_add(1)
+}
+id=id.wrap_add(1)
+}
+n
+}
+}
 fn ntf_create(p:Ptr[U64],caller_pid:U64)->U64!unsafe!noalloc!nopanic{
 unsafe{
 if caller_pid==0 or caller_pid>=MAX_PROCS_U{
 return kn.IPC2_ERR_EACCES
+}
+if count_owned_ntf(p,caller_pid)>=kn.MAX_NTF_PER_PID{
+return kn.IPC2_ERR_ENOSPC
 }
 var id=1
 while id<kn.MAX_NOTIF{
@@ -289,6 +322,9 @@ unsafe{
 if caller_pid==0 or caller_pid>=MAX_PROCS_U{
 return kn.IPC2_ERR_EACCES
 }
+if count_owned_ep(p,caller_pid)>=kn.MAX_EP_PER_PID{
+return kn.IPC2_ERR_ENOSPC
+}
 var id=1
 while id<kn.MAX_EP{
 let eo=kn.ep_off(id)
@@ -413,15 +449,10 @@ p.offset(eo.wrap_add(kn.EP_HAS_REPLY)).write_volatile(0)
 kn.WAKE_REPLY
 }
 }
-fn cap_revoke(p:Ptr[U64],caller_pid:U64,h:U64)->U64!unsafe!noalloc!nopanic{
+/// Frees the notification or endpoint `obj_id`: the slot is `FREE`, its pending data and bindings are gone, and its epoch is a new one, so
+/// every handle that still names it (in any process) answers `IPC2_ERR_DEAD` and a later object in the slot is not the same object.
+fn free_object(p:Ptr[U64],kind:U64,obj_id:U64)!unsafe!noalloc!nopanic{
 unsafe{
-let slot_u=resolve_handle(p,caller_pid,h,kn.HK_NONE,kn.R_REVOKE)
-if kn.is_err(slot_u){
-return slot_u
-}
-let o=kn.h_off(u64_to_small_int(slot_u))
-let kind=p.offset(o.wrap_add(kn.H_KIND)).read_volatile()
-let obj_id=p.offset(o.wrap_add(kn.H_OBJ_ID)).read_volatile()
 let new_ep=p.offset(kn.HDR_NEXT_EPOCH).read_volatile()
 p.offset(kn.HDR_NEXT_EPOCH).write_volatile(new_ep.wrap_add(1))
 if kind==kn.HK_NOTIF{
@@ -436,19 +467,68 @@ p.offset(pidx).write_volatile(0)
 p.offset(no.wrap_add(kn.NTF_STATE)).write_volatile(kn.NS_FREE)
 p.offset(no.wrap_add(kn.NTF_WORD)).write_volatile(0)
 p.offset(no.wrap_add(kn.NTF_BOUND_PID)).write_volatile(0)
+p.offset(no.wrap_add(kn.NTF_OWNER_PID)).write_volatile(0)
 p.offset(no.wrap_add(kn.NTF_EPOCH)).write_volatile(new_ep)
 }else if kind==kn.HK_EP{
 let eo=kn.ep_off(u64_to_small_int(obj_id))
 p.offset(eo.wrap_add(kn.EP_STATE)).write_volatile(kn.EP_FREE)
+p.offset(eo.wrap_add(kn.EP_OWNER_PID)).write_volatile(0)
 p.offset(eo.wrap_add(kn.EP_HAS_MSG)).write_volatile(0)
 p.offset(eo.wrap_add(kn.EP_HAS_REPLY)).write_volatile(0)
 p.offset(eo.wrap_add(kn.EP_EPOCH)).write_volatile(new_ep)
 }
+}
+}
+fn cap_revoke(p:Ptr[U64],caller_pid:U64,h:U64)->U64!unsafe!noalloc!nopanic{
+unsafe{
+let slot_u=resolve_handle(p,caller_pid,h,kn.HK_NONE,kn.R_REVOKE)
+if kn.is_err(slot_u){
+return slot_u
+}
+let o=kn.h_off(u64_to_small_int(slot_u))
+let kind=p.offset(o.wrap_add(kn.H_KIND)).read_volatile()
+let obj_id=p.offset(o.wrap_add(kn.H_OBJ_ID)).read_volatile()
+free_object(p,kind,obj_id)
 p.offset(o.wrap_add(kn.H_ACTIVE)).write_volatile(0)
 kn.IPC2_OK
 }
 }
-/// Clean up all handles owned by `pid` and unbind its bound notification on process exit/fault.
+/// Frees the object a handle of `kind`, `obj_id` and `epoch` named when no other active handle names it (the last handle to go frees the
+/// slot, so a process that exits does not leave its objects in the table for ever). A handle of an older epoch names no live object.
+fn release_if_unreferenced(p:Ptr[U64],kind:U64,obj_id:U64,epoch:U64)!unsafe!noalloc!nopanic{
+unsafe{
+if obj_id==0 or obj_id>=MAX_NOTIF_U{
+return
+}
+var cur:U64=0
+if kind==kn.HK_NOTIF{
+let no=kn.ntf_off(u64_to_small_int(obj_id))
+if p.offset(no.wrap_add(kn.NTF_STATE)).read_volatile()!=kn.NS_FREE{
+cur=p.offset(no.wrap_add(kn.NTF_EPOCH)).read_volatile()
+}
+}else if kind==kn.HK_EP{
+let eo=kn.ep_off(u64_to_small_int(obj_id))
+if p.offset(eo.wrap_add(kn.EP_STATE)).read_volatile()!=kn.EP_FREE{
+cur=p.offset(eo.wrap_add(kn.EP_EPOCH)).read_volatile()
+}
+}
+if cur==0 or cur!=epoch{
+return
+}
+var slot=1
+while slot<kn.MAX_HANDLES{
+let o=kn.h_off(slot)
+if p.offset(o.wrap_add(kn.H_ACTIVE)).read_volatile()!=0 and p.offset(o.wrap_add(kn.H_KIND)).read_volatile()==kind and p.offset(o.wrap_add(kn.H_OBJ_ID)).read_volatile()==obj_id and p.offset(o.wrap_add(kn.H_OBJ_EPOCH)).read_volatile()==epoch{
+return
+}
+slot=slot.wrap_add(1)
+}
+free_object(p,kind,obj_id)
+}
+}
+/// The single teardown of the notification state of a process that exits or faults (`pid` may be reused at once; every teardown path of
+/// `main.sq` goes through `teardown_pid`): its bound notification is unbound, its handles are invalidated, objects it created that other
+/// processes still hold stay (without an owner) and every object that no handle names any more is freed (the slot is free again, its epoch is new).
 pub fn cleanup_pid(tbl_pa:U64,pid:U64)!unsafe!noalloc!nopanic{
 if tbl_pa==0 or pid==0 or pid>=MAX_PROCS_U{
 return
@@ -464,11 +544,28 @@ p.offset(no.wrap_add(kn.NTF_BOUND_PID)).write_volatile(0)
 }
 }
 p.offset(p_idx).write_volatile(0)
+var id=1
+while id<kn.MAX_NOTIF{
+let no=kn.ntf_off(id)
+if p.offset(no.wrap_add(kn.NTF_OWNER_PID)).read_volatile()==pid{
+p.offset(no.wrap_add(kn.NTF_OWNER_PID)).write_volatile(0)
+}
+id=id.wrap_add(1)
+}
+id=1
+while id<kn.MAX_EP{
+let eo=kn.ep_off(id)
+if p.offset(eo.wrap_add(kn.EP_OWNER_PID)).read_volatile()==pid{
+p.offset(eo.wrap_add(kn.EP_OWNER_PID)).write_volatile(0)
+}
+id=id.wrap_add(1)
+}
 var slot=1
 while slot<kn.MAX_HANDLES{
 let o=kn.h_off(slot)
 if p.offset(o.wrap_add(kn.H_ACTIVE)).read_volatile()!=0 and p.offset(o.wrap_add(kn.H_OWNER_PID)).read_volatile()==pid{
 p.offset(o.wrap_add(kn.H_ACTIVE)).write_volatile(0)
+release_if_unreferenced(p,p.offset(o.wrap_add(kn.H_KIND)).read_volatile(),p.offset(o.wrap_add(kn.H_OBJ_ID)).read_volatile(),p.offset(o.wrap_add(kn.H_OBJ_EPOCH)).read_volatile())
 }
 slot=slot.wrap_add(1)
 }
