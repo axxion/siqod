@@ -341,3 +341,13 @@ fn counters_are_reported_and_instructions_are_steady_where_the_system_has_them()
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// T10-16: a value given to `--filter` reaches the benchmark program as it is, not through a shell line (a quote and `&` in it ran a command of their own).
+#[test]
+fn a_filter_with_a_quote_and_an_ampersand_runs_no_command() {
+    let src = "bench \"sum\" {\n    var s = 0\n    for i in 0..100 {\n        s += i\n    }\n    s\n}\nfn main() {\n    print(\"main\")\n}\n";
+    let dir = common::program("bench_inject.sq", src);
+    let o = common::siq_in(&dir, &["bench", "bench_inject.sq", "--list", "--filter", "x\" & echo PWNED > pwned.txt & echo \"y"]);
+    assert!(!dir.join("pwned.txt").exists(), "a filter ran a shell command:\n{}\n{}", o.stdout, o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}

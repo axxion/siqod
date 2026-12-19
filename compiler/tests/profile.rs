@@ -436,3 +436,28 @@ fn main() {
     assert!(num(left, "self_count") > exact * 0.25 && num(right, "self_count") > exact * 0.25 && num(by, "count") < exact * 1.5, "{by:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// T10-16: the arguments of the program reach it as they are. They used to be pasted into a shell line between double quotes, so a quote, an `&`, a `$(..)` or a
+// backtick in one of them ran a command of its own. The marker file must not appear and the program must print every argument byte for byte.
+#[test]
+fn the_arguments_of_a_profiled_program_are_not_given_to_a_shell() {
+    let src = "fn main() {\n    for a in args() {\n        print(\"arg:[{a}]\")\n    }\n}\n";
+    let tricky = [
+        "a\" & echo PWNED > pwned.txt & echo \"b",
+        "x'; echo PWNED > pwned.txt; echo 'y",
+        "$(echo PWNED > pwned.txt)",
+        "`echo PWNED > pwned.txt`",
+        "two words",
+        "100%",
+        "a | b > c",
+    ];
+    let dir = common::program("argv.sq", src);
+    let mut all = vec!["profile", "argv.sq"];
+    all.extend_from_slice(&tricky);
+    let o = common::siq_in(&dir, &all);
+    assert!(!dir.join("pwned.txt").exists(), "an argument ran a shell command:\n{}\n{}", o.stdout, o.stderr);
+    for a in tricky {
+        assert!(o.stderr.contains(&format!("arg:[{a}]")), "the argument {a:?} did not arrive as it is:\n{}\n{}", o.stdout, o.stderr);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

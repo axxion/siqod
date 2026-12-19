@@ -239,23 +239,51 @@ slashes=0
 }
 "{out}{bs.repeat(slashes*2)}\""
 }
-/// Runs `exe` with `args`, one argument each, and waits: its exit status, or -1 when it cannot be started. The standard streams are the tool's. Elsewhere the shell gets
-/// each argument in single quotes, which it takes literally; on Windows a batch file (`BAT`, removed afterwards) holds the line, with the quoting above (the C library's
-/// `_spawnv` would be exact, but an `extern "c"` of one system does not start on the other, and the pinned seed has no `Int.os_windows()`; an argument that holds a
-/// double quote and one of `& | < > ^` is the one case a batch file cannot give as it is).
-fn start(exe:Str,args:List[Str],windows:Bool)->Int!fs!unsafe!ffi!proc{
-// Without a shell first (`direct.sq`): the arguments reach the program as they are, and its own exit status comes back. The batch file and the shell below are the way out.
-match direct.shared(exe,args,windows){
-some(st)=>return st
-none=>{}
+// Whether the batch file can give the text `a` to a program as it is: a line break ends a line of the file, and a double quote together with one of `& | < > ^` leaves that character outside the quotes `cmd` counts.
+fn batch_safe(a:Str)->Bool{
+if a.contains("\n")or a.contains("\r"){
+return false
 }
+if a.contains("\""){
+for c in["&","|","<",">","^"]{
+if a.contains(c){
+return false
+}
+}
+}
+true
+}
+// `text` in single quotes for a POSIX shell, which takes everything in them literally but the quote itself (written as `'\''`).
+fn quote_posix(text:Str)->Str{
+"'{text.replace("'","'\\''")}'"
+}
+/// Runs `exe` with `args` and the environment variables `vars` set, and waits, through a shell: the way out when a direct start is not possible (`start` tries that first). Its exit status, or -1 when it cannot be started.
+/// `to_err` sends the program's standard output to standard error. Every argument and value is quoted for the shell: single quotes with `'\''` for a quote elsewhere; on Windows a batch file (`.cmd`, removed afterwards) holds the line,
+/// with the quoting of `quote_win`, and an argument that the batch file cannot give as it is (see `batch_safe`) is refused with a message, never passed on.
+pub fn start_shell(exe:Str,args:List[Str],vars:List[(Str,Str)],to_err:Bool,windows:Bool)->Int!fs!unsafe!ffi!io{
 if windows{
+for a in args{
+if not batch_safe(a){
+io.eprint("error: an argument holds a line break, or a double quote with one of `& | < > ^`, which a batch file cannot pass on as it is; the program was not started")
+return -1
+}
+}
+for v in vars{
+if not batch_safe(v.1){
+io.eprint("error: the value of `{v.0}` holds a character a batch file cannot pass on as it is; the program was not started")
+return -1
+}
+}
 let bat="{exe.byte_slice(0,exe.byte_len()-4)}.cmd"
+var body="@echo off\r\n"
+for v in vars{
+body="{body}set \"{v.0}={v.1.replace("%","%%")}\"\r\n"
+}
 var line="\"{exe}\""
 for a in args{
 line="{line} {quote_win(a)}"
 }
-match fs.write_text(bat,"@echo off\r\n{line}\r\nexit /b %errorlevel%\r\n"){
+match fs.write_text(bat,"{body}{line}{if to_err{" 1>&2"}else{""}}\r\nexit /b %errorlevel%\r\n"){
 ok(_)=>{}
 err(_)=>return -1
 }
@@ -263,15 +291,31 @@ let st=build.shell("\"\"{bat}\"\"")
 let _gone=fs.remove(bat)
 return st
 }
-var line="'{exe.replace("'","'\\''")}'"
+var line=""
+for v in vars{
+line="{line}{v.0}={quote_posix(v.1)} "
+}
+line="{line}{quote_posix(exe)}"
 for a in args{
-line="{line} '{a.replace("'","'\\''")}'"
+line="{line} {quote_posix(a)}"
+}
+if to_err{
+line="{line} >&2"
 }
 let st=build.shell(line)
 if st<0{
 return -1
 }
 st/256
+}
+/// Runs `exe` with `args`, one argument each, and waits: its exit status, or -1 when it cannot be started. The standard streams are the tool's. Without a shell first (`direct.sq`): the arguments reach the program as they are, and its
+/// own exit status comes back; the shell (`start_shell`, every argument quoted) is the way out.
+pub fn start(exe:Str,args:List[Str],windows:Bool)->Int!fs!unsafe!ffi!proc!io{
+match direct.shared(exe,args,windows){
+some(st)=>return st
+none=>{}
+}
+start_shell(exe,args,[],false,windows)
 }
 /// Builds the program for this system as `siq build` does, runs it with `args` (the standard streams are the tool's, nothing goes through a shell) and ends with its
 /// status; the executable is removed, and `target/` with it when this run made it and nothing else is in it.
