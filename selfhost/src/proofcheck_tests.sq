@@ -4,6 +4,7 @@
 use pkg.lemma_tests
 use pkg.linarith
 use pkg.proofcheck
+use pkg.types
 fn row(c:Int,vs:List[Int],cs:List[Int])->proofcheck.Row{
 proofcheck.Row{c:c,vs:vs,cs:cs}
 }
@@ -103,8 +104,8 @@ fn next(s:Int)->Int{
 }
 /// Random systems of two variables: a refutation claimed must be accepted by the checker and the system must have no point in the box;
 /// a certificate made wrong (a multiplier raised) must not be a refutation that the box contradicts.
-fn fuzz(mut out:List[Str],runs:Int){
-var s=20260101
+fn fuzz(mut out:List[Str],runs:Int,seed:Int){
+var s=20260100+seed
 var refuted=0
 var open=0
 var corrupted=0
@@ -181,10 +182,218 @@ parts.push("{t}>=0")
 }
 parts.join(" ; ")
 }
-pub fn run()->List[Str]{
+// 9.23, the second part: three variables, all five comparisons, equalities, and `proves` itself (assumptions and a goal as the compiler
+// passes them, `types.Ty` terms built by `lin_make`), against a model of the box that shares nothing with `linarith`: a comparison is
+// written as `(c, a, b, d)` for `c + a*x + b*y + d*z` and its truth at a point is computed here. A "proved" or "refuted" that a point of the
+// box contradicts is a soundness bug (a FAIL line). A "no" is only "do not know": it is counted, but only in the runs that bound every
+// variable to the box (there a point-free system, or a goal true at every point, is true for all integers, so the count is exactly the
+// imprecision of the prover: Fourier-Motzkin with cuts is not complete over the integers).
+const B3=9
+fn draw(mut s:Int,k:Int)->Int{
+s=next(s)
+(s/65536)%k
+}
+struct Cmp{
+c:Int
+a:Int
+b:Int
+d:Int
+op:Str
+}
+fn ty_of(m:Cmp)->types.Ty{
+types.lin_make(m.c,[(m.a,types.Ty.TParam("x")),(m.b,types.Ty.TParam("y")),(m.d,types.Ty.TParam("z"))])
+}
+fn cmp_ty(m:Cmp)->(types.Ty,Str,types.Ty){
+(ty_of(m),m.op,types.Ty.TConst(0))
+}
+fn sat_at(m:Cmp,x:Int,y:Int,z:Int)->Bool{
+let v=m.c+m.a*x+m.b*y+m.d*z
+if m.op==">="{
+return v>=0
+}
+if m.op==">"{
+return v>0
+}
+if m.op=="<="{
+return v<=0
+}
+if m.op=="<"{
+return v<0
+}
+v==0
+}
+fn rnd_cmp(mut s:Int)->Cmp{
+let ops=[">=",">","<=","<","=="]
+let c=draw(mut s,13)-6
+let a=draw(mut s,9)-4
+let b=draw(mut s,9)-4
+let d=draw(mut s,9)-4
+let o=ops[draw(mut s,5)]
+Cmp{c:c,a:a,b:b,d:d,op:o}
+}
+fn show_cmp(m:Cmp)->Str{
+"{m.c}{if m.a<0{""}else{"+"}}{m.a}x{if m.b<0{""}else{"+"}}{m.b}y{if m.d<0{""}else{"+"}}{m.d}z {m.op} 0"
+}
+fn show_all(ms:List[Cmp])->Str{
+ms.map(|m|show_cmp(m)).join(" ; ")
+}
+/// The comparison as `c + a*x + b*y + d*z >= 0` (an equality as its `>=` half).
+fn ge_form(m:Cmp)->Cmp{
+if m.op==">="or m.op=="=="{
+return m
+}
+if m.op==">"{
+return Cmp{c:m.c-1,a:m.a,b:m.b,d:m.d,op:">="}
+}
+if m.op=="<="{
+return Cmp{c:0-m.c,a:0-m.a,b:0-m.b,d:0-m.d,op:">="}
+}
+Cmp{c:0-m.c-1,a:0-m.a,b:0-m.b,d:0-m.d,op:">="}
+}
+/// `v >= -B3` and `v <= B3` for each of the three variables.
+fn bounds3()->List[Cmp]{
+var out:List[Cmp]=[]
+out.push(Cmp{c:B3,a:1,b:0,d:0,op:">="})
+out.push(Cmp{c:0-B3,a:1,b:0,d:0,op:"<="})
+out.push(Cmp{c:B3,a:0,b:1,d:0,op:">="})
+out.push(Cmp{c:0-B3,a:0,b:1,d:0,op:"<="})
+out.push(Cmp{c:B3,a:0,b:0,d:1,op:">="})
+out.push(Cmp{c:0-B3,a:0,b:0,d:1,op:"<="})
+out
+}
+/// Whether some point of the box satisfies every comparison, and, with `goal`, fails it.
+fn box_point(ms:List[Cmp],goal:Opt[Cmp])->Bool{
+for x in -B3..=B3{
+for y in -B3..=B3{
+for z in -B3..=B3{
+var all=true
+for m in ms{
+if not sat_at(m,x,y,z){
+all=false
+break
+}
+}
+if all{
+match goal{
+some(g)=>{
+if not sat_at(g,x,y,z){
+return true
+}
+}
+none=>{
+return true
+}
+}
+}
+}
+}
+}
+false
+}
+/// `infeasible` and `proves` on random systems of three variables. The first half of the runs leave the variables free, the second half
+/// bound them to the box: refusals count as imprecision only there.
+fn fuzz3(mut out:List[Str],runs:Int,seed:Int){
+var s=seed
+var refuted=0
+var unknown=0
+var bounded_point_free=0
+var bounded_refuted=0
+var asked=0
+var proved=0
+var bounded_valid=0
+var bounded_proved=0
+for r in 0..runs{
+let bounded=r%2==1
+var ms:List[Cmp]=[]
+let n=1+draw(mut s,4)
+for _i in 0..n{
+ms.push(rnd_cmp(mut s))
+}
+if bounded{
+for b in bounds3(){
+ms.push(b)
+}
+}
+// `infeasible` over the `>= 0` forms of the comparisons (an equality as two).
+var cs:List[linarith.Cn]=[]
+for m in ms{
+let p=cmp_ty(m)
+for c in linarith.holds(p.0,p.1,p.2){
+cs.push(c)
+}
+}
+let inf=linarith.infeasible(cs,true)
+let point=box_point(ms,none)
+if inf.0{
+refuted+=1
+if point{
+out.push("FAIL three variables: a system with a solution was refuted: {show_all(ms)}")
+}
+let why=proofcheck.check(inf.1)
+if why!=""{
+out.push("FAIL three variables: the certificate of {show_all(ms)} was rejected: {why}")
+}
+}
+if bounded{
+if not point{
+bounded_point_free+=1
+if inf.0{
+bounded_refuted+=1
+}
+}
+}
+// `proves`: the first comparison is the goal, the others the assumptions.
+var goal=ms[n-1]
+// Half of the runs ask for a consequence: a combination of two of the assumptions with a slack of -1, 0 or 1 (-1 may not hold; it
+// is the case that needs the rounding of a cut), so that many questions have the answer yes.
+if (r/2)%2==1 and n>=3{
+let f1=ge_form(ms[draw(mut s,n-1)])
+let f2=ge_form(ms[draw(mut s,n-1)])
+let k1=1+draw(mut s,3)
+let k2=draw(mut s,3)
+let slack=draw(mut s,3)-1
+goal=Cmp{c:k1*f1.c+k2*f2.c+slack,a:k1*f1.a+k2*f2.a,b:k1*f1.b+k2*f2.b,d:k1*f1.d+k2*f2.d,op:">="}
+}
+var assume:List[Cmp]=[]
+for i in 0..ms.len(){
+if i!=n-1{
+assume.push(ms[i])
+}
+}
+let g=cmp_ty(goal)
+let pr=linarith.proves_cert(assume.map(|m|cmp_ty(m)),g,true)
+asked+=1
+let fails=box_point(assume,some(goal))
+if pr.0{
+proved+=1
+if fails{
+out.push("FAIL proves: a goal that fails at a point of the box was proved: {show_all(assume)} |- {show_cmp(goal)}")
+}
+for c in pr.1{
+let why=proofcheck.check(c)
+if why!=""{
+out.push("FAIL proves: a certificate was rejected ({why}): {show_all(assume)} |- {show_cmp(goal)}")
+}
+}
+}
+if bounded{
+if not fails{
+bounded_valid+=1
+if pr.0{
+bounded_proved+=1
+}
+}
+}
+}
+unknown=bounded_point_free-bounded_refuted
+out.push("info: three variables, {runs} random systems: {refuted} refuted and checked; bounded to the box: {bounded_point_free} with no point, {bounded_refuted} refuted, {unknown} unknown")
+out.push("info: proves, {asked} questions: {proved} proved and checked; bounded to the box: {bounded_valid} true, {bounded_proved} proved, {bounded_valid-bounded_proved} unknown")
+}
+pub fn run(runs:Int,seed:Int)->List[Str]{
 var out:List[Str]=[]
 hand(mut out)
-fuzz(mut out,3000)
+fuzz(mut out,runs,seed)
+fuzz3(mut out,runs/3,seed)
 for line in lemma_tests.run(){
 out.push(line)
 }
