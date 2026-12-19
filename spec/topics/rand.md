@@ -48,6 +48,8 @@ test "a seed repeats the numbers" {
 
 `rand.Seeded` has one method, `bytes(mut self, n)`, to draw from a generator you hold yourself.
 
+`rand.at(seed, i)` is the `i`-th 64-bit number of that stream (SplitMix64: `rand.seeded(seed)` gives the same numbers, 8 bytes each, least significant first) computed from `seed` and `i` alone: no state, no effect, any `i` in any order, so threads and replays take their own places and agree. `rand.at_float(seed, i)` is in `[0, 1)` with 53 bits, `rand.at_int(seed, i, lo, hi)` and `rand.at_below(seed, i, n)` are unbiased (the draws for place `i` come from the stream of the seed `rand.at(seed, i)`, so another place is never disturbed). Not secure, like `rand.seeded`.
+
 ## Under `siq test --sim`
 
 The system source comes from the simulation seed: a run repeats for a seed (`siq test --sim --seed N`), and another seed gives other bytes, so a failing run is found again from its seed. A `with rand = rand.seeded(n)` block inside the test wins over it. See `siq topic sim`.
